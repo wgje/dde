@@ -493,7 +493,7 @@ describe('DisasterBackupService', () => {
           snapshot: { taskId: 'task-1' },
           updatedAt: '2026-06-18T00:01:00.000Z',
         },
-      },
+      } as any,
       timestamp: 1,
       retryCount: 0,
       lastError: 'FOCUS_CONSOLE_SAVE_FAILED | 远端专注会话已更新，本地变更已保留等待处理',

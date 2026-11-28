@@ -75,6 +75,8 @@ export class WorkspaceSidebarPanelComponent implements OnDestroy, OnInit {
       this.template().tools.bindings.blackBoxRecorderComponent(),
   });
   private panelToolsIntentSubscription: WorkspaceShellPanelToolsIntentSubscription | null = null;
+  private desktopToolsIntentScheduled = false;
+  private desktopToolsIntentTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor() {
     // Opening the touch sidebar is intent; hover may never fire on mobile.
@@ -86,7 +88,14 @@ export class WorkspaceSidebarPanelComponent implements OnDestroy, OnInit {
         const mobile = template.state.isMobile();
         const open = template.state.isSidebarOpen();
         template.state.focusPrefs.isBlackBoxEnabled();
-        if (mobile && open) untracked(() => this.onToolsIntent());
+        if (mobile && open) {
+          untracked(() => this.onToolsIntent());
+        } else if (!mobile) {
+          // Desktop users should not need to hover the sidebar to mount the small
+          // Focus/recording tools. Defer the chunk load until after first paint so
+          // Text startup stays unblocked while avoiding a permanent placeholder.
+          untracked(() => this.scheduleDesktopToolsIntent());
+        }
       },
     });
     afterRenderEffect({
@@ -156,7 +165,20 @@ export class WorkspaceSidebarPanelComponent implements OnDestroy, OnInit {
   ngOnDestroy(): void {
     this.panelToolsIntentSubscription?.unregister();
     this.panelToolsIntentSubscription = null;
+    if (this.desktopToolsIntentTimer !== null) {
+      clearTimeout(this.desktopToolsIntentTimer);
+      this.desktopToolsIntentTimer = null;
+    }
     this.focusTools.teardown();
+  }
+
+  private scheduleDesktopToolsIntent(): void {
+    if (this.desktopToolsIntentScheduled || this.desktopToolsIntentTimer !== null) return;
+    this.desktopToolsIntentScheduled = true;
+    this.desktopToolsIntentTimer = setTimeout(() => {
+      this.desktopToolsIntentTimer = null;
+      this.onToolsIntent();
+    }, 1500);
   }
 
   private handoffFocus(

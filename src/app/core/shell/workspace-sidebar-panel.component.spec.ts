@@ -89,6 +89,33 @@ describe('WorkspaceSidebarPanelComponent', () => {
     return fallback;
   }
 
+  it('desktop mounts sidebar tools after first paint without hover or click', async () => {
+    vi.useFakeTimers();
+    try {
+      const { fixture, raw } = createFixture();
+      raw.state.focusPrefs.isBlackBoxEnabled.set(true);
+      raw.tools.sidebar.loadFocusSessionTriggerComponent.mockImplementation(async () => {
+        raw.tools.bindings.focusSessionTriggerComponent.set(FocusPrimaryFixture);
+        return FocusPrimaryFixture;
+      });
+      raw.tools.sidebar.loadBlackBoxRecorderComponent.mockImplementation(async () => {
+        raw.tools.bindings.blackBoxRecorderComponent.set(FocusPrimaryFixture);
+        return FocusPrimaryFixture;
+      });
+
+      await vi.advanceTimersByTimeAsync(1500);
+      await settle(fixture);
+
+      expect(raw.tools.sidebar.loadFocusSessionTriggerComponent).toHaveBeenCalledTimes(1);
+      expect(raw.tools.sidebar.loadBlackBoxRecorderComponent).toHaveBeenCalledTimes(1);
+      expect(fixture.nativeElement.querySelector('[data-testid="focus-tool-fallback"]')).toBeNull();
+      expect(fixture.nativeElement.querySelector('[data-testid="recorder-tool-fallback"]')).toBeNull();
+      fixture.destroy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('loads visible mobile sidebar tools without hover, focus or click', async () => {
     const { fixture, raw } = createFixture();
     raw.state.isMobile.set(true);
