@@ -278,6 +278,7 @@ export class AttachmentExportService {
   ): AttachmentManifest {
     return {
       id: attachment.id,
+      ...(attachment.storageGeneration !== undefined ? { storageGeneration: attachment.storageGeneration } : {}),
       taskIds: [taskId],
       projectIds: [projectId],
       name: attachment.name,

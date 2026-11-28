@@ -185,7 +185,7 @@ describe('AttachmentExportService', () => {
   
   describe('附件收集', () => {
     it('应收集项目中的所有附件', async () => {
-      const att1 = createAttachment({ id: 'att-1', name: 'file1.pdf' });
+      const att1 = createAttachment({ id: 'att-1', name: 'file1.pdf', storageGeneration: '11111111-1111-4111-8111-111111111111' });
       const att2 = createAttachment({ id: 'att-2', name: 'file2.jpg' });
       
       const project = createProject({
@@ -201,6 +201,7 @@ describe('AttachmentExportService', () => {
       
       expect(result.success).toBe(true);
       expect(result.manifest?.totalAttachments).toBe(2);
+      expect(result.manifest?.attachments[0].storageGeneration).toBe('11111111-1111-4111-8111-111111111111');
     });
     
     it('应对同一附件去重', async () => {

@@ -23,6 +23,15 @@ describe('convertExportTaskToTask', () => {
     };
   }
 
+  it('preserves exact object identity when restoring exported metadata', () => {
+    const restored = convertExportTaskToTask(createExportTask({ attachments: [{
+      id: 'same-attachment', name: 'file.txt', size: 2, mimeType: 'text/plain',
+      storageGeneration: '11111111-1111-4111-8111-111111111111', deletedAt: '2026-06-08T00:00:00.000Z',
+    }] }));
+    expect(restored.attachments?.[0]).toMatchObject({ id: 'same-attachment',
+      storageGeneration: '11111111-1111-4111-8111-111111111111', deletedAt: '2026-06-08T00:00:00.000Z' });
+  });
+
   it('maps task and parent ids while preserving completed timestamp fallback', () => {
     const idMap = new Map([
       ['task-1', 'new-task-1'],

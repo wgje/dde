@@ -261,7 +261,8 @@ describe('transcription quota and maintenance hardening contract', () => {
     expect(source).toContain('if (!isTaskAttachment(rawAttachment))');
     expect(source).toContain('!isUuidLike(attachment.id)');
     expect(source).toContain('const fileExt = sanitizePathSegment(attachment.name.split(".").pop() || "bin")');
-    expect(source).toContain('fileName: `${attachment.id}.${fileExt}`');
+    expect(source).toContain('const objectId = attachment.storageGeneration === undefined');
+    expect(source).toContain('fileName: `${objectId}.${fileExt}`');
   });
 
   it('claims expired attachment rows with updated_at CAS before deleting Storage objects', () => {

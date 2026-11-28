@@ -292,6 +292,23 @@ describe('restoreAttachmentUploadOutboxFromBackup', () => {
     },
   } as BackupData);
 
+  it('restores the exact generation-bearing replay envelope with the pending Blob', async () => {
+    const recovery = { operationId: 'attachment:create:attachment-1', payload: {
+      attachment: { id: 'attachment-1', name: 'offline.txt', size: 2, mimeType: 'text/plain', type: 'file',
+        url: 'nanoflow-local-attachment://attachment-1', createdAt: '2026-06-18T00:00:00.000Z',
+        storageGeneration: '11111111-1111-4111-8111-111111111111' },
+      blobKey: 'attachment-1', fileName: 'offline.txt', mimeType: 'text/plain', userId: 'user-1',
+      sourceUserId: 'user-1', projectId: 'project-1', taskId: 'task-1',
+    } };
+    const savePendingUpload = vi.fn().mockResolvedValue(undefined);
+    await restoreAttachmentUploadOutboxFromBackup(makeOutboxBackup([makeUpload({ recovery })]), { savePendingUpload });
+    expect(savePendingUpload.mock.calls[0][0].recovery).toEqual(recovery);
+    await expect(restoreAttachmentUploadOutboxFromBackup(makeOutboxBackup([makeUpload({ recovery: {
+      ...recovery, payload: { ...recovery.payload, sourceUserId: 'foreign' },
+    } })]), { savePendingUpload })).rejects.toThrow('recovery identity');
+    expect(savePendingUpload).toHaveBeenCalledTimes(1);
+  });
+
   it('restores pending attachment upload blobs from JSON backup local state', async () => {
     const savedUploads: Array<{
       ownerUserId: string;

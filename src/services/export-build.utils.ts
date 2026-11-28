@@ -184,6 +184,8 @@ export interface ExportAttachment {
   type?: 'image' | 'document' | 'link' | 'file';
   /** 缩略图 URL（图片类型） */
   thumbnailUrl?: string;
+  storageGeneration?: string;
+  deletedAt?: string;
 }
 
 /**
@@ -375,6 +377,7 @@ function sanitizeAttachmentForExport(
     createdAt: attachment.createdAt,
     type: attachment.type,
     thumbnailUrl: attachment.thumbnailUrl,
+    ...(attachment.storageGeneration !== undefined ? { storageGeneration: attachment.storageGeneration } : {}),
   };
 }
 

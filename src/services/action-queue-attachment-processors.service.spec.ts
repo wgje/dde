@@ -17,6 +17,20 @@ import {
 } from './action-queue-attachment-processors.spec-helpers';
 describe('ActionQueueAttachmentProcessorsService', () => {
   registerAttachmentReplaySettlementFenceSpecs();
+  it('retains a new generation Blob while the task still exposes the old deleted incarnation', async () => {
+    const oldAttachment: Attachment = { id: 'attachment-1', type: 'file', name: 'note.txt',
+      url: 'https://storage.test/old.txt', createdAt: '2026-06-13T00:00:00.000Z',
+      deletedAt: '2026-06-13T00:02:00.000Z', storageGeneration: '11111111-1111-4111-8111-111111111111' };
+    const harness = createAttachmentProcessorHarness({ taskAttachments: [oldAttachment] });
+    harness.payload.attachment.storageGeneration = '22222222-2222-4222-8222-222222222222';
+    const result = await harness.processor(harness.action);
+    expectAttachmentReplayDeferred(result, 'attachment-task-metadata-pending');
+    expect(harness.uploadQueuedAttachment).not.toHaveBeenCalled();
+    expect(harness.removePendingUploadIfCurrent).not.toHaveBeenCalled();
+    expect(harness.settleAttachmentReplayActionForOwner).not.toHaveBeenCalled();
+    expect(harness.updateTask).not.toHaveBeenCalled();
+  });
+
   it('uploads a pending Blob, replaces the local attachment, queues a task update, and removes the Blob', async () => {
     const {
       action,

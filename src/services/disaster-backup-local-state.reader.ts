@@ -270,6 +270,7 @@ export class DisasterBackupLocalStateReader {
       mimeType: upload.mimeType,
       size: upload.size,
       createdAt: upload.createdAt,
+      ...(upload.recovery ? { recovery: upload.recovery } : {}),
       encoding: 'base64' as const,
       blobBase64: await blobToBase64(upload.blob),
     })));

@@ -424,6 +424,12 @@ describe('AttachmentImportService', () => {
         data: new Blob(['demo'], { type: 'text/plain' }),
       }];
       const identity = await resumeService.buildPackageIdentity('project-1', items);
+      const legacyCheckpoint = resumeService.createCheckpoint('user-1', 'project-1', identity);
+      for (const item of legacyCheckpoint.items) {
+        item.operationId = operationIdFor(identity, item.index);
+        delete item.storageGeneration;
+      }
+      await resumeService.saveCheckpoint(legacyCheckpoint);
       const operationId = operationIdFor(identity, 0);
       const receipt = { actionId: 'action-rejected', ownerUserId: 'user-1', blobKey: 'att-1', operationId };
       mockActionQueue.storage.persistExactQueueMutationForOwner.mockResolvedValue({ status: 'REJECTED_NO_COMMIT' });
@@ -529,7 +535,7 @@ describe('AttachmentImportService', () => {
 
       const checkpoint = await resumeService.readCheckpoint('user-1', 'project-1', identity.packageDigest);
       expect(checkpoint?.items.map(item => item.status)).toEqual(['completed', 'failed']);
-      expect(checkpoint?.items[0]?.operationId).toBe(operationIdFor(identity, 0));
+      expect(checkpoint?.items[0]?.operationId).toBe(`${operationIdFor(identity, 0)}:${checkpoint?.items[0]?.storageGeneration}`);
 
       failOnce = false;
       const callsBeforeResume = mockAttachmentService.uploadFile.mock.calls.length;
@@ -539,8 +545,8 @@ describe('AttachmentImportService', () => {
       expect(resumed.imported).toBe(2);
       expect(mockAttachmentService.uploadFile.mock.calls.length - callsBeforeResume).toBe(1);
       expect(observedOperationIds.get('task-1')).toEqual([
-        operationIdFor(identity, 1),
-        operationIdFor(identity, 1),
+        `${operationIdFor(identity, 1)}:${checkpoint?.items[1]?.storageGeneration}`,
+        `${operationIdFor(identity, 1)}:${checkpoint?.items[1]?.storageGeneration}`,
       ]);
       expect(await resumeService.readCheckpoint('user-1', 'project-1', identity.packageDigest)).toBeNull();
     });
@@ -610,6 +616,12 @@ describe('AttachmentImportService', () => {
         data: new Blob(['demo'], { type: 'text/plain' }),
       }];
       const identity = await resumeService.buildPackageIdentity('project-1', items);
+      const legacyCheckpoint = resumeService.createCheckpoint('user-1', 'project-1', identity);
+      for (const item of legacyCheckpoint.items) {
+        item.operationId = operationIdFor(identity, item.index);
+        delete item.storageGeneration;
+      }
+      await resumeService.saveCheckpoint(legacyCheckpoint);
       const receipt = {
         actionId: 'action-diagnostic',
         ownerUserId: 'user-1',
@@ -678,16 +690,19 @@ describe('AttachmentImportService', () => {
         userId: 'user-1',
         sourceUserId: 'user-1',
       } as AttachmentUploadPayload;
-      mockAttachmentService.uploadFile.mockResolvedValue({ success: true, attachment, queuedUpload: receipt });
+      mockAttachmentService.uploadFile.mockImplementation(async (...args: Parameters<AttachmentService['uploadFile']>) => {
+        receipt.operationId = args[4]?.operationId ?? '';
+        return { success: true, attachment, queuedUpload: receipt };
+      });
       mockTaskOpsAdapter.addTaskAttachmentToProject.mockResolvedValue(false);
       mockActionQueue.storage.persistExactQueueMutationForOwner.mockResolvedValue({ status: 'REJECTED_NO_COMMIT' });
 
       await service.importAttachments('project-1', [item]);
       expect(mockAttachmentService.uploadFile.mock.calls[0]?.[4]).toEqual(
-        expect.objectContaining({ operationId: expectedOperationId }),
+        expect.objectContaining({ operationId: receipt.operationId }),
       );
       const checkpoint = await resumeService.readCheckpoint('user-1', 'project-1', identity.packageDigest);
-      expect(checkpoint?.items[0]?.operationId).toBe(expectedOperationId);
+      expect(checkpoint?.items[0]?.operationId).toBe(receipt.operationId);
       mockUploadOutbox.readPendingUploadStrictly.mockResolvedValue({
         status: 'found',
         record: {
@@ -713,7 +728,7 @@ describe('AttachmentImportService', () => {
       expect(mockActionQueue.enqueueDurablyForOwner.mock.calls.length).toBe(actionCallsBeforeResume + 1);
       expect(mockActionQueue.enqueueDurablyForOwner).toHaveBeenLastCalledWith(
         'user-1',
-        expect.objectContaining({ operationId: expectedOperationId }),
+        expect.objectContaining({ operationId: receipt.operationId }),
       );
       expect(await resumeService.readCheckpoint('user-1', 'project-1', identity.packageDigest)).toBeNull();
     });
@@ -814,6 +829,12 @@ describe('AttachmentImportService', () => {
         data: new Blob(['demo'], { type: 'text/plain' }),
       };
       const identity = await resumeService.buildPackageIdentity('project-1', [item]);
+      const legacyCheckpoint = resumeService.createCheckpoint('user-1', 'project-1', identity);
+      for (const item of legacyCheckpoint.items) {
+        item.operationId = operationIdFor(identity, item.index);
+        delete item.storageGeneration;
+      }
+      await resumeService.saveCheckpoint(legacyCheckpoint);
       const operationId = operationIdFor(identity, 0);
       let releaseUpload!: (value: unknown) => void;
       mockAttachmentService.uploadFile.mockReturnValueOnce(new Promise(resolve => { releaseUpload = resolve; }));

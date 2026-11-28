@@ -53,6 +53,17 @@ describe('StartupFontSchedulerService', () => {
     TestBed.resetTestingModule();
   });
 
+  it('补充字体必须来自同源资产，避免核心界面触发外部字体失败', () => {
+    service.initialize();
+    window.dispatchEvent(new Event('pointerdown'));
+    appendedLinks[0].onload?.(new Event('load'));
+
+    expect(appendedLinks).toHaveLength(2);
+    const supplement = new URL(appendedLinks[1].href, document.baseURI);
+    expect(supplement.origin).toBe(new URL(document.baseURI).origin);
+    expect(supplement.pathname).toBe('/fonts/lxgw-wenkai-screen-supplement.css');
+  });
+
   it('首次交互应立即触发增强字体加载', () => {
     service.initialize();
     expect(appendedLinks.length).toBe(0);
@@ -63,10 +74,10 @@ describe('StartupFontSchedulerService', () => {
     appendedLinks[0].onload?.(new Event('load'));
     expect(service.isEnhancedFontLoaded()).toBe(true);
 
-    // 自托管字体加载成功后应注入 CDN 补充字体
+    // 自托管字体加载成功后应注入 同源补充字体
     expect(appendedLinks.length).toBe(2);
-    expect(appendedLinks[1].href).toContain('cdn.jsdelivr.net');
-    expect(appendedLinks[1].getAttribute('data-nanoflow-cdn-font')).toBe('true');
+    expect(appendedLinks[1].href).toContain('/fonts/lxgw-wenkai-screen-supplement.css');
+    expect(appendedLinks[1].getAttribute('data-nanoflow-supplement-font')).toBe('true');
   });
 
   it('无交互时应在兜底延迟后加载增强字体', () => {
@@ -77,9 +88,9 @@ describe('StartupFontSchedulerService', () => {
 
     appendedLinks[0].onload?.(new Event('load'));
     expect(service.isEnhancedFontLoaded()).toBe(true);
-    // CDN 补充字体也应被注入
+    // 同源补充字体也应被注入
     expect(appendedLinks.length).toBe(2);
-    expect(appendedLinks[1].getAttribute('data-nanoflow-cdn-font')).toBe('true');
+    expect(appendedLinks[1].getAttribute('data-nanoflow-supplement-font')).toBe('true');
   });
 
   it('交互监听解绑失败时仍应继续加载增强字体', () => {
@@ -172,7 +183,7 @@ describe('StartupFontSchedulerService', () => {
     expect(appendedLinks.length).toBe(2);
   });
 
-  it('销毁后 late onload 不应标记字体已加载或注入 CDN link', () => {
+  it('销毁后 late onload 不应标记字体已加载或注入 补充字体 link', () => {
     service.initialize();
     window.dispatchEvent(new Event('pointerdown'));
     expect(appendedLinks.length).toBe(1);
@@ -242,18 +253,18 @@ describe('StartupFontSchedulerService', () => {
     expect(appendedLinks.length).toBe(1);
   });
 
-  it('CDN 补充字体不应重复注入', () => {
+  it('同源补充字体不应重复注入', () => {
     service.initialize();
     window.dispatchEvent(new Event('pointerdown'));
     appendedLinks[0].onload?.(new Event('load'));
-    // 第一次注入 CDN
+    // 第一次注入补充字体
     expect(appendedLinks.length).toBe(2);
 
-    // 模拟 DOM 查询到已有 CDN link
+    // 模拟 DOM 查询到已有 补充字体 link
     const originalQuerySelector = document.querySelector.bind(document);
     vi.spyOn(document, 'querySelector').mockImplementation((selector: string) => {
-      if (selector === 'link[data-nanoflow-cdn-font]') {
-        return appendedLinks[1]; // 返回已注入的 CDN link
+      if (selector === 'link[data-nanoflow-supplement-font]') {
+        return appendedLinks[1]; // 返回已注入的 补充字体 link
       }
       return originalQuerySelector(selector);
     });

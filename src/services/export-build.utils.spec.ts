@@ -112,6 +112,7 @@ describe('export build utils', () => {
           attachments: [
             {
               id: 'active-att',
+              storageGeneration: '11111111-1111-4111-8111-111111111111',
               type: 'file',
               name: 'active.pdf',
               url: 'https://example.com/active.pdf',
@@ -134,6 +135,7 @@ describe('export build utils', () => {
 
     expect(exportProject.tasks[0].parkingMeta?.contextSnapshot).toBeNull();
     expect(exportProject.tasks[0].attachments?.map(attachment => attachment.id)).toEqual(['active-att']);
+    expect(exportProject.tasks[0].attachments?.[0].storageGeneration).toBe('11111111-1111-4111-8111-111111111111');
     expect(exportProject.tasks[0].externalSourceLinks).toEqual([{
       id: link.id,
       sourceType: link.sourceType,

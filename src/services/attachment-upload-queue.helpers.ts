@@ -17,6 +17,8 @@ import type { ScanResponse } from './virus-scan.service';
 export interface AttachmentUploadContext {
   attachmentId: string;
   filePath: string;
+  storageGeneration?: string;
+  createdAt?: string;
   abortController: AbortController;
   scanMetadata?: Attachment['scanMetadata'];
   remoteUploadDeferred?: boolean;
@@ -80,6 +82,8 @@ interface PrepareAttachmentFileUploadInput {
 
 interface CreateAttachmentUploadContextInput {
   attachmentId?: string;
+  storageGeneration?: string;
+  createdAt?: string;
   file: File;
   projectId: string;
   remoteUploadDeferred?: boolean;
@@ -167,13 +171,17 @@ export function createAttachmentUploadContext(
   input: CreateAttachmentUploadContextInput,
 ): AttachmentUploadContext {
   const attachmentId = input.attachmentId ?? crypto.randomUUID();
+  const storageGeneration = input.storageGeneration ?? crypto.randomUUID();
   return {
     attachmentId,
+    storageGeneration,
+    createdAt: input.createdAt,
     filePath: buildAttachmentStoragePath({
       userId: input.userId,
       projectId: input.projectId,
       taskId: input.taskId,
       attachmentId,
+      storageGeneration,
       fileName: input.file.name,
     }),
     abortController: new AbortController(),
@@ -188,11 +196,13 @@ export function createAttachmentUploadContextForPayload(
 ): AttachmentUploadContext {
   return {
     attachmentId: payload.attachment.id,
+    storageGeneration: payload.attachment.storageGeneration,
     filePath: buildAttachmentStoragePath({
       userId: payload.userId,
       projectId: payload.projectId,
       taskId: payload.taskId,
       attachmentId: payload.attachment.id,
+      storageGeneration: payload.attachment.storageGeneration,
       fileName: payload.fileName,
     }),
     abortController: new AbortController(),
@@ -209,7 +219,7 @@ export async function queuePendingLocalAttachmentUpload(
   }
   const attachment = createLocalPendingAttachment(input.file, input.context);
   const blobKey = input.context.attachmentId;
-  const operationId = input.operationId ?? buildAttachmentCreateOperationId(input.context.attachmentId);
+  const operationId = input.operationId ?? buildAttachmentCreateOperationId(input.context.attachmentId, input.context.storageGeneration);
   const payload = buildAttachmentUploadPayload(input, attachment, blobKey);
 
   try {
@@ -329,20 +339,21 @@ function buildAttachmentUploadPayload(
   };
 }
 
-function buildAttachmentCreateOperationId(attachmentId: string): string {
-  return `attachment:create:${attachmentId}`;
+function buildAttachmentCreateOperationId(attachmentId: string, storageGeneration?: string): string {
+  return storageGeneration ? `attachment:create:${attachmentId}:${storageGeneration}` : `attachment:create:${attachmentId}`;
 }
 
 function createLocalPendingAttachment(file: File, context: AttachmentUploadContext): Attachment {
   const now = new Date().toISOString();
   return {
     id: context.attachmentId,
+    ...(context.storageGeneration ? { storageGeneration: context.storageGeneration } : {}),
     type: resolveAttachmentType(file.type),
     name: file.name,
     url: `nanoflow-local-attachment://${context.attachmentId}`,
     mimeType: file.type,
     size: file.size,
-    createdAt: now,
+    createdAt: context.createdAt ?? now,
     signedAt: now,
     scanMetadata: context.scanMetadata,
   };

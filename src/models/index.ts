@@ -21,6 +21,8 @@ export interface Attachment {
   name: string;
   url: string;
   thumbnailUrl?: string;
+  /** Immutable Storage object incarnation; absent only on legacy attachments. */
+  storageGeneration?: string;
   mimeType?: string;
   size?: number;
   createdAt: string;

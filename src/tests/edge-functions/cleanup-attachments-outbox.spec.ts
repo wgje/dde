@@ -6,10 +6,91 @@ import {
   type AttachmentCleanupOutboxClient,
 } from '../../../supabase/functions/cleanup-attachments/cleanup-outbox';
 
+import type { Attachment } from '../../models';
+import { buildAttachmentStoragePath } from '../../services/attachment-storage-path.helpers';
+import { restoreDeletedAttachment } from '../../services/attachment-soft-delete.helpers';
+
+const oldGeneration = '11111111-1111-4111-8111-111111111111';
+const newGeneration = '22222222-2222-4222-8222-222222222222';
+
+function objectPath(attachment: Attachment): string {
+  return buildAttachmentStoragePath({ userId: 'owner', projectId: 'project', taskId: 'task',
+    attachmentId: attachment.id, fileName: attachment.name, storageGeneration: attachment.storageGeneration });
+}
+function deletedAttachment(): Attachment {
+  return { id: 'same-attachment', name: 'file.txt', type: 'file', url: 'signed-old',
+    createdAt: '2026-01-01T00:00:00.000Z', deletedAt: '2026-01-02T00:00:00.000Z', storageGeneration: oldGeneration };
+}
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
 type AttachmentCleanupRpc = AttachmentCleanupOutboxClient['rpc'];
 type AttachmentCleanupRemove = ReturnType<AttachmentCleanupOutboxClient['storage']['from']>['remove'];
 
 describe('cleanup attachment cloud outbox', () => {
+  it('a cleanup request already sent cannot delete a restored incarnation', async () => {
+    const original = deletedAttachment();
+    const objects = new Set([objectPath(original)]);
+    const entered = deferred();
+    const release = deferred();
+    const rpc = vi.fn<AttachmentCleanupRpc>(async name => name === 'claim_attachment_cleanup_jobs'
+      ? { data: [{ bucket: 'attachments', object_path: objectPath(original), claim_token: 'claim-a', attempt_count: 0 }], error: null }
+      : { data: true, error: null });
+    const remove = vi.fn<AttachmentCleanupRemove>(async paths => {
+      entered.resolve();
+      await release.promise;
+      paths.forEach(path => objects.delete(path));
+      return { data: null, error: null };
+    });
+    const drain = drainAttachmentCleanupOutbox(createClient(rpc, remove), 1);
+    await entered.promise;
+    const { deletedAt: _deletedAt, ...replacement } = original;
+    const restored = restoreDeletedAttachment(original, { ...replacement, storageGeneration: newGeneration, url: 'signed-new' });
+    objects.add(objectPath(restored));
+    release.resolve();
+    expect((await drain).deletedCount).toBe(1);
+    expect(restored.deletedAt).toBeUndefined();
+    expect(restored.id).toBe(original.id);
+    expect(objects.has(objectPath(restored))).toBe(true);
+    expect(objects.has(objectPath(original))).toBe(false);
+  });
+
+  it('an expired worker cannot delete a later reupload after another worker completed', async () => {
+    const original = deletedAttachment();
+    const retiredPath = objectPath(original);
+    const objects = new Set([retiredPath]);
+    const entered = deferred();
+    const release = deferred();
+    const worker = (token: string, delayed: boolean) => {
+      const rpc = vi.fn<AttachmentCleanupRpc>(async name => {
+        if (name === 'claim_attachment_cleanup_jobs') return {
+          data: [{ bucket: 'attachments', object_path: retiredPath, claim_token: token, attempt_count: 1 }], error: null };
+        return { data: token === 'claim-b', error: null };
+      });
+      const remove = vi.fn<AttachmentCleanupRemove>(async paths => {
+        if (delayed) { entered.resolve(); await release.promise; }
+        paths.forEach(path => objects.delete(path));
+        return { data: null, error: null };
+      });
+      return createClient(rpc, remove);
+    };
+    const workerA = drainAttachmentCleanupOutbox(worker('claim-a', true), 1);
+    await entered.promise;
+    expect((await drainAttachmentCleanupOutbox(worker('claim-b', false), 1)).deletedCount).toBe(1);
+    const { deletedAt: _deletedAt, ...replacement } = original;
+    const restored = restoreDeletedAttachment(original, { ...replacement, storageGeneration: newGeneration, url: 'signed-new' });
+    objects.add(objectPath(restored));
+    release.resolve();
+    const staleResult = await workerA;
+    expect(staleResult.deletedCount).toBe(0);
+    expect(staleResult.errors).toContain(`${retiredPath}: cleanup completion claim was lost`);
+    expect(objects.has(objectPath(restored))).toBe(true);
+  });
+
   it('atomically claims task metadata and maps cleanup jobs to RPC payloads', async () => {
     const rpc = vi.fn<AttachmentCleanupRpc>().mockResolvedValue({ data: true, error: null });
     const client = createClient(rpc);

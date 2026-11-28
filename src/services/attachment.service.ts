@@ -23,7 +23,6 @@ import {
 } from './attachment-soft-delete.helpers';
 import {
   buildAttachmentStoragePath,
-  sanitizeAttachmentPathSegment,
 } from './attachment-storage-path.helpers';
 import {
   createAttachmentUploadContext,
@@ -85,8 +84,8 @@ export class AttachmentService {
     warn: (message, data) => this.logger.warn(message, data),
   });
 
-  private buildStoragePath(userId: string, projectId: string, taskId: string, attachmentId: string, fileName: string): string {
-    return buildAttachmentStoragePath({ userId, projectId, taskId, attachmentId, fileName });
+  private buildStoragePath(userId: string, projectId: string, taskId: string, attachmentId: string, fileName: string, storageGeneration?: string): string {
+    return buildAttachmentStoragePath({ userId, projectId, taskId, attachmentId, fileName, storageGeneration });
   }
 
   /** 当前上传进度 */
@@ -223,6 +222,8 @@ export class AttachmentService {
     file: File,
     options: {
       attachmentId?: string;
+      storageGeneration?: string;
+      createdAt?: string;
       operationId?: string;
       ownerFence?: AttachmentUploadOwnerFence;
     } = {},
@@ -244,6 +245,8 @@ export class AttachmentService {
       preparation.scanMetadata,
       true,
       options.attachmentId,
+      options.storageGeneration,
+      options.createdAt,
     );
     const result = await this.queuePendingLocalUpload(
       userId,
@@ -326,9 +329,13 @@ export class AttachmentService {
     scanMetadata?: Attachment['scanMetadata'],
     remoteUploadDeferred = false,
     attachmentId?: string,
+    storageGeneration?: string,
+    createdAt?: string,
   ): AttachmentUploadContext {
     return createAttachmentUploadContext({
       attachmentId,
+      storageGeneration,
+      createdAt,
       file,
       projectId,
       remoteUploadDeferred,
@@ -416,7 +423,7 @@ export class AttachmentService {
       statusCode?: unknown;
     };
     const statusValues = [details.status, details.statusCode].map(value => String(value ?? ''));
-    const hasConflictStatus = statusValues.some(value => value === '409');
+    const hasConflictStatus = statusValues.some(value => value === '400' || value === '409');
     const searchableText = [
       details.code,
       details.message,
@@ -452,6 +459,7 @@ export class AttachmentService {
     this.assertQueuedReplayFence(fence);
     const attachment: Attachment = {
       id: context.attachmentId,
+      ...(context.storageGeneration ? { storageGeneration: context.storageGeneration } : {}),
       type: resolveAttachmentType(file.type),
       name: file.name,
       url,
@@ -609,8 +617,42 @@ export class AttachmentService {
   /**
    * 恢复软删除的附件
    */
-  restoreDeleted(attachment: Attachment): Attachment {
-    return restoreDeletedAttachment(attachment);
+  async restoreDeleted(
+    userId: string,
+    projectId: string,
+    taskId: string,
+    attachment: Attachment,
+    ownerFence?: AttachmentUploadOwnerFence,
+  ): Promise<AttachmentUploadResult> {
+    if (!attachment.deletedAt) return { success: false, error: '附件尚未删除，无需恢复' };
+    if (ownerFence && !ownerFence.isCurrent()) return { success: false, error: '附件恢复 owner 已变化' };
+    const blob = await this.readRestorableAttachmentBlob(userId, projectId, taskId, attachment);
+    if (!blob) return { success: false, error: '附件原文件不可用，已保留删除状态' };
+    if (ownerFence && !ownerFence.isCurrent()) return { success: false, error: '附件恢复 owner 已变化' };
+    const file = new File([blob], attachment.name, { type: attachment.mimeType || blob.type });
+    const result = await this.uploadFile(userId, projectId, taskId, file, {
+      attachmentId: attachment.id,
+      createdAt: attachment.createdAt,
+      ownerFence,
+    });
+    if (!result.success) return result;
+    return { ...result, attachment: restoreDeletedAttachment(attachment, result.attachment) };
+  }
+
+  private async readRestorableAttachmentBlob(
+    userId: string, projectId: string, taskId: string, attachment: Attachment,
+  ): Promise<Blob | null> {
+    if (!attachment.url.startsWith('nanoflow-local-attachment://')) {
+      return this.downloadFile(userId, projectId, taskId, attachment);
+    }
+    const candidates = (await this.uploadOutbox.listPendingUploads(userId)).filter(record =>
+      record.attachmentId === attachment.id
+      && record.recovery?.payload.projectId === projectId
+      && record.recovery.payload.taskId === taskId
+      && record.recovery.payload.attachment.storageGeneration === attachment.storageGeneration
+      && this.uploadOutbox.matchesPendingUploadForReplay(record, record.operationId, record.recovery.payload),
+    );
+    return candidates.length === 1 ? candidates[0].blob : null;
   }
 
   /**
@@ -629,9 +671,10 @@ export class AttachmentService {
     projectId: string,
     taskId: string,
     attachmentId: string,
-    fileExt: string
+    fileExt: string,
+    storageGeneration?: string,
   ): Promise<{ success: boolean; error?: string }> {
-    const filePath = `${userId}/${projectId}/${taskId}/${attachmentId}.${sanitizeAttachmentPathSegment(fileExt)}`;
+    const filePath = this.buildStoragePath(userId, projectId, taskId, attachmentId, `file.${fileExt}`, storageGeneration);
     const result = await this.deleteFiles(userId, [filePath]);
     return result.success
       ? { success: true }
@@ -710,7 +753,7 @@ export class AttachmentService {
       return null;
     }
 
-    const filePath = this.buildStoragePath(userId, projectId, taskId, attachment.id, attachment.name);
+    const filePath = this.buildStoragePath(userId, projectId, taskId, attachment.id, attachment.name, attachment.storageGeneration);
 
     try {
       // 【流量优化】使用配置的签名有效期（30 天）
@@ -773,7 +816,7 @@ export class AttachmentService {
       return null;
     }
 
-    const filePath = this.buildStoragePath(userId, projectId, taskId, attachment.id, attachment.name);
+    const filePath = this.buildStoragePath(userId, projectId, taskId, attachment.id, attachment.name, attachment.storageGeneration);
 
     try {
       const { data, error } = await this.supabase.client().storage

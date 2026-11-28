@@ -252,6 +252,9 @@ export class ActionQueueAttachmentProcessorsService implements OnDestroy {
     const payload = action.payload;
     const currentAttachment = this.findTaskAttachment(task, payload.attachment.id);
     if (currentAttachment) {
+      if (currentAttachment.storageGeneration !== payload.attachment.storageGeneration) {
+        return { result: this.deferTaskMetadataPending(action.operationId, payload) };
+      }
       return { state: { task, currentAttachment, pendingUpload: null } };
     }
 
@@ -299,7 +302,8 @@ export class ActionQueueAttachmentProcessorsService implements OnDestroy {
     if (!fence.isCurrent()) return this.deferAttachmentReplayFence(action, payload);
     const latestTask = this.projectState.getTask(payload.taskId);
     const latestAttachment = latestTask && this.findTaskAttachment(latestTask, payload.attachment.id);
-    if (!latestTask || !latestAttachment) {
+    if (!latestTask || !latestAttachment
+      || latestAttachment.storageGeneration !== payload.attachment.storageGeneration) {
       return this.deferAttachmentReplayFence(action, payload);
     }
     if (this.isDeletedLocalAttachment(latestAttachment)) {
@@ -464,6 +468,7 @@ export class ActionQueueAttachmentProcessorsService implements OnDestroy {
       projectId: payload.projectId,
       taskId: payload.taskId,
       attachmentId: payload.attachment.id,
+      storageGeneration: payload.attachment.storageGeneration,
       fileName: payload.fileName,
     });
     try {

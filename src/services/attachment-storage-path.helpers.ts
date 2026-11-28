@@ -4,6 +4,7 @@ export interface AttachmentStoragePathInput {
   taskId: string;
   attachmentId: string;
   fileName: string;
+  storageGeneration?: string;
 }
 
 export function sanitizeAttachmentPathSegment(segment: string): string {
@@ -33,5 +34,10 @@ export function buildAttachmentStoragePath(input: AttachmentStoragePathInput): s
     throw new Error('Invalid attachment storage path extension');
   }
 
-  return `${input.userId}/${input.projectId}/${input.taskId}/${input.attachmentId}.${fileExt}`;
+  const generation = input.storageGeneration;
+  if (generation !== undefined && !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(generation)) {
+    throw new Error('Invalid attachment storage generation');
+  }
+  const objectName = generation === undefined ? input.attachmentId : `${input.attachmentId}--${generation}`;
+  return `${input.userId}/${input.projectId}/${input.taskId}/${objectName}.${fileExt}`;
 }

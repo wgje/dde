@@ -11,9 +11,13 @@ export function isDeletedAttachment(attachment: Attachment): boolean {
   return !!attachment.deletedAt;
 }
 
-export function restoreDeletedAttachment(attachment: Attachment): Attachment {
-  const { deletedAt: _deletedAt, ...rest } = attachment as Attachment & { deletedAt?: string };
-  return rest as Attachment;
+export function restoreDeletedAttachment(attachment: Attachment, replacement?: Attachment): Attachment {
+  if (!attachment.deletedAt) return attachment;
+  if (!replacement || replacement.id !== attachment.id || !replacement.storageGeneration
+    || replacement.storageGeneration === attachment.storageGeneration || replacement.deletedAt) {
+    throw new Error('Restoring an attachment requires a new durable object generation');
+  }
+  return { ...replacement, createdAt: attachment.createdAt };
 }
 
 export function filterActiveAttachments(attachments: Attachment[]): Attachment[] {

@@ -31,6 +31,8 @@ export const ATTACHMENT_EXPORT_CONFIG = {
 
 export interface AttachmentManifest {
   id: string;
+  /** Source incarnation only; importing bytes always creates a new generation. */
+  storageGeneration?: string;
   taskIds: string[];
   projectIds: string[];
   name: string;

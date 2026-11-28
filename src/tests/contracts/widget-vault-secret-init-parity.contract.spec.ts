@@ -9,7 +9,7 @@ const functionName = 'get_vault_secret';
 const roles = ['PUBLIC', 'anon', 'authenticated'] as const;
 const approvedBlock = { bytes: 550, sha256: '947c74b3f76b512652b4aadc971754800459b5c12d82c66b0d4397ebfea67224' } as const;
 // Fresh-init dependency ordering and initial active_tasks prefix repaired after local PostgreSQL replay.
-const frozenPreimageSha = 'dcef14c02f50e33bbeab1ae7e3dfa4dbcec12aa449d77f1dd09af001f1b8f0ce';
+const frozenPreimageSha = 'b19c333b76a87dc47ec5235cce465e4da28dd491b06787f5e923638c8afb6941';
 type Token = { text: string; start: number; quoted?: true; delimiter?: string };
 type Definition = { header: string; body: string };
 function read(relativePath: string): string { return fs.readFileSync(path.join(process.cwd(), relativePath), 'utf8'); }

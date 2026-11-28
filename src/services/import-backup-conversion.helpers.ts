@@ -4,7 +4,9 @@ import type {
   BackupPendingAttachmentUpload,
   BackupTask,
 } from '../../supabase/functions/_shared/backup-utils';
-import type { SavePendingAttachmentUploadInput } from './attachment-upload-outbox.service';
+import type { Attachment } from '../models';
+import { buildAttachmentStoragePath } from './attachment-storage-path.helpers';
+import type { PendingAttachmentUploadRecovery, SavePendingAttachmentUploadInput } from './attachment-upload-outbox.service';
 import type { DeadLetterItem, QueuedAction } from './action-queue.types';
 import {
   extractBackupActionQueueActions,
@@ -489,8 +491,60 @@ function prepareAttachmentUploadItems(
       throw invalidAttachmentUploadOutbox(`row ${index} has invalid base64`);
     }
     if (blob.size !== size) throw invalidAttachmentUploadOutbox(`row ${index} size does not match bytes`);
-    return { ownerUserId, operationId, attachmentId, blobKey, fileName, mimeType, size, createdAt, blob };
+    const recovery = parseAttachmentUploadRecovery(candidate['recovery'], {
+      ownerUserId, operationId, attachmentId, blobKey, fileName, mimeType, size,
+    });
+    return { ownerUserId, operationId, attachmentId, blobKey, fileName, mimeType, size, createdAt, blob,
+      ...(recovery ? { recovery } : {}) };
+
   });
+}
+
+function parseAttachmentUploadRecovery(
+  candidate: unknown,
+  identity: { ownerUserId: string; operationId: string; attachmentId: string; blobKey: string; fileName: string; mimeType: string; size: number },
+): PendingAttachmentUploadRecovery | undefined {
+  if (candidate === undefined) return undefined;
+  if (!isUnknownRecord(candidate) || candidate['operationId'] !== identity.operationId
+    || !isUnknownRecord(candidate['payload'])) throw invalidAttachmentUploadOutbox('invalid recovery envelope');
+  const payload = candidate['payload'];
+  const attachment = payload['attachment'];
+  if (!isUnknownRecord(attachment) || !isRecoverableAttachment(attachment, identity)
+    || !recoveryPayloadMatchesBlob(payload, identity)) {
+    throw invalidAttachmentUploadOutbox('recovery identity does not match its Blob');
+  }
+  const projectId = payload['projectId'];
+  const taskId = payload['taskId'];
+  if (!isNonEmptyString(projectId) || !isNonEmptyString(taskId)) throw invalidAttachmentUploadOutbox('missing recovery target');
+  const generation = attachment['storageGeneration'];
+  if (generation !== undefined && typeof generation !== 'string') throw invalidAttachmentUploadOutbox('invalid storage generation');
+  buildAttachmentStoragePath({ userId: identity.ownerUserId, projectId, taskId,
+    attachmentId: identity.attachmentId, fileName: identity.fileName, storageGeneration: generation });
+  return { operationId: identity.operationId, payload: {
+    attachment: attachment as unknown as Attachment,
+    blobKey: identity.blobKey, fileName: identity.fileName, mimeType: identity.mimeType,
+    projectId, taskId, userId: identity.ownerUserId,
+    ...(payload['sourceUserId'] === undefined ? {} : { sourceUserId: identity.ownerUserId }),
+  } };
+}
+
+function isRecoverableAttachment(
+  attachment: Record<string, unknown>,
+  identity: { attachmentId: string; fileName: string; size: number },
+): boolean {
+  return attachment['id'] === identity.attachmentId
+    && attachment['name'] === identity.fileName && attachment['size'] === identity.size
+    && typeof attachment['url'] === 'string' && isNonEmptyString(attachment['createdAt'])
+    && ['file', 'document', 'image', 'link'].includes(String(attachment['type']));
+}
+function recoveryPayloadMatchesBlob(
+  payload: Record<string, unknown>,
+  identity: { ownerUserId: string; blobKey: string; fileName: string; mimeType: string },
+): boolean {
+  return payload['blobKey'] === identity.blobKey && payload['fileName'] === identity.fileName
+    && payload['mimeType'] === identity.mimeType && payload['userId'] === identity.ownerUserId
+    && (payload['sourceUserId'] === undefined || payload['sourceUserId'] === identity.ownerUserId)
+    && isNonEmptyString(payload['projectId']) && isNonEmptyString(payload['taskId']);
 }
 
 function isUnknownRecord(value: unknown): value is Record<string, unknown> {
@@ -732,6 +786,10 @@ function toExportAttachment(attachment: unknown): ExportAttachment {
     size: Number(rawAttachment['size'] ?? 0),
     mimeType: String(rawAttachment['mimeType'] ?? rawAttachment['mime_type'] ?? ''),
     type: rawAttachment['type'] as ExportAttachment['type'],
+    ...(rawAttachment['storageGeneration'] !== undefined ? { storageGeneration: rawAttachment['storageGeneration'] as string } : {}),
+    ...(rawAttachment['deletedAt'] !== undefined ? { deletedAt: rawAttachment['deletedAt'] as string } : {}),
+    ...(rawAttachment['createdAt'] !== undefined ? { createdAt: rawAttachment['createdAt'] as string } : {}),
+    ...(rawAttachment['url'] !== undefined ? { url: rawAttachment['url'] as string } : {}),
   };
 }
 

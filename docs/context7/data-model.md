@@ -223,3 +223,11 @@ A signed-URL generation failure after Storage upload does not issue an immediate
 ## Attachment cleanup checkpoint semantics (2026-11-29)
 
 The cleanup Edge Function treats cleanup_logs checkpoint persistence as required maintenance state. If the checkpoint insert fails, the function returns 503 and does not report a successful scan/cursor advance; this prevents a silent cursor stall after the first page. Storage deletion remains claim-token guarded and retryable.
+
+## Attachment storage generations (2026-11-29)
+
+`Attachment.storageGeneration` identifies one immutable Storage object incarnation while the attachment entity ID remains stable. New uploads, retries, imports, and restores persist one UUID generation before uploading and reuse it for every replay. A restore uploads to the new generation before publishing active metadata; it never reactivates the retired object path. Legacy attachments without this field continue to resolve to the legacy `{attachmentId}.{ext}` path. Cleanup and purge receipts carry the exact generation-bound path, so an old worker cannot delete a later restored upload. Export and backup round trips preserve the field, while legacy payloads remain readable.
+
+## Attachment storage generations (2026-11-29)
+
+`Attachment.storageGeneration` identifies one immutable Storage object incarnation while the attachment entity ID remains stable. New uploads, retries, imports, and restores persist one UUID generation before uploading and reuse it for every replay. A restore uploads to the new generation before publishing active metadata; it never reactivates the retired object path. Legacy attachments without this field continue to resolve to the legacy `{attachmentId}.{ext}` path. Cleanup and purge receipts carry the exact generation-bound path, so an old worker cannot delete a later restored upload. Export and backup round trips preserve the field, while legacy payloads remain readable.

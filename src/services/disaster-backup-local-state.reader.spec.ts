@@ -874,6 +874,18 @@ describe('DisasterBackupLocalStateReader', () => {
     });
   });
 
+  it('exports the exact queued recovery envelope including immutable object generation', async () => {
+    const recovery = { operationId: 'op-1', payload: { attachment: {
+      id: 'attachment-1', storageGeneration: '11111111-1111-4111-8111-111111111111',
+    } } };
+    const reader = createReader({ attachmentUploadOutbox: { listPendingUploads: vi.fn().mockResolvedValue([{
+      ownerUserId: 'user-1', operationId: 'op-1', attachmentId: 'attachment-1', blobKey: 'attachment-1',
+      fileName: 'file.txt', mimeType: 'text/plain', size: 2, createdAt: '2026-06-18T00:00:00.000Z',
+      blob: new Blob(['NF']), recovery,
+    }]) } });
+    expect((await reader.readLocalState('user-1', new Set(['project-1']))).attachmentUploadOutbox?.[0].recovery).toEqual(recovery);
+  });
+
   it('serializes pending attachment upload blobs when an outbox is available', async () => {
     const listPendingUploads = vi.fn().mockResolvedValue([{
       ownerUserId: 'user-1',

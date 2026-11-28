@@ -537,3 +537,5 @@ deleted 排除和 anon 无 EXECUTE；生产 DDL 之后仍需回读版本和 boun
 函数的安全边界：无 secret 返回 `503`；checkpoint 写入失败返回 `503` 且不会伪报成功或推进游标；每次最多扫描 500 个任务、处理 100 个 outbox jobs。未配置 Vault/cron 时，附件清理调度状态必须标记为 `UNVERIFIED`，不能描述为已自动回收。
 
 回滚时先停用 cron，再保留 `attachment_cleanup_jobs` 和 `cleanup_logs`，不要删除 outbox 或 Storage 对象；恢复 cron 前重新核对函数版本、secret 名称和最近一次 checkpoint。
+
+附件对象恢复必须先上传到新的 `storageGeneration` 路径，再发布去掉 `deletedAt` 的 metadata；不要原地复用已进入 cleanup outbox 的旧路径。迁移 `20261129110000_attachment_storage_generation_paths.sql` 只改变 purge 返回的删除路径并保留旧附件兼容，应用前需在合成库验证旧 worker、新恢复对象和跨代重放的隔离。

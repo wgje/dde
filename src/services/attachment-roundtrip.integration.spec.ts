@@ -277,6 +277,7 @@ describe('Attachment Export/Import Roundtrip', () => {
     ];
     const identity = await resumeService.buildPackageIdentity('project-1', items);
     const expectedTask2OperationId = 'attachment-import:' + identity.packageDigest + ':1:roundtrip-att-2';
+    const observedGenerations = new Map<string, Array<string | undefined>>();
     const observedOperationIds = new Map<string, string[]>();
     let failSecondItem = true;
     mockAttachmentService.uploadFile.mockImplementation(async (
@@ -285,6 +286,7 @@ describe('Attachment Export/Import Roundtrip', () => {
       const [, , taskId, , options] = args;
       const operationId = options?.operationId ?? '';
       observedOperationIds.set(taskId, [...(observedOperationIds.get(taskId) ?? []), operationId]);
+      observedGenerations.set(taskId, [...(observedGenerations.get(taskId) ?? []), options?.storageGeneration]);
       if (taskId === 'task-2' && failSecondItem) {
         return { success: false, error: '进程中断' };
       }
@@ -314,6 +316,8 @@ describe('Attachment Export/Import Roundtrip', () => {
 
     const checkpoint = await resumeService.readCheckpoint('user-1', 'project-1', identity.packageDigest);
     expect(checkpoint?.items.map(item => item.status)).toEqual(['completed', 'failed']);
+    expect(checkpoint?.items[1].storageGeneration).toBe(observedGenerations.get('task-2')?.[0]);
+    expect(checkpoint?.items[1].storageGeneration).toBeTruthy();
 
     failSecondItem = false;
     const callsBeforeResume = mockAttachmentService.uploadFile.mock.calls.length;
@@ -322,7 +326,8 @@ describe('Attachment Export/Import Roundtrip', () => {
     expect(resumed.success).toBe(true);
     expect(resumed.imported).toBe(2);
     expect(mockAttachmentService.uploadFile.mock.calls.length - callsBeforeResume).toBe(1);
-    expect(observedOperationIds.get('task-2')).toEqual([expectedTask2OperationId, expectedTask2OperationId]);
+    expect(new Set(observedGenerations.get('task-2')).size).toBe(1);
+    expect(observedOperationIds.get('task-2')).toEqual([`${expectedTask2OperationId}:${checkpoint?.items[1].storageGeneration}`, `${expectedTask2OperationId}:${checkpoint?.items[1].storageGeneration}`]);
     expect(await resumeService.readCheckpoint('user-1', 'project-1', identity.packageDigest)).toBeNull();
   });
 });

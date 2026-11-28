@@ -24,6 +24,11 @@ const mockLoggerCategory = {
 describe('AttachmentService', () => {
   let service: AttachmentService;
   let destroyService: () => void = () => undefined;
+  let restoreOutbox: {
+    savePendingUpload: ReturnType<typeof vi.fn>;
+    listPendingUploads: ReturnType<typeof vi.fn>;
+    matchesPendingUploadForReplay: ReturnType<typeof vi.fn>;
+  };
   type AttachmentServicePrivate = {
     urlRefreshTimer: ReturnType<typeof setInterval> | null;
     startUrlRefreshMonitor: () => void;
@@ -54,6 +59,12 @@ describe('AttachmentService', () => {
       checkBeforeDownload: vi.fn().mockResolvedValue({ success: true }),
     };
 
+    restoreOutbox = {
+      savePendingUpload: vi.fn().mockResolvedValue(undefined),
+      listPendingUploads: vi.fn().mockResolvedValue([]),
+      matchesPendingUploadForReplay: vi.fn((...args: Parameters<AttachmentUploadOutboxService['matchesPendingUploadForReplay']>) =>
+        new AttachmentUploadOutboxService().matchesPendingUploadForReplay(...args)),
+    };
     const destroyCallbacks: Array<() => void> = [];
     const injector = Injector.create({
       providers: [
@@ -63,7 +74,7 @@ describe('AttachmentService', () => {
         { provide: FileTypeValidatorService, useValue: { validate: vi.fn().mockReturnValue({ ok: true }), validateFile: vi.fn().mockResolvedValue({ valid: true }) } },
         { provide: VirusScanService, useValue: mockVirusScan },
         { provide: ActionQueueService, useValue: { enqueueDurably: vi.fn().mockResolvedValue('queued') } },
-        { provide: AttachmentUploadOutboxService, useValue: { savePendingUpload: vi.fn().mockResolvedValue(undefined) } },
+        { provide: AttachmentUploadOutboxService, useValue: restoreOutbox },
         { provide: AttachmentCleanupOutboxService, useValue: { enqueuePaths: vi.fn().mockResolvedValue([]), removePendingCleanups: vi.fn() } },
         {
           provide: DestroyRef,
@@ -120,15 +131,74 @@ describe('AttachmentService', () => {
       expect(deleted.deletedAt).toBeDefined();
     });
 
-    it('恢复删除', () => {
+    it('恢复删除只在新 generation 的上传意图已持久化后发布', async () => {
       const att: Attachment = {
         id: 'a1', type: 'file', name: 'test.txt',
         url: 'https://example.com/test.txt', createdAt: new Date().toISOString(),
         deletedAt: new Date().toISOString(),
       };
-      const restored = service.restoreDeleted(att);
-      expect(service.isDeleted(restored)).toBe(false);
-      expect(restored.deletedAt).toBeUndefined();
+      vi.spyOn(service, 'downloadFile').mockResolvedValue(new Blob(['restored']));
+      const upload = vi.spyOn(service, 'uploadFile');
+      const result = await service.restoreDeleted('owner', 'project', 'task', att);
+      expect(result.success).toBe(true);
+      if (!result.success) return;
+      expect(service.isDeleted(result.attachment)).toBe(false);
+      expect(result.attachment.storageGeneration).toBeTruthy();
+      expect(result.attachment.id).toBe(att.id);
+      expect(result.attachment).toEqual((await upload.mock.results[0].value).attachment);
+      expect(att.deletedAt).toBeDefined();
+    });
+  });
+
+  describe('restore generation failure safety', () => {
+    const deleted: Attachment = {
+      id: 'same-entity', type: 'file', name: 'file.txt', url: 'signed-old',
+      createdAt: '2026-01-01T00:00:00.000Z', deletedAt: '2026-01-02T00:00:00.000Z',
+      storageGeneration: '11111111-1111-4111-8111-111111111111',
+    };
+    it('restores a local pending Blob offline into a distinct durable generation', async () => {
+      const local = { ...deleted, mimeType: 'text/plain', size: 2, url: 'nanoflow-local-attachment://same-entity' };
+      const { deletedAt: _deletedAt, ...oldPayloadAttachment } = local;
+      restoreOutbox.listPendingUploads.mockResolvedValue([{
+        ownerUserId: 'owner', operationId: 'old-op', attachmentId: local.id, blobKey: local.id,
+        fileName: local.name, mimeType: 'text/plain', size: 2, createdAt: local.createdAt,
+        blob: new Blob(['NF'], { type: 'text/plain' }),
+        recovery: { operationId: 'old-op', payload: { attachment: oldPayloadAttachment,
+          blobKey: local.id, fileName: local.name, mimeType: 'text/plain',
+          userId: 'owner', sourceUserId: 'owner', projectId: 'project', taskId: 'task' } },
+      }]);
+      const download = vi.spyOn(service, 'downloadFile');
+      const result = await service.restoreDeleted('owner', 'project', 'task', local);
+      expect(result.success).toBe(true);
+      if (!result.success) return;
+      expect(result.attachment.id).toBe(local.id);
+      expect(result.attachment.storageGeneration).not.toBe(local.storageGeneration);
+      expect(result.attachment.createdAt).toBe(local.createdAt);
+      expect(download).not.toHaveBeenCalled();
+      expect(restoreOutbox.savePendingUpload.mock.calls[0][0].recovery.payload.attachment).toEqual(result.attachment);
+    });
+    it('retains the original deletion evidence if the source object is already gone', async () => {
+      vi.spyOn(service, 'downloadFile').mockResolvedValue(null);
+      const upload = vi.spyOn(service, 'uploadFile');
+      const before = JSON.stringify(deleted);
+      expect((await service.restoreDeleted('owner', 'project', 'task', deleted)).success).toBe(false);
+      expect(upload).not.toHaveBeenCalled();
+      expect(JSON.stringify(deleted)).toBe(before);
+    });
+    it('retains deleted metadata when durable queue persistence fails or is unknown', async () => {
+      vi.spyOn(service, 'downloadFile').mockResolvedValue(new Blob(['restored']));
+      vi.spyOn(service, 'uploadFile').mockResolvedValue({ success: false, error: 'persistence unknown' });
+      const before = JSON.stringify(deleted);
+      expect(await service.restoreDeleted('owner', 'project', 'task', deleted))
+        .toEqual({ success: false, error: 'persistence unknown' });
+      expect(JSON.stringify(deleted)).toBe(before);
+    });
+    it('checks the owner again after the source download before saving a new upload', async () => {
+      let current = true;
+      vi.spyOn(service, 'downloadFile').mockImplementation(async () => { current = false; return new Blob(['restored']); });
+      const upload = vi.spyOn(service, 'uploadFile');
+      expect((await service.restoreDeleted('owner', 'project', 'task', deleted, { isCurrent: () => current })).success).toBe(false);
+      expect(upload).not.toHaveBeenCalled();
     });
   });
 
@@ -494,11 +564,11 @@ describe('AttachmentService', () => {
       expect(enqueueCleanup).not.toHaveBeenCalled();
     });
 
-    it('后台重放遇到同一路径对象已存在时应继续生成签名 URL 并返回已上传附件', async () => {
+    it.each(['400', '409'])('后台重放遇到同一路径对象已存在 %s 时继续生成签名 URL', async statusCode => {
       const { FileTypeValidatorService } = await import('./file-type-validator.service');
       const { VirusScanService } = await import('./virus-scan.service');
       const duplicateObjectError = {
-        statusCode: '409',
+        statusCode,
         code: 'ResourceAlreadyExists',
         message: 'The resource already exists',
       };
@@ -739,6 +809,7 @@ describe('AttachmentService', () => {
       const { downloadService, download } = await createDownloadService();
       const attachment: Attachment = {
         id: 'att-1',
+        storageGeneration: '11111111-1111-4111-8111-111111111111',
         type: 'file',
         name: 'safe.pdf',
         url: 'https://example.com/safe.pdf',
@@ -754,6 +825,7 @@ describe('AttachmentService', () => {
 
       expect(result).toBeInstanceOf(Blob);
       expect(mockVirusScan.checkBeforeDownload).toHaveBeenCalledWith('scan-file-1', 'hash-1');
+      expect(download).toHaveBeenCalledWith('user1/proj1/task1/att-1--11111111-1111-4111-8111-111111111111.pdf');
       expect(download).toHaveBeenCalledTimes(1);
     });
 

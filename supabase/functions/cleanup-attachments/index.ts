@@ -40,6 +40,7 @@ interface TaskCleanupState {
 interface TaskAttachment {
   id: string;
   name: string;
+  storageGeneration?: string;
   deletedAt?: string;
 }
 
@@ -391,14 +392,24 @@ Deno.serve(async (req: Request) => {
             continue;
           }
 
-          // 过期的软删除附件
+          if (attachment.storageGeneration !== undefined
+            && (!isUuidLike(attachment.storageGeneration) || attachment.storageGeneration[14] !== '4')) {
+            console.warn("Skipping attachment cleanup row with invalid storage generation");
+            remainingAttachments.push(attachment);
+            continue;
+          }
+
+          // Keep the exact immutable object incarnation captured in metadata.
           const fileExt = sanitizePathSegment(attachment.name.split(".").pop() || "bin");
+          const objectId = attachment.storageGeneration === undefined
+            ? attachment.id
+            : `${attachment.id}--${attachment.storageGeneration}`;
           expiredAttachments.push({
             taskId: task.id,
             projectId: task.project_id,
             ownerId,
             attachmentId: attachment.id,
-            fileName: `${attachment.id}.${fileExt}`,
+            fileName: `${objectId}.${fileExt}`,
             deletedAt: attachment.deletedAt,
           });
         } else {

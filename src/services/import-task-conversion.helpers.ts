@@ -51,6 +51,8 @@ export function convertExportTaskToTask(
       type: attachment.type ?? inferAttachmentType(attachment.mimeType ?? 'application/octet-stream'),
       url: '',
       thumbnailUrl: attachment.thumbnailUrl,
+      ...(attachment.storageGeneration !== undefined ? { storageGeneration: attachment.storageGeneration } : {}),
+      ...(attachment.deletedAt !== undefined ? { deletedAt: attachment.deletedAt } : {}),
       createdAt: attachment.createdAt ?? now,
     })),
   };

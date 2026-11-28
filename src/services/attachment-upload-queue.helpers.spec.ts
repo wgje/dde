@@ -12,6 +12,27 @@ import {
 } from './attachment-upload-queue.helpers';
 
 describe('attachment-upload-queue.helpers', () => {
+  it('durably captures a fresh object generation and reuses it on every replay', async () => {
+    const file = new File(['restored'], 'file.txt', { type: 'text/plain' });
+    const input = { attachmentId: 'same-entity', file, userId: 'owner', projectId: 'project', taskId: 'task' };
+    const first = createAttachmentUploadContext(input);
+    const second = createAttachmentUploadContext(input);
+    expect(first.filePath).not.toBe(second.filePath);
+    const savePendingUpload = vi.fn().mockResolvedValue(undefined);
+    const enqueueDurably = vi.fn().mockResolvedValue('queued');
+    const result = await queuePendingLocalAttachmentUpload({
+      ...input, context: first, actionQueue: { enqueueDurably },
+      uploadOutbox: { savePendingUpload, removePendingUpload: vi.fn() }, updateProgress: vi.fn(),
+    });
+    expect(result.success).toBe(true);
+    const payload = enqueueDurably.mock.calls[0][0].payload;
+    expect(payload.attachment.storageGeneration).toBeTruthy();
+    expect(savePendingUpload.mock.calls[0][0].recovery.payload.attachment.storageGeneration)
+      .toBe(payload.attachment.storageGeneration);
+    expect(createAttachmentUploadContextForPayload(payload).filePath).toBe(first.filePath);
+    expect(createAttachmentUploadContextForPayload(payload).filePath).toBe(first.filePath);
+  });
+
   it('creates pending scan metadata for locally deferred uploads', () => {
     const metadata = createPendingAttachmentScanMetadata('2026-06-13T00:00:00.000Z');
 
@@ -93,7 +114,7 @@ describe('attachment-upload-queue.helpers', () => {
 
     expect(context).toEqual(expect.objectContaining({
       attachmentId: 'attachment-1',
-      filePath: 'user-1/project-1/task-1/attachment-1.pdf',
+      filePath: expect.stringMatching(/^user-1\/project-1\/task-1\/attachment-1--[0-9a-f-]+\.pdf$/),
       remoteUploadDeferred: false,
     }));
     expect(context.abortController).toBeInstanceOf(AbortController);

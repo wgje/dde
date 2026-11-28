@@ -263,6 +263,8 @@ export interface BackupPendingAttachmentUpload {
   createdAt: string;
   encoding: 'base64';
   blobBase64: string;
+  /** Exact replay envelope, kept structural at the Edge boundary. */
+  recovery?: { operationId: string; payload: unknown };
 }
 
 export interface BackupDataSafetySnapshot {

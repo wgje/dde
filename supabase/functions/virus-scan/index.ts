@@ -126,6 +126,7 @@ interface RescanTaskRow {
 interface RescanTaskAttachment {
   id: string;
   name: string;
+  storageGeneration?: string;
   scanMetadata?: { fileId?: string };
 }
 
@@ -1051,7 +1052,10 @@ function findAttachmentByScanFileId(attachments: unknown, fileId: string): Resca
     const name = readStringField(raw, 'name');
     if (!id || !name) continue;
 
-    return { id, name };
+    const generation = (raw as Record<string, unknown>)['storageGeneration'];
+    if (generation === undefined) return { id, name };
+    if (!isUuidLike(generation) || generation[14] !== '4') return null;
+    return { id, name, storageGeneration: generation };
   }
 
   return null;
@@ -1104,8 +1108,11 @@ async function locateRescanStorageTarget(
     return null;
   }
 
+  const objectId = attachment.storageGeneration === undefined
+    ? attachment.id
+    : `${attachment.id}--${attachment.storageGeneration}`;
   return {
-    storagePath: `${userId}/${taskRow.project_id}/${taskRow.id}/${attachment.id}.${fileExt}`,
+    storagePath: `${userId}/${taskRow.project_id}/${taskRow.id}/${objectId}.${fileExt}`,
     filename: attachment.name,
   };
 }

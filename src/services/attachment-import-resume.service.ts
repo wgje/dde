@@ -29,6 +29,7 @@ export interface AttachmentImportPackageIdentity {
 
 export interface AttachmentImportCheckpointItem extends AttachmentImportSourceDescriptor {
   operationId: string;
+  storageGeneration?: string;
   status: AttachmentImportCheckpointItemStatus;
   error?: string;
   queuedUpload?: {
@@ -146,11 +147,13 @@ export class AttachmentImportResumeService {
       createdAt: now,
       updatedAt: now,
       state: 'active',
-      items: identity.descriptors.map(descriptor => ({
-        ...descriptor,
-        operationId: buildOperationId(identity.packageDigest, descriptor),
-        status: descriptor.dataDigest === 'missing' ? 'skipped' : 'pending',
-      })),
+      items: identity.descriptors.map(descriptor => {
+        const storageGeneration = crypto.randomUUID();
+        return { ...descriptor, storageGeneration,
+          operationId: buildOperationId(identity.packageDigest, descriptor, storageGeneration),
+          status: descriptor.dataDigest === 'missing' ? 'skipped' : 'pending',
+        };
+      }),
     };
   }
 
@@ -166,7 +169,7 @@ export class AttachmentImportResumeService {
       const descriptor = identity.descriptors[index];
       return descriptor !== undefined
         && canonicalize(toDescriptor(item)) === canonicalize(descriptor)
-        && item.operationId === buildOperationId(identity.packageDigest, descriptor);
+        && matchesOperationId(identity.packageDigest, item);
     });
   }
 
@@ -387,8 +390,13 @@ function buildItemKey(index: number, projectId: string, taskId: string, attachme
   return `${index}:${projectId}:${taskId}:${attachmentId}`;
 }
 
-function buildOperationId(packageDigest: string, descriptor: AttachmentImportSourceDescriptor): string {
-  return `attachment-import:${packageDigest}:${descriptor.index}:${encodeURIComponent(descriptor.attachmentId)}`;
+function buildOperationId(packageDigest: string, descriptor: AttachmentImportSourceDescriptor, storageGeneration?: string): string {
+  const base = `attachment-import:${packageDigest}:${descriptor.index}:${encodeURIComponent(descriptor.attachmentId)}`;
+  return storageGeneration ? `${base}:${storageGeneration}` : base;
+}
+function matchesOperationId(packageDigest: string, item: AttachmentImportCheckpointItem): boolean {
+  return item.operationId === buildOperationId(packageDigest, item, item.storageGeneration)
+    || item.operationId === buildOperationId(packageDigest, item);
 }
 
 function toDescriptor(item: AttachmentImportCheckpointItem): AttachmentImportSourceDescriptor {
@@ -449,7 +457,7 @@ function isCheckpoint(candidate: unknown): candidate is AttachmentImportCheckpoi
   const packageDigest = value.packageDigest;
   return value.items.every(item => {
     if (!isCheckpointItem(item)) return false;
-    return item.operationId === buildOperationId(packageDigest, item)
+    return matchesOperationId(packageDigest, item)
       && (!item.queuedUpload || item.queuedUpload.ownerUserId === ownerUserId)
       && (!item.queuedUpload || item.queuedUpload.operationId === item.operationId)
       && (!item.queuedUpload || !item.attachment || item.queuedUpload.blobKey === item.attachment.id)
@@ -475,6 +483,7 @@ function isCheckpointItem(candidate: unknown): candidate is AttachmentImportChec
     || (value.zipPath !== null && typeof value.zipPath !== 'string')
     || !isNonEmptyString(value.dataDigest)
     || !isNonEmptyString(value.operationId)
+    || (value.storageGeneration !== undefined && !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value.storageGeneration))
     || (value.status !== 'pending'
       && value.status !== 'in-progress'
       && value.status !== 'completed'

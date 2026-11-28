@@ -464,6 +464,17 @@ export class AttachmentImportService {
       }
 
       for (const workItem of batch) {
+        if (workItem.checkpointItem.compensationStatus === 'completed') {
+          const generation = crypto.randomUUID();
+          const checkpoint = workItem.checkpointItem;
+          checkpoint.storageGeneration = generation;
+          checkpoint.operationId = `attachment-import:${run.checkpoint.packageDigest}:${checkpoint.index}:${encodeURIComponent(checkpoint.attachmentId)}:${generation}`;
+          delete checkpoint.queuedUpload;
+          delete checkpoint.pendingUpload;
+          delete checkpoint.attachment;
+          delete checkpoint.compensationStatus;
+        }
+        workItem.checkpointItem.storageGeneration ??= workItem.checkpointItem.attachment?.storageGeneration ?? crypto.randomUUID();
         workItem.checkpointItem.status = 'in-progress';
         delete workItem.checkpointItem.error;
       }
@@ -778,6 +789,7 @@ export class AttachmentImportService {
       file,
       {
         attachmentId: workItem.checkpointItem.attachment?.id ?? item.metadata.id,
+        storageGeneration: workItem.checkpointItem.storageGeneration,
         operationId: workItem.checkpointItem.operationId,
         ownerFence,
       },

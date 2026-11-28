@@ -36,6 +36,14 @@ describe('attachment-storage-path.helpers', () => {
     }
   });
 
+  it('keeps object generations separate while preserving the entity id', () => {
+    const base = { userId: 'owner', projectId: 'project', taskId: 'task', attachmentId: 'attachment', fileName: 'file.txt' };
+    expect(buildAttachmentStoragePath({ ...base, storageGeneration: '11111111-1111-4111-8111-111111111111' }))
+      .toBe('owner/project/task/attachment--11111111-1111-4111-8111-111111111111.txt');
+    expect(() => buildAttachmentStoragePath({ ...base, storageGeneration: '../retired' }))
+      .toThrow('Invalid attachment storage generation');
+  });
+
   it('构建统一附件存储路径并清洗扩展名', () => {
     expect(buildAttachmentStoragePath({
       userId: 'user-1',

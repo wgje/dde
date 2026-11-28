@@ -29,10 +29,15 @@ describe('attachment-soft-delete.helpers', () => {
     });
   });
 
+  it('refuses metadata-only restoration to an object that a stale cleaner can delete', () => {
+    expect(() => restoreDeletedAttachment(attachment({ deletedAt: '2026-01-02T00:00:00.000Z' })))
+      .toThrow('Restoring an attachment requires a new durable object generation');
+  });
+
   it('恢复附件时移除 deletedAt', () => {
     const restored = restoreDeletedAttachment(attachment({
       deletedAt: '2026-01-02T00:00:00.000Z',
-    }));
+    }), { ...attachment(), storageGeneration: '11111111-1111-4111-8111-111111111111' });
 
     expect(isDeletedAttachment(restored)).toBe(false);
     expect(restored.deletedAt).toBeUndefined();

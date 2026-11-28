@@ -75,6 +75,20 @@ describe('virus-scan rescan real-scan contract', () => {
     expect(downloads).toEqual([`${userId}/${projectId}/${taskId}/${attachmentId}.pdf`]);
   });
 
+  it('hash verification downloads the exact persisted object generation', async () => {
+    const generation = '88888888-8888-4888-8888-888888888888';
+    const scannedHash = createHash('sha256').update('scanned-bytes').digest('hex');
+    const { client, downloads } = createMockRescanClient({
+      scanRecord: { file_id: fileId, file_hash: scannedHash },
+      taskRow: { ...taskRow, attachments: [{ ...taskRow.attachments[1], storageGeneration: generation }] },
+      download: { data: new Blob(['scanned-bytes']), error: null },
+    });
+    helpers.__rescanTestState.client = client;
+    const response = await helpers.handleHashVerification({ action: 'verify-hash', fileId, expectedHash: scannedHash }, userId, {});
+    expect((await response.json()).valid).toBe(true);
+    expect(downloads).toEqual([`${userId}/${projectId}/${taskId}/${attachmentId}--${generation}.pdf`]);
+  });
+
   it('performs a real rescan: downloads the stored file, scans it, and persists the clean result', async () => {
     const fetchMock = vi.fn(async () => clamAvResponse({
       infected: false,

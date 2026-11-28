@@ -23,13 +23,8 @@ export class StartupFontSchedulerService {
 
   private readonly enhancedFontLoadedSignal = signal(false);
   private readonly fontStylesheetName = 'lxgw-wenkai-screen.css';
-  /**
-   * CDN 补充字体 CSS：包含 97 个子集，覆盖自托管 14 个子集之外的所有 unicode 范围。
-   * 浏览器根据 unicode-range 按需下载，不会加载未使用的子集。
-   * ServiceWorker 已配置缓存此 CDN（365d, performance 策略），首次加载后离线可用。
-   */
-  private readonly cdnFontStylesheetUrl =
-    'https://cdn.jsdelivr.net/npm/lxgw-wenkai-screen-webfont@1.7.0/lxgwwenkaiscreen.css';
+  /** Supplementary glyphs use the same origin and lazy SW asset group as startup fonts. */
+  private readonly supplementalFontStylesheet = 'lxgw-wenkai-screen-supplement.css';
 
   private initialized = false;
   private loading = false;
@@ -64,8 +59,8 @@ export class StartupFontSchedulerService {
     if (this.isFontStylesheetPresent()) {
       this.initialized = true;
       this.enhancedFontLoadedSignal.set(true);
-      // 本地字体 CSS 已存在（SW 缓存命中等），仍需注入 CDN 补充字体
-      this.injectCdnFallbackStylesheet();
+      // Startup CSS already exists; keep supplementary glyph coverage on the same origin.
+      this.injectSupplementStylesheet();
       return;
     }
 
@@ -204,8 +199,8 @@ export class StartupFontSchedulerService {
     const existingLink = this.getExistingStylesheetLink();
     if (existingLink) {
       this.enhancedFontLoadedSignal.set(true);
-      // 本地字体已通过其他路径加载，仍需补充 CDN 子集
-      this.injectCdnFallbackStylesheet();
+      // Startup CSS is already present; load the remaining local subsets.
+      this.injectSupplementStylesheet();
       return;
     }
 
@@ -312,8 +307,8 @@ export class StartupFontSchedulerService {
       this.loading = false;
       this.enhancedFontLoadedSignal.set(true);
       this.logger.debug('增强字体已加载', { trigger, href });
-      // 自托管字体加载成功后，注入 CDN 补充字体覆盖剩余 83 个子集（168 个缺失字符）
-      this.injectCdnFallbackStylesheet();
+      // Load the remaining subsets only after startup font styles are ready.
+      this.injectSupplementStylesheet();
     };
 
     link.onerror = () => {
@@ -329,24 +324,20 @@ export class StartupFontSchedulerService {
   }
 
   /**
-   * 注入 CDN 补充字体样式表（非渲染阻塞）。
-   * 自托管仅包含 14 个高频子集，CDN CSS 包含全部 97 个子集。
-   * 浏览器根据 unicode-range 只下载页面实际用到的子集文件。
-   * 插入顺序：CDN <link> 在本地 <link> 之后，确保本地子集优先匹配。
-   * 使用 media="print" → "all" 技巧避免阻塞渲染，字体异步加载。
-   * CDN 加载失败不影响核心体验，仅少数低频字符回退为系统字体。
+   * Supplementary faces retain the original unicode ranges and load only used glyphs.
+   * Same-origin files avoid per-glyph failures when a third-party CDN is unavailable.
    */
-  private injectCdnFallbackStylesheet(): void {
+  private injectSupplementStylesheet(): void {
     if (typeof document === 'undefined') return;
 
     // 避免重复注入
-    const existing = document.querySelector('link[data-nanoflow-cdn-font]');
+    const existing = document.querySelector('link[data-nanoflow-supplement-font]');
     if (existing) return;
 
     const link = document.createElement('link');
     link.rel = 'stylesheet';
-    link.href = this.cdnFontStylesheetUrl;
-    link.setAttribute('data-nanoflow-cdn-font', 'true');
+    link.href = new URL(`fonts/${this.supplementalFontStylesheet}`, document.baseURI).toString();
+    link.setAttribute('data-nanoflow-supplement-font', 'true');
     // 非阻塞加载：media="print" 让浏览器异步下载 CSS，加载完成后切换到 "all"
     link.media = 'print';
     this.pendingStylesheetLinks.add(link);
@@ -356,14 +347,14 @@ export class StartupFontSchedulerService {
       this.pendingStylesheetLinks.delete(link);
       this.clearStylesheetLinkCallbacks(link);
       link.media = 'all';
-      this.logger.debug('CDN 补充字体样式已加载（覆盖额外 83 个子集）');
+      this.logger.debug('本地补充字体样式已加载（覆盖额外 83 个子集）');
     };
 
     link.onerror = () => {
       if (this.destroyed) return;
       this.pendingStylesheetLinks.delete(link);
       this.clearStylesheetLinkCallbacks(link);
-      this.logger.warn('CDN 补充字体加载失败（不影响核心体验，仅低频字符使用系统回退字体）');
+      this.logger.warn('本地补充字体样式加载失败，保留系统回退字体');
     };
 
     document.head.appendChild(link);
