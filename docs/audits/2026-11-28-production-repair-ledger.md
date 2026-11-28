@@ -48,3 +48,15 @@
 2. 部署后读回 `/version.json`、`_headers`、冷/热启动和登录，再做有界同步、双账号隔离与 Flow/Focus/录音 smoke。
 3. 目标项目应用两条前向迁移，读回 function/schema hash、migration ledger、owner isolation 和 rollback receipt。
 4. 另行处理 connection stale RPC、cleanup cursor/job scheduler、Auth 500 与 Storage cleanup/restore 竞争。
+
+## 2026-11-29 continuation receipt
+
+- 本地修复提交 `058671cdcc75d41101ff02ad34c123548d580220` 已推送到 `origin/main`，GitHub MCP 读回同一 SHA；工作树提交后保持 clean。
+- 该提交把附件 Storage 对象从可复用的 `attachmentId.ext` 扩展为可选不可复用的 `attachmentId--storageGeneration.ext`，覆盖上传、恢复、离线重放、导入/导出、备份、签名 URL、下载、硬删除、清理 Edge Function、病毒重扫和 purge receipt。旧附件无 generation 时仍走旧路径。
+- 已执行目标绑定 Supabase 前向迁移，工具生成的生产 ledger 版本为 `20261128185509`、名称 `attachment_storage_generation_paths_20261129`。函数 `public.purge_tasks_v3(uuid,uuid[])` 读回 `md5(pg_get_functiondef)=16a7613700b09414a54a2d2683f3bec0`，函数体包含 generation 路径分支；ACL 仍为 `postgres` 与 `service_role`，未新增 authenticated/anon execute。未修改业务行、Auth 用户、Storage 对象或清理队列。
+- 字体错误修复已提交：补充字体由 jsDelivr 改为同源 lazy WOFF2 资产（97 个子集完整覆盖）；本地字体合同、附件/恢复 focused tests 与完整 contracts 通过。
+- 直接生产只读 Ego 证据目录：`C:\Users\MI\AppData\Local\Temp\nanoflow-prod-ego-smoke-20261129-0220`。生产当前可进入主界面，`version.json` 仍为 `a8d21f9e...`；录音/专注交互触发后可挂载，Flow 可绘制，但当前窗口有 jsDelivr 字体失败记录，且显示 GoJS evaluation 水印。
+- 自动硬删除和附件 cleanup cron 继续关闭；旧客户端/旧备份仍可能重新引用已退休路径，服务端退休路径拒绝协议尚未完成。Focus 冲突记录继续保留在失败队列，未重试、删除或伪造成功。
+- `productionProof=false`、`productionWrites=0`（本次仅执行前向函数 DDL）、`NO_RELEASE`：GitHub Pages 自动上传仍按 workflow 设计暂停；生产构建/线上 SHA、冷启动、双账号隔离和 rollback 证据尚未闭合。
+- 修复了本机 GitHub 代理根因：移除 `D:\Code\dde\.git\config` 中失效的 `http.https://github.com/.proxy=127.0.0.1:7897`；直连 `git ls-remote origin main` 已成功。
+
