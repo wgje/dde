@@ -182,6 +182,37 @@ export function registerActionQueueStorageCoreSpecs(
       expect(service.hasDeadLetters()).toBe(false);
     });
 
+    it('dismissDeadLetter should preserve a remote-newer focus conflict at the service boundary', () => {
+      const service = context.getService();
+      const action = createMockAction({
+        id: 'preserved-focus-dismiss',
+        entityType: 'focus-session',
+        lastError: 'FOCUS_CONSOLE_SAVE_FAILED | 远端专注会话已更新，本地变更已保留等待处理',
+      });
+      service.moveToDeadLetter(action, 'remote-newer');
+
+      service.dismissDeadLetter(action.id);
+
+      expect(service.deadLetterQueue()).toHaveLength(1);
+      expect(service.deadLetterQueue()[0].action.id).toBe(action.id);
+    });
+
+    it('retryDeadLetter should preserve a remote-newer focus conflict at the service boundary', async () => {
+      const service = context.getService();
+      const ctx = context.getContext();
+      const action = createMockAction({
+        id: 'preserved-focus-retry',
+        entityType: 'focus-session',
+        lastError: 'FOCUS_CONSOLE_SAVE_FAILED | 远端专注会话已更新，本地变更已保留等待处理',
+      });
+      service.moveToDeadLetter(action, 'remote-newer');
+
+      await expect(service.retryDeadLetter(action.id)).resolves.toBe(false);
+
+      expect(service.deadLetterQueue()).toHaveLength(1);
+      expect(ctx.pendingActions()).toEqual([]);
+    });
+
     it('dismissDeadLetter should remove item when dead-letter save throws', () => {
       const service = context.getService();
       const action = createMockAction({ id: 'dismiss-save-throws' });
@@ -416,6 +447,22 @@ export function registerActionQueueStorageCoreSpecs(
 
       expect(service.deadLetterSize()).toBe(0);
       expect(service.hasDeadLetters()).toBe(false);
+    });
+
+    it('clearDeadLetterQueue should preserve remote-newer focus conflicts while clearing ordinary failures', () => {
+      const service = context.getService();
+      const preserved = createMockAction({
+        id: 'preserved-focus-clear',
+        entityType: 'focus-session',
+        lastError: 'FOCUS_CONSOLE_SAVE_FAILED | 远端专注会话已更新，本地变更已保留等待处理',
+      });
+      service.moveToDeadLetter(preserved, 'remote-newer');
+      service.moveToDeadLetter(createMockAction({ id: 'ordinary-clear' }), 'ordinary');
+
+      service.clearDeadLetterQueue();
+
+      expect(service.deadLetterQueue().map(item => item.action.id)).toEqual([preserved.id]);
+      expect(service.deadLetterSize()).toBe(1);
     });
 
     it('clearDeadLetterQueue should clear in-memory state when dead-letter save throws', () => {

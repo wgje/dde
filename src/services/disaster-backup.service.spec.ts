@@ -476,6 +476,51 @@ describe('DisasterBackupService', () => {
     expect(serialized.localState?.deadLetters).toEqual(deadLetters);
   });
 
+  it('exports a preserved remote-newer focus conflict without changing its identity', async () => {
+    resetActionQueueServiceMocks();
+    const focusAction: QueuedAction = {
+      id: 'focus-conflict-action',
+      operationId: 'focus-conflict-operation',
+      type: 'update',
+      entityType: 'focus-session',
+      entityId: 'focus-session-1',
+      payload: {
+        focusSession: {
+          id: 'focus-session-1',
+          userId: 'user-1',
+          startedAt: '2026-06-18T00:00:00.000Z',
+          endedAt: null,
+          snapshot: { taskId: 'task-1' },
+          updatedAt: '2026-06-18T00:01:00.000Z',
+        },
+      },
+      timestamp: 1,
+      retryCount: 0,
+      lastError: 'FOCUS_CONSOLE_SAVE_FAILED | 远端专注会话已更新，本地变更已保留等待处理',
+    };
+    localStorage.setItem(
+      `${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.user-1`,
+      JSON.stringify([{ action: focusAction, failedAt: '2026-06-18T00:00:00.000Z', reason: 'remote-newer' }]),
+    );
+
+    const payload = await createLocalBackupService().buildLocalPayload([createProject()], {
+      autoBackupEnabled: false,
+      autoBackupIntervalMs: 900000,
+    });
+    const exported = payload.localState?.deadLetters as DeadLetterItem[] | undefined;
+
+    expect(exported).toHaveLength(1);
+    expect(exported?.[0]).toMatchObject({
+      reason: 'remote-newer',
+      action: {
+        entityType: 'focus-session',
+        entityId: 'focus-session-1',
+        operationId: 'focus-conflict-operation',
+        lastError: expect.stringContaining('远端专注会话已更新'),
+      },
+    });
+  });
+
   it('keeps blocked owner dead-letter restore exportable with its operation identity', async () => {
     resetActionQueueServiceMocks();
     const destroyRef = createMockDestroyRef();

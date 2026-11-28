@@ -399,15 +399,20 @@ export class ActionQueueStorageService {
   // ========== 死信队列公共操作 ==========
 
   clearDeadLetterQueue(): void {
-    this.deadLetterQueue.set([]);
-    this.deadLetterSize.set(0);
-    this.saveDeadLetterMutationSafely('clear-dead-letter-queue');
-    this.syncSentryContextSafely('clear-dead-letter-queue');
+    const preserved = this.deadLetterQueue().filter(item => this.isPreservedRemoteFocusConflict(item));
+    this.deadLetterQueue.set(preserved);
+    this.deadLetterSize.set(preserved.length);
+    this.saveDeadLetterMutationSafely('clear-dead-letter-queue', {
+      preservedRemoteFocusConflicts: preserved.length,
+    });
+    this.syncSentryContextSafely('clear-dead-letter-queue', {
+      preservedRemoteFocusConflicts: preserved.length,
+    });
   }
 
   async retryDeadLetter(itemId: string): Promise<boolean> {
     const item = this.deadLetterQueue().find(d => d.action.id === itemId);
-    if (!item) return false;
+    if (!item || this.isPreservedRemoteFocusConflict(item)) return false;
 
     const resetAction = buildDeadLetterRetryAction(item.action, createSyncOperationId);
 
@@ -501,10 +506,18 @@ export class ActionQueueStorageService {
   }
 
   dismissDeadLetter(itemId: string): void {
+    const item = this.deadLetterQueue().find(candidate => candidate.action.id === itemId);
+    if (!item || this.isPreservedRemoteFocusConflict(item)) return;
+
     this.deadLetterQueue.update(q => q.filter(d => d.action.id !== itemId));
     this.deadLetterSize.set(this.deadLetterQueue().length);
     this.saveDeadLetterMutationSafely('dismiss-dead-letter', { actionId: itemId });
     this.syncSentryContextSafely('dismiss-dead-letter', { actionId: itemId });
+  }
+
+  private isPreservedRemoteFocusConflict(item: DeadLetterItem): boolean {
+    return item.action.entityType === 'focus-session'
+      && item.action.lastError?.includes('远端专注会话已更新，本地变更已保留等待处理') === true;
   }
 
   hasDeadLetters(): boolean {
