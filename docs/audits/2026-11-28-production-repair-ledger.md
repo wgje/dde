@@ -60,3 +60,12 @@
 - `productionProof=false`、`productionBusinessWrites=0`（本次执行了前向函数 DDL，但未写业务行/Auth/Storage/队列）、`NO_RELEASE`：GitHub Pages 自动上传仍按 workflow 设计暂停；生产构建/线上 SHA、冷启动、双账号隔离和 rollback 证据尚未闭合。
 - 修复了本机 GitHub 代理根因：移除 `D:\Code\dde\.git\config` 中失效的 `http.https://github.com/.proxy=127.0.0.1:7897`；直连 `git ls-remote origin main` 已成功。
 
+## 2026-11-29 post-deploy revalidation
+
+- `https://nanoflow.pages.dev/version.json` 现已读回 `gitSha=fcd232f0f04245f4c3375f0f55acdb2023374557`，`environment=production`，`deploymentTarget=production`，构建时间 `2026-11-28T19:00:56.656Z`。这证明本次 main push 已经进入生产构建/部署读回，不再只是远端提交证据。
+- Ego Lite 生产复测：主界面、项目导航、任务列表、录音组件、专注组件和 Flow 均可见；Flow 绘制了任务/小地图；页面正文不再包含 GoJS `evaluation` 水印。
+- 生产字体资源已读回同源 `/fonts/lxgw-wenkai-screen.css` 与 `/fonts/lxgw-wenkai-screen-supplement.css`；performance resource 中未出现 jsDelivr 字体 CSS 或字体文件请求。`cdn.jsdelivr.net` 仅保留 HTML 的 preconnect/dns-prefetch，不是字体加载请求。
+- 生产 smoke 窗口 2026-11-28T18:00Z 至 2026-11-29T03:00Z：`edge_logs=82`、`function_edge_logs=3`、`postgres_logs=6`，按当前日志属性聚合均未观察到 5xx；这是有界无观察结果，不是历史错误不存在证明。
+- 生产只读数据库复核：`attachment_cleanup_jobs=0`、带附件任务数 `0`、带 `deletedAt` 附件任务数 `0`；没有 `cleanup-attachments-daily`，现有三条通用 maintenance cron 保持不变。
+- 仍未解决的真实业务记录：1 条 Focus 云端较新冲突；本地快照和完整队列导出入口保留，未点击重试/删除。自动附件硬删除仍 HOLD；双账号隔离、完整冷启动和 rollback 证据仍未闭合，因此 `productionProof=false` 继续保持。
+
