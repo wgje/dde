@@ -57,6 +57,6 @@
 - 字体错误修复已提交：补充字体由 jsDelivr 改为同源 lazy WOFF2 资产（97 个子集完整覆盖）；本地字体合同、附件/恢复 focused tests 与完整 contracts 通过。
 - 直接生产只读 Ego 证据目录：`C:\Users\MI\AppData\Local\Temp\nanoflow-prod-ego-smoke-20261129-0220`。生产当前可进入主界面，`version.json` 仍为 `a8d21f9e...`；录音/专注交互触发后可挂载，Flow 可绘制，但当前窗口有 jsDelivr 字体失败记录，且显示 GoJS evaluation 水印。
 - 自动硬删除和附件 cleanup cron 继续关闭；旧客户端/旧备份仍可能重新引用已退休路径，服务端退休路径拒绝协议尚未完成。Focus 冲突记录继续保留在失败队列，未重试、删除或伪造成功。
-- `productionProof=false`、`productionWrites=0`（本次仅执行前向函数 DDL）、`NO_RELEASE`：GitHub Pages 自动上传仍按 workflow 设计暂停；生产构建/线上 SHA、冷启动、双账号隔离和 rollback 证据尚未闭合。
+- `productionProof=false`、`productionBusinessWrites=0`（本次执行了前向函数 DDL，但未写业务行/Auth/Storage/队列）、`NO_RELEASE`：GitHub Pages 自动上传仍按 workflow 设计暂停；生产构建/线上 SHA、冷启动、双账号隔离和 rollback 证据尚未闭合。
 - 修复了本机 GitHub 代理根因：移除 `D:\Code\dde\.git\config` 中失效的 `http.https://github.com/.proxy=127.0.0.1:7897`；直连 `git ls-remote origin main` 已成功。
 
