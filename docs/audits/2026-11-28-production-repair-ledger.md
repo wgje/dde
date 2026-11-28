@@ -79,3 +79,8 @@
 - 自动附件硬删除仍关闭；旧客户端退休路径拒绝协议仍未实现，需要永久 retirement ledger、tasks metadata trigger、Storage restrictive policy 和全部删除入口适配，不能用单条 migration 假闭合。
 - `productionProof=false` 继续保持：Focus 用户归档入口、附件退休协议、双账号隔离、完整冷启动和 rollback 证据仍未闭合。
 
+## 2026-11-29 Focus archive production smoke
+
+- Ego Lite 生产实机在版本 `3b8c1ad1...` 上点击“核对并归档本地副本”后，收到“已归档本地副本 / 云端版本保持不变，本地快照已保存到归档记录”。随后 Focus 冲突提示、归档按钮和失败队列均从当前视图消失，文本/Flow/录音/专注入口仍可见。
+- 该操作只写 owner-scoped IndexedDB archive 与 dead-letter mirror，不调用 stale Focus RPC、不采用本地版本、不清理 Storage、不推进同步游标；生产数据库业务行和 Storage 对象未修改。
+- 当前剩余生产边界主要是附件旧客户端退休路径保护、自动硬删除 cron、双账号隔离和 rollback 读回；附件 cleanup 继续关闭。
