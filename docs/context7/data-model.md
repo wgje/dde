@@ -231,3 +231,9 @@ The cleanup Edge Function treats cleanup_logs checkpoint persistence as required
 ## Attachment storage generations (2026-11-29)
 
 `Attachment.storageGeneration` identifies one immutable Storage object incarnation while the attachment entity ID remains stable. New uploads, retries, imports, and restores persist one UUID generation before uploading and reuse it for every replay. A restore uploads to the new generation before publishing active metadata; it never reactivates the retired object path. Legacy attachments without this field continue to resolve to the legacy `{attachmentId}.{ext}` path. Cleanup and purge receipts carry the exact generation-bound path, so an old worker cannot delete a later restored upload. Export and backup round trips preserve the field, while legacy payloads remain readable.
+
+## Focus conflict archive records (2026-11-29)
+
+Owner-scoped dead-letter storage now supports an independent `focus-conflict-archive:<owner>` record in the existing queue-backup IndexedDB object store. An archive entry preserves the complete `DeadLetterItem`, action/item SHA-256 digests, the exact owner/session identity, the remote Focus session readback and `readAt`, with decision `keep-remote-preserve-local`. It is not an ACK, synced receipt, or cursor advancement.
+
+Archive and dead-letter records are changed with a compare-and-write readwrite transaction and readback. Same-identity/same-payload archive is idempotent; same identity with different payload is rejected. Owner/fence loss, transaction failure, mirror failure, or unknown readback keeps the source dead letter visible. Owner restore filters only exact archived material and never treats an unavailable archive lookup as proof that a source may be discarded.

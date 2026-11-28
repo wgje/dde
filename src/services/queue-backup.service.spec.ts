@@ -16,6 +16,7 @@ import {
 import type { PreferencePayload, QueuedAction } from './action-queue.types';
 import { registerQueueBackupPersonalRestoreWriterSpecs } from './queue-backup-personal-restore-writer.spec-helpers';
 import { registerQueueBackupRestoreProviderSpecs } from './queue-backup-restore-provider.spec-helpers';
+import { registerQueueBackupFocusConflictArchiveSpecs } from './queue-backup-focus-conflict-archive.spec-helpers';
 import { createQueueBackupPersonalRestoreIdentity } from './queue-backup-personal-restore-transition.helpers';
 
 const DB_NAME = 'nanoflow-queue-backup';
@@ -1009,6 +1010,7 @@ describe('QueueBackupService', () => {
     await expect(service.restoreQueue('user-1')).resolves.toEqual([]);
   });
 
+  registerQueueBackupFocusConflictArchiveSpecs(() => service);
   registerQueueBackupPersonalRestoreWriterSpecs();
   registerQueueBackupRestoreProviderSpecs();
 });

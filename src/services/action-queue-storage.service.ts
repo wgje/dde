@@ -16,7 +16,10 @@ import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
 import { NetworkAwarenessService } from './network-awareness.service';
 import { DeadLetterItem, OutboxSyncState, QueuedAction } from './action-queue.types';
 import { ActionQueueOwnerStorageService } from './action-queue-owner-storage.service';
-import type { QueueBackupStrictUpdateResult } from './queue-backup.service';
+import { QueueBackupService, type QueueBackupStrictUpdateResult } from './queue-backup.service';
+import { canonicalizePersistedValue } from './action-queue-identity.helpers';
+import { isPreservedRemoteFocusConflict, type FocusConflictRemoteEvidence,
+  type FocusConflictArchiveResult } from './focus-conflict-archive.helpers';
 import {
   beginLocalBackupUiRestoreWriter,
   trackLocalBackupUiRestoreWriterPromise,
@@ -93,6 +96,7 @@ export class ActionQueueStorageService {
   private readonly sentryLazyLoader = inject(SentryLazyLoaderService);
   private readonly networkAwareness = inject(NetworkAwarenessService);
   private readonly ownerStorage = inject(ActionQueueOwnerStorageService);
+  private readonly queueBackup = inject(QueueBackupService);
   private readonly scheduler = inject(ActionQueueSchedulerService);
   private readonly deadLetterNotifier = new ActionQueueDeadLetterNotifier({
     logger: this.logger,
@@ -516,8 +520,46 @@ export class ActionQueueStorageService {
   }
 
   private isPreservedRemoteFocusConflict(item: DeadLetterItem): boolean {
-    return item.action.entityType === 'focus-session'
-      && item.action.lastError?.includes('远端专注会话已更新，本地变更已保留等待处理') === true;
+    return isPreservedRemoteFocusConflict(item);
+  }
+
+  async archiveRemoteFocusConflict(itemId: string, evidence: FocusConflictRemoteEvidence): Promise<FocusConflictArchiveResult> {
+    const item = this.deadLetterQueue().find(candidate => candidate.action.id === itemId);
+    if (!item || !this.isPreservedRemoteFocusConflict(item)) return { status: 'rejected', reason: 'source-missing' };
+    const ownerUserId = this.getCurrentOwnerUserId();
+    const fence = this.captureCurrentOwnerStorageFence();
+    const isCurrent = (): boolean => !!fence?.() && ownerUserId === this.getCurrentOwnerUserId();
+    if (!isCurrent()) return { status: 'owner-stale' };
+    const writer = beginLocalBackupUiRestoreWriter(ownerUserId, 'action-queue', { heartbeat: false });
+    try {
+      const result = await this.queueBackup.archiveFocusConflict(ownerUserId, item, evidence, isCurrent);
+      if (result.status !== 'archived' && result.status !== 'already-archived') return result;
+      if (!isCurrent()) return { status: 'owner-stale' };
+      const source = canonicalizePersistedValue(result.archive.item);
+      const retained = this.deadLetterQueue().filter(candidate => canonicalizePersistedValue(candidate) !== source);
+      const signatures = new Set(retained.map(canonicalizePersistedValue));
+      for (const candidate of result.deadLetters) {
+        const signature = canonicalizePersistedValue(candidate);
+        if (!signatures.has(signature)) { retained.push(candidate); signatures.add(signature); }
+      }
+      if (typeof localStorage !== 'undefined') {
+        const key = `${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.${ownerUserId}`;
+        const raw = localStorage.getItem(key);
+        const mirror: unknown = raw === null ? [] : JSON.parse(raw);
+        if (!Array.isArray(mirror)) return { status: 'storage-failed' };
+        const mirrorRetained = mirror.filter(candidate => canonicalizePersistedValue(candidate) !== source);
+        const mirrorSignatures = new Set(mirrorRetained.map(canonicalizePersistedValue));
+        for (const candidate of retained) {
+          if (!mirrorSignatures.has(canonicalizePersistedValue(candidate))) mirrorRetained.push(candidate);
+        }
+        localStorage.setItem(key, JSON.stringify(mirrorRetained));
+      }
+      this.deadLetterQueue.set(retained);
+      this.deadLetterSize.set(retained.length);
+      this.syncSentryContextSafely('archive-remote-focus-conflict', { archiveId: result.archive.archiveId });
+      return { ...result, deadLetters: retained };
+    } catch { return { status: 'storage-failed' }; }
+    finally { writer.release(); }
   }
 
   hasDeadLetters(): boolean {

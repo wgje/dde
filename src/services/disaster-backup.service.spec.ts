@@ -519,6 +519,7 @@ describe('DisasterBackupService', () => {
         lastError: expect.stringContaining('远端专注会话已更新'),
       },
     });
+    expect(exported?.[0].action.payload).toEqual(focusAction.payload);
   });
 
   it('keeps blocked owner dead-letter restore exportable with its operation identity', async () => {

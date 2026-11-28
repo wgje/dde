@@ -562,21 +562,16 @@ export class ActionQueueOwnerStorageService {
             persistRestoredSnapshot,
           );
         }
-        // §5.6：死信是失败写入的最后一份副本，必须随时可导出/可重放。
-        // 超龄条目只提示不删除（等效替用户 dismiss 属于静默丢失），
-        // 容量上限 MAX_DEAD_LETTER_SIZE 负责封顶；非法 failedAt 修复为当前时间保留。
-        const normalized = normalizeStoredDeadLetters(queue);
-        runtime.setDeadLetterQueue(normalized.queue);
-        runtime.setDeadLetterSize(normalized.queue.length);
-        runtime.syncSentryContext();
-        if (normalized.repairedCount > 0 && persistRestoredSnapshot) {
-          this.saveCurrentDeadLettersToStorage(runtime);
-          this.logger.warn(`修复了 ${normalized.repairedCount} 个死信条目的非法 failedAt 时间戳`);
+        if (!this.hasArchivedFocusConflictFilter()) {
+          return Promise.resolve(this.publishLoadedDeadLetters(queue, runtime, persistRestoredSnapshot));
         }
-        if (normalized.agedCount > 0) {
-          this.logger.info(`${normalized.agedCount} 个死信条目已超过 24 小时未处理，仍保留供导出/重试/放弃`);
-        }
-        return Promise.resolve('ready');
+        return this.filterArchivedFocusConflictDeadLetters(restoreOwnerUserId, queue)
+          .then(filtered => this.publishLoadedDeadLetters(filtered, runtime, persistRestoredSnapshot))
+          .catch(error => {
+            // Archive lookup failure must not hide the source dead-letter material.
+            this.logger.warn('读取 Focus 冲突归档失败，保留原始本地死信', { error });
+            return this.publishLoadedDeadLetters(queue, runtime, persistRestoredSnapshot);
+          });
       } catch (e) {
         localSnapshotCorrupt = true;
         this.logger.warn('Failed to load dead letter queue from storage; IndexedDB backup restore will still be attempted', {
@@ -593,23 +588,72 @@ export class ActionQueueOwnerStorageService {
       persistRestoredSnapshot,
     );
   }
-  private restoreDeadLetterBackupIntoRuntime(
+  private hasArchivedFocusConflictFilter(): boolean {
+    const filter = (this.queueBackup as QueueBackupService & {
+      filterArchivedFocusConflictDeadLetters?: unknown;
+    }).filterArchivedFocusConflictDeadLetters;
+    return typeof filter === 'function';
+  }
+
+  private async filterArchivedFocusConflictDeadLetters(
+    ownerUserId: string,
+    items: DeadLetterItem[],
+  ): Promise<DeadLetterItem[]> {
+    const filter = (this.queueBackup as QueueBackupService & {
+      filterArchivedFocusConflictDeadLetters?: (
+        owner: string,
+        values: DeadLetterItem[],
+      ) => Promise<DeadLetterItem[] | null>;
+    }).filterArchivedFocusConflictDeadLetters;
+    if (typeof filter !== 'function') return items;
+    return (await filter.call(this.queueBackup, ownerUserId, items)) ?? items;
+  }
+
+  private publishLoadedDeadLetters(
+    queue: DeadLetterItem[],
+    runtime: ActionQueueOwnerStorageRuntime,
+    persistRestoredSnapshot: boolean,
+  ): OwnerStorageRestoreOutcome {
+    // §5.6：死信是失败写入的最后一份副本，必须随时可导出/可重放。
+    const normalized = normalizeStoredDeadLetters(queue);
+    runtime.setDeadLetterQueue(normalized.queue);
+    runtime.setDeadLetterSize(normalized.queue.length);
+    runtime.syncSentryContext();
+    if (normalized.repairedCount > 0 && persistRestoredSnapshot) {
+      this.saveCurrentDeadLettersToStorage(runtime);
+      this.logger.warn(`修复了 ${normalized.repairedCount} 个死信条目的非法 failedAt 时间戳`);
+    }
+    if (normalized.agedCount > 0) {
+      this.logger.info(`${normalized.agedCount} 个死信条目已超过 24 小时未处理，仍保留供导出/重试/放弃`);
+    }
+    return 'ready';
+  }
+
+  private async restoreDeadLetterBackupIntoRuntime(
     restoreGeneration: number, ownerUserId: string,
     getCurrentRestoreGeneration: () => number, runtime: ActionQueueOwnerStorageRuntime,
     localSnapshotCorrupt: boolean,
     persistRestoredSnapshot: boolean,
   ): Promise<OwnerStorageRestoreOutcome> {
-    return this.queueBackup.restoreDeadLetters(ownerUserId).then(backupDeadLetters => {
+    try {
+      const backupDeadLetters = await this.queueBackup.restoreDeadLetters(ownerUserId);
+      const filteredDeadLetters = backupDeadLetters === null
+        ? null
+        : await this.filterArchivedFocusConflictDeadLetters(ownerUserId, backupDeadLetters);
+      // Archive read failure is fail-open for source preservation: retain the raw backup,
+      // but never silently discard entries when archive state is unavailable.
+      const visibleDeadLetters = filteredDeadLetters ?? backupDeadLetters;
+
       if (ownerUserId !== this.getCurrentOwnerUserId()) {
-        if (backupDeadLetters && backupDeadLetters.length > 0) {
+        if (visibleDeadLetters && visibleDeadLetters.length > 0) {
           this.restoreDeadLettersFromBackupItems(
-            ownerUserId, backupDeadLetters, runtime, persistRestoredSnapshot,
+            ownerUserId, visibleDeadLetters, runtime, persistRestoredSnapshot,
           );
         }
         return 'stale';
       }
       if (restoreGeneration !== getCurrentRestoreGeneration()) return 'stale';
-      if (!backupDeadLetters || backupDeadLetters.length === 0) {
+      if (!visibleDeadLetters || visibleDeadLetters.length === 0) {
         if (localSnapshotCorrupt) {
           runtime.freezeQueueWrites('storage_failure');
           runtime.triggerStorageFailureEscapeMode();
@@ -618,14 +662,14 @@ export class ActionQueueOwnerStorageService {
         return 'ready';
       }
       const restoredCount = this.restoreDeadLettersFromBackupItems(
-        ownerUserId, backupDeadLetters, runtime, persistRestoredSnapshot,
+        ownerUserId, visibleDeadLetters, runtime, persistRestoredSnapshot,
       );
       if (restoredCount > 0) {
         this.toast.info('死信队列恢复', `从备用存储恢复了 ${restoredCount} 个失败操作`);
         runtime.clearQueueFreeze();
       }
       return 'ready';
-    }).catch((error: unknown) => {
+    } catch (error: unknown) {
       if (restoreGeneration !== getCurrentRestoreGeneration()
         || ownerUserId !== this.getCurrentOwnerUserId()) return 'stale';
       this.logger.warn('IndexedDB 死信队列备份恢复失败，保留当前死信队列视图', {
@@ -635,7 +679,7 @@ export class ActionQueueOwnerStorageService {
       runtime.freezeQueueWrites('storage_failure');
       runtime.triggerStorageFailureEscapeMode();
       return 'failed';
-    });
+    }
   }
 
   restoreDeadLettersFromBackupItems(

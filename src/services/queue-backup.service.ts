@@ -10,6 +10,10 @@
  */
 import { Injectable, inject } from '@angular/core';
 import { LoggerService } from './logger.service';
+import { archiveFocusConflictInDatabase, backupDeadLettersWithFocusArchives, filterArchivedFocusConflictsInDatabase,
+  getFocusConflictArchiveRecordId, readFocusConflictArchivesInDatabase,
+  type FocusConflictArchive, type FocusConflictArchiveResult, type FocusConflictRemoteEvidence,
+} from './focus-conflict-archive.helpers';
 import type {
   DeadLetterItem,
   QueuedAction,
@@ -155,45 +159,71 @@ export class QueueBackupService {
     return result.status === 'committed';
   }
 
+  getFocusConflictArchiveRecordId(ownerUserId: string): string {
+    return getFocusConflictArchiveRecordId(ownerUserId);
+  }
+
+  private focusArchiveStoreOptions(ownerUserId: string) {
+    return { ownerUserId, storeName: QUEUE_BACKUP_STORE_NAME,
+      deadLetterId: this.getDeadLetterBackupRecordId(ownerUserId),
+      archiveRecordId: this.getFocusConflictArchiveRecordId(ownerUserId) };
+  }
+
+  async archiveFocusConflict(ownerUserId: string, item: DeadLetterItem,
+    evidence: FocusConflictRemoteEvidence, isCurrent: () => boolean = () => true): Promise<FocusConflictArchiveResult> {
+    if (typeof indexedDB === 'undefined') return { status: 'storage-failed' };
+    let db: IDBDatabase | undefined;
+    try {
+      db = await this.openQueueBackupDb();
+      return await archiveFocusConflictInDatabase(db, this.focusArchiveStoreOptions(ownerUserId), item, evidence, isCurrent);
+    } catch (error) {
+      this.logger.warn('Focus 冲突归档写入异常', error);
+      return { status: 'storage-failed' };
+    }
+    finally { db?.close(); }
+  }
+
+  async restoreFocusConflictArchives(ownerUserId: string): Promise<FocusConflictArchive[] | null> {
+    if (typeof indexedDB === 'undefined') return null;
+    let db: IDBDatabase | undefined;
+    try {
+      db = await this.openQueueBackupDb();
+      return await readFocusConflictArchivesInDatabase(db, this.focusArchiveStoreOptions(ownerUserId));
+    } catch (error) {
+      this.logger.warn('读取 Focus 冲突归档异常', error);
+      // Read-only recovery API must fail closed without inventing archive entries.
+      // eslint-disable-next-line no-restricted-syntax
+      return null;
+    }
+    finally { db?.close(); }
+  }
+
+  async filterArchivedFocusConflictDeadLetters(ownerUserId: string, items: DeadLetterItem[]): Promise<DeadLetterItem[] | null> {
+    if (typeof indexedDB === 'undefined') return null;
+    let db: IDBDatabase | undefined;
+    try {
+      db = await this.openQueueBackupDb();
+      return await filterArchivedFocusConflictsInDatabase(db, this.focusArchiveStoreOptions(ownerUserId), items);
+    } catch (error) {
+      this.logger.warn('过滤已归档 Focus 冲突异常', error);
+      // Filter failure must retain the source dead-letter material.
+      // eslint-disable-next-line no-restricted-syntax
+      return null;
+    }
+    finally { db?.close(); }
+  }
+
   async backupDeadLetters(deadLetters: DeadLetterItem[], ownerUserId: string): Promise<boolean> {
     if (typeof indexedDB === 'undefined') return false;
-
+    let db: IDBDatabase | undefined;
     try {
-      const recordId = this.getDeadLetterBackupRecordId(ownerUserId);
-      const db = await this.openQueueBackupDb();
-      return new Promise((resolve) => {
-        const transaction = db.transaction([QUEUE_BACKUP_STORE_NAME], 'readwrite');
-        const store = transaction.objectStore(QUEUE_BACKUP_STORE_NAME);
-        const record: DeadLetterBackupRecord = {
-          id: recordId,
-          ownerUserId,
-          deadLetters,
-          savedAt: new Date().toISOString(),
-        };
-        const putRequest = store.put(record);
-
-        putRequest.onerror = () => {
-          this.logger.error('IndexedDB 死信队列写入失败', putRequest.error);
-        };
-
-        transaction.oncomplete = () => {
-          db.close();
-          this.logger.info('死信队列已备份到 IndexedDB', { count: deadLetters.length, ownerUserId });
-          resolve(true);
-        };
-
-        const failTransaction = () => {
-          db.close();
-          this.logger.error('IndexedDB 死信队列写入事务失败或中止', transaction.error ?? putRequest.error);
-          resolve(false);
-        };
-        transaction.onerror = failTransaction;
-        transaction.onabort = failTransaction;
-      });
-    } catch (e) {
-      this.logger.error('IndexedDB 死信队列备份异常', e);
+      db = await this.openQueueBackupDb();
+      return await backupDeadLettersWithFocusArchives(db, this.focusArchiveStoreOptions(ownerUserId), deadLetters);
+    } catch (error) {
+      this.logger.warn('死信备份写入异常', error);
       return false;
     }
+    finally { db?.close(); }
   }
 
   /**
