@@ -193,3 +193,7 @@ The collapsed mobile Dock uses a transparent label/count and upward chevron with
 ## Archived task visibility boundary
 
 `ProjectStateService.visibleTasks` is the shared main-view projection for stage tasks, unassigned tasks, root options, unfinished items and todo counts. It excludes soft-deleted and `status === 'archived'` entities while `tasks()` and validated whole-project snapshots retain the complete entities so unarchive and export can restore the original ID/content. Do not apply this view projection to synchronization serializers, metadata shells, or backup payloads.
+
+### Focus conflict compare-and-archive entry (2026-11-29)
+
+`SyncStatusComponent` offers a guarded “compare and archive local copy” action for a preserved remote-newer Focus dead letter. It reads the exact remote session ID through `FocusConsoleSyncService.readFocusSessionById`, validates owner/session evidence, then calls the owner-scoped atomic archive API. It never retries the stale mutation, changes active Focus state, advances sync cursors, or treats the result as an ACK. Missing remote evidence, owner changes, unknown results, and archive failures keep the original dead letter and export path visible.

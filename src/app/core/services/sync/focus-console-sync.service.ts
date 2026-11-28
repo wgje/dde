@@ -448,6 +448,42 @@ export class FocusConsoleSyncService implements OnDestroy {
    * 否则返回 null 表示本地数据更新（Last-Write-Wins）。
    * 【性能优化】同一 userId 的并发请求自动去重，避免重复网络调用。
    */
+  async readFocusSessionById(
+    userId: string,
+    sessionId: string,
+  ): Promise<Result<FocusSessionRecord | null, OperationError>> {
+    const generation = this.readGeneration;
+    if (!sessionId || !this.isReadRequestCurrent(userId, generation)) return success(null);
+    const client = this.getSupabaseClient(userId);
+    if (!client) return failure(ErrorCodes.SYNC_OFFLINE, '当前离线，无法读取远端专注快照', { retryable: true });
+    try {
+      const row = await this.withAuthRetry('readFocusSessionById', userId, generation, async () => {
+        const { data, error } = await client
+          .from('focus_sessions')
+          .select('id,user_id,started_at,ended_at,session_state,updated_at')
+          .eq('user_id', userId)
+          .eq('id', sessionId)
+          .maybeSingle();
+        if (error) throw supabaseErrorToError(error);
+        return data as FocusSessionRow | null;
+      });
+      if (!row) return success(null);
+      const snapshot = selectRemoteFocusSnapshot(row);
+      if (!snapshot) return failure(ErrorCodes.FOCUS_CONSOLE_LOAD_FAILED, '远端专注快照格式无效');
+      return success({
+        id: row.id,
+        userId: row.user_id,
+        startedAt: row.started_at,
+        endedAt: row.ended_at,
+        snapshot,
+        updatedAt: row.updated_at,
+      });
+    } catch (error) {
+      this.logWarn('readFocusSessionById failed', error);
+      return failure(ErrorCodes.FOCUS_CONSOLE_LOAD_FAILED, '加载远端专注会话失败', { retryable: true });
+    }
+  }
+
   async loadFocusSession(
     userId: string,
     localUpdatedAt?: string,

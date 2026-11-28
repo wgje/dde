@@ -1,4 +1,4 @@
-import { Component, inject, signal, computed, input, ChangeDetectionStrategy, output, effect, DestroyRef } from '@angular/core';
+import { Component, inject, signal, computed, input, ChangeDetectionStrategy, output, effect, DestroyRef, Injector } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { ActionQueueService } from '../../../services/action-queue.service';
 import { SyncStateService } from '../../core/services/sync/sync-state.service';
@@ -6,6 +6,7 @@ import { SyncCoordinatorService } from '../../../services/sync-coordinator.servi
 import { AuthService } from '../../../services/auth.service';
 import { ConflictStorageService } from '../../../services/conflict-storage.service';
 import { RetryQueueService } from '../../core/services/sync/retry-queue.service';
+import { FocusConsoleSyncService } from '../../core/services/sync/focus-console-sync.service';
 import { ToastService } from '../../../services/toast.service';
 import { LoggerService } from '../../../services/logger.service';
 import { SYNC_CONFIG } from '../../../config/sync.config';
@@ -64,6 +65,7 @@ export class SyncStatusComponent {
   private conflictStorage = inject(ConflictStorageService);
   private syncCoordinator = inject(SyncCoordinatorService);
   private retryQueue = inject(RetryQueueService);
+  private readonly injector = inject(Injector);
   private toastService = inject(ToastService);
   private readonly logger = inject(LoggerService);
   private readonly destroyRef = inject(DestroyRef);
@@ -90,6 +92,7 @@ export class SyncStatusComponent {
   isRetrying = signal(false);
   /** 重新同步状态 */
   isResyncing = signal(false);
+  readonly archivingFocusConflict = signal<string | null>(null);
   
   // 从服务获取状态
   /**
@@ -444,6 +447,41 @@ export class SyncStatusComponent {
     this.actionQueue.dismissDeadLetter(itemId);
   }
   
+  async archiveFirstRemoteFocusConflict(): Promise<void> {
+    const item = this.deadLetters().find(candidate => this.isPreservedRemoteFocusConflict(candidate));
+    if (!item || this.archivingFocusConflict() !== null) return;
+    const ownerUserId = this.authService.currentUserId();
+    const focusConsoleSync = this.injector.get(FocusConsoleSyncService, null);
+    if (!ownerUserId || !focusConsoleSync) {
+      this.toastService.error('归档不可用', '当前会话尚未准备好，请先保留并下载队列备份。');
+      return;
+    }
+    this.archivingFocusConflict.set(item.action.id);
+    try {
+      const remote = await focusConsoleSync.readFocusSessionById(ownerUserId, item.action.entityId);
+      if (!remote.ok || !remote.value) {
+        this.toastService.error('远端快照读取失败', '未能读取同一专注会话；本地快照仍保留。');
+        return;
+      }
+      const result = await this.actionQueue.storage.archiveRemoteFocusConflict(item.action.id, {
+        record: remote.value,
+        readAt: new Date().toISOString(),
+      });
+      if (result.status === 'archived' || result.status === 'already-archived') {
+        this.toastService.success('已归档本地副本', '云端版本保持不变，本地快照已保存到归档记录。');
+      } else if (result.status === 'owner-stale') {
+        this.toastService.warning('账号已切换', '归档未应用，原始本地快照仍保留。');
+      } else {
+        this.toastService.error('归档未完成', '原始本地快照仍保留，请先下载完整队列备份。');
+      }
+    } catch (error) {
+      this.logger.warn('Focus 冲突归档失败', String(error));
+      this.toastService.error('归档失败', '原始本地快照仍保留，请先下载完整队列备份。');
+    } finally {
+      this.archivingFocusConflict.set(null);
+    }
+  }
+
   /**
    * 清空所有死信
    */
