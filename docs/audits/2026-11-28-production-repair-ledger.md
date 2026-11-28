@@ -69,3 +69,13 @@
 - 生产只读数据库复核：`attachment_cleanup_jobs=0`、带附件任务数 `0`、带 `deletedAt` 附件任务数 `0`；没有 `cleanup-attachments-daily`，现有三条通用 maintenance cron 保持不变。
 - 仍未解决的真实业务记录：1 条 Focus 云端较新冲突；本地快照和完整队列导出入口保留，未点击重试/删除。自动附件硬删除仍 HOLD；双账号隔离、完整冷启动和 rollback 证据仍未闭合，因此 `productionProof=false` 继续保持。
 
+## 2026-11-29 Focus archive and desktop tool continuation
+
+- 提交 `f3c4eb2866de2b6a3d4e2730eb547696dab8c06d` 已部署并读回生产：`version.json.gitSha=f3c4eb28...`，`buildTime=2026-11-28T20:19:43.249Z`。
+- Focus remote-newer 冲突新增 owner-scoped IndexedDB 原子归档 API：`focus-conflict-archive:<owner>`。归档保留完整 dead-letter、operation/session identity、action/item SHA-256、远端精确 session evidence 与 `keep-remote-preserve-local` 决策；同 identity 同 payload 幂等，不同 payload 拒绝，事务/readback/owner fence 失败保留原死信。Owner reload 会过滤已确认归档的完全相同材料，归档查找失败不丢源数据。
+- Focus 保护仍在 service boundary：retry/dismiss/clear 不能删除受保护冲突；当前 UI 尚未接入远端精确读取与“比较并归档”按钮，因此生产中的 1 条 Focus 冲突仍需导出/人工核对，不能描述为已解决。
+- Focus archive/queue backup/storage/owner restore focused suites 共 262 项通过；完整 contracts 117 文件 / 1128 项通过；typecheck、build、encoding、secrets、context7/human-docs/coupled guards 通过。
+- 桌面 Focus/录音工具已改为首屏交接后延迟准备；生产 Ego Lite 复测在初始 loading 后挂载真实“切换专注模式”和“长按开始录音”，不再永久停留占位按钮。
+- 自动附件硬删除仍关闭；旧客户端退休路径拒绝协议仍未实现，需要永久 retirement ledger、tasks metadata trigger、Storage restrictive policy 和全部删除入口适配，不能用单条 migration 假闭合。
+- `productionProof=false` 继续保持：Focus 用户归档入口、附件退休协议、双账号隔离、完整冷启动和 rollback 证据仍未闭合。
+
