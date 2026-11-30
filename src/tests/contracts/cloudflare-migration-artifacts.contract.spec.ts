@@ -302,17 +302,17 @@ describe('Cloudflare migration artifact contracts', () => {
     expect(manifestUrl.pathname).toBe('/artifact-manifest.json');
     expect(versionUrl.origin).toBe('https://nanoflow.pages.dev');
     expect(manifestUrl.origin).toBe(versionUrl.origin);
-    expect(baseline.source.verifiedAt).toBe('2026-11-25T14:37:17.815Z');
-    expect(baseline.source.versionManifestSha256).toBe('E234FBDF385C25A9F2D8CEA7CFD4D1FCF01861E3FC15C4CF91E0AA82922F9721');
-    expect(baseline.source.artifactManifestSha256).toBe('20E10479A05BC26B51BED01FCB4E81F10821B4EDCEC2D2AA79052256F417CC1A');
-    expect(baseline.gitSha).toBe('61e79ea4fe8e32841fe08328b5f0babe582f134a');
+    expect(baseline.source.verifiedAt).toBe('2026-11-30T19:10:24.827Z');
+    expect(baseline.source.versionManifestSha256).toBe('FCD1030A2D36CB2A01C60AA2F48DA1C13A1E79C4236F2038D96236F0F95BF6EB');
+    expect(baseline.source.artifactManifestSha256).toBe('C7B07519849FF93AA542556A91BA173381483285760BD31135CBCC0EAB7F7EE3');
+    expect(baseline.gitSha).toBe('4c46fc0c93b1bdc56cdf491c6b30b96b79d7f8b0');
     expect(baseline.metrics).toEqual({
-      fileCount: 259,
-      totalBytes: 8_399_899,
-      rootJsCount: 225,
+      fileCount: 371,
+      totalBytes: 13_100_726,
+      rootJsCount: 250,
       headerRuleCount: 21,
-      ngswAssetCount: 249,
-      gojsFlowChunkBytes: 1_716_617,
+      ngswAssetCount: 361,
+      gojsFlowChunkBytes: 1_728_383,
     });
   });
 
