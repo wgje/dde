@@ -128,6 +128,8 @@ npm run build
 npm run build:strict
 ```
 
+Cloudflare Pages 的 workflow 测试任务使用 `npm run test:run:deploy`。它保留 contracts 和本地矩阵，但不运行需要本地 CodeGraph 索引的 `src/tests/scripts/*codegraph*.spec.ts`；这些原生/overlay 套件由专用 Windows CodeGraph 门禁覆盖。
+
 构建前确认：
 
 1. 环境变量指向正确 Supabase 项目。

@@ -78,6 +78,8 @@ npm run test:run:services
 npm run test:run:components
 ```
 
+CI deploy jobs use `npm run test:run:deploy`. That command runs the same contracts and local matrix but excludes `src/tests/scripts/*codegraph*.spec.ts`; those native/overlay suites require a prepared local CodeGraph index and remain covered by the dedicated Windows CodeGraph gates.
+
 E2E:
 
 ```bash

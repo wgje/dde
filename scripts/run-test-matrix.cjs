@@ -235,6 +235,7 @@ function parseArgs(argv) {
   const timingInputPaths = [];
   let vitestJsonOutDir;
   let enableLpt = process.env.TEST_LPT_SCHEDULER === '1';
+  let excludeCodegraph = process.env.TEST_EXCLUDE_CODEGRAPH === '1';
   let lptRequireFreshBaseline = parseBooleanOption(process.env.TEST_LPT_REQUIRE_FRESH_BASELINE);
   let baselineMaxAgeHours = parsePositiveNumber(process.env.TEST_BASELINE_MAX_AGE_HOURS);
   let minFileEstimates = parsePositiveInt(process.env.TEST_MIN_FILE_ESTIMATES);
@@ -383,6 +384,11 @@ function parseArgs(argv) {
     if (arg === '--duration-baseline') {
       durationBaselinePath = argv[i + 1];
       i += 1;
+      continue;
+    }
+
+    if (arg === '--exclude-codegraph') {
+      excludeCodegraph = true;
       continue;
     }
 
@@ -557,6 +563,7 @@ function parseArgs(argv) {
     vitestJsonOutDir,
     durationBaselinePath,
     enableLpt,
+    excludeCodegraph,
     lptRequireFreshBaseline,
     baselineMaxAgeHours,
     minFileEstimates,
@@ -1858,11 +1865,19 @@ async function main() {
   const discoveredFiles = collectTestFiles(srcRoot);
   const laneByFile = classifyAllFiles(discoveredFiles, overrides);
 
-  const { effectiveFiles, excludedFiles } = filterByQuarantine(
+  const quarantineFiltered = filterByQuarantine(
     discoveredFiles,
     quarantine.files,
     options.includeQuarantine
   );
+  const codegraphExcludedFiles = options.excludeCodegraph
+    ? quarantineFiltered.effectiveFiles.filter(file => {
+        const normalized = file.replace(/\\/g, '/');
+        return !(normalized.startsWith('src/tests/scripts/') && normalized.includes('codegraph') && normalized.endsWith('.spec.ts'));
+      })
+    : quarantineFiltered.effectiveFiles;
+  const effectiveFiles = codegraphExcludedFiles;
+  const excludedFiles = quarantineFiltered.excludedFiles;
 
   const estimateFile = createFileEstimator(timingInputs, durationBaseline, laneByFile);
   const lptState = resolveLptState(options, durationBaseline, timingInputs);
@@ -1885,7 +1900,7 @@ async function main() {
   validatePartition(shardFiles, lanes);
 
   console.log(`[test:run] discovered ${discoveredFiles.length} files`);
-  console.log(`[test:run] effective files ${effectiveFiles.length} (quarantineExcluded=${excludedFiles.length})`);
+  console.log(`[test:run] effective files ${effectiveFiles.length} (quarantineExcluded=${excludedFiles.length}, codegraphExcluded=${options.excludeCodegraph ? quarantineFiltered.effectiveFiles.length - effectiveFiles.length : 0})`);
   if (options.shard) {
     console.log(`[test:run] shard ${options.shard.value}: ${shardFiles.length} files strategy=${options.strategy}`);
   }

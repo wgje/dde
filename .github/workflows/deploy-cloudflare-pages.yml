@@ -57,7 +57,10 @@ jobs:
         run: npm ci --prefer-offline --no-audit
 
       - name: Run contracts and local matrix
-        run: npm run test:run
+        # CodeGraph native/overlay suites need a prepared local index and are
+        # covered by the dedicated Windows CodeGraph gates; keep the deploy
+        # test job deterministic on a fresh Ubuntu checkout.
+        run: npm run test:run:deploy
 
   build-deploy:
     name: Build, Validate, Deploy
