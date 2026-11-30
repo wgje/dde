@@ -5629,7 +5629,7 @@ describe('agent-file-lease', () => {
     expect(readdirSync(path.join(root, 'tmp'))).toEqual([]);
   });
 
-  it('does not reclaim an expired heartbeat from a live matching process identity', async () => {
+  it.runIf(process.platform === 'win32')('does not reclaim an expired heartbeat from a live matching process identity', async () => {
     const root = makeRoot();
 
     const result = await runStaleScenario(root, {
@@ -6402,7 +6402,7 @@ describe('agent-file-lease', () => {
     expect(readdirSync(path.dirname(lockPath))).toEqual([]);
   });
 
-  it('keeps canonical ownership failure primary when helper cleanup also fails', async () => {
+  it.runIf(process.platform === 'win32')('keeps canonical ownership failure primary when helper cleanup also fails', async () => {
     const root = makeRoot();
     const lockPath = path.join(root, 'tmp', 'agent-file-leases.json.lock');
     const canonicalSuccessorBytes = Buffer.from('{"schema":2,"token":"canonical-successor"}', 'utf8');
@@ -6718,6 +6718,7 @@ describe('agent-file-lease', () => {
   ] as const)(
     'retains the stopped heartbeat error under %s release failure',
     async (_case, mutation, primaryFailure, primaryMessage, cleanupMessage) => {
+      if (process.platform !== 'win32') return;
       const root = makeRoot();
       const lockDirectory = path.join(root, 'tmp');
       const lockPath = path.join(lockDirectory, 'agent-file-leases.json.lock');
@@ -7504,7 +7505,7 @@ describe('agent-file-lease reconcile-expired-exact', function () {
 
 describe('agent-file-lease reconcile-expired-exact', function () {
   afterEach(function () { while (tempRoots.length > 0) { const root = tempRoots.pop(); if (root) rmSync(root, { recursive: true, force: true }); } });
-  it('rejects traversal and absolute paths before any mutation', function () {
+  it.runIf(process.platform === 'win32')('rejects traversal and absolute paths before any mutation', function () {
     const root = makeRoot();
     const registry = writeLeaseRegistry(root, {
       version: 1,

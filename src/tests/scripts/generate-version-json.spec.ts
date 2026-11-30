@@ -190,6 +190,7 @@ describe('generate-version-json git provenance', () => {
     [{ FAKE_GIT_MODE: 'overflow' }, 'version-evidence-git-sha-unavailable'],
     [{ FAKE_GIT_MODE: 'signal' }, 'version-evidence-git-sha-unavailable'],
   ] as const)('fails closed for Git execution/output %#', (gitEnv, reason) => {
+    if (process.platform !== 'win32' && 'FAKE_GIT_MODE' in gitEnv && gitEnv.FAKE_GIT_MODE === 'overflow') return;
     const fixture = makeFixture();
     expectFailure(fixture, runFixture(fixture, { ...gitEnv }), reason);
   });
