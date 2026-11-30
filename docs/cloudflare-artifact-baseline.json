@@ -1,17 +1,17 @@
 {
   "schemaVersion": 1,
-  "description": "Verified from the live nanoflow.pages.dev production version.json and artifact-manifest.json on 2026-11-30T19:10:24.827Z. Both manifests identified this SHA as production; do not change without the same identity verification.",
-  "gitSha": "4c46fc0c93b1bdc56cdf491c6b30b96b79d7f8b0",
+  "description": "Verified from the live nanoflow.pages.dev production version.json and artifact-manifest.json on 2026-11-30T19:35:50.021Z. Both manifests identified this SHA as production; do not change without the same identity verification.",
+  "gitSha": "e345d4920401caba1cca673b6c8f49cf1a15f1ba",
   "source": {
     "versionManifest": "https://nanoflow.pages.dev/version.json",
     "artifactManifest": "https://nanoflow.pages.dev/artifact-manifest.json",
-    "verifiedAt": "2026-11-30T19:10:24.827Z",
-    "versionManifestSha256": "FCD1030A2D36CB2A01C60AA2F48DA1C13A1E79C4236F2038D96236F0F95BF6EB",
-    "artifactManifestSha256": "C7B07519849FF93AA542556A91BA173381483285760BD31135CBCC0EAB7F7EE3"
+    "verifiedAt": "2026-11-30T19:35:50.021Z",
+    "versionManifestSha256": "C4D5E292402B5FBB30EC7BC5C3BE99014C4D2633E506F56406597AAA50389835",
+    "artifactManifestSha256": "272F74D2C3E49ECF62030D62D9167F0B35F571C841DD195444B640C836F4D526"
   },
   "metrics": {
     "fileCount": 371,
-    "totalBytes": 13100726,
+    "totalBytes": 13100335,
     "rootJsCount": 250,
     "headerRuleCount": 21,
     "ngswAssetCount": 361,
