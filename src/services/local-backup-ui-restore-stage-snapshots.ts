@@ -1,3 +1,4 @@
+import { assertFocusConflictArchiveRecordShape, type FocusConflictArchiveRecord } from './focus-conflict-archive.helpers';
 import type { Project } from '../models';
 import type {
   ExternalSourceLink,
@@ -65,6 +66,7 @@ export interface LocalBackupUiRestoreRetryQueueFootprintPolicy {
 export interface LocalBackupUiRestoreDeadLetterPreImage {
   indexedDb: DeadLetterBackupRecord | null;
   localStorage: string | null;
+  focusConflictArchives?: FocusConflictArchiveRecord | null;
 }
 
 export type LocalBackupUiRestoreAttachmentOutboxItem = BackupPendingAttachmentUpload & {
@@ -419,7 +421,12 @@ function decodeDeadLetters(value: unknown, ownerUserId: string): LocalBackupUiRe
     || (indexedDb !== null && !isDeadLetterBackupRecord(indexedDb, ownerUserId))) {
     throw invalidSlot('deadLetters');
   }
-  return { indexedDb, localStorage: record['localStorage'] };
+  const focusConflictArchives = record['focusConflictArchives'];
+  if (focusConflictArchives !== undefined && focusConflictArchives !== null) {
+    assertFocusConflictArchiveRecordShape(focusConflictArchives, ownerUserId);
+  }
+  return { indexedDb, localStorage: record['localStorage'],
+    ...(focusConflictArchives === undefined ? {} : { focusConflictArchives }) };
 }
 
 function decodeConflicts(value: unknown): DataSafetyConflictRestoreSnapshot {

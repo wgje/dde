@@ -2733,7 +2733,7 @@ BEGIN
     FOR attachment IN SELECT * FROM jsonb_array_elements(task_record.attachments)
     LOOP
       file_ext := COALESCE(
-        NULLIF(SUBSTRING((attachment->>'name') FROM '\\.([^.]+)$'), ''),
+        NULLIF(SUBSTRING((attachment->>'name') FROM '\.([^.]+)$'), ''),
         'bin'
       );
 
@@ -3041,33 +3041,9 @@ $$ LANGUAGE plpgsql;
 ALTER FUNCTION public.trigger_set_updated_at()
   SET search_path TO 'pg_catalog', 'public';
 
--- 为 projects 表添加触发器
-DROP TRIGGER IF EXISTS set_updated_at ON public.projects;
-CREATE TRIGGER set_updated_at
-  BEFORE UPDATE ON public.projects
-  FOR EACH ROW
-  EXECUTE FUNCTION public.trigger_set_updated_at();
-
--- 为 tasks 表添加触发器
-DROP TRIGGER IF EXISTS set_updated_at ON public.tasks;
-CREATE TRIGGER set_updated_at
-  BEFORE UPDATE ON public.tasks
-  FOR EACH ROW
-  EXECUTE FUNCTION public.trigger_set_updated_at();
-
--- 为 connections 表添加触发器
-DROP TRIGGER IF EXISTS set_updated_at ON public.connections;
-CREATE TRIGGER set_updated_at
-  BEFORE UPDATE ON public.connections
-  FOR EACH ROW
-  EXECUTE FUNCTION public.trigger_set_updated_at();
-
--- 为 user_preferences 表添加触发器
-DROP TRIGGER IF EXISTS set_updated_at ON public.user_preferences;
-CREATE TRIGGER set_updated_at
-  BEFORE UPDATE ON public.user_preferences
-  FOR EACH ROW
-  EXECUTE FUNCTION public.trigger_set_updated_at();
+-- Canonical per-table update_updated_at_column triggers were created with each table.
+-- Keep the legacy trigger function above for rollback of older hosted schemas, but do not
+-- bind a second BEFORE UPDATE trigger to the same updated_at column in fresh databases.
 
 -- ============================================================================
 -- 4. 添加版本号自动递增约束
@@ -5272,25 +5248,29 @@ DO $$
 DECLARE
   v_job record;
 BEGIN
-  FOR v_job IN
-    SELECT jobid
-    FROM cron.job
-    WHERE jobname IN ('nanoflow-personal-retention', 'nanoflow-cron-log-retention')
-  LOOP
-    PERFORM cron.unschedule(v_job.jobid);
-  END LOOP;
+  IF to_regclass('cron.job') IS NULL THEN
+    RAISE NOTICE 'Skipping personal retention cron convergence; pg_cron job table is absent.';
+  ELSE
+    FOR v_job IN
+      SELECT jobid
+      FROM cron.job
+      WHERE jobname IN ('nanoflow-personal-retention', 'nanoflow-cron-log-retention')
+    LOOP
+      PERFORM cron.unschedule(v_job.jobid);
+    END LOOP;
 
-  PERFORM cron.schedule(
-    'nanoflow-personal-retention',
-    '40 20 * * *',
-    $cmd$SELECT public.cleanup_personal_retention_artifacts();$cmd$
-  );
+    PERFORM cron.schedule(
+      'nanoflow-personal-retention',
+      '40 20 * * *',
+      $cmd$SELECT public.cleanup_personal_retention_artifacts();$cmd$
+    );
 
-  PERFORM cron.schedule(
-    'nanoflow-cron-log-retention',
-    '55 20 * * *',
-    $cmd$SELECT public.cleanup_cron_job_run_details(interval '7 days');$cmd$
-  );
+    PERFORM cron.schedule(
+      'nanoflow-cron-log-retention',
+      '55 20 * * *',
+      $cmd$SELECT public.cleanup_cron_job_run_details(interval '7 days');$cmd$
+    );
+  END IF;
 END $$;
 
 ALTER TABLE public.user_preferences
@@ -5535,6 +5515,8 @@ ALTER TABLE public.widget_devices
 CREATE INDEX IF NOT EXISTS idx_widget_devices_active_owner_platform
   ON public.widget_devices (user_id, platform)
   WHERE revoked_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_widget_devices_user_id
+  ON public.widget_devices USING btree (user_id);
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_widget_devices_token_hash
   ON public.widget_devices (token_hash)
@@ -5547,6 +5529,430 @@ CREATE TRIGGER trg_widget_devices_updated_at
 
 ALTER TABLE public.widget_devices ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.widget_devices FORCE ROW LEVEL SECURITY;
+
+-- Durable Widget Focus receipts preserve service-role idempotent replay in fresh-init.
+CREATE TABLE IF NOT EXISTS public.widget_focus_action_receipts (
+  device_id UUID NOT NULL REFERENCES public.widget_devices(id) ON DELETE CASCADE,
+  operation_id UUID NOT NULL,
+  user_id UUID NOT NULL,
+  binding_generation INTEGER NOT NULL CHECK (binding_generation >= 1),
+  action TEXT NOT NULL CHECK (action IN ('promote-secondary', 'complete-front', 'wait-front')),
+  task_id UUID,
+  wait_minutes INTEGER,
+  payload_digest TEXT NOT NULL CHECK (payload_digest ~ '^[0-9a-f]{64}$'),
+  focus_session_id UUID NOT NULL,
+  task_patch_id UUID,
+  task_patch_kind TEXT CHECK (task_patch_kind IS NULL OR task_patch_kind IN ('complete', 'wait')),
+  task_patch_wait_minutes INTEGER,
+  task_patch_base_updated_at TIMESTAMPTZ,
+  status TEXT NOT NULL DEFAULT 'completed' CHECK (status IN ('completed', 'unknown')),
+  canonical_response JSONB NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at TIMESTAMPTZ NOT NULL DEFAULT (NOW() + INTERVAL '30 days'),
+  PRIMARY KEY (device_id, operation_id),
+  UNIQUE (operation_id),
+  CHECK (expires_at > created_at),
+  CHECK ((task_patch_kind IS NULL) = (task_patch_id IS NULL)),
+  CHECK (task_patch_kind <> 'wait' OR task_patch_wait_minutes > 0)
+);
+
+CREATE INDEX IF NOT EXISTS idx_widget_focus_action_receipts_retention
+  ON public.widget_focus_action_receipts (expires_at, device_id, operation_id);
+
+ALTER TABLE public.widget_focus_action_receipts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.widget_focus_action_receipts FORCE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.widget_focus_action_receipts
+  FROM PUBLIC, anon, authenticated, service_role;
+
+CREATE OR REPLACE FUNCTION public.apply_widget_focus_action(
+  p_user_id UUID,
+  p_device_id UUID,
+  p_binding_generation INTEGER,
+  p_operation_id UUID,
+  p_action TEXT,
+  p_task_id UUID,
+  p_wait_minutes INTEGER,
+  p_apply BOOLEAN,
+  p_focus_session_id UUID,
+  p_expected_updated_at TIMESTAMPTZ,
+  p_next_session_state JSONB,
+  p_action_result JSONB,
+  p_action_now TIMESTAMPTZ,
+  p_task_patch_id UUID,
+  p_task_patch_kind TEXT,
+  p_task_patch_wait_minutes INTEGER
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $widget_focus_action$
+DECLARE
+  v_now TIMESTAMPTZ := pg_catalog.clock_timestamp();
+  v_device public.widget_devices%ROWTYPE;
+  v_receipt public.widget_focus_action_receipts%ROWTYPE;
+  v_payload_digest TEXT;
+  v_updated_at TIMESTAMPTZ;
+  v_task_base_updated_at TIMESTAMPTZ;
+  v_task_project_id UUID;
+  v_response JSONB;
+BEGIN
+  IF p_user_id IS NULL OR p_device_id IS NULL OR p_operation_id IS NULL
+    OR p_binding_generation IS NULL OR p_binding_generation < 1
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_OPERATION_IDENTITY',
+      'error', 'userId, deviceId, operationId, and binding generation are required'
+    );
+  END IF;
+
+  IF p_action NOT IN ('promote-secondary', 'complete-front', 'wait-front') THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_ACTION',
+      'error', 'action is not supported'
+    );
+  END IF;
+  IF p_action = 'promote-secondary' AND p_task_id IS NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_ID', 'error', 'taskId is required'
+    );
+  END IF;
+  IF p_action = 'wait-front' AND (p_wait_minutes IS NULL OR p_wait_minutes <= 0) THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_WAIT_MINUTES',
+      'error', 'waitMinutes must be a positive number'
+    );
+  END IF;
+  IF p_action <> 'wait-front' AND p_wait_minutes IS NOT NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_ACTION_PAYLOAD',
+      'error', 'waitMinutes is only valid for wait-front'
+    );
+  END IF;
+
+  v_payload_digest := pg_catalog.encode(
+    extensions.digest(
+      pg_catalog.convert_to(
+        pg_catalog.jsonb_build_object(
+          'action', p_action,
+          'taskId', p_task_id,
+          'waitMinutes', p_wait_minutes
+        )::TEXT,
+        'UTF8'
+      ),
+      'sha256'
+    ),
+    'hex'
+  );
+
+  SELECT devices.*
+  INTO v_device
+  FROM public.widget_devices AS devices
+  WHERE devices.id = p_device_id
+  FOR UPDATE OF devices;
+  IF NOT FOUND THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 401, 'code', 'TOKEN_INVALID',
+      'error', 'Widget device does not exist'
+    );
+  END IF;
+  IF v_device.user_id IS DISTINCT FROM p_user_id THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 401, 'code', 'BINDING_MISMATCH',
+      'error', 'Widget device belongs to another user'
+    );
+  END IF;
+  IF v_device.revoked_at IS NOT NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 401, 'code', 'DEVICE_REVOKED',
+      'error', 'Widget binding has been revoked'
+    );
+  END IF;
+  IF v_device.expires_at <= v_now THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 401, 'code', 'TOKEN_EXPIRED',
+      'error', 'Widget token has expired'
+    );
+  END IF;
+  IF v_device.binding_generation IS DISTINCT FROM p_binding_generation THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 409, 'code', 'BINDING_GENERATION_MISMATCH',
+      'error', 'Widget action originated from a stale binding generation'
+    );
+  END IF;
+
+  -- Serialize reuse of an operation ID, including the rare cross-device collision.
+  PERFORM pg_catalog.pg_advisory_xact_lock(
+    pg_catalog.hashtextextended(p_operation_id::TEXT, 0)
+  );
+  DELETE FROM public.widget_focus_action_receipts AS receipts
+  WHERE receipts.operation_id = p_operation_id
+    AND receipts.expires_at <= v_now;
+
+  SELECT receipts.*
+  INTO v_receipt
+  FROM public.widget_focus_action_receipts AS receipts
+  WHERE receipts.operation_id = p_operation_id
+  FOR UPDATE OF receipts;
+
+  IF FOUND THEN
+    IF v_receipt.device_id IS DISTINCT FROM p_device_id
+      OR v_receipt.user_id IS DISTINCT FROM p_user_id
+      OR v_receipt.binding_generation IS DISTINCT FROM p_binding_generation
+      OR v_receipt.action IS DISTINCT FROM p_action
+      OR v_receipt.task_id IS DISTINCT FROM p_task_id
+      OR v_receipt.wait_minutes IS DISTINCT FROM p_wait_minutes
+      OR v_receipt.payload_digest IS DISTINCT FROM v_payload_digest
+    THEN
+      RETURN pg_catalog.jsonb_build_object(
+        'ok', FALSE, 'status', 409, 'code', 'OPERATION_ID_CONFLICT',
+        'error', 'operationId is already bound to a different Widget focus action'
+      );
+    END IF;
+
+    RETURN v_receipt.canonical_response;
+  END IF;
+
+  IF NOT p_apply THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 425, 'code', 'RECEIPT_NOT_FOUND',
+      'error', 'No durable result exists; load current focus state and submit the mutation'
+    );
+  END IF;
+  IF p_focus_session_id IS NULL OR p_expected_updated_at IS NULL
+    OR p_action_now IS NULL OR p_action_result IS NULL
+    OR pg_catalog.jsonb_typeof(p_action_result) IS DISTINCT FROM 'object'
+    OR pg_catalog.jsonb_typeof(p_action_result->'comboSelectIds') IS DISTINCT FROM 'array'
+    OR pg_catalog.jsonb_typeof(p_action_result->'backupIds') IS DISTINCT FROM 'array'
+    OR p_action_result->>'action' IS DISTINCT FROM p_action
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_ACTION_RESULT',
+      'error', 'Focus action result is incomplete'
+    );
+  END IF;
+  IF p_task_patch_kind IS NOT NULL
+    AND (p_task_patch_kind NOT IN ('complete', 'wait') OR p_task_patch_id IS NULL)
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'Task patch identity is invalid'
+    );
+  END IF;
+  IF p_task_patch_kind = 'wait'
+    AND (p_task_patch_wait_minutes IS NULL OR p_task_patch_wait_minutes <= 0)
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'Wait task patch is invalid'
+    );
+  END IF;
+
+  UPDATE public.focus_sessions AS focus
+  SET session_state = p_next_session_state,
+      updated_at = p_action_now
+  WHERE focus.id = p_focus_session_id
+    AND focus.user_id = p_user_id
+    AND focus.updated_at = p_expected_updated_at
+    AND focus.ended_at IS NULL
+  RETURNING focus.updated_at INTO v_updated_at;
+
+  IF NOT FOUND THEN
+    v_response := pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 409, 'code', 'FOCUS_SESSION_CHANGED',
+      'operationId', p_operation_id,
+      'error', 'Focus session changed before update'
+    );
+    INSERT INTO public.widget_focus_action_receipts (
+      device_id, operation_id, user_id, binding_generation, action, task_id, wait_minutes,
+      payload_digest, focus_session_id, task_patch_id, task_patch_kind, status,
+      task_patch_wait_minutes, task_patch_base_updated_at, canonical_response,
+      created_at, expires_at
+    ) VALUES (
+      p_device_id, p_operation_id, p_user_id, p_binding_generation, p_action, p_task_id, p_wait_minutes,
+      v_payload_digest, p_focus_session_id, p_task_patch_id, p_task_patch_kind, 'unknown',
+      p_task_patch_wait_minutes, NULL, v_response, p_action_now, p_action_now + INTERVAL '30 days'
+    );
+    RETURN v_response;
+  END IF;
+
+  IF p_task_patch_id IS NOT NULL AND p_task_patch_kind IS NOT NULL THEN
+    BEGIN
+      SELECT task.project_id, task.updated_at
+      INTO v_task_project_id, v_task_base_updated_at
+      FROM public.tasks AS task
+      JOIN public.projects AS project ON project.id = task.project_id
+      WHERE task.id = p_task_patch_id
+        AND project.owner_id = p_user_id
+        AND task.deleted_at IS NULL
+        AND task.updated_at IS NOT NULL;
+
+      IF NOT FOUND THEN
+        v_response := pg_catalog.jsonb_build_object(
+          'ok', FALSE, 'status', 503, 'code', 'TASK_PATCH_OUTCOME_UNKNOWN',
+          'operationId', p_operation_id,
+          'error', 'Focus action committed but task owner/base lookup was not confirmed'
+        );
+        INSERT INTO public.widget_focus_action_receipts (
+          device_id, operation_id, user_id, binding_generation, action, task_id, wait_minutes,
+          payload_digest, focus_session_id, task_patch_id, task_patch_kind, status,
+          task_patch_wait_minutes, task_patch_base_updated_at, canonical_response,
+          created_at, expires_at
+        ) VALUES (
+          p_device_id, p_operation_id, p_user_id, p_binding_generation, p_action, p_task_id, p_wait_minutes,
+          v_payload_digest, p_focus_session_id, p_task_patch_id, p_task_patch_kind, 'unknown',
+          p_task_patch_wait_minutes, NULL, v_response, p_action_now, p_action_now + INTERVAL '30 days'
+        );
+        RETURN v_response;
+      END IF;
+
+      IF p_task_patch_kind = 'complete' THEN
+        UPDATE public.tasks AS task
+        SET status = 'completed', wait_minutes = NULL, updated_at = p_action_now
+        WHERE task.id = p_task_patch_id
+          AND task.project_id = v_task_project_id
+          AND task.updated_at = v_task_base_updated_at
+          AND task.deleted_at IS NULL;
+      ELSE
+        UPDATE public.tasks AS task
+        SET wait_minutes = p_task_patch_wait_minutes, updated_at = p_action_now
+        WHERE task.id = p_task_patch_id
+          AND task.project_id = v_task_project_id
+          AND task.updated_at = v_task_base_updated_at
+          AND task.deleted_at IS NULL;
+      END IF;
+
+      IF NOT FOUND THEN
+        v_response := pg_catalog.jsonb_build_object(
+          'ok', FALSE, 'status', 503, 'code', 'TASK_PATCH_OUTCOME_UNKNOWN',
+          'operationId', p_operation_id,
+          'error', 'Focus action committed but task CAS update was not confirmed'
+        );
+        INSERT INTO public.widget_focus_action_receipts (
+          device_id, operation_id, user_id, binding_generation, action, task_id, wait_minutes,
+          payload_digest, focus_session_id, task_patch_id, task_patch_kind, status,
+          task_patch_wait_minutes, task_patch_base_updated_at, canonical_response,
+          created_at, expires_at
+        ) VALUES (
+          p_device_id, p_operation_id, p_user_id, p_binding_generation, p_action, p_task_id, p_wait_minutes,
+          v_payload_digest, p_focus_session_id, p_task_patch_id, p_task_patch_kind, 'unknown',
+          p_task_patch_wait_minutes, v_task_base_updated_at, v_response,
+          p_action_now, p_action_now + INTERVAL '30 days'
+        );
+        RETURN v_response;
+      END IF;
+    EXCEPTION WHEN OTHERS THEN
+      v_response := pg_catalog.jsonb_build_object(
+        'ok', FALSE, 'status', 503, 'code', 'TASK_PATCH_OUTCOME_UNKNOWN',
+        'operationId', p_operation_id,
+        'error', 'Focus action committed but task patch outcome is unknown'
+      );
+      INSERT INTO public.widget_focus_action_receipts (
+        device_id, operation_id, user_id, binding_generation, action, task_id, wait_minutes,
+        payload_digest, focus_session_id, task_patch_id, task_patch_kind, status,
+        task_patch_wait_minutes, task_patch_base_updated_at, canonical_response,
+        created_at, expires_at
+      ) VALUES (
+        p_device_id, p_operation_id, p_user_id, p_binding_generation, p_action, p_task_id, p_wait_minutes,
+        v_payload_digest, p_focus_session_id, p_task_patch_id, p_task_patch_kind, 'unknown',
+        p_task_patch_wait_minutes, v_task_base_updated_at, v_response,
+        p_action_now, p_action_now + INTERVAL '30 days'
+      );
+      RETURN v_response;
+    END;
+  END IF;
+
+  v_response := pg_catalog.jsonb_build_object(
+    'ok', TRUE,
+    'action', p_action,
+    'taskId', p_action_result->'taskId',
+    'mainTaskId', p_action_result->'mainTaskId',
+    'comboSelectIds', p_action_result->'comboSelectIds',
+    'backupIds', p_action_result->'backupIds',
+    'updatedAt', v_updated_at
+  );
+  IF pg_catalog.jsonb_typeof(p_action_result->'waitEndAt') = 'string' THEN
+    v_response := v_response || pg_catalog.jsonb_build_object('waitEndAt', p_action_result->'waitEndAt');
+  END IF;
+
+  INSERT INTO public.widget_focus_action_receipts (
+    device_id, operation_id, user_id, binding_generation, action, task_id, wait_minutes,
+    payload_digest, focus_session_id, task_patch_id, task_patch_kind, status,
+    task_patch_wait_minutes, task_patch_base_updated_at, canonical_response,
+    created_at, expires_at
+  ) VALUES (
+    p_device_id, p_operation_id, p_user_id, p_binding_generation, p_action, p_task_id, p_wait_minutes,
+    v_payload_digest, p_focus_session_id, p_task_patch_id, p_task_patch_kind,
+    'completed', p_task_patch_wait_minutes, v_task_base_updated_at, v_response,
+    p_action_now, p_action_now + INTERVAL '30 days'
+  );
+
+  RETURN v_response;
+END;
+$widget_focus_action$;
+
+COMMENT ON FUNCTION public.apply_widget_focus_action(UUID, UUID, INTEGER, UUID, TEXT, UUID, INTEGER, BOOLEAN, UUID, TIMESTAMPTZ, JSONB, JSONB, TIMESTAMPTZ, UUID, TEXT, INTEGER) IS
+  'Atomically commits or replays one owner/device/binding-bound Widget Focus action.';
+
+REVOKE ALL ON FUNCTION public.apply_widget_focus_action(UUID, UUID, INTEGER, UUID, TEXT, UUID, INTEGER, BOOLEAN, UUID, TIMESTAMPTZ, JSONB, JSONB, TIMESTAMPTZ, UUID, TEXT, INTEGER)
+  FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.apply_widget_focus_action(UUID, UUID, INTEGER, UUID, TEXT, UUID, INTEGER, BOOLEAN, UUID, TIMESTAMPTZ, JSONB, JSONB, TIMESTAMPTZ, UUID, TEXT, INTEGER)
+  TO service_role;
+
+
+CREATE OR REPLACE FUNCTION public.cleanup_widget_focus_action_receipts(
+  p_retention INTERVAL DEFAULT INTERVAL '30 days',
+  p_batch_size INTEGER DEFAULT 5000
+)
+RETURNS INTEGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $cleanup_widget_focus_action_receipts$
+DECLARE
+  v_deleted INTEGER := 0;
+BEGIN
+  IF p_retention IS NULL OR p_retention < INTERVAL '1 day' OR p_retention > INTERVAL '365 days' THEN
+    RAISE EXCEPTION 'focus receipt retention must be between 1 and 365 days' USING ERRCODE = '22023';
+  END IF;
+  IF p_batch_size IS NULL OR p_batch_size < 1 OR p_batch_size > 10000 THEN
+    RAISE EXCEPTION 'focus receipt batch size must be between 1 and 10000' USING ERRCODE = '22023';
+  END IF;
+  WITH expired AS MATERIALIZED (
+    SELECT ctid
+    FROM public.widget_focus_action_receipts
+    WHERE expires_at <= pg_catalog.clock_timestamp()
+    ORDER BY expires_at, operation_id
+    FOR UPDATE SKIP LOCKED
+    LIMIT p_batch_size
+  ), deleted AS (
+    DELETE FROM public.widget_focus_action_receipts AS receipts
+    WHERE receipts.ctid IN (SELECT ctid FROM expired)
+    RETURNING 1
+  ) SELECT count(*)::INTEGER INTO v_deleted FROM deleted;
+  RETURN v_deleted;
+END;
+$cleanup_widget_focus_action_receipts$;
+
+REVOKE ALL ON FUNCTION public.cleanup_widget_focus_action_receipts(INTERVAL, INTEGER)
+  FROM PUBLIC, anon, authenticated, service_role;
+
+DO $widget_focus_action_receipt_cron$
+DECLARE
+  v_job RECORD;
+BEGIN
+  IF to_regclass('cron.job') IS NOT NULL THEN
+    FOR v_job IN SELECT jobid FROM cron.job WHERE jobname = 'nanoflow-widget-focus-action-receipt-retention' LOOP
+      PERFORM cron.unschedule(v_job.jobid);
+    END LOOP;
+    PERFORM cron.schedule(
+      'nanoflow-widget-focus-action-receipt-retention',
+      '45 3 * * *',
+      $job$SELECT public.cleanup_widget_focus_action_receipts();$job$
+    );
+  END IF;
+END
+$widget_focus_action_receipt_cron$;
 
 CREATE TABLE IF NOT EXISTS public.widget_instances (
   id UUID PRIMARY KEY,
@@ -5570,6 +5976,8 @@ CREATE INDEX IF NOT EXISTS idx_widget_instances_active_owner_platform
   ON public.widget_instances (user_id, platform)
   INCLUDE (device_id, binding_generation)
   WHERE uninstalled_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_widget_instances_user_id
+  ON public.widget_instances USING btree (user_id);
 
 DROP TRIGGER IF EXISTS trg_widget_instances_updated_at ON public.widget_instances;
 CREATE TRIGGER trg_widget_instances_updated_at
@@ -14801,7 +15209,7 @@ BEGIN
     FOR attachment IN SELECT * FROM jsonb_array_elements(task_record.attachments)
     LOOP
       file_ext := COALESCE(
-        NULLIF(SUBSTRING((attachment->>'name') FROM '\\.([^.]+)$'), ''),
+        NULLIF(SUBSTRING((attachment->>'name') FROM '\.([^.]+)$'), ''),
         'bin'
       );
 
@@ -14885,3 +15293,747 @@ BEGIN
   RETURN result;
 END;
 $$;
+
+-- FINAL CONVERGENCE: 20261129120000 blackbox owner conflict fence
+-- Close the missing-row authorization race between this SECURITY DEFINER RPC
+-- and direct owner-scoped table INSERTs. No business rows or grants are changed.
+DO $migration$
+DECLARE
+  v_oid oid := to_regprocedure('public.sync_upsert_blackbox_entry__unguarded_20260628(jsonb)');
+  v_body text;
+  v_patched_body text;
+  v_definition text;
+  v_patched_definition text;
+  v_returning constant text := 'RETURNING b.updated_at INTO v_written_updated;';
+  v_replacement constant text := $replacement$WHERE b.user_id = v_user
+  RETURNING b.updated_at INTO v_written_updated;
+  IF NOT FOUND THEN
+    v_result := jsonb_build_object(
+      'status', 'unauthorized', 'reason', 'entry_owned_by_other',
+      'operation_id', v_op_id, 'entry_id', v_entry_id
+    );
+    INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+      status, reject_reason, protocol_version, deployment_epoch, deployment_target,
+      client_git_sha, client_origin, result_payload)
+    VALUES (v_op_id, v_user, 'blackbox', v_entry_id, 'unauthorized', 'entry_owned_by_other',
+      v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin, v_result);
+    RETURN v_result;
+  END IF;$replacement$;
+BEGIN
+  SELECT p.prosrc INTO v_body FROM pg_proc AS p WHERE p.oid = v_oid;
+  IF v_oid IS NULL OR md5(v_body) <> 'fea9a5136a4324a9eeaa3ed0d86b8627' THEN
+    RAISE EXCEPTION 'blackbox owner conflict migration drift: expected body md5 %, got %',
+      'fea9a5136a4324a9eeaa3ed0d86b8627', COALESCE(md5(v_body), '<missing>');
+  END IF;
+  IF (length(v_body) - length(replace(v_body, v_returning, ''))) / length(v_returning) <> 1
+    OR position('ON CONFLICT (id) DO UPDATE' IN v_body) = 0 THEN
+    RAISE EXCEPTION 'expected one reviewed blackbox conflict UPDATE RETURNING clause';
+  END IF;
+
+  v_patched_body := replace(v_body, v_returning, v_replacement);
+  v_definition := pg_get_functiondef(v_oid);
+  v_patched_definition := replace(v_definition, v_body, v_patched_body);
+  IF v_patched_definition = v_definition THEN
+    RAISE EXCEPTION 'failed to patch blackbox owner conflict definition';
+  END IF;
+  EXECUTE v_patched_definition;
+
+  SELECT p.prosrc INTO v_body FROM pg_proc AS p WHERE p.oid = v_oid;
+  IF position('WHERE b.user_id = v_user' IN v_body) = 0
+    OR position('IF NOT FOUND THEN' IN v_body) = 0
+    OR position('entry_owned_by_other' IN v_body) = 0 THEN
+    RAISE EXCEPTION 'blackbox owner conflict migration postcondition failed';
+  END IF;
+END;
+$migration$;
+
+-- FINAL CONVERGENCE: 20261129150000 Black Box stale upsert no-op
+-- A stale operation records its deterministic result without touching the entity row;
+-- this prevents BEFORE UPDATE timestamp triggers and downstream UPDATE hooks from making
+-- an unchanged row appear newer. The historic operation receipt is still written below.
+DO $migration$
+DECLARE
+  v_oid oid;
+  v_body text;
+  v_expected_md5 text;
+  v_definition text;
+  v_patched_definition text;
+  v_patched_body text;
+  v_insert constant text := '  INSERT INTO public.black_box_entries AS b (';
+  v_insert_replacement constant text := $stale_branch$  IF v_is_stale THEN
+    v_written_updated := v_existing_updated;
+  ELSE
+  INSERT INTO public.black_box_entries AS b ($stale_branch$;
+  v_applied_result_marker constant text := '  v_result := jsonb_build_object('
+    || chr(10) || '    ''status'', ''applied'',';
+BEGIN
+  v_oid := to_regprocedure('public.sync_upsert_blackbox_entry__unguarded_20260628(jsonb)');
+  IF v_oid IS NOT NULL THEN
+    v_expected_md5 := 'b09c10b5bc8036c7330c10d3945f3244';
+  ELSE
+    v_oid := to_regprocedure('public.sync_upsert_blackbox_entry(jsonb)');
+    v_expected_md5 := '1fe6a884b4b35db8ae54c226a1451399';
+  END IF;
+
+  SELECT p.prosrc INTO v_body FROM pg_catalog.pg_proc AS p WHERE p.oid = v_oid;
+  IF v_oid IS NULL OR pg_catalog.md5(v_body) <> v_expected_md5 THEN
+    RAISE EXCEPTION 'blackbox stale-noop migration drift: expected body md5 %, got %',
+      v_expected_md5, COALESCE(pg_catalog.md5(v_body), '<missing>');
+  END IF;
+  IF (length(v_body) - length(replace(v_body, v_insert, ''))) / length(v_insert) <> 1
+    OR (length(v_body) - length(replace(v_body, v_applied_result_marker, ''))) / length(v_applied_result_marker) <> 1
+    OR position('v_is_stale := COALESCE(' IN v_body) = 0
+    OR position('WHERE b.user_id = v_user' IN v_body) = 0 THEN
+    RAISE EXCEPTION 'expected one reviewed owner-fenced blackbox upsert block';
+  END IF;
+
+  v_patched_body := replace(v_body, v_insert, v_insert_replacement);
+  v_patched_body := replace(v_patched_body, v_applied_result_marker,
+    chr(10) || '  END IF;' || chr(10) || chr(10) || v_applied_result_marker);
+  IF v_patched_body = v_body THEN
+    RAISE EXCEPTION 'failed to branch stale Black Box operations away from the entity write';
+  END IF;
+
+  v_definition := pg_catalog.pg_get_functiondef(v_oid);
+  v_patched_definition := replace(v_definition, v_body, v_patched_body);
+  IF v_patched_definition = v_definition THEN
+    RAISE EXCEPTION 'failed to patch Black Box stale upsert function definition';
+  END IF;
+  EXECUTE v_patched_definition;
+
+  SELECT p.prosrc INTO v_body FROM pg_catalog.pg_proc AS p WHERE p.oid = v_oid;
+  IF position('IF v_is_stale THEN' IN v_body) = 0
+    OR position('v_written_updated := v_existing_updated;' IN v_body) = 0
+    OR position('WHERE b.user_id = v_user' IN v_body) = 0
+    OR position('IF NOT FOUND THEN' IN v_body) = 0
+    OR position('stale_payload' IN v_body) = 0 THEN
+    RAISE EXCEPTION 'Black Box stale-noop postcondition failed';
+  END IF;
+END;
+$migration$;
+
+-- FINAL CONVERGENCE: 20261129160000 Project stale upsert no-op
+DO $migration$
+DECLARE
+  v_public_oid oid := pg_catalog.to_regprocedure('public.sync_upsert_project(jsonb)');
+  v_private_oid oid := pg_catalog.to_regprocedure('public.sync_upsert_project__unguarded_20260628(jsonb)');
+  v_oid oid;
+  v_layout text;
+  v_body text;
+  v_expected_patched_md5 text;
+  v_original record;
+  v_after record;
+  v_wrapper_body text;
+  v_definition text;
+  v_patched_body text;
+  v_patched_definition text;
+  v_marker constant text := '  IF v_existing_updated IS NULL THEN';
+  -- Build LF explicitly: raw Windows migration bytes cannot change the inserted body.
+  v_guard constant text := pg_catalog.array_to_string(ARRAY[
+    '  IF v_is_stale THEN',
+    '    v_result := jsonb_build_object(',
+    '      ''status'', ''remote-newer'',',
+    '      ''operation_id'', v_op_id,',
+    '      ''project_id'', v_project_id,',
+    '      ''remote_updated_at'', v_existing_updated,',
+    '      ''reason'', ''stale_project_payload'',',
+    '      ''stale_payload'', TRUE',
+    '    );',
+    '    INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,',
+    '      status, reject_reason, protocol_version, deployment_epoch, deployment_target,',
+    '      client_git_sha, client_origin, result_payload)',
+    '    VALUES (v_op_id, v_user, ''project'', v_project_id, ''remote-newer'', ''stale_project_payload'',',
+    '      v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin, v_result);',
+    '    RETURN v_result;',
+    '  END IF;',
+    ''
+  ], pg_catalog.chr(10)) || pg_catalog.chr(10);
+BEGIN
+  IF v_private_oid IS NULL THEN
+    v_oid := v_public_oid;
+    v_layout := 'public';
+  ELSE
+    v_oid := v_private_oid;
+    v_layout := 'private';
+    SELECT p.prosrc INTO v_wrapper_body FROM pg_catalog.pg_proc p WHERE p.oid = v_public_oid;
+    IF v_public_oid IS NULL OR pg_catalog.md5(v_wrapper_body) NOT IN (
+      '667e26deabfc294a6b2a9bd891c6db37', '466d7ce9bba96fc9ee2bba6adc4679b0'
+    ) THEN
+      RAISE EXCEPTION 'project stale-noop migration wrapper drift: got %',
+        COALESCE(pg_catalog.md5(v_wrapper_body), '<missing>');
+    END IF;
+  END IF;
+
+  SELECT p.prosrc, p.proowner, p.proacl, p.proconfig, p.prosecdef
+    INTO v_original FROM pg_catalog.pg_proc p WHERE p.oid = v_oid;
+  v_body := v_original.prosrc;
+  SELECT approved.patched_md5 INTO v_expected_patched_md5
+    FROM (VALUES
+      ('public', '0deb49ab6bc849ed4a83db07ed53823c', '5764a6bcb748ff7f70546fbcefa64873'),
+      ('public', 'ce790458f6abc2acfbbc93933c8a837f', 'eef3b441fdb3118dafc4a86546e88367'),
+      ('private', '10fd372c190c5e3ce0be00791d4c482c', 'f090514d5f1abd97b446b5c0286d1187'),
+      ('private', '69cb2492b4bcba4384a9d4771c2cd06d', '17a5a66bc1329edf5979f4eeecc50ad3'),
+      ('private', 'cf673b7a56747c874c16644f5791e447', 'cbed6e4561e6178abb8dd7dfb621bd6d'),
+      ('private', '0c1887b4d3b7a68b0aac26124479290c', '26f0bdfe4138e14b9ccafcb7c81591ce')
+    ) AS approved(layout, body_md5, patched_md5)
+    WHERE approved.layout = v_layout AND approved.body_md5 = pg_catalog.md5(v_body);
+  IF v_oid IS NULL OR v_expected_patched_md5 IS NULL THEN
+    RAISE EXCEPTION 'project stale-noop migration drift for %: got %',
+      v_layout, COALESCE(pg_catalog.md5(v_body), '<missing>');
+  END IF;
+  IF (pg_catalog.length(v_body) - pg_catalog.length(pg_catalog.replace(v_body, v_marker, '')))
+      / pg_catalog.length(v_marker) <> 1
+    OR position('v_is_stale := COALESCE(' IN v_body) = 0
+    OR position('v_skew_grace CONSTANT INTERVAL := INTERVAL ''1 second'';' IN v_body) = 0 THEN
+    RAISE EXCEPTION 'expected the reviewed Project stale predicate and one entity-write branch';
+  END IF;
+
+  v_patched_body := pg_catalog.replace(v_body, v_marker, v_guard || v_marker);
+  IF pg_catalog.md5(v_patched_body) <> v_expected_patched_md5 THEN
+    RAISE EXCEPTION 'project stale-noop patch byte postcondition failed';
+  END IF;
+  v_definition := pg_catalog.pg_get_functiondef(v_oid);
+  v_patched_definition := pg_catalog.replace(v_definition, v_body, v_patched_body);
+  IF v_patched_definition = v_definition THEN
+    RAISE EXCEPTION 'project stale-noop function definition was not changed';
+  END IF;
+  EXECUTE v_patched_definition;
+
+  SELECT p.prosrc, p.proowner, p.proacl, p.proconfig, p.prosecdef
+    INTO v_after FROM pg_catalog.pg_proc p WHERE p.oid = v_oid;
+  IF pg_catalog.md5(v_after.prosrc) <> v_expected_patched_md5
+    OR v_after.proowner IS DISTINCT FROM v_original.proowner
+    OR v_after.proacl IS DISTINCT FROM v_original.proacl
+    OR v_after.proconfig IS DISTINCT FROM v_original.proconfig
+    OR v_after.prosecdef IS DISTINCT FROM v_original.prosecdef THEN
+    RAISE EXCEPTION 'project stale-noop source or security metadata postcondition failed';
+  END IF;
+  IF v_private_oid IS NOT NULL AND v_wrapper_body IS DISTINCT FROM (
+    SELECT p.prosrc FROM pg_catalog.pg_proc p WHERE p.oid = v_public_oid
+  ) THEN
+    RAISE EXCEPTION 'project stale-noop changed the public replay wrapper';
+  END IF;
+END;
+$migration$;
+
+-- FINAL CONVERGENCE: 20261129130000 attachment object retirement protocol
+-- Every attachment incarnation that enters deletion remains retired permanently.
+-- No Storage metadata is changed here. Object operations continue through Storage API.
+-- Deploy callers before enabling cleanup; old clients fail closed at restrictive RLS.
+CREATE TABLE IF NOT EXISTS public.attachment_object_retirements (
+  bucket text NOT NULL DEFAULT 'attachments' CHECK (bucket = 'attachments'),
+  object_path text NOT NULL CHECK (length(object_path) BETWEEN 1 AND 1024),
+  owner_id uuid NOT NULL,
+  project_id uuid NOT NULL,
+  task_id uuid NOT NULL,
+  operation_id text NOT NULL CHECK (length(operation_id) BETWEEN 1 AND 255),
+  reason text NOT NULL CHECK (length(reason) BETWEEN 1 AND 160),
+  retired_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (bucket, object_path),
+  CHECK (object_path LIKE owner_id::text || '/' || project_id::text || '/' || task_id::text || '/%')
+);
+ALTER TABLE public.attachment_object_retirements ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.attachment_object_retirements FORCE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.attachment_object_retirements FROM PUBLIC, anon, authenticated, service_role;
+GRANT SELECT ON TABLE public.attachment_object_retirements TO service_role;
+DROP POLICY IF EXISTS attachment_retirements_service_read ON public.attachment_object_retirements;
+CREATE POLICY attachment_retirements_service_read ON public.attachment_object_retirements
+  FOR SELECT TO service_role USING (true);
+COMMENT ON TABLE public.attachment_object_retirements IS
+  'Permanent owner-scoped retirement proof. No TTL or completion deletion; it prevents path reuse by stale clients/workers.';
+
+-- Match the browser path builder exactly; legacy objects omit storageGeneration.
+CREATE OR REPLACE FUNCTION public.attachment_object_paths(
+  p_owner_id uuid, p_project_id uuid, p_task_id uuid, p_attachments jsonb,
+  p_active_only boolean DEFAULT false
+) RETURNS text[] LANGUAGE plpgsql IMMUTABLE SECURITY DEFINER
+SET search_path = pg_catalog AS $paths$
+DECLARE
+  a jsonb;
+  paths text[] := ARRAY[]::text[];
+  object_id text;
+  file_ext text;
+BEGIN
+  IF p_attachments IS NULL OR p_attachments = 'null'::jsonb THEN RETURN paths; END IF;
+  IF jsonb_typeof(p_attachments) IS DISTINCT FROM 'array' THEN
+    RAISE EXCEPTION 'attachment metadata must be an array' USING ERRCODE = '22023';
+  END IF;
+  IF p_owner_id IS NULL OR p_project_id IS NULL OR p_task_id IS NULL THEN
+    RAISE EXCEPTION 'attachment path owner/project/task required' USING ERRCODE = '22023';
+  END IF;
+  FOR a IN SELECT value FROM jsonb_array_elements(p_attachments) LOOP
+    IF jsonb_typeof(a) IS DISTINCT FROM 'object'
+      OR jsonb_typeof(a->'id') IS DISTINCT FROM 'string'
+      OR jsonb_typeof(a->'name') IS DISTINCT FROM 'string'
+      OR length(a->>'id') NOT BETWEEN 1 AND 255
+      OR (a->>'id') !~ '^[a-zA-Z0-9_-]+$' THEN
+      RAISE EXCEPTION 'invalid attachment path identity' USING ERRCODE = '22023';
+    END IF;
+    IF a ? 'deletedAt' AND a->'deletedAt' <> 'null'::jsonb
+      AND jsonb_typeof(a->'deletedAt') IS DISTINCT FROM 'string' THEN
+      RAISE EXCEPTION 'invalid attachment deletion timestamp' USING ERRCODE = '22023';
+    END IF;
+    IF p_active_only AND nullif(a->>'deletedAt', '') IS NOT NULL THEN CONTINUE; END IF;
+    object_id := a->>'id';
+    IF a ? 'storageGeneration' THEN
+      IF jsonb_typeof(a->'storageGeneration') IS DISTINCT FROM 'string'
+        OR (a->>'storageGeneration') !~* '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' THEN
+        RAISE EXCEPTION 'invalid attachment storage generation' USING ERRCODE = '22023';
+      END IF;
+      object_id := object_id || '--' || (a->>'storageGeneration');
+    END IF;
+    file_ext := regexp_replace(a->>'name', '^.*[.]', '');
+    IF file_ext = '' THEN file_ext := 'bin'; END IF;
+    -- chr(92) avoids the SQL E-string/regex double-escape boundary for backslash.
+    file_ext := translate(regexp_replace(file_ext, '[.]{2,}', '', 'g'), '/' || chr(92) || '<>:"|?*', '');
+    file_ext := regexp_replace(file_ext, '[' || chr(1) || '-' || chr(31) || ']', '', 'g');
+    -- ECMAScript String.trim whitespace; btrim(text) alone only removes ASCII space.
+    file_ext := btrim(file_ext,
+      chr(9)||chr(10)||chr(11)||chr(12)||chr(13)||chr(32)||chr(160)||chr(5760)||
+      chr(8192)||chr(8193)||chr(8194)||chr(8195)||chr(8196)||chr(8197)||chr(8198)||
+      chr(8199)||chr(8200)||chr(8201)||chr(8202)||chr(8232)||chr(8233)||
+      chr(8239)||chr(8287)||chr(12288)||chr(65279));
+    IF length(file_ext) NOT BETWEEN 1 AND 255 OR file_ext !~ '^[a-zA-Z0-9_-]+$' THEN
+      RAISE EXCEPTION 'invalid attachment storage extension' USING ERRCODE = '22023';
+    END IF;
+    paths := array_append(paths, p_owner_id::text || '/' || p_project_id::text || '/' || p_task_id::text || '/' || object_id || '.' || file_ext);
+    IF nullif(a->>'thumbnailUrl', '') IS NOT NULL THEN
+      paths := array_append(paths, p_owner_id::text || '/' || p_project_id::text || '/' || p_task_id::text || '/' || object_id || '_thumb.webp');
+    END IF;
+  END LOOP;
+  RETURN paths;
+END;
+$paths$;
+REVOKE ALL ON FUNCTION public.attachment_object_paths(uuid,uuid,uuid,jsonb,boolean) FROM PUBLIC, anon, authenticated, service_role;
+
+
+-- Patch only the reviewed attachment-path loop; preserve owner/CAS/tombstone logic and ACL.
+DO $purge_paths$
+DECLARE
+  definition text;
+  old_loop text := $old_loop$  FOR task_record IN
+    SELECT t.id AS task_id, t.attachments
+    FROM public.tasks t
+    WHERE t.project_id = p_project_id
+      AND t.id = ANY(p_task_ids)
+      AND t.attachments IS NOT NULL
+      AND jsonb_array_length(t.attachments) > 0
+  LOOP
+    FOR attachment IN SELECT * FROM jsonb_array_elements(task_record.attachments)
+    LOOP
+      file_ext := COALESCE(
+        NULLIF(SUBSTRING((attachment->>'name') FROM '\.([^.]+)$'), ''),
+        'bin'
+      );
+
+      object_id := attachment->>'id';
+      IF attachment ? 'storageGeneration' THEN
+        IF jsonb_typeof(attachment->'storageGeneration') IS DISTINCT FROM 'string'
+          OR (attachment->>'storageGeneration') !~* '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' THEN
+          RAISE EXCEPTION 'invalid attachment storage generation';
+        END IF;
+        object_id := object_id || '--' || (attachment->>'storageGeneration');
+      END IF;
+
+      attachment_paths := array_append(
+        attachment_paths,
+        v_owner_id::text || '/' ||
+        p_project_id::text || '/' ||
+        task_record.task_id::text || '/' ||
+        object_id || '.' || file_ext
+      );
+
+      IF attachment->>'thumbnailUrl' IS NOT NULL THEN
+        attachment_paths := array_append(
+          attachment_paths,
+          v_owner_id::text || '/' ||
+          p_project_id::text || '/' ||
+          task_record.task_id::text || '/' ||
+          object_id || '_thumb.webp'
+        );
+      END IF;
+    END LOOP;
+  END LOOP;
+$old_loop$;
+  new_loop text := $new_loop$  FOR task_record IN
+    SELECT t.id AS task_id, t.attachments
+    FROM public.tasks t
+    WHERE t.project_id = p_project_id AND t.id = ANY(p_task_ids)
+  LOOP
+    attachment_paths := attachment_paths || public.attachment_object_paths(
+      v_owner_id, p_project_id, task_record.task_id, task_record.attachments, false
+    );
+  END LOOP;
+$new_loop$;
+BEGIN
+  SELECT pg_get_functiondef(to_regprocedure('public.purge_tasks_v3(uuid,uuid[])')) INTO definition;
+  IF definition IS NULL THEN RAISE EXCEPTION 'purge_tasks_v3 prerequisite missing'; END IF;
+  IF strpos(definition, old_loop) > 0 THEN
+    EXECUTE replace(definition, old_loop, new_loop);
+  ELSIF strpos(definition, new_loop) = 0 THEN
+    RAISE EXCEPTION 'purge_tasks_v3 attachment-path preimage changed; review before applying';
+  END IF;
+END;
+$purge_paths$;
+
+-- Private core is callable only from trusted definer functions/triggers. The public
+-- wrapper authenticates first; outbox INSERT is already service-role only.
+CREATE OR REPLACE FUNCTION public.retire_attachment_objects_internal(
+  p_owner_id uuid, p_objects jsonb, p_reason text
+) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, public AS $retire$
+DECLARE
+  target record;
+  path text;
+  v_project_id uuid;
+  v_task_id uuid;
+  existing_owner uuid;
+  persisted_operation_id text;
+  existing_paths text[] := ARRAY[]::text[];
+  result_objects jsonb := '[]'::jsonb;
+BEGIN
+  IF current_setting('transaction_isolation') IS DISTINCT FROM 'read committed' THEN
+    RAISE EXCEPTION 'attachment retirement requires READ COMMITTED isolation' USING ERRCODE = '25000';
+  END IF;
+  IF p_owner_id IS NULL OR jsonb_typeof(p_objects) IS DISTINCT FROM 'array'
+    OR jsonb_array_length(p_objects) NOT BETWEEN 1 AND 100
+    OR p_reason IS NULL OR length(p_reason) NOT BETWEEN 1 AND 160 THEN
+    RAISE EXCEPTION 'invalid attachment retirement request' USING ERRCODE = '22023';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM jsonb_array_elements(p_objects) AS e(value)
+    WHERE jsonb_typeof(value) IS DISTINCT FROM 'object'
+      OR jsonb_typeof(value->'object_path') IS DISTINCT FROM 'string'
+      OR jsonb_typeof(value->'operation_id') IS DISTINCT FROM 'string'
+      OR length(value->>'operation_id') NOT BETWEEN 1 AND 255
+      OR length(value->>'object_path') NOT BETWEEN 1 AND 1024
+      OR value->>'object_path' !~ '^[0-9a-fA-F-]{36}/[0-9a-fA-F-]{36}/[0-9a-fA-F-]{36}/[a-zA-Z0-9_-]+[.][a-zA-Z0-9_-]+$'
+      OR split_part(value->>'object_path','/',1) IS DISTINCT FROM p_owner_id::text
+  ) THEN
+    RAISE EXCEPTION 'invalid attachment retirement identity' USING ERRCODE = '22023';
+  END IF;
+  -- Metadata writes acquire the same locks. Never lock a task row after these locks.
+  -- One retirement RPC acquires its own path set in byte-stable order. A multirow
+  -- metadata/cleanup transaction can still form a lock cycle: PostgreSQL aborts
+  -- one whole transaction, so callers retain the cleanup intent and retry.
+  FOR path IN SELECT object_path FROM (SELECT DISTINCT value->>'object_path' AS object_path FROM jsonb_array_elements(p_objects)) AS ordered_paths ORDER BY object_path COLLATE "C" LOOP
+    PERFORM pg_advisory_xact_lock(hashtextextended('nanoflow:attachment:attachments:' || path, 0));
+  END LOOP;
+  FOR target IN SELECT value FROM jsonb_array_elements(p_objects) LOOP
+    path := target.value->>'object_path';
+    v_project_id := split_part(path,'/',2)::uuid;
+    v_task_id := split_part(path,'/',3)::uuid;
+    SELECT p.owner_id INTO existing_owner FROM public.projects AS p WHERE p.id = v_project_id;
+    IF FOUND AND existing_owner IS DISTINCT FROM p_owner_id THEN
+      RETURN jsonb_build_object('status','unauthorized');
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM public.tasks AS t JOIN public.projects AS p ON p.id = t.project_id
+      WHERE t.id = v_task_id AND t.project_id = v_project_id
+        AND path = ANY(public.attachment_object_paths(p.owner_id,t.project_id,t.id,t.attachments,true))
+    ) THEN
+      RETURN jsonb_build_object('status','referenced');
+    END IF;
+    IF EXISTS (SELECT 1 FROM public.attachment_object_retirements AS r
+      WHERE r.bucket = 'attachments' AND r.object_path = path
+        AND (r.owner_id <> p_owner_id OR r.project_id <> v_project_id OR r.task_id <> v_task_id)) THEN
+      RAISE EXCEPTION 'retirement identity conflict' USING ERRCODE = '22023';
+    END IF;
+    IF EXISTS (SELECT 1 FROM public.attachment_object_retirements AS r
+      WHERE r.bucket = 'attachments' AND r.object_path = path) THEN
+      existing_paths := array_append(existing_paths, path);
+    END IF;
+  END LOOP;
+  INSERT INTO public.attachment_object_retirements(bucket,object_path,owner_id,project_id,task_id,operation_id,reason)
+    SELECT 'attachments',value->>'object_path',p_owner_id,
+      split_part(value->>'object_path','/',2)::uuid,split_part(value->>'object_path','/',3)::uuid,
+      value->>'operation_id',p_reason
+    FROM jsonb_array_elements(p_objects)
+    ON CONFLICT (bucket,object_path) DO NOTHING;
+  -- Return the durable row, not the caller's requested operation id. A previous
+  -- retirement is a valid path proof, but its persisted identity must remain visible.
+  FOR target IN SELECT value FROM jsonb_array_elements(p_objects) LOOP
+    path := target.value->>'object_path';
+    SELECT r.operation_id INTO persisted_operation_id
+    FROM public.attachment_object_retirements AS r
+    WHERE r.bucket = 'attachments' AND r.object_path = path;
+    IF persisted_operation_id IS NULL THEN
+      RAISE EXCEPTION 'attachment retirement receipt missing durable row' USING ERRCODE = 'XX000';
+    END IF;
+    result_objects := result_objects || jsonb_build_array(jsonb_build_object(
+      'path', path,
+      'operationId', persisted_operation_id,
+      'status', CASE WHEN path = ANY(existing_paths) THEN 'already-retired' ELSE 'retired' END
+    ));
+  END LOOP;
+  RETURN jsonb_build_object('status','retired','ownerId',p_owner_id,'objects',result_objects);
+END;
+$retire$;
+REVOKE ALL ON FUNCTION public.retire_attachment_objects_internal(uuid,jsonb,text) FROM PUBLIC, anon, authenticated, service_role;
+
+CREATE OR REPLACE FUNCTION public.retire_attachment_objects(p_owner_id uuid,p_objects jsonb,p_reason text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $rpc$
+BEGIN
+  IF auth.role() IS DISTINCT FROM 'service_role' AND (auth.uid() IS NULL OR auth.uid() IS DISTINCT FROM p_owner_id) THEN
+    RETURN jsonb_build_object('status','unauthorized');
+  END IF;
+  RETURN public.retire_attachment_objects_internal(p_owner_id,p_objects,p_reason);
+END;
+$rpc$;
+REVOKE ALL ON FUNCTION public.retire_attachment_objects(uuid,jsonb,text) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.retire_attachment_objects(uuid,jsonb,text) TO authenticated, service_role;
+
+CREATE OR REPLACE FUNCTION public.guard_retired_task_attachment_paths()
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $guard$
+DECLARE
+  owner_id uuid;
+  path text;
+  paths text[];
+BEGIN
+  IF current_setting('transaction_isolation') IS DISTINCT FROM 'read committed' THEN
+    RAISE EXCEPTION 'attachment retirement requires READ COMMITTED isolation' USING ERRCODE = '25000';
+  END IF;
+  SELECT p.owner_id INTO owner_id FROM public.projects AS p WHERE p.id = NEW.project_id;
+  paths := public.attachment_object_paths(owner_id,NEW.project_id,NEW.id,NEW.attachments,true);
+  FOR path IN SELECT object_path FROM (SELECT DISTINCT unnest(paths) AS object_path) AS ordered_paths ORDER BY object_path COLLATE "C" LOOP
+    PERFORM pg_advisory_xact_lock(hashtextextended('nanoflow:attachment:attachments:' || path, 0));
+    IF EXISTS (SELECT 1 FROM public.attachment_object_retirements AS r
+      WHERE r.bucket = 'attachments' AND r.object_path = path) THEN
+      RAISE EXCEPTION 'attachment object path is retired; upload a new generation and preserve the local copy'
+        USING ERRCODE = '23514', CONSTRAINT = 'attachment_object_path_retired';
+    END IF;
+  END LOOP;
+  RETURN NEW;
+END;
+$guard$;
+REVOKE ALL ON FUNCTION public.guard_retired_task_attachment_paths() FROM PUBLIC, anon, authenticated, service_role;
+DROP TRIGGER IF EXISTS guard_retired_task_attachment_paths ON public.tasks;
+CREATE TRIGGER guard_retired_task_attachment_paths BEFORE INSERT OR UPDATE OF attachments,project_id,id ON public.tasks
+  FOR EACH ROW EXECUTE FUNCTION public.guard_retired_task_attachment_paths();
+
+CREATE OR REPLACE FUNCTION public.retire_attachment_cleanup_job_path()
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $outbox$
+DECLARE outcome jsonb;
+BEGIN
+  outcome := public.retire_attachment_objects_internal(NEW.owner_id,
+    jsonb_build_array(jsonb_build_object('object_path',NEW.object_path,
+      'operation_id','cloud-cleanup:' || md5(NEW.bucket || ':' || NEW.object_path))), 'cloud-cleanup');
+  IF outcome->>'status' NOT IN ('retired', 'already-retired') THEN
+    RAISE EXCEPTION 'attachment cleanup refused: object remains referenced' USING ERRCODE = '23514';
+  END IF;
+  RETURN NEW;
+END;
+$outbox$;
+REVOKE ALL ON FUNCTION public.retire_attachment_cleanup_job_path() FROM PUBLIC, anon, authenticated, service_role;
+DROP TRIGGER IF EXISTS retire_attachment_cleanup_job_path ON public.attachment_cleanup_jobs;
+CREATE TRIGGER retire_attachment_cleanup_job_path BEFORE INSERT ON public.attachment_cleanup_jobs
+  FOR EACH ROW EXECUTE FUNCTION public.retire_attachment_cleanup_job_path();
+
+-- Existing durable jobs may have been issued by older workers. Preserve a permanent
+-- proof before changing RLS; refuse this migration if any such path is active again.
+DO $backfill$
+DECLARE batch record; outcome jsonb;
+BEGIN
+  FOR batch IN
+    SELECT owner_id, batch_no, jsonb_agg(jsonb_build_object('object_path',object_path,
+      'operation_id','existing-cleanup:' || md5(bucket || ':' || object_path)) ORDER BY object_path COLLATE "C") AS objects
+    FROM (
+      SELECT jobs.*, (row_number() OVER (PARTITION BY owner_id ORDER BY object_path COLLATE "C") - 1) / 100 AS batch_no
+      FROM public.attachment_cleanup_jobs AS jobs
+    ) AS bounded_jobs
+    GROUP BY owner_id, batch_no ORDER BY owner_id, batch_no
+  LOOP
+    outcome := public.retire_attachment_objects_internal(batch.owner_id,batch.objects,'existing-cloud-cleanup');
+    IF outcome->>'status' NOT IN ('retired', 'already-retired') THEN
+      RAISE EXCEPTION 'pending cleanup paths are referenced; preserve objects and review before release';
+    END IF;
+  END LOOP;
+END;
+$backfill$;
+
+CREATE OR REPLACE FUNCTION public.attachment_object_upload_allowed(p_bucket text,p_path text)
+RETURNS boolean LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, public AS $upload$
+BEGIN
+  IF p_bucket IS DISTINCT FROM 'attachments' THEN RETURN true; END IF;
+  IF current_setting('transaction_isolation') IS DISTINCT FROM 'read committed' THEN
+    RAISE EXCEPTION 'attachment retirement requires READ COMMITTED isolation' USING ERRCODE = '25000';
+  END IF;
+  IF auth.uid() IS NULL OR split_part(p_path,'/',1) IS DISTINCT FROM auth.uid()::text THEN RETURN false; END IF;
+  PERFORM pg_advisory_xact_lock(hashtextextended('nanoflow:attachment:attachments:' || p_path, 0));
+  RETURN NOT EXISTS(SELECT 1 FROM public.attachment_object_retirements WHERE bucket = p_bucket AND object_path = p_path);
+END;
+$upload$;
+CREATE OR REPLACE FUNCTION public.attachment_object_delete_allowed(p_bucket text,p_path text)
+RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public AS $delete$
+  SELECT p_bucket IS DISTINCT FROM 'attachments' OR (
+    auth.uid() IS NOT NULL AND split_part(p_path,'/',1) = auth.uid()::text
+    AND EXISTS(SELECT 1 FROM public.attachment_object_retirements
+      WHERE bucket = p_bucket AND object_path = p_path AND owner_id = auth.uid())
+  );
+$delete$;
+REVOKE ALL ON FUNCTION public.attachment_object_upload_allowed(text,text),public.attachment_object_delete_allowed(text,text) FROM PUBLIC,anon;
+GRANT EXECUTE ON FUNCTION public.attachment_object_upload_allowed(text,text),public.attachment_object_delete_allowed(text,text) TO authenticated;
+
+-- Restrictive predicates compose with existing owner policies; other buckets retain
+-- their existing behavior. Service-role callers still must use retire-before-remove.
+DROP POLICY IF EXISTS attachment_objects_insert_not_retired ON storage.objects;
+CREATE POLICY attachment_objects_insert_not_retired ON storage.objects AS RESTRICTIVE FOR INSERT TO authenticated
+  WITH CHECK (public.attachment_object_upload_allowed(bucket_id,name));
+DROP POLICY IF EXISTS attachment_objects_update_not_retired ON storage.objects;
+CREATE POLICY attachment_objects_update_not_retired ON storage.objects AS RESTRICTIVE FOR UPDATE TO authenticated
+  USING (public.attachment_object_upload_allowed(bucket_id,name))
+  WITH CHECK (public.attachment_object_upload_allowed(bucket_id,name));
+DROP POLICY IF EXISTS attachment_objects_delete_requires_retirement ON storage.objects;
+CREATE POLICY attachment_objects_delete_requires_retirement ON storage.objects AS RESTRICTIVE FOR DELETE TO authenticated
+  USING (public.attachment_object_delete_allowed(bucket_id,name));
+
+
+-- Retention convergence: never physically delete a task before every attachment
+-- incarnation has a durable retirement row and a cleanup job. This override is
+-- intentionally after the retirement trigger so fresh-init and incremental replay
+-- share the same fail-closed path.
+CREATE OR REPLACE FUNCTION public.cleanup_old_deleted_tasks()
+RETURNS INTEGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_batch_size CONSTANT INTEGER := 5000;
+  v_deleted_count INTEGER := 0;
+  v_attachment_job_count INTEGER := 0;
+  task_record RECORD;
+  connection_record RECORD;
+  attachment_path TEXT;
+  attachment_paths TEXT[];
+BEGIN
+  FOR task_record IN
+    SELECT tasks.id AS task_id,
+      tasks.project_id,
+      projects.owner_id,
+      tasks.attachments
+    FROM public.tasks AS tasks
+    JOIN public.projects AS projects ON projects.id = tasks.project_id
+    WHERE tasks.deleted_at IS NOT NULL
+      AND tasks.deleted_at < NOW() - INTERVAL '30 days'
+    ORDER BY tasks.deleted_at ASC, tasks.id ASC
+    LIMIT v_batch_size
+    FOR UPDATE OF tasks SKIP LOCKED
+  LOOP
+    attachment_paths := public.attachment_object_paths(
+      task_record.owner_id,
+      task_record.project_id,
+      task_record.task_id,
+      task_record.attachments,
+      false
+    );
+
+    -- Match the retirement RPC lock order before changing task metadata. If a
+    -- restore/upload transaction wins the row or path lock, this transaction
+    -- aborts or waits; it never proceeds with an unproven Storage deletion.
+    FOR attachment_path IN
+      SELECT object_path
+      FROM (SELECT DISTINCT unnest(attachment_paths) AS object_path) AS ordered_paths
+      ORDER BY object_path COLLATE "C"
+    LOOP
+      PERFORM pg_advisory_xact_lock(
+        hashtextextended('nanoflow:attachment:attachments:' || attachment_path, 0)
+      );
+    END LOOP;
+
+    IF cardinality(attachment_paths) > 0 THEN
+      -- Clear the deleted row's metadata only while its task row is locked. The
+      -- cleanup-job trigger then sees no live reference and writes permanent
+      -- retirement proof before the task row can be removed.
+      UPDATE public.tasks
+      SET attachments = NULL
+      WHERE id = task_record.task_id;
+
+      INSERT INTO public.attachment_cleanup_jobs (
+        bucket, object_path, owner_id, project_id, task_id
+      )
+      SELECT 'attachments', paths.object_path,
+        task_record.owner_id, task_record.project_id, task_record.task_id
+      FROM unnest(attachment_paths) AS paths(object_path)
+      ON CONFLICT (bucket, object_path) DO NOTHING;
+      v_attachment_job_count := v_attachment_job_count + cardinality(attachment_paths);
+    END IF;
+
+    INSERT INTO public.task_tombstones (task_id, project_id, deleted_at, deleted_by)
+    VALUES (task_record.task_id, task_record.project_id, NOW(), NULL)
+    ON CONFLICT (task_id) DO UPDATE SET
+      project_id = EXCLUDED.project_id,
+      deleted_at = EXCLUDED.deleted_at,
+      deleted_by = EXCLUDED.deleted_by;
+
+    FOR connection_record IN
+      SELECT connections.id AS connection_id, connections.project_id
+      FROM public.connections AS connections
+      WHERE connections.project_id = task_record.project_id
+        AND (connections.source_id = task_record.task_id
+          OR connections.target_id = task_record.task_id)
+      FOR UPDATE
+    LOOP
+      INSERT INTO public.connection_tombstones (
+        connection_id, project_id, deleted_at, deleted_by
+      )
+      VALUES (connection_record.connection_id, connection_record.project_id, NOW(), NULL)
+      ON CONFLICT (connection_id) DO UPDATE SET
+        project_id = EXCLUDED.project_id,
+        deleted_at = EXCLUDED.deleted_at,
+        deleted_by = EXCLUDED.deleted_by;
+      DELETE FROM public.connections WHERE id = connection_record.connection_id;
+    END LOOP;
+
+    DELETE FROM public.tasks WHERE id = task_record.task_id;
+    v_deleted_count := v_deleted_count + 1;
+  END LOOP;
+
+  IF v_deleted_count > 0 THEN
+    INSERT INTO public.cleanup_logs (type, details)
+    VALUES ('deleted_tasks_cleanup', jsonb_build_object(
+      'deleted_count', v_deleted_count,
+      'attachment_job_count', v_attachment_job_count,
+      'cleanup_time', NOW(),
+      'mode', 'bounded_retire_attachment_jobs_then_delete'
+    ));
+  END IF;
+
+  RETURN v_deleted_count;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.cleanup_old_deleted_tasks()
+  FROM PUBLIC, anon, authenticated, service_role;
+
+-- FINAL CONVERGENCE: deny direct hard-delete of attachment-bearing entities
+--
+-- User-facing deletes must use the owner-scoped sync/purge RPCs. A direct
+-- task/project DELETE can cascade through attachments without producing a
+-- retirement receipt or cleanup job, so RLS policies alone are insufficient.
+DROP POLICY IF EXISTS "owner delete" ON public.projects;
+DROP POLICY IF EXISTS projects_delete_optimized ON public.projects;
+DROP POLICY IF EXISTS projects_owner_delete ON public.projects;
+DROP POLICY IF EXISTS "tasks owner delete" ON public.tasks;
+DROP POLICY IF EXISTS tasks_delete_optimized ON public.tasks;
+DROP POLICY IF EXISTS tasks_owner_delete ON public.tasks;
+REVOKE DELETE ON TABLE public.projects, public.tasks FROM PUBLIC, anon, authenticated;
+
+-- Rebuild core table grants from zero so stale broad ACLs (including
+-- TRUNCATE/REFERENCES/TRIGGER/MAINTAIN) cannot survive historical replay.
+REVOKE ALL ON TABLE
+  public.black_box_entries,
+  public.connection_tombstones,
+  public.connections,
+  public.projects,
+  public.task_tombstones,
+  public.tasks,
+  public.user_preferences
+FROM PUBLIC, anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
+  public.black_box_entries, public.connections, public.user_preferences
+TO authenticated;
+GRANT SELECT, INSERT, UPDATE ON TABLE public.projects, public.tasks TO authenticated;
+GRANT SELECT, INSERT ON TABLE
+  public.task_tombstones, public.connection_tombstones
+TO authenticated;

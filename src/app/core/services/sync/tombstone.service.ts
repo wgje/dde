@@ -61,6 +61,7 @@ export class TombstoneService {
   private readonly throttle = inject(RequestThrottleService);
   private readonly attachmentCleanupOutbox = inject(AttachmentCleanupOutboxService);
   private readonly sessionRuntimeReset = inject(SessionRuntimeResetRegistry);
+  private attachmentCleanupGeneration = 0;
   
   /** 
    * 本地 tombstone 缓存 
@@ -93,6 +94,7 @@ export class TombstoneService {
   }
 
   private resetSessionRuntime(): void {
+    this.attachmentCleanupGeneration += 1;
     this.tombstoneCache.clear();
     this.connectionTombstoneCache.clear();
   }
@@ -653,9 +655,11 @@ export class TombstoneService {
   ): Promise<void> {
     if (paths.length === 0) return;
 
+    const generation = this.attachmentCleanupGeneration;
     await deleteRemoteAttachmentFilesFromStorage({
       client,
       paths,
+      isCurrent: () => generation === this.attachmentCleanupGeneration,
       attachmentCleanupOutbox: this.attachmentCleanupOutbox,
       logger: this.logger,
     });

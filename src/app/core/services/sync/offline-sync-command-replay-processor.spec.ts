@@ -3,7 +3,7 @@ import { IDBFactory } from 'fake-indexeddb';
 import { createOfflineSyncCommand, type OfflineSyncCommandEnvelope } from '../../../../services/sync/offline-sync-command-envelope';
 import { IndexedDbOfflineCommandStore } from '../../../../services/sync/offline-command-store';
 import { OfflineSyncCommandCoordinator } from '../../../../services/sync/offline-sync-command-coordinator';
-import { createOfflineSyncCommandRpcDispatchers, type OfflineSyncCommandRpcReplayClient } from './offline-sync-command-replay-adapter';
+import { createOfflineSyncCommandRpcDispatchers, createOfflineSyncCommandEnvelopeDispatchers, reconcileOfflineSyncCommandReceipt, type OfflineSyncCommandRpcReplayClient } from './offline-sync-command-replay-adapter';
 import { OfflineSyncCommandReplayProcessor } from './offline-sync-command-replay-processor';
 import type { RetryOperationHandler } from './retry-queue.types';
 
@@ -52,6 +52,117 @@ describe('offline-sync-command-replay-processor', () => {
       reason: 'remote-replay-not-applied:domain-apply-error',
       raw: expect.objectContaining({ command: candidate }),
     }));
+  });
+
+  it.each(['pending', 'unknown'] as const)('exports and restores a %s stale no-op without acknowledging or changing command identity', async status => {
+    const store = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: `stale-domain-${status}` });
+    const coordinator = new OfflineSyncCommandCoordinator({ store });
+    const candidate = createOfflineSyncCommand({
+      ownerUserId: 'owner-replay', installationId: 'installation-1', deviceId: 'device-1',
+      entityType: 'black_box_entry', entityId: 'blackbox-1', command: 'black_box_entry.update',
+      intent: { content: 'offline-update' }, normalizedResultPatch: { id: 'blackbox-1', content: 'kept-local' },
+      baseUpdatedAt: '2026-11-14T00:00:00Z', operationId: `op-stale-${status}`, status, nowMs: 1_000,
+    });
+    const domainApplyResult = { status: 'applied', stale_payload: true, updated_at: '2026-11-14T00:01:00Z' };
+    const confirmation = {
+      status: 'applied' as const, domainApplyStatus: 'applied', appliedToDomainTables: true,
+      domainApplyResult, serverUpdatedAt: '2026-11-14T00:01:00Z',
+      raw: {
+        operationId: candidate.operationId,
+        commandDigest: 'c9a6ea7db738d8cb5fc354f55fd74805f0b1308183ce1b7cdaffb05d5502c619',
+        commandIdentity: {
+          identityVersion: 1, schemaVersion: candidate.schemaVersion, operationId: candidate.operationId,
+          ownerUserId: candidate.ownerUserId, installationId: candidate.installationId, deviceId: candidate.deviceId,
+          logicalClock: candidate.logicalClock, entityType: candidate.entityType, entityId: candidate.entityId,
+          projectId: candidate.projectId ?? null, command: candidate.command, intent: candidate.intent,
+          baseVersion: candidate.baseVersion ?? null, baseUpdatedAt: candidate.baseUpdatedAt ?? null,
+          normalizedResultPatch: candidate.normalizedResultPatch, dependencyOperationIds: candidate.dependencyOperationIds,
+          fieldVersions: {},
+        },
+        domainApplyResult,
+      },
+    };
+    const ingest = { status: 'idempotent-replay' as const, raw: { receipt: 'original-ingest' } };
+    const applyOfflineCommand = vi.fn().mockResolvedValue(ingest);
+    const dispatchers = createOfflineSyncCommandEnvelopeDispatchers({
+      applyOfflineCommand, getOfflineCommandStatus: vi.fn().mockResolvedValue(confirmation),
+    });
+    await coordinator.commitEnvelope(candidate, { id: 'blackbox-1', content: 'kept-local' });
+    const processor = new OfflineSyncCommandReplayProcessor({
+      store, ownerUserId: candidate.ownerUserId, handler: handler(),
+      replayOptions: {
+        commands: dispatchers,
+        reconcileUnknownOutcome: async envelope => reconcileOfflineSyncCommandReceipt(envelope, confirmation),
+      },
+    });
+
+    await expect(processor.drain()).resolves.toMatchObject({ rejected: 1, acked: 0 });
+    expect(applyOfflineCommand).toHaveBeenCalledWith({ operationId: candidate.operationId, command: candidate });
+    const exported = await store.exportOwner<OfflineSyncCommandEnvelope, unknown>(candidate.ownerUserId);
+    expect(exported.commands[0]).toMatchObject({ status: 'rejected', operationId: candidate.operationId });
+    expect(exported.commands[0].command).toMatchObject({
+      ...candidate, status: 'rejected', decision: 'stale-payload',
+    });
+    expect(exported.audits[0]).toMatchObject({
+      queueResult: 'rejected', remoteDecision: 'stale-payload',
+      remoteResponse: { ingest: ingest.raw, confirmation: confirmation.raw },
+    });
+    expect(exported.audits[0].serverUpdatedAt).toBeUndefined();
+    expect(exported.quarantine).toContainEqual(expect.objectContaining({
+      reason: 'remote-replay-not-applied:stale-payload',
+      raw: expect.objectContaining({ command: candidate }),
+    }));
+    const restored = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: `restored-stale-domain-${status}` });
+    await restored.restoreOwner(exported);
+    expect(await restored.exportOwner(candidate.ownerUserId)).toEqual(exported);
+  });
+
+  it('exports and restores skipped offline task-delete intent instead of acknowledging it', async () => {
+    const store = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: 'task-delete-skip-replay-test' });
+    const coordinator = new OfflineSyncCommandCoordinator({ store });
+    const candidate = createOfflineSyncCommand({
+      ownerUserId: 'owner-replay', installationId: 'installation-1', deviceId: 'device-1',
+      entityType: 'task', entityId: 'task-skipped', projectId: 'project-1', command: 'task.delete',
+      intent: { delete: true }, normalizedResultPatch: { id: 'task-skipped', projectId: 'project-1' },
+      baseUpdatedAt: null, operationId: 'op-task-delete-skipped', nowMs: 1_000,
+    });
+    const serverResponse = {
+      status: 'applied', operation_id: candidate.operationId, project_id: 'project-1',
+      deleted_count: 0, attachment_paths: [], skipped_ids: ['task-skipped'],
+    };
+    const deleteTasks = vi.fn().mockResolvedValue({
+      status: 'applied', affectedCount: 0, attachmentPaths: [], skippedIds: ['task-skipped'], raw: serverResponse,
+    });
+    await coordinator.commitEnvelope(candidate, { id: 'task-skipped', projectId: 'project-1' });
+    const processor = new OfflineSyncCommandReplayProcessor({
+      store, ownerUserId: candidate.ownerUserId, handler: handler(),
+      replayOptions: {
+        commands: createOfflineSyncCommandRpcDispatchers({ deleteTasks } as unknown as OfflineSyncCommandRpcReplayClient),
+      },
+    });
+
+    await expect(processor.drain()).resolves.toMatchObject({ rejected: 1, acked: 0 });
+    expect(deleteTasks).toHaveBeenCalledWith(expect.objectContaining({
+      operationId: candidate.operationId, projectId: 'project-1', taskIds: ['task-skipped'],
+      baseUpdatedAt: null, deleteMode: 'soft',
+    }));
+    const exported = await store.exportOwner<OfflineSyncCommandEnvelope, unknown>(candidate.ownerUserId);
+    expect(exported.commands[0]).toMatchObject({ status: 'rejected', operationId: candidate.operationId });
+    expect(exported.commands[0].command).toMatchObject({
+      ...candidate, status: 'rejected', decision: 'task-delete-skipped',
+    });
+    expect(exported.audits[0]).toMatchObject({
+      queueResult: 'rejected', remoteDecision: 'task-delete-skipped',
+      remoteResponse: { response: serverResponse, skippedIds: ['task-skipped'] },
+    });
+    expect(exported.quarantine).toContainEqual(expect.objectContaining({
+      reason: 'remote-replay-not-applied:task-delete-skipped',
+      raw: expect.objectContaining({ command: candidate }),
+    }));
+
+    const restored = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: 'restored-task-delete-skip-replay-test' });
+    await restored.restoreOwner(exported);
+    expect(await restored.exportOwner(candidate.ownerUserId)).toEqual(exported);
   });
 
   it('settles supported and unsupported commands into the durable command/audit/quarantine chain', async () => {

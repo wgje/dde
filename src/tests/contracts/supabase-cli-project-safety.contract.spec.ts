@@ -242,6 +242,101 @@ describe('Supabase CLI project safety', () => {
   });
 
 
+  it('blocks remote migration repair before the CLI executor is invoked', () => {
+    const safety = loadSafetyModule();
+    if (!safety) return;
+    const projectRef = 'fkhihclpghmmtbbywvoj';
+    let calls = 0;
+    const errors: string[] = [];
+    const result = safety.executeCli(['migration', 'repair', '20261123010000', '--status', 'applied'], {
+      env: { SUPABASE_PROJECT_REF: projectRef },
+      root: process.cwd(),
+      readLinkedProjectRef: () => projectRef,
+      invokeCliCommand: () => { calls += 1; return { status: 0 }; },
+      logError: (message: string) => errors.push(message),
+    });
+    expect(result).toMatchObject({
+      exitCode: 2, spawned: false, reason: 'migration-repair-requires-verified-postconditions',
+    });
+    expect(calls).toBe(0);
+    expect(errors.join('\n')).toContain('migration-repair-requires-verified-postconditions');
+  });
+
+  it('proves with a real wrapper subprocess marker that remote migration repair does not spawn Supabase CLI', () => {
+    const probe = makeWrapperProbe();
+    try {
+      const result = spawnSync(process.execPath, [
+        path.join(probe.root, 'scripts', 'supabase-cli.cjs'),
+        'migration', 'repair', '20261123010000', '--status', 'applied',
+      ], {
+        cwd: probe.root,
+        encoding: 'utf8',
+        env: { ...process.env, SUPABASE_PROJECT_REF: 'fkhihclpghmmtbbywvoj' },
+      });
+      expect(result.status).toBe(2);
+      expect(result.stderr).toContain('migration-repair-requires-verified-postconditions');
+      expect(fs.existsSync(probe.marker)).toBe(false);
+    } finally {
+      fs.rmSync(probe.root, { recursive: true, force: true });
+    }
+  });
+
+  it('blocks remote db push when unapplied source aliases remain and preserves dry-run inspection', () => {
+    const safety = loadSafetyModule();
+    if (!safety) return;
+    const projectRef = 'fkhihclpghmmtbbywvoj';
+    const targetSha = 'a'.repeat(40);
+    const capturedAtUtc = '2026-11-30T02:00:00.000Z';
+    const ledger = {
+      projectRef,
+      sourceGitSha: targetSha,
+      capturedAtUtc,
+      maxAgeSeconds: 86400,
+      rows: [{ version: '20261123010001', name: 'verified_alias' }],
+      sourceEvidence: {
+        tool: 'mcp__supabase.execute_sql', queryId: 'contract-test', query: 'SELECT version, name',
+        resultRowCount: 1,
+      },
+    };
+    const createDependencies = (invokeCliCommand: () => unknown) => ({
+      env: {
+        SUPABASE_PROJECT_REF: projectRef,
+        NANOFLOW_PUSH_TARGET_SHA: targetSha,
+        NANOFLOW_CURRENT_TARGET_SHA: targetSha,
+        NANOFLOW_PREFLIGHT_NOW_UTC: '2026-11-30T02:01:00.000Z',
+      },
+      root: process.cwd(),
+      readLinkedProjectRef: () => projectRef,
+      loadLedgerSnapshots: () => ({
+        ok: true,
+        ledgers: [ledger],
+        expectedGitSha: targetSha,
+        expectedProjectRef: projectRef,
+        unappliedAliasSourceVersions: ['20261123010000', '20261123010002'],
+      }),
+      gitIsAncestor: () => true,
+      runMigrationPreflight: () => ({ ok: true, status: 0 }),
+      invokeCliCommand,
+      logError: () => undefined,
+    });
+    let calls = 0;
+    const blocked = safety.executeCli(
+      ['db', 'push', '--linked'],
+      createDependencies(() => { calls += 1; return { status: 0 }; }),
+    );
+    expect(blocked).toMatchObject({
+      exitCode: 2, spawned: false, reason: 'unapplied-migration-alias-source-versions',
+    });
+    expect(calls).toBe(0);
+
+    const dryRun = safety.executeCli(
+      ['db', 'push', '--linked', '--dry-run'],
+      createDependencies(() => { calls += 1; return { status: 0 }; }),
+    );
+    expect(dryRun).toMatchObject({ exitCode: 0, spawned: true });
+    expect(calls).toBe(1);
+  });
+
   it('does not call the injected CLI executor on stale evidence in the real main control flow', () => {
     const safety = loadSafetyModule();
     if (!safety) return;
@@ -269,6 +364,7 @@ describe('Supabase CLI project safety', () => {
         }],
         expectedGitSha: targetSha,
         expectedProjectRef: projectRef,
+        unappliedAliasSourceVersions: [],
       }),
       gitIsAncestor: () => true,
       invokeCliCommand: () => { calls += 1; throw new Error('CLI must not run'); },
@@ -388,6 +484,7 @@ describe('Supabase CLI project safety', () => {
         }],
         expectedGitSha,
         expectedProjectRef: projectRef,
+        unappliedAliasSourceVersions: [],
       }),
       gitIsAncestor: (_root: string, ancestor: string, descendant: string) => ancestor === sourceSha && descendant === targetSha,
       invokeCliCommand: () => { spawnCalls += 1; return { status: 0 }; },
@@ -410,7 +507,7 @@ describe('Supabase CLI project safety', () => {
       env: { SUPABASE_PROJECT_REF: projectRef, NANOFLOW_PUSH_TARGET_SHA: targetSha, NANOFLOW_CURRENT_TARGET_SHA: targetSha, NANOFLOW_PREFLIGHT_NOW_UTC: '2026-11-22T08:21:00Z' },
       root: process.cwd(),
       readLinkedProjectRef: () => projectRef,
-      loadLedgerSnapshots: () => ({ ok: true, ledgers: [{ projectRef, sourceGitSha: sourceSha, capturedAtUtc: '2026-11-22T08:20:00Z', maxAgeSeconds: 60, rows: [], sourceEvidence: { tool: 'mcp__supabase.execute_sql', queryId: 'q', query: 'SELECT', resultRowCount: 0 } }], expectedGitSha: sourceSha, expectedProjectRef: projectRef }),
+      loadLedgerSnapshots: () => ({ ok: true, ledgers: [{ projectRef, sourceGitSha: sourceSha, capturedAtUtc: '2026-11-22T08:20:00Z', maxAgeSeconds: 60, rows: [], sourceEvidence: { tool: 'mcp__supabase.execute_sql', queryId: 'q', query: 'SELECT', resultRowCount: 0 } }], expectedGitSha: sourceSha, expectedProjectRef: projectRef, unappliedAliasSourceVersions: [] }),
       gitIsAncestor: () => true,
       invokeCliCommand: () => { spawnCalls += 1; return { status: 0 }; },
       runMigrationPreflight: () => { guardCalls += 1; return { ok: true, status: 0 }; },
@@ -457,6 +554,7 @@ describe('Supabase CLI project safety', () => {
         ledgers: [{ projectRef, sourceGitSha: sourceSha, expectedGitSha: sourceSha, capturedAtUtc: '2026-11-22T08:20:00Z', maxAgeSeconds: 60, rows: [], sourceEvidence: { tool: 'mcp__supabase.execute_sql', queryId: 'q', query: 'SELECT', resultRowCount: 0 } }],
         expectedGitSha: sourceSha,
         expectedProjectRef: projectRef,
+        unappliedAliasSourceVersions: [],
       }),
       gitIsAncestor: (root: string, ancestor: string, descendant: string) => { ancestorArgs = { root, ancestor, descendant }; return true; },
       invokeCliCommand: () => { spawnCalls += 1; return { status: 0 }; },
@@ -484,6 +582,7 @@ describe('Supabase CLI project safety', () => {
         ledgers: [{ projectRef, sourceGitSha: sourceSha, expectedGitSha: sourceSha, capturedAtUtc: '2026-11-22T08:20:00Z', maxAgeSeconds: 60, rows: [], sourceEvidence: { tool: 'mcp__supabase.execute_sql', queryId: 'q', query: 'SELECT', resultRowCount: 0 } }],
         expectedGitSha: sourceSha,
         expectedProjectRef: projectRef,
+        unappliedAliasSourceVersions: [],
       }),
       gitIsAncestor: () => false,
       invokeCliCommand: () => { spawnCalls += 1; return { status: 0 }; },
@@ -504,7 +603,7 @@ describe('Supabase CLI project safety', () => {
       env: { SUPABASE_PROJECT_REF: projectRef, NANOFLOW_PUSH_TARGET_SHA: targetSha, NANOFLOW_CURRENT_TARGET_SHA: targetSha, NANOFLOW_PREFLIGHT_NOW_UTC: '2026-11-22T08:21:00Z' },
       root: process.cwd(),
       readLinkedProjectRef: () => projectRef,
-      loadLedgerSnapshots: () => ({ ok: true, ledgers: [{ projectRef, sourceGitSha: 'c'.repeat(40), capturedAtUtc: '2026-11-22T08:20:00Z', maxAgeSeconds: 60, rows: [], sourceEvidence: { tool: 'mcp__supabase.execute_sql', queryId: 'q', query: 'SELECT', resultRowCount: 0 } }], expectedGitSha: 'c'.repeat(40), expectedProjectRef: projectRef }),
+      loadLedgerSnapshots: () => ({ ok: true, ledgers: [{ projectRef, sourceGitSha: 'c'.repeat(40), capturedAtUtc: '2026-11-22T08:20:00Z', maxAgeSeconds: 60, rows: [], sourceEvidence: { tool: 'mcp__supabase.execute_sql', queryId: 'q', query: 'SELECT', resultRowCount: 0 } }], expectedGitSha: 'c'.repeat(40), expectedProjectRef: projectRef, unappliedAliasSourceVersions: [] }),
       gitIsAncestor: () => true,
       invokeCliCommand: () => { spawnCalls += 1; return { status: 0 }; },
       runMigrationPreflight: (_root: string, options: unknown) => { preflightArgs = options; return { ok: true, status: 0 }; },

@@ -91,6 +91,21 @@ describe('cleanup attachment cloud outbox', () => {
     expect(objects.has(objectPath(restored))).toBe(true);
   });
 
+  it('preserves a claimed cloud job when retirement cannot be verified and sends no delete', async () => {
+    const path = 'owner/project/task/file.txt';
+    const rpc = vi.fn<AttachmentCleanupRpc>(async name => {
+      if (name === 'claim_attachment_cleanup_jobs') return { data: [{ bucket: 'attachments', object_path: path, claim_token: 'claim', attempt_count: 0 }], error: null };
+      if (name === 'retire_attachment_objects') return { data: { status: 'referenced' }, error: null };
+      return { data: true, error: null };
+    });
+    const remove = vi.fn<AttachmentCleanupRemove>();
+    const result = await drainAttachmentCleanupOutbox({ rpc, storage: { from: () => ({ remove }) } }, 1);
+    expect(result).toMatchObject({ claimedCount: 1, deletedCount: 0 });
+    expect(remove).not.toHaveBeenCalled();
+    expect(rpc).toHaveBeenCalledWith('fail_attachment_cleanup_job', expect.objectContaining({ p_object_path: path, p_claim_token: 'claim', p_error: expect.stringContaining('retirement') }));
+    expect(rpc).not.toHaveBeenCalledWith('complete_attachment_cleanup_job', expect.anything());
+  });
+
   it('atomically claims task metadata and maps cleanup jobs to RPC payloads', async () => {
     const rpc = vi.fn<AttachmentCleanupRpc>().mockResolvedValue({ data: true, error: null });
     const client = createClient(rpc);
@@ -130,8 +145,8 @@ describe('cleanup attachment cloud outbox', () => {
       if (name === 'claim_attachment_cleanup_jobs') {
         return {
           data: [
-            { bucket: 'attachments', object_path: 'owner/a', claim_token: 'token-a', attempt_count: 0 },
-            { bucket: 'attachments', object_path: 'owner/b', claim_token: 'token-b', attempt_count: 2 },
+            { bucket: 'attachments', object_path: 'owner/project/task/a.txt', claim_token: 'token-a', attempt_count: 0 },
+            { bucket: 'attachments', object_path: 'owner/project/task/b.txt', claim_token: 'token-b', attempt_count: 2 },
           ],
           error: null,
         };
@@ -140,7 +155,7 @@ describe('cleanup attachment cloud outbox', () => {
     });
     const remove = vi.fn<AttachmentCleanupRemove>(async (paths) => ({
       data: null,
-      error: paths[0] === 'owner/b' ? { message: 'storage unavailable' } : null,
+      error: paths[0] === 'owner/project/task/b.txt' ? { message: 'storage unavailable' } : null,
     }));
     const client = createClient(rpc, remove);
 
@@ -149,18 +164,18 @@ describe('cleanup attachment cloud outbox', () => {
     expect(result).toEqual({
       claimedCount: 2,
       deletedCount: 1,
-      errors: ['owner/b: storage unavailable'],
+      errors: ['owner/project/task/b.txt: storage unavailable'],
     });
     expect(rpc).toHaveBeenCalledWith('complete_attachment_cleanup_job', {
       p_bucket: 'attachments',
-      p_object_path: 'owner/a',
+      p_object_path: 'owner/project/task/a.txt',
       p_claim_token: 'token-a',
     });
     expect(rpc).toHaveBeenCalledWith('fail_attachment_cleanup_job', {
       p_bucket: 'attachments',
-      p_object_path: 'owner/b',
+      p_object_path: 'owner/project/task/b.txt',
       p_claim_token: 'token-b',
-      p_error: 'owner/b: storage unavailable',
+      p_error: 'owner/project/task/b.txt: storage unavailable',
     });
   });
 
@@ -170,7 +185,7 @@ describe('cleanup attachment cloud outbox', () => {
         return {
           data: [{
             bucket: 'attachments',
-            object_path: 'owner/a',
+            object_path: 'owner/project/task/a.txt',
             claim_token: 'token-a',
             attempt_count: 0,
           }],
@@ -188,7 +203,7 @@ describe('cleanup attachment cloud outbox', () => {
 
     expect(result.deletedCount).toBe(0);
     expect(result.errors).toEqual([
-      'owner/a: cleanup completion claim was lost',
+      'owner/project/task/a.txt: cleanup completion claim was lost',
     ]);
     expect(rpc).not.toHaveBeenCalledWith(
       'fail_attachment_cleanup_job',
@@ -203,7 +218,12 @@ function createClient(
     .mockResolvedValue({ data: null, error: null }),
 ): AttachmentCleanupOutboxClient {
   return {
-    rpc,
+    rpc: async (name, args) => {
+      if (name === 'retire_attachment_objects') return { data: {
+        status: 'retired', ownerId: args['p_owner_id'], objects: (args['p_objects'] as Array<{ object_path: string; operation_id: string }>).map(row => ({ path: row.object_path, operationId: row.operation_id, status: 'retired' })),
+      }, error: null };
+      return rpc(name, args);
+    },
     storage: {
       from: () => ({ remove }),
     },

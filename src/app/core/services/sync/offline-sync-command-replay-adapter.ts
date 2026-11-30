@@ -145,17 +145,14 @@ export function createOfflineSyncCommandEnvelopeDispatcher(
       };
     }
     const confirmation = await client.getOfflineCommandStatus({ operationId: command.operationId });
-    const domainStatus = confirmation.domainApplyStatus ?? 'missing';
     const binding = offlineSyncCommandReceiptBinding(command, confirmation);
-    const domainApplied = confirmation.appliedToDomainTables === true
-      && (domainStatus === 'applied' || domainStatus === 'idempotent-replay');
-    const success = domainApplied && binding === 'matched';
+    const domain = offlineSyncCommandDomainReceipt(command, confirmation);
+    const success = domain.applied && binding === 'matched';
     return {
       success,
-      decision: domainStatus === 'missing' ? 'domain-apply-status-unavailable'
-        : domainApplied && binding !== 'matched' ? binding : domainStatus,
+      decision: claimsAppliedOfflineSyncCommand(confirmation) && binding !== 'matched' ? binding : domain.decision,
       rawResponse: { ingest: ingest.raw, confirmation: confirmation.raw },
-      ...(confirmation.serverUpdatedAt === undefined ? {} : { serverUpdatedAt: confirmation.serverUpdatedAt }),
+      ...(!success || confirmation.serverUpdatedAt === undefined ? {} : { serverUpdatedAt: confirmation.serverUpdatedAt }),
     };
   };
 }
@@ -167,9 +164,47 @@ export function reconcileOfflineSyncCommandReceipt(
 ): RetryQueueUnknownOutcomeReconcileResult {
   if (status.reason === 'offline-command-not-found') return 'replay';
   if (offlineSyncCommandReceiptBinding(command, status) !== 'matched') return 'unknown';
-  if (status.appliedToDomainTables === true
-    && (status.domainApplyStatus === 'applied' || status.domainApplyStatus === 'idempotent-replay')) return 'settled';
-  return status.domainApplyStatus && status.domainApplyStatus !== 'missing' ? 'replay' : 'unknown';
+  const domain = offlineSyncCommandDomainReceipt(command, status);
+  if (domain.applied) return 'settled';
+  return domain.decision === 'domain-apply-status-unavailable' || domain.decision === 'domain-apply-result-unverified'
+    ? 'unknown' : 'replay';
+}
+
+function claimsAppliedOfflineSyncCommand(receipt: SyncRpcResult): boolean {
+  return receipt.appliedToDomainTables === true
+    && (receipt.domainApplyStatus === 'applied' || receipt.domainApplyStatus === 'idempotent-replay');
+}
+
+/** An ingest/domain status cannot acknowledge a nested stale no-op or an unverified domain result. */
+function offlineSyncCommandDomainReceipt(
+  command: OfflineSyncCommandEnvelope,
+  receipt: SyncRpcResult,
+): { applied: boolean; decision: string } {
+  const domainStatus = receipt.domainApplyStatus ?? 'missing';
+  if (domainStatus === 'missing') return { applied: false, decision: 'domain-apply-status-unavailable' };
+  if (!claimsAppliedOfflineSyncCommand(receipt)) return { applied: false, decision: domainStatus };
+  if (!isAppliedRpcResult(receipt)) return { applied: false, decision: 'domain-apply-result-unverified' };
+  const raw = asRecord(receipt.raw);
+  const results = [receipt.domainApplyResult, raw['domainApplyResult'], raw['domain_apply_result']].map(asRecord);
+  if (receipt.stalePayload === true || raw['stale_payload'] === true
+    || results.some(result => result['stale_payload'] === true || result['stalePayload'] === true)) {
+    return { applied: false, decision: 'stale-payload' };
+  }
+  const result = asRecord(receipt.domainApplyResult === undefined
+    ? raw['domainApplyResult'] ?? raw['domain_apply_result'] : receipt.domainApplyResult);
+  const malformedStale = ['stale_payload', 'stalePayload'].some(key =>
+    Object.prototype.hasOwnProperty.call(result, key) && typeof result[key] !== 'boolean');
+  if (malformedStale || (result['status'] !== 'applied' && result['status'] !== 'idempotent-replay')) {
+    return { applied: false, decision: 'domain-apply-result-unverified' };
+  }
+  if (command.command === 'task.delete' || command.command === 'task.permanently_delete') {
+    const skippedIds: unknown = result['skipped_ids'];
+    if (!Array.isArray(skippedIds) || skippedIds.some(id => id !== command.entityId)) {
+      return { applied: false, decision: 'domain-apply-result-unverified' };
+    }
+    if (skippedIds.length > 0) return { applied: false, decision: 'task-delete-skipped' };
+  }
+  return { applied: true, decision: domainStatus };
 }
 
 function offlineSyncCommandReceiptBinding(
@@ -303,7 +338,7 @@ export function createOfflineSyncCommandRpcDispatchers(
       baseUpdatedAt: command.baseUpdatedAt ?? null,
       deleteMode: command.command === 'task.permanently_delete' ? 'purge' : 'soft',
     });
-    return toReplayDispatchOutcome(result);
+    return toTaskDeleteReplayOutcome(result, command.entityId);
   };
   const connectionUpsert = async (command: OfflineSyncCommandEnvelope): Promise<OfflineSyncCommandReplayDispatchOutcome | null> => {
     const connection = readPayloadEntity<Connection>(asRecord(command.normalizedResultPatch), 'connection');
@@ -405,6 +440,28 @@ function toReplayDispatchOutcome(result: SyncRpcResult): OfflineSyncCommandRepla
     decision: result.decision ?? result.status,
     ...(result.raw === undefined ? {} : { rawResponse: result.raw }),
     ...(result.serverUpdatedAt === undefined ? {} : { serverUpdatedAt: result.serverUpdatedAt }),
+  };
+}
+
+/** A task delete with any skipped ID is not an acknowledged offline command. */
+function toTaskDeleteReplayOutcome(
+  result: SyncRpcResult,
+  requestedTaskId: string,
+): OfflineSyncCommandReplayDispatchOutcome {
+  const outcome = toReplayDispatchOutcome(result);
+  const skippedIds = result.skippedIds ?? [];
+  if (skippedIds.length === 0) return outcome;
+
+  return {
+    ...outcome,
+    success: false,
+    decision: skippedIds.every(id => id === requestedTaskId)
+      ? 'task-delete-skipped'
+      : 'task-delete-skipped-id-mismatch',
+    rawResponse: {
+      response: result.raw ?? null,
+      skippedIds,
+    },
   };
 }
 
@@ -511,6 +568,7 @@ function toOfflineSyncCommandReplayResult(
 ): OfflineSyncCommandReplayResult {
   if (typeof outcome !== 'boolean' && !outcome.success && [
     'reconciliation-pending', 'command-receipt-identity-unverified', 'domain-apply-status-unavailable',
+    'domain-apply-result-unverified',
   ].includes(outcome.decision ?? '')) {
     return { status: 'unknown', decision: outcome.decision,
       ...(captureEvidence && outcome.rawResponse !== undefined ? { rawResponse: outcome.rawResponse } : {}),

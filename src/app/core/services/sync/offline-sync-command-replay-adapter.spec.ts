@@ -9,6 +9,7 @@ import {
 } from '../../../../services/sync/offline-sync-command-envelope';
 import {
   replayOfflineSyncCommand,
+  reconcileOfflineSyncCommandReceipt,
   createOfflineSyncCommandRpcDispatchers,
   createOfflineSyncCommandEnvelopeDispatchers,
   OFFLINE_SYNC_SERVER_DOMAIN_COMMANDS,
@@ -18,6 +19,7 @@ import {
 } from './offline-sync-command-replay-adapter';
 import { IndexedDbOfflineCommandStore } from '../../../../services/sync/offline-command-store';
 import type { RetryOperationHandler } from './retry-queue.types';
+import type { SyncRpcResult } from '../../../../services/sync-rpc-client.service';
 
 function command(
   status: 'pending' | 'unknown' = 'pending',
@@ -199,6 +201,7 @@ describe('offline-sync-command-replay-adapter', () => {
     });
     const getOfflineCommandStatus = vi.fn().mockResolvedValue({
       status: 'applied', domainApplyStatus: 'applied', appliedToDomainTables: true,
+      domainApplyResult: { status: 'applied', stale_payload: false },
       raw: { status: 'applied', domainApplyStatus: 'applied', appliedToDomainTables: true,
         operationId: command().operationId, commandDigest: 'c9a6ea7db738d8cb5fc354f55fd74805f0b1308183ce1b7cdaffb05d5502c619',
         commandIdentity: receiptIdentity(command()) },
@@ -216,6 +219,146 @@ describe('offline-sync-command-replay-adapter', () => {
     expect(getOfflineCommandStatus).toHaveBeenCalledWith({ operationId: candidate.operationId });
   });
 
+  it.each([
+    'project.update', 'black_box_entry.update', 'focus_session.update', 'routine_task.update',
+  ] as const)('preserves %s when a bound historical receipt reports an inner stale no-op', async kind => {
+    const candidate = command('pending', kind);
+    const original = structuredClone(candidate);
+    for (const domainStatus of ['applied', 'idempotent-replay']) {
+      const confirmation: SyncRpcResult = {
+        status: 'applied', domainApplyStatus: domainStatus, appliedToDomainTables: true,
+        domainApplyResult: { status: 'applied', stale_payload: true },
+        raw: {
+          operationId: candidate.operationId,
+          commandDigest: 'c9a6ea7db738d8cb5fc354f55fd74805f0b1308183ce1b7cdaffb05d5502c619',
+          commandIdentity: receiptIdentity(candidate),
+          domainApplyResult: { status: 'applied', stale_payload: true },
+        },
+      };
+      const dispatchers = createOfflineSyncCommandEnvelopeDispatchers({
+        applyOfflineCommand: vi.fn().mockResolvedValue({ status: 'idempotent-replay', raw: { original: 'ingest' } }),
+        getOfflineCommandStatus: vi.fn().mockResolvedValue(confirmation),
+      });
+      const result = await replayOfflineSyncCommand(candidate, handler(), {
+        commands: dispatchers, captureRemoteEvidence: true,
+      });
+
+      expect(result).toMatchObject({ status: 'replayed', success: false, decision: 'stale-payload' });
+      expect(result).toHaveProperty('rawResponse.confirmation', confirmation.raw);
+      expect(reconcileOfflineSyncCommandReceipt({ ...candidate, status: 'unknown' }, confirmation)).toBe('replay');
+      expect(candidate).toEqual(original);
+    }
+  });
+
+  it.each(['task.delete', 'task.permanently_delete'] as const)(
+    'does not settle %s when the bound domain receipt skipped the requested task', async kind => {
+      const candidate = command('unknown', kind, 'task');
+      const domainApplyResult = { status: 'applied', deleted_count: 0, skipped_ids: [candidate.entityId] };
+      const confirmation: SyncRpcResult = {
+        status: 'applied', domainApplyStatus: 'applied', appliedToDomainTables: true,
+        domainApplyResult,
+        raw: {
+          operationId: candidate.operationId,
+          commandDigest: 'c9a6ea7db738d8cb5fc354f55fd74805f0b1308183ce1b7cdaffb05d5502c619',
+          commandIdentity: receiptIdentity(candidate),
+          domainApplyResult,
+        },
+      };
+      const dispatchers = createOfflineSyncCommandEnvelopeDispatchers({
+        applyOfflineCommand: vi.fn().mockResolvedValue({ status: 'idempotent-replay', raw: {} }),
+        getOfflineCommandStatus: vi.fn().mockResolvedValue(confirmation),
+      });
+      expect(reconcileOfflineSyncCommandReceipt(candidate, confirmation)).toBe('replay');
+      await expect(replayOfflineSyncCommand({ ...candidate, status: 'pending' }, handler(), {
+        commands: dispatchers, captureRemoteEvidence: true,
+      })).resolves.toMatchObject({
+        status: 'replayed', success: false, decision: 'task-delete-skipped',
+        rawResponse: { confirmation: confirmation.raw },
+      });
+
+      for (const skipped_ids of [undefined, [null], ['different-task']]) {
+        const malformed = {
+          ...confirmation,
+          domainApplyResult: { ...domainApplyResult, skipped_ids },
+          raw: { ...confirmation.raw as object, domainApplyResult: { ...domainApplyResult, skipped_ids } },
+        };
+        expect(reconcileOfflineSyncCommandReceipt(candidate, malformed)).toBe('unknown');
+      }
+    },
+  );
+
+  it.each([undefined, null, 'not-a-result', [], {},
+    { status: 'applied', stale_payload: 'true' }, { status: 'applied', stale_payload: null }])(
+    'keeps a bound receipt with unverified domain proof unknown: %j', async domainApplyResult => {
+      const candidate = command();
+      const confirmation: SyncRpcResult = {
+        status: 'applied', domainApplyStatus: 'applied', appliedToDomainTables: true,
+        domainApplyResult,
+        raw: {
+          operationId: candidate.operationId,
+          commandDigest: 'c9a6ea7db738d8cb5fc354f55fd74805f0b1308183ce1b7cdaffb05d5502c619',
+          commandIdentity: receiptIdentity(candidate), domainApplyResult,
+        },
+      };
+      const dispatchers = createOfflineSyncCommandEnvelopeDispatchers({
+        applyOfflineCommand: vi.fn().mockResolvedValue({ status: 'idempotent-replay', raw: {} }),
+        getOfflineCommandStatus: vi.fn().mockResolvedValue(confirmation),
+      });
+      await expect(replayOfflineSyncCommand(candidate, handler(), {
+        commands: dispatchers, captureRemoteEvidence: true,
+      })).resolves.toMatchObject({ status: 'unknown', decision: 'domain-apply-result-unverified' });
+      expect(reconcileOfflineSyncCommandReceipt(candidate, confirmation)).toBe('unknown');
+    },
+  );
+
+  it.each(['domainApplyResult', 'domain_apply_result'])('uses raw %s proof without losing stale rejection', async resultKey => {
+    const candidate = command();
+    const raw = {
+      operationId: candidate.operationId,
+      commandDigest: 'c9a6ea7db738d8cb5fc354f55fd74805f0b1308183ce1b7cdaffb05d5502c619',
+      commandIdentity: receiptIdentity(candidate),
+    };
+    const stale: SyncRpcResult = {
+      status: 'idempotent-replay', domainApplyStatus: 'idempotent-replay', appliedToDomainTables: true,
+      raw: { ...raw, [resultKey]: { status: 'applied', stale_payload: true } },
+    };
+    const fresh: SyncRpcResult = {
+      ...stale, raw: { ...raw, [resultKey]: { status: 'applied', stale_payload: false } },
+    };
+    const getOfflineCommandStatus = vi.fn().mockResolvedValueOnce(stale).mockResolvedValueOnce(fresh);
+    const dispatchers = createOfflineSyncCommandEnvelopeDispatchers({
+      applyOfflineCommand: vi.fn().mockResolvedValue({ status: 'idempotent-replay', raw: {} }), getOfflineCommandStatus,
+    });
+
+    await expect(dispatchers['task.update']!(candidate)).resolves.toMatchObject({ success: false, decision: 'stale-payload' });
+    expect(reconcileOfflineSyncCommandReceipt(candidate, stale)).toBe('replay');
+    await expect(dispatchers['task.update']!(candidate)).resolves.toMatchObject({ success: true, decision: 'idempotent-replay' });
+    expect(reconcileOfflineSyncCommandReceipt(candidate, fresh)).toBe('settled');
+  });
+
+  it.each(['rejected', 'accepted-shadow', 'reconciliation-pending'] as const)(
+    'keeps contradictory outer status %s unconfirmed despite inner applied flags', async status => {
+      const candidate = command();
+      const confirmation: SyncRpcResult = {
+        status, domainApplyStatus: 'applied', appliedToDomainTables: true,
+        domainApplyResult: { status: 'applied', stale_payload: false },
+        raw: {
+          operationId: candidate.operationId,
+          commandDigest: 'c9a6ea7db738d8cb5fc354f55fd74805f0b1308183ce1b7cdaffb05d5502c619',
+          commandIdentity: receiptIdentity(candidate),
+        },
+      };
+      const dispatchers = createOfflineSyncCommandEnvelopeDispatchers({
+        applyOfflineCommand: vi.fn().mockResolvedValue({ status: 'idempotent-replay', raw: {} }),
+        getOfflineCommandStatus: vi.fn().mockResolvedValue(confirmation),
+      });
+      await expect(replayOfflineSyncCommand(candidate, handler(), {
+        commands: dispatchers, captureRemoteEvidence: true,
+      })).resolves.toMatchObject({ status: 'unknown', decision: 'domain-apply-result-unverified' });
+      expect(reconcileOfflineSyncCommandReceipt(candidate, confirmation)).toBe('unknown');
+    },
+  );
+
   it('accepts the same command after transport metadata and object-key order change', async () => {
     const candidate = command('pending', 'task.update');
     const identity = receiptIdentity(candidate);
@@ -228,6 +371,7 @@ describe('offline-sync-command-replay-adapter', () => {
       applyOfflineCommand: vi.fn().mockResolvedValue({ status: 'idempotent-replay', raw: {} }),
       getOfflineCommandStatus: vi.fn().mockResolvedValue({
         status: 'applied', domainApplyStatus: 'applied', appliedToDomainTables: true,
+        domainApplyResult: { status: 'applied', stale_payload: false },
         raw: {
           operationId: candidate.operationId,
           commandDigest: 'c9a6ea7db738d8cb5fc354f55fd74805f0b1308183ce1b7cdaffb05d5502c619',
@@ -271,6 +415,7 @@ describe('offline-sync-command-replay-adapter', () => {
       applyOfflineCommand: vi.fn().mockResolvedValue({ status: 'idempotent-replay', raw: {} }),
       getOfflineCommandStatus: vi.fn().mockResolvedValue({
         status: 'applied', domainApplyStatus: 'applied', appliedToDomainTables: true,
+        domainApplyResult: { status: 'applied', stale_payload: false },
         raw: {
           operationId: candidate.operationId,
           commandDigest: 'c9a6ea7db738d8cb5fc354f55fd74805f0b1308183ce1b7cdaffb05d5502c619',

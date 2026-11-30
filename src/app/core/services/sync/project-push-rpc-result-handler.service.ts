@@ -46,6 +46,18 @@ export class ProjectPushRpcResultHandlerService {
 
   async handle(input: ProjectPushRpcResultHandlerInput): Promise<boolean> {
     if (input.result.status === 'applied' || input.result.status === 'idempotent-replay') {
+      // Older RPCs can acknowledge a stale no-op as applied; the local edit is still unresolved.
+      if (input.result.stalePayload === true) {
+        this.handleConflict({
+          ...input,
+          result: {
+            ...input.result,
+            status: 'remote-newer',
+            reason: input.result.reason ?? 'stale_project_payload',
+            remoteUpdatedAt: input.result.remoteUpdatedAt ?? input.result.serverUpdatedAt,
+          },
+        });
+      }
       return this.handleApplied(input);
     }
 

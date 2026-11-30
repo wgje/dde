@@ -1,3 +1,6 @@
+import { decodeFocusConflictArchiveRecord } from './focus-conflict-archive.helpers';
+import { filterArchivedFocusActions, filterArchivedFocusDeadLetters } from './focus-conflict-archive-queue.helpers';
+import { preflightFocusArchiveActionQueue, readFocusConflictArchiveBackupRecord } from './focus-conflict-archive-backup.helpers';
 import { DB_CONFIG } from '../app/core/state/persistence/indexeddb.service';
 import {
   buildDataSafetyExportPackage,
@@ -159,8 +162,9 @@ export async function exportDataSafetyPackageFromIndexedDb(
     getFromStore<UnknownRecord>(db, DB_CONFIG.stores.meta, 'meta'),
   ]);
   const retryQueue = options.retryQueue ?? [];
-  const actionQueue = options.actionQueue ?? [];
-  const deadLetters = options.deadLetters ?? [];
+  const focusConflictArchives = await readFocusConflictArchiveBackupRecord(options.ownerUserId);
+  const actionQueue = filterArchivedFocusActions(options.actionQueue ?? [], focusConflictArchives);
+  const deadLetters = filterArchivedFocusDeadLetters(options.deadLetters ?? [], focusConflictArchives);
   const offlineCommandStore = createOfflineCommandStore();
   const offlineCommandStoreExport = await offlineCommandStore.exportOwner<OfflineSyncCommandEnvelope, unknown>(
     options.ownerUserId,
@@ -168,7 +172,7 @@ export async function exportDataSafetyPackageFromIndexedDb(
 
   return buildDataSafetyExportPackageFromRows(
     { projects, tasks, connections, syncCursors, meta },
-    { retryQueue, actionQueue, deadLetters },
+    { retryQueue, actionQueue, deadLetters, focusConflictArchives },
     options,
     offlineCommandStoreExport,
   );
@@ -180,6 +184,7 @@ function buildDataSafetyExportPackageFromRows(
     retryQueue: DataSafetyRetryQueueItem[];
     actionQueue: DataSafetyQueuedAction[];
     deadLetters: DataSafetyDeadLetterItem[];
+    focusConflictArchives: DataSafetyLocalStateSnapshot['focusConflictArchives'];
   },
   options: IndexedDbDataSafetyExportOptions,
   offlineCommandStoreExport?: OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown>,
@@ -198,6 +203,7 @@ function buildDataSafetyExportPackageFromRows(
     legacyRetryReview: options.legacyRetryReview ?? [],
     actionQueue: queues.actionQueue,
     deadLetters: queues.deadLetters,
+    focusConflictArchives: queues.focusConflictArchives,
     conflicts: options.conflicts ?? [],
     taskTombstones: options.taskTombstones ?? {},
     connectionTombstones: options.connectionTombstones ?? [],
@@ -256,9 +262,15 @@ export async function restoreDataSafetyPackageToIndexedDb(
   db: IDBDatabase,
   pkg: DataSafetyExportPackage,
 ): Promise<IndexedDbDataSafetyRestoreResult> {
+  pkg = structuredClone(pkg);
   const validationFailure = validateRestorePackage(pkg);
   if (validationFailure) return validationFailure;
-
+  try {
+    await preflightFocusArchiveActionQueue(pkg.ownerUserId, pkg.localState.focusConflictArchives, pkg.localState.actionQueue);
+  } catch (error) {
+    const errors = [formatRestoreError(error)];
+    return { success: false, plan: emptyRestorePlan(errors), errors };
+  }
   return restoreValidatedDataSafetyPackageToIndexedDb(db, pkg);
 }
 
@@ -493,6 +505,7 @@ async function claimInterruptedDataSafetyRestoreMarker(
   let marker: DataSafetyRestoreMarker | null;
   try {
     marker = await readDataSafetyRestoreMarker(ownerUserId);
+    if (marker) await decodeFocusConflictArchiveRecord(marker.localStateSnapshot.focusConflictArchiveRecord, ownerUserId);
   } catch (error) {
     return { marker: null, result: {
       recovered: false,

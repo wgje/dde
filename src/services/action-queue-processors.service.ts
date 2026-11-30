@@ -10,13 +10,12 @@ import {
   RealtimePollingService,
   RetryQueueEnqueueService,
 } from '../core-bridge';
-import { Project } from '../models';
 import { ActionQueueConnectionProcessorsService } from './action-queue-connection-processors.service';
 import { ActionQueueProjectProcessorsService } from './action-queue-project-processors.service';
 import { ActionQueueAttachmentProcessorsService } from './action-queue-attachment-processors.service';
 import { ActionQueueTaskFocusProcessorsService } from './action-queue-task-focus-processors.service';
 import { ActionQueueService } from './action-queue.service';
-import type { TaskDeleteBaseUpdatedAtMap } from './action-queue.types';
+import type { ProjectConflictHandler } from './action-queue-project-processors.types';
 
 @Injectable({
   providedIn: 'root'
@@ -48,15 +47,7 @@ export class ActionQueueProcessorsService {
     this.processorsInitialized = true;
   }
 
-  setProjectConflictHandler(
-    handler: (
-      localProject: Project,
-      remoteProject: Project,
-      ownerUserId?: string | null,
-      taskIdsToDelete?: string[],
-      taskDeleteBaseUpdatedAtMap?: TaskDeleteBaseUpdatedAtMap,
-    ) => void
-  ): void {
+  setProjectConflictHandler(handler: ProjectConflictHandler): void {
     this.projectProcessors.setProjectConflictHandler(handler);
   }
 

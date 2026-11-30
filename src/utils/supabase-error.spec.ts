@@ -313,6 +313,17 @@ describe('supabase-error', () => {
       expect(result.isRetryable).toBe(true);
     });
 
+    it.each([
+      ['40P01', 'deadlock detected'],
+      ['40001', 'could not serialize access due to concurrent update'],
+    ])('classifies aborted transaction SQLSTATE %s as retryable', (code, message) => {
+      const result = supabaseErrorToError({ code, message });
+
+      expect(result.errorType).toBe('DatabaseTransactionRetryableError');
+      expect(result.isRetryable).toBe(true);
+      expect(result.remoteOutcome).toBeUndefined();
+    });
+
     it('应该识别外键约束错误（23503）', () => {
       const error = { code: '23503', message: 'foreign_key_violation' };
       const result = supabaseErrorToError(error);

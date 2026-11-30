@@ -72,6 +72,7 @@ const RETRYABLE_ERROR_TYPES = new Set([
   'BrowserNetworkSuspendedError',
   'AuthRetryableFetchError',
   'RateLimitError',  // 429 速率限制错误应该重试
+  'DatabaseTransactionRetryableError', // PostgreSQL guarantees 40P01/40001 transaction rollback.
   'UnknownServerError',  // 504 等服务端错误返回非 JSON 响应时的回退类型
   'HtmlResponseError',  // 【#95057880】CDN/代理返回 HTML 替代 JSON，临时网络/缓存问题
   // 【关键修复】外键约束错误不可重试（意味着引用的数据不存在）
@@ -192,6 +193,12 @@ function classifyStatusCode(code: string | number | undefined, message: string |
       return { message: '权限不足 (RLS Policy Violation)', errorType: 'PermissionError' };
     case '23503':
       return { message: '关联数据尚未同步 (Foreign Key Violation)', errorType: 'ForeignKeyError' };
+    case '40P01':
+    case '40001':
+      return {
+        message: '数据库事务因并发冲突已回滚，可安全重放原操作',
+        errorType: 'DatabaseTransactionRetryableError',
+      };
     case 'P0001':
     case 'PGRST':
       return classifyPostgresBusinessError(message);

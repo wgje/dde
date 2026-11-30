@@ -202,13 +202,15 @@ export class SyncCoordinatorService {
       ownerUserId,
       pendingTaskDeleteIds,
       pendingTaskDeleteBaseUpdatedAtMap,
+      isCurrent,
     ) => {
-      this.publishConflict(
+      return this.publishConflict(
         localProject,
         remoteProject,
         ownerUserId,
         pendingTaskDeleteIds,
         pendingTaskDeleteBaseUpdatedAtMap,
+        isCurrent,
       );
     });
     this.actionQueueProcessors.setupProcessors();
@@ -528,14 +530,15 @@ export class SyncCoordinatorService {
     tombstoneTimestamps?: Record<string, string | number | null | undefined>,
     baseUpdatedAtMap?: TaskDeleteBaseUpdatedAtMap,
     operationId?: string,
+    onSkippedTaskDeletes?: (taskIds: string[]) => void,
   ): Promise<number> {
-    return this.taskSyncOps.softDeleteTasksBatch(
-      projectId,
-      taskIds,
-      tombstoneTimestamps,
-      baseUpdatedAtMap,
-      operationId,
-    );
+    return onSkippedTaskDeletes === undefined
+      ? this.taskSyncOps.softDeleteTasksBatch(
+        projectId, taskIds, tombstoneTimestamps, baseUpdatedAtMap, operationId,
+      )
+      : this.taskSyncOps.softDeleteTasksBatch(
+        projectId, taskIds, tombstoneTimestamps, baseUpdatedAtMap, operationId, onSkippedTaskDeletes,
+      );
   }
   
   /**
@@ -631,13 +634,15 @@ export class SyncCoordinatorService {
     ownerUserId?: string | null,
     pendingTaskDeleteIds?: string[],
     pendingTaskDeleteBaseUpdatedAtMap?: TaskDeleteBaseUpdatedAtMap,
-  ): void {
-    this.conflictCoordinator.publishConflict(
+    isCurrent?: () => boolean,
+  ): Promise<boolean> {
+    return this.conflictCoordinator.publishConflict(
       localProject,
       remoteProject,
       ownerUserId,
       pendingTaskDeleteIds,
       pendingTaskDeleteBaseUpdatedAtMap,
+      isCurrent,
     );
   }
   
@@ -693,8 +698,8 @@ export class SyncCoordinatorService {
     pendingTaskDeleteIds?: string[],
     pendingTaskDeleteBaseUpdatedAtMap?: TaskDeleteBaseUpdatedAtMap,
     isCurrent?: () => boolean,
-  ): Promise<void> {
-    await this.conflictCoordinator.captureConflict(
+  ): Promise<boolean> {
+    return await this.conflictCoordinator.captureConflict(
       localProject,
       remoteProject,
       ownerUserId,

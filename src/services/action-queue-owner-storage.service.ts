@@ -565,13 +565,10 @@ export class ActionQueueOwnerStorageService {
         if (!this.hasArchivedFocusConflictFilter()) {
           return Promise.resolve(this.publishLoadedDeadLetters(queue, runtime, persistRestoredSnapshot));
         }
-        return this.filterArchivedFocusConflictDeadLetters(restoreOwnerUserId, queue)
-          .then(filtered => this.publishLoadedDeadLetters(filtered, runtime, persistRestoredSnapshot))
-          .catch(error => {
-            // Archive lookup failure must not hide the source dead-letter material.
-            this.logger.warn('读取 Focus 冲突归档失败，保留原始本地死信', { error });
-            return this.publishLoadedDeadLetters(queue, runtime, persistRestoredSnapshot);
-          });
+        return this.loadAndPublishArchivedDeadLetters(
+          queue, restoreOwnerUserId, restoreGeneration, getCurrentRestoreGeneration,
+          runtime, persistRestoredSnapshot,
+        );
       } catch (e) {
         localSnapshotCorrupt = true;
         this.logger.warn('Failed to load dead letter queue from storage; IndexedDB backup restore will still be attempted', {
@@ -607,6 +604,30 @@ export class ActionQueueOwnerStorageService {
     }).filterArchivedFocusConflictDeadLetters;
     if (typeof filter !== 'function') return items;
     return (await filter.call(this.queueBackup, ownerUserId, items)) ?? items;
+  }
+
+  private async loadAndPublishArchivedDeadLetters(
+    queue: DeadLetterItem[], ownerUserId: string, restoreGeneration: number,
+    getCurrentRestoreGeneration: () => number, runtime: ActionQueueOwnerStorageRuntime,
+    persistRestoredSnapshot: boolean,
+  ): Promise<OwnerStorageRestoreOutcome> {
+    try {
+      const filtered = await this.filterArchivedFocusConflictDeadLetters(ownerUserId, queue);
+      if (!this.isDeadLetterRestoreCurrent(ownerUserId, restoreGeneration, getCurrentRestoreGeneration)) return 'stale';
+      return this.publishLoadedDeadLetters(filtered, runtime, persistRestoredSnapshot);
+    } catch (error) {
+      if (!this.isDeadLetterRestoreCurrent(ownerUserId, restoreGeneration, getCurrentRestoreGeneration)) return 'stale';
+      // Archive lookup failure must not hide the source dead-letter material.
+      this.logger.warn('读取 Focus 冲突归档失败，保留原始本地死信', { error });
+      return this.publishLoadedDeadLetters(queue, runtime, persistRestoredSnapshot);
+    }
+  }
+
+  private isDeadLetterRestoreCurrent(
+    ownerUserId: string, restoreGeneration: number, getCurrentRestoreGeneration: () => number,
+  ): boolean {
+    return restoreGeneration === getCurrentRestoreGeneration()
+      && ownerUserId === this.getCurrentOwnerUserId();
   }
 
   private publishLoadedDeadLetters(

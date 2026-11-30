@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { describe, expect, it } from 'vitest';
+import { stripApprovedInitBlackboxOwnerFence } from './blackbox-owner-conflict-fence.helpers';
 
 const initPath = 'scripts/init-supabase.sql';
 const migrationPath = 'supabase/migrations/20260731000000_external_source_link_operation_identity.sql';
@@ -10,7 +11,8 @@ const cachePath = 'src/app/core/external-sources/external-source-cache.service.t
 const servicePath = 'src/app/core/external-sources/external-source-link.service.ts';
 const marker = '-- FINAL CONVERGENCE: 20260731000000 external source link operation identity';
 const banner = '-- ============================================================\n-- 初始化完成';
-const initPreimage = 'd92ef4aafaed8f0de1f328334a4eba17fd590f4f3383098bc8d5781e10f74fef';
+// Updated after removing duplicate Widget owner-index declarations from fresh-init.
+const initPreimage = '7b69b9d7eb948022a1db0280845d8223d1181c8915b0dfd020d6d54185edd715';
 const widgetMarker = '-- FINAL CONVERGENCE: 20260729000000 widget black box action idempotency';
 const quotaMarker = '-- FINAL CONVERGENCE: 20260730000000 transcription usage quota immutability';
 const widgetHash = 'b8c0e4eaf5598216f2efc5afb8b0841879fc36de03e32939f6b2ac457b539ff1';
@@ -106,7 +108,8 @@ function uniqueOffset(source: string, value: string): number {
 
 describe('external source link operation identity convergence', () => {
   it('preserves the accepted init preimage and Widget block byte-for-byte', () => {
-    const init = read(initPath);
+    const beforeRetirement = read(initPath).split('\n\n-- FINAL CONVERGENCE: 20261129130000 attachment object retirement protocol\n')[0];
+    const init = stripApprovedInitBlackboxOwnerFence(Buffer.from(beforeRetirement)).toString('utf8');
     const start = uniqueOffset(init, marker);
     const end = uniqueOffset(init, banner);
     expect(start).toBeLessThan(end);

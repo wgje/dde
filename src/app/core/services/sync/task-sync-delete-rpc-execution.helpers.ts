@@ -38,14 +38,35 @@ interface AppliedPurgeTaskDeleteRpcInput extends SuccessfulTaskDeleteRpcInput {
 export async function applySuccessfulTaskDeleteRpc(
   input: SuccessfulTaskDeleteRpcInput,
 ): Promise<void> {
-  if (input.result.attachmentPaths && input.result.attachmentPaths.length > 0) {
-    await input.tombstoneService.deleteAttachmentFilesFromStorage(
-      input.client,
-      input.result.attachmentPaths,
-    );
-  }
-
   const { deletedTaskIds, skippedTaskIds } = selectAppliedTaskDeleteIds(input.result, input.taskIds);
+
+  // Attachment paths are a side effect of successfully deleted task IDs. A
+  // malformed/partial receipt must never let skipped IDs trigger Storage
+  // deletion, even if it carries a non-empty attachment_paths array.
+  // Paths are owner/project/task/object; fail closed on malformed shapes and
+  // keep only paths whose task segment belongs to the applied delete set.
+  if (deletedTaskIds.length > 0 && input.result.attachmentPaths && input.result.attachmentPaths.length > 0) {
+    const deletedTaskIdSet = new Set(deletedTaskIds);
+    const scopedAttachmentPaths = input.result.attachmentPaths.filter(path => {
+      const segments = path.split('/');
+      return segments.length === 4
+        && segments.every(segment => segment.length > 0)
+        && deletedTaskIdSet.has(segments[2]);
+    });
+    if (scopedAttachmentPaths.length > 0) {
+      await input.tombstoneService.deleteAttachmentFilesFromStorage(
+        input.client,
+        scopedAttachmentPaths,
+      );
+    }
+    if (scopedAttachmentPaths.length !== input.result.attachmentPaths.length) {
+      input.logger.warn('sync_delete_tasks attachment paths outside applied task scope skipped', {
+        projectId: input.projectId,
+        receiptPathCount: input.result.attachmentPaths.length,
+        scopedPathCount: scopedAttachmentPaths.length,
+      });
+    }
+  }
 
   input.tombstoneService.addLocalTombstones(
     input.projectId,

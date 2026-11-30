@@ -177,7 +177,7 @@ describe('ActionQueueProcessorsService', () => {
       },
     } as QueuedAction);
 
-    expect(result).toBe(true);
+    expect(result).toEqual(expect.objectContaining({ outcome: 'defer-retry' }));
     expect(onConflict).not.toHaveBeenCalled();
     expect(mockConflictStorageService.saveConflict).not.toHaveBeenCalled();
     expect(mockToastService.warning).not.toHaveBeenCalledWith('检测到数据冲突', expect.any(String));

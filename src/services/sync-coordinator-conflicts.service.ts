@@ -69,41 +69,29 @@ export class SyncCoordinatorConflictService {
     pendingTaskDeleteIds?: string[],
     pendingTaskDeleteBaseUpdatedAtMap?: TaskDeleteBaseUpdatedAtMap,
     isCurrent?: () => boolean,
-  ): Promise<void> {
-    if (isCurrent?.() === false) return;
+  ): Promise<boolean> {
+    if (isCurrent?.() === false) return false;
     const activeConflict = this.syncStateService.syncState().conflictData;
     if (this.isDuplicateActiveConflict(
-      activeConflict,
-      localProject,
-      remoteProject,
-      pendingTaskDeleteIds,
+      activeConflict, localProject, remoteProject, pendingTaskDeleteIds,
       pendingTaskDeleteBaseUpdatedAtMap,
     )) {
       try {
-        await this.saveConflictSilently(
-          localProject,
-          remoteProject,
-          [],
-          ownerUserId,
-          pendingTaskDeleteIds,
-          pendingTaskDeleteBaseUpdatedAtMap,
-          activeConflict?.conflictedAt,
+        const saved = await this.saveConflictSilently(
+          localProject, remoteProject, [], ownerUserId, pendingTaskDeleteIds,
+          pendingTaskDeleteBaseUpdatedAtMap, activeConflict?.conflictedAt,
         );
-        if (isCurrent?.() === false) return;
+        if (!saved || isCurrent?.() === false) return false;
       } catch (error) {
         this.logger.warn('保存重复冲突隔离区记录失败', { error, projectId: localProject.id });
+        return false;
       }
       this.logger.debug('跳过重复冲突发布', { projectId: localProject.id });
-      return;
+      return true;
     }
-
-    await this.publishNewConflict(
-      localProject,
-      remoteProject,
-      ownerUserId,
-      pendingTaskDeleteIds,
-      pendingTaskDeleteBaseUpdatedAtMap,
-      isCurrent,
+    return this.publishNewConflict(
+      localProject, remoteProject, ownerUserId, pendingTaskDeleteIds,
+      pendingTaskDeleteBaseUpdatedAtMap, isCurrent,
     );
   }
 
@@ -114,8 +102,8 @@ export class SyncCoordinatorConflictService {
     pendingTaskDeleteIds: string[] | undefined,
     pendingTaskDeleteBaseUpdatedAtMap: TaskDeleteBaseUpdatedAtMap | undefined,
     isCurrent?: () => boolean,
-  ): Promise<void> {
-    if (isCurrent?.() === false) return;
+  ): Promise<boolean> {
+    if (isCurrent?.() === false) return false;
     const conflictedAt = new Date().toISOString();
     let saved = false;
     try {
@@ -126,12 +114,12 @@ export class SyncCoordinatorConflictService {
     } catch (error) {
       this.logger.warn('保存冲突隔离区记录失败', { error, projectId: localProject.id });
     }
-    if (isCurrent?.() === false) return;
+    if (isCurrent?.() === false) return false;
     if (!saved) {
       this.logger.warn('冲突隔离区记录未持久化，跳过 active conflict 发布以避免刷新后丢失双方数据', {
         projectId: localProject.id,
       });
-      return;
+      return false;
     }
     const conflictData: SyncConflictData = {
       local: localProject, remote: remoteProject, projectId: localProject.id, conflictedAt,
@@ -142,6 +130,7 @@ export class SyncCoordinatorConflictService {
       localProject, remoteProject, projectId: localProject.id,
       pendingTaskDeleteIds, pendingTaskDeleteBaseUpdatedAtMap,
     });
+    return true;
   }
 
   async tryReloadConflictData(
@@ -221,29 +210,19 @@ export class SyncCoordinatorConflictService {
     pendingTaskDeleteIds?: string[],
     pendingTaskDeleteBaseUpdatedAtMap?: TaskDeleteBaseUpdatedAtMap,
     isCurrent?: () => boolean,
-  ): Promise<void> {
-    if (isCurrent?.() === false) return;
+  ): Promise<boolean> {
+    if (isCurrent?.() === false) return false;
     if (remoteProject) {
-      await this.publishConflict(
-        localProject,
-        remoteProject,
-        ownerUserId,
-        pendingTaskDeleteIds,
-        pendingTaskDeleteBaseUpdatedAtMap,
-        isCurrent,
+      return this.publishConflict(
+        localProject, remoteProject, ownerUserId, pendingTaskDeleteIds,
+        pendingTaskDeleteBaseUpdatedAtMap, isCurrent,
       );
-      return;
     }
-
-    if (isCurrent?.() === false) return;
-    await this.saveConflictSilently(
-      localProject,
-      undefined,
-      [],
-      ownerUserId,
-      pendingTaskDeleteIds,
+    const saved = await this.saveConflictSilently(
+      localProject, undefined, [], ownerUserId, pendingTaskDeleteIds,
       pendingTaskDeleteBaseUpdatedAtMap,
     );
+    return saved && isCurrent?.() !== false;
   }
 
   clearActiveConflict(): void {

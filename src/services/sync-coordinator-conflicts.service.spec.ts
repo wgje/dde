@@ -106,7 +106,7 @@ describe('SyncCoordinatorConflictService', () => {
     expect(events).toHaveLength(0);
 
     saveConflict.resolve(true);
-    await publishResult;
+    await expect(publishResult).resolves.toBe(true);
 
     expect(syncStateService.setConflict).toHaveBeenCalledWith(expect.objectContaining({
       projectId: 'project-1',
@@ -145,7 +145,7 @@ describe('SyncCoordinatorConflictService', () => {
 
     current = false;
     saveConflict.resolve(true);
-    await publishResult;
+    await expect(publishResult).resolves.toBe(false);
 
     expect(syncStateService.setConflict).not.toHaveBeenCalled();
     expect(events).toHaveLength(0);
@@ -160,10 +160,19 @@ describe('SyncCoordinatorConflictService', () => {
     const events: ConflictEvent[] = [];
     service.onConflict$.subscribe(event => events.push(event));
 
-    await service.publishConflict(localProject, remoteProject, 'user-1');
+    await expect(service.publishConflict(localProject, remoteProject, 'user-1')).resolves.toBe(false);
 
     expect(syncStateService.setConflict).not.toHaveBeenCalled();
     expect(events).toHaveLength(0);
+  });
+
+  it('returns false when durable capture throws without publishing active conflict', async () => {
+    const { service, syncStateService } = createService({
+      saveConflict: vi.fn().mockRejectedValue(new Error('conflict persistence unavailable')),
+    });
+    await expect(service.publishConflict(createProject(), createProject({ version: 2 }), 'user-1'))
+      .resolves.toBe(false);
+    expect(syncStateService.setConflict).not.toHaveBeenCalled();
   });
 
   it('restorePersistedConflictState 应恢复并发布一次带 fresh remote snapshot 的冲突状态', async () => {

@@ -1,3 +1,4 @@
+import { filterArchivedFocusActions } from './focus-conflict-archive-queue.helpers';
 /**
  * data-safety local-state 恢复内部实现（从 data-safety-indexeddb-adapter 下切）
  *
@@ -12,6 +13,8 @@ import {
   type DataSafetyExportPackage,
   type DataSafetySyncCursorRecord,
 } from './data-safety-package';
+import { assertFocusConflictArchiveRecordShape, decodeFocusConflictArchiveRecord, type FocusConflictArchiveRecord } from './focus-conflict-archive.helpers';
+import { applyFocusConflictArchiveBackup, preflightFocusArchiveActionQueue, readFocusArchiveQueueRestoreSnapshot, restoreFocusArchiveDeadLetterSnapshot } from './focus-conflict-archive-backup.helpers';
 import { LOCAL_QUEUE_CONFIG } from './action-queue-storage.helpers';
 import {
   createOfflineCommandStore,
@@ -27,7 +30,6 @@ import {
 import {
   normalizeDeadLetterBackupRecord,
   normalizeQueueBackupRecord,
-  readQueueBackupRecord,
   restoreActionQueue,
   restoreDeadLetters,
   restoreQueueBackupRecord,
@@ -121,6 +123,7 @@ export interface LocalStateRestoreSnapshot extends ProjectLocalStateRestoreSnaps
   actionQueueLocalStorageValue: string | null;
   deadLetterBackupRecord: DeadLetterBackupRecord | null;
   deadLetterLocalStorageValue: string | null;
+  focusConflictArchiveRecord?: FocusConflictArchiveRecord | null;
   auditLocalStorageValue: string | null;
   taskTombstonesLocalStorageValue?: string | null;
   connectionTombstonesLocalStorageValue?: string | null;
@@ -147,6 +150,9 @@ export async function restoreLocalState(
   pkg: DataSafetyExportPackage,
   retryQueueRestoreItems = prepareRetryQueueRestoreItems(pkg.ownerUserId, pkg.localState.retryQueue),
 ): Promise<void> {
+  const archive = await preflightFocusArchiveActionQueue(pkg.ownerUserId,
+    pkg.localState.focusConflictArchives, pkg.localState.actionQueue);
+  const actions = filterArchivedFocusActions(pkg.localState.actionQueue, archive);
   await restoreRetryQueue(pkg.ownerUserId, retryQueueRestoreItems);
   const legacyReviewItems = pkg.localState.legacyRetryReview;
   if (legacyReviewItems !== undefined) {
@@ -168,8 +174,13 @@ export async function restoreLocalState(
       throw new Error('legacy retry review restore read-back failed');
     }
   }
-  await restoreActionQueue(pkg.ownerUserId, pkg.localState.actionQueue);
-  await restoreDeadLetters(pkg.ownerUserId, pkg.localState.deadLetters);
+  await restoreActionQueue(pkg.ownerUserId, actions);
+  if (pkg.localState.focusConflictArchives !== undefined || archive !== null) {
+    await applyFocusConflictArchiveBackup(pkg.ownerUserId, pkg.localState.focusConflictArchives,
+      pkg.localState.deadLetters, NOOP_RESTORE_CHECKPOINT);
+  } else {
+    await restoreDeadLetters(pkg.ownerUserId, pkg.localState.deadLetters);
+  }
   restoreTombstones(pkg);
   await restoreConflicts(pkg);
   await restoreOfflineSnapshot(pkg);
@@ -190,19 +201,18 @@ export async function readLocalStateRestoreSnapshot(
   const retryQueueRestoreItems = prepareRetryQueueRestoreItems(ownerUserId, retryQueueItems);
   const [
     retryQueueIndexedDbItems,
-    actionQueueBackupRecord,
-    deadLetterBackupRecord,
+    queueSnapshot,
     conflictRestoreSnapshot,
     offlineSnapshotRestoreSnapshot,
     projectLocalStateRestoreSnapshot,
   ] = await Promise.all([
     readRetryQueueIndexedDbItems(),
-    readQueueBackupRecord<QueueBackupRecord>(`queue-backup:${ownerUserId}`),
-    readQueueBackupRecord<DeadLetterBackupRecord>(`dead-letter-backup:${ownerUserId}`),
+    readFocusArchiveQueueRestoreSnapshot(ownerUserId),
     readConflictRestoreSnapshot(ownerUserId),
     readOfflineSnapshotRestoreSnapshot(ownerUserId),
     readProjectLocalStateRestoreSnapshot(ownerUserId),
   ]);
+  const { actionQueueBackupRecord, deadLetterBackupRecord, focusConflictArchiveRecord } = queueSnapshot;
   const offlineCommandStoreExport = options.captureOfflineCommandStore
     ? await createOfflineCommandStore().exportOwner<OfflineSyncCommandEnvelope, unknown>(ownerUserId)
     : undefined;
@@ -219,6 +229,7 @@ export async function readLocalStateRestoreSnapshot(
     actionQueueBackupRecord,
     actionQueueLocalStorageValue: readLocalStorageValue(`${LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY}.${ownerUserId}`),
     deadLetterBackupRecord,
+    focusConflictArchiveRecord,
     deadLetterLocalStorageValue: readLocalStorageValue(`${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.${ownerUserId}`),
     auditLocalStorageValue: readLocalStorageValue(`${DATA_SAFETY_AUDIT_STORAGE_KEY_PREFIX}.${ownerUserId}`),
     ...readTombstoneLocalStateSnapshot(),
@@ -234,6 +245,8 @@ export async function restoreLocalStateSnapshot(
   snapshot: LocalStateRestoreSnapshot,
   canContinue: () => boolean = () => true,
 ): Promise<void> {
+  snapshot = structuredClone(snapshot);
+  await decodeFocusConflictArchiveRecord(snapshot.focusConflictArchiveRecord, ownerUserId);
   const errors: string[] = [];
   await restoreRetryQueueLocalStateSnapshot(ownerUserId, snapshot, canContinue, errors);
   await attemptLocalStateRollback(errors, 'legacyRetryReview localStorage', () => {
@@ -302,7 +315,7 @@ export async function restoreDeadLetterRestoreSnapshot(
   ownerUserId: string,
   snapshot: Pick<
     LocalStateRestoreSnapshot,
-    'deadLetterBackupRecord' | 'deadLetterLocalStorageValue'
+    'deadLetterBackupRecord' | 'deadLetterLocalStorageValue' | 'focusConflictArchiveRecord'
   >,
   canContinue: () => boolean = () => true,
   checkpoint: () => Promise<void> = NOOP_RESTORE_CHECKPOINT,
@@ -404,12 +417,22 @@ async function restoreDeadLetterLocalStateSnapshot(
   ownerUserId: string,
   snapshot: Pick<
     LocalStateRestoreSnapshot,
-    'deadLetterBackupRecord' | 'deadLetterLocalStorageValue'
+    'deadLetterBackupRecord' | 'deadLetterLocalStorageValue' | 'focusConflictArchiveRecord'
   >,
   canContinue: () => boolean,
   errors: string[],
   checkpoint: () => Promise<void> = NOOP_RESTORE_CHECKPOINT,
 ): Promise<void> {
+  if (snapshot.focusConflictArchiveRecord !== undefined) {
+    await attemptLocalStateRollback(errors, 'Focus archive and deadLetters QueueBackup', () => restoreFocusArchiveDeadLetterSnapshot(
+      ownerUserId,
+      { indexedDb: snapshot.deadLetterBackupRecord, localStorage: snapshot.deadLetterLocalStorageValue,
+        focusConflictArchives: snapshot.focusConflictArchiveRecord },
+      async () => { await checkpoint(); assertLocalStateRestoreContinuation(errors, canContinue); },
+    ));
+    assertLocalStateRestoreContinuation(errors, canContinue);
+    return;
+  }
   await checkpoint();
   await attemptLocalStateRollback(errors, 'deadLetters QueueBackup', async () => {
     await restoreQueueBackupRecord(`dead-letter-backup:${ownerUserId}`, snapshot.deadLetterBackupRecord);
@@ -647,6 +670,7 @@ function normalizeMarkerQueueRestoreSnapshot(
   | 'actionQueueLocalStorageValue'
   | 'deadLetterBackupRecord'
   | 'deadLetterLocalStorageValue'
+  | 'focusConflictArchiveRecord'
   | 'auditLocalStorageValue'> | null {
   const retryQueueIndexedDbItems = value['retryQueueIndexedDbItems'];
   const retryQueueRestoreItems = value['retryQueueRestoreItems'];
@@ -659,6 +683,12 @@ function normalizeMarkerQueueRestoreSnapshot(
     value['deadLetterBackupRecord'],
     ownerUserId,
   );
+  const focusConflictArchiveRecord = value['focusConflictArchiveRecord'];
+  if (focusConflictArchiveRecord !== undefined && focusConflictArchiveRecord !== null) {
+    try { assertFocusConflictArchiveRecordShape(focusConflictArchiveRecord, ownerUserId); }
+    catch { return null; } // eslint-disable-line no-restricted-syntax -- malformed marker must fail closed
+  }
+
   if ((retryQueueIndexedDbItems !== null && !isUnknownRecordArray(retryQueueIndexedDbItems))
     || (retryQueueRestoreItems !== undefined && !isUnknownRecordArray(retryQueueRestoreItems))
     || !isNullableString(value['retryQueueLocalStorageValue'])
@@ -694,6 +724,7 @@ function normalizeMarkerQueueRestoreSnapshot(
     actionQueueBackupRecord,
     actionQueueLocalStorageValue: value['actionQueueLocalStorageValue'],
     deadLetterBackupRecord,
+    ...(focusConflictArchiveRecord === undefined ? {} : { focusConflictArchiveRecord }),
     deadLetterLocalStorageValue: value['deadLetterLocalStorageValue'],
     auditLocalStorageValue: value['auditLocalStorageValue'],
   };

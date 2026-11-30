@@ -99,8 +99,15 @@ export class TaskSyncOperationsService {
     tombstoneTimestamps?: Record<string, string | number | null | undefined>,
     baseUpdatedAtMap?: Record<string, string | null | undefined>,
     operationId?: string,
+    onSkippedTaskDeletes?: (taskIds: string[]) => void,
   ): Promise<number> {
-    return await this.deleteOps.softDeleteTasksBatch(projectId, taskIds, tombstoneTimestamps, baseUpdatedAtMap, operationId);
+    return onSkippedTaskDeletes === undefined
+      ? await this.deleteOps.softDeleteTasksBatch(
+        projectId, taskIds, tombstoneTimestamps, baseUpdatedAtMap, operationId,
+      )
+      : await this.deleteOps.softDeleteTasksBatch(
+        projectId, taskIds, tombstoneTimestamps, baseUpdatedAtMap, operationId, onSkippedTaskDeletes,
+      );
   }
 
   async purgeTasksFromCloud(

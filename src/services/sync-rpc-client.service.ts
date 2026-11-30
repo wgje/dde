@@ -448,7 +448,14 @@ export class SyncRpcClientService {
     baseUpdatedAtMap?: Record<string, string | null | undefined>;
     abortSignal?: AbortSignal;
   }): Promise<SyncRpcResult> {
-    const baseMap = this.buildBaseUpdatedAtMap(params.taskIds, params.baseUpdatedAtMap);
+    const explicitBaseMap = this.buildBaseUpdatedAtMap(params.taskIds, params.baseUpdatedAtMap);
+    const singleTaskReplayBaseMap = params.baseUpdatedAtMap === undefined
+      && params.taskIds.length === 1
+      && typeof params.baseUpdatedAt === 'string'
+      && params.baseUpdatedAt.trim().length > 0
+      ? { [params.taskIds[0]]: params.baseUpdatedAt }
+      : null;
+    const baseMap = explicitBaseMap ?? singleTaskReplayBaseMap;
     return this.invokeRpc('sync_delete_tasks', {
       operation_id: params.operationId,
       protocol_version: this.clientProtocolVersion(),

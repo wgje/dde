@@ -1,6 +1,9 @@
 // Schema note (2026-11-28): linked production types are intentionally retained until the
 // target-bound receipt-identity migration is deployed; the forward migration adds
 // nullable public.sync_command_log.command_digest without changing current client rows.
+// Candidate schema supplement (2026-11-29): attachment_object_retirements and its
+// owner-scoped retirement RPC are derived from the reviewed forward migration, not
+// a claim that the linked production schema has already applied that migration.
 export type Json =
   | string
   | number
@@ -64,6 +67,22 @@ export type Database = {
           updated_at?: string | null
           value?: Json
         }
+        Relationships: []
+      }
+      attachment_object_retirements: {
+        Row: {
+          bucket: string
+          object_path: string
+          owner_id: string
+          project_id: string
+          task_id: string
+          operation_id: string
+          reason: string
+          retired_at: string
+        }
+        // Clients cannot mutate the proof table directly; use the checked RPC.
+        Insert: never
+        Update: never
         Relationships: []
       }
       black_box_entries: {
@@ -2116,6 +2135,14 @@ export type Database = {
           isOneToOne: true
           isSetofReturn: false
         }
+      }
+      retire_attachment_objects: {
+        Args: {
+          p_owner_id: string
+          p_objects: Json
+          p_reason: string
+        }
+        Returns: Json
       }
       record_sync_write_quarantine: {
         Args: {

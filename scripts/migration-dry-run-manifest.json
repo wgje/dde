@@ -119,6 +119,13 @@
       "reason": "CREATE INDEX CONCURRENTLY cannot run inside a transaction block.",
       "rollbackStrategy": "Run on a disposable Supabase branch after exporting a data-safety package; if foreign-key cascade or storage validation regresses, run DROP INDEX CONCURRENTLY IF EXISTS public.idx_task_tombstones_deleted_by; DROP INDEX CONCURRENTLY IF EXISTS public.idx_connection_tombstones_deleted_by; DROP INDEX CONCURRENTLY IF EXISTS public.idx_routine_completions_routine_id; DROP INDEX CONCURRENTLY IF EXISTS public.idx_routine_completion_events_routine_id.",
       "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261129140000_updated_at_trigger_deduplication.sql",
+      "category": "explicit-transaction",
+      "reason": "The migration owns BEGIN/COMMIT so preflight, duplicate-trigger removal, and postcondition verification are atomic.",
+      "rollbackStrategy": "On a disposable clone, recreate the four set_updated_at triggers with public.trigger_set_updated_at() and the Black Box trigger with public.update_black_box_updated_at(); canonical triggers and row data remain untouched.",
+      "requiresDataSafetyExport": true
     }
   ]
 }

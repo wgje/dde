@@ -1566,8 +1566,17 @@ function analyzePublicSchemaIndexState(source, options = {}) {
           cursor += 1;
         }
         const { columns, next } = readSimpleColumnList(tokens, cursor);
+        const statementEnd = findStatementEnd(tokens, next);
+        let predicateSignature = '';
+        for (let tail = next; tail < statementEnd; tail += 1) {
+          if (tokenValue(tokens, tail) === 'where') {
+            const [predicateStart, predicateEnd] = stripWrappingParentheses(tokens, tail + 1, statementEnd);
+            predicateSignature = normalizeIndexTokenRange(tokens, predicateStart, predicateEnd);
+            break;
+          }
+        }
         if (columns.length > 0 && (!ifNotExists || !indexes.has(indexName))) {
-          indexes.set(indexName, { table: tableRef.table, columns });
+          indexes.set(indexName, { table: tableRef.table, columns, predicateSignature });
         }
         index = Math.max(index, next - 1);
       }
@@ -1693,9 +1702,46 @@ function extractPublicRequiredInsertColumns(source) {
 
 function tableIndexCoverage(table, state, indexes) {
   return [
-    ...state.constraintIndexes.values(),
-    ...[...indexes.values()].filter(index => index.table === table).map(index => index.columns),
+    ...state.constraintIndexes.values().map(columns => ({ columns, predicateSignature: '' })),
+    ...[...indexes.values()]
+      .filter(index => index.table === table)
+      .map(index => ({ columns: index.columns, predicateSignature: index.predicateSignature || '' })),
   ];
+}
+
+function predicateProvesNonNullForeignKeyCoverage(predicateSignature, foreignKeyColumns) {
+  if (!predicateSignature) return true;
+  const values = predicateSignature
+    .split('|')
+    .map(token => token.startsWith('identifier:') ? token.slice('identifier:'.length) : token);
+  const segments = [];
+  let segment = [];
+  for (const value of values) {
+    if (value === 'and') {
+      if (segment.length > 0) segments.push(segment);
+      segment = [];
+    } else {
+      segment.push(value);
+    }
+  }
+  if (segment.length > 0) segments.push(segment);
+  if (segments.length !== foreignKeyColumns.length) return false;
+  const actual = segments.map(segment => {
+    if (segment.length !== 4) return null;
+    const [column, operator, negation, value] = segment;
+    if (operator !== 'is' || negation !== 'not' || value !== 'null') return null;
+    return column;
+  });
+  if (actual.some(column => column === null) || new Set(actual).size !== actual.length) return false;
+  return actual.length === foreignKeyColumns.length
+    && foreignKeyColumns.every(column => actual.includes(column));
+}
+
+function hasCoveringIndex(coverage, columns) {
+  return coverage.some(index => (
+    hasColumnPrefix(index.columns, columns)
+    && predicateProvesNonNullForeignKeyCoverage(index.predicateSignature, columns)
+  ));
 }
 
 function extractUnindexedPublicForeignKeys(source) {
@@ -1704,7 +1750,7 @@ function extractUnindexedPublicForeignKeys(source) {
   for (const [table, state] of tables) {
     const coverage = tableIndexCoverage(table, state, indexes);
     for (const columns of state.foreignKeys.values()) {
-      if (!coverage.some(indexColumns => hasColumnPrefix(indexColumns, columns))) {
+      if (!hasCoveringIndex(coverage, columns)) {
         results.push(formatForeignKey(table, columns));
       }
     }
@@ -1826,7 +1872,7 @@ function extractUnindexedPublicRlsPolicyColumns(source) {
     if (!state) continue;
     const coverage = tableIndexCoverage(policy.table, state, indexes);
     for (const column of extractDirectAuthUidPolicyColumns(policy.statement, state.columns)) {
-      if (!coverage.some(indexColumns => hasColumnPrefix(indexColumns, [column]))) {
+      if (!hasCoveringIndex(coverage, [column])) {
         results.push(`${policy.table}.${column}`);
       }
     }

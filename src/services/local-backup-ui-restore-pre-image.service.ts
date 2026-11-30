@@ -215,6 +215,7 @@ function buildPreImageCandidate(
     deadLetters: {
       indexedDb: localState.deadLetterBackupRecord,
       localStorage: localState.deadLetterLocalStorageValue,
+      ...(localState.focusConflictArchiveRecord === undefined ? {} : { focusConflictArchives: localState.focusConflictArchiveRecord }),
     },
     conflicts: localState.conflictRestoreSnapshot ?? null,
     metadata: sources.metadata,

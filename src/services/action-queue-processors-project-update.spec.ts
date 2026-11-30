@@ -278,7 +278,7 @@ describe('ActionQueueProcessorsService project:update processors', () => {
   });
 
   it('project:update should surface conflicts to the registered handler', async () => {
-    const onConflict = vi.fn();
+    const onConflict = vi.fn().mockResolvedValue(true);
     service.setProjectConflictHandler(onConflict);
     mockSyncService.saveProjectSmart.mockResolvedValueOnce({
       success: false,
@@ -301,11 +301,12 @@ describe('ActionQueueProcessorsService project:update processors', () => {
       'test-user',
       undefined,
       undefined,
+      expect.any(Function),
     );
   });
 
   it('project:update should preserve deferred task deletes and CAS baselines when surfacing conflicts', async () => {
-    const onConflict = vi.fn();
+    const onConflict = vi.fn().mockResolvedValue(true);
     service.setProjectConflictHandler(onConflict);
     mockSyncService.saveProjectSmart.mockResolvedValueOnce({
       success: false,
@@ -334,6 +335,7 @@ describe('ActionQueueProcessorsService project:update processors', () => {
       {
         'task-a': '2026-04-01T00:00:00.000Z',
       },
+      expect.any(Function),
     );
   });
 
@@ -537,7 +539,7 @@ describe('ActionQueueProcessorsService project:update processors', () => {
   });
 
   it('project:update should reload remote snapshot before persisting fallback conflict', async () => {
-    const onConflict = vi.fn();
+    const onConflict = vi.fn().mockResolvedValue(true);
     service.setProjectConflictHandler(onConflict);
     mockSyncService.saveProjectSmart.mockResolvedValueOnce({
       success: false,
@@ -572,12 +574,13 @@ describe('ActionQueueProcessorsService project:update processors', () => {
       {
         'task-a': '2026-04-01T00:00:00.000Z',
       },
+      expect.any(Function),
     );
     expect(mockConflictStorageService.saveConflict).not.toHaveBeenCalled();
   });
 
   it('project:update 在队列视图失效后不应再向当前会话注入冲突回调', async () => {
-    const onConflict = vi.fn();
+    const onConflict = vi.fn().mockResolvedValue(true);
     service.setProjectConflictHandler(onConflict);
     mockSyncService.saveProjectSmart.mockResolvedValueOnce({
       success: false,
@@ -594,7 +597,10 @@ describe('ActionQueueProcessorsService project:update processors', () => {
       },
     } as QueuedAction);
 
-    expect(result).toBe(true);
+    expect(result).toEqual(expect.objectContaining({
+      outcome: 'defer-retry',
+      error: expect.objectContaining({ code: 'SYNC_PROJECT_CONFLICT_PERSISTENCE_PENDING' }),
+    }));
     expect(onConflict).not.toHaveBeenCalled();
     expect(mockConflictStorageService.saveConflict).not.toHaveBeenCalled();
   });

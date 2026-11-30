@@ -245,8 +245,8 @@ function main() {
     report.freshInitUnsafeViewPrivileges,
     [],
   );
-  expectCount(errors, 'production RPC reference sites', rpcReport.references.length, 37);
-  expectCount(errors, 'production RPC function names', rpcReport.rpcNames.length, 35);
+  expectCount(errors, 'production RPC reference sites', rpcReport.references.length, 38);
+  expectCount(errors, 'production RPC function names', rpcReport.rpcNames.length, 36);
   expectList(
     errors,
     'unresolved production RPC reference sites',
@@ -259,7 +259,7 @@ function main() {
     errors,
     'fresh-init RPC functions missing',
     rpcReport.missingFromFreshInit,
-    ['apply_widget_focus_action'],
+    [],
   );
   expectList(
     errors,

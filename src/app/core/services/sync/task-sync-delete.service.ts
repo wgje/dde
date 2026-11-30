@@ -204,6 +204,7 @@ export class TaskSyncDeleteService extends TaskSyncOperationsBase {
     tombstoneTimestamps?: Record<string, string | number | null | undefined>,
     baseUpdatedAtMap?: Record<string, string | null | undefined>,
     operationId?: string,
+    onSkippedTaskDeletes?: (taskIds: string[]) => void,
   ): Promise<number> {
     if (taskIds.length === 0) return 0;
     const client = this.getSupabaseClient();
@@ -214,10 +215,12 @@ export class TaskSyncDeleteService extends TaskSyncOperationsBase {
     if (taskIds.length > SYNC_DELETE_TASKS_RPC_BATCH_LIMIT) {
       return await this.executeSoftDeleteTaskChunks(
         client, projectId, taskIds, effectiveOperationId, tombstoneTimestamps, baseUpdatedAtMap,
+        onSkippedTaskDeletes,
       );
     }
     return await this.executeSoftDeleteTasksBatch(
       client, projectId, taskIds, effectiveOperationId, tombstoneTimestamps, baseUpdatedAtMap,
+      onSkippedTaskDeletes,
     );
   }
 
@@ -225,6 +228,7 @@ export class TaskSyncDeleteService extends TaskSyncOperationsBase {
     client: SupabaseClient, projectId: string, taskIds: string[], operationId: string,
     tombstoneTimestamps?: Record<string, string | number | null | undefined>,
     baseUpdatedAtMap?: Record<string, string | null | undefined>,
+    onSkippedTaskDeletes?: (taskIds: string[]) => void,
   ): Promise<number> {
     try {
       await this.primeTaskSyncRpcCapability();
@@ -242,6 +246,7 @@ export class TaskSyncDeleteService extends TaskSyncOperationsBase {
       if (this.shouldUseSyncRpc()) {
         return await this.softDeleteTasksViaSyncRpc(
           client, projectId, taskIds, operationId, tombstoneTimestamps, baseUpdatedAtMap,
+          onSkippedTaskDeletes,
         );
       }
       return await handleSoftDeleteSyncRpcUnavailable({
@@ -276,6 +281,7 @@ export class TaskSyncDeleteService extends TaskSyncOperationsBase {
     parentOperationId: string,
     tombstoneTimestamps?: Record<string, string | number | null | undefined>,
     baseUpdatedAtMap?: Record<string, string | null | undefined>,
+    onSkippedTaskDeletes?: (taskIds: string[]) => void,
   ): Promise<number> {
     const batches = buildTaskDeleteBatches({
       parentOperationId,
@@ -293,6 +299,7 @@ export class TaskSyncDeleteService extends TaskSyncOperationsBase {
         batch.operationId,
         batch.tombstoneTimestamps,
         batch.baseUpdatedAtMap,
+        onSkippedTaskDeletes,
       )
     ));
     return sumTaskDeleteAffectedCounts(counts);
@@ -313,6 +320,7 @@ export class TaskSyncDeleteService extends TaskSyncOperationsBase {
     client: SupabaseClient, projectId: string, taskIds: string[], operationId: string,
     tombstoneTimestamps?: Record<string, string | number | null | undefined>,
     baseUpdatedAtMap?: Record<string, string | null | undefined>,
+    onSkippedTaskDeletes?: (taskIds: string[]) => void,
   ): Promise<number> {
     const resolvedBaseUpdatedAtMap = buildTaskDeleteBaseUpdatedAtMap(taskIds, baseUpdatedAtMap, this.taskStore);
     const result = await this.syncRpcClient!.deleteTasks({
@@ -325,9 +333,26 @@ export class TaskSyncDeleteService extends TaskSyncOperationsBase {
     });
 
     if (result.status === 'applied' || result.status === 'idempotent-replay') {
-      return await this.settleSuccessfulSoftDeleteTasksViaSyncRpc(
-        client, result, projectId, taskIds, tombstoneTimestamps,
+      const skippedTaskIds = (result.skippedIds ?? []).filter(id => taskIds.includes(id));
+      const appliedTaskIds = taskIds.filter(id => !skippedTaskIds.includes(id));
+      const settledCount = await this.settleSuccessfulSoftDeleteTasksViaSyncRpc(
+        client, result, projectId, appliedTaskIds, tombstoneTimestamps,
       );
+      if (skippedTaskIds.length === 0) return settledCount;
+      this.syncStateService.setSyncError('部分任务删除因远端版本更新被跳过，已保留删除意图等待合并');
+      const conflictPersisted = await this.taskDeleteConflictCapture.capture({
+        projectId,
+        taskIds: skippedTaskIds,
+        baseUpdatedAtMap: resolvedBaseUpdatedAtMap,
+        remoteUpdatedAt: result.remoteUpdatedAt,
+      });
+      if (!conflictPersisted) {
+        this.logger.error('跳过任务删除意图未能持久化，保持 fail-closed', {
+          projectId, taskIds: skippedTaskIds,
+        });
+      }
+      if (conflictPersisted) onSkippedTaskDeletes?.(skippedTaskIds);
+      return settledCount;
     }
 
     const rejectionOutcome = await this.handleRejectedTaskDeleteRpc(
@@ -363,6 +388,12 @@ export class TaskSyncDeleteService extends TaskSyncOperationsBase {
     taskIds: string[],
     tombstoneTimestamps?: Record<string, string | number | null | undefined>,
   ): Promise<number> {
+    if (taskIds.length === 0) {
+      this.taskDeleteRpcRejectionReporter.reportSkippedTaskDeletes(
+        result, projectId, 'softDeleteTasksBatch', this.logger,
+      );
+      return 0;
+    }
     await applySuccessfulTaskDeleteRpc({
       client, result, projectId, taskIds, tombstoneTimestamps,
       tombstoneService: this.tombstoneService,

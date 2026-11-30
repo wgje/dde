@@ -145,7 +145,7 @@ export function registerTaskSyncOperationsDeleteRpcSpecs(
     const rpcResult = createSyncRpcResult({
       entityId: 'project-1',
       affectedCount: 2,
-      attachmentPaths: ['user/project/task/file.png'],
+      attachmentPaths: ['user/project/task-rpc-a/file.png'],
     });
     mockSyncRpcClient.deleteTasks.mockImplementationOnce(async () => rpcResult);
 
@@ -156,7 +156,7 @@ export function registerTaskSyncOperationsDeleteRpcSpecs(
     expect(mockClient.rpc).not.toHaveBeenCalledWith('purge_tasks_v3', expect.anything());
     expect(mockTombstoneService.deleteAttachmentFilesFromStorage).toHaveBeenCalledWith(
       mockClient,
-      ['user/project/task/file.png'],
+      ['user/project/task-rpc-a/file.png'],
     );
     expect(mockRetryQueue.removeConnectionsReferencingTasks).toHaveBeenCalledWith(
       'project-1',

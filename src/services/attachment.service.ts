@@ -1,3 +1,5 @@
+import { SessionRuntimeResetRegistry } from './session-runtime-reset.service';
+import { retireAttachmentObjectsBeforeDelete } from '../../supabase/functions/_shared/attachment-object-retirement';
 import { Injectable, inject, DestroyRef } from '@angular/core';
 import { SupabaseClientService } from './supabase-client.service';
 import { Attachment } from '../models';
@@ -70,6 +72,9 @@ export class AttachmentService {
   private cleanupOutbox = inject(AttachmentCleanupOutboxService);
   private readonly loggerService = inject(LoggerService);
   private readonly logger = this.loggerService.category('Attachment');
+  private cleanupGeneration = 0;
+  private readonly unregisterCleanupRuntimeReset = inject(SessionRuntimeResetRegistry, { optional: true })
+    ?.register('AttachmentServiceCleanup', () => { this.cleanupGeneration += 1; }) ?? (() => undefined);
   private readonly uploadState = new AttachmentUploadStateController();
   private readonly monitoredAttachments = new Map<string, MonitoredAttachmentUrlRefreshEntry>();
   private readonly urlRefreshController = new AttachmentUrlRefreshController({
@@ -102,6 +107,8 @@ export class AttachmentService {
     
     // 使用 DestroyRef 替代 ngOnDestroy，确保 root 服务也能正确清理
     this.destroyRef.onDestroy(() => {
+      this.cleanupGeneration += 1;
+      this.unregisterCleanupRuntimeReset();
       this.stopUrlRefreshMonitor();
       this.cancelAllUploads();
       this.urlRefreshController.dispose();
@@ -175,6 +182,7 @@ export class AttachmentService {
    * - 新用户登录后会重新启动监控
    */
   onUserLogout(): void {
+    this.cleanupGeneration += 1;
     // 停止 URL 刷新监控
     this.stopUrlRefreshMonitor();
     
@@ -377,37 +385,53 @@ export class AttachmentService {
   }
 
   private async uploadFileToStorage(file: File, context: AttachmentUploadContext): Promise<void> {
-    if (context.abortController.signal.aborted) {
-      throw new DOMException('Upload cancelled', 'AbortError');
-    }
+    const signal = context.abortController.signal;
+    if (signal.aborted) throw new DOMException('Upload cancelled', 'AbortError');
 
-    const uploadPromise = this.supabase.client().storage
-      .from(ATTACHMENT_CONFIG.BUCKET_NAME)
-      .upload(context.filePath, file, {
-        cacheControl: String(ATTACHMENT_CONFIG.CACHE_CONTROL_MAX_AGE),
-        upsert: false
-      });
-    const abortPromise = this.createUploadAbortPromise(context.abortController);
-    const { error } = await Promise.race([
-      uploadPromise,
-      abortPromise.then(() => ({ data: null, error: new Error('Upload cancelled') }))
-    ]) as { data: unknown; error: Error | null };
-
-    if (error) {
-      if (this.isStorageObjectAlreadyUploadedError(error)) {
-        this.logger.debug('附件对象已存在，按上传重放幂等成功处理', {
-          filePath: context.filePath,
-        });
-      } else {
-        throw supabaseErrorToError(error);
-      }
-    }
-    if (context.abortController.signal.aborted) {
-      await this.supabase.client().storage
+    const generation = this.cleanupGeneration;
+    const cancellation = this.createUploadAbortPromise(context.abortController);
+    let cleanup: Promise<void> | null = null;
+    const reclaimCancelledObject = () => cleanup ??= this.cleanupCancelledStorageUpload(context, generation);
+    try {
+      // Attach the abort listener before upload can finish or cancel synchronously.
+      const uploadPromise = Promise.resolve().then(() => this.supabase.client().storage
         .from(ATTACHMENT_CONFIG.BUCKET_NAME)
-        .remove([context.filePath]);
-      throw new DOMException('Upload cancelled', 'AbortError');
+        .upload(context.filePath, file, {
+          cacheControl: String(ATTACHMENT_CONFIG.CACHE_CONTROL_MAX_AGE),
+          upsert: false,
+        }));
+      // The caller can stop waiting immediately, but a late confirmed object must
+      // still enter durable cleanup. Promise.race alone would forget this outcome.
+      const observedUpload = uploadPromise.then(async result => {
+        if (signal.aborted && (!result.error || this.isStorageObjectAlreadyUploadedError(result.error))) {
+          await reclaimCancelledObject();
+          throw new DOMException('Upload cancelled', 'AbortError');
+        }
+        return result;
+      });
+      const { error } = await Promise.race([observedUpload, cancellation.promise]);
+      if (error) {
+        if (!this.isStorageObjectAlreadyUploadedError(error)) throw supabaseErrorToError(error);
+        this.logger.debug('附件对象已存在，按上传重放幂等成功处理', { filePath: context.filePath });
+      }
+      if (signal.aborted) {
+        await reclaimCancelledObject();
+        throw new DOMException('Upload cancelled', 'AbortError');
+      }
+    } finally {
+      cancellation.dispose();
     }
+  }
+
+  private async cleanupCancelledStorageUpload(context: AttachmentUploadContext, generation: number): Promise<void> {
+    const ownerUserId = context.filePath.split('/')[0];
+    if (generation !== this.cleanupGeneration) {
+      // A late old-owner upload may be preserved locally but must not use the new
+      // owner's client. The durable cleanup will replay under its original owner.
+      await this.cleanupOutbox.enqueuePaths([context.filePath], { ownerUserId });
+      return;
+    }
+    await this.deleteFiles(ownerUserId, [context.filePath]);
   }
 
   private isStorageObjectAlreadyUploadedError(error: unknown): boolean {
@@ -441,12 +465,15 @@ export class AttachmentService {
     );
   }
 
-  private createUploadAbortPromise(abortController: AbortController): Promise<never> {
-    return new Promise((_, reject) => {
-      abortController.signal.addEventListener('abort', () => {
-        reject(new DOMException('Upload cancelled', 'AbortError'));
-      });
+  private createUploadAbortPromise(abortController: AbortController): { promise: Promise<never>; dispose(): void } {
+    const signal = abortController.signal;
+    let onAbort!: () => void;
+    const promise = new Promise<never>((_, reject) => {
+      onAbort = () => reject(new DOMException('Upload cancelled', 'AbortError'));
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) onAbort();
     });
+    return { promise, dispose: () => signal.removeEventListener('abort', onAbort) };
   }
 
   private async createUploadedAttachment(
@@ -691,6 +718,8 @@ export class AttachmentService {
     if (filePaths.length === 0) {
       return { success: true, deletedCount: 0, errors: [] };
     }
+    const generation = this.cleanupGeneration;
+    const isCurrent = () => generation === this.cleanupGeneration;
 
     let pendingRecords: PendingAttachmentCleanupRecord[];
     try {
@@ -712,10 +741,26 @@ export class AttachmentService {
     for (let i = 0; i < filePaths.length; i += batchSize) {
       const batch = filePaths.slice(i, i + batchSize);
       try {
+        const batchPaths = new Set(batch);
+        const retirement = await retireAttachmentObjectsBeforeDelete(
+          this.supabase.client(), pendingRecords.filter(record => batchPaths.has(record.path)), 'explicit-cleanup', isCurrent,
+        );
+        if (!retirement.ok) {
+          errors.push(`批次 ${Math.floor(i / batchSize) + 1}: ${retirement.error}`);
+          continue;
+        }
+        if (!isCurrent()) {
+          errors.push('附件清理账号上下文已变化，保留原始清理意图');
+          break;
+        }
         const { error } = await this.supabase.client().storage
           .from(ATTACHMENT_CONFIG.BUCKET_NAME)
           .remove(batch);
 
+        if (!isCurrent()) {
+          errors.push('附件清理账号上下文已变化，保留原始清理意图');
+          break;
+        }
         if (error) {
           errors.push(`批次 ${Math.floor(i / batchSize) + 1}: ${error.message}`);
         } else {

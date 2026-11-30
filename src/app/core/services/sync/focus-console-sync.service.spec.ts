@@ -147,6 +147,39 @@ describe('FocusConsoleSyncService', () => {
     setVisibilityState('visible');
   });
 
+  it('readFocusSessionById must read the exact owner/session pair for conflict review', async () => {
+    const row = {
+      id: 'session-review', user_id: 'user-1', started_at: '2026-03-03T00:00:00.000Z',
+      ended_at: null, updated_at: '2026-03-03T01:00:00.000Z',
+      session_state: { version: 7, savedAt: '2026-03-03T01:00:00.000Z', entries: [], focusMode: true,
+        isDockExpanded: true, muteWaitTone: false, session: {}, dailySlots: [], suspendChainRootTaskId: null,
+        suspendRecommendationLocked: false, pendingDecision: null, dailyResetDate: '2026-03-03' },
+    };
+    const maybeSingle = vi.fn().mockResolvedValue({ data: row, error: null });
+    const eqSession = vi.fn(() => ({ maybeSingle }));
+    const eqOwner = vi.fn(() => ({ eq: eqSession }));
+    const select = vi.fn(() => ({ eq: eqOwner }));
+    mockClient.from.mockReturnValue({ select });
+
+    const result = await service.readFocusSessionById('user-1', 'session-review');
+
+    expect(mockClient.from).toHaveBeenCalledWith('focus_sessions');
+    expect(select).toHaveBeenCalledWith('id,user_id,started_at,ended_at,session_state,updated_at');
+    expect(eqOwner).toHaveBeenCalledWith('user_id', 'user-1');
+    expect(eqSession).toHaveBeenCalledWith('id', 'session-review');
+    expect(result).toMatchObject({ ok: true, value: { id: 'session-review', userId: 'user-1', snapshot: row.session_state } });
+  });
+
+  it('readFocusSessionById never queries for a foreign current owner', async () => {
+    mockAuthService.currentUserId.mockReturnValue('user-2');
+    mockAuthService.peekPersistedSessionIdentity.mockReturnValue({ userId: 'user-2' });
+
+    const result = await service.readFocusSessionById('user-1', 'session-review');
+
+    expect(result).toEqual({ ok: true, value: null });
+    expect(mockClient.from).not.toHaveBeenCalled();
+  });
+
   it('loadFocusSession should use updated_at desc + limit(1) for LWW latest snapshot', async () => {
     const maybeSingle = vi.fn().mockResolvedValue({
       data: {

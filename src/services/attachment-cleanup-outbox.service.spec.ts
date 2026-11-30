@@ -27,6 +27,10 @@ function createClient(
   remove: ReturnType<typeof vi.fn>,
 ): AttachmentCleanupStorageClient {
   return {
+    rpc: vi.fn(async (_name: string, args: Record<string, unknown>) => ({
+      data: { status: 'retired', ownerId: args['p_owner_id'], objects: (args['p_objects'] as Array<{ object_path: string; operation_id: string }>).map(row => ({ path: row.object_path, operationId: row.operation_id, status: 'retired' })) },
+      error: null,
+    })),
     storage: {
       from: vi.fn(() => ({ remove })),
     },
@@ -67,6 +71,42 @@ describe('AttachmentCleanupOutboxService', () => {
     vi.restoreAllMocks();
     await service.clearPendingCleanupsForTests();
     localStorage.clear();
+  });
+
+  it('never sends Storage deletion when retirement is rejected and keeps the full cleanup intent', async () => {
+    const path = 'user-a/project/task/a.png';
+    await service.enqueuePaths([path], { ownerUserId: 'user-a', operationId: 'retire-rejected' });
+    const remove = vi.fn().mockResolvedValue({ data: [], error: null });
+    const rpc = vi.fn().mockResolvedValue({ data: { status: 'referenced' }, error: null });
+
+    const result = await service.flushPendingCleanups({ ...createClient(remove), rpc } as AttachmentCleanupStorageClient, { ownerUserId: 'user-a' });
+
+    expect(remove).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ ok: false, deletedCount: 0, remainingCount: 1 });
+    expect(await service.listPendingCleanups('user-a')).toEqual([
+      expect.objectContaining({ path, operationId: 'retire-rejected', attemptCount: 1, lastError: expect.stringContaining('retirement') }),
+    ]);
+  });
+
+  it('retires one duplicate path and settles every operation after one successful Storage delete', async () => {
+    const path = 'user-a/project/task/shared.png';
+    await service.enqueuePaths([path], { ownerUserId: 'user-a', operationId: 'operation-old' });
+    await service.enqueuePaths([path], { ownerUserId: 'user-a', operationId: 'operation-new' });
+    const remove = vi.fn().mockResolvedValue({ data: [], error: null });
+    const client = createClient(remove);
+
+    const result = await service.flushPendingCleanups(client, { ownerUserId: 'user-a' });
+
+    expect(client.rpc).toHaveBeenCalledOnce();
+    expect(client.rpc).toHaveBeenCalledWith('retire_attachment_objects', {
+      p_owner_id: 'user-a',
+      p_objects: [{ object_path: path, operation_id: 'operation-old' }],
+      p_reason: 'local-cleanup-replay',
+    });
+    expect(remove).toHaveBeenCalledOnce();
+    expect(remove).toHaveBeenCalledWith([path]);
+    expect(result).toMatchObject({ ok: true, deletedCount: 1, remainingCount: 0, errors: [] });
+    expect(await service.listPendingCleanups('user-a')).toEqual([]);
   });
 
   it('persists owner-scoped cleanup identities and restores only the requested owner', async () => {

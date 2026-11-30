@@ -1,6 +1,7 @@
 import { Injectable, OnDestroy, inject } from '@angular/core';
 import { clear, createStore, del, entries, get, set } from 'idb-keyval';
 import { SessionRuntimeResetRegistry } from './session-runtime-reset.service';
+import { retireAttachmentObjectsBeforeDelete } from '../../supabase/functions/_shared/attachment-object-retirement';
 
 export interface PendingAttachmentCleanupIdentity {
   ownerUserId: string;
@@ -10,6 +11,7 @@ export interface PendingAttachmentCleanupIdentity {
 
 export interface PendingAttachmentCleanupRecord extends PendingAttachmentCleanupIdentity {
   createdAt: string;
+  sequence?: number;
   updatedAt: string;
   attemptCount: number;
   lastError?: string;
@@ -35,6 +37,7 @@ export interface AttachmentCleanupFlushResult {
 }
 
 export interface AttachmentCleanupStorageClient {
+  rpc?(name: string, args: Record<string, unknown>): PromiseLike<{ data: unknown; error: { message?: string } | null }>;
   storage: {
     from(bucketName: string): {
       remove(paths: string[]): Promise<{ data: unknown; error: { message?: string } | null }>;
@@ -61,6 +64,7 @@ const LEGACY_FALLBACK_KEY_PREFIX = 'nanoflow.attachment-cleanup-outbox.';
 const FALLBACK_KEY_PREFIX = `${LEGACY_FALLBACK_KEY_PREFIX}${STORE_KEY_VERSION}.`;
 const DEFAULT_BUCKET_NAME = 'attachments';
 const DEFAULT_BATCH_SIZE = 100;
+const CLEANUP_SEQUENCE_KEY = 'v2:cleanup-sequence';
 
 const attachmentCleanupStore = createStore(
   ATTACHMENT_CLEANUP_DB_NAME,
@@ -116,6 +120,7 @@ export class AttachmentCleanupOutboxService implements OnDestroy {
 
       const record: PendingAttachmentCleanupRecord = {
         ...identity,
+        sequence: await this.nextCleanupSequence(),
         createdAt: now,
         updatedAt: now,
         attemptCount: 0,
@@ -154,7 +159,8 @@ export class AttachmentCleanupOutboxService implements OnDestroy {
     }
 
     return Array.from(recordsByStorageKey.values()).sort((left, right) =>
-      left.createdAt.localeCompare(right.createdAt)
+      (left.sequence ?? Number.MAX_SAFE_INTEGER) - (right.sequence ?? Number.MAX_SAFE_INTEGER)
+      || left.createdAt.localeCompare(right.createdAt)
       || left.path.localeCompare(right.path)
       || left.operationId.localeCompare(right.operationId));
   }
@@ -241,6 +247,7 @@ export class AttachmentCleanupOutboxService implements OnDestroy {
     for (let index = 0; index < pending.length; index += batchSize) {
       if (!this.isFlushCurrent(context)) break;
       const result = await this.flushCleanupBatch(
+        client,
         bucket,
         pending.slice(index, index + batchSize),
         context,
@@ -258,12 +265,21 @@ export class AttachmentCleanupOutboxService implements OnDestroy {
   }
 
   private async flushCleanupBatch(
+    client: AttachmentCleanupStorageClient,
     bucket: AttachmentCleanupStorageBucket,
     batch: PendingAttachmentCleanupRecord[],
     context: AttachmentCleanupFlushContext,
   ): Promise<AttachmentCleanupBatchResult> {
-    const batchPaths = batch.map(record => record.path);
+    const batchPaths = [...new Set(batch.map(record => record.path))];
     try {
+      const retirement = await retireAttachmentObjectsBeforeDelete(
+        client, batch, 'local-cleanup-replay', () => this.isFlushCurrent(context),
+      );
+      if (!retirement.ok) {
+        await this.markRecordsFailed(batch, retirement.error, context);
+        return { deletedCount: 0, error: retirement.error };
+      }
+      if (!this.isFlushCurrent(context)) return { deletedCount: 0 };
       const { error } = await bucket.remove(batchPaths);
       if (!this.isFlushCurrent(context)) return { deletedCount: 0 };
       if (error) {
@@ -309,6 +325,23 @@ export class AttachmentCleanupOutboxService implements OnDestroy {
         lastError: error,
       });
     }
+  }
+
+  private async nextCleanupSequence(): Promise<number> {
+    let current = 0;
+    try {
+      const stored = await get<unknown>(CLEANUP_SEQUENCE_KEY, attachmentCleanupStore);
+      if (typeof stored === 'number' && Number.isSafeInteger(stored) && stored >= 0) current = stored;
+    } catch {
+      current = 0;
+    }
+    const next = current + 1;
+    try {
+      await set(CLEANUP_SEQUENCE_KEY, next, attachmentCleanupStore);
+    } catch {
+      // Sequence persistence failure still leaves a monotonic in-memory fallback for this flush.
+    }
+    return next;
   }
 
   private async writeRecord(record: PendingAttachmentCleanupRecord): Promise<void> {
@@ -467,6 +500,7 @@ export class AttachmentCleanupOutboxService implements OnDestroy {
       && this.pathBelongsToOwner(record.path, record.ownerUserId)
       && this.isNonEmptyString(record.createdAt)
       && this.isNonEmptyString(record.updatedAt)
+      && (record.sequence === undefined || (typeof record.sequence === 'number' && Number.isSafeInteger(record.sequence) && record.sequence > 0))
       && typeof record.attemptCount === 'number'
       && Number.isFinite(record.attemptCount)
       && record.attemptCount >= 0

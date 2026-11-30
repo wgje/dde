@@ -1,4 +1,5 @@
 import 'fake-indexeddb/auto';
+import { IDBFactory } from 'fake-indexeddb';
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { DataSafetyAuditPersistence } from './data-safety-audit-persistence';
@@ -184,6 +185,8 @@ async function seedParkedTaskRows(rows: unknown[]): Promise<void> {
 }
 describe('DisasterBackupLocalStateReader', () => {
   beforeEach(async () => {
+    // Other no-isolate suites keep live connections; use a task-owned factory.
+    vi.stubGlobal('indexedDB', new IDBFactory());
     localStorage.clear();
     sessionStorage.clear();
     await Promise.all([...TEST_DBS, 'nanoflow-offline-command-store'].map(deleteDb));

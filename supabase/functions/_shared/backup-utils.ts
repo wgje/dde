@@ -227,6 +227,8 @@ export interface BackupLocalState {
   legacyRetryReview?: unknown[];
   actionQueue?: unknown;
   deadLetters?: unknown[];
+  /** Owner-scoped inspect-only Focus conflict archive, kept independent of replayable queues. */
+  focusConflictArchives?: BackupFocusConflictArchiveRecord | null;
   conflicts?: unknown[];
   taskTombstones?: unknown;
   connectionTombstones?: unknown;
@@ -248,6 +250,14 @@ export interface BackupLocalState {
    * in `src/services/data-safety-*`.
    */
   dataSafety?: BackupDataSafetySnapshot;
+}
+
+export interface BackupFocusConflictArchiveRecord {
+  id: string;
+  kind: 'focus-conflict-archive';
+  schemaVersion: 1;
+  ownerUserId: string;
+  archives: unknown[];
 }
 
 export interface BackupPendingAttachmentUpload {

@@ -1,3 +1,4 @@
+import { readFocusArchiveDeadLetterExportSnapshot } from './focus-conflict-archive-backup.helpers';
 import { FOCUS_CONFIG } from '../config/focus.config';
 import { PARKING_CONFIG } from '../config/parking.config';
 import { isProjectSyncCursor } from '../app/core/state/persistence';
@@ -5,14 +6,12 @@ import type {
   BackupLocalState,
   BackupPendingAttachmentUpload,
 } from '../../supabase/functions/_shared/backup-utils';
-import { LOCAL_QUEUE_CONFIG } from './action-queue-storage.service';
 import type { AttachmentUploadOutboxService } from './attachment-upload-outbox.service';
 import { blobToBase64 } from './disaster-backup-blob.helpers';
 import {
   getAllFromStore,
   getByKey,
   openExistingDb,
-  readOwnerScopedLocalStorage,
   safeGetLocalStorage,
   safeParseJson,
 } from './disaster-backup-browser-storage.helpers';
@@ -34,8 +33,6 @@ import type { OfflineSyncCommandEnvelope } from './sync/offline-sync-command-env
 import type { ConflictStorageService } from './conflict-storage.service';
 import type { ExternalSourceCacheService } from '../app/core/external-sources/external-source-cache.service';
 
-const ACTION_QUEUE_BACKUP_DB_NAME = 'nanoflow-queue-backup';
-const ACTION_QUEUE_BACKUP_STORE_NAME = 'queue-backup';
 const DOCK_SNAPSHOT_IDB_DB_NAME = 'keyval-store';
 const DOCK_SNAPSHOT_IDB_STORE_NAME = 'keyval';
 const DOCK_SNAPSHOT_IDB_KEY_PREFIX = 'nanoflow.focus-session.v5';
@@ -103,6 +100,7 @@ interface DisasterBackupLocalStateParts {
   legacyRetryReview: unknown[];
   actionQueue: unknown;
   deadLetters: unknown[];
+  focusConflictArchives: BackupLocalState['focusConflictArchives'];
   conflicts: BackupLocalState['conflicts'];
   externalSourcePendingLinks: BackupLocalState['externalSourcePendingLinks'];
   attachmentUploadOutbox: BackupPendingAttachmentUpload[];
@@ -143,8 +141,7 @@ export class DisasterBackupLocalStateReader {
       parkedTaskCache,
       retryQueue,
       legacyRetryReview,
-      actionQueue,
-      deadLetters,
+      deadLetterState,
       conflicts,
       externalSourcePendingLinks,
       attachmentUploadOutbox,
@@ -157,8 +154,8 @@ export class DisasterBackupLocalStateReader {
       this.readParkedTaskCache(ownerUserId, visibleProjectIds),
       this.readRetryQueue(ownerUserId),
       this.readLegacyRetryReview(ownerUserId),
-      this.readActionQueue(ownerUserId),
-      this.readDeadLetters(ownerUserId),
+      ownerUserId ? readFocusArchiveDeadLetterExportSnapshot(ownerUserId)
+        : Promise.resolve({ deadLetters: [], focusConflictArchives: null, actionQueue: null }),
       this.deps.conflictStorage.getAllConflicts(),
       this.deps.externalSourceCache.loadPendingLinks(),
       this.readAttachmentUploadOutbox(ownerUserId),
@@ -168,6 +165,7 @@ export class DisasterBackupLocalStateReader {
         : Promise.resolve<OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown> | undefined>(undefined),
     ]);
 
+    const { deadLetters, focusConflictArchives, actionQueue } = deadLetterState;
     return {
       indexedSnapshot,
       dockSnapshot,
@@ -177,6 +175,7 @@ export class DisasterBackupLocalStateReader {
       legacyRetryReview,
       actionQueue,
       deadLetters,
+      focusConflictArchives,
       conflicts,
       externalSourcePendingLinks,
       attachmentUploadOutbox,
@@ -203,6 +202,7 @@ export class DisasterBackupLocalStateReader {
       legacyRetryReview: parts.legacyRetryReview,
       actionQueue: parts.actionQueue,
       deadLetters: parts.deadLetters,
+      focusConflictArchives: parts.focusConflictArchives,
       conflicts: parts.conflicts,
       taskTombstones: this.readTaskTombstones(visibleProjectIds),
       connectionTombstones: this.readConnectionTombstones(visibleProjectIds),
@@ -472,41 +472,8 @@ export class DisasterBackupLocalStateReader {
     return parseLegacyRetryReviewStorageValue(raw, ownerUserId);
   }
 
-  private async readActionQueue(ownerUserId: string | null): Promise<unknown> {
-    if (!ownerUserId) {
-      return null;
-    }
 
-    const localSnapshot = safeParseJson(
-      readOwnerScopedLocalStorage(LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY, ownerUserId),
-    );
-    if (localSnapshot !== null) {
-      return localSnapshot;
-    }
 
-    const db = await openExistingDb(ACTION_QUEUE_BACKUP_DB_NAME);
-    if (!db) {
-      return null;
-    }
-
-    try {
-      const queueRecordId = `queue-backup:${ownerUserId}`;
-      const record = await getByKey<{ actions?: unknown }>(db, ACTION_QUEUE_BACKUP_STORE_NAME, queueRecordId);
-      return record?.actions ?? null;
-    } finally {
-      db.close();
-    }
-  }
-
-  private async readDeadLetters(ownerUserId: string | null): Promise<unknown[]> {
-    if (!ownerUserId) {
-      return [];
-    }
-
-    return (safeParseJson(
-      readOwnerScopedLocalStorage(LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY, ownerUserId),
-    ) ?? []) as unknown[];
-  }
 }
 
 function readRetryQueueLocalStorageValue(): string | null {

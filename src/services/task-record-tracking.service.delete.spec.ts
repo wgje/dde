@@ -47,6 +47,7 @@ describe('TaskRecordTrackingService triggerServerSideDelete', () => {
       }),
       undefined,
       expect.stringMatching(SYNC_OPERATION_ID_PATTERN),
+      expect.any(Function),
     );
   });
 
@@ -103,7 +104,27 @@ describe('TaskRecordTrackingService triggerServerSideDelete', () => {
         'task-del': '2026-04-01T00:00:00.000Z',
       },
       expect.stringMatching(SYNC_OPERATION_ID_PATTERN),
+      expect.any(Function),
     );
+  });
+
+  it('should restore only skipped tasks when the server applies a partial batch delete', async () => {
+    const appliedTask = createTask({ id: 'task-applied', deletedAt: '2026-11-30T00:00:00.000Z' });
+    const skippedTask = createTask({ id: 'task-skipped', deletedAt: '2026-11-30T00:00:00.000Z' });
+    mockProjectState.activeProject.mockReturnValue(createProject({ tasks: [appliedTask, skippedTask] }));
+    mockSyncCoordinator.softDeleteTasksBatch.mockImplementationOnce(async (...args: unknown[]) => {
+      const onSkippedTaskDeletes = args[5] as ((ids: string[]) => void) | undefined;
+      onSkippedTaskDeletes?.(['task-skipped']);
+      return 1;
+    });
+
+    await service.triggerServerSideDelete('proj-1', ['task-applied', 'task-skipped'], 'snap-partial');
+
+    expect(mockOptimisticState.restoreTasksFromSnapshot).toHaveBeenCalledOnce();
+    expect(mockOptimisticState.restoreTasksFromSnapshot).toHaveBeenCalledWith(
+      'snap-partial', ['task-skipped'], expect.objectContaining({ showToast: false }),
+    );
+    expect(mockToastService.warning).not.toHaveBeenCalled();
   });
 
   it('should rollback when server rejects batch delete', async () => {

@@ -1,9 +1,9 @@
 {
   "format": "SUPABASE_SCHEMA_MIGRATIONS_V1",
   "source": "mcp__supabase.execute_sql",
-  "capturedAtUtc": "2026-11-26T03:31:43.1952402Z",
+  "capturedAtUtc": "2026-11-30T14:41:54.128Z",
   "projectRef": "fkhihclpghmmtbbywvoj",
-  "sourceGitSha": "9ba8ec6297d9646ca1cf60437bf74d0518505f56",
+  "sourceGitSha": "0d6aeafaec7f869a6a4506b4bfd88253af91d605",
   "query": "SELECT version, name FROM supabase_migrations.schema_migrations ORDER BY version, name;",
   "rows": [
     {
@@ -693,16 +693,80 @@
     {
       "version": "20261124095737",
       "name": "rollback_sync_rpc_canary_until_client_release"
+    },
+    {
+      "version": "20261127081154",
+      "name": "restore_project_head_keyset_rpc"
+    },
+    {
+      "version": "20261128153245",
+      "name": "atomic_focus_routine_owner_upsert_20261128090000"
+    },
+    {
+      "version": "20261128154611",
+      "name": "offline_command_receipt_identity_20261128100000"
+    },
+    {
+      "version": "20261128155847",
+      "name": "sync_upsert_connection_stale_fail_closed_20261128170000"
+    },
+    {
+      "version": "20261128185509",
+      "name": "attachment_storage_generation_paths_20261129"
+    },
+    {
+      "version": "20261128210231",
+      "name": "attachment_purge_extension_regex_fix_20261129"
+    },
+    {
+      "version": "20261129130000",
+      "name": "attachment_object_retirement_protocol"
+    },
+    {
+      "version": "20261130141823",
+      "name": "sync_upsert_blackbox_entry_owner_conflict_fence"
+    },
+    {
+      "version": "20261130141902",
+      "name": "updated_at_trigger_deduplication"
+    },
+    {
+      "version": "20261130141957",
+      "name": "sync_upsert_blackbox_stale_noop"
+    },
+    {
+      "version": "20261130142027",
+      "name": "sync_upsert_project_stale_noop"
+    },
+    {
+      "version": "20261130142104",
+      "name": "widget_user_foreign_key_indexes"
+    },
+    {
+      "version": "20261130142141",
+      "name": "revoke_direct_task_project_delete"
+    },
+    {
+      "version": "20261130142206",
+      "name": "sync_delete_tasks_require_baseline"
+    },
+    {
+      "version": "20261130142250",
+      "name": "core_table_authenticated_privilege_convergence"
+    },
+    {
+      "version": "20261130143735",
+      "name": "bounded_soft_delete_connections_cleanup"
     }
   ],
-  "rowCount": 172,
-  "canonicalRowsSha256": "ACA51E6945D8F9E364241675EEC98DFA9A9709B325E2847532316B9766138962",
-  "expectedGitSha": "9ba8ec6297d9646ca1cf60437bf74d0518505f56",
+  "rowCount": 188,
+  "canonicalRowsSha256": "A76E214F3E5743019C77A5EE56AE5A73600B5B354DE819FC5F48606B9BC4D7E0",
+  "expectedGitSha": "0d6aeafaec7f869a6a4506b4bfd88253af91d605",
   "maxAgeSeconds": 86400,
   "sourceEvidence": {
     "tool": "mcp__supabase.execute_sql",
-    "queryId": "mcp__supabase.execute_sql:20261126-live-schema-migrations",
+    "queryId": "mcp__supabase.execute_sql:20261130-post-production-repair-ledger",
     "query": "SELECT version, name FROM supabase_migrations.schema_migrations ORDER BY version, name;",
-    "resultRowCount": 172
+    "resultRowCount": 188
   }
 }

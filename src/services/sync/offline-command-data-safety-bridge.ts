@@ -204,6 +204,7 @@ function mergeLocalState<TProjection>(
     legacyRetryReview: existing?.legacyRetryReview ?? [],
     actionQueue: existing?.actionQueue ?? [],
     deadLetters: existing?.deadLetters ?? [],
+    ...(existing?.focusConflictArchives === undefined ? {} : { focusConflictArchives: existing.focusConflictArchives }),
     conflicts,
     taskTombstones: existing?.taskTombstones ?? [],
     connectionTombstones: existing?.connectionTombstones ?? [],

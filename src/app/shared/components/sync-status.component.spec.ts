@@ -13,6 +13,7 @@ import { ToastService } from '../../../services/toast.service';
 import { LoggerService } from '../../../services/logger.service';
 import type { QueuedAction, DeadLetterItem } from '../../../services/action-queue.types';
 import { RECOVERABLE_SYNC_ERROR_MESSAGES } from '../../../config/sync.config';
+import { FocusConsoleSyncService } from '../../core/services/sync/focus-console-sync.service';
 
 function createQueuedAction(entityType: QueuedAction['entityType']): QueuedAction {
   const now = Date.now();
@@ -75,6 +76,8 @@ describe('SyncStatusComponent', () => {
   const ownerStorageLoadState = { value: 'loaded' as 'loading' | 'loaded' | 'unknown' };
   const ownerStorageListeners = new Set<() => void>();
 
+  const archiveRemoteFocusConflict = vi.fn();
+  const readFocusSessionById = vi.fn();
   const actionQueueMock = {
     getCurrentOwnerStorageLoadState: () => ownerStorageLoadState.value,
     subscribeToOwnerStorageLoadStateChanges: (listener: () => void) => {
@@ -91,6 +94,8 @@ describe('SyncStatusComponent', () => {
     processQueue: vi.fn().mockResolvedValue({ processed: 0, failed: 0, movedToDeadLetter: 0 }),
     retryDeadLetter: vi.fn(),
     dismissDeadLetter: vi.fn(),
+    archiveRemoteFocusConflict,
+    storage: { archiveRemoteFocusConflict },
     clearDeadLetterQueue: vi.fn(),
     downloadEscapeExport: vi.fn(),
   };
@@ -126,6 +131,10 @@ describe('SyncStatusComponent', () => {
     isLoadingRemote.set(false);
     activeProjectId.set('project-1');
     legacyReviewCount.set(0);
+    archiveRemoteFocusConflict.mockReset();
+    archiveRemoteFocusConflict.mockResolvedValue({ status: 'archived' });
+    readFocusSessionById.mockReset();
+    readFocusSessionById.mockResolvedValue({ ok: true, value: { id: 'focus-session-1', userId: 'user-1', startedAt: '2026-06-18T00:00:00.000Z', endedAt: null, updatedAt: '2026-06-18T00:01:00.000Z', snapshot: { version: 7, entries: [], focusMode: true, isDockExpanded: true, muteWaitTone: false, session: {}, dailySlots: [], suspendChainRootTaskId: null, suspendRecommendationLocked: false, pendingDecision: null, dailyResetDate: '2026-06-18', savedAt: '2026-06-18T00:01:00.000Z' } } });
 
     await TestBed.configureTestingModule({
       imports: [SyncStatusComponent],
@@ -141,6 +150,7 @@ describe('SyncStatusComponent', () => {
         },
         { provide: ProjectStateService, useValue: { activeProjectId } },
         { provide: AuthService, useValue: { currentUserId } },
+        { provide: FocusConsoleSyncService, useValue: { readFocusSessionById } },
         { provide: ConflictStorageService, useValue: { conflictCount, hasUnresolvedConflicts } },
         {
           provide: RetryQueueService,
@@ -158,7 +168,7 @@ describe('SyncStatusComponent', () => {
             error: vi.fn(),
           },
         },
-        { provide: LoggerService, useValue: { error: vi.fn() } },
+        { provide: LoggerService, useValue: { error: vi.fn(), warn: vi.fn() } },
       ],
     }).compileComponents();
 
@@ -333,6 +343,34 @@ describe('SyncStatusComponent', () => {
 
     expect(fixture.componentInstance.detailedStatus()).toBe('2 个旧版离线同步项待确认');
     expect(fixture.componentInstance.hasIssues()).toBe(true);
+  });
+
+  it('比较并归档前精确读取远端 session，归档后从保留死信视图移除', async () => {
+    const item = createDeadLetter('focus-session', 'FOCUS_CONSOLE_SAVE_FAILED | 远端专注会话已更新，本地变更已保留等待处理');
+    deadLetters.set([item]);
+    fixture.detectChanges();
+
+    archiveRemoteFocusConflict.mockImplementationOnce(async () => { deadLetters.set([]); return { status: 'archived' }; });
+    await fixture.componentInstance.archiveFirstRemoteFocusConflict();
+
+    expect(readFocusSessionById).toHaveBeenCalledWith('user-1', item.action.entityId);
+    expect(archiveRemoteFocusConflict).toHaveBeenCalledWith(item.action.id, expect.objectContaining({
+      record: expect.objectContaining({ id: item.action.entityId, userId: 'user-1' }),
+      readAt: expect.any(String),
+    }));
+    expect(fixture.componentInstance.preservedRemoteFocusConflictCount()).toBe(0);
+  });
+
+  it('远端 session 缺失时不调用归档并保留完整死信', async () => {
+    const item = createDeadLetter('focus-session', 'FOCUS_CONSOLE_SAVE_FAILED | 远端专注会话已更新，本地变更已保留等待处理');
+    deadLetters.set([item]);
+    readFocusSessionById.mockResolvedValueOnce({ ok: true, value: null });
+    fixture.detectChanges();
+
+    await fixture.componentInstance.archiveFirstRemoteFocusConflict();
+
+    expect(archiveRemoteFocusConflict).not.toHaveBeenCalled();
+    expect(deadLetters()).toEqual([item]);
   });
 
   it('远端较新的 Focus 快照应标记为保留冲突并导出完整队列，而非误报丢数据', () => {

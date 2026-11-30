@@ -655,6 +655,9 @@ describe('AttachmentService', () => {
     async function createStorageCleanupService(options: {
       removeResult?: { data: unknown; error: { message?: string } | null };
       removeRejects?: Error;
+      retirementDenied?: boolean;
+      upload?: () => Promise<{ data: unknown; error: Error | null }>;
+      cleanupOutbox?: Pick<AttachmentCleanupOutboxService, 'enqueuePaths' | 'removePendingCleanups'>;
     } = {}): Promise<{
       cleanupService: AttachmentService;
       enqueuePaths: ReturnType<typeof vi.fn>;
@@ -685,8 +688,13 @@ describe('AttachmentService', () => {
           events.push('remote-remove');
           return options.removeResult ?? { data: [], error: null };
         });
-      const storage = { from: vi.fn(() => ({ remove })) };
-      const client = vi.fn(() => ({ storage }));
+      const storage = { from: vi.fn(() => ({ remove, upload: options.upload })) };
+      const rpc = vi.fn(async (_name: string, args: Record<string, unknown>) => {
+        events.push('retire');
+        if (options.retirementDenied) return { data: { status: 'referenced' }, error: null };
+        return { data: { status: 'retired', ownerId: args['p_owner_id'], objects: (args['p_objects'] as Array<{ object_path: string; operation_id: string }>).map(row => ({ path: row.object_path, operationId: row.operation_id, status: 'retired' })) }, error: null };
+      });
+      const client = vi.fn(() => ({ storage, rpc }));
       const injector = Injector.create({
         providers: [
           { provide: AttachmentService, useClass: AttachmentService },
@@ -698,7 +706,7 @@ describe('AttachmentService', () => {
           { provide: AttachmentUploadOutboxService, useValue: { savePendingUpload: vi.fn().mockResolvedValue(undefined) } },
           {
             provide: AttachmentCleanupOutboxService,
-            useValue: { enqueuePaths, removePendingCleanups },
+            useValue: options.cleanupOutbox ?? { enqueuePaths, removePendingCleanups },
           },
           { provide: DestroyRef, useValue: { onDestroy: vi.fn() } },
         ],
@@ -713,6 +721,134 @@ describe('AttachmentService', () => {
       };
     }
 
+    it('keeps the cleanup intent and never deletes an actively referenced object', async () => {
+      const { cleanupService, remove, removePendingCleanups, events } =
+        await createStorageCleanupService({ retirementDenied: true });
+      const result = await cleanupService.deleteFiles('user1', ['user1/proj1/task1/a.txt']);
+      expect(result).toMatchObject({ success: false, deletedCount: 0 });
+      expect(events).toEqual(['enqueue', 'retire']);
+      expect(remove).not.toHaveBeenCalled();
+      expect(removePendingCleanups).not.toHaveBeenCalled();
+    });
+
+    it.each([false, true])('captures a late successful upload after listener registration and abort (retirementDenied=%s)', async retirementDenied => {
+      let resolveUpload!: (result: { data: unknown; error: Error | null }) => void;
+      const upload = vi.fn(() => new Promise<{ data: unknown; error: Error | null }>(resolve => {
+        resolveUpload = resolve;
+      }));
+      const { cleanupService, enqueuePaths, remove, removePendingCleanups, events } =
+        await createStorageCleanupService({ upload, retirementDenied });
+      const controller = new AbortController();
+      const listener = vi.spyOn(controller.signal, 'addEventListener');
+      const internal = cleanupService as unknown as {
+        uploadFileToStorage(file: File, context: { attachmentId: string; filePath: string; abortController: AbortController }): Promise<void>;
+      };
+      const path = 'user1/proj1/task1/a--11111111-1111-4111-8111-111111111111.txt';
+      const pending = internal.uploadFileToStorage(new File(['data'], 'a.txt'), {
+        attachmentId: 'a', filePath: path, abortController: controller,
+      });
+      const cancelled = expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+      await vi.waitFor(() => {
+        expect(upload).toHaveBeenCalledOnce();
+        expect(listener.mock.calls.some(([name, callback]) => name === 'abort' && typeof callback === 'function')).toBe(true);
+      });
+      controller.abort();
+      await cancelled;
+      expect(enqueuePaths).not.toHaveBeenCalled();
+      expect(remove).not.toHaveBeenCalled();
+
+      resolveUpload({ data: { path }, error: null });
+
+      await vi.waitFor(() => expect(enqueuePaths).toHaveBeenCalledWith([path], { ownerUserId: 'user1' }));
+      if (retirementDenied) {
+        await vi.waitFor(() => expect(events).toEqual(['enqueue', 'retire']));
+        expect(remove).not.toHaveBeenCalled();
+        expect(removePendingCleanups).not.toHaveBeenCalled();
+      } else {
+        await vi.waitFor(() => expect(events).toEqual(['enqueue', 'retire', 'remote-remove', 'remove-pending']));
+        expect(remove).toHaveBeenCalledOnce();
+        expect(remove).toHaveBeenCalledWith([path]);
+        expect(removePendingCleanups).toHaveBeenCalledWith([
+          expect.objectContaining({ path, ownerUserId: 'user1', operationId: 'cleanup-operation-1' }),
+        ]);
+      }
+    });
+
+    it('persists the late cancelled upload into a real owner-scoped cleanup outbox when retirement is denied', async () => {
+      const durable = Injector.create({ providers: [AttachmentCleanupOutboxService] }).get(AttachmentCleanupOutboxService);
+      await durable.clearPendingCleanupsForTests();
+      try {
+        let resolveUpload!: (result: { data: unknown; error: Error | null }) => void;
+        const upload = vi.fn(() => new Promise<{ data: unknown; error: Error | null }>(resolve => { resolveUpload = resolve; }));
+        const { cleanupService, remove } = await createStorageCleanupService({ upload, retirementDenied: true, cleanupOutbox: durable });
+        const controller = new AbortController();
+        const internal = cleanupService as unknown as {
+          uploadFileToStorage(file: File, context: { attachmentId: string; filePath: string; abortController: AbortController }): Promise<void>;
+        };
+        const path = 'user1/proj1/task1/cancelled-generation.txt';
+        const pending = internal.uploadFileToStorage(new File(['data'], 'a.txt'), {
+          attachmentId: 'a', filePath: path, abortController: controller,
+        });
+        const cancelled = expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+        await vi.waitFor(() => expect(upload).toHaveBeenCalledOnce());
+        controller.abort();
+        await cancelled;
+        resolveUpload({ data: { path }, error: null });
+
+        const restored = Injector.create({ providers: [AttachmentCleanupOutboxService] }).get(AttachmentCleanupOutboxService);
+        await vi.waitFor(async () => expect(await restored.listPendingCleanups('user1')).toEqual([
+          expect.objectContaining({ path, ownerUserId: 'user1', operationId: expect.any(String) }),
+        ]));
+        expect(await restored.listPendingCleanups('other-owner')).toEqual([]);
+        expect(remove).not.toHaveBeenCalled();
+      } finally {
+        await durable.clearPendingCleanupsForTests();
+      }
+    });
+
+    it('retains old-owner cleanup intent without using the next owner client after a late cancelled upload', async () => {
+      let resolveUpload!: (result: { data: unknown; error: Error | null }) => void;
+      const upload = vi.fn(() => new Promise<{ data: unknown; error: Error | null }>(resolve => { resolveUpload = resolve; }));
+      const { cleanupService, enqueuePaths, remove, events } = await createStorageCleanupService({ upload });
+      const controller = new AbortController();
+      const internal = cleanupService as unknown as {
+        uploadFileToStorage(file: File, context: { attachmentId: string; filePath: string; abortController: AbortController }): Promise<void>;
+      };
+      const path = 'user1/proj1/task1/old-owner-generation.txt';
+      const pending = internal.uploadFileToStorage(new File(['data'], 'a.txt'), {
+        attachmentId: 'a', filePath: path, abortController: controller,
+      });
+      const cancelled = expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+      await vi.waitFor(() => expect(upload).toHaveBeenCalledOnce());
+      controller.abort();
+      await cancelled;
+      cleanupService.onUserLogout();
+      resolveUpload({ data: { path }, error: null });
+
+      await vi.waitFor(() => expect(enqueuePaths).toHaveBeenCalledWith([path], { ownerUserId: 'user1' }));
+      expect(events).toEqual(['enqueue']);
+      expect(remove).not.toHaveBeenCalled();
+    });
+
+    it('disposes the upload abort listener once the confirmed upload has finished', async () => {
+      const upload = vi.fn().mockResolvedValue({ data: {}, error: null });
+      const { cleanupService, enqueuePaths, remove } = await createStorageCleanupService({ upload });
+      const controller = new AbortController();
+      const added = vi.spyOn(controller.signal, 'addEventListener');
+      const removed = vi.spyOn(controller.signal, 'removeEventListener');
+      const internal = cleanupService as unknown as {
+        uploadFileToStorage(file: File, context: { attachmentId: string; filePath: string; abortController: AbortController }): Promise<void>;
+      };
+      await internal.uploadFileToStorage(new File(['data'], 'a.txt'), {
+        attachmentId: 'a', filePath: 'user1/proj1/task1/a.txt', abortController: controller,
+      });
+      expect(removed).toHaveBeenCalledWith('abort', added.mock.calls.find(([name]) => name === 'abort')?.[1]);
+      controller.abort();
+      await Promise.resolve();
+      expect(enqueuePaths).not.toHaveBeenCalled();
+      expect(remove).not.toHaveBeenCalled();
+    });
+
     it('deleteFile 先持久化 cleanup outbox，远端删除成功后才清除待处理记录', async () => {
       const { cleanupService, enqueuePaths, removePendingCleanups, remove, events } =
         await createStorageCleanupService();
@@ -726,7 +862,7 @@ describe('AttachmentService', () => {
       );
 
       expect(result).toEqual({ success: true });
-      expect(events).toEqual(['enqueue', 'remote-remove', 'remove-pending']);
+      expect(events).toEqual(['enqueue', 'retire', 'remote-remove', 'remove-pending']);
       expect(enqueuePaths).toHaveBeenCalledWith(
         ['user1/proj1/task1/attachment-1.txt'],
         { ownerUserId: 'user1' },
@@ -755,7 +891,7 @@ describe('AttachmentService', () => {
         deletedCount: 0,
         errors: ['批次 1: storage timeout'],
       });
-      expect(events).toEqual(['enqueue', 'remote-remove']);
+      expect(events).toEqual(['enqueue', 'retire', 'remote-remove']);
       expect(enqueuePaths).toHaveBeenCalledWith(
         [
           'user1/proj1/task1/attachment-a.png',

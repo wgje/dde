@@ -28,6 +28,7 @@ describe('ActionQueueOwnerStorageService', () => {
     backupQueue: vi.fn(),
     backupDeadLetters: vi.fn(),
     restoreDeadLetters: vi.fn(),
+    filterArchivedFocusConflictDeadLetters: vi.fn(),
     restoreQueue: vi.fn(),
     restoreQueueSnapshot: vi.fn(),
     updateQueue: vi.fn(),
@@ -194,6 +195,38 @@ describe('ActionQueueOwnerStorageService', () => {
     await expect(staging).resolves.toEqual({ outcome: 'stale' });
     expect(queueBackupService.restoreDeadLetters).not.toHaveBeenCalled();
   });
+
+  it.each([false, true])(
+    'does not publish a delayed local dead-letter filter after owner generation changes (returnToA=%s)',
+    async returnToA => {
+      const deadLetter = createDeadLetter('delayed-owner-filter');
+      localStorage.setItem(
+        `${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.user-a`,
+        JSON.stringify([deadLetter]),
+      );
+      let resolveFilter!: (items: DeadLetterItem[] | null) => void;
+      queueBackupService.filterArchivedFocusConflictDeadLetters.mockReturnValueOnce(
+        new Promise(resolve => { resolveFilter = resolve; }),
+      );
+      let generation = 1;
+      const runtime = createRuntime([]);
+      const restoring = service.loadCurrentDeadLettersFromStorage(
+        1, 'user-a', () => generation, runtime,
+      );
+
+      await vi.waitFor(() => expect(resolveFilter).toBeTypeOf('function'));
+      currentUserId.set('user-b');
+      if (returnToA) currentUserId.set('user-a');
+      generation = 2;
+      resolveFilter([]);
+
+      await expect(restoring).resolves.toBe('stale');
+      expect(runtime.setDeadLetterQueue).not.toHaveBeenCalled();
+      expect(runtime.setDeadLetterSize).not.toHaveBeenCalled();
+      expect(queueBackupService.backupDeadLetters).not.toHaveBeenCalled();
+      expect(localStorage.getItem(`${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.user-b`)).toBeNull();
+    },
+  );
 
   it('clears the original owner snapshot when quota backup completes after owner changes', async () => {
     const userAKey = `${LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY}.user-a`;

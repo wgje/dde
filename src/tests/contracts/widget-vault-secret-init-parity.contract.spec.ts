@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { stripApprovedInitBlackboxOwnerFence } from './blackbox-owner-conflict-fence.helpers';
 const initPath = 'scripts/init-supabase.sql';
 const replayPath = 'supabase/migrations/20260319153259_personal_backend_slimdown.sql';
 const marker = '-- FINAL CONVERGENCE: 20260319153259 get_vault_secret fresh-init parity';
@@ -9,7 +10,8 @@ const functionName = 'get_vault_secret';
 const roles = ['PUBLIC', 'anon', 'authenticated'] as const;
 const approvedBlock = { bytes: 550, sha256: '947c74b3f76b512652b4aadc971754800459b5c12d82c66b0d4397ebfea67224' } as const;
 // Fresh-init dependency ordering and initial active_tasks prefix repaired after local PostgreSQL replay.
-const frozenPreimageSha = 'b19c333b76a87dc47ec5235cce465e4da28dd491b06787f5e923638c8afb6941';
+// Updated after removing duplicate Widget owner-index declarations from fresh-init.
+const frozenPreimageSha = 'ef75bd01bd0268991d6d7ec4d5346d948d4711a5e3d084941212943766229ccd';
 type Token = { text: string; start: number; quoted?: true; delimiter?: string };
 type Definition = { header: string; body: string };
 function read(relativePath: string): string { return fs.readFileSync(path.join(process.cwd(), relativePath), 'utf8'); }
@@ -126,7 +128,15 @@ function expectAcl(sql: string): void {
   expect(actual.filter(statement => statement.startsWith('grant ') && statement.includes(target))).toHaveLength(0);
 }
 const sha256 = (source: Buffer): string => createHash('sha256').update(source).digest('hex');
-function assertFrozenPreimage(source: Buffer): void {
+function assertFrozenPreimage(input: Buffer): void {
+  const retirementSuffix = Buffer.from('\n\n-- FINAL CONVERGENCE: 20261129130000 attachment object retirement protocol\n');
+  const suffixStart = input.indexOf(retirementSuffix);
+  if (suffixStart >= 0) {
+    const approvedRetirement = fs.readFileSync(path.join(process.cwd(), 'supabase/migrations/20261129130000_attachment_object_retirement_protocol.sql'));
+    const directDeleteSuffix = Buffer.from(`\n-- FINAL CONVERGENCE: deny direct hard-delete of attachment-bearing entities\n--\n-- User-facing deletes must use the owner-scoped sync/purge RPCs. A direct\n-- task/project DELETE can cascade through attachments without producing a\n-- retirement receipt or cleanup job, so RLS policies alone are insufficient.\nDROP POLICY IF EXISTS \"owner delete\" ON public.projects;\nDROP POLICY IF EXISTS projects_delete_optimized ON public.projects;\nDROP POLICY IF EXISTS projects_owner_delete ON public.projects;\nDROP POLICY IF EXISTS \"tasks owner delete\" ON public.tasks;\nDROP POLICY IF EXISTS tasks_delete_optimized ON public.tasks;\nDROP POLICY IF EXISTS tasks_owner_delete ON public.tasks;\nREVOKE DELETE ON TABLE public.projects, public.tasks FROM PUBLIC, anon, authenticated;\n\n-- Rebuild core table grants from zero so stale broad ACLs (including\n-- TRUNCATE/REFERENCES/TRIGGER/MAINTAIN) cannot survive historical replay.\nREVOKE ALL ON TABLE\n  public.black_box_entries,\n  public.connection_tombstones,\n  public.connections,\n  public.projects,\n  public.task_tombstones,\n  public.tasks,\n  public.user_preferences\nFROM PUBLIC, anon, authenticated;\nGRANT SELECT, INSERT, UPDATE, DELETE ON TABLE\n  public.black_box_entries, public.connections, public.user_preferences\nTO authenticated;\nGRANT SELECT, INSERT, UPDATE ON TABLE public.projects, public.tasks TO authenticated;\nGRANT SELECT, INSERT ON TABLE\n  public.task_tombstones, public.connection_tombstones\nTO authenticated;\n`);
+    expect(input.subarray(suffixStart).equals(Buffer.concat([retirementSuffix, approvedRetirement, directDeleteSuffix]))).toBe(true);
+  }
+  const source = stripApprovedInitBlackboxOwnerFence(suffixStart < 0 ? input : input.subarray(0, suffixStart));
   const markerBytes = Buffer.from(marker);
   const start = source.indexOf(markerBytes);
   if (start < 0 || source.indexOf(markerBytes, start + 1) >= 0) throw new Error('Final helper marker must occur exactly once');

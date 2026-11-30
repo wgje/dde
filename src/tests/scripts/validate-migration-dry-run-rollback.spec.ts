@@ -61,14 +61,30 @@ function writeKnownSource(root: string, sql = 'SELECT 1;', sourceGitSha = '82980
   }]);
 }
 
-function writeAliasManifest(root: string, aliases: unknown[]): void {
+function writeAliasManifest(root: string, aliases: unknown[], extras: Record<string, unknown> = {}): void {
   mkdirSync(path.join(root, 'scripts'), { recursive: true });
+  const declaredSources = new Set((aliases as Array<{ sourceVersion?: unknown }>).map(entry => String(entry?.sourceVersion || '')));
+  const pendingLocalMigrations: Array<Record<string, string>> = [];
+  const migrationDir = path.join(root, 'supabase', 'migrations');
+  if (existsSync(migrationDir) && require('node:fs').statSync(migrationDir).isDirectory()) {
+    for (const filename of require('node:fs').readdirSync(migrationDir).filter((name: string) => name.endsWith('.sql')).sort()) {
+      const match = filename.match(/^([0-9]{14})_(.+)\.sql$/i);
+      if (!match || declaredSources.has(match[1])) continue;
+      pendingLocalMigrations.push({
+        version: match[1],
+        name: match[2],
+        reason: 'unit fixture local-only migration; provenance coverage is tested explicitly',
+      });
+    }
+  }
   writeFileSync(path.join(root, 'scripts', 'migration-version-alias-manifest.json'), JSON.stringify({
     schemaVersion: 2,
     format: 'MIGRATION_VERSION_ALIASES_V1',
     ledgerSnapshotPath: 'scripts/migration-ledger-snapshot.json',
     expectedProjectRef: 'fkhihclpghmmtbbywvoj',
     aliases,
+    pendingLocalMigrations,
+    ...extras,
   }, null, 2));
 }
 
@@ -557,7 +573,7 @@ CREATE TABLE IF NOT EXISTS public.example_safe_comments (
     expect(result.stderr).toContain('migration-version-alias-known-chain-invalid');
   });
 
-  it('accepts an ordinary migration newer than the known alias chain', () => {
+  it('accepts an ordinary migration newer than the known alias chain only when production-only provenance is declared', () => {
     const root = createMigrationRoot();
     writeKnownSource(root);
     writeLedgerSnapshot(root, [
@@ -565,11 +581,42 @@ CREATE TABLE IF NOT EXISTS public.example_safe_comments (
       ...KNOWN_ALIASES,
       { version: '20261123115247', name: 'restore_sync_increment_routine_completion' },
     ]);
+    writeAliasManifest(root, [{
+      sourcePath: KNOWN_SOURCE_PATH,
+      sourceVersion: KNOWN_SOURCE_VERSION,
+      sourceName: KNOWN_SOURCE_NAME,
+      sourceSha256: createHash('sha256').update('SELECT 1;').digest('hex').toUpperCase(),
+      sourceApplied: true,
+      appliedAliases: KNOWN_ALIASES,
+    }], {
+      productionOnly: [{
+        version: '20261123115247',
+        name: 'restore_sync_increment_routine_completion',
+        reason: 'fixture production-only migration row',
+      }],
+    });
     const manifestPath = path.join(root, 'scripts-migration-dry-run-manifest.json');
     writeManifest(root, [], manifestPath);
     const result = runGuard(root, manifestPath, true, { now: '2026-11-23T12:30:00Z' });
     expect(result.status).toBe(0);
     expect(JSON.parse(result.stdout).ledgerSnapshot.rowCount).toBe(4);
+  });
+
+  it('fails closed for unexplained production rows and undeclared local pending migrations', () => {
+    const root = createMigrationRoot();
+    writeKnownSource(root);
+    writeLedgerSnapshot(root, [
+      { version: KNOWN_SOURCE_VERSION, name: KNOWN_SOURCE_NAME },
+      ...KNOWN_ALIASES,
+      { version: '20261123115247', name: 'restore_sync_increment_routine_completion' },
+    ]);
+    writeMigration(root, '20261130140000_pending_candidate.sql', 'SELECT 3;');
+    const manifestPath = path.join(root, 'scripts-migration-dry-run-manifest.json');
+    writeManifest(root, [], manifestPath);
+    const result = runGuard(root, manifestPath, true, { now: '2026-11-23T12:30:00Z' });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('migration-ledger-unexplained-production-row:20261123115247:restore_sync_increment_routine_completion');
+    expect(result.stderr).toContain('migration-ledger-unapplied-local-version:20261130140000:pending_candidate');
   });
 
   it('fails closed when a declared alias is missing while a newer ordinary row is present', () => {

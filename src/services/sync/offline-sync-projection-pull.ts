@@ -90,8 +90,14 @@ function compareProjectionFreshness(
   incoming: OfflineSyncRemoteProjectionRow,
   current: OfflineProjectionRecord<RemoteProjectionValue>,
 ): number {
-  const incomingVersion = incoming.version ?? 0;
-  if (incomingVersion !== current.version) return incomingVersion - current.version;
+  // The deployed SQL projection contract currently exposes `updated_at` but
+  // not a server version. A locally synthesized version must never outrank a
+  // later server timestamp; compare timestamp-only rows by their server
+  // freshness and reserve numeric ordering for an explicitly supplied version.
+  if (incoming.version === undefined) {
+    return incoming.updatedAt.localeCompare(current.updatedAt);
+  }
+  if (incoming.version !== current.version) return incoming.version - current.version;
   return incoming.updatedAt.localeCompare(current.updatedAt);
 }
 

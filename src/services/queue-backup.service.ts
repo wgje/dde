@@ -1,3 +1,4 @@
+import { filterArchivedFocusActions } from './focus-conflict-archive-queue.helpers';
 /**
  * QueueBackupService — IndexedDB 队列备份服务
  *
@@ -11,7 +12,7 @@
 import { Injectable, inject } from '@angular/core';
 import { LoggerService } from './logger.service';
 import { archiveFocusConflictInDatabase, backupDeadLettersWithFocusArchives, filterArchivedFocusConflictsInDatabase,
-  getFocusConflictArchiveRecordId, readFocusConflictArchivesInDatabase,
+  decodeFocusConflictArchiveRecord, getFocusConflictArchiveRecordId, readFocusConflictArchivesInDatabase,
   type FocusConflictArchive, type FocusConflictArchiveResult, type FocusConflictRemoteEvidence,
 } from './focus-conflict-archive.helpers';
 import type {
@@ -401,6 +402,7 @@ export class QueueBackupService {
     command: QueueBackupPersonalRestoreCommandV2 | QueueBackupPersonalRestoreAbandonCommandV2,
     authenticatedOwnerUserId: string | null,
   ): Promise<QueueBackupPersonalRestoreResultV2> {
+    if (command.kind === 'prepare') command = structuredClone(command);
     if (!authenticatedOwnerUserId || authenticatedOwnerUserId !== command.identity.ownerUserId) {
       return { status: 'aborted', reason: 'auth-unavailable' };
     }
@@ -412,7 +414,19 @@ export class QueueBackupService {
     try {
       db = await this.openQueueBackupDb();
       const snapshot = await this.readPersonalRestoreSnapshotV2(db, command.identity);
-      const plan = await this.personalRestoreAuthority.plan(snapshot, command);
+      let planningSnapshot = snapshot;
+      if (command.kind === 'prepare') {
+        const archive = await decodeFocusConflictArchiveRecord(snapshot.focusConflictArchives, command.identity.ownerUserId);
+        command = { ...command,
+          expectedActions: filterArchivedFocusActions(command.expectedActions, archive),
+          restoredActions: filterArchivedFocusActions(command.restoredActions, archive) };
+        const actions = filterArchivedFocusActions(snapshot.record?.actions ?? [], archive);
+        if (snapshot.record && actions.length !== snapshot.record.actions.length) {
+          if (snapshot.record.personalRestoreTransition) return { status: 'rejected', reason: 'state-changed' };
+          planningSnapshot = { ...snapshot, record: { ...snapshot.record, actions } };
+        }
+      }
+      const plan = await this.personalRestoreAuthority.plan(planningSnapshot, command);
       return plan.write
         ? await this.commitPersonalRestorePlanV2(db, command.identity, snapshot, plan)
         : plan.result;
@@ -608,11 +622,12 @@ export class QueueBackupService {
   private readPersonalRestoreSnapshotV2(
     db: IDBDatabase,
     identity: QueueBackupPersonalRestoreCommandV2['identity'],
-  ): Promise<QueueBackupPersonalRestoreSnapshotV2> {
+  ): Promise<QueueBackupPersonalRestoreSnapshotV2 & { focusConflictArchives?: unknown }> {
     return this.readQueueBackupStoreValues(db, [
       identity.recordId, getQueueBackupPersonalRestoreCatalogId(identity.ownerUserId), identity.receiptId,
-    ]).then(([record, catalog, receipt]) => ({
-      record: record as QueueBackupPersonalRestoreSnapshotV2['record'], catalog, receipt,
+      getFocusConflictArchiveRecordId(identity.ownerUserId),
+    ]).then(([record, catalog, receipt, focusConflictArchives]) => ({
+      record: record as QueueBackupPersonalRestoreSnapshotV2['record'], catalog, receipt, focusConflictArchives,
     }));
   }
 
@@ -630,19 +645,20 @@ export class QueueBackupService {
   private commitPersonalRestorePlanV2(
     db: IDBDatabase,
     identity: QueueBackupPersonalRestoreCommandV2['identity'],
-    snapshot: QueueBackupPersonalRestoreSnapshotV2,
+    snapshot: QueueBackupPersonalRestoreSnapshotV2 & { focusConflictArchives?: unknown },
     plan: QueueBackupPersonalRestorePlanV2,
   ): Promise<QueueBackupPersonalRestoreResultV2> {
     return new Promise((resolve) => {
-      let reads = 3;
+      let reads = 4;
       let settled = false;
       let stale = false;
-      const current: QueueBackupPersonalRestoreSnapshotV2 = {};
+      const current: QueueBackupPersonalRestoreSnapshotV2 & { focusConflictArchives?: unknown } = {};
       const tx = db.transaction(QUEUE_BACKUP_STORE_NAME, 'readwrite');
       const store = tx.objectStore(QUEUE_BACKUP_STORE_NAME);
       const record = store.get(identity.recordId);
       const catalog = store.get(getQueueBackupPersonalRestoreCatalogId(identity.ownerUserId));
       const receipt = store.get(identity.receiptId);
+      const archive = store.get(getFocusConflictArchiveRecordId(identity.ownerUserId));
       const settle = (result: QueueBackupPersonalRestoreResultV2): void => {
         if (!settled) { settled = true; resolve(result); }
       };
@@ -660,12 +676,14 @@ export class QueueBackupService {
       record.onsuccess = () => { current.record = record.result; write(); };
       catalog.onsuccess = () => { current.catalog = catalog.result; write(); };
       receipt.onsuccess = () => { current.receipt = receipt.result; write(); };
+      archive.onsuccess = () => { current.focusConflictArchives = archive.result; write(); };
       tx.oncomplete = () => {
         void this.readPersonalRestoreSnapshotV2(db, identity).then(readback => {
           const expected = {
             record: plan.nextRecord ?? snapshot.record,
             catalog: plan.nextCatalog ?? snapshot.catalog,
             receipt: plan.receipt ?? snapshot.receipt,
+            focusConflictArchives: snapshot.focusConflictArchives,
           };
           settle(canonicalizePersistedValue(readback) === canonicalizePersistedValue(expected)
             ? plan.result : { status: 'ambiguous' });

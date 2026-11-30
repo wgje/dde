@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import type { Task } from '../../../../models';
 import { PermanentFailureError } from '../../../../utils/permanent-failure-error';
-import type { EnhancedError } from '../../../../utils/supabase-error';
+import { supabaseErrorToError, type EnhancedError } from '../../../../utils/supabase-error';
 import type { TaskPushRequest } from './task-sync-operations.types';
 import { TaskSyncPushFailureController } from './task-sync-push-failure.controller';
 
@@ -76,6 +76,29 @@ describe('TaskSyncPushFailureController', () => {
         remoteOutcome: error.remoteOutcome,
       }),
     });
+  });
+
+  it.each(['40P01', '40001'])('queues an aborted SQL transaction for replay with the same operation id (%s)', async code => {
+    const request = createRequest({ operationId: 'stable-aborted-transaction-operation' });
+    const error = supabaseErrorToError({ code, message: 'transaction aborted' });
+    const { controller, options } = createController();
+
+    await expect(controller.handlePushError(error, request)).resolves.toBe(false);
+
+    expect(options.queueForRetry).toHaveBeenCalledWith(request, expect.objectContaining({
+      allowWhenSessionExpired: false,
+    }));
+    expect(request.operationId).toBe('stable-aborted-transaction-operation');
+  });
+
+  it.each(['40P01', '40001'])('returns an aborted replay transaction to the runner without replacing identity (%s)', async code => {
+    const request = createRequest({ fromRetryQueue: true, operationId: 'stable-replay-operation' });
+    const error = supabaseErrorToError({ code, message: 'transaction aborted' });
+    const { controller, options } = createController();
+
+    await expect(controller.handlePushError(error, request)).rejects.toBe(error);
+    expect(options.queueForRetry).not.toHaveBeenCalled();
+    expect(request.operationId).toBe('stable-replay-operation');
   });
 
   it('throws retryable replay failures back to the queue runner', async () => {

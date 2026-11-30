@@ -1,3 +1,4 @@
+import type { FocusConflictArchiveRecord } from './focus-conflict-archive.helpers';
 import type { SyncRpcResult, SyncRpcStatus, TaskWriteIntent } from './sync-rpc-client.service';
 import { buildStoreRestoreOperations } from './data-safety-package-restore-plan.helpers';
 import { validateDataSafetyPackageContents } from './data-safety-package-validation.helpers';
@@ -64,6 +65,8 @@ export interface DataSafetyLocalStateSnapshot {
   legacyRetryReview?: LegacyRetryReviewBackupItem[];
   actionQueue: DataSafetyQueuedAction[];
   deadLetters: DataSafetyDeadLetterItem[];
+  /** Verified local conflict history, always inspect-only. */
+  focusConflictArchives?: FocusConflictArchiveRecord | null;
   conflicts: unknown[];
   taskTombstones: unknown;
   connectionTombstones: unknown;

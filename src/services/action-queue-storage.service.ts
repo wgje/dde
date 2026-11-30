@@ -1,3 +1,6 @@
+import { filterArchivedFocusActions, filterArchivedFocusDeadLetters } from './focus-conflict-archive-queue.helpers';
+import { readFocusArchiveRestoredDeadLetters, readFocusConflictArchiveBackupRecord } from './focus-conflict-archive-backup.helpers';
+import { LocalBackupUiRestoreOwnershipLostError } from './local-backup-ui-restore-stage-protocol';
 /**
  * ActionQueueStorageService — 操作队列存储与辅助服务
  *
@@ -55,6 +58,7 @@ import { ActionQueueDeadLetterNotifier } from './action-queue-dead-letter-notifi
 import {
   buildActionQueueEscapeExportJson,
   downloadActionQueueEscapeExport,
+  type ActionQueueEscapeExportInput,
 } from './action-queue-escape-export.helpers';
 import { ActionQueueFrozenRetryController } from './action-queue-frozen-retry.controller';
 import { ActionQueueRetrySettlementController, type ActionQueueDurableRetrySettlementResult } from './action-queue-retry-settlement.controller';
@@ -398,6 +402,36 @@ export class ActionQueueStorageService {
     } finally {
       writer.release();
     }
+  }
+
+  /** Publish a durable restore only into the owner/session that began it. */
+  async runDeadLetterRestoreForOwner<T>(
+    ownerUserId: string,
+    restore: (checkpoint: () => Promise<void>) => Promise<T>,
+    checkpoint: () => Promise<void>,
+  ): Promise<T> {
+    const fence = this.captureCurrentOwnerStorageFence();
+    const generation = ++this.deadLetterRestoreGeneration;
+    const assertCurrent = (): void => {
+      if (!fence?.() || ownerUserId !== this.getCurrentOwnerUserId()
+        || generation !== this.deadLetterRestoreGeneration) {
+        throw new LocalBackupUiRestoreOwnershipLostError('dead-letter restore owner/session changed');
+      }
+    };
+    const guardedCheckpoint = async (): Promise<void> => {
+      assertCurrent(); await checkpoint(); assertCurrent();
+    };
+    await guardedCheckpoint();
+    this.restoreBarrier.beginDeadLetters(generation);
+    const result = await restore(guardedCheckpoint);
+    await guardedCheckpoint();
+    const restored = await readFocusArchiveRestoredDeadLetters(ownerUserId);
+    await guardedCheckpoint();
+    this.deadLetterQueue.set(restored);
+    this.deadLetterSize.set(restored.length);
+    this.finishDeadLetterRestore(generation, 'ready');
+    this.syncSentryContextSafely('restore-owner-dead-letters');
+    return result;
   }
 
   // ========== 死信队列公共操作 ==========
@@ -843,17 +877,42 @@ export class ActionQueueStorageService {
     });
   }
 
+  async exportPendingActionsWithArchivesAsJson(): Promise<string> {
+    const ownerUserId = this.getCurrentOwnerUserId();
+    const fence = this.captureCurrentOwnerStorageFence();
+    const generation = this.deadLetterRestoreGeneration;
+    const input: ActionQueueEscapeExportInput = {
+      pendingActions: this.ctx.pendingActions(), deadLetterQueue: this.deadLetterQueue(),
+      frozenState: this.queueFrozen(), freezeReason: this.queueFreezeReason(), ownerUserId,
+      focusConflictArchiveStatus: 'unavailable',
+    };
+    try {
+      input.focusConflictArchives = await readFocusConflictArchiveBackupRecord(ownerUserId);
+      input.focusConflictArchiveStatus = 'captured';
+    } catch {
+      // A failed archive read must not prevent exporting the still-recoverable runtime queue.
+    }
+    if (input.focusConflictArchiveStatus === 'captured') {
+      input.pendingActions = filterArchivedFocusActions(input.pendingActions, input.focusConflictArchives ?? null);
+      input.deadLetterQueue = filterArchivedFocusDeadLetters(input.deadLetterQueue, input.focusConflictArchives ?? null);
+    }
+    if (!fence?.() || ownerUserId !== this.getCurrentOwnerUserId() || generation !== this.deadLetterRestoreGeneration) {
+      throw new LocalBackupUiRestoreOwnershipLostError('escape export owner/session changed');
+    }
+    return buildActionQueueEscapeExportJson(input);
+  }
+
   /**
    * 触发逃生导出下载
    */
   downloadEscapeExport(): void {
-    try {
-      downloadActionQueueEscapeExport(this.exportPendingActionsAsJson());
+    void this.exportPendingActionsWithArchivesAsJson().then(json => {
+      downloadActionQueueEscapeExport(json);
       this.toast.success('导出成功', '待同步数据已下载');
-    } catch (e) {
-      this.logger.error('逃生导出失败', e);
+    }).catch((error: unknown) => {
+      this.logger.error('逃生导出失败', error);
       this.toast.error('导出失败', '无法创建备份文件');
-    }
+    });
   }
 
   reset(): void {

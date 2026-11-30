@@ -1,6 +1,7 @@
 import type { FocusSessionRecord } from '../models/parking-dock';
 import type { DeadLetterItem, FocusSessionPayload } from './action-queue.types';
 import { canonicalizePersistedValue } from './action-queue-identity.helpers';
+import { filterArchivedFocusDeadLetters } from './focus-conflict-archive-queue.helpers';
 
 export interface FocusConflictRemoteEvidence {
   record: FocusSessionRecord;
@@ -12,12 +13,14 @@ export interface FocusConflictArchive {
   identityKey: string;
   actionDigest: string;
   itemDigest: string;
+  /** Absent only on legacy schema-1 archives created before remote evidence was covered. */
+  remoteEvidenceDigest?: string;
   decision: 'keep-remote-preserve-local';
   archivedAt: string;
   item: DeadLetterItem;
   remoteEvidence: FocusConflictRemoteEvidence;
 }
-interface FocusConflictArchiveRecord {
+export interface FocusConflictArchiveRecord {
   id: string;
   kind: 'focus-conflict-archive';
   schemaVersion: 1;
@@ -51,15 +54,45 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function timestamp(value: unknown): boolean {
   return typeof value === 'string' && Number.isFinite(Date.parse(value));
 }
+function validDockEntry(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  const finiteOrNull = (candidate: unknown) => candidate === null
+    || (typeof candidate === 'number' && Number.isFinite(candidate));
+  return typeof value['taskId'] === 'string' && value['taskId'].length > 0
+    && typeof value['title'] === 'string'
+    && (value['sourceProjectId'] === null || typeof value['sourceProjectId'] === 'string')
+    && ['pending_start', 'focusing', 'suspended_waiting', 'wait_finished', 'stalled', 'completed'].includes(String(value['status']))
+    && ['high', 'low'].includes(String(value['load']))
+    && finiteOrNull(value['expectedMinutes']) && finiteOrNull(value['waitMinutes'])
+    && (value['waitStartedAt'] === null || timestamp(value['waitStartedAt']))
+    && ['combo-select', 'backup'].includes(String(value['lane']))
+    && ['auto', 'manual'].includes(String(value['zoneSource']))
+    && typeof value['isMain'] === 'boolean' && Number.isFinite(value['dockedOrder'])
+    && typeof value['detail'] === 'string'
+    && ['project-task', 'dock-created'].includes(String(value['sourceKind']))
+    && typeof value['systemSelected'] === 'boolean'
+    && finiteOrNull(value['recommendedScore']);
+}
+function validDockIdList(value: unknown): boolean {
+  return value === undefined || (Array.isArray(value) && value.every(id => typeof id === 'string'));
+}
+function validDockSession(value: unknown): boolean {
+  return isRecord(value)
+    && validDockIdList(value['comboSelectIds'])
+    && validDockIdList(value['backupIds']);
+}
+function validDockSnapshot(value: unknown): boolean {
+  if (!isRecord(value) || !Number.isInteger(value['version'])
+    || Number(value['version']) < 2 || Number(value['version']) > 7
+    || !timestamp(value['savedAt']) || !Array.isArray(value['entries'])
+    || !value['entries'].every(validDockEntry) || typeof value['focusMode'] !== 'boolean') return false;
+  return validDockSession(value['session']);
+}
 function validSession(value: unknown, owner: string, sessionId: string): value is FocusSessionRecord {
-  if (!isRecord(value) || value['id'] !== sessionId || value['userId'] !== owner
-    || !timestamp(value['startedAt']) || !timestamp(value['updatedAt'])
-    || (value['endedAt'] !== null && !timestamp(value['endedAt']))) return false;
-  const snapshot = value['snapshot'];
-  return isRecord(snapshot) && Number.isInteger(snapshot['version'])
-    && Number(snapshot['version']) >= 2 && Number(snapshot['version']) <= 7
-    && timestamp(snapshot['savedAt']) && Array.isArray(snapshot['entries'])
-    && typeof snapshot['focusMode'] === 'boolean' && isRecord(snapshot['session']);
+  return isRecord(value) && value['id'] === sessionId && value['userId'] === owner
+    && timestamp(value['startedAt']) && timestamp(value['updatedAt'])
+    && (value['endedAt'] === null || timestamp(value['endedAt']))
+    && validDockSnapshot(value['snapshot']);
 }
 function identityKey(owner: string, item: DeadLetterItem): string {
   return canonicalizePersistedValue({ owner, sessionId: item.action.entityId, operationId: item.action.operationId });
@@ -96,27 +129,53 @@ function readValues(db: IDBDatabase, storeName: string, ids: string[]): Promise<
     tx.onabort = () => reject(tx.error ?? new Error('Focus conflict read aborted'));
   });
 }
-async function validateArchiveRecord(value: unknown, options: StoreOptions): Promise<FocusConflictArchiveRecord | undefined> {
-  if (value === undefined) return undefined;
-  if (!isRecord(value) || value['id'] !== options.archiveRecordId
-    || value['ownerUserId'] !== options.ownerUserId || value['kind'] !== 'focus-conflict-archive'
+/** Synchronous marker decoder; cryptographic verification is required before any write. */
+export function assertFocusConflictArchiveRecordShape(
+  value: unknown,
+  ownerUserId: string,
+): asserts value is FocusConflictArchiveRecord {
+  if (!isRecord(value) || value['id'] !== getFocusConflictArchiveRecordId(ownerUserId)
+    || value['ownerUserId'] !== ownerUserId || value['kind'] !== 'focus-conflict-archive'
     || value['schemaVersion'] !== 1 || !Array.isArray(value['archives'])) throw new Error('Invalid Focus archive');
   const identities = new Set<string>(); const ids = new Set<string>();
   for (const candidate of value['archives']) {
     if (!isRecord(candidate) || !isRecord(candidate['item']) || !isRecord(candidate['remoteEvidence'])) throw new Error('Invalid Focus archive entry');
     const entry = candidate as unknown as FocusConflictArchive;
-    if (entry.ownerUserId !== options.ownerUserId || entry.decision !== 'keep-remote-preserve-local'
+    if (entry.ownerUserId !== ownerUserId || entry.decision !== 'keep-remote-preserve-local'
       || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(entry.archiveId)
-      || !timestamp(entry.archivedAt) || !validEvidence(options.ownerUserId, entry.item, entry.remoteEvidence)
-      || entry.identityKey !== identityKey(options.ownerUserId, entry.item)
-      || identities.has(entry.identityKey) || ids.has(entry.archiveId)
-      || entry.actionDigest !== await digest(actionIdentity(entry.item)) || entry.itemDigest !== await digest(entry.item)) {
+      || !timestamp(entry.archivedAt) || !validEvidence(ownerUserId, entry.item, entry.remoteEvidence)
+      || entry.identityKey !== identityKey(ownerUserId, entry.item)
+      || !/^sha256:[a-f0-9]{64}$/.test(entry.actionDigest) || !/^sha256:[a-f0-9]{64}$/.test(entry.itemDigest)
+      || (entry.remoteEvidenceDigest !== undefined && !/^sha256:[a-f0-9]{64}$/.test(entry.remoteEvidenceDigest))
+      || identities.has(entry.identityKey) || ids.has(entry.archiveId)) {
       throw new Error('Focus archive identity mismatch');
     }
     identities.add(entry.identityKey); ids.add(entry.archiveId);
   }
-  return value as unknown as FocusConflictArchiveRecord;
 }
+
+export async function decodeFocusConflictArchiveRecord(
+  value: unknown,
+  ownerUserId: string,
+): Promise<FocusConflictArchiveRecord | null> {
+  if (value === null || value === undefined) return null;
+  assertFocusConflictArchiveRecordShape(value, ownerUserId);
+  for (const entry of value.archives) {
+    const remoteEvidenceDigest = entry.remoteEvidenceDigest === undefined
+      ? null
+      : await digest(entry.remoteEvidence);
+    if (entry.actionDigest !== await digest(actionIdentity(entry.item)) || entry.itemDigest !== await digest(entry.item)
+      || (remoteEvidenceDigest !== null && entry.remoteEvidenceDigest !== remoteEvidenceDigest)) {
+      throw new Error('Focus archive digest mismatch');
+    }
+  }
+  return structuredClone(value);
+}
+
+async function validateArchiveRecord(value: unknown, options: StoreOptions): Promise<FocusConflictArchiveRecord | undefined> {
+  return (await decodeFocusConflictArchiveRecord(value, options.ownerUserId)) ?? undefined;
+}
+
 async function readSnapshot(db: IDBDatabase, options: StoreOptions): Promise<Snapshot> {
   const [deadLetters, archive] = await readValues(db, options.storeName, [options.deadLetterId, options.archiveRecordId]);
   if (deadLetters !== undefined && (!isRecord(deadLetters) || deadLetters['id'] !== options.deadLetterId
@@ -128,8 +187,7 @@ async function readSnapshot(db: IDBDatabase, options: StoreOptions): Promise<Sna
 }
 function signature(item: DeadLetterItem): string { return canonicalizePersistedValue(item); }
 function withoutArchived(items: DeadLetterItem[], record: FocusConflictArchiveRecord | undefined): DeadLetterItem[] {
-  const signatures = new Set(record?.archives.map(entry => signature(entry.item)) ?? []);
-  return items.filter(item => !signatures.has(signature(item)));
+  return filterArchivedFocusDeadLetters(items, record ?? null);
 }
 function compareAndWrite(
   db: IDBDatabase, options: StoreOptions, snapshot: Snapshot,
@@ -170,6 +228,7 @@ export async function archiveFocusConflictInDatabase(
     const entry: FocusConflictArchive = {
       archiveId: crypto.randomUUID(), ownerUserId: options.ownerUserId, identityKey: identityKey(options.ownerUserId, item),
       actionDigest: await digest(actionIdentity(item)), itemDigest: await digest(item),
+      remoteEvidenceDigest: await digest(remote),
       decision: 'keep-remote-preserve-local', archivedAt: new Date().toISOString(), item, remoteEvidence: remote,
     };
     for (let attempt = 0; attempt < 4; attempt += 1) {
@@ -177,7 +236,9 @@ export async function archiveFocusConflictInDatabase(
       const snapshot = await readSnapshot(db, options);
       const existing = snapshot.archiveRecord?.archives.find(value => value.identityKey === entry.identityKey);
       if (existing) {
+        const existingEvidenceDigest = existing.remoteEvidenceDigest ?? await digest(existing.remoteEvidence);
         return existing.actionDigest === entry.actionDigest && existing.itemDigest === entry.itemDigest
+          && existingEvidenceDigest === entry.remoteEvidenceDigest
           ? { status: 'already-archived', archive: existing, deadLetters: withoutArchived(snapshot.deadLetters?.deadLetters ?? [], snapshot.archiveRecord) }
           : { status: 'rejected', reason: 'identity-conflict' };
       }

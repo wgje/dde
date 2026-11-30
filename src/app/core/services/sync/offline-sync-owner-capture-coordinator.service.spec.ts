@@ -52,6 +52,7 @@ describe('offline-sync-owner-capture-coordinator.service', () => {
     }));
     const getOfflineCommandStatus = vi.fn(async ({ operationId }: { operationId: string }) => ({
       status: 'applied', operationId, domainApplyStatus: 'applied', appliedToDomainTables: true,
+      domainApplyResult: { status: 'applied', stale_payload: false },
       raw: { status: 'applied', operationId, domainApplyStatus: 'applied', appliedToDomainTables: true,
         ...(binding === 'legacy' && operationId === '22222222-2222-4222-8222-222222222222' ? {} : {
           commandDigest: 'c9a6ea7db738d8cb5fc354f55fd74805f0b1308183ce1b7cdaffb05d5502c619',

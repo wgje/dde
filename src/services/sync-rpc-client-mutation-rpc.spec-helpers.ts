@@ -526,6 +526,28 @@ export function registerSyncRpcClientMutationRpcSpecs(): void {
     expect(result.skippedIds).toEqual(['task-2']);
   });
 
+  it('deleteTasks: 单任务离线重放可将 operation-bound 标量基线提升为 per-task map，但不扩展批量基线', async () => {
+    const env = syncRpcEnv();
+    env.syncRpcEnabled = true;
+    const payloads: Record<string, unknown>[] = [];
+    const rpc = vi.fn(async (_name, payload) => {
+      payloads.push(payload as Record<string, unknown>);
+      return { data: { status: 'applied', deleted_count: 0, skipped_ids: [] }, error: null };
+    });
+    const service = buildService(rpc as never);
+    const baseUpdatedAt = '2026-05-15T09:00:00.000Z';
+
+    await service.deleteTasks({
+      operationId: TEST_OPERATION_ID, projectId: 'project-1', taskIds: ['task-single'], baseUpdatedAt,
+    });
+    await service.deleteTasks({
+      operationId: TEST_OPERATION_ID, projectId: 'project-1', taskIds: ['task-a', 'task-b'], baseUpdatedAt,
+    });
+
+    expect(payloads[0]?.['base_updated_at_map']).toEqual({ 'task-single': baseUpdatedAt });
+    expect(payloads[1]).not.toHaveProperty('base_updated_at_map');
+  });
+
   it('deleteTasks: baseUpdatedAtMap 中 null 基线应显式上送供服务端跳过删除', async () => {
     const env = syncRpcEnv();
     env.syncRpcEnabled = true;

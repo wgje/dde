@@ -106,6 +106,64 @@ function validateSourceSnapshot(root, ledger, executeGit = spawnSync) {
   return { ok: true, sourceGitSha };
 }
 
+function inspectAliasSourceCoverage(ledger, aliasManifest) {
+  if (!Array.isArray(aliasManifest?.aliases) || !Array.isArray(ledger?.rows)) {
+    return { ok: false, reason: 'migration-alias-coverage-unverifiable', missingSourceVersions: [] };
+  }
+
+  const rowsByVersion = new Map();
+  for (const row of ledger.rows) {
+    if (!row || typeof row.version !== 'string' || typeof row.name !== 'string') {
+      return { ok: false, reason: 'migration-alias-ledger-row-invalid', missingSourceVersions: [] };
+    }
+    if (rowsByVersion.has(row.version)) {
+      return { ok: false, reason: 'migration-alias-ledger-duplicate-version', missingSourceVersions: [] };
+    }
+    rowsByVersion.set(row.version, row.name);
+  }
+
+  const missingSourceVersions = [];
+  const seenSources = new Set();
+  for (const entry of aliasManifest.aliases) {
+    const version = typeof entry?.sourceVersion === 'string' ? entry.sourceVersion : '';
+    const name = typeof entry?.sourceName === 'string' ? entry.sourceName : '';
+    if (!/^[0-9]{14}$/.test(version) || !name || typeof entry.sourceApplied !== 'boolean'
+      || !Array.isArray(entry.appliedAliases) || entry.appliedAliases.length === 0
+      || seenSources.has(version)) {
+      return { ok: false, reason: 'migration-alias-entry-invalid', missingSourceVersions: [] };
+    }
+    seenSources.add(version);
+
+    const observedSourceName = rowsByVersion.get(version);
+    if (entry.sourceApplied) {
+      if (observedSourceName !== name) {
+        return { ok: false, reason: 'migration-alias-source-ledger-mismatch', missingSourceVersions: [] };
+      }
+    } else {
+      if (observedSourceName !== undefined) {
+        return { ok: false, reason: 'migration-alias-source-unexpectedly-applied', missingSourceVersions: [] };
+      }
+      missingSourceVersions.push(version);
+    }
+
+    const seenAliasVersions = new Set();
+    for (const applied of entry.appliedAliases) {
+      const aliasVersion = typeof applied?.version === 'string' ? applied.version : '';
+      const aliasName = typeof applied?.name === 'string' ? applied.name : '';
+      if (!/^[0-9]{14}$/.test(aliasVersion) || !aliasName || seenAliasVersions.has(aliasVersion)
+        || rowsByVersion.get(aliasVersion) !== aliasName) {
+        return { ok: false, reason: 'migration-alias-ledger-pair-mismatch', missingSourceVersions: [] };
+      }
+      seenAliasVersions.add(aliasVersion);
+    }
+  }
+
+  return {
+    ok: true,
+    missingSourceVersions: missingSourceVersions.sort(),
+  };
+}
+
 function loadLedgerSnapshots(root) {
   const ledgerSource = path.join(root, 'scripts', 'migration-ledger-snapshot.json');
   const aliasSource = path.join(root, 'scripts', 'migration-version-alias-manifest.json');
@@ -119,6 +177,10 @@ function loadLedgerSnapshots(root) {
     if (ledger.projectRef !== expectedProjectRef) {
       return { ok: false, ledgers: [], reason: 'alias-manifest-project-ref-mismatch' };
     }
+    const aliasCoverage = inspectAliasSourceCoverage(ledger, aliases);
+    if (!aliasCoverage.ok) {
+      return { ok: false, ledgers: [], reason: aliasCoverage.reason };
+    }
     const target = aliases && Array.isArray(aliases.aliases)
       ? aliases.aliases.find(entry => entry && entry.sourceVersion === '20261121060000') : null;
     const exactAliasSet = target && Array.isArray(target.appliedAliases)
@@ -130,7 +192,13 @@ function loadLedgerSnapshots(root) {
     }
     const sourceValidation = validateSourceSnapshot(root, ledger);
     if (!sourceValidation.ok) return { ok: false, ledgers: [], reason: sourceValidation.reason };
-    return { ok: true, ledgers: [ledger], expectedProjectRef, expectedGitSha: ledger.expectedGitSha };
+    return {
+      ok: true,
+      ledgers: [ledger],
+      expectedProjectRef,
+      expectedGitSha: ledger.expectedGitSha,
+      unappliedAliasSourceVersions: aliasCoverage.missingSourceVersions,
+    };
   } catch {
     return { ok: false, ledgers: [], reason: 'ledger-or-alias-snapshot-unavailable' };
   }
@@ -257,6 +325,12 @@ function executeCli(args = process.argv.slice(2), dependencies = {}) {
     return { exitCode: 2, spawned: false };
   }
 
+  if (isRemoteProjectCommand(args) && args[0] === 'migration' && args[1] === 'repair') {
+    const reason = 'migration-repair-requires-verified-postconditions';
+    logError(`Supabase remote migration repair blocked before CLI startup. Reason: ${reason}`);
+    return { exitCode: 2, spawned: false, reason };
+  }
+
   const ledgerState = loadLedgers(root);
   const nowUtc = env.NANOFLOW_PREFLIGHT_NOW_UTC || new Date().toISOString();
   const currentTargetSha = env.NANOFLOW_CURRENT_TARGET_SHA || readHead(root);
@@ -282,6 +356,21 @@ function executeCli(args = process.argv.slice(2), dependencies = {}) {
       logError('Supabase db push blocked by migration preflight.');
       if (guardResult.stderr) logError(guardResult.stderr.trim());
       return { exitCode: guardResult.status || 1, spawned: false };
+    }
+  }
+
+  const isRemoteDbPush = isDbPushCommand(args) && !hasOption(args, ['--local']);
+  if (isRemoteDbPush && !hasOption(args, ['--dry-run'])) {
+    const missingAliasSources = ledgerState.unappliedAliasSourceVersions;
+    if (!Array.isArray(missingAliasSources)) {
+      const reason = 'migration-alias-coverage-unverifiable';
+      logError(`Supabase db push blocked before CLI startup. Reason: ${reason}`);
+      return { exitCode: 2, spawned: false, reason };
+    }
+    if (missingAliasSources.length > 0) {
+      const reason = 'unapplied-migration-alias-source-versions';
+      logError(`Supabase db push blocked before CLI startup. Reason: ${reason}; versions: ${missingAliasSources.join(',')}`);
+      return { exitCode: 2, spawned: false, reason };
     }
   }
 
@@ -316,6 +405,7 @@ module.exports = {
   isDbPushCommand,
   isRemoteProjectCommand,
   loadLedgerSnapshots,
+  inspectAliasSourceCoverage,
   validateLedgerFreshness,
 };
 

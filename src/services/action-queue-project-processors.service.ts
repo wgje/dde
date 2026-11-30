@@ -360,7 +360,7 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
       sessionGeneration: requiresIdentityFence
         ? this.resolveUserSession()?.getCurrentSessionGeneration() ?? -1
         : 0,
-      authFence: requiresIdentityFence ? this.authService.captureAuthIdentityFence() : '',
+      authFence: this.authService.captureAuthIdentityFence(),
     };
   }
 
@@ -588,6 +588,10 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
     mutationContext: ProjectMutationContext,
     failureTransferred: boolean,
   ): Promise<ActionQueueProcessorResult> {
+    if (result.conflict) {
+      return this.handleProjectMutationConflict(payload, result, mutationContext);
+    }
+
     if (result.success) {
       const persistedProject = result.newVersion !== undefined
         ? { ...payload.project, version: result.newVersion }
@@ -647,10 +651,6 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
       return this.markRemoteActionSuccess(action.id);
     }
 
-    if (result.conflict) {
-      return this.handleProjectMutationConflict(payload, result, mutationContext);
-    }
-
     if (result.terminal) {
       this.logger.warn(`${mutationContext.actionType} 永久失败，已转入死信`, {
         projectId: payload.project.id,
@@ -695,24 +695,20 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
     mutationContext: ProjectMutationContext,
   ): Promise<ActionQueueProcessorResult> {
     this.logger.warn(`${mutationContext.actionType} 冲突`, { projectId: payload.project.id });
-    if (result.remoteData) {
-      this.projectConflictHandler?.(
-        payload.project,
-        result.remoteData,
-        mutationContext.ownerUserId,
-        payload.taskIdsToDelete,
-        payload.taskDeleteBaseUpdatedAtMap,
+    try {
+      const saved = await this.persistProjectConflictEvidence(
+        payload.project, mutationContext, payload.taskIdsToDelete,
+        payload.taskDeleteBaseUpdatedAtMap, result.remoteData,
       );
-      return true;
+      if (saved) return true;
+    } catch (error) {
+      this.logger.warn('项目冲突未能耐久保存，保留原队列项', { error, projectId: payload.project.id });
     }
-
-    return this.persistConflictWithoutRemote(
-      payload.project,
-      mutationContext,
-      mutationContext.actionType,
-      payload.taskIdsToDelete,
-      payload.taskDeleteBaseUpdatedAtMap,
-    );
+    return this.actionQueue.deferRetry({
+      code: 'SYNC_PROJECT_CONFLICT_PERSISTENCE_PENDING',
+      message: '项目冲突尚未耐久保存，已保留原始离线变更',
+      details: { actionType: mutationContext.actionType, projectId: payload.project.id },
+    });
   }
 
   private deferPartialProjectRetryHandoff(
@@ -816,21 +812,24 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
     }));
   }
 
-  private async persistConflictWithoutRemote(
+  private async persistProjectConflictEvidence(
     localProject: Project,
     mutationContext: ProjectMutationContext,
-    actionType: ProjectMutationActionType,
     pendingTaskDeleteIds?: string[],
     pendingTaskDeleteBaseUpdatedAtMap?: ProjectPayload['taskDeleteBaseUpdatedAtMap'],
+    remoteProject?: Project,
   ): Promise<boolean> {
     return captureActionQueueConflict({
       localProject,
       ownerUserId: mutationContext.ownerUserId,
       pendingTaskDeleteIds,
       pendingTaskDeleteBaseUpdatedAtMap,
-      isCurrent: () => this.getProjectMutationStaleness(mutationContext) === 'current',
+      isCurrent: () => this.authService.currentUserId() === mutationContext.ownerUserId
+        && this.authService.captureAuthIdentityFence() === mutationContext.authFence
+        && this.getProjectMutationStaleness(mutationContext) === 'current',
       loadRemoteProject: () => this.projectData.loadFullProjectOptimized(localProject.id),
       remoteHandler: this.projectConflictHandler,
+      remoteProject,
     }, {
       saveConflict: record => this.conflictStorage.saveConflict(record),
       warn: (title, message) => this.toast.warning(title, message),

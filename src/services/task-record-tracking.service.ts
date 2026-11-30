@@ -769,12 +769,14 @@ export class TaskRecordTrackingService {
         justDeletedTaskIds,
         baseUpdatedAtMap,
       );
+      const skippedTaskIds = new Set<string>();
       const result = await this.syncCoordinator.softDeleteTasksBatch(
         projectId,
         justDeletedTaskIds,
         tombstoneTimestamps,
         baseUpdatedAtMap,
         operationId,
+        ids => ids.forEach(id => skippedTaskIds.add(id)),
       );
 
       if (result === -1) {
@@ -790,6 +792,12 @@ export class TaskRecordTrackingService {
         if (canPublishUi()) {
           this.toastService.warning('删除被服务端阻止', '批量删除超过安全限制，本次涉及的任务已撤回，回收站中其他内容保持不变');
         }
+      } else if (skippedTaskIds.size > 0) {
+        // Keep tasks already deleted on the server out of the rollback; restore
+        // only rows the per-task CAS explicitly skipped and whose intent is saved.
+        this.optimisticState.restoreTasksFromSnapshot(snapshotId, [...skippedTaskIds], {
+          showToast: false,
+        });
       }
     } catch (e) {
       this.logger.error('服务端删除保护调用失败', e);

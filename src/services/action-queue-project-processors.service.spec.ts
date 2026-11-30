@@ -6,6 +6,7 @@ import {
   ProjectDeleteCoordinatorService,
   ProjectSaveFlightCoordinatorService,
   RetryQueueService,
+  SyncStateService,
   TaskSyncOperationsService,
 } from '../core-bridge';
 import type { Project } from '../models';
@@ -27,6 +28,8 @@ import {
   type ProjectConflictLocalHandoffReservationResult,
 } from './conflict-storage.service';
 import { LoggerService } from './logger.service';
+import { ConflictResolutionService } from './conflict-resolution.service';
+import { SyncCoordinatorConflictService } from './sync-coordinator-conflicts.service';
 import { ProjectConflictDirectSyncService } from './project-conflict-direct-sync.service';
 import { ProjectStateService } from './project-state.service';
 import { SyncCoordinatorService } from './sync-coordinator.service';
@@ -528,15 +531,108 @@ describe('ActionQueueProjectProcessorsService', () => {
   it('project:update 冲突时应把双方数据交给统一冲突处理器', async () => {
     const project = createProject({ id: 'proj-conflict-queued', name: 'Local Import', pendingSync: true, syncSource: 'synced' });
     const remote = createProject({ id: 'proj-conflict-queued', name: 'Remote Import', version: 8 });
-    const conflictHandler = vi.fn();
+    const conflictHandler = vi.fn().mockResolvedValue(true);
     service.setProjectConflictHandler(conflictHandler);
     projectSave.save.mockResolvedValueOnce({ success: false, conflict: true, remoteData: remote });
 
     const result = await processor('project:update')(projectAction('update', project));
 
     expect(result).toBe(true);
-    expect(conflictHandler).toHaveBeenCalledWith(project, remote, 'user-1', undefined, undefined);
+    expect(conflictHandler).toHaveBeenCalledWith(project, remote, 'user-1', undefined, undefined, expect.any(Function));
     expect(actionQueue.moveToDeadLetter).not.toHaveBeenCalled();
+    expect(actionQueue.markActionSyncedRemotely).not.toHaveBeenCalled();
+  });
+
+  it.each(['false', 'throw'] as const)('retains a conflicting project action when storage returns %s', async failure => {
+    const project = createProject({ id: `proj-conflict-${failure}`, pendingSync: true, syncSource: 'synced' });
+    const remote = createProject({ id: project.id, version: 8 });
+    const action = projectAction('update', project);
+    action.payload.taskIdsToDelete = ['task-pending-delete'];
+    action.payload.taskDeleteBaseUpdatedAtMap = { 'task-pending-delete': '2026-11-28T00:00:00.000Z' };
+    const original = structuredClone(action);
+    const conflictHandler = failure === 'false'
+      ? vi.fn().mockResolvedValue(false)
+      : vi.fn().mockRejectedValue(new Error('conflict storage unavailable'));
+    service.setProjectConflictHandler(conflictHandler);
+    projectSave.save.mockResolvedValueOnce({ success: false, conflict: true, remoteData: remote });
+
+    const result = await processor('project:update')(action);
+
+    expect(result).toEqual(expect.objectContaining({ outcome: 'defer-retry' }));
+    expect(action).toEqual(original);
+    expect(conflictHandler).toHaveBeenCalledWith(
+      project, remote, 'user-1', action.payload.taskIdsToDelete,
+      action.payload.taskDeleteBaseUpdatedAtMap, expect.any(Function),
+    );
+    expect(actionQueue.markActionSyncedRemotely).not.toHaveBeenCalled();
+    expect(actionQueue.markActionResolvedWithoutRemote).not.toHaveBeenCalled();
+    expect(actionQueue.moveToDeadLetter).not.toHaveBeenCalled();
+  });
+
+  it.each(['current', 'owner-changed', 'queue-changed'] as const)('waits for durable conflict capture before settlement (%s)', async state => {
+    let complete!: (value: boolean) => void;
+    const saved = new Promise<boolean>(resolve => { complete = resolve; });
+    const project = createProject({ id: `proj-conflict-delayed-${state}`, pendingSync: true, syncSource: 'synced' });
+    const action = projectAction('update', project);
+    const original = structuredClone(action);
+    const remote = createProject({ id: project.id, version: 8 });
+    const conflictHandler = vi.fn(() => saved);
+    service.setProjectConflictHandler(conflictHandler);
+    projectSave.save.mockResolvedValueOnce({ success: false, conflict: true, remoteData: remote });
+    let finished = false;
+    const resultPromise = processor('project:update')(action).then(result => { finished = true; return result; });
+    await vi.waitFor(() => expect(conflictHandler).toHaveBeenCalledOnce());
+    expect(finished).toBe(false);
+    if (state === 'owner-changed') auth.currentUserId.mockReturnValue('user-2');
+    if (state === 'queue-changed') actionQueue.isQueueViewCurrent.mockReturnValue(false);
+    complete(true);
+
+    const result = await resultPromise;
+    expect(result).toEqual(state === 'current' ? true : expect.objectContaining({ outcome: 'defer-retry' }));
+    expect(action).toEqual(original);
+    expect(actionQueue.markActionSyncedRemotely).not.toHaveBeenCalled();
+    expect(actionQueue.markActionResolvedWithoutRemote).not.toHaveBeenCalled();
+  });
+
+  it('propagates a real conflict-coordinator storage failure back to the registered queue processor', async () => {
+    const project = createProject({ id: 'proj-conflict-real-storage', pendingSync: true, syncSource: 'synced' });
+    const remote = createProject({ id: project.id, version: 8 });
+    const action = projectAction('update', project);
+    action.payload.taskIdsToDelete = ['task-to-delete'];
+    action.payload.taskDeleteBaseUpdatedAtMap = { 'task-to-delete': '2026-11-28T00:00:00.000Z' };
+    const original = structuredClone(action);
+    const state = { syncState: () => ({ conflictData: null }), setConflict: vi.fn() };
+    const injector = Injector.create({ providers: [
+      SyncCoordinatorConflictService,
+      { provide: ConflictStorageService, useValue: conflictStorage },
+      { provide: ConflictResolutionService, useValue: {} },
+      { provide: SyncStateService, useValue: state },
+      { provide: ProjectDataService, useValue: projectData },
+      { provide: LoggerService, useValue: { category: () => logger } },
+    ] });
+    const conflicts = runInInjectionContext(injector, () => injector.get(SyncCoordinatorConflictService));
+    service.setProjectConflictHandler((...args) => conflicts.publishConflict(...args));
+    conflictStorage.saveConflict.mockResolvedValueOnce(false);
+    projectSave.save.mockResolvedValueOnce({ success: false, conflict: true, remoteData: remote });
+
+    expect(await processor('project:update')(action)).toEqual(expect.objectContaining({ outcome: 'defer-retry' }));
+    expect(conflictStorage.saveConflict).toHaveBeenCalledWith(expect.objectContaining({
+      localProject: project, remoteProject: remote, ownerUserId: 'user-1',
+      pendingTaskDeleteIds: action.payload.taskIdsToDelete,
+      pendingTaskDeleteBaseUpdatedAtMap: action.payload.taskDeleteBaseUpdatedAtMap,
+    }));
+    expect(state.setConflict).not.toHaveBeenCalled();
+    expect(action).toEqual(original);
+  });
+
+  it('retains the conflict action when fallback storage rejects the local snapshot', async () => {
+    const project = createProject({ id: 'proj-conflict-fallback-failed', pendingSync: true, syncSource: 'synced' });
+    const action = projectAction('update', project);
+    projectSave.save.mockResolvedValueOnce({ success: false, conflict: true });
+    conflictStorage.saveConflict.mockResolvedValueOnce(false);
+
+    expect(await processor('project:update')(action)).toEqual(expect.objectContaining({ outcome: 'defer-retry' }));
+    expect(toast.warning).not.toHaveBeenCalled();
     expect(actionQueue.markActionSyncedRemotely).not.toHaveBeenCalled();
   });
 

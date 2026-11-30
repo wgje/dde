@@ -20,6 +20,16 @@ function expectOrder(source: string, fragments: string[]): void {
 }
 
 describe('widget focus action durable receipt candidate', () => {
+  it('includes the durable receipt table and service-role RPC in fresh-init', () => {
+    const init = read('scripts/init-supabase.sql');
+    expect(init).toContain('CREATE TABLE IF NOT EXISTS public.widget_focus_action_receipts');
+    expect(init).toContain('CREATE OR REPLACE FUNCTION public.apply_widget_focus_action(');
+    expect(init).toContain('ALTER TABLE public.widget_focus_action_receipts FORCE ROW LEVEL SECURITY');
+    expect(init).toContain('GRANT EXECUTE ON FUNCTION public.apply_widget_focus_action');
+    expect(init).toContain('TO service_role;');
+    expect(init).toContain('CREATE OR REPLACE FUNCTION public.cleanup_widget_focus_action_receipts(');
+  });
+
   it('defines an owner/device/binding/action/payload identity receipt with fail-closed replay states', () => {
     const migration = read(migrationPath);
     expect(migration).toContain('CREATE TABLE IF NOT EXISTS public.widget_focus_action_receipts');

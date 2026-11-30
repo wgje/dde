@@ -77,7 +77,7 @@ BEGIN
     FOR attachment IN SELECT * FROM jsonb_array_elements(task_record.attachments)
     LOOP
       file_ext := COALESCE(
-        NULLIF(SUBSTRING((attachment->>'name') FROM '\.([^.]+)$'), ''),
+        NULLIF(SUBSTRING((attachment->>'name') FROM '\\.([^.]+)$'), ''),
         'bin'
       );
 

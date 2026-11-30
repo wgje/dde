@@ -1,3 +1,5 @@
+import { retireAttachmentObjectsBeforeDelete } from '../_shared/attachment-object-retirement.ts';
+
 export interface AttachmentCleanupJobInput {
   bucket: "attachments";
   objectPath: string;
@@ -137,6 +139,11 @@ async function deleteStorageObject(
   job: ClaimedAttachmentCleanupJob,
 ): Promise<string | null> {
   try {
+    if (job.bucket !== 'attachments') return `${job.objectPath}: invalid cleanup bucket`;
+    const retirement = await retireAttachmentObjectsBeforeDelete(client, [{
+      ownerUserId: job.objectPath.split('/')[0], path: job.objectPath, operationId: job.claimToken,
+    }], 'cloud-cleanup-replay');
+    if (!retirement.ok) return `${job.objectPath}: ${retirement.error}`;
     const { error } = await client.storage.from(job.bucket).remove([
       job.objectPath,
     ]);

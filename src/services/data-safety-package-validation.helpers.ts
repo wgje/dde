@@ -1,3 +1,4 @@
+import { assertFocusConflictArchiveRecordShape } from './focus-conflict-archive.helpers';
 import { getUnsafeTaskWriteFields } from '../utils/task-write-payload-integrity';
 import {
   collectLegacyRetryReviewQueueIdentityOverlapErrors,
@@ -87,6 +88,14 @@ function validateDataSafetyLocalState(
   }
   validateDataSafetyActionQueue(value['actionQueue'], errors);
   validateArray(value, 'deadLetters', errors);
+  if (value['focusConflictArchives'] !== undefined && value['focusConflictArchives'] !== null) {
+    try {
+      if (typeof ownerUserId !== 'string') throw new Error('archive owner is missing');
+      assertFocusConflictArchiveRecordShape(value['focusConflictArchives'], ownerUserId);
+    } catch {
+      errors.push('localState.focusConflictArchives must contain valid owner-scoped inspect-only archives');
+    }
+  }
   validateArray(value, 'conflicts', errors);
 }
 

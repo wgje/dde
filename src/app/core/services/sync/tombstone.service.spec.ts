@@ -145,13 +145,16 @@ describe('TombstoneService', () => {
   });
 
   it('deleteAttachmentFilesFromStorage 远端失败时保留 cleanup outbox 待恢复', async () => {
-    const enqueuePaths = vi.fn().mockResolvedValue([]);
+    const enqueuePaths = vi.fn(async (paths: string[], options: { ownerUserId: string }) => paths.map(path => ({ path, ownerUserId: options.ownerUserId, operationId: 'tombstone-cleanup-operation' })));
     const removePendingCleanups = vi.fn().mockResolvedValue(undefined);
     const remove = vi.fn().mockResolvedValue({
       data: null,
       error: { message: 'storage timeout' },
     });
     const client = {
+      rpc: vi.fn(async (_name: string, args: Record<string, unknown>) => ({ data: {
+        status: 'retired', ownerId: args['p_owner_id'], objects: (args['p_objects'] as Array<{ object_path: string; operation_id: string }>).map(row => ({ path: row.object_path, operationId: row.operation_id, status: 'retired' })),
+      }, error: null })),
       storage: {
         from: vi.fn(() => ({ remove })),
       },

@@ -1,13 +1,11 @@
 {
   "freshInitOmissions": {
     "widget_devices_legacy_retired": "Historical widget-device archive data exists only when upgrading an older remote project; a fresh database has nothing to archive.",
-    "widget_instances_legacy_retired": "Historical widget-instance archive data exists only when upgrading an older remote project; a fresh database has nothing to archive.",
-    "widget_focus_action_receipts": "Focus action durable receipts are introduced by target migration and intentionally omitted from the historical fresh-init bootstrap; regenerate fresh-init only in a coordinated bootstrap update."
+    "widget_instances_legacy_retired": "Historical widget-instance archive data exists only when upgrading an older remote project; a fresh database has nothing to archive."
   },
   "generatedTypesAheadOfFreshInit": {
     "widget_devices_legacy_retired": "The linked generated-type snapshot still contains the upgrade-only widget-device archive table intentionally omitted from fresh-init.",
-    "widget_instances_legacy_retired": "The linked generated-type snapshot still contains the upgrade-only widget-instance archive table intentionally omitted from fresh-init.",
-    "widget_focus_action_receipts": "Focus action durable receipts are introduced by target migration and intentionally omitted from the historical fresh-init bootstrap; regenerate fresh-init only in a coordinated bootstrap update."
+    "widget_instances_legacy_retired": "The linked generated-type snapshot still contains the upgrade-only widget-instance archive table intentionally omitted from fresh-init."
   },
   "freshInitAheadOfGeneratedTypes": {
     "attachment_cleanup_jobs": "Local migration 20260715005823 adds the durable cleanup outbox; regenerate linked types after the Preview replay.",
@@ -36,7 +34,13 @@
   "generatedTypeRequiredInsertAheadOfFreshInit": {},
   "freshInitRequiredInsertAheadOfGeneratedTypes": {
     "black_box_entries.user_id": "Local migration 20260714041000 enforces required Black Box ownership; regenerate linked types after the Preview replay.",
-    "transcription_usage.user_id": "Local migration 20260714041000 enforces required transcription ownership; regenerate linked types after the Preview replay."
+    "transcription_usage.user_id": "Local migration 20260714041000 enforces required transcription ownership; regenerate linked types after the Preview replay.",
+    "attachment_object_retirements.object_path": "Candidate retirement proof table is introduced by the reviewed 20261129130000 migration; linked generated types intentionally expose Insert as never until the target migration is deployed.",
+    "attachment_object_retirements.owner_id": "Candidate retirement proof table is introduced by the reviewed 20261129130000 migration; linked generated types intentionally expose Insert as never until the target migration is deployed.",
+    "attachment_object_retirements.project_id": "Candidate retirement proof table is introduced by the reviewed 20261129130000 migration; linked generated types intentionally expose Insert as never until the target migration is deployed.",
+    "attachment_object_retirements.task_id": "Candidate retirement proof table is introduced by the reviewed 20261129130000 migration; linked generated types intentionally expose Insert as never until the target migration is deployed.",
+    "attachment_object_retirements.operation_id": "Candidate retirement proof table is introduced by the reviewed 20261129130000 migration; linked generated types intentionally expose Insert as never until the target migration is deployed.",
+    "attachment_object_retirements.reason": "Candidate retirement proof table is introduced by the reviewed 20261129130000 migration; linked generated types intentionally expose Insert as never until the target migration is deployed."
   },
   "migrationReplayRequiredInsertAheadOfFreshInit": {},
   "freshInitRequiredInsertAheadOfMigrationReplay": {},

@@ -21,4 +21,5 @@ export type ProjectConflictHandler = (
   ownerUserId?: string | null,
   taskIdsToDelete?: string[],
   taskDeleteBaseUpdatedAtMap?: ProjectPayload['taskDeleteBaseUpdatedAtMap'],
-) => void;
+  isCurrent?: () => boolean,
+) => Promise<boolean>;

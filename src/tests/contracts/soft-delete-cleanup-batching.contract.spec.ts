@@ -36,6 +36,35 @@ function expectTombstoneBeforeDelete(section: string, tombstoneTable: string, so
   expect(section).toContain('do update set');
 }
 
+function expectAttachmentAwareSoftDeleteCleanup(taskCleanup: string): void {
+  expect(taskCleanup).toContain("security definer set search_path = ''");
+  expect(taskCleanup).toContain('v_batch_size constant integer := 5000;');
+  expect(taskCleanup).toContain(
+    'from public.tasks as tasks join public.projects as projects on projects.id = tasks.project_id',
+  );
+  expect(taskCleanup).toContain(
+    "where tasks.deleted_at is not null and tasks.deleted_at < now() - interval '30 days' order by tasks.deleted_at asc, tasks.id asc limit v_batch_size for update of tasks skip locked",
+  );
+  expect(taskCleanup).toContain('public.attachment_object_paths(');
+  expect(taskCleanup).toContain('pg_advisory_xact_lock(');
+  expect(taskCleanup).toContain("'nanoflow:attachment:attachments:' || attachment_path");
+  expect(taskCleanup).toContain('set attachments = null');
+  expect(taskCleanup).toContain('insert into public.attachment_cleanup_jobs');
+  expect(taskCleanup).toContain('v_attachment_job_count := v_attachment_job_count + cardinality(attachment_paths)');
+  expectTombstoneBeforeDelete(taskCleanup, 'task_tombstones', 'tasks');
+  expectTombstoneBeforeDelete(taskCleanup, 'connection_tombstones', 'connections');
+  expect(taskCleanup.indexOf('set attachments = null')).toBeLessThan(
+    taskCleanup.indexOf('insert into public.attachment_cleanup_jobs'),
+  );
+  expect(taskCleanup.indexOf('insert into public.attachment_cleanup_jobs')).toBeLessThan(
+    taskCleanup.indexOf('insert into public.task_tombstones'),
+  );
+  expect(taskCleanup.indexOf('delete from public.connections')).toBeLessThan(
+    taskCleanup.indexOf('delete from public.tasks'),
+  );
+  expect(taskCleanup).toContain('bounded_retire_attachment_jobs_then_delete');
+}
+
 function expectBoundedSoftDeleteCleanup(sql: string): void {
   const normalized = normalize(sql);
   const taskCleanup = functionDefinition(
@@ -47,22 +76,26 @@ function expectBoundedSoftDeleteCleanup(sql: string): void {
     'create or replace function public.cleanup_old_deleted_connections()',
   );
 
-  expect(taskCleanup).toContain("security definer set search_path = ''");
-  expect(taskCleanup).toContain('v_batch_size constant integer := 5000;');
-  expect(taskCleanup).toContain(
-    "from public.tasks as tasks where tasks.deleted_at is not null and tasks.deleted_at < now() - interval '30 days' order by tasks.deleted_at asc, tasks.id asc limit v_batch_size for update of tasks skip locked",
-  );
-  expect(taskCleanup).toContain(
-    'select candidates.task_id, candidates.project_id, now(), null from expired_tasks as candidates',
-  );
-  expect(taskCleanup).toContain(
-    'join task_tombstone_rows as tombstones on tombstones.project_id = connections.project_id where connections.source_id = tombstones.task_id or connections.target_id = tombstones.task_id',
-  );
-  expectTombstoneBeforeDelete(taskCleanup, 'task_tombstones', 'tasks');
-  expectTombstoneBeforeDelete(taskCleanup, 'connection_tombstones', 'connections');
-  expect(taskCleanup.indexOf('delete from public.connections')).toBeLessThan(
-    taskCleanup.indexOf('delete from public.tasks'),
-  );
+  if (taskCleanup.includes('public.attachment_object_paths')) {
+    expectAttachmentAwareSoftDeleteCleanup(taskCleanup);
+  } else {
+    expect(taskCleanup).toContain("security definer set search_path = ''");
+    expect(taskCleanup).toContain('v_batch_size constant integer := 5000;');
+    expect(taskCleanup).toContain(
+      "from public.tasks as tasks where tasks.deleted_at is not null and tasks.deleted_at < now() - interval '30 days' order by tasks.deleted_at asc, tasks.id asc limit v_batch_size for update of tasks skip locked",
+    );
+    expect(taskCleanup).toContain(
+      'select candidates.task_id, candidates.project_id, now(), null from expired_tasks as candidates',
+    );
+    expect(taskCleanup).toContain(
+      'join task_tombstone_rows as tombstones on tombstones.project_id = connections.project_id where connections.source_id = tombstones.task_id or connections.target_id = tombstones.task_id',
+    );
+    expectTombstoneBeforeDelete(taskCleanup, 'task_tombstones', 'tasks');
+    expectTombstoneBeforeDelete(taskCleanup, 'connection_tombstones', 'connections');
+    expect(taskCleanup.indexOf('delete from public.connections')).toBeLessThan(
+      taskCleanup.indexOf('delete from public.tasks'),
+    );
+  }
 
   expect(connectionCleanup).toContain("security definer set search_path = ''");
   expect(connectionCleanup).toContain('v_batch_size constant integer := 5000;');

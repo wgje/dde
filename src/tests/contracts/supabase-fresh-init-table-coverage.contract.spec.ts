@@ -646,6 +646,27 @@ describe('Supabase fresh-init table coverage', () => {
     ]);
   });
 
+  it('requires partial FK indexes to cover every non-null reference', () => {
+    const source = `
+      CREATE TABLE public.parent_rows (id uuid PRIMARY KEY);
+      CREATE TABLE public.child_rows (
+        id uuid PRIMARY KEY,
+        active boolean NOT NULL DEFAULT true,
+        parent_id uuid REFERENCES public.parent_rows(id)
+      );
+    `;
+    const report = (predicate: string) => coverage.extractUnindexedPublicForeignKeys(
+      `${source} CREATE INDEX child_parent_idx ON public.child_rows (parent_id) ${predicate};`,
+    );
+
+    expect(report('WHERE active = true')).toEqual(['child_rows.parent_id']);
+    expect(report('WHERE parent_id IS NOT NULL AND active = true')).toEqual(['child_rows.parent_id']);
+    expect(report('WHERE parent_id IS NOT NULL OR active = true')).toEqual(['child_rows.parent_id']);
+    expect(report('WHERE parent_id IS NOT NULL AND parent_id IS NOT NULL')).toEqual(['child_rows.parent_id']);
+    expect(report('WHERE (parent_id IS NOT NULL)')).toEqual([]);
+    expect(report('')).toEqual([]);
+  });
+
   it('detects exact duplicate indexes without collapsing distinct predicates or sort keys', () => {
     expect(coverage.extractRedundantPublicIndexes).toBeTypeOf('function');
     if (!coverage.extractRedundantPublicIndexes) return;

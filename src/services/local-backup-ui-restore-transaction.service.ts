@@ -1,3 +1,6 @@
+import { decodeFocusConflictArchiveRecord } from './focus-conflict-archive.helpers';
+import { preflightFocusArchiveActionQueue } from './focus-conflict-archive-backup.helpers';
+import { filterArchivedFocusActions } from './focus-conflict-archive-queue.helpers';
 import { Injectable, inject } from '@angular/core';
 
 import type { BackupData } from '../../supabase/functions/_shared/backup-utils';
@@ -149,6 +152,11 @@ export async function prepareLocalBackupUiRestoreTransaction(
   input: PrepareLocalBackupUiRestoreTransactionInput,
   dependencies: LocalBackupUiRestoreTransactionDependencies,
 ): Promise<PreparedLocalBackupUiRestoreTransaction> {
+  input = { ...input, blackBoxBackup: structuredClone(input.blackBoxBackup),
+    restoredActionQueueItems: structuredClone([...input.restoredActionQueueItems]) };
+  const archives = await preflightFocusArchiveActionQueue(input.ownerUserId,
+    input.blackBoxBackup?.localState?.focusConflictArchives, input.restoredActionQueueItems);
+  input = { ...input, restoredActionQueueItems: filterArchivedFocusActions(input.restoredActionQueueItems, archives) };
   const touchedProjectIds = normalizeProjectIds(input.touchedProjectIds);
   const quiescence = await dependencies.prepareQuiescence(input.ownerUserId);
   let markerCreationAttempted = false;
@@ -228,6 +236,10 @@ export async function takeoverExpiredLocalBackupUiRestoreTransaction(
   quiescence: LocalBackupUiRestoreQuiescenceMarker,
   dependencies: TakeoverExpiredLocalBackupUiRestoreTransactionDependencies,
 ): Promise<PreparedLocalBackupUiRestoreTransaction> {
+  const deadLetters = marker.preImage.deadLetters;
+  const archives = deadLetters && typeof deadLetters === 'object' && !Array.isArray(deadLetters)
+    ? deadLetters['focusConflictArchives'] : undefined;
+  await decodeFocusConflictArchiveRecord(archives, marker.ownerUserId);
   const journal = dependencies.createJournal(marker.ownerUserId);
   const claimedMarker = await journal.claimExpired(marker);
   if (!claimedMarker || !await journal.verifyOwnership(claimedMarker)) {

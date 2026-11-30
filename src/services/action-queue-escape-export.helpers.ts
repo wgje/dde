@@ -1,3 +1,4 @@
+import type { FocusConflictArchiveRecord } from './focus-conflict-archive.helpers';
 import type { DeadLetterItem, QueuedAction } from './action-queue.types';
 
 export interface ActionQueueEscapeExportInput {
@@ -6,6 +7,9 @@ export interface ActionQueueEscapeExportInput {
   frozenState: boolean;
   freezeReason: string | null;
   exportedAt?: string;
+  ownerUserId?: string;
+  focusConflictArchives?: FocusConflictArchiveRecord | null;
+  focusConflictArchiveStatus?: 'captured' | 'unavailable' | 'not-captured';
 }
 
 export function buildActionQueueEscapeExportJson(input: ActionQueueEscapeExportInput): string {
@@ -15,6 +19,9 @@ export function buildActionQueueEscapeExportJson(input: ActionQueueEscapeExportI
     deadLetterQueue: input.deadLetterQueue,
     frozenState: input.frozenState,
     freezeReason: input.freezeReason,
+    ...(input.ownerUserId === undefined ? {} : { ownerUserId: input.ownerUserId }),
+    ...(input.focusConflictArchives === undefined ? {} : { focusConflictArchives: input.focusConflictArchives }),
+    focusConflictArchiveStatus: input.focusConflictArchiveStatus ?? 'not-captured',
     metadata: { version: 1, source: 'action-queue-escape' },
   }, null, 2);
 }

@@ -448,8 +448,32 @@ function validateAliasLedger(root, canonicalDir, aliasManifestPath, ledgerSnapsh
   if (!aliasManifest || aliasManifest.schemaVersion !== 2
     || aliasManifest.format !== 'MIGRATION_VERSION_ALIASES_V1'
     || aliasManifest.ledgerSnapshotPath !== DEFAULT_LEDGER_SNAPSHOT
-    || !Array.isArray(aliasManifest.aliases)) {
+    || !Array.isArray(aliasManifest.aliases)
+    || (aliasManifest.productionOnly !== undefined && !Array.isArray(aliasManifest.productionOnly))
+    || (aliasManifest.pendingLocalMigrations !== undefined && !Array.isArray(aliasManifest.pendingLocalMigrations))) {
     return { errors: errors.concat('migration-version-alias-manifest-schema-invalid'), bySource: new Map(), ledger };
+  }
+  const productionOnlyPairs = new Set();
+  for (const row of aliasManifest.productionOnly || []) {
+    const version = typeof row?.version === 'string' ? row.version : '';
+    const name = typeof row?.name === 'string' ? row.name : '';
+    const reason = typeof row?.reason === 'string' ? row.reason.trim() : '';
+    if (!/^[0-9]{14}$/.test(version) || !name || !reason) {
+      errors.push('migration-version-alias-production-only-invalid');
+      continue;
+    }
+    productionOnlyPairs.add(version + ':' + name);
+  }
+  const pendingLocalPairs = new Set();
+  for (const row of aliasManifest.pendingLocalMigrations || []) {
+    const version = typeof row?.version === 'string' ? row.version : '';
+    const name = typeof row?.name === 'string' ? row.name : '';
+    const reason = typeof row?.reason === 'string' ? row.reason.trim() : '';
+    if (!/^[0-9]{14}$/.test(version) || !name || !reason) {
+      errors.push('migration-version-alias-pending-local-invalid');
+      continue;
+    }
+    pendingLocalPairs.add(version + ':' + name);
   }
   const knownSourcePath = 'supabase/migrations/20261121060000_widget_focus_action_durable_receipt.sql';
   const knownMigrationPresent = migrationFiles.some(item => relativePath(root, item.filePath) === knownSourcePath);
@@ -470,6 +494,7 @@ function validateAliasLedger(root, canonicalDir, aliasManifestPath, ledgerSnapsh
   const globalAliasVersions = new Map();
   const globalAliasNames = new Map();
   const declaredPairs = new Map();
+  const declaredSourcePairs = new Set();
   const sourceVersions = [];
   for (const alias of aliasManifest.aliases) {
     const sourcePath = typeof alias?.sourcePath === 'string'
@@ -511,6 +536,7 @@ function validateAliasLedger(root, canonicalDir, aliasManifestPath, ledgerSnapsh
       errors.push(`${sourcePath}: migration-version-alias source SHA mismatch`);
     }
     const sourcePair = `${sourceVersion}:${sourceName}`;
+    declaredSourcePairs.add(sourcePair);
     if (sourceApplied) {
       if (!ledgerPairs.has(sourcePair)) errors.push(`${sourcePath}: ledger source row missing or name mismatch`);
       declaredPairs.set(sourcePair, 'source');
@@ -552,6 +578,27 @@ function validateAliasLedger(root, canonicalDir, aliasManifestPath, ledgerSnapsh
       if (!observedAliasPairs.has(pair)) {
         errors.push(`migration-ledger-snapshot-missing-alias-chain-row:${pair}`);
       }
+    }
+  }
+  const localPairs = new Map();
+  for (const item of migrationFiles) {
+    const basename = path.basename(item.filePath);
+    const match = basename.match(/^([0-9]{14})_(.+)\.sql$/i);
+    if (!match) {
+      errors.push(`migration-local-filename-invalid:${relativePath(root, item.filePath)}`);
+      continue;
+    }
+    localPairs.set(`${match[1]}:${match[2]}`, relativePath(root, item.filePath));
+  }
+  for (const row of ledger.rows) {
+    const pair = `${row.version}:${row.name}`;
+    if (!localPairs.has(pair) && !declaredPairs.has(pair) && !productionOnlyPairs.has(pair)) {
+      errors.push(`migration-ledger-unexplained-production-row:${pair}`);
+    }
+  }
+  for (const [pair, relative] of localPairs) {
+    if (!ledgerPairs.has(pair) && !declaredSourcePairs.has(pair) && !pendingLocalPairs.has(pair)) {
+      errors.push(`migration-ledger-unapplied-local-version:${pair}:${relative}`);
     }
   }
   return { errors, bySource, ledger };

@@ -319,10 +319,10 @@ export function registerSupabaseFreshInitRepositorySpecs(
   });
 
   it('keeps the static RPC denominator aligned with fresh-init and generated-type drift', () => {
-    expect(rpcReport.references).toHaveLength(37);
-    expect(rpcReport.rpcNames).toHaveLength(35);
+    expect(rpcReport.references).toHaveLength(38);
+    expect(rpcReport.rpcNames).toHaveLength(36);
     expect(rpcReport.unresolvedDynamicSites).toEqual([]);
-    expect(rpcReport.missingFromFreshInit).toEqual(['apply_widget_focus_action']);
+    expect(rpcReport.missingFromFreshInit).toEqual([]);
     expect(rpcReport.freshInitRpcDeclarations.indeterminate).toEqual([]);
     expect(rpcReport.missingFromGeneratedTypes).toEqual(
       sortedKeys(manifest.freshInitRpcFunctionsAheadOfGeneratedTypes),
@@ -373,6 +373,12 @@ export function registerSupabaseFreshInitRepositorySpecs(
   it('keeps required Insert contracts aligned or explicitly pending Preview type regeneration', () => {
     expect(repositoryReport.generatedTypeRequiredInsertAheadOfFreshInit).toEqual([]);
     expect(repositoryReport.freshInitRequiredInsertAheadOfGeneratedTypes).toEqual([
+      'attachment_object_retirements.object_path',
+      'attachment_object_retirements.operation_id',
+      'attachment_object_retirements.owner_id',
+      'attachment_object_retirements.project_id',
+      'attachment_object_retirements.reason',
+      'attachment_object_retirements.task_id',
       'black_box_entries.user_id',
       'transcription_usage.user_id',
     ]);
@@ -381,6 +387,12 @@ export function registerSupabaseFreshInitRepositorySpecs(
 
     expect(sortedKeys(manifest.generatedTypeRequiredInsertAheadOfFreshInit)).toEqual([]);
     expect(sortedKeys(manifest.freshInitRequiredInsertAheadOfGeneratedTypes)).toEqual([
+      'attachment_object_retirements.object_path',
+      'attachment_object_retirements.operation_id',
+      'attachment_object_retirements.owner_id',
+      'attachment_object_retirements.project_id',
+      'attachment_object_retirements.reason',
+      'attachment_object_retirements.task_id',
       'black_box_entries.user_id',
       'transcription_usage.user_id',
     ]);
@@ -466,9 +478,9 @@ export function registerSupabaseFreshInitRepositorySpecs(
     expect(result.stdout).toContain('- fresh-init unsafe view privilege states: 0');
     expect(result.stdout).toContain('- fresh-init redundant index groups: 0');
     expect(result.stdout).toContain('- migration replay redundant index groups: 0');
-    expect(result.stdout).toContain('- production RPC reference sites: 37');
-    expect(result.stdout).toContain('- production RPC function names: 35');
-    expect(result.stdout).toContain('- fresh-init RPC functions missing: 1');
+    expect(result.stdout).toContain('- production RPC reference sites: 38');
+    expect(result.stdout).toContain('- production RPC function names: 36');
+    expect(result.stdout).toContain('- fresh-init RPC functions missing: 0');
     expect(result.stdout).toContain('- generated RPC function types missing: 12');
 
     const packageJson = JSON.parse(readFileSync(path.join(projectRoot, 'package.json'), 'utf8')) as {

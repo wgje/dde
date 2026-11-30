@@ -1,3 +1,4 @@
+import { retireAttachmentObjectsBeforeDelete } from '../../../../../supabase/functions/_shared/attachment-object-retirement';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type {
   AttachmentCleanupOutboxService,
@@ -8,6 +9,7 @@ import type { CategoryLogger } from '../../../../services/logger.service';
 interface TombstoneRemoteCleanupOptions {
   client: SupabaseClient | null;
   paths: string[];
+  isCurrent?: () => boolean;
   attachmentCleanupOutbox: Pick<
     AttachmentCleanupOutboxService,
     'enqueuePaths' | 'removePendingCleanups'
@@ -18,6 +20,7 @@ interface TombstoneRemoteCleanupOptions {
 export async function deleteRemoteAttachmentFilesFromStorage({
   client,
   paths,
+  isCurrent = () => true,
   attachmentCleanupOutbox,
   logger,
 }: TombstoneRemoteCleanupOptions): Promise<void> {
@@ -35,7 +38,17 @@ export async function deleteRemoteAttachmentFilesFromStorage({
     const batchSize = 100;
     for (let i = 0; i < paths.length; i += batchSize) {
       const batch = paths.slice(i, i + batchSize);
+      const batchPaths = new Set(batch);
+      const retirement = await retireAttachmentObjectsBeforeDelete(
+        client, pendingRecords.filter(record => batchPaths.has(record.path)), 'task-purge-cleanup', isCurrent,
+      );
+      if (!retirement.ok) {
+        logger.warn('deleteAttachmentFilesFromStorage: retirement 未确认，保留清理队列', { error: retirement.error });
+        continue;
+      }
+      if (!isCurrent()) return;
       const { error } = await client.storage.from('attachments').remove(batch);
+      if (!isCurrent()) return;
 
       if (error) {
         logger.warn('deleteAttachmentFilesFromStorage: 批量删除失败', {

@@ -172,6 +172,134 @@ export function registerTaskSyncOperationsDeleteRpcDetailedSpecs(
     });
   });
 
+  it('softDeleteTasksBatch 在 applied + skipped_ids 时只结算未跳过项并持久化跳过的删除意图', async () => {
+    const {
+      service, createSyncRpcResult, mockSyncRpcClient, mockRetryQueue, mockTaskStore,
+      mockTombstoneService, mockTaskDeleteConflictCapture,
+    } = getContext();
+    const skippedTaskDeletes = vi.fn();
+    mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
+    mockTaskStore.getTask.mockImplementation((id: string) => ({
+      id, updatedAt: id === 'task-soft-skipped' ? '2026-11-01T00:00:00Z' : '2026-11-02T00:00:00Z',
+    }));
+    const rpcResult = createSyncRpcResult({
+      affectedCount: 1, attachmentPaths: [] as string[], skippedIds: ['task-soft-skipped'],
+    });
+    mockSyncRpcClient.deleteTasks.mockImplementationOnce(async () => rpcResult);
+
+    const result = await service.softDeleteTasksBatch('project-1', [
+      'task-soft-applied', 'task-soft-skipped',
+    ], undefined, {
+      'task-soft-applied': '2026-11-02T00:00:00Z',
+      'task-soft-skipped': '2026-10-31T00:00:00Z',
+    }, 'op-soft-delete-partial', skippedTaskDeletes);
+
+    expect(result).toBe(1);
+    expect(skippedTaskDeletes).toHaveBeenCalledWith(['task-soft-skipped']);
+    expect(mockTombstoneService.addLocalTombstones).toHaveBeenCalledTimes(1);
+    expect(mockTombstoneService.addLocalTombstones).toHaveBeenCalledWith(
+      'project-1', ['task-soft-applied'], undefined,
+    );
+    expect(mockRetryQueue.removeByEntities).toHaveBeenCalledWith('task', ['task-soft-applied']);
+    expect(mockRetryQueue.removeByEntities).not.toHaveBeenCalledWith('task', ['task-soft-skipped']);
+    expect(mockRetryQueue.removeConnectionsReferencingTasks).toHaveBeenCalledWith(
+      'project-1', ['task-soft-applied'],
+    );
+    expect(mockRetryQueue.removeConnectionsReferencingTasks).not.toHaveBeenCalledWith(
+      'project-1', ['task-soft-skipped'],
+    );
+    expect(mockTaskDeleteConflictCapture.capture).toHaveBeenCalledWith({
+      projectId: 'project-1', taskIds: ['task-soft-skipped'],
+      baseUpdatedAtMap: {
+        'task-soft-applied': '2026-11-02T00:00:00Z',
+        'task-soft-skipped': '2026-10-31T00:00:00Z',
+      }, remoteUpdatedAt: undefined,
+    });
+  });
+
+  it('softDeleteTasksBatch returns failure when skipped-delete intent cannot be persisted', async () => {
+    const { service, createSyncRpcResult, mockSyncRpcClient, mockTaskStore, mockTaskDeleteConflictCapture } = getContext();
+    mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
+    mockTaskStore.getTask.mockReturnValue({ id: 'task-soft-unpersisted', updatedAt: '2026-11-02T00:00:00Z' });
+    mockTaskDeleteConflictCapture.capture.mockResolvedValueOnce(false);
+    mockSyncRpcClient.deleteTasks.mockImplementationOnce(async () => createSyncRpcResult({
+      affectedCount: 0, attachmentPaths: [] as string[], skippedIds: ['task-soft-unpersisted'],
+    }));
+
+    const onSkippedTaskDeletes = vi.fn();
+    await expect(service.softDeleteTasksBatch('project-1', ['task-soft-unpersisted'], undefined, {
+      'task-soft-unpersisted': '2026-10-31T00:00:00Z',
+    }, 'op-soft-delete-unpersisted', onSkippedTaskDeletes)).resolves.toBe(0);
+    expect(onSkippedTaskDeletes).not.toHaveBeenCalled();
+    expect(mockTaskDeleteConflictCapture.capture).toHaveBeenCalledOnce();
+  });
+
+  it('softDeleteTasksBatch when every task is skipped does not settle tombstones or dependencies', async () => {
+    const {
+      service, createSyncRpcResult, mockSyncRpcClient, mockRetryQueue, mockTaskStore,
+      mockTombstoneService, mockTaskDeleteConflictCapture,
+    } = getContext();
+    const skippedTaskDeletes = vi.fn();
+    mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
+    mockTaskStore.getTask.mockReturnValue({ id: 'task-soft-all-skipped', updatedAt: '2026-11-02T00:00:00Z' });
+    mockSyncRpcClient.deleteTasks.mockImplementationOnce(async () => createSyncRpcResult({
+      affectedCount: 0, attachmentPaths: ['attachments/orphan.png'], skippedIds: ['task-soft-all-skipped'],
+    }));
+
+    const result = await service.softDeleteTasksBatch('project-1', ['task-soft-all-skipped'], undefined, {
+      'task-soft-all-skipped': '2026-10-31T00:00:00Z',
+    }, 'op-soft-delete-all-skipped', skippedTaskDeletes);
+
+    expect(result).toBe(0);
+    expect(skippedTaskDeletes).toHaveBeenCalledWith(['task-soft-all-skipped']);
+    expect(mockTombstoneService.addLocalTombstones).not.toHaveBeenCalled();
+    expect(mockTombstoneService.deleteAttachmentFilesFromStorage).not.toHaveBeenCalled();
+    expect(mockRetryQueue.removeByEntities).not.toHaveBeenCalled();
+    expect(mockRetryQueue.removeConnectionsReferencingTasks).not.toHaveBeenCalled();
+    expect(mockRetryQueue.addDurably).not.toHaveBeenCalled();
+    expect(mockTaskDeleteConflictCapture.capture).toHaveBeenCalledWith({
+      projectId: 'project-1', taskIds: ['task-soft-all-skipped'],
+      baseUpdatedAtMap: { 'task-soft-all-skipped': '2026-10-31T00:00:00Z' }, remoteUpdatedAt: undefined,
+    });
+  });
+
+  it('partial applied receipt filters attachment paths to deleted task scope', async () => {
+    const {
+      service,
+      createSyncRpcResult,
+      mockSyncRpcClient,
+      mockTombstoneService,
+    } = getContext();
+    mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
+    mockSyncRpcClient.deleteTasks.mockImplementationOnce(async () => createSyncRpcResult({
+      entityId: 'project-1',
+      affectedCount: 1,
+      attachmentPaths: [
+        'user-1/project-1/task-rpc-applied/att-applied.png',
+        'user-1/project-1/task-rpc-skipped/att-skipped.png',
+        'malformed-path',
+      ],
+      skippedIds: ['task-rpc-skipped'],
+    }));
+
+    const result = await service.purgeTasksFromCloudDetailed(
+      'project-1',
+      ['task-rpc-applied', 'task-rpc-skipped'],
+      'user-1',
+    );
+
+    expect(result.deletedTaskIds).toEqual(['task-rpc-applied']);
+    expect(result.skippedTaskIds).toEqual(['task-rpc-skipped']);
+    expect(mockTombstoneService.deleteAttachmentFilesFromStorage).toHaveBeenCalledWith(
+      expect.anything(),
+      ['user-1/project-1/task-rpc-applied/att-applied.png'],
+    );
+    expect(mockTombstoneService.deleteAttachmentFilesFromStorage).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.arrayContaining(['user-1/project-1/task-rpc-skipped/att-skipped.png', 'malformed-path']),
+    );
+  });
+
   it('purgeTasksFromCloud 在 sync RPC 返回 skipped_ids 时不应用同一旧基线重复入队', async () => {
     const {
       service,

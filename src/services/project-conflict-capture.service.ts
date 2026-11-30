@@ -22,6 +22,7 @@ export interface ActionQueueConflictCaptureInput {
   isCurrent: () => boolean;
   loadRemoteProject: () => Promise<Project | null>;
   remoteHandler: ProjectConflictHandler | null;
+  remoteProject?: Project;
 }
 
 export async function captureActionQueueConflict(
@@ -31,20 +32,22 @@ export async function captureActionQueueConflict(
     warn: (title: string, message: string) => void;
   },
 ): Promise<boolean> {
-  const remoteProject = await input.loadRemoteProject().catch(() => null);
-  if (!input.isCurrent()) return true;
+  if (!input.isCurrent()) return false;
+  const remoteProject = input.remoteProject ?? await input.loadRemoteProject().catch(() => null);
+  if (!input.isCurrent()) return false;
   if (remoteProject && input.remoteHandler) {
-    input.remoteHandler(
+    const saved = await input.remoteHandler(
       input.localProject,
       remoteProject,
       input.ownerUserId,
       input.pendingTaskDeleteIds,
       input.pendingTaskDeleteBaseUpdatedAtMap,
+      input.isCurrent,
     );
-    return true;
+    return saved === true && input.isCurrent();
   }
 
-  await deps.saveConflict({
+  const saved = await deps.saveConflict({
     projectId: input.localProject.id,
     localProject: input.localProject,
     remoteProject: remoteProject ?? undefined,
@@ -58,6 +61,7 @@ export async function captureActionQueueConflict(
     pendingTaskDeleteBaseUpdatedAtMap: input.pendingTaskDeleteBaseUpdatedAtMap,
     acknowledged: false,
   });
+  if (!saved || !input.isCurrent()) return false;
   deps.warn(
     '检测到数据冲突',
     remoteProject

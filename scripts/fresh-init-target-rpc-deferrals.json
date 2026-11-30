@@ -3,14 +3,6 @@
   "format": "FRESH_INIT_TARGET_RPC_DEFERRALS_V1",
   "targetOriginMain": "3db29530188c15afdb6913ddcd8799a74a32d644",
   "reviewedAtUtc": "2026-11-24T17:16:21Z",
-  "policy": "Only exact RPC/source-SHA pairs remain deferred. Offline command tables, probe, projection, and domain acknowledgement are represented in fresh-init with capabilities empty by default; widget receipt remains a coordinated fresh-init omission.",
-  "deferredRpcDeclarations": [
-    {
-      "rpcName": "apply_widget_focus_action",
-      "declarationSourcePath": "supabase/migrations/20261121060000_widget_focus_action_durable_receipt.sql",
-      "declarationSourceSha256": "515CD80C5C8B9B72E6D240BA2E27BA54DD24A98D3912EF1A61BE3740F9E3AB08",
-      "reason": "Target-only durable Widget Focus receipt RPC; functional dependency on widget_focus_action_receipts remains an explicit fresh-init omission.",
-      "requiresCoordinatedFreshInitUpdate": true
-    }
-  ]
+  "policy": "All currently exercised Widget and offline-command RPC declarations are present in fresh-init; deferredRpcDeclarations is empty. Future omissions require an exact RPC/source-SHA review.",
+  "deferredRpcDeclarations": []
 }

@@ -1,3 +1,5 @@
+import { decodeFocusConflictArchiveRecord } from './focus-conflict-archive.helpers';
+import { applyFocusConflictArchiveBackup, preflightFocusArchiveActionQueue } from './focus-conflict-archive-backup.helpers';
 import { Injectable, inject } from '@angular/core';
 
 import { SYNC_CONFIG } from '../config';
@@ -135,6 +137,7 @@ export class LocalBackupUiRestoreStageService {
   private readonly blackBoxRestore = inject(LocalBackupUiBlackBoxRestoreService);
 
   createOperations(input: LocalBackupUiRestoreStageInput): LocalBackupUiRestoreStageOperations {
+    input = { ...input, backup: structuredClone(input.backup) };
     preflightAttachmentUploadOutboxFromBackup(input.backup, input.ownerUserId);
     preflightLegacyRetryReviewFromBackup(input.backup, input.ownerUserId);
     decodeConflictsFromBackup(input.backup, input.ownerUserId);
@@ -203,8 +206,8 @@ export class LocalBackupUiRestoreStageService {
         (snapshot, context) => this.restoreRetryQueue(input.ownerUserId, snapshot, context),
       ),
       'dead-letters': createStageEffect<LocalBackupUiRestoreDeadLetterPreImage>(
-        context => this.applyDeadLetters(input, context),
-        context => this.readDeadLetters(input.ownerUserId, context),
+        (context, snapshots) => this.applyDeadLetters(input, context, snapshots.deadLetters),
+        (context, snapshots) => this.readDeadLetters(input.ownerUserId, context, snapshots.deadLetters.focusConflictArchives !== undefined),
         (snapshot, context) => this.restoreDeadLetters(input.ownerUserId, snapshot, context),
       ),
       conflicts: createStageEffect<LocalBackupUiRestoreStageSnapshots['conflicts']>(
@@ -593,9 +596,20 @@ export class LocalBackupUiRestoreStageService {
   private async applyDeadLetters(
     input: LocalBackupUiRestoreStageInput,
     context: LocalBackupUiRestoreStageOperationContext,
+    preImage: LocalBackupUiRestoreDeadLetterPreImage,
   ): Promise<number> {
     return context.runWriterMutation('action-queue', async () => {
       await context.checkpoint();
+      if (preImage.focusConflictArchives !== undefined) {
+        const deadLetters = input.backup.localState?.deadLetters;
+        if (deadLetters !== undefined && !Array.isArray(deadLetters)) throw new Error('Invalid backup dead letters');
+        return await this.actionQueueStorage.runDeadLetterRestoreForOwner(input.ownerUserId,
+          checkpoint => applyFocusConflictArchiveBackup(input.ownerUserId, input.backup.localState?.focusConflictArchives,
+            deadLetters ?? [], checkpoint), context.checkpoint);
+      }
+      if (input.backup.localState?.focusConflictArchives != null) {
+        throw new Error('Focus archive restore requires a captured archive preimage');
+      }
       const count = restoreDeadLettersFromBackup(
         input.backup,
         input.ownerUserId,
@@ -609,12 +623,14 @@ export class LocalBackupUiRestoreStageService {
   private async readDeadLetters(
     ownerUserId: string,
     context: LocalBackupUiRestoreStageOperationContext,
+    includeArchives = false,
   ): Promise<LocalBackupUiRestoreDeadLetterPreImage> {
     const snapshot = await readLocalStateRestoreSnapshot(ownerUserId);
     await context.checkpoint();
     return {
       indexedDb: snapshot.deadLetterBackupRecord,
       localStorage: snapshot.deadLetterLocalStorageValue,
+      ...(includeArchives ? { focusConflictArchives: snapshot.focusConflictArchiveRecord ?? null } : {}),
     };
   }
 
@@ -623,15 +639,23 @@ export class LocalBackupUiRestoreStageService {
     snapshot: LocalBackupUiRestoreDeadLetterPreImage,
     context: LocalBackupUiRestoreStageOperationContext,
   ): Promise<void> {
-    return context.runWriterMutation('action-queue', () => restoreDeadLetterRestoreSnapshot(
-      ownerUserId,
-      {
-        deadLetterBackupRecord: snapshot.indexedDb,
-        deadLetterLocalStorageValue: snapshot.localStorage,
-      },
-      () => true,
-      context.checkpoint,
-    ));
+    return context.runWriterMutation('action-queue', async () => {
+      const restore = (checkpoint: () => Promise<void>) => restoreDeadLetterRestoreSnapshot(
+        ownerUserId,
+        {
+          deadLetterBackupRecord: snapshot.indexedDb,
+          deadLetterLocalStorageValue: snapshot.localStorage,
+          ...(snapshot.focusConflictArchives === undefined ? {} : { focusConflictArchiveRecord: snapshot.focusConflictArchives }),
+        },
+        () => true,
+        checkpoint,
+      );
+      if (snapshot.focusConflictArchives !== undefined) {
+        await this.actionQueueStorage.runDeadLetterRestoreForOwner(ownerUserId, restore, context.checkpoint);
+      } else {
+        await restore(context.checkpoint);
+      }
+    });
   }
 
   private applyConflicts(
@@ -743,6 +767,13 @@ export function createLocalBackupUiRestoreStageOperations(
 ): LocalBackupUiRestoreStageOperations {
   let snapshots: LocalBackupUiRestoreStageSnapshots | null = null;
   const appliedReadBack = new Map<LocalBackupUiRestoreStage, string>();
+  let archivePreflight: Promise<void> | undefined;
+  const validateBeforeWrite = (): Promise<void> => archivePreflight ??= (async () => {
+    if (!input.ownerUserId) return;
+    await preflightFocusArchiveActionQueue(input.ownerUserId,
+      input.backup?.localState?.focusConflictArchives, input.backup?.localState?.actionQueue);
+    await decodeFocusConflictArchiveRecord(snapshots?.deadLetters?.focusConflictArchives, input.ownerUserId);
+  })();
   const requireSnapshots = (): LocalBackupUiRestoreStageSnapshots => {
     if (!snapshots) throw new Error('local backup UI restore pre-image was not decoded');
     return snapshots;
@@ -752,15 +783,17 @@ export function createLocalBackupUiRestoreStageOperations(
       if (input.ownerUserId && marker.ownerUserId !== input.ownerUserId) throw new Error('local backup UI restore stage owner mismatch');
       snapshots = dependencies.decodePreImage(marker);
     },
-    apply: (stage, context) => applyLocalBackupUiRestoreStage(
-      input, dependencies, requireSnapshots, appliedReadBack, stage, context,
-    ),
+    apply: async (stage, context) => {
+      await validateBeforeWrite();
+      return applyLocalBackupUiRestoreStage(input, dependencies, requireSnapshots, appliedReadBack, stage, context);
+    },
     verifyApplied: (stage, context) => verifyAppliedLocalBackupUiRestoreStage(
       input, dependencies, requireSnapshots, appliedReadBack, stage, context,
     ),
-    rollback: (stage, context) => rollbackLocalBackupUiRestoreStage(
-      input, dependencies, requireSnapshots, stage, context,
-    ),
+    rollback: async (stage, context) => {
+      if (input.ownerUserId) await decodeFocusConflictArchiveRecord(requireSnapshots().deadLetters?.focusConflictArchives, input.ownerUserId);
+      return rollbackLocalBackupUiRestoreStage(input, dependencies, requireSnapshots, stage, context);
+    },
     verifyRolledBack: (stage, context) => verifyRolledBackLocalBackupUiRestoreStage(
       input, dependencies, requireSnapshots, stage, context,
     ),

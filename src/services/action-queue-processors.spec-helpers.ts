@@ -248,7 +248,7 @@ export function setupActionQueueProcessorsHarness(): {
 
   const injector = createActionQueueProcessorsInjector();
   const service = runInInjectionContext(injector, () => injector.get(ActionQueueProcessorsService));
-  service.setProjectConflictHandler(vi.fn());
+  service.setProjectConflictHandler(vi.fn().mockResolvedValue(true));
   service.setupProcessors();
 
   return { service, injector };

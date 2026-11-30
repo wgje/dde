@@ -1,3 +1,4 @@
+import { openIndexedDBAdaptive } from '../utils/indexeddb-open';
 import { TestBed } from '@angular/core/testing';
 import { del as deleteKeyvalValue, set as setKeyvalValue } from 'idb-keyval';
 import { expect, it, vi } from 'vitest';
@@ -350,19 +351,14 @@ function waitForTransaction(tx: IDBTransaction): Promise<void> {
 }
 
 function openProjectsStageFocusModeDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const request = indexedDB.open(FOCUS_CONFIG.SYNC.IDB_NAME, FOCUS_CONFIG.SYNC.IDB_VERSION);
-    request.onerror = () => reject(request.error);
-    request.onupgradeneeded = () => {
-      const db = request.result;
-      if (!db.objectStoreNames.contains(FOCUS_CONFIG.IDB_STORES.PARKED_TASKS)) {
-        db.createObjectStore(FOCUS_CONFIG.IDB_STORES.PARKED_TASKS, { keyPath: 'taskId' });
-      }
-      if (!db.objectStoreNames.contains(FOCUS_CONFIG.IDB_STORES.SYNC_METADATA)) {
-        db.createObjectStore(FOCUS_CONFIG.IDB_STORES.SYNC_METADATA, { keyPath: 'key' });
-      }
-    };
-    request.onsuccess = () => resolve(request.result);
+  const stores = FOCUS_CONFIG.IDB_STORES;
+  return openIndexedDBAdaptive({
+    dbName: FOCUS_CONFIG.SYNC.IDB_NAME, targetVersion: FOCUS_CONFIG.SYNC.IDB_VERSION,
+    requiredStores: [stores.PARKED_TASKS, stores.SYNC_METADATA],
+    ensureStores: db => {
+      if (!db.objectStoreNames.contains(stores.PARKED_TASKS)) db.createObjectStore(stores.PARKED_TASKS, { keyPath: 'taskId' });
+      if (!db.objectStoreNames.contains(stores.SYNC_METADATA)) db.createObjectStore(stores.SYNC_METADATA, { keyPath: 'key' });
+    },
   });
 }
 
