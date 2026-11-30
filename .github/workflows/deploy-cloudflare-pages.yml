@@ -260,7 +260,7 @@ jobs:
 
       - name: Deploy to Cloudflare Pages
         id: deploy
-        if: env.SHOULD_DEPLOY == 'true'
+        if: success() && env.SHOULD_DEPLOY == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
