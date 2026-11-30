@@ -509,6 +509,7 @@ Deno.serve(async (req: Request) => {
       attachmentsToDelete.length === 0
       && outboxResult.claimedCount === 0
       && storageErrors.length === 0
+      && dbErrors.length === 0
     ) {
       return new Response(
         JSON.stringify({
@@ -546,7 +547,7 @@ Deno.serve(async (req: Request) => {
     };
 
     return new Response(JSON.stringify(result), {
-      status: 200,
+      status: result.success ? 200 : 500,
       headers: { "Content-Type": "application/json" },
     });
   } catch (error) {

@@ -327,75 +327,41 @@ export function registerSupabaseFreshInitRepositorySpecs(
     expect(rpcReport.missingFromGeneratedTypes).toEqual(
       sortedKeys(manifest.freshInitRpcFunctionsAheadOfGeneratedTypes),
     );
-    expect(rpcReport.missingFromGeneratedTypes).toHaveLength(12);
+    expect(rpcReport.missingFromGeneratedTypes).toHaveLength(0);
   });
 
   it('keeps shared table columns aligned after replay convergence', () => {
     expect(repositoryReport.generatedColumnsMissingFromFreshInit).toEqual([]);
-    expect(repositoryReport.freshInitColumnsMissingFromGeneratedTypes).toEqual([
-      'external_source_links.operation_id',
-      'sync_protocol_state.capabilities',
-      'tasks.attention_meta',
-    ]);
+    expect(repositoryReport.freshInitColumnsMissingFromGeneratedTypes).toEqual([]);
     expect(repositoryReport.migrationReplayColumnsMissingFromFreshInit).toEqual([]);
     expect(repositoryReport.freshInitColumnsMissingFromMigrationReplay).toEqual([]);
 
     expect(sortedKeys(manifest.generatedTypeColumnsAheadOfFreshInit)).toEqual([]);
-    expect(sortedKeys(manifest.freshInitColumnsAheadOfGeneratedTypes)).toEqual([
-      'external_source_links.operation_id',
-      'sync_protocol_state.capabilities',
-      'tasks.attention_meta',
-    ]);
+    expect(sortedKeys(manifest.freshInitColumnsAheadOfGeneratedTypes)).toEqual([]);
     expect(sortedKeys(manifest.migrationReplayColumnsAheadOfFreshInit)).toEqual([]);
     expect(sortedKeys(manifest.freshInitColumnsAheadOfMigrationReplay)).toEqual([]);
   });
 
   it('keeps shared-column NOT NULL contracts aligned or explicitly pending Preview replay', () => {
     expect(repositoryReport.generatedNotNullMissingFromFreshInit).toEqual([]);
-    expect(repositoryReport.freshInitNotNullMissingFromGeneratedTypes).toEqual([
-      'black_box_entries.user_id',
-      'tasks.created_at',
-      'transcription_usage.user_id',
-    ]);
+    expect(repositoryReport.freshInitNotNullMissingFromGeneratedTypes).toEqual([]);
     expect(repositoryReport.migrationReplayNotNullMissingFromFreshInit).toEqual([]);
     expect(repositoryReport.freshInitNotNullMissingFromMigrationReplay).toEqual([]);
 
     expect(sortedKeys(manifest.generatedTypeNotNullAheadOfFreshInit)).toEqual([]);
-    expect(sortedKeys(manifest.freshInitNotNullAheadOfGeneratedTypes)).toEqual([
-      'black_box_entries.user_id',
-      'tasks.created_at',
-      'transcription_usage.user_id',
-    ]);
+    expect(sortedKeys(manifest.freshInitNotNullAheadOfGeneratedTypes)).toEqual([]);
     expect(sortedKeys(manifest.migrationReplayNotNullAheadOfFreshInit)).toEqual([]);
     expect(sortedKeys(manifest.freshInitNotNullAheadOfMigrationReplay)).toEqual([]);
   });
 
   it('keeps required Insert contracts aligned or explicitly pending Preview type regeneration', () => {
     expect(repositoryReport.generatedTypeRequiredInsertAheadOfFreshInit).toEqual([]);
-    expect(repositoryReport.freshInitRequiredInsertAheadOfGeneratedTypes).toEqual([
-      'attachment_object_retirements.object_path',
-      'attachment_object_retirements.operation_id',
-      'attachment_object_retirements.owner_id',
-      'attachment_object_retirements.project_id',
-      'attachment_object_retirements.reason',
-      'attachment_object_retirements.task_id',
-      'black_box_entries.user_id',
-      'transcription_usage.user_id',
-    ]);
+    expect(repositoryReport.freshInitRequiredInsertAheadOfGeneratedTypes).toEqual([]);
     expect(repositoryReport.migrationReplayRequiredInsertAheadOfFreshInit).toEqual([]);
     expect(repositoryReport.freshInitRequiredInsertAheadOfMigrationReplay).toEqual([]);
 
     expect(sortedKeys(manifest.generatedTypeRequiredInsertAheadOfFreshInit)).toEqual([]);
-    expect(sortedKeys(manifest.freshInitRequiredInsertAheadOfGeneratedTypes)).toEqual([
-      'attachment_object_retirements.object_path',
-      'attachment_object_retirements.operation_id',
-      'attachment_object_retirements.owner_id',
-      'attachment_object_retirements.project_id',
-      'attachment_object_retirements.reason',
-      'attachment_object_retirements.task_id',
-      'black_box_entries.user_id',
-      'transcription_usage.user_id',
-    ]);
+    expect(sortedKeys(manifest.freshInitRequiredInsertAheadOfGeneratedTypes)).toEqual([]);
     expect(sortedKeys(manifest.migrationReplayRequiredInsertAheadOfFreshInit)).toEqual([]);
     expect(sortedKeys(manifest.freshInitRequiredInsertAheadOfMigrationReplay)).toEqual([]);
   });
@@ -465,11 +431,11 @@ export function registerSupabaseFreshInitRepositorySpecs(
     expect(result.stdout).toContain('- migration replay views: 4');
     expect(result.stdout).toContain('- fresh-init views: 4');
     expect(result.stdout).toContain('- generated columns missing from fresh-init: 0');
-    expect(result.stdout).toContain('- fresh-init columns missing from generated types: 3');
+    expect(result.stdout).toContain('- fresh-init columns missing from generated types: 0');
     expect(result.stdout).toContain('- migration replay columns missing from fresh-init: 0');
     expect(result.stdout).toContain('- fresh-init columns missing from migration replay: 0');
     expect(result.stdout).toContain('- generated NOT NULL columns missing from fresh-init: 0');
-    expect(result.stdout).toContain('- fresh-init NOT NULL columns missing from generated types: 3');
+    expect(result.stdout).toContain('- fresh-init NOT NULL columns missing from generated types: 0');
     expect(result.stdout).toContain('- migration replay NOT NULL columns missing from fresh-init: 0');
     expect(result.stdout).toContain('- fresh-init NOT NULL columns missing from migration replay: 0');
     expect(result.stdout).toContain('- migration replay non-security-invoker views: 0');
@@ -481,7 +447,7 @@ export function registerSupabaseFreshInitRepositorySpecs(
     expect(result.stdout).toContain('- production RPC reference sites: 38');
     expect(result.stdout).toContain('- production RPC function names: 36');
     expect(result.stdout).toContain('- fresh-init RPC functions missing: 0');
-    expect(result.stdout).toContain('- generated RPC function types missing: 12');
+    expect(result.stdout).toContain('- generated RPC function types missing: 0');
 
     const packageJson = JSON.parse(readFileSync(path.join(projectRoot, 'package.json'), 'utf8')) as {
       scripts?: Record<string, string>;

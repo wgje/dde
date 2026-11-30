@@ -327,3 +327,56 @@ describe('sync RPC payload digest replay guard contract', () => {
     }
   });
 });
+
+describe('sync RPC replay digest production convergence', () => {
+  const convergencePath = 'supabase/migrations/20261130160000_sync_rpc_replay_digest_convergence.sql';
+  const convergedFunctions = [
+    'sync_upsert_project',
+    'sync_upsert_connection',
+    'sync_upsert_blackbox_entry',
+    'sync_delete_tasks',
+    'sync_delete_project',
+  ] as const;
+
+  it('preserves current bodies behind replay-digest wrappers without touching task/focus/routine helpers', () => {
+    const sql = readSql(convergencePath);
+
+    for (const functionName of convergedFunctions) {
+      const section = normalize(getLastFunctionSection(sql, functionName));
+      expect(section).toContain(
+        'public.sync_resolve_operation_replay(v_op_id, v_user, payload)',
+      );
+      expect(section).toContain(`public.${functionName}__unguarded_20260628(payload)`);
+      expect(sql).toContain(
+        `REVOKE ALL ON FUNCTION public.${functionName}__unguarded_20260628(JSONB)`,
+      );
+    }
+
+    for (const untouched of [
+      'sync_upsert_task',
+      'sync_upsert_user_preferences',
+      'sync_upsert_focus_session',
+      'sync_upsert_routine_task',
+      'sync_increment_routine_completion',
+    ]) {
+      expect(sql).not.toContain(`ALTER FUNCTION public.${untouched}(JSONB) RENAME TO`);
+    }
+  });
+
+  it('resolves historical task-delete replays before enforcing the current batch bound', () => {
+    const section = normalize(
+      getLastFunctionSection(readSql(convergencePath), 'sync_delete_tasks'),
+    );
+    const replayIndex = section.indexOf(
+      'v_replay_result := public.sync_resolve_operation_replay(v_op_id, v_user, payload)',
+    );
+    const shapeValidationIndex = section.indexOf("IF payload ? 'task_ids'");
+    const batchValidationIndex = section.indexOf(
+      "IF jsonb_array_length(COALESCE(payload->'task_ids', '[]'::JSONB)) > v_max_task_ids",
+    );
+
+    expect(replayIndex).toBeGreaterThanOrEqual(0);
+    expect(shapeValidationIndex).toBeGreaterThan(replayIndex);
+    expect(batchValidationIndex).toBeGreaterThan(replayIndex);
+  });
+});

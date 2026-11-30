@@ -459,6 +459,15 @@ source_paths:
 - Function logs 里持续出现 `[WidgetTelemetry]` 错误事件或 token / binding 类错误；
 - 需要动 FCM、构建配置、ADB 强制刷新或批量吊销绑定。
 
+## 迁移历史对不上时的 fail-closed 处理
+
+如果远端 `db push` 在 CLI 启动前报告 source migration 未登记、ledger/alias 覆盖不可验证，或远端 `migration repair` 被要求先证明数据库后置条件，这表示工具有意阻止了不确定的历史跳过；不能把它视作普通网络错误。
+
+- 不直接运行裸 `supabase migration repair`，不加 `--include-all`，不伪造 ledger，也不改写已应用迁移来消除提示。
+- 逐版本核对目标项目 ledger、SQL 源哈希与实际数据库后置条件：对象定义、函数体/owner/search_path/ACL、RLS/policy、trigger、cron，以及需要的数据回填不变量。
+- alias 版本名匹配只证明迁移历史身份，不证明原始 SQL 效果完整存在；缺少任一后置条件证据就保持 no-spawn/NO_RELEASE。
+- `db push --dry-run` 是只读检查，不是发布许可；记录目标项目、目标提交、快照时间、拒绝原因及 CLI 未启动证据。
+
 ## 回滚恢复与保护边界
 
 排障时最容易混用的几种“备份 / 导出 / 恢复”边界如下：

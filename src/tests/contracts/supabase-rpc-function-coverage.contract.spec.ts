@@ -66,14 +66,7 @@ const freshInitDeferralManifest = JSON.parse(readFileSync(path.join(projectRoot,
   targetOriginMain: string;
   deferredRpcDeclarations: Array<{ rpcName: string; declarationSourcePath: string; declarationSourceSha256: string }>;
 };
-const generatedTypeGaps = [
-  'claim_attachment_cleanup_jobs', 'claim_attachment_scan_rescan',
-  'claim_due_attachment_scan_rescans', 'claim_task_attachment_cleanup',
-  'complete_attachment_cleanup_job', 'consume_transcription_quota',
-  'fail_attachment_cleanup_job', 'list_project_heads_page',
-  'list_widget_notify_devices', 'release_transcription_quota',
-  'sync_apply_offline_command', 'sync_get_offline_command_status',
-];
+const generatedTypeGaps: string[] = [];
 const intentionallyDeferredFreshInitRpcNames = freshInitDeferralManifest.deferredRpcDeclarations.map(entry => entry.rpcName);
 const syncTransportNames = [
   'sync_apply_offline_command', 'sync_delete_project', 'sync_delete_tasks',
@@ -769,7 +762,7 @@ class ProjectDataService {
     expect(report.missing).toEqual(['alpha']);
   });
 
-  it('binds the current repository to the exact 38-site identity matrix and twelve generated-type gaps', () => {
+  it('binds the current repository to the exact 38-site identity matrix with no generated-type gaps', () => {
     const report = coverage.analyzeRepositoryRpcFunctionCoverage(projectRoot);
 
     expect(report.references.map(reference =>

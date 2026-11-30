@@ -1,9 +1,3 @@
-// Schema note (2026-11-28): linked production types are intentionally retained until the
-// target-bound receipt-identity migration is deployed; the forward migration adds
-// nullable public.sync_command_log.command_digest without changing current client rows.
-// Candidate schema supplement (2026-11-29): attachment_object_retirements and its
-// owner-scoped retirement RPC are derived from the reviewed forward migration, not
-// a claim that the linked production schema has already applied that migration.
 export type Json =
   | string
   | number
@@ -69,20 +63,142 @@ export type Database = {
         }
         Relationships: []
       }
-      attachment_object_retirements: {
+      attachment_cleanup_jobs: {
         Row: {
+          attempt_count: number
           bucket: string
+          claim_token: string | null
+          created_at: string
+          last_error: string | null
+          locked_until: string | null
+          next_attempt_at: string
           object_path: string
           owner_id: string
           project_id: string
           task_id: string
+          updated_at: string
+        }
+        Insert: {
+          attempt_count?: number
+          bucket?: string
+          claim_token?: string | null
+          created_at?: string
+          last_error?: string | null
+          locked_until?: string | null
+          next_attempt_at?: string
+          object_path: string
+          owner_id: string
+          project_id: string
+          task_id: string
+          updated_at?: string
+        }
+        Update: {
+          attempt_count?: number
+          bucket?: string
+          claim_token?: string | null
+          created_at?: string
+          last_error?: string | null
+          locked_until?: string | null
+          next_attempt_at?: string
+          object_path?: string
+          owner_id?: string
+          project_id?: string
+          task_id?: string
+          updated_at?: string
+        }
+        Relationships: []
+      }
+      attachment_object_retirements: {
+        Row: {
+          bucket: string
+          object_path: string
           operation_id: string
+          owner_id: string
+          project_id: string
           reason: string
           retired_at: string
+          task_id: string
         }
-        // Clients cannot mutate the proof table directly; use the checked RPC.
-        Insert: never
-        Update: never
+        Insert: {
+          bucket?: string
+          object_path: string
+          operation_id: string
+          owner_id: string
+          project_id: string
+          reason: string
+          retired_at?: string
+          task_id: string
+        }
+        Update: {
+          bucket?: string
+          object_path?: string
+          operation_id?: string
+          owner_id?: string
+          project_id?: string
+          reason?: string
+          retired_at?: string
+          task_id?: string
+        }
+        Relationships: []
+      }
+      attachment_scans: {
+        Row: {
+          created_at: string | null
+          engine_version: string | null
+          error_message: string | null
+          file_hash: string | null
+          file_id: string
+          id: string
+          next_rescan_at: string | null
+          rescan_started_at: string | null
+          rescan_token: string | null
+          scanned_at: string | null
+          scanner: string
+          signature_version: string | null
+          status: string
+          threat_description: string | null
+          threat_name: string | null
+          updated_at: string | null
+          user_id: string
+        }
+        Insert: {
+          created_at?: string | null
+          engine_version?: string | null
+          error_message?: string | null
+          file_hash?: string | null
+          file_id: string
+          id?: string
+          next_rescan_at?: string | null
+          rescan_started_at?: string | null
+          rescan_token?: string | null
+          scanned_at?: string | null
+          scanner?: string
+          signature_version?: string | null
+          status?: string
+          threat_description?: string | null
+          threat_name?: string | null
+          updated_at?: string | null
+          user_id: string
+        }
+        Update: {
+          created_at?: string | null
+          engine_version?: string | null
+          error_message?: string | null
+          file_hash?: string | null
+          file_id?: string
+          id?: string
+          next_rescan_at?: string | null
+          rescan_started_at?: string | null
+          rescan_token?: string | null
+          scanned_at?: string | null
+          scanner?: string
+          signature_version?: string | null
+          status?: string
+          threat_description?: string | null
+          threat_name?: string | null
+          updated_at?: string | null
+          user_id?: string
+        }
         Relationships: []
       }
       black_box_entries: {
@@ -101,7 +217,7 @@ export type Database = {
           snooze_count: number
           snooze_until: string | null
           updated_at: string | null
-          user_id: string | null
+          user_id: string
         }
         Insert: {
           completed_at?: string | null
@@ -118,7 +234,7 @@ export type Database = {
           snooze_count?: number
           snooze_until?: string | null
           updated_at?: string | null
-          user_id?: string | null
+          user_id: string
         }
         Update: {
           completed_at?: string | null
@@ -135,7 +251,7 @@ export type Database = {
           snooze_count?: number
           snooze_until?: string | null
           updated_at?: string | null
-          user_id?: string | null
+          user_id?: string
         }
         Relationships: [
           {
@@ -297,46 +413,46 @@ export type Database = {
             referencedColumns: ["id"]
           },
           {
-            foreignKeyName: "connections_source_id_fkey"
-            columns: ["source_id"]
+            foreignKeyName: "connections_source_project_fkey"
+            columns: ["source_id", "project_id"]
             isOneToOne: false
             referencedRelation: "active_tasks"
-            referencedColumns: ["id"]
+            referencedColumns: ["id", "project_id"]
           },
           {
-            foreignKeyName: "connections_source_id_fkey"
-            columns: ["source_id"]
+            foreignKeyName: "connections_source_project_fkey"
+            columns: ["source_id", "project_id"]
             isOneToOne: false
             referencedRelation: "stage_null_recovery_diagnostics"
-            referencedColumns: ["task_id"]
+            referencedColumns: ["task_id", "project_id"]
           },
           {
-            foreignKeyName: "connections_source_id_fkey"
-            columns: ["source_id"]
+            foreignKeyName: "connections_source_project_fkey"
+            columns: ["source_id", "project_id"]
             isOneToOne: false
             referencedRelation: "tasks"
-            referencedColumns: ["id"]
+            referencedColumns: ["id", "project_id"]
           },
           {
-            foreignKeyName: "connections_target_id_fkey"
-            columns: ["target_id"]
+            foreignKeyName: "connections_target_project_fkey"
+            columns: ["target_id", "project_id"]
             isOneToOne: false
             referencedRelation: "active_tasks"
-            referencedColumns: ["id"]
+            referencedColumns: ["id", "project_id"]
           },
           {
-            foreignKeyName: "connections_target_id_fkey"
-            columns: ["target_id"]
+            foreignKeyName: "connections_target_project_fkey"
+            columns: ["target_id", "project_id"]
             isOneToOne: false
             referencedRelation: "stage_null_recovery_diagnostics"
-            referencedColumns: ["task_id"]
+            referencedColumns: ["task_id", "project_id"]
           },
           {
-            foreignKeyName: "connections_target_id_fkey"
-            columns: ["target_id"]
+            foreignKeyName: "connections_target_project_fkey"
+            columns: ["target_id", "project_id"]
             isOneToOne: false
             referencedRelation: "tasks"
-            referencedColumns: ["id"]
+            referencedColumns: ["id", "project_id"]
           },
         ]
       }
@@ -395,6 +511,7 @@ export type Database = {
           hpath: string | null
           id: string
           label: string | null
+          operation_id: string | null
           role: string | null
           sort_order: number
           source_type: string
@@ -410,6 +527,7 @@ export type Database = {
           hpath?: string | null
           id: string
           label?: string | null
+          operation_id?: string | null
           role?: string | null
           sort_order?: number
           source_type?: string
@@ -425,6 +543,7 @@ export type Database = {
           hpath?: string | null
           id?: string
           label?: string | null
+          operation_id?: string | null
           role?: string | null
           sort_order?: number
           source_type?: string
@@ -542,6 +661,48 @@ export type Database = {
         }
         Relationships: []
       }
+      quarantined_files: {
+        Row: {
+          expires_at: string | null
+          id: string
+          notes: string | null
+          original_file_id: string
+          quarantined_at: string | null
+          quarantined_by: string | null
+          restored: boolean | null
+          restored_at: string | null
+          storage_path: string
+          threat_description: string | null
+          threat_name: string
+        }
+        Insert: {
+          expires_at?: string | null
+          id?: string
+          notes?: string | null
+          original_file_id: string
+          quarantined_at?: string | null
+          quarantined_by?: string | null
+          restored?: boolean | null
+          restored_at?: string | null
+          storage_path: string
+          threat_description?: string | null
+          threat_name: string
+        }
+        Update: {
+          expires_at?: string | null
+          id?: string
+          notes?: string | null
+          original_file_id?: string
+          quarantined_at?: string | null
+          quarantined_by?: string | null
+          restored?: boolean | null
+          restored_at?: string | null
+          storage_path?: string
+          threat_description?: string | null
+          threat_name?: string
+        }
+        Relationships: []
+      }
       routine_completion_events: {
         Row: {
           created_at: string
@@ -639,6 +800,36 @@ export type Database = {
         }
         Relationships: []
       }
+      sync_command_domain_apply_log: {
+        Row: {
+          created_at: string
+          entity_id: string
+          entity_type: string
+          operation_id: string
+          result: Json | null
+          status: string
+          user_id: string
+        }
+        Insert: {
+          created_at?: string
+          entity_id: string
+          entity_type: string
+          operation_id: string
+          result?: Json | null
+          status: string
+          user_id: string
+        }
+        Update: {
+          created_at?: string
+          entity_id?: string
+          entity_type?: string
+          operation_id?: string
+          result?: Json | null
+          status?: string
+          user_id?: string
+        }
+        Relationships: []
+      }
       sync_command_log: {
         Row: {
           base_updated_at: string | null
@@ -705,6 +896,36 @@ export type Database = {
         }
         Relationships: []
       }
+      sync_command_projection: {
+        Row: {
+          entity_id: string
+          entity_type: string
+          field_versions: Json
+          fields: Json
+          tombstone: Json | null
+          updated_at: string
+          user_id: string
+        }
+        Insert: {
+          entity_id: string
+          entity_type: string
+          field_versions?: Json
+          fields?: Json
+          tombstone?: Json | null
+          updated_at?: string
+          user_id: string
+        }
+        Update: {
+          entity_id?: string
+          entity_type?: string
+          field_versions?: Json
+          fields?: Json
+          tombstone?: Json | null
+          updated_at?: string
+          user_id?: string
+        }
+        Relationships: []
+      }
       sync_operation_log: {
         Row: {
           client_git_sha: string | null
@@ -716,9 +937,9 @@ export type Database = {
           entity_type: string
           operation_id: string
           payload_digest: string | null
-          replay_payload_digest: string | null
           protocol_version: number | null
           reject_reason: string | null
+          replay_payload_digest: string | null
           result_payload: Json | null
           status: string
           user_id: string
@@ -733,9 +954,9 @@ export type Database = {
           entity_type: string
           operation_id: string
           payload_digest?: string | null
-          replay_payload_digest?: string | null
           protocol_version?: number | null
           reject_reason?: string | null
+          replay_payload_digest?: string | null
           result_payload?: Json | null
           status: string
           user_id: string
@@ -750,9 +971,9 @@ export type Database = {
           entity_type?: string
           operation_id?: string
           payload_digest?: string | null
-          replay_payload_digest?: string | null
           protocol_version?: number | null
           reject_reason?: string | null
+          replay_payload_digest?: string | null
           result_payload?: Json | null
           status?: string
           user_id?: string
@@ -761,6 +982,7 @@ export type Database = {
       }
       sync_protocol_state: {
         Row: {
+          capabilities: Json
           deployment_epoch: number
           min_protocol_version: number
           reason: string | null
@@ -768,6 +990,7 @@ export type Database = {
           updated_at: string
         }
         Insert: {
+          capabilities?: Json
           deployment_epoch?: number
           min_protocol_version?: number
           reason?: string | null
@@ -775,6 +998,7 @@ export type Database = {
           updated_at?: string
         }
         Update: {
+          capabilities?: Json
           deployment_epoch?: number
           min_protocol_version?: number
           reason?: string | null
@@ -1041,6 +1265,36 @@ export type Database = {
         }
         Relationships: []
       }
+      project_members: {
+        Row: {
+          accepted_at: string | null
+          id: string
+          invited_at: string | null
+          invited_by: string | null
+          project_id: string
+          role: string | null
+          user_id: string
+        }
+        Insert: {
+          accepted_at?: string | null
+          id?: string
+          invited_at?: string | null
+          invited_by?: string | null
+          project_id: string
+          role?: string | null
+          user_id: string
+        }
+        Update: {
+          accepted_at?: string | null
+          id?: string
+          invited_at?: string | null
+          invited_by?: string | null
+          project_id?: string
+          role?: string | null
+          user_id?: string
+        }
+        Relationships: []
+      }
       task_tombstones: {
         Row: {
           deleted_at: string
@@ -1080,10 +1334,11 @@ export type Database = {
       tasks: {
         Row: {
           attachments: Json | null
+          attention_meta: Json | null
           cognitive_load: string | null
           completed_at: string | null
           content: string | null
-          created_at: string | null
+          created_at: string
           deleted_at: string | null
           due_date: string | null
           expected_minutes: number | null
@@ -1106,10 +1361,11 @@ export type Database = {
         }
         Insert: {
           attachments?: Json | null
+          attention_meta?: Json | null
           cognitive_load?: string | null
           completed_at?: string | null
           content?: string | null
-          created_at?: string | null
+          created_at?: string
           deleted_at?: string | null
           due_date?: string | null
           expected_minutes?: number | null
@@ -1132,10 +1388,11 @@ export type Database = {
         }
         Update: {
           attachments?: Json | null
+          attention_meta?: Json | null
           cognitive_load?: string | null
           completed_at?: string | null
           content?: string | null
-          created_at?: string | null
+          created_at?: string
           deleted_at?: string | null
           due_date?: string | null
           expected_minutes?: number | null
@@ -1158,25 +1415,25 @@ export type Database = {
         }
         Relationships: [
           {
-            foreignKeyName: "tasks_parent_id_fkey"
-            columns: ["parent_id"]
+            foreignKeyName: "tasks_parent_project_fkey"
+            columns: ["parent_id", "project_id"]
             isOneToOne: false
             referencedRelation: "active_tasks"
-            referencedColumns: ["id"]
+            referencedColumns: ["id", "project_id"]
           },
           {
-            foreignKeyName: "tasks_parent_id_fkey"
-            columns: ["parent_id"]
+            foreignKeyName: "tasks_parent_project_fkey"
+            columns: ["parent_id", "project_id"]
             isOneToOne: false
             referencedRelation: "stage_null_recovery_diagnostics"
-            referencedColumns: ["task_id"]
+            referencedColumns: ["task_id", "project_id"]
           },
           {
-            foreignKeyName: "tasks_parent_id_fkey"
-            columns: ["parent_id"]
+            foreignKeyName: "tasks_parent_project_fkey"
+            columns: ["parent_id", "project_id"]
             isOneToOne: false
             referencedRelation: "tasks"
-            referencedColumns: ["id"]
+            referencedColumns: ["id", "project_id"]
           },
           {
             foreignKeyName: "tasks_project_id_fkey"
@@ -1200,21 +1457,21 @@ export type Database = {
           created_at: string | null
           date: string
           id: string
-          user_id: string | null
+          user_id: string
         }
         Insert: {
           audio_seconds?: number | null
           created_at?: string | null
           date?: string
           id: string
-          user_id?: string | null
+          user_id: string
         }
         Update: {
           audio_seconds?: number | null
           created_at?: string | null
           date?: string
           id?: string
-          user_id?: string | null
+          user_id?: string
         }
         Relationships: []
       }
@@ -1376,7 +1633,7 @@ export type Database = {
           capabilities: Json | null
           created_at: string | null
           expires_at: string | null
-          id: string | null
+          id: string
           installation_id: string | null
           last_bound_user_hash: string | null
           last_seen_at: string | null
@@ -1397,7 +1654,7 @@ export type Database = {
           capabilities?: Json | null
           created_at?: string | null
           expires_at?: string | null
-          id?: string | null
+          id: string
           installation_id?: string | null
           last_bound_user_hash?: string | null
           last_seen_at?: string | null
@@ -1418,7 +1675,7 @@ export type Database = {
           capabilities?: Json | null
           created_at?: string | null
           expires_at?: string | null
-          id?: string | null
+          id?: string
           installation_id?: string | null
           last_bound_user_hash?: string | null
           last_seen_at?: string | null
@@ -1570,7 +1827,7 @@ export type Database = {
           created_at: string | null
           device_id: string | null
           host_instance_id: string | null
-          id: string | null
+          id: string
           installed_at: string | null
           last_seen_at: string | null
           platform: string | null
@@ -1588,7 +1845,7 @@ export type Database = {
           created_at?: string | null
           device_id?: string | null
           host_instance_id?: string | null
-          id?: string | null
+          id: string
           installed_at?: string | null
           last_seen_at?: string | null
           platform?: string | null
@@ -1606,7 +1863,7 @@ export type Database = {
           created_at?: string | null
           device_id?: string | null
           host_instance_id?: string | null
-          id?: string | null
+          id?: string
           installed_at?: string | null
           last_seen_at?: string | null
           platform?: string | null
@@ -1768,59 +2025,64 @@ export type Database = {
             referencedColumns: ["id"]
           },
           {
-            foreignKeyName: "connections_source_id_fkey"
-            columns: ["source_id"]
+            foreignKeyName: "connections_source_project_fkey"
+            columns: ["source_id", "project_id"]
             isOneToOne: false
             referencedRelation: "active_tasks"
-            referencedColumns: ["id"]
+            referencedColumns: ["id", "project_id"]
           },
           {
-            foreignKeyName: "connections_source_id_fkey"
-            columns: ["source_id"]
+            foreignKeyName: "connections_source_project_fkey"
+            columns: ["source_id", "project_id"]
             isOneToOne: false
             referencedRelation: "stage_null_recovery_diagnostics"
-            referencedColumns: ["task_id"]
+            referencedColumns: ["task_id", "project_id"]
           },
           {
-            foreignKeyName: "connections_source_id_fkey"
-            columns: ["source_id"]
+            foreignKeyName: "connections_source_project_fkey"
+            columns: ["source_id", "project_id"]
             isOneToOne: false
             referencedRelation: "tasks"
-            referencedColumns: ["id"]
+            referencedColumns: ["id", "project_id"]
           },
           {
-            foreignKeyName: "connections_target_id_fkey"
-            columns: ["target_id"]
+            foreignKeyName: "connections_target_project_fkey"
+            columns: ["target_id", "project_id"]
             isOneToOne: false
             referencedRelation: "active_tasks"
-            referencedColumns: ["id"]
+            referencedColumns: ["id", "project_id"]
           },
           {
-            foreignKeyName: "connections_target_id_fkey"
-            columns: ["target_id"]
+            foreignKeyName: "connections_target_project_fkey"
+            columns: ["target_id", "project_id"]
             isOneToOne: false
             referencedRelation: "stage_null_recovery_diagnostics"
-            referencedColumns: ["task_id"]
+            referencedColumns: ["task_id", "project_id"]
           },
           {
-            foreignKeyName: "connections_target_id_fkey"
-            columns: ["target_id"]
+            foreignKeyName: "connections_target_project_fkey"
+            columns: ["target_id", "project_id"]
             isOneToOne: false
             referencedRelation: "tasks"
-            referencedColumns: ["id"]
+            referencedColumns: ["id", "project_id"]
           },
         ]
       }
       active_tasks: {
         Row: {
           attachments: Json | null
+          attention_meta: Json | null
+          cognitive_load: string | null
+          completed_at: string | null
           content: string | null
           created_at: string | null
           deleted_at: string | null
           due_date: string | null
+          expected_minutes: number | null
           id: string | null
           order: number | null
           parent_id: string | null
+          parking_meta: Json | null
           priority: string | null
           project_id: string | null
           rank: number | null
@@ -1830,18 +2092,24 @@ export type Database = {
           tags: Json | null
           title: string | null
           updated_at: string | null
+          wait_minutes: number | null
           x: number | null
           y: number | null
         }
         Insert: {
           attachments?: Json | null
+          attention_meta?: Json | null
+          cognitive_load?: string | null
+          completed_at?: string | null
           content?: string | null
           created_at?: string | null
           deleted_at?: string | null
           due_date?: string | null
+          expected_minutes?: number | null
           id?: string | null
           order?: number | null
           parent_id?: string | null
+          parking_meta?: Json | null
           priority?: string | null
           project_id?: string | null
           rank?: number | null
@@ -1851,18 +2119,24 @@ export type Database = {
           tags?: Json | null
           title?: string | null
           updated_at?: string | null
+          wait_minutes?: number | null
           x?: number | null
           y?: number | null
         }
         Update: {
           attachments?: Json | null
+          attention_meta?: Json | null
+          cognitive_load?: string | null
+          completed_at?: string | null
           content?: string | null
           created_at?: string | null
           deleted_at?: string | null
           due_date?: string | null
+          expected_minutes?: number | null
           id?: string | null
           order?: number | null
           parent_id?: string | null
+          parking_meta?: Json | null
           priority?: string | null
           project_id?: string | null
           rank?: number | null
@@ -1872,30 +2146,31 @@ export type Database = {
           tags?: Json | null
           title?: string | null
           updated_at?: string | null
+          wait_minutes?: number | null
           x?: number | null
           y?: number | null
         }
         Relationships: [
           {
-            foreignKeyName: "tasks_parent_id_fkey"
-            columns: ["parent_id"]
+            foreignKeyName: "tasks_parent_project_fkey"
+            columns: ["parent_id", "project_id"]
             isOneToOne: false
             referencedRelation: "active_tasks"
-            referencedColumns: ["id"]
+            referencedColumns: ["id", "project_id"]
           },
           {
-            foreignKeyName: "tasks_parent_id_fkey"
-            columns: ["parent_id"]
+            foreignKeyName: "tasks_parent_project_fkey"
+            columns: ["parent_id", "project_id"]
             isOneToOne: false
             referencedRelation: "stage_null_recovery_diagnostics"
-            referencedColumns: ["task_id"]
+            referencedColumns: ["task_id", "project_id"]
           },
           {
-            foreignKeyName: "tasks_parent_id_fkey"
-            columns: ["parent_id"]
+            foreignKeyName: "tasks_parent_project_fkey"
+            columns: ["parent_id", "project_id"]
             isOneToOne: false
             referencedRelation: "tasks"
-            referencedColumns: ["id"]
+            referencedColumns: ["id", "project_id"]
           },
           {
             foreignKeyName: "tasks_project_id_fkey"
@@ -1944,25 +2219,25 @@ export type Database = {
         }
         Relationships: [
           {
-            foreignKeyName: "tasks_parent_id_fkey"
-            columns: ["parent_id"]
+            foreignKeyName: "tasks_parent_project_fkey"
+            columns: ["parent_id", "project_id"]
             isOneToOne: false
             referencedRelation: "active_tasks"
-            referencedColumns: ["id"]
+            referencedColumns: ["id", "project_id"]
           },
           {
-            foreignKeyName: "tasks_parent_id_fkey"
-            columns: ["parent_id"]
+            foreignKeyName: "tasks_parent_project_fkey"
+            columns: ["parent_id", "project_id"]
             isOneToOne: false
             referencedRelation: "stage_null_recovery_diagnostics"
-            referencedColumns: ["task_id"]
+            referencedColumns: ["task_id", "project_id"]
           },
           {
-            foreignKeyName: "tasks_parent_id_fkey"
-            columns: ["parent_id"]
+            foreignKeyName: "tasks_parent_project_fkey"
+            columns: ["parent_id", "project_id"]
             isOneToOne: false
             referencedRelation: "tasks"
-            referencedColumns: ["id"]
+            referencedColumns: ["id", "project_id"]
           },
           {
             foreignKeyName: "tasks_project_id_fkey"
@@ -1982,6 +2257,10 @@ export type Database = {
       }
     }
     Functions: {
+      append_task_attachment: {
+        Args: { p_attachment: Json; p_task_id: string }
+        Returns: boolean
+      }
       apply_widget_black_box_action: {
         Args: {
           p_action: string
@@ -1993,18 +2272,95 @@ export type Database = {
         }
         Returns: Json
       }
-      append_task_attachment: {
-        Args: { p_attachment: Json; p_task_id: string }
-        Returns: boolean
+      apply_widget_focus_action: {
+        Args: {
+          p_action: string
+          p_action_now: string
+          p_action_result: Json
+          p_apply: boolean
+          p_binding_generation: number
+          p_device_id: string
+          p_expected_updated_at: string
+          p_focus_session_id: string
+          p_next_session_state: Json
+          p_operation_id: string
+          p_task_id: string
+          p_task_patch_id: string
+          p_task_patch_kind: string
+          p_task_patch_wait_minutes: number
+          p_user_id: string
+          p_wait_minutes: number
+        }
+        Returns: Json
       }
       archive_old_task_change_audit: {
         Args: { p_retention?: string }
         Returns: number
       }
+      attachment_object_delete_allowed: {
+        Args: { p_bucket: string; p_path: string }
+        Returns: boolean
+      }
+      attachment_object_paths: {
+        Args: {
+          p_active_only?: boolean
+          p_attachments: Json
+          p_owner_id: string
+          p_project_id: string
+          p_task_id: string
+        }
+        Returns: string[]
+      }
+      attachment_object_upload_allowed: {
+        Args: { p_bucket: string; p_path: string }
+        Returns: boolean
+      }
       batch_get_tombstones: { Args: { p_project_ids: string[] }; Returns: Json }
       batch_upsert_tasks: {
         Args: { p_project_id: string; p_tasks: Json[] }
         Returns: number
+      }
+      claim_attachment_cleanup_jobs: {
+        Args: { p_lease_seconds?: number; p_limit?: number }
+        Returns: {
+          attempt_count: number
+          bucket: string
+          claim_token: string
+          object_path: string
+        }[]
+      }
+      claim_attachment_scan_rescan: {
+        Args: {
+          p_file_id: string
+          p_min_interval_seconds?: number
+          p_stale_after_seconds?: number
+          p_user_id: string
+        }
+        Returns: {
+          claimed: boolean
+          current_status: string
+          reason: string
+          retry_after_seconds: number
+          token: string
+        }[]
+      }
+      claim_due_attachment_scan_rescans: {
+        Args: { p_limit?: number; p_stale_after_seconds?: number }
+        Returns: {
+          file_id: string
+          token: string
+          user_id: string
+        }[]
+      }
+      claim_task_attachment_cleanup: {
+        Args: {
+          p_expected_updated_at: string
+          p_jobs: Json
+          p_project_id: string
+          p_remaining_attachments: Json
+          p_task_id: string
+        }
+        Returns: boolean
       }
       cleanup_cron_job_run_details: {
         Args: { p_max_age?: string }
@@ -2022,9 +2378,30 @@ export type Database = {
       cleanup_old_deleted_tasks: { Args: never; Returns: number }
       cleanup_old_logs: { Args: never; Returns: number }
       cleanup_personal_retention_artifacts: { Args: never; Returns: Json }
+      cleanup_widget_black_box_action_receipts: {
+        Args: { p_batch_size?: number }
+        Returns: number
+      }
       cleanup_widget_focus_action_receipts: {
         Args: { p_batch_size?: number; p_retention?: string }
         Returns: number
+      }
+      cleanup_widget_operational_state: {
+        Args: { p_batch_size?: number; p_retention?: string }
+        Returns: Json
+      }
+      complete_attachment_cleanup_job: {
+        Args: { p_bucket: string; p_claim_token: string; p_object_path: string }
+        Returns: boolean
+      }
+      consume_transcription_quota: {
+        Args: {
+          p_audio_seconds?: number
+          p_daily_limit: number
+          p_usage_date: string
+          p_user_id: string
+        }
+        Returns: Json
       }
       consume_widget_rate_limit: {
         Args: {
@@ -2041,6 +2418,15 @@ export type Database = {
         }[]
       }
       current_user_id: { Args: never; Returns: string }
+      fail_attachment_cleanup_job: {
+        Args: {
+          p_bucket: string
+          p_claim_token: string
+          p_error: string
+          p_object_path: string
+        }
+        Returns: boolean
+      }
       get_accessible_project_probe: {
         Args: { p_project_id: string }
         Returns: {
@@ -2055,6 +2441,7 @@ export type Database = {
       }
       get_black_box_sync_watermark: { Args: never; Returns: string | null }
       get_dashboard_stats: { Args: never; Returns: Json }
+      get_full_project_data: { Args: { p_project_id: string }; Returns: Json }
       get_project_sync_watermark: {
         Args: { p_project_id: string }
         Returns: string | null
@@ -2089,17 +2476,46 @@ export type Database = {
         }
         Returns: number
       }
+      invoke_cleanup_attachments_worker: { Args: never; Returns: number }
       is_connection_tombstoned: {
         Args: { p_connection_id: string }
         Returns: boolean
       }
       is_task_tombstoned: { Args: { p_task_id: string }; Returns: boolean }
+      list_project_heads_page: {
+        Args: {
+          p_after_project_id: string
+          p_after_updated_at: string
+          p_limit: number
+          p_since: string
+          p_until: string
+        }
+        Returns: {
+          project_id: string
+          updated_at: string
+          version: number
+        }[]
+      }
       list_project_heads_since: {
         Args: { p_since?: string }
         Returns: {
           project_id: string
           updated_at: string
           version: number
+        }[]
+      }
+      list_widget_notify_devices: {
+        Args: {
+          p_limit?: number
+          p_user_id: string
+        }
+        Returns: {
+          binding_generation: number
+          capabilities: Json
+          expires_at: string
+          id: string
+          installation_id: string
+          push_token: string
         }[]
       }
       migrate_all_projects_to_v2: {
@@ -2136,14 +2552,6 @@ export type Database = {
           isSetofReturn: false
         }
       }
-      retire_attachment_objects: {
-        Args: {
-          p_owner_id: string
-          p_objects: Json
-          p_reason: string
-        }
-        Returns: Json
-      }
       record_sync_write_quarantine: {
         Args: {
           p_client_git_sha: string
@@ -2157,9 +2565,21 @@ export type Database = {
         }
         Returns: number
       }
+      release_transcription_quota: {
+        Args: { p_usage_id: string; p_user_id: string }
+        Returns: Json
+      }
       remove_task_attachment: {
         Args: { p_attachment_id: string; p_task_id: string }
         Returns: boolean
+      }
+      retire_attachment_objects: {
+        Args: { p_objects: Json; p_owner_id: string; p_reason: string }
+        Returns: Json
+      }
+      retire_attachment_objects_internal: {
+        Args: { p_objects: Json; p_owner_id: string; p_reason: string }
+        Returns: Json
       }
       safe_delete_tasks: {
         Args: { p_project_id: string; p_task_ids: string[] }
@@ -2170,40 +2590,44 @@ export type Database = {
         Returns: undefined
       }
       soft_delete_project: { Args: { p_project_id: string }; Returns: boolean }
-      apply_widget_focus_action: {
-        Args: {
-          p_user_id: string
-          p_device_id: string
-          p_binding_generation: number
-          p_operation_id: string
-          p_action: string
-          p_task_id: string | null
-          p_wait_minutes: number | null
-          p_apply: boolean
-          p_focus_session_id: string | null
-          p_expected_updated_at: string | null
-          p_next_session_state: Json | null
-          p_action_result: Json | null
-          p_action_now: string | null
-          p_task_patch_id: string | null
-          p_task_patch_kind: string | null
-          p_task_patch_wait_minutes: number | null
-        }
-        Returns: Json
-      }
+      sync_apply_offline_command: { Args: { payload: Json }; Returns: Json }
       sync_canonical_payload_digest: {
         Args: { p_payload: Json }
         Returns: string
       }
       sync_check_protocol: { Args: never; Returns: Json }
+      sync_compare_command_version: {
+        Args: { existing_version: Json; incoming_version: Json }
+        Returns: number
+      }
       sync_delete_project: { Args: { payload: Json }; Returns: Json }
+      sync_delete_project__unguarded_20260628: {
+        Args: { payload: Json }
+        Returns: Json
+      }
       sync_delete_tasks: { Args: { payload: Json }; Returns: Json }
+      sync_delete_tasks__unguarded_20260628: {
+        Args: { payload: Json }
+        Returns: Json
+      }
       sync_extract_local_updated: {
         Args: { entity_key: string; payload: Json }
         Returns: string
       }
+      sync_get_offline_command_status: {
+        Args: { payload: Json }
+        Returns: Json
+      }
       sync_increment_routine_completion: {
         Args: { payload: Json }
+        Returns: Json
+      }
+      sync_increment_routine_completion__unguarded_20260628: {
+        Args: { payload: Json }
+        Returns: Json
+      }
+      sync_offline_command_identity: {
+        Args: { owner_user_id: string; payload: Json }
         Returns: Json
       }
       sync_pull_offline_commands: {
@@ -2215,8 +2639,8 @@ export type Database = {
           p_limit?: number
         }
         Returns: {
-          base_updated_at: string | null
-          base_version: number | null
+          base_updated_at: string
+          base_version: number
           command: string
           dependency_operation_ids: Json
           device_id: string
@@ -2242,16 +2666,44 @@ export type Database = {
           entity_type: string
           field_versions: Json
           fields: Json
-          tombstone: Json | null
+          tombstone: Json
           updated_at: string
         }[]
       }
+      sync_resolve_operation_replay: {
+        Args: { p_operation_id: string; p_payload: Json; p_user_id: string }
+        Returns: Json
+      }
+      sync_rpc_replay_payload_digest: {
+        Args: { p_payload: Json }
+        Returns: string
+      }
+      sync_task_changed_fields: {
+        Args: { p_task: Json; p_task_id: string }
+        Returns: Json
+      }
       sync_upsert_blackbox_entry: { Args: { payload: Json }; Returns: Json }
+      sync_upsert_blackbox_entry__unguarded_20260628: {
+        Args: { payload: Json }
+        Returns: Json
+      }
       sync_upsert_connection: { Args: { payload: Json }; Returns: Json }
+      sync_upsert_connection__unguarded_20260628: {
+        Args: { payload: Json }
+        Returns: Json
+      }
       sync_upsert_focus_session: { Args: { payload: Json }; Returns: Json }
       sync_upsert_project: { Args: { payload: Json }; Returns: Json }
+      sync_upsert_project__unguarded_20260628: {
+        Args: { payload: Json }
+        Returns: Json
+      }
       sync_upsert_routine_task: { Args: { payload: Json }; Returns: Json }
       sync_upsert_task: { Args: { payload: Json }; Returns: Json }
+      sync_upsert_task__unguarded_20260628: {
+        Args: { payload: Json }
+        Returns: Json
+      }
       sync_upsert_user_preferences: { Args: { payload: Json }; Returns: Json }
       user_accessible_project_ids: { Args: never; Returns: string[] }
       user_has_project_access: {
@@ -2291,12 +2743,12 @@ export type Tables<
   DefaultSchemaTableNameOrOptions extends
     | keyof (DefaultSchema["Tables"] & DefaultSchema["Views"])
     | { schema: keyof DatabaseWithoutInternals },
-  TableName extends DefaultSchemaTableNameOrOptions extends {
+  TableName extends (DefaultSchemaTableNameOrOptions extends {
     schema: keyof DatabaseWithoutInternals
   }
     ? keyof (DatabaseWithoutInternals[DefaultSchemaTableNameOrOptions["schema"]]["Tables"] &
         DatabaseWithoutInternals[DefaultSchemaTableNameOrOptions["schema"]]["Views"])
-    : never = never,
+    : never) = never,
 > = DefaultSchemaTableNameOrOptions extends {
   schema: keyof DatabaseWithoutInternals
 }
@@ -2320,11 +2772,11 @@ export type TablesInsert<
   DefaultSchemaTableNameOrOptions extends
     | keyof DefaultSchema["Tables"]
     | { schema: keyof DatabaseWithoutInternals },
-  TableName extends DefaultSchemaTableNameOrOptions extends {
+  TableName extends (DefaultSchemaTableNameOrOptions extends {
     schema: keyof DatabaseWithoutInternals
   }
     ? keyof DatabaseWithoutInternals[DefaultSchemaTableNameOrOptions["schema"]]["Tables"]
-    : never = never,
+    : never) = never,
 > = DefaultSchemaTableNameOrOptions extends {
   schema: keyof DatabaseWithoutInternals
 }
@@ -2345,11 +2797,11 @@ export type TablesUpdate<
   DefaultSchemaTableNameOrOptions extends
     | keyof DefaultSchema["Tables"]
     | { schema: keyof DatabaseWithoutInternals },
-  TableName extends DefaultSchemaTableNameOrOptions extends {
+  TableName extends (DefaultSchemaTableNameOrOptions extends {
     schema: keyof DatabaseWithoutInternals
   }
     ? keyof DatabaseWithoutInternals[DefaultSchemaTableNameOrOptions["schema"]]["Tables"]
-    : never = never,
+    : never) = never,
 > = DefaultSchemaTableNameOrOptions extends {
   schema: keyof DatabaseWithoutInternals
 }
@@ -2370,11 +2822,11 @@ export type Enums<
   DefaultSchemaEnumNameOrOptions extends
     | keyof DefaultSchema["Enums"]
     | { schema: keyof DatabaseWithoutInternals },
-  EnumName extends DefaultSchemaEnumNameOrOptions extends {
+  EnumName extends (DefaultSchemaEnumNameOrOptions extends {
     schema: keyof DatabaseWithoutInternals
   }
     ? keyof DatabaseWithoutInternals[DefaultSchemaEnumNameOrOptions["schema"]]["Enums"]
-    : never = never,
+    : never) = never,
 > = DefaultSchemaEnumNameOrOptions extends {
   schema: keyof DatabaseWithoutInternals
 }
@@ -2387,11 +2839,11 @@ export type CompositeTypes<
   PublicCompositeTypeNameOrOptions extends
     | keyof DefaultSchema["CompositeTypes"]
     | { schema: keyof DatabaseWithoutInternals },
-  CompositeTypeName extends PublicCompositeTypeNameOrOptions extends {
+  CompositeTypeName extends (PublicCompositeTypeNameOrOptions extends {
     schema: keyof DatabaseWithoutInternals
   }
     ? keyof DatabaseWithoutInternals[PublicCompositeTypeNameOrOptions["schema"]]["CompositeTypes"]
-    : never = never,
+    : never) = never,
 > = PublicCompositeTypeNameOrOptions extends {
   schema: keyof DatabaseWithoutInternals
 }

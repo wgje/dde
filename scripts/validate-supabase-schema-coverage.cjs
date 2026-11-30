@@ -277,7 +277,7 @@ function main() {
     errors,
     'generated RPC function types missing',
     rpcReport.missingFromGeneratedTypes.length,
-    12,
+    0,
   );
 
   const unknownActiveTypeDrift = report.activeRefsMissingFromGeneratedTypes.filter(

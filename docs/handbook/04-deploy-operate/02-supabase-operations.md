@@ -353,6 +353,13 @@ npm run db:types
 
 离线命令协议的表、RPC 和投影属于兼容性预备结构，不代表该写路径已开放。`sync_protocol_state.capabilities` 在 fresh-init 默认保持空数组；初始化只修复 NULL 或非数组脏值，不应清除已由运维显式启用的 capability。未完成独立验证前，客户端继续使用现有 durable queue。
 
+### Migration alias 与远端写入 fail-closed 门禁
+
+- `sourceApplied=false` 表示原始迁移 SQL 尚未由 migration ledger 确认；alias 的版本/名称/源哈希配对只证明历史身份，不证明目标数据库已经具备该 SQL 的所有 schema、ACL、trigger、cron 与数据后置条件。
+- 远端非 `--dry-run` `db push` 在缺少未应用 source version 时必须于 Supabase CLI 启动前拒绝；远端 `migration repair` 在逐版本、目标项目/提交绑定的后置条件证明尚未完成前同样必须 no-spawn。`--dry-run` 只用于核验，不是部署许可。
+- 不要为通过上传而直接调用裸 `supabase migration repair`、`--include-all`、伪造 ledger 或更改既有迁移源。先逐版本完成目标绑定的只读数据库后置条件、数据不变量与 ledger 核验，再按单独授权的发布流程推进。
+- fail-closed 拒绝属于数据安全保护，不应通过放松脚本门禁来“修复”；需要保留拒绝原因和 CLI 未启动证据。
+
 `connection.delete` 暂不允许走离线命令 domain-apply：旧连接 upsert 不等价于已验证的 tombstone 删除。该命令必须留在客户端 quarantine，直到迁移能用删除时间、base version 和幂等回执正确表达 tombstone 语义。owner-scoped domain receipt 的 `user_id` 索引只改善 RLS 过滤性能，不改变权限。
 
 涉及这些 migration 的正式 Cloudflare 发布仍需在 `main` 上明确触发 `workflow_dispatch`，同时选择 `target=production` 和 `deploy=true`；预览构建、静态检查和本地通过不代表生产已修复。
@@ -538,4 +545,12 @@ deleted 排除和 anon 无 EXECUTE；生产 DDL 之后仍需回读版本和 boun
 
 回滚时先停用 cron，再保留 `attachment_cleanup_jobs` 和 `cleanup_logs`，不要删除 outbox 或 Storage 对象；恢复 cron 前重新核对函数版本、secret 名称和最近一次 checkpoint。
 
-附件对象恢复必须先上传到新的 `storageGeneration` 路径，再发布去掉 `deletedAt` 的 metadata；不要原地复用已进入 cleanup outbox 的旧路径。迁移 `20261129110000_attachment_storage_generation_paths.sql` 只改变 purge 返回的删除路径并保留旧附件兼容，应用前需在合成库验证旧 worker、新恢复对象和跨代重放的隔离。
+附件对象恢复必须先上传到新的 `storageGeneration` 路径，再发布去掉 `deletedAt` 的 metadata；不要原地复用已进入 cleanup outbox 的旧路径。生产 migration ledger 中，`20261128185509_attachment_storage_generation_paths_20261129` 先绑定 generation 路径，随后 `20261128210231_attachment_purge_extension_regex_fix_20261129` 修复扩展名解析；完整新库回放必须按这个版本顺序执行，不能只应用其中之一。应用自动硬删除前，仍需在合成库验证旧 worker、新恢复对象和跨代重放隔离。
+
+### 候选附件退休协议的发布顺序（2026-11-29）
+
+迁移 `20261129130000_attachment_object_retirement_protocol.sql` 保留永久 `attachment_object_retirements`，以 task trigger 拒绝退休路径复活，以 restrictive Storage policy 拒绝旧客户端的旁路删除/覆盖。先部署客户端的 retire-before-remove 路径（RPC 尚缺失时只保留 outbox，不删除），再以事务应用迁移并读回 ACL/policies/functions，最后部署并核对 cleanup Edge 版本。旧 outbox 中仍被活跃 metadata 引用的对象会使迁移整体失败，不能通过删除队列强行过关。
+
+生产 Storage 表仅用于查询与官方 RLS 配置，真实对象操作继续经 Storage API。迁移不执行 Storage metadata DML，也没有新增 cron。所有旧 worker 在途请求排空、服务端和客户端路径版本一致、合成并发/回滚与 authenticated smoke 读回之前，保持附件 cleanup cron 关闭。
+
+回滚应用版本时保留退休表和 restrictive policies；一旦真实删除已经执行，不得删除退休证据来重新启用旧路径。迁移提交前的事务回滚演练会恢复旧函数、trigger 和 policy 前像；它不代表生产硬删除后可以恢复文件。恢复文件必须使用有效导出中的 Blob 并分配新的对象 generation。
