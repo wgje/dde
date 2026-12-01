@@ -190,6 +190,8 @@ keyboard shortcuts and local-first persistence are unchanged.
 
 The collapsed mobile Dock uses a transparent label/count and upward chevron with a 44px touch target. Focus is a secondary text action; the existing drawer and confirmation logic are unchanged. Isolated development previews: `/#/dev-preview/dock/mobile-entry` (tap to open), `/#/dev-preview/dock/mobile-open` (expanded result). Fixture data stays in page memory only.
 
+The expanded drawer's 96x44px drag handle separates hover, press, and drag feedback. A fine-pointer hover only changes the neutral bar contrast and raises it by 1px; it does not add a capsule background, glow, or widen the bar. Touch press compresses the bar without moving the sheet. Drag starts only after 6px of pointer movement; upward motion expands to the bounded 92dvh height, a drag released while expanded below 56px returns to the compact height, and a drag released after more than 120px or with downward velocity closes the drawer. Keyboard ArrowUp/Home expands and ArrowDown/End collapses before closing. Reduced-motion mode removes decorative transforms while retaining the same states and controls. The ready expanded result is `/#/dev-preview/dock/mobile-expanded`; all fixtures remain virtual and local to the preview.
+
 ## Archived task visibility boundary
 
 `ProjectStateService.visibleTasks` is the shared main-view projection for stage tasks, unassigned tasks, root options, unfinished items and todo counts. It excludes soft-deleted and `status === 'archived'` entities while `tasks()` and validated whole-project snapshots retain the complete entities so unarchive and export can restore the original ID/content. Do not apply this view projection to synchronization serializers, metadata shells, or backup payloads.
