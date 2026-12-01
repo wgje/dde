@@ -313,7 +313,7 @@ export function registerSimpleSyncCoreRpcSpecs(context: SimpleSyncCoreRpcSpecCon
           .rejects.toBeInstanceOf(PermanentFailureError);
 
         expect(mockRetryQueueService.addDurably).not.toHaveBeenCalled();
-        expect(mockToast.warning).toHaveBeenCalledWith('版本冲突', '数据已被修改，请刷新后重试');
+        expect(mockToast.warning).not.toHaveBeenCalled();
         expect(mockCaptureMessage).toHaveBeenCalledWith(
           'sync_rpc_project_remote_newer',
           expect.objectContaining({

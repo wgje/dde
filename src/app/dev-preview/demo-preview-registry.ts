@@ -46,7 +46,7 @@ export const DEMO_PREVIEW_SCENARIOS: readonly DemoPreviewScenario[] = [
   ...['full', 'minimal'].map(state => ({ widget: 'focus', state, title: `Focus · ${STATE_NAMES[state] || state}`, steps: '查看真实 Focus 状态组件。' })),
   ...['focusing', 'waiting', 'queued', 'waiting-done', 'stalled', 'minimal'].map(state => ({ widget: 'status', state, title: `任务状态 · ${STATE_NAMES[state] || state}`, steps: '直接查看此状态，不执行真实业务动作。' })),
   ...['read', 'completed'].map(state => ({ widget: 'black-box', state, title: `黑匣子 · ${STATE_NAMES[state] || state}`, steps: '直接查看结果；虚拟数据刷新即恢复。' })),
-  ...['status', 'queue'].map(state => ({ widget: 'dashboard', state, title: `仪表盘 · ${STATE_NAMES[state] || state}`, steps: '只操作虚拟同步队列，不发送网络请求。' })),
+  ...['status', 'queue', 'conflicts', 'resolved'].map(state => ({ widget: 'dashboard', state, title: `仪表盘 · ${STATE_NAMES[state] || state}`, steps: '只操作虚拟同步队列，不发送网络请求。' })),
   ...['daily', 'daily-completed', 'fragment', 'scene', 'zen', 'burnout'].map(state => ({ widget: 'focus', state, title: `Focus · ${STATE_NAMES[state] || state}`, steps: '直接展示真实 Focus 组件；操作只影响当前样例。' })),
   { widget: 'focus-decision', state: 'decision', title: 'Focus · 选择下一项', steps: '点击真实候选任务，只更改此样例。' },
   { widget: 'focus-decision', state: 'countdown', title: 'Focus · 碎片选择', steps: '选择进入或跳过碎片推荐。' },

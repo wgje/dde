@@ -78,6 +78,7 @@ export function registerCodegraphOverlayMcpLifecycleDiagnosticSpecs(
     WRAPPER_REPO_OVERLAY_ENV,
     tempRoots,
     makeFakeCodegraph,
+    makeFreshMcpFixture,
     parseJsonLines,
     waitForLogEvent,
     readJsonLine,
@@ -85,52 +86,103 @@ export function registerCodegraphOverlayMcpLifecycleDiagnosticSpecs(
     WRAPPER_REPO_OVERLAY_TEST_TIMEOUT_MS,
   } = context;
 
-  it('logs the effective shared-daemon topology for MCP root-cause diagnosis', async () => {
-    const logPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'nanoflow-codegraph-log-')), 'wrapper.log');
-    tempRoots.push(path.dirname(logPath));
+  it.each(['npm-cli-argv', 'pinned-npm-shim'] as const)('logs the effective shared-daemon topology for MCP root-cause diagnosis via %s', async (launcherMode) => {
+    const npmCliPath = [
+      path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+      path.resolve(path.dirname(process.execPath), '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    ].find(candidate => fs.existsSync(candidate));
+    if (!npmCliPath) throw new Error('official npm CLI fixture prerequisite is unavailable');
+    const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoflow-codegraph-topology-'));
+    tempRoots.push(projectRoot);
+    const npmCachePath = path.join(projectRoot, 'empty-npm-cache');
+    fs.mkdirSync(npmCachePath, { recursive: true });
+    const codegraphArgs = ['serve', '--mcp', '--path', projectRoot];
+    let expectedArgs = [
+      npmCliPath,
+      'exec', '--yes', '--package=@colbymchenry/codegraph@1.6.2', '--',
+      'codegraph', ...codegraphArgs,
+    ];
+    if (launcherMode === 'pinned-npm-shim') {
+      const packageRoot = path.join(npmCachePath, '_npx', 'fixture', 'node_modules', '@colbymchenry', 'codegraph');
+      fs.mkdirSync(packageRoot, { recursive: true });
+      const shimPath = path.join(packageRoot, 'npm-shim.js');
+      fs.writeFileSync(shimPath, 'throw new Error("synthetic pinned shim must not execute");\n');
+      fs.writeFileSync(path.join(packageRoot, 'package.json'), JSON.stringify({
+        name: '@colbymchenry/codegraph',
+        version: '1.6.2',
+        bin: { codegraph: 'npm-shim.js' },
+      }));
+      expectedArgs = [shimPath, ...codegraphArgs];
+    }
+    const expectedChildEnv = {
+      CODEGRAPH_NO_DAEMON: '0',
+      CODEGRAPH_NO_WATCH: '0',
+      CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS: '300000',
+      CODEGRAPH_DAEMON_MAX_IDLE_MS: '1800000',
+    };
+    const fakeCodegraph = makeFakeCodegraph();
+    const logPath = path.join(projectRoot, 'wrapper.log');
+    const spawnLogPath = path.join(projectRoot, 'fixture-spawn.log');
+    const preloadPath = path.join(projectRoot, 'fixture-spawn-probe.cjs');
+    fs.writeFileSync(preloadPath, [
+      "const fs = require('node:fs');",
+      "const childProcess = require('node:child_process');",
+      'const originalSpawn = childProcess.spawn;',
+      'childProcess.spawn = (command, args, options) => {',
+      `  const envKeys = ${JSON.stringify(Object.keys(expectedChildEnv))};`,
+      '  const env = Object.fromEntries(envKeys.map(key => [key, options.env?.[key]]));',
+      `  fs.appendFileSync(${JSON.stringify(spawnLogPath)}, JSON.stringify({ event: 'fixture.base.spawn', command, args, env }) + '\\n');`,
+      // Inspect the actual launch request without executing npm or a real daemon.
+      `  return originalSpawn(process.execPath, [${JSON.stringify(fakeCodegraph)}], options);`,
+      '};',
+      '',
+    ].join('\n'));
+    const fixtureEnv = { ...process.env, ...WRAPPER_REPO_OVERLAY_ENV };
+    for (const key of Object.keys(fixtureEnv)) {
+      if (['npm_config_cache', 'nanoflow_codegraph_npm_cache'].includes(key.toLowerCase())) delete fixtureEnv[key];
+    }
     const child = spawn(
       process.execPath,
-      [wrapperScriptPath, '@colbymchenry/codegraph@1.6.2', 'serve', '--mcp', '--path', repoRoot],
+      [wrapperScriptPath, '@colbymchenry/codegraph@1.6.2', ...codegraphArgs],
       {
         cwd: repoRoot,
         stdio: ['pipe', 'pipe', 'pipe'],
         env: {
-          ...process.env,
-          ...WRAPPER_REPO_OVERLAY_ENV,
-          CODEGRAPH_NO_DAEMON: '0',
-          CODEGRAPH_NO_WATCH: '0',
-          CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS: '300000',
-          CODEGRAPH_DAEMON_MAX_IDLE_MS: '1800000',
+          ...fixtureEnv,
+          ...expectedChildEnv,
+          npm_config_cache: npmCachePath,
+          NPM_CONFIG_CACHE: npmCachePath,
+          NANOFLOW_CODEGRAPH_NPM_CACHE: npmCachePath,
           NANOFLOW_CODEGRAPH_MCP_LOG: logPath,
+          NODE_OPTIONS: [process.env.NODE_OPTIONS, '--require', preloadPath].filter(Boolean).join(' '),
         },
       },
     );
+    const childExitPromise = new Promise<void>(resolve => child.once('exit', () => resolve()));
 
     try {
       const spawnEvent = await waitForLogEvent(logPath, 'child.spawn');
       expect(spawnEvent).toEqual(expect.objectContaining({
-        mode: 'npm-cli-argv',
+        mode: launcherMode,
         command: process.execPath,
-        args: [
-          path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-          'exec', '--yes', '--package=@colbymchenry/codegraph@1.6.2', '--',
-          'codegraph', 'serve', '--mcp', '--path', repoRoot,
-        ],
+        args: expectedArgs,
         target: '@colbymchenry/codegraph@1.6.2',
-        env: expect.objectContaining({
-          CODEGRAPH_NO_DAEMON: '0',
-          CODEGRAPH_NO_WATCH: '0',
-          CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS: '300000',
-          CODEGRAPH_DAEMON_MAX_IDLE_MS: '1800000',
-        }),
+        env: expect.objectContaining(expectedChildEnv),
         runtimeTopology: expect.objectContaining({
           mode: 'shared-daemon-proxy',
           watcherOwnership: 'shared-daemon-single-watcher',
           fileLockContentionRisk: 'single-writer',
         }),
       }));
+      const requestedSpawn = await waitForLogEvent(spawnLogPath, 'fixture.base.spawn');
+      expect(requestedSpawn).toEqual(expect.objectContaining({
+        command: process.execPath,
+        args: expectedArgs,
+        env: expect.objectContaining(expectedChildEnv),
+      }));
     } finally {
       child.kill();
+      await childExitPromise;
     }
   }, WRAPPER_REPO_OVERLAY_TEST_TIMEOUT_MS);
 
@@ -450,8 +502,7 @@ export function registerCodegraphOverlayMcpLifecycleDiagnosticSpecs(
   }, 15_000);
 
   it('keeps stale wrapper sessions serving by default instead of closing the MCP transport', async () => {
-    const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoflow-codegraph-stale-wrapper-keepalive-'));
-    tempRoots.push(projectRoot);
+    const projectRoot = makeFreshMcpFixture();
     const wrapperCopyPath = path.join(projectRoot, 'codegraph-nanoflow-mcp-stdio.cjs');
     copyWrapperRuntimeBundle(wrapperScriptPath, wrapperCopyPath);
 
@@ -459,7 +510,7 @@ export function registerCodegraphOverlayMcpLifecycleDiagnosticSpecs(
     const logPath = path.join(projectRoot, 'wrapper.log');
     const child = spawn(
       process.execPath,
-      [wrapperCopyPath, fakeCodegraph, 'serve', '--mcp', '--path', repoRoot],
+      [wrapperCopyPath, fakeCodegraph, 'serve', '--mcp', '--path', projectRoot],
       {
         cwd: repoRoot,
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -553,8 +604,7 @@ export function registerCodegraphOverlayMcpLifecycleDiagnosticSpecs(
   }, WRAPPER_REPO_OVERLAY_TEST_TIMEOUT_MS);
 
   it('auto-recycles stale wrapper state after completing NanoFlow context tools when explicitly enabled', async () => {
-    const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoflow-codegraph-stale-wrapper-'));
-    tempRoots.push(projectRoot);
+    const projectRoot = makeFreshMcpFixture();
     const wrapperCopyPath = path.join(projectRoot, 'codegraph-nanoflow-mcp-stdio.cjs');
     copyWrapperRuntimeBundle(wrapperScriptPath, wrapperCopyPath);
 
@@ -562,7 +612,7 @@ export function registerCodegraphOverlayMcpLifecycleDiagnosticSpecs(
     const logPath = path.join(projectRoot, 'wrapper.log');
     const child = spawn(
       process.execPath,
-      [wrapperCopyPath, fakeCodegraph, 'serve', '--mcp', '--path', repoRoot],
+      [wrapperCopyPath, fakeCodegraph, 'serve', '--mcp', '--path', projectRoot],
       {
         cwd: repoRoot,
         stdio: ['pipe', 'pipe', 'pipe'],

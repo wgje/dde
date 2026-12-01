@@ -539,6 +539,7 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
     item: RetryQueueItem,
     error: unknown,
   ): Promise<RetryQueueItemProcessResult> {
+    if (!await this.capturePermanentRetryConflict(item, error)) { runtime.stoppedByBudget = true; return 'break'; }
     const errorMessage = (error as Error).message;
     this.warn('永久失败，从队列移除', { type: item.type, id: item.data.id, error: errorMessage });
     return await this.persistTerminalRemoval(

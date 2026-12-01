@@ -1,3 +1,4 @@
+import type { ProjectConflictResolutionSettlementInput } from './project-conflict-resolution-settlement.helpers';
 import { Injectable, Injector, inject, signal, DestroyRef } from '@angular/core';
 import { pushStartupTrace } from '../utils/startup-trace';
 import { LoggerService } from './logger.service';
@@ -723,6 +724,13 @@ export class ActionQueueService {
     }
   }
   
+  settleResolvedProjectDeadLetters(
+    input: ProjectConflictResolutionSettlementInput, isCurrent: () => boolean,
+  ): Promise<boolean> {
+    return this.runOwnerMutationAsync(input.ownerUserId,
+      () => this.storage.settleResolvedProjectDeadLetters(input, isCurrent));
+  }
+
   /** 从死信队列重试操作 */
   retryDeadLetter(itemId: string): Promise<boolean> {
     return this.runOwnerMutationAsync(this.getCurrentOwnerUserId(), () => this.storage.retryDeadLetter(itemId));

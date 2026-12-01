@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Writable } from 'node:stream';
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { CodegraphOverlaySpecContext } from './codegraph-nanoflow-overlay.spec-context';
@@ -21,6 +22,7 @@ import { registerCodegraphOverlayJsonProjectionSpecs } from './codegraph-nanoflo
 import { registerCodegraphOverlayMarkdownBudgetSpecs } from './codegraph-nanoflow-overlay-markdown-budget.spec-helpers';
 import { registerCodegraphOverlayMcpLifecycleSpecs } from './codegraph-nanoflow-overlay-mcp-lifecycle.spec-helpers';
 import { registerCodegraphOverlayMcpContextQualitySpecs } from './codegraph-nanoflow-overlay-mcp-context-quality.spec-helpers';
+import { extractContextSourceHeaders, writeOverlayResponseScript } from './codegraph-nanoflow-overlay-mcp-context-quality.helpers';
 import { registerCodegraphOverlayMcpResilienceSpecs } from './codegraph-nanoflow-overlay-mcp-resilience.spec-helpers';
 import { registerCodegraphOverlayMcpToolSpecs } from './codegraph-nanoflow-overlay-mcp-tools.spec-helpers';
 import { registerCodegraphOverlayAndroidImportQuerySpecs } from './codegraph-nanoflow-overlay-query-android-imports.spec-helpers';
@@ -635,7 +637,11 @@ async function writeManyJsonLines(
       ]);
     }
   } finally {
-    child.stdin.off('error', onError);
+    const detachInputErrorHandler = () => {
+      child.stdin.off('error', onError);
+    };
+    if (child.stdin.closed) detachInputErrorHandler();
+    else child.stdin.once('close', detachInputErrorHandler);
   }
 }
 
@@ -716,6 +722,118 @@ function findMcpHeaderEnd(buffer: Buffer): { index: number; length: number } | n
 }
 
 describe('generate-codegraph-nanoflow-overlay', { timeout: 10_000 }, () => {
+  it('preserves source filename case at every context-pack filesystem admission boundary', async () => {
+    const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoflow-codegraph-context-source-case-'));
+    tempRoots.push(projectRoot);
+    const outsideRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoflow-codegraph-context-source-outside-'));
+    tempRoots.push(outsideRoot);
+    writeFile(outsideRoot, 'ForeignSource.ts', 'export const REJECT_FOREIGN_SOURCE = true;\n');
+    const sourcePath = 'src/CaseSensitiveSource.ts';
+    writeFile(projectRoot, sourcePath, 'export const CASE_SENSITIVE_SOURCE_SENTINEL = true;\n');
+    writeFile(projectRoot, 'AGENTS.md', '# CASE_SENSITIVE_AGENTS_SENTINEL\n');
+    writeFile(projectRoot, 'src/WrongCaseSource.ts', 'export const REJECT_WRONG_CASE_SOURCE = true;\n');
+    writeFile(projectRoot, 'node_modules/ForbiddenSource.ts', 'export const REJECT_DEPENDENCY_SOURCE = true;\n');
+    const nodes = [
+      { filePath: sourcePath, name: 'CaseSensitiveSource', language: 'typescript' },
+      { filePath: 'AGENTS.md', name: 'CaseSensitiveAgents', language: 'markdown' },
+      { filePath: 'src/wrongcasesource.ts', name: 'WrongCaseSource', language: 'typescript' },
+      { filePath: 'node_modules/ForbiddenSource.ts', name: 'ForbiddenSource', language: 'typescript' },
+      { filePath: path.relative(projectRoot, path.join(outsideRoot, 'ForeignSource.ts')), name: 'ForeignSource', language: 'typescript' },
+    ].map((node, index) => ({
+      ...node,
+      id: `case-sensitive:${index}`,
+      kind: 'file',
+      qualifiedName: node.name,
+      startLine: 1,
+      endLine: 1,
+    }));
+    writeOverlayResponseScript(projectRoot, {
+      query: 'CaseSensitiveSource AGENTS.md WrongCaseSource ForbiddenSource ForeignSource',
+      matches: nodes.map(node => ({ kind: node.kind, name: node.name, file: node.filePath })),
+      nodes,
+      relationshipGroups: {},
+      coverage: { typescriptFiles: 3, graphNodes: nodes.length, graphEdges: 0 },
+    });
+    const preloadPath = path.join(projectRoot, 'case-sensitive-source-fs.cjs');
+    fs.writeFileSync(preloadPath, [
+      "const fs = require('node:fs');",
+      "const path = require('node:path');",
+      `const fixtureRoot = ${JSON.stringify(projectRoot)};`,
+      'function assertSourceCase(filePath) {',
+      "  if (typeof filePath !== 'string') return;",
+      '  const relative = path.relative(fixtureRoot, path.resolve(filePath));',
+      "  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return;",
+      '  let parent = fixtureRoot;',
+      '  for (const part of relative.split(path.sep)) {',
+      '    let entries;',
+      '    try { entries = fs.readdirSync(parent); } catch { return; }',
+      '    if (!entries.includes(part) && entries.some(entry => entry.toLowerCase() === part.toLowerCase())) {',
+      "      throw Object.assign(new Error('ENOENT: source path case mismatch'), { code: 'ENOENT' });",
+      '    }',
+      '    parent = path.join(parent, part);',
+      '  }',
+      '}',
+      "for (const method of ['statSync', 'readFileSync']) {",
+      '  const original = fs[method];',
+      '  fs[method] = function(filePath, ...args) {',
+      '    assertSourceCase(filePath);',
+      '    return original.call(fs, filePath, ...args);',
+      '  };',
+      '}',
+    ].join('\n'));
+    const child = spawn(process.execPath, [
+      '--require', preloadPath, wrapperScriptPath, makeFakeCodegraph(), 'serve', '--mcp', '--path', projectRoot,
+    ], {
+      cwd: repoRoot,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, ...DIRECT_FIXTURE_ENV },
+    });
+    try {
+      const responsePromise = readJsonLine(child, 8_000);
+      child.stdin.write(`${JSON.stringify({
+        jsonrpc: '2.0', id: 431, method: 'tools/call',
+        params: { name: 'nanoflow_context_pack', arguments: { query: 'CaseSensitiveSource AGENTS.md WrongCaseSource ForbiddenSource ForeignSource', overlayLimit: 20 } },
+      })}\n`);
+      const response = await responsePromise as { result: { isError: boolean; content: Array<{ text: string }> } };
+      expect(response.result.isError).toBe(false);
+      const text = response.result.content[0].text;
+      const sourceHeaders = extractContextSourceHeaders(text);
+      expect(sourceHeaders.some(header => header.startsWith(sourcePath))).toBe(true);
+      expect(sourceHeaders.some(header => header.startsWith('AGENTS.md'))).toBe(true);
+      expect(text).toContain('CASE_SENSITIVE_SOURCE_SENTINEL');
+      expect(text).toContain('CASE_SENSITIVE_AGENTS_SENTINEL');
+      expect(text).not.toContain('REJECT_WRONG_CASE_SOURCE');
+      expect(text).not.toContain('REJECT_DEPENDENCY_SOURCE');
+      expect(text).not.toContain('REJECT_FOREIGN_SOURCE');
+    } finally {
+      child.kill();
+    }
+  });
+  it('keeps pending fixture input errors handled until stdin closes', async () => {
+    const callbacks: Array<(error?: Error | null) => void> = [];
+    const stdin = new Writable({
+      write(_chunk, _encoding, callback) {
+        callbacks.push(callback);
+      },
+    });
+    const child = { stdin } as ChildProcessWithoutNullStreams;
+    let observedError: Error | undefined;
+    stdin.once('error', error => { observedError = error; });
+    const closePromise = new Promise<void>(resolve => stdin.once('close', resolve));
+    try {
+      await writeManyJsonLines(child, [{ jsonrpc: '2.0', id: 1, method: 'tools/list' }], Promise.resolve());
+      const pendingErrorListeners = stdin.listenerCount('error');
+      const pipeError = Object.assign(new Error('fixture input closed with pending write'), { code: 'EPIPE' });
+      callbacks[0](pipeError);
+      await closePromise;
+      expect(observedError).toBe(pipeError);
+      expect(pendingErrorListeners).toBe(2);
+      expect(stdin.listenerCount('error')).toBe(0);
+    } finally {
+      stdin.destroy();
+    }
+  });
+
   afterAll(async () => {
     await removeTempRoot(queryTestRunnerRoot);
   });

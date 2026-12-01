@@ -5,6 +5,7 @@ import { ProjectConflictCaptureService } from './project-conflict-capture.servic
 import { AuthService } from './auth.service';
 import { ConflictStorageService } from './conflict-storage.service';
 import { LoggerService } from './logger.service';
+import { ToastService } from './toast.service';
 import { SyncCoordinatorService } from './sync-coordinator.service';
 import { UserSessionService } from './user-session.service';
 import { createProject } from './project-operation.test-harness';
@@ -15,7 +16,8 @@ describe('ProjectConflictCaptureService owner/Auth fence', () => {
     loadSingleProjectFromCloud: vi.fn(), captureConflict: vi.fn(),
     clearActiveConflict: vi.fn(),
   };
-  const conflictStorage = { saveConflict: vi.fn() };
+  const conflictStorage = { saveConflict: vi.fn(), getConflict: vi.fn() };
+  const toast = { warning: vi.fn() };
   const auth = {
     currentUserId: vi.fn((): string | null => identity.ownerUserId),
     captureAuthIdentityFence: vi.fn(() => identity.authFence),
@@ -34,16 +36,42 @@ describe('ProjectConflictCaptureService owner/Auth fence', () => {
     identity.generation = 4;
     identity.authFence = 'fence-a';
     conflictStorage.saveConflict.mockResolvedValue(true);
-    coordinator.captureConflict.mockResolvedValue(undefined);
+    conflictStorage.getConflict.mockResolvedValue(null);
+    coordinator.captureConflict.mockResolvedValue(true);
     const injector = Injector.create({ providers: [
       ProjectConflictCaptureService,
       { provide: SyncCoordinatorService, useValue: coordinator },
       { provide: ConflictStorageService, useValue: conflictStorage },
+      { provide: ToastService, useValue: toast },
       { provide: AuthService, useValue: auth },
       { provide: UserSessionService, useValue: session },
       { provide: LoggerService, useValue: { category: () => ({ debug: vi.fn() }) } },
     ] });
     service = runInInjectionContext(injector, () => injector.get(ProjectConflictCaptureService));
+  });
+
+  it('does not report a captured fallback or clear the active conflict when durable storage rejects it', async () => {
+    conflictStorage.saveConflict.mockResolvedValueOnce(false);
+    coordinator.loadSingleProjectFromCloud.mockResolvedValueOnce(null);
+    expect(await service.captureConflictWithRemoteFallback(createProject())).toBe(false);
+    expect(coordinator.clearActiveConflict).not.toHaveBeenCalled();
+    expect(toast.warning).not.toHaveBeenCalled();
+  });
+
+  it('propagates failed remote publication instead of reporting capture success', async () => {
+    coordinator.captureConflict.mockResolvedValueOnce(false);
+    const project = createProject();
+    expect(await service.captureConflictWithRemoteFallback(project, { ...project, version: 4 })).toBe(false);
+    expect(toast.warning).not.toHaveBeenCalled();
+  });
+
+  it('announces one named pending fallback across repeated captures', async () => {
+    const project = createProject({ name: 'Recovery draft' });
+    coordinator.loadSingleProjectFromCloud.mockResolvedValue(null);
+    expect(await service.captureConflictWithRemoteFallback(project)).toBe(true);
+    conflictStorage.getConflict.mockResolvedValue({ acknowledged: false });
+    expect(await service.captureConflictWithRemoteFallback(project)).toBe(true);
+    expect(toast.warning).toHaveBeenCalledExactlyOnceWith('检测到数据冲突', expect.stringContaining(project.name));
   });
 
   it('same-owner relogin during remote load suppresses conflict save', async () => {

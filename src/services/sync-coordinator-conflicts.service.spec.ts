@@ -5,6 +5,8 @@ import { ProjectDataService, SyncStateService } from '../core-bridge';
 import { ConflictResolutionService } from './conflict-resolution.service';
 import { ConflictStorageService } from './conflict-storage.service';
 import { LoggerService } from './logger.service';
+import { AuthService } from './auth.service';
+import { ToastService } from './toast.service';
 import { SyncCoordinatorConflictService, type ConflictEvent } from './sync-coordinator-conflicts.service';
 
 function createDeferred<T>() {
@@ -34,6 +36,7 @@ function createProject(overrides?: Partial<Project>): Project {
 function createService(options?: {
   saveConflict?: ReturnType<typeof vi.fn>;
   getAllConflicts?: ReturnType<typeof vi.fn>;
+  getConflict?: ReturnType<typeof vi.fn>;
 }) {
   const syncStateService = {
     syncState: vi.fn(() => ({
@@ -47,9 +50,14 @@ function createService(options?: {
     saveConflict: options?.saveConflict ?? vi.fn().mockResolvedValue(true),
     getAllConflicts: options?.getAllConflicts ?? vi.fn().mockResolvedValue([]),
   };
+  const toast = { warning: vi.fn() };
+  const auth = { currentUserId: vi.fn(() => 'user-1') };
+  if (options?.getConflict) Object.assign(conflictStorage, { getConflict: options.getConflict });
   const injector = Injector.create({
     providers: [
       SyncCoordinatorConflictService,
+      { provide: ToastService, useValue: toast },
+      { provide: AuthService, useValue: auth },
       { provide: ConflictStorageService, useValue: conflictStorage },
       {
         provide: ConflictResolutionService,
@@ -78,11 +86,44 @@ function createService(options?: {
   return {
     service: runInInjectionContext(injector, () => injector.get(SyncCoordinatorConflictService)),
     conflictStorage,
-    syncStateService,
+    syncStateService, toast, auth,
   };
 }
 
 describe('SyncCoordinatorConflictService', () => {
+  it('announces capture once across repeated unresolved batches and re-arms after resolution', async () => {
+    const getConflict = vi.fn().mockResolvedValue(null);
+    const h = createService({ getConflict });
+    const local = createProject({ name: 'Named local draft' });
+    await h.service.captureConflict(local, undefined, 'user-1');
+    getConflict.mockResolvedValue({ acknowledged: false });
+    await h.service.captureConflict(local, undefined, 'user-1');
+    expect(h.conflictStorage.saveConflict).toHaveBeenCalledTimes(2);
+    expect(h.toast.warning).toHaveBeenCalledExactlyOnceWith('检测到数据冲突', expect.stringContaining(local.name));
+    getConflict.mockResolvedValue(null);
+    await h.service.captureConflict(local, undefined, 'user-1');
+    expect(h.toast.warning).toHaveBeenCalledTimes(2);
+  });
+
+  it('announces only confirmed durable captures and preserves the failed save result', async () => {
+    const h = createService({ saveConflict: vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true) });
+    expect(await h.service.captureConflict(createProject(), undefined, 'user-1')).toBe(false);
+    expect(h.toast.warning).not.toHaveBeenCalled();
+    expect(await h.service.captureConflict(createProject(), undefined, 'user-1')).toBe(true);
+    expect(h.toast.warning).toHaveBeenCalledOnce();
+  });
+
+  it('suppresses publication and notification when owner changes during durable capture', async () => {
+    const pending = createDeferred<boolean>();
+    const h = createService({ saveConflict: vi.fn(() => pending.promise) });
+    const processing = h.service.publishConflict(createProject(), createProject({ version: 3 }), 'user-1');
+    h.auth.currentUserId.mockReturnValue('another-owner');
+    pending.resolve(true);
+    expect(await processing).toBe(false);
+    expect(h.toast.warning).not.toHaveBeenCalled();
+    expect(h.syncStateService.setConflict).not.toHaveBeenCalled();
+  });
+
   it('publishConflict 应等待冲突隔离区保存完成后再发布 active conflict', async () => {
     const saveConflict = createDeferred<boolean>();
     const localProject = createProject({ name: 'Local', version: 2 });

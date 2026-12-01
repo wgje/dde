@@ -3,12 +3,13 @@ import { ActionQueueService } from '../../services/action-queue.service';
 import { SyncStateService } from '../core/services/sync/sync-state.service';
 import { RetryQueueService } from '../core/services/sync/retry-queue.service';
 import { AuthService } from '../../services/auth.service';
-import { ConflictStorageService } from '../../services/conflict-storage.service';
+import { ConflictStorageService, type ConflictRecord } from '../../services/conflict-storage.service';
 import { ProjectOperationService } from '../../services/project-operation.service';
 import { SyncCoordinatorService } from '../../services/sync-coordinator.service';
-import { ConflictAutoResolverService } from '../../services/conflict-auto-resolver.service';
+import { ConflictAutoResolverService, type AutoResolutionReport } from '../../services/conflict-auto-resolver.service';
 import { ToastService } from '../../services/toast.service';
 import { ProjectStore } from '../core/state/stores';
+import type { Task } from '../../models';
 
 /** Every Dashboard dependency is local to one preview; no root service is instantiated. */
 @Injectable()
@@ -21,26 +22,44 @@ export class DemoDashboardMemoryService {
   readonly conflictCount = signal(0);
   readonly hasUnresolvedConflicts = computed(() => this.conflictCount() > 0);
   readonly message = signal('');
+  private conflict: ConflictRecord | null = null;
   readonly syncState = signal({ isOnline: true, isSyncing: false, syncError: null, backgroundSyncNotice: null, cloudSyncPausedReason: null, offlineMode: false });
 
   reset(state: string): void {
     this.queueSize.set(state === 'queue' ? 2 : 0);
     this.message.set('');
+    this.conflict = state === 'conflicts' ? createConflictFixture() : null;
+    this.conflictCount.set(this.conflict ? 1 : 0);
+    this.currentUserId.set(this.conflict?.ownerUserId ?? null);
   }
   async processQueue(): Promise<void> { this.queueSize.set(0); }
-  async getAllConflicts(): Promise<never[]> { return []; }
-  async getConflict(): Promise<null> { return null; }
-  async deleteConflict(): Promise<boolean> { return true; }
-  async refreshConflictCount(): Promise<void> { this.conflictCount.set(0); }
-  getProject(): undefined { return undefined; }
-  async resolveConflict(): Promise<boolean> { return false; }
-  async resolveConflictWithPlan(): Promise<boolean> { return false; }
+  async getAllConflicts(): Promise<ConflictRecord[]> { return this.conflict ? [structuredClone(this.conflict)] : []; }
+  async getConflict(projectId: string): Promise<ConflictRecord | null> {
+    return this.conflict?.projectId === projectId ? structuredClone(this.conflict) : null;
+  }
+  async deleteConflict(projectId: string): Promise<boolean> { return this.resolveConflict(projectId); }
+  async refreshConflictCount(): Promise<void> { this.conflictCount.set(this.conflict ? 1 : 0); }
+  getProject(projectId: string) { return this.conflict?.projectId === projectId ? this.conflict.localProject : undefined; }
+  async resolveConflict(projectId: string): Promise<boolean> {
+    if (this.conflict?.projectId !== projectId) return false;
+    this.conflict = null; this.conflictCount.set(0); return true;
+  }
+  async resolveConflictWithPlan(projectId: string): Promise<boolean> { return this.resolveConflict(projectId); }
   async resyncActiveProject(): Promise<{ success: boolean; conflictDetected: boolean; message: string }> {
     this.queueSize.set(0);
     return { success: true, conflictDetected: false, message: '演示队列已清空，没有发送网络请求。' };
   }
   async captureConflict(): Promise<null> { return null; }
-  analyze(): never { throw new Error('Conflict scenarios are not part of the Dashboard normal preview.'); }
+  analyze(projectId: string, local: Task[], remote: Task[]): AutoResolutionReport {
+    const recommendations = local.map(task => ({
+      taskId: task.id, title: task.title, recommendation: 'remote' as const, confidence: 'auto' as const,
+      reason: '演示：云端包含更新内容', reasoning: ['按任务比较，本例保留云端内容'],
+      localTime: task.updatedAt, remoteTime: remote.find(item => item.id === task.id)?.updatedAt,
+      conflictedFields: ['title'],
+    }));
+    return { projectId, recommendations, autoCount: recommendations.length, suggestCount: 0,
+      manualCount: 0, generatedAt: new Date().toISOString(), overallSuggestion: '1 个任务可以按建议处理，5 条记录保留为历史证据。' };
+  }
   retryDeadLetter(): void { /* no failed-operation fixture */ }
   dismissDeadLetter(): void { /* no failed-operation fixture */ }
   clearDeadLetterQueue(): void { this.deadLetterSize.set(0); this.deadLetterQueue.set([]); }
@@ -49,6 +68,28 @@ export class DemoDashboardMemoryService {
   error(title: string, body = ''): void { this.message.set(`${title} ${body}`.trim()); }
   warning(title: string, body = ''): void { this.message.set(`${title} ${body}`.trim()); }
   info(title: string, body = ''): void { this.message.set(`${title} ${body}`.trim()); }
+}
+
+function createConflictFixture(): ConflictRecord {
+  const projectId = crypto.randomUUID();
+  const ownerUserId = crypto.randomUUID();
+  const now = new Date().toISOString();
+  const localTime = new Date(Date.now() - 120_000).toISOString();
+  const local: Task = { id: crypto.randomUUID(), title: '待确认的本地编辑', content: '本地内容仍然保留',
+    stage: 0, parentId: null, order: 0, rank: 0, status: 'active', x: 0, y: 0,
+    displayId: '1', createdDate: localTime, updatedAt: localTime };
+  const remote: Task = { ...local, title: '云端保存的更新内容', content: '另一端确认的内容', updatedAt: now };
+  const localProject = { id: projectId, name: '同步冲突示例', description: '', createdDate: localTime,
+    updatedAt: localTime, version: 34, tasks: [local], connections: [] };
+  return { projectId, ownerUserId, localProject,
+    remoteProject: { ...localProject, tasks: [remote], updatedAt: now }, remoteSnapshotFresh: true,
+    conflictedAt: now, localVersion: 34, remoteVersion: 34, reason: 'version_mismatch', acknowledged: false,
+    operationConflicts: Array.from({ length: 5 }, () => ({
+      entityType: 'task', entityId: local.id, projectId, actionType: 'task:update',
+      operationId: crypto.randomUUID(), localEntity: { ...local }, code: 'TASK_REMOTE_NEWER',
+      message: '云端任务比本次提交的本地基线更新', conflictedAt: now, reason: 'remote-newer',
+    })),
+  };
 }
 
 export const DEMO_DASHBOARD_PROVIDERS: Provider[] = [

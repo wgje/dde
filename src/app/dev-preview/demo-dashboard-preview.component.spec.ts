@@ -1,11 +1,13 @@
 import { TestBed } from '@angular/core/testing';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { By } from '@angular/platform-browser';
 import { DashboardModalComponent } from '../shared/modals/dashboard-modal.component';
+import { ConflictTaskDiffComponent } from '../shared/components/conflict-task-diff.component';
 import { DemoDashboardPreviewComponent } from './demo-dashboard-preview.component';
+import { DemoDashboardMemoryService } from './demo-dashboard-preview.providers';
 
 async function render(state: string) {
-  await TestBed.configureTestingModule({ imports: [DemoDashboardPreviewComponent] }).compileComponents();
+  await TestBed.configureTestingModule({ imports: [DemoDashboardPreviewComponent], errorOnUnknownProperties: true, errorOnUnknownElements: true }).compileComponents();
   const fixture = TestBed.createComponent(DemoDashboardPreviewComponent);
   fixture.componentRef.setInput('state', state);
   fixture.detectChanges();
@@ -15,7 +17,55 @@ async function render(state: string) {
 }
 
 describe('DemoDashboardPreviewComponent', () => {
-  afterEach(() => TestBed.resetTestingModule());
+  const diffDefinition = (ConflictTaskDiffComponent as unknown as {
+    ɵcmp: { inputs: Record<string, unknown>; outputs: Record<string, string> };
+  }).ɵcmp;
+  let originalInputs: Record<string, unknown>;
+  let originalOutputs: Record<string, string>;
+  beforeEach(() => {
+    // Vitest JIT does not run Angular's signal input/output compiler transform.
+    originalInputs = diffDefinition.inputs; originalOutputs = diffDefinition.outputs;
+    diffDefinition.inputs = { ...originalInputs };
+    for (const name of ['localTasks', 'remoteTasks', 'selectable', 'recommendations']) {
+      diffDefinition.inputs[name] = [name, 1, null];
+    }
+    diffDefinition.outputs = { ...originalOutputs, selectionChange: 'selectionChange' };
+  });
+  afterEach(() => {
+    TestBed.resetTestingModule();
+    diffDefinition.inputs = originalInputs; diffDefinition.outputs = originalOutputs;
+  });
+
+  it('mounts actionable conflict provenance immediately and resolves only the memory fixture', async () => {
+    const fixture = await render('conflicts');
+    expect(fixture.debugElement.query(By.directive(DashboardModalComponent))).toBeTruthy();
+    expect(fixture.componentInstance.memory.conflictCount()).toBe(1);
+    const diff = fixture.debugElement.query(By.directive(ConflictTaskDiffComponent));
+    expect(diff).toBeTruthy();
+    expect(diff.componentInstance.localTasks()).toHaveLength(1);
+    expect(diff.componentInstance.remoteTasks()).toHaveLength(1);
+    expect(fixture.nativeElement.textContent).toContain('1 个对象');
+    expect(fixture.nativeElement.textContent).toContain('5 条记录');
+    expect(fixture.nativeElement.textContent).toContain('项任务');
+    const network = vi.spyOn(globalThis, 'fetch');
+    const storageWrite = vi.spyOn(Storage.prototype, 'setItem');
+    const button = Array.from(fixture.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>)
+      .find(item => item.textContent?.trim() === '云端覆盖本地');
+    expect(button).toBeTruthy();
+    button!.click();
+    await fixture.whenStable(); fixture.detectChanges();
+    expect(fixture.componentInstance.memory.conflictCount()).toBe(0);
+    expect(network).not.toHaveBeenCalled(); expect(storageWrite).not.toHaveBeenCalled();
+    network.mockRestore(); storageWrite.mockRestore();
+  });
+
+  it('opens the resolved result without performing a resolution action', async () => {
+    const action = vi.spyOn(DemoDashboardMemoryService.prototype, 'resolveConflict');
+    const fixture = await render('resolved');
+    expect(fixture.debugElement.query(By.directive(DashboardModalComponent))).toBeTruthy();
+    expect(fixture.componentInstance.memory.conflictCount()).toBe(0);
+    expect(action).not.toHaveBeenCalled(); action.mockRestore();
+  });
 
   it('mounts the real dashboard status tab with local-only normal state', async () => {
     const fixture = await render('status');

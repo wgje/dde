@@ -172,6 +172,48 @@ describe('DashboardModalComponent conflict resolution', () => {
     component = runInInjectionContext(injector, () => new DashboardModalComponent());
   });
 
+  it('uses the current remote project snapshot instead of historical operation evidence', async () => {
+    const current = createTask('task-1', 'Current cloud task', '2026-12-01T10:00:00.000Z');
+    const historical = createTask('task-1', 'Historical cloud task', '2026-12-01T09:00:00.000Z');
+    const local = createTask('task-1', 'Local edit', '2026-12-01T09:30:00.000Z');
+    const base = createConflictRecord(true);
+    conflictStorageMock.getAllConflicts.mockResolvedValueOnce([{
+      ...base,
+      remoteProject: { ...base.remoteProject, tasks: [current] },
+      operationConflicts: [{
+        actionType: 'task:update', entityType: 'task', entityId: 'task-1', projectId: 'proj-1',
+        operationId: 'old-attempt', localEntity: local, remoteEntity: historical,
+        message: 'Version conflict', conflictedAt: '2026-12-01T09:31:00.000Z', reason: 'remote-newer',
+      }],
+    }]);
+    await component.loadConflicts();
+    expect(component.conflictItems()[0].remoteTasks).toEqual([current]);
+  });
+
+  it('explains missing per-attempt snapshots and separates objects from attempt history', async () => {
+    const remote = createTask('task-1', 'Current cloud task', '2026-12-01T10:00:00.000Z');
+    const local = createTask('task-1', 'Local edit', '2026-12-01T09:30:00.000Z');
+    const base = createConflictRecord(true);
+    conflictStorageMock.getAllConflicts.mockResolvedValueOnce([{
+      ...base,
+      remoteProject: { ...base.remoteProject, tasks: [remote] },
+      operationConflicts: ['attempt-1', 'attempt-2'].map(operationId => ({
+        actionType: 'task:update', entityType: 'task', entityId: 'task-1', projectId: 'proj-1',
+        operationId, localEntity: local, message: 'Version conflict',
+        conflictedAt: '2026-12-01T09:31:00.000Z', reason: 'remote-newer',
+      })),
+    }]);
+    await component.loadConflicts();
+    const item = component.conflictItems()[0];
+    expect(item.operationConflictSummaries).toHaveLength(2);
+    expect(item).toMatchObject({ operationConflictEntityCount: 1 });
+    expect(item.operationConflictSummaries[0]).toMatchObject({
+      remoteSummary: 'Current cloud task', operationId: 'attempt-1',
+      conflictedAt: '2026-12-01T09:31:00.000Z',
+    });
+    expect(item.operationConflictSummaries[0]).toHaveProperty('snapshotNote');
+  });
+
   it('loadConflicts 应把 task 操作级冲突证据映射到任务差异数据源', async () => {
     const localTask = createTask('task-1', '本地标题', '2026-03-30T00:05:00.000Z');
     const remoteTask = createTask('task-1', '云端标题', '2026-03-30T00:10:00.000Z');
@@ -237,7 +279,7 @@ describe('DashboardModalComponent conflict resolution', () => {
         message: string;
       }>;
     }>;
-    expect(conflict.operationConflictSummaries).toEqual([
+    expect(conflict.operationConflictSummaries).toMatchObject([
       {
         id: 'op-conn-1',
         actionLabel: '更新关联',

@@ -70,6 +70,7 @@ describe('ActionQueueProjectProcessorsService', () => {
     transitionLocalHandoffStrictlyForOwner: vi.fn(),
     activateLocalHandoffStrictlyForOwner: vi.fn().mockResolvedValue({ status: 'committed' }),
     removeCompletedLocalHandoffStrictlyForOwner: vi.fn().mockResolvedValue({ status: 'committed' }),
+    settleResolvedProjectDeadLetters: vi.fn().mockResolvedValue(true),
     processQueue: vi.fn().mockResolvedValue(undefined),
   };
   const logger = { warn: vi.fn(), error: vi.fn(), info: vi.fn(), debug: vi.fn() };
@@ -634,6 +635,70 @@ describe('ActionQueueProjectProcessorsService', () => {
     expect(await processor('project:update')(action)).toEqual(expect.objectContaining({ outcome: 'defer-retry' }));
     expect(toast.warning).not.toHaveBeenCalled();
     expect(actionQueue.markActionSyncedRemotely).not.toHaveBeenCalled();
+  });
+
+  it('transfers a terminal entity-conflict batch durably instead of retrying the parent project', async () => {
+    const project = createProject({ id: 'proj-terminal-entity-conflicts', pendingSync: true, syncSource: 'synced' });
+    const action = projectAction('update', project);
+    const original = structuredClone(action);
+    projectSave.save.mockResolvedValueOnce({
+      success: false,
+      projectPushed: true,
+      failedTaskIds: ['task-conflict-a'],
+      retryEnqueued: [],
+      hasTerminalConflicts: true,
+      partialRetryHandoff: false,
+      failureReason: 'project batch sync finished with terminal conflicts',
+    });
+
+    expect(await processor('project:update')(action)).toBe(true);
+    expect(conflictStorage.saveConflict).toHaveBeenCalledWith(expect.objectContaining({
+      ownerUserId: 'user-1', localProject: project,
+    }));
+    expect(actionQueue.failRetry).not.toHaveBeenCalled();
+    expect(actionQueue.moveToDeadLetter).not.toHaveBeenCalled();
+    expect(actionQueue.markActionSyncedRemotely).not.toHaveBeenCalled();
+    expect(action).toEqual(original);
+  });
+
+  it.each(['reject', 'throw'] as const)('keeps terminal entity-conflict intent when durable evidence %s fails', async mode => {
+    const project = createProject({ id: 'proj-terminal-evidence-failed', pendingSync: true, syncSource: 'synced' });
+    const action = projectAction('update', project);
+    const original = structuredClone(action);
+    projectSave.save.mockResolvedValueOnce({
+      success: false, projectPushed: true, hasTerminalConflicts: true, partialRetryHandoff: false,
+      failedTaskIds: ['task-conflict-a'], retryEnqueued: [],
+    });
+    if (mode === 'throw') conflictStorage.saveConflict.mockRejectedValueOnce(new Error('storage blocked'));
+    else conflictStorage.saveConflict.mockResolvedValueOnce(false);
+
+    expect(await processor('project:update')(action)).toEqual(expect.objectContaining({
+      outcome: 'defer-retry',
+      error: expect.objectContaining({ code: 'SYNC_PROJECT_CONFLICT_PERSISTENCE_PENDING' }),
+    }));
+    expect(actionQueue.failRetry).not.toHaveBeenCalled();
+    expect(actionQueue.moveToDeadLetter).not.toHaveBeenCalled();
+    expect(actionQueue.markActionSyncedRemotely).not.toHaveBeenCalled();
+    expect(action).toEqual(original);
+  });
+
+  it('keeps an unresolved mixed terminal-conflict batch deferred after evidence is durable', async () => {
+    const project = createProject({ id: 'proj-mixed-terminal-conflicts', pendingSync: true, syncSource: 'synced' });
+    const action = projectAction('update', project);
+    const original = structuredClone(action);
+    projectSave.save.mockResolvedValueOnce({
+      success: false, projectPushed: true, hasTerminalConflicts: true, partialRetryHandoff: true,
+      failedTaskIds: ['task-conflict-a', 'task-not-handed-off'], retryEnqueued: [],
+    });
+
+    expect(await processor('project:update')(action)).toEqual(expect.objectContaining({
+      outcome: 'defer-retry',
+      error: expect.objectContaining({ code: 'SYNC_RETRY_HANDOFF_PENDING' }),
+    }));
+    expect(conflictStorage.saveConflict).toHaveBeenCalledOnce();
+    expect(actionQueue.failRetry).not.toHaveBeenCalled();
+    expect(actionQueue.markActionSyncedRemotely).not.toHaveBeenCalled();
+    expect(action).toEqual(original);
   });
 
   it('project:update terminal 失败应进入死信并停止重试', async () => {

@@ -6,6 +6,8 @@ const crypto = require('node:crypto');
 const { createRequire } = require('node:module');
 const predecessor = require('./codegraph-nanoflow-overlay-v1-schema.cjs');
 const currentGraph = require('./codegraph-nanoflow-overlay-current-graph.cjs');
+const currentSupabaseAndroid = require('./codegraph-nanoflow-overlay-current-supabase-android.cjs');
+const currentTypescript = require('./codegraph-nanoflow-overlay-current-typescript.cjs');
 const currentContract = require('../contracts/codegraph-overlay-current-schema.json');
 const currentGeneration = require('../contracts/codegraph-overlay-current-generation.json');
 const predecessorGeneration = require('../contracts/codegraph-overlay-generation-v1.json');
@@ -22,7 +24,9 @@ vm.runInNewContext(fs.readFileSync(schemaPath, 'utf8'), {
   Buffer, Intl, Map, Object, Set, Symbol, TextDecoder, Uint8Array, process,
   module: isolatedModule, exports: isolatedModule.exports,
   require: request => request === '../contracts/codegraph-nanoflow-overlay-v1.json' ? currentContract
-    : request === './codegraph-nanoflow-overlay-v1-schema-graph.cjs' ? currentGraph.descriptor : baseRequire(request),
+    : request === './codegraph-nanoflow-overlay-v1-schema-graph.cjs' ? currentGraph.descriptor
+    : request === './codegraph-nanoflow-overlay-v1-schema-supabase-android.cjs' ? currentSupabaseAndroid
+    : request === './codegraph-nanoflow-overlay-v1-schema-typescript.cjs' ? currentTypescript : baseRequire(request),
 }, { filename: schemaPath });
 const current = isolatedModule.exports;
 if (current.OVERLAY_V1_SCHEMA_DIGEST !== currentContract.schemaDigest) throw new Error('current-schema-runtime-digest-mismatch');

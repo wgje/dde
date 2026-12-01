@@ -1,3 +1,4 @@
+import { assertProjectConflictResolutionArchives, createProjectConflictResolutionArchive, projectConflictResolutionEvidence, selectProjectConflictResolutionSources, verifyProjectConflictResolutionArchive, type ProjectConflictResolutionArchive, type ProjectConflictResolutionSettlementInput } from './project-conflict-resolution-settlement.helpers';
 import type { FocusSessionRecord } from '../models/parking-dock';
 import type { DeadLetterItem, FocusSessionPayload } from './action-queue.types';
 import { canonicalizePersistedValue } from './action-queue-identity.helpers';
@@ -26,6 +27,8 @@ export interface FocusConflictArchiveRecord {
   schemaVersion: 1;
   ownerUserId: string;
   archives: FocusConflictArchive[];
+  /** Independent project decisions share the existing atomic archive/export envelope. */
+  projectResolutions?: ProjectConflictResolutionArchive[];
 }
 interface DeadLetterRecord {
   id: string;
@@ -137,6 +140,7 @@ export function assertFocusConflictArchiveRecordShape(
   if (!isRecord(value) || value['id'] !== getFocusConflictArchiveRecordId(ownerUserId)
     || value['ownerUserId'] !== ownerUserId || value['kind'] !== 'focus-conflict-archive'
     || value['schemaVersion'] !== 1 || !Array.isArray(value['archives'])) throw new Error('Invalid Focus archive');
+  assertProjectConflictResolutionArchives(value['projectResolutions'], ownerUserId);
   const identities = new Set<string>(); const ids = new Set<string>();
   for (const candidate of value['archives']) {
     if (!isRecord(candidate) || !isRecord(candidate['item']) || !isRecord(candidate['remoteEvidence'])) throw new Error('Invalid Focus archive entry');
@@ -169,6 +173,7 @@ export async function decodeFocusConflictArchiveRecord(
       throw new Error('Focus archive digest mismatch');
     }
   }
+  for (const entry of value.projectResolutions ?? []) await verifyProjectConflictResolutionArchive(entry);
   return structuredClone(value);
 }
 
@@ -247,7 +252,7 @@ export async function archiveFocusConflictInDatabase(
         && identityKey(options.ownerUserId, value) === entry.identityKey);
       if (source.length === 0) return { status: 'rejected', reason: 'source-missing' };
       if (source.some(value => signature(value) !== signature(item))) return { status: 'rejected', reason: 'identity-conflict' };
-      const nextArchive: FocusConflictArchiveRecord = { id: options.archiveRecordId, kind: 'focus-conflict-archive',
+      const nextArchive: FocusConflictArchiveRecord = { ...snapshot.archiveRecord, id: options.archiveRecordId, kind: 'focus-conflict-archive',
         schemaVersion: 1, ownerUserId: options.ownerUserId, archives: [...(snapshot.archiveRecord?.archives ?? []), entry] };
       const deadLetters = current.filter(value => signature(value) !== signature(item));
       const nextDeadLetters: DeadLetterRecord = { ...snapshot.deadLetters, id: options.deadLetterId,
@@ -280,4 +285,54 @@ export async function backupDeadLettersWithFocusArchives(db: IDBDatabase, option
     return result === 'committed';
   }
   return false;
+}
+
+export type ProjectConflictResolutionArchiveResult =
+  | { status: 'committed'; record: FocusConflictArchiveRecord | null; deadLetters: DeadLetterItem[]; retainedActionIds: string[] }
+  | { status: 'unproven' | 'owner-stale' | 'storage-failed' };
+
+/** Archive superseded failed intentions atomically; never label their original RPC successful. */
+export async function archiveResolvedProjectConflictsInDatabase(
+  db: IDBDatabase, options: StoreOptions, input: ProjectConflictResolutionSettlementInput,
+  isCurrent: () => boolean, additionalDeadLetters: DeadLetterItem[] = [],
+): Promise<ProjectConflictResolutionArchiveResult> {
+  const evidence = projectConflictResolutionEvidence(input);
+  if (!evidence || evidence.ownerUserId !== options.ownerUserId) return { status: 'unproven' };
+  try {
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      if (!isCurrent()) return { status: 'owner-stale' };
+      const snapshot = await readSnapshot(db, options);
+      const merged = [...new Map([...(snapshot.deadLetters?.deadLetters ?? []), ...additionalDeadLetters]
+        .map(item => [canonicalizePersistedValue(item), item])).values()];
+      const current = withoutArchived(merged, snapshot.archiveRecord);
+      const selected: ProjectConflictResolutionArchive[] = [];
+      const { sources, retainedActionIds } = selectProjectConflictResolutionSources(current, evidence);
+      for (const source of sources) {
+        const entry = await createProjectConflictResolutionArchive(source.item, evidence, source.copies);
+        if (selected.some(previous => previous.identityKey === entry.identityKey)) return { status: 'storage-failed' };
+        selected.push(entry);
+      }
+      if (!selected.length) return { status: 'committed', record: snapshot.archiveRecord ?? null,
+        deadLetters: current, retainedActionIds };
+      const nextArchive: FocusConflictArchiveRecord = { ...snapshot.archiveRecord,
+        id: options.archiveRecordId, kind: 'focus-conflict-archive', schemaVersion: 1,
+        ownerUserId: options.ownerUserId, archives: snapshot.archiveRecord?.archives ?? [],
+        projectResolutions: [...(snapshot.archiveRecord?.projectResolutions ?? []), ...selected] };
+      const deadLetters = withoutArchived(current, nextArchive);
+      const nextDeadLetters: DeadLetterRecord = { ...snapshot.deadLetters, id: options.deadLetterId,
+        ownerUserId: options.ownerUserId, deadLetters, savedAt: new Date().toISOString() };
+      const committed = await compareAndWrite(db, options, snapshot, nextDeadLetters, nextArchive, isCurrent);
+      if (committed === 'retry') continue;
+      if (committed !== 'committed') return { status: committed };
+      const readback = await readSnapshot(db, options);
+      for (const entry of selected) {
+        const observed = readback.archiveRecord?.projectResolutions?.find(value => value.archiveId === entry.archiveId);
+        if (canonicalizePersistedValue(observed) !== canonicalizePersistedValue(entry)) return { status: 'storage-failed' };
+      }
+      const remaining = readback.deadLetters?.deadLetters ?? [];
+      if (withoutArchived(remaining, readback.archiveRecord).length !== remaining.length) return { status: 'storage-failed' };
+      return { status: 'committed', record: readback.archiveRecord ?? null, deadLetters: remaining, retainedActionIds };
+    }
+  } catch { /* Source remains recoverable unless the archive and removal both committed. */ }
+  return { status: 'storage-failed' };
 }

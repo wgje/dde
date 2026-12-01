@@ -135,6 +135,29 @@ describe('validate-codegraph-overlay-docs', { timeout: 30_000 }, () => {
     }
   });
 
+  it('accepts generated route-target nodes and still rejects unknown node relations', () => {
+    const root = makeFixture();
+    const overlayPath = path.join(root, '.codegraph', 'nanoflow-overlay.json');
+    const overlay = JSON.parse(fs.readFileSync(overlayPath, 'utf8')) as {
+      graph: { nodes: Array<Record<string, unknown>> };
+    };
+    overlay.graph.nodes[0].metadata = { relation: 'route-target' };
+    fs.writeFileSync(overlayPath, JSON.stringify(overlay, null, 2));
+
+    const accepted = runValidator(root);
+
+    expect(accepted.status, accepted.stderr || accepted.stdout).toBe(0);
+    expect(accepted.stdout).toContain('CodeGraph overlay documentation validation passed');
+
+    overlay.graph.nodes[0].metadata = { relation: 'route-target-undocumented-fixture' };
+    fs.writeFileSync(overlayPath, JSON.stringify(overlay, null, 2));
+
+    const rejected = runValidator(root);
+
+    expect(rejected.status).toBe(1);
+    expect(rejected.stderr).toContain('relation route-target-undocumented-fixture is not registered');
+  });
+
   it('fails when project semantic relations or required metadata are not registered', () => {
     const root = makeFixture();
     const overlayPath = path.join(root, '.codegraph', 'nanoflow-overlay.json');

@@ -59,6 +59,8 @@ function makeFreshMcpProject(): string {
     path.join('lib', 'codegraph-overlay-current-receipt.cjs'),
     path.join('lib', 'codegraph-overlay-current-schema.cjs'),
     path.join('lib', 'codegraph-nanoflow-overlay-current-graph.cjs'),
+    path.join('lib', 'codegraph-nanoflow-overlay-current-supabase-android.cjs'),
+    path.join('lib', 'codegraph-nanoflow-overlay-current-typescript.cjs'),
     path.join('lib', 'codegraph-nanoflow-overlay-metadata-v1-graph.cjs'),
     path.join('lib', 'codegraph-overlay-generation-format.cjs'),
     path.join('lib', 'codegraph-overlay-native-codeblock-evidence.mjs'),

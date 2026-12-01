@@ -198,9 +198,9 @@
                       }
                     </div>
                     <div class="text-[10px] text-stone-400 dark:text-stone-500 whitespace-nowrap flex items-center gap-2">
-                      <span>本地 {{ conflict.localTaskCount }}</span>
+                      <span>本地 {{ conflict.localTaskCount }} 项任务</span>
                       <span>·</span>
-                      <span>云端 {{ conflict.remoteTaskCount }}</span>
+                      <span>云端 {{ conflict.remoteTaskCount }} 项任务</span>
                       <span>·</span>
                       <span>{{ formatRelativeTime(conflict.conflictedAt) }}</span>
                     </div>
@@ -308,7 +308,7 @@
                   <div class="border-b border-amber-100 bg-amber-50/60 px-3 py-2 dark:border-amber-800/50 dark:bg-amber-900/20">
                     <div class="mb-2 flex items-center justify-between gap-2">
                       <span class="text-[10px] font-semibold text-amber-800 dark:text-amber-200">操作级冲突证据</span>
-                      <span class="text-[9px] text-amber-600 dark:text-amber-300">{{ conflict.operationConflictSummaries.length }} 项</span>
+                      <span class="text-[9px] text-amber-600 dark:text-amber-300">{{ conflict.operationConflictEntityCount }} 个对象 · {{ conflict.operationConflictSummaries.length }} 条记录</span>
                     </div>
                     <div class="space-y-2">
                       @for (summary of conflict.operationConflictSummaries; track summary.id) {
@@ -327,6 +327,11 @@
                               <span class="break-words">{{ summary.remoteSummary }}</span>
                             </div>
                           </div>
+                          <p class="mt-1 break-words text-stone-500 dark:text-stone-400">{{ summary.snapshotNote }}</p>
+                          <p class="mt-1 break-words text-stone-500 dark:text-stone-400" [title]="summary.conflictedAt">
+                            记录于 {{ formatRelativeTime(summary.conflictedAt) }}
+                            @if (summary.operationId) { <span [title]="summary.operationId"> · 操作 {{ summary.operationId.slice(0, 12) }}</span> }
+                          </p>
                           <p class="mt-1 break-words text-stone-500 dark:text-stone-400">{{ summary.message }}</p>
                         </div>
                       }

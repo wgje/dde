@@ -1,3 +1,6 @@
+import { isResolvedProjectConflictSource, type ProjectConflictResolutionArchive } from './project-conflict-resolution-settlement.helpers';
+import { projectArchiveJsonValue } from './project-conflict-archive-json.helpers';
+import type { QueuedAction } from './action-queue.types';
 import type { FocusConflictArchiveRecord } from './focus-conflict-archive.helpers';
 import { canonicalizePersistedValue } from './action-queue-identity.helpers';
 import { getQueuedActionOperationIdentity } from './action-queue-outbox-normalization.helpers';
@@ -11,22 +14,24 @@ function aliases(action: Row): string[] {
   return [...(operation ? [`operation:${operation}`] : []),
     ...(typeof action['id'] === 'string' ? [`action:${action['id']}`] : [])];
 }
-function material(action: Row): string {
-  return canonicalizePersistedValue({ type: action['type'], entityType: action['entityType'],
-    entityId: action['entityId'], payload: action['payload'] });
+function material(action: Row, json = false): string {
+  const value = { type: action['type'], entityType: action['entityType'],
+    entityId: action['entityId'], payload: action['payload'] };
+  return canonicalizePersistedValue(json ? projectArchiveJsonValue(value) : value);
 }
 
 /** Match stable operation identity and business material, independent of retry/sync-state normalization. */
 export function filterArchivedFocusActions<T>(items: readonly T[], archive: FocusConflictArchiveRecord | null): T[] {
-  if (!archive?.archives.length) return [...items];
-  const archived = new Map<string, { signature: string; operation: string | null }>();
-  for (const entry of archive.archives) {
+  if (!archive || (!archive.archives.length && !archive.projectResolutions?.length)) return [...items];
+  const archived = new Map<string, { signature: string; operation: string | null; project?: ProjectConflictResolutionArchive }>();
+  for (const entry of [...archive.archives, ...(archive.projectResolutions ?? [])]) {
     const action = entry.item.action as unknown as Row;
+    const project = entry.decision === 'superseded-by-user-conflict-resolution' ? entry : undefined;
     for (const alias of aliases(action)) {
-      const signature = material(action);
+      const signature = material(action, !!project);
       if (archived.has(alias) && (archived.get(alias)?.signature !== signature
         || archived.get(alias)?.operation !== getQueuedActionOperationIdentity(action['operationId']))) throw new Error('Focus archive action identity conflict');
-      archived.set(alias, { signature, operation: getQueuedActionOperationIdentity(action['operationId']) });
+      archived.set(alias, { signature, operation: getQueuedActionOperationIdentity(action['operationId']), project });
     }
   }
   return items.filter(item => {
@@ -34,11 +39,16 @@ export function filterArchivedFocusActions<T>(items: readonly T[], archive: Focu
     if (!action) return true;
     const matches = aliases(action).flatMap(alias => archived.has(alias) ? [archived.get(alias)!] : []);
     if (matches.length === 0) return true;
-    if (matches.some(entry => entry.signature !== material(action)
+    if (matches.some(entry => entry.signature !== material(action, !!entry.project)
       || entry.operation !== getQueuedActionOperationIdentity(action['operationId']))) {
       throw new Error('Focus archive action identity has different payload; refusing replay');
     }
-    return false;
+    // A later local commit sharing the old operation is new, unproven intent.
+    // Retry counters and failure timestamps may lag; they do not change business intent.
+    return matches.some(entry => entry.project && !isResolvedProjectConflictSource({
+      action: action as unknown as QueuedAction,
+      failedAt: entry.project.item.failedAt, reason: entry.project.item.reason,
+    }, entry.project.resolutionEvidence));
   });
 }
 

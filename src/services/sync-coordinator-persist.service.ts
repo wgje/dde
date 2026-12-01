@@ -749,15 +749,11 @@ export class SyncCoordinatorPersistService {
   ): Promise<PersistOutcome> {
     this.logger.warn('检测到数据冲突，展示冲突解决界面', { projectId: project.id });
     const localProject = { ...project, updatedAt: now };
-    if (result.remoteData) {
-      this.conflictCoordinator.publishConflict(localProject, result.remoteData, authContext.userId);
-      return { remoteConfirmed: false, projectId: project.id };
-    }
-    await this.conflictCoordinator.saveConflictSilently(localProject, undefined, [], authContext.userId);
-    if (!this.isAuthContextCurrent(authContext, 'doPersistActiveProject:save-conflict', project.id)) {
-      return { remoteConfirmed: false, projectId: project.id };
-    }
-    this.toastService.warning('检测到数据冲突', '已保留本地版本，远端详情可稍后在冲突中心查看');
+    const saved = await this.conflictCoordinator.captureConflict(
+      localProject, result.remoteData, authContext.userId, undefined, undefined,
+      () => this.isAuthContextCurrent(authContext, 'doPersistActiveProject:save-conflict', project.id),
+    );
+    if (!saved) this.logger.warn('冲突证据尚未可靠保存，保留本地修改等待恢复', { projectId: project.id });
     return { remoteConfirmed: false, projectId: project.id };
   }
 

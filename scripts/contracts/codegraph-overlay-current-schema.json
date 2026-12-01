@@ -143,12 +143,12 @@
     "separator": "NUL"
   },
   "descriptorDigests": {
-    "typescript": "cd2538e77f1abbe5aabe750e0a4ecda1807e006cecc2fc6acc03296dd7f2eabf",
+    "typescript": "0d8433643d7722a691480886d188d3a8dd7a3574c7fee83ee50528eee02f67ef",
     "angular-support": "a68c9feed371bb4d107b7e458559431df0197a013e0434350f63285b38027bbc",
-    "supabase-android": "7deba66271dd9253c05ff74b2000a3a6124a793da35c2c490d0e7bb03ae16e9d",
-    "graph": "a09e4aaec475f6f9b62f62fd34151f016d69be0e186c25611d97e52f94b219b5"
+    "supabase-android": "501b2631181899b8d5e98dab75b347a94bbcd7fcea2cbf4cafd685a51576db3f",
+    "graph": "60cfb89561db54bf4f95ef2b70438db92bf7005e5e4d5e30cfd55c60baa65c9c"
   },
-  "descriptorManifestDigest": "1d9079aae2ceb0829d202d5d747b9ee00df326a1c2938a5daec6a2d9f6ac75d0",
+  "descriptorManifestDigest": "50a9f63a9b1049dd6d8e1706f5de6d15e830a8cd2904e741d4b636a23458ce0a",
   "authority": {
     "generator": {
       "sourcePath": "scripts/generate-codegraph-nanoflow-overlay.mjs",
@@ -400,5 +400,5 @@
   },
   "extensionId": "nanoflow-current-metadata/2",
   "predecessorSchemaDigest": "0cf35177cabc7261e0d8aa7040d083acc4c5c5c03a3c966a19982d35192a9e22",
-  "schemaDigest": "0dae4d7baf14efa400f35bcfca3e23f3fa9da97f520611b9de29dc67df40e26b"
+  "schemaDigest": "10de5b7e89f344a19ef5df869765128aa254e641b2e4b4fac5c9eeef9bf17c58"
 }

@@ -56,7 +56,7 @@ describe('registered current metadata extension and frozen predecessor', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'current-metadata-producer-')); paths.push(dir);
     fs.mkdirSync(path.join(dir, 'supabase/migrations'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'supabase/migrations/20261127000000_shapes.sql'),
-      'CREATE INDEX CONCURRENTLY task_idx ON public.tasks USING btree (id) WHERE deleted_at IS NULL;\nALTER TABLE public.tasks VALIDATE CONSTRAINT task_check;\n');
+      'CREATE INDEX CONCURRENTLY task_idx ON public.tasks USING btree (id) WHERE deleted_at IS NULL;\nALTER TABLE public.tasks VALIDATE CONSTRAINT task_check;\nALTER TABLE public.tasks ADD CONSTRAINT tasks_parent_fk FOREIGN KEY (project_id, parent_id) REFERENCES public.tasks (project_id, id) ON DELETE SET NULL (parent_id) NOT VALID;\nALTER TABLE public.tasks ADD CONSTRAINT tasks_z_parent_update_fk FOREIGN KEY (project_id, parent_id) REFERENCES public.tasks (project_id, id) ON DELETE SET NULL (parent_id) ON UPDATE CASCADE NOT VALID;\nALTER TABLE public.tasks ADD CONSTRAINT tasks_z_actions_fk FOREIGN KEY (project_id, parent_id) REFERENCES public.tasks (project_id, id) ON DELETE NO ACTION ON UPDATE NO ACTION NOT VALID;\n');
     const generated = spawnSync(process.execPath, [path.join(root, 'scripts/generate-codegraph-nanoflow-overlay.mjs'),
       '--root', dir, '--stdout', '--android-import-source', 'local', '--android-function-source', 'local'], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
     expect(generated.status, generated.stderr).toBe(0);
@@ -65,6 +65,13 @@ describe('registered current metadata extension and frozen predecessor', () => {
       node.metadata?.relation === 'migration-index')).toBe(true);
     expect(value.graph.nodes.some((node: { metadata?: { relation?: string } }) =>
       node.metadata?.relation === 'migration-constraint-validation')).toBe(true);
+    for (const items of [value.graph.nodes, value.graph.edges]) {
+      const constraint = items.find((item: { metadata?: { relation?: string } }) =>
+        item.metadata?.relation === 'migration-constraint');
+      expect(constraint.metadata).toMatchObject({ table: 'public.tasks', onDeleteColumns: ['parent_id'] });
+      expect(constraint.metadata).not.toHaveProperty('onUpdate');
+      expect(constraint.metadata).not.toHaveProperty('onUpdateColumns');
+    }
     const validator = current.createCurrentOverlayValidator({ expectedProjectRoot: dir.replaceAll('\\', '/'),
       expectedSourcePolicyDigest: contract.sourcePolicyDigest });
     try { validator.write(Buffer.from(generated.stdout)); } catch (error) {
@@ -77,6 +84,23 @@ describe('registered current metadata extension and frozen predecessor', () => {
         expectedSourcePolicyDigest: contract.sourcePolicyDigest });
       check.write(Buffer.from(JSON.stringify(candidate, null, 2) + '\n')); return check.finish();
     };
+    for (const mutation of ['order', 'unknown-key']) {
+      const candidate = JSON.parse(JSON.stringify(value));
+      const details = candidate.supabase.migrations[0].constraintDetails;
+      details[0] = mutation === 'unknown-key' ? { ...details[0], canary: true }
+        : Object.fromEntries(Object.entries(details[0]).reverse());
+      expect(() => validateGenerated(candidate), `constraintDetails:${mutation}`).toThrow();
+    }
+    for (const kind of ['nodes', 'edges'] as const) {
+      for (const mutation of ['order', 'unknown-key']) {
+        const candidate = JSON.parse(JSON.stringify(value));
+        const target = candidate.graph[kind].find((item: { metadata?: { relation?: string } }) =>
+          item.metadata?.relation === 'migration-constraint');
+        target.metadata = mutation === 'unknown-key' ? { ...target.metadata, canary: true }
+          : Object.fromEntries(Object.entries(target.metadata).reverse());
+        expect(() => validateGenerated(candidate), `${kind}:${mutation}`).toThrow();
+      }
+    }
     for (const mutation of ['edge-order', 'edge-key', 'constraint-id']) {
       const candidate = JSON.parse(JSON.stringify(value));
       if (mutation === 'constraint-id') {
@@ -89,6 +113,89 @@ describe('registered current metadata extension and frozen predecessor', () => {
       }
       expect(() => validateGenerated(candidate), mutation).toThrow();
     }
+  });
+  it('strictly validates generated nested type parameter references at each registered depth', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'current-nested-type-parameters-')); paths.push(dir);
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'src/nested.ts'), [
+      'type TimestampedEntity = { updatedAt?: string };',
+      'export function outer() {',
+      '  function inner<T extends TimestampedEntity = TimestampedEntity>(entity: T): T {',
+      '    function middle<U extends TimestampedEntity>(value: U) {',
+      '      function deepest<V extends TimestampedEntity>(leaf: V) { return leaf; }',
+      '      return deepest(value);',
+      '    }',
+      '    return middle(entity);',
+      '  }',
+      '  return inner;',
+      '}', '',
+    ].join('\n'));
+    const generated = spawnSync(process.execPath, [path.join(root, 'scripts/generate-codegraph-nanoflow-overlay.mjs'),
+      '--root', dir, '--stdout', '--android-import-source', 'local', '--android-function-source', 'local'],
+    { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+    expect(generated.status, generated.stderr).toBe(0);
+    const value = JSON.parse(generated.stdout);
+    const validateGenerated = (candidate: unknown, currentProfile = true) => {
+      const check = (currentProfile ? current.createCurrentOverlayValidator : predecessor.createOverlayV1Validator)({
+        expectedProjectRoot: dir.replaceAll('\\', '/'), expectedSourcePolicyDigest: contract.sourcePolicyDigest });
+      try {
+        check.write(Buffer.from(JSON.stringify(candidate, null, 2) + '\n')); return check.finish();
+      } catch (error) {
+        const detail = error as { code?: string; schemaPath?: string };
+        throw new Error(String(detail.code) + ':' + String(detail.schemaPath));
+      }
+    };
+    expect(validateGenerated(value).schemaDigest).toBe(current.CURRENT_SCHEMA_DIGEST);
+    expect(() => validateGenerated(value, false)).toThrow();
+    for (const depth of [1, 2, 3]) {
+      for (const mutation of ['order', 'unknown-key', 'scalar-type']) {
+        const candidate = JSON.parse(JSON.stringify(value));
+        let branch = candidate.typescript.functions.find((item: { name: string }) => item.name === 'outer');
+        for (let index = 0; index < depth; index++) branch = branch.nestedFunctions[0];
+        const reference = branch.typeParameterReferences[0];
+        expect(reference).toEqual({ relation: 'type-parameter-constraint', typeParameter: ['T', 'U', 'V'][depth - 1],
+          target: 'TimestampedEntity' });
+        branch.typeParameterReferences[0] = mutation === 'order' ? Object.fromEntries(Object.entries(reference).reverse())
+          : mutation === 'unknown-key' ? { ...reference, canary: true } : { ...reference, target: 42 };
+        expect(() => validateGenerated(candidate), depth + ':' + mutation).toThrow();
+      }
+    }
+  });
+  it('uses one registered current capacity for publication and strict receipt at the exact byte limit', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'current-capacity-roundtrip-')); paths.push(dir);
+    const bootstrap = require('../../../scripts/codegraph-worktree-bootstrap.cjs');
+    const closure = bootstrap.REQUIRED_RUNTIME_CLOSURE.filter((file: string) =>
+      file.startsWith('scripts/lib/') || file.startsWith('scripts/contracts/'));
+    for (const file of closure) {
+      const target = path.join(dir, file); fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.copyFileSync(path.join(root, file), target);
+    }
+    const value = overlay(cases[0], dir);
+    const format = require('../../../scripts/lib/codegraph-overlay-generation-format.cjs');
+    const measured = format.writeGenerationPayload({ overlay: value, generationId: 'g-' + 'b'.repeat(64),
+      sequence: '1', openFile: () => ({ write() {}, close() {} }) }).totalBytes;
+    const legacyPath = path.join(dir, 'scripts/contracts/codegraph-overlay-generation-v1.json');
+    const legacy = JSON.parse(fs.readFileSync(legacyPath, 'utf8')); legacy.limits.generationBytes = 1;
+    fs.writeFileSync(legacyPath, JSON.stringify(legacy, null, 2) + '\n');
+    const currentPath = path.join(dir, 'scripts/contracts/codegraph-overlay-current-generation.json');
+    const currentGeneration = JSON.parse(fs.readFileSync(currentPath, 'utf8'));
+    currentGeneration.limits.generationBytes = measured;
+    fs.writeFileSync(currentPath, JSON.stringify(currentGeneration, null, 2) + '\n');
+    const localPublisher = require(path.join(dir, 'scripts/lib/codegraph-overlay-generation-publisher.cjs'));
+    const localReader = require(path.join(dir, 'scripts/lib/codegraph-overlay-current-receipt.cjs'));
+    const digest = crypto.createHash('sha256').update('fixture').digest('hex');
+    const lease = { barrier: { state: 'HELD', owner: 'test', fence: 1, heldEpoch: 0 },
+      resource: { state: 'ACTIVE', kind: 'build', resourceId: 'codegraph-overlay-generation', owner: 'test', fence: 1, heldEpoch: 0 } };
+    const result = localPublisher.createOverlayGenerationPublisher({ readLeaseEvidence: () => lease,
+      transactionId: () => 'tx-' + 'b'.repeat(32) }).publish({ projectRoot: dir, overlay: value,
+      publishedAt: '2026-08-03T00:00:00.000Z', configDigest: digest, setupDigest: digest,
+      sourceManifestDigest: digest, toolchainDigest: digest, overlaySchemaDigest: current.CURRENT_SCHEMA_DIGEST });
+    expect(result.manifest.totalBytes).toBe(measured);
+    expect(result.manifest.totalBytes).toBeGreaterThan(legacy.limits.generationBytes);
+    const read = localReader.readOverlayCurrentReceipt(dir);
+    expect(read, JSON.stringify(read)).toMatchObject({ ok: true });
+    expect(read.overlay).toEqual(value);
+    expect(read.manifest.totalBytes).toBe(measured);
   });
   it('keeps prior metadata-v1 generations registered at their immutable digest', () => {
     const prior = current.selectOverlaySchemaProfile('3d75354f72feb599c53bb3a0b01ba3684d0556028e811f5f4746b60ded15aeb6');

@@ -151,6 +151,30 @@ describe('ProjectSaveFlightCoordinatorService', () => {
     await expect(queuedPromise).resolves.toEqual(queuedSuccess);
   }, 10_000);
 
+  it.each([false, true])('advances newer intent after entity conflict without recycling it as a project retry (partial=%s)', async partialRetryHandoff => {
+    const activeSave = createDeferred<ProjectSaveResult>();
+    const successorSave = createDeferred<ProjectSaveResult>();
+    const conflict: ProjectSaveResult = {
+      success: false, projectPushed: true, hasTerminalConflicts: true, partialRetryHandoff,
+      failedTaskIds: ['task-conflict'], retryEnqueued: [],
+      failureReason: 'project batch sync finished with terminal conflicts',
+    };
+    saveProjectToCloud.mockReturnValueOnce(activeSave.promise).mockReturnValueOnce(successorSave.promise);
+    service.durableRetryHandler = vi.fn().mockResolvedValue(true);
+    const activePromise = service.save(createProject(), 'user-1', undefined, undefined, OPERATION_A);
+    const latest = createProject({ name: 'Newest local intent', updatedAt: '2026-06-01T00:02:00.000Z' });
+    const successorPromise = service.save(latest, 'user-1', ['deleted-task'], { 'deleted-task': '2026-06-01T00:01:00.000Z' }, OPERATION_B);
+    activeSave.resolve(conflict);
+    await expect(activePromise).resolves.toEqual(conflict);
+    await vi.waitFor(() => expect(saveProjectToCloud).toHaveBeenCalledTimes(2));
+    expect(service.durableRetryHandler).not.toHaveBeenCalled();
+    expect(saveProjectToCloud.mock.calls[1]).toEqual([
+      latest, 'user-1', ['deleted-task'], { 'deleted-task': '2026-06-01T00:01:00.000Z' }, OPERATION_B,
+    ]);
+    successorSave.resolve({ success: true, projectPushed: true });
+    await expect(successorPromise).resolves.toEqual({ success: true, projectPushed: true });
+  });
+
   it('A-B-A session reset 后同 owner/project 保存不得复用旧代际 active promise', async () => {
     const staleSave = createDeferred<ProjectSaveResult>();
     const currentSave = createDeferred<ProjectSaveResult>();

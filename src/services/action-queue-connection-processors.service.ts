@@ -1,3 +1,4 @@
+import { saveConflictWithNotification } from './project-conflict-notification.helpers';
 import { Injectable, Injector, inject } from '@angular/core';
 import { ConnectionSyncOperationsService } from '../core-bridge';
 import { AUTH_CONFIG } from '../config/auth.config';
@@ -78,9 +79,8 @@ export class ActionQueueConnectionProcessorsService {
     try {
       return await this.flushConnectionMutation(action, payload, actionType, leaseSignal, isFenceCurrent);
     } catch (error) {
-      if (await this.persistConnectionOperationConflict(action, payload, actionType, error)) {
+      if (isFenceCurrent() && await this.persistConnectionOperationConflict(action, payload, actionType, error, isFenceCurrent) && isFenceCurrent()) {
         this.actionQueue.markActionResolvedWithoutRemote(action.id);
-        this.toast.warning('检测到连接同步冲突', '本地连接修改已转入冲突中心等待处理');
         return true;
       }
       this.logger.error(`${actionType} 异常`, {
@@ -99,6 +99,7 @@ export class ActionQueueConnectionProcessorsService {
     payload: ConnectionPayload,
     actionType: ConnectionActionType,
     error: unknown,
+    isCurrent: () => boolean,
   ): Promise<boolean> {
     const evidence = resolveRemoteVersionConflictEvidence(error, [
       'CONNECTION_REMOTE_NEWER',
@@ -110,7 +111,7 @@ export class ActionQueueConnectionProcessorsService {
 
     const conflictedAt = new Date().toISOString();
     const localProject = this.buildConnectionConflictProject(payload);
-    const saved = await this.conflictStorage.saveConflict({
+    const saved = await saveConflictWithNotification({
       projectId: payload.projectId,
       ownerUserId: payload.sourceUserId ?? this.authService.currentUserId() ?? AUTH_CONFIG.LOCAL_MODE_USER_ID,
       localProject,
@@ -133,7 +134,7 @@ export class ActionQueueConnectionProcessorsService {
         conflictedAt,
         reason: evidence.reason,
       }],
-    }).catch((saveError) => {
+    }, this.conflictStorage, (title, message) => this.toast.warning(title, message), isCurrent).catch((saveError) => {
       this.logger.error(`${actionType} 冲突证据保存失败，保留 ActionQueue 项等待恢复`, {
         error: saveError,
         connectionId: payload.connection.id,
@@ -212,10 +213,9 @@ export class ActionQueueConnectionProcessorsService {
       return true;
     }
     if (result.outcome === 'conflict'
-      && await this.persistConnectionOperationConflict(action, payload, actionType, result.error)
+      && await this.persistConnectionOperationConflict(action, payload, actionType, result.error, isFenceCurrent)
       && isFenceCurrent()) {
       this.actionQueue.markActionResolvedWithoutRemote(action.id);
-      this.toast.warning('检测到连接同步冲突', '本地连接修改已转入冲突中心等待处理');
       return true;
     }
     return this.deferConnectionReplay(actionType, payload);

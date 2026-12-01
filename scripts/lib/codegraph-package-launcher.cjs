@@ -10,7 +10,7 @@ function resolveCodegraphPackageLaunch(target, args, options = {}) {
   if (!match) return null;
   const env = options.env || process.env;
   const roots = [path.join(options.root || process.cwd(), 'node_modules')];
-  const cache = env.npm_config_cache || env.NANOFLOW_CODEGRAPH_NPM_CACHE;
+  const cache = env.npm_config_cache || env.NPM_CONFIG_CACHE || env.NANOFLOW_CODEGRAPH_NPM_CACHE;
   if (cache) {
     try {
       for (const entry of fs.readdirSync(path.join(cache, '_npx'))) {

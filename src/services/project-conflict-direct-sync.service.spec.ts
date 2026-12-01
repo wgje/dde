@@ -229,6 +229,18 @@ describe('ProjectConflictDirectSyncService', () => {
     expect(rpc.upsertProject).not.toHaveBeenCalled();
   });
 
+  it('rejects a separately persisted remote baseline from another project before any raw RPC', async () => {
+    const input = activatedReplayRequest(new AbortController().signal);
+    input.action.payload.conflictHandoff!.remoteProject = project({ id: 'another-project' });
+    const handoff = input.action.localHandoff!;
+    handoff.payloadDigest = stableStringify(input.action.payload);
+    handoff.reservationId = createProjectConflictHandoffReservationId(
+      input.action.operationId, handoff.payloadDigest, handoff.conflictFingerprint,
+    );
+    await expect(service.executeActivatedHandoff(input)).resolves.toEqual({ status: 'aborted' });
+    expect(rpc.upsertProject).not.toHaveBeenCalled();
+    expect(rpc.upsertTask).not.toHaveBeenCalled();
+  });
   it('rejects an activated handoff missing its canonical reservation before any raw RPC', async () => {
     const input = activatedReplayRequest(new AbortController().signal);
     delete input.action.localHandoff!.reservationId;
@@ -398,6 +410,79 @@ describe('ProjectConflictDirectSyncService durable handoff', () => {
     expect(actionQueue.processQueue).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    ['missing', 'memory-only'], ['missing', 'network'],
+    ['stale', 'memory-only'], ['stale', 'network'],
+  ] as const)('replays the newly fetched remote baseline after %s evidence and %s fallback', async (storedSnapshot, fallback) => {
+    const original = durableRequestWithRoutes();
+    const freshRemoteProject = project({
+      updatedAt: '2026-12-01T10:00:00.123456Z',
+      tasks: original.remoteProject.tasks.map(item => ({
+        ...item, updatedAt: `2026-12-01T10:00:0${item.id === 'task-a' ? 1 : 2}.123456Z`,
+      })),
+      connections: original.remoteProject.connections.map(item => ({
+        ...item, updatedAt: '2026-12-01T10:00:03.123456Z',
+      })),
+    });
+    const conflictRecord: ConflictRecord = {
+      ...original.conflictRecord,
+      remoteProject: storedSnapshot === 'stale' ? original.remoteProject : undefined,
+      remoteSnapshotFresh: storedSnapshot === 'stale',
+    };
+    if (storedSnapshot === 'missing') delete conflictRecord.remoteProject;
+    const input = { ...original, remoteProject: freshRemoteProject, conflictRecord };
+    if (fallback === 'memory-only') writerLease.requestLease.mockResolvedValueOnce(lease('memory-only'));
+    else rpc.upsertProject.mockRejectedValueOnce(new Error('temporary network failure'));
+
+    await expect(service.executeDurably(input, settlement)).resolves.toEqual({ status: 'deferred' });
+
+    const persisted = actionQueue.enqueueHeldDurablyForOwner.mock.calls[0]?.[1];
+    const activated = await actionQueue.activateLocalHandoffStrictlyForOwner.mock.results[0]?.value;
+    const reloadedAction: QueuedAction<ProjectPayload> = JSON.parse(JSON.stringify({
+      ...activated.action, ...persisted, timestamp: 1, retryCount: 0,
+    }));
+    expect(reloadedAction.payload.conflictHandoff?.conflictRecord).toEqual(conflictRecord);
+    expect(reloadedAction.localHandoff?.conflictFingerprint)
+      .toBe(createProjectConflictRecordFingerprint(conflictRecord));
+    rpc.upsertProject.mockClear();
+    rpc.upsertTask.mockClear();
+    rpc.upsertConnection.mockClear();
+
+    await expect(service.executeActivatedHandoff({
+      action: reloadedAction, ownerUserId: 'owner-a', sessionGeneration: 4,
+      authFence: 'fence-a', abortSignal: new AbortController().signal,
+    })).resolves.toEqual({ status: 'applied' });
+
+    expect(rpc.upsertProject).toHaveBeenCalledWith(expect.objectContaining({
+      baseUpdatedAt: freshRemoteProject.updatedAt,
+    }));
+    for (const remoteTask of freshRemoteProject.tasks) {
+      expect(rpc.upsertTask).toHaveBeenCalledWith(expect.objectContaining({
+        task: expect.objectContaining({ id: remoteTask.id }), baseUpdatedAt: remoteTask.updatedAt,
+      }));
+    }
+    expect(rpc.upsertConnection).toHaveBeenCalledWith(expect.objectContaining({
+      baseUpdatedAt: freshRemoteProject.connections[0].updatedAt,
+    }));
+  });
+  it('keeps an explicitly absent resolution baseline absent instead of reviving stored evidence', async () => {
+    const original = durableRequestWithRoutes();
+    writerLease.requestLease.mockResolvedValueOnce(lease('memory-only'));
+    await service.executeDurably({ ...original, remoteProject: undefined }, settlement);
+    const persisted = actionQueue.enqueueHeldDurablyForOwner.mock.calls[0]?.[1];
+    const activated = await actionQueue.activateLocalHandoffStrictlyForOwner.mock.results[0]?.value;
+    const reloadedAction: QueuedAction<ProjectPayload> = JSON.parse(JSON.stringify({
+      ...activated.action, ...persisted, timestamp: 1, retryCount: 0,
+    }));
+    expect(reloadedAction.payload.conflictHandoff?.remoteProject).toBeNull();
+    await expect(service.executeActivatedHandoff({
+      action: reloadedAction, ownerUserId: 'owner-a', sessionGeneration: 4,
+      authFence: 'fence-a', abortSignal: new AbortController().signal,
+    })).resolves.toEqual({ status: 'applied' });
+    expect(rpc.upsertProject).toHaveBeenCalledWith(expect.objectContaining({ baseUpdatedAt: null }));
+    expect(rpc.upsertTask).toHaveBeenCalledWith(expect.objectContaining({ baseUpdatedAt: null }));
+    expect(rpc.upsertConnection).toHaveBeenCalledWith(expect.objectContaining({ baseUpdatedAt: null }));
+  });
   it('A to B after held persistence leaves A held with zero later effects', async () => {
     const held = deferred<{ actionId: string; operationId: string } | null>();
     actionQueue.enqueueHeldDurablyForOwner.mockReturnValueOnce(held.promise);

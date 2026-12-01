@@ -12,7 +12,6 @@ import {
   type TaskWriteIntent,
 } from '../../../../services/sync-rpc-client.service';
 import { SupabaseClientService } from '../../../../services/supabase-client.service';
-import { ToastService } from '../../../../services/toast.service';
 import { PermanentFailureError } from '../../../../utils/permanent-failure-error';
 import {
   createBrowserNetworkSuspendedError,
@@ -39,6 +38,7 @@ import {
 import { TaskSyncPositionSnapshotController } from './task-sync-position-snapshot.controller';
 import {
   MISSING_TASK_TIMESTAMP_REASON,
+  type TaskConflictErrorContext,
   createClockUncertainError as createClockUncertainErrorPure,
   createMissingTaskTimestampConflictError as createMissingTaskTimestampConflictErrorPure,
   createRemoteNewerConflictError as createRemoteNewerConflictErrorPure,
@@ -55,7 +55,6 @@ export abstract class TaskSyncOperationsBase {
   protected readonly supabase = inject(SupabaseClientService);
   protected readonly loggerService = inject(LoggerService);
   protected readonly logger = this.loggerService.category('TaskSyncOps');
-  protected readonly toast = inject(ToastService);
   protected readonly throttle = inject(RequestThrottleService);
   protected readonly clockSync = inject(ClockSyncService);
   protected readonly syncOpHelper = inject(SyncOperationHelperService);
@@ -224,8 +223,9 @@ export abstract class TaskSyncOperationsBase {
     projectId: string,
     remoteUpdatedAt: string | null,
     reason: 'remote-newer' | 'remote-tombstone',
+    context?: TaskConflictErrorContext,
   ): EnhancedError {
-    return createRemoteNewerConflictErrorPure(taskId, projectId, remoteUpdatedAt, reason);
+    return createRemoteNewerConflictErrorPure(taskId, projectId, remoteUpdatedAt, reason, context);
   }
 
   protected createMissingTaskTimestampConflictError(
@@ -348,6 +348,7 @@ export abstract class TaskSyncOperationsBase {
           fence.projectId,
           result.remoteUpdatedAt ?? null,
           'remote-newer',
+          { operationId: result.operationId, localUpdatedAt: fence.durableTask.updatedAt ?? null, rpcReason: result.reason },
         ),
       };
     }
@@ -512,6 +513,7 @@ export abstract class TaskSyncOperationsBase {
         projectId,
         result.remoteUpdatedAt ?? null,
         'remote-newer',
+        { operationId: result.operationId, localUpdatedAt: task.updatedAt ?? null, rpcReason: result.reason },
       ),
       task,
       projectId,
@@ -554,7 +556,6 @@ export abstract class TaskSyncOperationsBase {
     projectId: string,
   ): never {
     this.logger.warn('推送任务版本冲突', { taskId: task.id, projectId });
-    this.toast.warning('版本冲突', '数据已被修改，请刷新后重试');
     this.sentryLazyLoader.captureMessage('Optimistic lock conflict in pushTask', {
       level: 'warning',
       tags: { operation: 'pushTask', taskId: task.id, projectId },

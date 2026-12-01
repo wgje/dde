@@ -5,7 +5,6 @@ import { DataSafetyWriteAuditService } from '../../../../services/data-safety-wr
 import { LoggerService } from '../../../../services/logger.service';
 import { SentryLazyLoaderService } from '../../../../services/sentry-lazy-loader.service';
 import type { SyncRpcResult } from '../../../../services/sync-rpc-client.service';
-import { ToastService } from '../../../../services/toast.service';
 import { createSyncOperationId } from '../../../../utils/sync-operation-id';
 import {
   createProjectRpcConflictError as buildProjectRpcConflictError,
@@ -37,7 +36,6 @@ export class ProjectPushRpcResultHandlerService {
   private readonly logger = inject(LoggerService).category('ProjectPush');
   private readonly sentryLazyLoader = inject(SentryLazyLoaderService);
   private readonly syncStateService = inject(SyncStateService);
-  private readonly toast = inject(ToastService);
   private readonly dataSafetyWriteAudit = new DataSafetyWriteAuditService();
 
   private get syncState() {
@@ -107,7 +105,6 @@ export class ProjectPushRpcResultHandlerService {
         reason: input.result.reason,
       },
     });
-    this.toast.warning('版本冲突', '数据已被修改，请刷新后重试');
     throw buildProjectRpcConflictError(input.project.id, input.result);
   }
 

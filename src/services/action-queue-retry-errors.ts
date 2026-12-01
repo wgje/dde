@@ -33,6 +33,8 @@ export type ProjectSyncResult = {
   retryEnqueued?: string[];
   failureReason?: string;
   terminal?: boolean;
+  /** Entity conflicts were persisted; they require conflict resolution, not failed-network retries. */
+  hasTerminalConflicts?: boolean;
   partialRetryHandoff?: boolean;
 };
 

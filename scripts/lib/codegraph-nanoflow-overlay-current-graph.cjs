@@ -5,6 +5,11 @@ const EXTENSION_ID = 'nanoflow-current-metadata/2';
 const NODE_METADATA_ORDERS = Object.freeze([
   ['route-target', [['relation', 'framework', 'path']]],
   ['migration-constraint-validation', [['relation', 'table']]],
+  ['migration-constraint', [
+    ['relation', 'table', 'constraintType', 'constraintSource', 'columns', 'referencedTable', 'referencedColumns', 'onDelete', 'onDeleteColumns', 'notValid'],
+    ['relation', 'table', 'constraintType', 'constraintSource', 'columns', 'referencedTable', 'referencedColumns', 'onDelete', 'onDeleteColumns', 'onUpdate', 'notValid'],
+    ['relation', 'table', 'constraintType', 'constraintSource', 'columns', 'referencedTable', 'referencedColumns', 'onDelete', 'onUpdate', 'notValid'],
+  ]],
   ['migration-index', [['relation', 'table', 'columns', 'method', 'unique', 'concurrently', 'predicate']]],
 ]);
 function canonical(value) {
@@ -21,6 +26,11 @@ for (const [relation, orders] of NODE_METADATA_ORDERS) {
   for (const order of orders) if (!objectRule[2].some(existing => JSON.stringify(existing) === JSON.stringify(order))) objectRule[2].push(order);
 }
 const EDGE_METADATA_ORDERS = [
+  ['migration-constraint', [
+    ['relation', 'constraintName', 'table', 'constraintType', 'constraintSource', 'columns', 'referencedTable', 'referencedColumns', 'onDelete', 'onDeleteColumns', 'notValid'],
+    ['relation', 'constraintName', 'table', 'constraintType', 'constraintSource', 'columns', 'referencedTable', 'referencedColumns', 'onDelete', 'onDeleteColumns', 'onUpdate', 'notValid'],
+    ['relation', 'constraintName', 'table', 'constraintType', 'constraintSource', 'columns', 'referencedTable', 'referencedColumns', 'onDelete', 'onUpdate', 'notValid'],
+  ]],
   ['migration-index', [['relation', 'indexName', 'table', 'columns', 'method', 'unique', 'concurrently', 'predicate']]],
 ];
 for (const [relation, orders] of EDGE_METADATA_ORDERS) {

@@ -31,6 +31,9 @@ interface OperationConflictSummary {
   localSummary: string;
   remoteSummary: string;
   message: string;
+  operationId?: string;
+  conflictedAt: string;
+  snapshotNote: string;
 }
 
 interface ConflictItem {
@@ -42,6 +45,7 @@ interface ConflictItem {
   remoteTasks: Task[];
   /** 操作级冲突证据摘要，用于展示 task/connection 级不可自动合并的写入 */
   operationConflictSummaries: OperationConflictSummary[];
+  operationConflictEntityCount: number;
   isResolving: boolean;
   /** 自动解决报告 */
   autoReport?: AutoResolutionReport;
@@ -276,11 +280,10 @@ export class DashboardModalComponent implements OnInit {
       record.operationConflicts,
       'local',
     );
-    const remoteTasks = this.mergeTaskOperationConflictEvidence(
-      Array.isArray(record.remoteProject?.tasks) ? record.remoteProject.tasks : [],
-      record.operationConflicts,
-      'remote',
-    );
+    const remoteSnapshot = Array.isArray(record.remoteProject?.tasks) ? record.remoteProject.tasks : [];
+    const remoteTasks = record.remoteSnapshotFresh === true && record.remoteProject
+      ? remoteSnapshot
+      : this.mergeTaskOperationConflictEvidence(remoteSnapshot, record.operationConflicts, 'remote');
 
     // 生成自动解决报告
     const autoReport = this.autoResolver.analyze(record.projectId, localTasks, remoteTasks);
@@ -293,17 +296,19 @@ export class DashboardModalComponent implements OnInit {
       projectId: record.projectId,
       projectName: record.localProject?.name || record.remoteProject?.name || '未知项目',
       reason: record.reason,
-      reasonLabel: this.getReasonLabel(record.reason),
+      reasonLabel: record.operationConflicts?.length ? '操作写入冲突' : this.getReasonLabel(record.reason),
       conflictedAt: record.conflictedAt,
       localTaskCount: localTasks.length,
       remoteTaskCount: remoteTasks.length,
       localTasks,
       remoteTasks,
-      operationConflictSummaries: this.mapOperationConflictSummaries(record.operationConflicts),
+      operationConflictSummaries: this.mapOperationConflictSummaries(record),
+      operationConflictEntityCount: new Set((record.operationConflicts ?? [])
+        .map(conflict => `${conflict.entityType}:${conflict.entityId}`)).size,
       isResolving: false,
       activeResolution: null,
       autoReport,
-      remoteSnapshotFresh: record.remoteSnapshotFresh === true,
+      remoteSnapshotFresh: record.remoteSnapshotFresh === true && !!record.remoteProject,
       sourceFingerprint: captureConflictFingerprint(record, null, this.authService.currentUserId()),
       selectiveMode: false,
       isOrphan,
@@ -347,21 +352,29 @@ export class DashboardModalComponent implements OnInit {
     return merged;
   }
 
-  private mapOperationConflictSummaries(
-    operationConflicts: ConflictRecord['operationConflicts'],
-  ): OperationConflictSummary[] {
-    if (!operationConflicts?.length) {
-      return [];
-    }
-
-    return operationConflicts.map((conflict, index) => ({
-      id: conflict.operationId || conflict.actionId || `${conflict.entityType}:${conflict.entityId}:${index}`,
-      actionLabel: this.getOperationConflictActionLabel(conflict.actionType),
-      reasonLabel: this.getOperationConflictReasonLabel(conflict.reason),
-      localSummary: this.summarizeOperationConflictEntity(conflict.localEntity, conflict.entityType),
-      remoteSummary: this.summarizeOperationConflictEntity(conflict.remoteEntity, conflict.entityType),
-      message: conflict.message,
-    }));
+  private mapOperationConflictSummaries(record: ConflictRecord): OperationConflictSummary[] {
+    return (record.operationConflicts ?? []).map((conflict, index) => {
+      const currentRemote = record.remoteSnapshotFresh === true
+        ? (conflict.entityType === 'task' ? record.remoteProject?.tasks : record.remoteProject?.connections)
+          ?.find(entity => entity.id === conflict.entityId)
+        : undefined;
+      const remoteEntity = conflict.remoteEntity ?? currentRemote;
+      return {
+        id: conflict.operationId || conflict.actionId || `${conflict.entityType}:${conflict.entityId}:${index}`,
+        actionLabel: this.getOperationConflictActionLabel(conflict.actionType),
+        reasonLabel: this.getOperationConflictReasonLabel(conflict.reason),
+        localSummary: this.summarizeOperationConflictEntity(conflict.localEntity, conflict.entityType),
+        remoteSummary: this.summarizeOperationConflictEntity(remoteEntity, conflict.entityType),
+        message: conflict.message,
+        operationId: conflict.operationId,
+        conflictedAt: conflict.conflictedAt,
+        snapshotNote: conflict.remoteEntity
+          ? '云端内容为该次冲突保存的记录'
+          : currentRemote
+            ? '该次操作未保存云端内容；此处展示本轮获取的云端快照'
+            : '该次操作未保存云端内容；处理时会重新读取云端',
+      };
+    });
   }
 
   private getOperationConflictActionLabel(actionType: OperationConflict['actionType']): string {

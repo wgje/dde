@@ -4,6 +4,7 @@ import { AUTH_CONFIG } from '../config/auth.config';
 import { createDeferred, createProject, getLastProjectUpdater, replayProjectUpdates } from './project-operation.test-harness';
 import type { ProjectOperationConflictResolutionSpecContext } from './project-operation-conflict-resolution.spec-context';
 import { registerProjectOperationConflictResolutionStaleCleanupSpecs } from './project-operation-conflict-resolution-stale-cleanup.spec-helpers';
+import { installRemoteSettlementStorage } from './project-operation-conflict-remote-settlement.test-harness';
 import { isSyncOperationId } from '../utils/sync-operation-id';
 import { getLocalBackupUiRestoreQuiescenceSentinelStorageKey } from './local-backup-ui-restore-writer-quiescence-tracker';
 import {
@@ -205,6 +206,7 @@ export function registerProjectOperationConflictResolutionSpecs(
       settlementStorage.deleteCompletedProjectConflictLocalHandoff = deleteCompletedConflict;
       const settlementQueue = mockActionQueue as unknown as Record<string, unknown>;
       settlementQueue.getPendingActionsForProject = vi.fn(() => []);
+      settlementQueue.settleResolvedProjectDeadLetters = vi.fn().mockResolvedValue(true);
       settlementQueue.transitionLocalHandoffStrictlyForOwner = vi.fn(
         async (input: { nextState: string }) => ({
           status: 'committed',
@@ -410,9 +412,10 @@ export function registerProjectOperationConflictResolutionSpecs(
         local: createProject({ id: 'proj-remote', name: 'Local Only Conflict' }),
         remote: undefined,
       });
-      mockConflictStorage.getConflict.mockResolvedValueOnce({
-        projectId: 'proj-remote',
+      await installRemoteSettlementStorage({ mockConflictStorage, mockActionQueue }, {
+        projectId: 'proj-remote', ownerUserId: AUTH_CONFIG.LOCAL_MODE_USER_ID,
         localProject: createProject({ id: 'proj-remote', name: 'Local Only Conflict' }),
+        conflictedAt: '2026-03-30T00:00:00.000Z', localVersion: 1, reason: 'version_mismatch',
       });
       mockProjectState.getProject.mockReturnValue(undefined);
       mockSyncCoordinator.loadSingleProjectFromCloud.mockResolvedValueOnce(
@@ -443,34 +446,10 @@ export function registerProjectOperationConflictResolutionSpecs(
         remote: undefined,
         conflictedAt: '2026-03-30T00:00:00.000Z',
       });
-      mockConflictStorage.getConflict
-        .mockResolvedValueOnce({
-          projectId: 'proj-remote-refresh-cleanup',
-          localProject,
-          conflictedAt: '2026-03-30T00:00:00.000Z',
-          localVersion: 1,
-          remoteVersion: 0,
-        })
-        .mockResolvedValueOnce({
-          projectId: 'proj-remote-refresh-cleanup',
-          localProject,
-          remoteProject: refreshedRemote,
-          remoteSnapshotFresh: true,
-          ownerUserId: 'user-1',
-          conflictedAt: '2026-03-30T00:01:00.000Z',
-          localVersion: 1,
-          remoteVersion: 5,
-        })
-        .mockResolvedValueOnce({
-          projectId: 'proj-remote-refresh-cleanup',
-          localProject,
-          remoteProject: refreshedRemote,
-          remoteSnapshotFresh: true,
-          ownerUserId: 'user-1',
-          conflictedAt: '2026-03-30T00:01:00.000Z',
-          localVersion: 1,
-          remoteVersion: 5,
-        });
+      const durable = await installRemoteSettlementStorage({ mockConflictStorage, mockActionQueue }, {
+        projectId: 'proj-remote-refresh-cleanup', ownerUserId: 'user-1', localProject,
+        conflictedAt: '2026-03-30T00:00:00.000Z', localVersion: 1, remoteVersion: 0, reason: 'version_mismatch',
+      });
       mockProjectState.getProject.mockReturnValue(localProject);
       mockSyncCoordinator.loadSingleProjectFromCloud.mockResolvedValueOnce(refreshedRemote);
       mockSyncCoordinator.resolveConflict.mockResolvedValueOnce({
@@ -480,7 +459,10 @@ export function registerProjectOperationConflictResolutionSpecs(
       const resolved = await service.resolveConflict('proj-remote-refresh-cleanup', 'remote');
       expect(resolved).toBe(true);
       expect(mockSyncCoordinator.loadSingleProjectFromCloud).toHaveBeenCalledWith('proj-remote-refresh-cleanup');
-      expect(mockConflictStorage.deleteConflict).toHaveBeenCalledWith('proj-remote-refresh-cleanup', 'user-1');
+      expect(durable.storage.deleteCompletedProjectConflictLocalHandoff).toHaveBeenCalledWith(expect.objectContaining({
+        projectId: 'proj-remote-refresh-cleanup', ownerUserId: 'user-1',
+      }));
+      expect(await durable.read()).toBeNull();
     });
     it('cleanup 前若冲突已被更新版本替换，不应删除新的 stored 或 active conflict', async () => {
       const localProject = createProject({ id: 'proj-remote-refresh-guard', name: 'Local Reload Guard' });
@@ -500,42 +482,20 @@ export function registerProjectOperationConflictResolutionSpecs(
           remote: newerRemote,
           conflictedAt: '2026-03-30T00:02:00.000Z',
         });
-      mockConflictStorage.getConflict
-        .mockResolvedValueOnce({
-          projectId: 'proj-remote-refresh-guard',
-          localProject,
-          conflictedAt: '2026-03-30T00:00:00.000Z',
-          localVersion: 1,
-          remoteVersion: 0,
-        })
-        .mockResolvedValueOnce({
-          projectId: 'proj-remote-refresh-guard',
-          localProject,
-          remoteProject: refreshedRemote,
-          remoteSnapshotFresh: true,
-          ownerUserId: 'user-1',
-          conflictedAt: '2026-03-30T00:01:00.000Z',
-          localVersion: 1,
-          remoteVersion: 5,
-        })
-        .mockResolvedValueOnce({
-          projectId: 'proj-remote-refresh-guard',
-          localProject,
-          remoteProject: newerRemote,
-          remoteSnapshotFresh: true,
-          ownerUserId: 'user-1',
-          conflictedAt: '2026-03-30T00:02:00.000Z',
-          localVersion: 1,
-          remoteVersion: 6,
-        });
+      const durable = await installRemoteSettlementStorage({ mockConflictStorage, mockActionQueue }, {
+        projectId: 'proj-remote-refresh-guard', ownerUserId: 'user-1', localProject,
+        conflictedAt: '2026-03-30T00:00:00.000Z', localVersion: 1, remoteVersion: 0, reason: 'version_mismatch',
+      });
       mockProjectState.getProject.mockReturnValue(localProject);
       mockSyncCoordinator.loadSingleProjectFromCloud.mockResolvedValueOnce(refreshedRemote);
-      mockSyncCoordinator.resolveConflict.mockResolvedValueOnce({
-        ok: true,
-        value: refreshedRemote,
+      mockSyncCoordinator.resolveConflict.mockImplementationOnce(async () => {
+        await durable.write({ projectId: 'proj-remote-refresh-guard', ownerUserId: 'user-1', localProject,
+          remoteProject: newerRemote, remoteSnapshotFresh: true, conflictedAt: '2026-03-30T00:02:00.000Z',
+          localVersion: 1, remoteVersion: 6, reason: 'version_mismatch' });
+        return { ok: true, value: refreshedRemote };
       });
       const resolved = await service.resolveConflict('proj-remote-refresh-guard', 'remote');
-      expect(resolved).toBe(true);
+      expect(resolved).toBe(false);
       expect(mockConflictStorage.deleteConflict).not.toHaveBeenCalledWith('proj-remote-refresh-guard', 'user-1');
       expect(mockSyncCoordinator.clearActiveConflict).not.toHaveBeenCalled();
     });

@@ -221,7 +221,16 @@ function sinkBytes(sink) {
   return sink.byteCount();
 }
 
-function writeGenerationPayload({ overlay, generationId, sequence, openFile }) {
+function writeGenerationPayload({ overlay, generationId, sequence, openFile,
+  overlaySchemaDigest = CONTRACT.overlaySchemaDigest }) {
+  // Capacity belongs to the registered profile; callers cannot supply a byte cap.
+  const generationContract = overlaySchemaDigest === CONTRACT.overlaySchemaDigest ? CONTRACT
+    : require('./codegraph-overlay-current-schema.cjs').selectOverlaySchemaProfile(overlaySchemaDigest).contract;
+  if (generationContract.overlaySchemaDigest !== overlaySchemaDigest
+    || !Number.isSafeInteger(generationContract.limits.generationBytes)
+    || generationContract.limits.generationBytes < 1) {
+    throw new Error('codegraph-overlay-generation-profile-mismatch');
+  }
   if (!GENERATION_ID.test(generationId) || !SEQUENCE.test(sequence) || typeof openFile !== 'function') {
     throw new TypeError('codegraph-overlay-generation-payload-invalid');
   }
@@ -241,7 +250,7 @@ function writeGenerationPayload({ overlay, generationId, sequence, openFile }) {
     (total, entry) => total + entry.shards.reduce((sum, shard) => sum + shard.bytes, 0),
     0,
   );
-  if (totalBytes > CONTRACT.limits.generationBytes) throw new Error('codegraph-overlay-generation-byte-limit');
+  if (totalBytes > generationContract.limits.generationBytes) throw new Error('codegraph-overlay-generation-byte-limit');
   return deepFreeze({
     compatibility,
     skeleton,

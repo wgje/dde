@@ -17,6 +17,7 @@ import { ChangeTrackerService } from './change-tracker.service';
 import { ProjectConflictCaptureService } from './project-conflict-capture.service';
 import { ProjectConflictDirectSyncService } from './project-conflict-direct-sync.service';
 import { createProjectConflictHandoffSettlement } from './project-operation-conflict-retry-settlement.controller';
+import { createRemoteProjectSelection, readRemoteProjectSelection, settleRemoteProjectSelection, type RemoteProjectSelection } from './project-operation-conflict-remote-settlement.controller';
 import {
   localBackupUiRestoreWriterQuiescence,
   type LocalBackupUiRestoreWriterContinuation,
@@ -54,7 +55,7 @@ import type {
   ResolveConflictInternalOptions,
   ResolvedConflictSaveContext,
 } from './project-operation-conflict.types';
-
+type RemoteAwareConflictContext = ConflictResolutionContext & { remoteOriginalConflict?: ConflictRecord };
 type PendingTaskDeleteHandoffResult = { ok: boolean; actionId?: string };
 @Injectable({ providedIn: 'root' })
 export class ProjectOperationConflictService {
@@ -92,6 +93,7 @@ export class ProjectOperationConflictService {
     advanceConflictLocalHandoff: input => this.conflictStorage.advanceProjectConflictLocalHandoff(input),
     clearCompletedConflict: input => this.conflictStorage.deleteCompletedProjectConflictLocalHandoff(input),
     removeCompletedAction: input => this.actionQueue.removeCompletedLocalHandoffStrictlyForOwner(input),
+    settleResolvedDeadLetters: (input, isCurrent) => this.actionQueue.settleResolvedProjectDeadLetters(input, isCurrent),
     now: () => new Date().toISOString(),
   });
   isProjectSessionContextCurrent(
@@ -106,7 +108,6 @@ export class ProjectOperationConflictService {
     if (authCurrent && this.userSession.isSessionContextCurrent(context.sessionGeneration, context.ownerUserId)) {
       return true;
     }
-
     this.logger.debug('忽略过期的项目操作结果', {
       stage,
       projectId,
@@ -172,7 +173,6 @@ export class ProjectOperationConflictService {
     const canDeleteStoredConflict = !conflictFingerprint
       || !currentStoredConflict
       || doesStoredConflictMatchFingerprint(currentStoredConflict, conflictFingerprint);
-
     if (currentStoredConflict && canDeleteStoredConflict) {
       await this.conflictStorage.deleteConflict(projectId, ownerUserId);
       if (sessionContext && !this.canSettleConflictStateForOwner(sessionContext, projectId, 'resolveConflict:after-delete-conflict')) {
@@ -211,7 +211,6 @@ export class ProjectOperationConflictService {
         this.syncCoordinator.resolveConflict(projectId, choice, localProject, remoteProject),
     });
   }
-
   async resolveConflictWithPlan(
     projectId: string,
     plan: ConflictResolutionPlan,
@@ -229,7 +228,6 @@ export class ProjectOperationConflictService {
         this.syncCoordinator.resolveConflictWithPlan(projectId, plan, localProject, remoteProject),
     });
   }
-
   private async resolveConflictInternal(options: ResolveConflictInternalOptions): Promise<boolean> {
     const sessionContext = {
       ...createProjectSessionContext(
@@ -237,9 +235,26 @@ export class ProjectOperationConflictService {
       ),
       authFence: this.auth.captureAuthIdentityFence(),
     };
-    const context = await this.loadConflictResolutionContext(options, sessionContext);
+    let initialStoredConflict: ConflictRecord | null | undefined;
+    if (options.finalizeAsRemote) {
+      const stored = await this.conflictStorage.getConflict(options.projectId);
+      if (!this.isProjectSessionContextCurrent(sessionContext, 'resolveConflict:resume-remote', options.projectId)) return false;
+      initialStoredConflict = stored;
+      if (stored?.localHandoff) {
+        const selection = readRemoteProjectSelection(stored);
+        if (!selection || selection.ownerUserId !== (sessionContext.ownerUserId ?? AUTH_CONFIG.LOCAL_MODE_USER_ID)) return false;
+        const active = this.syncCoordinator.conflictData();
+        const canClearActive = doesStoredConflictMatchFingerprint(stored, captureConflictFingerprint(null, active, selection.ownerUserId));
+        const completed = await localBackupUiRestoreWriterQuiescence.runAsync(selection.ownerUserId, 'project-state',
+          continuation => this.persistRemoteSelection(selection, sessionContext, continuation));
+        if (completed && canClearActive && doesActiveConflictMatchSnapshot(this.syncCoordinator.conflictData(), active)) {
+          this.syncCoordinator.clearActiveConflict();
+        }
+        return completed;
+      }
+    }
+    const context = await this.loadConflictResolutionContext(options, sessionContext, initialStoredConflict);
     if (!context) return false;
-
     const resolvedProject = await this.resolveAndApplyConflictProject(options, context);
     if (!resolvedProject) return false;
 
@@ -249,10 +264,12 @@ export class ProjectOperationConflictService {
   private async loadConflictResolutionContext(
     options: ResolveConflictInternalOptions,
     sessionContext: ProjectSessionContext,
-  ): Promise<ConflictResolutionContext | null> {
+    storedConflictHint?: ConflictRecord | null,
+  ): Promise<RemoteAwareConflictContext | null> {
     const { projectId } = options;
     const activeConflict = this.syncCoordinator.conflictData();
-    const storedConflict = await this.conflictStorage.getConflict(projectId);
+    const storedConflict = storedConflictHint === undefined
+      ? await this.conflictStorage.getConflict(projectId) : storedConflictHint;
     if (!this.isProjectSessionContextCurrent(sessionContext, 'resolveConflict:get-stored-conflict', projectId)) {
       return null;
     }
@@ -269,6 +286,10 @@ export class ProjectOperationConflictService {
     const localProject = this.projectState.getProjectWithCurrentData(projectId) ?? storedConflict?.localProject;
     if (!localProject) return null;
 
+    const remoteOriginalConflict = options.finalizeAsRemote
+      ? this.buildConflictRecord(projectId, sessionContext.ownerUserId, localProject, conflictData?.remote,
+        pendingTaskDeleteIds, pendingTaskDeleteBaseUpdatedAtMap, storedConflict, conflictData)
+      : undefined;
     const remoteProject = await this.resolveConflictRemoteProject(options, sessionContext, localProject, conflictData, storedConflict);
     if (remoteProject === null) return null;
 
@@ -292,6 +313,7 @@ export class ProjectOperationConflictService {
       activeConflict,
       conflictFingerprint,
       conflictRecord,
+      remoteOriginalConflict,
     };
   }
 
@@ -342,7 +364,7 @@ export class ProjectOperationConflictService {
 
   private async resolveAndApplyConflictProject(
     options: ResolveConflictInternalOptions,
-    context: ConflictResolutionContext,
+    context: RemoteAwareConflictContext,
   ): Promise<Project | null> {
     const result = await options.runResolution(context.localProject, context.remoteProject);
     if (!this.isProjectSessionContextCurrent(context.sessionContext, 'resolveConflict:resolve', context.projectId)) {
@@ -362,7 +384,7 @@ export class ProjectOperationConflictService {
 
   private finalizeResolvedConflict(
     options: ResolveConflictInternalOptions,
-    context: ConflictResolutionContext,
+    context: RemoteAwareConflictContext,
     resolvedProject: Project,
   ): Promise<boolean> {
     const ownerUserId = context.sessionContext.ownerUserId ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
@@ -380,19 +402,18 @@ export class ProjectOperationConflictService {
 
   private async finalizeResolvedConflictUnderWriter(
     options: ResolveConflictInternalOptions,
-    context: ConflictResolutionContext,
+    context: RemoteAwareConflictContext,
     resolvedProject: Project,
     continuation: LocalBackupUiRestoreWriterContinuation,
   ): Promise<boolean> {
     if (options.finalizeAsRemote) {
-      if (!this.finalizeRemoteResolvedConflict(context, resolvedProject, continuation)) return false;
-      return this.clearResolvedConflictSaveState(
-        this.toResolvedConflictSaveContext(
-          context,
-          resolvedProject,
-          context.sessionContext.ownerUserId ?? AUTH_CONFIG.LOCAL_MODE_USER_ID,
-        ),
-      );
+      const owner = context.sessionContext.ownerUserId ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
+      const selection = createRemoteProjectSelection(owner, context.conflictRecord, resolvedProject, context.localProject, context.remoteOriginalConflict);
+      const completed = await this.persistRemoteSelection(selection, context.sessionContext, continuation);
+      if (completed && doesActiveConflictMatchSnapshot(this.syncCoordinator.conflictData(), context.activeConflict)) {
+        this.syncCoordinator.clearActiveConflict();
+      }
+      return completed;
     }
 
     const userId = context.sessionContext.ownerUserId;
@@ -422,28 +443,31 @@ export class ProjectOperationConflictService {
     return this.persistResolvedConflictDurably(saveContext, options.backgroundPersist, continuation);
   }
 
-  private finalizeRemoteResolvedConflict(
-    context: ConflictResolutionContext,
-    resolvedProject: Project,
+  private async persistRemoteSelection(
+    selection: RemoteProjectSelection,
+    sessionContext: ProjectSessionContext,
     continuation: LocalBackupUiRestoreWriterContinuation,
-  ): boolean {
-    if (!this.isProjectSessionContextCurrent(context.sessionContext, 'resolveConflict:finalize-remote', context.projectId)) {
-      return false;
-    }
-
-    this.finalizeResolvedProject(
-      context.projectId,
-      resolvedProject,
-      { pendingSync: false },
-      context.sessionContext.ownerUserId,
-      undefined,
-      continuation,
-    );
-    return true;
+  ): Promise<boolean> {
+    const activeConflict = this.syncCoordinator.conflictData();
+    return settleRemoteProjectSelection(selection, {
+      isCurrent: () => this.isProjectSessionContextCurrent(sessionContext, 'resolveConflict:settle-remote', selection.projectId)
+        && doesActiveConflictMatchSnapshot(this.syncCoordinator.conflictData(), activeConflict),
+      getCurrentProjects: () => this.projectState.getProjectsWithCurrentData(),
+      hasPendingProjectActions: () => this.actionQueue.getPendingActionsForProject(selection.projectId).length > 0,
+      getConflict: () => this.conflictStorage.getConflict(selection.projectId),
+      persistRequirement: input => this.conflictStorage.persistProjectConflictLocalHandoffRequirement(input),
+      reserve: input => this.conflictStorage.reserveProjectConflictLocalHandoff(input),
+      verify: input => this.conflictStorage.verifyProjectConflictLocalHandoffReservation(input),
+      advance: input => this.conflictStorage.advanceProjectConflictLocalHandoff(input),
+      clearCompleted: input => this.conflictStorage.deleteCompletedProjectConflictLocalHandoff(input),
+      persistProjects: (projects, owner) => this.projectData.saveOfflineSnapshotAndWait(projects, owner),
+      publishProjects: (projects, owner) => this.projectState.updateProjects(() => projects, owner, continuation),
+      settleDeadLetters: (input, isCurrent) => this.actionQueue.settleResolvedProjectDeadLetters(input, isCurrent),
+    });
   }
 
   private toResolvedConflictSaveContext(
-    context: ConflictResolutionContext,
+    context: RemoteAwareConflictContext,
     resolvedProject: Project,
     userId: string,
   ): ResolvedConflictSaveContext {

@@ -1,3 +1,4 @@
+import { projectArchiveJsonValue } from './project-conflict-archive-json.helpers';
 import type { Connection, Project, Task } from '../models';
 import type {
   ProjectConflictLocalHandoff,
@@ -86,6 +87,8 @@ export interface PersistProjectConflictLocalHandoffRequirementInput
 export interface VerifyProjectConflictLocalHandoffInput
   extends ProjectConflictLocalHandoffIdentity {
   reservationId: string;
+  /** Remote local-only decisions also bind the current conflict record at the mutation boundary. */
+  expectedStoredConflictFingerprint?: string;
 }
 
 export interface AdvanceProjectConflictLocalHandoffInput
@@ -353,6 +356,10 @@ export function verifyStoredConflictLocalHandoffReservation(
     if (handoff.reservationId !== input.reservationId) {
       return { result: { status: 'contended' } };
     }
+    if (input.expectedStoredConflictFingerprint !== undefined
+      && createProjectConflictRecordFingerprint(projectArchiveJsonValue(record)) !== input.expectedStoredConflictFingerprint) {
+      return { result: { status: 'identity-mismatch' } };
+    }
     return {
       result: handoff.state === 'reserved' || handoff.state === 'effects-applied'
         ? { status: 'committed' }
@@ -376,6 +383,10 @@ export function advanceStoredConflictLocalHandoff(
     }
     if (handoff.reservationId !== input.reservationId) {
       return { result: { status: 'contended' } };
+    }
+    if (input.expectedStoredConflictFingerprint !== undefined
+      && createProjectConflictRecordFingerprint(projectArchiveJsonValue(record)) !== input.expectedStoredConflictFingerprint) {
+      return { result: { status: 'identity-mismatch' } };
     }
     const stateRank: Record<ProjectConflictLocalHandoff['state'], number> = {
       required: 0, reserved: 1, 'effects-applied': 2, complete: 3,
@@ -414,6 +425,10 @@ export function deleteCompletedStoredConflictLocalHandoff(
     }
     if (handoff.reservationId !== input.reservationId) {
       return { result: { status: 'contended' } };
+    }
+    if (input.expectedStoredConflictFingerprint !== undefined
+      && createProjectConflictRecordFingerprint(projectArchiveJsonValue(record)) !== input.expectedStoredConflictFingerprint) {
+      return { result: { status: 'identity-mismatch' } };
     }
     return handoff.state === 'complete'
       ? { delete: true, result: { status: 'committed' } }

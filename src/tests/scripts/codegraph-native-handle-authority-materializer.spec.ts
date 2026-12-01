@@ -3,15 +3,20 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { createRequire } from 'node:module';
 
-const REPO = path.resolve('D:/Code/dde');
-const ROOT = path.resolve('scripts/contracts/codegraph-native-handle-authority-revision4.schema.json');
-const MODULE = path.resolve('scripts/lib/codegraph-native-handle-authority-materializer.cjs');
-const VALIDATOR = path.resolve('scripts/validate-codegraph-native-handle-authority-revision4.cjs');
+const REPO = path.dirname(createRequire(import.meta.url).resolve('../../../package.json'));
+const ROOT = path.join(REPO, 'scripts/contracts/codegraph-native-handle-authority-revision4.schema.json');
+const MODULE = path.join(REPO, 'scripts/lib/codegraph-native-handle-authority-materializer.cjs');
+const VALIDATOR = path.join(REPO, 'scripts/validate-codegraph-native-handle-authority-revision4.cjs');
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'cgnh-rev4-'));
 afterEach(() => fs.rmSync(TMP, { recursive: true, force: true }));
 
 describe('codegraph native handle authority revision4 materializer', () => {
+  it('resolves source evidence from this checkout', () => {
+    expect(fs.realpathSync(REPO)).toBe(fs.realpathSync(path.resolve('.')));
+  });
+
   it('has the five exact5 source files', () => {
     expect(fs.existsSync(ROOT)).toBe(true);
     expect(fs.existsSync(MODULE)).toBe(true);

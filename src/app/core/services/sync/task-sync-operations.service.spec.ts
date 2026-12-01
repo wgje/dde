@@ -21,6 +21,7 @@ import { SentryLazyLoaderService } from '../../../../services/sentry-lazy-loader
 import { SyncRpcClientService, type SyncRpcResult } from '../../../../services/sync-rpc-client.service';
 import { DataSafetyAuditPersistence } from '../../../../services/data-safety-audit-persistence';
 import { Task } from '../../../../models';
+import { createTask as createConflictTask } from './retry-queue-test-data.spec-helpers';
 import { TaskStore } from '../../state/stores';
 import { TaskDeleteConflictCaptureService } from './task-delete-conflict-capture.service';
 import { resetBrowserNetworkSuspensionTrackingForTests } from '../../../../utils/browser-network-suspension';
@@ -411,6 +412,20 @@ describe('TaskSyncOperationsService', () => {
   });
 
   registerTaskSyncOperationsPositionSpecs(getPositionSpecContext);
+
+  it('returns structured permanent task conflict without publishing a low-level toast', async () => {
+    const conflict = Object.assign(new Error('remote version changed'), {
+      name: 'VersionConflictError', errorType: 'VersionConflictError', code: 'TASK_REMOTE_NEWER', isRetryable: false,
+      details: { operationId: 'op-task-notification', remoteUpdatedAt: '2026-12-01T10:00:00Z' },
+    });
+    vi.mocked(TestBed.inject(RequestThrottleService).execute).mockRejectedValueOnce(conflict);
+    const task = createConflictTask('low-level-toast');
+    await expect(service.pushTask(task, 'project-1', false, false, 'user-1', false, 'task_full_upsert', 'op-task-notification'))
+      .rejects.toMatchObject({ isPermanentFailure: true, originalError: conflict, context: { taskId: task.id, projectId: 'project-1' } });
+    expect(TestBed.inject(ToastService).warning).not.toHaveBeenCalled();
+    expect(TestBed.inject(SentryLazyLoaderService).captureMessage).toHaveBeenCalledWith('Optimistic lock conflict in pushTask', expect.any(Object));
+    expect(mockRetryQueue.addDurably).not.toHaveBeenCalled();
+  });
 
   it('sourceUserId 与当前会话不匹配时应拒绝写云端并按原 owner 入队', async () => {
     const task: Task = {

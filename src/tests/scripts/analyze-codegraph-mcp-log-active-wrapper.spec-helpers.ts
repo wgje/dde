@@ -403,7 +403,10 @@ export function registerAnalyzeCodegraphMcpLogActiveWrapperSpecs(): void {
         '--project-root',
         projectRoot,
         '--fail-on-untrusted-direct-mcp',
-      ]);
+      ], {
+        // This fixture exercises project config selection rather than an inherited CI override.
+        NANOFLOW_CODEGRAPH_CODEX_CONFIG: undefined,
+      });
       const summary = JSON.parse(result.stdout);
 
       expect(result.status, result.stderr || result.stdout).toBe(0);

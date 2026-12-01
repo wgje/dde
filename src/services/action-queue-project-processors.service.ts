@@ -97,6 +97,7 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
     advanceConflictLocalHandoff: input => this.conflictStorage.advanceProjectConflictLocalHandoff(input),
     clearCompletedConflict: input => this.conflictStorage.deleteCompletedProjectConflictLocalHandoff(input),
     removeCompletedAction: input => this.actionQueue.removeCompletedLocalHandoffStrictlyForOwner(input),
+    settleResolvedDeadLetters: (input, isCurrent) => this.actionQueue.settleResolvedProjectDeadLetters(input, isCurrent),
     now: () => new Date().toISOString(),
   });
   private projectConflictHandler: ProjectConflictHandler | null = null;
@@ -660,6 +661,8 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
       return true;
     }
 
+    if (result.hasTerminalConflicts) return this.handleProjectMutationConflict(payload, result, mutationContext);
+
     if (result.partialRetryHandoff) {
       return this.deferPartialProjectRetryHandoff(payload, result, mutationContext.actionType);
     }
@@ -700,7 +703,8 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
         payload.project, mutationContext, payload.taskIdsToDelete,
         payload.taskDeleteBaseUpdatedAtMap, result.remoteData,
       );
-      if (saved) return true;
+      if (saved) return result.partialRetryHandoff
+        ? this.deferPartialProjectRetryHandoff(payload, result, mutationContext.actionType) : true;
     } catch (error) {
       this.logger.warn('项目冲突未能耐久保存，保留原队列项', { error, projectId: payload.project.id });
     }
@@ -831,6 +835,7 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
       remoteHandler: this.projectConflictHandler,
       remoteProject,
     }, {
+      storage: this.conflictStorage,
       saveConflict: record => this.conflictStorage.saveConflict(record),
       warn: (title, message) => this.toast.warning(title, message),
     });

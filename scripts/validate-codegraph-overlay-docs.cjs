@@ -500,6 +500,7 @@ const REGISTERED_RELATIONS = new Set([
   'return-type',
   'risk-tag',
   'route',
+  'route-target',
   'signal',
   'source-file',
   'sql-function',

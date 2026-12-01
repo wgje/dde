@@ -681,6 +681,7 @@ describe('BatchSyncService owner isolation', () => {
     mockChangeTracker,
     mockSyncState,
     mockConflictStorage: mockConflictStorageService,
+    sessionResetCallbacks,
   }));
 
   registerBatchSyncPurgeHandoffSpecs(() => ({

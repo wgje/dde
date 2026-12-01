@@ -587,6 +587,20 @@ describe('持久化状态管理', () => {
       });
     });
 
+    it('does not announce conflict-center transfer after its durable capture returns false', async () => {
+      const project = createTestProject({ id: 'conflict-storage-rejected' });
+      mockProjectStateService.activeProject.set(project);
+      mockProjectStateService.projects.set([project]);
+      mockSyncService.saveProjectSmart.mockResolvedValueOnce({ success: false, conflict: true });
+      mockConflictStorageService.saveConflict.mockResolvedValueOnce(false);
+      mockToastService.warning.mockClear();
+      service.markLocalChanges('content');
+      service.schedulePersist();
+      await vi.advanceTimersByTimeAsync(3000);
+      await vi.waitFor(() => expect(mockConflictStorageService.saveConflict).toHaveBeenCalled());
+      expect(mockToastService.warning).not.toHaveBeenCalled();
+    });
+
     it('旧会话的自动持久化冲突结果不应注入当前 active conflict', async () => {
       const project = createTestProject({ id: 'proj-stale-conflict' });
       mockProjectStateService.activeProject.set(project);

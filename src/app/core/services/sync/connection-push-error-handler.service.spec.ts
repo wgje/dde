@@ -131,7 +131,7 @@ describe('ConnectionPushErrorHandlerService', () => {
       enqueueRetry,
     )).rejects.toThrow(PermanentFailureError);
 
-    expect(toast.warning).toHaveBeenCalledWith('版本冲突', '数据已被修改，请刷新后重试');
+    expect(toast.warning).not.toHaveBeenCalled();
     expect(sentry.captureMessage).toHaveBeenCalledWith(
       'Optimistic lock conflict in pushConnection',
       expect.objectContaining({

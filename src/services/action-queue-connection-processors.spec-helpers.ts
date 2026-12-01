@@ -4,6 +4,7 @@ import {
   getProcessor,
   mockActionQueueService,
   mockAuthService,
+  mockConflictStorageService,
   mockLoggerCategory,
   mockProjectStateService,
   mockRetryQueueService,
@@ -15,6 +16,27 @@ import {
 } from './action-queue-processors.spec-helpers';
 
 export function registerActionQueueConnectionProcessorSpecs(): void {
+  it('captures independent connection conflicts and announces the unresolved project once', async () => {
+    for (const suffix of ['a', 'b']) {
+      const connection = { id: `connection-conflict-${suffix}`, source: 'task-a', target: 'task-b' };
+      mockSyncService.pushConnectionFromActionQueue.mockResolvedValueOnce({
+        outcome: 'conflict', error: Object.assign(new Error('remote newer'), { code: 'CONNECTION_REMOTE_NEWER' }),
+      });
+      const lease = new AbortController();
+      const result = await getProcessor('connection:update')({
+        id: `action-conflict-${suffix}`, operationId: `op-conflict-${suffix}`, type: 'update',
+        entityType: 'connection', entityId: connection.id,
+        payload: { connection, projectId: 'project-1', sourceUserId: 'test-user' },
+      } as QueuedAction, { leaseSignal: lease.signal });
+      expect(result).toBe(true);
+      mockConflictStorageService.getConflict.mockResolvedValue({ acknowledged: false });
+    }
+    expect(mockConflictStorageService.saveConflict).toHaveBeenCalledTimes(2);
+    expect(mockToastService.warning).toHaveBeenCalledExactlyOnceWith('检测到数据冲突', expect.stringContaining('project-1'));
+    expect(mockActionQueueService.markActionResolvedWithoutRemote).toHaveBeenCalledTimes(2);
+    expect(mockActionQueueService.markActionSyncedRemotely).not.toHaveBeenCalled();
+  });
+
   it('connection:create passes the granted lease signal to fenced replay', async () => {
     const handler = getProcessor('connection:create');
     const lease = new AbortController();

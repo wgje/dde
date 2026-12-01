@@ -308,7 +308,7 @@ export function registerSimpleSyncRuntimeSessionSpecs(context: SimpleSyncRuntime
 
         // 不应加入重试队列
         expect(service.state().pendingCount).toBe(0);
-        expect(mockToast.warning).toHaveBeenCalledWith('版本冲突', '数据已被修改，请刷新后重试');
+        expect(mockToast.warning).not.toHaveBeenCalled();
         expect(mockCaptureMessage).toHaveBeenCalledWith(
           'Optimistic lock conflict in pushTask',
           expect.objectContaining({
@@ -377,7 +377,7 @@ export function registerSimpleSyncRuntimeSessionSpecs(context: SimpleSyncRuntime
 
         // 不应加入重试队列
         expect(service.state().pendingCount).toBe(0);
-        expect(mockToast.warning).toHaveBeenCalledWith('版本冲突', '数据已被修改，请刷新后重试');
+        expect(mockToast.warning).not.toHaveBeenCalled();
         expect(mockCaptureMessage).toHaveBeenCalledWith(
           'Optimistic lock conflict in pushConnection',
           expect.objectContaining({
