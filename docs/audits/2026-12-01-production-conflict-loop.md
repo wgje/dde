@@ -380,3 +380,43 @@ minimap publication and distinguishes CI merge execution from the candidate
 branch's unchanged original base binding. It does not merge PR #85 or deploy
 the conflict repair. Original operation evidence, production business data and
 phone/browser storage remain untouched; backup/restore remains HOLD / NO_RELEASE.
+## r8: isolate the project-config fixture from the CI override
+
+All 17 checks on `53af3a7162e96104e6225c8873fb56fd7ffbb1a4` are now terminal:
+6 success, 7 failure and 4 skipped. Six failures share the r7 contract expectation;
+the remaining adapter failure is independent. Its full raw log is preserved in
+`ci-53af3a71-adapter.raw.log` (SHA256
+`84ea824048891a34baeec2ae8ab45d509473f6fa58676c2297b7ca221c22d1c5`).
+The infrastructure phase reported 1 failed /661 passed /15 skipped in nine files.
+
+The project-config analyzer fixture inherited CI's explicit
+`NANOFLOW_CODEGRAPH_CODEX_CONFIG`. Runtime correctly honored that override, while
+the fixture expected its synthetic project config. Only this analyzer subprocess
+now receives the variable as undefined. The real scope assertion, global process
+environment, production configuration precedence and explicit-override tests
+remain unchanged. This is a test-input isolation correction, not a runtime fix.
+
+Original bytes plus a synthetic CI override reproduced 1 failed /103 passed in
+the complete analyzer suite. Removing only the override made the focused case
+pass. Corrected bytes with the same override pass all 104 analyzer tests; an
+independent configuration probe still selects an explicit override ahead of a
+project config. Scoped lint and diff checks exit 0. These executions were on
+Windows; the following Linux exact-head CI remains required. Source, logs and
+the final repair receipt are retained under
+`adapter-active-wrapper-env-isolation-20261201-234547-a0ef102bf01d43b5af18329a7df7524f`.
+
+The r7 contract and its time-bound audit were committed locally as
+`552c23eaeeacd50ca4aa45bf99b8db45cae68799`, parent `53af3a71...`, tree
+`22e85b59ea2ab71d8e7bd4d79590925273f75281`. Its new immutable manifest SHA256 is
+`20ecb32ec1002d48ec76767f2bb1737bfa2a671c5778cfe163946322d92379e9`.
+All 114 real Git blobs, index/commit tree, sole parent, branch and exact two-path
+commit scope matched. Normal secret, 4,465-file encoding and coupled-change hooks
+passed. The owned commit barrier was read back RELEASED. The original 80 product
+paths and both untracked pyc files remain intact. The next push will include the
+separate r8 test correction; local GREEN is not remote CI acceptance.
+
+Cloudflare readback at `2026-12-01T15:49:30Z` still identifies production canonical
+deployment `587ab4c9-c441-4223-8ecd-89c066c9671d`, commit
+`f5b22db96db1378ea73a8746a3dbd42658d9387a`. PR #85 is unmerged and its conflict
+repair is unpublished. No production business rows or phone/browser storage have
+been changed. Scheduled-backup and restore proof remain HOLD / NO_RELEASE.
