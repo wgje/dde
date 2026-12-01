@@ -1,3 +1,4 @@
+import type { ProjectConflictResolutionSettlementInput } from './project-conflict-resolution-settlement.helpers';
 import { filterArchivedFocusActions } from './focus-conflict-archive-queue.helpers';
 /**
  * QueueBackupService — IndexedDB 队列备份服务
@@ -11,9 +12,9 @@ import { filterArchivedFocusActions } from './focus-conflict-archive-queue.helpe
  */
 import { Injectable, inject } from '@angular/core';
 import { LoggerService } from './logger.service';
-import { archiveFocusConflictInDatabase, backupDeadLettersWithFocusArchives, filterArchivedFocusConflictsInDatabase,
+import { archiveFocusConflictInDatabase, archiveResolvedProjectConflictsInDatabase, backupDeadLettersWithFocusArchives, filterArchivedFocusConflictsInDatabase,
   decodeFocusConflictArchiveRecord, getFocusConflictArchiveRecordId, readFocusConflictArchivesInDatabase,
-  type FocusConflictArchive, type FocusConflictArchiveResult, type FocusConflictRemoteEvidence,
+  type FocusConflictArchive, type FocusConflictArchiveRecord, type FocusConflictArchiveResult, type FocusConflictRemoteEvidence, type ProjectConflictResolutionArchiveResult,
 } from './focus-conflict-archive.helpers';
 import type {
   DeadLetterItem,
@@ -122,6 +123,19 @@ export type QueueBackupUnclaimedRestoreTransitionState =
   | 'unknown';
 
 type QueueBackupMutationIntent = 'normal' | 'explicit-full-wipe';
+export type QueueBackupProjectRetryResult = QueueBackupStrictUpdateResult
+  | { status: 'archived'; queue: QueuedAction[]; record: FocusConflictArchiveRecord }
+  | { status: 'intent-retained'; queue: QueuedAction[] }
+  | { status: 'identity-conflict'; queue: QueuedAction[] };
+interface ProjectRetryArchiveGuard {
+  record: FocusConflictArchiveRecord | null;
+  seal: string;
+  changed: boolean;
+  archived: boolean;
+  retained: boolean;
+  identityConflict: boolean;
+}
+
 
 /**
  * Legacy 队列审查条目
@@ -181,6 +195,20 @@ export class QueueBackupService {
       this.logger.warn('Focus 冲突归档写入异常', error);
       return { status: 'storage-failed' };
     }
+    finally { db?.close(); }
+  }
+
+  async archiveResolvedProjectConflicts(
+    input: ProjectConflictResolutionSettlementInput, isCurrent: () => boolean,
+    additionalDeadLetters: DeadLetterItem[] = [],
+  ): Promise<ProjectConflictResolutionArchiveResult> {
+    if (typeof indexedDB === 'undefined') return { status: 'storage-failed' };
+    let db: IDBDatabase | undefined;
+    try {
+      db = await this.openQueueBackupDb();
+      return await archiveResolvedProjectConflictsInDatabase(db,
+        this.focusArchiveStoreOptions(input.ownerUserId), input, isCurrent, additionalDeadLetters);
+    } catch { return { status: 'storage-failed' }; }
     finally { db?.close(); }
   }
 
@@ -248,6 +276,48 @@ export class QueueBackupService {
     updater: (queue: QueuedAction[], context: QueueBackupUpdateContext) => QueuedAction[],
   ): Promise<QueueBackupStrictUpdateResult> {
     return this.updateQueueWithIntent(ownerUserId, updater, 'normal');
+  }
+
+  /** A stale tab may retry only while its original operation is not already resolved. */
+  async retryProjectDeadLetterForOwner(
+    ownerUserId: string, action: QueuedAction, fallbackQueue: QueuedAction[], isCurrent: () => boolean,
+  ): Promise<QueueBackupProjectRetryResult> {
+    const guard: ProjectRetryArchiveGuard = { record: null, seal: '', changed: false, archived: false,
+      retained: false, identityConflict: false };
+    const source = structuredClone(action), fallback = structuredClone(fallbackQueue);
+    const identity = (value: QueuedAction): string => canonicalizePersistedValue({
+      operationId: value.operationId, type: value.type, entityType: value.entityType, entityId: value.entityId,
+      payload: value.payload, timestamp: value.timestamp, localCommittedAt: value.localCommittedAt,
+    });
+    const archiveState = (value: QueuedAction): 'archived' | 'unmatched' | 'identity-conflict' => {
+      if (!guard.record) return 'unmatched';
+      try {
+        return filterArchivedFocusActions([value], { ...guard.record, archives: [] }).length === 0 ? 'archived' : 'unmatched';
+      } catch { return 'identity-conflict'; }
+    };
+    const result = await this.updateQueueWithIntent(ownerUserId, (queue, context) => {
+      if (!isCurrent()) throw new Error('Project dead-letter retry owner changed');
+      const base = context.recordFound ? queue : fallback;
+      const sourceArchiveState = archiveState(source);
+      if (sourceArchiveState === 'identity-conflict') {
+        guard.identityConflict = true;
+        return preserveQueueBackupWithoutWrite(queue);
+      }
+      if (sourceArchiveState === 'archived') {
+        guard.archived = true;
+        return base.filter(value => archiveState(value) !== 'archived');
+      }
+      if (base.some(value => (value.id === source.id || value.operationId === source.operationId)
+        && (identity(value) !== identity(source) || value.syncState === 'syncing'))) {
+        guard.retained = true;
+        return context.recordFound ? preserveQueueBackupWithoutWrite(queue) : base;
+      }
+      return [...base.filter(value => value.id !== source.id), source];
+    }, 'normal', guard);
+    if (result.status !== 'committed' && result.status !== 'no-write') return result;
+    if (guard.identityConflict) return { status: 'identity-conflict', queue: result.queue };
+    if (guard.archived && guard.record) return { status: 'archived', queue: result.queue, record: guard.record };
+    return guard.retained ? { status: 'intent-retained', queue: result.queue } : result;
   }
 
   async clearQueueForFullWipe(ownerUserId: string): Promise<boolean> {
@@ -440,6 +510,7 @@ export class QueueBackupService {
     ownerUserId: string,
     updater: (queue: QueuedAction[], context: QueueBackupUpdateContext) => QueuedAction[],
     intent: QueueBackupMutationIntent,
+    projectRetry?: ProjectRetryArchiveGuard,
   ): Promise<QueueBackupStrictUpdateResult> {
     if (typeof indexedDB === 'undefined') return { status: 'storage-failed' };
     let db: IDBDatabase | undefined;
@@ -451,7 +522,19 @@ export class QueueBackupService {
       const validatedV2 = observedTransition?.schemaVersion === 2
         ? await isQueueBackupPersonalRestoreTransitionV2(observedTransition, snapshot.record?.actions) ? observedTransition : null
         : undefined;
-      return await this.updateQueueRecord(db, recordId, ownerUserId, updater, intent, validatedV2);
+      // Digest validation is outside the active write transaction; the raw seal is checked inside it.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (projectRetry) {
+          const [raw] = await this.readQueueBackupStoreValues(db, [getFocusConflictArchiveRecordId(ownerUserId)]);
+          projectRetry.record = await decodeFocusConflictArchiveRecord(raw, ownerUserId);
+          projectRetry.seal = canonicalizePersistedValue(raw ?? null);
+          projectRetry.changed = false; projectRetry.archived = false; projectRetry.retained = false;
+          projectRetry.identityConflict = false;
+        }
+        const result = await this.updateQueueRecord(db, recordId, ownerUserId, updater, intent, validatedV2, projectRetry);
+        if (!projectRetry?.changed) return result;
+      }
+      return { status: 'storage-failed' };
     } catch (error) {
       this.logger.error('IndexedDB 原子更新异常', error);
       return { status: 'storage-failed' };
@@ -465,6 +548,7 @@ export class QueueBackupService {
     updater: (queue: QueuedAction[], context: QueueBackupUpdateContext) => QueuedAction[],
     intent: QueueBackupMutationIntent,
     validatedV2: QueueBackupPersonalRestoreTransitionV2 | null | undefined,
+    projectRetry?: ProjectRetryArchiveGuard,
   ): Promise<QueueBackupStrictUpdateResult> {
     return new Promise((resolve) => {
       const state = {
@@ -475,10 +559,23 @@ export class QueueBackupService {
       const store = transaction.objectStore(QUEUE_BACKUP_STORE_NAME);
       const getRequest = store.get(recordId);
 
-      getRequest.onsuccess = () => this.applyQueueUpdate(
-        getRequest.result as QueueBackupRecord | undefined, recordId, ownerUserId, updater,
-        intent, validatedV2, state, transaction, store,
-      );
+      const archiveRequest = projectRetry ? store.get(getFocusConflictArchiveRecordId(ownerUserId)) : null;
+      let reads = archiveRequest ? 2 : 1;
+      const applyWhenReady = (): void => {
+        if (--reads > 0) return;
+        try {
+          if (projectRetry && canonicalizePersistedValue(archiveRequest?.result ?? null) !== projectRetry.seal) {
+            projectRetry.changed = true; transaction.abort(); return;
+          }
+          this.applyQueueUpdate(getRequest.result as QueueBackupRecord | undefined,
+            recordId, ownerUserId, updater, intent, validatedV2, state, transaction, store);
+        } catch { transaction.abort(); }
+      };
+      getRequest.onsuccess = applyWhenReady;
+      if (archiveRequest) {
+        archiveRequest.onsuccess = applyWhenReady;
+        archiveRequest.onerror = () => transaction.abort();
+      }
       getRequest.onerror = () => {
         this.logger.error('IndexedDB 原子更新读取失败', getRequest.error);
         transaction.abort();

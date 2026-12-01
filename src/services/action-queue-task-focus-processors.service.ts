@@ -1,3 +1,4 @@
+import { saveConflictWithNotification } from './project-conflict-notification.helpers';
 import { Injectable, Injector, inject } from '@angular/core';
 import {
   FocusConsoleSyncService,
@@ -246,10 +247,9 @@ export class ActionQueueTaskFocusProcessorsService {
     }
     if (result.outcome === 'handoff') return true;
     if (result.outcome === 'conflict'
-      && await this.persistTaskOperationConflict(action, payload, actionType, result.error)
+      && await this.persistTaskOperationConflict(action, payload, actionType, result.error, isFenceCurrent)
       && isFenceCurrent()) {
       this.actionQueue.markActionResolvedWithoutRemote(action.id);
-      this.toast.warning('检测到任务同步冲突', '本地任务修改已转入冲突中心等待处理');
       return true;
     }
     return this.deferTaskReplay(actionType, payload);
@@ -310,6 +310,7 @@ export class ActionQueueTaskFocusProcessorsService {
     payload: TaskPayload,
     actionType: 'task:create' | 'task:update',
     error: unknown,
+    isCurrent: () => boolean,
   ): Promise<boolean> {
     const evidence = resolveRemoteVersionConflictEvidence(error, [
       'TASK_REMOTE_NEWER',
@@ -321,7 +322,7 @@ export class ActionQueueTaskFocusProcessorsService {
 
     const conflictedAt = new Date().toISOString();
     const localProject = this.buildTaskConflictProject(payload);
-    const saved = await this.conflictStorage.saveConflict({
+    const saved = await saveConflictWithNotification({
       projectId: payload.projectId,
       ownerUserId: payload.sourceUserId ?? this.authService.currentUserId() ?? AUTH_CONFIG.LOCAL_MODE_USER_ID,
       localProject,
@@ -344,7 +345,7 @@ export class ActionQueueTaskFocusProcessorsService {
         conflictedAt,
         reason: evidence.reason,
       }],
-    }).catch((saveError) => {
+    }, this.conflictStorage, (title, message) => this.toast.warning(title, message), isCurrent).catch((saveError) => {
       this.logger.error(`${actionType} 冲突证据保存失败，保留 ActionQueue 项等待恢复`, {
         error: saveError,
         taskId: payload.task.id,

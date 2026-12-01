@@ -28,6 +28,7 @@ import { LocalBackupUiRestoreWriterQuiescenceService } from './local-backup-ui-r
 import { createLocalBackupUiRestoreJournal, startLocalBackupUiRestoreMarkerHeartbeat } from './local-backup-ui-restore-journal';
 import { archiveStageContext, archiveStageOperations, captureArchiveStageMarker, type createArchiveRoundtripHarness, exportArchiveDisasterJson } from './focus-archive-backup-roundtrip.spec-helpers';
 import { extractBackupActionQueueActionsForRestore } from './action-queue-restore.helpers';
+import { parseActionQueueEscapeExportJson, restoreActionQueueEscapeExportJson } from './action-queue-escape-export.helpers';
 import { LOCAL_QUEUE_CONFIG } from './action-queue-storage.helpers';
 import { interleaveArchiveCommitDuringCapture } from './focus-archive-snapshot-interleaving.spec-helpers';
 
@@ -208,15 +209,38 @@ export function registerFocusArchiveRestoreBoundarySpecs(context: BoundaryContex
     } finally { guard.stop(); db.close(); }
   });
 
-  it.each(['escape', 'disaster'] as const)('retains different archived payload evidence when the real %s export rejects it', async entry => {
+  it.each(['escape', 'disaster'] as const)('retains different archived payload evidence across the real %s export boundary', async entry => {
     const { item, archive } = await context.seed(); const action = pending(item, true);
     const runtime = context.harness(); runtime.context.pendingActions.set([action]);
     const key = `${LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY}.${owner}`;
-    localStorage.setItem(key, JSON.stringify([action]));
-    await expect(entry === 'escape' ? runtime.storage.exportPendingActionsWithArchivesAsJson() : exportArchiveDisasterJson(owner))
-      .rejects.toThrow(/identity|payload/i);
+    const originalBytes = JSON.stringify([action]); localStorage.setItem(key, originalBytes);
+    const originalDeadLetters = structuredClone(runtime.storage.deadLetterQueue());
+    const originalDeadLetterMirror = localStorage.getItem(`${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.${owner}`);
+    const originalQueueRecord = await context.rawRecord(`queue-backup:${owner}`);
+    const originalDeadLetterRecord = await context.rawRecord(`dead-letter-backup:${owner}`);
+    if (entry === 'escape') {
+      const json = await runtime.storage.exportPendingActionsWithArchivesAsJson(), exported = JSON.parse(json);
+      expect(exported.pendingActions).toEqual(JSON.parse(originalBytes));
+      expect(exported.deadLetterQueue).toEqual(originalDeadLetters);
+      expect(exported.focusConflictArchives).toEqual(archive);
+      expect(exported.focusConflictArchives.archives[0].item).toEqual(item);
+      expect(exported.metadata).toMatchObject({ source: 'action-queue-escape', version: 1, restorePolicy: 'inspect-only' });
+      expect(exported.archiveIdentityConflict).toMatchObject({ reason: 'archive-identity-conflict',
+        pendingActionIds: [action.id], deadLetterActionIds: originalDeadLetters.map(value => value.action.id) });
+      expect(exported.archiveIdentityConflict.message).toMatch(/identity|payload/i);
+      expect(() => parseActionQueueEscapeExportJson(json, owner)).toThrow(/inspect-only/i);
+      const write = vi.spyOn(runtime.backup, 'updateQueueStrictly');
+      await expect(restoreActionQueueEscapeExportJson(json, owner, runtime.backup)).rejects.toThrow(/inspect-only/i);
+      expect(write).not.toHaveBeenCalled();
+    } else {
+      await expect(exportArchiveDisasterJson(owner)).rejects.toThrow(/identity|payload/i);
+    }
     expect(runtime.context.pendingActions()).toEqual([action]);
-    expect(localStorage.getItem(key)).toBe(JSON.stringify([action]));
+    expect(runtime.storage.deadLetterQueue()).toEqual(originalDeadLetters);
+    expect(localStorage.getItem(key)).toBe(originalBytes);
+    expect(localStorage.getItem(`${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.${owner}`)).toBe(originalDeadLetterMirror);
+    expect(await context.rawRecord(`queue-backup:${owner}`)).toEqual(originalQueueRecord);
+    expect(await context.rawRecord(`dead-letter-backup:${owner}`)).toEqual(originalDeadLetterRecord);
     expect(await context.rawRecord(`focus-conflict-archive:${owner}`)).toEqual(archive);
   });
 

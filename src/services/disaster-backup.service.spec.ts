@@ -40,6 +40,12 @@ import { registerDisasterBackupLocalStateSpecs } from './disaster-backup-local-s
 import { registerDisasterBackupReconciliationIdbSpecs } from './disaster-backup-reconciliation-idb.spec-helpers';
 import { registerDisasterBackupOwnerScopeSpecs } from './disaster-backup-owner-scope.spec-helpers';
 import { registerDisasterBackupOwnerRestoreSpecs } from './disaster-backup-owner-restore.spec-helpers';
+import { createProjectConflictRecordFingerprint } from './conflict-storage.helpers';
+import { archiveStageContext, archiveStageOperations, captureArchiveStageMarker, createArchiveRoundtripHarness } from './focus-archive-backup-roundtrip.spec-helpers';
+import { readFocusArchiveDeadLetterExportSnapshot } from './focus-conflict-archive-backup.helpers';
+import type { FocusConflictArchiveRecord } from './focus-conflict-archive.helpers';
+import type { BackupData } from '../../supabase/functions/_shared/backup-utils';
+
 import {
   createBackupTableClient,
   createPersonalBackupTableFixtures,
@@ -480,6 +486,81 @@ describe('DisasterBackupService', () => {
     expect(payload.localState?.deadLetters).toEqual(deadLetters);
     expect(serialized.localState?.actionQueue).toEqual(payload.localState?.actionQueue);
     expect(serialized.localState?.deadLetters).toEqual(deadLetters);
+  });
+
+  it('roundtrips resolved project failure archives with original IDs and inspectable evidence through disaster JSON', async () => {
+    const owner = 'user-1'; const project = createProject();
+    project.tasks[0].completedAt = undefined;
+    const source = createArchiveRoundtripHarness(owner);
+    let restored: ReturnType<typeof createArchiveRoundtripHarness> | undefined;
+    const failed: DeadLetterItem = { action: {
+      id: '88888888-8888-4888-8888-888888888888', operationId: '99999999-9999-4999-8999-999999999999',
+      type: 'update', entityType: 'project', entityId: project.id,
+      payload: { project: structuredClone(project), sourceUserId: owner,
+        taskIdsToDelete: [], taskDeleteBaseUpdatedAtMap: undefined,
+        writePlan: { taskUpsertIds: [project.tasks[0].id], taskDeleteIds: [], connectionUpsertIds: [],
+          connectionDeleteIds: [], taskWriteIntents: { [project.tasks[0].id]: 'task_text_update' } } },
+      timestamp: Date.parse('2026-12-01T10:00:00Z'), retryCount: 5, syncState: 'dead_letter',
+      lastError: 'SYNC_PROJECT_WRITE_FAILED',
+    }, failedAt: '2026-12-01T10:05:00Z', reason: 'max retries' };
+    const unrelated = structuredClone(failed);
+    unrelated.action.id = '77777777-7777-4777-8777-777777777777';
+    unrelated.action.operationId = '66666666-6666-4666-8666-666666666666';
+    unrelated.action.timestamp = Date.parse('2026-12-01T10:20:00Z');
+    const conflictRecord = { projectId: project.id, ownerUserId: owner, localProject: structuredClone(project),
+      localVersion: project.version ?? 1, reason: 'version_mismatch' as const, conflictedAt: '2026-12-01T10:10:00Z',
+      remoteProject: undefined, pendingTaskDeleteIds: undefined, pendingTaskDeleteBaseUpdatedAtMap: undefined };
+    const originalFingerprint = createProjectConflictRecordFingerprint(conflictRecord);
+    try {
+      await source.backup.backupDeadLetters([failed, unrelated], owner);
+      source.storage.deadLetterQueue.set([failed, unrelated]);
+      source.storage.deadLetterSize.set(2);
+      expect(await source.storage.settleResolvedProjectDeadLetters({ ownerUserId: owner, projectId: project.id,
+        actionId: '55555555-5555-4555-8555-555555555555', operationId: '44444444-4444-4444-8444-444444444444',
+        payloadDigest: 'resolved-project-payload', conflictRecord,
+        conflictFingerprint: originalFingerprint,
+      }, () => true)).toBe(true);
+      const { blob } = await createLocalBackupService().buildLocalBlob([project], {
+        autoBackupEnabled: false, autoBackupIntervalMs: 900000,
+      });
+      const backup = JSON.parse(await blob.text()) as BackupData;
+      const archive = backup.localState?.focusConflictArchives as FocusConflictArchiveRecord;
+      expect(archive.projectResolutions?.[0].item).toEqual(JSON.parse(JSON.stringify(failed)));
+      expect(archive.projectResolutions?.[0].resolutionEvidence.conflictRecord).toEqual(JSON.parse(JSON.stringify(conflictRecord)));
+      expect(archive.projectResolutions?.[0].resolutionEvidence.conflictFingerprint).toBe(originalFingerprint);
+      expect(archive.projectResolutions?.[0].resolutionEvidence.conflictRecordUndefinedPaths)
+        .toContainEqual(['localProject', 'tasks', '0', 'completedAt']);
+      expect(archive.projectResolutions?.[0].decision).toBe('superseded-by-user-conflict-resolution');
+      expect(archive.projectResolutions?.[0].itemDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
+      const exportedDeadLetters = backup.localState?.deadLetters as DeadLetterItem[];
+      expect(new Set(exportedDeadLetters.map(item => item.action.operationId)))
+        .toEqual(new Set([unrelated.action.operationId]));
+      expect(exportedDeadLetters.every(item => item.action.retryCount === 5)).toBe(true);
+      expect(JSON.stringify(backup.localState?.dataSafety?.replayPlan.steps)).not.toContain(failed.action.operationId);
+      source.storage.reset(); localStorage.clear();
+      await new Promise<void>((resolve, reject) => {
+        const request = indexedDB.deleteDatabase('nanoflow-queue-backup');
+        request.onsuccess = () => resolve(); request.onerror = () => reject(request.error);
+        request.onblocked = () => reject(new Error('queue backup fixture did not close'));
+      });
+      restored = createArchiveRoundtripHarness(owner);
+      restored.storage.deadLetterQueue.set([failed]); restored.storage.deadLetterSize.set(1);
+      const marker = await captureArchiveStageMarker(owner);
+      const operations = archiveStageOperations(restored, backup, marker);
+      const context = archiveStageContext(marker);
+      await operations.apply('dead-letters', context);
+      await operations.verifyApplied('dead-letters', context);
+      const snapshot = await readFocusArchiveDeadLetterExportSnapshot(owner);
+      expect(snapshot.focusConflictArchives).toEqual(archive);
+      expect(snapshot.deadLetters).toHaveLength(1);
+      expect(snapshot.deadLetters[0]).toMatchObject(JSON.parse(JSON.stringify(unrelated)));
+      expect(restored.storage.deadLetterQueue()).toHaveLength(1);
+      expect(restored.storage.deadLetterQueue()[0].action.operationId).toBe(unrelated.action.operationId);
+      const { blob: reexported } = await createLocalBackupService().buildLocalBlob([project], {
+        autoBackupEnabled: false, autoBackupIntervalMs: 900000,
+      });
+      expect((JSON.parse(await reexported.text()) as BackupData).localState?.focusConflictArchives).toEqual(archive);
+    } finally { source.storage.reset(); restored?.storage.reset(); }
   });
 
   it('exports a preserved remote-newer focus conflict without changing its identity', async () => {

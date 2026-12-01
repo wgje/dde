@@ -112,6 +112,8 @@ export interface ProjectPayload {
   writePlan?: ProjectSaveWritePlan;
   conflictHandoff?: {
     conflictRecord: import('./conflict-storage.helpers').ConflictRecord;
+    /** Confirmed remote baseline for this resolution; null preserves deliberate absence on replay. */
+    remoteProject?: Project | null;
   };
 }
 

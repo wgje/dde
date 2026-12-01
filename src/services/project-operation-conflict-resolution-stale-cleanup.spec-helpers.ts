@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import { installRemoteSettlementStorage } from './project-operation-conflict-remote-settlement.test-harness';
 import { createDeferred, createProject } from './project-operation.test-harness';
 import type { ProjectOperationConflictResolutionSpecContext } from './project-operation-conflict-resolution.spec-context';
 
@@ -51,7 +52,7 @@ export function registerProjectOperationConflictResolutionStaleCleanupSpecs(
     it('A to B during conflict cleanup read preserves the new owner active conflict', async () => {
       const {
         service, mockAuth, mockUserSession, mockProjectState, mockSyncCoordinator,
-        mockConflictStorage,
+        mockConflictStorage, mockActionQueue,
       } = getContext();
       const projectId = 'project-owner-switch-during-conflict-read';
       const localProject = createProject({ id: projectId, name: 'Local', version: 4 });
@@ -60,7 +61,7 @@ export function registerProjectOperationConflictResolutionStaleCleanupSpecs(
       const storedConflict = {
         projectId, ownerUserId: 'owner-a', localProject, remoteProject,
         remoteSnapshotFresh: true, conflictedAt: '2026-07-29T00:00:00.000Z',
-        localVersion: 4, remoteVersion: 3, reason: 'version_mismatch', acknowledged: false,
+        localVersion: 4, remoteVersion: 3, reason: 'version_mismatch' as const, acknowledged: false,
       };
       const activeConflict = {
         projectId, local: localProject, remote: remoteProject,
@@ -74,6 +75,7 @@ export function registerProjectOperationConflictResolutionStaleCleanupSpecs(
       mockAuth.captureAuthIdentityFence.mockReturnValue('fence-a');
       mockProjectState.getProjectWithCurrentData.mockReturnValue(localProject);
       mockSyncCoordinator.conflictData.mockReturnValue(activeConflict);
+      await installRemoteSettlementStorage({ mockConflictStorage, mockActionQueue }, storedConflict);
       mockConflictStorage.getConflict
         .mockResolvedValueOnce(storedConflict)
         .mockResolvedValueOnce(storedConflict)
@@ -95,7 +97,7 @@ export function registerProjectOperationConflictResolutionStaleCleanupSpecs(
     it('A to B during conflict deletion does not clear the new owner active conflict', async () => {
       const {
         service, mockAuth, mockUserSession, mockProjectState, mockSyncCoordinator,
-        mockConflictStorage,
+        mockConflictStorage, mockActionQueue,
       } = getContext();
       const projectId = 'project-owner-switch-during-conflict-delete';
       const localProject = createProject({ id: projectId, name: 'Local', version: 4 });
@@ -104,13 +106,13 @@ export function registerProjectOperationConflictResolutionStaleCleanupSpecs(
       const storedConflict = {
         projectId, ownerUserId: 'owner-a', localProject, remoteProject,
         remoteSnapshotFresh: true, conflictedAt: '2026-07-29T00:00:00.000Z',
-        localVersion: 4, remoteVersion: 3, reason: 'version_mismatch', acknowledged: false,
+        localVersion: 4, remoteVersion: 3, reason: 'version_mismatch' as const, acknowledged: false,
       };
       const activeConflict = {
         projectId, local: localProject, remote: remoteProject,
         conflictedAt: storedConflict.conflictedAt,
       };
-      const conflictDelete = createDeferred<boolean>();
+      const conflictDelete = createDeferred<{ status: 'committed' }>();
       mockUserSession.currentUserId.mockReturnValue('owner-a');
       mockUserSession.getCurrentSessionGeneration.mockReturnValue(4);
       mockUserSession.isSessionContextCurrent.mockReturnValue(true);
@@ -118,19 +120,19 @@ export function registerProjectOperationConflictResolutionStaleCleanupSpecs(
       mockAuth.captureAuthIdentityFence.mockReturnValue('fence-a');
       mockProjectState.getProjectWithCurrentData.mockReturnValue(localProject);
       mockSyncCoordinator.conflictData.mockReturnValue(activeConflict);
-      mockConflictStorage.getConflict.mockResolvedValue(storedConflict);
-      mockConflictStorage.deleteConflict.mockReturnValueOnce(conflictDelete.promise);
+      const durable = await installRemoteSettlementStorage({ mockConflictStorage, mockActionQueue }, storedConflict);
+      durable.storage.deleteCompletedProjectConflictLocalHandoff.mockReturnValueOnce(conflictDelete.promise);
       mockSyncCoordinator.resolveConflict.mockResolvedValue({ ok: true, value: resolvedProject });
       const resultPromise = service.resolveConflict(projectId, 'remote');
-      await expect.poll(() => mockConflictStorage.deleteConflict.mock.calls.length).toBe(1);
+      await expect.poll(() => durable.storage.deleteCompletedProjectConflictLocalHandoff.mock.calls.length).toBe(1);
       mockUserSession.currentUserId.mockReturnValue('owner-b');
       mockUserSession.getCurrentSessionGeneration.mockReturnValue(5);
       mockAuth.currentUserId.mockReturnValue('owner-b');
       mockAuth.captureAuthIdentityFence.mockReturnValue('fence-b');
-      conflictDelete.resolve(true);
+      conflictDelete.resolve({ status: 'committed' });
 
       await expect(resultPromise).resolves.toBe(false);
-      expect(mockConflictStorage.deleteConflict).toHaveBeenCalledWith(projectId, 'owner-a');
+      expect(durable.storage.deleteCompletedProjectConflictLocalHandoff).toHaveBeenCalledWith(expect.objectContaining({ projectId, ownerUserId: 'owner-a' }));
       expect(mockSyncCoordinator.clearActiveConflict).not.toHaveBeenCalled();
     });
 

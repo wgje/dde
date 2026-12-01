@@ -1,3 +1,6 @@
+import { inject } from '@angular/core';
+import { ConflictStorageService } from '../../../../services/conflict-storage.service';
+import { capturePermanentRetryConflict } from './retry-queue-conflict-capture';
 import { AUTH_CONFIG } from '../../../../config/auth.config';
 import type { BlackBoxEntry } from '../../../../models';
 import {
@@ -8,6 +11,27 @@ import {
 import { RetryQueueCapacityLayer } from './retry-queue-capacity.service';
 
 export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLayer {
+  private readonly conflictStorage = inject(ConflictStorageService, { optional: true });
+  private readonly conflictCenterCaptured = new WeakSet<RetryQueueItem>();
+
+  protected async capturePermanentRetryConflict(item: RetryQueueItem, error: unknown): Promise<boolean> {
+    const ownerUserId = this.authService.currentUserId();
+    try {
+      const captured = await capturePermanentRetryConflict(item, error, {
+        storage: this.conflictStorage,
+        project: item.projectId ? this.projectState.getProjectWithCurrentData?.(item.projectId) : undefined,
+        warn: (title, message) => this.toast.warning(title, message),
+        isCurrent: () => !!ownerUserId && item.sourceUserId === ownerUserId
+          && this.authService.currentUserId() === ownerUserId,
+      });
+      if (captured === true) this.conflictCenterCaptured.add(item);
+      return captured !== false;
+    } catch (captureError) {
+      this.logger.warn('RetryQueue 冲突证据保存失败，保留原始操作', { queueItemId: item.id, operationId: item.operationId, error: captureError });
+      return false;
+    }
+  }
+
   protected getLegacyReviewStorageKey(ownerUserId = this.authService.currentUserId() ?? AUTH_CONFIG.LOCAL_MODE_USER_ID): string {
     return `${this.LEGACY_REVIEW_STORAGE_KEY_PREFIX}${ownerUserId}`;
   }
@@ -219,7 +243,7 @@ export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLaye
       return await this.markBlackBoxTerminalConflict(item, reason);
     }
 
-    return this.quarantineLegacyRetryItem(item, reason);
+    return this.quarantineLegacyRetryItem(item, reason, !this.conflictCenterCaptured.has(item));
   }
 
   private legacyReviewEvidenceFingerprint(item: RetryQueueItem): string {
@@ -236,7 +260,7 @@ export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLaye
     }
     return JSON.stringify(evidence, [...keys].sort());
   }
-  protected quarantineLegacyRetryItem(item: RetryQueueItem, reason: string): boolean {
+  protected quarantineLegacyRetryItem(item: RetryQueueItem, reason: string, notify = true): boolean {
     const ownerUserId = this.resolveLegacyReviewOwnerUserId(item);
     const record: LegacyRetryReviewItem = {
       item: { ...item },
@@ -294,7 +318,7 @@ export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLaye
       reason,
     });
 
-    if (!this.legacyReviewWarningShown) {
+    if (notify && !this.legacyReviewWarningShown) {
       this.legacyReviewWarningShown = true;
       this.toast.warning('检测到待确认的离线同步数据', '旧版或跨账号的重试项已隔离保留，不会被静默丢弃');
     }

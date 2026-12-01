@@ -423,6 +423,7 @@ export class ProjectSaveBatchExecutorService {
       failedTaskIds: failureClassification.failedTaskIds,
       failedConnectionIds: failureClassification.failedConnectionIds,
       retryEnqueued: failureClassification.retryEnqueued,
+      ...(failureClassification.hasTerminalConflicts ? { hasTerminalConflicts: true } : {}),
       partialRetryHandoff: success ? undefined : failureClassification.partialRetryHandoff,
       failureReason: success ? undefined : failureClassification.failureReason,
     };

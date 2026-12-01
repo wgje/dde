@@ -1,4 +1,4 @@
-import { DestroyRef, Injector, runInInjectionContext } from '@angular/core';
+import { DestroyRef, Injector, runInInjectionContext, type Provider } from '@angular/core';
 import { vi } from 'vitest';
 
 import { AuthService } from '../../../../services/auth.service';
@@ -34,6 +34,7 @@ export interface RetryQueueServiceSpecHarness {
   };
   projectStateMock: {
     getProject: ReturnType<typeof vi.fn>;
+    getProjectWithCurrentData: ReturnType<typeof vi.fn>;
   };
   toastMock: {
     warning: ReturnType<typeof vi.fn>;
@@ -68,6 +69,7 @@ export interface RetryQueueServiceSpecHarnessOptions {
   loadFromStorage?: () => Promise<void>;
   clearLocalStorage?: boolean;
   useRealLoadFromStorage?: boolean;
+  providers?: Provider[];
 }
 
 type RetryQueueServiceSpecMocks = Pick<
@@ -95,7 +97,7 @@ export function createRetryQueueServiceSpecHarness(
   let online = false;
   const mocks = createRetryQueueServiceSpecMocks();
   const { initDbSpy, loadFromStorageSpy } = createRetryQueueStorageSpies(options);
-  const injector = createRetryQueueServiceSpecInjector(mocks);
+  const injector = createRetryQueueServiceSpecInjector(mocks, options.providers);
   const { service, storageInitializationPromise } = createRetryQueueServiceInstance(injector);
   const { destroy, teardown } = createRetryQueueDestroyLifecycle(
     service,
@@ -244,6 +246,7 @@ function createRetryQueueServiceSpecMocks(): RetryQueueServiceSpecMocks {
   };
   const projectStateMock = {
     getProject: vi.fn((): Record<string, string> | undefined => undefined),
+    getProjectWithCurrentData: vi.fn(() => undefined),
   };
   const blackBoxSyncMock = {
     markEntrySyncConflict: vi.fn().mockResolvedValue(undefined),
@@ -326,6 +329,7 @@ function createRetryQueueStorageSpies(
 
 function createRetryQueueServiceSpecInjector(
   mocks: RetryQueueServiceSpecMocks,
+  extraProviders: Provider[] = [],
 ): Injector {
   return Injector.create({
     providers: [
@@ -346,6 +350,7 @@ function createRetryQueueServiceSpecInjector(
         useValue: mocks.sentryLazyLoaderMock,
       },
       { provide: DestroyRef, useValue: mocks.destroyRefMock },
+      ...extraProviders,
     ],
   });
 }

@@ -1,8 +1,12 @@
 import { Injectable, inject } from '@angular/core';
+import { saveConflictWithNotification, type ConflictNotificationStorage } from './project-conflict-notification.helpers';
 import { SyncCoordinatorService } from './sync-coordinator.service';
 import { ConflictStorageService } from './conflict-storage.service';
 import { UserSessionService } from './user-session.service';
 import { AuthService } from './auth.service';
+import { ToastService } from './toast.service';
+import { AUTH_CONFIG } from '../config/auth.config';
+import type { ConflictRecord } from './conflict-storage.helpers';
 import { LoggerService } from './logger.service';
 import { Project } from '../models';
 import type { TaskDeleteBaseUpdatedAtMap } from './action-queue.types';
@@ -30,6 +34,7 @@ export async function captureActionQueueConflict(
   deps: {
     saveConflict: ConflictStorageService['saveConflict'];
     warn: (title: string, message: string) => void;
+    storage?: ConflictNotificationStorage;
   },
 ): Promise<boolean> {
   if (!input.isCurrent()) return false;
@@ -47,7 +52,7 @@ export async function captureActionQueueConflict(
     return saved === true && input.isCurrent();
   }
 
-  const saved = await deps.saveConflict({
+  const saved = await saveConflictWithNotification({
     projectId: input.localProject.id,
     localProject: input.localProject,
     remoteProject: remoteProject ?? undefined,
@@ -60,15 +65,8 @@ export async function captureActionQueueConflict(
     pendingTaskDeleteIds: input.pendingTaskDeleteIds,
     pendingTaskDeleteBaseUpdatedAtMap: input.pendingTaskDeleteBaseUpdatedAtMap,
     acknowledged: false,
-  });
-  if (!saved || !input.isCurrent()) return false;
-  deps.warn(
-    '检测到数据冲突',
-    remoteProject
-      ? '已补拉远端版本，冲突详情已转入冲突中心'
-      : '远端详情暂不可用，已转入冲突中心等待处理',
-  );
-  return true;
+  }, deps.storage ?? { saveConflict: deps.saveConflict }, deps.warn, input.isCurrent);
+  return saved && input.isCurrent();
 }
 
 @Injectable({ providedIn: 'root' })
@@ -79,6 +77,7 @@ export class ProjectConflictCaptureService {
   private readonly conflictStorage = inject(ConflictStorageService);
   private readonly userSession = inject(UserSessionService);
   private readonly auth = inject(AuthService);
+  private readonly toast = inject(ToastService, { optional: true });
 
   async captureConflictWithRemoteFallback(
     localProject: Project,
@@ -93,8 +92,7 @@ export class ProjectConflictCaptureService {
     }
 
     if (remoteProject) {
-      await this.captureRemoteConflict(localProject, remoteProject, sessionContext, pendingTaskDeleteIds, pendingTaskDeleteBaseUpdatedAtMap);
-      return this.isSessionCurrent(sessionContext, 'captureConflict:remote-saved', localProject.id);
+      return await this.captureRemoteConflict(localProject, remoteProject, sessionContext, pendingTaskDeleteIds, pendingTaskDeleteBaseUpdatedAtMap);
     }
 
     const resolvedRemoteProject = await this.tryLoadRemoteConflictProject(
@@ -109,24 +107,23 @@ export class ProjectConflictCaptureService {
     }
 
     if (resolvedRemoteProject) {
-      await this.captureRemoteConflict(
+      return await this.captureRemoteConflict(
         localProject,
         resolvedRemoteProject,
         sessionContext,
         pendingTaskDeleteIds,
         pendingTaskDeleteBaseUpdatedAtMap,
       );
-      return this.isSessionCurrent(sessionContext, 'captureConflict:loaded-remote-saved', localProject.id);
     }
 
-    await this.saveFallbackConflict(
+    const saved = await this.saveFallbackConflict(
       localProject,
       fallbackRemoteProject,
       sessionContext,
       pendingTaskDeleteIds,
       pendingTaskDeleteBaseUpdatedAtMap,
     );
-    if (!this.isSessionCurrent(sessionContext, 'captureConflict:fallback-saved', localProject.id)) {
+    if (!saved || !this.isSessionCurrent(sessionContext, 'captureConflict:fallback-saved', localProject.id)) {
       return false;
     }
     this.syncCoordinator.clearActiveConflict();
@@ -139,9 +136,9 @@ export class ProjectConflictCaptureService {
     sessionContext: ProjectSessionContext | undefined,
     pendingTaskDeleteIds: string[] | undefined,
     pendingTaskDeleteBaseUpdatedAtMap: TaskDeleteBaseUpdatedAtMap | undefined,
-  ): Promise<void> {
-    if (!this.isSessionCurrent(sessionContext, 'captureConflict:before-remote-save', localProject.id)) return;
-    await this.syncCoordinator.captureConflict(
+  ): Promise<boolean> {
+    if (!this.isSessionCurrent(sessionContext, 'captureConflict:before-remote-save', localProject.id)) return false;
+    return await this.syncCoordinator.captureConflict(
       localProject,
       remoteProject,
       sessionContext?.ownerUserId,
@@ -168,7 +165,7 @@ export class ProjectConflictCaptureService {
         if (!this.isSessionCurrent(sessionContext, 'tryLoadRemoteConflictProject:before-save', projectId)) {
           return undefined;
         }
-        await this.conflictStorage.saveConflict({
+        const saved = await this.saveCapturedConflict({
           projectId,
           localProject,
           remoteProject,
@@ -181,8 +178,8 @@ export class ProjectConflictCaptureService {
           pendingTaskDeleteIds,
           pendingTaskDeleteBaseUpdatedAtMap,
           acknowledged: false,
-        });
-        if (!this.isSessionCurrent(sessionContext, 'tryLoadRemoteConflictProject:after-save', projectId)) {
+        }, sessionContext);
+        if (!saved || !this.isSessionCurrent(sessionContext, 'tryLoadRemoteConflictProject:after-save', projectId)) {
           return undefined;
         }
         return remoteProject;
@@ -200,9 +197,9 @@ export class ProjectConflictCaptureService {
     sessionContext: ProjectSessionContext | undefined,
     pendingTaskDeleteIds: string[] | undefined,
     pendingTaskDeleteBaseUpdatedAtMap: TaskDeleteBaseUpdatedAtMap | undefined,
-  ): Promise<void> {
-    if (!this.isSessionCurrent(sessionContext, 'captureConflict:before-fallback-save', localProject.id)) return;
-    await this.conflictStorage.saveConflict({
+  ): Promise<boolean> {
+    if (!this.isSessionCurrent(sessionContext, 'captureConflict:before-fallback-save', localProject.id)) return false;
+    return await this.saveCapturedConflict({
       projectId: localProject.id,
       localProject,
       ownerUserId: sessionContext?.ownerUserId ?? undefined,
@@ -215,7 +212,20 @@ export class ProjectConflictCaptureService {
       pendingTaskDeleteIds,
       pendingTaskDeleteBaseUpdatedAtMap,
       acknowledged: false,
-    });
+    }, sessionContext);
+  }
+
+  private async saveCapturedConflict(record: ConflictRecord, context?: ProjectSessionContext): Promise<boolean> {
+    const ownerUserId = context?.ownerUserId ?? this.auth.currentUserId() ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
+    const authFence = this.auth.captureAuthIdentityFence();
+    const isCurrent = () => (this.auth.currentUserId() ?? AUTH_CONFIG.LOCAL_MODE_USER_ID) === ownerUserId
+      && this.auth.captureAuthIdentityFence() === authFence
+      && this.isSessionCurrent(context, 'captureConflict:durable-effect', record.projectId);
+    const saved = await saveConflictWithNotification(
+      { ...record, ownerUserId }, this.conflictStorage,
+      this.toast ? (title, message) => this.toast!.warning(title, message) : undefined, isCurrent,
+    );
+    return saved && isCurrent();
   }
 
   private isSessionCurrent(

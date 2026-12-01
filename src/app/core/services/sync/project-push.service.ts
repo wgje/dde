@@ -22,7 +22,6 @@ import { Injectable, inject } from '@angular/core';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { Project } from '../../../../models';
 import { LoggerService } from '../../../../services/logger.service';
-import { ToastService } from '../../../../services/toast.service';
 import { RequestThrottleService } from '../../../../services/request-throttle.service';
 import { ClockSyncService } from '../../../../services/clock-sync.service';
 import { SentryLazyLoaderService } from '../../../../services/sentry-lazy-loader.service';
@@ -67,7 +66,6 @@ export class ProjectPushService {
   private readonly syncStateService = inject(SyncStateService);
   private readonly sessionManager = inject(SessionManagerService);
   private readonly throttle = inject(RequestThrottleService);
-  private readonly toast = inject(ToastService);
   private readonly clockSync = inject(ClockSyncService);
   private readonly sentryLazyLoader = inject(SentryLazyLoaderService);
   private readonly projectDataService = inject(ProjectDataService);
@@ -406,8 +404,7 @@ export class ProjectPushService {
     retryContext: ProjectPushRetryContext,
   ): Promise<ProjectPushStatus> {
     if (enhanced.errorType === 'VersionConflictError') {
-      this.toast.warning('版本冲突', '数据已被修改，请刷新后重试');
-      throw new PermanentFailureError('Version conflict', enhanced, { operation: 'pushProject', projectId: project.id });
+        throw new PermanentFailureError('Version conflict', enhanced, { operation: 'pushProject', projectId: project.id });
     }
 
     if (!enhanced.isRetryable) {

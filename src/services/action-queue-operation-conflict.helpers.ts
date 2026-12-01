@@ -4,6 +4,7 @@ export interface RemoteVersionConflictEvidence {
   code: string;
   message: string;
   details?: unknown;
+  operationId?: string;
   remoteEntity?: Task | Connection;
   reason: 'remote-newer' | 'remote-tombstone';
 }
@@ -23,6 +24,8 @@ export function resolveRemoteVersionConflictEvidence(
         code,
         message: resolveErrorMessage(error),
         details,
+        ...(readStringProperty(details, 'operationId')
+          ? { operationId: readStringProperty(details, 'operationId') } : {}),
         remoteEntity: resolveRemoteEntity(details) ?? resolveRemoteEntity(candidate),
         reason: code.includes('TOMBSTONE') ? 'remote-tombstone' : 'remote-newer',
       };

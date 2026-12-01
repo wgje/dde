@@ -44,6 +44,102 @@ function createSupabaseClient(userId: string): SupabaseClient {
 }
 
 describe('ProjectPushService', () => {
+  it('retains the direct project version conflict without a low-level toast', async () => {
+    const warning = vi.fn();
+    const conflict = Object.assign(new Error('remote project changed'), { name: 'VersionConflictError', errorType: 'VersionConflictError', code: 'PROJECT_REMOTE_NEWER', isRetryable: false });
+    const loggerCategory = {
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+      debug: vi.fn(),
+    };
+    const durableRetryHandler = vi.fn<DurableRetryHandler>().mockResolvedValue(true);
+    const rpcResultHandler = { handle: vi.fn() };
+    const syncState = {
+      sessionExpired: false,
+      lastSyncTime: '2026-06-29T00:00:00.000Z',
+    };
+    const injector = Injector.create({
+      providers: [
+        { provide: ProjectPushService, useClass: ProjectPushService },
+        {
+          provide: LoggerService,
+          useValue: {
+            category: vi.fn(() => loggerCategory),
+          },
+        },
+        {
+          provide: SyncStateService,
+          useValue: {
+            syncState: vi.fn(() => syncState),
+            setSyncError: vi.fn(),
+          },
+        },
+        {
+          provide: SessionManagerService,
+          useValue: {
+            tryRefreshSession: vi.fn(async () => false),
+            isSessionExpiredError: vi.fn(() => false),
+            handleAuthErrorWithRefresh: vi.fn(async () => false),
+            handleSessionExpired: vi.fn(),
+            isRlsPolicyViolation: vi.fn(() => false),
+          },
+        },
+        {
+          provide: RequestThrottleService,
+          useValue: {
+            execute: vi.fn().mockRejectedValue(conflict),
+          },
+        },
+        {
+          provide: ToastService,
+          useValue: {
+            warning,
+          },
+        },
+        {
+          provide: ClockSyncService,
+          useValue: {
+            recordServerTimestamp: vi.fn(),
+          },
+        },
+        {
+          provide: SentryLazyLoaderService,
+          useValue: {
+            captureMessage: vi.fn(),
+          },
+        },
+        {
+          provide: ProjectDataService,
+          useValue: {
+            loadFullProjectOptimized: vi.fn(async () => null),
+          },
+        },
+        {
+          provide: SyncRpcClientService,
+          useValue: {
+            isFeatureEnabled: vi.fn(() => false),
+            isClientRejected: vi.fn(() => false),
+            checkProtocol: vi.fn(),
+          },
+        },
+        {
+          provide: ProjectPushRpcResultHandlerService,
+          useValue: rpcResultHandler,
+        },
+      ],
+    });
+    const service = runInInjectionContext(injector, () => injector.get(ProjectPushService));
+    service.getSupabaseClientHandler = vi.fn(async () => createSupabaseClient('user-missing-operation'));
+    service.durableRetryHandler = durableRetryHandler;
+    const project = createProject('project-missing-operation-id');
+
+    await expect(service.pushProject(project, false, 'user-missing-operation', undefined, undefined, 'op-direct-project-conflict'))
+      .rejects.toMatchObject({ isPermanentFailure: true, originalError: conflict, context: { projectId: project.id } });
+    expect(warning).not.toHaveBeenCalled();
+    expect(durableRetryHandler).not.toHaveBeenCalled();
+  });
+
   it('pushProjectWithResult 缺少 operationId 时应先 durable retry 且不调用 RPC', async () => {
     const loggerCategory = {
       info: vi.fn(),

@@ -3,7 +3,6 @@ import { Injectable, inject } from '@angular/core';
 import type { Connection } from '../../../../models';
 import { LoggerService } from '../../../../services/logger.service';
 import { SentryLazyLoaderService } from '../../../../services/sentry-lazy-loader.service';
-import { ToastService } from '../../../../services/toast.service';
 import { isPermanentFailureError, PermanentFailureError } from '../../../../utils/permanent-failure-error';
 import { supabaseErrorToError, type EnhancedError } from '../../../../utils/supabase-error';
 import { RetryQueueService, type RetryQueueLastFailure } from './retry-queue.service';
@@ -23,7 +22,6 @@ export class ConnectionPushErrorHandlerService {
   private readonly logger = inject(LoggerService).category('ConnectionSyncOps');
   private readonly retryQueueService = inject(RetryQueueService);
   private readonly sentryLazyLoader = inject(SentryLazyLoaderService);
-  private readonly toast = inject(ToastService);
 
   async handlePushConnectionError(
     error: unknown,
@@ -228,7 +226,6 @@ export class ConnectionPushErrorHandlerService {
     projectId: string,
   ): never {
     this.logger.warn('推送连接版本冲突', { connectionId: connection.id, projectId });
-    this.toast.warning('版本冲突', '数据已被修改，请刷新后重试');
     this.sentryLazyLoader.captureMessage('Optimistic lock conflict in pushConnection', {
       level: 'warning',
       tags: { operation: 'pushConnection', connectionId: connection.id, projectId },

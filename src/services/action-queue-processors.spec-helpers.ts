@@ -139,7 +139,7 @@ export const mockUserSessionService = {
   getCurrentSessionGeneration: vi.fn(() => 1),
   isSessionContextCurrent: vi.fn(() => true),
 };
-export const mockConflictStorageService = { saveConflict: vi.fn().mockResolvedValue(true) };
+export const mockConflictStorageService = { saveConflict: vi.fn().mockResolvedValue(true), getConflict: vi.fn().mockResolvedValue(null) };
 export const mockToastService = { warning: vi.fn(), info: vi.fn(), error: vi.fn(), success: vi.fn() };
 
 /** Retrieve the handler registered for a given action type */
@@ -197,6 +197,8 @@ function resetProcessorHarnessMocks(): void {
   mockRetryQueueService.findItemForOwner.mockReset();
   mockRetryQueueService.findItemForOwner.mockReturnValue(undefined);
   mockConflictStorageService.saveConflict.mockResolvedValue(true);
+  mockConflictStorageService.getConflict.mockReset();
+  mockConflictStorageService.getConflict.mockResolvedValue(null);
   mockActionQueueService.getCurrentQueueViewGeneration.mockReturnValue(1);
   mockActionQueueService.getProjectMutationViewGeneration.mockReset();
   mockActionQueueService.getProjectMutationViewGeneration.mockReturnValue(0);

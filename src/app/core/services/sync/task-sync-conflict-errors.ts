@@ -19,11 +19,18 @@ import type { SyncRpcResult } from '../../../../services/sync-rpc-client.service
 /** sync-RPC「任务缺少本地更新时间」拒绝原因标记。 */
 export const MISSING_TASK_TIMESTAMP_REASON = 'missing_task_timestamp';
 
+export interface TaskConflictErrorContext {
+  operationId?: string | null;
+  localUpdatedAt?: string | null;
+  rpcReason?: string;
+}
+
 export function createRemoteNewerConflictError(
   taskId: string,
   projectId: string,
   remoteUpdatedAt: string | null,
   reason: 'remote-newer' | 'remote-tombstone',
+  context: TaskConflictErrorContext = {},
 ): EnhancedError {
   return Object.assign(
     new Error('版本冲突：数据已被修改，请刷新后重试'),
@@ -32,9 +39,9 @@ export function createRemoteNewerConflictError(
       errorType: 'VersionConflictError',
       code: reason === 'remote-tombstone' ? 'TASK_REMOTE_TOMBSTONE_NEWER' : 'TASK_REMOTE_NEWER',
       isRetryable: false,
-      details: `taskId=${taskId}, projectId=${projectId}, remoteUpdatedAt=${remoteUpdatedAt ?? 'unknown'}`,
+      details: { taskId, projectId, remoteUpdatedAt, reason, ...context },
     },
-  ) as EnhancedError;
+  ) as unknown as EnhancedError;
 }
 
 export function createMissingTaskTimestampConflictError(
@@ -49,9 +56,9 @@ export function createMissingTaskTimestampConflictError(
       errorType: 'VersionConflictError',
       code: 'TASK_REMOTE_NEWER',
       isRetryable: false,
-      details: `taskId=${taskId}, projectId=${projectId}, remoteUpdatedAt=${remoteUpdatedAt ?? 'unknown'}, reason=${MISSING_TASK_TIMESTAMP_REASON}`,
+      details: { taskId, projectId, remoteUpdatedAt, reason: MISSING_TASK_TIMESTAMP_REASON },
     },
-  ) as EnhancedError;
+  ) as unknown as EnhancedError;
 }
 
 export function isMissingTaskTimestampRejection(result: SyncRpcResult): boolean {
@@ -73,5 +80,5 @@ export function createClockUncertainError(
       isRetryable: true,
       details: `taskId=${taskId}, projectId=${projectId}, localUpdatedAt=${localUpdatedAt ?? 'unknown'}, remoteUpdatedAt=${remoteUpdatedAt ?? 'unknown'}`,
     },
-  ) as EnhancedError;
+  ) as unknown as EnhancedError;
 }

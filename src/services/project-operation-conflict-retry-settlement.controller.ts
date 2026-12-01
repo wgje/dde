@@ -27,6 +27,7 @@ export interface ProjectConflictRetrySettlementInput extends LocalHandoffIdentit
   sessionGeneration: number;
   authFence: string;
   resolvedProject: Project;
+  conflictRecord?: import('./conflict-storage.helpers').ConflictRecord;
 }
 
 export type ProjectConflictRetrySettlementResult = 'complete' | 'retry' | 'stale';
@@ -108,6 +109,9 @@ export interface ProjectConflictRetrySettlementOptions {
     input: ProjectConflictRetrySettlementInput,
     continuation?: LocalBackupUiRestoreWriterContinuation,
   ) => void;
+  settleResolvedDeadLetters?: (
+    input: ProjectConflictRetrySettlementInput, isCurrent: () => boolean,
+  ) => Promise<boolean>;
   clearCompletedConflict: (input: ProjectConflictRetrySettlementInput) => Promise<boolean>;
   removeCompletedAction: (input: LocalHandoffIdentity) => Promise<LocalHandoffQueueMutationResult>;
   now: () => string;
@@ -149,6 +153,12 @@ export class ProjectOperationConflictRetrySettlementController {
       if (!this.options.isFenceCurrent(input)) return 'stale';
       if (effectsApplied.status !== 'committed' || !effectsApplied.action) return 'retry';
       state = effectsApplied.action.localHandoff?.state;
+    }
+
+    if ((state === 'effects-applied' || state === 'complete') && this.options.settleResolvedDeadLetters) {
+      const settled = await this.options.settleResolvedDeadLetters(input, () => this.options.isFenceCurrent(input));
+      if (!this.options.isFenceCurrent(input)) return 'stale';
+      if (!settled) return 'retry';
     }
 
     if (state === 'effects-applied') {
@@ -254,6 +264,7 @@ export interface ProjectConflictHandoffSettlementDeps {
   advanceConflictLocalHandoff: ProjectConflictRetrySettlementOptions['advanceConflictLocalHandoff'];
   clearCompletedConflict: (input: VerifyProjectConflictLocalHandoffInput) => Promise<ProjectConflictLocalHandoffMutationResult>;
   removeCompletedAction: ProjectConflictRetrySettlementOptions['removeCompletedAction'];
+  settleResolvedDeadLetters?: ProjectConflictRetrySettlementOptions['settleResolvedDeadLetters'];
   now: () => string;
 }
 
@@ -296,6 +307,7 @@ export function createProjectConflictHandoffSettlement(
         deps.publishProjects(buildProjects(), input.ownerUserId, continuation),
       clearCompletedConflict: async () => (await deps.clearCompletedConflict(input)).status === 'committed',
       removeCompletedAction: deps.removeCompletedAction,
+      settleResolvedDeadLetters: deps.settleResolvedDeadLetters,
       now: deps.now,
     });
     return controller.settle(input, continuation);
@@ -332,6 +344,7 @@ export interface ActionQueueProjectConflictHandoffDeps {
   advanceConflictLocalHandoff: ProjectConflictRetrySettlementOptions['advanceConflictLocalHandoff'];
   clearCompletedConflict: (input: VerifyProjectConflictLocalHandoffInput) => Promise<ProjectConflictLocalHandoffMutationResult>;
   removeCompletedAction: ProjectConflictRetrySettlementOptions['removeCompletedAction'];
+  settleResolvedDeadLetters?: ProjectConflictRetrySettlementOptions['settleResolvedDeadLetters'];
   now: () => string;
 }
 
@@ -358,6 +371,7 @@ export function createActionQueueProjectConflictHandoffSettlement(
       conflictFingerprint: handoff.conflictFingerprint,
       reservationId,
       resolvedProject: input.resolvedProject,
+      conflictRecord: (input.action.payload as ProjectPayload).conflictHandoff?.conflictRecord,
     };
     const identity = {
       ownerUserId: settlementInput.ownerUserId,
@@ -398,6 +412,7 @@ export function createActionQueueProjectConflictHandoffSettlement(
       clearCompletedConflict: async () =>
         (await deps.clearCompletedConflict(identity)).status === 'committed',
       removeCompletedAction: deps.removeCompletedAction,
+      settleResolvedDeadLetters: deps.settleResolvedDeadLetters,
       now: deps.now,
     });
     return deps.runProjectStateMutation(

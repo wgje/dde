@@ -398,6 +398,9 @@ export class ProjectSaveTaskBatchService {
         entityType: 'task',
         entityId: task.id,
         projectId: context.projectSnapshot.id,
+        operationId: evidence.operationId ?? (context.operationId
+          ? createProjectTaskUpsertOperationId(context.operationId, context.projectSnapshot.id, task)
+          : undefined),
         localEntity: task,
         remoteEntity: evidence.remoteEntity,
         code: evidence.code,

@@ -1,3 +1,7 @@
+import { saveConflictWithNotification } from './project-conflict-notification.helpers';
+import { AuthService } from './auth.service';
+import { ToastService } from './toast.service';
+import { AUTH_CONFIG } from '../config/auth.config';
 import { Injectable, inject } from '@angular/core';
 import { Subject } from 'rxjs';
 import { Project } from '../models';
@@ -32,6 +36,8 @@ export class SyncCoordinatorConflictService {
   private readonly conflictService = inject(ConflictResolutionService);
   private readonly syncStateService = inject(SyncStateService);
   private readonly projectData = inject(ProjectDataService);
+  private readonly toast = inject(ToastService, { optional: true });
+  private readonly auth = inject(AuthService, { optional: true });
 
   private readonly conflict$ = new Subject<ConflictEvent>();
   readonly onConflict$ = this.conflict$.asObservable();
@@ -44,12 +50,16 @@ export class SyncCoordinatorConflictService {
     pendingTaskDeleteIds?: string[],
     pendingTaskDeleteBaseUpdatedAtMap?: TaskDeleteBaseUpdatedAtMap,
     conflictedAt?: string,
+    isCurrent?: () => boolean,
   ): Promise<boolean> {
-    return await this.conflictStorage.saveConflict({
+    const owner = ownerUserId ?? this.auth?.currentUserId() ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
+    const current = this.createConflictFence(owner, isCurrent);
+    if (!current()) return false;
+    const saved = await saveConflictWithNotification({
       projectId: localProject.id,
       localProject,
       remoteProject,
-      ownerUserId: ownerUserId ?? undefined,
+      ownerUserId: owner,
       remoteSnapshotFresh: !!remoteProject,
       conflictedAt: conflictedAt ?? new Date().toISOString(),
       localVersion: localProject.version ?? 0,
@@ -59,7 +69,16 @@ export class SyncCoordinatorConflictService {
       pendingTaskDeleteIds,
       pendingTaskDeleteBaseUpdatedAtMap,
       acknowledged: false,
-    });
+    }, this.conflictStorage, this.toast ? (title, message) => this.toast!.warning(title, message) : undefined, current);
+    return saved && current();
+  }
+
+  private createConflictFence(ownerUserId: string, isCurrent?: () => boolean): () => boolean {
+    const authFence = this.auth?.captureAuthIdentityFence?.();
+    return () => isCurrent?.() !== false && (!this.auth || (
+      (this.auth.currentUserId() ?? AUTH_CONFIG.LOCAL_MODE_USER_ID) === ownerUserId
+      && this.auth.captureAuthIdentityFence?.() === authFence
+    ));
   }
 
   async publishConflict(
@@ -70,7 +89,8 @@ export class SyncCoordinatorConflictService {
     pendingTaskDeleteBaseUpdatedAtMap?: TaskDeleteBaseUpdatedAtMap,
     isCurrent?: () => boolean,
   ): Promise<boolean> {
-    if (isCurrent?.() === false) return false;
+    isCurrent = this.createConflictFence(ownerUserId ?? this.auth?.currentUserId() ?? AUTH_CONFIG.LOCAL_MODE_USER_ID, isCurrent);
+    if (!isCurrent()) return false;
     const activeConflict = this.syncStateService.syncState().conflictData;
     if (this.isDuplicateActiveConflict(
       activeConflict, localProject, remoteProject, pendingTaskDeleteIds,
@@ -79,7 +99,7 @@ export class SyncCoordinatorConflictService {
       try {
         const saved = await this.saveConflictSilently(
           localProject, remoteProject, [], ownerUserId, pendingTaskDeleteIds,
-          pendingTaskDeleteBaseUpdatedAtMap, activeConflict?.conflictedAt,
+          pendingTaskDeleteBaseUpdatedAtMap, activeConflict?.conflictedAt, isCurrent,
         );
         if (!saved || isCurrent?.() === false) return false;
       } catch (error) {
@@ -109,7 +129,7 @@ export class SyncCoordinatorConflictService {
     try {
       saved = await this.saveConflictSilently(
         localProject, remoteProject, [], ownerUserId, pendingTaskDeleteIds,
-        pendingTaskDeleteBaseUpdatedAtMap, conflictedAt,
+        pendingTaskDeleteBaseUpdatedAtMap, conflictedAt, isCurrent,
       );
     } catch (error) {
       this.logger.warn('保存冲突隔离区记录失败', { error, projectId: localProject.id });
@@ -220,7 +240,7 @@ export class SyncCoordinatorConflictService {
     }
     const saved = await this.saveConflictSilently(
       localProject, undefined, [], ownerUserId, pendingTaskDeleteIds,
-      pendingTaskDeleteBaseUpdatedAtMap,
+      pendingTaskDeleteBaseUpdatedAtMap, undefined, isCurrent,
     );
     return saved && isCurrent?.() !== false;
   }

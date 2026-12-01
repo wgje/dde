@@ -15,6 +15,11 @@ export interface ActionQueueEscapeExportInput {
   ownerUserId?: string;
   focusConflictArchives?: FocusConflictArchiveRecord | null;
   focusConflictArchiveStatus?: 'captured' | 'unavailable' | 'not-captured';
+  /** Preserve colliding original/current intents for inspection without authorizing replay. */
+  archiveIdentityConflict?: {
+    reason: 'archive-identity-conflict'; message: string;
+    pendingActionIds: string[]; deadLetterActionIds: string[];
+  };
 }
 
 export function buildActionQueueEscapeExportJson(input: ActionQueueEscapeExportInput): string {
@@ -28,7 +33,9 @@ export function buildActionQueueEscapeExportJson(input: ActionQueueEscapeExportI
     ...(ownerUserId === undefined ? {} : { ownerUserId }),
     ...(input.focusConflictArchives === undefined ? {} : { focusConflictArchives: input.focusConflictArchives }),
     focusConflictArchiveStatus: input.focusConflictArchiveStatus ?? 'not-captured',
-    metadata: { version: 1, source: 'action-queue-escape' },
+    ...(input.archiveIdentityConflict ? { archiveIdentityConflict: input.archiveIdentityConflict } : {}),
+    metadata: { version: 1, source: 'action-queue-escape',
+      ...(input.archiveIdentityConflict ? { restorePolicy: 'inspect-only' } : {}) },
   }, null, 2);
 }
 
@@ -88,6 +95,9 @@ function readEscapeEvidence(source: unknown, ownerUserId: string): Record<string
     || !Array.isArray(evidence['deadLetterQueue']) || typeof evidence['frozenState'] !== 'boolean'
     || (evidence['freezeReason'] !== null && typeof evidence['freezeReason'] !== 'string')) {
     throw new Error('escape ActionQueue export is malformed or unsupported');
+  }
+  if (metadata['restorePolicy'] !== undefined || evidence['archiveIdentityConflict'] !== undefined) {
+    throw new Error('escape ActionQueue export is inspect-only; reconcile archive identity before restore');
   }
   const declaredOwner = evidence['ownerUserId'] ?? inferEscapeOwner(evidence['pendingActions']);
   if (declaredOwner !== ownerUserId) throw new Error('escape ActionQueue export owner mismatch or unverified');

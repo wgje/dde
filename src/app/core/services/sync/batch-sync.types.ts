@@ -116,6 +116,8 @@ export interface BatchSyncResult {
   retryEnqueued?: string[];
   failureReason?: string;
   terminal?: boolean;
+  /** Durable entity conflict evidence requires explicit resolution, not network retries. */
+  hasTerminalConflicts?: boolean;
   /**
    * 中文注释：部分失败但未全部转交 RetryQueue 的语义标记。
    * - true：存在被记入 failedTaskIds / failedConnectionIds 的项未进入 RetryQueue（容量已满 /

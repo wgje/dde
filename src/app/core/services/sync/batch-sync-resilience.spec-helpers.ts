@@ -1,9 +1,13 @@
 import { expect, it, vi } from 'vitest';
 
 import type { Connection, Task } from '../../../../models';
+import { mergeConflictRecords, type ConflictRecord } from '../../../../services/conflict-storage.helpers';
+import type { SessionRuntimeResetReason } from '../../../../services/session-runtime-reset.service';
 import { PermanentFailureError } from '../../../../utils/permanent-failure-error';
 import type { BatchSyncCallbacks, BatchSyncService } from './batch-sync.service';
 import { createProject } from './batch-sync.test-harness';
+import { createTerminalConflictPipeline } from './batch-sync-terminal-conflict-pipeline.spec-helpers';
+import { createRemoteNewerConflictError } from './task-sync-conflict-errors';
 
 type MockFn = ReturnType<typeof vi.fn>;
 
@@ -25,6 +29,7 @@ export interface BatchSyncResilienceSpecContext {
   mockConflictStorage: {
     saveConflict: MockFn;
   };
+  sessionResetCallbacks: Map<string, (reason: SessionRuntimeResetReason) => void>;
 }
 
 export function registerBatchSyncResilienceSpecs(
@@ -116,6 +121,18 @@ export function registerBatchSyncResilienceSpecs(
     expect(secondResult.success).toBe(false);
     expect(result.failedTaskIds).toEqual([task.id]);
     expect(secondResult.failedTaskIds).toEqual([task.id]);
+    const pipeline = createTerminalConflictPipeline(service, project, { ...project, tasks: [remoteTask] });
+    const originalAction = structuredClone(pipeline.action);
+    try {
+      expect(await pipeline.run()).toBe(true);
+      expect(pipeline.evidence.saveConflict).toHaveBeenCalledOnce();
+      expect(pipeline.queue.failRetry).not.toHaveBeenCalled();
+      expect(pipeline.queue.moveToDeadLetter).not.toHaveBeenCalled();
+      expect(pipeline.queue.markActionSyncedRemotely).not.toHaveBeenCalled();
+      expect(pipeline.action).toEqual(originalAction);
+    } finally {
+      pipeline.destroy();
+    }
     expect(mockChangeTracker.clearTaskChangeIfFresh).toHaveBeenCalledWith(
       project.id,
       task.id,
@@ -145,6 +162,97 @@ export function registerBatchSyncResilienceSpecs(
         }),
       ],
     }));
+  });
+
+  it('real terminal conflict plus unhanded task remains deferred through flight and ActionQueue', async () => {
+    const { service, callbacks, mockClient, mockConflictStorage } = getContext();
+    const task: Task = {
+      id: 'mixed-conflict', title: 'Keep local conflict intent', content: 'local draft',
+      stage: 0, parentId: null, order: 0, rank: 0, status: 'active',
+      x: 0, y: 0, displayId: '1', createdDate: '2026-03-31T00:00:00.000Z',
+    };
+    const pending = { ...task, id: 'mixed-unhanded', content: 'must remain replayable' };
+    const project = createProject({ id: 'project-mixed-terminal', tasks: [task, pending] });
+    const remoteTask = { ...task, content: 'remote draft', updatedAt: '2026-04-01T00:00:00.000Z' };
+    callbacks.pushTask = vi.fn().mockRejectedValueOnce(new PermanentFailureError(
+      'Version conflict', Object.assign(new Error('version conflict'), {
+        code: 'TASK_REMOTE_NEWER', errorType: 'VersionConflictError', details: { remoteTask },
+      }), { operation: 'pushTask', taskId: task.id, projectId: project.id },
+    )).mockResolvedValue({ success: false, retryEnqueued: false });
+    callbacks.addToRetryQueueDurably = vi.fn().mockResolvedValue(false);
+    service.setCallbacks(callbacks);
+    mockClient.auth.getSession.mockResolvedValue({ data: { session: { user: { id: 'user-a' } } } });
+    const pipeline = createTerminalConflictPipeline(service, project, { ...project, tasks: [remoteTask, pending] });
+    const original = structuredClone(pipeline.action);
+    try {
+      expect(await pipeline.run()).toEqual(expect.objectContaining({
+        outcome: 'defer-retry', error: expect.objectContaining({ code: 'SYNC_RETRY_HANDOFF_PENDING' }),
+      }));
+      expect(mockConflictStorage.saveConflict).toHaveBeenCalled();
+      expect(pipeline.evidence.saveConflict).toHaveBeenCalledOnce();
+      expect(pipeline.queue.failRetry).not.toHaveBeenCalled();
+      expect(pipeline.queue.markActionSyncedRemotely).not.toHaveBeenCalled();
+      expect(pipeline.action).toEqual(original);
+    } finally {
+      pipeline.destroy();
+    }
+  });
+
+  it.each([
+    { source: 'parent command', evidenceOperationId: undefined },
+    { source: 'RPC evidence', evidenceOperationId: '00000000-0000-4000-8000-0000000000e1' },
+  ])('terminal conflict keeps the exact operationId from $source across restored retries', async ({ evidenceOperationId }) => {
+    const { service, callbacks, mockClient, mockConflictStorage, sessionResetCallbacks } = getContext();
+    const task: Task = {
+      id: 'same-command-task', title: 'Preserve the local command', content: 'recoverable draft',
+      stage: 0, parentId: null, order: 0, rank: 0, status: 'active',
+      x: 0, y: 0, displayId: '1', createdDate: '2026-03-31T00:00:00.000Z',
+      updatedAt: '2026-03-31T00:00:00.000Z',
+    };
+    const project = createProject({ id: 'same-command-project', tasks: [task] });
+    const parentOperationId = '00000000-0000-4000-8000-0000000000a1';
+    const storage: { record?: ConflictRecord; receipts: ConflictRecord[] } = { receipts: [] };
+    mockConflictStorage.saveConflict.mockImplementation(async (record: ConflictRecord) => {
+      storage.receipts.push(record);
+      storage.record = mergeConflictRecords(storage.record, record);
+      return true;
+    });
+    callbacks.pushTask = vi.fn().mockRejectedValue(new PermanentFailureError(
+      'Version conflict', createRemoteNewerConflictError(
+        task.id, project.id, '2026-04-01T00:00:00.000Z', 'remote-newer',
+        { operationId: evidenceOperationId, localUpdatedAt: task.updatedAt, rpcReason: 'stale-write' },
+      ), { operation: 'pushTask', taskId: task.id, projectId: project.id },
+    ));
+    service.setCallbacks(callbacks);
+    mockClient.auth.getSession.mockResolvedValue({ data: { session: { user: { id: 'user-a' } } } });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-12-01T10:00:00.000Z'));
+      const first = await service.saveProjectToCloud(project, 'user-a', undefined, undefined, parentOperationId);
+      const sentOperationId = vi.mocked(callbacks.pushTask).mock.calls[0]?.[6];
+      expect(sentOperationId).toBe('b87df32f-ec4e-51aa-b61c-69616cce349c');
+      const expectedOperationId = evidenceOperationId ?? 'b87df32f-ec4e-51aa-b61c-69616cce349c';
+      expect(storage.receipts[0]?.operationConflicts?.[0]?.operationId).toBe(expectedOperationId);
+
+      const resetEntityState = sessionResetCallbacks.get('ProjectSaveEntityStateService');
+      expect(resetEntityState).toEqual(expect.any(Function));
+      resetEntityState?.('owner-change');
+      vi.setSystemTime(new Date('2026-12-01T10:01:00.000Z'));
+      const replay = await service.saveProjectToCloud(project, 'user-a', undefined, undefined, parentOperationId);
+
+      expect(first).toEqual(expect.objectContaining({ success: false, hasTerminalConflicts: true }));
+      expect(replay).toEqual(expect.objectContaining({ success: false, hasTerminalConflicts: true }));
+      expect(callbacks.pushTask).toHaveBeenCalledTimes(2);
+      expect(vi.mocked(callbacks.pushTask).mock.calls[1]?.[6]).toBe(sentOperationId);
+      expect(storage.receipts).toHaveLength(2);
+      expect(storage.receipts[0].conflictedAt).not.toBe(storage.receipts[1].conflictedAt);
+      expect(storage.record?.operationConflicts).toEqual([expect.objectContaining({
+        operationId: expectedOperationId, entityId: task.id,
+        localEntity: expect.objectContaining({ id: task.id, content: task.content }),
+      })]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('刷新后的新任务快照应解除冲突抑制并允许后续批同步恢复', async () => {

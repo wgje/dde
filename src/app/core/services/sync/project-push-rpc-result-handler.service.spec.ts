@@ -26,7 +26,7 @@ function createProject(id = 'project-rpc-result-handler'): Project {
   };
 }
 
-function createService(syncState = { lastSyncTime: '2026-06-27T00:01:00.000Z' }) {
+function createService(syncState = { lastSyncTime: '2026-06-27T00:01:00.000Z' }, warning = vi.fn()) {
   const loggerCategory = {
     debug: vi.fn(),
     error: vi.fn(),
@@ -58,7 +58,7 @@ function createService(syncState = { lastSyncTime: '2026-06-27T00:01:00.000Z' })
       {
         provide: ToastService,
         useValue: {
-          warning: vi.fn(),
+          warning,
         },
       },
     ],
@@ -234,6 +234,17 @@ describe('ProjectPushRpcResultHandlerService', () => {
       remoteUpdatedAt: result.remoteUpdatedAt,
       reason: result.reason,
     });
+  });
+
+  it('retains the project RPC conflict receipt without a second low-level toast', async () => {
+    const warning = vi.fn();
+    const service = createService(undefined, warning);
+    const input = createInput({ status: 'remote-newer', remoteUpdatedAt: '2026-12-01T10:00:00Z', raw: { status: 'remote-newer' } });
+    await expect(service.handle(input)).rejects.toMatchObject({
+      isPermanentFailure: true, originalError: { code: 'SYNC_RPC_REMOTE_NEWER' },
+      context: { projectId: input.project.id, remoteUpdatedAt: '2026-12-01T10:00:00Z' },
+    });
+    expect(warning).not.toHaveBeenCalled();
   });
 
   it('does not invent a remote timestamp when a stale receipt omits one', async () => {

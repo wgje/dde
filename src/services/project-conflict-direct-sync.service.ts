@@ -96,12 +96,13 @@ export class ProjectConflictDirectSyncService {
   ): Promise<ProjectConflictDurableSyncResult> {
     const conflictRecord = { ...input.conflictRecord, ownerUserId: input.ownerUserId };
     const conflictFingerprint = createProjectConflictRecordFingerprint(conflictRecord);
+    const remoteProject = input.remoteProject ? structuredClone(input.remoteProject) : null;
     const payload: ProjectPayload = {
       project: input.resolvedProject,
       sourceUserId: input.ownerUserId,
       taskIdsToDelete: input.taskIdsToDelete,
       taskDeleteBaseUpdatedAtMap: input.taskDeleteBaseUpdatedAtMap,
-      conflictHandoff: { conflictRecord },
+      conflictHandoff: { conflictRecord, remoteProject },
     };
     const payloadDigest = createProjectConflictHandoffPayloadDigest(payload);
     const receipt = await this.actionQueue.enqueueHeldDurablyForOwner(
@@ -130,7 +131,7 @@ export class ProjectConflictDirectSyncService {
       reservationId,
       conflictRecord,
       resolvedProject: input.resolvedProject,
-      remoteProject: input.remoteProject,
+      remoteProject: remoteProject ?? undefined,
       taskIdsToDelete: input.taskIdsToDelete,
       taskDeleteBaseUpdatedAtMap: input.taskDeleteBaseUpdatedAtMap,
     };
@@ -309,16 +310,21 @@ export class ProjectConflictDirectSyncService {
     const action: QueuedAction = structuredClone(input.action);
     const payload = action.payload as ProjectPayload;
     const handoff = action.localHandoff;
-    const conflictRecord = payload.conflictHandoff?.conflictRecord;
-    if (!conflictRecord || !handoff
+    const conflictHandoff = payload.conflictHandoff;
+    const conflictRecord = conflictHandoff?.conflictRecord;
+    if (!conflictRecord || !conflictHandoff || !handoff
       || !isCanonicalProjectConflictHandoffAction(action, ownerUserId)) return null;
     const reservationId = createProjectConflictHandoffReservationId(
       action.operationId, handoff.payloadDigest, handoff.conflictFingerprint,
     );
     if (handoff.reservationId !== reservationId) return null;
+    const remoteProject = 'remoteProject' in conflictHandoff
+      ? conflictHandoff.remoteProject ?? undefined
+      : conflictRecord.remoteSnapshotFresh ? conflictRecord.remoteProject : undefined;
+    if (remoteProject && remoteProject.id !== payload.project.id) return null;
     return {
       resolvedProject: payload.project,
-      remoteProject: conflictRecord.remoteSnapshotFresh ? conflictRecord.remoteProject : undefined,
+      remoteProject,
       ownerUserId, sessionGeneration: input.sessionGeneration, authFence: input.authFence,
       operationId: action.operationId, taskIdsToDelete: payload.taskIdsToDelete ?? [],
       taskDeleteBaseUpdatedAtMap: payload.taskDeleteBaseUpdatedAtMap ?? {}, abortSignal,

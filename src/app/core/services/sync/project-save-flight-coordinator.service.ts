@@ -42,6 +42,8 @@ export type ProjectSaveResult = {
   retryEnqueued?: string[];
   failureReason?: string;
   terminal?: boolean;
+  /** Durable entity conflict evidence requires explicit resolution, not network retries. */
+  hasTerminalConflicts?: boolean;
   partialRetryHandoff?: boolean;
 };
 
@@ -475,7 +477,7 @@ export class ProjectSaveFlightCoordinatorService {
 
     if (!result.success) {
       const queuedRequest = flight.queuedRequest;
-      const retryPayloadRefreshed = queuedRequest && !result.conflict && !result.terminal
+      const retryPayloadRefreshed = queuedRequest && !result.conflict && !result.terminal && !result.hasTerminalConflicts
         ? await this.refreshQueuedProjectRetryPayload(queuedRequest, result.retryEnqueued)
         : false;
       const settlement = decideFailedProjectSaveFlightSettlement({

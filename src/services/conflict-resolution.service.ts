@@ -9,6 +9,8 @@ import { ToastService } from './toast.service';
 import { LoggerService } from './logger.service';
 import { ConflictDetectionService } from './conflict-detection.service';
 import { BlackBoxSyncService } from './black-box-sync.service';
+import { ClockSyncService } from './clock-sync.service';
+import { prepareConflictResolutionWriteIntent } from './conflict-resolution-write-intent';
 import { Project, Task } from '../models';
 import {
   Result, OperationError, ErrorCodes, success, failure
@@ -64,6 +66,7 @@ type ProjectMergeCollections = {
 })
 export class ConflictResolutionService {
   private readonly conflictDetection = inject(ConflictDetectionService);
+  private readonly clockSync = inject(ClockSyncService, { optional: true });
   private readonly sentryLazyLoader = inject(SentryLazyLoaderService);
   private readonly blackBoxSync = inject(BlackBoxSyncService);
   private readonly syncStateService = inject(SyncStateService);
@@ -132,10 +135,10 @@ export class ConflictResolutionService {
     remoteProject?: Project,
     showToast = true,
   ): Project {
-    const resolvedProject = {
+    const resolvedProject = this.prepareResolutionWrite({
       ...localProject,
       version: Math.max(localProject.version ?? 0, remoteProject?.version ?? 0) + 1
-    };
+    }, remoteProject);
     this.markConflictResolved(projectId, 'local');
     if (showToast) {
       this.toast.success('已使用本地版本', '您的编辑已保留');
@@ -175,7 +178,7 @@ export class ConflictResolutionService {
     );
     this.notifySmartMergeResult(mergeResult, tombstoneResult.localCacheOnly, tombstoneResult.ids.size);
     this.markConflictResolved(projectId, 'local');
-    return success(mergeResult.project);
+    return success(this.prepareResolutionWrite(mergeResult.project, remoteProject, true));
   }
 
   private notifySmartMergeResult(mergeResult: MergeResult, localCacheOnly: boolean, tombstoneCount: number): void {
@@ -221,7 +224,7 @@ export class ConflictResolutionService {
       tombstoneResult.localCacheOnly,
     );
 
-    const resolvedProject = mergeResult.project;
+    const resolvedProject = this.prepareResolutionWrite(mergeResult.project, remoteProject, true);
     if (mergeResult.issues.length > 0) {
       this.toast.info('冲突处理提示', `已自动修复 ${mergeResult.issues.length} 个数据问题`);
     }
@@ -280,7 +283,7 @@ export class ConflictResolutionService {
 
     this.markConflictResolved(projectId, 'local');
     this.notifyKeepBothResult(copiedCount);
-    return success(resolvedProject);
+    return success(this.prepareResolutionWrite(resolvedProject, remoteProject, true));
   }
 
   private buildKeepBothProject(
@@ -765,9 +768,13 @@ export class ConflictResolutionService {
 
   // ========== 私有方法 ==========
 
-  /**
-   * 验证并重平衡项目
-   */
+  private prepareResolutionWrite(project: Project, remote?: Project, preserveRemoteSelections = false): Project {
+    return prepareConflictResolutionWriteIntent(
+      project, remote, this.clockSync?.getEstimatedServerTime() ?? new Date(), preserveRemoteSelections,
+    );
+  }
+
+  /** 验证并重平衡项目 */
   private validateAndRebalance(project: Project): Project {
     const { project: validatedProject } = this.layoutService.validateAndFixTree(project);
     return this.layoutService.rebalance(validatedProject);

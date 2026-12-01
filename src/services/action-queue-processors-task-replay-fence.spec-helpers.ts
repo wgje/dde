@@ -96,6 +96,19 @@ export function resetActionQueueTaskReplayMocks(): void {
 
 export function registerActionQueueProcessorsTaskReplayFenceSpecs(): void {
   describe('task ActionQueue replay fence', () => {
+    it('captures separate task conflicts durably and announces their unresolved project only once', async () => {
+      for (const suffix of ['notification-a', 'notification-b']) {
+        const action = createTaskAction(suffix);
+        mockPushTaskFromActionQueue.mockResolvedValueOnce({ outcome: 'conflict', error: createRemoteNewerError(action.payload.task.id) });
+        expect(await getProcessor('task:update')(action, createProcessorContext())).toBe(true);
+        mockConflictStorageService.getConflict.mockResolvedValue({ acknowledged: false });
+      }
+      expect(mockConflictStorageService.saveConflict).toHaveBeenCalledTimes(2);
+      expect(mockToastService.warning).toHaveBeenCalledExactlyOnceWith('检测到数据冲突', expect.stringContaining('project-1'));
+      expect(mockActionQueueService.markActionResolvedWithoutRemote).toHaveBeenCalledTimes(2);
+      expect(mockActionQueueService.markActionSyncedRemotely).not.toHaveBeenCalled();
+    });
+
     it('defers a durable replay when the processor context is absent', async () => {
       const action = createTaskAction('missing-context');
       action.payload.sourceUserId = 'other-user';
