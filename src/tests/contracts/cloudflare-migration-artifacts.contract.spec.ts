@@ -218,7 +218,7 @@ describe('Cloudflare migration artifact contracts', () => {
     expect(config).toContain('directory = "./dist/browser"');
     expect(config).toContain('binding = "ASSETS"');
     expect(config).toContain('not_found_handling = "single-page-application"');
-    expect(config).toContain('run_worker_first = ["/*"]');
+    expect(config).toContain('run_worker_first = true');
     expect(config).not.toContain('routes');
     expect(config).not.toContain('account_id');
     expect(worker).toContain('env.ASSETS.fetch(request)');
