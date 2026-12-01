@@ -58,7 +58,7 @@ function sqlTokens(sql: string): SqlToken[] {
       tokens.push({ text: sql.slice(start, index), start, end: index, quoted: true });
       continue;
     }
-    const delimiter = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(index))?.[0];
+    const delimiter = char === '$' ? /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(index))?.[0] : undefined;
     if (delimiter) {
       const close = sql.indexOf(delimiter, index + delimiter.length);
       if (close < 0) throw new Error(`Unterminated ${delimiter} at ${start}`);
@@ -74,6 +74,22 @@ function sqlTokens(sql: string): SqlToken[] {
   return tokens;
 }
 
+type SqlTokenReader = (sql: string) => SqlToken[];
+
+// One synchronous assertion/replay owns this cache; SQL mutations never share it.
+// Callers receive separate arrays and cached token objects cannot be mutated.
+function createSqlTokenReader(): SqlTokenReader {
+  const cache = new Map<string, readonly SqlToken[]>();
+  return sql => {
+    let tokens = cache.get(sql);
+    if (!tokens) {
+      tokens = Object.freeze(sqlTokens(sql).map(token => Object.freeze(token)));
+      cache.set(sql, tokens);
+    }
+    return tokens.slice();
+  };
+}
+
 function normalized(sql: string): string {
   return sqlTokens(sql).map(token => token.quoted ? token.text : token.text.toLowerCase()).join(' ');
 }
@@ -84,10 +100,10 @@ function identifier(token: SqlToken | undefined, expected: string): boolean {
   return !token.quoted && token.text.toLowerCase() === expected;
 }
 
-function statements(sql: string): SqlToken[][] {
+function statements(sql: string, readTokens: SqlTokenReader = sqlTokens): SqlToken[][] {
   const result: SqlToken[][] = [];
   let current: SqlToken[] = [];
-  for (const token of sqlTokens(sql)) {
+  for (const token of readTokens(sql)) {
     current.push(token);
     if (token.text === ';') { result.push(current); current = []; }
   }
@@ -213,9 +229,9 @@ function targetTriggerLifecycleDdl(tokens: SqlToken[]): boolean {
   return word(tokens[cursor]) === 'trigger' && targetTriggerOnTasks(tokens, cursor);
 }
 
-function lifecycle(sql: string, object: 'function' | 'trigger'): LifecycleEvent[] {
+function lifecycle(sql: string, object: 'function' | 'trigger', readTokens: SqlTokenReader = sqlTokens): LifecycleEvent[] {
   const events: LifecycleEvent[] = [];
-  for (const tokens of statements(sql)) {
+  for (const tokens of statements(sql, readTokens)) {
     const first = word(tokens[0]);
     if (first !== 'create' && first !== 'alter' && first !== 'drop') continue;
     if (object === 'trigger' && targetTableTriggerAlter(tokens)) {
@@ -240,8 +256,8 @@ function lifecycle(sql: string, object: 'function' | 'trigger'): LifecycleEvent[
   return events;
 }
 
-function functions(sql: string, name: string, zeroArguments = false): FunctionDefinition[] {
-  const tokens = sqlTokens(sql);
+function functions(sql: string, name: string, zeroArguments = false, readTokens: SqlTokenReader = sqlTokens): FunctionDefinition[] {
+  const tokens = readTokens(sql);
   const definitions: FunctionDefinition[] = [];
   for (let index = 0; index < tokens.length; index += 1) {
     if (tokens[index].text.toLowerCase() !== 'create') continue;
@@ -391,13 +407,13 @@ function helperCallKeys(tokens: SqlToken[]): string[] {
   return keys;
 }
 
-function assertNoTargetDdlBody(body: string): void {
-  const bodyTokens = sqlTokens(body);
+function assertNoTargetDdlBody(body: string, readTokens: SqlTokenReader = sqlTokens): void {
+  const bodyTokens = readTokens(body);
   const compactBody = body.toLowerCase().replace(/[^a-z0-9_]+/g, '');
   const literalEvidence = bodyTokens.map(token => token.delimiter
     ? token.text.slice(token.delimiter.length, -token.delimiter.length)
     : (sqlStringContent(token) ?? '')).join('');
-  for (const bodyStatement of statements(body)) {
+  for (const bodyStatement of statements(body, readTokens)) {
     const routineIndex = routineObjectIndex(bodyStatement);
     const boundary = bodyStatement.findIndex(token => ['to', 'from'].includes(word(token)));
     const routineDdl = routineIndex >= 0
@@ -429,7 +445,7 @@ function assertNoTargetDdlBody(body: string): void {
   }
 }
 
-function assertNoProceduralTargetDdl(sql: string): void {
+function assertNoProceduralTargetDdl(sql: string, readTokens: SqlTokenReader = sqlTokens): void {
   const helpers = new Map<string, string[]>();
   const assertHelper = (key: string, active: Set<string>): void => {
     if (active.has(key)) return;
@@ -437,19 +453,19 @@ function assertNoProceduralTargetDdl(sql: string): void {
     if (bodies === undefined) return;
     active.add(key);
     for (const body of bodies) {
-      assertNoTargetDdlBody(body);
-      for (const bodyStatement of statements(body)) {
+      assertNoTargetDdlBody(body, readTokens);
+      for (const bodyStatement of statements(body, readTokens)) {
         for (const child of helperCallKeys(bodyStatement)) assertHelper(child, active);
       }
     }
     active.delete(key);
   };
-  for (const tokens of statements(sql)) {
+  for (const tokens of statements(sql, readTokens)) {
     if (word(tokens[0]) === 'do') {
       const body = proceduralBody(tokens);
       if (body !== null) {
-        assertNoTargetDdlBody(body);
-        for (const bodyStatement of statements(body)) {
+        assertNoTargetDdlBody(body, readTokens);
+        for (const bodyStatement of statements(body, readTokens)) {
           for (const key of helperCallKeys(bodyStatement)) assertHelper(key, new Set());
         }
       }
@@ -495,8 +511,8 @@ function applyAclChange(
   }
 }
 
-function applyAclSql(sql: string, state: FunctionAclState): void {
-  for (const tokens of statements(sql)) {
+function applyAclSql(sql: string, state: FunctionAclState, readTokens: SqlTokenReader): void {
+  for (const tokens of statements(sql, readTokens)) {
     const actionIndex = tokens.findIndex(token => ['grant', 'revoke'].includes(word(token)));
     const action = word(tokens[actionIndex]);
     const functionsIndex = tokens.findIndex(token => ['functions', 'routines'].includes(word(token)));
@@ -551,7 +567,7 @@ function applyAclSql(sql: string, state: FunctionAclState): void {
   }
 }
 
-function replayExecuteRoles(sqlFiles: string[]): string[] {
+function replayExecuteRoles(sqlFiles: string[], readTokens: SqlTokenReader = createSqlTokenReader()): string[] {
   const state: FunctionAclState = {
     globalRoles: new Set(['PUBLIC', 'postgres']),
     schemaRoles: new Set(),
@@ -561,8 +577,8 @@ function replayExecuteRoles(sqlFiles: string[]): string[] {
     effectiveGrantOptions: null,
   };
   for (const sql of sqlFiles) {
-    assertNoProceduralTargetDdl(sql);
-    applyAclSql(sql, state);
+    assertNoProceduralTargetDdl(sql, readTokens);
+    applyAclSql(sql, state, readTokens);
   }
   if (!state.effectiveRoles) throw new Error(`Missing public.${target}() during ACL replay`);
   if (state.effectiveGrantOptions?.size) throw new Error('EXECUTE grant option drift');
@@ -576,24 +592,25 @@ function migrationReplaySql(): string[] {
     .map(file => read(`${migrationsPath}/${file}`));
 }
 
-function assertParity(init: string): void {
+function assertParity(init: string, canonicalRoles?: readonly string[]): void {
+  const readTokens = createSqlTokenReader();
   const suffix = finalSuffix(init);
   const replay = read(replayPath);
-  assertNoProceduralTargetDdl(init);
-  const actualFunction = one(functions(init, target, true), `${initPath} function`);
-  const replayFunction = one(functions(replay, target, true), `${replayPath} function`);
+  assertNoProceduralTargetDdl(init, readTokens);
+  const actualFunction = one(functions(init, target, true, readTokens), `${initPath} function`);
+  const replayFunction = one(functions(replay, target, true, readTokens), `${replayPath} function`);
   if (actualFunction.start <= init.indexOf(finalMarker)) throw new Error('Function precedes final marker');
-  if (lifecycle(init, 'function').map(event => event.kind).join() !== 'create') throw new Error('Conflicting function lifecycle');
+  if (lifecycle(init, 'function', readTokens).map(event => event.kind).join() !== 'create') throw new Error('Conflicting function lifecycle');
   if (normalized(actualFunction.header) !== normalized(replayFunction.header)) throw new Error('Function header drift');
   if (normalized(actualFunction.body) !== normalized(replayFunction.body)) throw new Error('Function body drift');
   if (normalized(actualFunction.tail) !== normalized(replayFunction.tail)) throw new Error('Function definition tail drift');
-  const actualTriggers = lifecycle(init, 'trigger');
-  const replayTriggers = lifecycle(replay, 'trigger');
+  const actualTriggers = lifecycle(init, 'trigger', readTokens);
+  const replayTriggers = lifecycle(replay, 'trigger', readTokens);
   if (actualTriggers.map(event => event.kind).join() !== 'drop,create') throw new Error('Trigger lifecycle drift');
   if (actualTriggers.map(event => normalized(event.statement)).join('\n')
     !== replayTriggers.map(event => normalized(event.statement)).join('\n')) throw new Error('Trigger definition drift');
-  const canonicalRoles = replayExecuteRoles(migrationReplaySql());
-  if (replayExecuteRoles([init]).join() !== canonicalRoles.join()) throw new Error('Effective EXECUTE role drift');
+  const expectedRoles = canonicalRoles ?? replayExecuteRoles(migrationReplaySql());
+  if (replayExecuteRoles([init], readTokens).join() !== expectedRoles.join()) throw new Error('Effective EXECUTE role drift');
   const requiredGrant = ['PUBLIC', 'anon', 'authenticated', 'service_role'];
   if (explicitTargetGrantRoles(suffix).join() !== requiredGrant.sort().join()) throw new Error('Explicit EXECUTE grant drift');
 }
@@ -787,13 +804,14 @@ describe('task completed_at fresh-init parity', () => {
 
   it('clears inherited default grant options and rejects the same defaults without the terminal reset', () => {
     const init = read(initPath);
-    expect(() => assertParity(init)).not.toThrow();
+    const canonicalRoles = replayExecuteRoles(migrationReplaySql());
+    expect(() => assertParity(init, canonicalRoles)).not.toThrow();
     const inherited = replaceAfterFinalMarker(init, 'CREATE OR REPLACE FUNCTION public.set_task_completed_at()',
       'ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO authenticated WITH GRANT OPTION;\n\nCREATE OR REPLACE FUNCTION public.set_task_completed_at()');
-    expect(() => assertParity(inherited)).not.toThrow();
+    expect(() => assertParity(inherited, canonicalRoles)).not.toThrow();
     const unreset = replaceAfterFinalMarker(inherited,
       'REVOKE ALL ON FUNCTION public.set_task_completed_at() FROM PUBLIC,anon,authenticated,service_role;', '');
-    expect(() => assertParity(unreset)).toThrow(/EXECUTE grant option drift/);
+    expect(() => assertParity(unreset, canonicalRoles)).toThrow(/EXECUTE grant option drift/);
   });
 
   it.each([

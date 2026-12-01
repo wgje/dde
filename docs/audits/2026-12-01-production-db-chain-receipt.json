@@ -252,7 +252,8 @@
   "remainingObservationBoundaries": [
     "New correlated cleanup cron next natural schedule: 2026-12-02T03:50:00Z; no manual production invocation.",
     "SQL Storage/RLS checks do not replace physical blob/Storage HTTP platform proof.",
-    "Global chronological replay of all historical migrations is separate and remains blocked; only selected exact sources were applied."
+    "Global chronological replay of all historical migrations is separate and remains blocked; only selected exact sources were applied.",
+    "Production authenticated direct SELECT and SECURITY INVOKER batch_get_tombstones cannot read owned deleted-project task tombstones; fresh policies can. Normal loaders reject deleted projects before merge and task-write RPCs reject inactive projects. No resulting client data-loss/resurrection path was established; fresh 14-case results are not production parity."
   ],
   "edgeDeployments": {
     "updated": [
