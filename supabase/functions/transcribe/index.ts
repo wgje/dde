@@ -186,9 +186,9 @@ function isRequestBodyTooLarge(req: Request): boolean {
   return Number.isFinite(bytes) && bytes > MAX_REQUEST_BODY_SIZE;
 }
 
-async function readRequestBytesWithLimit(req: Request, maxBytes = MAX_REQUEST_BODY_SIZE): Promise<Uint8Array> {
+async function readRequestBytesWithLimit(req: Request, maxBytes = MAX_REQUEST_BODY_SIZE): Promise<ArrayBuffer> {
   const reader = req.body?.getReader();
-  if (!reader) return new Uint8Array();
+  if (!reader) return new ArrayBuffer(0);
 
   const chunks: Uint8Array[] = [];
   let receivedBytes = 0;
@@ -210,14 +210,15 @@ async function readRequestBytesWithLimit(req: Request, maxBytes = MAX_REQUEST_BO
     reader.releaseLock();
   }
 
-  const body = new Uint8Array(receivedBytes);
+  const bodyBuffer = new ArrayBuffer(receivedBytes);
+  const body = new Uint8Array(bodyBuffer);
   let offset = 0;
   for (const chunk of chunks) {
     body.set(chunk, offset);
     offset += chunk.byteLength;
   }
 
-  return body;
+  return bodyBuffer;
 }
 
 async function readFormDataWithLimit(req: Request): Promise<FormData> {
@@ -249,12 +250,14 @@ function parseQuotaResult(value: unknown): QuotaReservation | null {
   const allowed = record['allowed'];
   const usageCount = record['usage_count'];
   const usageId = record['usage_id'];
-  if (typeof allowed !== 'boolean') return null;
-  return {
-    allowed,
-    usageCount: typeof usageCount === 'number' ? usageCount : 0,
-    usageId: typeof usageId === 'string' && usageId.length > 0 ? usageId : null,
-  };
+  if (typeof allowed !== 'boolean' || typeof usageCount !== 'number'
+    || !Number.isSafeInteger(usageCount) || usageCount < 0) return null;
+  // An allowed response must prove the durable, refundable reservation before
+  // spending upstream quota. Missing/malformed receipts remain unavailable.
+  if (allowed && (usageCount < 1 || usageCount > DAILY_QUOTA_PER_USER
+    || typeof usageId !== 'string'
+    || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(usageId))) return null;
+  return { allowed, usageCount, usageId: typeof usageId === 'string' ? usageId : null };
 }
 
 serve(async (req: Request) => {

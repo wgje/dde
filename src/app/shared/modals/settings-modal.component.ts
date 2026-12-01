@@ -16,6 +16,7 @@ import { GateService } from '../../../services/gate.service';
 import { LocalBackupUIService } from './settings-modal/local-backup-ui.service';
 import { SiyuanSettingsUIService } from './settings-modal/siyuan-settings-ui.service';
 import { SettingsModalAppearanceComponent } from './settings-modal-appearance.component';
+import { SettingsModalQueueRestoreComponent } from './settings-modal-queue-restore.component';
 import { ThemeType, ColorMode, Project } from '../../../models';
 import {
   runAttachmentImportWorkflow,
@@ -24,7 +25,7 @@ import {
 @Component({
   selector: 'app-settings-modal',
   standalone: true,
-  imports: [CommonModule, FormsModule, SettingsModalAppearanceComponent],
+  imports: [CommonModule, FormsModule, SettingsModalAppearanceComponent, SettingsModalQueueRestoreComponent],
   providers: [LocalBackupUIService, SiyuanSettingsUIService],
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: './settings-modal.component.html',

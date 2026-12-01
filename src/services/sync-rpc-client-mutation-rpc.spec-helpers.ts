@@ -7,6 +7,10 @@ import { buildLastWriteExplain } from './data-safety-package';
 import { LoggerService } from './logger.service';
 import { SupabaseClientService } from './supabase-client.service';
 import { SyncRpcClientService } from './sync-rpc-client.service';
+import { classifyQueueRetryError } from './action-queue-storage.helpers';
+import { createFailedActionSettlement } from './action-queue-owner-storage-failed-settlement.helpers';
+import type { QueuedAction } from './action-queue.types';
+import { isRetryDeferredError } from '../utils/retry-deferred-error';
 import {
   buildService,
   syncRpcEnv,
@@ -56,6 +60,102 @@ function createRpcConnection(): Connection {
 }
 
 export function registerSyncRpcClientMutationRpcSpecs(): void {
+  it.each(['task_full_upsert', 'task_text_update'] as const)(
+    'upsertTask: missing content remains absent for %s without mutating the original intent', async writeIntent => {
+      const task = createTaskForFence('00000000-0000-4000-8000-000000000250');
+      const partial = { ...task } as Partial<Task>;
+      delete partial.content;
+      const before = structuredClone(partial);
+      let sent: Record<string, unknown> | undefined;
+      const rpc = vi.fn(async (_name: string, payload: unknown) => {
+        sent = payload as Record<string, unknown>;
+        return { data: { status: 'applied', operation_id: TEST_OPERATION_ID }, error: null };
+      });
+      await buildService(rpc).upsertTask({ operationId: TEST_OPERATION_ID, task: partial as Task,
+        projectId: '00000000-0000-4000-8000-000000000251', baseUpdatedAt: task.updatedAt ?? null, writeIntent });
+      expect(sent).toMatchObject({ operation_id: TEST_OPERATION_ID, task: { id: task.id, write_intent: writeIntent } });
+      expect(sent?.['task']).not.toHaveProperty('content');
+      expect(partial).toEqual(before);
+    },
+  );
+  it.each(['task_full_upsert', 'task_text_update'] as const)(
+    'upsertTask: preserves an explicit empty-string clear for %s', async writeIntent => {
+      let sent: unknown;
+      const rpc = vi.fn(async (_name: string, payload: unknown) => {
+        sent = payload; return { data: { status: 'applied' }, error: null };
+      });
+      await buildService(rpc).upsertTask({ operationId: TEST_OPERATION_ID, task: createTaskForFence('clear-body'),
+        projectId: 'project', baseUpdatedAt: null, writeIntent });
+      expect(sent).toMatchObject({ operation_id: TEST_OPERATION_ID, task: { content: '', write_intent: writeIntent } });
+    },
+  );
+  it.each((['task_full_upsert', 'task_text_update'] as const).flatMap(writeIntent =>
+    [null, 7, { malformed: true }, ['malformed'], true].map(content => ({ writeIntent, content })),
+  ))(
+    'upsertTask: defers malformed $writeIntent content $content without transport, mutation or retry-budget loss', async ({ writeIntent, content }) => {
+      const task = { ...createTaskForFence('invalid-body'), content } as unknown as Task;
+      const before = structuredClone(task);
+      const rpc = vi.fn(async () => ({ data: { status: 'applied' }, error: null }));
+      const service = buildService(rpc);
+      const error = await service.upsertTask({ operationId: TEST_OPERATION_ID, task,
+        projectId: 'project', baseUpdatedAt: task.updatedAt ?? null, writeIntent })
+        .then(() => null, (failure: unknown) => failure);
+      expect(isRetryDeferredError(error)).toBe(true);
+      expect(error).toMatchObject({ details: { operationId: TEST_OPERATION_ID, rpcReason: 'task_content_type_invalid' } });
+      expect(classifyQueueRetryError(error as Error)).toBe('deferred');
+      expect(createFailedActionSettlement({ retryCount: 999 } as QueuedAction, error as Error))
+        .toMatchObject({ shouldDeadLetter: false, errorType: 'deferred' });
+      expect(task).toEqual(before);
+      expect(rpc).not.toHaveBeenCalled();
+    },
+  );
+  it('upsertTask: raw-server content rejection remains nonterminal and retains original operation evidence', async () => {
+    const rpc = vi.fn(async () => ({ data: { status: 'reconciliation-pending', reason: 'task_content_type_invalid',
+      operation_id: TEST_OPERATION_ID, payload_digest: 'original-invalid-raw', replay_payload_digest: 'original-invalid-logical' }, error: null }));
+    const error = await buildService(rpc).upsertTask({ operationId: TEST_OPERATION_ID, task: createTaskForFence('server-shape-rejection'),
+      projectId: 'project', baseUpdatedAt: null, writeIntent: 'task_full_upsert' }).then(() => null, (failure: unknown) => failure);
+    expect(isRetryDeferredError(error)).toBe(true);
+    expect(error).toMatchObject({ details: { operationId: TEST_OPERATION_ID, rpcReason: 'task_content_type_invalid',
+      payloadDigest: 'original-invalid-raw', replayPayloadDigest: 'original-invalid-logical' } });
+    expect(classifyQueueRetryError(error as Error)).toBe('deferred');
+  });
+  it.each(['legacy_receipt_identity_unproven', 'operation_in_progress'])(
+    'preserves %s and the unchanged operation UUID/evidence on every protected RPC', async reason => {
+      syncRpcEnv().syncRpcEnabled = true;
+      const evidence = {
+        status: 'reconciliation-pending', reason, decision: 'preserve-local-operation',
+        operation_id: TEST_OPERATION_ID, reconciliation_required: true,
+        existing_payload_digest: null, payload_digest: 'incoming-raw-digest',
+        replay_payload_digest: 'incoming-logical-digest',
+      };
+      const rpc = vi.fn(async (_name: string, _payload: unknown) => ({ data: evidence, error: null }));
+      const service = buildService(rpc as never);
+      const results = await Promise.all([
+        service.upsertProject({ operationId: TEST_OPERATION_ID, project: createRpcProject(), ownerId: 'user-1', baseUpdatedAt: null }),
+        service.upsertUserPreferences({ operationId: TEST_OPERATION_ID, userId: 'user-1', baseUpdatedAt: null, preferences: { theme: 'default' } }),
+        service.upsertFocusSession({ operationId: TEST_OPERATION_ID, record: {
+          id: 'session-unknown', userId: 'user-1', startedAt: '2026-11-01T00:00:00Z',
+          endedAt: null, updatedAt: '2026-11-01T00:00:01Z', snapshot: {},
+        } as FocusSessionRecord }),
+        service.upsertRoutineTask({ operationId: TEST_OPERATION_ID, userId: 'user-1', task: {
+          routineId: 'routine-unknown', title: 'preserve local intent', triggerCondition: 'any-blank-period', maxTimesPerDay: 1,
+          isEnabled: true, updatedAt: '2026-11-01T00:00:01Z',
+        } as RoutineTask }),
+      ]);
+      expect(rpc.mock.calls.map(call => call[0])).toEqual([
+        'sync_upsert_project', 'sync_upsert_user_preferences', 'sync_upsert_focus_session', 'sync_upsert_routine_task',
+      ]);
+      for (const result of results) {
+        expect(result).toMatchObject({
+          status: 'reconciliation-pending', reason, operationId: TEST_OPERATION_ID,
+          decision: 'preserve-local-operation', existingPayloadDigest: null,
+          payloadDigest: 'incoming-raw-digest', replayPayloadDigest: 'incoming-logical-digest',
+        });
+        expect(result.raw).toBe(evidence);
+      }
+    },
+  );
+
   it('preserves reconciliation-pending as unknown rather than unauthorized or applied', async () => {
     syncRpcEnv().syncRpcEnabled = true;
     const rpc = vi.fn(async () => ({ data: {

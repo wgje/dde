@@ -1,3 +1,4 @@
+import { DemoQueueRestorePreviewComponent } from './demo-queue-restore-preview.component';
 import { DemoTaskArchivePreviewComponent } from './demo-task-archive-preview.component';
 import { ChangeDetectionStrategy, Component, afterNextRender, computed, input } from '@angular/core';
 import { DemoDesktopDockPreviewComponent } from './demo-desktop-dock-preview.component';
@@ -22,7 +23,7 @@ import { resolveDemoPreviewScenario } from './demo-preview-registry';
 /** Deliberately does not inject workspace/auth/sync/persistence services. */
 @Component({
   selector: 'app-demo-preview-page', standalone: true,
-  imports: [DemoTaskArchivePreviewComponent, DemoDockEntryPreviewComponent, DemoFlowPanelsPreviewComponent, DemoFeedbackPreviewComponent, DemoFocusShellPreviewComponent, DemoFlowControlsPreviewComponent, DemoTextListsPreviewComponent, DemoControlsPreviewComponent, DemoKnowledgePreviewComponent, DemoDesktopDockPreviewComponent, DemoTaskTreePreviewComponent, DemoBlackBoxPreviewComponent, DemoFlowPreviewComponent, DemoFocusDecisionPreviewComponent, DemoDashboardPreviewComponent, DemoDockPreviewComponent, DemoTaskPreviewComponent, DemoPreviewSurfacesComponent],
+  imports: [DemoQueueRestorePreviewComponent, DemoTaskArchivePreviewComponent, DemoDockEntryPreviewComponent, DemoFlowPanelsPreviewComponent, DemoFeedbackPreviewComponent, DemoFocusShellPreviewComponent, DemoFlowControlsPreviewComponent, DemoTextListsPreviewComponent, DemoControlsPreviewComponent, DemoKnowledgePreviewComponent, DemoDesktopDockPreviewComponent, DemoTaskTreePreviewComponent, DemoBlackBoxPreviewComponent, DemoFlowPreviewComponent, DemoFocusDecisionPreviewComponent, DemoDashboardPreviewComponent, DemoDockPreviewComponent, DemoTaskPreviewComponent, DemoPreviewSurfacesComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <main data-testid="dev-preview-page">
@@ -45,6 +46,7 @@ import { resolveDemoPreviewScenario } from './demo-preview-registry';
           @case ('inbox') { <app-demo-black-box-preview [state]="state()" /> }
           @case ('focus-decision') { <app-demo-focus-decision-preview [state]="state()" /> }
           @case ('dashboard') { <app-demo-dashboard-preview [state]="state()" /> }
+          @case ('settings-queue') { <app-demo-queue-restore-preview [state]="state()" /> }
           @case ('settings') { <app-demo-preview-surfaces [widget]="widget()" [state]="state()" /> }
           @case ('focus') { <app-demo-preview-surfaces [widget]="widget()" [state]="state()" /> }
           @case ('status') { <app-demo-preview-surfaces [widget]="widget()" [state]="state()" /> }

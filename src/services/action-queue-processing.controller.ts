@@ -1,3 +1,4 @@
+import { scheduleSyncReplayReconciliationRetry } from '../utils/sync-replay-reconciliation-error';
 import type { WritableSignal } from '@angular/core';
 import { QUEUE_CONFIG } from '../config';
 import { pushStartupTrace } from '../utils/startup-trace';
@@ -323,6 +324,9 @@ export class ActionQueueProcessingController {
   }
 
   private shouldSkipQueuedAction(action: QueuedAction, context: QueueProcessContext): boolean {
+    if (this.deps.storage.isAutomaticRetryProcessing && scheduleSyncReplayReconciliationRetry(
+      action, context.processOwnerUserId, delay => this.deps.storage.scheduleRetry(delay),
+    )) return true;
     const decision = getQueuedActionSkipDecision({
       action,
       currentPendingActions: this.deps.pendingActions(),

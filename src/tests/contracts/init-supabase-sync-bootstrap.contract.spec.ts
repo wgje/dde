@@ -261,9 +261,15 @@ function getLastFunctionSection(sql: string, functionName: string): string {
   const start = sql.lastIndexOf(marker);
   expect(start, `function ${functionName} not found in ${initScriptPath}`).toBeGreaterThanOrEqual(0);
   const rest = sql.slice(start);
-  const end = rest.indexOf('\n$$;');
+  const opening = /\bAS\s+(\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$)/i.exec(rest);
+  expect(opening, `function ${functionName} body delimiter not found in ${initScriptPath}`).not.toBeNull();
+  if (!opening?.[1]) return '';
+  const end = rest.indexOf(opening[1], opening.index + opening[0].length);
   expect(end, `function ${functionName} terminator not found in ${initScriptPath}`).toBeGreaterThanOrEqual(0);
-  return rest.slice(0, end + '\n$$;'.length);
+  if (end < 0) return '';
+  const terminator = /^\s*;/.exec(rest.slice(end + opening[1].length));
+  expect(terminator, `function ${functionName} statement terminator not found in ${initScriptPath}`).not.toBeNull();
+  return rest.slice(0, end + opening[1].length + (terminator?.[0].length ?? 0));
 }
 
 function getGeneratedInsertBlock(types: string, tableName: string): string {
@@ -618,12 +624,19 @@ describe('init-supabase sync bootstrap final-state contract', () => {
     expect(normalizedInit).toContain('GRANT SELECT ON public.sync_operation_log TO authenticated');
     expect(normalizedInit).toContain('GRANT ALL ON public.sync_operation_log TO service_role');
     expect(normalizedInit).toContain('CONSTRAINT sync_write_quarantine_digest_uniq UNIQUE (payload_digest)');
-    expect(replayResolver).toContain('WHERE operation_id = p_operation_id');
+    expect(replayResolver).toMatch(/\bWHERE\s+operation_id\s*=\s*p_operation_id\b/i);
     expect(replayResolver).toContain(
       'v_log_existing.replay_payload_digest IS DISTINCT FROM v_replay_payload_digest',
     );
-    expect(replayResolver).toContain(
-      'v_log_existing.payload_digest IS NOT DISTINCT FROM v_payload_digest',
+    expect(replayResolver).toMatch(/v_log_existing\.replay_identity_digest\s+IS\s+DISTINCT\s+FROM\s+v_identity_digest/i);
+    const legacyHold = /IF\s+v_log_existing\.replay_payload_digest\s+IS\s+NULL\s+AND\s+v_log_existing\.replay_identity_digest\s+IS\s+NULL\s+AND\s*\(v_log_existing\.payload_digest\s+IS\s+NULL\s+OR\s+v_log_existing\.payload_digest\s+IS\s+DISTINCT\s+FROM\s+v_payload_digest\)\s+THEN([\s\S]*?)END\s+IF;/i.exec(replayResolver);
+    expect(legacyHold, 'unproven legacy receipts must be held before old results can replay').not.toBeNull();
+    expect(legacyHold?.[1]).toContain("'status','reconciliation-pending'");
+    expect(legacyHold?.[1]).toContain("'reason','legacy_receipt_identity_unproven'");
+    expect(legacyHold?.[1]).toContain("'decision','preserve-local-operation'");
+    expect(legacyHold?.[1]).not.toMatch(/RETURN\s+COALESCE\s*\(v_log_existing\.result_payload/i);
+    expect(replayResolver.indexOf("'legacy_receipt_identity_unproven'")).toBeLessThan(
+      replayResolver.indexOf('UPDATE public.sync_operation_log'),
     );
   });
 
@@ -642,7 +655,11 @@ describe('init-supabase sync bootstrap final-state contract', () => {
     expect(normalizedInit).toContain('CREATE POLICY sync_operation_log_owner_select');
     expect(normalizedInit).toContain('GRANT SELECT ON public.sync_operation_log TO authenticated');
     expect(normalizedInit).toContain('GRANT ALL ON public.sync_operation_log TO service_role');
-    expect(replayResolver).toContain('WHERE operation_id = p_operation_id');
+    expect(replayResolver).toMatch(/\bWHERE\s+operation_id\s*=\s*p_operation_id\b/i);
+    expect(replayResolver).toMatch(/v_log_existing\.user_id\s+IS\s+DISTINCT\s+FROM\s+p_user_id/i);
+    expect(replayResolver).toMatch(/v_log_existing\.entity_type\s+IS\s+DISTINCT\s+FROM\s+v_identity->>'entity_type'/i);
+    expect(replayResolver).toMatch(/v_log_existing\.entity_id\s+IS\s+DISTINCT\s+FROM\s*\(v_identity->>'entity_id'\)::uuid/i);
+    expect(replayResolver).toContain("'reason','operation_id_entity_mismatch'");
   });
 
   it('includes the disaster-recovery support objects used by sync RPCs on a fresh project', () => {

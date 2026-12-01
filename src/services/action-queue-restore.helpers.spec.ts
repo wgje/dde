@@ -7,8 +7,98 @@ import {
   mergeRestoredQueuedActions,
 } from './action-queue-restore.helpers';
 import type { PreferencePayload, QueuedAction } from './action-queue.types';
+import { buildActionQueueEscapeExportJson } from './action-queue-escape-export.helpers';
+import { getSyncReplayReconciliationRetryDelay } from '../utils/sync-replay-reconciliation-error';
 
 describe('action-queue-restore.helpers', () => {
+  it('accepts actual escape JSON pendingActions without changing operation/payload/retry metadata', () => {
+    const action = Object.assign(createQueuedPreferenceAction({
+      id: '77777777-7777-4777-8777-777777777777', syncState: 'retry_scheduled', errorType: 'deferred',
+    }), { syncReplayReconciliationRetry: { version: 1, ownerUserId: 'user-1',
+      operationId: '33333333-3333-4333-8333-333333333333', nextAutomaticAttemptAt: 450_000 } });
+    const exported = JSON.parse(buildActionQueueEscapeExportJson({ pendingActions: [action], deadLetterQueue: [],
+      ownerUserId: 'user-1', frozenState: true, freezeReason: 'quota', exportedAt: '2026-12-01T00:00:00Z' }));
+    expect(extractBackupActionQueueActionsForRestore(exported)).toEqual([action]);
+    expect(extractBackupActionQueueActions(exported)).toEqual([action]);
+  });
+
+  it.each([mergeRestoredQueuedActions, mergeLoadedQueuedActionsWithBackup])(
+    'keeps the exact secondary deadline when the current same-owner same-command action wins', merge => {
+      const current = createQueuedPreferenceAction({ retryCount: 8, errorType: 'deferred',
+        syncState: 'retry_scheduled', timestamp: 200, localCommittedAt: 200 });
+      const restored = Object.assign(createQueuedPreferenceAction({ retryCount: 1, errorType: 'deferred',
+        syncState: 'retry_scheduled', timestamp: 100, localCommittedAt: 100 }), {
+        syncReplayReconciliationRetry: { version: 1, ownerUserId: 'user-1', operationId: current.operationId,
+          nextAutomaticAttemptAt: 450_000 },
+      });
+      const before = structuredClone([current, restored]);
+      const result = merge([current], [restored]);
+      expect(result.queue[0]).toMatchObject({ id: current.id, operationId: current.operationId,
+        retryCount: 8, timestamp: 200, localCommittedAt: 200,
+        syncReplayReconciliationRetry: restored.syncReplayReconciliationRetry });
+      expect(getSyncReplayReconciliationRetryDelay(result.queue[0], 'user-1', 100_000)).toBe(350_000);
+      expect([current, restored]).toEqual(before);
+    },
+  );
+
+  it('combines the latest valid same-operation deadline across duplicate backup rows', () => {
+    const action = createQueuedPreferenceAction({ errorType: 'deferred', syncState: 'retry_scheduled' });
+    const timer = (deadline: number) => ({ version: 1, ownerUserId: 'user-1', operationId: action.operationId,
+      nextAutomaticAttemptAt: deadline });
+    const earlier = Object.assign({ ...action, timestamp: 300 }, { syncReplayReconciliationRetry: timer(250_000) });
+    const later = Object.assign({ ...action, timestamp: 100 }, { syncReplayReconciliationRetry: timer(450_000) });
+    const result = mergeLoadedQueuedActionsWithBackup([], [earlier, later]);
+    expect(result.queue).toHaveLength(1);
+    expect(getSyncReplayReconciliationRetryDelay(result.queue[0], 'user-1', 100_000)).toBe(350_000);
+  });
+
+  it('does not let an invalid far-future deadline suppress a valid current wait', () => {
+    const now = Date.now();
+    const current = Object.assign(createQueuedPreferenceAction({ errorType: 'deferred' }), {
+      syncReplayReconciliationRetry: { version: 1, ownerUserId: 'user-1',
+        operationId: '33333333-3333-4333-8333-333333333333', nextAutomaticAttemptAt: now + 100_000 },
+    });
+    const imported = Object.assign(createQueuedPreferenceAction({ errorType: 'deferred' }), {
+      syncReplayReconciliationRetry: { ...current.syncReplayReconciliationRetry, nextAutomaticAttemptAt: now + 100_000_000 },
+    });
+    const result = mergeRestoredQueuedActions([current], [imported]);
+    expect(getSyncReplayReconciliationRetryDelay(result.queue[0], 'user-1', now)).toBe(100_000);
+  });
+
+  it('does not let foreign-owner duplicate evidence replace or delay the current owner action', () => {
+    const current = createQueuedPreferenceAction({ retryCount: 2 });
+    const foreign = Object.assign(createQueuedPreferenceAction({ retryCount: 30, errorType: 'deferred',
+      syncState: 'retry_scheduled', payload: { preferences: { theme: 'forest' }, userId: 'user-2', sourceUserId: 'user-2' } }), {
+      syncReplayReconciliationRetry: { version: 1, ownerUserId: 'user-2', operationId: current.operationId,
+        nextAutomaticAttemptAt: 450_000 },
+    });
+    const result = mergeRestoredQueuedActions([current], [foreign]);
+    expect(result.queue).toEqual([current]);
+    expect(getSyncReplayReconciliationRetryDelay(result.queue[0], 'user-1', 100_000)).toBe(0);
+  });
+
+  it("does not attach another business payload's deadline merely because its operation ID was reused", () => {
+    const current = createQueuedPreferenceAction({ retryCount: 9, errorType: 'deferred' });
+    const restored = Object.assign(createQueuedPreferenceAction({ errorType: 'deferred',
+      payload: createPreferencePayload('forest') }), { syncReplayReconciliationRetry: { version: 1,
+      ownerUserId: 'user-1', operationId: current.operationId, nextAutomaticAttemptAt: 450_000 } });
+    const result = mergeRestoredQueuedActions([current], [restored]);
+    expect(result.queue[0].payload).toEqual(current.payload);
+    expect(getSyncReplayReconciliationRetryDelay(result.queue[0], 'user-1', 100_000)).toBe(0);
+  });
+
+  it.each([
+    { ownerUserId: 'user-2', operationId: '33333333-3333-4333-8333-333333333333', nextAutomaticAttemptAt: 450_000 },
+    { ownerUserId: 'user-1', operationId: '99999999-9999-4999-8999-999999999999', nextAutomaticAttemptAt: 450_000 },
+  ])('does not import a deadline bound to another owner/operation: %j', state => {
+    const current = createQueuedPreferenceAction({ retryCount: 9, errorType: 'deferred' });
+    const restored = Object.assign(createQueuedPreferenceAction({ errorType: 'deferred' }), {
+      syncReplayReconciliationRetry: { version: 1, ...state },
+    });
+    const result = mergeRestoredQueuedActions([current], [restored]);
+    expect(getSyncReplayReconciliationRetryDelay(result.queue[0], 'user-1', 100_000)).toBe(0);
+  });
+
   it('does not revive dead_letter actions from backup actionQueue as pending_sync', () => {
     const deadLetterAction = createQueuedPreferenceAction({
       id: 'dead-letter-action',

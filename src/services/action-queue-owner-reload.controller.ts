@@ -91,6 +91,12 @@ export function createActionQueueOwnerReloadController<TQueue, TDeadLetter, TRet
   );
 }
 
+export interface ActionQueueRestoreReadbackOptions {
+  runStage?: <T>(read: () => Promise<T>) => Promise<T>;
+  preserveFreeze?: boolean;
+  completeLoadedWithoutActivation?: boolean;
+}
+
 export class ActionQueueOwnerReloadController<TQueue, TDeadLetter> {
   constructor(private readonly dependencies: ActionQueueOwnerReloadDependencies<TQueue, TDeadLetter>) {}
 
@@ -104,14 +110,16 @@ export class ActionQueueOwnerReloadController<TQueue, TDeadLetter> {
   reloadForRestoreReadback(
     preflight: ActionQueueOwnerReloadPreflight,
     verifyOwnership: () => Promise<boolean>,
+    options: ActionQueueRestoreReadbackOptions = {},
   ): Promise<boolean> {
-    return this.reloadWith(preflight, false, verifyOwnership);
+    return this.reloadWith(preflight, false, verifyOwnership, options);
   }
 
   private async reloadWith(
     preflight: ActionQueueOwnerReloadPreflight,
     activateAfterPublication: boolean,
     verifyReadbackOwnership?: () => Promise<boolean>,
+    options: ActionQueueRestoreReadbackOptions = {},
   ): Promise<boolean> {
     const token = this.dependencies.beginLoad();
     const hasReadbackOwnership = async (): Promise<boolean> => {
@@ -144,7 +152,9 @@ export class ActionQueueOwnerReloadController<TQueue, TDeadLetter> {
     const preimage = this.dependencies.captureState();
     let staged: ActionQueueOwnerReloadStage<TQueue, TDeadLetter>;
     try {
-      staged = await this.dependencies.stage(token);
+      staged = await (options.runStage
+        ? options.runStage(() => this.dependencies.stage(token))
+        : this.dependencies.stage(token));
     } catch (error) {
       this.finishWithoutPublication(token, 'failed', 'staging', error);
       return false;
@@ -159,6 +169,7 @@ export class ActionQueueOwnerReloadController<TQueue, TDeadLetter> {
       this.dependencies.completeLoad(token, 'stale');
       return false;
     }
+    if (options.preserveFreeze) staged.state = this.preserveReadbackFreeze(staged.state, preimage);
     try {
       this.dependencies.publishState(staged.state);
       if (!this.dependencies.isLoadCurrent(token)
@@ -167,12 +178,12 @@ export class ActionQueueOwnerReloadController<TQueue, TDeadLetter> {
         || !this.dependencies.statesMatch(staged.state, this.dependencies.captureState())) {
         throw new StaleOwnerStoragePublicationError();
       }
-      if (activateAfterPublication) {
+      if (activateAfterPublication || options.completeLoadedWithoutActivation) {
         this.dependencies.completeLoad(token, 'ready');
         if (!this.dependencies.isLoadedCurrent(token)) {
           throw new StaleOwnerStoragePublicationError();
         }
-        this.dependencies.activate(token);
+        if (activateAfterPublication) this.dependencies.activate(token);
       } else {
         this.dependencies.completeLoad(token, 'failed');
       }
@@ -180,7 +191,7 @@ export class ActionQueueOwnerReloadController<TQueue, TDeadLetter> {
     } catch (error) {
       const tokenIsCurrent = this.dependencies.isLoadCurrent(token);
       const stale = error instanceof StaleOwnerStoragePublicationError || !tokenIsCurrent;
-      const rollbackVerified = tokenIsCurrent ? this.restorePreimage(preimage) : false;
+      const rollbackVerified = tokenIsCurrent ? this.restorePreimage(preimage, options.preserveFreeze) : false;
       if (tokenIsCurrent) this.dependencies.invalidateLoaded(token);
       this.dependencies.completeLoad(token, stale ? 'stale' : 'failed');
       this.dependencies.warn('ActionQueue owner storage publication failed', {
@@ -193,8 +204,18 @@ export class ActionQueueOwnerReloadController<TQueue, TDeadLetter> {
     }
   }
 
-  private restorePreimage(state: ActionQueueOwnerReloadState<TQueue, TDeadLetter>): boolean {
+  private preserveReadbackFreeze(
+    state: ActionQueueOwnerReloadState<TQueue, TDeadLetter>, prior: ActionQueueOwnerReloadState<TQueue, TDeadLetter>,
+  ): ActionQueueOwnerReloadState<TQueue, TDeadLetter> {
+    const current = this.dependencies.captureState();
+    const frozen = current.queueFrozen ? current : prior;
+    return frozen.queueFrozen && (!state.queueFrozen || state.queueFreezeReason !== frozen.queueFreezeReason)
+      ? { ...state, queueFrozen: true, queueFreezeReason: frozen.queueFreezeReason } : state;
+  }
+
+  private restorePreimage(state: ActionQueueOwnerReloadState<TQueue, TDeadLetter>, preserveFreeze = false): boolean {
     try {
+      if (preserveFreeze) state = this.preserveReadbackFreeze(state, state);
       this.dependencies.publishState(state);
       return this.dependencies.statesMatch(state, this.dependencies.captureState());
     } catch {

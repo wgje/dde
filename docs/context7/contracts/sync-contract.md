@@ -168,3 +168,15 @@ Before merging sync changes:
 | SYNC-014 | Focus-session and routine-task conflict updates include an atomic owner predicate and reject zero-row updates. | `20261128090000_atomic_focus_routine_owner_upsert.sql`, migration contract, synthetic two-owner barrier harness |
 
 A green local contract or synthetic database harness is candidate evidence only. Production proof requires target-bound migration application, readback of function/schema hashes, owner-isolation smoke, and rollback evidence.
+
+## Receipt identity and retry closure (2026-12-01)
+
+A replay binds the unchanged operation UUID, owner, entity kind/ID and logical payload. Deployment epoch, Git SHA and client origin do not change intent. A legacy receipt is upgraded only when its retained raw digest proves exact equality; otherwise return `reconciliation-pending / legacy_receipt_identity_unproven`, preserving original receipt, queue, payload and operation ID.
+
+`operation_in_progress` means the operation lock is busy; it cannot acknowledge a mutation or become a permanent domain result. Retry the same operation after the lock is released. Routine task/completion and preferences propagate the exact reconciliation deferred classification through ActionQueue, IndexedDB close/reopen and export, without consuming the five-attempt terminal budget.
+
+Every success-shaped offline ingest status requires command identity and nested domain proof, including skipped task IDs and stale/no-op results. Accepted transient domain failures (`40P01`, `40001`, `55P03`) use bounded same-ID domain retries and retained attempt history. The INSERT-only projection is not repeated; a newer projection fences an old retry. Unknown identity remains on HOLD.
+
+Project delete requires a finite matching `base_updated_at`; missing/invalid inputs produce durable rejects. Tombstoned tasks accept only the FK-required parent detach after physical deletion, with other business fields unchanged. Audit, export and restore preserve original IDs and task content.
+
+Public behavioral seams are the SQL files under `supabase/tests/database`, the real two-session `scripts/tests/db-chain-concurrency.py`, and ActionQueue reconciliation integration specs. Synthetic evidence remains distinct from production application and authenticated readback.

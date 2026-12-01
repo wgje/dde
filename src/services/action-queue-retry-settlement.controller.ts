@@ -1,3 +1,4 @@
+import { bindSyncReplayReconciliationRetry } from '../utils/sync-replay-reconciliation-error';
 import {
   classifyQueueRetryError,
   LOCAL_QUEUE_CONFIG,
@@ -86,7 +87,10 @@ export class ActionQueueRetrySettlementController {
 
     this.options.updatePendingActions(queue =>
       queue.map(a => a.id === action.id
-        ? { ...a, retryCount: a.retryCount + 1, lastError: errorMessage, errorType, syncState: 'retry_scheduled' }
+        ? bindSyncReplayReconciliationRetry<QueuedAction>(
+          { ...a, retryCount: a.retryCount + 1, lastError: errorMessage, errorType, syncState: 'retry_scheduled' },
+          this.options.getCurrentOwnerUserId(), normalizedError,
+        )
         : a
       )
     );
@@ -117,7 +121,7 @@ export class ActionQueueRetrySettlementController {
         state.settlement = createFailedActionSettlement(item, normalizedError);
         return state.settlement.shouldDeadLetter
           ? item
-          : this.buildRetryAction(item, state.settlement);
+          : this.buildRetryAction(item, state.settlement, normalizedError, ownerUserId);
       }),
     );
     if (persistedQueue === null) return 'persistence-failed';
@@ -188,14 +192,16 @@ export class ActionQueueRetrySettlementController {
     return item.id === target.id && item.operationId === target.operationId;
   }
 
-  private buildRetryAction(action: QueuedAction, settlement: FailedActionSettlement): QueuedAction {
-    return {
+  private buildRetryAction(
+    action: QueuedAction, settlement: FailedActionSettlement, error: QueueRetryError, ownerUserId: string,
+  ): QueuedAction {
+    return bindSyncReplayReconciliationRetry<QueuedAction>({
       ...action,
       retryCount: settlement.errorType === 'deferred' ? action.retryCount : action.retryCount + 1,
       lastError: settlement.errorMessage,
       errorType: settlement.errorType,
       syncState: settlement.syncState,
-    };
+    }, ownerUserId, error);
   }
 
   private applyPersistedQueueIfCurrent(ownerUserId: string, queue: QueuedAction[]): boolean {
@@ -247,7 +253,10 @@ export class ActionQueueRetrySettlementController {
     const syncState = deferredReason === 'auth-pending' ? 'blocked_by_auth' : 'retry_scheduled';
     this.options.updatePendingActions(queue =>
       queue.map(a => a.id === action.id
-        ? { ...a, lastError: errorMessage, errorType, syncState }
+        ? bindSyncReplayReconciliationRetry<QueuedAction>(
+          { ...a, lastError: errorMessage, errorType, syncState },
+          this.options.getCurrentOwnerUserId(), normalizedError,
+        )
         : a
       )
     );

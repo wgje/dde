@@ -3,6 +3,7 @@
  *
  * 这些工具不依赖 Angular DI，供存储主服务与 owner-scoped 持久化协作服务复用。
  */
+import { isSyncReplayReconciliationError } from '../utils/sync-replay-reconciliation-error';
 import { QUEUE_CONFIG } from '../config';
 import type { DeadLetterItem, QueuedAction } from './action-queue.types';
 import {
@@ -158,6 +159,7 @@ export function classifyQueueRetryError(error: string | QueueRetryError): QueueR
     || isServerPressureRetryErrorPure(normalizedError)
     || isSyncRpcCapabilityRetryErrorPure(normalizedError)
     || isFocusSnapshotReconciliationRetryErrorPure(normalizedError)
+    || isSyncReplayReconciliationError(normalizedError)
   ) {
     return 'deferred';
   }

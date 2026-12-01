@@ -1,5 +1,8 @@
 {
   "version": "5",
+  "redirects": {
+    "https://esm.sh/iceberg-js@^0.8.1?target=denonext": "https://esm.sh/iceberg-js@0.8.1?target=denonext"
+  },
   "remote": {
     "https://deno.land/std@0.177.0/async/abortable.ts": "73acfb3ed7261ce0d930dbe89e43db8d34e017b063cf0eaa7d215477bf53442e",
     "https://deno.land/std@0.177.0/async/deadline.ts": "c5facb0b404eede83e38bd2717ea8ab34faa2ffb20ef87fd261fcba32ba307aa",
@@ -12,57 +15,73 @@
     "https://deno.land/std@0.177.0/async/retry.ts": "5efa3ba450ac0c07a40a82e2df296287b5013755d232049efd7ea2244f15b20f",
     "https://deno.land/std@0.177.0/async/tee.ts": "47e42d35f622650b02234d43803d0383a89eb4387e1b83b5a40106d18ae36757",
     "https://deno.land/std@0.177.0/http/server.ts": "cbb17b594651215ba95c01a395700684e569c165a567e4e04bba327f41197433",
+    "https://esm.sh/@supabase/auth-js@2.93.2/denonext/auth-js.mjs": "e016afdd5511c2a3fcce7597db4cb35b74d5a94c11d06c876d923c07c8f4294c",
+    "https://esm.sh/@supabase/functions-js@2.93.2/denonext/functions-js.mjs": "0dad3943dd8124afc2a337f3e34e8e3b8579b6dd441d180b67b9889867d52dae",
+    "https://esm.sh/@supabase/postgrest-js@2.93.2/denonext/postgrest-js.mjs": "aa39c48e0c6a905b7ffc6487625d2ce2e65f3ad12d11f6120a9952da6b55ffee",
+    "https://esm.sh/@supabase/realtime-js@2.93.2/denonext/realtime-js.mjs": "c4830ec28db7279301ee71dd63b4450595380f5f2b2d6a3b19d42dbca5495ca4",
+    "https://esm.sh/@supabase/storage-js@2.93.2/denonext/storage-js.mjs": "87005b2cb983a4954c3c56a3fe75455c6d6e3198c37d21ed3281f4f8ee4d7f77",
     "https://esm.sh/@supabase/supabase-js@2.93.2": "110762d3e483a8b61990c96be0e355ddafb3f5ba14ff3eeecf323e343b8bb1a0",
-    "https://esm.sh/standardwebhooks@1.0.0": "b8cafcb7e9a890c14c0eb74cb093f36333000122e2276cc204818f6a680c8ba9"
+    "https://esm.sh/@supabase/supabase-js@2.93.2/denonext/supabase-js.mjs": "71d3382a1f62429f6845e0209440fecb499e50bf408f437697fec6a2f562e15b",
+    "https://esm.sh/iceberg-js@0.8.1/denonext/iceberg-js.mjs": "d839d81a2e3966500ca2cdd0c1cb458e9608bacfc91f7bb67a69b2e878dcdb4f",
+    "https://esm.sh/iceberg-js@0.8.1?target=denonext": "58c849d7fe2bf4eca4a84eb501e83c161a7d8c34ca1bec15a962b3bec3062633",
+    "https://esm.sh/standardwebhooks@1.0.0": "b8cafcb7e9a890c14c0eb74cb093f36333000122e2276cc204818f6a680c8ba9",
+    "https://esm.sh/tslib@2.8.1/denonext/tslib.mjs": "c38da5dd6da6281964435002ce204cd586634fe3bdfb24a0ee116f48cf3292e9"
   },
   "workspace": {
     "packageJson": {
       "dependencies": [
-        "npm:@angular/build@^19.2.18",
+        "npm:@angular/build@^19.2.27",
         "npm:@angular/cdk@^19.2.19",
-        "npm:@angular/cli@^19.2.18",
-        "npm:@angular/common@^19.2.18",
-        "npm:@angular/compiler-cli@^19.2.18",
-        "npm:@angular/compiler@^19.2.18",
-        "npm:@angular/core@^19.2.18",
-        "npm:@angular/forms@^19.2.18",
-        "npm:@angular/platform-browser-dynamic@^19.2.18",
-        "npm:@angular/platform-browser@^19.2.18",
-        "npm:@angular/router@^19.2.18",
-        "npm:@angular/service-worker@^19.2.18",
+        "npm:@angular/cli@^19.2.27",
+        "npm:@angular/common@^19.2.25",
+        "npm:@angular/compiler-cli@^19.2.25",
+        "npm:@angular/compiler@^19.2.25",
+        "npm:@angular/core@^19.2.25",
+        "npm:@angular/forms@^19.2.25",
+        "npm:@angular/platform-browser-dynamic@^19.2.25",
+        "npm:@angular/platform-browser@^19.2.25",
+        "npm:@angular/router@^19.2.25",
+        "npm:@angular/service-worker@^19.2.25",
+        "npm:@modelcontextprotocol/sdk@1.25.1",
         "npm:@playwright/test@^1.48.0",
         "npm:@sentry/angular@^10.32.1",
         "npm:@sentry/cli@^3.5.0",
-        "npm:@supabase/supabase-js@^2.84.0",
+        "npm:@supabase/supabase-js@2.110.3",
         "npm:@types/dompurify@^3.0.5",
         "npm:@types/node@^22.14.0",
         "npm:@typescript-eslint/eslint-plugin@^8.48.1",
         "npm:@typescript-eslint/parser@^8.48.1",
-        "npm:@vitest/coverage-v8@^4.0.14",
+        "npm:@upstash/context7-mcp@2.1.1",
+        "npm:@vitest/coverage-v8@^4.1.8",
         "npm:autoprefixer@^10.4.22",
         "npm:cross-env@^10.1.0",
         "npm:ctx7@~0.3.13",
-        "npm:dompurify@^3.3.1",
+        "npm:dompurify@^3.4.12",
         "npm:dotenv@^17.2.3",
         "npm:esbuild@0.25.4",
         "npm:eslint@^9.39.1",
         "npm:fake-indexeddb@6",
         "npm:globals@^16.5.0",
         "npm:gojs@^3.1.1",
-        "npm:happy-dom@^20.0.11",
+        "npm:happy-dom@^20.10.2",
         "npm:idb-keyval@^6.2.2",
+        "npm:knip@^6.16.1",
         "npm:postcss@^8.5.6",
         "npm:rxjs@^7.8.2",
         "npm:supabase@^2.105.0",
         "npm:tailwindcss@^3.4.17",
         "npm:typescript@5.8",
         "npm:vite@^6.2.0",
-        "npm:vitest@^4.0.14",
+        "npm:vitest@^4.1.8",
         "npm:web-vitals@^5.1.0",
         "npm:zone.js@0.15"
       ],
       "overrides": {
-        "esbuild": "0.25.4"
+        "@modelcontextprotocol/sdk": "1.25.1",
+        "esbuild": "0.25.4",
+        "pacote": {
+          "tar": "7.5.16"
+        }
       }
     }
   }

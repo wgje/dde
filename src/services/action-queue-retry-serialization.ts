@@ -12,7 +12,8 @@
  * 为什么抽离：AGENTS.md §12 单文件 ≤ 800 行硬线；ActionQueueStorageService 长期越界，
  * 这些纯序列化/分类工具自洽且零依赖服务态，适合先行下切。
  */
-import { QUEUE_CONFIG } from '../config';
+import { isSyncReplayReconciliationError } from '../utils/sync-replay-reconciliation-error';
+import { QUEUE_CONFIG, SYNC_CONFIG } from '../config';
 import { getRemainingBrowserNetworkResumeDelayMs } from '../utils/browser-network-suspension';
 import type { QueueRetryError } from './action-queue-storage.service';
 
@@ -23,7 +24,8 @@ export type DeferredRetryReason =
   | 'rate-limit'
   | 'server-pressure'
   | 'sync-rpc-unavailable'
-  | 'focus-snapshot-reconciliation-pending';
+  | 'focus-snapshot-reconciliation-pending'
+  | 'sync-replay-reconciliation-pending';
 
 const SERVER_PRESSURE_MESSAGE_FRAGMENTS = [
   'internal server error',
@@ -200,6 +202,14 @@ export function resolveDeferredRetryDelay(error: QueueRetryError): number {
     return resolveRateLimitRetryDelay(error);
   }
 
+  if (isSyncReplayReconciliationError(error)) {
+    // Immutable legacy evidence cannot become provable by resending it every second.
+    // Busy operations can settle shortly; manual/network events can still retry either kind.
+    return error.details?.['rpcReason'] === 'operation_in_progress'
+      ? QUEUE_CONFIG.RETRY_BASE_DELAY
+      : SYNC_CONFIG.POLLING_INTERVAL;
+  }
+
   if (isSyncRpcCapabilityRetryError(error) || isFocusSnapshotReconciliationRetryError(error)) {
     return QUEUE_CONFIG.RETRY_BASE_DELAY;
   }
@@ -238,6 +248,10 @@ export function describeDeferredRetryReason(
 
   if (isFocusSnapshotReconciliationRetryError(error)) {
     return 'focus-snapshot-reconciliation-pending';
+  }
+
+  if (isSyncReplayReconciliationError(error)) {
+    return 'sync-replay-reconciliation-pending';
   }
 
   if (isPartialRetryHandoffError(error)) {

@@ -1,3 +1,4 @@
+import { DemoQueueRestorePreviewComponent } from './demo-queue-restore-preview.component';
 import { DemoTaskArchivePreviewComponent } from './demo-task-archive-preview.component';
 import { ChangeDetectionStrategy, Component, signal } from '@angular/core';
 import { DemoDesktopDockPreviewComponent } from './demo-desktop-dock-preview.component';
@@ -21,7 +22,7 @@ import { DEMO_PREVIEW_SCENARIOS, demoPreviewHref } from './demo-preview-registry
 
 @Component({
   selector: 'app-demo-preview-panel', standalone: true,
-  imports: [DemoTaskArchivePreviewComponent, DemoDockEntryPreviewComponent, DemoFlowPanelsPreviewComponent, DemoFeedbackPreviewComponent, DemoFocusShellPreviewComponent, DemoFlowControlsPreviewComponent, DemoTextListsPreviewComponent, DemoControlsPreviewComponent, DemoKnowledgePreviewComponent, DemoDesktopDockPreviewComponent, DemoTaskTreePreviewComponent, DemoPreviewSurfacesComponent, DemoDashboardPreviewComponent, DemoBlackBoxPreviewComponent, DemoTaskPreviewComponent, DemoDockPreviewComponent, DemoFlowPreviewComponent, DemoFocusDecisionPreviewComponent], changeDetection: ChangeDetectionStrategy.OnPush,
+  imports: [DemoQueueRestorePreviewComponent, DemoTaskArchivePreviewComponent, DemoDockEntryPreviewComponent, DemoFlowPanelsPreviewComponent, DemoFeedbackPreviewComponent, DemoFocusShellPreviewComponent, DemoFlowControlsPreviewComponent, DemoTextListsPreviewComponent, DemoControlsPreviewComponent, DemoKnowledgePreviewComponent, DemoDesktopDockPreviewComponent, DemoTaskTreePreviewComponent, DemoPreviewSurfacesComponent, DemoDashboardPreviewComponent, DemoBlackBoxPreviewComponent, DemoTaskPreviewComponent, DemoDockPreviewComponent, DemoFlowPreviewComponent, DemoFocusDecisionPreviewComponent], changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <section class="panel" data-testid="demo-preview-panel">
       <button type="button" (click)="expanded.update(toggle)" [attr.aria-expanded]="expanded()">开发预览区 · {{ expanded() ? '收起' : '展开' }}</button>
@@ -49,6 +50,7 @@ import { DEMO_PREVIEW_SCENARIOS, demoPreviewHref } from './demo-preview-registry
                   @case ('knowledge') { <app-demo-knowledge-preview [state]="example.state" /> }
                   @case ('inbox') { <app-demo-black-box-preview [state]="example.state" /> }
                   @case ('dashboard') { <app-demo-dashboard-preview [state]="example.state" /> }
+                  @case ('settings-queue') { <app-demo-queue-restore-preview [state]="example.state" /> }
                   @case ('settings') { <app-demo-preview-surfaces [widget]="example.widget" [state]="example.state" [persistentKey]="example.widget + '-' + example.state" /> }
                   @case ('focus') { <app-demo-preview-surfaces [widget]="example.widget" [state]="example.state" [persistentKey]="example.widget + '-' + example.state" /> }
                   @case ('status') { <app-demo-preview-surfaces [widget]="example.widget" [state]="example.state" [persistentKey]="example.widget + '-' + example.state" /> }

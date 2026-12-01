@@ -113,7 +113,11 @@ describe('Cloudflare migration artifact contracts', () => {
     const deployStep = extractWorkflowStep(workflow, 'Deploy to Cloudflare Pages');
     const uploadCommand = 'npx --yes wrangler@${WRANGLER_VERSION} pages deploy dist/browser';
 
-    expect(deployStep).toContain("if: env.SHOULD_DEPLOY == 'true'");
+    const deployGates = Array.from(deployStep.matchAll(/^\s*if:\s*(.+)$/gm), match => match[1].trim());
+    expect(deployGates).toEqual(["success() && env.SHOULD_DEPLOY == 'true'"]);
+    expect(workflow).toContain(
+      "SHOULD_DEPLOY: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.deploy == 'true' }}",
+    );
     expect(deployStep).toContain(uploadCommand);
     expect(workflow.match(/npx --yes wrangler@\$\{WRANGLER_VERSION\} pages deploy dist\/browser/g)).toHaveLength(1);
     expect(workflow.replace(deployStep, '')).not.toContain(uploadCommand);

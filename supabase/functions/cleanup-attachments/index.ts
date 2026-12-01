@@ -67,6 +67,19 @@ interface CleanupResult {
   scanWrapped?: boolean;
 }
 
+interface CleanupDispatchContext {
+  dispatchRef: string | null;
+  dispatchAttribution: "attributed" | "unattributed";
+}
+
+// Diagnostics only. Read only after maintenance authentication; never use as an auth/claim token.
+function readCleanupDispatchContext(req: Request): CleanupDispatchContext {
+  const header = req.headers.get("x-nanoflow-dispatch-ref");
+  const dispatchRef = header?.length === 84 && /^cleanup-dispatch-v1-[0-9a-f]{64}$/.test(header)
+    ? header : null;
+  return { dispatchRef, dispatchAttribution: dispatchRef === null ? "unattributed" : "attributed" };
+}
+
 interface CleanupLogClient {
   from(table: string): {
     select(columns: string): {
@@ -156,9 +169,15 @@ async function verifyMaintenanceBearer(req: Request): Promise<'ok' | 'missing-se
 }
 
 function redactCleanupError(error: string): string {
-  return error
-    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '[uuid]')
-    .replace(/([A-Za-z0-9_-]+\/){3,}[A-Za-z0-9_.-]+/g, '[storage-path]');
+  let redacted = error;
+  for (const secret of [MAINTENANCE_SECRET, SUPABASE_SERVICE_ROLE_KEY]) {
+    if (secret) redacted = redacted.split(secret).join('[secret]');
+  }
+  return redacted
+    .replace(/\bBearer\s+\S+/gi, 'Bearer [secret]')
+    .replace(/https?:\/\/\S+/gi, '[url]')
+    .replace(/([A-Za-z0-9_-]+\/){3,}[A-Za-z0-9_.-]+/g, '[storage-path]')
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '[uuid]');
 }
 
 function summarizeCleanupErrors(errors: string[]): string[] | undefined {
@@ -206,7 +225,7 @@ async function readAttachmentCleanupCursor(supabase: CleanupCursorClient): Promi
       .limit(1);
 
     if (error) {
-      console.warn("Failed to read attachment cleanup cursor", error.message ?? "unknown");
+      console.warn("Failed to read attachment cleanup cursor");
       return null;
     }
 
@@ -282,7 +301,7 @@ async function fetchCleanupTasks(
 
 /**
  * 记录清理日志到数据库
- * 如果 cleanup_logs 表不存在，静默失败
+ * A missing durable checkpoint is returned to the HTTP handler as a failure.
  */
 async function logCleanup(
   supabase: CleanupLogClient,
@@ -294,7 +313,11 @@ async function logCleanup(
       .from("cleanup_logs")
       .select("id")
       .limit(1);
-    if (checkError) return { ok: false, error: checkError.message ?? "cleanup_logs checkpoint table unavailable" };
+    if (checkError) {
+      const message = typeof checkError === "object" && "message" in checkError
+        && typeof checkError.message === "string" ? checkError.message : "cleanup_logs checkpoint table unavailable";
+      return { ok: false, error: message };
+    }
     const { error: insertError } = await supabase.from("cleanup_logs").insert({
       type,
       details,
@@ -304,7 +327,7 @@ async function logCleanup(
     return { ok: true };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    console.warn("Failed to persist cleanup checkpoint", message);
+    console.warn("Failed to persist cleanup checkpoint");
     return { ok: false, error: message };
   }
 }
@@ -334,11 +357,15 @@ Deno.serve(async (req: Request) => {
     });
   }
 
+  const dispatchContext = readCleanupDispatchContext(req);
+  const respond = (body: CleanupResult | Record<string, unknown>, status: number): Response => new Response(
+    JSON.stringify({ ...body, ...dispatchContext }),
+    { status, headers: { "Content-Type": "application/json" } },
+  );
+
   if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
-    return new Response(JSON.stringify({ error: "Supabase service configuration is not configured" }), {
-      status: 503,
-      headers: { "Content-Type": "application/json" },
-    });
+    console.error("nanoflow_cleanup_configuration_failure", { ...dispatchContext, status: 503 });
+    return respond({ error: "Supabase service configuration is not configured" }, 503);
   }
 
   try {
@@ -470,7 +497,7 @@ Deno.serve(async (req: Request) => {
         // 捕获单个任务更新的意外错误，继续处理下一个
         const errorMsg = e instanceof Error ? e.message : String(e);
         dbErrors.push(`Task ${taskId}: ${errorMsg}`);
-        console.warn('Failed to update task during attachment cleanup', redactCleanupError(`Task ${taskId}: ${errorMsg}`));
+        console.warn('Failed to update task during attachment cleanup');
       }
     }
 
@@ -484,6 +511,7 @@ Deno.serve(async (req: Request) => {
 
     // 记录清理日志
     const checkpoint = await logCleanup(supabase as unknown as CleanupLogClient, "attachment_cleanup", {
+      ...dispatchContext,
       cutoffDate: cutoffISOString,
       attachmentsToDelete: attachmentsToDelete.length,
       claimedAttachmentsToDelete: claimedAttachmentsToDelete.length,
@@ -498,11 +526,20 @@ Deno.serve(async (req: Request) => {
       tasksProcessed: tasks?.length ?? 0,
       nextCursor,
       scanWrapped,
-    });    if (!checkpoint.ok) {
-      return new Response(JSON.stringify({ success: false, error: checkpoint.error, checkpointPersisted: false }), {
-        status: 503,
-        headers: { "Content-Type": "application/json" },
-      });
+    });
+    // Keep this final event bounded and free of tokens, paths, request bodies and raw errors.
+    console.info("nanoflow_cleanup_checkpoint", {
+      ...dispatchContext,
+      checkpointPersisted: checkpoint.ok,
+      status: !checkpoint.ok ? 503 : storageErrors.length === 0 && dbErrors.length === 0 ? 200 : 500,
+      outboxClaimedCount: outboxResult.claimedCount,
+      storageDeletedCount,
+      dbUpdatedCount,
+      storageErrorCount: storageErrors.length,
+      dbErrorCount: dbErrors.length,
+    });
+    if (!checkpoint.ok) {
+      return respond({ success: false, error: "Cleanup checkpoint persistence failed", checkpointPersisted: false }, 503);
     }
 
     if (
@@ -511,23 +548,17 @@ Deno.serve(async (req: Request) => {
       && storageErrors.length === 0
       && dbErrors.length === 0
     ) {
-      return new Response(
-        JSON.stringify({
-          success: true,
-          message: "No expired attachments to clean up",
-          deletedCount: 0,
-          storageDeletedCount: 0,
-          dbUpdatedCount: 0,
-          hasMore,
-          tasksProcessed: tasks.length,
-          nextCursor,
-          scanWrapped,
-        }),
-        {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        }
-      );
+      return respond({
+        success: true,
+        message: "No expired attachments to clean up",
+        deletedCount: 0,
+        storageDeletedCount: 0,
+        dbUpdatedCount: 0,
+        hasMore,
+        tasksProcessed: tasks.length,
+        nextCursor,
+        scanWrapped,
+      }, 200);
     }
 
     const result: CleanupResult = {
@@ -546,21 +577,9 @@ Deno.serve(async (req: Request) => {
       scanWrapped,
     };
 
-    return new Response(JSON.stringify(result), {
-      status: result.success ? 200 : 500,
-      headers: { "Content-Type": "application/json" },
-    });
-  } catch (error) {
-    console.error("Cleanup error:", error);
-    return new Response(
-      JSON.stringify({
-        success: false,
-        error: "Cleanup failed",
-      }),
-      {
-        status: 500,
-        headers: { "Content-Type": "application/json" },
-      }
-    );
+    return respond(result, result.success ? 200 : 500);
+  } catch {
+    console.error("nanoflow_cleanup_failure", { ...dispatchContext, status: 500 });
+    return respond({ success: false, error: "Cleanup failed" }, 500);
   }
 });

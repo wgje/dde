@@ -1,0 +1,261 @@
+import { createHash } from 'node:crypto';
+import { readFileSync, readdirSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+
+const root = process.cwd();
+const require = createRequire(import.meta.url);
+const guard = require(path.join(root, 'scripts/validate-migration-dry-run-rollback.cjs'));
+const cli = require(path.join(root, 'scripts/supabase-cli.cjs'));
+const read = (relative: string) => JSON.parse(readFileSync(path.join(root, relative), 'utf8'));
+const snapshot = read('scripts/migration-ledger-snapshot.json');
+const aliases = read('scripts/migration-version-alias-manifest.json');
+const manifest = read('scripts/migration-dry-run-manifest.json');
+const productionReceiptPath = 'docs/audits/2026-12-01-production-db-chain-receipt.json';
+const productionReceipt = read(productionReceiptPath);
+const historicalLedgerPath = 'src/tests/fixtures/20261201-ledger-before-forward-plan.json';
+const historicalAliasesPath = 'src/tests/fixtures/20261201-aliases-before-forward-plan.json';
+const historicalSnapshot = read(historicalLedgerPath);
+const historicalAliases = read(historicalAliasesPath);
+const historicalLedgerSha256 = '149c9a693310f4a657f4ad3dc05335e7be5896112615e1663215f5f967b9bf67';
+const historicalAliasesSha256 = '611bb101d04fa13f69ec0f7a1caf3f1ef5633fdd2243786b6e3eb413682258ad';
+const currentLedgerContentMd5 = '3e0515943142744d1ae3b1a0b091299e';
+
+const target = 'a5cd1519280e9d1b5a6ce29578f7ff2c95029a34';
+const project = 'fkhihclpghmmtbbywvoj';
+const now = new Date(Date.parse(snapshot.capturedAtUtc) + 1000).toISOString();
+const migrations = [
+  ['20261201010000_graph_integrity_and_delete_baseline.sql', 'explicit-transaction', '44299f01b89352f262f77f1df9469e2ea6c831583184247117c7197e7f99d6d7'],
+  ['20261201011000_sync_replay_identity_convergence.sql', 'transaction-safe', '3c4f2d4ff85d20ce1d5f9f88ef7a4d1890e971b8f5d157956a71003d5f80c40a'],
+  ['20261201012000_offline_command_retryable_domain_apply.sql', 'transaction-safe', 'fce533cc880dc71296526a9d5ab432af0c0d1c5b14f2aa1496109410266ebd21'],
+  ['20261201013000_attachment_cleanup_recovery.sql', 'transaction-safe', 'eb0c9d0dad43cd01b42b8e0ad6d59168737292251cc6759e52b4c398bee4d30c'],
+  ['20261201014000_graph_reference_lookup_indexes.sql', 'transaction-safe', 'c8f007eb9422aa780c7e2cf23d335018bf46febc55c2ddd4040478dc3b4fe119'],
+  ['20261201015000_scheduled_maintenance_acl_convergence.sql', 'transaction-safe', 'b7b6fdf5af16abe26a0a05df906ac9dca201af81427d565426dfb2752b04a020'],
+  ['20261201016000_task_mutation_semantic_convergence.sql', 'transaction-safe', '6fef11701a180c03c35e8030f565e8b8126e018964777fd4a99e67742d379746'],
+  ['20261201018000_connection_tombstone_insert_guard.sql', 'explicit-transaction', '8417beb5c009a319136e9d4f5f76d5ee3ec89d91a35c33906976e1d582110706'],
+  ['20261201019000_bounded_maintenance_convergence.sql', 'transaction-safe', '88216ec988aa2ab9802139af6438a84dbdfe244540a9a6fe9f9345527a03547a'],
+  ['20261201020000_active_project_connection_guard.sql', 'explicit-transaction', 'c72171625e983233b955fbe8320e6cbf23d0526df8ea334f2ca2d9d746f35a75'],
+  ['20261201021000_widget_notify_bounded_devices_rpc.sql', 'transaction-safe', '2f38a9a192e63c78c30ca12ccbff56dbef244ee36226ac8f8403227d24e48bf7'],
+  ['20261201022000_trigger_helper_acl_convergence.sql', 'transaction-safe', '646b08268f549a38eb7809f0aaf531c75d87b66e46dfa3cb6d1529fc22ee7392'],
+  ['20261201023000_task_active_project_guard.sql', 'transaction-safe', '6ee7d4e4350b9b1732b55779bb3d3f5c24f9581c42669698cdcfec570903764c'],
+  ['20261201024000_read_surface_acl_convergence.sql', 'transaction-safe', '10d45d38faa6e26e546b64d8afae8c8dad045c37bcf60391a4b23b542a0687cf'],
+  ['20261201025000_task_content_type_guard.sql', 'transaction-safe', '033c002e2935810e3cc9669b0d7be015f819e548f88f29cdc5dcbc678fcca718'],
+  ['20261201026000_exact_duplicate_index_retirement.sql', 'transaction-safe', 'ecfaa6d062315bb3590066fa6ada070bf0b68f0a4b6ba69e2a98a27f5222f947'],
+  ['20261201027000_vault_helper_owner_only.sql', 'transaction-safe', 'c846a3435b872ba73ed777ac3895cb59097337b132f5e72a6568792c904bf24f'],
+  ['20261201028000_blackbox_owner_lifecycle_policy.sql', 'transaction-safe', '1e41bd4e2b43ae17f764ce0e9929ba7bab1d1501726ee4c91e20c4e94252cbd1'],
+  ['20261201029000_internal_rpc_acl_retirement.sql', 'transaction-safe', '79ef4cd50df20348712370a6a380b827e7cf2128a83322af3ff07efa59785286'],
+  ['20261201030000_cleanup_dispatch_correlation.sql', 'transaction-safe', 'd9aa85c5e54b7a4a498079ac25aca96efa71a85d17c855b473f24bffcbe68a66'],
+  ['20261201031000_cas_soft_delete_convergence.sql', 'transaction-safe', '1443f868bde461b4b25ee97fa48e23533a6daf6cfc5933183adb2444760252c6'],
+] as const;
+
+// Actual official apply/readback identities, not planned source versions.
+const verifiedApplications = [
+  ['20261201010000_graph_integrity_and_delete_baseline.sql', '20261201060503', '2a79faa9b5ee8bf61cf62dddf81d139a'],
+  ['20261201011000_sync_replay_identity_convergence.sql', '20261201060519', '95613b8d000fa5add1282e27c5f29ab7'],
+  ['20261201012000_offline_command_retryable_domain_apply.sql', '20261201060534', 'b66688b4547ae92c3cfdc96e6ba26bb4'],
+  ['20261201013000_attachment_cleanup_recovery.sql', '20261201060549', '8aaea40a306a50c28b3322583b7f1568'],
+  ['20261201014000_graph_reference_lookup_indexes.sql', '20261201060603', '7e5a8bde7c8a2d1637df2b24dbe68e53'],
+  ['20261201015000_scheduled_maintenance_acl_convergence.sql', '20261201060618', 'a0407de23c49221137d3bfc58f2d1f8f'],
+  ['20261201016000_task_mutation_semantic_convergence.sql', '20261201060633', '812efb3fea833ba57ce06593eeed0c1b'],
+  ['20261201018000_connection_tombstone_insert_guard.sql', '20261201060649', 'fcaa5d54790f27ba7bcaa51803ef25ac'],
+  ['20261201019000_bounded_maintenance_convergence.sql', '20261201060706', 'd5b1c40c960e74df393681fb93ea3ad4'],
+  ['20261201020000_active_project_connection_guard.sql', '20261201060721', 'e4e362b3ebf6d5d6f9b210364f76c3e6'],
+  ['20261201021000_widget_notify_bounded_devices_rpc.sql', '20261201060736', '2d7e040749219287978db028671cd370'],
+  ['20261201022000_trigger_helper_acl_convergence.sql', '20261201060753', '08e6a3841c36e905faf9bd120c80c099'],
+  ['20261201023000_task_active_project_guard.sql', '20261201060808', '5b4fa81714f5694e8c864e2fd4a1c435'],
+  ['20261201024000_read_surface_acl_convergence.sql', '20261201060824', '83008dd865925b8669cd4efe60144165'],
+  ['20261201025000_task_content_type_guard.sql', '20261201060839', '841e4f51cc0d376aa778a2a35b488b28'],
+  ['20261201026000_exact_duplicate_index_retirement.sql', '20261201060855', '3cfb524d4d3c0480b227ffc464bd5021'],
+  ['20261201027000_vault_helper_owner_only.sql', '20261201060911', '7ee06d8521745b9846c268c084743299'],
+  ['20261201028000_blackbox_owner_lifecycle_policy.sql', '20261201060926', '789b3630eb16e654c72c06a14f0ca1d4'],
+  ['20261201029000_internal_rpc_acl_retirement.sql', '20261201060941', '225d5b9d2672e540c849fc8f60ee6a2b'],
+  ['20261201030000_cleanup_dispatch_correlation.sql', '20261201060956', '1bb27faf745150eec56ce5e74ab44c5c'],
+  ['20261201031000_cas_soft_delete_convergence.sql', '20261201061013', '490268b3a55d12427e78bf08133e1780'],
+] as const;
+
+function validate() {
+  return guard.validate({ root, manifest: path.join(root, 'scripts/migration-dry-run-manifest.json'),
+    aliasManifest: path.join(root, 'scripts/migration-version-alias-manifest.json'),
+    ledgerSnapshot: path.join(root, 'scripts/migration-ledger-snapshot.json'), currentTargetSha: target, now });
+}
+
+describe('2026-12-01 migration forward-plan provenance', () => {
+  it('preserves the immutable named pre-apply 197-row snapshot and old aliases', () => {
+    expect(createHash('sha256').update(readFileSync(path.join(root, historicalLedgerPath))).digest('hex')).toBe(historicalLedgerSha256);
+    expect(createHash('sha256').update(readFileSync(path.join(root, historicalAliasesPath))).digest('hex')).toBe(historicalAliasesSha256);
+    expect(historicalSnapshot.sourceGitSha).toBe(target);
+    expect(historicalSnapshot.expectedGitSha).toBe(target);
+    expect(historicalSnapshot.projectRef).toBe(project);
+    expect(historicalSnapshot.rows).toHaveLength(197);
+    expect(historicalSnapshot.statementDigests).toHaveLength(197);
+    expect(guard.canonicalRowsSha256(historicalSnapshot.rows)).toBe(historicalSnapshot.canonicalRowsSha256);
+    const lines = historicalSnapshot.statementDigests.map((row: { version: string; name: string; statement_md5: string | null }) =>
+      `${row.version}:${row.name}:${row.statement_md5 ?? '<null>'}`).join('\n');
+    expect(createHash('md5').update(lines).digest('hex')).toBe('8588c4935013db77e91683062b1c3228');
+    expect(historicalSnapshot.sourceEvidence.ledgerContentMd5).toBe('8588c4935013db77e91683062b1c3228');
+    expect(historicalSnapshot.sourceEvidence.captureMethod).toMatch(/checksum-attested.*direct MCP/);
+    expect(historicalSnapshot.maxAgeSeconds).toBe(86400);
+    expect(historicalAliases.aliases).toHaveLength(33);
+    expect(historicalAliases.retiredAliasDeclarations).toHaveLength(10);
+    expect(createHash('sha256').update(JSON.stringify(historicalAliases.aliases)).digest('hex'))
+      .toBe('4d77b2ae57f66b8d2704876878b6f26690b2760492d00a8dc74ee2410a8a0c99');
+  });
+
+  it('binds the post-apply 218-row snapshot to the actual MCP checksum without rewriting historical evidence', () => {
+    expect(snapshot.sourceGitSha).toBe(target);
+    expect(snapshot.expectedGitSha).toBe(target);
+    expect(aliases.expectedGitSha).toBe(target);
+    expect(snapshot.projectRef).toBe(project);
+    expect(aliases.expectedProjectRef).toBe(project);
+    expect(snapshot.rowCount).toBe(218);
+    expect(snapshot.rows).toHaveLength(218);
+    expect(snapshot.statementDigests).toHaveLength(218);
+    expect(guard.canonicalRowsSha256(snapshot.rows)).toBe(snapshot.canonicalRowsSha256);
+    expect(snapshot.canonicalRowsSha256).toBe('3A07A5C194FC6D3DF80368C8543A67ADC4AFFF6009D50BF49944FCC7ABFFCF70');
+    expect(snapshot.capturedAtUtc).toBe('2026-12-01T06:13:14.736254Z');
+    expect(snapshot.rows.map((row: { version: string }) => row.version).sort().at(-1)).toBe('20261201061013');
+    const lines = snapshot.statementDigests.map((row: { version: string; name: string; statement_md5: string | null }) =>
+      `${row.version}:${row.name}:${row.statement_md5 ?? '<null>'}`).join('\n');
+    expect(createHash('md5').update(lines).digest('hex')).toBe(currentLedgerContentMd5);
+    expect(snapshot.sourceEvidence.ledgerContentMd5).toBe(currentLedgerContentMd5);
+    expect(snapshot.sourceEvidence.tool).toBe('mcp__supabase.execute_sql');
+    expect(snapshot.sourceEvidence.queryId).toBe('direct-mcp-db-chain-forward21-20261201-readback');
+    expect(snapshot.sourceEvidence.captureMethod).toMatch(/independently checksum-attested by fresh direct MCP/);
+    expect(snapshot.sourceEvidence.resultRowCount).toBe(218);
+    expect(snapshot.maxAgeSeconds).toBe(86400);
+    for (const old of historicalSnapshot.rows) expect(snapshot.rows).toContainEqual(old);
+    for (const old of historicalSnapshot.statementDigests) expect(snapshot.statementDigests).toContainEqual(old);
+  });
+
+  it('binds the production receipt to exact official source bytes and the same attestation', () => {
+    expect(productionReceipt.projectRef).toBe(project);
+    expect(productionReceipt.sourceBaselineGitSha).toBe(target);
+    expect(productionReceipt.directMcpAttestation).toEqual({
+      capturedAtUtc: snapshot.capturedAtUtc, beforeLedgerRows: historicalSnapshot.rowCount,
+      afterLedgerRows: snapshot.rowCount, maxVersion: '20261201061013', ledgerContentMd5: currentLedgerContentMd5,
+    });
+    expect(productionReceipt.migrations).toHaveLength(migrations.length);
+    expect(productionReceipt.actualCatalogCounts).toEqual({
+      publicFunctions: 125, publicTables: 42, publicViews: 4, publicUserTriggers: 44, indexes: 142, policies: 74,
+    });
+    expect(productionReceipt.productionBusinessWritesByTask).toBe(0);
+    expect(productionReceipt.productionAuthUserMutationsByTask).toBe(0);
+    expect(productionReceipt.productionStorageObjectMutationsByTask).toBe(0);
+    expect(aliases.forwardDeployment).toMatchObject({
+      verifiedAtUtc: snapshot.capturedAtUtc, evidence: productionReceiptPath,
+      selectedSources: migrations.length, exactServerStatementByteMatches: migrations.length,
+      ledgerContentMd5: currentLedgerContentMd5, beforeRows: historicalSnapshot.rowCount,
+      afterRows: snapshot.rowCount, preForwardFixture: historicalAliasesPath,
+    });
+  });
+
+  it.each(migrations)('classifies %s without granting transaction-safe exceptions', (name, category) => {
+    const relative = `supabase/migrations/${name}`;
+    expect(guard.classifyMigration(readFileSync(path.join(root, relative), 'utf8')).category).toBe(category);
+    const entries = manifest.entries.filter((entry: { path: string }) => entry.path === relative);
+    if (category === 'transaction-safe') expect(entries).toEqual([]);
+    else expect(entries).toEqual([expect.objectContaining({ category, requiresDataSafetyExport: true })]);
+  });
+
+  it('binds every selected forward file to its exact bytes in the review plan', () => {
+    const selected = readdirSync(path.join(root, 'supabase/migrations'))
+      .filter(name => /^20261201\d{6}_.*\.sql$/.test(name)).sort();
+    expect(migrations).toHaveLength(21);
+    expect(selected).toEqual(migrations.map(([name]) => name).sort());
+    const plan = readFileSync(path.join(root, 'docs/audits/2026-12-01-migration-forward-plan.md'), 'utf8');
+    for (const [name, category] of migrations) {
+      const digest = createHash('sha256').update(readFileSync(path.join(root, 'supabase/migrations', name))).digest('hex');
+      expect(plan).toContain(`| \`${name}\` | \`${digest}\` | \`${category}\` |`);
+    }
+  });
+
+  it('preserves all 21 root-reviewed forward hashes independently of the plan text', () => {
+    for (const [name, , digest] of migrations) {
+      expect(createHash('sha256').update(readFileSync(path.join(root, 'supabase/migrations', name))).digest('hex')).toBe(digest);
+    }
+  });
+
+  it('keeps the pre-apply candidate absence scoped to its immutable historical fixture', () => {
+    expect(historicalSnapshot.rowCount).toBe(197);
+    for (const [name] of migrations) {
+      expect(historicalSnapshot.rows.some((row: { version: string }) => row.version === name.slice(0, 14))).toBe(false);
+    }
+  });
+
+  it.each(migrations)('binds applied %s through its exact source alias and one official statement', (name, _category, digest) => {
+    const relative = `supabase/migrations/${name}`;
+    const sourceVersion = name.slice(0, 14);
+    const sourceName = name.slice(15, -4);
+    const entries = aliases.aliases.filter((entry: { sourcePath: string }) => entry.sourcePath === relative);
+    expect(entries).toHaveLength(1);
+    const entry = entries[0];
+    expect(entry).toMatchObject({ sourcePath: relative, sourceVersion, sourceName, sourceApplied: false });
+    expect(entry.sourceSha256.toLowerCase()).toBe(digest);
+    expect(entry.appliedAliases).toHaveLength(1);
+    const applied = entry.appliedAliases[0];
+    const verified = verifiedApplications.find(([source]) => source === name);
+    expect(verified).toBeDefined();
+    if (!verified) throw new Error(`Missing verified application for ${name}`);
+    expect(applied).toEqual({ version: verified[1], name: sourceName });
+    expect(applied.version).not.toBe(sourceVersion);
+    const plan = readFileSync(path.join(root, 'docs/audits/2026-12-01-migration-forward-plan.md'), 'utf8');
+    expect(plan).toContain(`| \`${name}\` | \`${verified[1]}\` | \`${verified[2]}\` |`);
+    expect(snapshot.rows).toContainEqual({ version: applied.version, name: applied.name });
+    const evidence = snapshot.statementDigests.filter((row: { version: string; name: string }) =>
+      row.version === applied.version && row.name === applied.name);
+    expect(evidence).toHaveLength(1);
+    expect(evidence[0].statement_count).toBe(1);
+    expect(evidence[0].statement_md5).toBe(verified[2]);
+    expect(evidence[0].statement_sha256s).toEqual([digest]);
+    expect(evidence[0].joined_lf_sha256).toBe(digest);
+    const verifiedReceipt = productionReceipt.migrations.filter((row: { path: string }) => row.path === relative);
+    expect(verifiedReceipt).toEqual([expect.objectContaining({
+      path: relative, sourceSha256: digest, ledgerName: sourceName, remoteVersion: verified[1],
+      statementsMd5: verified[2], ledgerSourceSha256: digest, state: 'verified',
+    })]);
+  });
+
+  it('preserves only reviewed aliases and keeps real pending sources red after exact history restoration', () => {
+    expect(aliases.aliases).toHaveLength(historicalAliases.aliases.length + migrations.length);
+    for (const old of historicalAliases.aliases) expect(aliases.aliases).toContainEqual(old);
+    expect(aliases.retiredAliasDeclarations).toEqual(historicalAliases.retiredAliasDeclarations);
+    expect(aliases.productionOnly ?? []).toEqual([]);
+    expect(aliases.pendingLocalMigrations ?? []).toEqual([]);
+    const result = validate();
+    expect(result.errors.filter((error: string) => error.startsWith('migration-ledger-unexplained-production-row:'))).toEqual([]);
+    const pending = result.errors.filter((error: string) => error.startsWith('migration-ledger-unapplied-local-version:'));
+    expect(pending).toHaveLength(102);
+    for (const [name] of migrations) {
+      expect(pending.some((error: string) => error.includes(`${name.slice(0, 14)}:${name.slice(15, -4)}`))).toBe(false);
+    }
+    expect(result.errors).toHaveLength(pending.length);
+    expect(result.errors.filter((error: string) => !error.startsWith('migration-ledger-'))).toEqual([]);
+    const activeSqlFileCount = readdirSync(path.join(root, 'supabase/migrations'))
+      .filter(name => name.endsWith('.sql')).length;
+    expect(result.report.summary.total).toBe(activeSqlFileCount);
+    expect(result.report.ledgerSnapshot.rowCount).toBe(snapshot.rowCount);
+  });
+
+  it.each([false, true])('keeps the real current guard ahead of CLI process startup (dryRun=%s)', dryRun => {
+    const invoke = vi.fn(() => { throw new Error('remote CLI must not start'); });
+    const args = ['db', 'push', '--linked', ...(dryRun ? ['--dry-run'] : [])];
+    const result = cli.executeCli(args, { root,
+      env: { SUPABASE_PROJECT_REF: project, NANOFLOW_PUSH_TARGET_SHA: target,
+        NANOFLOW_CURRENT_TARGET_SHA: target, NANOFLOW_PREFLIGHT_NOW_UTC: now },
+      readLinkedProjectRef: () => project, logError: vi.fn(), invokeCliCommand: invoke });
+    expect(result.spawned).toBe(false);
+    expect(result.exitCode).not.toBe(0);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it('still rejects stale/future evidence and a different project before execution', () => {
+    const source = path.join(root, 'scripts/migration-ledger-snapshot.json');
+    const expired = new Date(Date.parse(snapshot.capturedAtUtc) + snapshot.maxAgeSeconds * 1000 + 1).toISOString();
+    expect(() => guard.loadLedgerSnapshot(source, root, project, target, expired)).toThrow('migration-ledger-snapshot-stale');
+    expect(() => guard.loadLedgerSnapshot(source, root, project, target, new Date(Date.parse(snapshot.capturedAtUtc) - 1).toISOString()))
+      .toThrow('migration-ledger-snapshot-captured-in-future');
+    expect(() => guard.loadLedgerSnapshot(source, root, 'aaaaaaaaaaaaaaaaaaaa', target, now))
+      .toThrow('migration-ledger-snapshot-project-mismatch');
+  });
+});

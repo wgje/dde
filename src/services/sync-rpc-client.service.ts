@@ -29,6 +29,7 @@ import { environment } from '../environments/environment';
 import type { Task, Connection, BlackBoxEntry, Project, UserPreferences } from '../models';
 import type { FocusSessionRecord, RoutineCompletionMutation, RoutineTask } from '../models/parking-dock';
 import { assertSyncOperationId } from '../utils/sync-operation-id';
+import { createSyncReplayReconciliationError } from '../utils/sync-replay-reconciliation-error';
 
 export type SyncRpcStatus =
   | 'applied'
@@ -291,13 +292,25 @@ export class SyncRpcClientService {
     abortSignal?: AbortSignal;
     isCurrent?: () => boolean;
   }): Promise<SyncRpcResult> {
-    return this.invokeRpc('sync_upsert_task', {
+    assertSyncOperationId(params.operationId);
+    if (params.task.content !== undefined && typeof params.task.content !== 'string') {
+      const error = createSyncReplayReconciliationError(params.operationId, { reason: 'task_content_type_invalid' });
+      error.message = 'Task content must be a string; original local operation retained for reconciliation';
+      throw error;
+    }
+    const result = await this.invokeRpc('sync_upsert_task', {
       operation_id: params.operationId,
       protocol_version: this.clientProtocolVersion(),
       base_updated_at: params.baseUpdatedAt,
       task: this.serializeTask(params.task, params.projectId, params.writeIntent),
       ...this.buildAuditFields(),
     }, params.abortSignal, params.isCurrent);
+    if (result.status === 'reconciliation-pending' && result.reason === 'task_content_type_invalid') {
+      const error = createSyncReplayReconciliationError(params.operationId, result);
+      error.message = 'Server refused malformed task content; original local operation retained for reconciliation';
+      throw error;
+    }
+    return result;
   }
 
   /** 客户端 connection upsert RPC 包装。 */
@@ -686,7 +699,7 @@ export class SyncRpcClientService {
       id: task.id,
       project_id: projectId ?? taskWithProject.projectId,
       title: task.title,
-      content: task.content ?? '',
+      ...(task.content === undefined ? {} : { content: task.content }),
     };
   }
 

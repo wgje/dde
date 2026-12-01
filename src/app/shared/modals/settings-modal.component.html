@@ -159,6 +159,13 @@
                 (change)="handleDataSafetyRestoreFileSelected($event)" />
             </div>
 
+            @if (localBackupUI.queueEscapeEvidence()) {
+              <button type="button" data-testid="settings-queue-last-evidence"
+                (click)="localBackupUI.downloadQueueEscapeEvidence()" class="text-xs underline">
+                下载原始队列恢复包
+              </button>
+            }
+
             @if (localBackupUI.restoreStep() !== 'idle' && (!localBackupService.isAvailable() || !localBackupService.hasSavedHandle())) {
               <div class="w-full border-t border-emerald-100 dark:border-emerald-900 pt-2 space-y-2">
                 @if (localBackupUI.restoreStep() === 'loading' || localBackupUI.restoreStep() === 'restoring') {
@@ -167,7 +174,14 @@
                     <span>{{ localBackupUI.restoreStep() === 'loading' ? '读取安全包...' : '恢复中，请勿关闭...' }}</span>
                   </div>
                 }
-                @if (localBackupUI.restoreStep() === 'preview' && localBackupUI.restorePreview(); as preview) {
+                @if (localBackupUI.queueEscapePreview(); as queuePreview) {
+                  <app-settings-modal-queue-restore [preview]="queuePreview" [step]="localBackupUI.restoreStep()"
+                    [resultText]="localBackupUI.restoreResultMsg()" [errorText]="localBackupUI.restoreError()"
+                    [evidenceAvailable]="localBackupUI.queueEscapeEvidence() !== null"
+                    (confirmed)="confirmRestore()" (cancelled)="cancelRestore()"
+                    (evidenceRequested)="localBackupUI.downloadQueueEscapeEvidence()" />
+                }
+                @if (!localBackupUI.queueEscapePreview() && localBackupUI.restoreStep() === 'preview' && localBackupUI.restorePreview(); as preview) {
                   <div class="text-[9px] text-emerald-800 dark:text-emerald-300">
                     项目 {{ preview.projects }} · 任务 {{ preview.tasks }} · 连接 {{ preview.connections }} · 项目游标 {{ preview.projectCursors }} · 写入审计 {{ preview.replayLog }}
                   </div>
@@ -176,11 +190,11 @@
                     <button type="button" (click)="confirmRestore()" class="flex-1 py-1 bg-emerald-600 text-white rounded text-[10px] font-bold hover:bg-emerald-700">确认恢复</button>
                   </div>
                 }
-                @if (localBackupUI.restoreStep() === 'done') {
+                @if (!localBackupUI.queueEscapePreview() && localBackupUI.restoreStep() === 'done') {
                   <div class="text-[10px] text-green-600 dark:text-green-400">{{ localBackupUI.restoreResultMsg() }}</div>
                   <button type="button" (click)="cancelRestore()" class="text-[10px] font-bold text-emerald-700 dark:text-emerald-300">关闭</button>
                 }
-                @if (localBackupUI.restoreStep() === 'error') {
+                @if (!localBackupUI.queueEscapePreview() && localBackupUI.restoreStep() === 'error') {
                   <div class="text-[10px] text-red-600 dark:text-red-400">{{ localBackupUI.restoreError() }}</div>
                   <button type="button" (click)="cancelRestore()" class="text-[10px] font-bold text-emerald-700 dark:text-emerald-300">关闭</button>
                 }
@@ -673,7 +687,14 @@
                     }
 
                     <!-- 预览确认 -->
-                    @if (localBackupUI.restoreStep() === 'preview') {
+                    @if (localBackupUI.queueEscapePreview(); as queuePreview) {
+                  <app-settings-modal-queue-restore [preview]="queuePreview" [step]="localBackupUI.restoreStep()"
+                    [resultText]="localBackupUI.restoreResultMsg()" [errorText]="localBackupUI.restoreError()"
+                    [evidenceAvailable]="localBackupUI.queueEscapeEvidence() !== null"
+                    (confirmed)="confirmRestore()" (cancelled)="cancelRestore()"
+                    (evidenceRequested)="localBackupUI.downloadQueueEscapeEvidence()" />
+                }
+                @if (!localBackupUI.queueEscapePreview() && localBackupUI.restoreStep() === 'preview') {
                       @if (localBackupUI.restorePreview(); as preview) {
                         <div class="space-y-1.5">
                           <div class="text-[10px] text-amber-800 dark:text-amber-300">即将恢复：</div>
@@ -741,7 +762,7 @@
                     }
 
                     <!-- 完成 -->
-                    @if (localBackupUI.restoreStep() === 'done') {
+                    @if (!localBackupUI.queueEscapePreview() && localBackupUI.restoreStep() === 'done') {
                       <div class="text-center py-2 space-y-1.5">
                         <div class="text-green-600 dark:text-green-400 text-[10px] font-bold">✓ {{ localBackupUI.restoreResultMsg() }}</div>
                         <button (click)="cancelRestore()" class="text-[10px] text-amber-600 hover:text-amber-800 dark:text-amber-400 font-medium">关闭</button>
@@ -749,7 +770,7 @@
                     }
 
                     <!-- 错误 -->
-                    @if (localBackupUI.restoreStep() === 'error') {
+                    @if (!localBackupUI.queueEscapePreview() && localBackupUI.restoreStep() === 'error') {
                       <div class="text-center py-2 space-y-1.5">
                         <div class="text-red-600 dark:text-red-400 text-[10px]">{{ localBackupUI.restoreError() }}</div>
                         <button (click)="cancelRestore()" class="text-[10px] text-amber-600 hover:text-amber-800 dark:text-amber-400 font-medium">关闭</button>

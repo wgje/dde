@@ -231,12 +231,25 @@ export class ActionQueueStorageService {
     };
   }
 
+  private automaticRetryProcessing = false;
+  get isAutomaticRetryProcessing(): boolean { return this.automaticRetryProcessing; }
+
+  private async processQueueFromScheduler(reason?: string): Promise<unknown> {
+    const previous = this.automaticRetryProcessing;
+    this.automaticRetryProcessing = reason === 'retry-timer';
+    try {
+      return await this.ctx.processQueue();
+    } finally {
+      this.automaticRetryProcessing = previous;
+    }
+  }
+
   private schedulerRuntime(): ActionQueueSchedulerRuntime {
     return {
       isOnline: () => this._isOnline,
       setOnline: (online) => { this._isOnline = online; },
-      processQueue: () => this.ctx.processQueue(),
-      scheduleRetry: (delay) => this.scheduleRetry(delay),
+      processQueue: reason => this.processQueueFromScheduler(reason),
+      scheduleRetry: (delay, reason) => this.scheduleRetry(delay, reason),
       clearRetryTimer: () => this.clearRetryTimer(),
     };
   }
@@ -724,8 +737,8 @@ export class ActionQueueStorageService {
     this.scheduler.scheduleDeferredQueueProcessing(reason, this.schedulerRuntime(), delay);
   }
 
-  scheduleRetry(delay: number): void {
-    this.scheduler.scheduleRetry(delay, () => this.requestQueueProcessing('retry-timer'));
+  scheduleRetry(delay: number, reason = 'retry-timer'): void {
+    this.scheduler.scheduleRetry(delay, () => this.requestQueueProcessing(reason));
   }
 
   clearRetryTimer(): void {

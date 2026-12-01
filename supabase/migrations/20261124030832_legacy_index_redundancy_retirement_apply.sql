@@ -1,0 +1,9 @@
+DROP INDEX IF EXISTS public.idx_tasks_completed_at;
+DROP INDEX IF EXISTS public.sync_write_quarantine_user_reason_idx;
+DROP INDEX IF EXISTS public.idx_widget_request_rate_limits_blocked_until;
+DROP INDEX IF EXISTS public.idx_widget_devices_expires_at;
+DROP INDEX IF EXISTS public.idx_sync_operation_log_payload_digest;
+DROP INDEX IF EXISTS public.idx_sync_operation_log_entity_created;
+DROP INDEX IF EXISTS public.task_change_audit_archive_project_id_changed_at_idx;
+DROP INDEX IF EXISTS public.task_change_audit_archive_task_id_changed_at_idx;
+DROP INDEX IF EXISTS public.task_change_audit_archive_owner_id_changed_at_idx;

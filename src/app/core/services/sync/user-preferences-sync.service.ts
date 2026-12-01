@@ -15,6 +15,7 @@ import { SyncRpcClientService, type SyncRpcResult } from '../../../../services/s
 import { DataSafetyWriteAuditService } from '../../../../services/data-safety-write-audit.service';
 import { UserPreferences, ThemeType, ColorMode } from '../../../../models';
 import { FocusPreferences, DEFAULT_FOCUS_PREFERENCES } from '../../../../models/focus';
+import { createSyncReplayReconciliationError, isSyncReplayReconciliationError } from '../../../../utils/sync-replay-reconciliation-error';
 import { supabaseErrorToError } from '../../../../utils/supabase-error';
 import {
   isBrowserNetworkSuspendedError,
@@ -231,6 +232,7 @@ export class UserPreferencesSyncService {
       return false;
     } catch (e) {
       if (!this.isReplayCurrent(replayContext)) return false;
+      if (isSyncReplayReconciliationError(e)) throw e;
       if (this.shouldDeferForBrowserSuspension('保存', userId, e)) {
         return false;
       }
@@ -280,6 +282,9 @@ export class UserPreferencesSyncService {
       operationId, userId, preferences, result, localTimestamp, updatedAtBaseline,
     );
     if (!this.isReplayCurrent(replayContext)) return false;
+    if (result.status === 'reconciliation-pending') {
+      throw createSyncReplayReconciliationError(operationId, result);
+    }
     this.logger.warn(`保存用户偏好 RPC 未应用：${result.status}`, {
       userId,
       operationId,

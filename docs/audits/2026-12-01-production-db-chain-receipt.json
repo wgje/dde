@@ -1,0 +1,449 @@
+{
+  "projectRef": "fkhihclpghmmtbbywvoj",
+  "sourceBaselineGitSha": "a5cd1519280e9d1b5a6ce29578f7ff2c95029a34",
+  "frozenPlanSha256": "5cf9bdc16efa6abbee86c611541c849d66bcf65778c1a9bc1471cfc2f2466c2d",
+  "actualDeploymentMethod": "Official project migration endpoint, frozen file bytes, idempotency keys, exact ledger source and catalog readback after each operation",
+  "directMcpAttestation": {
+    "capturedAtUtc": "2026-12-01T06:13:14.736254Z",
+    "beforeLedgerRows": 197,
+    "afterLedgerRows": 218,
+    "maxVersion": "20261201061013",
+    "ledgerContentMd5": "3e0515943142744d1ae3b1a0b091299e"
+  },
+  "actualCatalogCounts": {
+    "publicFunctions": 125,
+    "publicTables": 42,
+    "publicViews": 4,
+    "publicUserTriggers": 44,
+    "indexes": 142,
+    "policies": 74
+  },
+  "productionBusinessWritesByTask": 0,
+  "productionAuthUserMutationsByTask": 0,
+  "productionStorageObjectMutationsByTask": 0,
+  "migrations": [
+    {
+      "path": "supabase/migrations/20261201010000_graph_integrity_and_delete_baseline.sql",
+      "sourceSha256": "44299f01b89352f262f77f1df9469e2ea6c831583184247117c7197e7f99d6d7",
+      "ledgerName": "graph_integrity_and_delete_baseline",
+      "remoteVersion": "20261201060503",
+      "statementsMd5": "2a79faa9b5ee8bf61cf62dddf81d139a",
+      "ledgerSourceSha256": "44299f01b89352f262f77f1df9469e2ea6c831583184247117c7197e7f99d6d7",
+      "state": "verified",
+      "completedAt": "2026-12-01T06:05:06.665468+00:00"
+    },
+    {
+      "path": "supabase/migrations/20261201011000_sync_replay_identity_convergence.sql",
+      "sourceSha256": "3c4f2d4ff85d20ce1d5f9f88ef7a4d1890e971b8f5d157956a71003d5f80c40a",
+      "ledgerName": "sync_replay_identity_convergence",
+      "remoteVersion": "20261201060519",
+      "statementsMd5": "95613b8d000fa5add1282e27c5f29ab7",
+      "ledgerSourceSha256": "3c4f2d4ff85d20ce1d5f9f88ef7a4d1890e971b8f5d157956a71003d5f80c40a",
+      "state": "verified",
+      "completedAt": "2026-12-01T06:05:22.178071+00:00"
+    },
+    {
+      "path": "supabase/migrations/20261201012000_offline_command_retryable_domain_apply.sql",
+      "sourceSha256": "fce533cc880dc71296526a9d5ab432af0c0d1c5b14f2aa1496109410266ebd21",
+      "ledgerName": "offline_command_retryable_domain_apply",
+      "remoteVersion": "20261201060534",
+      "statementsMd5": "b66688b4547ae92c3cfdc96e6ba26bb4",
+      "ledgerSourceSha256": "fce533cc880dc71296526a9d5ab432af0c0d1c5b14f2aa1496109410266ebd21",
+      "state": "verified",
+      "completedAt": "2026-12-01T06:05:37.467875+00:00"
+    },
+    {
+      "path": "supabase/migrations/20261201013000_attachment_cleanup_recovery.sql",
+      "sourceSha256": "eb0c9d0dad43cd01b42b8e0ad6d59168737292251cc6759e52b4c398bee4d30c",
+      "ledgerName": "attachment_cleanup_recovery",
+      "remoteVersion": "20261201060549",
+      "statementsMd5": "8aaea40a306a50c28b3322583b7f1568",
+      "ledgerSourceSha256": "eb0c9d0dad43cd01b42b8e0ad6d59168737292251cc6759e52b4c398bee4d30c",
+      "state": "verified",
+      "completedAt": "2026-12-01T06:05:51.910914+00:00"
+    },
+    {
+      "path": "supabase/migrations/20261201014000_graph_reference_lookup_indexes.sql",
+      "sourceSha256": "c8f007eb9422aa780c7e2cf23d335018bf46febc55c2ddd4040478dc3b4fe119",
+      "ledgerName": "graph_reference_lookup_indexes",
+      "remoteVersion": "20261201060603",
+      "statementsMd5": "7e5a8bde7c8a2d1637df2b24dbe68e53",
+      "ledgerSourceSha256": "c8f007eb9422aa780c7e2cf23d335018bf46febc55c2ddd4040478dc3b4fe119",
+      "state": "verified",
+      "completedAt": "2026-12-01T06:06:06.774029+00:00"
+    },
+    {
+      "path": "supabase/migrations/20261201015000_scheduled_maintenance_acl_convergence.sql",
+      "sourceSha256": "b7b6fdf5af16abe26a0a05df906ac9dca201af81427d565426dfb2752b04a020",
+      "ledgerName": "scheduled_maintenance_acl_convergence",
+      "remoteVersion": "20261201060618",
+      "statementsMd5": "a0407de23c49221137d3bfc58f2d1f8f",
+      "ledgerSourceSha256": "b7b6fdf5af16abe26a0a05df906ac9dca201af81427d565426dfb2752b04a020",
+      "state": "verified",
+      "completedAt": "2026-12-01T06:06:21.479625+00:00"
+    },
+    {
+      "path": "supabase/migrations/20261201016000_task_mutation_semantic_convergence.sql",
+      "sourceSha256": "6fef11701a180c03c35e8030f565e8b8126e018964777fd4a99e67742d379746",
+      "ledgerName": "task_mutation_semantic_convergence",
+      "remoteVersion": "20261201060633",
+      "statementsMd5": "812efb3fea833ba57ce06593eeed0c1b",
+      "ledgerSourceSha256": "6fef11701a180c03c35e8030f565e8b8126e018964777fd4a99e67742d379746",
+      "state": "verified",
+      "completedAt": "2026-12-01T06:06:37.214588+00:00"
+    },
+    {
+      "path": "supabase/migrations/20261201018000_connection_tombstone_insert_guard.sql",
+      "sourceSha256": "8417beb5c009a319136e9d4f5f76d5ee3ec89d91a35c33906976e1d582110706",
+      "ledgerName": "connection_tombstone_insert_guard",
+      "remoteVersion": "20261201060649",
+      "statementsMd5": "fcaa5d54790f27ba7bcaa51803ef25ac",
+      "ledgerSourceSha256": "8417beb5c009a319136e9d4f5f76d5ee3ec89d91a35c33906976e1d582110706",
+      "state": "verified",
+      "completedAt": "2026-12-01T06:06:52.537339+00:00"
+    },
+    {
+      "path": "supabase/migrations/20261201019000_bounded_maintenance_convergence.sql",
+      "sourceSha256": "88216ec988aa2ab9802139af6438a84dbdfe244540a9a6fe9f9345527a03547a",
+      "ledgerName": "bounded_maintenance_convergence",
+      "remoteVersion": "20261201060706",
+      "statementsMd5": "d5b1c40c960e74df393681fb93ea3ad4",
+      "ledgerSourceSha256": "88216ec988aa2ab9802139af6438a84dbdfe244540a9a6fe9f9345527a03547a",
+      "state": "verified",
+      "completedAt": "2026-12-01T06:07:09.341721+00:00"
+    },
+    {
+      "path": "supabase/migrations/20261201020000_active_project_connection_guard.sql",
+      "sourceSha256": "c72171625e983233b955fbe8320e6cbf23d0526df8ea334f2ca2d9d746f35a75",
+      "ledgerName": "active_project_connection_guard",
+      "remoteVersion": "20261201060721",
+      "statementsMd5": "e4e362b3ebf6d5d6f9b210364f76c3e6",
+      "ledgerSourceSha256": "c72171625e983233b955fbe8320e6cbf23d0526df8ea334f2ca2d9d746f35a75",
+      "state": "verified",
+      "completedAt": "2026-12-01T06:07:24.171900+00:00"
+    },
+    {
+      "path": "supabase/migrations/20261201021000_widget_notify_bounded_devices_rpc.sql",
+      "sourceSha256": "2f38a9a192e63c78c30ca12ccbff56dbef244ee36226ac8f8403227d24e48bf7",
+      "ledgerName": "widget_notify_bounded_devices_rpc",
+      "remoteVersion": "20261201060736",
+      "statementsMd5": "2d7e040749219287978db028671cd370",
+      "ledgerSourceSha256": "2f38a9a192e63c78c30ca12ccbff56dbef244ee36226ac8f8403227d24e48bf7",
+      "state": "verified",
+      "completedAt": "2026-12-01T06:07:40.691146+00:00"
+    },
+    {
+      "path": "supabase/migrations/20261201022000_trigger_helper_acl_convergence.sql",
+      "sourceSha256": "646b08268f549a38eb7809f0aaf531c75d87b66e46dfa3cb6d1529fc22ee7392",
+      "ledgerName": "trigger_helper_acl_convergence",
+      "remoteVersion": "20261201060753",
+      "statementsMd5": "08e6a3841c36e905faf9bd120c80c099",
+      "ledgerSourceSha256": "646b08268f549a38eb7809f0aaf531c75d87b66e46dfa3cb6d1529fc22ee7392",
+      "state": "verified",
+      "completedAt": "2026-12-01T06:07:56.024416+00:00"
+    },
+    {
+      "path": "supabase/migrations/20261201023000_task_active_project_guard.sql",
+      "sourceSha256": "6ee7d4e4350b9b1732b55779bb3d3f5c24f9581c42669698cdcfec570903764c",
+      "ledgerName": "task_active_project_guard",
+      "remoteVersion": "20261201060808",
+      "statementsMd5": "5b4fa81714f5694e8c864e2fd4a1c435",
+      "ledgerSourceSha256": "6ee7d4e4350b9b1732b55779bb3d3f5c24f9581c42669698cdcfec570903764c",
+      "state": "verified",
+      "completedAt": "2026-12-01T06:08:10.882947+00:00"
+    },
+    {
+      "path": "supabase/migrations/20261201024000_read_surface_acl_convergence.sql",
+      "sourceSha256": "10d45d38faa6e26e546b64d8afae8c8dad045c37bcf60391a4b23b542a0687cf",
+      "ledgerName": "read_surface_acl_convergence",
+      "remoteVersion": "20261201060824",
+      "statementsMd5": "83008dd865925b8669cd4efe60144165",
+      "ledgerSourceSha256": "10d45d38faa6e26e546b64d8afae8c8dad045c37bcf60391a4b23b542a0687cf",
+      "state": "verified",
+      "completedAt": "2026-12-01T06:08:26.955239+00:00"
+    },
+    {
+      "path": "supabase/migrations/20261201025000_task_content_type_guard.sql",
+      "sourceSha256": "033c002e2935810e3cc9669b0d7be015f819e548f88f29cdc5dcbc678fcca718",
+      "ledgerName": "task_content_type_guard",
+      "remoteVersion": "20261201060839",
+      "statementsMd5": "841e4f51cc0d376aa778a2a35b488b28",
+      "ledgerSourceSha256": "033c002e2935810e3cc9669b0d7be015f819e548f88f29cdc5dcbc678fcca718",
+      "state": "verified",
+      "completedAt": "2026-12-01T06:08:42.652617+00:00"
+    },
+    {
+      "path": "supabase/migrations/20261201026000_exact_duplicate_index_retirement.sql",
+      "sourceSha256": "ecfaa6d062315bb3590066fa6ada070bf0b68f0a4b6ba69e2a98a27f5222f947",
+      "ledgerName": "exact_duplicate_index_retirement",
+      "remoteVersion": "20261201060855",
+      "statementsMd5": "3cfb524d4d3c0480b227ffc464bd5021",
+      "ledgerSourceSha256": "ecfaa6d062315bb3590066fa6ada070bf0b68f0a4b6ba69e2a98a27f5222f947",
+      "state": "verified",
+      "completedAt": "2026-12-01T06:08:58.800165+00:00"
+    },
+    {
+      "path": "supabase/migrations/20261201027000_vault_helper_owner_only.sql",
+      "sourceSha256": "c846a3435b872ba73ed777ac3895cb59097337b132f5e72a6568792c904bf24f",
+      "ledgerName": "vault_helper_owner_only",
+      "remoteVersion": "20261201060911",
+      "statementsMd5": "7ee06d8521745b9846c268c084743299",
+      "ledgerSourceSha256": "c846a3435b872ba73ed777ac3895cb59097337b132f5e72a6568792c904bf24f",
+      "state": "verified",
+      "completedAt": "2026-12-01T06:09:13.778615+00:00"
+    },
+    {
+      "path": "supabase/migrations/20261201028000_blackbox_owner_lifecycle_policy.sql",
+      "sourceSha256": "1e41bd4e2b43ae17f764ce0e9929ba7bab1d1501726ee4c91e20c4e94252cbd1",
+      "ledgerName": "blackbox_owner_lifecycle_policy",
+      "remoteVersion": "20261201060926",
+      "statementsMd5": "789b3630eb16e654c72c06a14f0ca1d4",
+      "ledgerSourceSha256": "1e41bd4e2b43ae17f764ce0e9929ba7bab1d1501726ee4c91e20c4e94252cbd1",
+      "state": "verified",
+      "completedAt": "2026-12-01T06:09:29.305412+00:00"
+    },
+    {
+      "path": "supabase/migrations/20261201029000_internal_rpc_acl_retirement.sql",
+      "sourceSha256": "79ef4cd50df20348712370a6a380b827e7cf2128a83322af3ff07efa59785286",
+      "ledgerName": "internal_rpc_acl_retirement",
+      "remoteVersion": "20261201060941",
+      "statementsMd5": "225d5b9d2672e540c849fc8f60ee6a2b",
+      "ledgerSourceSha256": "79ef4cd50df20348712370a6a380b827e7cf2128a83322af3ff07efa59785286",
+      "state": "verified",
+      "completedAt": "2026-12-01T06:09:44.673958+00:00"
+    },
+    {
+      "path": "supabase/migrations/20261201030000_cleanup_dispatch_correlation.sql",
+      "sourceSha256": "d9aa85c5e54b7a4a498079ac25aca96efa71a85d17c855b473f24bffcbe68a66",
+      "ledgerName": "cleanup_dispatch_correlation",
+      "remoteVersion": "20261201060956",
+      "statementsMd5": "1bb27faf745150eec56ce5e74ab44c5c",
+      "ledgerSourceSha256": "d9aa85c5e54b7a4a498079ac25aca96efa71a85d17c855b473f24bffcbe68a66",
+      "state": "verified",
+      "completedAt": "2026-12-01T06:09:59.529941+00:00"
+    },
+    {
+      "path": "supabase/migrations/20261201031000_cas_soft_delete_convergence.sql",
+      "sourceSha256": "1443f868bde461b4b25ee97fa48e23533a6daf6cfc5933183adb2444760252c6",
+      "ledgerName": "cas_soft_delete_convergence",
+      "remoteVersion": "20261201061013",
+      "statementsMd5": "490268b3a55d12427e78bf08133e1780",
+      "ledgerSourceSha256": "1443f868bde461b4b25ee97fa48e23533a6daf6cfc5933183adb2444760252c6",
+      "state": "verified",
+      "completedAt": "2026-12-01T06:10:16.219116+00:00"
+    }
+  ],
+  "syntheticProof": {
+    "supportedUpgrade": "exact-production-all21-upgrade-results.json",
+    "standaloneFresh": "standalone-fresh-final21-results.json",
+    "runtimeClaims": "Behavior evidence is synthetic; deployment/readback evidence is production metadata. No authenticated production business mutation smoke is asserted.",
+    "finalStandaloneFresh": {
+      "initSha256": "7a0b1c0b4cc71fdde211470648135c2413f2d39fea6527cd12b1202ae476662e",
+      "initBytes": 903573,
+      "installAndSuiteResults": 26,
+      "allExitCodes": 0,
+      "optionalNonSuperuserEventHookTestPassed": true,
+      "resultsReceipt": "final-initplan-fresh-r8-results.json",
+      "catalogReceipt": "final-initplan-fresh-r8-catalog.json",
+      "tombstoneSelectSemantics": "Precomputed owner-set IN membership using (SELECT auth.uid()), including owned deleted projects; tasks/connections and INSERT active-project policies unchanged.",
+      "fullContractsR8": "Completed independently: final-contracts-r8.log records 140 files / 1369 passed and all prerequisite guards green; final typecheck and scoped lint exit 0."
+    }
+  },
+  "remainingObservationBoundaries": [
+    "New correlated cleanup cron next natural schedule: 2026-12-02T03:50:00Z; no manual production invocation.",
+    "SQL Storage/RLS checks do not replace physical blob/Storage HTTP platform proof.",
+    "Global chronological replay of all historical migrations is separate and remains blocked; only selected exact sources were applied.",
+    "Production authenticated direct SELECT and SECURITY INVOKER batch_get_tombstones cannot read owned deleted-project task tombstones; fresh policies can. Normal loaders reject deleted projects before merge and task-write RPCs reject inactive projects. No resulting client data-loss/resurrection path was established; fresh 14-case results are not production parity."
+  ],
+  "edgeDeployments": {
+    "updated": [
+      {
+        "name": "cleanup-attachments",
+        "files": [
+          {
+            "path": "supabase/functions/_shared/attachment-object-retirement.ts",
+            "sha256": "68987dc12d9d05a90c3942afaad77d955e39c3c16ae2f01aec0687793dc6e091",
+            "deployedByteEqual": true
+          },
+          {
+            "path": "supabase/functions/cleanup-attachments/cleanup-outbox.ts",
+            "sha256": "dbfcc6a6ec1069c881335c747d3b2468058a24d3885420b9b9591480002f86fa",
+            "deployedByteEqual": true
+          },
+          {
+            "path": "supabase/functions/cleanup-attachments/index.ts",
+            "sha256": "f7b6e821543af40a40092bd122f09e1d1a256c243c7517e84f0aaf1cca2d74aa",
+            "deployedByteEqual": true
+          }
+        ],
+        "negativeAuthSmoke": {
+          "status": 401,
+          "body": "{\"error\":\"Unauthorized\"}"
+        },
+        "directMcpVersion": 8,
+        "verifyJwt": false
+      },
+      {
+        "name": "widget-summary",
+        "files": [
+          {
+            "path": "supabase/functions/_shared/widget-common.ts",
+            "sha256": "a8e356be7f32531b77146532535a41593b7858d7a4a8f7c50bec95e7396d300d",
+            "deployedByteEqual": true
+          },
+          {
+            "path": "supabase/functions/_shared/widget-normalization.ts",
+            "sha256": "86db9729b95c06ddbb22ca838e169b0a0603fd1c88c71bf91ebacb7536db917d",
+            "deployedByteEqual": true
+          },
+          {
+            "path": "supabase/functions/widget-summary/index.ts",
+            "sha256": "ee9e1ad9d2efab3b01f6c94ef696801821319bc61ad69152936bcf843b9dc34c",
+            "deployedByteEqual": true
+          },
+          {
+            "path": "supabase/functions/widget-summary/summary-version.ts",
+            "sha256": "554937571a2504735bc87ad67ec42be59194858db3bf53a8d157e87b6d81a9c4",
+            "deployedByteEqual": true
+          }
+        ],
+        "negativeAuthSmoke": {
+          "status": 400,
+          "body": "{\"schemaVersion\":1,\"summaryVersion\":\"none|empty\",\"cloudUpdatedAt\":null,\"freshnessState\":\"stale\",\"trustState\":\"untrusted\",\"sourceState\":\"cache-only\",\"consistencyState\":\"unavailable\",\"degradedReasons\":[\"instance-context-required\"],\"schemaMinClient\":1,\"schemaMaxClient\":1,\"entryUrl\":\"./#/projects?entry=widget&intent=open-workspace\",\"focus\":{\"active\":false,\"taskId\":null,\"projectId\":null,\"projectTitle\":null,\"title\":null,\"remainingMinutes\":null,\"isMaster\":false,\"valid\":false},\"dock\":{\"count\":0,\"countFromTasks\":0,\"items\":[]},\"commandCenter\":{\"slots\":[],\"mainTaskId\":null,\"focusedTaskId\":null,\"backupCount\":0},\"blackBox\":{\"pendingCount\":0,\"unreadCount\":0,\"nextReviewAt\":null,\"previews\":[],\"gatePreview\":{\"entryId\":null,\"projectId\":null,\"projectTitle\":null,\"content\":null,\"createdAt\":null,\"valid\":false}},\"warnings\":[\"open-app-to-finish-setup\"],\"error\":\"instanceId, hostInstanceId, and platform are required\",\"code\":\"INSTANCE_CONTEXT_REQUIRED\"}"
+        },
+        "directMcpVersion": 18,
+        "verifyJwt": false
+      },
+      {
+        "name": "widget-notify",
+        "files": [
+          {
+            "path": "supabase/functions/_shared/widget-common.ts",
+            "sha256": "a8e356be7f32531b77146532535a41593b7858d7a4a8f7c50bec95e7396d300d",
+            "deployedByteEqual": true
+          },
+          {
+            "path": "supabase/functions/_shared/widget-fcm.ts",
+            "sha256": "a4580a83d749aaffcf4c554ae1eb9da355829b147230a1f715ef8f02452bb86d",
+            "deployedByteEqual": true
+          },
+          {
+            "path": "supabase/functions/_shared/widget-normalization.ts",
+            "sha256": "86db9729b95c06ddbb22ca838e169b0a0603fd1c88c71bf91ebacb7536db917d",
+            "deployedByteEqual": true
+          },
+          {
+            "path": "supabase/functions/widget-notify/fanout.ts",
+            "sha256": "6c8e3cb0590dedc3915b68aa91ba16a0c86f84a4994bb3957a01c0b36b26a23a",
+            "deployedByteEqual": true
+          },
+          {
+            "path": "supabase/functions/widget-notify/focus-hint-payload.ts",
+            "sha256": "a52039b3ae6dc64e83f6fb102abccefaa1860a03ce0763484d083a8c96128cd2",
+            "deployedByteEqual": true
+          },
+          {
+            "path": "supabase/functions/widget-notify/index.ts",
+            "sha256": "00b4aa42f9e7264382b57fe99c99309c8e34c3f0aea66521ad203f33748e1aed",
+            "deployedByteEqual": true
+          },
+          {
+            "path": "supabase/functions/widget-summary/summary-version.ts",
+            "sha256": "554937571a2504735bc87ad67ec42be59194858db3bf53a8d157e87b6d81a9c4",
+            "deployedByteEqual": true
+          }
+        ],
+        "negativeAuthSmoke": {
+          "status": 401,
+          "body": "{\"error\":\"Invalid webhook signature\",\"code\":\"INVALID_SIGNATURE\"}"
+        },
+        "directMcpVersion": 23,
+        "verifyJwt": false
+      },
+      {
+        "name": "widget-register",
+        "files": [
+          {
+            "path": "supabase/functions/_shared/widget-common.ts",
+            "sha256": "a8e356be7f32531b77146532535a41593b7858d7a4a8f7c50bec95e7396d300d",
+            "deployedByteEqual": true
+          },
+          {
+            "path": "supabase/functions/_shared/widget-normalization.ts",
+            "sha256": "86db9729b95c06ddbb22ca838e169b0a0603fd1c88c71bf91ebacb7536db917d",
+            "deployedByteEqual": true
+          },
+          {
+            "path": "supabase/functions/widget-register/index.ts",
+            "sha256": "e0697338e366baf25c3a933dd2a2441ced791398deff524f1503e8335d025298",
+            "deployedByteEqual": true
+          }
+        ],
+        "negativeAuthSmoke": {
+          "status": 401,
+          "body": "{\"error\":\"Unauthorized\",\"code\":\"AUTH_REQUIRED\"}"
+        },
+        "directMcpVersion": 8,
+        "verifyJwt": false
+      },
+      {
+        "name": "widget-black-box-action",
+        "files": [
+          {
+            "path": "supabase/functions/widget-black-box-action/index.ts",
+            "sha256": "ddddffbae227c7852fa64c15dca124e538df368b2c7c7d04dae6ee154a0aa0dc",
+            "deployedByteEqual": true
+          }
+        ],
+        "negativeAuthSmoke": {
+          "status": 401,
+          "body": "{\"ok\":false,\"code\":\"AUTH_REQUIRED\",\"error\":\"Missing widget bearer token\"}"
+        },
+        "directMcpVersion": 10,
+        "verifyJwt": false
+      }
+    ],
+    "priorVerified": [
+      {
+        "name": "virus-scan",
+        "version": 3,
+        "negativeStatus": 401
+      },
+      {
+        "name": "transcribe",
+        "version": 10,
+        "negativeStatus": 401
+      },
+      {
+        "name": "backup-full",
+        "version": 7,
+        "anonymousGatewayStatus": 410
+      },
+      {
+        "name": "backup-incremental",
+        "version": 7,
+        "anonymousGatewayStatus": 410
+      },
+      {
+        "name": "backup-cleanup",
+        "version": 6,
+        "anonymousGatewayStatus": 410
+      },
+      {
+        "name": "backup-restore",
+        "version": 11,
+        "anonymousGatewayStatus": 410
+      }
+    ],
+    "unchangedByteVerified": [
+      {
+        "name": "widget-focus-action",
+        "version": 10,
+        "modules": 5
+      }
+    ],
+    "taskDeploymentOperations": 14,
+    "correctiveTranscriptionAttemptsIncluded": 2,
+    "productionBusinessWrites": 0
+  }
+}

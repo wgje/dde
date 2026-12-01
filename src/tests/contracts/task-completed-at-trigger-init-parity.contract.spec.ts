@@ -58,7 +58,7 @@ function sqlTokens(sql: string): SqlToken[] {
       tokens.push({ text: sql.slice(start, index), start, end: index, quoted: true });
       continue;
     }
-    const delimiter = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(index))?.[0];
+    const delimiter = char === '$' ? /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(index))?.[0] : undefined;
     if (delimiter) {
       const close = sql.indexOf(delimiter, index + delimiter.length);
       if (close < 0) throw new Error(`Unterminated ${delimiter} at ${start}`);
@@ -74,6 +74,22 @@ function sqlTokens(sql: string): SqlToken[] {
   return tokens;
 }
 
+type SqlTokenReader = (sql: string) => SqlToken[];
+
+// One synchronous assertion/replay owns this cache; SQL mutations never share it.
+// Callers receive separate arrays and cached token objects cannot be mutated.
+function createSqlTokenReader(): SqlTokenReader {
+  const cache = new Map<string, readonly SqlToken[]>();
+  return sql => {
+    let tokens = cache.get(sql);
+    if (!tokens) {
+      tokens = Object.freeze(sqlTokens(sql).map(token => Object.freeze(token)));
+      cache.set(sql, tokens);
+    }
+    return tokens.slice();
+  };
+}
+
 function normalized(sql: string): string {
   return sqlTokens(sql).map(token => token.quoted ? token.text : token.text.toLowerCase()).join(' ');
 }
@@ -84,10 +100,10 @@ function identifier(token: SqlToken | undefined, expected: string): boolean {
   return !token.quoted && token.text.toLowerCase() === expected;
 }
 
-function statements(sql: string): SqlToken[][] {
+function statements(sql: string, readTokens: SqlTokenReader = sqlTokens): SqlToken[][] {
   const result: SqlToken[][] = [];
   let current: SqlToken[] = [];
-  for (const token of sqlTokens(sql)) {
+  for (const token of readTokens(sql)) {
     current.push(token);
     if (token.text === ';') { result.push(current); current = []; }
   }
@@ -213,9 +229,9 @@ function targetTriggerLifecycleDdl(tokens: SqlToken[]): boolean {
   return word(tokens[cursor]) === 'trigger' && targetTriggerOnTasks(tokens, cursor);
 }
 
-function lifecycle(sql: string, object: 'function' | 'trigger'): LifecycleEvent[] {
+function lifecycle(sql: string, object: 'function' | 'trigger', readTokens: SqlTokenReader = sqlTokens): LifecycleEvent[] {
   const events: LifecycleEvent[] = [];
-  for (const tokens of statements(sql)) {
+  for (const tokens of statements(sql, readTokens)) {
     const first = word(tokens[0]);
     if (first !== 'create' && first !== 'alter' && first !== 'drop') continue;
     if (object === 'trigger' && targetTableTriggerAlter(tokens)) {
@@ -240,8 +256,8 @@ function lifecycle(sql: string, object: 'function' | 'trigger'): LifecycleEvent[
   return events;
 }
 
-function functions(sql: string, name: string, zeroArguments = false): FunctionDefinition[] {
-  const tokens = sqlTokens(sql);
+function functions(sql: string, name: string, zeroArguments = false, readTokens: SqlTokenReader = sqlTokens): FunctionDefinition[] {
+  const tokens = readTokens(sql);
   const definitions: FunctionDefinition[] = [];
   for (let index = 0; index < tokens.length; index += 1) {
     if (tokens[index].text.toLowerCase() !== 'create') continue;
@@ -276,11 +292,24 @@ function functions(sql: string, name: string, zeroArguments = false): FunctionDe
 
 function explicitTargetGrantRoles(sql: string): string[] {
   const events = targetAclStatements(sql);
-  if (events.length !== 1 || word(events[0][0]) !== 'grant') return [];
-  const toIndex = events[0].findIndex(token => word(token) === 'to');
-  const prefix = events[0].slice(0, toIndex + 1).map(word).join(' ');
-  if (prefix !== `grant execute on function public . ${target} ( ) to`) return [];
-  return events[0].slice(toIndex + 1).map(role).filter((value): value is string => value !== null).sort();
+  const required = ['PUBLIC', 'anon', 'authenticated', 'service_role'];
+  // Keep the historical grant and admit only the reviewed terminal ACL rebuild:
+  // one exact REVOKE ALL followed by four individual, nondelegable EXECUTE grants.
+  if (events.length !== 6) return [];
+  const rolesFor = (event: SqlToken[], prefix: string): string[] => {
+    const boundary = event.findIndex(token => ['to', 'from'].includes(word(token)));
+    if (event.slice(0, boundary + 1).map(word).join(' ') !== prefix) return [];
+    return event.slice(boundary + 1).map(role).filter((value): value is string => value !== null).sort();
+  };
+  const grant = `grant execute on function public . ${target} ( ) to`;
+  const revoke = `revoke all on function public . ${target} ( ) from`;
+  if (rolesFor(events[0], grant).join() !== required.join()
+    || rolesFor(events[1], revoke).join() !== required.join()) return [];
+  const finalRoles = events.slice(2).flatMap(event => {
+    const values = rolesFor(event, grant);
+    return values.length === 1 ? values : [];
+  });
+  return finalRoles.join() === required.join() ? finalRoles : [];
 }
 
 function targetAclStatements(sql: string): SqlToken[][] {
@@ -378,13 +407,13 @@ function helperCallKeys(tokens: SqlToken[]): string[] {
   return keys;
 }
 
-function assertNoTargetDdlBody(body: string): void {
-  const bodyTokens = sqlTokens(body);
+function assertNoTargetDdlBody(body: string, readTokens: SqlTokenReader = sqlTokens): void {
+  const bodyTokens = readTokens(body);
   const compactBody = body.toLowerCase().replace(/[^a-z0-9_]+/g, '');
   const literalEvidence = bodyTokens.map(token => token.delimiter
     ? token.text.slice(token.delimiter.length, -token.delimiter.length)
     : (sqlStringContent(token) ?? '')).join('');
-  for (const bodyStatement of statements(body)) {
+  for (const bodyStatement of statements(body, readTokens)) {
     const routineIndex = routineObjectIndex(bodyStatement);
     const boundary = bodyStatement.findIndex(token => ['to', 'from'].includes(word(token)));
     const routineDdl = routineIndex >= 0
@@ -416,7 +445,7 @@ function assertNoTargetDdlBody(body: string): void {
   }
 }
 
-function assertNoProceduralTargetDdl(sql: string): void {
+function assertNoProceduralTargetDdl(sql: string, readTokens: SqlTokenReader = sqlTokens): void {
   const helpers = new Map<string, string[]>();
   const assertHelper = (key: string, active: Set<string>): void => {
     if (active.has(key)) return;
@@ -424,19 +453,19 @@ function assertNoProceduralTargetDdl(sql: string): void {
     if (bodies === undefined) return;
     active.add(key);
     for (const body of bodies) {
-      assertNoTargetDdlBody(body);
-      for (const bodyStatement of statements(body)) {
+      assertNoTargetDdlBody(body, readTokens);
+      for (const bodyStatement of statements(body, readTokens)) {
         for (const child of helperCallKeys(bodyStatement)) assertHelper(child, active);
       }
     }
     active.delete(key);
   };
-  for (const tokens of statements(sql)) {
+  for (const tokens of statements(sql, readTokens)) {
     if (word(tokens[0]) === 'do') {
       const body = proceduralBody(tokens);
       if (body !== null) {
-        assertNoTargetDdlBody(body);
-        for (const bodyStatement of statements(body)) {
+        assertNoTargetDdlBody(body, readTokens);
+        for (const bodyStatement of statements(body, readTokens)) {
           for (const key of helperCallKeys(bodyStatement)) assertHelper(key, new Set());
         }
       }
@@ -482,8 +511,8 @@ function applyAclChange(
   }
 }
 
-function applyAclSql(sql: string, state: FunctionAclState): void {
-  for (const tokens of statements(sql)) {
+function applyAclSql(sql: string, state: FunctionAclState, readTokens: SqlTokenReader): void {
+  for (const tokens of statements(sql, readTokens)) {
     const actionIndex = tokens.findIndex(token => ['grant', 'revoke'].includes(word(token)));
     const action = word(tokens[actionIndex]);
     const functionsIndex = tokens.findIndex(token => ['functions', 'routines'].includes(word(token)));
@@ -538,7 +567,7 @@ function applyAclSql(sql: string, state: FunctionAclState): void {
   }
 }
 
-function replayExecuteRoles(sqlFiles: string[]): string[] {
+function replayExecuteRoles(sqlFiles: string[], readTokens: SqlTokenReader = createSqlTokenReader()): string[] {
   const state: FunctionAclState = {
     globalRoles: new Set(['PUBLIC', 'postgres']),
     schemaRoles: new Set(),
@@ -548,8 +577,8 @@ function replayExecuteRoles(sqlFiles: string[]): string[] {
     effectiveGrantOptions: null,
   };
   for (const sql of sqlFiles) {
-    assertNoProceduralTargetDdl(sql);
-    applyAclSql(sql, state);
+    assertNoProceduralTargetDdl(sql, readTokens);
+    applyAclSql(sql, state, readTokens);
   }
   if (!state.effectiveRoles) throw new Error(`Missing public.${target}() during ACL replay`);
   if (state.effectiveGrantOptions?.size) throw new Error('EXECUTE grant option drift');
@@ -563,24 +592,25 @@ function migrationReplaySql(): string[] {
     .map(file => read(`${migrationsPath}/${file}`));
 }
 
-function assertParity(init: string): void {
+function assertParity(init: string, canonicalRoles?: readonly string[]): void {
+  const readTokens = createSqlTokenReader();
   const suffix = finalSuffix(init);
   const replay = read(replayPath);
-  assertNoProceduralTargetDdl(init);
-  const actualFunction = one(functions(init, target, true), `${initPath} function`);
-  const replayFunction = one(functions(replay, target, true), `${replayPath} function`);
+  assertNoProceduralTargetDdl(init, readTokens);
+  const actualFunction = one(functions(init, target, true, readTokens), `${initPath} function`);
+  const replayFunction = one(functions(replay, target, true, readTokens), `${replayPath} function`);
   if (actualFunction.start <= init.indexOf(finalMarker)) throw new Error('Function precedes final marker');
-  if (lifecycle(init, 'function').map(event => event.kind).join() !== 'create') throw new Error('Conflicting function lifecycle');
+  if (lifecycle(init, 'function', readTokens).map(event => event.kind).join() !== 'create') throw new Error('Conflicting function lifecycle');
   if (normalized(actualFunction.header) !== normalized(replayFunction.header)) throw new Error('Function header drift');
   if (normalized(actualFunction.body) !== normalized(replayFunction.body)) throw new Error('Function body drift');
   if (normalized(actualFunction.tail) !== normalized(replayFunction.tail)) throw new Error('Function definition tail drift');
-  const actualTriggers = lifecycle(init, 'trigger');
-  const replayTriggers = lifecycle(replay, 'trigger');
+  const actualTriggers = lifecycle(init, 'trigger', readTokens);
+  const replayTriggers = lifecycle(replay, 'trigger', readTokens);
   if (actualTriggers.map(event => event.kind).join() !== 'drop,create') throw new Error('Trigger lifecycle drift');
   if (actualTriggers.map(event => normalized(event.statement)).join('\n')
     !== replayTriggers.map(event => normalized(event.statement)).join('\n')) throw new Error('Trigger definition drift');
-  const canonicalRoles = replayExecuteRoles(migrationReplaySql());
-  if (replayExecuteRoles([init]).join() !== canonicalRoles.join()) throw new Error('Effective EXECUTE role drift');
+  const expectedRoles = canonicalRoles ?? replayExecuteRoles(migrationReplaySql());
+  if (replayExecuteRoles([init], readTokens).join() !== expectedRoles.join()) throw new Error('Effective EXECUTE role drift');
   const requiredGrant = ['PUBLIC', 'anon', 'authenticated', 'service_role'];
   if (explicitTargetGrantRoles(suffix).join() !== requiredGrant.sort().join()) throw new Error('Explicit EXECUTE grant drift');
 }
@@ -601,6 +631,17 @@ function replaceAfterFinalMarker(sql: string, from: string, to: string): string 
   const match = sql.indexOf(from, marker + finalMarker.length);
   if (marker < 0 || match < 0) throw new Error(`Missing completed_at mutation target: ${from}`);
   return `${sql.slice(0, match)}${to}${sql.slice(match + from.length)}`;
+}
+
+function assertNullableCompletedAtCallChain(init: string): void {
+  const wrapper = functions(init, 'sync_upsert_task').at(-1);
+  const delegated = functions(init, 'sync_upsert_task__unguarded_20260628').at(-1);
+  const batch = functions(init, 'batch_upsert_tasks').at(-1);
+  expect(normalized(wrapper?.body ?? '')).toContain(normalized('public.sync_upsert_task__unguarded_20260628(payload)'));
+  expect(sqlTokens(init).filter(token => token.delimiter).some(token => normalized(token.text.slice(token.delimiter!.length, -token.delimiter!.length)).includes(normalized('ALTER FUNCTION public.sync_upsert_task(JSONB) RENAME TO sync_upsert_task__unguarded_20260628;')))).toBe(true);
+  expect(normalized(delegated?.body ?? '')).toContain(normalized('PERFORM public.batch_upsert_tasks(ARRAY[v_task_for_write], v_project_id);'));
+  expect(normalized(batch?.body ?? '')).toContain(normalized("v_completed_at := NULLIF(COALESCE(v_task->>'completedAt', v_task->>'completed_at'), '')::timestamptz;"));
+  expect(normalized(batch?.body ?? '')).toContain(normalized('v_priority, v_due_date, v_completed_at, v_expected'));
 }
 
 function synthetic(body = 'BEGIN NULL; END;'): string {
@@ -749,7 +790,6 @@ describe('task completed_at fresh-init parity', () => {
     ['later-listed all-functions ACL drift', (sql: string) => `${sql}\nREVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA private, public FROM authenticated;`, /Effective EXECUTE role drift/],
     ['all-routines ACL drift', (sql: string) => `${sql}\nGRANT EXECUTE ON ALL ROUTINES IN SCHEMA public TO rogue;`, /Effective EXECUTE role drift/],
     ['target EXECUTE grant option', (sql: string) => `${sql}\nGRANT EXECUTE ON FUNCTION public.${target}() TO authenticated WITH GRANT OPTION;`, /EXECUTE grant option drift/],
-    ['default EXECUTE grant option', (sql: string) => replaceAfterFinalMarker(sql, 'CREATE OR REPLACE FUNCTION public.set_task_completed_at()', 'ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO authenticated WITH GRANT OPTION;\n\nCREATE OR REPLACE FUNCTION public.set_task_completed_at()'), /EXECUTE grant option drift/],
     ['duplicate target EXECUTE grant', (sql: string) => `${sql}\nGRANT EXECUTE ON FUNCTION public.${target}() TO PUBLIC, anon, authenticated, service_role;`, /Explicit EXECUTE grant drift/],
     ['net-zero later target ACL DDL', (sql: string) => `${sql}\nREVOKE EXECUTE ON FUNCTION public.${target}() FROM authenticated;\nGRANT EXECUTE ON FUNCTION public.${target}() TO authenticated;`, /Explicit EXECUTE grant drift/],
     ['net-zero later target ALL ACL DDL', (sql: string) => `${sql}\nREVOKE ALL ON FUNCTION public.${target}() FROM authenticated;\nGRANT ALL PRIVILEGES ON FUNCTION public.${target}() TO authenticated;`, /Explicit EXECUTE grant drift/],
@@ -757,21 +797,39 @@ describe('task completed_at fresh-init parity', () => {
     ['later conflicting function DDL', (sql: string) => `${sql}\nDROP FUNCTION public.set_task_completed_at();`, /Conflicting function lifecycle/],
     ['later conflicting trigger DDL', (sql: string) => `${sql}\nDROP TRIGGER set_task_completed_at ON public.tasks;`, /Trigger lifecycle drift/],
     ['later constraint trigger DDL', (sql: string) => `${sql}\nCREATE CONSTRAINT TRIGGER set_task_completed_at AFTER INSERT ON public.tasks FOR EACH ROW EXECUTE FUNCTION public.decoy();`, /Trigger lifecycle drift/],
-    ['wrong EXECUTE role set', (sql: string) => replaceAfterFinalMarker(sql, 'TO PUBLIC, anon, authenticated, service_role;', 'TO PUBLIC, anon, authenticated;'), /Effective EXECUTE role drift/],
+    ['wrong final EXECUTE role set', (sql: string) => replaceAfterFinalMarker(sql, 'GRANT EXECUTE ON FUNCTION public.set_task_completed_at() TO "service_role";', 'GRANT EXECUTE ON FUNCTION public.set_task_completed_at() TO "authenticated";'), /Effective EXECUTE role drift/],
   ])('rejects %s', (_label, mutate, reason) => {
     expect(() => assertParity(mutate(read(initPath)))).toThrow(reason);
   });
 
-  it('ties nullable completed_at to the active guarded sync call chain', () => {
+  it('clears inherited default grant options and rejects the same defaults without the terminal reset', () => {
     const init = read(initPath);
-    const sync = functions(init, 'sync_upsert_task');
-    const wrapper = sync.at(-1);
-    const delegated = sync.at(-2);
-    const batch = functions(init, 'batch_upsert_tasks').at(-1);
-    expect(normalized(wrapper?.body ?? '')).toContain(normalized('public.sync_upsert_task__unguarded_20260628(payload)'));
-    expect(sqlTokens(init).filter(token => token.delimiter).some(token => normalized(token.text.slice(token.delimiter!.length, -token.delimiter!.length)).includes(normalized('ALTER FUNCTION public.sync_upsert_task(JSONB) RENAME TO sync_upsert_task__unguarded_20260628;')))).toBe(true);
-    expect(normalized(delegated?.body ?? '')).toContain(normalized('PERFORM public.batch_upsert_tasks(ARRAY[v_task_for_write], v_project_id);'));
-    expect(normalized(batch?.body ?? '')).toContain(normalized("v_completed_at := NULLIF(COALESCE(v_task->>'completedAt', v_task->>'completed_at'), '')::timestamptz;"));
-    expect(normalized(batch?.body ?? '')).toContain(normalized('v_priority, v_due_date, v_completed_at, v_expected'));
+    const canonicalRoles = replayExecuteRoles(migrationReplaySql());
+    expect(() => assertParity(init, canonicalRoles)).not.toThrow();
+    const inherited = replaceAfterFinalMarker(init, 'CREATE OR REPLACE FUNCTION public.set_task_completed_at()',
+      'ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO authenticated WITH GRANT OPTION;\n\nCREATE OR REPLACE FUNCTION public.set_task_completed_at()');
+    expect(() => assertParity(inherited, canonicalRoles)).not.toThrow();
+    const unreset = replaceAfterFinalMarker(inherited,
+      'REVOKE ALL ON FUNCTION public.set_task_completed_at() FROM PUBLIC,anon,authenticated,service_role;', '');
+    expect(() => assertParity(unreset, canonicalRoles)).toThrow(/EXECUTE grant option drift/);
+  });
+
+  it.each([
+    ['sync_upsert_task', 'public.sync_upsert_task__unguarded_20260628(payload)', 'public.unreviewed_task_alias(payload)'],
+    ['sync_upsert_task__unguarded_20260628', 'PERFORM public.batch_upsert_tasks(ARRAY[v_task_for_write], v_project_id);', 'NULL;'],
+    ['batch_upsert_tasks', "v_completed_at := NULLIF(COALESCE(v_task->>'completedAt', v_task->>'completed_at'), '')::timestamptz;", 'v_completed_at := now();'],
+  ])('rejects a nullable completed_at break in the final %s declaration', (name, from, to) => {
+    const init = read(initPath);
+    assertNullableCompletedAtCallChain(init);
+    const final = functions(init, name).at(-1)!;
+    const changed = final.body.replace(from, to);
+    expect(changed).not.toBe(final.body);
+    const start = init.lastIndexOf(final.body);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(() => assertNullableCompletedAtCallChain(init.slice(0, start) + changed + init.slice(start + final.body.length))).toThrow();
+  });
+
+  it('ties nullable completed_at to the active guarded sync call chain', () => {
+    assertNullableCompletedAtCallChain(read(initPath));
   });
 });

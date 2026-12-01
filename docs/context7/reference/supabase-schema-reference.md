@@ -54,8 +54,8 @@ Recent migration files include:
 | `20260603120000_black_box_completed_at.sql` | Black Box completion timestamp |
 | `20260605062000_task_attention_meta.sql` | task sidecar attention metadata |
 | `20260606050000_security_sync_followup.sql` | sync/security hardening |
-| `20260606051000_sync_upsert_task_stale_result.sql` | stale-result handling for task upsert |
-| `20260606052000_transcription_quota_and_cleanup_hardening.sql` | transcription quota and cleanup hardening |
+| `archive/never-applied-canonical-20261201/20260606051000_sync_upsert_task_stale_result.sql` | stale-result handling for task upsert |
+| `20260606052000_security_transcription_quota_and_cleanup_hardening.sql` | transcription quota and cleanup hardening |
 | `20260609010000_task_attachment_payload_sync.sql` | attachment payload sync |
 | `20260609020000_drop_entity_uuid_defaults.sql` | remove database UUID defaults to enforce client IDs |
 | `20260609020100_active_connections_view_permissions.sql` | active connections view permissions |

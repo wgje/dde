@@ -49,16 +49,95 @@ function normalize(sql: string): string {
 }
 
 function getFinalBatchUpsertSection(sql: string): string {
-  const startMarker = 'CREATE OR REPLACE FUNCTION public.batch_upsert_tasks(';
-  const endMarker = 'COMMENT ON FUNCTION public.batch_upsert_tasks';
-  const start = sql.lastIndexOf(startMarker);
-  expect(start).toBeGreaterThanOrEqual(0);
-  const end = sql.indexOf(endMarker, start);
-  expect(end).toBeGreaterThan(start);
-  return sql.slice(start, end);
+  const declarations = [...sql.matchAll(
+    /^CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+public\.batch_upsert_tasks\s*\(/gim,
+  )];
+  const declaration = declarations[declarations.length - 1];
+  expect(declaration, 'batch_upsert_tasks should have a final declaration').toBeDefined();
+  if (!declaration) return '';
+
+  const tail = sql.slice(declaration.index);
+  const opening = /\bAS\s+(\$(?:[a-z_][a-z_0-9]*)?\$)/i.exec(tail);
+  expect(opening, 'batch_upsert_tasks should have a dollar-quoted body').not.toBeNull();
+  if (!opening) return '';
+
+  const bodyStart = opening.index + opening[0].length;
+  const bodyEnd = tail.indexOf(opening[1], bodyStart);
+  expect(bodyEnd, 'batch_upsert_tasks body should close').toBeGreaterThanOrEqual(bodyStart);
+  if (bodyEnd < bodyStart) return '';
+
+  const delimiterEnd = bodyEnd + opening[1].length;
+  const terminator = /^\s*;/.exec(tail.slice(delimiterEnd));
+  expect(terminator, 'batch_upsert_tasks declaration should terminate').not.toBeNull();
+  return terminator ? tail.slice(0, delimiterEnd + terminator[0].length) : '';
+}
+
+function expectFinalBatchUpsertSafety(sql: string): void {
+  const definition = getFinalBatchUpsertSection(sql);
+  const header = normalize(definition.split(/\bAS\s+\$/i)[0]);
+  const normalized = normalize(definition);
+
+  expect(header).toMatch(/\bSECURITY DEFINER\b/i);
+  expect(header).toContain("SET search_path TO 'pg_catalog', 'pg_temp'");
+  expect(normalized).toContain('v_user_id := auth.uid();');
+  expect(normalized).toContain(
+    "IF v_user_id IS NULL THEN RAISE EXCEPTION 'Unauthorized: not authenticated'; END IF;",
+  );
+  expect(normalized).toMatch(
+    /IF NOT EXISTS \( SELECT 1 FROM public\.projects p WHERE p\.id = p_project_id AND p\.owner_id = v_user_id \) THEN RAISE EXCEPTION 'Unauthorized: not project owner'; END IF;/,
+  );
+  expect(normalized).toContain(
+    "IF COALESCE(array_length(p_tasks, 1), 0) > 100 THEN RAISE EXCEPTION 'task batch too large (max 100)'; END IF;",
+  );
+  expect(normalized).toContain("v_skew_grace constant interval := interval '1 second'");
+  expect(normalized).toMatch(
+    /FROM public\.tasks t WHERE t\.id = v_task_id AND t\.project_id = p_project_id FOR UPDATE;/,
+  );
+  expect(normalized).toMatch(
+    /v_is_stale := COALESCE\( v_existing_exists AND v_payload_updated IS NOT NULL AND v_existing_updated IS NOT NULL AND v_existing_updated > v_payload_updated \+ v_skew_grace, FALSE \);/,
+  );
+  const missingTimestampGuard = 'IF v_existing_exists AND v_payload_updated IS NULL THEN CONTINUE; END IF;';
+  const staleGuard = 'IF v_is_stale THEN CONTINUE; END IF;';
+  expect(normalized).toContain(missingTimestampGuard);
+  expect(normalized).toContain(staleGuard);
+  const insert = normalized.indexOf('INSERT INTO public.tasks');
+  expect(insert).toBeGreaterThan(normalized.indexOf(missingTimestampGuard));
+  expect(insert).toBeGreaterThan(normalized.indexOf(staleGuard));
+  expect(normalized).toMatch(
+    /IF v_has_content AND jsonb_typeof\(v_task->'content'\) IS DISTINCT FROM 'string' THEN RAISE EXCEPTION USING ERRCODE\s*=\s*'22023', MESSAGE\s*=\s*'task_content_type_invalid',/,
+  );
+  expect(normalized).toContain('WHEN v_has_content THEN EXCLUDED.content ELSE existing.content END');
+  expect(normalized).toContain('WHERE existing.project_id = p_project_id;');
 }
 
 describe('batch_upsert_tasks stale-write protection migration', () => {
+  it.each(['$$', '$function$'])('reads the final %s body without requiring a following COMMENT', delimiter => {
+    const final = getFinalBatchUpsertSection(readInitScript());
+    const formatted = final.replace(/AS \$\$/, () => `AS ${delimiter}`)
+      .replace(/\$\$;$/, () => `${delimiter}\n;`);
+
+    expect(getFinalBatchUpsertSection(`${readMigration()}\n${formatted}`)).toBe(formatted);
+  });
+
+  it('keeps final owner, batch, timestamp, LWW and JSON-string content guards', () => {
+    expectFinalBatchUpsertSafety(readInitScript());
+  });
+
+  it.each([
+    { label: 'owner fence', from: /AND p\.owner_id = v_user_id/, to: 'AND TRUE' },
+    { label: '100-task limit', from: /array_length\(p_tasks, 1\), 0\) > 100/, to: 'array_length(p_tasks, 1), 0) > 101' },
+    { label: 'stale skip', from: /IF v_is_stale THEN\s+CONTINUE;\s+END IF;/, to: 'IF v_is_stale THEN NULL; END IF;' },
+    { label: 'content-type guard', from: /IF v_has_content AND jsonb_typeof\(v_task->'content'\) IS DISTINCT FROM 'string' THEN/, to: 'IF FALSE THEN' },
+  ])('rejects a later declaration that removes the $label', ({ from, to }) => {
+    const sql = readInitScript();
+    expectFinalBatchUpsertSafety(sql);
+    const final = getFinalBatchUpsertSection(sql);
+    const unsafeFinal = final.replace(from, to);
+    expect(unsafeFinal).not.toBe(final);
+
+    expect(() => expectFinalBatchUpsertSafety(`${sql}\n${unsafeFinal}`)).toThrow();
+  });
+
   it('redefines batch_upsert_tasks as SECURITY DEFINER with locked search_path', () => {
     const sql = readMigration();
     expect(sql).toContain('CREATE OR REPLACE FUNCTION public.batch_upsert_tasks(');
@@ -246,7 +325,7 @@ describe('batch_upsert_tasks stale-write protection migration', () => {
 
   it('latest stale-skip function reports only rows actually applied', () => {
     for (const sql of [readSecuritySyncFollowupMigration(), readInitScript()]) {
-      const normalized = normalize(sql);
+      const normalized = normalize(getFinalBatchUpsertSection(sql));
 
       expect(normalized).toContain('IF v_is_stale THEN CONTINUE; END IF');
       expect(normalized).not.toContain('IF v_is_stale THEN v_count := v_count + 1; CONTINUE; END IF');

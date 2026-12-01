@@ -55,3 +55,13 @@ only to `authenticated`, and revokes the retired unbounded function grant.
 - Validation uses a disposable, synthetic Supabase database cloned from the managed test profile; it is not production evidence. Before production, verify the migration ledger, exact trigger/function catalog, and update behavior on the target project.
 
 Before production application, capture target-bound migration and function evidence, run the migration in a disposable clone or approved branch, verify readback and owner-isolation behavior, and retain a rollback/export path. A generated Supabase type snapshot reflects the linked schema at generation time and does not prove either migration has been deployed.
+
+## Database chain remediation (2026-12-01)
+
+The ordered exact-target plan is `docs/audits/2026-12-01-migration-forward-plan.md`. Graph/CAS owns its transaction; replay identity, offline retry, cleanup recovery and graph lookup migrations need a transaction wrapper. Full initialization contains static tested terminal definitions and the missing Nov 30 purge outbox, dead letter, active-owner helper, composite FKs, cleanup invoker and receipt retention.
+
+`sync_operation_log.replay_identity_digest` is additive; do not guess legacy NULL identities. Command retry generation and bounded attempt history preserve explainable same-ID replay without repeating projection. `attachment_cleanup_recovery_events` retains immutable service-only receipts after job completion, without cascading Auth/business foreign keys.
+
+Explicit recovery requires a client-generated UUID, exact path, finite baseline and reason. Changed intent under the same UUID fails. Inspection is bounded/keyset-paged; requeue uses row lock and CAS; normal claim tokens fence stale workers. It does not revive retired paths or change Storage. Full same-project child lookup indexes replace superseded parent/target single-key indexes.
+
+The refreshed 197-row ledger retains unresolved historical source/effect differences. Broad `db push`, including dry-run, stays blocked by the no-spawn guard. Never repair metadata, invent aliases or weaken guards to convert unknown history into success. Review only a concrete exact migration set and keep source/catalog preimages for forward recovery.

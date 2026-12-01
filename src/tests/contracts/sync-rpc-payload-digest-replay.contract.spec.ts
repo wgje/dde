@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-const taskMigrationPath = 'supabase/migrations/20260606051000_sync_upsert_task_stale_result.sql';
+const taskMigrationPath = 'supabase/migrations/archive/never-applied-canonical-20261201/20260606051000_sync_upsert_task_stale_result.sql';
 const userPreferencesMigrationPath = 'supabase/migrations/20260615020000_sync_upsert_user_preferences_rpc.sql';
 const focusConsoleMigrationPath = 'supabase/migrations/20260615030000_sync_upsert_focus_console_rpcs.sql';
 const replayGuardForwardMigrationPath = 'supabase/migrations/20260628193000_sync_rpc_payload_digest_replay_guard.sql';
@@ -245,9 +245,28 @@ describe('sync RPC payload digest replay guard contract', () => {
       const sql = readSql(relativePath);
       const resolver = normalize(
         [...sql.matchAll(
-          /CREATE OR REPLACE FUNCTION public\.sync_resolve_operation_replay\([\s\S]*?\$\$;/g,
+          /CREATE OR REPLACE FUNCTION public\.sync_resolve_operation_replay\([\s\S]*?AS (\$[A-Za-z_0-9]*\$)[\s\S]*?\1;/g,
         )].at(-1)?.[0] ?? '',
       );
+      expect(resolver, `${relativePath} must define the replay resolver`).not.toBe('');
+      if (relativePath === bootstrapPath) {
+        // Final init uses the reviewed v2 nonwaiting operation lock. Keep the
+        // historical migration assertion below while enforcing v2's stronger
+        // auth/operation/busy-before-read ordering at the current bootstrap.
+        const current = resolver.toLowerCase();
+        const authGuard = current.indexOf('if p_user_id is null or p_user_id is distinct from auth.uid() then');
+        const operationGuard = current.indexOf('if p_operation_id is null');
+        const lock = current.indexOf('if not pg_catalog.pg_try_advisory_xact_lock(');
+        const read = current.indexOf('select * into v_log_existing from public.sync_operation_log');
+        expect(authGuard).toBeGreaterThanOrEqual(0);
+        expect(operationGuard).toBeGreaterThan(authGuard);
+        expect(lock).toBeGreaterThan(operationGuard);
+        expect(read).toBeGreaterThan(lock);
+        expect(current.slice(lock, read)).toContain('operation_in_progress');
+        expect(current.slice(lock, read)).toContain('reconciliation-pending');
+        expect(current).not.toMatch(/perform (?:pg_catalog\.)?pg_advisory_xact_lock/);
+        continue;
+      }
 
       const nullGuardIndex = resolver.indexOf(
         'IF p_operation_id IS NULL OR p_user_id IS NULL THEN',

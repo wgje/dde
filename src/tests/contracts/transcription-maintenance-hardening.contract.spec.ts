@@ -9,7 +9,7 @@ const virusScanFunctionPath = 'supabase/functions/virus-scan/index.ts';
 const virusScanConfigPath = 'src/config/virus-scan.config.ts';
 const supabaseConfigPath = 'supabase/config.toml';
 const quotaMigrationPath =
-  'supabase/migrations/20260606052000_transcription_quota_and_cleanup_hardening.sql';
+  'supabase/migrations/20260606052000_security_transcription_quota_and_cleanup_hardening.sql';
 const initScriptPath = 'scripts/init-supabase.sql';
 
 function readWorkspaceFile(filePath: string): string {

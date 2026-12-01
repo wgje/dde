@@ -12,8 +12,8 @@ import { pushStartupTrace } from '../utils/startup-trace';
 export interface ActionQueueSchedulerRuntime {
   isOnline: () => boolean;
   setOnline: (online: boolean) => void;
-  processQueue: () => Promise<unknown>;
-  scheduleRetry: (delay: number) => void;
+  processQueue: (reason?: string) => Promise<unknown>;
+  scheduleRetry: (delay: number, reason?: string) => void;
   clearRetryTimer: () => void;
 }
 
@@ -148,7 +148,7 @@ export class ActionQueueSchedulerService {
 
   private runQueueProcessing(reason: string, runtime: ActionQueueSchedulerRuntime): Promise<unknown> {
     try {
-      const result = runtime.processQueue();
+      const result = runtime.processQueue(reason);
       this.debug('ActionQueue scheduler runtime processQueue invoked', { reason, decision: 'accepted' });
       return Promise.resolve(result)
         .then(resultValue => {
@@ -210,7 +210,7 @@ export class ActionQueueSchedulerService {
       explicitDelay ?? Math.max(100, getRemainingBrowserNetworkResumeDelayMs() + 50),
     );
     this.debug('浏览器恢复窗口未结束，延后队列处理', { reason, delay });
-    runtime.scheduleRetry(delay);
+    runtime.scheduleRetry(delay, reason);
   }
 
   scheduleRetry(delay: number, onTimer: () => void): void {

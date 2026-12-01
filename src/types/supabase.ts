@@ -63,6 +63,51 @@ export type Database = {
         }
         Relationships: []
       }
+      attachment_cleanup_recovery_events: {
+        Row: {
+          bucket: string
+          expected_updated_at: string
+          object_path: string
+          owner_id: string
+          previous_attempt_count: number
+          previous_error: string | null
+          project_id: string
+          reason: string
+          recovered_at: string
+          recovery_id: string
+          result_payload: Json
+          task_id: string
+        }
+        Insert: {
+          bucket: string
+          expected_updated_at: string
+          object_path: string
+          owner_id: string
+          previous_attempt_count: number
+          previous_error?: string | null
+          project_id: string
+          reason: string
+          recovered_at?: string
+          recovery_id: string
+          result_payload: Json
+          task_id: string
+        }
+        Update: {
+          bucket?: string
+          expected_updated_at?: string
+          object_path?: string
+          owner_id?: string
+          previous_attempt_count?: number
+          previous_error?: string | null
+          project_id?: string
+          reason?: string
+          recovered_at?: string
+          recovery_id?: string
+          result_payload?: Json
+          task_id?: string
+        }
+        Relationships: []
+      }
       attachment_cleanup_jobs: {
         Row: {
           attempt_count: number
@@ -802,6 +847,8 @@ export type Database = {
       }
       sync_command_domain_apply_log: {
         Row: {
+          attempt_count: number
+          attempt_history: Json
           created_at: string
           entity_id: string
           entity_type: string
@@ -811,6 +858,8 @@ export type Database = {
           user_id: string
         }
         Insert: {
+          attempt_count?: number
+          attempt_history?: Json
           created_at?: string
           entity_id: string
           entity_type: string
@@ -820,6 +869,8 @@ export type Database = {
           user_id: string
         }
         Update: {
+          attempt_count?: number
+          attempt_history?: Json
           created_at?: string
           entity_id?: string
           entity_type?: string
@@ -838,6 +889,7 @@ export type Database = {
           command_digest: string | null
           dependency_operation_ids: Json
           device_id: string
+          domain_retry_generation: number
           entity_id: string
           entity_type: string
           envelope: Json
@@ -859,6 +911,7 @@ export type Database = {
           command_digest?: string | null
           dependency_operation_ids?: Json
           device_id: string
+          domain_retry_generation?: number
           entity_id: string
           entity_type: string
           envelope: Json
@@ -880,6 +933,7 @@ export type Database = {
           command_digest?: string | null
           dependency_operation_ids?: Json
           device_id?: string
+          domain_retry_generation?: number
           entity_id?: string
           entity_type?: string
           envelope?: Json
@@ -939,6 +993,7 @@ export type Database = {
           payload_digest: string | null
           protocol_version: number | null
           reject_reason: string | null
+          replay_identity_digest: string | null
           replay_payload_digest: string | null
           result_payload: Json | null
           status: string
@@ -956,6 +1011,7 @@ export type Database = {
           payload_digest?: string | null
           protocol_version?: number | null
           reject_reason?: string | null
+          replay_identity_digest?: string | null
           replay_payload_digest?: string | null
           result_payload?: Json | null
           status: string
@@ -973,6 +1029,7 @@ export type Database = {
           payload_digest?: string | null
           protocol_version?: number | null
           reject_reason?: string | null
+          replay_identity_digest?: string | null
           replay_payload_digest?: string | null
           result_payload?: Json | null
           status?: string
@@ -2257,6 +2314,22 @@ export type Database = {
       }
     }
     Functions: {
+      inspect_attachment_cleanup_dead_letters: {
+        Args: { p_limit?: number; p_after_updated_at?: string | null; p_after_object_path?: string | null }
+        Returns: { bucket: string; object_path: string; owner_id: string; project_id: string; task_id: string; attempt_count: number; last_error: string | null; updated_at: string }[]
+      }
+      requeue_attachment_cleanup_dead_letter: {
+        Args: { p_recovery_id: string; p_bucket: string; p_object_path: string; p_expected_updated_at: string; p_reason: string }
+        Returns: Json
+      }
+      sync_rpc_replay_identity: {
+        Args: { p_operation_id: string; p_user_id: string; p_payload: Json }
+        Returns: Json
+      }
+      sync_retry_offline_command_domain: {
+        Args: { p_operation_id: string; p_identity: Json; p_digest: string }
+        Returns: Json
+      }
       append_task_attachment: {
         Args: { p_attachment: Json; p_task_id: string }
         Returns: boolean

@@ -16037,3 +16037,4636 @@ GRANT SELECT, INSERT, UPDATE ON TABLE public.projects, public.tasks TO authentic
 GRANT SELECT, INSERT ON TABLE
   public.task_tombstones, public.connection_tombstones
 TO authenticated;
+
+-- FINAL CONVERGENCE: reviewed Nov 30 installed maintenance, retention and graph schema.
+
+-- SOURCE: 20261130161000_bounded_cleanup_old_logs_convergence.sql
+-- Converge the live scheduled cleanup function onto the already-reviewed
+-- bounded implementation. Production has the bounded scan cleanup but still
+-- runs the legacy unbounded cleanup_old_logs DELETE every day.
+
+CREATE OR REPLACE FUNCTION public.cleanup_old_logs()
+RETURNS integer
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_batch_size CONSTANT integer := 5000;
+  v_deleted_count integer := 0;
+BEGIN
+  WITH candidates AS MATERIALIZED (
+    SELECT logs.id
+    FROM public.cleanup_logs AS logs
+    WHERE logs.created_at < now() - interval '30 days'
+    ORDER BY logs.created_at ASC, logs.id ASC
+    LIMIT v_batch_size
+    FOR UPDATE OF logs SKIP LOCKED
+  ),
+  deleted AS (
+    DELETE FROM public.cleanup_logs AS logs
+    USING candidates
+    WHERE logs.id = candidates.id
+    RETURNING 1
+  )
+  SELECT count(*)::integer INTO v_deleted_count FROM deleted;
+
+  RETURN v_deleted_count;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.cleanup_old_logs()
+  FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.cleanup_old_logs()
+  TO service_role;
+
+COMMENT ON FUNCTION public.cleanup_old_logs() IS
+  'Deletes at most 5000 cleanup log rows older than 30 days per invocation.';
+
+-- SOURCE: 20261130162000_schedule_cleanup_attachments.sql
+-- Make the retirement-aware attachment cleanup worker reachable on a schedule.
+-- The job command stores only a function name; the bearer is read from Vault at
+-- execution time and is never embedded in cron.job or a migration file.
+
+CREATE OR REPLACE FUNCTION public.invoke_cleanup_attachments_worker()
+RETURNS bigint
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, vault, net
+AS $$
+DECLARE
+  v_base_url TEXT := rtrim(public.get_vault_secret('widget_notify_base_url'), '/');
+  v_bearer TEXT := public.get_vault_secret('cleanup_attachments_bearer');
+  v_request_id BIGINT;
+BEGIN
+  IF to_regprocedure('net.http_post(text,jsonb,jsonb,jsonb,integer)') IS NULL THEN
+    RAISE EXCEPTION 'pg_net http_post is unavailable; cleanup-attachments cannot be scheduled';
+  END IF;
+  IF COALESCE(v_base_url, '') = '' OR COALESCE(v_bearer, '') = '' THEN
+    RAISE EXCEPTION 'cleanup-attachments scheduler secrets are missing';
+  END IF;
+
+  SELECT net.http_post(
+    url := v_base_url || '/functions/v1/cleanup-attachments',
+    body := '{}'::JSONB,
+    headers := jsonb_build_object(
+      'Content-Type', 'application/json',
+      'Authorization', 'Bearer ' || v_bearer
+    ),
+    timeout_milliseconds := 30000
+  ) INTO v_request_id;
+
+  RETURN v_request_id;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.invoke_cleanup_attachments_worker()
+  FROM PUBLIC, anon, authenticated, service_role;
+
+COMMENT ON FUNCTION public.invoke_cleanup_attachments_worker() IS
+  'Enqueues one cleanup-attachments Edge Function invocation using Vault-held URL/bearer.';
+
+DO $schedule$
+BEGIN
+  IF to_regclass('cron.job') IS NULL THEN
+    RAISE NOTICE 'pg_cron unavailable; cleanup-attachments schedule skipped';
+    RETURN;
+  END IF;
+  IF EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'nanoflow-cleanup-attachments') THEN
+    PERFORM cron.unschedule('nanoflow-cleanup-attachments');
+  END IF;
+  PERFORM cron.schedule(
+    'nanoflow-cleanup-attachments',
+    '50 3 * * *',
+    'SELECT public.invoke_cleanup_attachments_worker();'
+  );
+END;
+$schedule$;
+
+-- SOURCE: 20261130163000_retire_legacy_attachment_mutation_service_role.sql
+-- Retire the legacy service-role attachment mutation entry points that bypass
+-- the retirement/outbox protocol. The reviewed sync_delete_tasks path runs as
+-- the postgres-owned SECURITY DEFINER wrapper, so the owner retains EXECUTE and
+-- the client continues through sync_delete_tasks only.
+
+REVOKE ALL ON FUNCTION public.purge_tasks(uuid[])
+  FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public.purge_tasks_v2(uuid, uuid[])
+  FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public.purge_tasks_v3(uuid, uuid[])
+  FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public.cleanup_deleted_attachments(integer)
+  FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public.append_task_attachment(uuid, jsonb)
+  FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public.remove_task_attachment(uuid, text)
+  FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public.safe_delete_tasks(uuid[], uuid)
+  FROM PUBLIC, anon, authenticated, service_role;
+
+COMMENT ON FUNCTION public.purge_tasks(uuid[]) IS
+  'Retired direct purge helper; use sync_delete_tasks.';
+COMMENT ON FUNCTION public.purge_tasks_v2(uuid, uuid[]) IS
+  'Retired direct purge helper; use sync_delete_tasks.';
+COMMENT ON FUNCTION public.purge_tasks_v3(uuid, uuid[]) IS
+  'Owner-only purge helper used by sync_delete_tasks; direct service-role calls are retired.';
+COMMENT ON FUNCTION public.cleanup_deleted_attachments(integer) IS
+  'Retired direct attachment cleanup helper; use the cleanup-attachments worker and outbox.';
+COMMENT ON FUNCTION public.append_task_attachment(uuid, jsonb) IS
+  'Retired direct attachment mutation helper; use the guarded sync path.';
+COMMENT ON FUNCTION public.remove_task_attachment(uuid, text) IS
+  'Retired direct attachment mutation helper; use the guarded sync path.';
+COMMENT ON FUNCTION public.safe_delete_tasks(uuid[], uuid) IS
+  'Owner-only soft-delete helper used by sync_delete_tasks; direct service-role calls are retired.';
+
+
+-- SOURCE: 20261130164000_durable_explicit_purge_outbox.sql
+-- Make explicit task purge durable: delete the task rows and enqueue the
+-- attachment cleanup jobs in the same transaction. The cleanup-job trigger
+-- writes the retirement proof before the transaction commits, so a client
+-- crash after the RPC cannot leave Storage objects without a durable cleanup
+-- intent. The returned attachment_paths remain for the existing client path.
+
+CREATE OR REPLACE FUNCTION public.purge_tasks_v3(
+  p_project_id uuid,
+  p_task_ids uuid[]
+)
+RETURNS purge_result
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO 'pg_catalog', 'public'
+AS $$
+DECLARE
+  result purge_result;
+  v_owner_id uuid;
+  task_record record;
+  v_paths text[];
+  v_all_paths text[] := ARRAY[]::text[];
+  v_jobs jsonb := '[]'::jsonb;
+  path text;
+  current_user_id uuid;
+  rate_limit_record record;
+  max_calls_per_minute CONSTANT integer := 10;
+  max_tasks_per_call CONSTANT integer := 100;
+BEGIN
+  result.purged_count := 0;
+  result.attachment_paths := ARRAY[]::text[];
+  current_user_id := auth.uid();
+
+  IF p_project_id IS NULL THEN
+    RAISE EXCEPTION 'p_project_id is required';
+  END IF;
+
+  IF p_task_ids IS NULL OR array_length(p_task_ids, 1) IS NULL THEN
+    RETURN result;
+  END IF;
+
+  IF array_length(p_task_ids, 1) > max_tasks_per_call THEN
+    RAISE EXCEPTION 'Too many tasks in single request. Maximum: %', max_tasks_per_call;
+  END IF;
+
+  INSERT INTO public.purge_rate_limits (user_id, call_count, window_start)
+  VALUES (current_user_id, 1, now())
+  ON CONFLICT (user_id) DO UPDATE SET
+    call_count = CASE
+      WHEN purge_rate_limits.window_start < now() - interval '1 minute'
+      THEN 1
+      ELSE purge_rate_limits.call_count + 1
+    END,
+    window_start = CASE
+      WHEN purge_rate_limits.window_start < now() - interval '1 minute'
+      THEN now()
+      ELSE purge_rate_limits.window_start
+    END
+  RETURNING call_count INTO rate_limit_record;
+
+  IF rate_limit_record.call_count > max_calls_per_minute THEN
+    RAISE EXCEPTION 'Rate limit exceeded. Maximum % calls per minute', max_calls_per_minute;
+  END IF;
+
+  IF NOT public.user_has_project_access(p_project_id) THEN
+    RAISE EXCEPTION 'not authorized';
+  END IF;
+
+  SELECT p.owner_id INTO v_owner_id
+  FROM public.projects p
+  WHERE p.id = p_project_id;
+
+  IF v_owner_id IS NULL THEN
+    RAISE EXCEPTION 'project not found';
+  END IF;
+
+  FOR task_record IN
+    SELECT t.id AS task_id, t.attachments
+    FROM public.tasks t
+    WHERE t.project_id = p_project_id
+      AND t.id = ANY(p_task_ids)
+    FOR UPDATE OF t
+  LOOP
+    v_paths := public.attachment_object_paths(
+      v_owner_id,
+      p_project_id,
+      task_record.task_id,
+      task_record.attachments,
+      false
+    );
+
+    IF cardinality(v_paths) > 0 THEN
+      FOR path IN
+        SELECT object_path
+        FROM (SELECT DISTINCT unnest(v_paths) AS object_path) AS ordered_paths
+        ORDER BY object_path COLLATE "C"
+      LOOP
+        PERFORM pg_advisory_xact_lock(
+          hashtextextended('nanoflow:attachment:attachments:' || path, 0)
+        );
+      END LOOP;
+
+      v_all_paths := v_all_paths || v_paths;
+      SELECT v_jobs || COALESCE(jsonb_agg(jsonb_build_object(
+        'object_path', paths.object_path,
+        'owner_id', v_owner_id,
+        'project_id', p_project_id,
+        'task_id', task_record.task_id
+      )), '[]'::jsonb)
+        INTO v_jobs
+      FROM (SELECT DISTINCT unnest(v_paths) AS object_path) AS paths;
+    END IF;
+  END LOOP;
+
+  INSERT INTO public.task_tombstones (task_id, project_id, deleted_at, deleted_by)
+  SELECT purge_scope.task_id, p_project_id, now(), auth.uid()
+  FROM (
+    SELECT candidate.task_id
+    FROM (
+      SELECT t.id AS task_id
+      FROM public.tasks t
+      WHERE t.project_id = p_project_id
+        AND t.id = ANY(p_task_ids)
+
+      UNION
+
+      SELECT tt.task_id
+      FROM public.task_tombstones tt
+      WHERE tt.project_id = p_project_id
+        AND tt.task_id = ANY(p_task_ids)
+    ) AS candidate
+  ) AS purge_scope
+  ON CONFLICT (task_id)
+  DO UPDATE SET
+    project_id = EXCLUDED.project_id,
+    deleted_at = EXCLUDED.deleted_at,
+    deleted_by = EXCLUDED.deleted_by;
+
+  INSERT INTO public.connection_tombstones (connection_id, project_id, deleted_at, deleted_by)
+  SELECT c.id, c.project_id, now(), auth.uid()
+  FROM public.connections c
+  WHERE c.project_id = p_project_id
+    AND (c.source_id = ANY(p_task_ids) OR c.target_id = ANY(p_task_ids))
+  ON CONFLICT (connection_id)
+  DO UPDATE SET
+    project_id = EXCLUDED.project_id,
+    deleted_at = EXCLUDED.deleted_at,
+    deleted_by = EXCLUDED.deleted_by;
+
+  DELETE FROM public.connections c
+  WHERE c.project_id = p_project_id
+    AND (c.source_id = ANY(p_task_ids) OR c.target_id = ANY(p_task_ids));
+
+  WITH del AS (
+    DELETE FROM public.tasks t
+    WHERE t.project_id = p_project_id
+      AND t.id = ANY(p_task_ids)
+    RETURNING t.id
+  )
+  SELECT count(*) INTO result.purged_count FROM del;
+
+  IF jsonb_array_length(v_jobs) > 0 THEN
+    INSERT INTO public.attachment_cleanup_jobs (
+      bucket, object_path, owner_id, project_id, task_id
+    )
+    SELECT 'attachments',
+      jobs.value->>'object_path',
+      (jobs.value->>'owner_id')::uuid,
+      (jobs.value->>'project_id')::uuid,
+      (jobs.value->>'task_id')::uuid
+    FROM jsonb_array_elements(v_jobs) AS jobs(value)
+    ON CONFLICT (bucket, object_path) DO NOTHING;
+  END IF;
+
+  result.attachment_paths := COALESCE(v_all_paths, ARRAY[]::text[]);
+  RETURN result;
+END;
+$$;
+
+COMMENT ON FUNCTION public.purge_tasks_v3(uuid, uuid[]) IS
+  'Permanently deletes tasks and durably enqueues attachment cleanup jobs before returning.';
+
+-- SOURCE: 20261130165000_attachment_cleanup_dead_letter.sql
+-- Bound attachment cleanup retries and dead-letter exhausted jobs instead of
+-- retrying forever. The job remains inspectable via attempt_count/last_error;
+-- next_attempt_at = infinity prevents further claims.
+
+CREATE OR REPLACE FUNCTION public.fail_attachment_cleanup_job(
+  p_bucket text,
+  p_object_path text,
+  p_claim_token uuid,
+  p_error text
+)
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO 'pg_catalog', 'pg_temp'
+AS $$
+DECLARE
+  v_updated boolean := false;
+  v_message text := left(coalesce(nullif(btrim(p_error), ''), 'storage delete failed'), 1000);
+BEGIN
+  UPDATE public.attachment_cleanup_jobs AS jobs
+  SET attempt_count = jobs.attempt_count + 1,
+      next_attempt_at = CASE
+        WHEN jobs.attempt_count + 1 >= 10 THEN 'infinity'::timestamptz
+        ELSE now() + make_interval(secs => least(3600, (30 * power(2, least(jobs.attempt_count, 7)))::integer))
+      END,
+      locked_until = null,
+      claim_token = null,
+      last_error = CASE
+        WHEN jobs.attempt_count + 1 >= 10 THEN left('dead-letter: ' || v_message, 1000)
+        ELSE v_message
+      END,
+      updated_at = now()
+  WHERE jobs.bucket = p_bucket
+    AND jobs.object_path = p_object_path
+    AND jobs.claim_token = p_claim_token
+  RETURNING true INTO v_updated;
+  RETURN coalesce(v_updated, false);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.fail_attachment_cleanup_job(text, text, uuid, text)
+  FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.fail_attachment_cleanup_job(text, text, uuid, text)
+  TO service_role;
+
+COMMENT ON FUNCTION public.fail_attachment_cleanup_job(text, text, uuid, text) IS
+  'Releases a failed cleanup job with exponential backoff; after 10 attempts it is dead-lettered with next_attempt_at=infinity.';
+
+-- SOURCE: 20261130166000_project_owner_rls_deleted_at_convergence.sql
+-- RLS policies for tasks, connections, and task tombstones use
+-- user_is_project_owner(project_id). The helper must not treat a soft-deleted
+-- project as writable. SECURITY DEFINER and the existing ACL are preserved.
+
+CREATE OR REPLACE FUNCTION public.user_is_project_owner(p_project_id uuid)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path TO 'public', 'pg_catalog'
+AS $$
+  SELECT EXISTS (
+    SELECT 1
+    FROM public.projects p
+    WHERE p.id = p_project_id
+      AND p.owner_id = public.current_user_id()
+      AND p.deleted_at IS NULL
+  )
+$$;
+
+COMMENT ON FUNCTION public.user_is_project_owner(uuid) IS
+  'True only for the current owner of an active (not soft-deleted) project.';
+
+-- SOURCE: 20261130167000_project_scoped_graph_fk_convergence.sql
+-- Enforce same-project graph references at the database boundary. The unique
+-- index is required as the composite FK target; the existing single-column FKs
+-- are replaced so parent/connection endpoints cannot cross projects.
+
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '60s';
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_tasks_id_project_id
+  ON public.tasks (id, project_id);
+
+ALTER TABLE public.tasks
+  DROP CONSTRAINT IF EXISTS tasks_parent_id_fkey;
+ALTER TABLE public.tasks
+  ADD CONSTRAINT tasks_parent_project_fkey
+  FOREIGN KEY (parent_id, project_id)
+  REFERENCES public.tasks (id, project_id)
+  ON DELETE SET NULL (parent_id)
+  NOT VALID;
+
+ALTER TABLE public.connections
+  DROP CONSTRAINT IF EXISTS connections_source_id_fkey;
+ALTER TABLE public.connections
+  DROP CONSTRAINT IF EXISTS connections_target_id_fkey;
+ALTER TABLE public.connections
+  ADD CONSTRAINT connections_source_project_fkey
+  FOREIGN KEY (source_id, project_id)
+  REFERENCES public.tasks (id, project_id)
+  ON DELETE CASCADE
+  NOT VALID;
+ALTER TABLE public.connections
+  ADD CONSTRAINT connections_target_project_fkey
+  FOREIGN KEY (target_id, project_id)
+  REFERENCES public.tasks (id, project_id)
+  ON DELETE CASCADE
+  NOT VALID;
+
+ALTER TABLE public.tasks
+  VALIDATE CONSTRAINT tasks_parent_project_fkey;
+ALTER TABLE public.connections
+  VALIDATE CONSTRAINT connections_source_project_fkey;
+ALTER TABLE public.connections
+  VALIDATE CONSTRAINT connections_target_project_fkey;
+
+COMMENT ON CONSTRAINT tasks_parent_project_fkey ON public.tasks IS
+  'Parent task must belong to the same project.';
+COMMENT ON CONSTRAINT connections_source_project_fkey ON public.connections IS
+  'Connection source must belong to the connection project.';
+COMMENT ON CONSTRAINT connections_target_project_fkey ON public.connections IS
+  'Connection target must belong to the connection project.';
+
+-- SOURCE: 20261130168000_widget_black_box_receipt_retention.sql
+-- Bound the widget black-box action receipt table, which currently has an
+-- expires_at column but no retention job. This mirrors the focus receipt
+-- cleanup: 5000 rows per invocation, SKIP LOCKED, postgres-owned cron only.
+
+CREATE OR REPLACE FUNCTION public.cleanup_widget_black_box_action_receipts(
+  p_batch_size integer DEFAULT 5000
+)
+RETURNS integer
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO ''
+AS $$
+DECLARE
+  v_deleted integer := 0;
+BEGIN
+  IF p_batch_size IS NULL OR p_batch_size < 1 OR p_batch_size > 10000 THEN
+    RAISE EXCEPTION 'black-box receipt batch size must be between 1 and 10000'
+      USING ERRCODE = '22023';
+  END IF;
+
+  WITH expired AS MATERIALIZED (
+    SELECT receipts.ctid
+    FROM public.widget_black_box_action_receipts AS receipts
+    WHERE receipts.expires_at <= pg_catalog.clock_timestamp()
+    ORDER BY receipts.expires_at, receipts.operation_id
+    FOR UPDATE OF receipts SKIP LOCKED
+    LIMIT p_batch_size
+  ),
+  deleted AS (
+    DELETE FROM public.widget_black_box_action_receipts AS receipts
+    WHERE receipts.ctid IN (SELECT ctid FROM expired)
+    RETURNING 1
+  )
+  SELECT count(*)::integer INTO v_deleted FROM deleted;
+
+  RETURN v_deleted;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.cleanup_widget_black_box_action_receipts(integer)
+  FROM PUBLIC, anon, authenticated, service_role;
+
+COMMENT ON FUNCTION public.cleanup_widget_black_box_action_receipts(integer) IS
+  'Deletes at most the requested batch of expired black-box action receipts.';
+
+DO $schedule$
+BEGIN
+  IF to_regclass('cron.job') IS NULL THEN
+    RAISE NOTICE 'pg_cron unavailable; black-box receipt cleanup schedule skipped';
+    RETURN;
+  END IF;
+  IF EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'nanoflow-cleanup-widget-black-box-receipts') THEN
+    PERFORM cron.unschedule('nanoflow-cleanup-widget-black-box-receipts');
+  END IF;
+  PERFORM cron.schedule(
+    'nanoflow-cleanup-widget-black-box-receipts',
+    '55 3 * * *',
+    'SELECT public.cleanup_widget_black_box_action_receipts();'
+  );
+END;
+$schedule$;
+
+-- FINAL CONVERGENCE: December 1 graph/CAS and replay recovery terminal state.
+-- Static functions were read back after tested forward migrations over exact
+-- production preimages. Historical dynamic implementation patches are not replayed here.
+ALTER TABLE public.sync_operation_log ADD COLUMN IF NOT EXISTS replay_identity_digest text;
+COMMENT ON COLUMN public.sync_operation_log.replay_identity_digest IS
+  'v2 SHA256 binding owner, unchanged operation UUID, entity kind/id and stable logical payload. NULL legacy identities require proof before replay.';
+ALTER TABLE public.sync_command_log ADD COLUMN IF NOT EXISTS domain_retry_generation SMALLINT NOT NULL DEFAULT 0
+  CHECK (domain_retry_generation BETWEEN 0 AND 7);
+ALTER TABLE public.sync_command_domain_apply_log
+  ADD COLUMN IF NOT EXISTS attempt_count SMALLINT NOT NULL DEFAULT 1 CHECK (attempt_count BETWEEN 1 AND 8),
+  ADD COLUMN IF NOT EXISTS attempt_history JSONB NOT NULL DEFAULT '[]'::jsonb
+    CHECK (jsonb_typeof(attempt_history) = 'array' AND jsonb_array_length(attempt_history) <= 8);
+
+
+-- Tested prevent_tombstoned_task_writes source postimage (blank-line whitespace normalized on emission); body MD5 635ffecd8c95425c5f9c190babdfbaa7.
+CREATE OR REPLACE FUNCTION public.prevent_tombstoned_task_writes()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'pg_temp'
+AS $$
+DECLARE
+  v_previous_id uuid;
+BEGIN
+  IF TG_OP = 'UPDATE' THEN
+    v_previous_id := OLD.id;
+  END IF;
+
+  -- Fence both IDs so an UPDATE cannot evade an existing tombstone by changing ID.
+  IF EXISTS (
+    SELECT 1 FROM public.task_tombstones tt
+    WHERE tt.task_id = NEW.id OR tt.task_id = v_previous_id
+  ) THEN
+    IF TG_OP = 'UPDATE'
+      AND OLD.parent_id IS NOT NULL AND NEW.parent_id IS NULL
+      AND (to_jsonb(NEW) - 'parent_id' - 'updated_at')
+        IS NOT DISTINCT FROM (to_jsonb(OLD) - 'parent_id' - 'updated_at')
+      -- SECURITY DEFINER sees the real table, including rows hidden by client RLS.
+      -- A genuine ON DELETE action sees its already-deleted referenced row absent.
+      AND NOT EXISTS (SELECT 1 FROM public.tasks parent WHERE parent.id = OLD.parent_id)
+    THEN
+      -- Ignore client timestamp input. The canonical later BEFORE UPDATE trigger
+      -- stamps NOW(), and the unchanged AFTER UPDATE audit records the detach.
+      NEW.updated_at := OLD.updated_at;
+      RETURN NEW;
+    END IF;
+    RETURN NULL;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+ALTER FUNCTION public.prevent_tombstoned_task_writes() OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.prevent_tombstoned_task_writes() FROM PUBLIC,anon,authenticated,service_role;
+
+-- Tested sync_delete_project__unguarded_20260628 source postimage (blank-line whitespace normalized on emission); body MD5 68a78511151e785b4777b25554b9b5bc.
+CREATE OR REPLACE FUNCTION public.sync_delete_project__unguarded_20260628(payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'pg_temp'
+AS $$
+DECLARE
+  v_user UUID := auth.uid();
+  v_op_id UUID := (payload->>'operation_id')::UUID;
+  v_protocol INTEGER := COALESCE((payload->>'protocol_version')::INTEGER, 0);
+  v_base_updated TIMESTAMPTZ;
+  v_baseline_reason TEXT;
+  v_client_epoch BIGINT := COALESCE((payload->>'deployment_epoch')::BIGINT, 0);
+  v_deployment_target TEXT := payload->>'deployment_target';
+  v_client_git TEXT := payload->>'client_git_sha';
+  v_client_origin TEXT := payload->>'client_origin';
+  v_payload_digest TEXT := encode(extensions.digest(payload::TEXT, 'sha256'), 'hex');
+  v_project_id UUID := (payload->>'project_id')::UUID;
+  v_min_protocol INTEGER;
+  v_min_epoch BIGINT;
+  v_existing_owner UUID;
+  v_existing_updated TIMESTAMPTZ;
+  v_existing_deleted TIMESTAMPTZ;
+  v_replay_result JSONB;
+  v_result JSONB;
+  v_written_updated TIMESTAMPTZ;
+BEGIN
+  IF v_user IS NULL OR v_op_id IS NULL OR v_project_id IS NULL THEN
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'missing required fields');
+  END IF;
+
+  v_replay_result := public.sync_resolve_operation_replay(v_op_id, v_user, payload);
+  IF v_replay_result IS NOT NULL THEN
+    RETURN v_replay_result;
+  END IF;
+
+  SELECT min_protocol_version, deployment_epoch INTO v_min_protocol, v_min_epoch
+    FROM public.sync_protocol_state WHERE scope = 'global';
+  IF v_protocol < COALESCE(v_min_protocol, 1) OR v_client_epoch < COALESCE(v_min_epoch, 0) THEN
+    v_result := jsonb_build_object(
+      'status', 'client-version-rejected',
+      'reason', CASE
+        WHEN v_protocol < COALESCE(v_min_protocol, 1) THEN 'protocol_version_below_min'
+        ELSE 'deployment_epoch_below_min'
+      END,
+      'minProtocolVersion', v_min_protocol,
+      'deploymentEpoch', COALESCE(v_min_epoch, 0)
+    );
+    INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+      status, reject_reason, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin,
+      payload_digest, result_payload)
+    VALUES (v_op_id, v_user, 'project-delete', v_project_id, 'client-version-rejected',
+      v_result->>'reason', v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin,
+      v_payload_digest, v_result);
+    RETURN v_result;
+  END IF;
+
+  SELECT owner_id, updated_at, deleted_at
+    INTO v_existing_owner, v_existing_updated, v_existing_deleted
+    FROM public.projects
+    WHERE id = v_project_id
+    FOR UPDATE;
+
+  IF NOT FOUND THEN
+    v_result := jsonb_build_object(
+      'status', 'applied',
+      'operation_id', v_op_id,
+      'project_id', v_project_id,
+      'deleted_count', 0
+    );
+  ELSE
+    IF v_existing_owner IS DISTINCT FROM v_user THEN
+      v_result := jsonb_build_object('status', 'unauthorized', 'reason', 'project_not_owned');
+      INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+        status, reject_reason, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin,
+        payload_digest, result_payload)
+      VALUES (v_op_id, v_user, 'project-delete', v_project_id, 'unauthorized',
+        'project_not_owned', v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin,
+        v_payload_digest, v_result);
+      RETURN v_result;
+    END IF;
+
+    -- Parse only after owner and row-lock checks. Deleted/absent rows remain no-ops.
+    IF v_existing_deleted IS NULL THEN
+      IF payload->'base_updated_at' IS NULL
+        OR payload->'base_updated_at' = 'null'::jsonb
+        OR (jsonb_typeof(payload->'base_updated_at') = 'string'
+          AND btrim(payload->>'base_updated_at') = '') THEN
+        v_baseline_reason := 'missing_base_updated_at';
+      ELSIF jsonb_typeof(payload->'base_updated_at') <> 'string'
+        OR btrim(payload->>'base_updated_at') !~
+          '^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,6})?([Zz]|[+-][0-9]{2}(:[0-9]{2})?)$' THEN
+        v_baseline_reason := 'invalid_base_updated_at';
+      ELSE
+        BEGIN
+          v_base_updated := (payload->>'base_updated_at')::timestamptz;
+          IF NOT isfinite(v_base_updated) THEN
+            v_baseline_reason := 'invalid_base_updated_at';
+          END IF;
+        EXCEPTION WHEN invalid_datetime_format OR datetime_field_overflow OR invalid_text_representation OR invalid_time_zone_displacement_value THEN
+          v_baseline_reason := 'invalid_base_updated_at';
+        END;
+      END IF;
+    END IF;
+
+    IF v_baseline_reason IS NOT NULL THEN
+      v_result := jsonb_build_object(
+        'status', 'remote-newer',
+        'operation_id', v_op_id,
+        'project_id', v_project_id,
+        'remote_updated_at', v_existing_updated,
+        'reason', v_baseline_reason
+      );
+      INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+        status, reject_reason, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin,
+        payload_digest, result_payload)
+      VALUES (v_op_id, v_user, 'project-delete', v_project_id, 'remote-newer',
+        v_baseline_reason, v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin,
+        v_payload_digest, v_result);
+      RETURN v_result;
+    END IF;
+
+    IF v_existing_deleted IS NULL AND v_base_updated IS DISTINCT FROM v_existing_updated THEN
+      v_result := jsonb_build_object(
+        'status', 'remote-newer',
+        'operation_id', v_op_id,
+        'project_id', v_project_id,
+        'remote_updated_at', v_existing_updated,
+        'reason', 'cas_mismatch'
+      );
+      INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+        status, reject_reason, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin,
+        payload_digest, result_payload)
+      VALUES (v_op_id, v_user, 'project-delete', v_project_id, 'remote-newer',
+        'cas_mismatch', v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin,
+        v_payload_digest, v_result);
+      RETURN v_result;
+    END IF;
+
+    IF v_existing_deleted IS NULL THEN
+      PERFORM public.soft_delete_project(v_project_id);
+      SELECT updated_at INTO v_written_updated FROM public.projects WHERE id = v_project_id;
+    ELSE
+      v_written_updated := v_existing_updated;
+    END IF;
+
+    v_result := jsonb_build_object(
+      'status', 'applied',
+      'operation_id', v_op_id,
+      'project_id', v_project_id,
+      'updated_at', v_written_updated
+    );
+  END IF;
+
+  INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+    status, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin,
+    payload_digest, result_payload)
+  VALUES (v_op_id, v_user, 'project-delete', v_project_id, 'applied',
+    v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin,
+    v_payload_digest, v_result);
+
+  RETURN v_result;
+END;
+$$;
+ALTER FUNCTION public.sync_delete_project__unguarded_20260628(jsonb) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.sync_delete_project__unguarded_20260628(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+
+-- Tested sync_rpc_replay_identity source postimage (blank-line whitespace normalized on emission); body MD5 09004f3cb857dd1f8ccc37af8fba402b.
+CREATE OR REPLACE FUNCTION public.sync_rpc_replay_identity(p_operation_id uuid, p_user_id uuid, p_payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ IMMUTABLE PARALLEL SAFE
+ SET search_path TO 'pg_catalog', 'public', 'extensions', 'pg_temp'
+AS $$
+DECLARE v_kind text; v_id text; v_shapes integer:=0; v_key text;
+BEGIN
+  IF p_operation_id IS NULL OR p_user_id IS NULL OR jsonb_typeof(p_payload) IS DISTINCT FROM 'object' THEN RETURN NULL; END IF;
+  FOREACH v_key IN ARRAY ARRAY['task','connection','entry','project','focus_session','routine_task','routine_completion','preferences'] LOOP
+    IF p_payload ? v_key THEN v_shapes:=v_shapes+1; END IF;
+  END LOOP;
+  IF v_shapes>1 THEN RETURN NULL; END IF;
+  IF p_payload ? 'task' THEN v_kind:='task'; v_id:=p_payload #>> '{task,id}';
+  ELSIF p_payload ? 'connection' THEN v_kind:='connection'; v_id:=p_payload #>> '{connection,id}';
+  ELSIF p_payload ? 'entry' THEN v_kind:='blackbox'; v_id:=p_payload #>> '{entry,id}';
+  ELSIF p_payload ? 'project' THEN v_kind:='project'; v_id:=p_payload #>> '{project,id}';
+  ELSIF p_payload ? 'focus_session' THEN v_kind:='focus-session'; v_id:=p_payload #>> '{focus_session,id}';
+  ELSIF p_payload ? 'routine_task' THEN v_kind:='routine-task'; v_id:=p_payload #>> '{routine_task,id}';
+  ELSIF p_payload ? 'routine_completion' THEN v_kind:='routine-completion'; v_id:=p_payload #>> '{routine_completion,id}';
+  ELSIF p_payload ? 'preferences' THEN v_kind:='user-preferences'; v_id:=p_payload->>'user_id';
+  ELSIF p_payload ? 'task_ids' THEN v_kind:='task-delete'; v_id:=p_payload->>'project_id';
+  ELSIF p_payload ? 'project_id' THEN v_kind:='project-delete'; v_id:=p_payload->>'project_id';
+  ELSE RETURN NULL;
+  END IF;
+  IF NULLIF(v_id,'') IS NULL THEN RETURN NULL; END IF;
+  RETURN jsonb_build_object('version',2,'operation_id',p_operation_id,'user_id',p_user_id,
+    'entity_type',v_kind,'entity_id',v_id::uuid,
+    'logical_payload_digest',public.sync_rpc_replay_payload_digest(p_payload));
+END;
+$$;
+ALTER FUNCTION public.sync_rpc_replay_identity(uuid,uuid,jsonb) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.sync_rpc_replay_identity(uuid,uuid,jsonb) FROM PUBLIC,anon,authenticated,service_role;
+
+-- Tested sync_operation_log_fill_payload_digest source postimage (blank-line whitespace normalized on emission); body MD5 596c5103c6304cf62b51dbd961e527fb.
+CREATE OR REPLACE FUNCTION public.sync_operation_log_fill_payload_digest()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+AS $$
+DECLARE v_context jsonb:=NULLIF(current_setting('app.replay_identity_context',true),'')::jsonb;
+BEGIN
+  -- A transaction-local GUC survives earlier RPC calls. Only this operation,
+  -- owner and entity may consume the current context, once.
+  IF v_context->>'operation_id'=NEW.operation_id::text AND v_context->>'user_id'=NEW.user_id::text THEN
+    IF v_context->>'entity_type' IS DISTINCT FROM NEW.entity_type
+      OR v_context->>'entity_id' IS DISTINCT FROM NEW.entity_id::text THEN
+      RAISE EXCEPTION 'receipt entity does not match the bound replay identity' USING ERRCODE='22023';
+    END IF;
+    NEW.payload_digest:=COALESCE(NEW.payload_digest,v_context->>'payload_digest');
+    NEW.replay_payload_digest:=COALESCE(NEW.replay_payload_digest,v_context->>'logical_payload_digest');
+    NEW.replay_identity_digest:=COALESCE(NEW.replay_identity_digest,v_context->>'identity_digest');
+    PERFORM set_config('app.replay_identity_context','',true);
+    PERFORM set_config('app.payload_digest','',true);
+    PERFORM set_config('app.replay_payload_digest','',true);
+  END IF;
+  RETURN NEW;
+END;
+$$;
+ALTER FUNCTION public.sync_operation_log_fill_payload_digest() OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.sync_operation_log_fill_payload_digest() FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_operation_log_fill_payload_digest() TO "service_role";
+
+-- Tested sync_resolve_operation_replay source postimage (blank-line whitespace normalized on emission); body MD5 ee4da1c6c51f031cddc349d0b8fc6604.
+CREATE OR REPLACE FUNCTION public.sync_resolve_operation_replay(p_operation_id uuid, p_user_id uuid, p_payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'public', 'extensions', 'pg_temp'
+AS $$
+DECLARE
+  v_payload_digest text:=encode(extensions.digest(p_payload::text,'sha256'),'hex');
+  v_identity jsonb; v_replay_payload_digest text; v_identity_digest text;
+  v_log_existing public.sync_operation_log%ROWTYPE;
+BEGIN
+  -- Clear inherited context even on validation failures and early replay returns.
+  PERFORM set_config('app.replay_identity_context','',true);
+  PERFORM set_config('app.payload_digest','',true);
+  PERFORM set_config('app.replay_payload_digest','',true);
+  IF p_user_id IS NULL OR p_user_id IS DISTINCT FROM auth.uid() THEN
+    RETURN jsonb_build_object('status','unauthorized','reason','no_or_mismatched_auth','operation_id',p_operation_id);
+  END IF;
+  IF p_operation_id IS NULL OR NULLIF(p_payload->>'operation_id','')::uuid IS DISTINCT FROM p_operation_id THEN
+    RETURN jsonb_build_object('status','unauthorized','reason','missing_or_mismatched_operation_id','operation_id',p_operation_id);
+  END IF;
+  v_identity:=public.sync_rpc_replay_identity(p_operation_id,p_user_id,p_payload);
+  IF v_identity IS NULL THEN
+    RETURN jsonb_build_object('status','reconciliation-pending','reason','mutation_identity_unproven',
+      'operation_id',p_operation_id,'decision','preserve-local-operation');
+  END IF;
+  v_replay_payload_digest:=v_identity->>'logical_payload_digest';
+  v_identity_digest:=encode(extensions.digest(v_identity::text,'sha256'),'hex');
+  -- Task wrappers already hold an entity lock. Never wait on an operation lock
+  -- while holding it: another wrapper may hold the operation and need the entity.
+  IF NOT pg_catalog.pg_try_advisory_xact_lock(pg_catalog.hashtextextended(p_operation_id::text,0)) THEN
+    RETURN jsonb_build_object('status','reconciliation-pending','reason','operation_in_progress',
+      'operation_id',p_operation_id,'decision','preserve-local-operation');
+  END IF;
+  SELECT * INTO v_log_existing FROM public.sync_operation_log WHERE operation_id=p_operation_id;
+  IF NOT FOUND THEN
+    PERFORM set_config('app.replay_identity_context',
+      (v_identity||jsonb_build_object('payload_digest',v_payload_digest,'identity_digest',v_identity_digest))::text,true);
+    PERFORM set_config('app.payload_digest',v_payload_digest,true);
+    PERFORM set_config('app.replay_payload_digest',v_replay_payload_digest,true);
+    RETURN NULL;
+  END IF;
+  IF v_log_existing.user_id IS DISTINCT FROM p_user_id THEN
+    RETURN jsonb_build_object('status','unauthorized','reason','operation_id owned by other user','operation_id',p_operation_id);
+  END IF;
+  IF v_log_existing.entity_type IS DISTINCT FROM v_identity->>'entity_type'
+    OR v_log_existing.entity_id IS DISTINCT FROM (v_identity->>'entity_id')::uuid THEN
+    RETURN jsonb_build_object('status','unauthorized','reason','operation_id_entity_mismatch','operation_id',p_operation_id);
+  END IF;
+  IF(v_log_existing.replay_payload_digest IS NOT NULL AND v_log_existing.replay_payload_digest IS DISTINCT FROM v_replay_payload_digest)
+    OR(v_log_existing.replay_identity_digest IS NOT NULL AND v_log_existing.replay_identity_digest IS DISTINCT FROM v_identity_digest) THEN
+    RETURN jsonb_build_object('status','unauthorized','reason','operation_id_payload_mismatch','operation_id',p_operation_id,
+      'existing_payload_digest',v_log_existing.replay_payload_digest,'payload_digest',v_replay_payload_digest);
+  END IF;
+  IF v_log_existing.replay_payload_digest IS NULL AND v_log_existing.replay_identity_digest IS NULL
+    AND(v_log_existing.payload_digest IS NULL OR v_log_existing.payload_digest IS DISTINCT FROM v_payload_digest) THEN
+    RETURN jsonb_build_object('status','reconciliation-pending','reason','legacy_receipt_identity_unproven',
+      'operation_id',p_operation_id,'decision','preserve-local-operation','reconciliation_required',true,
+      'existing_payload_digest',v_log_existing.payload_digest,'payload_digest',v_payload_digest,
+      'replay_payload_digest',v_replay_payload_digest);
+  END IF;
+  -- Ratchet only proven rows, preserving the original result and raw digest.
+  UPDATE public.sync_operation_log
+    SET replay_payload_digest=COALESCE(replay_payload_digest,v_replay_payload_digest),
+        replay_identity_digest=COALESCE(replay_identity_digest,v_identity_digest)
+    WHERE operation_id=p_operation_id AND user_id=p_user_id
+      AND(replay_payload_digest IS NULL OR replay_identity_digest IS NULL);
+  RETURN COALESCE(v_log_existing.result_payload,
+    jsonb_build_object('status',v_log_existing.status,'reason',v_log_existing.reject_reason));
+END;
+$$;
+ALTER FUNCTION public.sync_resolve_operation_replay(uuid,uuid,jsonb) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.sync_resolve_operation_replay(uuid,uuid,jsonb) FROM PUBLIC,anon,authenticated,service_role;
+
+-- Tested sync_upsert_focus_session source postimage (blank-line whitespace normalized on emission); body MD5 e4d3b628b8b6cde57b36f73edd9bd7c7.
+CREATE OR REPLACE FUNCTION public.sync_upsert_focus_session(payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'public', 'extensions', 'pg_temp'
+AS $$
+declare
+  v_user uuid := auth.uid();
+  v_op_id uuid := (payload->>'operation_id')::uuid;
+  v_protocol integer := coalesce((payload->>'protocol_version')::integer,0);
+  v_client_epoch bigint := coalesce((payload->>'deployment_epoch')::bigint,0);
+  v_deployment_target text := payload->>'deployment_target';
+  v_client_git text := payload->>'client_git_sha';
+  v_client_origin text := payload->>'client_origin';
+  v_record jsonb := coalesce(payload->'focus_session','{}'::jsonb);
+  v_session_id uuid := (v_record->>'id')::uuid;
+  v_target_user uuid := (v_record->>'user_id')::uuid;
+  v_session_state jsonb := coalesce(v_record->'session_state','{}'::jsonb);
+  v_payload_digest text := encode(extensions.digest(payload::text,'sha256'),'hex');
+  v_min_protocol integer;
+  v_min_epoch bigint;
+  v_log_existing record;
+  v_result jsonb;
+  v_started_at timestamptz;
+  v_ended_at timestamptz;
+  v_local_updated timestamptz;
+  v_local_saved_at timestamptz;
+  v_existing_owner uuid;
+  v_existing_updated timestamptz;
+  v_existing_saved_at timestamptz;
+  v_written_updated timestamptz;
+  v_is_stale boolean := false;
+  v_identity_replay_result JSONB;
+BEGIN
+  v_identity_replay_result:=public.sync_resolve_operation_replay(v_op_id,v_user,payload);
+  IF v_identity_replay_result IS NOT NULL THEN RETURN v_identity_replay_result; END IF;
+  if v_user is null then return jsonb_build_object('status','unauthorized','reason','no auth'); end if;
+  if v_op_id is null or v_session_id is null or v_target_user is null or v_target_user is distinct from v_user then
+    return jsonb_build_object('status','unauthorized','reason','missing_or_mismatched_user');
+  end if;
+  if jsonb_typeof(v_session_state) is distinct from 'object' then
+    return jsonb_build_object('status','unauthorized','reason','invalid_focus_session');
+  end if;
+  v_started_at := coalesce(nullif(v_record->>'started_at','')::timestamptz,now());
+  v_ended_at := nullif(v_record->>'ended_at','')::timestamptz;
+  v_local_updated := coalesce(nullif(v_record->>'updated_at','')::timestamptz,now());
+  v_local_saved_at := nullif(v_record #>> '{session_state,savedAt}','')::timestamptz;
+  perform pg_advisory_xact_lock(hashtext('sync_upsert_focus_session'),hashtext(v_session_id::text));
+  perform set_config('app.payload_digest',v_payload_digest,true);
+  select user_id,payload_digest,result_payload,status,reject_reason into v_log_existing
+  from public.sync_operation_log where operation_id=v_op_id;
+  if found then
+    if v_log_existing.user_id <> v_user then return jsonb_build_object('status','unauthorized','reason','operation_id owned by other user'); end if;
+    if v_log_existing.payload_digest is not null and v_log_existing.payload_digest is distinct from v_payload_digest then
+      return jsonb_build_object('status','unauthorized','reason','operation_id_payload_mismatch','operation_id',v_op_id,'existing_payload_digest',v_log_existing.payload_digest,'payload_digest',v_payload_digest);
+    end if;
+    return coalesce(v_log_existing.result_payload,jsonb_build_object('status',v_log_existing.status,'reason',v_log_existing.reject_reason));
+  end if;
+  select min_protocol_version,deployment_epoch into v_min_protocol,v_min_epoch from public.sync_protocol_state where scope='global';
+  if v_protocol < coalesce(v_min_protocol,1) or v_client_epoch < coalesce(v_min_epoch,0) then
+    v_result := jsonb_build_object('status','client-version-rejected','reason',case when v_protocol < coalesce(v_min_protocol,1) then 'protocol_version_below_min' else 'deployment_epoch_below_min' end,'minProtocolVersion',v_min_protocol,'deploymentEpoch',coalesce(v_min_epoch,0));
+    insert into public.sync_operation_log(operation_id,user_id,entity_type,entity_id,status,reject_reason,protocol_version,deployment_epoch,deployment_target,client_git_sha,client_origin,payload_digest,result_payload)
+    values(v_op_id,v_user,'focus-session',v_session_id,'client-version-rejected',v_result->>'reason',v_protocol,v_client_epoch,v_deployment_target,v_client_git,v_client_origin,v_payload_digest,v_result);
+    return v_result;
+  end if;
+  select user_id,updated_at,nullif(session_state->>'savedAt','')::timestamptz into v_existing_owner,v_existing_updated,v_existing_saved_at
+  from public.focus_sessions where id=v_session_id for update;
+  if v_existing_owner is not null and v_existing_owner is distinct from v_user then
+    v_result := jsonb_build_object('status','unauthorized','reason','focus_session_owned_by_other_user');
+    insert into public.sync_operation_log(operation_id,user_id,entity_type,entity_id,status,reject_reason,protocol_version,deployment_epoch,deployment_target,client_git_sha,client_origin,payload_digest,result_payload)
+    values(v_op_id,v_user,'focus-session',v_session_id,'unauthorized','focus_session_owned_by_other_user',v_protocol,v_client_epoch,v_deployment_target,v_client_git,v_client_origin,v_payload_digest,v_result);
+    return v_result;
+  end if;
+  if v_existing_owner=v_user and greatest(v_existing_updated,coalesce(v_existing_saved_at,v_existing_updated)) > greatest(v_local_updated,coalesce(v_local_saved_at,v_local_updated)) then
+    v_is_stale := true; v_written_updated := v_existing_updated;
+  else
+    insert into public.focus_sessions as sessions(id,user_id,started_at,ended_at,session_state,updated_at)
+    values(v_session_id,v_target_user,v_started_at,v_ended_at,v_session_state,v_local_updated)
+    ON CONFLICT (id) DO UPDATE SET started_at = EXCLUDED.started_at, ended_at = EXCLUDED.ended_at, session_state = EXCLUDED.session_state, updated_at = EXCLUDED.updated_at WHERE sessions.user_id = v_user
+    RETURNING sessions.updated_at INTO v_written_updated;
+  IF NOT FOUND THEN
+    v_result := jsonb_build_object('status', 'unauthorized', 'reason', 'focus_session_owned_by_other_user');
+    INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id, status, reject_reason, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin, payload_digest, result_payload)
+    VALUES (v_op_id, v_user, 'focus-session', v_session_id, 'unauthorized', 'focus_session_owned_by_other_user', v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin, v_payload_digest, v_result);
+    RETURN v_result;
+  END IF;
+  end if;
+  v_result := jsonb_build_object('status','applied','operation_id',v_op_id,'focus_session_id',v_session_id,'updated_at',v_written_updated,'stale_payload',v_is_stale);
+  insert into public.sync_operation_log(operation_id,user_id,entity_type,entity_id,status,protocol_version,deployment_epoch,deployment_target,client_git_sha,client_origin,payload_digest,result_payload)
+  values(v_op_id,v_user,'focus-session',v_session_id,'applied',v_protocol,v_client_epoch,v_deployment_target,v_client_git,v_client_origin,v_payload_digest,v_result);
+  return v_result;
+end;
+$$;
+ALTER FUNCTION public.sync_upsert_focus_session(jsonb) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.sync_upsert_focus_session(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_upsert_focus_session(jsonb) TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.sync_upsert_focus_session(jsonb) TO "service_role";
+
+-- Tested sync_upsert_routine_task source postimage (blank-line whitespace normalized on emission); body MD5 98f34e7abe6b655c396803aa7a1f22b3.
+CREATE OR REPLACE FUNCTION public.sync_upsert_routine_task(payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'public', 'extensions', 'pg_temp'
+AS $$
+declare
+  v_user uuid := auth.uid();
+  v_op_id uuid := (payload->>'operation_id')::uuid;
+  v_protocol integer := coalesce((payload->>'protocol_version')::integer,0);
+  v_client_epoch bigint := coalesce((payload->>'deployment_epoch')::bigint,0);
+  v_deployment_target text := payload->>'deployment_target';
+  v_client_git text := payload->>'client_git_sha';
+  v_client_origin text := payload->>'client_origin';
+  v_target_user uuid := (payload->>'user_id')::uuid;
+  v_task jsonb := coalesce(payload->'routine_task','{}'::jsonb);
+  v_task_id uuid := (v_task->>'id')::uuid;
+  v_title text := nullif(v_task->>'title','');
+  v_payload_digest text := encode(extensions.digest(payload::text,'sha256'),'hex');
+  v_min_protocol integer; v_min_epoch bigint; v_log_existing record; v_result jsonb;
+  v_max_times_per_day integer; v_is_enabled boolean; v_local_updated_text text; v_local_updated timestamptz;
+  v_existing_owner uuid; v_existing_updated timestamptz; v_written_updated timestamptz; v_is_stale boolean := false;
+  v_identity_replay_result JSONB;
+BEGIN
+  v_identity_replay_result:=public.sync_resolve_operation_replay(v_op_id,v_user,payload);
+  IF v_identity_replay_result IS NOT NULL THEN RETURN v_identity_replay_result; END IF;
+  if v_user is null then return jsonb_build_object('status','unauthorized','reason','no auth'); end if;
+  if v_op_id is null or v_task_id is null or v_target_user is null or v_target_user is distinct from v_user then
+    return jsonb_build_object('status','unauthorized','reason','missing_or_mismatched_user');
+  end if;
+  if v_title is null then return jsonb_build_object('status','unauthorized','reason','invalid_routine_task'); end if;
+  v_max_times_per_day := coalesce((v_task->>'max_times_per_day')::integer,1);
+  v_is_enabled := coalesce((v_task->>'is_enabled')::boolean,true);
+  v_local_updated_text := nullif(v_task->>'updated_at','');
+  v_local_updated := coalesce(v_local_updated_text::timestamptz,now());
+  perform pg_advisory_xact_lock(hashtext('sync_upsert_routine_task'),hashtext(v_task_id::text));
+  perform set_config('app.payload_digest',v_payload_digest,true);
+  select user_id,payload_digest,result_payload,status,reject_reason into v_log_existing from public.sync_operation_log where operation_id=v_op_id;
+  if found then
+    if v_log_existing.user_id <> v_user then return jsonb_build_object('status','unauthorized','reason','operation_id owned by other user'); end if;
+    if v_log_existing.payload_digest is not null and v_log_existing.payload_digest is distinct from v_payload_digest then return jsonb_build_object('status','unauthorized','reason','operation_id_payload_mismatch','operation_id',v_op_id,'existing_payload_digest',v_log_existing.payload_digest,'payload_digest',v_payload_digest); end if;
+    return coalesce(v_log_existing.result_payload,jsonb_build_object('status',v_log_existing.status,'reason',v_log_existing.reject_reason));
+  end if;
+  select min_protocol_version,deployment_epoch into v_min_protocol,v_min_epoch from public.sync_protocol_state where scope='global';
+  if v_protocol < coalesce(v_min_protocol,1) or v_client_epoch < coalesce(v_min_epoch,0) then
+    v_result := jsonb_build_object('status','client-version-rejected','reason',case when v_protocol < coalesce(v_min_protocol,1) then 'protocol_version_below_min' else 'deployment_epoch_below_min' end,'minProtocolVersion',v_min_protocol,'deploymentEpoch',coalesce(v_min_epoch,0));
+    insert into public.sync_operation_log(operation_id,user_id,entity_type,entity_id,status,reject_reason,protocol_version,deployment_epoch,deployment_target,client_git_sha,client_origin,payload_digest,result_payload)
+    values(v_op_id,v_user,'routine-task',v_task_id,'client-version-rejected',v_result->>'reason',v_protocol,v_client_epoch,v_deployment_target,v_client_git,v_client_origin,v_payload_digest,v_result);
+    return v_result;
+  end if;
+  select user_id,updated_at into v_existing_owner,v_existing_updated from public.routine_tasks where id=v_task_id for update;
+  if v_existing_owner is not null and v_existing_owner is distinct from v_user then
+    v_result := jsonb_build_object('status','unauthorized','reason','routine_task_owned_by_other_user');
+    insert into public.sync_operation_log(operation_id,user_id,entity_type,entity_id,status,reject_reason,protocol_version,deployment_epoch,deployment_target,client_git_sha,client_origin,payload_digest,result_payload)
+    values(v_op_id,v_user,'routine-task',v_task_id,'unauthorized','routine_task_owned_by_other_user',v_protocol,v_client_epoch,v_deployment_target,v_client_git,v_client_origin,v_payload_digest,v_result);
+    return v_result;
+  end if;
+  if v_existing_owner=v_user and (v_local_updated_text is null or v_existing_updated > v_local_updated) then
+    v_is_stale := true; v_written_updated := v_existing_updated;
+  else
+    insert into public.routine_tasks as tasks(id,user_id,title,max_times_per_day,is_enabled,updated_at)
+    values(v_task_id,v_target_user,v_title,v_max_times_per_day,v_is_enabled,v_local_updated)
+    ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, max_times_per_day = EXCLUDED.max_times_per_day, is_enabled = EXCLUDED.is_enabled, updated_at = EXCLUDED.updated_at WHERE tasks.user_id = v_user
+    RETURNING tasks.updated_at INTO v_written_updated;
+  IF NOT FOUND THEN
+    v_result := jsonb_build_object('status', 'unauthorized', 'reason', 'routine_task_owned_by_other_user');
+    INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id, status, reject_reason, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin, payload_digest, result_payload)
+    VALUES (v_op_id, v_user, 'routine-task', v_task_id, 'unauthorized', 'routine_task_owned_by_other_user', v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin, v_payload_digest, v_result);
+    RETURN v_result;
+  END IF;
+  end if;
+  v_result := jsonb_build_object('status','applied','operation_id',v_op_id,'routine_task_id',v_task_id,'updated_at',v_written_updated,'stale_payload',v_is_stale);
+  insert into public.sync_operation_log(operation_id,user_id,entity_type,entity_id,status,protocol_version,deployment_epoch,deployment_target,client_git_sha,client_origin,payload_digest,result_payload)
+  values(v_op_id,v_user,'routine-task',v_task_id,'applied',v_protocol,v_client_epoch,v_deployment_target,v_client_git,v_client_origin,v_payload_digest,v_result);
+  return v_result;
+end;
+$$;
+ALTER FUNCTION public.sync_upsert_routine_task(jsonb) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.sync_upsert_routine_task(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_upsert_routine_task(jsonb) TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.sync_upsert_routine_task(jsonb) TO "service_role";
+
+-- Tested sync_upsert_user_preferences source postimage (blank-line whitespace normalized on emission); body MD5 e5c76546b7ee44482286ef677ab17237.
+CREATE OR REPLACE FUNCTION public.sync_upsert_user_preferences(payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'public', 'extensions', 'pg_temp'
+AS $$
+declare
+  v_user uuid := auth.uid();
+  v_op_id uuid := (payload->>'operation_id')::uuid;
+  v_protocol integer := coalesce((payload->>'protocol_version')::integer,0);
+  v_client_epoch bigint := coalesce((payload->>'deployment_epoch')::bigint,0);
+  v_deployment_target text := payload->>'deployment_target';
+  v_client_git text := payload->>'client_git_sha';
+  v_client_origin text := payload->>'client_origin';
+  v_target_user uuid := (payload->>'user_id')::uuid;
+  v_base_updated_at timestamptz := nullif(payload->>'base_updated_at','')::timestamptz;
+  v_preferences jsonb := coalesce(payload->'preferences','{}'::jsonb);
+  v_payload_digest text := encode(extensions.digest(payload::text,'sha256'),'hex');
+  v_min_protocol integer;
+  v_min_epoch bigint;
+  v_log_existing record;
+  v_existing_preferences record;
+  v_result jsonb;
+  v_written_updated timestamptz;
+  v_identity_replay_result JSONB;
+BEGIN
+  v_identity_replay_result:=public.sync_resolve_operation_replay(v_op_id,v_user,payload);
+  IF v_identity_replay_result IS NOT NULL THEN RETURN v_identity_replay_result; END IF;
+  if v_user is null then return jsonb_build_object('status','unauthorized','reason','no auth'); end if;
+  if v_op_id is null or v_target_user is null or v_target_user is distinct from v_user then
+    return jsonb_build_object('status','unauthorized','reason','missing_or_mismatched_user');
+  end if;
+  if jsonb_typeof(v_preferences) is distinct from 'object' then
+    return jsonb_build_object('status','unauthorized','reason','invalid_preferences');
+  end if;
+  perform pg_advisory_xact_lock(hashtext('sync_upsert_user_preferences'),hashtext(v_target_user::text));
+  perform set_config('app.payload_digest',v_payload_digest,true);
+  select user_id,payload_digest,result_payload,status,reject_reason into v_log_existing
+  from public.sync_operation_log where operation_id=v_op_id;
+  if found then
+    if v_log_existing.user_id <> v_user then return jsonb_build_object('status','unauthorized','reason','operation_id owned by other user'); end if;
+    if v_log_existing.payload_digest is not null and v_log_existing.payload_digest is distinct from v_payload_digest then
+      return jsonb_build_object('status','unauthorized','reason','operation_id_payload_mismatch','operation_id',v_op_id,'existing_payload_digest',v_log_existing.payload_digest,'payload_digest',v_payload_digest);
+    end if;
+    return coalesce(v_log_existing.result_payload,jsonb_build_object('status',v_log_existing.status,'reason',v_log_existing.reject_reason));
+  end if;
+  select min_protocol_version,deployment_epoch into v_min_protocol,v_min_epoch from public.sync_protocol_state where scope='global';
+  if v_protocol < coalesce(v_min_protocol,1) or v_client_epoch < coalesce(v_min_epoch,0) then
+    v_result := jsonb_build_object('status','client-version-rejected','reason',case when v_protocol < coalesce(v_min_protocol,1) then 'protocol_version_below_min' else 'deployment_epoch_below_min' end,'minProtocolVersion',v_min_protocol,'deploymentEpoch',coalesce(v_min_epoch,0));
+    insert into public.sync_operation_log(operation_id,user_id,entity_type,entity_id,status,reject_reason,protocol_version,deployment_epoch,deployment_target,client_git_sha,client_origin,payload_digest,result_payload)
+    values(v_op_id,v_user,'user-preferences',v_target_user,'client-version-rejected',v_result->>'reason',v_protocol,v_client_epoch,v_deployment_target,v_client_git,v_client_origin,v_payload_digest,v_result);
+    return v_result;
+  end if;
+  select updated_at into v_existing_preferences from public.user_preferences where user_id=v_target_user for update;
+  if found and (v_base_updated_at is null or v_existing_preferences.updated_at > v_base_updated_at + interval '1 second') then
+    v_result := jsonb_build_object('status','remote-newer','remote_updated_at',v_existing_preferences.updated_at,'reason',case when v_base_updated_at is null then 'missing_base_updated_at' else 'remote_updated_at_after_base' end);
+    insert into public.sync_operation_log(operation_id,user_id,entity_type,entity_id,status,reject_reason,protocol_version,deployment_epoch,deployment_target,client_git_sha,client_origin,payload_digest,result_payload)
+    values(v_op_id,v_user,'user-preferences',v_target_user,'remote-newer',v_result->>'reason',v_protocol,v_client_epoch,v_deployment_target,v_client_git,v_client_origin,v_payload_digest,v_result);
+    return v_result;
+  end if;
+  insert into public.user_preferences as prefs(id,user_id,theme,layout_direction,floating_window_pref,color_mode,auto_resolve_conflicts,local_backup_enabled,local_backup_interval_ms,last_backup_proof_at,focus_preferences,updated_at)
+  values(v_target_user,v_target_user,coalesce(nullif(v_preferences->>'theme',''),'default'),coalesce(nullif(v_preferences->>'layout_direction',''),'ltr'),coalesce(nullif(v_preferences->>'floating_window_pref',''),'auto'),coalesce(nullif(v_preferences->>'color_mode',''),'system'),coalesce((v_preferences->>'auto_resolve_conflicts')::boolean,true),coalesce((v_preferences->>'local_backup_enabled')::boolean,false),coalesce((v_preferences->>'local_backup_interval_ms')::integer,3600000),nullif(v_preferences->>'last_backup_proof_at','')::timestamptz,case when v_preferences ? 'focus_preferences' then v_preferences->'focus_preferences' else '{"gateEnabled":true,"strataEnabled":true,"blackBoxEnabled":true,"maxSnoozePerDay":3}'::jsonb end,now())
+  on conflict(user_id) do update set
+    theme=case when v_preferences ? 'theme' then excluded.theme else prefs.theme end,
+    layout_direction=case when v_preferences ? 'layout_direction' then excluded.layout_direction else prefs.layout_direction end,
+    floating_window_pref=case when v_preferences ? 'floating_window_pref' then excluded.floating_window_pref else prefs.floating_window_pref end,
+    color_mode=case when v_preferences ? 'color_mode' then excluded.color_mode else prefs.color_mode end,
+    auto_resolve_conflicts=case when v_preferences ? 'auto_resolve_conflicts' then excluded.auto_resolve_conflicts else prefs.auto_resolve_conflicts end,
+    local_backup_enabled=case when v_preferences ? 'local_backup_enabled' then excluded.local_backup_enabled else prefs.local_backup_enabled end,
+    local_backup_interval_ms=case when v_preferences ? 'local_backup_interval_ms' then excluded.local_backup_interval_ms else prefs.local_backup_interval_ms end,
+    last_backup_proof_at=case when v_preferences ? 'last_backup_proof_at' then excluded.last_backup_proof_at else prefs.last_backup_proof_at end,
+    focus_preferences=case when v_preferences ? 'focus_preferences' then excluded.focus_preferences else prefs.focus_preferences end,
+    updated_at=now()
+  returning prefs.updated_at into v_written_updated;
+  v_result := jsonb_build_object('status','applied','operation_id',v_op_id,'user_id',v_target_user,'updated_at',v_written_updated);
+  insert into public.sync_operation_log(operation_id,user_id,entity_type,entity_id,status,protocol_version,deployment_epoch,deployment_target,client_git_sha,client_origin,payload_digest,result_payload)
+  values(v_op_id,v_user,'user-preferences',v_target_user,'applied',v_protocol,v_client_epoch,v_deployment_target,v_client_git,v_client_origin,v_payload_digest,v_result);
+  return v_result;
+end;
+$$;
+ALTER FUNCTION public.sync_upsert_user_preferences(jsonb) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.sync_upsert_user_preferences(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_upsert_user_preferences(jsonb) TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.sync_upsert_user_preferences(jsonb) TO "service_role";
+
+-- Tested sync_apply_command_domain_tables source postimage (blank-line whitespace normalized on emission); body MD5 154324450286d264ddce4a52c4d2c97b.
+CREATE OR REPLACE FUNCTION public.sync_apply_command_domain_tables()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'extensions', 'pg_temp'
+AS $$
+DECLARE
+  v_capabilities JSONB;
+  domain_result JSONB;
+  domain_status TEXT := 'skipped-capability-disabled';
+  v_supported BOOLEAN := false;
+  v_previous public.sync_command_domain_apply_log%ROWTYPE;
+  v_history JSONB := '[]'::jsonb;
+  v_sqlstate TEXT;
+  v_retryable BOOLEAN := false;
+  v_attempt INTEGER := NEW.domain_retry_generation + 1;
+  v_prior_identity_context TEXT := COALESCE(current_setting('app.replay_identity_context',true),'');
+  v_prior_payload_digest TEXT := COALESCE(current_setting('app.payload_digest',true),'');
+  v_prior_replay_digest TEXT := COALESCE(current_setting('app.replay_payload_digest',true),'');
+BEGIN
+  SELECT * INTO v_previous FROM public.sync_command_domain_apply_log
+    WHERE operation_id = NEW.operation_id AND user_id = NEW.user_id FOR UPDATE;
+  IF FOUND THEN
+    IF v_previous.status IN ('applied', 'idempotent-replay') THEN RETURN NEW; END IF;
+    v_history := v_previous.attempt_history;
+    IF jsonb_array_length(v_history) = 0 THEN
+      v_history := jsonb_build_array(jsonb_build_object('attempt', 1,
+        'status', v_previous.status, 'result', v_previous.result,
+        'recordedAt', v_previous.created_at, 'legacyReceipt', true));
+    END IF;
+  END IF;
+  SELECT s.capabilities INTO v_capabilities FROM public.sync_protocol_state s WHERE s.scope='global';
+  IF NOT (COALESCE(v_capabilities,'[]'::jsonb) @> '["domain-apply-v1"]'::jsonb) THEN RETURN NEW; END IF;
+  v_supported := CASE NEW.entity_type
+    WHEN 'project' THEN NEW.command IN ('project.create','project.update','project.delete','project.restore')
+    WHEN 'task' THEN NEW.command IN ('task.create','task.update','task.delete','task.permanently_delete','task.restore','task.move','task.reorder','task.detach','task.assign','task.tags.update','task.parking_meta.update','task.attention_items.update','task.todo.update')
+    WHEN 'connection' THEN NEW.command IN ('connection.create','connection.update','connection.restore','connection.reorder')
+    WHEN 'black_box_entry' THEN NEW.command IN ('black_box_entry.create','black_box_entry.update')
+    WHEN 'preference' THEN NEW.command IN ('preference.create','preference.update')
+    WHEN 'focus_session' THEN NEW.command IN ('focus_session.create','focus_session.update')
+    WHEN 'routine_task' THEN NEW.command IN ('routine_task.create','routine_task.update')
+    WHEN 'routine_completion' THEN NEW.command='routine_completion.create'
+    ELSE false END;
+  IF NOT v_supported THEN
+    domain_result:=jsonb_build_object('status','unsupported-domain-command','command',NEW.command,'entityType',NEW.entity_type);
+    domain_status:='unsupported-domain-command';
+  ELSE
+    BEGIN
+      -- Nested stable RPCs own their context; restore the caller's frame on exit.
+      PERFORM set_config('app.replay_identity_context','',true);
+      PERFORM set_config('app.payload_digest','',true);
+      PERFORM set_config('app.replay_payload_digest','',true);
+      IF NEW.entity_type='project' AND NEW.command='project.delete' THEN
+        domain_result:=public.sync_delete_project(jsonb_build_object('operation_id',NEW.operation_id,'protocol_version',1,'base_updated_at',NEW.base_updated_at,'project_id',NEW.entity_id,'client_origin','offline-command-domain-apply'));
+      ELSIF NEW.entity_type='task' AND NEW.command IN ('task.delete','task.permanently_delete') THEN
+        domain_result:=public.sync_delete_tasks(jsonb_build_object('operation_id',NEW.operation_id,'protocol_version',1,'base_updated_at',NEW.base_updated_at,'project_id',COALESCE(NEW.normalized_result_patch->>'project_id',NEW.normalized_result_patch->>'projectId',NEW.normalized_result_patch->'task'->>'project_id',NEW.normalized_result_patch->'task'->>'projectId',NEW.envelope->>'projectId',NEW.envelope->>'project_id'),'task_ids',jsonb_build_array(NEW.entity_id),'delete_mode',CASE WHEN NEW.command='task.permanently_delete' THEN 'purge' ELSE 'soft' END,'client_origin','offline-command-domain-apply'));
+      ELSIF NEW.entity_type='task' THEN
+        domain_result:=public.sync_upsert_task(jsonb_build_object('operation_id',NEW.operation_id,'protocol_version',1,'base_updated_at',NEW.base_updated_at,'task',COALESCE(NEW.normalized_result_patch->'task',NEW.normalized_result_patch),'client_origin','offline-command-domain-apply'));
+      ELSIF NEW.entity_type='project' THEN
+        domain_result:=public.sync_upsert_project(jsonb_build_object('operation_id',NEW.operation_id,'protocol_version',1,'base_updated_at',NEW.base_updated_at,'project',COALESCE(NEW.normalized_result_patch->'project',NEW.normalized_result_patch),'client_origin','offline-command-domain-apply'));
+      ELSIF NEW.entity_type='connection' THEN
+        domain_result:=public.sync_upsert_connection(jsonb_build_object('operation_id',NEW.operation_id,'protocol_version',1,'base_updated_at',NEW.base_updated_at,'connection',COALESCE(NEW.normalized_result_patch->'connection',NEW.normalized_result_patch),'client_origin','offline-command-domain-apply'));
+      ELSIF NEW.entity_type='black_box_entry' THEN
+        domain_result:=public.sync_upsert_blackbox_entry(jsonb_build_object('operation_id',NEW.operation_id,'protocol_version',1,'base_updated_at',NEW.base_updated_at,'entry',COALESCE(NEW.normalized_result_patch->'entry',NEW.normalized_result_patch),'client_origin','offline-command-domain-apply'));
+      ELSIF NEW.entity_type='preference' THEN
+        domain_result:=public.sync_upsert_user_preferences(jsonb_build_object('operation_id',NEW.operation_id,'protocol_version',1,'base_updated_at',NEW.base_updated_at,'user_id',NEW.user_id,'preferences',COALESCE(NEW.normalized_result_patch->'preferences',NEW.normalized_result_patch),'client_origin','offline-command-domain-apply'));
+      ELSIF NEW.entity_type='focus_session' THEN
+        domain_result:=public.sync_upsert_focus_session(jsonb_build_object('operation_id',NEW.operation_id,'protocol_version',1,'focus_session',COALESCE(NEW.normalized_result_patch->'focus_session',NEW.normalized_result_patch),'client_origin','offline-command-domain-apply'));
+      ELSIF NEW.entity_type='routine_task' THEN
+        domain_result:=public.sync_upsert_routine_task(jsonb_build_object('operation_id',NEW.operation_id,'protocol_version',1,'user_id',NEW.user_id,'routine_task',COALESCE(NEW.normalized_result_patch->'routine_task',NEW.normalized_result_patch),'client_origin','offline-command-domain-apply'));
+      ELSIF NEW.entity_type='routine_completion' THEN
+        domain_result:=public.sync_increment_routine_completion(jsonb_build_object('operation_id',NEW.operation_id,'protocol_version',1,'user_id',NEW.user_id,'routine_completion',COALESCE(NEW.normalized_result_patch->'routine_completion',NEW.normalized_result_patch),'client_origin','offline-command-domain-apply'));
+      END IF;
+      domain_status:=COALESCE(domain_result->>'status','unknown');
+      IF domain_status='reconciliation-pending'
+        AND domain_result->>'reason'='operation_in_progress'
+        AND domain_result->>'operation_id'=NEW.operation_id::TEXT THEN
+        -- The resolver did not obtain the operation lock and executed no domain write.
+        domain_result:=domain_result || jsonb_build_object('retryable',v_attempt<8,
+          'retryScope','operation-lock-not-acquired');
+      END IF;
+      IF NEW.entity_type='connection' AND COALESCE(domain_result->>'stale_payload','false')='true' AND domain_status IN ('applied','idempotent-replay') THEN
+        domain_result:=jsonb_build_object('status','stale-payload','reason','legacy-rpc-reported-stale-payload','entityType',NEW.entity_type,'entityId',NEW.entity_id,'rawRpcResult',domain_result);
+        domain_status:='stale-payload';
+      END IF;
+    EXCEPTION WHEN OTHERS THEN
+      GET STACKED DIAGNOSTICS v_sqlstate = RETURNED_SQLSTATE;
+      v_retryable := v_sqlstate IN ('40P01', '40001', '55P03');
+      domain_result:=jsonb_build_object('status','domain-apply-error','message',SQLERRM,
+        'sqlState',v_sqlstate,'retryable',v_retryable AND v_attempt < 8);
+      domain_status:='domain-apply-error';
+    END;
+  END IF;
+  PERFORM set_config('app.replay_identity_context',v_prior_identity_context,true);
+  PERFORM set_config('app.payload_digest',v_prior_payload_digest,true);
+  PERFORM set_config('app.replay_payload_digest',v_prior_replay_digest,true);
+  v_history := v_history || jsonb_build_array(jsonb_build_object(
+    'attempt', v_attempt, 'status', domain_status, 'result', domain_result,
+    'recordedAt', clock_timestamp(), 'commandDigest', NEW.command_digest));
+  INSERT INTO public.sync_command_domain_apply_log(
+    operation_id,user_id,entity_type,entity_id,status,result,attempt_count,attempt_history)
+    VALUES (NEW.operation_id,NEW.user_id,NEW.entity_type,NEW.entity_id,
+      domain_status,domain_result,v_attempt,v_history)
+    ON CONFLICT (operation_id) DO UPDATE SET status=EXCLUDED.status,result=EXCLUDED.result,
+      attempt_count=EXCLUDED.attempt_count,attempt_history=EXCLUDED.attempt_history
+    WHERE sync_command_domain_apply_log.user_id = EXCLUDED.user_id;
+  RETURN NEW;
+END;
+$$;
+ALTER FUNCTION public.sync_apply_command_domain_tables() OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.sync_apply_command_domain_tables() FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_apply_command_domain_tables() TO "service_role";
+
+-- Tested sync_retry_offline_command_domain source postimage (blank-line whitespace normalized on emission); body MD5 f3b5762fd31e8afc61eea5c0a3da584f.
+CREATE OR REPLACE FUNCTION public.sync_retry_offline_command_domain(p_operation_id uuid, p_identity jsonb, p_digest text)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'extensions', 'pg_temp'
+AS $$
+DECLARE
+  v_command public.sync_command_log%ROWTYPE;
+  v_domain public.sync_command_domain_apply_log%ROWTYPE;
+  v_projection public.sync_command_projection%ROWTYPE;
+  v_identity JSONB;
+  v_version JSONB;
+  v_response JSONB;
+BEGIN
+  SELECT * INTO v_command FROM public.sync_command_log
+    WHERE operation_id = p_operation_id FOR UPDATE;
+  IF NOT FOUND OR auth.uid() IS NULL OR v_command.user_id IS DISTINCT FROM auth.uid() THEN
+    RETURN jsonb_build_object('status','unauthorized','reason','operation_id_owned_by_other_user');
+  END IF;
+  v_identity := public.sync_offline_command_identity(v_command.envelope, v_command.user_id);
+  IF v_identity IS DISTINCT FROM p_identity
+    OR encode(extensions.digest(v_identity::TEXT, 'sha256'), 'hex') IS DISTINCT FROM p_digest
+    OR (v_command.command_digest IS NOT NULL AND v_command.command_digest IS DISTINCT FROM p_digest) THEN
+    RETURN jsonb_build_object('status','rejected','reason','operation_id_command_mismatch','operationId',p_operation_id);
+  END IF;
+  SELECT * INTO v_domain FROM public.sync_command_domain_apply_log
+    WHERE operation_id = p_operation_id AND user_id = v_command.user_id FOR UPDATE;
+  -- Only captured rollback errors and owner/operation-bound lock misses are
+  -- proven not executed. Unknown and legacy unproven results remain held.
+  IF NOT FOUND THEN
+    RETURN public.sync_get_offline_command_status(jsonb_build_object('operationId',p_operation_id));
+  END IF;
+  IF v_domain.attempt_count >= 8 OR NOT COALESCE(
+    (v_domain.status='domain-apply-error'
+      AND COALESCE(v_domain.result->>'sqlState','40P01') IN ('40P01','40001','55P03'))
+    OR (v_domain.status='reconciliation-pending'
+      AND v_domain.result->>'reason'='operation_in_progress'
+      AND v_domain.result->>'operation_id'=p_operation_id::TEXT),false) THEN
+    RETURN public.sync_get_offline_command_status(jsonb_build_object('operationId',p_operation_id));
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM public.sync_protocol_state WHERE scope='global'
+      AND capabilities @> '["domain-apply-v1"]'::jsonb) THEN
+    RETURN public.sync_get_offline_command_status(jsonb_build_object('operationId',p_operation_id))
+      || jsonb_build_object('status','reconciliation-pending','reason','domain-capability-disabled');
+  END IF;
+  -- Only a rolled-back domain error may upgrade a historical, unbound receipt.
+  IF v_command.command_digest IS NULL AND v_domain.status IS DISTINCT FROM 'domain-apply-error' THEN
+    RETURN public.sync_get_offline_command_status(jsonb_build_object('operationId',p_operation_id));
+  END IF;
+  IF v_command.command_digest IS NULL THEN
+    UPDATE public.sync_command_log SET command_digest = p_digest WHERE operation_id = p_operation_id;
+    v_command.command_digest := p_digest;
+  END IF;
+  SELECT * INTO v_projection FROM public.sync_command_projection
+    WHERE user_id = v_command.user_id AND entity_type = v_command.entity_type
+      AND entity_id = v_command.entity_id FOR UPDATE;
+  v_version := jsonb_build_object('physicalMs',v_command.logical_clock_physical_ms,
+    'logical',v_command.logical_clock_logical,'deviceId',v_command.device_id,'operationId',v_command.operation_id);
+  IF EXISTS (SELECT 1 FROM jsonb_each(COALESCE(v_projection.field_versions,'{}'::jsonb)) AS versions
+      WHERE public.sync_compare_command_version(versions.value,v_version) < 0)
+    OR (v_projection.tombstone IS NOT NULL AND public.sync_compare_command_version(v_projection.tombstone,v_version) < 0) THEN
+    UPDATE public.sync_command_domain_apply_log SET
+      status = 'domain-retry-superseded',
+      result = jsonb_build_object('status','domain-retry-superseded','retryable',false,
+        'reason','newer-command-projection-present','previousResult',v_domain.result)
+      WHERE operation_id = p_operation_id AND user_id = v_command.user_id;
+    RETURN public.sync_get_offline_command_status(jsonb_build_object('operationId',p_operation_id));
+  END IF;
+  -- Only this column fires domain retry; INSERT-only LWW projection runs once.
+  UPDATE public.sync_command_log SET domain_retry_generation = domain_retry_generation + 1
+    WHERE operation_id = p_operation_id AND user_id = v_command.user_id;
+  v_response := public.sync_get_offline_command_status(jsonb_build_object('operationId',p_operation_id));
+  IF v_response->>'status' = 'applied' THEN
+    v_response := jsonb_set(v_response,'{status}','"idempotent-replay"'::jsonb);
+  END IF;
+  RETURN v_response;
+END;
+$$;
+ALTER FUNCTION public.sync_retry_offline_command_domain(uuid,jsonb,text) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.sync_retry_offline_command_domain(uuid,jsonb,text) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_retry_offline_command_domain(uuid,jsonb,text) TO "service_role";
+
+-- Tested sync_get_offline_command_status source postimage (blank-line whitespace normalized on emission); body MD5 a4d42dee11b42c5b013262fc0078af4b.
+CREATE OR REPLACE FUNCTION public.sync_get_offline_command_status(payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SET search_path TO 'public', 'extensions', 'pg_temp'
+AS $$
+DECLARE
+  v_user UUID := auth.uid();
+  v_operation_id UUID;
+  v_command_status TEXT;
+  v_entity_type TEXT;
+  v_entity_id UUID;
+  v_domain_status TEXT;
+  v_domain_result JSONB;
+  v_command_identity JSONB;
+  v_command_digest TEXT;
+  v_attempt_count INTEGER;
+  v_attempt_history JSONB;
+  v_retryable BOOLEAN;
+  v_identity_source TEXT;
+  v_not_executed_busy BOOLEAN;
+BEGIN
+  IF v_user IS NULL THEN
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'auth_required');
+  END IF;
+  IF jsonb_typeof(payload) IS DISTINCT FROM 'object' THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'invalid-payload');
+  END IF;
+  BEGIN
+    v_operation_id := NULLIF(COALESCE(payload->>'operationId', payload->>'operation_id'), '')::UUID;
+  EXCEPTION WHEN invalid_text_representation THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'invalid-operation-id');
+  END;
+  IF v_operation_id IS NULL THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'missing-operation-id');
+  END IF;
+
+  SELECT c.status, c.entity_type, c.entity_id, d.status, d.result,
+      CASE WHEN c.command_digest IS NOT NULL OR d.status = 'domain-apply-error'
+        THEN public.sync_offline_command_identity(c.envelope, c.user_id) ELSE NULL END,
+      COALESCE(c.command_digest, CASE WHEN d.status = 'domain-apply-error' THEN
+        encode(extensions.digest(public.sync_offline_command_identity(c.envelope,c.user_id)::TEXT,'sha256'),'hex') ELSE NULL END),
+      d.attempt_count, d.attempt_history,
+      CASE WHEN c.command_digest IS NOT NULL THEN 'stored-command-digest'
+        WHEN d.status = 'domain-apply-error' THEN 'retained-envelope-domain-error' ELSE 'unverified' END
+    INTO v_command_status, v_entity_type, v_entity_id, v_domain_status, v_domain_result, v_command_identity, v_command_digest, v_attempt_count, v_attempt_history, v_identity_source
+    FROM public.sync_command_log AS c
+    LEFT JOIN public.sync_command_domain_apply_log AS d
+      ON d.operation_id = c.operation_id AND d.user_id = c.user_id
+    WHERE c.operation_id = v_operation_id AND c.user_id = v_user;
+
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'offline-command-not-found', 'operationId', v_operation_id);
+  END IF;
+
+  v_not_executed_busy := COALESCE(v_domain_status='reconciliation-pending'
+    AND v_domain_result->>'reason'='operation_in_progress'
+    AND v_domain_result->>'operation_id'=v_operation_id::TEXT,false);
+  v_retryable := v_attempt_count < 8 AND (v_not_executed_busy
+    OR (v_domain_status='domain-apply-error'
+      AND COALESCE(v_domain_result->>'sqlState','40P01') IN ('40P01','40001','55P03')));
+
+  RETURN jsonb_build_object(
+    'status', CASE WHEN v_command_identity IS NULL OR v_command_digest IS NULL THEN 'reconciliation-pending'
+      WHEN v_domain_status IN ('applied', 'idempotent-replay') THEN v_domain_status
+      WHEN v_not_executed_busy AND NOT v_retryable THEN 'rejected'
+      WHEN v_retryable OR v_domain_status IS NULL OR v_domain_status IN ('unknown','reconciliation-pending') THEN 'reconciliation-pending'
+      ELSE 'rejected' END,
+    'reason', CASE WHEN v_retryable THEN 'domain-apply-retryable'
+      WHEN v_domain_status='domain-apply-error' OR v_not_executed_busy THEN 'domain-apply-terminal'
+      WHEN v_domain_status='reconciliation-pending' THEN 'domain-apply-result-unverified' ELSE NULL END,
+    'operationId', v_operation_id,
+    'commandStatus', v_command_status,
+    'entityType', v_entity_type,
+    'entityId', v_entity_id,
+    'commandIdentity', v_command_identity,
+    'commandDigest', v_command_digest,
+    'commandIdentitySource', v_identity_source,
+    'domainApplyStatus', COALESCE(v_domain_status, 'missing'),
+    'domainApplyResult', v_domain_result,
+    'domainAttemptCount', COALESCE(v_attempt_count, 0),
+    'domainAttemptHistory', COALESCE(v_attempt_history, '[]'::jsonb),
+    'domainRetryable', COALESCE(v_retryable, false),
+    'domainRetryLimit', 8,
+    'appliedToDomainTables', v_command_identity IS NOT NULL AND v_command_digest IS NOT NULL
+      AND v_domain_status IN ('applied', 'idempotent-replay')
+  );
+END;
+$$;
+ALTER FUNCTION public.sync_get_offline_command_status(jsonb) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.sync_get_offline_command_status(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_get_offline_command_status(jsonb) TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.sync_get_offline_command_status(jsonb) TO "service_role";
+
+-- Tested sync_apply_offline_command source postimage (blank-line whitespace normalized on emission); body MD5 d82b8c21348a4b2a9d63e58c657a6afa.
+CREATE OR REPLACE FUNCTION public.sync_apply_offline_command(payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'extensions', 'pg_temp'
+AS $$
+DECLARE
+  v_user UUID := auth.uid();
+  v_operation_id UUID;
+  v_entity_id UUID;
+  v_operation_text TEXT := NULLIF(COALESCE(payload->>'operationId', payload->>'operation_id'), '');
+  v_entity_type TEXT := NULLIF(payload->>'entityType', '');
+  v_entity_id_text TEXT := NULLIF(payload->>'entityId', '');
+  v_command TEXT := NULLIF(payload->>'command', '');
+  v_installation_id TEXT := NULLIF(COALESCE(payload->>'installationId', payload->>'installation_id'), '');
+  v_device_id TEXT := NULLIF(payload->>'deviceId', '');
+  v_clock JSONB := COALESCE(payload->'logicalClock', '{}'::jsonb);
+  v_physical_ms BIGINT;
+  v_logical BIGINT;
+  v_existing public.sync_command_log%ROWTYPE;
+  v_capabilities JSONB;
+  v_capability_enabled BOOLEAN := false;
+  v_reason TEXT;
+  v_supported_command BOOLEAN := false;
+  v_command_identity JSONB;
+  v_command_digest TEXT;
+  v_existing_identity JSONB;
+BEGIN
+  IF v_user IS NULL THEN
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'auth_required');
+  END IF;
+
+  IF jsonb_typeof(payload) <> 'object' OR v_operation_text IS NULL THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'invalid-command-envelope');
+  END IF;
+
+  BEGIN
+    v_operation_id := v_operation_text::UUID;
+  EXCEPTION WHEN invalid_text_representation THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'invalid-operation-id');
+  END;
+
+  IF v_entity_type IS NULL OR v_entity_id_text IS NULL OR v_command IS NULL
+     OR v_installation_id IS NULL OR v_device_id IS NULL
+     OR jsonb_typeof(v_clock) IS DISTINCT FROM 'object'
+     OR jsonb_typeof(payload->'normalizedResultPatch') IS DISTINCT FROM 'object'
+     OR jsonb_typeof(COALESCE(payload->'dependencyOperationIds', '[]'::jsonb)) IS DISTINCT FROM 'array'
+     THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'invalid-command-envelope');
+  END IF;
+
+  IF payload ? 'fieldVersions' AND jsonb_typeof(payload->'fieldVersions') IS DISTINCT FROM 'object' THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'invalid-field-versions');
+  END IF;
+
+  IF jsonb_typeof(v_clock->'physicalMs') IS DISTINCT FROM 'number'
+     OR jsonb_typeof(v_clock->'logical') IS DISTINCT FROM 'number'
+     OR (payload ? 'baseVersion' AND NULLIF(payload->>'baseVersion', '') IS NOT NULL
+       AND NULLIF(payload->>'baseVersion', '') !~ '^-?[0-9]+$')
+     OR (payload ? 'fieldVersions' AND EXISTS (
+       SELECT 1 FROM jsonb_each(payload->'fieldVersions') AS field_entry
+       WHERE jsonb_typeof(field_entry.value) IS DISTINCT FROM 'object'
+          OR jsonb_typeof(field_entry.value->'physicalMs') IS DISTINCT FROM 'number'
+          OR jsonb_typeof(field_entry.value->'logical') IS DISTINCT FROM 'number'
+          OR jsonb_typeof(field_entry.value->'deviceId') IS DISTINCT FROM 'string'
+          OR jsonb_typeof(field_entry.value->'operationId') IS DISTINCT FROM 'string'
+     )) THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'invalid-logical-clock');
+  END IF;
+
+  IF v_entity_type NOT IN ('task', 'project', 'connection', 'black_box_entry', 'preference', 'focus_session', 'routine_task', 'routine_completion')
+     OR split_part(v_command, '.', 1) <> v_entity_type THEN
+    v_reason := 'unsupported-command-entity';
+  ELSE
+    v_supported_command := CASE v_entity_type
+      WHEN 'project' THEN v_command IN ('project.create', 'project.update', 'project.delete', 'project.restore')
+      WHEN 'task' THEN v_command IN (
+        'task.create', 'task.update', 'task.delete', 'task.permanently_delete', 'task.restore',
+        'task.move', 'task.reorder', 'task.detach', 'task.assign', 'task.tags.update',
+        'task.parking_meta.update', 'task.attention_items.update', 'task.todo.update'
+      )
+      WHEN 'connection' THEN v_command IN ('connection.create', 'connection.update', 'connection.restore', 'connection.reorder')
+      WHEN 'black_box_entry' THEN v_command IN ('black_box_entry.create', 'black_box_entry.update')
+      WHEN 'preference' THEN v_command IN ('preference.create', 'preference.update')
+      WHEN 'focus_session' THEN v_command IN ('focus_session.create', 'focus_session.update')
+      WHEN 'routine_task' THEN v_command IN ('routine_task.create', 'routine_task.update')
+      WHEN 'routine_completion' THEN v_command = 'routine_completion.create'
+      ELSE false
+    END;
+
+    IF NOT v_supported_command THEN
+      v_reason := 'unsupported-domain-command';
+    ELSIF jsonb_typeof(payload->'fieldVersions') IS NOT NULL
+          AND jsonb_typeof(payload->'fieldVersions') <> 'object' THEN
+      v_reason := 'invalid-field-versions';
+    END IF;
+  END IF;
+
+  BEGIN
+    v_entity_id := v_entity_id_text::UUID;
+    v_physical_ms := (v_clock->>'physicalMs')::BIGINT;
+    v_logical := (v_clock->>'logical')::BIGINT;
+  EXCEPTION WHEN invalid_text_representation OR numeric_value_out_of_range THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'invalid-identity-or-logical-clock');
+  END;
+
+  IF v_physical_ms < 0 OR v_logical < 0 THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'invalid-logical-clock');
+  END IF;
+
+  SELECT capabilities
+    INTO v_capabilities
+    FROM public.sync_protocol_state
+    WHERE scope = 'global';
+  v_capability_enabled := COALESCE(v_capabilities, '[]'::jsonb) @> '["command-envelope-v1"]'::jsonb;
+
+  IF NOT v_capability_enabled THEN
+    v_reason := COALESCE(v_reason, 'command-capability-disabled');
+  END IF;
+
+  IF v_reason IS NOT NULL THEN
+    PERFORM public.record_sync_write_quarantine(
+      v_operation_id,
+      v_user,
+      COALESCE(v_entity_type, 'offline-command'),
+      v_entity_id,
+      NULL,
+      NULL,
+      v_reason,
+      payload
+    );
+    RETURN jsonb_build_object('status', 'quarantined', 'reason', v_reason, 'operationId', v_operation_id);
+  END IF;
+
+  IF payload->>'ownerUserId' IS DISTINCT FROM v_user::TEXT THEN
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'command-owner-mismatch');
+  END IF;
+  v_command_identity := public.sync_offline_command_identity(payload, v_user);
+  v_command_digest := encode(extensions.digest(v_command_identity::TEXT, 'sha256'), 'hex');
+
+  -- Serialize retries and new commands for the same owner/entity before projection.
+  PERFORM pg_advisory_xact_lock(hashtextextended(
+    v_user::TEXT || ':' || v_entity_type || ':' || v_entity_id::TEXT, 401201));
+
+  SELECT * INTO v_existing
+    FROM public.sync_command_log
+    WHERE operation_id = v_operation_id FOR UPDATE;
+  IF FOUND THEN
+    IF v_existing.user_id <> v_user THEN
+      RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'operation_id_owned_by_other_user');
+    END IF;
+    IF v_existing.command_digest IS NULL THEN
+      RETURN public.sync_retry_offline_command_domain(v_operation_id, v_command_identity, v_command_digest);
+    END IF;
+    v_existing_identity := public.sync_offline_command_identity(v_existing.envelope, v_existing.user_id);
+    IF v_existing_identity IS DISTINCT FROM v_command_identity
+       OR v_existing.command_digest IS DISTINCT FROM v_command_digest THEN
+      RETURN jsonb_build_object('status', 'rejected', 'reason', 'operation_id_command_mismatch', 'operationId', v_operation_id);
+    END IF;
+    RETURN public.sync_retry_offline_command_domain(v_operation_id, v_command_identity, v_command_digest);
+  END IF;
+
+  INSERT INTO public.sync_command_log (
+    operation_id, user_id, installation_id, device_id, entity_type, entity_id,
+    command, logical_clock_physical_ms, logical_clock_logical, base_version,
+    base_updated_at, dependency_operation_ids, intent, normalized_result_patch,
+    field_versions, envelope, status, command_digest
+  ) VALUES (
+    v_operation_id,
+    v_user,
+    v_installation_id,
+    v_device_id,
+    v_entity_type,
+    v_entity_id,
+    v_command,
+    v_physical_ms,
+    v_logical,
+    NULLIF(payload->>'baseVersion', '')::BIGINT,
+    NULLIF(COALESCE(payload->>'baseUpdatedAt', payload->>'base_updated_at'), ''),
+    COALESCE(payload->'dependencyOperationIds', '[]'::jsonb),
+    COALESCE(payload->'intent', '{}'::jsonb),
+    payload->'normalizedResultPatch',
+    COALESCE(payload->'fieldVersions', '{}'::jsonb),
+    payload,
+    'accepted-shadow',
+    v_command_digest
+  );
+
+  RETURN jsonb_build_object(
+    'status', 'accepted-shadow',
+    'operationId', v_operation_id,
+    'entityType', v_entity_type,
+    'entityId', v_entity_id,
+    'commandIdentity', v_command_identity,
+    'commandDigest', v_command_digest,
+    'appliedToDomainTables', false,
+    'projectionApplied', COALESCE(v_capabilities, '[]'::jsonb) @> '["field-lww-v1"]'::jsonb
+  );
+EXCEPTION WHEN unique_violation THEN
+  SELECT * INTO v_existing
+    FROM public.sync_command_log
+    WHERE operation_id = v_operation_id FOR UPDATE;
+  IF FOUND AND v_existing.user_id = v_user THEN
+    IF v_existing.command_digest IS NULL THEN
+      RETURN public.sync_retry_offline_command_domain(v_operation_id, v_command_identity, v_command_digest);
+    END IF;
+    v_existing_identity := public.sync_offline_command_identity(v_existing.envelope, v_existing.user_id);
+    IF v_existing_identity IS DISTINCT FROM v_command_identity
+       OR v_existing.command_digest IS DISTINCT FROM v_command_digest THEN
+      RETURN jsonb_build_object('status', 'rejected', 'reason', 'operation_id_command_mismatch', 'operationId', v_operation_id);
+    END IF;
+    RETURN public.sync_retry_offline_command_domain(v_operation_id, v_command_identity, v_command_digest);
+  END IF;
+  RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'operation_id_owned_by_other_user');
+END;
+$$;
+ALTER FUNCTION public.sync_apply_offline_command(jsonb) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.sync_apply_offline_command(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_apply_offline_command(jsonb) TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.sync_apply_offline_command(jsonb) TO "service_role";
+
+-- Tested sync_upsert_project source postimage (blank-line whitespace normalized on emission); body MD5 667e26deabfc294a6b2a9bd891c6db37.
+CREATE OR REPLACE FUNCTION public.sync_upsert_project(payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'public', 'extensions', 'pg_temp'
+AS $$
+DECLARE
+  v_user UUID := auth.uid();
+  v_op_id UUID := (payload->>'operation_id')::UUID;
+  v_replay_result JSONB;
+BEGIN
+  v_replay_result := public.sync_resolve_operation_replay(v_op_id, v_user, payload);
+  IF v_replay_result IS NOT NULL THEN
+    RETURN v_replay_result;
+  END IF;
+  RETURN public.sync_upsert_project__unguarded_20260628(payload);
+END;
+$$;
+ALTER FUNCTION public.sync_upsert_project(jsonb) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.sync_upsert_project(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_upsert_project(jsonb) TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.sync_upsert_project(jsonb) TO "service_role";
+
+-- Tested sync_upsert_connection source postimage (blank-line whitespace normalized on emission); body MD5 d60e468523b33219ba0aa44dfd747864.
+CREATE OR REPLACE FUNCTION public.sync_upsert_connection(payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'public', 'extensions', 'pg_temp'
+AS $$
+DECLARE
+  v_user UUID := auth.uid();
+  v_op_id UUID := (payload->>'operation_id')::UUID;
+  v_replay_result JSONB;
+BEGIN
+  v_replay_result := public.sync_resolve_operation_replay(v_op_id, v_user, payload);
+  IF v_replay_result IS NOT NULL THEN
+    RETURN v_replay_result;
+  END IF;
+  RETURN public.sync_upsert_connection__unguarded_20260628(payload);
+END;
+$$;
+ALTER FUNCTION public.sync_upsert_connection(jsonb) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.sync_upsert_connection(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_upsert_connection(jsonb) TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.sync_upsert_connection(jsonb) TO "service_role";
+
+-- Tested sync_upsert_blackbox_entry source postimage (blank-line whitespace normalized on emission); body MD5 94afbe8c80d4f5b5753273ae7862a4a7.
+CREATE OR REPLACE FUNCTION public.sync_upsert_blackbox_entry(payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'public', 'extensions', 'pg_temp'
+AS $$
+DECLARE
+  v_user UUID := auth.uid();
+  v_op_id UUID := (payload->>'operation_id')::UUID;
+  v_replay_result JSONB;
+BEGIN
+  v_replay_result := public.sync_resolve_operation_replay(v_op_id, v_user, payload);
+  IF v_replay_result IS NOT NULL THEN
+    RETURN v_replay_result;
+  END IF;
+  RETURN public.sync_upsert_blackbox_entry__unguarded_20260628(payload);
+END;
+$$;
+ALTER FUNCTION public.sync_upsert_blackbox_entry(jsonb) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.sync_upsert_blackbox_entry(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_upsert_blackbox_entry(jsonb) TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.sync_upsert_blackbox_entry(jsonb) TO "service_role";
+
+-- Tested sync_delete_tasks source postimage (blank-line whitespace normalized on emission); body MD5 01270f038a379eda67b11a20412de688.
+CREATE OR REPLACE FUNCTION public.sync_delete_tasks(payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'public', 'extensions', 'pg_temp'
+AS $$
+DECLARE
+  v_user UUID := auth.uid();
+  v_op_id UUID := (payload->>'operation_id')::UUID;
+  v_replay_result JSONB;
+  v_max_task_ids CONSTANT INTEGER := 100;
+BEGIN
+  v_replay_result := public.sync_resolve_operation_replay(v_op_id, v_user, payload);
+  IF v_replay_result IS NOT NULL THEN
+    RETURN v_replay_result;
+  END IF;
+
+  IF payload ? 'task_ids' AND jsonb_typeof(payload->'task_ids') <> 'array' THEN
+    RAISE EXCEPTION 'sync_delete_tasks task_ids must be a JSON array'
+      USING ERRCODE = '22023';
+  END IF;
+
+  IF jsonb_array_length(COALESCE(payload->'task_ids', '[]'::JSONB)) > v_max_task_ids THEN
+    RAISE EXCEPTION 'sync_delete_tasks accepts at most % task ids', v_max_task_ids
+      USING ERRCODE = '22023';
+  END IF;
+
+  RETURN public.sync_delete_tasks__unguarded_20260628(payload);
+END;
+$$;
+ALTER FUNCTION public.sync_delete_tasks(jsonb) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.sync_delete_tasks(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_delete_tasks(jsonb) TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.sync_delete_tasks(jsonb) TO "service_role";
+
+-- Tested sync_delete_project source postimage (blank-line whitespace normalized on emission); body MD5 24868117a3d97a0a99a27c4823714561.
+CREATE OR REPLACE FUNCTION public.sync_delete_project(payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'public', 'extensions', 'pg_temp'
+AS $$
+DECLARE
+  v_user UUID := auth.uid();
+  v_op_id UUID := (payload->>'operation_id')::UUID;
+  v_replay_result JSONB;
+BEGIN
+  v_replay_result := public.sync_resolve_operation_replay(v_op_id, v_user, payload);
+  IF v_replay_result IS NOT NULL THEN
+    RETURN v_replay_result;
+  END IF;
+  RETURN public.sync_delete_project__unguarded_20260628(payload);
+END;
+$$;
+ALTER FUNCTION public.sync_delete_project(jsonb) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.sync_delete_project(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_delete_project(jsonb) TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.sync_delete_project(jsonb) TO "service_role";
+
+-- Tested batch_upsert_tasks source postimage (blank-line whitespace normalized on emission); body MD5 435c8fcee635e006b135a4c461c983ba.
+CREATE OR REPLACE FUNCTION public.batch_upsert_tasks(p_tasks jsonb[], p_project_id uuid)
+ RETURNS integer
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'pg_temp'
+AS $$
+DECLARE
+  v_count integer := 0;
+  v_task jsonb;
+  v_task_id uuid;
+  v_user_id uuid;
+  v_title text;
+  v_content text;
+  v_has_content boolean;
+  v_has_attachments boolean;
+  v_has_tags boolean;
+  v_priority text;
+  v_due_date timestamptz;
+  v_completed_at timestamptz;
+  v_has_attention_meta boolean;
+  v_cognitive text;
+  v_expected int;
+  v_wait int;
+  v_payload_updated timestamptz;
+  v_existing_updated timestamptz;
+  v_existing_stage int;
+  v_existing_parent uuid;
+  v_existing_deleted timestamptz;
+  v_existing_exists boolean;
+  v_is_stale boolean;
+  v_skew_grace constant interval := interval '1 second';
+  v_sync_mode text;
+  v_write_intent text;
+BEGIN
+  v_user_id := auth.uid();
+  IF v_user_id IS NULL THEN
+    RAISE EXCEPTION 'Unauthorized: not authenticated';
+  END IF;
+
+  SELECT value INTO v_sync_mode
+  FROM public.data_safety_flags
+  WHERE key = 'sync_mode';
+  v_sync_mode := COALESCE(v_sync_mode, 'normal');
+
+  IF v_sync_mode IN ('read_only', 'quarantine') THEN
+    RAISE EXCEPTION 'sync_write_blocked: %', v_sync_mode;
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1
+    FROM public.projects p
+    WHERE p.id = p_project_id
+      AND p.owner_id = v_user_id
+  ) THEN
+    RAISE EXCEPTION 'Unauthorized: not project owner';
+  END IF;
+
+  IF COALESCE(array_length(p_tasks, 1), 0) > 100 THEN
+    RAISE EXCEPTION 'task batch too large (max 100)';
+  END IF;
+
+  FOREACH v_task IN ARRAY p_tasks
+  LOOP
+    v_title := v_task->>'title';
+    v_content := v_task->>'content';
+    v_has_content := v_task ? 'content';
+    IF v_has_content AND jsonb_typeof(v_task->'content') IS DISTINCT FROM 'string' THEN
+      RAISE EXCEPTION USING ERRCODE='22023', MESSAGE='task_content_type_invalid',
+        DETAIL='Task content must be a JSON string when supplied; missing content preserves existing text.';
+    END IF;
+    v_has_attachments := v_task ? 'attachments';
+    v_has_tags := v_task ? 'tags';
+    v_has_attention_meta := (v_task ? 'attentionMeta') OR (v_task ? 'attention_meta');
+    v_task_id := (v_task->>'id')::uuid;
+    v_write_intent := COALESCE(
+      NULLIF(v_task->>'write_intent', ''),
+      NULLIF(v_task->>'writeIntent', ''),
+      'task_full_upsert'
+    );
+
+    IF v_write_intent NOT IN ('task_full_upsert', 'task_text_update', 'task_structure_update', 'task_soft_delete', 'task_attachment_update') THEN
+      RAISE EXCEPTION 'Unsupported task write intent % for task %', v_write_intent, v_task->>'id';
+    END IF;
+
+    IF v_title IS NOT NULL AND length(v_title) > 10000 THEN
+      RAISE EXCEPTION 'Title too long (max 10000 chars) for task %', v_task->>'id';
+    END IF;
+    IF v_content IS NOT NULL AND length(v_content) > 1000000 THEN
+      RAISE EXCEPTION 'Content too long (max 1000000 chars) for task %', v_task->>'id';
+    END IF;
+
+    v_expected := NULLIF(COALESCE(v_task->>'expectedMinutes', v_task->>'expected_minutes'), '')::integer;
+    v_wait := NULLIF(COALESCE(v_task->>'waitMinutes', v_task->>'wait_minutes'), '')::integer;
+    v_cognitive := NULLIF(COALESCE(v_task->>'cognitiveLoad', v_task->>'cognitive_load'), '');
+    v_priority := NULLIF(v_task->>'priority', '');
+    v_due_date := NULLIF(COALESCE(v_task->>'dueDate', v_task->>'due_date'), '')::timestamptz;
+    v_completed_at := NULLIF(COALESCE(v_task->>'completedAt', v_task->>'completed_at'), '')::timestamptz;
+
+    IF v_expected IS NOT NULL AND (v_expected <= 0 OR v_expected > 14400) THEN
+      RAISE EXCEPTION 'expected_minutes out of range (1-14400) for task %', v_task->>'id';
+    END IF;
+    IF v_wait IS NOT NULL AND (v_wait <= 0 OR v_wait > 14400) THEN
+      RAISE EXCEPTION 'wait_minutes out of range (1-14400) for task %', v_task->>'id';
+    END IF;
+    IF v_cognitive IS NOT NULL AND v_cognitive NOT IN ('low', 'high') THEN
+      RAISE EXCEPTION 'cognitive_load must be low or high for task %', v_task->>'id';
+    END IF;
+
+    v_payload_updated := NULLIF(v_task->>'updated_at', '')::timestamptz;
+    IF v_payload_updated IS NULL THEN
+      v_payload_updated := NULLIF(v_task->>'updatedAt', '')::timestamptz;
+    END IF;
+
+    v_existing_exists := FALSE;
+    SELECT TRUE, t.updated_at, t.stage, t.parent_id, t.deleted_at
+      INTO v_existing_exists, v_existing_updated, v_existing_stage, v_existing_parent, v_existing_deleted
+      FROM public.tasks t
+      WHERE t.id = v_task_id
+        AND t.project_id = p_project_id
+      FOR UPDATE;
+
+    v_is_stale := COALESCE(
+      v_existing_exists
+        AND v_payload_updated IS NOT NULL
+        AND v_existing_updated IS NOT NULL
+        AND v_existing_updated > v_payload_updated + v_skew_grace,
+      FALSE
+    );
+
+    IF v_existing_exists AND v_payload_updated IS NULL THEN
+      CONTINUE;
+    END IF;
+
+    IF v_is_stale THEN
+      CONTINUE;
+    END IF;
+
+    INSERT INTO public.tasks AS existing (
+      id, project_id, title, content, stage, parent_id,
+      "order", rank, status, x, y, short_id, deleted_at,
+      attachments, tags, priority, due_date, completed_at,
+      expected_minutes, cognitive_load, wait_minutes, parking_meta, attention_meta
+    )
+    VALUES (
+      v_task_id,
+      p_project_id,
+      v_title,
+      CASE WHEN v_has_content THEN v_content ELSE '' END,
+      NULLIF(v_task->>'stage', '')::integer,
+      NULLIF(COALESCE(v_task->>'parentId', v_task->>'parent_id'), '')::uuid,
+      COALESCE((v_task->>'order')::integer, 0),
+      COALESCE((v_task->>'rank')::numeric, 10000),
+      COALESCE(v_task->>'status', 'active'),
+      COALESCE((v_task->>'x')::numeric, 0),
+      COALESCE((v_task->>'y')::numeric, 0),
+      COALESCE(v_task->>'shortId', v_task->>'short_id'),
+      NULLIF(COALESCE(v_task->>'deletedAt', v_task->>'deleted_at'), '')::timestamptz,
+      CASE WHEN v_has_attachments THEN COALESCE(v_task->'attachments', '[]'::jsonb) ELSE '[]'::jsonb END,
+      CASE WHEN v_has_tags THEN COALESCE(v_task->'tags', '[]'::jsonb) ELSE '[]'::jsonb END,
+      v_priority,
+      v_due_date,
+      v_completed_at,
+      v_expected,
+      v_cognitive,
+      v_wait,
+      COALESCE(v_task->'parkingMeta', v_task->'parking_meta'),
+      COALESCE(v_task->'attentionMeta', v_task->'attention_meta')
+    )
+    ON CONFLICT (id) DO UPDATE SET
+      title = CASE WHEN v_write_intent IN ('task_structure_update', 'task_soft_delete', 'task_attachment_update') THEN existing.title ELSE EXCLUDED.title END,
+      content = CASE
+        WHEN v_write_intent IN ('task_structure_update', 'task_soft_delete', 'task_attachment_update') THEN existing.content
+        WHEN v_has_content THEN EXCLUDED.content
+        ELSE existing.content
+      END,
+      stage = CASE WHEN v_write_intent IN ('task_text_update', 'task_soft_delete', 'task_attachment_update') THEN existing.stage ELSE EXCLUDED.stage END,
+      parent_id = CASE WHEN v_write_intent IN ('task_text_update', 'task_soft_delete', 'task_attachment_update') THEN existing.parent_id ELSE EXCLUDED.parent_id END,
+      deleted_at = CASE
+        WHEN v_write_intent = 'task_soft_delete' THEN EXCLUDED.deleted_at
+        WHEN v_write_intent IN ('task_text_update', 'task_structure_update', 'task_attachment_update') THEN existing.deleted_at
+        ELSE EXCLUDED.deleted_at
+      END,
+      "order" = CASE WHEN v_write_intent IN ('task_text_update', 'task_attachment_update') THEN existing."order" ELSE EXCLUDED."order" END,
+      rank = CASE WHEN v_write_intent IN ('task_text_update', 'task_attachment_update') THEN existing.rank ELSE EXCLUDED.rank END,
+      status = CASE WHEN v_write_intent IN ('task_structure_update', 'task_attachment_update') THEN existing.status ELSE EXCLUDED.status END,
+      x = CASE WHEN v_write_intent IN ('task_text_update', 'task_attachment_update') THEN existing.x ELSE EXCLUDED.x END,
+      y = CASE WHEN v_write_intent IN ('task_text_update', 'task_attachment_update') THEN existing.y ELSE EXCLUDED.y END,
+      short_id = CASE WHEN v_write_intent = 'task_attachment_update' THEN existing.short_id ELSE EXCLUDED.short_id END,
+      attachments = CASE
+        WHEN NOT v_has_attachments THEN existing.attachments
+        WHEN v_write_intent IN ('task_text_update', 'task_structure_update', 'task_soft_delete') THEN existing.attachments
+        ELSE EXCLUDED.attachments
+      END,
+      tags = CASE
+        WHEN NOT v_has_tags THEN existing.tags
+        WHEN v_write_intent IN ('task_text_update', 'task_structure_update', 'task_soft_delete', 'task_attachment_update') THEN existing.tags
+        ELSE EXCLUDED.tags
+      END,
+      priority = CASE WHEN v_write_intent IN ('task_text_update', 'task_structure_update', 'task_attachment_update') THEN existing.priority ELSE EXCLUDED.priority END,
+      due_date = CASE WHEN v_write_intent IN ('task_text_update', 'task_structure_update', 'task_attachment_update') THEN existing.due_date ELSE EXCLUDED.due_date END,
+      completed_at = CASE WHEN v_write_intent IN ('task_text_update', 'task_structure_update', 'task_attachment_update') THEN existing.completed_at ELSE EXCLUDED.completed_at END,
+      expected_minutes = CASE WHEN v_write_intent IN ('task_structure_update', 'task_attachment_update') THEN existing.expected_minutes ELSE EXCLUDED.expected_minutes END,
+      cognitive_load = CASE WHEN v_write_intent IN ('task_structure_update', 'task_attachment_update') THEN existing.cognitive_load ELSE EXCLUDED.cognitive_load END,
+      wait_minutes = CASE WHEN v_write_intent IN ('task_structure_update', 'task_attachment_update') THEN existing.wait_minutes ELSE EXCLUDED.wait_minutes END,
+      parking_meta = CASE WHEN v_write_intent IN ('task_structure_update', 'task_attachment_update') THEN existing.parking_meta ELSE EXCLUDED.parking_meta END,
+      attention_meta = CASE
+        WHEN NOT v_has_attention_meta THEN existing.attention_meta
+        WHEN v_write_intent IN ('task_structure_update', 'task_soft_delete', 'task_attachment_update') THEN existing.attention_meta
+        ELSE EXCLUDED.attention_meta
+      END,
+      updated_at = now()
+    WHERE existing.project_id = p_project_id;
+
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Task project mismatch';
+    END IF;
+
+    v_count := v_count + 1;
+  END LOOP;
+
+  RETURN v_count;
+END;
+$$;
+ALTER FUNCTION public.batch_upsert_tasks(jsonb[],uuid) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.batch_upsert_tasks(jsonb[],uuid) FROM PUBLIC,anon,authenticated,service_role;
+
+-- Tested sync_upsert_task__unguarded_20260628 source postimage (blank-line whitespace normalized on emission); body MD5 a663e46d0e8fe0e3133b192c8e63ac0f.
+CREATE OR REPLACE FUNCTION public.sync_upsert_task__unguarded_20260628(payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'pg_temp'
+AS $$
+DECLARE
+  v_user UUID := auth.uid();
+  v_op_id UUID := (payload->>'operation_id')::UUID;
+  v_protocol INTEGER := COALESCE((payload->>'protocol_version')::INTEGER, 0);
+  v_local_updated TIMESTAMPTZ := public.sync_extract_local_updated(payload, 'task');
+  v_client_epoch BIGINT := COALESCE((payload->>'deployment_epoch')::BIGINT, 0);
+  v_deployment_target TEXT := payload->>'deployment_target';
+  v_task JSONB := payload->'task';
+  v_task_id UUID := (v_task->>'id')::UUID;
+  v_project_id UUID := (v_task->>'project_id')::UUID;
+  v_client_git TEXT := payload->>'client_git_sha';
+  v_client_origin TEXT := payload->>'client_origin';
+  v_payload_digest TEXT := encode(extensions.digest(payload::TEXT, 'sha256'), 'hex');
+  v_min_protocol INTEGER;
+  v_min_epoch BIGINT;
+  v_existing_owner UUID;
+  v_existing_project_id UUID;
+  v_existing_updated TIMESTAMPTZ;
+  v_existing_stage INTEGER;
+  v_existing_parent UUID;
+  v_existing_content TEXT;
+  v_existing_title TEXT;
+  v_existing_deleted TIMESTAMPTZ;
+  v_existing_attention_meta JSONB;
+  v_payload_stage INTEGER;
+  v_payload_parent UUID;
+  v_payload_deleted TIMESTAMPTZ;
+  v_task_for_write JSONB;
+  v_log_existing RECORD;
+  v_result JSONB;
+  v_written_updated TIMESTAMPTZ;
+  v_sync_mode TEXT;
+  v_quarantine_id BIGINT;
+  v_origin_unverified BOOLEAN := true;
+  v_changed_fields JSONB := '[]'::jsonb;
+  v_audit_id BIGINT;
+  v_skew_grace CONSTANT INTERVAL := INTERVAL '1 second';
+BEGIN
+  IF v_user IS NULL THEN
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'no auth');
+  END IF;
+  IF v_op_id IS NULL OR v_task_id IS NULL OR v_project_id IS NULL THEN
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'missing required fields');
+  END IF;
+
+  PERFORM pg_advisory_xact_lock(hashtext('sync_upsert_task'), hashtext(v_task_id::TEXT));
+
+  SELECT user_id, payload_digest, result_payload, status, reject_reason
+    INTO v_log_existing
+    FROM public.sync_operation_log
+    WHERE operation_id = v_op_id;
+  IF FOUND THEN
+    IF v_log_existing.user_id <> v_user THEN
+      RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'operation_id owned by other user');
+    END IF;
+    IF v_log_existing.payload_digest IS NOT NULL
+      AND v_log_existing.payload_digest IS DISTINCT FROM v_payload_digest
+    THEN
+      RETURN jsonb_build_object(
+        'status', 'unauthorized',
+        'reason', 'operation_id_payload_mismatch',
+        'operation_id', v_op_id,
+        'existing_payload_digest', v_log_existing.payload_digest,
+        'payload_digest', v_payload_digest
+      );
+    END IF;
+    RETURN COALESCE(
+      v_log_existing.result_payload,
+      jsonb_build_object('status', v_log_existing.status, 'reason', v_log_existing.reject_reason)
+    );
+  END IF;
+
+  SELECT min_protocol_version, deployment_epoch INTO v_min_protocol, v_min_epoch
+    FROM public.sync_protocol_state WHERE scope = 'global';
+  IF v_protocol < COALESCE(v_min_protocol, 1) OR v_client_epoch < COALESCE(v_min_epoch, 0) THEN
+    v_result := jsonb_build_object(
+      'status', 'client-version-rejected',
+      'decision', 'rejected',
+      'reason', CASE
+        WHEN v_protocol < COALESCE(v_min_protocol, 1) THEN 'protocol_version_below_min'
+        ELSE 'deployment_epoch_below_min'
+      END,
+      'minProtocolVersion', v_min_protocol,
+      'deploymentEpoch', COALESCE(v_min_epoch, 0)
+    );
+
+    INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+      status, reject_reason, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin,
+      payload_digest, result_payload)
+    VALUES (v_op_id, v_user, 'task', v_task_id, 'client-version-rejected',
+      v_result->>'reason', v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin,
+      v_payload_digest, v_result);
+    RETURN v_result;
+  END IF;
+
+  SELECT COALESCE(value, 'normal') INTO v_sync_mode
+    FROM public.data_safety_flags
+    WHERE key = 'sync_mode';
+  v_sync_mode := COALESCE(v_sync_mode, 'normal');
+
+  SELECT NOT EXISTS (
+    SELECT 1
+    FROM public.sync_trusted_client_deployments d
+    WHERE d.client_git_sha = v_client_git
+      AND d.deployment_epoch = v_client_epoch
+      AND (d.deployment_target IS NULL OR d.deployment_target = v_deployment_target)
+      AND d.retired_at IS NULL
+  ) INTO v_origin_unverified;
+
+  v_origin_unverified := v_origin_unverified
+    OR v_client_git IS NULL OR btrim(v_client_git) = ''
+    OR v_client_origin IS NULL OR btrim(v_client_origin) = '';
+
+  SELECT p.owner_id INTO v_existing_owner FROM public.projects p
+    WHERE p.id = v_project_id AND p.deleted_at IS NULL
+    FOR SHARE NOWAIT;
+  IF v_existing_owner IS DISTINCT FROM v_user THEN
+    v_result := jsonb_build_object('status', 'unauthorized', 'decision', 'rejected', 'reason', 'project_not_owned');
+    INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+      status, reject_reason, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin,
+      payload_digest, result_payload)
+    VALUES (v_op_id, v_user, 'task', v_task_id, 'unauthorized',
+      'project_not_owned', v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin,
+      v_payload_digest, v_result);
+    RETURN v_result;
+  END IF;
+
+  SELECT t.project_id, p.owner_id, t.updated_at, t.stage, t.parent_id, t.content, t.title, t.deleted_at,
+    t.attention_meta
+    INTO v_existing_project_id, v_existing_owner, v_existing_updated, v_existing_stage,
+      v_existing_parent, v_existing_content, v_existing_title, v_existing_deleted,
+      v_existing_attention_meta
+    FROM public.tasks t
+    JOIN public.projects p ON p.id = t.project_id
+    WHERE t.id = v_task_id
+    FOR UPDATE OF t;
+
+  IF v_existing_project_id IS NOT NULL
+    AND (v_existing_project_id <> v_project_id OR v_existing_owner IS DISTINCT FROM v_user)
+  THEN
+    v_result := jsonb_build_object('status', 'unauthorized', 'decision', 'rejected', 'reason', 'task_not_owned');
+    INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+      status, reject_reason, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin,
+      payload_digest, result_payload)
+    VALUES (v_op_id, v_user, 'task', v_task_id, 'unauthorized',
+      'task_not_owned', v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin,
+      v_payload_digest, v_result);
+    RETURN v_result;
+  END IF;
+
+  v_payload_stage := NULLIF(v_task->>'stage', '')::INTEGER;
+  v_payload_parent := NULLIF(COALESCE(v_task->>'parentId', v_task->>'parent_id'), '')::UUID;
+  v_payload_deleted := NULLIF(COALESCE(v_task->>'deletedAt', v_task->>'deleted_at'), '')::TIMESTAMPTZ;
+
+  v_task_for_write := v_task;
+  -- The helper already validated sync_extract_local_updated, which may come
+  -- from base_updated_at. Carry that exact baseline into the batch boundary.
+  IF v_local_updated IS NOT NULL
+    AND NOT (v_task_for_write ? 'updated_at')
+    AND NOT (v_task_for_write ? 'updatedAt')
+  THEN
+    v_task_for_write := jsonb_set(v_task_for_write, '{updated_at}', to_jsonb(v_local_updated::TEXT), true);
+  END IF;
+
+  v_changed_fields := public.sync_task_changed_fields(v_task_id, v_task);
+  IF v_changed_fields IS NULL THEN
+    v_changed_fields := jsonb_build_array('insert');
+  END IF;
+
+  IF v_existing_project_id IS NOT NULL AND v_local_updated IS NULL THEN
+    IF v_sync_mode = 'quarantine' THEN
+      v_quarantine_id := public.record_sync_write_quarantine(
+        v_op_id, v_user, 'task', v_task_id, v_client_git, v_client_origin, 'missing_task_timestamp', payload
+      );
+    END IF;
+
+    v_result := jsonb_build_object(
+      'status', CASE WHEN v_quarantine_id IS NULL THEN 'remote-newer' ELSE 'quarantined' END,
+      'decision', CASE WHEN v_quarantine_id IS NULL THEN 'rejected' ELSE 'quarantined' END,
+      'reason', 'missing_task_timestamp',
+      'quarantine_id', v_quarantine_id,
+      'remote_updated_at', v_existing_updated,
+      'changed_fields', v_changed_fields
+    );
+
+    INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+      status, reject_reason, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin,
+      payload_digest, result_payload)
+    VALUES (v_op_id, v_user, 'task', v_task_id, CASE WHEN v_quarantine_id IS NULL THEN 'remote-newer' ELSE 'quarantined' END,
+      'missing_task_timestamp', v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin,
+      v_payload_digest, v_result);
+
+    RETURN v_result;
+  END IF;
+
+  IF v_sync_mode = 'read_only' THEN
+    v_result := jsonb_build_object(
+      'status', 'remote-newer',
+      'decision', 'rejected',
+      'reason', 'sync_read_only',
+      'remote_updated_at', v_existing_updated,
+      'changed_fields', v_changed_fields
+    );
+
+    INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+      status, reject_reason, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin,
+      payload_digest, result_payload)
+    VALUES (v_op_id, v_user, 'task', v_task_id, 'remote-newer',
+      'sync_read_only', v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin,
+      v_payload_digest, v_result);
+
+    RETURN v_result;
+  END IF;
+
+  IF v_sync_mode = 'quarantine' THEN
+    v_quarantine_id := public.record_sync_write_quarantine(
+      v_op_id, v_user, 'task', v_task_id, v_client_git, v_client_origin, 'sync_quarantine', payload
+    );
+    v_result := jsonb_build_object(
+      'status', 'quarantined',
+      'decision', 'quarantined',
+      'reason', 'sync_quarantine',
+      'quarantine_id', v_quarantine_id,
+      'changed_fields', v_changed_fields
+    );
+
+    INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+      status, reject_reason, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin,
+      payload_digest, result_payload)
+    VALUES (v_op_id, v_user, 'task', v_task_id, 'quarantined',
+      'sync_quarantine', v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin,
+      v_payload_digest, v_result);
+
+    RETURN v_result;
+  END IF;
+
+  IF v_existing_project_id IS NOT NULL
+    AND v_local_updated IS NOT NULL
+    AND v_existing_updated IS NOT NULL
+    AND v_existing_updated > v_local_updated + v_skew_grace
+  THEN
+    v_result := jsonb_build_object(
+      'status', 'remote-newer',
+      'decision', 'rejected',
+      'reason', 'stale_task_payload',
+      'remote_updated_at', v_existing_updated,
+      'changed_fields', v_changed_fields
+    );
+
+    INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+      status, reject_reason, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin,
+      payload_digest, result_payload)
+    VALUES (v_op_id, v_user, 'task', v_task_id, 'remote-newer',
+      'stale_task_payload', v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin,
+      v_payload_digest, v_result);
+
+    RETURN v_result;
+  END IF;
+
+  -- Preserve owner/protocol/LWW decisions above; malformed new writes remain unacknowledged.
+  IF (v_task ? 'content') AND jsonb_typeof(v_task->'content') IS DISTINCT FROM 'string' THEN
+    RETURN jsonb_build_object(
+      'status','reconciliation-pending','reason','task_content_type_invalid',
+      'decision','preserve-local-operation','reconciliation_required',true,
+      'operation_id',v_op_id,'task_id',v_task_id,
+      'payload_digest',v_payload_digest,
+      'replay_payload_digest',public.sync_rpc_replay_payload_digest(payload)
+    );
+  END IF;
+
+  PERFORM set_config('app.operation_id', v_op_id::TEXT, true);
+  PERFORM set_config('app.client_git_sha', COALESCE(v_client_git, ''), true);
+  PERFORM set_config('app.client_origin', COALESCE(v_client_origin, ''), true);
+  PERFORM set_config('app.deployment_epoch', v_client_epoch::TEXT, true);
+  PERFORM set_config('app.payload_digest', v_payload_digest, true);
+  PERFORM set_config('app.origin_unverified', v_origin_unverified::TEXT, true);
+
+  PERFORM public.batch_upsert_tasks(ARRAY[v_task_for_write], v_project_id);
+  SELECT t.updated_at INTO v_written_updated FROM public.tasks t WHERE t.id = v_task_id;
+  SELECT a.id INTO v_audit_id
+  FROM public.task_change_audit a
+  WHERE a.operation_id = v_op_id
+    AND a.task_id = v_task_id
+  ORDER BY a.id DESC
+  LIMIT 1;
+
+  v_result := jsonb_build_object(
+    'status', 'applied',
+    'decision', 'applied',
+    'reason', CASE
+      WHEN v_sync_mode = 'audit_only' THEN 'audit_only'
+      WHEN v_existing_project_id IS NULL THEN 'insert'
+      ELSE 'fresh-local-update'
+    END,
+    'operation_id', v_op_id,
+    'task_id', v_task_id,
+    'updated_at', v_written_updated,
+    'changed_fields', v_changed_fields,
+    'audit_id', v_audit_id,
+    'origin_unverified', v_origin_unverified
+  );
+
+  INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+    status, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin,
+    payload_digest, result_payload)
+  VALUES (v_op_id, v_user, 'task', v_task_id, 'applied',
+    v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin,
+    v_payload_digest, v_result);
+
+  RETURN v_result;
+END;
+$$;
+ALTER FUNCTION public.sync_upsert_task__unguarded_20260628(jsonb) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.sync_upsert_task__unguarded_20260628(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+
+-- Tested sync_delete_tasks__unguarded_20260628 source postimage (blank-line whitespace normalized on emission); body MD5 a4709f70276ceab3d954e656a552bc12.
+CREATE OR REPLACE FUNCTION public.sync_delete_tasks__unguarded_20260628(payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $$
+DECLARE
+  v_user UUID := auth.uid();
+  v_op_id UUID := (payload->>'operation_id')::UUID;
+  v_protocol INTEGER := COALESCE((payload->>'protocol_version')::INTEGER, 0);
+  v_client_epoch BIGINT := COALESCE((payload->>'deployment_epoch')::BIGINT, 0);
+  v_deployment_target TEXT := payload->>'deployment_target';
+  v_client_git TEXT := payload->>'client_git_sha';
+  v_client_origin TEXT := payload->>'client_origin';
+  v_project_id UUID := (payload->>'project_id')::UUID;
+  v_delete_mode TEXT := COALESCE(NULLIF(payload->>'delete_mode', ''), 'purge');
+  v_task_ids UUID[];
+  v_base_map JSONB := payload->'base_updated_at_map';
+  v_min_protocol INTEGER;
+  v_min_epoch BIGINT;
+  v_owner_id UUID;
+  v_log_existing RECORD;
+  v_result JSONB;
+  v_deleted_count INTEGER;
+  v_attachment_paths TEXT[];
+  v_task_id UUID;
+  v_existing_updated TIMESTAMPTZ;
+  v_base_str TEXT;
+  v_base_ts TIMESTAMPTZ;
+  v_kept UUID[] := ARRAY[]::UUID[];
+  v_skipped UUID[] := ARRAY[]::UUID[];
+  v_skew_grace CONSTANT INTERVAL := INTERVAL '1 second';
+BEGIN
+  SELECT COALESCE(array_agg(task_id::UUID), ARRAY[]::UUID[])
+    INTO v_task_ids
+    FROM jsonb_array_elements_text(COALESCE(payload->'task_ids', '[]'::JSONB)) AS t(task_id);
+
+  IF v_user IS NULL OR v_op_id IS NULL OR v_project_id IS NULL OR array_length(v_task_ids, 1) IS NULL THEN
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'missing required fields');
+  END IF;
+
+  IF v_delete_mode NOT IN ('soft', 'purge') THEN
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'invalid delete_mode');
+  END IF;
+
+  SELECT * INTO v_log_existing FROM public.sync_operation_log WHERE operation_id = v_op_id;
+  IF FOUND THEN
+    IF v_log_existing.user_id <> v_user THEN
+      RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'operation_id owned by other user');
+    END IF;
+    RETURN COALESCE(
+      v_log_existing.result_payload,
+      jsonb_build_object('status', v_log_existing.status, 'reason', v_log_existing.reject_reason)
+    );
+  END IF;
+
+  SELECT min_protocol_version, deployment_epoch INTO v_min_protocol, v_min_epoch
+    FROM public.sync_protocol_state WHERE scope = 'global';
+  IF v_protocol < COALESCE(v_min_protocol, 1) OR v_client_epoch < COALESCE(v_min_epoch, 0) THEN
+    INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+      status, reject_reason, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin)
+    VALUES (v_op_id, v_user, 'task-delete', v_project_id, 'client-version-rejected',
+      CASE
+        WHEN v_protocol < COALESCE(v_min_protocol, 1) THEN 'protocol_version_below_min'
+        ELSE 'deployment_epoch_below_min'
+      END,
+      v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin);
+    RETURN jsonb_build_object(
+      'status', 'client-version-rejected',
+      'minProtocolVersion', v_min_protocol,
+      'deploymentEpoch', COALESCE(v_min_epoch, 0)
+    );
+  END IF;
+
+  SELECT owner_id INTO v_owner_id
+    FROM public.projects
+    WHERE id = v_project_id
+      AND owner_id = v_user
+      AND deleted_at IS NULL
+    FOR SHARE NOWAIT;
+
+  IF v_owner_id IS NULL THEN
+    INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+      status, reject_reason, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin)
+    VALUES (v_op_id, v_user, 'task-delete', v_project_id, 'unauthorized',
+      'project_not_owned', v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin);
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'project_not_owned');
+  END IF;
+
+  -- 当 payload 携带 base_updated_at_map 时，对每个 task 做 stale 判定，剔除"已被远端更新"的 task
+
+  IF v_base_map IS NULL OR jsonb_typeof(v_base_map) IS DISTINCT FROM 'object' THEN
+    v_skipped := v_task_ids;
+  ELSE
+    FOREACH v_task_id IN ARRAY v_task_ids
+    LOOP
+      SELECT t.updated_at
+        INTO v_existing_updated
+        FROM public.tasks t
+        WHERE t.id = v_task_id
+          AND t.project_id = v_project_id
+        FOR UPDATE;
+
+      v_base_str := v_base_map->>(v_task_id::TEXT);
+      BEGIN
+        v_base_ts := NULLIF(v_base_str, '')::TIMESTAMPTZ;
+      EXCEPTION WHEN OTHERS THEN
+        v_base_ts := NULL;
+      END;
+
+      IF v_base_ts IS NULL
+        OR NOT isfinite(v_base_ts)
+        OR (
+          v_existing_updated IS NOT NULL
+          AND v_existing_updated > v_base_ts + v_skew_grace
+        )
+      THEN
+        v_skipped := array_append(v_skipped, v_task_id);
+      ELSE
+        v_kept := array_append(v_kept, v_task_id);
+      END IF;
+    END LOOP;
+  END IF;
+  v_task_ids := v_kept;
+
+  -- 全部被剔除：返回 applied + skipped_ids，客户端据此重排队（不阻塞其他 task）
+  IF array_length(v_task_ids, 1) IS NULL THEN
+    v_result := jsonb_build_object(
+      'status', 'applied',
+      'operation_id', v_op_id,
+      'project_id', v_project_id,
+      'delete_mode', v_delete_mode,
+      'deleted_count', 0,
+      'attachment_paths', '[]'::JSONB,
+      'skipped_ids', COALESCE(to_jsonb(v_skipped), '[]'::JSONB)
+    );
+
+    INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+      status, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin, result_payload)
+    VALUES (v_op_id, v_user, 'task-delete', v_project_id, 'applied',
+      v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin, v_result);
+
+    RETURN v_result;
+  END IF;
+
+  IF v_delete_mode = 'soft' THEN
+    -- The public wrapper already bounds 100 IDs; owner, active-project and
+    -- per-task finite baselines above have locked and filtered this exact set.
+    -- Keep rows/content/IDs restorable and let the existing triggers cascade.
+    UPDATE public.tasks AS t SET deleted_at=now()
+      WHERE t.id=ANY(v_task_ids) AND t.project_id=v_project_id AND t.deleted_at IS NULL;
+    GET DIAGNOSTICS v_deleted_count=ROW_COUNT;
+    v_attachment_paths := ARRAY[]::TEXT[];
+  ELSE
+    SELECT purged.purged_count, purged.attachment_paths
+      INTO v_deleted_count, v_attachment_paths
+      FROM public.purge_tasks_v3(v_project_id, v_task_ids) AS purged;
+  END IF;
+
+  v_result := jsonb_build_object(
+    'status', 'applied',
+    'operation_id', v_op_id,
+    'project_id', v_project_id,
+    'delete_mode', v_delete_mode,
+    'deleted_count', COALESCE(v_deleted_count, 0),
+    'attachment_paths', COALESCE(to_jsonb(v_attachment_paths), '[]'::JSONB),
+    'skipped_ids', COALESCE(to_jsonb(v_skipped), '[]'::JSONB)
+  );
+
+  INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+    status, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin, result_payload)
+  VALUES (v_op_id, v_user, 'task-delete', v_project_id, 'applied',
+    v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin, v_result);
+
+  RETURN v_result;
+END;
+$$;
+ALTER FUNCTION public.sync_delete_tasks__unguarded_20260628(jsonb) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.sync_delete_tasks__unguarded_20260628(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+
+-- Tested sync_upsert_connection__unguarded_20260628 source postimage (blank-line whitespace normalized on emission); body MD5 fdcb737166c84f502f2a1f4c551bd8f2.
+CREATE OR REPLACE FUNCTION public.sync_upsert_connection__unguarded_20260628(payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $$
+DECLARE
+  v_user UUID := auth.uid();
+  v_op_id UUID := (payload->>'operation_id')::UUID;
+  v_protocol INTEGER := COALESCE((payload->>'protocol_version')::INTEGER, 0);
+  v_local_updated TIMESTAMPTZ := public.sync_extract_local_updated(payload, 'connection');
+  v_client_epoch BIGINT := COALESCE((payload->>'deployment_epoch')::BIGINT, 0);
+  v_deployment_target TEXT := payload->>'deployment_target';
+  v_client_git TEXT := payload->>'client_git_sha';
+  v_client_origin TEXT := payload->>'client_origin';
+  v_conn JSONB := payload->'connection';
+  v_local_deleted TIMESTAMPTZ := NULLIF(payload->'connection'->>'deleted_at', '')::TIMESTAMPTZ;
+  v_conn_id UUID := (v_conn->>'id')::UUID;
+  v_project_id UUID := (v_conn->>'project_id')::UUID;
+  v_min_protocol INTEGER;
+  v_min_epoch BIGINT;
+  v_local_freshness TIMESTAMPTZ;
+  v_same_id_tombstone_deleted TIMESTAMPTZ;
+  v_endpoint_tombstone_deleted TIMESTAMPTZ;
+  v_existing_owner UUID;
+  v_existing_project_id UUID;
+  v_existing_updated TIMESTAMPTZ;
+  v_existing_source UUID;
+  v_existing_target UUID;
+  v_existing_deleted TIMESTAMPTZ;
+  v_is_stale BOOLEAN;
+  v_skew_grace CONSTANT INTERVAL := INTERVAL '1 second';
+  v_log_existing RECORD;
+  v_result JSONB;
+  v_written_updated TIMESTAMPTZ;
+BEGIN
+  IF v_user IS NULL OR v_op_id IS NULL OR v_conn_id IS NULL OR v_project_id IS NULL THEN
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'missing required fields');
+  END IF;
+
+  PERFORM pg_advisory_xact_lock(hashtext('sync_upsert_connection'), hashtext(v_conn_id::TEXT));
+
+  SELECT user_id, result_payload, status, reject_reason
+    INTO v_log_existing
+    FROM public.sync_operation_log
+    WHERE operation_id = v_op_id;
+  IF FOUND THEN
+    IF v_log_existing.user_id <> v_user THEN
+      RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'operation_id owned by other user');
+    END IF;
+    RETURN COALESCE(
+      v_log_existing.result_payload,
+      jsonb_build_object('status', v_log_existing.status, 'reason', v_log_existing.reject_reason)
+    );
+  END IF;
+
+  SELECT min_protocol_version, deployment_epoch INTO v_min_protocol, v_min_epoch
+    FROM public.sync_protocol_state WHERE scope = 'global';
+  IF v_protocol < COALESCE(v_min_protocol, 1) OR v_client_epoch < COALESCE(v_min_epoch, 0) THEN
+    INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+      status, reject_reason, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin)
+    VALUES (v_op_id, v_user, 'connection', v_conn_id, 'client-version-rejected',
+      CASE
+        WHEN v_protocol < COALESCE(v_min_protocol, 1) THEN 'protocol_version_below_min'
+        ELSE 'deployment_epoch_below_min'
+      END,
+      v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin);
+    RETURN jsonb_build_object(
+      'status', 'client-version-rejected',
+      'minProtocolVersion', v_min_protocol,
+      'deploymentEpoch', COALESCE(v_min_epoch, 0)
+    );
+  END IF;
+
+  SELECT p.owner_id INTO v_existing_owner FROM public.projects p
+    WHERE p.id = v_project_id AND p.deleted_at IS NULL
+    FOR SHARE NOWAIT;
+  IF v_existing_owner IS DISTINCT FROM v_user THEN
+    INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+      status, reject_reason, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin)
+    VALUES (v_op_id, v_user, 'connection', v_conn_id, 'unauthorized',
+      'project_not_owned', v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin);
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'project_not_owned');
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1
+    FROM public.tasks source_task
+    JOIN public.tasks target_task ON target_task.id = (v_conn->>'target_id')::UUID
+    WHERE source_task.id = (v_conn->>'source_id')::UUID
+      AND source_task.project_id = v_project_id
+      AND target_task.project_id = v_project_id
+      AND source_task.deleted_at IS NULL
+      AND target_task.deleted_at IS NULL
+  ) THEN
+    INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+      status, reject_reason, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin)
+    VALUES (v_op_id, v_user, 'connection', v_conn_id, 'unauthorized',
+      'connection_endpoint_not_in_project', v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin);
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'connection_endpoint_not_in_project');
+  END IF;
+
+  v_local_freshness := GREATEST(
+    COALESCE(v_local_updated, '-infinity'::TIMESTAMPTZ),
+    COALESCE(v_local_deleted, '-infinity'::TIMESTAMPTZ)
+  );
+
+  SELECT ct.deleted_at INTO v_same_id_tombstone_deleted
+    FROM public.connection_tombstones ct
+    WHERE ct.connection_id = v_conn_id
+    LIMIT 1;
+
+  IF v_same_id_tombstone_deleted IS NOT NULL THEN
+    INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+      status, reject_reason, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin)
+    VALUES (v_op_id, v_user, 'connection', v_conn_id, 'remote-newer',
+      'connection_tombstone', v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin);
+    RETURN jsonb_build_object(
+      'status', 'remote-newer',
+      'remote_updated_at', v_same_id_tombstone_deleted,
+      'reason', 'connection_tombstone'
+    );
+  END IF;
+
+  SELECT ct.deleted_at INTO v_endpoint_tombstone_deleted
+    FROM public.connection_tombstones ct
+    WHERE ct.project_id = v_project_id
+      AND ct.source_id = (v_conn->>'source_id')::UUID
+      AND ct.target_id = (v_conn->>'target_id')::UUID
+    ORDER BY ct.deleted_at DESC
+    LIMIT 1;
+
+  IF v_endpoint_tombstone_deleted IS NOT NULL AND v_endpoint_tombstone_deleted >= v_local_freshness THEN
+    INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+      status, reject_reason, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin)
+    VALUES (v_op_id, v_user, 'connection', v_conn_id, 'remote-newer',
+      'endpoint_tombstone', v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin);
+    RETURN jsonb_build_object(
+      'status', 'remote-newer',
+      'remote_updated_at', v_endpoint_tombstone_deleted,
+      'reason', 'endpoint_tombstone'
+    );
+  END IF;
+
+  SELECT ct.deleted_at INTO v_endpoint_tombstone_deleted
+    FROM public.connection_tombstones ct
+    WHERE ct.project_id = v_project_id
+      AND ct.source_id IS NULL
+      AND ct.target_id IS NULL
+    ORDER BY ct.deleted_at DESC
+    LIMIT 1;
+
+  IF v_endpoint_tombstone_deleted IS NOT NULL AND v_endpoint_tombstone_deleted >= v_local_freshness THEN
+    INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+      status, reject_reason, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin)
+    VALUES (v_op_id, v_user, 'connection', v_conn_id, 'remote-newer',
+      'legacy_endpointless_tombstone', v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin);
+    RETURN jsonb_build_object(
+      'status', 'remote-newer',
+      'remote_updated_at', v_endpoint_tombstone_deleted,
+      'reason', 'legacy_endpointless_tombstone'
+    );
+  END IF;
+
+  -- 抓取 existing 行（包括身份/状态字段），用于陈旧写判定
+  SELECT c.project_id, p.owner_id, c.updated_at, c.source_id, c.target_id, c.deleted_at
+    INTO v_existing_project_id, v_existing_owner, v_existing_updated, v_existing_source, v_existing_target, v_existing_deleted
+    FROM public.connections c
+    JOIN public.projects p ON p.id = c.project_id
+    WHERE c.id = v_conn_id
+    FOR UPDATE OF c;
+
+  IF v_existing_project_id IS NOT NULL
+    AND (v_existing_project_id <> v_project_id OR v_existing_owner IS DISTINCT FROM v_user)
+  THEN
+    INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+      status, reject_reason, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin)
+    VALUES (v_op_id, v_user, 'connection', v_conn_id, 'unauthorized',
+      'connection_owned_by_other_project', v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin);
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'connection_owned_by_other_project');
+  END IF;
+
+  -- 陈旧写判定：payload.updated_at 比 existing.updated_at 早超过 1s（与 0512 对齐）
+  v_is_stale := COALESCE(
+    v_existing_updated IS NOT NULL
+      AND v_local_updated IS NOT NULL
+      AND v_existing_updated > v_local_updated + v_skew_grace,
+    FALSE
+  );
+
+  IF v_is_stale THEN
+    v_result := jsonb_build_object(
+      'status', 'remote-newer',
+      'operation_id', v_op_id,
+      'connection_id', v_conn_id,
+      'remote_updated_at', v_existing_updated,
+      'reason', 'stale_connection_payload',
+      'stale_payload', true
+    );
+    INSERT INTO public.sync_operation_log (
+      operation_id, user_id, entity_type, entity_id, status, reject_reason,
+      protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin, result_payload
+    ) VALUES (
+      v_op_id, v_user, 'connection', v_conn_id, 'remote-newer', 'stale_connection_payload',
+      v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin, v_result
+    );
+    RETURN v_result;
+  END IF;
+
+  INSERT INTO public.connections AS c (id, project_id, source_id, target_id, title, description, deleted_at, updated_at)
+  VALUES (
+    v_conn_id,
+    v_project_id,
+    (v_conn->>'source_id')::UUID,
+    (v_conn->>'target_id')::UUID,
+    NULLIF(v_conn->>'title', ''),
+    NULLIF(v_conn->>'description', ''),
+    NULLIF(v_conn->>'deleted_at', '')::TIMESTAMPTZ,
+    NOW()
+  )
+  ON CONFLICT (id) DO UPDATE
+    -- 身份/删除态字段：陈旧 payload 不得洗白
+    SET source_id = CASE WHEN v_is_stale THEN v_existing_source ELSE EXCLUDED.source_id END,
+        target_id = CASE WHEN v_is_stale THEN v_existing_target ELSE EXCLUDED.target_id END,
+        deleted_at = CASE WHEN v_is_stale THEN v_existing_deleted ELSE EXCLUDED.deleted_at END,
+        -- 文本字段：LWW，影响有限可接受陈旧覆盖
+        title = EXCLUDED.title,
+        description = EXCLUDED.description,
+        -- updated_at 始终 NOW()，保证 Lamport-clock 单调，便于下游 incremental pull 识别
+        updated_at = NOW()
+  RETURNING c.updated_at INTO v_written_updated;
+
+  v_result := jsonb_build_object(
+    'status', 'applied',
+    'operation_id', v_op_id,
+    'connection_id', v_conn_id,
+    'updated_at', v_written_updated,
+    'stale_payload', v_is_stale
+  );
+
+  INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+    status, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin, result_payload)
+  VALUES (v_op_id, v_user, 'connection', v_conn_id, 'applied',
+    v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin, v_result);
+
+  RETURN v_result;
+END;
+$$;
+ALTER FUNCTION public.sync_upsert_connection__unguarded_20260628(jsonb) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.sync_upsert_connection__unguarded_20260628(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+
+-- Tested prevent_connection_permanent_id_reuse source postimage (blank-line whitespace normalized on emission); body MD5 d0c70db0e3cfe140c9546c396ea57911.
+CREATE OR REPLACE FUNCTION public.prevent_connection_permanent_id_reuse()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'pg_temp'
+AS $$
+DECLARE
+  v_previous_id uuid;
+BEGIN
+  IF TG_OP = 'UPDATE' THEN
+    v_previous_id := OLD.id;
+  END IF;
+  -- Serialize against an existing row's in-flight DELETE before observing its
+  -- tombstone. RC takes a fresh SPI snapshot after this statement; RR/Serializable
+  -- must lock the old visible tuple and raise 40001 if it was deleted since the
+  -- transaction snapshot. A pure BEFORE/AFTER tombstone SELECT cannot do that.
+  -- NOWAIT avoids introducing a row-lock wait cycle with ID rewrites or graph
+  -- cascades: a competing lock produces retryable 55P03 without a false ACK.
+  PERFORM existing.id FROM public.connections existing
+    WHERE existing.id = NEW.id
+    FOR KEY SHARE NOWAIT;
+  -- Global client UUID identity: do not filter by NEW.project_id or trust RLS.
+  IF EXISTS (
+    SELECT 1 FROM public.connection_tombstones ct
+    WHERE ct.connection_id = NEW.id OR ct.connection_id = v_previous_id
+  ) THEN
+    RETURN NULL;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+ALTER FUNCTION public.prevent_connection_permanent_id_reuse() OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.prevent_connection_permanent_id_reuse() FROM PUBLIC,anon,authenticated,service_role;
+
+-- Tested record_connection_tombstone source postimage (blank-line whitespace normalized on emission); body MD5 db47ff893b78dbbfebe47238e293f4df.
+CREATE OR REPLACE FUNCTION public.record_connection_tombstone()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'pg_temp'
+AS $$
+BEGIN
+  -- A physical project cascade removes the parent before child DELETE triggers.
+  -- Tombstones have a project FK and would be removed by the same cascade;
+  -- skip only when the actual project row is gone, using definer visibility.
+  -- Soft-deleted/hidden projects still exist and continue recording tombstones.
+  IF NOT EXISTS (SELECT 1 FROM public.projects p WHERE p.id = OLD.project_id) THEN
+    RETURN OLD;
+  END IF;
+
+  INSERT INTO public.connection_tombstones (
+    connection_id,
+    project_id,
+    source_id,
+    target_id,
+    deleted_at,
+    deleted_by
+  )
+  VALUES (
+    OLD.id,
+    OLD.project_id,
+    OLD.source_id,
+    OLD.target_id,
+    now(),
+    auth.uid()
+  )
+  ON CONFLICT (connection_id)
+  DO UPDATE SET
+    project_id = EXCLUDED.project_id,
+    source_id = COALESCE(EXCLUDED.source_id, public.connection_tombstones.source_id),
+    target_id = COALESCE(EXCLUDED.target_id, public.connection_tombstones.target_id),
+    deleted_at = EXCLUDED.deleted_at,
+    deleted_by = EXCLUDED.deleted_by;
+
+  RETURN OLD;
+END;
+$$;
+ALTER FUNCTION public.record_connection_tombstone() OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.record_connection_tombstone() FROM PUBLIC,anon,authenticated,service_role;
+
+-- Tested batch_get_tombstones source postimage (blank-line whitespace normalized on emission); body MD5 a3a2696028e9b5824ca36b3850c26ab5.
+CREATE OR REPLACE FUNCTION public.batch_get_tombstones(p_project_ids uuid[])
+ RETURNS json
+ LANGUAGE plpgsql
+ STABLE
+ SET search_path TO ''
+AS $$
+DECLARE
+  v_user_id UUID;
+  v_result JSON;
+  v_max_project_ids CONSTANT INTEGER := 100;
+BEGIN
+  v_user_id := auth.uid();
+  IF v_user_id IS NULL THEN
+    RAISE EXCEPTION 'Not authenticated' USING ERRCODE = 'P0001';
+  END IF;
+
+  IF cardinality(COALESCE(p_project_ids, ARRAY[]::UUID[])) > v_max_project_ids THEN
+    RAISE EXCEPTION 'batch_get_tombstones accepts at most % project ids', v_max_project_ids
+      USING ERRCODE = '22023';
+  END IF;
+
+  SELECT json_build_object(
+    'task_tombstones',
+    COALESCE(
+      (SELECT json_agg(json_build_object(
+        'project_id', tt.project_id,
+        'task_id', tt.task_id,
+        'deleted_at', tt.deleted_at
+      ))
+       FROM public.task_tombstones AS tt
+       INNER JOIN public.projects AS p ON p.id = tt.project_id
+       WHERE tt.project_id = ANY(p_project_ids)
+         AND p.owner_id = v_user_id),
+      '[]'::JSON
+    ),
+    'connection_tombstones',
+    COALESCE(
+      (SELECT json_agg(json_build_object(
+        'project_id', ct.project_id,
+        'connection_id', ct.connection_id
+      ))
+       FROM public.connection_tombstones AS ct
+       INNER JOIN public.projects AS p ON p.id = ct.project_id
+       WHERE ct.project_id = ANY(p_project_ids)
+         AND p.owner_id = v_user_id),
+      '[]'::JSON
+    )
+  ) INTO v_result;
+
+  RETURN v_result;
+END;
+$$;
+ALTER FUNCTION public.batch_get_tombstones(uuid[]) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.batch_get_tombstones(uuid[]) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.batch_get_tombstones(uuid[]) TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.batch_get_tombstones(uuid[]) TO "service_role";
+
+-- Tested archive_old_task_change_audit source postimage (blank-line whitespace normalized on emission); body MD5 c9e582e5b8242ba52a566095a5e23d13.
+CREATE OR REPLACE FUNCTION public.archive_old_task_change_audit(p_retention interval DEFAULT '180 days'::interval)
+ RETURNS integer
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO ''
+AS $$
+DECLARE
+  v_batch_size CONSTANT INTEGER := 5000;
+  v_moved INTEGER := 0;
+BEGIN
+  IF p_retention IS NULL OR p_retention <= interval '0' THEN
+    RAISE EXCEPTION 'p_retention must be a positive interval'
+      USING ERRCODE = '22023';
+  END IF;
+
+  WITH candidates AS MATERIALIZED (
+    SELECT audit.* FROM public.task_change_audit audit
+    WHERE audit.changed_at < now()-p_retention
+      AND NOT EXISTS (SELECT 1 FROM public.task_change_audit_archive existing
+        WHERE existing.id=audit.id AND to_jsonb(existing) IS DISTINCT FROM to_jsonb(audit))
+    ORDER BY audit.changed_at,audit.id LIMIT v_batch_size FOR UPDATE OF audit SKIP LOCKED
+  ), archived AS (
+    INSERT INTO public.task_change_audit_archive OVERRIDING SYSTEM VALUE
+    SELECT * FROM candidates ON CONFLICT(id) DO NOTHING RETURNING id
+  ), removed AS (
+    DELETE FROM public.task_change_audit audit USING candidates
+    WHERE audit.id=candidates.id AND (
+      EXISTS(SELECT 1 FROM archived WHERE archived.id=candidates.id)
+      OR EXISTS(SELECT 1 FROM public.task_change_audit_archive existing
+        WHERE existing.id=candidates.id AND to_jsonb(existing)=to_jsonb(candidates)))
+    RETURNING 1
+  ) SELECT count(*)::integer INTO v_moved FROM removed;
+
+  RETURN v_moved;
+END;
+$$;
+ALTER FUNCTION public.archive_old_task_change_audit(interval) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.archive_old_task_change_audit(interval) FROM PUBLIC,anon,authenticated,service_role;
+
+-- Tested cleanup_cron_job_run_details source postimage (blank-line whitespace normalized on emission); body MD5 f07470769da7d138e33bb5852a1bd6a3.
+CREATE OR REPLACE FUNCTION public.cleanup_cron_job_run_details(p_max_age interval DEFAULT '7 days'::interval)
+ RETURNS integer
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO ''
+AS $$
+DECLARE
+  v_batch_size CONSTANT integer := 5000;
+  v_deleted_count integer := 0;
+BEGIN
+  IF p_max_age IS NULL OR p_max_age <= interval '0' THEN
+    RAISE EXCEPTION 'p_max_age must be a positive interval'
+      USING ERRCODE = '22023';
+  END IF;
+
+  IF to_regclass('cron.job_run_details') IS NULL THEN
+    RAISE NOTICE 'Skipping cron job_run_details cleanup; pg_cron job_run_details table is absent.';
+    RETURN 0;
+  END IF;
+
+  EXECUTE $sql$
+    WITH candidates AS (
+      SELECT ctid
+      FROM cron.job_run_details
+      WHERE end_time < now() - $1
+      ORDER BY end_time ASC, ctid
+      LIMIT $2
+      FOR UPDATE SKIP LOCKED
+    ),
+    deleted AS (
+      DELETE FROM cron.job_run_details AS details
+      USING candidates
+      WHERE details.ctid = candidates.ctid
+      RETURNING 1
+    )
+    SELECT count(*)::integer FROM deleted
+  $sql$
+  INTO v_deleted_count
+  USING p_max_age, v_batch_size;
+
+  RETURN v_deleted_count;
+END;
+$$;
+ALTER FUNCTION public.cleanup_cron_job_run_details(interval) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.cleanup_cron_job_run_details(interval) FROM PUBLIC,anon,authenticated,service_role;
+
+-- Tested cleanup_personal_retention_artifacts source postimage (blank-line whitespace normalized on emission); body MD5 2c24610c57b7a5c88938a057a345bc5e.
+CREATE OR REPLACE FUNCTION public.cleanup_personal_retention_artifacts()
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'public'
+AS $$
+DECLARE
+  v_batch_size CONSTANT INTEGER := 10000;
+  v_focus_sessions_deleted INTEGER := 0;
+  v_transcription_usage_deleted INTEGER := 0;
+  v_task_tombstones_deleted INTEGER := 0;
+  v_connection_tombstones_deleted INTEGER := 0;
+BEGIN
+  WITH expired_focus_sessions AS MATERIALIZED (
+    SELECT sessions.ctid
+    FROM public.focus_sessions AS sessions
+    WHERE sessions.ended_at IS NOT NULL
+      AND sessions.updated_at < now() - interval '30 days'
+    ORDER BY sessions.updated_at
+    FOR UPDATE OF sessions SKIP LOCKED
+    LIMIT v_batch_size
+  ),
+  deleted AS (
+    DELETE FROM public.focus_sessions AS sessions
+    WHERE sessions.ctid IN (SELECT ctid FROM expired_focus_sessions)
+    RETURNING 1
+  )
+  SELECT count(*) INTO v_focus_sessions_deleted FROM deleted;
+
+  WITH expired_transcription_usage AS MATERIALIZED (
+    SELECT usage.ctid
+    FROM public.transcription_usage AS usage
+    WHERE usage.created_at < now() - interval '90 days'
+    ORDER BY usage.created_at
+    FOR UPDATE OF usage SKIP LOCKED
+    LIMIT v_batch_size
+  ),
+  deleted AS (
+    DELETE FROM public.transcription_usage AS usage
+    WHERE usage.ctid IN (SELECT ctid FROM expired_transcription_usage)
+    RETURNING 1
+  )
+  SELECT count(*) INTO v_transcription_usage_deleted FROM deleted;
+
+  WITH expired_task_tombstones AS MATERIALIZED (
+    SELECT tombstones.ctid
+    FROM public.task_tombstones AS tombstones
+    WHERE tombstones.deleted_at < now() - interval '30 days'
+    ORDER BY tombstones.deleted_at
+    FOR UPDATE OF tombstones SKIP LOCKED
+    LIMIT v_batch_size
+  ),
+  deleted AS (
+    DELETE FROM public.task_tombstones AS tombstones
+    WHERE tombstones.ctid IN (SELECT ctid FROM expired_task_tombstones)
+    RETURNING 1
+  )
+  SELECT count(*) INTO v_task_tombstones_deleted FROM deleted;
+
+  WITH expired_connection_tombstones AS MATERIALIZED (
+    SELECT tombstones.ctid
+    FROM public.connection_tombstones AS tombstones
+    WHERE tombstones.deleted_at < now() - interval '30 days'
+    ORDER BY tombstones.deleted_at
+    FOR UPDATE OF tombstones SKIP LOCKED
+    LIMIT v_batch_size
+  ),
+  deleted AS (
+    DELETE FROM public.connection_tombstones AS tombstones
+    WHERE tombstones.ctid IN (SELECT ctid FROM expired_connection_tombstones)
+    RETURNING 1
+  )
+  SELECT count(*) INTO v_connection_tombstones_deleted FROM deleted;
+
+  IF (
+    v_focus_sessions_deleted
+    + v_transcription_usage_deleted
+    + v_task_tombstones_deleted
+    + v_connection_tombstones_deleted
+  ) > 0 THEN
+    INSERT INTO public.cleanup_logs (type, details)
+    VALUES (
+      'personal_retention_cleanup',
+      jsonb_build_object(
+        'focus_sessions_deleted', v_focus_sessions_deleted,
+        'transcription_usage_deleted', v_transcription_usage_deleted,
+        'task_tombstones_deleted', v_task_tombstones_deleted,
+        'connection_tombstones_deleted', v_connection_tombstones_deleted,
+        'batch_limit', v_batch_size,
+        'cleanup_time', now()
+      )
+    );
+  END IF;
+
+  RETURN jsonb_build_object(
+    'focus_sessions_deleted', v_focus_sessions_deleted,
+    'transcription_usage_deleted', v_transcription_usage_deleted,
+    'task_tombstones_deleted', v_task_tombstones_deleted,
+    'connection_tombstones_deleted', v_connection_tombstones_deleted,
+    'batch_limit', v_batch_size
+  );
+END;
+$$;
+ALTER FUNCTION public.cleanup_personal_retention_artifacts() OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.cleanup_personal_retention_artifacts() FROM PUBLIC,anon,authenticated,service_role;
+
+-- Tested purge_expired_sync_write_quarantine source postimage (blank-line whitespace normalized on emission); body MD5 989e8cbe9d47d9f76c6df2e0e4c763ce.
+CREATE OR REPLACE FUNCTION public.purge_expired_sync_write_quarantine()
+ RETURNS integer
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO ''
+AS $$
+DECLARE
+  v_batch_size CONSTANT INTEGER := 5000;
+  v_deleted INTEGER := 0;
+BEGIN
+  WITH candidates AS MATERIALIZED (
+    SELECT quarantine.id
+    FROM public.sync_write_quarantine AS quarantine
+    WHERE quarantine.expires_at < now()
+      AND quarantine.reviewed_at IS NULL
+    ORDER BY quarantine.expires_at ASC, quarantine.id ASC
+    LIMIT v_batch_size
+    FOR UPDATE OF quarantine SKIP LOCKED
+  ),
+  deleted AS (
+    DELETE FROM public.sync_write_quarantine AS quarantine
+    USING candidates
+    WHERE quarantine.id = candidates.id
+    RETURNING 1
+  )
+  SELECT count(*)::integer INTO v_deleted FROM deleted;
+
+  RETURN v_deleted;
+END;
+$$;
+ALTER FUNCTION public.purge_expired_sync_write_quarantine() OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.purge_expired_sync_write_quarantine() FROM PUBLIC,anon,authenticated,service_role;
+
+-- Tested update_updated_at_column source postimage (blank-line whitespace normalized on emission); body MD5 301a884953d37769916294bb60562e05.
+CREATE OR REPLACE FUNCTION public.update_updated_at_column()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SET search_path TO 'pg_catalog', 'public'
+AS $$
+BEGIN
+  NEW.updated_at = now();
+  RETURN NEW;
+END;
+$$;
+ALTER FUNCTION public.update_updated_at_column() OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.update_updated_at_column() FROM PUBLIC,anon,authenticated,service_role;
+
+-- Tested trigger_set_updated_at source postimage (blank-line whitespace normalized on emission); body MD5 da5ac28a58c8b4bb30209bf0d3d7082c.
+CREATE OR REPLACE FUNCTION public.trigger_set_updated_at()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SET search_path TO 'pg_catalog', 'public'
+AS $$
+BEGIN
+  NEW.updated_at = NOW();
+  RETURN NEW;
+END;
+$$;
+ALTER FUNCTION public.trigger_set_updated_at() OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.trigger_set_updated_at() FROM PUBLIC,anon,authenticated,service_role;
+
+-- Tested user_preferences_keep_latest_backup_proof source postimage (blank-line whitespace normalized on emission); body MD5 a0d5c2e50237238fb8eee02ad92fc905.
+CREATE OR REPLACE FUNCTION public.user_preferences_keep_latest_backup_proof()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SET search_path TO 'public', 'pg_temp'
+AS $$
+BEGIN
+  IF TG_OP = 'UPDATE'
+     AND OLD.last_backup_proof_at IS NOT NULL
+     AND (
+       NEW.last_backup_proof_at IS NULL
+       OR NEW.last_backup_proof_at < OLD.last_backup_proof_at
+     ) THEN
+    NEW.last_backup_proof_at := OLD.last_backup_proof_at;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+ALTER FUNCTION public.user_preferences_keep_latest_backup_proof() OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.user_preferences_keep_latest_backup_proof() FROM PUBLIC,anon,authenticated,service_role;
+
+-- Tested prevent_tombstoned_connection_writes source postimage (blank-line whitespace normalized on emission); body MD5 c8b2dd2b3ab89057853a983611173aa2.
+CREATE OR REPLACE FUNCTION public.prevent_tombstoned_connection_writes()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SET search_path TO 'pg_catalog', 'public'
+AS $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM public.connection_tombstones WHERE connection_id = NEW.id) THEN
+    -- 静默忽略，防止旧客户端数据复活
+    RETURN NULL;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+ALTER FUNCTION public.prevent_tombstoned_connection_writes() OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.prevent_tombstoned_connection_writes() FROM PUBLIC,anon,authenticated,service_role;
+
+-- Tested check_version_increment source postimage (blank-line whitespace normalized on emission); body MD5 cee4985fbedb0dff7b938f6e96ef7a29.
+CREATE OR REPLACE FUNCTION public.check_version_increment()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SET search_path TO 'pg_catalog', 'public'
+AS $$
+BEGIN
+  -- 只在版本号存在且被修改时检查
+  IF OLD.version IS NOT NULL AND NEW.version IS NOT NULL THEN
+    -- 允许版本号增加或保持不变（用于冲突解决后的强制覆盖）
+    -- 但不允许回退
+    IF NEW.version < OLD.version THEN
+      RAISE WARNING 'Version regression detected: % -> %, allowing update but logging', OLD.version, NEW.version;
+      -- 注意：这里只是警告，不阻止更新，因为冲突解决可能需要这样做
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+ALTER FUNCTION public.check_version_increment() OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.check_version_increment() FROM PUBLIC,anon,authenticated,service_role;
+
+-- Tested validate_task_data source postimage (blank-line whitespace normalized on emission); body MD5 0afe5cfe0c8e7a4b51a5bf1236b043a5.
+CREATE OR REPLACE FUNCTION public.validate_task_data()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SET search_path TO 'pg_catalog', 'public'
+AS $$
+BEGIN
+  -- 规则 1: 拒绝将 title 和 content 同时置空
+  IF (NEW.title IS NULL OR NEW.title = '') AND (NEW.content IS NULL OR NEW.content = '') THEN
+    -- 例外：软删除的任务允许
+    IF NEW.deleted_at IS NOT NULL THEN
+      RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'Task must have either title or content (task_id: %)', NEW.id;
+  END IF;
+
+  -- 规则 2: stage 必须非负（如果有值）
+  IF NEW.stage IS NOT NULL AND NEW.stage < 0 THEN
+    RAISE EXCEPTION 'Invalid stage value: % (must be >= 0)', NEW.stage;
+  END IF;
+
+  -- 规则 3: rank 必须是正数（如果有值）
+  IF NEW.rank IS NOT NULL AND NEW.rank < 0 THEN
+    RAISE EXCEPTION 'Invalid rank value: % (must be >= 0)', NEW.rank;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+ALTER FUNCTION public.validate_task_data() OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.validate_task_data() FROM PUBLIC,anon,authenticated,service_role;
+
+-- Tested prevent_soft_deleted_row_resurrection source postimage (blank-line whitespace normalized on emission); body MD5 7c2379ec42612b40d67ef36dd6f31951.
+CREATE OR REPLACE FUNCTION public.prevent_soft_deleted_row_resurrection()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SET search_path TO 'public', 'pg_temp'
+AS $$
+BEGIN
+  IF OLD.deleted_at IS NOT NULL AND NEW.deleted_at IS NULL THEN
+    RAISE EXCEPTION 'soft-deleted % row cannot be resurrected via sync write', TG_TABLE_NAME
+      USING ERRCODE = 'P0001',
+            DETAIL = format('id=%s old_deleted_at=%s', COALESCE(NEW.id::text, '<unknown>'), OLD.deleted_at::text),
+            HINT = 'Pull latest remote state instead of clearing deleted_at.';
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+ALTER FUNCTION public.prevent_soft_deleted_row_resurrection() OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.prevent_soft_deleted_row_resurrection() FROM PUBLIC,anon,authenticated,service_role;
+
+-- Tested cascade_soft_delete_connections source postimage (blank-line whitespace normalized on emission); body MD5 2eb5d6f6610aff9ccd3a744543c0b33d.
+CREATE OR REPLACE FUNCTION public.cascade_soft_delete_connections()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'pg_catalog'
+AS $$
+BEGIN
+  -- 仅当 deleted_at 从 NULL 变为非 NULL 时触发（软删除）
+  IF OLD.deleted_at IS NULL AND NEW.deleted_at IS NOT NULL THEN
+    UPDATE public.connections
+    SET deleted_at = NEW.deleted_at
+    WHERE deleted_at IS NULL
+      AND project_id = NEW.project_id
+      AND (source_id = NEW.id OR target_id = NEW.id);
+  END IF;
+  RETURN NEW;
+END;
+$$;
+ALTER FUNCTION public.cascade_soft_delete_connections() OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.cascade_soft_delete_connections() FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.cascade_soft_delete_connections() TO "service_role";
+
+-- Tested rls_auto_enable source postimage (blank-line whitespace normalized on emission); body MD5 ffa7011c9e19ac4fdf492ccdd75c3e5b.
+CREATE OR REPLACE FUNCTION public.rls_auto_enable()
+ RETURNS event_trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'pg_temp'
+AS $$
+DECLARE
+  cmd RECORD;
+BEGIN
+  FOR cmd IN
+    SELECT *
+    FROM pg_event_trigger_ddl_commands()
+    WHERE command_tag IN ('CREATE TABLE', 'CREATE TABLE AS', 'SELECT INTO')
+      AND object_type IN ('table', 'partitioned table')
+  LOOP
+    IF cmd.schema_name = 'public' THEN
+      EXECUTE format('ALTER TABLE IF EXISTS %s ENABLE ROW LEVEL SECURITY', cmd.object_identity);
+    END IF;
+  END LOOP;
+END;
+$$;
+ALTER FUNCTION public.rls_auto_enable() OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.rls_auto_enable() FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.rls_auto_enable() TO "service_role";
+
+-- Tested sync_upsert_task source postimage (blank-line whitespace normalized on emission); body MD5 e9362d1b5bfa8e83489a0b81f694dc4f.
+CREATE OR REPLACE FUNCTION public.sync_upsert_task(payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'public', 'extensions', 'pg_temp'
+AS $$
+declare
+  v_user uuid := auth.uid();
+  v_op_id uuid := nullif(payload->>'operation_id','')::uuid;
+  v_task jsonb := coalesce(payload->'task','{}'::jsonb);
+  v_task_id uuid := nullif(v_task->>'id','')::uuid;
+  v_project_id uuid := nullif(v_task->>'project_id','')::uuid;
+  v_write_intent text := coalesce(nullif(v_task->>'write_intent',''),nullif(v_task->>'writeIntent',''));
+  v_payload_digest text := encode(extensions.digest(payload::text,'sha256'),'hex');
+  v_replay_payload_digest text := public.sync_rpc_replay_payload_digest(payload);
+  v_changed_fields jsonb;
+  v_replay_result jsonb;
+  v_result jsonb;
+  v_quarantine_id bigint;
+BEGIN
+  if v_task_id is not null then perform pg_advisory_xact_lock(hashtext('sync_upsert_task'),hashtext(v_task_id::text)); end if;
+  v_replay_result := public.sync_resolve_operation_replay(v_op_id,v_user,payload);
+  if v_replay_result is not null then return v_replay_result; end if;
+  if v_task_id is not null then v_changed_fields := public.sync_task_changed_fields(v_task_id,v_task); end if;
+  if v_user is not null and v_op_id is not null and v_task_id is not null and v_project_id is not null and v_changed_fields is not null and v_write_intent is null then
+    v_quarantine_id := public.record_sync_write_quarantine(v_op_id,v_user,'task',v_task_id,payload->>'client_git_sha',payload->>'client_origin','task_write_intent_required',payload);
+    v_result := jsonb_build_object('status','quarantined','decision','quarantined','reason','task_write_intent_required','operation_id',v_op_id,'task_id',v_task_id,'changed_fields',v_changed_fields,'write_intent',v_write_intent,'quarantine_id',v_quarantine_id,'audit_id',null);
+    insert into public.sync_operation_log(operation_id,user_id,entity_type,entity_id,status,reject_reason,protocol_version,deployment_epoch,deployment_target,client_git_sha,client_origin,payload_digest,replay_payload_digest,result_payload)
+    values(v_op_id,v_user,'task',v_task_id,'quarantined','task_write_intent_required',coalesce((payload->>'protocol_version')::integer,0),coalesce((payload->>'deployment_epoch')::bigint,0),payload->>'deployment_target',payload->>'client_git_sha',payload->>'client_origin',v_payload_digest,v_replay_payload_digest,v_result);
+    return v_result;
+  end if;
+  v_result := public.sync_upsert_task__unguarded_20260628(payload);
+  if v_changed_fields is not null and v_result->>'status' in ('applied','remote-newer','quarantined') then
+    v_result := jsonb_set(v_result,'{changed_fields}',v_changed_fields,true);
+    if v_user is not null and v_op_id is not null then update public.sync_operation_log set result_payload=v_result where operation_id=v_op_id and user_id=v_user; end if;
+  end if;
+  return v_result;
+end;$$;
+ALTER FUNCTION public.sync_upsert_task(jsonb) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.sync_upsert_task(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_upsert_task(jsonb) TO "authenticated";
+
+-- Tested sync_increment_routine_completion source postimage (blank-line whitespace normalized on emission); body MD5 82ab96dfd0a643722b4f6716f887bf7c.
+CREATE OR REPLACE FUNCTION public.sync_increment_routine_completion(payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'public', 'extensions', 'pg_temp'
+AS $$
+DECLARE
+  v_user UUID := auth.uid();
+  v_op_id UUID := NULLIF(payload->>'operation_id', '')::UUID;
+  v_replay_result JSONB;
+BEGIN
+  v_replay_result := public.sync_resolve_operation_replay(v_op_id, v_user, payload);
+  IF v_replay_result IS NOT NULL THEN
+    RETURN v_replay_result;
+  END IF;
+  RETURN public.sync_increment_routine_completion__unguarded_20260628(payload);
+END;
+$$;
+ALTER FUNCTION public.sync_increment_routine_completion(jsonb) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.sync_increment_routine_completion(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_increment_routine_completion(jsonb) TO "authenticated";
+
+-- Tested sync_upsert_project__unguarded_20260628 source postimage (blank-line whitespace normalized on emission); body MD5 5764a6bcb748ff7f70546fbcefa64873.
+CREATE OR REPLACE FUNCTION public.sync_upsert_project__unguarded_20260628(payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $$
+DECLARE
+  v_user UUID := auth.uid();
+  v_op_id UUID := (payload->>'operation_id')::UUID;
+  v_protocol INTEGER := COALESCE((payload->>'protocol_version')::INTEGER, 0);
+  v_local_updated TIMESTAMPTZ := public.sync_extract_local_updated(payload, 'project');
+  v_client_epoch BIGINT := COALESCE((payload->>'deployment_epoch')::BIGINT, 0);
+  v_deployment_target TEXT := payload->>'deployment_target';
+  v_client_git TEXT := payload->>'client_git_sha';
+  v_client_origin TEXT := payload->>'client_origin';
+  v_project JSONB := payload->'project';
+  v_project_id UUID := (v_project->>'id')::UUID;
+  v_min_protocol INTEGER;
+  v_min_epoch BIGINT;
+  v_existing_owner UUID;
+  v_existing_updated TIMESTAMPTZ;
+  v_existing_deleted TIMESTAMPTZ;
+  v_existing_title TEXT;
+  v_existing_description TEXT;
+  v_existing_version INTEGER;
+  v_existing_migrated BOOLEAN;
+  v_is_stale BOOLEAN;
+  v_skew_grace CONSTANT INTERVAL := INTERVAL '1 second';
+  v_log_existing RECORD;
+  v_result JSONB;
+  v_written_updated TIMESTAMPTZ;
+BEGIN
+  IF v_user IS NULL OR v_op_id IS NULL OR v_project_id IS NULL THEN
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'missing required fields');
+  END IF;
+
+  PERFORM pg_advisory_xact_lock(hashtext('sync_upsert_project'), hashtext(v_project_id::TEXT));
+
+  SELECT user_id, result_payload, status, reject_reason
+    INTO v_log_existing
+    FROM public.sync_operation_log
+    WHERE operation_id = v_op_id;
+  IF FOUND THEN
+    IF v_log_existing.user_id <> v_user THEN
+      RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'operation_id owned by other user');
+    END IF;
+    RETURN COALESCE(
+      v_log_existing.result_payload,
+      jsonb_build_object('status', v_log_existing.status, 'reason', v_log_existing.reject_reason)
+    );
+  END IF;
+
+  SELECT min_protocol_version, deployment_epoch INTO v_min_protocol, v_min_epoch
+    FROM public.sync_protocol_state WHERE scope = 'global';
+  IF v_protocol < COALESCE(v_min_protocol, 1) OR v_client_epoch < COALESCE(v_min_epoch, 0) THEN
+    INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+      status, reject_reason, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin)
+    VALUES (v_op_id, v_user, 'project', v_project_id, 'client-version-rejected',
+      CASE
+        WHEN v_protocol < COALESCE(v_min_protocol, 1) THEN 'protocol_version_below_min'
+        ELSE 'deployment_epoch_below_min'
+      END,
+      v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin);
+    RETURN jsonb_build_object(
+      'status', 'client-version-rejected',
+      'minProtocolVersion', v_min_protocol,
+      'deploymentEpoch', COALESCE(v_min_epoch, 0)
+    );
+  END IF;
+
+  SELECT owner_id, updated_at, deleted_at, title, description, version, migrated_to_v2
+    INTO v_existing_owner, v_existing_updated, v_existing_deleted,
+         v_existing_title, v_existing_description, v_existing_version, v_existing_migrated
+    FROM public.projects
+    WHERE id = v_project_id
+    FOR UPDATE;
+
+  IF v_existing_owner IS NOT NULL AND v_existing_owner <> v_user THEN
+    INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+      status, reject_reason, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin)
+    VALUES (v_op_id, v_user, 'project', v_project_id, 'unauthorized',
+      'project_owned_by_other', v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin);
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'project_owned_by_other');
+  END IF;
+
+  IF v_existing_deleted IS NOT NULL THEN
+    INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+      status, reject_reason, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin)
+    VALUES (v_op_id, v_user, 'project', v_project_id, 'deleted-remote-newer',
+      'remote_project_tombstone', v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin);
+    RETURN jsonb_build_object(
+      'status', 'deleted-remote-newer',
+      'remote_updated_at', COALESCE(v_existing_updated, v_existing_deleted),
+      'reason', 'remote_project_tombstone'
+    );
+  END IF;
+
+  -- 陈旧写判定（仅对 UPDATE 路径有意义；INSERT 路径下 v_existing_updated 为 NULL → FALSE）
+  v_is_stale := COALESCE(
+    v_existing_updated IS NOT NULL
+      AND v_local_updated IS NOT NULL
+      AND v_existing_updated > v_local_updated + v_skew_grace,
+    FALSE
+  );
+
+  IF v_is_stale THEN
+    v_result := jsonb_build_object(
+      'status', 'remote-newer',
+      'operation_id', v_op_id,
+      'project_id', v_project_id,
+      'remote_updated_at', v_existing_updated,
+      'reason', 'stale_project_payload',
+      'stale_payload', TRUE
+    );
+    INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+      status, reject_reason, protocol_version, deployment_epoch, deployment_target,
+      client_git_sha, client_origin, result_payload)
+    VALUES (v_op_id, v_user, 'project', v_project_id, 'remote-newer', 'stale_project_payload',
+      v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin, v_result);
+    RETURN v_result;
+  END IF;
+
+  IF v_existing_updated IS NULL THEN
+    INSERT INTO public.projects AS p (id, owner_id, title, description, version, migrated_to_v2, deleted_at, updated_at)
+    VALUES (
+      v_project_id,
+      v_user,
+      v_project->>'title',
+      NULLIF(v_project->>'description', ''),
+      COALESCE((v_project->>'version')::INTEGER, 1),
+      COALESCE((v_project->>'migrated_to_v2')::BOOLEAN, TRUE),
+      NULLIF(v_project->>'deleted_at', '')::TIMESTAMPTZ,
+      NOW()
+    )
+    RETURNING p.updated_at INTO v_written_updated;
+  ELSE
+    UPDATE public.projects AS p
+    SET title = CASE WHEN v_is_stale THEN v_existing_title ELSE v_project->>'title' END,
+        description = CASE
+          WHEN v_is_stale THEN v_existing_description
+          ELSE NULLIF(v_project->>'description', '')
+        END,
+        version = CASE
+          WHEN v_is_stale THEN COALESCE(v_existing_version, p.version, 1)
+          ELSE COALESCE((v_project->>'version')::INTEGER, p.version, 1)
+        END,
+        migrated_to_v2 = CASE
+          WHEN v_is_stale THEN COALESCE(v_existing_migrated, TRUE)
+          ELSE COALESCE((v_project->>'migrated_to_v2')::BOOLEAN, TRUE)
+        END,
+        deleted_at = CASE
+          WHEN v_is_stale THEN v_existing_deleted
+          ELSE NULLIF(v_project->>'deleted_at', '')::TIMESTAMPTZ
+        END,
+        updated_at = NOW()
+    WHERE p.id = v_project_id
+    RETURNING p.updated_at INTO v_written_updated;
+  END IF;
+
+  v_result := jsonb_build_object(
+    'status', 'applied',
+    'operation_id', v_op_id,
+    'project_id', v_project_id,
+    'updated_at', v_written_updated,
+    'stale_payload', v_is_stale
+  );
+
+  INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+    status, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin, result_payload)
+  VALUES (v_op_id, v_user, 'project', v_project_id, 'applied',
+    v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin, v_result);
+
+  RETURN v_result;
+END;
+$$;
+ALTER FUNCTION public.sync_upsert_project__unguarded_20260628(jsonb) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.sync_upsert_project__unguarded_20260628(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+
+-- Tested sync_upsert_blackbox_entry__unguarded_20260628 source postimage (blank-line whitespace normalized on emission); body MD5 28b76f9c1c521c0ab35801f0ccc1ac21.
+CREATE OR REPLACE FUNCTION public.sync_upsert_blackbox_entry__unguarded_20260628(payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'pg_temp'
+AS $$
+DECLARE
+  v_user UUID := auth.uid();
+  v_op_id UUID := (payload->>'operation_id')::UUID;
+  v_protocol INTEGER := COALESCE((payload->>'protocol_version')::INTEGER, 0);
+  v_local_updated TIMESTAMPTZ := public.sync_extract_local_updated(payload, 'entry');
+  v_client_epoch BIGINT := COALESCE((payload->>'deployment_epoch')::BIGINT, 0);
+  v_deployment_target TEXT := payload->>'deployment_target';
+  v_client_git TEXT := payload->>'client_git_sha';
+  v_client_origin TEXT := payload->>'client_origin';
+  v_entry JSONB := payload->'entry';
+  v_entry_id UUID := (v_entry->>'id')::UUID;
+  v_project_id UUID := NULLIF(v_entry->>'project_id', '')::UUID;
+  v_min_protocol INTEGER;
+  v_min_epoch BIGINT;
+  v_existing_owner UUID;
+  v_existing_exists BOOLEAN := FALSE;
+  v_existing_updated TIMESTAMPTZ;
+  v_existing_project UUID;
+  v_existing_is_read BOOLEAN;
+  v_existing_is_completed BOOLEAN;
+  v_existing_completed_at TIMESTAMPTZ;
+  v_existing_is_archived BOOLEAN;
+  v_existing_snooze_until TIMESTAMPTZ;
+  v_existing_snooze_count INTEGER;
+  v_existing_deleted TIMESTAMPTZ;
+  v_existing_focus_meta JSONB;
+  v_is_stale BOOLEAN;
+  v_skew_grace CONSTANT INTERVAL := INTERVAL '1 second';
+  v_log_existing RECORD;
+  v_result JSONB;
+  v_written_updated TIMESTAMPTZ;
+BEGIN
+  IF v_user IS NULL OR v_op_id IS NULL OR v_entry_id IS NULL THEN
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'missing required fields');
+  END IF;
+
+  PERFORM pg_advisory_xact_lock(hashtext('sync_upsert_blackbox_entry'), hashtext(v_entry_id::TEXT));
+
+  SELECT user_id, result_payload, status, reject_reason
+    INTO v_log_existing
+    FROM public.sync_operation_log
+    WHERE operation_id = v_op_id;
+  IF FOUND THEN
+    IF v_log_existing.user_id <> v_user THEN
+      RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'operation_id owned by other user');
+    END IF;
+    RETURN COALESCE(
+      v_log_existing.result_payload,
+      jsonb_build_object('status', v_log_existing.status, 'reason', v_log_existing.reject_reason)
+    );
+  END IF;
+
+  SELECT min_protocol_version, deployment_epoch INTO v_min_protocol, v_min_epoch
+    FROM public.sync_protocol_state WHERE scope = 'global';
+  IF v_protocol < COALESCE(v_min_protocol, 1) OR v_client_epoch < COALESCE(v_min_epoch, 0) THEN
+    INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+      status, reject_reason, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin)
+    VALUES (v_op_id, v_user, 'blackbox', v_entry_id, 'client-version-rejected',
+      CASE
+        WHEN v_protocol < COALESCE(v_min_protocol, 1) THEN 'protocol_version_below_min'
+        ELSE 'deployment_epoch_below_min'
+      END,
+      v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin);
+    RETURN jsonb_build_object(
+      'status', 'client-version-rejected',
+      'minProtocolVersion', v_min_protocol,
+      'deploymentEpoch', COALESCE(v_min_epoch, 0)
+    );
+  END IF;
+
+  SELECT TRUE, b.user_id, b.updated_at, b.project_id, b.is_read, b.is_completed,
+      b.completed_at, b.is_archived, b.snooze_until, b.snooze_count, b.deleted_at, b.focus_meta
+    INTO v_existing_exists, v_existing_owner, v_existing_updated, v_existing_project,
+      v_existing_is_read, v_existing_is_completed, v_existing_completed_at, v_existing_is_archived,
+      v_existing_snooze_until, v_existing_snooze_count, v_existing_deleted, v_existing_focus_meta
+    FROM public.black_box_entries b
+    WHERE b.id = v_entry_id
+    FOR UPDATE;
+
+  IF v_existing_exists AND v_existing_owner IS NOT NULL AND v_existing_owner <> v_user THEN
+    INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+      status, reject_reason, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin)
+    VALUES (v_op_id, v_user, 'blackbox', v_entry_id, 'unauthorized',
+      'entry_owned_by_other', v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin);
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'entry_owned_by_other');
+  END IF;
+
+  IF v_project_id IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM public.projects p WHERE p.id = v_project_id AND p.owner_id = v_user
+  ) THEN
+    INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+      status, reject_reason, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin)
+    VALUES (v_op_id, v_user, 'blackbox', v_entry_id, 'unauthorized',
+      'project_not_owned', v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin);
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'project_not_owned');
+  END IF;
+
+  IF length(COALESCE(v_entry->>'content', '')) > 1000000 THEN
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'content_too_large');
+  END IF;
+
+  IF v_entry ? 'focus_meta' AND pg_column_size(v_entry->'focus_meta') > 262144 THEN
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'focus_meta_too_large');
+  END IF;
+
+  v_is_stale := COALESCE(
+    v_existing_exists
+      AND v_local_updated IS NOT NULL
+      AND v_existing_updated IS NOT NULL
+      AND v_existing_updated > v_local_updated + v_skew_grace,
+    FALSE
+  );
+
+  IF v_is_stale THEN
+    v_written_updated := v_existing_updated;
+  ELSE
+  INSERT INTO public.black_box_entries AS b (
+    id, user_id, project_id, content, date, created_at, updated_at,
+    is_read, is_completed, completed_at, is_archived, snooze_until,
+    snooze_count, deleted_at, focus_meta
+  )
+  VALUES (
+    v_entry_id,
+    v_user,
+    v_project_id,
+    v_entry->>'content',
+    COALESCE(NULLIF(v_entry->>'date','')::DATE, CURRENT_DATE),
+    COALESCE(NULLIF(v_entry->>'created_at','')::TIMESTAMPTZ, NOW()),
+    NOW(),
+    COALESCE((v_entry->>'is_read')::BOOLEAN, FALSE),
+    COALESCE((v_entry->>'is_completed')::BOOLEAN, FALSE),
+    CASE
+      WHEN COALESCE((v_entry->>'is_completed')::BOOLEAN, FALSE) THEN
+        COALESCE(NULLIF(v_entry->>'completed_at','')::TIMESTAMPTZ, NULLIF(v_entry->>'completedAt','')::TIMESTAMPTZ, NOW())
+      ELSE NULL
+    END,
+    COALESCE((v_entry->>'is_archived')::BOOLEAN, FALSE),
+    NULLIF(v_entry->>'snooze_until','')::TIMESTAMPTZ,
+    COALESCE((v_entry->>'snooze_count')::INTEGER, 0),
+    NULLIF(v_entry->>'deleted_at','')::TIMESTAMPTZ,
+    v_entry->'focus_meta'
+  )
+  ON CONFLICT (id) DO UPDATE
+    SET content = CASE WHEN v_is_stale THEN b.content ELSE EXCLUDED.content END,
+        date = CASE WHEN v_is_stale THEN b.date ELSE EXCLUDED.date END,
+        project_id = CASE WHEN v_is_stale THEN v_existing_project ELSE EXCLUDED.project_id END,
+        is_read = CASE WHEN v_is_stale THEN v_existing_is_read ELSE EXCLUDED.is_read END,
+        is_completed = CASE WHEN v_is_stale THEN v_existing_is_completed ELSE EXCLUDED.is_completed END,
+        completed_at = CASE WHEN v_is_stale THEN v_existing_completed_at ELSE EXCLUDED.completed_at END,
+        is_archived = CASE WHEN v_is_stale THEN v_existing_is_archived ELSE EXCLUDED.is_archived END,
+        snooze_until = CASE WHEN v_is_stale THEN v_existing_snooze_until ELSE EXCLUDED.snooze_until END,
+        snooze_count = CASE WHEN v_is_stale THEN v_existing_snooze_count ELSE EXCLUDED.snooze_count END,
+        deleted_at = CASE WHEN v_is_stale THEN v_existing_deleted ELSE EXCLUDED.deleted_at END,
+        focus_meta = CASE WHEN v_is_stale THEN v_existing_focus_meta ELSE EXCLUDED.focus_meta END,
+        updated_at = CASE WHEN v_is_stale THEN b.updated_at ELSE NOW() END
+  WHERE b.user_id = v_user
+  RETURNING b.updated_at INTO v_written_updated;
+  IF NOT FOUND THEN
+    v_result := jsonb_build_object(
+      'status', 'unauthorized', 'reason', 'entry_owned_by_other',
+      'operation_id', v_op_id, 'entry_id', v_entry_id
+    );
+    INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+      status, reject_reason, protocol_version, deployment_epoch, deployment_target,
+      client_git_sha, client_origin, result_payload)
+    VALUES (v_op_id, v_user, 'blackbox', v_entry_id, 'unauthorized', 'entry_owned_by_other',
+      v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin, v_result);
+    RETURN v_result;
+  END IF;
+
+
+  END IF;
+
+  v_result := jsonb_build_object(
+    'status', 'applied',
+    'operation_id', v_op_id,
+    'entry_id', v_entry_id,
+    'updated_at', v_written_updated,
+    'stale_payload', v_is_stale
+  );
+
+  INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id,
+    status, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin, result_payload)
+  VALUES (v_op_id, v_user, 'blackbox', v_entry_id, 'applied',
+    v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin, v_result);
+
+  RETURN v_result;
+END;
+$$;
+ALTER FUNCTION public.sync_upsert_blackbox_entry__unguarded_20260628(jsonb) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.sync_upsert_blackbox_entry__unguarded_20260628(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+
+-- Tested sync_increment_routine_completion__unguarded_20260628 source postimage (blank-line whitespace normalized on emission); body MD5 cdd60c9c86dbc29bd2b25c3db27ce70d.
+CREATE OR REPLACE FUNCTION public.sync_increment_routine_completion__unguarded_20260628(payload jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'pg_temp'
+AS $$
+DECLARE
+  v_user UUID := auth.uid();
+  v_op_id UUID := NULLIF(payload->>'operation_id', '')::UUID;
+  v_protocol INTEGER := COALESCE((payload->>'protocol_version')::INTEGER, 0);
+  v_client_epoch BIGINT := COALESCE((payload->>'deployment_epoch')::BIGINT, 0);
+  v_deployment_target TEXT := payload->>'deployment_target';
+  v_client_git TEXT := payload->>'client_git_sha';
+  v_client_origin TEXT := payload->>'client_origin';
+  v_target_user UUID := NULLIF(payload->>'user_id', '')::UUID;
+  v_completion JSONB := COALESCE(payload->'routine_completion', '{}'::JSONB);
+  v_completion_id UUID := NULLIF(v_completion->>'id', '')::UUID;
+  v_routine_id UUID := NULLIF(v_completion->>'routine_id', '')::UUID;
+  v_date_key DATE := NULLIF(v_completion->>'date_key', '')::DATE;
+  v_min_protocol INTEGER;
+  v_min_epoch BIGINT;
+  v_result JSONB;
+  v_next_count INTEGER;
+  v_updated_at TIMESTAMPTZ;
+BEGIN
+  IF v_user IS NULL THEN
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'no auth');
+  END IF;
+  IF v_op_id IS NULL
+    OR v_completion_id IS NULL
+    OR v_routine_id IS NULL
+    OR v_date_key IS NULL
+    OR v_target_user IS NULL
+    OR v_target_user IS DISTINCT FROM v_user
+  THEN
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'missing_or_mismatched_user');
+  END IF;
+
+  PERFORM pg_catalog.pg_advisory_xact_lock(
+    pg_catalog.hashtextextended(v_completion_id::TEXT, 0)
+  );
+
+  SELECT min_protocol_version, deployment_epoch INTO v_min_protocol, v_min_epoch
+    FROM public.sync_protocol_state WHERE scope = 'global';
+  IF v_protocol < COALESCE(v_min_protocol, 1) OR v_client_epoch < COALESCE(v_min_epoch, 0) THEN
+    v_result := jsonb_build_object(
+      'status', 'client-version-rejected',
+      'reason', CASE
+        WHEN v_protocol < COALESCE(v_min_protocol, 1) THEN 'protocol_version_below_min'
+        ELSE 'deployment_epoch_below_min'
+      END,
+      'minProtocolVersion', v_min_protocol,
+      'deploymentEpoch', COALESCE(v_min_epoch, 0)
+    );
+    INSERT INTO public.sync_operation_log (
+      operation_id, user_id, entity_type, entity_id, status, reject_reason,
+      protocol_version, deployment_epoch, deployment_target, client_git_sha,
+      client_origin, result_payload
+    ) VALUES (
+      v_op_id, v_user, 'routine-completion', v_completion_id,
+      'client-version-rejected', v_result->>'reason', v_protocol,
+      v_client_epoch, v_deployment_target, v_client_git, v_client_origin,
+      v_result
+    );
+    RETURN v_result;
+  END IF;
+
+  PERFORM 1
+    FROM public.routine_tasks
+    WHERE id = v_routine_id
+      AND user_id = v_user
+    FOR UPDATE;
+  IF NOT FOUND THEN
+    v_result := jsonb_build_object('status', 'unauthorized', 'reason', 'routine_not_owned');
+    INSERT INTO public.sync_operation_log (
+      operation_id, user_id, entity_type, entity_id, status, reject_reason,
+      protocol_version, deployment_epoch, deployment_target, client_git_sha,
+      client_origin, result_payload
+    ) VALUES (
+      v_op_id, v_user, 'routine-completion', v_completion_id,
+      'unauthorized', 'routine_not_owned', v_protocol, v_client_epoch,
+      v_deployment_target, v_client_git, v_client_origin, v_result
+    );
+    RETURN v_result;
+  END IF;
+
+  INSERT INTO public.routine_completion_events (id, routine_id, user_id, date_key)
+  VALUES (v_completion_id, v_routine_id, v_user, v_date_key)
+  ON CONFLICT (id) DO NOTHING;
+
+  IF NOT FOUND THEN
+    SELECT count, updated_at
+      INTO v_next_count, v_updated_at
+      FROM public.routine_completions
+      WHERE user_id = v_user
+        AND routine_id = v_routine_id
+        AND date_key = v_date_key;
+
+    v_result := jsonb_build_object(
+      'status', 'idempotent-replay',
+      'operation_id', v_op_id,
+      'routine_completion_id', v_completion_id,
+      'routine_id', v_routine_id,
+      'date_key', v_date_key,
+      'count', COALESCE(v_next_count, 0),
+      'updated_at', COALESCE(v_updated_at, NOW())
+    );
+    INSERT INTO public.sync_operation_log (
+      operation_id, user_id, entity_type, entity_id, status,
+      protocol_version, deployment_epoch, deployment_target, client_git_sha,
+      client_origin, result_payload
+    ) VALUES (
+      v_op_id, v_user, 'routine-completion', v_completion_id,
+      'idempotent-replay', v_protocol, v_client_epoch, v_deployment_target,
+      v_client_git, v_client_origin, v_result
+    );
+    RETURN v_result;
+  END IF;
+
+  INSERT INTO public.routine_completions (id, routine_id, user_id, date_key, count)
+  VALUES (v_completion_id, v_routine_id, v_user, v_date_key, 1)
+  ON CONFLICT (user_id, routine_id, date_key) DO UPDATE
+  SET count = public.routine_completions.count + 1
+  RETURNING count, updated_at INTO v_next_count, v_updated_at;
+
+  v_result := jsonb_build_object(
+    'status', 'applied',
+    'operation_id', v_op_id,
+    'routine_completion_id', v_completion_id,
+    'routine_id', v_routine_id,
+    'date_key', v_date_key,
+    'count', v_next_count,
+    'updated_at', v_updated_at
+  );
+  INSERT INTO public.sync_operation_log (
+    operation_id, user_id, entity_type, entity_id, status,
+    protocol_version, deployment_epoch, deployment_target, client_git_sha,
+    client_origin, result_payload
+  ) VALUES (
+    v_op_id, v_user, 'routine-completion', v_completion_id,
+    'applied', v_protocol, v_client_epoch, v_deployment_target,
+    v_client_git, v_client_origin, v_result
+  );
+  RETURN v_result;
+END;
+$$;
+ALTER FUNCTION public.sync_increment_routine_completion__unguarded_20260628(jsonb) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.sync_increment_routine_completion__unguarded_20260628(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+
+-- Tested sync_task_changed_fields source postimage (blank-line whitespace normalized on emission); body MD5 86b33a18fa8de2f4cd4fd7c41021e86f.
+CREATE OR REPLACE FUNCTION public.sync_task_changed_fields(p_task_id uuid, p_task jsonb)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ STABLE SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'pg_temp'
+AS $$
+declare v_remote public.tasks%rowtype;v_changed_fields jsonb:='[]'::jsonb;
+begin
+ select task.* into v_remote from public.tasks task join public.projects project on project.id=task.project_id where task.id=p_task_id and project.owner_id=auth.uid();
+ if not found then return null; end if;
+ if (p_task?'project_id') and v_remote.project_id is distinct from nullif(p_task->>'project_id','')::uuid then v_changed_fields:=v_changed_fields||jsonb_build_array('project_id'); end if;
+ if ((p_task?'parent_id') or(p_task?'parentId')) and v_remote.parent_id is distinct from nullif(coalesce(p_task->>'parent_id',p_task->>'parentId'),'')::uuid then v_changed_fields:=v_changed_fields||jsonb_build_array('parent_id'); end if;
+ if (p_task?'title') and v_remote.title is distinct from p_task->>'title' then v_changed_fields:=v_changed_fields||jsonb_build_array('title'); end if;
+ if (p_task?'content') and v_remote.content is distinct from p_task->>'content' then v_changed_fields:=v_changed_fields||jsonb_build_array('content'); end if;
+ if (p_task?'stage') and v_remote.stage is distinct from nullif(p_task->>'stage','')::integer then v_changed_fields:=v_changed_fields||jsonb_build_array('stage'); end if;
+ if (p_task?'order') and v_remote."order" is distinct from nullif(p_task->>'order','')::integer then v_changed_fields:=v_changed_fields||jsonb_build_array('order'); end if;
+ if (p_task?'rank') and v_remote.rank is distinct from nullif(p_task->>'rank','')::numeric then v_changed_fields:=v_changed_fields||jsonb_build_array('rank'); end if;
+ if (p_task?'status') and v_remote.status is distinct from p_task->>'status' then v_changed_fields:=v_changed_fields||jsonb_build_array('status'); end if;
+ if (p_task?'x') and v_remote.x is distinct from nullif(p_task->>'x','')::numeric then v_changed_fields:=v_changed_fields||jsonb_build_array('x'); end if;
+ if (p_task?'y') and v_remote.y is distinct from nullif(p_task->>'y','')::numeric then v_changed_fields:=v_changed_fields||jsonb_build_array('y'); end if;
+ if ((p_task?'short_id') or(p_task?'shortId')) and v_remote.short_id is distinct from coalesce(p_task->>'short_id',p_task->>'shortId') then v_changed_fields:=v_changed_fields||jsonb_build_array('short_id'); end if;
+ if (p_task?'priority') and v_remote.priority is distinct from p_task->>'priority' then v_changed_fields:=v_changed_fields||jsonb_build_array('priority'); end if;
+ if ((p_task?'due_date') or(p_task?'dueDate')) and v_remote.due_date is distinct from nullif(coalesce(p_task->>'due_date',p_task->>'dueDate'),'')::timestamptz then v_changed_fields:=v_changed_fields||jsonb_build_array('due_date'); end if;
+ if ((p_task?'expected_minutes') or(p_task?'expectedMinutes')) and v_remote.expected_minutes is distinct from nullif(coalesce(p_task->>'expected_minutes',p_task->>'expectedMinutes'),'')::integer then v_changed_fields:=v_changed_fields||jsonb_build_array('expected_minutes'); end if;
+ if ((p_task?'cognitive_load') or(p_task?'cognitiveLoad')) and v_remote.cognitive_load is distinct from coalesce(p_task->>'cognitive_load',p_task->>'cognitiveLoad') then v_changed_fields:=v_changed_fields||jsonb_build_array('cognitive_load'); end if;
+ if ((p_task?'wait_minutes') or(p_task?'waitMinutes')) and v_remote.wait_minutes is distinct from nullif(coalesce(p_task->>'wait_minutes',p_task->>'waitMinutes'),'')::integer then v_changed_fields:=v_changed_fields||jsonb_build_array('wait_minutes'); end if;
+ if (p_task?'tags') and v_remote.tags is distinct from nullif(p_task->'tags','null'::jsonb) then v_changed_fields:=v_changed_fields||jsonb_build_array('tags'); end if;
+ if (p_task?'attachments') and v_remote.attachments is distinct from nullif(p_task->'attachments','null'::jsonb) then v_changed_fields:=v_changed_fields||jsonb_build_array('attachments'); end if;
+ if ((p_task?'deleted_at') or(p_task?'deletedAt')) and v_remote.deleted_at is distinct from nullif(coalesce(p_task->>'deleted_at',p_task->>'deletedAt'),'')::timestamptz then v_changed_fields:=v_changed_fields||jsonb_build_array('deleted_at'); end if;
+ if ((p_task?'completed_at') or(p_task?'completedAt')) and v_remote.completed_at is distinct from nullif(coalesce(p_task->>'completed_at',p_task->>'completedAt'),'')::timestamptz then v_changed_fields:=v_changed_fields||jsonb_build_array('completed_at'); end if;
+ if ((p_task?'parking_meta') or(p_task?'parkingMeta')) and v_remote.parking_meta is distinct from nullif(coalesce(p_task->'parking_meta',p_task->'parkingMeta'),'null'::jsonb) then v_changed_fields:=v_changed_fields||jsonb_build_array('parking_meta'); end if;
+ if ((p_task?'attention_meta') or(p_task?'attentionMeta')) and v_remote.attention_meta is distinct from nullif(coalesce(p_task->'attention_meta',p_task->'attentionMeta'),'null'::jsonb) then v_changed_fields:=v_changed_fields||jsonb_build_array('attention_meta'); end if;
+ return v_changed_fields;
+end;$$;
+ALTER FUNCTION public.sync_task_changed_fields(uuid,jsonb) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.sync_task_changed_fields(uuid,jsonb) FROM PUBLIC,anon,authenticated,service_role;
+
+-- Tested cleanup_widget_operational_state source postimage (blank-line whitespace normalized on emission); body MD5 f98f66b04f5fd9e84cfc2d25facd68d5.
+CREATE OR REPLACE FUNCTION public.cleanup_widget_operational_state(p_retention interval DEFAULT '30 days'::interval, p_batch_size integer DEFAULT 5000)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO ''
+AS $$
+declare v_now timestamptz:=pg_catalog.clock_timestamp();v_notify_events_deleted integer:=0;v_rate_limits_deleted integer:=0;v_result jsonb;
+begin
+ if p_retention is null or p_retention<interval '1 day' or p_retention>interval '365 days' then raise exception 'widget retention must be between 1 and 365 days' using errcode='22023'; end if;
+ if p_batch_size is null or p_batch_size<1 or p_batch_size>10000 then raise exception 'widget retention batch size must be between 1 and 10000' using errcode='22023'; end if;
+ with expired_events as materialized(select events.ctid row_ctid from public.widget_notify_events events where events.processed_at<v_now-p_retention order by events.processed_at,events.webhook_id for update of events skip locked limit p_batch_size),deleted as(delete from public.widget_notify_events events where events.ctid in(select row_ctid from expired_events) returning 1) select count(*)::integer into v_notify_events_deleted from deleted;
+ with expired_limits as materialized(select limits.ctid row_ctid from public.widget_request_rate_limits limits where limits.updated_at<v_now-p_retention and(limits.blocked_until is null or limits.blocked_until<=v_now) order by limits.updated_at,limits.scope_type,limits.scope_key for update of limits skip locked limit p_batch_size),deleted as(delete from public.widget_request_rate_limits limits where limits.ctid in(select row_ctid from expired_limits) returning 1) select count(*)::integer into v_rate_limits_deleted from deleted;
+ v_result:=pg_catalog.jsonb_build_object('widget_notify_events_deleted',v_notify_events_deleted,'widget_request_rate_limits_deleted',v_rate_limits_deleted,'retention_seconds',extract(epoch from p_retention)::bigint,'batch_limit',p_batch_size,'cleanup_time',v_now);
+ if v_notify_events_deleted+v_rate_limits_deleted>0 then insert into public.cleanup_logs(type,details,created_at) values('widget_operational_retention',v_result,v_now); end if;
+ return v_result;
+end;$$;
+ALTER FUNCTION public.cleanup_widget_operational_state(interval,integer) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.cleanup_widget_operational_state(interval,integer) FROM PUBLIC,anon,authenticated,service_role;
+
+-- Tested invoke_cleanup_attachments_worker source postimage (blank-line whitespace normalized on emission); body MD5 bfa228ab27915e4ab9e29bc039456e49.
+CREATE OR REPLACE FUNCTION public.invoke_cleanup_attachments_worker()
+ RETURNS bigint
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'public', 'vault', 'net'
+AS $$
+DECLARE
+  v_base_url TEXT := rtrim(public.get_vault_secret('widget_notify_base_url'), '/');
+  v_bearer TEXT := public.get_vault_secret('cleanup_attachments_bearer');
+  v_request_id BIGINT;
+  v_dispatch_ref TEXT;
+BEGIN
+  IF to_regprocedure('net.http_post(text,jsonb,jsonb,jsonb,integer)') IS NULL THEN
+    RAISE EXCEPTION 'pg_net http_post is unavailable; cleanup-attachments cannot be scheduled';
+  END IF;
+  IF COALESCE(v_base_url, '') = '' OR COALESCE(v_bearer, '') = '' THEN
+    RAISE EXCEPTION 'cleanup-attachments scheduler secrets are missing';
+  END IF;
+
+  -- Diagnostic correlation only: no entity identity, bearer, URL or payload enters this digest.
+  v_dispatch_ref := 'cleanup-dispatch-v1-' || pg_catalog.encode(
+    pg_catalog.sha256(pg_catalog.convert_to(
+      pg_catalog.clock_timestamp()::text || ':' || pg_catalog.pg_backend_pid()::text
+        || ':' || pg_catalog.txid_current()::text || ':' || pg_catalog.statement_timestamp()::text,
+      'UTF8'
+    )), 'hex'
+  );
+
+  SELECT net.http_post(
+    url := v_base_url || '/functions/v1/cleanup-attachments',
+    body := '{}'::JSONB,
+    headers := jsonb_build_object(
+      'Content-Type', 'application/json',
+      'Authorization', 'Bearer ' || v_bearer,
+      'x-nanoflow-dispatch-ref', v_dispatch_ref
+    ),
+    timeout_milliseconds := 30000
+  ) INTO v_request_id;
+
+  RAISE LOG 'nanoflow_cleanup_dispatch ref=% request_id=%', v_dispatch_ref, v_request_id;
+  RETURN v_request_id;
+END;
+$$;
+ALTER FUNCTION public.invoke_cleanup_attachments_worker() OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.invoke_cleanup_attachments_worker() FROM PUBLIC,anon,authenticated,service_role;
+
+DROP TRIGGER IF EXISTS zzz_sync_command_domain_apply ON public.sync_command_log;
+CREATE TRIGGER zzz_sync_command_domain_apply
+AFTER INSERT OR UPDATE OF domain_retry_generation ON public.sync_command_log
+FOR EACH ROW EXECUTE FUNCTION public.sync_apply_command_domain_tables();
+DROP INDEX IF EXISTS public.idx_tasks_id_project_id;
+-- FINAL CONVERGENCE: explicit audited dead-letter inspection and recovery.
+-- Service-only, explicit recovery for exhausted durable attachment cleanup jobs.
+-- Keep the original failure and immutable recovery receipt after job completion.
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '60s';
+
+CREATE TABLE public.attachment_cleanup_recovery_events (
+  recovery_id uuid PRIMARY KEY,
+  bucket text NOT NULL,
+  object_path text NOT NULL,
+  owner_id uuid NOT NULL,
+  project_id uuid NOT NULL,
+  task_id uuid NOT NULL,
+  expected_updated_at timestamptz NOT NULL,
+  previous_attempt_count integer NOT NULL,
+  previous_error text,
+  reason text NOT NULL CHECK (length(reason) BETWEEN 1 AND 1000),
+  recovered_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  result_payload jsonb NOT NULL
+);
+ALTER TABLE public.attachment_cleanup_recovery_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.attachment_cleanup_recovery_events FORCE ROW LEVEL SECURITY;
+REVOKE ALL ON public.attachment_cleanup_recovery_events FROM PUBLIC, anon, authenticated, service_role;
+GRANT SELECT ON public.attachment_cleanup_recovery_events TO service_role;
+CREATE INDEX idx_attachment_cleanup_recovery_object
+  ON public.attachment_cleanup_recovery_events(bucket,object_path,recovered_at DESC);
+
+CREATE FUNCTION public.inspect_attachment_cleanup_dead_letters(
+  p_limit integer DEFAULT 100,
+  p_after_updated_at timestamptz DEFAULT NULL,
+  p_after_object_path text DEFAULT NULL
+)
+RETURNS TABLE(bucket text,object_path text,owner_id uuid,project_id uuid,task_id uuid,
+  attempt_count integer,last_error text,updated_at timestamptz)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $inspect$
+BEGIN
+  IF p_limit IS NULL OR p_limit < 1 OR p_limit > 500
+    OR (p_after_updated_at IS NULL) <> (p_after_object_path IS NULL)
+    OR (p_after_updated_at IS NOT NULL AND NOT isfinite(p_after_updated_at)) THEN
+    RAISE EXCEPTION 'invalid dead-letter page' USING ERRCODE='22023';
+  END IF;
+  RETURN QUERY SELECT j.bucket,j.object_path,j.owner_id,j.project_id,j.task_id,
+    j.attempt_count,j.last_error,j.updated_at
+  FROM public.attachment_cleanup_jobs j
+  WHERE j.next_attempt_at='infinity'::timestamptz AND j.attempt_count>=10
+    AND (p_after_updated_at IS NULL OR (j.updated_at,j.object_path)>(p_after_updated_at,p_after_object_path))
+  ORDER BY j.updated_at,j.object_path LIMIT p_limit;
+END;
+$inspect$;
+
+CREATE FUNCTION public.requeue_attachment_cleanup_dead_letter(
+  p_recovery_id uuid,p_bucket text,p_object_path text,p_expected_updated_at timestamptz,p_reason text
+)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $requeue$
+DECLARE
+  v_previous public.attachment_cleanup_recovery_events%ROWTYPE;
+  v_job public.attachment_cleanup_jobs%ROWTYPE;
+  v_result jsonb;
+  v_reason text:=btrim(p_reason);
+BEGIN
+  IF p_recovery_id IS NULL OR p_bucket IS DISTINCT FROM 'attachments'
+    OR nullif(btrim(p_object_path),'') IS NULL OR p_expected_updated_at IS NULL
+    OR NOT isfinite(p_expected_updated_at) OR nullif(v_reason,'') IS NULL OR length(v_reason)>1000 THEN
+    RAISE EXCEPTION 'recovery requires identity, finite baseline and reason' USING ERRCODE='22023';
+  END IF;
+  PERFORM pg_advisory_xact_lock(hashtextextended('attachment-cleanup-recovery:'||p_recovery_id::text,0));
+  SELECT * INTO v_previous FROM public.attachment_cleanup_recovery_events WHERE recovery_id=p_recovery_id;
+  IF FOUND THEN
+    IF v_previous.bucket IS DISTINCT FROM p_bucket OR v_previous.object_path IS DISTINCT FROM p_object_path
+      OR v_previous.expected_updated_at IS DISTINCT FROM p_expected_updated_at OR v_previous.reason IS DISTINCT FROM v_reason THEN
+      RAISE EXCEPTION 'recovery id reused with different intent' USING ERRCODE='23505';
+    END IF;
+    RETURN v_previous.result_payload;
+  END IF;
+  SELECT * INTO v_job FROM public.attachment_cleanup_jobs
+    WHERE bucket=p_bucket AND object_path=p_object_path FOR UPDATE;
+  IF NOT FOUND THEN RETURN jsonb_build_object('status','missing','recovery_id',p_recovery_id); END IF;
+  IF v_job.updated_at IS DISTINCT FROM p_expected_updated_at THEN
+    RETURN jsonb_build_object('status','conflict','recovery_id',p_recovery_id,'current_updated_at',v_job.updated_at);
+  END IF;
+  IF v_job.next_attempt_at IS DISTINCT FROM 'infinity'::timestamptz OR v_job.attempt_count<10
+    OR v_job.claim_token IS NOT NULL OR (v_job.locked_until IS NOT NULL AND v_job.locked_until>clock_timestamp()) THEN
+    RETURN jsonb_build_object('status','not_dead_letter','recovery_id',p_recovery_id);
+  END IF;
+  UPDATE public.attachment_cleanup_jobs SET attempt_count=0,next_attempt_at=now(),
+    locked_until=NULL,claim_token=NULL,last_error=NULL,updated_at=clock_timestamp()
+  WHERE bucket=p_bucket AND object_path=p_object_path;
+  v_result:=jsonb_build_object('status','requeued','recovery_id',p_recovery_id,
+    'bucket',p_bucket,'object_path',p_object_path,'previous_attempt_count',v_job.attempt_count);
+  INSERT INTO public.attachment_cleanup_recovery_events(recovery_id,bucket,object_path,owner_id,project_id,task_id,
+    expected_updated_at,previous_attempt_count,previous_error,reason,result_payload)
+  VALUES(p_recovery_id,p_bucket,p_object_path,v_job.owner_id,v_job.project_id,v_job.task_id,
+    p_expected_updated_at,v_job.attempt_count,v_job.last_error,v_reason,v_result);
+  RETURN v_result;
+END;
+$requeue$;
+
+CREATE INDEX idx_attachment_cleanup_dead_letters
+  ON public.attachment_cleanup_jobs(updated_at,object_path)
+  WHERE next_attempt_at='infinity'::timestamptz AND attempt_count>=10;
+REVOKE ALL ON FUNCTION public.inspect_attachment_cleanup_dead_letters(integer,timestamptz,text)
+  FROM PUBLIC,anon,authenticated;
+REVOKE ALL ON FUNCTION public.requeue_attachment_cleanup_dead_letter(uuid,text,text,timestamptz,text)
+  FROM PUBLIC,anon,authenticated;
+GRANT EXECUTE ON FUNCTION public.inspect_attachment_cleanup_dead_letters(integer,timestamptz,text) TO service_role;
+GRANT EXECUTE ON FUNCTION public.requeue_attachment_cleanup_dead_letter(uuid,text,text,timestamptz,text) TO service_role;
+COMMENT ON TABLE public.attachment_cleanup_recovery_events IS
+  'Immutable explicit dead-letter recovery receipts; survives cleanup job completion for export and explanation.';
+
+-- FINAL CONVERGENCE: full composite graph FK lookup prefixes.
+-- Full child-key prefixes for the validated same-project graph foreign keys.
+-- Parent and target single-key indexes are superseded, not duplicated.
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='60s';
+DO $preflight$
+DECLARE v_name text; v_old oid;
+BEGIN
+  FOREACH v_name IN ARRAY ARRAY['idx_tasks_parent_project','idx_connections_source_project','idx_connections_target_project'] LOOP
+    IF to_regclass('public.'||v_name) IS NOT NULL THEN
+      RAISE EXCEPTION 'unreviewed graph lookup index already exists: %',v_name;
+    END IF;
+  END LOOP;
+  FOREACH v_name IN ARRAY ARRAY['idx_tasks_parent_id','idx_connections_target_id'] LOOP
+    v_old:=to_regclass('public.'||v_name);
+    IF v_old IS NULL OR NOT EXISTS(SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
+      JOIN pg_am a ON a.oid=c.relam JOIN pg_attribute p ON p.attrelid=i.indrelid AND p.attnum=i.indkey[0]
+      WHERE i.indexrelid=v_old AND i.indisvalid AND i.indisready AND i.indislive AND NOT i.indisunique
+        AND NOT i.indisprimary AND NOT i.indisexclusion AND NOT i.indisreplident AND NOT i.indisclustered
+        AND i.indnkeyatts=1 AND i.indnatts=1 AND i.indpred IS NULL AND i.indexprs IS NULL AND a.amname='btree'
+        AND ((v_name='idx_tasks_parent_id' AND i.indrelid='public.tasks'::regclass AND p.attname='parent_id')
+          OR(v_name='idx_connections_target_id' AND i.indrelid='public.connections'::regclass AND p.attname='target_id')))
+      OR EXISTS(SELECT 1 FROM pg_constraint WHERE conindid=v_old)
+      OR EXISTS(SELECT 1 FROM pg_depend WHERE refclassid='pg_class'::regclass AND refobjid=v_old) THEN
+      RAISE EXCEPTION 'old graph lookup index definition/dependency drift: %',v_name;
+    END IF;
+  END LOOP;
+END;
+$preflight$;
+CREATE INDEX idx_tasks_parent_project ON public.tasks(parent_id,project_id);
+CREATE INDEX idx_connections_source_project ON public.connections(source_id,project_id);
+CREATE INDEX idx_connections_target_project ON public.connections(target_id,project_id);
+DROP INDEX public.idx_tasks_parent_id;
+DROP INDEX public.idx_connections_target_id;
+COMMENT ON INDEX public.idx_connections_source_project IS
+  'Covers same-project source FK checks; source_target separately serves ordered endpoint-pair lookup.';
+-- Revert only by recreating both reviewed old single-key indexes before retiring
+-- these three new indexes; do not revert the graph FKs or delete entity records.
+
+
+-- Connection physical-delete receipt and permanent ID fences: tested terminal hooks.
+DROP TRIGGER IF EXISTS trg_prevent_connection_permanent_id_update ON public.connections;
+CREATE TRIGGER trg_prevent_connection_permanent_id_update BEFORE UPDATE OF id ON public.connections FOR EACH ROW WHEN ((old.id IS DISTINCT FROM new.id)) EXECUTE FUNCTION public.prevent_connection_permanent_id_reuse();
+DROP TRIGGER IF EXISTS trg_prevent_connection_permanent_insert ON public.connections;
+CREATE TRIGGER trg_prevent_connection_permanent_insert BEFORE INSERT ON public.connections FOR EACH ROW EXECUTE FUNCTION public.prevent_connection_permanent_id_reuse();
+DROP TRIGGER IF EXISTS trg_record_connection_tombstone ON public.connections;
+CREATE TRIGGER trg_record_connection_tombstone AFTER DELETE ON public.connections FOR EACH ROW EXECUTE FUNCTION public.record_connection_tombstone();
+DROP TRIGGER IF EXISTS trg_cascade_soft_delete_connections ON public.tasks;
+CREATE TRIGGER trg_cascade_soft_delete_connections AFTER UPDATE OF deleted_at ON public.tasks FOR EACH ROW EXECUTE FUNCTION public.cascade_soft_delete_connections();
+
+-- Scheduled maintenance functions converged to pg_cron owner-only execution.
+-- Preserve postgres-owned cron access while closing unused service-role mutation RPCs.
+-- No runtime caller exists for these seven scheduled-only maintenance functions.
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='30s';
+DO $maintenance_owner$
+DECLARE v_signature text;
+BEGIN
+  FOREACH v_signature IN ARRAY ARRAY[
+    'public.cleanup_old_deleted_tasks()',
+    'public.cleanup_old_deleted_connections()',
+    'public.cleanup_old_logs()',
+    'public.cleanup_personal_retention_artifacts()',
+    'public.cleanup_cron_job_run_details(interval)',
+    'public.purge_expired_sync_write_quarantine()',
+    'public.archive_old_task_change_audit(interval)'
+  ] LOOP
+    IF NOT EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure(v_signature)
+      AND proowner='postgres'::regrole AND prosecdef) THEN
+      RAISE EXCEPTION 'scheduled maintenance owner/source contract drift: %',v_signature;
+    END IF;
+  END LOOP;
+END;
+$maintenance_owner$;
+REVOKE ALL ON FUNCTION public.cleanup_old_deleted_tasks()
+  FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public.cleanup_old_deleted_connections() FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public.cleanup_old_logs() FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public.cleanup_personal_retention_artifacts() FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public.cleanup_cron_job_run_details(interval) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public.purge_expired_sync_write_quarantine() FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public.archive_old_task_change_audit(interval) FROM PUBLIC, anon, authenticated, service_role;
+
+-- Final owner-audit/retired read surface and least-privilege API parity.
+REVOKE EXECUTE ON FUNCTION public.get_all_projects_data(timestamptz), public.get_dashboard_stats(), public.get_projects_list(integer,integer), public.get_user_projects_meta(timestamptz) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON TABLE public.sync_operation_log FROM PUBLIC,anon,authenticated;
+GRANT SELECT ON TABLE public.sync_operation_log TO authenticated;
+REVOKE EXECUTE ON FUNCTION public.get_accessible_project_probe(uuid), public.get_project_sync_watermark(uuid), public.get_resume_recovery_probe(uuid), public.get_user_projects_watermark(), public.get_black_box_sync_watermark() FROM PUBLIC,anon;
+GRANT EXECUTE ON FUNCTION public.attachment_object_upload_allowed(text,text),public.attachment_object_delete_allowed(text,text),public.sync_pull_offline_commands(bigint,bigint,text,uuid,integer),public.sync_pull_offline_projections() TO service_role;
+-- Keep the existing frozen Vault helper private; no new Vault reads are introduced.
+REVOKE EXECUTE ON FUNCTION public.get_vault_secret(text),public.is_task_tombstoned(uuid),public.is_connection_tombstoned(uuid) FROM PUBLIC,anon,authenticated,service_role;
+-- Same production DDL safety hook; verify creation privilege in installation tests.
+DO $fresh_rls_event$
+BEGIN
+ IF NOT EXISTS(SELECT 1 FROM pg_event_trigger WHERE evtname='ensure_rls') THEN
+  IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname=current_user AND rolsuper) THEN
+   EXECUTE 'CREATE EVENT TRIGGER ensure_rls ON ddl_command_end EXECUTE FUNCTION public.rls_auto_enable()';
+  ELSE
+   RAISE NOTICE 'Optional ensure_rls event hook requires a platform superuser; application tables retain their explicitly installed RLS policies.';
+  END IF;
+ ELSIF NOT EXISTS(SELECT 1 FROM pg_event_trigger WHERE evtname='ensure_rls' AND evtevent='ddl_command_end' AND evtenabled='O' AND evtfoid='public.rls_auto_enable()'::regprocedure) THEN
+  RAISE EXCEPTION 'fresh RLS event trigger source drift';
+ END IF;
+END; $fresh_rls_event$;
+ALTER TABLE public.black_box_entries DROP CONSTRAINT IF EXISTS chk_black_box_content_not_empty;
+ALTER TABLE public.black_box_entries ADD CONSTRAINT chk_black_box_content_not_empty CHECK (((content IS NOT NULL) AND (content <> ''::text)));
+ALTER TABLE public.external_source_links DROP CONSTRAINT IF EXISTS external_source_links_target_id_check;
+ALTER TABLE public.external_source_links ADD CONSTRAINT external_source_links_target_id_check CHECK ((target_id ~ '^\d{14}-[A-Za-z0-9]{7}$'::text));
+ALTER TABLE public.external_source_links DROP CONSTRAINT IF EXISTS external_source_links_uri_check;
+ALTER TABLE public.external_source_links ADD CONSTRAINT external_source_links_uri_check CHECK ((uri ~ '^siyuan://blocks/\d{14}-[A-Za-z0-9]{7}\?focus=1$'::text));
+ALTER TABLE public.user_preferences ALTER COLUMN focus_preferences SET DEFAULT '{"gateEnabled": true, "strataEnabled": true, "blackBoxEnabled": true, "maxSnoozePerDay": 3, "spotlightEnabled": true}'::jsonb;
+DROP INDEX IF EXISTS public.idx_routine_completions_user_routine_dk;
+DROP INDEX IF EXISTS public.idx_task_tombstones_task_id;
+-- Explicit fresh-install terminal table/view privileges.
+REVOKE ALL ON TABLE public."active_connections" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT ON TABLE public."active_connections" TO "authenticated";
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."active_connections" TO "service_role";
+REVOKE ALL ON TABLE public."active_tasks" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT ON TABLE public."active_tasks" TO "authenticated";
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."active_tasks" TO "service_role";
+REVOKE ALL ON TABLE public."app_config" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."app_config" TO "service_role";
+GRANT SELECT ON TABLE public."app_config" TO "anon";
+GRANT SELECT ON TABLE public."app_config" TO "authenticated";
+REVOKE ALL ON TABLE public."attachment_cleanup_jobs" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE ON TABLE public."attachment_cleanup_jobs" TO "service_role";
+REVOKE ALL ON TABLE public."attachment_cleanup_recovery_events" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT ON TABLE public."attachment_cleanup_recovery_events" TO "service_role";
+REVOKE ALL ON TABLE public."attachment_object_retirements" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT ON TABLE public."attachment_object_retirements" TO "service_role";
+REVOKE ALL ON TABLE public."attachment_scans" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE ON TABLE public."attachment_scans" TO "service_role";
+REVOKE ALL ON TABLE public."black_box_entries" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."black_box_entries" TO "service_role";
+GRANT SELECT,INSERT,UPDATE,DELETE ON TABLE public."black_box_entries" TO "authenticated";
+REVOKE ALL ON TABLE public."circuit_breaker_logs" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."circuit_breaker_logs" TO "service_role";
+GRANT SELECT,INSERT ON TABLE public."circuit_breaker_logs" TO "authenticated";
+REVOKE ALL ON TABLE public."cleanup_logs" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."cleanup_logs" TO "service_role";
+REVOKE ALL ON TABLE public."connection_tombstones" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."connection_tombstones" TO "service_role";
+GRANT SELECT,INSERT ON TABLE public."connection_tombstones" TO "authenticated";
+REVOKE ALL ON TABLE public."connections" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."connections" TO "service_role";
+GRANT SELECT,INSERT,UPDATE,DELETE ON TABLE public."connections" TO "authenticated";
+REVOKE ALL ON TABLE public."data_safety_flag_audit" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."data_safety_flag_audit" TO "service_role";
+REVOKE ALL ON TABLE public."data_safety_flags" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."data_safety_flags" TO "service_role";
+REVOKE ALL ON TABLE public."external_source_links" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."external_source_links" TO "service_role";
+GRANT SELECT,INSERT,UPDATE,DELETE ON TABLE public."external_source_links" TO "authenticated";
+REVOKE ALL ON TABLE public."focus_sessions" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."focus_sessions" TO "service_role";
+GRANT SELECT,INSERT,UPDATE,DELETE ON TABLE public."focus_sessions" TO "authenticated";
+REVOKE ALL ON TABLE public."project_members" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."project_members" TO "service_role";
+GRANT SELECT,INSERT,UPDATE,DELETE ON TABLE public."project_members" TO "authenticated";
+REVOKE ALL ON TABLE public."project_structure_audit" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."project_structure_audit" TO "service_role";
+GRANT SELECT ON TABLE public."project_structure_audit" TO "authenticated";
+REVOKE ALL ON TABLE public."projects" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."projects" TO "service_role";
+GRANT SELECT,INSERT,UPDATE ON TABLE public."projects" TO "authenticated";
+REVOKE ALL ON TABLE public."purge_rate_limits" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."purge_rate_limits" TO "service_role";
+REVOKE ALL ON TABLE public."quarantined_files" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE ON TABLE public."quarantined_files" TO "service_role";
+REVOKE ALL ON TABLE public."routine_completion_events" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."routine_completion_events" TO "service_role";
+REVOKE ALL ON TABLE public."routine_completions" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."routine_completions" TO "service_role";
+GRANT SELECT ON TABLE public."routine_completions" TO "authenticated";
+REVOKE ALL ON TABLE public."routine_tasks" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."routine_tasks" TO "service_role";
+GRANT SELECT,INSERT,UPDATE,DELETE ON TABLE public."routine_tasks" TO "authenticated";
+REVOKE ALL ON TABLE public."stage_null_recovery_diagnostics" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."stage_null_recovery_diagnostics" TO "service_role";
+GRANT SELECT ON TABLE public."stage_null_recovery_diagnostics" TO "authenticated";
+REVOKE ALL ON TABLE public."sync_command_domain_apply_log" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."sync_command_domain_apply_log" TO "service_role";
+GRANT SELECT ON TABLE public."sync_command_domain_apply_log" TO "authenticated";
+REVOKE ALL ON TABLE public."sync_command_log" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."sync_command_log" TO "service_role";
+GRANT SELECT ON TABLE public."sync_command_log" TO "authenticated";
+REVOKE ALL ON TABLE public."sync_command_projection" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."sync_command_projection" TO "service_role";
+GRANT SELECT ON TABLE public."sync_command_projection" TO "authenticated";
+REVOKE ALL ON TABLE public."sync_operation_log" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."sync_operation_log" TO "service_role";
+GRANT SELECT ON TABLE public."sync_operation_log" TO "authenticated";
+REVOKE ALL ON TABLE public."sync_protocol_state" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."sync_protocol_state" TO "service_role";
+GRANT SELECT ON TABLE public."sync_protocol_state" TO "authenticated";
+REVOKE ALL ON TABLE public."sync_trusted_client_deployments" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."sync_trusted_client_deployments" TO "service_role";
+REVOKE ALL ON TABLE public."sync_write_quarantine" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."sync_write_quarantine" TO "service_role";
+REVOKE ALL ON TABLE public."task_change_audit" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."task_change_audit" TO "service_role";
+GRANT SELECT ON TABLE public."task_change_audit" TO "authenticated";
+REVOKE ALL ON TABLE public."task_change_audit_archive" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."task_change_audit_archive" TO "service_role";
+REVOKE ALL ON TABLE public."task_tombstones" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."task_tombstones" TO "service_role";
+GRANT SELECT,INSERT ON TABLE public."task_tombstones" TO "authenticated";
+REVOKE ALL ON TABLE public."tasks" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."tasks" TO "service_role";
+GRANT SELECT,INSERT,UPDATE ON TABLE public."tasks" TO "authenticated";
+REVOKE ALL ON TABLE public."transcription_usage" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT ON TABLE public."transcription_usage" TO "authenticated";
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."transcription_usage" TO "service_role";
+REVOKE ALL ON TABLE public."user_preferences" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."user_preferences" TO "service_role";
+GRANT SELECT,INSERT,UPDATE,DELETE ON TABLE public."user_preferences" TO "authenticated";
+REVOKE ALL ON TABLE public."widget_black_box_action_receipts" FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON TABLE public."widget_devices" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."widget_devices" TO "service_role";
+REVOKE ALL ON TABLE public."widget_focus_action_receipts" FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON TABLE public."widget_instances" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."widget_instances" TO "service_role";
+REVOKE ALL ON TABLE public."widget_notify_events" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."widget_notify_events" TO "service_role";
+REVOKE ALL ON TABLE public."widget_notify_throttle" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."widget_notify_throttle" TO "service_role";
+REVOKE ALL ON TABLE public."widget_request_rate_limits" FROM PUBLIC,anon,authenticated,service_role;
+GRANT SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,MAINTAIN ON TABLE public."widget_request_rate_limits" TO "service_role";
+-- Black Box terminal owner-only lifecycle policy; other reviewed fresh policies retain their original initPlan forms.
+DROP POLICY IF EXISTS "black_box_select_policy" ON public.black_box_entries;
+DROP POLICY IF EXISTS "black_box_insert_policy" ON public.black_box_entries;
+DROP POLICY IF EXISTS "black_box_update_policy" ON public.black_box_entries;
+DROP POLICY IF EXISTS "black_box_delete_policy" ON public.black_box_entries;
+DROP POLICY IF EXISTS "black_box_select_optimized" ON public.black_box_entries;
+DROP POLICY IF EXISTS "black_box_insert_optimized" ON public.black_box_entries;
+DROP POLICY IF EXISTS "black_box_update_optimized" ON public.black_box_entries;
+DROP POLICY IF EXISTS "black_box_delete_optimized" ON public.black_box_entries;
+DROP POLICY IF EXISTS "black_box_owner_select" ON public.black_box_entries;
+DROP POLICY IF EXISTS "black_box_owner_insert" ON public.black_box_entries;
+DROP POLICY IF EXISTS "black_box_owner_update" ON public.black_box_entries;
+DROP POLICY IF EXISTS "black_box_owner_delete" ON public.black_box_entries;
+CREATE POLICY "black_box_owner_delete" ON public.black_box_entries AS PERMISSIVE FOR DELETE TO authenticated USING ((user_id = ( SELECT auth.uid() AS uid)));
+CREATE POLICY "black_box_owner_insert" ON public.black_box_entries AS PERMISSIVE FOR INSERT TO authenticated WITH CHECK ((user_id = ( SELECT auth.uid() AS uid)));
+CREATE POLICY "black_box_owner_select" ON public.black_box_entries AS PERMISSIVE FOR SELECT TO authenticated USING ((user_id = ( SELECT auth.uid() AS uid)));
+CREATE POLICY "black_box_owner_update" ON public.black_box_entries AS PERMISSIVE FOR UPDATE TO authenticated USING ((user_id = ( SELECT auth.uid() AS uid))) WITH CHECK ((user_id = ( SELECT auth.uid() AS uid)));
+-- Final effective grants read back from the deployed 125-function production catalog.
+REVOKE ALL ON FUNCTION public.append_task_attachment(uuid,jsonb) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.apply_widget_black_box_action(uuid,uuid,uuid,text,integer,uuid) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.apply_widget_black_box_action(uuid,uuid,uuid,text,integer,uuid) TO "service_role";
+REVOKE ALL ON FUNCTION public.apply_widget_focus_action(uuid,uuid,integer,uuid,text,uuid,integer,boolean,uuid,timestamp with time zone,jsonb,jsonb,timestamp with time zone,uuid,text,integer) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.apply_widget_focus_action(uuid,uuid,integer,uuid,text,uuid,integer,boolean,uuid,timestamp with time zone,jsonb,jsonb,timestamp with time zone,uuid,text,integer) TO "service_role";
+REVOKE ALL ON FUNCTION public.archive_old_task_change_audit(interval) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.attachment_object_delete_allowed(text,text) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.attachment_object_delete_allowed(text,text) TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.attachment_object_delete_allowed(text,text) TO "service_role";
+REVOKE ALL ON FUNCTION public.attachment_object_paths(uuid,uuid,uuid,jsonb,boolean) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.attachment_object_upload_allowed(text,text) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.attachment_object_upload_allowed(text,text) TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.attachment_object_upload_allowed(text,text) TO "service_role";
+REVOKE ALL ON FUNCTION public.batch_get_tombstones(uuid[]) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.batch_get_tombstones(uuid[]) TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.batch_get_tombstones(uuid[]) TO "service_role";
+REVOKE ALL ON FUNCTION public.batch_upsert_tasks(jsonb[],uuid) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.capture_task_change_audit() FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.capture_task_change_audit() TO "service_role";
+REVOKE ALL ON FUNCTION public.cascade_soft_delete_connections() FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.cascade_soft_delete_connections() TO "service_role";
+REVOKE ALL ON FUNCTION public.check_version_increment() FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.claim_attachment_cleanup_jobs(integer,integer) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.claim_attachment_cleanup_jobs(integer,integer) TO "service_role";
+REVOKE ALL ON FUNCTION public.claim_attachment_scan_rescan(uuid,uuid,integer,integer) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.claim_attachment_scan_rescan(uuid,uuid,integer,integer) TO "service_role";
+REVOKE ALL ON FUNCTION public.claim_due_attachment_scan_rescans(integer,integer) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.claim_due_attachment_scan_rescans(integer,integer) TO "service_role";
+REVOKE ALL ON FUNCTION public.claim_task_attachment_cleanup(uuid,uuid,timestamp with time zone,jsonb,jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.claim_task_attachment_cleanup(uuid,uuid,timestamp with time zone,jsonb,jsonb) TO "service_role";
+REVOKE ALL ON FUNCTION public.cleanup_cron_job_run_details(interval) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.cleanup_deleted_attachments(integer) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.cleanup_expired_scan_records() FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.cleanup_expired_scan_records() TO "service_role";
+REVOKE ALL ON FUNCTION public.cleanup_old_deleted_connections() FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.cleanup_old_deleted_tasks() FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.cleanup_old_logs() FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.cleanup_personal_retention_artifacts() FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.cleanup_widget_black_box_action_receipts(integer) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.cleanup_widget_focus_action_receipts(interval,integer) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.cleanup_widget_operational_state(interval,integer) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.complete_attachment_cleanup_job(text,text,uuid) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.complete_attachment_cleanup_job(text,text,uuid) TO "service_role";
+REVOKE ALL ON FUNCTION public.consume_transcription_quota(uuid,date,integer,integer) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.consume_transcription_quota(uuid,date,integer,integer) TO "service_role";
+REVOKE ALL ON FUNCTION public.consume_widget_rate_limit(text,text,integer,integer,integer) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.consume_widget_rate_limit(text,text,integer,integer,integer) TO "service_role";
+REVOKE ALL ON FUNCTION public.current_user_id() FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.current_user_id() TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.current_user_id() TO "service_role";
+REVOKE ALL ON FUNCTION public.enforce_data_safety_freeze() FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.enforce_data_safety_freeze() TO "service_role";
+REVOKE ALL ON FUNCTION public.fail_attachment_cleanup_job(text,text,uuid,text) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.fail_attachment_cleanup_job(text,text,uuid,text) TO "service_role";
+REVOKE ALL ON FUNCTION public.get_accessible_project_probe(uuid) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.get_accessible_project_probe(uuid) TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.get_accessible_project_probe(uuid) TO "service_role";
+REVOKE ALL ON FUNCTION public.get_all_projects_data(timestamp with time zone) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.get_black_box_sync_watermark() FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.get_black_box_sync_watermark() TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.get_black_box_sync_watermark() TO "service_role";
+REVOKE ALL ON FUNCTION public.get_dashboard_stats() FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.get_full_project_data(uuid) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.get_project_sync_watermark(uuid) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.get_project_sync_watermark(uuid) TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.get_project_sync_watermark(uuid) TO "service_role";
+REVOKE ALL ON FUNCTION public.get_projects_list(integer,integer) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.get_resume_recovery_probe(uuid) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.get_resume_recovery_probe(uuid) TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.get_resume_recovery_probe(uuid) TO "service_role";
+REVOKE ALL ON FUNCTION public.get_server_time() FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.get_server_time() TO "anon";
+GRANT EXECUTE ON FUNCTION public.get_server_time() TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.get_server_time() TO "service_role";
+REVOKE ALL ON FUNCTION public.get_user_projects_meta(timestamp with time zone) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.get_user_projects_watermark() FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.get_user_projects_watermark() TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.get_user_projects_watermark() TO "service_role";
+REVOKE ALL ON FUNCTION public.get_vault_secret(text) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.guard_retired_task_attachment_paths() FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.increment_routine_completion(uuid,uuid,date) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.inspect_attachment_cleanup_dead_letters(integer,timestamp with time zone,text) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.inspect_attachment_cleanup_dead_letters(integer,timestamp with time zone,text) TO "service_role";
+REVOKE ALL ON FUNCTION public.invoke_cleanup_attachments_worker() FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.invoke_widget_notify_webhook() FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.invoke_widget_notify_webhook() TO "service_role";
+REVOKE ALL ON FUNCTION public.is_connection_tombstoned(uuid) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.is_task_tombstoned(uuid) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.list_project_heads_page(timestamp with time zone,timestamp with time zone,timestamp with time zone,uuid,integer) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.list_project_heads_page(timestamp with time zone,timestamp with time zone,timestamp with time zone,uuid,integer) TO "authenticated";
+REVOKE ALL ON FUNCTION public.list_project_heads_since(timestamp with time zone) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.list_widget_notify_devices(uuid,integer) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.list_widget_notify_devices(uuid,integer) TO "service_role";
+REVOKE ALL ON FUNCTION public.migrate_all_projects_to_v2() FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.migrate_project_data_to_v2(uuid) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.prevent_black_box_content_loss() FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.prevent_connection_permanent_id_reuse() FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.prevent_external_source_links_stale_write() FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.prevent_external_source_links_stale_write() TO "service_role";
+REVOKE ALL ON FUNCTION public.prevent_soft_deleted_row_resurrection() FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.prevent_tombstoned_connection_writes() FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.prevent_tombstoned_task_writes() FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.purge_expired_sync_write_quarantine() FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.purge_tasks(uuid[]) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.purge_tasks_v2(uuid,uuid[]) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.purge_tasks_v3(uuid,uuid[]) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.record_connection_tombstone() FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.record_sync_write_quarantine(uuid,uuid,text,uuid,text,text,text,jsonb) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.release_transcription_quota(uuid,uuid) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.release_transcription_quota(uuid,uuid) TO "service_role";
+REVOKE ALL ON FUNCTION public.remove_task_attachment(uuid,text) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.requeue_attachment_cleanup_dead_letter(uuid,text,text,timestamp with time zone,text) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.requeue_attachment_cleanup_dead_letter(uuid,text,text,timestamp with time zone,text) TO "service_role";
+REVOKE ALL ON FUNCTION public.retire_attachment_cleanup_job_path() FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.retire_attachment_objects(uuid,jsonb,text) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.retire_attachment_objects(uuid,jsonb,text) TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.retire_attachment_objects(uuid,jsonb,text) TO "service_role";
+REVOKE ALL ON FUNCTION public.retire_attachment_objects_internal(uuid,jsonb,text) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.rls_auto_enable() FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.rls_auto_enable() TO "service_role";
+REVOKE ALL ON FUNCTION public.safe_delete_tasks(uuid[],uuid) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.set_black_box_completed_at() FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.set_black_box_completed_at() TO "service_role";
+REVOKE ALL ON FUNCTION public.set_data_safety_flag(text,text) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.set_data_safety_flag(text,text) TO "service_role";
+REVOKE ALL ON FUNCTION public.set_task_completed_at() FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.set_task_completed_at() TO PUBLIC;
+GRANT EXECUTE ON FUNCTION public.set_task_completed_at() TO "anon";
+GRANT EXECUTE ON FUNCTION public.set_task_completed_at() TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.set_task_completed_at() TO "service_role";
+REVOKE ALL ON FUNCTION public.soft_delete_project(uuid) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.sync_apply_command_domain_tables() FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_apply_command_domain_tables() TO "service_role";
+REVOKE ALL ON FUNCTION public.sync_apply_command_projection() FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_apply_command_projection() TO "service_role";
+REVOKE ALL ON FUNCTION public.sync_apply_offline_command(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_apply_offline_command(jsonb) TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.sync_apply_offline_command(jsonb) TO "service_role";
+REVOKE ALL ON FUNCTION public.sync_canonical_payload_digest(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.sync_check_protocol() FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_check_protocol() TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.sync_check_protocol() TO "service_role";
+REVOKE ALL ON FUNCTION public.sync_compare_command_version(jsonb,jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_compare_command_version(jsonb,jsonb) TO "service_role";
+REVOKE ALL ON FUNCTION public.sync_delete_project(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_delete_project(jsonb) TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.sync_delete_project(jsonb) TO "service_role";
+REVOKE ALL ON FUNCTION public.sync_delete_project__unguarded_20260628(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.sync_delete_tasks(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_delete_tasks(jsonb) TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.sync_delete_tasks(jsonb) TO "service_role";
+REVOKE ALL ON FUNCTION public.sync_delete_tasks__unguarded_20260628(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.sync_extract_local_updated(jsonb,text) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_extract_local_updated(jsonb,text) TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.sync_extract_local_updated(jsonb,text) TO "service_role";
+REVOKE ALL ON FUNCTION public.sync_get_offline_command_status(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_get_offline_command_status(jsonb) TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.sync_get_offline_command_status(jsonb) TO "service_role";
+REVOKE ALL ON FUNCTION public.sync_increment_routine_completion(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_increment_routine_completion(jsonb) TO "authenticated";
+REVOKE ALL ON FUNCTION public.sync_increment_routine_completion__unguarded_20260628(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.sync_offline_command_identity(jsonb,uuid) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_offline_command_identity(jsonb,uuid) TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.sync_offline_command_identity(jsonb,uuid) TO "service_role";
+REVOKE ALL ON FUNCTION public.sync_operation_log_fill_payload_digest() FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_operation_log_fill_payload_digest() TO "service_role";
+REVOKE ALL ON FUNCTION public.sync_pull_offline_commands(bigint,bigint,text,uuid,integer) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_pull_offline_commands(bigint,bigint,text,uuid,integer) TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.sync_pull_offline_commands(bigint,bigint,text,uuid,integer) TO "service_role";
+REVOKE ALL ON FUNCTION public.sync_pull_offline_projections() FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_pull_offline_projections() TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.sync_pull_offline_projections() TO "service_role";
+REVOKE ALL ON FUNCTION public.sync_resolve_operation_replay(uuid,uuid,jsonb) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.sync_retry_offline_command_domain(uuid,jsonb,text) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_retry_offline_command_domain(uuid,jsonb,text) TO "service_role";
+REVOKE ALL ON FUNCTION public.sync_rpc_replay_identity(uuid,uuid,jsonb) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.sync_rpc_replay_payload_digest(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.sync_task_changed_fields(uuid,jsonb) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.sync_upsert_blackbox_entry(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_upsert_blackbox_entry(jsonb) TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.sync_upsert_blackbox_entry(jsonb) TO "service_role";
+REVOKE ALL ON FUNCTION public.sync_upsert_blackbox_entry__unguarded_20260628(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.sync_upsert_connection(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_upsert_connection(jsonb) TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.sync_upsert_connection(jsonb) TO "service_role";
+REVOKE ALL ON FUNCTION public.sync_upsert_connection__unguarded_20260628(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.sync_upsert_focus_session(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_upsert_focus_session(jsonb) TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.sync_upsert_focus_session(jsonb) TO "service_role";
+REVOKE ALL ON FUNCTION public.sync_upsert_project(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_upsert_project(jsonb) TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.sync_upsert_project(jsonb) TO "service_role";
+REVOKE ALL ON FUNCTION public.sync_upsert_project__unguarded_20260628(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.sync_upsert_routine_task(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_upsert_routine_task(jsonb) TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.sync_upsert_routine_task(jsonb) TO "service_role";
+REVOKE ALL ON FUNCTION public.sync_upsert_task(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_upsert_task(jsonb) TO "authenticated";
+REVOKE ALL ON FUNCTION public.sync_upsert_task__unguarded_20260628(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.sync_upsert_user_preferences(jsonb) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.sync_upsert_user_preferences(jsonb) TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.sync_upsert_user_preferences(jsonb) TO "service_role";
+REVOKE ALL ON FUNCTION public.trigger_set_updated_at() FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.update_attachment_scans_timestamp() FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.update_attachment_scans_timestamp() TO "service_role";
+REVOKE ALL ON FUNCTION public.update_updated_at_column() FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.user_accessible_project_ids() FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.user_accessible_project_ids() TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.user_accessible_project_ids() TO "service_role";
+REVOKE ALL ON FUNCTION public.user_has_project_access(uuid) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.user_has_project_access(uuid) TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.user_has_project_access(uuid) TO "service_role";
+REVOKE ALL ON FUNCTION public.user_is_project_owner(uuid) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.user_is_project_owner(uuid) TO "authenticated";
+GRANT EXECUTE ON FUNCTION public.user_is_project_owner(uuid) TO "service_role";
+REVOKE ALL ON FUNCTION public.user_preferences_keep_latest_backup_proof() FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.validate_task_data() FROM PUBLIC,anon,authenticated,service_role;
+REVOKE ALL ON FUNCTION public.widget_summary_wave1(uuid,date,integer) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.widget_summary_wave1(uuid,date,integer) TO "service_role";
+
+-- Bootstrap compatibility aliases have no terminal caller and never exist in the live production catalog.
+DROP FUNCTION IF EXISTS public.sync_upsert_focus_session__unguarded_20260628(jsonb);
+DROP FUNCTION IF EXISTS public.sync_upsert_routine_task__unguarded_20260628(jsonb);
+DROP FUNCTION IF EXISTS public.sync_upsert_user_preferences__unguarded_20260628(jsonb);
+
+-- Owner-scoped deleted-project tombstones remain readable for offline recovery.
+DROP POLICY IF EXISTS connection_tombstones_owner_select ON public.connection_tombstones;
+CREATE POLICY connection_tombstones_owner_select ON public.connection_tombstones
+  FOR SELECT TO authenticated
+  USING (
+    project_id IN (
+      SELECT project_row.id
+      FROM public.projects AS project_row
+      WHERE project_row.owner_id = (SELECT auth.uid())
+    )
+  );
+DROP POLICY IF EXISTS task_tombstones_owner_select ON public.task_tombstones;
+CREATE POLICY task_tombstones_owner_select ON public.task_tombstones
+  FOR SELECT TO authenticated
+  USING (
+    project_id IN (
+      SELECT project_row.id
+      FROM public.projects AS project_row
+      WHERE project_row.owner_id = (SELECT auth.uid())
+    )
+  );

@@ -5,7 +5,8 @@ import { describe, expect, it } from 'vitest';
 const migrationPath = 'supabase/migrations/20260531063500_sync_upsert_task_missing_timestamp_guard.sql';
 const hardeningMigrationPath = 'supabase/migrations/20260531120000_database_hardening_dr_controls.sql';
 const quarantineCaptureMigrationPath = 'supabase/migrations/20260531130000_quarantine_missing_timestamp_capture.sql';
-const latestTaskStaleResultMigrationPath = 'supabase/migrations/20260606051000_sync_upsert_task_stale_result.sql';
+// Historical canonical fixture was never applied under its old remote name; terminal 016 covers live behavior.
+const latestTaskStaleResultMigrationPath = 'supabase/migrations/archive/never-applied-canonical-20261201/20260606051000_sync_upsert_task_stale_result.sql';
 
 function readMigration(): string {
   return fs.readFileSync(path.join(process.cwd(), migrationPath), 'utf8');
