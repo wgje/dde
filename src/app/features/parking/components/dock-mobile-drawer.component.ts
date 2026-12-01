@@ -5,6 +5,8 @@ import type { DockEntry } from '../../../../models/parking-dock';
 import { formatDockMinutes } from '../utils/dock-format';
 import { trapDialogFocus } from '../utils/dock-focus-trap';
 
+const SHEET_DRAG_ACTIVATION_THRESHOLD_PX = 6;
+
 /** Mobile presentation only. Task mutations remain owned by ParkingDockComponent. */
 @Component({
   selector: 'app-dock-mobile-drawer',
@@ -28,6 +30,10 @@ export class DockMobileDrawerComponent implements OnDestroy {
   readonly dismissed = output<void>();
 
   readonly opened = signal(false);
+  readonly sheetExpanded = signal(false);
+  readonly sheetDragOffset = signal(0);
+  readonly handlePressed = signal(false);
+  readonly sheetDragging = signal(false);
   readonly previewTaskId = signal<string | null>(null);
   readonly activeEntries = computed(() => this.entries().filter(entry => entry.status !== 'completed'));
   readonly currentEntry = computed(() => this.activeEntries().find(entry => entry.status === 'focusing')
@@ -44,6 +50,12 @@ export class DockMobileDrawerComponent implements OnDestroy {
   private triggerElement: HTMLElement | null = null;
   private previewTrigger: HTMLElement | null = null;
   private destroyed = false;
+  private dragPointerId: number | null = null;
+  private dragStartY = 0;
+  private dragStartExpanded = false;
+  private lastPointerY = 0;
+  private lastPointerAt = 0;
+  private dragVelocity = 0;
 
   constructor() {
     effect(onCleanup => {
@@ -68,6 +80,7 @@ export class DockMobileDrawerComponent implements OnDestroy {
     if (!this.interactive()) return;
     this.triggerElement = trigger instanceof HTMLElement ? trigger : this.document.activeElement as HTMLElement | null;
     this.previewTaskId.set(null);
+    this.resetSheetDrag();
     this.opened.set(true);
     this.focusAfterRender('[data-testid="dock-v3-mobile-drawer-close"]');
   }
@@ -78,6 +91,8 @@ export class DockMobileDrawerComponent implements OnDestroy {
 
   close(): void {
     if (!this.opened()) return;
+    this.resetSheetDrag();
+    this.sheetExpanded.set(false);
     this.opened.set(false);
     this.previewTaskId.set(null);
     this.dismissed.emit();
@@ -112,6 +127,86 @@ export class DockMobileDrawerComponent implements OnDestroy {
     if (this.readOnly() || !this.interactive()) return;
     this.close();
     this.focusRequested.emit();
+  }
+
+  onHandlePointerDown(event: PointerEvent): void {
+    if (!this.opened() || !this.interactive()) return;
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    this.dragPointerId = event.pointerId;
+    this.dragStartY = event.clientY;
+    this.lastPointerY = event.clientY;
+    this.lastPointerAt = Date.now();
+    this.dragVelocity = 0;
+    this.dragStartExpanded = this.sheetExpanded();
+    this.handlePressed.set(true);
+    this.sheetDragging.set(false);
+    this.sheetDragOffset.set(0);
+    (event.currentTarget as HTMLElement).setPointerCapture?.(event.pointerId);
+  }
+
+  onHandlePointerMove(event: PointerEvent): void {
+    if (event.pointerId !== this.dragPointerId) return;
+    event.preventDefault();
+    const now = Date.now();
+    const elapsed = Math.max(1, now - this.lastPointerAt);
+    const rawDelta = event.clientY - this.dragStartY;
+    const frameDelta = event.clientY - this.lastPointerY;
+    this.dragVelocity = frameDelta / elapsed;
+    this.lastPointerY = event.clientY;
+    this.lastPointerAt = now;
+    const distance = Math.abs(rawDelta);
+    if (!this.sheetDragging() && distance < SHEET_DRAG_ACTIVATION_THRESHOLD_PX) return;
+    this.sheetDragging.set(true);
+    const resistedDelta = Math.sign(rawDelta) * (distance > 180 ? 180 + (distance - 180) * 0.32 : distance * 0.88);
+    this.sheetDragOffset.set(Math.max(-260, Math.min(260, resistedDelta)));
+  }
+
+  onHandlePointerUp(event: PointerEvent): void {
+    if (event.pointerId !== this.dragPointerId) return;
+    event.preventDefault();
+    const delta = event.clientY - this.dragStartY;
+    const velocity = this.dragVelocity;
+    const wasDragging = this.sheetDragging();
+    const target = event.currentTarget as HTMLElement;
+    target.releasePointerCapture?.(event.pointerId);
+    this.dragPointerId = null;
+    this.dragVelocity = 0;
+    this.handlePressed.set(false);
+    this.sheetDragging.set(false);
+
+    if (!wasDragging) {
+      this.sheetDragOffset.set(0);
+      return;
+    }
+    if (delta > 120 || velocity > 0.65) {
+      this.close();
+      return;
+    }
+    if (delta < -72 || velocity < -0.45) {
+      this.sheetExpanded.set(true);
+    } else if (this.dragStartExpanded && delta > 56) {
+      this.sheetExpanded.set(false);
+    }
+    this.sheetDragOffset.set(0);
+  }
+
+  onHandlePointerCancel(event: PointerEvent): void {
+    if (event.pointerId !== this.dragPointerId) return;
+    const target = event.currentTarget as HTMLElement;
+    target.releasePointerCapture?.(event.pointerId);
+    this.resetSheetDrag();
+  }
+
+  onHandleKeydown(event: KeyboardEvent): void {
+    if (event.key === 'ArrowUp' || event.key === 'Home') {
+      event.preventDefault();
+      this.sheetExpanded.set(true);
+    } else if (event.key === 'ArrowDown' || event.key === 'End') {
+      event.preventDefault();
+      if (this.sheetExpanded()) this.sheetExpanded.set(false); else this.close();
+    }
   }
 
   dismissTop(): boolean {
@@ -150,6 +245,14 @@ export class DockMobileDrawerComponent implements OnDestroy {
   }
 
   readonly isPreviewWaiting = (entry: DockEntry): boolean => this.isWaiting(entry);
+
+  private resetSheetDrag(): void {
+    this.dragPointerId = null;
+    this.dragVelocity = 0;
+    this.handlePressed.set(false);
+    this.sheetDragging.set(false);
+    this.sheetDragOffset.set(0);
+  }
 
   private focusAfterRender(selector: string): void {
     queueMicrotask(() => {

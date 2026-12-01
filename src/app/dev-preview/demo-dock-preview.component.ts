@@ -32,12 +32,12 @@ import type { CognitiveLoad, DockEntry, DockLane } from '../../models/parking-do
       @if (created()) { <p role="status" data-testid="demo-dock-created">已添加：{{ resultTitle() }}</p><div class="result-drawer"><app-dock-mobile-drawer [entries]="entries()" [projects]="[]" [showTrigger]="false" (taskConfirmed)="selectTask($event)" /></div> }
     }
   `,
-  styles: [`:host{display:block;background:#172033;padding:20px;border-radius:12px;color:#e2e8f0}.legend-wrap{position:relative;min-height:76px}.result-drawer{position:relative;transform:translateZ(0);min-height:500px}.entry-preview{position:relative;transform:translateZ(0);min-height:440px;background:var(--theme-bg,#fafaf9);color:var(--theme-text-dark,#292524);margin:-20px;padding:24px;border-radius:12px}.entry-preview p{font-size:13px;line-height:1.8;color:var(--theme-text,#57534e)}.workspace-hint{font-size:11px!important}.entry-preview h3{font-size:18px;font-weight:500;margin:30px 0 8px}`],
+  styles: [`:host{display:block;background:#172033;padding:20px;border-radius:12px;color:#e2e8f0}.legend-wrap{position:relative;min-height:76px}.result-drawer{position:relative;transform:translateZ(0);min-height:500px}.entry-preview{position:relative;min-height:440px;background:var(--theme-bg,#fafaf9);color:var(--theme-text-dark,#292524);margin:-20px;padding:24px;border-radius:12px}.entry-preview p{font-size:13px;line-height:1.8;color:var(--theme-text,#57534e)}.workspace-hint{font-size:11px!important}.entry-preview h3{font-size:18px;font-weight:500;margin:30px 0 8px}`],
 })
 export class DemoDockPreviewComponent {
   readonly widget = input('dock');
   readonly state = input('create');
-  readonly entryPreview = computed(() => this.state() === 'mobile-entry' || this.state() === 'mobile-open');
+  readonly entryPreview = computed(() => ['mobile-entry', 'mobile-open', 'mobile-expanded'].includes(this.state()));
   readonly title = signal('检查今天的任务');
   readonly lane = signal<DockLane>('backup');
   readonly load = signal<CognitiveLoad>('low');
@@ -58,7 +58,9 @@ export class DemoDockPreviewComponent {
   // The ready-result URL must open the drawer as soon as its view is mounted.
   @ViewChild(DockMobileDrawerComponent)
   set drawer(drawer: DockMobileDrawerComponent | undefined) {
-    if (drawer) drawer.opened.set(this.state() !== 'mobile-entry');
+    if (!drawer) return;
+    drawer.opened.set(this.state() !== 'mobile-entry');
+    drawer.sheetExpanded.set(this.state() === 'mobile-expanded');
   }
   selectTask(taskId: string): void { this.savedTitle.set(this.entries().find(entry => entry.taskId === taskId)?.title ?? this.resultTitle()); }
   create(): void { if (this.title().trim()) this.savedTitle.set(this.title().trim()); }

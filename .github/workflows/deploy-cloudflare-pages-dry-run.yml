@@ -101,8 +101,7 @@ jobs:
       - name: Validate deploy artifacts
         env:
           ANDROID_TWA_PACKAGE_NAME: ${{ vars.ANDROID_TWA_PACKAGE_NAME || 'app.nanoflow.twa' }}
-          # Match the production guard's pinned public signing certificate when repository vars are absent.
-          # Keep the vars override for rotated signing certificates.
+          # Match the committed public assetlinks fingerprint used by production deploy.
           ANDROID_TWA_EXPECTED_SHA256_CERT_FINGERPRINTS: ${{ vars.ANDROID_TWA_EXPECTED_SHA256_CERT_FINGERPRINTS || vars.ANDROID_TWA_SHA256_FINGERPRINTS || 'BC:6A:31:F3:41:40:25:C1:32:FB:DB:B1:0D:AB:82:BB:6E:E6:32:E2:9D:67:C7:49:A9:40:80:4F:D9:C6:CF:71' }}
         run: npm run quality:guard:deploy-artifacts
 
