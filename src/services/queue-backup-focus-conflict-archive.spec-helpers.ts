@@ -126,8 +126,16 @@ export function registerQueueBackupFocusConflictArchiveSpecs(getService: () => Q
       const service = getService(); const item = focusConflictItem(); await service.backupDeadLetters([item], 'user-1');
       await service.archiveFocusConflict('user-1', item, focusRemoteEvidence(item));
       const changed = structuredClone(item); (changed.action.payload as FocusSessionPayload).record.snapshot.focusMode = false;
-      await expect(service.filterArchivedFocusConflictDeadLetters('user-1', [changed])).resolves.toEqual([changed]);
-      expect((await service.archiveFocusConflict('user-1', changed, focusRemoteEvidence(changed))).status).toBe('rejected');
+      const incoming = structuredClone(changed);
+      const archiveBefore = await rawRecord(service.getFocusConflictArchiveRecordId('user-1'));
+      // A different payload under the same identity cannot become replayable.
+      // null is the caller's existing HOLD contract; neither source is modified.
+      await expect(service.filterArchivedFocusConflictDeadLetters('user-1', [changed])).resolves.toBeNull();
+      expect(changed).toEqual(incoming);
+      expect(await service.archiveFocusConflict('user-1', changed, focusRemoteEvidence(changed)))
+        .toEqual({ status: 'rejected', reason: 'identity-conflict' });
+      expect(await rawRecord(service.getFocusConflictArchiveRecordId('user-1'))).toEqual(archiveBefore);
+      expect(changed).toEqual(incoming);
     });
   });
 }

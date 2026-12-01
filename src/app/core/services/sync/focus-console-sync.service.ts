@@ -13,6 +13,7 @@ import {
   RoutineCompletionMutation,
   RoutineTask,
 } from '../../../../models/parking-dock';
+import { buildSyncReplayReconciliationDetails } from '../../../../utils/sync-replay-reconciliation-error';
 import { supabaseErrorToError } from '../../../../utils/supabase-error';
 import {
   isBrowserNetworkSuspendedError,
@@ -393,6 +394,8 @@ export class FocusConsoleSyncService implements OnDestroy {
       localTimestamp,
       updatedAtBaseline,
     });
+    if (result.status === 'reconciliation-pending') return failure(ErrorCodes.FOCUS_CONSOLE_ROUTINE_FAILED,
+      '日常任务回执待对账，本地操作已保留', buildSyncReplayReconciliationDetails(operationId, result));
     if (result.stalePayload === true) {
       return this.buildStalePayloadFailure(
         ErrorCodes.FOCUS_CONSOLE_ROUTINE_FAILED,
@@ -810,6 +813,10 @@ export class FocusConsoleSyncService implements OnDestroy {
       localTimestamp,
       updatedAtBaseline: null,
     });
+    if (result.status === 'reconciliation-pending') {
+      return failure(ErrorCodes.FOCUS_CONSOLE_ROUTINE_FAILED, '日常完成回执待对账，本地操作已保留',
+        buildSyncReplayReconciliationDetails(operationId, result));
+    }
     if (result.status === 'applied' || result.status === 'idempotent-replay') {
       return success(undefined);
     }

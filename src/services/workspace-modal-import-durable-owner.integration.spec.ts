@@ -271,6 +271,7 @@ describe('workspace modal import durable owner integration', () => {
           setProjectsProvider: vi.fn(), handleDownloadDataSafetyPackage: vi.fn(), loadRestorePreviewFromFile: vi.fn(), confirmRestore: vi.fn(),
           isExportingDataSafetyPackage: vi.fn(() => false), isRestoringFromBackup: vi.fn(() => false), restoreBackupFiles: vi.fn(() => []),
           restoreError: vi.fn(() => ''), restorePreview: vi.fn(() => null), restoreResultMsg: vi.fn(() => ''), restoreSelectedIndex: vi.fn(() => -1), restoreStep: vi.fn(() => 'idle'),
+          queueEscapeEvidence: signal(null), queueEscapePreview: signal(null), downloadQueueEscapeEvidence: vi.fn(),
         } },
         { provide: SiyuanSettingsUIService, useValue: {
           loadConfig: vi.fn().mockResolvedValue(undefined), runtimeMode: vi.fn(() => 'extension-relay'), baseUrl: vi.fn(() => ''), tokenMask: vi.fn(() => ''), connectionStatus: vi.fn(() => ''),
@@ -283,6 +284,7 @@ describe('workspace modal import durable owner integration', () => {
         setProjectsProvider: vi.fn(), handleDownloadDataSafetyPackage: vi.fn(), loadRestorePreviewFromFile: vi.fn(), confirmRestore: vi.fn(),
         isExportingDataSafetyPackage: vi.fn(() => false), isRestoringFromBackup: vi.fn(() => false), restoreBackupFiles: vi.fn(() => []),
         restoreError: vi.fn(() => ''), restorePreview: vi.fn(() => null), restoreResultMsg: vi.fn(() => ''), restoreSelectedIndex: vi.fn(() => -1), restoreStep: vi.fn(() => 'idle'),
+        queueEscapeEvidence: signal(null), queueEscapePreview: signal(null), downloadQueueEscapeEvidence: vi.fn(),
       } })
       .overrideProvider(SiyuanSettingsUIService, { useValue: {
         loadConfig: vi.fn().mockResolvedValue(undefined), runtimeMode: vi.fn(() => 'extension-relay'), baseUrl: vi.fn(() => ''), tokenMask: vi.fn(() => ''), connectionStatus: vi.fn(() => ''),

@@ -134,7 +134,7 @@ export function createOfflineSyncCommandEnvelopeDispatcher(
       operationId: command.operationId,
       command: command as unknown as Record<string, unknown>,
     });
-    if (ingest.status !== 'accepted-shadow' && ingest.status !== 'idempotent-replay') {
+    if (ingest.status !== 'accepted-shadow' && !isAppliedRpcResult(ingest)) {
       return toReplayDispatchOutcome(ingest);
     }
     if (!client.getOfflineCommandStatus) {
@@ -175,14 +175,46 @@ function claimsAppliedOfflineSyncCommand(receipt: SyncRpcResult): boolean {
     && (receipt.domainApplyStatus === 'applied' || receipt.domainApplyStatus === 'idempotent-replay');
 }
 
+function offlineSyncDomainFailureDecision(receipt: SyncRpcResult): string {
+  const raw = asRecord(receipt.raw);
+  const failure = asRecord(receipt.domainApplyResult === undefined
+    ? raw['domainApplyResult'] ?? raw['domain_apply_result'] : receipt.domainApplyResult);
+  if (Object.prototype.hasOwnProperty.call(failure, 'retryable') && typeof failure['retryable'] !== 'boolean') {
+    return 'domain-apply-result-unverified';
+  }
+  const sqlState = failure['sqlState'];
+  const retryableState = sqlState === undefined
+    || (typeof sqlState === 'string' && ['40P01', '40001', '55P03'].includes(sqlState));
+  return failure['retryable'] !== false && retryableState ? 'domain-apply-retryable' : 'domain-apply-terminal';
+}
+
+function offlineSyncPendingDomainDecision(command: OfflineSyncCommandEnvelope, receipt: SyncRpcResult): string {
+  const raw = asRecord(receipt.raw);
+  const result = asRecord(receipt.domainApplyResult === undefined
+    ? raw['domainApplyResult'] ?? raw['domain_apply_result'] : receipt.domainApplyResult);
+  if (result['reason'] !== 'operation_in_progress' || result['operation_id'] !== command.operationId) {
+    return 'domain-apply-result-unverified';
+  }
+  const retryable = raw['domainRetryable'] ?? result['retryable'];
+  if (retryable === true) return 'domain-apply-retryable';
+  return retryable === false ? 'domain-apply-terminal' : 'domain-apply-result-unverified';
+}
+
+function offlineSyncUnappliedDomainDecision(command: OfflineSyncCommandEnvelope, receipt: SyncRpcResult): string {
+  const domainStatus = receipt.domainApplyStatus ?? 'missing';
+  if (domainStatus === 'missing') return 'domain-apply-status-unavailable';
+  if (domainStatus === 'unknown') return 'domain-apply-result-unverified';
+  if (domainStatus === 'reconciliation-pending') return offlineSyncPendingDomainDecision(command, receipt);
+  return domainStatus === 'domain-apply-error' ? offlineSyncDomainFailureDecision(receipt) : domainStatus;
+}
+
 /** An ingest/domain status cannot acknowledge a nested stale no-op or an unverified domain result. */
 function offlineSyncCommandDomainReceipt(
   command: OfflineSyncCommandEnvelope,
   receipt: SyncRpcResult,
 ): { applied: boolean; decision: string } {
   const domainStatus = receipt.domainApplyStatus ?? 'missing';
-  if (domainStatus === 'missing') return { applied: false, decision: 'domain-apply-status-unavailable' };
-  if (!claimsAppliedOfflineSyncCommand(receipt)) return { applied: false, decision: domainStatus };
+  if (!claimsAppliedOfflineSyncCommand(receipt)) return { applied: false, decision: offlineSyncUnappliedDomainDecision(command, receipt) };
   if (!isAppliedRpcResult(receipt)) return { applied: false, decision: 'domain-apply-result-unverified' };
   const raw = asRecord(receipt.raw);
   const results = [receipt.domainApplyResult, raw['domainApplyResult'], raw['domain_apply_result']].map(asRecord);
@@ -568,7 +600,7 @@ function toOfflineSyncCommandReplayResult(
 ): OfflineSyncCommandReplayResult {
   if (typeof outcome !== 'boolean' && !outcome.success && [
     'reconciliation-pending', 'command-receipt-identity-unverified', 'domain-apply-status-unavailable',
-    'domain-apply-result-unverified',
+    'domain-apply-result-unverified', 'domain-apply-retryable',
   ].includes(outcome.decision ?? '')) {
     return { status: 'unknown', decision: outcome.decision,
       ...(captureEvidence && outcome.rawResponse !== undefined ? { rawResponse: outcome.rawResponse } : {}),

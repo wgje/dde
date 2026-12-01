@@ -37,6 +37,7 @@ import { resetBrowserNetworkSuspensionTrackingForTests } from '../utils/browser-
 import { AUTH_CONFIG } from '../config/auth.config';
 import { FOCUS_CONFIG } from '../config/focus.config';
 import { registerDisasterBackupLocalStateSpecs } from './disaster-backup-local-state.spec-helpers';
+import { registerDisasterBackupReconciliationIdbSpecs } from './disaster-backup-reconciliation-idb.spec-helpers';
 import { registerDisasterBackupOwnerScopeSpecs } from './disaster-backup-owner-scope.spec-helpers';
 import { registerDisasterBackupOwnerRestoreSpecs } from './disaster-backup-owner-restore.spec-helpers';
 import {
@@ -156,6 +157,11 @@ describe('DisasterBackupService', () => {
 
     resetBrowserNetworkSuspensionTrackingForTests();
   }, DISASTER_BACKUP_TEST_HOOK_TIMEOUT_MS);
+
+  registerDisasterBackupReconciliationIdbSpecs({
+    createProject,
+    createBackupForOwner: owner => createLocalBackupService([], undefined, undefined, () => owner),
+  });
 
   registerDisasterBackupOwnerRestoreSpecs({
     createBackupTableClient,

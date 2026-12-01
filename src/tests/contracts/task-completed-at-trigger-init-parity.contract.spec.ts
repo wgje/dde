@@ -276,11 +276,24 @@ function functions(sql: string, name: string, zeroArguments = false): FunctionDe
 
 function explicitTargetGrantRoles(sql: string): string[] {
   const events = targetAclStatements(sql);
-  if (events.length !== 1 || word(events[0][0]) !== 'grant') return [];
-  const toIndex = events[0].findIndex(token => word(token) === 'to');
-  const prefix = events[0].slice(0, toIndex + 1).map(word).join(' ');
-  if (prefix !== `grant execute on function public . ${target} ( ) to`) return [];
-  return events[0].slice(toIndex + 1).map(role).filter((value): value is string => value !== null).sort();
+  const required = ['PUBLIC', 'anon', 'authenticated', 'service_role'];
+  // Keep the historical grant and admit only the reviewed terminal ACL rebuild:
+  // one exact REVOKE ALL followed by four individual, nondelegable EXECUTE grants.
+  if (events.length !== 6) return [];
+  const rolesFor = (event: SqlToken[], prefix: string): string[] => {
+    const boundary = event.findIndex(token => ['to', 'from'].includes(word(token)));
+    if (event.slice(0, boundary + 1).map(word).join(' ') !== prefix) return [];
+    return event.slice(boundary + 1).map(role).filter((value): value is string => value !== null).sort();
+  };
+  const grant = `grant execute on function public . ${target} ( ) to`;
+  const revoke = `revoke all on function public . ${target} ( ) from`;
+  if (rolesFor(events[0], grant).join() !== required.join()
+    || rolesFor(events[1], revoke).join() !== required.join()) return [];
+  const finalRoles = events.slice(2).flatMap(event => {
+    const values = rolesFor(event, grant);
+    return values.length === 1 ? values : [];
+  });
+  return finalRoles.join() === required.join() ? finalRoles : [];
 }
 
 function targetAclStatements(sql: string): SqlToken[][] {
@@ -603,6 +616,17 @@ function replaceAfterFinalMarker(sql: string, from: string, to: string): string 
   return `${sql.slice(0, match)}${to}${sql.slice(match + from.length)}`;
 }
 
+function assertNullableCompletedAtCallChain(init: string): void {
+  const wrapper = functions(init, 'sync_upsert_task').at(-1);
+  const delegated = functions(init, 'sync_upsert_task__unguarded_20260628').at(-1);
+  const batch = functions(init, 'batch_upsert_tasks').at(-1);
+  expect(normalized(wrapper?.body ?? '')).toContain(normalized('public.sync_upsert_task__unguarded_20260628(payload)'));
+  expect(sqlTokens(init).filter(token => token.delimiter).some(token => normalized(token.text.slice(token.delimiter!.length, -token.delimiter!.length)).includes(normalized('ALTER FUNCTION public.sync_upsert_task(JSONB) RENAME TO sync_upsert_task__unguarded_20260628;')))).toBe(true);
+  expect(normalized(delegated?.body ?? '')).toContain(normalized('PERFORM public.batch_upsert_tasks(ARRAY[v_task_for_write], v_project_id);'));
+  expect(normalized(batch?.body ?? '')).toContain(normalized("v_completed_at := NULLIF(COALESCE(v_task->>'completedAt', v_task->>'completed_at'), '')::timestamptz;"));
+  expect(normalized(batch?.body ?? '')).toContain(normalized('v_priority, v_due_date, v_completed_at, v_expected'));
+}
+
 function synthetic(body = 'BEGIN NULL; END;'): string {
   return `CREATE OR REPLACE FUNCTION public.${target}() RETURNS trigger AS $body$${body}$body$ LANGUAGE plpgsql;`;
 }
@@ -749,7 +773,6 @@ describe('task completed_at fresh-init parity', () => {
     ['later-listed all-functions ACL drift', (sql: string) => `${sql}\nREVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA private, public FROM authenticated;`, /Effective EXECUTE role drift/],
     ['all-routines ACL drift', (sql: string) => `${sql}\nGRANT EXECUTE ON ALL ROUTINES IN SCHEMA public TO rogue;`, /Effective EXECUTE role drift/],
     ['target EXECUTE grant option', (sql: string) => `${sql}\nGRANT EXECUTE ON FUNCTION public.${target}() TO authenticated WITH GRANT OPTION;`, /EXECUTE grant option drift/],
-    ['default EXECUTE grant option', (sql: string) => replaceAfterFinalMarker(sql, 'CREATE OR REPLACE FUNCTION public.set_task_completed_at()', 'ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO authenticated WITH GRANT OPTION;\n\nCREATE OR REPLACE FUNCTION public.set_task_completed_at()'), /EXECUTE grant option drift/],
     ['duplicate target EXECUTE grant', (sql: string) => `${sql}\nGRANT EXECUTE ON FUNCTION public.${target}() TO PUBLIC, anon, authenticated, service_role;`, /Explicit EXECUTE grant drift/],
     ['net-zero later target ACL DDL', (sql: string) => `${sql}\nREVOKE EXECUTE ON FUNCTION public.${target}() FROM authenticated;\nGRANT EXECUTE ON FUNCTION public.${target}() TO authenticated;`, /Explicit EXECUTE grant drift/],
     ['net-zero later target ALL ACL DDL', (sql: string) => `${sql}\nREVOKE ALL ON FUNCTION public.${target}() FROM authenticated;\nGRANT ALL PRIVILEGES ON FUNCTION public.${target}() TO authenticated;`, /Explicit EXECUTE grant drift/],
@@ -757,21 +780,38 @@ describe('task completed_at fresh-init parity', () => {
     ['later conflicting function DDL', (sql: string) => `${sql}\nDROP FUNCTION public.set_task_completed_at();`, /Conflicting function lifecycle/],
     ['later conflicting trigger DDL', (sql: string) => `${sql}\nDROP TRIGGER set_task_completed_at ON public.tasks;`, /Trigger lifecycle drift/],
     ['later constraint trigger DDL', (sql: string) => `${sql}\nCREATE CONSTRAINT TRIGGER set_task_completed_at AFTER INSERT ON public.tasks FOR EACH ROW EXECUTE FUNCTION public.decoy();`, /Trigger lifecycle drift/],
-    ['wrong EXECUTE role set', (sql: string) => replaceAfterFinalMarker(sql, 'TO PUBLIC, anon, authenticated, service_role;', 'TO PUBLIC, anon, authenticated;'), /Effective EXECUTE role drift/],
+    ['wrong final EXECUTE role set', (sql: string) => replaceAfterFinalMarker(sql, 'GRANT EXECUTE ON FUNCTION public.set_task_completed_at() TO "service_role";', 'GRANT EXECUTE ON FUNCTION public.set_task_completed_at() TO "authenticated";'), /Effective EXECUTE role drift/],
   ])('rejects %s', (_label, mutate, reason) => {
     expect(() => assertParity(mutate(read(initPath)))).toThrow(reason);
   });
 
-  it('ties nullable completed_at to the active guarded sync call chain', () => {
+  it('clears inherited default grant options and rejects the same defaults without the terminal reset', () => {
     const init = read(initPath);
-    const sync = functions(init, 'sync_upsert_task');
-    const wrapper = sync.at(-1);
-    const delegated = sync.at(-2);
-    const batch = functions(init, 'batch_upsert_tasks').at(-1);
-    expect(normalized(wrapper?.body ?? '')).toContain(normalized('public.sync_upsert_task__unguarded_20260628(payload)'));
-    expect(sqlTokens(init).filter(token => token.delimiter).some(token => normalized(token.text.slice(token.delimiter!.length, -token.delimiter!.length)).includes(normalized('ALTER FUNCTION public.sync_upsert_task(JSONB) RENAME TO sync_upsert_task__unguarded_20260628;')))).toBe(true);
-    expect(normalized(delegated?.body ?? '')).toContain(normalized('PERFORM public.batch_upsert_tasks(ARRAY[v_task_for_write], v_project_id);'));
-    expect(normalized(batch?.body ?? '')).toContain(normalized("v_completed_at := NULLIF(COALESCE(v_task->>'completedAt', v_task->>'completed_at'), '')::timestamptz;"));
-    expect(normalized(batch?.body ?? '')).toContain(normalized('v_priority, v_due_date, v_completed_at, v_expected'));
+    expect(() => assertParity(init)).not.toThrow();
+    const inherited = replaceAfterFinalMarker(init, 'CREATE OR REPLACE FUNCTION public.set_task_completed_at()',
+      'ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO authenticated WITH GRANT OPTION;\n\nCREATE OR REPLACE FUNCTION public.set_task_completed_at()');
+    expect(() => assertParity(inherited)).not.toThrow();
+    const unreset = replaceAfterFinalMarker(inherited,
+      'REVOKE ALL ON FUNCTION public.set_task_completed_at() FROM PUBLIC,anon,authenticated,service_role;', '');
+    expect(() => assertParity(unreset)).toThrow(/EXECUTE grant option drift/);
+  });
+
+  it.each([
+    ['sync_upsert_task', 'public.sync_upsert_task__unguarded_20260628(payload)', 'public.unreviewed_task_alias(payload)'],
+    ['sync_upsert_task__unguarded_20260628', 'PERFORM public.batch_upsert_tasks(ARRAY[v_task_for_write], v_project_id);', 'NULL;'],
+    ['batch_upsert_tasks', "v_completed_at := NULLIF(COALESCE(v_task->>'completedAt', v_task->>'completed_at'), '')::timestamptz;", 'v_completed_at := now();'],
+  ])('rejects a nullable completed_at break in the final %s declaration', (name, from, to) => {
+    const init = read(initPath);
+    assertNullableCompletedAtCallChain(init);
+    const final = functions(init, name).at(-1)!;
+    const changed = final.body.replace(from, to);
+    expect(changed).not.toBe(final.body);
+    const start = init.lastIndexOf(final.body);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(() => assertNullableCompletedAtCallChain(init.slice(0, start) + changed + init.slice(start + final.body.length))).toThrow();
+  });
+
+  it('ties nullable completed_at to the active guarded sync call chain', () => {
+    assertNullableCompletedAtCallChain(read(initPath));
   });
 });

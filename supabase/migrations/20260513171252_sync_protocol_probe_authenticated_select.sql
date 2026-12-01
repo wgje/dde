@@ -1,0 +1,1 @@
+GRANT SELECT ON TABLE public.sync_protocol_state TO authenticated;

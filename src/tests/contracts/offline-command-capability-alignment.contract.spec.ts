@@ -18,17 +18,22 @@ function sortedUnique(values: readonly string[]): string[] {
 const envelopeSource = read('src/services/sync/offline-sync-command-envelope.ts');
 const replaySource = read('src/app/core/services/sync/offline-sync-command-replay-adapter.ts');
 const fieldLwwSql = read('supabase/migrations/20261114030701_sync_offline_command_field_lww_projection.sql');
-const domainApplySql = read('supabase/migrations/20261115165939_sync_offline_command_final_domain_apply_fence.sql');
+const domainApplySql = read('supabase/migrations/20261201012000_offline_command_retryable_domain_apply.sql');
 const connectionDeleteFenceSql = read('supabase/migrations/20261125120000_offline_command_quarantine_connection_delete.sql');
 
 function lastFunctionBody(source: string, functionName: string): string {
   const declaration = 'CREATE OR REPLACE FUNCTION public.' + functionName + '()';
   const start = source.lastIndexOf(declaration);
   if (start < 0) throw new Error('Could not find ' + functionName + ' declaration');
-  const bodyStart = source.indexOf('AS $$', start);
-  const bodyEnd = source.indexOf('$$;', bodyStart + 5);
-  if (bodyStart < start || bodyEnd < 0) throw new Error('Could not extract ' + functionName + ' body');
-  return source.slice(bodyStart + 5, bodyEnd);
+  const definition = source.slice(start);
+  const opening = /\bAS\s+(\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$)/i.exec(definition);
+  if (!opening?.[1]) throw new Error('Could not extract ' + functionName + ' body delimiter');
+  const bodyStart = opening.index + opening[0].length;
+  const bodyEnd = definition.indexOf(opening[1], bodyStart);
+  if (bodyEnd < 0 || !/^\s*;/.test(definition.slice(bodyEnd + opening[1].length))) {
+    throw new Error('Could not extract ' + functionName + ' body terminator');
+  }
+  return definition.slice(bodyStart, bodyEnd);
 }
 
 describe('offline command capability alignment', () => {
@@ -61,7 +66,7 @@ describe('offline command capability alignment', () => {
   it('keeps connection.delete quarantined in final fresh-init and forward-migration function bodies', () => {
     const initSql = read('scripts/init-supabase.sql');
     const initDomainApply = lastFunctionBody(initSql, 'sync_apply_command_domain_tables');
-    const forwardDomainApply = lastFunctionBody(connectionDeleteFenceSql, 'sync_apply_command_domain_tables');
+    const forwardDomainApply = lastFunctionBody(domainApplySql, 'sync_apply_command_domain_tables');
     for (const body of [initDomainApply, forwardDomainApply]) {
       expect(body).not.toContain('connection.delete');
       const connectionClause = body.match(/WHEN\s+'connection'\s+THEN\s+NEW\.command\s+IN\s*\(([^)]*)\)/i)?.[1] ?? '';
@@ -73,6 +78,7 @@ describe('offline command capability alignment', () => {
         'connection.reorder',
       ]);
     }
+    expect(initDomainApply.replace(/\s+/g, ' ').trim()).toBe(forwardDomainApply.replace(/\s+/g, ' ').trim());
     expect(connectionDeleteFenceSql).toContain('idx_sync_command_domain_apply_log_user');
   });
 });

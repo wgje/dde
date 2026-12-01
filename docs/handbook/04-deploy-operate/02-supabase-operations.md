@@ -554,3 +554,11 @@ deleted 排除和 anon 无 EXECUTE；生产 DDL 之后仍需回读版本和 boun
 生产 Storage 表仅用于查询与官方 RLS 配置，真实对象操作继续经 Storage API。迁移不执行 Storage metadata DML，也没有新增 cron。所有旧 worker 在途请求排空、服务端和客户端路径版本一致、合成并发/回滚与 authenticated smoke 读回之前，保持附件 cleanup cron 关闭。
 
 回滚应用版本时保留退休表和 restrictive policies；一旦真实删除已经执行，不得删除退休证据来重新启用旧路径。迁移提交前的事务回滚演练会恢复旧函数、trigger 和 policy 前像；它不代表生产硬删除后可以恢复文件。恢复文件必须使用有效导出中的 Blob 并分配新的对象 generation。
+
+### 数据库逻辑链修复与恢复（2026-12-01）
+
+同步遇到 `reconciliation-pending` 时保留原 operation ID、正文、队列和审计。Routine、日常完成与偏好设置延后处理此状态，不因普通预算耗尽移入会过期的终态。旧回执身份无法证明时，先导出诊断包对账，不清日志、不改 ID 重发、不宣告成功。
+
+附件清理只有扫描、CAS、Storage 和 checkpoint 均完成才返回 HTTP 200；部分失败返回 500，配置或 checkpoint 缺失返回 503。失败 outbox 作业达到 10 次后进入死信。维护人员通过 service-role `inspect_attachment_cleanup_dead_letters` 分页检查，再用客户端生成的 recovery UUID、精确路径、当前 updated_at 与原因调用 `requeue_attachment_cleanup_dead_letter`。旧基线返回 conflict；同 UUID 重试返回原结果；改变意图失败。审计表保留旧次数和错误，作业完成后仍可导出。恢复队列不会恢复已退休路径。
+
+发布前按 `docs/audits/2026-12-01-migration-forward-plan.md` 核对项目、SQL SHA256、函数前像、ACL、RLS 和实际回放。生产 DDL 不夹带 Auth、业务行或 Storage 写测试。旧迁移差异未解释时保持批量 push 门禁为红，逐份部署与读回单独记录。实际 Edge 版本/源码、SQL catalog/ledger、边界行为和日志共同构成证据；本地测试和 cron active 状态不能替代运行证明。

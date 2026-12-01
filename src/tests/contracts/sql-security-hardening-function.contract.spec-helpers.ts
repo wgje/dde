@@ -500,8 +500,8 @@ export function registerSqlSecurityHardeningFunctionContractSpecs(
       'supabase/migrations/20260531123000_advisor_followup_rls_and_function_exposure.sql',
       'supabase/migrations/20260531125000_quarantine_digest_and_audit_origin_hardening.sql',
       'supabase/migrations/20260606050000_security_sync_followup.sql',
-      'supabase/migrations/20260606051000_sync_upsert_task_stale_result.sql',
-      'supabase/migrations/20260606052000_transcription_quota_and_cleanup_hardening.sql',
+      'supabase/migrations/archive/never-applied-canonical-20261201/20260606051000_sync_upsert_task_stale_result.sql',
+      'supabase/migrations/20260606052000_security_transcription_quota_and_cleanup_hardening.sql',
     ]) {
       expectSecurityDefinerFunctionsSetSearchPath(relativePath);
     }

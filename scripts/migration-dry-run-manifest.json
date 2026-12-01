@@ -126,6 +126,34 @@
       "reason": "The migration owns BEGIN/COMMIT so preflight, duplicate-trigger removal, and postcondition verification are atomic.",
       "rollbackStrategy": "On a disposable clone, recreate the four set_updated_at triggers with public.trigger_set_updated_at() and the Black Box trigger with public.update_black_box_updated_at(); canonical triggers and row data remain untouched.",
       "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261201010000_graph_integrity_and_delete_baseline.sql",
+      "category": "explicit-transaction",
+      "reason": "Owns BEGIN/COMMIT so tombstone reference maintenance, the project CAS helper repair and covered-index retirement remain atomic; do not nest it in the generic rollback wrapper.",
+      "rollbackStrategy": "Rehearse on an isolated synthetic clone after exporting the data-safety package. Before COMMIT a failure rolls back the transaction; after COMMIT preserve receipts, tombstones and references and use a reviewed forward correction. Discard only the task-owned disposable clone.",
+      "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261130141902_updated_at_trigger_deduplication.sql",
+      "category": "explicit-transaction",
+      "reason": "Exact historical remote SQL owns BEGIN/COMMIT; restored bytes must not be nested in the generated rollback wrapper.",
+      "rollbackStrategy": "Historical applied source evidence only. For isolated full-chain replay use a disposable exported clone; discard only that owned clone on failure. Do not replay historical trigger retirement in production or alter its ledger.",
+      "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261201018000_connection_tombstone_insert_guard.sql",
+      "category": "explicit-transaction",
+      "reason": "Owns BEGIN/COMMIT so the connection tombstone INSERT guard and its fail-closed preimage checks are atomic.",
+      "rollbackStrategy": "Export affected graph/tombstone/replay evidence and rehearse in a disposable synthetic clone. A failure before COMMIT rolls back; after commit correct forward while preserving tombstones and operation identities. Never restore a known resurrection gap.",
+      "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261201020000_active_project_connection_guard.sql",
+      "category": "explicit-transaction",
+      "reason": "Owns BEGIN/COMMIT so source-gated active-project mutation guards and nonblocking project-row lock changes are atomic.",
+      "rollbackStrategy": "Use task-owned synthetic replay with graph/receipt/queue exports and lock-order actor tests. Before COMMIT failure rolls back; after commit use a reviewed forward correction, preserving owner isolation, tombstones and operation identity. Do not restore writes to deleted projects.",
+      "requiresDataSafetyExport": true
     }
   ]
 }

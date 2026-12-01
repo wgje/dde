@@ -69,22 +69,22 @@ function identifier(token: Token | undefined, expected: string): boolean {
   if (token.text.startsWith('"')) return token.text.slice(1, -1).replaceAll('""', '"') === expected;
   return !token.quoted && token.text.toLowerCase() === expected;
 }
-function targetAt(all: Token[], cursor: number): boolean {
+function targetAt(all: Token[], cursor: number, targetName = functionName): boolean {
   const name = all[cursor + 1]?.text.toLowerCase() === 'if' && all[cursor + 2]?.text.toLowerCase() === 'exists' ? cursor + 3 : cursor + 1;
   return all[cursor]?.text.toLowerCase() === 'function' && identifier(all[name], 'public')
-    && all[name + 1]?.text === '.' && identifier(all[name + 2], functionName) && all[name + 3]?.text === '(';
+    && all[name + 1]?.text === '.' && identifier(all[name + 2], targetName) && all[name + 3]?.text === '(';
 }
-function definitions(sql: string): Definition[] {
+function definitions(sql: string, targetName = functionName): Definition[] {
   const all = tokens(sql);
   const result: Definition[] = [];
   for (let index = 0; index < all.length; index += 1) {
     if (all[index].text.toLowerCase() !== 'create') continue;
     let cursor = index + 1;
     if (all[cursor]?.text.toLowerCase() === 'or' && all[cursor + 1]?.text.toLowerCase() === 'replace') cursor += 2;
-    if (!targetAt(all, cursor)) continue;
+    if (!targetAt(all, cursor, targetName)) continue;
     const asIndex = all.findIndex((token, tokenIndex) => tokenIndex >= cursor + 5 && token.text.toLowerCase() === 'as');
     const body = asIndex < 0 ? undefined : all[asIndex + 1];
-    if (!body?.delimiter) throw new Error(`Missing dollar body for public.${functionName}`);
+    if (!body?.delimiter) throw new Error(`Missing dollar body for public.${targetName}`);
     result.push({ header: sql.slice(all[index].start, body.start),
       body: body.text.slice(body.delimiter.length, -body.delimiter.length) });
   }
@@ -94,17 +94,39 @@ function one<T>(values: T[], label: string): T {
   if (values.length !== 1) throw new Error(`${label} must have exactly one executable definition; found ${values.length}`);
   return values[0];
 }
-const targetDdlPattern = /^(?:create(?: or replace)? function|drop function(?: if exists)?|alter function) public \. get_vault_secret \(/;
-const targetDdl = (sql: string): string[] => statements(sql)
-  .filter(statement => targetDdlPattern.test(statement))
-  .map(statement => statement.split(' ')[0]);
+function targetDdl(sql: string): string[] {
+  const all = tokens(sql);
+  return all.flatMap((token, index) => {
+    const operation = token.text.toLowerCase();
+    if (!['create', 'drop', 'alter'].includes(operation)) return [];
+    let cursor = index + 1;
+    if (operation === 'create' && all[cursor]?.text.toLowerCase() === 'or'
+      && all[cursor + 1]?.text.toLowerCase() === 'replace') cursor += 2;
+    return targetAt(all, cursor) ? [operation] : [];
+  });
+}
 function executableCalls(sql: string): number {
   return tokens(sql).filter(token => token.delimiter).reduce((count, body) => {
     const inner = body.text.slice(body.delimiter!.length, -body.delimiter!.length);
     const all = tokens(inner);
-    return count + all.filter((_token, index) => identifier(all[index], 'public') && all[index + 1]?.text === '.'
-      && identifier(all[index + 2], functionName) && all[index + 3]?.text === '(').length;
+    return count + all.filter((_token, index) => (
+      identifier(all[index], 'public') && all[index + 1]?.text === '.'
+      && identifier(all[index + 2], functionName) && all[index + 3]?.text === '('
+    ) || (identifier(all[index], functionName) && all[index + 1]?.text === '('
+      && all[index - 1]?.text !== '.')).length;
   }, 0);
+}
+function vaultCallNames(body: string): string[] {
+  const all = tokens(body);
+  return all.flatMap((_token, index) => {
+    if (!identifier(all[index], 'public') || all[index + 1]?.text !== '.'
+      || !identifier(all[index + 2], functionName) || all[index + 3]?.text !== '(') return [];
+    const argument = all[index + 4];
+    if (!argument?.text.startsWith("'") || all[index + 5]?.text !== ')') {
+      throw new Error('Vault callers must use a reviewed literal secret name');
+    }
+    return [argument.text.slice(1, -1).replaceAll("''", "'")];
+  });
 }
 function statements(sql: string): string[] {
   const result: string[] = [];
@@ -124,8 +146,18 @@ function expectAcl(sql: string): void {
     const revoke = normalized(`REVOKE ALL ON FUNCTION public.get_vault_secret(text) FROM ${role};`);
     expect(actual.filter(statement => statement === revoke), `${role} revoke`).toHaveLength(1);
   }
-  const target = normalized('ON FUNCTION public.get_vault_secret(');
-  expect(actual.filter(statement => statement.startsWith('grant ') && statement.includes(target))).toHaveLength(0);
+  for (const statement of actual.filter(value => value.startsWith('grant '))) {
+    const all = tokens(statement);
+    const on = all.findIndex(token => token.text === 'on');
+    const scope = all.slice(on + 1, all.findIndex((token, index) => index > on && token.text === 'to'));
+    const helper = scope.some((_token, index) => identifier(scope[index], 'public')
+      && scope[index + 1]?.text === '.' && identifier(scope[index + 2], functionName)
+      && scope[index + 3]?.text === '(');
+    const publicSchema = scope[0]?.text === 'all' && ['functions', 'routines'].includes(scope[1]?.text)
+      && scope[2]?.text === 'in' && scope[3]?.text === 'schema'
+      && scope.slice(4).some(token => identifier(token, 'public'));
+    expect(helper || publicSchema, 'Vault helper must not receive a direct or schema-wide grant').toBe(false);
+  }
 }
 const sha256 = (source: Buffer): string => createHash('sha256').update(source).digest('hex');
 function assertFrozenPreimage(input: Buffer): void {
@@ -146,6 +178,112 @@ function assertFrozenPreimage(input: Buffer): void {
   expect(sha256(block)).toBe(approvedBlock.sha256);
   const preimage = Buffer.concat([source.subarray(0, start), source.subarray(end)]);
   expect(sha256(preimage)).toBe(frozenPreimageSha);
+}
+const reviewedAppendixMarker = '\n-- FINAL CONVERGENCE: reviewed Nov 30 installed maintenance, retention and graph schema.\n';
+const novemberSources = [
+  '20261130161000_bounded_cleanup_old_logs_convergence.sql',
+  '20261130162000_schedule_cleanup_attachments.sql',
+  '20261130163000_retire_legacy_attachment_mutation_service_role.sql',
+  '20261130164000_durable_explicit_purge_outbox.sql',
+  '20261130165000_attachment_cleanup_dead_letter.sql',
+  '20261130166000_project_owner_rls_deleted_at_convergence.sql',
+  '20261130167000_project_scoped_graph_fk_convergence.sql',
+  '20261130168000_widget_black_box_receipt_retention.sql',
+] as const;
+const decemberFunctions = [
+  ['20261201010000_graph_integrity_and_delete_baseline.sql', 'prevent_tombstoned_task_writes'],
+  ['20261201010000_graph_integrity_and_delete_baseline.sql', 'sync_delete_project__unguarded_20260628'],
+  ['20261201011000_sync_replay_identity_convergence.sql', 'sync_rpc_replay_identity'],
+  ['20261201011000_sync_replay_identity_convergence.sql', 'sync_operation_log_fill_payload_digest'],
+  ['20261201011000_sync_replay_identity_convergence.sql', 'sync_resolve_operation_replay'],
+  ['20261201012000_offline_command_retryable_domain_apply.sql', 'sync_apply_command_domain_tables'],
+  ['20261201012000_offline_command_retryable_domain_apply.sql', 'sync_retry_offline_command_domain'],
+  ['20261201012000_offline_command_retryable_domain_apply.sql', 'sync_get_offline_command_status'],
+  ['20261201012000_offline_command_retryable_domain_apply.sql', 'sync_apply_offline_command'],
+  ['20261201013000_attachment_cleanup_recovery.sql', 'inspect_attachment_cleanup_dead_letters'],
+  ['20261201013000_attachment_cleanup_recovery.sql', 'requeue_attachment_cleanup_dead_letter'],
+] as const;
+const cleanupSecretNames = ['widget_notify_base_url', 'cleanup_attachments_bearer'];
+const cleanupInvokerSources = [
+  ['20261130162000_schedule_cleanup_attachments.sql', '74851434e8e8228cf6f7b7e9d3541b3ffad8996b085cd39bc16023d333f78f8a'],
+  ['20261201030000_cleanup_dispatch_correlation.sql', 'd9aa85c5e54b7a4a498079ac25aca96efa71a85d17c855b473f24bffcbe68a66'],
+] as const;
+function cleanupInvokerHeader(header: string): string {
+  // pg_get_functiondef exports the same setting as quoted TO syntax.
+  return normalized(header).replace(/set search_path = pg_catalog , public , vault , net as$/,
+    "set search_path to 'pg_catalog' , 'public' , 'vault' , 'net' as");
+}
+function assertReviewedCleanupInvokers(sql: string): number {
+  const installed = definitions(sql, 'invoke_cleanup_attachments_worker');
+  expect(installed, 'only the exact historical and 030 terminal cleanup invokers are reviewed').toHaveLength(cleanupInvokerSources.length);
+  for (const [index, [sourceName, sourceSha]] of cleanupInvokerSources.entries()) {
+    const source = readBytes(`supabase/migrations/${sourceName}`);
+    expect(sha256(source), sourceName).toBe(sourceSha);
+    const reviewed = one(definitions(source.toString('utf8'), 'invoke_cleanup_attachments_worker'), sourceName);
+    const actual = installed[index];
+    expect(cleanupInvokerHeader(actual.header), sourceName).toBe(cleanupInvokerHeader(reviewed.header));
+    expect(actual.body, sourceName).toBe(reviewed.body);
+    expect(vaultCallNames(actual.body), sourceName).toEqual(cleanupSecretNames);
+  }
+  return installed.reduce((count, definition) => count + vaultCallNames(definition.body).length, 0);
+}
+function assertAppendixSources(appendix: string): void {
+  const sourceMarkers = Array.from(appendix.matchAll(/^-- SOURCE: ([^\r\n]+)$/gm), match => match[1]);
+  expect(sourceMarkers).toEqual(novemberSources);
+  for (const sourceName of novemberSources) {
+    const marker = `-- SOURCE: ${sourceName}\n`;
+    const start = appendix.indexOf(marker) + marker.length;
+    const remaining = appendix.slice(start);
+    const boundary = /^-- (?:SOURCE:|FINAL CONVERGENCE:)/m.exec(remaining)?.index ?? remaining.length;
+    const expected = read(`supabase/migrations/${sourceName}`)
+      .replace(/^\s*NOTIFY\s+pgrst\s*,\s*'reload schema'\s*;\s*$/gmi, '').trim();
+    expect(remaining.slice(0, boundary).trim(), sourceName).toBe(expected);
+  }
+  for (const [sourceName, name] of decemberFunctions) {
+    const installed = one(definitions(appendix, name), `appendix public.${name}`);
+    const reviewed = one(definitions(read(`supabase/migrations/${sourceName}`), name), `${sourceName} public.${name}`);
+    expect(normalized(installed.body), name).toBe(normalized(reviewed.body));
+  }
+  expect(targetDdl(appendix)).toEqual([]);
+  expect(executableCalls(appendix)).toBe(assertReviewedCleanupInvokers(appendix));
+}
+function hasVaultPlaintextReference(all: Token[]): boolean {
+  return all.some((_token, index) => identifier(all[index], 'vault') && all[index + 1]?.text === '.'
+    && identifier(all[index + 2], 'decrypted_secrets'));
+}
+function assertNoVaultPlaintextExposure(sql: string): void {
+  const all = tokens(sql);
+  expect(hasVaultPlaintextReference(all), 'Vault plaintext must not be selected at init top level').toBe(false);
+  expect(all.some((token, index) => identifier(token, functionName) && all[index + 1]?.text === '('
+    && all[index - 1]?.text !== '.' && all[index - 1]?.text.toLowerCase() !== 'function'),
+  'Unqualified Vault helper calls must not expose plaintext at init top level').toBe(false);
+  expect(all.some((_token, index) => identifier(all[index], 'public') && all[index + 1]?.text === '.'
+    && identifier(all[index + 2], functionName) && all[index + 3]?.text === '('
+    && all[index - 1]?.text.toLowerCase() !== 'function'), 'Vault helper must not be called at init top level').toBe(false);
+  const plaintextBodies = all.filter(token => token.delimiter && hasVaultPlaintextReference(
+    tokens(token.text.slice(token.delimiter.length, -token.delimiter.length)),
+  ));
+  const canonical = one(definitions(read(replayPath)), 'reviewed Vault helper');
+  const onlyPlaintextBody = one(plaintextBodies, 'only the canonical helper may read Vault plaintext');
+  expect(normalized(onlyPlaintextBody.text.slice(onlyPlaintextBody.delimiter!.length, -onlyPlaintextBody.delimiter!.length)))
+    .toBe(normalized(canonical.body));
+}
+function assertSourceBoundInit(input: Buffer): void {
+  const boundary = Buffer.from(reviewedAppendixMarker);
+  const start = input.indexOf(boundary);
+  if (start < 0 || input.indexOf(boundary, start + boundary.length) >= 0) {
+    throw new Error('Reviewed init appendix must occur exactly once');
+  }
+  // The immutable historical prefix/helper is still frozen byte-for-byte.
+  // New reviewed catalog exports are bound to their sources, not to a volatile whole-file hash.
+  assertFrozenPreimage(input.subarray(0, start));
+  const sql = input.toString('utf8');
+  assertAppendixSources(input.subarray(start).toString('utf8'));
+  expect(targetDdl(sql), 'no earlier/later Vault helper alteration is allowed').toEqual(['create']);
+  expectAcl(sql);
+  const cleanupCalls = assertReviewedCleanupInvokers(sql);
+  expect(executableCalls(sql)).toBe(8 + cleanupCalls);
+  assertNoVaultPlaintextExposure(sql);
 }
 function synthetic(body = 'SELECT decrypted_secret FROM vault.decrypted_secrets;', orReplace = true): string {
   return `CREATE ${orReplace ? 'OR REPLACE ' : ''}FUNCTION public.get_vault_secret(p_name text) RETURNS text LANGUAGE sql SECURITY DEFINER SET search_path = 'pg_catalog', 'vault' AS $body$${body}$body$;`;
@@ -168,23 +306,85 @@ describe('widget Vault helper SQL scanner', () => {
     for (const role of roles) expect(() => expectAcl(acl.replace(new RegExp(`^.*FROM ${role};$`, 'm'), ''))).toThrow();
     expect(() => expectAcl(`${acl}\nGRANT EXECUTE ON FUNCTION public.get_vault_secret(text) TO service_role;`)).toThrow();
   });
-  it('rejects mutations before and after the approved helper block', () => {
+  it('keeps the historical prefix frozen while accepting a source-bound appendix', () => {
     const init = readBytes(initPath);
-    assertFrozenPreimage(init);
-    expect(() => assertFrozenPreimage(Buffer.concat([Buffer.from('drift'), init]))).toThrow();
-    expect(() => assertFrozenPreimage(Buffer.concat([init, Buffer.from('\nSELECT 1;')]))).toThrow();
+    assertSourceBoundInit(init);
+    expect(() => assertSourceBoundInit(Buffer.concat([Buffer.from('drift'), init]))).toThrow();
+  });
+  it.each([
+    'GRANT EXECUTE ON FUNCTION public.get_vault_secret(text) TO authenticated;',
+    'GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO service_role;',
+    'GRANT EXECUTE ON FUNCTION "public"."get_vault_secret"(text) TO authenticated;',
+    'GRANT EXECUTE ON ALL ROUTINES IN SCHEMA "public" TO authenticated;',
+    'ALTER FUNCTION "public"."get_vault_secret"(text) SECURITY INVOKER;',
+    "SELECT get_vault_secret('synthetic-secret-name');",
+    'ALTER FUNCTION public.get_vault_secret(text) SECURITY INVOKER;',
+    'DROP FUNCTION public.get_vault_secret(text);',
+    "SELECT public.get_vault_secret('synthetic-secret-name');",
+    'SELECT decrypted_secret FROM vault.decrypted_secrets;',
+    'CREATE FUNCTION public.leak_secret() RETURNS text LANGUAGE sql AS $leak$SELECT decrypted_secret FROM vault.decrypted_secrets;$leak$;',
+    "CREATE FUNCTION public.leak_secret() RETURNS text LANGUAGE sql AS $leak$SELECT get_vault_secret('synthetic-secret-name');$leak$;",
+    "CREATE FUNCTION public.leak_secret() RETURNS text LANGUAGE sql AS $leak$SELECT public.get_vault_secret('synthetic-secret-name');$leak$;",
+  ])('rejects Vault permission/plaintext mutations before and after approved init: %s', mutation => {
+    const init = readBytes(initPath);
+    expect(() => assertSourceBoundInit(Buffer.concat([Buffer.from(mutation + '\n'), init]))).toThrow();
+    expect(() => assertSourceBoundInit(Buffer.concat([init, Buffer.from('\n' + mutation)]))).toThrow();
   });
 });
 describe('widget Vault helper fresh-init parity', () => {
-  it('has one final canonical helper and exactly eight executable calls', () => {
+  it('binds the reviewed appendix to exact Nov 30 migration blocks and terminal Dec 1 function bodies', () => {
+    const init = read(initPath);
+    const start = init.indexOf(reviewedAppendixMarker);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(init.indexOf(reviewedAppendixMarker, start + 1)).toBe(-1);
+    assertAppendixSources(init.slice(start));
+  });
+  it('keeps the eight frozen Widget calls plus exactly two named reads in each reviewed cleanup-invoker version', () => {
     const init = read(initPath);
     const actual = one(definitions(init), `${initPath} helper`);
     const replay = one(definitions(read(replayPath)), `${replayPath} helper`);
     const suffix = init.slice(init.indexOf(marker));
     expect(targetDdl(suffix)).toEqual(['create']);
-    expect(executableCalls(init)).toBe(8);
+    const appendixStart = init.indexOf('\n-- FINAL CONVERGENCE: reviewed Nov 30 installed maintenance, retention and graph schema.\n');
+    expect(appendixStart).toBeGreaterThanOrEqual(0);
+    const appendix = init.slice(appendixStart);
+    const cleanupCalls = assertReviewedCleanupInvokers(appendix);
+    expect(executableCalls(init.slice(0, appendixStart))).toBe(8);
+    expect(executableCalls(appendix)).toBe(cleanupCalls);
+    expect(executableCalls(init)).toBe(8 + cleanupCalls);
     expect(normalized(actual.header)).toBe(normalized(replay.header));
     expect(normalized(actual.body)).toBe(normalized(replay.body));
+  });
+  it.each([
+    { label: 'unreviewed secret name', from: "public.get_vault_secret('cleanup_attachments_bearer')", to: "public.get_vault_secret('unreviewed_secret')" },
+    { label: 'unqualified alias', from: "public.get_vault_secret('cleanup_attachments_bearer')", to: "get_vault_secret('cleanup_attachments_bearer')" },
+    { label: 'computed secret name', from: "public.get_vault_secret('cleanup_attachments_bearer')", to: "public.get_vault_secret('cleanup_attachments_bearer' || '')" },
+    { label: 'extra Vault read', from: '  v_request_id BIGINT;', to: "  v_request_id BIGINT := length(public.get_vault_secret('widget_notify_base_url'));" },
+    { label: 'plaintext result', from: '  RETURN v_request_id;', to: '  RETURN v_bearer;' },
+  ])('rejects a terminal caller change: $label', ({ from, to }) => {
+    const init = readBytes(initPath);
+    assertSourceBoundInit(init);
+    const source = one(definitions(read('supabase/migrations/20261201030000_cleanup_dispatch_correlation.sql'),
+      'invoke_cleanup_attachments_worker'), '030 source');
+    const sql = init.toString('utf8');
+    const start = sql.lastIndexOf(source.body);
+    expect(start).toBeGreaterThanOrEqual(0);
+    const changed = source.body.replace(from, to);
+    expect(changed).not.toBe(source.body);
+    expect(() => assertSourceBoundInit(Buffer.from(sql.slice(0, start) + changed + sql.slice(start + source.body.length)))).toThrow();
+  });
+  it('rejects a third cleanup definition and a renamed terminal alias even with unchanged read counts', () => {
+    const init = readBytes(initPath);
+    assertSourceBoundInit(init);
+    const sql = init.toString('utf8');
+    const versions = definitions(sql, 'invoke_cleanup_attachments_worker');
+    const terminal = versions[versions.length - 1];
+    const start = sql.lastIndexOf(terminal.header);
+    expect(start).toBeGreaterThanOrEqual(0);
+    const renamed = terminal.header.replace('public.invoke_cleanup_attachments_worker', 'public.unreviewed_cleanup_alias');
+    expect(renamed).not.toBe(terminal.header);
+    expect(() => assertSourceBoundInit(Buffer.from(sql.slice(0, start) + renamed + sql.slice(start + terminal.header.length)))).toThrow();
+    expect(() => assertSourceBoundInit(Buffer.concat([init, Buffer.from(`\n${terminal.header}$$${terminal.body}$$;`)]))).toThrow();
   });
   it('revokes every direct role and grants the target to nobody', () => expectAcl(read(initPath)));
 });

@@ -315,7 +315,7 @@ describe('ActionQueueSchedulerService', () => {
     service.requestQueueProcessing('online', runtime);
 
     expect(runtime.processQueue).not.toHaveBeenCalled();
-    expect(runtime.scheduleRetry).toHaveBeenCalledWith(expect.any(Number));
+    expect(runtime.scheduleRetry).toHaveBeenCalledWith(expect.any(Number), 'online');
     expect((runtime.scheduleRetry as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]).toBeGreaterThan(0);
   });
 
@@ -346,7 +346,7 @@ describe('ActionQueueSchedulerService', () => {
     expect(() => service.requestQueueProcessing('online', runtime)).not.toThrow();
 
     expect(runtime.processQueue).not.toHaveBeenCalled();
-    expect(runtime.scheduleRetry).toHaveBeenCalledWith(expect.any(Number));
+    expect(runtime.scheduleRetry).toHaveBeenCalledWith(expect.any(Number), 'online');
   });
 
   it('restores retry intent and scheduler state when queue processing throws synchronously', async () => {

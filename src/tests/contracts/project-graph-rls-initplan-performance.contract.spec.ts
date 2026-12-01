@@ -30,17 +30,20 @@ function expectSetMembershipPolicy(
   sql: string,
   policyName: string,
   command: 'select' | 'insert' | 'update' | 'delete',
+  includeDeletedProjects = false,
 ): void {
   const policy = lastPolicyBlock(sql, policyName);
   const ownerSet = [
     'project_id in ( select project_row.id',
     'from public.projects as project_row',
     'where project_row.owner_id = (select auth.uid())',
-    'and project_row.deleted_at is null )',
+    ...(includeDeletedProjects ? [')'] : ['and project_row.deleted_at is null )']),
   ].join(' ');
 
   expect(policy).toContain(`for ${command} to authenticated`);
   expect(policy).not.toContain('public.user_is_project_owner(project_id)');
+  expect(policy).not.toContain('public.user_has_project_access(project_id)');
+  if (includeDeletedProjects) expect(policy).not.toContain('project_row.deleted_at');
   expect(policy).not.toContain('(select public.user_is_project_owner(project_id))');
 
   if (command === 'insert') {
@@ -57,7 +60,7 @@ function expectSetMembershipPolicy(
   }
 }
 
-function expectCanonicalProjectGraphPolicies(sql: string): void {
+function expectCanonicalProjectGraphPolicies(sql: string, tombstoneSelectIncludesDeleted = false): void {
   for (const [policyName, command] of [
     ['tasks_owner_select', 'select'],
     ['tasks_owner_insert', 'insert'],
@@ -72,7 +75,8 @@ function expectCanonicalProjectGraphPolicies(sql: string): void {
     ['connection_tombstones_owner_select', 'select'],
     ['connection_tombstones_owner_insert', 'insert'],
   ] as const) {
-    expectSetMembershipPolicy(sql, policyName, command);
+    expectSetMembershipPolicy(sql, policyName, command,
+      tombstoneSelectIncludesDeleted && command === 'select' && policyName.includes('tombstones'));
   }
 }
 
@@ -80,7 +84,8 @@ describe('project graph RLS initPlan performance contract', () => {
   it('uses statement-cached project membership in fresh initialization', () => {
     const initSql = read(initPath);
 
-    expectCanonicalProjectGraphPolicies(initSql);
+    // Recovery must also read owned deleted-project tombstones, using a cached owner set.
+    expectCanonicalProjectGraphPolicies(initSql, true);
     expect(normalize(initSql)).toMatch(
       /create\s+index(?:\s+if\s+not\s+exists)?\s+idx_projects_owner_updated_id\s+on\s+public\.projects\s*\(\s*owner_id\s*,\s*updated_at\s*,\s*id\s*\)/,
     );

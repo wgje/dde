@@ -1,4 +1,7 @@
-import { signal, inject, Injectable } from '@angular/core';
+import { resolveBackupOwnerUserId, emptyDataSafetyMetadataRestoreCounts, readStageCount, readMetadataCounts } from './local-backup-file-preview.helpers';
+import { signal, inject, Injectable, computed } from '@angular/core';
+import { previewQueueEscapeFile, queueEscapeEvidenceForFile, restoreQueueEscapeFile, type QueueEscapeFile, type QueueEscapePreview } from './local-backup-queue-escape.helpers';
+import { readLatestQueueEscapeEvidence, type QueueEscapeEvidence } from './local-backup-queue-escape-evidence';
 import { LocalBackupService } from '../../../../services/local-backup.service';
 import { ImportService } from '../../../../services/import.service';
 import { LoggerService } from '../../../../services/logger.service';
@@ -104,6 +107,13 @@ export class LocalBackupUIService {
   readonly isRestoringFromBackup = signal(false);
   readonly isExportingDataSafetyPackage = signal(false);
   readonly restoreOrigin = signal<'directory' | 'file'>('directory');
+  readonly queueEscapePreview = signal<QueueEscapePreview | null>(null);
+  private readonly queueEscapeEvidenceState = signal<QueueEscapeEvidence | null>(null);
+  readonly queueEscapeEvidence = computed(() => {
+    const evidence = this.queueEscapeEvidenceState();
+    return evidence?.ownerUserId === this.resolveRestoreOwnerUserId() ? evidence : null;
+  });
+  private pendingQueueEscape: (QueueEscapeFile & RestoreRunContext) | null = null;
 
   private restoreGeneration = 0;
   private dataSafetyExportGeneration = 0;
@@ -111,7 +121,10 @@ export class LocalBackupUIService {
   private confirmRestorePromise: Promise<void> | null = null;
 
   constructor() {
-    // Empty constructor for Angular DI
+    const owner = this.resolveRestoreOwnerUserId();
+    void readLatestQueueEscapeEvidence(owner).then(evidence => {
+      if (owner === this.resolveRestoreOwnerUserId() && !this.queueEscapeEvidenceState()) this.queueEscapeEvidenceState.set(evidence);
+    }).catch(() => undefined);
   }
 
   /**
@@ -282,6 +295,13 @@ export class LocalBackupUIService {
     existingProjects: Project[],
   ): Promise<void> {
     if (this.confirmRestorePromise) return this.confirmRestorePromise;
+    if (this.pendingQueueEscape) {
+      const promise = this.confirmQueueEscape(this.pendingQueueEscape).finally(() => {
+        if (this.confirmRestorePromise === promise) this.confirmRestorePromise = null;
+      });
+      this.confirmRestorePromise = promise;
+      return promise;
+    }
     const context = this.pendingRestoreContext;
     if (!context) return;
     if (!this.ensureRestoreContextCurrent(context)) return;
@@ -364,6 +384,37 @@ export class LocalBackupUIService {
     }
   }
 
+  private async confirmQueueEscape(context: QueueEscapeFile & RestoreRunContext): Promise<void> {
+    const isCurrent = () => this.pendingQueueEscape === context && this.isRestoreRunCurrent(context);
+    if (!isCurrent()) { this.queueEscapePreview.set(null); this.setRestoreError('账号或恢复上下文已变化，请重新选择队列恢复包'); return; }
+    this.restoreStep.set('restoring'); this.isRestoringFromBackup.set(true);
+    try {
+      const result = await restoreQueueEscapeFile(context, this.queueBackup, this.actionQueue, isCurrent);
+      if (!isCurrent()) return;
+      this.queueEscapeEvidenceState.set(result.evidence);
+      this.restoreResultMsg.set(`已合并 ${result.restoredCount} 个待同步操作${context.preview.wasFrozen ? '，保持待核对 HOLD' : ''}；原始证据已保留，未执行同步或解除冻结。`);
+      this.restoreStep.set('done');
+    } catch (error) {
+      if (!this.isRestoreRunCurrent(context)) {
+        this.queueEscapePreview.set(null);
+        this.setRestoreError('账号或恢复上下文已变化；原始包与原账号证据保持隔离');
+        return;
+      }
+      this.setRestoreError(error instanceof Error ? error.message : '队列恢复尚未确认；请保留原始包');
+      const evidence = await readLatestQueueEscapeEvidence(context.ownerUserId).catch(() => null);
+      if (this.isRestoreRunCurrent(context) && evidence) this.queueEscapeEvidenceState.set(evidence);
+    } finally {
+      this.isRestoringFromBackup.set(false);
+      if (this.pendingQueueEscape === context) this.pendingQueueEscape = null;
+    }
+  }
+
+  downloadQueueEscapeEvidence(): void {
+    const evidence = this.queueEscapeEvidence();
+    if (!evidence || evidence.ownerUserId !== this.resolveRestoreOwnerUserId()) return;
+    this.downloadDataSafetyBlob(new Blob([evidence.sourceJson], { type: 'application/json' }), evidence.filename);
+  }
+
   /** 取消/关闭恢复面板 */
   cancelRestore(): void {
     if (this.isRestoringFromBackup()) return;
@@ -373,6 +424,7 @@ export class LocalBackupUIService {
     this.restoreSelectedIndex.set(-1);
     this.restorePreview.set(null);
     this.pendingRestoreContext = null;
+    this.pendingQueueEscape = null; this.queueEscapePreview.set(null);
   }
 
   backFromRestorePreview(): void {
@@ -405,6 +457,8 @@ export class LocalBackupUIService {
     existingProjects: Project[],
   ): Promise<void> {
     const captured = await captureRestoreFileSnapshot(file);
+    if (!this.isRestoreRunCurrent(run)) return;
+    if (this.previewQueueEscape(run, captured, file.name)) return;
     const rawBackupData = await this.readBackupDataFromFile(captured.file);
     if (!this.isRestoreRunCurrent(run)) return;
     const validation = await this.importService.validateFile(captured.file);
@@ -446,6 +500,16 @@ export class LocalBackupUIService {
       ...this.buildLocalStateRestorePreview(rawBackupData, metadataCounts),
     });
     this.restoreStep.set('preview');
+  }
+
+  private previewQueueEscape(run: RestoreRunContext, captured: { sourceJson: string; sourceDigest: string }, filename: string): boolean {
+    const queueEscape = previewQueueEscapeFile(captured.sourceJson, captured.sourceDigest, filename, run.ownerUserId);
+    if (!queueEscape) return false;
+    this.pendingQueueEscape = { ...queueEscape, ...run };
+    this.queueEscapePreview.set(queueEscape.preview);
+    this.queueEscapeEvidenceState.set(queueEscapeEvidenceForFile(queueEscape));
+    this.restoreStep.set('preview');
+    return true;
   }
 
   private async previewDataSafetyMetadata(
@@ -492,6 +556,7 @@ export class LocalBackupUIService {
   private beginRestoreRun(): RestoreRunContext {
     this.restoreGeneration += 1;
     this.pendingRestoreContext = null;
+    this.pendingQueueEscape = null; this.queueEscapePreview.set(null);
     return {
       generation: this.restoreGeneration,
       ownerUserId: this.resolveRestoreOwnerUserId(),
@@ -690,7 +755,7 @@ export class LocalBackupUIService {
     backupData: BackupData | null,
     currentOwnerUserId = this.resolveRestoreOwnerUserId(),
   ): string | null {
-    const backupOwnerUserId = this.resolveBackupOwnerUserId(backupData);
+    const backupOwnerUserId = resolveBackupOwnerUserId(backupData);
     if (!backupOwnerUserId) {
       return '无法验证本地备份所属账号，或备份内的账号标识相互矛盾；已阻止恢复以避免跨账号写入。请使用由单一账号导出的完整备份。';
     }
@@ -702,39 +767,6 @@ export class LocalBackupUIService {
     return '该本地备份属于其他账号，已阻止恢复以避免把待同步队列、失败记录或冲突副本写入当前账号。请切换到对应账号后再恢复。';
   }
 
-  private resolveBackupOwnerUserId(backupData: BackupData | null): string | null {
-    const rawDataSafetyOwner: unknown = backupData?.localState?.dataSafety?.ownerUserId;
-    const dataSafetyOwner = typeof rawDataSafetyOwner === 'string'
-      && rawDataSafetyOwner.length > 0
-      && rawDataSafetyOwner.trim() === rawDataSafetyOwner
-      ? rawDataSafetyOwner
-      : null;
-    if (rawDataSafetyOwner !== undefined && dataSafetyOwner === null) {
-      return null;
-    }
-
-    const projects: unknown = backupData?.projects ?? [];
-    if (!Array.isArray(projects)) return null;
-
-    const projectOwners = new Set<string>();
-    for (const project of projects) {
-      if (project === null || typeof project !== 'object') return null;
-      const rawProjectOwner: unknown = (project as { userId?: unknown }).userId;
-      if (rawProjectOwner === undefined || rawProjectOwner === null) continue;
-      if (typeof rawProjectOwner !== 'string'
-        || rawProjectOwner.length === 0
-        || rawProjectOwner.trim() !== rawProjectOwner) {
-        return null;
-      }
-      projectOwners.add(rawProjectOwner);
-    }
-
-    if (projectOwners.size > 1) return null;
-    const projectOwner = projectOwners.values().next().value ?? null;
-    if (dataSafetyOwner && projectOwner && dataSafetyOwner !== projectOwner) return null;
-
-    return dataSafetyOwner ?? projectOwner;
-  }
 
   private buildRestoreSuccessMessage(
     importedCount: number,
@@ -822,7 +854,7 @@ export class LocalBackupUIService {
 
 async function captureRestoreFileSnapshot(
   source: File,
-): Promise<{ file: File; sourceDigest: string }> {
+): Promise<{ file: File; sourceDigest: string; sourceJson: string }> {
   const bytes = await source.arrayBuffer();
   const digest = await crypto.subtle.digest('SHA-256', bytes);
   const sourceDigest = `sha256:${Array.from(new Uint8Array(digest), byte => (
@@ -831,36 +863,10 @@ async function captureRestoreFileSnapshot(
   return {
     file: new File([bytes], source.name, { type: source.type, lastModified: source.lastModified }),
     sourceDigest,
+    sourceJson: new TextDecoder().decode(bytes),
   };
 }
 
-function emptyDataSafetyMetadataRestoreCounts(): DataSafetyMetadataRestoreCounts {
-  return {
-    projectCursors: 0,
-    lastSyncTime: 0,
-    replayLog: 0,
-    lastWriteExplain: 0,
-    taskTombstones: 0,
-    connectionTombstones: 0,
-  };
-}
-
-function readStageCount(value: unknown): number {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
-}
-
-function readMetadataCounts(value: unknown): DataSafetyMetadataRestoreCounts {
-  if (!value || typeof value !== 'object') return emptyDataSafetyMetadataRestoreCounts();
-  const record = value as Record<string, unknown>;
-  return {
-    projectCursors: readStageCount(record['projectCursors']),
-    lastSyncTime: readStageCount(record['lastSyncTime']),
-    replayLog: readStageCount(record['replayLog']),
-    lastWriteExplain: readStageCount(record['lastWriteExplain']),
-    taskTombstones: readStageCount(record['taskTombstones']),
-    connectionTombstones: readStageCount(record['connectionTombstones']),
-  };
-}
 
 function formatRestoreError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);

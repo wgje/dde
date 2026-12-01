@@ -701,8 +701,26 @@ export class ActionQueueService {
   }); }
 
   /** 按当前 owner 重新加载持久化队列，避免跨账号会话看到旧队列/死信。 */
-  reloadFromStorageForCurrentOwner(): Promise<void> {
-    return this.ownerReload.reload();
+  async reloadFromStorageForCurrentOwner(options?: {
+    verifyRestoreOwnership(): Promise<boolean>;
+    runRestoreReadback<T>(read: () => Promise<T>): Promise<T>;
+  }): Promise<void> {
+    if (!options) return this.ownerReload.reload();
+    const owner = this.getCurrentOwnerUserId();
+    const frozen = this.storage.queueFrozen();
+    const reason = this.storage.queueFreezeReason();
+    const verified = await this.ownerReload.reloadForRestoreReadback(async (token, isCurrent) =>
+      token.ownerUserId === owner && isCurrent() && await options.verifyRestoreOwnership() && isCurrent()
+        ? { status: 'CLEAR' } : { status: 'HOLD', reason: 'restore-readback-ownership-lost' },
+    options.verifyRestoreOwnership, { runStage: options.runRestoreReadback, preserveFreeze: true,
+      completeLoadedWithoutActivation: true });
+    if (!verified || !await options.verifyRestoreOwnership()) {
+      throw new Error('ActionQueue restore readback could not be verified');
+    }
+    if (frozen && this.getCurrentOwnerUserId() === owner && !this.storage.queueFrozen()) {
+      this.storage.queueFrozen.set(true);
+      this.storage.queueFreezeReason.set(reason);
+    }
   }
   
   /** 从死信队列重试操作 */

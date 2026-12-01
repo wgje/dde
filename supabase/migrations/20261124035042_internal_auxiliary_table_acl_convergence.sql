@@ -1,0 +1,21 @@
+set local lock_timeout = '5s';
+set local statement_timeout = '30s';
+alter table public.transcription_usage enable row level security;
+alter table public.transcription_usage force row level security;
+drop policy if exists transcription_usage_select_policy on public.transcription_usage;
+drop policy if exists transcription_usage_select on public.transcription_usage;
+drop policy if exists transcription_usage_insert_policy on public.transcription_usage;
+drop policy if exists transcription_usage_update_policy on public.transcription_usage;
+drop policy if exists transcription_usage_delete_policy on public.transcription_usage;
+create policy transcription_usage_select on public.transcription_usage for select to authenticated using ((select auth.uid())=user_id);
+revoke all on table public.transcription_usage from public,anon,authenticated,service_role;
+grant select on table public.transcription_usage to authenticated;
+grant all on table public.transcription_usage to service_role;
+
+alter table public.attachment_scans enable row level security;
+alter table public.attachment_scans force row level security;
+alter table public.quarantined_files enable row level security;
+alter table public.quarantined_files force row level security;
+revoke all on table public.attachment_scans,public.quarantined_files,public.attachment_cleanup_jobs from public,anon,authenticated,service_role;
+grant select,insert,update,delete on table public.attachment_scans,public.quarantined_files,public.attachment_cleanup_jobs to service_role;
+notify pgrst,'reload schema';

@@ -1,3 +1,4 @@
+import { SYNC_CONFIG } from '../config';
 import type { OutboxSyncState, QueuedAction } from './action-queue.types';
 import {
   getQueuedActionOperationIdentity,
@@ -151,9 +152,9 @@ function buildBackupRestoreIndex(backupQueue: QueuedAction[]): {
     if (!existing) {
       backupIdentityOrder.push(identity);
     }
-    if (!existing || getQueuedActionRestoreRecency(backupAction) >= getQueuedActionRestoreRecency(existing)) {
-      backupByIdentity.set(identity, backupAction);
-    }
+    backupByIdentity.set(identity, existing
+      ? mergeDuplicateQueuedActionForRestore(existing, backupAction)
+      : backupAction);
   }
 
   const backupActions = backupIdentityOrder
@@ -180,9 +181,15 @@ function mergeDuplicateQueuedActionForRestore(
   currentAction: QueuedAction,
   restoredAction: QueuedAction,
 ): QueuedAction {
+  const currentOwners = getQueuedActionRestoreOwnerHints(currentAction);
+  const restoredOwners = getQueuedActionRestoreOwnerHints(restoredAction);
+  if (currentOwners.length > 1 || restoredOwners.length > 1
+    || (currentOwners.length === 1 && restoredOwners.length === 1 && currentOwners[0] !== restoredOwners[0])) {
+    return currentAction;
+  }
   const preferredAction = selectPreferredDuplicateActionForRestore(currentAction, restoredAction);
   const secondaryAction = preferredAction === currentAction ? restoredAction : currentAction;
-  return {
+  const merged: QueuedAction & { syncReplayReconciliationRetry?: unknown } = {
     ...preferredAction,
     timestamp: Math.max(
       getFiniteNumber(preferredAction.timestamp),
@@ -199,6 +206,55 @@ function mergeDuplicateQueuedActionForRestore(
     lastError: preferredAction.lastError ?? secondaryAction.lastError,
     errorType: preferredAction.errorType ?? secondaryAction.errorType,
   };
+  const preferredRetry = getBoundReconciliationRetry(preferredAction);
+  const secondaryRetry = haveSameQueuedActionBusinessIdentity(preferredAction, secondaryAction)
+    ? getBoundReconciliationRetry(secondaryAction) : null;
+  const retry = preferredRetry && secondaryRetry
+    ? preferredRetry.nextAutomaticAttemptAt >= secondaryRetry.nextAutomaticAttemptAt ? preferredRetry : secondaryRetry
+    : preferredRetry ?? secondaryRetry;
+  delete merged.syncReplayReconciliationRetry;
+  if (retry) {
+    merged.errorType = 'deferred';
+    merged.syncReplayReconciliationRetry = { ...retry };
+  }
+  return merged;
+}
+
+export function getQueuedActionRestoreOwnerHints(action: QueuedAction): string[] {
+  if (!action || typeof action !== 'object' || Array.isArray(action)) return [];
+  const record = (value: unknown): Record<string, unknown> =>
+    value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  const payload = record(action.payload);
+  const hints = [payload['sourceUserId'], payload['userId'], record(payload['project'])['ownerId'],
+    record(payload['record'])['userId'], record(payload['completion'])['userId'],
+    record(payload['routineTask'])['userId'], record(action.localHandoff)['ownerUserId']];
+  return [...new Set(hints.filter(isNonEmptyString))];
+}
+
+export function haveSameQueuedActionBusinessIdentity(left: QueuedAction, right: QueuedAction): boolean {
+  return left.operationId === right.operationId && left.type === right.type
+    && left.entityType === right.entityType && left.entityId === right.entityId
+    && stableSerialize(left.payload) === stableSerialize(right.payload);
+}
+
+interface BoundReconciliationRetry {
+  version: 1;
+  ownerUserId: string;
+  operationId: string;
+  nextAutomaticAttemptAt: number;
+}
+
+function getBoundReconciliationRetry(action: QueuedAction): BoundReconciliationRetry | null {
+  const state = (action as QueuedAction & { syncReplayReconciliationRetry?: Partial<BoundReconciliationRetry> })
+    .syncReplayReconciliationRetry;
+  const owners = getQueuedActionRestoreOwnerHints(action);
+  if (action.errorType !== 'deferred' || !state || state.version !== 1 || owners.length !== 1
+    || state.ownerUserId !== owners[0] || state.operationId !== action.operationId
+    || typeof state.nextAutomaticAttemptAt !== 'number' || !Number.isFinite(state.nextAutomaticAttemptAt)
+    || state.nextAutomaticAttemptAt < 0
+    || state.nextAutomaticAttemptAt - Date.now() > SYNC_CONFIG.POLLING_INTERVAL) return null;
+  return { version: 1, ownerUserId: owners[0], operationId: action.operationId,
+    nextAutomaticAttemptAt: state.nextAutomaticAttemptAt };
 }
 
 function selectPreferredDuplicateActionForRestore(
@@ -315,6 +371,10 @@ function readBackupActionQueueActions(source: unknown): unknown[] {
   const record = source as Record<string, unknown>;
   if (Array.isArray(record['actions'])) return record['actions'];
   if (Array.isArray(record['queue'])) return record['queue'];
+  if (Object.prototype.hasOwnProperty.call(record, 'pendingActions')) {
+    if (!Array.isArray(record['pendingActions'])) throw new Error('escape pendingActions must be an array');
+    return record['pendingActions'];
+  }
   return [];
 }
 

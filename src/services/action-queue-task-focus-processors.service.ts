@@ -579,6 +579,7 @@ export class ActionQueueTaskFocusProcessorsService {
         return success;
       } catch (error) {
         if (!isCurrent()) return false;
+        if (isDeferredQueueError(error)) throw error;
         this.logger.error('preference:update 异常', { error });
         return false;
       }
