@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 import { spawn } from 'node:child_process';
 import { expect, it } from 'vitest';
 
@@ -573,14 +574,37 @@ export function registerCodegraphOverlayMcpResilienceSpecs(context: CodegraphOve
       },
     );
 
+    const responseReader = createInterface({ input: child.stdout });
+    const responseLines = responseReader[Symbol.asyncIterator]();
+    let responseTimeout: ReturnType<typeof setTimeout> | undefined;
     try {
       const largeQuery = 'context-pack-child-stdin-backpressure '.repeat(512);
-      const timeoutResponsePromise = readJsonLine(child, 2_000);
       const backpressureEventPromise = waitForLogEvent(
         logPath,
         'child.stdin.backpressure',
         2_000,
       );
+
+      // Concurrent requests may finish out of order; correlate the response
+      // with the request that actually caused child stdin backpressure.
+      const timeoutResponsePromise = Promise.race([
+        (async (): Promise<unknown> => {
+          const event = await backpressureEventPromise;
+          while (true) {
+            const line = await responseLines.next();
+            if (line.done) throw new Error('Wrapper stdout closed before the backpressure response');
+            const response: unknown = JSON.parse(line.value);
+            if (response && typeof response === 'object'
+              && 'id' in response && response.id === event.originalId) {
+              return response;
+            }
+          }
+        })(),
+        new Promise<never>((_, reject) => {
+          responseTimeout = setTimeout(() => reject(new Error('Timed out waiting for the backpressure response')), 2_000);
+        }),
+      ]);
+      void timeoutResponsePromise.catch(() => undefined);
 
       const messages = Array.from({ length: 2000 }, (_, index) => ({
           jsonrpc: '2.0',
@@ -601,15 +625,22 @@ export function registerCodegraphOverlayMcpResilienceSpecs(context: CodegraphOve
         }),
       }));
 
-      const timeoutResponse = await timeoutResponsePromise as {
-        result?: { isError: boolean; content: Array<{ text: string }> };
-        error?: { message: string };
-      };
+      expect(Number.isSafeInteger(backpressureEvent.originalId)).toBe(true);
+      expect(messages.some(message => message.id === backpressureEvent.originalId)).toBe(true);
+      await waitForLogEvent(logPath, 'client.request.start', 2_000,
+        entry => entry.clientId === backpressureEvent.originalId);
+      const timeoutResponse = await timeoutResponsePromise;
       expect(timeoutResponse).toEqual(expect.objectContaining({
         jsonrpc: '2.0',
-        id: 43,
+        id: backpressureEvent.originalId,
+        result: expect.objectContaining({
+          isError: true,
+          _meta: expect.objectContaining({ nanoflowFailureClass: 'base-codegraph-timeout' }),
+        }),
       }));
     } finally {
+      clearTimeout(responseTimeout);
+      responseReader.close();
       child.kill();
     }
   }, 8_000);

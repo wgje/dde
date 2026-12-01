@@ -420,3 +420,112 @@ deployment `587ab4c9-c441-4223-8ecd-89c066c9671d`, commit
 `f5b22db96db1378ea73a8746a3dbd42658d9387a`. PR #85 is unmerged and its conflict
 repair is unpublished. No production business rows or phone/browser storage have
 been changed. Scheduled-backup and restore proof remain HOLD / NO_RELEASE.
+
+## r9-r11: preserve main and close CI fixture assumptions
+
+Main `1779a6e914aa919b41a56134549377004ccfe209` was integrated in
+`f03c4a1ae8431364ec6df9177f6227a87d689464`, tree
+`5d6467b11f917c17ed23c00cb5049dc1233087df`. Both conflicted configuration
+files use main's exact bytes; both dashboard preview states and main's expanded
+mobile preview remain. The post-integration validation started with HEAD
+`6ae3f4ae4cc0dc21575095499428282972d15c9e` before the merge commit was made;
+its input and final index trees both equal the committed tree above. It passed
+140 contract files /1,369 tests, seven related files /60 tests, TypeScript,
+Angular compile, diff checks and the demo guard with 156 scenarios. These are
+tree-bound local results, not tests started on the later merge commit or proof
+of production recovery.
+
+The first post-main candidate completed 17 remote checks: 14 success, two
+skipped and one failure. Its CodeGraph overlay step reported four failed /
+458 passed in 580.70 seconds. The complete logs remain
+`r96-codegraph-terminal-job.raw.log` and `r100-complete-overlay-test.log`.
+The root then preserved concurrent commit
+`bc69289bca6bc0f132c338134c65e5be05503fab`, tree
+`2c758cfc9063cfaf10c2f752bac57817f8791859`, by a verified fast-forward.
+Its two test files and both existing untracked pyc files were preserved.
+That head's 13 checks are also terminal: 11 success, one skipped and the same
+CodeGraph gate failure (four failed /458 passed in 567.34 seconds). Neither
+result is a 15-minute step timeout; the 95-minute job budget is unchanged.
+
+Three independent causes were distinguished:
+
+- The stdin backpressure test assumed the first concurrent response must have
+  request ID43. Original bytes failed all three forced-64KiB runs; an isolated
+  wrapper probe observed response46 followed by response43, both correctly
+  classified `base-codegraph-timeout`. The test now registers a line reader
+  before sending, matches the response to the backpressure event's original
+  request ID, verifies that accepted client request and checks the canonical
+  timeout error. The original payload, named reason, 2,000-request bound,
+  two-second response deadline and eight-second test budget remain.
+- The topology test required the npm CLI fallback even when the launcher legally
+  discovered the pinned1.6.2 shim in cache. Two controlled RED runs reproduced
+  the mismatch. Separate fixtures now assert both legal launch modes, complete
+  argv and shared-daemon topology. A preload records the actual spawn request
+  before executing a local fake child; the fixture does not install packages
+  or start a real CodeGraph daemon.
+- Windows child environments could retain uppercase `NPM_CONFIG_CACHE`, while
+  the launcher's plain environment lookup read only the lowercase spelling.
+  The uppercase regression first failed, then passed after adding that one
+  lookup fallback. All three supported cache keys check exact mode/path/argv
+  and retain mismatched-version rejection.
+
+The two stale-session tests additionally queried the full real repository while
+workers were disabled. Old Windows executions passed but took about38seconds;
+the exact Linux slow point was not observed. They now use the existing generated
+fixture with real overlay-query dependencies. All canonical outcome, stale
+hash, transport survival, opt-in recycle, shutdown and exit assertions remain.
+This removes unrelated repository-query cost without claiming an independent
+native Linux reproduction. Docker readiness failed before a test container
+was created; no WSL restart, reset, prune, volume deletion or context change
+was performed.
+
+Independent reader review found one additional test failure-path issue: the
+response Promise could reject before its later await, or after an earlier await
+had already failed. An immediate rejection handler now prevents an unhandled
+rejection; the original Promise is still awaited and retains its timeout or
+early-close error. The in-memory probe observed one unhandled rejection before
+and zero after the guard for each failure path, with identical later-await
+errors. Final source review confirms this guard was the sole follow-up line;
+ID correlation, semantic assertions, cleanup and budgets are unchanged.
+
+Validation is deliberately separated by bytes:
+
+- `r119-full-overlay-hwm65536-ci-env.log`: complete overlay, source-boundary and
+  launcher suites passed all three files /468 tests in769.89seconds, using the
+  explicit CI config and forced64KiB high-water mark. This run binds the four
+  paths in `r125-final-fixtures-source-manifest.json`, before the final guard.
+- Final guard bytes: `r135-final-guard-focused-default.log` and
+  `r136-final-guard-focused-hwm65536.log` each passed all three selected tests.
+  Each reports454 filtered tests, not newly disabled tests. The final resilience
+  SHA256 is `e1f08adca75718be05e3a91feebc1193787f8fd2c36e642703413c7d79aefd31`.
+  The independent failure-path probe and final source review are retained as
+  `backpressure-readline-independent-review-promise-proof.json` and
+  `backpressure-readline-final-source-review.json`.
+- Final TypeScript (`--noEmit --pretty false --incremental false`), four-path
+  ESLint and diff checks exit0. The earlier launcher/topology CI-environment
+  run passed seven tests, including the uppercase-cache RED-to-GREEN regression.
+- The next commit and its exact-head Linux CI remain separate acceptance steps.
+  No previous head, Windows run or source-only review is substituted for them.
+
+This continuation changes four tooling/test paths plus this audit. It adds no
+production application logic, database migration or operation-payload change.
+The original42-file product run (1,652 passed /66 existing skipped), two-page
+native IndexedDB probes and111-input source binding remain historical candidate
+evidence. Those probes made zero external RPC calls; they are not an
+actual-user production smoke test.
+
+The exact-root doctor remains fresh/ok with `runtimeOk=null`; an explicit
+main-root configuration override does not establish a fully accepted candidate
+MCP host. A resumed adapter context returned usable complete context but failed
+its log guard. No wrapper/config rewrite or second MCP server was started to
+hide that boundary.
+
+The conflict repair remains unpublished and PR85 unmerged. Production business
+writes remain0, phone storage is untouched, and phone-operation attribution
+remains `CURRENT_LOG_ATTRIBUTION_UNAVAILABLE`. A branch or preview does not
+settle the phone's historical queue, prove service-worker activation or establish
+full-database-chain acceptance. Backup/restore and release remain HOLD /
+NO_RELEASE. The earlier skipped checks have distinct reasons: authenticated
+performance E2E lacked credentials in that run; duration-baseline updates only
+run on main/master refs. Workflows temporarily enabled for verification must
+be restored to their original disabled state after final terminal readback.
