@@ -349,3 +349,34 @@ publication did not contain the conflict repair. The candidate's source freeze
 retains its own original base binding and does not claim parity with that new
 production revision. The external change is preserved, and no production write
 or deployment was initiated by this task.
+
+## r7: align the existing fallback contract with the pinned CLI
+
+The pushed r6 head `53af3a7162e96104e6225c8873fb56fd7ffbb1a4` exposed one
+missed coupled assertion: the existing Cloudflare migration artifact contract
+still required `run_worker_first = ["/*"]` after the dry-run configuration had
+been corrected to the boolean accepted by pinned Wrangler 3.112.0. Raw logs from
+all four full-suite shards, Test Without Deploy Secrets and Local Pages Smoke
+show exactly this same one failed contract (1 failed /1,368 passed). These six
+jobs stopped at their shared contract preflight; this does not establish that
+the subsequent full unit shards or deployment steps ran. The adapter gate was
+still running at the readback, so this is not a terminal all-check acceptance.
+All six original logs are preserved as `ci-53af3a71-*.raw.log`.
+
+The contract change is one expected string, now `run_worker_first = true`.
+All adjacent non-production constraints remain: dry-run worker name, fixed
+entrypoint and assets directory, `workers_dev = false`, no routes/account ID,
+SPA fallback, ASSETS binding and worker cache/header behavior. No product or
+runtime source changed in this correction. The focused contract first reproduced
+1 failed /41 passed, then passed all 42 tests. The complete contract command
+passed all 140 files /1,369 tests, including its secret, encoding, queue durability,
+owner, coupled-change and documentation preflights. Scoped lint and diff checks
+also exit 0. These are local results; the following exact-head CI must pass anew.
+
+The failed shard's checkout log binds its execution to synthetic merge commit
+`10ecfde3ac76059cc818d5c0f2d0216f7cd838fd`, merging the r6 head into current
+main `f5b22db96db1378ea73a8746a3dbd42658d9387a`. This preserves the independent
+minimap publication and distinguishes CI merge execution from the candidate
+branch's unchanged original base binding. It does not merge PR #85 or deploy
+the conflict repair. Original operation evidence, production business data and
+phone/browser storage remain untouched; backup/restore remains HOLD / NO_RELEASE.
