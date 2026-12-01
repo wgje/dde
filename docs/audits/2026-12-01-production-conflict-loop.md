@@ -529,3 +529,84 @@ NO_RELEASE. The earlier skipped checks have distinct reasons: authenticated
 performance E2E lacked credentials in that run; duration-baseline updates only
 run on main/master refs. Workflows temporarily enabled for verification must
 be restored to their original disabled state after final terminal readback.
+
+## Post-merge verification checkpoint (2026-12-01T19:43Z)
+
+The preceding PENDING / unmerged / unpublished statements describe their earlier
+checkpoints. Candidate `c80ace9ccc8ee905fc81a13556f8ddb5a625e72c` completed all
+17 remote checks: 15 success, two skipped, no failure. CodeGraph job
+`142874813537` succeeded at `2026-12-01T19:05:21Z`. The candidate skips retain
+separate causes: absent authenticated performance credentials and PR-only ref
+conditions for the duration baseline.
+
+GitHub reports PR85 merged externally by `wgje` at `2026-12-01T19:09:10Z`,
+producing main `b12fff48700699ef39c2ef7185e26eeded2cb52b`. This incident task did
+not perform the merge or deploy. A fetched immutable Git-object comparison
+confirms candidate and main both have root tree
+`4100cf36c9270b2e10c02851ac9871eb6e67e063`; see
+`r210-followup-base-binding.json`. Cloudflare DIRECT_MCP readback at
+`2026-12-01T19:43:19.909Z` confirms canonical production deployment
+`e3c09596-a329-48c6-9d16-920f36afad33`, the same main SHA, and successful deploy
+completion at `2026-12-01T19:10:44.726633Z` (`r213` receipt).
+
+The post-merge main full-suite run `46723024786` is separately RED: shard4
+job `142914123075` reports one failed /456 passed and one unhandled error.
+The failed backpressure test throws `Unexpected end of JSON input` at
+`parseJsonLines:514 -> waitForLogEvent:534`; the unhandled rejection has the
+same stack. Full captured evidence is `r204-main-shard4-failure-log.txt`.
+Dependent shard-balance and duration-baseline jobs were skipped following
+matrix failure. Main CodeGraph job `142913302438` remained in progress at
+`r211`. A deterministic partial-append reproduction is being prepared on
+`codex/fix-backpressure-log-read-20261201`; this log does not establish
+production business-data corruption. Original assertion and timeout budgets
+must remain, and complete malformed JSON must still fail.
+
+At `2026-12-01T19:25:15.613Z` through `19:25:30.042Z`, GET-only verification
+matched all 247 manifest-covered JavaScript assets (7,520,990 bytes) to their
+SHA-1 entries. Canonical ngsw SHA-256 matched `version.json.ngswHash`.
+Receipt `asset-proof-20261201T192515505Z-a64b99d3.json` has SHA-256
+`8083a668cf36204ee474d063f298a7ee9d27aa7b13d72242943df40bf8d28b97`.
+Two further GETs at `19:43:20.088Z` through `19:43:21.181Z` found unchanged raw
+version/manifest hashes and the same production SHA; this checks manifest
+continuity rather than rechecking asset bytes. The 114 non-JS entries,
+resources outside the table, reproducible source-build equality and actual
+phone SW activation are outside this evidence.
+
+All four candidate-only workflows were restored to disabled after candidate
+completion. Only `test-full-suite.yml` has since been temporarily re-enabled
+for the follow-up (`r208` / `r209`), and must be restored after terminal
+verification. Normal production deploy remains active. Existing runs were
+preserved. Production business writes remain zero; phone state and queue have
+not been read or altered. Phone-operation attribution remains
+`CURRENT_LOG_ATTRIBUTION_UNAVAILABLE`; historical queue settlement, actual
+phone recovery, backup/restore and full-database-chain acceptance remain
+UNKNOWN / HOLD with `productionProof=false`, despite confirmed publication.
+
+### Follow-up JSONL regression repair, before commit
+
+The new regression loop reproduced the helper failure deterministically:
+old helpers plus new regressions produced seven failed /four passed in
+2.64seconds. This proves the partial-append and asynchronous failure mechanisms;
+the original CI capture did not retain the transient log-tail bytes, so it does
+not prove which exact write fragment was observed remotely.
+
+Only `src/tests/scripts/codegraph-nanoflow-overlay.spec.ts` is changed in this
+follow-up's code. Live polling parses newline-complete records, while static
+parsing and permanently truncated evidence at the unchanged deadline stay
+strict. Event, writer and derived stop-signal promises are observed promptly
+without changing the original error returned to a later await. Exiting a drain
+wait removes its listener. Eleven regression cases cover these boundaries;
+resilience/transport callers, original payloads, ID correlation, accepted-request
+evidence and timeout budgets have no diff.
+
+Final spec SHA-256:
+`736a3e7299a15c2afd30c2f7311a4fa1dce437c6fb08e504ccf4d816ce70c545`.
+Default Node24.11.1 /16KiB focused run: 12 passed (11 new plus the failed
+backpressure test). Forced64KiB focused run: 13 passed, additionally covering
+the named-reason /ID-correlation case. The controlled RED and both GREEN runs
+are bound in `backpressure-jsonl-final-receipt.json`, SHA-256
+`15bb7a996a496934eecee02a33a8be58144f520459018f4c6855114c7fa95c64`.
+Independent final source review passed at the same spec hash. Root's full
+TypeScript check (`r215-followup-tsc.log`), scoped ESLint (`r216`) and diff check
+exit0. No complete-suite result for this new follow-up is claimed here; remote
+checks must bind its new immutable commit. Existing pyc hashes remain unchanged.
