@@ -30,6 +30,7 @@ import * as go from 'gojs';
 import {
   cancelMinimapFrame,
   computeViewBox,
+  containMinimapViewport,
   FALLBACK_MAX_SCALE,
   FALLBACK_MIN_SCALE,
   FALLBACK_WORLD,
@@ -168,10 +169,9 @@ export class FlowMinimapComponent implements AfterViewInit, OnDestroy {
     setLegendVisible: visible => this.attentionLegendVisible.set(visible),
   });
   /**
-   * viewBox 世界矩形 = computeViewBox(nodes ∪ viewport)，**实时**（对齐 React Flow）。
-   * 拖动预览框使 viewport 移出节点群 → union 扩大 → viewBox 放大 → 预览框自动缩小（自动放缩✓）。
-   * 平移主图 → viewport 移动 → 预览框在小地图里移动；缩放主图 → 预览框尺寸变化。
-   * SVG 实时 union 无 GoJS smartLerp，故连续放缩平滑、不抖动、无历史缓存瞬移。
+   * 主图倍率同步后，再约束最终 viewBox 完整容纳真实视口。
+   * 视口靠边时连续扩大地图范围，预留屏幕边距；保持缩放中心与宽高比，避免跳动。
+   * 边界修正必须在 zoom 之后执行，否则缩小世界范围会再次把视口裁出地图。
    */
   readonly viewBox = computed<MinimapWorldRect>(() => {
     const bounding = unionWorldRect(this.nodesBounds(), this.viewport()) ?? FALLBACK_WORLD;
@@ -180,19 +180,21 @@ export class FlowMinimapComponent implements AfterViewInit, OnDestroy {
     // Full-graph fitting alone otherwise plateaus once node bounds dominate the viewport.
     const scale = this.diagramScale();
     const zoom = Number.isFinite(scale) && scale > 0 ? scale / (this.referenceScale() ?? 1) : 1;
-    const selected = this.selectedNodes();
-    const anchor = selected.length ? {
-      x: selected.reduce((sum, node) => sum + node.x + node.w / 2, 0) / selected.length,
-      y: selected.reduce((sum, node) => sum + node.y + node.h / 2, 0) / selected.length,
-    } : { x: base.x + base.w / 2, y: base.y + base.h / 2 };
-    return { x: anchor.x + (base.x - anchor.x) / zoom, y: anchor.y + (base.y - anchor.y) / zoom,
+    // Match the main view's zoom centre. Selection only changes the locator overlay;
+    // a distant selected task must not pin the map away from the current viewport.
+    const viewport = this.viewport();
+    const anchor = viewport
+      ? { x: viewport.x + viewport.w / 2, y: viewport.y + viewport.h / 2 }
+      : { x: base.x + base.w / 2, y: base.y + base.h / 2 };
+    const zoomed = { x: anchor.x + (base.x - anchor.x) / zoom, y: anchor.y + (base.y - anchor.y) / zoom,
       w: base.w / zoom, h: base.h / zoom };
+    return containMinimapViewport(zoomed, viewport, this.widthInput(), this.heightInput());
   });
   readonly viewBoxStr = computed<string>(() => {
     const v = this.viewBox();
     return `${v.x} ${v.y} ${v.w} ${v.h}`;
   });
-  /** 预览框世界矩形 = 真实主图视口（union 保证 viewport ⊆ viewBox，无需 clamp）。 */
+  /** 预览框始终保留真实主图视口；最终 viewBox 负责边缘自适应，无需 clamp。 */
   readonly viewportRect = computed<MinimapWorldRect>(() => this.viewport() ?? FALLBACK_WORLD);
 
   readonly attentionGradient = computed(() => {
