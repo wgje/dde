@@ -304,3 +304,48 @@ path set against the frozen manifest. Normal commit hooks remain enabled.
 Final commit and remote CI results are retained in revision-bound external
 receipts. These local results neither establish phone queue settlement nor
 replace the backup/restore release gate above.
+
+## Second exact-head CI follow-up
+
+All 17 checks on `90d35e604978071833300d7734d3b382c186b326` reached a terminal
+result: 11 succeeded, three failed and three were skipped. SQL/sync contracts,
+full-suite shards 1/2/3, deployment tests/build, preview coverage, Windows read
+identity and resume/performance jobs passed. Skipped guards are not counted as
+executed successes. The three remaining RED logs are retained with their head:
+
+- Wrangler 3.112.0 rejects the array form of `assets.run_worker_first`. The dry-run
+  configuration now uses boolean `true`, preserving its every-request worker-first
+  behavior. The actual pinned CLI reproduces exit 1 before this one-line change
+  and completes `deploy --dry-run` with exit 0 after it. No Worker was deployed.
+- The real-manifest callback test reads current execution files but called their
+  hashes "released" and retained the prior CURRENT reader hash. Its current-source
+  identity now pins the independently reviewed reader from `90d35e60`. All nine
+  immutable 8362 release fixtures, their historical owner contract, the other eight
+  current source hashes and callback ordering digests remain unchanged. Five
+  related specs /23 tests pass, including unknown and hash/selector mismatch
+  rejection; TypeScript, scoped lint and diff checks pass.
+- The Angular producer already emits `route-target` nodes, but the documentation
+  validator omitted that relation from its registry. Registering this one relation
+  fixes a regression that first reproduced the CI error; unknown node relations
+  are still rejected. Three complete related specs /242 tests pass. Standalone
+  validation of the candidate's unsynced documentation remains RED for documented
+  counter drift, with no unregistered `route-target` error. CI explicitly runs
+  overlay/documentation sync before validation. The final-head CI gate, rather
+  than this standalone result, must verify the complete generated overlay.
+
+These are CI verification repairs; the original product repair bytes are
+unchanged except for this audit's added evidence. A new source freeze preserves
+all prior manifests and binds the final follow-up revision and complete path set.
+Independent review and new-head CI remain separate acceptance steps. Production
+is still on the previously observed main revision, phone queue settlement remains
+unproved, and the backup/restore release gate remains HOLD / NO_RELEASE.
+
+At `2026-12-01T15:05:02Z`, fresh Cloudflare/GitHub readback observed an external
+concurrent publication: PR #86's minimap fix moved production main to
+`f5b22db96db1378ea73a8746a3dbd42658d9387a`, canonical deployment
+`587ab4c9-c441-4223-8ecd-89c066c9671d`. It supersedes the earlier production
+observation at `0c106d8b`. Incident PR #85 was still open and unmerged; this
+publication did not contain the conflict repair. The candidate's source freeze
+retains its own original base binding and does not claim parity with that new
+production revision. The external change is preserved, and no production write
+or deployment was initiated by this task.

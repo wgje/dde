@@ -13,9 +13,12 @@ const sourcePaths = [facadeSourcePath, 'scripts/lib/codegraph-overlay-query-term
   'scripts/lib/codegraph-overlay-native-codeblock-evidence.mjs', 'scripts/lib/codegraph-overlay-candidate-index.mjs',
   'scripts/lib/codegraph-overlay-semantic-selection.mjs', 'scripts/lib/codegraph-overlay-context-assembly.mjs',
   'scripts/lib/codegraph-overlay-native-codeblock-selection.mjs', 'scripts/lib/codegraph-overlay-output-projection.mjs'] as const;
-const releasedExecutionSourceShas = new Map([
+// Current execution bytes are distinct from the immutable 8362b0e0 fixture verified by
+// codegraph-overlay-callback-frozen-release.spec.ts. The reader's profile-specific
+// generation limit was audited in 90d35e60; callback wiring and digests stay pinned.
+const currentExecutionSourceShas = new Map([
   [facadeSourcePath, 'c60236ff79aa564ba2144ea02c6b36fb759e385d631490a3b77f70efb27f6460'],
-  [currentReceiptSourcePath, 'cf1ee6f9e6feb5d2a220c436121c1946baa1ff135e7046d1cca55a458a569bf3'],
+  [currentReceiptSourcePath, '733876e3b093c87f3bea3cb7b38189228a56323e621b09e699514111dc648400'],
   [sourcePaths[1], '0ab0960ba8085eb459b948341f3306679971ba847524553de0010bee13fbdb2d'],
   [sourcePaths[2], '6c59275f5bb62fa62d3eb2663e26d81a7d0217f2901ad48c7f4e9885bc78bcdd'],
   [sourcePaths[3], '9dfff9d2a6f0d0b293f0e670453379ab8ffdd8a35a9e9958a9d327d67bc7533a'],
@@ -438,9 +441,9 @@ describe('CodeGraph callback reachability real manifest', { timeout: 30_000 }, (
       sourcePath,
       text: fs.readFileSync(path.join(repoRoot, sourcePath), 'utf8'),
     }));
-    for (const [sourcePath, expectedSha] of releasedExecutionSourceShas) {
+    for (const [sourcePath, expectedSha] of currentExecutionSourceShas) {
       expect(crypto.createHash('sha256').update(fs.readFileSync(path.join(repoRoot, sourcePath))).digest('hex'),
-        `${sourcePath} released execution source`).toBe(expectedSha);
+        `${sourcePath} current execution source`).toBe(expectedSha);
     }
     const facadeSource = sources.find(source => source.sourcePath === facadeSourcePath)!.text;
     expect(facadeSource).toContain("import currentReceiptReader from './lib/codegraph-overlay-current-receipt.cjs';");
