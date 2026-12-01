@@ -246,7 +246,7 @@
       "resultsReceipt": "final-initplan-fresh-r8-results.json",
       "catalogReceipt": "final-initplan-fresh-r8-catalog.json",
       "tombstoneSelectSemantics": "Precomputed owner-set IN membership using (SELECT auth.uid()), including owned deleted projects; tasks/connections and INSERT active-project policies unchanged.",
-      "fullContractsR8": "Pending at this documentation update; no green full-contract result inferred from the SQL receipt."
+      "fullContractsR8": "Completed independently: final-contracts-r8.log records 140 files / 1369 passed and all prerequisite guards green; final typecheck and scoped lint exit 0."
     }
   },
   "remainingObservationBoundaries": [

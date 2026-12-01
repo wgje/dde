@@ -190,11 +190,21 @@ jobs:
           set -euo pipefail
           cp public/_headers dist/browser/_headers
           if [ "$DEPLOYMENT_TARGET" = "preview" ]; then
-            cat >> dist/browser/_headers <<'EOF'
-
-          /*
-            X-Robots-Tag: noindex, nofollow
-          EOF
+            node <<'NODE'
+          const fs = require('node:fs');
+          const file = 'dist/browser/_headers';
+          const lines = fs.readFileSync(file, 'utf8').split('\n');
+          const wildcards = lines.flatMap((line, index) => line === '/*' ? [index] : []);
+          if (wildcards.length !== 1) throw new Error('Preview headers require exactly one /* rule');
+          const start = wildcards[0];
+          const nextRule = lines.findIndex((line, index) => index > start && line.startsWith('/'));
+          const block = lines.slice(start + 1, nextRule < 0 ? undefined : nextRule);
+          if (block.some(line => /^[ \t]+(?:!\s+)?X-Robots-Tag(?::|\s|$)/i.test(line))) {
+            throw new Error('Preview wildcard already defines an X-Robots-Tag policy');
+          }
+          lines.splice(start + 1, 0, '  X-Robots-Tag: noindex, nofollow');
+          fs.writeFileSync(file, lines.join('\n'));
+          NODE
           fi
           if [ -f public/_redirects ]; then
             echo "::error::public/_redirects is intentionally absent; explicit wildcard fallback would hide missing static assets"
