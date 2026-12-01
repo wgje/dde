@@ -1,4 +1,4 @@
-const STATE_NAMES: Record<string, string> = {"sidecar-summary":"僚机摘要","sidecar-expanded":"僚机展开编辑","full":"完整面板","queued":"待启动","active":"进行中","burnout":"休息提醒","queue":"待同步队列","sidecar":"规划与注意项","fragment":"碎片休息","stalled":"暂停中","completed":"已完成","minimal":"简洁面板","daily":"日常任务","archived":"已归档","zen":"禅模式","light":"浅色","waiting-done":"等待结束","dark":"深色","read":"已读","scene":"专注背景","system":"跟随系统","focusing":"专注中","daily-completed":"日常完成结果","waiting":"等待中","status":"同步状态"};
+const STATE_NAMES: Record<string, string> = {"sidecar-summary":"僚机摘要","sidecar-expanded":"僚机展开编辑","full":"完整面板","queued":"待启动","active":"进行中","burnout":"休息提醒","queue":"待同步队列","sidecar":"规划与注意项","fragment":"碎片休息","stalled":"暂停中","completed":"已完成","minimal":"简洁面板","daily":"日常任务","archived":"已归档","zen":"禅模式","light":"浅色","waiting-done":"等待结束","dark":"深色","read":"已读","scene":"专注背景","system":"跟随系统","focusing":"专注中","daily-completed":"日常完成结果","waiting":"等待中","status":"同步状态","mobile-expanded":"拖动展开"};
 
 export interface DemoPreviewScenario {
   widget: string;
@@ -39,6 +39,7 @@ export const DEMO_PREVIEW_SCENARIOS: readonly DemoPreviewScenario[] = [
   { widget: 'dock', state: 'created', title: '停泊坞 · 添加结果', steps: '这是已经添加的结果；没有替你执行创建操作。' },
   { widget: 'dock', state: 'mobile-entry', title: '手机停泊坞 · 透明入口', steps: '底部透明入口不覆盖工作区；点击停泊坞展开任务抽屉。' },
   { widget: 'dock', state: 'mobile-open', title: '手机停泊坞 · 展开结果', steps: '直接展示展开状态；未替你切换任务。关闭后回到透明入口。' },
+  { widget: 'dock', state: 'mobile-expanded', title: '手机停泊坞 · 拖动展开', steps: '直接展示拖动后的抽屉高度；任务数据保持为虚拟样例。' },
   ...['normal', 'sidecar', 'parked', 'focused', 'search'].map(state => ({ widget: 'flow', state, title: '流程图 · ' + ({normal: '任务关系', sidecar: '节点规划', parked: '停泊节点', focused: '专注节点', search: '搜索高亮'}[state] || state), steps: '拖动节点、缩放与编辑虚拟图；刷新恢复样例。' })),
   { widget: 'flow', state: 'legend', title: '流程图 · 小地图图例', steps: '点击图例切换标记显示。' },
   ...['light', 'dark', 'system'].map(state => ({ widget: 'settings', state, title: `设置 · ${STATE_NAMES[state] || state}`, steps: '切换颜色模式，只影响本例。' })),

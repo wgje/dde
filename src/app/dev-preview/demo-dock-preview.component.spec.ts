@@ -52,8 +52,8 @@ describe('DemoDockPreviewComponent ready initial states', () => {
     expect(drawer.opened()).toBe(false);
     const trigger = fixture.nativeElement.querySelector('[data-testid="dock-v3-mobile-drawer-trigger"]') as HTMLButtonElement;
     expect(trigger.textContent).toContain('停泊坞');
-    expect(trigger.querySelector('small')?.textContent).toBe(String(drawer.activeEntries().length));
-    expect(fixture.nativeElement.querySelector('[data-testid="dock-v3-mobile-focus-entry"]')).not.toBeNull();
+    expect(trigger.textContent).not.toContain('个可行动');
+    expect(fixture.nativeElement.querySelector('.primary.trigger-focus')).toBeNull();
     trigger.click();
     fixture.detectChanges();
     expect(drawer.opened()).toBe(true);
@@ -69,5 +69,56 @@ describe('DemoDockPreviewComponent ready initial states', () => {
     expect(fixture.nativeElement.querySelector('[data-testid="dock-v3-mobile-task-drawer"]')).not.toBeNull();
     expect(fixture.nativeElement.querySelector('[data-testid="dock-v3-mobile-drawer-trigger"]')).toBeNull();
     expect(fixture.nativeElement.querySelector('[aria-label="当前主任务"]')?.textContent).toContain('检查今天的任务');
+  });
+
+  it('mounts the mobile drag result directly as an expanded real drawer', () => {
+    const fixture = render('dock', 'mobile-expanded');
+    const drawer = fixture.debugElement.query(By.directive(DockMobileDrawerComponent)).componentInstance as DockMobileDrawerComponent;
+    expect(drawer.opened()).toBe(true);
+    expect(drawer.sheetExpanded()).toBe(true);
+    expect(fixture.nativeElement.querySelector('[data-testid="dock-v3-mobile-task-drawer"]')).not.toBeNull();
+  });
+
+  it('keeps a tap on the handle from entering drag, then reveals drag feedback after movement', () => {
+    const fixture = render('dock', 'mobile-open');
+    const drawer = fixture.debugElement.query(By.directive(DockMobileDrawerComponent)).componentInstance as DockMobileDrawerComponent;
+    const handle = fixture.nativeElement.querySelector('[data-testid="dock-v3-mobile-drawer-handle"]') as HTMLButtonElement;
+    const pointer = (type: string, clientY: number): Event => {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperties(event, {
+        pointerId: { value: 12 },
+        pointerType: { value: 'touch' },
+        button: { value: 0 },
+        clientY: { value: clientY },
+      });
+      return event;
+    };
+
+    handle.dispatchEvent(pointer('pointerdown', 100));
+    fixture.detectChanges();
+    expect(drawer.sheetDragging()).toBe(false);
+    expect(drawer.handlePressed()).toBe(true);
+    expect(handle.classList.contains('pressed')).toBe(true);
+    expect(handle.classList.contains('dragging')).toBe(false);
+    handle.dispatchEvent(pointer('pointerup', 100));
+    fixture.detectChanges();
+    expect(drawer.opened()).toBe(true);
+    expect(drawer.handlePressed()).toBe(false);
+    expect(drawer.sheetExpanded()).toBe(false);
+
+    handle.dispatchEvent(pointer('pointerdown', 100));
+    handle.dispatchEvent(pointer('pointermove', 105));
+    fixture.detectChanges();
+    expect(drawer.sheetDragging()).toBe(false);
+    expect(drawer.handlePressed()).toBe(true);
+    handle.dispatchEvent(pointer('pointermove', 110));
+    fixture.detectChanges();
+    expect(drawer.sheetDragging()).toBe(true);
+    expect(handle.classList.contains('dragging')).toBe(true);
+    expect(drawer.sheetDragOffset()).toBeGreaterThan(0);
+    handle.dispatchEvent(pointer('pointercancel', 110));
+    fixture.detectChanges();
+    expect(drawer.handlePressed()).toBe(false);
+    expect(drawer.sheetDragging()).toBe(false);
   });
 });
