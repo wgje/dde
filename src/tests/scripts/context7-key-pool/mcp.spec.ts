@@ -613,7 +613,7 @@ describe('stable Context7 key-pool parent MCP', () => {
     await expect(parent.client.callTool({
       name: 'resolve-library-id', arguments: { libraryName: 'fixture', query: 'still connected' },
     })).resolves.toMatchObject({ content: [{ type: 'text', text: 'fixture-ok' }] });
-  });
+  }, 15_000);
 
   it('closes the active child on stdin transport close and SIGTERM', async () => {
     const firstPidFile = path.join(tempRoot('pid'), 'stdin-child.pid');

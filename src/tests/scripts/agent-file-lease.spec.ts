@@ -344,10 +344,18 @@ type PlantedPowerShellScenario = {
   pathPowerShellSnapshot: { bytes: Buffer; dev: bigint; ino: bigint };
 };
 
+function readWindowsEnvironmentVariable(name: string): string | undefined {
+  if (process.platform === 'win32') {
+    const key = Object.keys(process.env).find(candidate => candidate.toLowerCase() === name.toLowerCase());
+    return key ? process.env[key] : undefined;
+  }
+  return process.env[name];
+}
+
 function preparePlantedPowerShellScenario(
   root: string,
-  systemRoot = process.env.SystemRoot,
-  winDir = process.env.windir,
+  systemRoot = readWindowsEnvironmentVariable('SystemRoot'),
+  winDir = readWindowsEnvironmentVariable('windir'),
 ): PlantedPowerShellScenario {
   if (!systemRoot || !winDir) throw new Error('Windows system root is required for slow-probe coverage');
   const pathDirectory = path.join(root, 'planted-path');
