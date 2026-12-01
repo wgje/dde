@@ -3996,23 +3996,29 @@ function analyzeLog() {
   return summary;
 }
 
-function writeStdoutSynchronously(text) {
-  const bytes = Buffer.from(text);
-  let offset = 0;
-  while (offset < bytes.length) {
-    const written = fs.writeSync(process.stdout.fd, bytes, offset, bytes.length - offset);
-    if (written <= 0) throw new Error('stdout write made no progress');
-    offset += written;
-  }
+function writeStdout(text) {
+  // Use the stream to handle nonblocking pipes and wait for the complete report.
+  return new Promise((resolve, reject) => {
+    const stdout = process.stdout;
+    stdout.once('error', reject);
+    stdout.write(text, (error) => {
+      if (error) {
+        reject(error);
+        return;
+      }
+      stdout.removeListener('error', reject);
+      resolve();
+    });
+  });
 }
 
-try {
+async function main() {
   const summary = analyzeLog();
   const wantsText = flags.has('--text') || flags.has('--no-json');
   if (flags.has('--json') && !wantsText) {
-    writeStdoutSynchronously(`${JSON.stringify(summary, null, 2)}\n`);
+    await writeStdout(`${JSON.stringify(summary, null, 2)}\n`);
   } else {
-    writeStdoutSynchronously([
+    await writeStdout([
       `MCP log: ${summary.logPath}`,
       `events=${summary.totalEvents} malformed=${summary.malformedLines}`,
       `observedAt=${summary.observedAt ?? '(none)'}`,
@@ -4163,7 +4169,7 @@ try {
     && hasUntrustedDirectMcpGuardFailure(summary);
   const failOnCurrentAutoSyncDisabled = flags.has('--fail-on-current-autosync-disabled')
     && summary.currentCodegraphAutoSyncDisabled.count > 0;
-  process.exit(
+  process.exitCode = (
     (flags.has('--fail-on-critical') && failOnCritical)
     || failOnCurrentSourceOrdering
     || failOnStaleCurrentWrapper
@@ -4172,9 +4178,11 @@ try {
     || failOnUntrustedDirectMcp
     || failOnCurrentAutoSyncDisabled
       ? 1
-      : 0,
+      : 0
   );
-} catch (error) {
-  process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
-  process.exit(2);
 }
+
+main().catch((error) => {
+  process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+  process.exitCode = 2;
+});

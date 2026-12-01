@@ -326,6 +326,7 @@ function createOverlayGenerationPublisher(dependencies = {}) {
       const generationId = `g-${sha256(canonicalControlBytes(generationProjection))}`;
       const payload = writeGenerationPayload({
         overlay: options.overlay,
+        overlaySchemaDigest: generationContract.overlaySchemaDigest,
         generationId,
         sequence,
         openFile: createFileOpener(preparingDirectory),

@@ -18,6 +18,30 @@ describe('exact producer metadata shapes beyond the frozen predecessor', () => {
       method: 'btree', columns: ['id'], table: 'public.tasks', relation: 'migration-index' }, 'references');
     expect(Object.keys(value)).toEqual(['relation', 'table', 'columns', 'method', 'unique', 'concurrently', 'predicate']);
   });
+  it('keeps a foreign key with only per-column ON DELETE action in producer order', () => {
+    const metadata = { table: 'public.tasks', relation: 'migration-constraint',
+      constraintType: 'foreign-key', constraintSource: 'alter-table', columns: ['project_id', 'parent_id'],
+      referencedTable: 'public.tasks', referencedColumns: ['project_id', 'id'],
+      onDelete: 'set null', onDeleteColumns: ['parent_id'], notValid: true };
+    expect(Object.keys(canonical(metadata, 'variable'))).toEqual([
+      'relation', 'table', 'constraintType', 'constraintSource', 'columns',
+      'referencedTable', 'referencedColumns', 'onDelete', 'onDeleteColumns', 'notValid',
+    ]);
+    expect(() => canonical({ ...metadata, canary: true }, 'variable'))
+      .toThrow('codegraph-overlay-node-metadata-order-ambiguous');
+    expect(() => canonical({ ...metadata, relation: 'unreviewed-relation' }, 'variable'))
+      .toThrow('codegraph-overlay-node-metadata-order-ambiguous');
+  });
+  it.each([
+    { onDelete: 'set null', onDeleteColumns: ['parent_id'], onUpdate: 'cascade' },
+    { onDelete: 'no action', onUpdate: 'no action' },
+  ])('keeps supported combined delete/update actions in exact producer order: %j', actions => {
+    const metadata = { relation: 'migration-constraint', table: 'public.tasks', constraintType: 'foreign-key',
+      constraintSource: 'alter-table', columns: ['project_id', 'parent_id'], referencedTable: 'public.tasks',
+      referencedColumns: ['project_id', 'id'], ...actions, notValid: true };
+    expect(Object.keys(canonical(metadata, 'variable'))).toEqual(Object.keys(metadata));
+    expect(() => canonical({ ...metadata, canary: true }, 'variable')).toThrow('codegraph-overlay-node-metadata-order-ambiguous');
+  });
   it('keeps fallback validation references without inventing a constraint name', () => {
     const value = canonical({ table: 'public.tasks', relation: 'migration-constraint-validation' }, 'references');
     expect(Object.keys(value)).toEqual(['relation', 'table']);

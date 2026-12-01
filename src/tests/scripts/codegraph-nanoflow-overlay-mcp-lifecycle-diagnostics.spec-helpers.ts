@@ -86,6 +86,11 @@ export function registerCodegraphOverlayMcpLifecycleDiagnosticSpecs(
   } = context;
 
   it('logs the effective shared-daemon topology for MCP root-cause diagnosis', async () => {
+    const npmCliPath = [
+      path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+      path.resolve(path.dirname(process.execPath), '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    ].find(candidate => fs.existsSync(candidate));
+    if (!npmCliPath) throw new Error('official npm CLI fixture prerequisite is unavailable');
     const logPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'nanoflow-codegraph-log-')), 'wrapper.log');
     tempRoots.push(path.dirname(logPath));
     const child = spawn(
@@ -112,7 +117,7 @@ export function registerCodegraphOverlayMcpLifecycleDiagnosticSpecs(
         mode: 'npm-cli-argv',
         command: process.execPath,
         args: [
-          path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+          npmCliPath,
           'exec', '--yes', '--package=@colbymchenry/codegraph@1.6.2', '--',
           'codegraph', 'serve', '--mcp', '--path', repoRoot,
         ],

@@ -57,6 +57,64 @@ describe('analyze-codegraph-mcp-log', () => {
     expect(Object.keys(summary.failureClassCounts)).toHaveLength(1_000);
   }, ANALYZER_SPEC_TIMEOUT_MS);
 
+  it('flushes large JSON through a backpressured pipe before exiting', () => {
+    const logPath = makeLog(Array.from({ length: 1_000 }, (_, index) => ({
+      ts: '2026-11-25T00:00:00.000Z',
+      event: 'fixture.backpressured-report',
+      failureClass: `fixture-${index}-${'x'.repeat(180)}`,
+    })));
+    const preload = makeScriptFile(`
+      const fs = require('node:fs');
+      const { Writable } = require('node:stream');
+      const nativeStdout = process.stdout;
+      const originalWriteSync = fs.writeSync;
+      fs.writeSync = function (fd, ...args) {
+        if (fd === nativeStdout.fd) {
+          throw Object.assign(new Error('EAGAIN: resource temporarily unavailable, write'), { code: 'EAGAIN' });
+        }
+        return originalWriteSync.call(this, fd, ...args);
+      };
+      const stdout = new Writable({
+        highWaterMark: 1,
+        write(chunk, _encoding, callback) {
+          setTimeout(() => nativeStdout.write(chunk, callback), 25);
+        },
+      });
+      stdout.fd = nativeStdout.fd;
+      Object.defineProperty(process, 'stdout', { value: stdout });
+    `);
+
+    const result = runAnalyzer(logPath, [], {
+      NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --require ${JSON.stringify(preload.path)}`.trim(),
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(Buffer.byteLength(result.stdout)).toBeGreaterThan(200_000);
+    const summary = JSON.parse(result.stdout) as { failureClassCounts: Record<string, number> };
+    expect(Object.keys(summary.failureClassCounts)).toHaveLength(1_000);
+  }, ANALYZER_SPEC_TIMEOUT_MS);
+
+  it('reports a stdout stream failure without exiting successfully', () => {
+    const preload = makeScriptFile(`
+      const { Writable } = require('node:stream');
+      const stdout = new Writable({
+        write(_chunk, _encoding, callback) {
+          setImmediate(() => callback(new Error('fixture stdout pipe failure')));
+        },
+      });
+      stdout.fd = process.stdout.fd;
+      Object.defineProperty(process, 'stdout', { value: stdout });
+    `);
+
+    const result = runAnalyzer(makeLog([]), [], {
+      NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ''} --require ${JSON.stringify(preload.path)}`.trim(),
+    });
+
+    expect(result.status, result.stderr).toBe(2);
+    expect(result.stderr).toContain('fixture stdout pipe failure');
+    expect(result.stdout).toBe('');
+  }, ANALYZER_SPEC_TIMEOUT_MS);
+
   it('treats host stdin shutdown and idle child exit as non-critical', () => {
     const logPath = makeLog([
       {

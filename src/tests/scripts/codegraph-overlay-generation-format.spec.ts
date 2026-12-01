@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
+import fs from 'node:fs';
+import vm from 'node:vm';
 import path from 'node:path';
 
 import { describe, expect, it } from 'vitest';
@@ -12,6 +14,7 @@ const format = require(path.join(
   'lib',
   'codegraph-overlay-generation-format.cjs',
 )) as {
+  CONTRACT: { overlaySchemaDigest: string; limits: { generationBytes: number } };
   CONTRACT_DIGEST: string;
   canonicalControlBytes(value: unknown): Buffer;
   writePrettyJson(value: unknown, write: (chunk: Buffer) => void, maxChunkBytes?: number): {
@@ -22,6 +25,7 @@ const format = require(path.join(
     overlay: unknown;
     generationId: string;
     sequence: string;
+    overlaySchemaDigest?: string;
     openFile: (relativePath: string) => {
       write(chunk: Buffer): void;
       close(): void;
@@ -32,10 +36,32 @@ const format = require(path.join(
       count: number;
       shards: Array<{ path: string; bytes: number; sha256: string; count: number }>;
     }>;
+    totalBytes: number;
     compatibility: { path: string; bytes: number; sha256: string };
     skeleton: { path: string; bytes: number; sha256: string };
   };
 };
+
+function isolatedCapacityFormat(legacyBytes: number, currentBytes: number, mismatched = false) {
+  const formatPath = path.join(repoRoot, 'scripts/lib/codegraph-overlay-generation-format.cjs');
+  const legacy = JSON.parse(JSON.stringify(format.CONTRACT)) as { overlaySchemaDigest: string; limits: { generationBytes: number } };
+  legacy.limits.generationBytes = legacyBytes;
+  const registeredCurrent = { ...legacy, overlaySchemaDigest: 'e'.repeat(64),
+    limits: { ...legacy.limits, generationBytes: currentBytes } };
+  const module = { exports: {} };
+  vm.runInNewContext(fs.readFileSync(formatPath, 'utf8'), {
+    Buffer, Object, WeakSet, process, module, exports: module.exports,
+    require: (name: string) => name === '../contracts/codegraph-overlay-generation-v1.json' ? legacy
+      : name === './codegraph-overlay-current-schema.cjs' ? {
+        selectOverlaySchemaProfile(digest: string) {
+          if (digest !== registeredCurrent.overlaySchemaDigest) throw new Error('unregistered-overlay-schema-digest');
+          return { contract: mismatched ? legacy : registeredCurrent };
+        },
+      } : require(name),
+  }, { filename: formatPath });
+  return { format: module.exports as typeof format, legacyDigest: legacy.overlaySchemaDigest,
+    currentDigest: registeredCurrent.overlaySchemaDigest };
+}
 
 function setAtPath(root: Record<string, unknown>, pathParts: string[], value: unknown): void {
   let owner = root;
@@ -63,6 +89,39 @@ describe('CodeGraph Overlay generation format', () => {
     expect(format.CONTRACT_DIGEST).toBe(
       '04ff94768c3cc59c2c0196e79053cd5d1630ddcf0f37ab9dfe6d7acc9aa9aca0',
     );
+  });
+
+  it('versions the current aggregate capacity while retaining the frozen legacy budget', () => {
+    const current = require(path.join(repoRoot, 'scripts/contracts/codegraph-overlay-current-generation.json'));
+    const metadataV1 = require(path.join(repoRoot, 'scripts/contracts/codegraph-overlay-metadata-v1-generation.json'));
+    expect(format.CONTRACT.limits.generationBytes).toBe(512 * 1024 * 1024);
+    expect(metadataV1.limits.generationBytes).toBe(512 * 1024 * 1024);
+    expect(current.limits.generationBytes).toBe(640 * 1024 * 1024);
+    const schema = require(path.join(repoRoot, 'scripts/lib/codegraph-overlay-current-schema.cjs'));
+    expect(schema.selectOverlaySchemaProfile(current.overlaySchemaDigest).contract).toBe(current);
+  });
+
+  it('binds an exact aggregate byte boundary to the registered profile before opening files', () => {
+    const options = { overlay: { records: ['x'.repeat(100)] }, generationId: 'g-' + 'd'.repeat(64), sequence: '1',
+      openFile: () => ({ write() {}, close() {} }) };
+    const measured = format.writeGenerationPayload(options).totalBytes;
+    const boundary = isolatedCapacityFormat(measured - 1, measured);
+    expect(() => boundary.format.writeGenerationPayload(options)).toThrow('codegraph-overlay-generation-byte-limit');
+    expect(boundary.format.writeGenerationPayload({ ...options, overlaySchemaDigest: boundary.currentDigest }).totalBytes)
+      .toBe(measured);
+    const underLimit = isolatedCapacityFormat(measured, measured + 1);
+    expect(underLimit.format.writeGenerationPayload(options).totalBytes).toBe(measured);
+    const overLimit = isolatedCapacityFormat(measured - 2, measured - 1);
+    expect(() => overLimit.format.writeGenerationPayload({ ...options, overlaySchemaDigest: overLimit.currentDigest }))
+      .toThrow('codegraph-overlay-generation-byte-limit');
+    let opened = 0;
+    const neverOpen = () => { opened++; return options.openFile(); };
+    expect(() => boundary.format.writeGenerationPayload({ ...options, overlaySchemaDigest: 'f'.repeat(64), openFile: neverOpen }))
+      .toThrow('unregistered-overlay-schema-digest');
+    const mismatch = isolatedCapacityFormat(measured, measured, true);
+    expect(() => mismatch.format.writeGenerationPayload({ ...options, overlaySchemaDigest: mismatch.currentDigest, openFile: neverOpen }))
+      .toThrow('codegraph-overlay-generation-profile-mismatch');
+    expect(opened).toBe(0);
   });
 
   it('uses one independently pinned canonical control projection', () => {

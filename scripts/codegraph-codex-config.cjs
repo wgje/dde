@@ -299,7 +299,7 @@ function parseTomlString(rawValue) {
 }
 
 function isNodeCommand(command) {
-  const executable = path.basename(String(command ?? '')).toLowerCase();
+  const executable = path.win32.basename(String(command ?? '')).toLowerCase();
   return executable === 'node' || executable === 'node.exe';
 }
 

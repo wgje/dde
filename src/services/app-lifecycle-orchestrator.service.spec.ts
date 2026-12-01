@@ -1,5 +1,6 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi, type MockInstance } from 'vitest';
 import { TestBed } from '@angular/core/testing';
+import * as forceClearCache from '../utils/force-clear-cache';
 import { AppLifecycleOrchestratorService } from './app-lifecycle-orchestrator.service';
 import { LoggerService } from './logger.service';
 import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
@@ -22,11 +23,9 @@ import { registerAppLifecyclePendingPersistSpecs } from './app-lifecycle-orchest
 import { registerAppLifecycleResumeQueueSpecs } from './app-lifecycle-orchestrator-resume-queue.spec-helpers';
 
 const reloadViaForceClearCacheMock = vi.fn();
-vi.mock('../utils/force-clear-cache', () => ({
-  reloadViaForceClearCache: (fallback?: () => void) => reloadViaForceClearCacheMock(fallback),
-}));
 
 describe('AppLifecycleOrchestratorService', () => {
+  let reloadBoundarySpy: MockInstance<typeof forceClearCache.reloadViaForceClearCache>;
   let service: AppLifecycleOrchestratorService;
   let mockNetwork: { refresh: ReturnType<typeof vi.fn> };
   let mockSessionManager: {
@@ -133,7 +132,11 @@ describe('AppLifecycleOrchestratorService', () => {
       captureMessage: vi.fn(),
     };
 
-    reloadViaForceClearCacheMock.mockClear();
+    reloadViaForceClearCacheMock.mockReset();
+    // Other no-isolate specs may have imported the coordinator before this spec.
+    // Spy on the live reload boundary instead of replacing an already cached module.
+    reloadBoundarySpy = vi.spyOn(forceClearCache, 'reloadViaForceClearCache')
+      .mockImplementation(reloadViaForceClearCacheMock);
 
     mockLoggerCategory = {
       info: vi.fn(),
@@ -177,6 +180,7 @@ describe('AppLifecycleOrchestratorService', () => {
     (FEATURE_FLAGS as unknown as Record<string, boolean>).RESUME_INTERACTION_FIRST_V1 = originalResumeInteractionFirst;
     (FEATURE_FLAGS as unknown as Record<string, boolean>).RESUME_PULSE_DEDUP_V1 = originalPulseDedup;
     TestBed.resetTestingModule();
+    reloadBoundarySpy.mockRestore();
     restoreWindowProperty('requestIdleCallback', originalRequestIdleCallbackDescriptor);
     restoreWindowProperty('matchMedia', originalMatchMediaDescriptor);
     setVisibilityState('visible');

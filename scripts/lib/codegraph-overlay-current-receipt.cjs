@@ -161,7 +161,7 @@ function validateManifest(value, current) {
     || value.overlaySchemaDigest !== current.overlaySchemaDigest
     || value.sourcePolicyDigest !== current.sourcePolicyDigest
     || !Number.isSafeInteger(value.totalBytes) || value.totalBytes < 1
-    || value.totalBytes > CONTRACT.limits.generationBytes
+    || value.totalBytes > profile.contract.limits.generationBytes
     || !Array.isArray(value.arrays) || value.arrays.length > CONTRACT.limits.arrayCount) {
     fail('MANIFEST_INVALID');
   }

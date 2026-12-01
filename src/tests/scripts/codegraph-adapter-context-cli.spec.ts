@@ -1046,7 +1046,8 @@ describe('codegraph-adapter-context CLI', () => {
 
     function daemonSocketFor(root: string, environment = process.env): string {
       const crypto = require('node:crypto') as typeof import('node:crypto');
-      const canonical = fs.realpathSync.native(root).toLowerCase();
+      const realpath = fs.realpathSync.native(root);
+      const canonical = process.platform === 'win32' ? realpath.toLowerCase() : realpath;
       const hash = crypto.createHash('sha256').update(canonical).digest('hex').slice(0, 16);
       const rawDir = String(environment.CODEGRAPH_DIR || '').trim();
       const dataDir = rawDir && !rawDir.includes('/') && !rawDir.includes('\\') && !rawDir.includes('..') && rawDir !== '.' ? rawDir : '.codegraph';

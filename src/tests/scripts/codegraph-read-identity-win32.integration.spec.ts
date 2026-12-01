@@ -367,6 +367,7 @@ describe('CodeGraph V2 source-policy native Windows tool', () => {
   }
 
   function validV2FrameFixture(operation: 'read' | 'manifest', chunkCount: number, entryCount = 1) {
+    const decodedBytes = Buffer.from([1]);
     const tuple = {
       attestation: {
         before: {
@@ -382,8 +383,8 @@ describe('CodeGraph V2 source-policy native Windows tool', () => {
       entryIndex: '0',
       identity: { fileId: 'a'.repeat(32), volumeSerial: 'b'.repeat(8) },
       relativePath: 'file.txt',
-      sha256: 'c'.repeat(64),
-      size: '1',
+      sha256: crypto.createHash('sha256').update(decodedBytes).digest('hex'),
+      size: String(decodedBytes.length),
     };
     const common = {
       operation,
@@ -395,8 +396,8 @@ describe('CodeGraph V2 source-policy native Windows tool', () => {
     };
     const captured = {
       ...tuple,
-      decodedBytesBase64: Buffer.from([1]).toString('base64url'),
-      decodedLength: '1',
+      decodedBytesBase64: decodedBytes.toString('base64url'),
+      decodedLength: String(decodedBytes.length),
     };
     const result = {
       aggregateRawBytes: '1',
@@ -464,17 +465,29 @@ describe('CodeGraph V2 source-policy native Windows tool', () => {
     return frames;
   }
 
-  it.runIf(!windows)('accepts a valid chunkless read frame sequence', () => {
+  it('accepts a valid chunkless read frame sequence', () => {
     const frames = validV2FrameFixture('read', 0);
     expect(adapter.validateV2FrameSequence(frames)).toMatchObject({ ok: true });
   });
 
-  it.runIf(!windows)('rejects read frames that introduce chunks', () => {
+  it('rejects captured payload bytes that differ from their declared SHA-256', () => {
+    const frames = validV2FrameFixture('read', 0);
+    expect(adapter.validateV2FrameSequence(frames)).toMatchObject({ ok: true });
+    const capturedFrame = frames.find(
+      (frame): frame is { kind: 'captured'; capturedEntry: { decodedBytesBase64: string } } =>
+        (frame as { kind: string }).kind === 'captured',
+    );
+    if (!capturedFrame) throw new Error('fixture omitted the captured frame');
+    capturedFrame.capturedEntry.decodedBytesBase64 = Buffer.from([2]).toString('base64url');
+    expect(adapter.validateV2FrameSequence(frames)).toEqual({ ok: false, error: 'PROTOCOL_SCHEMA' });
+  });
+
+  it('rejects read frames that introduce chunks', () => {
     const frames = validV2FrameFixture('read', 1);
     expect(adapter.validateV2FrameSequence(frames)).toEqual({ ok: false, error: 'PROTOCOL_SEQUENCE' });
   });
 
-  it.runIf(!windows)('preserves manifest chunk rules', () => {
+  it('preserves manifest chunk rules', () => {
     const frames = validV2FrameFixture('manifest', 1);
     expect(adapter.validateV2FrameSequence(frames)).toMatchObject({ ok: true });
   });

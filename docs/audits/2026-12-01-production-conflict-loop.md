@@ -198,3 +198,109 @@ bytes do not prove activation of an existing phone's Service Worker or settlemen
 of its stored queue. Exact-root CodeGraph doctor passes; base context was
 available, while the missing NanoFlow overlay remains `overlay-current-invalid`
 and is not reported as green. CI bootstrap must be verified on the release revision.
+
+## Exact-head CI follow-up
+
+The first complete CI run on PR #85, head
+`55c73af20fc1c26b3eaef26200ffda15e8794bcb`, exposed additional tooling
+and test-fixture failures. SQL/sync contracts, the deployment build, preview
+coverage and dedicated Windows read identity passed; the full suite, CodeGraph
+bootstrap, resume tests and deployment dry-run did not all pass. Their complete
+failure logs are retained. The original focused green results above do not
+replace these red checks or a new-head rerun.
+
+Confirmed follow-up causes include late module mocks under Vitest's shared
+module cache, a hard-coded checkout path, a protocol fixture whose declared
+hash did not match its payload, an unregistered column-specific foreign-key
+metadata shape, and the dry-run workflow's empty expected public signing
+fingerprint. Repairs preserve behavioral assertions and strict validation.
+Each supplementary repair is bound to its own source hashes and RED/GREEN
+receipt; publication still requires checks on the resulting head.
+
+Further full-suite analysis found a real wrapper path defect: lower-cased search
+keys were passed to filesystem existence checks. On case-sensitive filesystems
+this rejected existing `AGENTS.md` and Android source paths. The repair retains
+actual path case for file admission while keeping normalized comparison keys.
+The producer also emits nested generic type-parameter references, including the
+valid `stamp<T extends TimestampedEntity>` helper added by this incident repair.
+Its missing canonical descriptors caused fresh bootstrap to reject publication;
+the schema repair must retain unknown-field rejection and complete runtime
+closure. Original RED logs and independent regression fixtures are retained.
+
+The log analyzer's synchronous stdout write could fail with `EAGAIN` on a
+nonblocking Linux pipe. Its repair waits for stream completion before preserving
+the original guard exit status; permanent output failure still exits with an
+error. Additional fixture repairs use the actual npm entrypoint and await stdin
+shutdown before removing a synthetic child's error handler. The historical EPIPE
+log lacks a caller stack, so attribution of that original event remains
+`UNVERIFIED`; the fixture cleanup race has its own reproducible regression.
+
+`ci-initial-failures-summary.json` preserves all seven failed-job logs and their
+hashes; `ci-supplement-coverage-r3.json` assigns all 45 failed assertions to a
+specific repair. Assignment is not a green verdict. The supplemental source
+freeze and complete new-head CI results must establish the final validation
+boundary. The four workflows temporarily enabled for this verification must
+return to their previous `disabled_manually` state after all final checks reach
+a terminal result; the deployment workflow's pre-existing active state is kept.
+
+## Backup and release hold
+
+The scheduled logical-backup run `46552212988` stopped at its first non-empty
+environment check, before dump, encryption, OIDC or upload. Authenticated GitHub
+Actions settings inspection found none of its five required secret names in the
+visible repository or environment scopes: `SUPABASE_DB_URL`,
+`BACKUP_AGE_PUBLIC_KEY`, `BACKUP_S3_BUCKET`, `BACKUP_AWS_ROLE_TO_ASSUME`, and
+`BACKUP_AWS_REGION`. Only names and scopes were read; no secret values were
+retrieved or changed. This is not a claim that no older S3 backup exists.
+
+`backup-secret-scope-metadata.json` and the redacted backup-log review retain
+the observations. Neither a successful scheduled logical backup nor a restore
+from that backup has been demonstrated. The backup/restore gate remains red;
+local synthetic restore tests do not change that assessment. No production
+business writes or deployment were performed to bypass it.
+## Supplemental frozen-source validation
+
+The final wrapper path repair passes the complete overlay spec: 456 passed,
+zero failed, exit 0. The original Linux case failures reproduce under an
+independent case-sensitive filesystem probe; the same probe passes after repair.
+All eight source-admission call sites retain actual filename case, while 54
+comparison-rule cases remain equivalent. The wrapper and test hashes match
+before and after the complete run. No new filter bypass is introduced.
+
+A separate read-only stdout review passes 15 probes, including a real paused
+Windows pipe with more than 200 KB of complete JSON output, delayed completion,
+permanent `EPIPE`, and unchanged guard/JSON/text results. It reports no additional
+verifiable P0/P1/P2. These probes supplement the 104 analyzer unit tests;
+post-fix native Linux execution still requires the final-head CI result.
+
+Independent bootstrap review found and retained evidence of three baseline P2
+limits: missing immediately loaded metadata-v1 dependencies, unregistered valid
+foreign-key field combinations, and a stability reader pinned to legacy profile
+digests. Their repairs preserve explicit registered-profile selection, unknown
+or mismatched digest rejection, historical descriptor bytes, canonical ordering,
+source policy and publication checks. Focused and complete fresh-bootstrap
+receipts determine acceptance; publication alone does not make bootstrap green.
+
+The full producer output is larger than the legacy aggregate generation limit.
+The registered current profile has an explicit finite 640 MiB aggregate budget;
+legacy profiles retain their 512 MiB contract. Per-record, per-shard, field and
+canonical metadata validation are retained, and writer/reader consumers select
+the same registered profile. The earlier 557,719,457-byte RED and the subsequent
+stability-profile RED remain available; neither is discarded or called green.
+
+
+Final fresh-directory bootstrap r4 completed with exit 0 and READY, including
+strict publication readback. The final related public guards pass 12 files /
+292 tests with no source drift. Independent review matches 22 of 22 source
+hashes and reports zero remaining verifiable P0/P1/P2 source findings; all three
+confirmed baseline P2 findings are closed. Candidate-root runtime readiness is
+tracked separately and is not inferred from this fresh-directory result.
+
+The supplemental freeze covers exactly 109 total changed paths and 29 follow-up
+paths; the other 80 original product paths match the initial incident freeze.
+Unrelated Python cache files remain untracked and excluded. Commit preparation
+also verifies the index and committed Git blobs, exact commit tree, parent and
+path set against the frozen manifest. Normal commit hooks remain enabled.
+Final commit and remote CI results are retained in revision-bound external
+receipts. These local results neither establish phone queue settlement nor
+replace the backup/restore release gate above.

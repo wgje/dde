@@ -11,9 +11,9 @@ const {
 } = require('./lib/codegraph-overlay-stability.cjs');
 const {
   CONTRACT,
-  CONTRACT_DIGEST,
   canonicalControlBytes,
 } = require('./lib/codegraph-overlay-generation-format.cjs');
+const { selectOverlaySchemaProfile } = require('./lib/codegraph-overlay-current-schema.cjs');
 
 const DEFAULT_TIMEOUT_MS = 20 * 60 * 1000;
 const GENERATOR_RESULT_PREFIX = '[codegraph-overlay] ';
@@ -53,13 +53,17 @@ function readCanonicalCurrent(currentPath) {
   }
   let current;
   try { current = JSON.parse(bytes.toString('utf8')); } catch { /* below */ }
+  let profile;
+  try { profile = selectOverlaySchemaProfile(current?.overlaySchemaDigest); } catch {
+    throw new Error('codegraph-overlay-stability-current-invalid');
+  }
   if (!exactKeys(current, CONTRACT.currentKeys) || !canonicalControlBytes(current).equals(bytes)
     || !GENERATION_ID.test(current.generationId) || !SHA256.test(current.compatibilityDigest)
     || !SHA256.test(current.manifestDigest) || !SHA256.test(current.receiptDigest)
     || !SEQUENCE.test(current.sequence) || !canonicalTimestamp(current.publishedAt)
     || current.schemaVersion !== CONTRACT.schemaVersion || current.protocol !== CONTRACT.protocol
-    || current.contractDigest !== CONTRACT_DIGEST
-    || current.overlaySchemaDigest !== CONTRACT.overlaySchemaDigest
+    || current.contractDigest !== profile.contractDigest
+    || current.overlaySchemaDigest !== profile.contract.overlaySchemaDigest
     || current.sourcePolicyDigest !== CONTRACT.sourcePolicyDigest) {
     throw new Error('codegraph-overlay-stability-current-invalid');
   }

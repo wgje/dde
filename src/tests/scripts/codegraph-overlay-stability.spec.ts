@@ -351,6 +351,67 @@ describe('CodeGraph overlay stability helper', () => {
 });
 
 describe('CodeGraph stable generation runner', () => {
+  function makeProfileRunnerFixture(profile: 'legacy' | 'metadata-v1' | 'current', overrides: Record<string, unknown> = {}) {
+    const contracts = {
+      legacy: 'codegraph-overlay-generation-v1.json',
+      'metadata-v1': 'codegraph-overlay-metadata-v1-generation.json',
+      current: 'codegraph-overlay-current-generation.json',
+    };
+    const contract = require(path.join(repoRoot, 'scripts/contracts', contracts[profile])) as {
+      overlaySchemaDigest: string; protocol: string; schemaVersion: number; sourcePolicyDigest: string;
+    };
+    const registry = require(path.join(repoRoot, 'scripts/lib/codegraph-overlay-current-schema.cjs')) as {
+      selectOverlaySchemaProfile(digest: string): { contractDigest: string };
+    };
+    const format = require(path.join(repoRoot, 'scripts/lib/codegraph-overlay-generation-format.cjs')) as {
+      canonicalControlBytes(value: unknown): Buffer;
+    };
+    const root = makeTempRoot('nanoflow-overlay-stable-profile-');
+    const generationId = 'g-' + 'd'.repeat(64);
+    const generationRoot = path.join(root, '.codegraph/nanoflow-generations');
+    const compatibility = Buffer.from('{}\n');
+    const compatibilityDigest = require('node:crypto').createHash('sha256').update(compatibility).digest('hex') as string;
+    const compatibilityPath = path.join(generationRoot, generationId, 'compatibility/nanoflow-overlay.json');
+    fs.mkdirSync(path.dirname(compatibilityPath), { recursive: true });
+    fs.writeFileSync(compatibilityPath, compatibility);
+    const current = {
+      compatibilityDigest,
+      contractDigest: registry.selectOverlaySchemaProfile(contract.overlaySchemaDigest).contractDigest,
+      generationId, manifestDigest: '1'.repeat(64), overlaySchemaDigest: contract.overlaySchemaDigest,
+      protocol: contract.protocol, publishedAt: '2026-12-01T00:00:00.000Z', receiptDigest: '3'.repeat(64),
+      schemaVersion: contract.schemaVersion, sequence: '1', sourcePolicyDigest: contract.sourcePolicyDigest,
+      ...overrides,
+    };
+    fs.writeFileSync(path.join(generationRoot, 'CURRENT.json'), format.canonicalControlBytes(current));
+    const stubGenerator = path.join(root, 'stub-generator.cjs');
+    const publication = { compatibilityDigest, generationId, sequence: '1' };
+    fs.writeFileSync(stubGenerator, 'process.stdout.write(' + JSON.stringify('[codegraph-overlay] ' + JSON.stringify(publication) + '\n') + ');\n');
+    return { root, stubGenerator, publication, compatibilityDigest };
+  }
+
+  it.each(['legacy', 'metadata-v1', 'current'] as const)('reads the registered %s profile without rebinding its identity', async profile => {
+    const fixture = makeProfileRunnerFixture(profile);
+    const result = await loadRunner().runStableGenerator({
+      root: fixture.root, generatorPath: fixture.stubGenerator,
+      outputPath: path.join(fixture.root, 'overlay.json'), stdio: 'pipe', timeoutMs: 5_000,
+    });
+    expect(result.publication).toEqual(fixture.publication);
+    expect(result.output.sha256).toBe(fixture.compatibilityDigest);
+  });
+
+  it.each([
+    ['unregistered schema', { overlaySchemaDigest: 'f'.repeat(64) }],
+    ['mismatched contract', { contractDigest: '0'.repeat(64) }],
+    ['mismatched source policy', { sourcePolicyDigest: '0'.repeat(64) }],
+    ['unregistered key', { canary: true }],
+  ] as const)('rejects a CURRENT with %s before accepting publication', async (_label, overrides) => {
+    const fixture = makeProfileRunnerFixture('current', overrides);
+    await expect(loadRunner().runStableGenerator({
+      root: fixture.root, generatorPath: fixture.stubGenerator,
+      outputPath: path.join(fixture.root, 'overlay.json'), stdio: 'pipe', timeoutMs: 5_000,
+    })).rejects.toThrow('codegraph-overlay-stability-current-invalid');
+  });
+
   it('runs one bounded generator participant and records plan, token, and output digests', async () => {
     const root = makeTempRoot('nanoflow-overlay-stable-runner-');
     const outputPath = path.join(root, '.codegraph', 'nanoflow-overlay.json');

@@ -6937,11 +6937,11 @@ function extractContextPackSourceBlockFiles(text) {
   return [...files];
 }
 
-function extractContextPackSourceBlockFile(blockOrHeader) {
+function extractContextPackSourceBlockFile(blockOrHeader, { preserveCase = false } = {}) {
   const markdownHeader = /^####\s+(.+)$/m.exec(String(blockOrHeader ?? ''))?.[1];
   const nativeBoldHeader = /^\*\*`([^`]+)`\*\*/m.exec(String(blockOrHeader ?? ''))?.[1];
   const text = markdownHeader ?? nativeBoldHeader ?? String(blockOrHeader ?? '');
-  return extractSearchPathFromText(text);
+  return extractSearchPathFromText(text, { preserveCase });
 }
 
 function summarizeContextPackSourceOrdering(text, rawQuery = '', nodes = [], matches = []) {
@@ -7593,7 +7593,7 @@ function rankContextPackSourceFileEntries(nodes, rawQuery = '', matches = []) {
   for (const [filePath, groupedNodes] of groupContextPackSourceEvidenceByFile(nodes, matches)) {
     if (!filePath || filePath === '(unknown)') continue;
     const normalizedFilePath = normalizeSearchPath(filePath);
-    if (!normalizedFilePath || !isRenderableContextPackSourcePath(normalizedFilePath)) continue;
+    if (!normalizedFilePath || !isRenderableContextPackSourcePath(filePath)) continue;
     files.set(normalizedFilePath, {
       filePath,
       normalizedFilePath,
@@ -7719,9 +7719,9 @@ function scoreContextPackSourceBlockFiles(text, rawQuery = '', queryTerms = quer
   const chunks = splitContextPackSourceBlockChunks(text.slice(sourceSection.blocksStart, sourceSection.end));
   return chunks
     .map((chunk, index) => {
-      const filePath = extractContextPackSourceBlockFile(chunk);
+      const filePath = extractContextPackSourceBlockFile(chunk, { preserveCase: true });
       const normalizedFilePath = normalizeSearchPath(filePath);
-      if (!normalizedFilePath || !isRenderableContextPackSourcePath(normalizedFilePath)) {
+      if (!normalizedFilePath || !isRenderableContextPackSourcePath(filePath)) {
         return null;
       }
       const pathScore = scorePathTermMatch(filePath, queryTerms);
@@ -7942,7 +7942,7 @@ function scoreContextPackMatchFiles(matches, queryTerms) {
   matches.forEach((match, index) => {
     const filePath = readContextPackMatchFile(match);
     const normalizedFilePath = normalizeSearchPath(filePath);
-    if (!normalizedFilePath || !isRenderableContextPackSourcePath(normalizedFilePath)) return;
+    if (!normalizedFilePath || !isRenderableContextPackSourcePath(filePath)) return;
     const explicitPathScore = scorePathTermMatch(filePath, queryTerms);
     const matchScore = Number.isFinite(Number(match?.score)) ? Number(match.score) : 0;
     const kindScore = scoreContextPackMatchKind(match?.kind);
@@ -7964,8 +7964,9 @@ function scoreContextPackMatchFiles(matches, queryTerms) {
 function scoreContextPackNodeFiles(nodes, queryTerms) {
   const scores = new Map();
   nodes.forEach((node, index) => {
-    const normalizedFilePath = normalizeSearchPath(node?.filePath);
-    if (!normalizedFilePath || !isRenderableContextPackSourcePath(normalizedFilePath)) return;
+    const filePath = node?.filePath;
+    const normalizedFilePath = normalizeSearchPath(filePath);
+    if (!normalizedFilePath || !isRenderableContextPackSourcePath(filePath)) return;
     const pathScore = scorePathTermMatch(node.filePath, queryTerms);
     const symbolScore = scoreContextPackSourceFileSymbols([node], queryTerms);
     const kindScore = scoreContextPackNodeKind(node?.kind);
@@ -8053,7 +8054,7 @@ function groupContextPackSourceEvidenceByFile(nodes, matches = []) {
 function appendContextPackSourceEvidence(byFile, filePath, node) {
   if (!node) return;
   const normalizedFilePath = normalizeSearchPath(filePath);
-  if (!normalizedFilePath || !isRenderableContextPackSourcePath(normalizedFilePath)) return;
+  if (!normalizedFilePath || !isRenderableContextPackSourcePath(filePath)) return;
   const group = byFile.get(filePath) ?? [];
   if (!group.some(existing => isSameContextPackSourceEvidence(existing, node, filePath))) {
     group.push(node);
@@ -8677,7 +8678,7 @@ function contextPackBaseMetadataLineFilterDecision(
   hasSpecializedSourceAlternative = false,
 ) {
   const lineText = String(line ?? '');
-  const explicitFilePath = extractSearchPathFromText(lineText);
+  const explicitFilePath = extractSearchPathFromText(lineText, { preserveCase: true });
   if (explicitFilePath && isRenderableContextPackSourcePath(explicitFilePath)) {
     const pathDecision = contextPackBaseMetadataPathFilterDecision(
       explicitFilePath,
@@ -8967,6 +8968,26 @@ function normalizeSearchPath(value) {
   return normalized;
 }
 
+function normalizeContextPackSourcePath(value) {
+  // Filesystem admission must retain source spelling; matching keys are normalized separately.
+  let normalized = String(value ?? '')
+    .trim()
+    .replace(/^['"`]+|['"`]+$/g, '')
+    .replace(/\\/g, '/')
+    .replace(CONTEXT_PACK_SOURCE_EXTENSION_WITH_LINE_RE, '$1')
+    .replace(/^\.\//, '');
+  const sourceRoot = String(projectRoot ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  const rootPrefix = `${sourceRoot}/`;
+  const inputPrefix = normalized.slice(0, rootPrefix.length);
+  if (sourceRoot && (
+    inputPrefix === rootPrefix
+    || (process.platform === 'win32' && inputPrefix.toLowerCase() === rootPrefix.toLowerCase())
+  )) {
+    normalized = normalized.slice(rootPrefix.length);
+  }
+  return normalized;
+}
+
 function scorePathSegmentCoverage(pathLike, querySegmentSet, fullCoverageScore) {
   const segments = searchPathSignalSegments(pathLike);
   if (segments.length < 2) return 0;
@@ -8995,7 +9016,8 @@ function splitSearchSignalSegments(value) {
     .filter(Boolean);
 }
 
-function extractSearchPathFromText(value) {
+function extractSearchPathFromText(value, { preserveCase = false } = {}) {
+  const normalizePath = preserveCase ? normalizeContextPackSourcePath : normalizeSearchPath;
   const text = String(value ?? '')
     .trim()
     .replace(/^-\s+/, '')
@@ -9006,18 +9028,19 @@ function extractSearchPathFromText(value) {
     'i',
   ).exec(text);
   if (parenthesizedPathMatch) {
-    return normalizeSearchPath(parenthesizedPathMatch[1]);
+    return normalizePath(parenthesizedPathMatch[1]);
   }
   const extensionMatch = CONTEXT_PACK_SOURCE_EXTENSION_IN_TEXT_RE.exec(text);
   if (extensionMatch) {
     const end = extensionMatch.index + extensionMatch[0].length;
-    return normalizeSearchPath(text.slice(0, end).replace(/^['"`]+|['"`]+$/g, ''));
+    return normalizePath(text.slice(0, end).replace(/^['"`]+|['"`]+$/g, ''));
   }
-  return normalizeSearchPath(text.split(/\s+—|\r?\n/)[0]);
+  return normalizePath(text.split(/\s+—|\r?\n/)[0]);
 }
 
 function isRenderableContextPackSourcePath(filePath) {
-  const normalized = normalizeSearchPath(filePath);
+  const sourcePath = normalizeContextPackSourcePath(filePath);
+  const normalized = normalizeSearchPath(sourcePath);
   if (!normalized || normalized === '(unknown)') {
     return false;
   }
@@ -9033,7 +9056,7 @@ function isRenderableContextPackSourcePath(filePath) {
   if (!CONTEXT_PACK_SOURCE_EXTENSION_RE.test(normalized)) {
     return false;
   }
-  const absolutePath = resolveProjectFilePath(normalized);
+  const absolutePath = resolveProjectFilePath(sourcePath);
   if (!absolutePath) {
     return false;
   }
@@ -9730,7 +9753,7 @@ function mergeContextPackSourceEvidenceNodes(nodes = [], codeBlocks = []) {
   const append = (node) => {
     if (!node || typeof node !== 'object') return;
     const filePath = normalizeSearchPath(node.filePath);
-    if (!filePath || !isRenderableContextPackSourcePath(filePath)) return;
+    if (!filePath || !isRenderableContextPackSourcePath(node.filePath)) return;
     const key = [
       filePath,
       node.kind ?? '',

@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "protocol": "codegraph-overlay-generation-v1",
   "sourcePolicyDigest": "ca78ea5e17d32399faac676bcab26fc1d7f48186a89792774d37a6b8549d0ca3",
-  "overlaySchemaDigest": "0dae4d7baf14efa400f35bcfca3e23f3fa9da97f520611b9de29dc67df40e26b",
+  "overlaySchemaDigest": "10de5b7e89f344a19ef5df869765128aa254e641b2e4b4fac5c9eeef9bf17c58",
   "patterns": {
     "generationId": "^g-[a-f0-9]{64}$",
     "sequence": "^[1-9][0-9]{0,19}$",
@@ -14,7 +14,7 @@
     "recordBytes": 262144,
     "arrayCount": 1024,
     "shardCount": 4096,
-    "generationBytes": 536870912,
+    "generationBytes": 671088640,
     "pathCharacters": 240
   },
   "paths": {
