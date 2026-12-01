@@ -51,6 +51,33 @@ export function computeViewBox(
   };
 }
 
+/** Expand the final zoomed map continuously, keeping the real viewport clear of its edges. */
+export function containMinimapViewport(
+  view: MinimapWorldRect,
+  viewport: MinimapWorldRect | null,
+  elW: number,
+  elH: number,
+): MinimapWorldRect {
+  if (!viewport) return view;
+  const pixelsPerWorld = Math.min((elW > 0 ? elW : 1) / view.w, (elH > 0 ? elH : 1) / view.h);
+  const margin = Math.min(6 / pixelsPerWorld, view.w / 4, view.h / 4);
+  const cx = view.x + view.w / 2;
+  const cy = view.y + view.h / 2;
+  const innerHalfW = view.w / 2 - margin;
+  const innerHalfH = view.h / 2 - margin;
+  const expansion = Math.max(
+    1,
+    (cx - viewport.x) / innerHalfW,
+    (viewport.x + viewport.w - cx) / innerHalfW,
+    (cy - viewport.y) / innerHalfH,
+    (viewport.y + viewport.h - cy) / innerHalfH,
+  );
+  if (expansion === 1) return view;
+  const w = view.w * expansion;
+  const h = view.h * expansion;
+  return { x: cx - w / 2, y: cy - h / 2, w, h };
+}
+
 export type MinimapFrameHandle = {
   id: number;
   kind: 'raf' | 'timeout';
