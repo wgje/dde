@@ -43,4 +43,25 @@ describe('mobile dock transparent preview', () => {
     expect(fixture.componentInstance.entries().filter(entry=>entry.status==='focusing')).toHaveLength(1);
     expect(fixture.nativeElement.querySelector('[data-testid="dock-v3-mobile-task-drawer"]')).toBeNull();fixture.destroy();
   });
+  it('separates a press from a drag and keeps the expanded result directly reviewable',async()=>{
+    const fixture=await render('mobile-open');
+    const drawer=fixture.debugElement.query(By.directive(DockMobileDrawerComponent)).componentInstance as DockMobileDrawerComponent;
+    const handle=fixture.nativeElement.querySelector('[data-testid="dock-v3-mobile-drawer-handle"]') as HTMLButtonElement;
+    const pointer=(type:string,clientY:number):Event=>{
+      const event=new Event(type,{bubbles:true,cancelable:true});
+      Object.defineProperties(event,{pointerId:{value:12},pointerType:{value:'touch'},button:{value:0},clientY:{value:clientY}});
+      return event;
+    };
+    handle.dispatchEvent(pointer('pointerdown',100));fixture.detectChanges();
+    expect(drawer.handlePressed()).toBe(true);expect(drawer.sheetDragging()).toBe(false);
+    handle.dispatchEvent(pointer('pointerup',100));fixture.detectChanges();
+    expect(drawer.handlePressed()).toBe(false);expect(drawer.sheetExpanded()).toBe(false);
+    handle.dispatchEvent(pointer('pointerdown',100));handle.dispatchEvent(pointer('pointermove',95));fixture.detectChanges();
+    expect(drawer.sheetDragging()).toBe(false);
+    handle.dispatchEvent(pointer('pointermove',90));fixture.detectChanges();
+    expect(drawer.sheetDragging()).toBe(true);expect(drawer.sheetDragOffset()).toBeLessThan(0);
+    handle.dispatchEvent(pointer('pointerup',20));fixture.detectChanges();
+    expect(drawer.sheetDragging()).toBe(false);expect(drawer.sheetExpanded()).toBe(true);
+    expect(fixture.nativeElement.querySelector('.sheet-expanded')).not.toBeNull();fixture.destroy();
+  });
 });
