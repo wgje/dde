@@ -35,6 +35,7 @@ import {
   LEGACY_UNKNOWN_OWNER_USER_ID,
   advanceStoredConflictLocalHandoff,
   deleteCompletedStoredConflictLocalHandoff,
+  createProjectConflictRecordFingerprint,
   getConflictFallbackKey,
   getScopedConflictId,
   isConflictRecordVisible,
@@ -74,6 +75,15 @@ const STORE_NAME = 'conflicts';
 
 interface ConflictStorageMutationOptions {
   restoreWriterContinuation?: boolean;
+}
+
+interface ConflictDeleteOptions extends ConflictStorageMutationOptions {
+  /**
+   * The exact conflict last shown to the user. When supplied, the record is
+   * compared with the durable state inside the same IndexedDB transaction and
+   * newer evidence is retained.
+   */
+  expectedRecord?: ConflictRecord;
 }
 
 @Injectable({
@@ -574,12 +584,12 @@ export class ConflictStorageService {
   async deleteConflict(
     projectId: string,
     ownerUserId?: string | null,
-    options: ConflictStorageMutationOptions = {},
+    options: ConflictDeleteOptions = {},
   ): Promise<boolean> {
     const writerOwnerUserId = ownerUserId ?? this.getCurrentOwnerUserId();
     return this.runConflictWriter(
       writerOwnerUserId,
-      () => this.deleteConflictUntracked(projectId, ownerUserId),
+      () => this.deleteConflictUntracked(projectId, ownerUserId, options.expectedRecord),
       options.restoreWriterContinuation === true,
     );
   }
@@ -587,62 +597,123 @@ export class ConflictStorageService {
   private async deleteConflictUntracked(
     projectId: string,
     ownerUserId?: string | null,
+    expectedRecord?: ConflictRecord,
   ): Promise<boolean> {
+    const explicitOwnerUserId = typeof ownerUserId === 'string' && ownerUserId.length > 0
+      ? ownerUserId
+      : undefined;
+    const fallbackOwnerUserId = explicitOwnerUserId ?? this.getCurrentOwnerUserId();
+    const expectedFingerprint = expectedRecord
+      ? createProjectConflictRecordFingerprint(expectedRecord)
+      : null;
     try {
       const db = await this.getDb();
-      const explicitOwnerUserId = typeof ownerUserId === 'string' && ownerUserId.length > 0
-        ? ownerUserId
-        : undefined;
       const bypassVisibility = explicitOwnerUserId !== undefined
         && explicitOwnerUserId !== this.getCurrentOwnerUserId();
 
-      return new Promise((resolve, reject) => {
+      return await new Promise<boolean>(resolve => {
+        let settled = false;
+        let outcome = false;
+        let clearFallback = false;
+        let resolvedOwnerUserId = fallbackOwnerUserId;
+        let fallbackFingerprintAtRead: string | null = null;
+        const finish = (value: boolean): void => {
+          if (settled) return;
+          settled = true;
+          resolve(value);
+        };
         const transaction = db.transaction([STORE_NAME], 'readwrite');
         const store = transaction.objectStore(STORE_NAME);
         const scopedId = this.getScopedId(projectId, explicitOwnerUserId);
+        const readFallback = (): ConflictRecord | null => this.fallbackLoadFromLocalStorage(
+          projectId,
+          fallbackOwnerUserId,
+          { bypassVisibility: bypassVisibility },
+        );
+        const fallbackMatchesExpected = (fallback: ConflictRecord | null): boolean => (
+          expectedFingerprint === null
+          || (!!fallback && createProjectConflictRecordFingerprint(fallback) === expectedFingerprint)
+        );
 
-        const getRequest = store.get(scopedId);
-        getRequest.onsuccess = () => {
-          const record = getRequest.result as StoredConflictRecord | null;
-          if (!record) {
-            resolve(this.deleteFallbackConflict(projectId, explicitOwnerUserId ?? undefined));
-            return;
-          }
-
-          const resolvedOwnerUserId = explicitOwnerUserId ?? this.resolveLegacyConflictOwnerUserId(record);
-          const canDelete = bypassVisibility || this.isRecordVisible(record);
-
-          if (!canDelete) {
-            resolve(this.deleteFallbackConflict(projectId, explicitOwnerUserId ?? undefined));
-            return;
-          }
-
-          const deleteRequest = store.delete(scopedId);
-          deleteRequest.onsuccess = () => {
-            this.logger.info('冲突数据已从隔离区移除', { projectId, ownerUserId: resolvedOwnerUserId });
-            // 同时清理可能存在的 localStorage 降级数据
+        transaction.oncomplete = () => {
+          if (!outcome) return finish(false);
+          if (clearFallback) {
+            const currentFallback = readFallback();
+            if (!fallbackMatchesExpected(currentFallback)
+              || (fallbackFingerprintAtRead !== null
+                && (!currentFallback
+                  || createProjectConflictRecordFingerprint(currentFallback) !== fallbackFingerprintAtRead))) {
+              return finish(false);
+            }
             this.clearLocalStorageFallback(projectId, {
               ownerUserId: resolvedOwnerUserId,
               includeLegacyKey: resolvedOwnerUserId === LEGACY_UNKNOWN_OWNER_USER_ID,
             });
-            // 刷新冲突计数
-            void this.refreshConflictCount();
-            resolve(true);
-          };
+            if (this.fallbackLoadFromLocalStorage(projectId, fallbackOwnerUserId, {
+              bypassVisibility: bypassVisibility,
+            })) {
+              void this.refreshConflictCount();
+              return finish(false);
+            }
+          }
+          void this.refreshConflictCount();
+          finish(true);
+        };
+        transaction.onerror = () => finish(false);
+        transaction.onabort = () => finish(false);
 
-          deleteRequest.onerror = () => {
-            this.logger.error('删除冲突数据失败', deleteRequest.error);
-            reject(deleteRequest.error);
+        const getRequest = store.get(scopedId);
+        getRequest.onsuccess = () => {
+          const record = getRequest.result as StoredConflictRecord | null;
+          const fallbackRecord = readFallback();
+          fallbackFingerprintAtRead = fallbackRecord
+            ? createProjectConflictRecordFingerprint(fallbackRecord)
+            : null;
+          if (!record) {
+            if (expectedFingerprint !== null) {
+              outcome = !fallbackRecord || fallbackMatchesExpected(fallbackRecord);
+              if (!outcome) return;
+              clearFallback = !!fallbackRecord;
+              resolvedOwnerUserId = fallbackOwnerUserId;
+              return;
+            }
+            outcome = !!fallbackRecord;
+            clearFallback = !!fallbackRecord;
+            resolvedOwnerUserId = fallbackOwnerUserId;
+            return;
+          }
+
+          resolvedOwnerUserId = explicitOwnerUserId ?? this.resolveLegacyConflictOwnerUserId(record);
+          const canDelete = bypassVisibility || this.isRecordVisible(record);
+
+          if (!canDelete) {
+            outcome = explicitOwnerUserId === undefined && !!fallbackRecord;
+            clearFallback = outcome;
+            return;
+          }
+
+          if (expectedFingerprint !== null) {
+            const durableRecord = this.mergeConflictStorageSources(record, fallbackRecord);
+            if (!durableRecord
+              || createProjectConflictRecordFingerprint(durableRecord) !== expectedFingerprint) {
+              outcome = false;
+              return;
+            }
+          }
+
+          const deleteRequest = store.delete(scopedId);
+          deleteRequest.onsuccess = () => {
+            outcome = true;
+            clearFallback = !!fallbackRecord;
           };
+          deleteRequest.onerror = () => finish(false);
         };
 
-        getRequest.onerror = () => {
-          this.logger.error('读取待删除冲突数据失败', getRequest.error);
-          reject(getRequest.error);
-        };
+        getRequest.onerror = () => finish(false);
       });
     } catch (e) {
       this.logger.error('删除冲突数据时发生异常', e);
+      if (expectedRecord) return false;
       return this.deleteFallbackConflict(projectId, ownerUserId ?? undefined);
     }
   }

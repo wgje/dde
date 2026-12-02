@@ -12,8 +12,8 @@ describe('ActionQueueFrozenRetryController', () => {
     success(title: string, message: string): void;
   };
   let queueFrozen = true;
-  let saveQueueToStorage: () => void;
-  let saveQueueToStorageMock: ReturnType<typeof vi.fn<() => void>>;
+  let saveQueueToStorage: () => void | Promise<void>;
+  let saveQueueToStorageMock: ReturnType<typeof vi.fn<() => void | Promise<void>>>;
   let controller: ActionQueueFrozenRetryController;
 
   beforeEach(() => {
@@ -27,7 +27,7 @@ describe('ActionQueueFrozenRetryController', () => {
       success: vi.fn(),
     };
     queueFrozen = true;
-    saveQueueToStorageMock = vi.fn<() => void>();
+    saveQueueToStorageMock = vi.fn<() => void | Promise<void>>();
     saveQueueToStorage = saveQueueToStorageMock;
     controller = new ActionQueueFrozenRetryController({
       logger,
@@ -127,6 +127,54 @@ describe('ActionQueueFrozenRetryController', () => {
     vi.advanceTimersByTime(1000);
 
     expect(saveQueueToStorage).toHaveBeenCalledTimes(1);
+  });
+
+  it('localStorage 不可写时仍应尝试真实保存路径的 IndexedDB 回退', () => {
+    vi.spyOn(localStorage, 'setItem').mockImplementation(() => { throw new Error('mirror unavailable'); });
+    saveQueueToStorageMock.mockImplementationOnce(() => { queueFrozen = false; });
+    controller.start();
+    vi.advanceTimersByTime(100);
+    expect(saveQueueToStorage).toHaveBeenCalledOnce();
+    expect(toast.success).toHaveBeenCalledOnce();
+  });
+
+  it('异步 durable 写入完成前不应提示恢复或启动重叠重试', async () => {
+    let finish!: () => void;
+    saveQueueToStorageMock.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    controller.start();
+    vi.advanceTimersByTime(100);
+    controller.start();
+    vi.advanceTimersByTime(1000);
+    expect(saveQueueToStorage).toHaveBeenCalledTimes(1);
+    expect(toast.success).not.toHaveBeenCalled();
+    queueFrozen = false;
+    finish();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(toast.success).toHaveBeenCalledTimes(1);
+    expect(saveQueueToStorage).toHaveBeenCalledTimes(1);
+  });
+
+  it('异步写入拒绝后保持冻结并继续退避重试', async () => {
+    saveQueueToStorageMock.mockRejectedValueOnce(new Error('durable unavailable'));
+    controller.start();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(queueFrozen).toBe(true);
+    expect(toast.success).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(saveQueueToStorage).toHaveBeenCalledTimes(2);
+  });
+
+  it('stop 后迟到的异步结果不应污染重新启动的恢复尝试', async () => {
+    let finish!: () => void;
+    saveQueueToStorageMock.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    controller.start();
+    vi.advanceTimersByTime(100);
+    controller.stop();
+    controller.start();
+    finish();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(saveQueueToStorage).toHaveBeenCalledTimes(2);
+    expect(toast.success).not.toHaveBeenCalled();
   });
 
   it('达到冻结重试上限后应允许下一次 start 重新调度恢复尝试', () => {

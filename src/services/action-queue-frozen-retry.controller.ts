@@ -12,7 +12,7 @@ export interface ActionQueueFrozenRetryControllerOptions {
   logger: ActionQueueFrozenRetryLogger;
   toast: ActionQueueFrozenRetryToast;
   isQueueFrozen: () => boolean;
-  saveQueueToStorage: () => void;
+  saveQueueToStorage: () => void | Promise<void>;
   maxRetries?: number;
   baseDelayMs?: number;
   maxDelayMs?: number;
@@ -42,6 +42,7 @@ export class ActionQueueFrozenRetryController {
 
   stop(): void {
     this.retryGeneration += 1;
+    this.retryAttemptActive = false;
     if (this.retryTimer !== null) {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;
@@ -70,44 +71,43 @@ export class ActionQueueFrozenRetryController {
       if (!this.options.isQueueFrozen()) return;
 
       this.retryAttemptActive = true;
+      this.retryCount++;
+      this.safeInfo('冻结期定时重试落盘', { attempt: this.retryCount });
       try {
-        this.retryCount++;
-        this.safeInfo('冻结期定时重试落盘', { attempt: this.retryCount });
-
-        try {
-          const testKey = 'nanoflow.freeze-probe';
-          localStorage.setItem(testKey, '1');
-          localStorage.removeItem(testKey);
-
-          this.options.saveQueueToStorage();
-        } catch (_error) {
-          if (generation !== this.retryGeneration) {
-            return;
-          }
-
-          this.safeDebug('冻结期重试写入仍然失败', { attempt: this.retryCount });
-          this.scheduleNext();
-          return;
-        }
-
-        if (generation !== this.retryGeneration) {
-          return;
-        }
-
-        if (!this.options.isQueueFrozen()) {
-          this.safeInfo('存储恢复，队列自动解冻');
-          this.safeToastSuccess('存储恢复', '同步队列已自动解冻');
+        // The real persistence path owns localStorage -> IndexedDB fallback.
+        // A mirror probe must not prevent a durable-only recovery attempt.
+        const result = this.options.saveQueueToStorage();
+        if (result && typeof result.then === 'function') {
+          void result.then(
+            () => this.finishAttempt(generation),
+            () => this.finishAttempt(generation),
+          );
         } else {
-          this.scheduleNext();
+          this.finishAttempt(generation);
         }
-      } finally {
+      } catch (_error) {
+        if (generation !== this.retryGeneration) return;
         this.retryAttemptActive = false;
+        this.safeDebug('冻结期重试写入仍然失败', { attempt: this.retryCount });
+        this.scheduleNext();
       }
     }, delay);
 
     this.retryTimer = retryTimer;
   }
 
+  private finishAttempt(generation: number): void {
+    if (generation !== this.retryGeneration) {
+      return;
+    }
+    this.retryAttemptActive = false;
+    if (!this.options.isQueueFrozen()) {
+      this.safeInfo('存储恢复，队列自动解冻');
+      this.safeToastSuccess('存储恢复', '同步队列已自动解冻');
+    } else {
+      this.scheduleNext();
+    }
+  }
   private safeWarn(message: string, context?: unknown): void {
     try {
       if (context === undefined) {

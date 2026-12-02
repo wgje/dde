@@ -27,6 +27,18 @@ Do not start by changing merge logic. Establish which layer is failing:
 7. tombstone handling
 8. UI status rendering
 
+## Explicit queue snapshot settlement
+
+An explicit owner-scoped snapshot save must report success only after durable readback matches the captured full action payload, not merely after localStorage or the IndexedDB write request succeeds. A mismatch returns false to the mutation caller and retains the current owner's freeze; it must not authorize dropping the original operation. Old-owner saves still verify that owner's durable bytes, without freezing or thawing the newly active owner. Capture the candidate before awaiting storage so subsequent in-memory edits cannot change the evidence being checked.
+
+Readback equality is necessary but not sufficient for concurrent writers: a stale full replacement can overwrite another context's committed action and then read back consistently. Audit snapshot writes against the durable mutation contract as well; do not solve this by clearing queues or unconditionally unioning removed operations back into the outbox.
+
+## Conflict count without readable details
+
+A positive conflict count with an empty detail list is an unread/failed-read state, not evidence that the conflict was resolved. The dashboard keeps the conflict count and shows an explicit retry-read action; it must not choose local/cloud data or delete evidence to remove the badge. Repeated failed reads retain this state. A later successful read restores the normal comparison and resolution controls.
+
+Use the isolated real-component fixture `/#/dev-preview/dashboard/conflicts-unavailable` for the unread state and `/#/dev-preview/dashboard/conflicts` for the readable result. Each visit creates fresh in-memory state; neither URL resolves a conflict, changes durable storage, nor contacts the cloud.
+
 ## Fast Triage
 
 | Symptom | Likely layer | First evidence |
@@ -161,3 +173,11 @@ npm run test:e2e
 3. Fix the owner service, not the symptom UI.
 4. Add a regression test for the invariant.
 5. Update [../contracts/sync-contract.md](../contracts/sync-contract.md) if the invariant changes.
+
+## Frozen queue recovery and evidence export
+
+- A writable localStorage mirror does not prove durable queue recovery. Wait for the IndexedDB backup and owner-scoped readback; compare normalized complete action snapshots, not just action/operation IDs.
+- Frozen retries await asynchronous persistence without overlapping attempts. Stop invalidates late results. Retry exhaustion may be restarted by an explicit recovery attempt; a failed mirror probe must not block the real IndexedDB fallback.
+- “下载队列材料” exports queue recovery material with explicit coverage. “导出安全包” is the local evidence export for legacy review, conflicts and recovery state; deferred cloud coverage remains explicit. Neither action resolves conflicts or clears browser storage.
+- Isolated real-component previews: `/#/dev-preview/feedback/sync-frozen`, `/#/dev-preview/feedback/sync-review`, and `/#/dev-preview/feedback/sync-exported`. The export interaction is memory-only and the result link performs no export.
+- Candidate tests and deployed assets are not proof that an existing phone queue recovered. Preserve site data and require device-bound export, loaded-build and durable readback evidence before claiming production closure.

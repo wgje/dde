@@ -20,6 +20,9 @@ import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
 import { NetworkAwarenessService } from './network-awareness.service';
 import { DeadLetterItem, OutboxSyncState, QueuedAction } from './action-queue.types';
 import { ActionQueueOwnerStorageService } from './action-queue-owner-storage.service';
+import { ConflictStorageService } from './conflict-storage.service';
+import { readOwnerScopedLegacyRetryReviewStorageValue,
+  parseLegacyRetryReviewStorageValue } from './legacy-retry-review-backup.helpers';
 import { QueueBackupService, type QueueBackupStrictUpdateResult } from './queue-backup.service';
 import { canonicalizePersistedValue } from './action-queue-identity.helpers';
 import { saveLocalQueueMirrorForOwner } from './action-queue-owner-storage-queue-persistence';
@@ -103,6 +106,7 @@ export class ActionQueueStorageService {
   private readonly networkAwareness = inject(NetworkAwarenessService);
   private readonly ownerStorage = inject(ActionQueueOwnerStorageService);
   private readonly queueBackup = inject(QueueBackupService);
+  private readonly conflictStorage = inject(ConflictStorageService, { optional: true });
   private readonly scheduler = inject(ActionQueueSchedulerService);
   private readonly deadLetterNotifier = new ActionQueueDeadLetterNotifier({
     logger: this.logger,
@@ -218,8 +222,11 @@ export class ActionQueueStorageService {
     this.storageFailureCallback = callback;
   }
 
+  private ownerRuntimeInstance: ActionQueueOwnerStorageRuntime | null = null;
+
   private ownerStorageRuntime(): ActionQueueOwnerStorageRuntime {
-    return {
+    if (this.ownerRuntimeInstance) return this.ownerRuntimeInstance;
+    this.ownerRuntimeInstance = {
       pendingActions: () => this.ctx.pendingActions(),
       setPendingActions: (queue) => this.ctx.pendingActions.set(queue),
       setQueueSize: (size) => this.ctx.queueSize.set(size),
@@ -233,6 +240,7 @@ export class ActionQueueStorageService {
       saveQueueToStorage: () => this.saveQueueToStorage(),
       requestQueueProcessing: (reason) => this.requestQueueProcessing(reason),
     };
+    return this.ownerRuntimeInstance;
   }
 
   private automaticRetryProcessing = false;
@@ -357,6 +365,7 @@ export class ActionQueueStorageService {
     this.deadLetterSize.set(state.deadLetterSize);
     this.queueFrozen.set(state.queueFrozen);
     this.queueFreezeReason.set(state.queueFreezeReason);
+    this.ownerStorage.adoptSnapshotOrigin(this.getCurrentOwnerUserId(), state.originBaseline, this.ownerStorageRuntime());
   }
 
   currentOwnerStorageStateMatches(state: ActionQueueOwnerStorageStagedState): boolean {
@@ -873,18 +882,17 @@ export class ActionQueueStorageService {
    * 保存队列到 localStorage
    * 处理 QuotaExceededError：尝试 IndexedDB 备份 → 逃生模式
    */
-  saveQueueToStorage(): void {
+  saveQueueToStorage(): void | Promise<void> {
     if (!this.canPersistCurrentOwner()) return;
     const save = () => {
       if (this.restoreBarrier.deferQueueSave()) {
         this.logger.debug('ActionQueue 恢复尚未完成，跳过 transient full-snapshot 写入');
         return;
       }
-      this.ownerStorage.saveCurrentQueueToStorage(this.ownerStorageRuntime());
+      return this.ownerStorage.saveCurrentQueueToStorage(this.ownerStorageRuntime());
     };
     if (typeof localStorage === 'undefined') {
-      save();
-      return;
+      return save();
     }
     return localBackupUiRestoreWriterQuiescence.runSync(
       this.getCurrentOwnerUserId(), 'action-queue', save,
@@ -1022,6 +1030,18 @@ export class ActionQueueStorageService {
       focusConflictArchiveStatus: 'unavailable',
     };
     try {
+      const stored = readOwnerScopedLegacyRetryReviewStorageValue(ownerUserId);
+      input.legacyRetryReview = parseLegacyRetryReviewStorageValue(stored, ownerUserId);
+      if (this.conflictStorage) {
+        input.conflicts = await this.conflictStorage.getAllConflicts();
+        input.recoveryCoverage = 'queue-materials-and-evidence';
+      }
+    } catch (error) {
+      // Queue evidence remains exportable, but the payload must say the
+      // review/conflict material could not be captured completely.
+      this.logger.warn('待核对记录或冲突证据读取失败，队列导出会明确标记覆盖范围受限', { error });
+    }
+    try {
       input.focusConflictArchives = await readFocusConflictArchiveBackupRecord(ownerUserId);
       input.focusConflictArchiveStatus = 'captured';
     } catch {
@@ -1059,6 +1079,7 @@ export class ActionQueueStorageService {
   }
 
   reset(): void {
+    this.ownerStorage.clearSnapshotOriginForOwner(this.getCurrentOwnerUserId(), this.ownerStorageRuntime());
     this.queueRestoreGeneration += 1;
     this.deadLetterRestoreGeneration += 1;
     this.restoreBarrier.reset();

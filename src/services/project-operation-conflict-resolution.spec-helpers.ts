@@ -156,7 +156,7 @@ export function registerProjectOperationConflictResolutionSpecs(
             }),
           }),
         );
-        expect(mockConflictStorage.deleteConflict).toHaveBeenCalledWith('proj-local-conflict', ownerUserId);
+        expect(mockConflictStorage.deleteConflict).toHaveBeenCalledWith('proj-local-conflict', ownerUserId, { expectedRecord: expect.objectContaining({ projectId: 'proj-local-conflict' }) });
         prepared = await preparing;
         expect(restorePrepared).toBe(true);
       } finally {

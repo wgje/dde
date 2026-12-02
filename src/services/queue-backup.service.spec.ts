@@ -351,6 +351,76 @@ describe('QueueBackupService', () => {
     expect(restored?.map(action => action.id).sort()).toEqual(['task-a', 'task-b']);
   });
 
+  it('does not let a stale full snapshot erase a later atomic action', async () => {
+    const actionA = makeAction('snapshot-a');
+    const actionB = makeAction('snapshot-b');
+    await service.backupQueue([actionA], 'user-1');
+    const baseline = await service.restoreQueueSnapshot('user-1');
+    expect(baseline?.actions).toEqual([actionA]);
+
+    await service.updateQueueStrictly('user-1', queue => [...queue, actionB]);
+    const result = await service.backupQueueSnapshotIfCurrent([actionA], 'user-1', {
+      recordFound: true,
+      actions: [actionA],
+    });
+
+    expect(result).toMatchObject({ status: 'stale', queue: [actionA, actionB] });
+    await expect(service.restoreQueue('user-1')).resolves.toEqual([actionA, actionB]);
+  });
+
+  it('commits an explicit snapshot removal only on the observed baseline', async () => {
+    const actionA = makeAction('snapshot-remove-a');
+    const actionB = makeAction('snapshot-remove-b');
+    await service.backupQueue([actionA, actionB], 'user-1');
+
+    await expect(service.backupQueueSnapshotIfCurrent([], 'user-1', {
+      recordFound: true,
+      actions: [actionA, actionB],
+    })).resolves.toMatchObject({ status: 'committed', queue: [] });
+    await expect(service.restoreQueue('user-1')).resolves.toEqual([]);
+  });
+
+  it('does not treat an atomic syncing transition as the pending baseline', async () => {
+    const baseline = makePreferenceAction('snapshot-syncing', 'default');
+    const syncing = { ...baseline, syncState: 'syncing' as const };
+    await service.backupQueue([baseline], 'user-1');
+    await service.updateQueueStrictly('user-1', () => [syncing]);
+
+    await expect(service.backupQueueSnapshotIfCurrent([baseline], 'user-1', {
+      recordFound: true,
+      actions: [baseline],
+    })).resolves.toMatchObject({ status: 'stale', queue: [syncing] });
+    await expect(service.restoreQueue('user-1')).resolves.toEqual([syncing]);
+  });
+
+  it('normalizes the observed baseline before deciding whether a snapshot is current', async () => {
+    const action = makeAction('snapshot-legacy-identity');
+    const durableAction = {
+      ...action,
+      operationId: 'legacy-operation-without-canonical-prefix',
+    };
+    await service.backupQueue([durableAction], 'user-1');
+    const stored = await service.restoreQueue('user-1');
+    if (!stored) throw new Error('expected durable snapshot');
+
+    await expect(service.backupQueueSnapshotIfCurrent(stored, 'user-1', {
+      recordFound: true,
+      actions: [durableAction],
+    })).resolves.toMatchObject({ status: 'committed', queue: stored });
+    await expect(service.restoreQueue('user-1')).resolves.toEqual(stored);
+  });
+
+  it('treats an absent baseline as different from an existing durable record', async () => {
+    const action = makeAction('snapshot-owner-record');
+    await service.backupQueue([action], 'user-1');
+
+    await expect(service.backupQueueSnapshotIfCurrent([], 'user-1', {
+      recordFound: false,
+      actions: [],
+    })).resolves.toMatchObject({ status: 'stale', queue: [action] });
+    await expect(service.restoreQueue('user-1')).resolves.toEqual([action]);
+  });
+
   it('exposes an explicit no-write decision for verified current queue state', async () => {
     const queueBackupModule = await import('./queue-backup.service');
 

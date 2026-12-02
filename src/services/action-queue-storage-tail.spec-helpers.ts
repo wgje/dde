@@ -780,8 +780,39 @@ export function registerActionQueueStoragePureHelperSpecs(
       expect(parsed.frozenState).toBe(true);
       expect(parsed.freezeReason).toBe('storage_failure');
       expect(parsed.metadata).toEqual({ version: 1, source: 'action-queue-escape' });
+      expect(JSON.parse(json)).toMatchObject({
+        legacyRetryReview: [],
+        conflicts: [],
+        recoveryCoverage: 'queue-materials-only',
+      });
     });
 
+    it('keeps review and conflict evidence in an explicitly inspectable recovery export', () => {
+      const review = {
+        item: { id: 'review-action', operationId: 'review-operation', sourceUserId: 'user-a',
+          type: 'task', operation: 'upsert', data: { id: 'task-review' } },
+        reason: 'manual review', quarantinedAt: '2026-12-01T00:00:00.000Z', ownerUserId: 'user-a',
+      };
+      const conflict = { projectId: 'project-1', reason: 'version_mismatch' };
+      const json = buildActionQueueEscapeExportJson({
+        exportedAt: '2026-12-01T00:00:00.000Z',
+        ownerUserId: 'user-a',
+        pendingActions: [],
+        deadLetterQueue: [],
+        frozenState: false,
+        freezeReason: null,
+        legacyRetryReview: [review],
+        conflicts: [conflict],
+        recoveryCoverage: 'queue-materials-and-evidence',
+      });
+      const parsed = JSON.parse(json) as {
+        legacyRetryReview: unknown[]; conflicts: unknown[]; recoveryCoverage: string;
+      };
+
+      expect(parsed.legacyRetryReview).toEqual([review]);
+      expect(parsed.conflicts).toEqual([conflict]);
+      expect(parsed.recoveryCoverage).toBe('queue-materials-and-evidence');
+    });
     it('builds filesystem-safe escape export filenames', () => {
       expect(buildActionQueueEscapeExportFilename('2026-06-15T01:02:03.000Z'))
         .toBe('nanoflow-pending-sync-2026-06-15T01-02-03.json');

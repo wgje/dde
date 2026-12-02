@@ -354,6 +354,7 @@ describe('DisasterBackupService', () => {
       replayLog: expect.any(Array),
       replayPlan: expect.any(Object),
     }));
+    expect(payload.localState?.dataSafety?.offlineCommandStore).toEqual(expect.any(Object));
   });
 
   it('buildLocalPayload should export the current owner dock snapshot', async () => {
@@ -486,6 +487,25 @@ describe('DisasterBackupService', () => {
     expect(payload.localState?.deadLetters).toEqual(deadLetters);
     expect(serialized.localState?.actionQueue).toEqual(payload.localState?.actionQueue);
     expect(serialized.localState?.deadLetters).toEqual(deadLetters);
+  });
+
+  it('safety package retains review-only evidence without replaying or consuming it', async () => {
+    const key = 'nanoflow.retry-queue.legacy-review.user-1';
+    const review = [{
+      ownerUserId: 'user-1', reason: 'stale task payload requires review',
+      quarantinedAt: '2026-12-02T00:00:00.000Z',
+      item: { id: 'review-1', operationId: 'review-operation-1', sourceUserId: 'user-1',
+        type: 'task', operation: 'upsert', retryCount: 3, createdAt: 1796169600000,
+        data: { id: 'review-task-1', content: 'retain original local content' } },
+    }];
+    const original = JSON.stringify(review);
+    localStorage.setItem(key, original);
+    const { payload, blob } = await createLocalBackupService().buildLocalBlob([createProject()], {
+      autoBackupEnabled: false, autoBackupIntervalMs: 0,
+    });
+    expect(payload.localState?.legacyRetryReview).toEqual(review);
+    expect((JSON.parse(await blob.text()) as BackupData).localState?.legacyRetryReview).toEqual(review);
+    expect(localStorage.getItem(key)).toBe(original);
   });
 
   it('roundtrips resolved project failure archives with original IDs and inspectable evidence through disaster JSON', async () => {

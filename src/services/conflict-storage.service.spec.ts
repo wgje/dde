@@ -1,6 +1,6 @@
 import { Injector, runInInjectionContext } from '@angular/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ConflictStorageService, toStoredConflictRecord } from './conflict-storage.service';
+import { ConflictStorageService, toStoredConflictRecord, type ConflictRecord } from './conflict-storage.service';
 import { LoggerService } from './logger.service';
 import { AuthService } from './auth.service';
 import { AUTH_CONFIG } from '../config/auth.config';
@@ -42,7 +42,14 @@ function createFakeConflictDb(): IDBDatabase {
           scheduleComplete();
           return record.scopedId as string;
         }),
-        get: (scopedId: string) => createIdbRequest(() => records.get(scopedId)),
+        get: (scopedId: string) => createIdbRequest(() => {
+          const record = records.get(scopedId);
+          // Defer completion until after the request success callback. This
+          // lets a matching CAS enqueue its delete before the transaction
+          // completion event, while still completing read-only mismatches.
+          queueMicrotask(scheduleComplete);
+          return record;
+        }),
         getAll: () => createIdbRequest(() => Array.from(records.values())),
         delete: (scopedId: string) => createIdbRequest(() => {
           records.delete(scopedId);
@@ -86,6 +93,35 @@ function createAbortAfterPutConflictDb(initialRecords: Record<string, unknown>[]
         index: (_name: string) => ({
           getAll: (_ownerUserId: string) => createIdbRequest(() => []),
         }),
+      };
+
+      transaction.objectStore = () => store as unknown as IDBObjectStore;
+      return transaction;
+    },
+  } as unknown as IDBDatabase;
+}
+
+function createAbortAfterDeleteConflictDb(initialRecords: Record<string, unknown>[]): IDBDatabase {
+  const records = new Map<string, Record<string, unknown>>(
+    initialRecords.map(record => [record.scopedId as string, { ...record }]),
+  );
+
+  return {
+    transaction: () => {
+      const transaction: Partial<IDBTransaction> = {};
+      const store = {
+        get: (scopedId: string) => createIdbRequest(() => records.get(scopedId)),
+        delete: (_scopedId: string) => {
+          const request: Partial<IDBRequest<undefined>> = {};
+          queueMicrotask(() => {
+            (request as { result: undefined }).result = undefined;
+            request.onsuccess?.call(request as IDBRequest<undefined>, { target: request } as Event);
+            queueMicrotask(() => {
+              transaction.onabort?.call(transaction as IDBTransaction, { target: transaction } as Event);
+            });
+          });
+          return request as IDBRequest<undefined>;
+        },
       };
 
       transaction.objectStore = () => store as unknown as IDBObjectStore;
@@ -469,6 +505,82 @@ describe('ConflictStorageService fallback isolation', () => {
     expect(localStorage.getItem('nanoflow.conflict.user-a.proj-explicit-idb')).toBeNull();
     currentUserId = 'user-a';
     expect(await service.getConflict('proj-explicit-idb')).toBeNull();
+  });
+
+  it('deleteConflict 应等待 IndexedDB 事务提交，删除请求成功后 abort 仍返回 false 且保留 fallback', async () => {
+    const record: ConflictRecord = {
+      projectId: 'proj-delete-abort',
+      ownerUserId: 'user-a',
+      localProject: { id: 'proj-delete-abort', name: '保留证据', description: '', createdDate: '2026-03-30T00:00:00.000Z', tasks: [], connections: [] },
+      conflictedAt: '2026-03-30T00:00:00.000Z',
+      localVersion: 1,
+      reason: 'version_mismatch' as const,
+      acknowledged: false,
+    };
+    vi.spyOn(service as unknown as { getDb: () => Promise<IDBDatabase> }, 'getDb')
+      .mockResolvedValue(createAbortAfterDeleteConflictDb([{ ...toStoredConflictRecord(record, 'user-a') }]));
+    localStorage.setItem(
+      'nanoflow.conflict.user-a.proj-delete-abort',
+      JSON.stringify(record),
+    );
+    const refreshSpy = vi.spyOn(service, 'refreshConflictCount');
+
+    const deleted = await service.deleteConflict(
+      'proj-delete-abort',
+      'user-a',
+      { expectedRecord: record } as never,
+    );
+
+    expect(deleted).toBe(false);
+    expect(localStorage.getItem('nanoflow.conflict.user-a.proj-delete-abort')).not.toBeNull();
+    expect(refreshSpy).not.toHaveBeenCalled();
+  });
+
+  it('deleteConflict 的 expectedRecord 应在同一 IndexedDB 事务内比较，不得删除更新的冲突', async () => {
+    const db = createFakeConflictDb();
+    vi.spyOn(service as unknown as { getDb: () => Promise<IDBDatabase> }, 'getDb').mockResolvedValue(db);
+    const baseProject = {
+      id: 'proj-delete-expected',
+      name: '旧冲突',
+      description: '',
+      createdDate: '2026-03-30T00:00:00.000Z',
+      updatedAt: '2026-03-30T00:00:00.000Z',
+      version: 1,
+      tasks: [],
+      connections: [],
+    };
+
+    await service.saveConflict({
+      projectId: 'proj-delete-expected',
+      ownerUserId: 'user-a',
+      localProject: baseProject,
+      conflictedAt: '2026-03-30T00:00:00.000Z',
+      localVersion: 1,
+      reason: 'version_mismatch',
+      acknowledged: false,
+    });
+    const expected = await service.getConflict('proj-delete-expected');
+    expect(expected).not.toBeNull();
+    await service.saveConflict({
+      projectId: 'proj-delete-expected',
+      ownerUserId: 'user-a',
+      localProject: { ...baseProject, name: '新冲突', version: 2 },
+      conflictedAt: '2026-03-30T00:01:00.000Z',
+      localVersion: 2,
+      reason: 'version_mismatch',
+      acknowledged: false,
+    });
+
+    const deleted = await service.deleteConflict(
+      'proj-delete-expected',
+      'user-a',
+      { expectedRecord: expected } as never,
+    );
+
+    expect(deleted).toBe(false);
+    expect(await service.getConflict('proj-delete-expected')).toEqual(expect.objectContaining({
+      localProject: expect.objectContaining({ name: '新冲突' }),
+    }));
   });
 
   it('IDB 可用但仅 fallback 存在时 getConflict 应回退并迁移到主存', async () => {

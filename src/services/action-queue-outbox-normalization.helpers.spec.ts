@@ -67,6 +67,19 @@ describe('action-queue-outbox-normalization.helpers', () => {
     expect(normalized.syncState).toBe('held');
     expect((normalized as typeof heldAction).localHandoff).toEqual(localHandoff);
   });
+
+  it('preserves syncing so a persistence rewrite cannot make an in-flight action mergeable', () => {
+    const syncingAction = createQueuedPreferenceAction({
+      id: 'syncing-action',
+      operationId: '33333333-3333-4333-8333-333333333333',
+      syncState: 'syncing',
+    });
+
+    const [normalized] = normalizeQueueForOutbox([syncingAction]);
+
+    expect(normalized.syncState).toBe('syncing');
+    expect(normalized.operationId).toBe(syncingAction.operationId);
+  });
 });
 
 function createQueuedPreferenceAction(

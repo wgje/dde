@@ -36,6 +36,42 @@ describe('DemoDashboardPreviewComponent', () => {
     diffDefinition.inputs = originalInputs; diffDefinition.outputs = originalOutputs;
   });
 
+  it('shows a reload exit when conflict count remains but details are unavailable', async () => {
+    const fixture = await render('conflicts-unavailable');
+    expect(fixture.debugElement.query(By.directive(DashboardModalComponent))).toBeTruthy();
+    expect(fixture.componentInstance.memory.conflictCount()).toBe(1);
+    const unavailable = fixture.nativeElement.querySelector('[data-testid="conflict-details-unavailable"]');
+    expect(unavailable).toBeTruthy();
+    expect(unavailable.textContent).toContain('不要清除站点数据');
+    const reload = unavailable.querySelector('button') as HTMLButtonElement;
+    const network = vi.spyOn(globalThis, 'fetch');
+    const storageWrite = vi.spyOn(Storage.prototype, 'setItem');
+    try {
+      reload.click();
+      await fixture.whenStable(); fixture.detectChanges();
+      expect(fixture.componentInstance.memory.conflictCount()).toBe(1);
+      expect(fixture.nativeElement.querySelector('[data-testid="conflict-details-unavailable"]')).toBeTruthy();
+      fixture.componentInstance.memory.restoreConflictReadAccess();
+      reload.click();
+      await fixture.whenStable(); fixture.detectChanges();
+      expect(fixture.nativeElement.querySelector('[data-testid="conflict-details-unavailable"]')).toBeNull();
+      expect(fixture.debugElement.query(By.directive(ConflictTaskDiffComponent))).toBeTruthy();
+      expect(fixture.componentInstance.memory.conflictCount()).toBe(1);
+      expect(network).not.toHaveBeenCalled();
+      expect(storageWrite).not.toHaveBeenCalled();
+    } finally { storageWrite.mockRestore(); network.mockRestore(); }
+  });
+
+  it('starts each unavailable preview with isolated unread conflict evidence', async () => {
+    const first = await render('conflicts-unavailable');
+    first.componentInstance.memory.restoreConflictReadAccess();
+    first.destroy();
+    TestBed.resetTestingModule();
+    const next = await render('conflicts-unavailable');
+    expect(next.nativeElement.querySelector('[data-testid="conflict-details-unavailable"]')).toBeTruthy();
+    expect(next.componentInstance.memory.conflictCount()).toBe(1);
+  });
+
   it('mounts actionable conflict provenance immediately and resolves only the memory fixture', async () => {
     const fixture = await render('conflicts');
     expect(fixture.debugElement.query(By.directive(DashboardModalComponent))).toBeTruthy();

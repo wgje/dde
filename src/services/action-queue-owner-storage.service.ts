@@ -1,3 +1,4 @@
+import { haveSameQueuedActionRestoreSnapshots } from './action-queue-restore.helpers';
 /** Owner-scoped ActionQueue 持久化协作服务，负责存储隔离、legacy 隔离与旧 owner 队列收口。 */
 import { Injectable, inject } from '@angular/core';
 import { AUTH_CONFIG } from '../config/auth.config';
@@ -36,6 +37,7 @@ import {
   saveLocalQueueMirrorForOwner,
   saveQueueSnapshotForOwner,
   settleFailedOwnerAction,
+  type ActionQueueOwnerSnapshotBaseline,
 } from './action-queue-owner-storage-queue-persistence';
 import {
   createActionQueueOwnerStorageStagingRuntime,
@@ -61,6 +63,9 @@ export class ActionQueueOwnerStorageService {
   private readonly authService = inject(AuthService);
   private readonly queueBackup = inject(QueueBackupService);
   private readonly stagingRuntimes = new WeakSet<ActionQueueOwnerStorageRuntime>();
+  /** Durable queue state from which the current runtime snapshot was derived. */
+  private readonly snapshotOrigins = new WeakMap<ActionQueueOwnerStorageRuntime, { ownerUserId: string; baseline: ActionQueueOwnerSnapshotBaseline }>();
+  private readonly ownerSnapshotOrigins = new Map<string, ActionQueueOwnerSnapshotBaseline>();
   private readonly legacyQuarantine = new ActionQueueOwnerStorageLegacyQuarantine({
     getCurrentOwnerUserId: () => this.getCurrentOwnerUserId(),
     getScopedStorageKey: (baseKey, ownerUserId) => this.getScopedStorageKey(baseKey, ownerUserId),
@@ -121,6 +126,8 @@ export class ActionQueueOwnerStorageService {
       ownerUserId: string,
       runtime: ActionQueueOwnerStorageRuntime,
     ) => this.restoreQueueSnapshotFromBackup(ownerUserId, runtime),
+    rememberSnapshotOrigin: (ownerUserId: string, runtime: ActionQueueOwnerStorageRuntime, baseline: { recordFound: boolean; actions: QueuedAction[] }) =>
+      this.rememberSnapshotOrigin(ownerUserId, runtime, baseline),
     handleUnrecoverableCorruptQueueSnapshot: (
       ownerUserId: string,
       snapshot: QueueSnapshot,
@@ -176,15 +183,64 @@ export class ActionQueueOwnerStorageService {
     runtime: ActionQueueOwnerStorageRuntime,
   ): Promise<boolean> {
     try {
-      await saveQueueSnapshotForOwner(ownerUserId, queue, runtime, this.queuePersistence);
-      return true;
+      const capturedQueue = structuredClone(queue);
+      const saveResult = await saveQueueSnapshotForOwner(ownerUserId, capturedQueue, runtime, this.queuePersistence, { originBaseline: this.snapshotOriginFor(runtime) });
+      if (saveResult.status === 'storage-failed') return false;
+      const persistedQueue = saveResult.queue;
+      if (ownerUserId === this.getCurrentOwnerUserId()
+        && haveSameQueuedActionRestoreSnapshots(capturedQueue, runtime.pendingActions())
+        && !haveSameQueuedActionRestoreSnapshots(capturedQueue, persistedQueue)) {
+        runtime.setPendingActions(structuredClone(persistedQueue));
+        runtime.setQueueSize(persistedQueue.length);
+        runtime.syncSentryContext();
+      }
+      const snapshot = await this.restoreQueueSnapshotFromBackup(ownerUserId, runtime);
+      if (!snapshot?.recordFound
+        || !haveSameQueuedActionRestoreSnapshots(snapshot.actions, persistedQueue)) {
+        if (ownerUserId === this.getCurrentOwnerUserId()) runtime.freezeQueueWrites('storage_failure');
+        return false;
+      }
+      this.rememberSnapshotOrigin(ownerUserId, runtime, { recordFound: true, actions: snapshot.actions });
+      if (ownerUserId === this.getCurrentOwnerUserId()
+        && haveSameQueuedActionRestoreSnapshots(persistedQueue, runtime.pendingActions())) runtime.clearQueueFreeze();
+      return saveResult.status === 'committed';
     } catch (error) {
-      this.logger.warn('持久化 owner-scoped 队列快照失败', {
-        ownerUserId,
-        error,
-      });
+      if (ownerUserId === this.getCurrentOwnerUserId()) runtime.freezeQueueWrites('storage_failure');
+      try {
+        this.logger.warn('持久化 owner-scoped 队列快照失败', { ownerUserId, error });
+      } catch {
+        // Diagnostics must not turn a failed durable save into an unhandled rejection.
+      }
       return false;
     }
+  }
+
+  private rememberSnapshotOrigin(ownerUserId: string, runtime: ActionQueueOwnerStorageRuntime, baseline: ActionQueueOwnerSnapshotBaseline): void {
+    if (ownerUserId !== this.getCurrentOwnerUserId()) return;
+    const captured = structuredClone(baseline);
+    this.snapshotOrigins.set(runtime, { ownerUserId, baseline: structuredClone(captured) });
+    if (!this.stagingRuntimes.has(runtime)) {
+      this.ownerSnapshotOrigins.set(ownerUserId, structuredClone(captured));
+    }
+  }
+
+  private snapshotOriginFor(runtime: ActionQueueOwnerStorageRuntime): ActionQueueOwnerSnapshotBaseline | undefined {
+    const currentOwner = this.getCurrentOwnerUserId();
+    const runtimeOrigin = this.snapshotOrigins.get(runtime);
+    if (runtimeOrigin?.ownerUserId === currentOwner) return structuredClone(runtimeOrigin.baseline);
+    const ownerBaseline = this.ownerSnapshotOrigins.get(currentOwner);
+    return ownerBaseline ? structuredClone(ownerBaseline) : undefined;
+  }
+
+  adoptSnapshotOrigin(ownerUserId: string, baseline: { recordFound: boolean; actions: readonly QueuedAction[] } | undefined, runtime: ActionQueueOwnerStorageRuntime): void {
+    if (!baseline) return;
+    this.rememberSnapshotOrigin(ownerUserId, runtime, { recordFound: baseline.recordFound, actions: [...baseline.actions] });
+  }
+
+  clearSnapshotOriginForOwner(ownerUserId: string, runtime?: ActionQueueOwnerStorageRuntime): void {
+    this.ownerSnapshotOrigins.delete(ownerUserId);
+    const runtimeOrigin = runtime ? this.snapshotOrigins.get(runtime) : undefined;
+    if (runtimeOrigin?.ownerUserId === ownerUserId && runtime) this.snapshotOrigins.delete(runtime);
   }
 
   refreshQueueMirrorForOwnerAfterRestore(
@@ -232,6 +288,7 @@ export class ActionQueueOwnerStorageService {
           queue => normalizeQueueForOutbox(updater(queue)),
         ));
       if (result.status === 'committed') {
+        this.rememberSnapshotOrigin(ownerUserId, runtime, { recordFound: true, actions: result.queue });
         saveLocalQueueMirrorForOwner(ownerUserId, result.queue, runtime, this.queuePersistence);
       }
       return result;
@@ -422,43 +479,76 @@ export class ActionQueueOwnerStorageService {
     return this.queueBackup.backupQueue(queue, ownerUserId);
   }
 
-  saveCurrentQueueToStorage(runtime: ActionQueueOwnerStorageRuntime): void {
+  saveCurrentQueueToStorage(runtime: ActionQueueOwnerStorageRuntime): void | Promise<void> {
     if (typeof localStorage === 'undefined') {
-      this.handleQueueLocalStorageWriteFailure(runtime, new Error('localStorage unavailable'));
-      return;
+      return this.handleQueueLocalStorageWriteFailure(runtime, new Error('localStorage unavailable'));
     }
 
     try {
-      const queue = runtime.pendingActions();
+      const queue = structuredClone(runtime.pendingActions());
       const ownerUserId = this.getCurrentOwnerUserId();
-      writeOwnerScopedLocalStorageValue(
-        LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY,
-        this.getCurrentOwnerUserId(),
-        queue,
-        (baseKey, ownerUserId) => this.getScopedStorageKey(baseKey, ownerUserId),
-      );
-      void this.trackBackup(ownerUserId, () => this.queueBackup.backupQueue(queue, ownerUserId)).catch((error: unknown) => {
-        this.logger.warn('owner-scoped 队列已写入 localStorage，但 IndexedDB 备份镜像失败', {
+      // IndexedDB is authoritative. Persist through the runtime-bound origin
+      // baseline first; the persistence helper writes the localStorage mirror
+      // only after the CAS transaction commits and readback confirms it. A
+      // legacy test/host double without the CAS API retains the old mirror
+      // ordering solely for compatibility; production always takes the CAS path.
+      if (typeof this.queueBackup.backupQueueSnapshotIfCurrent !== 'function') {
+        writeOwnerScopedLocalStorageValue(
+          LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY,
           ownerUserId,
-          error,
+          queue,
+          (baseKey, scopedOwnerUserId) => this.getScopedStorageKey(baseKey, scopedOwnerUserId),
+        );
+        return this.trackBackup(ownerUserId, () => this.verifyDurableQueueSnapshot(ownerUserId, queue))
+          .then((durableSaved: boolean) => {
+            if (!durableSaved) return;
+            if (ownerUserId === this.getCurrentOwnerUserId()
+              && haveSameQueuedActionRestoreSnapshots(queue, runtime.pendingActions())) runtime.clearQueueFreeze();
+          });
+      }
+      return this.trackBackup(ownerUserId, () => this.persistQueueSnapshotForOwner(ownerUserId, queue, runtime))
+        .then((durableSaved: boolean) => {
+          if (!durableSaved) {
+            this.logger.warn('owner-scoped 队列镜像已写入 localStorage，但 durable 备份未验证，保持队列冻结', {
+              ownerUserId,
+            });
+            return;
+          }
+          if (ownerUserId !== this.getCurrentOwnerUserId()
+            || !haveSameQueuedActionRestoreSnapshots(queue, runtime.pendingActions())) return;
+          runtime.clearQueueFreeze();
+        })
+        .catch((error: unknown) => {
+          this.logger.warn('owner-scoped 队列已写入 localStorage，但 IndexedDB 备份校验失败，保持队列冻结', {
+            ownerUserId,
+            error,
+          });
         });
-      });
-      runtime.clearQueueFreeze();
     } catch (e: unknown) {
       const isQuotaError =
         (e instanceof DOMException && (e.name === 'QuotaExceededError' || e.code === 22)) ||
         (e instanceof Error && e.name === 'QuotaExceededError');
 
       if (isQuotaError) {
-        this.handleQueueQuotaExceeded(runtime);
-        return;
+        return this.handleQueueQuotaExceeded(runtime);
       }
 
       this.logger.warn('Failed to save action queue to storage', e);
-      this.handleQueueLocalStorageWriteFailure(runtime, e);
+      return this.handleQueueLocalStorageWriteFailure(runtime, e);
     }
   }
 
+  private async verifyDurableQueueSnapshot(ownerUserId: string, queue: QueuedAction[]): Promise<boolean> {
+    if (!await this.queueBackup.backupQueue(queue, ownerUserId)) return false;
+    // Legacy hosts/tests may expose backupQueue without durable readback. Keep
+    // that compatibility path isolated; the real QueueBackupService always has
+    // restoreQueueSnapshot and uses exact readback below.
+    if (typeof this.queueBackup.restoreQueueSnapshot !== 'function') return true;
+    if (ownerUserId !== this.getCurrentOwnerUserId()) return true;
+    const snapshot = await this.queueBackup.restoreQueueSnapshot(ownerUserId);
+    return snapshot?.recordFound === true
+      && haveSameQueuedActionRestoreSnapshots(snapshot.actions, queue);
+  }
   loadCurrentQueueFromStorage(
     restoreGeneration: number,
     restoreOwnerUserId: string,
@@ -498,7 +588,9 @@ export class ActionQueueOwnerStorageService {
     if (deadLetterOutcome !== 'ready') return { outcome: deadLetterOutcome };
     if (restoreGeneration !== getCurrentRestoreGeneration()
       || restoreOwnerUserId !== this.getCurrentOwnerUserId()) return { outcome: 'stale' };
-    return { outcome: 'ready', state: staging.capture() };
+    const state = staging.capture();
+    const originBaseline = this.snapshotOriginFor(staging.runtime);
+    return { outcome: 'ready', state: originBaseline ? { ...state, originBaseline } : state };
   }
 
   private handleUnrecoverableCorruptQueueSnapshot(
@@ -744,15 +836,15 @@ export class ActionQueueOwnerStorageService {
     return mergeResult.restoredCount;
   }
 
-  private handleQueueQuotaExceeded(runtime: ActionQueueOwnerStorageRuntime): void {
-    handleOwnerQueueQuotaExceeded(runtime, this.writeFailureDeps);
+  private handleQueueQuotaExceeded(runtime: ActionQueueOwnerStorageRuntime): Promise<void> {
+    return handleOwnerQueueQuotaExceeded(runtime, this.writeFailureDeps);
   }
 
   private handleQueueLocalStorageWriteFailure(
     runtime: ActionQueueOwnerStorageRuntime,
     error: unknown,
-  ): void {
-    handleOwnerQueueLocalStorageWriteFailure(runtime, error, this.writeFailureDeps);
+  ): Promise<void> {
+    return handleOwnerQueueLocalStorageWriteFailure(runtime, error, this.writeFailureDeps);
   }
 
   private readQueueSnapshotFromLocalStorage(ownerUserId: string): QueueSnapshot {

@@ -99,6 +99,22 @@ describe('ActionQueueStorageService', () => {
       expect(mockQueueBackupService.backupQueue).toHaveBeenCalledWith([action], 'user-a');
     });
 
+    it('saveQueueToStorage returns durable completion instead of only localStorage mirror completion', async () => {
+      const action = createMockAction();
+      ctx.pendingActions.set([action]);
+      let finish!: (saved: boolean) => void;
+      mockQueueBackupService.backupQueue.mockImplementationOnce(() => new Promise<boolean>(resolve => { finish = resolve; }));
+      let settled = false;
+      const pending = service.saveQueueToStorage();
+      expect(pending).toBeInstanceOf(Promise);
+      void Promise.resolve(pending).then(() => { settled = true; });
+      await Promise.resolve();
+      expect(settled).toBe(false);
+      finish(false);
+      await pending;
+      expect(settled).toBe(true);
+    });
+
     it('saveQueueToStorage 在 localStorage 不可用时应写入 IndexedDB 备份而不是形成内存队列', async () => {
       const action = createMockAction({ id: 'no-local-storage-action' });
       const originalLocalStorage = globalThis.localStorage;

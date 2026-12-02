@@ -121,8 +121,10 @@ function createControlledDb(initialRecord: StoredConflictRecord): {
 }
 
 async function flushRequests(): Promise<void> {
-  await Promise.resolve();
-  await Promise.resolve();
+  // Drain nested getDb -> get request -> transaction callbacks. Two turns
+  // were insufficient once the production path began awaiting the durable
+  // database handle before opening its transaction.
+  for (let i = 0; i < 8; i += 1) await Promise.resolve();
 }
 
 describe('ConflictStorageService durable local handoff reservation', () => {

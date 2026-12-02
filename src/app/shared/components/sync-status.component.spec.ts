@@ -14,6 +14,7 @@ import { LoggerService } from '../../../services/logger.service';
 import type { QueuedAction, DeadLetterItem } from '../../../services/action-queue.types';
 import { RECOVERABLE_SYNC_ERROR_MESSAGES } from '../../../config/sync.config';
 import { FocusConsoleSyncService } from '../../core/services/sync/focus-console-sync.service';
+import { DisasterBackupService } from '../../../services/disaster-backup.service';
 
 function createQueuedAction(entityType: QueuedAction['entityType']): QueuedAction {
   const now = Date.now();
@@ -78,6 +79,17 @@ describe('SyncStatusComponent', () => {
 
   const archiveRemoteFocusConflict = vi.fn();
   const readFocusSessionById = vi.fn();
+  const getProjectsWithCurrentData = vi.fn((): unknown[] => []);
+  const buildLocalBlob = vi.fn(async () => ({
+    payload: {},
+    blob: new Blob(['{}'], { type: 'application/json' }),
+    deferredCloudUserState: false,
+  }));
+  const projectStateWithCurrentData = {
+    activeProjectId,
+    getProjectsWithCurrentData,
+  };
+
   const actionQueueMock = {
     getCurrentOwnerStorageLoadState: () => ownerStorageLoadState.value,
     subscribeToOwnerStorageLoadStateChanges: (listener: () => void) => {
@@ -135,6 +147,10 @@ describe('SyncStatusComponent', () => {
     archiveRemoteFocusConflict.mockResolvedValue({ status: 'archived' });
     readFocusSessionById.mockReset();
     readFocusSessionById.mockResolvedValue({ ok: true, value: { id: 'focus-session-1', userId: 'user-1', startedAt: '2026-06-18T00:00:00.000Z', endedAt: null, updatedAt: '2026-06-18T00:01:00.000Z', snapshot: { version: 7, entries: [], focusMode: true, isDockExpanded: true, muteWaitTone: false, session: {}, dailySlots: [], suspendChainRootTaskId: null, suspendRecommendationLocked: false, pendingDecision: null, dailyResetDate: '2026-06-18', savedAt: '2026-06-18T00:01:00.000Z' } } });
+    getProjectsWithCurrentData.mockReset();
+    getProjectsWithCurrentData.mockReturnValue([]);
+    buildLocalBlob.mockReset();
+    buildLocalBlob.mockResolvedValue({ payload: {}, blob: new Blob(['{}'], { type: 'application/json' }), deferredCloudUserState: false });
 
     await TestBed.configureTestingModule({
       imports: [SyncStatusComponent],
@@ -148,9 +164,10 @@ describe('SyncStatusComponent', () => {
             resyncActiveProject: vi.fn().mockResolvedValue({ success: true, conflictDetected: false, message: 'ok' }),
           },
         },
-        { provide: ProjectStateService, useValue: { activeProjectId } },
+        { provide: ProjectStateService, useValue: projectStateWithCurrentData },
         { provide: AuthService, useValue: { currentUserId } },
         { provide: FocusConsoleSyncService, useValue: { readFocusSessionById } },
+        { provide: DisasterBackupService, useValue: { buildLocalBlob } },
         { provide: ConflictStorageService, useValue: { conflictCount, hasUnresolvedConflicts } },
         {
           provide: RetryQueueService,
@@ -337,6 +354,39 @@ describe('SyncStatusComponent', () => {
     expect(component.pendingClearTimer).toBeNull();
   });
 
+  it('legacy review 必须从安全包导出，而不是伪装成队列逃生文件', async () => {
+    legacyReviewCount.set(2);
+    fixture.componentInstance.isExpanded.set(true);
+    fixture.detectChanges();
+    const component = fixture.componentInstance;
+    const native = fixture.nativeElement as HTMLElement;
+    const safetyExport = native.querySelector(
+      '[data-testid="sync-status-export-safety-package-legacy-review"]',
+    ) as HTMLButtonElement | null;
+    expect(safetyExport).not.toBeNull();
+    expect(native.textContent).toContain('导出安全包');
+    expect(native.textContent).toContain('旧版离线同步项待核对');
+
+    const project = { id: 'project-1' };
+    getProjectsWithCurrentData.mockReturnValueOnce([project]);
+    await component.exportSafetyPackage();
+    expect(getProjectsWithCurrentData).toHaveBeenCalledOnce();
+    expect(buildLocalBlob).toHaveBeenCalledWith([project], expect.objectContaining({
+      autoBackupEnabled: false,
+    }));
+  });
+
+  it('冻结状态不能把队列镜像误报为仅在内存中', () => {
+    const embeddedFixture = TestBed.createComponent(SyncStatusComponent);
+    (embeddedFixture.componentInstance as unknown as { embedded: ReturnType<typeof signal<boolean>> }).embedded = signal(true);
+    queueFrozen.set(true);
+    queueFreezeReason.set('storage_failure');
+    pendingActions.set([createQueuedAction('project')]);
+    embeddedFixture.detectChanges();
+    const text = embeddedFixture.nativeElement.textContent as string;
+    expect(text).toContain('持久化状态尚未恢复');
+    expect(text).not.toContain('仅在内存中');
+  });
   it('应显示待人工确认的 legacy retry 数据', () => {
     legacyReviewCount.set(2);
     fixture.detectChanges();
@@ -429,7 +479,7 @@ describe('SyncStatusComponent', () => {
 
     const text = embeddedFixture.nativeElement.textContent as string;
     expect(embeddedFixture.componentInstance.isCriticalState()).toBe(true);
-    expect(text).toContain('1 个操作失败，请下载队列备份核对');
+    expect(text).toContain('1 个操作失败，请先导出队列材料（不含待核对/冲突）与安全包核对');
     expect(embeddedFixture.nativeElement.querySelector('button[title="重试"]')).not.toBeNull();
     expect(embeddedFixture.nativeElement.querySelector('[data-testid="sync-status-export-pending"]')).not.toBeNull();
   });
@@ -444,7 +494,7 @@ describe('SyncStatusComponent', () => {
 
     expect(embeddedFixture.componentInstance.detailedStatus()).toContain('quota exceeded while saving local outbox');
     expect(embeddedFixture.nativeElement.textContent).toContain('quota exceeded while saving local outbox');
-    expect(embeddedFixture.nativeElement.textContent).toContain('导出待同步数据');
+    expect(embeddedFixture.nativeElement.textContent).toContain('导出待同步队列材料');
   });
 
   it.each([false, true])('retained Focus snapshots cannot be discarded in sidebar embedded=%s', embedded => {

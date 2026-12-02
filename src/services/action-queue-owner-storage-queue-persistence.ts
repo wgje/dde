@@ -5,13 +5,19 @@ import {
 } from './action-queue-storage.helpers';
 import type { DeadLetterItem, QueuedAction } from './action-queue.types';
 import type { CategoryLogger } from './logger.service';
-import type {
-  QueueBackupProtectedHandoffReason,
-  QueueBackupService,
-  QueueBackupUpdateContext,
+import {
+  haveExactQueuedActionSnapshotState,
+  preserveQueueBackupWithoutWrite,
+  type QueueBackupProtectedHandoffReason,
+  type QueueBackupService,
+  type QueueBackupUpdateContext,
 } from './queue-backup.service';
 import type { ActionQueueOwnerStorageRuntime, QueueSnapshot } from './action-queue-owner-storage.types';
-import { mergeLoadedQueuedActionsWithBackup } from './action-queue-restore.helpers';
+import { rebaseQueueSnapshotAgainstDurable } from './action-queue-snapshot-rebase.helpers';
+import {
+  haveSameQueuedActionRestoreSnapshots,
+  mergeLoadedQueuedActionsWithBackup,
+} from './action-queue-restore.helpers';
 import { resolveAtomicMutationBaseQueue } from './action-queue-owner-storage-mutation-base.helper';
 import { normalizeQueueForOutbox } from './action-queue-outbox-normalization.helpers';
 import {
@@ -29,8 +35,13 @@ import {
   type FailedActionSettlement,
 } from './action-queue-owner-storage-failed-settlement.helpers';
 
+export interface ActionQueueOwnerSnapshotBaseline {
+  recordFound: boolean;
+  actions: QueuedAction[];
+}
+
 export interface ActionQueueOwnerQueuePersistenceDeps {
-  queueBackup: Pick<QueueBackupService, 'backupQueue'>;
+  queueBackup: Pick<QueueBackupService, 'backupQueue' | 'backupQueueSnapshotIfCurrent' | 'restoreQueueSnapshot' | 'updateQueueStrictly'>;
   logger: CategoryLogger;
   getScopedStorageKey: ActionQueueOwnerScopedStorageKeyResolver;
   invalidateLocalQueueSnapshot: (ownerUserId: string) => void;
@@ -283,58 +294,149 @@ export async function persistQueueMutationForOwner(
   );
 }
 
+export interface QueueSnapshotSaveOptions {
+  /** Durable state from which this candidate was derived. Missing means unknown origin. */
+  originBaseline?: ActionQueueOwnerSnapshotBaseline | null;
+}
+
+export interface QueueSnapshotSaveResult {
+  status: 'committed' | 'stale' | 'storage-failed';
+  queue: QueuedAction[];
+}
+
 export async function saveQueueSnapshotForOwner(
   ownerUserId: string,
   queue: QueuedAction[],
   runtime: ActionQueueOwnerStorageRuntime,
   deps: ActionQueueOwnerQueuePersistenceDeps,
-): Promise<void> {
-  let localSnapshotSaved = false;
-  if (typeof localStorage !== 'undefined') {
-    try {
-      writeOwnerScopedLocalStorageValue(
-        LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY,
-        ownerUserId,
-        queue,
-        deps.getScopedStorageKey,
-      );
-      localSnapshotSaved = true;
-    } catch (error) {
-      warnQueuePersistenceFailure(deps.logger, '保存 owner-scoped 队列快照失败，降级写入 IndexedDB 备份', {
-        ownerUserId,
-        error,
-      });
-    }
-  }
-
+  options: QueueSnapshotSaveOptions = {},
+): Promise<QueueSnapshotSaveResult> {
   let backupSucceeded = false;
+  let durableQueue = structuredClone(queue);
+  let backupStale = false;
+  let localSnapshotSaved = false;
   try {
-    backupSucceeded = await deps.queueBackup.backupQueue(queue, ownerUserId);
+    const origin = options.originBaseline;
+    // Test doubles and older embedders may not expose the CAS method yet. Keep
+    // their explicit legacy contract isolated; the production QueueBackupService
+    // always provides backupQueueSnapshotIfCurrent and therefore never reaches
+    // this branch. Legacy callers historically wrote the local mirror before
+    // the backup attempt, so retain that evidence if the backup rejects.
+    if (typeof deps.queueBackup.backupQueueSnapshotIfCurrent !== 'function') {
+      if (typeof localStorage !== 'undefined') {
+        try {
+          writeOwnerScopedLocalStorageValue(
+            LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY,
+            ownerUserId,
+            queue,
+            deps.getScopedStorageKey,
+          );
+          localSnapshotSaved = true;
+        } catch (error) {
+          warnQueuePersistenceFailure(deps.logger, '保存 owner-scoped 队列快照失败，降级写入 IndexedDB 备份', {
+            ownerUserId,
+            error,
+          });
+        }
+      }
+      backupSucceeded = await deps.queueBackup.backupQueue(queue, ownerUserId);
+    } else if (origin === undefined || origin === null) {
+      // Unknown origin may only seed an absent durable owner record, or reproduce a
+      // byte-identical durable queue. It must never replace a different queue.
+      const current = await deps.queueBackup.restoreQueueSnapshot(ownerUserId);
+      if (current === null) {
+        warnQueuePersistenceFailure(deps.logger, '无法验证未知来源快照的 durable 基线，拒绝覆盖', { ownerUserId });
+      } else if (!current.recordFound) {
+        const result = await deps.queueBackup.backupQueueSnapshotIfCurrent(queue, ownerUserId, {
+          recordFound: false,
+          actions: [],
+        });
+        backupSucceeded = result.status === 'committed';
+        backupStale = result.status === 'stale';
+        if (result.status === 'stale') durableQueue = result.queue;
+      } else if (haveExactQueuedActionSnapshotState(queue, current.actions)) {
+        const result = await deps.queueBackup.backupQueueSnapshotIfCurrent(queue, ownerUserId, {
+          recordFound: true,
+          actions: current.actions,
+        });
+        backupSucceeded = result.status === 'committed';
+        backupStale = result.status === 'stale';
+        if (result.status === 'stale') durableQueue = result.queue;
+      } else {
+        backupStale = true;
+        durableQueue = structuredClone(current.actions);
+        warnQueuePersistenceFailure(deps.logger, '未知来源快照与 durable 队列不同，拒绝覆盖', { ownerUserId });
+      }
+    } else {
+      const result = await deps.queueBackup.backupQueueSnapshotIfCurrent(queue, ownerUserId, origin);
+      backupSucceeded = result.status === 'committed';
+      backupStale = result.status === 'stale';
+      if (result.status === 'stale') durableQueue = result.queue;
+    }
   } catch (error) {
-    warnQueuePersistenceFailure(deps.logger, 'IndexedDB owner-scoped 队列备份异常，按 durable 备份失败处理', {
+    warnQueuePersistenceFailure(deps.logger, 'IndexedDB owner-scoped 队列条件备份异常，按 durable 备份失败处理', {
       ownerUserId,
       error,
     });
   }
 
-  if (!localSnapshotSaved && backupSucceeded) {
-    deps.invalidateLocalQueueSnapshot(ownerUserId);
-    return;
+  if (!backupSucceeded && backupStale) {
+    let committedQueue = durableQueue;
+    const origin = options.originBaseline;
+    if (origin) {
+      const rebase = rebaseQueueSnapshotAgainstDurable({
+        baseline: origin,
+        candidate: queue,
+        durable: durableQueue,
+      });
+      if (rebase.status === 'rebased') {
+        const strict = await deps.queueBackup.updateQueueStrictly(ownerUserId, latest =>
+          haveExactQueuedActionSnapshotState(latest, durableQueue)
+            ? rebase.queue
+            : preserveQueueBackupWithoutWrite(latest));
+        if (strict.status === 'committed') {
+          backupSucceeded = true;
+          committedQueue = strict.queue;
+          durableQueue = strict.queue;
+        } else if (strict.status === 'no-write') {
+          durableQueue = strict.queue;
+        }
+      }
+    }
+    if (!backupSucceeded) {
+      runtime.setPendingActions(structuredClone(durableQueue));
+      runtime.setQueueSize(durableQueue.length);
+      runtime.syncSentryContext();
+      warnQueuePersistenceFailure(deps.logger, 'durable 队列发生并发更新；已重基运行时并保留最新 durable 队列', { ownerUserId });
+      return { status: 'stale', queue: durableQueue };
+    }
+    queue = committedQueue;
   }
 
-  if (backupSucceeded) {
-    return;
+  if (!backupSucceeded) {
+    runtime.freezeQueueWrites('storage_failure');
+    runtime.triggerStorageFailureEscapeMode();
+    return { status: 'storage-failed', queue };
   }
 
-  if (localSnapshotSaved) {
-    warnQueuePersistenceFailure(deps.logger, 'owner-scoped 队列仅写入 localStorage，未达到 durable QueueBackup 持久化要求', {
+  // Only a committed CAS may rewrite the mirror; its removal journal derives from
+  // the durable queue that has now actually replaced the prior version.
+  if (typeof localStorage === 'undefined' || localSnapshotSaved) return { status: 'committed', queue };
+  try {
+    writeOwnerScopedLocalStorageValue(
+      LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY,
       ownerUserId,
+      queue,
+      deps.getScopedStorageKey,
+    );
+  } catch (error) {
+    warnQueuePersistenceFailure(deps.logger, 'durable 队列已提交，但 owner-scoped 镜像写入失败', {
+      ownerUserId,
+      error,
     });
+    deps.invalidateLocalQueueSnapshot(ownerUserId);
   }
-
-  runtime.freezeQueueWrites('storage_failure');
-  runtime.triggerStorageFailureEscapeMode();
-  throw new Error(`owner-scoped 队列保存失败: ${ownerUserId}`);
+  return { status: 'committed', queue };
 }
 
 export function saveLocalQueueMirrorForOwner(
