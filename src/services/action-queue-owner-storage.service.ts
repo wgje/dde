@@ -179,7 +179,12 @@ export class ActionQueueOwnerStorageService {
     try {
       await saveQueueSnapshotForOwner(ownerUserId, queue, runtime, this.queuePersistence);
       if (ownerUserId === this.getCurrentOwnerUserId()
-        && haveSameQueuedActionRestoreSnapshots(queue, runtime.pendingActions())) runtime.clearQueueFreeze();
+        && haveSameQueuedActionRestoreSnapshots(queue, runtime.pendingActions())) {
+        const snapshot = await this.queueBackup.restoreQueueSnapshot(ownerUserId);
+        if (ownerUserId === this.getCurrentOwnerUserId() && snapshot?.recordFound
+          && haveSameQueuedActionRestoreSnapshots(snapshot.actions, queue)
+          && haveSameQueuedActionRestoreSnapshots(queue, runtime.pendingActions())) runtime.clearQueueFreeze();
+      }
       return true;
     } catch (error) {
       this.logger.warn('持久化 owner-scoped 队列快照失败', {

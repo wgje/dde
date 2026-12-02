@@ -379,6 +379,15 @@ describe('ActionQueueOwnerStorageService', () => {
 
     expect(runtime.clearQueueFreeze).toHaveBeenCalledOnce();
   });
+  it('explicit snapshot save must not thaw on stale durable readback', async () => {
+    const action = createQueuedAction('explicit-save-stale');
+    const runtime = createRuntime([action]);
+    queueBackupService.backupQueue.mockResolvedValueOnce(true);
+    queueBackupService.restoreQueueSnapshot.mockResolvedValueOnce({ recordFound: true, actions: [], savedAt: new Date().toISOString() });
+    await service.persistQueueSnapshotForOwner('user-a', [action], runtime);
+    expect(runtime.clearQueueFreeze).not.toHaveBeenCalled();
+  });
+
   it('does not claim the durable queue recovered on an explicit save that only wrote localStorage', async () => {
     const action = createQueuedAction('explicit-snapshot-without-durable');
     const runtime = createRuntime([action]);
