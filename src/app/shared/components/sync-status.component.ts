@@ -335,9 +335,21 @@ export class SyncStatusComponent {
 
   readonly queueFreezeStatusText = computed(() => {
     const reason = this.queueFreezeReason();
+    if (reason === 'quota_exceeded') {
+      return '本机存储空间不足，队列已暂停写入。请先导出材料并释放空间。';
+    }
+    if (reason === 'backup_failed') {
+      return '本地镜像与 durable 备份都未确认成功，队列已暂停写入。请导出材料后重试。';
+    }
+    if (reason === 'corrupt_local_queue_snapshot') {
+      return '本地队列快照无法解析，原始数据已保留并暂停写入，需从安全包或 durable 备份核对恢复。';
+    }
+    if (reason === 'storage_failure') {
+      return '队列持久化尚未确认，队列已暂停写入。这不代表数据已丢失；请先导出队列材料和安全包。';
+    }
     return reason
-      ? `同步队列已冻结：${reason}`
-      : '同步队列已冻结，请释放存储空间';
+      ? '队列持久化状态尚未确认，队列已暂停写入。请先导出队列材料和安全包。'
+      : '同步队列已冻结，请先导出队列材料和安全包，再检查存储状态。';
   });
 
   /**

@@ -42,6 +42,58 @@ describe('action queue owner storage local helpers', () => {
     expect(warn).toHaveBeenCalledTimes(1);
   });
 
+  it('treats a storage read throw as unavailable, not as a corrupted queue snapshot', () => {
+    const storageKey = getScopedStorageKey(LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY, ownerUserId);
+    const warn = vi.fn();
+    const originalLocalStorage = globalThis.localStorage;
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        ...originalLocalStorage,
+        getItem: () => { throw new DOMException('Access denied', 'SecurityError'); },
+      },
+    });
+
+    try {
+      const snapshot = readOwnerQueueSnapshotFromLocalStorage(createOptions(warn));
+      expect(snapshot).toMatchObject({
+        found: false,
+        queue: [],
+        storageKey,
+      });
+      expect(snapshot.corrupted).toBeUndefined();
+      expect(snapshot.error).toBeUndefined();
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        value: originalLocalStorage,
+      });
+    }
+  });
+
+  it('returns an empty local dead-letter view when storage read throws without corruption evidence', () => {
+    const warn = vi.fn();
+    const originalLocalStorage = globalThis.localStorage;
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        ...originalLocalStorage,
+        getItem: () => { throw new DOMException('Access denied', 'SecurityError'); },
+      },
+    });
+
+    try {
+      expect(readOwnerDeadLetterSnapshotFromLocalStorage(createOptions(warn))).toEqual([]);
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        value: originalLocalStorage,
+      });
+    }
+  });
+
   it('returns an empty dead-letter queue when warn throws while reading invalid JSON', () => {
     const storageKey = getScopedStorageKey(LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY, ownerUserId);
     const warn = vi.fn(() => {

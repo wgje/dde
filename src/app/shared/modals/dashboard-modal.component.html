@@ -323,11 +323,24 @@
                               <span class="break-words">{{ summary.localSummary }}</span>
                             </div>
                             <div class="min-w-0">
-                              <span class="text-stone-400 dark:text-stone-500">云端：</span>
+                              <span class="text-stone-400 dark:text-stone-500">{{ summary.hasLatestRemoteSnapshot ? '最新云端：' : '云端：' }}</span>
                               <span class="break-words">{{ summary.remoteSummary }}</span>
                             </div>
                           </div>
                           <p class="mt-1 break-words text-stone-500 dark:text-stone-400">{{ summary.snapshotNote }}</p>
+                          @if (summary.historicalRemoteSummary) {
+                            <button type="button" (click)="toggleOperationEvidence(summary.id)"
+                              class="mt-1 text-[10px] font-medium text-amber-700 underline-offset-2 hover:underline dark:text-amber-300"
+                              [attr.aria-expanded]="expandedOperationEvidence().has(summary.id)">
+                              {{ expandedOperationEvidence().has(summary.id) ? '收起历史操作证据' : '展开历史操作证据' }}
+                            </button>
+                            @if (expandedOperationEvidence().has(summary.id)) {
+                              <div class="mt-1 rounded border border-amber-200 bg-amber-100/60 p-1.5 dark:border-amber-700 dark:bg-amber-900/30">
+                                <p class="text-stone-600 dark:text-stone-300">该次失败写入时的原始远端记录（不是本轮最新快照）：</p>
+                                <p class="mt-1 break-words text-stone-700 dark:text-stone-200">{{ summary.historicalRemoteSummary }}</p>
+                              </div>
+                            }
+                          }
                           <p class="mt-1 break-words text-stone-500 dark:text-stone-400" [title]="summary.conflictedAt">
                             记录于 {{ formatRelativeTime(summary.conflictedAt) }}
                             @if (summary.operationId) { <span [title]="summary.operationId"> · 操作 {{ summary.operationId.slice(0, 12) }}</span> }

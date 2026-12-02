@@ -87,6 +87,64 @@ describe('owner queue snapshot concurrency with real IndexedDB', () => {
     expect(recovered.pendingActions().map(item => item.id)).toEqual([a.id, b.id]);
   });
 
+  it('keeps a protected handoff snapshot refusal out of storage_failure escape mode', async () => {
+    const base = action('protected-handoff-snapshot');
+    const protectedAction = {
+      ...base,
+      entityType: 'project' as const,
+      entityId: 'project-protected',
+      syncState: 'held' as const,
+      localHandoff: {
+        kind: 'resolved-project-conflict' as const,
+        state: 'required' as const,
+        ownerUserId: owner,
+        projectId: 'project-protected',
+        actionId: base.id,
+        operationId: base.operationId,
+        payloadDigest: 'payload-digest',
+        conflictFingerprint: 'conflict-fingerprint',
+      },
+    } as QueuedAction;
+    await backup.backupQueue([protectedAction], owner);
+    const current = runtime([]);
+    await service.loadCurrentQueueFromStorage(1, owner, () => 1, current);
+    expect(current.pendingActions().map(item => item.id)).toEqual([protectedAction.id]);
+
+    current.setPendingActions([]);
+    await service.saveCurrentQueueToStorage(current);
+
+    expect((await backup.restoreQueue(owner))?.map(item => item.id)).toEqual([protectedAction.id]);
+    expect(current.pendingActions().map(item => item.id)).toEqual([protectedAction.id]);
+    expect(current.freezeQueueWrites).not.toHaveBeenCalledWith('storage_failure');
+    expect(current.triggerStorageFailureEscapeMode).not.toHaveBeenCalled();
+  });
+
+  it('preserves a concurrent IndexedDB queue when the localStorage global getter is denied', async () => {
+    const base = action('local-storage-denied-base');
+    const concurrent = action('local-storage-denied-concurrent');
+    const local = action('local-storage-denied-local');
+    await backup.backupQueue([base], owner);
+    const current = runtime([]);
+    await service.loadCurrentQueueFromStorage(1, owner, () => 1, current);
+    await backup.updateQueueStrictly(owner, () => [base, concurrent]);
+    current.setPendingActions([base, local]);
+
+    const storageDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      get: () => { throw new DOMException('storage access denied', 'SecurityError'); },
+    });
+    try {
+      await service.saveCurrentQueueToStorage(current);
+    } finally {
+      if (storageDescriptor) Object.defineProperty(globalThis, 'localStorage', storageDescriptor);
+      else Reflect.deleteProperty(globalThis, 'localStorage');
+    }
+
+    expect((await backup.restoreQueue(owner))?.map(item => item.id)).toEqual([base.id, concurrent.id, local.id]);
+    expect(current.freezeQueueWrites).not.toHaveBeenCalledWith('storage_failure');
+    expect(current.triggerStorageFailureEscapeMode).not.toHaveBeenCalled();
+  });
   it('does not replace an existing durable queue with an explicit snapshot of unknown origin', async () => {
     const a = action('explicit-a');
     const b = action('explicit-b');

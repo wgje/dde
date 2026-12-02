@@ -13,7 +13,9 @@ describe('real feedback safe fixtures',()=>{
  it.each(['sync-frozen','sync-review'])('exposes safety evidence export for %s without remote writes',async state=>{
   const f=await render(state);
   const text=f.nativeElement.textContent as string;
-  expect(text).toContain(state==='sync-frozen'?'持久化状态尚未恢复':'3 个旧版离线同步项待核对');
+  expect(text).toContain(state==='sync-frozen'?'队列持久化状态尚未确认':'3 个旧版离线同步项待核对');
+  if(state==='sync-frozen') { expect(text).toContain('持久化状态尚未确认');
+  expect(text).not.toContain('关闭页面可能丢失'); expect(text).not.toContain('storage_failure'); }
   expect(text).toContain('导出安全包');
   f.destroy();
  });

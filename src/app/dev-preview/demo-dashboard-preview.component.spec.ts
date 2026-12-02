@@ -83,6 +83,18 @@ describe('DemoDashboardPreviewComponent', () => {
     expect(fixture.nativeElement.textContent).toContain('1 个对象');
     expect(fixture.nativeElement.textContent).toContain('5 条记录');
     expect(fixture.nativeElement.textContent).toContain('项任务');
+    expect(fixture.nativeElement.textContent).toContain('最新云端：');
+    expect(fixture.nativeElement.textContent).toContain('云端保存的更新内容');
+    expect(fixture.nativeElement.textContent).not.toContain('历史操作时的云端记录');
+    const historyButton = Array.from(fixture.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>)
+      .find(item => item.textContent?.includes('展开历史操作证据'));
+    expect(historyButton).toBeTruthy();
+    historyButton!.click();
+    await fixture.whenStable(); fixture.detectChanges();
+    expect(fixture.nativeElement.textContent).toContain('历史操作时的云端记录');
+    expect(fixture.nativeElement.textContent).toContain('不是本轮最新快照');
+    expect(fixture.nativeElement.textContent).toContain('收起历史操作证据');
+    expect(fixture.componentInstance.memory.conflictCount()).toBe(1);
     const network = vi.spyOn(globalThis, 'fetch');
     const storageWrite = vi.spyOn(Storage.prototype, 'setItem');
     const button = Array.from(fixture.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>)

@@ -483,6 +483,7 @@ describe('DisasterBackupService', () => {
     expect(exportedActions[0]).toMatchObject({
       id: '88888888-8888-4888-8888-888888888888',
       operationId: '99999999-9999-4999-8999-999999999999',
+      payload: { task: { content: 'preserve for replay' } },
     });
     expect(payload.localState?.deadLetters).toEqual(deadLetters);
     expect(serialized.localState?.actionQueue).toEqual(payload.localState?.actionQueue);

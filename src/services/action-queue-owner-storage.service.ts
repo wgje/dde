@@ -14,6 +14,7 @@ import { trackLocalBackupUiRestoreWriterPromise } from './local-backup-ui-restor
 import type { DeadLetterItem, QueuedAction } from './action-queue.types';
 import {
   appendCappedDeadLetterItem,
+  getAccessibleLocalStorage,
   LOCAL_QUEUE_CONFIG,
   type QueueRetryError,
 } from './action-queue-storage.helpers';
@@ -153,7 +154,7 @@ export class ActionQueueOwnerStorageService {
   }
 
   private trackBackup<T>(ownerUserId: string, backup: () => Promise<T>): Promise<T> {
-    if (typeof localStorage === 'undefined') return backup();
+    if (!getAccessibleLocalStorage()) return backup();
     return trackLocalBackupUiRestoreWriterPromise(ownerUserId, 'action-queue',
       backup, { continuation: true });
   }
@@ -163,14 +164,13 @@ export class ActionQueueOwnerStorageService {
   }
 
   invalidateLocalQueueSnapshot(ownerUserId = this.getCurrentOwnerUserId()): void {
-    if (typeof localStorage === 'undefined') {
-      return;
-    }
+    const storage = getAccessibleLocalStorage();
+    if (!storage) return;
 
     try {
-      localStorage.removeItem(this.getScopedStorageKey(LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY, ownerUserId));
+      storage.removeItem(this.getScopedStorageKey(LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY, ownerUserId));
       if (ownerUserId === AUTH_CONFIG.LOCAL_MODE_USER_ID) {
-        localStorage.removeItem(LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY);
+        storage.removeItem(LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY);
       }
     } catch (error) {
       this.logger.warn('清理失效的 localStorage 队列快照失败', { ownerUserId, error });
@@ -203,6 +203,7 @@ export class ActionQueueOwnerStorageService {
       this.rememberSnapshotOrigin(ownerUserId, runtime, { recordFound: true, actions: snapshot.actions });
       if (ownerUserId === this.getCurrentOwnerUserId()
         && haveSameQueuedActionRestoreSnapshots(persistedQueue, runtime.pendingActions())) runtime.clearQueueFreeze();
+      if (saveResult.status === 'protected') return false;
       return saveResult.status === 'committed';
     } catch (error) {
       if (ownerUserId === this.getCurrentOwnerUserId()) runtime.freezeQueueWrites('storage_failure');
@@ -247,7 +248,9 @@ export class ActionQueueOwnerStorageService {
     ownerUserId: string,
     queue: QueuedAction[],
   ): boolean {
-    if (ownerUserId !== this.getCurrentOwnerUserId() || typeof localStorage === 'undefined') return false;
+    if (ownerUserId !== this.getCurrentOwnerUserId()) return false;
+    const storage = getAccessibleLocalStorage();
+    if (!storage) return false;
     try {
       const normalizedQueue = normalizeQueueForOutbox(queue);
       writeOwnerScopedLocalStorageValue(
@@ -257,7 +260,7 @@ export class ActionQueueOwnerStorageService {
         (baseKey, scopedOwnerUserId) => this.getScopedStorageKey(baseKey, scopedOwnerUserId),
       );
       const storageKey = this.getScopedStorageKey(LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY, ownerUserId);
-      return localStorage.getItem(storageKey) === JSON.stringify(normalizedQueue);
+      return storage.getItem(storageKey) === JSON.stringify(normalizedQueue);
     } catch (error) {
       try {
         this.logger.warn('恢复后刷新 owner-scoped 队列镜像失败', { ownerUserId, error });
@@ -480,10 +483,6 @@ export class ActionQueueOwnerStorageService {
   }
 
   saveCurrentQueueToStorage(runtime: ActionQueueOwnerStorageRuntime): void | Promise<void> {
-    if (typeof localStorage === 'undefined') {
-      return this.handleQueueLocalStorageWriteFailure(runtime, new Error('localStorage unavailable'));
-    }
-
     try {
       const queue = structuredClone(runtime.pendingActions());
       const ownerUserId = this.getCurrentOwnerUserId();
@@ -509,7 +508,7 @@ export class ActionQueueOwnerStorageService {
       return this.trackBackup(ownerUserId, () => this.persistQueueSnapshotForOwner(ownerUserId, queue, runtime))
         .then((durableSaved: boolean) => {
           if (!durableSaved) {
-            this.logger.warn('owner-scoped 队列镜像已写入 localStorage，但 durable 备份未验证，保持队列冻结', {
+            this.logger.warn('owner-scoped 队列全量快照未提交，保留 durable 证据并等待安全重试', {
               ownerUserId,
             });
             return;
@@ -612,7 +611,7 @@ export class ActionQueueOwnerStorageService {
 
   saveCurrentDeadLettersToStorage(runtime: ActionQueueOwnerStorageRuntime): boolean {
     const ownerUserId = this.getCurrentOwnerUserId();
-    if (typeof localStorage === 'undefined') {
+    if (!getAccessibleLocalStorage()) {
       this.backupDeadLetterSnapshotForOwner(ownerUserId, runtime.deadLetterQueue(), 'localStorage-unavailable');
       return false;
     }
@@ -637,36 +636,55 @@ export class ActionQueueOwnerStorageService {
     getCurrentRestoreGeneration: () => number, runtime: ActionQueueOwnerStorageRuntime, persistRestoredSnapshot = true,
   ): Promise<OwnerStorageRestoreOutcome> {
     let localSnapshotCorrupt = false;
-    if (typeof localStorage !== 'undefined') {
+    if (getAccessibleLocalStorage()) {
+      let saved: string | null;
       try {
-        const saved = this.loadScopedOrLegacyStorage(LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY, runtime);
-        if (!saved) {
-          return this.restoreDeadLetterBackupIntoRuntime(
-            restoreGeneration, restoreOwnerUserId, getCurrentRestoreGeneration, runtime, false,
-            persistRestoredSnapshot,
-          );
-        }
-        const queue = JSON.parse(saved) as DeadLetterItem[];
-        if (!Array.isArray(queue)) {
-          localSnapshotCorrupt = true;
-          return this.restoreDeadLetterBackupIntoRuntime(
-            restoreGeneration, restoreOwnerUserId, getCurrentRestoreGeneration, runtime, true,
-            persistRestoredSnapshot,
-          );
-        }
-        if (!this.hasArchivedFocusConflictFilter()) {
-          return Promise.resolve(this.publishLoadedDeadLetters(queue, runtime, persistRestoredSnapshot));
-        }
-        return this.loadAndPublishArchivedDeadLetters(
-          queue, restoreOwnerUserId, restoreGeneration, getCurrentRestoreGeneration,
-          runtime, persistRestoredSnapshot,
-        );
-      } catch (e) {
-        localSnapshotCorrupt = true;
-        this.logger.warn('Failed to load dead letter queue from storage; IndexedDB backup restore will still be attempted', {
-          error: e,
+        saved = this.loadScopedOrLegacyStorage(LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY, runtime);
+      } catch (error) {
+        // Storage access failures are I/O failures, not malformed dead-letter
+        // evidence. Continue with durable recovery without freezing writes.
+        this.logger.warn('Failed to read dead letter queue storage; IndexedDB backup restore will still be attempted', {
+          error,
         });
+        return this.restoreDeadLetterBackupIntoRuntime(
+          restoreGeneration, restoreOwnerUserId, getCurrentRestoreGeneration, runtime, false,
+          persistRestoredSnapshot,
+        );
       }
+      if (!saved) {
+        return this.restoreDeadLetterBackupIntoRuntime(
+          restoreGeneration, restoreOwnerUserId, getCurrentRestoreGeneration, runtime, false,
+          persistRestoredSnapshot,
+        );
+      }
+      let queue: DeadLetterItem[];
+      try {
+        queue = JSON.parse(saved) as DeadLetterItem[];
+      } catch (error) {
+        // Only an actually-read invalid payload is corruption evidence.
+        localSnapshotCorrupt = true;
+        this.logger.warn('Failed to parse dead letter queue from storage; IndexedDB backup restore will still be attempted', {
+          error,
+        });
+        return this.restoreDeadLetterBackupIntoRuntime(
+          restoreGeneration, restoreOwnerUserId, getCurrentRestoreGeneration, runtime, true,
+          persistRestoredSnapshot,
+        );
+      }
+      if (!Array.isArray(queue)) {
+        localSnapshotCorrupt = true;
+        return this.restoreDeadLetterBackupIntoRuntime(
+          restoreGeneration, restoreOwnerUserId, getCurrentRestoreGeneration, runtime, true,
+          persistRestoredSnapshot,
+        );
+      }
+      if (!this.hasArchivedFocusConflictFilter()) {
+        return Promise.resolve(this.publishLoadedDeadLetters(queue, runtime, persistRestoredSnapshot));
+      }
+      return this.loadAndPublishArchivedDeadLetters(
+        queue, restoreOwnerUserId, restoreGeneration, getCurrentRestoreGeneration,
+        runtime, persistRestoredSnapshot,
+      );
     }
     return this.restoreDeadLetterBackupIntoRuntime(
       restoreGeneration,
@@ -875,9 +893,7 @@ export class ActionQueueOwnerStorageService {
   }
 
   private saveDeadLetterSnapshotForOwner(ownerUserId: string, queue: DeadLetterItem[]): boolean {
-    if (typeof localStorage === 'undefined') {
-      return false;
-    }
+    if (!getAccessibleLocalStorage()) return false;
 
     try {
       writeOwnerScopedLocalStorageValue(

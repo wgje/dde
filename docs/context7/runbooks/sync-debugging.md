@@ -181,3 +181,10 @@ npm run test:e2e
 - “下载队列材料” exports queue recovery material with explicit coverage. “导出安全包” is the local evidence export for legacy review, conflicts and recovery state; deferred cloud coverage remains explicit. Neither action resolves conflicts or clears browser storage.
 - Isolated real-component previews: `/#/dev-preview/feedback/sync-frozen`, `/#/dev-preview/feedback/sync-review`, and `/#/dev-preview/feedback/sync-exported`. The export interaction is memory-only and the result link performs no export.
 - Candidate tests and deployed assets are not proof that an existing phone queue recovered. Preserve site data and require device-bound export, loaded-build and durable readback evidence before claiming production closure.
+
+
+## Storage read failures versus corrupt snapshots
+
+- A denied `localStorage.getItem()` is an I/O/access failure, not proof that the stored queue JSON is corrupt. Keep the original bytes untouched and attempt the owner-scoped IndexedDB restore.
+- Only a value that was successfully read and then fails structure/JSON validation is corruption evidence; preserve the source and fail closed if no valid durable copy can be restored.
+- If both the local mirror and durable IndexedDB restore fail, freeze writes and keep the queue exportable. Do not translate a single localStorage read exception into a storage-disaster claim.

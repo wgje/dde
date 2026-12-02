@@ -314,7 +314,7 @@
 	        <div class="text-[10px] text-amber-700 dark:text-amber-300 mb-1">⚠️ {{ queueFreezeStatusText() }}</div>
 	        @if (frozenQueueActionCount() > 0) {
 	          <div class="text-[10px] text-amber-600 dark:text-amber-400 mb-1">
-	            当前队列 {{ frozenQueueActionCount() }} 个操作；持久化状态尚未恢复，关闭页面可能丢失
+	            当前运行队列 {{ frozenQueueActionCount() }} 个操作；持久化状态尚未确认。请先导出材料并保留站点数据
 	          </div>
         }
         <button

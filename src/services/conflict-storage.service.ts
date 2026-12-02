@@ -59,6 +59,8 @@ import {
 import {
   countConflictFallbackForOwner,
   getAllVisibleConflictFallbackRecords,
+  getConflictFallbackStorage,
+  ConflictFallbackStorageUnavailableError,
   getConflictFallbackKeysForOwner,
   hasConflictFallbackForOwner,
   listConflictFallbackKeys,
@@ -850,7 +852,7 @@ export class ConflictStorageService {
   private fallbackSaveToLocalStorage(record: ConflictRecord): boolean {
     try {
       const key = this.getFallbackKey(record.projectId, record.ownerUserId ?? this.getCurrentOwnerUserId());
-      localStorage.setItem(key, JSON.stringify(record));
+      getConflictFallbackStorage().setItem(key, JSON.stringify(record));
       this.logger.warn('使用 localStorage 降级保存冲突数据');
       return true;
     } catch (e) {
@@ -864,9 +866,10 @@ export class ConflictStorageService {
     ownerUserId = this.getCurrentOwnerUserId(),
     options?: { bypassVisibility?: boolean }
   ): ConflictRecord | null {
+    const storage = getConflictFallbackStorage();
     try {
       const key = this.getFallbackKey(projectId, ownerUserId);
-      const data = localStorage.getItem(key);
+      const data = storage.getItem(key);
       if (data) {
         const record = JSON.parse(data) as ConflictRecord;
         if (options?.bypassVisibility) {
@@ -889,15 +892,15 @@ export class ConflictStorageService {
     options?: { includeLegacyKey?: boolean; ownerUserId?: string }
   ): void {
     try {
-      localStorage.removeItem(this.getFallbackKey(projectId, options?.ownerUserId ?? this.getCurrentOwnerUserId()));
+      const storage = getConflictFallbackStorage();
+      storage.removeItem(this.getFallbackKey(projectId, options?.ownerUserId ?? this.getCurrentOwnerUserId()));
       if (options?.includeLegacyKey) {
-        localStorage.removeItem(`${this.FALLBACK_KEY_PREFIX}${projectId}`);
+        storage.removeItem(`${this.FALLBACK_KEY_PREFIX}${projectId}`);
       }
     } catch (e) {
       this.logger.debug('清理 localStorage 失败，忽略', { projectId, error: e });
     }
   }
-
   private deleteFallbackConflict(projectId: string, ownerUserId = this.getCurrentOwnerUserId()): boolean {
     const existing = this.fallbackLoadFromLocalStorage(projectId, ownerUserId, {
       bypassVisibility: ownerUserId !== this.getCurrentOwnerUserId(),
@@ -929,6 +932,7 @@ export class ConflictStorageService {
         this.FALLBACK_KEY_PREFIX,
       );
     } catch (e) {
+      if (e instanceof ConflictFallbackStorageUnavailableError) throw e;
       this.logger.debug('读取 localStorage 冲突列表失败，返回空列表', { error: e });
       return [];
     }
@@ -938,6 +942,7 @@ export class ConflictStorageService {
     try {
       return hasConflictFallbackForOwner(this.getCurrentOwnerUserId(), this.FALLBACK_KEY_PREFIX);
     } catch (e) {
+      if (e instanceof ConflictFallbackStorageUnavailableError) throw e;
       this.logger.debug('localStorage 访问失败，返回 false', { error: e });
       return false;
     }
@@ -947,6 +952,7 @@ export class ConflictStorageService {
     try {
       return countConflictFallbackForOwner(this.getCurrentOwnerUserId(), this.FALLBACK_KEY_PREFIX);
     } catch (e) {
+      if (e instanceof ConflictFallbackStorageUnavailableError) throw e;
       this.logger.debug('localStorage 访问失败，返回 0', { error: e });
       return 0;
     }

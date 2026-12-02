@@ -188,6 +188,17 @@ describe('DashboardModalComponent conflict resolution', () => {
     }]);
     await component.loadConflicts();
     expect(component.conflictItems()[0].remoteTasks).toEqual([current]);
+    expect(component.conflictItems()[0].operationConflictSummaries[0]).toMatchObject({
+      remoteSummary: 'Current cloud task',
+      historicalRemoteSummary: 'Historical cloud task',
+      hasLatestRemoteSnapshot: true,
+    });
+    const summaryId = component.conflictItems()[0].operationConflictSummaries[0].id;
+    expect(component.expandedOperationEvidence().has(summaryId)).toBe(false);
+    component.toggleOperationEvidence(summaryId);
+    expect(component.expandedOperationEvidence().has(summaryId)).toBe(true);
+    component.toggleOperationEvidence(summaryId);
+    expect(component.expandedOperationEvidence().has(summaryId)).toBe(false);
   });
 
   it('explains missing per-attempt snapshots and separates objects from attempt history', async () => {
@@ -210,7 +221,9 @@ describe('DashboardModalComponent conflict resolution', () => {
     expect(item.operationConflictSummaries[0]).toMatchObject({
       remoteSummary: 'Current cloud task', operationId: 'attempt-1',
       conflictedAt: '2026-12-01T09:31:00.000Z',
+      hasLatestRemoteSnapshot: true,
     });
+    expect(item.operationConflictSummaries[0].historicalRemoteSummary).toBeUndefined();
     expect(item.operationConflictSummaries[0]).toHaveProperty('snapshotNote');
   });
 
