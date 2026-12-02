@@ -1,3 +1,4 @@
+import { haveSameQueuedActionRestoreSnapshots } from './action-queue-restore.helpers';
 /** Owner-scoped ActionQueue 持久化协作服务，负责存储隔离、legacy 隔离与旧 owner 队列收口。 */
 import { Injectable, inject } from '@angular/core';
 import { AUTH_CONFIG } from '../config/auth.config';
@@ -177,6 +178,8 @@ export class ActionQueueOwnerStorageService {
   ): Promise<boolean> {
     try {
       await saveQueueSnapshotForOwner(ownerUserId, queue, runtime, this.queuePersistence);
+      if (ownerUserId === this.getCurrentOwnerUserId()
+        && haveSameQueuedActionRestoreSnapshots(queue, runtime.pendingActions())) runtime.clearQueueFreeze();
       return true;
     } catch (error) {
       this.logger.warn('持久化 owner-scoped 队列快照失败', {
@@ -422,14 +425,13 @@ export class ActionQueueOwnerStorageService {
     return this.queueBackup.backupQueue(queue, ownerUserId);
   }
 
-  saveCurrentQueueToStorage(runtime: ActionQueueOwnerStorageRuntime): void {
+  saveCurrentQueueToStorage(runtime: ActionQueueOwnerStorageRuntime): void | Promise<void> {
     if (typeof localStorage === 'undefined') {
-      this.handleQueueLocalStorageWriteFailure(runtime, new Error('localStorage unavailable'));
-      return;
+      return this.handleQueueLocalStorageWriteFailure(runtime, new Error('localStorage unavailable'));
     }
 
     try {
-      const queue = runtime.pendingActions();
+      const queue = structuredClone(runtime.pendingActions());
       const ownerUserId = this.getCurrentOwnerUserId();
       writeOwnerScopedLocalStorageValue(
         LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY,
@@ -437,28 +439,48 @@ export class ActionQueueOwnerStorageService {
         queue,
         (baseKey, ownerUserId) => this.getScopedStorageKey(baseKey, ownerUserId),
       );
-      void this.trackBackup(ownerUserId, () => this.queueBackup.backupQueue(queue, ownerUserId)).catch((error: unknown) => {
-        this.logger.warn('owner-scoped 队列已写入 localStorage，但 IndexedDB 备份镜像失败', {
-          ownerUserId,
-          error,
+      // localStorage is only a mirror. Keep the freeze until an exact-IDB
+      // readback proves the durable snapshot, otherwise a failed backup can
+      // be mistaken for recovered storage.
+      return this.trackBackup(ownerUserId, () => this.verifyDurableQueueSnapshot(ownerUserId, queue))
+        .then((durableSaved: boolean) => {
+          if (!durableSaved) {
+            this.logger.warn('owner-scoped 队列镜像已写入 localStorage，但 durable 备份未验证，保持队列冻结', {
+              ownerUserId,
+            });
+            return;
+          }
+          if (ownerUserId !== this.getCurrentOwnerUserId()
+            || !haveSameQueuedActionRestoreSnapshots(queue, runtime.pendingActions())) return;
+          runtime.clearQueueFreeze();
+        })
+        .catch((error: unknown) => {
+          this.logger.warn('owner-scoped 队列已写入 localStorage，但 IndexedDB 备份校验失败，保持队列冻结', {
+            ownerUserId,
+            error,
+          });
         });
-      });
-      runtime.clearQueueFreeze();
     } catch (e: unknown) {
       const isQuotaError =
         (e instanceof DOMException && (e.name === 'QuotaExceededError' || e.code === 22)) ||
         (e instanceof Error && e.name === 'QuotaExceededError');
 
       if (isQuotaError) {
-        this.handleQueueQuotaExceeded(runtime);
-        return;
+        return this.handleQueueQuotaExceeded(runtime);
       }
 
       this.logger.warn('Failed to save action queue to storage', e);
-      this.handleQueueLocalStorageWriteFailure(runtime, e);
+      return this.handleQueueLocalStorageWriteFailure(runtime, e);
     }
   }
 
+  private async verifyDurableQueueSnapshot(ownerUserId: string, queue: QueuedAction[]): Promise<boolean> {
+    if (!await this.queueBackup.backupQueue(queue, ownerUserId)) return false;
+    if (ownerUserId !== this.getCurrentOwnerUserId()) return true;
+    const snapshot = await this.queueBackup.restoreQueueSnapshot(ownerUserId);
+    return snapshot?.recordFound === true
+      && haveSameQueuedActionRestoreSnapshots(snapshot.actions, queue);
+  }
   loadCurrentQueueFromStorage(
     restoreGeneration: number,
     restoreOwnerUserId: string,
@@ -744,15 +766,15 @@ export class ActionQueueOwnerStorageService {
     return mergeResult.restoredCount;
   }
 
-  private handleQueueQuotaExceeded(runtime: ActionQueueOwnerStorageRuntime): void {
-    handleOwnerQueueQuotaExceeded(runtime, this.writeFailureDeps);
+  private handleQueueQuotaExceeded(runtime: ActionQueueOwnerStorageRuntime): Promise<void> {
+    return handleOwnerQueueQuotaExceeded(runtime, this.writeFailureDeps);
   }
 
   private handleQueueLocalStorageWriteFailure(
     runtime: ActionQueueOwnerStorageRuntime,
     error: unknown,
-  ): void {
-    handleOwnerQueueLocalStorageWriteFailure(runtime, error, this.writeFailureDeps);
+  ): Promise<void> {
+    return handleOwnerQueueLocalStorageWriteFailure(runtime, error, this.writeFailureDeps);
   }
 
   private readQueueSnapshotFromLocalStorage(ownerUserId: string): QueueSnapshot {

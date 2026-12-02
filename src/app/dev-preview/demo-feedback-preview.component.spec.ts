@@ -6,8 +6,25 @@ import {PwaInstallPromptBannerComponent} from '../shared/components/pwa-install-
 async function render(state:string){for(const [type,names]of [[SyncStatusComponent,['compact','embedded']],[PwaInstallPromptBannerComponent,['top']]]as Array<[unknown,string[]]>){const d=(type as {ɵcmp:{inputs:Record<string,unknown>}}).ɵcmp;d.inputs={...d.inputs};for(const n of names)d.inputs[n]=[n,1,null];}await TestBed.configureTestingModule({imports:[DemoFeedbackPreviewComponent]}).compileComponents();const f=TestBed.createComponent(DemoFeedbackPreviewComponent);f.componentRef.setInput('state',state);f.detectChanges();if(!state.startsWith('parking')) await f.whenStable();f.detectChanges();return f;}
 describe('real feedback safe fixtures',()=>{
  afterEach(()=>{vi.restoreAllMocks();TestBed.resetTestingModule();});
- it.each(['sync','sync-compact','toast','toast-info','pwa','parking-reminder','parking-eviction'])('mounts ready %s without actual remote services',async state=>{const f=await render(state);expect(f.nativeElement.querySelector('[data-testid=demo-feedback-preview]')).toBeTruthy();expect(f.nativeElement.textContent.trim().length).toBeGreaterThan(0);f.destroy();});
+ it.each(['sync','sync-frozen','sync-review','sync-exported','sync-compact','toast','toast-info','pwa','parking-reminder','parking-eviction'])('mounts ready %s without actual remote services',async state=>{const f=await render(state);expect(f.nativeElement.querySelector('[data-testid=demo-feedback-preview]')).toBeTruthy();expect(f.nativeElement.textContent.trim().length).toBeGreaterThan(0);f.destroy();});
  it('real install button only executes the memory prompt',async()=>{const f=await render('pwa');const network=vi.spyOn(globalThis,'fetch');const button=Array.from(f.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>).find(b=>b.textContent?.includes('安装应用'));expect(button).toBeTruthy();button!.click();await f.whenStable();f.detectChanges();expect(f.componentInstance.memory.promptVisible()).toBe(false);expect(network).not.toHaveBeenCalled();f.destroy();});
  it('real parking action updates only the memory reminder result',async()=>{const f=await render('parking-reminder');const button=Array.from(f.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>).find(b=>b.textContent?.includes('切换到此任务'));expect(button).toBeTruthy();button!.click();await Promise.resolve();await Promise.resolve();f.detectChanges();expect(f.componentInstance.memory.result()).toContain('虚拟任务');f.destroy();});
  it('real toast action changes virtual result and dismisses',async()=>{const f=await render('toast');const button=Array.from(f.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>).find(b=>b.textContent?.includes('查看结果'));expect(button).toBeTruthy();button!.click();await f.whenStable();f.detectChanges();expect(f.componentInstance.memory.messages()).toHaveLength(0);expect(f.componentInstance.memory.result()).toContain('虚拟结果');f.destroy();});
+ it.each(['sync-frozen','sync-review'])('exposes safety evidence export for %s without remote writes',async state=>{
+  const f=await render(state);
+  const text=f.nativeElement.textContent as string;
+  expect(text).toContain(state==='sync-frozen'?'持久化状态尚未恢复':'3 个旧版离线同步项待核对');
+  expect(text).toContain('导出安全包');
+  f.destroy();
+ });
+ it('safety export acts only on memory and result link does not execute an export',async()=>{
+  const f=await render('sync-review');
+  const network=vi.spyOn(globalThis,'fetch');
+  const button=Array.from(f.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>).find(b=>b.textContent?.includes('导出安全包'))!;
+  expect(button).toBeTruthy();button.click();await f.whenStable();f.detectChanges();
+  expect(f.nativeElement.textContent).toContain('安全包导出已模拟');
+  expect(network).not.toHaveBeenCalled();f.destroy();TestBed.resetTestingModule();
+  const result=await render('sync-exported');
+  expect(result.nativeElement.textContent).toContain('未读取真实数据或下载文件');result.destroy();
+ });
 });

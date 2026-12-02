@@ -14,12 +14,12 @@ export interface ActionQueueOwnerStorageWriteFailureDeps {
 export function handleOwnerQueueQuotaExceeded(
   runtime: ActionQueueOwnerStorageRuntime,
   deps: ActionQueueOwnerStorageWriteFailureDeps,
-): void {
+): Promise<void> {
   const currentQueue = runtime.pendingActions();
   const ownerUserId = deps.getCurrentOwnerUserId();
   warnSafely(deps.logger, 'LocalStorage 配额不足，启用队列冻结保护');
   runtime.freezeQueueWrites('quota_exceeded');
-  void deps.queueBackup.backupQueue(currentQueue, ownerUserId).then(success => {
+  return deps.queueBackup.backupQueue(currentQueue, ownerUserId).then(success => {
     if (success) {
       runBackupSuccessSideEffect(deps, ownerUserId, 'invalidate-local-queue-snapshot', () => {
         deps.invalidateLocalQueueSnapshot(ownerUserId);
@@ -46,10 +46,10 @@ export function handleOwnerQueueLocalStorageWriteFailure(
   runtime: ActionQueueOwnerStorageRuntime,
   error: unknown,
   deps: ActionQueueOwnerStorageWriteFailureDeps,
-): void {
+): Promise<void> {
   const ownerUserId = deps.getCurrentOwnerUserId();
   const currentQueue = runtime.pendingActions();
-  void deps.queueBackup.backupQueue(currentQueue, ownerUserId).then(success => {
+  return deps.queueBackup.backupQueue(currentQueue, ownerUserId).then(success => {
     if (success) {
       runBackupSuccessSideEffect(deps, ownerUserId, 'invalidate-local-queue-snapshot', () => {
         deps.invalidateLocalQueueSnapshot(ownerUserId);

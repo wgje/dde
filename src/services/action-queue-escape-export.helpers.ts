@@ -15,6 +15,11 @@ export interface ActionQueueEscapeExportInput {
   ownerUserId?: string;
   focusConflictArchives?: FocusConflictArchiveRecord | null;
   focusConflictArchiveStatus?: 'captured' | 'unavailable' | 'not-captured';
+  /** Owner-scoped legacy review records retained for inspection. */
+  legacyRetryReview?: readonly unknown[];
+  /** Owner-scoped durable conflict evidence retained for inspection. */
+  conflicts?: readonly unknown[];
+  recoveryCoverage?: 'queue-materials-and-evidence' | 'queue-materials-only';
   /** Preserve colliding original/current intents for inspection without authorizing replay. */
   archiveIdentityConflict?: {
     reason: 'archive-identity-conflict'; message: string;
@@ -33,6 +38,9 @@ export function buildActionQueueEscapeExportJson(input: ActionQueueEscapeExportI
     ...(ownerUserId === undefined ? {} : { ownerUserId }),
     ...(input.focusConflictArchives === undefined ? {} : { focusConflictArchives: input.focusConflictArchives }),
     focusConflictArchiveStatus: input.focusConflictArchiveStatus ?? 'not-captured',
+    legacyRetryReview: input.legacyRetryReview ?? [],
+    conflicts: input.conflicts ?? [],
+    recoveryCoverage: input.recoveryCoverage ?? 'queue-materials-only',
     ...(input.archiveIdentityConflict ? { archiveIdentityConflict: input.archiveIdentityConflict } : {}),
     metadata: { version: 1, source: 'action-queue-escape',
       ...(input.archiveIdentityConflict ? { restorePolicy: 'inspect-only' } : {}) },

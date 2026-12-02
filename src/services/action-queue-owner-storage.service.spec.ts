@@ -309,6 +309,88 @@ describe('ActionQueueOwnerStorageService', () => {
     }
   });
 
+  it('keeps the queue frozen when the mirror save succeeds but durable backup resolves false', async () => {
+    const runtime = createRuntime([createQueuedAction('mirror-without-durable')]);
+    queueBackupService.backupQueue.mockResolvedValueOnce(false);
+
+    service.saveCurrentQueueToStorage(runtime);
+    await flushAsyncBackup();
+
+    expect(runtime.clearQueueFreeze).not.toHaveBeenCalled();
+    expect(runtime.freezeQueueWrites).not.toHaveBeenCalledWith('backup_failed');
+  });
+
+  it('keeps the queue frozen when the durable write succeeds but exact readback does not match', async () => {
+    const action = createQueuedAction('durable-mismatch');
+    const runtime = createRuntime([action]);
+    queueBackupService.backupQueue.mockResolvedValueOnce(true);
+    queueBackupService.restoreQueueSnapshot.mockResolvedValueOnce({
+      recordFound: true,
+      actions: [{ ...action, operationId: 'different-operation' }],
+      savedAt: new Date().toISOString(),
+    });
+
+    service.saveCurrentQueueToStorage(runtime);
+    await flushAsyncBackup();
+
+    expect(runtime.clearQueueFreeze).not.toHaveBeenCalled();
+  });
+
+  it('does not thaw when durable readback has the same operation IDs but stale payload', async () => {
+    const action = createQueuedAction('same-id-stale-content');
+    const runtime = createRuntime([action]);
+    queueBackupService.backupQueue.mockResolvedValueOnce(true);
+    queueBackupService.restoreQueueSnapshot.mockResolvedValueOnce({
+      recordFound: true,
+      actions: [{ ...action, payload: { projectId: 'other-project', task: { id: 'task-1', title: 'stale' } } as never }],
+      savedAt: new Date().toISOString(),
+    });
+    await service.saveCurrentQueueToStorage(runtime);
+    expect(runtime.clearQueueFreeze).not.toHaveBeenCalled();
+  });
+
+  it('does not thaw a newer runtime queue using an older verified durable snapshot', async () => {
+    const action = createQueuedAction('old-snapshot');
+    let pending = [action];
+    const runtime = createRuntime(pending);
+    runtime.pendingActions = () => pending;
+    let finish!: (saved: boolean) => void;
+    queueBackupService.backupQueue.mockImplementationOnce(() => new Promise<boolean>(resolve => { finish = resolve; }));
+    queueBackupService.restoreQueueSnapshot.mockResolvedValueOnce({ recordFound: true, actions: [action], savedAt: new Date().toISOString() });
+    const save = service.saveCurrentQueueToStorage(runtime);
+    pending = [action, createQueuedAction('newer-unpersisted')];
+    finish(true);
+    await save;
+    expect(runtime.clearQueueFreeze).not.toHaveBeenCalled();
+  });
+
+  it('clears the queue freeze only after a durable backup and exact readback succeed', async () => {
+    const action = createQueuedAction('durable-recovered');
+    const runtime = createRuntime([action]);
+    queueBackupService.backupQueue.mockResolvedValueOnce(true);
+    queueBackupService.restoreQueueSnapshot.mockResolvedValueOnce({
+      recordFound: true,
+      actions: [action],
+      savedAt: new Date().toISOString(),
+    });
+
+    service.saveCurrentQueueToStorage(runtime);
+    await flushAsyncBackup();
+
+    expect(runtime.clearQueueFreeze).toHaveBeenCalledOnce();
+  });
+  it('does not claim the durable queue recovered on an explicit save that only wrote localStorage', async () => {
+    const action = createQueuedAction('explicit-snapshot-without-durable');
+    const runtime = createRuntime([action]);
+    queueBackupService.backupQueue.mockResolvedValueOnce(false);
+
+    await expect(service.persistQueueSnapshotForOwner('user-a', [action], runtime))
+      .resolves.toBe(false);
+
+    expect(runtime.clearQueueFreeze).not.toHaveBeenCalled();
+    expect(runtime.freezeQueueWrites).toHaveBeenCalledWith('storage_failure');
+    expect(runtime.triggerStorageFailureEscapeMode).toHaveBeenCalledOnce();
+  });
   it('freezes queue writes when durable queue backup rejects after local snapshot save', async () => {
     const runtime = createRuntime([]);
     const action = createQueuedAction('backup-reject-action');

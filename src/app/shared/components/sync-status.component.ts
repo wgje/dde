@@ -7,6 +7,8 @@ import { AuthService } from '../../../services/auth.service';
 import { ConflictStorageService } from '../../../services/conflict-storage.service';
 import { RetryQueueService } from '../../core/services/sync/retry-queue.service';
 import { FocusConsoleSyncService } from '../../core/services/sync/focus-console-sync.service';
+import { ProjectStateService } from '../../../services/project-state.service';
+import { DisasterBackupService } from '../../../services/disaster-backup.service';
 import { ToastService } from '../../../services/toast.service';
 import { LoggerService } from '../../../services/logger.service';
 import { SYNC_CONFIG } from '../../../config/sync.config';
@@ -63,12 +65,15 @@ export class SyncStatusComponent {
   private syncStateService = inject(SyncStateService);
   private authService = inject(AuthService);
   private conflictStorage = inject(ConflictStorageService);
+  private readonly projectState = inject(ProjectStateService);
   private syncCoordinator = inject(SyncCoordinatorService);
   private retryQueue = inject(RetryQueueService);
   private readonly injector = inject(Injector);
   private toastService = inject(ToastService);
   private readonly logger = inject(LoggerService);
+  private readonly disasterBackup = inject(DisasterBackupService);
   private readonly destroyRef = inject(DestroyRef);
+  readonly isExportingSafetyPackage = signal(false);
   private readonly PENDING_CLEAR_DELAY_MS = 1500;
   private pendingClearTimer: ReturnType<typeof setTimeout> | null = null;
   /** 当前 pendingClearTimer 已被重置的次数，达到 PENDING_CLEAR_MAX_RESETS 后强制落地 */
@@ -320,10 +325,10 @@ export class SyncStatusComponent {
   });
 
   /**
-   * 【增强】队列冻结时的内存中操作计数
-   * 队列冻结后新入队的操作仅存在于内存中，重启会丢失
+   * 冻结时无法从 UI 证明每个运行时操作都没有 durable 副本；只展示队列总量，
+   * 不再把 localStorage 已镜像的操作误报为“仅在内存中”。
    */
-  readonly memoryOnlyCount = computed(() => {
+  readonly frozenQueueActionCount = computed(() => {
     if (!this.queueFrozen()) return 0;
     return this.actionQueue.queueSize();
   });
@@ -532,6 +537,45 @@ export class SyncStatusComponent {
    */
   exportPendingData() {
     this.actionQueue.downloadEscapeExport();
+  }
+
+  /**
+   * Queue escape files intentionally contain only replayable queue material.
+   * Review records and ordinary conflicts are covered by the portable data
+   * safety package, so keep that path reachable from the warning itself.
+   */
+  async exportSafetyPackage(): Promise<void> {
+    if (this.isExportingSafetyPackage()) return;
+    this.isExportingSafetyPackage.set(true);
+    try {
+      const projects = this.projectState.getProjectsWithCurrentData();
+      await this.disasterBackup.buildLocalBlob(projects, {
+        autoBackupEnabled: false,
+        autoBackupIntervalMs: 0,
+      }).then(({ blob, deferredCloudUserState }) => {
+        const url = URL.createObjectURL(blob);
+        try {
+          const anchor = document.createElement('a');
+          anchor.href = url;
+          anchor.download = `nanoflow-data-safety-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.json`;
+          document.body.appendChild(anchor);
+          anchor.click();
+          document.body.removeChild(anchor);
+        } finally {
+          URL.revokeObjectURL(url);
+        }
+        if (deferredCloudUserState) {
+          this.toastService.warning('安全包已导出', '云端用户状态本次未完整读取，包内 coverage 会标明该限制。');
+        } else {
+          this.toastService.success('安全包已导出', '待核对记录、冲突证据与本地恢复材料已包含。');
+        }
+      });
+    } catch (error) {
+      this.logger.warn('导出安全包失败', String(error));
+      this.toastService.error('安全包导出失败', '本地队列与核对记录仍保留，请重试并检查浏览器存储。');
+    } finally {
+      this.isExportingSafetyPackage.set(false);
+    }
   }
 
   isPreservedRemoteFocusConflict(item: DeadLetterItem): boolean {
