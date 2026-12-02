@@ -1,4 +1,4 @@
-import { LOCAL_QUEUE_CONFIG } from './action-queue-storage.helpers';
+import { getAccessibleLocalStorage, LOCAL_QUEUE_CONFIG } from './action-queue-storage.helpers';
 import type { QueuedAction } from './action-queue.types';
 
 type ScopedStorageKeyResolver = (baseKey: string, ownerUserId: string) => string;
@@ -34,8 +34,16 @@ export function readOwnerQueueRemovalJournal(
   ownerUserId: string,
   getScopedStorageKey: ScopedStorageKeyResolver,
 ): string[] {
-  if (typeof localStorage === 'undefined') return [];
-  const raw = localStorage.getItem(getScopedStorageKey(QUEUE_REMOVAL_JOURNAL_KEY, ownerUserId));
+  const storage = getAccessibleLocalStorage();
+  if (!storage) return [];
+  let raw: string | null;
+  try {
+    raw = storage.getItem(getScopedStorageKey(QUEUE_REMOVAL_JOURNAL_KEY, ownerUserId));
+  } catch {
+    // A denied/blocked storage read is an I/O failure, not a corrupt removal
+    // journal. The durable queue restore remains authoritative.
+    return [];
+  }
   if (raw === null) return [];
 
   try {

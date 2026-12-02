@@ -29,7 +29,11 @@ interface OperationConflictSummary {
   actionLabel: string;
   reasonLabel: string;
   localSummary: string;
+  /** Latest remote snapshot for this entity when the conflict record has one. */
   remoteSummary: string;
+  /** Remote entity stored by this specific failed operation attempt. */
+  historicalRemoteSummary?: string;
+  hasLatestRemoteSnapshot: boolean;
   message: string;
   operationId?: string;
   conflictedAt: string;
@@ -104,6 +108,8 @@ export class DashboardModalComponent implements OnInit {
   isResyncing = signal(false);
 
   conflictItems = signal<ConflictItem[]>([]);
+  /** Expanded historical operation evidence; keyed by summary id. */
+  expandedOperationEvidence = signal<ReadonlySet<string>>(new Set());
   readonly pendingCount = this.actionQueue.queueSize;
   readonly deadLetterCount = this.actionQueue.deadLetterSize;
   readonly deadLetters = this.actionQueue.deadLetterQueue;
@@ -352,27 +358,42 @@ export class DashboardModalComponent implements OnInit {
     return merged;
   }
 
+  toggleOperationEvidence(summaryId: string): void {
+    this.expandedOperationEvidence.update(current => {
+      const next = new Set(current);
+      if (next.has(summaryId)) next.delete(summaryId); else next.add(summaryId);
+      return next;
+    });
+  }
+
   private mapOperationConflictSummaries(record: ConflictRecord): OperationConflictSummary[] {
     return (record.operationConflicts ?? []).map((conflict, index) => {
       const currentRemote = record.remoteSnapshotFresh === true
         ? (conflict.entityType === 'task' ? record.remoteProject?.tasks : record.remoteProject?.connections)
           ?.find(entity => entity.id === conflict.entityId)
         : undefined;
-      const remoteEntity = conflict.remoteEntity ?? currentRemote;
+      const remoteEntity = currentRemote ?? conflict.remoteEntity;
+      const historicalRemoteSummary = conflict.remoteEntity
+        ? this.summarizeOperationConflictEntity(conflict.remoteEntity, conflict.entityType)
+        : undefined;
       return {
         id: conflict.operationId || conflict.actionId || `${conflict.entityType}:${conflict.entityId}:${index}`,
         actionLabel: this.getOperationConflictActionLabel(conflict.actionType),
         reasonLabel: this.getOperationConflictReasonLabel(conflict.reason),
         localSummary: this.summarizeOperationConflictEntity(conflict.localEntity, conflict.entityType),
         remoteSummary: this.summarizeOperationConflictEntity(remoteEntity, conflict.entityType),
+        historicalRemoteSummary,
+        hasLatestRemoteSnapshot: !!currentRemote,
         message: conflict.message,
         operationId: conflict.operationId,
         conflictedAt: conflict.conflictedAt,
-        snapshotNote: conflict.remoteEntity
-          ? '云端内容为该次冲突保存的记录'
-          : currentRemote
-            ? '该次操作未保存云端内容；此处展示本轮获取的云端快照'
-            : '该次操作未保存云端内容；处理时会重新读取云端',
+        snapshotNote: currentRemote
+          ? historicalRemoteSummary
+            ? '默认显示本轮最新云端快照；展开“历史操作证据”可查看该次失败写入时的原始远端记录'
+            : '默认显示本轮最新云端快照；该次操作未保存原始远端记录'
+          : historicalRemoteSummary
+            ? '没有可用的本轮最新云端快照；当前仅显示该次失败写入时保存的历史证据'
+            : '该次操作没有保存云端快照；处理时会重新读取云端',
       };
     });
   }

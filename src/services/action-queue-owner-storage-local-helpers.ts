@@ -1,6 +1,6 @@
 import { AUTH_CONFIG } from '../config/auth.config';
 import type { DeadLetterItem, QueuedAction } from './action-queue.types';
-import { LOCAL_QUEUE_CONFIG } from './action-queue-storage.helpers';
+import { getAccessibleLocalStorage, LOCAL_QUEUE_CONFIG } from './action-queue-storage.helpers';
 import type { QueueSnapshot } from './action-queue-owner-storage.types';
 import { normalizeQueueForOutbox } from './action-queue-outbox-normalization.helpers';
 import {
@@ -53,16 +53,27 @@ export function writeOwnerScopedLocalStorageValue(
 export function readOwnerQueueSnapshotFromLocalStorage(
   options: ActionQueueOwnerScopedStorageOptions,
 ): QueueSnapshot {
-  if (typeof localStorage === 'undefined') {
-    return { found: false, queue: [] };
-  }
+  const storage = getAccessibleLocalStorage();
+  if (!storage) return { found: false, queue: [] };
 
   const storageKey = options.getScopedStorageKey(LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY, options.ownerUserId);
   const removedActionIdentities = readOwnerQueueRemovalJournal(
     options.ownerUserId,
     options.getScopedStorageKey,
   );
-  const scopedValue = localStorage.getItem(storageKey);
+  let scopedValue: string | null;
+  try {
+    scopedValue = storage.getItem(storageKey);
+  } catch (error) {
+    // Storage access/security/quota failures are not corrupt JSON evidence.
+    // Do not manufacture a corrupt snapshot: durable IndexedDB remains authoritative.
+    warnLocalStorageReadFailure(options, '读取 owner-scoped 队列存储失败，尝试 IndexedDB 备份恢复', {
+      ownerUserId: options.ownerUserId,
+      storageKey,
+      error,
+    });
+    return { found: false, queue: [], removedActionIdentities, storageKey };
+  }
   if (scopedValue === null) {
     return { found: false, queue: [], removedActionIdentities };
   }
@@ -100,13 +111,24 @@ export function readOwnerQueueSnapshotFromLocalStorage(
 export function readOwnerDeadLetterSnapshotFromLocalStorage(
   options: ActionQueueOwnerScopedStorageOptions,
 ): DeadLetterItem[] {
-  if (typeof localStorage === 'undefined') {
+  const storage = getAccessibleLocalStorage();
+  if (!storage) return [];
+
+  let scopedValue: string | null;
+  try {
+    scopedValue = storage.getItem(
+      options.getScopedStorageKey(LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY, options.ownerUserId),
+    );
+  } catch (error) {
+    // This helper is also used by merge/export callers outside the restore
+    // coordinator. Returning an empty local view is safer than throwing and
+    // does not label malformed data; the durable copy remains authoritative.
+    warnLocalStorageReadFailure(options, '读取 owner-scoped dead-letter 存储失败，按空本地视图处理', {
+      ownerUserId: options.ownerUserId,
+      error,
+    });
     return [];
   }
-
-  const scopedValue = localStorage.getItem(
-    options.getScopedStorageKey(LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY, options.ownerUserId),
-  );
   if (scopedValue === null) {
     return [];
   }

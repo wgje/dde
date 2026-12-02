@@ -51,6 +51,7 @@ import {
   classifyQueueRetryError,
   getActionDescription as getActionDescriptionPure,
   getActionLabel as getActionLabelPure,
+  getAccessibleLocalStorage,
   LOCAL_QUEUE_CONFIG,
   resolveQueueRetryDelay,
   type QueueRetryError,
@@ -891,9 +892,7 @@ export class ActionQueueStorageService {
       }
       return this.ownerStorage.saveCurrentQueueToStorage(this.ownerStorageRuntime());
     };
-    if (typeof localStorage === 'undefined') {
-      return save();
-    }
+    if (!getAccessibleLocalStorage()) return save();
     return localBackupUiRestoreWriterQuiescence.runSync(
       this.getCurrentOwnerUserId(), 'action-queue', save,
     );
@@ -932,7 +931,7 @@ export class ActionQueueStorageService {
       }
       return this.ownerStorage.saveCurrentDeadLettersToStorage(this.ownerStorageRuntime());
     };
-    return typeof localStorage === 'undefined'
+    return !getAccessibleLocalStorage()
       ? save()
       : localBackupUiRestoreWriterQuiescence.runSync(
           this.getCurrentOwnerUserId(), 'action-queue', save,

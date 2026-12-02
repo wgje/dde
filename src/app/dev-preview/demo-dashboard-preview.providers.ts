@@ -82,6 +82,7 @@ function createConflictFixture(): ConflictRecord {
     stage: 0, parentId: null, order: 0, rank: 0, status: 'active', x: 0, y: 0,
     displayId: '1', createdDate: localTime, updatedAt: localTime };
   const remote: Task = { ...local, title: '云端保存的更新内容', content: '另一端确认的内容', updatedAt: now };
+  const historicalRemote: Task = { ...local, title: '历史操作时的云端记录', content: '该次失败写入时保存的远端证据', updatedAt: localTime };
   const localProject = { id: projectId, name: '同步冲突示例', description: '', createdDate: localTime,
     updatedAt: localTime, version: 34, tasks: [local], connections: [] };
   return { projectId, ownerUserId, localProject,
@@ -89,7 +90,7 @@ function createConflictFixture(): ConflictRecord {
     conflictedAt: now, localVersion: 34, remoteVersion: 34, reason: 'version_mismatch', acknowledged: false,
     operationConflicts: Array.from({ length: 5 }, () => ({
       entityType: 'task', entityId: local.id, projectId, actionType: 'task:update',
-      operationId: crypto.randomUUID(), localEntity: { ...local }, code: 'TASK_REMOTE_NEWER',
+      operationId: crypto.randomUUID(), localEntity: { ...local }, remoteEntity: { ...historicalRemote }, code: 'TASK_REMOTE_NEWER',
       message: '云端任务比本次提交的本地基线更新', conflictedAt: now, reason: 'remote-newer',
     })),
   };

@@ -1,4 +1,4 @@
-import { LOCAL_QUEUE_CONFIG } from './action-queue-storage.helpers';
+import { getAccessibleLocalStorage, LOCAL_QUEUE_CONFIG } from './action-queue-storage.helpers';
 import type { DeadLetterItem, QueuedAction } from './action-queue.types';
 import type { ActionQueueOwnerStorageRuntime, QueueSnapshot } from './action-queue-owner-storage.types';
 import type { QueueBackupRestoreSnapshot } from './queue-backup.service';
@@ -152,23 +152,33 @@ function loadCurrentQueueSnapshotFromStorage(
     ),
     corruptLocalSnapshot: null,
   };
-  if (typeof localStorage === 'undefined') {
+  if (!getAccessibleLocalStorage()) return initialResult;
+
+  let saved: string | null;
+  try {
+    saved = deps.loadScopedOrLegacyStorage(LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY, runtime);
+  } catch (error) {
+    // Read failures (denied storage, security policy, quota/access errors) are
+    // not evidence that the stored JSON is corrupt. Keep the existing runtime
+    // and let the durable IndexedDB restore decide recovery.
+    deps.logger.warn('Failed to read action queue from localStorage; IndexedDB backup restore will still be attempted', {
+      error,
+    });
     return initialResult;
   }
-
+  if (saved === null) return initialResult;
   try {
-    const saved = deps.loadScopedOrLegacyStorage(LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY, runtime);
-    return saved === null
-      ? initialResult
-      : applySavedQueueSnapshot(
-        saved,
-        restoreOwnerUserId,
-        initialResult.removedActionIdentities,
-        runtime,
-        deps,
-      );
+    return applySavedQueueSnapshot(
+      saved,
+      restoreOwnerUserId,
+      initialResult.removedActionIdentities,
+      runtime,
+      deps,
+    );
   } catch (error) {
-    deps.logger.warn('Failed to load action queue from localStorage; IndexedDB backup restore will still be attempted', {
+    // A successfully read-but-invalid local snapshot is corruption evidence.
+    // Keep it fail-closed so durable recovery cannot silently discard it.
+    deps.logger.warn('Failed to parse action queue from localStorage; IndexedDB backup restore will still be attempted', {
       error,
     });
     return {
@@ -229,14 +239,18 @@ function getQueueStorageKeyForRestoreFailure(
   ownerUserId: string,
   deps: Pick<ActionQueueOwnerCurrentQueueLoadDeps, 'getScopedStorageKey'>,
 ): string {
-  if (typeof localStorage === 'undefined') {
-    return deps.getScopedStorageKey(LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY, ownerUserId);
-  }
-
   const scopedKey = deps.getScopedStorageKey(LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY, ownerUserId);
-  return localStorage.getItem(scopedKey) !== null
-    ? scopedKey
-    : LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY;
+  const storage = getAccessibleLocalStorage();
+  if (!storage) return scopedKey;
+
+  try {
+    return storage.getItem(scopedKey) !== null
+      ? scopedKey
+      : LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY;
+  } catch {
+    // Diagnostics must not throw while classifying a previous read failure.
+    return scopedKey;
+  }
 }
 
 function restoreQueueBackupIntoRuntime(

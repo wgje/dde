@@ -170,6 +170,23 @@ describe('ConflictStorageService fallback isolation', () => {
     await service.closeStorageConnections();
   });
 
+  it('不应把 localStorage 全局 getter 被拒绝伪装成零冲突', async () => {
+    vi.spyOn(service as unknown as { getDb: () => Promise<IDBDatabase> }, 'getDb')
+      .mockRejectedValue(new Error('IndexedDB unavailable'));
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      get: () => { throw new DOMException('storage access denied', 'SecurityError'); },
+    });
+    try {
+      await expect(service.getAllConflicts()).rejects.toThrow('localStorage is unavailable');
+      await expect(service.getConflictCount()).rejects.toThrow('localStorage is unavailable');
+    } finally {
+      if (descriptor) Object.defineProperty(globalThis, 'localStorage', descriptor);
+      else Reflect.deleteProperty(globalThis, 'localStorage');
+    }
+  });
+
   it('clearFallbackStorageForOwner 应只清理指定 owner 的 scoped key', () => {
     localStorage.setItem('nanoflow.conflict.user-a.proj-a', JSON.stringify({ ownerUserId: 'user-a' }));
     localStorage.setItem('nanoflow.conflict.user-b.proj-b', JSON.stringify({ ownerUserId: 'user-b' }));

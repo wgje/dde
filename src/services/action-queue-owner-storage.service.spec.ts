@@ -710,6 +710,77 @@ describe('ActionQueueOwnerStorageService', () => {
     expect(restoredQueue()).toEqual([]);
   });
 
+  it('treats a throwing localStorage global getter as unavailable and restores the durable queue', async () => {
+    const durableAction = createQueuedAction('local-storage-getter-denied');
+    const restoredQueue = signal<QueuedAction[]>([]);
+    const restoredRuntime = createRuntime([]);
+    restoredRuntime.pendingActions = () => restoredQueue();
+    restoredRuntime.setPendingActions = vi.fn(queue => restoredQueue.set(queue));
+    queueBackupService.restoreQueueSnapshot.mockResolvedValueOnce({
+      recordFound: true,
+      actions: [durableAction],
+      savedAt: new Date(durableAction.timestamp).toISOString(),
+    });
+
+    await withThrowingLocalStorageGetter(() =>
+      service.loadCurrentQueueFromStorage(1, 'user-a', () => 1, restoredRuntime),
+    );
+
+    expect(restoredQueue().map(action => action.id)).toEqual([durableAction.id]);
+    expect(restoredRuntime.freezeQueueWrites).not.toHaveBeenCalledWith('storage_failure');
+    expect(restoredRuntime.triggerStorageFailureEscapeMode).not.toHaveBeenCalled();
+  });
+
+  it('falls back to the durable backup when resolving the localStorage global getter throws on save', async () => {
+    const action = createQueuedAction('local-storage-save-getter-denied');
+    const runtime = createRuntime([action]);
+    queueBackupService.backupQueue.mockResolvedValueOnce(true);
+
+    await withThrowingLocalStorageGetter(() => service.saveCurrentQueueToStorage(runtime));
+
+    expect(queueBackupService.backupQueue).toHaveBeenCalledWith([action], 'user-a');
+    expect(runtime.triggerStorageFailureEscapeMode).not.toHaveBeenCalled();
+  });
+
+  it('recovers the queue from IndexedDB when localStorage.getItem throws instead of freezing as corrupt', async () => {
+    const durableAction = createQueuedAction('local-read-denied');
+    const restoredQueue = signal<QueuedAction[]>([]);
+    const restoredRuntime = createRuntime([]);
+    restoredRuntime.pendingActions = () => restoredQueue();
+    restoredRuntime.setPendingActions = vi.fn(queue => restoredQueue.set(queue));
+    queueBackupService.restoreQueueSnapshot.mockResolvedValueOnce({
+      recordFound: true,
+      actions: [durableAction],
+      savedAt: new Date(durableAction.timestamp).toISOString(),
+    });
+
+    await withThrowingLocalStorageGetItem(() =>
+      service.loadCurrentQueueFromStorage(1, 'user-a', () => 1, restoredRuntime),
+    );
+
+    expect(restoredQueue().map(action => action.id)).toEqual([durableAction.id]);
+    expect(restoredRuntime.freezeQueueWrites).not.toHaveBeenCalledWith('storage_failure');
+    expect(restoredRuntime.triggerStorageFailureEscapeMode).not.toHaveBeenCalled();
+  });
+
+  it('recovers dead letters from IndexedDB when localStorage.getItem throws instead of freezing as corrupt', async () => {
+    const durableDeadLetter = createDeadLetter('local-dead-letter-read-denied');
+    const restoredRuntime = createRuntime([]);
+    queueBackupService.restoreDeadLetters.mockResolvedValueOnce([durableDeadLetter]);
+
+    await withThrowingLocalStorageGetItem(() =>
+      service.loadCurrentDeadLettersFromStorage(1, 'user-a', () => 1, restoredRuntime),
+    );
+
+    expect(restoredRuntime.setDeadLetterQueue).toHaveBeenCalledWith([
+      expect.objectContaining({
+        action: expect.objectContaining({ id: durableDeadLetter.action.id }),
+      }),
+    ]);
+    expect(restoredRuntime.freezeQueueWrites).not.toHaveBeenCalledWith('storage_failure');
+    expect(restoredRuntime.triggerStorageFailureEscapeMode).not.toHaveBeenCalled();
+  });
+
   it('preserves a different operation added by another tab while filtering a stale removal', async () => {
     const removedAction = createQueuedAction('removed-in-this-tab');
     const otherTabAction = createQueuedAction('added-in-other-tab');
@@ -736,6 +807,25 @@ describe('ActionQueueOwnerStorageService', () => {
     expect(restoredQueue()).toEqual([otherTabAction]);
   });
 });
+
+function withThrowingLocalStorageGetItem<T>(run: () => T): T {
+  const originalLocalStorage = globalThis.localStorage;
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      ...originalLocalStorage,
+      getItem: () => { throw new DOMException('Access denied', 'SecurityError'); },
+    },
+  });
+  try {
+    return run();
+  } finally {
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: originalLocalStorage,
+    });
+  }
+}
 
 function createRuntime(queue: QueuedAction[]): ActionQueueOwnerStorageRuntime {
   return {
@@ -844,4 +934,17 @@ async function flushAsyncBackup(): Promise<void> {
   await Promise.resolve();
   await Promise.resolve();
   await Promise.resolve();
+}
+
+async function withThrowingLocalStorageGetter<T>(run: () => T | Promise<T>): Promise<T> {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    get: () => { throw new DOMException('Access denied', 'SecurityError'); },
+  });
+  try {
+    return await run();
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, 'localStorage', descriptor);
+  }
 }

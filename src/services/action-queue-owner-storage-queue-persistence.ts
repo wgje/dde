@@ -1,5 +1,6 @@
 import {
   buildFailedOwnerDeadLetterReason,
+  getAccessibleLocalStorage,
   LOCAL_QUEUE_CONFIG,
   type QueueRetryError,
 } from './action-queue-storage.helpers';
@@ -10,12 +11,13 @@ import {
   preserveQueueBackupWithoutWrite,
   type QueueBackupProtectedHandoffReason,
   type QueueBackupService,
+  type QueueBackupSnapshotCommitResult,
+  type QueueBackupStrictUpdateResult,
   type QueueBackupUpdateContext,
 } from './queue-backup.service';
 import type { ActionQueueOwnerStorageRuntime, QueueSnapshot } from './action-queue-owner-storage.types';
 import { rebaseQueueSnapshotAgainstDurable } from './action-queue-snapshot-rebase.helpers';
 import {
-  haveSameQueuedActionRestoreSnapshots,
   mergeLoadedQueuedActionsWithBackup,
 } from './action-queue-restore.helpers';
 import { resolveAtomicMutationBaseQueue } from './action-queue-owner-storage-mutation-base.helper';
@@ -300,8 +302,21 @@ export interface QueueSnapshotSaveOptions {
 }
 
 export interface QueueSnapshotSaveResult {
-  status: 'committed' | 'stale' | 'storage-failed';
+  status: 'committed' | 'stale' | 'protected' | 'storage-failed';
   queue: QueuedAction[];
+  protection?:
+    | { type: 'handoff'; reason: QueueBackupProtectedHandoffReason; actionIds: string[] }
+    | { type: 'restore-transition' };
+}
+
+function getProtectedQueueWriteResult(
+  result: QueueBackupSnapshotCommitResult | QueueBackupStrictUpdateResult,
+): NonNullable<QueueSnapshotSaveResult['protection']> | null {
+  return result.status === 'protected-handoff'
+    ? { type: 'handoff', reason: result.reason, actionIds: [...result.actionIds] }
+    : result.status === 'protected-restore'
+      ? { type: 'restore-transition' }
+      : null;
 }
 
 export async function saveQueueSnapshotForOwner(
@@ -314,6 +329,7 @@ export async function saveQueueSnapshotForOwner(
   let backupSucceeded = false;
   let durableQueue = structuredClone(queue);
   let backupStale = false;
+  let protectedWrite: NonNullable<QueueSnapshotSaveResult['protection']> | null = null;
   let localSnapshotSaved = false;
   try {
     const origin = options.originBaseline;
@@ -323,7 +339,7 @@ export async function saveQueueSnapshotForOwner(
     // this branch. Legacy callers historically wrote the local mirror before
     // the backup attempt, so retain that evidence if the backup rejects.
     if (typeof deps.queueBackup.backupQueueSnapshotIfCurrent !== 'function') {
-      if (typeof localStorage !== 'undefined') {
+      if (getAccessibleLocalStorage()) {
         try {
           writeOwnerScopedLocalStorageValue(
             LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY,
@@ -353,6 +369,7 @@ export async function saveQueueSnapshotForOwner(
         });
         backupSucceeded = result.status === 'committed';
         backupStale = result.status === 'stale';
+        protectedWrite = getProtectedQueueWriteResult(result);
         if (result.status === 'stale') durableQueue = result.queue;
       } else if (haveExactQueuedActionSnapshotState(queue, current.actions)) {
         const result = await deps.queueBackup.backupQueueSnapshotIfCurrent(queue, ownerUserId, {
@@ -361,6 +378,7 @@ export async function saveQueueSnapshotForOwner(
         });
         backupSucceeded = result.status === 'committed';
         backupStale = result.status === 'stale';
+        protectedWrite = getProtectedQueueWriteResult(result);
         if (result.status === 'stale') durableQueue = result.queue;
       } else {
         backupStale = true;
@@ -371,6 +389,7 @@ export async function saveQueueSnapshotForOwner(
       const result = await deps.queueBackup.backupQueueSnapshotIfCurrent(queue, ownerUserId, origin);
       backupSucceeded = result.status === 'committed';
       backupStale = result.status === 'stale';
+      protectedWrite = getProtectedQueueWriteResult(result);
       if (result.status === 'stale') durableQueue = result.queue;
     }
   } catch (error) {
@@ -378,6 +397,20 @@ export async function saveQueueSnapshotForOwner(
       ownerUserId,
       error,
     });
+  }
+
+  if (!backupSucceeded && protectedWrite) {
+    try {
+      const latest = await deps.queueBackup.restoreQueueSnapshot(ownerUserId);
+      if (latest?.recordFound) durableQueue = structuredClone(latest.actions);
+    } catch (error) {
+      warnQueuePersistenceFailure(deps.logger, '受保护的队列移交状态无法回读；保留已观察到的 durable 证据', { ownerUserId, error });
+    }
+    warnQueuePersistenceFailure(deps.logger, '队列快照提交被受保护的本地移交操作拒绝；这不是存储故障', {
+      ownerUserId,
+      protection: protectedWrite,
+    });
+    return { status: 'protected', queue: durableQueue, protection: protectedWrite };
   }
 
   if (!backupSucceeded && backupStale) {
@@ -394,6 +427,7 @@ export async function saveQueueSnapshotForOwner(
           haveExactQueuedActionSnapshotState(latest, durableQueue)
             ? rebase.queue
             : preserveQueueBackupWithoutWrite(latest));
+        protectedWrite = getProtectedQueueWriteResult(strict);
         if (strict.status === 'committed') {
           backupSucceeded = true;
           committedQueue = strict.queue;
@@ -404,6 +438,22 @@ export async function saveQueueSnapshotForOwner(
       }
     }
     if (!backupSucceeded) {
+      if (protectedWrite) {
+        try {
+          const latest = await deps.queueBackup.restoreQueueSnapshot(ownerUserId);
+          if (latest?.recordFound) durableQueue = structuredClone(latest.actions);
+        } catch (error) {
+          warnQueuePersistenceFailure(deps.logger, '受保护的重基提交状态无法回读；保留已观察到的 durable 证据', {
+            ownerUserId,
+            error,
+          });
+        }
+        warnQueuePersistenceFailure(deps.logger, '队列快照重基被受保护的转换拒绝；这不是存储故障', {
+          ownerUserId,
+          protection: protectedWrite,
+        });
+        return { status: 'protected', queue: durableQueue, protection: protectedWrite };
+      }
       runtime.setPendingActions(structuredClone(durableQueue));
       runtime.setQueueSize(durableQueue.length);
       runtime.syncSentryContext();
@@ -421,7 +471,7 @@ export async function saveQueueSnapshotForOwner(
 
   // Only a committed CAS may rewrite the mirror; its removal journal derives from
   // the durable queue that has now actually replaced the prior version.
-  if (typeof localStorage === 'undefined' || localSnapshotSaved) return { status: 'committed', queue };
+  if (!getAccessibleLocalStorage() || localSnapshotSaved) return { status: 'committed', queue };
   try {
     writeOwnerScopedLocalStorageValue(
       LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY,
@@ -445,9 +495,7 @@ export function saveLocalQueueMirrorForOwner(
   runtime: ActionQueueOwnerStorageRuntime,
   deps: Pick<ActionQueueOwnerQueuePersistenceDeps, 'logger' | 'getScopedStorageKey'>,
 ): void {
-  if (typeof localStorage === 'undefined') {
-    return;
-  }
+  if (!getAccessibleLocalStorage()) return;
 
   try {
     writeOwnerScopedLocalStorageValue(

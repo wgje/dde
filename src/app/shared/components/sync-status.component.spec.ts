@@ -384,7 +384,10 @@ describe('SyncStatusComponent', () => {
     pendingActions.set([createQueuedAction('project')]);
     embeddedFixture.detectChanges();
     const text = embeddedFixture.nativeElement.textContent as string;
-    expect(text).toContain('持久化状态尚未恢复');
+    expect(text).toContain('持久化状态尚未确认');
+    expect(text).toContain('队列持久化尚未确认');
+    expect(text).toContain('这不代表数据已丢失');
+    expect(text).not.toContain('storage_failure');
     expect(text).not.toContain('仅在内存中');
   });
   it('应显示待人工确认的 legacy retry 数据', () => {
@@ -492,8 +495,9 @@ describe('SyncStatusComponent', () => {
     pendingActions.set([createQueuedAction('project')]);
     embeddedFixture.detectChanges();
 
-    expect(embeddedFixture.componentInstance.detailedStatus()).toContain('quota exceeded while saving local outbox');
-    expect(embeddedFixture.nativeElement.textContent).toContain('quota exceeded while saving local outbox');
+    expect(embeddedFixture.componentInstance.queueFreezeStatusText()).toContain('队列持久化状态尚未确认');
+    expect(embeddedFixture.nativeElement.textContent).toContain('队列已暂停写入');
+    expect(embeddedFixture.nativeElement.textContent).not.toContain('quota exceeded while saving local outbox');
     expect(embeddedFixture.nativeElement.textContent).toContain('导出待同步队列材料');
   });
 

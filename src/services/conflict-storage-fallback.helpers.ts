@@ -5,12 +5,30 @@ import {
   type ConflictRecord,
 } from './conflict-storage.helpers';
 
+export class ConflictFallbackStorageUnavailableError extends Error {
+  constructor() {
+    super('Conflict fallback localStorage is unavailable');
+    this.name = 'ConflictFallbackStorageUnavailableError';
+  }
+}
+
+export function getConflictFallbackStorage(): Storage {
+  try {
+    const storage = globalThis.localStorage;
+    if (typeof storage === 'undefined') throw new ConflictFallbackStorageUnavailableError();
+    return storage;
+  } catch (error) {
+    if (error instanceof ConflictFallbackStorageUnavailableError) throw error;
+    throw new ConflictFallbackStorageUnavailableError();
+  }
+}
 export function listConflictFallbackKeys(
   keyPrefix = CONFLICT_FALLBACK_KEY_PREFIX,
 ): string[] {
+  const storage = getConflictFallbackStorage();
   const keys: string[] = [];
-  for (let i = 0; i < localStorage.length; i++) {
-    const key = localStorage.key(i);
+  for (let i = 0; i < storage.length; i++) {
+    const key = storage.key(i);
     if (key?.startsWith(keyPrefix)) {
       keys.push(key);
     }
@@ -37,11 +55,12 @@ export function getAllVisibleConflictFallbackRecords(
   currentOwnerUserId: string,
   keyPrefix = CONFLICT_FALLBACK_KEY_PREFIX,
 ): ConflictRecord[] {
+  const storage = getConflictFallbackStorage();
   const records: ConflictRecord[] = [];
   const currentPrefix = `${keyPrefix}${currentOwnerUserId}.`;
   for (const key of listConflictFallbackKeys(keyPrefix)) {
     if (!key.startsWith(currentPrefix)) continue;
-    const raw = localStorage.getItem(key);
+    const raw = storage.getItem(key);
     if (!raw) continue;
     const record = JSON.parse(raw) as ConflictRecord;
     if (isConflictRecordVisible(record, currentOwnerUserId)) {

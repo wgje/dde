@@ -20,6 +20,17 @@ import {
 /**
  * 操作队列本地配置
  */
+/** Return localStorage only when its global accessor is available. Some browser policies throw while resolving the property itself. */
+export function getAccessibleLocalStorage(): Storage | null {
+  try {
+    const storage = globalThis.localStorage;
+    return typeof storage === 'undefined' ? null : storage;
+  } catch {
+    // eslint-disable-next-line no-restricted-syntax -- a denied browser storage accessor is a nullable capability, not a business failure result.
+    return null;
+  }
+}
+
 export const LOCAL_QUEUE_CONFIG = {
   /** 最大重试次数 */
   MAX_RETRIES: 5,
