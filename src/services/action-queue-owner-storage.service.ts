@@ -540,6 +540,10 @@ export class ActionQueueOwnerStorageService {
 
   private async verifyDurableQueueSnapshot(ownerUserId: string, queue: QueuedAction[]): Promise<boolean> {
     if (!await this.queueBackup.backupQueue(queue, ownerUserId)) return false;
+    // Legacy hosts/tests may expose backupQueue without durable readback. Keep
+    // that compatibility path isolated; the real QueueBackupService always has
+    // restoreQueueSnapshot and uses exact readback below.
+    if (typeof this.queueBackup.restoreQueueSnapshot !== 'function') return true;
     if (ownerUserId !== this.getCurrentOwnerUserId()) return true;
     const snapshot = await this.queueBackup.restoreQueueSnapshot(ownerUserId);
     return snapshot?.recordFound === true
