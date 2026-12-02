@@ -1,5 +1,9 @@
 import type { ProjectConflictResolutionSettlementInput } from './project-conflict-resolution-settlement.helpers';
 import { filterArchivedFocusActions } from './focus-conflict-archive-queue.helpers';
+import {
+  normalizeQueuedActionId,
+  normalizeQueuedActionOperationId,
+} from './action-queue-outbox-normalization.helpers';
 /**
  * QueueBackupService — IndexedDB 队列备份服务
  *
@@ -73,6 +77,32 @@ function consumeQueueBackupNoWriteDecision(queue: QueuedAction[]): boolean {
   return true;
 }
 
+
+/** Normalize persisted identity fields only; syncState and all other evidence stay exact. */
+function normalizeSnapshotActionIdentity(action: QueuedAction): QueuedAction {
+  const operationId = normalizeQueuedActionOperationId(action.operationId, action.id);
+  return {
+    ...action,
+    id: normalizeQueuedActionId(action.id, operationId),
+    operationId,
+    localCommittedAt: typeof action.localCommittedAt === 'number'
+      ? action.localCommittedAt
+      : action.timestamp,
+  };
+}
+
+function snapshotActionsCanonical(actions: QueuedAction[]): string {
+  return canonicalizePersistedValue(actions.map(normalizeSnapshotActionIdentity));
+}
+
+/** Exact persisted queue state; identity compatibility only, never syncState normalization. */
+export function haveExactQueuedActionSnapshotState(
+  left: QueuedAction[],
+  right: QueuedAction[],
+): boolean {
+  return snapshotActionsCanonical(left) === snapshotActionsCanonical(right);
+}
+
 /**
  * 队列备份记录
  */
@@ -122,6 +152,15 @@ export type QueueBackupUnclaimedRestoreTransitionState =
   | 'active'
   | 'unknown';
 
+/** Exact durable queue observed before a full-snapshot write is prepared. */
+export interface QueueBackupSnapshotBaseline {
+  recordFound: boolean;
+  actions: QueuedAction[];
+}
+
+export type QueueBackupSnapshotCommitResult = QueueBackupStrictUpdateResult
+  | { status: 'stale'; queue: QueuedAction[] };
+
 type QueueBackupMutationIntent = 'normal' | 'explicit-full-wipe';
 export type QueueBackupProjectRetryResult = QueueBackupStrictUpdateResult
   | { status: 'archived'; queue: QueuedAction[]; record: FocusConflictArchiveRecord }
@@ -167,11 +206,50 @@ export class QueueBackupService {
   }
 
   /**
-   * 备份队列到 IndexedDB
+   * Seed or import a complete owner queue when no concurrent runtime writer exists.
+   * Runtime snapshot persistence must use backupQueueSnapshotIfCurrent instead.
    */
   async backupQueue(queue: QueuedAction[], ownerUserId: string): Promise<boolean> {
     const result = await this.updateQueueWithIntent(ownerUserId, () => queue, 'normal');
     return result.status === 'committed';
+  }
+
+  /**
+   * Commit a complete snapshot only while the durable queue still matches the observed baseline.
+   * A stale baseline preserves the newer durable queue and never reports a successful overwrite.
+   */
+  async backupQueueSnapshotIfCurrent(
+    queue: QueuedAction[],
+    ownerUserId: string,
+    baseline: QueueBackupSnapshotBaseline,
+  ): Promise<QueueBackupSnapshotCommitResult> {
+    let candidate: QueuedAction[];
+    let expectedActions: QueuedAction[];
+    try {
+      // Normalize only for identity comparison. The candidate write keeps its real
+      // syncState (for example syncing) and matches the established backupQueue contract.
+      candidate = structuredClone(queue);
+      expectedActions = structuredClone(baseline.actions);
+    } catch (error) {
+      this.logger.error('IndexedDB 队列快照基线捕获失败', error);
+      return { status: 'storage-failed' };
+    }
+    const expectedRecordFound = baseline.recordFound;
+
+    let stale = false;
+    const result = await this.updateQueueWithIntent(ownerUserId, (current, context) => {
+      const unchanged = context.recordFound === expectedRecordFound
+        && snapshotActionsCanonical(current) === snapshotActionsCanonical(expectedActions);
+      if (!unchanged) {
+        stale = true;
+        return preserveQueueBackupWithoutWrite(current);
+      }
+      return candidate;
+    }, 'normal');
+
+    return stale && (result.status === 'committed' || result.status === 'no-write')
+      ? { status: 'stale', queue: result.queue }
+      : result;
   }
 
   getFocusConflictArchiveRecordId(ownerUserId: string): string {

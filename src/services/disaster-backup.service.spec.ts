@@ -354,6 +354,7 @@ describe('DisasterBackupService', () => {
       replayLog: expect.any(Array),
       replayPlan: expect.any(Object),
     }));
+    expect(payload.localState?.dataSafety?.offlineCommandStore).toEqual(expect.any(Object));
   });
 
   it('buildLocalPayload should export the current owner dock snapshot', async () => {

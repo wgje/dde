@@ -222,8 +222,11 @@ export class ActionQueueStorageService {
     this.storageFailureCallback = callback;
   }
 
+  private ownerRuntimeInstance: ActionQueueOwnerStorageRuntime | null = null;
+
   private ownerStorageRuntime(): ActionQueueOwnerStorageRuntime {
-    return {
+    if (this.ownerRuntimeInstance) return this.ownerRuntimeInstance;
+    this.ownerRuntimeInstance = {
       pendingActions: () => this.ctx.pendingActions(),
       setPendingActions: (queue) => this.ctx.pendingActions.set(queue),
       setQueueSize: (size) => this.ctx.queueSize.set(size),
@@ -237,6 +240,7 @@ export class ActionQueueStorageService {
       saveQueueToStorage: () => this.saveQueueToStorage(),
       requestQueueProcessing: (reason) => this.requestQueueProcessing(reason),
     };
+    return this.ownerRuntimeInstance;
   }
 
   private automaticRetryProcessing = false;
@@ -361,6 +365,7 @@ export class ActionQueueStorageService {
     this.deadLetterSize.set(state.deadLetterSize);
     this.queueFrozen.set(state.queueFrozen);
     this.queueFreezeReason.set(state.queueFreezeReason);
+    this.ownerStorage.adoptSnapshotOrigin(this.getCurrentOwnerUserId(), state.originBaseline, this.ownerStorageRuntime());
   }
 
   currentOwnerStorageStateMatches(state: ActionQueueOwnerStorageStagedState): boolean {
@@ -1074,6 +1079,7 @@ export class ActionQueueStorageService {
   }
 
   reset(): void {
+    this.ownerStorage.clearSnapshotOriginForOwner(this.getCurrentOwnerUserId(), this.ownerStorageRuntime());
     this.queueRestoreGeneration += 1;
     this.deadLetterRestoreGeneration += 1;
     this.restoreBarrier.reset();

@@ -33,6 +33,11 @@ export interface ActionQueueOwnerCurrentQueueLoadDeps {
     ownerUserId: string,
     runtime: ActionQueueOwnerStorageRuntime,
   ) => Promise<QueueBackupRestoreSnapshot | null>;
+  rememberSnapshotOrigin?: (
+    ownerUserId: string,
+    runtime: ActionQueueOwnerStorageRuntime,
+    baseline: { recordFound: boolean; actions: QueuedAction[] },
+  ) => void;
   handleUnrecoverableCorruptQueueSnapshot: (
     ownerUserId: string,
     snapshot: QueueSnapshot,
@@ -53,6 +58,7 @@ export interface ActionQueueOwnerStorageStagedState {
   deadLetterSize: number;
   queueFrozen: boolean;
   queueFreezeReason: string | null;
+  originBaseline?: { recordFound: boolean; actions: readonly QueuedAction[] };
 }
 
 export interface ActionQueueOwnerStorageStageResult {
@@ -194,7 +200,9 @@ function applySavedQueueSnapshot(
   }
 
   const normalizedQueue = filterLocallyRemovedQueuedActions(
-    normalizeQueueForOutbox(queue),
+    normalizeQueueForOutbox(queue).map(action => action.syncState === 'syncing'
+      ? { ...action, syncState: 'pending_sync' as const }
+      : action),
     removedActionIdentities,
   );
   runtime.setPendingActions(normalizedQueue);
@@ -248,6 +256,10 @@ function restoreQueueBackupIntoRuntime(
     if (backupSnapshot === null || !backupSnapshot.recordFound) {
       return handleMissingQueueBackup(restoreOwnerUserId, corruptLocalSnapshot, runtime, deps);
     }
+    deps.rememberSnapshotOrigin?.(restoreOwnerUserId, runtime, {
+      recordFound: true,
+      actions: structuredClone(backupSnapshot.actions),
+    });
     const backupQueue = filterLocallyRemovedQueuedActions(
       backupSnapshot.actions,
       removedActionIdentities,
@@ -360,8 +372,11 @@ function applyRestoredQueueBackup(
     ? mergeBackupWithoutReplacingCurrentActions(queueAtRestoreStart, currentQueue, backupQueue)
     : mergeLoadedQueuedActionsWithBackup(currentQueue, backupQueue);
 
-  runtime.setPendingActions(queue);
-  runtime.setQueueSize(queue.length);
+  const startupQueue = queue.map(action => action.syncState === 'syncing'
+    ? { ...action, syncState: 'pending_sync' as const }
+    : action);
+  runtime.setPendingActions(startupQueue);
+  runtime.setQueueSize(startupQueue.length);
   runtime.syncSentryContext();
   return restoredCount;
 }

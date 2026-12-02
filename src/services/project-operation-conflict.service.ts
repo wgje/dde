@@ -170,11 +170,18 @@ export class ProjectOperationConflictService {
     if (sessionContext && !this.canSettleConflictStateForOwner(sessionContext, projectId, 'resolveConflict:after-get-conflict')) {
       return false;
     }
+    // A fingerprint means the caller made a decision from a concrete stored
+    // record. A missing read is ambiguous (storage failure vs. already absent),
+    // so fail closed and retain the active conflict evidence.
+    if (conflictFingerprint && !currentStoredConflict) return false;
     const canDeleteStoredConflict = !conflictFingerprint
-      || !currentStoredConflict
-      || doesStoredConflictMatchFingerprint(currentStoredConflict, conflictFingerprint);
+      || (!!currentStoredConflict && doesStoredConflictMatchFingerprint(currentStoredConflict, conflictFingerprint));
+    if (conflictFingerprint && !canDeleteStoredConflict) return false;
     if (currentStoredConflict && canDeleteStoredConflict) {
-      await this.conflictStorage.deleteConflict(projectId, ownerUserId);
+      const deleted = await this.conflictStorage.deleteConflict(projectId, ownerUserId, {
+        expectedRecord: currentStoredConflict,
+      });
+      if (!deleted) return false;
       if (sessionContext && !this.canSettleConflictStateForOwner(sessionContext, projectId, 'resolveConflict:after-delete-conflict')) {
         return false;
       }

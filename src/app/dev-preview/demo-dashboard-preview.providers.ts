@@ -23,17 +23,20 @@ export class DemoDashboardMemoryService {
   readonly hasUnresolvedConflicts = computed(() => this.conflictCount() > 0);
   readonly message = signal('');
   private conflict: ConflictRecord | null = null;
+  private conflictReadUnavailable = false;
   readonly syncState = signal({ isOnline: true, isSyncing: false, syncError: null, backgroundSyncNotice: null, cloudSyncPausedReason: null, offlineMode: false });
 
   reset(state: string): void {
     this.queueSize.set(state === 'queue' ? 2 : 0);
     this.message.set('');
-    this.conflict = state === 'conflicts' ? createConflictFixture() : null;
+    this.conflictReadUnavailable = state === 'conflicts-unavailable';
+    this.conflict = ['conflicts', 'conflicts-unavailable'].includes(state) ? createConflictFixture() : null;
     this.conflictCount.set(this.conflict ? 1 : 0);
     this.currentUserId.set(this.conflict?.ownerUserId ?? null);
   }
   async processQueue(): Promise<void> { this.queueSize.set(0); }
-  async getAllConflicts(): Promise<ConflictRecord[]> { return this.conflict ? [structuredClone(this.conflict)] : []; }
+  restoreConflictReadAccess(): void { this.conflictReadUnavailable = false; }
+  async getAllConflicts(): Promise<ConflictRecord[]> { return !this.conflictReadUnavailable && this.conflict ? [structuredClone(this.conflict)] : []; }
   async getConflict(projectId: string): Promise<ConflictRecord | null> {
     return this.conflict?.projectId === projectId ? structuredClone(this.conflict) : null;
   }

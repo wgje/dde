@@ -119,7 +119,7 @@
       "test": "src/app/dev-preview/demo-dashboard-preview.component.spec.ts",
       "scenario": {
         "widget": "dashboard",
-        "state": "status"
+        "state": "conflicts-unavailable"
       }
     },
     "app-flow-batch-delete-dialog": {

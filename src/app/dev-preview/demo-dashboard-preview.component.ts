@@ -27,9 +27,9 @@ export class DemoDashboardPreviewComponent implements AfterViewInit {
   @Input({ alias: 'state' }) set stateInput(value: string) {
     this.state.set(value);
     this.memory.reset(value);
-    this.dashboard?.setActiveTab(value === 'queue' ? 'queue' : ['conflicts', 'resolved'].includes(value) ? 'conflicts' : 'status');
+    this.dashboard?.setActiveTab(value === 'queue' ? 'queue' : ['conflicts', 'conflicts-unavailable', 'resolved'].includes(value) ? 'conflicts' : 'status');
   }
   ngAfterViewInit(): void {
-    queueMicrotask(() => this.dashboard?.setActiveTab(this.state() === 'queue' ? 'queue' : ['conflicts', 'resolved'].includes(this.state()) ? 'conflicts' : 'status'));
+    queueMicrotask(() => this.dashboard?.setActiveTab(this.state() === 'queue' ? 'queue' : ['conflicts', 'conflicts-unavailable', 'resolved'].includes(this.state()) ? 'conflicts' : 'status'));
   }
 }

@@ -94,6 +94,10 @@ describe('ActionQueueOwnerStorageService', () => {
         deadLetterSize: 1,
         queueFrozen: false,
         queueFreezeReason: null,
+        originBaseline: {
+          recordFound: true,
+          actions: [expect.objectContaining({ id: action.id })],
+        },
       },
     });
     expect(Object.isFrozen(result.state?.queue)).toBe(true);
@@ -384,7 +388,46 @@ describe('ActionQueueOwnerStorageService', () => {
     const runtime = createRuntime([action]);
     queueBackupService.backupQueue.mockResolvedValueOnce(true);
     queueBackupService.restoreQueueSnapshot.mockResolvedValueOnce({ recordFound: true, actions: [], savedAt: new Date().toISOString() });
-    await service.persistQueueSnapshotForOwner('user-a', [action], runtime);
+    await expect(service.persistQueueSnapshotForOwner('user-a', [action], runtime)).resolves.toBe(false);
+    expect(runtime.clearQueueFreeze).not.toHaveBeenCalled();
+    expect(runtime.freezeQueueWrites).toHaveBeenCalledWith('storage_failure');
+  });
+
+  it('fails closed when explicit snapshot capture fails even if warning logging throws', async () => {
+    const action = createQueuedAction('uncloneable-snapshot');
+    (action.payload as unknown as Record<string, unknown>)['uncloneable'] = () => undefined;
+    const runtime = createRuntime([action]);
+    loggerCategory.warn.mockImplementationOnce(() => { throw new Error('logger unavailable'); });
+    await expect(service.persistQueueSnapshotForOwner('user-a', [action], runtime)).resolves.toBe(false);
+    expect(runtime.freezeQueueWrites).toHaveBeenCalledWith('storage_failure');
+    expect(queueBackupService.backupQueue).not.toHaveBeenCalled();
+    expect(runtime.clearQueueFreeze).not.toHaveBeenCalled();
+  });
+
+  it('captures explicit snapshot bytes before an asynchronous save can observe caller mutations', async () => {
+    const action = createQueuedAction('explicit-captured-bytes');
+    const captured = structuredClone(action);
+    const runtime = createRuntime([action]);
+    let finish!: (saved: boolean) => void;
+    queueBackupService.backupQueue.mockImplementationOnce(() => new Promise<boolean>(resolve => { finish = resolve; }));
+    queueBackupService.restoreQueueSnapshot.mockResolvedValueOnce({ recordFound: true, actions: [captured], savedAt: null });
+    const save = service.persistQueueSnapshotForOwner('user-a', [action], runtime);
+    action.retryCount += 1;
+    finish(true);
+    await expect(save).resolves.toBe(true);
+    expect(queueBackupService.backupQueue.mock.calls[0][0]).toEqual([captured]);
+    expect(runtime.clearQueueFreeze).not.toHaveBeenCalled();
+  });
+
+  it('verifies an old owner snapshot without freezing or thawing the new owner on mismatch', async () => {
+    const action = createQueuedAction('old-owner-explicit-save');
+    const runtime = createRuntime([action]);
+    currentUserId.set('user-b');
+    queueBackupService.backupQueue.mockResolvedValueOnce(true);
+    queueBackupService.restoreQueueSnapshot.mockResolvedValueOnce({ recordFound: true, actions: [], savedAt: null });
+    await expect(service.persistQueueSnapshotForOwner('user-a', [action], runtime)).resolves.toBe(false);
+    expect(queueBackupService.restoreQueueSnapshot).toHaveBeenCalledWith('user-a', expect.any(Function));
+    expect(runtime.freezeQueueWrites).not.toHaveBeenCalled();
     expect(runtime.clearQueueFreeze).not.toHaveBeenCalled();
   });
 
@@ -433,6 +476,7 @@ describe('ActionQueueOwnerStorageService', () => {
   it('falls back to local queue mutation when IndexedDB update warning logging fails', async () => {
     const runtime = createRuntime([]);
     const action = createQueuedAction('fallback-mutation-action');
+    queueBackupService.restoreQueueSnapshot.mockResolvedValueOnce({ recordFound: true, actions: [action], savedAt: new Date().toISOString() });
     queueBackupService.updateQueue.mockRejectedValueOnce(new Error('idb update failed'));
     queueBackupService.backupQueue.mockResolvedValueOnce(true);
     loggerCategory.warn.mockImplementationOnce(() => {

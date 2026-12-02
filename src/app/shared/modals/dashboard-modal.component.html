@@ -348,6 +348,16 @@
                     (selectionChange)="onTaskSelectionChange(conflict.projectId, $event)" />
                 </div>
               </div>
+            } @empty {
+              <div data-testid="conflict-details-unavailable" role="status"
+                   class="rounded-lg border border-amber-200 bg-amber-50 p-3 dark:border-amber-800 dark:bg-amber-900/20">
+                <h3 class="text-sm font-semibold text-amber-900 dark:text-amber-200">冲突详情暂未读取</h3>
+                <p class="mt-1 text-xs text-amber-800 dark:text-amber-300">仍有待核对记录，但目前未能加载详情；这不表示冲突已解决。请重试读取，不要清除站点数据。</p>
+                <button type="button" (click)="loadConflicts()"
+                        class="mt-3 min-h-12 rounded-lg border border-amber-400 px-3 py-2 text-xs font-medium text-amber-900 dark:text-amber-200">
+                  重新读取冲突详情
+                </button>
+              </div>
             }
             <div class="text-[10px] text-stone-400 dark:text-stone-500 p-2 bg-stone-50 dark:bg-stone-800 rounded-lg space-y-1">
               <p>💡 <span class="font-medium">系统建议说明：</span></p>

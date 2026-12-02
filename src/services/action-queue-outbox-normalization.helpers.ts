@@ -82,6 +82,7 @@ export function getQueuedActionOperationIdentity(operationId: unknown): string |
 function normalizePendingActionSyncState(syncState: unknown): OutboxSyncState {
   if (
     syncState === 'held'
+    || syncState === 'syncing'
     || syncState === 'retry_scheduled'
     || syncState === 'conflict_detected'
     || syncState === 'conflict_saved'
