@@ -313,7 +313,7 @@ describe('ActionQueueOwnerStorageService', () => {
     const runtime = createRuntime([createQueuedAction('mirror-without-durable')]);
     queueBackupService.backupQueue.mockResolvedValueOnce(false);
 
-    service.saveCurrentQueueToStorage(runtime);
+    await service.saveCurrentQueueToStorage(runtime);
     await flushAsyncBackup();
 
     expect(runtime.clearQueueFreeze).not.toHaveBeenCalled();
@@ -330,7 +330,7 @@ describe('ActionQueueOwnerStorageService', () => {
       savedAt: new Date().toISOString(),
     });
 
-    service.saveCurrentQueueToStorage(runtime);
+    await service.saveCurrentQueueToStorage(runtime);
     await flushAsyncBackup();
 
     expect(runtime.clearQueueFreeze).not.toHaveBeenCalled();
@@ -374,7 +374,7 @@ describe('ActionQueueOwnerStorageService', () => {
       savedAt: new Date().toISOString(),
     });
 
-    service.saveCurrentQueueToStorage(runtime);
+    await service.saveCurrentQueueToStorage(runtime);
     await flushAsyncBackup();
 
     expect(runtime.clearQueueFreeze).toHaveBeenCalledOnce();
