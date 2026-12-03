@@ -1,6 +1,7 @@
 import { Injector, runInInjectionContext } from '@angular/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConflictStorageService, toStoredConflictRecord, type ConflictRecord } from './conflict-storage.service';
+import { createProjectConflictRecordFingerprint } from './conflict-storage.helpers';
 import { LoggerService } from './logger.service';
 import { AuthService } from './auth.service';
 import { AUTH_CONFIG } from '../config/auth.config';
@@ -326,6 +327,129 @@ describe('ConflictStorageService fallback isolation', () => {
       'op-task-a',
       'op-connection-a',
     ]);
+  });
+
+  it('complete cleanup 释放 handoff 后重试必须幂等 committed，不得死循环 retry', async () => {
+    const db = createFakeConflictDb();
+    vi.spyOn(service as unknown as { getDb: () => Promise<IDBDatabase> }, 'getDb').mockResolvedValue(db);
+
+    const baseProject = {
+      id: 'proj-complete-release', name: 'Decision local', description: '',
+      createdDate: '2026-03-30T00:00:00.000Z', updatedAt: '2026-03-30T00:00:00.000Z',
+      version: 1, tasks: [], connections: [],
+    };
+    const decision: ConflictRecord = {
+      projectId: 'proj-complete-release', ownerUserId: 'user-a', localProject: baseProject,
+      conflictedAt: '2026-03-30T00:00:00.000Z', localVersion: 1, reason: 'version_mismatch',
+    };
+    const fingerprint = createProjectConflictRecordFingerprint(decision);
+    await service.saveConflict({
+      ...decision,
+      localHandoff: {
+        kind: 'resolved-project-conflict', state: 'required', ownerUserId: 'user-a',
+        projectId: 'proj-complete-release', actionId: 'action-complete', operationId: 'operation-complete',
+        payloadDigest: 'payload-complete', conflictFingerprint: fingerprint,
+      },
+    });
+    const identity = {
+      ownerUserId: 'user-a', projectId: 'proj-complete-release', actionId: 'action-complete',
+      operationId: 'operation-complete', payloadDigest: 'payload-complete',
+      conflictFingerprint: fingerprint, reservationId: 'reservation-complete',
+    };
+    await service.reserveProjectConflictLocalHandoff({ ...identity, reservedAt: '2026-12-03T00:00:00.000Z' });
+    // 晚到证据使清理路径保留记录而不能删整条。
+    await service.saveConflict({
+      ...decision, conflictedAt: '2026-03-30T00:10:00.000Z', localVersion: 2,
+      operationConflicts: [{
+        actionType: 'task:update', entityType: 'task', entityId: 'task-a',
+        projectId: 'proj-complete-release', operationId: 'operation-late',
+        localEntity: { id: 'task-a', content: 'Late' } as never,
+        message: 'Late conflict', conflictedAt: '2026-03-30T00:10:00.000Z', reason: 'remote-newer',
+      }],
+    });
+    for (const [expectedState, nextState] of [
+      ['reserved', 'effects-applied'], ['effects-applied', 'complete'],
+    ] as const) {
+      await service.advanceProjectConflictLocalHandoff({ ...identity, expectedState, nextState, transitionedAt: '2026-03-30T00:20:00.000Z' });
+    }
+    await service.deleteCompletedProjectConflictLocalHandoff(identity);
+    const released = await service.getConflict('proj-complete-release');
+    expect(released?.localHandoff).toBeUndefined();
+
+    // 幂等：已释放的记录再次清理必须告知已完成，而非 identity-mismatch。
+    await expect(service.deleteCompletedProjectConflictLocalHandoff(identity))
+      .resolves.toEqual({ status: 'committed' });
+  });
+
+  it('handoff 存续期间新证据不得拆掉已绑定指纹，persist 必须 committed', async () => {
+    const db = createFakeConflictDb();
+    vi.spyOn(service as unknown as { getDb: () => Promise<IDBDatabase> }, 'getDb').mockResolvedValue(db);
+
+    const baseProject = {
+      id: 'proj-handoff-drift',
+      name: 'Decision local',
+      description: '',
+      createdDate: '2026-03-30T00:00:00.000Z',
+      updatedAt: '2026-03-30T00:00:00.000Z',
+      version: 2,
+      tasks: [],
+      connections: [],
+    };
+    const decision = {
+      projectId: 'proj-handoff-drift', ownerUserId: 'user-a', localProject: baseProject,
+      remoteProject: { ...baseProject, name: 'Decision remote', version: 4 },
+      remoteSnapshotFresh: true, conflictedAt: '2026-03-30T00:00:00.000Z', localVersion: 2,
+      remoteVersion: 4, reason: 'version_mismatch' as const, acknowledged: false,
+      operationConflicts: [{
+        actionId: 'action-decision', actionType: 'task:update' as const,
+        entityType: 'task' as const, entityId: 'task-a', projectId: 'proj-handoff-drift',
+        operationId: 'operation-decision', localEntity: { id: 'task-a', content: 'Local' } as never,
+        message: 'Decision conflict', conflictedAt: '2026-03-30T00:00:00.000Z',
+        reason: 'remote-newer' as const,
+      }],
+    };
+    const fingerprint = createProjectConflictRecordFingerprint(decision);
+    await service.saveConflict({
+      ...decision,
+      localHandoff: {
+        kind: 'resolved-project-conflict', state: 'required', ownerUserId: 'user-a',
+        projectId: 'proj-handoff-drift', actionId: 'action-decision',
+        operationId: 'operation-decision', payloadDigest: 'payload-decision',
+        conflictFingerprint: fingerprint,
+      },
+    });
+
+    await service.saveConflict({
+      projectId: 'proj-handoff-drift', ownerUserId: 'user-a',
+      localProject: { ...baseProject, name: 'Late local edit', version: 5 },
+      remoteProject: { ...baseProject, name: 'Late remote', version: 9 },
+      remoteSnapshotFresh: true, conflictedAt: '2026-03-30T00:10:00.000Z', localVersion: 5,
+      remoteVersion: 9, reason: 'version_mismatch', acknowledged: false,
+      operationConflicts: [{
+        actionId: 'action-late', actionType: 'task:update',
+        entityType: 'task', entityId: 'task-b', projectId: 'proj-handoff-drift',
+        operationId: 'operation-late', localEntity: { id: 'task-b', content: 'Late' } as never,
+        message: 'Late conflict', conflictedAt: '2026-03-30T00:10:00.000Z', reason: 'remote-newer',
+      }],
+    });
+
+    const stored = await service.getConflict('proj-handoff-drift') as ConflictRecord & {
+      deferredOperationConflicts?: Array<{ operationId?: string }>;
+    } | null;
+    expect(stored?.conflictedAt).toBe('2026-03-30T00:00:00.000Z');
+    expect(stored?.remoteVersion).toBe(4);
+    expect(stored?.localProject.name).toBe('Decision local');
+    expect(stored?.operationConflicts?.map(item => item.operationId)).toEqual(['operation-decision']);
+    expect(stored?.deferredOperationConflicts?.map(item => item.operationId)).toEqual(['operation-late']);
+    expect(createProjectConflictRecordFingerprint(stored!)).toBe(fingerprint);
+
+    const persisted = await service.persistProjectConflictLocalHandoffRequirement({
+      ownerUserId: 'user-a', projectId: 'proj-handoff-drift', actionId: 'action-decision',
+      operationId: 'operation-decision', payloadDigest: 'payload-decision',
+      conflictFingerprint: fingerprint, conflictRecord: stored!,
+    });
+
+    expect(persisted).toEqual({ status: 'committed' });
   });
 
   it('saveConflict 应合并 IndexedDB 与 fallback 中的 operationConflicts，避免恢复源互相覆盖', async () => {

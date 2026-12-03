@@ -30,9 +30,18 @@ export class DemoDashboardMemoryService {
     this.queueSize.set(state === 'queue' ? 2 : 0);
     this.message.set('');
     this.conflictReadUnavailable = state === 'conflicts-unavailable';
-    this.conflict = ['conflicts', 'conflicts-unavailable'].includes(state) ? createConflictFixture() : null;
+    this.conflict = ['conflicts', 'conflicts-unavailable', 'conflicts-stale-snapshot', 'resolution', 'resolution-stale'].includes(state)
+      ? createConflictFixture()
+      : null;
+    if (['conflicts-stale-snapshot', 'resolution-stale'].includes(state) && this.conflict) {
+      this.conflict = { ...this.conflict, remoteSnapshotFresh: false };
+    }
     this.conflictCount.set(this.conflict ? 1 : 0);
     this.currentUserId.set(this.conflict?.ownerUserId ?? null);
+  }
+  get resolutionData() {
+    const record = this.conflict;
+    return record?.remoteProject ? { ...record, remoteProject: record.remoteProject } : null;
   }
   async processQueue(): Promise<void> { this.queueSize.set(0); }
   restoreConflictReadAccess(): void { this.conflictReadUnavailable = false; }

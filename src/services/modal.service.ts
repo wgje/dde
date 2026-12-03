@@ -57,6 +57,8 @@ export interface ConflictData {
   localProject: Project;
   remoteProject: Project;
   projectId: string;
+  /** remoteProject 是否为本轮冲突新鲜获取；缺省为未确认。 */
+  remoteSnapshotFresh?: boolean;
   pendingTaskDeleteIds?: string[];
   operationConflicts?: OperationConflictRecord[];
 }

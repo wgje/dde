@@ -1,9 +1,10 @@
 import { Injectable, inject } from '@angular/core';
 import type { Project } from '../models';
 import { ActionQueueService } from './action-queue.service';
-import type {
-  LocalHandoffIdentity,
-  LocalHandoffQueueMutationResult,
+import {
+  ConflictHandoffContendedError,
+  type LocalHandoffIdentity,
+  type LocalHandoffQueueMutationResult,
 } from './action-queue-held-action.controller';
 import type { ProjectPayload, QueuedAction } from './action-queue.types';
 import { AuthService } from './auth.service';
@@ -20,6 +21,7 @@ import {
 import { SyncRpcClientService, type SyncRpcResult } from './sync-rpc-client.service';
 import { SyncWriterLeaseService, type LeaseHandle } from './sync-writer-lease.service';
 import { UserSessionService } from './user-session.service';
+import { createDerivedSyncOperationId } from '../utils/sync-operation-id';
 import {
   createProjectConflictHandoffPayloadDigest,
   createProjectConflictHandoffReservationId,
@@ -67,7 +69,7 @@ export interface ProjectConflictDurableSyncRequest {
 }
 
 export type ProjectConflictDurableSyncResult =
-  | { status: 'complete' | 'queued' | 'deferred' | 'stale' | 'storage-failed' };
+  | { status: 'complete' | 'queued' | 'deferred' | 'stale' | 'storage-failed' | 'contended' };
 
 type SettleProjectConflictHandoff = (
   input: ProjectConflictRetrySettlementInput,
@@ -105,15 +107,36 @@ export class ProjectConflictDirectSyncService {
       conflictHandoff: { conflictRecord, remoteProject },
     };
     const payloadDigest = createProjectConflictHandoffPayloadDigest(payload);
-    const receipt = await this.actionQueue.enqueueHeldDurablyForOwner(
-      input.ownerUserId,
-      {
-        type: 'update', entityType: 'project', entityId: input.resolvedProject.id,
-        payload,
-      },
-      { projectId: input.resolvedProject.id, payloadDigest, conflictFingerprint },
+    const handoffOperationId = createDerivedSyncOperationId(
+      `${input.ownerUserId}:${input.resolvedProject.id}`,
+      `project-conflict-handoff:${conflictFingerprint}`,
     );
-    if (!receipt) return { status: 'storage-failed' };
+    let receipt;
+    try {
+      receipt = await this.actionQueue.enqueueHeldDurablyForOwner(
+        input.ownerUserId,
+        {
+          type: 'update', entityType: 'project', entityId: input.resolvedProject.id,
+          operationId: handoffOperationId,
+          payload,
+        },
+        { projectId: input.resolvedProject.id, payloadDigest, conflictFingerprint },
+      );
+    } catch (error) {
+      if (error instanceof ConflictHandoffContendedError) return { status: 'contended' };
+      throw error;
+    }
+    if (!receipt) {
+      const getConflict = this.conflictStorage.getConflict;
+      if (typeof getConflict === 'function') {
+        const current = await getConflict.call(this.conflictStorage, input.resolvedProject.id).catch(() => null);
+        if (current?.localHandoff?.conflictFingerprint === conflictFingerprint
+          && current.localHandoff.state !== 'complete') {
+          return { status: 'deferred' };
+        }
+      }
+      return { status: 'storage-failed' };
+    }
     if (!this.isFenceCurrent(input)) return { status: 'stale' };
 
     const reservationId = createProjectConflictHandoffReservationId(

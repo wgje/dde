@@ -12,6 +12,8 @@ type ConflictModalData = {
   localProject: Project;
   remoteProject: Project;
   projectId: string;
+  /** 当前 remoteProject 是否为本轮冲突新鲜获取；缺省为未确认，不能用于自动建议。 */
+  remoteSnapshotFresh?: boolean;
   operationConflicts?: OperationConflictRecord[];
 };
 
@@ -20,7 +22,10 @@ interface OperationConflictSummary {
   actionLabel: string;
   reasonLabel: string;
   localSummary: string;
-  remoteSummary: string;
+  /** 当前云端快照命中该实体时显示；否则不冒充当前云端。 */
+  remoteSummary?: string;
+  /** 该次失败操作当时保存的远端证据。 */
+  historicalRemoteSummary?: string;
   message: string;
 }
 
@@ -87,11 +92,11 @@ interface OperationConflictSummary {
             </div>
             <div class="p-2 bg-white dark:bg-stone-700 rounded border border-stone-100 dark:border-stone-600">
               <div class="text-stone-400 dark:text-stone-400 mb-0.5">本地任务数</div>
-              <div class="font-medium text-indigo-600 dark:text-indigo-400">{{ conflictData()?.localProject?.tasks?.length || 0 }}</div>
+              <div class="font-medium text-indigo-600 dark:text-indigo-400">{{ localTasks().length }}</div>
             </div>
             <div class="p-2 bg-white dark:bg-stone-700 rounded border border-stone-100 dark:border-stone-600">
               <div class="text-stone-400 dark:text-stone-400 mb-0.5">云端任务数</div>
-              <div class="font-medium text-teal-600 dark:text-teal-400">{{ conflictData()?.remoteProject?.tasks?.length || 0 }}</div>
+              <div class="font-medium text-teal-600 dark:text-teal-400">{{ remoteSnapshotFresh() ? remoteTasks().length : '未确认' }}</div>
             </div>
           </div>
         </div>
@@ -114,11 +119,19 @@ interface OperationConflictSummary {
                       <span class="text-stone-400 dark:text-stone-500">本地：</span>
                       <span class="break-words">{{ summary.localSummary }}</span>
                     </div>
-                    <div class="min-w-0">
-                      <span class="text-stone-400 dark:text-stone-500">云端：</span>
-                      <span class="break-words">{{ summary.remoteSummary }}</span>
-                    </div>
+                    @if (summary.remoteSummary) {
+                      <div class="min-w-0">
+                        <span class="text-stone-400 dark:text-stone-500">当前云端：</span>
+                        <span class="break-words">{{ summary.remoteSummary }}</span>
+                      </div>
+                    }
                   </div>
+                  @if (summary.historicalRemoteSummary) {
+                    <div class="mt-1 min-w-0 text-[10px] text-stone-500 dark:text-stone-400">
+                      <span>历史操作时记录：</span>
+                      <span class="break-words">{{ summary.historicalRemoteSummary }}</span>
+                    </div>
+                  }
                   <p class="mt-1 break-words text-stone-500 dark:text-stone-400">{{ summary.message }}</p>
                 </div>
               }
@@ -205,7 +218,7 @@ interface OperationConflictSummary {
             <div class="text-xs text-stone-500 dark:text-stone-400 space-y-1">
               <p class="flex items-center gap-1.5">
                 <span class="w-1.5 h-1.5 rounded-full bg-indigo-400"></span>
-                任务数：<span class="font-medium text-indigo-600 dark:text-indigo-400">{{ conflictData()?.localProject?.tasks?.length || 0 }}</span>
+                任务数：<span class="font-medium text-indigo-600 dark:text-indigo-400">{{ localTasks().length }}</span>
               </p>
               <p class="flex items-center gap-1.5">
                 <span class="w-1.5 h-1.5 rounded-full bg-stone-300 dark:bg-stone-500"></span>
@@ -244,11 +257,11 @@ interface OperationConflictSummary {
             <div class="text-xs text-stone-500 dark:text-stone-400 space-y-1">
               <p class="flex items-center gap-1.5">
                 <span class="w-1.5 h-1.5 rounded-full bg-teal-400"></span>
-                任务数：<span class="font-medium text-teal-600 dark:text-teal-400">{{ conflictData()?.remoteProject?.tasks?.length || 0 }}</span>
+                任务数：<span class="font-medium text-teal-600 dark:text-teal-400">{{ remoteSnapshotFresh() ? remoteTasks().length : '未确认' }}</span>
               </p>
               <p class="flex items-center gap-1.5">
                 <span class="w-1.5 h-1.5 rounded-full bg-stone-300 dark:bg-stone-500"></span>
-                修改：{{ conflictData()?.remoteProject?.updatedAt | date:'yyyy-MM-dd HH:mm' }}
+                修改：{{ remoteSnapshotFresh() ? (conflictData()?.remoteProject?.updatedAt | date:'yyyy-MM-dd HH:mm') : '未确认' }}
               </p>
             </div>
             <div class="mt-2 rounded bg-teal-50 px-2 py-1 text-[10px] text-teal-600 transition-opacity dark:bg-teal-900/50 dark:text-teal-300 md:opacity-0 md:group-hover:opacity-100">
@@ -265,6 +278,11 @@ interface OperationConflictSummary {
             </svg>
             <div class="flex-1">
               <div class="text-xs font-medium text-violet-700 dark:text-violet-300 mb-1">系统建议（推荐）</div>
+              @if (!remoteSnapshotFresh()) {
+                <p class="mb-2 rounded bg-amber-50 px-2 py-1 text-[10px] text-amber-700 dark:bg-amber-900/30 dark:text-amber-200">
+                  本轮云端快照尚未确认，系统不会根据历史操作证据自动判断。请重新打开冲突以刷新云端版本。
+                </p>
+              }
               <p class="text-[10px] text-violet-600 dark:text-violet-400 mb-1">{{ overallSuggestion() }}</p>
               <p class="text-[10px] text-violet-500 dark:text-violet-400 mb-2">{{ suggestedResolutionSummary() }}</p>
               <div class="flex flex-wrap items-center gap-2 mb-2 text-[9px]">
@@ -378,29 +396,21 @@ export class ConflictModalComponent {
   /** 用户逐任务选择结果 */
   taskResolutions = signal<TaskResolutionMap>(new Map());
 
-  /** 计算本地任务列表 */
-  localTasks = computed<Task[]>(() => {
-    const data = this.conflictData();
-    return this.mergeTaskOperationConflictEvidence(
-      data?.localProject?.tasks || [],
-      data?.operationConflicts,
-      'local',
-    );
-  });
+  /** 当前本地任务快照；历史 operation 证据只用于审计，不覆盖当前实体。 */
+  localTasks = computed<Task[]>(() => this.conflictData()?.localProject?.tasks || []);
 
-  /** 计算云端任务列表 */
-  remoteTasks = computed<Task[]>(() => {
-    const data = this.conflictData();
-    return this.mergeTaskOperationConflictEvidence(
-      data?.remoteProject?.tasks || [],
-      data?.operationConflicts,
-      'remote',
-    );
-  });
+  /** 只有新鲜确认的 remoteProject 才能作为当前云端比较基线。 */
+  readonly remoteSnapshotFresh = computed(() => this.conflictData()?.remoteSnapshotFresh === true);
+
+  remoteTasks = computed<Task[]>(() => (
+    this.remoteSnapshotFresh()
+      ? this.conflictData()?.remoteProject?.tasks || []
+      : []
+  ));
 
   autoReport = computed(() => {
     const data = this.conflictData();
-    if (!data) {
+    if (!data || !this.remoteSnapshotFresh()) {
       return null;
     }
 
@@ -415,7 +425,11 @@ export class ConflictModalComponent {
   operationConflictSummaries = computed(() => this.mapOperationConflictSummaries(
     this.conflictData()?.operationConflicts,
   ));
-  overallSuggestion = computed(() => this.autoReport()?.overallSuggestion || '系统已完成冲突诊断');
+  overallSuggestion = computed(() => (
+    this.remoteSnapshotFresh()
+      ? this.autoReport()?.overallSuggestion || '系统已完成冲突诊断'
+      : '云端版本尚未确认，暂不提供自动建议'
+  ));
   activeResolutionLabel = computed(() => {
     switch (this.activeResolution()) {
       case 'local':
@@ -470,6 +484,10 @@ export class ConflictModalComponent {
   }
 
   applySuggestedResolution(): void {
+    if (!this.canApplySuggestedResolution()) {
+      return;
+    }
+
     this.applyPlan.emit(this.buildResolutionPlan());
   }
 
@@ -483,43 +501,6 @@ export class ConflictModalComponent {
     this.cancel.emit();
   }
 
-  private mergeTaskOperationConflictEvidence(
-    snapshotTasks: Task[],
-    operationConflicts: OperationConflictRecord[] | undefined,
-    side: 'local' | 'remote',
-  ): Task[] {
-    if (!operationConflicts?.length) {
-      return snapshotTasks;
-    }
-
-    const merged = [...snapshotTasks];
-    const taskIndexes = new Map(merged.map((task, index) => [task.id, index]));
-
-    for (const conflict of operationConflicts) {
-      if (conflict.entityType !== 'task') {
-        continue;
-      }
-
-      const task = side === 'local'
-        ? conflict.localEntity as Task
-        : conflict.remoteEntity as Task | undefined;
-
-      if (!task?.id) {
-        continue;
-      }
-
-      const existingIndex = taskIndexes.get(task.id);
-      if (existingIndex === undefined) {
-        taskIndexes.set(task.id, merged.length);
-        merged.push(task);
-      } else {
-        merged[existingIndex] = task;
-      }
-    }
-
-    return merged;
-  }
-
   private mapOperationConflictSummaries(
     operationConflicts: OperationConflictRecord[] | undefined,
   ): OperationConflictSummary[] {
@@ -527,14 +508,33 @@ export class ConflictModalComponent {
       return [];
     }
 
-    return operationConflicts.map((conflict, index) => ({
-      id: conflict.operationId || conflict.actionId || `${conflict.entityType}:${conflict.entityId}:${index}`,
-      actionLabel: this.getOperationConflictActionLabel(conflict.actionType),
-      reasonLabel: this.getOperationConflictReasonLabel(conflict.reason),
-      localSummary: this.summarizeOperationConflictEntity(conflict.localEntity, conflict.entityType),
-      remoteSummary: this.summarizeOperationConflictEntity(conflict.remoteEntity, conflict.entityType),
-      message: conflict.message,
-    }));
+    const data = this.conflictData();
+    return operationConflicts.map((conflict, index) => {
+      const currentRemote = this.remoteSnapshotFresh()
+        ? this.findSnapshotEntity(data?.remoteProject, conflict)
+        : undefined;
+      return {
+        id: conflict.operationId || conflict.actionId || `${conflict.entityType}:${conflict.entityId}:${index}`,
+        actionLabel: this.getOperationConflictActionLabel(conflict.actionType),
+        reasonLabel: this.getOperationConflictReasonLabel(conflict.reason),
+        localSummary: this.summarizeOperationConflictEntity(conflict.localEntity, conflict.entityType),
+        remoteSummary: currentRemote
+          ? this.summarizeOperationConflictEntity(currentRemote, conflict.entityType)
+          : undefined,
+        historicalRemoteSummary: conflict.remoteEntity
+          ? this.summarizeOperationConflictEntity(conflict.remoteEntity, conflict.entityType)
+          : undefined,
+        message: conflict.message,
+      };
+    });
+  }
+
+  private findSnapshotEntity(
+    project: Project | undefined,
+    conflict: OperationConflictRecord,
+  ): OperationConflictRecord['localEntity'] | undefined {
+    const entities = conflict.entityType === 'task' ? project?.tasks : project?.connections;
+    return entities?.find(entity => entity.id === conflict.entityId);
   }
 
   private getOperationConflictActionLabel(actionType: OperationConflictRecord['actionType']): string {

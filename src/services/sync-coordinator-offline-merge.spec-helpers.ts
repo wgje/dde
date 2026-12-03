@@ -151,7 +151,10 @@ export function registerSyncCoordinatorOfflineMergeSpecs(context: SyncCoordinato
         expect(onConflictSpy).toHaveBeenCalledWith({
           localProject: offlineProject,
           remoteProject: cloudProject,
-          projectId: 'proj-1'
+          projectId: 'proj-1',
+          remoteSnapshotFresh: true,
+          pendingTaskDeleteIds: undefined,
+          pendingTaskDeleteBaseUpdatedAtMap: undefined,
         });
         expect(service.hasConflict()).toBe(true);
       });
@@ -160,6 +163,7 @@ export function registerSyncCoordinatorOfflineMergeSpecs(context: SyncCoordinato
         local: offlineProject,
         remote: cloudProject,
         projectId: 'proj-1',
+        remoteSnapshotFresh: true,
         conflictedAt: expect.any(String),
         pendingTaskDeleteIds: undefined,
         pendingTaskDeleteBaseUpdatedAtMap: undefined,

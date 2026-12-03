@@ -581,11 +581,36 @@ export function isRestorableConflictRecord(
     && record.conflictedAt.length > 0
     && typeof record.localVersion === 'number'
     && isRestorableConflictReason(record.reason)
-    && isRestorableOperationConflicts(record.operationConflicts, record.projectId);
+    && isRestorableOperationConflicts(record.operationConflicts, record.projectId)
+    && isRestorableOperationConflicts(record.deferredOperationConflicts, record.projectId)
+    && isRestorableDeferredConflictSnapshots(record.deferredConflictSnapshots, record.projectId)
+    && isRestorableDeferredConflictSnapshots(record.historicalConflictSnapshots, record.projectId)
+    && isRestorableOperationConflicts(record.historicalOperationConflicts, record.projectId)
+    && (record.retiredLocalHandoffs === undefined || (Array.isArray(record.retiredLocalHandoffs)
+      && record.retiredLocalHandoffs.every(receipt => receipt && typeof receipt === 'object'
+        && receipt.ownerUserId === ownerUserId && receipt.projectId === record.projectId
+        && ['actionId', 'operationId', 'payloadDigest', 'conflictFingerprint', 'reservationId']
+          .every(key => typeof (receipt as unknown as Record<string, unknown>)[key] === 'string'
+            && ((receipt as unknown as Record<string, string>)[key]?.length ?? 0) > 0))));
+}
+
+function isRestorableDeferredConflictSnapshots(
+  snapshots: ConflictRecord['deferredConflictSnapshots'],
+  projectId: string,
+): snapshots is NonNullable<ConflictRecord['deferredConflictSnapshots']> | undefined {
+  if (snapshots === undefined) return true;
+  if (!Array.isArray(snapshots)) return false;
+  return snapshots.every(snapshot => isUnknownRecord(snapshot)
+    && typeof snapshot['conflictedAt'] === 'string'
+    && snapshot['conflictedAt'].length > 0
+    && typeof snapshot['localVersion'] === 'number'
+    && isRestorableConflictProject(snapshot['localProject'], projectId)
+    && (snapshot['remoteProject'] === undefined
+      || isRestorableConflictProject(snapshot['remoteProject'], projectId)));
 }
 
 function isRestorableOperationConflicts(
-  operationConflicts: ConflictRecord['operationConflicts'],
+  operationConflicts: ConflictRecord['operationConflicts'] | ConflictRecord['deferredOperationConflicts'],
   projectId: string,
 ): operationConflicts is OperationConflictRecord[] | undefined {
   if (operationConflicts === undefined) {

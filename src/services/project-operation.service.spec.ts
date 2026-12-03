@@ -8,6 +8,7 @@ import {
   type ProjectOperationServiceSpecContext,
 } from './project-operation.test-harness';
 import type { Project } from '../models';
+import { createProjectConflictHandoffReservationId } from './project-operation-conflict-retry-settlement.controller';
 import {
   configureProjectStateData,
   registerProjectOperationCurrentDataSpecs,
@@ -130,7 +131,7 @@ describe('ProjectOperationService', () => {
     configureProjectStateData(mockProjectState, shellProjects, currentProjects, options);
   }
 
-  it('resolveConflict backgroundPersist 应在 durable executor 确认 queued 后返回', async () => {
+  it('resolveConflict backgroundPersist 在仅 queued 时不能把冲突标记为完成', async () => {
     mockConflictStorage.getConflict.mockResolvedValueOnce({
       projectId: 'proj-bg',
       localProject: createProject({ id: 'proj-bg', name: 'Local Conflict' }),
@@ -149,11 +150,78 @@ describe('ProjectOperationService', () => {
 
     const resolved = await service.resolveConflict('proj-bg', 'local', { backgroundPersist: true });
 
-    expect(resolved).toBe(true);
+    expect(resolved).toBe(false);
     expect(mockProjectConflictDirectSync.executeDurably).toHaveBeenCalledWith(
       expect.objectContaining({ background: true, ownerUserId: 'user-1' }), expect.any(Function),
     );
+    expect(mockConflictStorage.deleteConflict).not.toHaveBeenCalled();
+    expect(mockSyncCoordinator.clearActiveConflict).not.toHaveBeenCalled();
     expect(mockSyncCoordinator.core.saveProjectSmart).not.toHaveBeenCalled();
+  });
+
+  it('reports an existing competing decision without suggesting storage cleanup', async () => {
+    mockConflictStorage.getConflict.mockResolvedValueOnce({
+      projectId: 'proj-contended',
+      localProject: createProject({ id: 'proj-contended', name: 'Local Conflict' }),
+      remoteProject: createProject({ id: 'proj-contended', name: 'Remote Conflict', version: 3 }),
+      conflictedAt: '2026-03-30T00:00:00.000Z',
+      localVersion: 1,
+      remoteVersion: 3,
+    });
+    mockProjectState.getProject.mockReturnValue(createProject({ id: 'proj-contended', name: 'Local Conflict' }));
+    mockSyncCoordinator.resolveConflict.mockResolvedValueOnce({
+      ok: true,
+      value: createProject({ id: 'proj-contended', name: 'Resolved Conflict', version: 4 }),
+    });
+    mockUserSession.currentUserId.mockReturnValue('user-1');
+    mockProjectConflictDirectSync.executeDurably.mockResolvedValueOnce({ status: 'contended' });
+
+    const resolved = await service.resolveConflict('proj-contended', 'local', { backgroundPersist: true });
+
+    expect(resolved).toBe(false);
+    expect(mockToast.warning).toHaveBeenCalled();
+    expect(mockToast.error).not.toHaveBeenCalled();
+    expect(mockProjectConflictDirectSync.executeDurably).toHaveBeenCalledWith(
+      expect.objectContaining({ background: true, ownerUserId: 'user-1' }), expect.any(Function),
+    );
+    expect(mockConflictStorage.deleteConflict).not.toHaveBeenCalled();
+    expect(mockSyncCoordinator.clearActiveConflict).not.toHaveBeenCalled();
+    expect(mockSyncCoordinator.core.saveProjectSmart).not.toHaveBeenCalled();
+  });
+
+  it('resolveConflict 只有远端 settlement complete 后才清除匹配的冲突证据', async () => {
+    const conflictRecord = {
+      projectId: 'proj-complete',
+      ownerUserId: 'user-1',
+      localProject: createProject({ id: 'proj-complete', name: 'Local Conflict' }),
+      remoteProject: createProject({ id: 'proj-complete', name: 'Remote Conflict', version: 3 }),
+      conflictedAt: '2026-03-30T00:00:00.000Z',
+      localVersion: 1,
+      remoteVersion: 3,
+    };
+    mockConflictStorage.getConflict.mockResolvedValue(conflictRecord);
+    mockSyncCoordinator.conflictData.mockReturnValue({
+      projectId: conflictRecord.projectId,
+      local: conflictRecord.localProject,
+      remote: conflictRecord.remoteProject,
+      conflictedAt: conflictRecord.conflictedAt,
+    });
+    mockProjectState.getProject.mockReturnValue(conflictRecord.localProject);
+    mockSyncCoordinator.resolveConflict.mockResolvedValueOnce({
+      ok: true,
+      value: createProject({ id: 'proj-complete', name: 'Resolved Conflict', version: 4 }),
+    });
+    mockUserSession.currentUserId.mockReturnValue('user-1');
+    mockProjectConflictDirectSync.executeDurably.mockImplementationOnce(async () => {
+      mockConflictStorage.getConflict.mockResolvedValue(null);
+      return { status: 'complete' as const };
+    });
+
+    const resolved = await service.resolveConflict('proj-complete', 'local');
+
+    expect(resolved).toBe(true);
+    expect(mockSyncCoordinator.clearActiveConflict).toHaveBeenCalledOnce();
+    expect(mockConflictStorage.deleteConflict).not.toHaveBeenCalled();
   });
 
   it('resolveConflict 在 backgroundPersist 模式下应先写入 durable 恢复点再关闭冲突', async () => {
@@ -853,6 +921,238 @@ describe('ProjectOperationService', () => {
     mockUserSession,
     mockActionQueue,
   }));
+
+  describe('resolveConflict 复用已持久化 localHandoff（同 owner/project 不得重新盖章下发另一策略）', () => {
+    const heldHandoff = (state: 'required' | 'reserved' | 'effects-applied' | 'complete') => ({
+      kind: 'resolved-project-conflict' as const,
+      state,
+      ownerUserId: 'user-1',
+      projectId: 'proj-held',
+      actionId: 'action-held',
+      operationId: 'operation-held',
+      payloadDigest: 'digest-held',
+      conflictFingerprint: 'fingerprint-held',
+      ...(state === 'required' ? {} : {
+        reservationId: createProjectConflictHandoffReservationId(
+          'operation-held', 'digest-held', 'fingerprint-held',
+        ),
+      }),
+    });
+
+    function primeHeldConflict(
+      state: 'required' | 'reserved' | 'effects-applied' | 'complete',
+      options: { remoteAvailable?: boolean } = {},
+    ) {
+      mockUserSession.currentUserId.mockReturnValue('user-1');
+      mockUserSession.getCurrentSessionGeneration.mockReturnValue(1);
+      mockUserSession.isSessionContextCurrent.mockReturnValue(true);
+      mockAuth.currentUserId.mockReturnValue('user-1');
+      mockAuth.captureAuthIdentityFence.mockReturnValue('auth-fence-user-1');
+      const localProject = createProject({ id: 'proj-held', name: 'Local Held', version: 4 });
+      const remoteProject = createProject({ id: 'proj-held', name: 'Remote Held', version: 3 });
+      mockConflictStorage.getConflict.mockResolvedValue({
+        projectId: 'proj-held',
+        ownerUserId: 'user-1',
+        localProject,
+        remoteProject: options.remoteAvailable === false ? undefined : remoteProject,
+        remoteSnapshotFresh: options.remoteAvailable !== false,
+        conflictedAt: '2026-07-29T00:00:00.000Z',
+        localVersion: 4,
+        remoteVersion: 3,
+        reason: 'version_mismatch',
+        localHandoff: heldHandoff(state),
+      });
+      mockProjectState.getProjectWithCurrentData.mockReturnValue(localProject);
+      mockProjectState.getProject.mockReturnValue(localProject);
+      (mockActionQueue as unknown as { processQueue: ReturnType<typeof vi.fn> }).processQueue
+        = vi.fn().mockResolvedValue({ processed: 0, failed: 0, movedToDeadLetter: 0, remaining: 0 });
+      (mockActionQueue as unknown as { requestProjectConflictHandoffRecovery: ReturnType<typeof vi.fn> })
+        .requestProjectConflictHandoffRecovery = vi.fn(() => true);
+    }
+
+    it.each(['required', 'reserved', 'effects-applied'] as const)(
+      'stored %s localHandoff 时不重新计算 resolve，也不写入另一份 durable payload',
+      async state => {
+        primeHeldConflict(state);
+
+        const resolved = await service.resolveConflict('proj-held', 'merge');
+
+        expect(resolved).toBe(false);
+        expect(mockSyncCoordinator.resolveConflict).not.toHaveBeenCalled();
+        expect(mockProjectConflictDirectSync.executeDurably).not.toHaveBeenCalled();
+        expect(mockProjectState.updateProjects).not.toHaveBeenCalled();
+        expect(mockConflictStorage.deleteConflict).not.toHaveBeenCalled();
+        expect(mockToast.info).toHaveBeenCalledWith(
+          '冲突决策正在恢复',
+          expect.stringContaining('已有冲突解决决策正在恢复'),
+        );
+        expect((mockActionQueue as unknown as {
+          requestProjectConflictHandoffRecovery: ReturnType<typeof vi.fn>;
+        }).requestProjectConflictHandoffRecovery).toHaveBeenCalledOnce();
+      },
+    );
+
+    it('stored handoff 必须在加载远端前短路，避免重存冲突导致 fingerprint 失效', async () => {
+      primeHeldConflict('required');
+      await service.resolveConflict('proj-held', 'merge');
+
+      expect(mockSyncCoordinator.loadSingleProjectFromCloud).not.toHaveBeenCalled();
+      expect(mockConflictStorage.saveConflict).not.toHaveBeenCalled();
+    });
+
+    it.each(['merge', 'local'] as const)(
+      '远端不可用时 %s 仍只恢复既有 localHandoff，不加载远端也不重算',
+      async choice => {
+        primeHeldConflict('reserved', { remoteAvailable: false });
+
+        const resolved = await service.resolveConflict('proj-held', choice);
+
+        expect(resolved).toBe(false);
+        expect(mockSyncCoordinator.loadSingleProjectFromCloud).not.toHaveBeenCalled();
+        expect(mockSyncCoordinator.resolveConflict).not.toHaveBeenCalled();
+        expect(mockProjectConflictDirectSync.executeDurably).not.toHaveBeenCalled();
+        expect(mockConflictStorage.saveConflict).not.toHaveBeenCalled();
+        expect(mockActionQueue.requestProjectConflictHandoffRecovery).toHaveBeenCalledOnce();
+        expect(mockToast.info).toHaveBeenCalledWith(
+          '冲突决策正在恢复',
+          expect.stringContaining('已有冲突解决决策正在恢复'),
+        );
+      },
+    );
+
+    it('恢复入口未注册时 fail-closed 提示待恢复，不静默调用普通队列处理', async () => {
+      primeHeldConflict('required');
+      mockActionQueue.requestProjectConflictHandoffRecovery.mockReturnValue(false);
+      const processQueue = vi.fn().mockResolvedValue({ processed: 0, failed: 0, movedToDeadLetter: 0, remaining: 0 });
+      (mockActionQueue as unknown as { processQueue: ReturnType<typeof vi.fn> }).processQueue = processQueue;
+
+      const resolved = await service.resolveConflict('proj-held', 'merge');
+
+      expect(resolved).toBe(false);
+      expect(processQueue).not.toHaveBeenCalled();
+      expect(mockSyncCoordinator.resolveConflict).not.toHaveBeenCalled();
+      expect(mockToast.warning).toHaveBeenCalledWith(
+        '冲突决策待恢复',
+        expect.stringContaining('无需清理存储'),
+      );
+    });
+
+    it('结构损坏的 localHandoff fail-closed，不恢复也不重算', async () => {
+      primeHeldConflict('reserved');
+      mockConflictStorage.getConflict.mockResolvedValue({
+        projectId: 'proj-held',
+        ownerUserId: 'user-1',
+        localProject: createProject({ id: 'proj-held', name: 'Local Held', version: 4 }),
+        conflictedAt: '2026-07-29T00:00:00.000Z',
+        localVersion: 4,
+        reason: 'version_mismatch',
+        localHandoff: { ...heldHandoff('reserved'), actionId: '' },
+      });
+
+      const resolved = await service.resolveConflict('proj-held', 'merge');
+
+      expect(resolved).toBe(false);
+      expect(mockActionQueue.requestProjectConflictHandoffRecovery).not.toHaveBeenCalled();
+      expect(mockSyncCoordinator.resolveConflict).not.toHaveBeenCalled();
+      expect(mockProjectConflictDirectSync.executeDurably).not.toHaveBeenCalled();
+      expect(mockToast.warning).toHaveBeenCalledWith('冲突状态不明', expect.any(String));
+    });
+
+    it('本地队列尚未加载时不提前承诺恢复，而是等待存储加载事件', async () => {
+      primeHeldConflict('reserved');
+      Object.assign(mockActionQueue, {
+        getCurrentOwnerStorageLoadState: vi.fn(() => 'loading' as const),
+        getPendingActionsForProject: vi.fn(() => []),
+      });
+
+      const resolved = await service.resolveConflict('proj-held', 'merge');
+
+      expect(resolved).toBe(false);
+      expect(mockActionQueue.requestProjectConflictHandoffRecovery).toHaveBeenCalledOnce();
+      expect(mockSyncCoordinator.resolveConflict).not.toHaveBeenCalled();
+      expect(mockToast.info).toHaveBeenCalledWith(
+        '冲突决策待恢复',
+        expect.stringContaining('加载后会自动恢复'),
+      );
+    });
+
+    it('队列已加载但缺少 handoff 动作时如实告警，不声称正在恢复', async () => {
+      primeHeldConflict('reserved');
+      Object.assign(mockActionQueue, {
+        getCurrentOwnerStorageLoadState: vi.fn(() => 'loaded' as const),
+        getPendingActionsForProject: vi.fn(() => []),
+      });
+
+      const resolved = await service.resolveConflict('proj-held', 'merge');
+
+      expect(resolved).toBe(false);
+      expect(mockActionQueue.requestProjectConflictHandoffRecovery).not.toHaveBeenCalled();
+      expect(mockSyncCoordinator.resolveConflict).not.toHaveBeenCalled();
+      expect(mockToast.warning).toHaveBeenCalledWith(
+        '冲突决策待恢复',
+        expect.stringContaining('请勿清理存储'),
+      );
+    });
+
+    it('complete handoff 的动作已移除时只清理残留冲突记录', async () => {
+      primeHeldConflict('complete');
+      Object.assign(mockActionQueue, {
+        getCurrentOwnerStorageLoadState: vi.fn(() => 'loaded' as const),
+        getPendingActionsForProject: vi.fn(() => []),
+      });
+      (mockConflictStorage as unknown as { deleteCompletedProjectConflictLocalHandoff: ReturnType<typeof vi.fn> })
+        .deleteCompletedProjectConflictLocalHandoff = vi.fn().mockImplementation(async () => {
+          mockConflictStorage.getConflict.mockResolvedValue(null);
+          return { status: 'committed' };
+        });
+
+      const resolved = await service.resolveConflict('proj-held', 'merge');
+
+      expect(resolved).toBe(false);
+      expect(mockActionQueue.requestProjectConflictHandoffRecovery).not.toHaveBeenCalled();
+      expect(mockSyncCoordinator.resolveConflict).not.toHaveBeenCalled();
+      expect(mockToast.info).toHaveBeenCalledWith('冲突已收口', expect.any(String));
+    });
+
+    it('身份不明（不同 owner）的 localHandoff 仍 fail-closed，不触发新的 resolve', async () => {
+      primeHeldConflict('required');
+      mockConflictStorage.getConflict.mockResolvedValue({
+        projectId: 'proj-held',
+        ownerUserId: 'user-1',
+        localProject: createProject({ id: 'proj-held', name: 'Local Held', version: 4 }),
+        remoteProject: createProject({ id: 'proj-held', name: 'Remote Held', version: 3 }),
+        conflictedAt: '2026-07-29T00:00:00.000Z',
+        localVersion: 4,
+        remoteVersion: 3,
+        reason: 'version_mismatch',
+        localHandoff: { ...heldHandoff('required'), ownerUserId: 'other-owner', projectId: 'other-project' },
+      });
+
+      const resolved = await service.resolveConflict('proj-held', 'merge');
+
+      expect(resolved).toBe(false);
+      expect(mockActionQueue.requestProjectConflictHandoffRecovery).not.toHaveBeenCalled();
+      expect(mockSyncCoordinator.resolveConflict).not.toHaveBeenCalled();
+      expect(mockProjectConflictDirectSync.executeDurably).not.toHaveBeenCalled();
+      expect(mockToast.warning).toHaveBeenCalledWith('冲突状态不明', expect.any(String));
+    });
+
+    it('remote 选择不会覆盖已持久化的本地决策，而是恢复原决策', async () => {
+      primeHeldConflict('reserved');
+
+      const resolved = await service.resolveConflict('proj-held', 'remote');
+
+      expect(resolved).toBe(false);
+      expect(mockSyncCoordinator.resolveConflict).not.toHaveBeenCalled();
+      expect(mockProjectConflictDirectSync.executeDurably).not.toHaveBeenCalled();
+      expect(mockActionQueue.requestProjectConflictHandoffRecovery).toHaveBeenCalledOnce();
+      expect(mockToast.info).toHaveBeenCalledWith(
+        '冲突决策正在恢复',
+        expect.stringContaining('本次新选择未提交'),
+      );
+    });
+  });
+
   registerProjectOperationConflictResolutionSpecs(getConflictResolutionSpecContext);
   registerProjectOperationConflictStaleRemoteSpecs(getConflictStaleRemoteSpecContext);
   registerProjectOperationDeleteSpecs(getDeleteSpecContext);

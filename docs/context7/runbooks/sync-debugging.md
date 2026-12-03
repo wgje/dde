@@ -39,6 +39,10 @@ A positive conflict count with an empty detail list is an unread/failed-read sta
 
 Use the isolated real-component fixture `/#/dev-preview/dashboard/conflicts-unavailable` for the unread state and `/#/dev-preview/dashboard/conflicts` for the readable result. Each visit creates fresh in-memory state; neither URL resolves a conflict, changes durable storage, nor contacts the cloud.
 
+## Historical operation evidence is not a current remote baseline
+
+When a conflict record has no `remoteSnapshotFresh: true` project snapshot, operation-level `remoteEntity` values are historical evidence from individual failed writes. Keep them visible for audit, but do not use them to populate the current remote task list or generate automatic resolution recommendations. The dashboard must require a fresh remote baseline before showing/applying system suggestions. Use `/#/dev-preview/dashboard/conflicts-stale-snapshot` to verify the stale-evidence state without cloud or durable writes.
+
 ## Fast Triage
 
 | Symptom | Likely layer | First evidence |
@@ -188,3 +192,28 @@ npm run test:e2e
 - A denied `localStorage.getItem()` is an I/O/access failure, not proof that the stored queue JSON is corrupt. Keep the original bytes untouched and attempt the owner-scoped IndexedDB restore.
 - Only a value that was successfully read and then fails structure/JSON validation is corruption evidence; preserve the source and fail closed if no valid durable copy can be restored.
 - If both the local mirror and durable IndexedDB restore fail, freeze writes and keep the queue exportable. Do not translate a single localStorage read exception into a storage-disaster claim.
+
+## Conflict handoff settlement boundaries (2026-12-03 candidate)
+
+- Queue acceptance (`queued`/`deferred`) is not completed conflict resolution. Retain the active conflict until the exact owner/session/fingerprint handoff settles; never clear a replacement conflict.
+- A completed queue action must retry exact stored-conflict retirement before queue removal. A failed retirement is retryable, not permission to orphan the conflict record.
+- Legacy random-operation handoffs may be reused only when a unique held action matches owner, project, conflict fingerprint, payload digest, and canonical payload. Competing decisions must remain intact and fail closed; never append another competing write or overwrite the saved decision.
+- Conflict suggestions require an explicitly fresh remote snapshot. Historical operation evidence remains inspectable but cannot substitute for current remote task content or counts.
+- At writer claim only, quota recovery may reclaim expired, schema-valid, key-bound writer metadata for the same owner without a live local holder, then retry persistence exactly once. Restore sentinels, malformed records, other owners, queues, conflicts, and business data are not reclamation targets. A raw-value recheck narrows cross-tab renewal races but is not an atomic cross-tab lock. Heartbeat failures retain fail-closed ownership-loss semantics.
+- These are candidate code/test contracts, not production or phone-recovery proof. Keep existing site data and require deployed-build, owner-scoped durable queue/conflict readback, and device evidence before closure.
+
+## Durable conflict identity and late evidence (2026-12-03)
+
+- Freeze the decision-bound preimage during required/reserved/effects-applied/complete. Keep distinct later observations outside the frozen fingerprint; do not truncate unexported payloads or collapse attempts by action ID.
+- Complete retirement promotes only pending late evidence. Older observations move to historical export evidence rather than becoming another pending conflict forever. An exact owner/action/operation/digest/fingerprint/reservation receipt fences crash recovery from the replacement record.
+- Legacy fingerprint drift is repairable only from the exact validated durable queue decision; preserve the drifted snapshot rather than replacing it without evidence.
+- Save re-reads and merges under one IndexedDB readwrite transaction. Only transaction completion proves commit; individual request success does not. Context7 `/mdn/content` checked 2026-12-03: [Using IndexedDB](https://developer.mozilla.org/en-US/docs/Web/API/IndexedDB_API/Using_IndexedDB), [transaction complete](https://developer.mozilla.org/en-US/docs/Web/API/IDBTransaction/complete_event).
+- Owner/session fences are rechecked after awaited retirement, and completion reads back remaining conflicts before clearing active state. Quota/access failure remains fail-closed; no queue or business payload is reclaimed.
+
+- Per-record backpressure rejects a conflict record above 8 MiB before any replacement or fallback mirror write. Existing bytes remain intact and capture reports failure, so callers retain the original pending action. This is not automatic export or quota recovery; export/review is required before retrying a genuinely oversized payload. Repeated identical content or timestamp-only observations do not allocate additional project snapshots.
+
+- Retirement keeps an acknowledged durable receipt so an old localStorage mirror cannot resurrect a completed decision. Pending reads/counts omit acknowledged records; safety exports explicitly include them. New actual conflict saves reopen pending status. Identical late snapshot content is coalesced across observation timestamps without dropping distinct edits.
+
+- fallback 提升必须与 save 共用同一 IndexedDB readwrite 事务的重读/合并边界；只有 transaction.oncomplete 后才能清镜像。回归覆盖提升跨 complete 竞态及 put success 后事务 abort，禁止旧镜像覆盖完成凭据。
+
+- fallback 迁移后的 getConflict/getAllConflicts 返回值必须基于事务后持久状态重新合并，避免数据库已退役但界面仍收到迁移前 handoff；单条和列表都覆盖完成竞态。

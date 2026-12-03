@@ -1,3 +1,4 @@
+import { canonicalizePersistedValue } from './action-queue-identity.helpers';
 import type { EnqueueMutationResult } from './action-queue-enqueue-mutation.service';
 import type {
   EnqueueParams,
@@ -11,6 +12,10 @@ import type {
 import { createProjectConflictHandoffReservationId } from './project-operation-conflict-retry-settlement.controller';
 
 class IntentionalQueueNoMutation extends Error {}
+
+export class ConflictHandoffContendedError extends Error {
+  override readonly name = 'ConflictHandoffContendedError';
+}
 
 export interface HeldActionReceipt {
   actionId: string;
@@ -112,9 +117,35 @@ export class ActionQueueHeldActionController {
       } : undefined,
     };
     const mutations: EnqueueMutationResult[] = [];
+    let canonicalOperationId = queuedAction.operationId;
+    let contended = false;
     const persistence = await this.options.persistQueueMutationStrictlyForOwner(
       ownerUserId,
       queue => {
+        if (localHandoff) {
+          // Upgrade compatibility: older clients used random operation IDs.
+          // Reuse the exact persisted handoff rather than append a second one.
+          // Ambiguous or competing payloads remain intact and fail closed.
+          const candidates = queue.filter(item => item.localHandoff?.ownerUserId === ownerUserId
+            && item.localHandoff.projectId === localHandoff.projectId
+            && item.localHandoff.conflictFingerprint === localHandoff.conflictFingerprint);
+          if (candidates.length) {
+            const existing = candidates[0]!;
+            const handoff = existing.localHandoff!;
+            if (candidates.length !== 1 || existing.syncState !== 'held'
+              || !isValidLocalHandoff(existing, handoff)
+              || existing.entityType !== action.entityType || existing.entityId !== action.entityId
+              || existing.type !== action.type || handoff.payloadDigest !== localHandoff.payloadDigest
+              || canonicalizePersistedValue(existing.payload) !== canonicalizePersistedValue(action.payload)) {
+              contended = true;
+              throw new IntentionalQueueNoMutation();
+            }
+            canonicalOperationId = existing.operationId;
+            mutations.push({ nextQueue: queue, resolvedActionId: existing.id,
+              wasEnqueued: false, wasMergeShrunk: false });
+            return queue;
+          }
+        }
         const mutation = ownerUserId === this.options.getCurrentOwnerUserId()
           ? this.options.buildCurrentOwnerEnqueueMutation(queue, action, queuedAction)
           : this.options.buildForeignOwnerEnqueueMutation(
@@ -127,16 +158,24 @@ export class ActionQueueHeldActionController {
         return mutation.nextQueue;
       },
     );
+    if (contended) throw new ConflictHandoffContendedError();
     const [mutation] = mutations;
     if (persistence.status !== 'committed' || !mutation?.resolvedActionId) return null;
     const persistedQueue = persistence.queue;
 
     const canonical = persistedQueue.find(item =>
       item.id === mutation?.resolvedActionId
-      && item.operationId === queuedAction.operationId
+      && item.operationId === canonicalOperationId
       && item.syncState === 'held'
     );
     if (!canonical) return null;
+    if (localHandoff && (
+      canonical.localHandoff?.kind !== 'resolved-project-conflict'
+      || canonical.localHandoff.ownerUserId !== ownerUserId
+      || canonical.localHandoff.projectId !== localHandoff.projectId
+      || canonical.localHandoff.payloadDigest !== localHandoff.payloadDigest
+      || canonical.localHandoff.conflictFingerprint !== localHandoff.conflictFingerprint
+    )) return null;
     if (ownerUserId === this.options.getCurrentOwnerUserId()) {
       this.options.applyPersistedCurrentOwnerQueue(persistedQueue);
     }

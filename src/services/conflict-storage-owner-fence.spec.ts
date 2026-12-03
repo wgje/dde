@@ -439,7 +439,10 @@ describe('ConflictStorageService durable local handoff reservation', () => {
     expect(controlled.put).not.toHaveBeenCalled();
   });
 
-  it('deletes completed matching conflict evidence only after transaction commit', async () => {
+  it('retires completed matching conflict evidence only after transaction commit', async () => {
+    // This controlled fixture covers commit fencing, not owner-index queries.
+    const refresh = vi.spyOn(service as unknown as { refreshConflictCount(): Promise<void> }, 'refreshConflictCount')
+      .mockResolvedValue();
     const conflict = createConflict({
       localHandoff: {
         ...createConflict().localHandoff!, state: 'complete',
@@ -461,12 +464,14 @@ describe('ConflictStorageService durable local handoff reservation', () => {
     });
     await flushRequests();
 
-    expect(controlled.deleteRecord).toHaveBeenCalledWith('owner-a::project-a');
+    expect(controlled.deleteRecord).not.toHaveBeenCalled();
+    expect(controlled.put).toHaveBeenCalledWith(expect.objectContaining({ acknowledged: true }));
     expect(settled).toBe(false);
     controlled.transactions.at(-1)?.complete();
 
     await expect(deletion).resolves.toEqual({ status: 'committed' });
-    expect(controlled.records.has('owner-a::project-a')).toBe(false);
+    expect(controlled.records.get('owner-a::project-a')?.acknowledged).toBe(true);
+    expect(refresh).toHaveBeenCalled();
   });
 
   it('does not delete conflict evidence before handoff completion', async () => {

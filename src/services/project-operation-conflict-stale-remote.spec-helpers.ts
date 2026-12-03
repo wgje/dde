@@ -154,7 +154,7 @@ export function registerProjectOperationConflictStaleRemoteSpecs(
 
     const result = await service.resolveConflict('proj-conflict-fallback-stale', 'local');
 
-    expect(result).toBe(true);
+    expect(result).toBe(false);
     expect(mockConflictStorage.saveConflict).not.toHaveBeenCalled();
     expect(mockSyncCoordinator.clearActiveConflict).not.toHaveBeenCalled();
     expect(mockToast.error).not.toHaveBeenCalledWith('同步冲突', expect.any(String));

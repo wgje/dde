@@ -219,6 +219,12 @@
                     </div>
                   }
 
+                  @if (!conflict.remoteSnapshotFresh) {
+                    <div class="mb-3 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-2 text-[10px] text-amber-800 dark:border-amber-700 dark:bg-amber-900/30 dark:text-amber-200" data-testid="conflict-needs-fresh-remote">
+                      当前没有本轮新鲜云端快照。历史操作记录仅用于核对，不会生成系统建议；重新同步取得云端基线后再处理。
+                    </div>
+                  }
+
                   <!-- 系统诊断摘要 -->
                   @if (conflict.autoReport) {
                     <div class="mb-3 p-2.5 bg-white dark:bg-stone-800 rounded-lg border border-stone-100 dark:border-stone-700">

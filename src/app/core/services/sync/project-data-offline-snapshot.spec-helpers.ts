@@ -536,10 +536,11 @@ export function registerProjectDataOfflineSnapshotSpecs(): void {
         localStorage.removeItem(storageKey);
         localStorage.removeItem(getLocalBackupUiRestoreQuiescenceSentinelStorageKey(ownerUserId));
         const originalSetItem = localStorage.setItem.bind(localStorage);
-        let failNextWrite = true;
+        let storageUnavailable = true;
         const localStorageSetItemSpy = vi.spyOn(localStorage, 'setItem').mockImplementation((key, value) => {
-          if (failNextWrite) {
-            failNextWrite = false;
+          // Claim may retry quota once. Keep the fault active until the retained
+          // request is observed; a one-shot failure now recovers immediately.
+          if (storageUnavailable) {
             throw new DOMException('localStorage unavailable', 'QuotaExceededError');
           }
           originalSetItem(key, value);
@@ -554,6 +555,7 @@ export function registerProjectDataOfflineSnapshotSpecs(): void {
           expect(localStorage.getItem(storageKey)).toBeNull();
           expect(await readOfflineSnapshotFromIdb(ownerUserId)).toBeNull();
 
+          storageUnavailable = false;
           localStorageSetItemSpy.mockRestore();
           const deadline = Date.now() + 3000;
           let payload: string | null = null;

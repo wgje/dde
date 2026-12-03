@@ -102,6 +102,10 @@ export class ActionQueueService {
   /** 迁移期 export-only/read-only 部署的可选云端写入闸门。 */
   private readonly writeGuard = inject(WriteGuardService, { optional: true });
   readonly storage = inject(ActionQueueStorageService);
+
+  /** 项目冲突交接恢复入口由处理器注册；队列服务不复制恢复状态机。 */
+  private projectConflictHandoffRecoveryRequester: (() => void) | null = null;
+
   private readonly enqueueMutations = inject(ActionQueueEnqueueMutationService);
   private readonly syncWriterLeaseGate = inject(ActionQueueSyncWriterLeaseService);
   private readonly queueBackup = inject(QueueBackupService);
@@ -351,6 +355,18 @@ export class ActionQueueService {
    */
   registerProcessor(type: string, processor: QueueProcessor) {
     this.processorRegistry.registerProcessor(type, processor);
+  }
+
+  /** 注册真正的 held 交接恢复控制器入口（不是普通 processQueue flush）。 */
+  setProjectConflictHandoffRecoveryRequester(requester: () => void): void {
+    this.projectConflictHandoffRecoveryRequester = requester;
+  }
+
+  /** 前台再次选择冲突时，请求恢复已有耐久决策；没有注册时返回 false。 */
+  requestProjectConflictHandoffRecovery(): boolean {
+    if (!this.projectConflictHandoffRecoveryRequester) return false;
+    this.projectConflictHandoffRecoveryRequester();
+    return true;
   }
 
   deferRetry(error: QueueRetryError): DeferredActionQueueRetry {

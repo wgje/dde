@@ -40,7 +40,10 @@ export async function installRemoteSettlementStorage(
     advanceProjectConflictLocalHandoff: vi.fn((input: Parameters<typeof advanceStoredConflictLocalHandoff>[2]) => advanceStoredConflictLocalHandoff(db, 'conflicts', input)),
     deleteCompletedProjectConflictLocalHandoff: vi.fn((input: Parameters<typeof deleteCompletedStoredConflictLocalHandoff>[2]) => deleteCompletedStoredConflictLocalHandoff(db, 'conflicts', input)),
   });
-  storage.getConflict.mockReset().mockImplementation(read);
+  storage.getConflict.mockReset().mockImplementation(async () => {
+    const record = await read();
+    return record?.acknowledged ? null : record;
+  });
   storage.saveConflict.mockReset().mockImplementation(write);
   Object.assign(context.mockActionQueue, { getPendingActionsForProject: vi.fn(() => []),
     settleResolvedProjectDeadLetters: vi.fn().mockResolvedValue(true) });

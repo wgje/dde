@@ -346,6 +346,40 @@ describe('applyPendingLocalActionsToSnapshot', () => {
     expect(result.projects[0]?.tasks).toEqual([snapshotTask]);
   });
 
+  it('held 项目冲突交接不得把未确认的 handoff payload 投影回已合并快照', () => {
+    const resolvedTask = createTask({ id: 'task-resolved', title: 'Resolved merged task' });
+    const handoffTask = createTask({ id: 'task-resolved', title: 'Unconfirmed handoff task' });
+    const resolvedProject = createProject({
+      id: 'project-snapshot',
+      name: 'Resolved merged project',
+      tasks: [resolvedTask],
+    });
+    const handoffProject = createProject({
+      id: 'project-snapshot',
+      name: 'Unconfirmed handoff project',
+      tasks: [handoffTask],
+    });
+    const held = {
+      ...createQueuedProjectAction('update', handoffProject, 1),
+      syncState: 'held' as const,
+      localHandoff: {
+        kind: 'resolved-project-conflict' as const,
+        state: 'required' as const,
+        ownerUserId: 'user-1',
+        projectId: resolvedProject.id,
+        actionId: 'action-held-handoff',
+        operationId: 'op-held-handoff',
+        payloadDigest: 'payload-digest',
+        conflictFingerprint: 'conflict-fingerprint',
+      },
+    };
+
+    const result = applyPendingLocalActionsToSnapshot([resolvedProject], [held]);
+
+    expect(result.appliedCount).toBe(0);
+    expect(result.projects).toEqual([resolvedProject]);
+  });
+
   it('会忽略已完成队列项和缺失父项目的子实体项', () => {
     const snapshotProject = createProject({ id: 'project-snapshot', name: 'Snapshot' });
     const createdProject = createProject({ id: 'project-new', name: 'Created' });

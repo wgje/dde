@@ -88,6 +88,7 @@ function createLocalBackupService(
   activeLinksForTask: (taskId: string) => ExternalSourceLink[] = () => [],
   ensureExternalSourceLinksLoaded: () => Promise<void> = vi.fn().mockResolvedValue(undefined),
   currentUserId: () => string | null = () => 'user-1',
+  conflicts: Record<string, unknown>[] = [],
 ): DisasterBackupService {
   return Injector.create({ providers: [
     { provide: DisasterBackupService, useClass: DisasterBackupService },
@@ -98,7 +99,12 @@ function createLocalBackupService(
     { provide: PreferenceService, useValue: { autoResolveConflicts: signal(false) } },
     { provide: FocusPreferenceService, useValue: { preferences: signal({}), getPreferences: vi.fn(() => ({})) } },
     { provide: BlackBoxService, useValue: { entriesMap: signal(new Map(entries.map(row => [String(row['id']), row]))) } },
-    { provide: ConflictStorageService, useValue: { getAllConflicts: vi.fn().mockResolvedValue([]) } },
+    { provide: ConflictStorageService, useValue: {
+      // Match the actual pending projection: retirement evidence is opt-in.
+      getAllConflicts: vi.fn((options: { includeResolved?: boolean } = {}) => Promise.resolve(
+        conflicts.filter(record => options.includeResolved || !record['acknowledged']),
+      )),
+    } },
     { provide: SupabaseClientService, useValue: { isConfigured: false, client: vi.fn(() => null) } },
     { provide: ExternalSourceLinkService, useValue: {
       ensureLoaded: ensureExternalSourceLinksLoaded,
@@ -430,6 +436,27 @@ describe('DisasterBackupService', () => {
     const evidence = (payload.localState as { dataSafety?: { offlineCommandStore?: { conflictEvidence?: Array<Record<string, unknown>> } } } | undefined)?.dataSafety?.offlineCommandStore?.conflictEvidence;
     expect(evidence).toHaveLength(1);
     expect(evidence?.[0]).toMatchObject({ losingOperationId: 'backup-losing', winningOperationId: 'backup-winning', evidence: { losingValue: 'losing', winningValue: 'winning' } });
+  });
+
+  it('exports acknowledged and pending handoff evidence with exact retirement identity', async () => {
+    const localProject = createProject();
+    const conflict = { projectId: localProject.id, ownerUserId: 'user-1', localProject,
+      localVersion: 1, conflictedAt: '2026-12-03T00:00:00.000Z', reason: 'version_mismatch', acknowledged: true,
+      deferredConflictSnapshots: [{ localProject: { ...localProject, name: 'Late unsent edit' },
+        localVersion: 2, conflictedAt: '2026-12-03T00:01:00.000Z' }],
+      historicalConflictSnapshots: [{ localProject: { ...localProject, name: 'Earlier retained edit' },
+        localVersion: 1, conflictedAt: '2026-12-03T00:00:30.000Z' }],
+      retiredLocalHandoffs: [{ ownerUserId: 'user-1', projectId: localProject.id,
+        actionId: 'retired-action', operationId: 'retired-operation', payloadDigest: 'payload',
+        conflictFingerprint: 'fingerprint', reservationId: 'reservation' }],
+    };
+    const { blob } = await createLocalBackupService([], undefined, undefined, undefined, [conflict])
+      .buildLocalBlob([localProject], { autoBackupEnabled: false, autoBackupIntervalMs: 900000 });
+    const exported = JSON.parse(await blob.text()) as BackupData;
+    expect(exported.localState?.conflicts).toEqual([conflict]);
+    expect(JSON.stringify(exported)).toContain('Late unsent edit');
+    expect(JSON.stringify(exported)).toContain('Earlier retained edit');
+    expect(JSON.stringify(exported)).toContain('retired-operation');
   });
 
   it('buildLocalBlob preserves ActionQueue replay identity and dead letters', async () => {

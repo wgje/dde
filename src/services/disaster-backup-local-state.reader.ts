@@ -156,7 +156,7 @@ export class DisasterBackupLocalStateReader {
       this.readLegacyRetryReview(ownerUserId),
       ownerUserId ? readFocusArchiveDeadLetterExportSnapshot(ownerUserId)
         : Promise.resolve({ deadLetters: [], focusConflictArchives: null, actionQueue: null }),
-      this.deps.conflictStorage.getAllConflicts(),
+      this.deps.conflictStorage.getAllConflicts({ includeResolved: true }),
       this.deps.externalSourceCache.loadPendingLinks(),
       this.readAttachmentUploadOutbox(ownerUserId),
       this.readProjectCursors(ownerUserId, visibleProjectIds),

@@ -85,15 +85,8 @@ export class ConflictResolutionService {
   /** 冲突数据 */
   readonly conflictData = computed(() => this.syncStateService.syncState().conflictData);
 
-  /**
-   * 标记冲突已解决：清空冲突态。
-   * 等价于原 SimpleSyncService.resolveConflict——其 resolvedProject 参数从未被使用，
-   * 解决后的项目数据由各方法经返回值交给调用方落盘，故此处仅负责清理冲突标记。
-   */
-  private markConflictResolved(projectId: string, strategy: 'local' | 'remote'): void {
-    this.logger.info('解决冲突', { projectId, strategy });
-    this.syncStateService.update({ hasConflict: false, conflictData: null });
-  }
+  // Strategy methods below construct candidate projects only. Conflict state is
+  // cleared by the durable owner after queue/snapshot completion, never here.
 
   // ========== 公共方法 ==========
 
@@ -115,39 +108,32 @@ export class ConflictResolutionService {
 
     switch (strategy) {
       case 'local':
-        return success(this.resolveWithLocalVersion(projectId, localProject, remoteProject));
+        return success(this.resolveWithLocalVersion(localProject, remoteProject));
 
       case 'remote':
-        return this.resolveWithRemoteVersion(projectId, remoteProject);
+        return this.resolveWithRemoteVersion(remoteProject);
 
       case 'merge':
         return await this.resolveWithMergedVersion(projectId, localProject, remoteProject);
 
       default:
         this.logger.warn('[LWW] 未知策略，默认使用本地', { strategy });
-        return success(this.resolveWithLocalVersion(projectId, localProject, remoteProject, false));
+        return success(this.resolveWithLocalVersion(localProject, remoteProject));
     }
   }
 
   private resolveWithLocalVersion(
-    projectId: string,
     localProject: Project,
     remoteProject?: Project,
-    showToast = true,
   ): Project {
     const resolvedProject = this.prepareResolutionWrite({
       ...localProject,
       version: Math.max(localProject.version ?? 0, remoteProject?.version ?? 0) + 1
     }, remoteProject);
-    this.markConflictResolved(projectId, 'local');
-    if (showToast) {
-      this.toast.success('已使用本地版本', '您的编辑已保留');
-    }
     return resolvedProject;
   }
 
   private resolveWithRemoteVersion(
-    projectId: string,
     remoteProject?: Project,
   ): Result<Project, OperationError> {
     if (!remoteProject) {
@@ -155,8 +141,6 @@ export class ConflictResolutionService {
     }
 
     const resolvedProject = this.validateAndRebalance(remoteProject);
-    this.markConflictResolved(projectId, 'remote');
-    this.toast.success('已使用远程版本', '已同步其他设备的内容');
     return success(resolvedProject);
   }
 
@@ -177,19 +161,18 @@ export class ConflictResolutionService {
       tombstoneResult.localCacheOnly,
     );
     this.notifySmartMergeResult(mergeResult, tombstoneResult.localCacheOnly, tombstoneResult.ids.size);
-    this.markConflictResolved(projectId, 'local');
     return success(this.prepareResolutionWrite(mergeResult.project, remoteProject, true));
   }
 
   private notifySmartMergeResult(mergeResult: MergeResult, localCacheOnly: boolean, tombstoneCount: number): void {
     if (mergeResult.issues.length > 0) {
-      this.toast.info('智能合并完成', `已自动修复 ${mergeResult.issues.length} 个数据问题`);
+      this.toast.info('冲突处理提示', `已自动修复 ${mergeResult.issues.length} 个数据问题`);
     }
     if (mergeResult.conflictCount > 0) {
-      this.toast.warning('合并提示', `${mergeResult.conflictCount} 个任务存在修改冲突，已使用本地版本`);
+      this.toast.warning('冲突处理提示', `${mergeResult.conflictCount} 个任务存在修改冲突，待确认后完成`);
     }
     if (localCacheOnly && tombstoneCount === 0) {
-      this.toast.warning('合并提示', '无法确认远程删除状态，已保守处理');
+      this.toast.warning('冲突处理提示', '无法确认远程删除状态，已保守处理');
     }
   }
 
@@ -231,7 +214,6 @@ export class ConflictResolutionService {
     if (tombstoneResult.localCacheOnly && tombstoneResult.ids.size === 0) {
       this.toast.warning('冲突处理提示', '无法确认远程删除状态，已保守处理');
     }
-    this.markConflictResolved(projectId, 'local');
     return success(resolvedProject);
   }
 
@@ -264,7 +246,7 @@ export class ConflictResolutionService {
     
     const localTasks = Array.isArray(localProject.tasks) ? localProject.tasks : [];
     const remoteTasks = Array.isArray(remoteProject.tasks) ? remoteProject.tasks : [];
-    const { mergedTasks, copiedCount } = collectKeepBothTasks(localTasks, remoteTasks, {
+    const { mergedTasks } = collectKeepBothTasks(localTasks, remoteTasks, {
       createId: () => crypto.randomUUID(),
       createShortId: () => this.conflictDetection.generateShortId(),
       nowIso: () => new Date().toISOString(),
@@ -281,8 +263,6 @@ export class ConflictResolutionService {
       remoteConnections,
     );
 
-    this.markConflictResolved(projectId, 'local');
-    this.notifyKeepBothResult(copiedCount);
     return success(this.prepareResolutionWrite(resolvedProject, remoteProject, true));
   }
 
@@ -307,14 +287,6 @@ export class ConflictResolutionService {
       this.logger.info('[KeepBoth] 修复了数据问题', { count: issues.length });
     }
     return validatedProject;
-  }
-
-  private notifyKeepBothResult(copiedCount: number): void {
-    if (copiedCount > 0) {
-      this.toast.success('已保留两者', `创建了 ${copiedCount} 个副本任务`);
-    } else {
-      this.toast.success('已保留两者', '本地独有的任务已保留');
-    }
   }
 
   /**

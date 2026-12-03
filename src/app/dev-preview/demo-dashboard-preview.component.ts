@@ -1,3 +1,4 @@
+import { ConflictModalComponent } from '../shared/modals/conflict-modal.component';
 import { AfterViewInit, ChangeDetectionStrategy, Component, inject, Input, signal, ViewChild } from '@angular/core';
 import { DashboardModalComponent } from '../shared/modals/dashboard-modal.component';
 import { DEMO_DASHBOARD_PROVIDERS, DemoDashboardMemoryService } from './demo-dashboard-preview.providers';
@@ -6,11 +7,18 @@ import { DEMO_DASHBOARD_PROVIDERS, DemoDashboardMemoryService } from './demo-das
   selector: 'app-demo-dashboard-preview',
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [DashboardModalComponent],
+  imports: [DashboardModalComponent, ConflictModalComponent],
   providers: DEMO_DASHBOARD_PROVIDERS,
   template: `
     <section class="dashboard-preview" data-testid="demo-dashboard-preview" [attr.data-preview-state]="state()">
+      @if (state() === 'resolution' || state() === 'resolution-stale') {
+        <app-conflict-modal [conflictData]="memory.resolutionData"
+          (resolveLocal)="resolveFixture()" (resolveRemote)="resolveFixture()"
+          (resolveMerge)="resolveFixture()" (applyPlan)="resolveFixture()"
+          (cancel)="memory.info('Preview remains open')" />
+      } @else {
       <app-dashboard-modal (close)="memory.info('演示面板保持打开，可继续试用。')" />
+      }
     </section>
     <p role="status">{{ memory.message() }}</p>
   `,
@@ -27,9 +35,14 @@ export class DemoDashboardPreviewComponent implements AfterViewInit {
   @Input({ alias: 'state' }) set stateInput(value: string) {
     this.state.set(value);
     this.memory.reset(value);
-    this.dashboard?.setActiveTab(value === 'queue' ? 'queue' : ['conflicts', 'conflicts-unavailable', 'resolved'].includes(value) ? 'conflicts' : 'status');
+    this.dashboard?.setActiveTab(value === 'queue' ? 'queue' : ['conflicts', 'conflicts-unavailable', 'conflicts-stale-snapshot', 'resolved'].includes(value) ? 'conflicts' : 'status');
+  }
+  async resolveFixture(): Promise<void> {
+    const data = this.memory.resolutionData;
+    if (data) await this.memory.resolveConflict(data.projectId);
+    this.state.set('resolved');
   }
   ngAfterViewInit(): void {
-    queueMicrotask(() => this.dashboard?.setActiveTab(this.state() === 'queue' ? 'queue' : ['conflicts', 'conflicts-unavailable', 'resolved'].includes(this.state()) ? 'conflicts' : 'status'));
+    queueMicrotask(() => this.dashboard?.setActiveTab(this.state() === 'queue' ? 'queue' : ['conflicts', 'conflicts-unavailable', 'conflicts-stale-snapshot', 'resolved'].includes(this.state()) ? 'conflicts' : 'status'));
   }
 }

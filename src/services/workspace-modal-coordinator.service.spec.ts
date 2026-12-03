@@ -23,7 +23,7 @@ class FakeComponent {}
 
 // ── Mock factories ───────────────────────────────────────────
 
-const mockToast = { error: vi.fn(), info: vi.fn(), success: vi.fn() };
+const mockToast = { error: vi.fn(), info: vi.fn(), success: vi.fn(), warning: vi.fn() };
 const mockRouter = { navigateByUrl: vi.fn() };
 const mockErrorHandler = { dismissRecoveryDialog: vi.fn() };
 
@@ -437,11 +437,11 @@ describe('WorkspaceModalCoordinatorService', () => {
 
     await service.resolveConflictLocal();
 
-    expect(mockProjectOps.resolveConflict).toHaveBeenCalledWith('p-1', 'local', { backgroundPersist: true });
+      expect(mockProjectOps.resolveConflict).toHaveBeenCalledWith('p-1', 'local', { backgroundPersist: false });
     expect(lastModalRef?.close).toHaveBeenCalledWith({ choice: 'local' });
     expect(setInputSpy).toHaveBeenCalledWith('isResolving', true);
     expect(setInputSpy).toHaveBeenCalledWith('activeResolution', 'local');
-    expect(mockToast.success).toHaveBeenCalledWith('已保留本地修改', '冲突已在本地解决，后台会自动同步到云端');
+    expect(mockToast.success).toHaveBeenCalledWith('已保留本地修改', '冲突解决结果已同步并归档');
   });
 
   it('should keep conflict modal open when resolveConflict returns false', async () => {
@@ -450,7 +450,7 @@ describe('WorkspaceModalCoordinatorService', () => {
 
     await service.resolveConflictLocal();
 
-    expect(mockProjectOps.resolveConflict).toHaveBeenCalledWith('p-1', 'local', { backgroundPersist: true });
+      expect(mockProjectOps.resolveConflict).toHaveBeenCalledWith('p-1', 'local', { backgroundPersist: false });
     expect(lastModalRef?.close).not.toHaveBeenCalled();
 
     mockProjectOps.resolveConflict.mockResolvedValueOnce(true);
@@ -470,10 +470,23 @@ describe('WorkspaceModalCoordinatorService', () => {
     expect(mockProjectOps.resolveConflictWithPlan).toHaveBeenCalledWith('p-1', {
       taskChoices: { 'task-1': 'remote' },
       appliedBy: 'mixed',
-    }, { backgroundPersist: true });
+      }, { backgroundPersist: false });
     expect(lastModalRef?.close).toHaveBeenCalledWith({ choice: 'merge' });
     expect(setInputSpy).toHaveBeenCalledWith('activeResolution', 'plan');
-    expect(mockToast.success).toHaveBeenCalledWith('已按系统建议解决冲突', '冲突已在本地解决，后台会自动同步到云端');
+    expect(mockToast.success).toHaveBeenCalledWith('已按系统建议解决冲突', '冲突解决结果已同步并归档');
+  });
+
+  it('should pass remote snapshot freshness into the conflict modal input', async () => {
+    await service.openConflictModal({
+      projectId: 'p-fresh',
+      localProject: { id: 'p-fresh', name: 'Local', description: '', createdDate: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', tasks: [], connections: [] },
+      remoteProject: { id: 'p-fresh', name: 'Remote', description: '', createdDate: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', tasks: [], connections: [] },
+      remoteSnapshotFresh: true,
+    });
+
+    const openCall = mockDynamicModal.open.mock.calls[0] as unknown[];
+    const config = openCall[1] as { inputs: { conflictData: ConflictData } };
+    expect(config.inputs.conflictData.remoteSnapshotFresh).toBe(true);
   });
 
   it('should wire conflict modal applyPlan output to the plan resolver', async () => {
@@ -494,7 +507,7 @@ describe('WorkspaceModalCoordinatorService', () => {
     expect(mockProjectOps.resolveConflictWithPlan).toHaveBeenCalledWith('p-1', {
       taskChoices: { 'task-1': 'local' },
       appliedBy: 'mixed',
-    }, { backgroundPersist: true });
+      }, { backgroundPersist: false });
     expect(lastModalRef?.close).toHaveBeenCalledWith({ choice: 'merge' });
   });
 
@@ -517,9 +530,12 @@ describe('WorkspaceModalCoordinatorService', () => {
     expect(mockProjectOps.resolveConflictWithPlan).toHaveBeenCalledWith('p-1', {
       taskChoices: { 'task-1': 'remote' },
       appliedBy: 'user',
-    }, { backgroundPersist: true });
+    }, { backgroundPersist: false });
     expect(lastModalRef?.close).not.toHaveBeenCalled();
     expect(mockToast.success).not.toHaveBeenCalled();
+    expect(mockToast.warning).toHaveBeenCalledWith(
+      '冲突仍待处理', '云端尚未确认解决结果；本地冲突和操作证据已保留。',
+    );
     expect(setInputSpy).toHaveBeenCalledWith('isResolving', false);
   });
 

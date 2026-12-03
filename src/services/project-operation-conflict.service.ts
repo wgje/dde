@@ -15,8 +15,9 @@ import { ToastService } from './toast.service';
 import { LoggerService } from './logger.service';
 import { ChangeTrackerService } from './change-tracker.service';
 import { ProjectConflictCaptureService } from './project-conflict-capture.service';
-import { ProjectConflictDirectSyncService } from './project-conflict-direct-sync.service';
+import { ProjectConflictDirectSyncService, type ProjectConflictDurableSyncResult } from './project-conflict-direct-sync.service';
 import { createProjectConflictHandoffSettlement } from './project-operation-conflict-retry-settlement.controller';
+import { createStoredConflictHandoffResume } from './project-operation-conflict-handoff-resume.controller';
 import { createRemoteProjectSelection, readRemoteProjectSelection, settleRemoteProjectSelection, type RemoteProjectSelection } from './project-operation-conflict-remote-settlement.controller';
 import {
   localBackupUiRestoreWriterQuiescence,
@@ -38,7 +39,6 @@ import {
   settleProjectSyncState,
 } from './project-operation-conflict-project-state';
 import {
-  createPendingTaskDeleteOperationId,
   resolveEffectivePendingTaskDeleteBaseUpdatedAtMap,
   resolveEffectivePendingTaskDeleteIds,
 } from './project-operation-conflict-pending-task-deletes';
@@ -47,6 +47,7 @@ import { type ConflictResolutionPlan } from './conflict-resolution.types';
 import { isFailure } from '../utils/result';
 import { AUTH_CONFIG } from '../config/auth.config';
 import { EnqueueParams, TaskDeleteBaseUpdatedAtMap } from './action-queue.types';
+import { replayPendingTaskDeletes as replayPendingTaskDeletesForConflict } from './project-operation-conflict-pending-task-delete-replay';
 import type {
   ConflictResolutionContext,
   ProjectConflictFingerprint,
@@ -75,6 +76,16 @@ export class ProjectOperationConflictService {
   private readonly conflictCapture = inject(ProjectConflictCaptureService);
   private readonly auth = inject(AuthService);
   private readonly directConflictSync = inject(ProjectConflictDirectSyncService);
+  private readonly resumeStoredConflictHandoff = createStoredConflictHandoffResume({
+    isSessionCurrent: context => this.isProjectSessionContextCurrent(context, 'resumeStoredConflictHandoff', 'stored-conflict'),
+    getActionQueue: () => this.actionQueue,
+    getRemainingConflict: projectId => this.conflictStorage.getConflict(projectId),
+    clearCompleted: input => this.conflictStorage.deleteCompletedProjectConflictLocalHandoff(input),
+    getActiveConflict: () => this.syncCoordinator.conflictData(),
+    clearActiveConflict: () => this.syncCoordinator.clearActiveConflict(),
+    toast: this.toastService,
+    logger: this.logger,
+  });
   private readonly settleProjectConflictHandoff = createProjectConflictHandoffSettlement({
     isFenceCurrent: input => this.auth.currentUserId() === input.ownerUserId
       && this.auth.captureAuthIdentityFence() === input.authFence
@@ -242,30 +253,40 @@ export class ProjectOperationConflictService {
       ),
       authFence: this.auth.captureAuthIdentityFence(),
     };
-    let initialStoredConflict: ConflictRecord | null | undefined;
-    if (options.finalizeAsRemote) {
-      const stored = await this.conflictStorage.getConflict(options.projectId);
-      if (!this.isProjectSessionContextCurrent(sessionContext, 'resolveConflict:resume-remote', options.projectId)) return false;
-      initialStoredConflict = stored;
-      if (stored?.localHandoff) {
-        const selection = readRemoteProjectSelection(stored);
-        if (!selection || selection.ownerUserId !== (sessionContext.ownerUserId ?? AUTH_CONFIG.LOCAL_MODE_USER_ID)) return false;
-        const active = this.syncCoordinator.conflictData();
-        const canClearActive = doesStoredConflictMatchFingerprint(stored, captureConflictFingerprint(null, active, selection.ownerUserId));
-        const completed = await localBackupUiRestoreWriterQuiescence.runAsync(selection.ownerUserId, 'project-state',
-          continuation => this.persistRemoteSelection(selection, sessionContext, continuation));
-        if (completed && canClearActive && doesActiveConflictMatchSnapshot(this.syncCoordinator.conflictData(), active)) {
-          this.syncCoordinator.clearActiveConflict();
-        }
-        return completed;
+    const initialStoredConflict = await this.conflictStorage.getConflict(options.projectId);
+    if (!this.isProjectSessionContextCurrent(sessionContext, 'resolveConflict:resume', options.projectId)) return false;
+    if (initialStoredConflict?.localHandoff) {
+      // 已有耐久决策时不能重算，也不能先 load remote（那会重写记录、改变
+      // fingerprint 让旧 handoff 失效）；只能恢复原决策。
+      const selection = options.finalizeAsRemote
+        ? readRemoteProjectSelection(initialStoredConflict) : null;
+      if (!options.finalizeAsRemote || !selection) {
+        // 本地/合并决策不能被一次 remote 点击覆盖，也不能静默失败。
+        await this.resumeStoredConflictHandoff(options.projectId, initialStoredConflict, sessionContext);
+        return false;
       }
+      const owner = sessionContext.ownerUserId ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
+      if (selection.ownerUserId !== owner) return false;
+      const active = this.syncCoordinator.conflictData();
+      const canClearActive = doesStoredConflictMatchFingerprint(
+        initialStoredConflict, captureConflictFingerprint(null, active, selection.ownerUserId));
+      const completed = await localBackupUiRestoreWriterQuiescence.runAsync(selection.ownerUserId, 'project-state',
+        continuation => this.persistRemoteSelection(selection, sessionContext, continuation));
+      if (completed && canClearActive && doesActiveConflictMatchSnapshot(this.syncCoordinator.conflictData(), active)) {
+        this.syncCoordinator.clearActiveConflict();
+      }
+      return completed;
     }
     const context = await this.loadConflictResolutionContext(options, sessionContext, initialStoredConflict);
     if (!context) return false;
+    const handoff = context.conflictRecord.localHandoff;
+    if (handoff) {
+      await this.resumeStoredConflictHandoff(options.projectId, context.conflictRecord, sessionContext);
+      return false;
+    }
     const resolvedProject = await this.resolveAndApplyConflictProject(options, context);
     if (!resolvedProject) return false;
-
-    return await this.finalizeResolvedConflict(options, context, resolvedProject);
+    return this.finalizeResolvedConflict(options, context, resolvedProject);
   }
 
   private async loadConflictResolutionContext(
@@ -275,12 +296,8 @@ export class ProjectOperationConflictService {
   ): Promise<RemoteAwareConflictContext | null> {
     const { projectId } = options;
     const activeConflict = this.syncCoordinator.conflictData();
-    const storedConflict = storedConflictHint === undefined
-      ? await this.conflictStorage.getConflict(projectId) : storedConflictHint;
-    if (!this.isProjectSessionContextCurrent(sessionContext, 'resolveConflict:get-stored-conflict', projectId)) {
-      return null;
-    }
-
+    const storedConflict = storedConflictHint === undefined ? await this.conflictStorage.getConflict(projectId) : storedConflictHint;
+    if (!this.isProjectSessionContextCurrent(sessionContext, 'resolveConflict:get-stored-conflict', projectId)) return null;
     const conflictData = activeConflict && activeConflict.projectId === projectId
       ? activeConflict
       : null;
@@ -297,7 +314,7 @@ export class ProjectOperationConflictService {
       ? this.buildConflictRecord(projectId, sessionContext.ownerUserId, localProject, conflictData?.remote,
         pendingTaskDeleteIds, pendingTaskDeleteBaseUpdatedAtMap, storedConflict, conflictData)
       : undefined;
-    const remoteProject = await this.resolveConflictRemoteProject(options, sessionContext, localProject, conflictData, storedConflict);
+    const remoteProject = await this.resolveConflictRemoteProject(options, sessionContext, localProject, conflictData);
     if (remoteProject === null) return null;
 
     const latestStoredConflict = await this.conflictStorage.getConflict(projectId);
@@ -350,12 +367,13 @@ export class ProjectOperationConflictService {
     sessionContext: ProjectSessionContext,
     localProject: Project,
     conflictData: ProjectConflictSnapshot,
-    storedConflict: Awaited<ReturnType<ConflictStorageService['getConflict']>>,
   ): Promise<Project | undefined | null> {
     const { projectId } = options;
-    const remoteSnapshotFresh = storedConflict?.remoteSnapshotFresh === true;
-    const remoteProject = (conflictData?.remote as Project | undefined)
-      ?? (remoteSnapshotFresh ? storedConflict?.remoteProject : undefined);
+    // 只有本轮 active 冲突携带的 remote 才能作为 baseUpdatedAt。持久化记录里的
+    // remoteSnapshotFresh 只说明“捕获当时抓过远端”，重启后云端可能已变化，
+    // 直接复用会让 remote/merge 基于过期版本，必须重新拉取。
+    const activeRemote = conflictData?.remote as Project | undefined;
+    const remoteProject = conflictData?.remoteSnapshotFresh === false ? undefined : activeRemote;
     if (remoteProject || !options.requiresRemoteProject) return remoteProject;
 
     const loadedRemoteProject = await this.conflictCapture.tryLoadRemoteConflictProject(projectId, localProject, sessionContext);
@@ -513,21 +531,32 @@ export class ProjectOperationConflictService {
         taskIdsToDelete: context.pendingTaskDeleteIds,
         taskDeleteBaseUpdatedAtMap: context.pendingTaskDeleteBaseUpdatedAtMap ?? {},
         background,
-      }, (input, additionalFence) => this.settleProjectConflictHandoff(
-        input,
-        additionalFence,
-        continuation,
-      ));
+      }, async (input, additionalFence) => {
+        const settled = await this.settleProjectConflictHandoff(input, additionalFence, continuation);
+        const remaining = settled === 'complete'
+          ? await this.conflictStorage.getConflict(context.projectId).catch(() => undefined) : undefined;
+        if (settled === 'complete' && remaining === null && additionalFence()
+          && this.isProjectSessionContextCurrent(sessionContext, 'resolveConflict:after-settlement', context.projectId)
+          && doesActiveConflictMatchSnapshot(this.syncCoordinator.conflictData(), context.activeConflict)) {
+          this.syncCoordinator.clearActiveConflict();
+        }
+        return settled;
+      });
       if (!this.isProjectSessionContextCurrent(sessionContext, 'resolveConflict:after-durable-sync', context.projectId)) {
         return false;
       }
-      if (result.status === 'storage-failed') {
-        this.toastService.error(
-          '本地保存失败',
-          '冲突解决结果未能写入离线同步队列，请释放浏览器存储空间后重试',
-        );
+      this.reportDurableConflictSyncFailure(result.status);
+      // Durable queue acceptance is not remote settlement. The settlement
+      // controller already retired the exact stored record before 'complete'.
+      // Clear only this captured active conflict, never a replacement conflict.
+      if (result.status !== 'complete') return false;
+      const remaining = await this.conflictStorage.getConflict(context.projectId).catch(() => undefined);
+      if (remaining !== null || !this.isProjectSessionContextCurrent(
+        sessionContext, 'resolveConflict:after-retirement-readback', context.projectId)) return false;
+      if (doesActiveConflictMatchSnapshot(this.syncCoordinator.conflictData(), context.activeConflict)) {
+        this.syncCoordinator.clearActiveConflict();
       }
-      return result.status === 'complete' || (background && result.status === 'queued');
+      return true;
     } catch (error) {
       this.logger.error('冲突解决 durable handoff 失败', { projectId: context.projectId, error });
       this.toastService.error(
@@ -535,6 +564,14 @@ export class ProjectOperationConflictService {
         '冲突解决结果未能写入离线同步队列，请释放浏览器存储空间后重试',
       );
       return false;
+    }
+  }
+
+  private reportDurableConflictSyncFailure(status: ProjectConflictDurableSyncResult['status']): void {
+    if (status === 'contended') {
+      this.toastService.warning('冲突决策待恢复', '已有决策已保留，本次新选择未提交。请重试恢复，无需清理存储。');
+    } else if (status === 'storage-failed') {
+      this.toastService.error('本地保存失败', '冲突解决结果未能写入离线同步队列，请释放浏览器存储空间后重试');
     }
   }
 
@@ -697,63 +734,24 @@ export class ProjectOperationConflictService {
     );
   }
 
-  async replayPendingTaskDeletes(
+  replayPendingTaskDeletes(
     project: Project,
     pendingTaskDeleteIds: string[],
     sessionContext: { ownerUserId: string | null; sessionGeneration: number },
     pendingTaskDeleteBaseUpdatedAtMap?: TaskDeleteBaseUpdatedAtMap,
   ): Promise<PendingTaskDeleteHandoffResult & { sessionStale: boolean }> {
-    if (pendingTaskDeleteIds.length === 0) {
-      return { ok: true, sessionStale: false };
-    }
-
-    for (let index = 0; index < pendingTaskDeleteIds.length; index++) {
-      const remainingTaskDeleteIds = pendingTaskDeleteIds.slice(index);
-      if (!this.isProjectSessionContextCurrent(sessionContext, 'resolveConflict:replayPendingTaskDeletes', project.id)) {
-        const handoff = await this.handoffPendingTaskDeletes(
-          sessionContext, project, remainingTaskDeleteIds,
-          pendingTaskDeleteBaseUpdatedAtMap,
-        );
-        return { ...handoff, sessionStale: true };
-      }
-
-      const taskId = remainingTaskDeleteIds[0];
-      const hasBaseUpdatedAt = !!pendingTaskDeleteBaseUpdatedAtMap
-        && Object.prototype.hasOwnProperty.call(pendingTaskDeleteBaseUpdatedAtMap, taskId);
-      const baseUpdatedAt = hasBaseUpdatedAt
-        ? pendingTaskDeleteBaseUpdatedAtMap[taskId] ?? null
-        : undefined;
-      const operationId = createPendingTaskDeleteOperationId(project, taskId, sessionContext.ownerUserId, baseUpdatedAt);
-      const deleted = await this.taskSyncOps.deleteTask(
-        taskId,
-        project.id,
-        sessionContext.ownerUserId ?? undefined,
-        false,
-        baseUpdatedAt,
-        operationId,
-      );
-      if (!deleted) {
-        this.logger.warn('冲突解决后待删除任务未立即完成，已交由补偿链路接管', {
-          projectId: project.id,
-          taskId,
-          userId: sessionContext.ownerUserId,
-        });
-      }
-      if (!this.isProjectSessionContextCurrent(
-        sessionContext,
-        'resolveConflict:after-pending-task-delete',
-        project.id,
-      )) {
-        const handoff = await this.handoffPendingTaskDeletes(
-          sessionContext,
-          project,
-          remainingTaskDeleteIds.slice(1),
-          pendingTaskDeleteBaseUpdatedAtMap,
-        );
-        return { ...handoff, sessionStale: true };
-      }
-    }
-    return { ok: true, sessionStale: false };
+    return replayPendingTaskDeletesForConflict(
+      project, pendingTaskDeleteIds, sessionContext.ownerUserId, pendingTaskDeleteBaseUpdatedAtMap,
+      {
+        isSessionCurrent: (stage, projectId) =>
+          this.isProjectSessionContextCurrent(sessionContext, stage, projectId),
+        deleteTask: (taskId, projectId, targetOwner, skip, base, operationId) =>
+          this.taskSyncOps.deleteTask(taskId, projectId, targetOwner, skip, base, operationId),
+        handoffRemaining: (targetProject, taskIds, baseMap) =>
+          this.handoffPendingTaskDeletes(sessionContext, targetProject, taskIds, baseMap),
+        warn: (message, context) => this.logger.warn(message, context),
+      },
+    );
   }
 
   private async handoffPendingTaskDeletes(
@@ -762,23 +760,16 @@ export class ProjectOperationConflictService {
     pendingTaskDeleteIds: string[],
     pendingTaskDeleteBaseUpdatedAtMap?: TaskDeleteBaseUpdatedAtMap,
   ): Promise<PendingTaskDeleteHandoffResult> {
-    if (pendingTaskDeleteIds.length === 0) {
-      return { ok: true };
-    }
-
+    if (pendingTaskDeleteIds.length === 0) return { ok: true };
     const actionId = await this.settleStaleProjectCrudFailure(
       sessionContext,
       {
-        type: 'update',
-        entityType: 'project',
-        entityId: project.id,
+        type: 'update', entityType: 'project', entityId: project.id,
         payload: {
-          project,
-          sourceUserId: sessionContext.ownerUserId ?? undefined,
+          project, sourceUserId: sessionContext.ownerUserId ?? undefined,
           taskIdsToDelete: pendingTaskDeleteIds,
           taskDeleteBaseUpdatedAtMap: pickTaskDeleteBaseUpdatedAtMap(
-            pendingTaskDeleteBaseUpdatedAtMap,
-            pendingTaskDeleteIds,
+            pendingTaskDeleteBaseUpdatedAtMap, pendingTaskDeleteIds,
           ),
         },
       },

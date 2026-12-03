@@ -158,7 +158,7 @@ describe('StorageQuotaService', () => {
 
     expect(estimateApi).toHaveBeenCalledTimes(1);
 
-    estimate.resolve({ quota: 100 * 1024 * 1024, usage: 50 * 1024 * 1024 });
+    estimate.resolve({ quota: 100 * 1024 * 1024, usage: 95 * 1024 * 1024 });
     await Promise.all([first, second]);
 
     expect(cleanupSpy).toHaveBeenCalledTimes(1);
@@ -316,6 +316,133 @@ describe('StorageQuotaService', () => {
     }
   });
 
+  it('does not report critical from origin usage alone when the origin quota has ample headroom', async () => {
+    originalStorageDescriptor = Object.getOwnPropertyDescriptor(navigator, 'storage');
+    Object.defineProperty(navigator, 'storage', {
+      configurable: true,
+      value: {
+        estimate: vi.fn().mockResolvedValue({
+          usage: 50 * 1024 * 1024,
+          quota: 10 * 1024 * 1024 * 1024,
+          usageDetails: { indexedDB: 20 * 1024 * 1024 },
+        }),
+      },
+    });
+    TestBed.configureTestingModule({
+      providers: [
+        StorageQuotaService,
+        { provide: LoggerService, useValue: logger },
+        { provide: ToastService, useValue: toast },
+        { provide: SentryLazyLoaderService, useValue: sentryLazyLoader },
+      ],
+    });
+    const service = TestBed.inject(StorageQuotaService);
+    const cleanup = vi.spyOn(service, 'emergencyCleanup')
+      .mockReturnValue({ cleaned: 0, freedBytes: 0 });
+
+    const report = await service.checkQuota();
+
+    expect(report.originStorageUsed).toBe(50 * 1024 * 1024);
+    expect(report.indexedDBUsed).toBe(20 * 1024 * 1024);
+    expect(report.originStorageLevel).toBe('normal');
+    expect(report.indexedDBLevel).toBe('normal');
+    expect(service.overallLevel()).toBe('normal');
+    expect(cleanup).not.toHaveBeenCalled();
+    expect(toast.warning).not.toHaveBeenCalledWith('存储空间即将耗尽', expect.anything());
+  });
+
+  it('warns when the origin quota is nearly exhausted even below the old fixed threshold', async () => {
+    originalStorageDescriptor = Object.getOwnPropertyDescriptor(navigator, 'storage');
+    Object.defineProperty(navigator, 'storage', {
+      configurable: true,
+      value: {
+        estimate: vi.fn().mockResolvedValue({
+          usage: 50 * 1024 * 1024,
+          quota: 55 * 1024 * 1024,
+          usageDetails: { indexedDB: 20 * 1024 * 1024 },
+        }),
+      },
+    });
+    TestBed.configureTestingModule({
+      providers: [
+        StorageQuotaService,
+        { provide: LoggerService, useValue: logger },
+        { provide: ToastService, useValue: toast },
+        { provide: SentryLazyLoaderService, useValue: sentryLazyLoader },
+      ],
+    });
+    const service = TestBed.inject(StorageQuotaService);
+
+    const report = await service.checkQuota();
+
+    expect(report.originStorageLevel).toBe('warning');
+    expect(service.overallLevel()).toBe('warning');
+    expect(toast.warning).toHaveBeenCalledWith(
+      '存储空间不足',
+      expect.any(String),
+    );
+  });
+  it('does not claim the origin total as IndexedDB usage when usageDetails is unavailable', async () => {
+    originalStorageDescriptor = Object.getOwnPropertyDescriptor(navigator, 'storage');
+    Object.defineProperty(navigator, 'storage', {
+      configurable: true,
+      value: {
+        estimate: vi.fn().mockResolvedValue({
+          usage: 50 * 1024 * 1024,
+          quota: 10 * 1024 * 1024 * 1024,
+        }),
+      },
+    });
+    TestBed.configureTestingModule({
+      providers: [
+        StorageQuotaService,
+        { provide: LoggerService, useValue: logger },
+        { provide: ToastService, useValue: toast },
+        { provide: SentryLazyLoaderService, useValue: sentryLazyLoader },
+      ],
+    });
+    const service = TestBed.inject(StorageQuotaService);
+
+    const report = await service.checkQuota();
+
+    expect(report.originStorageUsed).toBe(50 * 1024 * 1024);
+    expect(report.indexedDBUsed).toBe(0);
+    expect(report.indexedDBQuota).toBe(10 * 1024 * 1024 * 1024);
+    expect(report.indexedDBLevel).toBe('normal');
+    expect(service.overallLevel()).toBe('normal');
+  });
+
+  it('keeps the critical escalation when the real origin quota is effectively exhausted', async () => {
+    originalStorageDescriptor = Object.getOwnPropertyDescriptor(navigator, 'storage');
+    Object.defineProperty(navigator, 'storage', {
+      configurable: true,
+      value: {
+        estimate: vi.fn().mockResolvedValue({
+          usage: 55 * 1024 * 1024,
+          quota: 55 * 1024 * 1024,
+          usageDetails: { indexedDB: 20 * 1024 * 1024 },
+        }),
+      },
+    });
+    TestBed.configureTestingModule({
+      providers: [
+        StorageQuotaService,
+        { provide: LoggerService, useValue: logger },
+        { provide: ToastService, useValue: toast },
+        { provide: SentryLazyLoaderService, useValue: sentryLazyLoader },
+      ],
+    });
+    const service = TestBed.inject(StorageQuotaService);
+    const cleanup = vi.spyOn(service, 'emergencyCleanup')
+      .mockReturnValue({ cleaned: 0, freedBytes: 0 });
+
+    const report = await service.checkQuota();
+
+    expect(report.originStorageLevel).toBe('critical');
+    expect(service.overallLevel()).toBe('critical');
+    expect(cleanup).toHaveBeenCalledOnce();
+    expect(toast.warning).toHaveBeenCalledWith('存储空间即将耗尽', expect.any(String));
+  });
   it('keeps safe and protected localStorage classification unchanged', () => {
     TestBed.configureTestingModule({
       providers: [

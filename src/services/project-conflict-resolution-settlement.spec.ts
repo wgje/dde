@@ -285,6 +285,39 @@ describe('resolved project conflict archive validation', () => {
 
 
 describe('project resolution settlement ordering', () => {
+  it('retries completed conflict deletion before removing an already completed queue action', async () => {
+    const original = input();
+    const settlementInput = { ...original, authFence: 'auth-a', sessionGeneration: 1,
+      reservationId: 'reservation-a', resolvedProject: structuredClone(initial) };
+    const clear = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
+    const remove = vi.fn(async () => ({ status: 'committed' as const }));
+    let state: 'effects-applied' | 'complete' = 'effects-applied';
+    const controller = new ProjectOperationConflictRetrySettlementController({
+      isFenceCurrent: () => true,
+      reserveConflictLocalHandoff: async () => ({ status: 'committed', reservationId: 'reservation-a' }),
+      transitionActionLocalHandoff: async transition => {
+        if (transition.nextState === 'complete') state = 'complete';
+        const action = source().action;
+        return { status: 'committed', action: { ...action, localHandoff: {
+          kind: 'resolved-project-conflict', state, ownerUserId: owner, projectId: initial.id,
+          actionId: original.actionId, operationId: original.operationId,
+          payloadDigest: original.payloadDigest, conflictFingerprint: original.conflictFingerprint,
+        } } };
+      },
+      verifyConflictReservation: async () => ({ status: 'committed' }),
+      advanceConflictLocalHandoff: async () => ({ status: 'committed' }),
+      persistOwnerSnapshot: vi.fn(async () => true), publishResolvedProject: vi.fn(),
+      clearCompletedConflict: clear, removeCompletedAction: remove,
+      now: () => '2026-12-03T06:00:00Z',
+    });
+
+    await expect(controller.settle(settlementInput)).resolves.toBe('retry');
+    expect(remove).not.toHaveBeenCalled();
+    await expect(controller.settle(settlementInput)).resolves.toBe('complete');
+    expect(clear).toHaveBeenCalledTimes(2);
+    expect(remove).toHaveBeenCalledOnce();
+  });
+
   it('retains the conflict and completed cloud write until historical archive commit can be retried', async () => {
     const settle = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
     const remove = vi.fn(async () => ({ status: 'committed' as const }));

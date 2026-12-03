@@ -202,7 +202,10 @@ export function registerProjectOperationConflictResolutionSpecs(
         .mockResolvedValue({ status: 'committed' });
       settlementStorage.advanceProjectConflictLocalHandoff = vi.fn()
         .mockResolvedValue({ status: 'committed' });
-      const deleteCompletedConflict = vi.fn().mockResolvedValue({ status: 'committed' });
+      const deleteCompletedConflict = vi.fn().mockImplementation(async () => {
+        mockConflictStorage.getConflict.mockResolvedValue(null);
+        return { status: 'committed' };
+      });
       settlementStorage.deleteCompletedProjectConflictLocalHandoff = deleteCompletedConflict;
       const settlementQueue = mockActionQueue as unknown as Record<string, unknown>;
       settlementQueue.getPendingActionsForProject = vi.fn(() => []);
@@ -462,7 +465,8 @@ export function registerProjectOperationConflictResolutionSpecs(
       expect(durable.storage.deleteCompletedProjectConflictLocalHandoff).toHaveBeenCalledWith(expect.objectContaining({
         projectId: 'proj-remote-refresh-cleanup', ownerUserId: 'user-1',
       }));
-      expect(await durable.read()).toBeNull();
+      expect(await durable.read()).toMatchObject({ acknowledged: true });
+      expect((await durable.read())?.localHandoff).toBeUndefined();
     });
     it('cleanup 前若冲突已被更新版本替换，不应删除新的 stored 或 active conflict', async () => {
       const localProject = createProject({ id: 'proj-remote-refresh-guard', name: 'Local Reload Guard' });
@@ -556,7 +560,7 @@ export function registerProjectOperationConflictResolutionSpecs(
         newVersion: 10,
       });
       const resolved = await service.resolveConflict(projectId, 'local');
-      expect(resolved).toBe(true);
+      expect(resolved).toBe(false);
       expect(mockConflictStorage.deleteConflict).not.toHaveBeenCalledWith(projectId, 'user-1');
       expect(mockSyncCoordinator.clearActiveConflict).not.toHaveBeenCalled();
     });

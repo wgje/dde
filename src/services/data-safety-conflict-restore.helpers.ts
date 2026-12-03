@@ -270,21 +270,26 @@ function validateConflictRecord(
   if (value.remoteProject) {
     validateConflictProject(value.remoteProject, value.projectId, `${prefix}.remoteProject`, errors);
   }
-  value.operationConflicts?.forEach((conflict, operationIndex) => {
-    const operationPrefix = `${prefix}.operationConflicts[${operationIndex}]`;
-    if (conflict.projectId !== value.projectId) {
-      errors.push(`${operationPrefix}.projectId does not match conflict project`);
-    }
-    if (conflict.entityType === 'task') {
-      if (!isUnknownRecord(conflict.localEntity) || typeof conflict.localEntity['content'] !== 'string') {
-        errors.push(`${operationPrefix}.localEntity.content must be a string`);
+  for (const [field, conflicts] of [
+    ['operationConflicts', value.operationConflicts],
+    ['deferredOperationConflicts', value.deferredOperationConflicts],
+  ] as const) {
+    conflicts?.forEach((conflict, operationIndex) => {
+      const operationPrefix = `${prefix}.${field}[${operationIndex}]`;
+      if (conflict.projectId !== value.projectId) {
+        errors.push(`${operationPrefix}.projectId does not match conflict project`);
       }
-      if (conflict.remoteEntity
-        && (!isUnknownRecord(conflict.remoteEntity) || typeof conflict.remoteEntity['content'] !== 'string')) {
-        errors.push(`${operationPrefix}.remoteEntity.content must be a string`);
+      if (conflict.entityType === 'task') {
+        if (!isUnknownRecord(conflict.localEntity) || typeof conflict.localEntity['content'] !== 'string') {
+          errors.push(`${operationPrefix}.localEntity.content must be a string`);
+        }
+        if (conflict.remoteEntity
+          && (!isUnknownRecord(conflict.remoteEntity) || typeof conflict.remoteEntity['content'] !== 'string')) {
+          errors.push(`${operationPrefix}.remoteEntity.content must be a string`);
+        }
       }
-    }
-  });
+    });
+  }
   return errors;
 }
 
