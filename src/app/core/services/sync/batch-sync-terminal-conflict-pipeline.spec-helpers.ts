@@ -26,6 +26,7 @@ export function createTerminalConflictPipeline(batchSync: BatchSyncService, proj
   const processors = new Map<string, (action: QueuedAction) => Promise<ActionQueueProcessorResult>>();
   const queue = {
     registerProcessor: vi.fn((key: string, processor: (action: QueuedAction) => Promise<ActionQueueProcessorResult>) => processors.set(key, processor)),
+    queueFrozen: vi.fn(() => false),
     pendingActions: vi.fn(() => []), getCurrentOwnerStorageLoadState: vi.fn(() => 'loaded'),
     subscribeToOwnerStorageLoadStateChanges: vi.fn(() => () => undefined),
     getCurrentQueueViewGeneration: vi.fn(() => 1), getProjectMutationViewGeneration: vi.fn(() => 0),

@@ -91,6 +91,7 @@ export const mockActionQueueService = {
   getProjectMutationViewGeneration: vi.fn(() => 0),
   isQueueViewCurrent: vi.fn(() => true),
   subscribeToOwnerStorageLoadStateChanges: vi.fn(() => vi.fn()),
+  queueFrozen: vi.fn(() => false),
   getCurrentOwnerStorageLoadState: vi.fn(() => 'loading' as const),
 };
 
