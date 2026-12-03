@@ -217,3 +217,13 @@ npm run test:e2e
 - fallback 提升必须与 save 共用同一 IndexedDB readwrite 事务的重读/合并边界；只有 transaction.oncomplete 后才能清镜像。回归覆盖提升跨 complete 竞态及 put success 后事务 abort，禁止旧镜像覆盖完成凭据。
 
 - fallback 迁移后的 getConflict/getAllConflicts 返回值必须基于事务后持久状态重新合并，避免数据库已退役但界面仍收到迁移前 handoff；单条和列表都覆盖完成竞态。
+
+## 2026-12-04: retained identity, paused session and frozen conflict resume
+
+A retained account ID/email is not a cloud-session or online proof. The sidebar must not draw an independent green online badge. SyncStatus reads the same SyncState sessionExpired flag as the expired-session banner, and uses cloudSyncPausedReason only as pause evidence, not proof of sign-out. An authenticated onSessionRestored event clears the old cloud pause even if sessionExpired was already false; a cached account alone must never clear it.
+
+Conflict selection with an existing durable handoff resumes that original decision, never silently submits the newly clicked replacement. If the queue is frozen, retryFrozenStorage first reuses the owner-fenced persistence/readback path; failed retry reports storage-paused and preserves the payload. A confirmed clearQueueFreeze resets storageFailure and asynchronously wakes handoff recovery/queue processing only while the captured owner/load fence remains current. Export safety evidence before manual cleanup; no forced unfreeze, storage deletion, ID remapping or auth.users edits.
+
+Regression seams: SessionManager session-restored event, SyncStatus real templates, sidebar real template, ActionQueue storage readback + requester wakeup, failed-save/owner-change paths, DisasterBackup frozen replay export. Native details collapses operation evidence without removing it. Preview: /#/dev-preview/feedback/sync-expired, sync-paused, sync-restored and /#/dev-preview/dashboard/conflicts, resolved. Fixtures are memory-only, not phone/production recovery proof.
+
+External reference checked with Context7 /supabase/supabase-js: getSession retrieves a stored session; account presence alone is not authenticated server authorization. SDK API behavior is version-dependent; no SDK upgrade is included here.

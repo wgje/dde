@@ -46,7 +46,7 @@
           {{ pendingCount() }} 待同步
         } @else if (!isOnline()) {
           离线
-        } @else if (isCloudSyncPaused()) {
+        } @else if (sessionExpired() || isCloudSyncPaused()) {
           本地可用
         } @else if (offlineMode()) {
           连接中断
@@ -123,7 +123,7 @@
             {{ pendingCount() }} 待同步
           } @else if (!isOnline()) {
             离线模式
-          } @else if (isCloudSyncPaused()) {
+          } @else if (sessionExpired() || isCloudSyncPaused()) {
             本地数据可用
           } @else if (offlineMode()) {
             连接中断
@@ -165,7 +165,7 @@
         }
 
         <!-- 刷新同步按钮（次要操作） -->
-        @if (isLoggedIn() && isOnline() && !offlineMode()) {
+        @if (isLoggedIn() && !sessionExpired() && !isCloudSyncPaused() && isOnline() && !offlineMode()) {
           <button
             data-testid="sync-resync-project-btn"
             (click)="resyncProject(); $event.stopPropagation()"
@@ -302,9 +302,9 @@
       <div class="text-[10px] text-sky-600 dark:text-sky-400 bg-sky-50 dark:bg-sky-900/30 px-2 py-1 rounded">
         离线模式 · 数据安全，联网后自动同步
       </div>
-    } @else if (isCloudSyncPaused()) {
+    } @else if (sessionExpired() || isCloudSyncPaused()) {
       <div class="text-[10px] text-sky-600 dark:text-sky-400 bg-sky-50 dark:bg-sky-900/30 px-2 py-1 rounded">
-        本地数据可用 · 登录后继续云同步
+        {{ cloudSessionStatus() }}
       </div>
     }
 
@@ -317,6 +317,11 @@
 	            当前运行队列 {{ frozenQueueActionCount() }} 个操作；持久化状态尚未确认。请先导出材料并保留站点数据
 	          </div>
         }
+        <button data-testid="sync-retry-storage" type="button"
+          (click)="retryAll(); $event.stopPropagation()" [disabled]="isRetrying() || isProcessing()"
+          class="w-full min-h-10 rounded bg-amber-200 px-2 py-1 text-xs font-medium text-amber-900 disabled:opacity-50 dark:bg-amber-800 dark:text-amber-100">
+          {{ isRetrying() ? '正在重试…' : '重试存储' }}
+        </button>
         <button
           (click)="exportPendingData(); $event.stopPropagation()"
           class="w-full py-1 text-[10px] font-medium bg-amber-200 dark:bg-amber-800 hover:bg-amber-300 dark:hover:bg-amber-700 text-amber-800 dark:text-amber-200 rounded transition-colors">
@@ -368,7 +373,7 @@
         <h3 class="font-bold text-stone-700 dark:text-stone-200 text-xs">同步状态</h3>
       </div>
       <span class="text-[10px] text-stone-400 dark:text-stone-500">
-        {{ isCloudSyncPaused() ? '本地可用' : !isLoggedIn() ? '未登录' : isOnline() && !offlineMode() ? '在线' : offlineMode() ? '连接中断' : '离线' }}
+        {{ sessionExpired() ? '会话过期' : isCloudSyncPaused() ? '本地可用' : !isLoggedIn() ? '未登录' : isOnline() && !offlineMode() ? '在线' : offlineMode() ? '连接中断' : '离线' }}
       </span>
     </div>
 

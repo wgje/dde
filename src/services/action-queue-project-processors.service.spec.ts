@@ -48,6 +48,7 @@ type QueueProcessor = (action: QueuedAction, context?: QueueProcessorContext) =>
 describe('ActionQueueProjectProcessorsService', () => {
   let ownerStorageLoadListener: (() => void) | undefined;
   const actionQueue = {
+    queueFrozen: vi.fn(() => false),
     registerProcessor: vi.fn(),
     pendingActions: vi.fn((): QueuedAction[] => []),
     subscribeToOwnerStorageLoadStateChanges: vi.fn((listener: () => void) => {

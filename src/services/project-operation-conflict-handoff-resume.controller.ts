@@ -23,6 +23,7 @@ export type ResumeStoredConflictHandoffOutcome =
   | { status: 'invalid-handoff' }
   | { status: 'action-missing' }
   | { status: 'recovery-unavailable' }
+  | { status: 'storage-paused' }
   | { status: 'awaiting-storage-load' }
   | { status: 'stale-session' };
 
@@ -132,6 +133,8 @@ export interface StoredConflictHandoffResumeDeps {
   isSessionCurrent: (context: ProjectSessionContext) => boolean;
   getRemainingConflict: ResumeStoredConflictHandoffDeps['getRemainingConflict'];
   getActionQueue: () => {
+    queueFrozen?: () => boolean;
+    retryFrozenStorage?: () => Promise<boolean>;
     getCurrentOwnerStorageLoadState?: () => string;
     getPendingActionsForProject?: (projectId: string) => QueuedAction[];
     requestProjectConflictHandoffRecovery?: () => boolean;
@@ -154,6 +157,15 @@ export function createStoredConflictHandoffResume(deps: StoredConflictHandoffRes
     sessionContext: ProjectSessionContext,
   ): Promise<void> => {
     const queue = deps.getActionQueue();
+    if (!deps.isSessionCurrent(sessionContext)) return;
+    if (queue.queueFrozen?.()) {
+      try { await queue.retryFrozenStorage?.(); } catch { /* 保留既有决策与队列，下面报告真实暂停状态。 */ }
+      if (!deps.isSessionCurrent(sessionContext)) return;
+      if (queue.queueFrozen()) {
+        reportStoredConflictHandoffOutcome(projectId, storedConflict, { status: 'storage-paused' }, deps);
+        return;
+      }
+    }
     const requestRecovery = queue.requestProjectConflictHandoffRecovery;
     const outcome = await resumeStoredConflictHandoff({ projectId, storedConflict, sessionContext }, {
       isSessionCurrent: () => deps.isSessionCurrent(sessionContext),
@@ -183,8 +195,11 @@ function reportStoredConflictHandoffOutcome(
   switch (outcome.status) {
     case 'stale-session':
       return;
+    case 'storage-paused':
+      deps.toast.warning('存储待恢复', '既有冲突决策已保留；本地队列仍暂停，尚未开始同步。请先导出安全包，不要清除站点数据。');
+      return;
     case 'recovery-requested':
-      deps.toast.info('冲突决策正在恢复', '已有冲突解决决策正在恢复，本次新选择未提交');
+      deps.toast.info('已请求恢复原决策', '将继续已有冲突决策，本次新选择未提交；是否完成以队列和冲突状态为准。');
       return;
     case 'replacement-pending':
       deps.toast.info('原决策已完成', '稍后到达的新冲突已保留，请检查新的冲突材料');

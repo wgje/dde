@@ -252,6 +252,12 @@ export class SyncStatusComponent {
    * 本身只承载真错误，无需再过滤。保留 visibleSyncError 别名以保持现有模板/computed 兼容。
    */
   readonly visibleSyncError = computed(() => this.syncError());
+  readonly sessionExpired = computed(() => this.syncStateService.syncState().sessionExpired);
+  readonly cloudSessionStatus = computed(() => {
+    if (this.sessionExpired()) return '登录已过期 · 本地数据保留';
+    if (this.isLoggedIn()) return '云同步暂停 · 本地数据可用';
+    return '本地数据可用 - 登录后继续云同步';
+  });
   readonly cloudSyncPausedReason = computed(() => this.syncStateService.syncState().cloudSyncPausedReason);
   readonly isCloudSyncPaused = computed(() => this.cloudSyncPausedReason() !== null);
   readonly offlineMode = computed(() => this.syncStateService.syncState().offlineMode);
@@ -269,7 +275,7 @@ export class SyncStatusComponent {
       return 'bg-red-500';
     }
     if (!this.isQueueStorageReady() || this.isBackgroundRetrying()) return 'bg-stone-400';
-    if (!this.isOnline() || this.offlineMode() || this.pendingCount() > 0 || !this.isLoggedIn() || this.isCloudSyncPaused()) return 'bg-amber-500';
+    if (!this.isOnline() || this.offlineMode() || this.pendingCount() > 0 || !this.isLoggedIn() || this.isCloudSyncPaused() || this.sessionExpired()) return 'bg-amber-500';
     return 'bg-green-500';
   });
   
@@ -287,7 +293,7 @@ export class SyncStatusComponent {
     this.queueFrozen() ||
     this.legacyReviewCount() > 0 ||
     !!this.visibleSyncError() ||
-    this.isCloudSyncPaused() ||
+    this.isCloudSyncPaused() || this.sessionExpired() ||
     this.offlineMode() ||
     this.conflictCount() > 0
   );
@@ -299,7 +305,7 @@ export class SyncStatusComponent {
     (this.queueFrozen() ? 1 : 0) +
     (this.legacyReviewCount() > 0 ? 1 : 0) +
     (this.visibleSyncError() ? 1 : 0) +
-    (this.isCloudSyncPaused() ? 1 : 0) +
+    ((this.isCloudSyncPaused() || this.sessionExpired()) ? 1 : 0) +
     (this.offlineMode() ? 1 : 0) +
     this.conflictCount()
   );
@@ -393,11 +399,7 @@ export class SyncStatusComponent {
     if (!this.isOnline()) {
       return '离线模式 - 数据保存在本地';
     }
-    if (this.isCloudSyncPaused()) {
-      return this.cloudSyncPausedReason() === 'refresh-failed'
-        ? '本地数据可用 - 重新登录后继续云同步'
-        : '本地数据可用 - 登录后继续云同步';
-    }
+    if (this.sessionExpired() || this.isCloudSyncPaused()) return this.cloudSessionStatus();
     if (this.offlineMode()) {
       return '连接中断 - 恢复后自动同步';
     }
@@ -430,6 +432,13 @@ export class SyncStatusComponent {
 
     this.isRetrying.set(true);
     try {
+      if (this.queueFrozen()) {
+        await this.actionQueue.retryFrozenStorage();
+        if (this.queueFrozen()) {
+          this.toastService.warning('存储待恢复', '队列仍暂停，数据和既有冲突决策已保留。请先导出安全包，不要清除站点数据。');
+          return;
+        }
+      }
       await this.retryQueue.processQueue(undefined, true);
       await this.actionQueue.processQueue();
       const reviewCount = this.legacyReviewCount();

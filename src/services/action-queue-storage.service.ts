@@ -93,6 +93,7 @@ export interface ActionQueueContext {
   dequeue: (id: string) => void;
   syncSentryContext: () => void;
   processQueue: () => Promise<unknown>;
+  onStorageRecovered?: () => void;
   pendingActions: WritableSignal<QueuedAction[]>;
   queueSize: WritableSignal<number>;
   canPersistCurrentOwner?: () => boolean;
@@ -1113,9 +1114,18 @@ export class ActionQueueStorageService {
     if (!this.queueFrozen()) {
       return;
     }
+    const isCurrent = this._ctx?.captureCurrentOwnerStorageFence?.();
+    const owner = this.getCurrentOwnerUserId();
     this.queueFrozen.set(false);
+    this.storageFailure.set(false);
     this.queueFreezeReason.set(null);
     this.networkAwareness.setStoragePressure(false, null);
     this.stopFrozenRetryTimer();
+    // 只在 durable 保存/读回确认后唤醒；owner 切换或重新冻结必须使通知失效。
+    queueMicrotask(() => {
+      if (isCurrent?.() && owner === this.getCurrentOwnerUserId() && !this.queueFrozen()) {
+        this._ctx?.onStorageRecovered?.();
+      }
+    });
   }
 }

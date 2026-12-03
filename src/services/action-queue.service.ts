@@ -323,6 +323,10 @@ export class ActionQueueService {
       processQueue: () => this.processQueue(),
       pendingActions: this.pendingActions,
       queueSize: this.queueSize,
+      onStorageRecovered: () => {
+        this.requestProjectConflictHandoffRecovery();
+        void this.processQueue().catch(error => this.warnSafely('存储恢复后队列处理延后', { error }));
+      },
       canPersistCurrentOwner: () => this.isOwnerStorageLoaded(this.getCurrentOwnerUserId()),
       captureCurrentOwnerStorageFence: () =>
         this.ownerStorageLoad.captureLoadedFence(this.getCurrentOwnerUserId()),
@@ -367,6 +371,17 @@ export class ActionQueueService {
     if (!this.projectConflictHandoffRecoveryRequester) return false;
     this.projectConflictHandoffRecoveryRequester();
     return true;
+  }
+
+  /** 显式重试原始快照，不清队列、不强制解冻；成功与否由持久化读回决定。 */
+  async retryFrozenStorage(): Promise<boolean> {
+    const owner = this.getCurrentOwnerUserId();
+    const isCurrent = this.ownerStorageLoad.captureLoadedFence(owner);
+    if (!isCurrent || !isCurrent()) return false;
+    if (!this.queueFrozen()) return true;
+    try { await this.storage.saveQueueToStorage(); }
+    catch (error) { this.warnSafely('本地队列存储重试失败，保留原始数据', { error }); }
+    return isCurrent() && owner === this.getCurrentOwnerUserId() && !this.queueFrozen();
   }
 
   deferRetry(error: QueueRetryError): DeferredActionQueueRetry {

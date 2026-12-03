@@ -284,7 +284,6 @@ interface OperationConflictSummary {
                 </p>
               }
               <p class="text-[10px] text-violet-600 dark:text-violet-400 mb-1">{{ overallSuggestion() }}</p>
-              <p class="text-[10px] text-violet-500 dark:text-violet-400 mb-2">{{ suggestedResolutionSummary() }}</p>
               <div class="flex flex-wrap items-center gap-2 mb-2 text-[9px]">
                 @if (autoReport()?.autoCount) {
                   <span class="px-1.5 py-0.5 bg-green-100 dark:bg-green-900/40 text-green-600 dark:text-green-400 rounded">{{ autoReport()?.autoCount }} 自动</span>
@@ -338,10 +337,10 @@ interface OperationConflictSummary {
           </div>
         </div>
 
-        <div class="text-xs text-stone-400 dark:text-stone-500 mb-4 p-2 bg-stone-50 dark:bg-stone-800 rounded-lg">
+        <details class="text-xs text-stone-400 dark:text-stone-500 mb-4 p-2 bg-stone-50 dark:bg-stone-800 rounded-lg"><summary class="cursor-pointer">操作说明</summary>
           <span class="font-medium">提示：</span>展开任务可查看具体字段变更。
           「保留本地修改」= 本地覆盖云端；「采用云端版本」= 云端覆盖本地；「合并并保留两边修改」= 尽量把双方修改都保留下来。
-        </div>
+        </details>
 
         <div class="flex items-center justify-between gap-3">
           <button
@@ -351,7 +350,6 @@ interface OperationConflictSummary {
             class="px-3 py-1.5 text-stone-500 dark:text-stone-400 hover:text-stone-700 dark:hover:text-stone-200 text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-60">
             稍后解决
           </button>
-          <p class="text-right text-[10px] text-stone-400 dark:text-stone-500">选择上方任一方案后会立即执行，并在完成后自动关闭当前窗口。</p>
         </div>
     </div>
   `
