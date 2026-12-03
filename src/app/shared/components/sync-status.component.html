@@ -21,6 +21,8 @@
           同步中...
         } @else if (queueFrozen()) {
           队列冻结
+        } @else if (legacyReviewCount() > 0) {
+          {{ legacyReviewCount() }} 项待核对
         } @else if (deadLetterCount() > 0) {
           {{ deadLetterCount() }} 失败
         } @else if (visibleSyncError()) {
@@ -98,7 +100,9 @@
             同步中...
           } @else if (queueFrozen()) {
             队列冻结
-          } @else if (deadLetterCount() > 0) {
+          } @else if (legacyReviewCount() > 0) {
+          {{ legacyReviewCount() }} 项待核对
+        } @else if (deadLetterCount() > 0) {
             {{ deadLetterCount() }} 个同步失败
           } @else if (visibleSyncError()) {
             同步错误
@@ -297,6 +301,8 @@
       </div>
     }
 
+    <ng-container *ngTemplateOutlet="legacyReviewPanel"></ng-container>
+
     <!-- 离线模式提示（安心感设计） -->
     @if (!isOnline()) {
       <div class="text-[10px] text-sky-600 dark:text-sky-400 bg-sky-50 dark:bg-sky-900/30 px-2 py-1 rounded">
@@ -360,6 +366,27 @@
   <ng-container *ngTemplateOutlet="fullPanel"></ng-container>
 }
 
+<ng-template #legacyReviewPanel>
+      <!-- 待核对记录：独立于死信与冻结，必须可达安全包出口 -->
+      @if (legacyReviewCount() > 0) {
+        <div data-testid="legacy-review-export" class="p-2 bg-amber-50 dark:bg-amber-900/30 border border-amber-200 dark:border-amber-800 rounded-lg">
+          <div class="text-[10px] font-medium text-amber-800 dark:text-amber-200">
+            {{ legacyReviewCount() }} 个旧版离线同步项待核对
+          </div>
+          <p class="mt-1 text-[10px] text-amber-700 dark:text-amber-300">
+            这些记录不会被自动重放。请导出安全包后核对，不要清除站点数据。
+          </p>
+          <button
+            data-testid="sync-status-export-safety-package-legacy-review"
+            (click)="exportSafetyPackage(); $event.stopPropagation()"
+            [disabled]="isExportingSafetyPackage()"
+            class="mt-1.5 px-2 py-1 text-[10px] font-medium bg-amber-700 hover:bg-amber-800 text-white rounded disabled:opacity-50">
+            {{ isExportingSafetyPackage() ? '正在生成安全包…' : '导出安全包（含待核对）' }}
+          </button>
+        </div>
+      }
+</ng-template>
+
 <!-- 完整面板模板 -->
 <ng-template #fullPanel>
   <div class="bg-white dark:bg-stone-800 rounded-xl shadow-lg border border-stone-200 dark:border-stone-600 overflow-hidden">
@@ -417,24 +444,7 @@
         </div>
       </div>
 
-      <!-- 待核对记录：独立于死信与冻结，必须可达安全包出口 -->
-      @if (legacyReviewCount() > 0) {
-        <div data-testid="legacy-review-export" class="p-2 bg-amber-50 dark:bg-amber-900/30 border border-amber-200 dark:border-amber-800 rounded-lg">
-          <div class="text-[10px] font-medium text-amber-800 dark:text-amber-200">
-            {{ legacyReviewCount() }} 个旧版离线同步项待核对
-          </div>
-          <p class="mt-1 text-[10px] text-amber-700 dark:text-amber-300">
-            这些记录不会被自动重放。请导出安全包后核对，不要清除站点数据。
-          </p>
-          <button
-            data-testid="sync-status-export-safety-package-legacy-review"
-            (click)="exportSafetyPackage(); $event.stopPropagation()"
-            [disabled]="isExportingSafetyPackage()"
-            class="mt-1.5 px-2 py-1 text-[10px] font-medium bg-amber-700 hover:bg-amber-800 text-white rounded disabled:opacity-50">
-            {{ isExportingSafetyPackage() ? '正在生成安全包…' : '导出安全包（含待核对）' }}
-          </button>
-        </div>
-      }
+      <ng-container *ngTemplateOutlet="legacyReviewPanel"></ng-container>
       <!-- 死信队列 -->
       @if (deadLetterCount() > 0) {
         <div class="p-2 bg-red-50 dark:bg-red-900/30 border border-red-100 dark:border-red-800 rounded-lg">

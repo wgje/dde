@@ -229,3 +229,5 @@ Regression seams: SessionManager session-restored event, SyncStatus real templat
 External reference checked with Context7 /supabase/supabase-js: getSession retrieves a stored session; account presence alone is not authenticated server authorization. SDK API behavior is version-dependent; no SDK upgrade is included here.
 
 Integration doubles for ActionQueueProjectProcessors must expose queueFrozen; batch terminal-conflict and shared processor fixtures now model it explicitly. ProjectOperation assertions distinguish a recovery request from observed recovery progress. The first expanded matrix caught missing test-double shape and stale toast expectations; these are corrected rather than bypassed.
+
+Production follow-up: retained legacy review evidence can make status red while embedded/compact templates incorrectly fall through to cloud-success text. Both now prioritize legacyReviewCount; embedded and full panels share the same legacy-review export template. Counts remain preserved, not auto-replayed or acknowledged. Real embedded preview: /#/dev-preview/feedback/sync-review-embedded.
