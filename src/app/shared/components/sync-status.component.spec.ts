@@ -409,6 +409,17 @@ describe('SyncStatusComponent', () => {
     expect(text).not.toContain('storage_failure');
     expect(text).not.toContain('仅在内存中');
   });
+  it('embedded sidebar exposes retained review evidence instead of claiming cloud success', () => {
+    const embeddedFixture = TestBed.createComponent(SyncStatusComponent);
+    (embeddedFixture.componentInstance as unknown as { embedded: ReturnType<typeof signal<boolean>> }).embedded = signal(true);
+    legacyReviewCount.set(207); embeddedFixture.detectChanges();
+    const text = embeddedFixture.nativeElement.textContent as string;
+    expect(text).toContain('207 项待核对');
+    expect(text).not.toContain('已保存到云端');
+    expect(embeddedFixture.nativeElement.querySelector('[data-testid=sync-status-export-safety-package-legacy-review]')).toBeTruthy();
+    embeddedFixture.destroy();
+  });
+
   it('应显示待人工确认的 legacy retry 数据', () => {
     legacyReviewCount.set(2);
     fixture.detectChanges();
