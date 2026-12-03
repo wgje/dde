@@ -39,6 +39,10 @@ A positive conflict count with an empty detail list is an unread/failed-read sta
 
 Use the isolated real-component fixture `/#/dev-preview/dashboard/conflicts-unavailable` for the unread state and `/#/dev-preview/dashboard/conflicts` for the readable result. Each visit creates fresh in-memory state; neither URL resolves a conflict, changes durable storage, nor contacts the cloud.
 
+## Historical operation evidence is not a current remote baseline
+
+When a conflict record has no `remoteSnapshotFresh: true` project snapshot, operation-level `remoteEntity` values are historical evidence from individual failed writes. Keep them visible for audit, but do not use them to populate the current remote task list or generate automatic resolution recommendations. The dashboard must require a fresh remote baseline before showing/applying system suggestions. Use `/#/dev-preview/dashboard/conflicts-stale-snapshot` to verify the stale-evidence state without cloud or durable writes.
+
 ## Fast Triage
 
 | Symptom | Likely layer | First evidence |

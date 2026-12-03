@@ -571,16 +571,16 @@ export class WorkspaceModalCoordinatorService {
   private notifyConflictResolutionSuccess(action: ConflictResolutionAction): void {
     switch (action) {
       case 'local':
-        this.toast.success('已保留本地修改', '冲突已在本地解决，后台会自动同步到云端');
+        this.toast.success('已保留本地修改', '冲突解决结果已同步并归档');
         return;
       case 'remote':
         this.toast.success('已采用云端版本', '当前项目已切换到云端结果');
         return;
       case 'merge':
-        this.toast.success('已合并两边修改', '冲突已在本地解决，后台会自动同步到云端');
+        this.toast.success('已合并两边修改', '冲突解决结果已同步并归档');
         return;
       case 'plan':
-        this.toast.success('已按系统建议解决冲突', '冲突已在本地解决，后台会自动同步到云端');
+        this.toast.success('已按系统建议解决冲突', '冲突解决结果已同步并归档');
         return;
     }
   }
@@ -595,8 +595,9 @@ export class WorkspaceModalCoordinatorService {
     this.setConflictModalResolutionState(true, strategy);
     try {
       const data = this._pendingConflict;
-      const resolved = await this.projectOps.resolveConflict(data.projectId, strategy, { backgroundPersist: true });
+      const resolved = await this.projectOps.resolveConflict(data.projectId, strategy, { backgroundPersist: false });
       if (!resolved) {
+        this.toast.warning('冲突仍待处理', '云端尚未确认解决结果；本地冲突和操作证据已保留。');
         return;
       }
       this._conflictModalRef?.close({ choice: strategy });
@@ -633,8 +634,9 @@ export class WorkspaceModalCoordinatorService {
     this.setConflictModalResolutionState(true, 'plan');
     try {
       const data = this._pendingConflict;
-      const resolved = await this.projectOps.resolveConflictWithPlan(data.projectId, plan, { backgroundPersist: true });
+      const resolved = await this.projectOps.resolveConflictWithPlan(data.projectId, plan, { backgroundPersist: false });
       if (!resolved) {
+        this.toast.warning('冲突仍待处理', '云端尚未确认解决结果；本地冲突和操作证据已保留。');
         return;
       }
       this._conflictModalRef?.close({ choice: 'merge' });

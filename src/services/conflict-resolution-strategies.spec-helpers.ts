@@ -15,6 +15,8 @@ export interface ConflictResolutionStrategiesSpecContext {
   };
   mockToastService: {
     info: Mock;
+    success: Mock;
+    warning: Mock;
   };
 }
 
@@ -47,7 +49,7 @@ export function registerConflictResolutionStrategySpecs(
           // LWW: max(local, remote) + 1 = max(5, 7) + 1 = 8
           expect(result.value.version).toBe(8);
         }
-        expect(mockSyncService.update).toHaveBeenCalledWith({ hasConflict: false, conflictData: null });
+        expect(mockSyncService.update).not.toHaveBeenCalledWith({ hasConflict: false, conflictData: null });
       });
 
       it('版本为 undefined 时应该使用 1', async () => {
@@ -77,7 +79,7 @@ export function registerConflictResolutionStrategySpecs(
         if (result.ok) {
           expect(result.value.name).toBe('Remote Name');
         }
-        expect(mockSyncService.update).toHaveBeenCalledWith({ hasConflict: false, conflictData: null });
+        expect(mockSyncService.update).not.toHaveBeenCalledWith({ hasConflict: false, conflictData: null });
       });
 
       it('远程项目为空时应该返回错误', async () => {
@@ -89,6 +91,100 @@ export function registerConflictResolutionStrategySpecs(
         if (!result.ok) {
           expect(result.error.message).toContain('远程项目数据不存在');
         }
+      });
+    });
+
+    describe('durable completion boundary', () => {
+      it('durable 尚未完成时策略层不得清除 active conflict 或弹出成功提示', async () => {
+        const localProject = createTestProject({ id: 'proj-1', version: 5 });
+        const remoteProject = createTestProject({ id: 'proj-1', version: 7 });
+
+        const result = await service.resolveConflict('proj-1', 'local', localProject, remoteProject);
+
+        expect(result.ok).toBe(true);
+        expect(mockSyncService.update).not.toHaveBeenCalledWith({ hasConflict: false, conflictData: null });
+        expect(mockToastService.success).not.toHaveBeenCalledWith('已使用本地版本', expect.anything());
+      });
+
+      it('durable 尚未完成时合并策略不得提前清除冲突或宣告合并完成', async () => {
+        const localProject = createTestProject({
+          id: 'proj-1',
+          version: 5,
+          tasks: [createTestTask({ id: 'task-1', title: 'Local Task' })],
+        });
+        const remoteProject = createTestProject({
+          id: 'proj-1',
+          version: 7,
+          tasks: [createTestTask({ id: 'task-2', title: 'Remote Task' })],
+        });
+
+        const result = await service.resolveConflict('proj-1', 'merge', localProject, remoteProject);
+
+        expect(result.ok).toBe(true);
+        expect(mockSyncService.update).not.toHaveBeenCalledWith({ hasConflict: false, conflictData: null });
+        expect(mockToastService.success).not.toHaveBeenCalledWith('已保留两者', expect.anything());
+        expect(mockToastService.info).not.toHaveBeenCalledWith('智能合并完成', expect.anything());
+      });
+
+      it('durable 尚未完成时保留两者不得提前清除冲突或宣告成功', async () => {
+        const localProject = createTestProject({
+          id: 'proj-1',
+          version: 5,
+          tasks: [createTestTask({ id: 'task-1', title: 'Local Task' })],
+        });
+        const remoteProject = createTestProject({
+          id: 'proj-1',
+          version: 7,
+          tasks: [createTestTask({ id: 'task-1', title: 'Remote Task' })],
+        });
+
+        const result = await service.resolveKeepBoth('proj-1', localProject, remoteProject);
+
+        expect(result.ok).toBe(true);
+        expect(mockSyncService.update).not.toHaveBeenCalledWith({ hasConflict: false, conflictData: null });
+        expect(mockToastService.success).not.toHaveBeenCalled();
+      });
+      it('durable 尚未完成时逐任务方案不得提前清除冲突', async () => {
+        const localProject = createTestProject({ id: 'proj-1', version: 5 });
+        const remoteProject = createTestProject({ id: 'proj-1', version: 7 });
+        const result = await service.resolveConflictWithPlan(
+          'proj-1',
+          { taskChoices: {}, appliedBy: 'system' },
+          localProject,
+          remoteProject,
+        );
+
+        expect(result.ok).toBe(true);
+        expect(mockSyncService.update).not.toHaveBeenCalledWith({ hasConflict: false, conflictData: null });
+      });
+
+      it('remote 策略返回失败时不得清除 active conflict', async () => {
+        const localProject = createTestProject({ id: 'proj-1' });
+
+        const result = await service.resolveConflict('proj-1', 'remote', localProject);
+
+        expect(result.ok).toBe(false);
+        expect(mockSyncService.update).not.toHaveBeenCalledWith({ hasConflict: false, conflictData: null });
+      });
+
+      it('策略构造不得弹出策略级成功 toast，保留信息性修复提示', async () => {
+        const localProject = createTestProject({
+          id: 'proj-1',
+          tasks: [createTestTask({ id: 'task-1' })],
+        });
+        const remoteProject = createTestProject({
+          id: 'proj-1',
+          tasks: [createTestTask({ id: 'task-1', title: 'Different Title' })],
+        });
+        mockLayoutService.validateAndFixTree.mockReturnValueOnce({
+          project: localProject,
+          issues: ['Fixed orphan task'],
+        });
+
+        await service.resolveConflict('proj-1', 'merge', localProject, remoteProject);
+
+        expect(mockToastService.success).not.toHaveBeenCalled();
+        expect(mockToastService.info).toHaveBeenCalled();
       });
     });
 
@@ -193,7 +289,7 @@ export function registerConflictResolutionStrategySpecs(
           expect(result.value.tasks.some(task => task.id === 'task-2')).toBe(true);
           expect(result.value.tasks.some(task => task.id === 'task-3')).toBe(true);
         }
-        expect(mockSyncService.update).toHaveBeenCalledWith({ hasConflict: false, conflictData: null });
+        expect(mockSyncService.update).not.toHaveBeenCalledWith({ hasConflict: false, conflictData: null });
       });
 
       it('显式选择版本时不应额外创建冲突副本', async () => {

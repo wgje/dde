@@ -253,9 +253,11 @@ describe('DashboardModalComponent conflict resolution', () => {
 
     const [conflict] = component.conflictItems();
     expect(conflict.localTasks).toEqual([localTask]);
-    expect(conflict.remoteTasks).toEqual([remoteTask]);
+    expect(conflict.remoteTasks).toEqual([]);
     expect(conflict.localTaskCount).toBe(1);
-    expect(conflict.remoteTaskCount).toBe(1);
+    expect(conflict.remoteTaskCount).toBe(0);
+    expect(conflict.autoReport).toBeUndefined();
+    expect(component.canApplySuggestedResolution(conflict)).toBe(false);
   });
 
   it('loadConflicts 应把 connection 操作级冲突证据映射为可见摘要', async () => {
@@ -310,10 +312,10 @@ describe('DashboardModalComponent conflict resolution', () => {
 
     await component.resolveUseRemote('proj-1');
 
-    expect(projectOpsMock.resolveConflict).toHaveBeenCalledWith('proj-1', 'remote', { backgroundPersist: true });
+    expect(projectOpsMock.resolveConflict).toHaveBeenCalledWith('proj-1', 'remote', { backgroundPersist: false });
     expect(syncCoordinatorMock.captureConflict).not.toHaveBeenCalled();
     expect(loadConflictsSpy).toHaveBeenCalled();
-    expect(toastMock.success).toHaveBeenCalledWith('已采用云端版本', '当前项目已切换到云端结果');
+    expect(toastMock.success).toHaveBeenCalledWith('已采用云端版本', '冲突解决结果已同步并归档');
   });
 
   it('resolveUseLocal 失败时不应误报成功', async () => {
@@ -323,7 +325,7 @@ describe('DashboardModalComponent conflict resolution', () => {
 
     await component.resolveUseLocal('proj-1');
 
-    expect(projectOpsMock.resolveConflict).toHaveBeenCalledWith('proj-1', 'local', { backgroundPersist: true });
+    expect(projectOpsMock.resolveConflict).toHaveBeenCalledWith('proj-1', 'local', { backgroundPersist: false });
     expect(loadConflictsSpy).toHaveBeenCalled();
     expect(toastMock.success).not.toHaveBeenCalled();
   });
@@ -335,7 +337,7 @@ describe('DashboardModalComponent conflict resolution', () => {
 
     await component.resolveKeepBoth('proj-1');
 
-    expect(projectOpsMock.resolveConflict).toHaveBeenCalledWith('proj-1', 'merge', { backgroundPersist: true });
+    expect(projectOpsMock.resolveConflict).toHaveBeenCalledWith('proj-1', 'merge', { backgroundPersist: false });
     expect(toastMock.success).not.toHaveBeenCalled();
     expect(loadConflictsSpy).toHaveBeenCalled();
   });
@@ -397,7 +399,7 @@ describe('DashboardModalComponent conflict resolution', () => {
         }),
         appliedBy: 'mixed',
       }),
-      { backgroundPersist: true },
+      { backgroundPersist: false },
     );
     expect(projectOpsMock.resolveConflict).not.toHaveBeenCalled();
     expect(loadConflictsSpy).toHaveBeenCalled();

@@ -26,6 +26,7 @@ const TASK_WRITE_INTENTS = new Set<TaskWriteIntent>([
 
 function isReplayableProjectAction(action: QueuedAction): action is QueuedAction<ProjectPayload | ProjectDeletePayload> {
   return action.entityType === 'project'
+    && action.syncState !== 'held'
     && !COMPLETED_SYNC_STATES.has(action.syncState ?? '');
 }
 

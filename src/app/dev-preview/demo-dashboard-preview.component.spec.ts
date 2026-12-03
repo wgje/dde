@@ -107,6 +107,19 @@ describe('DemoDashboardPreviewComponent', () => {
     network.mockRestore(); storageWrite.mockRestore();
   });
 
+  it('does not generate recommendations from historical evidence without a fresh remote snapshot', async () => {
+    const fixture = await render('conflicts-stale-snapshot');
+    const dashboard = fixture.debugElement.query(By.directive(DashboardModalComponent)).componentInstance as DashboardModalComponent;
+    const [conflict] = dashboard.conflictItems();
+
+    expect(conflict.remoteSnapshotFresh).toBe(false);
+    expect(conflict.remoteTasks).toEqual([]);
+    expect(conflict.autoReport).toBeUndefined();
+    expect(dashboard.canApplySuggestedResolution(conflict)).toBe(false);
+    expect(fixture.nativeElement.querySelector('[data-testid="conflict-needs-fresh-remote"]')).toBeTruthy();
+    expect(fixture.nativeElement.textContent).not.toContain('应用系统建议');
+  });
+
   it('opens the resolved result without performing a resolution action', async () => {
     const action = vi.spyOn(DemoDashboardMemoryService.prototype, 'resolveConflict');
     const fixture = await render('resolved');

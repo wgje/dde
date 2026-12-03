@@ -137,6 +137,13 @@ export class ActionQueueHeldActionController {
       && item.syncState === 'held'
     );
     if (!canonical) return null;
+    if (localHandoff && (
+      canonical.localHandoff?.kind !== 'resolved-project-conflict'
+      || canonical.localHandoff.ownerUserId !== ownerUserId
+      || canonical.localHandoff.projectId !== localHandoff.projectId
+      || canonical.localHandoff.payloadDigest !== localHandoff.payloadDigest
+      || canonical.localHandoff.conflictFingerprint !== localHandoff.conflictFingerprint
+    )) return null;
     if (ownerUserId === this.options.getCurrentOwnerUserId()) {
       this.options.applyPersistedCurrentOwnerQueue(persistedQueue);
     }

@@ -20,6 +20,7 @@ import {
 import { SyncRpcClientService, type SyncRpcResult } from './sync-rpc-client.service';
 import { SyncWriterLeaseService, type LeaseHandle } from './sync-writer-lease.service';
 import { UserSessionService } from './user-session.service';
+import { createDerivedSyncOperationId } from '../utils/sync-operation-id';
 import {
   createProjectConflictHandoffPayloadDigest,
   createProjectConflictHandoffReservationId,
@@ -105,15 +106,30 @@ export class ProjectConflictDirectSyncService {
       conflictHandoff: { conflictRecord, remoteProject },
     };
     const payloadDigest = createProjectConflictHandoffPayloadDigest(payload);
+    const handoffOperationId = createDerivedSyncOperationId(
+      `${input.ownerUserId}:${input.resolvedProject.id}`,
+      `project-conflict-handoff:${conflictFingerprint}`,
+    );
     const receipt = await this.actionQueue.enqueueHeldDurablyForOwner(
       input.ownerUserId,
       {
         type: 'update', entityType: 'project', entityId: input.resolvedProject.id,
+        operationId: handoffOperationId,
         payload,
       },
       { projectId: input.resolvedProject.id, payloadDigest, conflictFingerprint },
     );
-    if (!receipt) return { status: 'storage-failed' };
+    if (!receipt) {
+      const getConflict = this.conflictStorage.getConflict;
+      if (typeof getConflict === 'function') {
+        const current = await getConflict.call(this.conflictStorage, input.resolvedProject.id).catch(() => null);
+        if (current?.localHandoff?.conflictFingerprint === conflictFingerprint
+          && current.localHandoff.state !== 'complete') {
+          return { status: 'deferred' };
+        }
+      }
+      return { status: 'storage-failed' };
+    }
     if (!this.isFenceCurrent(input)) return { status: 'stale' };
 
     const reservationId = createProjectConflictHandoffReservationId(

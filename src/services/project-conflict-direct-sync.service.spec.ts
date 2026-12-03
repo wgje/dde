@@ -13,7 +13,7 @@ import {
   createProjectTaskDeleteBatchOperationId,
   createProjectTaskUpsertOperationId,
 } from './project-operation-child-operation-id';
-import { createProjectConflictHandoffReservationId } from './project-operation-conflict-retry-settlement.controller';
+import { createProjectConflictHandoffReservationId, isCanonicalProjectConflictHandoffAction } from './project-operation-conflict-retry-settlement.controller';
 import { ProjectConflictDirectSyncService } from './project-conflict-direct-sync.service';
 import { ActionQueueProjectProcessorsService } from './action-queue-project-processors.service';
 import { ActionQueueService } from './action-queue.service';
@@ -342,9 +342,9 @@ describe('ProjectConflictDirectSyncService durable handoff', () => {
     owner.userId = 'owner-a';
     owner.generation = 4;
     owner.authFence = 'fence-a';
-    actionQueue.enqueueHeldDurablyForOwner.mockResolvedValue({
-      actionId: 'action-a', operationId: '11111111-1111-4111-8111-111111111111',
-    });
+    actionQueue.enqueueHeldDurablyForOwner.mockImplementation(async (_ownerUserId, action) => ({
+      actionId: 'action-a', operationId: action.operationId ?? '11111111-1111-4111-8111-111111111111',
+    }));
     actionQueue.activateLocalHandoffStrictlyForOwner.mockImplementation(async input => ({
       status: 'committed' as const, action: handoffMutationAction(input, 'reserved', 'pending_sync'),
     }));
@@ -377,15 +377,17 @@ describe('ProjectConflictDirectSyncService durable handoff', () => {
     expect(actionQueue.enqueueHeldDurablyForOwner).toHaveBeenCalledWith(
       'owner-a', expect.objectContaining({ type: 'update', entityId: 'project-a' }), expect.any(Object),
     );
-    expect(actionQueue.enqueueHeldDurablyForOwner.mock.calls[0]?.[1]).not.toHaveProperty('operationId');
+    expect(actionQueue.enqueueHeldDurablyForOwner.mock.calls[0]?.[1]?.operationId)
+      .toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
     expect(writerLease.requestLease).toHaveBeenCalledWith(expect.objectContaining({
       userId: 'owner-a', projectId: 'project-a',
     }));
+    const operationId = actionQueue.enqueueHeldDurablyForOwner.mock.calls[0]?.[1]?.operationId;
     expect(rpc.upsertProject).toHaveBeenCalledWith(expect.objectContaining({
-      operationId: '11111111-1111-4111-8111-111111111111',
+      operationId,
     }));
     expect(settlement).toHaveBeenCalledWith(expect.objectContaining({
-      actionId: 'action-a', operationId: '11111111-1111-4111-8111-111111111111',
+      actionId: 'action-a', operationId,
       ownerUserId: 'owner-a', sessionGeneration: 4, authFence: 'fence-a',
     }), expect.any(Function));
   });
@@ -441,6 +443,7 @@ describe('ProjectConflictDirectSyncService durable handoff', () => {
     const reloadedAction: QueuedAction<ProjectPayload> = JSON.parse(JSON.stringify({
       ...activated.action, ...persisted, timestamp: 1, retryCount: 0,
     }));
+    expect(isCanonicalProjectConflictHandoffAction(reloadedAction, 'owner-a')).toBe(true);
     expect(reloadedAction.payload.conflictHandoff?.conflictRecord).toEqual(conflictRecord);
     expect(reloadedAction.localHandoff?.conflictFingerprint)
       .toBe(createProjectConflictRecordFingerprint(conflictRecord));
@@ -464,6 +467,17 @@ describe('ProjectConflictDirectSyncService durable handoff', () => {
     expect(rpc.upsertConnection).toHaveBeenCalledWith(expect.objectContaining({
       baseUpdatedAt: freshRemoteProject.connections[0].updatedAt,
     }));
+  });
+
+  it('uses the same held operation identity when the same conflict handoff is retried', async () => {
+    const request = durableRequest();
+    await service.executeDurably(request, settlement);
+    await service.executeDurably(request, settlement);
+
+    const firstAction = actionQueue.enqueueHeldDurablyForOwner.mock.calls[0]?.[1];
+    const secondAction = actionQueue.enqueueHeldDurablyForOwner.mock.calls[1]?.[1];
+    expect(firstAction?.operationId).toBeDefined();
+    expect(secondAction?.operationId).toBe(firstAction?.operationId);
   });
   it('keeps an explicitly absent resolution baseline absent instead of reviving stored evidence', async () => {
     const original = durableRequestWithRoutes();
@@ -539,8 +553,9 @@ describe('ProjectConflictDirectSyncService durable handoff', () => {
     projectResult.resolve(applied());
 
     await expect(resultPromise).resolves.toEqual({ status: 'stale' });
+    const operationId = actionQueue.enqueueHeldDurablyForOwner.mock.calls[0]?.[1]?.operationId;
     expect(rpc.upsertProject).toHaveBeenCalledWith(expect.objectContaining({
-      operationId: '11111111-1111-4111-8111-111111111111',
+      operationId,
     }));
     expect(rpc.upsertTask).not.toHaveBeenCalled();
     expect(rpc.deleteTasks).not.toHaveBeenCalled();
@@ -563,7 +578,7 @@ describe('ProjectConflictDirectSyncService durable handoff', () => {
     await expect(resultPromise).resolves.toEqual({ status: 'stale' });
     expect(rpc.upsertTask).toHaveBeenCalledWith(expect.objectContaining({
       operationId: createProjectTaskUpsertOperationId(
-        '11111111-1111-4111-8111-111111111111',
+        actionQueue.enqueueHeldDurablyForOwner.mock.calls[0]?.[1]?.operationId ?? '',
         input.resolvedProject.id,
         input.resolvedProject.tasks[0],
       ),
@@ -589,7 +604,7 @@ describe('ProjectConflictDirectSyncService durable handoff', () => {
     await expect(resultPromise).resolves.toEqual({ status: 'stale' });
     expect(rpc.deleteTasks).toHaveBeenCalledWith(expect.objectContaining({
       operationId: createProjectTaskDeleteBatchOperationId(
-        '11111111-1111-4111-8111-111111111111',
+        actionQueue.enqueueHeldDurablyForOwner.mock.calls[0]?.[1]?.operationId ?? '',
         input.resolvedProject.id,
         input.taskIdsToDelete,
         input.taskDeleteBaseUpdatedAtMap,
@@ -640,10 +655,11 @@ describe('ProjectConflictDirectSyncService durable handoff', () => {
     await expect(service.executeDurably(durableRequest(), settlement))
       .resolves.toEqual({ status: 'deferred' });
 
+    const operationId = actionQueue.enqueueHeldDurablyForOwner.mock.calls[0]?.[1]?.operationId;
     expect(actionQueue.activateLocalHandoffStrictlyForOwner).toHaveBeenCalledWith(
       expect.objectContaining({
         ownerUserId: 'owner-a', projectId: 'project-a', actionId: 'action-a',
-        operationId: '11111111-1111-4111-8111-111111111111',
+        operationId,
       }),
     );
     expect(actionQueue.activateLocalHandoffStrictlyForOwner).toHaveBeenCalledOnce();

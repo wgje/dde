@@ -66,6 +66,26 @@ describe('ActionQueueHeldActionController', () => {
     });
   });
 
+  it('reuses the same held operation for an identical conflict handoff and rejects a different payload', async () => {
+    const persisted: QueuedAction[] = [];
+    const controller = createController(persisted, vi.fn());
+    const seed = {
+      projectId: 'project-1', payloadDigest: 'payload-digest',
+      conflictFingerprint: 'conflict-fingerprint',
+    };
+
+    const first = await controller.enqueueHeldDurablyForOwner('owner-a', projectAction(), seed);
+    const identical = await controller.enqueueHeldDurablyForOwner('owner-a', projectAction(), seed);
+    const changed = await controller.enqueueHeldDurablyForOwner('owner-a', projectAction(), {
+      ...seed, payloadDigest: 'different-resolution-payload',
+    });
+
+    expect(identical).toEqual(first);
+    expect(changed).toBeNull();
+    expect(persisted).toHaveLength(1);
+    expect(persisted[0]?.localHandoff).toEqual(expect.objectContaining(seed));
+  });
+
   it('keeps an existing same-entity action distinct from held A', async () => {
     const existing = queuedProjectAction({ id: 'action-b', operationId: 'operation-b' });
     const persisted = [existing];
@@ -471,12 +491,17 @@ function createController(persisted: QueuedAction[], applyCurrentQueue: (queue: 
       queue: QueuedAction[],
       _action: EnqueueParams,
       queuedAction: QueuedAction,
-    ) => ({
-      nextQueue: [...queue, queuedAction],
-      resolvedActionId: queuedAction.id,
-      wasEnqueued: true,
-      wasMergeShrunk: false,
-    }),
+    ) => {
+      const existing = queue.find(item => item.operationId === queuedAction.operationId);
+      return existing
+        ? { nextQueue: queue, resolvedActionId: existing.id, wasEnqueued: false, wasMergeShrunk: false }
+        : {
+          nextQueue: [...queue, queuedAction],
+          resolvedActionId: queuedAction.id,
+          wasEnqueued: true,
+          wasMergeShrunk: false,
+        };
+    },
   } as ActionQueueEnqueueMutationService;
   return new ActionQueueHeldActionController({
     createQueuedAction: () => queuedProjectAction(),

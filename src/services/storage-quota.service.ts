@@ -28,8 +28,22 @@ export type QuotaLevel = 'normal' | 'warning' | 'critical';
 /**
  * 存储使用报告
  */
+const ORIGIN_STORAGE_WARNING_RATIO = 0.85;
+const ORIGIN_STORAGE_CRITICAL_RATIO = 0.95;
+
+/**
+ * StorageEstimate.usage is origin-wide: it includes IndexedDB, Cache Storage,
+ * Service Worker caches, and localStorage. indexedDBUsed is populated only
+ * from usageDetails.indexedDB and stays zero when that subtotal is unavailable.
+ */
 export interface StorageUsageReport {
-  /** localStorage 已用字节 */
+  /** Same-origin storage usage in bytes. */
+  originStorageUsed: number;
+  /** Same-origin storage quota in bytes; zero means unavailable. */
+  originStorageQuota: number;
+  /** Same-origin usage level calculated from the real quota. */
+  originStorageLevel: QuotaLevel;
+  /** localStorage bytes. */
   localStorageUsed: number;
   /** localStorage 配额级别 */
   localStorageLevel: QuotaLevel;
@@ -37,7 +51,7 @@ export interface StorageUsageReport {
   indexedDBUsed: number;
   /** IndexedDB 配额级别 */
   indexedDBLevel: QuotaLevel;
-  /** IndexedDB 配额总量（来自 StorageManager API） */
+  /** Origin quota compatibility alias; same as originStorageQuota. */
   indexedDBQuota: number;
   /** 检查时间戳 */
   checkedAt: string;
@@ -75,8 +89,12 @@ export class StorageQuotaService implements OnDestroy {
   readonly overallLevel = computed<QuotaLevel>(() => {
     const r = this._report();
     if (!r) return 'normal';
-    if (r.localStorageLevel === 'critical' || r.indexedDBLevel === 'critical') return 'critical';
-    if (r.localStorageLevel === 'warning' || r.indexedDBLevel === 'warning') return 'warning';
+    if (r.localStorageLevel === 'critical'
+      || r.indexedDBLevel === 'critical'
+      || r.originStorageLevel === 'critical') return 'critical';
+    if (r.localStorageLevel === 'warning'
+      || r.indexedDBLevel === 'warning'
+      || r.originStorageLevel === 'warning') return 'warning';
     return 'normal';
   });
 
@@ -149,7 +167,11 @@ export class StorageQuotaService implements OnDestroy {
   private async performQuotaCheck(): Promise<StorageUsageReport> {
     try {
       const localStorageUsed = this.measureLocalStorageUsage();
-      const { used: indexedDBUsed, quota: indexedDBQuota } = await this.measureIndexedDBUsage();
+      const {
+        used: originStorageUsed,
+        quota: originStorageQuota,
+        indexedDBUsed,
+      } = await this.measureOriginStorageUsage();
       if (this.destroyed) {
         return this.createFallbackReport();
       }
@@ -160,18 +182,21 @@ export class StorageQuotaService implements OnDestroy {
         STORAGE_QUOTA_CONFIG.LOCALSTORAGE_CRITICAL_THRESHOLD
       );
 
-      const indexedDBLevel = this.getLevel(
-        indexedDBUsed,
-        STORAGE_QUOTA_CONFIG.INDEXEDDB_WARNING_THRESHOLD,
-        STORAGE_QUOTA_CONFIG.INDEXEDDB_CRITICAL_THRESHOLD
+      const originStorageLevel = this.getOriginStorageLevel(
+        originStorageUsed,
+        originStorageQuota,
       );
+      const indexedDBLevel = this.getIndexedDBLevel(indexedDBUsed, originStorageQuota);
 
       const report: StorageUsageReport = {
+        originStorageUsed,
+        originStorageQuota,
+        originStorageLevel,
         localStorageUsed,
         localStorageLevel,
         indexedDBUsed,
         indexedDBLevel,
-        indexedDBQuota,
+        indexedDBQuota: originStorageQuota,
         checkedAt: new Date().toISOString(),
       };
 
@@ -182,6 +207,8 @@ export class StorageQuotaService implements OnDestroy {
 
       this.logger.debug('配额检查完成', {
         localStorage: `${(localStorageUsed / 1024 / 1024).toFixed(2)}MB (${localStorageLevel})`,
+        origin: `${(originStorageUsed / 1024 / 1024).toFixed(2)}MB (${originStorageLevel})`,
+        quota: `${(originStorageQuota / 1024 / 1024).toFixed(2)}MB`,
         indexedDB: `${(indexedDBUsed / 1024 / 1024).toFixed(2)}MB (${indexedDBLevel})`,
       });
 
@@ -359,19 +386,27 @@ export class StorageQuotaService implements OnDestroy {
    * 测量 IndexedDB 使用量
    * 使用 StorageManager API 获取精确数据
    */
-  private async measureIndexedDBUsage(): Promise<{ used: number; quota: number }> {
+  private async measureOriginStorageUsage(): Promise<{
+    used: number;
+    quota: number;
+    indexedDBUsed: number;
+  }> {
     try {
       if (navigator.storage && navigator.storage.estimate) {
         const estimate = await navigator.storage.estimate();
+        const details = (estimate as StorageEstimate & {
+          usageDetails?: Record<string, number>;
+        }).usageDetails;
         return {
           used: estimate.usage ?? 0,
           quota: estimate.quota ?? 0,
+          indexedDBUsed: typeof details?.indexedDB === 'number' ? details.indexedDB : 0,
         };
       }
     } catch {
       // StorageManager API 不可用，返回 0
     }
-    return { used: 0, quota: 0 };
+    return { used: 0, quota: 0, indexedDBUsed: 0 };
   }
 
   /**
@@ -381,6 +416,30 @@ export class StorageQuotaService implements OnDestroy {
     if (used >= criticalThreshold) return 'critical';
     if (used >= warningThreshold) return 'warning';
     return 'normal';
+  }
+
+  private getOriginStorageLevel(used: number, quota: number): QuotaLevel {
+    if (quota <= 0) {
+      return this.getLevel(
+        used,
+        STORAGE_QUOTA_CONFIG.INDEXEDDB_WARNING_THRESHOLD,
+        STORAGE_QUOTA_CONFIG.INDEXEDDB_CRITICAL_THRESHOLD,
+      );
+    }
+    if (used >= quota || quota - used <= STORAGE_QUOTA_CONFIG.MIN_FREE_SPACE) return 'critical';
+    const ratio = used / quota;
+    if (ratio >= ORIGIN_STORAGE_CRITICAL_RATIO) return 'critical';
+    if (ratio >= ORIGIN_STORAGE_WARNING_RATIO) return 'warning';
+    return 'normal';
+  }
+
+  private getIndexedDBLevel(indexedDBUsed: number, quota: number): QuotaLevel {
+    if (quota > 0 || indexedDBUsed <= 0) return 'normal';
+    return this.getLevel(
+      indexedDBUsed,
+      STORAGE_QUOTA_CONFIG.INDEXEDDB_WARNING_THRESHOLD,
+      STORAGE_QUOTA_CONFIG.INDEXEDDB_CRITICAL_THRESHOLD,
+    );
   }
 
   /**
@@ -394,7 +453,9 @@ export class StorageQuotaService implements OnDestroy {
     const now = Date.now();
     const cooldownElapsed = now - this.lastWarningTime > STORAGE_QUOTA_CONFIG.WARNING_COOLDOWN;
 
-    if (report.localStorageLevel === 'critical' || report.indexedDBLevel === 'critical') {
+    if (report.localStorageLevel === 'critical'
+      || report.indexedDBLevel === 'critical'
+      || report.originStorageLevel === 'critical') {
       // 危险级别：紧急清理 + 强制告警
       this.emergencyCleanup();
 
@@ -409,13 +470,18 @@ export class StorageQuotaService implements OnDestroy {
       this.sentryLazyLoader.captureException(
         new Error('存储配额达到危险阈值'),
         {
+          originStorageUsed: report.originStorageUsed,
+          originStorageQuota: report.originStorageQuota,
+          originStorageLevel: report.originStorageLevel,
           localStorageUsed: report.localStorageUsed,
           localStorageLevel: report.localStorageLevel,
           indexedDBUsed: report.indexedDBUsed,
           indexedDBLevel: report.indexedDBLevel,
         }
       );
-    } else if (report.localStorageLevel === 'warning' || report.indexedDBLevel === 'warning') {
+    } else if (report.localStorageLevel === 'warning'
+      || report.indexedDBLevel === 'warning'
+      || report.originStorageLevel === 'warning') {
       // 警告级别：仅提示
       if (cooldownElapsed) {
         this.lastWarningTime = now;
@@ -429,6 +495,9 @@ export class StorageQuotaService implements OnDestroy {
 
   private createFallbackReport(): StorageUsageReport {
     return {
+      originStorageUsed: 0,
+      originStorageQuota: 0,
+      originStorageLevel: 'normal',
       localStorageUsed: 0,
       localStorageLevel: 'normal',
       indexedDBUsed: 0,

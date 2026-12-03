@@ -1,4 +1,4 @@
-const STATE_NAMES: Record<string, string> = {"sidecar-summary":"僚机摘要","sidecar-expanded":"僚机展开编辑","full":"完整面板","queued":"待启动","active":"进行中","burnout":"休息提醒","queue":"待同步队列","sidecar":"规划与注意项","fragment":"碎片休息","stalled":"暂停中","completed":"已完成","minimal":"简洁面板","daily":"日常任务","archived":"已归档","zen":"禅模式","light":"浅色","waiting-done":"等待结束","dark":"深色","read":"已读","scene":"专注背景","system":"跟随系统","focusing":"专注中","daily-completed":"日常完成结果","waiting":"等待中","status":"同步状态","mobile-expanded":"拖动展开"};
+const STATE_NAMES: Record<string, string> = {"sidecar-summary":"僚机摘要","sidecar-expanded":"僚机展开编辑","full":"完整面板","queued":"待启动","active":"进行中","burnout":"休息提醒","queue":"待同步队列","sidecar":"规划与注意项","fragment":"碎片休息","stalled":"暂停中","completed":"已完成","minimal":"简洁面板","daily":"日常任务","archived":"已归档","zen":"禅模式","light":"浅色","waiting-done":"等待结束","dark":"深色","read":"已读","scene":"专注背景","system":"跟随系统","focusing":"专注中","daily-completed":"日常完成结果","waiting":"等待中","status":"同步状态","mobile-expanded":"拖动展开","conflicts-stale-snapshot":"云端快照待刷新"};
 
 export interface DemoPreviewScenario {
   widget: string;
@@ -46,7 +46,7 @@ export const DEMO_PREVIEW_SCENARIOS: readonly DemoPreviewScenario[] = [
   ...['full', 'minimal'].map(state => ({ widget: 'focus', state, title: `Focus · ${STATE_NAMES[state] || state}`, steps: '查看真实 Focus 状态组件。' })),
   ...['focusing', 'waiting', 'queued', 'waiting-done', 'stalled', 'minimal'].map(state => ({ widget: 'status', state, title: `任务状态 · ${STATE_NAMES[state] || state}`, steps: '直接查看此状态，不执行真实业务动作。' })),
   ...['read', 'completed'].map(state => ({ widget: 'black-box', state, title: `黑匣子 · ${STATE_NAMES[state] || state}`, steps: '直接查看结果；虚拟数据刷新即恢复。' })),
-  ...['status', 'queue', 'conflicts', 'resolved', 'conflicts-unavailable'].map(state => ({ widget: 'dashboard', state, title: `仪表盘 · ${STATE_NAMES[state] || state}`, steps: '只操作虚拟同步队列，不发送网络请求。' })),
+  ...['status', 'queue', 'conflicts', 'resolved', 'conflicts-unavailable', 'conflicts-stale-snapshot'].map(state => ({ widget: 'dashboard', state, title: `仪表盘 · ${STATE_NAMES[state] || state}`, steps: '只操作虚拟同步队列，不发送网络请求。' })),
   ...['daily', 'daily-completed', 'fragment', 'scene', 'zen', 'burnout'].map(state => ({ widget: 'focus', state, title: `Focus · ${STATE_NAMES[state] || state}`, steps: '直接展示真实 Focus 组件；操作只影响当前样例。' })),
   { widget: 'focus-decision', state: 'decision', title: 'Focus · 选择下一项', steps: '点击真实候选任务，只更改此样例。' },
   { widget: 'focus-decision', state: 'countdown', title: 'Focus · 碎片选择', steps: '选择进入或跳过碎片推荐。' },

@@ -287,12 +287,13 @@ export class DashboardModalComponent implements OnInit {
       'local',
     );
     const remoteSnapshot = Array.isArray(record.remoteProject?.tasks) ? record.remoteProject.tasks : [];
-    const remoteTasks = record.remoteSnapshotFresh === true && record.remoteProject
-      ? remoteSnapshot
-      : this.mergeTaskOperationConflictEvidence(remoteSnapshot, record.operationConflicts, 'remote');
+    const remoteSnapshotFresh = record.remoteSnapshotFresh === true && !!record.remoteProject;
+    const remoteTasks = remoteSnapshotFresh ? remoteSnapshot : [];
 
-    // 生成自动解决报告
-    const autoReport = this.autoResolver.analyze(record.projectId, localTasks, remoteTasks);
+    // Historical operation evidence is auditable context, not a current remote baseline.
+    const autoReport = remoteSnapshotFresh
+      ? this.autoResolver.analyze(record.projectId, localTasks, remoteTasks)
+      : undefined;
 
     // 判断是否为"孤立"冲突：项目本地已被删除/未同步过来
     const localProject = this.projectStore.getProject(record.projectId);
@@ -314,7 +315,7 @@ export class DashboardModalComponent implements OnInit {
       isResolving: false,
       activeResolution: null,
       autoReport,
-      remoteSnapshotFresh: record.remoteSnapshotFresh === true && !!record.remoteProject,
+      remoteSnapshotFresh,
       sourceFingerprint: captureConflictFingerprint(record, null, this.authService.currentUserId()),
       selectiveMode: false,
       isOrphan,
@@ -507,10 +508,11 @@ export class DashboardModalComponent implements OnInit {
     try {
       const plan = this.buildResolutionPlan(conflict);
       const counts = this.countResolutionChoices(plan);
-      const resolved = await this.projectOps.resolveConflictWithPlan(conflict.projectId, plan, { backgroundPersist: true });
+      const resolved = await this.projectOps.resolveConflictWithPlan(conflict.projectId, plan, { backgroundPersist: false });
       await this.loadConflicts();
 
       if (!resolved) {
+        this.toastService.warning('冲突仍待处理', '云端尚未确认解决结果；本地冲突和操作证据已保留。');
         return;
       }
 
@@ -554,9 +556,10 @@ export class DashboardModalComponent implements OnInit {
     try {
       const conflict = await this.conflictStorage.getConflict(projectId);
       if (!conflict) { this.toastService.error('错误', '未找到冲突数据'); return; }
-      const resolved = await this.projectOps.resolveConflict(projectId, 'merge', { backgroundPersist: true });
+      const resolved = await this.projectOps.resolveConflict(projectId, 'merge', { backgroundPersist: false });
       await this.loadConflicts();
-      if (resolved) { this.toastService.success('已保留两者', '云端版本的任务已作为副本添加'); }
+      if (resolved) this.toastService.success('已保留两者', '冲突解决结果已同步并归档');
+      else this.toastService.warning('冲突仍待处理', '云端尚未确认解决结果；本地冲突和操作证据已保留。');
     } catch {
       this.toastService.error('错误', '解决冲突时发生意外错误');
     } finally {
@@ -569,16 +572,17 @@ export class DashboardModalComponent implements OnInit {
     try {
       const conflict = await this.conflictStorage.getConflict(projectId);
       if (!conflict) { this.toastService.error('错误', '未找到冲突数据'); return; }
-      const resolved = await this.projectOps.resolveConflict(projectId, strategy, { backgroundPersist: true });
+      const resolved = await this.projectOps.resolveConflict(projectId, strategy, { backgroundPersist: false });
       await this.loadConflicts();
       if (!resolved) {
+        this.toastService.warning('冲突仍待处理', '云端尚未确认解决结果；本地冲突和操作证据已保留。');
         return;
       }
 
       if (strategy === 'local') {
-        this.toastService.success('已保留本地修改', '冲突已在本地解决，后台会自动同步到云端');
+        this.toastService.success('已保留本地修改', '冲突解决结果已同步并归档');
       } else {
-        this.toastService.success('已采用云端版本', '当前项目已切换到云端结果');
+        this.toastService.success('已采用云端版本', '冲突解决结果已同步并归档');
       }
     } catch {
       this.toastService.error('错误', '解决冲突时发生意外错误');
