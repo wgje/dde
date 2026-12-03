@@ -99,7 +99,12 @@ function createLocalBackupService(
     { provide: PreferenceService, useValue: { autoResolveConflicts: signal(false) } },
     { provide: FocusPreferenceService, useValue: { preferences: signal({}), getPreferences: vi.fn(() => ({})) } },
     { provide: BlackBoxService, useValue: { entriesMap: signal(new Map(entries.map(row => [String(row['id']), row]))) } },
-    { provide: ConflictStorageService, useValue: { getAllConflicts: vi.fn().mockResolvedValue(conflicts) } },
+    { provide: ConflictStorageService, useValue: {
+      // Match the actual pending projection: retirement evidence is opt-in.
+      getAllConflicts: vi.fn((options: { includeResolved?: boolean } = {}) => Promise.resolve(
+        conflicts.filter(record => options.includeResolved || !record['acknowledged']),
+      )),
+    } },
     { provide: SupabaseClientService, useValue: { isConfigured: false, client: vi.fn(() => null) } },
     { provide: ExternalSourceLinkService, useValue: {
       ensureLoaded: ensureExternalSourceLinksLoaded,

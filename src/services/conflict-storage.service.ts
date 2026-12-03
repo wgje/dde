@@ -535,10 +535,14 @@ export class ConflictStorageService {
 
       const fallbackRecord = this.fallbackLoadFromLocalStorage(projectId);
       const visibleIndexedRecord = this.isRecordVisible(indexedRecord) ? indexedRecord : null;
-      const mergedRecord = this.mergeConflictStorageSources(visibleIndexedRecord, fallbackRecord);
+      let mergedRecord = this.mergeConflictStorageSources(visibleIndexedRecord, fallbackRecord);
 
       if (mergedRecord && fallbackRecord) {
         await this.promoteFallbackRecordToIndexedDb(db, mergedRecord);
+        // Promotion may have raced with settlement. Project its durable result,
+        // not the pre-transaction snapshot that could still contain a handoff.
+        const current = await this.readStoredConflictRecord(db, projectId, this.getCurrentOwnerUserId());
+        mergedRecord = this.mergeConflictStorageSources(current, mergedRecord);
       }
 
       return mergedRecord?.acknowledged && !options.includeResolved ? null : mergedRecord;
@@ -592,7 +596,14 @@ export class ConflictStorageService {
 
       if (fallbackRecordsToPromote.length > 0) {
         await Promise.all(
-          fallbackRecordsToPromote.map(record => this.promoteFallbackRecordToIndexedDb(db, record))
+          fallbackRecordsToPromote.map(async record => {
+            await this.promoteFallbackRecordToIndexedDb(db, record);
+            const current = await this.readStoredConflictRecord(
+              db, record.projectId, this.getCurrentOwnerUserId(),
+            );
+            const merged = this.mergeConflictStorageSources(current, record);
+            if (merged) mergedRecords.set(record.projectId, merged);
+          })
         );
       }
 

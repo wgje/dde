@@ -215,3 +215,5 @@ npm run test:e2e
 - Retirement keeps an acknowledged durable receipt so an old localStorage mirror cannot resurrect a completed decision. Pending reads/counts omit acknowledged records; safety exports explicitly include them. New actual conflict saves reopen pending status. Identical late snapshot content is coalesced across observation timestamps without dropping distinct edits.
 
 - fallback 提升必须与 save 共用同一 IndexedDB readwrite 事务的重读/合并边界；只有 transaction.oncomplete 后才能清镜像。回归覆盖提升跨 complete 竞态及 put success 后事务 abort，禁止旧镜像覆盖完成凭据。
+
+- fallback 迁移后的 getConflict/getAllConflicts 返回值必须基于事务后持久状态重新合并，避免数据库已退役但界面仍收到迁移前 handoff；单条和列表都覆盖完成竞态。

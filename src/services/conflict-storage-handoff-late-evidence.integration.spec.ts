@@ -272,7 +272,7 @@ describe('durable handoff with late evidence (real IndexedDB)', () => {
     expect(current?.localHandoff).toBeUndefined();
     expect(current?.retiredLocalHandoffs?.length ?? 0).toBeGreaterThan(0);
   });
-  it('does not overwrite retirement when a fallback promotion races with completion', async () => {
+  it.each(['single', 'all'] as const)('does not overwrite retirement when a %s fallback promotion races with completion', async mode => {
     vi.spyOn(service as unknown as { refreshConflictCount(): Promise<void> }, 'refreshConflictCount')
       .mockResolvedValue();
     const { identity } = await beginDecision();
@@ -292,7 +292,9 @@ describe('durable handoff with late evidence (real IndexedDB)', () => {
       await completionCommitted;
       await promote(db, record);
     });
-    const reading = service.getConflict(projectId);
+    const reading = mode === 'single'
+      ? service.getConflict(projectId)
+      : service.getAllConflicts();
     await promotionReached;
     const reservation = { ...identity, reservationId: 'promotion-race', reservedAt: timestamp };
     await service.reserveProjectConflictLocalHandoff(reservation);
@@ -304,7 +306,7 @@ describe('durable handoff with late evidence (real IndexedDB)', () => {
     }
     await service.deleteCompletedProjectConflictLocalHandoff(reservation);
     resume();
-    await reading;
+    expect(await reading).toEqual(mode === 'single' ? null : []);
     expect(await service.getConflict(projectId)).toBeNull();
     expect((await service.getConflict(projectId, { includeResolved: true }))?.retiredLocalHandoffs)
       .toEqual([expect.objectContaining(identity)]);
