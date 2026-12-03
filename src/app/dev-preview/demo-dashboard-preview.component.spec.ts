@@ -25,6 +25,7 @@ describe('DemoDashboardPreviewComponent', () => {
       const fixture = await render(state);
       const modal = fixture.debugElement.query(By.directive(ConflictModalComponent));
       expect(modal).toBeTruthy();
+      expect(fixture.nativeElement.textContent).not.toContain('系统已完成逐任务判断');
       expect(fixture.componentInstance.memory.resolutionData?.remoteSnapshotFresh).toBe(state === 'resolution');
       expect(network).not.toHaveBeenCalled();
       expect(storage).not.toHaveBeenCalled();
@@ -101,6 +102,10 @@ describe('DemoDashboardPreviewComponent', () => {
     expect(diff.componentInstance.remoteTasks()).toHaveLength(1);
     expect(fixture.nativeElement.textContent).toContain('1 个对象');
     expect(fixture.nativeElement.textContent).toContain('5 条记录');
+    const evidence = fixture.nativeElement.querySelector('[data-testid=conflict-operation-evidence]') as HTMLDetailsElement;
+    expect(evidence).toBeTruthy(); expect(evidence.open).toBe(false);
+    expect(fixture.nativeElement.textContent).not.toContain('操作语义：');
+    evidence.open = true;
     expect(fixture.nativeElement.textContent).toContain('项任务');
     expect(fixture.nativeElement.textContent).toContain('最新云端：');
     expect(fixture.nativeElement.textContent).toContain('云端保存的更新内容');

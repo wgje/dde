@@ -108,6 +108,7 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
   private ownerStorageUnsubscribe: (() => void) | null = null;
   private readonly heldHandoffRecovery = new ActionQueueProjectConflictHandoffRecoveryController({
     isOwnerStorageLoaded: () => this.actionQueue.getCurrentOwnerStorageLoadState() === 'loaded',
+    isQueueFrozen: () => this.actionQueue.queueFrozen(),
     getCurrentOwnerUserId: () => this.authService.currentUserId(),
     getSessionGeneration: () => this.resolveUserSession()?.getCurrentSessionGeneration() ?? -1,
     captureAuthFence: () => this.authService.captureAuthIdentityFence(),

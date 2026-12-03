@@ -449,6 +449,18 @@ describe('ProjectOperationConflictRetrySettlementController', () => {
     },
   );
 
+  it('does not mutate a frozen queue and resumes the same held decision after confirmed thaw', async () => {
+    const harness = createRecoveryHarness('missing');
+    harness.setFrozen(true); harness.recovery.request();
+    await Promise.resolve(); await Promise.resolve();
+    expect(harness.acquireLease).not.toHaveBeenCalled();
+    expect(harness.persistRequirement).not.toHaveBeenCalled();
+    harness.setFrozen(false); harness.recovery.request();
+    await vi.waitFor(() => expect(harness.processQueue).toHaveBeenCalledOnce());
+    expect(harness.action.operationId).toBe('operation-a');
+    harness.recovery.destroy();
+  });
+
   it('retains required evidence when the conflict reservation is missing', async () => {
     const harness = createRecoveryHarness('missing');
     harness.reserveConflict.mockResolvedValueOnce({ status: 'missing' });
@@ -547,6 +559,7 @@ function createRecoveryHarness(
   const events: string[] = [];
   let current = true;
   let authFence = 'opaque-fence-a';
+  let frozen = false;
   const persistRequirement = vi.fn(async (): Promise<ProjectConflictLocalHandoffMutationResult> => {
     events.push('requirement');
     return { status: 'committed' as const };
@@ -589,7 +602,7 @@ function createRecoveryHarness(
   });
   const clearRetry = vi.fn();
   const recovery = new ActionQueueProjectConflictHandoffRecoveryController({
-    isOwnerStorageLoaded: () => true,
+    isOwnerStorageLoaded: () => true, isQueueFrozen: () => frozen,
     getCurrentOwnerUserId: () => current ? 'owner-a' : 'owner-b',
     getSessionGeneration: () => 7, captureAuthFence: () => authFence,
     getQueueViewGeneration: () => 1, isSessionContextCurrent: () => true,
@@ -604,6 +617,7 @@ function createRecoveryHarness(
     recovery, action, canonicalReservationId, events, persistRequirement,
     reserveConflict, verifyConflict, transitionAction, activateHandoff, processQueue,
     acquireLease, release, retryCallbacks, clearRetry, commitTransition,
+    setFrozen: (value: boolean) => { frozen = value; },
     setCurrent: (value: boolean) => { current = value; },
     setAuthFence: (value: string) => { authFence = value; },
     abortLease: () => leaseController.abort(),

@@ -203,6 +203,7 @@ describe('WorkspaceSidebarPanelComponent', () => {
     const host = fixture.nativeElement as HTMLElement;
 
     expect(host.textContent).toContain('登录已过期');
+    expect(host.querySelector('[title="在线"]')).toBeNull();
   });
 
   it('移动端背景遮罩点击后收起侧栏', () => {

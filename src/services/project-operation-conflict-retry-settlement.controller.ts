@@ -461,6 +461,7 @@ export async function runActivatedProjectHandoff<T>(input: {
 
 export interface ActionQueueProjectConflictHandoffRecoveryDeps {
   isOwnerStorageLoaded: () => boolean;
+  isQueueFrozen?: () => boolean;
   getCurrentOwnerUserId: () => string | null;
   getSessionGeneration: () => number;
   captureAuthFence: () => string;
@@ -529,14 +530,14 @@ export class ActionQueueProjectConflictHandoffRecoveryController {
   }
 
   private async recoverCurrentOwner(): Promise<void> {
-    if (!this.deps.isOwnerStorageLoaded()) return;
+    if (!this.deps.isOwnerStorageLoaded() || this.deps.isQueueFrozen?.()) return;
     const ownerUserId = this.deps.getCurrentOwnerUserId();
     if (!ownerUserId) return;
     const sessionGeneration = this.deps.getSessionGeneration();
     const authFence = this.deps.captureAuthFence();
     const queueViewGeneration = this.deps.getQueueViewGeneration();
     const recoveryGeneration = this.generation;
-    const isIdentityCurrent = (): boolean => !this.destroyed
+    const isIdentityCurrent = (): boolean => !this.destroyed && !this.deps.isQueueFrozen?.()
       && recoveryGeneration === this.generation
       && this.deps.getCurrentOwnerUserId() === ownerUserId
       && this.deps.captureAuthFence() === authFence

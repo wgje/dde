@@ -11,7 +11,6 @@
         </div>
         <div>
           <h2 class="text-sm font-bold text-slate-800 dark:text-slate-100">系统仪表盘</h2>
-          <p class="text-[10px] text-slate-500 dark:text-slate-400">监控同步状态与数据冲突</p>
         </div>
       </div>
       <div class="flex items-center gap-2">
@@ -246,8 +245,6 @@
                           }
                         </div>
                       </div>
-                      <p class="text-[10px] text-stone-500 dark:text-stone-400">{{ conflict.autoReport.overallSuggestion }}</p>
-                      <p class="text-[10px] text-violet-600 dark:text-violet-400 mt-1">{{ getSuggestedResolutionSummary(conflict) }}</p>
                     </div>
                   }
 
@@ -260,11 +257,8 @@
                         </svg>
                         {{ getActiveResolutionLabel(conflict) }}
                       </div>
-                      <p class="mt-1 text-[10px] text-amber-600 dark:text-amber-300">处理完成前会暂时锁定本项目的冲突按钮，避免重复提交。</p>
                     </div>
                   }
-
-                  <p class="mb-2 text-[10px] text-stone-500 dark:text-stone-400">操作语义：本地覆盖云端 / 云端覆盖本地 / 合并保留两边。选择后会立即执行。</p>
 
                   <!-- 操作按钮 -->
                   <div class="flex flex-wrap gap-2">
@@ -311,11 +305,11 @@
                   </div>
                 </div>
                 @if (conflict.operationConflictSummaries.length > 0) {
-                  <div class="border-b border-amber-100 bg-amber-50/60 px-3 py-2 dark:border-amber-800/50 dark:bg-amber-900/20">
-                    <div class="mb-2 flex items-center justify-between gap-2">
-                      <span class="text-[10px] font-semibold text-amber-800 dark:text-amber-200">操作级冲突证据</span>
+                  <details data-testid="conflict-operation-evidence" class="border-b border-amber-100 bg-amber-50/60 px-3 py-2 dark:border-amber-800/50 dark:bg-amber-900/20">
+                    <summary class="mb-2 flex cursor-pointer items-center justify-between gap-2">
+                      <span class="text-[10px] font-semibold text-amber-800 dark:text-amber-200">操作记录</span>
                       <span class="text-[9px] text-amber-600 dark:text-amber-300">{{ conflict.operationConflictEntityCount }} 个对象 · {{ conflict.operationConflictSummaries.length }} 条记录</span>
-                    </div>
+                    </summary>
                     <div class="space-y-2">
                       @for (summary of conflict.operationConflictSummaries; track summary.id) {
                         <div class="border-l-2 border-amber-300 pl-2 text-[10px] text-stone-600 dark:border-amber-600 dark:text-stone-300">
@@ -355,7 +349,7 @@
                         </div>
                       }
                     </div>
-                  </div>
+                  </details>
                 }
                 <!-- 字段级差异对比（含系统推荐） -->
                 <div class="p-3">
@@ -378,13 +372,13 @@
                 </button>
               </div>
             }
-            <div class="text-[10px] text-stone-400 dark:text-stone-500 p-2 bg-stone-50 dark:bg-stone-800 rounded-lg space-y-1">
+            <details class="text-[10px] text-stone-400 dark:text-stone-500 p-2 bg-stone-50 dark:bg-stone-800 rounded-lg space-y-1"><summary class="cursor-pointer">建议说明</summary>
               <p>💡 <span class="font-medium">系统建议说明：</span></p>
               <p><span class="px-1 py-0.5 bg-green-100 dark:bg-green-900/40 text-green-600 dark:text-green-400 rounded text-[9px]">自动</span> 系统可安全地自动处理（如仅布局变化）</p>
               <p><span class="px-1 py-0.5 bg-sky-100 dark:bg-sky-900/40 text-sky-600 dark:text-sky-400 rounded text-[9px]">建议</span> 系统有推荐，建议您确认后应用</p>
               <p><span class="px-1 py-0.5 bg-orange-100 dark:bg-orange-900/40 text-orange-600 dark:text-orange-400 rounded text-[9px]">需确认</span> 需要您手动选择保留哪个版本</p>
               <p class="mt-1">您的手动选择始终拥有最高优先级，系统建议仅供参考。</p>
-            </div>
+            </details>
           </div>
         } @else {
           <div class="py-12 text-center">

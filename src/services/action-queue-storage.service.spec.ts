@@ -84,6 +84,30 @@ describe('ActionQueueStorageService', () => {
 
   // ==================== 持久化操作 ====================
 
+  it('wakes recovery only after a successful storage save and clears the stale failure flag', async () => {
+    const recovered = vi.fn();
+    ctx.onStorageRecovered = recovered;
+    ctx.captureCurrentOwnerStorageFence = () => () => true;
+    service.queueFrozen.set(true); service.storageFailure.set(true);
+    service.queueFreezeReason.set('storage_failure');
+    ctx.pendingActions.set([createMockAction()]);
+    await service.saveQueueToStorage();
+    await Promise.resolve();
+    expect(service.queueFrozen()).toBe(false);
+    expect(service.storageFailure()).toBe(false);
+    expect(recovered).toHaveBeenCalledOnce();
+  });
+
+  it('does not wake a replacement owner after a queued recovery notification', async () => {
+    const recovered = vi.fn(); let current = true;
+    ctx.onStorageRecovered = recovered;
+    ctx.captureCurrentOwnerStorageFence = () => () => current;
+    service.queueFrozen.set(true);
+    service.saveQueueToStorage(); current = false;
+    await Promise.resolve();
+    expect(recovered).not.toHaveBeenCalled();
+  });
+
   describe('storage persistence', () => {
     it('saveQueueToStorage should persist pending actions to localStorage', () => {
       const action = createMockAction();

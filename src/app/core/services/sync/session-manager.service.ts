@@ -79,6 +79,7 @@ export class SessionManagerService {
       takeUntilDestroyed(this.destroyRef)
     ).subscribe(() => {
       this.authFlights.advanceEventEpoch();
+      this.syncState.clearCloudSyncPausedReason();
       this.resetSessionExpired();
     });
 

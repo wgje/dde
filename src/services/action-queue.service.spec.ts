@@ -38,6 +38,37 @@ describe('ActionQueueService', () => {
   let consoleErrorSpy: ReturnType<typeof vi.spyOn> | undefined;
   let destroyRefCleanup: (() => void) | undefined;
   let restoreWindowEvents: (() => void) | undefined;
+  it('retries a frozen snapshot and wakes the registered handoff recovery without replacing the queue', async () => {
+    markActionQueueCurrentOwnerStorageLoadedForTests(service);
+    const recovery = vi.fn(); service.setProjectConflictHandoffRecoveryRequester(recovery);
+    const queue = service.pendingActions();
+    service.storage.queueFrozen.set(true); service.storage.storageFailure.set(true);
+    await expect(service.retryFrozenStorage()).resolves.toBe(true);
+    await Promise.resolve();
+    expect(service.storage.storageFailure()).toBe(false);
+    expect(recovery).toHaveBeenCalledOnce();
+    expect(service.pendingActions()).toEqual(queue);
+  });
+
+  it('retains frozen data and does not invoke recovery when persistence fails', async () => {
+    markActionQueueCurrentOwnerStorageLoadedForTests(service);
+    const recovery = vi.fn(); service.setProjectConflictHandoffRecoveryRequester(recovery);
+    service.storage.queueFrozen.set(true);
+    vi.spyOn(service.storage, 'saveQueueToStorage').mockRejectedValueOnce(new Error('storage-unavailable'));
+    await expect(service.retryFrozenStorage()).resolves.toBe(false);
+    expect(service.storage.queueFrozen()).toBe(true); expect(recovery).not.toHaveBeenCalled();
+  });
+
+  it('does not retry or wake recovery for an owner changed during persistence', async () => {
+    markActionQueueCurrentOwnerStorageLoadedForTests(service);
+    service.storage.queueFrozen.set(true);
+    vi.spyOn(service.storage, 'saveQueueToStorage').mockImplementationOnce(async () => {
+      currentUserIdSignal.set('replacement-owner');
+      service.storage.queueFrozen.set(false);
+    });
+    await expect(service.retryFrozenStorage()).resolves.toBe(false);
+  });
+
   // 辅助函数：模拟网络状态（不触发事件）
   function setNetworkStatus(online: boolean) {
     Object.defineProperty(navigator, 'onLine', {

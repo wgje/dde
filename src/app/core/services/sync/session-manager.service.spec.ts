@@ -110,6 +110,7 @@ describe('SessionManagerService', () => {
         {
           provide: SyncStateService,
           useValue: {
+            clearCloudSyncPausedReason: vi.fn(),
             isSessionExpired: vi.fn(() => sessionExpired),
             setSessionExpired: vi.fn((value: boolean) => {
               sessionExpired = value;
@@ -147,6 +148,11 @@ describe('SessionManagerService', () => {
 
     expect(result).toEqual({ ok: true, refreshed: false, deferred: false });
     expect(mockAuth.refreshSession).not.toHaveBeenCalled();
+  });
+
+  it('clears a previous cloud pause on authenticated session restoration even without an expired flag', () => {
+    sessionRestored$.next({ type: 'session-restored', userId: 'user-1', source: 'AuthService' });
+    expect(TestBed.inject(SyncStateService).clearCloudSyncPausedReason).toHaveBeenCalledOnce();
   });
 
   it('should refresh session when validation fails', async () => {

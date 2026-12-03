@@ -199,6 +199,40 @@ describe('resumeStoredConflictHandoff', () => {
 });
 
 describe('createStoredConflictHandoffResume', () => {
+  it('reports storage pause rather than claiming recovery started for a frozen queue', async () => {
+    const toast = { info: vi.fn(), warning: vi.fn() };
+    const requester = vi.fn(() => true);
+    const resume = createStoredConflictHandoffResume({
+      isSessionCurrent: () => true, getRemainingConflict: async () => null,
+      getActionQueue: () => ({ queueFrozen: () => true,
+        requestProjectConflictHandoffRecovery: requester }),
+      clearCompleted: vi.fn(async () => ({ status: 'committed' as const })),
+      getActiveConflict: () => null, clearActiveConflict: vi.fn(), toast,
+      logger: { warn: vi.fn(), error: vi.fn() },
+    });
+    await resume('proj-1', createConflict('reserved'), session);
+    expect(requester).not.toHaveBeenCalled();
+    expect(toast.info).not.toHaveBeenCalled();
+    expect(toast.warning).toHaveBeenCalledWith('存储待恢复', expect.any(String));
+  });
+  it('retries durable storage before resuming the original decision without submitting a replacement', async () => {
+    let frozen = true;
+    const retry = vi.fn(async () => { frozen = false; return true; });
+    const requester = vi.fn(() => true);
+    const toast = { info: vi.fn(), warning: vi.fn() };
+    const resume = createStoredConflictHandoffResume({
+      isSessionCurrent: () => true, getRemainingConflict: async () => null,
+      getActionQueue: () => ({ queueFrozen: () => frozen, retryFrozenStorage: retry,
+        requestProjectConflictHandoffRecovery: requester }),
+      clearCompleted: vi.fn(async () => ({ status: 'committed' as const })),
+      getActiveConflict: () => null, clearActiveConflict: vi.fn(), toast,
+      logger: { warn: vi.fn(), error: vi.fn() },
+    });
+    await resume('proj-1', createConflict('reserved'), session);
+    expect(retry).toHaveBeenCalledOnce(); expect(requester).toHaveBeenCalledOnce();
+    expect(toast.warning).not.toHaveBeenCalled();
+  });
+
   it('reports the outcome through toast and logger without touching remote data', async () => {
     const toast = { info: vi.fn(), warning: vi.fn() };
     const logger = { error: vi.fn(), warn: vi.fn() };
@@ -215,7 +249,7 @@ describe('createStoredConflictHandoffResume', () => {
 
     await resume('proj-1', createConflict('reserved'), session);
 
-    expect(toast.info).toHaveBeenCalledWith('冲突决策正在恢复', expect.stringContaining('本次新选择未提交'));
+    expect(toast.info).toHaveBeenCalledWith('已请求恢复原决策', expect.stringContaining('本次新选择未提交'));
     expect(logger.error).not.toHaveBeenCalled();
   });
 

@@ -983,8 +983,8 @@ describe('ProjectOperationService', () => {
         expect(mockProjectState.updateProjects).not.toHaveBeenCalled();
         expect(mockConflictStorage.deleteConflict).not.toHaveBeenCalled();
         expect(mockToast.info).toHaveBeenCalledWith(
-          '冲突决策正在恢复',
-          expect.stringContaining('已有冲突解决决策正在恢复'),
+          '已请求恢复原决策',
+          expect.stringContaining('将继续已有冲突决策'),
         );
         expect((mockActionQueue as unknown as {
           requestProjectConflictHandoffRecovery: ReturnType<typeof vi.fn>;
@@ -1014,8 +1014,8 @@ describe('ProjectOperationService', () => {
         expect(mockConflictStorage.saveConflict).not.toHaveBeenCalled();
         expect(mockActionQueue.requestProjectConflictHandoffRecovery).toHaveBeenCalledOnce();
         expect(mockToast.info).toHaveBeenCalledWith(
-          '冲突决策正在恢复',
-          expect.stringContaining('已有冲突解决决策正在恢复'),
+          '已请求恢复原决策',
+          expect.stringContaining('将继续已有冲突决策'),
         );
       },
     );
@@ -1147,7 +1147,7 @@ describe('ProjectOperationService', () => {
       expect(mockProjectConflictDirectSync.executeDurably).not.toHaveBeenCalled();
       expect(mockActionQueue.requestProjectConflictHandoffRecovery).toHaveBeenCalledOnce();
       expect(mockToast.info).toHaveBeenCalledWith(
-        '冲突决策正在恢复',
+        '已请求恢复原决策',
         expect.stringContaining('本次新选择未提交'),
       );
     });

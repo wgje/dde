@@ -91,6 +91,7 @@ describe('SyncStatusComponent', () => {
   };
 
   const actionQueueMock = {
+    retryFrozenStorage: vi.fn(async () => false),
     getCurrentOwnerStorageLoadState: () => ownerStorageLoadState.value,
     subscribeToOwnerStorageLoadStateChanges: (listener: () => void) => {
       ownerStorageListeners.add(listener);
@@ -280,6 +281,24 @@ describe('SyncStatusComponent', () => {
 
     expect(fixture.componentInstance.isBackgroundRetrying()).toBe(true);
     expect(fixture.componentInstance.detailedStatus()).toBe('后台同步中...');
+  });
+
+  it('does not claim cloud success when the session is expired but the account is retained', () => {
+    syncState.update(state => ({ ...state, sessionExpired: true }));
+    fixture.detectChanges();
+    expect(fixture.componentInstance.detailedStatus()).toBe('登录已过期 · 本地数据保留');
+    expect(fixture.componentInstance.statusDotClass()).toBe('bg-amber-500');
+  });
+
+  it('does not tell a retained account to log in during a recoverable cloud pause', () => {
+    const embeddedFixture = TestBed.createComponent(SyncStatusComponent);
+    (embeddedFixture.componentInstance as unknown as { embedded: ReturnType<typeof signal<boolean>> }).embedded = signal(true);
+    syncState.update(state => ({ ...state, cloudSyncPausedReason: 'no-session' }));
+    embeddedFixture.detectChanges();
+    expect(embeddedFixture.nativeElement.textContent).not.toContain('登录后继续');
+    expect(embeddedFixture.componentInstance.detailedStatus()).toBe('云同步暂停 · 本地数据可用');
+    expect(embeddedFixture.nativeElement.querySelector('[data-testid=sync-resync-project-btn]')).toBeNull();
+    embeddedFixture.destroy();
   });
 
   it('网络已恢复但云端会话不可用时应显示本地可用而非连接中断', () => {
@@ -525,6 +544,15 @@ describe('SyncStatusComponent', () => {
     expect(actionQueueMock.retryDeadLetter).toHaveBeenCalledWith(ordinary.action.id);
     expect(actionQueueMock.dismissDeadLetter).toHaveBeenCalledWith(ordinary.action.id);
     view.destroy();
+  });
+
+  it('frozen retry first verifies storage and does not start remote replay while still frozen', async () => {
+    queueFrozen.set(true);
+    await fixture.componentInstance.retryAll();
+    expect(actionQueueMock.retryFrozenStorage).toHaveBeenCalledOnce();
+    expect(actionQueueMock.processQueue).not.toHaveBeenCalled();
+    expect(TestBed.inject(RetryQueueService).processQueue).not.toHaveBeenCalled();
+    expect(TestBed.inject(ToastService).warning).toHaveBeenCalledWith('存储待恢复', expect.any(String));
   });
 
   it('retryAll 应先重放 RetryQueue，再处理 ActionQueue', async () => {
