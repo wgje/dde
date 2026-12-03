@@ -476,6 +476,19 @@ describe('WorkspaceModalCoordinatorService', () => {
     expect(mockToast.success).toHaveBeenCalledWith('已按系统建议解决冲突', '冲突解决结果已同步并归档');
   });
 
+  it('should pass remote snapshot freshness into the conflict modal input', async () => {
+    await service.openConflictModal({
+      projectId: 'p-fresh',
+      localProject: { id: 'p-fresh', name: 'Local', description: '', createdDate: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', tasks: [], connections: [] },
+      remoteProject: { id: 'p-fresh', name: 'Remote', description: '', createdDate: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', tasks: [], connections: [] },
+      remoteSnapshotFresh: true,
+    });
+
+    const openCall = mockDynamicModal.open.mock.calls[0] as unknown[];
+    const config = openCall[1] as { inputs: { conflictData: ConflictData } };
+    expect(config.inputs.conflictData.remoteSnapshotFresh).toBe(true);
+  });
+
   it('should wire conflict modal applyPlan output to the plan resolver', async () => {
     await service.openConflictModal({ projectId: 'p-1' } as ConflictData);
 

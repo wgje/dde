@@ -81,6 +81,7 @@ export interface ProjectOperationServiceSpecContext {
     isExportOnly: Mock<() => boolean>;
   };
   mockActionQueue: {
+    requestProjectConflictHandoffRecovery: MockFn;
     enqueue: MockFn;
     enqueueDurably: MockFn;
     enqueueForOwner: MockFn;
@@ -239,6 +240,7 @@ function createProjectOperationMocks(): ProjectOperationMocks {
     },
     mockWriteGuard: { isExportOnly: vi.fn(() => false) },
     mockActionQueue: {
+      requestProjectConflictHandoffRecovery: vi.fn(() => true),
       enqueue: vi.fn(),
       enqueueDurably: vi.fn().mockResolvedValue('queued-action-id'),
       enqueueForOwner: vi.fn().mockResolvedValue('queued-old-owner'),

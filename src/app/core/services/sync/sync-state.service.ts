@@ -69,6 +69,8 @@ export interface ConflictData {
   local: Project;
   /** 远程版本 */
   remote: Project;
+  /** remote 是否为本轮冲突新鲜获取；缺省为未确认。 */
+  remoteSnapshotFresh?: boolean;
   /** 项目 ID */
   projectId: string;
   /** 冲突实例时间戳，用于区分同项目的不同冲突轮次 */

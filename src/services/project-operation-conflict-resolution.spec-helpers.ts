@@ -202,7 +202,10 @@ export function registerProjectOperationConflictResolutionSpecs(
         .mockResolvedValue({ status: 'committed' });
       settlementStorage.advanceProjectConflictLocalHandoff = vi.fn()
         .mockResolvedValue({ status: 'committed' });
-      const deleteCompletedConflict = vi.fn().mockResolvedValue({ status: 'committed' });
+      const deleteCompletedConflict = vi.fn().mockImplementation(async () => {
+        mockConflictStorage.getConflict.mockResolvedValue(null);
+        return { status: 'committed' };
+      });
       settlementStorage.deleteCompletedProjectConflictLocalHandoff = deleteCompletedConflict;
       const settlementQueue = mockActionQueue as unknown as Record<string, unknown>;
       settlementQueue.getPendingActionsForProject = vi.fn(() => []);
@@ -556,7 +559,7 @@ export function registerProjectOperationConflictResolutionSpecs(
         newVersion: 10,
       });
       const resolved = await service.resolveConflict(projectId, 'local');
-      expect(resolved).toBe(true);
+      expect(resolved).toBe(false);
       expect(mockConflictStorage.deleteConflict).not.toHaveBeenCalledWith(projectId, 'user-1');
       expect(mockSyncCoordinator.clearActiveConflict).not.toHaveBeenCalled();
     });

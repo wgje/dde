@@ -63,6 +63,10 @@ describe('ActionQueueSchedulerService', () => {
   afterEach(() => {
     service.removeNetworkListeners();
     resetBrowserNetworkSuspensionTrackingForTests();
+    // 这些用例显式进入 fake timers；必须交回真实时钟，否则同 worker 的
+    // 后续文件会被冻结定时器污染（表现为 vi.waitFor 永不满足）。
+    vi.clearAllTimers();
+    vi.useRealTimers();
     vi.restoreAllMocks();
     TestBed.resetTestingModule();
   });

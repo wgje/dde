@@ -14,6 +14,8 @@ export type ProjectConflictSnapshot = {
   conflictedAt?: string;
   local?: Project;
   remote?: Project;
+  /** 本轮 active 冲突的 remote 是否为当前新鲜获取；缺省视为未确认 */
+  remoteSnapshotFresh?: boolean;
   localProject?: Project;
   remoteProject?: Project;
   pendingTaskDeleteIds?: string[];

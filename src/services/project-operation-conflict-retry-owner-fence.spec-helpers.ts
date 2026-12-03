@@ -31,7 +31,10 @@ export function registerProjectOperationConflictRetryOwnerFenceSpecs(
         localVersion: 4, remoteVersion: 3, reason: 'version_mismatch', acknowledged: false,
       });
       context.mockSyncCoordinator.resolveConflict.mockResolvedValue({ ok: true, value: resolvedProject });
-      context.mockProjectConflictDirectSync.executeDurably.mockResolvedValue({ status: 'complete' });
+      context.mockProjectConflictDirectSync.executeDurably.mockImplementation(async () => {
+        context.mockConflictStorage.getConflict.mockResolvedValue(null);
+        return { status: 'complete' };
+      });
     });
 
     it('foreground captures owner, generation and opaque Auth fence for durable direct sync', async () => {
@@ -66,12 +69,12 @@ export function registerProjectOperationConflictRetryOwnerFenceSpecs(
       },
     );
 
-    it('background returns success only after durable executor confirms queued evidence', async () => {
+    it('background queued result remains pending until remote settlement completes', async () => {
       context.mockProjectConflictDirectSync.executeDurably.mockResolvedValueOnce({ status: 'queued' });
 
       await expect(context.projectConflict.resolveConflict(
         'project-durable-retry', 'local', { backgroundPersist: true },
-      )).resolves.toBe(true);
+      )).resolves.toBe(false);
 
       expect(context.mockProjectConflictDirectSync.executeDurably).toHaveBeenCalledWith(
         expect.objectContaining({ background: true }), expect.any(Function),

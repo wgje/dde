@@ -153,8 +153,14 @@ describe('SyncCoordinatorConflictService', () => {
       projectId: 'project-1',
       local: localProject,
       remote: remoteProject,
+      remoteSnapshotFresh: true,
     }));
-    expect(events).toHaveLength(1);
+    expect(events).toEqual([expect.objectContaining({
+      projectId: 'project-1',
+      localProject,
+      remoteProject,
+      remoteSnapshotFresh: true,
+    })]);
   });
 
   it('会话切换发生在冲突写入期间时保留捕获 owner 的证据但不发布过期状态', async () => {
@@ -216,7 +222,7 @@ describe('SyncCoordinatorConflictService', () => {
     expect(syncStateService.setConflict).not.toHaveBeenCalled();
   });
 
-  it('restorePersistedConflictState 应恢复并发布一次带 fresh remote snapshot 的冲突状态', async () => {
+  it('restorePersistedConflictState 恢复持久化冲突但不得把历史 remote 标成本轮新鲜', async () => {
     const localProject = createProject({ name: 'Local persisted', version: 2 });
     const remoteProject = createProject({ name: 'Remote persisted', version: 3 });
     const { service, syncStateService } = createService({
@@ -243,6 +249,7 @@ describe('SyncCoordinatorConflictService', () => {
       local: localProject,
       remote: remoteProject,
       projectId: 'project-1',
+      remoteSnapshotFresh: false,
       conflictedAt: '2026-06-27T00:00:00.000Z',
       pendingTaskDeleteIds: ['task-deleted'],
       pendingTaskDeleteBaseUpdatedAtMap: { 'task-deleted': '2026-06-26T00:00:00.000Z' },
@@ -251,6 +258,7 @@ describe('SyncCoordinatorConflictService', () => {
       localProject,
       remoteProject,
       projectId: 'project-1',
+      remoteSnapshotFresh: false,
       pendingTaskDeleteIds: ['task-deleted'],
       pendingTaskDeleteBaseUpdatedAtMap: { 'task-deleted': '2026-06-26T00:00:00.000Z' },
     }]);

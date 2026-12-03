@@ -1,3 +1,4 @@
+import { ConflictModalComponent } from '../shared/modals/conflict-modal.component';
 import { TestBed } from '@angular/core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { By } from '@angular/platform-browser';
@@ -17,6 +18,24 @@ async function render(state: string) {
 }
 
 describe('DemoDashboardPreviewComponent', () => {
+  it.each(['resolution', 'resolution-stale'])('mounts the real conflict modal immediately in %s without cloud or storage writes', async state => {
+    const network = vi.spyOn(globalThis, 'fetch');
+    const storage = vi.spyOn(Storage.prototype, 'setItem');
+    try {
+      const fixture = await render(state);
+      const modal = fixture.debugElement.query(By.directive(ConflictModalComponent));
+      expect(modal).toBeTruthy();
+      expect(fixture.componentInstance.memory.resolutionData?.remoteSnapshotFresh).toBe(state === 'resolution');
+      expect(network).not.toHaveBeenCalled();
+      expect(storage).not.toHaveBeenCalled();
+      await fixture.componentInstance.resolveFixture();
+      fixture.detectChanges(); await fixture.whenStable(); fixture.detectChanges();
+      expect(fixture.componentInstance.memory.conflictCount()).toBe(0);
+      expect(network).not.toHaveBeenCalled();
+      expect(storage).not.toHaveBeenCalled();
+    } finally { network.mockRestore(); storage.mockRestore(); }
+  });
+
   const diffDefinition = (ConflictTaskDiffComponent as unknown as {
     ɵcmp: { inputs: Record<string, unknown>; outputs: Record<string, string> };
   }).ɵcmp;

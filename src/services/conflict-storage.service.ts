@@ -1,3 +1,4 @@
+import { assertConflictRecordCapacity, ConflictEvidenceCapacityError } from './conflict-storage-capacity.helpers';
 /**
  * ConflictStorageService - 冲突数据持久化服务
  *
@@ -264,6 +265,7 @@ export class ConflictStorageService {
         fallbackRecord,
         record,
       );
+      assertConflictRecordCapacity(mergedRecord);
       const scopedRecord = toStoredConflictRecord(mergedRecord, ownerUserId);
       const committed = await this.commitConflictRecord(db, scopedRecord, ownerUserId);
 
@@ -273,6 +275,12 @@ export class ConflictStorageService {
 
       return true;
     } catch (e) {
+      if (e instanceof ConflictEvidenceCapacityError) {
+        this.logger.warn('冲突证据达到容量预算，保留已有证据和原待同步动作，请导出安全包', {
+          projectId: record.projectId, ownerUserId, byteLength: e.byteLength,
+        });
+        return false;
+      }
       this.logger.error('保存冲突数据时发生异常', e);
       fallbackRecord = this.fallbackLoadFromLocalStorage(record.projectId, ownerUserId, {
         bypassVisibility: true,
@@ -287,7 +295,8 @@ export class ConflictStorageService {
         fallbackRecord,
         record,
       );
-      // 降级：尝试使用 localStorage
+      // Capacity backpressure must not be bypassed by writing a second full mirror.
+      try { assertConflictRecordCapacity(mergedRecord); } catch { return false; }
       return this.fallbackSaveToLocalStorage(mergedRecord);
     }
   }
@@ -374,7 +383,9 @@ export class ConflictStorageService {
     input: VerifyProjectConflictLocalHandoffInput,
   ): Promise<ProjectConflictLocalHandoffMutationResult> {
     try {
-      return await deleteCompletedStoredConflictLocalHandoff(await this.getDb(), STORE_NAME, input);
+      const result = await deleteCompletedStoredConflictLocalHandoff(await this.getDb(), STORE_NAME, input);
+      if (result.status === 'committed') void this.refreshConflictCount();
+      return result;
     } catch {
       return { status: 'storage-failed' };
     }
@@ -433,18 +444,36 @@ export class ConflictStorageService {
     scopedRecord: StoredConflictRecord,
     ownerUserId: string,
   ): Promise<boolean> {
-    return new Promise<boolean>((resolve) => {
+    return new Promise<boolean>((resolve, reject) => {
       const transaction = db.transaction([STORE_NAME], 'readwrite');
       const store = transaction.objectStore(STORE_NAME);
       let requestCompleted = false;
-      const request = store.put(scopedRecord);
-
-      request.onsuccess = () => {
-        requestCompleted = true;
+      // The earlier read is only a candidate preimage. Another tab/save may
+      // have committed evidence or advanced a handoff while it was being merged.
+      // Re-read and merge under this SAME readwrite transaction before put.
+      const readRequest = store.get(scopedRecord.scopedId);
+      readRequest.onsuccess = () => {
+        try {
+          const current = readRequest.result as StoredConflictRecord | undefined;
+          const next = toStoredConflictRecord(mergeConflictOperationEvidence(
+            mergeConflictRecords(current, scopedRecord), current, scopedRecord,
+          ), ownerUserId);
+          assertConflictRecordCapacity(next);
+          const request = store.put(next);
+          request.onsuccess = () => { requestCompleted = true; };
+          request.onerror = () => {
+            this.logger.error('保存冲突数据失败', request.error);
+            resolve(false);
+          };
+        } catch (error) {
+          this.logger.error('合并冲突数据失败，保留原事务状态', error);
+          if (error instanceof ConflictEvidenceCapacityError) reject(error);
+          transaction.abort();
+        }
       };
-      request.onerror = () => {
-        this.logger.error('保存冲突数据失败', request.error);
-        resolve(false);
+      readRequest.onerror = () => {
+        this.logger.error('读取冲突事务前像失败', readRequest.error);
+        transaction.abort();
       };
       transaction.oncomplete = () => {
         this.completeConflictTransaction({

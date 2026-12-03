@@ -35,7 +35,6 @@
     "app-workspace-bootstrap-failure": "out-of-scope bootstrap failure",
     "app-migration-modal": "out-of-scope migration",
     "app-storage-escape-modal": "out-of-scope storage recovery",
-    "app-conflict-modal": "out-of-scope conflict recovery",
     "app-settings-modal": "Workspace settings orchestrator: its queue-only production section is mounted by settings-queue/preview and settings-queue/restored; owner/file/session integration is exercised by local-backup-ui-queue-escape.integration.spec.ts. The full auth/backup/SiYuan modal shell stays outside isolated normal fixtures.",
     "app-dock-status-machine-pip": "Native document-picture-in-picture host requires user gesture/browser capability; status/* covers in-page HUD, not native PiP.",
     "app-settings-modal-focus": "not present at release HEAD; no runtime selector exists to preview",
@@ -114,6 +113,10 @@
         "widget": "knowledge",
         "state": "preview"
       }
+    },
+    "app-conflict-modal": {
+      "test": "src/app/dev-preview/demo-dashboard-preview.component.spec.ts",
+      "scenario": { "widget": "dashboard", "state": "resolution" }
     },
     "app-dashboard-modal": {
       "test": "src/app/dev-preview/demo-dashboard-preview.component.spec.ts",

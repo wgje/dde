@@ -24,6 +24,8 @@ export interface ConflictEvent {
   localProject: Project;
   remoteProject: Project;
   projectId: string;
+  /** remoteProject 是否为本轮冲突新鲜获取；缺省为未确认。 */
+  remoteSnapshotFresh?: boolean;
   pendingTaskDeleteIds?: string[];
   pendingTaskDeleteBaseUpdatedAtMap?: TaskDeleteBaseUpdatedAtMap;
   operationConflicts?: OperationConflictRecord[];
@@ -142,12 +144,13 @@ export class SyncCoordinatorConflictService {
       return false;
     }
     const conflictData: SyncConflictData = {
-      local: localProject, remote: remoteProject, projectId: localProject.id, conflictedAt,
+      local: localProject, remote: remoteProject, projectId: localProject.id,
+      remoteSnapshotFresh: true, conflictedAt,
       pendingTaskDeleteIds, pendingTaskDeleteBaseUpdatedAtMap,
     };
     this.syncStateService.setConflict(conflictData);
     this.conflict$.next({
-      localProject, remoteProject, projectId: localProject.id,
+      localProject, remoteProject, projectId: localProject.id, remoteSnapshotFresh: true,
       pendingTaskDeleteIds, pendingTaskDeleteBaseUpdatedAtMap,
     });
     return true;
@@ -182,6 +185,9 @@ export class SyncCoordinatorConflictService {
         local: restorableConflict.localProject,
         remote: restorableConflict.remoteProject,
         projectId: restorableConflict.projectId,
+        // 持久化记录里的 remote 只是捕获当时的基线；恢复时没有重新拉取，
+        // 因此不能宣称“本轮新鲜”，否则系统建议会基于过期云端快照。
+        remoteSnapshotFresh: false,
         conflictedAt: restorableConflict.conflictedAt,
         pendingTaskDeleteIds: restorableConflict.pendingTaskDeleteIds,
         pendingTaskDeleteBaseUpdatedAtMap: restorableConflict.pendingTaskDeleteBaseUpdatedAtMap,
@@ -191,6 +197,7 @@ export class SyncCoordinatorConflictService {
         localProject: restorableConflict.localProject,
         remoteProject: restorableConflict.remoteProject,
         projectId: restorableConflict.projectId,
+        remoteSnapshotFresh: false,
         pendingTaskDeleteIds: restorableConflict.pendingTaskDeleteIds,
         pendingTaskDeleteBaseUpdatedAtMap: restorableConflict.pendingTaskDeleteBaseUpdatedAtMap,
         operationConflicts: restorableConflict.operationConflicts,

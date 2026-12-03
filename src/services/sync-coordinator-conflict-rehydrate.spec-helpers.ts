@@ -89,6 +89,7 @@ export function registerSyncCoordinatorConflictRehydrateSpecs(
       projectId: 'project-rehydrate',
       local: localProject,
       remote: remoteProject,
+      remoteSnapshotFresh: false,
       pendingTaskDeleteIds: ['task-deleted'],
       pendingTaskDeleteBaseUpdatedAtMap: {
         'task-deleted': '2026-06-26T00:00:00.000Z',
@@ -99,6 +100,7 @@ export function registerSyncCoordinatorConflictRehydrateSpecs(
       localProject,
       remoteProject,
       projectId: 'project-rehydrate',
+      remoteSnapshotFresh: false,
       pendingTaskDeleteIds: ['task-deleted'],
       pendingTaskDeleteBaseUpdatedAtMap: {
         'task-deleted': '2026-06-26T00:00:00.000Z',

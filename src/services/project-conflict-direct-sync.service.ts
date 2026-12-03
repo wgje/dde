@@ -1,9 +1,10 @@
 import { Injectable, inject } from '@angular/core';
 import type { Project } from '../models';
 import { ActionQueueService } from './action-queue.service';
-import type {
-  LocalHandoffIdentity,
-  LocalHandoffQueueMutationResult,
+import {
+  ConflictHandoffContendedError,
+  type LocalHandoffIdentity,
+  type LocalHandoffQueueMutationResult,
 } from './action-queue-held-action.controller';
 import type { ProjectPayload, QueuedAction } from './action-queue.types';
 import { AuthService } from './auth.service';
@@ -68,7 +69,7 @@ export interface ProjectConflictDurableSyncRequest {
 }
 
 export type ProjectConflictDurableSyncResult =
-  | { status: 'complete' | 'queued' | 'deferred' | 'stale' | 'storage-failed' };
+  | { status: 'complete' | 'queued' | 'deferred' | 'stale' | 'storage-failed' | 'contended' };
 
 type SettleProjectConflictHandoff = (
   input: ProjectConflictRetrySettlementInput,
@@ -110,15 +111,21 @@ export class ProjectConflictDirectSyncService {
       `${input.ownerUserId}:${input.resolvedProject.id}`,
       `project-conflict-handoff:${conflictFingerprint}`,
     );
-    const receipt = await this.actionQueue.enqueueHeldDurablyForOwner(
-      input.ownerUserId,
-      {
-        type: 'update', entityType: 'project', entityId: input.resolvedProject.id,
-        operationId: handoffOperationId,
-        payload,
-      },
-      { projectId: input.resolvedProject.id, payloadDigest, conflictFingerprint },
-    );
+    let receipt;
+    try {
+      receipt = await this.actionQueue.enqueueHeldDurablyForOwner(
+        input.ownerUserId,
+        {
+          type: 'update', entityType: 'project', entityId: input.resolvedProject.id,
+          operationId: handoffOperationId,
+          payload,
+        },
+        { projectId: input.resolvedProject.id, payloadDigest, conflictFingerprint },
+      );
+    } catch (error) {
+      if (error instanceof ConflictHandoffContendedError) return { status: 'contended' };
+      throw error;
+    }
     if (!receipt) {
       const getConflict = this.conflictStorage.getConflict;
       if (typeof getConflict === 'function') {

@@ -156,7 +156,17 @@ class LocalBackupUiRestoreWriterLease {
   }
 
   claim(continuationAllowed: boolean): void {
-    this.persist();
+    try {
+      this.persist();
+    } catch (error) {
+      // A full localStorage can be caused by stale writer leases from an
+      // interrupted restore in another tab. Reclaim only those narrowly
+      // scoped leases and retry this writer claim once; business evidence,
+      // queue records, conflicts, and restore sentinels are never touched.
+      if (!isQuotaExceededError(error)) throw error;
+      reclaimExpiredOwnerWriterMetadata(this.ownerUserId);
+      this.persist();
+    }
     try {
       assertWriterMayContinue(this.ownerUserId, this.source, continuationAllowed);
     } catch (error) {
@@ -212,12 +222,20 @@ class LocalBackupUiRestoreWriterLease {
   private release(): void {
     if (this.released) return;
     if (this.heartbeat !== null) clearInterval(this.heartbeat);
-    if (this.ownershipLost || !releaseOwnedRecord(this.key, this.current)) {
+    // Even a failed heartbeat ends when the operation settles. Only remove our
+    // exact owned durable lease; always retire the in-memory registration so an
+    // expired lease cannot be kept alive forever by a phantom local writer.
+    let removed = false;
+    try {
+      removed = releaseOwnedRecord(this.key, this.current);
+    } finally {
+      this.released = true;
+      localActiveWriters.delete(this.key);
+    }
+    if (this.ownershipLost || !removed) {
       this.ownershipLost = true;
       throw new Error('local backup UI restore writer ownership lost');
     }
-    this.released = true;
-    localActiveWriters.delete(this.key);
   }
 }
 
@@ -420,6 +438,39 @@ function buildIdentity(
 
 function activeWriterStorageKey(ownerUserId: string, runId: string): string {
   return `${ACTIVE_WRITER_PREFIX}.${encodeURIComponent(ownerUserId)}.${runId}`;
+}
+
+function reclaimExpiredOwnerWriterMetadata(ownerUserId: string): void {
+  const storage = requireLocalStorage();
+  const prefix = `${ACTIVE_WRITER_PREFIX}.${encodeURIComponent(ownerUserId)}.`;
+  const now = Date.now();
+  for (let index = storage.length - 1; index >= 0; index -= 1) {
+    const key = storage.key(index);
+    if (!key?.startsWith(prefix) || localActiveWriters.has(key)) continue;
+    const raw = storage.getItem(key);
+    const record = parseActiveWriter(raw);
+    // Malformed records remain available for diagnosis and are never deleted
+    // by a quota recovery path.
+    if (!record || record.ownerUserId !== ownerUserId
+      || key !== activeWriterStorageKey(ownerUserId, record.runId)) continue;
+    if (Date.parse(record.leaseExpiresAt) > now) continue;
+    // Re-read immediately before the delete: another tab may have renewed this
+    // run between the parse above and now, in which case the lease is live and
+    // must be retained. This is a narrowing, not an atomic compare-and-delete.
+    if (raw === null || storage.getItem(key) !== raw) continue;
+    storage.removeItem(key);
+  }
+}
+
+function isQuotaExceededError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const candidate = error as { name?: unknown; code?: unknown };
+  // Modern browsers use QuotaExceededError; legacy WebKit reports
+  // QUOTA_EXCEEDED_ERR with code 22 (the same pair the ActionQueue storage
+  // quota path accepts).
+  return candidate.name === 'QuotaExceededError'
+    || candidate.name === 'QUOTA_EXCEEDED_ERR'
+    || candidate.code === 22;
 }
 
 function releaseOwnedRecord(

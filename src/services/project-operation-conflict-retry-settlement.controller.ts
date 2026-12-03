@@ -168,13 +168,16 @@ export class ProjectOperationConflictRetrySettlementController {
       const completedAction = await this.transitionAction(input, 'effects-applied', 'complete');
       if (!this.options.isFenceCurrent(input)) return 'stale';
       if (completedAction.status !== 'committed') return 'retry';
-      const cleared = await this.options.clearCompletedConflict(input);
-      if (!this.options.isFenceCurrent(input)) return 'stale';
-      if (!cleared) return 'retry';
       state = 'complete';
     }
 
     if (state !== 'complete') return 'retry';
+    // A prior attempt may have completed the queue action but failed while
+    // retiring the conflict. Retry that exact deletion before removing the
+    // last durable handoff evidence; otherwise the conflict becomes orphaned.
+    const cleared = await this.options.clearCompletedConflict(input);
+    if (!this.options.isFenceCurrent(input)) return 'stale';
+    if (!cleared) return 'retry';
     const removed = await this.options.removeCompletedAction(this.identity(input));
     if (!this.options.isFenceCurrent(input)) return 'stale';
     return removed.status === 'committed' ? 'complete' : 'retry';
@@ -428,7 +431,7 @@ export async function runActivatedProjectHandoff<T>(input: {
   ownerUserId?: string;
   execute: (signal: AbortSignal) => Promise<{ status: string } | null>;
   settle: (additionalFence: () => boolean) => Promise<ProjectConflictRetrySettlementResult>;
-  complete: () => T;
+  complete: () => T | Promise<T>;
   defer: (outcome: string) => T;
 }): Promise<T> {
   const signal = input.leaseSignal;

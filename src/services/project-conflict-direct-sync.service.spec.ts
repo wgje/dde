@@ -1,3 +1,4 @@
+import { ConflictHandoffContendedError } from './action-queue-held-action.controller';
 import { Injector, runInInjectionContext } from '@angular/core';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -264,6 +265,7 @@ describe('ProjectConflictDirectSyncService', () => {
     const remove = vi.fn();
     const queue = {
       registerProcessor,
+      setProjectConflictHandoffRecoveryRequester: vi.fn(),
       subscribeToOwnerStorageLoadStateChanges: vi.fn(() => vi.fn()),
       getCurrentOwnerStorageLoadState: vi.fn(() => 'loading'),
       pendingActions: vi.fn(() => []),
@@ -368,6 +370,13 @@ describe('ProjectConflictDirectSyncService durable handoff', () => {
       { provide: SyncWriterLeaseService, useValue: writerLease },
     ] });
     service = runInInjectionContext(injector, () => injector.get(ProjectConflictDirectSyncService));
+  });
+
+  it('reports a competing durable handoff separately from storage failure without RPC or settlement', async () => {
+    actionQueue.enqueueHeldDurablyForOwner.mockRejectedValueOnce(new ConflictHandoffContendedError());
+    await expect(service.executeDurably(durableRequest(), settlement)).resolves.toEqual({ status: 'contended' });
+    expect(rpc.upsertProject).not.toHaveBeenCalled();
+    expect(settlement).not.toHaveBeenCalled();
   });
 
   it('uses the canonical held receipt through lease, RPC and strict settlement', async () => {

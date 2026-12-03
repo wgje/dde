@@ -9,6 +9,15 @@ import {
 import { ConflictTaskDiffComponent } from '../components/conflict-task-diff.component';
 import { ConflictModalComponent } from './conflict-modal.component';
 import { type ConflictResolutionPlan } from '../../../services/conflict-resolution.types';
+import type { OperationConflictRecord } from '../../../services/conflict-storage.helpers';
+
+type ConflictModalTestData = {
+  localProject: Project;
+  remoteProject: Project;
+  projectId: string;
+  remoteSnapshotFresh?: boolean;
+  operationConflicts?: OperationConflictRecord[];
+};
 
 @Component({
   selector: 'app-conflict-task-diff',
@@ -128,6 +137,7 @@ describe('ConflictModalComponent', () => {
       projectId: 'project-1',
       localProject: createProject('project-1', '蚯蚓养殖', '2026-05-13T10:22:00.000Z', [localTask]),
       remoteProject: createProject('project-1', '蚯蚓养殖', '2026-05-12T20:20:00.000Z', [remoteTask]),
+      remoteSnapshotFresh: true,
     };
     fixture.detectChanges();
   });
@@ -184,8 +194,19 @@ describe('ConflictModalComponent', () => {
   });
 
   it('should render operation-level conflict evidence when provided', () => {
+    const currentRemoteConnection = {
+      id: 'conn-1',
+      projectId: 'project-1',
+      source: 'task-a',
+      target: 'task-d',
+      title: '当前云端关联',
+    };
     host.conflictData = {
       ...host.conflictData!,
+      remoteProject: {
+        ...host.conflictData!.remoteProject,
+        connections: [currentRemoteConnection],
+      },
       operationConflicts: [
         {
           actionType: 'connection:update' as const,
@@ -216,25 +237,33 @@ describe('ConflictModalComponent', () => {
     expect(fixture.nativeElement.textContent).toContain('操作级冲突证据');
     expect(fixture.nativeElement.textContent).toContain('更新关联');
     expect(fixture.nativeElement.textContent).toContain('task-a -> task-b · 本地关联');
-    expect(fixture.nativeElement.textContent).toContain('task-a -> task-c · 云端关联');
+    expect(fixture.nativeElement.textContent).toContain('当前云端：task-a -> task-d · 当前云端关联');
+    expect(fixture.nativeElement.textContent).toContain('历史操作时记录：task-a -> task-c · 云端关联');
     expect(fixture.nativeElement.textContent).toContain('云端关联更新较新');
   });
 
-  it('should include task operation-level evidence in diff inputs', () => {
+  it('should use only the current fresh remote snapshot for diff and auto resolution', () => {
     const localTask = createTask({
       id: 'task-operation',
       title: '本地任务证据',
       updatedAt: '2026-05-13T10:24:00.000Z',
     });
-    const remoteTask = createTask({
+    const historicalRemoteTask = createTask({
       id: 'task-operation',
-      title: '云端任务证据',
+      title: '历史操作时记录的旧云端任务',
       updatedAt: '2026-05-13T10:25:00.000Z',
+    });
+    const currentRemoteTask = createTask({
+      id: 'task-operation',
+      title: '当前新鲜云端任务',
+      content: '当前云端内容',
+      updatedAt: '2026-05-13T10:26:00.000Z',
     });
     host.conflictData = {
       projectId: 'project-1',
-      localProject: createProject('project-1', 'Local', '2026-05-13T10:24:00.000Z', []),
-      remoteProject: createProject('project-1', 'Remote', '2026-05-13T10:25:00.000Z', []),
+      localProject: createProject('project-1', 'Local', '2026-05-13T10:24:00.000Z', [localTask]),
+      remoteProject: createProject('project-1', 'Remote', '2026-05-13T10:26:00.000Z', [currentRemoteTask]),
+      remoteSnapshotFresh: true,
       operationConflicts: [
         {
           actionType: 'task:update' as const,
@@ -243,17 +272,73 @@ describe('ConflictModalComponent', () => {
           projectId: 'project-1',
           operationId: 'op-task-operation',
           localEntity: localTask,
-          remoteEntity: remoteTask,
+          remoteEntity: historicalRemoteTask,
           message: '云端任务更新较新',
           conflictedAt: '2026-05-13T10:26:00.000Z',
           reason: 'remote-newer' as const,
-        },
+        } satisfies OperationConflictRecord,
       ],
-    } as unknown as HostComponent['conflictData'];
+    };
     fixture.detectChanges();
 
     expect(host.modal.localTasks()).toEqual([localTask]);
-    expect(host.modal.remoteTasks()).toEqual([remoteTask]);
+    expect(host.modal.remoteTasks()).toEqual([currentRemoteTask]);
+    expect(mockAutoResolver.analyze).toHaveBeenCalledWith(
+      'project-1',
+      [localTask],
+      [currentRemoteTask],
+    );
+  });
+
+  it.each([
+    ['missing', undefined],
+    ['false', false],
+  ] as const)('should fail closed when remote snapshot freshness is %s', (_label, remoteSnapshotFresh) => {
+    const historicalRemoteTask = createTask({
+      id: 'task-1',
+      title: '历史远端旧值',
+      content: '旧云端内容',
+      updatedAt: '2026-05-12T20:20:00.000Z',
+    });
+    host.conflictData = {
+      projectId: 'project-1',
+      localProject: createProject('project-1', '本地项目', '2026-05-13T10:22:00.000Z', [
+        createTask({ id: 'task-1', title: '当前本地任务', content: '本地内容' }),
+      ]),
+      remoteProject: createProject('project-1', '云端项目', '2026-05-13T10:27:00.000Z', [
+        createTask({ id: 'task-1', title: '当前云端任务', content: '当前云端内容' }),
+      ]),
+      remoteSnapshotFresh,
+      operationConflicts: [{
+        actionType: 'task:update' as const,
+        entityType: 'task' as const,
+        entityId: 'task-1',
+        projectId: 'project-1',
+        operationId: 'op-stale',
+        localEntity: createTask({ id: 'task-1', title: '历史本地任务' }),
+        remoteEntity: historicalRemoteTask,
+        message: '历史远端证据',
+        conflictedAt: '2026-05-13T10:26:00.000Z',
+        reason: 'remote-newer' as const,
+      }],
+    };
+    const applyPlanSpy = vi.fn();
+    host.applyPlan.subscribe(applyPlanSpy);
+    mockAutoResolver.analyze.mockClear();
+    fixture.detectChanges();
+
+    expect(host.modal.localTasks().map(task => task.title)).toEqual(['当前本地任务']);
+    expect(host.modal.remoteTasks()).toEqual([]);
+    expect(host.modal.autoReport()).toBeNull();
+    expect(host.modal.recommendations()).toEqual([]);
+    expect(host.modal.canApplySuggestedResolution()).toBe(false);
+    expect(mockAutoResolver.analyze).not.toHaveBeenCalled();
+    expect(fixture.nativeElement.querySelector('[data-testid="conflict-apply-suggested"]')).toBeNull();
+    expect(fixture.nativeElement.textContent).toContain('本轮云端快照尚未确认');
+    expect(fixture.nativeElement.textContent).not.toContain('当前云端：');
+
+    host.modal.applySuggestedResolution();
+    expect(applyPlanSpy).not.toHaveBeenCalled();
   });
 
   it('should emit cancel when Escape is pressed (when not resolving)', () => {
@@ -295,7 +380,7 @@ describe('ConflictModalComponent', () => {
       (cancel)="cancel.emit()" />`,
 })
 class HostComponent {
-  conflictData: { localProject: Project; remoteProject: Project; projectId: string } | null = null;
+  conflictData: ConflictModalTestData | null = null;
   isResolving = false;
   activeResolution: 'local' | 'remote' | 'merge' | 'plan' | null = null;
 

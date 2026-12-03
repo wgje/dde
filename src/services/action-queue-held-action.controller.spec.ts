@@ -76,14 +76,45 @@ describe('ActionQueueHeldActionController', () => {
 
     const first = await controller.enqueueHeldDurablyForOwner('owner-a', projectAction(), seed);
     const identical = await controller.enqueueHeldDurablyForOwner('owner-a', projectAction(), seed);
-    const changed = await controller.enqueueHeldDurablyForOwner('owner-a', projectAction(), {
+    const changed = controller.enqueueHeldDurablyForOwner('owner-a', projectAction(), {
       ...seed, payloadDigest: 'different-resolution-payload',
     });
 
     expect(identical).toEqual(first);
-    expect(changed).toBeNull();
+    await expect(changed).rejects.toMatchObject({ name: 'ConflictHandoffContendedError' });
     expect(persisted).toHaveLength(1);
     expect(persisted[0]?.localHandoff).toEqual(expect.objectContaining(seed));
+  });
+
+  it('reuses a legacy random operation identity for the exact same held handoff without adding a queue item', async () => {
+    const legacy = protectedAction('required');
+    legacy.id = 'legacy-action';
+    legacy.operationId = 'legacy-random-operation';
+    legacy.localHandoff = { ...legacy.localHandoff!, actionId: legacy.id, operationId: legacy.operationId };
+    const persisted = [legacy];
+    const controller = createController(persisted, vi.fn());
+
+    const receipt = await controller.enqueueHeldDurablyForOwner('owner-a', projectAction(), {
+      projectId: 'project-1', payloadDigest: 'payload-digest', conflictFingerprint: 'conflict-fingerprint',
+    });
+
+    expect(receipt).toEqual({ actionId: legacy.id, operationId: legacy.operationId });
+    expect(persisted).toEqual([legacy]);
+  });
+
+  it('retains a legacy handoff with a different resolution without appending a competing action', async () => {
+    const legacy = protectedAction('required');
+    legacy.id = 'legacy-action';
+    legacy.operationId = 'legacy-random-operation';
+    legacy.localHandoff = { ...legacy.localHandoff!, actionId: legacy.id, operationId: legacy.operationId,
+      payloadDigest: 'older-resolution-digest' };
+    const persisted = [legacy];
+    const controller = createController(persisted, vi.fn());
+
+    await expect(controller.enqueueHeldDurablyForOwner('owner-a', projectAction(), {
+      projectId: 'project-1', payloadDigest: 'payload-digest', conflictFingerprint: 'conflict-fingerprint',
+    })).rejects.toMatchObject({ name: 'ConflictHandoffContendedError' });
+    expect(persisted).toEqual([legacy]);
   });
 
   it('keeps an existing same-entity action distinct from held A', async () => {

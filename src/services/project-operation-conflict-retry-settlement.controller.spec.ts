@@ -115,7 +115,17 @@ describe('ProjectOperationConflictRetrySettlementController', () => {
     harness.setFenceCurrent(true);
     harness.events.length = 0;
     await expect(harness.controller.settle(harness.input)).resolves.toBe('complete');
-    expect(harness.events).toEqual(['reserve-conflict', 'action:required->reserved', 'remove-action']);
+    expect(harness.events).toEqual(['reserve-conflict', 'action:required->reserved', 'clear-conflict', 'remove-action']);
+    expect(harness.queueState()).toBeNull();
+  });
+
+  it('removes only the completed action when its conflict was cleared before a stale fence', async () => {
+    const harness = createHarness({ queueState: 'complete', conflictState: null });
+    await expect(harness.controller.settle(harness.input)).resolves.toBe('complete');
+    expect(harness.events).toEqual(['reserve-conflict', 'remove-action']);
+    expect(harness.clearConflict).not.toHaveBeenCalled();
+    expect(harness.persistSnapshot).not.toHaveBeenCalled();
+    expect(harness.publish).not.toHaveBeenCalled();
     expect(harness.queueState()).toBeNull();
   });
 
@@ -606,7 +616,7 @@ function createHarness(options: {
 } = {}) {
   const events: string[] = [];
   let queueState: ProjectConflictLocalHandoffState | null = options.queueState ?? 'required';
-  let conflictState: ProjectConflictLocalHandoffState | null = options.conflictState ?? 'required';
+  let conflictState: ProjectConflictLocalHandoffState | null = options.conflictState === undefined ? 'required' : options.conflictState;
   let fenceCurrent = true;
   let fenceReader = () => fenceCurrent;
   const input: ProjectConflictRetrySettlementInput = {

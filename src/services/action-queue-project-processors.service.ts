@@ -1,5 +1,5 @@
 import { Injectable, Injector, inject, type OnDestroy } from '@angular/core';
-import { ProjectDataService, ProjectDeleteCoordinatorService, ProjectSaveFlightCoordinatorService, RetryQueueService, TaskSyncOperationsService } from '../core-bridge';
+import { ProjectDataService, ProjectDeleteCoordinatorService, ProjectSaveFlightCoordinatorService, RetryQueueService, SyncStateService, TaskSyncOperationsService } from '../core-bridge';
 import { AUTH_CONFIG } from '../config/auth.config';
 import type { Project } from '../models';
 import {
@@ -56,6 +56,7 @@ import {
   createProjectTaskDeleteOperationId,
 } from './project-operation-child-operation-id';
 import { ProjectStateService } from './project-state.service';
+import { doesActiveConflictMatchSnapshot } from './project-operation-conflict-fingerprint';
 import { ToastService } from './toast.service';
 import { UserSessionService } from './user-session.service';
 import { localBackupUiRestoreWriterQuiescence } from './local-backup-ui-restore-writer-quiescence.service';
@@ -71,6 +72,7 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
   private readonly loggerService = inject(LoggerService);
   private readonly logger = this.loggerService.category('ActionQueueProjectProcessors');
   private readonly actionQueue = inject(ActionQueueService);
+  private readonly syncState = inject(SyncStateService, { optional: true });
   private readonly syncWriterLease = inject(ActionQueueSyncWriterLeaseService, { optional: true });
   private readonly taskSyncOps = inject(TaskSyncOperationsService);
   private readonly projectSaveCoordinator = inject(ProjectSaveFlightCoordinatorService);
@@ -142,6 +144,13 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
     );
     this.ownerStorageUnsubscribe = this.actionQueue.subscribeToOwnerStorageLoadStateChanges(() =>
       queueMicrotask(() => this.heldHandoffRecovery.request()));
+    // 前台“已有决策”入口必须复用同一个恢复控制器；仅调用 processQueue
+    // 在 memory-only 租约下会静默跳过 held 交接，用户看到“恢复中”却永远不恢复。
+    const setRecoveryRequester = this.actionQueue.setProjectConflictHandoffRecoveryRequester;
+    if (typeof setRecoveryRequester === 'function') {
+      setRecoveryRequester.call(this.actionQueue, () =>
+        queueMicrotask(() => this.heldHandoffRecovery.request()));
+    }
     this.processorsInitialized = true;
     queueMicrotask(() => this.heldHandoffRecovery.request());
   }
@@ -167,6 +176,30 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
     }
 
     this.logger.error(`${actionType} 异常`, { error, ...context });
+  }
+
+  private async clearMatchingActiveConflict(action: QueuedAction, context: ProjectMutationContext): Promise<void> {
+    const record = (action.payload as ProjectPayload).conflictHandoff?.conflictRecord;
+    if (!record || record.ownerUserId !== context.ownerUserId
+      || record.projectId !== context.projectId || !this.isProjectHandoffFenceCurrent({
+      action, resolvedProject: (action.payload as ProjectPayload).project, ...context,
+    })) return;
+    // A completed decision may have promoted late evidence into a new conflict.
+    // Do not clear that replacement merely because the old active view still matches.
+    const remaining = await this.conflictStorage.getConflict(context.projectId).catch(() => undefined);
+    if (remaining !== null || !this.isProjectHandoffFenceCurrent({
+      action, resolvedProject: (action.payload as ProjectPayload).project, ...context,
+    })) return;
+    const current = this.syncState?.syncState().conflictData ?? null;
+    if (doesActiveConflictMatchSnapshot(current, {
+      projectId: record.projectId,
+      conflictedAt: record.conflictedAt,
+      local: record.localProject,
+      remote: record.remoteProject,
+      pendingTaskDeleteIds: record.pendingTaskDeleteIds,
+      pendingTaskDeleteBaseUpdatedAtMap: record.pendingTaskDeleteBaseUpdatedAtMap,
+      operationConflicts: record.operationConflicts,
+    })) this.syncState?.clearConflict();
   }
 
   private markRemoteActionSuccess(actionId: string): true { this.actionQueue.markActionSyncedRemotely(actionId); return true; }
@@ -551,7 +584,11 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
       settle: fence => this.settleProjectConflictHandoff({
         action, resolvedProject: payload.project, ...mutationContext,
       }, fence),
-      complete: () => this.markRemoteActionSuccess(action.id),
+      complete: async () => {
+        this.markRemoteActionSuccess(action.id);
+        await this.clearMatchingActiveConflict(action, mutationContext);
+        return true;
+      },
       defer: outcome => this.actionQueue.deferRetry(buildProjectProcessorRetryErrorPure(
         new Error(`project conflict local handoff ${outcome}`),
         mutationContext.actionType, mutationContext.projectId,

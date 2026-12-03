@@ -775,6 +775,7 @@ describe('restoreConflictsFromBackup', () => {
       acknowledged: overrides.acknowledged ?? false,
       conflictedFields: overrides.conflictedFields,
       operationConflicts: overrides.operationConflicts,
+      ...overrides,
     };
   }
 
@@ -920,5 +921,51 @@ describe('restoreConflictsFromBackup', () => {
 
     expect(restoredCount).toBe(1);
     expect(savedConflicts).toEqual([conflict]);
+  });
+
+  it('保留 handoff 存续期间的晚到与历史证据，恢复后不得丢失', async () => {
+    const savedConflicts: ConflictRecord[] = [];
+    const localTask = createTask();
+    const lateTask = createTask({ title: 'Late task', content: 'late' });
+    const base = createConflict();
+    const conflict = {
+      ...base,
+      localHandoff: {
+        kind: 'resolved-project-conflict', state: 'required', ownerUserId: 'user-1',
+        projectId: 'project-1', actionId: 'action-1', operationId: 'operation-1',
+        payloadDigest: 'payload-1', conflictFingerprint: 'fingerprint-1',
+      },
+      deferredOperationConflicts: [{
+        actionType: 'task:update', entityType: 'task', entityId: 'task-1', projectId: 'project-1',
+        operationId: 'operation-late', localEntity: lateTask,
+        message: 'Late remote task', conflictedAt: '2026-06-18T00:04:00.000Z', reason: 'remote-newer',
+      }],
+      historicalOperationConflicts: [{
+        actionType: 'task:update', entityType: 'task', entityId: 'task-1', projectId: 'project-1',
+        operationId: 'operation-historical', localEntity: localTask,
+        message: 'Older conflict', conflictedAt: '2026-06-18T00:01:00.000Z', reason: 'remote-newer',
+      }],
+      deferredConflictSnapshots: [{
+        conflictedAt: '2026-06-18T00:04:00.000Z', localVersion: 1, localProject: base.localProject,
+      }],
+      retiredLocalHandoffs: [{
+        ownerUserId: 'user-1', projectId: 'project-1', actionId: 'action-old', operationId: 'operation-old',
+        payloadDigest: 'payload-old', conflictFingerprint: 'fingerprint-old', reservationId: 'reservation-old',
+      }],
+    } satisfies ConflictRecord;
+
+    const restoredCount = await restoreConflictsFromBackup(
+      createBackup([conflict], 'user-1'), 'user-1', {
+        saveConflict: async (record) => {
+          savedConflicts.push(record);
+          return true;
+        },
+      },
+    );
+
+    expect(restoredCount).toBe(1);
+    expect(savedConflicts).toEqual([conflict]);
+    expect(savedConflicts[0]?.deferredOperationConflicts?.[0]?.operationId).toBe('operation-late');
+    expect(savedConflicts[0]?.historicalOperationConflicts?.[0]?.operationId).toBe('operation-historical');
   });
 });

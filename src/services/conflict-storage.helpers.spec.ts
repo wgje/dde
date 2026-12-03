@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   LEGACY_UNKNOWN_OWNER_USER_ID,
+  createProjectConflictRecordFingerprint,
   getConflictFallbackKey,
   isConflictRecordVisible,
   mergeConflictRecords,
@@ -8,6 +9,7 @@ import {
   toStoredConflictRecord,
   type ConflictRecord,
 } from './conflict-storage.helpers';
+import { isRestorableConflictRecord } from './import-backup-conversion.helpers';
 
 function createConflictRecord(overrides: Partial<ConflictRecord> = {}): ConflictRecord {
   return {
@@ -149,6 +151,35 @@ describe('conflict storage helpers', () => {
     expect(merged.operationConflicts?.map(conflict => conflict.operationId)).toEqual(['op-task-a']);
   });
 
+  it('preserves every distinct attempt sharing one action id without inventing a snapshot', () => {
+    const existing = createConflictRecord({
+      operationConflicts: [{
+        actionId: 'action-shared',
+        actionType: 'task:update', entityType: 'task', entityId: 'task-a', projectId: 'proj-a',
+        operationId: 'attempt-1', localEntity: { id: 'task-a', content: 'First payload' } as never,
+        message: 'Version conflict', code: 'PROJECT_REMOTE_NEWER',
+        conflictedAt: '2026-03-30T00:05:00.000Z', reason: 'remote-newer',
+      }],
+    });
+    const incoming = createConflictRecord({
+      conflictedAt: '2026-03-30T00:06:00.000Z',
+      operationConflicts: [{
+        actionId: 'action-shared',
+        actionType: 'task:update', entityType: 'task', entityId: 'task-a', projectId: 'proj-a',
+        operationId: 'attempt-2', localEntity: { id: 'task-a', content: 'Second payload' } as never,
+        message: 'Version conflict', code: 'PROJECT_REMOTE_NEWER',
+        conflictedAt: '2026-03-30T00:06:00.000Z', reason: 'remote-newer',
+      }],
+    });
+
+    const merged = mergeConflictRecords(existing, incoming);
+
+    expect(merged.operationConflicts?.map(conflict => conflict.operationId))
+      .toEqual(['attempt-1', 'attempt-2']);
+    expect(merged.remoteSnapshotFresh).toBe(false);
+    expect(merged.remoteProject).toBeUndefined();
+  });
+
   it('preserves an incoming stale remote snapshot as conflict evidence without marking it fresh', () => {
     const existing = createConflictRecord({
       localProject: {
@@ -187,5 +218,185 @@ describe('conflict storage helpers', () => {
       name: 'Fallback remote evidence',
     }));
     expect(merged.remoteVersion).toBe(9);
+  });
+
+  it('freezes a pending handoff identity and defers newly arriving conflict evidence', () => {
+    const operationOne = {
+      actionId: 'action-task-a', actionType: 'task:update' as const,
+      entityType: 'task' as const, entityId: 'task-a', projectId: 'proj-a',
+      operationId: 'operation-1', localEntity: { id: 'task-a', content: 'Local' } as never,
+      message: 'Task conflict', code: 'TASK_REMOTE_NEWER',
+      conflictedAt: '2026-03-30T00:00:00.000Z', reason: 'remote-newer' as const,
+    };
+    const frozenLocalProject = {
+      id: 'proj-a', name: 'Decision local', tasks: [], connections: [],
+    } as never;
+    const frozenRemoteProject = {
+      id: 'proj-a', name: 'Decision remote', tasks: [], connections: [],
+    } as never;
+    const baseRecord = createConflictRecord({
+      localProject: frozenLocalProject,
+      remoteProject: frozenRemoteProject,
+      remoteSnapshotFresh: true,
+      remoteVersion: 4,
+      conflictedAt: '2026-03-30T00:00:00.000Z',
+      localVersion: 2,
+      pendingTaskDeleteIds: ['task-deleted'],
+      pendingTaskDeleteBaseUpdatedAtMap: { 'task-deleted': '2026-03-29T00:00:00.000Z' },
+      operationConflicts: [operationOne],
+    });
+    const fingerprint = createProjectConflictRecordFingerprint(baseRecord);
+    const existing = createConflictRecord({
+      ...baseRecord,
+      localHandoff: {
+        kind: 'resolved-project-conflict', state: 'required', ownerUserId: 'user-a',
+        projectId: 'proj-a', actionId: 'action-decision', operationId: 'operation-decision',
+        payloadDigest: 'payload-decision', conflictFingerprint: fingerprint,
+      },
+    });
+
+    const merged = mergeConflictRecords(existing, createConflictRecord({
+      localProject: { id: 'proj-a', name: 'Late local edit', tasks: [], connections: [] } as never,
+      remoteProject: { id: 'proj-a', name: 'Late remote', tasks: [], connections: [] } as never,
+      remoteSnapshotFresh: true,
+      remoteVersion: 9,
+      conflictedAt: '2026-03-30T00:10:00.000Z',
+      localVersion: 5,
+      operationConflicts: [
+        operationOne,
+        { ...operationOne, actionId: 'action-task-b', operationId: 'operation-2', conflictedAt: '2026-03-30T00:10:00.000Z' },
+      ],
+    }));
+
+    expect(merged.conflictedAt).toBe('2026-03-30T00:00:00.000Z');
+    expect(merged.localVersion).toBe(2);
+    expect(merged.remoteVersion).toBe(4);
+    expect(merged.localProject).toBe(frozenLocalProject);
+    expect(merged.remoteProject).toBe(frozenRemoteProject);
+    expect(merged.remoteSnapshotFresh).toBe(true);
+    expect(merged.pendingTaskDeleteIds).toEqual(['task-deleted']);
+    expect(merged.operationConflicts?.map(conflict => conflict.operationId)).toEqual(['operation-1']);
+    expect(merged.deferredOperationConflicts?.map(conflict => conflict.operationId))
+      .toEqual(['operation-2']);
+    expect(createProjectConflictRecordFingerprint(merged)).toBe(fingerprint);
+  });
+
+  it('does not let a late stale snapshot downgrade a completed handoff', () => {
+    const completedRecord = createConflictRecord({
+      remoteProject: { id: 'proj-a', name: 'Decision remote', tasks: [], connections: [] } as never,
+      remoteSnapshotFresh: true,
+      remoteVersion: 6,
+      conflictedAt: '2026-03-30T00:00:00.000Z',
+      localVersion: 3,
+    });
+    const fingerprint = createProjectConflictRecordFingerprint(completedRecord);
+    const existing = createConflictRecord({
+      ...completedRecord,
+      localHandoff: {
+        kind: 'resolved-project-conflict', state: 'complete', ownerUserId: 'user-a',
+        projectId: 'proj-a', actionId: 'action-decision', operationId: 'operation-decision',
+        payloadDigest: 'payload-decision', conflictFingerprint: fingerprint,
+        reservationId: 'reservation-decision', reservedAt: '2026-03-30T00:01:00.000Z',
+        effectsAppliedAt: '2026-03-30T00:02:00.000Z', completedAt: '2026-03-30T00:03:00.000Z',
+      },
+    });
+
+    const merged = mergeConflictRecords(existing, createConflictRecord({
+      remoteProject: { id: 'proj-a', name: 'Stale remote', tasks: [], connections: [] } as never,
+      remoteSnapshotFresh: false,
+      remoteVersion: 1,
+      conflictedAt: '2026-03-29T00:00:00.000Z',
+      localVersion: 1,
+      operationConflicts: [{
+        actionType: 'task:update', entityType: 'task', entityId: 'task-a', projectId: 'proj-a',
+        operationId: 'operation-late', localEntity: { id: 'task-a', content: 'Late' } as never,
+        message: 'Late conflict', conflictedAt: '2026-03-30T00:20:00.000Z', reason: 'remote-newer',
+      }],
+    }));
+
+    expect(merged.remoteVersion).toBe(6);
+    expect(merged.localVersion).toBe(3);
+    expect(merged.conflictedAt).toBe('2026-03-30T00:00:00.000Z');
+    expect(merged.localHandoff?.state).toBe('complete');
+    expect(createProjectConflictRecordFingerprint(merged)).toBe(fingerprint);
+    expect(merged.deferredOperationConflicts?.map(conflict => conflict.operationId)).toEqual(['operation-late']);
+  });
+
+  it('keeps deferred evidence out of the persisted conflict fingerprint', () => {
+    const record = createConflictRecord({
+      operationConflicts: [{
+        actionType: 'task:update', entityType: 'task', entityId: 'task-a', projectId: 'proj-a',
+        operationId: 'operation-1', localEntity: { id: 'task-a', content: 'Local' } as never,
+        message: 'Task conflict', conflictedAt: '2026-03-30T00:00:00.000Z', reason: 'remote-newer',
+      }],
+    });
+
+    expect(createProjectConflictRecordFingerprint({
+      ...record,
+      deferredOperationConflicts: [{
+        actionType: 'task:update', entityType: 'task', entityId: 'task-b', projectId: 'proj-a',
+        operationId: 'operation-deferred', localEntity: { id: 'task-b', content: 'Deferred' } as never,
+        message: 'Deferred conflict', conflictedAt: '2026-03-30T00:30:00.000Z', reason: 'remote-newer',
+      }],
+    })).toBe(createProjectConflictRecordFingerprint(record));
+  });
+
+  it('still lets a newer record win when no handoff is pending', () => {
+    const existing = createConflictRecord({
+      conflictedAt: '2026-03-30T00:00:00.000Z', localVersion: 1,
+    });
+    const incoming = createConflictRecord({
+      conflictedAt: '2026-03-31T00:00:00.000Z', localVersion: 2,
+    });
+
+    const merged = mergeConflictRecords(existing, incoming);
+
+    expect(merged.conflictedAt).toBe('2026-03-31T00:00:00.000Z');
+    expect(merged.localVersion).toBe(2);
+    expect(merged.deferredOperationConflicts).toBeUndefined();
+  });
+
+  it('keeps a legacy fingerprint byte-identical even with multiple operation attempts', () => {
+    // 模拟已在生产持久化的旧记录：指纹由当时的排序规则生成。
+    const legacyRecord = createConflictRecord({
+      operationConflicts: [
+        {
+          actionType: 'task:update', entityType: 'task', entityId: 'task-b', projectId: 'proj-a',
+          operationId: 'zzz-attempt', localEntity: { id: 'task-b', content: 'B' } as never,
+          message: 'Conflict B', conflictedAt: '2026-03-30T00:02:00.000Z', reason: 'remote-newer',
+        },
+        {
+          actionType: 'task:update', entityType: 'task', entityId: 'task-a', projectId: 'proj-a',
+          operationId: 'aaa-attempt', localEntity: { id: 'task-a', content: 'A' } as never,
+          message: 'Conflict A', conflictedAt: '2026-03-30T00:01:00.000Z', reason: 'remote-newer',
+        },
+      ],
+    });
+    const legacyFingerprint = createProjectConflictRecordFingerprint(legacyRecord);
+
+    const merged = mergeConflictRecords(
+      { ...legacyRecord, localHandoff: {
+        kind: 'resolved-project-conflict', state: 'reserved', ownerUserId: 'user-a',
+        projectId: 'proj-a', actionId: 'action-decision', operationId: 'operation-decision',
+        payloadDigest: 'payload-decision', conflictFingerprint: legacyFingerprint,
+        reservationId: 'reservation', reservedAt: '2026-03-30T00:03:00.000Z',
+      } },
+      createConflictRecord({ conflictedAt: '2026-03-30T00:09:00.000Z', localVersion: 5 }),
+    );
+
+    expect(createProjectConflictRecordFingerprint(merged)).toBe(legacyFingerprint);
+  });
+
+  it('accepts deferred evidence in the backup restore schema', () => {
+    const record: ConflictRecord = {
+      ...createConflictRecord(),
+      deferredOperationConflicts: [{
+        actionType: 'task:update', entityType: 'task', entityId: 'task-a', projectId: 'proj-a',
+        operationId: 'operation-deferred', localEntity: { id: 'task-a', content: 'Deferred' } as never,
+        message: 'Deferred conflict', conflictedAt: '2026-03-30T00:30:00.000Z', reason: 'remote-newer',
+      }],
+    };
+
+    expect(isRestorableConflictRecord(JSON.parse(JSON.stringify(record)) as unknown, 'user-a')).toBe(true);
   });
 });

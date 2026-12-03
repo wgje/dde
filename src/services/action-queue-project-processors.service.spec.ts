@@ -72,6 +72,8 @@ describe('ActionQueueProjectProcessorsService', () => {
     removeCompletedLocalHandoffStrictlyForOwner: vi.fn().mockResolvedValue({ status: 'committed' }),
     settleResolvedProjectDeadLetters: vi.fn().mockResolvedValue(true),
     processQueue: vi.fn().mockResolvedValue(undefined),
+    setProjectConflictHandoffRecoveryRequester: vi.fn(),
+    requestProjectConflictHandoffRecovery: vi.fn(() => true),
   };
   const logger = { warn: vi.fn(), error: vi.fn(), info: vi.fn(), debug: vi.fn() };
   const projectSave = { save: vi.fn() };
@@ -99,6 +101,7 @@ describe('ActionQueueProjectProcessorsService', () => {
     isSessionContextCurrent: vi.fn(() => true),
   };
   const conflictStorage = {
+    getConflict: vi.fn().mockResolvedValue(null),
     saveConflict: vi.fn().mockResolvedValue(true),
     persistProjectConflictLocalHandoffRequirement: vi.fn().mockResolvedValue({ status: 'committed' }),
     reserveProjectConflictLocalHandoff: vi.fn(async (input): Promise<ProjectConflictLocalHandoffReservationResult> => ({
@@ -107,6 +110,10 @@ describe('ActionQueueProjectProcessorsService', () => {
     verifyProjectConflictLocalHandoffReservation: vi.fn().mockResolvedValue({ status: 'committed' }),
     advanceProjectConflictLocalHandoff: vi.fn().mockResolvedValue({ status: 'committed' }),
     deleteCompletedProjectConflictLocalHandoff: vi.fn().mockResolvedValue({ status: 'committed' }),
+  };
+  const syncState = {
+    syncState: vi.fn(() => ({ conflictData: null as Record<string, unknown> | null })),
+    clearConflict: vi.fn(),
   };
   const toast = { warning: vi.fn() };
   const directSync = { executeActivatedHandoff: vi.fn() };
@@ -135,6 +142,7 @@ describe('ActionQueueProjectProcessorsService', () => {
         { provide: UserSessionService, useValue: userSession },
         { provide: ConflictStorageService, useValue: conflictStorage },
         { provide: ToastService, useValue: toast },
+        { provide: SyncStateService, useValue: syncState },
         { provide: ProjectConflictDirectSyncService, useFactory: resolveDirectSync },
         ...overrides,
       ],
@@ -231,6 +239,7 @@ describe('ActionQueueProjectProcessorsService', () => {
     retryQueue.removeByProjectIdDurablyForOwner.mockResolvedValue(true);
     retryQueue.findItemForOwner.mockReturnValue(null);
     directSync.executeActivatedHandoff.mockResolvedValue({ status: 'applied' });
+    syncState.syncState.mockReturnValue({ conflictData: null });
     setup();
     await flushRecoveryMicrotasks();
   });
@@ -763,6 +772,70 @@ describe('ActionQueueProjectProcessorsService', () => {
     );
   });
 
+  it('clears only the completed handoff active conflict after exact cleanup', async () => {
+    const project = createProject({ id: 'proj-handoff-active' });
+    const record = conflictRecord(project, true);
+    const action = projectAction('update', project, {
+      id: 'action-active', operationId: 'operation-active', syncState: 'pending_sync',
+      payload: { project, sourceUserId: 'user-1', conflictHandoff: { conflictRecord: record } },
+      localHandoff: {
+        kind: 'resolved-project-conflict', state: 'required', ownerUserId: 'user-1',
+        projectId: project.id, actionId: 'action-active', operationId: 'operation-active',
+        payloadDigest: 'payload-active', conflictFingerprint: 'fingerprint-active',
+      },
+    });
+    syncState.syncState.mockReturnValue({ conflictData: {
+      projectId: project.id, conflictedAt: record.conflictedAt, local: record.localProject,
+      remote: record.remoteProject, pendingTaskDeleteIds: record.pendingTaskDeleteIds,
+      operationConflicts: record.operationConflicts,
+    } });
+    await expect(processor('project:update')(action, { leaseSignal: new AbortController().signal }))
+      .resolves.toBe(true);
+    expect(syncState.clearConflict).toHaveBeenCalledOnce();
+  });
+
+  it('retains a replacement active conflict after completion', async () => {
+    const project = createProject({ id: 'proj-handoff-replacement' });
+    const record = conflictRecord(project, true);
+    const action = projectAction('update', project, {
+      id: 'action-replacement', operationId: 'operation-replacement', syncState: 'pending_sync',
+      payload: { project, sourceUserId: 'user-1', conflictHandoff: { conflictRecord: record } },
+      localHandoff: {
+        kind: 'resolved-project-conflict', state: 'required', ownerUserId: 'user-1',
+        projectId: project.id, actionId: 'action-replacement', operationId: 'operation-replacement',
+        payloadDigest: 'payload-replacement', conflictFingerprint: 'fingerprint-replacement',
+      },
+    });
+    syncState.syncState.mockReturnValue({ conflictData: {
+      projectId: project.id, conflictedAt: '2026-07-29T00:00:00.001Z',
+      local: record.localProject, remote: record.remoteProject,
+    } });
+    await expect(processor('project:update')(action, { leaseSignal: new AbortController().signal }))
+      .resolves.toBe(true);
+    expect(syncState.clearConflict).not.toHaveBeenCalled();
+  });
+
+  it('retains an active conflict owned by a different user after a stale completion', async () => {
+    auth.currentUserId.mockReturnValue('user-2');
+    const project = createProject({ id: 'proj-handoff-stale-owner' });
+    const record = conflictRecord(project, true);
+    const action = projectAction('update', project, {
+      id: 'action-stale-owner', operationId: 'operation-stale-owner', syncState: 'pending_sync',
+      payload: { project, sourceUserId: 'user-1', conflictHandoff: { conflictRecord: record } },
+      localHandoff: {
+        kind: 'resolved-project-conflict', state: 'required', ownerUserId: 'user-1',
+        projectId: project.id, actionId: 'action-stale-owner', operationId: 'operation-stale-owner',
+        payloadDigest: 'payload-stale-owner', conflictFingerprint: 'fingerprint-stale-owner',
+      },
+    });
+    syncState.syncState.mockReturnValue({ conflictData: {
+      projectId: project.id, conflictedAt: record.conflictedAt,
+      local: record.localProject, remote: record.remoteProject,
+    } });
+    await processor('project:update')(action, { leaseSignal: new AbortController().signal });
+    expect(syncState.clearConflict).not.toHaveBeenCalled();
+  });
+
   it('project:update canonical complete handoff performs strict cleanup without direct replay', async () => {
     const action = handoffAction(createProject({ id: 'proj-handoff-complete' }));
     const handoff = action.localHandoff;
@@ -781,6 +854,26 @@ describe('ActionQueueProjectProcessorsService', () => {
     expect(projectData.saveOfflineSnapshotAndWait).not.toHaveBeenCalled();
     expect(projectState.updateProjects).not.toHaveBeenCalled();
     expect(actionQueue.removeCompletedLocalHandoffStrictlyForOwner).toHaveBeenCalledOnce();
+  });
+
+  it('clears matching active conflict on canonical complete recovery when the reservation is already missing', async () => {
+    const project = createProject({ id: 'proj-handoff-complete-active' });
+    const action = handoffAction(project);
+    const handoff = action.localHandoff!;
+    handoff.state = 'complete';
+    handoff.payloadDigest = createProjectConflictHandoffPayloadDigest(action.payload);
+    handoff.reservationId = createProjectConflictHandoffReservationId(
+      action.operationId, handoff.payloadDigest, handoff.conflictFingerprint,
+    );
+    const record = action.payload.conflictHandoff!.conflictRecord;
+    conflictStorage.reserveProjectConflictLocalHandoff.mockResolvedValueOnce({ status: 'missing' });
+    syncState.syncState.mockReturnValue({ conflictData: {
+      projectId: project.id, conflictedAt: record.conflictedAt,
+      local: record.localProject, remote: record.remoteProject,
+    } });
+    await expect(processor('project:update')(action, { leaseSignal: new AbortController().signal }))
+      .resolves.toBe(true);
+    expect(syncState.clearConflict).toHaveBeenCalledOnce();
   });
 
   it('project:update noncanonical complete handoff cannot replay or remove', async () => {

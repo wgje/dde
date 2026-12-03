@@ -75,6 +75,8 @@ const mockLoggerService = { category: vi.fn(() => mockLoggerCategory) };
 
 export const mockActionQueueService = {
   registerProcessor: vi.fn(),
+  setProjectConflictHandoffRecoveryRequester: vi.fn(),
+  requestProjectConflictHandoffRecovery: vi.fn(() => true),
   setQueueProcessCallbacks: vi.fn(),
   markActionSyncedRemotely: vi.fn(),
   markActionResolvedWithoutRemote: vi.fn(),
