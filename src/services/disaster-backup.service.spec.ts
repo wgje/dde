@@ -433,10 +433,10 @@ describe('DisasterBackupService', () => {
     expect(evidence?.[0]).toMatchObject({ losingOperationId: 'backup-losing', winningOperationId: 'backup-winning', evidence: { losingValue: 'losing', winningValue: 'winning' } });
   });
 
-  it('exports pending and historical handoff evidence with exact retirement identity', async () => {
+  it('exports acknowledged and pending handoff evidence with exact retirement identity', async () => {
     const localProject = createProject();
     const conflict = { projectId: localProject.id, ownerUserId: 'user-1', localProject,
-      localVersion: 1, conflictedAt: '2026-12-03T00:00:00.000Z', reason: 'version_mismatch',
+      localVersion: 1, conflictedAt: '2026-12-03T00:00:00.000Z', reason: 'version_mismatch', acknowledged: true,
       deferredConflictSnapshots: [{ localProject: { ...localProject, name: 'Late unsent edit' },
         localVersion: 2, conflictedAt: '2026-12-03T00:01:00.000Z' }],
       historicalConflictSnapshots: [{ localProject: { ...localProject, name: 'Earlier retained edit' },

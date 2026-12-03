@@ -248,6 +248,102 @@ describe('durable handoff with late evidence (real IndexedDB)', () => {
     expect(current.localHandoff).toBeUndefined();
     expect(current.localProject.name).toBe('Current late edit');
   });
+  it('does not resurrect a retired decision from a stale localStorage mirror', async () => {
+    const { identity } = await beginDecision();
+    const fallbackKey = `nanoflow.conflict.${owner}.${projectId}`;
+    const staleMirror = await service.getConflict(projectId);
+    expect(staleMirror?.localHandoff).toBeTruthy();
+
+    await service.reserveProjectConflictLocalHandoff({ ...identity, reservationId: 'reservation', reservedAt: timestamp });
+    for (const [expectedState, nextState] of [
+      ['reserved', 'effects-applied'], ['effects-applied', 'complete'],
+    ] as const) {
+      await service.advanceProjectConflictLocalHandoff({ ...identity, reservationId: 'reservation',
+        expectedState, nextState, transitionedAt: timestamp });
+    }
+    await service.deleteCompletedProjectConflictLocalHandoff({ ...identity, reservationId: 'reservation' });
+
+    // 旧标签页（或崩溃前写入的 fallback）残留着带 handoff 的镜像。
+    localStorage.setItem(fallbackKey, JSON.stringify(staleMirror));
+
+    expect(await service.getConflict(projectId)).toBeNull();
+    expect(await service.getAllConflicts()).toEqual([]);
+    const current = await service.getConflict(projectId, { includeResolved: true });
+    expect(current?.localHandoff).toBeUndefined();
+    expect(current?.retiredLocalHandoffs?.length ?? 0).toBeGreaterThan(0);
+  });
+  it('does not overwrite retirement when a fallback promotion races with completion', async () => {
+    vi.spyOn(service as unknown as { refreshConflictCount(): Promise<void> }, 'refreshConflictCount')
+      .mockResolvedValue();
+    const { identity } = await beginDecision();
+    const staleMirror = await service.getConflict(projectId);
+    const fallbackKey = `nanoflow.conflict.${owner}.${projectId}`;
+    localStorage.setItem(fallbackKey, JSON.stringify(staleMirror));
+    const target = service as unknown as {
+      promoteFallbackRecordToIndexedDb(db: IDBDatabase, record: ConflictRecord): Promise<void>;
+    };
+    const promote = target.promoteFallbackRecordToIndexedDb.bind(target);
+    let reached!: () => void;
+    let resume!: () => void;
+    const promotionReached = new Promise<void>(resolve => { reached = resolve; });
+    const completionCommitted = new Promise<void>(resolve => { resume = resolve; });
+    vi.spyOn(target, 'promoteFallbackRecordToIndexedDb').mockImplementationOnce(async (db, record) => {
+      reached();
+      await completionCommitted;
+      await promote(db, record);
+    });
+    const reading = service.getConflict(projectId);
+    await promotionReached;
+    const reservation = { ...identity, reservationId: 'promotion-race', reservedAt: timestamp };
+    await service.reserveProjectConflictLocalHandoff(reservation);
+    for (const [expectedState, nextState] of [
+      ['reserved', 'effects-applied'], ['effects-applied', 'complete'],
+    ] as const) {
+      await service.advanceProjectConflictLocalHandoff({ ...reservation,
+        expectedState, nextState, transitionedAt: timestamp });
+    }
+    await service.deleteCompletedProjectConflictLocalHandoff(reservation);
+    resume();
+    await reading;
+    expect(await service.getConflict(projectId)).toBeNull();
+    expect((await service.getConflict(projectId, { includeResolved: true }))?.retiredLocalHandoffs)
+      .toEqual([expect.objectContaining(identity)]);
+    expect(localStorage.getItem(fallbackKey)).toBeNull();
+  });
+  it('keeps the fallback mirror when its promotion transaction aborts after put success', async () => {
+    vi.spyOn(service as unknown as { refreshConflictCount(): Promise<void> }, 'refreshConflictCount')
+      .mockResolvedValue();
+    await service.saveConflict(conflict());
+    const snapshot = (await service.getConflict(projectId))!;
+    const fallbackKey = `nanoflow.conflict.${owner}.${projectId}`;
+    localStorage.setItem(fallbackKey, JSON.stringify(snapshot));
+    const target = service as unknown as {
+      getDb(): Promise<IDBDatabase>;
+      promoteFallbackRecordToIndexedDb(db: IDBDatabase, record: ConflictRecord): Promise<void>;
+    };
+    const db = await target.getDb();
+    const transaction = db.transaction.bind(db);
+    vi.spyOn(db, 'transaction').mockImplementation(((...args: Parameters<IDBDatabase['transaction']>) => {
+      const tx = transaction(...args);
+      if (args[1] === 'readwrite') {
+        const objectStore = tx.objectStore.bind(tx);
+        vi.spyOn(tx, 'objectStore').mockImplementation(name => {
+          const store = objectStore(name);
+          const put = store.put.bind(store);
+          vi.spyOn(store, 'put').mockImplementation((...putArgs) => {
+            const request = put(...putArgs);
+            request.addEventListener('success', () => tx.abort());
+            return request;
+          });
+          return store;
+        });
+      }
+      return tx;
+    }) as IDBDatabase['transaction']);
+    await target.promoteFallbackRecordToIndexedDb(db, snapshot);
+    expect(localStorage.getItem(fallbackKey)).toBe(JSON.stringify(snapshot));
+    expect((await service.getConflict(projectId))?.localProject.name).toBe(snapshot.localProject.name);
+  });
   it('does not turn timestamp-only re-observations into new unresolved conflicts', async () => {
     const { identity } = await beginDecision();
     for (let index = 1; index <= 20; index += 1) {
@@ -274,5 +370,35 @@ describe('durable handoff with late evidence (real IndexedDB)', () => {
     )] })).toBe(false);
     expect(JSON.stringify(await service.getConflict(projectId))).toBe(before);
     expect(localStorage.getItem(`nanoflow.conflict.${owner}::${projectId}`)).toBeNull();
+  });
+  it('coalesces unchanged late content across new observation timestamps', async () => {
+    await beginDecision();
+    for (let index = 1; index <= 20; index += 1) {
+      await service.saveConflict({ ...conflict('Same later payload'),
+        conflictedAt: `2026-12-03T00:01:${String(index).padStart(2, '0')}.000Z` });
+    }
+    const current = (await service.getConflict(projectId))!;
+    expect(current.deferredConflictSnapshots).toHaveLength(1);
+    expect(current.deferredConflictSnapshots?.[0].conflictedAt).toBe('2026-12-03T00:01:20.000Z');
+  });
+  it('exports acknowledged retirement evidence and reopens genuinely new conflicts', async () => {
+    const { identity } = await beginDecision();
+    const reservation = { ...identity, reservationId: 'reservation', reservedAt: timestamp };
+    await service.reserveProjectConflictLocalHandoff(reservation);
+    for (const [expectedState, nextState] of [
+      ['reserved', 'effects-applied'], ['effects-applied', 'complete'],
+    ] as const) {
+      await service.advanceProjectConflictLocalHandoff({ ...reservation,
+        expectedState, nextState, transitionedAt: timestamp });
+    }
+    await service.deleteCompletedProjectConflictLocalHandoff(reservation);
+    expect(await service.getConflictCount()).toBe(0);
+    const exported = await service.getAllConflicts({ includeResolved: true });
+    expect(exported).toHaveLength(1);
+    expect(exported[0].retiredLocalHandoffs?.[0]).toMatchObject(identity);
+    expect(JSON.parse(JSON.stringify(exported))[0].acknowledged).toBe(true);
+    await service.saveConflict(conflict('Genuinely new pending edit'));
+    expect(await service.getConflictCount()).toBe(1);
+    expect((await service.getConflict(projectId))?.localProject.name).toBe('Genuinely new pending edit');
   });
 });

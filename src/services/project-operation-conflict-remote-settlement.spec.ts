@@ -55,7 +55,10 @@ async function harness() {
     advanceProjectConflictLocalHandoff: vi.fn(input => advanceStoredConflictLocalHandoff(db, 'conflicts', input)),
     deleteCompletedProjectConflictLocalHandoff: vi.fn(input => deleteCompletedStoredConflictLocalHandoff(db, 'conflicts', input)),
   });
-  storage.getConflict.mockImplementation(read);
+  storage.getConflict.mockImplementation(async () => {
+    const record = await read();
+    return record?.acknowledged ? null : record;
+  });
   storage.saveConflict.mockImplementation(async (record: ConflictRecord) => { await write(record); return true; });
   const archiveOptions = { storeName: 'queue-backup', ownerUserId: owner,
     deadLetterId: `dead-letter-backup:${owner}`, archiveRecordId: `focus-conflict-archive:${owner}` };
@@ -133,7 +136,7 @@ describe('remote project choice durable local settlement', () => {
       .toBe(createProjectConflictRecordFingerprint({ ...h.original, remoteSnapshotFresh: false }));
     expect(archive?.projectResolutions?.[0].resolutionEvidence.payloadDigest).toContain('remote-project-selection');
     await expect(decodeFocusConflictArchiveRecord(JSON.parse(JSON.stringify(archive)), owner)).resolves.toEqual(archive);
-    expect(await h.read()).toBeNull();
+    expect(await h.read()).toMatchObject({ acknowledged: true });
     expect(h.mockProjectConflictDirectSync.executeDurably).not.toHaveBeenCalled();
     expect(h.queue.enqueueDurably).not.toHaveBeenCalled();
     expect(h.queue.discardActions).not.toHaveBeenCalled();
@@ -158,7 +161,7 @@ describe('remote project choice durable local settlement', () => {
     }), expect.any(Function));
     expect(h.getProjects()[0].name).toBe('Selected fresh remote');
     expect(h.mockSyncCoordinator.clearActiveConflict).not.toHaveBeenCalled();
-    expect(await h.read()).toBeNull();
+    expect(await h.read()).toMatchObject({ acknowledged: true });
   });
 
   it('does not archive, publish, or clear the original owner conflict if auth changes during snapshot persistence', async () => {
@@ -209,7 +212,7 @@ describe('remote project choice durable local settlement', () => {
     h.mockProjectState.updateProjects(() => [h.local]);
     expect(await h.service.resolveConflict(projectId, 'remote')).toBe(true);
     expect(h.getProjects()[0].name).toBe(h.selected.name);
-    expect(await h.read()).toBeNull();
+    expect(await h.read()).toMatchObject({ acknowledged: true });
   });
 
   it('does not reuse a local decision for a different stored conflict or owner', async () => {

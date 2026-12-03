@@ -1,4 +1,5 @@
 import { assertConflictRecordCapacity, ConflictEvidenceCapacityError } from './conflict-storage-capacity.helpers';
+import { mergeConflictStorageSources } from './conflict-storage-source-merge.helpers';
 /**
  * ConflictStorageService - 冲突数据持久化服务
  *
@@ -45,7 +46,6 @@ import {
   persistStoredConflictLocalHandoffRequirement,
   reserveStoredConflictLocalHandoff,
   resolveConflictOwnerUserId,
-  selectPreferredConflictRecord,
   toStoredConflictRecord,
   type ConflictRecord,
   type AdvanceProjectConflictLocalHandoffInput,
@@ -383,8 +383,11 @@ export class ConflictStorageService {
     input: VerifyProjectConflictLocalHandoffInput,
   ): Promise<ProjectConflictLocalHandoffMutationResult> {
     try {
-      const result = await deleteCompletedStoredConflictLocalHandoff(await this.getDb(), STORE_NAME, input);
-      if (result.status === 'committed') void this.refreshConflictCount();
+      const db = await this.getDb();
+      const result = await deleteCompletedStoredConflictLocalHandoff(db, STORE_NAME, input);
+      if (result.status !== 'committed') return result;
+      // Retirement receipts remain durable/exportable but are excluded from pending views.
+      void this.refreshConflictCount();
       return result;
     } catch {
       return { status: 'storage-failed' };
@@ -395,17 +398,7 @@ export class ConflictStorageService {
     indexedRecord: ConflictRecord | null,
     fallbackRecord: ConflictRecord | null,
   ): ConflictRecord | null {
-    const preferredRecord = selectPreferredConflictRecord(indexedRecord, fallbackRecord);
-    if (!indexedRecord || !fallbackRecord || !preferredRecord) {
-      return preferredRecord;
-    }
-
-    const secondaryRecord = preferredRecord === indexedRecord ? fallbackRecord : indexedRecord;
-    return mergeConflictOperationEvidence(
-      mergeConflictRecords(secondaryRecord, preferredRecord),
-      secondaryRecord,
-      preferredRecord,
-    );
+    return mergeConflictStorageSources(indexedRecord, fallbackRecord);
   }
 
   private readStoredConflictRecord(
@@ -520,7 +513,7 @@ export class ConflictStorageService {
   /**
    * 获取指定项目的冲突数据
    */
-  async getConflict(projectId: string): Promise<ConflictRecord | null> {
+  async getConflict(projectId: string, options: { includeResolved?: boolean } = {}): Promise<ConflictRecord | null> {
     try {
       const db = await this.getDb();
 
@@ -548,18 +541,19 @@ export class ConflictStorageService {
         await this.promoteFallbackRecordToIndexedDb(db, mergedRecord);
       }
 
-      return mergedRecord;
+      return mergedRecord?.acknowledged && !options.includeResolved ? null : mergedRecord;
     } catch (e) {
       this.logger.error('读取冲突数据时发生异常', e);
       // 降级：尝试从 localStorage 读取
-      return this.fallbackLoadFromLocalStorage(projectId);
+      const fallback = this.fallbackLoadFromLocalStorage(projectId);
+      return fallback?.acknowledged && !options.includeResolved ? null : fallback;
     }
   }
 
   /**
    * 获取所有待处理的冲突
    */
-  async getAllConflicts(): Promise<ConflictRecord[]> {
+  async getAllConflicts(options: { includeResolved?: boolean } = {}): Promise<ConflictRecord[]> {
     try {
       const db = await this.getDb();
 
@@ -602,10 +596,10 @@ export class ConflictStorageService {
         );
       }
 
-      return Array.from(mergedRecords.values());
+      return Array.from(mergedRecords.values()).filter(record => options.includeResolved || !record.acknowledged);
     } catch (e) {
       this.logger.error('读取所有冲突数据时发生异常', e);
-      return this.getAllLocalStorageFallback();
+      return this.getAllLocalStorageFallback().filter(record => options.includeResolved || !record.acknowledged);
     }
   }
 
@@ -856,14 +850,9 @@ export class ConflictStorageService {
     const scopedRecord = toStoredConflictRecord(record, ownerUserId);
 
     try {
-      await new Promise<void>((resolve, reject) => {
-        const transaction = db.transaction([STORE_NAME], 'readwrite');
-        const store = transaction.objectStore(STORE_NAME);
-        const request = store.put(scopedRecord);
-
-        request.onsuccess = () => resolve();
-        request.onerror = () => reject(request.error);
-      });
+      // A fallback read is only a candidate preimage. Use the same atomic merge
+      // as saves, and clear the mirror only after transaction.oncomplete.
+      if (!await this.commitConflictRecord(db, scopedRecord, ownerUserId)) return;
 
       this.clearLocalStorageFallback(record.projectId, {
         ownerUserId,

@@ -211,3 +211,7 @@ npm run test:e2e
 - Owner/session fences are rechecked after awaited retirement, and completion reads back remaining conflicts before clearing active state. Quota/access failure remains fail-closed; no queue or business payload is reclaimed.
 
 - Per-record backpressure rejects a conflict record above 8 MiB before any replacement or fallback mirror write. Existing bytes remain intact and capture reports failure, so callers retain the original pending action. This is not automatic export or quota recovery; export/review is required before retrying a genuinely oversized payload. Repeated identical content or timestamp-only observations do not allocate additional project snapshots.
+
+- Retirement keeps an acknowledged durable receipt so an old localStorage mirror cannot resurrect a completed decision. Pending reads/counts omit acknowledged records; safety exports explicitly include them. New actual conflict saves reopen pending status. Identical late snapshot content is coalesced across observation timestamps without dropping distinct edits.
+
+- fallback 提升必须与 save 共用同一 IndexedDB readwrite 事务的重读/合并边界；只有 transaction.oncomplete 后才能清镜像。回归覆盖提升跨 complete 竞态及 put success 后事务 abort，禁止旧镜像覆盖完成凭据。

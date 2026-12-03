@@ -173,6 +173,9 @@ export function mergeConflictRecords(
     return incomingRecord;
   }
 
+  if (isRetiredHandoffSave(incomingRecord, existingRecord)) {
+    return mergeRetiredHandoffSave(incomingRecord, existingRecord);
+  }
   if (isRetiredHandoffSave(existingRecord, incomingRecord)) {
     return mergeRetiredHandoffSave(existingRecord, incomingRecord);
   }
@@ -269,6 +272,7 @@ function mergeUnboundConflictSave(
   return {
     ...existingRecord,
     ...incomingRecord,
+    acknowledged: incomingRecord.acknowledged ?? false,
     retiredLocalHandoffs: existingRecord.retiredLocalHandoffs ?? incomingRecord.retiredLocalHandoffs,
     historicalConflictSnapshots: mergeDeferredConflictSnapshots(
       existingRecord.historicalConflictSnapshots, incomingRecord.historicalConflictSnapshots,
@@ -615,8 +619,43 @@ function releaseCompletedHandoff(
     return { result: { status: 'identity-mismatch' } };
   }
   if (handoff.state !== 'complete') return { result: { status: 'state-mismatch' } };
-  if (!hasDeferredConflictEvidence(record)) return { delete: true, result: { status: 'committed' } };
+  if (!hasDeferredConflictEvidence(record)) {
+    // 普通清理不能杀死碑文：否则旧标签页/fallback 里的同一 handoff 会被
+    // 重新提升为未解决冲突。因此保留已确认的完成凭据及完整原始证据，供导出和恢复。
+    return { record: retiredReceiptRecord(record, input), result: { status: 'committed' } };
+  }
   return { record: releasedRecordWithLateEvidence(record, input), result: { status: 'committed' } };
+}
+
+function retiredReceiptRecord(
+  record: StoredConflictRecord,
+  input: VerifyProjectConflictLocalHandoffInput,
+): StoredConflictRecord {
+  const { localHandoff: _released, ...released } = record;
+  return {
+    ...released,
+    acknowledged: true,
+    operationConflicts: undefined,
+    historicalOperationConflicts: mergeDeferredOperationConflicts(
+      record.historicalOperationConflicts, record.operationConflicts,
+    ),
+    historicalConflictSnapshots: mergeDeferredConflictSnapshots(
+      record.historicalConflictSnapshots, record.deferredConflictSnapshots,
+    ),
+    deferredOperationConflicts: undefined,
+    deferredConflictSnapshots: undefined,
+    retiredLocalHandoffs: [
+      ...(record.retiredLocalHandoffs ?? []).filter(receipt => !(
+        isSameLocalHandoffIdentity(receipt, input) && receipt.reservationId === input.reservationId
+      )),
+      {
+        ownerUserId: input.ownerUserId, projectId: input.projectId,
+        actionId: input.actionId, operationId: input.operationId,
+        payloadDigest: input.payloadDigest, conflictFingerprint: input.conflictFingerprint,
+        reservationId: input.reservationId,
+      },
+    ],
+  };
 }
 
 /**
@@ -633,6 +672,7 @@ function releasedRecordWithLateEvidence(
   return {
     ...released,
     ...(latest ?? {}),
+    acknowledged: false,
     retiredLocalHandoffs: [
       ...(record.retiredLocalHandoffs ?? []).filter(receipt => !(
         isSameLocalHandoffIdentity(receipt, input) && receipt.reservationId === input.reservationId

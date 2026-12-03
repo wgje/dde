@@ -42,7 +42,11 @@ export function mergeDeferredConflictSnapshots(
   for (const snapshot of sources.flatMap(source => (
     source === null || source === undefined ? [] : Array.isArray(source) ? source : [source]
   ))) {
-    snapshots.set(stableStringify(snapshot), snapshot);
+    // Observation time is metadata, not a new project payload.
+    const { conflictedAt: _observedAt, ...content } = snapshot;
+    const key = stableStringify(content);
+    const previous = snapshots.get(key);
+    if (!previous || previous.conflictedAt <= snapshot.conflictedAt) snapshots.set(key, snapshot);
   }
   if (snapshots.size === 0) return undefined;
   // 按到达顺序（sources 为旧->新）稳定升序排列，仅折叠完全相同的重复观测，不截断不同内容的恢复证据。
