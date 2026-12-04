@@ -15,7 +15,7 @@ import { TextTaskCardComponent } from './text-task-card.component';
   imports: [CommonModule, TextTaskCardComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: './text-stage-card.component.html',
-  styleUrl: './text-stage-card.component.css',
+  styleUrls: ['./text-pane-controls.css', './text-stage-card.component.css'],
 })
 export class TextStageCardComponent {
   private readonly projectState = inject(ProjectStateService);

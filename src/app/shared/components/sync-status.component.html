@@ -93,7 +93,7 @@
              [class.animate-pulse]="isSyncing() || pendingCount() > 0">
         </div>
         <!-- 状态文字 -->
-        <span class="text-[11px] text-stone-500 dark:text-stone-400">
+        <span class="text-[11px] leading-4 text-stone-500 dark:text-stone-400">
           @if (isLoadingRemote()) {
             后台同步中...
           } @else if (isSyncing()) {
@@ -305,7 +305,7 @@
 
     <!-- 离线模式提示（安心感设计） -->
     @if (!isOnline()) {
-      <div class="text-[10px] text-sky-600 dark:text-sky-400 bg-sky-50 dark:bg-sky-900/30 px-2 py-1 rounded">
+      <div class="text-[11px] leading-4 text-sky-600 dark:text-sky-400 bg-sky-50 dark:bg-sky-900/30 px-2 py-1 rounded">
         离线模式 · 数据安全，联网后自动同步
       </div>
     } @else if (sessionExpired() || isCloudSyncPaused()) {

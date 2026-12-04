@@ -25,31 +25,39 @@ import type { TaskTouchStartPayload } from './text-view.types';
   imports: [CommonModule, SafeMarkdownPipe],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
-    <section 
-      class="flex-none min-w-0 transition-all duration-300 overflow-hidden"
+    <section
+      class="text-list-section unassigned-section flex-none min-w-0 transition-all duration-300 overflow-hidden"
       [ngClass]="{'mx-4 mt-2 mb-4 max-h-[1000px]': !isMobile() && uiState.isTextSidebarVisible(), 'mx-2 mt-1 mb-2 max-h-[1000px]': isMobile() && uiState.isTextSidebarVisible(), 'max-h-0 opacity-0 m-0 p-0 border-none pointer-events-none': !uiState.isTextSidebarVisible()}">
       
-      <div class="px-2 pb-1 rounded-xl bg-retro-teal/10 dark:bg-retro-teal/5 border border-retro-teal/30 dark:border-retro-teal/20">
+      <div class="text-list-surface px-2 pb-1 rounded-xl bg-retro-teal/10 dark:bg-retro-teal/5 border border-retro-teal/30 dark:border-retro-teal/20">
         <header 
           (click)="uiState.toggleTextUnassignedOpen(); $event.stopPropagation()"
-          class="py-2 cursor-pointer flex justify-between items-center group select-none touch-manipulation"
+          [attr.aria-expanded]="uiState.isTextUnassignedOpen()"
+          class="text-list-heading unassigned-heading py-2 cursor-pointer flex justify-between items-center group select-none touch-manipulation"
           style="-webkit-tap-highlight-color: transparent;">
           <span class="font-bold text-retro-dark dark:text-stone-200 flex items-center gap-2 tracking-tight pointer-events-none"
                 [ngClass]="{'text-sm': !isMobile(), 'text-xs': isMobile()}">
-            <span class="w-1.5 h-1.5 rounded-full bg-retro-teal shadow-[0_0_6px_rgba(74,140,140,0.4)]"></span>
+            <span class="w-1.5 h-1.5 rounded-full bg-retro-teal "></span>
             待分配
           </span>
           <div class="flex items-center gap-2">
-            <button 
+            <button
               (click)="onCreateClick($event)"
               data-testid="add-task-btn"
-              class="flex items-center gap-1 px-2 py-1 rounded-md border border-retro-teal/50 bg-retro-teal/10 text-retro-teal hover:bg-retro-teal hover:text-white transition-colors"
-              [ngClass]="{'text-xs': !isMobile(), 'text-[10px]': isMobile()}">
-              <span class="text-base leading-none">+</span>
-              新建
+              type="button"
+              class="text-pane-create"
+              >
+              <svg class="h-3.5 w-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false">
+                <path d="M12 5v14M5 12h14" />
+              </svg>
+              <span>新建</span>
             </button>
-            <span class="text-stone-300 dark:text-stone-600 text-xs group-hover:text-stone-500 transition-transform pointer-events-none" 
-                  [class.rotate-180]="!uiState.isTextUnassignedOpen()">▼</span>
+            <span class="pointer-events-none text-pane-disclosure"
+                  aria-hidden="true">
+              <svg class="h-4 w-4 transition-transform" [class.-rotate-90]="!uiState.isTextUnassignedOpen()" viewBox="0 0 24 24" fill="currentColor" focusable="false">
+                <path d="M6.7 9h10.6a.8.8 0 0 1 .6 1.33l-5.3 5.9a.8.8 0 0 1-1.2 0l-5.3-5.9A.8.8 0 0 1 6.7 9Z" />
+              </svg>
+            </span>
           </div>
         </header>
 
@@ -232,8 +240,12 @@ import type { TaskTouchStartPayload } from './text-view.types';
       </div>
     </section>
   `,
+  styleUrls: ['./text-pane-controls.css'],
   styles: [`
-    :host { display: block; }
+    :host { display: block; min-width: 0; }
+    input, textarea { min-width: 0; }
+    button:focus-visible { outline: 2px solid var(--theme-text-dark, #44403c); outline-offset: 2px; }
+    @media (prefers-reduced-motion: reduce) { .text-list-section { transition: none; } .text-list-section .animate-collapse-open { animation: none; } }
     .animate-collapse-open {
       animation: collapse-open 0.25s cubic-bezier(0.4, 0, 0.2, 1);
       transform-origin: top;

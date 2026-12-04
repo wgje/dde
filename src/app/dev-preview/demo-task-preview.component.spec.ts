@@ -119,4 +119,10 @@ describe('DemoTaskPreviewComponent isolated real task cards', () => {
     const view = await render('sidecar-summary');
     expect(view.nativeElement.querySelector('[data-testid="text-task-sidecar-trigger"]')).not.toBeNull();
     expect(view.nativeElement.querySelector('app-text-task-editor')).toBeNull();
-  });});
+  });  it('renders the title field in the real updated editor', async () => {
+    const view = await render('sidecar-expanded');
+    const editor = view.debugElement.query(By.directive(TextTaskEditorComponent));
+    expect(editor).not.toBeNull();
+    expect(view.nativeElement.querySelector('[data-testid="task-title-input"]')).not.toBeNull();
+  });
+});

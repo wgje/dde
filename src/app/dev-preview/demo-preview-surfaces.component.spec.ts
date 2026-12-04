@@ -1,4 +1,6 @@
 import { TestBed } from '@angular/core/testing';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { DemoPreviewSurfacesComponent } from './demo-preview-surfaces.component';
 import { DemoPreviewMemoryService } from './demo-preview-memory.service';
@@ -8,10 +10,6 @@ import { GateService } from '../../services/gate.service';
 
 describe('DemoPreviewSurfacesComponent memory isolation', () => {
   function render(widget: string, state = 'default') {
-    // Angular JIT does not infer input() metadata in this lane; mirror the AOT input mapping.
-    const def = (DemoPreviewSurfacesComponent as unknown as { ɵcmp: { inputs: Record<string, unknown> } }).ɵcmp;
-    def.inputs = { ...def.inputs };
-    for (const name of ['widget', 'state', 'persistentKey']) def.inputs[name] = [name, 1, null];
     TestBed.configureTestingModule({ imports: [DemoPreviewSurfacesComponent] });
     const fixture = TestBed.createComponent(DemoPreviewSurfacesComponent);
     fixture.componentRef.setInput('widget', widget);
@@ -21,44 +19,191 @@ describe('DemoPreviewSurfacesComponent memory isolation', () => {
     fixture.detectChanges();
     return fixture;
   }
-  it('renders the real available appearance settings and updates only local state', () => {
+  it('scopes the parameter grid and neutral setting controls to settings leaves only', () => {
+    for (const leaf of ['appearance', 'focus', 'routines', 'transfer', 'siyuan', 'backup']) {
+      const source = readFileSync(resolve(__dirname, `../shared/modals/settings-modal-${leaf}.component.ts`), 'utf8');
+      expect(source).toContain("styleUrls: ['./settings-section-layout.css']");
+    }
+    const textSource = readFileSync(resolve(__dirname, '../features/text/components/text-stages.component.ts'), 'utf8');
+    expect(textSource).not.toContain('settings-section-layout.css');
+  });
+  it('keeps help taps separate from setting switches in the mobile settings fixture', () => {
+    const fixture = render('settings', 'layout-mobile');
+    const host = fixture.nativeElement as HTMLElement;
+    const section = host.querySelector('app-settings-modal-focus')!;
+    const toggle = section.querySelector('[role="switch"]')!;
+    const before = toggle.getAttribute('aria-checked');
+    (section.querySelector('app-settings-help-label button') as HTMLButtonElement).click();
+    fixture.detectChanges();
+    expect(toggle.getAttribute('aria-checked')).toBe(before);
+    expect(section.querySelector('app-settings-help-label button')?.getAttribute('aria-expanded')).toBe('true');
+  });
+  it('renders the real appearance settings and updates only its local state', () => {
     const fixture = render('settings');
     expect(fixture.nativeElement.querySelector('app-settings-modal-appearance')).not.toBeNull();
     const darkButton = Array.from(fixture.nativeElement.querySelectorAll('button')).find(button => (button as HTMLElement).textContent?.includes('深色')) as HTMLButtonElement;
     darkButton.click(); fixture.detectChanges();
     expect(fixture.componentInstance.colorMode()).toBe('dark');
-    fixture.destroy();
   });
-  it('renders the real status HUD with isolated in-memory engine providers', () => {
+  it('renders the real status HUD using memory providers instead of root services', () => {
     const fixture = render('status');
     const memory = fixture.debugElement.injector.get(DemoPreviewMemoryService);
     expect(fixture.debugElement.injector.get(DockEngineService)).toBe(memory);
     expect(fixture.nativeElement.querySelector('app-dock-status-machine')).not.toBeNull();
     expect(fixture.nativeElement.textContent).toContain('正在写方案');
-    fixture.destroy();
   });
-  it('renders the real Gate card and daily task without root services', () => {
-    const gate = render('gate');
-    expect(gate.debugElement.injector.get(GateService)).toBe(gate.componentInstance.memory);
-    expect(gate.nativeElement.textContent).toContain('记下一个想法');
-    gate.destroy(); TestBed.resetTestingModule();
-    const daily = render('daily', 'daily');
-    expect(daily.nativeElement.querySelector('app-dock-daily-slot')).not.toBeNull();
-    daily.destroy();
+  it('renders the real Gate card with local virtual content', () => {
+    const fixture = render('gate');
+    expect(fixture.debugElement.injector.get(GateService)).toBe(fixture.componentInstance.memory);
+    expect(fixture.nativeElement.textContent).toContain('记下一个想法');
   });
-  it('restores only virtual deleted-task data using memory project state', async () => {
+  it('restores a virtual deleted task without root project state', async () => {
     const fixture = render('recovery');
     const memory = fixture.componentInstance.memory;
     expect(fixture.debugElement.injector.get(ProjectStateService)).toBe(memory);
+    expect(fixture.nativeElement.querySelector('app-trash-modal')).not.toBeNull();
+    const deleted = memory.deletedTasks()[0];
     const restore = fixture.nativeElement.querySelector('button[title="恢复任务"]') as HTMLButtonElement;
-    expect(restore).not.toBeNull(); restore.click(); await fixture.whenStable(); fixture.detectChanges();
-    expect(memory.deletedTasks()).toHaveLength(0); fixture.destroy();
+    expect(restore).not.toBeNull();
+    restore.click();
+    await fixture.whenStable();
+    fixture.detectChanges();
+    expect(memory.deletedTasks()).toHaveLength(0);
   });
-  it('does not read or write browser Storage in direct-preview mode', () => {
-    const read = vi.spyOn(Storage.prototype, 'getItem'); const write = vi.spyOn(Storage.prototype, 'setItem');
+  it('supports the registry aliases and a ready-made restored result', () => {
+    const fixture = render('recovery', 'restored');
+    expect(fixture.componentInstance.memory.deletedTasks()).toHaveLength(0);
+    expect(fixture.componentInstance.memory.tasks().some(task => task.title === '待恢复的演示任务' && !task.deletedAt)).toBe(true);
+  });
+  it('renders real daily-slot actions and changes only local progress', async () => {
+    const fixture = render('focus', 'daily');
+    expect(fixture.nativeElement.querySelector('app-dock-daily-slot')).not.toBeNull();
+    const complete = fixture.nativeElement.querySelector('button[aria-label="完成日常任务: 喝一杯水"]') as HTMLButtonElement;
+    expect(complete).not.toBeNull();
+    complete.click(); await fixture.whenStable(); fixture.detectChanges();
+    expect(fixture.componentInstance.memory.availableDailySlots()[0].todayCompletedCount).toBe(2);
+  });
+  it('shows daily-completed result without issuing a completion action', () => {
+    const fixture = render('focus', 'daily-completed');
+    expect(fixture.componentInstance.memory.availableDailySlots()[0].todayCompletedCount).toBe(3);
+    expect(fixture.nativeElement.querySelector('button[aria-label="完成日常任务: 喝一杯水"]')).toBeNull();
+  });
+  it('mounts real fragment scene and daily tasks within a contained surface', () => {
+    const fixture = render('focus', 'fragment');
+    expect(fixture.nativeElement.querySelector('app-dock-focus-scene')).not.toBeNull();
+    expect(fixture.nativeElement.querySelector('app-dock-daily-slot')).not.toBeNull();
+  });
+  it('uses extracted real focus preference switches with local state', () => {
+    const fixture = render('settings', 'focus');
+    const toggle = fixture.nativeElement.querySelector('[data-testid="settings-gate-toggle"]') as HTMLButtonElement;
+    toggle.click(); fixture.detectChanges();
+    expect(fixture.componentInstance.focusPreferences().gateEnabled).toBe(false);
+  });
+  it('uses extracted real routine controls with local progress', async () => {
+    const fixture = render('settings', 'routines');
+    const button = Array.from(fixture.nativeElement.querySelectorAll('button')).find(button => (button as HTMLElement).textContent?.includes('计 1 次')) as HTMLButtonElement;
+    button.click(); await fixture.whenStable(); fixture.detectChanges();
+    expect(fixture.componentInstance.memory.availableDailySlots()[0].todayCompletedCount).toBe(2);
+  });
+  it('does not read or write Storage in the default direct-preview mode', () => {
+    const read = vi.spyOn(Storage.prototype, 'getItem');
+    const write = vi.spyOn(Storage.prototype, 'setItem');
     read.mockClear(); write.mockClear();
-    const fixture = render('settings');
+    const fixture = render('settings', 'focus');
     expect(read).not.toHaveBeenCalled(); expect(write).not.toHaveBeenCalled();
     fixture.destroy(); read.mockRestore(); write.mockRestore();
+  });
+  it.each(['layout', 'layout-mobile'])('mounts the full real settings grid at a constrained width (%s)', state => {
+    const read = vi.spyOn(Storage.prototype, 'getItem');
+    const write = vi.spyOn(Storage.prototype, 'setItem');
+    const fixture = render('settings', state);
+    const surface = fixture.nativeElement.querySelector('.settings-layout') as HTMLElement;
+    const body = surface.querySelector('[data-testid="settings-modal-preview-body"]') as HTMLElement;
+    const sections = [...body.children].filter((child): child is HTMLElement => child instanceof HTMLElement && child.matches('app-settings-modal-appearance, app-settings-modal-transfer, app-settings-modal-siyuan, app-settings-modal-focus, app-settings-modal-routines, app-settings-modal-backup'));
+    expect(surface.querySelector('[data-testid="settings-modal-preview-header"]')?.textContent).toContain('系统设置');
+    const account = surface.querySelector('[data-testid="settings-preview-account"]') as HTMLElement;
+    const dashboard = surface.querySelector('[data-testid="settings-preview-dashboard"]') as HTMLElement;
+    expect(account.textContent).toContain('预览模式');
+    expect(account.classList.contains('border-b')).toBe(true);
+    expect(account.classList.contains('bg-white')).toBe(false);
+    expect(account.classList.contains('rounded-xl')).toBe(false);
+    expect(dashboard.textContent).toContain('系统仪表盘');
+    expect(dashboard.classList.contains('bg-slate-100/70')).toBe(true);
+    expect(dashboard.classList.contains('border')).toBe(true);
+    expect(dashboard.classList.contains('shadow-sm')).toBe(false);
+    expect(surface.querySelector('[data-testid="settings-modal-preview-footer"]')?.textContent).toContain('完成');
+    expect(body.classList.contains('settings-modal-preview-body')).toBe(true);
+    expect(sections.map(section => section.tagName.toLowerCase())).toEqual([
+      'app-settings-modal-appearance', 'app-settings-modal-transfer', 'app-settings-modal-siyuan',
+      'app-settings-modal-focus', 'app-settings-modal-routines', 'app-settings-modal-backup',
+    ]);
+    expect(surface.classList.contains('settings-layout-mobile')).toBe(state === 'layout-mobile');
+    expect(fixture.nativeElement.querySelectorAll('app-settings-modal-appearance, app-settings-modal-transfer, app-settings-modal-siyuan, app-settings-modal-focus, app-settings-modal-routines, app-settings-modal-backup')).toHaveLength(6);
+    for (const host of sections) {
+      const section = host.querySelector(':scope > section') as HTMLElement;
+      const contents = section.querySelector(':scope > .settings-section-body') as HTMLElement;
+      expect(section.classList.contains('settings-section')).toBe(true);
+      expect(section.classList.contains('border-t')).toBe(true);
+      expect(section.classList.contains('space-y-1')).toBe(true);
+      expect(section.querySelector(':scope > h3')?.classList.contains('text-[11px]')).toBe(true);
+      expect(contents).not.toBeNull();
+      for (const element of [section, contents]) {
+        for (const cardClass of ['bg-white', 'dark:bg-stone-800', 'rounded-xl', 'border', 'shadow-sm']) {
+          expect(element.classList.contains(cardClass)).toBe(false);
+        }
+      }
+    }
+    expect(fixture.nativeElement.querySelectorAll('.settings-transfer-actions')).toHaveLength(3);
+    expect(fixture.nativeElement.querySelector('.settings-routines-add-row')).not.toBeNull();
+    expect(read).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+    fixture.destroy();
+    read.mockRestore(); write.mockRestore();
+  });
+  it('keeps secondary settings copy hidden until a feature name is activated', () => {
+    const fixture = render('settings', 'layout');
+    const labels = [...fixture.nativeElement.querySelectorAll('app-settings-help-label')].slice(0, 4) as HTMLElement[];
+    expect(labels.length).toBeGreaterThanOrEqual(4);
+    expect(labels.every(label => label.querySelector('button')?.getAttribute('aria-expanded') === 'false')).toBe(true);
+    const trigger = labels[1].querySelector('button') as HTMLButtonElement;
+    trigger.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    trigger.click(); fixture.detectChanges();
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+    expect(labels[1].querySelector('[role=\"tooltip\"]')?.getAttribute('aria-hidden')).toBe('false');
+    fixture.destroy();
+  });
+  it('uses the real data-transfer section without opening a file chooser', () => {
+    const fixture = render('settings', 'data');
+    const fileRead = vi.spyOn(HTMLInputElement.prototype, 'click');
+    const button = fixture.nativeElement.querySelector('[data-testid="settings-data-safety-restore"]') as HTMLButtonElement;
+    button.click(); fixture.detectChanges(); TestBed.flushEffects(); fixture.detectChanges();
+    expect(fixture.componentInstance.restoreStep()).toBe('preview');
+    expect(fileRead).not.toHaveBeenCalled();
+    fileRead.mockRestore();
+  });
+  it('walks the real backup section using virtual list and restore state', () => {
+    const fixture = render('settings', 'backup-list');
+    expect(fixture.nativeElement.querySelector('app-settings-modal-backup')).not.toBeNull();
+    expect(fixture.nativeElement.textContent).toContain('2 KB');
+    fixture.componentInstance.selectedBackup.set(0);
+    fixture.componentInstance.backupAction('preview'); fixture.detectChanges();
+    expect(fixture.nativeElement.textContent).toContain('即将恢复');
+    fixture.componentInstance.backupAction('confirm'); fixture.detectChanges();
+    expect(fixture.nativeElement.textContent).toContain('虚拟恢复完成');
+  });
+  it('renders all real SiYuan connection modes without a network request', () => {
+    const fixture = render('settings', 'siyuan-cache');
+    expect(fixture.nativeElement.querySelector('[data-testid="siyuan-base-url-input"]').disabled).toBe(true);
+    fixture.componentInstance.siyuanAction('test'); fixture.detectChanges();
+    expect(fixture.nativeElement.textContent).toContain('没有网络请求');
+  });
+  it('starts a new component with a new baseline and does not retain previous edits', async () => {
+    const first = render('recovery');
+    await first.componentInstance.memory.restoreTask(first.componentInstance.memory.deletedTasks()[0].id);
+    first.destroy();
+    const second = TestBed.createComponent(DemoPreviewSurfacesComponent);
+    expect(second.componentInstance.memory.deletedTasks()).toHaveLength(1);
+    expect(second.componentInstance.memory.projectId).not.toBe(first.componentInstance.memory.projectId);
+    second.destroy();
   });
 });

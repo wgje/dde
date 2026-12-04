@@ -178,6 +178,30 @@ describe('WorkspaceSidebarPanelComponent', () => {
     expect(host.textContent).toContain('示例项目');
   });
 
+  it('keeps sidebar text roles aligned without changing control sizing', () => {
+    const { fixture } = createFixture();
+    const host = fixture.nativeElement as HTMLElement;
+
+    expect(host.querySelector('h1')?.classList.contains('font-semibold')).toBe(true);
+    expect(host.querySelector('h1')?.classList.contains('leading-6')).toBe(true);
+    expect(host.querySelector('[aria-label="搜索项目或任务"]')?.classList.contains('leading-4')).toBe(true);
+    expect(host.querySelector('[aria-label="搜索项目或任务"]')?.classList.contains('placeholder-stone-500')).toBe(true);
+    expect(host.querySelector('[data-testid="workspace-settings-button"]')?.classList.contains('text-stone-500')).toBe(true);
+    expect(host.querySelector('[data-testid="project-item"] span.text-sm')?.classList.contains('leading-5')).toBe(true);
+    expect(host.textContent).toContain('设置');
+    expect(host.textContent).toContain('回收站');
+  });
+  it('keeps the top search field compact and avoids a glowing focus ring', () => {
+    const { fixture } = createFixture();
+    const host = fixture.nativeElement as HTMLElement;
+    const search = host.querySelector('[aria-label="搜索项目或任务"]') as HTMLInputElement;
+    expect(search).not.toBeNull();
+    expect(search.classList.contains('max-w-[240px]')).toBe(true);
+    expect(search.classList.contains('focus:ring-0')).toBe(true);
+    expect(search.classList.contains('focus:ring-2')).toBe(false);
+    expect(search.classList.contains('focus:border-stone-400')).toBe(true);
+  });
+
   it('新建项目按钮转发到 interaction.actions.createNewProject', () => {
     const { fixture, raw } = createFixture();
     const host = fixture.nativeElement as HTMLElement;
