@@ -103,3 +103,22 @@ Relevant source: `src/app/features/parking/components/dock-mobile-drawer.compone
 `src/app/features/parking/parking-dock.component.*`. Focused regression coverage is
 in `src/app/features/parking/components/parking-dock.component.spec.ts` and
 `dock-inline-task-form.component.spec.ts`; production verification remains separate.
+
+
+### Text, sidebar and settings presentation (2026-12-04)
+
+The Text shell uses `TextViewHeaderComponent` for task-scope search. Shared
+`text-pane-controls.css` gives disclosures and create actions a flat treatment;
+filters retain their existing events and mobile sizing. The mobile editor keeps
+secondary actions under More. No sync or authoritative store projection changes.
+
+Settings are presentational leaves (`settings-modal-{focus,routines,transfer,
+siyuan,backup}`) that emit typed events to the existing modal handlers. Feature
+help appears on delayed hover or feature-name activation. Queue-only restore
+continues through the existing `SettingsModalQueueRestoreComponent`; it must not
+be replaced with a project restore confirmation.
+
+Ready, isolated previews are registered under `text-layout/*`, `filters/*`,
+`sidebar/*`, and `settings/*`. Their providers are memory-only; the editor draft
+storage token defaults to the original browser functions in normal workspaces.
+The explicit test token prevents previews from accessing durable user drafts.

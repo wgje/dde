@@ -1,0 +1,237 @@
+      <!-- 本地自动备份 -->
+      @if (available) {
+        <section class="settings-section space-y-1 border-t border-slate-200/70 pt-4 pb-3 dark:border-stone-700">
+          <h3 class="text-[11px] leading-4 font-bold text-slate-800 dark:text-stone-200 px-3">本地增强备份</h3>
+
+          <div class="settings-section-body px-3 py-2 space-y-2">
+            <!-- 状态 1：未授权且无保存的 handle -->
+            @if (!authorized && !hasHandle) {
+              <div class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3">
+                  <div class="flex-1">
+                    <app-settings-help-label class="text-xs font-bold text-amber-900 dark:text-amber-300" label="开启本地自动备份" help="配合坚果云/Dropbox 实现自动同步" />
+                </div>
+                <button
+                  (click)="action.emit('setup')"
+                  class="px-3 py-1.5 bg-amber-500 text-white rounded-lg text-[10px] font-bold hover:bg-amber-600 transition-colors shadow-sm shadow-amber-200">
+                  选择目录
+                </button>
+              </div>
+            }
+
+            <!-- 状态 2 & 3：有保存的目录（可能需要恢复权限，开关打开时自动请求） -->
+            @if (hasHandle) {
+              <div class="space-y-2.5">
+                <div class="flex items-center justify-between bg-white/50 dark:bg-stone-700/50 p-2 rounded-lg border border-amber-100 dark:border-amber-900/50">
+                  <div class="flex items-center gap-2 min-w-0">
+                    @if (authorized) {
+                      <div class="w-6 h-6 rounded bg-green-100 flex items-center justify-center flex-shrink-0">
+                        <svg class="w-3.5 h-3.5 text-green-600" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" /></svg>
+                      </div>
+                    } @else {
+                      <div class="w-6 h-6 rounded bg-amber-100 flex items-center justify-center flex-shrink-0">
+                        <svg class="w-3.5 h-3.5 text-amber-600" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" /></svg>
+                      </div>
+                    }
+                    <div class="min-w-0">
+                      <div class="text-[11px] font-bold text-amber-900 dark:text-amber-300 truncate max-w-[120px]">{{ directoryName }}</div>
+                      @if (authorized) {
+                        <div class="text-[9px] text-green-600 dark:text-green-400">✓ 已授权</div>
+                      } @else if (needsResume) {
+                        <div class="text-[9px] text-amber-600 dark:text-amber-400">需要恢复权限</div>
+                      } @else {
+                        <div class="text-[9px] text-amber-600 dark:text-amber-400">开启备份时自动授权</div>
+                      }
+                    </div>
+                  </div>
+                  <div class="flex items-center gap-1 shrink-0">
+                    @if (needsResume) {
+                      <button (click)="action.emit('resume')" class="text-[10px] font-bold text-amber-700 hover:text-amber-900 px-2">恢复</button>
+                    }
+                    <button (click)="action.emit('revoke')" class="text-[10px] font-bold text-amber-600 hover:text-amber-800 px-2">取消</button>
+                  </div>
+                </div>
+
+                <div class="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5">
+                  <div class="min-w-0">
+                    <app-settings-help-label class="text-[11px] font-semibold text-amber-800 dark:text-amber-300" label="自动定时备份" [help]="'当前默认间隔 ' + intervalLabel" />
+                  </div>
+                  <button
+                    (click)="action.emit('toggle')"
+                    class="relative w-9 h-5 shrink-0 rounded-full transition-colors duration-200"
+                    [class.bg-amber-500]="autoEnabled"
+                    [class.bg-amber-200]="!autoEnabled">
+                    <span
+                      class="absolute top-0.5 left-0.5 w-4 h-4 bg-white rounded-full shadow-sm transform transition-transform duration-200"
+                      [class.translate-x-4]="autoEnabled">
+                    </span>
+                  </button>
+                </div>
+
+                @if (lastBackupTime) {
+                  <div class="text-[9px] text-amber-600/70 dark:text-amber-400/70">
+                    上次备份：{{ lastBackupTime }}
+                  </div>
+                }
+
+                <button
+                  (click)="action.emit('backup')"
+                  [disabled]="backingUp"
+                  class="w-full py-1.5 bg-white dark:bg-stone-700 border border-amber-200 dark:border-amber-700 rounded-lg text-[10px] font-bold text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-900/30 transition-all flex items-center justify-center gap-2 shadow-sm">
+                  @if (backingUp) {
+                    <div class="w-2.5 h-2.5 border-2 border-amber-500 border-t-transparent rounded-full animate-spin"></div>
+                    <span>备份中...</span>
+                  } @else {
+                    <span>立即执行备份</span>
+                  }
+                </button>
+
+                <!-- 从本地备份恢复 -->
+                @if (restoreStep === 'idle') {
+                  <button
+                    (click)="action.emit('restore')"
+                    class="w-full py-1.5 bg-white dark:bg-stone-700 border border-amber-200 dark:border-amber-700 rounded-lg text-[10px] font-bold text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-900/30 transition-all flex items-center justify-center gap-2 shadow-sm">
+                    <svg class="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" /></svg>
+                    <span>从备份恢复</span>
+                  </button>
+                }
+
+                <!-- 恢复流程面板 -->
+                @if (restoreStep !== 'idle') {
+                  <div class="bg-amber-50/80 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded-lg p-2.5 space-y-2">
+                    <div class="flex items-center justify-between">
+                      <span class="text-[10px] font-bold text-amber-800 dark:text-amber-300">从备份恢复</span>
+                      @if (restoreStep !== 'restoring') {
+                        <button (click)="action.emit('cancel')" class="text-[9px] text-amber-600 hover:text-amber-800 dark:text-amber-400 dark:hover:text-amber-200 font-medium">取消</button>
+                      }
+                    </div>
+
+                    <!-- 加载中 -->
+                    @if (restoreStep === 'loading' || restoreStep === 'restoring') {
+                      <div class="flex items-center justify-center gap-2 py-3">
+                        <div class="w-3 h-3 border-2 border-amber-500 border-t-transparent rounded-full animate-spin"></div>
+                        <span class="text-[10px] text-amber-700 dark:text-amber-300">
+                          {{ restoreStep === 'loading' ? '读取备份文件...' : '恢复中，请勿关闭...' }}
+                        </span>
+                      </div>
+                    }
+
+                    <!-- 文件列表 -->
+                    @if (restoreStep === 'list') {
+                      @if (files.length === 0) {
+                        <div class="text-[10px] text-amber-600/80 dark:text-amber-400/80 text-center py-2">备份目录中没有找到备份文件</div>
+                      } @else {
+                        <div class="max-h-[160px] overflow-y-auto space-y-1 custom-scrollbar">
+                          @for (file of files.slice(0, 10); track file.name; let i = $index) {
+                            <button
+                              (click)="selectFile.emit(i)"
+                              class="w-full text-left px-2 py-1.5 rounded text-[10px] transition-colors hover:bg-amber-100 dark:hover:bg-amber-900/40"
+                              [ngClass]="selectedIndex === i ? 'bg-amber-200 dark:bg-amber-800' : ''">
+                              <div class="font-medium text-amber-900 dark:text-amber-200">
+                                {{ formatBackupDate(file.timestamp) }}
+                              </div>
+                              <div class="text-[9px] text-amber-600/80 dark:text-amber-400/70">
+                                {{ formatBackupSize(file.size) }}
+                              </div>
+                            </button>
+                          }
+                        </div>
+                        <button
+                          (click)="action.emit('preview')"
+                          [disabled]="selectedIndex < 0"
+                          class="w-full py-1 rounded text-[10px] font-bold transition-colors"
+                          [ngClass]="selectedIndex >= 0 ? 'bg-amber-500 text-white hover:bg-amber-600' : 'bg-amber-200 text-amber-400 cursor-not-allowed'">
+                          选择此备份
+                        </button>
+                      }
+                    }
+
+                    <!-- 预览确认 -->
+                    @if (restoreStep === 'preview') {
+                      @if (preview; as preview) {
+                        <div class="space-y-2">
+                          <div class="text-[10px] text-amber-800 dark:text-amber-300">即将恢复：</div>
+                          <div class="grid grid-cols-3 gap-1">
+                            <div class="bg-white/60 dark:bg-stone-700/60 rounded px-2 py-1 text-center">
+                              <div class="text-[12px] font-bold text-amber-900 dark:text-amber-200">{{ preview.projects }}</div>
+                              <div class="text-[8px] text-amber-600 dark:text-amber-400">项目</div>
+                            </div>
+                            <div class="bg-white/60 dark:bg-stone-700/60 rounded px-2 py-1 text-center">
+                              <div class="text-[12px] font-bold text-amber-900 dark:text-amber-200">{{ preview.tasks }}</div>
+                              <div class="text-[8px] text-amber-600 dark:text-amber-400">任务</div>
+                            </div>
+                            <div class="bg-white/60 dark:bg-stone-700/60 rounded px-2 py-1 text-center">
+                              <div class="text-[12px] font-bold text-amber-900 dark:text-amber-200">{{ preview.connections }}</div>
+                              <div class="text-[8px] text-amber-600 dark:text-amber-400">连接</div>
+                            </div>
+                          </div>
+                          @if (preview.attachmentUploads > 0 || preview.actionQueue > 0 || preview.retryQueue > 0 || preview.deadLetters > 0 || preview.conflicts > 0 || preview.projectCursors > 0 || preview.lastSyncTime > 0 || preview.replayLog > 0 || preview.lastWriteExplain > 0 || preview.taskTombstones > 0 || preview.connectionTombstones > 0) {
+                            <div class="bg-white/60 dark:bg-stone-700/60 rounded px-2 py-1.5 space-y-1">
+                              <div class="text-[9px] font-bold text-amber-800 dark:text-amber-300">本机待恢复状态</div>
+                              <div class="grid grid-cols-2 gap-x-2 gap-y-1 text-[9px] text-amber-700 dark:text-amber-300">
+                                @if (preview.attachmentUploads > 0) {
+                                  <div>附件上传 {{ preview.attachmentUploads }}</div>
+                                }
+                                @if (preview.actionQueue > 0) {
+                                  <div>待同步 {{ preview.actionQueue }}</div>
+                                }
+                                @if (preview.retryQueue > 0) {
+                                  <div>待重试 {{ preview.retryQueue }}</div>
+                                }
+                                @if (preview.deadLetters > 0) {
+                                  <div>失败记录 {{ preview.deadLetters }}</div>
+                                }
+                                @if (preview.conflicts > 0) {
+                                  <div>冲突副本 {{ preview.conflicts }}</div>
+                                }
+                                @if (preview.projectCursors > 0) {
+                                  <div>项目游标 {{ preview.projectCursors }}</div>
+                                }
+                                @if (preview.lastSyncTime > 0) {
+                                  <div>同步时间快照 {{ preview.lastSyncTime }}</div>
+                                }
+                                @if (preview.replayLog > 0) {
+                                  <div>写入审计 {{ preview.replayLog }}</div>
+                                }
+                                @if (preview.lastWriteExplain > 0) {
+                                  <div>最近写入解释 {{ preview.lastWriteExplain }}</div>
+                                }
+                                @if (preview.taskTombstones > 0) {
+                                  <div>任务删除标记 {{ preview.taskTombstones }}</div>
+                                }
+                                @if (preview.connectionTombstones > 0) {
+                                  <div>连接删除标记 {{ preview.connectionTombstones }}</div>
+                                }
+                              </div>
+                            </div>
+                          }
+                          <div class="text-[9px] text-amber-600/80 dark:text-amber-400/70">⚠️ 以合并方式导入，不会删除现有数据</div>
+                          <div class="flex gap-2">
+                            <button (click)="action.emit('back')" class="flex-1 py-1 bg-white dark:bg-stone-700 border border-amber-200 dark:border-amber-700 rounded text-[10px] font-bold text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-900/30">返回</button>
+                            <button (click)="action.emit('confirm')" class="flex-1 py-1 bg-amber-500 text-white rounded text-[10px] font-bold hover:bg-amber-600">确认恢复</button>
+                          </div>
+                        </div>
+                      }
+                    }
+
+                    <!-- 完成 -->
+                    @if (restoreStep === 'done') {
+                      <div class="text-center py-2 space-y-2">
+                        <div class="text-green-600 dark:text-green-400 text-[10px] font-bold">✓ {{ result }}</div>
+                        <button (click)="action.emit('cancel')" class="text-[10px] text-amber-600 hover:text-amber-800 dark:text-amber-400 font-medium">关闭</button>
+                      </div>
+                    }
+
+                    <!-- 错误 -->
+                    @if (restoreStep === 'error') {
+                      <div class="text-center py-2 space-y-2">
+                        <div class="text-red-600 dark:text-red-400 text-[10px]">{{ error }}</div>
+                        <button (click)="action.emit('cancel')" class="text-[10px] text-amber-600 hover:text-amber-800 dark:text-amber-400 font-medium">关闭</button>
+                      </div>
+                    }
+                  </div>
+                }
+              </div>
+            }
+          </div>
+        </section>
+      }

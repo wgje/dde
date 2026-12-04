@@ -1,0 +1,40 @@
+/* Flat text-pane actions: alignment and typography, not button tiles. */
+.text-pane-disclosure {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 28px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--theme-text, #57534e);
+}
+.text-pane-disclosure svg { width: 16px; height: 16px; transition: transform 130ms ease; }
+header:hover .text-pane-disclosure,
+.stage-disclosure:focus-visible .text-pane-disclosure { color: var(--theme-text-dark, #292524); }
+.text-pane-create {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 4px 12px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--theme-text-dark, #292524);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 20px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.text-pane-create:hover span { text-decoration: underline; text-underline-offset: 4px; }
+.text-pane-flat:not(.text-stage-card) { border-radius: 0; background: transparent; box-shadow: none; border: 0; }
+.text-pane-flat > header,
+.text-pane-flat > .unassigned-heading { border-bottom: 1px solid var(--theme-border, #ddd9ce); }
+@media (prefers-reduced-motion: reduce) { .text-pane-disclosure svg { transition: none; } }

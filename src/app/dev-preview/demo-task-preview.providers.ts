@@ -14,6 +14,8 @@ import { ExternalSourceLinkService } from '../core/external-sources/external-sou
 import { SiyuanPreviewService } from '../core/external-sources/siyuan/siyuan-preview.service';
 import type { ExternalSourceLink } from '../core/external-sources/external-source.model';
 import { TextViewTaskOpsService } from '../features/text/services/text-view-task-ops.service';
+import { TEXT_TASK_EDITOR_DRAFT_STORAGE, type TextTaskEditorDraftStorage } from '../features/text/components/text-task-editor-draft-storage.token';
+import type { TextTaskEditorDraftRecord } from '../features/text/components/text-task-editor-draft-storage';
 
 export function createDemoTask(state: string): Task {
   const date = '2026-11-27T08:00:00.000Z';
@@ -40,7 +42,7 @@ export class DemoTaskPreviewMemory {
   readonly dockedTaskIds = signal(new Set<string>());
   readonly links = signal<ExternalSourceLink[]>([]);
   readonly message = signal('');
-  readonly drafts = new Map<string, unknown>();
+  readonly drafts = new Map<string, TextTaskEditorDraftRecord>();
   patch(taskId: string, fields: Partial<Task>): Promise<boolean> {
     if (this.task().id === taskId) this.task.update(task => ({ ...task, ...fields }));
     else if (this.additionalTasks().some(task => task.id === taskId)) {
@@ -73,10 +75,25 @@ export class DemoTaskPreviewMemory {
   }
 }
 
+function createMemoryDraftStorage(memory: DemoTaskPreviewMemory): TextTaskEditorDraftStorage {
+  const key = (scope: { userId: string | null; projectId: string | null; taskId: string }) => JSON.stringify(scope);
+  return {
+    read: scope => { const record = memory.drafts.get(key(scope)); return record ? structuredClone(record) : null; },
+    write(scope, field, value) {
+      const record: TextTaskEditorDraftRecord = { ...scope, ...(memory.drafts.get(key(scope)) ?? {}), updatedAt: new Date().toISOString() };
+      if (field === 'attentionRows') record.attentionRows = structuredClone(value as TaskAttentionDraftItem[]);
+      else if (field === 'cognitiveLoad') record.cognitiveLoad = value === 'high' || value === 'low' ? value : '';
+      else record[field] = value as string;
+      memory.drafts.set(key(scope), record);
+    },
+    clear(scope, field) { const record = memory.drafts.get(key(scope)); if (record) delete record[field]; },
+  };
+}
 
 /** Every effectful dependency is replaced locally; never constructs a root writer. */
 export const DEMO_TASK_PREVIEW_PROVIDERS: Provider[] = [
   DemoTaskPreviewMemory,
+  { provide: TEXT_TASK_EDITOR_DRAFT_STORAGE, useFactory: () => createMemoryDraftStorage(inject(DemoTaskPreviewMemory)) },
   { provide: TaskOperationAdapterService, useFactory: () => {
     const memory = inject(DemoTaskPreviewMemory);
     return {
