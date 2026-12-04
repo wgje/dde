@@ -120,6 +120,61 @@ describe('ProjectConflictDirectSyncService', () => {
     }));
   });
 
+  it('confirms an already converged durable decision from a fresh owner-scoped read after stale rejection', async () => {
+    const input = request(new AbortController().signal);
+    const confirmedProject = structuredClone(input.resolvedProject);
+    confirmedProject.updatedAt = '2026-12-04T01:40:49.781Z';
+    confirmedProject.tasks[0].updatedAt = confirmedProject.updatedAt;
+    rpc.upsertTask.mockResolvedValueOnce({ status: 'remote-newer', reason: 'stale_task_payload', remoteUpdatedAt: '2026-07-29T00:01:00.000Z', raw: {} });
+    const loader = { loadFullProjectOptimized: vi.fn(async () => confirmedProject) };
+    const matches = vi.fn(() => true);
+    const injector = Injector.create({ providers: [ProjectConflictDirectSyncService,
+      { provide: SyncRpcClientService, useValue: { ...rpc, matchesProjectWriteState: matches } },
+      { provide: ProjectDataService, useValue: loader },
+      { provide: ActionQueueService, useValue: {} }, { provide: ConflictStorageService, useValue: {} },
+      { provide: AuthService, useValue: { currentUserId: () => 'owner-a', captureAuthIdentityFence: () => 'fence-a' } },
+      { provide: UserSessionService, useValue: { isSessionContextCurrent: () => true } },
+      { provide: SyncWriterLeaseService, useValue: {} },
+    ] });
+    const subject = injector.get(ProjectConflictDirectSyncService);
+    await expect(subject.execute(input)).resolves.toEqual({ status: 'applied', confirmedProject });
+    expect(loader.loadFullProjectOptimized).toHaveBeenCalledWith('project-a', 'owner-a');
+    expect(matches).toHaveBeenCalledWith(input.resolvedProject, confirmedProject, 'owner-a', input.taskIdsToDelete);
+    expect(rpc.deleteTasks).not.toHaveBeenCalled();
+    expect(rpc.upsertConnection).not.toHaveBeenCalled();
+  });
+
+  it.each(['different', 'unavailable', 'owner-changed', 'aborted', 'unauthorized', 'stale-read', 'missing-clock'])(
+    'retains the durable decision if fresh confirmation is %s', async scenario => {
+      const abort = new AbortController(); const input = request(abort.signal);
+      let owner = 'owner-a';
+      const rejection: SyncRpcResult = scenario === 'unauthorized'
+        ? { status: 'unauthorized', reason: 'operation_id_payload_mismatch', raw: {} }
+        : { status: 'remote-newer', reason: 'stale_task_payload', remoteUpdatedAt: '2026-07-29T00:01:00.000Z', raw: {} };
+      if (scenario === 'stale-read') rejection.remoteUpdatedAt = '2026-12-04T01:40:49.781Z';
+      if (scenario === 'missing-clock') delete rejection.remoteUpdatedAt;
+      rpc.upsertTask.mockResolvedValueOnce(rejection);
+      const loader = { loadFullProjectOptimized: vi.fn(async () => {
+        if (scenario === 'owner-changed') owner = 'owner-b';
+        if (scenario === 'aborted') abort.abort();
+        return scenario === 'unavailable' ? null : input.resolvedProject;
+      }) };
+      const matches = vi.fn(() => scenario !== 'different');
+      const injector = Injector.create({ providers: [ProjectConflictDirectSyncService,
+        { provide: SyncRpcClientService, useValue: { ...rpc, matchesProjectWriteState: matches } },
+        { provide: ProjectDataService, useValue: loader },
+        { provide: ActionQueueService, useValue: {} }, { provide: ConflictStorageService, useValue: {} },
+        { provide: AuthService, useValue: { currentUserId: () => owner, captureAuthIdentityFence: () => 'fence-a' } },
+        { provide: UserSessionService, useValue: { isSessionContextCurrent: () => true } },
+        { provide: SyncWriterLeaseService, useValue: {} },
+      ] });
+      const result = await injector.get(ProjectConflictDirectSyncService).execute(input);
+      expect(result.status).toBe(['owner-changed', 'aborted'].includes(scenario) ? 'aborted' : 'conflict');
+      if (scenario === 'unauthorized') expect(loader.loadFullProjectOptimized).not.toHaveBeenCalled();
+      expect(rpc.deleteTasks).not.toHaveBeenCalled();
+      expect(rpc.upsertConnection).not.toHaveBeenCalled();
+    });
+
   it('stops all child routes after project conflict', async () => {
     rpc.upsertProject.mockResolvedValueOnce(conflict());
 
@@ -399,6 +454,18 @@ describe('ProjectConflictDirectSyncService durable handoff', () => {
       actionId: 'action-a', operationId,
       ownerUserId: 'owner-a', sessionGeneration: 4, authFence: 'fence-a',
     }), expect.any(Function));
+  });
+
+  it('settles confirmed cloud timestamps without mutating the canonical persisted operation payload', async () => {
+    const input = durableRequestWithRoutes();
+    const confirmedProject = structuredClone(input.resolvedProject);
+    confirmedProject.updatedAt = '2026-12-04T01:40:49.781Z';
+    vi.spyOn(service, 'execute').mockResolvedValueOnce({ status: 'applied', confirmedProject });
+    await expect(service.executeDurably(input, settlement)).resolves.toEqual({ status: 'complete' });
+    expect(settlement).toHaveBeenCalledWith(expect.objectContaining({ resolvedProject: confirmedProject }), expect.any(Function));
+    const persisted = actionQueue.enqueueHeldDurablyForOwner.mock.calls[0][1];
+    expect(persisted.payload.project).toEqual(input.resolvedProject);
+    expect(persisted.payload.project.updatedAt).not.toBe(confirmedProject.updatedAt);
   });
 
   it('rejects a memory-only lease and activates durable A without cloud effects', async () => {

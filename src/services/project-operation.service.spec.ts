@@ -1108,7 +1108,7 @@ describe('ProjectOperationService', () => {
 
       const resolved = await service.resolveConflict('proj-held', 'merge');
 
-      expect(resolved).toBe(false);
+      expect(resolved).toBe(true);
       expect(mockActionQueue.requestProjectConflictHandoffRecovery).not.toHaveBeenCalled();
       expect(mockSyncCoordinator.resolveConflict).not.toHaveBeenCalled();
       expect(mockToast.info).toHaveBeenCalledWith('冲突已收口', expect.any(String));

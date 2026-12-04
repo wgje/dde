@@ -22,6 +22,7 @@
  * 对已迁移环境，调用方可先执行 `checkProtocol()` 做能力探测，探测成功后会自动开启 RPC 写入。
  */
 
+import { canonicalizePersistedValue } from './action-queue-identity.helpers';
 import { Injectable, inject, computed, signal } from '@angular/core';
 import { LoggerService } from './logger.service';
 import { SupabaseClientService } from './supabase-client.service';
@@ -671,6 +672,42 @@ export class SyncRpcClientService {
       deploymentEpoch: typeof epoch === 'number' ? epoch : 0,
       ...(capabilities === undefined ? {} : { capabilities }),
     };
+  }
+
+  /** Compare the complete persisted write surface, never the UI's task diff.
+   * Only clocks/version counters are excluded; identity, deletion and every
+   * serialized business field must agree with a fresh owner-scoped cloud read.
+   */
+  matchesProjectWriteState(selected: Project, remote: Project, ownerId: string, deleteIds: string[]): boolean {
+    if (selected.id !== remote.id || selected.deletedAt || remote.deletedAt
+      || !Number.isFinite(Date.parse(remote.updatedAt ?? ''))) return false;
+    const equal = (a: Record<string, unknown>, b: Record<string, unknown>): boolean => {
+      const strip = (row: Record<string, unknown>) => Object.fromEntries(
+        Object.entries(row).filter(([key]) => key !== 'updated_at' && key !== 'version'));
+      return canonicalizePersistedValue(strip(a)) === canonicalizePersistedValue(strip(b));
+    };
+    if (!equal(this.serializeProject(selected, ownerId), this.serializeProject(remote, ownerId))) return false;
+    if (selected.tasks.some(task => typeof task.content !== 'string')
+      || remote.tasks.some(task => typeof task.content !== 'string')) return false;
+    const deleted = new Set(deleteIds);
+    if (selected.tasks.some(task => deleted.has(task.id))
+      || deleteIds.some(id => !remote.tasks.some(task => task.id === id && !!task.deletedAt))) return false;
+    const sameEntities = <T extends { id: string; updatedAt?: string }>(
+      left: T[], right: T[], serialize: (value: T) => Record<string, unknown>,
+    ): boolean => {
+      const rows = new Map(right.map(item => [item.id, item]));
+      return left.length === right.length && rows.size === right.length
+        && new Set(left.map(item => item.id)).size === left.length
+        && left.every(item => {
+          const current = rows.get(item.id);
+          return !!current && Number.isFinite(Date.parse(current.updatedAt ?? ''))
+            && equal(serialize(item), serialize(current));
+        });
+    };
+    return sameEntities(selected.tasks, remote.tasks.filter(task => !deleted.has(task.id)),
+      task => this.serializeTask(task, selected.id))
+      && sameEntities(selected.connections, remote.connections,
+        connection => this.serializeConnection(connection, selected.id));
   }
 
   private serializeTask(task: Task, projectId?: string, writeIntent?: TaskWriteIntent): Record<string, unknown> {

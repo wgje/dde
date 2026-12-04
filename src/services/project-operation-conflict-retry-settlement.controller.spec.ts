@@ -11,6 +11,7 @@ import {
   type ProjectConflictLocalHandoffReservationResult,
 } from './conflict-storage.helpers';
 import {
+  runActivatedProjectHandoff,
   ActionQueueProjectConflictHandoffRecoveryController,
   type ActionQueueProjectConflictHandoffRecoveryDeps,
   createActionQueueProjectConflictHandoffSettlement,
@@ -23,6 +24,16 @@ import {
 type RecoveryLease = Awaited<ReturnType<ActionQueueProjectConflictHandoffRecoveryDeps['acquireLease']>>;
 
 describe('ProjectOperationConflictRetrySettlementController', () => {
+  it('carries independently confirmed cloud state into background settlement without changing the queued payload', async () => {
+    const selected = project(); const confirmed = { ...selected, updatedAt: '2026-12-04T01:40:49.781Z' };
+    const settle = vi.fn(async () => 'complete' as const); const complete = vi.fn(() => true);
+    await expect(runActivatedProjectHandoff({ leaseSignal: new AbortController().signal,
+      execute: async () => ({ status: 'applied', confirmedProject: confirmed }), settle, complete,
+      defer: () => false })).resolves.toBe(true);
+    expect(settle).toHaveBeenCalledWith(expect.any(Function), confirmed);
+    expect(selected.updatedAt).not.toBe(confirmed.updatedAt);
+  });
+
   it('commits snapshot and publication before completing conflict and removing A', async () => {
     const harness = createHarness();
 

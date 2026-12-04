@@ -14,6 +14,44 @@ const TEST_OPERATION_ID = '00000000-0000-4000-8000-000000000001';
 describe('SyncRpcClientService', () => {
   installSyncRpcClientSpecEnv();
 
+  it('compares every persisted field rather than the UI task summary before confirming convergence', () => {
+    const service = buildService(vi.fn());
+    const old = '2026-12-01T00:00:00.000Z';
+    const fresh = '2026-12-04T01:40:49.781Z';
+    const selected = { id: 'project-a', name: 'same', description: '', createdDate: old,
+      version: 1, updatedAt: old,
+      tasks: [{ id: 'task-a', content: 'same content', title: 'same title', status: 'active',
+        updatedAt: old, stage: 0, parentId: null, order: 0, rank: 1, x: 0, y: 0,
+        createdDate: old, displayId: '1' }],
+      connections: [{ id: 'connection-a', source: 'task-a', target: 'task-a', title: 'same edge', updatedAt: old }],
+    } as Project;
+    const remote = structuredClone(selected);
+    remote.updatedAt = fresh; remote.version = 7;
+    remote.tasks[0].updatedAt = fresh; remote.tasks[0].displayId = 'different derived label';
+    remote.connections[0].updatedAt = fresh;
+    const matches = (value: Project, deletions: string[] = []) => service.matchesProjectWriteState(selected, value, 'owner-a', deletions);
+    expect(matches(remote)).toBe(true);
+    for (const mutate of [
+      (p: Project) => { p.tasks[0].content = 'different'; },
+      (p: Project) => { p.tasks[0].x = 200; },
+      (p: Project) => { p.tasks[0].parkingMeta = { source: 'different' } as never; },
+      (p: Project) => { p.connections[0].title = 'different'; },
+      (p: Project) => { p.name = 'different'; },
+      (p: Project) => { p.tasks.push({ ...p.tasks[0], id: 'extra' }); },
+      (p: Project) => { p.tasks.push({ ...p.tasks[0] }); },
+      (p: Project) => { p.tasks[0].deletedAt = fresh; },
+      (p: Project) => { p.tasks[0].updatedAt = 'invalid'; },
+      (p: Project) => { p.deletedAt = fresh; },
+    ]) {
+      const different = structuredClone(remote); mutate(different);
+      expect(matches(different)).toBe(false);
+    }
+    expect(matches(remote, ['missing-delete-evidence'])).toBe(false);
+    const deleted = structuredClone(remote);
+    deleted.tasks.push({ ...deleted.tasks[0], id: 'deleted-task', deletedAt: fresh });
+    expect(matches(deleted, ['deleted-task'])).toBe(true);
+  });
+
   it('reads owner-scoped domain apply status separately from command ingestion', async () => {
     const env = syncRpcEnv();
     env.syncRpcEnabled = true;

@@ -18,6 +18,24 @@ async function render(state: string) {
 }
 
 describe('DemoDashboardPreviewComponent', () => {
+  it('keeps a real conflict button busy until durable settlement returns, then removes the resolved card', async () => {
+    const fixture = await render('conflicts');
+    let finish!: () => void;
+    fixture.componentInstance.memory.holdResolutionUntil(new Promise<void>(resolve => { finish = resolve; }));
+    const network = vi.spyOn(globalThis, 'fetch'); const storage = vi.spyOn(Storage.prototype, 'setItem');
+    const button = Array.from(fixture.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>)
+      .find(item => item.textContent?.trim() === '\u672c\u5730\u8986\u76d6\u4e91\u7aef')!;
+    expect(button).toBeTruthy(); button.click();
+    await vi.waitFor(() => {
+      fixture.detectChanges(); expect(button.disabled).toBe(true);
+      expect(fixture.componentInstance.memory.conflictCount()).toBe(1);
+    });
+    finish(); await fixture.whenStable(); fixture.detectChanges();
+    expect(fixture.componentInstance.memory.conflictCount()).toBe(0);
+    expect(network).not.toHaveBeenCalled(); expect(storage).not.toHaveBeenCalled();
+    network.mockRestore(); storage.mockRestore();
+  });
+
   it.each(['resolution', 'resolution-stale'])('mounts the real conflict modal immediately in %s without cloud or storage writes', async state => {
     const network = vi.spyOn(globalThis, 'fetch');
     const storage = vi.spyOn(Storage.prototype, 'setItem');

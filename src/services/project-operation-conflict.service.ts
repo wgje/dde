@@ -80,6 +80,7 @@ export class ProjectOperationConflictService {
     isSessionCurrent: context => this.isProjectSessionContextCurrent(context, 'resumeStoredConflictHandoff', 'stored-conflict'),
     getActionQueue: () => this.actionQueue,
     getRemainingConflict: projectId => this.conflictStorage.getConflict(projectId),
+    getRetiredConflict: projectId => this.conflictStorage.getConflict(projectId, { includeResolved: true }),
     clearCompleted: input => this.conflictStorage.deleteCompletedProjectConflictLocalHandoff(input),
     getActiveConflict: () => this.syncCoordinator.conflictData(),
     clearActiveConflict: () => this.syncCoordinator.clearActiveConflict(),
@@ -262,8 +263,7 @@ export class ProjectOperationConflictService {
         ? readRemoteProjectSelection(initialStoredConflict) : null;
       if (!options.finalizeAsRemote || !selection) {
         // 本地/合并决策不能被一次 remote 点击覆盖，也不能静默失败。
-        await this.resumeStoredConflictHandoff(options.projectId, initialStoredConflict, sessionContext);
-        return false;
+        return this.resumeStoredConflictHandoff(options.projectId, initialStoredConflict, sessionContext);
       }
       const owner = sessionContext.ownerUserId ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
       if (selection.ownerUserId !== owner) return false;
@@ -281,8 +281,7 @@ export class ProjectOperationConflictService {
     if (!context) return false;
     const handoff = context.conflictRecord.localHandoff;
     if (handoff) {
-      await this.resumeStoredConflictHandoff(options.projectId, context.conflictRecord, sessionContext);
-      return false;
+      return this.resumeStoredConflictHandoff(options.projectId, context.conflictRecord, sessionContext);
     }
     const resolvedProject = await this.resolveAndApplyConflictProject(options, context);
     if (!resolvedProject) return false;
@@ -374,12 +373,18 @@ export class ProjectOperationConflictService {
     // 直接复用会让 remote/merge 基于过期版本，必须重新拉取。
     const activeRemote = conflictData?.remote as Project | undefined;
     const remoteProject = conflictData?.remoteSnapshotFresh === false ? undefined : activeRemote;
-    if (remoteProject || !options.requiresRemoteProject) return remoteProject;
+    // Local choices also need the newest observed baseline when online. A
+    // missing snapshot must not silently skip the pull and reuse an old write.
+    // Keep local/offline decisions available if the pull itself is unavailable.
+    const cloudOwner = sessionContext.ownerUserId
+      && sessionContext.ownerUserId !== AUTH_CONFIG.LOCAL_MODE_USER_ID;
+    if (remoteProject || (!options.requiresRemoteProject && !cloudOwner)) return remoteProject;
 
     const loadedRemoteProject = await this.conflictCapture.tryLoadRemoteConflictProject(projectId, localProject, sessionContext);
     if (!this.isProjectSessionContextCurrent(sessionContext, 'resolveConflict:load-remote-project', projectId)) {
       return null;
     }
+    if (!loadedRemoteProject && !options.requiresRemoteProject) return undefined;
     if (!loadedRemoteProject) {
       this.toastService.error('冲突解决失败', '远端版本暂不可用，请稍后重试，或先保留本地版本');
       return null;

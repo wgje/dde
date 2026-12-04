@@ -132,12 +132,14 @@ async function clearCompletedHandoff(
 export interface StoredConflictHandoffResumeDeps {
   isSessionCurrent: (context: ProjectSessionContext) => boolean;
   getRemainingConflict: ResumeStoredConflictHandoffDeps['getRemainingConflict'];
+  getRetiredConflict?: (projectId: string) => Promise<ConflictRecord | null>;
   getActionQueue: () => {
     queueFrozen?: () => boolean;
     retryFrozenStorage?: () => Promise<boolean>;
     getCurrentOwnerStorageLoadState?: () => string;
     getPendingActionsForProject?: (projectId: string) => QueuedAction[];
     requestProjectConflictHandoffRecovery?: () => boolean;
+    requestProjectConflictHandoffRecoveryAndWait?: () => Promise<boolean>;
   };
   clearCompleted: (input: VerifyProjectConflictLocalHandoffInput) => Promise<ProjectConflictLocalHandoffMutationResult>;
   getActiveConflict: ResumeStoredConflictHandoffDeps['getActiveConflict'];
@@ -155,29 +157,61 @@ export function createStoredConflictHandoffResume(deps: StoredConflictHandoffRes
     projectId: string,
     storedConflict: ConflictRecord,
     sessionContext: ProjectSessionContext,
-  ): Promise<void> => {
+  ): Promise<boolean> => {
     const queue = deps.getActionQueue();
-    if (!deps.isSessionCurrent(sessionContext)) return;
+    if (!deps.isSessionCurrent(sessionContext)) return false;
     if (queue.queueFrozen?.()) {
       try { await queue.retryFrozenStorage?.(); } catch { /* 保留既有决策与队列，下面报告真实暂停状态。 */ }
-      if (!deps.isSessionCurrent(sessionContext)) return;
+      if (!deps.isSessionCurrent(sessionContext)) return false;
       if (queue.queueFrozen()) {
         reportStoredConflictHandoffOutcome(projectId, storedConflict, { status: 'storage-paused' }, deps);
-        return;
+        return false;
       }
     }
     const requestRecovery = queue.requestProjectConflictHandoffRecovery;
+    const requestAndWait = queue.requestProjectConflictHandoffRecoveryAndWait;
+    let flight: Promise<boolean> | undefined;
+    const request = typeof requestAndWait === 'function' ? () => {
+      flight = requestAndWait.call(queue);
+      return true;
+    } : typeof requestRecovery === 'function' ? () => requestRecovery.call(queue) : undefined;
     const outcome = await resumeStoredConflictHandoff({ projectId, storedConflict, sessionContext }, {
       isSessionCurrent: () => deps.isSessionCurrent(sessionContext),
       getRemainingConflict: deps.getRemainingConflict,
       getQueueStorageLoadState: () => queue.getCurrentOwnerStorageLoadState?.(),
       getPendingActionsForProject: queue.getPendingActionsForProject?.bind(queue),
-      requestRecovery: typeof requestRecovery === 'function' ? () => requestRecovery.call(queue) : undefined,
+      requestRecovery: request,
       clearCompleted: deps.clearCompleted,
       getActiveConflict: deps.getActiveConflict,
       clearActiveConflict: deps.clearActiveConflict,
     });
+    if (flight) {
+      try { await flight; } catch { /* Readback, never request acceptance, decides completion. */ }
+      if (!deps.isSessionCurrent(sessionContext)) return false;
+      const remaining = await deps.getRemainingConflict(projectId).catch(() => undefined);
+      if (!deps.isSessionCurrent(sessionContext)) return false;
+      const receipt = remaining === null && deps.getRetiredConflict
+        ? await deps.getRetiredConflict(projectId).catch(() => null) : null;
+      const handoff = storedConflict.localHandoff;
+      const retired = receipt?.acknowledged && !receipt.localHandoff && handoff
+        && receipt.retiredLocalHandoffs?.some(item =>
+          item.ownerUserId === handoff.ownerUserId && item.projectId === handoff.projectId
+          && item.actionId === handoff.actionId && item.operationId === handoff.operationId
+          && item.payloadDigest === handoff.payloadDigest && item.conflictFingerprint === handoff.conflictFingerprint
+          && (handoff.state === 'required' || item.reservationId === handoff.reservationId));
+      if (retired && deps.isSessionCurrent(sessionContext)) {
+        if (doesActiveConflictMatchSnapshot(deps.getActiveConflict(), {
+          projectId, conflictedAt: storedConflict.conflictedAt,
+          local: storedConflict.localProject, remote: storedConflict.remoteProject,
+          pendingTaskDeleteIds: storedConflict.pendingTaskDeleteIds,
+          pendingTaskDeleteBaseUpdatedAtMap: storedConflict.pendingTaskDeleteBaseUpdatedAtMap,
+          operationConflicts: storedConflict.operationConflicts,
+        })) deps.clearActiveConflict();
+        return true;
+      }
+    }
     reportStoredConflictHandoffOutcome(projectId, storedConflict, outcome, deps);
+    return outcome.status === 'already-complete' && outcome.cleared;
   };
 }
 
