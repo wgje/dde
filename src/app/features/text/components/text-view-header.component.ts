@@ -80,7 +80,7 @@ export class TextViewHeaderComponent {
 
   close(restoreFocus = false): void {
     this.openChange.emit(false);
-    if (restoreFocus) this.element.nativeElement.querySelector<HTMLButtonElement>('.scope-trigger')?.focus();
+    if (restoreFocus) queueMicrotask(() => this.element.nativeElement.querySelector<HTMLButtonElement>('.scope-trigger')?.focus());
   }
 
   onKeydown(event: KeyboardEvent): void {

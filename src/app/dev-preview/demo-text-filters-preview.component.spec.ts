@@ -163,4 +163,15 @@ describe('isolated real text-filter previews', () => {
     } finally { view.destroy(); }
   });
 
+  it('returns focus to the real range trigger after closing the search panel', async () => {
+    const view = await render('top');
+    try {
+      const input = view.nativeElement.querySelector('input[role="combobox"]') as HTMLInputElement;
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      view.detectChanges(); await Promise.resolve(); await view.whenStable(); view.detectChanges();
+      expect(view.nativeElement.querySelector('.scope-panel')).toBeNull();
+      expect(document.activeElement).toBe(view.nativeElement.querySelector('.scope-trigger'));
+    } finally { view.destroy(); }
+  });
+
 });

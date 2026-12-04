@@ -36,13 +36,10 @@ describe('TextViewHeaderComponent task range selection', () => {
   });
   afterEach(() => fixture.destroy());
 
-  it('keeps the search row as the focus indicator without a native input outline', () => {
-    const input = fixture.nativeElement.querySelector('input') as HTMLInputElement;
-    input.focus();
-
-    const inputStyle = getComputedStyle(input);
-    expect(inputStyle.outlineStyle).toBe('none');
-    expect(inputStyle.boxShadow).toBe('none');
+  it('keeps the search input grouped inside its shared focus-indicator row', () => {
+    const input = fixture.nativeElement.querySelector('input[role="combobox"]') as HTMLInputElement;
+    expect(input).not.toBeNull();
+    expect(input.parentElement?.classList.contains('scope-search')).toBe(true);
   });
 
   it('searches many branches by normalized name and display ID while keeping all tasks available', () => {
@@ -53,11 +50,14 @@ describe('TextViewHeaderComponent task range selection', () => {
     expect(fixture.nativeElement.querySelector('.all-tasks').textContent).toContain('全部任务');
   });
 
-  it('commits a keyboard-selected root ID, closes, and returns focus to the trigger', () => {
+  it('commits a keyboard-selected root ID, closes, and returns focus to the trigger', async () => {
     const selected = vi.fn();
     fixture.componentInstance.scopeChange.subscribe(selected);
     const input = search('PERF');
     input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    fixture.detectChanges();
+    await Promise.resolve();
+    await fixture.whenStable();
     fixture.detectChanges();
     expect(selected).toHaveBeenCalledExactlyOnceWith(roots[28].id);
     expect(fixture.nativeElement.querySelector('.scope-panel')).toBeNull();

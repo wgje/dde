@@ -122,3 +122,6 @@ Ready, isolated previews are registered under `text-layout/*`, `filters/*`,
 `sidebar/*`, and `settings/*`. Their providers are memory-only; the editor draft
 storage token defaults to the original browser functions in normal workspaces.
 The explicit test token prevents previews from accessing durable user drafts.
+
+
+The text task-scope chooser returns keyboard focus to its trigger on close after the panel has detached. Its normalized search and selected root ID feed the existing Text stage filter projection.
