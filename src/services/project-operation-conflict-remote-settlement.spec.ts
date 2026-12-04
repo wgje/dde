@@ -1,3 +1,7 @@
+import { Injector } from '@angular/core';
+import { ConflictStorageService } from './conflict-storage.service';
+import { AuthService } from './auth.service';
+import { LoggerService } from './logger.service';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createProject, createProjectOperationServiceSpecContext } from './project-operation.test-harness';
 import {
@@ -6,7 +10,7 @@ import {
   verifyStoredConflictLocalHandoffReservation, toStoredConflictRecord,
   type ConflictRecord,
 } from './conflict-storage.helpers';
-import type { Project } from '../models';
+import type { Project, Task } from '../models';
 import type { DeadLetterItem } from './action-queue.types';
 import { archiveResolvedProjectConflictsInDatabase, decodeFocusConflictArchiveRecord, type FocusConflictArchiveRecord } from './focus-conflict-archive.helpers';
 import type { ProjectConflictResolutionSettlementInput } from './project-conflict-resolution-settlement.helpers';
@@ -94,6 +98,106 @@ async function harness() {
 }
 
 describe('remote project choice durable local settlement', () => {
+  it('settles a stored dashboard conflict with no active popup conflict', async () => {
+    const h = await harness();
+    h.mockSyncCoordinator.conflictData.mockReturnValue(null);
+    h.mockSyncCoordinator.loadSingleProjectFromCloud.mockResolvedValueOnce(h.selected);
+    expect(await h.service.resolveConflict(projectId, 'remote')).toBe(true);
+    expect(h.getProjects()[0].name).toBe(h.selected.name);
+    expect(await h.read()).toMatchObject({ acknowledged: true });
+    expect(h.mockSyncCoordinator.clearActiveConflict).not.toHaveBeenCalled();
+  });
+
+  it.each(['local', 'merge'] as const)('keeps the original dashboard evidence and separate fresh baseline for %s', async choice => {
+    const h = await harness();
+    h.mockSyncCoordinator.conflictData.mockReturnValue(null);
+    h.mockSyncCoordinator.loadSingleProjectFromCloud.mockResolvedValueOnce(h.selected);
+    h.mockProjectConflictDirectSync.executeDurably.mockResolvedValueOnce({ status: 'deferred' });
+    expect(await h.service.resolveConflict(projectId, choice)).toBe(false);
+    expect(h.storage.saveConflict).not.toHaveBeenCalled();
+    expect(h.mockProjectConflictDirectSync.executeDurably).toHaveBeenCalledWith(expect.objectContaining({
+      conflictRecord: expect.objectContaining({ conflictedAt: h.original.conflictedAt,
+        localProject: h.original.localProject, remoteProject: h.original.remoteProject }),
+      remoteProject: h.selected,
+    }), expect.any(Function));
+    expect(await h.read()).toMatchObject({ conflictedAt: h.original.conflictedAt });
+  });
+
+  it('resumes the original stored dashboard choice while the popup remains absent', async () => {
+    const h = await harness();
+    h.mockSyncCoordinator.conflictData.mockReturnValue(null);
+    h.mockSyncCoordinator.loadSingleProjectFromCloud.mockResolvedValueOnce(h.selected);
+    h.mockSyncCoordinator.core.saveOfflineSnapshotAndWait.mockRejectedValueOnce(new Error('quota'));
+    expect(await h.service.resolveConflict(projectId, 'remote')).toBe(false);
+    const handoff = (await h.read())?.localHandoff;
+    expect(handoff?.state).toBe('reserved');
+    expect(await h.service.resumeConflictResolution(projectId)).toBe(true);
+    expect(h.mockSyncCoordinator.resolveConflict).toHaveBeenCalledOnce();
+    expect(h.mockSyncCoordinator.loadSingleProjectFromCloud).toHaveBeenCalledOnce();
+    expect(h.queue.settleResolvedProjectDeadLetters.mock.calls.at(-1)?.[0]).toMatchObject({
+      actionId: handoff?.actionId, operationId: handoff?.operationId, payloadDigest: handoff?.payloadDigest,
+    });
+    expect(await h.read()).toMatchObject({ acknowledged: true });
+  });
+
+  it('does not retire the dashboard choice if a popup conflict arrives during persistence', async () => {
+    const h = await harness();
+    h.mockSyncCoordinator.conflictData.mockReturnValue(null);
+    h.mockSyncCoordinator.loadSingleProjectFromCloud.mockResolvedValueOnce(h.selected);
+    h.mockSyncCoordinator.core.saveOfflineSnapshotAndWait.mockImplementationOnce(async () => {
+      h.mockSyncCoordinator.conflictData.mockReturnValue({ projectId, local: h.local,
+        remote: createProject({ id: projectId, version: 99 }), conflictedAt: '2026-12-04T06:00:00Z' });
+    });
+    expect(await h.service.resolveConflict(projectId, 'remote')).toBe(false);
+    expect((await h.read())?.localHandoff?.state).toBe('reserved');
+    expect(h.queue.settleResolvedProjectDeadLetters).not.toHaveBeenCalled();
+    expect(h.mockProjectState.updateProjects).not.toHaveBeenCalled();
+    expect(h.mockSyncCoordinator.clearActiveConflict).not.toHaveBeenCalled();
+  });
+
+  it('settles dashboard-only conflict through real storage merge, requirement, archive and retirement', async () => {
+    const h = await harness();
+    const injector = Injector.create({ providers: [ConflictStorageService,
+      { provide: AuthService, useValue: h.mockAuth },
+      { provide: LoggerService, useValue: h.mockLoggerService },
+    ] });
+    const durableStorage = injector.get(ConflictStorageService);
+    try {
+      const original: ConflictRecord = { ...h.original, remoteSnapshotFresh: false,
+        operationConflicts: [{ actionId: 'historical-task-action', operationId: crypto.randomUUID(),
+          actionType: 'task:update', entityType: 'task', entityId: crypto.randomUUID(), projectId,
+          localEntity: { id: crypto.randomUUID(), title: 'Evidence', content: 'Original local evidence',
+            stage: 0, parentId: null, order: 0, rank: 1, x: 0, y: 0, status: 'active',
+            createdDate: h.original.conflictedAt, displayId: '1' } satisfies Task, reason: 'remote-newer',
+          message: 'stale_task_payload', conflictedAt: h.original.conflictedAt }] };
+      expect(await durableStorage.saveConflict(original)).toBe(true);
+      h.storage.getConflict.mockImplementation((id, options) => durableStorage.getConflict(id, options));
+      h.storage.saveConflict.mockImplementation(record => durableStorage.saveConflict(record));
+      h.storage.persistProjectConflictLocalHandoffRequirement.mockImplementation(input => durableStorage.persistProjectConflictLocalHandoffRequirement(input));
+      h.storage.reserveProjectConflictLocalHandoff.mockImplementation(input => durableStorage.reserveProjectConflictLocalHandoff(input));
+      h.storage.verifyProjectConflictLocalHandoffReservation.mockImplementation(input => durableStorage.verifyProjectConflictLocalHandoffReservation(input));
+      h.storage.advanceProjectConflictLocalHandoff.mockImplementation(input => durableStorage.advanceProjectConflictLocalHandoff(input));
+      h.storage.deleteCompletedProjectConflictLocalHandoff.mockImplementation(input => durableStorage.deleteCompletedProjectConflictLocalHandoff(input));
+      h.mockSyncCoordinator.conflictData.mockReturnValue(null);
+      h.mockSyncCoordinator.loadSingleProjectFromCloud.mockResolvedValueOnce(h.selected);
+      h.storage.saveConflict.mockClear();
+      expect(await h.service.resolveConflict(projectId, 'remote')).toBe(true);
+      expect(h.storage.saveConflict).not.toHaveBeenCalled();
+      expect(await durableStorage.getConflict(projectId)).toBeNull();
+      const retired = await durableStorage.getConflict(projectId, { includeResolved: true });
+      expect(retired?.retiredLocalHandoffs).toHaveLength(1);
+      expect(h.getProjects()[0].name).toBe(h.selected.name);
+      expect(h.queue.settleResolvedProjectDeadLetters).toHaveBeenCalledWith(expect.objectContaining({
+        conflictRecord: expect.objectContaining({ operationConflicts: original.operationConflicts }),
+      }), expect.any(Function));
+      expect(h.mockProjectConflictDirectSync.executeDurably).not.toHaveBeenCalled();
+      expect(h.queue.discardActions).not.toHaveBeenCalled();
+    } finally {
+      await durableStorage.closeStorageConnections();
+      (injector as Injector & { destroy(): void }).destroy();
+    }
+  });
+
   it('retains a durable exportable remote selection and original conflict when the owner snapshot fails', async () => {
     const h = await harness();
     h.mockSyncCoordinator.core.saveOfflineSnapshotAndWait.mockRejectedValueOnce(new Error('quota'));

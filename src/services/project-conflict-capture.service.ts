@@ -148,6 +148,20 @@ export class ProjectConflictCaptureService {
     );
   }
 
+  /** A resolution baseline read is not a new conflict capture or notification. */
+  async loadRemoteProjectForResolution(
+    projectId: string,
+    sessionContext: ProjectSessionContext,
+  ): Promise<Project | undefined> {
+    try {
+      const remote = await this.syncCoordinator.loadSingleProjectFromCloud(projectId);
+      return this.isSessionCurrent(sessionContext, 'resolveConflict:remote-read', projectId)
+        ? remote ?? undefined : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   async tryLoadRemoteConflictProject(
     projectId: string,
     localProject: Project,

@@ -50,6 +50,30 @@ describe('ProjectConflictCaptureService owner/Auth fence', () => {
     service = runInInjectionContext(injector, () => injector.get(ProjectConflictCaptureService));
   });
 
+  it('reads a resolution baseline without capturing or announcing another conflict', async () => {
+    const remote = createProject({ id: 'resolution-read', version: 8 });
+    coordinator.loadSingleProjectFromCloud.mockResolvedValueOnce(remote);
+    await expect(service.loadRemoteProjectForResolution(remote.id, {
+      ownerUserId: 'owner-a', sessionGeneration: 4, authFence: 'fence-a',
+    })).resolves.toEqual(remote);
+    expect(conflictStorage.saveConflict).not.toHaveBeenCalled();
+    expect(coordinator.captureConflict).not.toHaveBeenCalled();
+    expect(toast.warning).not.toHaveBeenCalled();
+  });
+
+  it('rejects a same-owner relogin result during a resolution-only baseline read', async () => {
+    const remote = deferred<ReturnType<typeof createProject> | null>();
+    coordinator.loadSingleProjectFromCloud.mockReturnValueOnce(remote.promise);
+    const result = service.loadRemoteProjectForResolution('resolution-read', {
+      ownerUserId: 'owner-a', sessionGeneration: 4, authFence: 'fence-a',
+    });
+    identity.authFence = 'fence-b';
+    remote.resolve(createProject({ id: 'resolution-read', version: 8 }));
+    await expect(result).resolves.toBeUndefined();
+    expect(conflictStorage.saveConflict).not.toHaveBeenCalled();
+    expect(toast.warning).not.toHaveBeenCalled();
+  });
+
   it('does not report a captured fallback or clear the active conflict when durable storage rejects it', async () => {
     conflictStorage.saveConflict.mockResolvedValueOnce(false);
     coordinator.loadSingleProjectFromCloud.mockResolvedValueOnce(null);
