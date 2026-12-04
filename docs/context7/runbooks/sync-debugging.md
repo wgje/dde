@@ -241,3 +241,12 @@ Production follow-up: retained legacy review evidence can make status red while 
 - Await the registered durable recovery controller for foreground clicks, then require exact retained retirement evidence before reporting completion. Empty/failed reads alone never prove success. A different new selection must not overwrite an active durable decision.
 - Regression seams: project-conflict-direct-sync.service.spec.ts, sync-rpc-client.service.spec.ts, project-operation-conflict-handoff-resume.controller.spec.ts, project-conflict-convergence-backup.integration.spec.ts. Real IDB tests retain original payload/operation receipt through snapshot failure and archive original evidence on success. These are synthetic/local, not proof of phone recovery or deployment.
 - Real component preview: /#/dev-preview/dashboard/conflicts before, /#/dev-preview/dashboard/resolved after; click a choice. Opening the result performs no write. The preview is fresh in-memory only and does not contact the cloud.
+
+
+### 2026-12-04 冲突选择与恢复分流
+
+冲突中心已有持久化选择时只显示“继续完成原选择”，不再展示会被原决策覆盖的新选择按钮。恢复入口不会创建新选择；记录已经变化或缺失时保留当前状态并刷新。处理中重新读取列表不会解锁重复提交，成功提示只在确认完成且当前列表没有该冲突时出现。真实差异仍保留，不能把继续重试当作必然解决。
+
+开发隔离预览：`/#/dev-preview/dashboard/decision-pending` 为保留原选择但未完成，`/#/dev-preview/dashboard/decision-ready` 为可完成原选择；点击“继续完成原选择”。结果静态页 `/#/dev-preview/dashboard/resolved` 不执行处理。均为内存虚拟数据，不访问云端或改动用户数据。
+
+The initial conflict modal now routes a noncompleted choice/plan to the persistent conflict center with a non-cancel pending result; active evidence is not cleared. Success text no longer attributes a resumed durable decision to the newly clicked strategy. Original nonconverged stale decisions remain HOLD; this UI/routing change is not safe supersession and does not claim those records can yet be completed.

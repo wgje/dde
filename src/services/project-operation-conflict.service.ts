@@ -230,6 +230,13 @@ export class ProjectOperationConflictService {
         this.syncCoordinator.resolveConflict(projectId, choice, localProject, remoteProject),
     });
   }
+  async resumeConflictResolution(projectId: string): Promise<boolean> {
+    return this.resolveConflictInternal({
+      projectId, preservePendingTaskDeletes: true, requiresRemoteProject: false,
+      finalizeAsRemote: false, backgroundPersist: false, resumeOnly: true,
+      runResolution: async () => { throw new Error('Resume must not create a replacement decision'); },
+    });
+  }
   async resolveConflictWithPlan(
     projectId: string,
     plan: ConflictResolutionPlan,
@@ -259,9 +266,9 @@ export class ProjectOperationConflictService {
     if (initialStoredConflict?.localHandoff) {
       // 已有耐久决策时不能重算，也不能先 load remote（那会重写记录、改变
       // fingerprint 让旧 handoff 失效）；只能恢复原决策。
-      const selection = options.finalizeAsRemote
+      const selection = options.finalizeAsRemote || options.resumeOnly
         ? readRemoteProjectSelection(initialStoredConflict) : null;
-      if (!options.finalizeAsRemote || !selection) {
+      if (!selection) {
         // 本地/合并决策不能被一次 remote 点击覆盖，也不能静默失败。
         return this.resumeStoredConflictHandoff(options.projectId, initialStoredConflict, sessionContext);
       }
@@ -277,6 +284,7 @@ export class ProjectOperationConflictService {
       }
       return completed;
     }
+    if (options.resumeOnly) return false;
     const context = await this.loadConflictResolutionContext(options, sessionContext, initialStoredConflict);
     if (!context) return false;
     const handoff = context.conflictRecord.localHandoff;

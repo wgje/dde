@@ -21,7 +21,7 @@ import { ConflictTaskDiffComponent, TaskResolutionMap } from '../components/conf
 import { ProjectStore } from '../../core/state/stores';
 
 type TabKey = 'status' | 'conflicts' | 'queue';
-type ConflictAction = 'local' | 'remote' | 'merge' | 'plan';
+type ConflictAction = 'local' | 'remote' | 'merge' | 'plan' | 'resume';
 type OperationConflict = NonNullable<ConflictRecord['operationConflicts']>[number];
 
 interface OperationConflictSummary {
@@ -51,6 +51,7 @@ interface ConflictItem {
   operationConflictSummaries: OperationConflictSummary[];
   operationConflictEntityCount: number;
   isResolving: boolean;
+  hasStoredDecision?: boolean;
   /** 自动解决报告 */
   autoReport?: AutoResolutionReport;
   /** 当前云端快照是否为本轮冲突中新鲜抓取的版本 */
@@ -269,9 +270,25 @@ export class DashboardModalComponent implements OnInit {
     }
   }
 
+  private readonly activeResolutions = new Map<string, ConflictAction>();
+  private conflictLoadGeneration = 0;
+
   async loadConflicts(): Promise<void> {
+    const generation = ++this.conflictLoadGeneration;
+    const owner = this.authService.currentUserId();
     const conflicts = await this.conflictStorage.getAllConflicts();
-    const items: ConflictItem[] = conflicts.map(conflict => this.mapConflictToItem(conflict));
+    if (generation !== this.conflictLoadGeneration || owner !== this.authService.currentUserId()) return;
+    const previous = new Map(this.conflictItems().map(item => [item.projectId, item]));
+    const items: ConflictItem[] = conflicts.map(record => {
+      const item = this.mapConflictToItem(record);
+      const prior = previous.get(record.projectId);
+      if (!item.hasStoredDecision && prior?.sourceFingerprint
+        && doesStoredConflictMatchFingerprint(record, prior.sourceFingerprint)) {
+        item.taskResolutions = prior.taskResolutions;
+        item.selectiveMode = prior.selectiveMode;
+      }
+      return item;
+    });
     this.conflictItems.set(items);
 
     // 有冲突时自动跳转到冲突 tab（仅在未由 initialTab 显式指定时）
@@ -312,8 +329,9 @@ export class DashboardModalComponent implements OnInit {
       operationConflictSummaries: this.mapOperationConflictSummaries(record),
       operationConflictEntityCount: new Set((record.operationConflicts ?? [])
         .map(conflict => `${conflict.entityType}:${conflict.entityId}`)).size,
-      isResolving: false,
-      activeResolution: null,
+      isResolving: this.activeResolutions.has(record.projectId),
+      activeResolution: this.activeResolutions.get(record.projectId) ?? null,
+      hasStoredDecision: !!record.localHandoff,
       autoReport,
       remoteSnapshotFresh,
       sourceFingerprint: captureConflictFingerprint(record, null, this.authService.currentUserId()),
@@ -445,7 +463,10 @@ export class DashboardModalComponent implements OnInit {
    * 此操作只清理本地 IndexedDB 中的冲突记录，是状态机卡死的兜底出路。
    */
   async discardOrphanConflict(projectId: string): Promise<void> {
+    if (this.activeResolutions.has(projectId)) return;
     try {
+      const stored = await this.conflictStorage.getConflict(projectId);
+      if (stored?.localHandoff) { await this.loadConflicts(); return; }
       const ok = await this.conflictStorage.deleteConflict(projectId);
       if (ok) {
         await this.conflictStorage.refreshConflictCount();
@@ -473,7 +494,7 @@ export class DashboardModalComponent implements OnInit {
   /** 切换逐任务选择模式 */
   toggleSelectiveMode(projectId: string): void {
     this.conflictItems.update(items =>
-      items.map(item => item.projectId === projectId
+      items.map(item => item.projectId === projectId && !item.hasStoredDecision && !item.isResolving
         ? { ...item, selectiveMode: !item.selectiveMode }
         : item
       )
@@ -483,7 +504,7 @@ export class DashboardModalComponent implements OnInit {
   /** 接收逐任务选择变更 */
   onTaskSelectionChange(projectId: string, selections: TaskResolutionMap): void {
     this.conflictItems.update(items =>
-      items.map(item => item.projectId === projectId
+      items.map(item => item.projectId === projectId && !item.hasStoredDecision && !item.isResolving
         ? { ...item, taskResolutions: selections }
         : item
       )
@@ -495,33 +516,27 @@ export class DashboardModalComponent implements OnInit {
    * 将 auto/suggest 的推荐直接应用，manual 的保留用户已有选择
    */
   async applyAutoResolution(conflict: ConflictItem): Promise<void> {
+    if (this.activeResolutions.has(conflict.projectId)) return;
     if (!conflict.autoReport) return;
-    if (!conflict.remoteSnapshotFresh) {
+    if (conflict.hasStoredDecision || !conflict.remoteSnapshotFresh) {
       this.toastService.warning('建议暂不可直接应用', '当前云端快照不是本轮最新结果，请先重新同步或逐项确认后再处理');
       return;
     }
-    if (!(await this.ensureAutoResolutionConflictIsCurrent(conflict))) {
-      return;
-    }
-
     this.setResolving(conflict.projectId, true, 'plan');
     try {
+      if (!(await this.ensureAutoResolutionConflictIsCurrent(conflict))) return;
+      const stored = await this.conflictStorage.getConflict(conflict.projectId);
+      if (stored?.localHandoff) { await this.continueStoredDecision(conflict.projectId); return; }
       const plan = this.buildResolutionPlan(conflict);
-      const counts = this.countResolutionChoices(plan);
       const resolved = await this.projectOps.resolveConflictWithPlan(conflict.projectId, plan, { backgroundPersist: false });
       await this.loadConflicts();
 
-      if (!resolved) {
+      if (!resolved || this.conflictItems().some(item => item.projectId === conflict.projectId)) {
         this.toastService.warning('冲突仍待处理', '云端尚未确认解决结果；本地冲突和操作证据已保留。');
         return;
       }
 
-      const totalResolved = Object.keys(plan.taskChoices).length;
-      const userSelectionCount = conflict.taskResolutions?.size ?? 0;
-      this.toastService.success(
-        '智能解决完成',
-        `已按逐任务方案处理 ${totalResolved} 个冲突（${counts.local} 项保留本地，${counts.remote} 项采用云端${userSelectionCount > 0 ? `；其中 ${userSelectionCount} 项来自您的明确选择` : ''}）`
-      );
+      this.toastService.success('冲突已处理', '结果已确认并归档');
     } catch {
       this.toastService.error('错误', '应用系统建议时发生意外错误');
     } finally {
@@ -552,14 +567,32 @@ export class DashboardModalComponent implements OnInit {
   }
 
   async resolveKeepBoth(projectId: string): Promise<void> {
-    this.setResolving(projectId, true, 'merge');
+    return this.runConflictAction(projectId, 'merge');
+  }
+
+  async resumeConflictResolution(projectId: string): Promise<void> {
+    return this.runConflictAction(projectId, 'resume');
+  }
+
+  private async resolveConflictWithStrategy(projectId: string, strategy: 'local' | 'remote'): Promise<void> {
+    return this.runConflictAction(projectId, strategy);
+  }
+
+  private async runConflictAction(projectId: string, action: Exclude<ConflictAction, 'plan'>): Promise<void> {
+    if (this.activeResolutions.has(projectId)) return;
+    this.setResolving(projectId, true, action);
     try {
       const conflict = await this.conflictStorage.getConflict(projectId);
-      if (!conflict) { this.toastService.error('错误', '未找到冲突数据'); return; }
-      const resolved = await this.projectOps.resolveConflict(projectId, 'merge', { backgroundPersist: false });
+      if (!conflict) { await this.loadConflicts(); this.toastService.warning('冲突已变化', '请核对刷新后的状态'); return; }
+      if (conflict.localHandoff) { await this.continueStoredDecision(projectId); return; }
+      if (action === 'resume') { await this.loadConflicts(); return; }
+      const resolved = await this.projectOps.resolveConflict(projectId, action, { backgroundPersist: false });
       await this.loadConflicts();
-      if (resolved) this.toastService.success('已保留两者', '冲突解决结果已同步并归档');
-      else this.toastService.warning('冲突仍待处理', '云端尚未确认解决结果；本地冲突和操作证据已保留。');
+      if (!resolved || this.conflictItems().some(item => item.projectId === projectId)) {
+        this.toastService.warning('冲突仍待处理', '尚未完成；原选择和操作证据已保留。');
+        return;
+      }
+      this.toastService.success('冲突已处理', '结果已确认并归档');
     } catch {
       this.toastService.error('错误', '解决冲突时发生意外错误');
     } finally {
@@ -567,31 +600,20 @@ export class DashboardModalComponent implements OnInit {
     }
   }
 
-  private async resolveConflictWithStrategy(projectId: string, strategy: 'local' | 'remote'): Promise<void> {
-    this.setResolving(projectId, true, strategy);
-    try {
-      const conflict = await this.conflictStorage.getConflict(projectId);
-      if (!conflict) { this.toastService.error('错误', '未找到冲突数据'); return; }
-      const resolved = await this.projectOps.resolveConflict(projectId, strategy, { backgroundPersist: false });
-      await this.loadConflicts();
-      if (!resolved) {
-        this.toastService.warning('冲突仍待处理', '云端尚未确认解决结果；本地冲突和操作证据已保留。');
-        return;
-      }
-
-      if (strategy === 'local') {
-        this.toastService.success('已保留本地修改', '冲突解决结果已同步并归档');
-      } else {
-        this.toastService.success('已采用云端版本', '冲突解决结果已同步并归档');
-      }
-    } catch {
-      this.toastService.error('错误', '解决冲突时发生意外错误');
-    } finally {
-      this.setResolving(projectId, false);
+  private async continueStoredDecision(projectId: string): Promise<void> {
+    this.setResolving(projectId, true, 'resume');
+    const completed = await this.projectOps.resumeConflictResolution(projectId);
+    await this.loadConflicts();
+    if (completed && !this.conflictItems().some(item => item.projectId === projectId)) {
+      this.toastService.success('原决策已完成', '结果已确认并归档');
+    } else {
+      this.toastService.warning('原决策尚未完成', '已保留原选择；本次未提交新选择。');
     }
   }
 
   private setResolving(projectId: string, isResolving: boolean, activeResolution: ConflictAction | null = null): void {
+    if (isResolving && activeResolution) this.activeResolutions.set(projectId, activeResolution);
+    else this.activeResolutions.delete(projectId);
     this.conflictItems.update(items =>
       items.map(item => item.projectId === projectId ? { ...item, isResolving, activeResolution } : item)
     );
@@ -599,6 +621,7 @@ export class DashboardModalComponent implements OnInit {
 
   getActiveResolutionLabel(conflict: ConflictItem): string {
     switch (conflict.activeResolution) {
+      case 'resume': return '正在继续原选择';
       case 'local':
         return '正在使用本地结果覆盖云端…';
       case 'remote':
@@ -613,7 +636,7 @@ export class DashboardModalComponent implements OnInit {
   }
 
   canApplySuggestedResolution(conflict: ConflictItem): boolean {
-    if (!conflict.remoteSnapshotFresh) {
+    if (conflict.hasStoredDecision || !conflict.remoteSnapshotFresh) {
       return false;
     }
 
@@ -632,7 +655,7 @@ export class DashboardModalComponent implements OnInit {
       return '';
     }
 
-    if (!conflict.remoteSnapshotFresh) {
+    if (conflict.hasStoredDecision || !conflict.remoteSnapshotFresh) {
       return '当前展示的云端快照不是本轮冲突中的最新结果，系统建议仅供参考；请先重新同步或逐项确认。';
     }
 
@@ -679,17 +702,5 @@ export class DashboardModalComponent implements OnInit {
     };
   }
 
-  private countResolutionChoices(plan: ConflictResolutionPlan): { local: number; remote: number } {
-    const counts = { local: 0, remote: 0 };
 
-    for (const choice of Object.values(plan.taskChoices)) {
-      if (choice === 'local') {
-        counts.local++;
-      } else {
-        counts.remote++;
-      }
-    }
-
-    return counts;
-  }
 }

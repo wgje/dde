@@ -691,6 +691,10 @@ export class ProjectOperationService {
     return this.projectConflict.resolveConflict(projectId, choice, options);
   }
 
+  async resumeConflictResolution(projectId: string): Promise<boolean> {
+    return this.projectConflict.resumeConflictResolution(projectId);
+  }
+
   async resolveConflictWithPlan(
     projectId: string,
     plan: ConflictResolutionPlan,

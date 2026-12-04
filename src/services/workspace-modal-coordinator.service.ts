@@ -568,21 +568,19 @@ export class WorkspaceModalCoordinatorService {
     this._conflictModalRef?.componentRef.setInput('activeResolution', activeResolution);
   }
 
-  private notifyConflictResolutionSuccess(action: ConflictResolutionAction): void {
-    switch (action) {
-      case 'local':
-        this.toast.success('已保留本地修改', '冲突解决结果已同步并归档');
-        return;
-      case 'remote':
-        this.toast.success('已采用云端版本', '当前项目已切换到云端结果');
-        return;
-      case 'merge':
-        this.toast.success('已合并两边修改', '冲突解决结果已同步并归档');
-        return;
-      case 'plan':
-        this.toast.success('已按系统建议解决冲突', '冲突解决结果已同步并归档');
-        return;
-    }
+  private notifyConflictResolutionSuccess(_action: ConflictResolutionAction): void {
+    // A stored decision may have been resumed instead of the newly clicked choice.
+    this.toast.success('冲突已处理', '结果已确认并归档');
+  }
+
+  private async showPendingConflictCenter(): Promise<void> {
+    // "pending" is not cancellation: keep active/stored evidence and move to
+    // the persistent page, which distinguishes fresh choices from recovery.
+    const modal = this._conflictModalRef;
+    this._conflictModalRef = null;
+    this._pendingConflict = null;
+    modal?.close({ choice: 'pending' });
+    await this.openDashboard({ initialTab: 'conflicts' });
   }
 
   private async resolveConflictWith(strategy: 'local' | 'remote' | 'merge'): Promise<void> {
@@ -598,6 +596,7 @@ export class WorkspaceModalCoordinatorService {
       const resolved = await this.projectOps.resolveConflict(data.projectId, strategy, { backgroundPersist: false });
       if (!resolved) {
         this.toast.warning('冲突仍待处理', '云端尚未确认解决结果；本地冲突和操作证据已保留。');
+        await this.showPendingConflictCenter();
         return;
       }
       this._conflictModalRef?.close({ choice: strategy });
@@ -637,6 +636,7 @@ export class WorkspaceModalCoordinatorService {
       const resolved = await this.projectOps.resolveConflictWithPlan(data.projectId, plan, { backgroundPersist: false });
       if (!resolved) {
         this.toast.warning('冲突仍待处理', '云端尚未确认解决结果；本地冲突和操作证据已保留。');
+        await this.showPendingConflictCenter();
         return;
       }
       this._conflictModalRef?.close({ choice: 'merge' });

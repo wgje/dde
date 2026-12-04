@@ -152,7 +152,7 @@ describe('remote project choice durable local settlement', () => {
     await h.write(persisted);
     h.mockSyncCoordinator.conflictData.mockReturnValue({ projectId, local: h.local,
       remote: createProject({ id: projectId, name: 'Later remote baseline', version: 99 }) });
-    expect(await h.service.resolveConflict(projectId, 'remote')).toBe(true);
+    expect(await h.service.resumeConflictResolution(projectId)).toBe(true);
     expect(h.mockSyncCoordinator.resolveConflict).toHaveBeenCalledOnce();
     expect(h.mockSyncCoordinator.loadSingleProjectFromCloud).not.toHaveBeenCalled();
     expect(h.queue.settleResolvedProjectDeadLetters).toHaveBeenCalledWith(expect.objectContaining({

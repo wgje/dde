@@ -13,6 +13,8 @@ describe('direct development preview registry', () => {
     expect(resolveDemoPreviewScenario('unknown', 'active')).toBeUndefined();
   });
   it('includes before and result views for interactive changes', () => {
+    expect(resolveDemoPreviewScenario('dashboard', 'decision-pending')).toBeDefined();
+    expect(resolveDemoPreviewScenario('dashboard', 'decision-ready')).toBeDefined();
     expect(resolveDemoPreviewScenario('dock', 'create')).toBeDefined();
     expect(resolveDemoPreviewScenario('dock', 'created')).toBeDefined();
     expect(resolveDemoPreviewScenario('recovery', 'before')).toBeDefined();

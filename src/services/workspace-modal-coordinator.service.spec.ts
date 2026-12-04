@@ -441,22 +441,19 @@ describe('WorkspaceModalCoordinatorService', () => {
     expect(lastModalRef?.close).toHaveBeenCalledWith({ choice: 'local' });
     expect(setInputSpy).toHaveBeenCalledWith('isResolving', true);
     expect(setInputSpy).toHaveBeenCalledWith('activeResolution', 'local');
-    expect(mockToast.success).toHaveBeenCalledWith('已保留本地修改', '冲突解决结果已同步并归档');
+    expect(mockToast.success).toHaveBeenCalledWith('冲突已处理', '结果已确认并归档');
   });
 
-  it('should keep conflict modal open when resolveConflict returns false', async () => {
+  it('routes an unfinished choice to the persistent conflict center instead of offering misleading replacement buttons', async () => {
     await service.openConflictModal({ projectId: 'p-1' } as ConflictData);
+    const originalRef = lastModalRef;
     mockProjectOps.resolveConflict.mockResolvedValueOnce(false);
-
+    const dashboard = vi.spyOn(service, 'openDashboard').mockResolvedValue(undefined);
     await service.resolveConflictLocal();
-
-      expect(mockProjectOps.resolveConflict).toHaveBeenCalledWith('p-1', 'local', { backgroundPersist: false });
-    expect(lastModalRef?.close).not.toHaveBeenCalled();
-
-    mockProjectOps.resolveConflict.mockResolvedValueOnce(true);
-    await service.resolveConflictLocal();
-
-    expect(lastModalRef?.close).toHaveBeenCalledWith({ choice: 'local' });
+    expect(originalRef?.close).toHaveBeenCalledWith({ choice: 'pending' });
+    expect(dashboard).toHaveBeenCalledWith({ initialTab: 'conflicts' });
+    expect(mockSyncCoordinator.clearActiveConflict).not.toHaveBeenCalled();
+    expect(mockToast.success).not.toHaveBeenCalled();
   });
 
   it('should apply conflict resolution plan and close modal', async () => {
@@ -473,7 +470,7 @@ describe('WorkspaceModalCoordinatorService', () => {
       }, { backgroundPersist: false });
     expect(lastModalRef?.close).toHaveBeenCalledWith({ choice: 'merge' });
     expect(setInputSpy).toHaveBeenCalledWith('activeResolution', 'plan');
-    expect(mockToast.success).toHaveBeenCalledWith('已按系统建议解决冲突', '冲突解决结果已同步并归档');
+    expect(mockToast.success).toHaveBeenCalledWith('冲突已处理', '结果已确认并归档');
   });
 
   it('should pass remote snapshot freshness into the conflict modal input', async () => {
@@ -511,9 +508,11 @@ describe('WorkspaceModalCoordinatorService', () => {
     expect(lastModalRef?.close).toHaveBeenCalledWith({ choice: 'merge' });
   });
 
-  it('should keep conflict modal open when applyPlan resolution returns false', async () => {
+  it('routes an unfinished plan to the persistent conflict center without clearing evidence', async () => {
     await service.openConflictModal({ projectId: 'p-1' } as ConflictData);
     mockProjectOps.resolveConflictWithPlan.mockResolvedValueOnce(false);
+    const originalRef = lastModalRef;
+    const dashboard = vi.spyOn(service, 'openDashboard').mockResolvedValue(undefined);
 
     const openCall = mockDynamicModal.open.mock.calls[0] as unknown[];
     const config = openCall[1] as {
@@ -531,12 +530,14 @@ describe('WorkspaceModalCoordinatorService', () => {
       taskChoices: { 'task-1': 'remote' },
       appliedBy: 'user',
     }, { backgroundPersist: false });
-    expect(lastModalRef?.close).not.toHaveBeenCalled();
+    expect(originalRef?.close).toHaveBeenCalledWith({ choice: 'pending' });
+    expect(dashboard).toHaveBeenCalledWith({ initialTab: 'conflicts' });
+    expect(mockSyncCoordinator.clearActiveConflict).not.toHaveBeenCalled();
     expect(mockToast.success).not.toHaveBeenCalled();
     expect(mockToast.warning).toHaveBeenCalledWith(
       '冲突仍待处理', '云端尚未确认解决结果；本地冲突和操作证据已保留。',
     );
-    expect(setInputSpy).toHaveBeenCalledWith('isResolving', false);
+    expect(originalRef?.close).toHaveBeenCalledOnce();
   });
 
   // ── cancelConflictResolution ───────────────────────────────
