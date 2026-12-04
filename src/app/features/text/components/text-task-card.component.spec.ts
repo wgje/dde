@@ -565,4 +565,9 @@ describe('TextTaskCardComponent', () => {
       }
     }
   });
+  it('reports all actual task status labels, including archived', () => {
+    const card = TestBed.runInInjectionContext(() => new TextTaskCardComponent());
+    (card as unknown as { task: () => Task }).task = () => createTask({ status: 'archived' });
+    expect(card.statusLabel()).toBe('Archived');
+  });
 });
