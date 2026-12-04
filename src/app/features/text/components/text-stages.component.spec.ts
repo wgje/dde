@@ -87,40 +87,6 @@ describe('TextStagesComponent', () => {
     expect(stageList?.classList.contains('stage-scroll-container')).toBe(true);
   });
 
-  it('阶段和延伸筛选使用统一低对比控件与实心 SVG 箭头', () => {
-    const triggers = Array.from(
-      fixture.nativeElement.querySelectorAll('.inline-filter-trigger'),
-    ) as HTMLButtonElement[];
-
-    expect(triggers).toHaveLength(2);
-    for (const trigger of triggers) {
-      const icon = trigger.querySelector('svg.inline-filter-chevron') as SVGElement | null;
-      expect(icon).not.toBeNull();
-      expect(icon?.getAttribute('viewBox')).toBe('0 0 24 24');
-      expect(icon?.getAttribute('aria-hidden')).toBe('true');
-      expect(icon?.querySelector('path')?.getAttribute('d')).toBe('M6.7 9h10.6a.8.8 0 0 1 .6 1.33l-5.3 5.9a.8.8 0 0 1-1.2 0l-5.3-5.9A.8.8 0 0 1 6.7 9Z');
-      expect(trigger.textContent).not.toContain('⌄');
-    }
-  });
-
-  it('uses a real keyboard-accessible button to add a stage', () => {
-    const added = vi.fn();
-    fixture.componentInstance.addNewStage.subscribe(added);
-    const button = fixture.nativeElement.querySelector('.add-stage-button') as HTMLButtonElement;
-    expect(button.tagName).toBe('BUTTON');
-    expect(button.type).toBe('button');
-    button.click();
-    expect(added).toHaveBeenCalledOnce();
-  });
-
-  it('declares a wrapping grid without changing stage DOM ordering', () => {
-    const source = readFileSync(resolve(__dirname, 'text-stages.component.ts'), 'utf8');
-    expect(source).toContain('repeat(auto-fit, minmax(min(100%, 320px), 1fr))');
-    expect(source).toContain('@for (stage of visibleStages(); track stage.stageNumber)');
-    expect(source).not.toContain('grid-auto-flow: dense');
-    expect(source).toContain('overflow-x: hidden');
-  });
-
   it('should declare the forwarded linked-task payload as taskId plus event', () => {
     const source = readFileSync(resolve(__dirname, 'text-stages.component.ts'), 'utf8');
 

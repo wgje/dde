@@ -22,13 +22,11 @@
     "controls",
     "feedback",
     "task-archive",
-    "settings-queue",
-    "sidebar",
-    "text-layout",
-    "filters"
+    "settings-queue"
   ],
   "exceptions": {
     "app-project-shell": "ordinary Demo structural shell",
+    "app-workspace-sidebar-panel": "ordinary workspace shell composition; its real SyncStatus child is covered by the feedback fixture and the shell panel requires the live workspace template surface",
     "app-demo-banner": "ordinary Demo structural shell",
     "app-parking-dock": "ordinary Demo structural shell",
     "app-login-modal": "out-of-scope authentication",
@@ -38,7 +36,12 @@
     "app-migration-modal": "out-of-scope migration",
     "app-storage-escape-modal": "out-of-scope storage recovery",
     "app-settings-modal": "Workspace settings orchestrator: its queue-only production section is mounted by settings-queue/preview and settings-queue/restored; owner/file/session integration is exercised by local-backup-ui-queue-escape.integration.spec.ts. The full auth/backup/SiYuan modal shell stays outside isolated normal fixtures.",
-    "app-dock-status-machine-pip": "Native document-picture-in-picture host requires user gesture/browser capability; status/* covers in-page HUD, not native PiP."
+    "app-dock-status-machine-pip": "Native document-picture-in-picture host requires user gesture/browser capability; status/* covers in-page HUD, not native PiP.",
+    "app-settings-modal-focus": "not present at release HEAD; no runtime selector exists to preview",
+    "app-settings-modal-routines": "not present at release HEAD; no runtime selector exists to preview",
+    "app-settings-modal-transfer": "not present at release HEAD; no runtime selector exists to preview",
+    "app-settings-modal-backup": "not present at release HEAD; no runtime selector exists to preview",
+    "app-settings-modal-siyuan": "not present at release HEAD; no runtime selector exists to preview"
   },
   "selectorFixtureHints": {
     "app-text-task-card": {
@@ -113,10 +116,7 @@
     },
     "app-conflict-modal": {
       "test": "src/app/dev-preview/demo-dashboard-preview.component.spec.ts",
-      "scenario": {
-        "widget": "dashboard",
-        "state": "resolution"
-      }
+      "scenario": { "widget": "dashboard", "state": "resolution" }
     },
     "app-dashboard-modal": {
       "test": "src/app/dev-preview/demo-dashboard-preview.component.spec.ts",
@@ -224,17 +224,17 @@
       }
     },
     "app-text-unassigned": {
-      "test": "src/app/dev-preview/demo-text-lists-preview.component.spec.ts",
+      "test": "src/app/dev-preview/demo-task-archive-preview.component.spec.ts",
       "scenario": {
-        "widget": "text-lists",
+        "widget": "task-archive",
         "state": "unassigned"
       }
     },
     "app-text-unfinished": {
-      "test": "src/app/dev-preview/demo-text-lists-preview.component.spec.ts",
+      "test": "src/app/dev-preview/demo-task-archive-preview.component.spec.ts",
       "scenario": {
-        "widget": "text-lists",
-        "state": "unfinished"
+        "widget": "task-archive",
+        "state": "assigned"
       }
     },
     "app-pwa-install-prompt-banner": {
@@ -448,10 +448,10 @@
       }
     },
     "app-text-stages": {
-      "test": "src/app/dev-preview/demo-text-layout-preview.component.spec.ts",
+      "test": "src/app/dev-preview/demo-task-archive-preview.component.spec.ts",
       "scenario": {
-        "widget": "text-layout",
-        "state": "default"
+        "widget": "task-archive",
+        "state": "assigned"
       }
     },
     "app-settings-modal-queue-restore": {
@@ -459,62 +459,6 @@
       "scenario": {
         "widget": "settings-queue",
         "state": "preview"
-      }
-    },
-    "app-workspace-sidebar-panel": {
-      "test": "src/app/dev-preview/demo-sidebar-preview.component.spec.ts",
-      "scenario": {
-        "widget": "sidebar",
-        "state": "mobile-exception-stack"
-      }
-    },
-    "app-text-view-header": {
-      "test": "src/app/dev-preview/demo-text-filters-preview.component.spec.ts",
-      "scenario": {
-        "widget": "filters",
-        "state": "top"
-      }
-    },
-    "app-settings-modal-focus": {
-      "test": "src/app/dev-preview/demo-preview-surfaces.component.spec.ts",
-      "scenario": {
-        "widget": "settings",
-        "state": "focus"
-      }
-    },
-    "app-settings-modal-routines": {
-      "test": "src/app/dev-preview/demo-preview-surfaces.component.spec.ts",
-      "scenario": {
-        "widget": "settings",
-        "state": "routines"
-      }
-    },
-    "app-settings-modal-transfer": {
-      "test": "src/app/dev-preview/demo-preview-surfaces.component.spec.ts",
-      "scenario": {
-        "widget": "settings",
-        "state": "data"
-      }
-    },
-    "app-settings-modal-backup": {
-      "test": "src/app/dev-preview/demo-preview-surfaces.component.spec.ts",
-      "scenario": {
-        "widget": "settings",
-        "state": "backup-setup"
-      }
-    },
-    "app-settings-modal-siyuan": {
-      "test": "src/app/dev-preview/demo-preview-surfaces.component.spec.ts",
-      "scenario": {
-        "widget": "settings",
-        "state": "siyuan-direct"
-      }
-    },
-    "app-settings-help-label": {
-      "test": "src/app/dev-preview/demo-preview-surfaces.component.spec.ts",
-      "scenario": {
-        "widget": "settings",
-        "state": "layout"
       }
     }
   }

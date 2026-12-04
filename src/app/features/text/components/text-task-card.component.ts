@@ -36,7 +36,6 @@ const SIDECAR_PREVIEW_GAP_PX = 8;
       (dragover)="onDragOver($event)"
       (touchstart.passive)="onTouchStart($event)"
       class="text-task-card relative min-w-0 bg-canvas/90 dark:bg-stone-800/90 border rounded-lg cursor-pointer hover:border-retro-muted/40 dark:hover:border-stone-600 transition-colors duration-150 group stack-card"
-      [class.text-task-card--mobile]="isMobile()"
       [class.overflow-visible]="sidecarSummary().hasSignals"
       [class.overflow-hidden]="!sidecarSummary().hasSignals"
       [class.text-task-card--contains-paint]="!sidecarSummary().hasSignals"
@@ -76,13 +75,12 @@ const SIDECAR_PREVIEW_GAP_PX = 8;
                 class="text-[8px] px-1 py-0.5 rounded font-medium"
                 [ngClass]="{
                   'bg-emerald-100 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300': task().status === 'completed',
-                  'bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300': task().status === 'active',
-                  'bg-stone-100 dark:bg-stone-700 text-stone-600 dark:text-stone-300': task().status === 'archived'
+                  'bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300': task().status !== 'completed'
                 }">
-                {{ statusLabel() }}
+                {{ task().status === 'completed' ? 'Completed' : 'Active' }}
               </span>
             </div>
-            <span class="text-task-created-date font-light"
+            <span class="text-retro-muted/60 dark:text-stone-500 font-light"
                   [ngClass]="{'text-[10px]': !isMobile(), 'text-[9px]': isMobile()}">
               {{ task().createdDate | date:'yyyy/MM/dd HH:mm' }}
             </span>
@@ -185,7 +183,6 @@ const SIDECAR_PREVIEW_GAP_PX = 8;
     </div>
   `,
   styles: [`
-    :host { display: block; min-width: 0; }
     .text-task-card {
       touch-action: pan-y pinch-zoom;
       contain: layout;
@@ -196,17 +193,9 @@ const SIDECAR_PREVIEW_GAP_PX = 8;
       contain: layout paint;
     }
 
-    .text-task-drag-handle { touch-action: none; }
-    [data-testid="task-title-label"] { overflow-wrap: anywhere; }
-    .text-task-created-date { color: var(--theme-text, #57534e); }
-    .text-task-card:not(.text-task-card--mobile) .text-task-drag-handle { min-width: 48px; min-height: 48px; }
-    .markdown-preview-compact { color: var(--theme-text, #57534e); font-size: 12px; font-weight: 400; }
-    .text-task-card--mobile .markdown-preview-compact { font-size: 10px; }
-    .text-task-sidecar-trigger button:focus-visible, .text-task-drag-handle:focus-visible { outline: 2px solid var(--theme-primary, #0f766e); outline-offset: 2px; }
-    @media (pointer: coarse) {
-      .text-task-card:not(.text-task-card--mobile) .text-task-drag-handle, .text-task-card:not(.text-task-card--mobile) .text-task-sidecar-trigger button { min-width: 48px; min-height: 48px; }
+    .text-task-drag-handle {
+      touch-action: none;
     }
-    @media (prefers-reduced-motion: reduce) { .text-task-card { transition: none; } }
   `],
 })
 export class TextTaskCardComponent implements OnDestroy {
@@ -227,7 +216,6 @@ export class TextTaskCardComponent implements OnDestroy {
   private readonly DOUBLE_CLICK_DELAY = 300;
 
   task = input.required<Task>();
-  readonly statusLabel = computed(() => this.task().status === 'completed' ? 'Completed' : this.task().status === 'archived' ? 'Archived' : 'Active');
   isMobile = input(false);
   isSelected = input(false);
   isDragging = input(false);
