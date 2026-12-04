@@ -254,3 +254,9 @@ Manual project retry reads the resolution archive and pending queue in one owner
 The dashboard distinguishes entity count from historical operation count, labels task counts explicitly, and uses a fresh remote project for current diagnosis while preserving old operation evidence and its provenance. Preview fixtures exercise actual components in memory and do not write production data.
 
 IndexedDB rule: complete unrelated asynchronous work, including cryptographic digests, before opening the write transaction. Wait for transaction completion and read back durable state before removing the conflict binding. Primary reference: [idb transaction lifetime](https://github.com/jakearchibald/idb#transaction-lifetime). This external rule was checked through Context7 `/jakearchibald/idb`; repository behavior is established by local source and regression tests.
+
+### Dashboard-only remote selection (2026-12-04)
+
+A stored conflict can be resolved from the dashboard without an active popup conflict. The remote-selection fence accepts an unchanged null popup state, but still rejects a popup arriving or changing during snapshot persistence. Snapshot failure retains the same durable selection; retry does not fetch a new baseline or create a new decision identity.
+
+`ProjectConflictCaptureService.loadRemoteProjectForResolution` reads a fresh owner/session-fenced baseline without saving a new conflict or notifying another capture. Resolution keeps the original conflict cutoff and operation evidence for exact archival. Actual conflict ingress still uses durable capture and its notification lifecycle. Real IndexedDB integration covers requirement, reservation, owner snapshot, failure archive and retirement; in-memory UI previews alone do not prove this path.
