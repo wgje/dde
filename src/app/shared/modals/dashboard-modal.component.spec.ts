@@ -306,6 +306,92 @@ describe('DashboardModalComponent conflict resolution', () => {
     ]);
   });
 
+  it('does not advertise fresh task choices when a durable decision already exists', async () => {
+    const record = { ...createConflictRecord(true), localHandoff: { kind: 'resolved-project-conflict', state: 'reserved' } };
+    conflictStorageMock.getAllConflicts.mockResolvedValueOnce([record]);
+    await component.loadConflicts();
+    const item = component.conflictItems()[0];
+    expect(item).toMatchObject({ hasStoredDecision: true });
+    expect(component.canApplySuggestedResolution(item)).toBe(false);
+  });
+
+  it('resumes the original decision instead of reporting a newly clicked remote choice as applied', async () => {
+    const record = { ...createConflictRecord(true), localHandoff: { kind: 'resolved-project-conflict', state: 'reserved' } };
+    conflictStorageMock.getConflict.mockResolvedValueOnce(record);
+    const resume = vi.fn(async () => true);
+    Object.assign(projectOpsMock, { resumeConflictResolution: resume });
+    await component.resolveUseRemote('proj-1');
+    expect(resume).toHaveBeenCalledWith('proj-1');
+    expect(projectOpsMock.resolveConflict).not.toHaveBeenCalled();
+    expect(toastMock.success).not.toHaveBeenCalledWith('已采用云端版本', expect.anything());
+    expect(toastMock.success).toHaveBeenCalledWith('原决策已完成', expect.any(String));
+  });
+
+  it('keeps an in-flight resolution busy through list reloads and ignores duplicate clicks', async () => {
+    const record = createConflictRecord(true);
+    conflictStorageMock.getAllConflicts.mockResolvedValue([record]);
+    conflictStorageMock.getConflict.mockResolvedValue(record);
+    let finish!: (value: boolean) => void;
+    projectOpsMock.resolveConflict.mockImplementationOnce(() => new Promise<boolean>(resolve => { finish = resolve; }));
+    await component.loadConflicts();
+    const first = component.resolveUseLocal('proj-1');
+    await vi.waitFor(() => expect(projectOpsMock.resolveConflict).toHaveBeenCalledOnce());
+    await component.loadConflicts();
+    expect(component.conflictItems()[0].isResolving).toBe(true);
+    await component.resolveUseRemote('proj-1');
+    expect(projectOpsMock.resolveConflict).toHaveBeenCalledOnce();
+    finish(false); await first;
+    expect(component.conflictItems()[0].isResolving).toBe(false);
+  });
+
+  it('does not discard an original durable decision even if an orphan discard click arrives late', async () => {
+    const record = { ...createConflictRecord(true), localHandoff: { state: 'reserved' } };
+    conflictStorageMock.getConflict.mockResolvedValueOnce(record);
+    const remove = vi.fn(); Object.assign(conflictStorageMock, { deleteConflict: remove });
+    await component.discardOrphanConflict('proj-1');
+    expect(remove).not.toHaveBeenCalled();
+    expect(toastMock.success).not.toHaveBeenCalled();
+  });
+
+  it('does not report completion if a new or remaining conflict is read back after recovery', async () => {
+    const record = { ...createConflictRecord(true), localHandoff: { state: 'reserved' } };
+    conflictStorageMock.getConflict.mockResolvedValueOnce(record);
+    conflictStorageMock.getAllConflicts.mockResolvedValueOnce([record]);
+    Object.assign(projectOpsMock, { resumeConflictResolution: vi.fn(async () => true) });
+    await component.resolveUseLocal('proj-1');
+    expect(toastMock.success).not.toHaveBeenCalled();
+    expect(toastMock.warning).toHaveBeenCalledWith('原决策尚未完成', expect.any(String));
+  });
+
+  it('preserves task choices only while the same persisted conflict is reloaded', async () => {
+    const record = createConflictRecord(true);
+    conflictStorageMock.getAllConflicts.mockResolvedValue([record]);
+    await component.loadConflicts(); component.toggleSelectiveMode('proj-1');
+    component.onTaskSelectionChange('proj-1', new Map([['task-1', 'remote']]));
+    await component.loadConflicts();
+    expect(component.conflictItems()[0].selectiveMode).toBe(true);
+    expect(component.conflictItems()[0].taskResolutions?.get('task-1')).toBe('remote');
+    conflictStorageMock.getAllConflicts.mockResolvedValueOnce([{ ...record, conflictedAt: '2026-12-04T10:00:00Z' }]);
+    await component.loadConflicts();
+    expect(component.conflictItems()[0].selectiveMode).toBe(false);
+    expect(component.conflictItems()[0].taskResolutions).toBeUndefined();
+  });
+
+  it('ignores late conflict-list reads after a newer load or owner switch', async () => {
+    let finish!: (records: ReturnType<typeof createConflictRecord>[]) => void;
+    conflictStorageMock.getAllConflicts.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const first = component.loadConflicts();
+    conflictStorageMock.getAllConflicts.mockResolvedValueOnce([]);
+    await component.loadConflicts();
+    finish([createConflictRecord(true)]); await first;
+    expect(component.conflictItems()).toEqual([]);
+    conflictStorageMock.getAllConflicts.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const oldOwner = component.loadConflicts();
+    authUserId.set('another-owner'); finish([createConflictRecord(true)]); await oldOwner;
+    expect(component.conflictItems()).toEqual([]);
+    authUserId.set('user-1');
+  });
+
   it('resolveUseRemote 不应把存储中的 stale remote 重新注入 active conflict', async () => {
     conflictStorageMock.getConflict.mockResolvedValueOnce(createConflictRecord(false));
     const loadConflictsSpy = vi.spyOn(component, 'loadConflicts').mockResolvedValue(undefined);
@@ -315,7 +401,7 @@ describe('DashboardModalComponent conflict resolution', () => {
     expect(projectOpsMock.resolveConflict).toHaveBeenCalledWith('proj-1', 'remote', { backgroundPersist: false });
     expect(syncCoordinatorMock.captureConflict).not.toHaveBeenCalled();
     expect(loadConflictsSpy).toHaveBeenCalled();
-    expect(toastMock.success).toHaveBeenCalledWith('已采用云端版本', '冲突解决结果已同步并归档');
+    expect(toastMock.success).toHaveBeenCalledWith('冲突已处理', '结果已确认并归档');
   });
 
   it('resolveUseLocal 失败时不应误报成功', async () => {
@@ -404,8 +490,8 @@ describe('DashboardModalComponent conflict resolution', () => {
     expect(projectOpsMock.resolveConflict).not.toHaveBeenCalled();
     expect(loadConflictsSpy).toHaveBeenCalled();
     expect(toastMock.success).toHaveBeenCalledWith(
-      '智能解决完成',
-      expect.stringContaining('其中 1 项来自您的明确选择'),
+      '冲突已处理',
+      '结果已确认并归档',
     );
   });
 

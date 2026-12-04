@@ -190,7 +190,7 @@
                             }">
                         {{ conflict.reasonLabel }}
                       </span>
-                      @if (conflict.isOrphan) {
+                      @if (conflict.isOrphan && !conflict.hasStoredDecision) {
                         <span class="px-1.5 py-0.5 text-[9px] font-medium rounded bg-stone-200 text-stone-600 dark:bg-stone-700 dark:text-stone-300 flex-shrink-0" title="本地已找不到该项目，正常的冲突解决路径不可用">
                           项目已删除
                         </span>
@@ -205,7 +205,7 @@
                     </div>
                   </div>
 
-                  @if (conflict.isOrphan) {
+                  @if (conflict.isOrphan && !conflict.hasStoredDecision) {
                     <div class="mb-2 rounded-lg border border-stone-200 bg-stone-50 dark:border-stone-700 dark:bg-stone-800/50 p-2.5">
                       <p class="text-[11px] text-stone-600 dark:text-stone-300 mb-2">
                         本地数据中已找不到该项目，正常的"本地覆盖/云端覆盖/合并"操作无法继续。如果您确认无需保留此冲突记录，可以将其从本地丢弃。
@@ -218,14 +218,14 @@
                     </div>
                   }
 
-                  @if (!conflict.remoteSnapshotFresh) {
+                  @if (!conflict.remoteSnapshotFresh && !conflict.hasStoredDecision) {
                     <div class="mb-3 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-2 text-[10px] text-amber-800 dark:border-amber-700 dark:bg-amber-900/30 dark:text-amber-200" data-testid="conflict-needs-fresh-remote">
                       当前没有本轮新鲜云端快照。历史操作记录仅用于核对，不会生成系统建议；重新同步取得云端基线后再处理。
                     </div>
                   }
 
                   <!-- 系统诊断摘要 -->
-                  @if (conflict.autoReport) {
+                  @if (conflict.autoReport && !conflict.hasStoredDecision) {
                     <div class="mb-3 p-2.5 bg-white dark:bg-stone-800 rounded-lg border border-stone-100 dark:border-stone-700">
                       <div class="flex items-center gap-2 mb-1.5">
                         <svg class="w-3.5 h-3.5 text-violet-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
@@ -261,6 +261,12 @@
                   }
 
                   <!-- 操作按钮 -->
+                  @if (conflict.hasStoredDecision) {
+                    <button type="button" (click)="resumeConflictResolution(conflict.projectId)" [disabled]="conflict.isResolving"
+                      class="min-h-12 rounded-lg bg-indigo-500 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-600 disabled:opacity-50">
+                      {{ conflict.isResolving ? '正在继续原选择' : '继续完成原选择' }}
+                    </button>
+                  } @else {
                   <div class="flex flex-wrap gap-2">
                     @if (canApplySuggestedResolution(conflict)) {
                       <button (click)="applyAutoResolution(conflict)" [disabled]="conflict.isResolving"
@@ -281,6 +287,9 @@
                       }">
                       {{ conflict.selectiveMode ? '✓ 逐任务选择中' : '逐任务选择' }}
                     </button>
+                    <details class="w-full rounded-lg border border-stone-200 dark:border-stone-700" data-testid="conflict-project-choices">
+                      <summary class="cursor-pointer px-3 py-2 text-xs font-medium text-stone-600 dark:text-stone-300">整项目处理</summary>
+                      <div class="flex flex-wrap gap-2 px-3 pb-3">
                     <button (click)="resolveUseLocal(conflict.projectId)" [disabled]="conflict.isResolving"
                       class="px-3 py-2 text-xs font-medium bg-indigo-500 hover:bg-indigo-600 text-white rounded-lg transition-colors disabled:opacity-50 flex items-center justify-center gap-1.5">
                       @if (conflict.isResolving && conflict.activeResolution === 'local') {
@@ -302,7 +311,10 @@
                       }
                       {{ conflict.isResolving && conflict.activeResolution === 'merge' ? '正在合并两边修改' : '合并保留两边' }}
                     </button>
+                      </div>
+                    </details>
                   </div>
+                  }
                 </div>
                 @if (conflict.operationConflictSummaries.length > 0) {
                   <details data-testid="conflict-operation-evidence" class="border-b border-amber-100 bg-amber-50/60 px-3 py-2 dark:border-amber-800/50 dark:bg-amber-900/20">
@@ -356,8 +368,8 @@
                   <app-conflict-task-diff
                     [localTasks]="conflict.localTasks"
                     [remoteTasks]="conflict.remoteTasks"
-                    [selectable]="!!conflict.selectiveMode"
-                    [recommendations]="conflict.autoReport?.recommendations || []"
+                    [selectable]="!!conflict.selectiveMode && !conflict.hasStoredDecision && !conflict.isResolving"
+                    [recommendations]="conflict.hasStoredDecision ? [] : conflict.autoReport?.recommendations || []"
                     (selectionChange)="onTaskSelectionChange(conflict.projectId, $event)" />
                 </div>
               </div>

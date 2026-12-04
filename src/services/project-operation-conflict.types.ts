@@ -42,6 +42,8 @@ export interface ResolveConflictInternalOptions {
   requiresRemoteProject: boolean;
   finalizeAsRemote: boolean;
   backgroundPersist: boolean;
+  /** Resume an existing durable decision only; never create a new choice. */
+  resumeOnly?: boolean;
   filterPendingTaskDeletes?: (taskIds: string[]) => string[];
   runResolution: (localProject: Project, remoteProject: Project | undefined) => Promise<Result<Project, OperationError>>;
 }

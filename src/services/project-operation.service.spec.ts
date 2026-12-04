@@ -970,6 +970,24 @@ describe('ProjectOperationService', () => {
         .requestProjectConflictHandoffRecovery = vi.fn(() => true);
     }
 
+    it('resume-only never creates a new choice when the stored handoff disappeared', async () => {
+      primeHeldConflict('reserved');
+      mockConflictStorage.getConflict.mockResolvedValue(null);
+      await expect(service.resumeConflictResolution('proj-held')).resolves.toBe(false);
+      expect(mockSyncCoordinator.resolveConflict).not.toHaveBeenCalled();
+      expect(mockSyncCoordinator.loadSingleProjectFromCloud).not.toHaveBeenCalled();
+      expect(mockProjectConflictDirectSync.executeDurably).not.toHaveBeenCalled();
+    });
+    it('resume-only continues an existing decision without changing its original payload', async () => {
+      primeHeldConflict('reserved');
+      const before = await mockConflictStorage.getConflict();
+      await expect(service.resumeConflictResolution('proj-held')).resolves.toBe(false);
+      expect(mockSyncCoordinator.resolveConflict).not.toHaveBeenCalled();
+      expect(mockProjectConflictDirectSync.executeDurably).not.toHaveBeenCalled();
+      expect(await mockConflictStorage.getConflict()).toEqual(before);
+      expect(mockConflictStorage.saveConflict).not.toHaveBeenCalled();
+    });
+
     it.each(['required', 'reserved', 'effects-applied'] as const)(
       'stored %s localHandoff 时不重新计算 resolve，也不写入另一份 durable payload',
       async state => {

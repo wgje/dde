@@ -24,6 +24,7 @@ export class DemoDashboardMemoryService {
   readonly message = signal('');
   private conflict: ConflictRecord | null = null;
   private conflictReadUnavailable = false;
+  private decisionCanComplete = false;
   private resolutionWait: Promise<void> | null = null;
   readonly syncState = signal({ isOnline: true, isSyncing: false, syncError: null, backgroundSyncNotice: null, cloudSyncPausedReason: null, offlineMode: false });
 
@@ -32,12 +33,19 @@ export class DemoDashboardMemoryService {
     this.message.set('');
     this.resolutionWait = null;
     this.conflictReadUnavailable = state === 'conflicts-unavailable';
-    this.conflict = ['conflicts', 'conflicts-unavailable', 'conflicts-stale-snapshot', 'resolution', 'resolution-stale'].includes(state)
+    this.conflict = ['decision-pending', 'decision-ready', 'conflicts', 'conflicts-unavailable', 'conflicts-stale-snapshot', 'resolution', 'resolution-stale'].includes(state)
       ? createConflictFixture()
       : null;
     if (['conflicts-stale-snapshot', 'resolution-stale'].includes(state) && this.conflict) {
       this.conflict = { ...this.conflict, remoteSnapshotFresh: false };
     }
+    if (state.startsWith('decision-') && this.conflict) {
+      this.conflict.localHandoff = { kind: 'resolved-project-conflict', state: 'reserved',
+        ownerUserId: this.conflict.ownerUserId!, projectId: this.conflict.projectId,
+        actionId: crypto.randomUUID(), operationId: crypto.randomUUID(),
+        payloadDigest: 'isolated-preview-original-payload', conflictFingerprint: 'isolated-preview-original-conflict' };
+    }
+    this.decisionCanComplete = state === 'decision-ready';
     this.conflictCount.set(this.conflict ? 1 : 0);
     this.currentUserId.set(this.conflict?.ownerUserId ?? null);
   }
@@ -60,6 +68,10 @@ export class DemoDashboardMemoryService {
     if (this.resolutionWait) await this.resolutionWait;
     if (this.conflict?.projectId !== projectId) return false;
     this.conflict = null; this.conflictCount.set(0); return true;
+  }
+  async resumeConflictResolution(projectId: string): Promise<boolean> {
+    if (!this.conflict?.localHandoff || !this.decisionCanComplete) return false;
+    return this.resolveConflict(projectId);
   }
   async resolveConflictWithPlan(projectId: string): Promise<boolean> { return this.resolveConflict(projectId); }
   async resyncActiveProject(): Promise<{ success: boolean; conflictDetected: boolean; message: string }> {

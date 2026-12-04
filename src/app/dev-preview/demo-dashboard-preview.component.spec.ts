@@ -18,6 +18,43 @@ async function render(state: string) {
 }
 
 describe('DemoDashboardPreviewComponent', () => {
+  it.each(['decision-pending', 'decision-ready'])('shows only the real resume action for %s without replacing the decision', async state => {
+    const network = vi.spyOn(globalThis, 'fetch'); const storage = vi.spyOn(Storage.prototype, 'setItem');
+    const fixture = await render(state);
+    try {
+      const dashboard = fixture.debugElement.query(By.directive(DashboardModalComponent));
+      expect(dashboard).toBeTruthy();
+      const before = await fixture.componentInstance.memory.getAllConflicts();
+      const choices = Array.from(fixture.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>);
+      expect(choices.some(button => /本地覆盖云端|云端覆盖本地|合并保留两边|应用系统建议|逐任务选择/.test(button.textContent ?? ''))).toBe(false);
+      const resume = choices.find(button => button.textContent?.trim() === '继续完成原选择');
+      expect(resume).toBeTruthy(); resume!.click();
+      await vi.waitFor(() => {
+        fixture.detectChanges();
+        expect(fixture.componentInstance.memory.message()).toContain(state === 'decision-pending' ? '原决策尚未完成' : '原决策已完成');
+      });
+      await fixture.whenStable(); fixture.detectChanges();
+      if (state === 'decision-pending') {
+        expect(fixture.componentInstance.memory.conflictCount()).toBe(1);
+        expect(await fixture.componentInstance.memory.getAllConflicts()).toEqual(before);
+        expect(fixture.nativeElement.textContent).toContain('原决策尚未完成');
+      } else {
+        expect(fixture.componentInstance.memory.conflictCount()).toBe(0);
+        expect(fixture.nativeElement.textContent).toContain('原决策已完成');
+      }
+      expect(network).not.toHaveBeenCalled(); expect(storage).not.toHaveBeenCalled();
+    } finally { network.mockRestore(); storage.mockRestore(); }
+  });
+
+  it('keeps project-wide overwrite choices collapsed instead of presenting five competing actions', async () => {
+    const fixture = await render('conflicts');
+    const details = fixture.nativeElement.querySelector('[data-testid="conflict-project-choices"]') as HTMLDetailsElement;
+    expect(details).toBeTruthy(); expect(details.open).toBe(false);
+    expect(details.textContent).toContain('本地覆盖云端');
+    expect(details.textContent).toContain('云端覆盖本地');
+    expect(details.textContent).toContain('合并保留两边');
+  });
+
   it('keeps a real conflict button busy until durable settlement returns, then removes the resolved card', async () => {
     const fixture = await render('conflicts');
     let finish!: () => void;
