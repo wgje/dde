@@ -1,3 +1,6 @@
+import { DemoSidebarPreviewComponent } from './demo-sidebar-preview.component';
+import { DemoTextFiltersPreviewComponent } from './demo-text-filters-preview.component';
+import { DemoTextLayoutPreviewComponent } from './demo-text-layout-preview.component';
 import { DemoQueueRestorePreviewComponent } from './demo-queue-restore-preview.component';
 import { DemoTaskArchivePreviewComponent } from './demo-task-archive-preview.component';
 import { ChangeDetectionStrategy, Component, signal } from '@angular/core';
@@ -22,7 +25,7 @@ import { DEMO_PREVIEW_SCENARIOS, demoPreviewHref } from './demo-preview-registry
 
 @Component({
   selector: 'app-demo-preview-panel', standalone: true,
-  imports: [DemoQueueRestorePreviewComponent, DemoTaskArchivePreviewComponent, DemoDockEntryPreviewComponent, DemoFlowPanelsPreviewComponent, DemoFeedbackPreviewComponent, DemoFocusShellPreviewComponent, DemoFlowControlsPreviewComponent, DemoTextListsPreviewComponent, DemoControlsPreviewComponent, DemoKnowledgePreviewComponent, DemoDesktopDockPreviewComponent, DemoTaskTreePreviewComponent, DemoPreviewSurfacesComponent, DemoDashboardPreviewComponent, DemoBlackBoxPreviewComponent, DemoTaskPreviewComponent, DemoDockPreviewComponent, DemoFlowPreviewComponent, DemoFocusDecisionPreviewComponent], changeDetection: ChangeDetectionStrategy.OnPush,
+  imports: [DemoSidebarPreviewComponent, DemoTextFiltersPreviewComponent, DemoTextLayoutPreviewComponent, DemoQueueRestorePreviewComponent, DemoTaskArchivePreviewComponent, DemoDockEntryPreviewComponent, DemoFlowPanelsPreviewComponent, DemoFeedbackPreviewComponent, DemoFocusShellPreviewComponent, DemoFlowControlsPreviewComponent, DemoTextListsPreviewComponent, DemoControlsPreviewComponent, DemoKnowledgePreviewComponent, DemoDesktopDockPreviewComponent, DemoTaskTreePreviewComponent, DemoPreviewSurfacesComponent, DemoDashboardPreviewComponent, DemoBlackBoxPreviewComponent, DemoTaskPreviewComponent, DemoDockPreviewComponent, DemoFlowPreviewComponent, DemoFocusDecisionPreviewComponent], changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <section class="panel" data-testid="demo-preview-panel">
       <button type="button" (click)="expanded.update(toggle)" [attr.aria-expanded]="expanded()">开发预览区 · {{ expanded() ? '收起' : '展开' }}</button>
@@ -38,7 +41,10 @@ import { DEMO_PREVIEW_SCENARIOS, demoPreviewHref } from './demo-preview-registry
                 @switch (example.widget) {
           @case ('task-archive') { <app-demo-task-archive-preview [previewState]="example.state" /> }
                   @case ('desktop-dock') { <app-demo-desktop-dock-preview [state]="example.state" /> }
-                  @case ('task-tree') { <app-demo-task-tree-preview [state]="example.state" /> }
+                  @case ('sidebar') { <app-demo-sidebar-preview [state]="example.state" /> }
+          @case ('filters') { <app-demo-text-filters-preview [state]="example.state" /> }
+          @case ('text-layout') { <app-demo-text-layout-preview [state]="example.state" /> }
+          @case ('task-tree') { <app-demo-task-tree-preview [state]="example.state" /> }
                   @case ('task') { <app-demo-task-preview [state]="example.state" /> }
                   @case ('dock') { @if (example.state === 'mobile-entry' || example.state === 'mobile-open') { <app-demo-dock-entry-preview [state]="example.state" /> } @else { <app-demo-dock-preview widget="dock" [state]="example.state" /> } }
                   @case ('flow-controls') { <app-demo-flow-controls-preview [state]="example.state" /> }
