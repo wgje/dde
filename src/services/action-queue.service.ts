@@ -104,7 +104,7 @@ export class ActionQueueService {
   readonly storage = inject(ActionQueueStorageService);
 
   /** 项目冲突交接恢复入口由处理器注册；队列服务不复制恢复状态机。 */
-  private projectConflictHandoffRecoveryRequester: (() => void) | null = null;
+  private projectConflictHandoffRecoveryRequester: (() => void | Promise<void>) | null = null;
 
   private readonly enqueueMutations = inject(ActionQueueEnqueueMutationService);
   private readonly syncWriterLeaseGate = inject(ActionQueueSyncWriterLeaseService);
@@ -362,14 +362,22 @@ export class ActionQueueService {
   }
 
   /** 注册真正的 held 交接恢复控制器入口（不是普通 processQueue flush）。 */
-  setProjectConflictHandoffRecoveryRequester(requester: () => void): void {
+  setProjectConflictHandoffRecoveryRequester(requester: () => void | Promise<void>): void {
     this.projectConflictHandoffRecoveryRequester = requester;
   }
 
   /** 前台再次选择冲突时，请求恢复已有耐久决策；没有注册时返回 false。 */
   requestProjectConflictHandoffRecovery(): boolean {
     if (!this.projectConflictHandoffRecoveryRequester) return false;
-    this.projectConflictHandoffRecoveryRequester();
+    void Promise.resolve(this.projectConflictHandoffRecoveryRequester()).catch(error =>
+      this.warnSafely('Project conflict recovery deferred', { error }));
+    return true;
+  }
+
+  /** Foreground actions await the registered controller, not a timer or a queue flush. */
+  async requestProjectConflictHandoffRecoveryAndWait(): Promise<boolean> {
+    if (!this.projectConflictHandoffRecoveryRequester) return false;
+    await this.projectConflictHandoffRecoveryRequester();
     return true;
   }
 

@@ -1,5 +1,6 @@
 import { Injectable, inject } from '@angular/core';
 import type { Project } from '../models';
+import { ProjectDataService } from '../core-bridge';
 import { ActionQueueService } from './action-queue.service';
 import {
   ConflictHandoffContendedError,
@@ -51,7 +52,7 @@ export interface ProjectConflictActivatedHandoffRequest {
 }
 
 export type ProjectConflictDirectSyncResult =
-  | { status: 'applied' }
+  | { status: 'applied'; confirmedProject?: Project }
   | { status: 'aborted' }
   | { status: 'conflict'; result: SyncRpcResult }
   | { status: 'partial'; skippedIds: string[] };
@@ -85,7 +86,8 @@ interface PreparedDurableHandoff extends ProjectConflictRetrySettlementInput {
 
 @Injectable({ providedIn: 'root' })
 export class ProjectConflictDirectSyncService {
-  private readonly rpc = inject(SyncRpcClientService);
+  private readonly syncRpcClient = inject(SyncRpcClientService);
+  private readonly projectData = inject(ProjectDataService, { optional: true });
   private readonly actionQueue = inject(ActionQueueService);
   private readonly auth = inject(AuthService);
   private readonly conflictStorage = inject(ConflictStorageService);
@@ -220,7 +222,9 @@ export class ProjectConflictDirectSyncService {
         return { status: 'deferred' };
       }
 
-      const settled = await settle(input, () => this.isFenceCurrent(input, lease));
+      const settled = await settle({ ...input,
+        resolvedProject: result.confirmedProject ?? input.resolvedProject,
+      }, () => this.isFenceCurrent(input, lease));
       if (!this.isFenceCurrent(input, lease)) return { status: 'stale' };
       if (settled === 'retry') {
         processActivatedAction = await this.prepareAndActivateHandoff(input, lease);
@@ -357,7 +361,7 @@ export class ProjectConflictDirectSyncService {
   async execute(input: ProjectConflictDirectSyncRequest): Promise<ProjectConflictDirectSyncResult> {
     if (!this.isDirectSyncFenceCurrent(input)) return { status: 'aborted' };
 
-    const projectResult = await this.rpc.upsertProject({
+    const projectResult = await this.syncRpcClient.upsertProject({
       operationId: input.operationId,
       project: input.resolvedProject,
       ownerId: input.ownerUserId,
@@ -365,11 +369,11 @@ export class ProjectConflictDirectSyncService {
       abortSignal: input.abortSignal,
     });
     if (!this.isDirectSyncFenceCurrent(input)) return { status: 'aborted' };
-    if (!isApplied(projectResult)) return { status: 'conflict', result: projectResult };
+    if (!isApplied(projectResult)) return this.confirmConvergedDecision(input, projectResult, 'project', input.resolvedProject.id);
 
     const remoteTasks = new Map((input.remoteProject?.tasks ?? []).map(task => [task.id, task]));
     for (const task of [...input.resolvedProject.tasks].sort(byId)) {
-      const result = await this.rpc.upsertTask({
+      const result = await this.syncRpcClient.upsertTask({
         operationId: createProjectTaskUpsertOperationId(
           input.operationId, input.resolvedProject.id, task,
         ),
@@ -380,11 +384,11 @@ export class ProjectConflictDirectSyncService {
         abortSignal: input.abortSignal,
       });
       if (!this.isDirectSyncFenceCurrent(input)) return { status: 'aborted' };
-      if (!isApplied(result)) return { status: 'conflict', result };
+      if (!isApplied(result)) return this.confirmConvergedDecision(input, result, 'task', task.id);
     }
 
     if (input.taskIdsToDelete.length > 0) {
-      const result = await this.rpc.deleteTasks({
+      const result = await this.syncRpcClient.deleteTasks({
         operationId: createProjectTaskDeleteBatchOperationId(
           input.operationId,
           input.resolvedProject.id,
@@ -408,7 +412,7 @@ export class ProjectConflictDirectSyncService {
       (input.remoteProject?.connections ?? []).map(connection => [connection.id, connection]),
     );
     for (const connection of [...input.resolvedProject.connections].sort(byId)) {
-      const result = await this.rpc.upsertConnection({
+      const result = await this.syncRpcClient.upsertConnection({
         operationId: createProjectConnectionUpsertOperationId(
           input.operationId, input.resolvedProject.id, connection,
         ),
@@ -418,10 +422,40 @@ export class ProjectConflictDirectSyncService {
         abortSignal: input.abortSignal,
       });
       if (!this.isDirectSyncFenceCurrent(input)) return { status: 'aborted' };
-      if (!isApplied(result)) return { status: 'conflict', result };
+      if (!isApplied(result)) return this.confirmConvergedDecision(input, result, 'connection', connection.id);
     }
 
     return { status: 'applied' };
+  }
+
+  private async confirmConvergedDecision(
+    input: ProjectConflictDirectSyncRequest, result: SyncRpcResult,
+    entityType: 'project' | 'task' | 'connection', entityId: string,
+  ): Promise<ProjectConflictDirectSyncResult> {
+    // A rejected idempotent operation will replay that rejection forever. Do
+    // not re-stamp or replace its payload. Only an independently read complete
+    // matching graph proves that the selected outcome is already in the cloud.
+    if (result.status !== 'remote-newer' || ![
+      'stale_project_payload', 'stale_task_payload', 'stale_connection_payload',
+    ].includes(result.reason ?? '') || !this.projectData) return { status: 'conflict', result };
+    const rejectedAt = Date.parse(result.remoteUpdatedAt ?? '');
+    if (!Number.isFinite(rejectedAt)) return { status: 'conflict', result };
+    let remote: Project | null;
+    try {
+      remote = await this.projectData.loadFullProjectOptimized(input.resolvedProject.id, input.ownerUserId);
+    } catch { return { status: 'conflict', result }; }
+    if (!this.isDirectSyncFenceCurrent(input)) return { status: 'aborted' };
+    const observedEntity = entityType === 'project' ? remote
+      : entityType === 'task' ? remote?.tasks.find(item => item.id === entityId)
+        : remote?.connections.find(item => item.id === entityId);
+    const observedAt = Date.parse(observedEntity?.updatedAt ?? '');
+    if (!Number.isFinite(observedAt) || observedAt < rejectedAt) return { status: 'conflict', result };
+    if (!remote) return { status: 'conflict', result };
+    const matches = this.syncRpcClient.matchesProjectWriteState(
+      input.resolvedProject, remote, input.ownerUserId, input.taskIdsToDelete,
+    );
+    if (!matches) return { status: 'conflict', result };
+    return { status: 'applied', confirmedProject: structuredClone(remote) };
   }
 
   private isDirectSyncFenceCurrent(input: ProjectConflictDirectSyncRequest): boolean {

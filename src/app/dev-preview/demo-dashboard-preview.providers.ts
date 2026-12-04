@@ -24,11 +24,13 @@ export class DemoDashboardMemoryService {
   readonly message = signal('');
   private conflict: ConflictRecord | null = null;
   private conflictReadUnavailable = false;
+  private resolutionWait: Promise<void> | null = null;
   readonly syncState = signal({ isOnline: true, isSyncing: false, syncError: null, backgroundSyncNotice: null, cloudSyncPausedReason: null, offlineMode: false });
 
   reset(state: string): void {
     this.queueSize.set(state === 'queue' ? 2 : 0);
     this.message.set('');
+    this.resolutionWait = null;
     this.conflictReadUnavailable = state === 'conflicts-unavailable';
     this.conflict = ['conflicts', 'conflicts-unavailable', 'conflicts-stale-snapshot', 'resolution', 'resolution-stale'].includes(state)
       ? createConflictFixture()
@@ -52,7 +54,10 @@ export class DemoDashboardMemoryService {
   async deleteConflict(projectId: string): Promise<boolean> { return this.resolveConflict(projectId); }
   async refreshConflictCount(): Promise<void> { this.conflictCount.set(this.conflict ? 1 : 0); }
   getProject(projectId: string) { return this.conflict?.projectId === projectId ? this.conflict.localProject : undefined; }
+  holdResolutionUntil(wait: Promise<void>): void { this.resolutionWait = wait; }
   async resolveConflict(projectId: string): Promise<boolean> {
+    if (this.conflict?.projectId !== projectId) return false;
+    if (this.resolutionWait) await this.resolutionWait;
     if (this.conflict?.projectId !== projectId) return false;
     this.conflict = null; this.conflictCount.set(0); return true;
   }

@@ -149,8 +149,7 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
     // 在 memory-only 租约下会静默跳过 held 交接，用户看到“恢复中”却永远不恢复。
     const setRecoveryRequester = this.actionQueue.setProjectConflictHandoffRecoveryRequester;
     if (typeof setRecoveryRequester === 'function') {
-      setRecoveryRequester.call(this.actionQueue, () =>
-        queueMicrotask(() => this.heldHandoffRecovery.request()));
+      setRecoveryRequester.call(this.actionQueue, () => this.heldHandoffRecovery.request());
     }
     this.processorsInitialized = true;
     queueMicrotask(() => this.heldHandoffRecovery.request());
@@ -582,8 +581,8 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
       leaseSignal: processorContext?.leaseSignal, action, ownerUserId: mutationContext.ownerUserId,
       execute: async signal => await this.injector.get(ProjectConflictDirectSyncService, null)
         ?.executeActivatedHandoff({ action, abortSignal: signal, ...mutationContext }) ?? null,
-      settle: fence => this.settleProjectConflictHandoff({
-        action, resolvedProject: payload.project, ...mutationContext,
+      settle: (fence, confirmedProject) => this.settleProjectConflictHandoff({
+        action, resolvedProject: confirmedProject ?? payload.project, ...mutationContext,
       }, fence),
       complete: async () => {
         this.markRemoteActionSuccess(action.id);

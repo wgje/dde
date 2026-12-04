@@ -199,6 +199,54 @@ describe('resumeStoredConflictHandoff', () => {
 });
 
 describe('createStoredConflictHandoffResume', () => {
+  it('awaits durable recovery and reports completion instead of immediately returning pending', async () => {
+    let finish!: () => void;
+    const flight = new Promise<void>(resolve => { finish = resolve; });
+    const record = createConflict('reserved');
+    let remaining: ConflictRecord | null = record;
+    const recovery = vi.fn(async () => { await flight; remaining = null; return true; });
+    const clearActiveConflict = vi.fn();
+    const resume = createStoredConflictHandoffResume({
+      isSessionCurrent: () => true, getRemainingConflict: async () => remaining,
+      getRetiredConflict: async () => ({ ...record, localHandoff: undefined, acknowledged: true,
+        retiredLocalHandoffs: [{ ...record.localHandoff!, reservationId: record.localHandoff!.reservationId! }] }),
+      getActionQueue: () => ({ getCurrentOwnerStorageLoadState: () => 'loaded',
+        getPendingActionsForProject: () => [createAction()],
+        requestProjectConflictHandoffRecoveryAndWait: recovery }),
+      clearCompleted: vi.fn(async () => ({ status: 'committed' as const })),
+      getActiveConflict: () => null, clearActiveConflict,
+      toast: { info: vi.fn(), warning: vi.fn() }, logger: { warn: vi.fn(), error: vi.fn() },
+    });
+    let returned = false;
+    const result = resume('proj-1', record, session).then(value => { returned = true; return value; });
+    await vi.waitFor(() => expect(recovery).toHaveBeenCalledOnce());
+    expect(returned).toBe(false);
+    finish();
+    await expect(result).resolves.toBe(true);
+  });
+
+  it.each(['missing', 'mismatched', 'replacement', 'rejected'])(
+    'does not infer settlement from an empty conflict read with %s completion evidence', async scenario => {
+      const record = createConflict('reserved');
+      const resume = createStoredConflictHandoffResume({
+        isSessionCurrent: () => true,
+        getRemainingConflict: async () => scenario === 'replacement' ? record : null,
+        getRetiredConflict: async () => scenario === 'missing' ? null : ({ ...record,
+          acknowledged: true, localHandoff: undefined, retiredLocalHandoffs: [{
+            ...record.localHandoff!, operationId: 'another-operation', reservationId: RESERVATION_ID }] }),
+        getActionQueue: () => ({ getCurrentOwnerStorageLoadState: () => 'loaded',
+          getPendingActionsForProject: () => [createAction()],
+          requestProjectConflictHandoffRecoveryAndWait: async () => {
+            if (scenario === 'rejected') throw new Error('synthetic unavailable');
+            return true;
+          } }),
+        clearCompleted: vi.fn(async () => ({ status: 'committed' as const })),
+        getActiveConflict: () => null, clearActiveConflict: vi.fn(),
+        toast: { info: vi.fn(), warning: vi.fn() }, logger: { warn: vi.fn(), error: vi.fn() },
+      });
+      await expect(resume('proj-1', record, session)).resolves.toBe(false);
+    });
+
   it('reports storage pause rather than claiming recovery started for a frozen queue', async () => {
     const toast = { info: vi.fn(), warning: vi.fn() };
     const requester = vi.fn(() => true);

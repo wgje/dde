@@ -409,6 +409,25 @@ export function registerProjectOperationConflictResolutionSpecs(
         expect.any(Function),
       );
     });
+    it('loads a fresh remote baseline before preparing a local cloud conflict decision', async () => {
+      const projectId = 'local-choice-fresh-baseline';
+      const local = createProject({ id: projectId, name: 'local decision' });
+      const remote = createProject({ id: projectId, name: 'current remote', version: 9,
+        updatedAt: '2026-12-04T01:40:49.781Z' });
+      mockUserSession.currentUserId.mockReturnValue('user-1');
+      mockProjectState.getProjectWithCurrentData.mockReturnValue(local);
+      mockSyncCoordinator.conflictData.mockReturnValue({ projectId, local, remote: undefined,
+        remoteSnapshotFresh: false });
+      mockSyncCoordinator.loadSingleProjectFromCloud.mockResolvedValueOnce(remote);
+      mockSyncCoordinator.resolveConflict.mockResolvedValueOnce({ ok: true, value: local });
+
+      await service.resolveConflict(projectId, 'local');
+
+      expect(mockSyncCoordinator.loadSingleProjectFromCloud).toHaveBeenCalledWith(projectId);
+      expect(mockSyncCoordinator.resolveConflict).toHaveBeenCalledWith(projectId, 'local', local, remote);
+      expect(mockProjectConflictDirectSync.executeDurably).toHaveBeenCalledWith(
+        expect.objectContaining({ remoteProject: remote }), expect.any(Function));
+    });
     it('remote 解决冲突前应尝试补拉远端版本', async () => {
       mockSyncCoordinator.conflictData.mockReturnValue({
         projectId: 'proj-remote',

@@ -289,7 +289,7 @@ export function createProjectConflictHandoffSettlement(
         ? current.map(project => project.id === input.projectId ? input.resolvedProject : project)
         : [...current, input.resolvedProject];
       return applyPendingProjectActionsToSnapshot(
-        base, deps.getPendingProjectActions(input.projectId),
+        base, deps.getPendingProjectActions(input.projectId).filter(action => action.id !== input.actionId || action.operationId !== input.operationId),
       ).projects;
     };
     const controller = new ProjectOperationConflictRetrySettlementController({
@@ -393,7 +393,7 @@ export function createActionQueueProjectConflictHandoffSettlement(
         : [...current, input.resolvedProject];
       return applyPendingProjectActionsToSnapshot(
         base,
-        deps.getPendingProjectActions(input.resolvedProject.id),
+        deps.getPendingProjectActions(input.resolvedProject.id).filter(action => action.id !== input.action.id || action.operationId !== input.action.operationId),
       ).projects;
     };
     const controller = new ProjectOperationConflictRetrySettlementController({
@@ -429,8 +429,8 @@ export async function runActivatedProjectHandoff<T>(input: {
   leaseSignal?: AbortSignal;
   action?: QueuedAction;
   ownerUserId?: string;
-  execute: (signal: AbortSignal) => Promise<{ status: string } | null>;
-  settle: (additionalFence: () => boolean) => Promise<ProjectConflictRetrySettlementResult>;
+  execute: (signal: AbortSignal) => Promise<{ status: string; confirmedProject?: Project } | null>;
+  settle: (additionalFence: () => boolean, confirmedProject?: Project) => Promise<ProjectConflictRetrySettlementResult>;
   complete: () => T | Promise<T>;
   defer: (outcome: string) => T;
 }): Promise<T> {
@@ -448,7 +448,7 @@ export async function runActivatedProjectHandoff<T>(input: {
         : await input.execute(signal);
       outcome = result?.status ?? 'unavailable';
       if (result?.status === 'applied') {
-        const settled = await input.settle(() => !signal.aborted);
+        const settled = await input.settle(() => !signal.aborted, result.confirmedProject);
         if (settled === 'complete') return input.complete();
         outcome = settled;
       }
@@ -503,16 +503,17 @@ export class ActionQueueProjectConflictHandoffRecoveryController {
 
   constructor(private readonly deps: ActionQueueProjectConflictHandoffRecoveryDeps) {}
 
-  request(): void {
-    if (this.destroyed) return;
+  request(): Promise<void> {
+    if (this.destroyed) return Promise.resolve();
     this.cancelRetry();
     this.requested = true;
-    if (this.flight) return;
+    if (this.flight) return this.flight;
     const flight = this.runLoop().finally(() => {
       if (this.flight === flight) this.flight = null;
       if (this.requested) this.request();
     });
     this.flight = flight;
+    return flight;
   }
 
   destroy(): void {
