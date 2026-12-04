@@ -15,38 +15,33 @@ import { UnfinishedItem } from './text-view.types';
   imports: [CommonModule],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
-    <section
-      class="text-list-section unfinished-section text-pane-flat flex-none min-w-0 mt-2 px-2 pb-1  transition-all"
+    <section 
+      class="flex-none min-w-0 mt-2 px-2 pb-1 rounded-xl bg-retro-rust/10 dark:bg-retro-rust/5 border border-retro-rust/30 dark:border-retro-rust/20 transition-all"
       [ngClass]="{'mx-4 mt-4': !isMobile(), 'mx-2': isMobile()}">
       
-      <header
+      <header 
         (click)="uiState.toggleTextUnfinishedOpen()"
         class="py-2 cursor-pointer flex justify-between items-center group select-none">
         <span class="font-bold text-retro-dark dark:text-stone-200 flex items-center gap-2 tracking-tight"
               [ngClass]="{'text-sm': !isMobile(), 'text-xs': isMobile()}">
-          <span class="w-1.5 h-1.5 rounded-full bg-retro-rust "></span>
+          <span class="w-1.5 h-1.5 rounded-full bg-retro-rust shadow-[0_0_6px_rgba(193,91,62,0.4)]"></span>
           待办事项
         </span>
-        <span class="text-pane-disclosure"
-              aria-hidden="true">
-          <svg class="h-4 w-4 transition-transform" [class.-rotate-90]="!uiState.isTextUnfinishedOpen()" viewBox="0 0 24 24" fill="currentColor" focusable="false">
-            <path d="M6.7 9h10.6a.8.8 0 0 1 .6 1.33l-5.3 5.9a.8.8 0 0 1-1.2 0l-5.3-5.9A.8.8 0 0 1 6.7 9Z" />
-          </svg>
-        </span>
+        <span class="text-stone-300 dark:text-stone-600 text-xs group-hover:text-stone-500 transition-transform" 
+              [class.rotate-180]="!uiState.isTextUnfinishedOpen()">▼</span>
       </header>
       
       @if (uiState.isTextUnfinishedOpen()) {
         <div class="pb-2 overflow-y-auto grid grid-cols-1 animate-collapse-open"
              [ngClass]="{'max-h-48 gap-2': !isMobile(), 'max-h-36 gap-1': isMobile()}">
           @for (item of projectState.unfinishedItems(); track trackItem(item)) {
-            <div class="unfinished-row p-2 bg-panel/50 dark:bg-stone-700/50 backdrop-blur-sm rounded-lg border border-retro-muted/20 dark:border-stone-600 hover:border-retro-rust hover:shadow-sm cursor-pointer group flex items-start gap-2 active:scale-[0.98] transition-all">
+            <div class="p-2 bg-panel/50 dark:bg-stone-700/50 backdrop-blur-sm rounded-lg border border-retro-muted/20 dark:border-stone-600 hover:border-retro-rust hover:shadow-sm cursor-pointer group flex items-start gap-2 active:scale-[0.98] transition-all">
               <button 
                 (click)="onComplete(item.taskId, item.todoIndex, $event)"
                 class="mt-0.5 w-4 h-4 rounded-full border-2 border-retro-muted dark:border-stone-500 bg-canvas dark:bg-stone-800 hover:border-green-500 hover:bg-green-50 dark:hover:bg-green-900/30 active:scale-90 transition-all"
-                [attr.aria-label]="'完成待办：' + item.text"
                 title="点击完成"></button>
               <div class="flex-1 min-w-0" (click)="jumpToTask.emit(item.taskId)">
-                <div class="text-[9px] font-bold text-stone-600 dark:text-stone-400 mb-0.5 tracking-wider group-hover:text-retro-rust transition-colors">
+                <div class="text-[9px] font-bold text-retro-muted dark:text-stone-500 mb-0.5 tracking-wider group-hover:text-retro-rust transition-colors">
                   {{projectState.compressDisplayId(item.taskDisplayId)}}
                 </div>
                 <div class="text-xs text-stone-600 dark:text-stone-400 line-clamp-2 group-hover:text-stone-900 dark:group-hover:text-stone-200 transition-colors leading-relaxed">
@@ -55,23 +50,16 @@ import { UnfinishedItem } from './text-view.types';
               </div>
             </div>
           } @empty {
-            <div class="text-xs text-stone-600 dark:text-stone-400 italic py-1 font-light">暂无待办</div>
+            <div class="text-xs text-stone-400 dark:text-stone-500 italic py-1 font-light">暂无待办</div>
           }
         </div>
       }
     </section>
   `,
-  styleUrls: ['./text-pane-controls.css'],
   styles: [`
-    :host { display: block; min-width: 0; }
-    .unfinished-row { min-width: 0; }
-    .text-list-section:not(.mx-2) { margin: 12px var(--text-pane-gutter, 16px) 0; }
-    @container text-pane (min-width: 600px) { .text-list-section:not(.mx-2) { margin-inline: var(--text-pane-gutter, 24px); } }
-    button:focus-visible { outline: 2px solid var(--theme-text-dark, #44403c); outline-offset: 2px; }
     .animate-collapse-open { 
       animation: collapseOpen 0.15s ease-out; 
     }
-    @media (prefers-reduced-motion: reduce) { .animate-collapse-open { animation: none; } }
     @keyframes collapseOpen { 
       from { opacity: 0; transform: translateY(-4px); } 
       to { opacity: 1; transform: translateY(0); } 

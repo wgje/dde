@@ -77,7 +77,7 @@
                (drop)="onDrop($event)">
             @for (task of displayedUnassignedTasks(); track task.id) {
               <div
-                [attr.draggable]="nativeHtmlDragEnabled"
+                [draggable]="nativeHtmlDragEnabled"
                 (dragstart)="onDragStart($event, task)"
                 (touchstart)="onTouchStart($event, task)"
                 (touchmove)="onTouchMove($event)"

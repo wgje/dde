@@ -24,7 +24,6 @@ import {
 } from './text-task-editor-draft-persistence.controller';
 import { TextTaskEditorFocusController } from './text-task-editor-focus.controller';
 import { TextTaskEditorPreviewController } from './text-task-editor-preview.controller';
-import { TEXT_TASK_EDITOR_DRAFT_STORAGE } from './text-task-editor-draft-storage.token';
 import { TextTaskEditorSidecarDraftController } from './text-task-editor-sidecar-draft.controller';
 
 /**
@@ -109,8 +108,6 @@ export class TextTaskEditorComponent implements OnDestroy {
   /** 内容输入框引用 */
   private readonly contentInputRef = viewChild<ElementRef<HTMLTextAreaElement>>('contentInput');
   private readonly attentionInputRefs = viewChildren<ElementRef<HTMLInputElement>>('attentionInput');
-  readonly isMoreActionsOpen = signal(false);
-  private moreActionsTaskId: string | null = null;
 
   // ========== Split-Brain 本地状态==========
   /** 本地标题（与 Store 解耦，仅在非聚焦时同步）*/
@@ -122,7 +119,6 @@ export class TextTaskEditorComponent implements OnDestroy {
   protected readonly quickTodoSavePending = signal(false);
   private readonly sidecarDraft = new TextTaskEditorSidecarDraftController();
   private readonly draftPersistence = new TextTaskEditorDraftPersistenceController({
-    storage: inject(TEXT_TASK_EDITOR_DRAFT_STORAGE),
     getTask: () => this.task(),
     getUserId: () => this.userId(),
     captureOwner: taskId => this.captureTextOwner(taskId),
@@ -183,10 +179,6 @@ export class TextTaskEditorComponent implements OnDestroy {
         this.draftPersistence.observeUserId(this.userId());
         const task = this.task();
         if (task) {
-          if (this.moreActionsTaskId !== task.id) {
-            this.moreActionsTaskId = task.id;
-            this.isMoreActionsOpen.set(false);
-          }
           this.refreshTextOwner(task.id);
           this.syncLocalDraftFromTask(
             task,
@@ -427,29 +419,6 @@ export class TextTaskEditorComponent implements OnDestroy {
     });
     this.isPreview.set(this.initialPreview());
     this.syncLocalDraftFromTask(this.task(), true, true, true);
-  }
-
-  toggleMoreActions(event: Event): void {
-    event.stopPropagation();
-    this.isMoreActionsOpen.update(open => !open);
-  }
-
-  closeMoreActions(event?: Event): void {
-    if (!this.isMoreActionsOpen()) return;
-    event?.stopPropagation();
-    event?.preventDefault();
-    this.isMoreActionsOpen.set(false);
-    this.elementRef.nativeElement.querySelector<HTMLButtonElement>('[data-testid="task-more-actions-trigger"]')?.focus();
-  }
-
-  onSecondaryAction(action: 'park' | 'delete', event: Event): void {
-    event.stopPropagation();
-    this.isMoreActionsOpen.set(false);
-    if (action === 'park') {
-      this.parkTask.emit();
-    } else {
-      this.deleteTask.emit();
-    }
   }
 
   togglePreview() {

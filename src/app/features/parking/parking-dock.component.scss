@@ -104,58 +104,39 @@
       box-shadow: 0 12px 30px rgba(0, 0, 0, .3), inset 0 1px 0 rgba(255, 255, 255, .035);
     }
     .dock-bar:not(.focus-session-active) .dock-shell {
-      background: var(--dock-surface, rgba(249, 251, 254, 0.97));
-      color: var(--dock-text, #172033);
+      background: rgba(249, 251, 254, 0.97);
+      color: #172033;
     }
     .dock-bar:not(.focus-session-active) .dock-shell h3,
     .dock-bar:not(.focus-session-active) .dock-shell [class*="text-slate-"] {
-      color: var(--dock-muted, #344054) !important;
+      color: #344054 !important;
     }
     .dock-bar.focus-session-active.focus-expanded .dock-shell,
     .dock-bar.focus-secondary .dock-shell {
       color: #e5eaf2;
     }
     .dock-bar:not(.focus-session-active) .dock-shell .dock-panel-action {
-      color: var(--dock-text, #344054);
-      border-color: var(--dock-border, rgba(23, 32, 51, .11));
-      background: var(--dock-action-surface, rgba(232, 237, 245, .82));
+      color: #344054;
+      border-color: rgba(23, 32, 51, .11);
+      background: rgba(232, 237, 245, .82);
     }
     .dock-bar:not(.focus-session-active) .dock-shell .dock-panel-action:hover {
-      background: var(--dock-action-hover, #e5eaf2);
+      background: #e5eaf2;
     }
     .dock-bar:not(.focus-session-active) .dock-card {
-      border-color: var(--dock-card-border, #dce3ed);
-      color: var(--dock-card-text, var(--dock-text, #253247));
-      background: var(--dock-card-surface, rgba(255, 255, 255, .94));
-      box-shadow: var(--dock-card-shadow, 0 4px 14px rgba(30, 41, 59, .08));
+      border-color: #dce3ed;
+      color: #253247;
+      background: rgba(255, 255, 255, .94);
+      box-shadow: 0 4px 14px rgba(30, 41, 59, .08);
     }
     .dock-bar:not(.focus-session-active) .dock-card.main-card {
-      border-color: var(--dock-main-border, rgba(139, 153, 121, .36));
-      background: var(--dock-main-surface, rgba(139, 153, 121, .07));
+      border-color: rgba(139, 153, 121, .36);
+      background: rgba(139, 153, 121, .07);
     }
     .dock-bar:not(.focus-session-active) .dock-card.secondary-card {
-      border-color: var(--dock-secondary-border, var(--dock-card-border, #dce3ed));
-      color: var(--dock-secondary-text, #475467);
-      background: var(--dock-secondary-surface, #f2f5f9);
-    }
-    :host-context([data-color-mode="dark"]) .dock-bar:not(.focus-session-active) {
-      --dock-surface: var(--theme-card-bg);
-      --dock-text: var(--theme-text-dark);
-      --dock-muted: var(--theme-text);
-      --dock-border: var(--theme-border);
-      --dock-action-surface: color-mix(in srgb, var(--theme-primary) 10%, var(--theme-card-bg));
-      --dock-action-hover: color-mix(in srgb, var(--theme-primary) 18%, var(--theme-card-bg));
-      --dock-card-surface: color-mix(in srgb, var(--theme-card-bg) 90%, var(--theme-primary));
-      --dock-card-text: var(--theme-text-dark);
-      --dock-card-shadow: 0 4px 14px rgba(0, 0, 0, .18);
-      --dock-main-surface: color-mix(in srgb, var(--theme-card-bg) 88%, var(--theme-primary));
-      --dock-main-border: color-mix(in srgb, var(--theme-primary) 42%, var(--theme-border));
-      --dock-secondary-surface: color-mix(in srgb, var(--theme-card-bg) 94%, var(--theme-text));
-      --dock-secondary-text: var(--theme-text);
-    }
-    :host-context([data-color-mode="dark"]) .dock-bar:not(.focus-session-active) .dock-shell {
-      border-color: color-mix(in srgb, var(--theme-border) 78%, transparent);
-      box-shadow: 0 14px 38px rgba(0, 0, 0, .3), inset 0 1px 0 rgba(255, 255, 255, .035);
+      border-color: #dce3ed;
+      color: #475467;
+      background: #f2f5f9;
     }
     .dock-focus-entry {
       min-height: 48px;

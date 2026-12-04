@@ -28,11 +28,11 @@
   min-width: 0;
 }
 
-.text-task-editor-actions .text-task-action-button {
+.text-task-editor-actions > .text-task-action-button {
   min-width: 4.75rem;
 }
 
-.text-task-editor-actions .text-task-action-button--delete {
+.text-task-editor-actions > .text-task-action-button--delete {
   flex: 0 0 auto;
   min-width: 2rem;
 }
@@ -52,7 +52,7 @@
     min-width: 0;
   }
 
-  .text-task-editor-actions .text-task-action-button:not(.text-task-action-button--delete) {
+  .text-task-editor-actions > .text-task-action-button:not(.text-task-action-button--delete) {
     flex-basis: calc(50% - 0.25rem);
   }
 }
@@ -62,7 +62,7 @@
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .text-task-editor-actions .text-task-action-button:not(.text-task-action-button--delete) {
+  .text-task-editor-actions > .text-task-action-button:not(.text-task-action-button--delete) {
     flex-basis: 100%;
   }
 }
@@ -73,101 +73,4 @@
 @keyframes collapseOpen {
   from { opacity: 0; transform: translateY(-4px); }
   to { opacity: 1; transform: translateY(0); }
-}
-
-
-.text-task-secondary-actions {
-  display: contents;
-}
-
-.text-task-more-trigger,
-.text-task-delete-label {
-  display: none;
-}
-
-.text-task-more-chevron {
-  transition: transform 150ms ease;
-}
-
-.text-task-more-chevron.is-open {
-  transform: rotate(180deg);
-}
-
-button:focus-visible {
-  outline: 2px solid var(--theme-text-dark, #44403c);
-  outline-offset: 3px;
-}
-
-/* Phone keeps its original compact sizing; only secondary actions are grouped. */
-.text-task-editor-layout--mobile .text-task-more-trigger { display: flex; }
-.text-task-editor-layout--mobile .text-task-editor-actions > .text-task-action-button { flex: 1 1 0; min-width: 0; }
-.text-task-editor-layout--mobile .text-task-secondary-actions { display: none; }
-.text-task-editor-layout--mobile .text-task-secondary-actions.is-open { display: flex; flex: 0 0 100%; flex-wrap: wrap; gap: 6px; }
-.text-task-editor-layout--mobile .text-task-secondary-actions .text-task-action-button { min-width: 0; }
-
-@media (pointer: coarse) {
-  .text-task-editor-layout:not(.text-task-editor-layout--mobile) .text-task-editor-actions {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 8px;
-    padding-top: 8px;
-  }
-
-  .text-task-editor-layout:not(.text-task-editor-layout--mobile) .text-task-secondary-actions {
-    display: none;
-  }
-
-  .text-task-editor-layout:not(.text-task-editor-layout--mobile) .text-task-secondary-actions.is-open {
-    display: flex;
-    flex-wrap: wrap;
-    grid-column: 1 / -1;
-    gap: 8px;
-    padding-top: 4px;
-    animation: collapseOpen 150ms ease-out;
-  }
-
-  .text-task-editor-layout:not(.text-task-editor-layout--mobile) .text-task-more-trigger {
-    display: flex;
-  }
-
-  .text-task-editor-layout:not(.text-task-editor-layout--mobile) .text-task-delete-label {
-    display: inline;
-  }
-
-  .text-task-editor-layout:not(.text-task-editor-layout--mobile) button,
-  .text-task-editor-layout:not(.text-task-editor-layout--mobile) .text-task-editor-actions .text-task-action-button {
-    min-width: 48px;
-    min-height: 48px;
-  }
-
-  .text-task-editor-layout:not(.text-task-editor-layout--mobile) .text-task-secondary-actions .text-task-action-button {
-    flex: 1 1 0;
-    gap: 8px;
-  }
-
-  .text-task-editor-layout:not(.text-task-editor-layout--mobile) :is(input:not([type="checkbox"]), textarea, select) {
-    font-size: 16px;
-    line-height: 1.5;
-  }
-
-  .text-task-editor-layout:not(.text-task-editor-layout--mobile) .text-task-preview-toggle {
-    position: static;
-    justify-content: flex-end;
-    margin-bottom: 4px;
-  }
-
-  .text-task-editor-layout:not(.text-task-editor-layout--mobile) textarea {
-    padding-inline: 8px;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .animate-collapse-open,
-  .text-task-secondary-actions.is-open {
-    animation: none;
-  }
-
-  .text-task-more-chevron {
-    transition: none;
-  }
 }

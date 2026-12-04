@@ -29,17 +29,3 @@
     transform: translateY(0);
   }
 }
-
-/* Keep stage and task content edges predictable without stretching short columns. */
-:host { display: block; min-width: 0; }
-.text-stage-card:not(.border-2) { border: 0; border-radius: 0; background: transparent; box-shadow: none; }
-.text-stage-card > header { border-bottom: 1px solid var(--theme-border, #ddd9ce); }
-.stage-disclosure:hover { background: transparent; }
-.stage-disclosure { min-height: 40px; gap: 12px; }
-.stage-disclosure > span { min-width: 0; }
-@media (pointer: coarse) { .text-stage-card:not(.w-full) .stage-disclosure { min-height: 48px; } }
-@media (prefers-reduced-motion: reduce) { .animate-collapse-open { animation: none; } }
-
-.stage-disclosure > span:first-child { color: var(--theme-text-dark, #44403c); }
-.stage-task-count { min-width: 16px; text-align: center; font-weight: 500; color: var(--theme-text, #57534e); }
-.text-stage-card.w-full .stage-disclosure { min-height: 0; gap: 0; }

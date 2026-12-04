@@ -34,19 +34,6 @@ describe('TextStageCardComponent', () => {
     fixture.detectChanges();
   });
 
-  it('阶段披露控件使用统一实心 SVG 箭头而不是文字字形', () => {
-    const button = disclosure();
-    const wrapper = button.querySelector('.stage-disclosure-icon') as HTMLElement | null;
-    const icon = wrapper?.querySelector('svg') as SVGElement | null;
-
-    expect(wrapper).not.toBeNull();
-    expect(wrapper?.getAttribute('aria-hidden')).toBe('true');
-    expect(icon).not.toBeNull();
-    expect(icon?.getAttribute('viewBox')).toBe('0 0 24 24');
-    expect(icon?.querySelector('path')?.getAttribute('d')).toBe('M6.7 9h10.6a.8.8 0 0 1 .6 1.33l-5.3 5.9a.8.8 0 0 1-1.2 0l-5.3-5.9A.8.8 0 0 1 6.7 9Z');
-    expect(button.textContent).not.toContain('▼');
-  });
-
   it('折叠态应暴露原生阶段披露按钮并关联不可交互任务列表', () => {
     const button = disclosure();
     const list = taskList();
@@ -114,7 +101,7 @@ describe('TextStageCardComponent', () => {
     const source = readFileSync(resolve(__dirname, 'text-stage-card.component.ts'), 'utf8');
 
     expect(source).toContain("templateUrl: './text-stage-card.component.html'");
-    expect(source).toContain("styleUrls: ['./text-pane-controls.css', './text-stage-card.component.css']");
+    expect(source).toContain("styleUrl: './text-stage-card.component.css'");
     expect(source).not.toContain('template: `');
     expect(source).not.toContain('styles: [`');
   });

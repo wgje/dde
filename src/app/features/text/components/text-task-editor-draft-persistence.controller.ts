@@ -3,6 +3,9 @@ import type { ActiveProjectOwner } from '../../../../services/project-state.serv
 import { taskAttentionMetaToDraftItems } from '../../../../utils/task-sidecar';
 import { buildTextTaskEditorPlannerDraftState } from './text-task-editor.helpers';
 import {
+  clearTextTaskEditorDraftField,
+  readTextTaskEditorDraft,
+  writeTextTaskEditorDraftField,
   type TextTaskEditorDraftField,
   type TextTaskEditorDraftRecord,
   type TextTaskEditorDraftScope,
@@ -13,8 +16,6 @@ import {
   TextTaskEditorSubmittedTextController,
   type TextTaskEditorSubmittedField,
 } from './text-task-editor-submitted-text.controller';
-
-import { browserTextTaskEditorDraftStorage, type TextTaskEditorDraftStorage } from './text-task-editor-draft-storage.token';
 
 export type TextTaskEditorDraftOwner = Readonly<ActiveProjectOwner & { taskId: string }>;
 type DraftValue = string | TaskAttentionDraftItem[];
@@ -33,7 +34,6 @@ type ProvisionalField = {
 };
 
 interface TextTaskEditorDraftPersistenceControllerOptions {
-  storage?: TextTaskEditorDraftStorage;
   getTask(): Task;
   getUserId(): string | null;
   captureOwner(taskId: string): TextTaskEditorDraftOwner | null;
@@ -55,10 +55,7 @@ export class TextTaskEditorDraftPersistenceController {
   private provisionalRevision = 0;
   private observedUserId: string | null = null;
   private userGeneration = 0;
-  private readonly storage: TextTaskEditorDraftStorage;
-  constructor(private readonly options: TextTaskEditorDraftPersistenceControllerOptions) {
-    this.storage = options.storage ?? browserTextTaskEditorDraftStorage;
-  }
+  constructor(private readonly options: TextTaskEditorDraftPersistenceControllerOptions) {}
   observeUserId(userId: string | null): void {
     if (this.userGeneration > 0 && this.observedUserId === userId) return;
     this.observedUserId = userId;
@@ -71,7 +68,7 @@ export class TextTaskEditorDraftPersistenceController {
     if (!ticket) return null;
     this.clearLegacyOwnerless(ticket);
     if (ticket.scope.userId) this.stampProvisional(ticket);
-    const persisted = ticket.scope.userId ? this.storage.read(ticket.scope) : null;
+    const persisted = ticket.scope.userId ? readTextTaskEditorDraft(ticket.scope) : null;
     for (const [field, entry] of this.provisional) {
       if (persisted && entry.bound?.scopeKey === ticket.scopeKey) delete persisted[field];
     }
@@ -230,18 +227,18 @@ export class TextTaskEditorDraftPersistenceController {
     if (provisional && (provisional.bound ?? provisional.source).submissionKey === ticket.submissionKey
       && this.valuesEqual(field, provisional.value, value)) this.provisional.delete(field);
     if (!ticket.scope.userId) return;
-    const draft = this.storage.read(ticket.scope);
+    const draft = readTextTaskEditorDraft(ticket.scope);
     if (draft?.[field] !== undefined && this.valuesEqual(field, draft[field] as DraftValue, value)
-      && this.isCurrent(ticket)) this.storage.clear(ticket.scope, field);
+      && this.isCurrent(ticket)) clearTextTaskEditorDraftField(ticket.scope, field);
   }
 
   private clearLegacyOwnerless(ticket: DraftTicket): void {
     const scope = { ...ticket.scope, userId: null };
-    const legacy = this.storage.read(scope);
+    const legacy = readTextTaskEditorDraft(scope);
     if (!legacy) return;
     for (const field of DRAFT_FIELDS) {
       if (!this.isCurrent(ticket)) return;
-      if (legacy[field] !== undefined) this.storage.clear(scope, field);
+      if (legacy[field] !== undefined) clearTextTaskEditorDraftField(scope, field);
     }
   }
 
@@ -287,9 +284,9 @@ export class TextTaskEditorDraftPersistenceController {
 
   private writeAndConfirm(ticket: DraftTicket, field: TextTaskEditorDraftField, value: DraftValue): boolean {
     if (!this.isCurrent(ticket)) return false;
-    if (field === 'attentionRows') this.storage.write(ticket.scope, field, value as TaskAttentionDraftItem[]);
-    else this.storage.write(ticket.scope, field as TextTaskEditorStringDraftField, value as string);
-    const readback = this.storage.read(ticket.scope);
+    if (field === 'attentionRows') writeTextTaskEditorDraftField(ticket.scope, field, value as TaskAttentionDraftItem[]);
+    else writeTextTaskEditorDraftField(ticket.scope, field as TextTaskEditorStringDraftField, value as string);
+    const readback = readTextTaskEditorDraft(ticket.scope);
     return this.isCurrent(ticket) && readback?.[field] !== undefined
       && this.valuesEqual(field, readback[field] as DraftValue, value);
   }
