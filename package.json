@@ -8,7 +8,7 @@
   },
   "scripts": {
     "ng": "node scripts/run-ng.cjs",
-    "start": "npm run config && cross-env NODE_OPTIONS=--max_old_space_size=2048 NG_BUILD_MAX_WORKERS=1 NG_BUILD_PARALLEL_TS=0 NG_BUILD_TYPE_CHECK=0 node scripts/run-ng.cjs serve",
+    "start": "cross-env NG_APP_DEMO_WORKSPACE=1 npm run config && cross-env NG_APP_DEMO_WORKSPACE=1 NODE_OPTIONS=--max_old_space_size=2048 NG_BUILD_MAX_WORKERS=1 NG_BUILD_PARALLEL_TS=0 NG_BUILD_TYPE_CHECK=0 node scripts/run-ng.cjs serve",
     "start:e2e": "node scripts/set-env.cjs && cross-env NODE_OPTIONS=--max_old_space_size=2048 NG_BUILD_MAX_WORKERS=1 NG_BUILD_PARALLEL_TS=0 NG_BUILD_TYPE_CHECK=0 node scripts/run-ng.cjs serve",
     "build": "npm run config && cross-env NODE_OPTIONS=--max_old_space_size=2048 NG_BUILD_MAX_WORKERS=1 NG_BUILD_PARALLEL_TS=0 NG_BUILD_TYPE_CHECK=0 node scripts/run-ng.cjs build && node scripts/generate-launch-html.cjs && node scripts/inject-modulepreload.cjs && node scripts/patch-ngsw-html-hashes.cjs && node scripts/validate-launch-shared-markers.cjs && node scripts/validate-launch-artifact-closure.cjs && node scripts/generate-version-json.cjs && node scripts/generate-artifact-manifest.cjs",
     "build:stats": "npm run config && cross-env NODE_OPTIONS=--max_old_space_size=2048 NG_BUILD_MAX_WORKERS=1 NG_BUILD_PARALLEL_TS=0 NG_BUILD_TYPE_CHECK=0 node scripts/run-ng.cjs build --stats-json && node scripts/generate-launch-html.cjs && node scripts/inject-modulepreload.cjs && node scripts/patch-ngsw-html-hashes.cjs && node scripts/validate-launch-shared-markers.cjs && node scripts/validate-launch-artifact-closure.cjs && node scripts/generate-version-json.cjs && node scripts/generate-artifact-manifest.cjs",

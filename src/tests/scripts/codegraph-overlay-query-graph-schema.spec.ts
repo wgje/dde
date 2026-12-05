@@ -98,6 +98,79 @@ describe('CodeGraph overlay query graph schema', { timeout: 30_000 }, () => {
     expect(result.stderr).not.toContain('legacy-raw-authority');
   });
 
+  it('includes safe CURRENT diagnostics in overlay worker failure responses', () => {
+    const created = fixture();
+    const currentPath = path.join(
+      created.root,
+      '.codegraph',
+      'nanoflow-generations',
+      'CURRENT.json',
+    );
+    fs.appendFileSync(currentPath, ' ');
+
+    const result = spawnSync(process.execPath, [queryPath, '--worker', '--root', created.root], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      input: `${JSON.stringify({ id: 'current-invalid', args: ['--prewarm'] })}\n`,
+      maxBuffer: 4 * 1024 * 1024,
+      windowsHide: true,
+    });
+
+    expect(result.error).toBeUndefined();
+    expect(result.signal).toBeNull();
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      id: 'current-invalid',
+      ok: false,
+      error: 'overlay-current-current-invalid',
+      failureClass: 'overlay-current-invalid',
+      diagnostic: {
+        errorCode: 'CURRENT_INVALID',
+        stage: 'current.parse',
+        reason: 'non-canonical-json',
+        file: 'CURRENT.json',
+        attemptCount: 3,
+        maxAttempts: 3,
+      },
+    });
+    expect(result.stdout).not.toContain(String(created.publication.current.generationId));
+  });
+  it('includes safe CURRENT diagnostics for regular overlay worker queries', () => {
+    const created = fixture();
+    const currentPath = path.join(
+      created.root,
+      '.codegraph',
+      'nanoflow-generations',
+      'CURRENT.json',
+    );
+    fs.appendFileSync(currentPath, ' ');
+
+    const result = spawnSync(process.execPath, [queryPath, '--worker', '--root', created.root], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      input: `${JSON.stringify({
+        id: 'current-invalid-query',
+        args: ['--root', created.root, '--query', 'example', '--context-json'],
+      })}\n`,
+      maxBuffer: 4 * 1024 * 1024,
+      windowsHide: true,
+    });
+
+    expect(result.error).toBeUndefined();
+    expect(result.signal).toBeNull();
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      id: 'current-invalid-query',
+      ok: false,
+      failureClass: 'overlay-current-invalid',
+      diagnostic: {
+        errorCode: 'CURRENT_INVALID',
+        stage: 'current.parse',
+        reason: 'non-canonical-json',
+        attemptCount: 3,
+      },
+    });
+  });
   it('fails closed for a noncanonical CURRENT selector', () => {
     const created = fixture();
     const currentPath = path.join(

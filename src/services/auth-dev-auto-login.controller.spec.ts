@@ -4,6 +4,13 @@ import { AuthDevAutoLoginController } from './auth-dev-auto-login.controller';
 import { ErrorCodes, failure, success } from '../utils/result';
 
 describe('AuthDevAutoLoginController', () => {
+  it('never signs the local development Demo into a configured real account', async () => {
+    const ctx = createContext();
+    const controller = new AuthDevAutoLoginController({ ...ctx, isLocalDemo: () => true });
+    await expect(controller.tryDevAutoLogin()).resolves.toBeNull();
+    expect(ctx.signIn).not.toHaveBeenCalled();
+  });
+
   it('runs configured non-production dev auto login once', async () => {
     const ctx = createContext();
     const controller = new AuthDevAutoLoginController(ctx);

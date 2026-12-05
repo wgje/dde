@@ -1117,6 +1117,16 @@ function spawnVitest(commandArgs, envOverrides = {}) {
   });
 }
 
+// Subprocess-heavy tooling suites must not accumulate an entire timeout budget
+// in one worker. Preserve ordering and every file; keep the timeout unchanged.
+function splitVitestSegmentFiles(files) {
+  const limit = files.some(file => file.replaceAll('\\', '/').startsWith('src/tests/scripts/'))
+    ? Math.min(24, MAX_VITEST_FILES_PER_SEGMENT) : MAX_VITEST_FILES_PER_SEGMENT;
+  const batches = [];
+  for (let index = 0; index < files.length; index += limit) batches.push(files.slice(index, index + limit));
+  return batches;
+}
+
 function buildLaneSegments(laneName, files) {
   const lane = laneConfig[laneName];
   const forcedIsolateSet = new Set(lane.forceIsolateFiles ?? []);
@@ -1145,24 +1155,15 @@ function buildLaneSegments(laneName, files) {
       return;
     }
 
-    if (segmentFiles.length <= MAX_VITEST_FILES_PER_SEGMENT) {
-      segments.push({
-        segmentName,
-        files: segmentFiles,
-        ...segmentOptions,
-      });
+    const batches = splitVitestSegmentFiles(segmentFiles);
+    if (batches.length === 1) {
+      segments.push({ segmentName, files: batches[0], ...segmentOptions });
       return;
     }
-
-    const totalChunks = Math.ceil(segmentFiles.length / MAX_VITEST_FILES_PER_SEGMENT);
-    for (let index = 0; index < totalChunks; index += 1) {
-      const chunk = segmentFiles.slice(
-        index * MAX_VITEST_FILES_PER_SEGMENT,
-        (index + 1) * MAX_VITEST_FILES_PER_SEGMENT,
-      );
+    for (let index = 0; index < batches.length; index += 1) {
       segments.push({
         segmentName: `${segmentName}-${String(index + 1).padStart(2, '0')}`,
-        files: chunk,
+        files: batches[index],
         ...segmentOptions,
       });
     }
@@ -2034,7 +2035,7 @@ async function main() {
   }
 }
 
-module.exports = { classifyAllFiles };
+module.exports = { classifyAllFiles, splitVitestSegmentFiles };
 
 if (require.main === module) main().catch((error) => {
   const message = error instanceof Error ? error.message : String(error);

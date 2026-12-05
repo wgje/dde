@@ -813,6 +813,13 @@ export class FocusConsoleSyncService implements OnDestroy {
       localTimestamp,
       updatedAtBaseline: null,
     });
+    if (result.status === 'quarantined' && result.reason === 'routine_completion_identity_conflict') {
+      // Retain the original payload and receipt with bounded reconciliation polling.
+      // A collision must never be certified as applied or assigned a replacement ID.
+      return failure(ErrorCodes.FOCUS_CONSOLE_INCREMENT_FAILED, '完成记录待核对，本地操作已保留', {
+        ...buildSyncReplayReconciliationDetails(operationId, result), rpcResult: result,
+      });
+    }
     if (result.status === 'reconciliation-pending') {
       return failure(ErrorCodes.FOCUS_CONSOLE_ROUTINE_FAILED, '日常完成回执待对账，本地操作已保留',
         buildSyncReplayReconciliationDetails(operationId, result));

@@ -434,18 +434,18 @@ export function buildReplayPlan(pkg: DataSafetyReplayPlanSource): DataSafetyRepl
 
 export function buildLastWriteExplain(input: BuildLastWriteExplainInput): DataSafetyLastWriteExplain {
   const afterVersion = resolveAfterVersion(input.rpcResult, input.beforeVersion);
-  const lwwDecision = resolveLwwDecision(input.rpcResult.status);
+  const lwwDecision = resolveLwwDecision(input.rpcResult);
 
   return {
     operationId: input.operationId,
-    actor: { sourceUserId: input.sourceUserId },
+    actor: input.sourceUserId === undefined ? {} : { sourceUserId: input.sourceUserId },
     entity: { type: input.entityType, id: input.entityId },
     operation: input.operation,
-    writeIntent: input.writeIntent,
+    ...(input.writeIntent === undefined ? {} : { writeIntent: input.writeIntent }),
     localTimestamp: input.localTimestamp,
-    updatedAtBaseline: input.updatedAtBaseline,
-    beforeVersion: input.beforeVersion,
-    afterVersion,
+    ...(input.updatedAtBaseline === undefined ? {} : { updatedAtBaseline: input.updatedAtBaseline }),
+    ...(input.beforeVersion === undefined ? {} : { beforeVersion: input.beforeVersion }),
+    ...(afterVersion === undefined ? {} : { afterVersion }),
     queueResult: {
       enteredRetryQueue: input.enteredRetryQueue,
       retryCount: input.retryCount,
@@ -457,7 +457,7 @@ export function buildLastWriteExplain(input: BuildLastWriteExplainInput): DataSa
       after: input.lastSyncTimeAfter,
       advanced: input.lastSyncTimeBefore !== input.lastSyncTimeAfter,
     },
-    conflict: input.conflict,
+    ...(input.conflict === undefined ? {} : { conflict: input.conflict }),
   };
 }
 
@@ -643,12 +643,23 @@ function resolveAfterVersion(
   rpcResult: DataSafetyRpcSnapshot,
   beforeVersion?: string | null,
 ): string | null | undefined {
+  // A partial stale apply does not certify a new version of the complete local payload.
+  if (isStaleSuccess(rpcResult)) return beforeVersion;
   if (typeof rpcResult.serverUpdatedAt === 'string') return rpcResult.serverUpdatedAt;
   if (typeof rpcResult.remoteUpdatedAt === 'string') return rpcResult.remoteUpdatedAt;
   return beforeVersion;
 }
 
-function resolveLwwDecision(status: SyncRpcStatus | string): DataSafetyLwwDecision {
+function isStaleSuccess(rpcResult: DataSafetyRpcSnapshot): boolean {
+  return rpcResult.stalePayload === true
+    && (rpcResult.status === 'applied' || rpcResult.status === 'idempotent-replay');
+}
+
+function resolveLwwDecision(rpcResult: DataSafetyRpcSnapshot): DataSafetyLwwDecision {
+  if (isStaleSuccess(rpcResult)) {
+    return { decision: 'unknown', reason: 'stale-payload-preserved-remotely' };
+  }
+  const status = rpcResult.status;
   if (status === 'applied') return { decision: 'local-applied', reason: status };
   if (status === 'idempotent-replay') return { decision: 'idempotent-replay', reason: status };
   if (status === 'remote-newer' || status === 'deleted-remote-newer') {

@@ -125,4 +125,27 @@ describe('DemoTaskPreviewComponent isolated real task cards', () => {
     expect(editor).not.toBeNull();
     expect(view.nativeElement.querySelector('[data-testid="task-title-input"]')).not.toBeNull();
   });
+  it('keeps More actions inside the real expanded editor and resets their state for a fresh preview', async () => {
+    const write = vi.spyOn(Storage.prototype, 'setItem');
+    const view = await render('sidecar-expanded');
+    const editor = view.debugElement.query(By.directive(TextTaskEditorComponent)).componentInstance as TextTaskEditorComponent;
+    const trigger = view.nativeElement.querySelector('[data-testid="task-more-actions-trigger"]') as HTMLButtonElement;
+    expect(trigger).not.toBeNull();
+    expect(view.nativeElement.querySelector('[data-testid="add-child-task-btn"]')).not.toBeNull();
+    trigger.click();
+    view.detectChanges();
+    expect(editor.isMoreActionsOpen()).toBe(true);
+    expect(view.nativeElement.querySelector('[data-testid="task-secondary-actions"]').classList.contains('is-open')).toBe(true);
+    expect(view.nativeElement.querySelector('[data-testid="task-title-input"]')).not.toBeNull();
+    expect(write).not.toHaveBeenCalled();
+
+    const fresh = TestBed.createComponent(DemoTaskPreviewComponent);
+    fresh.componentRef.setInput('state', 'sidecar-expanded');
+    fresh.detectChanges(); await fresh.whenStable(); fresh.detectChanges();
+    try {
+      const freshEditor = fresh.debugElement.query(By.directive(TextTaskEditorComponent)).componentInstance as TextTaskEditorComponent;
+      expect(freshEditor.isMoreActionsOpen()).toBe(false);
+      expect(editor.isMoreActionsOpen()).toBe(true);
+    } finally { fresh.destroy(); }
+  });
 });

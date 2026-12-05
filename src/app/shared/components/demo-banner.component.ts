@@ -1,7 +1,11 @@
+import { DEMO_BANNER_STORAGE } from './demo-banner-storage.token';
 import { Component, inject, ChangeDetectionStrategy, computed, signal, DestroyRef } from '@angular/core';
 import { AuthService } from '../../../services/auth.service';
 import { isLocalModeEnabled, LOCAL_MODE_CHANGED_EVENT } from '../../../services/guards/auth.guard';
 import { AUTH_CONFIG, FEATURE_FLAGS } from '../../../config';
+import { DemoWorkspaceService } from '../../../services/demo-workspace.service';
+import { WorkspaceModalCoordinatorService } from '../../../services/workspace-modal-coordinator.service';
+import { DemoPreviewPanelComponent } from '../../dev-preview/demo-preview-panel.component';
 import {
   DEMO_BANNER_DISMISS_STORAGE_KEY,
   readDemoBannerDismissed,
@@ -22,6 +26,7 @@ import {
 @Component({
   selector: 'app-demo-banner',
   standalone: true,
+  imports: [DemoPreviewPanelComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     @if (showBanner()) {
@@ -30,24 +35,46 @@ import {
           <div class="banner-content">
             <span class="banner-icon">🎮</span>
             <span class="banner-text">
-              <strong>Demo 模式</strong>：数据仅保存在当前浏览器，清除缓存会丢失数据
+              @if (demoWorkspace.mode === 'real') {
+                <strong>真实工作区</strong><span class="banner-description">：与开发演示的数据分开保存</span>
+              } @else if (demoWorkspace.isEnabled()) {
+                <strong>开发演示</strong><span class="banner-description">：示例改动仅保存在此演示工作区</span>
+              } @else {
+                <strong>Demo 模式</strong><span class="banner-description">：数据仅保存在当前浏览器，清除缓存会丢失数据</span>
+              }
             </span>
             <div class="banner-actions">
-              <a 
-                href="https://github.com/dydyde/dde#一键部署私有实例" 
-                target="_blank"
-                rel="noopener noreferrer"
-                class="banner-btn primary"
-              >
-                一键部署私有实例
-              </a>
-              <button 
-                type="button"
-                class="banner-btn secondary"
-                (click)="onLoginClick()"
-              >
-                登录 / 注册
-              </button>
+              @if (!demoWorkspace.isDevelopmentPreviewAvailable()) {
+                <a
+                  href="https://github.com/dydyde/dde#一键部署私有实例"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="banner-btn primary">
+                  一键部署私有实例
+                </a>
+                <button type="button" class="banner-btn secondary" (click)="onLoginClick()">
+                  登录 / 注册
+                </button>
+              }
+              @if (demoWorkspace.isDevelopmentPreviewAvailable()) {
+                <app-demo-preview-panel />
+              }
+              @if (demoWorkspace.isEnabled()) {
+                <details #demoActions class="demo-quick-actions">
+                  <summary class="banner-btn secondary">更多操作</summary>
+                  <div class="demo-quick-actions-menu">
+                    <button type="button" (click)="demoActions.open = false; demoWorkspace.openRealWorkspace()">打开真实工作区</button>
+                    <button type="button" (click)="demoActions.open = false; demoWorkspace.reset()">重置演示数据</button>
+                    <button type="button" (click)="demoActions.open = false; modalCoordinator.openSettings()">设置示例</button>
+                    <button type="button" (click)="demoActions.open = false; modalCoordinator.openDashboard({ initialTab: 'status' })">状态示例</button>
+                    <button type="button" (click)="demoActions.open = false; demoWorkspace.openFocusExample()">Focus 示例</button>
+                    <button type="button" (click)="demoActions.open = false; modalCoordinator.openTrashModal()">恢复示例</button>
+                  </div>
+                </details>
+                <button type="button" class="banner-btn secondary" (click)="demoWorkspace.reset()">重置演示</button>
+              } @else if (demoWorkspace.isDevelopmentPreviewAvailable()) {
+                <button type="button" class="banner-btn secondary" (click)="demoWorkspace.openDemoWorkspace()">打开演示</button>
+              }
               <button 
                 type="button"
                 class="banner-close"
@@ -89,9 +116,9 @@ import {
     .banner-content {
       display: flex;
       align-items: center;
-      justify-content: center;
-      gap: 0.75rem;
-      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 0.5rem;
+      flex-wrap: nowrap;
       max-width: 1200px;
       margin: 0 auto;
     }
@@ -101,9 +128,12 @@ import {
     }
 
     .banner-text {
-      flex: 1 1 auto;
-      text-align: center;
-      min-width: 200px;
+      flex: 1 1 0;
+      text-align: left;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
 
     .banner-text strong {
@@ -113,9 +143,41 @@ import {
     .banner-actions {
       display: flex;
       align-items: center;
-      gap: 0.5rem;
+      gap: 0.375rem;
       flex-shrink: 0;
+      min-width: 0;
     }
+
+    .demo-quick-actions { position: relative; }
+    .demo-quick-actions summary { list-style: none; }
+    .demo-quick-actions summary::-webkit-details-marker { display: none; }
+    .demo-quick-actions-menu {
+      position: absolute;
+      top: calc(100% + 0.45rem);
+      right: 0;
+      z-index: 2;
+      display: grid;
+      gap: 4px;
+      min-width: 180px;
+      padding: 6px;
+      border: 1px solid var(--theme-border, #d6d3d1);
+      border-radius: 10px;
+      background: var(--theme-bg, #fff);
+      color: var(--theme-text, #292524);
+      box-shadow: 0 12px 30px rgb(0 0 0 / 18%);
+    }
+    .demo-quick-actions-menu button {
+      padding: 8px 10px;
+      border: 0;
+      border-radius: 7px;
+      background: transparent;
+      color: inherit;
+      text-align: left;
+      font: inherit;
+      font-size: 0.8125rem;
+      cursor: pointer;
+    }
+    .demo-quick-actions-menu button:hover { background: color-mix(in srgb, currentColor 8%, transparent); }
 
     .banner-btn {
       padding: 0.375rem 0.875rem;
@@ -164,30 +226,40 @@ import {
       color: var(--theme-primary-contrast, white);
     }
 
-    /* 移动端适配 */
-    @media (max-width: 640px) {
+    /* Keep the development notice to one compact row so it never covers the work surface. */
+    @media (max-width: 800px) {
       .demo-banner {
-        padding: 0.5rem 0.75rem;
+        padding: 0.4rem 0.625rem;
       }
 
       .banner-content {
-        flex-direction: column;
-        gap: 0.5rem;
+        gap: 0.375rem;
+      }
+
+      .banner-icon {
+        display: none;
       }
 
       .banner-text {
-        font-size: 0.8125rem;
+        font-size: 0.8rem;
       }
 
       .banner-actions {
-        width: 100%;
-        justify-content: center;
+        gap: 0.25rem;
       }
 
       .banner-btn {
-        padding: 0.25rem 0.625rem;
+        padding: 0.3rem 0.5rem;
         font-size: 0.75rem;
       }
+    }
+
+    @media (max-width: 520px) {
+      .demo-banner { padding: 0.3rem 0.45rem; }
+      .banner-text { flex: 0 1 auto; font-size: 0.75rem; }
+      .banner-description { display: none; }
+      .banner-actions { gap: 0.2rem; }
+      .banner-btn { padding: 0.28rem 0.38rem; font-size: 0.68rem; }
     }
 
     /* 深色模式适配 - 使用项目的 data-color-mode 属性 */
@@ -202,6 +274,9 @@ import {
 })
 export class DemoBannerComponent {
   private readonly auth = inject(AuthService);
+  private readonly bannerStorage = inject(DEMO_BANNER_STORAGE);
+  private readonly demoWorkspace = inject(DemoWorkspaceService);
+  private readonly modalCoordinator = inject(WorkspaceModalCoordinatorService);
   private readonly destroyRef = inject(DestroyRef);
   /** 触发本地模式相关计算刷新 */
   private readonly localModeRevision = signal(0);
@@ -234,7 +309,7 @@ export class DemoBannerComponent {
   
   /** 从 localStorage 读取关闭状态 */
   private loadDismissedState(): boolean {
-    return readDemoBannerDismissed(localStorage);
+    return readDemoBannerDismissed(this.bannerStorage);
   }
   
   /** 是否显示 Banner */
@@ -244,8 +319,9 @@ export class DemoBannerComponent {
     return resolveDemoBannerVisible({
       dismissed: this.dismissed(),
       currentUserId: this.auth.currentUserId(),
-      localModeEnabled: isLocalModeEnabled(),
-      demoModeEnabled: FEATURE_FLAGS.DEMO_MODE_ENABLED ?? false,
+      localModeEnabled: this.demoWorkspace.isDevelopmentPreviewAvailable() ? false : isLocalModeEnabled(),
+      demoModeEnabled: (FEATURE_FLAGS.DEMO_MODE_ENABLED ?? false)
+        || this.demoWorkspace.isDevelopmentPreviewAvailable(),
     });
   });
   
@@ -256,7 +332,7 @@ export class DemoBannerComponent {
   onLoginClick(): void {
     // 清除本地模式标记，让用户可以正常登录
     try {
-      localStorage.removeItem(AUTH_CONFIG.LOCAL_MODE_CACHE_KEY);
+      this.bannerStorage?.removeItem(AUTH_CONFIG.LOCAL_MODE_CACHE_KEY);
     } catch {
       // 忽略存储错误
     }
@@ -272,7 +348,7 @@ export class DemoBannerComponent {
   dismissBanner(): void {
     this.dismissed.set(true);
     try {
-      localStorage.setItem(
+      this.bannerStorage?.setItem(
         DEMO_BANNER_DISMISS_STORAGE_KEY,
         JSON.stringify({ timestamp: Date.now() })
       );

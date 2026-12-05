@@ -458,3 +458,7 @@ supabase/migrations/        # 数据库迁移
 - 对应层级测试通过，或明确说明未执行项与原因。
 - 文档/类型/配置变更已同步更新。
 - 提交说明包含风险点和回滚策略。
+
+## Bounded diagnostic evidence
+
+Failure diagnostics supplement rather than relax CURRENT authentication. Worker failure events and log summaries accept only bounded code/stage/reason/file/field/errno and integer counters. Registered schema-specific digests, budgets and historical validators remain authoritative; an older workspace cap increase is not a valid migration of those contracts. MCP initialize routing guidance is additive and preserves upstream instructions.

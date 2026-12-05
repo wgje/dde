@@ -29,7 +29,6 @@
   ],
   "exceptions": {
     "app-project-shell": "ordinary Demo structural shell",
-    "app-demo-banner": "ordinary Demo structural shell",
     "app-parking-dock": "ordinary Demo structural shell",
     "app-login-modal": "out-of-scope authentication",
     "app-error-recovery-modal": "out-of-scope exceptional recovery",
@@ -515,6 +514,22 @@
       "scenario": {
         "widget": "settings",
         "state": "layout"
+      }
+    },
+    "app-demo-banner": {
+      "test": "src/app/dev-preview/demo-workspace-preview.component.spec.ts",
+      "entry": "src/app/dev-preview/demo-workspace-preview.component.ts",
+      "scenario": {
+        "widget": "demo-workspace",
+        "state": "default"
+      }
+    },
+    "app-demo-preview-panel": {
+      "test": "src/app/dev-preview/demo-workspace-preview.component.spec.ts",
+      "entry": "src/app/dev-preview/demo-workspace-preview.component.ts",
+      "scenario": {
+        "widget": "demo-workspace",
+        "state": "default"
       }
     }
   }

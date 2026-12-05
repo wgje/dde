@@ -1,0 +1,224 @@
+# Development Demo coverage inventory
+
+Source audit: 2026-11-27. Source registration, component tests, and browser evidence are separate. This inventory describes current registered fixtures; it does **not** claim every normal UI branch or rendered acceptance is complete.
+
+## Registered normal fixtures
+
+All links use `/#/dev-preview/<widget>/<state>`. Names below are exact registry states. The ordinary Demo catalog loops over the same registry and opens standalone previews in new tabs; it never mounts example services in the working workspace.
+
+| Widget | Registered states | Real UI covered |
+|---|---|---|
+| controls | project-create, delete-confirm, config-help, gate-actions | new-project/delete-confirm/config-help dialogs and gate action buttons |
+| knowledge | bound, preview, unbound | actual knowledge chip, binding form and standalone content popover with virtual text/children |
+| task | active, completed, archived, sidecar, sidecar-summary, sidecar-expanded, siyuan | actual task card/editor, planner/attention sidecar, bound virtual knowledge block |
+| filters | top, top-search, top-selected, top-empty, top-mobile, stage, stage-selected, root, root-selected, mobile, mobile-scope, mobile-selected, mobile-stage, mobile-stage-selected, mobile-root, mobile-root-selected | actual searchable Text header and inline stage/root controls; combined 390×844 mobile fixture, 48 virtual roots, local-only selection and fresh instances |
+| sidebar | default, tablet, mobile, expired, mobile-exception-stack, long-name | real workspace sidebar with virtual projects; exception stack combines mobile, expired identity, configuration help, lazy tool fallbacks and deferred sync placeholder |
+| task-tree | expanded, collapsed, mobile, connections, connections-incoming, connections-both, connections-collapsed | actual stage card and incoming/outgoing task connection controls |
+| desktop-dock | console, main, backup, waiting, planner, planner-complete, low-load, no-detail, wait-presets, radar-preview, radar-panorama, radar-overflow, radar-groups | actual console stack, radar and planner quick-edit panel |
+| dock | create, created, mobile-entry, mobile-open | inline task form, transparent collapsed mobile entry, and directly mounted result drawer; real component fixture tested in demo-dock-preview.component.spec.ts |
+| flow | normal, sidecar, parked, focused, search, detail, detail-completed, legend, overview, overview-collapsed, overview-mobile | real GoJS model/canvas and SVG minimap; formal body/sidecar/port helpers; actual detail editor and completion result; minimap legend |
+| inbox | panel, mobile, recorder, recording, transcription, strata | actual Black Box panel/date groups/entry/text input/recorder, mobile inbox, historical strata |
+| black-box | unread, read, completed | actual individual entry actions/result states |
+| focus | full, minimal, gate, daily, daily-completed, fragment, scene, zen, burnout | actual status HUD, gate card, daily slot and normal focus-scene/zen leaves |
+| focus-decision | decision, countdown | actual pending-decision and fragment-countdown leaves |
+| status | normal, focusing, waiting, queued, waiting-done, stalled, minimal | actual task status machine normal rows |
+| settings | appearance, light, dark, system, focus, focus-off, routines, routines-completed, all | actual appearance/focus/routines sections |
+| settings | data, data-preview, data-done, safety-preview, safety-done, attachment, attachment-done, siyuan-relay, siyuan-direct, siyuan-cache, backup-setup, backup-resume, backup-enabled, backup-list, backup-preview, backup-done | actual transfer, SiYuan and backup sections with virtual import/restore/directory data; no real permissions/files/network |
+| recovery | before, restored | actual trash dialog and virtual restoration result |
+| dashboard | status, queue | actual dashboard normal local status and pending-queue/retry result |
+
+| flow-controls | batch-toolbar, batch-toolbar-mobile, batch-delete, cascade-assign, delete-confirm, link-type, link-action, link-action-parent, link-delete-hint, connection-preview, connection-edit, connection-parent, toolbar, toolbar-mobile, toolbar-link | actual ready Flow menus, dialogs, toolbar and editable connection |
+| flow-panels | palette, palette-unassigned, palette-blackbox, palette-history, right-panel | actual Palette and project panel with explicitly scoped inbox data |
+| text-lists | unassigned, unassigned-mobile, unassigned-edit, unfinished, unfinished-mobile, mobile-todo, delete-single, delete-children | actual normal Text helper lists, drawer and delete controls |
+| focus-shell | trigger, gate-overlay, gate-complete | real entry button and full gate overlay with isolated actions |
+| feedback | sync, sync-compact, toast-success, toast-info, pwa, parking-reminder, parking-eviction | real ready sync/toast/install/parking feedback |
+## What “covered” means here
+
+- **Fixture leaf**: a registered example mounts the real component or its actual extracted UI leaf. This proves source reuse, not every combination.
+- **Ordinary shell**: structural containers/navigation are exercised by the ordinary Demo; they do not need a second fake layout or isolated duplicate.
+- **Remaining normal gap**: an in-scope normal visible component has no registered fixture yet. The finite list below is the current backlog.
+- **Out of scope**: authentication, initial-loading and error/conflict recovery states were excluded by the agreed normal-application scope. Native Android widgets are not Angular Web UI and are not covered by these browser previews.
+
+## Current completion boundary
+
+- Registry currently contains **141 explicit normal-state examples**, including sidecar summary/expanded editor, virtual SiYuan binding/content/children, desktop Dock console/radar/planner, task auxiliary lists, Flow menus/dialogs/panels/overview, full settings sections, Focus gate shell and ready feedback.
+- The previous missing source-fixture items 1–5 are now implemented and registered. The normal Demo panel derives its examples from this same registry; no separate hand-maintained four-card subset.
+- Real native PiP windows, timers expiring in wall-clock time, actual microphone/file/extension permissions and remote writes are intentionally not executed by virtual examples. Their real UI is represented where safe, not claimed as production integration proof.
+- Full shell navigation remains ordinary Demo coverage, while leaf examples use isolated state. Not every possible state combination, drag-and-drop topology algorithm or animation intermediate frame is part of this normal-state matrix.
+- Latest root combined focused run: **24 files / 264 tests passed**; typecheck and scoped ESLint passed. Browser checks observed ready sidecar editor fields, SiYuan body/child blocks plus bind/delete/reload, desktop Dock/planner, Flow connection editor/palette, mobile todo, backup preview and installation prompt. Rendering and production build gates remain separate from these focused checks.
+- Flow screenshots were disrupted by live HMR navigation; actual Canvas export and diagram/model/minimap geometry were nonempty. A stable no-live-reload acceptance port is used for final screen verification. Do not infer screen visibility from mock tests.
+## Scope exclusions, not missing implementation
+
+- Login, account consent, auth callback, password reset, bootstrap failure/loading hints, generic error boundary/page/not-found and migration/error/storage escape recovery dialogs.
+- Offline banners, conflict difference/choice panels and failed-operation/dead-letter states are exceptional/recovery states, not the chosen normal-state fixture matrix.
+- Real file/directory permission prompts, network synchronization, credential use, actual backup transaction and external application launching remain deliberately absent from virtual examples. Their labels/buttons may be real; their effect is safely replaced.
+
+## Ordinary persistent Demo
+
+- Existing task/Flow/Dock/Black Box samples remain on the isolated development origin.
+- `nanoflow.demo-fixtures.v1` records generated UUID identities and durable seeded receipts. Project/task display names and arbitrary task order are not sample identity.
+- First upgrade preserves cached projects and adds the identified fixture once. Removing a seeded sample does not recreate it on reload. Explicit Demo reset changes to a new UUID localhost origin; the original state and receipts remain intact.
+- Dock seeding waits on reactive hydration, and only grants a seeded receipt after snapshot persistence. A memory fallback is not a durability guarantee.
+- Black Box waits for local hydration and creates each missing sample durably; unrelated existing inbox entries do not suppress first-time samples.
+
+
+## Current integration checkpoint
+
+- Direct links: `/#/dev-preview/<widget>/<state>`; changing scenario remounts the fixture, refresh restores its in-memory baseline.
+- Unknown scenario renders explicit not-found and never loads a workspace.
+- Dev-only lightweight bootstrap bypasses normal workspace/auth/telemetry initialization; production route table excludes previews.
+- Ego tested real task card archived badge, Dock creation result, Black Box entry, recovery before/result and Dashboard queue clear then reload baseline.
+- Default no-isolation combined lane repaired with per-case module isolation: 12 files / 132 tests passed, including ParkingDock and DemoBanner.
+- Ordinary Demo panel is default expanded with real settings/focus/status/recovery sections and optional direct-link listing; production/real workspace never mounts it.
+
+## Angular application selector inventory (not preview acceptance)
+
+The earlier source scan listed 96 production selector files under src/app (dev-preview infrastructure excluded). These classifications describe architecture, not executable preview coverage. The CI guard additionally discovers Angular components outside that directory and without a `.component.ts` filename; use the contract and current guard output for enforcement.
+
+| Selector | Source | Classification |
+|---|---|---|
+| `app-project-shell` | `src/app/core/shell/project-shell.component.ts` | ordinary Demo structural shell |
+| `app-workspace-bootstrap-failure` | `src/app/core/shell/workspace-bootstrap-failure.component.ts` | out of agreed normal-state scope |
+| `app-workspace-login-required-overlay` | `src/app/core/shell/workspace-login-required-overlay.component.ts` | out of agreed normal-state scope |
+| `app-workspace-overlays` | `src/app/core/shell/workspace-overlays.component.ts` | ordinary Demo structural shell |
+| `app-workspace-session-status-overlays` | `src/app/core/shell/workspace-session-status-overlays.component.ts` | out of agreed normal-state scope |
+| `app-workspace-shell-core` | `src/app/core/shell/workspace-shell-core.component.ts` | ordinary Demo structural shell |
+| `app-workspace-sidebar-panel` | `src/app/core/shell/workspace-sidebar-panel.component.ts` | ordinary Demo structural shell |
+| `app-workspace-sidebar` | `src/app/core/shell/workspace-sidebar.component.ts` | ordinary Demo structural shell |
+| `app-workspace-startup-hint-overlays` | `src/app/core/shell/workspace-startup-hint-overlays.component.ts` | out of agreed normal-state scope |
+| `app-flow-batch-delete-dialog` | `src/app/features/flow/components/flow-batch-delete-dialog.component.ts` | fixture leaf: flow-controls/* |
+| `app-flow-batch-toolbar` | `src/app/features/flow/components/flow-batch-toolbar.component.ts` | fixture leaf: flow-controls/* |
+| `app-flow-cascade-assign-dialog` | `src/app/features/flow/components/flow-cascade-assign-dialog.component.ts` | fixture leaf: flow-controls/* |
+| `app-flow-connection-editor` | `src/app/features/flow/components/flow-connection-editor.component.ts` | fixture leaf: flow-controls/* |
+| `app-flow-delete-confirm` | `src/app/features/flow/components/flow-delete-confirm.component.ts` | fixture leaf: flow-controls/* |
+| `app-flow-link-action-menu` | `src/app/features/flow/components/flow-link-action-menu.component.ts` | fixture leaf: flow-controls/* |
+| `app-flow-link-delete-hint` | `src/app/features/flow/components/flow-link-delete-hint.component.ts` | fixture leaf: flow-controls/* |
+| `app-flow-link-type-dialog` | `src/app/features/flow/components/flow-link-type-dialog.component.ts` | fixture leaf: flow-controls/* |
+| `app-flow-minimap-legend` | `src/app/features/flow/components/flow-minimap-legend.component.ts` | fixture leaf: flow/* |
+| `app-flow-minimap` | `src/app/features/flow/components/flow-minimap.component.ts` | fixture leaf: flow/* |
+| `app-flow-overview-panel` | `src/app/features/flow/components/flow-overview-panel.component.ts` | fixture leaf: flow/overview* |
+| `app-flow-palette` | `src/app/features/flow/components/flow-palette.component.ts` | fixture leaf: flow-panels/* |
+| `app-flow-right-panel` | `src/app/features/flow/components/flow-right-panel.component.ts` | fixture leaf: flow-panels/* |
+| `app-flow-task-detail` | `src/app/features/flow/components/flow-task-detail.component.ts` | fixture leaf: flow/* |
+| `app-flow-toolbar` | `src/app/features/flow/components/flow-toolbar.component.ts` | fixture leaf: flow-controls/* |
+| `app-flow-view` | `src/app/features/flow/components/flow-view.component.ts` | ordinary Demo structural shell |
+| `app-mobile-black-box-drawer` | `src/app/features/flow/components/mobile-black-box-drawer.component.ts` | fixture leaf: inbox/* |
+| `app-mobile-drawer-container` | `src/app/features/flow/components/mobile-drawer-container.component.ts` | ordinary Demo structural shell |
+| `app-mobile-todo-drawer` | `src/app/features/flow/components/mobile-todo-drawer.component.ts` | fixture leaf: text-lists/mobile-todo |
+| `app-focus-mode` | `src/app/features/focus/focus-mode.component.ts` | ordinary Demo shell; no isolated global-store preview by design |
+| `app-focus-session-trigger` | `src/app/features/focus/components/focus-session-trigger.component.ts` | fixture leaf: focus-shell/* |
+| `app-black-box-date-group` | `src/app/features/focus/components/black-box/black-box-date-group.component.ts` | fixture leaf: inbox/* |
+| `app-black-box-entry` | `src/app/features/focus/components/black-box/black-box-entry.component.ts` | fixture leaf: black-box/* |
+| `app-black-box-panel` | `src/app/features/focus/components/black-box/black-box-panel.component.ts` | fixture leaf: inbox/* |
+| `app-black-box-recorder` | `src/app/features/focus/components/black-box/black-box-recorder.component.ts` | fixture leaf: inbox/* |
+| `app-black-box-text-input` | `src/app/features/focus/components/black-box/black-box-text-input.component.ts` | fixture leaf: inbox/* |
+| `app-gate-actions` | `src/app/features/focus/components/gate/gate-actions.component.ts` | fixture leaf: controls/* |
+| `app-gate-card` | `src/app/features/focus/components/gate/gate-card.component.ts` | fixture leaf: focus/* or status/* |
+| `app-gate-overlay` | `src/app/features/focus/components/gate/gate-overlay.component.ts` | fixture leaf: focus-shell/* |
+| `app-strata-layer` | `src/app/features/focus/components/strata/strata-layer.component.ts` | fixture leaf: inbox/* |
+| `app-strata-view` | `src/app/features/focus/components/strata/strata-view.component.ts` | fixture leaf: inbox/* |
+| `app-parking-dock` | `src/app/features/parking/parking-dock.component.ts` | ordinary Demo structural shell |
+| `app-parking-notice` | `src/app/features/parking/parking-notice.component.ts` | fixture leaf: feedback/parking-* |
+| `app-dock-console-stack` | `src/app/features/parking/components/dock-console-stack.component.ts` | fixture leaf: desktop-dock/* |
+| `app-dock-daily-slot` | `src/app/features/parking/components/dock-daily-slot.component.ts` | fixture leaf: focus/* or status/* |
+| `app-dock-focus-scene` | `src/app/features/parking/components/dock-focus-scene.component.ts` | fixture leaf: focus/* or status/* |
+| `app-dock-fragment-countdown` | `src/app/features/parking/components/dock-fragment-countdown.component.ts` | fixture leaf: focus-decision/* |
+| `app-dock-inline-task-form` | `src/app/features/parking/components/dock-inline-task-form.component.ts` | fixture leaf: dock/* |
+| `app-dock-mobile-drawer` | `src/app/features/parking/components/dock-mobile-drawer.component.ts` | fixture leaf: dock/* |
+| `app-dock-pending-decision` | `src/app/features/parking/components/dock-pending-decision.component.ts` | fixture leaf: focus-decision/* |
+| `app-dock-planner-quick-edit-panel` | `src/app/features/parking/components/dock-planner-quick-edit-panel.component.ts` | fixture leaf: desktop-dock/* |
+| `app-dock-planner-quick-edit` | `src/app/features/parking/components/dock-planner-quick-edit.component.ts` | fixture leaf: desktop-dock/* |
+| `app-dock-radar-zone` | `src/app/features/parking/components/dock-radar-zone.component.ts` | fixture leaf: desktop-dock/* |
+| `app-dock-status-machine-pip` | `src/app/features/parking/components/dock-status-machine-pip.component.ts` | out of agreed normal-state scope: native PiP window |
+| `app-dock-status-machine` | `src/app/features/parking/components/dock-status-machine.component.ts` | fixture leaf: focus/* or status/* |
+| `app-dock-zen-mode` | `src/app/features/parking/components/dock-zen-mode.component.ts` | fixture leaf: focus/* or status/* |
+| `app-text-delete-dialog` | `src/app/features/text/components/text-delete-dialog.component.ts` | fixture leaf: text-lists/* |
+| `app-text-stage-card` | `src/app/features/text/components/text-stage-card.component.ts` | fixture leaf: task-tree/* |
+| `app-text-stages` | `src/app/features/text/components/text-stages.component.ts` | ordinary Demo structural shell |
+| `app-text-task-card` | `src/app/features/text/components/text-task-card.component.ts` | fixture leaf: task/* |
+| `app-text-task-connections` | `src/app/features/text/components/text-task-connections.component.ts` | fixture leaf: task-tree/* |
+| `app-text-task-editor` | `src/app/features/text/components/text-task-editor.component.ts` | fixture leaf: task/* |
+| `app-text-unassigned` | `src/app/features/text/components/text-unassigned.component.ts` | fixture leaf: text-lists/* |
+| `app-text-unfinished` | `src/app/features/text/components/text-unfinished.component.ts` | fixture leaf: text-lists/* |
+| `app-text-view-loading` | `src/app/features/text/components/text-view-loading.component.ts` | out of agreed normal-state scope |
+| `app-text-view` | `src/app/features/text/components/text-view.component.ts` | ordinary Demo structural shell |
+| `app-auth-callback` | `src/app/shared/components/auth-callback.component.ts` | out of agreed normal-state scope |
+| `app-conflict-task-diff` | `src/app/shared/components/conflict-task-diff.component.ts` | out of agreed normal-state scope |
+| `app-demo-banner` | `src/app/shared/components/demo-banner.component.ts` | ordinary Demo structural shell |
+| `app-error-boundary` | `src/app/shared/components/error-boundary.component.ts` | out of agreed normal-state scope |
+| `app-error-page` | `src/app/shared/components/error-page.component.ts` | out of agreed normal-state scope |
+| `app-migration-recovery` | `src/app/shared/components/migration-recovery.component.ts` | out of agreed normal-state scope |
+| `app-not-found` | `src/app/shared/components/not-found.component.ts` | out of agreed normal-state scope |
+| `app-offline-banner` | `src/app/shared/components/offline-banner.component.ts` | out of agreed normal-state scope |
+| `app-pwa-install-prompt-banner` | `src/app/shared/components/pwa-install-prompt-banner.component.ts` | fixture leaf: feedback/pwa |
+| `app-reset-password` | `src/app/shared/components/reset-password.component.ts` | out of agreed normal-state scope |
+| `app-sync-status` | `src/app/shared/components/sync-status.component.ts` | fixture leaf: feedback/sync* |
+| `app-toast-container` | `src/app/shared/components/toast-container.component.ts` | fixture leaf: feedback/toast* |
+| `app-knowledge-anchor-popover` | `src/app/shared/components/knowledge-anchor/knowledge-anchor-popover.component.ts` | fixture leaf: knowledge/* and task/siyuan |
+| `app-knowledge-anchor` | `src/app/shared/components/knowledge-anchor/knowledge-anchor.component.ts` | fixture leaf: knowledge/* and task/siyuan |
+| `app-config-help-modal` | `src/app/shared/modals/config-help-modal.component.ts` | fixture leaf: controls/* |
+| `app-conflict-modal` | `src/app/shared/modals/conflict-modal.component.ts` | out of agreed normal-state scope |
+| `app-dashboard-modal` | `src/app/shared/modals/dashboard-modal.component.ts` | fixture leaf: dashboard/* |
+| `app-delete-confirm-modal` | `src/app/shared/modals/delete-confirm-modal.component.ts` | fixture leaf: controls/* |
+| `app-error-recovery-modal` | `src/app/shared/modals/error-recovery-modal.component.ts` | out of agreed normal-state scope |
+| `app-login-modal` | `src/app/shared/modals/login-modal.component.ts` | out of agreed normal-state scope |
+| `app-migration-modal` | `src/app/shared/modals/migration-modal.component.ts` | out of agreed normal-state scope |
+| `app-new-project-modal` | `src/app/shared/modals/new-project-modal.component.ts` | fixture leaf: controls/* |
+| `app-settings-modal-appearance` | `src/app/shared/modals/settings-modal-appearance.component.ts` | fixture leaf: settings/* |
+| `app-settings-modal-backup` | `src/app/shared/modals/settings-modal-backup.component.ts` | fixture leaf: settings/* |
+| `app-settings-modal-focus` | `src/app/shared/modals/settings-modal-focus.component.ts` | fixture leaf: settings/* |
+| `app-settings-modal-routines` | `src/app/shared/modals/settings-modal-routines.component.ts` | fixture leaf: settings/* |
+| `app-settings-modal-siyuan` | `src/app/shared/modals/settings-modal-siyuan.component.ts` | fixture leaf: settings/* |
+| `app-settings-modal-transfer` | `src/app/shared/modals/settings-modal-transfer.component.ts` | fixture leaf: settings/* |
+| `app-settings-modal` | `src/app/shared/modals/settings-modal.component.ts` | ordinary Demo modal shell; composed from the same extracted sections; no duplicate full service-backed preview |
+| `app-storage-escape-modal` | `src/app/shared/modals/storage-escape-modal.component.ts` | out of agreed normal-state scope |
+| `app-trash-modal` | `src/app/shared/modals/trash-modal.component.ts` | fixture leaf: recovery/* |
+
+## 2026-11-27 final ready-route acceptance
+
+Ego Lite TaskSpace 53 traversed all **141/141** registered URLs on the temporary `4203` no-live-reload acceptance server. Each matched its declared heading and mounted actual Angular component descendants; no unknown-scenario fallbacks. Receipt: `C:/Users/MI/ego/dde-complete-20261127/coverage-render.json`. This is route/mount evidence, not an assertion that every action/animation was exercised.
+
+Additional actual interactions: SiYuan bound form -> chip, virtual open -> actual content popover, removal -> no chip, refresh -> baseline; task sidecar-expanded showed attention/planning inputs without manual edit selection; inbox text submit created visible entry; desktop planner showed missing/complete planning controls. No real microphone, file, authorization or external knowledge-base access was performed.
+
+Flow screenshot capture continued to timeout with a pending navigation report even on `4203` with live reload disabled. Model, Canvas buffer and minimap contain data, but this tool limitation is recorded rather than reclassified as a visual pass. Full pixel/mobile/HMR/production artifact acceptance is not claimed by this receipt.
+
+## Development-preview CI contract (2026-11-27 follow-up)
+
+The source-accounting table above is an inventory, **not** proof that every listed selector has an independently runnable preview. The executable contract is now `scripts/contracts/demo-preview-contract.json`; do not treat an ordinary component unit test as a preview fixture.
+
+### Adding or changing a visible component
+
+1. Mount the **real production component** in a component-scoped memory fixture under `src/app/dev-preview/`. Reuse actual templates; do not duplicate a screenshot-shaped approximation.
+2. Register a stable `widget/state` in `demo-preview-registry.ts`, and implement its explicit renderer in the standalone preview page; the compact Demo catalog links every registry entry without mounting workspace examples. The initial state must already display the new UI, without a preliminary click. Virtual task IDs are generated with `crypto.randomUUID()`.
+3. Add a fixture spec that asserts the actual component is mounted on the first render. Cover relevant interaction/result states and instance/reload reset behavior. Do not request microphone, file/directory permissions, real authentication, network services or durable user storage to demonstrate a UI state.
+4. Add the production selector to `selectorFixtureHints` with its registered `scenario` and real fixture `test`. A parent fixture can cover a child only when that child is actually rendered in the chosen state. For a production component TS change, update its mapped preview entry or fixture spec in the same change; an old mapping alone is insufficient. HTML/style-only updates can reuse the existing live fixture.
+5. Run `npm run quality:guard:demo-preview`, the preview specs, typecheck and scoped lint. An intentional exclusion requires a specific reason in `exceptions`; an empty reason or a placeholder mapping is not coverage.
+
+### What the CI check protects
+
+- `.github/workflows/test-full-suite.yml` has a once-per-run `demo-preview-coverage-gate`. The four Vitest shards depend on it.
+- The job checks the registry and changed UI contract, then executes the entire preview fixture suite and the gate's own positive/negative regression tests. It does not merely check that test filenames exist.
+- PR comparisons use the PR base SHA. Push comparisons use the previous SHA. Manual dispatch uses the previous commit. Missing/invalid history must fail rather than be reported as an empty UI diff.
+- Registry entries require an explicit renderer; grouped states and a catch-all branch must not hide an unknown widget. Duplicate URLs, missing fixture tests and stale mapped scenario URLs are errors.
+- Mapped selectors must occur in reachable real component templates. Unused imports, HTML comments, unrelated tests and invented selector mappings do not satisfy coverage. Every mounted preview fixture needs its importing fixture spec, even before a production selector points at it.
+- Existing unmapped components are **not automatically grandfathered as covered**. A changed unmapped component is blocked until it gets a preview or a justified exception. Non-UI code is not forced to have a visual example.
+
+### Honest remaining coverage boundary
+
+There are still separate integration surfaces without an isolated normal-state fixture: full Flow/Text/Focus workspace containers, legacy dock planner/zen wrappers, workspace/sidebar/startup overlays, and authentication/error/recovery wrappers. Their leaf examples or ordinary unit tests are not equivalent to rendering those containers. The guard intentionally exposes such a gap when that component is changed; it must not be silenced with a fictitious mapping.
+
+This gate is a source/fixture-test contract, not pixel-perfect browser verification, HMR verification or proof of every possible UI state. New state branches in an existing component still need representative fixture states and human review. Flow screenshot acceptance remains unresolved as recorded above. No browser was replaced or connected to Chrome by this follow-up.
+
+GitHub merge enforcement additionally requires an administrator to mark `demo-preview-coverage-gate` as a required status check in the repository's branch rules. A local workflow edit alone does not change remote branch protection; this follow-up does not claim that setting was applied.
+
+### Latest follow-up verification
+
+- `npm run quality:guard:demo-preview`: GREEN, 141 scenarios, 22 changed components, `baseline: working-tree` (staged/unstaged/untracked changes included).
+- `npx vitest run src/app/dev-preview src/tests/scripts/demo-preview-coverage.spec.ts`: 19 files / 159 tests passed, including 18 gate regression tests. Flow detail tests emitted Angular sanitization warnings; they did not fail.
+- `npm run typecheck`, scoped ESLint and `git diff --check`: passed (Git emitted a workflow line-ending normalization warning).
+- Workflow YAML parsed successfully; all four test shards depend on the preview job; test environment preparation precedes preview tests. The manual-dispatch `fullSHA~1` baseline has a passing regression test.
+- No remote CI run, production build, full-repository test run or browser/HMR re-verification was performed by this follow-up. No commit, push or release was made.
+
+## 2026-12-05 safe Demo reset
+
+Development Demo workspaces use dedicated UUID localhost subdomains; resetting navigates to a new one without deleting the prior origin, IndexedDB, queues or localStorage. Legacy 127.0.0.1 storage remains intact. Production and authenticated workspaces cannot run reset. Fresh project receipts are granted only after owner-scoped snapshot persistence succeeds. Preview fixtures remain memory-only and production routes still omit them.

@@ -221,6 +221,31 @@ function sinkBytes(sink) {
   return sink.byteCount();
 }
 
+function assertGenerationByteLimit({ compatibilityBytes, skeletonBytes, arrayPayloadBytes, totalBytes, maxBytes }) {
+  if (totalBytes <= maxBytes) return;
+  const error = new Error([
+    'codegraph-overlay-generation-byte-limit',
+    `totalBytes=${totalBytes}`,
+    `compatibilityBytes=${compatibilityBytes}`,
+    `skeletonBytes=${skeletonBytes}`,
+    `arrayPayloadBytes=${arrayPayloadBytes}`,
+    `maxBytes=${maxBytes}`,
+  ].join(': '));
+  error.code = 'codegraph-overlay-generation-byte-limit';
+  error.diagnostic = Object.freeze({
+    errorCode: error.code,
+    stage: 'generation.measure',
+    reason: 'generation-byte-limit-exceeded',
+    compatibilityBytes,
+    skeletonBytes,
+    arrayPayloadBytes,
+    totalBytes,
+    maxBytes,
+    excessBytes: totalBytes - maxBytes,
+  });
+  throw error;
+}
+
 function writeGenerationPayload({ overlay, generationId, sequence, openFile,
   overlaySchemaDigest = CONTRACT.overlaySchemaDigest }) {
   // Capacity belongs to the registered profile; callers cannot supply a byte cap.
@@ -250,7 +275,9 @@ function writeGenerationPayload({ overlay, generationId, sequence, openFile,
     (total, entry) => total + entry.shards.reduce((sum, shard) => sum + shard.bytes, 0),
     0,
   );
-  if (totalBytes > generationContract.limits.generationBytes) throw new Error('codegraph-overlay-generation-byte-limit');
+  assertGenerationByteLimit({ compatibilityBytes: compatibility.bytes, skeletonBytes: skeleton.bytes,
+    arrayPayloadBytes: totalBytes - compatibility.bytes - skeleton.bytes, totalBytes,
+    maxBytes: generationContract.limits.generationBytes });
   return deepFreeze({
     compatibility,
     skeleton,
@@ -262,6 +289,7 @@ function writeGenerationPayload({ overlay, generationId, sequence, openFile,
 module.exports = Object.freeze({
   CONTRACT,
   CONTRACT_DIGEST,
+  assertGenerationByteLimit,
   canonicalControlBytes,
   writeGenerationPayload,
   writePrettyJson,

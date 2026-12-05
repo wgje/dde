@@ -35,16 +35,20 @@ function evaluateCoverage({ registrySource, pageSource, panelSource, contract, c
   for (const key of duplicates) failures.push(`duplicate preview scenario ${key}`);
   const widgets = new Set(entries.map(entry => entry.widget));
   for (const widget of contract.requiredWidgets) if (!widgets.has(widget)) failures.push(`required widget ${widget} has no registry scenario`);
-  for (const [name, source] of [['page', pageSource], ['panel', panelSource]]) {
-    const renderers = new Map([...source.matchAll(/@case\s*\(['"]([^'"]+)['"]\)\s*\{([^]*?)(?=@case|@default|$)/g)].map(match => [match[1], match[2]]));
-    for (const widget of widgets) {
-      if (!renderers.has(widget) || !/<app-demo-[\w-]+\b/.test(renderers.get(widget))) failures.push(`widget ${widget} has no explicit ${name} renderer`);
-    }
+  const renderers = new Map([...pageSource.matchAll(/@case\s*\(['"]([^'"]+)['"]\)\s*\{([^]*?)(?=@case|@default|$)/g)].map(match => [match[1], match[2]]));
+  for (const widget of widgets) {
+    if (!renderers.has(widget) || !/<app-demo-[\w-]+\b/.test(renderers.get(widget))) failures.push(`widget ${widget} has no explicit page renderer`);
+  }
+  if (!/DEMO_PREVIEW_SCENARIOS/.test(panelSource) || !/demoPreviewHref/.test(panelSource)
+    || !/target="_blank"/.test(panelSource) || !/\[href\]/.test(panelSource)) {
+    failures.push('compact example catalog must link every registered scenario to its standalone preview');
+  }
+  const panelTest = 'src/app/dev-preview/demo-preview-panel.component.spec.ts';
+  if (!fileExists(panelTest) || !importsEntry(sourceFor(panelTest) || '', panelTest, panelPath)) {
+    failures.push(`${panelPath}: compact catalog requires its importing component spec`);
   }
   const fixtureEntries = new Set();
-  for (const [source, file] of [[pageSource, pagePath], [panelSource, panelPath]]) {
-    for (const entry of mountedComponents(source, file, sourceFor).keys()) if (entry !== file && entry.startsWith('src/app/dev-preview/')) fixtureEntries.add(entry);
-  }
+  for (const entry of mountedComponents(pageSource, pagePath, sourceFor).keys()) if (entry !== pagePath && entry.startsWith('src/app/dev-preview/')) fixtureEntries.add(entry);
   for (const entry of fixtureEntries) {
     const test = entry.replace(/\.ts$/, '.spec.ts');
     if (!fileExists(test) || !importsEntry(sourceFor(test) || '', test, entry)) failures.push(`${entry}: rendered preview fixture requires its importing same-name spec`);
@@ -65,7 +69,7 @@ function evaluateCoverage({ registrySource, pageSource, panelSource, contract, c
       const entrySource = sourceFor(entry);
       const entrySelector = angularComponents(entry, entrySource || '')[0]?.selector;
       if (!productionSelectorReachable(entry, selector, sourceFor)) failures.push(`${selector}: target selector is not rendered by its mapped preview fixture`);
-      if (!entrySelector || ![[pageSource, pagePath], [panelSource, panelPath]].every(([source, file]) => previewEntryReachable(source, file, entrySelector, sourceFor))) failures.push(`${selector}: dev-preview entry is not mounted in both renderers`);
+      if (!entrySelector || !previewEntryReachable(pageSource, pagePath, entrySelector, sourceFor)) failures.push(`${selector}: dev-preview entry is not mounted by the standalone preview page`);
     }
   }
   const changedSet = changedPaths === undefined ? null : new Set(changedPaths.map(normalize));

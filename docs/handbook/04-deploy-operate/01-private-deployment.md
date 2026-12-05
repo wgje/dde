@@ -188,3 +188,7 @@ npm run docs:validate
 ## 2026-11-26 发布证据边界
 
 构建或 Preview 成功不等于生产修复完成。生产发布前必须有候选 SHA、迁移演练、artifact 校验和回滚证据；发布后还要读回版本、headers、登录、同步重放和账号隔离结果。
+
+## 开发演示开关不是上线配置
+
+`NG_APP_DEMO_WORKSPACE=1` 只在本地开发目标生效；生产环境、严格构建或非本地部署目标不会启用 Demo 启动脚本。开发预览不提供生产验收证据。首次 SQL 初始化可用 `psql -f scripts/init-supabase-checked.sql`：先检查平台依赖，再按原字节加载初始化脚本；不要在已有生产库重复执行初始化来代替迁移。

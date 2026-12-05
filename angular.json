@@ -18,7 +18,9 @@
               "output": "index.html"
             },
             "browser": "main.ts",
-            "polyfills": ["zone.js"],
+            "polyfills": [
+              "zone.js"
+            ],
             "tsConfig": "tsconfig.app.json",
             "assets": [
               {
@@ -64,6 +66,20 @@
                   "maximumWarning": "16kb",
                   "maximumError": "20kb"
                 }
+              ],
+              "fileReplacements": [
+                {
+                  "replace": "src/app/dev-preview/demo-preview-routes.ts",
+                  "with": "src/app/dev-preview/demo-preview-routes.production.ts"
+                },
+                {
+                  "replace": "src/app/dev-preview/demo-preview-bootstrap.ts",
+                  "with": "src/app/dev-preview/demo-preview-bootstrap.production.ts"
+                },
+                {
+                  "replace": "src/app/dev-preview/demo-preview-panel.component.ts",
+                  "with": "src/app/dev-preview/demo-preview-panel.production.ts"
+                }
               ]
             },
             "development": {
@@ -83,7 +99,12 @@
         "serve": {
           "builder": "@angular/build:dev-server",
           "options": {
-            "hmr": false
+            "hmr": true,
+            "allowedHosts": [
+              "localhost",
+              "127.0.0.1",
+              ".localhost"
+            ]
           },
           "configurations": {
             "production": {

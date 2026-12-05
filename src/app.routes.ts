@@ -3,10 +3,8 @@ import { CanActivateFn, CanDeactivateFn, Routes } from '@angular/router';
 import { firstValueFrom, isObservable } from 'rxjs';
 import { environment } from './environments/environment';
 
-export function developmentPreviewRoutes(production: boolean): Routes {
-  return production ? [] : [{ path: 'dev-preview/:widget/:state', loadComponent: () =>
-    import('./app/dev-preview/demo-preview-page.component').then(module => module.DemoPreviewPageComponent) }];
-}
+import { developmentPreviewRoutes } from './app/dev-preview/demo-preview-routes';
+export { developmentPreviewRoutes } from './app/dev-preview/demo-preview-routes';
 
 const readBootFlag = (key: string, fallback: boolean): boolean => {
   if (typeof window === 'undefined') return fallback;

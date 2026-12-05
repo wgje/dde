@@ -254,6 +254,13 @@ function applyRpcResult(
   rpcResult: SyncRpcResult,
 ): void {
   step.rpcResult = rpcResult;
+  if (rpcResult.stalePayload === true
+    && (rpcResult.status === 'applied' || rpcResult.status === 'idempotent-replay')) {
+    // Retain the exact receipt for inspection; it did not confirm the complete backup payload.
+    step.lwwDecision = { decision: 'unknown', reason: 'stale-payload-preserved-remotely' };
+    step.status = 'blocked';
+    return;
+  }
   step.lwwDecision = lwwDecisionForRpcStatus(rpcResult.status);
   step.status = restoreStatusForRpcStatus(rpcResult.status);
   if (step.status === 'failed') {

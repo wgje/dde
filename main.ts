@@ -10,6 +10,7 @@ import { forceClearCacheImpl, type ForceClearCacheDeps } from './src/utils/force
 import { isGojsOverviewOriginRectNoise, extractErrorStack as extractAnyErrorStack } from './src/utils/gojs-overview-noise';
 
 const authCallbackTelemetryBlocked = (() => {
+  if (window.__NANOFLOW_DIRECT_PREVIEW__ === true) return true;
   const authority = Object.getOwnPropertyDescriptor(
     globalThis,
     '__NANOFLOW_AUTH_CANONICAL_STORAGE__',
@@ -31,7 +32,7 @@ const authCallbackTelemetryBlocked = (() => {
 // Supabase SDK 仍保持 dynamic import（~50KB，首屏不需要）。
 
 // 简化日志 - 仅在显式 verbose 时输出，避免启动期控制台噪音
-const VERBOSE_LOGS = isDevMode() && localStorage.getItem('nanoflow.verbose') === 'true';
+const VERBOSE_LOGS = isDevMode() && !window.__NANOFLOW_DIRECT_PREVIEW__ && localStorage.getItem('nanoflow.verbose') === 'true';
 
 // 启动期尽早挂上浏览器后台网络挂起跟踪，避免首次恢复事件被错过。
 ensureBrowserNetworkSuspensionTracking();
@@ -756,6 +757,17 @@ function showStartupError(title: string, _description: string, err: unknown) {
   document.body.appendChild(errorDiv);
 }
 
-// 启动应用
-scheduleSupabaseSdkPrewarmAfterShell();
-startApplication();
+// Direct development previews have a separate, memory-only composition root.
+const directDevelopmentPreview = isDevMode()
+  && window.__NANOFLOW_DEV_DEMO_ENABLED__ === true
+  && (['localhost', '127.0.0.1'].includes(window.location.hostname)
+    || /^demo-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.localhost$/i.test(window.location.hostname))
+  && window.location.hash.startsWith('#/dev-preview/');
+if (directDevelopmentPreview) {
+  void import('./src/app/dev-preview/demo-preview-bootstrap')
+    .then(module => module.bootstrapDemoPreview())
+    .catch(error => { logError('开发预览启动失败', error); });
+} else {
+  scheduleSupabaseSdkPrewarmAfterShell();
+  startApplication();
+}

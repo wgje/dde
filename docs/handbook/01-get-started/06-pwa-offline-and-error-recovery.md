@@ -378,3 +378,5 @@ source_paths:
 - 理解本地先写与待同步：读 [离线优先模型](../03-data-sync-safety/01-offline-first-model.md)
 - 处理多设备同步与冲突：读 [同步与冲突处理](../03-data-sync-safety/02-sync-and-conflicts.md)
 - 做正式备份和恢复演练：读 [备份与恢复](../03-data-sync-safety/03-backup-and-restore.md)
+
+开发预览现在通过生产构建的模块替换隔离：生产只保留空入口，不包含示例页面、目录和虚拟数据。开发地址仍可直接打开；生产预览链接不可用时回到项目页，不要为此清除浏览器数据。

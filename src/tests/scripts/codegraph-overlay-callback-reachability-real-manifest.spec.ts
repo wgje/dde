@@ -15,10 +15,11 @@ const sourcePaths = [facadeSourcePath, 'scripts/lib/codegraph-overlay-query-term
   'scripts/lib/codegraph-overlay-native-codeblock-selection.mjs', 'scripts/lib/codegraph-overlay-output-projection.mjs'] as const;
 // Current execution bytes are distinct from the immutable 8362b0e0 fixture verified by
 // codegraph-overlay-callback-frozen-release.spec.ts. The reader's profile-specific
-// generation limit was audited in 90d35e60; callback wiring and digests stay pinned.
+// generation limit was audited in 90d35e60. The current diagnostic-only receipt
+// changes are byte-reviewed separately; the frozen release fixture stays pinned.
 const currentExecutionSourceShas = new Map([
-  [facadeSourcePath, 'c60236ff79aa564ba2144ea02c6b36fb759e385d631490a3b77f70efb27f6460'],
-  [currentReceiptSourcePath, '733876e3b093c87f3bea3cb7b38189228a56323e621b09e699514111dc648400'],
+  [facadeSourcePath, '67560b9f61961988f3d7abbc8d5adc6f1ddafa179cf1c79590cf91818b2c6497'],
+  [currentReceiptSourcePath, '45863ee3e895f7eb019da6dc1ab51c0a5ee8da8fa80d27d1110b3f7d1d3925fe'],
   [sourcePaths[1], '0ab0960ba8085eb459b948341f3306679971ba847524553de0010bee13fbdb2d'],
   [sourcePaths[2], '6c59275f5bb62fa62d3eb2663e26d81a7d0217f2901ad48c7f4e9885bc78bcdd'],
   [sourcePaths[3], '9dfff9d2a6f0d0b293f0e670453379ab8ffdd8a35a9e9958a9d327d67bc7533a'],
@@ -27,7 +28,8 @@ const currentExecutionSourceShas = new Map([
   [sourcePaths[6], 'bc5595d3d3827e90956669c8217f1d97c8212f6a70b36d851599e433af8e54b8'],
   [sourcePaths[7], 'c77e44e5679ab8ed04ac48580c9abfe75fb284c998e02792f17c305c08ad8eed'],
 ]);
-const releasedNormalizedDigest = '6a901fecf096625960df04845bad34560931b4ebcddde79631333ad11eb9ef1e';
+// Reviewed diagnostic-only source delta preserves all six owner reachability sets.
+const releasedNormalizedDigest = 'a34863d564e820ea1f20dec77c7f6075105c85a52612aad9b31d2ca27bb870aa';
 const manifestPath = path.join(repoRoot, 'docs', 'codegraph-nanoflow-dedup-contract.json');
 const ownerNames = ['queryOverlay', 'scoreCandidate', 'selectGraphResults', 'formatStrictNativeMarkdown',
   'toNativeJsonFormatterResponse', 'formatNativeMarkdown'] as const;

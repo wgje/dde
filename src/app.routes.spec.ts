@@ -34,7 +34,10 @@ import { UnsavedChangesGuard } from './services/guards/unsaved-changes.guard';
 describe('app.routes lazy guard wrappers', () => {
   it('registers isolated development previews only outside production', () => {
     expect(developmentPreviewRoutes(true)).toEqual([]);
-    expect(developmentPreviewRoutes(false)[0]?.path).toBe('dev-preview/:widget/:state');
+    const preview = developmentPreviewRoutes(false)[0];
+    expect(preview.path).toBe('dev-preview/:widget/:state');
+    expect(preview.canActivate).toBeUndefined();
+    expect(preview.loadComponent).toBeTypeOf('function');
   });
   let currentUserId: string | null;
   let authFence: string;

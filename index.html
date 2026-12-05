@@ -4,6 +4,39 @@
 <html lang="en">
 <head>
   <!-- LAUNCH_SHARED_HEAD_START -->
+  <script id="development-demo-workspace-bootstrap">
+    (function() {
+      var DEV_DEMO_WORKSPACE_ENABLED = false;
+      if (!DEV_DEMO_WORKSPACE_ENABLED || typeof window === 'undefined') return;
+      var hostname = window.location.hostname.toLowerCase();
+      var demoHost = /^demo-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.localhost$/i;
+      if (hostname !== 'localhost' && hostname !== '127.0.0.1' && !demoHost.test(hostname)) return;
+      var requestedWorkspace = new URLSearchParams(window.location.search).get('workspace');
+      var isAuthCallback = window.location.pathname.replace(/\/+$/, '') === '/auth/callback'
+        || window.location.hash.indexOf('#/auth/callback') === 0;
+      if (isAuthCallback) return;
+      window.__NANOFLOW_DEV_DEMO_ENABLED__ = true;
+      // Direct previews do not redirect, enable local mode, or read workspace data.
+      if (window.location.hash.indexOf('#/dev-preview/') === 0) { window.__NANOFLOW_DIRECT_PREVIEW__ = true; return; }
+      if (hostname === 'localhost') {
+        // The hash router may remove the outer query when choosing a project.
+        var realTabKey = 'nanoflow.dev.real-workspace-tab';
+        try {
+          if (requestedWorkspace === 'real') sessionStorage.setItem(realTabKey, 'true');
+          if (sessionStorage.getItem(realTabKey) === 'true') return;
+        } catch (_error) { /* explicit URL still works when storage is blocked */ }
+        if (requestedWorkspace === 'real') return;
+        var demoUrl = new URL(window.location.href);
+        demoUrl.hostname = 'demo-' + crypto.randomUUID() + '.localhost';
+        demoUrl.searchParams.delete('workspace');
+        if (!demoUrl.hash) demoUrl.hash = '#/projects';
+        window.location.replace(demoUrl.href);
+        return;
+      }
+      window.__NANOFLOW_DEMO_WORKSPACE__ = true;
+      try { localStorage.setItem('nanoflow.local-mode', 'true'); } catch (_error) { /* guard handles storage failures */ }
+    })();
+  </script>
   <meta charset="utf-8">
   <title>NanoFlow</title>
   <base href="/">
@@ -176,6 +209,7 @@
       }
     })();
   </script>
+
   <script src="/assets/auth-canonical-storage-bootstrap-v1.js"></script>
   
   <!-- ========== 安全：Content Security Policy ========== -->
@@ -261,6 +295,7 @@
   <!-- 必须是同步阻塞脚本，在 Angular 启动前确定颜色模式 -->
   <script>
     (function() {
+      if (window.__NANOFLOW_DIRECT_PREVIEW__) { document.documentElement.setAttribute('data-color-mode', 'light'); return; }
       // 1. 尝试从 localStorage 读取用户偏好
       // 格式：尝试多种可能的键名以兼容不同用户状态
       var localPref = null;
@@ -374,6 +409,7 @@
   <!-- LAUNCH_SHARED_SNAPSHOT_RENDERER_START -->
   <script>
     (function() {
+      if (window.__NANOFLOW_DIRECT_PREVIEW__) return;
       var storageKey = 'nanoflow.launch-snapshot.v2';
 
       function isProject(value) {
@@ -637,6 +673,7 @@
   <!-- 数据预加载（默认禁用，仅结构初始化） -->
   <script>
     (function() {
+      if (window.__NANOFLOW_DIRECT_PREVIEW__) return;
       window.__PRELOADED_DATA__ = { serverTime: null, projects: null, timestamp: Date.now() };
       var runtimeFlags = window.__NANOFLOW_BOOT_FLAGS__ || {};
       var disableIndexPreload = typeof runtimeFlags.DISABLE_INDEX_DATA_PRELOAD_V1 === 'boolean'

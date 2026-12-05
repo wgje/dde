@@ -14,7 +14,7 @@ const reader = require(path.join(
   'lib',
   'codegraph-overlay-current-receipt.cjs',
 )) as {
-  readOverlayCurrentReceipt(projectRoot: string): Record<string, unknown>;
+  readOverlayCurrentReceipt(projectRoot: string, options?: { includeDiagnostic?: boolean }): Record<string, unknown>;
 };
 const publisher = require(path.join(
   repoRoot,
@@ -132,7 +132,7 @@ describe('CodeGraph Overlay CURRENT receipt reader', () => {
     ), 'utf8');
 
     expect(source).toContain("import currentReceiptReader from './lib/codegraph-overlay-current-receipt.cjs';");
-    expect(source).toContain('readOverlayCurrentReceipt(root)');
+    expect(source).toContain('readOverlayCurrentReceipt(root, { includeDiagnostic: true })');
     expect(source).not.toContain("path.join('.codegraph', 'nanoflow-overlay.json')");
     expect(source).not.toContain('function readOverlayJson');
     expect(source).not.toContain('function ensureOverlay');
@@ -238,6 +238,32 @@ describe('CodeGraph Overlay CURRENT receipt reader', () => {
     expect(recordParses).toBe(0);
   });
 
+  it('reports a safe reason and retry count for invalid CURRENT without exposing selector bytes', () => {
+    const root = makeRoot();
+    const published = publish(root);
+    const currentPath = path.join(root, '.codegraph', 'nanoflow-generations', 'CURRENT.json');
+    fs.appendFileSync(currentPath, ' ');
+
+    const result = reader.readOverlayCurrentReceipt(root, { includeDiagnostic: true }) as {
+      ok: boolean;
+      errorCode?: string;
+      diagnostic?: Record<string, unknown>;
+    };
+
+    expect(result).toMatchObject({
+      ok: false,
+      errorCode: 'CURRENT_INVALID',
+      diagnostic: {
+        errorCode: 'CURRENT_INVALID',
+        stage: 'current.parse',
+        reason: 'non-canonical-json',
+        file: 'CURRENT.json',
+        attemptCount: 3,
+        maxAttempts: 3,
+      },
+    });
+    expect(JSON.stringify(result)).not.toContain(published.current.generationId);
+  });
   it('fails closed with fixed results for missing CURRENT and authenticated payload drift', () => {
     const missingRoot = makeRoot();
     expect(reader.readOverlayCurrentReceipt(missingRoot)).toEqual({
