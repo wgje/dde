@@ -5,6 +5,7 @@ import type { AuthResult } from './auth-types';
 export interface AuthDevAutoLoginControllerContext {
   devAutoLogin?: { email: string; password: string } | null;
   production?: boolean;
+  isLocalDemo?: () => boolean;
   signIn: (
     email: string,
     password: string,
@@ -27,7 +28,7 @@ export class AuthDevAutoLoginController {
   async tryDevAutoLogin(
     canCommitCredentialState?: AuthCredentialStateCommitPredicate,
   ): Promise<{ userId: string | null; email: string | null } | null> {
-    if (this.attempted) {
+    if (this.context.isLocalDemo?.() || this.attempted) {
       return null;
     }
     this.attempted = true;

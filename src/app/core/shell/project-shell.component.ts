@@ -1,5 +1,5 @@
 import { 
-  Component, 
+  Component,
   OnInit, 
   OnDestroy,
   HostListener,
@@ -69,7 +69,6 @@ export class ProjectShellComponent implements OnInit, OnDestroy {
 
   ngOnInit(): void {
     this.shellGraph.controllers.lifecycle.initialize();
-
   }
 
   /**

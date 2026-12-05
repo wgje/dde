@@ -9,6 +9,8 @@ export interface DemoPreviewScenario {
 
 /** Stable URLs describe fixtures, never persisted entity IDs or user data. */
 export const DEMO_PREVIEW_SCENARIOS: readonly DemoPreviewScenario[] = [
+  {widget:'demo-workspace',state:'default',title:'开发演示',steps:'点击重置演示；本页只更新内存，不会导航或清理存储。'},
+  {widget:'demo-workspace',state:'reset-result',title:'开发演示 · 重置结果',steps:'初始结果示例，不代你执行重置。'},
   { widget: 'text-layout', state: 'mobile-collapsed', title: '文本区域 · 手机收起状态', steps: '待办与待分配均已收起。点击阶段标题查看平滑展开；所有操作只影响本页样例。' },
   { widget: 'text-layout', state: 'mobile-stage-open', title: '文本区域 · 手机阶段展开结果', steps: '仅阶段 1 展开，其余分区收起；这是初始展示状态，不会代你执行任何操作。' },
   { widget: 'sidebar', state: 'default', title: '项目导航 · 桌面字体层级', steps: '真实侧栏组件与虚拟项目；不访问登录、同步或持久化服务。' },

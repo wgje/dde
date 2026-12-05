@@ -562,3 +562,11 @@ deleted 排除和 anon 无 EXECUTE；生产 DDL 之后仍需回读版本和 boun
 附件清理只有扫描、CAS、Storage 和 checkpoint 均完成才返回 HTTP 200；部分失败返回 500，配置或 checkpoint 缺失返回 503。失败 outbox 作业达到 10 次后进入死信。维护人员通过 service-role `inspect_attachment_cleanup_dead_letters` 分页检查，再用客户端生成的 recovery UUID、精确路径、当前 updated_at 与原因调用 `requeue_attachment_cleanup_dead_letter`。旧基线返回 conflict；同 UUID 重试返回原结果；改变意图失败。审计表保留旧次数和错误，作业完成后仍可导出。恢复队列不会恢复已退休路径。
 
 发布前按 `docs/audits/2026-12-01-migration-forward-plan.md` 核对项目、SQL SHA256、函数前像、ACL、RLS 和实际回放。生产 DDL 不夹带 Auth、业务行或 Storage 写测试。旧迁移差异未解释时保持批量 push 门禁为红，逐份部署与读回单独记录。实际 Edge 版本/源码、SQL catalog/ledger、边界行为和日志共同构成证据；本地测试和 cron active 状态不能替代运行证明。
+
+### 新库初始化与日常完成事件身份核对
+
+新库使用 `scripts/init-supabase-checked.sql`：先检查 Auth、Storage、Vault 和角色，再执行冻结初始化及后续收敛迁移。已有 NanoFlow 表时入口会拒绝运行；升级必须使用逐份审查的前向迁移，不要重复初始化来修复生产问题。
+
+候选迁移 `20261205032000_routine_completion_event_identity_guard.sql` 将完成事件 ID 的碰撞与合法重放分开：只有用户、日常任务和日期均相同才返回幂等成功。身份不符时保留原事件和计数、记录隔离回执；客户端保留原操作等待核对，不自动换 ID 或清队列。合成 SQL 回归不是生产部署证明。
+
+2026-12-05 已通过官方迁移入口部署该身份保护，远端版本为 `20261205045825`，回执见 `docs/audits/2026-12-05-routine-identity-production-receipt.json`。已读回函数、权限及精确 SQL hash；不代表旧手机队列已恢复，也不应据此清理原始操作。完整历史 ledger 仍是旧快照，不能直接批量 push。

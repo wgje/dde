@@ -70,7 +70,7 @@ function checkWiring(text: string): ts.SourceFile {
   for (const name of ['runOverlayQueryWorker', 'executeOverlayQuery']) {
     const call = receipts.filter(value => outerFunction(value)?.name?.text === name);
     expect(call, `${name} owns one receipt read`).toHaveLength(1);
-    expect(call[0].arguments.map(arg => arg.getText(file))).toEqual(['root']);
+    expect(call[0].arguments.map(arg => arg.getText(file))).toEqual(['root', '{ includeDiagnostic: true }']);
     expect(ts.isArrowFunction(call[0].parent) && call[0].parent.body === call[0]).toBe(true);
     const parent = call[0].parent.parent as ts.CallExpression;
     expect(parent.expression.getText(file)).toBe('profilePhase');

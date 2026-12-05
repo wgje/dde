@@ -11,10 +11,13 @@ const contract = {
   selectorFixtureHints: { 'app-task': { test: 'src/app/dev-preview/task.spec.ts', entry: preview, scenario: { widget: 'task', state: 'active' } } },
 };
 const renderer = `@case ('task') { <app-demo-task /> }`;
+const catalog = `import { DEMO_PREVIEW_SCENARIOS, demoPreviewHref } from './demo-preview-registry'; <a [href]="href(example.widget, example.state)" target="_blank"></a>`;
 const base = {
-  registrySource: `const x = [{ widget: 'task', state: 'active' }];`, pageSource: renderer, panelSource: renderer, contract,
+  registrySource: `const x = [{ widget: 'task', state: 'active' }];`, pageSource: renderer, panelSource: catalog, contract,
   fileExists: () => true,
-  sourceFor: (file: string) => file.endsWith('.spec.ts') ? `import { Preview } from './task';` : `import { Component } from '@angular/core'; @Component({ selector: 'app-demo-task', template: '<app-task />' }) class Preview {}`,
+  sourceFor: (file: string) => file === 'src/app/dev-preview/demo-preview-panel.component.spec.ts'
+    ? `import { DemoPreviewPanelComponent } from './demo-preview-panel.component';`
+    : file.endsWith('.spec.ts') ? `import { Preview } from './task';` : `import { Component } from '@angular/core'; @Component({ selector: 'app-demo-task', template: '<app-task />' }) class Preview {}`,
 };
 const failures = (extra: Record<string, unknown> = {}) => evaluateCoverage({ ...base, ...extra }).failures.join('\n');
 const roots: string[] = [];
@@ -51,7 +54,7 @@ describe('demo preview coverage contract', () => {
   it('checks all mappings, even when there are no changed components', () => {
     expect(failures({ fileExists: () => false })).toContain('mapped fixture test missing');
     expect(failures({ registrySource: base.registrySource.replace('active', 'done') })).toContain('mapped scenario is not registered');
-    expect(failures({ sourceFor: () => 'not an Angular preview' })).toContain('not mounted in both renderers');
+    expect(failures({ sourceFor: () => 'not an Angular preview' })).toContain('not mounted by the standalone preview page');
     expect(failures({ sourceFor: (file: string) => file.endsWith('.spec.ts') ? 'unrelated test' : base.sourceFor(file) })).toContain('does not import its dev-preview entry');
     expect(failures({ contract: { ...contract, selectorFixtureHints: { 'app-task': { ...contract.selectorFixtureHints['app-task'], entry: 'src/task.ts' } } } })).toContain('requires an existing dev-preview entry');
   });
@@ -60,7 +63,7 @@ describe('demo preview coverage contract', () => {
     const wrapper = `import { Component } from '@angular/core'; import { Nested } from './nested'; @Component({selector:'app-demo-wrapper',template:'<app-demo-nested />'}) class Wrapper {}`;
     const render = `import { Wrapper } from './wrapper'; @case ('task') { <app-demo-wrapper /> }`;
     const nestedContract = { ...contract, selectorFixtureHints: { 'app-task': { ...contract.selectorFixtureHints['app-task'], entry: 'src/app/dev-preview/nested.ts' } } };
-    expect(failures({ contract: nestedContract, pageSource: render, panelSource: render, sourceFor: (file: string) => file.endsWith('wrapper.spec.ts') ? `import { Wrapper } from './wrapper';` : file.endsWith('.spec.ts') ? `import { Nested } from './nested';` : file.endsWith('wrapper.ts') ? wrapper : file.endsWith('nested.ts') ? nested : null })).toBe('');
+    expect(failures({ contract: nestedContract, pageSource: render, sourceFor: (file: string) => file === 'src/app/dev-preview/demo-preview-panel.component.spec.ts' ? base.sourceFor(file) : file.endsWith('wrapper.spec.ts') ? `import { Wrapper } from './wrapper';` : file.endsWith('.spec.ts') ? `import { Nested } from './nested';` : file.endsWith('wrapper.ts') ? wrapper : file.endsWith('nested.ts') ? nested : null })).toBe('');
   });
   it('blocks mapping a new production selector to an unrelated existing preview', () => {
     const unrelated = { ...contract, selectorFixtureHints: { 'app-new': contract.selectorFixtureHints['app-task'] } };
@@ -70,7 +73,7 @@ describe('demo preview coverage contract', () => {
   it('follows mounted production component imports and custom templateUrl but not unused imports', () => {
     const entrySource = `import { Component } from '@angular/core'; import { Child } from '../features/child'; @Component({selector:'app-demo-task',templateUrl:'./screen.html'}) class Preview {}`;
     const childSource = `import { Component } from '@angular/core'; import { Cycle } from '../dev-preview/task'; @Component({selector:'app-child',template:'<app-task /> <app-demo-task />'}) class Child {}`;
-    const sourceFor = (file: string): string | null => file === preview ? entrySource : file.endsWith('task.spec.ts') ? `import { Preview } from './task';` : file.endsWith('/screen.html') ? '<app-child />' : file.endsWith('/features/child.ts') ? childSource : null;
+    const sourceFor = (file: string): string | null => file === 'src/app/dev-preview/demo-preview-panel.component.spec.ts' ? base.sourceFor(file) : file === preview ? entrySource : file.endsWith('task.spec.ts') ? `import { Preview } from './task';` : file.endsWith('/screen.html') ? '<app-child />' : file.endsWith('/features/child.ts') ? childSource : null;
     expect(failures({ sourceFor })).toBe('');
     expect(failures({ sourceFor: (file: string) => file.endsWith('/screen.html') ? '<div>no mounted child</div>' : sourceFor(file) })).toContain('target selector is not rendered');
   });
@@ -79,8 +82,8 @@ describe('demo preview coverage contract', () => {
     const sourceFor = (file: string) => file.endsWith('/extra.ts') ? `import { Component } from '@angular/core'; @Component({selector:'app-demo-extra',template:''}) class Extra {}` : base.sourceFor(file);
     expect(failures({ pageSource: render, panelSource: render, sourceFor, fileExists: (file: string) => !file.endsWith('extra.spec.ts') })).toContain('rendered preview fixture requires its importing same-name spec');
   });
-  it('requires explicit renderers in both page and panel; a default or grouped declaration is not a renderer', () => {
-    expect(failures({ panelSource: '@default { <app-demo-task /> }' })).toContain('explicit panel renderer');
+  it('requires explicit page renderers and a registry-backed compact catalog', () => {
+    expect(failures({ panelSource: '@default { <app-demo-task /> }' })).toContain('compact example catalog must link');
     expect(failures({ pageSource: '@default { <app-demo-task /> }' })).toContain('explicit page renderer');
     expect(failures({ registrySource: `${base.registrySource} const y=[...['normal'].map(state=>({widget:'ghost',state}))]` })).toContain('widget ghost has no explicit');
     expect(failures({ pageSource: "@case ('task') { nothing }" })).toContain('explicit page renderer');

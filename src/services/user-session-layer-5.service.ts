@@ -1,4 +1,6 @@
 import { AUTH_CONFIG } from '../config/auth.config';
+import { isDevelopmentDemoWorkspace } from '../utils/demo-workspace-origin';
+import { DEMO_PROJECT_FIXTURE, DEMO_PRIMARY_TASK_FIXTURE, DEMO_BACKUP_TASK_FIXTURE, getDemoFixtureId, hasSeededDemoFixture, markDemoFixtureSeeded } from '../utils/demo-fixture-manifest';
 import { Project } from '../models';
 import { isFailure } from '../utils/result';
 import { pushStartupTrace } from '../utils/startup-trace';
@@ -149,10 +151,82 @@ export abstract class UserSessionLayer5 extends UserSessionLayer4 {
   protected seedProjects(): Project[] {
     const now = new Date().toISOString();
     // 使用有效的 UUID 格式（所有 ID 必须是 UUID，以便同步到 Supabase）
-    const seedProjectId = crypto.randomUUID();
-    const task1Id = crypto.randomUUID();
-    const task2Id = crypto.randomUUID();
-    const conn1Id = crypto.randomUUID();
+    const demo = isDevelopmentDemoWorkspace();
+    const fixtureId = (key: string): string => demo ? getDemoFixtureId(key) ?? crypto.randomUUID() : crypto.randomUUID();
+    const seedProjectId = fixtureId(DEMO_PROJECT_FIXTURE);
+    const task1Id = fixtureId(DEMO_PRIMARY_TASK_FIXTURE);
+    const task2Id = fixtureId(DEMO_BACKUP_TASK_FIXTURE);
+    const task3Id = fixtureId('task.sample-3');
+    const task4Id = fixtureId('task.sample-4');
+    const task5Id = fixtureId('task.sample-5');
+    const task6Id = fixtureId('task.sample-6');
+    const conn1Id = fixtureId('connection.sample-1');
+    const conn2Id = fixtureId('connection.sample-2');
+    const conn3Id = fixtureId('connection.sample-3');
+    const conn4Id = fixtureId('connection.sample-4');
+    const demoTasks = isDevelopmentDemoWorkspace() ? [
+      {
+        id: task3Id,
+        title: '等待外部反馈',
+        content: '等待接口反馈后继续联调。\n- [ ] 记录反馈\n- [ ] 更新验收清单',
+        stage: 2,
+        parentId: task1Id,
+        order: 2,
+        rank: 10600,
+        status: 'active' as const,
+        x: 520,
+        y: 120,
+        createdDate: now,
+        displayId: '1,b',
+        expected_minutes: 20,
+        cognitive_load: 'low' as const,
+        wait_minutes: 15,
+      },
+      {
+        id: task4Id,
+        title: '流程图关系校验',
+        content: '验证跨阶段依赖与异常分支。',
+        stage: 3,
+        parentId: null,
+        order: 1,
+        rank: 20000,
+        status: 'active' as const,
+        x: 520,
+        y: 300,
+        createdDate: now,
+        displayId: '2',
+        expected_minutes: 30,
+        cognitive_load: 'high' as const,
+      },
+      {
+        id: task5Id,
+        title: '已完成的演示任务',
+        content: '用于展示完成态、归档态和恢复入口。',
+        stage: 3,
+        parentId: task4Id,
+        order: 1,
+        rank: 20500,
+        status: 'completed' as const,
+        x: 760,
+        y: 300,
+        createdDate: now,
+        displayId: '2,a',
+      },
+      {
+        id: task6Id,
+        title: '未分配的快速想法',
+        content: '用于展示未分配任务区域。',
+        stage: null,
+        parentId: null,
+        order: 1,
+        rank: 30000,
+        status: 'active' as const,
+        x: 760,
+        y: 460,
+        createdDate: now,
+        displayId: 'U1',
+      },
+    ] : [];
     return [
       this.layoutService.rebalance({
         id: seedProjectId,
@@ -189,10 +263,16 @@ export abstract class UserSessionLayer5 extends UserSessionLayer4 {
             y: 100,
             createdDate: now,
             displayId: '1,a'
-          }
+          },
+          ...demoTasks,
         ],
         connections: [
-          { id: conn1Id, source: task1Id, target: task2Id }
+          { id: conn1Id, source: task1Id, target: task2Id },
+          ...(isDevelopmentDemoWorkspace() ? [
+            { id: conn2Id, source: task2Id, target: task3Id },
+            { id: conn3Id, source: task2Id, target: task4Id },
+            { id: conn4Id, source: task4Id, target: task6Id },
+          ] : []),
         ]
       })
     ];
@@ -205,6 +285,9 @@ export abstract class UserSessionLayer5 extends UserSessionLayer4 {
       return { projects: [], usedSeed: false };
     }
 
+    if (isDevelopmentDemoWorkspace() && hasSeededDemoFixture(DEMO_PROJECT_FIXTURE)) {
+      return { projects: [], usedSeed: false };
+    }
     return { projects: this.seedProjects(), usedSeed: true };
   }
 
@@ -219,6 +302,12 @@ export abstract class UserSessionLayer5 extends UserSessionLayer4 {
 
     const validProjects = this.getValidCachedProjects(cached);
     if (validProjects.length > 0) {
+      if (isDevelopmentDemoWorkspace() && !this.isAuthenticatedStartupTarget(startupTargetUserId)
+        && !hasSeededDemoFixture(DEMO_PROJECT_FIXTURE)) {
+        const samples = this.seedProjects();
+        const existingIds = new Set(validProjects.map(project => project.id));
+        return { projects: [...validProjects, ...samples.filter(project => !existingIds.has(project.id))], usedSeed: true };
+      }
       return { projects: validProjects, usedSeed: false };
     }
 
@@ -254,6 +343,7 @@ export abstract class UserSessionLayer5 extends UserSessionLayer4 {
     }
 
     this.projectState.setProjects(restorePlan.projects);
+
     this.projectState.setActiveProjectId(restorePlan.projects[0]?.id ?? null);
     this.syncStartupProjectCatalogStageAfterLocalRestore(startupTargetUserId);
     pushStartupTrace('user_session.snapshot_applied', {
@@ -263,6 +353,23 @@ export abstract class UserSessionLayer5 extends UserSessionLayer4 {
       migratedLegacy: snapshot.migratedLegacy,
       usedSeed: restorePlan.usedSeed,
     });
+    if (isDevelopmentDemoWorkspace() && restorePlan.usedSeed) {
+      try {
+        const current = this.projectState.getProjectsWithCurrentData();
+        await this.saveProjectsToOfflineSnapshot(current, AUTH_CONFIG.LOCAL_MODE_USER_ID);
+        const readback = await this.loadStartupSnapshotResult();
+        const verified = this.getSnapshotProjectsForSession(readback, AUTH_CONFIG.LOCAL_MODE_USER_ID, 'demo-seed:readback');
+        const fixtureId = getDemoFixtureId(DEMO_PROJECT_FIXTURE);
+        const expected = current.find(project => project.id === fixtureId);
+        if (!verified.ownerMatched || !expected || !verified.projects.some(project =>
+          project.id === fixtureId && JSON.stringify(project) === JSON.stringify(expected))) return;
+        if (!this.shouldAbortStaleSession(sessionGuard, 'demo-seed:persisted') && isDevelopmentDemoWorkspace()) {
+          markDemoFixtureSeeded(DEMO_PROJECT_FIXTURE);
+        }
+      } catch (error) {
+        this.warnUserSessionLifecycleSafely('开发示例尚未持久化，保留重试机会', error);
+      }
+    }
   }
 
 

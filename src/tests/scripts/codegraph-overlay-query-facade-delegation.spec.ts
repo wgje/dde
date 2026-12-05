@@ -741,7 +741,7 @@ describe('CodeGraph overlay query facade delegation', () => {
     const facade = fs.readFileSync(facadePath, 'utf8');
     expect(facade).toContain('process.argv');
     expect(facade).toContain('process.stdout');
-    expect(facade).toContain('readOverlayCurrentReceipt(root)');
+    expect(facade).toContain('readOverlayCurrentReceipt(root, { includeDiagnostic: true })');
     expect(facade).toContain("import currentReceiptReader from './lib/codegraph-overlay-current-receipt.cjs';");
 
     for (const relativePath of childPaths) {

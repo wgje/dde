@@ -56,7 +56,7 @@ describe('CodeGraph NanoFlow overlay source boundaries', () => {
     expect(generatorSource).not.toContain('const EXCLUDED_DIRS = new Set([');
 
     expect(querySource).toContain("import currentReceiptReader from './lib/codegraph-overlay-current-receipt.cjs';");
-    expect(querySource).toContain('readOverlayCurrentReceipt(root)');
+    expect(querySource).toContain('readOverlayCurrentReceipt(root, { includeDiagnostic: true })');
     expect(querySource).not.toContain("import sourcePolicy from './lib/codegraph-source-policy.cjs';");
     expect(querySource).not.toContain('hasNewerOverlayRelevantFile');
   });

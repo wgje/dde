@@ -1,3 +1,4 @@
+import { isDevelopmentDemoWorkspace } from '../utils/demo-workspace-origin';
 import { Injectable, inject, signal, DestroyRef } from '@angular/core';
 import { SupabaseClientService } from './supabase-client.service';
 import { EventBusService } from './event-bus.service';
@@ -246,6 +247,7 @@ export class AuthService {
     debug: (message, data) => this.logger.debug(message, data),
   });
   private readonly devAutoLogin = new AuthDevAutoLoginController({
+    isLocalDemo: isDevelopmentDemoWorkspace,
     devAutoLogin: (environment as {
       devAutoLogin?: { email: string; password: string } | null;
     }).devAutoLogin,

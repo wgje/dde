@@ -225,7 +225,9 @@ describe('2026-12-01 migration forward-plan provenance', () => {
     const result = validate();
     expect(result.errors.filter((error: string) => error.startsWith('migration-ledger-unexplained-production-row:'))).toEqual([]);
     const pending = result.errors.filter((error: string) => error.startsWith('migration-ledger-unapplied-local-version:'));
-    expect(pending).toHaveLength(102);
+    // The historical 102 remain pending; the new identity fix is not fabricated as applied.
+    expect(pending).toHaveLength(103);
+    expect(pending.some((error: string) => error.includes('20261205032000:routine_completion_event_identity_guard'))).toBe(true);
     for (const [name] of migrations) {
       expect(pending.some((error: string) => error.includes(`${name.slice(0, 14)}:${name.slice(15, -4)}`))).toBe(false);
     }

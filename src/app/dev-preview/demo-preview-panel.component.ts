@@ -1,83 +1,132 @@
-import { DemoSidebarPreviewComponent } from './demo-sidebar-preview.component';
-import { DemoTextFiltersPreviewComponent } from './demo-text-filters-preview.component';
-import { DemoTextLayoutPreviewComponent } from './demo-text-layout-preview.component';
-import { DemoQueueRestorePreviewComponent } from './demo-queue-restore-preview.component';
-import { DemoTaskArchivePreviewComponent } from './demo-task-archive-preview.component';
-import { ChangeDetectionStrategy, Component, signal } from '@angular/core';
-import { DemoDesktopDockPreviewComponent } from './demo-desktop-dock-preview.component';
-import { DemoTaskTreePreviewComponent } from './demo-task-tree-preview.component';
-import { DemoFlowControlsPreviewComponent } from './demo-flow-controls-preview.component';
-import { DemoTextListsPreviewComponent } from './demo-text-lists-preview.component';
-import { DemoFeedbackPreviewComponent } from './demo-feedback-preview.component';
-import { DemoFocusShellPreviewComponent } from './demo-focus-shell-preview.component';
-import { DemoFlowPanelsPreviewComponent } from './demo-flow-panels-preview.component';
-import { DemoControlsPreviewComponent } from './demo-controls-preview.component';
-import { DemoKnowledgePreviewComponent } from './demo-knowledge-preview.component';
-import { DemoBlackBoxPreviewComponent } from './demo-black-box-preview.component';
-import { DemoTaskPreviewComponent } from './demo-task-preview.component';
-import { DemoDockPreviewComponent } from './demo-dock-preview.component';
-import { DemoDockEntryPreviewComponent } from './demo-dock-entry-preview.component';
-import { DemoFlowPreviewComponent } from './demo-flow-preview.component';
-import { DemoFocusDecisionPreviewComponent } from './demo-focus-decision-preview.component';
-import { DemoDashboardPreviewComponent } from './demo-dashboard-preview.component';
-import { DemoPreviewSurfacesComponent } from './demo-preview-surfaces.component';
-import { DEMO_PREVIEW_SCENARIOS, demoPreviewHref } from './demo-preview-registry';
+import { ChangeDetectionStrategy, Component, computed, signal } from '@angular/core';
+import { DEMO_PREVIEW_SCENARIOS, demoPreviewHref, type DemoPreviewScenario } from './demo-preview-registry';
+
+const WIDGET_LABELS: Record<string, string> = {
+  sidebar: '项目导航', 'text-layout': '文本区域', filters: '手机筛选', task: '任务卡片与思源块', 'task-tree': '任务阶段与关联',
+  'task-archive': '归档任务', dock: '停泊任务', 'desktop-dock': '桌面停泊坞', flow: '流程图',
+  'flow-controls': '流程图操作', 'flow-panels': '流程图侧栏', inbox: '黑匣子', 'black-box': '黑匣子记录',
+  focus: '专注模式', 'focus-shell': '专注提醒', 'focus-decision': '专注决策', status: '状态栏',
+  settings: '设置', 'settings-queue': '队列恢复', knowledge: '外部知识块', recovery: '恢复操作', dashboard: '状态面板',
+  controls: '确认与操作', feedback: '提示与反馈',
+};
+
+interface PreviewGroup {
+  widget: string;
+  label: string;
+  examples: readonly DemoPreviewScenario[];
+}
 
 @Component({
-  selector: 'app-demo-preview-panel', standalone: true,
-  imports: [DemoSidebarPreviewComponent, DemoTextFiltersPreviewComponent, DemoTextLayoutPreviewComponent, DemoQueueRestorePreviewComponent, DemoTaskArchivePreviewComponent, DemoDockEntryPreviewComponent, DemoFlowPanelsPreviewComponent, DemoFeedbackPreviewComponent, DemoFocusShellPreviewComponent, DemoFlowControlsPreviewComponent, DemoTextListsPreviewComponent, DemoControlsPreviewComponent, DemoKnowledgePreviewComponent, DemoDesktopDockPreviewComponent, DemoTaskTreePreviewComponent, DemoPreviewSurfacesComponent, DemoDashboardPreviewComponent, DemoBlackBoxPreviewComponent, DemoTaskPreviewComponent, DemoDockPreviewComponent, DemoFlowPreviewComponent, DemoFocusDecisionPreviewComponent], changeDetection: ChangeDetectionStrategy.OnPush,
+  selector: 'app-demo-preview-panel',
+  standalone: true,
+  changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
-    <section class="panel" data-testid="demo-preview-panel">
-      <button type="button" (click)="expanded.update(toggle)" [attr.aria-expanded]="expanded()">开发预览区 · {{ expanded() ? '收起' : '展开' }}</button>
-      @if (expanded()) {
-        <p>真实组件、虚拟数据。这里的试用不改变主工作区。改动链接刷新即恢复。</p>
-        <details><summary>所有直达链接</summary><nav aria-label="改动预览链接">@for (example of examples; track example.widget + '/' + example.state) {
-          <a [href]="href(example.widget, example.state)" target="_blank" rel="noopener">{{ example.title }}</a>
-        }</nav></details>
-        <div class="examples">
-          @for (example of examples; track example.widget + '/' + example.state) {
-            <article><h3>{{ example.title }}</h3><a [href]="href(example.widget, example.state)" target="_blank" rel="noopener">单独打开此例</a>
-              @defer (on viewport) {
-                @switch (example.widget) {
-          @case ('task-archive') { <app-demo-task-archive-preview [previewState]="example.state" /> }
-                  @case ('desktop-dock') { <app-demo-desktop-dock-preview [state]="example.state" /> }
-                  @case ('sidebar') { <app-demo-sidebar-preview [state]="example.state" /> }
-          @case ('filters') { <app-demo-text-filters-preview [state]="example.state" /> }
-          @case ('text-layout') { <app-demo-text-layout-preview [state]="example.state" /> }
-          @case ('task-tree') { <app-demo-task-tree-preview [state]="example.state" /> }
-                  @case ('task') { <app-demo-task-preview [state]="example.state" /> }
-                  @case ('dock') { @if (example.state === 'mobile-entry' || example.state === 'mobile-open') { <app-demo-dock-entry-preview [state]="example.state" /> } @else { <app-demo-dock-preview widget="dock" [state]="example.state" /> } }
-                  @case ('flow-controls') { <app-demo-flow-controls-preview [state]="example.state" /> }
-                  @case ('text-lists') { <app-demo-text-lists-preview [state]="example.state" /> }
-                  @case ('feedback') { <app-demo-feedback-preview [state]="example.state" /> }
-                  @case ('focus-shell') { <app-demo-focus-shell-preview [state]="example.state" /> }
-                  @case ('flow-panels') { <app-demo-flow-panels-preview [state]="example.state" /> }
-                  @case ('controls') { <app-demo-controls-preview [state]="example.state" /> }
-                  @case ('knowledge') { <app-demo-knowledge-preview [state]="example.state" /> }
-                  @case ('inbox') { <app-demo-black-box-preview [state]="example.state" /> }
-                  @case ('dashboard') { <app-demo-dashboard-preview [state]="example.state" /> }
-                  @case ('settings-queue') { <app-demo-queue-restore-preview [state]="example.state" /> }
-                  @case ('settings') { <app-demo-preview-surfaces [widget]="example.widget" [state]="example.state" [persistentKey]="example.widget + '-' + example.state" /> }
-                  @case ('focus') { <app-demo-preview-surfaces [widget]="example.widget" [state]="example.state" [persistentKey]="example.widget + '-' + example.state" /> }
-                  @case ('status') { <app-demo-preview-surfaces [widget]="example.widget" [state]="example.state" [persistentKey]="example.widget + '-' + example.state" /> }
-                  @case ('black-box') { <app-demo-preview-surfaces [widget]="example.widget" [state]="example.state" [persistentKey]="example.widget + '-' + example.state" /> }
-                  @case ('recovery') { <app-demo-preview-surfaces [widget]="example.widget" [state]="example.state" [persistentKey]="example.widget + '-' + example.state" /> }
-                  @case ('focus-decision') { <app-demo-focus-decision-preview [state]="example.state" /> }
-                  @case ('flow') { @if (example.state === 'legend') { <app-demo-dock-preview widget="flow" state="legend" /> } @else { <app-demo-flow-preview [state]="example.state" /> } }
+    <button
+      class="launcher-button"
+      type="button"
+      data-testid="demo-preview-launcher"
+      aria-haspopup="dialog"
+      [attr.aria-expanded]="opened()"
+      (click)="opened.set(true)">
+      所有界面示例
+    </button>
 
-                }
-              } @placeholder { <div class="sample-placeholder">{{ example.title }} · 滚动到这里自动显示</div> }
-            </article>
+    @if (opened()) {
+      <div class="catalog-backdrop" data-testid="demo-preview-catalog-backdrop" (click)="close()" (keydown.escape)="close()">
+        <section
+          class="catalog-dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="demo-preview-title"
+          (click)="$event.stopPropagation()">
+          <header class="catalog-header">
+            <div>
+              <h2 id="demo-preview-title">界面示例目录</h2>
+            </div>
+            <button type="button" class="close-button" aria-label="关闭示例目录" (click)="close()">×</button>
+          </header>
+
+          <label class="search-label">
+            搜索示例
+            <input type="search" autocomplete="off" placeholder="例如：思源、流程图、停泊坞" (input)="setSearch($event)" />
+          </label>
+
+          @if (groups().length) {
+            <div class="catalog-groups">
+              @for (group of groups(); track group.widget) {
+                <section class="catalog-group">
+                  <h3>{{ group.label }} <span>{{ group.examples.length }}</span></h3>
+                  <div class="example-links">
+                    @for (example of group.examples; track example.widget + '/' + example.state) {
+                      <a [href]="href(example.widget, example.state)" target="_blank" rel="noopener noreferrer">
+                        <strong>{{ example.title }}</strong>
+                      </a>
+                    }
+                  </div>
+                </section>
+              }
+            </div>
+          } @else {
+            <p class="empty-state">没有找到示例，试试别的关键词。</p>
           }
-        </div>
-      }
-    </section>
+        </section>
+      </div>
+    }
   `,
-  styles: [`:host{display:block;width:100%;height:45vh;min-height:240px;flex:0 0 45vh;overflow:auto;background:var(--theme-bg,#fafaf9)}.panel{padding:24px;border-top:1px solid #a8a29e}button{padding:8px 16px;border:1px solid #a8a29e;border-radius:8px}p{margin:12px 0}details{margin:12px 0}summary{cursor:pointer}nav{margin-top:12px;display:flex;gap:12px;flex-wrap:wrap}a{color:#4f46e5;font-size:12px}.examples{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,540px),1fr));gap:20px;margin-top:20px}article{position:relative;min-width:0;padding:12px;border:1px solid #a8a29e;border-radius:12px}h3{margin-bottom:12px}.sample-placeholder{min-height:120px}`],
+  styles: [`
+    :host { display: inline-flex; }
+    .launcher-button, .close-button { border: 1px solid color-mix(in srgb, currentColor 30%, transparent); border-radius: 8px; cursor: pointer; }
+    .launcher-button { padding: 0.375rem 0.75rem; color: inherit; background: color-mix(in srgb, var(--theme-surface-base, white) 16%, transparent); font: inherit; font-size: 0.8125rem; font-weight: 600; white-space: nowrap; }
+    .launcher-button:hover { background: color-mix(in srgb, var(--theme-surface-base, white) 25%, transparent); }
+    .catalog-backdrop { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; padding: max(12px, env(safe-area-inset-top)) 12px max(12px, env(safe-area-inset-bottom)); background: rgb(15 23 42 / 58%); pointer-events: auto; }
+    .catalog-dialog { display: flex; flex-direction: column; gap: 14px; width: min(760px, 100%); max-height: min(82dvh, 820px); overflow: hidden; padding: 18px; border: 1px solid var(--theme-border, #d6d3d1); border-radius: 16px; background: var(--theme-bg, #fff); color: var(--theme-text, #292524); box-shadow: 0 24px 64px rgb(0 0 0 / 30%); }
+    .catalog-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+    .catalog-header h2 { margin: 0; font-size: 1.15rem; }
+    .catalog-header p { margin: 5px 0 0; font-size: 0.8rem; line-height: 1.45; opacity: 0.82; }
+    .catalog-header .catalog-hint { color: var(--theme-accent, #4f46e5); }
+    .close-button { flex: none; width: 34px; height: 34px; background: transparent; color: inherit; font-size: 1.25rem; }
+    .search-label { display: grid; gap: 5px; font-size: 0.8rem; font-weight: 600; }
+    .search-label input { width: 100%; min-height: 38px; padding: 7px 10px; border: 1px solid var(--theme-border, #d6d3d1); border-radius: 8px; background: var(--theme-surface-base, #fff); color: inherit; font: inherit; font-weight: 400; }
+    .catalog-groups { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; overflow: auto; overscroll-behavior: contain; padding-right: 3px; }
+    .catalog-group { min-width: 0; padding: 10px; border: 1px solid var(--theme-border, #d6d3d1); border-radius: 10px; }
+    .catalog-group h3 { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0 0 8px; font-size: 0.85rem; }
+    .catalog-group h3 span { padding: 1px 7px; border-radius: 999px; background: color-mix(in srgb, var(--theme-accent, #4f46e5) 12%, transparent); font-size: 0.7rem; }
+    .example-links { display: grid; gap: 6px; }
+    .example-links a { display: grid; gap: 3px; padding: 8px; border-radius: 8px; color: inherit; text-decoration: none; background: color-mix(in srgb, currentColor 5%, transparent); }
+    .example-links a:hover, .example-links a:focus-visible { outline: 2px solid var(--theme-accent, #4f46e5); outline-offset: 1px; }
+    .example-links strong { font-size: 0.8rem; }
+    .example-links span { font-size: 0.72rem; line-height: 1.4; opacity: 0.9; }
+    .empty-state { padding: 18px; text-align: center; opacity: 0.75; }
+    @media (max-width: 600px) {
+      .catalog-dialog { padding: 13px; }
+      .catalog-groups { grid-template-columns: minmax(0, 1fr); }
+    }
+  `],
 })
 export class DemoPreviewPanelComponent {
-  readonly expanded = signal(true);
-  readonly toggle = (value: boolean) => !value;
-  readonly examples = DEMO_PREVIEW_SCENARIOS;
+  readonly opened = signal(false);
+  readonly search = signal('');
   readonly href = demoPreviewHref;
+  readonly groups = computed(() => {
+    const query = this.search().trim().toLocaleLowerCase();
+    const grouped = new Map<string, DemoPreviewScenario[]>();
+    for (const example of DEMO_PREVIEW_SCENARIOS) {
+      const label = WIDGET_LABELS[example.widget] ?? example.widget;
+      const searchable = `${example.widget} ${label} ${example.state} ${example.title} ${example.steps}`.toLocaleLowerCase();
+      if (query && !searchable.includes(query)) continue;
+      const entries = grouped.get(example.widget) ?? [];
+      entries.push(example);
+      grouped.set(example.widget, entries);
+    }
+    return [...grouped.entries()].map(([widget, examples]) => ({ widget, label: WIDGET_LABELS[widget] ?? widget, examples } satisfies PreviewGroup));
+  });
+
+  setSearch(event: Event): void {
+    this.search.set((event.target as HTMLInputElement).value);
+  }
+
+  close(): void {
+    this.opened.set(false);
+    this.search.set('');
+  }
 }

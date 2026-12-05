@@ -13,18 +13,32 @@ class OverlayWorkerError extends Error {
   }
 }
 
+function safeFailureDiagnostic(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const result = {};
+  for (const key of ['errorCode', 'stage', 'reason', 'file', 'field', 'errno']) {
+    if (typeof value[key] === 'string'
+      && value[key].length <= 100
+      && /^[A-Za-z0-9._-]+$/.test(value[key])) {
+      result[key] = value[key];
+    }
+  }
+  for (const key of ['attemptCount', 'retryCount', 'maxAttempts', 'actualBytes', 'expectedBytes', 'maxBytes', 'expectedKeyCount', 'actualKeyCount']) {
+    if (Number.isSafeInteger(value[key]) && value[key] >= 0) result[key] = value[key];
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
 class OverlayQueryWorkerPool {
   constructor({ root, scriptPath, size = 2, maxBufferBytes = 16 * 1024 * 1024, maxQueueSize = 32, env = process.env, onEvent = () => {} }) {
     if (!path.isAbsolute(root) || !path.isAbsolute(scriptPath)) throw new TypeError('overlay-worker-path-must-be-absolute');
     if (!Number.isInteger(size) || size < 1 || size > 8) throw new RangeError('overlay-worker-pool-size-invalid');
     if (!Number.isSafeInteger(maxBufferBytes) || maxBufferBytes < 1024) throw new RangeError('overlay-worker-max-buffer-invalid');
     if (!Number.isSafeInteger(maxQueueSize) || maxQueueSize < 1 || maxQueueSize > 1024) throw new RangeError('overlay-worker-max-queue-invalid');
-    if (!Number.isSafeInteger(maxQueueSize) || maxQueueSize < 1 || maxQueueSize > 1024) throw new RangeError('overlay-worker-max-queue-invalid');
     this.root = root;
     this.scriptPath = scriptPath;
     this.size = size;
     this.maxBufferBytes = maxBufferBytes;
-    this.maxQueueSize = maxQueueSize;
     this.maxQueueSize = maxQueueSize;
     this.env = { ...env };
     this.onEvent = onEvent;
@@ -55,7 +69,7 @@ class OverlayQueryWorkerPool {
       if (!result?.ok) {
         throw new OverlayWorkerError(
           String(result?.error ?? 'overlay-prewarm-failed'),
-          { failureClass: result?.failureClass ?? 'overlay-prewarm-failed', result },
+          { failureClass: result?.failureClass ?? 'overlay-prewarm-failed', diagnostic: safeFailureDiagnostic(result?.diagnostic) },
         );
       }
       this.ready = true;
@@ -200,8 +214,11 @@ class OverlayQueryWorkerPool {
     } else if (!response || response.ok !== true || typeof response.outputText !== 'string') {
       job.resolve({
         ok: false,
-        error: String(response?.error ?? 'overlay-worker-result-invalid'),
-        failureClass: response?.error?.startsWith?.('overlay-current-') ? 'overlay-current-invalid' : 'overlay-worker-query-failed',
+        error: String(response?.error ?? 'overlay-worker-result-invalid').replace(/[\r\n\t]/g, ' ').slice(0, 240),
+        failureClass: typeof response?.failureClass === 'string'
+          ? response.failureClass.slice(0, 100)
+          : (response?.error?.startsWith?.('overlay-current-') ? 'overlay-current-invalid' : 'overlay-worker-query-failed'),
+        diagnostic: safeFailureDiagnostic(response?.diagnostic),
         profileEvents: Array.isArray(response?.profileEvents) ? response.profileEvents : [],
         responseBytes,
         elapsedMs,
@@ -217,11 +234,18 @@ class OverlayQueryWorkerPool {
         stderrTail: worker.stderrTail,
       });
     }
+    const diagnostic = safeFailureDiagnostic(response?.diagnostic);
+    const errorText = String(response?.error ?? 'overlay-worker-result-invalid').replace(/[\r\n\t]/g, ' ').slice(0, 240);
+    const failureClass = typeof response?.failureClass === 'string'
+      ? response.failureClass.slice(0, 100)
+      : (response?.error?.startsWith?.('overlay-current-') ? 'overlay-current-invalid' : 'overlay-worker-query-failed');
     this.emit('overlay-worker.response', {
       workerIndex: worker.index, requestId: job.id, scenarioId: job.metadata?.queryId ?? null,
       ok: !error && response?.ok === true, elapsedMs, responseBytes,
+      ...(response?.ok === true ? {} : { failureClass, error: errorText, errorCode: diagnostic?.errorCode ?? null, diagnostic }),
       cacheHit: response?.cacheHit ?? null, generationId: response?.generationId ?? null,
     });
+
     this.dispatch();
   }
 
@@ -242,7 +266,10 @@ class OverlayQueryWorkerPool {
       job.reject(error);
       this.emit('overlay-worker.response', {
         workerIndex: worker.index, requestId: job.id, scenarioId: job.metadata?.queryId ?? null,
-        ok: false, failureClass: error.failureClass ?? 'overlay-worker-exit',
+        ok: false,
+        failureClass: error.failureClass ?? 'overlay-worker-exit',
+        error: String(error.message ?? 'overlay-worker-exit').replace(/[\r\n\t]/g, ' ').slice(0, 240),
+        diagnostic: safeFailureDiagnostic(error.diagnostic),
         elapsedMs: job.dispatchedAt ? Number(process.hrtime.bigint() - job.dispatchedAt) / 1e6 : null,
       });
     }

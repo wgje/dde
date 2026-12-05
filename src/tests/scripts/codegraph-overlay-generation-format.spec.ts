@@ -16,6 +16,7 @@ const format = require(path.join(
 )) as {
   CONTRACT: { overlaySchemaDigest: string; limits: { generationBytes: number } };
   CONTRACT_DIGEST: string;
+  assertGenerationByteLimit(input: {compatibilityBytes:number;skeletonBytes:number;arrayPayloadBytes:number;totalBytes:number;maxBytes:number}): void;
   canonicalControlBytes(value: unknown): Buffer;
   writePrettyJson(value: unknown, write: (chunk: Buffer) => void, maxChunkBytes?: number): {
     bytes: number;
@@ -70,6 +71,15 @@ function setAtPath(root: Record<string, unknown>, pathParts: string[], value: un
 }
 
 describe('CodeGraph Overlay generation format', () => {
+  it('reports physical components without changing registered contract capacity', () => {
+    const input = {compatibilityBytes:314619215,skeletonBytes:1480,arrayPayloadBytes:226448940,totalBytes:541069635,maxBytes:536870912};
+    expect(() => format.assertGenerationByteLimit(input)).toThrow(/totalBytes=541069635.*compatibilityBytes=314619215.*skeletonBytes=1480.*arrayPayloadBytes=226448940.*maxBytes=536870912/);
+    try { format.assertGenerationByteLimit(input); } catch (error) {
+      expect((error as {diagnostic:unknown}).diagnostic).toEqual(expect.objectContaining({stage:'generation.measure',reason:'generation-byte-limit-exceeded',totalBytes:input.totalBytes,maxBytes:input.maxBytes}));
+    }
+    expect(() => format.assertGenerationByteLimit({...input,totalBytes:input.maxBytes})).not.toThrow();
+    expect(format.CONTRACT.limits.generationBytes).toBe(512*1024*1024);
+  });
   it('pins the complete generation contract with an independent literal digest', () => {
     const generationContract = require(path.join(
       repoRoot,

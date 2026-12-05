@@ -1,3 +1,4 @@
+import { DemoWorkspaceService } from '../../../services/demo-workspace.service';
 import { ProjectShellCacheReloadController } from './project-shell-cache-reload.controller';
 import { ProjectShellContentResizeController } from './project-shell-content-resize.controller';
 import { createProjectShellDockTakeoverViewModel } from './project-shell-dock-takeover-view-model';
@@ -93,9 +94,31 @@ function createProjectShellInteractionControllers(
   return { textViewSwipe, viewActions };
 }
 
+async function initializeDevelopmentWorkspace(
+  context: ProjectShellGraphContext,
+  flowIntent: ProjectShellFlowIntentController,
+  isCurrent: () => boolean,
+): Promise<void> {
+  if (!isCurrent()) return;
+  const demo = context.injector.get(DemoWorkspaceService);
+  const canContinue = () => isCurrent() && demo.isEnabled();
+  if (!canContinue()) return;
+  if (!context.uiState.isMobile()) flowIntent.activate('restore-idle');
+  const [dock, inbox] = await Promise.all([
+    import('../../../services/dock-engine.service'),
+    import('../../../services/black-box.service'),
+  ]);
+  if (!canContinue()) return;
+  await context.injector.get(dock.DockEngineService).ensureDefaultDemoEntries();
+  if (!canContinue()) return;
+  await context.injector.get(inbox.BlackBoxService).ensureDevelopmentDemoEntries();
+  if (canContinue()) demo.markInitialized();
+}
+
 function createProjectShellLifecycleController(
   context: ProjectShellGraphContext,
   contentResize: ProjectShellContentResizeController,
+  flowIntent: ProjectShellFlowIntentController,
   routeController: ProjectShellRouteController,
   textViewSwipe: ProjectShellTextViewSwipeController,
 ) {
@@ -107,6 +130,10 @@ function createProjectShellLifecycleController(
     routeController,
     routerEvents: context.router.events,
     textViewSwipe,
+    initializeDevelopmentWorkspace: isCurrent => initializeDevelopmentWorkspace(context, flowIntent, isCurrent),
+    onDevelopmentWorkspaceError: error => {
+      context.logger.warn('Development workspace initialization failed', { error });
+    },
   });
 }
 
@@ -151,6 +178,7 @@ export function createProjectShellControllerGraphFromContext(
   const lifecycle = createProjectShellLifecycleController(
     context,
     base.contentResize,
+    base.flowIntent,
     routeController,
     interaction.textViewSwipe,
   );

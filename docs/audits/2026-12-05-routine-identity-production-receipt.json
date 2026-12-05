@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 1,
+  "projectRef": "fkhihclpghmmtbbywvoj",
+  "sourceGitSha": "edbf33c690f2a6b96110d912061687ca9695358c",
+  "sourcePath": "supabase/migrations/20261205032000_routine_completion_event_identity_guard.sql",
+  "sourceSha256": "bd38c8e98d78d2f66f5c966208f8c4c5c7ea3598fd6e5e36978a8ff6d41e9615",
+  "remoteVersion": "20261205045825",
+  "remoteName": "routine_completion_event_identity_guard",
+  "remoteStatementCount": 1,
+  "remoteStatementSha256": "bd38c8e98d78d2f66f5c966208f8c4c5c7ea3598fd6e5e36978a8ff6d41e9615",
+  "readbackAt": "2026-12-05T04:58:40.550739+00:00",
+  "bodyMd5Before": "cdd60c9c86dbc29bd2b25c3db27ce70d",
+  "bodyMd5After": "31308878aad031c35ee7f127baec3027",
+  "function": "public.sync_increment_routine_completion__unguarded_20260628(jsonb)",
+  "owner": "postgres",
+  "acl": "{postgres=X/postgres}",
+  "searchPath": [
+    "search_path=pg_catalog, pg_temp"
+  ],
+  "hasIdentityGuard": true,
+  "publicRlsDisabled": 0,
+  "productionDdlOperations": 1,
+  "productionBusinessWrites": 0,
+  "authUsersModified": false,
+  "originalPayloadsRemoved": false,
+  "evidenceKind": "PROJECT_BOUND_DIRECT_MCP_SCHEMA_READBACK",
+  "syntheticChecks": [
+    "same-script SQL RED -> GREEN",
+    "two-owner authenticated SQL roles",
+    "different routine/date/owner identity mismatch",
+    "original event/count preservation",
+    "preimage transaction rollback retained patch"
+  ],
+  "preview": {
+    "gitSha": "edbf33c690f2a6b96110d912061687ca9695358c",
+    "url": "https://fc65f7d1.nanoflow.pages.dev",
+    "assetsVerified": 239,
+    "failedAssets": 0,
+    "mobileViewportWidth": 390,
+    "dockOpenClose": true
+  },
+  "productionClientDeployed": false,
+  "authenticatedEndUserSmoke": false,
+  "originalPhoneRecovery": false,
+  "wholeDatabaseChainProof": false,
+  "legacyLedgerSnapshot": "scripts/migration-ledger-snapshot.json remains a historical 2026-12-01 snapshot; bulk push remains fail-closed until a new complete target-bound ledger is reviewed",
+  "rollback": "Synthetic preimage transaction checked and rolled back. Do not remove receipts/events to roll back the client; retain server identity guard.",
+  "residualWarnings": [
+    "16 intentional authenticated SECURITY DEFINER API surfaces still require individual owner/isolation review",
+    "Auth leaked-password protection disabled"
+  ]
+}

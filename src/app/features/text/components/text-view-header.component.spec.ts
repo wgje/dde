@@ -109,4 +109,12 @@ describe('TextViewHeaderComponent task range selection', () => {
     expect(fixture.componentInstance.query()).toBe('');
     expect(fixture.componentInstance.matches()).toHaveLength(80);
   });
+  it('keeps the search row as the focus indicator without a native input outline', () => {
+    const input = fixture.nativeElement.querySelector('input') as HTMLInputElement;
+    input.focus();
+
+    const inputStyle = getComputedStyle(input);
+    expect(inputStyle.outlineStyle).toBe('none');
+    expect(inputStyle.boxShadow).toBe('none');
+  });
 });

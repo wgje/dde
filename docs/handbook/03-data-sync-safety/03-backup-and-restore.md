@@ -490,3 +490,7 @@ ActionQueue 中可执行的 pending 项会在恢复前检查 `id` 和 UUID `oper
 本地 UI 恢复由 journal transaction 协调，阶段顺序固定为：项目、附件 outbox、ActionQueue、RetryQueue、dead letters、冲突、元数据。每个阶段都会保存 pre-image、持久化进度并读回验证；失败时按逆序补偿。
 
 如果补偿失败、owner 或 quiescence 证据不一致、lease 未过期或读回不匹配，流程会保留 journal、marker 和诊断信息并阻止清理。启动恢复只接管 owner、run、队列和 quiescence 证据一致且 lease 已过期的记录；其他情况保持零写入。
+
+## 云端只接受了部分内容时
+
+服务端返回了写入回执，不一定代表整份备份内容已被接受。如果回执表明本地内容已过时、云端保留了部分更新，恢复会保留原回执并暂停该步骤，而不是显示整项恢复成功。此时先导出当前状态，检查云端与备份差异；不要通过清空冲突或反复导入来覆盖尚未确认的数据。

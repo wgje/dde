@@ -260,3 +260,17 @@ IndexedDB rule: complete unrelated asynchronous work, including cryptographic di
 A stored conflict can be resolved from the dashboard without an active popup conflict. The remote-selection fence accepts an unchanged null popup state, but still rejects a popup arriving or changing during snapshot persistence. Snapshot failure retains the same durable selection; retry does not fetch a new baseline or create a new decision identity.
 
 `ProjectConflictCaptureService.loadRemoteProjectForResolution` reads a fresh owner/session-fenced baseline without saving a new conflict or notifying another capture. Resolution keeps the original conflict cutoff and operation evidence for exact archival. Actual conflict ingress still uses durable capture and its notification lifecycle. Real IndexedDB integration covers requirement, reservation, owner snapshot, failure archive and retirement; in-memory UI previews alone do not prove this path.
+
+## Durable Focus deduplication and partial RPC receipts
+
+Focus snapshot deduplication compares the complete persisted snapshot (stable object-key ordering; only root savedAt is excluded). An owner-scoped fingerprint becomes reusable only after durable enqueue succeeds. Identical in-flight snapshots share the same durability promise; a failed enqueue, a newer request or destruction must not certify an older snapshot. Changes to tasks, timers, routine slots and nested focus state remain enqueue-worthy.
+
+An applied or idempotent-replay receipt with stalePayload=true is partial evidence, not acceptance of the complete local payload. Connection sync follows its remote-newer recovery path without normalizing the full local payload to the server timestamp. Cloud restore retains the exact receipt, marks the step blocked, and records an unknown LWW decision. Last-write explanations preserve the prior full-payload version and omit absent optional fields so JSON export/readback retains the same meaning.
+
+The psql entry point scripts/init-supabase-checked.sql checks platform-owned Auth, Storage, Vault and API roles before including the immutable init-supabase.sql application bootstrap; it never fabricates those prerequisites. Existing guarded pg_cron scheduling remains unchanged. This source change is not a migration or authorization to replay initialization on production.
+
+## Local development Demo safety
+
+Development demos use UUID loopback subdomains. Reset changes origin and preserves every original queue, snapshot and manifest; it does not enumerate or delete databases. Refresh retains stable client-generated fixture IDs. Seeding excludes authenticated caches, waits for durable project persistence before granting receipts, and rechecks local owner around asynchronous Dock/BlackBox operations. Dev auto-login cannot sign the Demo into a real account. Direct preview composition omits normal workspace initialization and uses component-scoped memory providers; production and strict/nonlocal configuration never enables the Demo HTML bootstrap.
+
+Routine completion event-ID collisions compare stored owner/routine/date before replay acknowledgement. Mismatch is quarantined with a receipt, without event or aggregate mutation. The client retains the original pending payload using bounded reconciliation polling and its exact RPC receipt; it never invents a replacement event ID.

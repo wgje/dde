@@ -1,3 +1,4 @@
+import { DemoWorkspacePreviewComponent } from './demo-workspace-preview.component';
 import { DemoSidebarPreviewComponent } from './demo-sidebar-preview.component';
 import { DemoTextFiltersPreviewComponent } from './demo-text-filters-preview.component';
 import { DemoTextLayoutPreviewComponent } from './demo-text-layout-preview.component';
@@ -26,7 +27,7 @@ import { resolveDemoPreviewScenario } from './demo-preview-registry';
 /** Deliberately does not inject workspace/auth/sync/persistence services. */
 @Component({
   selector: 'app-demo-preview-page', standalone: true,
-  imports: [DemoSidebarPreviewComponent, DemoTextFiltersPreviewComponent, DemoTextLayoutPreviewComponent, DemoQueueRestorePreviewComponent, DemoTaskArchivePreviewComponent, DemoDockEntryPreviewComponent, DemoFlowPanelsPreviewComponent, DemoFeedbackPreviewComponent, DemoFocusShellPreviewComponent, DemoFlowControlsPreviewComponent, DemoTextListsPreviewComponent, DemoControlsPreviewComponent, DemoKnowledgePreviewComponent, DemoDesktopDockPreviewComponent, DemoTaskTreePreviewComponent, DemoBlackBoxPreviewComponent, DemoFlowPreviewComponent, DemoFocusDecisionPreviewComponent, DemoDashboardPreviewComponent, DemoDockPreviewComponent, DemoTaskPreviewComponent, DemoPreviewSurfacesComponent],
+  imports: [DemoWorkspacePreviewComponent, DemoSidebarPreviewComponent, DemoTextFiltersPreviewComponent, DemoTextLayoutPreviewComponent, DemoQueueRestorePreviewComponent, DemoTaskArchivePreviewComponent, DemoDockEntryPreviewComponent, DemoFlowPanelsPreviewComponent, DemoFeedbackPreviewComponent, DemoFocusShellPreviewComponent, DemoFlowControlsPreviewComponent, DemoTextListsPreviewComponent, DemoControlsPreviewComponent, DemoKnowledgePreviewComponent, DemoDesktopDockPreviewComponent, DemoTaskTreePreviewComponent, DemoBlackBoxPreviewComponent, DemoFlowPreviewComponent, DemoFocusDecisionPreviewComponent, DemoDashboardPreviewComponent, DemoDockPreviewComponent, DemoTaskPreviewComponent, DemoPreviewSurfacesComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <main data-testid="dev-preview-page">
@@ -36,6 +37,7 @@ import { resolveDemoPreviewScenario } from './demo-preview-registry';
         <p>这里的操作只保存在本页内存中。刷新后恢复样例，不影响你保存的演示数据。</p>
         @for (key of [example.widget + "/" + example.state]; track key) {
         @switch (widget()) {
+          @case ('demo-workspace') { <app-demo-workspace-preview [state]="state()" /> }
           @case ('task-archive') { <app-demo-task-archive-preview [previewState]="state()" /> }
           @case ('desktop-dock') { <app-demo-desktop-dock-preview [state]="state()" /> }
           @case ('sidebar') { <app-demo-sidebar-preview [state]="state()" /> }

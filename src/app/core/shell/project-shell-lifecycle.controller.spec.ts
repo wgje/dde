@@ -103,4 +103,71 @@ describe('ProjectShellLifecycleController', () => {
 
     expect(order).toEqual(['swipe', 'route', 'resize']);
   });
+
+  function createController(initializeDevelopmentWorkspace: (isCurrent: () => boolean) => Promise<void>, onDevelopmentWorkspaceError = vi.fn()) {
+    const context = createContext();
+    const controller = new ProjectShellLifecycleController({
+      ...context,
+      getProjects: () => context.projects,
+      routerEvents: context.events,
+      initializeDevelopmentWorkspace,
+      onDevelopmentWorkspaceError,
+    });
+    return { context, controller, onDevelopmentWorkspaceError };
+  }
+
+  it('starts the editor before deferred development initialization', async () => {
+    const seed = vi.fn(async () => undefined);
+    const { context, controller } = createController(seed);
+    controller.initialize();
+    expect(context.routeController.handleRouteChange).toHaveBeenCalledOnce();
+    expect(seed).not.toHaveBeenCalled();
+    await Promise.resolve();
+    expect(seed).toHaveBeenCalledOnce();
+  });
+
+  it('does not seed if destroyed before the deferred task begins', async () => {
+    const seed = vi.fn(async () => undefined);
+    const { controller } = createController(seed);
+    controller.initialize();
+    controller.destroy();
+    await Promise.resolve();
+    expect(seed).not.toHaveBeenCalled();
+  });
+
+  it('invalidates the currentness guard across an in-flight initialization', async () => {
+    let isCurrent: () => boolean = () => false;
+    const seed = vi.fn(async (guard: () => boolean) => { isCurrent = guard; });
+    const { controller } = createController(seed);
+    controller.initialize();
+    await Promise.resolve();
+    expect(isCurrent()).toBe(true);
+    controller.destroy();
+    expect(isCurrent()).toBe(false);
+  });
+
+  it('initializes and destroys each lifecycle at most once', async () => {
+    const seed = vi.fn(async () => undefined);
+    const { context, controller } = createController(seed);
+    controller.initialize();
+    controller.initialize();
+    await Promise.resolve();
+    expect(seed).toHaveBeenCalledOnce();
+    expect(context.localBackup.setProjectsProvider).toHaveBeenCalledOnce();
+    controller.destroy();
+    controller.destroy();
+    controller.initialize();
+    expect(context.textViewSwipe.destroy).toHaveBeenCalledOnce();
+    expect(context.routeController.destroy).toHaveBeenCalledOnce();
+    expect(context.contentResize.cleanup).toHaveBeenCalledOnce();
+  });
+
+  it('reports an initialization failure without breaking the editor', async () => {
+    const error = new Error('seed persistence failed');
+    const { context, controller, onDevelopmentWorkspaceError } = createController(async () => { throw error; });
+    controller.initialize();
+    await vi.waitFor(() => expect(onDevelopmentWorkspaceError).toHaveBeenCalledWith(error));
+    context.events.next(new NavigationEnd(1, '/before', '/after'));
+    expect(context.routeController.handleRouteChange).toHaveBeenCalledTimes(2);
+  });
 });

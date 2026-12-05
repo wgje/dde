@@ -130,3 +130,14 @@ Text stages retain one vertical flow at all widths. Only settings leaves import
 `settings-section-layout.css` for left-label/right-control alignment. Stage height
 and disclosure rotation share a 320ms eased transition, opt out for reduced
 motion, and retain task nodes during reversal. Summary headers share 44px height.
+
+## Workspace chain review additions
+
+- `src/utils/demo-workspace-origin.ts` and `src/services/demo-workspace.service.ts`: development-only UUID-origin routing and non-destructive reset; origin source is not a cloud account.
+- `src/utils/demo-fixture-manifest.ts`, `src/services/user-session-layer-5.service.ts`, `src/services/black-box.service.ts`, `src/services/dock-engine.service.ts`: durable seeding receipts, account exclusion and async owner checks.
+- `src/app/dev-preview/demo-workspace-preview.component.ts`: real Demo controls on isolated memory providers, default/result links; full current registry retained.
+- `scripts/init-supabase-checked.sql`: psql prerequisite check plus immutable bootstrap. Managed synthetic SQL fresh-init and identity-collision regression now pass; not production evidence.
+- `docs/audits/2026-12-05-workspace-chain-review.md`: exact source/main inventory, review dispositions, historical RED and current candidate verification.
+
+- Routine completion identity guard: `supabase/migrations/20261205032000_routine_completion_event_identity_guard.sql`; local rollback-only regression in `supabase/tests/database/routine-completion-identity-regression.sql`. The checked bootstrap rejects existing application tables before DDL.
+- Production preview import isolation: three Angular file replacements in `angular.json`; development implementations stay available without application guards in the isolated bootstrap. Production stats map replacement bytes to original paths; inspect bytesInOutput and emitted code, not path names alone.

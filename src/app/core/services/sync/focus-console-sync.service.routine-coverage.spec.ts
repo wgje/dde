@@ -358,6 +358,19 @@ describe('FocusConsoleSyncService routine coverage (L-28)', () => {
     expect(mockClient.rpc).not.toHaveBeenCalled();
   });
 
+  it('retains an identity-conflicted completion with its exact receipt for bounded reconciliation', async () => {
+    const receipt = { status: 'quarantined', reason: 'routine_completion_identity_conflict',
+      raw: { status: 'quarantined', reason: 'routine_completion_identity_conflict', operation_id: 'op-identity' } };
+    mockSyncRpc.incrementRoutineCompletion.mockResolvedValueOnce(receipt);
+    const result = await service.incrementRoutineCompletion({ completionId: 'event-identity', userId: 'user-1',
+      routineId: 'routine-1', dateKey: '2026-12-05' }, 'op-identity');
+    expect(result).toMatchObject({ ok: false, error: { details: {
+      deferred: true, retryable: true, operationId: 'op-identity',
+      reason: 'sync-replay-reconciliation-pending', rpcReason: 'routine_completion_identity_conflict', rpcResult: receipt,
+    } } });
+    expect(mockClient.rpc).not.toHaveBeenCalled();
+  });
+
   it('incrementRoutineCompletion should fail without retry side effects when the RPC is not applied', async () => {
     mockSyncRpc.incrementRoutineCompletion.mockResolvedValueOnce({
       status: 'unauthorized',
