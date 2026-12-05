@@ -181,6 +181,171 @@ BEGIN
  INSERT INTO read_surface_precondition_receipts VALUES(label,coalesce(passed,false),
   jsonb_build_object('sqlState',state,'message',message,'catalogUnchanged',after_catalog=before_catalog));
 END; $expect$;
+-- BEGIN reviewed production preimage
+-- Test-only historical sources; never apply this fixture to a production database.
+CREATE OR REPLACE FUNCTION public.get_user_projects_meta(
+  p_since_timestamp TIMESTAMPTZ DEFAULT '1970-01-01'::timestamptz
+)
+RETURNS JSON
+LANGUAGE plpgsql
+STABLE
+SECURITY INVOKER
+SET search_path TO 'pg_catalog', 'public'
+AS $$
+DECLARE
+  v_result JSON;
+  v_user_id UUID;
+BEGIN
+  v_user_id := auth.uid();
+
+  SELECT json_build_object(
+    'projects', COALESCE((
+      SELECT json_agg(row_to_json(p.*))
+      FROM (
+        SELECT id, owner_id, title, description, created_date, updated_at, deleted_at, version
+        FROM public.projects
+        WHERE owner_id = v_user_id
+          AND deleted_at IS NULL
+          AND updated_at > p_since_timestamp
+        ORDER BY updated_at DESC
+      ) p
+    ), '[]'::json),
+    'server_time', now()
+  ) INTO v_result;
+
+  RETURN v_result;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.get_all_projects_data(
+  p_since_timestamp TIMESTAMPTZ DEFAULT '1970-01-01'::TIMESTAMPTZ
+)
+RETURNS JSON
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_result JSON;
+  v_user_id UUID;
+BEGIN
+  v_user_id := auth.uid();
+
+  SELECT json_build_object(
+    'projects', COALESCE((
+      SELECT json_agg(row_to_json(p.*) ORDER BY p.updated_at DESC)
+      FROM (
+        SELECT id, owner_id, title, description, created_date, updated_at, deleted_at, version
+        FROM public.projects
+        WHERE owner_id = v_user_id
+          AND deleted_at IS NULL
+          AND updated_at > p_since_timestamp
+      ) p
+    ), '[]'::json),
+    'server_time', now()
+  ) INTO v_result;
+
+  RETURN v_result;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.get_dashboard_stats()
+RETURNS JSON
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO 'pg_catalog', 'public'
+AS $$
+DECLARE
+  current_user_id uuid := (SELECT auth.uid());
+BEGIN
+  RETURN json_build_object(
+    'pending', (
+      SELECT COUNT(*)
+      FROM public.tasks t
+      JOIN public.projects p ON t.project_id = p.id
+      WHERE p.owner_id = current_user_id
+        AND p.deleted_at IS NULL
+        AND t.status = 'active'
+        AND t.deleted_at IS NULL
+    ),
+    'completed', (
+      SELECT COUNT(*)
+      FROM public.tasks t
+      JOIN public.projects p ON t.project_id = p.id
+      WHERE p.owner_id = current_user_id
+        AND p.deleted_at IS NULL
+        AND t.status = 'completed'
+        AND t.deleted_at IS NULL
+    ),
+    'projects', (
+      SELECT COUNT(*)
+      FROM public.projects
+      WHERE owner_id = current_user_id
+        AND deleted_at IS NULL
+    )
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.get_projects_list(
+  p_limit INT DEFAULT 50,
+  p_offset INT DEFAULT 0
+)
+RETURNS JSON
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_result JSON;
+  v_user_id UUID;
+BEGIN
+  v_user_id := auth.uid();
+
+  SELECT json_build_object(
+    'projects', COALESCE((
+      SELECT json_agg(json_build_object(
+        'id', p.id,
+        'owner_id', p.owner_id,
+        'title', p.title,
+        'description', p.description,
+        'created_date', p.created_date,
+        'updated_at', p.updated_at,
+        'version', p.version,
+        'task_count', (SELECT COUNT(*) FROM public.tasks WHERE project_id = p.id AND deleted_at IS NULL),
+        'last_modified', (SELECT MAX(updated_at) FROM (
+          SELECT updated_at FROM public.tasks WHERE project_id = p.id
+          UNION ALL
+          SELECT updated_at FROM public.connections WHERE project_id = p.id
+        ) AS updates)
+      ) ORDER BY p.updated_at DESC)
+      FROM (
+        SELECT *
+        FROM public.projects
+        WHERE owner_id = v_user_id
+          AND deleted_at IS NULL
+        ORDER BY updated_at DESC
+        LIMIT p_limit OFFSET p_offset
+      ) p
+    ), '[]'::json),
+    'total', (
+      SELECT COUNT(*)
+      FROM public.projects
+      WHERE owner_id = v_user_id
+        AND deleted_at IS NULL
+    ),
+    'server_time', now()
+  ) INTO v_result;
+
+  RETURN v_result;
+END;
+$$;
+ALTER FUNCTION public.get_all_projects_data(timestamptz) SECURITY INVOKER STABLE;
+ALTER FUNCTION public.get_dashboard_stats() SECURITY INVOKER STABLE;
+ALTER FUNCTION public.get_projects_list(integer,integer) SECURITY INVOKER STABLE;
+ALTER TABLE public.sync_operation_log NO FORCE ROW LEVEL SECURITY;
+-- END reviewed production preimage
+
 -- Represent the exposed production preimage even if run after 024. These are
 -- synthetic local ACL fixtures and are rolled back with the outer transaction.
 GRANT EXECUTE ON FUNCTION public.get_all_projects_data(timestamptz),public.get_dashboard_stats(),

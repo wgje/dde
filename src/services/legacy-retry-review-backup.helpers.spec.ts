@@ -60,6 +60,110 @@ describe('legacy RetryQueue review backup helpers', () => {
     expect(mergeLegacyRetryReviewItems(merged, [changed], 'user-1')).toEqual(merged);
   });
 
+  it('rejects operation aliases hidden in retained versions before merging another envelope', () => {
+    const base = makeReviewItem('queue-a', 'op-a');
+    const retained = makeReviewItem('queue-a', 'op-retained');
+    const alias = makeReviewItem('queue-b', 'op-retained');
+    expect(() => mergeLegacyRetryReviewItems([{ ...base, retainedVersions: [retained] }], [alias], 'user-1'))
+      .toThrow(/identity conflict/);
+    expect(() => mergeLegacyRetryReviewItems([alias], [{ ...base, retainedVersions: [retained] }], 'user-1'))
+      .toThrow(/identity conflict/);
+  });
+
+  it('rejects a retained operation alias across envelopes without mutating either input', () => {
+    const base = makeReviewItem('queue-a', 'op-a');
+    const retained = makeReviewItem('queue-a', 'op-retained');
+    const alias = makeReviewItem('queue-b', 'op-retained');
+    const records = [{ ...base, retainedVersions: [retained] }, alias];
+    const bytes = JSON.stringify(records);
+    expect(() => parseLegacyRetryReviewItems(records, 'user-1')).toThrow(/identity conflict/);
+    expect(JSON.stringify(records)).toBe(bytes);
+  });
+
+  it('rejects retained-to-retained aliases in both merge directions', () => {
+    const a = { ...makeReviewItem('a', 'op-a'), retainedVersions: [makeReviewItem('a', 'shared')] };
+    const b = { ...makeReviewItem('b', 'op-b'), retainedVersions: [makeReviewItem('b', 'shared')] };
+    const bytes = JSON.stringify([a, b]);
+    for (const [current, incoming] of [[a, b], [b, a]]) {
+      expect(() => mergeLegacyRetryReviewItems([current], [incoming], 'user-1')).toThrow(/identity conflict/);
+    }
+    expect(() => parseLegacyRetryReviewItems([a, b], 'user-1')).toThrow(/identity conflict/);
+    expect(JSON.stringify([a, b])).toBe(bytes);
+  });
+
+  it.each(['entity', 'project', 'type', 'operation'] as const)(
+    'rejects a reused operation ID bound to another %s without losing evidence', field => {
+      const original = { ...makeReviewItem('same', 'same-op'), item: {
+        ...makeReviewItem('same', 'same-op').item, projectId: 'project-a',
+      } };
+      const changed = structuredClone(original);
+      if (field === 'entity') changed.item.data.id = 'another-task';
+      if (field === 'project') changed.item.projectId = 'project-b';
+      if (field === 'type') changed.item.type = 'project';
+      if (field === 'operation') changed.item.operation = 'delete';
+      const bytes = JSON.stringify([original, changed]);
+      expect(() => parseLegacyRetryReviewItems([{ ...original, retainedVersions: [changed] }], 'user-1'))
+        .toThrow(/identity conflict/);
+      expect(() => mergeLegacyRetryReviewItems([original], [changed], 'user-1')).toThrow(/identity conflict/);
+      expect(() => mergeLegacyRetryReviewItems([changed], [original], 'user-1')).toThrow(/identity conflict/);
+      expect(JSON.stringify([original, changed])).toBe(bytes);
+    },
+  );
+
+  it('keeps later evidence under the original queue ID while rejecting operation aliases', () => {
+    const base = makeReviewItem('queue-a', 'op-a');
+    const version = makeReviewItem('queue-a', 'op-other');
+    version.item.data.id = 'another-entity';
+    const records = [{ ...base, retainedVersions: [version] }];
+    const bytes = JSON.stringify(records);
+    expect(parseLegacyRetryReviewItems(records, 'user-1')[0]['retainedVersions']).toEqual([version]);
+    expect(JSON.stringify(records)).toBe(bytes);
+    // A retained operation alias now clashes with the base envelope's queue binding.
+    const alias = makeReviewItem('queue-b', 'op-other');
+    expect(() => parseLegacyRetryReviewItems([{ ...base, retainedVersions: [alias] }], 'user-1'))
+      .toThrow(/queue id must match|identity conflict/);
+  });
+
+  it('merges the same evidence container whose first observed operation differs across backups', () => {
+    const original = makeReviewItem('same-container', 'original-op');
+    const later = makeReviewItem('same-container', 'later-op');
+    later.item.data.id = 'later-entity';
+    const current = [original];
+    const incoming = [later];
+    const bytes = JSON.stringify([current, incoming]);
+    const forward = mergeLegacyRetryReviewItems(current, incoming, 'user-1');
+    expect(forward[0].item).toEqual(original.item);
+    expect(forward[0]['retainedVersions']).toEqual([later]);
+    expect(mergeLegacyRetryReviewItems(forward, incoming, 'user-1')).toEqual(forward);
+    const reverse = mergeLegacyRetryReviewItems(incoming, current, 'user-1');
+    expect(reverse[0].item).toEqual(later.item);
+    expect(reverse[0]['retainedVersions']).toEqual([original]);
+    expect(JSON.stringify([current, incoming])).toBe(bytes);
+  });
+
+  it('preserves valid evidence and original bytes across repeated restores', () => {
+    const original = makeReviewItem('same', 'op-a');
+    const history = makeReviewItem('same', 'op-history');
+    const changed = { ...history, item: { ...history.item, data: { ...history.item.data, content: 'new evidence' } } };
+    const current = [{ ...original, retainedVersions: [history] }];
+    const incoming = [{ ...original, retainedVersions: [changed, history] }];
+    const bytes = JSON.stringify([current, incoming]);
+    const result = mergeLegacyRetryReviewItems(current, incoming, 'user-1');
+    expect(result[0]['retainedVersions']).toEqual([history, changed]);
+    expect(mergeLegacyRetryReviewItems(result, incoming, 'user-1')).toEqual(result);
+    expect(parseLegacyRetryReviewStorageValue(JSON.stringify(result), 'user-1')).toEqual(result);
+    expect(JSON.stringify([current, incoming])).toBe(bytes);
+  });
+
+  it('validates and deduplicates a large flat evidence archive', () => {
+    const original = makeReviewItem('same', 'op-a');
+    const retainedVersions = Array.from({ length: 2000 }, (_, index) => makeReviewItem('same', `history-${index}`));
+    const archive = [{ ...original, retainedVersions }];
+    const merged = mergeLegacyRetryReviewItems(archive, archive, 'user-1');
+    expect(merged[0]['retainedVersions']).toHaveLength(2000);
+    expect(parseLegacyRetryReviewItems(merged, 'user-1')).toEqual(archive);
+  });
+
   it('rejects owner mismatches, missing identity, and duplicate queue identity', () => {
     const foreign = makeReviewItem('retry-foreign', 'operation-foreign', 'user-2');
     expect(() => parseLegacyRetryReviewItems([foreign], 'user-1')).toThrow(/ownerUserId/);

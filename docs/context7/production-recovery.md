@@ -35,3 +35,29 @@ A green local or preview build is not production proof. Keep `NO_RELEASE`, `prod
 ## Entry static-closure follow-up (candidate)
 
 Service Worker provider code is loaded in the existing parallel startup-module batch rather than the main static import closure. The composed worker URL, production enablement, post-handoff registration delay and fallback remain unchanged. This reduces eager entry bytes without deleting caches, changing IndexedDB, modifying queues or removing offline registration. Static import-count and byte budgets remain unchanged and must pass against rebuilt production artifacts; source regression checks also retain the provider/strategy contract.
+
+## Legacy RetryQueue inspection and restore identity
+
+`src/services/legacy-retry-review-backup.helpers.ts` validates operation and queue identity
+across both envelopes and flat `retainedVersions` before restore writes. An operation cannot
+alias another queue, owner, entity, project or verb. A queue is an inspect-only evidence container:
+later operations may retain changed entity/project evidence, matching the live quarantine writer.
+Changed payloads with the same valid identity remain inspect-only historical evidence.
+Merge deduplication uses a Set rather than repeated history scans.
+
+`node --experimental-strip-types scripts/inspect-legacy-retry-review.mjs --input "<private-full-v2-export>" --owner "<expected-owner>"`
+is a read-only offline entrypoint. It verifies the actual export checksum, explicit owner,
+local row scope and all review identities, groups all evidence versions by original entity,
+and reports local observed-field equality/difference/missing/unknown. Default output is
+aggregate-only; `--details` adds identity-level observations, never business payloads.
+The source is not modified. Missing intent/baseline is not synthesized; every report keeps
+`remoteState=UNVERIFIED` and `replayAuthorized=false`. This is neither remote reconciliation
+nor disposal/replay authorization. See [the scoped audit](../audits/2026-12-05-legacy-retry-review-inspection.md).
+
+The inspector reports `retainedEvidenceVersions` as an observed count and always keeps
+`historyCompleteness=UNVERIFIED`: absent, empty and populated history cannot prove complete
+historical retention. No missing versions are synthesized and no evidence is discarded.
+
+Two exports may first observe different operations in the same evidence container. Merge
+retains both original operations idempotently; the full-version operation index, not a
+top-level-operation equality shortcut, enforces identity safety.
