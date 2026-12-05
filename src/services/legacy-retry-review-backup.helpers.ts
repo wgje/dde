@@ -227,15 +227,9 @@ export function mergeLegacyRetryReviewItems(
     throw new Error('legacy retry review identity conflict');
   }
   const byId = new Map(current.map(item => [item.item.id, item]));
-  const byOperationId = new Map(current.map(item => [item.item.operationId, item]));
 
   for (const item of incoming) {
     const existingById = byId.get(item.item.id);
-    const existingByOperationId = byOperationId.get(item.item.operationId);
-    if ((existingById && existingById.item.operationId !== item.item.operationId)
-      || (existingByOperationId && existingByOperationId.item.id !== item.item.id)) {
-      throw new Error('legacy retry review identity conflict');
-    }
     if (existingById) {
       const versions = Array.isArray(existingById['retainedVersions']) ? [...existingById['retainedVersions']] : [];
       const { retainedVersions: _versions, ...incomingBase } = item;
@@ -250,9 +244,8 @@ export function mergeLegacyRetryReviewItems(
       }
       if (versions.length > 0) existingById['retainedVersions'] = versions;
     }
-    if (!existingById && !existingByOperationId) {
+    if (!existingById) {
       byId.set(item.item.id, item);
-      byOperationId.set(item.item.operationId, item);
       current.push(item);
     }
   }

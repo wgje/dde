@@ -124,6 +124,23 @@ describe('legacy RetryQueue review backup helpers', () => {
       .toThrow(/queue id must match|identity conflict/);
   });
 
+  it('merges the same evidence container whose first observed operation differs across backups', () => {
+    const original = makeReviewItem('same-container', 'original-op');
+    const later = makeReviewItem('same-container', 'later-op');
+    later.item.data.id = 'later-entity';
+    const current = [original];
+    const incoming = [later];
+    const bytes = JSON.stringify([current, incoming]);
+    const forward = mergeLegacyRetryReviewItems(current, incoming, 'user-1');
+    expect(forward[0].item).toEqual(original.item);
+    expect(forward[0]['retainedVersions']).toEqual([later]);
+    expect(mergeLegacyRetryReviewItems(forward, incoming, 'user-1')).toEqual(forward);
+    const reverse = mergeLegacyRetryReviewItems(incoming, current, 'user-1');
+    expect(reverse[0].item).toEqual(later.item);
+    expect(reverse[0]['retainedVersions']).toEqual([original]);
+    expect(JSON.stringify([current, incoming])).toBe(bytes);
+  });
+
   it('preserves valid evidence and original bytes across repeated restores', () => {
     const original = makeReviewItem('same', 'op-a');
     const history = makeReviewItem('same', 'op-history');

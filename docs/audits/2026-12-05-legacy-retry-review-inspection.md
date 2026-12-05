@@ -97,3 +97,23 @@ chain or the entire application has passed. No UI is changed; no preview URL is 
 The inspector reports `retainedEvidenceVersions` as an observed count and always keeps
 `historyCompleteness=UNVERIFIED`: absent, empty and populated history cannot prove complete
 historical retention. No missing versions are synthesized and no evidence is discarded.
+
+
+## Container-head merge follow-up (2026-12-05)
+
+Two valid exports can first observe different operations within the same queue evidence
+container. Merge no longer rejects that solely because the top-level operation differs;
+the all-version operation identity index remains authoritative. Both original operations
+and changed entity evidence survive, both merge orders work, repeated restores are
+idempotent, and input bytes remain unchanged. The added regression was RED before the
+change and GREEN afterwards. No active replay is created.
+
+Latest focused restore matrix: 5 files / 140 passed (includes 17 helper, 10 CLI and 8
+real-writer cases). Full typecheck passed. Full contracts: 143 files / 1,377 passed.
+Counts overlap earlier matrices and must not be summed. A prior contracts invocation
+failed at the secrets scanner's git-visible-file-race guard during concurrent writes;
+its later stable rerun passed without disabling the scanner.
+
+The separate database behavior runner audit records real 25/25 SQL results and remaining
+database/CI/race gates; neither this merge fix nor those local results prove production
+convergence or the full database objective.

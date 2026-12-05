@@ -57,3 +57,7 @@ nor disposal/replay authorization. See [the scoped audit](../audits/2026-12-05-l
 The inspector reports `retainedEvidenceVersions` as an observed count and always keeps
 `historyCompleteness=UNVERIFIED`: absent, empty and populated history cannot prove complete
 historical retention. No missing versions are synthesized and no evidence is discarded.
+
+Two exports may first observe different operations in the same evidence container. Merge
+retains both original operations idempotently; the full-version operation index, not a
+top-level-operation equality shortcut, enforces identity safety.
