@@ -23,6 +23,7 @@ function seal<T extends { checksum: string }>(backup: T): T {
 }
 function fixture() {
   return seal({ version: '2.0.0', payloadVersion: '2.0.0', type: 'full', checksum: '',
+    coverage: { includesProjectData: true, includesCloudUserState: false, includesLocalState: true },
     projects: [{ id: 'p', userId: 'owner' }],
     tasks: [{ id: 'task', projectId: 'p', content: 'private business content', createdAt: '2026-12-01T00:00:00Z' }],
     localState: { legacyRetryReview: [{ ownerUserId: 'owner', reason: 'private failure content', quarantinedAt: '2026-12-01',
@@ -84,6 +85,42 @@ describe('offline legacy review inspector', () => {
     expect(report.groups[0].versions.map((entry: { operationId: string }) => entry.operationId))
       .toEqual(['op', 'older-operation', 'older-operation']);
     expect(JSON.stringify(report)).not.toContain('private');
+  });
+
+  it('does not claim complete history for missing, empty or populated retained evidence', () => {
+    const missing = fixture();
+    const empty = fixture();
+    Object.assign(empty.localState.legacyRetryReview[0], { retainedVersions: [] });
+    const populated = fixture();
+    const original = populated.localState.legacyRetryReview[0];
+    Object.assign(original, { retainedVersions: [{ ...original, item: { ...original.item, operationId: 'older' } }] });
+    for (const [backup, retainedEvidenceVersions] of [[missing, 0], [empty, 0], [populated, 1]] as const) {
+      const report = inspectLegacyRetryReviewBackup(seal(backup), 'owner');
+      expect(report.historyCompleteness).toBe('UNVERIFIED');
+      expect(report.counts.retainedEvidenceVersions).toBe(retainedEvidenceVersions);
+      expect(report.replayAuthorized).toBe(false);
+    }
+  });
+
+  it('rejects a backup that does not declare complete local-state coverage', () => {
+    for (const coverage of [undefined, { includesProjectData: true, includesCloudUserState: false, includesLocalState: false },
+      { includesProjectData: false, includesCloudUserState: false, includesLocalState: true }]) {
+      const backup = fixture() as unknown as Record<string, unknown>;
+      if (coverage === undefined) delete backup.coverage;
+      else backup.coverage = coverage;
+      expect(() => inspectLegacyRetryReviewBackup(seal(backup as { checksum: string }), 'owner'))
+        .toThrow(/INSPECTION_REJECTED/);
+    }
+  });
+
+  it('accepts retained later evidence under the original queue ID without treating it as empty', () => {
+    const backup = fixture();
+    const base = backup.localState.legacyRetryReview[0];
+    Object.assign(base, { retainedVersions: [{ ...base, item: { ...base.item, operationId: 'later-op',
+      data: { ...base.item.data, id: 'another-task' } } }] });
+    const report = inspectLegacyRetryReviewBackup(seal(backup), 'owner');
+    expect(report.counts).toMatchObject({ envelopes: 1, evidenceVersions: 2, retainedEvidenceVersions: 1, entities: 2 });
+    expect(report.historyCompleteness).toBe('UNVERIFIED');
   });
 
   it('rejects mismatched entity project ownership even with a valid checksum', () => {

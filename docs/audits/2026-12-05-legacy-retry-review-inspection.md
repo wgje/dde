@@ -23,10 +23,14 @@ No business payloads or account IDs are committed to this repository.
 
 - The old validator checked retained versions individually; the merge indexes only covered
   top-level operations. A retained operation could alias another queue/entity unnoticed.
-- A queue could retain a different entity under a different operation ID.
-- Validation now indexes every flat evidence version by both operation and queue identity.
-  Operation identity binds queue, owner, source owner, entity type, entity ID, project and verb;
-  queue identity binds owner/entity/project. Ambiguous bindings fail before restore writes.
+- Live quarantine deliberately keeps later evidence under its original queue container.
+  Rejecting a changed entity under a different operation would make that evidence unexportable.
+- Validation now indexes every flat evidence version by operation identity. Operation identity
+  binds queue, owner, source owner, entity type, entity ID, project and verb, so the same
+  operation cannot alias another record. Later evidence may keep the original queue ID while
+  its business entity/project changes, matching the live quarantine writer; the evidence is
+  never treated as replayable. A retained version whose queue ID differs from its envelope is
+  rejected. Ambiguous operation bindings fail before restore writes.
 - Legitimate changed payloads remain as evidence. Historical operation IDs are not remapped.
 - Evidence deduplication uses a Set instead of repeated full-version scans. Identity indexing
   and evidence visits are linear in the number of versions, plus canonicalization costs.
@@ -64,9 +68,15 @@ Local observations are deliberately narrow:
 ## Verification and remaining gates
 
 The hidden-operation regression was RED (2 failed / 6 passed), then GREEN. A second
-queue/entity regression was RED (1 failed / 15 passed), then GREEN. Coverage includes
-both merge orders, retained-to-retained aliases, owner isolation, changed-payload retention,
-idempotent restore, immutable inputs and 2,000 flat evidence versions.
+queue/entity regression was RED (1 failed / 15 passed), then initially GREEN under an
+overly strict queue binding. Live-writer review corrected that rule: distinct operations may
+retain changed entity/project evidence in the same inspect-only container; same-operation
+aliases remain rejected. A real quarantine-writer -> export parse -> merge restore regression
+proves original versions survive without adding active retries. Coverage includes
+both merge orders, retained-to-retained operation aliases, owner isolation, changed-payload
+retention, later evidence under the same queue, idempotent restore, immutable inputs and
+2,000 flat evidence versions. Backup coverage must declare local-state and project-data inclusion; absent or
+false local-state coverage is rejected rather than counted as an empty archive.
 
 The safety matrix uses the standard DOM configuration for Angular-dependent restore tests.
 An accidental run in the minimal Node lane produced 19 Angular initialization failures;
@@ -83,3 +93,7 @@ Remaining overall objective: target-bound complete migration ledger, authenticat
 owner/cross-account database isolation, Storage races/performance, action-specific queue
 receipts and actual phone acceptance. This scoped repair is not a claim that every database
 chain or the entire application has passed. No UI is changed; no preview URL is required.
+
+The inspector reports `retainedEvidenceVersions` as an observed count and always keeps
+`historyCompleteness=UNVERIFIED`: absent, empty and populated history cannot prove complete
+historical retention. No missing versions are synthesized and no evidence is discarded.

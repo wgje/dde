@@ -42,7 +42,6 @@ function collectLegacyRetryReviewOperationIdentityErrors(
   items: LegacyRetryReviewBackupItem[],
   prefix: string,
   byOperationId = new Map<string, string>(),
-  byQueueId = new Map<string, string>(),
 ): string[] {
   const errors: string[] = [];
   for (const [index, envelope] of items.entries()) {
@@ -53,12 +52,8 @@ function collectLegacyRetryReviewOperationIdentityErrors(
       const entityIdentity = JSON.stringify([
         item.sourceUserId, version.ownerUserId, item.type, item.data.id, item['projectId'] ?? null,
       ]);
-      const queueIdentity = byQueueId.get(item.id);
-      if (queueIdentity !== undefined && queueIdentity !== entityIdentity) {
-        errors.push(`${prefix}[${index}] queue identity conflict`);
-      } else {
-        byQueueId.set(item.id, entityIdentity);
-      }
+      // The live quarantine writer keeps later evidence under the original queue ID.
+      // An operation ID, however, may never alias another queue/owner/entity/project/verb.
       const identity = JSON.stringify([item.id, entityIdentity, item.operation]);
       const existing = byOperationId.get(item.operationId);
       if (existing !== undefined && existing !== identity) {
@@ -227,9 +222,8 @@ export function mergeLegacyRetryReviewItems(
   const current = parseLegacyRetryReviewItems(currentItems, ownerUserId, 'current legacyRetryReview');
   const incoming = parseLegacyRetryReviewItems(incomingItems, ownerUserId, 'backup legacyRetryReview');
   const operationIdentities = new Map<string, string>();
-  const queueIdentities = new Map<string, string>();
-  collectLegacyRetryReviewOperationIdentityErrors(current, 'current legacyRetryReview', operationIdentities, queueIdentities);
-  if (collectLegacyRetryReviewOperationIdentityErrors(incoming, 'backup legacyRetryReview', operationIdentities, queueIdentities).length > 0) {
+  collectLegacyRetryReviewOperationIdentityErrors(current, 'current legacyRetryReview', operationIdentities);
+  if (collectLegacyRetryReviewOperationIdentityErrors(incoming, 'backup legacyRetryReview', operationIdentities).length > 0) {
     throw new Error('legacy retry review identity conflict');
   }
   const byId = new Map(current.map(item => [item.item.id, item]));

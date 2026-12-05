@@ -110,15 +110,18 @@ describe('legacy RetryQueue review backup helpers', () => {
     },
   );
 
-  it('rejects changing the entity behind a queue ID even when a retained operation ID is different', () => {
+  it('keeps later evidence under the original queue ID while rejecting operation aliases', () => {
     const base = makeReviewItem('queue-a', 'op-a');
     const version = makeReviewItem('queue-a', 'op-other');
     version.item.data.id = 'another-entity';
     const records = [{ ...base, retainedVersions: [version] }];
     const bytes = JSON.stringify(records);
-    expect(() => parseLegacyRetryReviewItems(records, 'user-1')).toThrow(/identity conflict/);
-    expect(() => mergeLegacyRetryReviewItems([base], records, 'user-1')).toThrow(/identity conflict/);
+    expect(parseLegacyRetryReviewItems(records, 'user-1')[0]['retainedVersions']).toEqual([version]);
     expect(JSON.stringify(records)).toBe(bytes);
+    // A retained operation alias now clashes with the base envelope's queue binding.
+    const alias = makeReviewItem('queue-b', 'op-other');
+    expect(() => parseLegacyRetryReviewItems([{ ...base, retainedVersions: [alias] }], 'user-1'))
+      .toThrow(/queue id must match|identity conflict/);
   });
 
   it('preserves valid evidence and original bytes across repeated restores', () => {

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createRetryQueueServiceSpecHarness, type RetryQueueServiceSpecHarness } from './retry-queue-service.spec-fixture';
 import { createTask } from './retry-queue-test-data.spec-helpers';
 import type { RetryQueueItem, LegacyRetryReviewItem } from './retry-queue.types';
-import { parseLegacyRetryReviewItems } from '../../../../services/legacy-retry-review-backup.helpers';
+import { mergeLegacyRetryReviewItems, parseLegacyRetryReviewItems } from '../../../../services/legacy-retry-review-backup.helpers';
 
 describe('legacy review evidence preservation', () => {
   let h: RetryQueueServiceSpecHarness;
@@ -37,6 +37,24 @@ describe('legacy review evidence preservation', () => {
     expect(records[0].item).toEqual(a);
     expect(records[0].retainedVersions?.map(v => v.item)).toEqual([b, c]);
     expect(parseLegacyRetryReviewItems(records, 'test-user')[0]['retainedVersions']).toEqual(records[0].retainedVersions);
+  });
+
+  it('round-trips later evidence with another entity and project without authorizing active replay', () => {
+    const original = item('historical-container');
+    const later = { ...original, operationId: crypto.randomUUID(), projectId: 'another-project',
+      data: { ...original.data, id: 'another-task', content: 'later evidence' } } as RetryQueueItem;
+    expect(access().quarantineLegacyRetryItem(original, 'legacy')).toBe(true);
+    expect(access().quarantineLegacyRetryItem(later, 'legacy')).toBe(true);
+    const records = access().getLegacyReviewItems();
+    const bytes = JSON.stringify(records);
+    const parsed = parseLegacyRetryReviewItems(JSON.parse(bytes), 'test-user');
+    const restored = mergeLegacyRetryReviewItems([], parsed, 'test-user');
+    expect(restored[0].item).toEqual(original);
+    expect(restored[0]['retainedVersions']).toEqual(records[0].retainedVersions);
+    expect(mergeLegacyRetryReviewItems(restored, parsed, 'test-user')).toEqual(restored);
+    expect(JSON.stringify(access().getLegacyReviewItems())).toBe(bytes);
+    expect(h.service.length).toBe(0);
+    expect(h.handler.pushTask).not.toHaveBeenCalled();
   });
 
   it('isolation storage failure retains pre-existing evidence and does not report successful quarantine', () => {

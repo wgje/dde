@@ -40,7 +40,8 @@ Service Worker provider code is loaded in the existing parallel startup-module b
 
 `src/services/legacy-retry-review-backup.helpers.ts` validates operation and queue identity
 across both envelopes and flat `retainedVersions` before restore writes. An operation cannot
-alias another queue, owner, entity, project or verb; a queue cannot change entity identity.
+alias another queue, owner, entity, project or verb. A queue is an inspect-only evidence container:
+later operations may retain changed entity/project evidence, matching the live quarantine writer.
 Changed payloads with the same valid identity remain inspect-only historical evidence.
 Merge deduplication uses a Set rather than repeated history scans.
 
@@ -52,3 +53,7 @@ aggregate-only; `--details` adds identity-level observations, never business pay
 The source is not modified. Missing intent/baseline is not synthesized; every report keeps
 `remoteState=UNVERIFIED` and `replayAuthorized=false`. This is neither remote reconciliation
 nor disposal/replay authorization. See [the scoped audit](../audits/2026-12-05-legacy-retry-review-inspection.md).
+
+The inspector reports `retainedEvidenceVersions` as an observed count and always keeps
+`historyCompleteness=UNVERIFIED`: absent, empty and populated history cannot prove complete
+historical retention. No missing versions are synthesized and no evidence is discarded.

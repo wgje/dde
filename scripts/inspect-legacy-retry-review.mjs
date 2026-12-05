@@ -65,13 +65,20 @@ export function inspectLegacyRetryReviewBackup(backup, expectedOwner, { details 
   if (!record(backup.localState) || !Object.hasOwn(backup.localState, 'legacyRetryReview')) {
     throw new Error('legacy review coverage unavailable');
   }
+  // Coverage must affirm local-state inclusion; an absent field or false is not a complete empty archive.
+  if (!record(backup.coverage) || backup.coverage.includesLocalState !== true
+    || backup.coverage.includesProjectData !== true) {
+    throw new Error('backup does not declare local-state and project coverage');
+  }
   const reviews = parseLegacyRetryReviewItems(backup.localState.legacyRetryReview, expectedOwner);
-  const counts = { envelopes: reviews.length, evidenceVersions: 0, entities: 0,
+  const counts = { envelopes: reviews.length, evidenceVersions: 0, retainedEvidenceVersions: 0, entities: 0,
     missingWriteIntent: 0, missingBaseline: 0,
     'local-equal-observed-fields': 0, 'local-different': 0, 'local-missing': 0, unknown: 0 };
   const groups = new Map();
   for (const envelope of reviews) {
-    for (const version of [envelope, ...(envelope.retainedVersions ?? [])]) {
+    const retainedVersions = Array.isArray(envelope.retainedVersions) ? envelope.retainedVersions : [];
+    counts.retainedEvidenceVersions += retainedVersions.length;
+    for (const version of [envelope, ...retainedVersions]) {
       const item = version.item;
       counts.evidenceVersions++;
       const missingWriteIntent = !text(item.writeIntent);
@@ -96,7 +103,7 @@ export function inspectLegacyRetryReviewBackup(backup, expectedOwner, { details 
   }
   counts.entities = groups.size;
   return { schemaVersion: 1, mode: 'inspect-only', sourceChecksum: backup.checksum,
-    checksumValid: true, remoteState: 'UNVERIFIED', replayAuthorized: false,
+    checksumValid: true, remoteState: 'UNVERIFIED', historyCompleteness: 'UNVERIFIED', replayAuthorized: false,
     counts, ...(details ? { groups: [...groups.values()] } : {}) };
 }
 
