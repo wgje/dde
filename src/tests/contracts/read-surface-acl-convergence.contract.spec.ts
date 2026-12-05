@@ -50,6 +50,24 @@ describe('read surface ACL convergence artifact contract', () => {
     }
   });
 
+  it('binds the synthetic production preimage to reviewed historical function bytes', () => {
+    const historical = read('supabase/migrations/20260404062520_20260404103000_projects_soft_delete_alignment.sql');
+    const fixture = /-- BEGIN reviewed production preimage\n([\s\S]*?)-- END reviewed production preimage/.exec(preconditions)?.[1];
+    expect(fixture, 'fresh init is not the reviewed production preimage').toBeDefined();
+    for (const [signature] of retiredSources) {
+      const name = signature.slice('public.'.length, signature.indexOf('('));
+      const source = historical.match(new RegExp(String.raw`CREATE OR REPLACE FUNCTION public\.${name}\([\s\S]*?\n\$\$;`))?.[0];
+      expect(source).toBeDefined();
+      expect(fixture).toContain(source);
+    }
+    for (const signature of ['public.get_all_projects_data(timestamptz)', 'public.get_dashboard_stats()', 'public.get_projects_list(integer,integer)']) {
+      expect(fixture).toContain(`ALTER FUNCTION ${signature} SECURITY INVOKER STABLE;`);
+    }
+    expect(fixture).toContain('ALTER TABLE public.sync_operation_log NO FORCE ROW LEVEL SECURITY;');
+    expect(preconditions.indexOf('-- BEGIN reviewed production preimage')).toBeLessThan(preconditions.indexOf('-- Represent the exposed production preimage'));
+    expect(preconditions.trimEnd().endsWith('ROLLBACK;')).toBe(true);
+  });
+
   it('executes this actual statement for unsafe-policy/source rollback and idempotency tests', () => {
     const embedded = /\$candidate_024\$([\s\S]*?)\$candidate_024\$/.exec(preconditions);
     expect(embedded?.[1], 'SQL negative cases must execute the shipped migration verbatim').toBe(migration);
