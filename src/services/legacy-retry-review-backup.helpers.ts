@@ -31,8 +31,46 @@ export function collectLegacyRetryReviewValidationErrors(value: unknown, ownerUs
       if (isRecord(version['item']) && isRecord(candidate['item']) && version['item']['id'] !== candidate['item']['id']) errors.push(`${label} queue id must match`);
     }
   }
+  if (errors.length === 0) {
+    errors.push(...collectLegacyRetryReviewOperationIdentityErrors(value as LegacyRetryReviewBackupItem[], prefix));
+  }
   return errors;
 }
+
+/** Index every evidence version, not only the current envelope. Payload changes remain evidence. */
+function collectLegacyRetryReviewOperationIdentityErrors(
+  items: LegacyRetryReviewBackupItem[],
+  prefix: string,
+  byOperationId = new Map<string, string>(),
+  byQueueId = new Map<string, string>(),
+): string[] {
+  const errors: string[] = [];
+  for (const [index, envelope] of items.entries()) {
+    const versions = [envelope, ...(Array.isArray(envelope['retainedVersions'])
+      ? envelope['retainedVersions'] as LegacyRetryReviewBackupItem[] : [])];
+    for (const version of versions) {
+      const item = version.item;
+      const entityIdentity = JSON.stringify([
+        item.sourceUserId, version.ownerUserId, item.type, item.data.id, item['projectId'] ?? null,
+      ]);
+      const queueIdentity = byQueueId.get(item.id);
+      if (queueIdentity !== undefined && queueIdentity !== entityIdentity) {
+        errors.push(`${prefix}[${index}] queue identity conflict`);
+      } else {
+        byQueueId.set(item.id, entityIdentity);
+      }
+      const identity = JSON.stringify([item.id, entityIdentity, item.operation]);
+      const existing = byOperationId.get(item.operationId);
+      if (existing !== undefined && existing !== identity) {
+        errors.push(`${prefix}[${index}] operation identity conflict`);
+      } else {
+        byOperationId.set(item.operationId, identity);
+      }
+    }
+  }
+  return errors;
+}
+
 function collectLegacyRetryReviewBaseValidationErrors(
   value: unknown,
   ownerUserId: unknown,
@@ -188,6 +226,12 @@ export function mergeLegacyRetryReviewItems(
 ): LegacyRetryReviewBackupItem[] {
   const current = parseLegacyRetryReviewItems(currentItems, ownerUserId, 'current legacyRetryReview');
   const incoming = parseLegacyRetryReviewItems(incomingItems, ownerUserId, 'backup legacyRetryReview');
+  const operationIdentities = new Map<string, string>();
+  const queueIdentities = new Map<string, string>();
+  collectLegacyRetryReviewOperationIdentityErrors(current, 'current legacyRetryReview', operationIdentities, queueIdentities);
+  if (collectLegacyRetryReviewOperationIdentityErrors(incoming, 'backup legacyRetryReview', operationIdentities, queueIdentities).length > 0) {
+    throw new Error('legacy retry review identity conflict');
+  }
   const byId = new Map(current.map(item => [item.item.id, item]));
   const byOperationId = new Map(current.map(item => [item.item.operationId, item]));
 
@@ -202,9 +246,13 @@ export function mergeLegacyRetryReviewItems(
       const versions = Array.isArray(existingById['retainedVersions']) ? [...existingById['retainedVersions']] : [];
       const { retainedVersions: _versions, ...incomingBase } = item;
       const incomingVersions = [incomingBase, ...(Array.isArray(item['retainedVersions']) ? item['retainedVersions'] : [])];
+      const evidenceIdentities = new Set([existingById, ...versions].map(reviewEvidenceIdentity));
       for (const version of incomingVersions) {
         const identity = reviewEvidenceIdentity(version);
-        if (reviewEvidenceIdentity(existingById) !== identity && !versions.some(existing => reviewEvidenceIdentity(existing) === identity)) versions.push(version);
+        if (!evidenceIdentities.has(identity)) {
+          evidenceIdentities.add(identity);
+          versions.push(version);
+        }
       }
       if (versions.length > 0) existingById['retainedVersions'] = versions;
     }

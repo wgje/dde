@@ -1,0 +1,85 @@
+# Legacy RetryQueue evidence identity and read-only inspection
+
+## Scope
+
+This change closes a restore-validation gap. It does not acknowledge historical operations,
+change business data, infer missing write intent, clear conflicts, or prove cloud convergence.
+
+```text
+full-v2 safety export -> checksum + explicit owner + local row identity
+                     -> review envelope + every flat retained version
+                     -> operation/queue/entity identity indexes
+                     -> read-only local observations (never replay)
+```
+
+The production export inspected locally contains 207 review envelopes, 242 evidence versions
+(including retained versions), and 35 original entities. All 242 evidence versions lack
+write intent and an update baseline. All have differences from the current local export.
+These differences are observations, not a determination of which version should win.
+An earlier envelope-only count of 207 did not count the 35 retained versions.
+No business payloads or account IDs are committed to this repository.
+
+## Root causes and fix
+
+- The old validator checked retained versions individually; the merge indexes only covered
+  top-level operations. A retained operation could alias another queue/entity unnoticed.
+- A queue could retain a different entity under a different operation ID.
+- Validation now indexes every flat evidence version by both operation and queue identity.
+  Operation identity binds queue, owner, source owner, entity type, entity ID, project and verb;
+  queue identity binds owner/entity/project. Ambiguous bindings fail before restore writes.
+- Legitimate changed payloads remain as evidence. Historical operation IDs are not remapped.
+- Evidence deduplication uses a Set instead of repeated full-version scans. Identity indexing
+  and evidence visits are linear in the number of versions, plus canonicalization costs.
+
+## Offline entrypoint
+
+Use the repository's supported Node version (>=22.14) with a full-v2 local safety export:
+
+```powershell
+node --experimental-strip-types scripts/inspect-legacy-retry-review.mjs --input "<private-export.json>" --owner "<expected-owner-id>"
+```
+
+The explicit strip-types flag supports Node 22.14 as well as newer Node versions.
+Default output is an aggregate report with source checksum and file SHA256. `--details`
+adds original entity/queue/operation IDs grouped by entity, but never emits business payloads,
+failure text or account IDs. Keep detailed output private. The input file is never changed;
+all evidence versions remain in that original export.
+
+The inspector imports the application's actual identity validator. It does not access a
+browser, database, network, queues, or storage and performs no restore or replay. The full-v2
+checksum is SHA256 of JSON with an empty checksum field, matching the current export path.
+A valid checksum detects changes relative to that checksum; it is not proof of trusted origin.
+Schema-1 data-safety packages and incomplete/unsupported formats are rejected, not guessed.
+
+Local observations are deliberately narrow:
+
+- `local-equal-observed-fields`: every historical business field can be compared and matches;
+  extra current fields are not evidence of historical equality or remote success.
+- `local-different`: at least one observed field differs, including historical metadata.
+- `local-missing`: known owner/project scope but no local row. This is not proof of deletion.
+- `unknown`: missing scope or uncomparable fields. Missing review coverage rejects the file.
+- `createdDate` maps to the export's `createdAt`; other keys are not silently normalized.
+- Every report has `remoteState=UNVERIFIED` and `replayAuthorized=false`.
+
+## Verification and remaining gates
+
+The hidden-operation regression was RED (2 failed / 6 passed), then GREEN. A second
+queue/entity regression was RED (1 failed / 15 passed), then GREEN. Coverage includes
+both merge orders, retained-to-retained aliases, owner isolation, changed-payload retention,
+idempotent restore, immutable inputs and 2,000 flat evidence versions.
+
+The safety matrix uses the standard DOM configuration for Angular-dependent restore tests.
+An accidental run in the minimal Node lane produced 19 Angular initialization failures;
+the same restore-stage file passed 21/21 under the correct configuration. The failed run
+is not erased or counted as product evidence.
+
+Final local verification: 10 standard-DOM safety files / 172 passed; two pure-logic/CLI
+files / 23 passed (the 16 helper tests overlap those matrices); full typecheck passed;
+scoped lint had zero errors and two existing base-validator warnings; diff check passed.
+Production export compatibility/checksum and observation counts were checked read-only.
+The original export remains outside Git. No automatic disposal or replay is authorized.
+
+Remaining overall objective: target-bound complete migration ledger, authenticated
+owner/cross-account database isolation, Storage races/performance, action-specific queue
+receipts and actual phone acceptance. This scoped repair is not a claim that every database
+chain or the entire application has passed. No UI is changed; no preview URL is required.
