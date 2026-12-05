@@ -143,3 +143,5 @@ motion, and retain task nodes during reversal. Summary headers share 44px height
 - Production preview import isolation: three Angular file replacements in `angular.json`; development implementations stay available without application guards in the isolated bootstrap. Production stats map replacement bytes to original paths; inspect bytesInOutput and emitted code, not path names alone.
 
 - `DockFocusSceneComponent.backdropInteractive`: ParkingDock binds it to canMutateDock. Followers retain the visual scrim but pointer events pass through so safety export/navigation remain reachable. Direct memory fixtures focus/follower-recovery and focus/follower-exported cover the boundary.
+
+- Workspace chrome projects shared Focus phase through local follower authority: read-only followers use idle navigation chrome while engine/shared state stays unchanged. Both sidebar blur/pointer guards and workspace takeover derive from this one projection; fixture sidebar/follower-recovery uses real sidebar.

@@ -48,6 +48,18 @@ describe('real sidebar preview', () => {
     } finally { view.destroy(); }
   });
 
+  it('keeps the real follower sidebar visible and pointer-enabled', async () => {
+    const view = await render('follower-recovery');
+    try {
+      const memory = view.componentInstance.memory;
+      const nav = view.nativeElement.querySelector('[aria-label="项目导航"]') as HTMLElement;
+      expect(memory.sharedFocusPhase()).toBe('focused');
+      expect(memory.isReadOnlyFollower()).toBe(true);
+      expect(nav.style.pointerEvents).toBe('auto');
+      expect(nav.style.opacity).toBe('1');
+      expect(memory.focusChrome.focusWorkspaceTakeoverActive()).toBe(false);
+    } finally { view.destroy(); }
+  });
   it('filters and selects only the virtual projects', async () => {
     const view = await render('default');
     try {

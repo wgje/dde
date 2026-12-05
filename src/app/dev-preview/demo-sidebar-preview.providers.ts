@@ -1,4 +1,6 @@
 import { Injectable, computed, signal, type Type } from '@angular/core';
+import { createWorkspaceSidebarChromeSignals } from '../core/shell/workspace-shell-chrome.helpers';
+import type { DockFocusChromePhase } from '../../utils/dock-focus-phase';
 import type { WorkspaceShellTemplateSurface } from '../core/shell/workspace-shell-template-surface.factory';
 
 interface SidebarPreviewProject {
@@ -15,6 +17,12 @@ export class DemoSidebarPreviewMemory {
   readonly isMobile = signal(false);
   readonly isSidebarOpen = signal(true);
   readonly sidebarWidth = signal(280);
+  readonly sharedFocusPhase = signal<DockFocusChromePhase>('idle');
+  readonly isReadOnlyFollower = signal(false);
+  readonly focusChrome = createWorkspaceSidebarChromeSignals({
+    phase: computed(() => this.isReadOnlyFollower() ? 'idle' : this.sharedFocusPhase()),
+    isMobile: this.isMobile, sidebarOpen: this.isSidebarOpen, sidebarWidth: this.sidebarWidth,
+  });
   readonly projects = signal<SidebarPreviewProject[]>([]);
   readonly activeProjectId = signal<string | null>(null);
   readonly unifiedSearchQuery = signal('');
@@ -37,17 +45,7 @@ export class DemoSidebarPreviewMemory {
   readonly surface = {
     state: {
       authCoord: { sessionEmail: signal<string | null>(null) },
-      focusChrome: {
-        mobileSidebarBackdropVisible: computed(() => this.isMobile() && this.isSidebarOpen()),
-        workspaceSidebarOpacity: signal('1'),
-        workspaceSidebarTransform: computed(() => this.isMobile() && !this.isSidebarOpen() ? 'translateX(-100%)' : 'none'),
-        workspaceSidebarPointerEvents: computed(() => this.isMobile() && !this.isSidebarOpen() ? 'none' : 'auto'),
-        workspaceSidebarTransition: signal('none'),
-        workspaceSidebarWidthPx: this.sidebarWidth,
-        workspaceSidebarContentOpacity: signal('1'),
-        workspaceSidebarContentTransform: signal('none'),
-        workspaceSidebarContentTransition: signal('none'),
-      },
+      focusChrome: this.focusChrome,
       focusPrefs: { isBlackBoxEnabled: signal(true) },
       // Keep the real deferred placeholder: no sync/auth providers are instantiated.
       focusSyncControllers: { mountState: { shouldMountDeferredSyncStatus: signal(false) } },
@@ -133,6 +131,8 @@ export class DemoSidebarPreviewMemory {
   } as unknown as WorkspaceShellTemplateSurface;
 
   reset(state: string): void {
+    this.isReadOnlyFollower.set(state === 'follower-recovery');
+    this.sharedFocusPhase.set(state === 'follower-recovery' ? 'focused' : 'idle');
     const isExceptionStack = state === 'mobile-exception-stack';
     const isExpired = state === 'expired' || isExceptionStack;
     this.isMobile.set(state === 'mobile' || isExceptionStack);

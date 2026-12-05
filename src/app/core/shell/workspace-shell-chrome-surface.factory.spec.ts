@@ -1,7 +1,8 @@
-import { Injector } from '@angular/core';
+import { Injector, signal } from '@angular/core';
 import { describe, expect, it, vi } from 'vitest';
 
 import { DockEngineService } from '../../../services/dock-engine.service';
+import { FocusDockLeaderService } from '../../../services/focus-dock-leader.service';
 import type {
   WorkspaceShellFloatingNoticeChromeController,
   WorkspaceShellFloatingNoticeChromeControllerOptions,
@@ -66,12 +67,15 @@ describe('createWorkspaceShellChromeSurface', () => {
     const focusChrome = {} as WorkspaceShellFocusChromeController;
     const floatingNoticeChrome =
       {} as WorkspaceShellFloatingNoticeChromeController;
+    const phase = signal<'idle' | 'focused'>('idle');
+    const follower = signal(false);
     const dockEngine = {
-      focusChromePhase: vi.fn(() => 'idle'),
+      focusChromePhase: phase,
     } as unknown as DockEngineService;
     const injector = {
       get: vi.fn((token: unknown) => {
         if (token === DockEngineService) return dockEngine;
+        if (token === FocusDockLeaderService) return { isReadOnlyFollower: follower };
         throw new Error(`Unexpected token: ${String(token)}`);
       }),
     } as unknown as Injector;
@@ -107,11 +111,17 @@ describe('createWorkspaceShellChromeSurface', () => {
     expect(surface?.focusChrome).toBe(focusChrome);
     expect(surface?.floatingNoticeChrome).toBe(floatingNoticeChrome);
     expect(focusOptions).toEqual({
-      phase: dockEngine.focusChromePhase,
+      phase: expect.any(Function),
       isMobile: uiState.isMobile,
       sidebarOpen: uiState.sidebarOpen,
       sidebarWidth: uiState.sidebarWidth,
     });
+    phase.set('focused');
+    expect(focusOptions.phase()).toBe('focused');
+    follower.set(true);
+    expect(focusOptions.phase()).toBe('idle');
+    follower.set(false);
+    expect(focusOptions.phase()).toBe('focused');
     expect(floatingOptions.currentUserId()).toBe('user-1');
     expect(floatingOptions.hintOnlyStartupPlaceholderVisible()).toBe(false);
     expect(floatingOptions.isMobile()).toBe(false);
