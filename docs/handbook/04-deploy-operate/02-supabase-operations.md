@@ -568,3 +568,5 @@ deleted 排除和 anon 无 EXECUTE；生产 DDL 之后仍需回读版本和 boun
 新库使用 `scripts/init-supabase-checked.sql`：先检查 Auth、Storage、Vault 和角色，再执行冻结初始化及后续收敛迁移。已有 NanoFlow 表时入口会拒绝运行；升级必须使用逐份审查的前向迁移，不要重复初始化来修复生产问题。
 
 候选迁移 `20261205032000_routine_completion_event_identity_guard.sql` 将完成事件 ID 的碰撞与合法重放分开：只有用户、日常任务和日期均相同才返回幂等成功。身份不符时保留原事件和计数、记录隔离回执；客户端保留原操作等待核对，不自动换 ID 或清队列。合成 SQL 回归不是生产部署证明。
+
+2026-12-05 已通过官方迁移入口部署该身份保护，远端版本为 `20261205045825`，回执见 `docs/audits/2026-12-05-routine-identity-production-receipt.json`。已读回函数、权限及精确 SQL hash；不代表旧手机队列已恢复，也不应据此清理原始操作。完整历史 ledger 仍是旧快照，不能直接批量 push。
