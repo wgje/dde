@@ -349,7 +349,7 @@ interface DockFocusScenePreset {
         class="focus-backdrop fixed inset-0 z-10"
         [class.active]="backdropVisible()"
         [style.background-color]="backdropVisible() ? focusBackdropColor() : 'rgba(0,0,0,0)'"
-        [style.pointer-events]="backdropVisible() ? 'auto' : 'none'"
+        [style.pointer-events]="backdropVisible() && backdropInteractive ? 'auto' : 'none'"
         [attr.data-scrim-dismiss]="scrimDismissMode()"
         data-testid="dock-v3-focus-backdrop"
         (click)="backdropClick.emit()">
@@ -410,6 +410,9 @@ export class DockFocusSceneComponent implements OnInit, OnDestroy {
   readonly transitionPhase$ = this.transitionPhaseState;
   readonly stageTransform$ = this.stageTransformState;
   readonly backgroundImageUrl$ = this.backgroundImageUrlState;
+
+  /** Followers keep the scene but must not trap recovery/navigation behind a disabled scrim. */
+  @Input() backdropInteractive = true;
 
   @Input({ alias: 'active' })
   set active(value: boolean) {

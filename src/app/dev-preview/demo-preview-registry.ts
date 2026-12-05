@@ -9,6 +9,8 @@ export interface DemoPreviewScenario {
 
 /** Stable URLs describe fixtures, never persisted entity IDs or user data. */
 export const DEMO_PREVIEW_SCENARIOS: readonly DemoPreviewScenario[] = [
+  { widget:'focus',state:'follower-recovery',title:'跟随设备恢复入口',steps:'点击导出安全包，仅模拟内存结果。' },
+  { widget:'focus',state:'follower-exported',title:'跟随设备导出结果',steps:'结果示例，不会读取或下载真实数据。' },
   {widget:'demo-workspace',state:'default',title:'开发演示',steps:'点击重置演示；本页只更新内存，不会导航或清理存储。'},
   {widget:'demo-workspace',state:'reset-result',title:'开发演示 · 重置结果',steps:'初始结果示例，不代你执行重置。'},
   { widget: 'text-layout', state: 'mobile-collapsed', title: '文本区域 · 手机收起状态', steps: '待办与待分配均已收起。点击阶段标题查看平滑展开；所有操作只影响本页样例。' },

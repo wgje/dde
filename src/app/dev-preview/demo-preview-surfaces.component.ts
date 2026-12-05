@@ -116,8 +116,14 @@ import { DemoPreviewMemoryService } from './demo-preview-memory.service';
             <app-dock-status-machine [forcedMode]="state() === 'minimal' ? 'minimal' : 'full'" />
           }
           @if (state() === 'gate') { <app-gate-card /> }
-          @if (state() === 'scene' || state() === 'fragment' || state() === 'zen' || state() === 'burnout') {
-            <div class="contained-scene"><app-dock-focus-scene [active]="true" [scrimOn]="true" [sceneMode]="sceneMode()" [reducedMotion]="true" /></div>
+          @if (state() === 'scene' || state() === 'follower-recovery' || state() === 'follower-exported' || state() === 'fragment' || state() === 'zen' || state() === 'burnout') {
+            <div class="contained-scene">
+              @if (state() === 'follower-recovery' || state() === 'follower-exported') {
+                <button type="button" data-testid="follower-recovery-export" (click)="followerRecoveryExported.set(true)">导出安全包</button>
+                @if (followerRecoveryExported() || state() === 'follower-exported') { <output data-testid="follower-recovery-result">已保留待核对记录</output> }
+              }
+              <app-dock-focus-scene [active]="true" [scrimOn]="true" [backdropInteractive]="state() !== 'follower-recovery' && state() !== 'follower-exported'" [sceneMode]="sceneMode()" [reducedMotion]="true" />
+            </div>
           }
         }
         @case ('daily') { <app-dock-daily-slot /> }
@@ -216,6 +222,7 @@ import { DemoPreviewMemoryService } from './demo-preview-memory.service';
 export class DemoPreviewSurfacesComponent {
   readonly widget = signal('settings');
   readonly state = signal('default');
+  readonly followerRecoveryExported = signal(false);
   readonly persistentKey = signal('');
   @Input({ alias: 'persistentKey' }) set persistentKeyInput(value: string) { this.persistentKey.set(value ?? ''); }
   private readonly persistentReady = signal(false);

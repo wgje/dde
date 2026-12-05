@@ -1,6 +1,7 @@
     <app-dock-focus-scene
       [active]="focusSessionMounted()"
       [scrimOn]="engine.focusScrimOn()"
+      [backdropInteractive]="canMutateDock()"
       [sceneMode]="focusSceneMode()"
       [performanceTier]="focusTransitionService.performanceTier()"
       [reducedMotion]="reducedMotion()"

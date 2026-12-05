@@ -19,6 +19,24 @@ describe('DemoPreviewSurfacesComponent memory isolation', () => {
     fixture.detectChanges();
     return fixture;
   }
+  it('keeps follower export reachable without enabling shared Focus writes', () => {
+    const fixture = render('focus', 'follower-recovery');
+    const backdrop = fixture.nativeElement.querySelector('[data-testid="dock-v3-focus-backdrop"]') as HTMLElement;
+    expect(backdrop.classList.contains('active')).toBe(true);
+    expect(backdrop.style.pointerEvents).toBe('none');
+    (fixture.nativeElement.querySelector('[data-testid="follower-recovery-export"]') as HTMLButtonElement).click();
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('[data-testid="follower-recovery-result"]')).not.toBeNull();
+    const template = readFileSync(resolve(__dirname, '../features/parking/parking-dock.component.html'), 'utf8');
+    expect(template).toContain('[backdropInteractive]="canMutateDock()"');
+    fixture.destroy();
+  });
+  it('shows the follower export result without performing an export', () => {
+    const fixture = render('focus', 'follower-exported');
+    expect(fixture.nativeElement.querySelector('[data-testid="follower-recovery-result"]')).not.toBeNull();
+    expect(fixture.componentInstance.followerRecoveryExported()).toBe(false);
+    fixture.destroy();
+  });
   it('scopes the parameter grid and neutral setting controls to settings leaves only', () => {
     for (const leaf of ['appearance', 'focus', 'routines', 'transfer', 'siyuan', 'backup']) {
       const source = readFileSync(resolve(__dirname, `../shared/modals/settings-modal-${leaf}.component.ts`), 'utf8');
