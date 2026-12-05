@@ -100,6 +100,19 @@ describe('DockFocusSceneComponent', () => {
     expect(stage?.style.pointerEvents).toBe('none');
   });
 
+  it('keeps the follower scrim visible without intercepting recovery controls', () => {
+    fixture.componentRef.setInput('active', true);
+    fixture.componentRef.setInput('scrimOn', true);
+    fixture.componentRef.setInput('backdropInteractive', false);
+    fixture.detectChanges();
+    const backdrop = fixture.nativeElement.querySelector('[data-testid="dock-v3-focus-backdrop"]') as HTMLElement;
+    expect(backdrop.classList.contains('active')).toBe(true);
+    expect(backdrop.style.pointerEvents).toBe('none');
+    fixture.componentRef.setInput('backdropInteractive', true);
+    fixture.detectChanges();
+    expect(backdrop.style.pointerEvents).toBe('auto');
+  });
+
   it('maps scene mode to attrs and palette tokens', () => {
     fixture.componentRef.setInput('active', true);
     fixture.componentRef.setInput('scrimOn', true);
