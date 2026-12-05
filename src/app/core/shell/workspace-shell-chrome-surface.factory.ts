@@ -1,4 +1,5 @@
-import type { Injector } from '@angular/core';
+import { computed, type Injector } from '@angular/core';
+import { FocusDockLeaderService } from '../../../services/focus-dock-leader.service';
 
 import { DockEngineService } from '../../../services/dock-engine.service';
 import {
@@ -38,11 +39,14 @@ export function createWorkspaceShellChromeSurface(
   options: WorkspaceShellChromeSurfaceOptions,
 ): WorkspaceShellChromeSurface {
   const dockEngine = options.injector.get(DockEngineService);
+  const focusLeader = options.injector.get(FocusDockLeaderService);
+  // Shared Focus visuals do not authorize taking over this device's navigation.
+  const localChromePhase = computed(() => focusLeader.isReadOnlyFollower() ? 'idle' : dockEngine.focusChromePhase());
 
   return {
     dockEngine,
     focusChrome: createWorkspaceShellFocusChromeController({
-      focusChromePhase: dockEngine.focusChromePhase,
+      focusChromePhase: localChromePhase,
       uiState: options.uiState,
       ...(options.createFocusChromeController
         ? { createController: options.createFocusChromeController }

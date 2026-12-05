@@ -9,6 +9,7 @@ export interface DemoPreviewScenario {
 
 /** Stable URLs describe fixtures, never persisted entity IDs or user data. */
 export const DEMO_PREVIEW_SCENARIOS: readonly DemoPreviewScenario[] = [
+  { widget:'sidebar',state:'follower-recovery',title:'跟随设备导航与安全出口',steps:'共享专注保持只读，本机侧栏可操作；只使用内存样例。' },
   { widget:'focus',state:'follower-recovery',title:'跟随设备恢复入口',steps:'点击导出安全包，仅模拟内存结果。' },
   { widget:'focus',state:'follower-exported',title:'跟随设备导出结果',steps:'结果示例，不会读取或下载真实数据。' },
   {widget:'demo-workspace',state:'default',title:'开发演示',steps:'点击重置演示；本页只更新内存，不会导航或清理存储。'},
