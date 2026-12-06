@@ -174,7 +174,17 @@ export class ProjectOperationConflictService {
       || doesStoredConflictMatchFingerprint(currentStoredConflict, conflictFingerprint);
 
     if (currentStoredConflict && canDeleteStoredConflict) {
-      await this.conflictStorage.deleteConflict(projectId, ownerUserId);
+      let deleted = false;
+      try {
+        deleted = await this.conflictStorage.deleteConflict(projectId, ownerUserId);
+      } catch (error) {
+        this.logger.error('冲突删除事务失败，保留冲突', { projectId, error });
+        return false;
+      }
+      if (!deleted) {
+        this.logger.warn('冲突删除未确认提交，保留冲突', { projectId });
+        return false;
+      }
       if (sessionContext && !this.canSettleConflictStateForOwner(sessionContext, projectId, 'resolveConflict:after-delete-conflict')) {
         return false;
       }

@@ -1,5 +1,8 @@
-import { Injectable, computed, inject, signal } from '@angular/core';
+import { Injectable, computed, effect, inject, signal } from '@angular/core';
 import { PARKING_CONFIG } from '../config/parking.config';
+import { AUTH_CONFIG } from '../config/auth.config';
+import { isDevelopmentDemoWorkspace } from '../utils/demo-workspace-origin';
+import { DEMO_PROJECT_FIXTURE, DEMO_PRIMARY_TASK_FIXTURE, DEMO_BACKUP_TASK_FIXTURE, readDemoFixtureManifest, hasSeededDemoFixture, markDemoFixtureSeeded } from '../utils/demo-fixture-manifest';
 import {
   CognitiveLoad,
   DailySlotEntry,
@@ -17,6 +20,7 @@ import {
   HighLoadCounter,
 } from '../models/parking-dock';
 import { TaskStore } from '../core-bridge';
+import { AuthService } from './auth.service';
 import { BlackBoxService } from './black-box.service';
 import { LoggerService } from './logger.service';
 import { ProjectStateService } from './project-state.service';
@@ -37,6 +41,7 @@ import { DockZoneService } from './dock-zone.service';
 import { DockEngineLifecycleService } from './dock-engine-lifecycle.service';
 import { DockSnapshotManagerService } from './dock-snapshot-manager.service';
 import { DockEntryCrudService, type DockSnapshotOverrides } from './dock-entry-crud.service';
+import { prepareDockTaskEntry } from './dock-entry-docking.helpers';
 import { DockTaskFlowService } from './dock-task-flow.service';
 import { TimerHandle } from '../utils/timer-handle';
 import {
@@ -52,6 +57,7 @@ export class DockEngineService {
   private static readonly DEFAULT_DOCK_EXPANDED_PREFERENCE = false;
 
   private readonly taskStore = inject(TaskStore);
+  private readonly auth = inject(AuthService);
   private readonly logger = inject(LoggerService).category('DockEngine');
   private readonly projectState = inject(ProjectStateService);
   private readonly blackBoxService = inject(BlackBoxService);
@@ -78,6 +84,8 @@ export class DockEngineService {
   /** 任务流程操作服务，负责专注模式、完成流程、挂起切换、决策处理等 */
   private readonly taskFlow = inject(DockTaskFlowService);
 
+  private demoEnsureInFlight = false;
+
   /**
    * 持久化信号预期总数（与 persistenceDeps 内数组长度一对一对应）。
    * 新增/删除持久化信号时，必须同步更新此值，否则 dev 断言会在首次 effect 运行时报错。
@@ -88,7 +96,7 @@ export class DockEngineService {
   readonly focusMode = signal(false);
   readonly focusTransition = signal<DockFocusTransitionState | null>(null);
   private readonly focusChromeRestoring = signal(false);
-  readonly dockExpanded = signal(DockEngineService.DEFAULT_DOCK_EXPANDED_PREFERENCE);
+  readonly dockExpanded = signal(isDevelopmentDemoWorkspace() || DockEngineService.DEFAULT_DOCK_EXPANDED_PREFERENCE);
   readonly muteWaitTone = signal(false);
   readonly focusScrimOn = signal(true);
   readonly dailySlots = signal<DailySlotEntry[]>([]);
@@ -192,7 +200,7 @@ export class DockEngineService {
   private readonly focusChromeRestoreTimer = new TimerHandle();
 
   private currentSnapshotUserId: string | null = null;
-  private dockExpandedPreference = DockEngineService.DEFAULT_DOCK_EXPANDED_PREFERENCE;
+  private dockExpandedPreference = this.dockExpanded();
   /** 快照恢复锁：使用 signal 确保 effect 能响应式追踪恢复状态，避免异步竞态 */
   private readonly restoringSnapshot = signal(false);
   private waitEndNotifiedIds = new Set<string>();
@@ -241,6 +249,84 @@ export class DockEngineService {
   constructor() {
     this.initSubServices();
     this.initLifecycle();
+
+    // Project hydration is asynchronous. Re-run the demo seed when the local
+    // project projection becomes available instead of racing the first render.
+    if (isDevelopmentDemoWorkspace()) {
+      effect(() => {
+        const projectCount = this.projectState.projects().length;
+        const taskCount = this.taskStore.tasks().length;
+        const owner = this.auth.currentUserId();
+        const restoring = this.restoringSnapshot();
+        if (projectCount === 0 || taskCount === 0 || owner !== null && owner !== AUTH_CONFIG.LOCAL_MODE_USER_ID || restoring) return;
+        queueMicrotask(() => { void this.ensureDefaultDemoEntries(); });
+      });
+    }
+  }
+
+  /** Populate the local development seed with dock cards once it is hydrated. */
+  async ensureDefaultDemoEntries(): Promise<void> {
+    const owner = this.auth.currentUserId();
+    if (!isDevelopmentDemoWorkspace() || owner !== null && owner !== AUTH_CONFIG.LOCAL_MODE_USER_ID) return;
+    if (this.restoringSnapshot() || this.demoEnsureInFlight) return;
+    if (hasSeededDemoFixture('dock.primary') && hasSeededDemoFixture('dock.backup')) return;
+    this.demoEnsureInFlight = true;
+    try {
+      const manifest = readDemoFixtureManifest();
+      if (!manifest || !manifest.seeded.includes(DEMO_PROJECT_FIXTURE)) return;
+      const seed = this.projectState.getProjectWithCurrentData(manifest.ids[DEMO_PROJECT_FIXTURE]);
+      if (!seed) return; // A deleted fixture project must stay deleted.
+      const primary = seed.tasks.find(task => task.id === manifest.ids[DEMO_PRIMARY_TASK_FIXTURE] && !task.deletedAt && task.status === 'active');
+      const secondary = seed.tasks.find(task => task.id === manifest.ids[DEMO_BACKUP_TASK_FIXTURE] && !task.deletedAt && task.status === 'active');
+      if (!primary || !secondary) return;
+      this.currentSnapshotUserId = AUTH_CONFIG.LOCAL_MODE_USER_ID;
+      const seedProjectId = seed.id;
+      const createDemoEntry = async (task: typeof primary, lane: 'combo-select' | 'backup', load: 'high' | 'low', expectedMinutes: number): Promise<boolean> => {
+        const options = {
+          sourceSection: 'dock-create' as const,
+          load,
+          expectedMinutes,
+          detail: task.content,
+        };
+        if (await this.dockTask(task.id, lane, options)) return true;
+
+        // Demo-only fallback: a transient snapshot/auth race must not hide the
+        // visual example. Production and real-workspace paths never enter here.
+        if (this.entries().some(entry => entry.taskId === task.id)) return this.persistDockSnapshotNow(this.entries());
+        const prepared = prepareDockTaskEntry({
+          taskId: task.id,
+          task,
+          lane,
+          sourceProjectId: seedProjectId,
+          currentEntryCount: this.entries().length,
+          muteWaitTone: this.muteWaitTone(),
+          options,
+          inferAutoLane: () => ({ lane, relationScore: null, relationReason: 'demo-fallback' }),
+        });
+        this.entries.update(entries => [...entries, prepared.entry]);
+        this.rebalanceAutoZones();
+        // Only durable persistence grants a receipt; memory fallback is retried on reload.
+        return this.persistDockSnapshotNow(this.entries());
+      };
+
+      if (!hasSeededDemoFixture('dock.primary')) {
+        if (await createDemoEntry(primary, 'combo-select', 'high', primary.expected_minutes ?? 25)) markDemoFixtureSeeded('dock.primary');
+      }
+      if (!hasSeededDemoFixture('dock.backup')) {
+        if (await createDemoEntry(secondary, 'backup', 'low', secondary.expected_minutes ?? 15)) markDemoFixtureSeeded('dock.backup');
+      }
+      this.dockExpanded.set(true);
+    } finally {
+      this.demoEnsureInFlight = false;
+    }
+  }
+
+  resetDevelopmentDemoState(): void {
+    if (!isDevelopmentDemoWorkspace()) return;
+    this.entries.set([]);
+    this.currentSnapshotUserId = null;
+    this.dockExpanded.set(false);
+    this.dockExpandedPreference = DockEngineService.DEFAULT_DOCK_EXPANDED_PREFERENCE;
   }
 
   // ---------------------------------------------------------------------------

@@ -31,3 +31,51 @@ The launch path remains offline-first: local IndexedDB state and pending queues 
 ## Release evidence
 
 A green local or preview build is not production proof. Keep `NO_RELEASE`, `productionProof=false`, and `productionWrites=0` until the candidate has passed full CI, type/lint gates, migration replay and rollback, artifact checks, deployment SHA readback, bounded startup/login/sync smoke, and owner-isolation readback.
+
+
+## Non-destructive PWA version delivery (2026-12-05 candidate)
+
+Angular's `SwUpdate.checkForUpdate()` resolves true only once a new version is
+ready; that acknowledgement and `VERSION_READY` both offer the same deduplicated
+reload action. A dismissed/evicted ready toast is reoffered on the next eligible
+foreground check, but an existing visible action is not duplicated. Checks retain
+startup/visible-only/cooldown/single-flight guards and are bounded at 30 seconds;
+late check completion cannot republish state after timeout or teardown.
+
+Manual deployment updates bound `activateUpdate()` at 10 seconds and immediately
+navigate by normal reload, including activation failure/timeout fallback. They do
+not invoke force-clear, delete CacheStorage, unregister service workers, clear
+localStorage or modify IndexedDB/pending sync payloads. Automatic runtime repair
+is a distinct, unchanged recovery path. This does not force reload during editing.
+
+Primary sources verified with Context7: [Angular communications](https://angular.dev/ecosystem/service-workers/communications)
+and [SwUpdate API](https://angular.dev/api/service-worker/SwUpdate). Angular warns
+against activation without an immediate reload because lazy chunks may change.
+The candidate keeps activation adjacent to reload and preserves ready cached assets.
+
+Current production readback and local RED/GREEN evidence are recorded in
+[the scoped update-delivery audit](../audits/2026-12-05-pwa-update-delivery.md).
+They do not prove an existing phone's old-to-new Service Worker upgrade; no browser
+site-data reset or production data mutation is part of this fix.
+
+For a ready event emitted before lazy subscription, `NO_NEW_VERSION_DETECTED`
+only means the worker already knows the server manifest, not that this page uses
+it. A bounded, bypassed/no-store `/ngsw.json` read must exactly SHA-1-match that
+worker event hash and contain one different hashed main entry before prompting.
+Unknown entry identity, mismatched/newer-but-not-installed server manifests,
+offline reads and late completion after teardown stay fail-closed. This read-only
+probe does not activate updates or access application/customer data.
+
+
+## First-submit login completion (2026-12-05 candidate)
+
+A provider SIGNED_IN notification can adopt the response user before the awaited
+signIn result reaches AppAuthCoordinatorService. Both the credential predicate
+and result acceptance allow the previous owner or that exact response owner while
+retaining the submission generation/destroy/sign-out/different-owner fences. A
+successful same-submission response now reaches post-login completion and modal
+teardown on its first confirmation; no auto-close-on-any-auth-event was added.
+Local regression evidence and preview limits are in the
+[first-submit audit](../audits/2026-12-05-login-first-submit.md). No SDK behavior or
+version/configuration changed; external documentation lookup is not needed for
+this local ordering fix.

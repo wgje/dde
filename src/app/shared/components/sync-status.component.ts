@@ -10,7 +10,7 @@ import { RetryQueueService } from '../../core/services/sync/retry-queue.service'
 import { ToastService } from '../../../services/toast.service';
 import { LoggerService } from '../../../services/logger.service';
 import { SYNC_CONFIG } from '../../../config/sync.config';
-import type { QueuedAction } from '../../../services/action-queue.types';
+import type { QueuedAction, DeadLetterItem } from '../../../services/action-queue.types';
 
 /**
  * 同步状态组件
@@ -405,15 +405,19 @@ export class SyncStatusComponent {
   /**
    * 重试单个死信
    */
-  retryDeadLetter(itemId: string) {
-    this.actionQueue.retryDeadLetter(itemId);
+  async retryDeadLetter(itemId: string, observed?: DeadLetterItem): Promise<void> {
+    try {
+      if (!await this.actionQueue.retryDeadLetter(itemId, observed)) this.toastService.warning('未能重试', '失败记录已保留');
+    } catch {
+      this.toastService.warning('未能重试', '失败记录已保留');
+    }
   }
   
   /**
    * 放弃单个死信
    */
-  dismissDeadLetter(itemId: string) {
-    this.actionQueue.dismissDeadLetter(itemId);
+  dismissDeadLetter(itemId: string, observed?: DeadLetterItem) {
+    this.actionQueue.dismissDeadLetter(itemId, observed);
   }
   
   /**
@@ -421,7 +425,7 @@ export class SyncStatusComponent {
    */
   clearAllDeadLetters() {
     this.actionQueue.clearDeadLetterQueue();
-    this.showDeadLetters.set(false);
+    // Keep recovery entries visible when durable removal is not confirmed.
   }
   
   /**

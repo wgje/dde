@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { DockSnapshot } from '../models/parking-dock';
 import { AUTH_CONFIG } from '../config/auth.config';
 import type { CloudSyncEngineCallbacks, DockCloudSyncService } from './dock-cloud-sync.service';
@@ -58,6 +58,45 @@ export function registerDockCloudSyncEnqueueSpecs(context: DockCloudSyncEnqueueS
       );
     });
 
+    it('re-enqueues when a persisted focus snapshot field changes', async () => {
+      const service = context.getService();
+      service.init(context.makeCallbacks());
+      const snapshot = context.makeSnapshot();
+
+      await service.enqueueFocusSessionSync('user-1', snapshot);
+      await service.enqueueFocusSessionSync('user-1', {
+        ...snapshot,
+        muteWaitTone: !snapshot.muteWaitTone,
+      });
+
+      expect(context.mockActionQueue.enqueueDurablyForOwner).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not report success before a concurrent durable enqueue resolves', async () => {
+      const service = context.getService();
+      service.init(context.makeCallbacks());
+      const snapshot = context.makeSnapshot();
+      let resolveDurable!: (value: string) => void;
+      const durableCommit = new Promise<string>(resolve => {
+        resolveDurable = resolve;
+      });
+      (context.mockActionQueue.enqueueDurablyForOwner as unknown as {
+        mockReturnValueOnce: (value: Promise<string>) => unknown;
+      }).mockReturnValueOnce(durableCommit);
+
+      const first = service.enqueueFocusSessionSync('user-1', snapshot);
+      const second = service.enqueueFocusSessionSync('user-1', snapshot);
+      let secondSettled = false;
+      void second.then(() => { secondSettled = true; });
+      await Promise.resolve();
+
+      expect(secondSettled).toBe(false);
+      expect(context.mockActionQueue.enqueueDurablyForOwner).toHaveBeenCalledTimes(1);
+
+      resolveDurable('durable-action-id');
+      await expect(Promise.all([first, second])).resolves.toEqual([true, true]);
+    });
+
     it('durable 入队失败后应允许相同 focus 快照再次入队', async () => {
       const service = context.getService();
       service.init(context.makeCallbacks());
@@ -66,10 +105,206 @@ export function registerDockCloudSyncEnqueueSpecs(context: DockCloudSyncEnqueueS
       (context.mockActionQueue.enqueueDurablyForOwner as unknown as {
         mockResolvedValueOnce: (value: string) => unknown;
       }).mockResolvedValueOnce('');
-      service.enqueueFocusSessionSync('user-1', snapshot);
-      await Promise.resolve();
-      service.enqueueFocusSessionSync('user-1', snapshot);
+      await expect(service.enqueueFocusSessionSync('user-1', snapshot)).resolves.toBe(false);
+      await service.enqueueFocusSessionSync('user-1', snapshot);
 
+      expect(context.mockActionQueue.enqueueDurablyForOwner).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe('focus snapshot durable deduplication', () => {
+    const changes: Array<[string, (snapshot: DockSnapshot) => void]> = [
+      ['entry detail', snapshot => { snapshot.entries[0].detail = 'Changed detail'; }],
+      ['entry title', snapshot => { snapshot.entries[0].title = 'Changed title'; }],
+      ['entry load', snapshot => { snapshot.entries[0].load = 'high'; }],
+      ['entry expected minutes', snapshot => { snapshot.entries[0].expectedMinutes = 35; }],
+      ['entry wait minutes', snapshot => { snapshot.entries[0].waitMinutes = 10; }],
+      ['entry wait start', snapshot => { snapshot.entries[0].waitStartedAt = '2026-11-28T04:05:00.000Z'; }],
+      ['focus scrim', snapshot => { snapshot.session.focusScrimOn = true; }],
+      ['focus blur', snapshot => { snapshot.session.focusBlurOn = true; }],
+      ['mute tone', snapshot => { snapshot.muteWaitTone = true; }],
+      ['dock expanded', snapshot => { snapshot.isDockExpanded = true; }],
+      ['pending decision', snapshot => { snapshot.pendingDecision = {
+        rootTaskId: 'task-1', rootRemainingMinutes: 15, candidateGroups: [],
+        reason: 'waiting', createdAt: '2026-11-28T04:00:00.000Z',
+      }; }],
+      ['suspended chain', snapshot => { snapshot.suspendChainRootTaskId = 'task-1'; }],
+      ['recommendation lock', snapshot => { snapshot.suspendRecommendationLocked = true; }],
+      ['daily reset', snapshot => { snapshot.dailyResetDate = '2026-11-29'; }],
+      ['daily slot count', snapshot => { snapshot.dailySlots[0].todayCompletedCount = 2; }],
+      ['focus overlay', snapshot => { snapshot.focusSessionState!.isFocusOverlayOn = true; }],
+      ['high load counter', snapshot => { snapshot.focusSessionState!.highLoadCounter.count = 2; }],
+      ['high load window', snapshot => { snapshot.focusSessionState!.highLoadCounter.windowStartAt = 1795838400001; }],
+      ['burnout time', snapshot => { snapshot.focusSessionState!.burnoutTriggeredAt = 1795838400000; }],
+      ['session started time', snapshot => { snapshot.focusSessionState!.sessionStartedAt += 1; }],
+    ];
+
+    function makeDetailedSnapshot(): DockSnapshot {
+      return context.makeSnapshot({
+        entries: [{
+          taskId: 'task-1', title: 'Task', sourceProjectId: 'project-1', status: 'pending_start',
+          load: 'low', expectedMinutes: 20, waitMinutes: 5, waitStartedAt: null,
+          lane: 'combo-select', zoneSource: 'auto', isMain: false, dockedOrder: 1,
+          detail: 'Detail', sourceKind: 'project-task', systemSelected: false, recommendedScore: null,
+        }],
+        dailySlots: [{
+          id: 'routine-1', title: 'Routine', maxDailyCount: 3, todayCompletedCount: 1,
+          isEnabled: true, createdAt: '2026-11-28T04:00:00.000Z',
+        }],
+        focusSessionState: {
+          schemaVersion: 2, sessionId: 'session-1', sessionStartedAt: 1795838400000,
+          isActive: false, isFocusOverlayOn: false, commandCenterOrderIds: [],
+          commandCenterTasks: [], comboSelectTasks: [], backupTasks: [],
+          hasFirstBatchSelected: false, routineSlotsShownToday: [],
+          highLoadCounter: { count: 0, windowStartAt: 1795838400000 }, burnoutTriggeredAt: null,
+        },
+      });
+    }
+
+    function deferredActionId() {
+      let resolve!: (value: string) => void;
+      let reject!: (reason?: unknown) => void;
+      const promise = new Promise<string>((res, rej) => { resolve = res; reject = rej; });
+      return { promise, resolve, reject };
+    }
+
+    it.each(changes)('should persist changes to %s', async (_name, change) => {
+      const service = context.getService();
+      service.init(context.makeCallbacks());
+      const original = makeDetailedSnapshot();
+      await expect(service.enqueueFocusSessionSync('user-1', original)).resolves.toBe(true);
+      const changed = structuredClone(original);
+      change(changed);
+      await expect(service.enqueueFocusSessionSync('user-1', changed)).resolves.toBe(true);
+      expect(context.mockActionQueue.enqueueDurablyForOwner).toHaveBeenCalledTimes(2);
+      expect(context.mockActionQueue.enqueueDurablyForOwner).toHaveBeenLastCalledWith(
+        'user-1', expect.objectContaining({ payload: expect.objectContaining({
+          record: expect.objectContaining({ snapshot: changed }),
+        }) }),
+      );
+    });
+
+    it('deduplicates a savedAt-only change after confirmed durability', async () => {
+      const service = context.getService();
+      service.init(context.makeCallbacks());
+      const original = makeDetailedSnapshot();
+      await service.enqueueFocusSessionSync('user-1', original);
+      await service.enqueueFocusSessionSync('user-1', { ...original, savedAt: '2026-11-28T05:00:00.000Z' });
+      expect(context.mockActionQueue.enqueueDurablyForOwner).toHaveBeenCalledTimes(1);
+    });
+
+    it('deduplicates equivalent objects despite key insertion order', async () => {
+      const service = context.getService();
+      service.init(context.makeCallbacks());
+      const original = makeDetailedSnapshot();
+      await service.enqueueFocusSessionSync('user-1', original);
+      const reordered = {
+        ...original,
+        session: Object.fromEntries(Object.entries(original.session).reverse()) as DockSnapshot['session'],
+      };
+      await service.enqueueFocusSessionSync('user-1', reordered);
+      expect(context.mockActionQueue.enqueueDurablyForOwner).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['empty action id', 'rejected storage write'])('shares the pending durability result for %s', async mode => {
+      const service = context.getService();
+      service.init(context.makeCallbacks());
+      const write = deferredActionId();
+      vi.mocked(context.mockActionQueue.enqueueDurablyForOwner).mockReturnValueOnce(write.promise);
+      const snapshot = makeDetailedSnapshot();
+      const first = service.enqueueFocusSessionSync('user-1', snapshot);
+      const second = service.enqueueFocusSessionSync('user-1', snapshot);
+      const secondResolved = vi.fn();
+      void second.then(secondResolved);
+      await Promise.resolve();
+      expect(secondResolved).not.toHaveBeenCalled();
+      expect(second).toBe(first);
+      if (mode === 'empty action id') write.resolve('');
+      else write.reject(new Error('storage unavailable'));
+      await expect(first).resolves.toBe(false);
+      await expect(second).resolves.toBe(false);
+      await expect(service.enqueueFocusSessionSync('user-1', snapshot)).resolves.toBe(true);
+      expect(context.mockActionQueue.enqueueDurablyForOwner).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not replace the latest committed fingerprint when an older write finishes later', async () => {
+      const service = context.getService();
+      service.init(context.makeCallbacks());
+      const olderWrite = deferredActionId();
+      const newerWrite = deferredActionId();
+      vi.mocked(context.mockActionQueue.enqueueDurablyForOwner)
+        .mockReturnValueOnce(olderWrite.promise).mockReturnValueOnce(newerWrite.promise);
+      const original = makeDetailedSnapshot();
+      const newer = { ...original, focusMode: true };
+      const olderResult = service.enqueueFocusSessionSync('user-1', original);
+      const newerResult = service.enqueueFocusSessionSync('user-1', newer);
+      newerWrite.resolve('newer-action');
+      await expect(newerResult).resolves.toBe(true);
+      olderWrite.resolve('older-action');
+      await expect(olderResult).resolves.toBe(true);
+      await expect(service.enqueueFocusSessionSync('user-1', newer)).resolves.toBe(true);
+      expect(context.mockActionQueue.enqueueDurablyForOwner).toHaveBeenCalledTimes(2);
+    });
+
+    it('enqueues a reversion after a different snapshot even while the original is pending', async () => {
+      const service = context.getService();
+      service.init(context.makeCallbacks());
+      const originalWrite = deferredActionId();
+      vi.mocked(context.mockActionQueue.enqueueDurablyForOwner).mockReturnValueOnce(originalWrite.promise);
+      const original = makeDetailedSnapshot();
+      const first = service.enqueueFocusSessionSync('user-1', original);
+      const changed = service.enqueueFocusSessionSync('user-1', { ...original, focusMode: true });
+      const reverted = service.enqueueFocusSessionSync('user-1', original);
+      expect(context.mockActionQueue.enqueueDurablyForOwner).toHaveBeenCalledTimes(3);
+      expect(reverted).not.toBe(first);
+      originalWrite.resolve('original-action');
+      await expect(Promise.all([first, changed, reverted])).resolves.toEqual([true, true, true]);
+    });
+
+    it('allows retry when a later request fails before an older request succeeds', async () => {
+      const service = context.getService();
+      service.init(context.makeCallbacks());
+      const olderWrite = deferredActionId();
+      const newerWrite = deferredActionId();
+      vi.mocked(context.mockActionQueue.enqueueDurablyForOwner)
+        .mockReturnValueOnce(olderWrite.promise).mockReturnValueOnce(newerWrite.promise);
+      const original = makeDetailedSnapshot();
+      const older = service.enqueueFocusSessionSync('user-1', original);
+      const newer = service.enqueueFocusSessionSync('user-1', { ...original, focusMode: true });
+      newerWrite.resolve('');
+      await expect(newer).resolves.toBe(false);
+      olderWrite.resolve('older-action');
+      await expect(older).resolves.toBe(true);
+      await expect(service.enqueueFocusSessionSync('user-1', original)).resolves.toBe(true);
+      expect(context.mockActionQueue.enqueueDurablyForOwner).toHaveBeenCalledTimes(3);
+    });
+
+    it('does not rearm enqueue state after destruction while a durable write finishes', async () => {
+      const service = context.getService();
+      service.init(context.makeCallbacks());
+      const write = deferredActionId();
+      vi.mocked(context.mockActionQueue.enqueueDurablyForOwner).mockReturnValueOnce(write.promise);
+      const snapshot = makeDetailedSnapshot();
+      const pending = service.enqueueFocusSessionSync('user-1', snapshot);
+      service.ngOnDestroy();
+      write.resolve('durable-action');
+      await expect(pending).resolves.toBe(true);
+      await expect(service.enqueueFocusSessionSync('user-1', snapshot)).resolves.toBe(false);
+      expect(context.mockActionQueue.enqueueDurablyForOwner).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps pending writes separate for different owners', async () => {
+      const service = context.getService();
+      service.init(context.makeCallbacks());
+      const ownerOneWrite = deferredActionId();
+      vi.mocked(context.mockActionQueue.enqueueDurablyForOwner).mockReturnValueOnce(ownerOneWrite.promise);
+      const snapshot = makeDetailedSnapshot();
+      const ownerOne = service.enqueueFocusSessionSync('user-1', snapshot);
+      const ownerTwo = service.enqueueFocusSessionSync('user-2', snapshot);
+      await expect(ownerTwo).resolves.toBe(true);
+      ownerOneWrite.resolve('');
+      await expect(ownerOne).resolves.toBe(false);
+      await expect(service.enqueueFocusSessionSync('user-2', snapshot)).resolves.toBe(true);
       expect(context.mockActionQueue.enqueueDurablyForOwner).toHaveBeenCalledTimes(2);
     });
   });

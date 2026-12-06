@@ -8,6 +8,16 @@ const { types: utilTypes } = require('node:util');
 const CONTRACT = deepFreeze(require('../contracts/codegraph-overlay-generation-v1.json'));
 const GENERATION_ID = new RegExp(CONTRACT.patterns.generationId);
 const SEQUENCE = new RegExp(CONTRACT.patterns.sequence);
+const LEGACY_CONTRACT_DIGESTS = Object.freeze([
+  '04ff94768c3cc59c2c0196e79053cd5d1630ddcf0f37ab9dfe6d7acc9aa9aca0',
+]);
+function isSupportedContractDigest(value) {
+  return value === CONTRACT_DIGEST || LEGACY_CONTRACT_DIGESTS.includes(value);
+}
+function generationByteLimitForContractDigest(value) {
+  if (value === CONTRACT_DIGEST || LEGACY_CONTRACT_DIGESTS.includes(value)) return CONTRACT.limits.generationBytes;
+  return null;
+}
 
 function canonicalize(value, seen = new WeakSet()) {
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
@@ -221,6 +231,30 @@ function sinkBytes(sink) {
   return sink.byteCount();
 }
 
+function assertGenerationByteLimit({ compatibilityBytes, skeletonBytes, arrayPayloadBytes, totalBytes, maxBytes }) {
+  if (totalBytes <= maxBytes) return;
+  const error = new Error([
+    'codegraph-overlay-generation-byte-limit',
+    `totalBytes=${totalBytes}`,
+    `compatibilityBytes=${compatibilityBytes}`,
+    `skeletonBytes=${skeletonBytes}`,
+    `arrayPayloadBytes=${arrayPayloadBytes}`,
+    `maxBytes=${maxBytes}`,
+  ].join(': '));
+  error.code = 'codegraph-overlay-generation-byte-limit';
+  error.diagnostic = Object.freeze({
+    errorCode: error.code,
+    stage: 'generation.measure',
+    reason: 'generation-byte-limit-exceeded',
+    compatibilityBytes,
+    skeletonBytes,
+    arrayPayloadBytes,
+    totalBytes,
+    maxBytes,
+    excessBytes: totalBytes - maxBytes,
+  });
+  throw error;
+}
 function writeGenerationPayload({ overlay, generationId, sequence, openFile }) {
   if (!GENERATION_ID.test(generationId) || !SEQUENCE.test(sequence) || typeof openFile !== 'function') {
     throw new TypeError('codegraph-overlay-generation-payload-invalid');
@@ -237,11 +271,18 @@ function writeGenerationPayload({ overlay, generationId, sequence, openFile }) {
   }));
   const shardCount = arrayDescriptors.reduce((total, entry) => total + entry.shards.length, 0);
   if (shardCount > CONTRACT.limits.shardCount) throw new Error('codegraph-overlay-generation-shard-limit');
-  const totalBytes = compatibility.bytes + skeleton.bytes + arrayDescriptors.reduce(
+  const arrayPayloadBytes = arrayDescriptors.reduce(
     (total, entry) => total + entry.shards.reduce((sum, shard) => sum + shard.bytes, 0),
     0,
   );
-  if (totalBytes > CONTRACT.limits.generationBytes) throw new Error('codegraph-overlay-generation-byte-limit');
+  const totalBytes = compatibility.bytes + skeleton.bytes + arrayPayloadBytes;
+  assertGenerationByteLimit({
+    compatibilityBytes: compatibility.bytes,
+    skeletonBytes: skeleton.bytes,
+    arrayPayloadBytes,
+    totalBytes,
+    maxBytes: CONTRACT.limits.generationBytes,
+  });
   return deepFreeze({
     compatibility,
     skeleton,
@@ -253,6 +294,10 @@ function writeGenerationPayload({ overlay, generationId, sequence, openFile }) {
 module.exports = Object.freeze({
   CONTRACT,
   CONTRACT_DIGEST,
+  LEGACY_CONTRACT_DIGESTS,
+  isSupportedContractDigest,
+  generationByteLimitForContractDigest,
+  assertGenerationByteLimit,
   canonicalControlBytes,
   writeGenerationPayload,
   writePrettyJson,

@@ -389,4 +389,42 @@ describe('MobileTodoDrawerComponent', () => {
 
     expect(clickSpy).not.toHaveBeenCalled();
   });
+
+
+  it('publishes the two section headers as an inset, inherited-contour press surface', () => {
+    const template = readFileSync(
+      join(process.cwd(), 'src/app/features/flow/components/mobile-todo-drawer.component.html'),
+      'utf8',
+    );
+    const componentSource = readFileSync(
+      join(process.cwd(), 'src/app/features/flow/components/mobile-todo-drawer.component.ts'),
+      'utf8',
+    );
+
+    expect(template.match(/class="mobile-todo-header/g)?.length).toBe(2);
+    expect(template.match(/\[attr\.aria-expanded\]/g)?.length).toBe(2);
+    expect(template.match(/\[attr\.aria-controls\]="instanceId \+ '-unfinished-panel'"/g)?.length).toBe(1);
+    expect(template.match(/\[attr\.aria-controls\]="instanceId \+ '-unassigned-panel'"/g)?.length).toBe(1);
+    expect(template).toContain('type="button"');
+    expect(template).not.toContain('hover:bg-orange-100/30');
+    expect(template).not.toContain('hover:bg-teal-100/30');
+    expect(componentSource).toContain('-webkit-tap-highlight-color: transparent');
+    expect(componentSource).toContain('border-radius: inherit');
+    expect(componentSource).toContain(':host-context([data-color-mode="dark"]) .mobile-todo-header:focus-visible');
+    expect(componentSource).toContain(':host-context([data-color-mode="dark"]) .mobile-todo-header::before');
+    expect(componentSource).not.toContain(':host-context(.dark)');
+    expect(componentSource).toContain('@media (hover: hover) and (pointer: fine)');
+    expect(componentSource).toContain('.mobile-todo-header:active::before');
+  });
+
+  it('keeps the collapsed preview as pure initial UI state rather than a toggle action', () => {
+    const preview = readFileSync(
+      join(process.cwd(), 'src/app/dev-preview/demo-text-lists-preview.component.ts'),
+      'utf8',
+    );
+    expect(preview).toContain("state==='mobile-todo-collapsed'");
+    expect(preview).toContain('this.mobileTodo?.isUnfinishedOpen.set(false)');
+    expect(preview).toContain('this.mobileTodo?.isUnassignedOpen.set(false)');
+    expect(preview).not.toContain('mobileTodo?.toggle');
+  });
 });

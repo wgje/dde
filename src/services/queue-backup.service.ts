@@ -10,6 +10,13 @@
  */
 import { Injectable, inject } from '@angular/core';
 import { LoggerService } from './logger.service';
+import {
+  appendDeadLetterRecoveryTransaction,
+  filterDeadLettersByRemovals,
+  readDeadLetterRemovalDigests,
+  removeDeadLetterRecoveryTransaction,
+  writeDeadLetterSnapshotTransaction,
+} from './queue-backup-deadletter-write.helpers';
 import type {
   DeadLetterItem,
   QueuedAction,
@@ -23,6 +30,7 @@ import type {
   QueueBackupPersonalRestoreTransitionV2,
 } from './action-queue.types';
 import { inspectLocalHandoffProtection } from './action-queue-held-action.controller';
+import { findGenericSnapshotHandoffRejection } from './queue-backup-snapshot-handoff-authority.helpers';
 import {
   canonicalizePersistedValue,
   getQueueBackupPersonalRestoreReceiptId,
@@ -83,6 +91,13 @@ export interface DeadLetterBackupRecord {
   deadLetters: DeadLetterItem[];
   savedAt: string;
 }
+/** Separate evidence record for explicit user-authorized dead-letter removal; never mixed into queue snapshots. */
+export interface DeadLetterRemovalRecord {
+  id: string;
+  ownerUserId: string;
+  removed: string[];
+  savedAt: string;
+}
 export interface QueueBackupUpdateContext {
   /** True when the owner already has an IndexedDB record, even if that record contains an empty queue. */
   recordFound: boolean;
@@ -98,6 +113,7 @@ export type QueueBackupProtectedHandoffReason =
   | 'required'
   | 'reserved'
   | 'effects-applied'
+  | 'complete'
   | 'malformed';
 
 export type QueueBackupStrictUpdateResult =
@@ -116,7 +132,7 @@ export type QueueBackupUnclaimedRestoreTransitionState =
   | 'active'
   | 'unknown';
 
-type QueueBackupMutationIntent = 'normal' | 'explicit-full-wipe';
+type QueueBackupMutationIntent = 'normal' | 'explicit-full-wipe' | 'generic-snapshot';
 
 /**
  * Legacy 队列审查条目
@@ -147,53 +163,75 @@ export class QueueBackupService {
     return `dead-letter-backup:${ownerUserId}`;
   }
 
+  getDeadLetterRemovalRecordId(ownerUserId: string): string {
+    return `dead-letter-removal:${ownerUserId}`;
+  }
+
   /**
-   * 备份队列到 IndexedDB
+   * 备份队列到 IndexedDB（通用整快照替换）。可以刷新可变同步字段，但不得删除或改写
+   * 既有的 localHandoff 恢复证据；精确状态迁移与移除走 updateQueueStrictly/updateQueue。
    */
   async backupQueue(queue: QueuedAction[], ownerUserId: string): Promise<boolean> {
-    const result = await this.updateQueueWithIntent(ownerUserId, () => queue, 'normal');
+    const result = await this.updateQueueWithIntent(ownerUserId, () => queue, 'generic-snapshot');
     return result.status === 'committed';
   }
 
-  async backupDeadLetters(deadLetters: DeadLetterItem[], ownerUserId: string): Promise<boolean> {
-    if (typeof indexedDB === 'undefined') return false;
-
+  async appendDeadLettersStrictly(deadLetters: DeadLetterItem[], ownerUserId: string, seed: DeadLetterItem[] = []): Promise<DeadLetterItem[] | null> {
+    if (typeof indexedDB === 'undefined' || !ownerUserId) return null;
+    let db: IDBDatabase | undefined;
     try {
-      const recordId = this.getDeadLetterBackupRecordId(ownerUserId);
-      const db = await this.openQueueBackupDb();
-      return new Promise((resolve) => {
-        const transaction = db.transaction([QUEUE_BACKUP_STORE_NAME], 'readwrite');
-        const store = transaction.objectStore(QUEUE_BACKUP_STORE_NAME);
-        const record: DeadLetterBackupRecord = {
-          id: recordId,
-          ownerUserId,
-          deadLetters,
-          savedAt: new Date().toISOString(),
-        };
-        const putRequest = store.put(record);
+      const captured = structuredClone(deadLetters);
+      const capturedSeed = structuredClone(seed);
+      db = await this.openQueueBackupDb();
+      return await appendDeadLetterRecoveryTransaction(db, QUEUE_BACKUP_STORE_NAME,
+        this.getDeadLetterBackupRecordId(ownerUserId), this.getDeadLetterRemovalRecordId(ownerUserId),
+        ownerUserId, captured, capturedSeed);
+    } catch (error) {
+      this.logger.warn('IndexedDB 原子追加死信失败，保留原操作', { ownerUserId, error });
+    } finally { db?.close(); }
+    return null;
+  }
 
-        putRequest.onerror = () => {
-          this.logger.error('IndexedDB 死信队列写入失败', putRequest.error);
-        };
+  /**
+   * 通用死信快照：只合并、不删除，显式移除另走 removeDeadLettersExactly。
+   * 读取、合并、写入共享一个 readwrite transaction，避免 restore -> backup 覆盖并发 append。
+   */
+  async backupDeadLetters(deadLetters: DeadLetterItem[], ownerUserId: string): Promise<boolean> {
+    return (await this.snapshotDeadLetters(deadLetters, ownerUserId)) !== null;
+  }
 
-        transaction.oncomplete = () => {
-          db.close();
-          this.logger.info('死信队列已备份到 IndexedDB', { count: deadLetters.length, ownerUserId });
-          resolve(true);
-        };
+  async snapshotDeadLetters(deadLetters: DeadLetterItem[], ownerUserId: string): Promise<DeadLetterItem[] | null> {
+    if (typeof indexedDB === 'undefined' || !ownerUserId) return null;
+    let db: IDBDatabase | undefined;
+    try {
+      const captured = structuredClone(deadLetters);
+      db = await this.openQueueBackupDb();
+      return await writeDeadLetterSnapshotTransaction(db, QUEUE_BACKUP_STORE_NAME,
+        this.getDeadLetterBackupRecordId(ownerUserId), this.getDeadLetterRemovalRecordId(ownerUserId),
+        ownerUserId, captured);
+    } catch (error) {
+      this.logger.error('IndexedDB 死信快照合并异常', error);
+    } finally { db?.close(); }
+    return null;
+  }
 
-        const failTransaction = () => {
-          db.close();
-          this.logger.error('IndexedDB 死信队列写入事务失败或中止', transaction.error ?? putRequest.error);
-          resolve(false);
-        };
-        transaction.onerror = failTransaction;
-        transaction.onabort = failTransaction;
-      });
-    } catch (e) {
-      this.logger.error('IndexedDB 死信队列备份异常', e);
-      return false;
-    }
+  /**
+   * 显式授权移除（dismiss / clear / retry 成功后的精确清理）。只移除调用方当时观察到的完整条目，
+   * 并在同一事务写入 tombstone，防止旧快照复活；并发新增的同 id/不同内容条目保持原样。
+   */
+  async removeDeadLettersExactly(observed: DeadLetterItem[], ownerUserId: string): Promise<DeadLetterItem[] | null> {
+    if (typeof indexedDB === 'undefined' || !ownerUserId) return null;
+    let db: IDBDatabase | undefined;
+    try {
+      const captured = structuredClone(observed);
+      db = await this.openQueueBackupDb();
+      return await removeDeadLetterRecoveryTransaction(db, QUEUE_BACKUP_STORE_NAME,
+        this.getDeadLetterBackupRecordId(ownerUserId), this.getDeadLetterRemovalRecordId(ownerUserId),
+        ownerUserId, captured);
+    } catch (error) {
+      this.logger.warn('IndexedDB 精确移除死信失败，保留原恢复记录', { ownerUserId, error });
+    } finally { db?.close(); }
+    return null;
   }
 
   /**
@@ -486,9 +524,7 @@ export class QueueBackupService {
           && transition.ownerUserId === ownerUserId
           && preservesPreparedRestoreActions(currentActions, nextActions, transition);
       state.rejection = !preservesRestore && [validatedV2, transition].some(value => value !== undefined) ? { status: 'protected-restore' } : null;
-      state.rejection ??= intent === 'explicit-full-wipe'
-        ? null
-        : this.findProtectedHandoffRemoval(currentActions, nextActions);
+      state.rejection ??= this.findIntentHandoffRejection(intent, currentActions, nextActions);
       if (state.rejection) { transaction.abort(); return; }
       store.put({
         ...existingRecord, id: recordId, ownerUserId, actions: nextActions,
@@ -663,6 +699,24 @@ export class QueueBackupService {
     return null;
   }
 
+  private findGenericSnapshotHandoffRejection(
+    currentActions: QueuedAction[],
+    nextActions: QueuedAction[],
+  ): QueueBackupStrictUpdateResult | null {
+    return findGenericSnapshotHandoffRejection(currentActions, nextActions);
+  }
+
+  private findIntentHandoffRejection(
+    intent: QueueBackupMutationIntent,
+    currentActions: QueuedAction[],
+    nextActions: QueuedAction[],
+  ): QueueBackupStrictUpdateResult | null {
+    if (intent === 'explicit-full-wipe') return null;
+    return intent === 'generic-snapshot'
+      ? this.findGenericSnapshotHandoffRejection(currentActions, nextActions)
+      : this.findProtectedHandoffRemoval(currentActions, nextActions);
+  }
+
   /**
    * 从 IndexedDB 恢复队列
    * 优先恢复当前用户的备份，若无则检查 legacy 备份
@@ -724,14 +778,19 @@ export class QueueBackupService {
     let db: IDBDatabase | undefined;
     try {
       const recordId = this.getDeadLetterBackupRecordId(ownerUserId);
+      const removalRecordId = this.getDeadLetterRemovalRecordId(ownerUserId);
       db = await this.openQueueBackupDb();
-      const [value] = await this.readQueueBackupStoreValues(db, [recordId]);
+      const [value, removalValue] = await this.readQueueBackupStoreValues(db, [recordId, removalRecordId]);
       const data = value as DeadLetterBackupRecord | undefined;
       if (!Array.isArray(data?.deadLetters)) return null;
+      const removed = readDeadLetterRemovalDigests(removalValue, removalRecordId, ownerUserId);
+      if (!removed) return null;
+      const visible = filterDeadLettersByRemovals(ownerUserId, data.deadLetters, removed);
+      if (!visible) return null;
       this.logger.info('从 IndexedDB 恢复死信队列备份', {
-        count: data.deadLetters.length, savedAt: data.savedAt,
+        count: visible.length, savedAt: data.savedAt,
       });
-      return data.deadLetters;
+      return visible;
     } catch (e) {
       this.logger.warn('IndexedDB 死信队列恢复异常', e);
     } finally { db?.close(); }

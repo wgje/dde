@@ -1,3 +1,4 @@
+import { isTaskWithinRoot } from '../../../../utils/task-visible-hierarchy';
 import { Injectable, Injector, inject, ElementRef, NgZone, type EventEmitter, type Signal, type WritableSignal } from '@angular/core';
 import { TaskOperationAdapterService } from '../../../../services/task-operation-adapter.service';
 import { ProjectStateService } from '../../../../services/project-state.service';
@@ -412,11 +413,7 @@ export class TextViewTaskOpsService {
       return true;
     }
 
-    if (!rootTask.displayId || !task.displayId) {
-      return false;
-    }
-
-    return task.displayId.startsWith(`${rootTask.displayId},`);
+    return isTaskWithinRoot(this.projectState.getTask(task.id) ?? task, rootTask.id, id => this.projectState.getTask(id));
   }
 
   private ensureStageTaskVisible(task: Task): void {
@@ -471,9 +468,10 @@ export class TextViewTaskOpsService {
     if (!isNavigableLinkedTask(task)) return;
 
     if (hasStageAssignment(task)) {
+      const stage = this.displayStageForTask(taskId, task.stage)!;
       this.ensureStageTaskVisible(task);
-      this.ctx.getStagesRef()?.expandStage(task.stage);
-      if (this.uiState.stageFilter() !== 'all' && this.uiState.stageFilter() !== task.stage) {
+      this.ctx.getStagesRef()?.expandStage(stage);
+      if (this.uiState.stageFilter() !== 'all' && this.uiState.stageFilter() !== stage) {
         this.uiState.setStageFilter('all');
       }
       this.ctx.selectedTaskId.set(taskId);
@@ -707,6 +705,7 @@ export class TextViewTaskOpsService {
 
   private navigateToNewTask(taskId: string, stage: number | null, canPublishUi: () => boolean): void {
     if (!canPublishUi()) return;
+    stage = this.displayStageForTask(taskId, stage);
     if (stage) {
       this.ctx.getStagesRef()?.expandStage(stage);
       if (this.uiState.stageFilter() !== 'all' && this.uiState.stageFilter() !== stage) {
@@ -715,6 +714,10 @@ export class TextViewTaskOpsService {
     }
     this.ctx.selectedTaskId.set(taskId);
     this.scrollToTaskAndFocusWhen(taskId, 'input[data-title-input]', canPublishUi);
+  }
+
+  displayStageForTask(taskId: string, fallback: number | null): number | null {
+    return this.projectState.stages().find(stage => stage.tasks.some(task => task.id === taskId))?.stageNumber ?? fallback;
   }
 
   private uiOwner(owner: TextViewTaskCreateOwner): () => boolean {
@@ -735,6 +738,20 @@ export class TextViewTaskOpsService {
    * @param beforeTaskId 插入位置之前的任务 ID（null 表示阶段末尾）
    * @returns undefined=不推断, null=无父, string=继承的父 ID
    */
+  // Stage headers are projections. Placement beside a task inherits its authoritative topology.
+  resolveCanonicalStageDrop(stageNumber: number, beforeTaskId: string | null, excludeTaskId?: string): { stage: number; parentId: string | null | undefined } {
+    const shown = this.projectState.stages().find(stage => stage.stageNumber === stageNumber)?.tasks ?? [];
+    const before = beforeTaskId && shown.some(task => task.id === beforeTaskId) ? this.projectState.getTask(beforeTaskId) : null;
+    const reference = (before
+      ? before
+      : [...shown].reverse().map(task => this.projectState.getTask(task.id) ?? task).find(task => task.id !== excludeTaskId))
+      ?? (excludeTaskId && shown.some(task => task.id === excludeTaskId) ? this.projectState.getTask(excludeTaskId) : null);
+    if (reference && reference.stage !== null && !reference.deletedAt && reference.status !== 'archived') {
+      return { stage: reference.stage, parentId: this.inferParentIdForDrop(reference.stage, reference.id) };
+    }
+    return { stage: stageNumber, parentId: this.inferParentIdForDrop(stageNumber, beforeTaskId) };
+  }
+
   inferParentIdForDrop(stageNumber: number, beforeTaskId: string | null): string | null | undefined {
     if (beforeTaskId) {
       // 有明确的插入位置（在某个任务之前）

@@ -213,6 +213,36 @@ describe('FlowDiagramDataService', () => {
     vi.useRealTimers();
   });
 
+  it('compares projected hierarchy and invalidates deletion even without timestamp changes', () => {
+    const diagram = createDiagram(createGraphLinksModel());
+    service.setDiagram(diagram);
+    const detect = vi.spyOn(service as unknown as { detectStructuralChange: (nodes: Map<string, unknown>, tasks: Task[]) => boolean }, 'detectStructuralChange');
+    const archived = { ...rootTask, status: 'archived' as const };
+    expect(service.updateDiagram([archived, childTask], true)).toBe(true);
+    diagram.emitLayoutCompleted();
+    expect(detect.mock.calls.at(-1)?.[1]).toEqual([expect.objectContaining({ id: childTask.id, stage: 1, parentId: null })]);
+    detect.mockClear();
+    expect(service.updateDiagram([archived, childTask])).toBe(true);
+    expect(detect).not.toHaveBeenCalled();
+    const deleted = { ...rootTask, deletedAt: '2026-12-06T00:00:00Z' };
+    expect(service.updateDiagram([deleted, childTask])).toBe(true);
+    expect(detect.mock.calls.at(-1)?.[1]).toEqual([expect.objectContaining({ id: childTask.id, stage: 1, parentId: null })]);
+    detect.mockClear();
+    expect(service.updateDiagram([rootTask, childTask])).toBe(true);
+    expect(detect).toHaveBeenCalledOnce();
+    expect(detect.mock.calls[0][1]).toEqual([rootTask, childTask]);
+  });
+
+  it('rebuilds archive projection numbering when canonical rank changes without timestamp change', () => {
+    const diagram = createDiagram(createGraphLinksModel());
+    service.setDiagram(diagram);
+    const archived={...rootTask,status:'archived' as const};
+    expect(service.updateDiagram([archived,childTask],true)).toBe(true);
+    diagram.emitLayoutCompleted();buildDiagramData.mockClear();
+    expect(service.updateDiagram([archived,{...childTask,rank:childTask.rank+10}])).toBe(true);
+    expect(buildDiagramData).toHaveBeenCalledOnce();
+  });
+
   it('returns false when the diagram or active project context is missing', () => {
     expect(service.updateDiagram([rootTask], true)).toBe(false);
 

@@ -65,6 +65,7 @@ function createHarness(options: HarnessOptions = {}): {
       requestQueueProcessing: vi.fn(),
       handleRetryDurably: vi.fn(async () => 'retry'),
       moveToDeadLetter: vi.fn(),
+      moveToDeadLetterDurably: vi.fn(async () => 'dead-letter'),
       pauseDependentActions: vi.fn(),
       scheduleRetry: vi.fn(),
     },
@@ -198,6 +199,54 @@ describe('ActionQueueProcessingController trace boundary', () => {
     });
   });
 
+  it('awaits missing-processor quarantine acknowledgement before counting the action as moved', async () => {
+    const { controller, deps, action } = createHarness();
+    action.timestamp = 0; deps.pendingActions.set([action]);
+    let acknowledge!: (result: string) => void;
+    const durableMove = vi.fn(() => new Promise<string>(resolve => { acknowledge = resolve; }));
+    Object.assign(deps.storage, { moveToDeadLetterDurably: durableMove });
+    const pending = controller.processQueue();
+    await vi.waitFor(() => expect(durableMove).toHaveBeenCalledOnce());
+    expect(deps.storage.moveToDeadLetter).not.toHaveBeenCalled();
+    acknowledge('persistence-failed');
+    expect(await pending).toEqual({ processed: 0, failed: 1, movedToDeadLetter: 0 });
+    expect(deps.pendingActions()).toEqual([action]);
+  });
+  it('stops the queue when missing-processor recovery cannot commit', async () => {
+    const { controller, deps, action, processor } = createHarness({ withProcessor: true });
+    const unknown = { ...action, id: crypto.randomUUID(), entityType: 'unknown' as never, timestamp: 0 };
+    deps.pendingActions.set([unknown, action]);
+    Object.assign(deps.storage, { moveToDeadLetterDurably: vi.fn(async () => 'persistence-failed') });
+    expect(await controller.processQueue()).toEqual({ processed: 0, failed: 1, movedToDeadLetter: 0 });
+    expect(processor).not.toHaveBeenCalled();
+  });
+  it('does not claim a timed-out action moved if the recovery writer throws', async () => {
+    const { controller, deps, action } = createHarness(); action.timestamp = 0; deps.pendingActions.set([action]);
+    Object.assign(deps.storage, { moveToDeadLetterDurably: vi.fn(async () => { throw new Error('IDB unavailable'); }) });
+    expect(await controller.processQueue()).toEqual({ processed: 0, failed: 1, movedToDeadLetter: 0 });
+    expect(deps.pendingActions()).toEqual([action]);
+  });
+  it('does not quarantine recovered old actions while processor registration is incomplete', async () => {
+    const { controller, deps, action } = createHarness(); action.timestamp = 0; deps.pendingActions.set([action]);
+    deps.isProcessorRegistrationReady = () => false;
+    expect(await controller.processQueue()).toEqual({ processed: 0, failed: 1, movedToDeadLetter: 0 });
+    expect(deps.storage.moveToDeadLetterDurably).not.toHaveBeenCalled(); expect(deps.storage.moveToDeadLetter).not.toHaveBeenCalled();
+  });
+  it('keeps incomplete handoff evidence when the missing-processor path has only memory lease authority', async () => {
+    const { controller, deps, action } = createHarness({ leaseRequired: false, leaseMemoryOnly: true });
+    action.timestamp = 0; action.localHandoff = { kind: 'resolved-project-conflict', state: 'reserved', ownerUserId: 'test-user',
+      projectId: 'project-1', actionId: action.id, operationId: action.operationId, payloadDigest: 'preserve', conflictFingerprint: 'preserve' };
+    deps.pendingActions.set([action]);
+    expect(await controller.processQueue()).toEqual({ processed: 0, failed: 1, movedToDeadLetter: 0 });
+    expect(deps.storage.moveToDeadLetterDurably).not.toHaveBeenCalled();
+  });
+  it('counts a missing-processor action only after exact durable quarantine succeeds', async () => {
+    const { controller, deps, action } = createHarness(); action.timestamp = 0; deps.pendingActions.set([action]);
+    const durableMove = vi.fn(async () => 'dead-letter'); Object.assign(deps.storage, { moveToDeadLetterDurably: durableMove });
+    expect(await controller.processQueue()).toEqual({ processed: 0, failed: 1, movedToDeadLetter: 1 });
+    expect(durableMove).toHaveBeenCalledWith(action, expect.stringContaining('无处理器'), expect.any(Function));
+    expect(deps.storage.moveToDeadLetter).not.toHaveBeenCalled();
+  });
   it('records transition null before processor invocation', async () => {
     const { controller, deps, action, processor } = createHarness({ withProcessor: true, transitionNull: true });
     deps.pendingActions.set([action]);

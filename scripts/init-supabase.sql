@@ -335,6 +335,46 @@
 -- 13.1 软删除清理定时任务（pg_cron，可选）
 -- ============================================
 -- 自动更新 updated_at 时间戳
+-- Fail before any application DDL when the target is bare PostgreSQL.
+-- Auth/Storage/Vault are platform-owned prerequisites; this script must not stub them.
+DO $nanoflow_preflight$
+DECLARE
+  v_missing text[] := ARRAY[]::text[];
+  v_role text;
+BEGIN
+  IF to_regprocedure('auth.uid()') IS NULL THEN
+    v_missing := array_append(v_missing, 'auth.uid()');
+  END IF;
+  IF to_regclass('auth.users') IS NULL THEN
+    v_missing := array_append(v_missing, 'auth.users');
+  END IF;
+  IF to_regclass('storage.objects') IS NULL THEN
+    v_missing := array_append(v_missing, 'storage.objects');
+  END IF;
+  IF to_regclass('storage.buckets') IS NULL THEN
+    v_missing := array_append(v_missing, 'storage.buckets');
+  END IF;
+  IF to_regprocedure('storage.foldername(text)') IS NULL THEN
+    v_missing := array_append(v_missing, 'storage.foldername(text)');
+  END IF;
+  IF to_regclass('vault.decrypted_secrets') IS NULL THEN
+    v_missing := array_append(v_missing, 'vault.decrypted_secrets');
+  END IF;
+  FOREACH v_role IN ARRAY ARRAY['anon', 'authenticated', 'service_role'] LOOP
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = v_role) THEN
+      v_missing := array_append(v_missing, 'role ' || v_role);
+    END IF;
+  END LOOP;
+  IF cardinality(v_missing) > 0 THEN
+    RAISE EXCEPTION USING
+      ERRCODE = '55000',
+      MESSAGE = 'NanoFlow initialization requires a prepared Supabase database',
+      DETAIL = 'Missing prerequisites: ' || array_to_string(v_missing, ', '),
+      HINT = 'Use a Supabase project or the managed local Supabase SQL sandbox described in docs/docker-local-test-lifecycle.md. Engine readiness alone does not provide Auth/Storage/Vault.';
+  END IF;
+END;
+$nanoflow_preflight$;
+
 CREATE OR REPLACE FUNCTION update_updated_at_column()
 RETURNS TRIGGER AS $$
 BEGIN
@@ -5272,6 +5312,11 @@ DO $$
 DECLARE
   v_job record;
 BEGIN
+  IF to_regclass('cron.job') IS NULL THEN
+    RAISE NOTICE 'pg_cron is unavailable; personal-retention scheduling skipped. Enable pg_cron and rerun this scheduling block.';
+    RETURN;
+  END IF;
+
   FOR v_job IN
     SELECT jobid
     FROM cron.job
@@ -14347,3 +14392,288 @@ REVOKE ALL ON FUNCTION public.sync_apply_command_domain_tables() FROM PUBLIC, an
 GRANT EXECUTE ON FUNCTION public.sync_apply_command_domain_tables() TO service_role;
 
 -- Offline command capture is feature/capability gated; fresh-init leaves capabilities at their empty default.
+
+-- Source migration 20261206050000_task_delete_replay_boundary.sql
+-- Forward convergence for the current checkout and reviewed live task-helper body.
+-- Legacy fresh-init service_role ACL is preserved, never granted on production.
+-- Durable task-delete replay boundary.
+-- Forward-only body convergence for the private task upsert helper. The public
+-- wrapper, owner/protocol/LWW ordering, ACLs and operation identity stay
+-- unchanged. A purged/tombstoned task returns a durable remote-newer receipt
+-- instead of resurrecting content or raising an unclassifiable Task project
+-- mismatch. The boundary also:
+--   * classifies a tombstone by task id (its primary key), never by the payload
+--     project, and fails closed when the tombstone belongs to another owner;
+--   * recovers deletion evidence from the owner-scoped DELETE audit when a
+--     legacy purge left no tombstone;
+--   * allows only an explicit restore (task_soft_delete + deletedAt NULL) to
+--     write over a soft-deleted row, so partial writes stay stale no-ops.
+-- Idempotent: a database whose helper already has the postimage body is left
+-- unchanged, so running this after init-supabase.sql is safe.
+SET LOCAL lock_timeout='5s';
+SET LOCAL statement_timeout='60s';
+DO $task_delete_boundary$
+DECLARE
+  v_oid oid:=pg_catalog.to_regprocedure('public.sync_upsert_task__unguarded_20260628(jsonb)');
+  v_body text; v_definition text; v_old text; v_new text; v_count integer;
+  v_before_owner oid; v_before_acl aclitem[]; v_before_config text[];
+  v_already_converged boolean:=false;
+  v_legacy_init boolean:=false;
+  v_expected_postimage text;
+  v_expected_strict_postimage text;
+BEGIN
+  IF v_oid IS NULL THEN
+    RAISE EXCEPTION 'task delete boundary requires the reviewed private task helper';
+  END IF;
+  SELECT replace(prosrc,E'\r\n',E'\n'),proowner,proacl,proconfig
+    INTO v_body,v_before_owner,v_before_acl,v_before_config
+    FROM pg_catalog.pg_proc WHERE oid=v_oid;
+  IF v_body IS NULL
+    OR md5(v_body) NOT IN ('a663e46d0e8fe0e3133b192c8e63ac0f','2206f1ab8265adf005e3694d47d73fb0',
+      '69fb05bd991722d9bab94181f1f6af0d','8068cbd99b5973320690e3d57587a604',
+      '4a90099fceb08c61544af6879785656a','632be2fd651f817eeaabf0f862c7bad0')
+    OR v_before_owner<>'postgres'::regrole
+    OR NOT(SELECT prosecdef FROM pg_catalog.pg_proc WHERE oid=v_oid)
+    OR v_before_config IS DISTINCT FROM ARRAY['search_path=pg_catalog, pg_temp']::text[]
+    OR EXISTS(SELECT 1 FROM pg_catalog.pg_proc p,
+      LATERAL pg_catalog.aclexplode(COALESCE(p.proacl,pg_catalog.acldefault('f',p.proowner))) a
+      WHERE p.oid=v_oid AND a.grantee<>p.proowner AND a.privilege_type='EXECUTE'
+        AND NOT(md5(v_body) IN ('69fb05bd991722d9bab94181f1f6af0d','8068cbd99b5973320690e3d57587a604','632be2fd651f817eeaabf0f862c7bad0')
+          AND a.grantee='service_role'::regrole))
+  THEN
+    RAISE EXCEPTION 'task delete boundary source/owner/path/private ACL drift: body %',md5(v_body);
+  END IF;
+
+  v_legacy_init:=md5(v_body) IN ('69fb05bd991722d9bab94181f1f6af0d','8068cbd99b5973320690e3d57587a604','632be2fd651f817eeaabf0f862c7bad0');
+  v_expected_postimage:=CASE WHEN v_legacy_init THEN '8068cbd99b5973320690e3d57587a604'
+    ELSE '2206f1ab8265adf005e3694d47d73fb0' END;
+  v_expected_strict_postimage:=CASE WHEN v_legacy_init THEN '632be2fd651f817eeaabf0f862c7bad0' ELSE '4a90099fceb08c61544af6879785656a' END;
+  IF md5(v_body) IN (v_expected_postimage,v_expected_strict_postimage) THEN
+    v_already_converged:=true;
+  END IF;
+
+  IF NOT v_already_converged THEN
+    v_old:=$declaration$  v_audit_id BIGINT;$declaration$;
+    v_new:=$declaration$  v_audit_id BIGINT;
+  v_tombstone_deleted TIMESTAMPTZ;
+  v_tombstone_owner UUID;
+  v_deleted_evidence TIMESTAMPTZ;$declaration$;
+    v_old:=replace(v_old,E'\r\n',E'\n');
+    v_new:=replace(v_new,E'\r\n',E'\n');
+    v_count:=(length(v_body)-length(replace(v_body,v_old,'')))/length(v_old);
+    IF v_count<>1 THEN
+      RAISE EXCEPTION 'task delete boundary declaration marker count %',v_count;
+    END IF;
+    v_body:=replace(v_body,v_old,v_new);
+
+    v_old:=$terminal$  IF v_existing_project_id IS NOT NULL
+    AND v_local_updated IS NOT NULL
+    AND v_existing_updated IS NOT NULL
+    AND v_existing_updated > v_local_updated + v_skew_grace
+  THEN$terminal$;
+    v_new:=$terminal$  -- task_tombstones is keyed by task_id alone, so classify the tombstone by
+  -- task id (not by the payload project) and by its owning project.
+  SELECT tt.deleted_at,p.owner_id INTO v_tombstone_deleted,v_tombstone_owner
+    FROM public.task_tombstones tt
+    LEFT JOIN public.projects p ON p.id=tt.project_id
+    WHERE tt.task_id=v_task_id;
+
+  IF v_tombstone_deleted IS NOT NULL AND v_tombstone_owner IS DISTINCT FROM v_user THEN
+    v_result:=jsonb_build_object('status','unauthorized','decision','rejected','reason','task_not_owned');
+    INSERT INTO public.sync_operation_log (operation_id,user_id,entity_type,entity_id,
+      status,reject_reason,protocol_version,deployment_epoch,deployment_target,client_git_sha,client_origin,
+      payload_digest,result_payload)
+    VALUES (v_op_id,v_user,'task',v_task_id,'unauthorized',
+      'task_not_owned',v_protocol,v_client_epoch,v_deployment_target,v_client_git,v_client_origin,
+      v_payload_digest,v_result);
+    RETURN v_result;
+  END IF;
+
+  -- A legacy purge that lost its tombstone still leaves an owner-scoped DELETE
+  -- audit row; treat that as deletion evidence so stale snapshots cannot
+  -- resurrect the row.
+  IF v_tombstone_deleted IS NULL AND v_existing_project_id IS NULL THEN
+    SELECT max(deleted.changed_at) INTO v_deleted_evidence
+    FROM (
+      SELECT a.changed_at FROM public.task_change_audit a
+      WHERE a.task_id=v_task_id AND a.op='DELETE' AND a.owner_id=v_user
+      UNION ALL
+      SELECT ar.changed_at FROM public.task_change_audit_archive ar
+      WHERE ar.task_id=v_task_id AND ar.op='DELETE' AND ar.owner_id=v_user
+    ) AS deleted;
+  END IF;
+
+  IF v_tombstone_deleted IS NOT NULL OR v_deleted_evidence IS NOT NULL THEN
+    v_result:=jsonb_build_object(
+      'status','remote-newer','decision','rejected','reason','remote-tombstone',
+      'operation_id',v_op_id,'task_id',v_task_id,
+      'remote_updated_at',COALESCE(v_existing_updated,v_tombstone_deleted,v_deleted_evidence),
+      'changed_fields',v_changed_fields
+    );
+    INSERT INTO public.sync_operation_log (
+      operation_id,user_id,entity_type,entity_id,status,reject_reason,
+      protocol_version,deployment_epoch,deployment_target,client_git_sha,client_origin,
+      payload_digest,result_payload
+    ) VALUES (
+      v_op_id,v_user,'task',v_task_id,'remote-newer','remote-tombstone',
+      v_protocol,v_client_epoch,v_deployment_target,v_client_git,v_client_origin,
+      v_payload_digest,v_result
+    );
+    RETURN v_result;
+  END IF;
+
+  -- Only an explicit restore (task_soft_delete with deletedAt NULL) may write
+  -- over a soft-deleted row; any other intent is a stale partial write.
+  IF v_existing_project_id IS NOT NULL AND v_existing_deleted IS NOT NULL
+    AND COALESCE(NULLIF(v_task->>'write_intent',''),NULLIF(v_task->>'writeIntent',''),'task_full_upsert')
+      IN ('task_full_upsert','task_text_update','task_structure_update','task_attachment_update')
+  THEN
+    v_result:=jsonb_build_object(
+      'status','remote-newer','decision','rejected','reason','task_deleted',
+      'operation_id',v_op_id,'task_id',v_task_id,
+      'remote_updated_at',v_existing_updated,
+      'changed_fields',v_changed_fields
+    );
+    INSERT INTO public.sync_operation_log (
+      operation_id,user_id,entity_type,entity_id,status,reject_reason,
+      protocol_version,deployment_epoch,deployment_target,client_git_sha,client_origin,
+      payload_digest,result_payload
+    ) VALUES (
+      v_op_id,v_user,'task',v_task_id,'remote-newer','task_deleted',
+      v_protocol,v_client_epoch,v_deployment_target,v_client_git,v_client_origin,
+      v_payload_digest,v_result
+    );
+    RETURN v_result;
+  END IF;
+
+  IF v_existing_project_id IS NOT NULL
+    AND v_local_updated IS NOT NULL
+    AND v_existing_updated IS NOT NULL
+    AND v_existing_updated > v_local_updated + v_skew_grace
+  THEN$terminal$;
+    v_old:=replace(v_old,E'\r\n',E'\n');
+    v_new:=replace(v_new,E'\r\n',E'\n');
+    v_count:=(length(v_body)-length(replace(v_body,v_old,'')))/length(v_old);
+    IF v_count<>1 THEN
+      RAISE EXCEPTION 'task delete boundary terminal marker count %',v_count;
+    END IF;
+    v_body:=replace(v_body,v_old,v_new);
+
+    IF md5(v_body)<>v_expected_postimage THEN
+      RAISE EXCEPTION 'task delete boundary postimage mismatch: %',md5(v_body);
+    END IF;
+
+    SELECT replace(pg_catalog.pg_get_functiondef(v_oid),E'\r\n',E'\n') INTO v_definition;
+    EXECUTE replace(v_definition,(SELECT replace(prosrc,E'\r\n',E'\n') FROM pg_catalog.pg_proc WHERE oid=v_oid),v_body);
+  END IF;
+
+  -- A write-intent label without an explicit deletion field is not a restore.
+  IF md5(v_body)<>v_expected_strict_postimage THEN
+    v_old:=$explicit_restore$    AND COALESCE(NULLIF(v_task->>'write_intent',''),NULLIF(v_task->>'writeIntent',''),'task_full_upsert')
+      IN ('task_full_upsert','task_text_update','task_structure_update','task_attachment_update')$explicit_restore$;
+    v_new:=$explicit_restore$    AND (
+      COALESCE(NULLIF(v_task->>'write_intent',''),NULLIF(v_task->>'writeIntent',''),'task_full_upsert')
+        IS DISTINCT FROM 'task_soft_delete'
+      OR (v_payload_deleted IS NULL
+        AND COALESCE(v_task->'deletedAt',v_task->'deleted_at') IS DISTINCT FROM 'null'::jsonb)
+      OR (v_task ? 'deletedAt' AND v_task ? 'deleted_at'
+        AND v_task->'deletedAt' IS DISTINCT FROM v_task->'deleted_at')
+    )$explicit_restore$;
+    v_old:=replace(v_old,E'\r\n',E'\n');
+    v_new:=replace(v_new,E'\r\n',E'\n');
+    v_count:=(length(v_body)-length(replace(v_body,v_old,'')))/length(v_old);
+    IF v_count<>1 THEN RAISE EXCEPTION 'task explicit restore marker count %',v_count; END IF;
+    v_body:=replace(v_body,v_old,v_new);
+    IF md5(v_body)<>v_expected_strict_postimage THEN
+      RAISE EXCEPTION 'task explicit restore postimage mismatch: %',md5(v_body);
+    END IF;
+    SELECT replace(pg_catalog.pg_get_functiondef(v_oid),E'\r\n',E'\n') INTO v_definition;
+    EXECUTE replace(v_definition,(SELECT replace(prosrc,E'\r\n',E'\n') FROM pg_catalog.pg_proc WHERE oid=v_oid),v_body);
+  END IF;
+
+  IF EXISTS(SELECT 1 FROM pg_catalog.pg_proc WHERE oid=v_oid AND (
+      proowner IS DISTINCT FROM v_before_owner
+      OR proacl IS DISTINCT FROM v_before_acl
+      OR proconfig IS DISTINCT FROM v_before_config
+      OR prosecdef IS DISTINCT FROM true
+    ))
+  THEN
+    RAISE EXCEPTION 'task delete boundary changed non-body function metadata';
+  END IF;
+END;
+$task_delete_boundary$;
+COMMENT ON FUNCTION public.sync_upsert_task__unguarded_20260628(jsonb) IS
+  'Owner/protocol/LWW task upsert; tombstone, delete-audit and soft-delete replay return a durable remote-newer receipt without mutating task data.';
+NOTIFY pgrst,'reload schema';
+
+-- Source migration 20261206040000_offline_task_delete_domain_receipts.sql
+-- Preserve all other domain translations. Fail closed on unreviewed function bodies.
+-- No historical migration replay; reviewed live preimage and fresh-init preimage only.
+DO $migration$
+DECLARE
+  definition text;
+  body_hash text;
+  original_body text;
+  baseline_replacement text;
+  baseline_anchor text := E'          ''base_updated_at'', NEW.base_updated_at,\n          ''project_id'', COALESCE(';
+  receipt_anchor text := E'      domain_status := COALESCE(domain_result->>''status'', ''unknown'');';
+  receipt_guard text := $guard$
+      IF NEW.entity_type = 'task' AND NEW.command IN ('task.delete', 'task.permanently_delete')
+        AND domain_status IN ('applied', 'idempotent-replay')
+        AND (
+          jsonb_typeof(domain_result->'skipped_ids') IS DISTINCT FROM 'array'
+          OR domain_result->'skipped_ids' IS DISTINCT FROM '[]'::jsonb
+          OR jsonb_typeof(domain_result->'deleted_count') IS DISTINCT FROM 'number'
+          OR COALESCE(domain_result->>'deleted_count', '') !~ '^[0-9]+$'
+        )
+      THEN
+        domain_result := jsonb_build_object(
+          'status', 'reconciliation-pending',
+          'reason', 'task-delete-not-confirmed',
+          'entityType', NEW.entity_type, 'entityId', NEW.entity_id,
+          'rawRpcResult', domain_result
+        );
+        domain_status := 'reconciliation-pending';
+      END IF;
+$guard$;
+BEGIN
+  receipt_guard := replace(receipt_guard, E'\r\n', E'\n');
+  SELECT md5(replace(p.prosrc, E'\r\n', E'\n')), replace(pg_get_functiondef(p.oid), E'\r\n', E'\n'),
+    replace(p.prosrc, E'\r\n', E'\n') INTO body_hash, definition, original_body
+    FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+    WHERE n.nspname='public' AND p.proname='sync_apply_command_domain_tables'
+      AND p.pronargs=0 AND p.prorettype='trigger'::regtype;
+  IF body_hash IS NULL THEN RAISE EXCEPTION 'domain apply function missing'; END IF;
+  -- The reviewed production body is compact; fresh-init uses formatted source.
+  -- Select exact anchors without reformatting or replacing unrelated RPC logic.
+  IF position('domain_status:=COALESCE(domain_result' IN original_body)>0 THEN
+    baseline_anchor := '''base_updated_at'',NEW.base_updated_at,''project_id'',COALESCE(';
+    receipt_anchor := '      domain_status:=COALESCE(domain_result->>''status'',''unknown'');';
+  END IF;
+  baseline_replacement := E'          ''base_updated_at'', NEW.base_updated_at,\n          ''base_updated_at_map'', jsonb_build_object(NEW.entity_id::text, NULLIF(NEW.base_updated_at, '''')),\n          ''project_id'', COALESCE(';
+  IF position('domain_status:=COALESCE(domain_result' IN original_body)>0 THEN
+    baseline_replacement := '''base_updated_at'',NEW.base_updated_at,''base_updated_at_map'',jsonb_build_object(NEW.entity_id::text,NULLIF(NEW.base_updated_at,'''')),''project_id'',COALESCE(';
+  END IF;
+  IF position('task-delete-not-confirmed' IN original_body)>0 THEN
+    IF md5(replace(replace(original_body, baseline_replacement, baseline_anchor), receipt_guard, ''))
+      NOT IN ('154324450286d264ddce4a52c4d2c97b', 'a6e7dfa78fe6762e8aef7f47ba5151fe') THEN
+      RAISE EXCEPTION 'unreviewed domain apply postimage: %', body_hash;
+    END IF;
+    RAISE NOTICE 'offline task delete receipt boundary already present and verified';
+    RETURN;
+  END IF;
+  IF body_hash NOT IN ('154324450286d264ddce4a52c4d2c97b', 'a6e7dfa78fe6762e8aef7f47ba5151fe') THEN
+    RAISE EXCEPTION 'unreviewed domain apply preimage: %', body_hash;
+  END IF;
+  IF (length(definition)-length(replace(definition, baseline_anchor, '')))/length(baseline_anchor) <> 1
+    OR (length(definition)-length(replace(definition, receipt_anchor, '')))/length(receipt_anchor) <> 1 THEN
+    RAISE EXCEPTION 'domain apply patch anchors are not unique';
+  END IF;
+  definition := replace(definition, baseline_anchor, baseline_replacement);
+  definition := replace(definition, receipt_anchor, receipt_anchor || receipt_guard);
+  EXECUTE definition;
+END;
+$migration$;
+
+REVOKE ALL ON FUNCTION public.sync_apply_command_domain_tables() FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.sync_apply_command_domain_tables() TO service_role;

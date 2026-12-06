@@ -679,6 +679,10 @@ try {
       `var ORIGIN_GATE_MODE = ${htmlScriptStringLiteral(originGateMode)};`
     );
   }
+  indexHtml = indexHtml.replace(
+    /var DEV_DEMO_WORKSPACE_ENABLED = false;/,
+    `var DEV_DEMO_WORKSPACE_ENABLED = ${process.env.NG_APP_DEMO_WORKSPACE === '1'};`,
+  );
 
   fs.mkdirSync(path.dirname(generatedIndexHtmlPath), { recursive: true });
   writeTextFileIfChanged(generatedIndexHtmlPath, indexHtml);

@@ -62,8 +62,11 @@ export class ActionQueueConnectionProcessorsService {
       return this.actionQueue.deferRetry(this.buildAuthPendingRetryError(actionType, payload.connection.id));
     }
 
-    if (this.shouldStopConnectionMutation(action, userId, payload, mutationType)) {
-      return true;
+    const stopResult = await this.shouldStopConnectionMutation(
+      action, userId, payload, mutationType, processorContext,
+    );
+    if (stopResult !== undefined) {
+      return stopResult;
     }
 
     const isFenceCurrent = this.createConnectionReplayFence(
@@ -230,12 +233,13 @@ export class ActionQueueConnectionProcessorsService {
     );
   }
 
-  private shouldStopConnectionMutation(
+  private async shouldStopConnectionMutation(
     action: QueuedAction,
     userId: string,
     payload: ConnectionPayload,
     actionType: 'create' | 'update' | 'delete',
-  ): boolean {
+    processorContext?: QueueProcessorContext,
+  ): Promise<boolean | undefined> {
     if (userId === AUTH_CONFIG.LOCAL_MODE_USER_ID) {
       this.logger.warn(`connection:${actionType} 跳过：本地模式不进入云端队列`, {
         connectionId: payload.connection.id,
@@ -245,19 +249,19 @@ export class ActionQueueConnectionProcessorsService {
     }
 
     if (payload.sourceUserId === AUTH_CONFIG.LOCAL_MODE_USER_ID) {
-      this.quarantineLegacyQueueAction(
+      return await this.quarantineLegacyQueueAction(
         action,
         `connection:${actionType} legacy local-user 队列项禁止自动上云，请人工确认后重试`,
+        processorContext,
       );
-      return true;
     }
 
     if (payload.sourceUserId && payload.sourceUserId !== userId) {
-      this.quarantineLegacyQueueAction(
+      return await this.quarantineLegacyQueueAction(
         action,
         `connection:${actionType} 队列来源用户 ${payload.sourceUserId} 与当前账号 ${userId} 不匹配，已转入失败记录`,
+        processorContext,
       );
-      return true;
     }
 
     const currentProject = this.projectState.getProject(payload.projectId);
@@ -270,14 +274,14 @@ export class ActionQueueConnectionProcessorsService {
     }
 
     if (typeof payload.sourceUserId !== 'string') {
-      this.quarantineLegacyQueueAction(
+      return await this.quarantineLegacyQueueAction(
         action,
         `connection:${actionType} legacy 队列项缺少来源元数据，无法安全判断归属，已转入失败记录`,
+        processorContext,
       );
-      return true;
     }
 
-    return false;
+    return undefined;
   }
 
   private createConnectionReplayFence(
@@ -386,17 +390,49 @@ export class ActionQueueConnectionProcessorsService {
     };
   }
 
-  private quarantineLegacyQueueAction(action: QueuedAction, reason: string): void {
-    this.logger.warn('检测到需人工确认的连接离线队列项，已转入失败记录', {
+  private async quarantineLegacyQueueAction(
+    action: QueuedAction,
+    reason: string,
+    processorContext?: QueueProcessorContext,
+  ): Promise<boolean> {
+    const ownerUserId = this.authService.currentUserId();
+    if (!ownerUserId) {
+      this.logger.warn('连接离线队列项隔离延后：用户认证状态尚未就绪', { actionId: action.id, reason });
+      return false;
+    }
+
+    this.logger.warn('检测到需人工确认的连接离线队列项，正在持久化转入失败记录', {
       actionId: action.id,
       entityType: action.entityType,
       entityId: action.entityId,
       reason,
     });
-    this.actionQueue.moveToDeadLetter(action, reason);
+    const status = await this.actionQueue.moveToDeadLetterDurably(
+      action,
+      reason,
+      () => this.isProcessorContextCurrent(processorContext)
+        && this.authService.currentUserId() === ownerUserId,
+    );
+    if (!this.isProcessorContextCurrent(processorContext)
+      || this.authService.currentUserId() !== ownerUserId) {
+      return false;
+    }
+    if (status !== 'dead-letter') {
+      this.logger.warn('连接离线队列项隔离未确认，保留原队列等待重试', {
+        actionId: action.id, reason, status,
+      });
+      return false;
+    }
+
     if (!this.legacyQueueWarningShown) {
       this.legacyQueueWarningShown = true;
       this.toast.warning('检测到待确认的离线变更', '旧版或跨账号的连接队列项已转入失败记录，请确认后再重试');
     }
+    return true;
+  }
+
+  private isProcessorContextCurrent(processorContext?: QueueProcessorContext): boolean {
+    return processorContext?.leaseSignal?.aborted !== true
+      && processorContext?.isCurrent?.() !== false;
   }
 }

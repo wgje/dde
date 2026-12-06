@@ -291,6 +291,10 @@ describe('TextUnassignedComponent', () => {
     fixture.detectChanges();
 
     const createButton = fixture.nativeElement.querySelector('[data-testid="add-task-btn"]') as HTMLButtonElement | null;
+    expect(createButton?.querySelector('svg path')?.getAttribute('d')).toBe('M12 5v14M5 12h14');
+    expect(createButton?.textContent).not.toContain('+');
+    expect(createButton?.closest('header')?.classList.contains('text-list-heading')).toBe(true);
+    expect(createButton?.classList.contains('min-h-11')).toBe(false);
     createButton?.click();
 
     expect(mockUiState.isTextUnassignedOpen()).toBe(true);

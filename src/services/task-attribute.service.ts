@@ -90,46 +90,45 @@ export class TaskAttributeService {
     }
   }
 
-  private async applyPlannerMinutesUpdateDurably(
+  private applyPlannerMinutesUpdateDurably(
     taskId: string,
     patch: Pick<TaskPlannerPatch, 'expectedMinutes' | 'waitMinutes'>,
   ): Promise<boolean> {
-    const currentTask = this.projectState.getTask(taskId);
-    if (!currentTask) return false;
-
-    const normalized = resolveTaskPlannerFields(currentTask, patch);
-    const now = new Date().toISOString();
-
-    const saved = await this.recordAndUpdateDurably(
-      project => applyTaskPlannerMinutesUpdate(project, taskId, normalized, now),
-      { updateType: 'content' },
-    );
-
-    if (saved && normalized.adjusted) {
-      this.showPlannerAdjustmentNotice(taskId, normalized.expectedMinutes);
-    }
-    return saved;
+    return this.applyPlannerPatchDurably(taskId, patch, false);
   }
 
-  private async applyPlannerFieldsUpdateDurably(
+  private applyPlannerFieldsUpdateDurably(taskId: string, patch: TaskPlannerPatch): Promise<boolean> {
+    return this.applyPlannerPatchDurably(taskId, patch, true);
+  }
+
+  private async applyPlannerPatchDurably(
     taskId: string,
     patch: TaskPlannerPatch,
+    includeCognitiveLoad: boolean,
   ): Promise<boolean> {
-    const currentTask = this.projectState.getTask(taskId);
-    if (!currentTask) return false;
-
-    const normalized = resolveTaskPlannerFields(currentTask, patch);
-    const now = new Date().toISOString();
-
-    const saved = await this.recordAndUpdateDurably(
-      project => applyTaskPlannerFieldsUpdate(project, taskId, normalized, now),
-      { updateType: 'content' },
-    );
-
-    if (saved && normalized.adjusted) {
-      this.showPlannerAdjustmentNotice(taskId, normalized.expectedMinutes);
+    if (!this.projectState.getTask(taskId)) return false;
+    const requested = { ...patch };
+    const outcome: { fields: ReturnType<typeof resolveTaskPlannerFields> | null } = { fields: null };
+    const saved = await this.recordAndUpdateDurably(project => ({
+      ...project,
+      tasks: project.tasks.map(task => {
+        if (task.id !== taskId) return task;
+        // Resolve inside the recorder's FIFO turn, against authoritative current data.
+        const fields = resolveTaskPlannerFields(task, requested);
+        outcome.fields = fields;
+        return {
+          ...task,
+          expected_minutes: fields.expectedMinutes,
+          wait_minutes: fields.waitMinutes,
+          ...(includeCognitiveLoad ? { cognitive_load: fields.cognitiveLoad } : {}),
+          updatedAt: new Date().toISOString(),
+        };
+      }),
+    }), { updateType: 'content' });
+    if (saved && outcome.fields?.adjusted) {
+      this.showPlannerAdjustmentNotice(taskId, outcome.fields.expectedMinutes);
     }
-    return saved;
+    return saved && outcome.fields !== null;
   }
 
   private showPlannerAdjustmentNotice(taskId: string, expectedMinutes: number | null): void {
@@ -610,53 +609,48 @@ export class TaskAttributeService {
   }
 
   async updateTaskAttentionItemsDurably(taskId: string, items: TaskAttentionDraftItem[]): Promise<boolean> {
-    const currentTask = this.projectState.getTask(taskId);
-    if (!currentTask) return false;
-
-    const now = new Date().toISOString();
-    const existingItems = new Map<string, TaskAttentionItem>(
-      (currentTask.attentionMeta?.items ?? []).map(item => [item.id, item]),
-    );
-    const normalizedItems = this.normalizeAttentionItems(items, existingItems, now);
-    const nextMeta = normalizedItems.length > 0
-      ? {
-          items: normalizedItems,
-          pinned: currentTask.attentionMeta?.pinned ?? false,
-          updatedAt: now,
-        }
-      : null;
-
-    return this.recordAndUpdateDurably(project => ({
+    if (!this.projectState.getTask(taskId)) return false;
+    // Capture commands and allocate client IDs once before waiting for the durable FIFO turn.
+    const requested = items.flatMap(item => {
+      const text = item.text.trim();
+      return text ? [{ ...item, id: item.id || crypto.randomUUID(), text }] : [];
+    });
+    let targetFound = false;
+    const saved = await this.recordAndUpdateDurably(project => ({
       ...project,
-      tasks: project.tasks.map(task =>
-        task.id === taskId
-          ? { ...task, attentionMeta: nextMeta, updatedAt: now }
-          : task,
-      ),
+      tasks: project.tasks.map(task => {
+        if (task.id !== taskId) return task;
+        targetFound = true;
+        const now = new Date().toISOString();
+        const existingItems = new Map<string, TaskAttentionItem>(
+          (task.attentionMeta?.items ?? []).map(item => [item.id, item]),
+        );
+        const normalizedItems = this.normalizeAttentionItems(requested, existingItems, now);
+        const nextMeta = normalizedItems.length > 0
+          ? { items: normalizedItems, pinned: task.attentionMeta?.pinned ?? false, updatedAt: now }
+          : null;
+        return { ...task, attentionMeta: nextMeta, updatedAt: now };
+      }),
     }), { updateType: 'content', debouncedUndo: true });
+    return saved && targetFound;
   }
 
   private normalizeAttentionItems(
-    items: TaskAttentionDraftItem[],
+    items: readonly (TaskAttentionDraftItem & { id: string })[],
     existingItems: ReadonlyMap<string, TaskAttentionItem>,
     now: string,
   ): TaskAttentionItem[] {
-    return items
-      .map(item => {
-        const text = item.text.trim();
-        if (!text) return null;
-        const id = item.id || crypto.randomUUID();
-        const existing = existingItems.get(id);
-        const level = item.level === 'blocker' || item.level === 'warning' ? item.level : 'info';
-        return {
-          id,
-          text,
-          level,
-          done: Boolean(item.done),
-          createdAt: item.createdAt ?? existing?.createdAt ?? now,
-          updatedAt: now,
-        };
-      })
-      .filter((item): item is TaskAttentionItem => item !== null);
+    return items.map(item => {
+      const existing = existingItems.get(item.id);
+      const level = item.level === 'blocker' || item.level === 'warning' ? item.level : 'info';
+      return {
+        id: item.id,
+        text: item.text,
+        level,
+        done: Boolean(item.done),
+        createdAt: existing?.createdAt ?? item.createdAt ?? now,
+        updatedAt: now,
+      };
+    });
   }
 }

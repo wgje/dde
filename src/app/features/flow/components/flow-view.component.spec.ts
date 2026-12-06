@@ -119,7 +119,7 @@ describe('FlowViewComponent readiness', () => {
           provide: ProjectStateService,
           useValue: {
             activeProjectId,
-            getTask: vi.fn(() => taskA),
+            getTask: vi.fn((id: string) => tasks().find(task => task.id === id) ?? null),
             tasks,
             captureActiveProjectOwner: () => ({ projectId: activeProjectId(), generation: activeProjectGeneration }),
             isActiveProjectOwnerCurrent: (owner: { projectId: string | null; generation: number }) => (
@@ -269,8 +269,14 @@ describe('flow-view.component.html', () => {
     const sharedMarker = '<!-- 共享连接浮层（移动端与桌面端共用） -->';
     const sharedMarkerIndex = template.indexOf(sharedMarker);
 
-    expect(template).toMatch(/<\/div>\s*\n}\s*\n\s*<!-- 共享连接浮层（移动端与桌面端共用） -->/);
-    expect(sharedMarkerIndex).toBeGreaterThan(-1);
+    const sharedConfirmHeading = '<!-- 移动端与桌面端共用确认层；单实例，禁止在分支内复制 -->';
+    const sharedConfirmIndex = template.indexOf(sharedConfirmHeading);
+    expect(template).toMatch(/<\/div>\s*\n}\s*\n\s*<!-- 移动端与桌面端共用确认层；单实例，禁止在分支内复制 -->/);
+    expect(sharedConfirmIndex).toBeGreaterThan(-1);
+    expect(sharedMarkerIndex).toBeGreaterThan(sharedConfirmIndex);
+    expect(template.match(/<app-flow-delete-confirm/g) ?? []).toHaveLength(1);
+    expect(template.match(/<app-flow-batch-delete-dialog/g) ?? []).toHaveLength(1);
+    expect(template.match(/<app-flow-cascade-assign-dialog/g) ?? []).toHaveLength(1);
 
     const sharedSection = template.slice(sharedMarkerIndex);
     expect(sharedSection).toContain('<app-flow-link-delete-hint');

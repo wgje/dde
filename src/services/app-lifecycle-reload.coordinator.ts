@@ -2,6 +2,7 @@ import { Injectable, inject } from '@angular/core';
 import { SwUpdate } from '@angular/service-worker';
 import { APP_LIFECYCLE_CONFIG } from '../config/app-lifecycle.config';
 import { reloadViaForceClearCache } from '../utils/force-clear-cache';
+import { withLifecycleTimeout } from './app-lifecycle-timing.helpers';
 import { LoggerService } from './logger.service';
 import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
 import { ToastService } from './toast.service';
@@ -29,6 +30,9 @@ export class AppLifecycleReloadCoordinator {
     addLifecycleBreadcrumb: LifecycleBreadcrumb,
     resetVersionPrompt: () => void,
   ): Promise<void> {
+    const record: LifecycleBreadcrumb = (message, reason, extra) => {
+      try { addLifecycleBreadcrumb(message, reason, extra); } catch { /* Diagnostics cannot block navigation. */ }
+    };
     try {
       if (!this.isOnlineForReload()) {
         resetVersionPrompt();
@@ -36,10 +40,12 @@ export class AppLifecycleReloadCoordinator {
       }
       if (this.swUpdate?.isEnabled) {
         try {
-          await this.swUpdate.activateUpdate();
-          addLifecycleBreadcrumb('lifecycle.version-reload.activate-ok', 'manual', {});
+          await withLifecycleTimeout(
+            this.swUpdate.activateUpdate(), APP_LIFECYCLE_CONFIG.SW_UPDATE_ACTIVATION_TIMEOUT_MS,
+          );
+          record('lifecycle.version-reload.activate-ok', 'manual', {});
         } catch (err) {
-          addLifecycleBreadcrumb('lifecycle.version-reload.activate-failed', 'manual', {
+          record('lifecycle.version-reload.activate-failed', 'manual', {
             error: err instanceof Error ? err.message : String(err),
           });
         }
@@ -49,11 +55,17 @@ export class AppLifecycleReloadCoordinator {
         resetVersionPrompt();
         return;
       }
-      reloadViaForceClearCache();
+      // Normal deployment upgrades must preserve NGSW's ready assets, offline
+      // caches and the user's durable queues. Cache repair is a separate path.
+      this.reloadVersionPage();
     } catch (err) {
-      this.logger.warn('triggerVersionReload failed', err);
+      this.warnSafely('triggerVersionReload failed', err);
       resetVersionPrompt();
     }
+  }
+
+  private reloadVersionPage(): void {
+    window.location.reload();
   }
 
   maybeScheduleAutoReload(

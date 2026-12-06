@@ -573,6 +573,7 @@ describe('SyncCoordinatorService', () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.useRealTimers();
     (FEATURE_FLAGS as unknown as Record<string, boolean>).RESUME_WATERMARK_RPC_V1 = originalResumeWatermarkFlag;
     (FEATURE_FLAGS as unknown as Record<string, boolean>).USER_PROJECTS_WATERMARK_RPC_V1 = originalUserProjectsWatermarkFlag;
@@ -763,6 +764,7 @@ describe('SyncCoordinatorService 集成场景', () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.useRealTimers();
   });
 
@@ -776,4 +778,9 @@ describe('SyncCoordinatorService 集成场景', () => {
     createTestTask,
     createMockSyncState,
   });
+});
+
+afterAll(() => {
+  expect(vi.isFakeTimers(), 'timer mode must be real after the suite').toBe(false);
+  expect(Reflect.get(globalThis.setTimeout, 'clock'), 'restored spies must not resurrect a fake timer implementation').toBeUndefined();
 });

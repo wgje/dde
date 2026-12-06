@@ -1,5 +1,6 @@
 import {
   LOCAL_BACKUP_UI_RESTORE_STAGES,
+  type LocalBackupUiRestoreAuthorityWitness,
   type LocalBackupUiRestoreMarker,
   type LocalBackupUiRestoreStage,
 } from './local-backup-ui-restore-types';
@@ -54,6 +55,13 @@ export interface LocalBackupUiRestoreStageOperationContext {
     source: LocalBackupUiRestoreWriterSource,
     write: () => Promise<T>,
   ): Promise<T>;
+  /**
+   * Durably persist the planned authority witness through the ownership-gated journal transition.
+   * Used BEFORE a forward snapshot commit so a crash cannot lose the planned candidate lineage.
+   * Optional in the seam so authority-less/legacy harnesses stay valid; the stage service still
+   * fails closed when a live durable lineage exists and this hook is unavailable.
+   */
+  persistAuthorityWitness?(witness: LocalBackupUiRestoreAuthorityWitness): Promise<void>;
 }
 
 export interface LocalBackupUiRestoreStageOperations {
@@ -156,7 +164,48 @@ function createOperationContext(
     marker: () => runtime.marker(),
     checkpoint: () => checkpoint(runtime),
     runWriterMutation: (source, write) => runtime.runWriterMutation(source, write),
+    persistAuthorityWitness: witness => persistAuthorityWitness(runtime, witness),
   };
+}
+
+async function persistAuthorityWitness(
+  runtime: LocalBackupUiRestoreProtocolRuntime,
+  witness: LocalBackupUiRestoreAuthorityWitness,
+): Promise<void> {
+  await checkpoint(runtime);
+  const persisted = await runtime.transition(current => {
+    if (current.state !== 'restoring' && current.state !== 'rolling-back') {
+      throw new LocalBackupUiRestoreOwnershipLostError('restore marker is not writable for a witness');
+    }
+    return { ...current, authorityWitness: cloneWitness(witness) };
+  });
+  if (
+    persisted.authorityWitness?.rollbackCandidateId !== witness.rollbackCandidateId
+    || persisted.authorityWitness?.plannedForwardCandidateId !== witness.plannedForwardCandidateId
+    || !sameCapturedCurrent(persisted.authorityWitness.beforeCurrent, witness.beforeCurrent)
+  ) {
+    throw new LocalBackupUiRestoreOwnershipLostError('restore witness was not persisted verbatim');
+  }
+}
+
+function cloneWitness(witness: LocalBackupUiRestoreAuthorityWitness): LocalBackupUiRestoreAuthorityWitness {
+  return {
+    rollbackCandidateId: witness.rollbackCandidateId,
+    beforeCurrent: witness.beforeCurrent === null
+      ? null
+      : { candidateId: witness.beforeCurrent.candidateId, ordinal: witness.beforeCurrent.ordinal },
+    ...(witness.plannedForwardCandidateId === undefined
+      ? {}
+      : { plannedForwardCandidateId: witness.plannedForwardCandidateId }),
+  };
+}
+
+function sameCapturedCurrent(
+  left: LocalBackupUiRestoreAuthorityWitness['beforeCurrent'],
+  right: LocalBackupUiRestoreAuthorityWitness['beforeCurrent'],
+): boolean {
+  if (left === null || right === null) return left === right;
+  return left.candidateId === right.candidateId && left.ordinal === right.ordinal;
 }
 
 async function checkpoint(runtime: LocalBackupUiRestoreProtocolRuntime): Promise<void> {

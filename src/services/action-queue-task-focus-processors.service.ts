@@ -124,61 +124,63 @@ export class ActionQueueTaskFocusProcessorsService {
     );
   }
 
-  private hasConflictingOwnerHints(
+  private async hasConflictingOwnerHints(
     action: QueuedAction,
     actionType: string,
+    processorContext: QueueProcessorContext | undefined,
     ...candidates: Array<string | null | undefined>
-  ): boolean {
+  ): Promise<boolean | undefined> {
     const ownerHints = [...new Set(candidates.filter((candidate): candidate is string =>
       typeof candidate === 'string' && candidate.length > 0
     ))];
     if (ownerHints.length <= 1) {
-      return false;
+      return undefined;
     }
 
-    this.quarantineLegacyQueueAction(
+    return await this.quarantineLegacyQueueAction(
       action,
-      `${actionType} 队列 owner 元数据冲突 (${ownerHints.join(' vs ')})，已转入失败记录`
+      `${actionType} 队列 owner 元数据冲突 (${ownerHints.join(' vs ')})，已转入失败记录`,
+      processorContext,
     );
-    return true;
   }
 
-  private shouldStopUserScopedQueueAction(
+  private async shouldStopUserScopedQueueAction(
     action: QueuedAction,
     currentUserId: string,
     actionType: string,
     sourceUserId: string | null,
-  ): boolean {
+    processorContext?: QueueProcessorContext,
+  ): Promise<boolean | undefined> {
     if (currentUserId === AUTH_CONFIG.LOCAL_MODE_USER_ID) {
       this.logger.warn(`${actionType} 跳过：本地模式不进入云端队列`);
       return true;
     }
 
     if (sourceUserId === AUTH_CONFIG.LOCAL_MODE_USER_ID) {
-      this.quarantineLegacyQueueAction(
+      return await this.quarantineLegacyQueueAction(
         action,
-        `${actionType} legacy local-user 队列项禁止自动上云，请人工确认后重试`
+        `${actionType} legacy local-user 队列项禁止自动上云，请人工确认后重试`,
+        processorContext,
       );
-      return true;
     }
 
     if (!sourceUserId) {
-      this.quarantineLegacyQueueAction(
+      return await this.quarantineLegacyQueueAction(
         action,
-        `${actionType} legacy 队列项缺少来源元数据，无法安全判断归属，已转入失败记录`
+        `${actionType} legacy 队列项缺少来源元数据，无法安全判断归属，已转入失败记录`,
+        processorContext,
       );
-      return true;
     }
 
     if (sourceUserId !== currentUserId) {
-      this.quarantineLegacyQueueAction(
+      return await this.quarantineLegacyQueueAction(
         action,
-        `${actionType} 队列来源用户 ${sourceUserId} 与当前账号 ${currentUserId} 不匹配，已转入失败记录`
+        `${actionType} 队列来源用户 ${sourceUserId} 与当前账号 ${currentUserId} 不匹配，已转入失败记录`,
+        processorContext,
       );
-      return true;
     }
 
-    return false;
+    return undefined;
   }
 
   private setupTaskProcessors(): void {
@@ -190,8 +192,8 @@ export class ActionQueueTaskFocusProcessorsService {
       return this.processTaskUpsert(action, 'task:update', context);
     });
 
-    this.actionQueue.registerProcessor('task:delete', async (action) => {
-      return this.processTaskDelete(action);
+    this.actionQueue.registerProcessor('task:delete', async (action, context) => {
+      return this.processTaskDelete(action, context);
     });
   }
 
@@ -210,7 +212,8 @@ export class ActionQueueTaskFocusProcessorsService {
     const leaseSignal = context?.leaseSignal;
     if ((!leaseSignal || leaseSignal.aborted) && typeof payload.sourceUserId === 'string') return this.deferTaskReplay(actionType, payload);
     const mutationType = actionType === 'task:create' ? 'create' : 'update';
-    if (this.shouldStopTaskMutation(action, userId, payload, mutationType)) return true;
+    const stop = await this.shouldStopTaskMutation(action, userId, payload, mutationType, context);
+    if (stop !== undefined) return stop;
     if (!leaseSignal || leaseSignal.aborted) return this.deferTaskReplay(actionType, payload);
     const isFenceCurrent = this.createTaskReplayFence(action, payload, userId, context!);
     if (!isFenceCurrent()) return this.deferTaskReplay(actionType, payload);
@@ -388,15 +391,19 @@ export class ActionQueueTaskFocusProcessorsService {
     return tasks.map(task => task.id === localTask.id ? localTask : task);
   }
 
-  private async processTaskDelete(action: QueuedAction): Promise<ActionQueueProcessorResult> {
+  private async processTaskDelete(
+    action: QueuedAction,
+    context?: QueueProcessorContext,
+  ): Promise<ActionQueueProcessorResult> {
     const payload = action.payload as TaskDeletePayload;
     const userId = this.authService.currentUserId();
     if (!userId) {
       this.logger.warn('task:delete 延后：用户认证状态尚未就绪');
       return this.actionQueue.deferRetry(buildAuthPendingRetryError('task:delete', payload.taskId));
     }
-    if (this.shouldStopTaskDelete(action, userId, payload)) {
-      return true;
+    const stop = await this.shouldStopTaskDelete(action, userId, payload, context);
+    if (stop !== undefined) {
+      return stop;
     }
 
     try {
@@ -429,12 +436,13 @@ export class ActionQueueTaskFocusProcessorsService {
     }
   }
 
-  private shouldStopTaskMutation(
+  private async shouldStopTaskMutation(
     action: QueuedAction,
     userId: string,
     payload: TaskPayload,
-    actionType: 'create' | 'update'
-  ): boolean {
+    actionType: 'create' | 'update',
+    processorContext?: QueueProcessorContext,
+  ): Promise<boolean | undefined> {
     if (userId === AUTH_CONFIG.LOCAL_MODE_USER_ID) {
       this.logger.warn(`task:${actionType} 跳过：本地模式不进入云端队列`, {
         taskId: payload.task.id,
@@ -444,19 +452,19 @@ export class ActionQueueTaskFocusProcessorsService {
     }
 
     if (payload.sourceUserId === AUTH_CONFIG.LOCAL_MODE_USER_ID) {
-      this.quarantineLegacyQueueAction(
+      return await this.quarantineLegacyQueueAction(
         action,
-        `task:${actionType} legacy local-user 队列项禁止自动上云，请人工确认后重试`
+        `task:${actionType} legacy local-user 队列项禁止自动上云，请人工确认后重试`,
+        processorContext,
       );
-      return true;
     }
 
     if (payload.sourceUserId && payload.sourceUserId !== userId) {
-      this.quarantineLegacyQueueAction(
+      return await this.quarantineLegacyQueueAction(
         action,
-        `task:${actionType} 队列来源用户 ${payload.sourceUserId} 与当前账号 ${userId} 不匹配，已转入失败记录`
+        `task:${actionType} 队列来源用户 ${payload.sourceUserId} 与当前账号 ${userId} 不匹配，已转入失败记录`,
+        processorContext,
       );
-      return true;
     }
 
     const currentProject = this.projectState.getProject(payload.projectId);
@@ -469,30 +477,38 @@ export class ActionQueueTaskFocusProcessorsService {
     }
 
     if (typeof payload.sourceUserId !== 'string') {
-      this.quarantineLegacyQueueAction(
+      return await this.quarantineLegacyQueueAction(
         action,
-        `task:${actionType} legacy 队列项缺少来源元数据，无法安全判断归属，已转入失败记录`
+        `task:${actionType} legacy 队列项缺少来源元数据，无法安全判断归属，已转入失败记录`,
+        processorContext,
       );
-      return true;
     }
 
-    return this.shouldQuarantineMissingTaskWriteIntent(action, actionType, payload);
+    return await this.shouldQuarantineMissingTaskWriteIntent(
+      action, actionType, payload, processorContext,
+    );
   }
 
-  private shouldQuarantineMissingTaskWriteIntent(
+  private async shouldQuarantineMissingTaskWriteIntent(
     action: QueuedAction,
     actionType: 'create' | 'update',
     payload: TaskPayload,
-  ): boolean {
-    if (actionType !== 'update' || payload.writeIntent) return false;
-    this.quarantineLegacyQueueAction(
+    processorContext?: QueueProcessorContext,
+  ): Promise<boolean | undefined> {
+    if (actionType !== 'update' || payload.writeIntent) return undefined;
+    return await this.quarantineLegacyQueueAction(
       action,
       'task:update legacy 队列项缺少 writeIntent，禁止猜测为 full upsert，已转入失败记录',
+      processorContext,
     );
-    return true;
   }
 
-  private shouldStopTaskDelete(action: QueuedAction, userId: string, payload: TaskDeletePayload): boolean {
+  private async shouldStopTaskDelete(
+    action: QueuedAction,
+    userId: string,
+    payload: TaskDeletePayload,
+    processorContext?: QueueProcessorContext,
+  ): Promise<boolean | undefined> {
     if (userId === AUTH_CONFIG.LOCAL_MODE_USER_ID) {
       this.logger.warn('task:delete 跳过：本地模式不进入云端队列', {
         taskId: payload.taskId,
@@ -502,19 +518,19 @@ export class ActionQueueTaskFocusProcessorsService {
     }
 
     if (payload.sourceUserId === AUTH_CONFIG.LOCAL_MODE_USER_ID) {
-      this.quarantineLegacyQueueAction(
+      return await this.quarantineLegacyQueueAction(
         action,
-        'task:delete legacy local-user 队列项禁止自动上云，请人工确认后重试'
+        'task:delete legacy local-user 队列项禁止自动上云，请人工确认后重试',
+        processorContext,
       );
-      return true;
     }
 
     if (payload.sourceUserId && payload.sourceUserId !== userId) {
-      this.quarantineLegacyQueueAction(
+      return await this.quarantineLegacyQueueAction(
         action,
-        `task:delete 队列来源用户 ${payload.sourceUserId} 与当前账号 ${userId} 不匹配，已转入失败记录`
+        `task:delete 队列来源用户 ${payload.sourceUserId} 与当前账号 ${userId} 不匹配，已转入失败记录`,
+        processorContext,
       );
-      return true;
     }
 
     const currentProject = this.projectState.getProject(payload.projectId);
@@ -527,14 +543,14 @@ export class ActionQueueTaskFocusProcessorsService {
     }
 
     if (typeof payload.sourceUserId !== 'string') {
-      this.quarantineLegacyQueueAction(
+      return await this.quarantineLegacyQueueAction(
         action,
-        'task:delete legacy 队列项缺少来源元数据，无法安全判断归属，已转入失败记录'
+        'task:delete legacy 队列项缺少来源元数据，无法安全判断归属，已转入失败记录',
+        processorContext,
       );
-      return true;
     }
 
-    return false;
+    return undefined;
   }
 
   private setupPreferenceProcessors(): void {
@@ -553,13 +569,19 @@ export class ActionQueueTaskFocusProcessorsService {
         return true;
       }
 
-      if (this.hasConflictingOwnerHints(action, 'preference:update', payload.sourceUserId, payload.userId)) {
-        return true;
+      const conflict = await this.hasConflictingOwnerHints(
+        action, 'preference:update', context, payload.sourceUserId, payload.userId,
+      );
+      if (conflict !== undefined) {
+        return conflict;
       }
 
       const sourceUserId = resolveActionSourceUserId(payload.sourceUserId, payload.userId);
-      if (this.shouldStopUserScopedQueueAction(action, userId, 'preference:update', sourceUserId)) {
-        return true;
+      const stop = await this.shouldStopUserScopedQueueAction(
+        action, userId, 'preference:update', sourceUserId, context,
+      );
+      if (stop !== undefined) {
+        return stop;
       }
       if (!sourceUserId) {
         return false;
@@ -585,18 +607,50 @@ export class ActionQueueTaskFocusProcessorsService {
     });
   }
 
-  private quarantineLegacyQueueAction(action: QueuedAction, reason: string): void {
-    this.logger.warn('检测到需人工确认的离线队列项，已转入失败记录', {
+  private async quarantineLegacyQueueAction(
+    action: QueuedAction,
+    reason: string,
+    processorContext?: QueueProcessorContext,
+  ): Promise<boolean> {
+    const ownerUserId = this.authService.currentUserId();
+    if (!ownerUserId) {
+      this.logger.warn('离线队列项隔离延后：用户认证状态尚未就绪', { actionId: action.id, reason });
+      return false;
+    }
+
+    this.logger.warn('检测到需人工确认的离线队列项，正在持久化转入失败记录', {
       actionId: action.id,
       entityType: action.entityType,
       entityId: action.entityId,
       reason,
     });
-    this.actionQueue.moveToDeadLetter(action, reason);
+    const status = await this.actionQueue.moveToDeadLetterDurably(
+      action,
+      reason,
+      () => this.isProcessorContextCurrent(processorContext)
+        && this.authService.currentUserId() === ownerUserId,
+    );
+    if (!this.isProcessorContextCurrent(processorContext)
+      || this.authService.currentUserId() !== ownerUserId) {
+      return false;
+    }
+    if (status !== 'dead-letter') {
+      this.logger.warn('离线队列项隔离未确认，保留原队列等待重试', {
+        actionId: action.id, reason, status,
+      });
+      return false;
+    }
+
     if (!this.legacyQueueWarningShown) {
       this.legacyQueueWarningShown = true;
       this.toast.warning('检测到待确认的离线变更', '旧版或跨账号的队列项已转入失败记录，请确认后再重试');
     }
+    return true;
+  }
+
+  private isProcessorContextCurrent(processorContext?: QueueProcessorContext): boolean {
+    return processorContext?.leaseSignal?.aborted !== true
+      && processorContext?.isCurrent?.() !== false;
   }
 
   private setupFocusConsoleProcessors(): void {
@@ -640,8 +694,11 @@ export class ActionQueueTaskFocusProcessorsService {
     }
 
     const sourceUserId = resolveActionSourceUserId(payload.sourceUserId, payload.record.userId);
-    if (this.shouldStopFocusConsoleAction(action, userId, actionType, sourceUserId, payload.record.userId)) {
-      return true;
+    const focusStop = await this.shouldStopFocusConsoleAction(
+      action, userId, actionType, sourceUserId, payload.record.userId, context,
+    );
+    if (focusStop !== undefined) {
+      return focusStop;
     }
     if (!sourceUserId) {
       return false;
@@ -682,8 +739,11 @@ export class ActionQueueTaskFocusProcessorsService {
     }
 
     const sourceUserId = resolveActionSourceUserId(payload.sourceUserId, payload.userId);
-    if (this.shouldStopFocusConsoleAction(action, userId, actionType, sourceUserId, payload.userId)) {
-      return true;
+    const routineTaskStop = await this.shouldStopFocusConsoleAction(
+      action, userId, actionType, sourceUserId, payload.userId, context,
+    );
+    if (routineTaskStop !== undefined) {
+      return routineTaskStop;
     }
     if (!sourceUserId) {
       return false;
@@ -732,8 +792,11 @@ export class ActionQueueTaskFocusProcessorsService {
     }
 
     const sourceUserId = resolveActionSourceUserId(payload.sourceUserId, payload.completion.userId);
-    if (this.shouldStopFocusConsoleAction(action, userId, actionType, sourceUserId, payload.completion.userId)) {
-      return true;
+    const completionStop = await this.shouldStopFocusConsoleAction(
+      action, userId, actionType, sourceUserId, payload.completion.userId, context,
+    );
+    if (completionStop !== undefined) {
+      return completionStop;
     }
     if (!sourceUserId) {
       return false;
@@ -752,15 +815,23 @@ export class ActionQueueTaskFocusProcessorsService {
     }
   }
 
-  private shouldStopFocusConsoleAction(
+  private async shouldStopFocusConsoleAction(
     action: QueuedAction,
     userId: string,
     actionType: string,
     sourceUserId: string | null,
     payloadUserId?: string,
-  ): boolean {
-    return this.hasConflictingOwnerHints(action, actionType, sourceUserId, payloadUserId)
-      || this.shouldStopUserScopedQueueAction(action, userId, actionType, sourceUserId);
+    processorContext?: QueueProcessorContext,
+  ): Promise<boolean | undefined> {
+    const conflict = await this.hasConflictingOwnerHints(
+      action, actionType, processorContext, sourceUserId, payloadUserId,
+    );
+    if (conflict !== undefined) {
+      return conflict;
+    }
+    return await this.shouldStopUserScopedQueueAction(
+      action, userId, actionType, sourceUserId, processorContext,
+    );
   }
 
   private resolveFocusConsoleResult(

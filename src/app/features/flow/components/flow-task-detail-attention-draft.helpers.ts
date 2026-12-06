@@ -1,13 +1,13 @@
 import { computed, signal } from '@angular/core';
 import type { Task, TaskAttentionDraftItem } from '../../../../models';
 import {
+  createEmptyTaskAttentionDraftRow,
   taskAttentionDraftItemsToText,
   taskAttentionMetaToDraftItems,
   taskAttentionTextToDraftItems,
 } from '../../../../utils/task-sidecar';
 
 const MAX_COLLAPSED_ATTENTION_ROWS = 3;
-const EMPTY_ATTENTION_DRAFT_ROW: TaskAttentionDraftItem = { text: '', level: 'info', done: false };
 
 export interface VisibleAttentionDraftRow {
   item: TaskAttentionDraftItem;
@@ -49,13 +49,13 @@ export function updateAttentionDraftRow(
   value: string,
 ): TaskAttentionDraftItem[] {
   const nextRows = [...rows];
-  while (nextRows.length <= index) nextRows.push({ ...EMPTY_ATTENTION_DRAFT_ROW });
-  nextRows[index] = { ...nextRows[index], text: value };
+  while (nextRows.length <= index) nextRows.push(createEmptyTaskAttentionDraftRow());
+  nextRows[index] = { ...nextRows[index], id: nextRows[index].id || crypto.randomUUID(), text: value };
   return nextRows;
 }
 
 export function appendEmptyAttentionDraftRow(rows: readonly TaskAttentionDraftItem[]): TaskAttentionDraftItem[] {
-  return [...rows, { ...EMPTY_ATTENTION_DRAFT_ROW }];
+  return [...rows, createEmptyTaskAttentionDraftRow()];
 }
 
 export function removeAttentionDraftRowAt(

@@ -59,6 +59,90 @@ function createService() {
 }
 
 describe('ConnectionSyncRpcResultHandlerService', () => {
+
+  it.each(['applied', 'idempotent-replay'] as const)(
+    'keeps fully applied %s responses successful',
+    async status => {
+      const { service } = createService();
+      const connection = createConnection();
+      const normalizeUpdatedAt = vi.fn();
+      const enqueueRetry = vi.fn();
+      const result: SyncRpcResult = {
+        status,
+        serverUpdatedAt: '2026-06-27T01:00:00.000Z',
+        raw: null,
+      };
+
+      await expect(service.handleConnectionSyncRpcResult(
+        result, connection, 'project-1', false, 'user-1', {
+          discardInvalid: vi.fn(), enqueueRetry, normalizeUpdatedAt,
+        },
+      )).resolves.toBe(true);
+      expect(normalizeUpdatedAt).toHaveBeenCalledWith('project-1', connection, result.serverUpdatedAt);
+      expect(enqueueRetry).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['applied', 'idempotent-replay'] as const)(
+    'does not acknowledge stale %s payloads or advance their local version',
+    async status => {
+      const { service } = createService();
+      const connection = createConnection();
+      const originalConnection = { ...connection };
+      const normalizeUpdatedAt = vi.fn();
+      const discardInvalid = vi.fn();
+      const enqueueRetry = vi.fn().mockResolvedValue(true);
+      const result: SyncRpcResult = {
+        status,
+        stalePayload: true,
+        serverUpdatedAt: '2026-06-27T01:00:00.000Z',
+        raw: null,
+      };
+
+      await expect(service.handleConnectionSyncRpcResult(
+        result, connection, 'project-1', false, 'user-1', {
+          discardInvalid, enqueueRetry, normalizeUpdatedAt,
+        },
+      )).resolves.toBe(false);
+      expect(normalizeUpdatedAt).not.toHaveBeenCalled();
+      expect(discardInvalid).not.toHaveBeenCalled();
+      expect(connection).toEqual(originalConnection);
+      expect(enqueueRetry).toHaveBeenCalledWith(originalConnection, 'project-1', 'user-1');
+    },
+  );
+
+  it.each(['applied', 'idempotent-replay'] as const)(
+    'preserves local conflict evidence for stale %s retry results',
+    async status => {
+      const { service } = createService();
+      const connection = createConnection();
+      const originalConnection = { ...connection };
+      const normalizeUpdatedAt = vi.fn();
+      const enqueueRetry = vi.fn();
+      const result: SyncRpcResult = {
+        status,
+        stalePayload: true,
+        serverUpdatedAt: '2026-06-27T01:00:00.000Z',
+        raw: null,
+      };
+
+      await expect(service.handleConnectionSyncRpcResult(
+        result, connection, 'project-1', true, 'user-1', {
+          discardInvalid: vi.fn(), enqueueRetry, normalizeUpdatedAt,
+        },
+      )).rejects.toSatisfy((error: unknown) => {
+        if (!(error instanceof PermanentFailureError)) return false;
+        const originalError = error.originalError as { code?: string; details?: unknown } | undefined;
+        const details = originalError?.details as Record<string, unknown> | undefined;
+        return originalError?.code === 'CONNECTION_REMOTE_NEWER'
+          && details?.['remoteUpdatedAt'] === result.serverUpdatedAt
+          && JSON.stringify(details?.['localConnection']) === JSON.stringify(originalConnection);
+      });
+      expect(connection).toEqual(originalConnection);
+      expect(normalizeUpdatedAt).not.toHaveBeenCalled();
+      expect(enqueueRetry).not.toHaveBeenCalled();
+    },
+  );
   it('does not requeue connection writes after sync RPC rejects the client protocol version', async () => {
     const { service, syncStateService } = createService();
     const enqueueRetry = vi.fn().mockResolvedValue(true);

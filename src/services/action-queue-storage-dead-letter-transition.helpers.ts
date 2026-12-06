@@ -1,4 +1,6 @@
 import type { DeadLetterItem, QueuedAction } from './action-queue.types';
+import { canonicalizePersistedValue, hasExactActionIdentity } from './action-queue-identity.helpers';
+import { getDeadLetterRecoveryDigest } from './queue-backup-deadletter-write.helpers';
 import { isSyncOperationId } from '../utils/sync-operation-id';
 
 export function buildDeadLetterRetryAction(
@@ -18,7 +20,13 @@ export function buildDeadLetterRetryAction(
 }
 
 export function upsertDeadLetterRetryAction(queue: QueuedAction[], action: QueuedAction): QueuedAction[] {
-  return [...queue.filter(queuedAction => queuedAction.id !== action.id), action];
+  const collisions = queue.filter(candidate => candidate.id === action.id || candidate.operationId === action.operationId);
+  if (collisions.some(candidate => !hasExactActionIdentity(candidate, action)
+    || candidate.timestamp !== action.timestamp || candidate.localCommittedAt !== action.localCommittedAt
+    || canonicalizePersistedValue(candidate.localHandoff) !== canonicalizePersistedValue(action.localHandoff))) {
+    throw new Error('Dead-letter retry collides with a different pending operation');
+  }
+  return collisions.length > 0 ? queue : [...queue, action];
 }
 
 export function buildDeadLetterItem(
@@ -35,4 +43,27 @@ export function buildDeadLetterItem(
     failedAt: createFailedAt(),
     reason,
   };
+}
+
+/** Complete observed evidence, not action id alone, authorizes a view removal. */
+export function removeObservedDeadLetters(
+  current: DeadLetterItem[], observed: readonly DeadLetterItem[], ownerUserId: string,
+): DeadLetterItem[] {
+  const digests = new Set(observed.map(item => getDeadLetterRecoveryDigest(ownerUserId, item)));
+  return current.filter(item => !digests.has(getDeadLetterRecoveryDigest(ownerUserId, item)));
+}
+
+/** Failed optimistic removals remain visible without overwriting concurrent new evidence. */
+export function recoverUnconfirmedDeadLetters(
+  current: DeadLetterItem[], observed: readonly DeadLetterItem[], ownerUserId: string,
+  acknowledged: ReadonlySet<string>,
+): DeadLetterItem[] {
+  const seen = new Set(current.map(item => getDeadLetterRecoveryDigest(ownerUserId, item)));
+  const missing = observed.filter(item => {
+    const digest = getDeadLetterRecoveryDigest(ownerUserId, item);
+    if (seen.has(digest) || acknowledged.has(digest)) return false;
+    seen.add(digest);
+    return true;
+  });
+  return [...missing, ...current];
 }

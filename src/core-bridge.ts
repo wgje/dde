@@ -28,6 +28,8 @@ export { SessionManagerService } from './app/core/services/sync/session-manager.
 // ProjectDataService — 被 parking 轻量停泊任务加载、delta-sync-coordinator 使用
 export { ProjectDataService } from './app/core/services/sync/project-data.service';
 export type {
+  ParkedTaskCacheCheckpointOptions,
+  ParkedTaskCacheCheckpointResult,
   ParkedTaskCacheSaveOptions,
   ParkedTaskDeltaResult,
   ParkedTaskRemoval,

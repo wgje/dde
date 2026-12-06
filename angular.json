@@ -83,7 +83,8 @@
         "serve": {
           "builder": "@angular/build:dev-server",
           "options": {
-            "hmr": false
+            "hmr": true,
+            "allowedHosts": ["localhost", "127.0.0.1"]
           },
           "configurations": {
             "production": {

@@ -324,7 +324,8 @@ export class TextViewComponent implements OnInit, OnDestroy {
 
   onDragStart(data: { event: DragEvent; task: Task }) {
     const { event, task } = data;
-    this.dragDropService.startDrag(task);
+    const sourceStage = this.ops.displayStageForTask(task.id, task.stage);
+    this.dragDropService.startDrag(task, sourceStage);
     if (event.dataTransfer) {
       writeTaskDragPayload(event.dataTransfer, {
         v: 1,
@@ -337,7 +338,7 @@ export class TextViewComponent implements OnInit, OnDestroy {
       event.dataTransfer.effectAllowed = 'move';
     }
     
-    const container = this.ops.resolveAutoScrollContainer(task.stage, event.clientY);
+    const container = this.ops.resolveAutoScrollContainer(sourceStage, event.clientY);
     if (container) {
       this.dragDropService.startAutoScroll(container, event.clientY);
     }
@@ -477,9 +478,8 @@ export class TextViewComponent implements OnInit, OnDestroy {
   private async moveStageDropTask(task: Task, stageNumber: number): Promise<boolean> {
     const dropInfo = this.dragDropService.dropTargetInfo();
     const beforeTaskId = dropInfo?.beforeTaskId ?? null;
-    const inferredParentId = this.ops.inferParentIdForDrop(stageNumber, beforeTaskId);
-
-    const result = await this.taskOpsAdapter.moveTaskToStage(task.id, stageNumber, beforeTaskId, inferredParentId);
+    const destination = this.ops.resolveCanonicalStageDrop(stageNumber, beforeTaskId, task.id);
+    const result = await this.taskOpsAdapter.moveTaskToStage(task.id, destination.stage, beforeTaskId, destination.parentId);
 
     if (isFailure(result)) {
       this.ops.onAttachmentError(`无法将任务移动到阶段 ${stageNumber}：${getErrorMessage(result.error)}`);
@@ -496,7 +496,7 @@ export class TextViewComponent implements OnInit, OnDestroy {
     const { event, task } = data;
     if (event.touches.length !== 1) return;
     const touch = event.touches[0];
-    this.dragDropService.startTouchDrag(task, touch, () => {}, { gestureMode: data.gestureMode });
+    this.dragDropService.startTouchDrag(task, touch, () => {}, { gestureMode: data.gestureMode, sourceStage: this.ops.displayStageForTask(task.id, task.stage) });
     this.addGlobalTouchMoveListener();
   }
   
@@ -505,7 +505,7 @@ export class TextViewComponent implements OnInit, OnDestroy {
     if (event.touches.length !== 1) return;
     if (!task || (this.selectedTaskId() === task.id && data.gestureMode !== 'handle')) return;
     const touch = event.touches[0];
-    this.dragDropService.startTouchDrag(task, touch, () => {}, { gestureMode: data.gestureMode });
+    this.dragDropService.startTouchDrag(task, touch, () => {}, { gestureMode: data.gestureMode, sourceStage: this.ops.displayStageForTask(task.id, task.stage) });
     this.addGlobalTouchMoveListener();
   }
   
@@ -726,8 +726,8 @@ export class TextViewComponent implements OnInit, OnDestroy {
     }
 
     if (targetStage !== null) {
-      const inferredParentId = this.ops.inferParentIdForDrop(targetStage, targetBeforeId ?? null);
-      const result = await this.taskOpsAdapter.moveTaskToStage(task.id, targetStage, targetBeforeId, inferredParentId);
+      const destination = this.ops.resolveCanonicalStageDrop(targetStage, targetBeforeId ?? null, task.id);
+      const result = await this.taskOpsAdapter.moveTaskToStage(task.id, destination.stage, targetBeforeId, destination.parentId);
       if (isFailure(result)) {
         onFailure(`无法将任务移动到阶段 ${targetStage}：${getErrorMessage(result.error)}`);
       }

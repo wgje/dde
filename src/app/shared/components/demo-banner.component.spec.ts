@@ -4,6 +4,8 @@ import { signal } from '@angular/core';
 import { DemoBannerComponent } from './demo-banner.component';
 import { AuthService } from '../../../services/auth.service';
 import { AUTH_CONFIG } from '../../../config';
+import { DemoWorkspaceService } from '../../../services/demo-workspace.service';
+import { WorkspaceModalCoordinatorService } from '../../../services/workspace-modal-coordinator.service';
 import { LOCAL_MODE_CHANGED_EVENT } from '../../../services/guards/auth.guard';
 
 describe('DemoBannerComponent', () => {
@@ -16,6 +18,8 @@ describe('DemoBannerComponent', () => {
     TestBed.configureTestingModule({
       imports: [DemoBannerComponent],
       providers: [
+        { provide: DemoWorkspaceService, useValue: { mode: 'disabled', isEnabled: () => false, isDevelopmentPreviewAvailable: () => false } },
+        { provide: WorkspaceModalCoordinatorService, useValue: {} },
         {
           provide: AuthService,
           useValue: {
@@ -45,5 +49,24 @@ describe('DemoBannerComponent', () => {
 
     expect(styles).toContain('[data-color-mode="dark"]');
     expect(styles).not.toContain('.dark .demo-banner');
+  });
+
+  it('开发演示只显示紧凑目录入口，示例列表不占用工作区', () => {
+    TestBed.resetTestingModule();
+    localStorage.clear();
+    TestBed.configureTestingModule({
+      imports: [DemoBannerComponent],
+      providers: [
+        { provide: DemoWorkspaceService, useValue: { mode: 'demo', isEnabled: () => true, isDevelopmentPreviewAvailable: () => true, openRealWorkspace: () => {}, reset: async () => {}, openFocusExample: () => {} } },
+        { provide: WorkspaceModalCoordinatorService, useValue: { openSettings: () => {}, openDashboard: () => {}, openTrashModal: () => {} } },
+        { provide: AuthService, useValue: { currentUserId: signal<string | null>(null) } },
+      ],
+    });
+    const compactFixture = TestBed.createComponent(DemoBannerComponent);
+    compactFixture.detectChanges();
+    expect(compactFixture.nativeElement.querySelector('app-demo-preview-panel')).not.toBeNull();
+    expect(compactFixture.nativeElement.querySelector('[data-testid="demo-preview-launcher"]')).not.toBeNull();
+    expect(compactFixture.nativeElement.querySelector('[role="dialog"]')).toBeNull();
+    expect(compactFixture.nativeElement.querySelector('.examples')).toBeNull();
   });
 });

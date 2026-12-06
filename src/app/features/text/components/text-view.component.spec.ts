@@ -33,6 +33,21 @@ describe('text-view.component.ts', () => {
     TestBed.resetTestingModule();
   });
 
+  it.each(['mouse','touch'])('passes canonical archive drop topology to the adapter for %s', async kind => {
+    const moveTaskToStage=vi.fn().mockResolvedValue({ok:true,value:undefined});
+    const resolveCanonicalStageDrop=vi.fn(()=>({stage:2,parentId:'hidden-parent'}));
+    const component=Object.assign(Object.create(TextViewComponent.prototype),{
+      dragDropService:{dropTargetInfo:()=>({beforeTaskId:'visible-sibling'})},
+      ops:{resolveCanonicalStageDrop,onAttachmentError:vi.fn()},
+      injector:{get:()=>({moveTaskToStage})},stagesRef:{expandStage:vi.fn()},
+    });
+    const task={id:'dragged',stage:3};
+    if(kind==='mouse') await component.moveStageDropTask(task,1);
+    else await component.applyTouchDropResult({task,targetStage:1,targetBeforeId:'visible-sibling',wasDragging:true},vi.fn());
+    expect(resolveCanonicalStageDrop).toHaveBeenCalledWith(1,'visible-sibling','dragged');
+    expect(moveTaskToStage).toHaveBeenCalledWith('dragged',2,'visible-sibling','hidden-parent');
+  });
+
   it('项目切换 effect 不应订阅子组件编辑态并在用户进入编辑时再次重置', () => {
     const childEditMode = signal(false);
     const resetEditState = vi.fn(() => {
@@ -128,7 +143,7 @@ describe('text-view.component.ts', () => {
     const source = readFileSync(sourcePath, 'utf8');
 
     expect(source).toContain('gestureMode: data.gestureMode');
-    expect(source.match(/startTouchDrag\(task, touch, \(\) => \{}, \{ gestureMode: data\.gestureMode \}\)/g)?.length).toBe(2);
+    expect(source.match(/startTouchDrag\(task, touch, \(\) => \{}, \{ gestureMode: data\.gestureMode, sourceStage: this\.ops\.displayStageForTask\(task\.id, task\.stage\) \}\)/g)?.length).toBe(2);
   });
 
   it('应允许选中任务通过移动端显式手柄发起触摸拖拽', () => {

@@ -211,6 +211,7 @@ describe('ParkingService', () => {
       nextCursor: null as string | null,
     })),
     saveParkedTasksCache: vi.fn(async () => {}),
+    saveParkedTasksCacheCheckpoint: vi.fn(async () => ({ status: 'saved', cursor: null })),
   };
 
   const setVisibilityState = (state: DocumentVisibilityState): void => {
@@ -323,6 +324,9 @@ describe('ParkingService', () => {
     resetBrowserNetworkSuspensionTrackingForTests();
     setVisibilityState('visible');
     localStorage.removeItem(PARKING_CONFIG.SNAPSHOT_DRAFT_KEY);
+    // Restore timer spies before uninstalling the fake clock; otherwise later
+    // automatic spy restoration can resurrect an already-uninstalled clock.
+    vi.restoreAllMocks();
     vi.useRealTimers();
     TestBed.resetTestingModule();
   });

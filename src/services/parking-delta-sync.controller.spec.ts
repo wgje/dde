@@ -27,9 +27,10 @@ describe('ParkingDeltaSyncController', () => {
     expect(saveParkedTasksCache).toHaveBeenCalledWith('owner-a', {
       entries: [],
       cursor: 'full-rebuild-cursor',
-    }, {
+    }, expect.objectContaining({
       retireLegacyOwnerlessCache: true,
-    });
+      isCurrent: expect.any(Function),
+    }));
   });
 
   it('does not request legacy retirement for an incremental save', async () => {
@@ -53,8 +54,8 @@ describe('ParkingDeltaSyncController', () => {
     expect(saveParkedTasksCache).toHaveBeenCalledWith('owner-a', {
       entries: [{ task: remoteTask, projectId: 'project-1' }],
       cursor: 'next-cursor',
-    });
-    expect(saveParkedTasksCache.mock.calls[0]).toHaveLength(2);
+    }, expect.objectContaining({ isCurrent: expect.any(Function) }));
+    expect(saveParkedTasksCache.mock.calls[0]).toHaveLength(3);
   });
 
   it('does not request legacy retirement when a full rebuild is incomplete', async () => {
@@ -78,8 +79,8 @@ describe('ParkingDeltaSyncController', () => {
     expect(saveParkedTasksCache).toHaveBeenCalledWith('owner-a', {
       entries: [{ task: remoteTask, projectId: 'project-1' }],
       cursor: null,
-    });
-    expect(saveParkedTasksCache.mock.calls[0]).toHaveLength(2);
+    }, expect.objectContaining({ isCurrent: expect.any(Function) }));
+    expect(saveParkedTasksCache.mock.calls[0]).toHaveLength(3);
   });
 
   it('does not request legacy retirement when the full rebuild fails', async () => {

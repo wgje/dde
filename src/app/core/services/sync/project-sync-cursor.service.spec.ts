@@ -195,6 +195,137 @@ describe('ProjectSyncCursorService', () => {
     await expect(staleLoad).resolves.toBeNull();
     expect(service.getProjectSyncCursor('project-1')).toEqual(ownerTwoCursor);
   });
+  it('does not start owner B delta queries with an owner A client acquired before the switch', async () => {
+    const { service, sessionManager, syncCursorPersistence } = createService();
+    const client = createKeysetPagedClient({ taskRows: [taskRow(1)], connectionRows: [], keysetFilters: { tasks: [], connections: [] } });
+    const pendingClient = createDeferred<never>();
+    service.getSupabaseClientHandler = () => pendingClient.promise;
+    syncCursorPersistence.loadProjectCursor.mockResolvedValue({ updatedAt: '2026-06-09T00:00:00.000Z', entityType: 'task', id: entityUuid('a',0) } as never);
+    const result = service.checkForDrift('project-1');
+    sessionManager.getRecentValidationSnapshot.mockReturnValue({ userId: 'user-2' });
+    pendingClient.resolve(client as never);
+    await expect(result).resolves.toEqual({ tasks: [], connections: [], nextCursor: null });
+    expect(client.from).not.toHaveBeenCalled();
+  });
+
+  it('does not publish owner A rows after a reset and A-to-B-to-A session transition', async () => {
+    const { service, sessionManager, sessionRuntimeReset } = createService();
+    const pendingRows = createDeferred<{ taskRows: TaskRow[]; connectionRows: ConnectionRow[] }>();
+    service.getSupabaseClientHandler = async () => ({} as never);
+    service.setLastSyncTime('project-1', '2026-06-09T00:00:00.000Z');
+    const loadRows = vi.spyOn(service as unknown as { loadDeltaRows(): Promise<{ taskRows: TaskRow[]; connectionRows: ConnectionRow[] }> }, 'loadDeltaRows').mockImplementation(() => pendingRows.promise);
+    const result = service.checkForDrift('project-1');
+    await vi.waitFor(() => expect(loadRows).toHaveBeenCalledOnce());
+    sessionManager.getRecentValidationSnapshot.mockReturnValue({ userId: 'user-2' });
+    sessionRuntimeReset.resetAll('owner-change');
+    sessionManager.getRecentValidationSnapshot.mockReturnValue({ userId: 'user-1' });
+    sessionRuntimeReset.resetAll('owner-change');
+    pendingRows.resolve({ taskRows: [taskRow(1)], connectionRows: [] });
+    await expect(result).resolves.toEqual({ tasks: [], connections: [], nextCursor: null });
+  });
+
+  it('a failed old-owner delta does not become a new-owner sync error', async () => {
+    const { service, sessionManager, sessionRuntimeReset } = createService();
+    const pendingRows = createDeferred<never>();
+    service.getSupabaseClientHandler = async () => ({} as never);
+    service.setLastSyncTime('project-1', '2026-06-09T00:00:00.000Z');
+    const loadRows = vi.spyOn(service as unknown as { loadDeltaRows(): Promise<never> }, 'loadDeltaRows').mockImplementation(() => pendingRows.promise);
+    const result = service.checkForDrift('project-1');
+    await vi.waitFor(() => expect(loadRows).toHaveBeenCalledOnce());
+    sessionManager.getRecentValidationSnapshot.mockReturnValue({ userId: 'user-2' });
+    sessionRuntimeReset.resetAll('owner-change');
+    pendingRows.reject(new Error('old owner network failure'));
+    await expect(result).resolves.toEqual({ tasks: [], connections: [], nextCursor: null });
+  });
+
+  it('a late persisted load cannot regress a newer committed cursor for the same owner', async () => {
+    const { service, syncCursorPersistence } = createService();
+    const pendingLoad = createDeferred<ProjectSyncCursor | null>();
+    const older: ProjectSyncCursor = { updatedAt: '2026-06-09T00:01:00.000Z', entityType: 'task', id: entityUuid('a',1) };
+    const newer: ProjectSyncCursor = { updatedAt: '2026-06-09T00:02:00.000Z', entityType: 'task', id: entityUuid('a',2) };
+    syncCursorPersistence.loadProjectCursor.mockImplementationOnce(() => pendingLoad.promise);
+    const load = service.ensureProjectSyncCursorLoaded('project-1');
+    await service.commitProjectSyncCursor('project-1', newer);
+    pendingLoad.resolve(older);
+    await expect(load).resolves.toEqual(newer);
+    expect(service.getProjectSyncCursor('project-1')).toEqual(newer);
+  });
+
+  it('does not query an owner A client when cursor loading outlives an owner switch', async () => {
+    const { service, sessionManager, syncCursorPersistence } = createService();
+    const pendingCursor = createDeferred<ProjectSyncCursor | null>();
+    const client = createKeysetPagedClient({ taskRows: [taskRow(1)], connectionRows: [], keysetFilters: { tasks: [], connections: [] } });
+    service.getSupabaseClientHandler = async () => client as never;
+    syncCursorPersistence.loadProjectCursor.mockImplementationOnce(() => pendingCursor.promise);
+    const result = service.checkForDrift('project-1');
+    await vi.waitFor(() => expect(syncCursorPersistence.loadProjectCursor).toHaveBeenCalledOnce());
+    sessionManager.getRecentValidationSnapshot.mockReturnValue({ userId: 'user-2' });
+    service.setLastSyncTime('project-1', '2026-06-09T00:00:00.000Z');
+    pendingCursor.resolve(null);
+    await expect(result).resolves.toEqual({ tasks: [], connections: [], nextCursor: null });
+    expect(client.from).not.toHaveBeenCalled();
+  });
+
+  it('an old client-acquisition error is ignored but the current session error remains observable', async () => {
+    const { service, sessionManager } = createService();
+    const pendingClient = createDeferred<never>();
+    service.getSupabaseClientHandler = () => pendingClient.promise;
+    const result = service.checkForDrift('project-1');
+    sessionManager.getRecentValidationSnapshot.mockReturnValue({ userId: 'user-2' });
+    pendingClient.reject(new Error('stale client failure'));
+    await expect(result).resolves.toEqual({ tasks: [], connections: [], nextCursor: null });
+    service.getSupabaseClientHandler = async () => { throw new Error('current client failure'); };
+    await expect(service.checkForDrift('project-1')).rejects.toThrow('current client failure');
+  });
+
+  it('a late null cursor load preserves a newer same-owner committed cursor', async () => {
+    const { service, syncCursorPersistence } = createService();
+    const pendingLoad = createDeferred<ProjectSyncCursor | null>();
+    const newer: ProjectSyncCursor = { updatedAt: '2026-06-09T00:02:00.000Z', entityType: 'task', id: entityUuid('a',2) };
+    syncCursorPersistence.loadProjectCursor.mockImplementationOnce(() => pendingLoad.promise);
+    const load = service.ensureProjectSyncCursorLoaded('project-1');
+    await service.commitProjectSyncCursor('project-1', newer);
+    pendingLoad.resolve(null);
+    await expect(load).resolves.toEqual(newer);
+    expect(service.getProjectSyncCursor('project-1')).toEqual(newer);
+  });
+
+  it('late cursor loads preserve the committed id tie-breaker at equal timestamps', async () => {
+    const { service, syncCursorPersistence } = createService();
+    const pendingLoad = createDeferred<ProjectSyncCursor | null>();
+    const older: ProjectSyncCursor = { updatedAt: '2026-06-09T00:02:00.000Z', entityType: 'task', id: entityUuid('a',1) };
+    const newer: ProjectSyncCursor = { ...older, id: entityUuid('a',2) };
+    expect(older.id).not.toBe(newer.id);
+    syncCursorPersistence.loadProjectCursor.mockImplementationOnce(() => pendingLoad.promise);
+    const load = service.ensureProjectSyncCursorLoaded('project-1');
+    await service.commitProjectSyncCursor('project-1', newer);
+    pendingLoad.resolve(older);
+    await expect(load).resolves.toEqual(newer);
+    expect(service.getProjectSyncCursor('project-1')).toEqual(newer);
+  });
+
+  it.each(['tasks', 'connections'] as const)('does not request another %s page after the captured session is retired', async table => {
+    const { service, sessionRuntimeReset } = createService();
+    const firstPage = createDeferred<void>();
+    const pageRequested = createDeferred<void>();
+    const keysetFilters: Record<string, Array<string | null>> = { tasks: [], connections: [] };
+    const client = createKeysetPagedClient({
+      taskRows: table === 'tasks' ? Array.from({ length: 1000 }, (_, index) => taskRow(index)) : [],
+      connectionRows: table === 'connections' ? Array.from({ length: 1000 }, (_, index) => connectionRow(index)) : [],
+      keysetFilters,
+      beforePage: async current => { if (current === table) { pageRequested.resolve(); await firstPage.promise; } },
+    });
+    service.getSupabaseClientHandler = async () => client as never;
+    service.setLastSyncTime('project-1', '2026-06-09T00:00:00.000Z');
+    const result = service.checkForDrift('project-1');
+    await pageRequested.promise;
+    sessionRuntimeReset.resetAll('owner-change');
+    firstPage.resolve();
+    await expect(result).resolves.toEqual({ tasks: [], connections: [], nextCursor: null });
+    expect(keysetFilters[table]).toHaveLength(1);
+    expect(client.from.mock.calls.filter(([name]) => name === table)).toHaveLength(1);
+  });
+
 });
 
 function createService(): {
@@ -299,6 +430,7 @@ function createKeysetPagedClient(input: {
   taskRows: TaskRow[];
   connectionRows: ConnectionRow[];
   keysetFilters: Record<string, Array<string | null>>;
+  beforePage?: (table: 'tasks' | 'connections') => Promise<void>;
 }) {
   return {
     from: vi.fn((table: 'tasks' | 'connections') => ({
@@ -321,6 +453,7 @@ function createKeysetPagedClient(input: {
           }),
           order: vi.fn(() => query),
           limit: vi.fn(async (count: number) => {
+            await input.beforePage?.(table);
             input.keysetFilters[table].push(pendingKeysetFilter);
             const rows = table === 'tasks' ? input.taskRows : input.connectionRows;
             const filtered = rowsAfterKeyset(

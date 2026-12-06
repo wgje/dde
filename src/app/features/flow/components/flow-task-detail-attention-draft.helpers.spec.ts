@@ -69,4 +69,15 @@ describe('flow task detail attention draft helpers', () => {
 
     expect(rows).toEqual([expect.objectContaining({ id: 'a', text: '保留' })]);
   });
+
+  it('creates a stable client row identity before asynchronous persistence or retry',()=>{
+    const appended=appendEmptyAttentionDraftRow([]);
+    expect(appended[0].id).toMatch(/^[a-f0-9-]{36}$/i);
+    const edited=updateAttentionDraftRow(appended,0,'first');
+    const next=updateAttentionDraftRow(edited,0,'second');
+    expect(next[0].id).toBe(appended[0].id);
+    const added=appendEmptyAttentionDraftRow(next);
+    expect(added[1].id).not.toBe(added[0].id);
+    expect(appended[0].text).toBe('');
+  });
 });

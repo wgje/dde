@@ -15,6 +15,7 @@ import {
   type FailedActionSettlement,
 } from './action-queue-owner-storage-failed-settlement.helpers';
 import type { DeadLetterItem, QueuedAction } from './action-queue.types';
+import { canonicalizePersistedValue, hasExactActionIdentity } from './action-queue-identity.helpers';
 
 export type ActionQueueDurableRetrySettlementResult =
   | 'retry'
@@ -47,7 +48,8 @@ export interface ActionQueueRetrySettlementControllerOptions {
     updater: (queue: QueuedAction[]) => QueuedAction[],
   ) => Promise<QueuedAction[] | null>;
   applyPersistedQueue: (queue: QueuedAction[]) => void;
-  stageDeadLetter: (action: QueuedAction, reason: string) => DeadLetterItem | null;
+  stageDeadLetter: (action: QueuedAction, reason: string, ownerUserId: string) => Promise<DeadLetterItem | null>;
+  captureCurrentOwnerStorageFence: () => (() => boolean) | null;
   notifyDeadLetterMoved: (item: DeadLetterItem, reason: string) => void;
   failClosed: (reason: string) => void;
 }
@@ -102,29 +104,46 @@ export class ActionQueueRetrySettlementController {
     return 'retry';
   }
 
-  async handleRetryDurably(
+  handleRetryDurably(action: QueuedAction, error: string | QueueRetryError): Promise<ActionQueueDurableRetrySettlementResult> {
+    return this.settleDurably(action, error);
+  }
+
+  quarantineDurably(action: QueuedAction, reason: string, additionalFence: () => boolean = () => true): Promise<ActionQueueDurableRetrySettlementResult> {
+    return this.settleDurably(action, reason, reason, additionalFence);
+  }
+
+  private async settleDurably(
     action: QueuedAction,
     error: string | QueueRetryError,
+    terminalReason?: string,
+    additionalFence: () => boolean = () => true,
   ): Promise<ActionQueueDurableRetrySettlementResult> {
     const ownerUserId = this.options.getCurrentOwnerUserId();
+    const capturedFence = this.options.captureCurrentOwnerStorageFence();
+    const isCurrent = () => additionalFence() && this.options.getCurrentOwnerUserId() === ownerUserId && Boolean(capturedFence?.());
+    if (!isCurrent()) return 'missing';
     const normalizedError = normalizeRetryError(error);
     const state: { action?: QueuedAction; settlement?: FailedActionSettlement } = {};
     const persistedQueue = await this.persistMutationSafely(
       ownerUserId,
-      queue => queue.map(item => {
-        if (!this.matchesTarget(item, action)) return item;
-        state.action = item;
-        state.settlement = createFailedActionSettlement(item, normalizedError);
-        return state.settlement.shouldDeadLetter
-          ? item
-          : this.buildRetryAction(item, state.settlement);
-      }),
+      queue => {
+        if (!isCurrent()) throw new Error('Owner settlement fence became stale');
+        const target = this.findExactTarget(queue, action);
+        if (!target) return queue;
+        state.action = target;
+        state.settlement = createFailedActionSettlement(target, normalizedError);
+        if (terminalReason !== undefined) state.settlement = { ...state.settlement, shouldDeadLetter: true, errorType: 'business' };
+        return state.settlement.shouldDeadLetter ? queue
+          : queue.map(item => item === target ? this.buildRetryAction(item, state.settlement!) : item);
+      },
+      isCurrent,
     );
+    if (!isCurrent()) return 'missing';
     if (persistedQueue === null) return 'persistence-failed';
     if (!state.action || !state.settlement) return 'missing';
 
     if (state.settlement.shouldDeadLetter) {
-      return this.settleTerminalDurably(ownerUserId, state.action, state.settlement);
+      return this.settleTerminalDurably(ownerUserId, state.action, state.settlement, isCurrent, terminalReason);
     }
 
     if (this.applyPersistedQueueIfCurrent(ownerUserId, persistedQueue)) {
@@ -137,30 +156,30 @@ export class ActionQueueRetrySettlementController {
     ownerUserId: string,
     action: QueuedAction,
     settlement: FailedActionSettlement,
+    isCurrent: () => boolean,
+    terminalReason?: string,
   ): Promise<ActionQueueDurableRetrySettlementResult> {
-    if (this.options.getCurrentOwnerUserId() !== ownerUserId) return 'missing';
+    if (!isCurrent()) return 'missing';
 
-    const reason = this.buildTerminalReason(settlement);
-    const deadLetterItem = this.options.stageDeadLetter({
-      ...action,
-      lastError: settlement.errorMessage,
-      errorType: settlement.errorType,
-    }, reason);
+    const reason = terminalReason ?? this.buildTerminalReason(settlement);
+    const deadLetterItem = await this.stageTerminalSafely(ownerUserId, action, settlement, reason);
+    if (!isCurrent()) return 'missing';
     if (!deadLetterItem) {
       this.options.failClosed('storage_failure');
       return 'persistence-failed';
     }
 
     let removed = false;
-    const persistedQueue = await this.persistMutationSafely(ownerUserId, queue => queue.filter(item => {
-      const matches = this.matchesTarget(item, action);
-      removed ||= matches;
-      return !matches;
-    }));
-    if (persistedQueue === null) return 'persistence-failed';
+    const persistedQueue = await this.persistMutationSafely(ownerUserId, queue => {
+      if (!isCurrent()) throw new Error('Owner settlement fence became stale');
+      const target = this.findExactTarget(queue, action);
+      removed = target !== null;
+      return target ? queue.filter(item => item !== target) : queue;
+    }, isCurrent);
+    if (persistedQueue === null) return isCurrent() ? 'persistence-failed' : 'missing';
     if (!removed) return 'missing';
 
-    if (this.applyPersistedQueueIfCurrent(ownerUserId, persistedQueue)) {
+    if (isCurrent() && this.applyPersistedQueueIfCurrent(ownerUserId, persistedQueue)) {
       this.options.notifyDeadLetterMoved(deadLetterItem, reason);
       if (settlement.errorType !== 'business' && settlement.errorType !== 'permission' && action.priority === 'critical') {
         this.options.toast.error('重要操作失败', `${this.options.getActionLabel(action)} 失败，请检查网络后重试`);
@@ -169,23 +188,42 @@ export class ActionQueueRetrySettlementController {
     return 'dead-letter';
   }
 
+  private async stageTerminalSafely(
+    ownerUserId: string, action: QueuedAction, settlement: FailedActionSettlement, reason: string,
+  ): Promise<DeadLetterItem | null> {
+    try {
+      return await this.options.stageDeadLetter({ ...action, lastError: settlement.errorMessage,
+        errorType: settlement.errorType }, reason, ownerUserId);
+    } catch (error) {
+      this.options.logger.warn('ActionQueue durable 死信提交异常，保留 pending evidence', { ownerUserId, error });
+    }
+    return null;
+  }
+
   private async persistMutationSafely(
     ownerUserId: string,
     updater: (queue: QueuedAction[]) => QueuedAction[],
+    isCurrent: () => boolean,
   ): Promise<QueuedAction[] | null> {
     let persistedQueue: QueuedAction[] | null = null;
     try {
       persistedQueue = await this.options.persistQueueMutationForOwner(ownerUserId, updater);
-      if (persistedQueue === null) this.options.failClosed('storage_failure');
+      if (persistedQueue === null && isCurrent()) this.options.failClosed('storage_failure');
     } catch (error) {
-      this.options.failClosed('storage_failure');
+      if (isCurrent()) this.options.failClosed('storage_failure');
       this.options.logger.warn('ActionQueue durable 失败结算持久化异常', { ownerUserId, error });
     }
     return persistedQueue;
   }
 
-  private matchesTarget(item: QueuedAction, target: QueuedAction): boolean {
-    return item.id === target.id && item.operationId === target.operationId;
+  private findExactTarget(queue: readonly QueuedAction[], expected: QueuedAction): QueuedAction | null {
+    const matches = queue.filter(item => item.id === expected.id);
+    if (matches.length === 0) return null;
+    if (matches.length !== 1 || !hasExactActionIdentity(matches[0], expected)
+      || canonicalizePersistedValue(matches[0].localHandoff) !== canonicalizePersistedValue(expected.localHandoff)) {
+      throw new Error(`Ambiguous or changed failed action identity: ${expected.id}`);
+    }
+    return matches[0];
   }
 
   private buildRetryAction(action: QueuedAction, settlement: FailedActionSettlement): QueuedAction {

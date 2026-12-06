@@ -228,6 +228,19 @@ describe('LayoutService', () => {
       expect(result.tasks.every(t => t.rank > 0)).toBe(true);
     });
 
+    it('does not detach children durably merely because a restorable parent is archived', () => {
+      const root=createTask({id:'archived',status:'archived',stage:1});
+      const child=createTask({id:'child',parentId:root.id,stage:2,displayId:'1,a'});
+      const result=service.rebalance(createProject([root,child]));
+      expect(result.tasks.find(t=>t.id===child.id)).toMatchObject({parentId:root.id,stage:2});
+      expect(child.parentId).toBe(root.id);
+    });
+    it('does not repeat alphabetic display IDs after 26 siblings', () => {
+      const root=createTask({id:'root-many',stage:1});
+      const children=Array.from({length:30},(_,i)=>createTask({id:`child-${i}`,parentId:root.id,stage:2,rank:100+i}));
+      const result=service.rebalance(createProject([root,...children]));
+      expect(new Set(result.tasks.map(t=>t.displayId)).size).toBe(result.tasks.length);
+    });
     it('阶段 1 缺失时将最早可见阶段补回根层', () => {
       const tasks = [
         createTask({ id: 'root', stage: 2, parentId: null, rank: 20000, x: 520 }),

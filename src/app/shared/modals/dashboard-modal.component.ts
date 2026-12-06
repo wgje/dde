@@ -15,6 +15,7 @@ import {
   doesStoredConflictMatchFingerprint,
   type ConflictFingerprint,
 } from '../../../services/project-operation-conflict-fingerprint';
+import type { DeadLetterItem } from '../../../services/action-queue.types';
 import type { Connection, Task } from '../../../models';
 import { ConflictTaskDiffComponent, TaskResolutionMap } from '../components/conflict-task-diff.component';
 import { ProjectStore } from '../../core/state/stores';
@@ -161,12 +162,18 @@ export class DashboardModalComponent implements OnInit {
     }
   }
 
-  retryDeadLetter(itemId: string): void { this.actionQueue.retryDeadLetter(itemId); }
-  dismissDeadLetter(itemId: string): void { this.actionQueue.dismissDeadLetter(itemId); }
+  async retryDeadLetter(itemId: string, observed?: DeadLetterItem): Promise<void> {
+    try {
+      if (!await this.actionQueue.retryDeadLetter(itemId, observed)) this.toastService.warning('未能重试', '失败记录已保留');
+    } catch {
+      this.toastService.warning('未能重试', '失败记录已保留');
+    }
+  }
+  dismissDeadLetter(itemId: string, observed?: DeadLetterItem): void { this.actionQueue.dismissDeadLetter(itemId, observed); }
 
   clearAllDeadLetters(): void {
     this.actionQueue.clearDeadLetterQueue();
-    this.toastService.success('已清空', '所有失败记录已清空');
+    // Durable removal is asynchronous; the queue view confirms its result.
   }
 
   async resyncProject(): Promise<void> {

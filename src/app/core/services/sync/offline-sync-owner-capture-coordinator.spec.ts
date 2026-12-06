@@ -133,4 +133,30 @@ describe('offline-sync-owner-capture-coordinator', () => {
     expect(capability.reason).toBe('server-probe-unavailable');
     coordinator.dispose();
   });
+
+  it('leaves no live owner state when disposed during a pending refresh', async () => {
+    let enterPull!: () => void;
+    const pullEntered = new Promise<void>(resolve => { enterPull = resolve; });
+    let failPull!: (error: Error) => void;
+    const pullGate = new Promise<void>((_resolve, reject) => { failPull = reject; });
+    const coordinator = new OfflineSyncOwnerCaptureCoordinator({
+      identityStorage: storage,
+      storeOptions: { indexedDb: new IDBFactory(), dbName: 'owner-runtime-dispose-pending' },
+      featureEnabled: true,
+      requiredCapabilities: ['command-envelope-v1', 'field-lww-v1'],
+      protocolProbe: async () => ({ minProtocolVersion: 1, deploymentEpoch: 1, capabilities: ['command-envelope-v1', 'field-lww-v1'] }),
+      pullProjections: async () => { enterPull(); await pullGate; },
+    });
+
+    const committing = coordinator.onOwnerCommitted('owner-dispose');
+    await pullEntered;
+    coordinator.dispose();
+    failPull(new Error('late pull failure'));
+
+    await expect(committing).resolves.toMatchObject({ mode: 'shadow' });
+    expect(coordinator.currentOwnerUserId()).toBeNull();
+    expect(coordinator.currentCapability()).toBeNull();
+    expect(coordinator.isActive()).toBe(false);
+    expect(coordinator.requiresConnectivityRetry('owner-dispose')).toBe(false);
+  });
 });

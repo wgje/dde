@@ -48,7 +48,7 @@ function normalizeProjectionRows(
 ): OfflineSyncRemoteProjectionRow[] {
   if (!Array.isArray(raw)) return [];
   return raw.flatMap(value => {
-    if (!isRecord(value)) return [];
+    if (!isRecord(value) || !hasCompatibleOwnerBinding(value, ownerUserId)) return [];
     const entityType = value['entity_type'];
     const entityId = value['entity_id'];
     const fields = value['fields'];
@@ -75,4 +75,9 @@ function normalizeProjectionRows(
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+/** Missing owner fields are the legacy owner-scoped RPC shape; explicit bindings must all agree. */
+function hasCompatibleOwnerBinding(row: Record<string, unknown>, ownerUserId: string): boolean {
+  return ['owner_user_id', 'ownerUserId', 'user_id', 'userId'].every(key =>
+    !Object.prototype.hasOwnProperty.call(row, key) || row[key] === ownerUserId);
 }

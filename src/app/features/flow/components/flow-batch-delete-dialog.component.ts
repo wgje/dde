@@ -1,5 +1,20 @@
-import { Component, ChangeDetectionStrategy, input, output } from '@angular/core';
+import {
+  afterNextRender,
+  ChangeDetectionStrategy,
+  Component,
+  effect,
+  ElementRef,
+  inject,
+  Injector,
+  input,
+  OnDestroy,
+  output,
+  type AfterRenderRef,
+} from '@angular/core';
 import { CommonModule } from '@angular/common';
+import { trapDialogFocus } from '../../parking/utils/dock-focus-trap';
+
+const CANCEL_SELECTOR = '[data-testid="flow-batch-delete-cancel"]';
 
 /**
  * 批量删除影响统计
@@ -43,8 +58,15 @@ export interface BatchDeleteDialogData {
   template: `
     @if (data(); as d) {
       <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm animate-fade-in p-4"
-           (click)="cancel.emit()">
-        <div class="bg-white dark:bg-stone-900 rounded-2xl shadow-2xl border border-stone-200 dark:border-stone-700 overflow-hidden animate-scale-in w-full"
+           (click)="requestCancel()"
+           (keydown)="onKeydown($event)">
+        <div [id]="dialogId"
+             data-testid="flow-batch-delete-dialog"
+             role="dialog"
+             aria-modal="true"
+             [attr.aria-labelledby]="titleId"
+             tabindex="-1"
+             class="bg-white dark:bg-stone-900 rounded-2xl shadow-2xl border border-stone-200 dark:border-stone-700 overflow-hidden animate-scale-in w-full"
              [ngClass]="{'max-w-xs': isMobile(), 'max-w-sm': !isMobile()}"
              (click)="$event.stopPropagation()">
           <div class="px-5 pt-5 pb-4">
@@ -56,7 +78,7 @@ export interface BatchDeleteDialogData {
                 </svg>
               </div>
               <div>
-                <h3 class="text-lg font-bold text-stone-800 dark:text-stone-100">批量删除任务</h3>
+                <h3 [id]="titleId" class="text-lg font-bold text-stone-800 dark:text-stone-100">批量删除任务</h3>
                 <p class="text-xs text-stone-500 dark:text-stone-400">此操作将移动到回收站</p>
               </div>
             </div>
@@ -97,12 +119,14 @@ export interface BatchDeleteDialogData {
           <!-- 操作按钮 -->
           <div class="flex border-t border-stone-100 dark:border-stone-700">
             <button 
-              (click)="cancel.emit()"
+              data-testid="flow-batch-delete-cancel"
+              (click)="requestCancel()"
               class="flex-1 px-4 py-3.5 text-sm font-medium text-stone-600 dark:text-stone-300 hover:bg-stone-50 dark:hover:bg-stone-800 transition-colors">
               取消
             </button>
             <button 
-              (click)="confirm.emit()"
+              data-testid="flow-batch-delete-confirm"
+              (click)="requestConfirm()"
               class="flex-1 px-4 py-3.5 text-sm font-medium text-white bg-red-500 hover:bg-red-600 transition-colors">
               确认删除
             </button>
@@ -137,7 +161,17 @@ export interface BatchDeleteDialogData {
     }
   `]
 })
-export class FlowBatchDeleteDialogComponent {
+export class FlowBatchDeleteDialogComponent implements OnDestroy {
+  private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
+  private readonly injector = inject(Injector);
+  private readonly dialogId = `flow-batch-delete-${crypto.randomUUID()}`;
+  private readonly titleId = `flow-batch-delete-title-${crypto.randomUUID()}`;
+  private focusRenderRef: AfterRenderRef | null = null;
+  private focusGeneration = 0;
+  private triggerElement: HTMLElement | null = null;
+  private open = false;
+  private destroyed = false;
+
   /** 弹窗数据，null 时不显示 */
   readonly data = input<BatchDeleteDialogData | null>(null);
   
@@ -149,4 +183,88 @@ export class FlowBatchDeleteDialogComponent {
   
   /** 确认删除事件 */
   readonly confirm = output<void>();
+
+  constructor() {
+    effect(() => {
+      const isOpen = this.data() !== null;
+      if (isOpen === this.open) return;
+      this.open = isOpen;
+      if (isOpen) {
+        this.captureTrigger();
+        this.scheduleFocus(CANCEL_SELECTOR);
+      } else {
+        this.scheduleFocusRestore();
+      }
+    });
+  }
+
+  requestCancel(): void {
+    this.cancel.emit();
+  }
+
+  requestConfirm(): void {
+    this.confirm.emit();
+  }
+
+  onKeydown(event: KeyboardEvent): void {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      this.requestCancel();
+      return;
+    }
+    if (event.key === 'Tab') {
+      event.stopPropagation();
+      trapDialogFocus(event, `#${this.dialogId}`);
+    }
+  }
+
+  ngOnDestroy(): void {
+    this.destroyed = true;
+    this.focusGeneration++;
+    this.focusRenderRef?.destroy();
+    this.focusRenderRef = null;
+    this.restoreTriggerFocus();
+  }
+
+  private captureTrigger(): void {
+    const active = typeof document === 'undefined' ? null : document.activeElement;
+    this.triggerElement = active instanceof HTMLElement && active !== document.body ? active : null;
+  }
+
+  private scheduleFocus(selector: string): void {
+    const generation = ++this.focusGeneration;
+    this.focusRenderRef?.destroy();
+    this.focusRenderRef = afterNextRender({
+      write: () => {
+        this.focusRenderRef = null;
+        if (this.destroyed || generation !== this.focusGeneration) return;
+        this.host.nativeElement.querySelector<HTMLElement>(selector)?.focus({ preventScroll: true });
+      },
+    }, { injector: this.injector });
+  }
+
+  private scheduleFocusRestore(): void {
+    const generation = ++this.focusGeneration;
+    this.focusRenderRef?.destroy();
+    this.focusRenderRef = afterNextRender({
+      write: () => {
+        this.focusRenderRef = null;
+        if (this.destroyed || generation !== this.focusGeneration) return;
+        this.restoreTriggerFocus();
+      },
+    }, { injector: this.injector });
+  }
+
+  private restoreTriggerFocus(): void {
+    const trigger = this.triggerElement;
+    this.triggerElement = null;
+    if (!trigger?.isConnected) return;
+    const active = typeof document === 'undefined' ? null : document.activeElement;
+    const shouldRestore = !(active instanceof HTMLElement)
+      || active === document.body
+      || active === trigger
+      || this.host.nativeElement.contains(active);
+    if (shouldRestore) trigger.focus({ preventScroll: true });
+  }
 }

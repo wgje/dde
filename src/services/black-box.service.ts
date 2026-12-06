@@ -6,6 +6,8 @@
  */
 
 import { Injectable, inject, computed } from '@angular/core';
+import { isDevelopmentDemoWorkspace } from '../utils/demo-workspace-origin';
+import { hasSeededDemoFixture, markDemoFixtureSeeded } from '../utils/demo-fixture-manifest';
 import { BlackBoxEntry } from '../models/focus';
 import { Result, success, failure, ErrorCodes, OperationError } from '../utils/result';
 import {
@@ -49,6 +51,41 @@ export class BlackBoxService {
    * Gate 待处理队列数量：保留已读冷却/稍后提醒等提醒节奏语义。
    */
   readonly gatePendingCount = computed(() => pendingBlackBoxEntries().length);
+
+  private demoSeedPromise: Promise<void> | null = null;
+
+  /** Hydrate first; a persisted receipt prevents deleted samples from returning. */
+  ensureDevelopmentDemoEntries(): Promise<void> {
+    if (!isDevelopmentDemoWorkspace()) return Promise.resolve();
+    if (this.demoSeedPromise) return this.demoSeedPromise;
+    this.demoSeedPromise = this.seedDevelopmentInbox().finally(() => { this.demoSeedPromise = null; });
+    return this.demoSeedPromise;
+  }
+
+  private async seedDevelopmentInbox(): Promise<void> {
+    await this.ensureLocalEntriesLoaded();
+    if (this.localHydratedUserKey !== this.resolveLocalHydrationKey()) return;
+    if (!isDevelopmentDemoWorkspace() || this.resolveEffectiveUserId() !== AUTH_CONFIG.LOCAL_MODE_USER_ID) return;
+    const samples = [
+      { key: 'blackbox.priority', content: '演示：整理今天的三项重点。', clientOperationId: 'demo-blackbox-1' },
+      { key: 'blackbox.idea', content: '演示：记录一个待验证的想法。', clientOperationId: 'demo-blackbox-2' },
+    ];
+    for (const sample of samples) {
+      if (hasSeededDemoFixture(sample.key)) continue;
+      // Include tombstones when adopting legacy demo entries: deletion is user intent.
+      const existing = Array.from(this.entriesMap().values()).find(entry => entry.clientOperationId === sample.clientOperationId);
+      if (existing) { markDemoFixtureSeeded(sample.key); continue; }
+      const result = await this.createDurably(sample);
+      if (result.ok) markDemoFixtureSeeded(sample.key);
+    }
+  }
+  clearDevelopmentDemoEntries(): void {
+    if (!isDevelopmentDemoWorkspace()) return;
+    const retained = Array.from(this.entriesMap().values()).filter(entry =>
+      entry.clientOperationId !== 'demo-blackbox-1' && entry.clientOperationId !== 'demo-blackbox-2',
+    );
+    this.entriesMap.set(new Map(retained.map(entry => [entry.id, entry])));
+  }
 
   /**
    * 获取所有条目 Map

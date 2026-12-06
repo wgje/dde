@@ -12,6 +12,7 @@ const {
 const {
   CONTRACT,
   CONTRACT_DIGEST,
+  isSupportedContractDigest,
   canonicalControlBytes,
 } = require('./lib/codegraph-overlay-generation-format.cjs');
 
@@ -58,7 +59,7 @@ function readCanonicalCurrent(currentPath) {
     || !SHA256.test(current.manifestDigest) || !SHA256.test(current.receiptDigest)
     || !SEQUENCE.test(current.sequence) || !canonicalTimestamp(current.publishedAt)
     || current.schemaVersion !== CONTRACT.schemaVersion || current.protocol !== CONTRACT.protocol
-    || current.contractDigest !== CONTRACT_DIGEST
+    || !isSupportedContractDigest(current.contractDigest)
     || current.overlaySchemaDigest !== CONTRACT.overlaySchemaDigest
     || current.sourcePolicyDigest !== CONTRACT.sourcePolicyDigest) {
     throw new Error('codegraph-overlay-stability-current-invalid');
@@ -223,5 +224,6 @@ if (require.main === module) {
 module.exports = {
   buildStableGenerationPlan,
   parseArgs,
+  readCanonicalCurrent,
   runStableGenerator,
 };

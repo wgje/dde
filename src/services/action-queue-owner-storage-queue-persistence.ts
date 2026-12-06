@@ -5,6 +5,7 @@ import {
 } from './action-queue-storage.helpers';
 import type { DeadLetterItem, QueuedAction } from './action-queue.types';
 import type { CategoryLogger } from './logger.service';
+import { canonicalizePersistedValue, hasExactActionIdentity } from './action-queue-identity.helpers';
 import type {
   QueueBackupProtectedHandoffReason,
   QueueBackupService,
@@ -76,7 +77,7 @@ export interface FailedOwnerActionSettlementDeps {
     updater: (queue: QueuedAction[]) => QueuedAction[],
   ) => Promise<QueuedAction[] | null>;
   buildDeadLetterQueue: (actionId: string, item: DeadLetterItem) => Promise<DeadLetterItem[]>;
-  saveDeadLetterQueue: (queue: DeadLetterItem[]) => boolean;
+  saveDeadLetterQueue: (queue: DeadLetterItem[]) => boolean | Promise<boolean>;
 }
 
 export async function settleFailedOwnerAction(
@@ -87,7 +88,7 @@ export async function settleFailedOwnerAction(
   deps: FailedOwnerActionSettlementDeps,
 ): Promise<'retry' | 'dead-letter' | 'missing'> {
   const queue = await deps.loadQueue();
-  const existingAction = queue.find(item => item.id === action.id);
+  const existingAction = findExactFailedOwnerAction(queue, action);
   if (!existingAction) {
     deps.logger.debug('旧 owner 队列中未找到待收口的失败 action', {
       ownerUserId,
@@ -106,7 +107,7 @@ export async function settleFailedOwnerAction(
 
   let retried = false;
   const updatedQueue = await deps.persistQueueMutation(latestQueue => {
-    retried = latestQueue.some(item => item.id === action.id);
+    retried = findExactFailedOwnerAction(latestQueue, action) !== null;
     return retried
       ? buildFailedActionRetryQueue(latestQueue, action.id, settlement)
       : latestQueue;
@@ -148,7 +149,7 @@ async function moveFailedOwnerActionToDeadLetter(
     failedAt: new Date().toISOString(),
     reason: buildFailedOwnerDeadLetterReason(settlement.errorType, settlement.errorMessage),
   });
-  if (!deps.saveDeadLetterQueue(deadLetters)) {
+  if (!await deps.saveDeadLetterQueue(deadLetters)) {
     runtime.freezeQueueWrites('storage_failure');
     runtime.triggerStorageFailureEscapeMode();
     throw new Error(`owner-scoped dead-letter 保存失败: ${ownerUserId}`);
@@ -156,9 +157,9 @@ async function moveFailedOwnerActionToDeadLetter(
 
   let removed = false;
   const updatedQueue = await deps.persistQueueMutation(latestQueue => {
-    const nextQueue = latestQueue.filter(item => item.id !== actionId);
-    removed = nextQueue.length !== latestQueue.length;
-    return nextQueue;
+    const current = findExactFailedOwnerAction(latestQueue, authorizedAction);
+    removed = current !== null;
+    return current ? latestQueue.filter(item => item !== current) : latestQueue;
   });
   if (updatedQueue === null) {
     throw new Error(`owner-scoped dead-letter 队列收口保存失败: ${ownerUserId}`);
@@ -169,6 +170,17 @@ async function moveFailedOwnerActionToDeadLetter(
       actionId,
     });
   }
+}
+
+/** Fail closed on changed or ambiguous identity rather than settle another tab's newer intent. */
+function findExactFailedOwnerAction(queue: readonly QueuedAction[], expected: QueuedAction): QueuedAction | null {
+  const matches = queue.filter(item => item.id === expected.id);
+  if (matches.length === 0) return null;
+  if (matches.length !== 1 || !hasExactActionIdentity(matches[0], expected)
+    || canonicalizePersistedValue(matches[0].localHandoff) !== canonicalizePersistedValue(expected.localHandoff)) {
+    throw new Error(`owner-scoped failed action identity mismatch: ${expected.id}`);
+  }
+  return matches[0];
 }
 
 interface BackupQueueMutationResult {

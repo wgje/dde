@@ -1,3 +1,11 @@
+import {
+  SnapshotAuthorityError,
+  SnapshotDurableAuthority,
+  type SnapshotClearCurrentResult,
+  type SnapshotDurableAuthorityOptions,
+} from '../../../../services/offline-snapshot-durable-authority';
+import { OfflineSnapshotWriteDeferredError } from '../../../../services/offline-snapshot-write-deferred.error';
+import { offlineSnapshotWriteOrder } from '../../../../services/offline-snapshot-write-order.controller';
 import { Injectable, inject } from '@angular/core';
 
 import { AuthService } from '../../../../services/auth.service';
@@ -22,6 +30,16 @@ import { createSyncOperationId } from '../../../../utils/sync-operation-id';
 
 export type StartupOfflineSnapshotSource = 'idb' | 'localStorage' | 'none';
 
+/**
+ * What a clear actually achieved. 'deferred' means every byte was kept (authority unavailable or
+ * lineage unreadable); 'superseded' means a newer save won and was left untouched.
+ */
+export type OfflineSnapshotClearOutcome =
+  | { status: 'cleared' | 'already-cleared' }
+  | { status: 'legacy-cleared' }
+  | { status: 'superseded' }
+  | { status: 'deferred'; reason: 'authority-unavailable' | 'lineage-unreadable' };
+
 export interface StartupOfflineSnapshotLoadResult {
   source: StartupOfflineSnapshotSource;
   projectCount: number;
@@ -33,6 +51,12 @@ export interface StartupOfflineSnapshotLoadResult {
 
 export interface OfflineSnapshotWriteOptions {
   restoreWriterContinuation?: boolean;
+  /**
+   * The exact client UUID a restore stage persisted as its planned forward candidate BEFORE this
+   * commit. Admission reserves/commits that stable ID (idempotent on retry) instead of minting a new
+   * UUID after the marker write, so a crash cut cannot orphan the planned lineage.
+   */
+  plannedCandidateId?: string;
 }
 
 export interface OfflineSnapshotLoadOptions {
@@ -57,6 +81,29 @@ interface PreparedOfflineSnapshotWrite {
   payload: string;
   savedAt: string;
   requestId: number;
+  /** Durable admission captured BEFORE any quiescence/lease wait; reused verbatim on retry. */
+  authorityReservation?: SnapshotAuthorityReservation | null;
+}
+
+type AuthorityStartupRead =
+  | { status: 'absent' }
+  | { status: 'committed'; payload: string }
+  | { status: 'corrupt' };
+
+interface SnapshotAuthorityReservation {
+  ownerUserId: string;
+  candidateId: string;
+  /** Durable per-owner admission order; used to decide true supersession. */
+  ordinal: number;
+}
+
+interface PersistPreparedSnapshotOptions {
+  requireIndexedDB: boolean;
+  restoreWriterContinuation?: boolean;
+  /** undefined => admit lazily; null => admission unavailable; object => pre-admitted for this exact attempt. */
+  admission?: SnapshotAuthorityReservation | null;
+  /** Exact marker-persisted client UUID to reserve/commit (restore-stage forward attempt only). */
+  plannedCandidateId?: string;
 }
 
 interface DeferredOfflineSnapshotWrite {
@@ -82,7 +129,10 @@ export class ProjectOfflineSnapshotService {
   private readonly LEGACY_OFFLINE_SNAPSHOT_RECORD_ID = 'offline-snapshot';
   private readonly deferredOfflineSnapshotWrites = new Map<string, DeferredOfflineSnapshotWrite>();
   private readonly deferredOfflineSnapshotRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  private offlineSnapshotRequestId = 0;
+  private readonly writeOrder = offlineSnapshotWriteOrder;
+  private admissionAuthority: SnapshotDurableAuthority | null = null;
+  private admissionAuthorityReady = false;
+  private admissionUnavailable = false;
 
   saveOfflineSnapshot(projects: Project[], ownerUserId?: string | null): void {
     if (this.startupPlaceholderState?.isHintOnlyActive()) {
@@ -109,10 +159,20 @@ export class ProjectOfflineSnapshotService {
   ): Promise<void> {
     if (this.startupPlaceholderState?.isHintOnlyActive()) {
       this.logger.debug('跳过 hint-only 启动占位快照持久化，等待 owner 确认后再写入真实离线快照');
-      return;
+      throw new OfflineSnapshotWriteDeferredError();
     }
 
     const snapshot = this.prepareOfflineSnapshot(projects, ownerUserId);
+    if (options.plannedCandidateId !== undefined) {
+      // A planned candidate is supplied by the restore stage ONLY for the forward attempt that
+      // persisted it in the durable marker; any other caller must not reach lastMatchingPlannedCandidateId.
+      await this.persistPreparedOfflineSnapshot(snapshot, {
+        requireIndexedDB: true,
+        restoreWriterContinuation: options.restoreWriterContinuation,
+        plannedCandidateId: options.plannedCandidateId,
+      });
+      return;
+    }
     await this.persistPreparedOfflineSnapshot(snapshot, {
       requireIndexedDB: true,
       restoreWriterContinuation: options.restoreWriterContinuation,
@@ -135,6 +195,21 @@ export class ProjectOfflineSnapshotService {
     };
 
     const resolvedOwnerUserId = this.resolveSnapshotVisibleOwnerUserId(startupOptions);
+    const authority = await this.loadCommittedAuthorityPayload(resolvedOwnerUserId);
+    if (authority.status === 'corrupt') {
+      // A present-but-corrupt authority lineage must NOT be silently replaced by a legacy savedAt
+      // pick (which could be newer wall-clock bytes that bypassed the current receipt). Fail closed:
+      // return empty with the owner, leaving raw bytes/evidence intact for export/diagnostics.
+      this.logger.warn('离线快照权威断点损坏，启动加载 fail-closed', { ownerUserId: resolvedOwnerUserId });
+      return this.buildEmptyStartupSnapshotResult(resolvedOwnerUserId);
+    }
+    if (authority.status === 'committed') {
+      const snapshot = this.parseSnapshotEnvelope(authority.payload);
+      if (snapshot) {
+        const authoritative = { source: 'idb' as const, raw: authority.payload, snapshot };
+        return this.buildSelectedStartupSnapshotResult(authoritative, resolvedOwnerUserId, null);
+      }
+    }
     const idbPayload = await this.loadSnapshotFromIDB(startupOptions).catch((error) => {
       this.logger.warn('启动快照加载失败（IndexedDB）', error);
       return null;
@@ -174,25 +249,44 @@ export class ProjectOfflineSnapshotService {
     );
   }
 
+  /**
+   * Fire-and-forget clear (production callers). The explicit outcome is available through
+   * clearOfflineSnapshotAndWait.
+   *
+   * Semantics: the live generation is read, then ONE authority transaction re-verifies it and
+   * commits a bound empty envelope at a fresh ordinal (previous candidate/receipt/journal retained
+   * for export), publishing the mirror inside that same transaction. A save that lands in between
+   * wins the CAS and its mirror is never touched. A legacy owner with no authority current gets
+   * absence-proof + raw deletion in one transaction; an unreadable/unavailable authority keeps
+   * every byte and reports deferred instead of pretending success.
+   */
   clearOfflineSnapshot(ownerUserId?: string | null): void {
+    void this.clearOfflineSnapshotAndWait(ownerUserId).catch((error) => {
+      this.logger.warn('清除离线快照失败（IndexedDB）', error);
+    });
+  }
+
+  /**
+   * Explicit clear contract: the returned outcome says exactly what happened. A clear either
+   * commits a new empty authority generation (mirror ordered inside the same transaction), proves
+   * absence and removes legacy rows atomically, defers when the authority is unavailable, or yields
+   * to a newer save. It never reports success it did not achieve.
+   */
+  async clearOfflineSnapshotAndWait(
+    ownerUserId?: string | null,
+  ): Promise<OfflineSnapshotClearOutcome> {
     const resolvedOwnerUserId = this.normalizeSnapshotOwnerUserId(
       ownerUserId ?? this.authService?.currentUserId(),
     );
-    try {
-      if (typeof localStorage !== 'undefined') {
-        localStorage.removeItem(this.getOfflineSnapshotStorageKey(resolvedOwnerUserId));
-        if (resolvedOwnerUserId === AUTH_CONFIG.LOCAL_MODE_USER_ID) {
-          localStorage.removeItem(this.OFFLINE_CACHE_KEY);
-        }
-      }
-      this.logger.info('离线快照已清除', { ownerUserId: resolvedOwnerUserId });
-    } catch (error) {
-      this.logger.warn('清除离线快照失败', error);
+    const outcome = await this.clearSnapshotFromIDB(resolvedOwnerUserId);
+    if (outcome.status === 'cleared' || outcome.status === 'already-cleared') {
+      this.logger.info('离线快照已清除', { ownerUserId: resolvedOwnerUserId, outcome: outcome.status });
+    } else if (outcome.status === 'deferred') {
+      this.logger.warn('清除离线快照已推迟（字节保留）', { ownerUserId: resolvedOwnerUserId, reason: outcome.reason });
+    } else if (outcome.status === 'superseded') {
+      this.logger.info('清除离线快照让位给较新的快照generation', { ownerUserId: resolvedOwnerUserId });
     }
-
-    void this.clearSnapshotFromIDB(resolvedOwnerUserId).catch((error) => {
-      this.logger.warn('清除离线快照失败（IndexedDB）', error);
-    });
+    return outcome;
   }
 
   private prepareOfflineSnapshot(
@@ -226,17 +320,39 @@ export class ProjectOfflineSnapshotService {
       ownerUserId: snapshotOwnerUserId,
       payload,
       savedAt,
-      requestId: ++this.offlineSnapshotRequestId,
+      requestId: this.writeOrder.capture(snapshotOwnerUserId, payload, savedAt),
     };
   }
 
   private async persistPreparedOfflineSnapshot(
     snapshot: PreparedOfflineSnapshotWrite,
-    options: { requireIndexedDB: boolean; restoreWriterContinuation?: boolean },
+    options: PersistPreparedSnapshotOptions,
   ): Promise<void> {
-    const write = () => this.persistPreparedOfflineSnapshotUnlocked(snapshot, {
-      requireIndexedDB: options.requireIndexedDB,
-    });
+    // A deferred retry reuses its exact pre-wait admission; only a brand-new attempt admits.
+    if (options.admission !== undefined) snapshot.authorityReservation = options.admission;
+    // Durable admission happens BEFORE any quiescence/lease wait so a retry reuses this exact
+    // candidate+ordinal (design rule 2). The restore-stage caller passes restoreWriterContinuation,
+    // whose continuation claim tolerates the await; plain fire-and-forget ordering does not wait.
+    if (snapshot.authorityReservation === undefined) {
+      snapshot.authorityReservation = options.plannedCandidateId === undefined
+        ? await this.admitSnapshotAttempt(snapshot)
+        : await this.admitPlannedSnapshotAttempt(snapshot, options.plannedCandidateId);
+    }
+    const admitted = snapshot.authorityReservation;
+    const write = async () => {
+      // An admitted attempt is ordered by the durable per-owner ordinal inside the IDB commit, so the
+      // realm-local writeOrder map must not gate it; only the no-authority fallback serializes locally.
+      return admitted !== null
+        ? this.persistPreparedOfflineSnapshotUnlocked(
+          { ...snapshot, authorityReservation: admitted },
+          { requireIndexedDB: options.requireIndexedDB },
+        )
+        : this.writeOrder.run(snapshot.ownerUserId, snapshot.requestId,
+          () => this.persistPreparedOfflineSnapshotUnlocked(
+            { ...snapshot, authorityReservation: admitted },
+            { requireIndexedDB: options.requireIndexedDB },
+          ));
+    };
     const persist = options.restoreWriterContinuation
       ? localBackupUiRestoreWriterQuiescence.runContinuationAsync(
         snapshot.ownerUserId,
@@ -248,40 +364,176 @@ export class ProjectOfflineSnapshotService {
         'offline-snapshot',
         write,
       );
-    await persist;
+    try { await persist; }
+    catch (error) {
+      this.writeOrder.markFailure(snapshot.requestId, error instanceof OfflineSnapshotWriteDeferredError ? 'superseded'
+        : error instanceof LocalBackupUiRestoreWriterPausedError ? 'writer-paused' : 'write-failed');
+      throw error;
+    }
+  }
+
+  private async admitSnapshotAttempt(
+    snapshot: PreparedOfflineSnapshotWrite,
+  ): Promise<SnapshotAuthorityReservation | null> {
+    const authority = this.getAdmissionAuthority();
+    if (!authority) return null;
+    try {
+      const reservation = await authority.reserve({
+        id: crypto.randomUUID(),
+        ownerUserId: snapshot.ownerUserId,
+        savedAt: snapshot.savedAt,
+        payload: snapshot.payload,
+      });
+      this.admissionUnavailable = false;
+      return { ownerUserId: reservation.ownerUserId, candidateId: reservation.candidateId, ordinal: reservation.ordinal };
+    } catch (error) {
+      // Distinguish a genuinely UNAVAILABLE store (open timeout/blocked/abort) from a business
+      // rejection: when unavailable we must not later re-probe exportOwner (same dead DB, another
+      // timeout) — there is simply no durable winner to protect.
+      this.admissionUnavailable = error instanceof SnapshotAuthorityError
+        && (error.code === 'schema-unavailable' || error.code === 'storage-failure');
+      this.logger.warn('离线快照持久化准入失败（IndexedDB authority）', error);
+      return this.admissionFailure();
+    }
+  }
+
+  /** Explicit no-durable-authority Result (kept out of the catch body per no-restricted-syntax). */
+  private admissionFailure(): null {
+    return null;
+  }
+
+  private async admitPlannedSnapshotAttempt(
+    snapshot: PreparedOfflineSnapshotWrite,
+    plannedCandidateId: string,
+  ): Promise<SnapshotAuthorityReservation | null> {
+    const authority = this.getAdmissionAuthority();
+    if (!authority) return null;
+    try {
+      const reservation = await authority.reserve({
+        id: plannedCandidateId,
+        ownerUserId: snapshot.ownerUserId,
+        savedAt: snapshot.savedAt,
+        payload: snapshot.payload,
+      });
+      this.admissionUnavailable = false;
+      return { ownerUserId: reservation.ownerUserId, candidateId: reservation.candidateId, ordinal: reservation.ordinal };
+    } catch (error) {
+      this.admissionUnavailable = error instanceof SnapshotAuthorityError
+        && (error.code === 'schema-unavailable' || error.code === 'storage-failure');
+      this.logger.warn('离线快照计划候选准入失败（IndexedDB authority）', error);
+      return this.admissionFailure();
+    }
+  }
+
+  private getAdmissionAuthority(): SnapshotDurableAuthority | null {
+    if (!this.admissionAuthorityReady) {
+      this.admissionAuthorityReady = true;
+      const factory = this.readIndexedDbFactory();
+      if (factory) {
+        try {
+          const authorityOptions: SnapshotDurableAuthorityOptions = { indexedDB: factory };
+          this.admissionAuthority = new SnapshotDurableAuthority(authorityOptions);
+        } catch (error) {
+          this.logger.warn('离线快照持久化 authority 初始化失败', error);
+          this.admissionAuthority = null;
+        }
+      }
+    }
+    return this.admissionAuthority;
+  }
+
+  private readIndexedDbFactory(): IDBFactory | null {
+    if (typeof indexedDB === 'undefined' || indexedDB === null) return null;
+    return typeof indexedDB.open === 'function' ? (indexedDB as unknown as IDBFactory) : null;
   }
 
   private async persistPreparedOfflineSnapshotUnlocked(
-    snapshot: PreparedOfflineSnapshotWrite,
+    rawSnapshot: PreparedOfflineSnapshotWrite,
     options: { requireIndexedDB: boolean },
   ): Promise<void> {
-    const { ownerUserId, payload, savedAt } = snapshot;
+    void options.requireIndexedDB;
+    const { ownerUserId, payload, savedAt } = rawSnapshot;
 
-    const localStorageSaved = this.saveSnapshotToLocalStorage(payload, ownerUserId);
+    if (rawSnapshot.authorityReservation === undefined) rawSnapshot.authorityReservation = await this.admitSnapshotAttempt(rawSnapshot);
+    const admission = rawSnapshot.authorityReservation;
     let indexedDbSaved = false;
-
-    try {
-      await this.saveSnapshotToIDB(payload, ownerUserId);
-      indexedDbSaved = true;
-    } catch (error) {
-      this.logger.warn('离线快照保存失败（IndexedDB）', error);
-      if (options.requireIndexedDB && !localStorageSaved) {
-        throw error;
+    let mirrorStatus: 'mirrored' | 'mirror-unavailable' | 'skipped-newer-current' = 'mirror-unavailable';
+    let storageError: unknown = null;
+    if (admission) {
+      try {
+        // One readwrite commit (snapshot + receipt + current); a stale attempt never ACKs.
+        await this.saveSnapshotToIDB(payload, ownerUserId, admission);
+        indexedDbSaved = true;
+        mirrorStatus = await this.mirrorCommittedSnapshot(admission);
+      } catch (error) {
+        // A superseded/older attempt must NEVER touch the localStorage mirror: the newer committed
+        // realm owns it, and a late write here would clobber that newer image.
+        if (error instanceof OfflineSnapshotWriteDeferredError && error.reason === 'superseded') throw error;
+        // Otherwise preserve the raw bytes as an unrecovered LS image below (never a durable ACK).
+        storageError = error;
+        this.logger.warn('离线快照保存失败（IndexedDB）', error);
       }
     }
 
-    if (localStorageSaved || indexedDbSaved) {
+    if (indexedDbSaved) {
+      // The durable receipt/candidate/current lineage verifies; the mirror was published only inside
+      // the authoritative CAS transaction. No second, unprotected localStorage write may follow it.
       this.recordOfflineSnapshotWriteAudit(ownerUserId, savedAt, {
-        localStorage: localStorageSaved ? 'saved' : 'failed',
-        indexedDB: indexedDbSaved ? 'saved' : 'failed',
+        localStorage: mirrorStatus === 'mirrored' ? 'saved' : 'failed',
+        indexedDB: 'saved',
+      });
+      return;
+    }
+
+    // Admission unavailable == durable authority unavailable (single probe already failed). Preserve
+    // an exportable/recoverable localStorage image but never report this as a durable ACK.
+    if (!this.admissionUnavailable && await this.ownerHasDurableCandidate(ownerUserId, rawSnapshot)) {
+      throw new OfflineSnapshotWriteDeferredError('superseded');
+    }
+    const localFallbackSaved = this.saveSnapshotToLocalStorage(payload, ownerUserId);
+    if (localFallbackSaved) {
+      this.recordOfflineSnapshotWriteAudit(ownerUserId, savedAt, {
+        localStorage: 'saved',
+        indexedDB: 'failed',
       });
     }
+    throw storageError instanceof Error ? storageError : new OfflineSnapshotWriteDeferredError('no-durable-authority');
   }
-
+  private async ownerHasDurableCandidate(
+    ownerUserId: string,
+    snapshot: PreparedOfflineSnapshotWrite,
+  ): Promise<boolean> {
+    const authority = this.getAdmissionAuthority();
+    if (!authority) return false;
+    try {
+      const exported = await authority.exportOwner(ownerUserId);
+      const current = exported.current;
+      const admittedOrdinal = snapshot.authorityReservation?.ordinal;
+      if (!current) return false;
+      return admittedOrdinal === undefined || current.ordinal > admittedOrdinal;
+    } catch {
+      return false;
+    }
+  }
+  private async mirrorCommittedSnapshot(
+    admission: SnapshotAuthorityReservation,
+  ): Promise<'mirrored' | 'mirror-unavailable' | 'skipped-newer-current'> {
+    const authority = this.getAdmissionAuthority();
+    if (!authority) return 'mirror-unavailable';
+    try {
+      const result = await authority.mirrorCurrent(admission, (candidatePayload) =>
+        this.saveSnapshotToLocalStorage(candidatePayload, admission.ownerUserId));
+      return result.status;
+    } catch (error) {
+      this.logger.warn('离线快照 localStorage 镜像发布失败', error);
+      return 'mirror-unavailable';
+    }
+  }
   private handleFireAndForgetSnapshotFailure(
     snapshot: PreparedOfflineSnapshotWrite,
     error: unknown,
   ): void {
+    if (error instanceof OfflineSnapshotWriteDeferredError) return;
     if (error instanceof LocalBackupUiRestoreWriterPausedError
       || isWriterLeaseStorageFailure(error)
       || this.readQuiescenceSentinel(snapshot.ownerUserId).present) {
@@ -294,7 +546,13 @@ export class ProjectOfflineSnapshotService {
   private deferOfflineSnapshotWrite(snapshot: PreparedOfflineSnapshotWrite): void {
     const ownerUserId = snapshot.ownerUserId;
     const current = this.deferredOfflineSnapshotWrites.get(ownerUserId);
-    if (current && current.snapshot.requestId > snapshot.requestId) return;
+    // A newer attempt that has NOT durably committed must never retire an older recoverable
+    // deferred attempt (design rule 3). Keep the existing recoverable attempt; the newer one
+    // still has its admitted candidate preserved in the durable authority journal for export.
+    if (current && current.snapshot.authorityReservation?.candidateId
+      !== snapshot.authorityReservation?.candidateId) {
+      return;
+    }
 
     this.deferredOfflineSnapshotWrites.set(ownerUserId, {
       snapshot,
@@ -337,6 +595,10 @@ export class ProjectOfflineSnapshotService {
         this.deferredOfflineSnapshotWrites.delete(ownerUserId);
       }
     } catch (error) {
+      if (error instanceof OfflineSnapshotWriteDeferredError) {
+        if (this.deferredOfflineSnapshotWrites.get(ownerUserId) === pending) this.deferredOfflineSnapshotWrites.delete(ownerUserId);
+        return;
+      }
       if (error instanceof LocalBackupUiRestoreWriterPausedError) {
         const quiescence = this.readQuiescenceSentinel(ownerUserId);
         const retryDelayMs = OFFLINE_SNAPSHOT_RETRY_DELAY_MS;
@@ -463,7 +725,18 @@ export class ProjectOfflineSnapshotService {
     }
   }
 
-  private async saveSnapshotToIDB(payload: string, ownerUserId: string): Promise<void> {
+  private async saveSnapshotToIDB(
+    payload: string,
+    ownerUserId: string,
+    admission?: SnapshotAuthorityReservation,
+  ): Promise<void> {
+    const authority = admission ? this.getAdmissionAuthority() : null;
+    if (admission && authority) {
+      // One readwrite txn commits snapshot + receipt + current pointer; a stale attempt never ACKs.
+      const result = await authority.commit(admission);
+      if (result.status === 'stale') throw new OfflineSnapshotWriteDeferredError('superseded');
+      return;
+    }
     const db = await this.openSnapshotDB();
     await this.runSnapshotWriteTransaction(db, store => {
       store.put({
@@ -690,6 +963,26 @@ export class ProjectOfflineSnapshotService {
     return snapshot.projects;
   }
 
+  private async loadCommittedAuthorityPayload(ownerUserId: string): Promise<AuthorityStartupRead> {
+    const authority = this.getAdmissionAuthority();
+    if (!authority) return { status: 'absent' };
+    try {
+      const committed = await authority.readCommittedCurrent(ownerUserId);
+      return committed ? { status: 'committed', payload: committed.payload } : { status: 'absent' };
+    } catch (error) {
+      // Fail closed ONLY on a genuinely corrupt/mismatched lineage; retain raw rows for export
+      // and never promote a legacy/newer-wall-clock mirror that bypassed the current receipt.
+      // A merely UNAVAILABLE authority (schema-unavailable/storage-failure/timeout, e.g. IDB
+      // disabled offline) is not corruption: keep legacy-only reads available.
+      if (error instanceof SnapshotAuthorityError && error.code === 'corrupt-metadata') {
+        this.logger.warn('离线快照权威断点损坏，启动加载 fail-closed', error);
+        return { status: 'corrupt' };
+      }
+      this.logger.warn('离线快照权威不可用，回退 legacy 读取', error);
+      return { status: 'absent' };
+    }
+  }
+
   private resolveSnapshotVisibleOwnerUserId(options?: OfflineSnapshotLoadOptions): string {
     if (typeof options?.ownerUserId === 'string' && options.ownerUserId.length > 0) {
       return options.ownerUserId;
@@ -902,8 +1195,32 @@ export class ProjectOfflineSnapshotService {
   }
 
   private async migrateLegacySnapshotToIDB(payload: string, ownerUserId: string): Promise<boolean> {
+    // Bind admission to the legacy payload's OWN immutable owner/savedAt. Manufacturing a fresh
+    // timestamp would fail payload binding and then silently raw-put past the authority, so a
+    // valid legacy mirror would never gain a committed current. If the payload cannot be bound
+    // (missing/foreign owner or savedAt), keep an explicit legacy read-only path; never a
+    // manufactured binding and never a false authority current.
+    const envelope = this.parseSnapshotEnvelope(payload);
+    const legacyOwnerUserId = envelope?.ownerUserId
+      ?? (ownerUserId === AUTH_CONFIG.LOCAL_MODE_USER_ID ? AUTH_CONFIG.LOCAL_MODE_USER_ID : null);
+    if (!envelope || !envelope.savedAt || legacyOwnerUserId !== ownerUserId) {
+      // Unversioned legacy payload: migrate the raw bytes for storage compatibility only. This is
+      // NOT an authority commit and creates NO current/receipt, so no false authority is implied.
+      try {
+        await this.saveSnapshotToIDB(payload, ownerUserId);
+        this.logger.debug('legacy 离线快照无 owner/savedAt，仅迁移原始字节（不建立 authority）');
+        return true;
+      } catch (error) {
+        this.logger.warn('legacy 离线快照原始字节迁移失败', error);
+        return false;
+      }
+    }
     try {
-      await this.saveSnapshotToIDB(payload, ownerUserId);
+      const admission = await this.admitSnapshotAttempt({
+        ownerUserId, payload, savedAt: envelope.savedAt, requestId: 0,
+      });
+      if (!admission) return false;
+      await this.saveSnapshotToIDB(payload, ownerUserId, admission);
       return true;
     } catch (error) {
       this.logger.warn('legacy 离线快照迁移到 IndexedDB 失败', error);
@@ -911,14 +1228,131 @@ export class ProjectOfflineSnapshotService {
     }
   }
 
-  private async clearSnapshotFromIDB(ownerUserId: string): Promise<void> {
+  private async clearSnapshotFromIDB(ownerUserId: string): Promise<OfflineSnapshotClearOutcome> {
+    const normalizedOwner = this.normalizeSnapshotOwnerUserId(ownerUserId);
+    if (!this.readIndexedDbFactory()) {
+      // No IndexedDB at all: no durable authority can exist, so raw deletion is the only store.
+      await this.clearLegacySnapshotRecord(normalizedOwner, this.legacyRecordsFor(normalizedOwner));
+      return { status: 'legacy-cleared' };
+    }
+    const authority = this.getAdmissionAuthority();
+    if (!authority) {
+      // Authority is configured but unavailable: absence is NOT proven, so keep every byte.
+      return { status: 'deferred', reason: 'authority-unavailable' };
+    }
+    const savedAt = new Date().toISOString();
+    const clearedPayload = JSON.stringify({
+      projects: [],
+      version: this.CACHE_VERSION,
+      ownerUserId: normalizedOwner,
+      savedAt,
+    });
+    let current: readonly { candidateId: string; ordinal: number }[] | null;
+    try {
+      const live = await authority.readCommittedCurrent(normalizedOwner);
+      current = live === null ? null : [{ candidateId: live.candidateId, ordinal: live.ordinal }];
+    } catch (error) {
+      // Corrupt/unreadable lineage: never raw-delete evidence to make startup look clean.
+      this.logger.warn('清除离线快照拒绝：authority lineage 不可读，保留证据', error);
+      return { status: 'deferred', reason: 'lineage-unreadable' };
+    }
+    let result: SnapshotClearCurrentResult;
+    try {
+      result = await authority.clearCommittedCurrent({
+        ownerUserId: normalizedOwner,
+        clearId: crypto.randomUUID(),
+        savedAt,
+        payload: clearedPayload,
+        expectCurrent: current,
+        legacyRecordIdsToDelete: this.legacyRecordsFor(normalizedOwner),
+        publishSync: payload => this.saveSnapshotToLocalStorage(payload, normalizedOwner),
+        publishAbsentSync: () => this.dropLocalStorageMirror(normalizedOwner),
+      });
+    } catch (error) {
+      if (error instanceof SnapshotAuthorityError && error.code === 'restore-stale') {
+        // A newer save (or concurrent clear) won the generation race: it must survive untouched.
+        return { status: 'superseded' };
+      }
+      throw error;
+    }
+    if (result.status === 'nothing-to-clear') {
+      // Absence proof, legacy deletion and the mirror removal happened in ONE transaction.
+      return { status: 'legacy-cleared' };
+    }
+    if (!result.mirrorPublished) {
+      // Authority committed but the mirror could not be written: authority wins; a stale mirror
+      // cannot resurrect older bytes because startup prefers the committed current.
+      this.logger.warn('清除离线快照镜像不可用（authority 已清除）', { ownerUserId: normalizedOwner });
+    }
+    // Legacy mirror rows were already deleted inside the committed clear transaction.
+    this.recordOfflineSnapshotClearAudit(normalizedOwner, savedAt, result);
+    return { status: result.status };
+  }
+
+  private legacyRecordsFor(ownerUserId: string): string[] {
+    return ownerUserId === AUTH_CONFIG.LOCAL_MODE_USER_ID ? [this.LEGACY_OFFLINE_SNAPSHOT_RECORD_ID] : [];
+  }
+
+  private dropLocalStorageMirror(ownerUserId: string): boolean {
+    if (typeof localStorage === 'undefined') return false;
+    try {
+      localStorage.removeItem(this.getOfflineSnapshotStorageKey(ownerUserId));
+      if (ownerUserId === AUTH_CONFIG.LOCAL_MODE_USER_ID) {
+        localStorage.removeItem(this.OFFLINE_CACHE_KEY);
+      }
+      return true;
+    } catch (error) {
+      this.logger.warn('清除离线快照镜像失败', error);
+      return false;
+    }
+  }
+
+  /** Raw-delete path used only when the caller has already proven no durable authority current. */
+  private async clearLegacySnapshotRecord(ownerUserId: string, ids: readonly string[]): Promise<void> {
     const db = await this.openSnapshotDB();
     await this.runSnapshotWriteTransaction(db, store => {
       store.delete(this.getOfflineSnapshotRecordId(ownerUserId));
-      if (ownerUserId === AUTH_CONFIG.LOCAL_MODE_USER_ID) {
-        store.delete(this.LEGACY_OFFLINE_SNAPSHOT_RECORD_ID);
-      }
+      for (const id of ids) store.delete(id);
     });
+  }
+
+  private recordOfflineSnapshotClearAudit(
+    ownerUserId: string,
+    savedAt: string,
+    result: SnapshotClearCurrentResult,
+  ): void {
+    try {
+      this.dataSafetyWriteAudit.recordWrite({
+        ownerUserId,
+        operationId: createSyncOperationId(),
+        sourceUserId: ownerUserId,
+        entityType: 'offline-snapshot',
+        entityId: this.getOfflineSnapshotRecordId(ownerUserId),
+        operation: 'replace',
+        localTimestamp: Date.parse(savedAt),
+        updatedAtBaseline: null,
+        beforeVersion: null,
+        rpcResult: {
+          status: 'applied',
+          reason: 'offline-snapshot-cleared',
+          decision: 'local-offline-snapshot-cleared',
+          entityId: this.getOfflineSnapshotRecordId(ownerUserId),
+          raw: {
+            clearance: result.status,
+            clearedCandidateId: result.candidateId,
+            clearedOrdinal: result.ordinal,
+            previousCandidateId: result.previousCandidateId,
+            previousOrdinal: result.previousOrdinal,
+          },
+        },
+        enteredRetryQueue: false,
+        retryCount: 0,
+        lastSyncTimeBefore: null,
+        lastSyncTimeAfter: null,
+      });
+    } catch (error) {
+      this.logger.warn('离线快照清除 DataSafety 审计记录失败', error);
+    }
   }
 }
 

@@ -83,7 +83,8 @@ export class OfflineSyncOwnerCaptureCoordinator {
 
     // Install local capture before probing the network. A slow or offline probe
     // must never create a gap in the durable local command stream.
-    this.activeStore = createOfflineCommandStore(this.options.storeOptions);
+    const store = createOfflineCommandStore(this.options.storeOptions);
+    this.activeStore = store;
     const localCaptureDecision = this.unavailableCapability();
     this.runtime = createOfflineSyncCaptureRuntime({
       store: this.activeStore,
@@ -95,14 +96,17 @@ export class OfflineSyncOwnerCaptureCoordinator {
     });
     this.runtime.install();
     this.capability = localCaptureDecision;
+    const generation = this.lifecycleGeneration;
 
     try {
-      return await this.refreshCurrentOwner() ?? this.capability;
+      return await this.refreshCurrentOwner() ?? localCaptureDecision;
     } catch {
+      // A retired generation must never touch the live owner's retry state.
+      if (!this.isCurrentOwner(ownerUserId, store, generation)) return localCaptureDecision;
       // Local capture is already installed; transient probe/pull/replay failures
       // defer remote work and are retried by the owner service.
       this.retryRequired = true;
-      return this.capability;
+      return this.capability ?? localCaptureDecision;
     }
   }
 
@@ -157,10 +161,9 @@ export class OfflineSyncOwnerCaptureCoordinator {
       // Owner-committed legacy queues may have been loaded before capture hooks
       // were installed. Capture those durable entries first; network probing and
       // replay are both fenced behind a complete owner-scoped snapshot.
-      if (this.options.capturePendingLegacyCommands) {
-        await this.options.capturePendingLegacyCommands(ownerUserId, store);
-      }
+      if (this.options.capturePendingLegacyCommands) await this.options.capturePendingLegacyCommands(ownerUserId, store);
     } catch (error) {
+      if (!this.isCurrentOwner(ownerUserId, store, generation)) return null;
       this.retryRequired = true;
       throw error;
     }
@@ -190,16 +193,17 @@ export class OfflineSyncOwnerCaptureCoordinator {
     if (capability.mode !== 'command') return capability;
 
     try {
-      // Pull before replay so dependency/conflict decisions use the latest server
-      // projection. A failed pull keeps local capture alive and defers replay.
+      // Pull before replay so dependency decisions use the latest projection; a failed pull keeps capture alive and defers replay.
       if (this.options.pullProjections) await this.options.pullProjections(ownerUserId, store);
       if (!this.isCurrentOwner(ownerUserId, store, generation)) return null;
       if (this.options.replayPendingCommands) await this.options.replayPendingCommands(ownerUserId, store);
       if (!this.isCurrentOwner(ownerUserId, store, generation)) return null;
       if (this.options.pullProjections) await this.options.pullProjections(ownerUserId, store);
+      if (!this.isCurrentOwner(ownerUserId, store, generation)) return null;
       this.retryRequired = false;
-      return this.isCurrentOwner(ownerUserId, store, generation) ? capability : null;
+      return capability;
     } catch (error) {
+      if (!this.isCurrentOwner(ownerUserId, store, generation)) return null;
       this.retryRequired = true;
       throw error;
     }

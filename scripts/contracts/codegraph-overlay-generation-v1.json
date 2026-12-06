@@ -14,7 +14,7 @@
     "recordBytes": 262144,
     "arrayCount": 1024,
     "shardCount": 4096,
-    "generationBytes": 536870912,
+    "generationBytes": 805306368,
     "pathCharacters": 240
   },
   "paths": {

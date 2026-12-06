@@ -298,6 +298,15 @@ afterEach(async () => {
 }, 15_000);
 
 describe('stable Context7 key-pool parent MCP', () => {
+  it('advertises concise Context7 usage instructions during initialize', async () => {
+    const parent = await startParent(tempRoot());
+    const instructions = parent.client.getInstructions();
+
+    expect(instructions).toContain('resolve-library-id');
+    expect(instructions).toContain('query-docs');
+    expect(instructions).toContain('not repository source');
+    expect(instructions?.length).toBeLessThanOrEqual(512);
+  });
   it('normalizes local dependency bootstrap failures before MCP without raw stack or paths', () => {
     const { hookPath, sentinel, leakedPath } = writeLocalRequireFailureHook();
     const failed = spawnSync(process.execPath, ['--require', hookPath, parentPath], {

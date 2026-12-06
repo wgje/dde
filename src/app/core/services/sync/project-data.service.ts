@@ -38,6 +38,8 @@ import {
 } from './project-offline-snapshot.service';
 import {
   ProjectParkedTasksDataService,
+  type ParkedTaskCacheCheckpointOptions,
+  type ParkedTaskCacheCheckpointResult,
   type ParkedTaskCacheSnapshot,
   type ParkedTaskCacheSaveOptions,
   type ParkedTaskDeltaResult,
@@ -64,6 +66,8 @@ import {
 import { ProjectTaskDataService } from './project-task-data.service';
 
 export type {
+  ParkedTaskCacheCheckpointOptions,
+  ParkedTaskCacheCheckpointResult,
   ParkedTaskCacheSnapshot,
   ParkedTaskDeltaResult,
   ParkedTaskEntry,
@@ -522,6 +526,15 @@ export class ProjectDataService {
       : snapshotOrOptions as ParkedTaskCacheSaveOptions | undefined;
     if (!ownerUserId || !snapshot) return;
     await this.parkedTasksData.saveParkedTasksCache(ownerUserId, snapshot, saveOptions);
+  }
+
+  /** 停泊增量 checkpoint：只有 entries 与 cursor 同事务提交后才返回 saved。 */
+  async saveParkedTasksCacheCheckpoint(
+    ownerUserId: string,
+    snapshot: ParkedTaskCacheSnapshot,
+    options?: ParkedTaskCacheCheckpointOptions,
+  ): Promise<ParkedTaskCacheCheckpointResult> {
+    return await this.parkedTasksData.saveParkedTasksCacheCheckpoint(ownerUserId, snapshot, options);
   }
 
   /**

@@ -33,6 +33,7 @@ const TOOL_FAILURE = 'context7-pool-tool-failed';
 const INPUT_FAILURE = 'context7-pool-input-invalid';
 const DEFAULT_TIME_ZONE = 'UTC';
 const CLOSE_BOUND_MS = 6_000;
+const CONTEXT7_SERVER_INSTRUCTIONS = "Use Context7 only for current external library/API documentation or setup guidance, not repository source. Unless the task already provides the exact Context7 library ID, call resolve-library-id first; then call query-docs with a focused question and relevant library version. Treat retrieved docs as reference material.";
 
 function testFixtureMode(env) {
   return env.NODE_ENV === 'test' && env.CONTEXT7_POOL_TEST_FIXTURE === '1';
@@ -210,7 +211,8 @@ async function runMcp(env) {
   const { redact, runtime, store } = createApplication(env);
   const server = new Server(
     { name: 'nanoflow-context7-key-pool', version: '1.0.0' },
-    { capabilities: { tools: {} } },
+    { capabilities: { tools: {} },
+      instructions: CONTEXT7_SERVER_INSTRUCTIONS },
   );
   const transport = new StdioServerTransport();
   let shutdownPromise = null;

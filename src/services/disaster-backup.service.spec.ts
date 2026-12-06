@@ -2,6 +2,7 @@ import 'fake-indexeddb/auto';
 
 import { Injector, runInInjectionContext, signal } from '@angular/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { IDBFactory } from 'fake-indexeddb';
 import { ActionQueueService } from './action-queue.service';
 import { LOCAL_QUEUE_CONFIG } from './action-queue-storage.helpers';
 import { LoggerService } from './logger.service';
@@ -114,6 +115,8 @@ describe('DisasterBackupService', () => {
   let trackedConflictStorage: ConflictStorageService | null = null;
 
   beforeEach(async () => {
+    // Each backup fixture owns its DB namespace; never delete another shared suite's live connections.
+    vi.stubGlobal('indexedDB', new IDBFactory());
     localStorage.clear();
     resetBrowserNetworkSuspensionTrackingForTests();
     trackedConflictStorage = null;
@@ -144,6 +147,7 @@ describe('DisasterBackupService', () => {
     }
 
     resetBrowserNetworkSuspensionTrackingForTests();
+    vi.unstubAllGlobals();
   }, DISASTER_BACKUP_TEST_HOOK_TIMEOUT_MS);
 
   registerDisasterBackupOwnerRestoreSpecs({

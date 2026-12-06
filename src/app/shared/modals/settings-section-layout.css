@@ -1,0 +1,17 @@
+/* Settings-only alignment. Never import this into the Text pane. */
+:host { display: block; min-width: 0; --settings-inset: 12px; --settings-gap: 8px; }
+.settings-section { border-color: var(--theme-border, #e7e5e4); }
+.settings-section > h3 { padding-inline: var(--settings-inset); font-size: 12px; line-height: 20px; font-weight: 600; color: var(--theme-text-dark, #292524); }
+.settings-section-body > .grid { min-width: 0; min-height: 44px; column-gap: calc(var(--settings-gap) * 2); }
+.settings-section-body > .grid > :last-child { justify-self: end; }
+.settings-section-body > .grid > :first-child { min-width: 0; }
+.settings-section-body app-settings-help-label { color: var(--theme-text-dark, #44403c); font-weight: 500; }
+.settings-section-body button[role="switch"][aria-checked="true"] { background-color: var(--retro-teal, #0f766e); }
+.settings-section-body button[role="switch"] { justify-self: end; box-shadow: none; }
+.settings-section-body button:focus-visible, .settings-section-body select:focus-visible { outline: 2px solid var(--retro-teal, #0f766e); outline-offset: 3px; }
+.settings-section-body select { color: var(--theme-text-dark, #44403c); border-color: var(--theme-border, #d6d3d1); background: var(--theme-bg, #fafaf9); box-shadow: none; border-radius: 4px; }
+.settings-section-body > .grid-cols-5 { justify-items: stretch; }
+.settings-section-body > .grid-cols-5 > button { justify-self: stretch; }
+.settings-section-body > .grid-cols-5 > button > div { box-shadow: none; background-image: none; }
+
+.settings-section-body .bg-indigo-500, .settings-section-body .bg-indigo-600 { background-color: var(--retro-teal, #0f766e); }

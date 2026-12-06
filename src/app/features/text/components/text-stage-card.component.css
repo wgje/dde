@@ -14,18 +14,29 @@
   backface-visibility: hidden;
 }
 
-.animate-collapse-open {
-  animation: collapseOpen 0.15s ease-out;
+/* Animate intrinsic content height, not a viewport-sized max-height ceiling.
+   Keep task nodes and padding stable so repeated toggles do not rebuild or jump. */
+.stage-collapse { display: grid; grid-template-rows: 0fr; transition: grid-template-rows var(--stage-motion-duration) var(--stage-motion-easing); }
+.stage-collapse.is-expanded { grid-template-rows: 1fr; }
+.stage-collapse-clip { min-height: 0; overflow: hidden; }
+/* Share the height rhythm instead of letting the chevron finish first. */
+.stage-disclosure-icon svg { transition: transform var(--stage-motion-duration) var(--stage-motion-easing); }
+@media (prefers-reduced-motion: reduce) {
+  .stage-collapse, .stage-disclosure-icon svg { transition: none; }
 }
 
-@keyframes collapseOpen {
-  from {
-    opacity: 0;
-    transform: translateY(-4px);
-  }
-
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
+/* Keep stage and task content edges predictable without stretching short columns. */
+:host {
+  --stage-motion-duration: 320ms;
+  --stage-motion-easing: cubic-bezier(.4, 0, .2, 1);
+  display: block;
+  min-width: 0;
 }
+.stage-disclosure:hover { background: transparent; }
+.stage-disclosure { min-height: 40px; gap: 12px; }
+.stage-disclosure > span { min-width: 0; }
+@media (pointer: coarse) { .text-stage-card:not(.w-full) .stage-disclosure { min-height: 48px; } }
+
+.stage-disclosure > span:first-child { color: var(--theme-text-dark, #44403c); }
+.stage-task-count { min-width: 16px; text-align: center; font-weight: 500; color: var(--theme-text, #57534e); }
+.text-stage-card.w-full .stage-disclosure { min-height: 0; gap: 0; }

@@ -581,4 +581,64 @@ export function registerConnectionSyncRpcUpsertSpecs(
     expect(mockRetryQueue.recordCircuitSuccess).not.toHaveBeenCalled();
     expect(mockConflictStorage.saveConflict).toHaveBeenCalled();
   });
+
+  it.each(['applied', 'idempotent-replay'] as const)(
+    'stale %s connection replay preserves local snapshot in durable conflict evidence',
+    async status => {
+      const { service, mockSyncRpcClient, mockConnectionsUpsert, mockRetryQueue, mockConflictStorage } = getContext();
+      mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
+      const operationId = '00000000-0000-4000-8000-000000000116';
+      const serverUpdatedAt = '2026-04-30T00:01:00.000Z';
+      mockSyncRpcClient.upsertConnection.mockResolvedValueOnce(createSyncRpcResult({
+        status, stalePayload: true, serverUpdatedAt,
+      }));
+      const connection: Connection = {
+        id: 'connection-rpc-stale-replay',
+        source: 'task-a', target: 'task-b',
+        title: 'Retained local title',
+        updatedAt: '2026-04-30T00:00:00.000Z',
+      };
+      const originalConnection = { ...connection };
+
+      await expect(service.pushConnection(connection, 'project-1', false, false, true, 'user-1', operationId))
+        .rejects.toBeInstanceOf(PermanentFailureError);
+
+      expect(connection).toEqual(originalConnection);
+      expect(mockConnectionsUpsert).not.toHaveBeenCalled();
+      expect(mockRetryQueue.recordCircuitSuccess).not.toHaveBeenCalled();
+      expect(mockConflictStorage.saveConflict).toHaveBeenCalledWith(expect.objectContaining({
+        ownerUserId: 'user-1',
+        localProject: expect.objectContaining({
+          connections: expect.arrayContaining([expect.objectContaining(originalConnection)]),
+        }),
+        operationConflicts: [expect.objectContaining({
+          operationId,
+          localEntity: originalConnection,
+          code: 'CONNECTION_REMOTE_NEWER',
+          details: expect.objectContaining({ remoteUpdatedAt: serverUpdatedAt }),
+        })],
+      }));
+    },
+  );
+
+  it('keeps stale connection replay queued when durable conflict evidence cannot be saved', async () => {
+    const { service, mockSyncRpcClient, mockConnectionsUpsert, mockRetryQueue, mockConflictStorage } = getContext();
+    mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
+    mockConflictStorage.saveConflict.mockResolvedValueOnce(false);
+    mockSyncRpcClient.upsertConnection.mockResolvedValueOnce(createSyncRpcResult({
+      status: 'applied', stalePayload: true, serverUpdatedAt: '2026-04-30T00:01:00.000Z',
+    }));
+    const connection: Connection = {
+      id: 'connection-rpc-stale-evidence-save-failed', source: 'task-a', target: 'task-b',
+      updatedAt: '2026-04-30T00:00:00.000Z',
+    };
+
+    await expect(service.pushConnection(
+      connection, 'project-1', false, false, true, 'user-1', '00000000-0000-4000-8000-000000000117',
+    )).rejects.toSatisfy(isRetryDeferredError);
+    expect(mockConnectionsUpsert).not.toHaveBeenCalled();
+    expect(mockRetryQueue.recordCircuitSuccess).not.toHaveBeenCalled();
+    expect(mockConflictStorage.saveConflict).toHaveBeenCalled();
+  });
+
 }

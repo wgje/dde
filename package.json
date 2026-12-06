@@ -8,7 +8,7 @@
   },
   "scripts": {
     "ng": "node scripts/run-ng.cjs",
-    "start": "npm run config && cross-env NODE_OPTIONS=--max_old_space_size=2048 NG_BUILD_MAX_WORKERS=1 NG_BUILD_PARALLEL_TS=0 NG_BUILD_TYPE_CHECK=0 node scripts/run-ng.cjs serve",
+    "start": "cross-env NG_APP_DEMO_WORKSPACE=1 npm run config && cross-env NG_APP_DEMO_WORKSPACE=1 NODE_OPTIONS=--max_old_space_size=2048 NG_BUILD_MAX_WORKERS=1 NG_BUILD_PARALLEL_TS=0 NG_BUILD_TYPE_CHECK=0 node scripts/run-ng.cjs serve",
     "start:e2e": "node scripts/set-env.cjs && cross-env NODE_OPTIONS=--max_old_space_size=2048 NG_BUILD_MAX_WORKERS=1 NG_BUILD_PARALLEL_TS=0 NG_BUILD_TYPE_CHECK=0 node scripts/run-ng.cjs serve",
     "build": "npm run config && cross-env NODE_OPTIONS=--max_old_space_size=2048 NG_BUILD_MAX_WORKERS=1 NG_BUILD_PARALLEL_TS=0 NG_BUILD_TYPE_CHECK=0 node scripts/run-ng.cjs build && node scripts/generate-launch-html.cjs && node scripts/inject-modulepreload.cjs && node scripts/patch-ngsw-html-hashes.cjs && node scripts/validate-launch-shared-markers.cjs && node scripts/validate-launch-artifact-closure.cjs && node scripts/generate-version-json.cjs && node scripts/generate-artifact-manifest.cjs",
     "build:stats": "npm run config && cross-env NODE_OPTIONS=--max_old_space_size=2048 NG_BUILD_MAX_WORKERS=1 NG_BUILD_PARALLEL_TS=0 NG_BUILD_TYPE_CHECK=0 node scripts/run-ng.cjs build --stats-json && node scripts/generate-launch-html.cjs && node scripts/inject-modulepreload.cjs && node scripts/patch-ngsw-html-hashes.cjs && node scripts/validate-launch-shared-markers.cjs && node scripts/validate-launch-artifact-closure.cjs && node scripts/generate-version-json.cjs && node scripts/generate-artifact-manifest.cjs",
@@ -107,6 +107,7 @@
     "quality:guard:build-deterministic": "node scripts/ci/check-build-deterministic.cjs",
     "quality:guard:artifact-trends": "node scripts/ci/check-artifact-trends.cjs",
     "quality:guard:env-flags": "node scripts/ci/check-env-flags.cjs",
+    "quality:guard:demo-preview": "node scripts/contracts/check-demo-preview-coverage.cjs",
     "docs:context7:validate": "node scripts/validate-context7-docs.cjs",
     "docs:context7:guard": "npm run docs:context7:validate && npm run quality:guard:context7-coupled:working-tree",
     "docs:human:validate": "node scripts/validate-human-docs.cjs",

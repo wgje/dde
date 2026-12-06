@@ -15,6 +15,11 @@ import { FocusPreferenceService } from '../../../services/focus-preference.servi
 import { GateService } from '../../../services/gate.service';
 import { LocalBackupUIService } from './settings-modal/local-backup-ui.service';
 import { SiyuanSettingsUIService } from './settings-modal/siyuan-settings-ui.service';
+import { SettingsModalBackupComponent, SettingsBackupAction } from './settings-modal-backup.component';
+import { SettingsModalSiyuanComponent, SettingsSiyuanAction } from './settings-modal-siyuan.component';
+import { SettingsModalTransferComponent, SettingsTransferAction } from './settings-modal-transfer.component';
+import { SettingsModalFocusComponent } from './settings-modal-focus.component';
+import { SettingsModalRoutinesComponent } from './settings-modal-routines.component';
 import { SettingsModalAppearanceComponent } from './settings-modal-appearance.component';
 import { ThemeType, ColorMode, Project } from '../../../models';
 import {
@@ -24,7 +29,7 @@ import {
 @Component({
   selector: 'app-settings-modal',
   standalone: true,
-  imports: [CommonModule, FormsModule, SettingsModalAppearanceComponent],
+  imports: [CommonModule, FormsModule, SettingsModalAppearanceComponent, SettingsModalFocusComponent, SettingsModalRoutinesComponent, SettingsModalTransferComponent, SettingsModalSiyuanComponent, SettingsModalBackupComponent],
   providers: [LocalBackupUIService, SiyuanSettingsUIService],
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: './settings-modal.component.html',
@@ -495,6 +500,40 @@ export class SettingsModalComponent {
   /**
    * 切换大门功能
    */
+  handleBackupSectionAction(action: SettingsBackupAction): void {
+    switch (action) {
+      case 'setup': void this.handleSetupLocalBackup(); break;
+      case 'revoke': void this.handleRevokeLocalBackup(); break;
+      case 'resume': void this.resumeLocalBackupPermission(); break;
+      case 'toggle': void this.toggleAutoBackup(); break;
+      case 'backup': void this.handleManualBackup(); break;
+      case 'restore': void this.handleRestoreFromLocalBackup(); break;
+      case 'cancel': this.cancelRestore(); break;
+      case 'preview': void this.loadRestorePreview(); break;
+      case 'back': this.backFromRestorePreview(); break;
+      case 'confirm': void this.confirmRestore(); break;
+    }
+  }  handleSiyuanSectionAction(action: SettingsSiyuanAction): void {
+    switch (action) {
+      case 'save': void this.saveSiyuanConfigToExtension(); break;
+      case 'test': void this.testSiyuanConnection(); break;
+      case 'clear': void this.clearSiyuanCache(); break;
+      case 'forget': void this.forgetSiyuanConfig(); break;
+    }
+  }
+  handleTransferSectionAction(action: SettingsTransferAction): void {
+    switch (action) {
+      case 'auto-resolve': this.toggleAutoResolve(); break;
+      case 'export': void this.handleExport(); break;
+      case 'import': this.triggerImportFileSelect(); break;
+      case 'safety-export': void this.handleDataSafetyPackageExport(); break;
+      case 'safety-restore': this.triggerDataSafetyRestoreFileSelect(); break;
+      case 'attachment-export': void this.handleAttachmentExport(); break;
+      case 'attachment-import': this.triggerAttachmentImportFileSelect(); break;
+      case 'cancel-restore': this.cancelRestore(); break;
+      case 'confirm-restore': void this.confirmRestore(); break;
+    }
+  }
   toggleGateEnabled(): void {
     const current = this.focusPreferenceService.preferences().gateEnabled;
     this.focusPreferenceService.update({ gateEnabled: !current });

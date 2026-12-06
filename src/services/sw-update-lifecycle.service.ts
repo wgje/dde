@@ -18,12 +18,14 @@ import { Injectable, inject, DestroyRef } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import type { Subscription } from 'rxjs';
 import { filter } from 'rxjs/operators';
-import { SwUpdate, VersionReadyEvent } from '@angular/service-worker';
+import { SwUpdate, VersionReadyEvent, NoNewVersionDetectedEvent } from '@angular/service-worker';
 import { LoggerService } from './logger.service';
 import { ToastService } from './toast.service';
 import { AppLifecycleOrchestratorService } from './app-lifecycle-orchestrator.service';
 import { AppLifecycleReloadCoordinator } from './app-lifecycle-reload.coordinator';
 import { APP_LIFECYCLE_CONFIG } from '../config/app-lifecycle.config';
+import { withLifecycleTimeout } from './app-lifecycle-timing.helpers';
+import { hasDifferentInstalledShell } from '../utils/sw-installed-version';
 
 /** 触发版本检查的时机来源（记入日志，便于诊断更新链路） */
 export type SwUpdateCheckReason = 'startup' | 'periodic' | 'visibility' | 'focus' | 'online';
@@ -41,8 +43,10 @@ export class SwUpdateLifecycleService {
   private swUpdateInitialCheckTimer: ReturnType<typeof setTimeout> | null = null;
   private swUpdatePollTimer: ReturnType<typeof setInterval> | null = null;
   private swUpdateCheckInFlight = false;
+  private installedShellCheckInFlight = false;
   private swUpdateCheckGeneration = 0;
   private versionReloadState: VersionReloadState = 'idle';
+  private versionReloadAction: (() => Promise<void>) | null = null;
   private versionReloadRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private lastSwUpdateCheckAt = 0;
   private initialized = false;
@@ -80,10 +84,15 @@ export class SwUpdateLifecycleService {
     if (!this.versionUpdatesSubscribed) {
       this.versionUpdatesSubscription = this.swUpdate.versionUpdates
         .pipe(
-          filter((evt): evt is VersionReadyEvent => evt.type === 'VERSION_READY'),
+          filter((evt): evt is VersionReadyEvent | NoNewVersionDetectedEvent =>
+            evt.type === 'VERSION_READY' || evt.type === 'NO_NEW_VERSION_DETECTED'),
           takeUntilDestroyed(this.destroyRef)
         )
-        .subscribe(() => {
+        .subscribe(evt => {
+          if (evt.type === 'NO_NEW_VERSION_DETECTED') {
+            void this.recoverInstalledShellPrompt(evt.version.hash);
+            return;
+          }
           this.appLifecycle.markVersionReady();
           this.showVersionReloadPrompt(this.swUpdateCheckGeneration, 'idle');
         });
@@ -107,7 +116,9 @@ export class SwUpdateLifecycleService {
     this.stopped = true;
     this.swUpdateCheckGeneration += 1;
     this.swUpdateCheckInFlight = false;
+    this.installedShellCheckInFlight = false;
     this.versionReloadState = 'idle';
+    this.versionReloadAction = null;
     if (this.versionReloadRetryTimer !== null) clearTimeout(this.versionReloadRetryTimer);
     this.versionReloadRetryTimer = null;
     this.initialized = false;
@@ -170,14 +181,28 @@ export class SwUpdateLifecycleService {
       return;
     }
 
+    // Toasts can be dismissed or evicted by other feedback. Keep a downloaded
+    // update reachable on the next eligible resume/check, without stacking prompts.
+    if (this.versionReloadState === 'prompted' && this.versionReloadAction
+      && !this.toast.messages().some(message => message.action?.onClick === this.versionReloadAction)) {
+      this.versionReloadState = 'idle';
+      this.showVersionReloadPrompt(this.swUpdateCheckGeneration, 'idle');
+    }
+
     const checkGeneration = this.swUpdateCheckGeneration;
     this.swUpdateCheckInFlight = true;
     try {
-      const updateFound = await this.swUpdate.checkForUpdate();
+      const updateFound = await withLifecycleTimeout(
+        this.swUpdate.checkForUpdate(), APP_LIFECYCLE_CONFIG.SW_UPDATE_CHECK_TIMEOUT_MS,
+      );
       if (!this.isCurrentLifecycleGeneration(checkGeneration)) return;
 
       this.lastSwUpdateCheckAt = now;
       if (updateFound) {
+        // Do not rely on broadcast delivery alone. A successful check is also
+        // authoritative; the state gate deduplicates event and acknowledgement.
+        this.appLifecycle.markVersionReady();
+        this.showVersionReloadPrompt(checkGeneration, 'idle');
         this.logger.info('SwUpdate checkForUpdate detected a deploy version', { reason });
       } else {
         this.logger.debug('SwUpdate checkForUpdate completed without new version', { reason });
@@ -196,6 +221,22 @@ export class SwUpdateLifecycleService {
     }
   }
 
+  private async recoverInstalledShellPrompt(installedHash: string): Promise<void> {
+    if (this.stopped || this.installedShellCheckInFlight || this.versionReloadState !== 'idle'
+      || typeof document === 'undefined' || document.visibilityState !== 'visible') return;
+    const generation = this.swUpdateCheckGeneration;
+    this.installedShellCheckInFlight = true;
+    try {
+      const differs = await withLifecycleTimeout(hasDifferentInstalledShell(installedHash), 5000);
+      if (!differs || !this.isCurrentLifecycleGeneration(generation)) return;
+      this.appLifecycle.markVersionReady();
+      this.showVersionReloadPrompt(generation, 'idle');
+    } catch { /* Evidence unavailable: keep editing, retry on a later check. */ }
+    finally {
+      if (this.swUpdateCheckGeneration === generation) this.installedShellCheckInFlight = false;
+    }
+  }
+
   private isCurrentLifecycleGeneration(checkGeneration: number): boolean {
     return !this.stopped && this.swUpdateCheckGeneration === checkGeneration;
   }
@@ -203,12 +244,13 @@ export class SwUpdateLifecycleService {
   private showVersionReloadPrompt(generation: number, expectedState: 'idle' | 'retry-pending'): void {
     if (!this.isCurrentLifecycleGeneration(generation) || this.versionReloadState !== expectedState) return;
     this.versionReloadState = 'prompted';
+    this.versionReloadAction = () => this.runVersionReload(generation);
     this.toast.info('🚀 发现新版本', '软件有更新可用，点击刷新获取最新功能', {
       duration: 0,
       action: {
         label: '立即刷新',
         pendingLabel: '正在刷新…',
-        onClick: () => this.runVersionReload(generation),
+        onClick: this.versionReloadAction,
       },
     });
   }
@@ -242,9 +284,9 @@ export class SwUpdateLifecycleService {
   private logVersionReloadResult(message: string, extra?: Record<string, unknown>): void {
     try {
       if (message === 'lifecycle.version-reload.activate-ok') this.logger.info('SwUpdate activateUpdate succeeded');
-      else this.logger.warn('SwUpdate activateUpdate failed; falling back to force-clear-cache', extra);
+      else this.logger.warn('SwUpdate activateUpdate failed; reloading without clearing caches', extra);
     } catch {
-      // Diagnostic sinks cannot block the coordinator's force-clear fallback.
+      // Diagnostic sinks cannot block the coordinator's reload fallback.
     }
   }
 

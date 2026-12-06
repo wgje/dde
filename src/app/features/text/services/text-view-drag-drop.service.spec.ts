@@ -37,6 +37,16 @@ describe('TextViewDragDropService', () => {
     ...overrides,
   });
 
+  it('tracks displayed source stage while keeping touch payload canonical', () => {
+    const task=createTask({stage:2,parentId:'archived-parent'});
+    service.startDrag(task,1);
+    expect(service.draggingTaskId()).toBe(task.id);
+    service.startTouchDrag(task,createTouch(10,10),()=>{},{sourceStage:1,gestureMode:'handle'});
+    const state=(service as unknown as {touchState:{task:Task;originalStage:number}}).touchState;
+    expect(state.originalStage).toBe(1);expect(state.task).toBe(task);expect(task.stage).toBe(2);
+    service.cleanup();
+  });
+
   const createTouch = (clientX: number, clientY: number): Touch => ({
     clientX,
     clientY,

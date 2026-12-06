@@ -112,6 +112,46 @@ describe('AppLifecycleReloadCoordinator', () => {
     expect(resetVersionPrompt).toHaveBeenCalledOnce();
   });
 
+  it('applies a ready version by reloading without deleting application caches', async () => {
+    swUpdate.isEnabled = true;
+    swUpdate.activateUpdate.mockResolvedValueOnce(true);
+    const reload = vi.fn();
+    Object.assign(coordinator, { reloadVersionPage: reload });
+    localStorage.setItem('pwa-update-synthetic-pending', 'preserved');
+    try {
+      await coordinator.triggerVersionReload(vi.fn(), vi.fn());
+      expect(reload).toHaveBeenCalledOnce();
+      expect(reloadViaForceClearCacheMock).not.toHaveBeenCalled();
+      expect(localStorage.getItem('pwa-update-synthetic-pending')).toBe('preserved');
+    } finally { localStorage.removeItem('pwa-update-synthetic-pending'); }
+  });
+
+  it('does not wait forever for a worker activation acknowledgement', async () => {
+    swUpdate.isEnabled = true;
+    swUpdate.activateUpdate.mockImplementationOnce(() => new Promise(() => {}));
+    const reload = vi.fn();
+    Object.assign(coordinator, { reloadVersionPage: reload });
+    const pending = coordinator.triggerVersionReload(vi.fn(), vi.fn());
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(reload).toHaveBeenCalledOnce();
+    expect(reloadViaForceClearCacheMock).not.toHaveBeenCalled();
+    await pending;
+  });
+
+  it('does not let diagnostic failures block the version reload or retry callback', async () => {
+    swUpdate.isEnabled = true;
+    const reload = vi.fn();
+    Object.assign(coordinator, { reloadVersionPage: reload });
+    const breadcrumb = vi.fn(() => { throw new Error('diagnostics unavailable'); });
+    await coordinator.triggerVersionReload(breadcrumb, vi.fn());
+    expect(reload).toHaveBeenCalledOnce();
+    reload.mockImplementationOnce(() => { throw new Error('navigation blocked'); });
+    loggerCategory.warn.mockImplementationOnce(() => { throw new Error('logger unavailable'); });
+    const retry = vi.fn();
+    await expect(coordinator.triggerVersionReload(vi.fn(), retry)).resolves.toBeUndefined();
+    expect(retry).toHaveBeenCalledOnce();
+  });
+
   it('does not consume quota or schedule an automatic reload while offline', () => {
     online = false;
 
@@ -158,10 +198,12 @@ describe('AppLifecycleReloadCoordinator', () => {
     expect(JSON.parse(localStorage.getItem('nanoflow.lifecycle.auto-reload') ?? '{}').count).toBe(1);
   });
 
-  it('keeps activation failure compatible with the force-clear recovery path', async () => {
+  it('falls back to a non-destructive reload when activation fails', async () => {
     swUpdate.isEnabled = true;
     swUpdate.activateUpdate.mockRejectedValueOnce(new Error('activation failed'));
     const addBreadcrumb = vi.fn();
+    const reload = vi.fn();
+    Object.assign(coordinator, { reloadVersionPage: reload });
 
     await coordinator.triggerVersionReload(addBreadcrumb, vi.fn());
 
@@ -170,7 +212,8 @@ describe('AppLifecycleReloadCoordinator', () => {
       'manual',
       { error: 'activation failed' },
     );
-    expect(reloadViaForceClearCacheMock).toHaveBeenCalledOnce();
+    expect(reloadViaForceClearCacheMock).not.toHaveBeenCalled();
+    expect(reload).toHaveBeenCalledOnce();
   });
 
   it('cancels a pending timer and restores quota when session runtime resets', async () => {

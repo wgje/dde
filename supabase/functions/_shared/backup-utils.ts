@@ -204,10 +204,21 @@ export interface BackupRoutineCompletion {
   updatedAt?: string;
 }
 
+/** Raw inspect-only snapshot candidates. Import must never implicitly publish or cloud-replay these. */
+export interface BackupPendingOfflineSnapshotWrite {
+  id: string;
+  ownerUserId: string;
+  savedAt: string;
+  payload: string;
+  state: 'pending' | 'writing' | 'failed' | 'superseded';
+  reason: 'write-failed' | 'writer-paused' | 'superseded' | null;
+}
+
 export interface BackupLocalState {
   offlineSnapshot?: {
     localStorage?: string | null;
     indexedDb?: string | null;
+    pendingWrites?: BackupPendingOfflineSnapshotWrite[];
   };
   dockSnapshot?: {
     localStorage?: string | null;

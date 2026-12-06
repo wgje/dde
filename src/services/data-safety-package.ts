@@ -2,6 +2,8 @@ import type { SyncRpcResult, SyncRpcStatus, TaskWriteIntent } from './sync-rpc-c
 import { buildStoreRestoreOperations } from './data-safety-package-restore-plan.helpers';
 import { validateDataSafetyPackageContents } from './data-safety-package-validation.helpers';
 import type { LegacyRetryReviewBackupItem } from './legacy-retry-review-backup.helpers';
+import type { BackupPendingOfflineSnapshotWrite } from '../../supabase/functions/_shared/backup-utils';
+import type { DataSafetyPendingSnapshotJournal } from './data-safety-pending-snapshot.helpers';
 
 export const DATA_SAFETY_PACKAGE_SCHEMA_VERSION = '1.0.0' as const;
 
@@ -57,6 +59,10 @@ export interface DataSafetyDeadLetterItem extends UnknownRecord {
 export interface DataSafetyOfflineSnapshotMirrors {
   localStorage?: string | null;
   indexedDb?: string | null;
+  /** Recovery evidence; original IDs/bytes retained, inspect-only on restore. */
+  pendingWrites?: BackupPendingOfflineSnapshotWrite[];
+  /** Versioned durable-authority journal export; inspect-only, never replayed as the snapshot. */
+  pendingJournal?: DataSafetyPendingSnapshotJournal;
 }
 
 export interface DataSafetyLocalStateSnapshot {
@@ -88,6 +94,7 @@ export interface DataSafetySyncSnapshot {
     retryQueue: number;
     actionQueue: number;
     deadLetters: number;
+    pendingSnapshots?: number;
   };
 }
 
@@ -182,6 +189,7 @@ export interface DataSafetyIntegritySnapshot {
     legacyRetryReview?: number;
     actionQueue: number;
     deadLetters: number;
+    pendingSnapshots?: number;
   };
   checksum: string;
 }
@@ -250,7 +258,7 @@ export interface DataSafetyReplaySummary {
   byEntity: Record<string, number>;
 }
 
-export type DataSafetyReplaySource = 'retryQueue' | 'actionQueue' | 'auditLog';
+export type DataSafetyReplaySource = 'retryQueue' | 'actionQueue' | 'auditLog' | 'pendingSnapshot';
 
 export interface DataSafetyReplayPlanStep {
   source: DataSafetyReplaySource;
@@ -280,6 +288,7 @@ export interface DataSafetyReplayPlan {
     retryQueue: number;
     actionQueue: number;
     auditLog: number;
+    pendingSnapshot?: number;
   };
 }
 
@@ -408,10 +417,13 @@ export function summarizeReplayableActions(pkg: DataSafetyExportPackage): DataSa
 }
 
 export function buildReplayPlan(pkg: DataSafetyReplayPlanSource): DataSafetyReplayPlan {
+  const pendingStepCount = (pkg.localState.offlineSnapshots?.pendingWrites ?? []).length
+    + (pkg.localState.offlineSnapshots?.pendingJournal ? 1 : 0);
   const steps = [
     ...pkg.replayLog.map(toAuditReplayPlanStep),
     ...pkg.localState.actionQueue.map(toActionQueueReplayPlanStep),
     ...pkg.localState.retryQueue.map(toRetryQueueReplayPlanStep),
+    ...toPendingSnapshotReplayPlanSteps(pkg.localState),
   ].sort(compareReplayPlanSteps);
 
   return {
@@ -425,24 +437,25 @@ export function buildReplayPlan(pkg: DataSafetyReplayPlanSource): DataSafetyRepl
       retryQueue: steps.filter(step => step.source === 'retryQueue').length,
       actionQueue: steps.filter(step => step.source === 'actionQueue').length,
       auditLog: steps.filter(step => step.source === 'auditLog').length,
+      ...(pendingStepCount > 0 ? { pendingSnapshot: pendingStepCount } : {}),
     },
   };
 }
 
 export function buildLastWriteExplain(input: BuildLastWriteExplainInput): DataSafetyLastWriteExplain {
   const afterVersion = resolveAfterVersion(input.rpcResult, input.beforeVersion);
-  const lwwDecision = resolveLwwDecision(input.rpcResult.status);
+  const lwwDecision = resolveLwwDecision(input.rpcResult);
 
   return {
     operationId: input.operationId,
-    actor: { sourceUserId: input.sourceUserId },
+    actor: input.sourceUserId === undefined ? {} : { sourceUserId: input.sourceUserId },
     entity: { type: input.entityType, id: input.entityId },
     operation: input.operation,
-    writeIntent: input.writeIntent,
+    ...(input.writeIntent === undefined ? {} : { writeIntent: input.writeIntent }),
     localTimestamp: input.localTimestamp,
-    updatedAtBaseline: input.updatedAtBaseline,
-    beforeVersion: input.beforeVersion,
-    afterVersion,
+    ...(input.updatedAtBaseline === undefined ? {} : { updatedAtBaseline: input.updatedAtBaseline }),
+    ...(input.beforeVersion === undefined ? {} : { beforeVersion: input.beforeVersion }),
+    ...(afterVersion === undefined ? {} : { afterVersion }),
     queueResult: {
       enteredRetryQueue: input.enteredRetryQueue,
       retryCount: input.retryCount,
@@ -454,7 +467,7 @@ export function buildLastWriteExplain(input: BuildLastWriteExplainInput): DataSa
       after: input.lastSyncTimeAfter,
       advanced: input.lastSyncTimeBefore !== input.lastSyncTimeAfter,
     },
-    conflict: input.conflict,
+    ...(input.conflict === undefined ? {} : { conflict: input.conflict }),
   };
 }
 
@@ -463,6 +476,7 @@ function buildTableCounts(
   localState: DataSafetyLocalStateSnapshot,
 ): DataSafetyIntegritySnapshot['tableCounts'] {
   const legacyRetryReviewCount = (localState.legacyRetryReview ?? []).length;
+  const pendingSnapshotCount = (localState.offlineSnapshots?.pendingWrites ?? []).length;
   return {
     projects: localData.projects.length,
     tasks: localData.tasks.length,
@@ -472,6 +486,7 @@ function buildTableCounts(
     actionQueue: localState.actionQueue.length,
     deadLetters: localState.deadLetters.length,
     ...(legacyRetryReviewCount > 0 ? { legacyRetryReview: legacyRetryReviewCount } : {}),
+    ...(pendingSnapshotCount > 0 ? { pendingSnapshots: pendingSnapshotCount } : {}),
   };
 }
 
@@ -618,6 +633,55 @@ function toRetryQueueReplayPlanStep(item: DataSafetyRetryQueueItem): DataSafetyR
   };
 }
 
+function toPendingSnapshotReplayPlanSteps(
+  localState: DataSafetyLocalStateSnapshot,
+): DataSafetyReplayPlanStep[] {
+  const mirrors = localState.offlineSnapshots;
+  if (!mirrors) return [];
+  const steps: DataSafetyReplayPlanStep[] = (mirrors.pendingWrites ?? []).map(record => ({
+    source: 'pendingSnapshot',
+    operationId: `pending-snapshot:${record.id}`,
+    entityType: 'offline-snapshot',
+    entityId: record.id,
+    operation: 'write',
+    replayable: false,
+    reason: 'pending-snapshot-inspection-only',
+    localTimestamp: Date.parse(record.savedAt),
+    updatedAtBaseline: null,
+    retryCount: 0,
+    queue: { enteredRetryQueue: true, retryCount: 0 },
+    rpc: { status: `pending-snapshot-${record.state}` },
+    lww: { decision: 'unknown', reason: `pendingSnapshot-${record.state}` },
+    lastSyncTime: { before: null, after: null, advanced: false },
+  }));
+  if (mirrors.pendingJournal) {
+    const journal = mirrors.pendingJournal;
+    steps.push({
+      source: 'pendingSnapshot',
+      operationId: `pending-snapshot-journal:${journal.ownerUserId}`,
+      entityType: 'offline-snapshot-journal',
+      entityId: journal.ownerUserId,
+      operation: 'inspect',
+      replayable: false,
+      reason: 'durable-journal-inspection-only',
+      localTimestamp: journal.export.current
+        ? Date.parse(journal.export.current.savedAt)
+        : 0,
+      updatedAtBaseline: null,
+      retryCount: 0,
+      queue: { enteredRetryQueue: false, retryCount: 0 },
+      rpc: { status: 'durable-journal-export' },
+      lww: {
+        decision: 'unknown',
+        reason: journal.export.current ? 'durable-journal-committed-current' : 'durable-journal-candidates-only',
+      },
+      lastSyncTime: { before: null, after: null, advanced: false },
+    });
+  }
+  return steps;
+}
+
+
 function compareReplayPlanSteps(a: DataSafetyReplayPlanStep, b: DataSafetyReplayPlanStep): number {
   return a.localTimestamp - b.localTimestamp
     || replaySourceRank(a.source) - replaySourceRank(b.source)
@@ -627,6 +691,7 @@ function compareReplayPlanSteps(a: DataSafetyReplayPlanStep, b: DataSafetyReplay
 }
 
 function replaySourceRank(source: DataSafetyReplaySource): number {
+  if (source === 'pendingSnapshot') return 3;
   if (source === 'auditLog') return 0;
   if (source === 'actionQueue') return 1;
   return 2;
@@ -640,12 +705,23 @@ function resolveAfterVersion(
   rpcResult: DataSafetyRpcSnapshot,
   beforeVersion?: string | null,
 ): string | null | undefined {
+  // A partial stale apply does not certify a new version of the complete local payload.
+  if (isStaleSuccess(rpcResult)) return beforeVersion;
   if (typeof rpcResult.serverUpdatedAt === 'string') return rpcResult.serverUpdatedAt;
   if (typeof rpcResult.remoteUpdatedAt === 'string') return rpcResult.remoteUpdatedAt;
   return beforeVersion;
 }
 
-function resolveLwwDecision(status: SyncRpcStatus | string): DataSafetyLwwDecision {
+function isStaleSuccess(rpcResult: DataSafetyRpcSnapshot): boolean {
+  return rpcResult.stalePayload === true
+    && (rpcResult.status === 'applied' || rpcResult.status === 'idempotent-replay');
+}
+
+function resolveLwwDecision(rpcResult: DataSafetyRpcSnapshot): DataSafetyLwwDecision {
+  if (isStaleSuccess(rpcResult)) {
+    return { decision: 'unknown', reason: 'stale-payload-preserved-remotely' };
+  }
+  const status = rpcResult.status;
   if (status === 'applied') return { decision: 'local-applied', reason: status };
   if (status === 'idempotent-replay') return { decision: 'idempotent-replay', reason: status };
   if (status === 'remote-newer' || status === 'deleted-remote-newer') {

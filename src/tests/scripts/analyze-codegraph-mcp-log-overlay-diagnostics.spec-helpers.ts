@@ -12,6 +12,51 @@ import {
 const ANALYZER_SPEC_TIMEOUT_MS = 30_000;
 
 export function registerAnalyzeCodegraphMcpLogOverlayDiagnosticSpecs(): void {
+  it('preserves bounded CURRENT validation diagnostics in the overlay failure summary', () => {
+    const logPath = makeLog([{
+      ts: '2026-11-26T04:00:00.000Z',
+      event: 'overlay-worker.response',
+      ok: false,
+      failureClass: 'overlay-current-invalid',
+      error: 'overlay-current-current-invalid',
+      errorCode: 'CURRENT_INVALID',
+      diagnostic: {
+        errorCode: 'CURRENT_INVALID',
+        stage: 'current.parse',
+        reason: 'non-canonical-json',
+        file: 'CURRENT.json',
+        attemptCount: 3,
+        retryCount: 2,
+        maxAttempts: 3,
+        rawContents: 'must-not-reach-summary',
+      },
+    }]);
+
+    const result = runAnalyzer(logPath);
+    const summary = JSON.parse(result.stdout);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(summary.overlayFailures).toMatchObject({
+      count: 1,
+      byClass: { 'overlay-current-invalid': 1 },
+      latest: {
+        event: 'overlay-worker.response',
+        error: 'overlay-current-current-invalid',
+        errorCode: 'CURRENT_INVALID',
+        diagnostic: {
+          errorCode: 'CURRENT_INVALID',
+          stage: 'current.parse',
+          reason: 'non-canonical-json',
+          file: 'CURRENT.json',
+          attemptCount: 3,
+          retryCount: 2,
+          maxAttempts: 3,
+        },
+      },
+    });
+    expect(JSON.stringify(summary.overlayFailures.latest)).not.toContain('must-not-reach-summary');
+  }, ANALYZER_SPEC_TIMEOUT_MS);
+
   it('tracks overlay timeouts separately from transport failures', () => {
     const logPath = makeLog([
       {

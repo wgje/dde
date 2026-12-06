@@ -1,4 +1,4 @@
-import { Component, Injector, input, output, signal, inject, OnDestroy, ChangeDetectionStrategy, computed, ElementRef, viewChild } from '@angular/core';
+import { Component, Input, Injector, input, output, signal, inject, OnDestroy, ChangeDetectionStrategy, computed, ElementRef, viewChild } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { UiStateService } from '../../../../services/ui-state.service';
 import { ProjectStateService } from '../../../../services/project-state.service';
@@ -6,7 +6,7 @@ import { BlackBoxService } from '../../../../services/black-box.service';
 import { FocusPreferenceService } from '../../../../services/focus-preference.service';
 import { TaskOperationAdapterService } from '../../../../services/task-operation-adapter.service';
 import { ToastService } from '../../../../services/toast.service';
-import { Task } from '../../../../models';
+import { Task, type BlackBoxEntry } from '../../../../models';
 import { blackBoxEntriesMap } from '../../../../state/focus-stores';
 import { BlackBoxPanelComponent } from '../../focus/components/black-box/black-box-panel.component';
 import { StrataViewComponent } from '../../focus/components/strata/strata-view.component';
@@ -121,8 +121,12 @@ export class FlowPaletteComponent implements OnDestroy {
    * 【修复 2026-02-20】不按 projectId 过滤，与黑匣子面板和项目历史回顾保持一致。
    * 用户要求完成率基数 = 所有录音内容，分子 = 已完成的录音内容（项目历史回顾中的）
    */
+  private readonly entryOverride = signal<readonly BlackBoxEntry[] | null>(null);
+  /** Optional isolated rendering data; normal workspaces retain their global projection. */
+  @Input() set blackBoxEntriesOverride(value: readonly BlackBoxEntry[] | null) { this.entryOverride.set(value); }
+
   readonly allBlackBoxEntries = computed(() => {
-    return filterActiveFlowPaletteBlackBoxEntries(blackBoxEntriesMap().values());
+    return filterActiveFlowPaletteBlackBoxEntries(this.entryOverride() ?? blackBoxEntriesMap().values());
   });
 
   /**

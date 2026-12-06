@@ -57,6 +57,65 @@ type GlobalFinishListenerRegistration = {
       overscroll-behavior: contain;
     }
 
+    /*
+     * Header feedback follows the visible card contour instead of the
+     * rectangular hit box. Keep it scoped: chips keep their own gesture CSS.
+     */
+    .mobile-todo-section {
+      --mobile-todo-radius: 0.75rem;
+      --mobile-todo-border: 1px;
+      border-radius: var(--mobile-todo-radius);
+      border-width: var(--mobile-todo-border);
+    }
+
+    .mobile-todo-header {
+      position: relative;
+      border: 0;
+      background: transparent;
+      border-radius: max(0px, calc(var(--mobile-todo-radius) - var(--mobile-todo-border)));
+      -webkit-tap-highlight-color: transparent;
+      touch-action: manipulation;
+    }
+
+    .mobile-todo-header::before {
+      content: '';
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      border-radius: inherit;
+      background: var(--mobile-todo-feedback, #78716c);
+      opacity: 0;
+      transition: opacity 120ms ease-out;
+    }
+
+    .mobile-todo-header:focus-visible {
+      outline: 2px solid var(--mobile-todo-focus, #57534e);
+      outline-offset: -2px;
+    }
+
+    .mobile-todo-header:active::before {
+      opacity: 0.1;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .mobile-todo-header:hover:not(:active)::before {
+        opacity: 0.05;
+      }
+    }
+
+    :host-context([data-color-mode="dark"]) .mobile-todo-header:focus-visible {
+      outline-color: var(--mobile-todo-focus, #e7e5e4);
+    }
+
+    :host-context([data-color-mode="dark"]) .mobile-todo-header::before {
+      background: var(--mobile-todo-feedback, #e7e5e4);
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .mobile-todo-header::before {
+        transition: none;
+      }
+    }
     .animate-slide-down {
       animation: slide-down 0.2s ease-out;
     }
@@ -81,6 +140,7 @@ export class MobileTodoDrawerComponent implements OnDestroy {
   private readonly boundGlobalTouchFinish = this.handleGlobalTouchFinish.bind(this);
   private readonly boundGlobalPointerFinish = this.handleGlobalPointerFinish.bind(this);
   private readonly globalFinishListenerRegistrations: GlobalFinishListenerRegistration[] = [];
+  readonly instanceId = `mobile-todo-${crypto.randomUUID()}`;
   readonly nativeHtmlDragEnabled = typeof navigator === 'undefined' ? true : navigator.maxTouchPoints < 1;
 
   // 输入

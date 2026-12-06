@@ -19,6 +19,7 @@ import { TextViewMouseDragWatchdogController } from './text-view-drag-watchdog.c
 
 interface TouchDragStartOptions {
   gestureMode?: TouchDragGestureMode;
+  sourceStage?: number | null;
 }
 
 /** 拖拽服务：统一管理鼠标/触摸拖拽状态和逻辑 */
@@ -76,9 +77,9 @@ export class TextViewDragDropService {
   });
 
   /** 开始鼠标拖拽 */
-  startDrag(task: Task) {
+  startDrag(task: Task, sourceStage: number | null = task.stage ?? null) {
     this.draggingTaskId.set(task.id);
-    this.setDragSourceStage(task.stage ?? null);
+    this.setDragSourceStage(sourceStage);
   }
   
   /** 结束拖拽（鼠标和触摸通用），返回拖拽期间临时展开但尚未折叠的阶段 */
@@ -185,7 +186,7 @@ export class TextViewDragDropService {
     this.touchState.currentX = touch.clientX;
     this.touchState.currentY = touch.clientY;
     this.touchState.gestureMode = gestureMode;
-    this.touchState.originalStage = task.stage ?? null;  // 记录任务原始阶段
+    this.touchState.originalStage = options.sourceStage === undefined ? task.stage ?? null : options.sourceStage;  // 展示来源阶段仅控制折叠，task 本身保留真实层级
     this.onDragStartCallback = onDragStart;
 
     const longPressDelay = gestureMode === 'handle'

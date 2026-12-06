@@ -6,6 +6,12 @@ import type {
   LocalBackupUiRestoreMarker,
 } from './local-backup-ui-restore-types';
 import { decodeLocalBackupUiRestoreStageSnapshots } from './local-backup-ui-restore-stage-snapshots';
+import { SnapshotDurableAuthority } from './offline-snapshot-durable-authority';
+import {
+  buildLocalBackupUiRestoreMarker,
+  validateLocalBackupUiRestoreMarker,
+  type BuildLocalBackupUiRestoreMarkerInput,
+} from './local-backup-ui-restore-types';
 
 const OWNER_USER_ID = 'restore-owner';
 const RESTORE_RUN_ID = '11111111-1111-4111-8111-111111111111';
@@ -77,6 +83,128 @@ const PARKED_TASK_ENTRY = {
   },
   updatedAt: '2026-07-27T00:05:00.000Z',
 };
+
+const PLANNED_FORWARD_UUID = 'a1111111-1111-4111-8111-111111111111';
+const ROLLBACK_UUID = 'b2222222-2222-4222-8222-222222222222';
+const BEFORE_CURRENT_UUID = 'c3333333-3333-4333-8333-333333333333';
+
+function makeValidMarker(): LocalBackupUiRestoreMarker {
+  const input: BuildLocalBackupUiRestoreMarkerInput = {
+    ownerUserId: OWNER_USER_ID,
+    state: 'prepared',
+    phase: 'pre-image-captured',
+    completedStages: [],
+    rollbackCompletedStages: [],
+    source: { kind: 'local-file', reference: 'backup.json', checksum: SOURCE_DIGEST },
+    restoreRunId: RESTORE_RUN_ID,
+    actionQueueRestoreIdentity: ACTION_QUEUE_RESTORE_IDENTITY,
+    touchedProjectIds: ['project-1'],
+    preImage: {
+      projectState: { projects: [{ id: 'project-1' }] },
+      blackBox: [],
+      attachmentOutbox: [],
+      actionQueue: [],
+      retryQueue: [],
+      deadLetters: [],
+      conflicts: [],
+      metadata: { lastSyncTime: '2026-07-27T00:00:00.000Z' },
+    },
+    rollbackErrors: [],
+  };
+  return buildLocalBackupUiRestoreMarker(input);
+}
+
+describe('local backup UI restore planned-witness marker', () => {
+  it('accepts a witnessed marker and keeps the planned forward UUID verbatim', () => {
+    const marker: LocalBackupUiRestoreMarker = {
+      ...makeValidMarker(),
+      authorityWitness: {
+        plannedForwardCandidateId: PLANNED_FORWARD_UUID,
+        rollbackCandidateId: ROLLBACK_UUID,
+        beforeCurrent: { candidateId: BEFORE_CURRENT_UUID, ordinal: 7 },
+      },
+    };
+
+    expect(validateLocalBackupUiRestoreMarker(marker, OWNER_USER_ID)).toBe(true);
+    expect(marker.authorityWitness?.plannedForwardCandidateId).toBe(PLANNED_FORWARD_UUID);
+    const decoded = decodeLocalBackupUiRestoreStageSnapshots({ ...makeMarker(), authorityWitness: marker.authorityWitness });
+    expect(decoded.projects.projects[0]?.projectId).toBe('project-1');
+  });
+
+  it('accepts an explicit absence witness and a marker with no planned forward candidate', () => {
+    const marker: LocalBackupUiRestoreMarker = {
+      ...makeValidMarker(),
+      authorityWitness: { rollbackCandidateId: ROLLBACK_UUID, beforeCurrent: null },
+    };
+    expect(validateLocalBackupUiRestoreMarker(marker, OWNER_USER_ID)).toBe(true);
+    expect(marker.authorityWitness?.plannedForwardCandidateId).toBeUndefined();
+  });
+
+  it('keeps legacy markers (no witness) readable so old journals still parse', () => {
+    const legacy = makeValidMarker();
+    expect(Object.hasOwn(legacy, 'authorityWitness')).toBe(false);
+    expect(validateLocalBackupUiRestoreMarker(legacy, OWNER_USER_ID)).toBe(true);
+  });
+
+  it.each([
+    ['non-UUID rollback id', { rollbackCandidateId: 'not-a-uuid', beforeCurrent: null }],
+    ['non-UUID planned id', {
+      plannedForwardCandidateId: 'not-a-uuid',
+      rollbackCandidateId: ROLLBACK_UUID,
+      beforeCurrent: null,
+    }],
+    ['planned equal to rollback', {
+      plannedForwardCandidateId: ROLLBACK_UUID,
+      rollbackCandidateId: ROLLBACK_UUID,
+      beforeCurrent: null,
+    }],
+    ['zero ordinal', {
+      rollbackCandidateId: ROLLBACK_UUID,
+      beforeCurrent: { candidateId: BEFORE_CURRENT_UUID, ordinal: 0 },
+    }],
+    ['stray key', {
+      rollbackCandidateId: ROLLBACK_UUID,
+      beforeCurrent: null,
+      extra: 'nope',
+    }],
+  ])('fails closed on a malformed witness: %s', (_label, authorityWitness) => {
+    const marker = { ...makeValidMarker(), authorityWitness } as unknown as LocalBackupUiRestoreMarker;
+    expect(validateLocalBackupUiRestoreMarker(marker, OWNER_USER_ID)).toBe(false);
+  });
+});
+
+describe('planned forward candidate admission contract', () => {
+  it('reuses the marker-persisted UUID instead of minting a new one', async () => {
+    const authority = new SnapshotDurableAuthority({ indexedDB: new IDBFactory() });
+    const owner = 'planned-owner-1';
+    const planned = PLANNED_FORWARD_UUID;
+    try {
+      const first = await authority.reserve({
+        id: planned,
+        ownerUserId: owner,
+        savedAt: '2026-07-27T00:00:00.000Z',
+        payload: JSON.stringify({ projects: [], ownerUserId: owner, savedAt: '2026-07-27T00:00:00.000Z' }),
+      });
+      // Retry after a crash cut must resolve to the SAME candidate+ordinal (idempotent admission).
+      const second = await authority.reserve({
+        id: planned,
+        ownerUserId: owner,
+        savedAt: '2026-07-27T00:00:00.000Z',
+        payload: JSON.stringify({ projects: [], ownerUserId: owner, savedAt: '2026-07-27T00:00:00.000Z' }),
+      });
+      expect(second.candidateId).toBe(planned);
+      expect(second.ordinal).toBe(first.ordinal);
+      await expect(authority.reserve({
+        id: planned,
+        ownerUserId: owner,
+        savedAt: '2026-07-27T00:00:01.000Z',
+        payload: '{"projects":[{"id":"other"}]}',
+      })).rejects.toThrow();
+    } finally {
+      authority.close();
+    }
+  });
+});
 
 describe('decodeLocalBackupUiRestoreStageSnapshots', () => {
   it('decodes every rollback slot before mutation without remapping project IDs', () => {

@@ -221,9 +221,11 @@ describe('ActionQueueProcessorsService project:update processors', () => {
 
     expect(result).toBe(true);
     expect(mockSyncService.saveProjectSmart).not.toHaveBeenCalled();
-    expect(mockActionQueueService.moveToDeadLetter).toHaveBeenCalledWith(
+    expect(mockActionQueueService.moveToDeadLetterDurablyForOwner).toHaveBeenCalledWith(
+      'test-user',
       expect.objectContaining({ payload: { project: { id: 'p-legacy' } } }),
-      expect.stringContaining('legacy 队列项缺少来源元数据')
+      expect.stringContaining('legacy 队列项缺少来源元数据'),
+      expect.any(Function),
     );
     expect(mockToastService.warning).toHaveBeenCalled();
   });
@@ -239,9 +241,8 @@ describe('ActionQueueProcessorsService project:update processors', () => {
 
     expect(result).toBe(true);
     expect(mockSyncService.saveProjectSmart).not.toHaveBeenCalled();
-    expect(mockActionQueueService.moveToDeadLetter).toHaveBeenCalledWith(
-      action,
-      expect.stringContaining('legacy 队列项缺少来源元数据')
+    expect(mockActionQueueService.moveToDeadLetterDurablyForOwner).toHaveBeenCalledWith(
+      'test-user', action, expect.stringContaining('legacy 队列项缺少来源元数据'), expect.any(Function),
     );
   });
 
@@ -256,9 +257,8 @@ describe('ActionQueueProcessorsService project:update processors', () => {
 
     expect(result).toBe(true);
     expect(mockSyncService.saveProjectSmart).not.toHaveBeenCalled();
-    expect(mockActionQueueService.moveToDeadLetter).toHaveBeenCalledWith(
-      action,
-      expect.stringContaining('legacy 队列项缺少来源元数据')
+    expect(mockActionQueueService.moveToDeadLetterDurablyForOwner).toHaveBeenCalledWith(
+      'test-user', action, expect.stringContaining('legacy 队列项缺少来源元数据'), expect.any(Function),
     );
   });
 
@@ -274,7 +274,7 @@ describe('ActionQueueProcessorsService project:update processors', () => {
 
     expect(result).toBe(true);
     expect(mockSyncService.saveProjectSmart).not.toHaveBeenCalled();
-    expect(mockActionQueueService.moveToDeadLetter).toHaveBeenCalled();
+    expect(mockActionQueueService.moveToDeadLetterDurablyForOwner).toHaveBeenCalled();
   });
 
   it('project:update should surface conflicts to the registered handler', async () => {
@@ -493,16 +493,11 @@ describe('ActionQueueProcessorsService project:update processors', () => {
     const result = await handler(action);
 
     expect(result).toBe(true);
-    expect(mockActionQueueService.moveToDeadLetter).toHaveBeenCalledWith(
+    expect(mockActionQueueService.moveToDeadLetterDurablyForOwner).toHaveBeenCalledWith(
+      'test-user',
       action,
       '当前客户端同步协议已过期，请刷新后重试',
-    );
-    expect(mockLoggerCategory.warn).toHaveBeenCalledWith(
-      'project:update 永久失败，已转入死信',
-      expect.objectContaining({
-        projectId: 'p-terminal-failure',
-        failureReason: '当前客户端同步协议已过期，请刷新后重试',
-      }),
+      expect.any(Function),
     );
   });
 

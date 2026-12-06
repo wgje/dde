@@ -158,13 +158,21 @@ export class ProjectOperationConflictRetrySettlementController {
       const completedAction = await this.transitionAction(input, 'effects-applied', 'complete');
       if (!this.options.isFenceCurrent(input)) return 'stale';
       if (completedAction.status !== 'committed') return 'retry';
-      const cleared = await this.options.clearCompletedConflict(input);
-      if (!this.options.isFenceCurrent(input)) return 'stale';
-      if (!cleared) return 'retry';
       state = 'complete';
     }
 
     if (state !== 'complete') return 'retry';
+    return this.clearConflictAndRemoveAction(input);
+  }
+
+  private async clearConflictAndRemoveAction(
+    input: ProjectConflictRetrySettlementInput,
+  ): Promise<ProjectConflictRetrySettlementResult> {
+    // A completed action is still the recovery anchor until conflict deletion is durable.
+    // Retry this step even when a previous attempt already advanced the action to complete.
+    const cleared = await this.options.clearCompletedConflict(input);
+    if (!this.options.isFenceCurrent(input)) return 'stale';
+    if (!cleared) return 'retry';
     const removed = await this.options.removeCompletedAction(this.identity(input));
     if (!this.options.isFenceCurrent(input)) return 'stale';
     return removed.status === 'committed' ? 'complete' : 'retry';

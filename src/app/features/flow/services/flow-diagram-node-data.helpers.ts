@@ -16,13 +16,16 @@ export function computeFlowNodeLocation(
     loc?: unknown;
     stage?: unknown;
     parentId?: unknown;
+    canonicalStage?: unknown;
+    canonicalParentId?: unknown;
   }>,
   newNodeIndex: number,
+  canonicalTask: Pick<Task, 'stage' | 'parentId'> = task,
 ): string {
   const existingNode = existingNodeMap.get(task.id);
   const topologyChanged = existingNode !== undefined && (
-    'stage' in existingNode && existingNode.stage !== task.stage
-    || 'parentId' in existingNode && existingNode.parentId !== task.parentId
+    'stage' in existingNode && ('canonicalStage' in existingNode ? existingNode.canonicalStage : existingNode.stage) !== canonicalTask.stage
+    || 'parentId' in existingNode && ('canonicalParentId' in existingNode ? existingNode.canonicalParentId : existingNode.parentId) !== canonicalTask.parentId
   );
 
   if (!topologyChanged && typeof existingNode?.loc === 'string' && existingNode.loc.length > 0) {

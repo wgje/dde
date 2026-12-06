@@ -732,6 +732,36 @@ describe('TextViewTaskOpsService', () => {
     vi.useRealTimers();
   });
 
+  it('resolves canonical drop stage and hidden parent for both insertion and end-of-stage reorder', () => {
+    const root=createTask({id:'drop-hidden',status:'archived'}), child=createTask({id:'drop-visible',stage:2,parentId:root.id});
+    currentStages=[{stageNumber:1,tasks:[{...child,stage:1,parentId:null}]}];
+    mockProjectState.getTask.mockImplementation(id=>id===child.id?child:id===root.id?root:null);
+    const resolve = (service as unknown as { resolveCanonicalStageDrop: (stage: number, before: string|null, exclude?: string) => {stage: number;parentId:string|null|undefined} }).resolveCanonicalStageDrop?.bind(service);
+    expect(resolve?.(1,child.id)).toEqual({stage:2,parentId:root.id});
+    expect(resolve?.(1,null,'dragged')).toEqual({stage:2,parentId:root.id});
+    expect(resolve?.(1,null,child.id)).toEqual({stage:2,parentId:root.id});
+    expect(child).toMatchObject({stage:2,parentId:root.id});
+    const normal=createTask({id:'normal-drop-root',stage:1,parentId:null});
+    currentStages=[{stageNumber:1,tasks:[{...child,stage:1,parentId:null},normal]}];
+    mockProjectState.getTask.mockImplementation(id=>id===child.id?child:id===root.id?root:id===normal.id?normal:null);
+    expect(resolve?.(1,normal.id,child.id)).toEqual({stage:1,parentId:null});
+  });
+
+  it('opens the displayed stage for archived-parent children without changing canonical creation inputs', async () => {
+    const parent = createTask({ id: 'hidden-root', status: 'archived' });
+    const child = createTask({ id: 'promoted-child', parentId: parent.id, stage: 2 });
+    currentStages = [{ stageNumber: 1, tasks: [{ ...child, parentId: null, stage: 1 }] }];
+    mockProjectState.getTask.mockImplementation(id => id === child.id ? child : id === parent.id ? parent : null);
+    const expandStage = vi.fn();
+    service.init({ selectedTaskId: signal<string | null>(null), deleteConfirmTask: signal<Task | null>(null), deleteKeepChildren: signal(false), focusFlowNode: { emit: vi.fn() } as never, isMobile: signal(false), getStagesRef: () => ({ expandStage } as never), getUnassignedRef: () => undefined });
+    await service.onJumpToTask(child.id);
+    expect(expandStage).toHaveBeenCalledWith(1);
+    expandStage.mockClear();
+    (service as unknown as { navigateToNewTask: (id: string, stage: number, current: () => boolean) => void }).navigateToNewTask(child.id, child.stage!, () => true);
+    expect(expandStage).toHaveBeenCalledWith(1);
+    expect(child).toMatchObject({ parentId: parent.id, stage: 2 });
+  });
+
   it('should ignore linked-task jumps for deleted or archived tasks', async () => {
     const selectedTaskId = signal<string | null>('task-1');
     const expandStage = vi.fn();
