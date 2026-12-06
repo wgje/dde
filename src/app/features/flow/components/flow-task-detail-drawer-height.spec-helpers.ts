@@ -97,6 +97,27 @@ export function registerFlowTaskDetailDrawerHeightSpecs(
       }
     });
 
+    it('拖拽从真实内容高度开始，而不是上一个任务遗留的大高度', () => {
+      const component = getComponent();
+      (component as any).drawerHeight = signal(70);
+      const viewportSpy = vi.spyOn(component as any, 'getViewportHeight').mockReturnValue(1000);
+      const drawer = document.createElement('div');
+      vi.spyOn(drawer, 'getBoundingClientRect').mockReturnValue({ height: 180 } as DOMRect);
+      (component as any).mobileDrawer = { nativeElement: drawer };
+      const addSpy = vi.spyOn(window, 'addEventListener');
+      const heightSpy = vi.spyOn(component.drawerHeightChange, 'emit');
+      let frame: FrameRequestCallback | undefined;
+      const raf = vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation(callback => { frame = callback; return 1; });
+      try {
+        component.startDrawerResize(new MouseEvent('mousedown', { clientY: 200 }));
+        const move = addSpy.mock.calls.find(([type]) => type === 'mousemove')?.[1] as EventListener;
+        move(new MouseEvent('mousemove', { clientY: 250 })); frame?.(0);
+        expect(heightSpy).toHaveBeenCalledWith(23);
+      } finally {
+        (component as any).cleanupDrawerResizeListeners(); raf.mockRestore(); viewportSpy.mockRestore();
+      }
+    });
+
     it('任务无关字段变化不应重复触发重测签名', () => {
       const task = createMockTask('task-a', 'Task A', 'Content A');
       (getComponent() as any)['task'] = signal(task);

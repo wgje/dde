@@ -4,7 +4,8 @@
  * 验证 setupProcessors 注册了正确数量的处理器（13 个），
  * 并逐类型验证处理器的行为（通过捕获 registerProcessor mock 调用的 handler）。
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest';
+import { IDBFactory } from 'fake-indexeddb';
 import { ActionQueueProcessorsService } from './action-queue-processors.service';
 import { AUTH_CONFIG } from '../config/auth.config';
 import { PermanentFailureError } from '../utils/permanent-failure-error';
@@ -35,9 +36,13 @@ describe('ActionQueueProcessorsService', () => {
   let service: ActionQueueProcessorsService;
 
   beforeEach(() => {
+    // Real RetryQueue replay fixtures must not share durable records with another test or file.
+    vi.stubGlobal('indexedDB', new IDBFactory());
     service = setupActionQueueProcessorsHarness().service;
     resetActionQueueTaskReplayMocks();
   });
+
+  afterEach(() => vi.unstubAllGlobals());
 
   it('clears queued one-time owner and queue-view mock results when resetting the shared harness', () => {
     mockActionQueueService.isQueueViewCurrent.mockReturnValueOnce(false);
@@ -515,30 +520,42 @@ describe('ActionQueueProcessorsService', () => {
     } as QueuedAction)).rejects.toThrow('PERMISSION_DENIED');
   });
 
-  it('project:delete should move queue items from another user to dead letter', async () => {
+  it.each([
+    ['foreign owner hints', { userId: 'other-user', sourceUserId: 'other-user' }],
+    ['split owner hints', { userId: 'other-user', sourceUserId: 'test-user' }],
+  ])('project:delete delegates %s to the owner-bound durable quarantine facade', async (_label, ownerHints) => {
     const handler = getProcessor('project:delete');
+    const action = {
+      entityId: 'p-1',
+      payload: { projectId: 'p-1', ...ownerHints },
+    } as QueuedAction;
+
+    const result = await handler(action);
+
+    expect(result).toBe(true);
+    expect(mockSyncService.deleteProjectFromCloud).not.toHaveBeenCalled();
+    expect(mockActionQueueService.moveToDeadLetterDurablyForOwner).toHaveBeenCalledOnce();
+    expect(mockActionQueueService.moveToDeadLetterDurablyForOwner).toHaveBeenCalledWith(
+      'test-user',
+      action,
+      expect.stringContaining('已转入失败记录'),
+      expect.any(Function),
+    );
+    expect(mockActionQueueService.moveToDeadLetter).not.toHaveBeenCalled();
+  });
+
+  it('project:delete does not acknowledge when the owner-bound durable quarantine ACK is not committed', async () => {
+    const handler = getProcessor('project:delete');
+    mockActionQueueService.moveToDeadLetterDurablyForOwner.mockResolvedValueOnce('persistence-failed');
 
     const result = await handler({
       entityId: 'p-1',
       payload: { projectId: 'p-1', userId: 'other-user', sourceUserId: 'other-user' },
     } as QueuedAction);
 
-    expect(result).toBe(true);
+    expect(result).toEqual(expect.objectContaining({ outcome: 'defer-retry' }));
     expect(mockSyncService.deleteProjectFromCloud).not.toHaveBeenCalled();
-    expect(mockActionQueueService.moveToDeadLetter).toHaveBeenCalled();
-  });
-
-  it('project:delete should move split owner hints to dead letter', async () => {
-    const handler = getProcessor('project:delete');
-
-    const result = await handler({
-      entityId: 'p-1',
-      payload: { projectId: 'p-1', userId: 'other-user', sourceUserId: 'test-user' },
-    } as QueuedAction);
-
-    expect(result).toBe(true);
-    expect(mockSyncService.deleteProjectFromCloud).not.toHaveBeenCalled();
-    expect(mockActionQueueService.moveToDeadLetter).toHaveBeenCalled();
+    expect(mockActionQueueService.moveToDeadLetter).not.toHaveBeenCalled();
   });
 
   it('project:create should discard queue items while running in local mode', async () => {

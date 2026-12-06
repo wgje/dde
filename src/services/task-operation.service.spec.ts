@@ -16,10 +16,12 @@ import { TaskCreationService } from './task-creation.service';
 import { TaskMoveService } from './task-move.service';
 import { TaskAttributeService } from './task-attribute.service';
 import { TaskConnectionService } from './task-connection.service';
+import { ConnectionIdentityCapabilityService } from './connection-identity-rollout.service';
 import { ParkingService } from './parking.service';
 import { ProjectStateService } from './project-state.service';
 import { TaskRecordTrackingService } from './task-record-tracking.service';
 import { TombstoneService } from '../core-bridge';
+import { AuthService } from './auth.service';
 import { Project, Task, Connection } from '../models';
 import { success } from '../utils/result';
 import { registerTaskOperationMoveStageSpecs } from './task-operation-move-stage.spec-helpers';
@@ -133,6 +135,7 @@ describe('TaskOperationService (deletedMeta restore)', () => {
         { provide: LoggerService, useValue: mockLoggerService },
         { provide: ParkingService, useValue: mockParkingService },
         { provide: TombstoneService, useValue: mockTombstoneService },
+        { provide: AuthService, useValue: { currentUserId: () => null } },
         { provide: TaskTrashService, useClass: TaskTrashService },
         { provide: SubtreeOperationsService, useClass: SubtreeOperationsService },
         { provide: TaskCreationService, useClass: TaskCreationService },
@@ -305,12 +308,14 @@ describe('TaskOperationService (database constraint validation)', () => {
         { provide: LoggerService, useValue: mockLoggerService },
         { provide: ParkingService, useValue: mockParkingService },
         { provide: TombstoneService, useValue: mockTombstoneService },
+        { provide: AuthService, useValue: { currentUserId: () => null } },
         { provide: TaskTrashService, useClass: TaskTrashService },
         { provide: SubtreeOperationsService, useClass: SubtreeOperationsService },
         { provide: TaskCreationService, useClass: TaskCreationService },
         { provide: TaskMoveService, useClass: TaskMoveService },
         { provide: TaskAttributeService, useClass: TaskAttributeService },
         { provide: TaskConnectionService, useClass: TaskConnectionService },
+        { provide: ConnectionIdentityCapabilityService, useValue: { currentWriteVersion: () => 1 } },
         { provide: ProjectStateService, useValue: mockProjectState },
         { provide: TaskRecordTrackingService, useValue: mockRecorder },
       ],
@@ -665,18 +670,34 @@ describe('TaskOperationService (database constraint validation)', () => {
     });
 
     const addSaved = await service.addCrossTreeConnectionDurably('task-3', 'task-4');
-    const updateSaved = await service.updateConnectionContentDurably('task-3', 'task-4', '标题', '描述');
-    const relinkSaved = await service.relinkCrossTreeConnectionDurably('task-1', 'task-2', 'task-3', 'task-4');
-    const removeSaved = await service.removeConnectionDurably('task-3', 'task-4');
+    const added = project.connections.find(connection => connection.source === 'task-3' && connection.target === 'task-4');
+    expect(added).toBeDefined();
+
+    const updateSaved = await service.updateConnectionContentDurably(
+      'task-3', 'task-4', '标题', '描述', added?.id,
+    );
+    const addedRelationId = added!.id;
+    const relinkSaved = await service.relinkCrossTreeConnectionDurably(
+      'task-1', 'task-2', 'task-3', 'task-4', 'conn-old',
+    );
+    const removeSaved = await service.removeConnectionDurably('task-3', 'task-4', addedRelationId);
 
     expect(addSaved).toBe(true);
     expect(updateSaved).toBe(true);
     expect(relinkSaved).toBe(true);
     expect(removeSaved).toBe(true);
     expect(recordAndUpdateDurably).toHaveBeenCalledTimes(4);
-    expect(project.connections.find(connection => connection.source === 'task-3' && connection.target === 'task-4')).toEqual(
+    expect(project.connections.find(connection => connection.id === addedRelationId)).toEqual(
       expect.objectContaining({
+        title: '标题',
+        description: '描述',
         deletedAt: expect.any(String),
+      })
+    );
+    expect(project.connections.find(connection => connection.id === 'conn-old')).toEqual(
+      expect.objectContaining({
+        source: 'task-3',
+        target: 'task-4',
       })
     );
   });

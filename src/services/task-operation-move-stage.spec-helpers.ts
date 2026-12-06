@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { Project, Task } from '../models';
 import { TombstoneService } from '../core-bridge';
+import { AuthService } from './auth.service';
 import { LayoutService } from './layout.service';
 import { LoggerService } from './logger.service';
 import { ParkingService } from './parking.service';
@@ -84,6 +85,7 @@ export function registerTaskOperationMoveStageSpecs(
           { provide: LoggerService, useValue: mockLoggerService },
           { provide: ParkingService, useValue: mockParkingService },
           { provide: TombstoneService, useValue: mockTombstoneService },
+          { provide: AuthService, useValue: { currentUserId: () => null } },
           { provide: TaskTrashService, useClass: TaskTrashService },
           { provide: SubtreeOperationsService, useClass: SubtreeOperationsService },
           { provide: TaskCreationService, useClass: TaskCreationService },

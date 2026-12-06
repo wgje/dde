@@ -12,11 +12,42 @@ source_paths:
   - src/app/features/parking/
   - src/services/dock-*.ts
   - src/services/black-box*.ts
+  - src/app/core/services/sync/project-sync-cursor.service.ts
+  - src/services/queue-backup-deadletter-write.helpers.ts
+  - src/services/delta-sync-coordinator.service.ts
+  - src/app/core/services/sync/project-offline-snapshot.service.ts
+  - src/services/offline-snapshot-write-order.controller.ts
 ---
 
 # Feature Workflows
 
 This page summarizes the major user-facing workflows and the architecture boundaries that protect them.
+
+## Parking and task sidecar separation
+
+Parking owns scheduling (`expected_minutes`, `wait_minutes`, `cognitive_load`), parking/focus markers and the park action. Task sidecars project only attention, risk, resources and tags. Text and Flow render independent groups and call the same context-only summary. The split changes no schema, ID, draft persistence or sync write path; planning-only tasks must not create sidecar markers or wings. Text editor read mode keeps its context-only sidecar summary as a sibling of the parking planner; leaving edit mode must not hide attention context. Direct fixtures: `task/combined-preview` and `task/combined-mobile-preview`.
+
+## Independent save acknowledgements
+
+Text/Flow planner state is aggregated from the latest request for each field, not the latest request overall. A failed field stays failed until that field is saved, a separate pending field keeps the aggregate pending, and owner/task retirement invalidates old tickets. Projection refreshes are not acknowledgements. Planner/attention draft cleanup requires a current per-field revision, including identical-value retries. The tracker carries no payloads and changes neither persistence nor queue order. Planner patches capture only requested fields at enqueue; normalization runs inside the recorder FIFO callback using the authoritative execution task. Adjacent queued edits must not restore old minutes/load or resurrect explicitly cleared values.
+
+## Attention commands and durable execution
+
+New Text/Flow attention rows receive a client UUID when created and retain it through rapid edits before acknowledgement. Attention requests copy row bytes and allocate missing client UUIDs before waiting in the recorder FIFO. At execution, normalization uses the authoritative task's metadata: preserved pinned state and existing-row creation timestamps; update timestamps are assigned at execution. A missing target returns false rather than acknowledging a no-op. The request remains a replacement of the submitted row list, not an implicit union that resurrects removed rows. Failed enqueue cannot publish changed local state. Full task content and stable attention IDs remain in the outbox payload for inspection/replay.
+
+## Durable recorder and conflict cleanup lifecycle
+
+The recorder reserves its tail barrier before running a mutator, so synchronous reentrant submissions join the same FIFO. Each barrier is released on success or rejection; only the exact current tail can clear the queue. Caller failures remain observable, later commands continue, and destroyed recorders reject new submissions. Session retirement invalidates old commands without allowing a new writer to overlap old in-flight IO.
+
+A resolved-conflict action at local-handoff `complete` remains a durable recovery anchor until conflict deletion succeeds. A retry must repeat conflict cleanup before removing that action, without repeating already-applied snapshot/publication effects. Missing conflicts still require canonical owner-bound completed-action removal, not broad queue cleanup.
+
+## Owner dead-letter durability boundary
+
+Old-owner terminal settlement waits for a dead-letter IndexedDB transaction to commit before publishing its local mirror and removing the exact pending action. The append reads and merges the latest owner record in the same transaction, rejects identity collisions/malformed owner evidence, and never evicts an existing recovery action at capacity. Migration seeds from local storage apply only when the owner has no durable dead-letter record; an existing empty record is authoritative and must not resurrect a dismissed snapshot. A completed handoff reuses its first valid removal authorization so an aborted pending-action delete can resume without changing recovery identity. Current-owner durable retry settlement now uses the same committed append path, verifies unique full action and local-handoff identity before retry and removal, and checks the captured owner/storage generation across awaits and inside each mutation. Owner/session retirement before the updater preserves pending recovery evidence; a removal already durably committed can be reported without publishing into the replacement session. Legacy synchronous dead-letter entry points and snapshot writers remain separate audit surfaces.
+
+## Missing-processor timeout quarantine
+
+Processor registration must finish before aged actions can be quarantined. The processing loop awaits `moveToDeadLetterDurably`, counts only committed recovery/removal, and stops on persistence failure, missing/changed identity or retired owner/writer lease. It reuses the exact owner-scoped durable terminal controller, preserves the original timeout reason and retry budget, authorizes completed handoffs before quarantine, and retains incomplete handoffs. A memory-only writer cannot quarantine protected handoff evidence. Legacy processor-internal synchronous quarantine and manual snapshot writers are not covered by this path.
 
 ## Text View
 
@@ -199,3 +230,72 @@ The expanded drawer's 96x44px drag handle separates hover, press, and drag feedb
 ### Focus conflict compare-and-archive entry (2026-11-29)
 
 `SyncStatusComponent` offers a guarded “compare and archive local copy” action for a preserved remote-newer Focus dead letter. It reads the exact remote session ID through `FocusConsoleSyncService.readFocusSessionById`, validates owner/session evidence, then calls the owner-scoped atomic archive API. It never retries the stale mutation, changes active Focus state, advances sync cursors, or treats the result as an ACK. Missing remote evidence, owner changes, unknown results, and archive failures keep the original dead letter and export path visible.
+
+## Entity processor durable quarantine boundary (2026-12-06)
+
+Connection, task, preference, and focus/routine processors await `moveToDeadLetterDurably` before treating legacy isolation as complete. The stop guard distinguishes “continue normal processing” from “quarantine unconfirmed”: a false acknowledgement must neither become successful removal nor fall through into a cloud mutation. Only a `dead-letter` acknowledgement with the captured owner and processor lease still current can display the completed-isolation notice. Throws and unconfirmed outcomes preserve pending evidence; original foreign/unknown owner metadata is not relabelled.
+
+Regression entry: `src/services/action-queue-entity-quarantine.integration.spec.ts` covers delayed acknowledgement, failed/missing/retry results, owner changes, lease retirement and unchanged source payload. Coordinator verified 4 related files /52 tests. This is processor contract evidence with a mocked facade, not proof of every real-IDB or remote RPC path. Full ActionQueue integration remained RED in seven project legacy-API assertions at the recorded worker run; project integration must be rerun after its owner finishes.
+
+A separate snapshot-authority regression exposes two currently unfinished boundaries: generic backup can remove a completed conflict handoff, and same action/operation IDs can conceal removal of incomplete handoff metadata. See `src/services/queue-backup-snapshot-handoff-authority.spec.ts`; do not declare global conflict cleanup closed until generic writes and legitimate exact-authority transitions both pass.
+
+### Generic snapshot vs exact handoff authority (2026-12-06)
+
+`QueueBackupService.backupQueue` now uses a `generic-snapshot` intent: it may refresh sync bookkeeping and unrelated actions, but cannot remove or rewrite existing local-handoff payload/evidence, including completed handoffs. Duplicate replacement identities and stripping/promoting/downgrading evidence reject without changing the persisted snapshot or `savedAt`. The strict read-modify-write path remains responsible for identity-bound handoff transitions, activation, completed cleanup and durable deadletter authorization; full wipe remains a separately named operation.
+
+Coordinator acceptance: the original two snapshot-authority RED cases are now included in 14 passing regressions. Six real backup/held-action/cleanup/terminal/append suites pass 175 assertions; full TypeScript check and scoped lint pass. This closes the generic `backupQueue` boundary only: it is not proof that every other updater, deadletter snapshot writer, cursor or remote function is correct.
+
+### Public quarantine facade acceptance
+
+The public facade rejects foreign `sourceUserId` / `userId` / handoff owner hints and unknown current-owner storage before authorization. Captured queue-view/owner fences remain active through durable staging. A foreign payload is retained for inspection without relabelling or freezing a replacement owner's queue. The facade regression uses real service/settlement code but the existing mocked backup boundary; separate fake-IDB terminal/archive suites supply persistence evidence.
+
+After project assertion convergence, coordinator reran every `src/services/action-queue*.spec.ts` using `vitest.config.mts`: **45 files /802 passed /0 failed /0 skipped**, log `tmp/quarantine-all-coordinator-final.log`. This supersedes the earlier seven project RED assertions for this invocation, without erasing their historical failure evidence. Generic deadletter snapshots and parked checkpoints still have separate RED regressions and remain outside this acceptance claim.
+
+### Durable parking and dead-letter removal receipts (2026-12-06)
+
+Parked delta checkpoints commit entries and cursor together; publish the memory cursor only after a current-owner durable ACK. Failed/aborted/unavailable saves preserve the previous cursor. Generic dead-letter snapshots merge against the latest record without deleting concurrent archives. Explicit retry/dismiss/clear uses complete observed recovery identity plus removal evidence; removal history must not be silently evicted by count, otherwise stale snapshots can resurrect resolved records. Full canonical recovery evidence remains stored; storage growth/compaction and UI reconciliation after failed dismissal remain open review items.
+
+Offline task-delete replay sends a per-entity baseline map. An outer `applied`/`idempotent-replay` flag is insufficient: require a nested deletion receipt with nonnegative integer `deleted_count` and an explicit empty `skipped_ids`. Missing/malformed/skipped receipts remain unsuccessful and inspectable. Forward migration `20261206040000_offline_task_delete_domain_receipts.sql` preserves the reviewed live/fresh-init function and patches only task-delete translation and acknowledgement; unknown preimages or altered postimages abort. This is local candidate evidence, not a production deployment.
+
+Coordinator regressions: dead-letter capacity RED -> five suites/172 assertions GREEN; delete receipt RED six failures -> three suites/35 assertions GREEN; migration source contract four assertions GREEN. Actual SQL trigger contract covers eight synthetic scenarios with a controlled delete-RPC result, not end-to-end business RPC execution. Production task-upsert soft-delete resurrection, live-source/ledger convergence, retention, attachment lifecycle and broader combinations remain unclosed.
+
+### Task soft-delete / explicit restore forward boundary (2026-12-06)
+
+Forward candidate `20261206050000_task_delete_replay_boundary.sql` patches only the reviewed private task helper. It binds live and legacy-init source hashes, owner, SECURITY DEFINER, search_path and existing ACL; preserves wrapper/replay/LWW and returns durable `remote-newer` receipts for soft-deleted or tombstoned tasks. Ordinary task write intents cannot revive deleted rows even within the one-second timestamp grace. A `task_soft_delete` label alone is not restore authority: missing/empty deletion values and conflicting snake/camel aliases are rejected. Valid explicit null restoration remains subject to LWW and preserves unrelated fields. Owner-scoped DELETE audit remains a fallback for legacy purges without tombstones.
+
+Actual local public-RPC scenarios exercise four ordinary intents across three clock offsets (12 cases), explicit restore, stale/missing/empty/conflicting restore, durable rejection replay, real purge RPC, tombstone identity and foreign-owner denial. Both exact live-equivalent helper and fresh-init helper paths, repeat migration and unknown-source/ACL/search_path negative gates have evidence. This is not production deployment or whole-chain acceptance; productionWrites=0 and productionProof=false. Retention/attachment/cursor/restore integration obligations remain.
+
+### Dead-letter selected recovery and two UI entry points (2026-12-06)
+
+The Dashboard renders actual `DeadLetterItem` fields: `action.id`, `reason`, `failedAt`. Its former `id/error/timestamp` bindings passed an undefined action id and hid the reason/date. Dashboard and SyncStatus now pass the complete observed recovery item through the public queue facade; id-only ambiguous retries/dismissals fail closed. Retry cannot replace a pending record that collides by action/operation identity, payload, timestamp, local commit baseline or handoff; an existing exact pending record keeps its current retry/processing bookkeeping. Duplicate in-flight clicks do not launch duplicate retries.
+
+Dismiss/clear retain immediate local feedback, but unconfirmed durable removal merges the original observed evidence back into the current view and local export mirror without overwriting concurrent archives. Generation fences prevent reset/owner ABA results from republishing. Overlapping successful removals suppress older failure callbacks; ephemeral acknowledgement tracking is released when the overlapping operations finish. Optional local mirror failure after an actual IDB removal does not turn a committed removal into failure. Dashboard no longer announces durable clear before ACK; failed retries use the existing concise warning channel.
+
+Regression evidence: new deterministic mocked boundary18 cases and real fake-IDB storage/service3 cases cover abort rollback, exact same-id selection and stale snapshot suppression. Real-component ready previews exist for Dashboard failures/dismissed/dismiss-failed and feedback sync-failures/sync-cleared; fixture interactions do not call durable user storage or network. Latest broad invocation58files945pass; this is not full project/production closure. Full canonical tombstone scalability, broader restore-stage combination failures, deployment and remaining chain inventory stay open.
+
+
+### Dead-letter append and delta-session completion boundaries (2026-12-06)
+
+Explicit dead-letter removal authority now also covers the strict append path: the archive row and owner-scoped removal ledger are read in one IndexedDB transaction before merging. An exactly dismissed stale item or seed cannot be republished; a fresh failure with distinct complete recovery identity remains available. Foreign/malformed removal evidence and read/write aborts refuse acknowledgement while retaining the previous durable image. Removal evidence still stores full canonical strings; scalable compact/indexed retention remains OPEN, not solved by silently evicting history.
+
+Delta checks capture owner/session generation before acquiring the client and recheck it after cursor reads, network results and projection. Late successes and failures from a superseded session return no candidate and cannot contaminate replacement-session state, including A-to-B-to-A. Concurrent same-owner cursor reads retain a newer committed combination cursor rather than regressing either timestamp or id tie-breaker. Current-session failures remain observable; task selects still include content and keyset/safety-lookback behavior is unchanged.
+
+Verification is scoped: dead-letter/restore shared-worker integration 65 files/1171 passed; cursor/pagination/SimpleSync integration 7 files/234 passed/66 existing skips. The earlier two restore-stage failures were deterministically traced to fake IndexedDB records leaked from processor tests; per-test factories fix fixture isolation without weakening production rollback verification. These are local candidate results, not whole-objective or production proof.
+
+
+### Delta completion authority and retired pagination (2026-12-06)
+
+DeltaSyncCoordinator captures the explicit owner, Auth identity fence and runtime reset generation before the first asynchronous step. It validates the continuation before applying rows, before and after the durable offline snapshot wait, and after cursor commitment. A replaced identity, same-owner credential generation change, A-to-B-to-A transition, or clear-local-data runtime reset cannot commit an old cursor or publish completion/errors into the replacement session. Queue readiness checks remain mandatory and are not identity authority. Snapshot failure in the current session still reports an error and does not acknowledge cursor advancement.
+
+ProjectSyncCursor checks its captured session before each tasks/connections keyset query and before schema fallback. An already-issued request is not forcibly cancelled; its late result is discarded and no next page is sent. The deterministic 1000-row race moves from two requests to one per retired table without altering active-session pagination, content selection, original owner payloads, or the safety lookback.
+
+Shared-lane validation also exposed fake-timer resurrection in SyncCoordinator specs: restoring timer spies after useRealTimers reinstalled a stale fake setTimeout while vi.isFakeTimers returned false. Restore spies first, then real timers, and assert the suite leaves no fake clock. This fixes test-lifecycle contamination; production writer-ownership checks remain fail-closed. Fixed-order sync/attachment/quiescence 3 files/175 passed; broader 75 files/1539 passed/66 existing skips. Scope receipt: tmp/delta-completion-terminal-receipt-20261206.json. No production write, deployment, or blanket all-chain proof.
+
+
+### Offline snapshot acknowledgement and replacement order (2026-12-06)
+
+A waited snapshot save in hint-only startup state throws OfflineSnapshotWriteDeferredError instead of acknowledging a skipped write. Fire-and-forget hint-only saves remain nonthrowing and write nothing. DeltaSync treats this typed pause as deferred, leaves its cursor unchanged and does not capture it as an unexpected exception; the original durable/local bytes remain available and the normal ready-state retry remains reachable.
+
+Within a snapshot service instance, owner-scoped full replacements are serialized. Only a newer successfully settled request can supersede an older deferred retry; merely requesting a newer snapshot is insufficient. A write with neither localStorage nor IndexedDB success must fail rather than advancing the local settled-request boundary. Existing one-copy fallback remains supported. Queue waits stay inside the existing writer-quiescence lifetime, and different owners do not block each other.
+
+This is not cross-tab serialization or a cryptographically bound snapshot receipt. Cross-instance ordering, all cursor consumers, and sustained storage failure recovery remain review scope. Actual fake-IDB tests cover skipped writes preserving both original copies, the real Delta-to-snapshot cursor boundary, stale storage-lease retry, overlapping full saves and newer-attempt total failure. A prior shared-suite timeout fixture now drains both serialized requests before clearing globals; the retained per-test writer assertion prevents hidden active-writer leaks. Final shared integration:82files/1801passed/66existingSimpleSyncskipped/0failed; full typecheck passed. Source/log hashes:tmp/offline-snapshot-ack-terminal-receipt-20261206.json. No production change or release proof.

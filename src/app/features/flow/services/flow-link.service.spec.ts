@@ -289,12 +289,17 @@ describe('FlowLinkService', () => {
     service.openConnectionEditor('source-task', 'target-task', '跨树描述', 120, 220, '依赖', {
       isCrossTree: true,
       mode: 'edit',
+      connectionId: 'relation-a',
     } as any);
 
     const result = await service.deleteCurrentConnection();
 
     expect(result).toBe(true);
-    expect(mockTaskOps.connectionAdapter.removeConnection).toHaveBeenCalledWith('source-task', 'target-task');
+    expect(mockTaskOps.connectionAdapter.removeConnection).toHaveBeenCalledWith(
+      'source-task',
+      'target-task',
+      'relation-a',
+    );
     expect(mockTaskOps.detachTask).not.toHaveBeenCalled();
   });
 
@@ -393,6 +398,26 @@ describe('FlowLinkService', () => {
       mode: 'preview',
     });
     expect(mockToast.info).toHaveBeenCalledWith('会话确认中', '编辑关联暂不可用，owner 确认完成前保持只读');
+  });
+
+  it('saves a same-endpoint relation through the editor-bound original ID', async () => {
+    service.openConnectionEditor('parent-task', 'child-task', '旧描述', 120, 220, '旧标题', {
+      isCrossTree: true,
+      mode: 'edit',
+      connectionId: 'explicit-v2',
+    } as any);
+
+    await expect(service.saveConnectionContent(
+      'parent-task', 'child-task', '新标题', '新描述', 'explicit-v2',
+    )).resolves.toBe(true);
+
+    expect(mockTaskOps.connectionAdapter.updateConnectionContent).toHaveBeenCalledWith(
+      'parent-task',
+      'child-task',
+      '新标题',
+      '新描述',
+      'explicit-v2',
+    );
   });
 
   it('保存关联内容持久化失败时应保留原编辑器内容', async () => {

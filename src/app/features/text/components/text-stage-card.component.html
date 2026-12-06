@@ -68,7 +68,7 @@
       }
 
       <app-text-task-card
-        [task]="task"
+        [task]="canonicalTask(task)" [displayTask]="task"
         [isMobile]="isMobile()"
         [isSelected]="selectedTaskId() === task.id"
         [isDragging]="draggingTaskId() === task.id"
@@ -77,10 +77,10 @@
         [connections]="getConnections(task.id)"
         [stageNumber]="stage().stageNumber"
         (select)="taskSelect.emit($event)"
-        (addSibling)="addSibling.emit(task)"
-        (addChild)="addChild.emit(task)"
-        (deleteTask)="deleteTask.emit(task)"
-        (parkTask)="parkTask.emit(task)"
+        (addSibling)="addSibling.emit(canonicalTask(task))"
+        (addChild)="addChild.emit(canonicalTask(task))"
+        (deleteTask)="deleteTask.emit(canonicalTask(task))"
+        (parkTask)="parkTask.emit(canonicalTask(task))"
         (attachmentError)="attachmentError.emit($event)"
         (openLinkedTask)="openLinkedTask.emit($event)"
         (dragStart)="taskDragStart.emit($event)"

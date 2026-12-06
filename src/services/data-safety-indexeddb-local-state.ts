@@ -1,3 +1,4 @@
+import { restoreLocalMutationRecoveryEvidence } from './local-mutation-data-safety-bridge';
 import { filterArchivedFocusActions } from './focus-conflict-archive-queue.helpers';
 /**
  * data-safety local-state 恢复内部实现（从 data-safety-indexeddb-adapter 下切）
@@ -50,6 +51,7 @@ import {
 import {
   normalizeOfflineSnapshotRestoreSnapshot,
   readOfflineSnapshotRestoreSnapshot,
+  type RestoreAuthorityWitness,
   restoreOfflineSnapshot,
   restoreOfflineSnapshotRestoreSnapshot,
   type DataSafetyOfflineSnapshotRestoreSnapshot,
@@ -153,6 +155,7 @@ export async function restoreLocalState(
   const archive = await preflightFocusArchiveActionQueue(pkg.ownerUserId,
     pkg.localState.focusConflictArchives, pkg.localState.actionQueue);
   const actions = filterArchivedFocusActions(pkg.localState.actionQueue, archive);
+  await restoreLocalMutationRecoveryEvidence(pkg.ownerUserId, pkg.localState.localMutationRecovery);
   await restoreRetryQueue(pkg.ownerUserId, retryQueueRestoreItems);
   const legacyReviewItems = pkg.localState.legacyRetryReview;
   if (legacyReviewItems !== undefined) {
@@ -339,9 +342,10 @@ export async function restoreOfflineProjectRestoreSnapshot(
   ownerUserId: string,
   snapshot: DataSafetyOfflineSnapshotRestoreSnapshot,
   checkpoint: () => Promise<void> = NOOP_RESTORE_CHECKPOINT,
+  witness?: RestoreAuthorityWitness,
 ): Promise<void> {
   await checkpoint();
-  await restoreOfflineSnapshotRestoreSnapshot(ownerUserId, snapshot);
+  await restoreOfflineSnapshotRestoreSnapshot(ownerUserId, snapshot, witness);
   await checkpoint();
 }
 

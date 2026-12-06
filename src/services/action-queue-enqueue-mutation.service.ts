@@ -238,7 +238,8 @@ export class ActionQueueEnqueueMutationService {
     }
 
     const existing = nextQueue[existingIndex];
-    if (existing.type === 'delete' && (action.type === 'update' || action.type === 'create')) {
+    if (existing.type === 'delete' && (action.type === 'update' || action.type === 'create')
+      && !isStructuralTaskPayload(action.payload)) {
       this.logger.debug('忽略 foreign-owner 队列中已删除实体的操作', {
         ownerUserId,
         entityType: action.entityType,
@@ -330,6 +331,12 @@ export class ActionQueueEnqueueMutationService {
     originalQueue: QueuedAction[],
   ): EnqueueMutationResult | null {
     const existing = nextQueue[existingIndex];
+
+    // Structural forward/restore actions are ordered transactions, not
+    // interchangeable entity upserts. Never collapse delete followed by restore.
+    if (isStructuralTaskPayload(existing.payload) || isStructuralTaskPayload(action.payload)) {
+      return null;
+    }
 
     if (existing.type === 'delete' && (action.type === 'update' || action.type === 'create')) {
       return { nextQueue: originalQueue, resolvedActionId: '', wasEnqueued: false, wasMergeShrunk: false };
@@ -509,4 +516,10 @@ export class ActionQueueEnqueueMutationService {
     const syncState = action.syncState ?? 'pending_sync';
     return syncState !== 'local_committed' && syncState !== 'pending_sync';
   }
+}
+
+function isStructuralTaskPayload(payload: unknown): boolean {
+  if (!payload || typeof payload !== 'object') return false;
+  const value = payload as Record<string, unknown>;
+  return value['structureKeepChildren'] !== undefined || value['structureRestore'] !== undefined;
 }

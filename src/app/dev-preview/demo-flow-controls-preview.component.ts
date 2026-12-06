@@ -49,7 +49,7 @@ export class DemoFlowControlsMemory {
       @switch (state()) {
         @case ('batch-toolbar') { <app-flow-batch-toolbar (batchDelete)="result('请求批量删除 3 个虚拟任务')" /> }
         @case ('batch-toolbar-mobile') { <app-flow-batch-toolbar [isMobile]="true" [bottomOffset]="'16px'" (batchDelete)="result('请求批量删除 3 个虚拟任务')" /> }
-        @case ('batch-delete') { <app-flow-batch-delete-dialog [data]="batchData" (confirm)="result('已删除虚拟任务')" (cancel)="result('已取消删除')" /> }
+        @case ('batch-delete') { <app-flow-batch-delete-dialog [data]="controlClosed() ? null : batchData" (confirm)="finishBatch(true)" (cancel)="finishBatch(false)" /> }
         @case ('cascade-assign') { <app-flow-cascade-assign-dialog [data]="cascadeData" (confirm)="result('已将虚拟子树分配到阶段 2')" (cancel)="result('已取消分配')" /> }
         @case ('delete-confirm') { <app-flow-delete-confirm [task]="source" [hasChildren]="true" [keepChildren]="keepChildren()" (keepChildrenChange)="keepChildren.set($event)" (confirm)="result($event ? '删除虚拟任务，保留子任务' : '删除虚拟任务和子任务')" (cancel)="result('已取消删除')" /> }
         @case ('link-type') { <app-flow-link-type-dialog [data]="linkTypeData" (parentChildLink)="result('已建立虚拟父子关系')" (crossTreeLink)="result('已建立虚拟跨树关系')" (cancel)="result('已取消连线')" /> }
@@ -72,8 +72,9 @@ export class DemoFlowControlsMemory {
 })
 export class DemoFlowControlsPreviewComponent {
   readonly state = signal('batch-toolbar');
-  @Input({ alias: 'state' }) set stateInput(value: string) { this.state.set(value); }
+  @Input({ alias: 'state' }) set stateInput(value: string) { this.state.set(value); this.controlClosed.set(value === 'batch-delete-result'); this.memory.message.set(value === 'batch-delete-result' ? '已删除虚拟任务' : ''); }
   readonly memory = inject(DemoFlowControlsMemory);
+  readonly controlClosed = signal(false);
   readonly source = this.task('准备方案', 1);
   readonly target = this.task('实现功能', 2);
   readonly keepChildren = signal(false);
@@ -89,6 +90,7 @@ export class DemoFlowControlsPreviewComponent {
   readonly connection = signal<ConnectionEditorData>({ sourceId: this.source.id, targetId: this.target.id, title: '方案完成后开始实现', description: '这是一条可编辑的虚拟关联。', isCrossTree: true, mode: 'preview', x: 16, y: 32 });
   constructor() { effect(() => { const state = this.state(); this.memory.mobile.set(state === 'toolbar-mobile'); this.linkMode.set(state === 'toolbar-link'); this.connection.update(value => ({ ...value, mode: state === 'connection-edit' ? 'edit' : 'preview', isCrossTree: state !== 'connection-parent' })); }); }
   private task(title: string, stage: number): Task { return { id: crypto.randomUUID(), title, content: '可放心操作的虚拟任务', stage, parentId: null, order: 1, rank: 100, status: 'active', x: 0, y: 0, createdDate: '2026-01-01T12:00:00.000Z', displayId: String(stage) }; }
+  finishBatch(confirmed: boolean): void { this.controlClosed.set(true); this.result(confirmed ? '已删除虚拟任务' : '已取消删除'); }
   result(message: string): void { this.memory.message.set(message); }
   saveConnection(payload: ConnectionEditorSavePayload): void { this.connection.update(value => ({ ...value, title: payload.title, description: payload.description })); this.result('虚拟关联已保存'); }
   connectionMode(mode: 'preview' | 'edit'): void { this.connection.update(value => ({ ...value, mode })); }

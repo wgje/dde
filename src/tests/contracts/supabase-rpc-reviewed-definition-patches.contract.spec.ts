@@ -19,6 +19,7 @@ const approvedPatches = [
   { label: 'attachment purge path', tag: '$purge_paths$', marker: '-- FINAL CONVERGENCE: 20261129130000 attachment object retirement protocol', sha256: '31748b4bd972958e569f34ba9b820fe33771523d3f225f10a280484f7f8261ac' },
   { label: 'Black Box stale no-op', tag: '$migration$', marker: '-- FINAL CONVERGENCE: 20261129150000 Black Box stale upsert no-op', sha256: '0bcdffea2f6ab80984025d1d2536fa133292ff7ce5466c2aa42c1ac1167ff928' },
   { label: 'Project stale no-op', tag: '$migration$', marker: '-- FINAL CONVERGENCE: 20261129160000 Project stale upsert no-op', sha256: '0daed60b68420fc46012f459f59a3d8017338d740bf9d26c1e67eeb2031b2908' },
+  { label: 'offline task delete receipt boundary', tag: '$migration$', marker: '-- Source migration 20261206040000_offline_task_delete_domain_receipts.sql', sha256: 'df5e59a5ec43ef4cd279fe1b9e11719f6ec2de15e54a1f0b0aa28776c55e0593' },
 ].map(patch => {
   const offset = init.indexOf(patch.marker);
   const start = init.indexOf(`DO ${patch.tag}`, offset);

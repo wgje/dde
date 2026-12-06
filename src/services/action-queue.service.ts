@@ -1,3 +1,8 @@
+import { LocalMutationStartupRecoveryService } from './local-mutation-startup-recovery.service';
+import { getOfflineSyncActionCaptureHooks } from './sync/offline-sync-action-capture-registry';
+import { commitLocalMutation, type LocalMutationCommitRuntime, type LocalMutationCommitResult } from './local-mutation-commit';
+import type { QueueBackupLocalMutationIntentInput } from './queue-backup-local-mutation-journal';
+import type { Project } from '../models';
 import type { ProjectConflictResolutionSettlementInput } from './project-conflict-resolution-settlement.helpers';
 import { Injectable, Injector, inject, signal, DestroyRef } from '@angular/core';
 import { pushStartupTrace } from '../utils/startup-trace';
@@ -50,6 +55,7 @@ import {
 } from './action-queue-retry-supersession.controller';
 import { warnIfActionQueueFrozen } from './action-queue-frozen-warning.helpers';
 import { ActionQueueFrozenPersistenceController } from './action-queue-frozen-persistence.controller';
+import type { ActionQueueDurableRetrySettlementResult } from './action-queue-retry-settlement.controller';
 import { ActionQueuePendingViewController } from './action-queue-pending-view.controller';
 import { ActionQueueRuntimeSideEffectsController } from './action-queue-runtime-side-effects.helpers';
 import {
@@ -69,11 +75,7 @@ import {
 import { createActionQueueOwnerReloadController } from './action-queue-owner-reload.controller';
 import { localBackupUiRestoreWriterQuiescence } from './local-backup-ui-restore-writer-quiescence.service';
 import { LocalBackupUiRestorePreActionQueueFenceService } from './local-backup-ui-restore-pre-actionqueue-fence.service';
-import {
-  QueuedAction,
-  EnqueueParams,
-  DeadLetterItem
-} from './action-queue.types';
+import type { QueuedAction, EnqueueParams, DeadLetterItem } from './action-queue.types';
 
 export type { ActionQueueProcessorResult, DeferredActionQueueRetry, FailedActionQueueRetry } from './action-queue-public.types';
 export type { OperationPriority, ActionPayload, ProjectPayload, ProjectDeletePayload, ConnectionPayload, TaskPayload, TaskDeletePayload, PreferencePayload, QueuedAction, EnqueueParams, DeadLetterItem } from './action-queue-public.types';
@@ -109,6 +111,7 @@ export class ActionQueueService {
   private readonly enqueueMutations = inject(ActionQueueEnqueueMutationService);
   private readonly syncWriterLeaseGate = inject(ActionQueueSyncWriterLeaseService);
   private readonly queueBackup = inject(QueueBackupService);
+  private readonly localMutationRecovery = inject(LocalMutationStartupRecoveryService);
   private readonly queueViewState = inject(ActionQueueViewStateService);
   private readonly preActionQueueFence = inject(LocalBackupUiRestorePreActionQueueFenceService);
   /** 跨队列去重：当新操作入队时移除 RetryQueue 中同一实体的旧重试 */
@@ -197,6 +200,7 @@ export class ActionQueueService {
     isProcessing: this.isProcessing,
     processors: this.processorRegistry.processors,
     isProcessorRegistrationReady: () => this.processorRegistry.isReady(),
+    isQueueFrozen: () => this.storage.queueFrozen(),
     getCurrentOwnerUserId: () => this.getCurrentOwnerUserId(),
     createPersistenceFence: (owner, generation, signal) =>
       this.retrySupersession.createPersistenceFence(owner, generation, signal),
@@ -218,7 +222,10 @@ export class ActionQueueService {
   });
   private readonly ownerReload = createActionQueueOwnerReloadController({
     ownerStorageLoad: this.ownerStorageLoad,
-    preActionQueueFence: this.preActionQueueFence,
+    preActionQueueFence: { run: async input => {
+      const personalRestore = await this.preActionQueueFence.run(input);
+      return personalRestore.status === 'HOLD' ? personalRestore : this.localMutationRecovery.recover(input);
+    } },
     storage: this.storage,
     retryQueue: this.retryQueue,
     createRetryBridge: () => this.retrySupersession.createRetryQueueBridge(),
@@ -443,6 +450,82 @@ export class ActionQueueService {
 
   async enqueueManyDurably(actions: EnqueueParams[]): Promise<string[]> { return this.runOwnerMutationAsync(this.getCurrentOwnerUserId(), () =>
     this.enqueueMutations.enqueueManyDurably(actions, this.durableEnqueueRuntime)); }
+
+  /** Prepared intent and runnable queue publication are separated by a real snapshot receipt. */
+  commitLocalMutationDurablyForOwner(
+    ownerUserId: string,
+    actions: EnqueueParams[],
+    input: {
+      projects: Project[];
+      evidence: Pick<QueueBackupLocalMutationIntentInput, 'projectIds' | 'touchedEntities' | 'structuralReceiptBindings' | 'baseline'>;
+      snapshots: Pick<LocalMutationCommitRuntime, 'reserve' | 'commit'>;
+      isCurrent(): boolean;
+    },
+  ): Promise<LocalMutationCommitResult> {
+    return this.runOwnerMutationAsync(ownerUserId, async () => {
+      actions.forEach(action => this.warnIfQueueFrozen(action));
+      if (this.storage.queueFrozen()) return { status: 'blocked', stage: 'before-reserve', reason: 'queue-frozen' };
+      const authFence = this.authService.captureAuthIdentityFence();
+      const isLoaded = this.ownerStorageLoad.captureLoadedFence(ownerUserId);
+      const guard = { isCurrent: () => input.isCurrent() && isLoaded?.() === true
+        && this.authService.captureAuthIdentityFence() === authFence };
+      const previousView = this.pendingActions();
+      const queued = actions.map(action => this.enqueueMutations.createQueuedAction(action));
+      let sealedActions: QueuedAction[] = [];
+      const result = await this.retrySupersession.runLocalMutationWithReservations(
+        ownerUserId, queued, guard.isCurrent, async (reservedActions, isLeaseCurrent) => {
+          sealedActions = reservedActions;
+          return commitLocalMutation({
+            projects: input.projects,
+            intent: {
+              ...input.evidence, ownerUserId, actions: reservedActions,
+              operationIds: [...new Set(queued.map(action => action.operationId))],
+              actionIds: queued.map(action => action.id), timestamp: Date.now(),
+              expectedSnapshot: { candidateId: crypto.randomUUID() },
+            },
+            guard: { isCurrent: isLeaseCurrent },
+            runtime: {
+              ...input.snapshots,
+              prepare: (owner, intent) => this.queueBackup.prepareLocalMutationJournal(owner, intent),
+              activate: (owner, identity, proof, fence) => this.queueBackup.activateLocalMutationJournal(
+                owner, identity, proof.binding, proof.token, fence,
+              ),
+            },
+          });
+        },
+      ) ?? { status: 'blocked' as const, stage: 'before-reserve' as const, reason: 'retry-supersession-unavailable' };
+      this.publishCommittedLocalMutation(ownerUserId, result, previousView, sealedActions, guard);
+      return result;
+    });
+  }
+
+  private publishCommittedLocalMutation(
+    ownerUserId: string, result: LocalMutationCommitResult, previousView: QueuedAction[],
+    sealedActions: QueuedAction[], guard: { isCurrent(): boolean },
+  ): void {
+    if (result.status !== 'committed' || !guard.isCurrent()) return;
+    if (this.pendingActions() === previousView) this.applyPersistedCurrentOwnerQueue(result.queue);
+    else {
+      // Another local mutation changed the view while sealing: never overwrite its newer state.
+      void this.reloadFromStorageForCurrentOwner().catch(error => {
+        this.logger.warn('Concurrent committed queue refresh deferred', { error });
+      });
+    }
+    const capture = getOfflineSyncActionCaptureHooks();
+    if (!capture?.enabled) return;
+    // Capture the exact sealed IDs/operation IDs, not newly generated lookalikes.
+    const exactIds = new Set(sealedActions.map(action => `${action.id}:${action.operationId}`));
+    for (const action of result.queue.filter(value => exactIds.has(`${value.id}:${value.operationId}`))) {
+      void capture.captureQueuedAction(ownerUserId, structuredClone(action)).catch(error => {
+        this.logger.warn('Committed mutation command capture deferred; original queue action retained', { operationId: action.operationId, error });
+      });
+    }
+  }
+
+  /** Called after local ProjectState/undo publication, without re-reading the entire snapshot per edit. */
+  notifyCommittedLocalMutation(): void {
+    if (this.storage.isOnline) this.storage.requestQueueProcessing('local-mutation-committed');
+  }
 
   private applyPersistedCurrentOwnerQueue(persistedQueue: QueuedAction[]): void {
     this.pendingView.setQueue(persistedQueue);
@@ -771,16 +854,55 @@ export class ActionQueueService {
   }
 
   /** 从死信队列重试操作 */
-  retryDeadLetter(itemId: string): Promise<boolean> {
-    return this.runOwnerMutationAsync(this.getCurrentOwnerUserId(), () => this.storage.retryDeadLetter(itemId));
+  retryDeadLetter(itemId: string, observed?: DeadLetterItem): Promise<boolean> {
+    return this.runOwnerMutationAsync(this.getCurrentOwnerUserId(), () => this.storage.retryDeadLetter(itemId, observed));
   }
   
   /** 从死信队列删除操作（放弃同步） */
-  dismissDeadLetter(itemId: string) { return this.runOwnerMutationSync(this.getCurrentOwnerUserId(), () => this.storage.dismissDeadLetter(itemId)); }
+  dismissDeadLetter(itemId: string, observed?: DeadLetterItem) { return this.runOwnerMutationSync(this.getCurrentOwnerUserId(), () => this.storage.dismissDeadLetter(itemId, observed)); }
 
   /** 将待处理操作直接转入死信队列，保留数据供人工确认或稍后重试 */
   moveToDeadLetter(action: QueuedAction, reason: string): void {
     return this.runOwnerMutationContinuationSync(this.getCurrentOwnerUserId(), () => this.storage.moveToDeadLetter(action, reason));
+  }
+
+  /** 将待处理操作持久化转入死信并等待 ACK；未确认时调用方不得当作成功。 */
+  moveToDeadLetterDurably(
+    action: QueuedAction,
+    reason: string,
+    additionalFence?: () => boolean,
+  ): Promise<ActionQueueDurableRetrySettlementResult> {
+    return this.moveToDeadLetterDurablyForOwner(
+      this.getCurrentOwnerUserId(), action, reason, additionalFence,
+    );
+  }
+
+  /** 按显式 owner 持久化转入死信；捕获 owner generation 并交给 storage 现有验证闭包。 */
+  moveToDeadLetterDurablyForOwner(
+    ownerUserId: string,
+    action: QueuedAction,
+    reason: string,
+    additionalFence?: () => boolean,
+  ): Promise<ActionQueueDurableRetrySettlementResult> {
+    if (ownerUserId === this.getCurrentOwnerUserId() && !this.isOwnerStorageLoaded(ownerUserId)) {
+      return Promise.resolve('missing');
+    }
+    if (this.hasForeignQuarantineOwnerHint(ownerUserId, action)) {
+      return Promise.resolve('missing');
+    }
+    const queueViewGeneration = this.getCurrentQueueViewGeneration();
+    const ownerFence = () => this.isQueueViewCurrent(queueViewGeneration, ownerUserId)
+      && (additionalFence ? additionalFence() : true);
+    return this.runOwnerMutationAsync(ownerUserId, () =>
+      this.storage.moveToDeadLetterDurably(action, reason, ownerFence));
+  }
+
+  private hasForeignQuarantineOwnerHint(ownerUserId: string, action: QueuedAction): boolean {
+    const payload = action.payload && typeof action.payload === 'object'
+      ? action.payload as unknown as Record<string, unknown>
+      : {};
+    return [payload['sourceUserId'], payload['userId'], action.localHandoff?.ownerUserId]
+      .some(hint => hint !== undefined && hint !== ownerUserId);
   }
   
   getActionsForEntity(entityType: string, entityId: string): QueuedAction[] {

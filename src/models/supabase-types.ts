@@ -420,6 +420,8 @@ export type TaskPriorityDb = 'low' | 'medium' | 'high' | 'urgent' | null;
 
 /** 任务行数据（SELECT 返回） */
 export interface TaskRow {
+  /** Raw bigint transport only; conditional inverse requires a validated decimal-text receipt. */
+  structure_revision: number;
   id: string;
   project_id: string;
   parent_id: string | null;
@@ -519,6 +521,8 @@ export interface ConnectionRow {
   title: string | null;
   /** 联系块详细描述 */
   description: string | null;
+  /** 1/省略=旧端点唯一；2=显式独立关系。 */
+  identity_version: 1 | 2;
   created_at: string;
   updated_at: string;
   /** 软删除时间戳，存在表示已标记删除 */

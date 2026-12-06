@@ -200,11 +200,12 @@ function mergeLocalState<TProjection>(
   // legacy ConflictRecord values.
   const conflicts = [...(existing?.conflicts ?? [])];
   return {
+    // Preserve additive recovery/evidence fields; overwrite only the explicitly projected queues.
+    ...existing,
     retryQueue,
     legacyRetryReview: existing?.legacyRetryReview ?? [],
     actionQueue: existing?.actionQueue ?? [],
     deadLetters: existing?.deadLetters ?? [],
-    ...(existing?.focusConflictArchives === undefined ? {} : { focusConflictArchives: existing.focusConflictArchives }),
     conflicts,
     taskTombstones: existing?.taskTombstones ?? [],
     connectionTombstones: existing?.connectionTombstones ?? [],

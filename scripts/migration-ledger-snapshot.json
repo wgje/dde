@@ -1,10 +1,10 @@
 {
   "format": "SUPABASE_SCHEMA_MIGRATIONS_V1",
   "source": "mcp__supabase.execute_sql",
-  "capturedAtUtc": "2026-12-01T06:13:14.736254Z",
+  "capturedAtUtc": "2026-12-06T19:08:51.041014+00:00",
   "projectRef": "fkhihclpghmmtbbywvoj",
-  "sourceGitSha": "a5cd1519280e9d1b5a6ce29578f7ff2c95029a34",
-  "query": "SELECT jsonb_build_object('boundary','db-chain-forward21-20261201-readback','capturedAt',clock_timestamp(),'database',current_database(),'ledgerCount',count(*),'maxVersion',max(version),'ledgerContentMd5',md5(string_agg(version||':'||coalesce(name,'')||':'||coalesce(md5(statements::text),'<null>'),E'\\n' order by version))) FROM supabase_migrations.schema_migrations;",
+  "sourceGitSha": "1b188d2e6d84f40e1849353e0348f0c5b9364129",
+  "query": "SELECT jsonb_build_object('capturedAt',clock_timestamp(),'database',current_database(),'ledgerCount',count(*),'maxVersion',max(version),'ledgerContentMd5',md5(string_agg(version||':'||coalesce(name,'')||':'||coalesce(md5(statements::text),'<null>'),E'\\n' ORDER BY version)),'historicalCount',count(*) FILTER(WHERE version <= '20261201061013'),'historicalContentMd5',md5(string_agg(version||':'||coalesce(name,'')||':'||coalesce(md5(statements::text),'<null>'),E'\\n' ORDER BY version) FILTER(WHERE version <= '20261201061013')),'newRows',jsonb_agg(jsonb_build_object('version',version,'name',name,'statement_md5',md5(statements::text),'statement_count',cardinality(statements)) ORDER BY version) FILTER(WHERE version > '20261201061013')) AS evidence FROM supabase_migrations.schema_migrations;",
   "rows": [
     {
       "version": "20260126000000",
@@ -877,19 +877,23 @@
     {
       "version": "20261201061013",
       "name": "cas_soft_delete_convergence"
+    },
+    {
+      "version": "20261205045825",
+      "name": "routine_completion_event_identity_guard"
     }
   ],
-  "rowCount": 218,
-  "canonicalRowsSha256": "3A07A5C194FC6D3DF80368C8543A67ADC4AFFF6009D50BF49944FCC7ABFFCF70",
-  "expectedGitSha": "a5cd1519280e9d1b5a6ce29578f7ff2c95029a34",
+  "rowCount": 219,
+  "canonicalRowsSha256": "87CCBC50B428403A8887ED434145A7745594DFECE6532147014D0AD4BE2B1CD6",
+  "expectedGitSha": "1b188d2e6d84f40e1849353e0348f0c5b9364129",
   "maxAgeSeconds": 86400,
   "sourceEvidence": {
     "tool": "mcp__supabase.execute_sql",
-    "queryId": "direct-mcp-db-chain-forward21-20261201-readback",
-    "query": "SELECT jsonb_build_object('boundary','db-chain-forward21-20261201-readback','capturedAt',clock_timestamp(),'database',current_database(),'ledgerCount',count(*),'maxVersion',max(version),'ledgerContentMd5',md5(string_agg(version||':'||coalesce(name,'')||':'||coalesce(md5(statements::text),'<null>'),E'\\n' order by version))) FROM supabase_migrations.schema_migrations;",
-    "resultRowCount": 218,
-    "captureMethod": "218 exact ledger identities and statement hashes from project-scoped readback, independently checksum-attested by fresh direct MCP aggregate. Aggregate returns ledgerCount/checksum, not 218 records.",
-    "ledgerContentMd5": "3e0515943142744d1ae3b1a0b091299e",
+    "queryId": "direct-mcp-workspace-root-release-20261207-ledger-readonly",
+    "query": "SELECT jsonb_build_object('capturedAt',clock_timestamp(),'database',current_database(),'ledgerCount',count(*),'maxVersion',max(version),'ledgerContentMd5',md5(string_agg(version||':'||coalesce(name,'')||':'||coalesce(md5(statements::text),'<null>'),E'\\n' ORDER BY version)),'historicalCount',count(*) FILTER(WHERE version <= '20261201061013'),'historicalContentMd5',md5(string_agg(version||':'||coalesce(name,'')||':'||coalesce(md5(statements::text),'<null>'),E'\\n' ORDER BY version) FILTER(WHERE version <= '20261201061013')),'newRows',jsonb_agg(jsonb_build_object('version',version,'name',name,'statement_md5',md5(statements::text),'statement_count',cardinality(statements)) ORDER BY version) FILTER(WHERE version > '20261201061013')) AS evidence FROM supabase_migrations.schema_migrations;",
+    "resultRowCount": 219,
+    "captureMethod": "218 immutable historical ledger identities and statement hashes independently checksum-attested by fresh direct MCP; the one additional identity, SQL statement SHA-256 and PG-array hash read directly from the same project and matched to exact source bytes.",
+    "ledgerContentMd5": "0c457de21d935aef8354882a3c8b4a10",
     "catalogCapturedAtUtc": "2026-12-01T06:10:18.625241+00:00",
     "catalogFileSha256": "58983ba3c9282fdeccfaff8ae7532183fae17ec991078c1bfa96b4859a6e69de",
     "rawStatementsExportSha256": "80703b2965693a0ed1957d259e1146111a02e0d1ab2be83ab95d0d0df6bba104",
@@ -1430,7 +1434,10 @@
     ],
     "preForwardFixture": "src/tests/fixtures/20261201-ledger-before-forward-plan.json",
     "preForwardFixtureSha256": "149c9a693310f4a657f4ad3dc05335e7be5896112615e1663215f5f967b9bf67",
-    "forwardEvidence": "docs/audits/2026-12-01-production-db-chain-receipt.json"
+    "forwardEvidence": "docs/audits/2026-12-01-production-db-chain-receipt.json",
+    "refreshPreviousCaptureAtUtc": "2026-12-01T06:13:14.736254Z",
+    "refreshEvidencePath": "docs/audits/2026-12-07-production-ledger-readonly-receipt.json",
+    "queryIdKind": "local capture label, not a server-supplied request ID"
   },
   "statementDigests": [
     {
@@ -5021,6 +5028,17 @@
         "1443f868bde461b4b25ee97fa48e23533a6daf6cfc5933183adb2444760252c6"
       ],
       "statements_pg_array_sha256": "ab862b5e2bb48326c66e510e6bf6397c7d8d33514ed56a44f5e47fbf6172f277"
+    },
+    {
+      "version": "20261205045825",
+      "name": "routine_completion_event_identity_guard",
+      "statement_md5": "cf7e29966ed0cae0cce8022ef23c5d0f",
+      "statement_count": 1,
+      "joined_lf_sha256": "bd38c8e98d78d2f66f5c966208f8c4c5c7ea3598fd6e5e36978a8ff6d41e9615",
+      "statements_pg_array_sha256": "907a4310a7f7b55afb01a41370debd0706f1ce88c0304e081f6c5f56923a1c97",
+      "statement_sha256s": [
+        "bd38c8e98d78d2f66f5c966208f8c4c5c7ea3598fd6e5e36978a8ff6d41e9615"
+      ]
     }
   ]
 }

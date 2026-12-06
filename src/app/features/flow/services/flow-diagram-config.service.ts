@@ -1,3 +1,4 @@
+import { projectVisibleTaskHierarchy } from '../../../../utils/task-visible-hierarchy';
 import { Injectable, inject, computed } from '@angular/core';
 import { ThemeService } from '../../../../services/theme.service';
 import { getFlowStyles, FlowTheme } from '../../../../config/flow-styles';
@@ -47,6 +48,9 @@ export interface GoJSNodeData {
   parentId: string | null;
   status: Task['status'];
   rank?: number;
+  /** Canonical topology keeps display-only archive promotion from relocating nodes. */
+  canonicalStage?: number | null;
+  canonicalParentId?: string | null;
   loc: string;
   color: string;
   borderColor: string;
@@ -101,6 +105,8 @@ export interface GoJSLinkData {
   from: string;
   to: string;
   isCrossTree: boolean;
+  /** 跨树关联的 canonical entity ID；父子关系没有独立 relation entity。 */
+  connectionId?: string;
   /** 稳定曲率：避免 GoJS 在刷新/重建后按自动曲率重新选择路径。 */
   curviness?: number;
   /** 联系块标题（外显内容） */
@@ -226,7 +232,7 @@ export class FlowDiagramConfigService {
   ): GoJSDiagramData {
     // 过滤显示的任务：只排除已归档的任务
     // 待分配任务（stage === null）也应该显示，不应该因为坐标为(0,0)而被过滤
-    const tasksToShow = tasks.filter(t => t.status !== 'archived');
+    const tasksToShow = projectVisibleTaskHierarchy(tasks);
     const nodeDataArray = this.buildVisibleNodeData(
       tasks,
       project,
@@ -262,14 +268,16 @@ export class FlowDiagramConfigService {
     sidecarExpandedTaskIds: ReadonlySet<string>,
   ): GoJSNodeData[] {
     const styles = this.currentStyles();
-    const resolvedDisplayIds = this.createDisplayIdLookup(tasks, project);
+    const resolvedDisplayIds = this.createDisplayIdLookup(tasksToShow, project);
     const siyuanBadgeContext = this.createProjectSiyuanBadgeContext(tasksToShow);
+    const canonicalById = new Map(tasks.map(task => [task.id, task]));
     const nodeDataArray: GoJSNodeData[] = [];
     let newNodeIndex = 0;
     const searchLower = searchQuery.toLowerCase().trim();
 
     for (const task of tasksToShow) {
-      const loc = computeFlowNodeLocation(task, existingNodeMap, newNodeIndex);
+      const canonical = canonicalById.get(task.id) ?? task;
+      const loc = computeFlowNodeLocation(task, existingNodeMap, newNodeIndex, canonical);
       if (!existingNodeMap.has(task.id) && task.x === 0 && task.y === 0) {
         newNodeIndex++;
       }
@@ -285,6 +293,7 @@ export class FlowDiagramConfigService {
         displayId: compressFlowDisplayId(resolveFlowDisplayId(task, resolvedDisplayIds)),
         stage: task.stage,
         parentId: task.parentId,
+        canonicalStage: canonical.stage, canonicalParentId: canonical.parentId,
         status: task.status,
         rank: task.rank,
         loc,
@@ -335,8 +344,6 @@ export class FlowDiagramConfigService {
     const siyuanLink = siyuanLinks[0] ?? undefined;
     const sidecarSummary = buildTaskSidecarSummary(task, {
       knowledgeAnchorCount: siyuanLinks.length,
-      isDocked,
-      isDockFocused,
     });
     const sidecarBadgeItems = createFlowNodeSidecarBadgeItems(sidecarSummary.badges);
     const sidecarBadgeSlots = createFlowNodeSidecarBadgeSlots(sidecarBadgeItems);

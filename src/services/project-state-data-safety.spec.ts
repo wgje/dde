@@ -195,6 +195,25 @@ describe('ProjectStateService data safety', () => {
     });
   });
 
+  it('tracks an authoritative hydrated catalog across empty and metadata-only updates', () => {
+    const service = createService();
+
+    service.setProjectsMetadataOnly([]);
+    expect(service.hasAuthoritativeProjectCatalog('local-user')).toBe(false);
+
+    service.setProjects([]);
+    expect(service.hasAuthoritativeProjectCatalog('local-user')).toBe(true);
+
+    service.setProjectsMetadataOnly([]);
+    expect(service.hasAuthoritativeProjectCatalog('local-user')).toBe(false);
+
+    service.setProjects([]);
+    expect(service.hasAuthoritativeProjectCatalog('local-user')).toBe(true);
+
+    service.clearData();
+    expect(service.hasAuthoritativeProjectCatalog('local-user')).toBe(false);
+  });
+
   it('metadata-only project shells must not clear authoritative tasks or connections', () => {
     const service = createService();
     const currentTask = task('task-1', {

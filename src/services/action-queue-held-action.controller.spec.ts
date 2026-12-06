@@ -5,6 +5,7 @@ import { ActionQueueEnqueueMutationService } from './action-queue-enqueue-mutati
 import {
   ActionQueueHeldActionController,
   authorizeDeadLetterHandoff,
+  authorizeDeadLetterHandoffDurably,
   inspectLocalHandoffProtection,
   isDeadLetterHandoffAuthorized,
 } from './action-queue-held-action.controller';
@@ -157,6 +158,14 @@ describe('ActionQueueHeldActionController', () => {
     });
   });
 
+  it('reuses the first committed dead-letter authorization when removal must retry later', () => {
+    const original = protectedAction('complete');
+    const first = authorizeDeadLetterHandoff(original, '2026-12-05T15:00:00Z');
+    expect(first.status).toBe('authorized');
+    if (first.status !== 'authorized') throw new Error('authorization expected');
+    const retried = authorizeDeadLetterHandoff(first.action, '2026-12-05T16:00:00Z');
+    expect(retried).toEqual(first);
+  });
   it('authorizes a complete handoff with exact action and operation identity', () => {
     const action = protectedAction('complete');
 
@@ -331,6 +340,106 @@ describe('ActionQueueHeldActionController strict IndexedDB mutations', () => {
   afterEach(async () => {
     await deleteQueueBackupDatabase().catch(() => undefined);
     TestBed.resetTestingModule();
+  });
+
+  it.each(['transition', 'activate', 'remove'] as const)('rejects duplicate action IDs before %s and preserves every durable byte', async operation => {
+    const action = protectedAction(operation === 'remove' ? 'complete' : 'reserved');
+    action.localHandoff = { ...action.localHandoff!, reservationId: RESERVATION_ID };
+    const duplicate = queuedProjectAction({ operationId: 'newer-operation', payload: { ...(action.payload as ProjectPayload), project: { ...(action.payload as ProjectPayload).project, name: 'Newer intent' } } });
+    await putQueueBackupRecord([action, duplicate], 'seed-ambiguous-identity');
+    const before = await readQueueBackupRecord();
+    const apply = vi.fn(); const controller = createPersistentController(queueBackup, apply);
+    const put = vi.spyOn(IDBObjectStore.prototype, 'put');
+    const result = operation === 'remove'
+      ? await controller.removeCompletedLocalHandoffStrictlyForOwner(identity(action))
+      : operation === 'activate'
+        ? await controller.activateLocalHandoffStrictlyForOwner(identity(action))
+        : await controller.transitionLocalHandoffStrictlyForOwner({ ...identity(action), expectedState: 'reserved', nextState: 'effects-applied', transitionedAt: '2026-12-05T15:00:00Z' });
+    expect(result).toEqual({ status: 'identity-mismatch' });
+    expect(put).not.toHaveBeenCalled();
+    expect(await readQueueBackupRecord()).toEqual(before);
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it.each(['duplicate-id', 'changed-payload', 'changed-owner', 'changed-fingerprint', 'changed-reservation'] as const)('refuses dead-letter authorization for %s without rewriting recovery evidence', async drift => {
+    const action = protectedAction('complete');
+    action.localHandoff = { ...action.localHandoff!, reservationId: RESERVATION_ID };
+    const changed = structuredClone(action);
+    if (drift === 'changed-payload' || drift === 'duplicate-id') {
+      changed.payload = { ...(changed.payload as ProjectPayload), project: { ...(changed.payload as ProjectPayload).project, description: 'Newer local intent' } };
+    } else if (drift === 'changed-owner') {
+      changed.localHandoff!.ownerUserId = 'owner-b';
+    } else if (drift === 'changed-fingerprint') {
+      changed.localHandoff!.conflictFingerprint = 'different-conflict';
+    } else {
+      changed.localHandoff!.reservationId = 'different-reservation';
+    }
+    await putQueueBackupRecord(drift === 'duplicate-id' ? [action, changed] : [changed], 'seed-dead-letter-drift');
+    const before = await readQueueBackupRecord();
+    const put = vi.spyOn(IDBObjectStore.prototype, 'put');
+    await expect(authorizeDeadLetterHandoffDurably({ ownerUserId: 'owner-a', action,
+      authorizedAt: '2026-12-05T15:00:00Z',
+      persistQueueMutationForOwner: async (owner, updater) => {
+        const result = await queueBackup.updateQueueStrictly(owner, updater);
+        return result.status === 'committed' ? result.queue : null;
+      },
+    })).rejects.toThrow();
+    expect(put).not.toHaveBeenCalled();
+    expect(await readQueueBackupRecord()).toEqual(before);
+  });
+
+  it('authorizes only the exact completed handoff and preserves unrelated actions for inspection and replay', async () => {
+    const action = protectedAction('complete');
+    action.localHandoff = { ...action.localHandoff!, reservationId: RESERVATION_ID };
+    const unrelated = queuedProjectAction({ id: 'other-action', operationId: 'other-operation', entityId: 'other-project' });
+    await putQueueBackupRecord([action, unrelated], 'seed-exact-dead-letter');
+    const authorized = await authorizeDeadLetterHandoffDurably({ ownerUserId: 'owner-a', action,
+      authorizedAt: '2026-12-05T15:00:00Z',
+      persistQueueMutationForOwner: async (owner, updater) => {
+        const result = await queueBackup.updateQueueStrictly(owner, updater);
+        return result.status === 'committed' ? result.queue : null;
+      },
+    });
+    expect(isDeadLetterHandoffAuthorized(authorized)).toBe(true);
+    expect(authorized.payload).toEqual(action.payload);
+    const saved = await readQueueBackupRecord();
+    expect(saved?.actions).toEqual([authorized, unrelated]);
+    const exported = JSON.stringify({ queue: saved, cursor: '2026-12-05T14:00:00Z' });
+    const restored = JSON.parse(exported) as { queue: QueueBackupRecord; cursor: string };
+    expect(restored.queue.actions).toEqual([authorized, unrelated]);
+    expect(restored.cursor).toBe('2026-12-05T14:00:00Z');
+    expect(restored.queue.actions[0].operationId).toBe(action.operationId);
+    expect(isDeadLetterHandoffAuthorized(restored.queue.actions[0])).toBe(true);
+    const beforeRetry = await readQueueBackupRecord();
+    // The same original decision is replayable; authorization must not rewrite its payload.
+    await authorizeDeadLetterHandoffDurably({ ownerUserId: 'owner-a', action,
+      authorizedAt: authorized.localHandoff!.removalAuthorization!.authorizedAt,
+      persistQueueMutationForOwner: async (owner, updater) => {
+        const result = await queueBackup.updateQueueStrictly(owner, updater);
+        return result.status === 'committed' ? result.queue : null;
+      },
+    });
+    expect((await readQueueBackupRecord())?.actions).toEqual(beforeRetry?.actions);
+  });
+
+  it('does not return a dead-letter authorization when its transaction aborts', async () => {
+    const action = protectedAction('complete');
+    action.localHandoff = { ...action.localHandoff!, reservationId: RESERVATION_ID };
+    await putQueueBackupRecord([action], 'seed-authorize-abort');
+    const before = await readQueueBackupRecord();
+    const originalPut = IDBObjectStore.prototype.put;
+    vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, ...args) {
+      const request = originalPut.apply(this, args as Parameters<IDBObjectStore['put']>);
+      this.transaction.abort(); return request;
+    });
+    await expect(authorizeDeadLetterHandoffDurably({ ownerUserId: 'owner-a', action,
+      authorizedAt: '2026-12-05T15:00:00Z',
+      persistQueueMutationForOwner: async (owner, updater) => {
+        const result = await queueBackup.updateQueueStrictly(owner, updater);
+        return result.status === 'committed' ? result.queue : null;
+      },
+    })).rejects.toThrow();
+    expect(await readQueueBackupRecord()).toEqual(before);
   });
 
   it('publishes a canonical forward transition only after latest-IDB commit', async () => {

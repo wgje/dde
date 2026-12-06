@@ -49,7 +49,11 @@ class DemoTextFiltersMemory {
     } },
     { provide: ProjectStateService, useFactory: () => {
       const memory = inject(DemoTextFiltersMemory);
-      return { activeProjectId: () => memory.source.projectId, stages: memory.stages,
+      const owner = { projectId: memory.source.projectId, generation: 1 };
+      return { activeProjectId: () => memory.source.projectId, captureActiveProjectOwner: () => owner,
+        isActiveProjectOwnerCurrent: (candidate: typeof owner) => candidate === owner,
+        registerBeforeActiveProjectChange: () => () => {},
+        stages: memory.stages,
         allStage1Tasks: () => memory.roots.slice(0, 2),
         getTask: (id: string) => memory.source.getTask(id),
         getTaskConnections: () => ({ incoming: [], outgoing: [] }),

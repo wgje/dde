@@ -129,6 +129,8 @@ export interface ExportTask {
   y: number;
   displayId: string;
   shortId?: string;
+  /** Local recorder structural identity; never a remote revision. */
+  structureToken?: string;
   createdAt?: string;
   updatedAt?: string;
   completedAt?: string | null;
@@ -146,6 +148,10 @@ export interface ExportTask {
   hasIncompleteTask?: boolean;
   /** 软删除时间戳（回收站中的任务） */
   deletedAt?: string | null;
+  /** 完整删除前结构元数据；恢复必须保留原 ID/字节 */
+  deletedMeta?: Task['deletedMeta'];
+  /** 删除前保存的显式连接；恢复必须保留原 ID/关系 */
+  deletedConnections?: Connection[];
   /** 停泊元数据（A3.11：导出时清除 contextSnapshot） */
   parkingMeta?: import('../models/parking').TaskParkingMeta | null;
   /** 任务僚机注意事项元数据 */
@@ -337,6 +343,7 @@ function sanitizeTaskForExport(
     y: task.y ?? 0,
     displayId: task.displayId ?? '',
     shortId: task.shortId,
+    structureToken: task.structureToken,
     createdAt: task.createdDate,
     updatedAt: task.updatedAt,
     completedAt: task.completedAt ?? null,
@@ -348,6 +355,10 @@ function sanitizeTaskForExport(
     wait_minutes: task.wait_minutes ?? null,
     hasIncompleteTask: task.hasIncompleteTask,
     deletedAt: task.deletedAt,
+    ...(task.deletedMeta !== undefined ? { deletedMeta: structuredClone(task.deletedMeta) } : {}),
+    ...(task.deletedConnections !== undefined
+      ? { deletedConnections: structuredClone(task.deletedConnections) }
+      : {}),
     parkingMeta: task.parkingMeta ? {
       ...task.parkingMeta,
       contextSnapshot: null,

@@ -19,6 +19,7 @@ export async function capturePermanentRetryConflict(
   const evidence = resolveRemoteVersionConflictEvidence(error, [
     'TASK_REMOTE_NEWER', 'TASK_REMOTE_TOMBSTONE_NEWER',
     'CONNECTION_REMOTE_NEWER', 'CONNECTION_REMOTE_TOMBSTONE_NEWER',
+    'CONNECTION_ENDPOINT_IDENTITY_CONFLICT',
     'PROJECT_REMOTE_NEWER', 'PROJECT_REMOTE_TOMBSTONE_NEWER', 'SYNC_RPC_REMOTE_NEWER',
   ]);
   const original = (error as { originalError?: { errorType?: string; name?: string } })?.originalError;

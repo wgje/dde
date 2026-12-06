@@ -1,5 +1,7 @@
 import { vi, describe, it, expect, beforeAll, afterEach, afterAll } from 'vitest';
 import { Subject } from 'rxjs';
+import { hasDifferentInstalledShell } from '../utils/sw-installed-version';
+vi.mock('../utils/sw-installed-version', () => ({ hasDifferentInstalledShell: vi.fn().mockResolvedValue(false) }));
 import { APP_LIFECYCLE_CONFIG } from '../config/app-lifecycle.config';
 import type { AppLifecycleReloadCoordinator } from './app-lifecycle-reload.coordinator';
 import { SwUpdateLifecycleService, type SwUpdateCheckReason } from './sw-update-lifecycle.service';
@@ -33,7 +35,7 @@ type SwUpdateLifecyclePrivate = {
     warn: ReturnType<typeof vi.fn>;
     debug: ReturnType<typeof vi.fn>;
   };
-  toast: { info: ReturnType<typeof vi.fn> };
+  toast: { info: ReturnType<typeof vi.fn>; messages: ReturnType<typeof vi.fn> };
   appLifecycle: { markVersionReady: ReturnType<typeof vi.fn> };
   reloadCoordinator: { triggerVersionReload: AppLifecycleReloadCoordinator['triggerVersionReload'] };
   handleSwUpdateVisibilityCheck: EventListener;
@@ -66,7 +68,7 @@ function createSwUpdateCheckContext(checkForUpdate = vi.fn().mockResolvedValue(f
     warn: vi.fn(),
     debug: vi.fn(),
   };
-  context.toast = { info: vi.fn() };
+  context.toast = { info: vi.fn(), messages: vi.fn().mockReturnValue([]) };
   context.appLifecycle = { markVersionReady: vi.fn() };
   context.reloadCoordinator = { triggerVersionReload: vi.fn().mockResolvedValue(undefined) };
   context.handleSwUpdateVisibilityCheck = vi.fn();
@@ -123,6 +125,104 @@ describe('SwUpdateLifecycleService 版本更新检查', () => {
 
   afterAll(() => {
     restoreDocumentVisibilityState();
+  });
+
+  it('shows a ready prompt when the check succeeds without a VERSION_READY broadcast', async () => {
+    setDocumentVisibilityState('visible');
+    const context = createSwUpdateCheckContext(vi.fn().mockResolvedValue(true));
+    await context.checkForSwUpdate('focus', true);
+    expect(context.appLifecycle.markVersionReady).toHaveBeenCalledOnce();
+    expect(context.toast.info).toHaveBeenCalledOnce();
+    expect(latestReloadAction(context).label).toBe('立即刷新');
+    context.teardown();
+  });
+
+  it('reoffers a dismissed ready prompt on resume without duplicating a visible prompt', async () => {
+    setDocumentVisibilityState('visible');
+    const context = createSwUpdateCheckContext();
+    context.initialize();
+    try {
+      emitVersionReady(context);
+      const action = latestReloadAction(context);
+      context.toast.messages.mockReturnValue([{ action }]);
+      await context.checkForSwUpdate('focus', true);
+      expect(context.toast.info).toHaveBeenCalledTimes(1);
+      context.toast.messages.mockReturnValue([]);
+      await context.checkForSwUpdate('focus', true);
+      expect(context.toast.info).toHaveBeenCalledTimes(2);
+      await latestReloadAction(context).onClick();
+      expect(context.reloadCoordinator.triggerVersionReload).toHaveBeenCalledOnce();
+    } finally { context.teardown(); }
+  });
+
+  it('deduplicates the ready broadcast and successful check acknowledgement', async () => {
+    setDocumentVisibilityState('visible');
+    const context = createSwUpdateCheckContext();
+    context.swUpdate.checkForUpdate.mockImplementationOnce(async () => {
+      emitVersionReady(context);
+      return true;
+    });
+    context.initialize();
+    try {
+      await context.checkForSwUpdate('focus', true);
+      expect(context.toast.info).toHaveBeenCalledOnce();
+    } finally { context.teardown(); }
+  });
+
+  it('recovers a ready event missed before lazy subscription when the installed shell differs', async () => {
+    const context = createSwUpdateCheckContext();
+    context.initialize();
+    vi.mocked(hasDifferentInstalledShell).mockResolvedValueOnce(true);
+    try {
+      context.swUpdate.versionUpdates.next({ type: 'NO_NEW_VERSION_DETECTED', version: { hash: 'a'.repeat(40) } });
+      await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+      expect(context.toast.info).toHaveBeenCalledOnce();
+      expect(context.appLifecycle.markVersionReady).toHaveBeenCalledOnce();
+    } finally { context.teardown(); }
+  });
+
+  it('keeps known-current or unverified installed shells quiet', async () => {
+    const context = createSwUpdateCheckContext();
+    context.initialize();
+    vi.mocked(hasDifferentInstalledShell).mockResolvedValueOnce(false);
+    try {
+      context.swUpdate.versionUpdates.next({ type: 'NO_NEW_VERSION_DETECTED', version: { hash: 'a'.repeat(40) } });
+      await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+      expect(context.toast.info).not.toHaveBeenCalled();
+    } finally { context.teardown(); }
+  });
+
+  it('single-flights installed evidence and discards it after teardown', async () => {
+    const context = createSwUpdateCheckContext();
+    let resolve!: (ready: boolean) => void;
+    const probe = vi.mocked(hasDifferentInstalledShell);
+    probe.mockClear(); probe.mockImplementationOnce(() => new Promise<boolean>(done => { resolve = done; }));
+    context.initialize();
+    const event = { type: 'NO_NEW_VERSION_DETECTED', version: { hash: 'a'.repeat(40) } };
+    context.swUpdate.versionUpdates.next(event);
+    context.swUpdate.versionUpdates.next(event);
+    expect(probe).toHaveBeenCalledOnce();
+    context.teardown(); resolve(true);
+    await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+    expect(context.toast.info).not.toHaveBeenCalled();
+  });
+
+  it('releases a hung update check and ignores its late completion', async () => {
+    vi.useFakeTimers();
+    setDocumentVisibilityState('visible');
+    let completeOld!: (ready: boolean) => void;
+    const check = vi.fn().mockImplementationOnce(() => new Promise<boolean>(resolve => { completeOld = resolve; }))
+      .mockResolvedValueOnce(false);
+    const context = createSwUpdateCheckContext(check);
+    const pending = context.checkForSwUpdate('focus', true);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(context.swUpdateCheckInFlight).toBe(false);
+    await context.checkForSwUpdate('online', true);
+    expect(check).toHaveBeenCalledTimes(2);
+    completeOld(true);
+    await pending;
+    expect(context.toast.info).not.toHaveBeenCalled();
+    context.teardown();
   });
 
   it('无 document/window 环境时检查注册与销毁应安全退化', async () => {
@@ -389,24 +489,23 @@ describe('SwUpdateLifecycleService 版本更新检查', () => {
     context.teardown();
   });
 
-  it('激活在途转离线时不应 force-clear', async () => {
+  it('刷新在途转离线时不应 force-clear，也不调用 service worker activation', async () => {
     Object.defineProperty(navigator, 'onLine', { configurable: true, value: true });
-    let resolveActivation!: () => void;
-    const activateUpdate = vi.fn(() => new Promise<boolean>(resolve => { resolveActivation = () => resolve(true); }));
+    let resolveReload!: () => void;
     const forceClear = vi.fn();
     Object.defineProperty(window, '__NANOFLOW_FORCE_CLEAR_CACHE__', { configurable: true, value: forceClear });
     const context = createSwUpdateCheckContext();
-    context.swUpdate.activateUpdate = activateUpdate;
     context.reloadCoordinator = {
-      triggerVersionReload: vi.fn(async (_breadcrumb, reset) => { await activateUpdate(); reset(); }),
+      triggerVersionReload: vi.fn(() => new Promise<void>(resolve => { resolveReload = resolve; })),
     };
     context.initialize();
     emitVersionReady(context);
     const action = latestReloadAction(context).onClick();
 
     Object.defineProperty(navigator, 'onLine', { configurable: true, value: false });
-    resolveActivation();
+    resolveReload();
     await action;
+    expect(context.swUpdate.activateUpdate).not.toHaveBeenCalled();
     expect(forceClear).not.toHaveBeenCalled();
     context.teardown();
   });
@@ -422,37 +521,21 @@ describe('SwUpdateLifecycleService 版本更新检查', () => {
     expect(context.reloadCoordinator.triggerVersionReload).not.toHaveBeenCalled();
   });
 
-  it('在线时应先激活再 force-clear，且日志异常不得阻断激活失败回退', async () => {
+  it('在线刷新由 coordinator 导航，不调用 activateUpdate 或 force-clear', async () => {
     Object.defineProperty(navigator, 'onLine', { configurable: true, value: true });
     const events: string[] = [];
-    const activateUpdate = vi.fn().mockImplementationOnce(async () => { events.push('activate'); return true; })
-      .mockImplementationOnce(async () => { events.push('reject'); throw new Error('activation failed'); });
     const forceClear = vi.fn(() => { events.push('force-clear'); });
     Object.defineProperty(window, '__NANOFLOW_FORCE_CLEAR_CACHE__', { configurable: true, value: forceClear });
     const context = createSwUpdateCheckContext();
-    context.swUpdate.activateUpdate = activateUpdate;
     context.reloadCoordinator = {
-      triggerVersionReload: vi.fn(async (breadcrumb) => {
-        try {
-          await activateUpdate();
-          breadcrumb('lifecycle.version-reload.activate-ok', 'manual', {});
-        } catch (error) {
-          breadcrumb('lifecycle.version-reload.activate-failed', 'manual', { error: String(error) });
-        }
-        forceClear();
-      }),
+      triggerVersionReload: vi.fn(async () => { events.push('reload'); }),
     };
     context.initialize();
     emitVersionReady(context);
 
     await latestReloadAction(context).onClick();
-    expect(events).toEqual(['activate', 'force-clear']);
-    context.teardown();
-    context.initialize();
-    context.logger.warn.mockImplementation(() => { throw new Error('logger failed'); });
-    emitVersionReady(context);
-    await expect(latestReloadAction(context).onClick()).resolves.toBeUndefined();
-    expect(events).toEqual(['activate', 'force-clear', 'reject', 'force-clear']);
+    expect(events).toEqual(['reload']);
+    expect(context.swUpdate.activateUpdate).not.toHaveBeenCalled();
     context.teardown();
   });
 

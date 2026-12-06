@@ -62,11 +62,11 @@ export function registerTaskRecordTrackingDurableSpecs(
         ),
       }));
 
-      expect(context.mockActionQueue().enqueueDurably).toHaveBeenCalledWith(expect.objectContaining({
+      await vi.waitFor(() => expect(context.mockActionQueue().enqueueDurably).toHaveBeenCalledWith(expect.objectContaining({
         type: 'update',
         entityType: 'task',
         entityId: 'task-durable-title',
-      }));
+      })));
       expect(context.mockProjectState().updateProjects).not.toHaveBeenCalled();
       expect(context.mockUndoService().recordAction).not.toHaveBeenCalled();
       expect(context.mockChangeTracker().trackTaskUpdate).not.toHaveBeenCalled();
@@ -131,7 +131,7 @@ export function registerTaskRecordTrackingDurableSpecs(
         ),
       }));
 
-      expect(context.mockActionQueue().enqueueDurably).toHaveBeenCalledTimes(1);
+      await vi.waitFor(() => expect(context.mockActionQueue().enqueueDurably).toHaveBeenCalledTimes(1));
 
       let secondSettled = false;
       const secondUpdate = context.service().recordAndUpdateDurably((currentProject) => ({
@@ -147,12 +147,10 @@ export function registerTaskRecordTrackingDurableSpecs(
 
       await Promise.resolve();
       expect(secondSettled).toBe(false);
-      expect(context.mockActionQueue().enqueueDurably).toHaveBeenCalledTimes(1);
+      await vi.waitFor(() => expect(context.mockActionQueue().enqueueDurably).toHaveBeenCalledTimes(1));
 
       firstQueueWrite.resolve('queued-first-update');
-      await vi.waitFor(() => {
-        expect(context.mockActionQueue().enqueueDurably).toHaveBeenCalledTimes(2);
-      });
+      await vi.waitFor(() => expect(context.mockActionQueue().enqueueDurably).toHaveBeenCalledTimes(2));
       secondQueueWrite.resolve('queued-second-update');
 
       await expect(Promise.all([firstUpdate, secondUpdate])).resolves.toEqual([true, true]);
@@ -163,7 +161,7 @@ export function registerTaskRecordTrackingDurableSpecs(
       expect(context.mockProjectState().updateProjects).toHaveBeenCalledTimes(2);
     });
 
-    it('should keep the committed local update when immediate offline snapshot persistence fails', async () => {
+    it('should retain prepared intent without publishing UI or undo when the snapshot cannot commit', async () => {
       const project = createProject({
         tasks: [
           createTask({
@@ -186,16 +184,14 @@ export function registerTaskRecordTrackingDurableSpecs(
         ),
       }));
 
-      expect(result).toBe(true);
-      expect(context.mockProjectState().updateProjects).toHaveBeenCalledOnce();
-      expect(context.mockActionQueue().enqueueDurably).toHaveBeenCalledOnce();
-      expect(context.mockSyncCoordinator().schedulePersist).toHaveBeenCalled();
+      expect(result).toBe(false);
+      expect(context.mockProjectState().updateProjects).not.toHaveBeenCalled();
+      await vi.waitFor(() => expect(context.mockActionQueue().enqueueDurably).toHaveBeenCalledOnce());
+      expect(context.mockSyncCoordinator().schedulePersist).not.toHaveBeenCalled();
+      expect(context.mockUndoService().recordAction).not.toHaveBeenCalled();
       expect(context.mockLoggerCategory().warn).toHaveBeenCalledWith(
-        '即时离线快照持久化失败，保留 Outbox 并等待后台持久化重试',
-        expect.objectContaining({
-          projectId: 'proj-1',
-          error: expect.any(Error),
-        }),
+        'Local mutation commit failed; original evidence retained',
+        expect.objectContaining({ projectId: 'proj-1', error: expect.any(Error) }),
       );
     });
 
@@ -339,7 +335,7 @@ export function registerTaskRecordTrackingDurableSpecs(
       }));
 
       expect(result).toBe(false);
-      expect(context.mockActionQueue().enqueueDurably).toHaveBeenCalledOnce();
+      await vi.waitFor(() => expect(context.mockActionQueue().enqueueDurably).toHaveBeenCalledOnce());
       expect(context.mockProjectState().updateProjects).not.toHaveBeenCalled();
       expect(context.mockUndoService().recordAction).not.toHaveBeenCalled();
       expect(context.mockChangeTracker().trackTaskUpdate).not.toHaveBeenCalled();
@@ -391,10 +387,10 @@ export function registerTaskRecordTrackingDurableSpecs(
       }));
 
       expect(result).toBe(false);
-      expect(context.mockActionQueue().enqueueManyDurably).toHaveBeenCalledWith([
+      await vi.waitFor(() => expect(context.mockActionQueue().enqueueManyDurably).toHaveBeenCalledWith([
         expect.objectContaining({ entityType: 'task', entityId: 'task-batch-partial' }),
         expect.objectContaining({ entityType: 'connection', entityId: 'conn-batch-partial' }),
-      ]);
+      ]));
       expect(durableWrites).toEqual([]);
       expect(context.mockProjectState().updateProjects).not.toHaveBeenCalled();
       expect(context.mockUndoService().recordAction).not.toHaveBeenCalled();
@@ -440,10 +436,10 @@ export function registerTaskRecordTrackingDurableSpecs(
       }));
 
       expect(result).toBe(false);
-      expect(context.mockActionQueue().enqueueManyDurably).toHaveBeenCalledWith([
+      await vi.waitFor(() => expect(context.mockActionQueue().enqueueManyDurably).toHaveBeenCalledWith([
         expect.objectContaining({ entityType: 'task', entityId: 'task-batch-missing-id' }),
         expect.objectContaining({ entityType: 'connection', entityId: 'conn-batch-missing-id' }),
-      ]);
+      ]));
       expect(context.mockProjectState().updateProjects).not.toHaveBeenCalled();
       expect(context.mockUndoService().recordAction).not.toHaveBeenCalled();
       expect(context.mockChangeTracker().trackTaskUpdate).not.toHaveBeenCalled();
@@ -522,7 +518,7 @@ export function registerTaskRecordTrackingDurableSpecs(
       }));
 
       expect(context.mockActionQueue().enqueueDurably).not.toHaveBeenCalled();
-      expect(context.mockActionQueue().enqueueDurablyForOwner).toHaveBeenCalledWith(
+      await vi.waitFor(() => expect(context.mockActionQueue().enqueueDurablyForOwner).toHaveBeenCalledWith(
         'owner-from-cache',
         expect.objectContaining({
           type: 'update',
@@ -533,7 +529,7 @@ export function registerTaskRecordTrackingDurableSpecs(
             sourceUserId: 'owner-from-cache',
           }),
         }),
-      );
+      ));
       expect(context.mockProjectState().updateProjects).not.toHaveBeenCalled();
 
       queueWrite.resolve('queued-owner-task-update');
@@ -588,7 +584,7 @@ export function registerTaskRecordTrackingDurableSpecs(
 
       expect(result).toBe(true);
       expect(context.mockActionQueue().enqueueManyDurably).not.toHaveBeenCalled();
-      expect(context.mockActionQueue().enqueueManyDurablyForOwner).toHaveBeenCalledWith(
+      await vi.waitFor(() => expect(context.mockActionQueue().enqueueManyDurablyForOwner).toHaveBeenCalledWith(
         'owner-from-cache',
         [
           expect.objectContaining({
@@ -602,7 +598,7 @@ export function registerTaskRecordTrackingDurableSpecs(
             payload: expect.objectContaining({ sourceUserId: 'owner-from-cache' }),
           }),
         ],
-      );
+      ));
       expect(context.mockProjectState().updateProjects).toHaveBeenCalledOnce();
     });
   });

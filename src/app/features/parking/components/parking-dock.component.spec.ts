@@ -1,9 +1,12 @@
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { computed, signal } from '@angular/core';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ParkingDockComponent } from '../parking-dock.component';
 import { DockPlannerQuickEditComponent } from './dock-planner-quick-edit.component';
 import { DockMobileDrawerComponent } from './dock-mobile-drawer.component';
+const parkingDockStyles = readFileSync(resolve(process.cwd(), 'src/app/features/parking/parking-dock.component.scss'), 'utf8');
 import { DockConsoleStackComponent } from './dock-console-stack.component';
 import { DockEngineService } from '../../../../services/dock-engine.service';
 import { DynamicModalService } from '../../../../services/dynamic-modal.service';
@@ -52,6 +55,14 @@ type MockPendingDecisionEntry = Partial<DockPendingDecisionEntry>
   & Pick<DockPendingDecisionEntry, 'taskId' | 'title' | 'lane' | 'load' | 'expectedMinutes' | 'recommendedScore'>;
 
 describe('ParkingDockComponent v4', () => {
+  it('uses dark theme surfaces for the ordinary dock shell and cards', () => {
+    expect(parkingDockStyles).toContain(':host-context([data-color-mode="dark"]) .dock-bar:not(.focus-session-active) {');
+    expect(parkingDockStyles).toContain('--dock-surface: var(--theme-card-bg)');
+    expect(parkingDockStyles).toContain('--dock-text: var(--theme-text-dark)');
+    expect(parkingDockStyles).toContain('--dock-main-surface: color-mix(');
+    expect(parkingDockStyles).toContain('--dock-secondary-surface: color-mix(');
+  });
+
   let fixture: ComponentFixture<ParkingDockComponent>;
   let component: ParkingDockComponent;
   let uiState: UiStateService;

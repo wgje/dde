@@ -337,18 +337,23 @@ function findConnectionsToRestore(
   restoredTasks: Task[],
   savedConnections: Connection[],
 ): Connection[] {
-  const existingConnKeys = new Set(
-    existingConnections.map(connection => `${connection.source}->${connection.target}`),
-  );
+  const existingById = new Map(existingConnections.map(connection => [connection.id, connection]));
   const activeOrRestoredTaskIds = new Set(
     restoredTasks
       .filter(task => !task.deletedAt)
       .map(task => task.id),
   );
 
-  return savedConnections.filter(
-    connection => !existingConnKeys.has(`${connection.source}->${connection.target}`)
-      && activeOrRestoredTaskIds.has(connection.source)
-      && activeOrRestoredTaskIds.has(connection.target),
-  );
+  return savedConnections.filter(connection => {
+    const existing = existingById.get(connection.id);
+    if (existing) {
+      if (existing.deletedAt) return false;
+      if (existing.source !== connection.source || existing.target !== connection.target) {
+        throw new Error(`Connection identity conflict: ${connection.id}`);
+      }
+      return false;
+    }
+    return activeOrRestoredTaskIds.has(connection.source)
+      && activeOrRestoredTaskIds.has(connection.target);
+  });
 }

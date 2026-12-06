@@ -33,6 +33,9 @@ describe('offline-sync-shadow-bridge', () => {
     expect(toShadowOutcome({ raw: null, status: 'reconciliation-pending', reason: 'snapshot-clock-unknown' }))
       .toMatchObject({ status: 'reconciliation-pending', reason: 'snapshot-clock-unknown' });
   });
+  it('maps the legacy ok status to the shadow applied status', () => {
+    expect(toShadowOutcome({ raw: null, status: 'ok' }).status).toBe('applied');
+  });
   it('maps the existing RPC result without dropping diagnostics', () => {
     expect(toShadowOutcome(rpcResult)).toEqual({
       status: 'applied',

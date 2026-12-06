@@ -23,6 +23,7 @@ import {
 interface OpenConnectionEditorOptions {
   isCrossTree: boolean;
   mode: ConnectionEditorMode;
+  connectionId?: string;
 }
 
 interface FlowLinkConnectionEditorDragPort {
@@ -54,9 +55,10 @@ interface FlowLinkConnectionEditorControllerOptions {
     sourceId: string,
     targetId: string,
     title: string,
-    description: string
+    description: string,
+    connectionId?: string,
   ) => void | boolean | Promise<boolean>;
-  removeConnection: (sourceId: string, targetId: string) => void | boolean | Promise<boolean>;
+  removeConnection: (sourceId: string, targetId: string, connectionId?: string) => void | boolean | Promise<boolean>;
   detachTask: (taskId: string) => void | boolean | Promise<boolean>;
   logger: FlowLinkConnectionEditorLogger;
   isDestroyed?: () => boolean;
@@ -95,7 +97,7 @@ export class FlowLinkConnectionEditorController {
     openOptions: OpenConnectionEditorOptions = {
       isCrossTree: true,
       mode: 'preview',
-    }
+    },
   ): void {
     this.options.logger.debug('openConnectionEditor 被调用', {
       sourceId,
@@ -112,7 +114,7 @@ export class FlowLinkConnectionEditorController {
     const editorMode = this.resolveMode(requestedMode);
     const currentEditor = this.observeEditorData();
 
-    if (isSameConnectionEditor(currentEditor, sourceId, targetId, openOptions.isCrossTree)) {
+    if (isSameConnectionEditor(currentEditor, sourceId, targetId, openOptions.isCrossTree, openOptions.connectionId)) {
       this.applyExistingAction(resolveExistingConnectionEditorAction({
         currentEditor,
         title,
@@ -125,7 +127,16 @@ export class FlowLinkConnectionEditorController {
     }
 
     const position = this.resolveNewPosition(x, y);
-    this.openNew(sourceId, targetId, title, description, openOptions.isCrossTree, editorMode, position);
+    this.openNew(
+      sourceId,
+      targetId,
+      title,
+      description,
+      openOptions.isCrossTree,
+      editorMode,
+      position,
+      openOptions.connectionId,
+    );
   }
 
   close(): void {
@@ -162,8 +173,15 @@ export class FlowLinkConnectionEditorController {
     const generation = this.lifecycleGeneration;
     const owner = this.options.captureOperationOwner?.();
     const ticket = this.issuePublicationTicket('save');
+    const connectionId = this.observeEditorData()?.connectionId;
     const save = async (): Promise<boolean> => {
-      const saved = await this.options.updateConnectionContent(sourceId, targetId, title, description);
+      const saved = await this.options.updateConnectionContent(
+        sourceId,
+        targetId,
+        title,
+        description,
+        connectionId,
+      );
       if (saved === false) {
         return false;
       }
@@ -182,7 +200,7 @@ export class FlowLinkConnectionEditorController {
 
       return true;
     };
-    const saveKey = JSON.stringify([generation, owner?.generation, owner?.projectId, sourceId, targetId]);
+    const saveKey = JSON.stringify([generation, owner?.generation, owner?.projectId, sourceId, targetId, connectionId]);
     const previousTail = this.saveTails.get(saveKey);
     const result = previousTail ? previousTail.then(save, save) : save();
     const tail = result.then(() => undefined, () => undefined);
@@ -211,7 +229,7 @@ export class FlowLinkConnectionEditorController {
 
     if (data.isCrossTree) {
       this.options.logger.info('删除跨树连接', { sourceId: data.sourceId, targetId: data.targetId });
-      const saved = await this.options.removeConnection(data.sourceId, data.targetId);
+      const saved = await this.options.removeConnection(data.sourceId, data.targetId, data.connectionId);
       if (saved === false) {
         return false;
       }
@@ -336,11 +354,13 @@ export class FlowLinkConnectionEditorController {
     description: string,
     isCrossTree: boolean,
     mode: ConnectionEditorMode,
-    position: PanelPosition
+    position: PanelPosition,
+    connectionId?: string,
   ): void {
     const editorData = createConnectionEditorData({
       sourceId,
       targetId,
+      connectionId,
       title,
       description,
       isCrossTree,

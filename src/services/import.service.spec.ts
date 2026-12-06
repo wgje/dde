@@ -365,7 +365,7 @@ describe('ImportService', () => {
       expect(onProjectImported).toHaveBeenCalledTimes(1);
     });
 
-    it('默认应保留原始项目与任务 ID', async () => {
+    it('默认应保留原始项目、任务和关系 ID', async () => {
       const data = createValidExportData();
       const onProjectImported = vi.fn().mockResolvedValue(undefined);
 
@@ -380,10 +380,13 @@ describe('ImportService', () => {
       expect(importedProject.id).toBe('proj-1');
       expect(importedProject.tasks[0].id).toBe('task-1');
       expect(importedProject.tasks[1].parentId).toBe('task-1');
-      expect(importedProject.connections).toHaveLength(0);
+      expect(importedProject.connections).toHaveLength(1);
+      expect(importedProject.connections[0]).toEqual(expect.objectContaining({
+        id: 'conn-1', source: 'task-1', target: 'task-2',
+      }));
     });
 
-    it('导入时应过滤与 parentId 重复的非法连接', async () => {
+    it('导入时不得因端点与 parentId 相同而丢弃历史关系', async () => {
       const data = createValidExportData();
       const onProjectImported = vi.fn().mockResolvedValue(undefined);
 
@@ -396,7 +399,10 @@ describe('ImportService', () => {
 
       const importedProject = onProjectImported.mock.calls[0][0] as Project;
       expect(importedProject.tasks[1].parentId).toBe('task-1');
-      expect(importedProject.connections).toHaveLength(0);
+      expect(importedProject.connections).toHaveLength(1);
+      expect(importedProject.connections[0]).toEqual(expect.objectContaining({
+        id: 'conn-1', source: 'task-1', target: 'task-2',
+      }));
     });
     
     it('使用 skip 策略时应跳过已存在的项目', async () => {
@@ -454,7 +460,7 @@ describe('ImportService', () => {
       expect(mergedProject.tasks.length).toBeGreaterThan(existingProject.tasks.length);
     });
 
-    it('使用 merge 策略时应将现有 shadow connection 软删而不是直接丢弃', async () => {
+    it('使用 merge 策略时应原样保留现有端点重叠关系', async () => {
       const data = createValidExportData();
       const existingProject: Project = {
         id: 'proj-1',
@@ -510,13 +516,10 @@ describe('ImportService', () => {
       );
 
       const mergedProject = onProjectImported.mock.calls[0][0] as Project;
-      expect(result.details[0].connectionCount).toBe(0);
+      expect(result.details[0].connectionCount).toBe(1);
       expect(mergedProject.connections).toEqual([
-        expect.objectContaining({
-          id: 'conn-shadow',
-          deletedAt: expect.any(String),
-          updatedAt: expect.any(String),
-        }),
+        expect.objectContaining({ id: 'conn-shadow', source: 'task-1', target: 'task-2' }),
+        expect.objectContaining({ id: 'conn-1', source: 'task-1', target: 'task-2' }),
       ]);
     });
 
@@ -571,7 +574,9 @@ describe('ImportService', () => {
       expect(importedProject.id).not.toBe(existingProject.id);
       expect(importedProject.name).toContain('(导入)');
       expect(importedProject.tasks[0].id).not.toBe('task-1');
-      expect(importedProject.connections).toHaveLength(0);
+      expect(importedProject.connections).toHaveLength(1);
+      expect(importedProject.connections[0].source).toBe(importedProject.tasks[0].id);
+      expect(importedProject.connections[0].target).toBe(importedProject.tasks[1].id);
     });
     
     it('generateNewIds 选项应生成全新的 ID', async () => {

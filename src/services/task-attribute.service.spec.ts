@@ -68,12 +68,15 @@ describe('TaskAttributeService attention meta', () => {
   let recordAndUpdateDurably: ReturnType<typeof vi.fn>;
   let recordAndUpdateProjectDurably: ReturnType<typeof vi.fn>;
   let handleTaskStatusChange: ReturnType<typeof vi.fn>;
-  let getTask: ReturnType<typeof vi.fn>;
+  let getTask: ReturnType<typeof vi.fn<() => Task>>;
 
   beforeEach(() => {
     recordAndUpdate = vi.fn();
     recordAndUpdateDebounced = vi.fn();
-    recordAndUpdateDurably = vi.fn().mockResolvedValue(true);
+    recordAndUpdateDurably = vi.fn(async (mutator: (project: Project) => Project) => {
+      mutator(createProject(getTask() as Task));
+      return true;
+    });
     recordAndUpdateProjectDurably = vi.fn().mockResolvedValue(true);
     handleTaskStatusChange = vi.fn();
     getTask = vi.fn(() => createTask());
@@ -403,7 +406,7 @@ describe('TaskAttributeService attention meta', () => {
       wait_minutes: 20,
       cognitive_load: 'low',
     }));
-    const project = createProject(createTask({ id: 'task-planner' }));
+    const project = createProject(createTask({id:'task-planner',expected_minutes:30,wait_minutes:20,cognitive_load:'low'}));
 
     await service.updateTaskExpectedMinutesDurably('task-planner', 60);
     let mutator = recordAndUpdateDurably.mock.calls[0]?.[0] as (current: Project) => Project;
@@ -478,7 +481,7 @@ describe('TaskAttributeService attention meta', () => {
         }],
       },
     }));
-    const project = createProject(createTask({ id: 'task-attention' }));
+    const project = createProject(getTask() as Task);
 
     const result = await service.updateTaskAttentionItemsDurably('task-attention', [
       { id: 'existing', text: '  复核离线队列  ', level: 'critical' as TaskAttentionDraftItem['level'], done: true },
@@ -666,5 +669,118 @@ describe('TaskAttributeService attention meta', () => {
 
     expect(updatedTask.attentionMeta?.items[0]?.level).toBe('info');
     vi.useRealTimers();
+  });
+
+  it.each(['minutes', 'planner-fields'] as const)('resolves queued %s patches against the execution snapshot, not the stale UI snapshot', async kind => {
+    const initial = createTask({expected_minutes: 25, wait_minutes: 10, cognitive_load: 'high'});
+    getTask.mockReturnValue(initial);
+    // Hold both callbacks as the actual FIFO recorder does while an earlier write persists.
+    recordAndUpdateDurably.mockImplementation(async () => true);
+    await service.updateTaskExpectedMinutesDurably(initial.id, 42);
+    if (kind === 'minutes') await service.updateTaskWaitMinutesDurably(initial.id, 12);
+    else await service.updateTaskPlannerFieldsDurably(initial.id, {waitMinutes: 12});
+    let project = createProject(initial);
+    for (const [mutator] of recordAndUpdateDurably.mock.calls) project = mutator(project);
+    expect(project.tasks[0]).toMatchObject({expected_minutes: 42, wait_minutes: 12, cognitive_load: 'high'});
+    expect(initial.expected_minutes).toBe(25);
+  });
+  it('does not resurrect a field explicitly cleared by an earlier queued write', async () => {
+    const initial = createTask({expected_minutes: 25, wait_minutes: 10}); getTask.mockReturnValue(initial);
+    recordAndUpdateDurably.mockImplementation(async () => true);
+    await service.updateTaskWaitMinutesDurably(initial.id, null);
+    await service.updateTaskExpectedMinutesDurably(initial.id, 42);
+    let project = createProject(initial);
+    for (const [mutator] of recordAndUpdateDurably.mock.calls) project = mutator(project);
+    expect(project.tasks[0].wait_minutes).toBeNull(); expect(project.tasks[0].expected_minutes).toBe(42);
+  });
+  it('keeps a newer cognitive load when a queued batch patch only changes minutes', async () => {
+    const initial = createTask({expected_minutes: 25, wait_minutes: 10, cognitive_load: 'high'}); getTask.mockReturnValue(initial);
+    recordAndUpdateDurably.mockImplementation(async () => true);
+    await service.updateTaskCognitiveLoadDurably(initial.id, 'low');
+    await service.updateTaskPlannerFieldsDurably(initial.id, {expectedMinutes: 42});
+    let project = createProject(initial);
+    for (const [mutator] of recordAndUpdateDurably.mock.calls) project = mutator(project);
+    expect(project.tasks[0].cognitive_load).toBe('low');
+  });
+
+  it('captures the requested patch so caller mutation cannot change a queued command', async () => {
+    const initial = createTask({expected_minutes:25,wait_minutes:10}); getTask.mockReturnValue(initial);
+    const patch = {expectedMinutes:42};
+    const saving = service.updateTaskPlannerFieldsDurably(initial.id,patch);
+    patch.expectedMinutes=99;
+    const mutator = recordAndUpdateDurably.mock.calls[0][0] as (project:Project)=>Project;
+    expect(mutator(createProject(initial)).tasks[0].expected_minutes).toBe(42);
+    await saving;
+  });
+  it('reports false if a queued planner target has disappeared without resurrecting it', async () => {
+    getTask.mockReturnValue(createTask());
+    recordAndUpdateDurably.mockImplementation(async (mutator:(project:Project)=>Project)=>{
+      const project = createProject(createTask({id:'other-task'}));
+      expect(mutator(project).tasks).toEqual(project.tasks); return true;
+    });
+    await expect(service.updateTaskExpectedMinutesDurably('task-1',42)).resolves.toBe(false);
+  });
+
+  it('resolves attention metadata inside the queued execution snapshot without restoring stale pinned state', async () => {
+    const initial = createTask({attentionMeta:{pinned:false,items:[{id:'attention-1',text:'before',level:'info',done:false,
+      createdAt:'2026-06-01T00:00:00Z',updatedAt:'2026-06-01T00:00:00Z'}]}});
+    getTask.mockReturnValue(initial);
+    await service.updateTaskAttentionItemsDurably(initial.id,[{id:'attention-1',text:'after',createdAt:'2000-01-01T00:00:00Z'}]);
+    const mutator=recordAndUpdateDurably.mock.calls[0][0] as (project:Project)=>Project;
+    const execution=createTask({...initial,attentionMeta:{...initial.attentionMeta!,pinned:true}});
+    const result=mutator(createProject(execution)).tasks[0];
+    expect(result.attentionMeta?.pinned).toBe(true);
+    expect(result.attentionMeta?.items[0].createdAt).toBe('2026-06-01T00:00:00Z');
+    expect(result.attentionMeta?.items[0].id).toBe('attention-1');
+    expect(result.attentionMeta?.items[0].text).toBe('after');
+    expect(initial.attentionMeta?.pinned).toBe(false);
+  });
+  it('uses the queued execution time for attention writes, not the old input time', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-06-01T00:00:00Z'));
+      await service.updateTaskAttentionItemsDurably('task-1',[{id:'attention-1',text:'keep'}]);
+      const mutator=recordAndUpdateDurably.mock.calls[0][0] as (project:Project)=>Project;
+      vi.setSystemTime(new Date('2026-06-02T00:00:00Z'));
+      const result=mutator(createProject(createTask())).tasks[0];
+      expect(result.updatedAt).toBe('2026-06-02T00:00:00.000Z');
+      expect(result.attentionMeta?.items[0].updatedAt).toBe(result.updatedAt);
+    } finally {vi.useRealTimers();}
+  });
+  it('does not acknowledge an attention edit whose queued target disappeared', async () => {
+    recordAndUpdateDurably.mockImplementation(async (mutator:(project:Project)=>Project)=>{
+      const project=createProject(createTask({id:'different-task'}));
+      expect(mutator(project).tasks).toEqual(project.tasks);return true;
+    });
+    await expect(service.updateTaskAttentionItemsDurably('task-1',[{text:'keep draft'}])).resolves.toBe(false);
+  });
+
+  it('captures attention command bytes and generated IDs once before its queued execution', async () => {
+    const gate=createDeferred<boolean>();
+    recordAndUpdateDurably.mockImplementationOnce(()=>gate.promise);
+    const input:TaskAttentionDraftItem[]=[{text:'captured',level:'warning',done:false}];
+    const saving=service.updateTaskAttentionItemsDurably('task-1',input);
+    input[0].text='mutated';input.push({text:'injected'});
+    const mutator=recordAndUpdateDurably.mock.calls[0][0] as (project:Project)=>Project;
+    const first=mutator(createProject(createTask())).tasks[0];
+    const replay=mutator(createProject(createTask())).tasks[0];
+    expect(first.attentionMeta?.items).toHaveLength(1);
+    expect(first.attentionMeta?.items[0].text).toBe('captured');
+    expect(first.attentionMeta?.items[0].id).toMatch(/^[a-f0-9-]{36}$/i);
+    expect(replay.attentionMeta?.items[0].id).toBe(first.attentionMeta?.items[0].id);
+    gate.resolve(true);await expect(saving).resolves.toBe(true);
+  });
+
+  it('preserves submitted row replacement semantics instead of reviving removed execution rows',async()=>{
+    const initial=createTask();getTask.mockReturnValue(initial);
+    const execution=createTask({attentionMeta:{pinned:true,items:[
+      {id:'keep',text:'before',level:'info',done:false,createdAt:'2026-06-01T00:00:00Z',updatedAt:'2026-06-01T00:00:00Z'},
+      {id:'removed',text:'must not revive',level:'info',done:false,createdAt:'2026-06-01T00:00:00Z',updatedAt:'2026-06-01T00:00:00Z'}]}});
+    recordAndUpdateDurably.mockImplementationOnce(async(mutator:(project:Project)=>Project)=>{
+      const result=mutator(createProject(execution)).tasks[0];
+      expect(result.attentionMeta?.items.map(row=>row.id)).toEqual(['keep']);
+      expect(result.attentionMeta?.pinned).toBe(true);return true;
+    });
+    await expect(service.updateTaskAttentionItemsDurably('task-1',[{id:'keep',text:' after '}])).resolves.toBe(true);
   });
 });

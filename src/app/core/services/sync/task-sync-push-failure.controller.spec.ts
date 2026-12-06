@@ -46,6 +46,7 @@ function createController(overrides: Partial<ConstructorParameters<
     queueForRetry: vi.fn().mockResolvedValue(undefined),
     logInfo: vi.fn(),
     logWarn: vi.fn(),
+    signalUpgradeRequired: vi.fn(),
     ...overrides,
   };
 
@@ -183,4 +184,66 @@ describe('TaskSyncPushFailureController', () => {
       },
     );
   });
-});
+
+  it('queues a fresh upgrade-required failure with the exact request identity intact', async () => {
+    const request = createRequest({
+      operationId: 'op-upgrade-keep',
+      sourceUserId: 'owner-upgrade',
+      writeIntent: 'task_text_update',
+    });
+    const error = supabaseErrorToError({ code: 'P0001', message: 'UPGRADE_REQUIRED' });
+    const { controller, options } = createController();
+
+    await expect(controller.handlePushError(error, request)).resolves.toBe(false);
+
+    expect(options.signalUpgradeRequired).toHaveBeenCalledTimes(1);
+    expect(options.recordCircuitFailure).not.toHaveBeenCalled();
+    expect(options.reportFailure).not.toHaveBeenCalled();
+    expect(options.queueForRetry).toHaveBeenCalledTimes(1);
+    expect(options.queueForRetry).toHaveBeenCalledWith(request, {
+      allowWhenSessionExpired: false,
+      lastFailure: expect.objectContaining({ errorType: 'UpgradeRequiredError' }),
+    });
+    expect(request.operationId).toBe('op-upgrade-keep');
+    expect(request.sourceUserId).toBe('owner-upgrade');
+    expect(request.writeIntent).toBe('task_text_update');
+  });
+
+  it('throws the same upgrade error back on replay without re-enqueue, circuit failure or report', async () => {
+    const request = createRequest({ fromRetryQueue: true });
+    const error = supabaseErrorToError({ code: 'P0001', message: 'UPGRADE_REQUIRED' });
+    const { controller, options } = createController();
+
+    await expect(controller.handlePushError(error, request)).rejects.toBe(error);
+
+    expect(options.queueForRetry).not.toHaveBeenCalled();
+    expect(options.recordCircuitFailure).not.toHaveBeenCalled();
+    expect(options.reportFailure).not.toHaveBeenCalled();
+  });
+
+  it('does not swallow a failing durable enqueue into success', async () => {
+    const request = createRequest();
+    const error = supabaseErrorToError({ code: 'P0001', message: 'UPGRADE_REQUIRED' });
+    const enqueueFailure = new Error('retry storage unavailable');
+    const { controller, options } = createController({
+      queueForRetry: vi.fn().mockRejectedValue(enqueueFailure),
+    });
+
+    await expect(controller.handlePushError(error, request)).rejects.toBe(enqueueFailure);
+    expect(options.recordCircuitFailure).not.toHaveBeenCalled();
+  });
+
+  it('keeps ordinary business failures non-queued with a warning', async () => {
+    const request = createRequest();
+    const error = createError('BusinessRuleError', false, 'invalid stage value');
+    const { controller, options } = createController();
+
+    await expect(controller.handlePushError(error, request)).resolves.toBe(false);
+
+    expect(options.queueForRetry).not.toHaveBeenCalled();
+    expect(options.signalUpgradeRequired).not.toHaveBeenCalled();
+    expect(options.logWarn).toHaveBeenCalledWith('不可重试的错误，不加入重试队列', expect.objectContaining({
+      taskId: request.task.id,
+      errorType: 'BusinessRuleError',
+    }));
+  });});

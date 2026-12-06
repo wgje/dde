@@ -1,7 +1,6 @@
 import type { Task } from '../../../../models';
 import { PermanentFailureError } from '../../../../utils/permanent-failure-error';
-import type { EnhancedError } from '../../../../utils/supabase-error';
-import { createRetryQueueLastFailure } from './retry-queue-failure-context';
+import { isUpgradeRequiredError, type EnhancedError } from '../../../../utils/supabase-error';
 import type { RetryQueueLastFailure } from './retry-queue.types';
 import type { TaskPushRequest } from './task-sync-operations.types';
 
@@ -30,6 +29,7 @@ export interface TaskSyncPushFailureControllerOptions {
     options: TaskSyncPushRetryQueueOptions,
   ) => Promise<void>;
   logInfo: (message: string, context: Record<string, unknown>) => void;
+  signalUpgradeRequired?: () => void;
   logWarn: (message: string, context: Record<string, unknown>) => void;
 }
 
@@ -63,6 +63,21 @@ export class TaskSyncPushFailureController {
     error: EnhancedError,
     request: TaskPushRequest,
   ): Promise<boolean> {
+    if (isUpgradeRequiredError(error as { code?: unknown; message?: unknown; errorType?: unknown })) {
+      this.options.signalUpgradeRequired?.();
+      this.options.logInfo('任务同步暂停：客户端需要升级后继续', {
+        taskId: request.task.id,
+        projectId: request.projectId,
+      });
+      if (request.fromRetryQueue) {
+        throw error;
+      }
+      await this.options.queueForRetry(request, {
+        allowWhenSessionExpired: false,
+        lastFailure: { errorType: error.errorType || 'UpgradeRequiredError', message: error.message, recordedAt: Date.now(), ...(error.remoteOutcome ? { remoteOutcome: error.remoteOutcome } : {}) },
+      });
+      return false;
+    }
     if (error.errorType === 'BrowserNetworkSuspendedError') {
       return this.handleBrowserSuspension(error, request);
     }
@@ -129,7 +144,7 @@ export class TaskSyncPushFailureController {
     if (error.isRetryable && !request.fromRetryQueue) {
       await this.options.queueForRetry(request, {
         allowWhenSessionExpired: false,
-        lastFailure: createRetryQueueLastFailure(error),
+        lastFailure: { errorType: error.errorType || 'UpgradeRequiredError', message: error.message, recordedAt: Date.now(), ...(error.remoteOutcome ? { remoteOutcome: error.remoteOutcome } : {}) },
       });
       return;
     }

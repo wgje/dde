@@ -9,8 +9,8 @@ import { DEMO_TASK_PREVIEW_PROVIDERS, DemoTaskPreviewMemory } from './demo-task-
   imports: [TextTaskEditorComponent, TextTaskCardComponent, DemoKnowledgePreviewComponent], providers: DEMO_TASK_PREVIEW_PROVIDERS,
   template: `
     <section class="demo-task-preview" aria-label="任务卡演示">
-      @if (state() === 'sidecar-expanded') {
-        <app-text-task-editor [task]="memory.task()" [initialPreview]="false" [userId]="memory.userId" [projectId]="memory.projectId"
+      @if (state() === 'sidecar-expanded' || state() === 'parking-planning' || state().startsWith('parking-') || state().startsWith('attention-')) {
+        <app-text-task-editor [task]="memory.task()" [isMobile]="state().includes('mobile')" [initialPreview]="state().endsWith('preview')" [userId]="memory.userId" [projectId]="memory.projectId"
           (addSibling)="memory.addRelative(memory.task(), false)" (addChild)="memory.addRelative(memory.task(), true)"
           (deleteTask)="deletePrimary()" (parkTask)="memory.park(memory.task().id)" />
       } @else if (!removed()) { <app-text-task-card [task]="memory.task()" [isSelected]="selected()"

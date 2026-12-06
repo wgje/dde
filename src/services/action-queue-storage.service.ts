@@ -23,8 +23,8 @@ import { ActionQueueOwnerStorageService } from './action-queue-owner-storage.ser
 import { ConflictStorageService } from './conflict-storage.service';
 import { readOwnerScopedLegacyRetryReviewStorageValue,
   parseLegacyRetryReviewStorageValue } from './legacy-retry-review-backup.helpers';
-import { QueueBackupService, type QueueBackupStrictUpdateResult } from './queue-backup.service';
-import { canonicalizePersistedValue } from './action-queue-identity.helpers';
+import { preserveQueueBackupWithoutWrite, QueueBackupService, type QueueBackupStrictUpdateResult } from './queue-backup.service';
+import { canonicalizePersistedValue, hasExactActionIdentity } from './action-queue-identity.helpers';
 import { saveLocalQueueMirrorForOwner } from './action-queue-owner-storage-queue-persistence';
 import { isPreservedRemoteFocusConflict, type FocusConflictRemoteEvidence,
   type FocusConflictArchiveResult, type FocusConflictArchiveRecord } from './focus-conflict-archive.helpers';
@@ -68,8 +68,10 @@ import {
 } from './action-queue-escape-export.helpers';
 import { ActionQueueFrozenRetryController } from './action-queue-frozen-retry.controller';
 import { ActionQueueRetrySettlementController, type ActionQueueDurableRetrySettlementResult } from './action-queue-retry-settlement.controller';
-import { buildDeadLetterRetryAction, upsertDeadLetterRetryAction } from './action-queue-storage-dead-letter-transition.helpers';
+import { buildDeadLetterItem, buildDeadLetterRetryAction, upsertDeadLetterRetryAction, removeObservedDeadLetters, recoverUnconfirmedDeadLetters } from './action-queue-storage-dead-letter-transition.helpers';
+import { getDeadLetterRecoveryDigest } from './queue-backup-deadletter-write.helpers';
 import { createSyncOperationId } from '../utils/sync-operation-id';
+import { authorizeDeadLetterHandoffDurably, isDeadLetterHandoffAuthorized } from './action-queue-held-action.controller';
 import {
   handleQueuedActionRetryDurably,
   markQueuedActionSyncState,
@@ -141,6 +143,9 @@ export class ActionQueueStorageService {
 
   private queueRestoreGeneration = 0;
   private deadLetterRestoreGeneration = 0;
+  private deadLetterRemovalState = { pending: 0, acknowledged: new Set<string>() };
+  private storageLifecycleGeneration = 0;
+  private readonly retryingDeadLetterIdentities = new Set<string>();
   private readonly restoreBarrier = new ActionQueueRestoreBarrierController();
   private readonly exactOwnerMutation = new ActionQueueExactOwnerMutationController({
     getCurrentOwnerUserId: () => this.getCurrentOwnerUserId(),
@@ -172,7 +177,10 @@ export class ActionQueueStorageService {
     applyPersistedQueue: queue => {
       this.ctx.pendingActions.set(queue); this.ctx.queueSize.set(queue.length); this.ctx.syncSentryContext();
     },
-    stageDeadLetter: (action, reason) => this.stageDeadLetter(action, reason),
+    stageDeadLetter: (action, reason, ownerUserId) => this.stageDeadLetterDurablyForOwner(action, reason, ownerUserId),
+    restoreTerminalTargetPending: (action, ownerUserId, fence) =>
+      this.restoreTerminalTargetPendingDurablyForOwner(action, ownerUserId, fence),
+    captureCurrentOwnerStorageFence: () => this.captureCurrentOwnerStorageFence(),
     notifyDeadLetterMoved: (item, reason) => this.deadLetterNotifier.handleDeadLetterMoved(item, reason),
     failClosed: reason => this.freezeQueueWrites(reason),
   });
@@ -465,9 +473,14 @@ export class ActionQueueStorageService {
   // ========== 死信队列公共操作 ==========
 
   clearDeadLetterQueue(): void {
+    const ownerUserId = this.getCurrentOwnerUserId();
+    const fence = this.captureCurrentOwnerStorageFence();
+    if (!this.isCurrentOwnerStorageFence(ownerUserId, fence)) return;
     const preserved = this.deadLetterQueue().filter(item => this.isPreservedRemoteFocusConflict(item));
+    const observed = this.deadLetterQueue().filter(item => !this.isPreservedRemoteFocusConflict(item));
     this.deadLetterQueue.set(preserved);
     this.deadLetterSize.set(preserved.length);
+    this.removeDeadLettersExactlyInBackground(observed, ownerUserId, fence, 'clear-dead-letter-queue');
     this.saveDeadLetterMutationSafely('clear-dead-letter-queue', {
       preservedRemoteFocusConflicts: preserved.length,
     });
@@ -476,43 +489,66 @@ export class ActionQueueStorageService {
     });
   }
 
-  async retryDeadLetter(itemId: string): Promise<boolean> {
-    const item = this.deadLetterQueue().find(d => d.action.id === itemId);
-    if (!item || this.isPreservedRemoteFocusConflict(item)) return false;
-
-    const key = canonicalizePersistedValue({ owner: this.getCurrentOwnerUserId(),
-      entityType: item.action.entityType, entityId: item.action.entityId });
-    if (this.activeProjectConflictSettlements.has(key) || this.activeDeadLetterRetries.has(key)) return false;
-    this.activeDeadLetterRetries.add(key);
-    try {
-      const resetAction = buildDeadLetterRetryAction(item.action, createSyncOperationId);
-
-      const ownerUserId = this.getCurrentOwnerUserId();
-      const projectRetry = item.action.entityType === 'project'
-        ? await this.persistProjectDeadLetterRetry(ownerUserId, resetAction) : undefined;
-      if (projectRetry === false) return false;
-      const persistedQueue = projectRetry === undefined
-        ? await this.persistQueueMutationForOwner(ownerUserId, queue => upsertDeadLetterRetryAction(queue, resetAction))
-        : projectRetry;
-      if (persistedQueue === null) {
-        this.warnSafely('死信重试未能持久化到 pending 队列，保留 dead-letter 条目', {
-          actionId: itemId,
-          ownerUserId,
-        });
+  async retryDeadLetter(itemId: string, observed?: DeadLetterItem): Promise<boolean> {
+    const ownerUserId = this.getCurrentOwnerUserId();
+    const fence = this.captureCurrentOwnerStorageFence();
+    let matches = this.deadLetterQueue().filter(item => item.action.id === itemId
+      && (!observed || getDeadLetterRecoveryDigest(ownerUserId, item) === getDeadLetterRecoveryDigest(ownerUserId, observed)));
+    if (matches.length > 1) {
+      try {
+        const archive = await this.queueBackup.readFocusConflictArchiveRecordForOwner(ownerUserId);
+        if (archive !== null) {
+          const proven = matches.filter(candidate => {
+            try { return filterArchivedFocusDeadLetters([candidate], archive).length === 0; }
+            catch { return false; }
+          });
+          if (proven.length === 1) matches = proven;
+        }
+      } catch (error) {
+        this.warnSafely('死信身份核验未确认，保留所有原操作', { actionId: itemId, ownerUserId, error });
         return false;
       }
+    }
+    if (matches.length !== 1 || !this.isCurrentOwnerStorageFence(ownerUserId, fence)) return false;
+    const item = structuredClone(matches[0]);
+    if (this.isPreservedRemoteFocusConflict(item)) return false;
+    const identity = getDeadLetterRecoveryDigest(ownerUserId, item);
+    const projectKey = item.action.entityType === 'project'
+      ? this.projectConflictEntityKey(ownerUserId, item.action.entityId) : null;
+    if (this.retryingDeadLetterIdentities.has(identity)
+      || (projectKey !== null && this.activeProjectConflictSettlements.has(projectKey))) return false;
+    this.retryingDeadLetterIdentities.add(identity);
+    try {
+      return await this.retryObservedDeadLetter(item, itemId, ownerUserId, fence);
+    } catch (error) {
+      this.warnSafely('死信重试未确认，保留原操作', { actionId: itemId, ownerUserId, error });
+      return false;
+    } finally {
+      this.retryingDeadLetterIdentities.delete(identity);
+    }
+  }
 
-      // pending 已可靠持久化后再从死信移除；若后续死信保存失败，最多产生重复可恢复记录，不会丢操作。
-      this.ctx.pendingActions.set(persistedQueue);
-      this.ctx.queueSize.set(persistedQueue.length);
-      this.deadLetterQueue.update(q => q.filter(d => item.action.entityType === 'project'
-        ? canonicalizePersistedValue(d) !== canonicalizePersistedValue(item) : d.action.id !== itemId));
-      this.deadLetterSize.set(this.deadLetterQueue().length);
-      this.saveDeadLetterAfterRetry(itemId, ownerUserId);
-      this.syncSentryContextAfterDeadLetterRetry(itemId, ownerUserId);
-      this.triggerDeadLetterRetryProcessing(itemId, ownerUserId);
-      return true;
-    } finally { this.activeDeadLetterRetries.delete(key); }
+  private async retryObservedDeadLetter(
+    item: DeadLetterItem, itemId: string, ownerUserId: string, fence: (() => boolean) | null,
+  ): Promise<boolean> {
+    const resetAction = buildDeadLetterRetryAction(item.action, createSyncOperationId);
+    const projectRetry = item.action.entityType === 'project'
+      ? await this.persistProjectDeadLetterRetry(ownerUserId, resetAction) : undefined;
+    if (projectRetry === false || projectRetry === null) return false;
+    const persistedQueue = projectRetry === undefined
+      ? await this.persistQueueMutationForOwner(ownerUserId,
+        queue => upsertDeadLetterRetryAction(queue, resetAction))
+      : projectRetry;
+    if (persistedQueue === null || !this.isCurrentOwnerStorageFence(ownerUserId, fence)) return false;
+    this.ctx.pendingActions.set(persistedQueue);
+    this.ctx.queueSize.set(persistedQueue.length);
+    this.deadLetterQueue.update(queue => removeObservedDeadLetters(queue, [item], ownerUserId));
+    this.deadLetterSize.set(this.deadLetterQueue().length);
+    this.removeDeadLettersExactlyInBackground([item], ownerUserId, fence, 'retry-dead-letter');
+    this.saveDeadLetterAfterRetry(itemId, ownerUserId);
+    this.syncSentryContextAfterDeadLetterRetry(itemId, ownerUserId);
+    this.triggerDeadLetterRetryProcessing(itemId, ownerUserId);
+    return true;
   }
 
   private async persistProjectDeadLetterRetry(ownerUserId: string, action: QueuedAction): Promise<QueuedAction[] | null | false> {
@@ -631,21 +667,95 @@ export class ActionQueueStorageService {
     }
   }
 
-  dismissDeadLetter(itemId: string): void {
-    const item = this.deadLetterQueue().find(candidate => candidate.action.id === itemId);
-    if (!item || this.isPreservedRemoteFocusConflict(item)) return;
-
-    this.deadLetterQueue.update(q => q.filter(d => d.action.id !== itemId));
+  dismissDeadLetter(itemId: string, selected?: DeadLetterItem): void {
+    const ownerUserId = this.getCurrentOwnerUserId();
+    const fence = this.captureCurrentOwnerStorageFence();
+    if (!this.isCurrentOwnerStorageFence(ownerUserId, fence)) return;
+    const matches = this.deadLetterQueue().filter(item => item.action.id === itemId
+      && (!selected || getDeadLetterRecoveryDigest(ownerUserId, item) === getDeadLetterRecoveryDigest(ownerUserId, selected)));
+    if (matches.length !== 1) return;
+    const item = matches[0];
+    if (this.isPreservedRemoteFocusConflict(item)) return;
+    const observed = structuredClone(matches);
+    this.deadLetterQueue.update(queue => removeObservedDeadLetters(queue, observed, ownerUserId));
     this.deadLetterSize.set(this.deadLetterQueue().length);
+    this.removeDeadLettersExactlyInBackground(observed, ownerUserId, fence, 'dismiss-dead-letter');
     this.saveDeadLetterMutationSafely('dismiss-dead-letter', { actionId: itemId });
     this.syncSentryContextSafely('dismiss-dead-letter', { actionId: itemId });
+  }
+
+  /** Remove exact observed evidence; an unconfirmed durable write restores the source view. */
+  private removeDeadLettersExactlyInBackground(
+    observed: DeadLetterItem[],
+    ownerUserId: string,
+    fence: (() => boolean) | null,
+    operation: string,
+  ): void {
+    if (observed.length === 0 || !this.isCurrentOwnerStorageFence(ownerUserId, fence)) return;
+    const state = this.deadLetterRemovalState;
+    const lifecycleGeneration = this.storageLifecycleGeneration;
+    const isCurrent = (): boolean => this.storageLifecycleGeneration === lifecycleGeneration
+      && this.isCurrentOwnerStorageFence(ownerUserId, fence);
+    state.pending += 1;
+    const finish = () => { if (--state.pending === 0) state.acknowledged.clear(); };
+    try {
+      void this.ownerStorage.removeDeadLettersExactlyForOwner(ownerUserId, observed).then(committed => {
+        if (!isCurrent()) return;
+        if (committed !== null) {
+          for (const item of observed) state.acknowledged.add(getDeadLetterRecoveryDigest(ownerUserId, item));
+          this.deadLetterQueue.update(current => removeObservedDeadLetters(current, observed, ownerUserId));
+          this.deadLetterSize.set(this.deadLetterQueue().length);
+          return;
+        }
+        this.recoverUnconfirmedDeadLetterView(observed, ownerUserId);
+        this.warnSafely('死信精确移除未确认，保留恢复证据等待重新加载', {
+          operation,
+          ownerUserId,
+          count: observed.length,
+        });
+      }).catch(error => {
+        if (isCurrent()) {
+          this.recoverUnconfirmedDeadLetterView(observed, ownerUserId);
+          this.warnSafely('死信精确移除异常，保留恢复证据等待重新加载', {
+            operation,
+            ownerUserId,
+            error,
+          });
+        }
+      }).finally(finish);
+    } catch (error) {
+      finish();
+      if (isCurrent()) {
+        this.recoverUnconfirmedDeadLetterView(observed, ownerUserId);
+        this.warnSafely('死信精确移除触发失败，保留恢复证据等待重新加载', {
+          operation,
+          ownerUserId,
+          error,
+        });
+      }
+    }
+  }
+
+  private recoverUnconfirmedDeadLetterView(observed: DeadLetterItem[], ownerUserId: string): void {
+    this.deadLetterQueue.update(current => recoverUnconfirmedDeadLetters(
+      current, observed, ownerUserId, this.deadLetterRemovalState.acknowledged));
+    this.deadLetterSize.set(this.deadLetterQueue().length);
+    this.saveDeadLetterMutationSafely('recover-unconfirmed-removal');
+  }
+
+  private isCurrentOwnerStorageFence(ownerUserId: string, fence: (() => boolean) | null): boolean {
+    return this.getCurrentOwnerUserId() === ownerUserId && fence?.() === true;
+  }
+
+  private projectConflictEntityKey(ownerUserId: string, projectId: string): string {
+    return canonicalizePersistedValue({ owner: ownerUserId, entityType: 'project', entityId: projectId });
   }
 
   async settleResolvedProjectDeadLetters(
     input: ProjectConflictResolutionSettlementInput, additionalFence: () => boolean,
   ): Promise<boolean> {
-    const key = canonicalizePersistedValue({ owner: input.ownerUserId, entityType: 'project', entityId: input.projectId });
-    if (this.activeDeadLetterRetries.has(key) || this.activeProjectConflictSettlements.has(key)) return false;
+    const key = this.projectConflictEntityKey(input.ownerUserId, input.projectId);
+    if (this.activeProjectConflictSettlements.has(key)) return false;
     this.activeProjectConflictSettlements.add(key);
     try {
       const fence = this.captureCurrentOwnerStorageFence();
@@ -757,16 +867,94 @@ export class ActionQueueStorageService {
    * 按优先级策略：low 静默丢弃，normal 正常入队，critical 通知用户
    */
   moveToDeadLetter(action: QueuedAction, reason: string): void {
-    const deadLetterItem = this.stageDeadLetter(action, reason);
+    const deadLetterItem = stageQueuedActionDeadLetter(action, reason, this.processingMutations);
     if (!deadLetterItem) return;
 
     this.ctx.dequeue(action.id);
     this.deadLetterNotifier.handleDeadLetterMoved(deadLetterItem, reason);
   }
 
-  private stageDeadLetter(action: QueuedAction, reason: string): DeadLetterItem | null {
-    return stageQueuedActionDeadLetter(action, reason, this.processingMutations);
+  async moveToDeadLetterDurably(
+    action: QueuedAction,
+    reason: string,
+    additionalFence: () => boolean = () => true,
+  ): Promise<ActionQueueDurableRetrySettlementResult> {
+    const ownerUserId = this.getCurrentOwnerUserId();
+    const fence = this.captureCurrentOwnerStorageFence();
+    const isCurrent = (): boolean => additionalFence()
+      && this.getCurrentOwnerUserId() === ownerUserId && Boolean(fence?.());
+    if (!isCurrent()) return 'missing';
+    try {
+      const authorized = await authorizeDeadLetterHandoffDurably({
+        ownerUserId,
+        action,
+        authorizedAt: new Date().toISOString(),
+        persistQueueMutationForOwner: (owner, update) =>
+          this.persistQueueMutationForOwner(owner, queue => {
+            if (!isCurrent()) throw new Error('Quarantine owner fence retired');
+            return update(queue);
+          }),
+      });
+      if (!isCurrent()) return 'missing';
+      return await this.retrySettlement.quarantineDurably(authorized, reason, isCurrent);
+    } catch (error) {
+      if (!isCurrent()) return 'missing';
+      this.warnSafely('持久化隔离授权失败，保留原队列', { actionId: action.id, error });
+      this.freezeQueueWrites('storage_failure');
+      return 'persistence-failed';
+    }
   }
+
+  private async restoreTerminalTargetPendingDurablyForOwner(
+    action: QueuedAction,
+    ownerUserId: string,
+    fence: (() => boolean) | null,
+  ): Promise<void> {
+    if (action.syncState !== 'syncing') return;
+    const expectedHandoff = canonicalizePersistedValue(action.localHandoff);
+    let restored = false;
+    const persisted = await this.ownerStorage.persistQueueMutationStrictlyForOwner(
+      ownerUserId,
+      queue => {
+        const exact = queue.filter(item => hasExactActionIdentity(item, action)
+          && canonicalizePersistedValue(item.localHandoff) === expectedHandoff
+          && item.syncState === 'syncing');
+        if (exact.length !== 1) return preserveQueueBackupWithoutWrite(queue);
+        restored = true;
+        return queue.map(item => item === exact[0] ? { ...item, syncState: 'pending_sync' } : item);
+      },
+      this.ownerStorageRuntime(),
+    );
+    if (persisted.status !== 'committed' || !restored) return;
+    if (ownerUserId === this.getCurrentOwnerUserId() && fence?.()) {
+      this.ctx.pendingActions.set(persisted.queue);
+      this.ctx.queueSize.set(persisted.queue.length);
+      this.ctx.syncSentryContext();
+    }
+  }
+  private async stageDeadLetterDurablyForOwner(action: QueuedAction, reason: string, ownerUserId: string): Promise<DeadLetterItem | null> {
+    return this.stageDeadLetterDurably(action, reason, ownerUserId);
+  }
+
+  private async stageDeadLetterDurably(action: QueuedAction, reason: string, ownerUserId = this.getCurrentOwnerUserId()): Promise<DeadLetterItem | null> {
+    const fence = this.captureCurrentOwnerStorageFence();
+    if (!fence?.() || !isDeadLetterHandoffAuthorized(action)) return null;
+    const candidate = buildDeadLetterItem(action, reason, () => new Date().toISOString());
+    const committed = await this.ownerStorage.appendDeadLetterRecoveryForOwner(ownerUserId, [candidate]);
+    if (committed === null) return null;
+    if (ownerUserId === this.getCurrentOwnerUserId() && fence()) {
+      this.deadLetterQueue.set(committed);
+      this.deadLetterSize.set(committed.length);
+      this.syncSentryContextSafely('durable-dead-letter', { ownerUserId, actionId: action.id });
+    }
+    const expectedHandoff = canonicalizePersistedValue(candidate.action.localHandoff);
+    const exact = committed.filter(item => hasExactActionIdentity(item.action, candidate.action)
+      && item.action.timestamp === candidate.action.timestamp
+      && item.action.localCommittedAt === candidate.action.localCommittedAt
+      && canonicalizePersistedValue(item.action.localHandoff) === expectedHandoff);
+    return exact.length === 1 ? exact[0] : null;
+  }
+
 
   /**
    * 暂停依赖于失败 Create 的操作
@@ -1082,6 +1270,9 @@ export class ActionQueueStorageService {
     this.ownerStorage.clearSnapshotOriginForOwner(this.getCurrentOwnerUserId(), this.ownerStorageRuntime());
     this.queueRestoreGeneration += 1;
     this.deadLetterRestoreGeneration += 1;
+    this.storageLifecycleGeneration += 1;
+    this.deadLetterRemovalState = { pending: 0, acknowledged: new Set<string>() };
+    this.retryingDeadLetterIdentities.clear();
     this.restoreBarrier.reset();
     this.removeNetworkListeners();
     this.clearRetryTimer();

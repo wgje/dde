@@ -154,6 +154,13 @@
       "reason": "Owns BEGIN/COMMIT so source-gated active-project mutation guards and nonblocking project-row lock changes are atomic.",
       "rollbackStrategy": "Use task-owned synthetic replay with graph/receipt/queue exports and lock-order actor tests. Before COMMIT failure rolls back; after commit use a reviewed forward correction, preserving owner isolation, tombstones and operation identity. Do not restore writes to deleted projects.",
       "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261207090000_connection_identity_version.sql",
+      "category": "explicit-transaction",
+      "reason": "Owns BEGIN/COMMIT so the owner floor, identity_version column/check, pre-request gate, reviewed RPC body patch, endpoint indexes and version guard install atomically; do not nest it in the generic rollback wrapper.",
+      "rollbackStrategy": "Rehearse only on a task-owned synthetic clone after exporting connections, connection_identity_owner_floors, sync_operation_log, migration ledger and the data-safety package. A failure before COMMIT rolls back. After COMMIT, use a reviewed forward correction; do not rewrite v1 rows, infer tombstones, drop owner-floor history or claim the Data API upgrade succeeded without authenticated PostgREST readback.",
+      "requiresDataSafetyExport": true
     }
   ]
 }

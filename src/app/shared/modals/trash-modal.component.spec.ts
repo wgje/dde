@@ -42,7 +42,7 @@ function createComponent() {
     success: vi.fn(),
     warning: vi.fn(),
   };
-  let activeProject = { id: 'project-a', tasks: [createTask()] };
+  let activeProject: { id: string; tasks: Task[]; syncSource?: 'local-only' | 'synced' } = { id: 'project-a', tasks: [createTask()] };
   const projectState = {
     deletedTasks: signal<Task[]>([]),
     tasks: signal<Task[]>([]),
@@ -63,8 +63,8 @@ function createComponent() {
   component.canPublishUi = () => publishUi;
   return {
     component,
-    setActiveProject: (projectId: string, tasks: Task[]) => {
-      activeProject = { id: projectId, tasks };
+    setActiveProject: (projectId: string, tasks: Task[], syncSource?: 'local-only' | 'synced') => {
+      activeProject = { id: projectId, tasks, syncSource };
       projectState.tasks.set(tasks);
     },
     setCanPublishUi: (value: boolean) => { publishUi = value; },
@@ -105,7 +105,7 @@ describe('TrashModalComponent', () => {
   it('explains missing structure metadata without attempting a restore', async () => {
     const { component, setActiveProject, taskOpsAdapter, toast } = createComponent();
     const task = createTask({ id: 'task-missing-meta', deletedAt: '2026-06-15T00:00:00.000Z' });
-    setActiveProject('project-a', [task]);
+    setActiveProject('project-a', [task], 'local-only');
 
     await component.restoreTask(task);
 
@@ -114,6 +114,18 @@ describe('TrashModalComponent', () => {
       '无法恢复任务',
       '原始结构信息缺失，任务仍保留在回收站中。',
     );
+  });
+
+  it('attempts a synced restore without local metadata so the server manifest can supply the inverse', async () => {
+    const { component, setActiveProject, taskOpsAdapter, toast } = createComponent();
+    const task = createTask({ id: 'task-fresh-device', title: '跨设备恢复', deletedAt: '2026-06-15T00:00:00.000Z' });
+    setActiveProject('project-a', [task], 'synced');
+
+    await component.restoreTask(task);
+
+    expect(taskOpsAdapter.restoreTask).toHaveBeenCalledWith('task-fresh-device');
+    expect(toast.success).toHaveBeenCalledWith('已恢复', '任务 "跨设备恢复" 已恢复');
+    expect(toast.warning).not.toHaveBeenCalled();
   });
 
   it('unarchiveTask should warn when durable status update fails', async () => {

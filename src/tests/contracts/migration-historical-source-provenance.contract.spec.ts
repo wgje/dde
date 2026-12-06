@@ -9,6 +9,7 @@ const historicalAliasesPath = 'src/tests/fixtures/20261201-aliases-before-forwar
 const snapshot = JSON.parse(readFileSync(path.join(root, historicalLedgerPath), 'utf8'));
 const aliases = JSON.parse(readFileSync(path.join(root, historicalAliasesPath), 'utf8'));
 const currentSnapshot = JSON.parse(readFileSync(path.join(root, 'scripts/migration-ledger-snapshot.json'), 'utf8'));
+const december1Snapshot = JSON.parse(readFileSync(path.join(root, 'src/tests/fixtures/20261201-ledger-after-forward-plan.json'), 'utf8'));
 const currentAliases = JSON.parse(readFileSync(path.join(root, 'scripts/migration-version-alias-manifest.json'), 'utf8'));
 const hash = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex');
 const normalizeBytes = (bytes: Buffer) => bytes.toString('utf8').replace(/\r\n/g, '\n').trim();
@@ -24,10 +25,15 @@ describe('exact historical migration source restoration', () => {
     expect(snapshot.sourceEvidence.ledgerContentMd5).toBe('8588c4935013db77e91683062b1c3228');
   });
 
-  it('preserves every historical statement in the separately attested current 218-row state', () => {
-    expect(currentSnapshot.rowCount).toBe(218);
-    expect(currentSnapshot.statementDigests).toHaveLength(218);
-    expect(currentSnapshot.sourceEvidence.ledgerContentMd5).toBe('3e0515943142744d1ae3b1a0b091299e');
+  it('preserves December 1 statements separately from the attested December 7 readback', () => {
+    expect(december1Snapshot.rowCount).toBe(218);
+    expect(december1Snapshot.statementDigests).toHaveLength(218);
+    expect(december1Snapshot.sourceEvidence.ledgerContentMd5).toBe('3e0515943142744d1ae3b1a0b091299e');
+    expect(currentSnapshot.rowCount).toBe(219);
+    expect(currentSnapshot.statementDigests).toHaveLength(219);
+    expect(currentSnapshot.sourceEvidence.ledgerContentMd5).toBe('0c457de21d935aef8354882a3c8b4a10');
+    for (const row of december1Snapshot.rows) expect(currentSnapshot.rows).toContainEqual(row);
+    for (const row of december1Snapshot.statementDigests) expect(currentSnapshot.statementDigests).toContainEqual(row);
     for (const old of snapshot.rows) expect(currentSnapshot.rows).toContainEqual(old);
     for (const old of snapshot.statementDigests) expect(currentSnapshot.statementDigests).toContainEqual(old);
     expect(currentSnapshot.sourceEvidence.restoredHistoricalSources).toEqual(snapshot.sourceEvidence.restoredHistoricalSources);
@@ -37,7 +43,7 @@ describe('exact historical migration source restoration', () => {
       expect(currentAliases.aliases.some((entry: { sourceVersion: string }) => entry.sourceVersion === row.declaration.sourceVersion)).toBe(false);
     }
     const receipt = JSON.parse(readFileSync(path.join(root, 'docs/audits/2026-12-01-production-db-chain-receipt.json'), 'utf8'));
-    expect(receipt.migrations).toHaveLength(currentSnapshot.rowCount - snapshot.rowCount);
+    expect(receipt.migrations).toHaveLength(december1Snapshot.rowCount - snapshot.rowCount);
     for (const row of receipt.migrations) {
       expect(row.state).toBe('verified');
       expect(hash(readFileSync(path.join(root, row.path)))).toBe(row.sourceSha256);

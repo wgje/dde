@@ -79,6 +79,8 @@ export interface Connection {
   deletedAt?: string | null;
   /** 最后更新时间戳（LWW 冲突解决必需）*/
   updatedAt?: string;
+  /** 1/省略=旧端点唯一；2=显式独立关系，仅新建关系使用。 */
+  identityVersion?: 1 | 2;
 }
 
 /**

@@ -21,6 +21,24 @@ import { applyFocusConflictArchiveBackup } from './focus-conflict-archive-backup
 import { LOCAL_QUEUE_CONFIG } from './action-queue-storage.helpers';
 
 const owner = 'user-1';
+async function rawPut(value: Record<string, unknown> & { id: string }): Promise<void> {
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open(QUEUE_BACKUP_DB_NAME, 1);
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains(QUEUE_BACKUP_STORE_NAME)) {
+        request.result.createObjectStore(QUEUE_BACKUP_STORE_NAME, { keyPath: 'id' });
+      }
+    };
+    request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error);
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(QUEUE_BACKUP_STORE_NAME, 'readwrite');
+      tx.objectStore(QUEUE_BACKUP_STORE_NAME).put(value);
+      tx.oncomplete = () => resolve(); tx.onerror = () => reject(tx.error); tx.onabort = () => reject(tx.error);
+    });
+  } finally { db.close(); }
+}
 async function rawRecord(id: string): Promise<unknown> {
   const db = await new Promise<IDBDatabase>((resolve, reject) => {
     const request = indexedDB.open(QUEUE_BACKUP_DB_NAME, 1);
@@ -106,7 +124,8 @@ describe('Focus archive disaster backup roundtrip', () => {
       const foreign = focusConflictItem('user-2', source);
       const mirrorKey = `${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.${owner}`;
       if (source === 'localStorage') localStorage.setItem(mirrorKey, JSON.stringify([foreign]));
-      if (source === 'indexedDb') await service.backupDeadLetters([foreign], owner);
+      if (source === 'indexedDb') await rawPut({ id: service.getDeadLetterBackupRecordId(owner),
+        ownerUserId: owner, deadLetters: [foreign], savedAt: '2026-01-01T00:00:00.000Z' });
       const beforeRecord = await rawRecord(service.getDeadLetterBackupRecordId(owner));
       const beforeMirror = localStorage.getItem(mirrorKey);
 

@@ -1,0 +1,154 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { describe, expect, it } from 'vitest';
+
+const root = resolve(import.meta.dirname, '../../..');
+const read = (path: string) => readFileSync(resolve(root, path), 'utf8');
+
+describe('connection identity version contract', () => {
+  it('uses an owner-scoped capability gate before declaring a new relation v2', () => {
+    const service = read('src/services/task-connection.service.ts');
+    const anonymousCreate = service.slice(
+      service.indexOf('async addCrossTreeConnectionDurably'),
+      service.indexOf('relinkCrossTreeConnection('),
+    );
+    expect(anonymousCreate).toContain('this.resolveConnectionIdentityCapability().currentWriteVersion()');
+    expect(anonymousCreate).toContain('identityVersion,');
+    expect(anonymousCreate).not.toContain('identityVersion: 2');
+    const relink = service.slice(service.indexOf('async relinkCrossTreeConnectionDurably'));
+    expect(relink).not.toContain('identityVersion:');
+    expect(service).not.toContain('constructor() {\n    void this.connectionIdentityCapability.warm();\n  }');
+  });
+
+  it('carries the declaration through RPC and REST writes but omits legacy v1', () => {
+    const rpc = read('src/services/sync-rpc-client.service.ts');
+    expect(rpc).toContain("...(conn.identityVersion === undefined ? {} : { identity_version: conn.identityVersion })");
+    const rest = read('src/app/core/services/sync/connection-rest-persistence.service.ts');
+    expect(rest).toContain("...(connection.identityVersion === undefined ? {} : { identity_version: connection.identityVersion })");
+  });
+
+  it('reads identity_version in every connection projection', () => {
+    const config = read('src/config/sync.config.ts');
+    expect(config).toContain(
+      "CONNECTION_FIELDS: 'id,source_id,target_id,title,description,deleted_at,updated_at,identity_version'",
+    );
+    expect(config).toContain(
+      "CONNECTION_FULL_FIELDS: 'id,project_id,source_id,target_id,title,description,deleted_at,updated_at,identity_version'",
+    );
+  });
+
+  it('keeps canonical precheck exact-id and same-version only', () => {
+    const precheck = read('src/app/core/services/sync/connection-canonical-precheck.service.ts');
+    expect(precheck).toContain('const exactMatch = data.find(match => match.id === connection.id);');
+    expect(precheck).toContain('const version = connection.identityVersion ?? 1;');
+    expect(precheck).toContain('(match.identity_version ?? 1) === version');
+    expect(precheck).toContain('(connection.identityVersion ?? 1) !== (canonicalEndpointMatch.identity_version ?? 1)');
+    const tombstones = read('src/app/core/services/sync/connection-tombstone-lookup.service.ts');
+    expect(tombstones).toContain('if (connection.identityVersion === 2)');
+    expect(tombstones).toContain('return { tombstoneFound: false, error: null };');
+  });
+
+  it('defaults to legacy and only service_role can move an owner to dual or hard', () => {
+    const migration = read('supabase/migrations/20261207090000_connection_identity_version.sql');
+    expect(migration).toContain('CREATE TABLE IF NOT EXISTS public.connection_identity_owner_floors');
+    expect(migration).toContain('CREATE TABLE IF NOT EXISTS public.connection_identity_rollout');
+    expect(migration).toContain("SELECT f.floor");
+    expect(migration).toContain("), 'legacy');");
+    expect(migration).toContain('CREATE OR REPLACE FUNCTION public.set_connection_identity_rollout(');
+    expect(migration).toContain("IF NOT public.connection_identity_request_is_service_role() THEN");
+    expect(migration).toContain('connection identity rollout requires service_role');
+    expect(migration).toContain('GRANT EXECUTE ON FUNCTION public.set_connection_identity_rollout(uuid, text, text) TO service_role');
+    expect(migration).toContain('connection identity hard floor cannot be lowered');
+    expect(migration).not.toContain('connection_identity_owner_floor_activate(');
+  });
+
+  it('does not let a capability header or ordinary v2 insert activate hard mode', () => {
+    const migration = read('supabase/migrations/20261207090000_connection_identity_version.sql');
+    const trigger = migration.slice(
+      migration.indexOf('CREATE OR REPLACE FUNCTION public.guard_connection_identity_version()'),
+      migration.indexOf('DROP TRIGGER IF EXISTS zz_connection_identity_version_guard'),
+    );
+    expect(trigger).toContain("v_mode NOT IN ('dual', 'hard')");
+    expect(trigger).toContain("RAISE EXCEPTION 'CONNECTION_IDENTITY_NOT_ENABLED'");
+    expect(trigger).not.toContain('connection_identity_owner_floor_activate');
+    expect(trigger).not.toContain('set_connection_identity_rollout');
+    const preRequest = migration.slice(
+      migration.indexOf('CREATE OR REPLACE FUNCTION public.enforce_connection_identity_request()'),
+      migration.indexOf('CREATE OR REPLACE FUNCTION public.connection_identity_row_visible'),
+    );
+    expect(preRequest).toContain('PERFORM public.connection_identity_owner_floor_lock_shared();');
+    expect(preRequest).toContain("IF v_mode <> 'hard' THEN");
+    expect(preRequest).toContain('RAISE EXCEPTION \'UPGRADE_REQUIRED\' USING ERRCODE=\'P0001\';');
+  });
+
+  it('preserves legacy v1 and hides/makes v2 read-write incompatible for legacy callers', () => {
+    const migration = read('supabase/migrations/20261207090000_connection_identity_version.sql');
+    expect(migration).toContain('DROP INDEX IF EXISTS public.uq_connections_project_source_target_active;');
+    expect(migration).toContain('uq_connections_project_source_target_active_v1');
+    expect(migration).toContain('WHERE deleted_at IS NULL AND identity_version = 1');
+    expect(migration).toContain('CREATE OR REPLACE FUNCTION public.connection_identity_row_visible(p_identity_version smallint)');
+    expect(migration).toContain('CREATE POLICY connections_identity_select');
+    expect(migration).toContain('CREATE POLICY connections_identity_insert');
+    expect(migration).toContain('CREATE POLICY connections_identity_update');
+    expect(migration).toContain('CREATE POLICY connections_identity_delete');
+    expect(migration).toContain('connection endpoint identity conflict');
+    expect(migration).toContain('connection identity version cannot be promoted');
+    expect(migration).toContain('connection identity version cannot be downgraded');
+    expect(migration).toContain('v_identity_version = 1');
+    expect(migration).not.toMatch(/UPDATE\s+public\.connections\s+SET\s+identity_version/i);
+    expect(migration).not.toMatch(/DELETE\s+FROM\s+public\.connections/i);
+  });
+
+  it('exposes a read-only owner capability RPC with fail-closed defaults', () => {
+    const migration = read('supabase/migrations/20261207090000_connection_identity_version.sql');
+    expect(migration).toContain('CREATE OR REPLACE FUNCTION public.get_connection_identity_capability()');
+    expect(migration).toContain("'v2_write_allowed', s.mode IN ('dual', 'hard')");
+    expect(migration).toContain('GRANT EXECUTE ON FUNCTION public.get_connection_identity_capability() TO authenticated, service_role');
+    const service = read('src/services/connection-identity-rollout.service.ts');
+    expect(service).toContain('this.resolveSyncRpc().readConnectionIdentityCapability()');
+    expect(service).toContain('currentWriteVersion(): ConnectionIdentityWriteVersion');
+    expect(service).toContain('let version: ConnectionIdentityWriteVersion = 1;');
+    expect(service).not.toContain('client.rpc');
+    const rpc = read('src/services/sync-rpc-client.service.ts');
+    expect(rpc).toContain("| 'get_connection_identity_capability'");
+    expect(rpc).toContain("'get_connection_identity_capability',");
+    expect(rpc).toContain('async readConnectionIdentityCapability(): Promise<ConnectionIdentityCapabilitySnapshot>');
+  });
+
+  it('sends the v2 request header from the main SDK client without making it an activation switch', () => {
+    const factory = read('src/services/supabase-client-options-factory.service.ts');
+    expect(factory).toContain("'x-nanoflow-connection-identity': '2'");
+    expect(factory).toContain('fetch: fetchHandler');
+  });
+
+  it('lets service-role maintenance callers bypass the hard gate before any advisory lock', () => {
+    const migration = read('supabase/migrations/20261207090000_connection_identity_version.sql');
+    const gate = migration.slice(
+      migration.indexOf('CREATE OR REPLACE FUNCTION public.enforce_connection_identity_request()'),
+      migration.indexOf('CREATE OR REPLACE FUNCTION public.connection_identity_row_visible'),
+    );
+    const bypassIndex = gate.indexOf("IF v_owner IS NULL OR v_role = 'service_role' THEN");
+    const lockIndex = gate.indexOf('PERFORM public.connection_identity_owner_floor_lock_shared();');
+    expect(bypassIndex).toBeGreaterThan(-1);
+    expect(lockIndex).toBeGreaterThan(bypassIndex);
+    expect(gate).toContain("(NULLIF(current_setting('request.jwt.claims', true), '')::jsonb)->>'role'");
+    expect(gate.slice(bypassIndex, lockIndex)).toContain('RETURN;');
+    expect(migration).toContain('TO anon, authenticated, service_role, authenticator;');
+  });
+
+  it('mirrors rollout 090 into the consolidated init script', () => {
+    const migration = read('supabase/migrations/20261207090000_connection_identity_version.sql');
+    const init = read('scripts/init-supabase.sql');
+    expect(init).toContain('CREATE TABLE IF NOT EXISTS public.connection_identity_rollout');
+    expect(init).toContain('CREATE OR REPLACE FUNCTION public.set_connection_identity_rollout(');
+    expect(init).toContain('CREATE POLICY connections_identity_select');
+    expect(init).toContain('connection endpoint identity conflict');
+    const init090 = init.slice(
+      init.indexOf('-- Source migration 20261207090000_connection_identity_version.sql'),
+      init.indexOf('-- Source migration 20261207110000_task_structure_keep_children_manifest.sql'),
+    ).trimEnd();
+    const expected = '-- Source migration 20261207090000_connection_identity_version.sql\n'
+      + migration.replace(/^BEGIN;\n/, '').replace(/\nCOMMIT;\n$/, '').trimEnd();
+    expect(init090).toBe(expected);
+  });
+});

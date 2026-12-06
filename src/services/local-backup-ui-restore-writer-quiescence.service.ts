@@ -142,9 +142,13 @@ export class LocalBackupUiRestoreWriterQuiescenceService {
     return trackLocalBackupUiRestoreWriterPromise(ownerUserId, source, write, { continuation: true });
   }
 
-  async prepare(ownerUserId: string): Promise<PreparedLocalBackupUiRestoreWriterQuiescence> {
+  async prepare(
+    ownerUserId: string,
+    options: { waitTimeoutMs?: number } = {},
+  ): Promise<PreparedLocalBackupUiRestoreWriterQuiescence> {
     assertOwner(ownerUserId);
     this.assertSentinelAbsent(ownerUserId);
+    const deadline = options.waitTimeoutMs === undefined ? null : Date.now() + options.waitTimeoutMs;
     const marker = await claimQuiescenceMarker(ownerUserId, this.leaseMs);
     const lease: LocalBackupUiRestoreQuiescenceLease = new LocalBackupUiRestoreQuiescenceLease(
       marker,
@@ -153,10 +157,11 @@ export class LocalBackupUiRestoreWriterQuiescenceService {
       (): Promise<void> => this.waitForActiveWriters(
         ownerUserId,
         (): boolean => lease.hasOwnershipLost(),
+        deadline,
       ),
     );
     try {
-      await this.waitForActiveWriters(ownerUserId, () => lease.hasOwnershipLost());
+      await this.waitForActiveWriters(ownerUserId, () => lease.hasOwnershipLost(), deadline);
       await lease.markQuiesced();
     } catch (error) {
       await lease.cleanupAfterPrepareFailure();
@@ -288,9 +293,16 @@ export class LocalBackupUiRestoreWriterQuiescenceService {
       : 'local backup UI restore quiescence sentinel failed schema validation');
   }
 
-  private async waitForActiveWriters(ownerUserId: string, ownershipLost: () => boolean): Promise<void> {
+  private async waitForActiveWriters(
+    ownerUserId: string,
+    ownershipLost: () => boolean,
+    deadline: number | null = null,
+  ): Promise<void> {
     while (true) {
       if (ownershipLost()) throw new Error('local backup UI restore quiescence ownership lost');
+      if (deadline !== null && Date.now() >= deadline) {
+        throw new Error('local backup UI restore quiescence wait timed out');
+      }
       const active = readActiveLocalBackupUiRestoreWriters(ownerUserId);
       if (active.length === 0) return;
       await new Promise(resolve => setTimeout(resolve, this.pollIntervalMs));

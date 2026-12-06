@@ -27,6 +27,26 @@ describe('ConnectionTombstoneLookupService', () => {
     });
   });
 
+  it('does not apply an endpoint tombstone to an explicit v2 relation', async () => {
+    const updateConnectionTombstoneCache = vi.fn();
+    const client = createV2TombstoneClient();
+    const service = createService(updateConnectionTombstoneCache);
+
+    const result = await (service as unknown as {
+      queryConnectionTombstone(
+        client: SupabaseClient,
+        projectId: string,
+        connection: { id: string; source: string; target: string; identityVersion: 2; updatedAt: string },
+      ): Promise<{ tombstoneFound: boolean; error: unknown }>;
+    }).queryConnectionTombstone(client, 'project-v2', {
+      id: 'v2-relation', source: 'source', target: 'target', identityVersion: 2,
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    });
+
+    expect(result).toEqual({ tombstoneFound: false, error: null });
+    expect(client.from).toHaveBeenCalledTimes(1);
+  });
+
   it('uses deleted_at/connection_id keyset pages beyond the PostgREST row cap', async () => {
     const rows = tombstoneRows(2001);
     const filters: string[] = [];
@@ -88,6 +108,18 @@ function createService(updateConnectionTombstoneCache: ReturnType<typeof vi.fn>)
       },
     ],
   }).get(ConnectionTombstoneLookupService);
+}
+
+function createV2TombstoneClient(): SupabaseClient & { from: ReturnType<typeof vi.fn> } {
+  return {
+    from: vi.fn(() => ({
+      select: vi.fn(() => ({
+        eq: vi.fn(() => ({
+          maybeSingle: vi.fn(async () => ({ data: null, error: null })),
+        })),
+      })),
+    })),
+  } as unknown as SupabaseClient & { from: ReturnType<typeof vi.fn> };
 }
 
 function createKeysetClient(

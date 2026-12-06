@@ -93,6 +93,9 @@ describe('demo preview coverage contract', () => {
     expect(failures({ contract: { ...contract, exceptions: { 'app-login': ' ' } } })).toContain('non-empty reason');
     expect(failures({ changedComponents: [{ file: 'src/login.ts', selector: 'app-login' }] })).toBe('');
   });
+  it('parses generated JSON-style registry objects without hiding scenarios', () => {
+    expect(parseRegistry('  {"widget":"task","state":"active","title":"x","steps":"y"},').entries).toEqual([{ widget: 'task', state: 'active' }]);
+  });
   it('expands grouped states', () => {
     expect(parseRegistry(`const x=[...['active','done'].map(state=>({widget:'task',state}))]`).entries).toEqual([{ widget: 'task', state: 'active' }, { widget: 'task', state: 'done' }]);
   });

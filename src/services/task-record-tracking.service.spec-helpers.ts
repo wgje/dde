@@ -1,3 +1,4 @@
+import type { PreparedLocalMutationSnapshot, QueueBackupLocalMutationSnapshotMarker } from './local-mutation-snapshot.types';
 import { Injector, runInInjectionContext } from '@angular/core';
 import { vi } from 'vitest';
 import type { Connection, Project, Task } from '../models';
@@ -101,6 +102,7 @@ export function createTaskRecordTrackingSpecHarness(): TaskRecordTrackingSpecHar
   const mockProjectState = {
     assertWriteOwner: vi.fn(),
     activeProject: vi.fn().mockReturnValue(createProject()),
+    peekPersistedOwnerHint: vi.fn().mockReturnValue(null),
     captureActiveProjectOwner: vi.fn(() => ({ ...activeOwner })),
     isActiveProjectOwnerCurrent: vi.fn((owner: typeof activeOwner) =>
       owner.projectId === activeOwner.projectId && owner.generation === activeOwner.generation),
@@ -134,10 +136,22 @@ export function createTaskRecordTrackingSpecHarness(): TaskRecordTrackingSpecHar
     clearOutdatedHistory: vi.fn(),
     isProcessing: false,
   };
+  const mutationReservations = new WeakMap<object, { projects: Project[]; owner: string }>();
   const mockSyncCoordinator = {
     markLocalChanges: vi.fn(),
     schedulePersist: vi.fn(),
     saveOfflineSnapshotAndWait: vi.fn().mockResolvedValue(undefined),
+    reserveLocalMutationSnapshot: vi.fn(async (projects: Project[], owner: string, marker: QueueBackupLocalMutationSnapshotMarker, candidateId: string) => {
+      const prepared = { binding: { ownerUserId: owner, candidateId, ordinal: 1, intentIdentity: marker.intentIdentity, payloadBinding: marker.payloadBinding } };
+      mutationReservations.set(prepared, { projects, owner });
+      return prepared;
+    }),
+    commitLocalMutationSnapshot: vi.fn(async (prepared: PreparedLocalMutationSnapshot) => {
+      const captured = mutationReservations.get(prepared);
+      if (!captured) throw new Error('Unknown mock reservation');
+      await mockSyncCoordinator.saveOfflineSnapshotAndWait(captured.projects, captured.owner);
+      return { binding: prepared.binding, token: {} };
+    }),
     syncError: vi.fn().mockReturnValue(null),
     hasPendingLocalChanges: vi.fn().mockReturnValue(false),
     softDeleteTasksBatch: vi.fn().mockResolvedValue(1),
@@ -174,6 +188,26 @@ export function createTaskRecordTrackingSpecHarness(): TaskRecordTrackingSpecHar
     isMobile: vi.fn().mockReturnValue(false),
   };
   const mockActionQueue = {
+    // These legacy spies now inject prepare-journal delay/failure, NOT runnable enqueue.
+    // Real reserve/prepare/commit/seal behavior is exercised by local-mutation integration specs.
+    commitLocalMutationDurablyForOwner: vi.fn(async (
+      owner: string, actions: Parameters<ActionQueueService['commitLocalMutationDurablyForOwner']>[1],
+      input: Parameters<ActionQueueService['commitLocalMutationDurablyForOwner']>[2],
+    ) => {
+      const marker = { schemaVersion: 1 as const, intentIdentity: `sha256:${'a'.repeat(64)}`, payloadBinding: `sha256:${'b'.repeat(64)}` };
+      const reserved = await input.snapshots.reserve(input.projects, owner, marker, crypto.randomUUID());
+      const isCurrentOwner = owner === mockAuthService.currentUserId();
+      const ids = actions.length > 1
+        ? isCurrentOwner ? await mockActionQueue.enqueueManyDurably(actions) : await mockActionQueue.enqueueManyDurablyForOwner(owner, actions)
+        : [isCurrentOwner ? await mockActionQueue.enqueueDurably(actions[0]) : await mockActionQueue.enqueueDurablyForOwner(owner, actions[0])];
+      if (ids.length !== actions.length || ids.some(id => !id)) return { status: 'blocked' as const, stage: 'reserved' as const, reason: 'prepare-failed' };
+      if (!input.isCurrent()) return { status: 'blocked' as const, stage: 'prepared' as const, reason: 'owner-stale' };
+      await input.snapshots.commit(reserved);
+      if (!input.isCurrent()) return { status: 'blocked' as const, stage: 'snapshot-committed' as const, reason: 'owner-stale' };
+      return { status: 'committed' as const, identity: marker.intentIdentity, queue: [] };
+    }),
+    reloadFromStorageForCurrentOwner: vi.fn().mockResolvedValue(undefined),
+    notifyCommittedLocalMutation: vi.fn(),
     enqueue: vi.fn().mockReturnValue('queued-action-id'),
     enqueueDurably: vi.fn().mockResolvedValue('queued-action-id'),
     enqueueManyDurably: vi.fn(async (actions: unknown[]) =>
@@ -183,6 +217,7 @@ export function createTaskRecordTrackingSpecHarness(): TaskRecordTrackingSpecHar
       actions.map((_action, index) => `queued-owner-action-id-${index}`)),
   };
   const mockAuthService = {
+    captureAuthIdentityFence: vi.fn((): string => `test-generation:${mockAuthService.currentUserId() ?? ''}`),
     currentUserId: vi.fn().mockReturnValue('test-user'),
     peekPersistedOwnerHint: vi.fn().mockReturnValue(null),
   };

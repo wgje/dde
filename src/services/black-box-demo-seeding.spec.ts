@@ -1,8 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { hasSeededDemoFixture, markDemoFixtureSeeded } from '../utils/demo-fixture-manifest';
 
+let prototype: {
+  seedDevelopmentInbox: () => Promise<void>;
+};
+
 vi.mock('../utils/demo-workspace-origin', () => ({ isDevelopmentDemoWorkspace: () => true }));
-let prototype: { seedDevelopmentInbox: () => Promise<void> };
 
 function inbox(entries: Array<{ clientOperationId?: string; deletedAt?: string }> = []) {
   const rows = new Map(entries.map((entry, index) => [String(index), entry]));

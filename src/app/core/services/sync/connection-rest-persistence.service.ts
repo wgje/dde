@@ -86,6 +86,7 @@ export class ConnectionRestPersistenceService {
     title: string | null;
     description: string | null;
     deleted_at: string | null;
+    identity_version?: 1 | 2;
   } {
     return {
       id: connection.id,
@@ -95,6 +96,7 @@ export class ConnectionRestPersistenceService {
       title: connection.title || null,
       description: connection.description || null,
       deleted_at: connection.deletedAt || null,
+      ...(connection.identityVersion === undefined ? {} : { identity_version: connection.identityVersion }),
     };
   }
 

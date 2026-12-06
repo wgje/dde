@@ -1,4 +1,5 @@
 import type { Task, TaskAttentionDraftItem } from '../../../../models';
+import { createEmptyTaskAttentionDraftRow } from '../../../../utils/task-sidecar';
 
 export const MAX_COLLAPSED_ATTENTION_ROWS = 3;
 export const TEXT_TASK_EDITOR_MAX_ATTACHMENTS = 5;
@@ -21,12 +22,6 @@ export interface TextTaskEditorCognitiveLoadSelection {
   draftValue: TextTaskEditorCognitiveLoadDraft;
   persistedValue: 'high' | 'low' | null;
 }
-
-const EMPTY_ATTENTION_DRAFT_ROW: TaskAttentionDraftItem = {
-  text: '',
-  level: 'info',
-  done: false,
-};
 
 export function buildVisibleAttentionDraftRows(
   rows: TaskAttentionDraftItem[],
@@ -73,14 +68,14 @@ export function updateAttentionDraftRowText(
 ): TaskAttentionDraftItem[] {
   const nextRows = [...rows];
   while (nextRows.length <= index) {
-    nextRows.push({ ...EMPTY_ATTENTION_DRAFT_ROW });
+    nextRows.push(createEmptyTaskAttentionDraftRow());
   }
-  nextRows[index] = { ...nextRows[index], text: value };
+  nextRows[index] = { ...nextRows[index], id: nextRows[index].id || crypto.randomUUID(), text: value };
   return nextRows;
 }
 
 export function appendEmptyAttentionDraftRow(rows: TaskAttentionDraftItem[]): TaskAttentionDraftItem[] {
-  return [...rows, { ...EMPTY_ATTENTION_DRAFT_ROW }];
+  return [...rows, createEmptyTaskAttentionDraftRow()];
 }
 
 export function removeAttentionDraftRowAt(

@@ -646,18 +646,24 @@ describe('ProjectParkedTasksDataService', () => {
       return handle;
     });
 
-    await new Promise(resolve => setTimeout(resolve, 5));
-    expect(prepared).toBe(false);
+    try {
+      await new Promise(resolve => setTimeout(resolve, 5));
+      expect(prepared).toBe(false);
 
-    releaseOpen();
-    await save;
-    const handle = await preparing;
+      releaseOpen();
+      await save;
+      await preparing;
 
-    await expect(service.saveParkedTasksCache('owner-a', {
-      entries: [{ task: createTask('owner-a-blocked'), projectId: 'owner-a-project' }],
-      cursor: 'owner-a-cursor-next',
-    })).rejects.toBeInstanceOf(LocalBackupUiRestoreWriterPausedError);
-    await handle.abortBeforeMutation();
+      await expect(service.saveParkedTasksCache('owner-a', {
+        entries: [{ task: createTask('owner-a-blocked'), projectId: 'owner-a-project' }],
+        cursor: 'owner-a-cursor-next',
+      })).rejects.toBeInstanceOf(LocalBackupUiRestoreWriterPausedError);
+    } finally {
+      releaseOpen();
+      await save;
+      const handle = await preparing;
+      await handle.abortBeforeMutation();
+    }
   });
 
   it('应按 owner 隔离停泊任务缓存和增量游标', async () => {
@@ -695,6 +701,233 @@ describe('ProjectParkedTasksDataService', () => {
     await expect(service.loadParkedTasksCache('owner-b')).resolves.toEqual({
       entries: [{ task: ownerBTask, projectId: 'owner-b-project' }],
       cursor: 'owner-b-cursor',
+    });
+  });
+
+  it('commits checkpoint entries and cursor in one transaction and reopens durably', async () => {
+    const service = createService();
+    const task = createTask('checkpoint-task');
+
+    await expect((service as unknown as {
+      saveParkedTasksCacheCheckpoint: ProjectParkedTasksDataService['saveParkedTasksCacheCheckpoint'];
+    }).saveParkedTasksCacheCheckpoint('owner-a', {
+      entries: [{ task, projectId: 'project-1' }],
+      cursor: 'checkpoint-cursor',
+    })).resolves.toEqual({ status: 'saved', cursor: 'checkpoint-cursor' });
+
+    TestBed.resetTestingModule();
+    const reopened = createService();
+    await expect(reopened.loadParkedTasksCache('owner-a')).resolves.toEqual({
+      entries: [{ task, projectId: 'project-1' }],
+      cursor: 'checkpoint-cursor',
+    });
+  });
+
+  it('aborts the checkpoint transaction after staging entries, so neither rows nor cursor are committed', async () => {
+    const service = createService();
+    const priorTask = createTask('prior-task');
+    await seedParkingStores([{
+      ownerUserId: 'owner-a',
+      taskId: ownerParkedTaskKey('owner-a', priorTask.id),
+      projectId: 'prior-project',
+      task: priorTask,
+      updatedAt: priorTask.updatedAt,
+    }], [{
+      key: ownerParkingCursorKey('owner-a'),
+      value: 'prior-cursor',
+    }]);
+
+    const stagedTask = createTask('staged-task');
+    const checkpoint = (service as unknown as {
+      saveParkedTasksCacheCheckpoint: ProjectParkedTasksDataService['saveParkedTasksCacheCheckpoint'];
+    }).saveParkedTasksCacheCheckpoint('owner-a', {
+      entries: [{ task: stagedTask, projectId: 'project-1' }],
+      cursor: Symbol('uncloneable-cursor') as unknown as string,
+    });
+
+    await expect(checkpoint).rejects.toBeDefined();
+    const stored = await readParkingStores();
+    expect(stored.parkedRows).toEqual([
+      expect.objectContaining({ taskId: ownerParkedTaskKey('owner-a', priorTask.id) }),
+    ]);
+    expect(stored.metadataRows).toEqual([
+      { key: ownerParkingCursorKey('owner-a'), value: 'prior-cursor' },
+    ]);
+    TestBed.resetTestingModule();
+    await expect(createService().loadParkedTasksCache('owner-a')).resolves.toEqual({
+      entries: [{ task: priorTask, projectId: 'prior-project' }],
+      cursor: 'prior-cursor',
+    });
+  });
+
+  it('keeps the legacy snapshot save best-effort while the strict checkpoint rejects', async () => {
+    const service = createService();
+    await expect(service.saveParkedTasksCache('owner-a', {
+      entries: [],
+      cursor: Symbol('uncloneable-cursor') as unknown as string,
+    })).resolves.toBeUndefined();
+    await expect(service.loadParkedTasksCache('owner-a')).resolves.toEqual({ entries: [], cursor: null });
+  });
+
+  it('does not let a stale generation overwrite a newer owner snapshot', async () => {
+    const service = createService();
+    const nextOwnerTask = createTask('owner-b-task');
+    let checks = 0;
+    const checkpoint = (service as unknown as {
+      saveParkedTasksCacheCheckpoint: ProjectParkedTasksDataService['saveParkedTasksCacheCheckpoint'];
+    }).saveParkedTasksCacheCheckpoint('owner-a', {
+      entries: [{ task: createTask('stale-owner-a-task'), projectId: 'project-a' }],
+      cursor: 'stale-cursor',
+    }, {
+      isCurrent: () => {
+        checks += 1;
+        return checks === 1;
+      },
+    });
+
+    await expect(checkpoint).resolves.toEqual({ status: 'skipped', reason: 'fence' });
+    await service.saveParkedTasksCache('owner-b', {
+      entries: [{ task: nextOwnerTask, projectId: 'project-b' }],
+      cursor: 'owner-b-cursor',
+    });
+
+    const stored = await readParkingStores();
+    expect(stored.parkedRows).toEqual([
+      expect.objectContaining({ taskId: ownerParkedTaskKey('owner-b', nextOwnerTask.id) }),
+    ]);
+    expect(stored.metadataRows).toEqual([
+      { key: ownerParkingCursorKey('owner-b'), value: 'owner-b-cursor' },
+    ]);
+  });
+
+  it('fences a checkpoint whose IndexedDB open resolves after a newer same-owner generation commits', async () => {
+    const service = createService();
+    const staleTask = createTask('stale-task');
+    const latestTask = createTask('latest-task');
+    let releaseStaleOpen!: () => void;
+    const staleOpenGate = new Promise<void>(resolve => { releaseStaleOpen = resolve; });
+    let openCalls = 0;
+    const realOpen = (service as never as { openFocusModeDB(): Promise<IDBDatabase> })
+      .openFocusModeDB.bind(service);
+    vi.spyOn(service as never as { openFocusModeDB(): Promise<IDBDatabase> }, 'openFocusModeDB')
+      .mockImplementation(async () => {
+        openCalls += 1;
+        if (openCalls === 1) await staleOpenGate;
+        return await realOpen();
+      });
+
+    let currentGeneration = 1;
+    const staleSave = (service as unknown as {
+      saveParkedTasksCacheCheckpoint: ProjectParkedTasksDataService['saveParkedTasksCacheCheckpoint'];
+    }).saveParkedTasksCacheCheckpoint('owner-a', {
+      entries: [{ task: staleTask, projectId: 'project-a' }],
+      cursor: 'stale-cursor',
+    }, { isCurrent: () => currentGeneration === 1 });
+
+    await vi.waitFor(() => expect(openCalls).toBe(1));
+    currentGeneration = 3;
+    await (service as unknown as {
+      saveParkedTasksCacheCheckpoint: ProjectParkedTasksDataService['saveParkedTasksCacheCheckpoint'];
+    }).saveParkedTasksCacheCheckpoint('owner-a', {
+      entries: [{ task: latestTask, projectId: 'project-a' }],
+      cursor: 'latest-cursor',
+    }, { isCurrent: () => currentGeneration === 3 });
+
+    releaseStaleOpen();
+    await expect(staleSave).resolves.toEqual({ status: 'skipped', reason: 'fence' });
+
+    TestBed.resetTestingModule();
+    await expect(createService().loadParkedTasksCache('owner-a')).resolves.toEqual({
+      entries: [{ task: latestTask, projectId: 'project-a' }],
+      cursor: 'latest-cursor',
+    });
+  });
+
+  it('aborts inside the transaction when the generation changes after the open, preserving the previous page', async () => {
+    const service = createService();
+    const priorTask = createTask('prior-task');
+    const nextTask = createTask('next-task');
+    await seedParkingStores([{
+      ownerUserId: 'owner-a',
+      taskId: ownerParkedTaskKey('owner-a', priorTask.id),
+      projectId: 'prior-project',
+      task: priorTask,
+      updatedAt: priorTask.updatedAt,
+    }], [{ key: ownerParkingCursorKey('owner-a'), value: 'prior-cursor' }]);
+
+    let fenceChecks = 0;
+    const result = await (service as unknown as {
+      saveParkedTasksCacheCheckpoint: ProjectParkedTasksDataService['saveParkedTasksCacheCheckpoint'];
+    }).saveParkedTasksCacheCheckpoint('owner-a', {
+      entries: [{ task: nextTask, projectId: 'project-a' }],
+      cursor: 'next-cursor',
+    }, {
+      // pre-open and post-open checks pass; the transaction-callback check fences.
+      isCurrent: () => { fenceChecks += 1; return fenceChecks <= 2; },
+    });
+
+    expect(result).toEqual({ status: 'skipped', reason: 'fence' });
+    const stored = await readParkingStores();
+    expect(stored.parkedRows).toEqual([
+      expect.objectContaining({ taskId: ownerParkedTaskKey('owner-a', priorTask.id) }),
+    ]);
+    expect(stored.metadataRows).toEqual([
+      { key: ownerParkingCursorKey('owner-a'), value: 'prior-cursor' },
+    ]);
+  });
+
+  it('rejects the strict checkpoint when IndexedDB open fails instead of reporting success', async () => {
+    const service = createService();
+    vi.spyOn(service as never as { openFocusModeDB(): Promise<IDBDatabase> }, 'openFocusModeDB')
+      .mockRejectedValue(new Error('IndexedDB open blocked for focusdb'));
+
+    await expect((service as unknown as {
+      saveParkedTasksCacheCheckpoint: ProjectParkedTasksDataService['saveParkedTasksCacheCheckpoint'];
+    }).saveParkedTasksCacheCheckpoint('owner-a', {
+      entries: [],
+      cursor: 'blocked-cursor',
+    })).rejects.toThrow('IndexedDB open blocked');
+    await expect(service.loadParkedTasksCache('owner-a')).resolves.toEqual({ entries: [], cursor: null });
+  });
+
+  it('reports an unavailable strict checkpoint when IndexedDB is missing without throwing', async () => {
+    const service = createService();
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
+    try {
+      Object.defineProperty(globalThis, 'indexedDB', { value: undefined, configurable: true });
+      await expect((service as unknown as {
+        saveParkedTasksCacheCheckpoint: ProjectParkedTasksDataService['saveParkedTasksCacheCheckpoint'];
+      }).saveParkedTasksCacheCheckpoint('owner-a', {
+        entries: [],
+        cursor: 'missing-idb-cursor',
+      })).resolves.toEqual({ status: 'skipped', reason: 'unavailable' });
+      await expect(service.saveParkedTasksCache('owner-a', {
+        entries: [],
+        cursor: 'missing-idb-cursor',
+      })).resolves.toBeUndefined();
+    } finally {
+      if (descriptor) Object.defineProperty(globalThis, 'indexedDB', descriptor);
+    }
+  });
+
+  it('checkpoints a cursor-only page without dropping existing entries', async () => {
+    const service = createService();
+    const task = createTask('kept-task');
+
+    await service.saveParkedTasksCache('owner-a', {
+      entries: [{ task, projectId: 'project-1' }],
+      cursor: 'prior-cursor',
+    });
+    await (service as unknown as {
+      saveParkedTasksCacheCheckpoint: ProjectParkedTasksDataService['saveParkedTasksCacheCheckpoint'];
+    }).saveParkedTasksCacheCheckpoint('owner-a', {
+      entries: [{ task, projectId: 'project-1' }],
+      cursor: 'cursor-only-next',
+    });
+
+    await expect(service.loadParkedTasksCache('owner-a')).resolves.toEqual({
+      entries: [{ task, projectId: 'project-1' }],
+      cursor: 'cursor-only-next',
     });
   });
 

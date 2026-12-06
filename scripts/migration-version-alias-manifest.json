@@ -709,9 +709,22 @@
         }
       ],
       "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261205032000_routine_completion_event_identity_guard.sql",
+      "sourceVersion": "20261205032000",
+      "sourceName": "routine_completion_event_identity_guard",
+      "sourceSha256": "BD38C8E98D78D2F66F5C966208F8C4C5C7EA3598FD6E5E36978A8FF6D41E9615",
+      "appliedAliases": [
+        {
+          "version": "20261205045825",
+          "name": "routine_completion_event_identity_guard"
+        }
+      ],
+      "sourceApplied": false
     }
   ],
-  "expectedGitSha": "a5cd1519280e9d1b5a6ce29578f7ff2c95029a34",
+  "expectedGitSha": "1b188d2e6d84f40e1849353e0348f0c5b9364129",
   "retiredAliasDeclarations": [
     {
       "declaration": {
@@ -892,5 +905,14 @@
     "beforeRows": 197,
     "afterRows": 218,
     "preForwardFixture": "src/tests/fixtures/20261201-aliases-before-forward-plan.json"
-  }
+  },
+  "ledgerReadbackRefresh": {
+    "capturedAtUtc": "2026-12-07T03:08:51.041014+08:00",
+    "evidence": "docs/audits/2026-12-07-production-ledger-readonly-receipt.json",
+    "beforeRows": 218,
+    "afterRows": 219,
+    "ledgerContentMd5": "0c457de21d935aef8354882a3c8b4a10",
+    "productionWrites": 0
+  },
+  "pendingLocalMigrations": []
 }

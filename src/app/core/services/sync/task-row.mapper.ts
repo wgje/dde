@@ -43,6 +43,7 @@ export interface TaskRowLike {
   completed_at?: string | null;
   short_id?: string | null;
   deleted_at?: string | null;
+  structure_revision?: number | string | null;
   attachments?: unknown;
   tags?: unknown;
   priority?: string | null;
@@ -100,6 +101,7 @@ function getTaskRowScalarFields(row: TaskRowLike): Pick<
   | 'displayId'
   | 'shortId'
   | 'deletedAt'
+  | 'structureRevision'
 > {
   return {
     id: row.id || '',
@@ -118,7 +120,14 @@ function getTaskRowScalarFields(row: TaskRowLike): Pick<
     displayId: '',
     shortId: row.short_id || undefined,
     deletedAt: row.deleted_at || undefined,
+    structureRevision: decimalRevision(row.structure_revision),
   };
+}
+
+function decimalRevision(value: number | string | null | undefined): string | undefined {
+  if (typeof value === 'string' && /^\d+$/.test(value)) return value;
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return String(value);
+  return undefined;
 }
 
 function getTaskRowMetadataFields(row: TaskRowLike): Pick<

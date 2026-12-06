@@ -294,6 +294,17 @@ describe('QueueBackupService', () => {
     await expect(service.restoreQueue('user-1')).resolves.toEqual([action]);
   });
 
+  it('refuses a queue record whose persisted owner does not match its owner-scoped key', async () => {
+    await putQueueBackupRecord({
+      id: service.getQueueBackupRecordId('user-1'),
+      ownerUserId: 'user-2',
+      actions: [makeAction('foreign-task')],
+      savedAt: '2026-12-07T00:00:00.000Z',
+    });
+
+    await expect(service.restoreQueueSnapshot('user-1')).resolves.toBeNull();
+  });
+
   it('preserves empty-record metadata when restoring an owner queue snapshot', async () => {
     await service.backupQueue([], 'user-1');
 

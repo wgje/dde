@@ -15,6 +15,7 @@ import type { QueuedAction, DeadLetterItem } from '../../../services/action-queu
 import { RECOVERABLE_SYNC_ERROR_MESSAGES } from '../../../config/sync.config';
 import { FocusConsoleSyncService } from '../../core/services/sync/focus-console-sync.service';
 import { DisasterBackupService } from '../../../services/disaster-backup.service';
+import { AppLifecycleReloadCoordinator } from '../../../services/app-lifecycle-reload.coordinator';
 
 function createQueuedAction(entityType: QueuedAction['entityType']): QueuedAction {
   const now = Date.now();
@@ -64,7 +65,7 @@ describe('SyncStatusComponent', () => {
     pendingCount: 0,
     syncError: null as string | null,
     backgroundSyncNotice: null as string | null,
-    cloudSyncPausedReason: null as 'no-session' | 'refresh-failed' | null,
+    cloudSyncPausedReason: null as 'no-session' | 'refresh-failed' | 'upgrade-required' | null,
     hasConflict: false,
     conflictData: null,
   });
@@ -80,6 +81,7 @@ describe('SyncStatusComponent', () => {
   const archiveRemoteFocusConflict = vi.fn();
   const readFocusSessionById = vi.fn();
   const getProjectsWithCurrentData = vi.fn((): unknown[] => []);
+  const triggerVersionReload = vi.fn().mockResolvedValue(undefined);
   const buildLocalBlob = vi.fn(async () => ({
     payload: {},
     blob: new Blob(['{}'], { type: 'application/json' }),
@@ -150,6 +152,7 @@ describe('SyncStatusComponent', () => {
     readFocusSessionById.mockResolvedValue({ ok: true, value: { id: 'focus-session-1', userId: 'user-1', startedAt: '2026-06-18T00:00:00.000Z', endedAt: null, updatedAt: '2026-06-18T00:01:00.000Z', snapshot: { version: 7, entries: [], focusMode: true, isDockExpanded: true, muteWaitTone: false, session: {}, dailySlots: [], suspendChainRootTaskId: null, suspendRecommendationLocked: false, pendingDecision: null, dailyResetDate: '2026-06-18', savedAt: '2026-06-18T00:01:00.000Z' } } });
     getProjectsWithCurrentData.mockReset();
     getProjectsWithCurrentData.mockReturnValue([]);
+    triggerVersionReload.mockClear();
     buildLocalBlob.mockReset();
     buildLocalBlob.mockResolvedValue({ payload: {}, blob: new Blob(['{}'], { type: 'application/json' }), deferredCloudUserState: false });
 
@@ -187,6 +190,7 @@ describe('SyncStatusComponent', () => {
           },
         },
         { provide: LoggerService, useValue: { error: vi.fn(), warn: vi.fn() } },
+        { provide: AppLifecycleReloadCoordinator, useValue: { triggerVersionReload } },
       ],
     }).compileComponents();
 
@@ -301,6 +305,40 @@ describe('SyncStatusComponent', () => {
     embeddedFixture.destroy();
   });
 
+  it('asks a logged-in user with an old protocol to update instead of showing a generic cloud pause', async () => {
+    const embeddedFixture = TestBed.createComponent(SyncStatusComponent);
+    (embeddedFixture.componentInstance as unknown as { embedded: ReturnType<typeof signal<boolean>> }).embedded = signal(true);
+    syncState.update(state => ({ ...state, cloudSyncPausedReason: 'upgrade-required' }));
+    embeddedFixture.detectChanges();
+
+    const text = embeddedFixture.nativeElement.textContent as string;
+    expect(text).not.toContain('登录后继续');
+    expect(text).not.toContain('云同步暂停');
+    expect(text).toContain('需要更新应用');
+    expect(embeddedFixture.componentInstance.detailedStatus()).toBe('需要更新应用');
+    expect(embeddedFixture.componentInstance.statusDotClass()).toBe('bg-amber-500');
+
+    const cta = embeddedFixture.nativeElement.querySelector('[data-testid=sync-update-required-cta]') as HTMLButtonElement | null;
+    expect(cta).not.toBeNull();
+    cta!.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(triggerVersionReload).toHaveBeenCalledOnce();
+    embeddedFixture.destroy();
+  });
+  it('keeps the login copy for a logged-out user even if an upgrade reason is retained', () => {
+    const embeddedFixture = TestBed.createComponent(SyncStatusComponent);
+    (embeddedFixture.componentInstance as unknown as { embedded: ReturnType<typeof signal<boolean>> }).embedded = signal(true);
+    currentUserId.set(null);
+    syncState.update(state => ({ ...state, cloudSyncPausedReason: 'upgrade-required' }));
+    embeddedFixture.detectChanges();
+
+    const text = embeddedFixture.nativeElement.textContent as string;
+    expect(text).toContain('登录后继续');
+    expect(text).not.toContain('需要更新应用');
+    expect(embeddedFixture.nativeElement.querySelector('[data-testid=sync-update-required-cta]')).toBeNull();
+    embeddedFixture.destroy();
+  });
   it('网络已恢复但云端会话不可用时应显示本地可用而非连接中断', () => {
     const embeddedFixture = TestBed.createComponent(SyncStatusComponent);
     (embeddedFixture.componentInstance as unknown as { embedded: ReturnType<typeof signal<boolean>> }).embedded = signal(true);
@@ -373,7 +411,7 @@ describe('SyncStatusComponent', () => {
     expect(component.pendingClearTimer).toBeNull();
   });
 
-  it('legacy review 必须从安全包导出，而不是伪装成队列逃生文件', async () => {
+  it('legacy review 导出单一完整恢复包，不生成队列专用第二文件', async () => {
     legacyReviewCount.set(2);
     fixture.componentInstance.isExpanded.set(true);
     fixture.detectChanges();
@@ -383,7 +421,7 @@ describe('SyncStatusComponent', () => {
       '[data-testid="sync-status-export-safety-package-legacy-review"]',
     ) as HTMLButtonElement | null;
     expect(safetyExport).not.toBeNull();
-    expect(native.textContent).toContain('导出安全包');
+    expect(native.textContent).toContain('导出完整恢复包');
     expect(native.textContent).toContain('旧版离线同步项待核对');
 
     const project = { id: 'project-1' };
@@ -393,6 +431,7 @@ describe('SyncStatusComponent', () => {
     expect(buildLocalBlob).toHaveBeenCalledWith([project], expect.objectContaining({
       autoBackupEnabled: false,
     }));
+    expect(actionQueueMock.downloadEscapeExport).not.toHaveBeenCalled();
   });
 
   it('冻结状态不能把队列镜像误报为仅在内存中', () => {
@@ -456,7 +495,7 @@ describe('SyncStatusComponent', () => {
     expect(deadLetters()).toEqual([item]);
   });
 
-  it('远端较新的 Focus 快照应标记为保留冲突并导出完整队列，而非误报丢数据', () => {
+  it('远端较新的 Focus 快照应标记为保留冲突并导出完整队列，而非误报丢数据', async () => {
     const embeddedFixture = TestBed.createComponent(SyncStatusComponent);
     (embeddedFixture.componentInstance as unknown as { embedded: ReturnType<typeof signal<boolean>> }).embedded = signal(true);
     deadLetters.set([createDeadLetter(
@@ -479,12 +518,13 @@ describe('SyncStatusComponent', () => {
     expect(embeddedFixture.nativeElement.querySelector('button[title="重试"]')).toBeNull();
     expect(exportButton).not.toBeNull();
 
-    exportButton!.click();
-    expect(actionQueueMock.downloadEscapeExport).toHaveBeenCalledOnce();
+    await embeddedFixture.componentInstance.exportSafetyPackage();
+    expect(buildLocalBlob).toHaveBeenCalledOnce();
+    expect(actionQueueMock.downloadEscapeExport).not.toHaveBeenCalled();
     expect(deadLetters()[0].action.lastError).toContain('本地变更已保留');
   });
 
-  it.each([false, true])('完整与紧凑展开面板保留冲突解释和完整队列导出 (compact=%s)', compact => {
+  it.each([false, true])('完整与紧凑展开面板保留冲突解释和单一完整恢复导出 (compact=%s)', async compact => {
     (fixture.componentInstance as unknown as { compact: ReturnType<typeof signal<boolean>> }).compact = signal(compact);
     fixture.componentInstance.isExpanded.set(true);
     fixture.componentInstance.showDeadLetters.set(true);
@@ -492,18 +532,23 @@ describe('SyncStatusComponent', () => {
       createDeadLetter('focus-session', 'FOCUS_CONSOLE_SAVE_FAILED | 远端专注会话已更新，本地变更已保留等待处理'),
       createDeadLetter('project', 'remote permission denied'),
     ]);
+    const project = { id: 'project-1' };
+    getProjectsWithCurrentData.mockReturnValueOnce([project]);
     fixture.detectChanges();
     expect(fixture.nativeElement.textContent).toContain('云端已有较新专注快照');
     const blocked = fixture.nativeElement.querySelector('button[title="云端较新，请先导出核对"]') as HTMLButtonElement;
     expect(blocked.disabled).toBe(true);
     expect(fixture.nativeElement.querySelector('button[title="重试"]')).not.toBeNull();
+    expect(fixture.nativeElement.textContent).not.toContain('仅队列材料');
     const exportButton = fixture.nativeElement.querySelector('[data-testid="sync-status-export-full-panel"]') as HTMLButtonElement;
-    exportButton.click();
-    expect(actionQueueMock.downloadEscapeExport).toHaveBeenCalledOnce();
+    await fixture.componentInstance.exportSafetyPackage();
+    expect(buildLocalBlob).toHaveBeenCalledOnce();
+    expect(buildLocalBlob).toHaveBeenCalledWith([project], expect.objectContaining({ autoBackupEnabled: false }));
+    expect(actionQueueMock.downloadEscapeExport).not.toHaveBeenCalled();
     expect(deadLetters()).toHaveLength(2);
   });
 
-  it('普通死信仍保留严重告警、完整队列导出和显式重试入口', () => {
+  it('普通死信仍保留严重告警、完整恢复包和显式重试入口', () => {
     const embeddedFixture = TestBed.createComponent(SyncStatusComponent);
     (embeddedFixture.componentInstance as unknown as { embedded: ReturnType<typeof signal<boolean>> }).embedded = signal(true);
     deadLetters.set([createDeadLetter('project', 'remote permission denied')]);
@@ -512,7 +557,8 @@ describe('SyncStatusComponent', () => {
 
     const text = embeddedFixture.nativeElement.textContent as string;
     expect(embeddedFixture.componentInstance.isCriticalState()).toBe(true);
-    expect(text).toContain('1 个操作失败，请先导出队列材料（不含待核对/冲突）与安全包核对');
+    expect(text).toContain('1 个操作失败，请先导出完整恢复包核对');
+    expect(text).not.toContain('仅队列材料');
     expect(embeddedFixture.nativeElement.querySelector('button[title="重试"]')).not.toBeNull();
     expect(embeddedFixture.nativeElement.querySelector('[data-testid="sync-status-export-pending"]')).not.toBeNull();
   });
@@ -528,7 +574,7 @@ describe('SyncStatusComponent', () => {
     expect(embeddedFixture.componentInstance.queueFreezeStatusText()).toContain('队列持久化状态尚未确认');
     expect(embeddedFixture.nativeElement.textContent).toContain('队列已暂停写入');
     expect(embeddedFixture.nativeElement.textContent).not.toContain('quota exceeded while saving local outbox');
-    expect(embeddedFixture.nativeElement.textContent).toContain('导出待同步队列材料');
+    expect(embeddedFixture.nativeElement.textContent).toContain('完整恢复包');
   });
 
   it.each([false, true])('retained Focus snapshots cannot be discarded in sidebar embedded=%s', embedded => {
@@ -552,8 +598,8 @@ describe('SyncStatusComponent', () => {
     expect(actionQueueMock.clearDeadLetterQueue).not.toHaveBeenCalled();
     view.componentInstance.retryDeadLetter(ordinary.action.id);
     view.componentInstance.dismissDeadLetter(ordinary.action.id);
-    expect(actionQueueMock.retryDeadLetter).toHaveBeenCalledWith(ordinary.action.id);
-    expect(actionQueueMock.dismissDeadLetter).toHaveBeenCalledWith(ordinary.action.id);
+    expect(actionQueueMock.retryDeadLetter).toHaveBeenCalledWith(ordinary.action.id, ordinary);
+    expect(actionQueueMock.dismissDeadLetter).toHaveBeenCalledWith(ordinary.action.id, ordinary);
     view.destroy();
   });
 
@@ -702,4 +748,15 @@ describe('SyncStatusComponent', () => {
 
     expect(emitSpy).toHaveBeenCalledTimes(1);
   });
+  it('retains the observed row witness when a retry is refused and never reports success', async () => {
+    const item = createDeadLetter('project', 'network failed');
+    deadLetters.set([item]);
+    actionQueueMock.retryDeadLetter.mockResolvedValueOnce(false);
+    await fixture.componentInstance.retryDeadLetter(item.action.id, item);
+    expect(actionQueueMock.retryDeadLetter).toHaveBeenCalledWith(item.action.id, item);
+    expect(TestBed.inject(ToastService).warning).toHaveBeenCalledWith('未能重试', '失败记录已保留');
+    expect(TestBed.inject(ToastService).success).not.toHaveBeenCalled();
+    expect(deadLetters()).toEqual([item]);
+  });
+
 });

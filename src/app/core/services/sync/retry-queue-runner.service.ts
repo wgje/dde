@@ -31,7 +31,10 @@ import { RetryQueueUnknownOutcomeFenceController } from './retry-queue-unknown-o
 import { createRetryQueueSliceRuntime } from './retry-queue-slice-runtime.factory';
 import { logRetryQueueTerminalPreflightRemoval } from './retry-queue-preflight-logging.helpers';
 import { pushRetryQueueItem } from './retry-queue-item-dispatch.helpers';
-import { persistTerminalRetryQueueRemoval } from './retry-queue-runner-apply-result.helpers';
+import {
+  persistTerminalRetryQueueRemoval,
+  settleRecoverableRetryQueuePause,
+} from './retry-queue-runner-apply-result.helpers';
 import { RetryQueueRunnerFinalizationController } from './retry-queue-runner-finalization.controller';
 import { RetryQueueRunnerSuccessController } from './retry-queue-runner-success.controller';
 import { RetryQueueRunnerLifecycleController } from './retry-queue-runner-lifecycle.controller';
@@ -571,19 +574,15 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
       browserSuspendedNow: !success && isBrowserNetworkSuspendedWindow(),
       serverPressure,
     });
-    if (
-      retryAttempt.kind === 'deferred-browser-suspension' ||
-      retryAttempt.kind === 'deferred-server-pressure'
-    ) {
-      runtime.stoppedByBudget = true;
-      return 'break';
-    }
+    const recoverablePause = settleRecoverableRetryQueuePause(runtime, item, success, retryAttempt);
+    if (recoverablePause) return recoverablePause;
     if (retryAttempt.kind === 'success') {
       return await this.handleSuccessfulQueueReplay(runtime, item);
     }
     if (retryAttempt.kind === 'terminal') {
       return await this.persistPermanentFailureTerminalAttempt(runtime, item);
     }
+    if (!('nextRetryCount' in retryAttempt)) { runtime.stoppedByBudget = true; return 'break'; }
     item.retryCount = retryAttempt.nextRetryCount;
     this.touchQueueState();
     if (retryAttempt.kind === 'retry-exhausted') {

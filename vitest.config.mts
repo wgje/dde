@@ -76,10 +76,11 @@ export default defineConfig({
     pool: 'threads',
     // Vitest 4：使用 top-level maxWorkers 替代 test.poolOptions
     maxWorkers,
-    // 隔离：共享 worker 减少初始化开销
-    isolate: false,
+    // Browser/Angular specs use file-local mocks and module singletons.
+    // Browser/Angular specs need isolated module caches and file-local mocks.
+    isolate: true,
     
-    // 减少隔离开销：文件间共享环境
+    // Files can run in parallel without sharing mutable module/global state.
     // 注意：需确保测试不互相污染状态
     fileParallelism: true,
     

@@ -12,6 +12,9 @@ import { SyncCoordinatorService } from '../../../services/sync-coordinator.servi
 import { ConflictAutoResolverService } from '../../../services/conflict-auto-resolver.service';
 import { LoggerService } from '../../../services/logger.service';
 import { ProjectStore } from '../../core/state/stores';
+import { ProjectStateService } from '../../../services/project-state.service';
+import { DisasterBackupService } from '../../../services/disaster-backup.service';
+import type { DeadLetterItem } from '../../../services/action-queue.types';
 import { captureConflictFingerprint } from '../../../services/project-operation-conflict-fingerprint';
 
 function createConflictRecord(remoteSnapshotFresh = false) {
@@ -82,7 +85,7 @@ describe('DashboardModalComponent conflict resolution', () => {
   const actionQueueMock = {
     queueSize: signal(0),
     deadLetterSize: signal(0),
-    deadLetterQueue: signal([]),
+    deadLetterQueue: signal<DeadLetterItem[]>([]),
     isProcessing: signal(false),
     processQueue: vi.fn().mockResolvedValue(undefined),
     retryDeadLetter: vi.fn(),
@@ -137,6 +140,9 @@ describe('DashboardModalComponent conflict resolution', () => {
     info: vi.fn(),
   };
 
+  const projectStateMock = { getProjectsWithCurrentData: vi.fn(() => []) };
+  const disasterBackupMock = { buildLocalBlob: vi.fn().mockResolvedValue({ blob: new Blob(['{}']), deferredCloudUserState: false }) };
+
   const loggerMock = {
     category: () => ({
       info: vi.fn(),
@@ -166,6 +172,8 @@ describe('DashboardModalComponent conflict resolution', () => {
         { provide: LoggerService, useValue: loggerMock },
         { provide: ConflictAutoResolverService, useClass: ConflictAutoResolverService, deps: [LoggerService] },
         { provide: ProjectStore, useValue: { getProject: vi.fn(() => undefined) } },
+        { provide: ProjectStateService, useValue: projectStateMock },
+        { provide: DisasterBackupService, useValue: disasterBackupMock },
       ],
     });
 
@@ -680,4 +688,25 @@ describe('DashboardModalComponent conflict resolution', () => {
       expect(component.hasIssues()).toBe(true);
     });
   });
+  it('does not announce a durable clear before asynchronous storage confirms it',()=>{
+    component.clearAllDeadLetters();expect(actionQueueMock.clearDeadLetterQueue).toHaveBeenCalled();
+    expect(toastMock.success).not.toHaveBeenCalled();
+  });
+  it('reports a refused dead-letter retry without announcing success',async()=>{
+    const item: DeadLetterItem = {
+      action: { id: 'synthetic', operationId: 'synthetic-operation', type: 'update',
+        entityType: 'project', entityId: 'project-1',
+        payload: { project: createConflictRecord(true).localProject, sourceUserId: 'user-1' }, timestamp: 1, retryCount: 1,
+        priority: 'normal', syncState: 'dead_letter' },
+      failedAt: '2026-12-06T00:00:00.000Z', reason: 'network failure',
+    };
+    actionQueueMock.deadLetterQueue.set([item]);
+    actionQueueMock.retryDeadLetter.mockResolvedValueOnce(false);
+    await component.retryDeadLetter('synthetic', item);
+    expect(actionQueueMock.retryDeadLetter).toHaveBeenCalledWith('synthetic', item);
+    expect(actionQueueMock.deadLetterQueue()).toEqual([item]);
+    expect(toastMock.warning).toHaveBeenCalledWith('未能重试','失败记录已保留');
+    expect(toastMock.success).not.toHaveBeenCalled();
+  });
+
 });

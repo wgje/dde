@@ -105,6 +105,9 @@ export class ConflictStorageService {
    */
   private _conflictCount = signal(0);
 
+  /** Monotonic publication guard: only the newest captured owner/fence may publish. */
+  private conflictCountRefreshGeneration = 0;
+
   /** 冲突数量（响应式） */
   readonly conflictCount = this._conflictCount.asReadonly();
 
@@ -142,8 +145,19 @@ export class ConflictStorageService {
    * 应在保存/删除冲突后调用
    */
   async refreshConflictCount(): Promise<void> {
+    const generation = ++this.conflictCountRefreshGeneration;
+    const ownerUserId = this.getCurrentOwnerUserId();
+    let authFence: string;
+    try {
+      authFence = this.authService.captureAuthIdentityFence();
+    } catch {
+      return;
+    }
     try {
       const count = await this.getConflictCount();
+      if (generation !== this.conflictCountRefreshGeneration
+        || this.getCurrentOwnerUserId() !== ownerUserId
+        || this.authService.captureAuthIdentityFence() !== authFence) return;
       this._conflictCount.set(count);
     } catch (e) {
       this.logger.warn('刷新冲突计数失败', e);

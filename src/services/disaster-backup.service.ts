@@ -44,7 +44,8 @@ import {
 import { DataSafetyAuditPersistence } from './data-safety-audit-persistence';
 import { AttachmentUploadOutboxService } from './attachment-upload-outbox.service';
 import { DisasterBackupLocalStateReader } from './disaster-backup-local-state.reader';
-import { SyncStateService } from '../core-bridge';
+import { canonicalDurableSnapshotProjects, canonicalize, durableSnapshotCursorFingerprints, retryFingerprints, type DurableBackupWitness } from './local-reload-checkpoint.helpers';
+import { SyncStateService, type RetryQueueItem } from '../core-bridge';
 import { FOCUS_CONFIG } from '../config/focus.config';
 import { isValidBlackBoxId, isValidBlackBoxProjectId } from './black-box-sync-push-uuid-guard';
 
@@ -205,6 +206,47 @@ export class DisasterBackupService {
     });
   }
 
+  /**
+   * Reads durable local evidence only (no cloud reads or writes): exact snapshot payload,
+   * durable RetryQueue items and sync cursor metadata for the reload gate.
+   */
+  async buildLocalReloadCheckpoint(
+    projects: Project[],
+    ownerUserId: string,
+  ): Promise<DurableBackupWitness> {
+    try {
+      const projectIds = new Set(projects.map(project => project.id));
+      const checkpoint = await this.localStateReader.readReloadCheckpointState(ownerUserId, projectIds);
+      const localState = checkpoint.localState;
+      const cursorRead = checkpoint.projectCursorRead;
+      const durableProjects = canonicalDurableSnapshotProjects(
+        localState.offlineSnapshot?.indexedDb ?? localState.offlineSnapshot?.localStorage ?? null,
+        ownerUserId,
+      );
+      const cursorRows = durableSnapshotCursorFingerprints(cursorRead?.rows);
+      const cursorOwnerBound = cursorRead !== null
+        && cursorRead.ownerUserId === ownerUserId
+        && sameStringSet(cursorRead.projectIds, [...projectIds].sort())
+        && cursorRows !== null
+        && cursorRead.missingProjectIds.every(projectId => projectIds.has(projectId)
+          && !Object.prototype.hasOwnProperty.call(cursorRows, projectId))
+        && new Set([...Object.keys(cursorRows), ...cursorRead.missingProjectIds]).size === projectIds.size;
+      const durableCursors = cursorOwnerBound ? cursorRows : null;
+      if (durableCursors !== null && cursorRead !== null) {
+        for (const projectId of cursorRead.missingProjectIds) durableCursors[projectId] = canonicalize(null);
+      }
+      return {
+        projects: durableProjects,
+        retryQueue: Array.isArray(localState.retryQueue)
+          ? retryFingerprints(localState.retryQueue as RetryQueueItem[])
+          : null,
+        cursors: durableCursors,
+        metadata: durableProjects !== null && cursorOwnerBound,
+      };
+    } catch {
+      return { projects: null, retryQueue: null, cursors: null, metadata: false };
+    }
+  }
   async buildLocalBlob(
     projects: Project[],
     options: LocalDisasterBackupOptions,
@@ -681,6 +723,10 @@ function projectBlackBoxRow(row: UnknownRecord): BackupBlackBoxEntry {
     snoozeUntil: snoozeUntil as string | null | undefined, snoozeCount: snoozeCount as number | undefined,
     deletedAt: deletedAt as string | null, focusMeta,
   };
+}
+
+function sameStringSet(left: string[], right: string[]): boolean {
+  return left.length === right.length && left.every((value, index) => value === right[index]);
 }
 
 function isRecord(value: unknown): value is UnknownRecord { return !!value && typeof value === 'object' && !Array.isArray(value); }

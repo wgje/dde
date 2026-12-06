@@ -1,4 +1,6 @@
 import { expect, it, vi } from 'vitest';
+import { TestBed } from '@angular/core/testing';
+import { AppLifecycleReloadCoordinator } from './app-lifecycle-reload.coordinator';
 
 import { APP_LIFECYCLE_CONFIG } from '../config';
 import type { AppLifecycleOrchestratorService } from './app-lifecycle-orchestrator.service';
@@ -14,7 +16,6 @@ interface AppLifecycleVersionPromptSpecContext {
   toast: () => {
     info: SpecMock;
   };
-  reloadViaForceClearCache: SpecMock;
 }
 
 function simulateLongBackgroundResume(): void {
@@ -60,11 +61,11 @@ export function registerAppLifecycleVersionPromptSpecs(
     const firstCall = context.toast().info.mock.calls[0];
     const action = firstCall[2].action;
 
-    // The force-clear-cache module is mocked in the root spec. Throwing here
-    // exercises triggerVersionReload's catch path and resets the suppression flag.
-    context.reloadViaForceClearCache.mockImplementationOnce(() => {
-      throw new Error('reload blocked');
-    });
+    // Normal version changes no longer clear caches. Fail the navigation seam
+    // instead so this still exercises the real coordinator's retry/reset path.
+    const coordinator = TestBed.inject(AppLifecycleReloadCoordinator);
+    vi.spyOn(coordinator as unknown as { reloadVersionPage(): void }, 'reloadVersionPage')
+      .mockImplementationOnce(() => { throw new Error('reload blocked'); });
 
     try {
       await action.onClick();

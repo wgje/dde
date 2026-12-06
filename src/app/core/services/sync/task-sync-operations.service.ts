@@ -2,7 +2,8 @@ import { Injectable, inject } from '@angular/core';
 import { FLOATING_TREE_CONFIG } from '../../../../config';
 import type { Task } from '../../../../models';
 import { LoggerService } from '../../../../services/logger.service';
-import type { TaskWriteIntent } from '../../../../services/sync-rpc-client.service';
+import type { SyncRpcResult, TaskWriteIntent } from '../../../../services/sync-rpc-client.service';
+import type { TaskStructureKeepChildrenRpcPayload, TaskStructureKeepChildrenRestoreRpcPayload } from '../../../../models/task-structure-keep-children-manifest';
 import type { RetryQueueUnknownOutcomeReconcileResult } from './retry-queue.types';
 import { TaskSyncDeleteService } from './task-sync-delete.service';
 import type {
@@ -91,6 +92,36 @@ export class TaskSyncOperationsService {
     operationId?: string,
   ): Promise<boolean> {
     return await this.deleteOps.deleteTask(taskId, projectId, sourceUserId, fromRetryQueue, baseUpdatedAt, operationId);
+  }
+
+  async readTaskStructureMembers(
+    projectId: string, taskIds: string[], operationId: string, abortSignal?: AbortSignal,
+  ): Promise<SyncRpcResult> {
+    return await this.deleteOps.readTaskStructureMembers(projectId, taskIds, operationId, abortSignal);
+  }
+
+  async applyTaskStructureKeepChildren(
+    payload: TaskStructureKeepChildrenRpcPayload, abortSignal?: AbortSignal,
+  ): Promise<SyncRpcResult> {
+    return await this.deleteOps.applyTaskStructureKeepChildren(payload, abortSignal);
+  }
+
+  async getTaskStructureOperation(operationId: string, abortSignal?: AbortSignal): Promise<SyncRpcResult> {
+    return await this.deleteOps.getTaskStructureOperation(operationId, abortSignal);
+  }
+
+  async getTaskStructureOperationForTask(
+    projectId: string,
+    deletedTaskId: string,
+    abortSignal?: AbortSignal,
+  ): Promise<SyncRpcResult> {
+    return await this.deleteOps.getTaskStructureOperationForTask(projectId, deletedTaskId, abortSignal);
+  }
+
+  async restoreTaskStructureOperation(
+    payload: TaskStructureKeepChildrenRestoreRpcPayload, abortSignal?: AbortSignal,
+  ): Promise<SyncRpcResult> {
+    return await this.deleteOps.restoreTaskStructureOperation(payload, abortSignal);
   }
 
   async softDeleteTasksBatch(

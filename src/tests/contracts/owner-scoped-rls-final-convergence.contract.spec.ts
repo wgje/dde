@@ -176,7 +176,12 @@ describe('owner-scoped RLS final convergence contract', () => {
     const marker = init.lastIndexOf(quotaMarker);
     expect(marker, 'quota convergence marker should exist').toBeGreaterThanOrEqual(0);
     expect(marker).toBeGreaterThan(init.indexOf("notify pgrst, 'reload schema';", init.lastIndexOf('-- final convergence: 20260729000000 widget black box action idempotency')));
-    expectReadOnlyTranscriptionUsage(init.slice(marker));
+    // Scope the uniqueness check to the quota convergence section itself. Later
+    // appended migration mirrors (for example the 110 structure manifest) legitimately
+    // emit their own notify statement after this section.
+    const quotaSegmentEnd = init.indexOf('-- source migration', marker + quotaMarker.length);
+    expect(quotaSegmentEnd, 'quota convergence segment should end before the next migration mirror').toBeGreaterThan(marker);
+    expectReadOnlyTranscriptionUsage(init.slice(marker, quotaSegmentEnd));
   });
 
   it('places the fresh-init purge policy drop after every historical create', () => {

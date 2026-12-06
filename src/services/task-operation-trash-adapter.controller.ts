@@ -11,7 +11,7 @@ interface DurableDeleteResultLike {
 
 interface DurableRestoreResultLike {
   saved: boolean;
-  blockedReason?: 'missing-deleted-meta';
+  blockedReason?: 'missing-deleted-meta' | 'structure-recovery-rejected';
   blockedTaskIds?: Set<string>;
 }
 

@@ -121,4 +121,15 @@ describe('TextTaskEditorSidecarDraftController', () => {
     expect(controller.finishAttentionSave(first, false)).toBe(false);
     expect(controller.attentionSaveState()).toBe('idle');
   });
+
+  it('does not turn task projection refreshes into successful save acknowledgements', () => {
+    const controller = new TextTaskEditorSidecarDraftController();
+    controller.finishPlannerSave(false);
+    const attention = controller.startAttentionSave();
+    controller.finishAttentionSave(attention, false);
+    controller.syncFromTask({ task: createTask({wait_minutes: 12}), persistedDraft: null, syncAttention: true });
+    expect(controller.plannerSaveState()).toBe('failed');
+    expect(controller.attentionSaveState()).toBe('failed');
+    expect(controller.localWaitMinutes()).toBe('12');
+  });
 });

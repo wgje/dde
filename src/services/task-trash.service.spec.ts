@@ -19,8 +19,57 @@ import { ParkingService } from './parking.service';
 import { TombstoneService } from '../core-bridge';
 import { Project, Task } from '../models';
 import { ProjectStateService } from './project-state.service';
+import { AuthService } from './auth.service';
 import { TaskRecordTrackingService } from './task-record-tracking.service';
+import { TaskStructureManifestRecoveryService } from './task-structure-manifest-recovery.service';
+import type { TaskStructureRestorePlan } from './task-structure-keep-children-plan';
 import { createDeferred, createProject, createTask } from './task-trash.service.spec-helpers';
+
+function crossDeviceFixture(): {
+  project: Project;
+  rootId: string;
+  childId: string;
+  connectionId: string;
+  plan: TaskStructureRestorePlan;
+} {
+  const rootId = crypto.randomUUID();
+  const childId = crypto.randomUUID();
+  const connectionId = crypto.randomUUID();
+  const deletedAt = '2026-12-07T10:00:00.000Z';
+  const root = createTask({
+    id: rootId, parentId: null, stage: null, order: 0, rank: 10000,
+    x: 0, y: 0, shortId: 'R', deletedAt, title: 'root', content: 'root body',
+  });
+  const child = createTask({
+    id: childId, parentId: null, stage: 1, order: 1, rank: 20000,
+    x: 10, y: 20, shortId: 'C', title: 'child', content: 'child body',
+  });
+  const project = createProject([root, child]);
+  project.id = crypto.randomUUID();
+  project.connections = [{
+    id: connectionId, source: rootId, target: childId,
+    title: 'keep relation title', description: 'keep relation description',
+    deletedAt, updatedAt: deletedAt,
+  }];
+  const plan: TaskStructureRestorePlan = {
+    version: 1, kind: 'keep-children-restore', projectId: project.id,
+    deletedTaskId: rootId, operationId: crypto.randomUUID(),
+    members: [
+      {
+        taskId: rootId,
+        pre: { parentId: null, stage: null, order: 0, rank: 10000, x: 0, y: 0, shortId: 'R', deletedAt, parkingMeta: null },
+        post: { parentId: null, stage: 1, order: 0, rank: 10000, x: 0, y: 0, shortId: 'R', deletedAt: null, parkingMeta: null },
+      },
+      {
+        taskId: childId,
+        pre: { parentId: null, stage: 1, order: 1, rank: 20000, x: 10, y: 20, shortId: 'C', deletedAt: null, parkingMeta: null },
+        post: { parentId: rootId, stage: 2, order: 1, rank: 20000, x: 10, y: 20, shortId: 'C', deletedAt: null, parkingMeta: null },
+      },
+    ],
+    connectionIds: [connectionId],
+  };
+  return { project, rootId, childId, connectionId, plan };
+}
 
 describe('TaskTrashService', () => {
   let service: TaskTrashService;
@@ -32,10 +81,19 @@ describe('TaskTrashService', () => {
   let recordAndUpdateCalls: number;
   let recordAndUpdate: ReturnType<typeof vi.fn>;
   let recordAndUpdateDurably: ReturnType<typeof vi.fn>;
+  let recordAndUpdateDurablyOptions: Record<string, unknown> | undefined;
+  let manifestRecovery: { loadRestorePlan: ReturnType<typeof vi.fn> };
+  let ownerGeneration: number;
+  let authUserId: string | null;
+  let authFence: string;
   
   beforeEach(() => {
     currentProject = null;
     recordAndUpdateCalls = 0;
+    recordAndUpdateDurablyOptions = undefined;
+    ownerGeneration = 1;
+    authUserId = null;
+    authFence = 'auth:none:0';
     
     const loggerMock = {
       info: vi.fn(),
@@ -55,6 +113,9 @@ describe('TaskTrashService', () => {
     const mockProjectState = {
       activeProject: () => currentProject,
       getTask: vi.fn((taskId: string) => currentProject?.tasks.find(t => t.id === taskId) ?? null),
+      captureActiveProjectOwner: () => ({ projectId: currentProject?.id ?? null, generation: ownerGeneration }),
+      isActiveProjectOwnerCurrent: (owner: { projectId: string | null; generation: number }) =>
+        owner.projectId === currentProject?.id && owner.generation === ownerGeneration,
     };
     
     recordAndUpdate = vi.fn((mutator: (p: Project) => Project) => {
@@ -71,13 +132,18 @@ describe('TaskTrashService', () => {
           currentProject = mutator(currentProject);
         }
       },
-      recordAndUpdateDurably: recordAndUpdateDurably = vi.fn(async (mutator: (p: Project) => Project) => {
+      recordAndUpdateDurably: recordAndUpdateDurably = vi.fn(async (
+        mutator: (p: Project) => Project,
+        options: Record<string, unknown> = {},
+      ) => {
+        recordAndUpdateDurablyOptions = options;
         if (currentProject) {
           currentProject = mutator(currentProject);
         }
         return true;
       }),
     };
+    manifestRecovery = { loadRestorePlan: vi.fn() };
 
     mockParkingService = {
       handleTaskSoftDelete: vi.fn(),
@@ -95,6 +161,11 @@ describe('TaskTrashService', () => {
         { provide: TaskRecordTrackingService, useValue: mockRecorder },
         { provide: ParkingService, useValue: mockParkingService },
         { provide: TombstoneService, useValue: mockTombstoneService },
+        { provide: AuthService, useValue: {
+          currentUserId: () => authUserId,
+          captureAuthIdentityFence: () => authFence,
+        } },
+        { provide: TaskStructureManifestRecoveryService, useValue: manifestRecovery },
       ],
     });
     
@@ -384,6 +455,26 @@ describe('TaskTrashService', () => {
       expect(currentProject.tasks).toHaveLength(0);
     });
 
+    it('permanent delete indexes a wide subtree once instead of rescanning every task', async () => {
+      const size = 400;
+      let parentReads = 0;
+      const tasks = Array.from({ length: size }, (_, index) => {
+        const task = createTask({ id: index === 0 ? 'root' : 'child-' + index,
+          deletedAt: index === 1 ? '2026-12-07T00:00:00.000Z' : null });
+        Object.defineProperty(task, 'parentId', {
+          enumerable: true,
+          get: () => { parentReads++; return index === 0 ? null : 'root'; },
+        });
+        return task;
+      });
+      currentProject = createProject(tasks);
+      const result = await service.permanentlyDeleteTaskDurably('root');
+      expect(result.saved).toBe(true);
+      expect(result.deletedTaskIds.size).toBe(size);
+      expect(currentProject.tasks).toHaveLength(0);
+      expect(parentReads).toBeLessThanOrEqual(size * 4);
+    });
+
     it('permanentlyDeleteTaskDurably 应等待本地持久化后移除任务', async () => {
       const task = createTask({ id: 'task-1' });
       currentProject = createProject([task]);
@@ -624,6 +715,182 @@ describe('TaskTrashService', () => {
       expect(result.restoredTaskIds).toEqual(new Set(['task-1']));
       expect(mockTombstoneService.clearLocalTombstones).not.toHaveBeenCalled();
       expect(currentProject.tasks.find(t => t.id === 'task-1')?.deletedAt).toBeTruthy();
+    });
+  });
+
+  describe('跨设备结构恢复', () => {
+    it('无本地收据时按服务端 manifest 恢复原拓扑并发出精确 outbox 计划', async () => {
+      const { project, rootId, childId, connectionId, plan } = crossDeviceFixture();
+      currentProject = project;
+      manifestRecovery.loadRestorePlan.mockResolvedValueOnce({
+        operationId: plan.operationId, projectId: project.id, deletedTaskId: rootId,
+        manifestDigest: 'c'.repeat(64), restorePlan: plan,
+      });
+
+      const result = await service.restoreTaskDurably(rootId);
+
+      expect(result.saved).toBe(true);
+      expect(result.restoredTaskIds).toEqual(new Set([rootId, childId]));
+      expect(result.restoredConnectionIds).toEqual([connectionId]);
+      expect(recordAndUpdateDurablyOptions).toMatchObject({
+        structureRestore: { operationId: plan.operationId, deletedTaskId: rootId },
+      });
+      expect(currentProject.tasks.find(task => task.id === rootId)).toMatchObject({
+        stage: 1, deletedAt: null, content: 'root body',
+      });
+      expect(currentProject.tasks.find(task => task.id === childId)).toMatchObject({
+        parentId: rootId, stage: 2, content: 'child body',
+      });
+      expect(currentProject.connections[0]).toMatchObject({
+        id: connectionId, deletedAt: null, title: 'keep relation title',
+        description: 'keep relation description',
+      });
+      expect(mockTombstoneService.clearLocalTombstones).toHaveBeenCalledWith(
+        project.id, [rootId, childId],
+      );
+    });
+
+    it('manifest 查询网络失败时保持回收站原样且不写 durable/outbox', async () => {
+      const { project, rootId } = crossDeviceFixture();
+      currentProject = project;
+      manifestRecovery.loadRestorePlan.mockRejectedValueOnce(new Error('network down'));
+
+      const result = await service.restoreTaskDurably(rootId);
+
+      expect(result.saved).toBe(false);
+      expect(result.blockedReason).toBe('structure-recovery-rejected');
+      expect(recordAndUpdateDurably).not.toHaveBeenCalled();
+      expect(mockTombstoneService.clearLocalTombstones).not.toHaveBeenCalled();
+      expect(currentProject.tasks.find(task => task.id === rootId)?.deletedAt).toBeTruthy();
+    });
+
+    it('manifest 不存在时拒绝恢复，不用当前拓扑猜造结构', async () => {
+      const { project, rootId } = crossDeviceFixture();
+      currentProject = project;
+      manifestRecovery.loadRestorePlan.mockResolvedValueOnce(null);
+
+      const result = await service.restoreTaskDurably(rootId);
+
+      expect(result.saved).toBe(false);
+      expect(result.blockedReason).toBe('missing-deleted-meta');
+      expect(result.blockedTaskIds).toEqual(new Set([rootId]));
+      expect(recordAndUpdateDurably).not.toHaveBeenCalled();
+    });
+
+    it('双击只允许一次 manifest 查询和一次 durable 恢复', async () => {
+      const { project, rootId, plan } = crossDeviceFixture();
+      currentProject = project;
+      const lookup = createDeferred<unknown>();
+      manifestRecovery.loadRestorePlan.mockReturnValueOnce(lookup.promise);
+
+      const first = service.restoreTaskDurably(rootId);
+      const second = await service.restoreTaskDurably(rootId);
+      expect(second.saved).toBe(false);
+      expect(manifestRecovery.loadRestorePlan).toHaveBeenCalledTimes(1);
+      expect(recordAndUpdateDurably).not.toHaveBeenCalled();
+
+      lookup.resolve({
+        operationId: plan.operationId, projectId: project.id, deletedTaskId: rootId,
+        manifestDigest: 'c'.repeat(64), restorePlan: plan,
+      });
+      expect((await first).saved).toBe(true);
+      expect(recordAndUpdateDurably).toHaveBeenCalledTimes(1);
+      expect(manifestRecovery.loadRestorePlan).toHaveBeenCalledTimes(1);
+    });
+
+    it('owner/auth incarnation changes isolate dedup while the old finally cannot release the new restore', async () => {
+      const { project, rootId } = crossDeviceFixture();
+      currentProject = project;
+      authUserId = 'owner-a';
+      authFence = 'auth:owner-a:1';
+      const oldLookup = createDeferred<unknown>();
+      const newLookup = createDeferred<unknown>();
+      manifestRecovery.loadRestorePlan
+        .mockReturnValueOnce(oldLookup.promise)
+        .mockReturnValueOnce(newLookup.promise);
+
+      const oldRestore = service.restoreTaskDurably(rootId);
+      authUserId = 'owner-b';
+      authFence = 'auth:owner-b:1';
+      ownerGeneration = 2;
+      const newRestore = service.restoreTaskDurably(rootId);
+
+      expect(manifestRecovery.loadRestorePlan).toHaveBeenCalledTimes(2);
+      oldLookup.resolve(null);
+      await oldRestore;
+
+      const blockedWhileNewRuns = await service.restoreTaskDurably(rootId);
+      expect(blockedWhileNewRuns.saved).toBe(false);
+      expect(manifestRecovery.loadRestorePlan).toHaveBeenCalledTimes(2);
+
+      newLookup.resolve(null);
+      await newRestore;
+      expect(recordAndUpdateDurably).not.toHaveBeenCalled();
+    });
+
+    it('manifest 返回期间 owner generation 变化时不得写本地或入队', async () => {
+      const { project, rootId, plan } = crossDeviceFixture();
+      currentProject = project;
+      manifestRecovery.loadRestorePlan.mockImplementationOnce(async () => {
+        ownerGeneration = 2;
+        return {
+          operationId: plan.operationId, projectId: project.id, deletedTaskId: rootId,
+          manifestDigest: 'c'.repeat(64), restorePlan: plan,
+        };
+      });
+
+      const result = await service.restoreTaskDurably(rootId);
+
+      expect(result.saved).toBe(false);
+      expect(result.blockedReason).toBe('structure-recovery-rejected');
+      expect(recordAndUpdateDurably).not.toHaveBeenCalled();
+      expect(currentProject.tasks.find(task => task.id === rootId)?.deletedAt).toBeTruthy();
+    });
+
+    it('查询后本地结构已移动时拒绝 stale plan', async () => {
+      const { project, rootId, childId, plan } = crossDeviceFixture();
+      currentProject = project;
+      manifestRecovery.loadRestorePlan.mockImplementationOnce(async () => {
+        currentProject = {
+          ...currentProject!,
+          tasks: currentProject!.tasks.map(task => task.id === childId
+            ? { ...task, parentId: crypto.randomUUID() } : task),
+        };
+        return {
+          operationId: plan.operationId, projectId: project.id, deletedTaskId: rootId,
+          manifestDigest: 'c'.repeat(64), restorePlan: plan,
+        };
+      });
+
+      const result = await service.restoreTaskDurably(rootId);
+
+      expect(result.saved).toBe(false);
+      expect(result.blockedReason).toBe('structure-recovery-rejected');
+      expect(currentProject.tasks.find(task => task.id === rootId)?.deletedAt).toBeTruthy();
+      expect(mockTombstoneService.clearLocalTombstones).not.toHaveBeenCalled();
+    });
+
+    it('查询后仅内容编辑时恢复结构并保留编辑内容', async () => {
+      const { project, rootId, childId, plan } = crossDeviceFixture();
+      currentProject = project;
+      manifestRecovery.loadRestorePlan.mockImplementationOnce(async () => {
+        currentProject = {
+          ...currentProject!,
+          tasks: currentProject!.tasks.map(task => task.id === childId
+            ? { ...task, content: 'edited after delete' } : task),
+        };
+        return {
+          operationId: plan.operationId, projectId: project.id, deletedTaskId: rootId,
+          manifestDigest: 'c'.repeat(64), restorePlan: plan,
+        };
+      });
+
+      const result = await service.restoreTaskDurably(rootId);
+
+      expect(result.saved).toBe(true);
+      expect(currentProject.tasks.find(task => task.id === childId)).toMatchObject({
+        parentId: rootId, content: 'edited after delete', deletedAt: null,
+      });
     });
   });
   

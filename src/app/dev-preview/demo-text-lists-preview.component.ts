@@ -27,7 +27,7 @@ import { SyncCoordinatorService } from '../../services/sync-coordinator.service'
  template:`<section class="text-lists-preview" aria-label="文本列表演示">
  @if(result()){<p role="status">{{result()}}</p>}
  @else if(state.startsWith('delete')){<app-text-delete-dialog [task]="memory.task()" [hasChildren]="state !== 'delete-single'" [keepChildren]="keepChildren()" (keepChildrenChange)="keepChildren.set($event)" (confirm)="result.set($event ? '已删除虚拟任务，保留子任务' : '已删除虚拟任务和子任务')" (cancel)="result.set('已取消删除')" />}
- @else if(state==='mobile-todo'){<app-mobile-todo-drawer (taskClick)="result.set('已定位：'+$event.title)" (centerOnNode)="result.set('已定位虚拟任务')" (createUnassigned)="create()" />}
+ @else if(state==='mobile-todo'||state==='mobile-todo-collapsed'){<app-mobile-todo-drawer (taskClick)="result.set('已定位：'+$event.title)" (centerOnNode)="result.set('已定位虚拟任务')" (createUnassigned)="create()" />}
  @else if(state.startsWith('unfinished')){<app-text-unfinished [isMobile]="state==='unfinished-mobile'" (jumpToTask)="result.set('已定位虚拟任务')" />}
  @else {<app-text-unassigned [isMobile]="state==='unassigned-mobile'" (taskClick)="result.set('已选择：'+$event.title)" (createUnassigned)="create()" />}
  </section>`,styles:[`:host{display:block}.text-lists-preview{position:relative;transform:translateZ(0);min-height:450px;padding:16px;background:var(--theme-bg,#f8fafc);border-radius:12px}`],
@@ -35,9 +35,10 @@ import { SyncCoordinatorService } from '../../services/sync-coordinator.service'
 export class DemoTextListsPreviewComponent implements AfterViewInit{
  @Input() state='unassigned';
  @ViewChild(TextUnassignedComponent) private unassigned?:TextUnassignedComponent;
+ @ViewChild(MobileTodoDrawerComponent) private mobileTodo?:MobileTodoDrawerComponent;
  readonly memory=inject(DemoTaskPreviewMemory);
  readonly result=signal('');readonly keepChildren=signal(false);
  constructor(){this.memory.addRelative(this.memory.task(),false);const first=this.memory.additionalTasks()[0];void this.memory.patch(first.id,{stage:null,title:'未分配的虚拟想法'});}
  create():void{this.memory.addRelative(this.memory.task(),false);const task=this.memory.additionalTasks().at(-1)!;void this.memory.patch(task.id,{stage:null,title:'刚创建的待分配任务'});}
- ngAfterViewInit():void{queueMicrotask(()=>{if(this.state==='unassigned-edit')void this.unassigned?.setEditingTask(this.memory.additionalTasks()[0].id,true);});}
+ ngAfterViewInit():void{queueMicrotask(()=>{if(this.state==='unassigned-edit')void this.unassigned?.setEditingTask(this.memory.additionalTasks()[0].id,true);if(this.state==='mobile-todo-collapsed'){this.mobileTodo?.isUnfinishedOpen.set(false);this.mobileTodo?.isUnassignedOpen.set(false);}});}
 }

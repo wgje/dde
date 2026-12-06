@@ -25,7 +25,8 @@ export type DeferredRetryReason =
   | 'server-pressure'
   | 'sync-rpc-unavailable'
   | 'focus-snapshot-reconciliation-pending'
-  | 'sync-replay-reconciliation-pending';
+  | 'sync-replay-reconciliation-pending'
+  | 'upgrade-required';
 
 const SERVER_PRESSURE_MESSAGE_FRAGMENTS = [
   'internal server error',
@@ -144,6 +145,12 @@ function readHttpStatus(error: QueueRetryError): number {
   return typeof rawStatus === 'number' ? rawStatus : Number(rawStatus);
 }
 
+/** Recoverable pause: the client bundle is older than the owner identity floor. */
+export function isUpgradeRequiredRetryError(error: QueueRetryError): boolean {
+  return error.details?.['reason'] === 'upgrade-required'
+    || ((error.code === 'UPGRADE_REQUIRED' || error.code === 'P0001')
+      && /^upgrade_required$/i.test(error.message.trim()));
+}
 export function isSyncRpcCapabilityRetryError(error: QueueRetryError): boolean {
   return error.details?.['reason'] === 'sync-rpc-unavailable'
     && error.details?.['deferred'] === true
@@ -210,6 +217,12 @@ export function resolveDeferredRetryDelay(error: QueueRetryError): number {
       : SYNC_CONFIG.POLLING_INTERVAL;
   }
 
+  if (isUpgradeRequiredRetryError(error)) {
+    // The bundle upgrade happens out of band (service-worker activation + reload);
+    // probing at the active poll interval avoids a hot loop without burning retries.
+    return SYNC_CONFIG.POLLING_ACTIVE_INTERVAL;
+  }
+
   if (isSyncRpcCapabilityRetryError(error) || isFocusSnapshotReconciliationRetryError(error)) {
     return QUEUE_CONFIG.RETRY_BASE_DELAY;
   }
@@ -240,6 +253,10 @@ export function describeDeferredRetryReason(
 
   if (isServerPressureRetryError(error)) {
     return 'server-pressure';
+  }
+
+  if (isUpgradeRequiredRetryError(error)) {
+    return 'upgrade-required';
   }
 
   if (isSyncRpcCapabilityRetryError(error)) {

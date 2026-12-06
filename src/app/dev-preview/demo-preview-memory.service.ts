@@ -103,14 +103,27 @@ export class DemoPreviewMemoryService {
   }
   resetRecoveryState(state: string): void {
     this.tasks.set([this.task('待恢复的演示任务', 'active', state !== 'restored'), this.task('已归档的演示任务', 'archived')]);
+    this.recoveryRejected.set(state === 'failed');
+    this.recoveryPending.set(false);
+    this.recoveryWait = null;
     this.toastMessage.set(state === 'restored' ? '演示任务已恢复到主视图，可刷新重新开始。' : '');
   }
   resetBlackBoxState(state: string): void {
     const entry = this.entry('记下一个想法，之后再处理');
     this.blackBoxEntries.set([{ ...entry, isRead: state === 'read' || state === 'completed', isCompleted: state === 'completed' }]);
   }
+  readonly recoveryRejected = signal(false);
+  readonly recoveryPending = signal(false);
+  private recoveryWait: Promise<void> | null = null;
   readonly canPublishUi = () => true;
-  async restoreTask(id: string): Promise<boolean> { return this.patchTask(id, { deletedAt: null }); }
+  setRecoveryPendingWait(wait: Promise<void> | null): void { this.recoveryWait = wait; }
+  holdRecoveryUntilResolved(): void { this.recoveryPending.set(true); }
+  releaseRecovery(): void { this.recoveryPending.set(false); }
+  async restoreTask(id: string): Promise<boolean> {
+    if (this.recoveryWait) await this.recoveryWait;
+    if (this.recoveryRejected()) throw new Error('development-preview-restore-rejected');
+    return this.patchTask(id, { deletedAt: null });
+  }
   async updateTaskStatus(id: string, status: Task['status']): Promise<boolean> { return this.patchTask(id, { status }); }
   private patchTask(id: string, patch: Partial<Task>): boolean {
     if (!this.tasks().some(task => task.id === id)) return false;

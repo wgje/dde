@@ -1,0 +1,33 @@
+{
+  "projectRef": "fkhihclpghmmtbbywvoj",
+  "database": "postgres",
+  "capturedAt": "2026-12-06T19:08:51.041014+00:00",
+  "ledgerCount": 219,
+  "maxVersion": "20261205045825",
+  "historicalCount": 218,
+  "historicalContentMd5": "3e0515943142744d1ae3b1a0b091299e",
+  "ledgerContentMd5": "0c457de21d935aef8354882a3c8b4a10",
+  "newRows": [
+    {
+      "version": "20261205045825",
+      "name": "routine_completion_event_identity_guard",
+      "statement_md5": "cf7e29966ed0cae0cce8022ef23c5d0f",
+      "statement_count": 1,
+      "joined_lf_sha256": "bd38c8e98d78d2f66f5c966208f8c4c5c7ea3598fd6e5e36978a8ff6d41e9615",
+      "statements_pg_array_sha256": "907a4310a7f7b55afb01a41370debd0706f1ce88c0304e081f6c5f56923a1c97"
+    }
+  ],
+  "sourceGitSha": "1b188d2e6d84f40e1849353e0348f0c5b9364129",
+  "productionWrites": 0,
+  "tool": "mcp__supabase.execute_sql",
+  "historicalLedgerFixture": "src/tests/fixtures/20261201-ledger-after-forward-plan.json",
+  "historicalLedgerSha256": "8693b8e7cae6109bbd439e2300a582ac81e866ad90229df2e0f0bf75c0c7cefb",
+  "historicalAliasesFixture": "src/tests/fixtures/20261201-aliases-after-forward-plan.json",
+  "historicalAliasesSha256": "2afddee9afcc892faca3e84876b2920efb10ae248f91f89ca0f7a8078fbdba4d",
+  "canonicalRowsSha256": "87CCBC50B428403A8887ED434145A7745594DFECE6532147014D0AD4BE2B1CD6",
+  "sourcePath": "supabase/migrations/20261205032000_routine_completion_event_identity_guard.sql",
+  "rawStatementsDownloaded": false,
+  "productionProof": false,
+  "aggregationQuery": "SELECT jsonb_build_object('capturedAt',clock_timestamp(),'database',current_database(),'ledgerCount',count(*),'maxVersion',max(version),'ledgerContentMd5',md5(string_agg(version||':'||coalesce(name,'')||':'||coalesce(md5(statements::text),'<null>'),E'\\n' ORDER BY version)),'historicalCount',count(*) FILTER(WHERE version <= '20261201061013'),'historicalContentMd5',md5(string_agg(version||':'||coalesce(name,'')||':'||coalesce(md5(statements::text),'<null>'),E'\\n' ORDER BY version) FILTER(WHERE version <= '20261201061013')),'newRows',jsonb_agg(jsonb_build_object('version',version,'name',name,'statement_md5',md5(statements::text),'statement_count',cardinality(statements)) ORDER BY version) FILTER(WHERE version > '20261201061013')) AS evidence FROM supabase_migrations.schema_migrations;",
+  "statementDigestQuery": "SELECT version,name,cardinality(statements) AS statement_count,md5(statements::text) AS statement_md5,octet_length(array_to_string(statements,E'\\n')) AS joined_bytes,encode(sha256(convert_to(array_to_string(statements,E'\\n'),'UTF8')),'hex') AS joined_lf_sha256,encode(sha256(convert_to(statements::text,'UTF8')),'hex') AS statements_pg_array_sha256 FROM supabase_migrations.schema_migrations WHERE version = '20261205045825';"
+}

@@ -108,6 +108,7 @@ export class FlowEventRegistrationService {
           this.link.openConnectionEditor(linkData.from, linkData.to, linkData.description || '', x, y, linkData.title || '', {
             isCrossTree: !!linkData?.isCrossTree,
             mode: 'preview',  // 移动端单击先进入预览模式，再次点击预览区域或同一关联块才进入编辑模式
+            connectionId: typeof linkData.connectionId === 'string' ? linkData.connectionId : undefined,
           });
         }
       } else {
@@ -117,6 +118,7 @@ export class FlowEventRegistrationService {
           this.link.openConnectionEditor(linkData.from, linkData.to, linkData.description || '', x, y, linkData.title || '', {
             isCrossTree: true,
             mode: 'preview',
+            connectionId: typeof linkData.connectionId === 'string' ? linkData.connectionId : undefined,
           });
         }
       }
@@ -174,7 +176,7 @@ export class FlowEventRegistrationService {
       // 移除 GoJS 中的临时连接线（实际数据由 store 管理）
       this.diagram.removeLink(gojsLink);
 
-      const { changedEnd, oldFromId, oldToId, newFromId, newToId } = relinkInfo;
+      const { changedEnd, oldFromId, oldToId, newFromId, newToId, connectionId } = relinkInfo;
 
       // GoJS 连接线已被移除：无论 store 变更结果是 success/cancelled/error 还是抛出异常，
       // 都必须从 store 重新渲染，否则失败路径会让原有连接线从画布上凭空消失（图/store 漂移）
@@ -194,14 +196,16 @@ export class FlowEventRegistrationService {
             await this.relinkService.handleParentChildRelinkToEnd(newFromId, oldToId, newToId);
           }
         } else if (linkType === 'cross-tree') {
-          // 跨树连接重连：删除旧连接，创建新连接
-          await this.relinkService.handleCrossTreeRelink(
-            oldFromId,
-            oldToId,
-            newFromId,
-            newToId,
-            changedEnd
-          );
+          // 跨树连接重连：按被拖动关系 ID 原地更新端点
+          if (connectionId) {
+            await this.relinkService.handleCrossTreeRelink(
+              oldFromId, oldToId, newFromId, newToId, changedEnd, connectionId,
+            );
+          } else {
+            await this.relinkService.handleCrossTreeRelink(
+              oldFromId, oldToId, newFromId, newToId, changedEnd,
+            );
+          }
         }
       } finally {
         refreshDiagram();

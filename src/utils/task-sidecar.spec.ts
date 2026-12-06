@@ -24,6 +24,24 @@ function createTask(overrides: Partial<Task> = {}): Task {
 }
 
 describe('buildTaskSidecarSummary', () => {
+  it('does not create a sidecar from parking or scheduling alone and preserves the source', () => {
+    const task = createTask({ expected_minutes: 25, wait_minutes: 10, cognitive_load: 'high',
+      parkingMeta: { state: 'parked', parkedAt: '2026-06-05T00:00:00Z',
+        lastVisitedAt: null, contextSnapshot: null, reminder: null, pinned: false } });
+    const before = structuredClone(task);
+    expect(buildTaskSidecarSummary(task).hasSignals).toBe(false);
+    expect(buildTaskSidecarSummary(task).badges).toEqual([]);
+    expect(task).toEqual(before);
+  });
+
+  it('keeps the same sidecar when independent parking and planning fields change', () => {
+    const task = createTask({ tags: ['需联调'] });
+    expect(buildTaskSidecarSummary({ ...task, expected_minutes: 45, wait_minutes: 15,
+      cognitive_load: 'high', parkingMeta: { state: 'parked', parkedAt: '2026-06-05T00:00:00Z',
+        lastVisitedAt: null, contextSnapshot: null, reminder: null, pinned: false } }))
+      .toEqual(buildTaskSidecarSummary(task));
+  });
+
   it('round-trips editable attention text while preserving matching existing item identity by text', () => {
     const meta: Task['attentionMeta'] = {
       items: [
@@ -139,7 +157,7 @@ describe('buildTaskSidecarSummary', () => {
       now: new Date('2026-06-05T08:00:00.000Z'),
     });
 
-    expect(summary.badges.map(badge => badge.label).slice(0, 3)).toEqual(['注意1', '注意2', '等待10m']);
+    expect(summary.badges.map(badge => badge.label).slice(0, 3)).toEqual(['注意1', '注意2']);
     expect(summary.tooltipLines.slice(0, 2)).toEqual([
       '注意1：Token 过期需刷新',
       '注意2：接口字段未冻结',
@@ -203,7 +221,6 @@ describe('buildTaskSidecarSummary', () => {
 
     const summary = buildTaskSidecarSummary(task, {
       knowledgeAnchorCount: 1,
-      isDocked: true,
       now: new Date('2026-06-05T08:00:00.000Z'),
     });
 
@@ -211,21 +228,13 @@ describe('buildTaskSidecarSummary', () => {
     expect(summary.riskCount).toBe(2);
     expect(summary.badges.map(badge => badge.label)).toEqual([
       '风险2',
-      '等待15m',
-      '高负荷',
-      '预计45m',
       '资料2',
-      '已停泊',
       '需联调',
       '待确认',
     ]);
     expect(summary.tooltipLines).toEqual([
       '风险：紧急优先级、已过期',
-      '等待：15 分钟',
-      '认知负荷：高',
-      '预计：45 分钟',
       '资料：2 个',
-      '状态：已停泊、已入坞',
       '标签：需联调、待确认',
     ]);
   });

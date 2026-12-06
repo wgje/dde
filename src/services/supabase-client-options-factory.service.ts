@@ -62,6 +62,9 @@ export class SupabaseClientOptionsFactoryService {
       auth: this.buildAuthClientOptions(supabaseUrl, authGeneration),
       global: {
         fetch: fetchHandler,
+        headers: {
+          'x-nanoflow-connection-identity': '2',
+        },
       },
       db: {
         schema: 'public' as const,

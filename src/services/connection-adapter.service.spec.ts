@@ -142,9 +142,16 @@ describe('ConnectionAdapterService', () => {
     it('删除连接成功后才显示成功提示', async () => {
       await expect(service.removeConnection('src-1', 'tgt-1')).resolves.toBe(true);
 
-      expect(taskOps.removeConnectionDurably).toHaveBeenCalledWith('src-1', 'tgt-1');
+      expect(taskOps.removeConnectionDurably).toHaveBeenCalledWith('src-1', 'tgt-1', undefined);
       expect(taskOps.removeConnection).not.toHaveBeenCalled();
       expect(toastService.success).toHaveBeenCalledWith('已删除关联', undefined, { duration: 3000 });
+    });
+
+    it('按关系 ID 删除时应原样转发 canonical relation id', async () => {
+      await expect(service.removeConnection('src-1', 'tgt-1', 'relation-a')).resolves.toBe(true);
+
+      expect(taskOps.removeConnectionDurably).toHaveBeenCalledWith('src-1', 'tgt-1', 'relation-a');
+      expect(taskOps.removeConnection).not.toHaveBeenCalled();
     });
 
     it('删除连接本地持久化失败时不显示成功提示', async () => {
@@ -178,7 +185,29 @@ describe('ConnectionAdapterService', () => {
     it('更新内容成功时才标记编辑态', async () => {
       await expect(service.updateConnectionContent('src-1', 'tgt-1', 'New Title', 'New desc')).resolves.toBe(true);
 
-      expect(taskOps.updateConnectionContentDurably).toHaveBeenCalledWith('src-1', 'tgt-1', 'New Title', 'New desc');
+      expect(taskOps.updateConnectionContentDurably).toHaveBeenCalledWith(
+        'src-1',
+        'tgt-1',
+        'New Title',
+        'New desc',
+        undefined,
+      );
+      expect(taskOps.updateConnectionContent).not.toHaveBeenCalled();
+      expect(uiState.markEditing).toHaveBeenCalled();
+    });
+
+    it('按关系 ID 更新内容时应原样转发 canonical relation id', async () => {
+      await expect(
+        service.updateConnectionContent('src-1', 'tgt-1', 'New Title', 'New desc', 'relation-a'),
+      ).resolves.toBe(true);
+
+      expect(taskOps.updateConnectionContentDurably).toHaveBeenCalledWith(
+        'src-1',
+        'tgt-1',
+        'New Title',
+        'New desc',
+        'relation-a',
+      );
       expect(taskOps.updateConnectionContent).not.toHaveBeenCalled();
       expect(uiState.markEditing).toHaveBeenCalled();
     });

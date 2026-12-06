@@ -3,6 +3,8 @@ import type { LinkDataRef } from '../../../../models/flow-view-state';
 export interface FlowLinkDeleteRequest {
   fromKey: string;
   toKey: string;
+  /** 跨树关联的 canonical entity ID；旧 link 缺失时保持端点兼容路径。 */
+  connectionId?: string;
   isCrossTree: boolean;
 }
 
@@ -20,9 +22,11 @@ export function resolveFlowLinkDeleteRequest(
     return null;
   }
 
+  const connectionId = linkData?.['connectionId'];
   return {
     fromKey,
     toKey,
+    ...(typeof connectionId === 'string' && connectionId ? { connectionId } : {}),
     isCrossTree: linkData?.['isCrossTree'] === true,
   };
 }

@@ -14,6 +14,11 @@ function parseRegistry(source) {
   for (const match of source.matchAll(/widget\s*:\s*['"]([^'"]+)['"]\s*,\s*state\s*:\s*['"]([^'"]+)['"]/g)) {
     entries.push({ widget: match[1], state: match[2] });
   }
+  // A generated registry may use JSON-style object keys. Accept both forms so the
+  // contract verifies the rendered catalog instead of silently treating it as empty.
+  for (const match of source.matchAll(/"widget"\s*:\s*"([^"]+)"\s*,\s*"state"\s*:\s*"([^"]+)"/g)) {
+    entries.push({ widget: match[1], state: match[2] });
+  }
   for (const match of source.matchAll(/\.\.\.\[([^\]]+)\]\.map\(state\s*=>\s*\(\{\s*widget\s*:\s*['"]([^'"]+)['"]/g)) {
     for (const state of match[1].matchAll(/['"]([^'"]+)['"]/g)) entries.push({ widget: match[2], state: state[1] });
   }

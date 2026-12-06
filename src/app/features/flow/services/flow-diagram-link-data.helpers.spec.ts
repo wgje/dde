@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import type { Connection, Task } from '../../../../models';
 import {
   buildFlowLinkDataSeed,
-  createParentChildPairKeys,
   createStageNodeCount,
 } from './flow-diagram-link-data.helpers';
 
@@ -29,12 +28,6 @@ function task(id: string, options: Partial<Task> = {}): Task {
 }
 
 describe('flow diagram link data helpers', () => {
-  it('creates parent-child pair keys from all tasks', () => {
-    expect(createParentChildPairKeys([
-      task('root'),
-      task('child', { parentId: 'root' }),
-    ])).toEqual(new Set(['root->child']));
-  });
 
   it('counts only assigned visible task stages', () => {
     expect(createStageNodeCount([
@@ -66,7 +59,7 @@ describe('flow diagram link data helpers', () => {
     expect(seed.linkDataArray).toEqual([
       expect.objectContaining({ key: 'root-child', from: 'root', to: 'child', isCrossTree: false }),
       expect.objectContaining({
-        key: 'cross-root-related',
+        key: 'cross-visible-cross',
         from: 'root',
         to: 'related',
         isCrossTree: true,
@@ -74,8 +67,16 @@ describe('flow diagram link data helpers', () => {
         title: 'Visible',
         description: 'Keep',
       }),
+      expect.objectContaining({
+        key: 'cross-parent-child-duplicate',
+        connectionId: 'parent-child-duplicate',
+        from: 'root',
+        to: 'child',
+        isCrossTree: true,
+        title: 'Duplicate',
+      }),
     ]);
-    expect(seed.crossTreeLinksToStagger).toEqual([seed.linkDataArray[1]]);
+    expect(seed.crossTreeLinksToStagger).toEqual([seed.linkDataArray[1], seed.linkDataArray[2]]);
     expect(seed.taskStageMap).toEqual(new Map([
       ['root', 1],
       ['child', 2],
@@ -85,6 +86,80 @@ describe('flow diagram link data helpers', () => {
       [1, 1],
       [2, 2],
     ]));
+  });
+
+  it('renders explicit v2 and legacy relations beside a matching hierarchy edge without collapsing content', () => {
+    const root = task('root', { stage: 1 });
+    const child = task('child', { stage: 2, parentId: 'root' });
+    const connections: Connection[] = [
+      {
+        id: 'legacy-v1',
+        source: 'root',
+        target: 'child',
+        identityVersion: 1,
+        title: 'Legacy title',
+        description: 'Legacy body',
+      },
+      {
+        id: 'explicit-v2',
+        source: 'root',
+        target: 'child',
+        identityVersion: 2,
+        title: 'Explicit title',
+        description: 'Explicit body',
+      },
+    ];
+
+    const seed = buildFlowLinkDataSeed({
+      tasks: [root, child],
+      project: { connections },
+      tasksToShow: [root, child],
+      relationDisplay: { relationDisplayMode: 'all', focusedTaskId: null },
+    });
+
+    expect(seed.linkDataArray.map(link => link.key)).toEqual([
+      'root-child',
+      'cross-legacy-v1',
+      'cross-explicit-v2',
+    ]);
+    expect(seed.linkDataArray.filter(link => link.isCrossTree)).toEqual([
+      expect.objectContaining({
+        connectionId: 'legacy-v1',
+        title: 'Legacy title',
+        description: 'Legacy body',
+      }),
+      expect.objectContaining({
+        connectionId: 'explicit-v2',
+        title: 'Explicit title',
+        description: 'Explicit body',
+      }),
+    ]);
+    expect(seed.linkDataArray[0]).toMatchObject({ from: 'root', to: 'child', isCrossTree: false });
+  });
+
+  it('keeps distinct relations reachable when they share the same endpoint pair', () => {
+    const root = task('root', { stage: 1 });
+    const related = task('related', { stage: 2 });
+    const connections: Connection[] = [
+      { id: 'relation-a', source: 'root', target: 'related', title: '圈地关联' },
+      { id: 'relation-b', source: 'root', target: 'related', title: '后续关联' },
+      { id: 'relation-c', source: 'root', target: 'related', description: 'legacy content' },
+    ];
+
+    const seed = buildFlowLinkDataSeed({
+      tasks: [root, related],
+      project: { connections },
+      tasksToShow: [root, related],
+      relationDisplay: { relationDisplayMode: 'all', focusedTaskId: null },
+    });
+
+    expect(seed.linkDataArray.map(link => link.key)).toEqual([
+      'cross-relation-a',
+      'cross-relation-b',
+      'cross-relation-c',
+    ]);
+    expect(seed.linkDataArray.map(link => link.title)).toEqual(['圈地关联', '后续关联', '']);
+    expect(seed.linkDataArray.map(link => link.description)).toEqual(['', '', 'legacy content']);
   });
 
   it('filters cross-tree links by relation display mode', () => {
@@ -110,7 +185,7 @@ describe('flow diagram link data helpers', () => {
       relationDisplay: { relationDisplayMode: 'hidden', focusedTaskId: null },
     });
 
-    expect(seed.linkDataArray.map(link => link.key)).toEqual(['cross-focused-related']);
+    expect(seed.linkDataArray.map(link => link.key)).toEqual(['cross-focused-cross']);
     expect(hiddenSeed.linkDataArray).toEqual([]);
   });
 });

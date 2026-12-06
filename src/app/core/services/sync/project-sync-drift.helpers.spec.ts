@@ -60,6 +60,7 @@ describe('project sync drift helpers', () => {
 
 function taskRow(id: string, updatedAt: string, title: string): TaskRow {
   return {
+    structure_revision: 0,
     id,
     project_id: 'project-1',
     title,
@@ -99,6 +100,7 @@ function connectionRow(id: string, updatedAt: string): ConnectionRow {
     created_at: '2026-04-29T08:00:00.000Z',
     deleted_at: null,
     updated_at: updatedAt,
+    identity_version: 1,
   };
 }
 

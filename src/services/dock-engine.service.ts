@@ -85,6 +85,7 @@ export class DockEngineService {
   private readonly taskFlow = inject(DockTaskFlowService);
 
   private demoEnsureInFlight = false;
+  private demoEnsureGeneration = 0;
 
   /**
    * 持久化信号预期总数（与 persistenceDeps 内数组长度一对一对应）。
@@ -270,8 +271,12 @@ export class DockEngineService {
     if (!isDevelopmentDemoWorkspace() || owner !== null && owner !== AUTH_CONFIG.LOCAL_MODE_USER_ID) return;
     if (this.restoringSnapshot() || this.demoEnsureInFlight) return;
     if (hasSeededDemoFixture('dock.primary') && hasSeededDemoFixture('dock.backup')) return;
-    const isOwnerCurrent = () => isDevelopmentDemoWorkspace() && this.auth.currentUserId() === owner
-      && this.currentSnapshotUserId === AUTH_CONFIG.LOCAL_MODE_USER_ID;
+    const generation = this.demoEnsureGeneration;
+    const projectOwner = this.projectState.captureActiveProjectOwner();
+    const isCurrent = (): boolean => generation === this.demoEnsureGeneration
+      && isDevelopmentDemoWorkspace() && this.auth.currentUserId() === owner
+      && this.currentSnapshotUserId === AUTH_CONFIG.LOCAL_MODE_USER_ID && !this.restoringSnapshot()
+      && this.projectState.isActiveProjectOwnerCurrent(projectOwner);
     this.demoEnsureInFlight = true;
     try {
       const manifest = readDemoFixtureManifest();
@@ -282,6 +287,7 @@ export class DockEngineService {
       const secondary = seed.tasks.find(task => task.id === manifest.ids[DEMO_BACKUP_TASK_FIXTURE] && !task.deletedAt && task.status === 'active');
       if (!primary || !secondary) return;
       this.currentSnapshotUserId = AUTH_CONFIG.LOCAL_MODE_USER_ID;
+      if (!isCurrent()) return;
       const seedProjectId = seed.id;
       const createDemoEntry = async (task: typeof primary, lane: 'combo-select' | 'backup', load: 'high' | 'low', expectedMinutes: number): Promise<boolean> => {
         const options = {
@@ -290,14 +296,16 @@ export class DockEngineService {
           expectedMinutes,
           detail: task.content,
         };
-        if (!isOwnerCurrent()) return false;
-        const durable = await this.dockTask(task.id, lane, options);
-        if (!isOwnerCurrent()) return false;
-        if (durable) return true;
+        if (!isCurrent()) return false;
+        const docked = await this.dockTask(task.id, lane, options);
+        if (!isCurrent()) return false;
+        if (docked) return true;
 
         // Demo-only fallback: a transient snapshot/auth race must not hide the
         // visual example. Production and real-workspace paths never enter here.
-        if (this.entries().some(entry => entry.taskId === task.id)) return this.persistDockSnapshotNow(this.entries());
+        if (this.entries().some(entry => entry.taskId === task.id)) {
+          return await this.persistDockSnapshotNow(this.entries()) && isCurrent();
+        }
         const prepared = prepareDockTaskEntry({
           taskId: task.id,
           task,
@@ -311,21 +319,22 @@ export class DockEngineService {
         this.entries.update(entries => [...entries, prepared.entry]);
         this.rebalanceAutoZones();
         // Only durable persistence grants a receipt; memory fallback is retried on reload.
-        return this.persistDockSnapshotNow(this.entries());
+        return await this.persistDockSnapshotNow(this.entries()) && isCurrent();
       };
 
       if (!hasSeededDemoFixture('dock.primary')) {
-        if (await createDemoEntry(primary, 'combo-select', 'high', primary.expected_minutes ?? 25) && isOwnerCurrent()) markDemoFixtureSeeded('dock.primary');
+        if (await createDemoEntry(primary, 'combo-select', 'high', primary.expected_minutes ?? 25) && isCurrent()) markDemoFixtureSeeded('dock.primary');
       }
-      if (!isOwnerCurrent()) return;
+      if (!isCurrent()) return;
       if (!hasSeededDemoFixture('dock.backup')) {
-        if (await createDemoEntry(secondary, 'backup', 'low', secondary.expected_minutes ?? 15) && isOwnerCurrent()) markDemoFixtureSeeded('dock.backup');
+        if (await createDemoEntry(secondary, 'backup', 'low', secondary.expected_minutes ?? 15) && isCurrent()) markDemoFixtureSeeded('dock.backup');
       }
-      if (isOwnerCurrent()) this.dockExpanded.set(true);
+      if (isCurrent()) this.dockExpanded.set(true);
     } finally {
-      this.demoEnsureInFlight = false;
+      if (generation === this.demoEnsureGeneration) this.demoEnsureInFlight = false;
     }
   }
+
 
 
   // ---------------------------------------------------------------------------
@@ -789,6 +798,8 @@ export class DockEngineService {
   }
 
   reset(): void {
+    this.demoEnsureGeneration += 1;
+    this.demoEnsureInFlight = false;
     this.snapshotManager.reset();
   }
 

@@ -52,6 +52,35 @@ describe('RetryQueue durable conflict capture and notification', () => {
     expect(archive).toContain(OPERATION);
   });
 
+  it('captures connection endpoint identity conflicts without deleting the original relation', async () => {
+    const h = createHarness();
+    const local = createConnection('identity-local');
+    vi.mocked(h.handler.pushConnection).mockRejectedValue(new PermanentFailureError(
+      'Connection endpoint identity conflict',
+      Object.assign(new Error('remote endpoint identity occupied'), {
+        code: 'CONNECTION_ENDPOINT_IDENTITY_CONFLICT',
+        isRetryable: false,
+        details: 'connectionId=identity-local, remoteConnectionId=identity-remote, projectId=notification',
+      }),
+      { operation: 'pushConnection.endpointIdentityConflict', connectionId: local.id, projectId: h.project.id },
+    ));
+    h.service.add('connection', 'upsert', local, h.project.id, 'test-user', undefined, undefined, undefined, OPERATION);
+    const original = structuredClone(h.service.getItems()[0]);
+    h.setOnline(true);
+    await h.service.processQueueSlice({ maxItems: 1, maxDurationMs: 1000 });
+
+    const record = h.records.get(h.project.id)!;
+    expect(record.operationConflicts?.[0]).toMatchObject({
+      actionId: original.id,
+      operationId: OPERATION,
+      localEntity: local,
+      code: 'CONNECTION_ENDPOINT_IDENTITY_CONFLICT',
+      reason: 'identity-conflict',
+    });
+    expect(h.service.length).toBe(0);
+    expect(h.toastMock.warning).toHaveBeenCalledOnce();
+  });
+
   it('keeps the original pending operation without retry burn or success toast when durable conflict storage rejects it', async () => {
     const h = createHarness();
     h.storage.saveConflict.mockResolvedValue(false);

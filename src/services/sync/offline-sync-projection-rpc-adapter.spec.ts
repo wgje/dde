@@ -54,3 +54,29 @@ describe('offline-sync-projection-rpc-adapter', () => {
     })).resolves.toEqual({ applied: 0, skipped: 0 });
   });
 });
+
+it.each(['owner_user_id', 'ownerUserId', 'user_id', 'userId'])('does not relabel an explicitly foreign %s projection as the captured owner', async ownerField => {
+  const store = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: `projection-foreign-${ownerField}` });
+  await pullAndApplyOfflineSyncProjections({ ownerUserId: 'owner-a', store, transport: { fetchProjections: async () => [{
+    [ownerField]: 'owner-b', entity_type: 'task', entity_id: 'foreign-task', fields: { content: 'foreign private bytes' },
+    field_versions: {}, updated_at: '2026-12-06T00:00:00Z', version: 1,
+  }] } });
+  expect((await store.exportOwner('owner-a')).projections).toEqual([]);
+});
+it.each([null, '', 7, { userId: 'owner-a' }])('refuses malformed explicit owner binding %j instead of coercing or discarding it', async binding => {
+  const store = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: 'projection-malformed-owner' });
+  await pullAndApplyOfflineSyncProjections({ ownerUserId: 'owner-a', store, transport: { fetchProjections: async () => [{
+    owner_user_id: binding, entity_type: 'task', entity_id: 'foreign-task', fields: { content: 'must not publish' },
+    field_versions: {}, updated_at: '2026-12-06T00:00:00Z', version: 1,
+  }] } });
+  expect((await store.exportOwner('owner-a')).projections).toEqual([]);
+});
+
+it('keeps explicit matching bindings compatible but rejects conflicting owner aliases', async () => {
+  const store = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: 'projection-mixed-owner-bindings' });
+  await pullAndApplyOfflineSyncProjections({ ownerUserId: 'owner-a', store, transport: { fetchProjections: async () => [
+    { owner_user_id: 'owner-a', userId: 'owner-a', entity_type: 'task', entity_id: 'own', fields: { content: 'own' }, field_versions: {}, updated_at: '2026-12-06T00:00:00Z' },
+    { owner_user_id: 'owner-a', userId: 'owner-b', entity_type: 'task', entity_id: 'conflicting', fields: { content: 'foreign' }, field_versions: {}, updated_at: '2026-12-06T00:00:00Z' },
+  ] } });
+  expect((await store.exportOwner('owner-a')).projections.map(record => record.entityId)).toEqual(['own']);
+});

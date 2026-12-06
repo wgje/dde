@@ -560,30 +560,22 @@ describe('TaskMoveService', () => {
       expect(activeProject!.tasks.find(t => t.id === 't1')?.stage).toBe(2);
     });
 
-    it('改父节点时会清理旧父与新父重合的 shadow connection', async () => {
+    it('改父节点时按原 ID 保留端点重合的业务关系', async () => {
       const oldParent = createTask({ id: 'old-parent', stage: 1, rank: 1000 });
       const newParent = createTask({ id: 'new-parent', stage: 1, rank: 2000 });
       const child = createTask({ id: 'child', stage: 2, parentId: 'old-parent', rank: 1500 });
-      const shadowOld: Connection = { id: 'shadow-old', source: 'old-parent', target: 'child' };
-      const shadowNew: Connection = { id: 'shadow-new', source: 'new-parent', target: 'child' };
+      const oldRelation: Connection = { id: 'old-relation', source: 'old-parent', target: 'child', title: 'original' };
+      const newRelation: Connection = { id: 'new-relation', source: 'new-parent', target: 'child', title: 'independent' };
       const unrelated: Connection = { id: 'other', source: 'x', target: 'y' };
-      const originalConnections = [shadowOld, shadowNew, unrelated];
+      const originalConnections = [oldRelation, newRelation, unrelated];
+      const before = structuredClone(originalConnections);
 
       mockSubtreeOps.updateParentChildConnections.mockImplementation(
         (taskId: string, oldParentId: string | null, newParentId: string | null, connections: Connection[]) => {
           expect(taskId).toBe('child');
           expect(oldParentId).toBe('old-parent');
           expect(newParentId).toBe('new-parent');
-
-          return connections.map(connection => (
-            connection.target === 'child' && (connection.source === 'old-parent' || connection.source === 'new-parent')
-              ? {
-                  ...connection,
-                  deletedAt: '2026-04-22T00:00:00.000Z',
-                  updatedAt: '2026-04-22T00:00:00.000Z',
-                }
-              : connection
-          ));
+          return connections;
         }
       );
 
@@ -605,19 +597,9 @@ describe('TaskMoveService', () => {
         'new-parent',
         originalConnections,
       );
-      expect(activeProject!.connections).toEqual([
-        expect.objectContaining({
-          id: 'shadow-old',
-          deletedAt: '2026-04-22T00:00:00.000Z',
-          updatedAt: '2026-04-22T00:00:00.000Z',
-        }),
-        expect.objectContaining({
-          id: 'shadow-new',
-          deletedAt: '2026-04-22T00:00:00.000Z',
-          updatedAt: '2026-04-22T00:00:00.000Z',
-        }),
-        unrelated,
-      ]);
+      expect(activeProject!.connections).toEqual(before);
+      expect(activeProject!.connections.map(connection => connection.id))
+        .toEqual(['old-relation', 'new-relation', 'other']);
       expect(activeProject!.tasks.find(task => task.id === 'child')?.parentId).toBe('new-parent');
     });
 

@@ -56,6 +56,21 @@ describe('TextDeleteDialogComponent', () => {
     expect((fixture.nativeElement as HTMLElement).querySelector('[data-testid="keep-children-checkbox"]')).not.toBeNull();
   });
 
+  it('pending 时禁用确认与取消，并阻止重复提交', () => {
+    const confirmSpy = vi.spyOn(component.confirm, 'emit');
+    component.hasChildren = true;
+    component.keepChildren = true;
+    component.pending = true;
+    fixture.detectChanges();
+    const confirm = (fixture.nativeElement as HTMLElement).querySelector('[data-testid="confirm-delete-btn"]') as HTMLButtonElement;
+    const cancel = (fixture.nativeElement as HTMLElement).querySelector('[data-testid="cancel-delete-btn"]') as HTMLButtonElement;
+    expect(confirm.disabled).toBe(true);
+    expect(cancel.disabled).toBe(true);
+    expect(confirm.textContent).toContain('删除中');
+    confirm.click();
+    component.onConfirm();
+    expect(confirmSpy).not.toHaveBeenCalled();
+  });
   it('确认删除时应携带当前保留子任务选择', () => {
     const confirmSpy = vi.spyOn(component.confirm, 'emit');
     component.keepChildren = true;

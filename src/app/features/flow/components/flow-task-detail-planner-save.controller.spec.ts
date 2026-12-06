@@ -102,4 +102,41 @@ describe('FlowTaskDetailPlannerSaveController', () => {
 
     expect(controller.state()).toBe('idle');
   });
+
+  it('does not hide a failed field behind another successful field', async () => {
+    let finishExpected!: (saved: boolean) => void;
+    let finishWait!: (saved: boolean) => void;
+    const { controller } = createHarness();
+    const persist = controller.persist.bind(controller);
+    const expected = persist('task-a', () => new Promise(resolve => { finishExpected = resolve; }), 'expectedMinutes');
+    const waiting = persist('task-a', () => new Promise(resolve => { finishWait = resolve; }), 'waitMinutes');
+    finishExpected(false); await expected;
+    expect(controller.state()).toBe('failed');
+    finishWait(true); await waiting;
+    expect(controller.state()).toBe('failed');
+    await persist('task-a', async () => true, 'waitMinutes');
+    expect(controller.state()).toBe('failed');
+    await persist('task-a', async () => true, 'expectedMinutes');
+    expect(controller.state()).toBe('idle');
+  });
+  it('does not report idle while another field is still saving', async () => {
+    let finishExpected!: (saved: boolean) => void;
+    const { controller } = createHarness();
+    const persist = controller.persist.bind(controller);
+    const expected = persist('task-a', () => new Promise(resolve => { finishExpected = resolve; }), 'expectedMinutes');
+    await persist('task-a', async () => true, 'waitMinutes');
+    expect(controller.state()).toBe('saving');
+    finishExpected(true); await expected;
+    expect(controller.state()).toBe('idle');
+  });
+
+  it('rejects a pre-close same-task completion after reopening', async () => {
+    const {controller} = createHarness();
+    let finishOld!: (saved: boolean) => void; let finishFresh!: (saved: boolean) => void;
+    const old = controller.persist('task-a',()=>new Promise(resolve=>{finishOld=resolve;}),'expectedMinutes');
+    controller.setScope(null); controller.setScope('task-a');
+    const fresh = controller.persist('task-a',()=>new Promise(resolve=>{finishFresh=resolve;}),'expectedMinutes');
+    finishOld(false); await old; expect(controller.state()).toBe('saving');
+    finishFresh(true); await fresh; expect(controller.state()).toBe('idle');
+  });
 });

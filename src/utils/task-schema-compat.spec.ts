@@ -40,6 +40,16 @@ describe('task schema compatibility', () => {
     });
   });
 
+  it('strips structure_revision when an older schema lacks the migration column', () => {
+    const marked = markTaskCompletedAtColumnUnavailable({
+      code: '42703',
+      message: 'column tasks.structure_revision does not exist',
+    });
+
+    expect(marked).toBe(true);
+    expect(getCompatibleTaskSelectFields('id,title,structure_revision,content')).toBe('id,title,content');
+  });
+
   it('lets the existing completed_at marker also detect attention_meta compatibility errors', () => {
     const marked = markTaskCompletedAtColumnUnavailable({
       code: '42703',

@@ -31,6 +31,7 @@ import {
 interface OpenConnectionEditorOptions {
   isCrossTree: boolean;
   mode: ConnectionEditorMode;
+  connectionId?: string;
 }
 
 type TransientUiOwner = { projectId: string | null; generation: number };
@@ -160,10 +161,10 @@ export class FlowLinkService {
     isMobile: () => this.uiState.isMobile(),
     guardMutation: actionLabel => this.guardHintOnlyLinkMutation(actionLabel),
     getTask: taskId => this.projectState.getTask(taskId),
-    updateConnectionContent: (sourceId, targetId, title, description) =>
-      this.taskOps.connectionAdapter.updateConnectionContent(sourceId, targetId, title, description),
-    removeConnection: (sourceId, targetId) =>
-      this.taskOps.connectionAdapter.removeConnection(sourceId, targetId),
+    updateConnectionContent: (sourceId, targetId, title, description, connectionId) =>
+      this.taskOps.connectionAdapter.updateConnectionContent(sourceId, targetId, title, description, connectionId),
+    removeConnection: (sourceId, targetId, connectionId) =>
+      this.taskOps.connectionAdapter.removeConnection(sourceId, targetId, connectionId),
     detachTask: taskId => this.taskOps.detachTask(taskId),
     logger: this.logger,
     isDestroyed: () => this.isDestroyed,
@@ -513,10 +514,21 @@ export class FlowLinkService {
    * @param title 标题（外显内容）
    * @param description 描述（悬停显示）
    */
-  saveConnectionContent(sourceId: string, targetId: string, title: string, description: string): Promise<boolean> {
+  saveConnectionContent(
+    sourceId: string,
+    targetId: string,
+    title: string,
+    description: string,
+    connectionId?: string,
+  ): Promise<boolean> {
     this.syncTransientUiOwner();
     const current = this.connectionEditorData();
-    if (!current || current.sourceId !== sourceId || current.targetId !== targetId) return Promise.resolve(false);
+    if (
+      !current
+      || current.sourceId !== sourceId
+      || current.targetId !== targetId
+      || (connectionId && current.connectionId !== connectionId)
+    ) return Promise.resolve(false);
     return this.connectionEditor.saveContent(sourceId, targetId, title, description);
   }
   
@@ -626,6 +638,7 @@ export class FlowLinkService {
     const linkData = menu.link.data;
     const fromId = linkData.from as string;
     const toId = linkData.to as string;
+    const connectionId = typeof linkData.connectionId === 'string' ? linkData.connectionId : undefined;
     const title = (linkData.title as string) || '';
     const description = (linkData.description as string) || '';
     
@@ -633,6 +646,7 @@ export class FlowLinkService {
     this.openConnectionEditor(fromId, toId, description, menu.x, menu.y, title, {
       isCrossTree: true,
       mode: 'edit',
+      connectionId,
     });
   }
   
@@ -649,11 +663,13 @@ export class FlowLinkService {
     const linkData = menu.link.data;
     const fromId = linkData.from as string;
     const toId = linkData.to as string;
+    const connectionId = typeof linkData.connectionId === 'string' ? linkData.connectionId : undefined;
     
     this.transientUi.cancelActionMenu();
     this.openConnectionEditor(fromId, toId, '', menu.x, menu.y, '', {
       isCrossTree: false,
       mode: 'preview',
+      connectionId,
     });
   }
   
@@ -720,7 +736,7 @@ export class FlowLinkService {
     }
 
     for (const request of resolveCrossTreeDeleteRequests(selectedLinks)) {
-      await this.taskOps.connectionAdapter.removeConnection(request.fromKey, request.toKey);
+      await this.taskOps.connectionAdapter.removeConnection(request.fromKey, request.toKey, request.connectionId);
     }
   }
   
@@ -790,7 +806,11 @@ export class FlowLinkService {
   private async applyLinkDeleteRequest(request: FlowLinkDeleteRequest): Promise<FlowLinkDeleteRequest | null> {
     if (request.isCrossTree) {
       this.logger.info('删除跨树连接', { fromKey: request.fromKey, toKey: request.toKey });
-      const saved = await this.taskOps.connectionAdapter.removeConnection(request.fromKey, request.toKey);
+      const saved = await this.taskOps.connectionAdapter.removeConnection(
+        request.fromKey,
+        request.toKey,
+        request.connectionId,
+      );
       return saved ? request : null;
     }
 

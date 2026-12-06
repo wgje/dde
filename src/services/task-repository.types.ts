@@ -50,6 +50,7 @@ export interface ConnectionRow {
   deleted_at: string | null;
   created_at: string;
   updated_at: string;
+  identity_version?: 1 | 2;
 }
 
 /**

@@ -54,6 +54,8 @@ export class TextStageCardComponent {
   readonly taskTouchEnd = output<TouchEvent>();
   readonly taskTouchCancel = output<TouchEvent>();
   
+  canonicalTask(task: Task): Task { return this.projectState.getTask?.(task.id) ?? task; }
+
   getConnections(taskId: string) {
     return this.projectState.getTaskConnections(taskId);
   }

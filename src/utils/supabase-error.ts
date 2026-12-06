@@ -9,6 +9,19 @@ import { isBrowserNetworkSuspendedError } from './browser-network-suspension';
 /**
  * 增强的错误类型
  */
+/** Exact UPGRADE_REQUIRED token from the connection identity floor gate. */
+export function isUpgradeRequiredMessage(message: string | undefined): boolean {
+  return typeof message === 'string' && message.trim().toUpperCase() === 'UPGRADE_REQUIRED';
+}
+
+export function isUpgradeRequiredError(error: {
+  code?: unknown; message?: unknown; errorType?: unknown;
+} | null | undefined): boolean {
+  if (!error) return false;
+  if (error.errorType === 'UpgradeRequiredError') return true;
+  return isUpgradeRequiredMessage(typeof error.message === 'string' ? error.message : '')
+    && String(error.code ?? '') === 'P0001';
+}
 export interface EnhancedError extends Error {
   code?: string | number;
   status?: string | number;
@@ -131,6 +144,13 @@ function classifyNativeErrorMessage(error: Error): SupabaseErrorClassification |
 
 function enhanceErrorInstance(error: Error): EnhancedError {
   const enhanced = enhanceNativeError(error);
+  const nativeCode = String((error as { code?: unknown }).code ?? '');
+  if (nativeCode === 'P0001' && isUpgradeRequiredMessage(error.message)) {
+    enhanced.errorType = 'UpgradeRequiredError';
+    enhanced.isRetryable = false;
+    enhanced.details = (error as { details?: string }).details;
+    return enhanced;
+  }
   const classification = classifyNativeErrorMessage(error);
 
   if (classification) {
@@ -230,7 +250,12 @@ function classifyKnownSupabaseErrorName(
 
 function classifyPostgresBusinessError(message: string | undefined): SupabaseErrorClassification {
   const lowerMsg = typeof message === 'string' ? message.toLowerCase() : '';
-
+  if (isUpgradeRequiredMessage(message)) {
+    // Exact server gate: the owner floor moved to 2 and this bundle cannot send the
+    // v2 header. Keep the raw token as evidence; classification, not string sniffing,
+    // drives the recoverable pause.
+    return { message: 'UPGRADE_REQUIRED', errorType: 'UpgradeRequiredError' };
+  }
   if (lowerMsg.includes('version regression not allowed')) {
     return { message: '版本冲突：数据已被修改，请刷新后重试', errorType: 'VersionConflictError' };
   }

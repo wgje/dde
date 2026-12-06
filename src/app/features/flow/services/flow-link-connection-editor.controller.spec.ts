@@ -18,8 +18,9 @@ describe('FlowLinkConnectionEditorController', () => {
     targetId: string,
     title: string,
     description: string,
+    connectionId?: string,
   ) => Promise<boolean>>>;
-  let removeConnection: ReturnType<typeof vi.fn<(sourceId: string, targetId: string) => Promise<boolean>>>;
+  let removeConnection: ReturnType<typeof vi.fn<(sourceId: string, targetId: string, connectionId?: string) => Promise<boolean>>>;
   let detachTask: ReturnType<typeof vi.fn<(taskId: string) => Promise<boolean>>>;
   let ownerGeneration: number;
   let controller: FlowLinkConnectionEditorController;
@@ -35,8 +36,13 @@ describe('FlowLinkConnectionEditorController', () => {
       targetId: string,
       title: string,
       description: string,
+      connectionId?: string,
     ) => Promise<boolean>>().mockResolvedValue(true);
-    removeConnection = vi.fn<(sourceId: string, targetId: string) => Promise<boolean>>().mockResolvedValue(true);
+    removeConnection = vi.fn<(
+      sourceId: string,
+      targetId: string,
+      connectionId?: string,
+    ) => Promise<boolean>>().mockResolvedValue(true);
     detachTask = vi.fn<(taskId: string) => Promise<boolean>>().mockResolvedValue(true);
     ownerGeneration = 1;
 
@@ -104,7 +110,8 @@ describe('FlowLinkConnectionEditorController', () => {
       'source-task',
       'target-task',
       'New title',
-      'New description'
+      'New description',
+      'relation-a',
     );
     expect(connectionEditorData()).toMatchObject({
       title: 'New title',
@@ -241,6 +248,7 @@ describe('FlowLinkConnectionEditorController', () => {
       'target-task',
       'Second title',
       'Second description',
+      'relation-a',
     );
 
     secondSave.resolve(true);
@@ -260,8 +268,11 @@ describe('FlowLinkConnectionEditorController', () => {
       .mockReturnValueOnce(secondConnectionSave.promise)
       .mockReturnValueOnce(laterFirstConnectionSave.promise);
 
+    connectionEditorData.set(editor({ sourceId: 'source-a', targetId: 'target-a', connectionId: 'relation-a' }));
     const first = controller.saveContent('source-a', 'target-a', 'A1', 'A1 description');
+    connectionEditorData.set(editor({ sourceId: 'source-b', targetId: 'target-b', connectionId: 'relation-b' }));
     const second = controller.saveContent('source-b', 'target-b', 'B1', 'B1 description');
+    connectionEditorData.set(editor({ sourceId: 'source-a', targetId: 'target-a', connectionId: 'relation-a' }));
     const laterFirst = controller.saveContent('source-a', 'target-a', 'A2', 'A2 description');
 
     expect(updateConnectionContent).toHaveBeenCalledTimes(2);
@@ -271,6 +282,7 @@ describe('FlowLinkConnectionEditorController', () => {
       'target-a',
       'A1',
       'A1 description',
+      'relation-a',
     );
     expect(updateConnectionContent).toHaveBeenNthCalledWith(
       2,
@@ -278,6 +290,7 @@ describe('FlowLinkConnectionEditorController', () => {
       'target-b',
       'B1',
       'B1 description',
+      'relation-b',
     );
 
     secondConnectionSave.resolve(true);
@@ -294,6 +307,7 @@ describe('FlowLinkConnectionEditorController', () => {
       'target-a',
       'A2',
       'A2 description',
+      'relation-a',
     );
 
     laterFirstConnectionSave.resolve(true);
@@ -305,7 +319,7 @@ describe('FlowLinkConnectionEditorController', () => {
 
     await expect(controller.deleteCurrent()).resolves.toBe(true);
 
-    expect(removeConnection).toHaveBeenCalledWith('source-task', 'target-task');
+    expect(removeConnection).toHaveBeenCalledWith('source-task', 'target-task', 'relation-a');
     expect(detachTask).not.toHaveBeenCalled();
     expect(connectionEditorData()).toBeNull();
   });
@@ -466,6 +480,7 @@ function editor(overrides: Partial<ConnectionEditorData> = {}): ConnectionEditor
     description: 'Old description',
     isCrossTree: true,
     mode: 'preview',
+    connectionId: 'relation-a',
     x: 120,
     y: 220,
     ...overrides,

@@ -2,6 +2,12 @@ import type { Connection, Project, Task } from '../models';
 import type { EnqueueParams } from './action-queue.types';
 import type { TaskWriteIntent } from './sync-rpc-client.service';
 import { TRACKED_CONNECTION_FIELDS, TRACKED_TASK_FIELDS } from './task-record-tracking-fields';
+import {
+  buildTaskStructureKeepChildrenPlan,
+  buildTaskStructureRestorePlan,
+  type TaskStructureKeepChildrenPlan,
+  type TaskStructureRestorePlan,
+} from './task-structure-keep-children-plan';
 
 interface TaskRecordOutboxLogger {
   warn(message: string, data?: Record<string, unknown>): void;
@@ -19,6 +25,7 @@ export interface CollectTaskRecordTrackingOutboxActionsInput {
   beforeConnectionMap: Map<string, Connection>;
   sourceUserId: string | null | undefined;
   logger: TaskRecordOutboxLogger;
+  structureRestore?: TaskStructureRestorePlan;
 }
 
 export interface HasTaskRecordTrackingOutboxMutationsInput {
@@ -39,11 +46,126 @@ export function collectTaskRecordTrackingOutboxActions({
   beforeConnectionMap,
   sourceUserId,
   logger,
+  structureRestore,
 }: CollectTaskRecordTrackingOutboxActionsInput): EnqueueParams[] {
-  return [
+  const structural = collectStructuralOutboxActions(
+    project, beforeTaskMap, beforeConnectionMap, sourceUserId, logger, structureRestore,
+  );
+  const ordinary = [
     ...collectTaskOutboxActions(project, beforeTaskMap, sourceUserId, logger),
     ...collectConnectionOutboxActions(project, beforeConnectionMap, sourceUserId, logger),
-  ];
+  ].filter(action => !isCoveredOrdinaryAction(action, structural));
+  return [...structural.actions, ...ordinary];
+}
+
+interface StructuralOutboxResult {
+  actions: EnqueueParams[];
+  coveredTaskIds: Set<string>;
+  coveredConnectionIds: Set<string>;
+}
+
+function collectStructuralOutboxActions(
+  project: Project,
+  beforeTaskMap: Map<string, Task>,
+  beforeConnectionMap: Map<string, Connection>,
+  sourceUserId: string | null | undefined,
+  logger: TaskRecordOutboxLogger,
+  structureRestore?: TaskStructureRestorePlan,
+): StructuralOutboxResult {
+  const beforeProject: Project = {
+    ...project,
+    tasks: [...beforeTaskMap.values()],
+    connections: [...beforeConnectionMap.values()],
+  };
+  const actions: EnqueueParams[] = [];
+  const coveredTaskIds = new Set<string>();
+  const coveredConnectionIds = new Set<string>();
+
+  for (const task of project.tasks) {
+    const beforeTask = beforeTaskMap.get(task.id);
+    if (!beforeTask) continue;
+    const beforeReceipt = beforeTask.deletedMeta?.structureRecovery ?? null;
+    const afterReceipt = task.deletedMeta?.structureRecovery ?? null;
+
+    if (!beforeTask.deletedAt && !!task.deletedAt && !beforeReceipt && afterReceipt) {
+      let plan: TaskStructureKeepChildrenPlan | null;
+      try {
+        plan = buildTaskStructureKeepChildrenPlan({
+          beforeProject, afterProject: project, deletedTaskId: task.id,
+        });
+      } catch (error) {
+        logger.warn('keep-children outbox plan rejected', { projectId: project.id, taskId: task.id, error });
+        throw error;
+      }
+      if (!plan) continue;
+      coveredTaskIds.add(task.id);
+      for (const member of plan.members) coveredTaskIds.add(member.taskId);
+      for (const connectionId of plan.connectionIds) coveredConnectionIds.add(connectionId);
+      actions.push({
+        type: 'delete',
+        entityType: 'task',
+        entityId: task.id,
+        // Same-source binding: the 110 manifest is keyed by the local recovery
+        // receipt operation id. A regenerated queue id would orphan restore lookup.
+        operationId: afterReceipt.operationId,
+        payload: {
+          taskId: task.id,
+          projectId: project.id,
+          sourceUserId: sourceUserId ?? undefined,
+          baseUpdatedAt: beforeTask.updatedAt,
+          structureKeepChildren: plan,
+        },
+      });
+      continue;
+    }
+
+    const explicitRestore = structureRestore
+      && !beforeReceipt && !afterReceipt
+      && !!beforeTask.deletedAt && !task.deletedAt
+      && sameUuidIdentity(structureRestore.deletedTaskId, task.id)
+      ? structureRestore
+      : null;
+
+    if (!!beforeTask.deletedAt && !task.deletedAt
+      && ((beforeReceipt && !afterReceipt) || explicitRestore)) {
+      let plan: TaskStructureRestorePlan;
+      try {
+        plan = explicitRestore ?? buildTaskStructureRestorePlan({
+          beforeProject, afterProject: project, deletedTaskId: task.id,
+        });
+      } catch (error) {
+        logger.warn('keep-children restore outbox plan rejected', { projectId: project.id, taskId: task.id, error });
+        throw error;
+      }
+      for (const member of plan.members) coveredTaskIds.add(member.taskId);
+      for (const connectionId of plan.connectionIds) coveredConnectionIds.add(connectionId);
+      actions.push({
+        type: 'update',
+        entityType: 'task',
+        entityId: task.id,
+        payload: {
+          task,
+          projectId: project.id,
+          sourceUserId: sourceUserId ?? undefined,
+          writeIntent: 'task_structure_update',
+          structureRestore: plan,
+        },
+      });
+    }
+  }
+
+  return { actions, coveredTaskIds, coveredConnectionIds };
+}
+
+function isCoveredOrdinaryAction(action: EnqueueParams, structural: StructuralOutboxResult): boolean {
+  if (action.entityType === 'connection') {
+    return structural.coveredConnectionIds.has(action.entityId);
+  }
+  if (action.entityType !== 'task' || !structural.coveredTaskIds.has(action.entityId)) return false;
+  if (action.type === 'create') return false;
+  if (action.type === 'delete') return true;
+  const writeIntent = (action.payload as { writeIntent?: string }).writeIntent;
+  return writeIntent !== 'task_text_update' && writeIntent !== 'task_attachment_update';
 }
 
 export function buildTaskRecordTrackingTaskOutboxAction(
@@ -395,6 +517,11 @@ function createConnectionTombstone(connection: Connection): Connection {
     deletedAt,
     updatedAt: deletedAt,
   };
+}
+
+function sameUuidIdentity(left: string | null | undefined, right: string | null | undefined): boolean {
+  return typeof left === 'string' && typeof right === 'string'
+    && left.toLowerCase() === right.toLowerCase();
 }
 
 function stringArrayChanged(before?: string[], after?: string[]): boolean {

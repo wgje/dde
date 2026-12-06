@@ -1,6 +1,7 @@
 import type { Task } from '../models';
 import type {
-  ParkedTaskCacheSaveOptions,
+  ParkedTaskCacheCheckpointOptions,
+  ParkedTaskCacheCheckpointResult,
   ParkedTaskDeltaResult,
   ParkedTaskRemoval,
 } from '../core-bridge';
@@ -36,10 +37,11 @@ export interface ParkingDeltaSyncControllerOptions {
   setTask: (task: Task, projectId: string) => void;
   parkedTasks: () => Task[];
   findProjectId: (taskId: string) => string | null;
+  /** 返回严格 durable 结果时按 ACK 提交游标；返回 void 视为已确认（兼容旧装配） */
   saveParkedTasksCache: (ownerUserId: string, snapshot: {
     entries: Array<{ task: Task; projectId: string }>;
     cursor: string | null;
-  }, options?: ParkedTaskCacheSaveOptions) => Promise<void>;
+  }, options?: ParkedTaskCacheCheckpointOptions) => Promise<void | ParkedTaskCacheCheckpointResult>;
   getParkedCursor: () => string | null;
   setParkedCursor: (cursor: string | null) => void;
   getRecoveryTimer: () => ReturnType<typeof setTimeout> | null;
@@ -99,6 +101,8 @@ export class ParkingDeltaSyncController {
     await this.applyParkedDelta(
       delta,
       ownerUserId,
+      since,
+      generation,
       since === null && delta.isComplete,
     );
   }
@@ -134,6 +138,8 @@ export class ParkingDeltaSyncController {
   private async applyParkedDelta(
     delta: ParkedTaskDeltaResult,
     ownerUserId: string,
+    since: string | null,
+    generation: number,
     retireLegacyOwnerlessCache: boolean,
   ): Promise<void> {
     const hasChanges = delta.entries.length > 0 || delta.removedTaskIds.length > 0;
@@ -152,37 +158,31 @@ export class ParkingDeltaSyncController {
       }
     }
 
-    this.options.setParkedCursor(delta.nextCursor ?? this.options.getParkedCursor());
-
-    if (!hasChanges && !retireLegacyOwnerlessCache) {
+    const nextCursor = delta.nextCursor ?? since;
+    if (!hasChanges && nextCursor === since && !retireLegacyOwnerlessCache) {
       return;
     }
 
-    await this.saveParkedDeltaCacheSnapshot(ownerUserId, retireLegacyOwnerlessCache);
-  }
-
-  private async saveParkedDeltaCacheSnapshot(
-    ownerUserId: string,
-    retireLegacyOwnerlessCache: boolean,
-  ): Promise<void> {
-    // 增量结果回写缓存（覆盖式，数据量小）
-    const entries = buildParkedTaskCacheEntries(
-      this.options.parkedTasks(),
-      (taskId) => this.options.findProjectId(taskId)
-    );
-
+    // 候选游标随 entries 同一事务落盘；只有持久 ACK 后才提交内存游标。
     const snapshot = {
-      entries,
-      cursor: this.options.getParkedCursor(),
+      entries: buildParkedTaskCacheEntries(
+        this.options.parkedTasks(),
+        (taskId) => this.options.findProjectId(taskId),
+      ),
+      cursor: nextCursor,
+    };
+    const saveOptions: ParkedTaskCacheCheckpointOptions = {
+      isCurrent: () => !this.isParkedDeltaStale(generation, ownerUserId),
     };
     if (retireLegacyOwnerlessCache) {
-      await this.options.saveParkedTasksCache(ownerUserId, snapshot, {
-        retireLegacyOwnerlessCache: true,
-      });
-      return;
+      saveOptions.retireLegacyOwnerlessCache = true;
     }
 
-    await this.options.saveParkedTasksCache(ownerUserId, snapshot);
+    const result = await this.options.saveParkedTasksCache(ownerUserId, snapshot, saveOptions);
+    const acknowledged = result === undefined || result.status === 'saved';
+    if (acknowledged && !this.isParkedDeltaStale(generation, ownerUserId)) {
+      this.options.setParkedCursor(nextCursor);
+    }
   }
 
   /**

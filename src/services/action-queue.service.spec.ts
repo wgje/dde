@@ -491,7 +491,7 @@ describe('ActionQueueService', () => {
         type: 'delete',
         entityType: 'project',
         entityId: `proj-${Date.now()}`,
-        payload: { projectId: 'proj-1', userId: 'user-1' },
+        payload: { projectId: 'proj-1', userId: 'test-user' },
       });
       
       setNetworkStatus(true);

@@ -151,7 +151,8 @@ export class DataPreloaderService {
     return `    var headers = {
       'apikey': '${environment.supabaseAnonKey}',
       'Authorization': 'Bearer ' + authToken,
-      'Content-Type': 'application/json'
+      'Content-Type': 'application/json',
+      'x-nanoflow-connection-identity': '2'
     };
     var baseUrl = '${environment.supabaseUrl}/rest/v1';
 
@@ -159,7 +160,7 @@ export class DataPreloaderService {
     fetch(baseUrl + '/rpc/get_server_time', {
       method: 'POST',
       headers: headers
-    }).then(function(r) { return r.json(); }).then(function(data) {
+    }).then(function(r) { if (!r.ok) return null; return r.json(); }).then(function(data) {
       if (window.__PRELOADED_DATA__) {
         window.__PRELOADED_DATA__.serverTime = data;
       }
@@ -167,7 +168,7 @@ export class DataPreloaderService {
 
     fetch(baseUrl + '/projects?select=id,title,updated_at&deleted_at=is.null&order=updated_at.desc', {
       headers: headers
-    }).then(function(r) { return r.json(); }).then(function(data) {
+    }).then(function(r) { if (!r.ok) return null; return r.json(); }).then(function(data) {
       if (window.__PRELOADED_DATA__) {
         window.__PRELOADED_DATA__.projects = data;
       }

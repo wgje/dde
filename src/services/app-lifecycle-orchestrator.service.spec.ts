@@ -1,7 +1,7 @@
-import { describe, it, expect, beforeEach, afterEach, vi, type MockInstance } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { TestBed } from '@angular/core/testing';
-import * as forceClearCache from '../utils/force-clear-cache';
 import { AppLifecycleOrchestratorService } from './app-lifecycle-orchestrator.service';
+import { AppLifecycleReloadCoordinator } from './app-lifecycle-reload.coordinator';
 import { LoggerService } from './logger.service';
 import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
 import { ToastService } from './toast.service';
@@ -10,6 +10,8 @@ import { RealtimePollingService } from '../app/core/services/sync/realtime-polli
 import { SyncResumeCoordinatorService } from '../app/core/services/sync/sync-resume-coordinator.service';
 import { SessionManagerService } from '../app/core/services/sync/session-manager.service';
 import { SyncCoordinatorService } from './sync-coordinator.service';
+import { ProjectStateService } from './project-state.service';
+import { DisasterBackupService } from './disaster-backup.service';
 import { APP_LIFECYCLE_CONFIG } from '../config';
 import { FEATURE_FLAGS } from '../config/feature-flags.config';
 import { FocusStartupProbeService } from './focus-startup-probe.service';
@@ -22,10 +24,9 @@ import { registerAppLifecycleHeavyCompensationSpecs } from './app-lifecycle-orch
 import { registerAppLifecyclePendingPersistSpecs } from './app-lifecycle-orchestrator-pending-persist.spec-helpers';
 import { registerAppLifecycleResumeQueueSpecs } from './app-lifecycle-orchestrator-resume-queue.spec-helpers';
 
-const reloadViaForceClearCacheMock = vi.fn();
+const autoReloadPage = vi.fn();
 
 describe('AppLifecycleOrchestratorService', () => {
-  let reloadBoundarySpy: MockInstance<typeof forceClearCache.reloadViaForceClearCache>;
   let service: AppLifecycleOrchestratorService;
   let mockNetwork: { refresh: ReturnType<typeof vi.fn> };
   let mockSessionManager: {
@@ -42,7 +43,14 @@ describe('AppLifecycleOrchestratorService', () => {
     hasPendingGateWork: ReturnType<typeof vi.fn>;
   };
   let mockSyncCoordinator: {
+    beginReloadCheckpointBarrier: ReturnType<typeof vi.fn>;
     hasPendingLocalChanges: ReturnType<typeof vi.fn>;
+    captureReloadWitness: ReturnType<typeof vi.fn>;
+    persistRetryQueueForReload: ReturnType<typeof vi.fn>;
+    persistLocalSnapshotForReload: ReturnType<typeof vi.fn>;
+    readDurableQueueWitness: ReturnType<typeof vi.fn>;
+    isReloadWitnessStillCurrent: ReturnType<typeof vi.fn>;
+    isReloadWitnessStillCurrentAfterBarrierRelease: ReturnType<typeof vi.fn>;
     flushPendingPersistToCloud: ReturnType<typeof vi.fn>;
     refreshBlackBoxWatermarkIfNeeded: ReturnType<typeof vi.fn>;
   };
@@ -110,7 +118,27 @@ describe('AppLifecycleOrchestratorService', () => {
     };
 
     mockSyncCoordinator = {
+      beginReloadCheckpointBarrier: vi.fn(async () => ({
+        ownerUserId: 'user-1',
+        ownerFence: '1:user-1:',
+        release: vi.fn(async () => undefined),
+      })),
       hasPendingLocalChanges: vi.fn().mockReturnValue(false),
+      captureReloadWitness: vi.fn(async () => ({
+        ownerUserId: 'user-1',
+        ownerFence: '1:user-1:',
+        localChangeVersion: 1, inputEpoch: 0,
+        projects: '[]',
+        actionQueue: [],
+        retryQueue: [],
+        deadLetters: [],
+        cursors: {},
+      })),
+      persistRetryQueueForReload: vi.fn().mockResolvedValue(undefined),
+      persistLocalSnapshotForReload: vi.fn().mockResolvedValue(undefined),
+      readDurableQueueWitness: vi.fn(async () => ({ actionQueue: [], deadLetters: [] })),
+      isReloadWitnessStillCurrent: vi.fn().mockReturnValue(true),
+      isReloadWitnessStillCurrentAfterBarrierRelease: vi.fn().mockReturnValue(true),
       flushPendingPersistToCloud: vi.fn().mockResolvedValue(false),
       refreshBlackBoxWatermarkIfNeeded: vi.fn().mockResolvedValue({ skipped: true }),
     };
@@ -132,12 +160,6 @@ describe('AppLifecycleOrchestratorService', () => {
       captureMessage: vi.fn(),
     };
 
-    reloadViaForceClearCacheMock.mockReset();
-    // Other no-isolate specs may have imported the coordinator before this spec.
-    // Spy on the live reload boundary instead of replacing an already cached module.
-    reloadBoundarySpy = vi.spyOn(forceClearCache, 'reloadViaForceClearCache')
-      .mockImplementation(reloadViaForceClearCacheMock);
-
     mockLoggerCategory = {
       info: vi.fn(),
       warn: vi.fn(),
@@ -154,6 +176,8 @@ describe('AppLifecycleOrchestratorService', () => {
         { provide: SyncResumeCoordinatorService, useValue: mockSimpleSync },
         { provide: FocusStartupProbeService, useValue: mockFocusStartupProbe },
         { provide: SyncCoordinatorService, useValue: mockSyncCoordinator },
+        { provide: ProjectStateService, useValue: { getProjectsWithCurrentData: () => [], hasAuthoritativeProjectCatalog: () => true } },
+        { provide: DisasterBackupService, useValue: { buildLocalReloadCheckpoint: vi.fn(async () => ({ projects: '[]', retryQueue: [], cursors: {}, metadata: true })) } },
         { provide: SyncStateService, useValue: mockSyncState },
         { provide: ToastService, useValue: mockToast },
         // SwUpdate 由 angular/service-worker 提供；测试中默认 disabled，
@@ -172,7 +196,9 @@ describe('AppLifecycleOrchestratorService', () => {
       ],
     });
 
+    autoReloadPage.mockReset();
     service = TestBed.inject(AppLifecycleOrchestratorService);
+    Object.assign(TestBed.inject(AppLifecycleReloadCoordinator), { reloadVersionPage: autoReloadPage });
   });
 
   afterEach(() => {
@@ -180,7 +206,6 @@ describe('AppLifecycleOrchestratorService', () => {
     (FEATURE_FLAGS as unknown as Record<string, boolean>).RESUME_INTERACTION_FIRST_V1 = originalResumeInteractionFirst;
     (FEATURE_FLAGS as unknown as Record<string, boolean>).RESUME_PULSE_DEDUP_V1 = originalPulseDedup;
     TestBed.resetTestingModule();
-    reloadBoundarySpy.mockRestore();
     restoreWindowProperty('requestIdleCallback', originalRequestIdleCallbackDescriptor);
     restoreWindowProperty('matchMedia', originalMatchMediaDescriptor);
     setVisibilityState('visible');
@@ -574,6 +599,6 @@ describe('AppLifecycleOrchestratorService', () => {
     toast: () => mockToast,
     focusStartupProbe: () => mockFocusStartupProbe,
     syncCoordinator: () => mockSyncCoordinator,
-    reloadViaForceClearCache: reloadViaForceClearCacheMock,
+    autoReloadPage,
   });
 });

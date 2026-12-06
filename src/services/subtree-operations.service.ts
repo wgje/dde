@@ -4,6 +4,28 @@ import { Result, OperationError, success, failure, ErrorCodes } from '../utils/r
 import { LayoutService } from './layout.service';
 import { FLOATING_TREE_CONFIG, LAYOUT_CONFIG } from '../config/layout.config';
 
+function buildChildrenByParent(tasks: Task[]): Map<string, Task[]> {
+  const childrenByParent = new Map<string, Task[]>();
+  for (const task of tasks) {
+    if (!task.parentId) continue;
+    const children = childrenByParent.get(task.parentId);
+    if (children) children.push(task);
+    else childrenByParent.set(task.parentId, [task]);
+  }
+  return childrenByParent;
+}
+
+function buildActiveChildrenByParent(tasks: Task[]): Map<string, Task[]> {
+  const childrenByParent = new Map<string, Task[]>();
+  for (const task of tasks) {
+    if (!task.parentId || task.deletedAt) continue;
+    const children = childrenByParent.get(task.parentId);
+    if (children) children.push(task);
+    else childrenByParent.set(task.parentId, [task]);
+  }
+  return childrenByParent;
+}
+
 /**
  * 子树操作服务
  * 负责子树迁移、待分配块分配等复杂操作
@@ -20,22 +42,21 @@ export class SubtreeOperationsService {
    * 收集指定任务及其所有后代的 ID
    */
   collectSubtreeIds(taskId: string, tasks: Task[]): Set<string> {
+    const childrenByParent = buildChildrenByParent(tasks);
     const result = new Set<string>();
     const stack = [taskId];
 
     while (stack.length > 0) {
       const currentId = stack.pop()!;
-      // 循环防护：已访问节点不再入栈
       if (result.has(currentId)) continue;
       result.add(currentId);
-      tasks.filter(t => t.parentId === currentId).forEach(child => {
-        stack.push(child.id);
-      });
+      for (const child of childrenByParent.get(currentId) ?? []) {
+        if (!result.has(child.id)) stack.push(child.id);
+      }
     }
 
     return result;
   }
-
   /**
    * 计算子树深度
    * @param taskId 根节点 ID
@@ -43,6 +64,7 @@ export class SubtreeOperationsService {
    * @returns 子树最大深度（根节点深度为 0）
    */
   getSubtreeDepth(taskId: string, tasks: Task[]): number {
+    const childrenByParent = buildActiveChildrenByParent(tasks);
     let maxDepth = 0;
     const stack: { id: string; depth: number }[] = [{ id: taskId, depth: 0 }];
     const visited = new Set<string>();
@@ -51,19 +73,15 @@ export class SubtreeOperationsService {
       const { id, depth } = stack.pop()!;
       if (visited.has(id)) continue;
       visited.add(id);
-
       maxDepth = Math.max(maxDepth, depth);
-
-      // 防止无限递归
       if (depth >= FLOATING_TREE_CONFIG.MAX_SUBTREE_DEPTH) continue;
-
-      tasks.filter(t => t.parentId === id && !t.deletedAt)
-        .forEach(child => stack.push({ id: child.id, depth: depth + 1 }));
+      for (const child of childrenByParent.get(id) ?? []) {
+        stack.push({ id: child.id, depth: depth + 1 });
+      }
     }
 
     return maxDepth;
   }
-
   /**
    * 获取动态最大阶段索引
    * 基于当前项目中最大的 stage + 缓冲区
@@ -145,57 +163,49 @@ export class SubtreeOperationsService {
    */
   fixSubtreeRanks(rootId: string, tasks: Task[]): void {
     const taskMap = new Map(tasks.map(t => [t.id, t] as const));
-    const stack: { taskId: string; parentRank: number }[] = [];
+    const childrenByParent = buildActiveChildrenByParent(tasks);
     const rootTask = taskMap.get(rootId);
     if (!rootTask) return;
 
-    // 获取根任务的直接子节点
-    const rootChildren = tasks.filter(t => t.parentId === rootId && !t.deletedAt);
-    rootChildren.forEach(child => {
-      stack.push({ taskId: child.id, parentRank: rootTask.rank });
-    });
+    const stack: { taskId: string; parentRank: number; depth: number }[] = [];
+    for (const child of childrenByParent.get(rootId) ?? []) {
+      stack.push({ taskId: child.id, parentRank: rootTask.rank, depth: 1 });
+    }
 
-    let iterations = 0;
-    const maxIterations = tasks.length * 10;
-
-    while (stack.length > 0 && iterations < maxIterations) {
-      iterations++;
-      const { taskId, parentRank } = stack.pop()!;
+    const visited = new Set<string>();
+    while (stack.length > 0) {
+      const { taskId, parentRank, depth } = stack.pop()!;
+      if (visited.has(taskId) || depth > FLOATING_TREE_CONFIG.MAX_SUBTREE_DEPTH) continue;
+      visited.add(taskId);
       const task = taskMap.get(taskId);
       if (!task) continue;
-
-      // 确保子节点 rank > 父节点 rank
-      if (task.rank <= parentRank) {
-        task.rank = parentRank + LAYOUT_CONFIG.RANK_STEP;
+      if (task.rank <= parentRank) task.rank = parentRank + LAYOUT_CONFIG.RANK_STEP;
+      for (const child of childrenByParent.get(taskId) ?? []) {
+        stack.push({ taskId: child.id, parentRank: task.rank, depth: depth + 1 });
       }
-
-      // 将子节点加入栈中继续处理
-      const children = tasks.filter(t => t.parentId === taskId && !t.deletedAt);
-      children.forEach(child => {
-        stack.push({ taskId: child.id, parentRank: task.rank });
-      });
     }
   }
-
   /**
    * 检查插入操作是否会产生循环依赖
    */
   wouldCreateCycle(taskId: string, sourceId: string, targetId: string, tasks: Task[]): boolean {
     const taskMap = new Map(tasks.map(t => [t.id, t] as const));
+    if (!taskMap.has(targetId)) return true;
+
     let current = taskMap.get(sourceId);
-    while (current && current.parentId) {
-      if (current.parentId === taskId) {
-        return true;
-      }
-      current = taskMap.get(current!.parentId);
+    const visited = new Set<string>();
+    let edges = 0;
+    while (current) {
+      if (visited.has(current.id)) return true;
+      if (current.parentId === taskId) return true;
+      if (!current.parentId) break;
+      if (edges >= FLOATING_TREE_CONFIG.MAX_SUBTREE_DEPTH) return true;
+      visited.add(current.id);
+      edges += 1;
+      current = taskMap.get(current.parentId);
     }
 
-    const targetSubtree = this.collectSubtreeIds(targetId, tasks);
-    if (targetSubtree.has(taskId)) {
-      return true;
-    }
-
-    return false;
+    return this.collectSubtreeIds(targetId, tasks).has(taskId);
   }
 
   /**
@@ -403,46 +413,15 @@ export class SubtreeOperationsService {
     }
   }
 
-  /**
-   * 清理与父子关系重合的非法 shadow connection。
-   *
-   * 说明：`project.connections` 只应该保存跨树关联，父子边必须完全由 `parentId` 派生。
-   * 历史错误路径会把父子关系错误写入 connections，初始阶段虽然因 pair 与 parentId 重合而被流程图过滤，
-   * 但后续再次改父时会重新暴露成“不可删除且会回流”的伪关联线。
-   *
-   * 因此这里不再为新父节点写入任何 connection，只对旧父/新父与当前 taskId 重合的活跃 connection 做软删除，
-   * 让同步层能够把 tombstone 正确推送到远端，避免脏数据复活。
-   */
   updateParentChildConnections(
     taskId: string,
     oldParentId: string | null,
     newParentId: string | null,
     connections: Connection[]
   ): Connection[] {
-    const shadowParentIds = new Set(
-      [oldParentId, newParentId].filter((parentId): parentId is string => !!parentId)
-    );
-
-    if (shadowParentIds.size === 0) {
-      return connections;
-    }
-
-    const now = new Date().toISOString();
-    return connections.map(connection => {
-      const isActiveShadowConnection =
-        !connection.deletedAt &&
-        connection.target === taskId &&
-        shadowParentIds.has(connection.source);
-
-      if (!isActiveShadowConnection) {
-        return connection;
-      }
-
-      return {
-        ...connection,
-        deletedAt: now,
-        updatedAt: now,
-      };
-    });
+    // Endpoint coincidence is not provenance. Unknown persisted relations must
+    // survive structural moves byte-for-byte, including their original IDs.
+    void taskId; void oldParentId; void newParentId;
+    return connections;
   }
 }

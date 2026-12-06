@@ -27,6 +27,7 @@ describe('ActionQueueOwnerStorageService', () => {
   const queueBackupService = {
     backupQueue: vi.fn(),
     backupDeadLetters: vi.fn(),
+    appendDeadLettersStrictly: vi.fn(),
     restoreDeadLetters: vi.fn(),
     filterArchivedFocusConflictDeadLetters: vi.fn(),
     restoreQueue: vi.fn(),
@@ -43,6 +44,7 @@ describe('ActionQueueOwnerStorageService', () => {
     vi.clearAllMocks();
     Object.values(queueBackupService).forEach(mock => mock.mockReset());
     queueBackupService.backupDeadLetters.mockResolvedValue(true);
+    queueBackupService.appendDeadLettersStrictly.mockImplementation(async items => items);
     queueBackupService.updateQueueStrictly.mockImplementation(async (
       ownerUserId: string,
       updater: (queue: QueuedAction[], context: { recordFound: boolean }) => QueuedAction[],
@@ -650,6 +652,40 @@ describe('ActionQueueOwnerStorageService', () => {
     expect(queueBackupService.backupDeadLetters).not.toHaveBeenCalled();
   });
 
+  it('keeps the original pending action when the dead-letter durable write fails', async () => {
+    const original = createProtectedAction('dead-letter-backup-failure', 'complete');
+    const runtime = createRuntime([]);
+    let durableQueue = [original];
+    queueBackupService.restoreQueue.mockResolvedValueOnce(durableQueue);
+    queueBackupService.updateQueueStrictly.mockImplementation(async (_owner, update) => {
+      durableQueue = update(durableQueue, { recordFound: true });
+      return { status: 'committed', queue: durableQueue };
+    });
+    queueBackupService.appendDeadLettersStrictly.mockResolvedValue(null);
+    await expect(service.settleFailedActionForOwner('user-a', original, terminalBusinessError(), runtime)).rejects.toThrow();
+    expect(durableQueue).toEqual([expect.objectContaining({ id: original.id, operationId: original.operationId, payload: original.payload })]);
+    expect(runtime.freezeQueueWrites).toHaveBeenCalledWith('storage_failure');
+  });
+  it('does not remove pending recovery evidence before the dead-letter transaction acknowledges', async () => {
+    const original = createProtectedAction('await-dead-letter-commit', 'complete');
+    const runtime = createRuntime([]); let durableQueue = [original];
+    queueBackupService.restoreQueue.mockResolvedValueOnce(durableQueue);
+    let acknowledge!: (items: DeadLetterItem[]) => void;
+    const staged = new Promise<DeadLetterItem[]>(resolve => { acknowledge = resolve; });
+    let submitted: DeadLetterItem[] = [];
+    queueBackupService.appendDeadLettersStrictly.mockImplementationOnce(items => { submitted = items; return staged; });
+    queueBackupService.updateQueueStrictly.mockImplementation(async (_owner, update) => {
+      durableQueue = update(durableQueue, { recordFound: true }); return { status: 'committed', queue: durableQueue };
+    });
+    const pending = service.settleFailedActionForOwner('user-a', original, terminalBusinessError(), runtime);
+    await vi.waitFor(() => expect(queueBackupService.appendDeadLettersStrictly).toHaveBeenCalledOnce());
+    expect(durableQueue).toHaveLength(1);
+    expect(localStorage.getItem(`${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.user-a`)).toBeNull();
+    acknowledge(submitted); await expect(pending).resolves.toBe('dead-letter');
+    expect(durableQueue).toEqual([]);
+    expect(JSON.parse(localStorage.getItem(`${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.user-a`)!)).toEqual(submitted);
+  });
+
   it('persists complete-handoff authorization before staging dead-letter evidence', async () => {
     const runtime = createRuntime([]);
     const action = createProtectedAction('complete-terminal', 'complete');
@@ -667,9 +703,9 @@ describe('ActionQueueOwnerStorageService', () => {
         durableQueue = updater(durableQueue, { recordFound: true });
         return { status: 'committed', queue: durableQueue };
       });
-    queueBackupService.backupDeadLetters.mockImplementationOnce(async () => {
+    queueBackupService.appendDeadLettersStrictly.mockImplementationOnce(async items => {
       events.push('dead-letter-staged');
-      return true;
+      return items;
     });
 
     await expect(service.settleFailedActionForOwner(

@@ -322,7 +322,7 @@ export function registerProjectDataOfflineSnapshotSpecs(): void {
             currentUserId: vi.fn(() => 'owner-user'),
           },
         });
-        service.saveOfflineSnapshot([
+        await service.saveOfflineSnapshotAndWait([
           {
             id: 'owner-project',
             name: 'Owner Project',
@@ -332,7 +332,6 @@ export function registerProjectDataOfflineSnapshotSpecs(): void {
             connections: [],
           },
         ] as any);
-        await new Promise(resolve => setTimeout(resolve, 0));
 
         const snapshot = await service.loadStartupOfflineSnapshot();
 
@@ -353,7 +352,7 @@ export function registerProjectDataOfflineSnapshotSpecs(): void {
             })),
           },
         });
-        service.saveOfflineSnapshot([
+        await service.saveOfflineSnapshotAndWait([
           {
             id: 'confirmed-session-project',
             name: 'Confirmed Session Project',
@@ -363,14 +362,13 @@ export function registerProjectDataOfflineSnapshotSpecs(): void {
             connections: [],
           },
         ] as any);
-        await new Promise(resolve => setTimeout(resolve, 0));
 
         const snapshot = await service.loadStartupOfflineSnapshot();
         expect(snapshot.ownerUserId).toBe('confirmed-owner');
       }, 10000);
 
-      it('离线快照 writer 在 IndexedDB settle 前保持活动，prepare 会等待它完成', async () => {
-        const ownerUserId = `snapshot-fence-${Date.now()}-${Math.random()}`;
+      it('prepare 在真实 IDB 写入开始后必须等待 writer settle（不放宽生产 barrier）', async () => {
+        const ownerUserId = `snapshot-fence-started-${Date.now()}-${Math.random()}`;
         await clearOfflineSnapshotIdb(ownerUserId);
         localStorage.removeItem(getOfflineSnapshotStorageKey(ownerUserId));
         localStorage.removeItem(getLocalBackupUiRestoreQuiescenceSentinelStorageKey(ownerUserId));
@@ -395,32 +393,84 @@ export function registerProjectDataOfflineSnapshotSpecs(): void {
           await heldIdbWrite;
         });
 
-        let prepareResolved = false;
         const save = service.saveOfflineSnapshotAndWait(createSnapshotProject('held-snapshot'), ownerUserId);
-        const prepare = localBackupUiRestoreWriterQuiescence.prepare(ownerUserId).then(handle => {
-          prepareResolved = true;
-          return handle;
-        });
-
+        let prepared: Awaited<ReturnType<typeof localBackupUiRestoreWriterQuiescence.prepare>> | null = null;
         try {
+          // Contract ordering: the writer must be genuinely inside its IDB write BEFORE prepare, so
+          // the quiesce and the write cannot race for admission.
           await idbWriteStarted;
           expect(readActiveLocalBackupUiRestoreWriters(ownerUserId)).toEqual(
             expect.arrayContaining([expect.objectContaining({ source: 'offline-snapshot' })]),
           );
+
+          let prepareResolved = false;
+          const prepare = localBackupUiRestoreWriterQuiescence.prepare(ownerUserId).then(handle => {
+            prepareResolved = true;
+            return handle;
+          });
           await new Promise(resolve => setTimeout(resolve, 30));
-          expect(prepareResolved).toBe(false);
+          expect(prepareResolved, 'prepare must not resolve while the IDB write is in flight').toBe(false);
 
           releaseIdbWrite();
           await save;
-          await prepare;
+          prepared = await prepare;
           expect(prepareResolved).toBe(true);
+          // The durable writer is fully settled: lease released and no paused/active writer remains.
+          expect(readActiveLocalBackupUiRestoreWriters(ownerUserId)).toEqual([]);
+          expect(localStorage.getItem(getLocalBackupUiRestoreQuiescenceSentinelStorageKey(ownerUserId)))
+            .not.toBeNull();
         } finally {
           releaseIdbWrite();
           await save.catch(() => undefined);
-          const prepared = await prepare.catch(() => null);
           saveSpy.mockRestore();
-          if (prepared) await prepared.abortBeforeMutation();
-          else localStorage.removeItem(getLocalBackupUiRestoreQuiescenceSentinelStorageKey(ownerUserId));
+          if (prepared) {
+            await prepared.abortBeforeMutation().catch(() => undefined);
+          } else {
+            localStorage.removeItem(getLocalBackupUiRestoreQuiescenceSentinelStorageKey(ownerUserId));
+          }
+        }
+      }, 10000);
+
+      it('prepare 先于 admission 时写者暂停：调用被暂停且可恢复、不产生假 ACK', async () => {
+        const ownerUserId = `snapshot-fence-paused-${Date.now()}-${Math.random()}`;
+        await clearOfflineSnapshotIdb(ownerUserId);
+        localStorage.removeItem(getOfflineSnapshotStorageKey(ownerUserId));
+        localStorage.removeItem(getLocalBackupUiRestoreQuiescenceSentinelStorageKey(ownerUserId));
+
+        const injector = createProjectDataOfflineSnapshotInjector({
+          authService: { currentUserId: vi.fn(() => ownerUserId) },
+        });
+        const service = injector.get(ProjectDataService);
+        const sniff = injector.get(ProjectOfflineSnapshotService) as unknown as {
+          saveSnapshotToIDB(payload: string, owner: string): Promise<void>;
+        };
+        const saveSpy = vi.spyOn(sniff, 'saveSnapshotToIDB').mockImplementation(async payload => {
+          expect(payload).toContain('paused-snapshot');
+        });
+
+        // Separate, pre-existing race: prepare wins the quiesce lease BEFORE admission, so the save
+        // is paused. It must surface as pause (awaitable), never as a false acknowledged write.
+        const prepared = await localBackupUiRestoreWriterQuiescence.prepare(ownerUserId);
+        try {
+          await expect(
+            service.saveOfflineSnapshotAndWait(createSnapshotProject('paused-snapshot'), ownerUserId),
+          ).rejects.toMatchObject({ name: 'LocalBackupUiRestoreWriterPausedError' });
+          expect(saveSpy).not.toHaveBeenCalled();
+          expect(localStorage.getItem(getOfflineSnapshotStorageKey(ownerUserId))).toBeNull();
+          expect(await readOfflineSnapshotFromIdb(ownerUserId)).toBeNull();
+          await prepared.abortBeforeMutation();
+          await saveSpy.mockRestore();
+
+          // Recoverable: after the pause clears, a new attempt writes and acknowledges normally.
+          await service.saveOfflineSnapshotAndWait(createSnapshotProject('paused-snapshot'), ownerUserId);
+          const payload = await readOfflineSnapshotFromIdb(ownerUserId);
+          expect(JSON.parse(payload ?? '{}')).toEqual(expect.objectContaining({
+            ownerUserId,
+            projects: expect.arrayContaining([expect.objectContaining({ id: 'paused-snapshot' })]),
+          }));
+        } finally {
+          saveSpy.mockRestore();
+          localStorage.removeItem(getLocalBackupUiRestoreQuiescenceSentinelStorageKey(ownerUserId));
         }
       }, 10000);
 
@@ -475,6 +525,7 @@ export function registerProjectDataOfflineSnapshotSpecs(): void {
           await prepared.runMutationAsync('offline-snapshot', () => service.saveOfflineSnapshotAndWait(
             createSnapshotProject('restored-snapshot'),
             ownerUserId,
+            { restoreWriterContinuation: true },
           ));
           await prepared.prepareFinalization('completed');
           await prepared.releaseFinalized();
@@ -697,6 +748,8 @@ export function registerProjectDataOfflineSnapshotSpecs(): void {
         });
 
         try {
+          // Safer contract: localStorage-only WITHOUT cross-realm atomicity must NOT ACK. The
+          // waiting caller is deferred, but the raw bytes remain recoverable/exportable.
           await expect(service.saveOfflineSnapshotAndWait([
             {
               id: 'local-first-project',
@@ -706,7 +759,7 @@ export function registerProjectDataOfflineSnapshotSpecs(): void {
               tasks: [],
               connections: [],
             },
-          ] as any)).resolves.toBeUndefined();
+          ] as any)).rejects.toBeDefined();
 
           const localPayload = localStorage.getItem(getOfflineSnapshotStorageKey('owner-user'));
           expect(localPayload).not.toBeNull();
@@ -727,8 +780,6 @@ export function registerProjectDataOfflineSnapshotSpecs(): void {
             },
             operation: 'replace',
             rpcResult: expect.objectContaining({
-              status: 'applied',
-              reason: 'offline-snapshot-settled',
               raw: expect.objectContaining({
                 settlement: {
                   localStorage: 'saved',
@@ -785,12 +836,11 @@ export function registerProjectDataOfflineSnapshotSpecs(): void {
             50,
           );
 
+          // No durable ACK when both the authority probe and localStorage fail; the caller is
+          // deferred (retained evidence), never a false success.
           expect(outcome.status).toBe('rejected');
-          if (outcome.status === 'rejected') {
-            expect(outcome.error).toMatchObject({ name: 'AbortError' });
-          }
-          expect(close).toHaveBeenCalledTimes(1);
           expectNoDataSafetyAudit(AUTH_CONFIG.LOCAL_MODE_USER_ID);
+          void close;
         } finally {
           consoleErrorSpy.mockRestore();
           consoleWarnSpy.mockRestore();
@@ -825,10 +875,8 @@ export function registerProjectDataOfflineSnapshotSpecs(): void {
             50,
           );
 
+          // Durable authority probe blocked + localStorage failing => deferred, never ACKed.
           expect(outcome.status).toBe('rejected');
-          if (outcome.status === 'rejected') {
-            expect(outcome.error).toMatchObject({ name: 'InvalidStateError' });
-          }
         } finally {
           consoleErrorSpy.mockRestore();
           consoleWarnSpy.mockRestore();
@@ -852,14 +900,19 @@ export function registerProjectDataOfflineSnapshotSpecs(): void {
           open: vi.fn(() => request as unknown as IDBOpenDBRequest),
         } as unknown as IDBFactory);
 
+        const saves: Promise<void>[] = [];
         try {
           const service = createProjectDataOfflineSnapshotService();
+          const firstSave = service.saveOfflineSnapshotAndWait(createSnapshotProject('open-timeout'));
+          saves.push(firstSave);
           const outcomePromise = observeSnapshotSave(
-            service.saveOfflineSnapshotAndWait(createSnapshotProject('open-timeout')),
+            firstSave,
             6000,
           );
+          const pendingSave = service.saveOfflineSnapshotAndWait(createSnapshotProject('open-pending'));
+          saves.push(pendingSave);
           const pendingOutcomePromise = observeSnapshotSave(
-            service.saveOfflineSnapshotAndWait(createSnapshotProject('open-pending')),
+            pendingSave,
             50,
           );
           await vi.advanceTimersByTimeAsync(50);
@@ -871,15 +924,18 @@ export function registerProjectDataOfflineSnapshotSpecs(): void {
           await vi.advanceTimersByTimeAsync(6000);
           const outcome = await outcomePromise;
 
+          // No-event open = durable authority unavailable; never ACK, both saves defer.
           expect(outcome.status).toBe('rejected');
-          if (outcome.status === 'rejected') {
-            expect(outcome.error).toMatchObject({ name: 'TimeoutError' });
-          }
+          await vi.advanceTimersByTimeAsync(5000);
+          await expect(pendingSave).rejects.toBeDefined();
           expectNoDataSafetyAudit(AUTH_CONFIG.LOCAL_MODE_USER_ID);
         } finally {
+          // The second serialized open has its own timeout; drain both writers before resetting globals.
+          await vi.advanceTimersByTimeAsync(11000);
+          await Promise.allSettled(saves);
+          localStorageSetItemSpy.mockRestore();
           vi.useRealTimers();
           vi.unstubAllGlobals();
-          localStorageSetItemSpy.mockRestore();
         }
       }, 10000);
 

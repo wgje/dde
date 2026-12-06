@@ -6,6 +6,7 @@ import { DemoPreviewSurfacesComponent } from './demo-preview-surfaces.component'
 import { DemoPreviewMemoryService } from './demo-preview-memory.service';
 import { DockEngineService } from '../../services/dock-engine.service';
 import { ProjectStateService } from '../../services/project-state.service';
+import * as demoOrigin from '../../utils/demo-workspace-origin';
 import { GateService } from '../../services/gate.service';
 
 describe('DemoPreviewSurfacesComponent memory isolation', () => {
@@ -93,6 +94,15 @@ describe('DemoPreviewSurfacesComponent memory isolation', () => {
     expect(fixture.componentInstance.memory.deletedTasks()).toHaveLength(0);
     expect(fixture.componentInstance.memory.tasks().some(task => task.title === '待恢复的演示任务' && !task.deletedAt)).toBe(true);
   });
+  it('shows a rejected recovery without removing the deleted task', async () => {
+    const fixture = render('recovery', 'failed');
+    const memory = fixture.componentInstance.memory;
+    (fixture.nativeElement.querySelector('button[title="恢复任务"]') as HTMLButtonElement).click();
+    await fixture.whenStable();
+    fixture.detectChanges();
+    expect(memory.deletedTasks()).toHaveLength(1);
+    expect(fixture.nativeElement.textContent).toContain('恢复失败');
+  });
   it('renders real daily-slot actions and changes only local progress', async () => {
     const fixture = render('focus', 'daily');
     expect(fixture.nativeElement.querySelector('app-dock-daily-slot')).not.toBeNull();
@@ -130,6 +140,22 @@ describe('DemoPreviewSurfacesComponent memory isolation', () => {
     const fixture = render('settings', 'focus');
     expect(read).not.toHaveBeenCalled(); expect(write).not.toHaveBeenCalled();
     fixture.destroy(); read.mockRestore(); write.mockRestore();
+  });
+  it('persists ordinary demo edits only when given an explicit key', () => {
+    const origin = vi.spyOn(demoOrigin, 'isDevelopmentDemoWorkspace').mockReturnValue(true);
+    const fixture = render('settings', 'focus');
+    fixture.componentRef.setInput('persistentKey', 'settings');
+    fixture.detectChanges(); TestBed.flushEffects(); fixture.detectChanges();
+    fixture.componentInstance.toggleFocus('gateEnabled');
+    fixture.detectChanges(); TestBed.flushEffects(); fixture.detectChanges();
+    const saved = JSON.parse(localStorage.getItem('nanoflow.demo-preview.settings') ?? '{}');
+    expect(saved.focusPreferences.gateEnabled).toBe(false);
+    fixture.destroy();
+    const second = TestBed.createComponent(DemoPreviewSurfacesComponent);
+    second.componentRef.setInput('widget', 'settings'); second.componentRef.setInput('state', 'focus'); second.componentRef.setInput('persistentKey', 'settings');
+    second.detectChanges(); TestBed.flushEffects(); second.detectChanges();
+    expect(second.componentInstance.focusPreferences().gateEnabled).toBe(false);
+    second.destroy(); localStorage.removeItem('nanoflow.demo-preview.settings'); origin.mockRestore();
   });
   it.each(['layout', 'layout-mobile'])('mounts the full real settings grid at a constrained width (%s)', state => {
     const read = vi.spyOn(Storage.prototype, 'getItem');

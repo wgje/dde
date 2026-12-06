@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { Injector, runInInjectionContext } from '@angular/core';
 import { DeltaSyncCoordinatorService } from './delta-sync-coordinator.service';
+import { SessionRuntimeResetRegistry } from './session-runtime-reset.service';
 import { ProjectSyncCursorService, ProjectDataService, RetryQueueService, TombstoneService } from '../core-bridge';
 import { SYNC_CONFIG } from '../config';
 import { ConflictDetectionService } from './conflict-detection.service';
@@ -66,6 +67,7 @@ const mockActionQueueService = {
 
 const mockAuthService = {
   currentUserId: vi.fn(() => 'test-user'),
+  captureAuthIdentityFence: vi.fn(() => 'auth-generation-1:test-user'),
 };
 
 const mockRetryQueueService = {
@@ -165,6 +167,7 @@ describe('DeltaSyncCoordinatorService', () => {
     const injector = Injector.create({
       providers: [
         DeltaSyncCoordinatorService,
+        SessionRuntimeResetRegistry,
         // 单一 mock 同时背书 ProjectSyncCursorService(checkForDrift + commitProjectSyncCursor)
         // 与 ProjectDataService(saveOfflineSnapshotAndWait)——原 SimpleSyncService 门面把两者转发为一。
         { provide: ProjectSyncCursorService, useValue: mockSimpleSyncService },

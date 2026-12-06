@@ -7,6 +7,7 @@ import { KnowledgeAnchorComponent } from '../shared/components/knowledge-anchor/
 import { TextTaskCardComponent } from '../features/text/components/text-task-card.component';
 import { DemoTaskPreviewMemory } from './demo-task-preview.providers';
 import { TaskOperationAdapterService } from '../../services/task-operation-adapter.service';
+import { TEXT_TASK_EDITOR_DRAFT_STORAGE } from '../features/text/components/text-task-editor-draft-storage.token';
 
 describe('DemoTaskPreviewComponent isolated real task cards', () => {
   let fixture: ComponentFixture<DemoTaskPreviewComponent> | undefined;
@@ -16,7 +17,7 @@ describe('DemoTaskPreviewComponent isolated real task cards', () => {
     // Register signal bindings here; application AOT extracts the same metadata.
     const bindings: Array<[unknown, string[], string[]]> = [
       [DemoTaskPreviewComponent, ['state'], []],
-      [TextTaskCardComponent, ['task', 'isSelected', 'isMobile', 'isDragging', 'userId', 'projectId', 'connections', 'stageNumber'], ['select','addSibling','addChild','deleteTask','parkTask','attachmentError','openLinkedTask','dragStart','dragEnd','dragOver','touchStart','touchMove','touchEnd','touchCancel']],
+      [TextTaskCardComponent, ['task', 'displayTask', 'isSelected', 'isMobile', 'isDragging', 'userId', 'projectId', 'connections', 'stageNumber'], ['select','addSibling','addChild','deleteTask','parkTask','attachmentError','openLinkedTask','dragStart','dragEnd','dragOver','touchStart','touchMove','touchEnd','touchCancel']],
       [TextTaskEditorComponent, ['task','isMobile','userId','projectId','connections','initialPreview'], ['addSibling','addChild','deleteTask','parkTask','attachmentError','openLinkedTask','previewModeChange']],
       [KnowledgeAnchorComponent, ['taskId','isMobile','editable','manageable','compact','previewMode'], []],
     ];
@@ -75,6 +76,9 @@ describe('DemoTaskPreviewComponent isolated real task cards', () => {
       const adapter = second.debugElement.injector.get(TaskOperationAdapterService);
       await adapter.updateTaskTitle(scoped.task().id, '第二个预览');
       expect(first.componentInstance.memory.task().title).toBe('不能串到另一个预览');
+      const drafts = second.debugElement.injector.get(TEXT_TASK_EDITOR_DRAFT_STORAGE);
+      drafts.write({ userId:scoped.userId, projectId:scoped.projectId, taskId:scoped.task().id }, 'title', '草稿');
+      expect(memory.drafts.size).toBe(0);
     } finally { second.destroy(); }
   });
   it('completion changes the rendered badge without a root writer', async () => {
@@ -84,7 +88,7 @@ describe('DemoTaskPreviewComponent isolated real task cards', () => {
   });
   it('renders the archived badge instead of active', async () => {
     const view = await render('archived');
-    expect(view.componentInstance.memory.task().status).toBe('archived');
+    expect(view.nativeElement.querySelector('[data-testid="text-task-status-badge"]').textContent).toContain('Archived');
   });
   it('add sibling and child events create visible real task cards with correct relationships', async () => {
     const view = await render('sidecar');
@@ -98,32 +102,42 @@ describe('DemoTaskPreviewComponent isolated real task cards', () => {
     expect(view.nativeElement.querySelectorAll('app-text-task-card')).toHaveLength(3);
     expect(view.nativeElement.textContent).toContain('新建的子任务');
   });
-  it('park event updates the local Dock badge without writing browser storage', async () => {
+  it('park event writes only the parked projection without entering the Dock', async () => {
     const write = vi.spyOn(Storage.prototype, 'setItem');
     const view = await render('sidecar');
     const card = view.debugElement.query(By.directive(TextTaskCardComponent)).componentInstance as TextTaskCardComponent;
     card.parkTask.emit(); view.detectChanges();
-    expect(view.componentInstance.memory.dockedTaskIds().has(view.componentInstance.memory.task().id)).toBe(true);
     expect(view.componentInstance.memory.task().parkingMeta?.state).toBe('parked');
-    expect(view.nativeElement.textContent).toContain('Docked');
+    expect(view.componentInstance.memory.dockedTaskIds().has(view.componentInstance.memory.task().id)).toBe(false);
+    expect(view.nativeElement.querySelector('[data-testid="text-task-parked-badge"]')?.textContent?.trim()).toBe('已停泊');
+    expect(view.nativeElement.querySelector('[data-testid="text-task-docked-badge"]')).toBeNull();
     expect(write).not.toHaveBeenCalled();
+  });
+  it('editing separates attention from parking and keeps 僚机 reserved for the preview summary', async () => {
+    const view = await render('parking-attention');
+    const host = view.nativeElement as HTMLElement;
+    const attention = host.querySelector('[data-testid="task-attention-editor"]') as HTMLElement;
+    const planning = host.querySelector('[data-testid="task-parking-planner"]') as HTMLElement;
+    expect(attention.textContent).toContain('注意事项');
+    expect(attention.textContent).not.toContain('僚机');
+    expect((attention.querySelector('[data-testid="task-attention-input"]') as HTMLInputElement).placeholder).toBe('注意事项');
+    expect((attention.querySelector('[data-testid="task-attention-remove"]') as HTMLButtonElement).title).toBe('删除注意事项');
+    expect(planning.textContent).toContain('停泊规划');
+    expect(planning.contains(attention)).toBe(false);
+
+    const editor = view.debugElement.query(By.directive(TextTaskEditorComponent)).componentInstance as TextTaskEditorComponent;
+    editor.setPreviewMode();
+    view.detectChanges();
+    const summary = host.querySelector('[data-testid="task-sidecar-summary"]') as HTMLElement | null;
+    expect(summary?.textContent).toContain('僚机');
+    expect(planning.contains(summary)).toBe(false);
   });
   it('expanded sidecar opens the actual editor directly in edit mode', async () => {
     const view = await render('sidecar-expanded');
     const editor = view.debugElement.query(By.directive(TextTaskEditorComponent)).componentInstance as TextTaskEditorComponent;
     expect(editor.isPreview()).toBe(false);
     expect(view.nativeElement.querySelector('[data-testid="task-title-input"]')).not.toBeNull();
-    expect(view.nativeElement.textContent).toContain('注意事项');
-  });
-  it('sidecar summary starts with the real collapsed card badge', async () => {
-    const view = await render('sidecar-summary');
-    expect(view.nativeElement.querySelector('[data-testid="text-task-sidecar-trigger"]')).not.toBeNull();
-    expect(view.nativeElement.querySelector('app-text-task-editor')).toBeNull();
-  });  it('renders the title field in the real updated editor', async () => {
-    const view = await render('sidecar-expanded');
-    const editor = view.debugElement.query(By.directive(TextTaskEditorComponent));
-    expect(editor).not.toBeNull();
-    expect(view.nativeElement.querySelector('[data-testid="task-title-input"]')).not.toBeNull();
+    expect(view.nativeElement.querySelector('[data-testid="task-attention-editor"]')?.textContent).toContain('注意事项');
   });
   it('keeps More actions inside the real expanded editor and resets their state for a fresh preview', async () => {
     const write = vi.spyOn(Storage.prototype, 'setItem');
@@ -147,5 +161,134 @@ describe('DemoTaskPreviewComponent isolated real task cards', () => {
       expect(freshEditor.isMoreActionsOpen()).toBe(false);
       expect(editor.isMoreActionsOpen()).toBe(true);
     } finally { fresh.destroy(); }
+  });
+
+  it('sidecar summary starts with the real collapsed card badge', async () => {
+    const view = await render('sidecar-summary');
+    expect(view.nativeElement.querySelector('[data-testid="text-task-sidecar-trigger"]')).not.toBeNull();
+    expect(view.nativeElement.querySelector('app-text-task-editor')).toBeNull();
+  });
+  it('keeps the independent sidecar visible when the expanded editor returns to preview', async () => {
+    const view = await render('attention-expanded');
+    const editor = view.debugElement.query(By.directive(TextTaskEditorComponent)).componentInstance as TextTaskEditorComponent;
+    const before = structuredClone(view.componentInstance.memory.task());
+    editor.setPreviewMode(); view.detectChanges();
+    const summary = view.nativeElement.querySelector('[data-testid="task-sidecar-summary"]') as HTMLElement | null;
+    const planning = view.nativeElement.querySelector('[data-testid="task-parking-planner"]') as HTMLElement;
+    expect(summary).not.toBeNull();
+    expect(summary?.textContent).toContain(before.attentionMeta!.items[0].text);
+    expect(planning.contains(summary)).toBe(false);
+    expect(summary?.textContent).not.toMatch(/预计|等待|负荷|停泊/);
+    expect(view.componentInstance.memory.task()).toEqual(before);
+  });
+  it.each(['attention-preview', 'attention-mobile-preview'])('mounts %s with separate sidecar and parking read views on first render', async state => {
+    const view = await render(state);
+    expect(view.nativeElement.querySelector('[data-testid="task-sidecar-summary"]')).not.toBeNull();
+    expect(view.nativeElement.querySelector('[data-testid="task-parking-planner"]')).not.toBeNull();
+    expect(view.nativeElement.querySelector('[data-testid="task-attention-input"]')).toBeNull();
+  });
+  it('parking-only does not mount a sidecar and attention-only does not seed planning', async () => {
+    const view = await render('parking-only');
+    const memory = view.componentInstance.memory;
+    expect(memory.task().parkingMeta?.state).toBe('parked');
+    expect(view.nativeElement.querySelector('[data-testid="text-task-sidecar-trigger"]')).toBeNull();
+    view.componentRef.setInput('state', 'sidecar-summary');
+    view.detectChanges(); await view.whenStable(); view.detectChanges();
+    expect(memory.task().parkingMeta).toBeUndefined();
+    expect(memory.task().expected_minutes).toBeUndefined();
+    expect(view.nativeElement.querySelector('[data-testid="text-task-sidecar-trigger"]')).not.toBeNull();
+  });
+  it.each(['parking-attention', 'parking-attention-mobile'])('separates parking controls from attention and preserves attention when parked in %s', async state => {
+    const view = await render(state);
+    const host = view.nativeElement as HTMLElement;
+    const planning = host.querySelector('[data-testid="task-parking-planner"]')!;
+    const attention = host.querySelector('[data-testid="task-attention-editor"]')!;
+    expect(planning).not.toBeNull(); expect(attention).not.toBeNull();
+    expect(planning.contains(attention)).toBe(false);
+    expect(attention.querySelector('input[type="number"]')).toBeNull();
+    expect(planning.querySelector('[data-testid="task-attention-input"]')).toBeNull();
+    const before = structuredClone(view.componentInstance.memory.task());
+    const network = vi.spyOn(globalThis, 'fetch'); const write = vi.spyOn(Storage.prototype, 'setItem');
+    (planning.querySelector('[data-testid="park-task-btn"]') as HTMLButtonElement).click();
+    await view.whenStable(); view.detectChanges();
+    const after = view.componentInstance.memory.task();
+    const editor = view.debugElement.query(By.directive(TextTaskEditorComponent)).componentInstance as TextTaskEditorComponent;
+    await editor.onExpectedMinutesChange('42'); await view.whenStable(); view.detectChanges();
+    expect(view.componentInstance.memory.task().attentionMeta).toEqual(before.attentionMeta);
+    expect(view.componentInstance.memory.task().parkingMeta).toEqual(after.parkingMeta);
+    editor.onAttentionRowInput(0, 'Attention changed independently');
+    await view.whenStable(); view.detectChanges();
+    expect(view.componentInstance.memory.task().expected_minutes).toBe(42);
+    expect(view.componentInstance.memory.task().parkingMeta).toEqual(after.parkingMeta);
+    expect(view.componentInstance.memory.task().attentionMeta?.items[0].id).toBe(before.attentionMeta?.items[0].id);
+    expect(after.id).toBe(before.id); expect(after.attentionMeta).toEqual(before.attentionMeta);
+    expect(after.expected_minutes).toBe(before.expected_minutes);
+    expect(after.parkingMeta?.state).toBe('parked');
+    expect(planning.textContent).toContain('已停泊');
+    expect(network).not.toHaveBeenCalled(); expect(write).not.toHaveBeenCalled();
+  });
+  it.each(['parking-planning', 'parking-parked', 'parking-mobile-parked'])('mounts %s directly and keeps result visits side-effect free', async state => {
+    const view = await render(state);
+    expect(view.nativeElement.querySelector('app-text-task-editor')).not.toBeNull();
+    expect(view.nativeElement.querySelector('[data-testid="task-parking-planner"]')).not.toBeNull();
+    expect(view.componentInstance.memory.task().parkingMeta?.state).toBe(state.endsWith('parked') ? 'parked' : undefined);
+  });
+
+  it('keeps a failed planner field visible when an independent field updates the real task', async () => {
+    const view = await render('parking-planning');
+    const editor = view.debugElement.query(By.directive(TextTaskEditorComponent)).componentInstance as TextTaskEditorComponent;
+    const adapter = view.debugElement.injector.get(TaskOperationAdapterService);
+    vi.spyOn(adapter, 'updateTaskExpectedMinutes').mockResolvedValueOnce(false);
+    await editor.onExpectedMinutesChange('42'); view.detectChanges();
+    expect(view.nativeElement.querySelector('[data-testid="task-planner-save-error"]')).not.toBeNull();
+    await editor.onWaitMinutesChange('12'); await view.whenStable(); view.detectChanges();
+    expect(view.nativeElement.querySelector('[data-testid="task-planner-save-error"]')).not.toBeNull();
+    const storage = view.debugElement.injector.get(TEXT_TASK_EDITOR_DRAFT_STORAGE);
+    const memory = view.componentInstance.memory;
+    const scope = {userId:memory.userId, projectId:memory.projectId, taskId:memory.task().id};
+    expect(storage.read(scope)?.expectedMinutes).toBe('42');
+    expect(memory.task().expected_minutes).toBe(25); expect(memory.task().wait_minutes).toBe(12);
+    await editor.onExpectedMinutesChange('42'); await view.whenStable(); view.detectChanges();
+    expect(view.nativeElement.querySelector('[data-testid="task-planner-save-error"]')).toBeNull();
+    expect(memory.task().expected_minutes).toBe(42); expect(storage.read(scope)?.expectedMinutes).toBeUndefined();
+  });
+
+  it('opens the planner result without calling the save adapter', async () => {
+    const view = await render('parking-planning-result');
+    const adapter = view.debugElement.injector.get(TaskOperationAdapterService);
+    const save = vi.spyOn(adapter,'updateTaskExpectedMinutes');
+    const wait = vi.spyOn(adapter,'updateTaskWaitMinutes');
+    expect(view.componentInstance.memory.task().expected_minutes).toBe(42);
+    expect(view.componentInstance.memory.task().wait_minutes).toBe(12);
+    expect(view.nativeElement.querySelector('[data-testid="task-parking-planner"]')).not.toBeNull();
+    await view.whenStable(); view.detectChanges(); expect(save).not.toHaveBeenCalled(); expect(wait).not.toHaveBeenCalled();
+  });
+
+  it('keeps a newly added attention row ID stable across rapid input before acknowledgement',async()=>{
+    const view=await render('attention-expanded');
+    const editor=view.debugElement.query(By.directive(TextTaskEditorComponent)).componentInstance as TextTaskEditorComponent;
+    const adapter=view.debugElement.injector.get(TaskOperationAdapterService);
+    const pending:Array<(saved:boolean)=>void>=[];
+    const save=vi.spyOn(adapter,'updateTaskAttentionItems').mockImplementation(()=>new Promise(resolve=>pending.push(resolve)));
+    editor.addAttentionRow();editor.onAttentionRowInput(1,'first');editor.onAttentionRowInput(1,'second');
+    const firstRows=save.mock.calls[0][1], secondRows=save.mock.calls[1][1];
+    expect(firstRows[1].id).toMatch(/^[a-f0-9-]{36}$/i);expect(secondRows[1].id).toBe(firstRows[1].id);
+    expect(firstRows[1].text).toBe('first');expect(secondRows[1].text).toBe('second');
+    pending.forEach(resolve=>resolve(true));await view.whenStable();view.detectChanges();
+  });
+
+  it('direct attention result is fresh on every visit and does not perform the action',async()=>{
+    const view=await render('attention-result');
+    const task=view.componentInstance.memory.task();
+    expect(view.nativeElement.querySelectorAll('[data-testid="task-attention-input"]')).toHaveLength(2);
+    expect(task.attentionMeta?.items[1].id).toMatch(/^[a-f0-9-]{36}$/i);
+    expect(task.parkingMeta).toBeUndefined();expect(task.expected_minutes).toBeUndefined();
+    const adapter=view.debugElement.injector.get(TaskOperationAdapterService);
+    const save=vi.spyOn(adapter,'updateTaskAttentionItems');
+    await view.whenStable();view.detectChanges();expect(save).not.toHaveBeenCalled();
+    view.componentRef.setInput('state','attention-expanded');view.detectChanges();await view.whenStable();
+    view.componentRef.setInput('state','attention-result');view.detectChanges();await view.whenStable();view.detectChanges();
+    expect(view.componentInstance.memory.task().id).not.toBe(task.id);
+    expect(view.componentInstance.memory.task().attentionMeta?.items[1].id).not.toBe(task.attentionMeta?.items[1].id);
   });
 });

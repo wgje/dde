@@ -80,6 +80,11 @@ describe('DemoDashboardPreviewComponent', () => {
       const fixture = await render(state);
       const modal = fixture.debugElement.query(By.directive(ConflictModalComponent));
       expect(modal).toBeTruthy();
+      expect(modal.nativeElement.textContent).not.toContain('无需逐项查看也能处理');
+      expect(modal.nativeElement.textContent).not.toContain('适合你确认');
+      expect(modal.nativeElement.textContent).not.toContain('操作说明');
+      expect(modal.nativeElement.querySelector('[data-testid="conflict-resolve-local"]').textContent).toContain('覆盖云端');
+      expect(modal.nativeElement.querySelector('[data-testid="conflict-resolve-remote"]').textContent).toContain('放弃本地');
       expect(fixture.nativeElement.textContent).not.toContain('系统已完成逐任务判断');
       expect(fixture.componentInstance.memory.resolutionData?.remoteSnapshotFresh).toBe(state === 'resolution');
       expect(network).not.toHaveBeenCalled();
@@ -206,6 +211,7 @@ describe('DemoDashboardPreviewComponent', () => {
     expect(fixture.componentInstance.memory.conflictCount()).toBe(0);
     expect(action).not.toHaveBeenCalled(); action.mockRestore();
   });
+  afterEach(() => TestBed.resetTestingModule());
 
   it('mounts the real dashboard status tab with local-only normal state', async () => {
     const fixture = await render('status');
@@ -242,4 +248,44 @@ describe('DemoDashboardPreviewComponent', () => {
     const second = await render('queue');
     expect(second.componentInstance.memory.queueSize()).toBe(2);
   });
+  it('renders a ready real failed-operation row and dismisses the clicked action', async () => {
+    const fixture = await render('failures');
+    expect(fixture.nativeElement.textContent).toContain('演示保存失败');
+    expect(fixture.nativeElement.textContent).not.toContain('NaN');
+    const selected=fixture.componentInstance.memory.deadLetterQueue()[0];
+    const dismiss=vi.spyOn(fixture.componentInstance.memory,'dismissDeadLetter');
+    const button = Array.from(fixture.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>)
+      .find(item => item.textContent?.trim() === '忽略');
+    expect(button).toBeTruthy(); button!.click(); await fixture.whenStable(); fixture.detectChanges();
+    expect(dismiss).toHaveBeenCalledWith(selected.action.id,selected);
+    expect(fixture.componentInstance.memory.deadLetterSize()).toBe(0);
+    expect(fixture.nativeElement.textContent).toContain('队列为空');
+  });
+  it('renders a direct result state without performing any dismissal', async () => {
+    const fixture = await render('dismissed');
+    expect(fixture.componentInstance.memory.deadLetterSize()).toBe(0);
+    expect(fixture.nativeElement.textContent).toContain('队列为空');
+  });
+  it('retains the real failed row when dismissal is not saved', async () => {
+    const fixture = await render('dismiss-failed');
+    const button = Array.from(fixture.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>)
+      .find(item => item.textContent?.trim() === '忽略');
+    button!.click(); await fixture.whenStable(); fixture.detectChanges();
+    expect(fixture.componentInstance.memory.deadLetterSize()).toBe(1);
+    expect(fixture.nativeElement.textContent).toContain('失败记录已保留');
+  });
+
+  it('fresh failed-record visits restore the virtual sample and never call durable storage or network',async()=>{
+    const fixture=await render('failures');
+    const network=vi.spyOn(globalThis,'fetch');const writes=vi.spyOn(Storage.prototype,'setItem');
+    const selected=fixture.componentInstance.memory.deadLetterQueue()[0];
+    fixture.componentInstance.memory.dismissDeadLetter(selected.action.id);
+    expect(fixture.componentInstance.memory.deadLetterSize()).toBe(0);
+    fixture.componentRef.setInput('state','dismissed');fixture.detectChanges();
+    fixture.componentRef.setInput('state','failures');fixture.detectChanges();
+    expect(fixture.componentInstance.memory.deadLetterSize()).toBe(1);
+    expect(network).not.toHaveBeenCalled();expect(writes).not.toHaveBeenCalled();
+    network.mockRestore();writes.mockRestore();
+  });
+
 });

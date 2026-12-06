@@ -162,11 +162,11 @@ describe('TaskRecordTrackingService', () => {
 
       const resultPromise = service.performUndo();
 
-      expect(mockActionQueue.enqueueDurably).toHaveBeenCalledWith(expect.objectContaining({
+      await vi.waitFor(() => expect(mockActionQueue.enqueueDurably).toHaveBeenCalledWith(expect.objectContaining({
         type: 'update',
         entityType: 'task',
         entityId: 'task-undo-durable',
-      }));
+      })));
       expect(mockProjectState.updateProjects).not.toHaveBeenCalled();
       expect(mockUndoService.notifyReplayApplied).not.toHaveBeenCalled();
 
@@ -214,7 +214,7 @@ describe('TaskRecordTrackingService', () => {
 
       await expect(service.performUndo()).resolves.toBe(false);
 
-      expect(mockActionQueue.enqueueDurably).toHaveBeenCalledOnce();
+      await vi.waitFor(() => expect(mockActionQueue.enqueueDurably).toHaveBeenCalledOnce());
       expect(mockProjectState.updateProjects).not.toHaveBeenCalled();
       expect(mockUndoService.commitPreparedUndo).not.toHaveBeenCalled();
       expect(mockUndoService.notifyReplayApplied).not.toHaveBeenCalled();
@@ -304,11 +304,11 @@ describe('TaskRecordTrackingService', () => {
 
       const resultPromise = service.performRedo();
 
-      expect(mockActionQueue.enqueueDurably).toHaveBeenCalledWith(expect.objectContaining({
+      await vi.waitFor(() => expect(mockActionQueue.enqueueDurably).toHaveBeenCalledWith(expect.objectContaining({
         type: 'update',
         entityType: 'task',
         entityId: 'task-redo-durable',
-      }));
+      })));
       expect(mockProjectState.updateProjects).not.toHaveBeenCalled();
 
       queueWrite.resolve('queued-redo-replay');
@@ -455,11 +455,11 @@ describe('TaskRecordTrackingService', () => {
         ),
       }));
 
-      expect(mockActionQueue.enqueueDurably).toHaveBeenCalledWith(expect.objectContaining({
+      await vi.waitFor(() => expect(mockActionQueue.enqueueDurably).toHaveBeenCalledWith(expect.objectContaining({
         type: 'update',
         entityType: 'task',
         entityId: 'task-default-durable',
-      }));
+      })));
       expect(mockProjectState.updateProjects).not.toHaveBeenCalled();
       expect(mockUndoService.recordAction).not.toHaveBeenCalled();
       expect(mockChangeTracker.trackTaskUpdate).not.toHaveBeenCalled();
@@ -518,14 +518,14 @@ describe('TaskRecordTrackingService', () => {
         ),
       }));
 
-      expect(mockActionQueue.enqueueDurably).toHaveBeenCalledTimes(1);
+      await vi.waitFor(() => expect(mockActionQueue.enqueueDurably).toHaveBeenCalledTimes(1));
       expect(mockProjectState.updateProjects).not.toHaveBeenCalled();
 
       firstQueueWrite.resolve('queued-first-action');
       await expect(firstResult).resolves.toBe(true);
       await expect(secondResult).resolves.toBe(true);
 
-      expect(mockActionQueue.enqueueDurably).toHaveBeenCalledTimes(2);
+      await vi.waitFor(() => expect(mockActionQueue.enqueueDurably).toHaveBeenCalledTimes(2));
       expect(committedProjects[0].tasks[0]).toEqual(expect.objectContaining({
         id: 'task-default-serial',
         title: 'Second',
@@ -570,7 +570,7 @@ describe('TaskRecordTrackingService', () => {
         'proj-1',
         expect.objectContaining({ id: 'task-created' }),
       );
-      expect(mockActionQueue.enqueueDurably).toHaveBeenCalledWith(expect.objectContaining({
+      await vi.waitFor(() => expect(mockActionQueue.enqueueDurably).toHaveBeenCalledWith(expect.objectContaining({
         type: 'create',
         entityType: 'task',
         entityId: 'task-created',
@@ -579,7 +579,7 @@ describe('TaskRecordTrackingService', () => {
           sourceUserId: 'test-user',
           task: expect.objectContaining({ id: 'task-created', title: 'Created task' }),
         }),
-      }));
+      })));
     });
 
     it('should leave the local task mutation uncommitted when durable outbox write fails', async () => {
@@ -609,11 +609,11 @@ describe('TaskRecordTrackingService', () => {
         ],
       }))).resolves.toBe(false);
 
-      expect(mockActionQueue.enqueueDurably).toHaveBeenCalledWith(expect.objectContaining({
+      await vi.waitFor(() => expect(mockActionQueue.enqueueDurably).toHaveBeenCalledWith(expect.objectContaining({
         type: 'create',
         entityType: 'task',
         entityId: 'task-durable-failed',
-      }));
+      })));
       expect(updateFns).toEqual([]);
       expect(mockToastService.error).toHaveBeenCalledWith(
         '本地保存失败',
@@ -700,7 +700,7 @@ describe('TaskRecordTrackingService', () => {
           updatedAt: '2026-05-14T09:30:00.000Z',
         }),
       );
-      expect(mockActionQueue.enqueueDurably).toHaveBeenCalledWith(expect.objectContaining({
+      await vi.waitFor(() => expect(mockActionQueue.enqueueDurably).toHaveBeenCalledWith(expect.objectContaining({
         type: 'delete',
         entityType: 'task',
         entityId: 'task-delete-cas',
@@ -710,10 +710,10 @@ describe('TaskRecordTrackingService', () => {
           sourceUserId: 'test-user',
           baseUpdatedAt: '2026-05-14T09:30:00.000Z',
         }),
-      }));
+      })));
     });
 
-    it('should soft-delete shadow connections that duplicate parentId edges', async () => {
+    it('should preserve persisted connections whose endpoints overlap a parentId edge', async () => {
       const project = createProject({
         tasks: [
           createTask({ id: 'task-1', parentId: null }),
@@ -722,6 +722,9 @@ describe('TaskRecordTrackingService', () => {
         connections: [createConnection({ id: 'conn-shadow', source: 'task-1', target: 'task-2' })],
       });
 
+      const originalConnection = project.connections[0];
+      expect(Object.prototype.hasOwnProperty.call(originalConnection, 'deletedAt')).toBe(false);
+      expect(Object.prototype.hasOwnProperty.call(originalConnection, 'updatedAt')).toBe(false);
       mockProjectState.activeProject.mockReturnValue(project);
       mockProjectState.updateProjects.mockImplementation((fn: (projects: Project[]) => Project[]) => {
         const [updatedProject] = fn([project]);
@@ -732,13 +735,13 @@ describe('TaskRecordTrackingService', () => {
 
       await expect(service.recordAndUpdate((currentProject) => ({ ...currentProject }))).resolves.toBe(true);
 
-      expect(project.connections[0]).toEqual(
-        expect.objectContaining({
-          id: 'conn-shadow',
-          deletedAt: expect.any(String),
-          updatedAt: expect.any(String),
-        })
-      );
+      // Capture isolates mutable references; the persisted identity and every field must survive.
+      expect(project.connections[0]).toEqual(originalConnection);
+      expect(project.connections[0]).toEqual(expect.objectContaining({
+        id: 'conn-shadow',
+        source: 'task-1',
+        target: 'task-2',
+      }));
     });
   });
 

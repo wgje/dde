@@ -142,6 +142,18 @@ describe('ConflictModalComponent', () => {
     fixture.detectChanges();
   });
 
+  it('keeps the choices and overwrite warnings without repeated instructional labels', () => {
+    const text = fixture.nativeElement.textContent as string;
+    expect(text).not.toContain('无需逐项查看也能处理');
+    expect(text).not.toContain('适合你确认');
+    expect(text).not.toContain('操作说明');
+    expect(text).toContain('保留本地修改');
+    expect(text).toContain('采用云端版本');
+    expect(getByTestId<HTMLElement>(fixture, 'conflict-resolve-local').textContent).toContain('覆盖云端');
+    expect(getByTestId<HTMLElement>(fixture, 'conflict-resolve-remote').textContent).toContain('放弃本地');
+    expect(fixture.nativeElement.querySelector('[aria-describedby="conflict-modal-description"]')).not.toBeNull();
+  });
+
   it('should toggle selective mode and emit primary action outputs on click', () => {
     const resolveLocalSpy = vi.fn();
     const resolveRemoteSpy = vi.fn();

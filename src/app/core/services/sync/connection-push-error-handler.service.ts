@@ -4,7 +4,8 @@ import type { Connection } from '../../../../models';
 import { LoggerService } from '../../../../services/logger.service';
 import { SentryLazyLoaderService } from '../../../../services/sentry-lazy-loader.service';
 import { isPermanentFailureError, PermanentFailureError } from '../../../../utils/permanent-failure-error';
-import { supabaseErrorToError, type EnhancedError } from '../../../../utils/supabase-error';
+import { isUpgradeRequiredError, supabaseErrorToError, type EnhancedError } from '../../../../utils/supabase-error';
+import { SyncStateService } from './sync-state.service';
 import { RetryQueueService, type RetryQueueLastFailure } from './retry-queue.service';
 import { createRetryQueueLastFailure } from './retry-queue-failure-context';
 
@@ -22,6 +23,7 @@ export class ConnectionPushErrorHandlerService {
   private readonly logger = inject(LoggerService).category('ConnectionSyncOps');
   private readonly retryQueueService = inject(RetryQueueService);
   private readonly sentryLazyLoader = inject(SentryLazyLoaderService);
+  private readonly syncStateService = inject(SyncStateService);
 
   async handlePushConnectionError(
     error: unknown,
@@ -34,6 +36,19 @@ export class ConnectionPushErrorHandlerService {
   ): Promise<boolean> {
     if (isPermanentFailureError(error)) {
       throw error;
+    }
+
+    if (isUpgradeRequiredError(error as { code?: unknown; message?: unknown; errorType?: unknown })) {
+      // Recoverable pause: the bundle predates the owner identity floor. Keep the
+      // exact connection/operationId owner-scoped, never burn retry budget.
+      this.syncStateService.setCloudSyncPausedReason('upgrade-required');
+      const upgradeError = this.ensureEnhancedError(error);
+      if (fromRetryQueue) {
+        throw upgradeError;
+      }
+      this.logger.info('连接同步暂停：客户端需要升级后继续', { connectionId: connection.id, projectId });
+      await enqueueRetry(connection, projectId, sourceUserId, undefined, operationId, { errorType: upgradeError.errorType || 'UpgradeRequiredError', message: upgradeError.message, recordedAt: Date.now() });
+      return false;
     }
 
     const enhanced = this.ensureEnhancedError(error);
@@ -94,6 +109,23 @@ export class ConnectionPushErrorHandlerService {
 
     if (enhanced.errorType === 'VersionConflictError') {
       this.throwConnectionVersionConflict(enhanced, connection, projectId);
+    }
+
+    if (enhanced.code === 'CONNECTION_ENDPOINT_IDENTITY_CONFLICT') {
+      // Endpoint uniqueness is ambiguous provenance, not a retryable transport
+      // failure. Surface it as terminal so RetryQueue/ActionQueue persist the
+      // original local relation and stop replaying it against another id.
+      throw new PermanentFailureError(
+        'Connection endpoint identity conflict',
+        enhanced,
+        {
+          operation: 'pushConnection.endpointIdentityConflict',
+          connectionId: connection.id,
+          projectId,
+          source: connection.source,
+          target: connection.target,
+        },
+      );
     }
 
     if (this.isConnectionForeignKeyError(enhanced)) {

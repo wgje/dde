@@ -71,6 +71,8 @@ export interface LinkRelinkInfo {
   oldToId: string;
   newFromId: string;
   newToId: string;
+  /** Exact relation UUID carried by the GoJS link; never inferred from endpoints. */
+  connectionId?: string;
 }
 
 interface LinkRelinkContext {
@@ -597,7 +599,10 @@ export class FlowEventService {
       oldFromId,
       oldToId,
       newFromId: context.newFromId,
-      newToId: context.newToId
+      newToId: context.newToId,
+      ...(typeof context.link.data?.connectionId === 'string'
+        ? { connectionId: context.link.data.connectionId }
+        : {}),
     };
   }
 

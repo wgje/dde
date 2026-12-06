@@ -16,8 +16,8 @@ describe('DemoFlowControlsPreviewComponent real safe controls', () => {
   async function render(state: string) {
     const bindings: Array<[unknown, string[], string[]]> = [
       [FlowCascadeAssignDialogComponent, ['data'], ['confirm','cancel']],
-      [FlowBatchDeleteDialogComponent, ['data','isMobile'], ['confirm','cancel']],
-      [FlowDeleteConfirmComponent, ['task','keepChildren','hasChildren','isMobile'], ['cancel','confirm','keepChildrenChange']],
+      [FlowBatchDeleteDialogComponent, ['data','isMobile','pending'], ['confirm','cancel']],
+      [FlowDeleteConfirmComponent, ['task','keepChildren','hasChildren','isMobile','pending'], ['cancel','confirm','keepChildrenChange']],
       [FlowLinkTypeDialogComponent, ['data'], ['cancel','parentChildLink','crossTreeLink']],
       [FlowLinkActionMenuComponent, ['menu'], ['edit','view','deleteLink','cancel']],
       [FlowLinkDeleteHintComponent, ['hint'], ['confirm','cancel']],
@@ -41,6 +41,32 @@ describe('DemoFlowControlsPreviewComponent real safe controls', () => {
     const fixture = await render(state);
     expect(fixture.nativeElement.querySelector('.control-preview').children.length).toBeGreaterThan(0);
     expect(read).not.toHaveBeenCalled(); expect(write).not.toHaveBeenCalled();
+    fixture.destroy();
+  });
+  it('batch deletion result dismisses its actual confirmation and fresh fixtures restore it', async () => {
+    const fixture = await render('batch-delete');
+    const modal = fixture.debugElement.query(By.directive(FlowBatchDeleteDialogComponent));
+    expect(modal).not.toBeNull();
+    const button = Array.from(fixture.nativeElement.querySelectorAll('app-flow-batch-delete-dialog button')).find(node => (node as HTMLElement).textContent?.trim() === '确认删除') as HTMLButtonElement;
+    button.click(); fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('app-flow-batch-delete-dialog .fixed')).toBeNull();
+    fixture.destroy(); TestBed.resetTestingModule();
+    const result = await render('batch-delete-result');
+    expect(result.nativeElement.querySelector('app-flow-batch-delete-dialog .fixed')).toBeNull();
+    expect(result.nativeElement.textContent).toContain('已删除虚拟任务');
+    result.destroy(); TestBed.resetTestingModule();
+    const fresh = await render('batch-delete');
+    expect(fresh.nativeElement.querySelector('app-flow-batch-delete-dialog .fixed')).not.toBeNull();
+    fresh.destroy();
+  });
+  it('mounts reachable mobile navigation without a fixed-height estimate', async () => {
+    const fixture = await render('toolbar-mobile');
+    const navigation = fixture.nativeElement.querySelector('[data-testid="flow-mobile-navigation"]');
+    expect(navigation).not.toBeNull();
+    expect(navigation.parentElement.style.top).not.toContain('vh');
+    expect(navigation.parentElement.classList.contains('top-2')).toBe(true);
+    const menu = navigation.querySelector('[title="打开项目列表"]') as HTMLButtonElement;
+    menu.click(); fixture.detectChanges();
     fixture.destroy();
   });
   it('clears a virtual multiple selection with the real toolbar button', async () => {

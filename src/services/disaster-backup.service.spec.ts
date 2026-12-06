@@ -45,6 +45,7 @@ import { archiveStageContext, archiveStageOperations, captureArchiveStageMarker,
 import { readFocusArchiveDeadLetterExportSnapshot } from './focus-conflict-archive-backup.helpers';
 import type { FocusConflictArchiveRecord } from './focus-conflict-archive.helpers';
 import type { BackupData } from '../../supabase/functions/_shared/backup-utils';
+import { canonicalProjects, canonicalize } from './local-reload-checkpoint.helpers';
 
 import {
   createBackupTableClient,
@@ -126,14 +127,18 @@ function createActionQueueOwnerStorageService(): ActionQueueOwnerStorageService 
 
 describe('DisasterBackupService', () => {
   let trackedConflictStorage: ConflictStorageService | null = null;
+  let fixtureIndexedDb: typeof indexedDB;
 
   beforeAll(async () => {
+    fixtureIndexedDb = indexedDB;
     // A previous shared-worker suite may already have opened idb-keyval's cached default store.
     // Keep this real connection warm so fixture isolation cannot rely on file execution order.
     await getKeyvalValue('disaster-backup-fixture-connection-probe');
   });
 
   beforeEach(async () => {
+    // Keep native readers and idb-keyval's cached connection on the same physical factory.
+    vi.stubGlobal('indexedDB', fixtureIndexedDb);
     localStorage.clear();
     resetBrowserNetworkSuspensionTrackingForTests();
     trackedConflictStorage = null;
@@ -168,6 +173,7 @@ describe('DisasterBackupService', () => {
     }
 
     resetBrowserNetworkSuspensionTrackingForTests();
+    vi.unstubAllGlobals();
   }, DISASTER_BACKUP_TEST_HOOK_TIMEOUT_MS);
 
   registerDisasterBackupReconciliationIdbSpecs({
@@ -837,6 +843,85 @@ describe('DisasterBackupService', () => {
     expect(typeof current['isRead']).toBe('boolean');
     expect(typeof current['isCompleted']).toBe('boolean');
     expect(typeof current['isArchived']).toBe('boolean');
+  });
+
+  it('reads an exact durable reload checkpoint from owner-bound snapshot and IDB cursor', async () => {
+    const project = { ...createProject(), connections: [] };
+    const cursor = { updatedAt: '2026-03-02T00:00:00.000Z', entityType: 'project', id: project.id };
+    await seedStore('nanoflow-store-cache', 3, db => {
+      if (!db.objectStoreNames.contains('sync_cursors')) db.createObjectStore('sync_cursors', { keyPath: 'key' });
+    }, async db => {
+      const tx = db.transaction('sync_cursors', 'readwrite');
+      tx.objectStore('sync_cursors').put({
+        key: 'project:user-1:project-1', scope: 'project', userId: 'user-1', projectId: project.id,
+        cursor, committedAt: '2026-03-02T00:00:01.000Z',
+      });
+      await new Promise<void>((resolve, reject) => {
+        tx.oncomplete = () => resolve(); tx.onerror = () => reject(tx.error);
+      });
+    });
+    localStorage.setItem('nanoflow.offline-cache-v2.user-1', JSON.stringify({
+      ownerUserId: 'user-1', projects: [project],
+    }));
+    localStorage.setItem('nanoflow.retry-queue', '[]');
+
+    const checkpoint = await createLocalBackupService()
+      .buildLocalReloadCheckpoint([project], 'user-1');
+
+    expect(checkpoint).toEqual({
+      projects: canonicalProjects([project]),
+      retryQueue: [],
+      cursors: { 'project-1': canonicalize(cursor) },
+      metadata: true,
+    });
+  });
+
+  it('rejects a durable snapshot owned by a different account', async () => {
+    const project = createProject();
+    localStorage.setItem('nanoflow.offline-cache-v2.user-1', JSON.stringify({
+      ownerUserId: 'user-2', projects: [project],
+    }));
+    localStorage.setItem('nanoflow.retry-queue', '[]');
+
+    const checkpoint = await createLocalBackupService()
+      .buildLocalReloadCheckpoint([project], 'user-1');
+
+    expect(checkpoint.projects).toBeNull();
+    expect(checkpoint.metadata).toBe(false);
+  });
+
+  it('proves a genuinely missing cursor row as exact null absence', async () => {
+    const project = { ...createProject(), connections: [] };
+    await seedStore('nanoflow-store-cache', 3, db => {
+      if (!db.objectStoreNames.contains('sync_cursors')) db.createObjectStore('sync_cursors', { keyPath: 'key' });
+    }, async () => undefined);
+    localStorage.setItem('nanoflow.offline-cache-v2.user-1', JSON.stringify({
+      ownerUserId: 'user-1', projects: [project],
+    }));
+    localStorage.setItem('nanoflow.retry-queue', '[]');
+
+    const checkpoint = await createLocalBackupService()
+      .buildLocalReloadCheckpoint([project], 'user-1');
+
+    expect(checkpoint.cursors).toEqual({ [project.id]: canonicalize(null) });
+    expect(checkpoint.metadata).toBe(true);
+  });
+
+  it('does not treat a missing cursor store as exact absence', async () => {
+    const project = { ...createProject(), connections: [] };
+    await seedStore('nanoflow-store-cache', 3, db => {
+      if (!db.objectStoreNames.contains('other_store')) db.createObjectStore('other_store', { keyPath: 'key' });
+    }, async () => undefined);
+    localStorage.setItem('nanoflow.offline-cache-v2.user-1', JSON.stringify({
+      ownerUserId: 'user-1', projects: [project],
+    }));
+    localStorage.setItem('nanoflow.retry-queue', '[]');
+
+    const checkpoint = await createLocalBackupService()
+      .buildLocalReloadCheckpoint([project], 'user-1');
+
+    expect(checkpoint.cursors).toBeNull();
+    expect(checkpoint.metadata).toBe(false);
   });
 
   it('rejects malformed current-owner content fail-closed', async () => {

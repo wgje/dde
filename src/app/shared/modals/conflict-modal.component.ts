@@ -57,7 +57,7 @@ interface OperationConflictSummary {
           </div>
           <div>
             <h3 id="conflict-modal-title" class="text-lg font-semibold text-stone-800 dark:text-stone-100">数据冲突</h3>
-            <p id="conflict-modal-description" class="text-xs text-stone-500 dark:text-stone-400">请明确选择由哪一边作为最终结果，或让系统按逐任务方案处理</p>
+            <p id="conflict-modal-description" class="sr-only">请明确选择由哪一边作为最终结果，或让系统按逐任务方案处理</p>
           </div>
         </div>
 
@@ -72,7 +72,6 @@ interface OperationConflictSummary {
             </svg>
             <div>
               <div class="font-medium">{{ activeResolutionLabel() }}</div>
-              <div class="mt-0.5 text-[10px] text-amber-600 dark:text-amber-300">处理中时按钮会暂时锁定，成功后当前窗口会自动关闭。</div>
             </div>
           </div>
         }
@@ -166,18 +165,10 @@ interface OperationConflictSummary {
               }">
               {{ selectiveMode() ? '✓ 逐任务选择模式' : '逐任务选择模式' }}
             </button>
-            @if (selectiveMode()) {
-              <span class="text-[9px] text-stone-400 dark:text-stone-500">对冲突任务逐个指定保留本地或云端版本</span>
-            }
           </div>
         </div>
 
-        @if (!detailsOpen() && !selectiveMode()) {
-          <div class="mb-4 rounded-lg border border-stone-200 dark:border-stone-700 bg-white/60 dark:bg-stone-800/40 px-3 py-2 text-[10px] text-stone-500 dark:text-stone-400">
-            <div class="font-medium text-stone-600 dark:text-stone-300">无需逐项查看也能处理</div>
-            <div class="mt-0.5">直接选择下方任一方案即可；如需逐任务确认，再展开差异详情。</div>
-          </div>
-        } @else {
+        @if (detailsOpen() || selectiveMode()) {
           <!-- 字段级差异对比（支持逐任务展开和选择性保留） -->
           <div class="mb-4">
             <app-conflict-task-diff
@@ -214,7 +205,7 @@ interface OperationConflictSummary {
                 </span>
               }
             </div>
-            <p class="mb-2 text-[11px] text-stone-500 dark:text-stone-400">使用当前设备上的版本作为最终结果，云端内容会被本地内容覆盖。</p>
+            <p class="mb-2 text-[11px] text-stone-500 dark:text-stone-400">覆盖云端对应修改。</p>
             <div class="text-xs text-stone-500 dark:text-stone-400 space-y-1">
               <p class="flex items-center gap-1.5">
                 <span class="w-1.5 h-1.5 rounded-full bg-indigo-400"></span>
@@ -224,9 +215,6 @@ interface OperationConflictSummary {
                 <span class="w-1.5 h-1.5 rounded-full bg-stone-300 dark:bg-stone-500"></span>
                 修改：{{ conflictData()?.localProject?.updatedAt | date:'yyyy-MM-dd HH:mm' }}
               </p>
-            </div>
-            <div class="mt-2 rounded bg-indigo-50 px-2 py-1 text-[10px] text-indigo-600 transition-opacity dark:bg-indigo-900/50 dark:text-indigo-300 md:opacity-0 md:group-hover:opacity-100">
-              适合你确认“我这边才是最新修改”的情况
             </div>
           </button>
 
@@ -253,7 +241,7 @@ interface OperationConflictSummary {
                 </span>
               }
             </div>
-            <p class="mb-2 text-[11px] text-stone-500 dark:text-stone-400">放弃本地尚未同步的修改，直接采用云端已经存在的版本。</p>
+            <p class="mb-2 text-[11px] text-stone-500 dark:text-stone-400">放弃本地未同步修改。</p>
             <div class="text-xs text-stone-500 dark:text-stone-400 space-y-1">
               <p class="flex items-center gap-1.5">
                 <span class="w-1.5 h-1.5 rounded-full bg-teal-400"></span>
@@ -263,9 +251,6 @@ interface OperationConflictSummary {
                 <span class="w-1.5 h-1.5 rounded-full bg-stone-300 dark:bg-stone-500"></span>
                 修改：{{ remoteSnapshotFresh() ? (conflictData()?.remoteProject?.updatedAt | date:'yyyy-MM-dd HH:mm') : '未确认' }}
               </p>
-            </div>
-            <div class="mt-2 rounded bg-teal-50 px-2 py-1 text-[10px] text-teal-600 transition-opacity dark:bg-teal-900/50 dark:text-teal-300 md:opacity-0 md:group-hover:opacity-100">
-              适合你确认“云端那份才是最新正确结果”的情况
             </div>
           </button>
         </div>
@@ -283,7 +268,9 @@ interface OperationConflictSummary {
                   本轮云端快照尚未确认，系统不会根据历史操作证据自动判断。请重新打开冲突以刷新云端版本。
                 </p>
               }
-              <p class="text-[10px] text-violet-600 dark:text-violet-400 mb-1">{{ overallSuggestion() }}</p>
+              @if (remoteSnapshotFresh()) {
+                <p class="text-xs text-violet-600 dark:text-violet-400 mb-1">{{ overallSuggestion() }}</p>
+              }
               <div class="flex flex-wrap items-center gap-2 mb-2 text-[9px]">
                 @if (autoReport()?.autoCount) {
                   <span class="px-1.5 py-0.5 bg-green-100 dark:bg-green-900/40 text-green-600 dark:text-green-400 rounded">{{ autoReport()?.autoCount }} 自动</span>
@@ -336,11 +323,6 @@ interface OperationConflictSummary {
             </div>
           </div>
         </div>
-
-        <details class="text-xs text-stone-400 dark:text-stone-500 mb-4 p-2 bg-stone-50 dark:bg-stone-800 rounded-lg"><summary class="cursor-pointer">操作说明</summary>
-          <span class="font-medium">提示：</span>展开任务可查看具体字段变更。
-          「保留本地修改」= 本地覆盖云端；「采用云端版本」= 云端覆盖本地；「合并并保留两边修改」= 尽量把双方修改都保留下来。
-        </details>
 
         <div class="flex items-center justify-between gap-3">
           <button
@@ -552,6 +534,7 @@ export class ConflictModalComponent {
     const labels: Record<OperationConflictRecord['reason'], string> = {
       'remote-newer': '云端版本较新',
       'remote-tombstone': '云端已删除',
+      'identity-conflict': '关系身份冲突',
       version_mismatch: '版本不匹配',
     };
 

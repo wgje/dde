@@ -1,8 +1,12 @@
+import { isQueueBackupLocalMutationJournal } from './queue-backup-local-mutation-journal';
+import type { DataSafetyLocalMutationRecovery } from './local-mutation-data-safety-bridge';
 import type { FocusConflictArchiveRecord } from './focus-conflict-archive.helpers';
 import type { SyncRpcResult, SyncRpcStatus, TaskWriteIntent } from './sync-rpc-client.service';
 import { buildStoreRestoreOperations } from './data-safety-package-restore-plan.helpers';
 import { validateDataSafetyPackageContents } from './data-safety-package-validation.helpers';
 import type { LegacyRetryReviewBackupItem } from './legacy-retry-review-backup.helpers';
+import type { BackupPendingOfflineSnapshotWrite } from '../../supabase/functions/_shared/backup-utils';
+import type { DataSafetyPendingSnapshotJournal } from './data-safety-pending-snapshot.helpers';
 
 export const DATA_SAFETY_PACKAGE_SCHEMA_VERSION = '1.0.0' as const;
 
@@ -58,9 +62,15 @@ export interface DataSafetyDeadLetterItem extends UnknownRecord {
 export interface DataSafetyOfflineSnapshotMirrors {
   localStorage?: string | null;
   indexedDb?: string | null;
+  /** Recovery evidence; original IDs/bytes retained, inspect-only on restore. */
+  pendingWrites?: BackupPendingOfflineSnapshotWrite[];
+  /** Versioned durable-authority journal export; inspect-only, never replayed as the snapshot. */
+  pendingJournal?: DataSafetyPendingSnapshotJournal;
 }
 
 export interface DataSafetyLocalStateSnapshot {
+  /** Original prepared/activated mutation evidence; imported strictly inspect-only. */
+  localMutationRecovery?: DataSafetyLocalMutationRecovery;
   retryQueue: DataSafetyRetryQueueItem[];
   legacyRetryReview?: LegacyRetryReviewBackupItem[];
   actionQueue: DataSafetyQueuedAction[];
@@ -91,6 +101,7 @@ export interface DataSafetySyncSnapshot {
     retryQueue: number;
     actionQueue: number;
     deadLetters: number;
+    pendingSnapshots?: number;
   };
 }
 
@@ -185,6 +196,7 @@ export interface DataSafetyIntegritySnapshot {
     legacyRetryReview?: number;
     actionQueue: number;
     deadLetters: number;
+    pendingSnapshots?: number;
   };
   checksum: string;
 }
@@ -253,7 +265,7 @@ export interface DataSafetyReplaySummary {
   byEntity: Record<string, number>;
 }
 
-export type DataSafetyReplaySource = 'retryQueue' | 'actionQueue' | 'auditLog';
+export type DataSafetyReplaySource = 'retryQueue' | 'actionQueue' | 'auditLog' | 'pendingSnapshot' | 'localMutationJournal';
 
 export interface DataSafetyReplayPlanStep {
   source: DataSafetyReplaySource;
@@ -283,6 +295,8 @@ export interface DataSafetyReplayPlan {
     retryQueue: number;
     actionQueue: number;
     auditLog: number;
+    pendingSnapshot?: number;
+    localMutationJournal?: number;
   };
 }
 
@@ -411,10 +425,14 @@ export function summarizeReplayableActions(pkg: DataSafetyExportPackage): DataSa
 }
 
 export function buildReplayPlan(pkg: DataSafetyReplayPlanSource): DataSafetyReplayPlan {
+  const pendingStepCount = (pkg.localState.offlineSnapshots?.pendingWrites ?? []).length
+    + (pkg.localState.offlineSnapshots?.pendingJournal ? 1 : 0);
   const steps = [
     ...pkg.replayLog.map(toAuditReplayPlanStep),
     ...pkg.localState.actionQueue.map(toActionQueueReplayPlanStep),
     ...pkg.localState.retryQueue.map(toRetryQueueReplayPlanStep),
+    ...toPendingSnapshotReplayPlanSteps(pkg.localState),
+    ...toLocalMutationInspectionSteps(pkg.localState),
   ].sort(compareReplayPlanSteps);
 
   return {
@@ -428,6 +446,8 @@ export function buildReplayPlan(pkg: DataSafetyReplayPlanSource): DataSafetyRepl
       retryQueue: steps.filter(step => step.source === 'retryQueue').length,
       actionQueue: steps.filter(step => step.source === 'actionQueue').length,
       auditLog: steps.filter(step => step.source === 'auditLog').length,
+      ...(pendingStepCount > 0 ? { pendingSnapshot: pendingStepCount } : {}),
+      ...localMutationInspectionCount(steps),
     },
   };
 }
@@ -466,6 +486,7 @@ function buildTableCounts(
   localState: DataSafetyLocalStateSnapshot,
 ): DataSafetyIntegritySnapshot['tableCounts'] {
   const legacyRetryReviewCount = (localState.legacyRetryReview ?? []).length;
+  const pendingSnapshotCount = (localState.offlineSnapshots?.pendingWrites ?? []).length;
   return {
     projects: localData.projects.length,
     tasks: localData.tasks.length,
@@ -475,6 +496,7 @@ function buildTableCounts(
     actionQueue: localState.actionQueue.length,
     deadLetters: localState.deadLetters.length,
     ...(legacyRetryReviewCount > 0 ? { legacyRetryReview: legacyRetryReviewCount } : {}),
+    ...(pendingSnapshotCount > 0 ? { pendingSnapshots: pendingSnapshotCount } : {}),
   };
 }
 
@@ -621,6 +643,80 @@ function toRetryQueueReplayPlanStep(item: DataSafetyRetryQueueItem): DataSafetyR
   };
 }
 
+function localMutationInspectionCount(steps: DataSafetyReplayPlanStep[]): { localMutationJournal?: number } {
+  const count = steps.filter(step => step.source === 'localMutationJournal').length;
+  return count ? { localMutationJournal: count } : {};
+}
+
+/** Original actions remain inspectable without being placed in any runnable replay source. */
+function toLocalMutationInspectionSteps(localState: DataSafetyLocalStateSnapshot): DataSafetyReplayPlanStep[] {
+  const steps = new Map<string, DataSafetyReplayPlanStep>();
+  for (const evidence of localState.localMutationRecovery?.evidence ?? []) {
+    if (!isQueueBackupLocalMutationJournal(evidence.journal)) continue;
+    for (const entry of evidence.journal.entries) {
+      for (const action of entry.intent.actions) {
+        const original = toActionQueueReplayPlanStep({ ...action });
+        steps.set(`${entry.intentIdentity}:${action.id}`, {
+          ...original, source: 'localMutationJournal', replayable: false,
+          reason: 'local-mutation-journal-inspection-only',
+          rpc: { status: 'local-mutation-history-inspection' },
+          lww: { decision: 'unknown', reason: 'localMutationJournal' },
+        });
+      }
+    }
+  }
+  return [...steps.values()];
+}
+
+function toPendingSnapshotReplayPlanSteps(
+  localState: DataSafetyLocalStateSnapshot,
+): DataSafetyReplayPlanStep[] {
+  const mirrors = localState.offlineSnapshots;
+  if (!mirrors) return [];
+  const steps: DataSafetyReplayPlanStep[] = (mirrors.pendingWrites ?? []).map(record => ({
+    source: 'pendingSnapshot',
+    operationId: `pending-snapshot:${record.id}`,
+    entityType: 'offline-snapshot',
+    entityId: record.id,
+    operation: 'write',
+    replayable: false,
+    reason: 'pending-snapshot-inspection-only',
+    localTimestamp: Date.parse(record.savedAt),
+    updatedAtBaseline: null,
+    retryCount: 0,
+    queue: { enteredRetryQueue: true, retryCount: 0 },
+    rpc: { status: `pending-snapshot-${record.state}` },
+    lww: { decision: 'unknown', reason: `pendingSnapshot-${record.state}` },
+    lastSyncTime: { before: null, after: null, advanced: false },
+  }));
+  if (mirrors.pendingJournal) {
+    const journal = mirrors.pendingJournal;
+    steps.push({
+      source: 'pendingSnapshot',
+      operationId: `pending-snapshot-journal:${journal.ownerUserId}`,
+      entityType: 'offline-snapshot-journal',
+      entityId: journal.ownerUserId,
+      operation: 'inspect',
+      replayable: false,
+      reason: 'durable-journal-inspection-only',
+      localTimestamp: journal.export.current
+        ? Date.parse(journal.export.current.savedAt)
+        : 0,
+      updatedAtBaseline: null,
+      retryCount: 0,
+      queue: { enteredRetryQueue: false, retryCount: 0 },
+      rpc: { status: 'durable-journal-export' },
+      lww: {
+        decision: 'unknown',
+        reason: journal.export.current ? 'durable-journal-committed-current' : 'durable-journal-candidates-only',
+      },
+      lastSyncTime: { before: null, after: null, advanced: false },
+    });
+  }
+  return steps;
+}
+
+
 function compareReplayPlanSteps(a: DataSafetyReplayPlanStep, b: DataSafetyReplayPlanStep): number {
   return a.localTimestamp - b.localTimestamp
     || replaySourceRank(a.source) - replaySourceRank(b.source)
@@ -630,6 +726,8 @@ function compareReplayPlanSteps(a: DataSafetyReplayPlanStep, b: DataSafetyReplay
 }
 
 function replaySourceRank(source: DataSafetyReplaySource): number {
+  if (source === 'localMutationJournal') return 4;
+  if (source === 'pendingSnapshot') return 3;
   if (source === 'auditLog') return 0;
   if (source === 'actionQueue') return 1;
   return 2;

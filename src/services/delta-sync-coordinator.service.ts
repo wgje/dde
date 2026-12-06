@@ -29,6 +29,8 @@ import type {
 } from './action-queue.types';
 import { ActionQueueService } from './action-queue.service';
 import { AuthService } from './auth.service';
+import { SessionRuntimeResetRegistry } from './session-runtime-reset.service';
+import { OfflineSnapshotWriteDeferredError } from './offline-snapshot-write-deferred.error';
 import { LoggerService } from './logger.service';
 import { Project, Task, Connection } from '../models';
 import { SYNC_CONFIG } from '../config';
@@ -55,6 +57,20 @@ export class DeltaSyncCoordinatorService {
   private readonly actionQueue = inject(ActionQueueService);
   private readonly authService = inject(AuthService);
   private readonly retryQueue = inject(RetryQueueService);
+  private sessionGeneration = 0;
+
+  constructor() {
+    inject(SessionRuntimeResetRegistry).register('DeltaSyncCoordinatorService', () => { this.sessionGeneration++; });
+  }
+
+  private captureDeltaSession(): { ownerUserId: string; isCurrent: () => boolean } {
+    const ownerUserId = this.authService.currentUserId() ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
+    const authFence = this.authService.captureAuthIdentityFence();
+    const generation = this.sessionGeneration;
+    return { ownerUserId, isCurrent: () => generation === this.sessionGeneration
+      && ownerUserId === (this.authService.currentUserId() ?? AUTH_CONFIG.LOCAL_MODE_USER_ID)
+      && authFence === this.authService.captureAuthIdentityFence() };
+  }
 
   private isProjectActionQueueStateUnknown(projectId: string, ownerUserId: string): boolean {
     return this.actionQueue.getProjectPendingWriteState(projectId, ownerUserId) === 'unknown';
@@ -344,10 +360,10 @@ export class DeltaSyncCoordinatorService {
       return { taskChanges: 0, connectionChanges: 0 };
     }
 
+    const { ownerUserId, isCurrent } = this.captureDeltaSession();
     this.logger.debug('开始 Delta Sync 增量同步', { projectId });
 
     try {
-      const ownerUserId = this.authService.currentUserId() ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
       if (this.isProjectActionQueueStateUnknown(projectId, ownerUserId)) {
         this.logger.debug('Delta Sync ActionQueue owner 状态未知，保留本地项目和游标', { projectId });
         return { taskChanges: 0, connectionChanges: 0 };
@@ -357,49 +373,17 @@ export class DeltaSyncCoordinatorService {
         return { taskChanges: 0, connectionChanges: 0 };
       }
 
-      const { tasks, connections, nextCursor } = await this.projectSyncCursor.checkForDrift(projectId);
-
-      if (this.isProjectActionQueueStateUnknown(projectId, ownerUserId)) {
-        this.logger.debug('Delta Sync 拉取期间 ActionQueue owner 状态变为未知，保留本地项目和游标', { projectId });
-        return { taskChanges: 0, connectionChanges: 0 };
-      }
-
-      const projectActions = this.actionQueue.getPendingActionsForProject(projectId);
-      const retryQueueSnapshot = this.retryQueue.getOwnerItemsSnapshot(ownerUserId);
-      if (retryQueueSnapshot.status !== 'ready') {
-        this.logger.debug('Delta Sync 拉取期间 RetryQueue owner 状态变为未知，保留本地项目和游标', { projectId });
-        return { taskChanges: 0, connectionChanges: 0 };
-      }
-      
-      if (tasks.length === 0 && connections.length === 0) {
-        this.logger.debug('Delta Sync 无变更', { projectId });
-        return { taskChanges: 0, connectionChanges: 0 };
-      }
-
-      const currentProject = this.projectState.getProjectWithCurrentData(projectId);
-      if (!currentProject) {
-        this.logger.warn('Delta Sync 项目不存在', { projectId });
-        return { taskChanges: 0, connectionChanges: 0 };
-      }
-
-      // 合并任务增量
-      const mergedTasks = this.mergeTasksDelta(
-        currentProject.tasks, tasks, projectId, ownerUserId, projectActions, retryQueueSnapshot.items,
-      );
-      
-      // 合并连接增量
-      const mergedConnections = this.mergeConnectionsDelta(
-        currentProject.connections ?? [], 
-        connections,
-        projectId
-      );
-
-      this.applyDeltaProjectState(projectId, currentProject, mergedTasks, mergedConnections, tasks, connections);
+      const drift = await this.projectSyncCursor.checkForDrift(projectId);
+      if (!this.applySessionDelta(projectId, ownerUserId, drift, isCurrent)) return { taskChanges: 0, connectionChanges: 0 };
+      const { tasks, connections, nextCursor } = drift;
 
       if (nextCursor) {
-        await this.persistDeltaCursor(projectId, nextCursor, ownerUserId);
+        if (!await this.persistDeltaCursor(projectId, nextCursor, ownerUserId, isCurrent)) {
+          return { taskChanges: 0, connectionChanges: 0 };
+        }
       }
 
+      if (!isCurrent()) return { taskChanges: 0, connectionChanges: 0 };
       this.logger.info('Delta Sync 完成', {
         projectId,
         taskChanges: tasks.length,
@@ -408,6 +392,11 @@ export class DeltaSyncCoordinatorService {
 
       return { taskChanges: tasks.length, connectionChanges: connections.length };
     } catch (error) {
+      if (!isCurrent()) return { taskChanges: 0, connectionChanges: 0 };
+      if (error instanceof OfflineSnapshotWriteDeferredError) {
+        this.logger.debug('Delta Sync 暂缓，离线快照尚未取得持久化确认', { projectId, reason: error.reason });
+        return { taskChanges: 0, connectionChanges: 0 };
+      }
       if (isBrowserNetworkSuspendedError(error) || isBrowserNetworkSuspendedWindow()) {
         this.logger.debug('浏览器网络挂起，延后 Delta Sync', { projectId });
         return { taskChanges: 0, connectionChanges: 0 };
@@ -420,6 +409,54 @@ export class DeltaSyncCoordinatorService {
       });
       return { taskChanges: 0, connectionChanges: 0 };
     }
+  }
+
+  private applySessionDelta(
+    projectId: string, ownerUserId: string,
+    drift: Awaited<ReturnType<ProjectSyncCursorService['checkForDrift']>>, isCurrent: () => boolean,
+  ): boolean {
+    const { tasks, connections } = drift;
+    if (!isCurrent()) return false;
+
+    if (this.isProjectActionQueueStateUnknown(projectId, ownerUserId)) {
+      this.logger.debug('Delta Sync 拉取期间 ActionQueue owner 状态变为未知，保留本地项目和游标', { projectId });
+      return false;
+    }
+
+    const projectActions = this.actionQueue.getPendingActionsForProject(projectId);
+    const retryQueueSnapshot = this.retryQueue.getOwnerItemsSnapshot(ownerUserId);
+    if (retryQueueSnapshot.status !== 'ready') {
+      this.logger.debug('Delta Sync 拉取期间 RetryQueue owner 状态变为未知，保留本地项目和游标', { projectId });
+      return false;
+    }
+
+    if (tasks.length === 0 && connections.length === 0) {
+      this.logger.debug('Delta Sync 无变更', { projectId });
+      return false;
+    }
+
+    const currentProject = this.projectState.getProjectWithCurrentData(projectId);
+    if (!currentProject) {
+      this.logger.warn('Delta Sync 项目不存在', { projectId });
+      return false;
+    }
+
+    // 合并任务增量
+    const mergedTasks = this.mergeTasksDelta(
+      currentProject.tasks, tasks, projectId, ownerUserId, projectActions, retryQueueSnapshot.items,
+    );
+
+    // 合并连接增量
+    const mergedConnections = this.mergeConnectionsDelta(
+      currentProject.connections ?? [],
+      connections,
+      projectId
+    );
+
+    if (!isCurrent()) return false;
+    this.applyDeltaProjectState(projectId, currentProject, mergedTasks, mergedConnections, tasks, connections);
+
+    return isCurrent();
   }
 
   private applyDeltaProjectState(
@@ -452,13 +489,15 @@ export class DeltaSyncCoordinatorService {
     projectId: string,
     nextCursor: NonNullable<Awaited<ReturnType<ProjectSyncCursorService['checkForDrift']>>['nextCursor']>,
     ownerUserId: string,
-  ): Promise<void> {
-    if (this.isProjectActionQueueStateUnknown(projectId, ownerUserId)) return;
-    if (this.retryQueue.getOwnerItemsSnapshot(ownerUserId).status !== 'ready') return;
+    isCurrent: () => boolean,
+  ): Promise<boolean> {
+    const canCommit = () => isCurrent() && !this.isProjectActionQueueStateUnknown(projectId, ownerUserId)
+      && this.retryQueue.getOwnerItemsSnapshot(ownerUserId).status === 'ready';
+    if (!canCommit()) return false;
     await this.projectDataService.saveOfflineSnapshotAndWait(this.projectState.getProjectsWithCurrentData());
-    if (this.isProjectActionQueueStateUnknown(projectId, ownerUserId)) return;
-    if (this.retryQueue.getOwnerItemsSnapshot(ownerUserId).status !== 'ready') return;
+    if (!canCommit()) return false;
     await this.projectSyncCursor.commitProjectSyncCursor(projectId, nextCursor);
+    return isCurrent();
   }
 
   /**

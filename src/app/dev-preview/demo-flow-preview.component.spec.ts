@@ -1,3 +1,4 @@
+import { FlowDiagramConfigService } from '../features/flow/services/flow-diagram-config.service';
 import { Injector, NgZone, runInInjectionContext } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
@@ -110,6 +111,7 @@ describe('DemoFlowPreviewComponent fixture and lifetime', () => {
     memory.diagramInstance = instance as never;
     const injector = Injector.create({providers: [
       {provide: DemoFlowMemoryService, useValue: memory},
+      {provide: FlowDiagramConfigService, useValue: {}},
       {provide: NgZone, useValue: {runOutsideAngular: (fn: () => unknown) => fn()}},
     ]});
     const component = runInInjectionContext(injector, () => new DemoFlowPreviewComponent());

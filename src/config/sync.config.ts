@@ -169,15 +169,15 @@ export const FIELD_SELECT_CONFIG = {
    * 【P0 修复】必须包含 content，否则同步时会丢失任务内容
    * 【P0-1 修复】必须包含 attachments，否则增量同步会清空附件列表
    */
-  TASK_LIST_FIELDS: 'id,title,content,stage,parent_id,order,rank,status,x,y,updated_at,deleted_at,short_id,attachments,tags,priority,due_date,expected_minutes,cognitive_load,wait_minutes,created_at,completed_at,parking_meta,attention_meta',
+  TASK_LIST_FIELDS: 'id,title,content,stage,parent_id,order,rank,status,x,y,updated_at,deleted_at,short_id,structure_revision,attachments,tags,priority,due_date,expected_minutes,cognitive_load,wait_minutes,created_at,completed_at,parking_meta,attention_meta',
   /** 任务详情字段（包含 content 和 attachments） */
-  TASK_DETAIL_FIELDS: 'id,title,content,stage,parent_id,order,rank,status,x,y,updated_at,deleted_at,short_id,attachments,tags,priority,due_date,expected_minutes,cognitive_load,wait_minutes,created_at,completed_at,parking_meta,attention_meta',
+  TASK_DETAIL_FIELDS: 'id,title,content,stage,parent_id,order,rank,status,x,y,updated_at,deleted_at,short_id,structure_revision,attachments,tags,priority,due_date,expected_minutes,cognitive_load,wait_minutes,created_at,completed_at,parking_meta,attention_meta',
   /** 任务完整字段（用于全量加载，替代 select('*')） */
-  TASK_FULL_FIELDS: 'id,title,content,stage,parent_id,order,rank,status,x,y,updated_at,deleted_at,short_id,attachments,created_at,completed_at,project_id,priority,due_date,expected_minutes,cognitive_load,wait_minutes,tags,parking_meta,attention_meta',
+  TASK_FULL_FIELDS: 'id,title,content,stage,parent_id,order,rank,status,x,y,updated_at,deleted_at,short_id,structure_revision,attachments,created_at,completed_at,project_id,priority,due_date,expected_minutes,cognitive_load,wait_minutes,tags,parking_meta,attention_meta',
   /** 连接字段 */
-  CONNECTION_FIELDS: 'id,source_id,target_id,title,description,deleted_at,updated_at',
+  CONNECTION_FIELDS: 'id,source_id,target_id,title,description,deleted_at,updated_at,identity_version',
   /** 连接完整字段（用于全量加载，替代 select('*')） */
-  CONNECTION_FULL_FIELDS: 'id,project_id,source_id,target_id,title,description,deleted_at,updated_at',
+  CONNECTION_FULL_FIELDS: 'id,project_id,source_id,target_id,title,description,deleted_at,updated_at,identity_version',
   /** 项目列表字段 */
   PROJECT_LIST_FIELDS: 'id,title,description,created_date,updated_at,version,owner_id,deleted_at',
   /** 项目完整字段（用于全量加载，替代 select('*')） */

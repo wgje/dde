@@ -28,6 +28,7 @@
     "filters"
   ],
   "exceptions": {
+    "app-flow-view": "Full GoJS workspace orchestrator remains in the ordinary Demo. This change only wires the real toolbar navigation TemplateRef into the real detail drawer; flow/detail-parked-mobile and flow-controls/toolbar-mobile fixtures cover those actual children, boundary anchoring and callbacks, not full canvas integration.",
     "app-project-shell": "ordinary Demo structural shell",
     "app-parking-dock": "ordinary Demo structural shell",
     "app-login-modal": "out-of-scope authentication",
@@ -40,6 +41,13 @@
     "app-dock-status-machine-pip": "Native document-picture-in-picture host requires user gesture/browser capability; status/* covers in-page HUD, not native PiP."
   },
   "selectorFixtureHints": {
+    "app-text-view": {
+      "test": "src/app/dev-preview/demo-text-view-preview.component.spec.ts",
+      "scenario": {
+        "widget": "text-view",
+        "state": "archive-after"
+      }
+    },
     "app-text-task-card": {
       "test": "src/app/dev-preview/demo-task-preview.component.spec.ts",
       "scenario": {
@@ -110,11 +118,39 @@
         "state": "preview"
       }
     },
-    "app-conflict-modal": {
-      "test": "src/app/dev-preview/demo-dashboard-preview.component.spec.ts",
+    "app-settings-modal-focus": {
+      "test": "src/app/dev-preview/demo-preview-surfaces.component.spec.ts",
       "scenario": {
-        "widget": "dashboard",
-        "state": "resolution"
+        "widget": "settings",
+        "state": "focus"
+      }
+    },
+    "app-settings-modal-routines": {
+      "test": "src/app/dev-preview/demo-preview-surfaces.component.spec.ts",
+      "scenario": {
+        "widget": "settings",
+        "state": "routines"
+      }
+    },
+    "app-settings-modal-transfer": {
+      "test": "src/app/dev-preview/demo-preview-surfaces.component.spec.ts",
+      "scenario": {
+        "widget": "settings",
+        "state": "data"
+      }
+    },
+    "app-settings-modal-backup": {
+      "test": "src/app/dev-preview/demo-preview-surfaces.component.spec.ts",
+      "scenario": {
+        "widget": "settings",
+        "state": "backup-setup"
+      }
+    },
+    "app-settings-modal-siyuan": {
+      "test": "src/app/dev-preview/demo-preview-surfaces.component.spec.ts",
+      "scenario": {
+        "widget": "settings",
+        "state": "siyuan-direct"
       }
     },
     "app-dashboard-modal": {
@@ -418,6 +454,13 @@
         "state": "appearance"
       }
     },
+    "app-settings-help-label": {
+      "test": "src/app/dev-preview/demo-preview-surfaces.component.spec.ts",
+      "scenario": {
+        "widget": "settings",
+        "state": "layout"
+      }
+    },
     "app-new-project-modal": {
       "test": "src/app/dev-preview/demo-controls-preview.component.spec.ts",
       "scenario": {
@@ -446,18 +489,18 @@
         "state": "create"
       }
     },
+    "app-text-view-header": {
+      "test": "src/app/dev-preview/demo-text-filters-preview.component.spec.ts",
+      "scenario": {
+        "widget": "filters",
+        "state": "top"
+      }
+    },
     "app-text-stages": {
       "test": "src/app/dev-preview/demo-text-layout-preview.component.spec.ts",
       "scenario": {
         "widget": "text-layout",
         "state": "default"
-      }
-    },
-    "app-settings-modal-queue-restore": {
-      "test": "src/app/dev-preview/demo-queue-restore-preview.component.spec.ts",
-      "scenario": {
-        "widget": "settings-queue",
-        "state": "preview"
       }
     },
     "app-workspace-sidebar-panel": {
@@ -467,53 +510,18 @@
         "state": "mobile-exception-stack"
       }
     },
-    "app-text-view-header": {
-      "test": "src/app/dev-preview/demo-text-filters-preview.component.spec.ts",
+    "app-conflict-modal": {
+      "test": "src/app/dev-preview/demo-dashboard-preview.component.spec.ts",
       "scenario": {
-        "widget": "filters",
-        "state": "top"
+        "widget": "dashboard",
+        "state": "resolution"
       }
     },
-    "app-settings-modal-focus": {
-      "test": "src/app/dev-preview/demo-preview-surfaces.component.spec.ts",
+    "app-settings-modal-queue-restore": {
+      "test": "src/app/dev-preview/demo-queue-restore-preview.component.spec.ts",
       "scenario": {
-        "widget": "settings",
-        "state": "focus"
-      }
-    },
-    "app-settings-modal-routines": {
-      "test": "src/app/dev-preview/demo-preview-surfaces.component.spec.ts",
-      "scenario": {
-        "widget": "settings",
-        "state": "routines"
-      }
-    },
-    "app-settings-modal-transfer": {
-      "test": "src/app/dev-preview/demo-preview-surfaces.component.spec.ts",
-      "scenario": {
-        "widget": "settings",
-        "state": "data"
-      }
-    },
-    "app-settings-modal-backup": {
-      "test": "src/app/dev-preview/demo-preview-surfaces.component.spec.ts",
-      "scenario": {
-        "widget": "settings",
-        "state": "backup-setup"
-      }
-    },
-    "app-settings-modal-siyuan": {
-      "test": "src/app/dev-preview/demo-preview-surfaces.component.spec.ts",
-      "scenario": {
-        "widget": "settings",
-        "state": "siyuan-direct"
-      }
-    },
-    "app-settings-help-label": {
-      "test": "src/app/dev-preview/demo-preview-surfaces.component.spec.ts",
-      "scenario": {
-        "widget": "settings",
-        "state": "layout"
+        "widget": "settings-queue",
+        "state": "preview"
       }
     },
     "app-demo-banner": {

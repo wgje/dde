@@ -1,10 +1,11 @@
-import { Component, inject, Input, Output, EventEmitter, signal, computed, effect, ChangeDetectionStrategy, ElementRef, HostListener } from '@angular/core';
+import { isTaskWithinRoot } from '../../../../utils/task-visible-hierarchy';
+import { Component, inject, Input, Output, EventEmitter, signal, computed, effect, ChangeDetectionStrategy, ElementRef, HostListener, OnDestroy, untracked } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { UiStateService } from '../../../../services/ui-state.service';
 import { ProjectStateService } from '../../../../services/project-state.service';
 import { LoggerService } from '../../../../services/logger.service';
 import { Task } from '../../../../models';
-import { DropTargetInfo, TaskTouchStartPayload } from './text-view.types';
+import { StageData, DropTargetInfo, TaskTouchStartPayload } from './text-view.types';
 import { TextStageCardComponent } from './text-stage-card.component';
 
 /**
@@ -177,7 +178,7 @@ import { TextStageCardComponent } from './text-stage-card.component';
     }
   `]
 })
-export class TextStagesComponent {
+export class TextStagesComponent implements OnDestroy {
   private readonly element = inject<ElementRef<HTMLElement>>(ElementRef);
   readonly uiState = inject(UiStateService);
   readonly projectState = inject(ProjectStateService);
@@ -236,77 +237,29 @@ export class TextStagesComponent {
     return task.title || task.displayId || '未命名任务';
   });
 
-  /** 可选阶段列表（考虑延伸筛选后的有效阶段） */
-  readonly availableStages = computed(() => {
+  /** 延伸筛选后的阶段（按实体 ID 判定，根缺失时退回全部阶段） */
+  private readonly scopedStages = computed(() => {
+    const stages = this.projectState.stages();
     const rootFilter = this.uiState.stageViewRootFilter();
-    let stages = this.projectState.stages();
-    
-    // 如果有延伸筛选，只保留有该根任务子孙的阶段
-    if (rootFilter !== 'all') {
-      const root = this.projectState.getTask(rootFilter);
-      if (root) {
-        stages = stages.filter(stage =>
-          stage.tasks.some(task =>
-            task.id === root.id || task.displayId.startsWith(root.displayId + ',')
-          )
-        );
-      }
-    }
-    
-    return stages;
+    if (rootFilter === 'all') return stages;
+    const root = this.projectState.getTask(rootFilter);
+    if (!root) return stages;
+    const getTask = (id: string) => this.projectState.getTask(id);
+    return stages
+      .map(stage => ({
+        ...stage,
+        tasks: stage.tasks.filter(task => isTaskWithinRoot(getTask(task.id) ?? task, root.id, getTask))
+      }))
+      .filter(stage => stage.tasks.length > 0);
   });
+
+  /** 可选阶段列表（考虑延伸筛选后的有效阶段） */
+  readonly availableStages = computed(() => this.scopedStages());
 
   readonly visibleStages = computed(() => {
     const stageFilter = this.uiState.stageFilter();
-    const rootFilter = this.uiState.stageViewRootFilter();
-    let stages = this.projectState.stages();
-    
-    // 应用阶段筛选
-    if (stageFilter !== 'all') {
-      stages = stages.filter(s => s.stageNumber === stageFilter);
-    }
-    
-    // 应用延伸筛选
-    if (rootFilter !== 'all') {
-      const root = this.projectState.getTask(rootFilter);
-      if (root) {
-        // DEBUG: 追踪带有 "?" displayId 的任务
-        const allStage1Tasks = stages.flatMap(s => s.tasks).filter(t => t.stage === 1 && !t.parentId);
-        const tasksWithQuestionMark = allStage1Tasks.filter(t => t.displayId === '?');
-        if (tasksWithQuestionMark.length > 0) {
-          this.logger.warn('TextStages', 'Stage 1 roots with displayId="?"', 
-            tasksWithQuestionMark.map(t => ({ id: t?.id?.slice(-4) ?? 'unknown', title: t?.title || 'untitled' }))
-          );
-        }
-        
-        const beforeFilter = stages.flatMap(s => s.tasks);
-        stages = stages.map(stage => ({
-          ...stage,
-          tasks: stage.tasks.filter(task => 
-            task.id === root.id || task.displayId.startsWith(root.displayId + ',')
-          )
-        })).filter(stage => stage.tasks.length > 0);
-        const afterFilter = stages.flatMap(s => s.tasks);
-        
-        // DEBUG: 检查是否有任务因为 displayId 问题被过滤掉
-        if (beforeFilter.length !== afterFilter.length) {
-          const filteredOut = beforeFilter.filter(bt => !afterFilter.some(at => at.id === bt.id));
-          const invalidFiltered = filteredOut.filter(t => t.displayId === '?' || !t.displayId?.startsWith(root.displayId));
-          if (invalidFiltered.length > 0) {
-            this.logger.warn('TextStages', 'Tasks filtered out due to displayId mismatch', {
-              rootDisplayId: root.displayId,
-              filteredTasks: invalidFiltered.map(t => ({
-                id: t?.id?.slice(-4) ?? 'unknown',
-                displayId: t?.displayId ?? 'unknown',
-                title: t?.title || 'untitled'
-              }))
-            });
-          }
-        }
-      }
-    }
-    
-    return stages;
+    const stages = this.scopedStages();
+    return stageFilter === 'all' ? stages : stages.filter(stage => stage.stageNumber === stageFilter);
   });
 
   readonly addStageLabel = computed(() => {
@@ -317,28 +270,52 @@ export class TextStagesComponent {
       : '+ 新阶段';
   });
   
+  private collapsedProjectId: string | null = null;
+  private previousTaskStages = new Map<string, number>();
+  private stageExpansionGeneration = 0;
+  /** 失效旧的排队根筛选校正（项目实例切换、新选择或组件销毁）。 */
+  private rootFilterReconcileGeneration = 0;
+  private destroyed = false;
   constructor() {
-    // 初始化时折叠所有阶段
-    queueMicrotask(() => {
-      const collapsed = new Set(this.projectState.stages().map(s => s.stageNumber));
-      this.collapsedStages.set(collapsed);
-    });
-    
-    // 监听项目切换：切换项目时重置阶段折叠状态
     effect(() => {
       const projectId = this.projectState.activeProjectId();
-      
-      if (projectId) {
-        // 项目切换时，折叠所有阶段
-        // 确保用户进入新项目时获得一致的初始状态
-        queueMicrotask(() => {
-          const collapsed = new Set(this.projectState.stages().map(s => s.stageNumber));
-          this.collapsedStages.set(collapsed);
-        });
-      }
+      const stages = this.projectState.stages();
+      untracked(() => this.reconcileStageExpansion(projectId, stages));
     });
   }
-  
+
+  private reconcileStageExpansion(projectId: string | null, stages: StageData[]): void {
+    if (this.destroyed) return;
+    const current = new Map(stages.flatMap(stage => stage.tasks.map(task => [task.id, stage.stageNumber] as const)));
+    if (projectId !== this.collapsedProjectId) {
+      this.collapsedProjectId = projectId;
+      // 只有项目实例切换才让排队中的根筛选校正失效；同项目数据刷新仍需完成校正。
+      this.rootFilterReconcileGeneration++;
+      const collapsed = new Set(stages.map(stage => stage.stageNumber));
+      const generation = ++this.stageExpansionGeneration;
+      queueMicrotask(() => { if (!this.destroyed && this.stageExpansionGeneration === generation) this.collapsedStages.set(collapsed); });
+    } else {
+      const collapsed = new Set(this.collapsedStages());
+      for (const [id, stage] of current) {
+        const previous = this.previousTaskStages.get(id);
+        if (previous !== undefined && previous !== stage && (!collapsed.has(previous) || this.selectedTaskId === id)) collapsed.delete(stage);
+      }
+      this.collapsedStages.set(collapsed);
+    }
+    const filter = this.uiState.stageFilter();
+    // 校验必须使用延伸筛选后的阶段，避免保留全局存在但当前 root 下不可见的阶段。
+    if (filter !== 'all' && !this.scopedStages().some(stage => stage.stageNumber === filter)) {
+      this.uiState.setStageFilter('all');
+    }
+    this.previousTaskStages = current;
+  }
+
+  ngOnDestroy(): void {
+    this.destroyed = true;
+    this.rootFilterReconcileGeneration++;
+    this.stageExpansionGeneration++;
+  }
+
   isStageExpanded(stageNumber: number): boolean {
     return !this.collapsedStages().has(stageNumber);
   }
@@ -366,11 +343,13 @@ export class TextStagesComponent {
   }
   
   setStageFilter(value: 'all' | number) {
+    this.rootFilterReconcileGeneration++;
     this.uiState.setStageFilter(value);
     this.isStageFilterOpen.set(false);
   }
   
   setRootFilter(value: string) {
+    const generation = ++this.rootFilterReconcileGeneration;
     this.uiState.stageViewRootFilter.set(value);
     this.isRootFilterOpen.set(false);
     
@@ -379,6 +358,9 @@ export class TextStagesComponent {
     if (currentStageFilter !== 'all') {
       // 需要在下一个微任务中检查，因为 availableStages 依赖 stageViewRootFilter
       queueMicrotask(() => {
+        // 过期回调（项目切换、新根筛选或新的阶段选择）不得覆盖更新的选择。
+        if (this.destroyed || this.rootFilterReconcileGeneration !== generation) return;
+        if (this.uiState.stageFilter() !== currentStageFilter) return;
         const available = this.availableStages();
         const stillValid = available.some(s => s.stageNumber === currentStageFilter);
         if (!stillValid) {

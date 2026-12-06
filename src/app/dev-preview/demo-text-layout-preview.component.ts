@@ -111,7 +111,7 @@ class TextLayoutPreviewMemory {
           (addNewStage)="memory.source.message.set('示例展示四个阶段；实际工作区支持继续新增。')" />
       </div>
       @if (memory.source.message()) { <p class="preview-status" role="status">{{ memory.source.message() }}</p> }
-      @if (pendingDelete(); as task) { <app-text-delete-dialog [task]="task" [hasChildren]="false" [keepChildren]="false" (cancel)="pendingDelete.set(null)" (confirm)="removeTask(task.id)" /> }
+      @if (pendingDelete(); as task) { <app-text-delete-dialog [task]="task" [hasChildren]="true" [keepChildren]="true" [pending]="deletePending()" (cancel)="pendingDelete.set(null)" (confirm)="removeTask(task.id)" /> }
     </section>
   `,
   styles: [`
@@ -130,6 +130,7 @@ export class DemoTextLayoutPreviewComponent implements OnChanges, AfterViewInit 
   readonly memory = inject(TextLayoutPreviewMemory);
   readonly selectedTaskId = signal<string | null>(null);
   readonly pendingDelete = signal<Task | null>(null);
+  readonly deletePending = signal(false);
   readonly scopeOpen = signal(false);
   readonly scopeLabel = computed(() => this.memory.roots().find(task => task.id === this.memory.scopeFilter())?.title ?? '全部任务');
   private readonly element = inject<ElementRef<HTMLElement>>(ElementRef);
@@ -140,6 +141,8 @@ export class DemoTextLayoutPreviewComponent implements OnChanges, AfterViewInit 
     this.memory.unfinishedOpen.set(!['mobile-collapsed', 'mobile-stage-open'].includes(this.state));
     this.memory.stageFilter.set(this.state === 'filter-selected' ? 2 : 'all');
     this.selectedTaskId.set(['editing', 'mobile-editing', 'more-open'].includes(this.state) ? this.memory.source.task().id : null);
+    this.pendingDelete.set(this.state === 'delete-pending' ? this.memory.source.task() : null);
+    this.deletePending.set(this.state === 'delete-pending');
   }
   ngAfterViewInit(): void {
     queueMicrotask(() => {
@@ -165,6 +168,7 @@ export class DemoTextLayoutPreviewComponent implements OnChanges, AfterViewInit 
       if (replacement) { this.memory.source.task.set(replacement); this.memory.source.additionalTasks.set(remaining); }
     } else this.memory.source.remove(id);
     this.pendingDelete.set(null);
+    this.deletePending.set(false);
     this.selectedTaskId.set(null);
   }
 }

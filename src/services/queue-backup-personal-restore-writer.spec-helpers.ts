@@ -16,6 +16,10 @@ import {
 import type { QueuedAction } from './action-queue.types';
 import type { DataSafetyQueuedAction } from './data-safety-package';
 import { createQueueBackupPersonalRestoreIdentity } from './queue-backup-personal-restore-transition.helpers';
+import { SnapshotDurableAuthority } from './offline-snapshot-durable-authority';
+import {
+  createQueueBackupLocalMutationIntent, createQueueBackupLocalMutationSnapshotMarker,
+} from './queue-backup-local-mutation-journal';
 
 const OWNER = 'user-1';
 const TOKEN = 'restore-token-1';
@@ -317,6 +321,45 @@ export function registerQueueBackupPersonalRestoreWriterSpecs(): void {
       await expect(service.restoreQueue(OWNER)).resolves.toEqual([incumbent, restored]);
     });
 
+    it('retires a prepared local mutation journal on DataSafety restore and rejects its late token', async () => {
+      const service = TestBed.inject(QueueBackupService);
+      const owner = 'journal-restore-owner';
+      const candidateId = crypto.randomUUID();
+      const projectId = crypto.randomUUID();
+      const localAction = makeAction('journal-restore-action');
+      const input = {
+        operationIds: [localAction.operationId], ownerUserId: owner, projectIds: [projectId],
+        actionIds: [localAction.id], actions: [localAction],
+        touchedEntities: [{ entityType: 'task' as const, entityId: crypto.randomUUID(),
+          before: { title: 'before' }, after: { title: 'after' }, structuralReceiptBindings: [] }],
+        structuralReceiptBindings: [], baseline: 'rev-restore', timestamp: 1,
+        expectedSnapshot: { candidateId },
+      };
+      const built = await createQueueBackupLocalMutationIntent(input);
+      await expect(service.prepareLocalMutationJournal(owner, input)).resolves.toMatchObject({ status: 'prepared' });
+      const authority = new SnapshotDurableAuthority({ indexedDB: indexedDB as IDBFactory, ownerUserId: owner });
+      try {
+        const marker = createQueueBackupLocalMutationSnapshotMarker(built.intentIdentity, built.payloadBinding);
+        const savedAt = '2026-12-07T00:00:00.000Z';
+        const payload = JSON.stringify({ ownerUserId: owner, savedAt, projects: [], localMutationIntent: marker });
+        const reserved = await authority.reserve({ id: candidateId, ownerUserId: owner, savedAt, payload });
+        await authority.commit({ ownerUserId: owner, candidateId });
+        const binding = { ownerUserId: owner, candidateId, ordinal: reserved.ordinal,
+          intentIdentity: built.intentIdentity, payloadBinding: built.payloadBinding };
+        const token = await authority.issueLocalMutationProof(binding);
+        await expect(restoreActionQueue(owner, [makeAction('data-safety-new-queue')])).resolves.toBeUndefined();
+        const retired = await readStoreValue(`queue-backup:${owner}`) as {
+          localMutationJournal?: { entries: Array<{ phase: string; blockedReason: string | null }> };
+        };
+        expect(retired.localMutationJournal?.entries[0]).toMatchObject({
+          phase: 'blocked', blockedReason: 'data-safety-restore',
+        });
+        await expect(service.activateLocalMutationJournal(owner, {
+          intentIdentity: built.intentIdentity, payloadBinding: built.payloadBinding,
+        }, binding, token)).resolves.toMatchObject({ status: 'conflict' });
+        await expect(service.restoreQueue(owner)).resolves.toEqual([makeAction('data-safety-new-queue')]);
+      } finally { authority.close(); }
+    });
     it('recovers a terminal lost acknowledgement from its immutable receipt', async () => {
       const service = TestBed.inject(QueueBackupService);
       const incumbent = makeAction('terminal-readback-incumbent');

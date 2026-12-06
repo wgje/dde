@@ -233,7 +233,8 @@ describe('ActionQueueProcessorsService focus and routine processors', () => {
 
     expect(result).toBe(true);
     expect(mockSyncService.saveFocusSession).not.toHaveBeenCalled();
-    expect(mockActionQueueService.moveToDeadLetter).toHaveBeenCalled();
+    expect(mockActionQueueService.moveToDeadLetterDurably).toHaveBeenCalledOnce();
+    expect(mockActionQueueService.moveToDeadLetter).not.toHaveBeenCalled();
   });
 
   it('routine-task:create should return result.ok', async () => {
@@ -367,7 +368,8 @@ describe('ActionQueueProcessorsService focus and routine processors', () => {
 
     expect(result).toBe(true);
     expect(mockSyncService.upsertRoutineTask).not.toHaveBeenCalled();
-    expect(mockActionQueueService.moveToDeadLetter).toHaveBeenCalled();
+    expect(mockActionQueueService.moveToDeadLetterDurably).toHaveBeenCalledOnce();
+    expect(mockActionQueueService.moveToDeadLetter).not.toHaveBeenCalled();
   });
 
   it('routine-completion:create should return result.ok', async () => {
@@ -497,7 +499,8 @@ describe('ActionQueueProcessorsService focus and routine processors', () => {
 
     expect(result).toBe(true);
     expect(mockSyncService.incrementRoutineCompletion).not.toHaveBeenCalled();
-    expect(mockActionQueueService.moveToDeadLetter).toHaveBeenCalled();
+    expect(mockActionQueueService.moveToDeadLetterDurably).toHaveBeenCalledOnce();
+    expect(mockActionQueueService.moveToDeadLetter).not.toHaveBeenCalled();
   });
 
   it('task:create should defer a durable replay when its queue context is missing', async () => {

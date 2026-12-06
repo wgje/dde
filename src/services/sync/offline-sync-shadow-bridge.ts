@@ -5,13 +5,14 @@ import {
   type ShadowComparisonInput,
   type ShadowComparisonRecord,
   type ShadowOutcome,
+  type ShadowOutcomeStatus,
   type ShadowSyncAdapter,
 } from './shadow-sync-adapter';
 
 /** Map the legacy RPC status into the shadow model without changing legacy behavior. */
 export function toShadowOutcome(result: SyncRpcResult): ShadowOutcome {
   return {
-    status: result.status,
+    status: result.status === 'ok' ? 'applied' : result.status as ShadowOutcomeStatus,
     decision: result.decision,
     changedFields: result.changedFields,
     entityId: result.entityId,
