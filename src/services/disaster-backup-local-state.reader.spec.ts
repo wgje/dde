@@ -1,6 +1,7 @@
 import 'fake-indexeddb/auto';
 
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { IDBFactory } from 'fake-indexeddb';
 import { DataSafetyAuditPersistence } from './data-safety-audit-persistence';
 import { normalizeParkedTaskCacheRestoreSnapshot } from './data-safety-indexeddb-local-state';
 import { DisasterBackupLocalStateReader } from './disaster-backup-local-state.reader';
@@ -184,9 +185,16 @@ async function seedParkedTaskRows(rows: unknown[]): Promise<void> {
 }
 describe('DisasterBackupLocalStateReader', () => {
   beforeEach(async () => {
+    // Own a private IDB factory per test: under isolate:false every spec shares the module-load
+    // factory, and a prior file's unclosed connection makes a shared deleteDatabase block forever.
+    vi.stubGlobal('indexedDB', new IDBFactory());
     localStorage.clear();
     sessionStorage.clear();
     await Promise.all([...TEST_DBS, 'nanoflow-offline-command-store'].map(deleteDb));
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
   it('exports only the captured owner offline command store including conflict evidence', async () => {
@@ -235,14 +243,15 @@ describe('DisasterBackupLocalStateReader', () => {
     expect(exported.conflictEvidence[0]?.evidence).toEqual(expect.objectContaining({ losingCommand, winningCommand }));
   });
   it('reads owner-scoped local state and filters project-scoped artifacts', async () => {
-    localStorage.setItem('nanoflow.offline-cache-v2.user-1', JSON.stringify({
+    // This owner belongs only to this fixture; prior failed snapshot evidence must remain exportable.
+    localStorage.setItem('nanoflow.offline-cache-v2.reader-artifacts-owner', JSON.stringify({
       projects: [{ id: 'offline-project' }],
     }));
     localStorage.setItem('nanoflow.retry-queue', JSON.stringify([
       {
         id: 'retry-1',
         operationId: 'operation-retry-1',
-        sourceUserId: 'user-1',
+        sourceUserId: 'reader-artifacts-owner',
         type: 'task',
         operation: 'upsert',
         data: { id: 'task-retry-1', content: 'legacy array item' },
@@ -262,13 +271,13 @@ describe('DisasterBackupLocalStateReader', () => {
         createdAt: 2,
       },
     ]));
-    localStorage.setItem('nanoflow.action-queue.user-1', JSON.stringify([
+    localStorage.setItem('nanoflow.action-queue.reader-artifacts-owner', JSON.stringify([
       { id: 'action-1', entityType: 'project', operation: 'update' },
     ]));
     localStorage.setItem('nanoflow.action-queue.user-2', JSON.stringify([
       { id: 'action-foreign', entityType: 'project', operation: 'update' },
     ]));
-    localStorage.setItem('nanoflow.dead-letter-queue.user-1', JSON.stringify([
+    localStorage.setItem('nanoflow.dead-letter-queue.reader-artifacts-owner', JSON.stringify([
       { id: 'dead-1', reason: 'failed' },
     ]));
     localStorage.setItem('nanoflow.local-tombstones', JSON.stringify({
@@ -279,7 +288,7 @@ describe('DisasterBackupLocalStateReader', () => {
       { projectId: 'project-1', connectionId: 'conn-deleted', timestamp: 123 },
       { projectId: 'project-2', connectionId: 'conn-foreign', timestamp: 456 },
     ]));
-    localStorage.setItem('nanoflow.dock-snapshot.v3.user-1', JSON.stringify({
+    localStorage.setItem('nanoflow.dock-snapshot.v3.reader-artifacts-owner', JSON.stringify({
       savedAt: '2026-03-10T00:00:00.000Z',
       session: { mainTaskId: 'task-1' },
     }));
@@ -290,7 +299,7 @@ describe('DisasterBackupLocalStateReader', () => {
     }));
     localStorage.setItem('nanoflow.launch-snapshot.v2', JSON.stringify({
       version: 2,
-      userId: 'user-1',
+      userId: 'reader-artifacts-owner',
       activeProjectId: 'project-1',
     }));
 
@@ -306,7 +315,7 @@ describe('DisasterBackupLocalStateReader', () => {
         await new Promise<void>((resolve, reject) => {
           const tx = db.transaction('snapshots', 'readwrite');
           tx.objectStore('snapshots').put({
-            id: 'offline-snapshot:user-1',
+            id: 'offline-snapshot:reader-artifacts-owner',
             data: JSON.stringify({ projects: [{ id: 'snapshot-project' }] }),
           });
           tx.oncomplete = () => resolve();
@@ -329,17 +338,17 @@ describe('DisasterBackupLocalStateReader', () => {
       async (db) => {
         await new Promise<void>((resolve, reject) => {
           const tx = db.transaction(['sync_metadata', 'parked_tasks'], 'readwrite');
-          tx.objectStore('sync_metadata').put({ key: 'parking_last_sync_time:user-1', value: 'cursor-1' });
+          tx.objectStore('sync_metadata').put({ key: 'parking_last_sync_time:reader-artifacts-owner', value: 'cursor-1' });
           tx.objectStore('sync_metadata').put({ key: 'parking_last_sync_time:user-2', value: 'cursor-2' });
-          tx.objectStore('parked_tasks').put(createParkedTaskRow());
+          tx.objectStore('parked_tasks').put(createParkedTaskRow({ ownerUserId: 'reader-artifacts-owner', taskId: 'reader-artifacts-owner:task-parked' }));
           tx.objectStore('parked_tasks').put({
             ownerUserId: 'user-2',
             taskId: 'user-2:task-parked-foreign',
             projectId: 'project-1',
           });
           tx.objectStore('parked_tasks').put({
-            ownerUserId: 'user-1',
-            taskId: 'user-1:task-parked-hidden',
+            ownerUserId: 'reader-artifacts-owner',
+            taskId: 'reader-artifacts-owner:task-parked-hidden',
             projectId: 'project-2',
           });
           tx.oncomplete = () => resolve();
@@ -349,13 +358,14 @@ describe('DisasterBackupLocalStateReader', () => {
     );
 
     await seedProjectCursorRows([
-      createProjectCursorRecord(),
+      createProjectCursorRecord({ key: 'project:reader-artifacts-owner:project-1', userId: 'reader-artifacts-owner' }),
       createProjectCursorRecord({
         key: 'project:user-2:project-1',
         userId: 'user-2',
       }),
       createProjectCursorRecord({
-        key: 'project:user-1:project-2',
+        key: 'project:reader-artifacts-owner:project-2',
+        userId: 'reader-artifacts-owner',
         projectId: 'project-2',
       }),
     ]);
@@ -365,14 +375,14 @@ describe('DisasterBackupLocalStateReader', () => {
         lastSyncTime: '2026-03-11T00:00:02.000Z',
         pendingCount: 7,
       }),
-    }).readLocalState('user-1', new Set(['project-1']));
+    }).readLocalState('reader-artifacts-owner', new Set(['project-1']));
 
     expect(localState.offlineSnapshot).toEqual({
       localStorage: JSON.stringify({ projects: [{ id: 'offline-project' }] }),
       indexedDb: JSON.stringify({ projects: [{ id: 'snapshot-project' }] }),
     });
     expect(localState.retryQueue).toEqual([
-      expect.objectContaining({ id: 'retry-1', sourceUserId: 'user-1' }),
+      expect.objectContaining({ id: 'retry-1', sourceUserId: 'reader-artifacts-owner' }),
     ]);
     expect(localState.actionQueue).toEqual([
       expect.objectContaining({ id: 'action-1' }),
@@ -394,21 +404,21 @@ describe('DisasterBackupLocalStateReader', () => {
       v1: null,
       v2: JSON.stringify({
         version: 2,
-        userId: 'user-1',
+        userId: 'reader-artifacts-owner',
         activeProjectId: 'project-1',
       }),
     });
     expect(localState.parkedTaskCache).toEqual({
       entries: [expect.objectContaining({
-        ownerUserId: 'user-1',
-        taskId: 'user-1:task-parked',
+        ownerUserId: 'reader-artifacts-owner',
+        taskId: 'reader-artifacts-owner:task-parked',
         projectId: 'project-1',
       })],
-      syncMetadata: { 'parking_last_sync_time:user-1': 'cursor-1' },
+      syncMetadata: { 'parking_last_sync_time:reader-artifacts-owner': 'cursor-1' },
     });
     expect(normalizeParkedTaskCacheRestoreSnapshot({
       present: true, ...localState.parkedTaskCache,
-    }, 'user-1')).not.toBeNull();
+    }, 'reader-artifacts-owner')).not.toBeNull();
     expect(localState.conflicts).toEqual([
       expect.objectContaining({ projectId: 'project-1' }),
     ]);
@@ -416,7 +426,7 @@ describe('DisasterBackupLocalStateReader', () => {
       expect.objectContaining({ id: 'pending-link-1' }),
     ]);
     expect(localState.dataSafety).toEqual(expect.objectContaining({
-      ownerUserId: 'user-1',
+      ownerUserId: 'reader-artifacts-owner',
       syncSnapshot: expect.objectContaining({
         syncState: expect.objectContaining({
           lastSyncTime: '2026-03-11T00:00:02.000Z',
@@ -424,7 +434,7 @@ describe('DisasterBackupLocalStateReader', () => {
         }),
         projectCursors: [{
           projectId: 'project-1',
-          userId: 'user-1',
+          userId: 'reader-artifacts-owner',
           cursor: {
             updatedAt: '2026-03-11T00:00:00.000Z',
             entityType: 'task',

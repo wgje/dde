@@ -3,6 +3,10 @@ import {
   collectLegacyRetryReviewQueueIdentityOverlapErrors,
   collectLegacyRetryReviewValidationErrors,
 } from './legacy-retry-review-backup.helpers';
+import {
+  collectPendingSnapshotJournalValidationErrors,
+  collectPendingSnapshotRestoreValidationErrors,
+} from './data-safety-pending-snapshot.helpers';
 
 type UnknownRecord = Record<string, unknown>;
 
@@ -88,6 +92,7 @@ function validateDataSafetyLocalState(
   validateDataSafetyActionQueue(value['actionQueue'], errors);
   validateArray(value, 'deadLetters', errors);
   validateArray(value, 'conflicts', errors);
+  validateDataSafetyPendingSnapshots(value['offlineSnapshots'], ownerUserId, errors);
 }
 
 function validateDataSafetyActionQueue(value: unknown, errors: string[]): void {
@@ -177,6 +182,17 @@ function validateTaskWritePayload(
   for (const field of getUnsafeTaskWriteFields(value)) {
     errors.push(`${prefix}.${field} must be a valid task write field`);
   }
+}
+
+function validateDataSafetyPendingSnapshots(
+  offlineSnapshots: unknown,
+  ownerUserId: unknown,
+  errors: string[],
+): void {
+  if (!isRecord(offlineSnapshots)) return;
+  const owner = typeof ownerUserId === 'string' ? ownerUserId : '';
+  errors.push(...collectPendingSnapshotRestoreValidationErrors(owner, offlineSnapshots['pendingWrites']));
+  errors.push(...collectPendingSnapshotJournalValidationErrors(owner, offlineSnapshots['pendingJournal']));
 }
 
 function validateDataSafetySyncSnapshot(value: unknown, errors: string[]): void {

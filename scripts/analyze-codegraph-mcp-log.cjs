@@ -415,6 +415,20 @@ function enrichActivityWithWrapperIdentity(
   };
 }
 
+function compactOverlayFailureDiagnostic(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const compact = {};
+  for (const key of ['errorCode', 'stage', 'reason', 'file', 'field', 'errno']) {
+    if (typeof value[key] === 'string' && value[key].length <= 100 && /^[A-Za-z0-9._-]+$/.test(value[key])) {
+      compact[key] = value[key];
+    }
+  }
+  for (const key of ['attemptCount', 'retryCount', 'maxAttempts', 'actualBytes', 'expectedBytes', 'maxBytes', 'expectedKeyCount', 'actualKeyCount']) {
+    if (Number.isSafeInteger(value[key]) && value[key] >= 0) compact[key] = value[key];
+  }
+  return Object.keys(compact).length > 0 ? compact : undefined;
+}
+
 function compactEvent(event, wrapperStartsByRunId = null) {
   if (!event) return null;
   const wrapperStart = event.event !== 'wrapper.start'
@@ -458,6 +472,8 @@ function compactEvent(event, wrapperStartsByRunId = null) {
     expectedExit: event.expectedExit,
     transportClosedBy: event.transportClosedBy,
     error: event.error,
+    errorCode: typeof event.errorCode === 'string' && /^[A-Za-z0-9._-]{1,100}$/.test(event.errorCode) ? event.errorCode : undefined,
+    diagnostic: compactOverlayFailureDiagnostic(event.diagnostic),
     autoRecycle: event.autoRecycle,
     status: event.status,
     alignmentMode: event.alignmentMode,

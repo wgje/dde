@@ -123,6 +123,33 @@ describe('FlowDiagramConfigService', () => {
     lineageColorService = injector.get(LineageColorService);
   });
 
+  it('preserves a surviving child canvas position through archive and restore projection', () => {
+    const parent = createTask({ id: 'archive-root', title: 'Parent' });
+    const child = createTask({ id: 'archive-child', title: 'Child', stage: 2, parentId: parent.id, displayId: '1,a', x: 0, y: 0 });
+    const existing = new Map<string, go.ObjectData>([[child.id, { key: child.id, stage: 2, parentId: parent.id, loc: '430 220' }]]);
+    const archived = [{ ...parent, status: 'archived' as const }, child];
+    const graph = service.buildDiagramData(archived, createProject(archived), '', existing, { dockedTaskIds: new Set(), focusedTaskId: null });
+    expect(graph.nodeDataArray[0].loc).toBe('430 220');
+    const restored = service.buildDiagramData([parent, child], createProject([parent, child]), '', new Map(graph.nodeDataArray.map(node => [node.key, node])), { dockedTaskIds: new Set(), focusedTaskId: null });
+    expect(restored.nodeDataArray.find(node => node.key === child.id)?.loc).toBe('430 220');
+    expect(child).toMatchObject({ stage: 2, parentId: parent.id, x: 0, y: 0 });
+  });
+
+  it('deduplicates a canonical cross-connection that becomes a projected parent edge', () => {
+    const root=createTask({id:'bridge-root',title:'bridge-root'}), hidden=createTask({id:'bridge-hidden',title:'bridge-hidden',parentId:root.id,stage:2,status:'archived'}), child=createTask({id:'bridge-child',title:'bridge-child',parentId:hidden.id,stage:3});
+    const project=createProject([root,hidden,child]);
+    project.connections=[{id:'bridge-connection',source:root.id,target:child.id} as Connection];
+    const graph=service.buildDiagramData(project.tasks,project,'',new Map(),{dockedTaskIds:new Set(),focusedTaskId:null});
+    expect(graph.linkDataArray).toHaveLength(1);
+    expect(graph.linkDataArray[0]).toMatchObject({from:root.id,to:child.id,isCrossTree:false});
+  });
+  it('never emits dangling parent links when an ancestor is archived', () => {
+    const parent=createTask({id:'hidden-parent',title:'hidden-parent',status:'archived'});
+    const child=createTask({id:'visible-child',title:'visible-child',stage:2,parentId:parent.id,displayId:'1,a'});
+    const result=service.buildDiagramData([parent,child],createProject([parent,child]),'',new Map(),{dockedTaskIds:new Set(),focusedTaskId:null});
+    expect(result.nodeDataArray.find(n=>n.key===child.id)).toMatchObject({stage:1,parentId:null});
+    expect(result.linkDataArray).toEqual([]);
+  });
   it('uses a darker family color for assigned displayId cues', () => {
     const task = createTask({ id: 'root-task', title: 'Root Task', stage: 1, displayId: '1' });
     const result = service.buildDiagramData(
@@ -246,7 +273,7 @@ describe('FlowDiagramConfigService', () => {
     );
 
     const sourceNode = result.nodeDataArray.find(node => node.key === source.id);
-    expect(sourceNode?.sidecarBadgeText).toBe('风险1 · 等待20m · 高负荷 · 资料1');
+    expect(sourceNode?.sidecarBadgeText).toBe('风险1 · 资料1 · 需联调');
     expect(sourceNode?.sidecarExpanded).toBe(false);
     expect(sourceNode?.sidecarTopVisible).toBe(false);
     expect(sourceNode?.sidecarRightVisible).toBe(false);
@@ -254,18 +281,32 @@ describe('FlowDiagramConfigService', () => {
     expect(sourceNode?.sidecarLeftVisible).toBe(false);
     expect(sourceNode?.sidecarBadgeItems?.map(item => item.label)).toEqual([
       '风险1',
-      '等待20m',
-      '高负荷',
       '资料1',
       '需联调',
     ]);
-    expect(sourceNode?.sidecarTopBadgeItems?.map(item => item.label)).toEqual(['高负荷']);
-    expect(sourceNode?.sidecarRightBadgeItems?.map(item => item.label)).toEqual(['风险1', '等待20m']);
-    expect(sourceNode?.sidecarBottomBadgeItems?.map(item => item.label)).toEqual(['需联调']);
-    expect(sourceNode?.sidecarLeftBadgeItems?.map(item => item.label)).toEqual(['资料1']);
+    expect(sourceNode?.sidecarTopBadgeItems?.map(item => item.label)).toEqual(['需联调']);
+    expect(sourceNode?.sidecarRightBadgeItems?.map(item => item.label)).toEqual(['风险1', '资料1']);
+    expect(sourceNode?.sidecarBottomBadgeItems?.map(item => item.label)).toEqual([]);
+    expect(sourceNode?.sidecarLeftBadgeItems?.map(item => item.label)).toEqual([]);
     expect(sourceNode?.sidecarTooltipText).not.toContain('关联：1 个');
     expect(sourceNode?.sidecarTooltipText).toContain('资料：1 个');
     expect(result.linkDataArray).toHaveLength(2);
+  });
+
+  it('keeps parking and focus markers without creating sidecar wings from planning', () => {
+    const task = createTask({ id: 'parking-only', title: '稍后处理', expected_minutes: 25,
+      wait_minutes: 10, cognitive_load: 'high', parkingMeta: { state: 'parked',
+        parkedAt: '2026-12-05T00:00:00Z', lastVisitedAt: null, contextSnapshot: null,
+        reminder: null, pinned: false } });
+    const before = structuredClone(task);
+    const result = service.buildDiagramData([task], createProject([task]), '',
+      new Map<string, go.ObjectData>(), { dockedTaskIds: new Set([task.id]), focusedTaskId: task.id },
+      { relationDisplayMode: 'all', focusedTaskId: null }, new Set([task.id]));
+    expect(result.nodeDataArray[0]).toMatchObject({ isParked: true, isDocked: true,
+      isDockFocused: true, sidecarHasSignals: false, sidecarExpanded: false,
+      sidecarBadgeItems: [], sidecarTopVisible: false, sidecarRightVisible: false,
+      sidecarBottomVisible: false, sidecarLeftVisible: false });
+    expect(task).toEqual(before);
   });
 
   it('marks remembered sidecar tasks as expanded in node data', () => {

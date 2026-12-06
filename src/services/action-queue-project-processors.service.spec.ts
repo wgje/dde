@@ -58,6 +58,7 @@ describe('ActionQueueProjectProcessorsService', () => {
     markActionSyncedRemotely: vi.fn(),
     markActionResolvedWithoutRemote: vi.fn(),
     moveToDeadLetter: vi.fn(),
+    moveToDeadLetterDurablyForOwner: vi.fn().mockResolvedValue('dead-letter'),
     deferRetry: vi.fn(error => ({ outcome: 'defer-retry' as const, error })),
     failRetry: vi.fn(error => ({ outcome: 'failed' as const, error })),
     settleProjectDeleteSuccessForOwner: vi.fn().mockResolvedValue(1),
@@ -540,6 +541,85 @@ describe('ActionQueueProjectProcessorsService', () => {
     expect(actionQueue.markActionSyncedRemotely).not.toHaveBeenCalled();
   });
 
+  it('project:update terminal 失败必须等待 owner-bound durable dead-letter ACK', async () => {
+    const project = createProject({ id: 'proj-terminal-durable', pendingSync: true, syncSource: 'synced' });
+    const action = projectAction('update', project);
+    projectSave.save.mockResolvedValueOnce({
+      success: false,
+      terminal: true,
+      failureReason: '当前客户端同步协议已过期，请刷新后重试',
+    });
+
+    const result = await processor('project:update')(action);
+
+    expect(result).toBe(true);
+    expect(actionQueue.moveToDeadLetterDurablyForOwner).toHaveBeenCalledWith(
+      'user-1',
+      action,
+      '当前客户端同步协议已过期，请刷新后重试',
+      expect.any(Function),
+    );
+    expect(actionQueue.moveToDeadLetter).not.toHaveBeenCalled();
+    expect(actionQueue.failRetry).not.toHaveBeenCalled();
+  });
+
+  it('project:update terminal durable 未确认 dead-letter 时不得报告成功', async () => {
+    const project = createProject({ id: 'proj-terminal-defer', pendingSync: true, syncSource: 'synced' });
+    const action = projectAction('update', project);
+    actionQueue.moveToDeadLetterDurablyForOwner.mockResolvedValueOnce('persistence-failed');
+    projectSave.save.mockResolvedValueOnce({
+      success: false,
+      terminal: true,
+      failureReason: '终端失败但持久化不可用',
+    });
+
+    const result = await processor('project:update')(action);
+
+    expect(result).toEqual(expect.objectContaining({ outcome: 'defer-retry' }));
+    expect(actionQueue.markActionSyncedRemotely).not.toHaveBeenCalled();
+  });
+
+  it('project:update legacy quarantine 必须使用 owner-bound durable dead-letter', async () => {
+    const project = createProject({ id: 'proj-legacy-durable', pendingSync: true, syncSource: 'synced' });
+    const action = projectAction('update', project, {
+      payload: { project, sourceUserId: 'local-user' },
+    });
+
+    const result = await processor('project:update')(action);
+
+    expect(result).toBe(true);
+    expect(actionQueue.moveToDeadLetterDurablyForOwner).toHaveBeenCalledWith(
+      'user-1',
+      action,
+      expect.stringContaining('local-user'),
+      expect.any(Function),
+    );
+    expect(actionQueue.moveToDeadLetter).not.toHaveBeenCalled();
+    expect(projectSave.save).not.toHaveBeenCalled();
+  });
+
+  it('project:update stale processor context 时 durable fence 必须拒绝且保留队列', async () => {
+    const project = createProject({ id: 'proj-stale-terminal-fence', pendingSync: true, syncSource: 'synced' });
+    const action = projectAction('update', project);
+    projectSave.save.mockResolvedValueOnce({
+      success: false,
+      terminal: true,
+      failureReason: '终端失败但处理租约已失效',
+    });
+    actionQueue.moveToDeadLetterDurablyForOwner.mockImplementationOnce(
+      async (_owner: string, _action: QueuedAction, _reason: string, fence?: () => boolean) =>
+        fence?.() === false ? 'missing' : 'dead-letter',
+    );
+
+    const result = await processor('project:update')(action, {
+      leaseSignal: new AbortController().signal,
+      isCurrent: () => false,
+    });
+
+    expect(result).toEqual(expect.objectContaining({ outcome: 'defer-retry' }));
+    expect(actionQueue.moveToDeadLetter).not.toHaveBeenCalled();
+    expect(actionQueue.markActionSyncedRemotely).not.toHaveBeenCalled();
+  });
   it('project:update terminal 失败应进入死信并停止重试', async () => {
     const project = createProject({ id: 'proj-terminal-queued', pendingSync: true, syncSource: 'synced' });
     const action = projectAction('update', project);
@@ -552,10 +632,13 @@ describe('ActionQueueProjectProcessorsService', () => {
     const result = await processor('project:update')(action);
 
     expect(result).toBe(true);
-    expect(actionQueue.moveToDeadLetter).toHaveBeenCalledWith(
+    expect(actionQueue.moveToDeadLetterDurablyForOwner).toHaveBeenCalledWith(
+      'user-1',
       action,
       '当前客户端同步协议已过期，请刷新后重试',
+      expect.any(Function),
     );
+    expect(actionQueue.moveToDeadLetter).not.toHaveBeenCalled();
     expect(actionQueue.failRetry).not.toHaveBeenCalled();
   });
 
@@ -832,6 +915,50 @@ describe('ActionQueueProjectProcessorsService', () => {
     expect(actionQueue.markActionSyncedRemotely).not.toHaveBeenCalled();
   });
 
+  it('project:create terminal 失败等待 durable ACK 且未确认时不假成功', async () => {
+    const project = createProject({ id: 'proj-create-terminal', pendingSync: true, syncSource: 'synced' });
+    const action = projectAction('create', project);
+    projectSave.save.mockResolvedValueOnce({ success: false, terminal: true, failureReason: 'create terminal' });
+    actionQueue.moveToDeadLetterDurablyForOwner.mockResolvedValueOnce('missing');
+
+    const result = await processor('project:create')(action);
+
+    expect(result).toEqual(expect.objectContaining({ outcome: 'defer-retry' }));
+    expect(actionQueue.moveToDeadLetterDurablyForOwner).toHaveBeenCalledWith(
+      'user-1', action, 'create terminal', expect.any(Function),
+    );
+    expect(actionQueue.moveToDeadLetter).not.toHaveBeenCalled();
+  });
+
+  it('project:delete owner mismatch 未确认 durable 时返回 defer-retry', async () => {
+    auth.currentUserId.mockReturnValue('user-2');
+    const action = projectDeleteAction('proj-delete-owner-unconfirmed');
+    actionQueue.moveToDeadLetterDurablyForOwner.mockResolvedValueOnce('persistence-failed');
+
+    const result = await processor('project:delete')(action, {
+      leaseSignal: new AbortController().signal,
+      isCurrent: vi.fn(() => true),
+    });
+
+    expect(result).toEqual(expect.objectContaining({ outcome: 'defer-retry' }));
+    expect(projectDelete.deleteProjectFromCloud).not.toHaveBeenCalled();
+  });
+
+  it('project:delete legacy local-user 来源冲突时走 owner-bound durable 隔离', async () => {
+    const action = projectDeleteAction('proj-delete-legacy', {
+      payload: {
+        projectId: 'proj-delete-legacy', userId: 'user-1', sourceUserId: 'local-user',
+      },
+    });
+
+    const result = await processor('project:delete')(action);
+
+    expect(result).toBe(true);
+    expect(actionQueue.moveToDeadLetterDurablyForOwner).toHaveBeenCalledWith(
+      'user-1', action, expect.stringContaining('owner 元数据冲突'), expect.any(Function),
+    );
+    expect(projectDelete.deleteProjectFromCloud).not.toHaveBeenCalled();
+  });
   it('project:delete owner mismatch remains fail closed before remote delete', async () => {
     auth.currentUserId.mockReturnValue('user-2');
     const action = projectDeleteAction('proj-delete-owner-mismatch');
@@ -843,9 +970,11 @@ describe('ActionQueueProjectProcessorsService', () => {
 
     expect(result).toBe(true);
     expect(projectDelete.deleteProjectFromCloud).not.toHaveBeenCalled();
-    expect(actionQueue.moveToDeadLetter).toHaveBeenCalledWith(
+    expect(actionQueue.moveToDeadLetterDurablyForOwner).toHaveBeenCalledWith(
+      'user-2',
       action,
       expect.stringContaining('user-1'),
+      expect.any(Function),
     );
   });
 

@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { IDBFactory } from 'fake-indexeddb';
 import { TestBed } from '@angular/core/testing';
 import type { BackupData } from '../../supabase/functions/_shared/backup-utils';
 
@@ -19,6 +20,7 @@ import type { LocalBackupUiBlackBoxRestoreSnapshot } from './local-backup-ui-bla
 import { convertBackupDataToExportData } from './import-backup-conversion.helpers';
 import {
   LOCAL_BACKUP_UI_RESTORE_STAGES,
+  type LocalBackupUiRestoreAuthorityWitness,
   type LocalBackupUiRestoreMarker,
   type LocalBackupUiRestoreStage,
 } from './local-backup-ui-restore-types';
@@ -51,7 +53,14 @@ const ACTION_QUEUE_RESTORE_IDENTITY = {
 };
 
 describe('createLocalBackupUiRestoreStageOperations', () => {
-  afterEach(() => TestBed.resetTestingModule());
+  beforeEach(() => {
+    // The shared-worker lane reuses fake-indexeddb/auto across files; each marker starts from its own durable image.
+    vi.stubGlobal('indexedDB', new IDBFactory());
+  });
+  afterEach(() => {
+    TestBed.resetTestingModule();
+    vi.unstubAllGlobals();
+  });
 
   it('binds all seven stages to durable read-back and their exact rollback slots', async () => {
     const snapshots = makeSnapshots();
@@ -138,6 +147,23 @@ describe('createLocalBackupUiRestoreStageOperations', () => {
       [authoritativeProject],
       expect.any(Function),
     );
+  });
+
+  it('rejects foreign pending snapshot inspection evidence before project restore side effects', async () => {
+    const prepareLocalBackupRestorePlan = vi.fn(async () => ({ projects: [], externalSourceLinks: [], importedCount: 0 }));
+    const projectState = { getProjectsWithCurrentData: vi.fn(() => []), updateProjects: vi.fn() };
+    const service = makeStageService(undefined, undefined, undefined, undefined, undefined, projectState, { prepareLocalBackupRestorePlan });
+    const backup = makeConflictBackup();
+    backup.localState!.offlineSnapshot = { pendingWrites: [{
+      id: '12345678-1234-4234-8234-123456789abc', ownerUserId: 'different-owner', savedAt: '2026-12-06T00:00:00Z',
+      payload: JSON.stringify({ ownerUserId: 'different-owner', savedAt: '2026-12-06T00:00:00Z', projects: [] }), state: 'failed', reason: 'write-failed',
+    }] };
+    const marker = makeStageMarker();
+    const operations = service.createOperations({ ownerUserId: OWNER_USER_ID, data: {} as never, backup,
+      existingProjects: [], actionQueueRestore: makeActionQueueRestore() });
+    operations.decodePreImage(marker);
+    await expect(operations.apply('projects', makeContext(marker))).rejects.toThrow('owner mismatch');
+    expect(prepareLocalBackupRestorePlan).not.toHaveBeenCalled(); expect(projectState.updateProjects).not.toHaveBeenCalled();
   });
 
   it('fails closed on read-back drift and when apply is attempted before decoding', async () => {
@@ -785,6 +811,10 @@ function makeContext(
     marker: () => marker,
     checkpoint: vi.fn(async () => undefined),
     runWriterMutation: vi.fn(async (_source, write) => await write()),
+    // The stage writes its planned-forward witness into the live marker BEFORE the commit.
+    persistAuthorityWitness: vi.fn(async (witness: LocalBackupUiRestoreAuthorityWitness) => {
+      marker.authorityWitness = witness;
+    }),
   };
 }
 

@@ -1,0 +1,80 @@
+import { Injector, runInInjectionContext } from '@angular/core';
+import { IDBFactory } from 'fake-indexeddb';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ProjectOfflineSnapshotService } from './project-offline-snapshot.service';
+import { AuthService } from '../../../../services/auth.service';
+import { LoggerService } from '../../../../services/logger.service';
+import { SentryLazyLoaderService } from '../../../../services/sentry-lazy-loader.service';
+import type { Project } from '../../../../models';
+import { getOfflineSnapshotRecordId, getOfflineSnapshotStorageKey } from './project-data.service.spec-context';
+
+let owner: string;
+const injectors: Injector[] = [];
+beforeEach(() => { vi.stubGlobal('indexedDB', new IDBFactory()); owner = crypto.randomUUID(); });
+afterEach(() => {
+  for (const injector of injectors.splice(0)) if ('destroy' in injector && typeof injector.destroy === 'function') injector.destroy();
+  vi.restoreAllMocks(); vi.unstubAllGlobals();
+});
+function service(): ProjectOfflineSnapshotService {
+  const injector = Injector.create({ providers: [ProjectOfflineSnapshotService,
+    { provide: AuthService, useValue: { currentUserId: () => owner } },
+    { provide: LoggerService, useValue: { category: () => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }) } },
+    { provide: SentryLazyLoaderService, useValue: { captureMessage: vi.fn(), captureException: vi.fn() } },
+  ] });
+  injectors.push(injector); return runInInjectionContext(injector, () => injector.get(ProjectOfflineSnapshotService));
+}
+function project(name: string): Project {
+  return { id: crypto.randomUUID(), name, description: '', createdDate: '2026-12-06T00:00:00Z', tasks: [], connections: [] };
+}
+async function readPayload(): Promise<string | null> {
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open('nanoflow-offline-snapshots', 1);
+    request.onupgradeneeded = () => request.result.createObjectStore('snapshots', { keyPath: 'id' });
+    request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error);
+  });
+  try { return await new Promise((resolve, reject) => {
+    const tx = db.transaction('snapshots', 'readonly'); const get = tx.objectStore('snapshots').get(getOfflineSnapshotRecordId(owner));
+    tx.oncomplete = () => resolve(get.result?.data ?? null); tx.onabort = tx.onerror = () => reject(tx.error);
+  }); } finally { db.close(); }
+}
+
+describe('offline snapshot coordination between independent service instances', () => {
+  it('an old deferred instance cannot overwrite a newer acknowledged instance', async () => {
+    const older = service(); const newer = service();
+    const set = localStorage.setItem.bind(localStorage); let failed = false;
+    const failOnce = vi.spyOn(localStorage, 'setItem').mockImplementation((key, value) => {
+      if (!failed && key.startsWith('nanoflow.local-backup-ui-writer-active.')) {
+        failed = true; throw new DOMException('synthetic writer failure', 'SecurityError');
+      }
+      set(key, value);
+    });
+    try {
+      older.saveOfflineSnapshot([project('old deferred from instance A')], owner);
+      await vi.waitFor(() => expect(failed).toBe(true)); await Promise.resolve(); await Promise.resolve();
+      await newer.saveOfflineSnapshotAndWait([project('new committed from instance B')], owner);
+      expect(JSON.parse((await readPayload())!).projects[0].name).toBe('new committed from instance B');
+      await new Promise(resolve => setTimeout(resolve, 180));
+      expect(JSON.parse((await readPayload())!).projects[0].name).toBe('new committed from instance B');
+      expect(JSON.parse(localStorage.getItem(getOfflineSnapshotStorageKey(owner))!).projects[0].name).toBe('new committed from instance B');
+    } finally { failOnce.mockRestore(); }
+  });
+
+  it('overlapping instance writes cannot finish in reverse durable order', async () => {
+    const older = service(); const newer = service();
+    let release!: () => void; let started!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const entered = new Promise<void>(resolve => { started = resolve; });
+    const internals = older as unknown as { saveSnapshotToIDB(payload: string, owner: string): Promise<void> };
+    const write = internals.saveSnapshotToIDB.bind(older);
+    const heldWrite = vi.spyOn(internals, 'saveSnapshotToIDB').mockImplementation(async (payload, ownerId) => { started(); await held; await write(payload, ownerId); });
+    const first = older.saveOfflineSnapshotAndWait([project('first instance held')], owner);
+    let second: Promise<void> | null = null;
+    try {
+      await entered;
+      second = newer.saveOfflineSnapshotAndWait([project('second instance latest')], owner);
+      await Promise.resolve(); await Promise.resolve();
+      release(); await first; await second;
+      expect(JSON.parse((await readPayload())!).projects[0].name).toBe('second instance latest');
+    } finally { release(); await first.catch(() => undefined); await second?.catch(() => undefined); heldWrite.mockRestore(); }
+  });
+});

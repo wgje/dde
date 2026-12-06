@@ -7,6 +7,7 @@ import type {
 export const LOCAL_BACKUP_UI_RESTORE_MARKER_SCHEMA_VERSION = 2 as const;
 
 const SHA256_PATTERN = /^sha256:[a-f0-9]{64}$/;
+const CLIENT_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export const LOCAL_BACKUP_UI_RESTORE_STAGES = [
   'projects',
@@ -69,6 +70,21 @@ export interface LocalBackupUiRestoreRollbackError {
   recordedAt: string;
 }
 
+/**
+ * Planned-witness captured at pre-image time and persisted BEFORE any forward snapshot commit.
+ *
+ * plannedForwardCandidateId is the exact client UUID the projects stage reserved for its forward
+ * commit (absent when the forward stage never reserved). rollbackCandidateId is this restore run's
+ * own client UUID, reused verbatim on every retry so a repeated rollback re-verifies its full lineage
+ * instead of minting a new current. beforeCurrent is the pre-image authority current that owned
+ * the captured before bytes; null is an explicit absence proof.
+ */
+export interface LocalBackupUiRestoreAuthorityWitness {
+  plannedForwardCandidateId?: string;
+  rollbackCandidateId: string;
+  beforeCurrent: { candidateId: string; ordinal: number } | null;
+}
+
 export interface LocalBackupUiRestoreMarker {
   schemaVersion: typeof LOCAL_BACKUP_UI_RESTORE_MARKER_SCHEMA_VERSION;
   ownerUserId: string;
@@ -85,6 +101,8 @@ export interface LocalBackupUiRestoreMarker {
   touchedProjectIds: string[];
   preImage: LocalBackupUiRestorePreImage;
   rollbackErrors: LocalBackupUiRestoreRollbackError[];
+  /** Optional only so legacy markers without a witness stay readable; live authority restore requires it. */
+  authorityWitness?: LocalBackupUiRestoreAuthorityWitness;
 }
 
 export function isLocalBackupUiRestoreQueueStateCompatible(
@@ -148,6 +166,13 @@ const MARKER_KEYS = [
   'preImage',
   'rollbackErrors',
 ] as const;
+const MARKER_WITNESS_KEYS = [
+  'plannedForwardCandidateId',
+  'rollbackCandidateId',
+  'beforeCurrent',
+] as const;
+const BEFORE_CURRENT_KEYS = ['candidateId', 'ordinal'] as const;
+const MARKER_WITNESSED_KEYS = [...MARKER_KEYS, 'authorityWitness'] as const;
 
 const SOURCE_KEYS = ['kind', 'reference', 'checksum'] as const;
 const ACTION_QUEUE_IDENTITY_KEYS = [
@@ -197,7 +222,8 @@ export function validateLocalBackupUiRestoreMarker(
   value: unknown,
   expectedOwnerUserId?: string,
 ): value is LocalBackupUiRestoreMarker {
-  if (!isRecordWithExactKeys(value, MARKER_KEYS)) return false;
+  if (!isRecordWithExactKeys(value, hasAuthorityWitness(value) ? MARKER_WITNESSED_KEYS : MARKER_KEYS)) return false;
+  if (value['authorityWitness'] !== undefined && !validateAuthorityWitness(value['authorityWitness'])) return false;
   if (value['schemaVersion'] !== LOCAL_BACKUP_UI_RESTORE_MARKER_SCHEMA_VERSION) return false;
   if (!isNonEmptyString(value['ownerUserId']) || !isNonEmptyString(value['runId'])) return false;
   if (!isNonEmptyString(value['restoreRunId']) || value['restoreRunId'] === value['runId']) return false;
@@ -221,6 +247,36 @@ export function validateLocalBackupUiRestoreMarker(
     value['rollbackCompletedStages'],
     value['rollbackErrors'],
   );
+}
+
+function hasAuthorityWitness(value: unknown): boolean {
+  return isPlainRecord(value) && Object.hasOwn(value, 'authorityWitness');
+}
+
+function validateAuthorityWitness(value: unknown): value is LocalBackupUiRestoreAuthorityWitness {
+  if (!isPlainRecord(value)) return false;
+  const keys = Object.keys(value);
+  const allowed = value['plannedForwardCandidateId'] === undefined
+    ? ['rollbackCandidateId', 'beforeCurrent']
+    : [...MARKER_WITNESS_KEYS];
+  if (keys.length !== allowed.length || !allowed.every(key => Object.hasOwn(value, key))) return false;
+  if (!isClientUuid(value['rollbackCandidateId'])) return false;
+  const planned = value['plannedForwardCandidateId'];
+  if (planned !== undefined && !isClientUuid(planned)) return false;
+  if (planned !== undefined && planned === value['rollbackCandidateId']) return false;
+  return value['beforeCurrent'] === null || isCapturedCurrent(value['beforeCurrent']);
+}
+
+function isCapturedCurrent(value: unknown): boolean {
+  return isRecordWithExactKeys(value, BEFORE_CURRENT_KEYS)
+    && isClientUuid(value['candidateId'])
+    && typeof value['ordinal'] === 'number'
+    && Number.isSafeInteger(value['ordinal'])
+    && value['ordinal'] > 0;
+}
+
+function isClientUuid(value: unknown): value is string {
+  return typeof value === 'string' && CLIENT_UUID_PATTERN.test(value);
 }
 
 function validateSource(value: unknown): value is LocalBackupUiRestoreSource {

@@ -527,4 +527,15 @@ describe('DashboardModalComponent conflict resolution', () => {
       expect(component.hasIssues()).toBe(true);
     });
   });
+  it('does not announce a durable clear before asynchronous storage confirms it',()=>{
+    component.clearAllDeadLetters();expect(actionQueueMock.clearDeadLetterQueue).toHaveBeenCalled();
+    expect(toastMock.success).not.toHaveBeenCalled();
+  });
+  it('reports a refused dead-letter retry without announcing success',async()=>{
+    actionQueueMock.retryDeadLetter.mockResolvedValueOnce(false);
+    await component.retryDeadLetter('synthetic');
+    expect(toastMock.warning).toHaveBeenCalledWith('未能重试','失败记录已保留');
+    expect(toastMock.success).not.toHaveBeenCalled();
+  });
+
 });

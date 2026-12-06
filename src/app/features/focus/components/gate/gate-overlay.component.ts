@@ -11,6 +11,7 @@ import {
   ChangeDetectionStrategy,
   Component,
   HostListener,
+  input,
   OnDestroy,
   computed,
   effect,
@@ -310,6 +311,7 @@ import { GateActionsComponent } from './gate-actions.component';
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
 export class GateOverlayComponent implements OnDestroy {
+  readonly lockBodyScroll = input(true);
   readonly gateService = inject(GateService);
   private readonly strataService = inject(StrataService);
 
@@ -334,6 +336,7 @@ export class GateOverlayComponent implements OnDestroy {
   constructor() {
     try {
       effect(() => {
+        if (!this.lockBodyScroll()) return;
         if (this.gateService.isActive()) {
           document.body.style.overflow = 'hidden';
           return;
@@ -384,6 +387,6 @@ export class GateOverlayComponent implements OnDestroy {
   }
 
   ngOnDestroy(): void {
-    document.body.style.overflow = '';
+    if (this.lockBodyScroll()) document.body.style.overflow = '';
   }
 }

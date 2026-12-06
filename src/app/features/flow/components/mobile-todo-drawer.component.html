@@ -13,9 +13,9 @@
     [class.overflow-y-hidden]="!!draggingTaskId()">
 
     <!-- 1. 待办事项 (To-Do) -->
-    <div class="flex-none transition-all duration-300 overflow-hidden rounded-xl bg-orange-50/60 dark:bg-stone-800/60 border border-orange-100/50 dark:border-stone-700/50 backdrop-blur-md">
-      <div (click)="toggleUnfinishedOpen()"
-           class="px-3 py-2.5 cursor-pointer flex justify-between items-center group select-none hover:bg-orange-100/30 dark:hover:bg-stone-700/30 transition-colors">
+    <div class="mobile-todo-section flex-none transition-all duration-300 overflow-hidden rounded-xl bg-orange-50/60 dark:bg-stone-800/60 border border-orange-100/50 dark:border-stone-700/50 backdrop-blur-md">
+      <button type="button" (click)="toggleUnfinishedOpen()" [attr.aria-expanded]="isUnfinishedOpen()" [attr.aria-controls]="instanceId + '-unfinished-panel'"
+           class="mobile-todo-header px-3 py-2.5 w-full cursor-pointer flex justify-between items-center group select-none text-left">
         <span class="font-bold text-stone-700 dark:text-stone-100 text-xs flex items-center gap-2">
           <span class="w-1.5 h-1.5 rounded-full bg-orange-500 shadow-[0_0_6px_rgba(249,115,22,0.4)]"></span>
           待办事项
@@ -27,10 +27,10 @@
         </span>
         <span class="text-stone-300 dark:text-stone-500 text-[10px] transition-transform duration-300 group-hover:text-stone-500 dark:group-hover:text-stone-400"
               [class.rotate-180]="!isUnfinishedOpen()">▼</span>
-      </div>
+      </button>
 
       @if (isUnfinishedOpen()) {
-        <div class="px-2 pb-2 animate-slide-down">
+        <div [attr.id]="instanceId + '-unfinished-panel'" class="px-2 pb-2 animate-slide-down">
           <ul class="space-y-1.5">
             @for (item of projectState.unfinishedItems(); track item.taskId + '-' + item.todoIndex) {
               <li class="text-[11px] text-stone-600 dark:text-stone-300 flex items-center gap-2 bg-white/60 dark:bg-stone-800/80 border border-stone-100/50 dark:border-stone-700/50 p-1.5 rounded-md hover:border-orange-200 dark:hover:border-orange-700 cursor-pointer group shadow-sm transition-all active:scale-95"
@@ -53,9 +53,9 @@
     </div>
 
     <!-- 2. 待分配区域 (To-Assign) -->
-    <div class="flex-none transition-all duration-300 overflow-hidden rounded-xl bg-teal-50/60 dark:bg-stone-800/60 border border-teal-100/50 dark:border-stone-700/50 backdrop-blur-md">
-      <div (click)="toggleUnassignedOpen()"
-           class="px-3 py-2.5 cursor-pointer flex justify-between items-center group select-none hover:bg-teal-100/30 dark:hover:bg-stone-700/30 transition-colors">
+    <div class="mobile-todo-section flex-none transition-all duration-300 overflow-hidden rounded-xl bg-teal-50/60 dark:bg-stone-800/60 border border-teal-100/50 dark:border-stone-700/50 backdrop-blur-md">
+      <button type="button" (click)="toggleUnassignedOpen()" [attr.aria-expanded]="isUnassignedOpen()" [attr.aria-controls]="instanceId + '-unassigned-panel'"
+           class="mobile-todo-header px-3 py-2.5 w-full cursor-pointer flex justify-between items-center group select-none text-left">
         <span class="font-bold text-stone-700 dark:text-stone-100 text-xs flex items-center gap-2">
           <span class="w-1.5 h-1.5 rounded-full bg-teal-500 shadow-[0_0_6px_rgba(20,184,166,0.4)]"></span>
           待分配
@@ -67,17 +67,17 @@
         </span>
         <span class="text-stone-300 dark:text-stone-500 text-[10px] transition-transform duration-300 group-hover:text-stone-500 dark:group-hover:text-stone-400"
               [class.rotate-180]="!isUnassignedOpen()">▼</span>
-      </div>
+      </button>
 
       @if (isUnassignedOpen()) {
-        <div class="px-2 pb-2 animate-slide-down">
+        <div [attr.id]="instanceId + '-unassigned-panel'" class="px-2 pb-2 animate-slide-down">
           <div class="flex flex-wrap gap-1.5"
                id="unassignedPalette"
                (dragover)="onDragOver($event)"
                (drop)="onDrop($event)">
             @for (task of displayedUnassignedTasks(); track task.id) {
               <div
-                [draggable]="nativeHtmlDragEnabled"
+                [attr.draggable]="nativeHtmlDragEnabled"
                 (dragstart)="onDragStart($event, task)"
                 (touchstart)="onTouchStart($event, task)"
                 (touchmove)="onTouchMove($event)"

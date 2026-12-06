@@ -91,8 +91,12 @@ export class DockCloudSyncService implements OnDestroy {
   /** 断路器：连续不可恢复错误（如 401/403）时停止重试 */
   private circuitBreakerOpen = false;
   private circuitBreakerResetTimer = new TimerHandle();
-  /** 免费层优化：按 owner 记录上次入队的快照指纹，避免跨账号相互去重 */
+  /** Only a durably enqueued snapshot may be used as an owner's deduplication baseline. */
   private readonly lastEnqueuedSnapshotFingerprints = new Map<string, string>();
+  private readonly pendingSnapshotEnqueues = new Map<string, {
+    fingerprint: string;
+    result: Promise<boolean>;
+  }>();
 
   private callbacks: CloudSyncEngineCallbacks | null = null;
   private isDestroyed = false;
@@ -609,58 +613,54 @@ export class DockCloudSyncService implements OnDestroy {
   }
 
   enqueueFocusSessionSync(userId: string, snapshot: DockSnapshot): Promise<boolean> {
-    let fingerprint: string | undefined;
+    if (this.isDestroyed) return Promise.resolve(false);
     try {
-      // 免费层优化：生成快照指纹，跳过无变化的写入（日均节省 ~100 次 focus_sessions UPDATE）
-      fingerprint = this.computeSnapshotFingerprint(snapshot);
-      if (fingerprint === this.lastEnqueuedSnapshotFingerprints.get(userId)) {
+      const fingerprint = this.computeSnapshotFingerprint(snapshot);
+      const pending = this.pendingSnapshotEnqueues.get(userId);
+      if (pending?.fingerprint === fingerprint) {
+        return pending.result;
+      }
+      if (!pending && fingerprint === this.lastEnqueuedSnapshotFingerprints.get(userId)) {
         return Promise.resolve(true);
       }
-      this.lastEnqueuedSnapshotFingerprints.set(userId, fingerprint);
 
       const record = this.buildFocusSessionRecord(userId, snapshot);
-      return this.enqueueDurableSyncAction(userId, {
-        type: 'update',
-        entityType: 'focus-session',
-        entityId: record.id,
-        payload: { record, sourceUserId: userId },
-        priority: 'critical',
-      }, {
-        entityType: 'focus-session',
-        entityId: record.id,
-        onFailure: () => {
-          if (this.lastEnqueuedSnapshotFingerprints.get(userId) === fingerprint) {
-            this.lastEnqueuedSnapshotFingerprints.delete(userId);
+      this.lastEnqueuedSnapshotFingerprints.delete(userId);
+      const enqueue: { fingerprint: string; result: Promise<boolean> } = {
+        fingerprint,
+        result: this.enqueueDurableSyncAction(userId, {
+          type: 'update',
+          entityType: 'focus-session',
+          entityId: record.id,
+          payload: { record, sourceUserId: userId },
+          priority: 'critical',
+        }, {
+          entityType: 'focus-session',
+          entityId: record.id,
+        }).then(durable => {
+          if (this.pendingSnapshotEnqueues.get(userId) === enqueue) {
+            this.pendingSnapshotEnqueues.delete(userId);
+            if (durable && !this.isDestroyed) {
+              this.lastEnqueuedSnapshotFingerprints.set(userId, fingerprint);
+            }
           }
-        },
-      });
+          return durable;
+        }),
+      };
+      this.pendingSnapshotEnqueues.set(userId, enqueue);
+      return enqueue.result;
     } catch (error) {
       this.logger.error('focus session sync setup failed', { userId, error });
-      if (fingerprint !== undefined) {
-        if (this.lastEnqueuedSnapshotFingerprints.get(userId) === fingerprint) {
-          this.lastEnqueuedSnapshotFingerprints.delete(userId);
-        }
-      }
       return Promise.resolve(false);
     }
   }
 
-  /** 计算快照业务指纹（忽略 savedAt 等时间戳，仅关注业务状态变化） */
+  /** Fingerprint all persisted snapshot state except root savedAt, with stable object-key ordering. */
   private computeSnapshotFingerprint(snapshot: DockSnapshot): string {
-    return JSON.stringify({
-      fm: snapshot.focusMode,
-      mt: snapshot.session?.mainTaskId ?? null,
-      cs: snapshot.session?.comboSelectIds ?? [],
-      bs: snapshot.session?.backupIds ?? [],
-      entries: snapshot.entries?.map(entry => ({
-        id: entry.taskId,
-        lane: entry.lane,
-        status: entry.status,
-        main: entry.isMain === true,
-        order: entry.manualOrder ?? entry.dockedOrder,
-      })) ?? [],
-      ver: snapshot.version ?? 0,
-      fs: snapshot.focusSessionState?.sessionId ?? null,
+    return JSON.stringify({ ...snapshot, savedAt: undefined }, (_key: string, value: unknown) => {
+      if (value === null || typeof value !== 'object' || Array.isArray(value)) return value;
+      const record = value as Record<string, unknown>;
+      return Object.fromEntries(Object.keys(record).sort().map(key => [key, record[key]]));
     });
   }
 
@@ -705,6 +705,8 @@ export class DockCloudSyncService implements OnDestroy {
       return;
     }
     this.isDestroyed = true;
+    this.pendingSnapshotEnqueues.clear();
+    this.lastEnqueuedSnapshotFingerprints.clear();
     this.cancelTimers();
   }
 

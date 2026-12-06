@@ -16,6 +16,8 @@ import {
   readLocalStateRestoreSnapshot,
   restoreOfflineProjectRestoreSnapshot,
 } from './data-safety-indexeddb-local-state';
+import type { RestoreAuthorityWitness } from './data-safety-offline-snapshot-restore.helpers';
+import { SnapshotDurableAuthority } from './offline-snapshot-durable-authority';
 import { ImportService } from './import.service';
 import { LocalBackupUiBlackBoxRestoreService } from './local-backup-ui-black-box-restore.service';
 import type { LocalBackupUiRestoreStageOperationContext } from './local-backup-ui-restore-stage-protocol';
@@ -71,11 +73,16 @@ export function registerLocalBackupUiRestoreProjectLocalStateSpecs(
       },
       projectState,
       projectData: {
-        saveOfflineSnapshotAndWait: vi.fn(async () => {
+        // Emulates the real forward commit: the planned marker candidate becomes the live current.
+        saveOfflineSnapshotAndWait: vi.fn(async (
+          _projects: unknown,
+          _owner: unknown,
+          options?: { plannedCandidateId?: string },
+        ) => {
           await restoreOfflineProjectRestoreSnapshot(OWNER_USER_ID, {
             scopedLocalStorageValue: restoredOfflineSnapshot,
             scopedIndexedDbRecord: null,
-          });
+          }, undefined, await forwardCommitWitness(options?.plannedCandidateId));
         }),
       },
       externalSourceCache,
@@ -281,8 +288,14 @@ function makeParkedTaskCacheSnapshot(taskId: string): {
   };
 }
 
-function makeOfflineSnapshotValue(marker: string): string {
-  return JSON.stringify({ ownerUserId: OWNER_USER_ID, marker });
+function makeOfflineSnapshotValue(projectName: string): string {
+  // Must be a real snapshot envelope: production pre-images always carry projects/version/savedAt.
+  return JSON.stringify({
+    projects: [makeProjectGraph('project-1', projectName, projectName + ' content')],
+    version: 2,
+    ownerUserId: OWNER_USER_ID,
+    savedAt: '2026-07-27T00:00:00.000Z',
+  });
 }
 
 async function seedProjectsStageLocalState(input: {
@@ -299,7 +312,47 @@ async function seedProjectsStageLocalState(input: {
   await restoreOfflineProjectRestoreSnapshot(OWNER_USER_ID, {
     scopedLocalStorageValue: input.offlineSnapshot,
     scopedIndexedDbRecord: null,
-  });
+  }, undefined, await currentAuthorityWitness());
+}
+
+function forwardCommitWitness(plannedCandidateId?: string): Promise<RestoreAuthorityWitness> {
+  return (async () => ({
+    restoreCandidateId: plannedCandidateId ?? crypto.randomUUID(),
+    beforeCurrent: (await readLiveCurrent()) ,
+  }))();
+}
+
+async function readLiveCurrent(): Promise<{ candidateId: string; ordinal: number } | null> {
+  if (typeof indexedDB === 'undefined') return null;
+  const authority = new SnapshotDurableAuthority({ indexedDB });
+  try {
+    const current = await authority.readCommittedCurrent(OWNER_USER_ID);
+    return current ? { candidateId: current.candidateId, ordinal: current.ordinal } : null;
+  } catch {
+    return null;
+  } finally {
+    authority.close();
+  }
+}
+
+/**
+ * Test seeding only: binds the seed to whatever current this fake IDB has left, so the production
+ * no-witness guard is exercised for real code rather than bypassed.
+ */
+async function currentAuthorityWitness(): Promise<RestoreAuthorityWitness | undefined> {
+  if (typeof indexedDB === 'undefined') return undefined;
+  const authority = new SnapshotDurableAuthority({ indexedDB });
+  try {
+    const current = await authority.readCommittedCurrent(OWNER_USER_ID);
+    return {
+      restoreCandidateId: crypto.randomUUID(),
+      beforeCurrent: current ? { candidateId: current.candidateId, ordinal: current.ordinal } : null,
+    };
+  } catch {
+    return undefined;
+  } finally {
+    authority.close();
+  }
 }
 
 async function seedParkedTaskCacheSnapshot(

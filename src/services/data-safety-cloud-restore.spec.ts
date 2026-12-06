@@ -280,6 +280,40 @@ describe('data safety cloud restore', () => {
     expect(result.plan.steps[2].lwwDecision).toEqual({ decision: 'idempotent-replay', reason: 'idempotent-replay' });
   });
 
+  it.each(['applied', 'idempotent-replay'] as const)(
+    'blocks stale %s restore receipts while preserving the raw result and original package', async status => {
+      const pkg = makePackage();
+      const original = structuredClone(pkg);
+      const rpcResult: SyncRpcResult = {
+        status, stalePayload: true, entityId: 'task-1',
+        serverUpdatedAt: '2026-06-16T00:11:00.000Z',
+        raw: { status, stale_payload: true },
+      };
+      const adapter = createAdapter([
+        { status: 'applied', entityId: 'project-1', raw: {} }, rpcResult,
+      ]);
+
+      const result = await restoreDataSafetyPackageToCloud(pkg, adapter, {
+        ownerUserId: 'user-1', dryRun: false,
+      });
+
+      expect(result.success).toBe(false);
+      expect(adapter.calls.map(call => call.method)).toEqual(['upsertProject', 'upsertTask']);
+      expect(result.plan.summary).toMatchObject({ executed: 2, blocked: 1, failed: 0, planned: 1 });
+      const step = result.plan.steps[1];
+      expect(step.status).toBe('blocked');
+      expect(step.rpcResult).toEqual(rpcResult);
+      expect(step.lwwDecision).toEqual({ decision: 'unknown', reason: 'stale-payload-preserved-remotely' });
+      expect(step.baseUpdatedAt).toBe('2026-06-16T00:01:00.000Z');
+      expect(step.queueResult).toEqual({ enteredRetryQueue: false, retryCount: 0 });
+      expect(step.lastSyncTime).toEqual({
+        before: '2026-06-16T00:03:00.000Z', after: '2026-06-16T00:03:00.000Z', advanced: false,
+      });
+      expect(result.errors).toContain('task:task-1 restore blocked');
+      expect(pkg).toEqual(original);
+    },
+  );
+
   it('reports remote-newer as a blocked LWW decision and does not retry blindly', async () => {
     const pkg = makePackage();
     const adapter = createAdapter([

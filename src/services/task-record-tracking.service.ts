@@ -85,6 +85,7 @@ export class TaskRecordTrackingService {
   private isUpdating = false;
   private recordUpdateTail: Promise<unknown> | null = null;
   private recordUpdateGeneration = 0;
+  private destroyed = false;
 
   /** undo/redo 事务锁：prepare 与 commit 之间只允许一个重放事务，连按快捷键直接忽略 */
   private undoRedoTransactionInFlight = false;
@@ -98,6 +99,7 @@ export class TaskRecordTrackingService {
       () => { this.recordUpdateGeneration += 1; },
     );
     this.destroyRef.onDestroy(() => {
+      this.destroyed = true;
       this.recordUpdateGeneration += 1;
       unregisterRuntimeReset();
       this.syncResultController.destroy();
@@ -277,6 +279,7 @@ export class TaskRecordTrackingService {
     options: RecordAndUpdateDurablyOptions,
     explicitProjectId?: string,
   ): Promise<boolean> {
+    if (this.destroyed) return Promise.resolve(false);
     const project = explicitProjectId
       ? this.projectState.getProjectWithCurrentData(explicitProjectId)
       : this.projectState.activeProject();
@@ -302,12 +305,23 @@ export class TaskRecordTrackingService {
       () => this.runRecordAndUpdateDurably(mutator, options, context),
     );
     const currentTail = this.recordUpdateTail;
-    const result = currentTail ? currentTail.then(run, run) : run();
-    this.recordUpdateTail = result.finally(() => {
-      if (this.recordUpdateTail === result) {
-        this.recordUpdateTail = null;
-      }
-    }).catch(() => undefined);
+    let releaseTail!: () => void;
+    // Reserve before invoking run: a synchronous mutator may enqueue another write.
+    const tail = new Promise<void>(resolve => { releaseTail = resolve; });
+    this.recordUpdateTail = tail;
+    const finish = (): void => {
+      if (this.recordUpdateTail === tail) this.recordUpdateTail = null;
+      releaseTail();
+    };
+    let result: Promise<boolean>;
+    try {
+      result = currentTail ? currentTail.then(run, run) : run();
+    } catch (error) {
+      finish();
+      return Promise.reject(error);
+    }
+    // The barrier always settles successfully; caller failure remains on the original result.
+    void result.then(finish, finish);
     return result;
   }
 
@@ -649,7 +663,7 @@ export class TaskRecordTrackingService {
   }
 
   private isRecordUpdateContextCurrent(context: RecordUpdateContext): boolean {
-    return context.generation === this.recordUpdateGeneration
+    return !this.destroyed && context.generation === this.recordUpdateGeneration
       && context.ownerUserId === this.resolveRecoverableOutboxOwnerUserId();
   }
 

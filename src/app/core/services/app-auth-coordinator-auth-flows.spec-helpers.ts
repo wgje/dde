@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import { AUTH_CONFIG } from '../../../config/auth.config';
 import type { AppAuthCoordinatorService } from './app-auth-coordinator.service';
+import { WorkspaceShellAuthModalController } from '../shell/workspace-shell-auth-modal.controller';
 
 type SpecMock = Mock<(...args: unknown[]) => unknown>;
 
@@ -378,6 +379,54 @@ export function registerAppAuthCoordinatorAuthFlowSpecs(context: AppAuthCoordina
       expect(modalMock.closeByType).toHaveBeenCalledWith('login', {
         success: true, userId: 'owner-a',
       });
+    });
+
+    it('closes the first modal submission when SIGNED_IN adopts that same response owner before the promise resolves', async () => {
+      const { service, authMock, userId, modalMock, userSessionMock } = context.setup();
+      authMock.signIn.mockImplementation(async () => {
+        userId.set('owner-a'); // provider event wins the race against signIn acknowledgement
+        return { ok: true, value: { userId: 'owner-a' } };
+      });
+      await expect(service.handleLoginFromModal({
+        email: 'a@example.com', password: 'password123',
+      })).resolves.toBe(true);
+      expect(authMock.signIn).toHaveBeenCalledOnce();
+      expect(modalMock.closeByType).toHaveBeenCalledWith('login', { success: true, userId: 'owner-a' });
+      expect(userSessionMock.setCurrentUser).toHaveBeenCalledOnce();
+      expect(service.isAuthLoading()).toBe(false);
+    });
+
+    it('accepts only the response owner in the credential predicate after an early SIGNED_IN', async () => {
+      const { service, authMock, userId } = context.setup();
+      authMock.signIn.mockImplementation(async (_email, _password, predicate) => {
+        const canCommit = predicate as (identity?: { userId?: string | null }) => boolean;
+        userId.set('owner-a');
+        expect(canCommit({ userId: 'owner-a' })).toBe(true);
+        expect(canCommit({ userId: 'owner-b' })).toBe(false);
+        expect(canCommit()).toBe(false);
+        return { ok: true, value: { userId: 'owner-a' } };
+      });
+      await expect(service.handleLoginFromModal({ email: 'a@example.com', password: 'password123' }))
+        .resolves.toBe(true);
+    });
+
+    it('releases the shell modal after one actual coordinator login despite early owner adoption', async () => {
+      const { service, authMock, userId } = context.setup();
+      authMock.signIn.mockImplementation(async () => {
+        userId.set('owner-a');
+        return { ok: true, value: { userId: 'owner-a' } };
+      });
+      const ref = { componentRef: { setInput: vi.fn() } };
+      const modal = { loginReturnUrl: null, loginModalRef: ref as typeof ref | null,
+        closeLoginModal: vi.fn(() => { modal.loginModalRef = null; }) };
+      const shell = new WorkspaceShellAuthModalController({
+        authCoord: service, modalCoord: modal, currentUserId: () => userId(),
+        navigateByUrl: vi.fn(), warn: vi.fn(),
+      });
+      await shell.handleLoginFromModal({ email: 'a@example.com', password: 'password123' });
+      expect(authMock.signIn).toHaveBeenCalledOnce();
+      expect(modal.closeLoginModal).toHaveBeenCalledOnce();
+      expect(modal.loginModalRef).toBeNull();
     });
 
     it('modal login returns false when different-owner B makes pending A stale', async () => {

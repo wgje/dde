@@ -73,6 +73,15 @@ export interface ParkedTaskCacheSaveOptions {
   retireLegacyOwnerlessCache?: boolean;
 }
 
+export interface ParkedTaskCacheCheckpointOptions extends ParkedTaskCacheSaveOptions {
+  /** 事务开始与提交前复核 owner/generation；旧保存不得覆盖新会话。 */
+  isCurrent?: () => boolean;
+}
+
+export type ParkedTaskCacheCheckpointResult =
+  | { status: 'saved'; cursor: string | null }
+  | { status: 'skipped'; reason: 'fence' | 'unavailable' };
+
 export interface ParkedTaskDeltaResult {
   entries: ParkedTaskEntry[];
   removedTasks: ParkedTaskRemoval[];
@@ -153,52 +162,192 @@ export class ProjectParkedTasksDataService {
     snapshot: ParkedTaskCacheSnapshot,
     options: ParkedTaskCacheSaveOptions = {},
   ): Promise<void> {
-    return await trackLocalBackupUiRestoreWriterPromise(
+    await trackLocalBackupUiRestoreWriterPromise(
       ownerUserId,
       'parked-task-cache',
       async () => {
-        if (typeof indexedDB === 'undefined') return;
-
         try {
-          const db = await this.openFocusModeDB();
-          await new Promise<void>((resolve, reject) => {
-            const tx = db.transaction(
-              [FOCUS_CONFIG.IDB_STORES.PARKED_TASKS, FOCUS_CONFIG.IDB_STORES.SYNC_METADATA],
-              'readwrite',
-            );
-            const parkedStore = tx.objectStore(FOCUS_CONFIG.IDB_STORES.PARKED_TASKS);
-            const metaStore = tx.objectStore(FOCUS_CONFIG.IDB_STORES.SYNC_METADATA);
-
-            const cursorRequest = parkedStore.openCursor();
-            cursorRequest.onsuccess = () => {
-              const cursor = cursorRequest.result;
-              if (cursor) {
-                const row = cursor.value as Partial<ParkedTaskCacheRecord> | null;
-                if (this.shouldDeleteParkedTaskCacheRow(row, ownerUserId, options)) {
-                  cursor.delete();
-                }
-                cursor.continue();
-                return;
-              }
-
-              this.putOwnerParkedTaskEntries(parkedStore, ownerUserId, snapshot.entries);
-              if (options.retireLegacyOwnerlessCache) {
-                metaStore.delete(this.PARKING_SYNC_CURSOR_KEY);
-              }
-              metaStore.put({
-                key: this.getParkingSyncCursorKey(ownerUserId),
-                value: snapshot.cursor ?? null,
-              });
-            };
-
-            tx.oncomplete = () => resolve();
-            tx.onerror = () => reject(tx.error);
-          });
+          await this.writeParkedTasksCacheCheckpoint(ownerUserId, snapshot, options);
         } catch (error) {
           this.logger.warn('保存停泊任务缓存失败（不阻断主流程）', { error });
         }
       },
     );
+  }
+
+  /**
+   * 停泊增量同步的 durable checkpoint：只有 entries 与 cursor 同事务提交后才报告 saved。
+   * 存储不可用、owner/generation 已变化或事务失败时绝不推进调用方游标。
+   */
+  async saveParkedTasksCacheCheckpoint(
+    ownerUserId: string,
+    snapshot: ParkedTaskCacheSnapshot,
+    options: ParkedTaskCacheCheckpointOptions = {},
+  ): Promise<ParkedTaskCacheCheckpointResult> {
+    return await trackLocalBackupUiRestoreWriterPromise(
+      ownerUserId,
+      'parked-task-cache',
+      async () => this.writeParkedTasksCacheCheckpoint(ownerUserId, snapshot, options),
+    );
+  }
+
+  private async writeParkedTasksCacheCheckpoint(
+    ownerUserId: string,
+    snapshot: ParkedTaskCacheSnapshot,
+    options: ParkedTaskCacheCheckpointOptions,
+  ): Promise<ParkedTaskCacheCheckpointResult> {
+    const isCurrent = this.createCheckpointFence(options);
+
+    if (typeof indexedDB === 'undefined') {
+      return { status: 'skipped', reason: 'unavailable' };
+    }
+    if (!isCurrent()) {
+      return { status: 'skipped', reason: 'fence' };
+    }
+
+    const db = await this.openFocusModeDB();
+    if (!isCurrent()) {
+      db.close();
+      return { status: 'skipped', reason: 'fence' };
+    }
+
+    return await new Promise<ParkedTaskCacheCheckpointResult>((resolve, reject) => {
+      try {
+        const tx = db.transaction(
+          [FOCUS_CONFIG.IDB_STORES.PARKED_TASKS, FOCUS_CONFIG.IDB_STORES.SYNC_METADATA],
+          'readwrite',
+        );
+        this.runCheckpointTransaction(tx, db, ownerUserId, snapshot, options, isCurrent, resolve, reject);
+      } catch (error) {
+        db.close();
+        reject(error);
+      }
+    });
+  }
+
+  private createCheckpointFence(options: ParkedTaskCacheCheckpointOptions): () => boolean {
+    return (): boolean => {
+      try {
+        return options.isCurrent?.() ?? true;
+      } catch {
+        return false;
+      }
+    };
+  }
+
+  /** 事务内先清旧 owner 行，再在同一事务写入新快照与游标；中止即整体失败。 */
+  private runCheckpointTransaction(
+    tx: IDBTransaction,
+    db: IDBDatabase,
+    ownerUserId: string,
+    snapshot: ParkedTaskCacheSnapshot,
+    options: ParkedTaskCacheCheckpointOptions,
+    isCurrent: () => boolean,
+    resolve: (result: ParkedTaskCacheCheckpointResult) => void,
+    reject: (error: unknown) => void,
+  ): void {
+    const settle = { settled: false };
+    const finish = (result: ParkedTaskCacheCheckpointResult): void => {
+      if (settle.settled) return;
+      settle.settled = true;
+      db.close();
+      resolve(result);
+    };
+    const fail = (error: unknown): void => {
+      if (settle.settled) return;
+      settle.settled = true;
+      db.close();
+      reject(error);
+    };
+
+    const controller = this.createCheckpointTransactionController(tx, fail);
+    tx.oncomplete = () => finish({ status: 'saved', cursor: snapshot.cursor });
+    tx.onerror = () => controller.abortForError(tx.error ?? new Error('停泊任务缓存事务失败'));
+    tx.onabort = () => {
+      if (controller.isFenced()) {
+        finish({ status: 'skipped', reason: 'fence' });
+        return;
+      }
+      fail(controller.abortError() ?? tx.error ?? new Error('停泊任务缓存事务已中止'));
+    };
+
+    this.walkCheckpointCursor(
+      tx.objectStore(FOCUS_CONFIG.IDB_STORES.PARKED_TASKS),
+      tx.objectStore(FOCUS_CONFIG.IDB_STORES.SYNC_METADATA),
+      ownerUserId,
+      snapshot,
+      options,
+      isCurrent,
+      controller.abortForFence,
+      controller.abortForError,
+    );
+  }
+
+  private createCheckpointTransactionController(tx: IDBTransaction, fail: (error: unknown) => void) {
+    let fenced = false;
+    let abortError: unknown = null;
+    return {
+      isFenced: () => fenced,
+      abortError: () => abortError,
+      abortForFence: (): void => {
+        fenced = true;
+        tx.abort();
+      },
+      abortForError: (error: unknown): void => {
+        abortError ??= error;
+        try {
+          tx.abort();
+        } catch (abortFailure) {
+          fail(abortFailure);
+        }
+      },
+    };
+  }
+
+  private walkCheckpointCursor(
+    parkedStore: IDBObjectStore,
+    metaStore: IDBObjectStore,
+    ownerUserId: string,
+    snapshot: ParkedTaskCacheSnapshot,
+    options: ParkedTaskCacheCheckpointOptions,
+    isCurrent: () => boolean,
+    abortForFence: () => void,
+    abortForError: (error: unknown) => void,
+  ): void {
+    const cursorRequest = parkedStore.openCursor();
+    cursorRequest.onerror = () => {
+      abortForError(cursorRequest.error ?? new Error('读取停泊任务缓存游标失败'));
+    };
+    cursorRequest.onsuccess = () => {
+      try {
+        const cursor = cursorRequest.result;
+        if (cursor) {
+          const row = cursor.value as Partial<ParkedTaskCacheRecord> | null;
+          if (this.shouldDeleteParkedTaskCacheRow(row, ownerUserId, options)) {
+            cursor.delete();
+          }
+          cursor.continue();
+          return;
+        }
+
+        // 删除旧行与写入新快照必须落在同一事务；旧 generation/owner 在此处及时中止。
+        if (!isCurrent()) {
+          abortForFence();
+          return;
+        }
+
+        this.putOwnerParkedTaskEntries(parkedStore, ownerUserId, snapshot.entries);
+        if (options.retireLegacyOwnerlessCache) {
+          metaStore.delete(this.PARKING_SYNC_CURSOR_KEY);
+        }
+        metaStore.put({
+          key: this.getParkingSyncCursorKey(ownerUserId),
+          value: snapshot.cursor ?? null,
+        });
+      } catch (error) {
+        abortForError(error);
+      }
+    };
   }
 
   private putOwnerParkedTaskEntries(

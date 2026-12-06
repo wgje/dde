@@ -49,6 +49,7 @@ import {
 } from './action-queue-retry-supersession.controller';
 import { warnIfActionQueueFrozen } from './action-queue-frozen-warning.helpers';
 import { ActionQueueFrozenPersistenceController } from './action-queue-frozen-persistence.controller';
+import type { ActionQueueDurableRetrySettlementResult } from './action-queue-retry-settlement.controller';
 import { ActionQueuePendingViewController } from './action-queue-pending-view.controller';
 import { ActionQueueRuntimeSideEffectsController } from './action-queue-runtime-side-effects.helpers';
 import {
@@ -706,16 +707,55 @@ export class ActionQueueService {
   }
   
   /** 从死信队列重试操作 */
-  retryDeadLetter(itemId: string): Promise<boolean> {
-    return this.runOwnerMutationAsync(this.getCurrentOwnerUserId(), () => this.storage.retryDeadLetter(itemId));
+  retryDeadLetter(itemId: string, observed?: DeadLetterItem): Promise<boolean> {
+    return this.runOwnerMutationAsync(this.getCurrentOwnerUserId(), () => this.storage.retryDeadLetter(itemId, observed));
   }
   
   /** 从死信队列删除操作（放弃同步） */
-  dismissDeadLetter(itemId: string) { return this.runOwnerMutationSync(this.getCurrentOwnerUserId(), () => this.storage.dismissDeadLetter(itemId)); }
+  dismissDeadLetter(itemId: string, observed?: DeadLetterItem) { return this.runOwnerMutationSync(this.getCurrentOwnerUserId(), () => this.storage.dismissDeadLetter(itemId, observed)); }
 
   /** 将待处理操作直接转入死信队列，保留数据供人工确认或稍后重试 */
   moveToDeadLetter(action: QueuedAction, reason: string): void {
     return this.runOwnerMutationContinuationSync(this.getCurrentOwnerUserId(), () => this.storage.moveToDeadLetter(action, reason));
+  }
+
+  /** 将待处理操作持久化转入死信并等待 ACK；未确认时调用方不得当作成功。 */
+  moveToDeadLetterDurably(
+    action: QueuedAction,
+    reason: string,
+    additionalFence?: () => boolean,
+  ): Promise<ActionQueueDurableRetrySettlementResult> {
+    return this.moveToDeadLetterDurablyForOwner(
+      this.getCurrentOwnerUserId(), action, reason, additionalFence,
+    );
+  }
+
+  /** 按显式 owner 持久化转入死信；捕获 owner generation 并交给 storage 现有验证闭包。 */
+  moveToDeadLetterDurablyForOwner(
+    ownerUserId: string,
+    action: QueuedAction,
+    reason: string,
+    additionalFence?: () => boolean,
+  ): Promise<ActionQueueDurableRetrySettlementResult> {
+    if (ownerUserId === this.getCurrentOwnerUserId() && !this.isOwnerStorageLoaded(ownerUserId)) {
+      return Promise.resolve('missing');
+    }
+    if (this.hasForeignQuarantineOwnerHint(ownerUserId, action)) {
+      return Promise.resolve('missing');
+    }
+    const queueViewGeneration = this.getCurrentQueueViewGeneration();
+    const ownerFence = () => this.isQueueViewCurrent(queueViewGeneration, ownerUserId)
+      && (additionalFence ? additionalFence() : true);
+    return this.runOwnerMutationAsync(ownerUserId, () =>
+      this.storage.moveToDeadLetterDurably(action, reason, ownerFence));
+  }
+
+  private hasForeignQuarantineOwnerHint(ownerUserId: string, action: QueuedAction): boolean {
+    const payload = action.payload && typeof action.payload === 'object'
+      ? action.payload as unknown as Record<string, unknown>
+      : {};
+    return [payload['sourceUserId'], payload['userId'], action.localHandoff?.ownerUserId]
+      .some(hint => hint !== undefined && hint !== ownerUserId);
   }
   
   getActionsForEntity(entityType: string, entityId: string): QueuedAction[] {

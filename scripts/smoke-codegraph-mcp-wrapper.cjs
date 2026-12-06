@@ -29,6 +29,7 @@ function parseArgs(argv) {
     repeat: 1,
     roundDelayMs: 0,
     simulateStaleWrapperScript: false,
+    requireUpstreamInstructions: false,
     timeoutMs: DEFAULT_TIMEOUT_MS,
   };
 
@@ -51,6 +52,7 @@ function parseArgs(argv) {
     else if (arg === '--repeat') parsed.repeat = parsePositiveInteger(next(), arg);
     else if (arg === '--round-delay-ms') parsed.roundDelayMs = parseNonNegativeInteger(next(), arg);
     else if (arg === '--simulate-stale-wrapper-script') parsed.simulateStaleWrapperScript = true;
+    else if (arg === '--require-upstream-instructions') parsed.requireUpstreamInstructions = true;
     else if (arg === '--timeout-ms') parsed.timeoutMs = parsePositiveInteger(next(), arg);
     else if (arg === '--help' || arg === '-h') {
       printHelp();
@@ -339,7 +341,7 @@ function createMcpClient(child, timeoutMs, options = {}) {
   };
 }
 
-async function initializeMcpClient(client, nextId) {
+async function initializeMcpClient(client, nextId, options = {}) {
   const response = await client.request({
     jsonrpc: '2.0',
     id: nextId(),
@@ -363,6 +365,22 @@ async function initializeMcpClient(client, nextId) {
       ? `error ${error.code ?? 'unknown'}: ${error.message ?? 'unknown error'}`
       : 'invalid initialize result';
     throw new Error(`MCP initialize failed (${detail})`);
+  }
+  const instructions = result.instructions;
+  if (typeof instructions !== 'string' || !instructions.startsWith('DDE CodeGraph routing:')) {
+    throw new Error('MCP initialize instructions did not lead with DDE routing');
+  }
+  const projectRouting = instructions.split('\n\n', 1)[0];
+  if (Buffer.byteLength(projectRouting, 'utf8') > 512) {
+    throw new Error('DDE CodeGraph routing exceeded the concise initialize budget');
+  }
+  for (const required of ['nanoflow_context_pack', 'codegraph_explore', 'nanoflow_overlay_query', 'exact-root adapter']) {
+    if (typeof instructions !== 'string' || !instructions.includes(required)) {
+      throw new Error(`MCP initialize instructions missing ${required}`);
+    }
+  }
+  if (options.requireUpstreamInstructions && !instructions.includes('There is a single tool')) {
+    throw new Error('MCP initialize instructions did not preserve upstream CodeGraph guidance');
   }
   await client.notify({ jsonrpc: '2.0', method: 'notifications/initialized' });
 }
@@ -709,7 +727,7 @@ async function main() {
   const repeatSuffix = round => options.repeat === 1 ? '' : `:${round}`;
 
   try {
-    await initializeMcpClient(client, nextId);
+    await initializeMcpClient(client, nextId, options);
     const firstTools = await client.request(
       { jsonrpc: '2.0', id: nextId(), method: 'tools/list' },
       'first tools/list',

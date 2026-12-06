@@ -7,7 +7,7 @@ import { ThemeType, ColorMode } from '../../../models';
   standalone: true,
   imports: [CommonModule],
   changeDetection: ChangeDetectionStrategy.OnPush,
-  templateUrl: './settings-modal-appearance.component.html',
+  styleUrls: ['./settings-section-layout.css'], templateUrl: './settings-modal-appearance.component.html',
 })
 export class SettingsModalAppearanceComponent {
   @Input() theme: ThemeType = 'default';

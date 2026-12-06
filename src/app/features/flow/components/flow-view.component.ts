@@ -199,8 +199,14 @@ export class FlowViewComponent implements AfterViewInit, OnDestroy {
   // ========== 私有状态 ==========
   private isDestroyed = false;
   private deleteConfirmOwner: FlowTaskDetailOwner | null = null;
+  private deleteConfirmSequence = 0;
+  private deleteMutationToken: object | null = null;
+  private deleteMutationSequence = -1;
+  /** True only while the current confirmation owns an in-flight delete mutation. */
+  readonly isDeletePending = signal(false);
   private readonly taskDetailOwner = new FlowTaskDetailOwnerTracker({
     activeProjectId: () => this.projectState.activeProjectId(),
+    activeProjectOwner: () => this.projectState.captureActiveProjectOwner(),
     activeTaskId: () => this.selectedTask()?.id ?? null,
     isTaskCurrent: (taskId, task) => this.projectState.tasks().some(current =>
       current.id === taskId && (!task || current === task)),
@@ -596,6 +602,14 @@ export class FlowViewComponent implements AfterViewInit, OnDestroy {
   // ========== 任务操作 ==========
   private retireTaskDetailUi(projectChanged: boolean): void {
     if (projectChanged) this.selectedTaskId.set(null);
+    this.invalidateDeleteConfirmation();
+  }
+  cancelDeleteConfirm(): void {
+    this.invalidateDeleteConfirmation();
+  }
+  private invalidateDeleteConfirmation(): void {
+    this.deleteConfirmSequence++;
+    this.isDeletePending.set(false);
     this.deleteConfirmTask.set(null);
     this.deleteKeepChildren.set(false);
     this.deleteConfirmOwner = null;
@@ -603,6 +617,12 @@ export class FlowViewComponent implements AfterViewInit, OnDestroy {
   private captureTaskOwner(task: Task): FlowTaskDetailOwner | null {
     const owner = this.taskDetailOwner.captureOwner();
     return this.taskDetailOwner.isTaskCurrent(task.id, task) ? owner : null;
+  }
+  private captureDeleteTaskOwner(task: Task): { owner: FlowTaskDetailOwner; canonical: Task } | null {
+    const owner = this.taskDetailOwner.captureOwner();
+    if (!this.taskDetailOwner.isTaskCurrent(task.id)) return null;
+    const canonical = this.projectState.getTask(task.id);
+    return canonical ? { owner, canonical } : null;
   }
   createUnassigned(): void {
     void this.taskOps.createUnassignedTask('新任务');
@@ -638,22 +658,54 @@ export class FlowViewComponent implements AfterViewInit, OnDestroy {
     if (currentTask?.id === task.id && this.captureTaskOwner(currentTask)) this.selectedTaskId.set(null);
   }
   deleteTask(task: Task): void {
-    const owner = this.captureTaskOwner(task);
-    if (!owner) return;
-    this.deleteConfirmOwner = owner;
-    this.deleteConfirmTask.set(task);
+    const resolved = this.captureDeleteTaskOwner(task);
+    if (!resolved) return;
+    this.deleteConfirmSequence++;
+    this.isDeletePending.set(false);
+    this.deleteConfirmOwner = resolved.owner;
+    this.deleteConfirmTask.set(resolved.canonical);
   }
   async confirmDelete(keepChildren: boolean): Promise<void> {
     const task = this.deleteConfirmTask();
     const owner = this.deleteConfirmOwner;
-    if (!task || !owner || !this.taskDetailOwner.isOwnerCurrent(owner)
+    const sequence = this.deleteConfirmSequence;
+    if (this.isDestroyed || (this.deleteMutationToken && this.deleteMutationSequence === sequence)
+      || !task || !owner || !this.taskDetailOwner.isOwnerCurrent(owner)
       || !this.taskDetailOwner.isTaskCurrent(task.id)) return;
-    const deleted = await this.taskOps.deleteTask(task.id, keepChildren);
-    if (!deleted || !this.taskDetailOwner.isOwnerCurrent(owner)) return;
+
+    const token = {};
+    this.deleteMutationToken = token;
+    this.deleteMutationSequence = sequence;
+    this.isDeletePending.set(true);
+    let deleted = false;
+    try {
+      deleted = await this.taskDetailOwner.runTaskDeletion(owner, () => this.taskOps.deleteTask(task.id, keepChildren));
+    } catch (error) {
+      this.logger.warn('删除任务执行异常，保留确认以便重试', { taskId: task.id, error });
+    } finally {
+      if (this.deleteMutationToken === token) {
+        this.deleteMutationToken = null;
+            this.isDeletePending.set(false);
+      }
+    }
+
+    if (this.isDestroyed) return;
+    if (!deleted) {
+      if (this.deleteConfirmSequence === sequence && this.deleteConfirmTask() === task
+        && this.taskDetailOwner.isOwnerCurrent(owner)) {
+        this.taskOps.handleTaskDetailPersistError('删除未完成，请重试');
+      }
+      return;
+    }
+    if (this.deleteConfirmSequence !== sequence || this.deleteConfirmTask() !== task) {
+      // Canonical disappearance legitimately retires the old selection while clearing no newer confirmation.
+      if (this.deleteConfirmTask() === null && this.selectedTaskId() === task.id) {
+        this.selectedTaskId.set(null);
+      }
+      return;
+    }
     this.selectedTaskId.set(null);
-    this.deleteConfirmTask.set(null);
-    this.deleteKeepChildren.set(false);
-    this.deleteConfirmOwner = null;
+    this.invalidateDeleteConfirmation();
     if (this.diagram.isInitialized) {
       this.diagram.updateDiagram(this.projectState.tasks(), true);
     }

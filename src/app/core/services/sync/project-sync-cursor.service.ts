@@ -106,18 +106,18 @@ export class ProjectSyncCursorService {
       return this.deferDeltaSyncDuringNetworkSuspension(projectId);
     }
 
-    const client = this.getSupabaseClientHandler ? await this.getSupabaseClientHandler() : null;
-    if (!client || !SYNC_CONFIG.DELTA_SYNC_ENABLED) {
-      return createEmptyProjectDeltaDrift();
-    }
-
-    const lastCursor = await this.ensureProjectSyncCursorLoaded(projectId);
-    const lastSyncTime = lastCursor?.updatedAt ?? this.getLastSyncTime(projectId);
-    if (!lastSyncTime) {
-      return createEmptyProjectDeltaDrift();
-    }
-
+    // Bind before the first await: both successful rows and failures belong to this session only.
+    const context = this.captureCursorSessionContext();
     try {
+      const client = this.getSupabaseClientHandler ? await this.getSupabaseClientHandler() : null;
+      if (!this.isCursorSessionContextCurrent(context) || !client || !SYNC_CONFIG.DELTA_SYNC_ENABLED) {
+        return createEmptyProjectDeltaDrift();
+      }
+
+      const lastCursor = await this.ensureProjectSyncCursorLoaded(projectId);
+      if (!this.isCursorSessionContextCurrent(context)) return createEmptyProjectDeltaDrift();
+      const lastSyncTime = lastCursor?.updatedAt ?? this.getLastSyncTime(projectId);
+      if (!lastSyncTime) return createEmptyProjectDeltaDrift();
       const { effectiveSince, lookbackMs } = resolveProjectDeltaWindow(
         lastSyncTime,
         this.clockSync.currentDriftMs(),
@@ -127,7 +127,9 @@ export class ProjectSyncCursorService {
         client,
         projectId,
         effectiveSince,
+        context,
       );
+      if (!this.isCursorSessionContextCurrent(context)) return createEmptyProjectDeltaDrift();
       const drift = buildProjectDeltaDrift({
         taskRows,
         connectionRows,
@@ -135,18 +137,12 @@ export class ProjectSyncCursorService {
         rowToTask: (row) => this.projectDataService.rowToTask(row),
         rowToConnection: (row) => this.projectDataService.rowToConnection(row),
       });
-      const { nextCursor } = drift;
-      const maxUpdatedAt = nextCursor?.updatedAt ?? null;
-
-      this.sentryLazyLoader.setContext('sync_delta', {
-        project_id: projectId,
-        cursor_lag_ms: maxUpdatedAt ? Math.max(0, Date.now() - new Date(maxUpdatedAt).getTime()) : null,
-        lookback_ms: lookbackMs,
-        cursor_candidate: nextCursor
-      });
+      if (!this.isCursorSessionContextCurrent(context)) return createEmptyProjectDeltaDrift();
+      this.recordDeltaCursorDiagnostics(projectId, drift.nextCursor, lookbackMs);
 
       return drift;
     } catch (e) {
+      if (!this.isCursorSessionContextCurrent(context)) return createEmptyProjectDeltaDrift();
       const enhanced = supabaseErrorToError(e);
       if (isBrowserNetworkSuspendedError(enhanced) || isBrowserNetworkSuspendedWindow()) {
         return this.deferDeltaSyncDuringNetworkSuspension(projectId);
@@ -155,6 +151,18 @@ export class ProjectSyncCursorService {
       this.logger.error('Delta Sync 检查失败', e);
       throw e;
     }
+  }
+
+  private recordDeltaCursorDiagnostics(
+    projectId: string, nextCursor: ProjectSyncCursor | null, lookbackMs: number,
+  ): void {
+    const maxUpdatedAt = nextCursor?.updatedAt;
+    this.sentryLazyLoader.setContext('sync_delta', {
+      project_id: projectId,
+      cursor_lag_ms: maxUpdatedAt ? Math.max(0, Date.now() - new Date(maxUpdatedAt).getTime()) : null,
+      lookback_ms: lookbackMs,
+      cursor_candidate: nextCursor,
+    });
   }
 
   private deferDeltaSyncDuringNetworkSuspension(projectId: string): ProjectDeltaDrift {
@@ -169,20 +177,24 @@ export class ProjectSyncCursorService {
     client: SupabaseClient,
     projectId: string,
     effectiveSince: string,
+    context: CursorSessionContext,
   ): Promise<DeltaQueryRows> {
-    const loadDeltaTasks = async () => await fetchAllSupabaseKeysetPages<TaskRow>((cursor) =>
-      this.applyDeltaKeysetWindow(
+    const loadDeltaTasks = async () => await fetchAllSupabaseKeysetPages<TaskRow>((cursor) => {
+      this.assertDeltaSessionCurrent(context);
+      return this.applyDeltaKeysetWindow(
         client
           .from('tasks')
           .select(getCompatibleTaskSelectFields(FIELD_SELECT_CONFIG.TASK_LIST_FIELDS))
           .eq('project_id', projectId),
         cursor,
         effectiveSince,
-      ));
+      );
+    });
     const [initialTasksResult, connectionsResult] = await Promise.all([
       loadDeltaTasks(),
-      this.loadDeltaConnections(client, projectId, effectiveSince),
+      this.loadDeltaConnections(client, projectId, effectiveSince, context),
     ]);
+    this.assertDeltaSessionCurrent(context);
     const tasksResult = await this.resolveTaskSchemaFallback(
       initialTasksResult,
       loadDeltaTasks,
@@ -204,16 +216,23 @@ export class ProjectSyncCursorService {
     client: SupabaseClient,
     projectId: string,
     effectiveSince: string,
+    context: CursorSessionContext,
   ) {
-    return await fetchAllSupabaseKeysetPages<ConnectionRow>((cursor) =>
-      this.applyDeltaKeysetWindow(
+    return await fetchAllSupabaseKeysetPages<ConnectionRow>((cursor) => {
+      this.assertDeltaSessionCurrent(context);
+      return this.applyDeltaKeysetWindow(
         client
           .from('connections')
           .select(FIELD_SELECT_CONFIG.CONNECTION_FIELDS)
           .eq('project_id', projectId),
         cursor,
         effectiveSince,
-      ));
+      );
+    });
+  }
+
+  private assertDeltaSessionCurrent(context: CursorSessionContext): void {
+    if (!this.isCursorSessionContextCurrent(context)) throw new Error('Delta sync session retired');
   }
 
   /**
@@ -282,6 +301,9 @@ export class ProjectSyncCursorService {
 
     const persisted = await this.syncCursorPersistence.loadProjectCursor(projectId, context.userId);
     if (!this.isCursorSessionContextCurrent(context)) return null;
+    // A commit may have advanced memory while this persisted load was in flight.
+    const current = this.syncCursorByProject.get(projectId);
+    if (current && (!persisted || compareProjectSyncCursor(current, persisted) >= 0)) return current;
     if (persisted) {
       this.syncCursorByProject.set(projectId, persisted);
       this.lastSyncTimeByProject.set(projectId, persisted.updatedAt);

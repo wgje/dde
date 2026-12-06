@@ -26,6 +26,7 @@ import type {
 } from './export.service';
 
 export * from './import-backup-data-safety-metadata.helpers';
+import { decodePendingOfflineSnapshotWrites } from './offline-snapshot-pending-restore.helpers';
 
 export interface BackupRestoreCheckpointOptions {
   checkpoint?: () => Promise<void>;
@@ -34,6 +35,7 @@ export interface BackupRestoreCheckpointOptions {
 
 export function convertBackupDataToExportData(backup: BackupData): ExportData | null {
   try {
+    decodePendingOfflineSnapshotWrites(backup);
     preflightAttachmentUploadOutboxFromBackup(backup);
     decodeConflictsFromBackup(backup);
     const tasksByProject = groupBackupTasksByProject(backup.tasks ?? []);

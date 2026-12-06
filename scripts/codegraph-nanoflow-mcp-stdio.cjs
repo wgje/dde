@@ -95,6 +95,7 @@ const WRAPPER_CODEX_CONFIG_NEXT_EVIDENCE = [
 ];
 const FRESH_ADAPTER_FALLBACK_COMMAND = 'npm run codegraph:adapter:context -- --query "<query>" --json';
 const ADAPTER_DOCTOR_COMMAND = 'npm run codegraph:adapter:doctor -- --explain';
+const NANOFLOW_MCP_SERVER_INSTRUCTIONS = "DDE CodeGraph routing: use nanoflow_context_pack first for broad repository context; codegraph_explore for exact symbols, source and call paths; nanoflow_overlay_query for NanoFlow relations. Empty resources do not mean MCP is unavailable. On explicit MCP failure or foreign-root, use the exact-root adapter; do not start a second server.";
 
 const rawArgs = process.argv.slice(2);
 const codegraphTarget = rawArgs.shift();
@@ -3269,6 +3270,25 @@ function augmentServerMessage(line) {
     return null;
   }
 
+  let messageChanged = false;
+  if (message?.id !== undefined) {
+    const requestTrace = getClientRequestTrace(message.id);
+    if (requestTrace?.requestKind === 'initialize' && !message.error && message.result && typeof message.result === 'object' && !Array.isArray(message.result)) {
+      const existingInstructions = typeof message.result.instructions === 'string' ? message.result.instructions.trim() : '';
+      if (!existingInstructions.includes(NANOFLOW_MCP_SERVER_INSTRUCTIONS)) {
+        message.result.instructions = existingInstructions
+          ? `${NANOFLOW_MCP_SERVER_INSTRUCTIONS}\n\n${existingInstructions}`
+          : NANOFLOW_MCP_SERVER_INSTRUCTIONS;
+        messageChanged = true;
+        diagnostics.log('client.initialize.instructions.augmented', {
+          id: message.id,
+          upstreamInstructionsPreserved: Boolean(existingInstructions),
+          instructionBytes: Buffer.byteLength(message.result.instructions, 'utf8'),
+        });
+      }
+    }
+  }
+
   if (message?.id !== undefined && pendingToolsListIds.delete(String(message.id))) {
     const tools = message?.result?.tools;
     if (Array.isArray(tools)) {
@@ -3316,7 +3336,7 @@ function augmentServerMessage(line) {
       failureClass: message.error ? 'child-error-response' : 'success',
     });
   }
-  return line;
+  return messageChanged ? JSON.stringify(message) : line;
 }
 
 function appendToolIfMissing(tools, toolDefinition) {

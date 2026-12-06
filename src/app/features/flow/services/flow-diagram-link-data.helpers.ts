@@ -18,7 +18,7 @@ export interface FlowLinkDataSeed {
 
 export function buildFlowLinkDataSeed(input: FlowLinkDataSeedInput): FlowLinkDataSeed {
   const linkDataArray = createParentChildLinks(input.tasksToShow);
-  const parentChildPairs = createParentChildPairKeys(input.tasks);
+  const parentChildPairs = new Set([...createParentChildPairKeys(input.tasks), ...createParentChildPairKeys(input.tasksToShow)]);
   const taskIdSet = new Set(input.tasksToShow.map(task => task.id));
   const taskStageMap = createTaskStageMap(input.tasksToShow);
   const stageNodeCount = createStageNodeCount(input.tasksToShow);
@@ -74,8 +74,9 @@ export function createStageNodeCount(tasksToShow: readonly Task[]): Map<number, 
 }
 
 function createParentChildLinks(tasksToShow: readonly Task[]): GoJSLinkData[] {
+  const visibleIds = new Set(tasksToShow.map(task => task.id));
   return tasksToShow
-    .filter(task => task.parentId)
+    .filter(task => task.parentId && visibleIds.has(task.parentId))
     .map(task => ({
       key: `${task.parentId}-${task.id}`,
       from: task.parentId!,

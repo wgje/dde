@@ -325,10 +325,10 @@ async function runOverlayQueryWorker(root) {
         throw new Error('overlay-worker-request-invalid');
       }
       if (request.args.includes('--prewarm')) {
-        const receipt = profilePhase('readOverlayCurrentReceipt', () => readOverlayCurrentReceipt(root));
+        const receipt = profilePhase('readOverlayCurrentReceipt', () => readOverlayCurrentReceipt(root, { includeDiagnostic: true }));
         const response = receipt.ok
           ? { id: request.id, ok: true, outputText: '', generationId: receipt.current.generationId, cacheHit: false, profileEvents: [] }
-          : { id: request.id, ok: false, error: `overlay-current-${receipt.errorCode.toLowerCase().replaceAll('_', '-')}`, failureClass: 'overlay-current-invalid', profileEvents: [] };
+          : { id: request.id, ok: false, error: `overlay-current-${receipt.errorCode.toLowerCase().replaceAll('_', '-')}`, failureClass: 'overlay-current-invalid', diagnostic: receipt.diagnostic, profileEvents: [] };
         process.stdout.write(`${JSON.stringify(response)}\n`);
         continue;
       }
@@ -338,7 +338,7 @@ async function runOverlayQueryWorker(root) {
       const result = executeOverlayQuery(args, root);
       const response = result.ok
         ? { id: request.id, ...result, cacheHit: false, profileEvents: [] }
-        : { id: request.id, ok: false, error: `overlay-current-${result.errorCode.toLowerCase().replaceAll('_', '-')}`, failureClass: 'overlay-current-invalid', profileEvents: [] };
+        : { id: request.id, ok: false, error: `overlay-current-${result.errorCode.toLowerCase().replaceAll('_', '-')}`, failureClass: 'overlay-current-invalid', diagnostic: result.diagnostic, profileEvents: [] };
       process.stdout.write(`${JSON.stringify(response)}\n`);
     } catch (error) {
       const response = {
@@ -354,8 +354,8 @@ async function runOverlayQueryWorker(root) {
 }
 
 function executeOverlayQuery(args, root) {
-  const currentReceipt = profilePhase('readOverlayCurrentReceipt', () => readOverlayCurrentReceipt(root));
-  if (!currentReceipt.ok) return { ok: false, errorCode: currentReceipt.errorCode };
+  const currentReceipt = profilePhase('readOverlayCurrentReceipt', () => readOverlayCurrentReceipt(root, { includeDiagnostic: true }));
+  if (!currentReceipt.ok) return { ok: false, errorCode: currentReceipt.errorCode, diagnostic: currentReceipt.diagnostic };
 const overlay = currentReceipt.overlay;
 const overlaySource = toPosix(path.join(
   '.codegraph',

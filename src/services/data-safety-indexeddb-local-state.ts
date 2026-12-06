@@ -48,6 +48,7 @@ import {
 import {
   normalizeOfflineSnapshotRestoreSnapshot,
   readOfflineSnapshotRestoreSnapshot,
+  type RestoreAuthorityWitness,
   restoreOfflineSnapshot,
   restoreOfflineSnapshotRestoreSnapshot,
   type DataSafetyOfflineSnapshotRestoreSnapshot,
@@ -326,9 +327,10 @@ export async function restoreOfflineProjectRestoreSnapshot(
   ownerUserId: string,
   snapshot: DataSafetyOfflineSnapshotRestoreSnapshot,
   checkpoint: () => Promise<void> = NOOP_RESTORE_CHECKPOINT,
+  witness?: RestoreAuthorityWitness,
 ): Promise<void> {
   await checkpoint();
-  await restoreOfflineSnapshotRestoreSnapshot(ownerUserId, snapshot);
+  await restoreOfflineSnapshotRestoreSnapshot(ownerUserId, snapshot, witness);
   await checkpoint();
 }
 

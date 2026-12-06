@@ -89,7 +89,7 @@
              [class.animate-pulse]="isSyncing() || pendingCount() > 0">
         </div>
         <!-- 状态文字 -->
-        <span class="text-[11px] text-stone-500 dark:text-stone-400">
+        <span class="text-[11px] leading-4 text-stone-500 dark:text-stone-400">
           @if (isLoadingRemote()) {
             后台同步中...
           } @else if (isSyncing()) {
@@ -227,18 +227,18 @@
 
         @if (showDeadLetters()) {
           <div class="space-y-1 max-h-24 overflow-y-auto">
-            @for (item of deadLetters(); track item.action.id) {
+            @for (item of deadLetters(); track item) {
               <div class="flex items-center justify-between p-1 bg-white dark:bg-stone-700 rounded border border-stone-100 dark:border-stone-600 text-[10px]">
                 <span class="text-stone-600 dark:text-stone-300 truncate flex-1">{{ getActionLabel(item.action) }}</span>
                 <div class="flex gap-0.5 ml-1">
                   <button
-                    (click)="retryDeadLetter(item.action.id); $event.stopPropagation()"
+                    (click)="retryDeadLetter(item.action.id, item); $event.stopPropagation()"
                     class="p-0.5 text-amber-600 hover:bg-amber-50 rounded"
                     title="重试">
                     ↻
                   </button>
                   <button
-                    (click)="dismissDeadLetter(item.action.id); $event.stopPropagation()"
+                    (click)="dismissDeadLetter(item.action.id, item); $event.stopPropagation()"
                     class="p-0.5 text-stone-400 hover:bg-stone-100 rounded"
                     title="放弃">
                     ✕
@@ -253,11 +253,11 @@
 
     <!-- 离线模式提示（安心感设计） -->
     @if (!isOnline()) {
-      <div class="text-[10px] text-sky-600 dark:text-sky-400 bg-sky-50 dark:bg-sky-900/30 px-2 py-1 rounded">
+      <div class="text-[11px] leading-4 text-sky-600 dark:text-sky-400 bg-sky-50 dark:bg-sky-900/30 px-2 py-1 rounded">
         离线模式 · 数据安全，联网后自动同步
       </div>
     } @else if (isCloudSyncPaused()) {
-      <div class="text-[10px] text-sky-600 dark:text-sky-400 bg-sky-50 dark:bg-sky-900/30 px-2 py-1 rounded">
+      <div class="text-[11px] leading-4 text-sky-600 dark:text-sky-400 bg-sky-50 dark:bg-sky-900/30 px-2 py-1 rounded">
         本地数据可用 · 登录后继续云同步
       </div>
     }
@@ -376,14 +376,14 @@
           <!-- 死信详情列表 -->
           @if (showDeadLetters()) {
             <div class="mt-2 space-y-1.5 max-h-32 overflow-y-auto">
-              @for (item of deadLetters(); track item.action.id) {
+              @for (item of deadLetters(); track item) {
                 <div class="flex items-center justify-between p-1.5 bg-white dark:bg-stone-700 rounded text-[10px]">
                   <div class="flex-1 min-w-0 mr-2">
                     <div class="font-medium text-red-700 dark:text-red-300 truncate">{{ getActionLabel(item.action) }}</div>
                   </div>
                   <div class="flex gap-0.5 flex-shrink-0">
                     <button
-                      (click)="retryDeadLetter(item.action.id); $event.stopPropagation()"
+                      (click)="retryDeadLetter(item.action.id, item); $event.stopPropagation()"
                       class="p-0.5 bg-amber-100 dark:bg-amber-900/50 hover:bg-amber-200 dark:hover:bg-amber-800/50 text-amber-700 dark:text-amber-300 rounded"
                       title="重试">
                       <svg class="w-2.5 h-2.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
@@ -391,7 +391,7 @@
                       </svg>
                     </button>
                     <button
-                      (click)="dismissDeadLetter(item.action.id); $event.stopPropagation()"
+                      (click)="dismissDeadLetter(item.action.id, item); $event.stopPropagation()"
                       class="p-0.5 bg-stone-100 dark:bg-stone-600 hover:bg-stone-200 dark:hover:bg-stone-500 text-stone-500 dark:text-stone-300 rounded"
                       title="放弃">
                       <svg class="w-2.5 h-2.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">

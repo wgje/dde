@@ -86,9 +86,9 @@ describe('text-task-editor.helpers', () => {
 
   it('updates sparse attention row text with default draft rows', () => {
     expect(updateAttentionDraftRowText([], 2, 'third')).toEqual([
-      { text: '', level: 'info', done: false },
-      { text: '', level: 'info', done: false },
-      { text: 'third', level: 'info', done: false },
+      { id: expect.any(String), text: '', level: 'info', done: false },
+      { id: expect.any(String), text: '', level: 'info', done: false },
+      { id: expect.any(String), text: 'third', level: 'info', done: false },
     ]);
 
     expect(updateAttentionDraftRowText(rows, 1, 'updated')[1]).toEqual({
@@ -102,7 +102,7 @@ describe('text-task-editor.helpers', () => {
   it('appends, removes, and trims attention draft rows without mutating the source', () => {
     const appended = appendEmptyAttentionDraftRow(rows);
     expect(appended).toHaveLength(5);
-    expect(appended[4]).toEqual({ text: '', level: 'info', done: false });
+    expect(appended[4]).toEqual({ id: expect.any(String), text: '', level: 'info', done: false });
     expect(rows).toHaveLength(4);
 
     expect(removeAttentionDraftRowAt(rows, 1)).toEqual([rows[0], rows[2], rows[3]]);
@@ -193,5 +193,16 @@ describe('text-task-editor.helpers', () => {
     expect(resolveTextTaskEditorFieldElement(host, 'title')).toBe(titleInput);
     expect(resolveTextTaskEditorFieldElement(host, 'content')).toBe(contentEditor);
     expect(resolveTextTaskEditorFieldElement(null, 'title')).toBeNull();
+  });
+
+  it('creates a stable client row identity before asynchronous persistence or retry',()=>{
+    const appended=appendEmptyAttentionDraftRow([]);
+    expect(appended[0].id).toMatch(/^[a-f0-9-]{36}$/i);
+    const edited=updateAttentionDraftRowText(appended,0,'first');
+    const next=updateAttentionDraftRowText(edited,0,'second');
+    expect(next[0].id).toBe(appended[0].id);
+    const added=appendEmptyAttentionDraftRow(next);
+    expect(added[1].id).not.toBe(added[0].id);
+    expect(appended[0].text).toBe('');
   });
 });

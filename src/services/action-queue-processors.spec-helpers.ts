@@ -79,6 +79,8 @@ export const mockActionQueueService = {
   markActionSyncedRemotely: vi.fn(),
   markActionResolvedWithoutRemote: vi.fn(),
   moveToDeadLetter: vi.fn(),
+  moveToDeadLetterDurably: vi.fn().mockResolvedValue('dead-letter'),
+  moveToDeadLetterDurablyForOwner: vi.fn().mockResolvedValue('dead-letter'),
   deferRetry: vi.fn((error) => ({ outcome: 'defer-retry', error })),
   failRetry: vi.fn((error) => ({ outcome: 'failed', error })),
   discardActions: vi.fn(),
@@ -204,6 +206,10 @@ function resetProcessorHarnessMocks(): void {
   mockActionQueueService.isQueueViewCurrent.mockReturnValue(true);
   mockActionQueueService.getCurrentOwnerStorageLoadState.mockReset();
   mockActionQueueService.getCurrentOwnerStorageLoadState.mockReturnValue('loading');
+  mockActionQueueService.moveToDeadLetterDurably.mockReset();
+  mockActionQueueService.moveToDeadLetterDurably.mockResolvedValue('dead-letter');
+  mockActionQueueService.moveToDeadLetterDurablyForOwner.mockReset();
+  mockActionQueueService.moveToDeadLetterDurablyForOwner.mockResolvedValue('dead-letter');
   mockActionQueueService.settleProjectDeleteSuccessForOwner.mockReset();
   mockActionQueueService.settleProjectDeleteSuccessForOwner.mockResolvedValue(1);
   mockActionQueueService.settleExactCurrentProjectDeleteSuccess.mockReset();

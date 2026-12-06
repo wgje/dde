@@ -1,6 +1,7 @@
 import { Injectable, inject } from '@angular/core';
 
 import { SYNC_CONFIG } from '../config';
+import { SnapshotDurableAuthority } from './offline-snapshot-durable-authority';
 import type { Project } from '../models';
 import type { BackupData } from '../../supabase/functions/_shared/backup-utils';
 import type { ExportData } from './export.service';
@@ -22,6 +23,7 @@ import {
   restoreDeadLettersFromBackup,
 } from './import-backup-conversion.helpers';
 import { ImportService } from './import.service';
+import { decodePendingOfflineSnapshotWrites, restorePendingOfflineSnapshotWrites } from './offline-snapshot-pending-restore.helpers';
 import {
   buildProjectLocalStateRestoreSnapshot,
   readLocalStateRestoreSnapshot,
@@ -43,10 +45,12 @@ import type {
 } from './local-backup-ui-restore-stage-protocol';
 import {
   LOCAL_BACKUP_UI_RESTORE_STAGES,
+  type LocalBackupUiRestoreAuthorityWitness,
   type LocalBackupUiRestoreMarker,
   type LocalBackupUiRestoreStage,
 } from './local-backup-ui-restore-types';
 import { LocalBackupUiBlackBoxRestoreService } from './local-backup-ui-black-box-restore.service';
+import { createLocalBackupUiRestoreJournal } from './local-backup-ui-restore-journal';
 import {
   collectLegacyRetryReviewQueueIdentityOverlapErrors,
   mergeLegacyRetryReviewItems,
@@ -91,6 +95,64 @@ export interface LocalBackupUiRestoreStageInput {
   ) => Promise<void>;
 }
 
+/**
+ * Legacy marker without a witness: still readable, but under a LIVE durable authority it must fail
+ * closed rather than raw-promote bytes we cannot bind to a captured lineage.
+ */
+async function guardLegacyMarkerWithoutWitness(
+  ownerUserId: string,
+  marker: LocalBackupUiRestoreMarker,
+): Promise<void> {
+  if (marker.authorityWitness !== undefined || typeof indexedDB === 'undefined') return;
+  const authority = new SnapshotDurableAuthority({ indexedDB });
+  try {
+    const live = await authority.readCommittedCurrent(ownerUserId).catch(() => 'unreadable' as const);
+    if (live === 'unreadable' || live !== null) {
+      throw new Error(
+        'local backup UI restore refused: legacy marker has no authority witness for a live lineage',
+      );
+    }
+  } finally {
+    authority.close();
+  }
+}
+
+function requirePlannedForwardCandidate(
+  witness: LocalBackupUiRestoreAuthorityWitness | undefined,
+): string | undefined {
+  return witness?.plannedForwardCandidateId;
+}
+
+/**
+ * Durable CAS for contexts without the witness hook: persists through the same ownership-gated
+ * journal replace the runtime uses. Failure means ownership was lost; callers must not commit.
+ */
+async function persistWitnessThroughJournalCas(
+  expected: LocalBackupUiRestoreMarker,
+  witness: LocalBackupUiRestoreAuthorityWitness,
+): Promise<void> {
+  const persisted = await createLocalBackupUiRestoreJournal(expected.ownerUserId)
+    .replace(expected, { ...expected, authorityWitness: witness });
+  if (!persisted
+    || persisted.authorityWitness?.rollbackCandidateId !== witness.rollbackCandidateId
+    || persisted.authorityWitness?.plannedForwardCandidateId !== witness.plannedForwardCandidateId) {
+    throw new Error('local backup UI restore lost ownership persisting the planned witness');
+  }
+}
+
+function toRestoreAuthorityWitness(
+  witness: LocalBackupUiRestoreAuthorityWitness | undefined,
+) {
+  if (witness === undefined) return undefined;
+  return {
+    restoreCandidateId: witness.rollbackCandidateId,
+    ...(witness.plannedForwardCandidateId === undefined
+      ? {}
+      : { plannedForwardCandidateId: witness.plannedForwardCandidateId }),
+    beforeCurrent: witness.beforeCurrent,
+  };
+}
+
 export interface LocalBackupUiRestoreActionQueueParticipant {
   confirmPrepared(): Promise<number>;
   rollback(): Promise<void>;
@@ -133,6 +195,8 @@ export class LocalBackupUiRestoreStageService {
   private readonly conflictStorage = inject(ConflictStorageService);
   private readonly metadataRestore = inject(BackupDataSafetyMetadataRestoreService);
   private readonly blackBoxRestore = inject(LocalBackupUiBlackBoxRestoreService);
+  /** Exact witness this instance persisted for an owner, so a captured-marker context still binds it. */
+  private readonly plannedWitnesses = new Map<string, LocalBackupUiRestoreAuthorityWitness>();
 
   createOperations(input: LocalBackupUiRestoreStageInput): LocalBackupUiRestoreStageOperations {
     preflightAttachmentUploadOutboxFromBackup(input.backup, input.ownerUserId);
@@ -158,6 +222,50 @@ export class LocalBackupUiRestoreStageService {
       decodePreImage: marker => this.decodeStageSnapshots(marker),
       effects: this.createRecoveryEffects(ownerUserId, actionQueueRestore),
     });
+  }
+
+  /**
+   * Persist the planned authority witness (planned forward + own rollback UUID + pre-image current)
+   * BEFORE the projects stage can commit a forward snapshot, so a crash cut leaves a recoverable,
+   * exactly-bound lineage instead of one inferred from post-commit state.
+   */
+  private async persistPlannedWitness(
+    ownerUserId: string,
+    context: LocalBackupUiRestoreStageOperationContext,
+  ): Promise<void> {
+    const existing = context.marker().authorityWitness;
+    if (existing !== undefined) return;
+    const beforeCurrent = await this.readPreImageCurrent(ownerUserId);
+    if (beforeCurrent === null && context.persistAuthorityWitness === undefined) {
+      // No durable authority to bind: legacy-compatible path (nothing can be wrongly promoted).
+      return;
+    }
+    const witness: LocalBackupUiRestoreAuthorityWitness = {
+      plannedForwardCandidateId: crypto.randomUUID(),
+      rollbackCandidateId: crypto.randomUUID(),
+      beforeCurrent,
+    };
+    if (context.persistAuthorityWitness) {
+      await context.persistAuthorityWitness(witness);
+    } else {
+      // Contexts that predate the hook (legacy harnesses) still get a durable CAS; a lost CAS
+      // means ownership is gone, so the forward commit below must not run.
+      await persistWitnessThroughJournalCas(context.marker(), witness);
+    }
+    this.plannedWitnesses.set(ownerUserId, witness);
+  }
+
+  private async readPreImageCurrent(
+    ownerUserId: string,
+  ): Promise<LocalBackupUiRestoreAuthorityWitness['beforeCurrent']> {
+    if (typeof indexedDB === 'undefined') return null;
+    const authority = new SnapshotDurableAuthority({ indexedDB });
+    try {
+      const current = await authority.readCommittedCurrent(ownerUserId);
+      return current ? { candidateId: current.candidateId, ordinal: current.ordinal } : null;
+    } finally {
+      authority.close();
+    }
   }
 
   private decodeStageSnapshots(marker: LocalBackupUiRestoreMarker): LocalBackupUiRestoreStageSnapshots {
@@ -243,6 +351,13 @@ export class LocalBackupUiRestoreStageService {
     blackBox: LocalBackupUiBlackBoxRestoreSnapshot,
     context: LocalBackupUiRestoreStageOperationContext,
   ): Promise<number> {
+    if (context.marker().authorityWitness === undefined) {
+      await this.persistPlannedWitness(input.ownerUserId, context);
+    }
+    const plannedCandidateId = requirePlannedForwardCandidate(
+      context.marker().authorityWitness ?? this.plannedWitnesses.get(input.ownerUserId),
+    );
+    decodePendingOfflineSnapshotWrites(input.backup, input.ownerUserId);
     const plan = await this.importService.prepareLocalBackupRestorePlan(
       input.data,
       this.projectState.getProjectsWithCurrentData(),
@@ -264,6 +379,7 @@ export class LocalBackupUiRestoreStageService {
       await context.checkpoint();
       await this.projectData.saveOfflineSnapshotAndWait(nextProjects, input.ownerUserId, {
         restoreWriterContinuation: true,
+        plannedCandidateId,
       });
       await context.checkpoint();
     });
@@ -277,6 +393,8 @@ export class LocalBackupUiRestoreStageService {
     });
     await this.applyProjectLocalState(input, context);
     await context.runWriterMutation('black-box', () => this.blackBoxRestore.apply(blackBox, context.checkpoint));
+    await context.checkpoint();
+    restorePendingOfflineSnapshotWrites(input.backup, input.ownerUserId);
     return importedCount;
   }
 
@@ -365,6 +483,21 @@ export class LocalBackupUiRestoreStageService {
     blackBox: LocalBackupUiBlackBoxRestoreSnapshot,
     context: LocalBackupUiRestoreStageOperationContext,
   ): Promise<void> {
+    await guardLegacyMarkerWithoutWitness(ownerUserId, context.marker());
+    // Protective CAS FIRST: the authority rollback rejects an unrelated/newer lineage BEFORE any
+    // project-state, black-box, or downstream mutation, so a stale rollback can never overwrite
+    // another owner's/instance's newer commit with this run's before image.
+    const witness = context.marker().authorityWitness;
+    await context.runWriterMutation('external-source', async () => {
+      await context.checkpoint();
+      await restoreOfflineProjectRestoreSnapshot(
+        ownerUserId,
+        snapshot.offlineSnapshot,
+        context.checkpoint,
+        toRestoreAuthorityWitness(witness),
+      );
+      await context.checkpoint();
+    });
     await context.runWriterMutation('black-box', () => this.blackBoxRestore.rollback(blackBox, context.checkpoint));
     const restoredProjects = restoreTouchedProjects(
       this.projectState.getProjectsWithCurrentData(),
@@ -377,7 +510,6 @@ export class LocalBackupUiRestoreStageService {
     });
     await context.runWriterMutation('external-source', async () => {
       await context.checkpoint();
-      await restoreOfflineProjectRestoreSnapshot(ownerUserId, snapshot.offlineSnapshot, context.checkpoint);
       await this.externalSourceCache.saveLinks(snapshot.externalSourceLinks, ownerUserId);
       await context.checkpoint();
       await this.externalSourceCache.replacePendingLinksForOwner(
@@ -863,6 +995,15 @@ function guardOperationContext(
       await checkpoint();
       return await write();
     }),
+    ...(context.persistAuthorityWitness === undefined
+      ? {}
+      : {
+        persistAuthorityWitness: async (witness: LocalBackupUiRestoreAuthorityWitness) => {
+          input.verifyRunContext?.();
+          await context.persistAuthorityWitness!(witness);
+          input.verifyRunContext?.();
+        },
+      }),
   };
 }
 

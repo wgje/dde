@@ -12,7 +12,12 @@ const format = require(path.join(
   'lib',
   'codegraph-overlay-generation-format.cjs',
 )) as {
+  CONTRACT: { limits: { generationBytes: number } };
   CONTRACT_DIGEST: string;
+  LEGACY_CONTRACT_DIGESTS: readonly string[];
+  isSupportedContractDigest(value: string): boolean;
+  generationByteLimitForContractDigest(value: string): number | null;
+  assertGenerationByteLimit(input: { compatibilityBytes: number; skeletonBytes: number; arrayPayloadBytes: number; totalBytes: number; maxBytes: number }): void;
   canonicalControlBytes(value: unknown): Buffer;
   writePrettyJson(value: unknown, write: (chunk: Buffer) => void, maxChunkBytes?: number): {
     bytes: number;
@@ -61,10 +66,41 @@ describe('CodeGraph Overlay generation format', () => {
     expect(generationContract.overlaySchemaDigest)
       .toBe('0cf35177cabc7261e0d8aa7040d083acc4c5c5c03a3c966a19982d35192a9e22');
     expect(format.CONTRACT_DIGEST).toBe(
-      '04ff94768c3cc59c2c0196e79053cd5d1630ddcf0f37ab9dfe6d7acc9aa9aca0',
+      '3895c612f54fa536c1c96dfa4bae6b0937bb6ff8a68f5cff5cd261b8f1451b71',
     );
   });
 
+  it('allows only current and pinned legacy generation contract digests', () => {
+    expect(format.isSupportedContractDigest(format.CONTRACT_DIGEST)).toBe(true);
+    expect(format.LEGACY_CONTRACT_DIGESTS).toEqual([
+      '04ff94768c3cc59c2c0196e79053cd5d1630ddcf0f37ab9dfe6d7acc9aa9aca0',
+    ]);
+    expect(format.isSupportedContractDigest(format.LEGACY_CONTRACT_DIGESTS[0])).toBe(true);
+    expect(format.isSupportedContractDigest('0'.repeat(64))).toBe(false);
+  });
+
+  it('reports byte-limit components while enforcing the configured generation cap', () => {
+    expect(format.CONTRACT.limits.generationBytes).toBe(805_306_368);
+    expect(() => format.assertGenerationByteLimit({
+      compatibilityBytes: 314_619_215,
+      skeletonBytes: 1_480,
+      arrayPayloadBytes: 226_448_940,
+      totalBytes: 541_069_635,
+      maxBytes: 536_870_912,
+    })).toThrow(/totalBytes=541069635.*compatibilityBytes=314619215.*skeletonBytes=1480.*arrayPayloadBytes=226448940.*maxBytes=536870912/);
+    expect(() => format.assertGenerationByteLimit({
+      compatibilityBytes: 314_619_215,
+      skeletonBytes: 1_480,
+      arrayPayloadBytes: 226_448_940,
+      totalBytes: 541_069_635,
+      maxBytes: format.CONTRACT.limits.generationBytes,
+    })).not.toThrow();
+  });
+  it('keeps legacy generations on their original byte cap while allowing headroom for new ones', () => {
+    expect(format.generationByteLimitForContractDigest(format.CONTRACT_DIGEST)).toBe(805_306_368);
+    expect(format.generationByteLimitForContractDigest(format.LEGACY_CONTRACT_DIGESTS[0])).toBe(805_306_368);
+    expect(format.generationByteLimitForContractDigest('0'.repeat(64))).toBeNull();
+  });
   it('uses one independently pinned canonical control projection', () => {
     const bytes = format.canonicalControlBytes({
       z: 2,

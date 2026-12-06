@@ -9,6 +9,7 @@ import type {
   QueueBackupStrictUpdateResult,
 } from './queue-backup.service';
 import { createProjectConflictHandoffReservationId } from './project-operation-conflict-retry-settlement.controller';
+import { hasExactActionIdentity } from './action-queue-identity.helpers';
 
 class IntentionalQueueNoMutation extends Error {}
 
@@ -157,8 +158,9 @@ export class ActionQueueHeldActionController {
     const persistence = await this.options.persistQueueMutationStrictlyForOwner(
       input.ownerUserId,
       queue => {
-        const index = queue.findIndex(action => action.id === input.actionId);
-        if (index < 0) return stop({ status: 'missing' });
+        const index = findUniqueActionIndex(queue, input.actionId);
+        if (index === -1) return stop({ status: 'missing' });
+        if (index === -2) return stop({ status: 'identity-mismatch' });
         const action = queue[index]!;
         const handoff = action.localHandoff;
         if (!handoff || !isValidLocalHandoff(action, handoff)
@@ -229,8 +231,9 @@ export class ActionQueueHeldActionController {
     const persistence = await this.options.persistQueueMutationStrictlyForOwner(
       input.ownerUserId,
       queue => {
-        const index = queue.findIndex(action => action.id === input.actionId);
-        if (index < 0) return stop({ status: 'missing' });
+        const index = findUniqueActionIndex(queue, input.actionId);
+        if (index === -1) return stop({ status: 'missing' });
+        if (index === -2) return stop({ status: 'identity-mismatch' });
         const action = queue[index]!;
         const handoff = action.localHandoff;
         if (!handoff || !isValidLocalHandoff(action, handoff)
@@ -272,8 +275,9 @@ export class ActionQueueHeldActionController {
     const persistence = await this.options.persistQueueMutationStrictlyForOwner(
       input.ownerUserId,
       queue => {
-        const index = queue.findIndex(action => action.id === input.actionId);
-        if (index < 0) return stop({ status: 'missing' });
+        const index = findUniqueActionIndex(queue, input.actionId);
+        if (index === -1) return stop({ status: 'missing' });
+        if (index === -2) return stop({ status: 'identity-mismatch' });
         const action = queue[index]!;
         const handoff = action.localHandoff;
         if (!handoff || !isValidLocalHandoff(action, handoff)
@@ -303,6 +307,17 @@ export class ActionQueueHeldActionController {
     }
     return outcome;
   }
+}
+
+/** -1 means absent; -2 preserves ambiguous duplicate evidence without selecting a winner. */
+function findUniqueActionIndex(queue: readonly QueuedAction[], actionId: string): number {
+  let index = -1;
+  for (let position = 0; position < queue.length; position++) {
+    if (queue[position].id !== actionId) continue;
+    if (index !== -1) return -2;
+    index = position;
+  }
+  return index;
 }
 
 function matchesLocalHandoffIdentity(
@@ -355,6 +370,7 @@ export function authorizeDeadLetterHandoff(
   const protection = inspectLocalHandoffProtection(action);
   if (protection.status === 'protected-handoff') return protection;
   if (protection.status === 'unprotected') return { status: 'authorized', action };
+  if (isDeadLetterHandoffAuthorized(action)) return { status: 'authorized', action };
   return {
     status: 'authorized',
     action: {
@@ -388,9 +404,22 @@ export async function authorizeDeadLetterHandoffDurably(input: {
   let authorizedAction: QueuedAction | null = null;
   const updatedQueue = await input.persistQueueMutationForOwner(
     input.ownerUserId,
-    queue => queue.map(item => {
-      if (item.id !== input.action.id || item.operationId !== input.action.operationId) return item;
-      const authorization = authorizeDeadLetterHandoff(item, input.authorizedAt);
+    queue => {
+      const matches = queue.filter(item => item.id === input.action.id);
+      const current = matches[0];
+      if (matches.length !== 1 || !current || !hasExactActionIdentity(current, input.action)) {
+        throw new Error(`owner-scoped dead-letter target identity mismatch: ${input.action.id}`);
+      }
+      const expectedHandoff = input.action.localHandoff;
+      const currentHandoff = current.localHandoff;
+      if (!expectedHandoff || !currentHandoff
+        || expectedHandoff.ownerUserId !== input.ownerUserId
+        || expectedHandoff.state !== currentHandoff.state
+        || expectedHandoff.reservationId !== currentHandoff.reservationId
+        || !matchesLocalHandoffBaseIdentity(current, currentHandoff, expectedHandoff)) {
+        throw new Error(`owner-scoped dead-letter handoff identity mismatch: ${input.action.id}`);
+      }
+      const authorization = authorizeDeadLetterHandoff(current, input.authorizedAt);
       if (authorization.status === 'protected-handoff') {
         throw new ProtectedQueueMutationError(
           authorization.reason,
@@ -398,8 +427,8 @@ export async function authorizeDeadLetterHandoffDurably(input: {
         );
       }
       authorizedAction = authorization.action;
-      return authorization.action;
-    }),
+      return queue.map(item => item === current ? authorization.action : item);
+    },
   );
   if (updatedQueue === null) {
     throw new Error(`owner-scoped dead-letter authorization failed: ${input.ownerUserId}`);

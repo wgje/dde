@@ -51,6 +51,15 @@ export class ConnectionSyncRpcResultHandlerService {
   ): Promise<boolean> {
     assertConnectionReplayFenceCurrent(replayFence);
     if (result.status === 'applied' || result.status === 'idempotent-replay') {
+      // A stale RPC can apply text while retaining remote endpoints/deletion state.
+      // Its server timestamp must not certify the entire local payload as canonical.
+      if (result.stalePayload === true) {
+        await this.handleConnectionSyncRemoteNewer(
+          { ...result, remoteUpdatedAt: result.remoteUpdatedAt ?? result.serverUpdatedAt },
+          connection, projectId, fromRetryQueue, sourceUserId, handlers.enqueueRetry, replayFence,
+        );
+        return false;
+      }
       if (result.serverUpdatedAt) {
         handlers.normalizeUpdatedAt(projectId, connection, result.serverUpdatedAt);
       }

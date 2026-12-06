@@ -61,6 +61,15 @@ void (async () => {
     const request = JSON.parse(line);
     const args = request.args || [];
     fs.appendFileSync(process.env.OVERLAY_WORKER_REQUEST_LOG, args.join(' ') + '\\n');
+    if (args.includes('--prewarm') && process.env.OVERLAY_WORKER_DIAGNOSTIC_FAILURE === '1') {
+      process.stdout.write(JSON.stringify({
+        id: request.id, ok: false, error: 'overlay-current-current-invalid',
+        failureClass: 'overlay-current-invalid',
+        diagnostic: { errorCode: 'CURRENT_INVALID', stage: 'current.parse', reason: 'non-canonical-json', file: 'CURRENT.json', attemptCount: 3, maxAttempts: 3, rawContents: 'current-bytes-canary' },
+        profileEvents: [],
+      }) + '\\n');
+      continue;
+    }
     if (args.includes('--prewarm') && process.env.OVERLAY_WORKER_FAIL_PREWARM_ONCE === '1' && !fs.existsSync(process.env.OVERLAY_WORKER_PREWARM_FAILURE_MARKER)) {
       fs.writeFileSync(process.env.OVERLAY_WORKER_PREWARM_FAILURE_MARKER, 'failed');
       process.stdout.write(JSON.stringify({ id: request.id, ok: false, error: 'transient-prewarm-failure', profileEvents: [] }) + '\\n');
@@ -107,6 +116,47 @@ async function waitForFileLines(filePath: string, expectedLines: number): Promis
 }
 
 describe('persistent overlay worker pool', () => {
+  it('records safe CURRENT validation details in worker failure events', async () => {
+    const fixture = createFakeWorker(1);
+    const events: Array<{ event: string; data: Record<string, unknown> }> = [];
+    const pool = new OverlayQueryWorkerPool({
+      ...fixture,
+      env: { ...fixture.env, OVERLAY_WORKER_DIAGNOSTIC_FAILURE: '1' },
+      size: 1,
+      maxBufferBytes: 1024 * 1024,
+      onEvent: (event, data) => events.push({ event, data }),
+    });
+    try {
+      await expect(pool.requestWhenReady(['--query', 'blocked'], 1000, { queryId: 'current-invalid' }, 1000))
+        .rejects.toMatchObject({
+          failureClass: 'overlay-current-invalid',
+          diagnostic: {
+            stage: 'current.parse',
+            reason: 'non-canonical-json',
+            file: 'CURRENT.json',
+            attemptCount: 3,
+          },
+        });
+      const failure = events.find(event => event.event === 'overlay-worker.response' && event.data.ok === false);
+      expect(failure?.data).toMatchObject({
+        errorCode: 'CURRENT_INVALID',
+        failureClass: 'overlay-current-invalid',
+        error: 'overlay-current-current-invalid',
+        diagnostic: {
+          errorCode: 'CURRENT_INVALID',
+          stage: 'current.parse',
+          reason: 'non-canonical-json',
+          file: 'CURRENT.json',
+          attemptCount: 3,
+          maxAttempts: 3,
+        },
+      });
+      expect(JSON.stringify(failure?.data)).not.toContain('current-bytes-canary');
+    } finally {
+      pool.close();
+    }
+  });
+
   it('waits for a successful prewarm before dispatching the first real query', async () => {
     const fixture = createFakeWorker(5);
     const pool = new OverlayQueryWorkerPool({ ...fixture, size: 1, maxBufferBytes: 1024 * 1024 });

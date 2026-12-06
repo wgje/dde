@@ -241,18 +241,41 @@ describe('FlowTaskDetailComponent - Task Switching Fix', () => {
 
       expect(component.sidecarSummary().badges.map(badge => badge.label)).toEqual([
         '风险1',
-        '等待30m',
-        '高负荷',
         '需联调',
       ]);
       const summary = fixture.nativeElement.querySelector('[data-testid="flow-task-sidecar-summary"]') as HTMLElement | null;
       expect(summary?.textContent).toContain('风险1');
-      expect(summary?.textContent).toContain('等待30m');
+      expect(summary?.textContent).not.toContain('等待30m');
+      expect(fixture.nativeElement.querySelector('[data-testid="flow-task-parking-planner"]')?.textContent).toContain('等待 30m');
       expect(summary?.textContent).not.toContain('关联2');
       expect(summary?.textContent).not.toContain('等待：30 分钟');
       expect(summary?.getAttribute('title')).toBeNull();
       const badge = summary?.querySelector('span[tabindex="0"]') as HTMLElement | null;
       expect(badge?.getAttribute('title')).toBeNull();
+    });
+
+    it('把提醒归入停泊规划而不是僚机', () => {
+      const task = {
+        ...createMockTask('task-reminder', 'Task Reminder', ''),
+        parkingMeta: {
+          state: 'parked' as const,
+          parkedAt: '2026-06-05T00:00:00Z',
+          lastVisitedAt: null,
+          contextSnapshot: null,
+          reminder: { reminderAt: '2026-06-05T09:30:00Z', snoozeCount: 0, maxSnoozeCount: 3 },
+          pinned: false,
+        },
+      };
+
+      (component as any)['task'] = signal(task);
+      fixture.detectChanges();
+
+      const planner = fixture.nativeElement.querySelector('[data-testid="flow-task-parking-planner"]') as HTMLElement;
+      const summary = fixture.nativeElement.querySelector('[data-testid="flow-task-sidecar-summary"]') as HTMLElement | null;
+      expect(planner.querySelector('[data-testid="flow-task-reminder-trigger"]')).not.toBeNull();
+      expect(summary).toBeNull();
+      expect(planner.textContent).not.toContain('僚机');
+      expect(planner.textContent).toContain('停泊规划');
     });
 
     it('小于 1 分钟的规划输入不应落库为 0 分钟', async () => {

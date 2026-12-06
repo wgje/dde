@@ -115,10 +115,32 @@ describe('ProjectOperationConflictRetrySettlementController', () => {
     harness.setFenceCurrent(true);
     harness.events.length = 0;
     await expect(harness.controller.settle(harness.input)).resolves.toBe('complete');
-    expect(harness.events).toEqual(['reserve-conflict', 'action:required->reserved', 'remove-action']);
+    expect(harness.events).toEqual(['reserve-conflict', 'action:required->reserved', 'clear-conflict', 'remove-action']);
     expect(harness.queueState()).toBeNull();
   });
 
+
+  it('retries conflict cleanup after action completion without losing the last durable recovery action',async()=>{
+    const harness=createHarness();
+    harness.clearConflict.mockResolvedValueOnce(false);
+    await expect(harness.controller.settle(harness.input)).resolves.toBe('retry');
+    expect(harness.queueState()).toBe('complete');
+    expect(harness.removeAction).not.toHaveBeenCalled();
+    expect(harness.clearConflict).toHaveBeenCalledTimes(1);
+    await expect(harness.controller.settle(harness.input)).resolves.toBe('complete');
+    expect(harness.clearConflict).toHaveBeenCalledTimes(2);
+    expect(harness.queueState()).toBeNull();
+    expect(harness.events.slice(-2)).toEqual(['clear-conflict','remove-action']);
+    expect(harness.persistSnapshot).toHaveBeenCalledTimes(1);expect(harness.publish).toHaveBeenCalledTimes(1);
+  });
+  it('retains the completed recovery action when conflict cleanup keeps failing',async()=>{
+    const harness=createHarness();harness.clearConflict.mockResolvedValue(false);
+    for(let attempt=0;attempt<3;attempt++){
+      await expect(harness.controller.settle(harness.input)).resolves.toBe('retry');
+      expect(harness.queueState()).toBe('complete');expect(harness.removeAction).not.toHaveBeenCalled();
+    }
+    expect(harness.clearConflict).toHaveBeenCalledTimes(3);
+  });
   it('composes the ActionQueue lease fence before publication and removal', async () => {
     let leaseCurrent = true;
     const resolvedProject = project();

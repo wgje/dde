@@ -550,6 +550,56 @@ describe('data safety export package', () => {
     });
   });
 
+  it.each(['applied', 'idempotent-replay'] as const)(
+    'keeps a stale %s receipt inspectable without claiming complete local application', status => {
+      const beforeVersion = '2026-06-16T00:00:00.000Z';
+      const rpcResult = {
+        status,
+        stalePayload: true,
+        serverUpdatedAt: '2026-06-16T00:02:00.000Z',
+        remoteUpdatedAt: '2026-06-16T00:01:00.000Z',
+        raw: { status, stale_payload: true },
+      };
+      const explain = buildLastWriteExplain({
+        operationId: 'op-stale', sourceUserId: 'user-1', entityType: 'connection',
+        entityId: 'connection-1', operation: 'upsert', localTimestamp: 1781539300000,
+        updatedAtBaseline: beforeVersion, beforeVersion, rpcResult,
+        enteredRetryQueue: true, retryCount: 1,
+        lastSyncTimeBefore: beforeVersion, lastSyncTimeAfter: beforeVersion,
+      });
+
+      expect(explain.rpcResult).toEqual(rpcResult);
+      expect(explain.afterVersion).toBe(beforeVersion);
+      expect(explain.lwwDecision).toEqual({
+        decision: 'unknown', reason: 'stale-payload-preserved-remotely',
+      });
+      expect(explain.queueResult).toEqual({ enteredRetryQueue: true, retryCount: 1 });
+      expect(explain.lastSyncTime).toEqual({ before: beforeVersion, after: beforeVersion, advanced: false });
+
+      const base = makePackage();
+      const roundTripped = JSON.parse(JSON.stringify(buildDataSafetyExportPackage({
+        ...base, lastWriteExplain: explain,
+      }))) as DataSafetyExportPackage;
+      expect(validateDataSafetyExportPackage(roundTripped).errors).toEqual([]);
+      expect(roundTripped.lastWriteExplain).toEqual(explain);
+    },
+  );
+
+  it('keeps write explanations with omitted optional evidence valid after JSON export', () => {
+    const base = makePackage();
+    const explain = buildLastWriteExplain({
+      operationId: 'op-minimal', entityType: 'connection', entityId: 'connection-1',
+      operation: 'upsert', localTimestamp: 1781539300000,
+      rpcResult: { status: 'applied' }, enteredRetryQueue: false, retryCount: 0,
+      lastSyncTimeBefore: null, lastSyncTimeAfter: null,
+    });
+    const roundTripped = JSON.parse(JSON.stringify(buildDataSafetyExportPackage({
+      ...base, lastWriteExplain: explain,
+    }))) as DataSafetyExportPackage;
+    expect(validateDataSafetyExportPackage(roundTripped).errors).toEqual([]);
+    expect(roundTripped.lastWriteExplain).toEqual(explain);
+  });
+
   it('explains an LWW remote-newer write including RetryQueue and lastSyncTime effects', () => {
     const explain = buildLastWriteExplain({
       operationId: 'op-2',

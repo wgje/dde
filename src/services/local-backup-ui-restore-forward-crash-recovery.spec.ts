@@ -41,6 +41,7 @@ import {
 } from './data-safety-restore-marker-journal';
 import { createLocalBackupUiRestoreJournal } from './local-backup-ui-restore-journal';
 import type {
+  LocalBackupUiRestoreAuthorityWitness,
   LocalBackupUiRestoreJsonValue,
   LocalBackupUiRestoreMarker,
 } from './local-backup-ui-restore-types';
@@ -56,6 +57,7 @@ import {
   readOfflineSnapshotRestoreSnapshot,
   restoreOfflineSnapshotRestoreSnapshot,
 } from './data-safety-offline-snapshot-restore.helpers';
+import { SnapshotDurableAuthority } from './offline-snapshot-durable-authority';
 import {
   CONNECTION_TOMBSTONES_STORAGE_KEY,
   TASK_TOMBSTONES_STORAGE_KEY,
@@ -180,6 +182,20 @@ describe('local backup UI restore forward crash recovery', () => {
           source: Parameters<PreparedLocalBackupUiRestoreWriterQuiescence['runMutation']>[0],
           write: () => Promise<T>,
         ) => preparedQuiescence.runMutation(source, write),
+        // Mirrors the protocol runtime: the planned-forward witness lands in the marker BEFORE the
+        // forward commit, and only these marker-captured values may be extended on retry.
+        persistAuthorityWitness: async (witness: LocalBackupUiRestoreAuthorityWitness) => {
+          const persisted = marker.authorityWitness;
+          if (persisted !== undefined
+            && (persisted.rollbackCandidateId !== witness.rollbackCandidateId
+              || persisted.plannedForwardCandidateId !== witness.plannedForwardCandidateId
+              || JSON.stringify(persisted.beforeCurrent) !== JSON.stringify(witness.beforeCurrent))) {
+            throw new Error('test restore marker witness drifted');
+          }
+          const persistedMarker = await journal.replace(marker, { ...marker, authorityWitness: witness });
+          if (!persistedMarker) throw new Error('test restore marker witness could not be persisted');
+          marker = persistedMarker;
+        },
       };
 
       operations.decodePreImage(marker);
@@ -291,13 +307,8 @@ describe('local backup UI restore forward crash recovery', () => {
       const cleanupOutbox = new AttachmentUploadOutboxService();
       await cleanupOutbox.clearPendingUploadsForTests();
       if (cursorPersistence) await cursorPersistence.clearProjectCursor(projectId, ownerUserId);
-      if (originalOfflineSnapshot.scopedLocalStorageValue !== null
-        || originalOfflineSnapshot.scopedIndexedDbRecord !== null) {
-        await restoreOfflineSnapshotRestoreSnapshot(ownerUserId, originalOfflineSnapshot);
-      } else {
-        await restoreOfflineSnapshotRestoreSnapshot(ownerUserId, originalOfflineSnapshot);
-      }
-      await restoreOfflineSnapshotRestoreSnapshot(otherOwnerUserId, otherOwnerOfflineSnapshot);
+      await restoreCleanupSnapshot(ownerUserId, originalOfflineSnapshot);
+      await restoreCleanupSnapshot(otherOwnerUserId, otherOwnerOfflineSnapshot);
       restoreRawStorage(TASK_TOMBSTONES_STORAGE_KEY, originalTaskTombstones);
       restoreRawStorage(CONNECTION_TOMBSTONES_STORAGE_KEY, originalConnectionTombstones);
       vi.useRealTimers();
@@ -306,6 +317,30 @@ describe('local backup UI restore forward crash recovery', () => {
     }
   });
 });
+
+/**
+ * Test-teardown only: the harness restores the ORIGINAL pre-test bytes, so the survivor lineage is
+ * whatever the test left behind. Production restores never read the live current as expected lineage.
+ */
+async function restoreCleanupSnapshot(
+  ownerUserId: string,
+  snapshot: Awaited<ReturnType<typeof readOfflineSnapshotRestoreSnapshot>>,
+): Promise<void> {
+  const authority = new SnapshotDurableAuthority({ indexedDB });
+  let live: { candidateId: string; ordinal: number } | null = null;
+  try {
+    const current = await authority.readCommittedCurrent(ownerUserId);
+    live = current === null ? null : { candidateId: current.candidateId, ordinal: current.ordinal };
+  } catch {
+    live = null;
+  } finally {
+    authority.close();
+  }
+  await restoreOfflineSnapshotRestoreSnapshot(ownerUserId, snapshot, {
+    restoreCandidateId: crypto.randomUUID(),
+    beforeCurrent: live,
+  });
+}
 
 function configureHarness(
   projectState: ReturnType<typeof makeProjectState>,

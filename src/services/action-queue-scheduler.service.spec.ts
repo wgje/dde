@@ -6,6 +6,7 @@ import { LoggerService } from './logger.service';
 import type { ActionQueueSchedulerRuntime } from './action-queue-scheduler.service';
 import {
   createBrowserNetworkSuspendedError,
+  ensureBrowserNetworkSuspensionTracking,
   isBrowserNetworkSuspendedError,
   resetBrowserNetworkSuspensionTrackingForTests,
 } from '../utils/browser-network-suspension';
@@ -174,6 +175,8 @@ describe('ActionQueueSchedulerService', () => {
   });
 
   it('rolls back already registered network listeners when setup fails midway', async () => {
+    // Exercise rollback even when the shared browser tracker was installed by an earlier owner.
+    ensureBrowserNetworkSuspensionTracking();
     const setupError = new Error('initial online sync unavailable');
     let shouldFailInitialSync = true;
     const setOnline = vi.fn((online: boolean) => {
@@ -198,6 +201,9 @@ describe('ActionQueueSchedulerService', () => {
 
       expect(runtime.processQueue).not.toHaveBeenCalled();
 
+      // The real global online listener legitimately arms the 5s resume guard.
+      // Reset only that test environment boundary; do not weaken the scheduler's production grace.
+      resetBrowserNetworkSuspensionTrackingForTests();
       const nextRuntime = createRuntime();
       service.setupNetworkListeners(nextRuntime);
       window.dispatchEvent(new Event('online'));

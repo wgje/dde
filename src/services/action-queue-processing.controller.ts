@@ -295,7 +295,7 @@ export class ActionQueueProcessingController {
 
       if (!processor) {
         pushStartupTrace('action_queue.processing_missing_processor', { processorKey });
-        this.handleMissingActionProcessor(action, processorKey, context, result);
+        if (await this.handleMissingActionProcessor(action, processorKey, context, result)) break;
         continue;
       }
 
@@ -340,12 +340,12 @@ export class ActionQueueProcessingController {
     return true;
   }
 
-  private handleMissingActionProcessor(
+  private async handleMissingActionProcessor(
     action: QueuedAction,
     processorKey: string,
     context: QueueProcessContext,
     result: ActionQueueProcessResult
-  ): void {
+  ): Promise<boolean> {
     this.warn(`No processor registered for action type: ${processorKey} - action will remain in queue`);
     if (!this.deps.isProcessorRegistrationReady()) {
       this.debug('处理器注册尚未完成，保留队列项等待启动完成后重放', {
@@ -353,21 +353,46 @@ export class ActionQueueProcessingController {
         processorKey,
       });
       result.failed++;
-      return;
+      return false;
     }
 
     const waitTime = Date.now() - action.timestamp;
 
     if (waitTime > QUEUE_CONFIG.NO_PROCESSOR_TIMEOUT) {
       this.warn(`Action ${action.id} has no processor and timed out (${Math.round(waitTime / 1000)}s), moving to dead letter`);
-      this.deps.storage.moveToDeadLetter(action, `无处理器且等待超时 (${Math.round(waitTime / 60000)}分钟)`);
-      result.movedToDeadLetter++;
-      this.markCreateFailureIfNeeded(action, context, false);
+      return this.quarantineMissingProcessorDurably(action, context, result,
+        `无处理器且等待超时 (${Math.round(waitTime / 60000)}分钟)`);
     } else if (action.retryCount > 2) {
       this.toastWarning('操作待处理', `有 ${processorKey} 类型的操作尚未处理，请稍后重试`);
     }
 
     result.failed++;
+    return false;
+  }
+
+  private async quarantineMissingProcessorDurably(
+    action: QueuedAction, context: QueueProcessContext, result: ActionQueueProcessResult, reason: string,
+  ): Promise<boolean> {
+    if (action.localHandoff && (!context.leaseSignal || this.activeWriterLease?.handle?.mode === 'memory-only')) {
+      result.failed++;
+      return true;
+    }
+    try {
+      const status = await this.deps.storage.moveToDeadLetterDurably(action, reason,
+        () => Boolean(this.activePersistenceFence?.()) && !this.isLeaseLost(context));
+      const stale = this.isStaleProcess(context.processGeneration) || this.isLeaseLost(context)
+        || this.deps.getCurrentOwnerUserId() !== context.processOwnerUserId;
+      if (status === 'dead-letter') {
+        result.movedToDeadLetter++;
+        if (!stale) this.markCreateFailureIfNeeded(action, context, false);
+      }
+      result.failed++;
+      return stale || status === 'persistence-failed' || status === 'missing';
+    } catch (error) {
+      this.warn('无处理器操作的持久化隔离失败，保留原队列并停止本轮处理', { actionId: action.id, error });
+      result.failed++;
+      return true;
+    }
   }
 
   private async processQueuedAction(

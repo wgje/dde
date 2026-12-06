@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe } from './project-data.service.spec-context';
+import { afterEach, beforeEach, describe, expect } from './project-data.service.spec-context';
+import { readActiveLocalBackupUiRestoreWriters } from '../../../../services/local-backup-ui-restore-writer-quiescence-tracker';
 import {
   clearAllOfflineSnapshotsIdb,
   resetBrowserNetworkSuspensionTrackingForTests,
@@ -20,6 +21,7 @@ describe('ProjectDataService', () => {
   });
 
   afterEach(() => {
+    expect(readActiveLocalBackupUiRestoreWriters('user-1'), 'snapshot test must settle its writers before clearing storage').toEqual([]);
     resetBrowserNetworkSuspensionTrackingForTests();
     setVisibilityState('visible');
   });

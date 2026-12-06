@@ -12,7 +12,6 @@ import { ToastService } from './toast.service';
 import { trackLocalBackupUiRestoreWriterPromise } from './local-backup-ui-restore-writer-quiescence-tracker';
 import type { DeadLetterItem, QueuedAction } from './action-queue.types';
 import {
-  appendCappedDeadLetterItem,
   LOCAL_QUEUE_CONFIG,
   type QueueRetryError,
 } from './action-queue-storage.helpers';
@@ -333,8 +332,8 @@ export class ActionQueueOwnerStorageService {
       logger: this.logger,
       loadQueue: () => loadQueueMutationBaseForOwner(ownerUserId, runtime, this.queueLoad),
       persistQueueMutation: updater => this.persistQueueMutationForOwner(ownerUserId, updater, runtime),
-      buildDeadLetterQueue: (actionId, item) => this.buildOwnerDeadLetterQueue(ownerUserId, actionId, item),
-      saveDeadLetterQueue: queue => this.saveDeadLetterSnapshotForOwner(ownerUserId, queue),
+      buildDeadLetterQueue: async (_actionId, item) => [item],
+      saveDeadLetterQueue: queue => this.saveDeadLetterSnapshotDurablyForOwner(ownerUserId, queue),
     });
   }
 
@@ -717,6 +716,46 @@ export class ActionQueueOwnerStorageService {
     return sourceUserId ?? this.getCurrentOwnerUserId();
   }
 
+  private async saveDeadLetterSnapshotDurablyForOwner(ownerUserId: string, queue: DeadLetterItem[]): Promise<boolean> {
+    return (await this.appendDeadLetterRecoveryForOwner(ownerUserId, queue)) !== null;
+  }
+
+  async appendDeadLetterRecoveryForOwner(ownerUserId: string, queue: DeadLetterItem[]): Promise<DeadLetterItem[] | null> {
+    try {
+      const committed = await this.trackBackup(ownerUserId,
+        () => this.queueBackup.appendDeadLettersStrictly(queue, ownerUserId, this.readDeadLetterSnapshotFromLocalStorage(ownerUserId)));
+      if (committed === null) return null;
+      // Publish the local mirror only after the recovery record is durable.
+      if (typeof localStorage !== 'undefined') {
+        writeOwnerScopedLocalStorageValue(LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY,
+          ownerUserId, committed, (key, owner) => this.getScopedStorageKey(key, owner));
+      }
+      return committed;
+    } catch (error) {
+      this.logger.warn('持久化 owner-scoped dead-letter 失败，保留原操作', { ownerUserId, error });
+    }
+    return null;
+  }
+
+  /** 显式授权移除：原子移除完整观察到的条目并记录 tombstone，失败返回 null 且不改内存视图。 */
+  async removeDeadLettersExactlyForOwner(ownerUserId: string, observed: DeadLetterItem[]): Promise<DeadLetterItem[] | null> {
+    try {
+      const committed = await this.trackBackup(ownerUserId,
+        () => this.queueBackup.removeDeadLettersExactly(observed, ownerUserId));
+      if (committed === null) return null;
+      try {
+        if (typeof localStorage !== 'undefined') writeOwnerScopedLocalStorageValue(LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY,
+          ownerUserId, committed, (key, owner) => this.getScopedStorageKey(key, owner));
+      } catch (error) {
+        this.logger.warn('死信已持久移除，本地镜像更新失败', { ownerUserId, error });
+      }
+      return committed;
+    } catch (error) {
+      this.logger.warn('精确移除 owner-scoped dead-letter 失败，保留原操作', { ownerUserId, error });
+    }
+    return null;
+  }
+
   private saveDeadLetterSnapshotForOwner(ownerUserId: string, queue: DeadLetterItem[]): boolean {
     if (typeof localStorage === 'undefined') {
       return false;
@@ -760,41 +799,6 @@ export class ActionQueueOwnerStorageService {
         error,
       });
     });
-  }
-
-  private async buildOwnerDeadLetterQueue(
-    ownerUserId: string,
-    actionId: string,
-    item: DeadLetterItem,
-  ): Promise<DeadLetterItem[]> {
-    const existing = (await this.readOwnerDeadLetterMergeBase(ownerUserId))
-      .filter(deadLetter => deadLetter.action.id !== actionId);
-    return appendCappedDeadLetterItem(existing, item).queue;
-  }
-
-  private async readOwnerDeadLetterMergeBase(ownerUserId: string): Promise<DeadLetterItem[]> {
-    const localDeadLetters = this.readDeadLetterSnapshotFromLocalStorage(ownerUserId);
-    let backupDeadLetters: DeadLetterItem[] = [];
-
-    try {
-      const restored = await this.queueBackup.restoreDeadLetters(ownerUserId);
-      backupDeadLetters = extractRestorableDeadLetters(
-        restored ?? [],
-        ownerUserId,
-        () => ownerUserId,
-      );
-    } catch (error) {
-      this.logger.warn('读取 owner-scoped dead-letter IndexedDB 备份失败，保留本地快照', {
-        ownerUserId,
-        error,
-      });
-    }
-
-    if (backupDeadLetters.length === 0) {
-      return localDeadLetters;
-    }
-
-    return mergeRestoredDeadLetters(localDeadLetters, backupDeadLetters).queue;
   }
 
   private readScopedDeadLetterQueueFromStorage(): DeadLetterItem[] {

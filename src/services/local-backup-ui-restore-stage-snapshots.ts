@@ -175,8 +175,23 @@ export function serializeLocalBackupUiRestoreStageSnapshot(
   return JSON.stringify(sortObjectKeys(
     stage === 'retry-queue'
       ? normalizeRetryQueueStageSnapshot(value)
-      : value,
+      : stage === 'projects'
+        ? normalizeProjectStageSnapshot(value)
+        : value,
   ));
+}
+
+// authorityBefore is capture-time lineage evidence (it changes when a rollback commits
+// a new current), not restorable state, so stage equality ignores it.
+function normalizeProjectStageSnapshot(value: unknown): unknown {
+  if (!isRecord(value)) return value;
+  const offlineSnapshot = value['offlineSnapshot'];
+  if (!isRecord(offlineSnapshot) || !('authorityBefore' in offlineSnapshot)) return value;
+  const rest: Record<string, unknown> = {};
+  for (const key of Object.keys(offlineSnapshot)) {
+    if (key !== 'authorityBefore') rest[key] = offlineSnapshot[key];
+  }
+  return { ...value, offlineSnapshot: rest };
 }
 
 function normalizeProjectSnapshot(
@@ -610,17 +625,28 @@ function isOfflineSnapshot(
   value: unknown,
   ownerUserId: string,
 ): value is DataSafetyOfflineSnapshotRestoreSnapshot {
-  if (!isRecord(value)
-    || Object.keys(value).sort().join(',') !== 'scopedIndexedDbRecord,scopedLocalStorageValue'
-    || !isOwnerScopedOfflinePayload(value['scopedLocalStorageValue'], ownerUserId)) {
+  if (!isRecord(value)) return false;
+  const keys = Object.keys(value);
+  const allowed = [...keys].sort().join(',');
+  if (allowed !== 'scopedIndexedDbRecord,scopedLocalStorageValue'
+    && allowed !== 'authorityBefore,scopedIndexedDbRecord,scopedLocalStorageValue') {
     return false;
   }
+  if (!isOwnerScopedOfflinePayload(value['scopedLocalStorageValue'], ownerUserId)) return false;
+  if (!isOptionalAuthorityBefore(value['authorityBefore'])) return false;
   const indexedDb = value['scopedIndexedDbRecord'];
   return indexedDb === null
     || (isRecord(indexedDb)
       && indexedDb['id'] === `offline-snapshot:${ownerUserId}`
       && indexedDb['ownerUserId'] === ownerUserId
       && isNonEmptyString(indexedDb['id']));
+}
+
+function isOptionalAuthorityBefore(value: unknown): boolean {
+  if (value === undefined || value === null) return true;
+  return isRecord(value)
+    && typeof value['candidateId'] === 'string' && value['candidateId'].length > 0
+    && typeof value['ordinal'] === 'number' && Number.isSafeInteger(value['ordinal']);
 }
 
 function isOwnerScopedOfflinePayload(value: unknown, ownerUserId: string): value is string | null {

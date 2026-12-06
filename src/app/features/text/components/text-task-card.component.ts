@@ -1,4 +1,4 @@
-import { Component, inject, ChangeDetectionStrategy, ElementRef, input, output, signal, viewChild, effect, computed, OnDestroy } from '@angular/core';
+import { Component, inject, ChangeDetectionStrategy, ElementRef, input, output, signal, viewChild, effect, computed, OnDestroy, OnInit } from '@angular/core';
 import { CommonModule, DatePipe } from '@angular/common';
 import { DockEngineService } from '../../../../services/dock-engine.service';
 import { ProjectStateService, TaskConnectionInfo } from '../../../../services/project-state.service';
@@ -13,6 +13,7 @@ import { clearActiveTextSelection, hasActiveTextSelection, isInteractiveSelectio
 import { buildTaskSidecarSummary } from '../../../../utils/task-sidecar';
 import type { TaskTouchStartPayload } from './text-view.types';
 import { KnowledgeAnchorComponent } from '../../../shared/components/knowledge-anchor/knowledge-anchor.component';
+import { peekTextTaskEditorContinuity } from './text-task-editor-continuity';
 
 const SIDECAR_PREVIEW_WIDTH_PX = 256;
 const SIDECAR_PREVIEW_MARGIN_PX = 8;
@@ -27,7 +28,7 @@ const SIDECAR_PREVIEW_GAP_PX = 8;
     <div
       data-testid="task-card"
       [attr.data-task-id]="task().id"
-      [attr.data-indent-level]="task().parentId ? '1' : '0'"
+      [attr.data-indent-level]="(displayTask() ?? task()).parentId ? '1' : '0'"
       (pointerdown)="onCardPointerDown($event)"
       (click)="onCardClick($event)"
       [attr.draggable]="!isSelected()"
@@ -36,6 +37,7 @@ const SIDECAR_PREVIEW_GAP_PX = 8;
       (dragover)="onDragOver($event)"
       (touchstart.passive)="onTouchStart($event)"
       class="text-task-card relative min-w-0 bg-canvas/90 dark:bg-stone-800/90 border rounded-lg cursor-pointer hover:border-retro-muted/40 dark:hover:border-stone-600 transition-colors duration-150 group stack-card"
+      [class.text-task-card--mobile]="isMobile()"
       [class.overflow-visible]="sidecarSummary().hasSignals"
       [class.overflow-hidden]="!sidecarSummary().hasSignals"
       [class.text-task-card--contains-paint]="!sidecarSummary().hasSignals"
@@ -48,26 +50,28 @@ const SIDECAR_PREVIEW_GAP_PX = 8;
             <div class="flex items-center gap-1">
               <span class="font-mono font-medium text-retro-muted dark:text-stone-400"
                     [ngClass]="{'text-[10px]': !isMobile(), 'text-[9px]': isMobile()}">
-                {{ projectState.compressDisplayId(task().displayId) }}
+                {{ projectState.compressDisplayId((displayTask() ?? task()).displayId) }}
               </span>
               @if (task().parkingMeta?.state === 'parked') {
                 <span
+                  data-testid="text-task-parked-badge"
                   class="text-[8px] px-1 py-0.5 rounded bg-amber-100 dark:bg-amber-900/30 text-amber-600 dark:text-amber-400 font-medium"
-                  title="Parked">
-                  Parked
+                  title="已停泊">
+                  已停泊
                 </span>
-              }
-              @if (isDockFocused()) {
+              } @else if (isDockFocused()) {
                 <span
+                  data-testid="text-task-dock-focused-badge"
                   class="text-[8px] px-1 py-0.5 rounded bg-indigo-100 dark:bg-indigo-900/30 text-indigo-700 dark:text-indigo-300 font-medium"
-                  title="Focus task">
-                  Focus
+                  title="专注中">
+                  专注中
                 </span>
               } @else if (isDocked()) {
                 <span
+                  data-testid="text-task-docked-badge"
                   class="text-[8px] px-1 py-0.5 rounded bg-sky-100 dark:bg-sky-900/30 text-sky-700 dark:text-sky-300 font-medium"
-                  title="Docked task">
-                  Docked
+                  title="已入坞">
+                  已入坞
                 </span>
               }
               <span
@@ -75,12 +79,13 @@ const SIDECAR_PREVIEW_GAP_PX = 8;
                 class="text-[8px] px-1 py-0.5 rounded font-medium"
                 [ngClass]="{
                   'bg-emerald-100 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300': task().status === 'completed',
-                  'bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300': task().status !== 'completed'
+                  'bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300': task().status === 'active',
+                  'bg-stone-100 dark:bg-stone-700 text-stone-600 dark:text-stone-300': task().status === 'archived'
                 }">
-                {{ task().status === 'completed' ? 'Completed' : 'Active' }}
+                {{ statusLabel() }}
               </span>
             </div>
-            <span class="text-retro-muted/60 dark:text-stone-500 font-light"
+            <span class="text-task-created-date font-light"
                   [ngClass]="{'text-[10px]': !isMobile(), 'text-[9px]': isMobile()}">
               {{ task().createdDate | date:'yyyy/MM/dd HH:mm' }}
             </span>
@@ -148,6 +153,7 @@ const SIDECAR_PREVIEW_GAP_PX = 8;
               [userId]="userId()"
               [projectId]="projectId()"
               [connections]="connections()"
+              [initialPreview]="editorPreview()"
               (addSibling)="addSibling.emit()"
               (addChild)="addChild.emit()"
               (deleteTask)="deleteTask.emit()"
@@ -183,6 +189,7 @@ const SIDECAR_PREVIEW_GAP_PX = 8;
     </div>
   `,
   styles: [`
+    :host { display: block; min-width: 0; }
     .text-task-card {
       touch-action: pan-y pinch-zoom;
       contain: layout;
@@ -193,12 +200,16 @@ const SIDECAR_PREVIEW_GAP_PX = 8;
       contain: layout paint;
     }
 
-    .text-task-drag-handle {
-      touch-action: none;
-    }
+    .text-task-drag-handle { touch-action: none; }
+    [data-testid="task-title-label"] { overflow-wrap: anywhere; }
+    .text-task-created-date { color: var(--theme-text, #57534e); }
+    .markdown-preview-compact { color: var(--theme-text, #57534e); font-size: 12px; font-weight: 400; }
+    .text-task-card--mobile .markdown-preview-compact { font-size: 10px; }
+    .text-task-sidecar-trigger button:focus-visible, .text-task-drag-handle:focus-visible { outline: 2px solid var(--theme-primary, #0f766e); outline-offset: 2px; }
+    @media (prefers-reduced-motion: reduce) { .text-task-card { transition: none; } }
   `],
 })
-export class TextTaskCardComponent implements OnDestroy {
+export class TextTaskCardComponent implements OnDestroy, OnInit {
   readonly dockEngine = inject(DockEngineService);
   readonly projectState = inject(ProjectStateService);
   private readonly toast = inject(ToastService);
@@ -216,6 +227,9 @@ export class TextTaskCardComponent implements OnDestroy {
   private readonly DOUBLE_CLICK_DELAY = 300;
 
   task = input.required<Task>();
+  /** Presentation only; mutation callbacks always keep the canonical task. */
+  readonly displayTask = input<Task | null>(null);
+  readonly statusLabel = computed(() => this.task().status === 'completed' ? 'Completed' : this.task().status === 'archived' ? 'Archived' : 'Active');
   isMobile = input(false);
   isSelected = input(false);
   isDragging = input(false);
@@ -224,10 +238,7 @@ export class TextTaskCardComponent implements OnDestroy {
   connections = input<TaskConnectionInfo | null>(null);
   stageNumber = input(0);
 
-  readonly sidecarSummary = computed(() => buildTaskSidecarSummary(this.task(), {
-    isDocked: this.isDocked(),
-    isDockFocused: this.isDockFocused(),
-  }));
+  readonly sidecarSummary = computed(() => buildTaskSidecarSummary(this.task()));
   readonly sidecarPreviewLines = computed(() => this.sidecarSummary().tooltipLines);
   readonly sidecarPreviewDescriptionId = computed(() =>
     `text-task-sidecar-description-${this.toDomId(this.task().id)}`
@@ -315,6 +326,17 @@ export class TextTaskCardComponent implements OnDestroy {
 
   isDockFocused(): boolean {
     return this.dockEngine.focusingEntry()?.taskId === this.task().id;
+  }
+
+  ngOnInit(): void {
+    const owner = this.projectState.captureActiveProjectOwner();
+    const continuation = peekTextTaskEditorContinuity({
+      userId: this.userId(),
+      projectId: owner.projectId,
+      ownerGeneration: owner.generation,
+      taskId: this.task().id,
+    });
+    if (continuation) this.editorPreview.set(false);
   }
 
   ngOnDestroy(): void {

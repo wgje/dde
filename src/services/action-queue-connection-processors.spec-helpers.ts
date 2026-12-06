@@ -162,7 +162,8 @@ export function registerActionQueueConnectionProcessorSpecs(): void {
 
     expect(result).toBe(true);
     expect(mockSyncService.pushConnectionFromActionQueue).not.toHaveBeenCalled();
-    expect(mockActionQueueService.moveToDeadLetter).toHaveBeenCalledOnce();
+    expect(mockActionQueueService.moveToDeadLetterDurably).toHaveBeenCalledOnce();
+    expect(mockActionQueueService.moveToDeadLetter).not.toHaveBeenCalled();
   });
 
   it.each([

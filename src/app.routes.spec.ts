@@ -21,6 +21,7 @@ vi.mock('./services/guards/project.guard', () => ({
 
 import {
   routes,
+  developmentPreviewRoutes,
   requireAuthGuardLazy,
   requireAuthThenRestoreFenceGuardLazy,
   projectExistsGuardLazy,
@@ -31,6 +32,14 @@ import { LocalBackupUiRestorePreActionQueueFenceService } from './services/local
 import { UnsavedChangesGuard } from './services/guards/unsaved-changes.guard';
 
 describe('app.routes lazy guard wrappers', () => {
+  it('omits previews in production and registers an unguarded lazy development route', () => {
+    expect(developmentPreviewRoutes(true)).toEqual([]);
+    const preview = developmentPreviewRoutes(false)[0];
+    expect(preview.path).toBe('dev-preview/:widget/:state');
+    expect(preview.canActivate).toBeUndefined();
+    expect(preview.loadComponent).toBeTypeOf('function');
+  });
+
   let currentUserId: string | null;
   let authFence: string;
   const restoreFenceRun = vi.fn();

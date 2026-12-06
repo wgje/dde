@@ -80,10 +80,12 @@ export function registerActionQueueProcessorsTaskSpecs(): void {
 
       expect(result).toBe(true);
       expect(mockSyncService.pushTask).not.toHaveBeenCalled();
-      expect(mockActionQueueService.moveToDeadLetter).toHaveBeenCalledWith(
+      expect(mockActionQueueService.moveToDeadLetterDurably).toHaveBeenCalledWith(
         action,
         expect.stringContaining('writeIntent'),
+        expect.any(Function),
       );
+      expect(mockActionQueueService.moveToDeadLetter).not.toHaveBeenCalled();
     });
 
     it('task:update should pass queued writeIntent into pushTask', async () => {

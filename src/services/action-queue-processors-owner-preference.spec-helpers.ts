@@ -32,7 +32,8 @@ export function registerActionQueueProcessorsOwnerPreferenceSpecs(): void {
 
       expect(result).toBe(true);
       expect(mockSyncService.pushTask).not.toHaveBeenCalled();
-      expect(mockActionQueueService.moveToDeadLetter).toHaveBeenCalled();
+      expect(mockActionQueueService.moveToDeadLetterDurably).toHaveBeenCalledOnce();
+      expect(mockActionQueueService.moveToDeadLetter).not.toHaveBeenCalled();
     });
 
     it('preference:update should not quarantine an owner mismatch without a replay fence', async () => {
@@ -102,10 +103,12 @@ export function registerActionQueueProcessorsOwnerPreferenceSpecs(): void {
 
       expect(result).toBe(true);
       expect(mockSyncService.pushTask).not.toHaveBeenCalled();
-      expect(mockActionQueueService.moveToDeadLetter).toHaveBeenCalledWith(
+      expect(mockActionQueueService.moveToDeadLetterDurably).toHaveBeenCalledWith(
         action,
-        expect.stringContaining('legacy 队列项缺少来源元数据')
+        expect.stringContaining('legacy 队列项缺少来源元数据'),
+        expect.any(Function),
       );
+      expect(mockActionQueueService.moveToDeadLetter).not.toHaveBeenCalled();
     });
 
     it('preference:update should move queue items from another user to dead letter', async () => {
@@ -121,7 +124,8 @@ export function registerActionQueueProcessorsOwnerPreferenceSpecs(): void {
 
       expect(result).toBe(true);
       expect(mockSyncService.saveUserPreferences).not.toHaveBeenCalled();
-      expect(mockActionQueueService.moveToDeadLetter).toHaveBeenCalled();
+      expect(mockActionQueueService.moveToDeadLetterDurably).toHaveBeenCalledOnce();
+      expect(mockActionQueueService.moveToDeadLetter).not.toHaveBeenCalled();
     });
 
     it('preference:update should call saveUserPreferences with explicit source user', async () => {

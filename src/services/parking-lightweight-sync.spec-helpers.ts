@@ -20,6 +20,7 @@ interface ParkingLightweightSyncSpecContext {
     loadParkedTasksCache: MockFunction;
     pullParkedTasksDelta: MockFunction;
     saveParkedTasksCache: MockFunction;
+    saveParkedTasksCacheCheckpoint: MockFunction;
   };
 }
 
@@ -298,7 +299,7 @@ export function registerParkingLightweightSyncSpecs(
       await syncing;
 
       expect(context.taskMap.has(remoteTask.id)).toBe(false);
-      expect(context.mockProjectDataService.saveParkedTasksCache).not.toHaveBeenCalled();
+      expect(context.mockProjectDataService.saveParkedTasksCacheCheckpoint).not.toHaveBeenCalled();
     });
 
     it('销毁后 late parked delta 不应应用结果或回写缓存', async () => {
@@ -327,7 +328,7 @@ export function registerParkingLightweightSyncSpecs(
       await syncing;
 
       expect(context.taskMap.has(remoteTask.id)).toBe(false);
-      expect(context.mockProjectDataService.saveParkedTasksCache).not.toHaveBeenCalled();
+      expect(context.mockProjectDataService.saveParkedTasksCacheCheckpoint).not.toHaveBeenCalled();
     });
 
     it('并发停泊增量拉取应只应用最新 generation 的结果', async () => {
@@ -381,11 +382,11 @@ export function registerParkingLightweightSyncSpecs(
 
       expect(context.taskMap.has(latestTask.id)).toBe(true);
       expect(context.taskMap.has(oldTask.id)).toBe(false);
-      expect(context.mockProjectDataService.saveParkedTasksCache).toHaveBeenCalledTimes(1);
-      expect(context.mockProjectDataService.saveParkedTasksCache).toHaveBeenCalledWith(
+      expect(context.mockProjectDataService.saveParkedTasksCacheCheckpoint).toHaveBeenCalledTimes(1);
+      expect(context.mockProjectDataService.saveParkedTasksCacheCheckpoint).toHaveBeenCalledWith(
         'user-1',
         expect.objectContaining({ cursor: '2026-02-23T10:30:00.000Z' }),
-        { retireLegacyOwnerlessCache: true },
+        expect.objectContaining({ retireLegacyOwnerlessCache: true }),
       );
     });
   });

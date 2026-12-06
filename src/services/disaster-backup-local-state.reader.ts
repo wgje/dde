@@ -1,4 +1,5 @@
 import { FOCUS_CONFIG } from '../config/focus.config';
+import { offlineSnapshotWriteOrder } from './offline-snapshot-write-order.controller';
 import { PARKING_CONFIG } from '../config/parking.config';
 import { isProjectSyncCursor } from '../app/core/state/persistence';
 import type {
@@ -191,10 +192,12 @@ export class DisasterBackupLocalStateReader {
     parts: DisasterBackupLocalStateParts,
     snapshotOwnerUserId: string | null,
   ): BackupLocalState {
+    const pendingWrites = snapshotOwnerUserId ? offlineSnapshotWriteOrder.exportOwner(snapshotOwnerUserId) : [];
     return {
       offlineSnapshot: {
         localStorage: this.readOfflineSnapshotFromLocalStorage(snapshotOwnerUserId),
         indexedDb: parts.indexedSnapshot,
+        ...(pendingWrites.length ? { pendingWrites } : {}),
       },
       dockSnapshot: parts.dockSnapshot,
       launchSnapshot: parts.launchSnapshot,

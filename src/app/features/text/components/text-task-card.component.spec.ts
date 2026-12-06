@@ -178,8 +178,6 @@ describe('TextTaskCardComponent', () => {
 
     expect(component.sidecarSummary().badges.map(badge => badge.label)).toEqual([
       '风险1',
-      '等待10m',
-      '高负荷',
       '需联调',
     ]);
   });
@@ -221,10 +219,10 @@ describe('TextTaskCardComponent', () => {
       sidecarPreviewDescriptionText: () => string;
     };
     component.task = () => createTask({ id: 'task:with spaces' });
-    component.sidecarPreviewLines = () => ['等待：10 分钟', '高负荷'];
+    component.sidecarPreviewLines = () => ['注意1：确认接口', '资料：2 个'];
 
     expect(component.sidecarPreviewDescriptionId()).toBe('text-task-sidecar-description-task_with_spaces');
-    expect(component.sidecarPreviewDescriptionText()).toBe('任务僚机摘要：等待：10 分钟；高负荷');
+    expect(component.sidecarPreviewDescriptionText()).toBe('任务僚机摘要：注意1：确认接口；资料：2 个');
   });
 
   it('should place the sidecar preview in viewport space to avoid clipping by scroll containers', () => {
@@ -260,7 +258,7 @@ describe('TextTaskCardComponent', () => {
       onSidecarTriggerClick: (event: Event) => void;
     };
     component.task = () => createTask({ wait_minutes: 10 });
-    component.sidecarPreviewLines = () => ['等待：10 分钟'];
+    component.sidecarPreviewLines = () => ['注意1：确认接口'];
     const trigger = document.createElement('button');
     Object.defineProperty(trigger, 'getBoundingClientRect', {
       value: () => ({ left: 100, right: 140, top: 200, height: 18, width: 40, bottom: 218, x: 100, y: 200, toJSON: () => ({}) }),
@@ -280,7 +278,7 @@ describe('TextTaskCardComponent', () => {
     const preview = document.body.querySelector('[data-testid="text-task-sidecar-preview"]') as HTMLElement | null;
     expect(preview).not.toBeNull();
     expect(preview?.dataset['pinned']).toBe('true');
-    expect(preview?.textContent).toContain('等待：10 分钟');
+    expect(preview?.textContent).toContain('注意1：确认接口');
     expect(stopPropagation).toHaveBeenCalledTimes(1);
     expect(preventDefault).toHaveBeenCalledTimes(1);
 
@@ -297,7 +295,7 @@ describe('TextTaskCardComponent', () => {
       syncSidecarPreviewWithSummary: () => void;
     };
     component.task = () => createTask({ wait_minutes: 10 });
-    component.sidecarPreviewLines = () => ['等待：10 分钟'];
+    component.sidecarPreviewLines = () => ['注意1：确认接口'];
     const trigger = document.createElement('button');
     Object.defineProperty(trigger, 'getBoundingClientRect', {
       value: () => ({ left: 100, right: 140, top: 200, height: 18, width: 40, bottom: 218, x: 100, y: 200, toJSON: () => ({}) }),
@@ -564,5 +562,10 @@ describe('TextTaskCardComponent', () => {
         Reflect.deleteProperty(navigator as object, 'clipboard');
       }
     }
+  });
+  it('reports all actual task status labels, including archived', () => {
+    const card = TestBed.runInInjectionContext(() => new TextTaskCardComponent());
+    (card as unknown as { task: () => Task }).task = () => createTask({ status: 'archived' });
+    expect(card.statusLabel()).toBe('Archived');
   });
 });

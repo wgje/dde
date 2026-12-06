@@ -80,6 +80,7 @@ export interface OfflineSyncCommandRpcReplayClient {
     projectId: string;
     taskIds: string[];
     baseUpdatedAt: string | null;
+    baseUpdatedAtMap?: Record<string, string | null | undefined>;
     deleteMode?: 'soft' | 'purge';
   }): Promise<SyncRpcResult>;
   upsertConnection?(params: {
@@ -135,7 +136,10 @@ export function createOfflineSyncCommandEnvelopeDispatcher(
       command: command as unknown as Record<string, unknown>,
     });
     if (ingest.status !== 'accepted-shadow' && ingest.status !== 'idempotent-replay') {
-      return toReplayDispatchOutcome(ingest);
+      const outcome = toReplayDispatchOutcome(ingest);
+      return isTaskDeleteCommand(command) && outcome.success
+        && !hasCompleteTaskDeletionReceipt(ingest.domainApplyResult ?? ingest.raw)
+        ? { ...outcome, success: false, decision: 'delete-reconciliation-required' } : outcome;
     }
     if (!client.getOfflineCommandStatus) {
       return {
@@ -146,11 +150,14 @@ export function createOfflineSyncCommandEnvelopeDispatcher(
     }
     const confirmation = await client.getOfflineCommandStatus({ operationId: command.operationId });
     const domainStatus = confirmation.domainApplyStatus ?? 'missing';
+    const deletionConfirmed = !isTaskDeleteCommand(command)
+      || hasCompleteTaskDeletionReceipt(confirmation.domainApplyResult);
     const success = confirmation.appliedToDomainTables === true
-      && (domainStatus === 'applied' || domainStatus === 'idempotent-replay');
+      && (domainStatus === 'applied' || domainStatus === 'idempotent-replay')
+      && deletionConfirmed;
     return {
       success,
-      decision: domainStatus,
+      decision: deletionConfirmed ? domainStatus : 'delete-reconciliation-required',
       rawResponse: { ingest: ingest.raw, confirmation: confirmation.raw },
       ...(confirmation.serverUpdatedAt === undefined ? {} : { serverUpdatedAt: confirmation.serverUpdatedAt }),
     };
@@ -235,9 +242,16 @@ export function createOfflineSyncCommandRpcDispatchers(
       projectId,
       taskIds: [command.entityId],
       baseUpdatedAt: command.baseUpdatedAt ?? null,
+      baseUpdatedAtMap: { [command.entityId]: command.baseUpdatedAt ?? null },
       deleteMode: command.command === 'task.permanently_delete' ? 'purge' : 'soft',
     });
-    return toReplayDispatchOutcome(result);
+    const outcome = toReplayDispatchOutcome(result);
+    return hasCompleteTaskDeletionReceipt({
+      ...asRecord(result.raw),
+      status: result.status,
+      ...(result.affectedCount === undefined ? {} : { deleted_count: result.affectedCount }),
+      ...(result.skippedIds === undefined ? {} : { skipped_ids: result.skippedIds }),
+    }) ? outcome : { ...outcome, success: false, decision: 'delete-reconciliation-required' };
   };
   const connectionUpsert = async (command: OfflineSyncCommandEnvelope): Promise<OfflineSyncCommandReplayDispatchOutcome | null> => {
     const connection = readPayloadEntity<Connection>(asRecord(command.normalizedResultPatch), 'connection');
@@ -327,6 +341,21 @@ export function createOfflineSyncCommandRpcDispatchers(
     'routine_task.update': routineTask,
     'routine_completion.create': routineCompletion,
   };
+}
+
+function isTaskDeleteCommand(command: OfflineSyncCommandEnvelope): boolean {
+  return command.entityType === 'task'
+    && (command.command === 'task.delete' || command.command === 'task.permanently_delete');
+}
+
+/** A transport/domain acknowledgement is not proof that a guarded delete was applied.
+ * Zero affected rows is valid for already-absent tasks only with an explicit empty skipped list.
+ */
+function hasCompleteTaskDeletionReceipt(value: unknown): boolean {
+  const receipt = asRecord(value);
+  return (receipt['status'] === 'applied' || receipt['status'] === 'idempotent-replay')
+    && Number.isSafeInteger(receipt['deleted_count']) && (receipt['deleted_count'] as number) >= 0
+    && Array.isArray(receipt['skipped_ids']) && receipt['skipped_ids'].length === 0;
 }
 
 function isAppliedRpcResult(result: SyncRpcResult): boolean {

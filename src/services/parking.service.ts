@@ -130,7 +130,7 @@ export class ParkingService implements OnDestroy {
     parkedTasks: () => this.taskStore.parkedTasks(),
     findProjectId: (taskId) => this.findProjectId(taskId),
     saveParkedTasksCache: (ownerUserId, snapshot, options) =>
-      this.projectDataService.saveParkedTasksCache(ownerUserId, snapshot, options),
+      this.projectDataService.saveParkedTasksCacheCheckpoint(ownerUserId, snapshot, options),
     getParkedCursor: () => this.parkedCursor,
     setParkedCursor: (cursor) => { this.parkedCursor = cursor; },
     getRecoveryTimer: () => this.parkedDeltaRecoveryTimer,

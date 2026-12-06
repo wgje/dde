@@ -1,3 +1,4 @@
+import { projectVisibleTaskHierarchy } from '../../../../utils/task-visible-hierarchy';
 import { Injectable, Injector, inject } from '@angular/core';
 import { ProjectStateService } from '../../../../services/project-state.service';
 import { UiStateService } from '../../../../services/ui-state.service';
@@ -233,7 +234,7 @@ export class FlowDiagramDataService {
 
       // 仅在可能需要重建时才构建 node 映射，并复用为 existingNodeMap（避免两次 O(n) 扫描）
       const maps = collectCurrentDiagramMaps(context.model);
-      const hasStructuralChange = this.detectStructuralChange(maps.currentNodeMap, context.activeTasks);
+      const hasStructuralChange = this.detectStructuralChange(maps.currentNodeMap, projectVisibleTaskHierarchy(context.activeTasks));
 
       if (this.canSkipPositionOnlyUpdate(context, forceRefresh, hasStructuralChange)) return true;
 
@@ -266,7 +267,7 @@ export class FlowDiagramDataService {
 
     this.sidecarExpansion.ensureLoaded(project.id);
 
-    const activeTasks = tasks.filter(t => !t.deletedAt);
+    const activeTasks = tasks;
     const searchQuery = this.uiState.searchQuery();
     const taskFingerprint = this.computeTaskFingerprint(activeTasks);
     const taskVisualFingerprint = this.computeTaskVisualFingerprint(activeTasks, searchQuery.trim().length > 0);
@@ -522,8 +523,8 @@ export class FlowDiagramDataService {
         t.displayId || '', '|',
         t.updatedAt || '', '|',
         t.parentId || '', '|',
-        String(t.stage), '|',
-        t.status || '', '|',
+        String(t.stage), '|', String(t.rank ?? ''), '|',
+        t.status || '', '|', t.deletedAt || '', '|',
         t.parkingMeta?.state || '', ';'
       );
     }
@@ -540,7 +541,7 @@ export class FlowDiagramDataService {
         t.parentId || '', '|',
         String(t.stage), '|',
         String(t.rank ?? ''), '|',
-        t.status || '', '|',
+        t.status || '', '|', t.deletedAt || '', '|',
         t.parkingMeta?.state || '', ';'
       );
       if (includeSearchFields) {

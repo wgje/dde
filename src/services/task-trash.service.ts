@@ -231,11 +231,11 @@ export class TaskTrashService {
     if (keepChildren) {
       return {
         idsToDelete: new Set([taskId]),
-        childrenToPromote: activeProject.tasks.filter(task => task.parentId === taskId),
+        childrenToPromote: activeProject.tasks.filter(task => task.parentId === taskId && !task.deletedAt),
       };
     }
 
-    const childrenByParent = buildTrashChildrenByParent(activeProject.tasks, true);
+    const childrenByParent = buildTrashChildrenByParent(activeProject.tasks, false);
     return {
       idsToDelete: collectTrashSubtreeIds(taskId, childrenByParent),
       childrenToPromote: [],
@@ -301,9 +301,9 @@ export class TaskTrashService {
       return this.createDurableDeleteResult(this.createEmptyDeleteResult(), false);
     }
 
-    const task = this.projectState.getTask(taskId);
-    if (!task) {
-      this.logger.warn(`任务不存在: ${taskId}`);
+    const task = activeP.tasks.find(candidate => candidate.id === taskId);
+    if (!task || task.deletedAt) {
+      this.logger.warn(`任务不存在或已在回收站: ${taskId}`);
       return this.createDurableDeleteResult(this.createEmptyDeleteResult(), false);
     }
 
@@ -416,6 +416,11 @@ export class TaskTrashService {
       return this.createDurableDeleteResult(this.createEmptyDeleteResult(), false);
     }
 
+    if (!activeP.tasks.some(task => task.id === taskId)) {
+      this.logger.warn(`任务不存在: ${taskId}`);
+      return this.createDurableDeleteResult(this.createEmptyDeleteResult(), false);
+    }
+
     const idsToDelete = new Set<string>();
     const stack = [taskId];
     while (stack.length > 0) {
@@ -462,8 +467,7 @@ export class TaskTrashService {
       return this.createDurableRestoreResult(this.createEmptyRestoreResult(), false);
     }
 
-    const mainTask = this.projectState.getTask(taskId);
-    if (!mainTask) {
+    if (!activeP.tasks.some(task => task.id === taskId)) {
       this.logger.warn(`任务不存在: ${taskId}`);
       return this.createDurableRestoreResult(this.createEmptyRestoreResult(), false);
     }

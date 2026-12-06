@@ -72,6 +72,12 @@ const DB_NAME = 'nanoflow-conflicts';
 const DB_VERSION = 2;
 const STORE_NAME = 'conflicts';
 
+interface ConflictDeleteState {
+  projectId: string; explicitOwnerUserId: string | undefined; bypassVisibility: boolean;
+  pendingOwnerUserId: string | null; fallbackOnly: boolean; settled: boolean;
+  resolve: (value: boolean) => void; reject: (error: unknown) => void;
+}
+
 interface ConflictStorageMutationOptions {
   restoreWriterContinuation?: boolean;
 }
@@ -91,6 +97,8 @@ export class ConflictStorageService {
    * 用于在 UI 中显示冲突红点提示
    */
   private _conflictCount = signal(0);
+  /** 计数刷新代次：只有最新一次刷新的结果可以发布。 */
+  private conflictCountGeneration = 0;
 
   /** 冲突数量（响应式） */
   readonly conflictCount = this._conflictCount.asReadonly();
@@ -129,8 +137,16 @@ export class ConflictStorageService {
    * 应在保存/删除冲突后调用
    */
   async refreshConflictCount(): Promise<void> {
+    const generation = ++this.conflictCountGeneration;
+    const identityFence = this.captureIdentityFence();
+    // 无法确定身份时保留当前计数：未知身份的结果不可发布。
+    if (identityFence === null) return;
     try {
       const count = await this.getConflictCount();
+      // 旧刷新结果或已退役身份的计数不得覆盖当前 owner/fence。
+      if (generation !== this.conflictCountGeneration) return;
+      const currentFence = this.captureIdentityFence();
+      if (currentFence === null || currentFence !== identityFence) return;
       this._conflictCount.set(count);
     } catch (e) {
       this.logger.warn('刷新冲突计数失败', e);
@@ -588,63 +604,120 @@ export class ConflictStorageService {
     projectId: string,
     ownerUserId?: string | null,
   ): Promise<boolean> {
+    const explicitOwnerUserId = typeof ownerUserId === 'string' && ownerUserId.length > 0
+      ? ownerUserId
+      : undefined;
+
+    let db: IDBDatabase;
     try {
-      const db = await this.getDb();
-      const explicitOwnerUserId = typeof ownerUserId === 'string' && ownerUserId.length > 0
-        ? ownerUserId
-        : undefined;
-      const bypassVisibility = explicitOwnerUserId !== undefined
-        && explicitOwnerUserId !== this.getCurrentOwnerUserId();
-
-      return new Promise((resolve, reject) => {
-        const transaction = db.transaction([STORE_NAME], 'readwrite');
-        const store = transaction.objectStore(STORE_NAME);
-        const scopedId = this.getScopedId(projectId, explicitOwnerUserId);
-
-        const getRequest = store.get(scopedId);
-        getRequest.onsuccess = () => {
-          const record = getRequest.result as StoredConflictRecord | null;
-          if (!record) {
-            resolve(this.deleteFallbackConflict(projectId, explicitOwnerUserId ?? undefined));
-            return;
-          }
-
-          const resolvedOwnerUserId = explicitOwnerUserId ?? this.resolveLegacyConflictOwnerUserId(record);
-          const canDelete = bypassVisibility || this.isRecordVisible(record);
-
-          if (!canDelete) {
-            resolve(this.deleteFallbackConflict(projectId, explicitOwnerUserId ?? undefined));
-            return;
-          }
-
-          const deleteRequest = store.delete(scopedId);
-          deleteRequest.onsuccess = () => {
-            this.logger.info('冲突数据已从隔离区移除', { projectId, ownerUserId: resolvedOwnerUserId });
-            // 同时清理可能存在的 localStorage 降级数据
-            this.clearLocalStorageFallback(projectId, {
-              ownerUserId: resolvedOwnerUserId,
-              includeLegacyKey: resolvedOwnerUserId === LEGACY_UNKNOWN_OWNER_USER_ID,
-            });
-            // 刷新冲突计数
-            void this.refreshConflictCount();
-            resolve(true);
-          };
-
-          deleteRequest.onerror = () => {
-            this.logger.error('删除冲突数据失败', deleteRequest.error);
-            reject(deleteRequest.error);
-          };
-        };
-
-        getRequest.onerror = () => {
-          this.logger.error('读取待删除冲突数据失败', getRequest.error);
-          reject(getRequest.error);
-        };
-      });
+      db = await this.getDb();
     } catch (e) {
+      // 只有确认 IndexedDB 不可用时才走 fallback；此时不存在未提交事务副作用。
       this.logger.error('删除冲突数据时发生异常', e);
-      return this.deleteFallbackConflict(projectId, ownerUserId ?? undefined);
+      return this.deleteFallbackConflict(projectId, explicitOwnerUserId);
     }
+
+    const bypassVisibility = explicitOwnerUserId !== undefined
+      && explicitOwnerUserId !== this.getCurrentOwnerUserId();
+    return await this.deleteConflictInCommittedTransaction(db, projectId, explicitOwnerUserId, bypassVisibility);
+  }
+
+  /** onsuccess 只记录目标；oncomplete 才清 fallback/刷新/ACK，abort 一律 reject。 */
+  private deleteConflictInCommittedTransaction(
+    db: IDBDatabase,
+    projectId: string,
+    explicitOwnerUserId: string | undefined,
+    bypassVisibility: boolean,
+  ): Promise<boolean> {
+    return new Promise<boolean>((resolve, reject) => {
+      let transaction: IDBTransaction;
+      try {
+        transaction = db.transaction([STORE_NAME], 'readwrite');
+      } catch (error) {
+        this.logger.error('打开冲突删除事务失败', error);
+        reject(error);
+        return;
+      }
+      const deleteState: ConflictDeleteState = {
+        projectId, explicitOwnerUserId, bypassVisibility, pendingOwnerUserId: null,
+        fallbackOnly: false, settled: false, resolve, reject,
+      };
+      this.bindConflictDeleteTransaction(transaction, deleteState);
+    });
+  }
+
+  private bindConflictDeleteTransaction(transaction: IDBTransaction, state: ConflictDeleteState): void {
+    const fail = (error: unknown) => {
+      if (state.settled) return;
+      state.settled = true;
+      state.reject(error);
+    };
+    transaction.onabort = () => {
+      this.logger.error('删除冲突数据事务中止', transaction.error);
+      fail(transaction.error ?? new Error('冲突删除事务中止'));
+    };
+    transaction.onerror = () => {
+      this.logger.error('删除冲突数据事务失败', transaction.error);
+      fail(transaction.error ?? new Error('冲突删除事务失败'));
+    };
+    transaction.oncomplete = () => this.settleCommittedConflictDelete(state);
+
+    const store = transaction.objectStore(STORE_NAME);
+    const scopedId = this.getScopedId(state.projectId, state.explicitOwnerUserId);
+    const getRequest = store.get(scopedId);
+    getRequest.onsuccess = () => this.queueConflictDeleteRequest(store, scopedId, getRequest.result as StoredConflictRecord | null, state);
+    getRequest.onerror = () => {
+      this.logger.error('读取待删除冲突数据失败', getRequest.error);
+      fail(getRequest.error ?? new Error('读取待删除冲突数据失败'));
+    };
+  }
+
+  private queueConflictDeleteRequest(
+    store: IDBObjectStore,
+    scopedId: string,
+    record: StoredConflictRecord | null,
+    state: ConflictDeleteState,
+  ): void {
+    const resolvedOwnerUserId = record
+      ? state.explicitOwnerUserId ?? this.resolveLegacyConflictOwnerUserId(record)
+      : null;
+    const canDelete = record !== null && (state.bypassVisibility || this.isRecordVisible(record));
+    if (!record || !resolvedOwnerUserId || !canDelete) {
+      // 权威 IDB 中无记录或不可见：事务提交后再决定 fallback，abort 时不得提前删除。
+      state.fallbackOnly = true;
+      return;
+    }
+    const deleteRequest = store.delete(scopedId);
+    deleteRequest.onsuccess = () => { state.pendingOwnerUserId = resolvedOwnerUserId; };
+    deleteRequest.onerror = () => {
+      this.logger.error('删除冲突数据失败', deleteRequest.error);
+      if (state.settled) return;
+      state.settled = true;
+      state.reject(deleteRequest.error ?? new Error('删除冲突数据失败'));
+    };
+  }
+
+  /** 仅在 oncomplete 之后清理 fallback、刷新计数并 ACK。 */
+  private settleCommittedConflictDelete(state: ConflictDeleteState): void {
+    if (state.settled) return;
+    state.settled = true;
+    if (state.fallbackOnly) {
+      try {
+        state.resolve(this.deleteFallbackConflict(state.projectId, state.explicitOwnerUserId));
+      } catch (error) {
+        state.reject(error);
+      }
+      return;
+    }
+    if (state.pendingOwnerUserId) {
+      this.logger.info('冲突数据已从隔离区移除', { projectId: state.projectId, ownerUserId: state.pendingOwnerUserId });
+      this.clearLocalStorageFallback(state.projectId, {
+        ownerUserId: state.pendingOwnerUserId,
+        includeLegacyKey: state.pendingOwnerUserId === LEGACY_UNKNOWN_OWNER_USER_ID,
+      });
+      void this.refreshConflictCount();
+    }
+    state.resolve(true);
   }
 
   /**
@@ -720,6 +793,20 @@ export class ConflictStorageService {
 
   private getCurrentOwnerUserId(): string {
     return this.authService.currentUserId() ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
+  }
+
+  /** owner+auth 代次指纹；缺 fence API 的替身退化为 owner，捕获异常返回 null（不可发布）。 */
+  private captureIdentityFence(): string | null {
+    const ownerUserId = this.getCurrentOwnerUserId();
+    const capture = (this.authService as { captureAuthIdentityFence?: () => string }).captureAuthIdentityFence;
+    if (typeof capture !== 'function') return ownerUserId;
+    try {
+      return `${ownerUserId}::${capture.call(this.authService)}`;
+    } catch {
+      // 身份 fence 捕获失败即未知身份；发布侧把 null 视为不可发布（lint: Result 不适用）。
+      // eslint-disable-next-line no-restricted-syntax
+      return null;
+    }
   }
 
   private runConflictWriter<T>(

@@ -3,9 +3,11 @@ import {
   OnInit, 
   OnDestroy,
   HostListener,
-  ChangeDetectionStrategy
+  ChangeDetectionStrategy,
+  inject,
 } from '@angular/core';
 import { CommonModule } from '@angular/common';
+import { TextViewHeaderComponent } from '../../features/text/components/text-view-header.component';
 import { RouterOutlet } from '@angular/router';
 // 【重要】@defer 使用的组件必须直接引用源文件，禁止走 barrel（index.ts）
 // barrel 会把所有子组件一起 re-export，导致 esbuild 代码分割时 AOT 元数据丢失，
@@ -19,6 +21,9 @@ import {
   type ProjectShellFlowIntentSource,
 } from './project-shell-flow-intent.controller';
 import { createProjectShellControllerGraph } from './project-shell-controller-graph.factory';
+import { DockEngineService } from '../../../services/dock-engine.service';
+import { BlackBoxService } from '../../../services/black-box.service';
+import { DemoWorkspaceService } from '../../../services/demo-workspace.service';
 
 /**
  * 项目视图外壳组件
@@ -42,11 +47,14 @@ import { createProjectShellControllerGraph } from './project-shell-controller-gr
   standalone: true,
   // 【P2-22 修复】添加 OnPush 变更检测策略
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [CommonModule, TextViewComponent, FlowViewComponent, RouterOutlet, ParkingDockComponent, ParkingNoticeComponent],
+  imports: [CommonModule, TextViewHeaderComponent, TextViewComponent, FlowViewComponent, RouterOutlet, ParkingDockComponent, ParkingNoticeComponent],
   styleUrl: './project-shell.component.css',
   templateUrl: './project-shell.component.html'
 })
 export class ProjectShellComponent implements OnInit, OnDestroy {
+  private readonly dockEngine = inject(DockEngineService);
+  private readonly blackBox = inject(BlackBoxService);
+  readonly demoWorkspace = inject(DemoWorkspaceService);
   private readonly shellGraph = createProjectShellControllerGraph();
   readonly uiState = this.shellGraph.template.uiState;
   readonly projectState = this.shellGraph.template.projectState;
@@ -68,6 +76,18 @@ export class ProjectShellComponent implements OnInit, OnDestroy {
 
   ngOnInit(): void {
     this.shellGraph.controllers.lifecycle.initialize();
+
+    // Keep the desktop split workspace visible on every dev refresh while
+    // preserving mobile Text-first startup and Flow lazy loading.
+    if (this.demoWorkspace.isEnabled() && !this.uiState.isMobile()) {
+      this.activateFlowIntent('restore-idle');
+    }
+
+    if (this.demoWorkspace.isEnabled()) {
+      void this.dockEngine.ensureDefaultDemoEntries();
+      void this.blackBox.ensureDevelopmentDemoEntries();
+      this.demoWorkspace.markInitialized();
+    }
   }
 
   /**

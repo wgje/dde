@@ -7,7 +7,8 @@ const path = require('node:path');
 
 const {
   CONTRACT,
-  CONTRACT_DIGEST,
+  isSupportedContractDigest,
+  generationByteLimitForContractDigest,
   canonicalControlBytes,
   writePrettyJson,
 } = require('./codegraph-overlay-generation-format.cjs');
@@ -54,9 +55,12 @@ function deepFreeze(value) {
   return Object.freeze(value);
 }
 
-function fail(code) {
+function fail(code, diagnostic = {}) {
   const error = new Error(code);
   error.currentReceiptErrorCode = code;
+  error.currentReceiptDiagnostic = typeof diagnostic === 'string'
+    ? { reason: diagnostic }
+    : diagnostic;
   throw error;
 }
 
@@ -72,41 +76,56 @@ function canonicalTimestamp(value) {
 }
 
 function readBytes(filePath, limit, missingCode, invalidCode) {
+  const baseName = path.basename(filePath);
+  const file = ['CURRENT.json', 'manifest.json', 'receipt.json'].includes(baseName) ? baseName : 'generation-file';
   let stat;
   try {
     stat = fs.lstatSync(filePath);
   } catch (error) {
-    if (error?.code === 'ENOENT') fail(missingCode);
-    fail('IO_FAILURE');
+    if (error?.code === 'ENOENT') fail(missingCode, { stage: 'file.read', reason: 'missing-file', file });
+    fail('IO_FAILURE', { stage: 'file.read', reason: 'stat-failed', file, errno: error?.code ?? 'UNKNOWN' });
   }
   if (!stat.isFile() || stat.isSymbolicLink() || stat.size < 1 || stat.size > limit) {
-    fail(invalidCode);
+    fail(invalidCode, {
+      stage: 'file.read',
+      reason: stat.isSymbolicLink() ? 'symbolic-link-rejected' : (!stat.isFile() ? 'not-a-regular-file' : 'file-size-out-of-range'),
+      file,
+      actualBytes: stat.size,
+      maxBytes: limit,
+    });
   }
   let bytes;
   try {
     bytes = fs.readFileSync(filePath);
-  } catch {
-    fail('IO_FAILURE');
+  } catch (error) {
+    fail('IO_FAILURE', { stage: 'file.read', reason: 'read-failed', file, errno: error?.code ?? 'UNKNOWN' });
   }
-  if (!Buffer.isBuffer(bytes) || bytes.length !== stat.size) fail(invalidCode);
+  if (!Buffer.isBuffer(bytes) || bytes.length !== stat.size) {
+    fail(invalidCode, { stage: 'file.read', reason: 'file-changed-during-read', file, expectedBytes: stat.size, actualBytes: bytes?.length ?? null });
+  }
   return bytes;
 }
 
-function parseCanonical(bytes, keys, code) {
+function parseCanonical(bytes, keys, code, stage = 'control.parse', file = 'control-file') {
   let value;
   try {
     value = JSON.parse(bytes.toString('utf8'));
   } catch {
-    fail(code);
+    fail(code, { stage, reason: 'invalid-json', file });
   }
-  if (!exactKeys(value, keys)) fail(code);
+  if (!exactKeys(value, keys)) {
+    const actualKeyCount = value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.keys(value).length
+      : 0;
+    fail(code, { stage, reason: 'control-key-set-mismatch', file, expectedKeyCount: keys.length, actualKeyCount });
+  }
   let canonical;
   try {
     canonical = canonicalControlBytes(value);
   } catch {
-    fail(code);
+    fail(code, { stage, reason: 'canonical-serialization-failed', file });
   }
-  if (!canonical.equals(bytes)) fail(code);
+  if (!canonical.equals(bytes)) fail(code, { stage, reason: 'non-canonical-json', file, actualBytes: bytes.length });
   return value;
 }
 
@@ -115,14 +134,24 @@ function validateDigest(value, code) {
 }
 
 function validateCurrent(value) {
-  if (value.schemaVersion !== CONTRACT.schemaVersion || value.protocol !== CONTRACT.protocol
-    || value.contractDigest !== CONTRACT_DIGEST
-    || value.overlaySchemaDigest !== CONTRACT.overlaySchemaDigest
-    || value.sourcePolicyDigest !== CONTRACT.sourcePolicyDigest
-    || !GENERATION_ID.test(value.generationId) || !SEQUENCE.test(value.sequence)
-    || !canonicalTimestamp(value.publishedAt)) fail('CURRENT_INVALID');
+  const checks = [
+    ['schemaVersion', value.schemaVersion === CONTRACT.schemaVersion],
+    ['protocol', value.protocol === CONTRACT.protocol],
+    ['contractDigest', isSupportedContractDigest(value.contractDigest)],
+    ['overlaySchemaDigest', value.overlaySchemaDigest === CONTRACT.overlaySchemaDigest],
+    ['sourcePolicyDigest', value.sourcePolicyDigest === CONTRACT.sourcePolicyDigest],
+    ['generationId', GENERATION_ID.test(value.generationId)],
+    ['sequence', SEQUENCE.test(value.sequence)],
+    ['publishedAt', canonicalTimestamp(value.publishedAt)],
+  ];
+  const invalidField = checks.find(([, valid]) => !valid)?.[0];
+  if (invalidField) {
+    fail('CURRENT_INVALID', { stage: 'current.validate', reason: 'field-contract-mismatch', field: invalidField });
+  }
   for (const key of ['compatibilityDigest', 'manifestDigest', 'receiptDigest']) {
-    validateDigest(value[key], 'CURRENT_INVALID');
+    if (typeof value[key] !== 'string' || !SHA256.test(value[key])) {
+      fail('CURRENT_INVALID', { stage: 'current.validate', reason: 'invalid-digest-format', field: key });
+    }
   }
 }
 
@@ -145,12 +174,12 @@ function validateFileDescriptor(descriptor, expectedPath, code) {
 
 function validateManifest(value, current) {
   if (value.schemaVersion !== CONTRACT.schemaVersion || value.protocol !== CONTRACT.protocol
-    || value.contractDigest !== CONTRACT_DIGEST || value.generationId !== current.generationId
+    || value.contractDigest !== current.contractDigest || value.generationId !== current.generationId
     || value.sequence !== current.sequence
     || value.overlaySchemaDigest !== current.overlaySchemaDigest
     || value.sourcePolicyDigest !== current.sourcePolicyDigest
     || !Number.isSafeInteger(value.totalBytes) || value.totalBytes < 1
-    || value.totalBytes > CONTRACT.limits.generationBytes
+    || value.totalBytes > generationByteLimitForContractDigest(current.contractDigest)
     || !Array.isArray(value.arrays) || value.arrays.length > CONTRACT.limits.arrayCount) {
     fail('MANIFEST_INVALID');
   }
@@ -162,7 +191,7 @@ function validateManifest(value, current) {
 
 function validateReceipt(value, current, manifest) {
   if (value.schemaVersion !== CONTRACT.schemaVersion || value.protocol !== CONTRACT.protocol
-    || value.contractDigest !== CONTRACT_DIGEST || value.generationId !== current.generationId
+    || value.contractDigest !== current.contractDigest || value.generationId !== current.generationId
     || value.sequence !== current.sequence || value.publishedAt !== current.publishedAt
     || value.manifestDigest !== current.manifestDigest
     || value.receiptDigest !== current.receiptDigest
@@ -295,6 +324,7 @@ function readPayload(generationDirectory, manifest, projectRoot) {
 }
 
 function readOverlayCurrentReceiptOnce(projectRoot) {
+  let activeStage = 'project-root.validate';
   try {
     if (typeof projectRoot !== 'string' || projectRoot.length < 1) fail('INVALID_PROJECT_ROOT');
     const root = path.resolve(projectRoot);
@@ -303,63 +333,98 @@ function readOverlayCurrentReceiptOnce(projectRoot) {
     if (!rootStat.isDirectory()) fail('INVALID_PROJECT_ROOT');
     const generationRoot = path.join(root, ...CONTRACT.paths.generationRoot.split('/'));
     const currentPath = path.join(generationRoot, CONTRACT.paths.current);
+    activeStage = 'current.read';
     const currentBytes = readBytes(
       currentPath,
       CONTRACT.limits.controlFileBytes,
       'CURRENT_MISSING',
       'CURRENT_INVALID',
     );
-    const current = parseCanonical(currentBytes, CONTRACT.currentKeys, 'CURRENT_INVALID');
+    const current = parseCanonical(currentBytes, CONTRACT.currentKeys, 'CURRENT_INVALID', 'current.parse', 'CURRENT.json');
+    activeStage = 'current.validate';
     validateCurrent(current);
+    activeStage = 'generation.directory';
     const generationDirectory = path.join(generationRoot, current.generationId);
     let generationStat;
     try { generationStat = fs.lstatSync(generationDirectory); } catch { fail('GENERATION_INVALID'); }
     if (!generationStat.isDirectory() || generationStat.isSymbolicLink()) fail('GENERATION_INVALID');
 
+    activeStage = 'manifest.read';
     const manifestBytes = readBytes(
       path.join(generationDirectory, CONTRACT.paths.manifest),
       CONTRACT.limits.controlFileBytes,
       'MANIFEST_INVALID',
       'MANIFEST_INVALID',
     );
-    if (sha256(manifestBytes) !== current.manifestDigest) fail('MANIFEST_INVALID');
-    const manifest = parseCanonical(manifestBytes, CONTRACT.manifestKeys, 'MANIFEST_INVALID');
+    activeStage = 'manifest.digest';
+    if (sha256(manifestBytes) !== current.manifestDigest) fail('MANIFEST_INVALID', { stage: activeStage, reason: 'manifest-digest-mismatch', file: 'manifest.json' });
+    activeStage = 'manifest.parse';
+    const manifest = parseCanonical(manifestBytes, CONTRACT.manifestKeys, 'MANIFEST_INVALID', 'manifest.parse', 'manifest.json');
+    activeStage = 'manifest.validate';
     validateManifest(manifest, current);
+    activeStage = 'receipt.read';
     const receiptBytes = readBytes(
       path.join(generationDirectory, CONTRACT.paths.receipt),
       CONTRACT.limits.controlFileBytes,
       'RECEIPT_INVALID',
       'RECEIPT_INVALID',
     );
-    const receipt = parseCanonical(receiptBytes, CONTRACT.receiptKeys, 'RECEIPT_INVALID');
+    const receipt = parseCanonical(receiptBytes, CONTRACT.receiptKeys, 'RECEIPT_INVALID', 'receipt.parse', 'receipt.json');
+    activeStage = 'receipt.validate';
     validateReceipt(receipt, current, manifest);
+    activeStage = 'payload.validate';
     const overlay = readPayload(generationDirectory, manifest, root);
+    activeStage = 'selector.readback';
     const currentReadback = readBytes(
       currentPath,
       CONTRACT.limits.controlFileBytes,
       'SELECTOR_DRIFT',
       'SELECTOR_DRIFT',
     );
-    if (!currentBytes.equals(currentReadback)) fail('SELECTOR_DRIFT');
+    if (!currentBytes.equals(currentReadback)) fail('SELECTOR_DRIFT', { stage: 'selector.compare', reason: 'selector-changed-during-read', file: 'CURRENT.json' });
     return deepFreeze({ ok: true, current, manifest, receipt, overlay });
   } catch (error) {
     const errorCode = ERROR_CODES.has(error?.currentReceiptErrorCode)
       ? error.currentReceiptErrorCode
       : 'IO_FAILURE';
-    return deepFreeze({ ok: false, errorCode });
+    const supplied = error?.currentReceiptDiagnostic && typeof error.currentReceiptDiagnostic === 'object'
+      ? error.currentReceiptDiagnostic
+      : {};
+    const diagnostic = {
+      errorCode,
+      stage: typeof supplied.stage === 'string' ? supplied.stage : activeStage,
+      reason: typeof supplied.reason === 'string' ? supplied.reason : 'validation-rejected',
+      ...(typeof supplied.file === 'string' ? { file: supplied.file } : {}),
+      ...(typeof supplied.field === 'string' ? { field: supplied.field } : {}),
+      ...(['actualBytes', 'expectedBytes', 'maxBytes', 'expectedKeyCount', 'actualKeyCount']
+        .filter(key => Number.isSafeInteger(supplied[key]))
+        .reduce((result, key) => ({ ...result, [key]: supplied[key] }), {})),
+      ...(typeof supplied.errno === 'string' ? { errno: supplied.errno } : {}),
+    };
+    return deepFreeze({ ok: false, errorCode, diagnostic });
   }
 }
 
-function readOverlayCurrentReceipt(projectRoot) {
+function readOverlayCurrentReceipt(projectRoot, options = {}) {
   let result = null;
+  const retryable = code => TRANSIENT_PUBLICATION_ERROR_CODES.has(code);
   for (let attempt = 0; attempt < TRANSIENT_PUBLICATION_RETRY_ATTEMPTS; attempt += 1) {
     result = readOverlayCurrentReceiptOnce(projectRoot);
-    if (
-      result.ok
-      || !TRANSIENT_PUBLICATION_ERROR_CODES.has(result.errorCode)
-      || attempt === TRANSIENT_PUBLICATION_RETRY_ATTEMPTS - 1
-    ) {
-      return result;
+    if (result.ok || !retryable(result.errorCode) || attempt === TRANSIENT_PUBLICATION_RETRY_ATTEMPTS - 1) {
+      if (result.ok || options?.includeDiagnostic !== true) {
+        return result.ok ? result : { ok: false, errorCode: result.errorCode };
+      }
+      const maxAttempts = retryable(result.errorCode) ? TRANSIENT_PUBLICATION_RETRY_ATTEMPTS : 1;
+      return deepFreeze({
+        ok: false,
+        errorCode: result.errorCode,
+        diagnostic: {
+          ...result.diagnostic,
+          attemptCount: attempt + 1,
+          retryCount: attempt,
+          maxAttempts,
+        },
+      });
     }
   }
   return result;

@@ -1,4 +1,7 @@
 import { signal } from '@angular/core';
+import { FieldSaveTracker } from '../../../../utils/field-save-tracker';
+
+type PlannerSaveField = 'planner' | 'expectedMinutes' | 'waitMinutes' | 'cognitiveLoad';
 
 interface FlowTaskDetailPlannerSaveControllerOptions {
   isScopeActive: (taskId: string) => boolean;
@@ -7,7 +10,7 @@ interface FlowTaskDetailPlannerSaveControllerOptions {
 
 export class FlowTaskDetailPlannerSaveController {
   readonly state = signal<'idle' | 'saving' | 'failed'>('idle');
-  private requestId = 0;
+  private readonly saves = new FieldSaveTracker<PlannerSaveField>();
   private scopeTaskId: string | null = null;
   private destroyed = false;
 
@@ -22,12 +25,9 @@ export class FlowTaskDetailPlannerSaveController {
     this.invalidate();
   }
 
-  async persist(taskId: string, save: () => Promise<boolean>): Promise<boolean> {
-    const ownsState = this.isScopeCurrent(taskId);
-    const requestId = ownsState ? ++this.requestId : null;
-    if (requestId !== null) {
-      this.state.set('saving');
-    }
+  async persist(taskId: string, save: () => Promise<boolean>, field: PlannerSaveField = 'planner'): Promise<boolean> {
+    const ticket = this.isScopeCurrent(taskId) ? this.saves.start(field) : null;
+    if (ticket) this.state.set(this.saves.state);
 
     let saved = false;
     try {
@@ -36,8 +36,8 @@ export class FlowTaskDetailPlannerSaveController {
       saved = false;
     }
 
-    if (requestId !== null && this.isRequestCurrent(taskId, requestId)) {
-      this.state.set(saved ? 'idle' : 'failed');
+    if (ticket && this.isScopeCurrent(taskId) && this.saves.finish(ticket, saved)) {
+      this.state.set(this.saves.state);
       this.options.markForCheck();
     }
     return saved;
@@ -59,12 +59,8 @@ export class FlowTaskDetailPlannerSaveController {
       && this.options.isScopeActive(taskId);
   }
 
-  private isRequestCurrent(taskId: string, requestId: number): boolean {
-    return requestId === this.requestId && this.isScopeCurrent(taskId);
-  }
-
   private invalidate(): void {
-    this.requestId += 1;
+    this.saves.reset();
     this.state.set('idle');
   }
 }

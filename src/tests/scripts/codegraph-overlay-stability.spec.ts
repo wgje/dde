@@ -31,6 +31,7 @@ interface StabilityHelper {
 }
 
 interface StabilityRunner {
+  readCanonicalCurrent(currentPath: string): { bytes: Buffer; current: Record<string, unknown> };
   buildStableGenerationPlan(options: {
     root: string;
     outputPath: string;
@@ -351,6 +352,36 @@ describe('CodeGraph overlay stability helper', () => {
 });
 
 describe('CodeGraph stable generation runner', () => {
+  it('accepts a canonically encoded CURRENT from the pinned legacy generation contract', () => {
+    const root = makeTempRoot('nanoflow-overlay-legacy-current-');
+    const generationContract = require(path.join(repoRoot, 'scripts', 'contracts', 'codegraph-overlay-generation-v1.json')) as {
+      currentKeys: string[];
+      overlaySchemaDigest: string;
+      protocol: string;
+      schemaVersion: number;
+      sourcePolicyDigest: string;
+    };
+    const current = Object.fromEntries(Object.entries({
+      compatibilityDigest: 'a'.repeat(64),
+      contractDigest: '04ff94768c3cc59c2c0196e79053cd5d1630ddcf0f37ab9dfe6d7acc9aa9aca0',
+      generationId: `g-${'b'.repeat(64)}`,
+      manifestDigest: 'c'.repeat(64),
+      overlaySchemaDigest: generationContract.overlaySchemaDigest,
+      protocol: generationContract.protocol,
+      publishedAt: '2026-11-28T00:00:00.000Z',
+      receiptDigest: 'd'.repeat(64),
+      schemaVersion: generationContract.schemaVersion,
+      sequence: '1',
+      sourcePolicyDigest: generationContract.sourcePolicyDigest,
+    }).sort(([left], [right]) => left.localeCompare(right)));
+    expect(Object.keys(current).sort()).toEqual([...generationContract.currentKeys].sort());
+    const currentPath = path.join(root, 'CURRENT.json');
+    const bytes = Buffer.from(`${JSON.stringify(current)}\n`);
+    fs.writeFileSync(currentPath, bytes);
+
+    expect(loadRunner().readCanonicalCurrent(currentPath)).toEqual({ bytes, current });
+  });
+
   it('runs one bounded generator participant and records plan, token, and output digests', async () => {
     const root = makeTempRoot('nanoflow-overlay-stable-runner-');
     const outputPath = path.join(root, '.codegraph', 'nanoflow-overlay.json');

@@ -54,11 +54,11 @@ export class TextTaskEditorSidecarDraftController {
   private attentionSaveSequence = 0;
 
   syncFromTask({ task, persistedDraft, syncAttention }: TextTaskEditorSidecarDraftSyncOptions): void {
+    // Projection values are not save acknowledgements; owner retirement and completion own save state.
     const plannerDraft = buildTextTaskEditorPlannerDraftState(task);
     this.localExpectedMinutes.set(persistedDraft?.expectedMinutes ?? plannerDraft.expectedMinutes);
     this.localWaitMinutes.set(persistedDraft?.waitMinutes ?? plannerDraft.waitMinutes);
     this.localCognitiveLoad.set(persistedDraft?.cognitiveLoad ?? plannerDraft.cognitiveLoad);
-    this.plannerSaveState.set('idle');
 
     if (!syncAttention) {
       return;
@@ -66,7 +66,6 @@ export class TextTaskEditorSidecarDraftController {
 
     const rows = persistedDraft?.attentionRows ?? taskAttentionMetaToDraftItems(task.attentionMeta);
     this.setAttentionRowsLocal(rows);
-    this.attentionSaveState.set('idle');
     this.attentionDraftTaskId = task.id;
   }
 
