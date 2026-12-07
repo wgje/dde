@@ -30,7 +30,7 @@ import { SimpleReminderService } from '../../services/simple-reminder.service';
     } },
     { provide: SimpleReminderService, useValue: { setReminder: async () => true, cancelReminder: async () => true } },
   ],
-  template: `<section class="detail" data-testid="demo-flow-detail"><app-flow-toolbar #toolbar (toggleSidebar)="memory.message.set('打开项目列表')" (goBackToText)="memory.message.set('返回文本视图')" />
+  template: `<section class="detail" [style.max-width.px]="mobile() ? 390 : null" data-testid="demo-flow-detail"><app-flow-toolbar #toolbar (toggleSidebar)="memory.message.set('打开项目列表')" (goBackToText)="memory.message.set('返回文本视图')" />
     <app-flow-task-detail [mobileNavigation]="toolbar.mobileNavigation" [autoHeightEnabled]="autoHeightEnabled()" (isResizingChange)="$event && autoHeightEnabled.set(false)" [drawerHeight]="drawerHeight()" (drawerHeightChange)="drawerHeight.set($event)" [task]="memory.task().deletedAt ? null : memory.task()" [position]="position()"
     (positionChange)="position.set($event)" (titleChange)="memory.patch($event.taskId, { title: $event.title })"
     (contentChange)="memory.patch($event.taskId, { content: $event.content })"
@@ -61,12 +61,19 @@ export class DemoFlowDetailPreviewComponent implements AfterViewInit {
   private readonly uiState = inject(UiStateService);
   @ViewChild(FlowTaskDetailComponent) private detail?: FlowTaskDetailComponent;
   private readonly editMode = signal(false);
+  private readonly moreActionsExpanded = signal(false);
   ngAfterViewInit(): void { this.applyPreviewMode(); }
   private applyPreviewMode(): void {
-    queueMicrotask(() => this.detail?.isEditMode.set(this.editMode()));
+    queueMicrotask(() => {
+      this.detail?.isEditMode.set(this.editMode());
+      this.detail?.showMobileMoreActions.set(this.moreActionsExpanded());
+    });
   }
   @Input() set state(value: string) {
     this.deleteTask.set(null);
+    this.moreActionsExpanded.set(['detail-actions-more-mobile', 'detail-delete-mobile', 'detail-edit-mobile', 'detail-parked-mobile'].includes(value));
+    this.autoHeightEnabled.set(value !== 'detail-drag-released-mobile');
+    this.drawerHeight.set(value === 'detail-drag-released-mobile' ? 16 : 35);
     this.mobile.set(value.endsWith('mobile'));
     this.memory.reset(value === 'completed' || value === 'detail-completed' ? 'completed'
       : value.startsWith('detail-parked') ? 'parking-parked'
@@ -78,7 +85,7 @@ export class DemoFlowDetailPreviewComponent implements AfterViewInit {
       this.memory.task.set({ ...child, parentId: parent.id, stage: 2, displayId: '1,a' });
       this.memory.additionalTasks.set([parent]);
     }
-    if (value.includes('content-short')) this.memory.patch(this.memory.task().id, {
+    if (value.includes('content-short') || value.startsWith('detail-actions-')) this.memory.patch(this.memory.task().id, {
       title: '阶段 1：环境搭建', content: '初始化项目环境。', attentionMeta: undefined,
     });
     if (value.includes('content-long')) this.memory.patch(this.memory.task().id, {
@@ -86,6 +93,10 @@ export class DemoFlowDetailPreviewComponent implements AfterViewInit {
     });
     this.showContentControls.set(value.includes('content-'));
     if (value.includes('content-')) this.memory.message.set('');
+    if (value.startsWith('detail-actions-') || value.startsWith('detail-drag-')) this.memory.patch(this.memory.task().id, {
+      title: '核心逻辑实现', content: '交付核心业务逻辑。\n- [ ] 编写单元测试', attentionMeta: undefined,
+      expected_minutes: undefined, wait_minutes: undefined, cognitive_load: undefined,
+    });
     this.uiState.isMobile.set(value.endsWith('mobile'));
     this.uiState.isFlowDetailOpen.set(!value.includes('navigation-collapsed'));
     this.editMode.set(value.startsWith('detail-edit') || value === 'detail-save-result' || value === 'detail-attention-result');

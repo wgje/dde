@@ -779,6 +779,64 @@ describe('createLocalBackupUiRestoreStageOperations', () => {
     }
   });
 
+  it('restores the exact owner ActionQueue review pre-image and preserves concurrent newer raw as archive evidence', async () => {
+    const service = makeStageService();
+    const ownerKey = 'nanoflow.action-queue.legacy-review.' + OWNER_USER_ID;
+    const archiveKey = 'nanoflow.action-queue.legacy-review-archive.' + OWNER_USER_ID;
+    const originalRaw = JSON.stringify([{
+      action: { id: 'review-original', operationId: 'review-original-op', type: 'update', entityType: 'task', entityId: 'task-original', payload: { task: { id: 'task-original', content: 'original' } }, timestamp: 1, retryCount: 0 },
+      source: 'legacy-global-queue', capturedAt: '2026-12-07T00:00:00.000Z', ownerUserId: OWNER_USER_ID,
+    }]);
+    const concurrentRaw = JSON.stringify([{
+      action: { id: 'review-concurrent', operationId: 'review-concurrent-op', type: 'update', entityType: 'task', entityId: 'task-concurrent', payload: { task: { id: 'task-concurrent', content: 'concurrent' } }, timestamp: 1, retryCount: 0 },
+      source: 'legacy-global-queue', capturedAt: '2026-12-07T00:00:01.000Z', ownerUserId: OWNER_USER_ID,
+    }]);
+    const preImage = {
+      schemaVersion: 1 as const,
+      scope: 'owner' as const,
+      ownerUserId: OWNER_USER_ID,
+      capturedAt: '2026-12-07T00:00:00.000Z',
+      coverage: 'complete' as const,
+      verifiedAbsent: false,
+      unknownEvidenceCount: 0,
+      foreignEvidenceCount: 0,
+      snapshots: [{
+        storageKey: ownerKey,
+        ownerUserId: OWNER_USER_ID,
+        kind: 'review' as const,
+        rawValue: originalRaw,
+        state: 'parsed' as const,
+      }],
+    };
+    localStorage.setItem(ownerKey, concurrentRaw);
+    const marker = makeStageMarker();
+    marker.state = 'restoring';
+    marker.phase = 'retry-queue';
+    marker.preImage.retryQueue = {
+      schemaVersion: 3,
+      indexedDb: null,
+      localStorage: null,
+      legacyReviewLocalStorageValue: null,
+      legacyActionReview: preImage,
+      restoredItems: [],
+    };
+    const recovery = service.createRecoveryOperations(OWNER_USER_ID, makeActionQueueRestore());
+    recovery.decodePreImage(marker);
+
+    try {
+      await recovery.rollback('retry-queue', makeContext(marker));
+      expect(localStorage.getItem(ownerKey)).toBe(originalRaw);
+      const archive = JSON.parse(localStorage.getItem(archiveKey) ?? '[]') as Array<{ rawValue?: unknown }>;
+      expect(archive).toContainEqual(expect.objectContaining({
+        storageKey: ownerKey, rawValue: concurrentRaw, reason: 'conflict',
+      }));
+    } finally {
+      localStorage.removeItem(ownerKey);
+      localStorage.removeItem(archiveKey);
+      localStorage.removeItem('nanoflow.retry-queue');
+    }
+  });
+
   registerLocalBackupUiRestoreProjectLocalStateSpecs({ makeContext });
 });
 

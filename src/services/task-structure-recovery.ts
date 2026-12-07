@@ -468,12 +468,31 @@ function isExactConnectionTombstonePostimage(
     || sameInstant(local.updatedAt, receiptCreatedAt);
 }
 
+const TIMESTAMP_FRACTION_PATTERN = /([Tt ]\d{2}:\d{2}:\d{2})\.(\d+)/;
+const MICROSECONDS_PER_MILLISECOND = 1000n;
+
 function sameInstant(left: string | null | undefined, right: string | null | undefined): boolean {
   if (left === right) return true;
   if (!left || !right) return false;
-  const leftMillis = Date.parse(left);
-  const rightMillis = Date.parse(right);
-  return Number.isFinite(leftMillis) && Number.isFinite(rightMillis) && leftMillis === rightMillis;
+  const leftMicros = parseTimestampMicros(left);
+  const rightMicros = parseTimestampMicros(right);
+  return leftMicros !== null && rightMicros !== null && leftMicros === rightMicros;
+}
+
+function parseTimestampMicros(value: string): bigint | null {
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed)) return null;
+  const fractionMatch = TIMESTAMP_FRACTION_PATTERN.exec(value);
+  if (!fractionMatch) return BigInt(parsed) * MICROSECONDS_PER_MILLISECOND;
+  const normalizedFraction = fractionMatch[2].slice(0, 6).padEnd(6, '0');
+  const millisecondTimestamp = value.replace(
+    fractionMatch[0],
+    fractionMatch[1] + '.' + normalizedFraction.slice(0, 3),
+  );
+  const epochMilliseconds = Date.parse(millisecondTimestamp);
+  if (!Number.isFinite(epochMilliseconds)) return null;
+  return BigInt(epochMilliseconds) * MICROSECONDS_PER_MILLISECOND
+    + BigInt(Number(normalizedFraction.slice(3)));
 }
 
 function validateRecoveryTopology(

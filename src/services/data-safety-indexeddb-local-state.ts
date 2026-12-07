@@ -88,6 +88,14 @@ import {
   restoreOwnerScopedLegacyRetryReviewStorageValue,
   writeOwnerScopedLegacyRetryReviewItems,
 } from './legacy-retry-review-backup.helpers';
+import {
+  applyLegacyActionReviewForOwner,
+  assertLegacyActionReviewOwnerEnvelope,
+  captureLegacyActionReviewForOwner,
+  mergeLegacyActionReviewForOwner,
+  restoreExactLegacyActionReviewForOwner,
+  type LegacyActionReviewOwnerEnvelope,
+} from './legacy-action-review-backup.helpers';
 
 export type UnknownRecord = Record<string, unknown>;
 
@@ -121,6 +129,7 @@ export interface LocalStateRestoreSnapshot extends ProjectLocalStateRestoreSnaps
   retryQueueLocalStorageValue: string | null;
   retryQueueRestoreItems?: UnknownRecord[];
   legacyRetryReviewLocalStorageValue?: string | null;
+  legacyActionReviewLocalStorageValue?: LegacyActionReviewOwnerEnvelope;
   actionQueueBackupRecord: QueueBackupRecord | null;
   actionQueueLocalStorageValue: string | null;
   deadLetterBackupRecord: DeadLetterBackupRecord | null;
@@ -151,12 +160,22 @@ export { isDataSafetyRestoreMarkerActive } from './data-safety-indexeddb-restore
 export async function restoreLocalState(
   pkg: DataSafetyExportPackage,
   retryQueueRestoreItems = prepareRetryQueueRestoreItems(pkg.ownerUserId, pkg.localState.retryQueue),
+  canContinue: () => boolean = () => true,
 ): Promise<void> {
   const archive = await preflightFocusArchiveActionQueue(pkg.ownerUserId,
     pkg.localState.focusConflictArchives, pkg.localState.actionQueue);
   const actions = filterArchivedFocusActions(pkg.localState.actionQueue, archive);
+  assertLocalStateRestoreContinuation([], canContinue);
   await restoreLocalMutationRecoveryEvidence(pkg.ownerUserId, pkg.localState.localMutationRecovery);
+  assertLocalStateRestoreContinuation([], canContinue);
   await restoreRetryQueue(pkg.ownerUserId, retryQueueRestoreItems);
+  assertLocalStateRestoreContinuation([], canContinue);
+  if (pkg.localState.legacyActionReview !== undefined) {
+    const current = captureLegacyActionReviewForOwner(pkg.ownerUserId);
+    const merged = mergeLegacyActionReviewForOwner(current, pkg.localState.legacyActionReview, pkg.ownerUserId);
+    applyLegacyActionReviewForOwner(merged, pkg.ownerUserId);
+  }
+  assertLocalStateRestoreContinuation([], canContinue);
   const legacyReviewItems = pkg.localState.legacyRetryReview;
   if (legacyReviewItems !== undefined) {
     const currentItems = parseLegacyRetryReviewStorageValue(
@@ -177,16 +196,22 @@ export async function restoreLocalState(
       throw new Error('legacy retry review restore read-back failed');
     }
   }
+  assertLocalStateRestoreContinuation([], canContinue);
   await restoreActionQueue(pkg.ownerUserId, actions);
+  assertLocalStateRestoreContinuation([], canContinue);
   if (pkg.localState.focusConflictArchives !== undefined || archive !== null) {
     await applyFocusConflictArchiveBackup(pkg.ownerUserId, pkg.localState.focusConflictArchives,
       pkg.localState.deadLetters, NOOP_RESTORE_CHECKPOINT);
   } else {
     await restoreDeadLetters(pkg.ownerUserId, pkg.localState.deadLetters);
   }
+  assertLocalStateRestoreContinuation([], canContinue);
   restoreTombstones(pkg);
+  assertLocalStateRestoreContinuation([], canContinue);
   await restoreConflicts(pkg);
+  assertLocalStateRestoreContinuation([], canContinue);
   await restoreOfflineSnapshot(pkg);
+  assertLocalStateRestoreContinuation([], canContinue);
   const auditSaved = new DataSafetyAuditPersistence().save(pkg.ownerUserId, {
     replayLog: pkg.replayLog,
     lastWriteExplain: pkg.lastWriteExplain,
@@ -194,6 +219,7 @@ export async function restoreLocalState(
   if (!auditSaved) {
     throw new Error('data-safety audit persistence failed');
   }
+  assertLocalStateRestoreContinuation([], canContinue);
 }
 
 export async function readLocalStateRestoreSnapshot(
@@ -221,6 +247,7 @@ export async function readLocalStateRestoreSnapshot(
     : undefined;
 
   const legacyReviewStorageKey = ownerScopedLegacyRetryReviewStorageKey(ownerUserId);
+  const legacyActionReviewLocalStorageValue = captureLegacyActionReviewForOwner(ownerUserId);
   const legacyRetryReviewLocalStorageValue = readLocalStorageValue(legacyReviewStorageKey);
   parseLegacyRetryReviewStorageValue(legacyRetryReviewLocalStorageValue, ownerUserId);
 
@@ -229,6 +256,7 @@ export async function readLocalStateRestoreSnapshot(
     retryQueueLocalStorageValue: readLocalStorageValue(RETRY_QUEUE_LOCAL_STORAGE_KEY),
     retryQueueRestoreItems,
     legacyRetryReviewLocalStorageValue,
+    legacyActionReviewLocalStorageValue,
     actionQueueBackupRecord,
     actionQueueLocalStorageValue: readLocalStorageValue(`${LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY}.${ownerUserId}`),
     deadLetterBackupRecord,
@@ -252,6 +280,12 @@ export async function restoreLocalStateSnapshot(
   await decodeFocusConflictArchiveRecord(snapshot.focusConflictArchiveRecord, ownerUserId);
   const errors: string[] = [];
   await restoreRetryQueueLocalStateSnapshot(ownerUserId, snapshot, canContinue, errors);
+  await attemptLocalStateRollback(errors, 'legacyActionReview localStorage', () => {
+    if (snapshot.legacyActionReviewLocalStorageValue) {
+      restoreExactLegacyActionReviewForOwner(snapshot.legacyActionReviewLocalStorageValue, ownerUserId);
+    }
+  });
+  assertLocalStateRestoreContinuation(errors, canContinue);
   await attemptLocalStateRollback(errors, 'legacyRetryReview localStorage', () => {
     restoreOwnerScopedLegacyRetryReviewStorageValue(
       ownerUserId,
@@ -670,6 +704,7 @@ function normalizeMarkerQueueRestoreSnapshot(
   | 'retryQueueLocalStorageValue'
   | 'retryQueueRestoreItems'
   | 'legacyRetryReviewLocalStorageValue'
+  | 'legacyActionReviewLocalStorageValue'
   | 'actionQueueBackupRecord'
   | 'actionQueueLocalStorageValue'
   | 'deadLetterBackupRecord'
@@ -678,6 +713,7 @@ function normalizeMarkerQueueRestoreSnapshot(
   | 'auditLocalStorageValue'> | null {
   const retryQueueIndexedDbItems = value['retryQueueIndexedDbItems'];
   const retryQueueRestoreItems = value['retryQueueRestoreItems'];
+  const legacyActionReviewLocalStorageValue = value['legacyActionReviewLocalStorageValue'];
   const legacyRetryReviewLocalStorageValue = value['legacyRetryReviewLocalStorageValue'];
   const actionQueueBackupRecord = normalizeMarkerQueueBackupRecord(
     value['actionQueueBackupRecord'],
@@ -696,6 +732,8 @@ function normalizeMarkerQueueRestoreSnapshot(
   if ((retryQueueIndexedDbItems !== null && !isUnknownRecordArray(retryQueueIndexedDbItems))
     || (retryQueueRestoreItems !== undefined && !isUnknownRecordArray(retryQueueRestoreItems))
     || !isNullableString(value['retryQueueLocalStorageValue'])
+    || (legacyActionReviewLocalStorageValue !== undefined
+      && !isLegacyActionReviewOwnerEnvelope(legacyActionReviewLocalStorageValue, ownerUserId))
     || (legacyRetryReviewLocalStorageValue !== undefined
       && !isNullableString(legacyRetryReviewLocalStorageValue))
     || (value['actionQueueBackupRecord'] !== null && !actionQueueBackupRecord)
@@ -725,6 +763,9 @@ function normalizeMarkerQueueRestoreSnapshot(
     ...(legacyRetryReviewLocalStorageValue === undefined
       ? {}
       : { legacyRetryReviewLocalStorageValue }),
+    ...(legacyActionReviewLocalStorageValue === undefined
+      ? {}
+      : { legacyActionReviewLocalStorageValue }),
     actionQueueBackupRecord,
     actionQueueLocalStorageValue: value['actionQueueLocalStorageValue'],
     deadLetterBackupRecord,
@@ -810,6 +851,15 @@ function isSyncCursorRecordArray(value: unknown): value is DataSafetySyncCursorR
 
 function isUnknownRecordArray(value: unknown): value is UnknownRecord[] {
   return Array.isArray(value) && value.every(isUnknownRecord);
+}
+
+function isLegacyActionReviewOwnerEnvelope(value: unknown, ownerUserId: string): value is LegacyActionReviewOwnerEnvelope {
+  try {
+    assertLegacyActionReviewOwnerEnvelope(value, ownerUserId);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function isNullableString(value: unknown): value is string | null {

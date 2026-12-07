@@ -1,6 +1,8 @@
 import { TestBed } from '@angular/core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AUTH_CONFIG } from '../config/auth.config';
 import { LoggerService } from './logger.service';
+import { LOCAL_QUEUE_CONFIG } from './action-queue-storage.service';
 import {
   ActionQueueDurableRemovalController,
   type ActionQueueDurableRemovalControllerOptions,
@@ -286,6 +288,24 @@ describe('QueueBackupService', () => {
     vi.restoreAllMocks();
     TestBed.resetTestingModule();
   });
+  it('preserves unknown-owner legacy raw queue when discarding a stale local-user process', async () => {
+    const ownerUserId = AUTH_CONFIG.LOCAL_MODE_USER_ID;
+    const rawBase = JSON.stringify([makeAction('legacy-local-user-raw')]);
+    localStorage.setItem(LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY, rawBase);
+    const runtime = createExactSettlementHarness(service, ownerUserId);
+    const options = {
+      ...(runtime.controller as unknown as { options: ActionQueueDurableRemovalControllerOptions }).options,
+      isStaleProcess: () => true,
+      getStaleProcessPolicy: () => 'discard' as const,
+    };
+    const controller = new ActionQueueDurableRemovalController(options);
+
+    await controller.dequeueProcessedAction('legacy-local-user-raw', ownerUserId, 1);
+
+    expect(localStorage.getItem(LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY)).toBe(rawBase);
+    localStorage.removeItem(LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY);
+  });
+
 
   it('restores the current owner queue backup when it exists', async () => {
     const action = makeAction('task-1');
@@ -1059,6 +1079,19 @@ describe('QueueBackupService', () => {
       capturedAt: '2026-06-08T00:00:00.000Z',
       ownerUserId: '__legacy_unknown__',
     }]);
+  });
+
+  it('rejects when legacy review quarantine throws instead of resolving a false empty snapshot', async () => {
+    await putQueueBackupRecord({
+      id: LEGACY_RECORD_ID,
+      ownerUserId: '__legacy_unknown__',
+      actions: [makeAction('legacy-callback-failure')],
+      savedAt: '2026-06-08T00:00:00.000Z',
+    });
+
+    await expect(service.restoreQueueSnapshot('user-1', () => {
+      throw new Error('legacy quarantine callback failed');
+    })).rejects.toThrow('legacy quarantine callback failed');
   });
 
   it.each([

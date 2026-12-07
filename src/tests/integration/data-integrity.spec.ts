@@ -24,6 +24,7 @@ import { PreferenceService } from '../../services/preference.service';
 import { LayoutService } from '../../services/layout.service';
 import { ExternalSourceLinkService } from '../../app/core/external-sources/external-source-link.service';
 import { Project } from '../../models';
+import { captureTaskStructureRecoveryReceipt } from '../../services/task-structure-recovery';
 import {
   createCompleteConnection,
   createCompleteProject,
@@ -152,27 +153,66 @@ describe('数据完整性验证', () => {
       expect(deletedTask!.deletedAt).toBe('2024-01-14T00:00:00.000Z');
     });
     
-    it('不应导出客户端临时字段（deletedConnections/deletedMeta）', async () => {
+    it('应保留完整删除恢复证据并在导出/导入往返后保持可恢复', async () => {
       const project = createCompleteProject();
-      // 添加临时字段
-      project.tasks[0].deletedConnections = [createCompleteConnection('temp', 'a', 'b')];
-      project.tasks[0].deletedMeta = {
-        parentId: 'old-parent',
-        stage: 0,
-        order: 1,
-        rank: 5000,
-        x: 0,
-        y: 0,
+      const deletedTask = project.tasks.find(task => task.id === 'task-3')!;
+      const deletedConnection = createCompleteConnection('deleted-conn-1', 'task-1', 'task-2');
+      const receipt = captureTaskStructureRecoveryReceipt({
+        ownerUserId: 'test-user',
+        projectId: project.id,
+        projectGeneration: 0,
+        operationId: 'operation-recovery-1',
+        deletedTaskId: deletedTask.id,
+        createdAt: '2024-01-16T00:00:00.000Z',
+        before: project.tasks,
+        after: project.tasks.filter(task => task.id !== deletedTask.id),
+        connections: [deletedConnection],
+      });
+      deletedTask.deletedMeta = {
+        parentId: 'task-1',
+        stage: 2,
+        order: 3,
+        rank: 10000,
+        x: 150.5,
+        y: 250.75,
+        structureRecovery: receipt,
       };
-      
-      const result = await exportService.exportProject(project);
-      
-      const data: ExportData = JSON.parse(await result.blob!.text());
-      const exportedTask = data.projects[0].tasks[0];
-      
-      // 临时字段不应存在
-      expect('deletedConnections' in exportedTask).toBe(false);
-      expect('deletedMeta' in exportedTask).toBe(false);
+      deletedTask.deletedConnections = [deletedConnection];
+
+      const exportResult = await exportService.exportProject(project);
+      const exportData: ExportData = JSON.parse(await exportResult.blob!.text());
+      const exportedTask = exportData.projects[0].tasks.find(task => task.id === deletedTask.id)!;
+
+      expect(exportedTask.deletedMeta?.structureRecovery).toMatchObject({
+        kind: 'keep-children-recovery',
+        ownerUserId: 'test-user',
+        projectId: project.id,
+        operationId: 'operation-recovery-1',
+        deletedTaskId: deletedTask.id,
+      });
+      expect(exportedTask.deletedConnections).toEqual([deletedConnection]);
+
+      let importedProject: Project | null = null;
+      await importService.executeImport(
+        exportData,
+        [],
+        { conflictStrategy: 'skip' },
+        async projectToImport => {
+          importedProject = projectToImport;
+        },
+      );
+
+      const importedTask = importedProject!.tasks.find(task => task.id === deletedTask.id)!;
+      expect(importedTask.deletedMeta?.parentId).toBe('task-1');
+      expect(importedTask.deletedMeta?.structureRecovery).toMatchObject({
+        kind: 'keep-children-recovery',
+        ownerUserId: 'test-user',
+        projectId: project.id,
+        operationId: 'operation-recovery-1',
+        deletedTaskId: deletedTask.id,
+        connections: [deletedConnection],
+      });
+      expect(importedTask.deletedConnections).toEqual([deletedConnection]);
     });
   });
   

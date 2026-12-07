@@ -88,7 +88,7 @@ function createFreshDeviceFixture(): FreshDeviceFixture {
     project_id: projectId,
     member_count: 2,
     connection_count: 1,
-    connection_manifest: [{ connection_id: connectionId }],
+    connection_manifest: [{ connection_id: connectionId, pre_deleted_at: deletedAt }],
     request_digest: requestDigest,
     manifest_digest: manifestDigest,
     restore_operation_id: null,

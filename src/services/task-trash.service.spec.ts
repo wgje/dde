@@ -67,6 +67,7 @@ function crossDeviceFixture(): {
       },
     ],
     connectionIds: [connectionId],
+    connections: [{ id: connectionId, deletedAt }],
   };
   return { project, rootId, childId, connectionId, plan };
 }

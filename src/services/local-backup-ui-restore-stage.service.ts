@@ -60,6 +60,7 @@ import {
   restoreOwnerScopedLegacyRetryReviewStorageValue,
   writeOwnerScopedLegacyRetryReviewItems,
 } from './legacy-retry-review-backup.helpers';
+import { restoreExactLegacyActionReviewForOwner } from './legacy-action-review-backup.helpers';
 import type {
   LocalBackupUiBlackBoxPersistedEntry,
   LocalBackupUiBlackBoxRestoreSnapshot,
@@ -694,6 +695,9 @@ export class LocalBackupUiRestoreStageService {
       ...(preImage.legacyReviewLocalStorageValue === undefined
         ? {}
         : { legacyReviewLocalStorageValue: snapshot.legacyRetryReviewLocalStorageValue ?? null }),
+      ...(preImage.legacyActionReview === undefined
+        ? {}
+        : { legacyActionReview: snapshot.legacyActionReviewLocalStorageValue }),
       restoredItems,
     };
   }
@@ -720,6 +724,11 @@ export class LocalBackupUiRestoreStageService {
           ownerUserId,
           snapshot.legacyReviewLocalStorageValue,
         );
+        await context.checkpoint();
+      }
+      if (snapshot.legacyActionReview !== undefined) {
+        await context.checkpoint();
+        restoreExactLegacyActionReviewForOwner(snapshot.legacyActionReview, ownerUserId);
         await context.checkpoint();
       }
     });

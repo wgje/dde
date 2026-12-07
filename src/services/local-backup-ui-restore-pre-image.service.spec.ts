@@ -233,6 +233,42 @@ describe('captureLocalBackupUiRestorePreImage', () => {
       .toBe(legacyReviewRaw);
   });
 
+  it('captures the owner-safe ActionQueue review envelope in the same retry pre-image', async () => {
+    const readers = makeReaders();
+    const current = await readers.readLocalStateSnapshot(OWNER_USER_ID);
+    const readLocalStateSnapshot = vi.spyOn(readers, 'readLocalStateSnapshot');
+    const legacyActionReview = {
+      schemaVersion: 1 as const,
+      scope: 'owner' as const,
+      ownerUserId: OWNER_USER_ID,
+      capturedAt: '2026-12-07T00:00:00.000Z',
+      coverage: 'blocked' as const,
+      verifiedAbsent: false,
+      unknownEvidenceCount: 1,
+      foreignEvidenceCount: 0,
+      snapshots: [{
+        storageKey: 'nanoflow.action-queue.legacy-review.' + OWNER_USER_ID,
+        ownerUserId: OWNER_USER_ID,
+        kind: 'review' as const,
+        rawValue: '{owner-damaged',
+        state: 'damaged' as const,
+      }],
+    };
+    readLocalStateSnapshot.mockResolvedValue({
+      ...current,
+      legacyActionReviewLocalStorageValue: legacyActionReview,
+    });
+
+    const preImage = await captureLocalBackupUiRestorePreImage({
+      ownerUserId: OWNER_USER_ID,
+      touchedProjectIds: [],
+      retryQueueRestoreItems: [],
+    }, readers, RETRY_QUEUE_POLICY);
+
+    expect((preImage.retryQueue as Record<string, unknown>).legacyActionReview)
+      .toEqual(legacyActionReview);
+  });
+
   it('captures the command-store export when requested for a backup rollback pre-image', async () => {
     const readers = makeReaders();
     await captureLocalBackupUiRestorePreImage({

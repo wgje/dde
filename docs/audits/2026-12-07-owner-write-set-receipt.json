@@ -1,0 +1,226 @@
+{
+  "schemaVersion": 1,
+  "capturedAtUtc": "2026-12-07T09:09:11.2138185Z",
+  "baselineHead": "0fef9fd5334801333b45d0091bdcd5979d914c66",
+  "branch": "codex/db-chain-completion-audit-20261207",
+  "productionProof": false,
+  "productionWrites": 0,
+  "releaseGate": "HOLD_CONCURRENT_ADAPTER_DRIFT",
+  "groups": [
+    {
+      "name": "owner-storage-quarantine",
+      "files": [
+        {
+          "path": "src/services/action-queue-durable-removal.controller.ts",
+          "sha256": "87f78cd60fa0376675e8022b41eedef775916df41fa848eaaed93be8d5a599c0",
+          "bytes": 18783
+        },
+        {
+          "path": "src/services/action-queue-escape-export.helpers.ts",
+          "sha256": "e655ffe00e0d1b226981e17abf7ff4832257b645ad7eb663aba66e2595328241",
+          "bytes": 10299
+        },
+        {
+          "path": "src/services/action-queue-owner-storage-legacy-quarantine.helper.ts",
+          "sha256": "146435b8695383467af6021d92eb6a78b914feb86148bd68396df41d6def5499",
+          "bytes": 9120
+        },
+        {
+          "path": "src/services/action-queue-owner-storage-legacy-quarantine.helper.spec.ts",
+          "sha256": "8617ec9cb7a067fa3f5178b670a5cd6cd4de8de3134cd10f6b5d1cc5b3e06e15",
+          "bytes": 13307
+        },
+        {
+          "path": "src/services/action-queue-owner-storage-load.helpers.ts",
+          "sha256": "5e0327f707c3cfb7073d6986c0c702ac17b4f4b2a7509b50d754bcc537760941",
+          "bytes": 15469
+        },
+        {
+          "path": "src/services/action-queue-owner-storage-local-helpers.ts",
+          "sha256": "f3f11cbb67255d332fc5c8f2a3385a8b5c0548ffc3a042c93f9f3a44f948a8c1",
+          "bytes": 6201
+        },
+        {
+          "path": "src/services/action-queue-owner-storage-local-helpers.spec.ts",
+          "sha256": "11d50be0c184cb6afbee32a5c38897a3e951e4c7b6ae191dfdffcd4e6f57241f",
+          "bytes": 4515
+        },
+        {
+          "path": "src/services/action-queue-owner-storage.service.ts",
+          "sha256": "f29f3b9f909c7d7023f336142d92ed130a9151fe7570f22b1196c9474fed2d0a",
+          "bytes": 41484
+        },
+        {
+          "path": "src/services/action-queue-owner-storage.service.spec.ts",
+          "sha256": "ac162f556c63fa7412b5b00db3bd1502df8c0e460a07439258bd10f182ce0428",
+          "bytes": 43202
+        },
+        {
+          "path": "src/services/action-queue-storage-owner-settlement.spec-helpers.ts",
+          "sha256": "c1c033aec92d438f567aebd239d8636c44ac67090fcb7a450d1b35f715af3faf",
+          "bytes": 26911
+        },
+        {
+          "path": "src/services/action-queue-storage-tail.spec-helpers.ts",
+          "sha256": "a693936a734b57d6037143e4e548f9a9a9b0e0279a3d183bad4912cf1bd7dda2",
+          "bytes": 34259
+        },
+        {
+          "path": "src/services/action-queue-storage.helpers.ts",
+          "sha256": "a685336ffe0e9013ba8dd0feb0ee6578d10016019239cca5c929e6ea6a0017f6",
+          "bytes": 8449
+        },
+        {
+          "path": "src/services/action-queue-storage.service.ts",
+          "sha256": "a47c19e0e7f291336375d13f3b769453a066c402d07a8239d6281fe1a8167043",
+          "bytes": 59707
+        },
+        {
+          "path": "src/services/action-queue-storage.service.spec.ts",
+          "sha256": "926e6f93af4d92065b2069522d094ff383f5c6f751b90463e958360d7d5b9ec5",
+          "bytes": 41558
+        },
+        {
+          "path": "src/services/action-queue-legacy-review-evidence.helpers.ts",
+          "sha256": "a83440df8fd8a61c55aadafafa73b731b333d80aa68f06723054e1092d1ef0f6",
+          "bytes": 7745
+        },
+        {
+          "path": "src/services/action-queue-legacy-review-evidence.helpers.spec.ts",
+          "sha256": "9d8ad51b99ba2fa66293074163bcfaa4cdeea42e7205dcfdd7a76f934507318b",
+          "bytes": 8044
+        }
+      ]
+    },
+    {
+      "name": "session-wipe",
+      "files": [
+        {
+          "path": "src/services/action-queue-review-wipe-preflight.helpers.ts",
+          "sha256": "4526b811f64de5cc3a8f098236e363736e13fd735dea4c8dc871ab8c76b348bd",
+          "bytes": 7320
+        },
+        {
+          "path": "src/services/action-queue-review-wipe-preflight.helpers.spec.ts",
+          "sha256": "1309a7526e016b100fbe84fa4923bc13b5dfd5ebc1413df0e7d50191d8294ea2",
+          "bytes": 8540
+        },
+        {
+          "path": "src/services/user-session-layer-1.service.ts",
+          "sha256": "1733a8940a19d3c6661339b51c71102916669bd0fba016ac4620c83d13ebab7e",
+          "bytes": 21695
+        },
+        {
+          "path": "src/services/user-session-layer-2.service.ts",
+          "sha256": "32e55100b6ff4974a10ebf79d4fec743c3442871e79fb62198318ef09b85ecc2",
+          "bytes": 23530
+        },
+        {
+          "path": "src/services/user-session.service.spec.ts",
+          "sha256": "971196959ebf13889d528483d1eec949cff0bbf211cb4d6e4873e1d4c69e2304",
+          "bytes": 37742
+        }
+      ]
+    },
+    {
+      "name": "integration-gate-repair",
+      "files": [
+        {
+          "path": "src/tests/integration/undo-integration.spec.ts",
+          "sha256": "23a75af64ad3ff7ff592ea2b88ead4df514572695f12368489ca9cb2c3fb5bc6",
+          "bytes": 11947
+        },
+        {
+          "path": "src/tests/integration/data-integrity.spec.ts",
+          "sha256": "eb3aeaca18ea7c136b05e6036e7b953873bccabad26ea2f1ff0495c8a05afc0f",
+          "bytes": 25676
+        }
+      ]
+    }
+  ],
+  "concurrencyDrift": [
+    {
+      "path": "src/services/data-safety-indexeddb-adapter.ts",
+      "expectedHandoffSha256": "7ff9df4ec422a01d74cb8e127c94c36c43bf5f518ca66deaabbb2f5ce7d84394",
+      "observedSha256": "127484f98f9af6c45ea490b48f646501be1540685f74547387fa9a83470fd0c0",
+      "changedByThisScope": false,
+      "status": "CONCURRENT_DRIFT"
+    },
+    {
+      "path": "src/services/legacy-action-review-backup.helpers.ts",
+      "expectedHandoffSha256": "d7bf3ebb245132139e1fc99256e13f6fad0053cb647ebdc3823eaf4a59f67b99",
+      "observedSha256": "94c8998c0232e963e4e7f4a963f19546e0645aac5b93af909c2839005d23d451",
+      "changedByThisScope": false,
+      "status": "CONCURRENT_DRIFT"
+    }
+  ],
+  "localTestRuns": [
+    {
+      "label": "owner focused suites",
+      "path": "tmp/owner-focus-green-20261207.log",
+      "files": 7,
+      "tests": 386,
+      "passed": 386,
+      "failed": 0,
+      "pending": 0,
+      "sha256": "9dc465301926538ed06f0c3390f3c08ea2c9994c1ff3198aa9d4462c2d138de2"
+    },
+    {
+      "label": "integration gate first run",
+      "path": "tmp/integration-gate-green-20261207.log",
+      "files": 2,
+      "tests": 33,
+      "passed": 33,
+      "failed": 0,
+      "pending": 0,
+      "sha256": "4f88651faf0634e9d3f082df603146f4c8d46b4a21d4dbf2b262b36dcc271163"
+    },
+    {
+      "label": "integration gate repeat",
+      "path": "tmp/integration-gate-repeat-20261207.log",
+      "files": 2,
+      "tests": 33,
+      "passed": 33,
+      "failed": 0,
+      "pending": 0,
+      "sha256": "82e62cda3548cf34ab9c171298bcb75a2ebda7b77cdb31642fe40044fc4770b2"
+    },
+    {
+      "label": "integration gate 3 consecutive runs",
+      "path": "tmp/integration-gate-stability-20261207.log",
+      "files": 6,
+      "tests": 99,
+      "passed": 99,
+      "failed": 0,
+      "pending": 0,
+      "sha256": "9022a5e529120d88cb9e310d9d1d7bc63070adc314728d45711308588393899b"
+    },
+    {
+      "label": "typecheck",
+      "path": "tmp/integration-gate-typecheck-20261207.log",
+      "status": "PASS",
+      "sha256": "2095d5302e465922147e220c0389f7a923ea0c1509a23097f04b3c220798aef8"
+    },
+    {
+      "label": "eslint",
+      "path": "tmp/integration-gate-lint-20261207.log",
+      "status": "PASS",
+      "sha256": "2095d5302e465922147e220c0389f7a923ea0c1509a23097f04b3c220798aef8"
+    },
+    {
+      "label": "encoding guard",
+      "path": "tmp/integration-gate-encoding-20261207.log",
+      "status": "PASS_4745_FILES",
+      "sha256": "2716f0b8aa968c10f2c26c62607071b98cb765d4a721785183362f6169af60a3"
+    }
+  ],
+  "notes": [
+    "Only paths personally changed by the structure project boundary scope are listed.",
+    "Full lowercase SHA256 and byte sizes are captured from current disk.",
+    "Undo integration exercises TaskOperationAdapter.performUndo() -> TaskRecordTrackingService -> durable snapshot replay; it no longer mutates projectsSignal directly.",
+    "Data integrity now verifies deletedMeta.structureRecovery and deletedConnections survive export/import.",
+    "Three consecutive combined runs passed 33/33 with zero unhandled errors and zero writer ownership-lost errors.",
+    "No stage, commit, push, deploy, production or Auth write was performed by this scope.",
+    "Concurrent drifts are reported, not attributed to this scope, and were not overwritten."
+  ]
+}

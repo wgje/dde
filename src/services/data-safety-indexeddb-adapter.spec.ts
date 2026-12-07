@@ -10,9 +10,11 @@ import {
   recoverInterruptedDataSafetyRestoreFromIndexedDb,
   restoreDataSafetyPackageToIndexedDb,
 } from './data-safety-indexeddb-adapter';
+import { restoreLocalState } from './data-safety-indexeddb-local-state';
 import { restoreLaunchSnapshotRestoreSnapshot } from './data-safety-indexeddb-local-state-snapshot.helpers';
 import {
   buildDataSafetyExportPackage,
+  validateDataSafetyExportPackage,
   type DataSafetyExportPackage,
   type DataSafetyLastWriteExplain,
   type DataSafetyReplayEntry,
@@ -151,6 +153,150 @@ describe('data-safety IndexedDB adapter', () => {
       actionQueue: 1,
       deadLetters: 0,
     });
+  });
+
+  it('auto-captures owner review/archive bytes after async reads and validates an explicit envelope', async () => {
+    const reviewKey = 'nanoflow.action-queue.legacy-review.user-1';
+    const archiveKey = 'nanoflow.action-queue.legacy-review-archive.user-1';
+    const legacyAction = {
+      id: 'legacy-action-1',
+      operationId: 'legacy-op-1',
+      type: 'update',
+      entityType: 'task',
+      entityId: 'task-1',
+      payload: { task: { id: 'task-1', content: 'legacy content' } },
+      timestamp: 1,
+      retryCount: 0,
+    };
+    const reviewRaw = JSON.stringify([{
+      action: legacyAction,
+      source: 'legacy-global-queue',
+      capturedAt: '2026-12-07T00:00:00.000Z',
+      ownerUserId: 'user-1',
+    }]);
+    const archiveRaw = JSON.stringify([{ archive: 'owner archive bytes' }]);
+    localStorage.setItem(reviewKey, reviewRaw);
+    localStorage.setItem(archiveKey, archiveRaw);
+    const options = {
+      exportedAt: '2026-06-16T00:00:00.000Z',
+      ownerUserId: 'user-1',
+      app: { appVersion: '1.0.0', syncProtocolVersion: 1, deploymentEpoch: 0 },
+      retryQueue: [],
+      actionQueue: [],
+      deadLetters: [],
+      conflicts: [],
+    };
+
+    const pkg = await exportDataSafetyPackageFromIndexedDb(db, options);
+    expect(pkg.localState.legacyActionReview).toMatchObject({ coverage: 'complete', verifiedAbsent: false });
+    expect(pkg.localState.legacyActionReview?.snapshots).toEqual([
+      expect.objectContaining({ storageKey: reviewKey, rawValue: reviewRaw, state: 'parsed' }),
+      expect.objectContaining({ storageKey: archiveKey, rawValue: archiveRaw, state: 'opaque' }),
+    ]);
+    expect(pkg.integrity.tableCounts.legacyActionReview).toBe(2);
+
+    const explicit = {
+      schemaVersion: 1 as const,
+      scope: 'owner' as const,
+      ownerUserId: 'user-1',
+      capturedAt: '2026-01-01T00:00:00.000Z',
+      coverage: 'complete' as const,
+      verifiedAbsent: true,
+      unknownEvidenceCount: 0,
+      foreignEvidenceCount: 0,
+      snapshots: [],
+    };
+    const explicitPkg = await exportDataSafetyPackageFromIndexedDb(db, {
+      ...options,
+      legacyActionReview: explicit,
+    });
+    expect(explicitPkg.localState.legacyActionReview).toEqual(explicit);
+    await expect(exportDataSafetyPackageFromIndexedDb(db, {
+      ...options,
+      legacyActionReview: { ...explicit, ownerUserId: 'user-2' },
+    })).rejects.toThrow(/malformed/);
+    await expect(exportDataSafetyPackageFromIndexedDb(db, {
+      ...options,
+      legacyActionReview: {
+        ...explicit, coverage: 'complete', verifiedAbsent: false, unknownEvidenceCount: 1,
+      },
+    })).rejects.toThrow(/coverage is inconsistent/);
+  });
+
+  it('exports damaged owner review bytes as inspect-only evidence instead of blocking export', async () => {
+    const reviewKey = 'nanoflow.action-queue.legacy-review.user-1';
+    localStorage.setItem(reviewKey, '{damaged-raw');
+    const pkg = await exportDataSafetyPackageFromIndexedDb(db, {
+      exportedAt: '2026-06-16T00:00:00.000Z',
+      ownerUserId: 'user-1',
+      app: { appVersion: '1.0.0', syncProtocolVersion: 1, deploymentEpoch: 0 },
+      retryQueue: [],
+      actionQueue: [],
+      deadLetters: [],
+      conflicts: [],
+    });
+
+    expect(pkg.localState.legacyActionReview).toMatchObject({
+      coverage: 'blocked',
+      verifiedAbsent: false,
+      unknownEvidenceCount: 0,
+      foreignEvidenceCount: 0,
+    });
+    expect(pkg.localState.legacyActionReview?.snapshots).toEqual([
+      expect.objectContaining({ storageKey: reviewKey, rawValue: '{damaged-raw', state: 'damaged' }),
+    ]);
+    expect(validateDataSafetyExportPackage(pkg).valid).toBe(true);
+    expect(JSON.stringify(pkg)).toContain('{damaged-raw');
+  });
+
+  it('rejects export instead of faking a complete package when review storage cannot be read', async () => {
+    const reviewKey = 'nanoflow.action-queue.legacy-review.user-1';
+    localStorage.setItem(reviewKey, JSON.stringify([{ action: { id: 'a' } }]));
+    const originalGetItem = localStorage.getItem.bind(localStorage);
+    const getItem = vi.spyOn(localStorage, 'getItem').mockImplementation((key: string) => {
+      if (key === reviewKey) throw new Error('simulated review read failure');
+      return originalGetItem(key);
+    });
+    try {
+      await expect(exportDataSafetyPackageFromIndexedDb(db, {
+        exportedAt: '2026-06-16T00:00:00.000Z',
+        ownerUserId: 'user-1',
+        app: { appVersion: '1.0.0', syncProtocolVersion: 1, deploymentEpoch: 0 },
+        retryQueue: [],
+        actionQueue: [],
+        deadLetters: [],
+        conflicts: [],
+      })).rejects.toThrow(/simulated review read failure/);
+    } finally {
+      getItem.mockRestore();
+    }
+  });
+
+  it('rejects export when review storage changes between capture passes', async () => {
+    const reviewKey = 'nanoflow.action-queue.legacy-review.user-1';
+    const rawA = JSON.stringify([{ action: { id: 'a' }, changed: true }]);
+    const rawB = JSON.stringify([{ action: { id: 'a' }, changed: false }]);
+    localStorage.setItem(reviewKey, rawA);
+    const originalGetItem = localStorage.getItem.bind(localStorage);
+    let reads = 0;
+    const getItem = vi.spyOn(localStorage, 'getItem').mockImplementation((key: string) => {
+      if (key !== reviewKey) return originalGetItem(key);
+      reads += 1;
+      return reads === 1 ? rawA : rawB;
+    });
+    try {
+      await expect(exportDataSafetyPackageFromIndexedDb(db, {
+        exportedAt: '2026-06-16T00:00:00.000Z',
+        ownerUserId: 'user-1',
+        app: { appVersion: '1.0.0', syncProtocolVersion: 1, deploymentEpoch: 0 },
+        retryQueue: [],
+        actionQueue: [],
+        deadLetters: [],
+        conflicts: [],
+      })).rejects.toThrow(/changed during scan/);
+    } finally {
+      getItem.mockRestore();
+    }
   });
 
   it('exports and restores the complete owner-scoped offline command store', async () => {
@@ -730,6 +876,37 @@ describe('data-safety IndexedDB adapter', () => {
       id: legacyActionQueueItem.id,
       operationId: legacyActionQueueItem.operationId,
     }));
+  });
+
+  it('stops local-state restore before the next write when marker ownership is lost', async () => {
+    const pkg = buildDataSafetyExportPackage({
+      exportedAt: '2026-06-16T00:00:00.000Z',
+      ownerUserId: 'user-1',
+      app: { appVersion: '1.0.0', syncProtocolVersion: 1, deploymentEpoch: 0 },
+      localData: { projects: [project], tasks: [], connections: [], syncCursors: [], meta: null },
+      localState: { retryQueue: [], actionQueue: [], deadLetters: [], conflicts: [], taskTombstones: {}, connectionTombstones: [] },
+      syncSnapshot: { syncState: { lastSyncTime: null, pendingCount: 0 }, projectCursors: [], queueCounts: { retryQueue: 0, actionQueue: 0, deadLetters: 0 } },
+      replayLog: [],
+      lastWriteExplain: null,
+    });
+    const originalSetItem = localStorage.setItem.bind(localStorage);
+    let allowed = true;
+    const writeSpy = vi.spyOn(localStorage, 'setItem').mockImplementation(function (
+      this: typeof localStorage,
+      key: string,
+      value: string,
+    ) {
+      if (allowed && key === 'nanoflow.retry-queue') allowed = false;
+      return originalSetItem(key, value);
+    });
+    try {
+      await expect(restoreLocalState(pkg, undefined, () => allowed))
+        .rejects.toThrow(/ownership lost during local-state rollback/);
+      expect(writeSpy).toHaveBeenCalled();
+      expect(localStorage.getItem('nanoflow.action-queue.legacy-review.user-1')).toBeNull();
+    } finally {
+      writeSpy.mockRestore();
+    }
   });
 
   it('recovers local data and queue mirrors from a pending restore marker after an interrupted restore', async () => {

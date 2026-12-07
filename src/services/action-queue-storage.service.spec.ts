@@ -639,7 +639,7 @@ describe('ActionQueueStorageService', () => {
       expect(localStorage.getItem(`${LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY}.user-a`)).toBeNull();
       expect(localStorage.getItem(`${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.user-a`)).toBeNull();
       expect(localStorage.getItem('nanoflow.action-queue.legacy-review.__legacy_unknown__')).toContain('legacy-global-action');
-      expect(localStorage.getItem(LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY)).toBeNull();
+      expect(localStorage.getItem(LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY)).toContain('legacy-global-action');
     });
 
     it('loadQueueFromStorage should quarantine legacy global queue even for local-user', () => {
@@ -650,9 +650,39 @@ describe('ActionQueueStorageService', () => {
       service.loadQueueFromStorage();
 
       expect(ctx.pendingActions()).toEqual([]);
-      expect(localStorage.getItem(LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY)).toBeNull();
+      expect(localStorage.getItem(LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY)).toContain(action.id);
       expect(localStorage.getItem(`${LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY}.${AUTH_CONFIG.LOCAL_MODE_USER_ID}`)).toBeNull();
       expect(localStorage.getItem('nanoflow.action-queue.legacy-review.__legacy_unknown__')).toContain(action.id);
+    });
+
+    it('loadQueueFromStorage fails closed when legacy review evidence cannot be persisted', async () => {
+      currentUserId.set(AUTH_CONFIG.LOCAL_MODE_USER_ID);
+      const rawBase = JSON.stringify([createMockAction({ id: 'legacy-review-write-failure' })]);
+      localStorage.setItem(LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY, rawBase);
+      localStorage.setItem('nanoflow.action-queue.legacy-review.__legacy_unknown__', '{malformed-review');
+
+      await service.loadQueueFromStorage();
+      await service.saveQueueToStorage();
+      await flushQueueBackupRestore();
+
+      expect(ctx.pendingActions()).toEqual([]);
+      expect(localStorage.getItem(LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY)).toBe(rawBase);
+      expect(localStorage.getItem('nanoflow.action-queue.legacy-review.__legacy_unknown__')).toBe('{malformed-review');
+      expect(localStorage.getItem(`${LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY}.${AUTH_CONFIG.LOCAL_MODE_USER_ID}`)).toBeNull();
+      expect(mockQueueBackupService.backupQueue).not.toHaveBeenCalled();
+    });
+
+    it('saveQueueToStorage never deletes local-user legacy raw queue bytes', async () => {
+      currentUserId.set(AUTH_CONFIG.LOCAL_MODE_USER_ID);
+      const rawBase = JSON.stringify([createMockAction({ id: 'legacy-local-user-raw' })]);
+      localStorage.setItem(LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY, rawBase);
+      ctx.pendingActions.set([createMockAction({ id: 'scoped-local-user' })]);
+
+      await service.saveQueueToStorage();
+
+      expect(localStorage.getItem(LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY)).toBe(rawBase);
+      expect(localStorage.getItem(`${LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY}.${AUTH_CONFIG.LOCAL_MODE_USER_ID}`))
+        .toContain('scoped-local-user');
     });
 
     it('saveQueueToStorage should not delete untouched legacy global queue for signed-in owners', () => {

@@ -236,6 +236,8 @@ export interface BackupLocalState {
   retryQueue?: unknown[];
   /** Owner-scoped RetryQueue items quarantined for manual review, never replay. */
   legacyRetryReview?: unknown[];
+  /** Raw-bytes/key/owner receipt for legacy ActionQueue review evidence; inspect-only. */
+  legacyActionReview?: unknown;
   actionQueue?: unknown;
   deadLetters?: unknown[];
   /** Owner-scoped inspect-only Focus conflict archive, kept independent of replayable queues. */

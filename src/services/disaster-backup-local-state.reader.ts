@@ -21,6 +21,7 @@ import {
   parseLegacyRetryReviewStorageValue,
   ownerScopedLegacyRetryReviewStorageKey,
 } from './legacy-retry-review-backup.helpers';
+import { captureLegacyActionReviewForOwner } from './legacy-action-review-backup.helpers';
 import {
   filterConnectionTombstonesByVisibleProjects,
   filterTaskTombstonesByVisibleProjects,
@@ -99,6 +100,7 @@ interface DisasterBackupLocalStateParts {
   parkedTaskCache: BackupLocalState['parkedTaskCache'];
   retryQueue: unknown[];
   legacyRetryReview: unknown[];
+  legacyActionReview: BackupLocalState['legacyActionReview'];
   actionQueue: unknown;
   deadLetters: unknown[];
   focusConflictArchives: BackupLocalState['focusConflictArchives'];
@@ -163,6 +165,7 @@ export class DisasterBackupLocalStateReader {
       parkedTaskCache,
       retryQueue,
       legacyRetryReview,
+      legacyActionReview,
       deadLetterState,
       conflicts,
       externalSourcePendingLinks,
@@ -176,6 +179,7 @@ export class DisasterBackupLocalStateReader {
       this.readParkedTaskCache(ownerUserId, visibleProjectIds),
       this.readRetryQueue(ownerUserId),
       this.readLegacyRetryReview(ownerUserId),
+      this.readLegacyActionReview(ownerUserId),
       ownerUserId ? readFocusArchiveDeadLetterExportSnapshot(ownerUserId)
         : Promise.resolve({ deadLetters: [], focusConflictArchives: null, actionQueue: null }),
       this.deps.conflictStorage.getAllConflicts({ includeResolved: true }),
@@ -195,6 +199,7 @@ export class DisasterBackupLocalStateReader {
       parkedTaskCache,
       retryQueue,
       legacyRetryReview,
+      legacyActionReview,
       actionQueue,
       deadLetters,
       focusConflictArchives,
@@ -224,6 +229,7 @@ export class DisasterBackupLocalStateReader {
       parkedTaskCache: parts.parkedTaskCache,
       retryQueue: parts.retryQueue,
       legacyRetryReview: parts.legacyRetryReview,
+      legacyActionReview: parts.legacyActionReview,
       actionQueue: parts.actionQueue,
       deadLetters: parts.deadLetters,
       focusConflictArchives: parts.focusConflictArchives,
@@ -482,6 +488,11 @@ export class DisasterBackupLocalStateReader {
 
     const items = mergeRetryQueueExportItems(indexedDbItems, fallbackItems, ownerUserId);
     return applyRetryQueueUnknownOutcomeFences(items, ownerUserId);
+  }
+
+  private readLegacyActionReview(ownerUserId: string | null): unknown {
+    if (!ownerUserId || typeof localStorage === 'undefined') return undefined;
+    return captureLegacyActionReviewForOwner(ownerUserId);
   }
 
   private readLegacyRetryReview(ownerUserId: string | null): unknown[] {

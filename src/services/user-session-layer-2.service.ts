@@ -14,6 +14,7 @@ import {
 import type { ResumeRecoveryProbe } from './sync-coordinator.service';
 import type { SupabaseClient } from '@supabase/supabase-js';
 
+import { assertActionQueueReviewWipePreflight } from './action-queue-review-wipe-preflight.helpers';
 import { UserSessionLayer1 } from './user-session-layer-1.service';
 import { GUEST_DATA_STORAGE_KEY, type BackgroundSyncProbeStageResult, type BackgroundWatermarkProbeResult, type ProjectListMetadataPrimeManifestResult, type ProjectListMetadataQueryResult, type ProjectListMetadataRow, type SessionGuardContext } from './user-session-base.service';
 
@@ -39,6 +40,7 @@ export abstract class UserSessionLayer2 extends UserSessionLayer1 {
    * 登出流程中应在 setCurrentUser(null) 之后调用；会话级 realtime teardown 由前一阶段负责。
    */
   async clearAllLocalData(userId?: string): Promise<void> {
+    assertActionQueueReviewWipePreflight();
     this.logger.info('执行完整的本地数据清理', { userId });
 
     await this.discardPendingDockSnapshotPersist();
@@ -48,6 +50,7 @@ export abstract class UserSessionLayer2 extends UserSessionLayer1 {
     this.conflictStorage.clearAllFallbackStorage();
     await this.clearSupabaseSessionArtifacts();
     await this.clearIndexedDatabasesForFullWipe();
+    assertActionQueueReviewWipePreflight();
 
     this.logger.info('本地数据清理完成');
   }

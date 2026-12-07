@@ -1,0 +1,80 @@
+{
+  "scope": "user-corrected mobile Flow layout and size ONLY",
+  "date": "2026-12-07T07:04:33.663049+00:00",
+  "baseHead": "0fef9fd5334801333b45d0091bdcd5979d914c66",
+  "supersedes": "docs/audits/2026-12-07-mobile-task-detail-layout-local-receipt.json",
+  "userDecision": "Preserve original styling and direct actions, change layout and size only. Remove prior primary-action/progressive-disclosure design.",
+  "changes": [
+    "Original colored outline tokens/fieldset/direct event handlers kept",
+    "Empty planning summary omitted",
+    "Five actions equally sized in one row,36px high at390px fixture",
+    "Navigation face restored30px high with separate44px transparent hit target",
+    "Drawer boundary/intrinsic height repairs preserved",
+    "Desktop template unchanged; detail TS back to base; no new interaction state"
+  ],
+  "files": [
+    {
+      "path": "src/app/features/flow/components/flow-task-detail.component.html",
+      "sha256": "f1edd82aac4b42d5d6a79ff9c3cee9330c52300f8f17eac4b3bdeac36dc87394"
+    },
+    {
+      "path": "src/app/features/flow/components/flow-toolbar.component.ts",
+      "sha256": "e706242d5d48d01d8e377bf7fcf0a5f2bcfc7ff7e443a91e919c23a1e5affd09"
+    },
+    {
+      "path": "src/app/dev-preview/demo-flow-controls-preview.component.spec.ts",
+      "sha256": "ad5ec5cca5ac37f348d6f66fb5d7030fe9ebb87f42433386887024d5dd4dcd0b"
+    },
+    {
+      "path": "src/app/dev-preview/demo-flow-detail-preview.component.ts",
+      "sha256": "a1d0952754f4977922586d639d32cefcf4c449848ddd68d95c89a1cce7ac1ffc"
+    },
+    {
+      "path": "src/app/dev-preview/demo-flow-detail-preview.component.spec.ts",
+      "sha256": "6aa38a2ae1b9f0bf15f9a9dbc1977cc34795ff7523f795cf82892821cc3c9958"
+    },
+    {
+      "path": "src/app/dev-preview/demo-preview-registry.ts",
+      "sha256": "6c72734dcc23200077cb880223a483d05a6d62e6c27b3249ffbb48d3ba5e5d7f"
+    },
+    {
+      "path": "docs/handbook/02-use-nanoflow/02-flow-view.md",
+      "sha256": "87fac704a2be0027ca2a8d83b064070ede46435f112186b08aafa7eed3637f82"
+    },
+    {
+      "path": "docs/context7/feature-workflows.md",
+      "sha256": "98fe0961a5460d76e37f311f05f48f8dea9ae202243304f6df02cc6c2ce06d44"
+    }
+  ],
+  "verification": {
+    "red": "tmp/mobile-original-style-red-20261207.log:3failed22passed before template correction",
+    "green": "tmp/mobile-original-style-green-20261207.log:5files114passed0failed",
+    "eslint": "tmp/mobile-original-style-eslint-20261207.log exit0",
+    "previewGuard": "tmp/mobile-original-style-preview-guard-20261207.log exit0,256scenarios,2changedcomponents",
+    "diffCheck": 0,
+    "fullTypecheck": "tmp/mobile-original-style-typecheck-final-20261207.log exit2:concurrent structure-owner spec54union narrowing; owner informed",
+    "ego": "tmp/mobile-original-style-browser-01.log;tmp/mobile-original-style-browser-05.log",
+    "observed": {
+      "drawerWidth": 390,
+      "drawerHeight": 233.6875,
+      "actionWidth": 70,
+      "actionHeight": 36,
+      "planningHeight": 64,
+      "navFaceWidth": 54,
+      "navFaceHeight": 30,
+      "navHitHeight": 44,
+      "noHorizontalOverflow": true,
+      "deleteThenCancelRetainsTask": true,
+      "transparentNavHitCallsAction": true
+    },
+    "screenshot": "tmp/mobile-original-style-dark-20261207.png",
+    "phoneAcceptance": "NOT_OBSERVED"
+  },
+  "preview": "http://127.0.0.1:4338/#/dev-preview/flow/detail-actions-mobile",
+  "resultPreview": "http://127.0.0.1:4338/#/dev-preview/flow/detail-deleted-mobile",
+  "resultRule": "Opening result initializes a fixture only. Default delete opens original confirmation; cancel preserves fixture.",
+  "CONTEXT7": "N/A local CSS/template task",
+  "productionWrites": 0,
+  "productionProof": false,
+  "released": false
+}

@@ -69,6 +69,31 @@ describe('DemoFlowControlsPreviewComponent real safe controls', () => {
     menu.click(); fixture.detectChanges();
     fixture.destroy();
   });
+  it('keeps the original compact navigation face inside a separate mobile touch target', async () => {
+    const network = vi.spyOn(globalThis, 'fetch');
+    const write = vi.spyOn(Storage.prototype, 'setItem');
+    const fixture = await render('toolbar-mobile');
+    try {
+      const navigation = fixture.nativeElement.querySelector('[data-testid="flow-mobile-navigation"]') as HTMLElement;
+      const buttons = Array.from(navigation.querySelectorAll('button'));
+      expect(buttons).toHaveLength(2);
+      for (const button of buttons) {
+        const face = button.querySelector('.flow-mobile-nav-face');
+        expect(face, 'the small visible face must not be the enlarged touch target').not.toBeNull();
+        expect(face?.classList.contains('p-1.5')).toBe(true);
+        expect(face?.classList.contains('min-h-11')).toBe(false);
+        expect(button.classList.contains('theme-toolbar-btn')).toBe(false);
+        expect(button.classList.contains('flow-mobile-nav-hit')).toBe(true);
+        expect(button.getAttribute('type')).toBe('button');
+      }
+      expect(buttons[1].textContent?.trim()).toBe('文本');
+      buttons[0].click(); fixture.detectChanges();
+      expect(fixture.componentInstance.memory.message()).toBe('已切换虚拟侧栏');
+      buttons[1].click(); fixture.detectChanges();
+      expect(fixture.componentInstance.memory.message()).toBe('返回虚拟文本视图');
+      expect(network).not.toHaveBeenCalled(); expect(write).not.toHaveBeenCalled();
+    } finally { fixture.destroy(); }
+  });
   it('clears a virtual multiple selection with the real toolbar button', async () => {
     const fixture = await render('batch-toolbar');
     const button = Array.from(fixture.nativeElement.querySelectorAll('button')).find(button => (button as HTMLElement).textContent?.includes('取消选择')) as HTMLButtonElement;

@@ -14,18 +14,39 @@ import {
   type ProjectSyncCursorEntityType,
 } from '../../state/persistence';
 
+/** 与既有 `updatedAt ? Date.getTime() : 0` 语义一致：缺值按 0，无效按 NaN。 */
+function toTimestampMs(value: string | undefined): number {
+  return value ? new Date(value).getTime() : 0;
+}
+
+/**
+ * 同 id 比较 updatedAt：时间戳相等时保留后者（LWW 语义）。
+ * 两者均可解析时用 compareProjectSyncCursor 比较真实时间（含亚毫秒），
+ * 修复同毫秒不同微秒挑错；缺值/无效沿用既有 `getTime()` 比较，不重定义 malformed 策略。
+ */
+function isAtLeastAsRecent(
+  nextUpdatedAt: string | undefined,
+  existingUpdatedAt: string | undefined,
+  entityType: ProjectSyncCursorEntityType,
+  id: string,
+): boolean {
+  const nextMs = toTimestampMs(nextUpdatedAt);
+  const existingMs = toTimestampMs(existingUpdatedAt);
+  if (!nextUpdatedAt || !existingUpdatedAt || !Number.isFinite(nextMs) || !Number.isFinite(existingMs)) {
+    return nextMs >= existingMs;
+  }
+  return compareProjectSyncCursor(
+    { updatedAt: nextUpdatedAt, entityType, id },
+    { updatedAt: existingUpdatedAt, entityType, id },
+  ) >= 0;
+}
+
 /** 按 id 去重，保留 updatedAt 最新者（时间戳相等时保留后者，LWW 语义）。 */
 export function dedupeTasksByLatest(tasks: Task[]): Task[] {
   const byId = new Map<string, Task>();
   for (const task of tasks) {
     const existing = byId.get(task.id);
-    if (!existing) {
-      byId.set(task.id, task);
-      continue;
-    }
-    const existingTs = existing.updatedAt ? new Date(existing.updatedAt).getTime() : 0;
-    const nextTs = task.updatedAt ? new Date(task.updatedAt).getTime() : 0;
-    if (nextTs >= existingTs) {
+    if (!existing || isAtLeastAsRecent(task.updatedAt, existing.updatedAt, 'task', task.id)) {
       byId.set(task.id, task);
     }
   }
@@ -37,13 +58,10 @@ export function dedupeConnectionsByLatest(connections: Connection[]): Connection
   const byId = new Map<string, Connection>();
   for (const connection of connections) {
     const existing = byId.get(connection.id);
-    if (!existing) {
-      byId.set(connection.id, connection);
-      continue;
-    }
-    const existingTs = existing.updatedAt ? new Date(existing.updatedAt).getTime() : 0;
-    const nextTs = connection.updatedAt ? new Date(connection.updatedAt).getTime() : 0;
-    if (nextTs >= existingTs) {
+    if (
+      !existing ||
+      isAtLeastAsRecent(connection.updatedAt, existing.updatedAt, 'connection', connection.id)
+    ) {
       byId.set(connection.id, connection);
     }
   }

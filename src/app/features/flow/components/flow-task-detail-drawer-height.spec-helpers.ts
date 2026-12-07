@@ -79,11 +79,11 @@ export function registerFlowTaskDetailDrawerHeightSpecs(
         getComponent().startDrawerResize(new MouseEvent('mousedown', { clientY: 300 }));
         const mouseMove = addSpy.mock.calls.find(([type]) => type === 'mousemove')?.[1] as EventListener;
 
-        mouseMove(new MouseEvent('mousemove', { clientY: 500 }));
+        mouseMove(new MouseEvent('mousemove', { buttons: 1, clientY: 500 }));
         runPendingFrame();
-        mouseMove(new MouseEvent('mousemove', { clientY: 2000 }));
+        mouseMove(new MouseEvent('mousemove', { buttons: 1, clientY: 2000 }));
         runPendingFrame();
-        mouseMove(new MouseEvent('mousemove', { clientY: -2000 }));
+        mouseMove(new MouseEvent('mousemove', { buttons: 1, clientY: -2000 }));
         runPendingFrame();
 
         expect(heightSpy).toHaveBeenNthCalledWith(1, 50);
@@ -111,7 +111,7 @@ export function registerFlowTaskDetailDrawerHeightSpecs(
       try {
         component.startDrawerResize(new MouseEvent('mousedown', { clientY: 200 }));
         const move = addSpy.mock.calls.find(([type]) => type === 'mousemove')?.[1] as EventListener;
-        move(new MouseEvent('mousemove', { clientY: 250 })); frame?.(0);
+        move(new MouseEvent('mousemove', { buttons: 1, clientY: 250 })); frame?.(0);
         expect(heightSpy).toHaveBeenCalledWith(23);
       } finally {
         (component as any).cleanupDrawerResizeListeners(); raf.mockRestore(); viewportSpy.mockRestore();

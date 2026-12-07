@@ -986,4 +986,46 @@ describe('DisasterBackupLocalStateReader', () => {
     expect(localState.dataSafety?.replayPlan.steps.map(step => step.operationId))
       .not.toContain('operation-review-owner');
   });
+
+  it('exports only the current owner raw and reports unknown/foreign evidence without payloads', async () => {
+    const rawOwner = JSON.stringify([{
+      action: { id: 'legacy-owner', operationId: 'legacy-owner-operation', type: 'update', entityType: 'task', entityId: 'task-1', payload: { task: { id: 'task-1', content: 'owner raw' } }, timestamp: 1, retryCount: 0 },
+      source: 'legacy-global-queue', capturedAt: '2026-12-07T00:00:00.000Z', ownerUserId: 'user-1',
+    }]);
+    const rawUnknown = JSON.stringify([{
+      action: { id: 'legacy-unknown', operationId: 'legacy-unknown-operation', type: 'update', entityType: 'task', entityId: 'task-2', payload: { task: { id: 'task-2', content: 'unknown raw' } }, timestamp: 1, retryCount: 0 },
+      source: 'legacy-global-queue', capturedAt: '2026-12-07T00:00:00.000Z', ownerUserId: '__legacy_unknown__',
+    }]);
+    const rawForeign = JSON.stringify([{
+      action: { id: 'legacy-foreign', operationId: 'legacy-foreign-operation', type: 'update', entityType: 'task', entityId: 'task-3', payload: { task: { id: 'task-3', content: 'foreign raw' } }, timestamp: 1, retryCount: 0 },
+      source: 'legacy-global-queue', capturedAt: '2026-12-07T00:00:00.000Z', ownerUserId: 'user-2',
+    }]);
+    localStorage.setItem('nanoflow.action-queue.legacy-review.user-1', rawOwner);
+    localStorage.setItem('nanoflow.action-queue.legacy-review.__legacy_unknown__', rawUnknown);
+    localStorage.setItem('nanoflow.action-queue.legacy-review.user-2', rawForeign);
+
+    const localState = await createReader().readLocalState('user-1', new Set(['project-1']));
+    const captured = localState.legacyActionReview as {
+      snapshots: Array<{ storageKey: string }>;
+      scope: string;
+      ownerUserId: string;
+      coverage: string;
+      verifiedAbsent: boolean;
+      unknownEvidenceCount: number;
+      foreignEvidenceCount: number;
+    };
+    const serialized = JSON.stringify(captured);
+
+    expect(localState.legacyRetryReview).toEqual([]);
+    expect(captured).toMatchObject({
+      scope: 'owner', ownerUserId: 'user-1', coverage: 'blocked', verifiedAbsent: false,
+      unknownEvidenceCount: 1, foreignEvidenceCount: 1,
+    });
+    expect(captured.snapshots.map((snapshot: { storageKey: string }) => snapshot.storageKey))
+      .toEqual(['nanoflow.action-queue.legacy-review.user-1']);
+    expect(serialized).toContain('owner raw');
+    expect(serialized).not.toContain('unknown raw');
+    expect(serialized).not.toContain('foreign raw');
+    expect(serialized).not.toContain('user-2');
+  });
 });

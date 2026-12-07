@@ -411,3 +411,13 @@ source_paths:
 
 
 启动占位尚未确认账号时，跳过快照保存不等于保存成功，同步进度应等待真实保存后再前进。暂缓状态不应反复弹出异常。保存顺序也不能倒退：旧的延迟重试不能覆盖已经保存的较新内容；若较新尝试根本没有保存成功，原有待保存内容仍需保留。这些边界已有本地候选验证，仍不代表线上发布与跨标签页验收完成。
+
+## 2026-12-07 ActionQueue 遗留证据导出
+
+逃生导出会分别保留三类只读证据：
+
+- `legacyActionReview`：当前 owner 的原始 review/归档快照，包含原始键、原始字节和 owner 归属；
+- `legacyActionReviewDeviceRecovery`：仅用于设备排查的 unknown/global 原始材料，不能当作当前账号的数据包；
+- `legacyActionReviewCoverage`：明确标记 `captured`、`verified-absent`、`incomplete` 或 `not-captured`。
+
+这些字段不会把旧记录转成当前待同步动作，也不会自动重放。恢复时只接受与包 owner 一致的证据；同 ID 的不同原始版本会保留，冲突或损坏的原始字节会进入归档，不能被静默覆盖。

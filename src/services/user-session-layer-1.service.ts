@@ -5,6 +5,10 @@ import { Project, Task } from '../models';
 import { resetFocusState } from '../state/focus-stores';
 import { pushStartupTrace } from '../utils/startup-trace';
 import { LOCAL_QUEUE_CONFIG } from './action-queue-storage.service';
+import {
+  assertActionQueueReviewWipePreflight,
+  isActionQueueReviewWipeProtectedKey,
+} from './action-queue-review-wipe-preflight.helpers';
 import { DockSnapshotPersistenceService } from './dock-snapshot-persistence.service';
 
 import {
@@ -502,6 +506,7 @@ export abstract class UserSessionLayer1 extends UserSessionBase {
 
   protected removeLocalStorageKeys(keys: readonly string[]): void {
     for (const key of keys) {
+      if (isActionQueueReviewWipeProtectedKey(key)) continue;
       try {
         localStorage.removeItem(key);
       } catch (e) {
@@ -599,7 +604,7 @@ export abstract class UserSessionLayer1 extends UserSessionBase {
   ): void {
     try {
       this.listLocalStorageKeys()
-        .filter(shouldRemove)
+        .filter(key => !isActionQueueReviewWipeProtectedKey(key) && shouldRemove(key))
         .forEach(key => localStorage.removeItem(key));
     } catch (e) {
       this.logger.warn(failureMessage, e);
@@ -651,5 +656,6 @@ export abstract class UserSessionLayer1 extends UserSessionBase {
       key => key.startsWith(`${PARKING_CONFIG.DOCK_SNAPSHOT_STORAGE_KEY}.`),
       '清理 Dock 快照影子键失败',
     );
+    assertActionQueueReviewWipePreflight();
   }
 }

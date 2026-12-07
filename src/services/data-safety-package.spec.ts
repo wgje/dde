@@ -8,6 +8,7 @@ import {
   validateDataSafetyExportPackage,
   type DataSafetyExportPackage,
 } from './data-safety-package';
+import type { LegacyActionReviewOwnerEnvelope } from './legacy-action-review-backup.helpers';
 
 type TaskRecordFixture = Record<string, unknown> & { id: string };
 
@@ -174,7 +175,8 @@ describe('data safety export package', () => {
       lastWriteExplain: base.lastWriteExplain,
     });
 
-    expect(validateDataSafetyExportPackage(pkg).valid).toBe(true);
+    const validation = validateDataSafetyExportPackage(pkg);
+    expect(validation.valid).toBe(true);
     expect(pkg.localState.legacyRetryReview).toEqual([reviewItem]);
     expect(pkg.integrity.tableCounts.legacyRetryReview).toBe(1);
     expect(pkg.replayPlan.steps.map(step => step.operationId)).not.toContain('operation-review-1');
@@ -184,6 +186,70 @@ describe('data safety export package', () => {
     expect(validateDataSafetyExportPackage(wrongOwner).errors).toContain(
       'localState.legacyRetryReview[0].ownerUserId must match ownerUserId',
     );
+  });
+
+  it('keeps damaged owner ActionQueue review raw inspect-only without changing replay or queue behavior', () => {
+    const base = makePackage();
+    const legacyActionReview: LegacyActionReviewOwnerEnvelope = {
+      schemaVersion: 1,
+      scope: 'owner',
+      ownerUserId: 'user-1',
+      capturedAt: '2026-12-07T00:00:00.000Z',
+      coverage: 'blocked',
+      verifiedAbsent: false,
+      unknownEvidenceCount: 1,
+      foreignEvidenceCount: 1,
+      snapshots: [{
+        storageKey: 'nanoflow.action-queue.legacy-review.user-1',
+        ownerUserId: 'user-1',
+        kind: 'review',
+        rawValue: '{damaged-raw',
+        state: 'damaged',
+      }],
+    };
+    const pkg = buildDataSafetyExportPackage({
+      exportedAt: base.exportedAt,
+      ownerUserId: base.ownerUserId,
+      app: base.app,
+      localData: base.localData,
+      localState: { ...base.localState, legacyActionReview },
+      syncSnapshot: base.syncSnapshot,
+      replayLog: base.replayLog,
+      lastWriteExplain: base.lastWriteExplain,
+    });
+
+    expect(validateDataSafetyExportPackage(pkg).valid).toBe(true);
+    expect(pkg.localState.legacyActionReview?.snapshots[0].rawValue).toBe('{damaged-raw');
+    expect(pkg.integrity.tableCounts.legacyActionReview).toBe(1);
+    expect(pkg.localState.actionQueue).toEqual(base.localState.actionQueue);
+    expect(pkg.localState.legacyRetryReview).toEqual([]);
+  });
+
+  it('binds ActionQueue review validation to the package owner and rejects foreign/unknown raw', () => {
+    const base = makePackage();
+    const valid = {
+      schemaVersion: 1,
+      scope: 'owner',
+      ownerUserId: 'user-1',
+      capturedAt: '2026-12-07T00:00:00.000Z',
+      coverage: 'complete',
+      verifiedAbsent: true,
+      unknownEvidenceCount: 0,
+      foreignEvidenceCount: 0,
+      snapshots: [],
+    };
+    const build = (legacyActionReview: unknown) => buildDataSafetyExportPackage({
+      exportedAt: base.exportedAt, ownerUserId: base.ownerUserId, app: base.app,
+      localData: base.localData, localState: { ...base.localState, legacyActionReview: legacyActionReview as never },
+      syncSnapshot: base.syncSnapshot, replayLog: base.replayLog, lastWriteExplain: base.lastWriteExplain,
+    });
+    expect(validateDataSafetyExportPackage(build(valid)).valid).toBe(true);
+    expect(validateDataSafetyExportPackage(build({ ...valid, ownerUserId: 'user-2' })).errors)
+      .toContain('localState.legacyActionReview is invalid: legacy ActionQueue owner review envelope is malformed');
+    expect(validateDataSafetyExportPackage(build({ ...valid, verifiedAbsent: false })).errors)
+      .toContain('localState.legacyActionReview is invalid: legacy ActionQueue owner review absence receipt is inconsistent');
+    expect(validateDataSafetyExportPackage(build({ ...valid, snapshots: [{ rawValue: 'raw' }] })).errors)
+      .toContain('localState.legacyActionReview is invalid: legacy ActionQueue review snapshot is malformed');
   });
 
   it('rejects invalid import packages before restore', () => {

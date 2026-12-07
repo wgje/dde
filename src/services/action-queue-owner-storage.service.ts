@@ -18,7 +18,10 @@ import {
   type QueueRetryError,
 } from './action-queue-storage.helpers';
 import type { ActionQueueOwnerStorageRuntime, QueueSnapshot } from './action-queue-owner-storage.types';
-import { ActionQueueOwnerStorageLegacyQuarantine } from './action-queue-owner-storage-legacy-quarantine.helper';
+import {
+  ActionQueueOwnerStorageLegacyQuarantine,
+  LegacyQuarantineFailedError,
+} from './action-queue-owner-storage-legacy-quarantine.helper';
 import {
   shouldKeepAfterProjectDeleteSettlement,
 } from './action-queue-owner-storage-failed-settlement.helpers';
@@ -52,6 +55,7 @@ import {
 import {
   clearLegacyGlobalStorageForLocalOwner,
   readOwnerDeadLetterSnapshotFromLocalStorage,
+  readOwnerDeadLetterSnapshotStrictForEvidence,
   readOwnerQueueSnapshotFromLocalStorage,
   writeOwnerScopedLocalStorageValue,
 } from './action-queue-owner-storage-local-helpers';
@@ -70,7 +74,7 @@ export class ActionQueueOwnerStorageService {
     getCurrentOwnerUserId: () => this.getCurrentOwnerUserId(),
     getScopedStorageKey: (baseKey, ownerUserId) => this.getScopedStorageKey(baseKey, ownerUserId),
     readDeadLetterSnapshotFromLocalStorage: ownerUserId =>
-      this.readDeadLetterSnapshotFromLocalStorage(ownerUserId),
+      this.readDeadLetterSnapshotStrictForEvidence(ownerUserId),
     readScopedDeadLetterQueueFromStorage: () => this.readScopedDeadLetterQueueFromStorage(),
     saveDeadLetterSnapshotForOwner: (ownerUserId, queue) =>
       this.saveDeadLetterSnapshotForOwner(ownerUserId, queue),
@@ -168,9 +172,6 @@ export class ActionQueueOwnerStorageService {
 
     try {
       storage.removeItem(this.getScopedStorageKey(LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY, ownerUserId));
-      if (ownerUserId === AUTH_CONFIG.LOCAL_MODE_USER_ID) {
-        storage.removeItem(LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY);
-      }
     } catch (error) {
       this.logger.warn('清理失效的 localStorage 队列快照失败', { ownerUserId, error });
     }
@@ -433,12 +434,16 @@ export class ActionQueueOwnerStorageService {
     if (this.stagingRuntimes.has(runtime)) return null;
 
     if (baseKey === LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY) {
-      this.legacyQuarantine.quarantineLegacyQueueStorageValue(legacyValue, baseKey, runtime);
+      if (!this.legacyQuarantine.quarantineLegacyQueueStorageValue(legacyValue, baseKey, runtime)) {
+        throw new LegacyQuarantineFailedError(baseKey, new Error('legacy queue quarantine failed'));
+      }
       return null;
     }
 
     if (baseKey === LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY) {
-      this.legacyQuarantine.quarantineLegacyDeadLetterStorageValue(legacyValue, baseKey, runtime);
+      if (!this.legacyQuarantine.quarantineLegacyDeadLetterStorageValue(legacyValue, baseKey, runtime)) {
+        throw new LegacyQuarantineFailedError(baseKey, new Error('legacy dead-letter quarantine failed'));
+      }
       return null;
     }
 
@@ -451,11 +456,13 @@ export class ActionQueueOwnerStorageService {
   ): Promise<QueuedAction[] | null> {
     const queue = await this.queueBackup.restoreQueue(ownerUserId, (legacyItems) => {
       if (this.stagingRuntimes.has(runtime)) return;
-      this.legacyQuarantine.quarantineLegacyQueueForReview(
+      if (!this.legacyQuarantine.quarantineLegacyQueueForReview(
         legacyItems.map((item) => item.action),
         'legacy-idb-backup',
         runtime,
-      );
+      )) {
+        throw new Error('legacy IndexedDB queue quarantine failed');
+      }
     });
     return queue ? normalizeQueueForOutbox(queue) : null;
   }
@@ -468,11 +475,13 @@ export class ActionQueueOwnerStorageService {
     }
     const snapshot = await restoreSnapshot(ownerUserId, legacyItems => {
       if (this.stagingRuntimes.has(runtime)) return;
-      this.legacyQuarantine.quarantineLegacyQueueForReview(
+      if (!this.legacyQuarantine.quarantineLegacyQueueForReview(
         legacyItems.map(item => item.action),
         'legacy-idb-backup',
         runtime,
-      );
+      )) {
+        throw new Error('legacy IndexedDB queue quarantine failed');
+      }
     });
     return snapshot ? { ...snapshot, actions: normalizeQueueForOutbox(snapshot.actions) } : null;
   }
@@ -634,71 +643,66 @@ export class ActionQueueOwnerStorageService {
     restoreGeneration: number, restoreOwnerUserId: string,
     getCurrentRestoreGeneration: () => number, runtime: ActionQueueOwnerStorageRuntime, persistRestoredSnapshot = true,
   ): Promise<OwnerStorageRestoreOutcome> {
-    let localSnapshotCorrupt = false;
-    if (getAccessibleLocalStorage()) {
-      let saved: string | null;
-      try {
-        saved = this.loadScopedOrLegacyStorage(LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY, runtime);
-      } catch (error) {
-        // Storage access failures are I/O failures, not malformed dead-letter
-        // evidence. Continue with durable recovery without freezing writes.
-        this.logger.warn('Failed to read dead letter queue storage; IndexedDB backup restore will still be attempted', {
-          error,
-        });
-        return this.restoreDeadLetterBackupIntoRuntime(
-          restoreGeneration, restoreOwnerUserId, getCurrentRestoreGeneration, runtime, false,
-          persistRestoredSnapshot,
-        );
+    if (!getAccessibleLocalStorage()) return this.restoreDeadLetterBackup(runtime, restoreGeneration,
+      restoreOwnerUserId, getCurrentRestoreGeneration, persistRestoredSnapshot);
+
+    let saved: string | null;
+    try {
+      saved = this.loadScopedOrLegacyStorage(LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY, runtime);
+    } catch (error) {
+      if (error instanceof LegacyQuarantineFailedError) {
+        this.logger.warn('legacy dead-letter quarantine failed; freezing writes and retaining raw storage', { error });
+        runtime.freezeQueueWrites('storage_failure');
+        runtime.triggerStorageFailureEscapeMode();
+        return Promise.resolve('failed');
       }
-      if (!saved) {
-        return this.restoreDeadLetterBackupIntoRuntime(
-          restoreGeneration, restoreOwnerUserId, getCurrentRestoreGeneration, runtime, false,
-          persistRestoredSnapshot,
-        );
-      }
-      let queue: DeadLetterItem[];
-      try {
-        queue = JSON.parse(saved) as DeadLetterItem[];
-      } catch (error) {
-        // Only an actually-read invalid payload is corruption evidence.
-        localSnapshotCorrupt = true;
-        this.logger.warn('Failed to parse dead letter queue from storage; IndexedDB backup restore will still be attempted', {
-          error,
-        });
-        return this.restoreDeadLetterBackupIntoRuntime(
-          restoreGeneration, restoreOwnerUserId, getCurrentRestoreGeneration, runtime, true,
-          persistRestoredSnapshot,
-        );
-      }
-      if (!Array.isArray(queue)) {
-        localSnapshotCorrupt = true;
-        return this.restoreDeadLetterBackupIntoRuntime(
-          restoreGeneration, restoreOwnerUserId, getCurrentRestoreGeneration, runtime, true,
-          persistRestoredSnapshot,
-        );
-      }
-      if (!this.hasArchivedFocusConflictFilter()) {
-        return Promise.resolve(this.publishLoadedDeadLetters(queue, runtime, persistRestoredSnapshot));
-      }
-      return this.loadAndPublishArchivedDeadLetters(
-        queue, restoreOwnerUserId, restoreGeneration, getCurrentRestoreGeneration,
-        runtime, persistRestoredSnapshot,
+      this.logger.warn('Failed to read dead letter queue storage; IndexedDB backup restore will still be attempted', { error });
+      return this.restoreDeadLetterBackupIntoRuntime(
+        restoreGeneration, restoreOwnerUserId, getCurrentRestoreGeneration, runtime, false,
+        persistRestoredSnapshot,
       );
     }
+    if (saved === null) return this.restoreDeadLetterBackup(runtime, restoreGeneration,
+      restoreOwnerUserId, getCurrentRestoreGeneration, persistRestoredSnapshot);
+
+    let queue: DeadLetterItem[];
+    try {
+      const parsed = JSON.parse(saved) as unknown;
+      if (!Array.isArray(parsed)) throw new Error('dead letter queue snapshot is not an array');
+      queue = parsed as DeadLetterItem[];
+    } catch (error) {
+      this.logger.warn('Failed to parse dead letter queue from storage; IndexedDB backup restore will still be attempted', { error });
+      return this.restoreDeadLetterBackupIntoRuntime(
+        restoreGeneration, restoreOwnerUserId, getCurrentRestoreGeneration, runtime, true,
+        persistRestoredSnapshot,
+      );
+    }
+    if (!this.hasArchivedFocusConflictFilter()) {
+      return Promise.resolve(this.publishLoadedDeadLetters(queue, runtime, persistRestoredSnapshot));
+    }
+    return this.loadAndPublishArchivedDeadLetters(
+      queue, restoreOwnerUserId, restoreGeneration, getCurrentRestoreGeneration,
+      runtime, persistRestoredSnapshot,
+    );
+  }
+
+  private restoreDeadLetterBackup(
+    runtime: ActionQueueOwnerStorageRuntime,
+    restoreGeneration: number,
+    restoreOwnerUserId: string,
+    getCurrentRestoreGeneration: () => number,
+    persistRestoredSnapshot: boolean,
+  ): Promise<OwnerStorageRestoreOutcome> {
     return this.restoreDeadLetterBackupIntoRuntime(
-      restoreGeneration,
-      restoreOwnerUserId,
-      getCurrentRestoreGeneration,
-      runtime,
-      localSnapshotCorrupt,
+      restoreGeneration, restoreOwnerUserId, getCurrentRestoreGeneration, runtime, false,
       persistRestoredSnapshot,
     );
   }
+
   private hasArchivedFocusConflictFilter(): boolean {
-    const filter = (this.queueBackup as QueueBackupService & {
+    return typeof (this.queueBackup as QueueBackupService & {
       filterArchivedFocusConflictDeadLetters?: unknown;
-    }).filterArchivedFocusConflictDeadLetters;
-    return typeof filter === 'function';
+    }).filterArchivedFocusConflictDeadLetters === 'function';
   }
 
   private async filterArchivedFocusConflictDeadLetters(
@@ -706,10 +710,7 @@ export class ActionQueueOwnerStorageService {
     items: DeadLetterItem[],
   ): Promise<DeadLetterItem[]> {
     const filter = (this.queueBackup as QueueBackupService & {
-      filterArchivedFocusConflictDeadLetters?: (
-        owner: string,
-        values: DeadLetterItem[],
-      ) => Promise<DeadLetterItem[] | null>;
+      filterArchivedFocusConflictDeadLetters?: (owner: string, values: DeadLetterItem[]) => Promise<DeadLetterItem[] | null>;
     }).filterArchivedFocusConflictDeadLetters;
     if (typeof filter !== 'function') return items;
     return (await filter.call(this.queueBackup, ownerUserId, items)) ?? items;
@@ -726,7 +727,6 @@ export class ActionQueueOwnerStorageService {
       return this.publishLoadedDeadLetters(filtered, runtime, persistRestoredSnapshot);
     } catch (error) {
       if (!this.isDeadLetterRestoreCurrent(ownerUserId, restoreGeneration, getCurrentRestoreGeneration)) return 'stale';
-      // Archive lookup failure must not hide the source dead-letter material.
       this.logger.warn('读取 Focus 冲突归档失败，保留原始本地死信', { error });
       return this.publishLoadedDeadLetters(queue, runtime, persistRestoredSnapshot);
     }
@@ -875,6 +875,15 @@ export class ActionQueueOwnerStorageService {
 
   private readDeadLetterSnapshotFromLocalStorage(ownerUserId: string): DeadLetterItem[] {
     return readOwnerDeadLetterSnapshotFromLocalStorage({
+      ownerUserId,
+      getScopedStorageKey: (baseKey, scopedOwnerUserId) =>
+        this.getScopedStorageKey(baseKey, scopedOwnerUserId),
+      logger: this.logger,
+    });
+  }
+
+  private readDeadLetterSnapshotStrictForEvidence(ownerUserId: string): DeadLetterItem[] {
+    return readOwnerDeadLetterSnapshotStrictForEvidence({
       ownerUserId,
       getScopedStorageKey: (baseKey, scopedOwnerUserId) =>
         this.getScopedStorageKey(baseKey, scopedOwnerUserId),

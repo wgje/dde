@@ -1,7 +1,9 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { DestroyRef } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 
+import { RetryQueueService } from '../../app/core/services/sync/retry-queue.service';
+import { readActiveLocalBackupUiRestoreWriters } from '../../services/local-backup-ui-restore-writer-quiescence-tracker';
 import { TaskOperationService } from '../../services/task-operation.service';
 import { LayoutService } from '../../services/layout.service';
 import { ToastService } from '../../services/toast.service';
@@ -100,6 +102,10 @@ describe('浮动任务树 (Floating Task Tree)', () => {
       handleTaskStatusChange: vi.fn(),
       handleTaskSoftDelete: vi.fn(),
     };
+    const mockRetryQueue = {
+      persistNow: vi.fn(async () => true),
+      closeStorageConnections: vi.fn(async () => undefined),
+    };
 
     TestBed.configureTestingModule({
       providers: [
@@ -117,10 +123,17 @@ describe('浮动任务树 (Floating Task Tree)', () => {
         { provide: ProjectStateService, useValue: mockProjectState },
         { provide: TaskRecordTrackingService, useValue: mockRecorder },
         { provide: ParkingService, useValue: mockParkingService },
+        { provide: RetryQueueService, useValue: mockRetryQueue },
       ],
     });
 
     service = TestBed.inject(TaskOperationService);
+  });
+
+  afterEach(() => {
+    expect(readActiveLocalBackupUiRestoreWriters('local-user')).toEqual([]);
+    TestBed.resetTestingModule();
+    expect(readActiveLocalBackupUiRestoreWriters('local-user')).toEqual([]);
   });
 
   describe('待分配区内创建树结构', () => {

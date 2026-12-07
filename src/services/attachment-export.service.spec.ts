@@ -30,6 +30,7 @@ import { ToastService } from './toast.service';
 import { Project, Task, Attachment } from '../models';
 import { VirusScanService } from './virus-scan.service';
 import { SCAN_STATUS } from '../config/virus-scan.config';
+import { extractAttachmentItemsFromZip } from './attachment-import-zip.helpers';
 
 describe('AttachmentExportService', () => {
   let service: AttachmentExportService;
@@ -225,6 +226,189 @@ describe('AttachmentExportService', () => {
       expect(att?.taskIds).toContain('task-2');
     });
 
+    it('keeps distinct storage generations while preserving same-generation reference dedupe', async () => {
+      const generationA = '11111111-1111-4111-8111-111111111111';
+      const generationB = '22222222-2222-4222-8222-222222222222';
+      const oldIncarnation = createAttachment({
+        id: 'replaced-att',
+        name: 'report.pdf',
+        url: 'https://example.com/old.pdf',
+        storageGeneration: generationA,
+      });
+      const currentIncarnation = createAttachment({
+        id: 'replaced-att',
+        name: 'report.pdf',
+        url: 'https://example.com/current.pdf',
+        storageGeneration: generationB,
+      });
+      const sharedCurrentIncarnation = createAttachment({
+        id: 'replaced-att',
+        name: 'report.pdf',
+        url: 'https://example.com/current.pdf',
+        storageGeneration: generationB,
+      });
+      const project = createProject({
+        tasks: [
+          { id: 'task-old', attachments: [oldIncarnation] },
+          { id: 'task-current', attachments: [currentIncarnation] },
+          { id: 'task-current-reused', attachments: [sharedCurrentIncarnation] },
+        ],
+      });
+
+      mockSuccessfulFetch();
+
+      const result = await service.exportAttachments([project]);
+
+      expect(result.success).toBe(true);
+      expect(result.manifest?.totalAttachments).toBe(2);
+      expect(result.manifest?.attachments.map(entry => entry.storageGeneration))
+        .toEqual([generationA, generationB]);
+      expect(result.manifest?.attachments.map(entry => entry.bundlePath)).toEqual([
+        `attachments/replaced-att--${generationA}.pdf`,
+        `attachments/replaced-att--${generationB}.pdf`,
+      ]);
+      expect(result.manifest?.attachments[1].taskIds)
+        .toEqual(['task-current', 'task-current-reused']);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+    });
+
+    it('roundtrips export ZIP bytes through the real import parser without collapsing generations', async () => {
+      const generationA = '11111111-1111-4111-8111-111111111111';
+      const generationB = '22222222-2222-4222-8222-222222222222';
+      const oldIncarnation = createAttachment({
+        id: 'replaced-att',
+        name: 'report.txt',
+        url: 'https://example.com/old.txt',
+        storageGeneration: generationA,
+        size: 3,
+        mimeType: 'text/plain',
+      });
+      const currentIncarnation = createAttachment({
+        id: 'replaced-att',
+        name: 'report.txt',
+        url: 'https://example.com/current.txt',
+        storageGeneration: generationB,
+        size: 3,
+        mimeType: 'text/plain',
+      });
+      const project = createProject({
+        tasks: [
+          { id: 'task-old', attachments: [oldIncarnation] },
+          { id: 'task-current', attachments: [currentIncarnation] },
+        ],
+      });
+      let fetchCall = 0;
+      fetchSpy.mockImplementation(async () => {
+        const content = fetchCall++ === 0 ? 'old' : 'new';
+        return {
+          ok: true,
+          blob: async () => new Blob([content], { type: 'text/plain' }),
+        } as Response;
+      });
+
+      const exported = await service.exportAttachments([project]);
+      expect(exported.success).toBe(true);
+      expect(exported.blob).toBeDefined();
+
+      const items = await extractAttachmentItemsFromZip(
+        await exported.blob!.arrayBuffer(),
+        new Map(),
+        {
+          limits: {
+            maxEntries: 500,
+            maxEntryUncompressedBytes: 100 * 1024 * 1024,
+            maxTotalUncompressedBytes: 100 * 1024 * 1024,
+          },
+          logger: mockLogger.category(),
+        },
+      );
+
+      expect(items.map(item => item.taskId)).toEqual(['task-old', 'task-current']);
+      expect(items.map(item => item.zipPath)).toEqual([
+        `attachments/replaced-att--${generationA}.txt`,
+        `attachments/replaced-att--${generationB}.txt`,
+      ]);
+      expect(await items[0]!.data!.text()).toBe('old');
+      expect(await items[1]!.data!.text()).toBe('new');
+    });
+
+    it('preserves case-sensitive generation paths and rejects invalid or legacy-colliding generations', async () => {
+      const uppercaseGeneration = 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA';
+      const lowercaseGeneration = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+      const oldLegacy = createAttachment({
+        id: 'legacy-att',
+        name: 'legacy.txt',
+        url: 'https://example.com/legacy.txt',
+      });
+      const generatedLegacyId = createAttachment({
+        id: 'legacy-att--ffffffff-ffff-4fff-8fff-ffffffffffff',
+        name: 'generated.txt',
+        url: 'https://example.com/generated.txt',
+      });
+      const uppercaseIncarnation = createAttachment({
+        id: 'case-att',
+        name: 'case.txt',
+        url: 'https://example.com/upper.txt',
+        storageGeneration: uppercaseGeneration,
+      });
+      const lowercaseIncarnation = createAttachment({
+        id: 'case-att',
+        name: 'case.txt',
+        url: 'https://example.com/lower.txt',
+        storageGeneration: lowercaseGeneration,
+      });
+      const project = createProject({
+        tasks: [
+          { id: 'task-legacy', attachments: [oldLegacy] },
+          { id: 'task-generated', attachments: [generatedLegacyId] },
+          { id: 'task-upper', attachments: [uppercaseIncarnation] },
+          { id: 'task-lower', attachments: [lowercaseIncarnation] },
+        ],
+      });
+      mockSuccessfulFetch();
+
+      const result = await service.exportAttachments([project]);
+
+      expect(result.success).toBe(true);
+      expect(result.manifest?.attachments.map(entry => entry.bundlePath)).toEqual([
+        'attachments/legacy-att.txt',
+        'attachments/legacy-att--ffffffff-ffff-4fff-8fff-ffffffffffff.txt',
+        `attachments/case-att--${uppercaseGeneration}.txt`,
+        `attachments/case-att--${lowercaseGeneration}.txt`,
+      ]);
+    });
+
+    it('fails closed before download when a non-legacy generation does not match the actual path contract', async () => {
+      const project = createProject({
+        tasks: [{
+          attachments: [createAttachment({
+            id: 'invalid-generation',
+            name: 'invalid.txt',
+            url: 'https://example.com/invalid.txt',
+            storageGeneration: 'not-a-generation',
+          })],
+        }],
+      });
+
+      const result = await service.exportAttachments([project]);
+
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('Invalid attachment storage generation');
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it('rejects a manifest generation outside the actual storage path contract before import work', async () => {
+      const exported = await service.exportAttachments([createProject({
+        tasks: [{ attachments: [{
+          id: 'invalid-source', type: 'file', name: 'invalid.txt', url: 'https://example.com/invalid.txt',
+          storageGeneration: 'not-a-generation', mimeType: 'text/plain', size: 3,
+          createdAt: '2026-01-01T00:00:00.000Z',
+        } as Attachment] }],
+      })]);
+      expect(exported.success).toBe(false);
+      expect(exported.error).toContain('Invalid attachment storage generation');
+      expect(exported.blob).toBeUndefined();
+    });
     it('共享附件的 taskIds 与 projectIds 应按引用位置保持配对', async () => {
       const sharedAtt = createAttachment({ id: 'shared-att' });
       const projectA = createProject({

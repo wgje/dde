@@ -238,7 +238,11 @@ export function registerDataSafetyRestoreRollbackSpecs(): void {
     const result = await restoreDataSafetyPackageToIndexedDb(db, pkg);
 
     expect(result.success).toBe(false);
-    expect(result.errors).toEqual([expect.stringContaining('restore marker ownership lost')]);
+    expect(result.errors).toEqual(expect.arrayContaining([
+      expect.stringContaining('restore marker ownership lost'),
+    ]));
+    expect(result.errors.every(message => message.includes('restore marker ownership lost')
+      || message.includes('rollback skipped'))).toBe(true);
     expect(localStorage.getItem(markerKey)).toBe(newerMarkerRaw);
   });
 

@@ -111,6 +111,34 @@ describe('owner-scoped archived project deadletter retry across instances', () =
     expect(exported.focusConflictArchives.projectResolutions[0].item.action.id).toBe(failed.action.id);
     expect(exported.focusConflictArchives.projectResolutions[0].item.action.operationId).toBe(failed.action.operationId);
   });
+
+  it('exports owner-safe review separately and leaves unknown/global raw only in device recovery scope', async () => {
+    const b = openTab();
+    const ownerRaw = JSON.stringify([{
+      action: { id: 'review-owner', operationId: 'review-owner-op', type: 'update', entityType: 'task', entityId: 'task-owner', payload: { task: { id: 'task-owner', content: 'owner review' } }, timestamp: 1, retryCount: 0 },
+      source: 'legacy-global-queue', capturedAt: '2026-12-07T00:00:00.000Z', ownerUserId: owner,
+    }]);
+    const foreignRaw = JSON.stringify([{
+      action: { id: 'review-foreign', operationId: 'review-foreign-op', type: 'update', entityType: 'task', entityId: 'task-foreign', payload: { task: { id: 'task-foreign', content: 'foreign secret' } }, timestamp: 1, retryCount: 0 },
+      source: 'legacy-global-queue', capturedAt: '2026-12-07T00:00:00.000Z', ownerUserId: 'owner-b',
+    }]);
+    localStorage.setItem('nanoflow.action-queue.legacy-review.' + owner, ownerRaw);
+    localStorage.setItem('nanoflow.action-queue.legacy-review.owner-b', foreignRaw);
+    localStorage.setItem('nanoflow.action-queue.legacy-review.__legacy_unknown__', '{damaged-unknown');
+
+    const json = await b.storage.exportPendingActionsWithArchivesAsJson();
+    const exported = JSON.parse(json);
+
+    expect(exported.legacyActionReview).toMatchObject({ scope: 'owner', ownerUserId: owner, coverage: 'blocked' });
+    expect(exported.legacyActionReview.snapshots[0].rawValue).toBe(ownerRaw);
+    expect(exported.legacyActionReviewDeviceRecovery).toMatchObject({ scope: 'inspect-only-device' });
+    expect(exported.legacyActionReviewDeviceRecovery.snapshots[0].rawValue).toBe('{damaged-unknown');
+    expect(exported.legacyActionReviewCoverage).toBe('incomplete');
+    expect(json).not.toContain('foreign secret');
+    expect(json).not.toContain('owner-b');
+    expect(() => parseActionQueueEscapeExportJson(json, owner)).not.toThrow();
+    expect(() => parseActionQueueEscapeExportJson(json, 'owner-b')).toThrow(/owner/i);
+  });
   it('rechecks an archive committed after preparation before the pending write in the same transaction', async () => {
     const a = openTab(), b = openTab(), failed = failedSource(); await seed(a, b, failed);
     const record = await archiveRecord(failed), transaction = IDBDatabase.prototype.transaction;

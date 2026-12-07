@@ -784,6 +784,7 @@ export function registerActionQueueStoragePureHelperSpecs(
         legacyRetryReview: [],
         conflicts: [],
         recoveryCoverage: 'queue-materials-only',
+        legacyActionReviewCoverage: 'not-captured',
       });
     });
 
@@ -807,12 +808,63 @@ export function registerActionQueueStoragePureHelperSpecs(
       });
       const parsed = JSON.parse(json) as {
         legacyRetryReview: unknown[]; conflicts: unknown[]; recoveryCoverage: string;
+        legacyActionReviewCoverage: string;
       };
 
       expect(parsed.legacyRetryReview).toEqual([review]);
       expect(parsed.conflicts).toEqual([conflict]);
       expect(parsed.recoveryCoverage).toBe('queue-materials-and-evidence');
     });
+    it('keeps device-only unknown ActionQueue raw separate from owner evidence and never installs it as owner review', () => {
+      const ownerReview = {
+        schemaVersion: 1,
+        scope: 'owner',
+        ownerUserId: 'user-a',
+        capturedAt: '2026-12-01T00:00:00.000Z',
+        coverage: 'blocked',
+        verifiedAbsent: false,
+        unknownEvidenceCount: 1,
+        foreignEvidenceCount: 0,
+        snapshots: [],
+      };
+      const deviceRecovery = {
+        schemaVersion: 1,
+        scope: 'inspect-only-device',
+        capturedAt: '2026-12-01T00:00:00.000Z',
+        coverage: 'complete',
+        verifiedAbsent: false,
+        foreignEvidenceCount: 0,
+        snapshots: [{
+          storageKey: 'nanoflow.action-queue.legacy-review.__legacy_unknown__',
+          ownerUserId: '__legacy_unknown__',
+          kind: 'review',
+          rawValue: '{damaged-unknown',
+          state: 'damaged',
+        }],
+      };
+      const json = buildActionQueueEscapeExportJson({
+        exportedAt: '2026-12-01T00:00:00.000Z',
+        ownerUserId: 'user-a',
+        pendingActions: [],
+        deadLetterQueue: [],
+        frozenState: false,
+        freezeReason: null,
+        legacyActionReview: ownerReview as never,
+        legacyActionReviewDeviceRecovery: deviceRecovery as never,
+        legacyActionReviewCoverage: 'incomplete',
+      });
+      const parsed = JSON.parse(json) as {
+        legacyActionReview: { scope: string; ownerUserId: string };
+        legacyActionReviewDeviceRecovery: { scope: string; snapshots: Array<{ rawValue: string }> };
+        legacyActionReviewCoverage: string;
+      };
+
+      expect(parsed.legacyActionReview).toMatchObject({ scope: 'owner', ownerUserId: 'user-a' });
+      expect(parsed.legacyActionReviewDeviceRecovery).toMatchObject({ scope: 'inspect-only-device' });
+      expect(parsed.legacyActionReviewDeviceRecovery.snapshots[0].rawValue).toBe('{damaged-unknown');
+      expect(parsed.legacyActionReviewCoverage).toBe('incomplete');
+    });
+
     it('builds filesystem-safe escape export filenames', () => {
       expect(buildActionQueueEscapeExportFilename('2026-06-15T01:02:03.000Z'))
         .toBe('nanoflow-pending-sync-2026-06-15T01-02-03.json');

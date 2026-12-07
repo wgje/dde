@@ -1,3 +1,4 @@
+import { TaskDetailResizeController, measureTaskDetailResizeContentHeight } from './flow-task-detail-resize.controller';
 import { projectVisibleTaskHierarchy } from '../../../../utils/task-visible-hierarchy';
 import { Component, ChangeDetectionStrategy, Injector, input, output, computed, inject, OnDestroy, HostListener, ElementRef, effect, untracked, ViewChild, ChangeDetectorRef, signal, TemplateRef } from '@angular/core';
 import { CommonModule } from '@angular/common';
@@ -25,7 +26,6 @@ import {
   computeTaskDetailAutoDrawerHeightVh,
   computeTaskDetailDragPosition,
   computeTaskDetailDragState,
-  computeTaskDetailDrawerResizeHeightVh,
   measureTaskDetailIntrinsicContentHeight,
   resolveTaskDetailContentMaxHeightClass,
   resolveTaskDetailMobileDrawerElements,
@@ -104,8 +104,18 @@ export class FlowTaskDetailComponent implements OnDestroy {
   readonly visibleAttentionDraftRows = this.attentionDraft.visibleRows;
   readonly hiddenAttentionRowCount = this.attentionDraft.hiddenRowCount;
 
-  // Content owns the height. Dragging only limits the available room, never adds empty space.
+  readonly showMobileMoreActions = signal(false);
+  readonly mobileResizeHeight = signal<number | null>(null);
+  readonly mobileResizeActive = signal(false);
+  readonly mobileDrawerHeight = computed(() => {
+    const height = this.mobileResizeHeight();
+    return height === null ? 'auto' : `${height}px`;
+  });
+
+  // Intrinsic height at rest; transient pixel height makes the handle follow the finger.
+
   readonly mobileDrawerMaxHeight = computed(() => {
+    if (this.mobileResizeHeight() !== null) return 'none';
     const available = 'calc(100% - 3.5rem - env(safe-area-inset-bottom, 0px))';
     if (this.autoHeightEnabled()) return `min(70dvh, ${available})`;
     const requested = this.drawerHeight();
@@ -113,7 +123,7 @@ export class FlowTaskDetailComponent implements OnDestroy {
     return `min(${limit}vh, 70dvh, ${available})`;
   });
 
-  readonly isCompactMode = computed(() => !this.autoHeightEnabled() && this.drawerHeight() < 12);
+  readonly isCompactMode = computed(() => !this.mobileResizeActive() && !this.autoHeightEnabled() && this.drawerHeight() < 12);
   readonly sidecarSummary = computed(() => buildFlowTaskDetailSidecarSummary(this.task()));
   readonly contentMaxHeight = computed(() =>
     resolveTaskDetailContentMaxHeightClass(this.drawerHeight())
@@ -149,8 +159,18 @@ export class FlowTaskDetailComponent implements OnDestroy {
   // 拖动状态
   private dragState = { isDragging: false, startX: 0, startY: 0, offsetX: 0, offsetY: 0 };
   private isResizingDrawer = false;
-  private drawerStartY = 0;
-  private drawerStartHeight = 0;
+  private resizeScope = '';
+  private readonly drawerResize = new TaskDetailResizeController({
+    visualHeight: height => this.mobileResizeHeight.set(height),
+    heightChanged: height => this.drawerHeightChange.emit(height),
+    activeChanged: active => {
+      this.isResizingDrawer = active;
+      this.mobileResizeActive.set(active);
+      this.isResizingChange.emit(active);
+      if (!active) this.cleanupDrawerResizeListeners(false);
+    },
+    reducedMotion: () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false,
+  });
   private drawerResizeCleanup: (() => void) | null = null;
   private autoHeightRafId: number | null = null;
   private autoHeightTimer: ReturnType<typeof setTimeout> | null = null;
@@ -187,6 +207,12 @@ export class FlowTaskDetailComponent implements OnDestroy {
         this.attentionDraft.setFromMeta(currentTask?.attentionMeta, taskId);
       }
     });
+    effect(() => {
+      const scope = `${this.projectState.activeProjectId()}|${this.task()?.id ?? ''}|${this.uiState.isFlowDetailOpen()}|${this.uiState.isMobile()}`;
+      if (scope === this.resizeScope) return;
+      this.resizeScope = scope;
+      untracked(() => this.resetMobileDrawerScope());
+    });
     // Split-Brain 核心逻辑：先退役旧 owner，再由 formService 同步当前任务。
     this.formService.initSyncEffect(() => this.task());
 
@@ -213,10 +239,11 @@ export class FlowTaskDetailComponent implements OnDestroy {
       const isEdit = this.isEditMode();
       const isOpen = this.uiState.isFlowDetailOpen();
       const tick = this.layoutTick();
+      const moreOpen = this.showMobileMoreActions();
       
       if (this.uiState.isMobile() && isOpen) {
         const signature = task
-          ? `${task.id}|${task.title}|${task.content}|${task.status}|${isEdit ? '1' : '0'}|${tick}`
+          ? `${task.id}|${task.title}|${task.content}|${task.status}|${isEdit ? '1' : '0'}|${tick}|${moreOpen}`
           : `empty|${isEdit ? '1' : '0'}|${tick}`;
         if (signature === this.lastAutoHeightSignature) return;
         this.lastAutoHeightSignature = signature;
@@ -228,6 +255,22 @@ export class FlowTaskDetailComponent implements OnDestroy {
         this.lastEmittedVh = -1;
       }
     });
+  }
+
+  private resetMobileDrawerScope(): void {
+    this.cleanupDrawerResizeListeners();
+    this.closeMobileMoreActions();
+  }
+
+  toggleMobileMoreActions(): void {
+    this.showMobileMoreActions.update(open => !open);
+    this.closeReminderMenu();
+  }
+
+  closeMobileMoreActions(trigger?: HTMLButtonElement): void {
+    this.showMobileMoreActions.set(false);
+    this.closeReminderMenu();
+    trigger?.focus();
   }
 
   private armPreviewEntryGuard(): void {
@@ -243,7 +286,7 @@ export class FlowTaskDetailComponent implements OnDestroy {
    * 从而确保算法幂等，无论当前抽屉多高，计算结果都一致。
    */
   private requestAutoHeight(): void {
-    if (this.isComponentDestroyed) return;
+    if (this.isComponentDestroyed || this.mobileResizeActive()) return;
     if (!this.uiState.isMobile() || !this.uiState.isFlowDetailOpen()) return;
     if (!this.autoHeightEnabled()) return;
 
@@ -265,6 +308,7 @@ export class FlowTaskDetailComponent implements OnDestroy {
   /**
    * 纯测量 + 发射：不依赖当前容器高度，只用子元素固有尺寸。   * 幂等：同样的内容调用 N 次结果一致，第二次不会 emit。   */
   private measureAndEmitHeight(): void {
+    if (this.mobileResizeActive()) return;
     const elements = resolveTaskDetailMobileDrawerElements({
       host: this.elementRef.nativeElement,
       container: this.mobileDrawer?.nativeElement,
@@ -638,113 +682,105 @@ export class FlowTaskDetailComponent implements OnDestroy {
   /** 重置面板位置到默认位置（右上角） */
   resetPosition() { this.positionChange.emit({ x: -1, y: -1 }); }
   
-  startDrawerResize(event: TouchEvent | MouseEvent) {
-    event.preventDefault();
-    this.cleanupDrawerResizeListeners();
-
+  startDrawerResize(event: TouchEvent | MouseEvent): void {
     const startY = this.getDrawerResizeClientY(event);
-    if (startY === null) return;
-
-    this.isResizingDrawer = true;
-    this.isResizingChange.emit(true);
-    this.drawerStartY = startY;
-    const drawerEl = this.mobileDrawer?.nativeElement
-      ?? (this.elementRef.nativeElement.querySelector('[data-testid="flow-mobile-detail-drawer"]') as HTMLElement | null);
-    const renderedHeight = drawerEl?.getBoundingClientRect().height ?? 0;
-    const viewportHeight = this.getViewportHeight();
-    this.drawerStartHeight = renderedHeight > 0 && viewportHeight > 0
-      ? (renderedHeight / viewportHeight) * 100 : this.drawerHeight();
-    if (drawerEl) {
-      drawerEl.style.willChange = 'height';
+    if (startY === null || (event instanceof MouseEvent && event.button !== 0)) return;
+    if (event.cancelable) event.preventDefault();
+    event.stopPropagation();
+    this.cleanupDrawerResizeListeners(false);
+    this.cancelPendingAutoHeight();
+    this.mobileResizeActive.set(true);
+    if (!this.drawerResize.start(this.measureDrawerResizeBounds(startY))) {
+      this.mobileResizeActive.set(false); return;
     }
-
-    let rafId: number | null = null;
-
-    const onMove = (ev: TouchEvent | MouseEvent) => {
-      if (!this.isResizingDrawer) return;
-      ev.preventDefault();
-      const currentY = this.getDrawerResizeClientY(ev);
-      if (currentY === null) return;
-      if (rafId) return;
-
-      rafId = this.scheduleDrawerResizeFrame(currentY, () => {
-        rafId = null;
-      });
-    };
-
-    const onEnd = () => {
-      this.isResizingDrawer = false;
-      this.isResizingChange.emit(false);
-      this.cleanupDrawerResizeListeners();
-    };
-
-    this.bindDrawerResizeListeners(onMove, onEnd, () => {
-      if (rafId) {
-        cancelAnimationFrame(rafId);
-        rafId = null;
-      }
-      if (drawerEl) {
-        drawerEl.style.willChange = 'auto';
-      }
-    });
+    this.bindDrawerResizeListeners();
   }
 
-  private getDrawerResizeClientY(event: TouchEvent | MouseEvent): number | null {
-    if (event instanceof TouchEvent) {
-      return event.touches.length === 1 ? event.touches[0].clientY : null;
+  private measureDrawerResizeBounds(startY: number) {
+    const drawer = this.mobileDrawer?.nativeElement;
+    const viewport = this.getViewportHeight();
+    const rendered = drawer?.getBoundingClientRect().height ?? 0;
+    const startHeight = rendered > 0 ? rendered : this.drawerHeight() / 100 * viewport;
+    const elements = resolveTaskDetailMobileDrawerElements({host: this.elementRef.nativeElement,
+      container: drawer, title: this.mobileDrawerTitle?.nativeElement,
+      content: this.mobileDrawerContent?.nativeElement, handle: this.mobileDrawerHandle?.nativeElement});
+    const containingBlock = drawer?.offsetParent;
+    const parentHeight = (containingBlock instanceof HTMLElement ? containingBlock.clientHeight : 0)
+      || drawer?.parentElement?.getBoundingClientRect().height || viewport;
+    // Reserve navigation and a small elastic margin even in a short container.
+    const available = Math.max(0, parentHeight - 56);
+    const ceiling = Math.min(viewport * DRAWER_MAX_HEIGHT_VH / 100, Math.max(1, available - 24));
+    const natural = this.measureDrawerNaturalHeight(elements, startHeight, ceiling);
+    const maxHeight = Math.min(ceiling, natural);
+    const minHeight = Math.min(maxHeight, viewport * DRAWER_MIN_HEIGHT_VH / 100);
+    return {startY, startHeight, viewportHeight: viewport, minHeight, maxHeight,
+      overscrollPx: Math.min(48, Math.max(0, available - maxHeight))};
+  }
+
+  private measureDrawerNaturalHeight(
+    elements: ReturnType<typeof resolveTaskDetailMobileDrawerElements>, startHeight: number, fallback: number,
+  ): number {
+    if (!elements) return fallback;
+    const actions = elements.content.querySelector<HTMLElement>('[data-mobile-action-section]');
+    const hidden = Boolean(actions?.hidden);
+    if (hidden && actions) actions.hidden = false;
+    try {
+      const natural = elements.title.offsetHeight + elements.handle.offsetHeight
+        + measureTaskDetailResizeContentHeight(elements.content) + 1;
+      return natural > 1 ? natural : startHeight;
+    } finally {
+      if (hidden && actions) actions.hidden = true;
     }
-
-    return event.clientY;
   }
 
-  private scheduleDrawerResizeFrame(currentY: number, onComplete: () => void): number {
-    return requestAnimationFrame(() => {
-      onComplete();
-      if (!this.isResizingDrawer) return;
-
-      const viewportHeight = this.getViewportHeight();
-      if (viewportHeight <= 0) return;
-
-      const newHeight = computeTaskDetailDrawerResizeHeightVh({
-        currentY,
-        startY: this.drawerStartY,
-        startHeight: this.drawerStartHeight,
-        viewportHeight,
-        minVh: DRAWER_MIN_HEIGHT_VH,
-        maxVh: DRAWER_MAX_HEIGHT_VH,
-      });
-      if (newHeight === null) return;
-      this.drawerHeightChange.emit(newHeight);
-    });
-  }
-
-  private bindDrawerResizeListeners(
-    onMove: (event: TouchEvent | MouseEvent) => void,
-    onEnd: () => void,
-    onCleanup: () => void,
-  ): void {
-    this.drawerResizeCleanup = () => {
-      onCleanup();
+  private bindDrawerResizeListeners(): void {
+    const onMove = (move: TouchEvent | MouseEvent) => {
+      if (move instanceof MouseEvent && move.buttons === 0) { this.cleanupDrawerResizeListeners(); return; }
+      const y = this.getDrawerResizeClientY(move);
+      if (y === null) { this.cleanupDrawerResizeListeners(); return; }
+      if (move.cancelable) move.preventDefault();
+      this.drawerResize.move(y);
+    };
+    const onEnd = () => { removePointerListeners(); this.drawerResize.finish(); };
+    const onCancel = () => this.cleanupDrawerResizeListeners();
+    const onVisibility = () => { if (document.hidden) onCancel(); };
+    const removePointerListeners = () => {
       window.removeEventListener('touchmove', onMove as EventListener);
       window.removeEventListener('touchend', onEnd);
-      window.removeEventListener('touchcancel', onEnd);
+      window.removeEventListener('touchcancel', onCancel);
       window.removeEventListener('mousemove', onMove as EventListener);
       window.removeEventListener('mouseup', onEnd);
     };
-
-    window.addEventListener('touchmove', onMove as EventListener, { passive: false });
+    this.drawerResizeCleanup = () => {
+      removePointerListeners();
+      window.removeEventListener('blur', onCancel);
+      window.removeEventListener('resize', onCancel);
+      window.visualViewport?.removeEventListener('resize', onCancel);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+    window.addEventListener('touchmove', onMove as EventListener, {passive: false});
     window.addEventListener('touchend', onEnd);
-    window.addEventListener('touchcancel', onEnd);
+    window.addEventListener('touchcancel', onCancel);
     window.addEventListener('mousemove', onMove as EventListener);
     window.addEventListener('mouseup', onEnd);
+    window.addEventListener('blur', onCancel);
+    window.addEventListener('resize', onCancel);
+    window.visualViewport?.addEventListener('resize', onCancel);
+    document.addEventListener('visibilitychange', onVisibility);
   }
 
-  private cleanupDrawerResizeListeners(): void {
+  private getDrawerResizeClientY(event: TouchEvent | MouseEvent): number | null {
+    return event instanceof TouchEvent
+      ? (event.touches.length === 1 ? event.touches[0].clientY : null) : event.clientY;
+  }
+
+  private cleanupDrawerResizeListeners(cancelMotion = true): void {
     const cleanup = this.drawerResizeCleanup;
     this.drawerResizeCleanup = null;
     cleanup?.();
+    if (cancelMotion) this.drawerResize.cancel();
   }
-  
+
   // 内容区域触摸处理 - 防止无限下拉
   onContentTouchStart(event: TouchEvent): void {
     const target = event.target as HTMLElement;

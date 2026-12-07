@@ -1,10 +1,13 @@
 import type { Project, Task } from '../models';
 import { assertDecimalRevision } from '../models/task-structure-keep-children-manifest';
+import { FLOATING_TREE_CONFIG } from '../config/layout.config';
 import {
   structureValuesEqual,
   type TaskStructurePlanValues,
   type TaskStructureRestorePlan,
 } from './task-structure-keep-children-plan';
+
+const MAX_RESTORE_DEPTH = FLOATING_TREE_CONFIG.MAX_SUBTREE_DEPTH;
 
 export type TaskStructureRestoreApplicationRefusalReason =
   | 'project-mismatch'
@@ -14,7 +17,11 @@ export type TaskStructureRestoreApplicationRefusalReason =
   | 'stale-structural-change'
   | 'missing-plan-connection'
   | 'missing-connection-endpoint'
-  | 'connection-identity-mismatch';
+  | 'connection-identity-mismatch'
+  | 'ambiguous-connection-tombstone'
+  | 'parent-not-visible'
+  | 'cycle'
+  | 'max-depth';
 
 export interface TaskStructureRestoreApplicationRefusal {
   ok: false;
@@ -41,6 +48,8 @@ export function applyTaskStructureRestorePlanToProject(input: {
   now: string;
 }): TaskStructureRestoreApplicationRefusal | TaskStructureRestoreApplicationResult {
   const { project, plan, now } = input;
+  const planRefusal = validateRestorePlanShape(plan);
+  if (planRefusal) return planRefusal;
   if (!sameUuidIdentity(project.id, plan.projectId)) {
     return refuse('project-mismatch', [plan.deletedTaskId]);
   }
@@ -99,7 +108,6 @@ export function applyTaskStructureRestorePlanToProject(input: {
     connectionsById.set(identity, connection);
   }
 
-  const connectionIds: string[] = [];
   const seenConnectionIds = new Set<string>();
   for (const rawConnectionId of plan.connectionIds) {
     const identity = normalizeUuid(rawConnectionId);
@@ -107,37 +115,74 @@ export function applyTaskStructureRestorePlanToProject(input: {
       return refuse('malformed-plan', [], [rawConnectionId]);
     }
     seenConnectionIds.add(identity);
+  }
+
+  const serverConnectionsById = new Map<string, NonNullable<TaskStructureRestorePlan['connections']>[number]>();
+  if (plan.connections) {
+    if (plan.connections.length !== plan.connectionIds.length) {
+      return refuse('malformed-plan', [], plan.connectionIds);
+    }
+    for (const serverConnection of plan.connections) {
+      const identity = normalizeUuid(serverConnection.id);
+      if (serverConnectionsById.has(identity) || !seenConnectionIds.has(identity)) {
+        return refuse('malformed-plan', [], [serverConnection.id]);
+      }
+      serverConnectionsById.set(identity, serverConnection);
+    }
+  }
+
+  const restoredTaskIds = new Set(plan.members.map(member => normalizeUuid(member.taskId)));
+  const tasks = project.tasks.map(task => {
+    const member = membersById.get(normalizeUuid(task.id));
+    if (!member) return task;
+    return { ...applyStructureValues(task, member.post), updatedAt: now };
+  });
+  const tasksByIdAfterRestore = new Map(tasks.map(task => [normalizeUuid(task.id), task]));
+  const connectionIds: string[] = [];
+  for (const rawConnectionId of plan.connectionIds) {
+    const identity = normalizeUuid(rawConnectionId);
     const connection = connectionsById.get(identity);
     if (!connection) return refuse('missing-plan-connection', [], [rawConnectionId]);
-    if (!tasksById.has(normalizeUuid(connection.source))
-      || !tasksById.has(normalizeUuid(connection.target))) {
+    const sourceIdentity = normalizeUuid(connection.source);
+    const targetIdentity = normalizeUuid(connection.target);
+    if (!tasksById.has(sourceIdentity) || !tasksById.has(targetIdentity)) {
       return refuse('missing-connection-endpoint', [], [rawConnectionId]);
     }
     if (!sameUuidIdentity(connection.source, plan.deletedTaskId)
       && !sameUuidIdentity(connection.target, plan.deletedTaskId)) {
       return refuse('connection-identity-mismatch', [], [rawConnectionId]);
     }
+    const otherEndpoint = sameUuidIdentity(connection.source, plan.deletedTaskId)
+      ? tasksByIdAfterRestore.get(targetIdentity)
+      : tasksByIdAfterRestore.get(sourceIdentity);
+    if (!otherEndpoint || !isVisibleEndpointAfterRestore(otherEndpoint, restoredTaskIds, membersById)) {
+      return refuse('missing-connection-endpoint', [], [rawConnectionId]);
+    }
+    const serverConnection = serverConnectionsById.get(identity);
+    if (!serverConnection) {
+      // Legacy manifests carry no connection preimage. Preserve any tombstone
+      // instead of inferring provenance from endpoint equality or root time.
+      if (!connection.deletedAt) connectionIds.push(connection.id);
+      continue;
+    }
+    if (connection.deletedAt) {
+      if (serverConnection.deletedAt === null
+        || !sameRestoreInstant(connection.deletedAt, serverConnection.deletedAt)) {
+        return refuse('ambiguous-connection-tombstone', [], [rawConnectionId]);
+      }
+      connectionIds.push(connection.id);
+      continue;
+    }
+    if (serverConnection.deletedAt !== null) {
+      // The local relation is active although the server preimage was a tombstone.
+      // Do not silently adopt unproven relation identity.
+      continue;
+    }
     connectionIds.push(connection.id);
   }
 
-  const tasks = project.tasks.map(task => {
-    const member = membersById.get(normalizeUuid(task.id));
-    if (!member) return task;
-    const { deletedMeta: _deletedMeta, deletedConnections: _deletedConnections, ...rest } = task;
-    return {
-      ...rest,
-      parentId: member.post.parentId,
-      stage: member.post.stage,
-      order: member.post.order,
-      rank: member.post.rank,
-      x: member.post.x,
-      y: member.post.y,
-      shortId: member.post.shortId ?? undefined,
-      deletedAt: member.post.deletedAt,
-      parkingMeta: (member.post.parkingMeta ?? null) as Task['parkingMeta'],
-      updatedAt: now,
-    };
-  });
+  const topologyRefusal = validateAppliedTopology(tasks, membersById, restoredTaskIds);
+  if (topologyRefusal) return topologyRefusal;
 
   const connectionIdsToRestore = new Set(connectionIds.map(normalizeUuid));
   const connections = project.connections.map(connection => {
@@ -155,6 +200,84 @@ export function applyTaskStructureRestorePlanToProject(input: {
   };
 }
 
+
+function applyStructureValues(task: Task, values: TaskStructurePlanValues): Task {
+  const { deletedMeta: _deletedMeta, deletedConnections: _deletedConnections, ...rest } = task;
+  return {
+    ...rest,
+    parentId: values.parentId,
+    stage: values.stage,
+    order: values.order,
+    rank: values.rank,
+    x: values.x,
+    y: values.y,
+    shortId: values.shortId ?? undefined,
+    deletedAt: values.deletedAt,
+    parkingMeta: (values.parkingMeta ?? null) as unknown as Task['parkingMeta'],
+  };
+}
+
+function validateAppliedTopology(
+  tasks: readonly Task[],
+  membersById: ReadonlyMap<string, TaskStructureRestorePlan['members'][number]>,
+  restoredTaskIds: ReadonlySet<string>,
+): TaskStructureRestoreApplicationRefusal | null {
+  const byId = new Map(tasks.map(task => [normalizeUuid(task.id), task]));
+  const depths = new Map<string, number>();
+  for (const start of membersById.values()) {
+    const startId = normalizeUuid(start.taskId);
+    if (depths.has(startId)) continue;
+    const chain: string[] = [];
+    const seen = new Set<string>();
+    let current: string | null = startId;
+    let currentDepth = 0;
+    while (current) {
+      if (depths.has(current)) {
+        currentDepth = depths.get(current)!;
+        break;
+      }
+      if (seen.has(current)) return refuse('cycle', [...chain, current]);
+      if (chain.length >= MAX_RESTORE_DEPTH) return refuse('max-depth', [...chain, current]);
+      const node = byId.get(current);
+      if (!node) return refuse('malformed-plan', [current]);
+      seen.add(current);
+      chain.push(current);
+      const parentIdentity = node.parentId ? normalizeUuid(node.parentId) : null;
+      if (parentIdentity && !byId.has(parentIdentity)) {
+        return refuse('parent-not-visible', [...chain, parentIdentity]);
+      }
+      current = parentIdentity;
+    }
+    let depth = currentDepth;
+    for (let index = chain.length - 1; index >= 0; index--) {
+      depth += 1;
+      if (depth > MAX_RESTORE_DEPTH) return refuse('max-depth', chain.slice(0, index + 1));
+      depths.set(chain[index], depth);
+    }
+  }
+
+  for (const member of membersById.values()) {
+    const task = byId.get(normalizeUuid(member.taskId));
+    if (!task || !restoredTaskIds.has(normalizeUuid(task.id))) continue;
+    if (task.parentId && !byId.has(normalizeUuid(task.parentId))) {
+      return refuse('parent-not-visible', [task.id, task.parentId]);
+    }
+  }
+  return null;
+}
+
+function isVisibleEndpointAfterRestore(
+  task: Task,
+  restoredTaskIds: ReadonlySet<string>,
+  membersById: ReadonlyMap<string, TaskStructureRestorePlan['members'][number]>,
+): boolean {
+  const identity = normalizeUuid(task.id);
+  if (restoredTaskIds.has(identity)) {
+    const post = membersById.get(identity)?.post;
+    return !!post && post.deletedAt === null && post.stage !== null && task.status !== 'archived';
+  }
+  return !task.deletedAt && task.status !== 'archived';
+}
 function taskPlanValues(task: Task): TaskStructurePlanValues {
   return {
     parentId: task.parentId ?? null,
@@ -175,6 +298,170 @@ function refuse(
   connectionIds: string[] = [],
 ): TaskStructureRestoreApplicationRefusal {
   return { ok: false, reason, taskIds, connectionIds };
+}
+
+function validateRestorePlanShape(plan: unknown): TaskStructureRestoreApplicationRefusal | null {
+  if (!isRecord(plan)) return refuse('malformed-plan');
+  if (plan['version'] !== 1 || plan['kind'] !== 'keep-children-restore') {
+    return refuse('malformed-plan');
+  }
+  if (!isIdentity(plan['projectId']) || !isIdentity(plan['deletedTaskId'])
+    || !isIdentity(plan['operationId'])) {
+    return refuse('malformed-plan');
+  }
+  if (!Array.isArray(plan['members']) || !Array.isArray(plan['connectionIds'])) {
+    return refuse('malformed-plan');
+  }
+
+  const memberIdentities = new Set<string>();
+  for (const member of plan['members']) {
+    const memberRefusal = validateRestorePlanMember(member, memberIdentities);
+    if (memberRefusal) return memberRefusal;
+  }
+
+  const connectionIdentities = new Set<string>();
+  for (const connectionId of plan['connectionIds']) {
+    if (!isIdentity(connectionId)) return refuse('malformed-plan');
+    const identity = normalizeUuid(connectionId);
+    if (connectionIdentities.has(identity)) return refuse('malformed-plan', [], [connectionId]);
+    connectionIdentities.add(identity);
+  }
+
+  const connectionRefusal = validateConnectionPreimages(
+    plan['connections'], connectionIdentities, plan['connectionIds'].length,
+  );
+  if (connectionRefusal) return connectionRefusal;
+  return validateStructureRevisions(plan['localStructureRevisions'], memberIdentities);
+}
+
+function validateRestorePlanMember(
+  member: unknown,
+  memberIdentities: Set<string>,
+): TaskStructureRestoreApplicationRefusal | null {
+  if (!isRecord(member) || !isIdentity(member['taskId'])) return refuse('malformed-plan');
+  if (!isPlanValues(member['pre']) || !isPlanValues(member['post'])) return refuse('malformed-plan');
+  const identity = normalizeUuid(member['taskId']);
+  if (memberIdentities.has(identity)) return refuse('malformed-plan', [member['taskId']]);
+  memberIdentities.add(identity);
+  return null;
+}
+
+function validateConnectionPreimages(
+  connections: unknown,
+  connectionIdentities: ReadonlySet<string>,
+  connectionCount: number,
+): TaskStructureRestoreApplicationRefusal | null {
+  if (connections === undefined) return null;
+  if (!Array.isArray(connections) || connections.length !== connectionCount) {
+    return refuse('malformed-plan');
+  }
+  const preimageIdentities = new Set<string>();
+  for (const connection of connections) {
+    if (!isRecord(connection) || !isIdentity(connection['id'])
+      || !isNullableTimestamp(connection['deletedAt'])) {
+      return refuse('malformed-plan');
+    }
+    const identity = normalizeUuid(connection['id']);
+    if (preimageIdentities.has(identity) || !connectionIdentities.has(identity)) {
+      return refuse('malformed-plan', [], [connection['id']]);
+    }
+    preimageIdentities.add(identity);
+  }
+  return null;
+}
+
+function validateStructureRevisions(
+  revisions: unknown,
+  memberIdentities: ReadonlySet<string>,
+): TaskStructureRestoreApplicationRefusal | null {
+  if (revisions === undefined) return null;
+  if (!isRecord(revisions)) return refuse('malformed-plan');
+  const revisionIdentities = new Set<string>();
+  for (const [taskId, revision] of Object.entries(revisions)) {
+    const identity = normalizeUuid(taskId);
+    if (revisionIdentities.has(identity)) return refuse('malformed-plan', [taskId]);
+    revisionIdentities.add(identity);
+    if (!memberIdentities.has(identity)) return refuse('malformed-plan', [taskId]);
+    try {
+      assertDecimalRevision(revision, 'plan.localStructureRevision');
+    } catch {
+      return refuse('malformed-plan', [taskId]);
+    }
+  }
+  if (revisionIdentities.size !== memberIdentities.size) {
+    return refuse('malformed-plan', [...memberIdentities]);
+  }
+  return null;
+}
+
+function isPlanValues(value: unknown): value is TaskStructurePlanValues {
+  if (!isRecord(value)) return false;
+  return isNullableIdentity(value['parentId'])
+    && isNullableInteger(value['stage'])
+    && isFiniteNumber(value['order'])
+    && isFiniteNumber(value['rank'])
+    && isFiniteNumber(value['x'])
+    && isFiniteNumber(value['y'])
+    && isNullableString(value['shortId'])
+    && isNullableTimestamp(value['deletedAt'])
+    && isNullableRecord(value['parkingMeta']);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isIdentity(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
+function isNullableIdentity(value: unknown): value is string | null {
+  return value === null || isIdentity(value);
+}
+
+function isNullableString(value: unknown): value is string | null {
+  return value === null || typeof value === 'string';
+}
+
+function isNullableTimestamp(value: unknown): value is string | null {
+  return value === null || (typeof value === 'string' && !Number.isNaN(Date.parse(value)));
+}
+
+function isNullableRecord(value: unknown): value is Record<string, unknown> | null {
+  return value === null || isRecord(value);
+}
+
+function isNullableInteger(value: unknown): value is number | null {
+  return value === null || (typeof value === 'number' && Number.isInteger(value));
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+const TIMESTAMP_FRACTION_PATTERN = /([Tt ]\d{2}:\d{2}:\d{2})\.(\d+)/;
+const MICROSECONDS_PER_MILLISECOND = 1000n;
+
+function sameRestoreInstant(left: string, right: string): boolean {
+  const leftMicros = parseTimestampMicros(left);
+  const rightMicros = parseTimestampMicros(right);
+  return leftMicros !== null && rightMicros !== null && leftMicros === rightMicros;
+}
+
+function parseTimestampMicros(value: string): bigint | null {
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed)) return null;
+  const fractionMatch = TIMESTAMP_FRACTION_PATTERN.exec(value);
+  if (!fractionMatch) return BigInt(parsed) * MICROSECONDS_PER_MILLISECOND;
+  const normalizedFraction = fractionMatch[2].slice(0, 6).padEnd(6, '0');
+  const millisecondTimestamp = value.replace(
+    fractionMatch[0],
+    fractionMatch[1] + '.' + normalizedFraction.slice(0, 3),
+  );
+  const epochMilliseconds = Date.parse(millisecondTimestamp);
+  if (!Number.isFinite(epochMilliseconds)) return null;
+  const subMillisecondMicroseconds = BigInt(Number(normalizedFraction.slice(3)));
+  return BigInt(epochMilliseconds) * MICROSECONDS_PER_MILLISECOND + subMillisecondMicroseconds;
 }
 
 function sameUuidIdentity(left: string | null | undefined, right: string | null | undefined): boolean {

@@ -1,0 +1,117 @@
+{
+  "schemaVersion": 1,
+  "scope": "mobile Flow task detail action hierarchy",
+  "recordedAt": "2026-12-07T06:40:06.772903+00:00",
+  "root": "D:\\Code\\dde",
+  "baseHead": "0fef9fd5334801333b45d0091bdcd5979d914c66",
+  "files": [
+    {
+      "path": "src/app/features/flow/components/flow-task-detail.component.ts",
+      "sha256": "cde13212035397d72685c6b8e2c7a635eff51927c2a8d97b767b22ab6a1f1b7f",
+      "utf8Lf": true
+    },
+    {
+      "path": "src/app/features/flow/components/flow-task-detail.component.html",
+      "sha256": "23e6d6bd92c09fd87ab75e88d905ae3e9c6ee4cd92a17ab4dc8020a41a0479cf",
+      "utf8Lf": true
+    },
+    {
+      "path": "src/app/features/flow/components/flow-task-detail.component.css",
+      "sha256": "36d6a3983e8519cadc398d43d5ce93ce744a7d19f539d364f6eb9a51f7b3a999",
+      "utf8Lf": true
+    },
+    {
+      "path": "src/app/dev-preview/demo-flow-detail-preview.component.ts",
+      "sha256": "3e4947e79d1473a2ca7c842bd2f54da4a2c322d9ab8e2f9322cac130888fcfbe",
+      "utf8Lf": true
+    },
+    {
+      "path": "src/app/dev-preview/demo-flow-detail-preview.component.spec.ts",
+      "sha256": "342da73cd6b79ff4e9437dbcfeac46c6dada7e2502817d6cfe6802114aac6b4e",
+      "utf8Lf": true
+    },
+    {
+      "path": "src/app/dev-preview/demo-preview-registry.ts",
+      "sha256": "df25d4b1a1dd19bdd25a4d5f435ec802a61c5fa6682ce492f2abe6150b94d0d8",
+      "utf8Lf": true
+    },
+    {
+      "path": "docs/handbook/02-use-nanoflow/02-flow-view.md",
+      "sha256": "c47bb509e212807507a1e7b48a292bf428840754171d5b65d32ab778c036fe3e",
+      "utf8Lf": true
+    },
+    {
+      "path": "docs/context7/feature-workflows.md",
+      "sha256": "596a1a913ff9c6308bafde2a2e744e3eeec6e46a10e93d55a6f56347942ed02a",
+      "utf8Lf": true
+    }
+  ],
+  "verification": {
+    "focusedTests": {
+      "files": 4,
+      "passed": 98,
+      "failed": 0,
+      "log": "tmp/mobile-detail-ui-final2-tests-20261207.log"
+    },
+    "scopedEslint": {
+      "exitCode": 0,
+      "log": "tmp/mobile-detail-ui-closeout-eslint-20261207.log"
+    },
+    "developmentPreviewGuard": {
+      "exitCode": 0,
+      "scenarios": 257,
+      "changedComponents": 1,
+      "log": "tmp/mobile-detail-ui-closeout-preview-guard-20261207.log"
+    },
+    "scopedDiffCheck": {
+      "exitCode": 0
+    },
+    "readOnlyReview": {
+      "reviewer": "migration_110_controlled",
+      "p1p2Findings": 0,
+      "independentSubsetPassed": 84,
+      "independentSubsetFailed": 0
+    },
+    "egoRealComponentObservation": {
+      "taskSpace": 20,
+      "widthPx": 390,
+      "defaultHeightPx": 268.796875,
+      "moreHeightPx": 318.796875,
+      "horizontalOverflow": false,
+      "minActionHeightPx": 44,
+      "observed": [
+        "expand and collapse",
+        "delete confirmation then cancel retains task",
+        "reminder menu inside drawer",
+        "expanded dark-theme styles"
+      ],
+      "scripts": "tmp/mobile-detail-ui-browser-*.mjs",
+      "finalMobilePixelScreenshot": "NOT_OBSERVED",
+      "physicalPhone": "NOT_OBSERVED"
+    },
+    "previewHttpStatus": 200,
+    "fullTypecheck": "NOT_GREEN_AT_UI_SCOPE_CHECK_CONCURRENT_DATA_SAFETY_WIP",
+    "productionBuild": "NOT_RUN_FOR_THIS_UI_CANDIDATE"
+  },
+  "previewUrls": {
+    "before": "http://127.0.0.1:4338/#/dev-preview/flow/detail-actions-mobile",
+    "result": "http://127.0.0.1:4338/#/dev-preview/flow/detail-actions-more-mobile",
+    "action": "Click more. Result URL initializes disclosure only, performs no business action."
+  },
+  "safety": {
+    "persistenceChanged": false,
+    "desktopTemplateChanged": false,
+    "deleteConfirmationPreserved": true,
+    "previewCloudWrites": 0,
+    "productionWrites": 0,
+    "productionProof": false,
+    "release": "HOLD_UNCOMMITTED_LOCAL_CANDIDATE",
+    "remaining": [
+      "finish independent data-safety workstreams and final repository gates before release",
+      "physical mobile acceptance not observed"
+    ]
+  },
+  "currentCandidate": false,
+  "supersededBy": "2026-12-07-mobile-original-style-local-receipt.json",
+  "supersededReason": "User rejected style/interaction redesign; original styling restored, layout and size changes only."
+}

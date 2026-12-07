@@ -1825,7 +1825,7 @@ export class QueueBackupService {
       const recordId = this.getQueueBackupRecordId(ownerUserId);
       const db = await this.openQueueBackupDb();
 
-      return new Promise((resolve) => {
+      return new Promise((resolve, reject) => {
         const transaction = db.transaction([QUEUE_BACKUP_STORE_NAME], 'readonly');
         const store = transaction.objectStore(QUEUE_BACKUP_STORE_NAME);
         const request = store.get(recordId);
@@ -1846,7 +1846,7 @@ export class QueueBackupService {
             resolve({ recordFound: true, actions: data.actions, savedAt: data.savedAt });
             return;
           }
-          this.resolveLegacyBackupSnapshot(store, db, resolve, onLegacyFound);
+          this.resolveLegacyBackupSnapshot(store, db, resolve, reject, onLegacyFound);
         };
 
         request.onerror = () => {
@@ -1890,6 +1890,7 @@ export class QueueBackupService {
     store: IDBObjectStore,
     db: IDBDatabase,
     resolve: (snapshot: QueueBackupRestoreSnapshot | null) => void,
+    reject: (reason?: unknown) => void,
     onLegacyFound?: (items: LegacyQueueReviewItem[]) => void,
   ): void {
     const legacyRequest = store.get(LEGACY_QUEUE_BACKUP_RECORD_ID);
@@ -1897,7 +1898,12 @@ export class QueueBackupService {
     legacyRequest.onsuccess = () => {
       const legacyData = legacyRequest.result as QueueBackupRecord | undefined;
       db.close();
-      this.emitLegacyReviewItems(legacyData, onLegacyFound);
+      try {
+        this.emitLegacyReviewItems(legacyData, onLegacyFound);
+      } catch (error) {
+        reject(error);
+        return;
+      }
       resolve({ recordFound: false, actions: [], savedAt: null });
     };
 

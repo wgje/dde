@@ -1,0 +1,148 @@
+{
+  "schemaVersion": 1,
+  "recordedAt": "2026-12-07T10:22:20.209Z",
+  "baselineHead": "0fef9fd5334801333b45d0091bdcd5979d914c66",
+  "candidateCommit": null,
+  "sourceWitness": {
+    "before": "tmp/root-final-candidate-source-before-20261207.json",
+    "after": "tmp/root-final-candidate-source-after-20261207.json",
+    "files": 4444,
+    "changed": 0,
+    "note": "Verified before controlled audit-document updates and any next authorized repair."
+  },
+  "gates": {
+    "contracts": {
+      "exit": 0,
+      "files": 152,
+      "tests": 1474
+    },
+    "typecheck": {
+      "exit": 0
+    },
+    "eslint": {
+      "exit": 0,
+      "errors": 0,
+      "warnings": 54
+    },
+    "preview": {
+      "exit": 0,
+      "scenarios": 259
+    },
+    "build": {
+      "exit": 0,
+      "environment": "development",
+      "deploymentTarget": "local"
+    },
+    "matrix": {
+      "files": {
+        "passed": 1211,
+        "failed": 1,
+        "skipped": 0
+      },
+      "tests": {
+        "passed": 13829,
+        "failed": 1,
+        "skipped": 67
+      },
+      "unhandledHeaders": 1,
+      "runsStarted": 46,
+      "runsFinished": 46,
+      "failedRuns": [
+        "[test:run] finish lane_node_minimal/shared-33: exit=1 durationMs=7201",
+        "[test:run] finish lane_testbed_service/shared: exit=1 durationMs=186985"
+      ],
+      "unhandledRejections": 16,
+      "exit": 1,
+      "notExecuted": [
+        "remaining lane_node_minimal shards after shared-33 failure (292 files)",
+        "lane_testbed_service/forced-isolate (8 files)"
+      ],
+      "discoveredFiles": 1512,
+      "executedFiles": 1212,
+      "notExecutedFiles": 300
+    }
+  },
+  "witnesses": [
+    {
+      "gate": "contracts",
+      "path": "tmp/root-final-frozen-contracts-20261207.log",
+      "sha256": "a33d4208f191de71f6e8bc86017bf15a92f40efd69e519d95d657b31a364f182"
+    },
+    {
+      "gate": "typecheck",
+      "path": "tmp/root-final-frozen-typecheck-20261207.log",
+      "sha256": "99eaa3ff3d2b39edd623ee7141da570142cfb9cbb15e902c7924f0c619304ae9"
+    },
+    {
+      "gate": "eslint",
+      "path": "tmp/root-final-frozen-eslint-20261207.log",
+      "sha256": "30564fc6e6677ddfb228ec07ee515deb9f2ae02725744f7cdaa639e90ceee056"
+    },
+    {
+      "gate": "preview",
+      "path": "tmp/root-final-frozen-preview-20261207.log",
+      "sha256": "afb6d2f2a5633948d7cb959f2ee3c825e48f0a37442aac5e0435b6af94613cbe"
+    },
+    {
+      "gate": "build",
+      "path": "tmp/root-final-frozen-build-20261207.log",
+      "sha256": "1baac01868c90d4ada2fa346544863e6e816779c3b084d7e4895e5fcfb962dc3"
+    },
+    {
+      "gate": "matrix",
+      "path": "tmp/root-final-frozen-all-lanes-20261207.log",
+      "sha256": "dfecc2bedba25002ede2cf969ebfef71eae01d88812a3dc7e7e9272b7b02cb0b"
+    }
+  ],
+  "openBoundaries": [
+    "Cross-device structure connection restore assertion",
+    "16 unhandled restore writer ownership rejections",
+    "102 historical migration-source provenance mismatches",
+    "G1 thumbnail object-path existence",
+    "G4 physical Storage/DB concurrency",
+    "Physical phone and frame-level smoothness"
+  ],
+  "productionProof": false,
+  "productionBusinessWrites": 0,
+  "authWrites": 0,
+  "candidateDeployments": 0,
+  "releaseGate": "HOLD_FINAL_MATRIX_RED",
+  "goalStatus": "active",
+  "followup": {
+    "recordedAt": "2026-12-07T10:53:41.983Z",
+    "taskTrashFixture": {
+      "path": "src/services/task-trash.service.spec.ts",
+      "sha256": "245a8e554a891ac6f5a57997c6b170d76d4ee35360e8fb1f2835ad0c24fa94e5",
+      "independent": {
+        "log": "tmp/root-task-trash-preimage-independent-green-20261207.log",
+        "testsPassed": 44,
+        "exit": 0
+      },
+      "repair": "New-manifest fixture now explicitly supplies connection preimage; conservative legacy behavior unchanged."
+    },
+    "followupShard": {
+      "log": "tmp/root-final-frozen-task-trash-shared33-postfix-20261207.log",
+      "actualScope": "Global shard 33/33, not the original node shared-33",
+      "exit": 1,
+      "findings": "4 CodeGraph overlay timeouts; task-trash passes. Not accepted as exact original batch or full-suite green."
+    },
+    "writerLifecycle": {
+      "status": "REPRODUCED_TWO_FILE_SEAM",
+      "log": "tmp/writer-leak-iso-dock-floating-2-20261207.log",
+      "filesPassed": 2,
+      "assertionsPassed": 41,
+      "unhandledRejections": 16,
+      "exit": 1
+    },
+    "coverage": {
+      "legacySimpleSyncSkipped": 66,
+      "retired": 23,
+      "activeReplacement": 23,
+      "partial": 19,
+      "gap": 1,
+      "platformConditional": 4,
+      "report": "tmp/c01-c17-skipped-coverage-20261207.md",
+      "public401Test": "AUTHORIZED_NARROW_TEST_IMPLEMENTATION"
+    }
+  }
+}

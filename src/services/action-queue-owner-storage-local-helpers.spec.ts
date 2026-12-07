@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   readOwnerDeadLetterSnapshotFromLocalStorage,
+  readOwnerDeadLetterSnapshotStrictForEvidence,
   readOwnerQueueSnapshotFromLocalStorage,
   type ActionQueueOwnerScopedStorageOptions,
 } from './action-queue-owner-storage-local-helpers';
@@ -94,17 +95,27 @@ describe('action queue owner storage local helpers', () => {
     }
   });
 
-  it('returns an empty dead-letter queue when warn throws while reading invalid JSON', () => {
+  it('fails closed when a dead-letter mirror is malformed JSON', () => {
     const storageKey = getScopedStorageKey(LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY, ownerUserId);
     const warn = vi.fn(() => {
       throw new Error('warn failed');
     });
     localStorage.setItem(storageKey, '{invalid-json');
 
-    expect(() => {
-      expect(readOwnerDeadLetterSnapshotFromLocalStorage(createOptions(warn))).toEqual([]);
-    }).not.toThrow();
+    expect(() => readOwnerDeadLetterSnapshotStrictForEvidence(createOptions(warn)))
+      .toThrow('owner-scoped dead-letter snapshot is malformed');
     expect(warn).toHaveBeenCalledTimes(1);
+    expect(localStorage.getItem(storageKey)).toBe('{invalid-json');
+  });
+
+  it('fails closed when a dead-letter mirror is not an array', () => {
+    const storageKey = getScopedStorageKey(LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY, ownerUserId);
+    const warn = vi.fn();
+    localStorage.setItem(storageKey, '{"not":"an-array"}');
+
+    expect(() => readOwnerDeadLetterSnapshotStrictForEvidence(createOptions(warn)))
+      .toThrow('owner-scoped dead-letter snapshot is not an array');
+    expect(localStorage.getItem(storageKey)).toBe('{"not":"an-array"}');
   });
 
   function createOptions(
