@@ -1,6 +1,6 @@
 import { IDBFactory } from 'fake-indexeddb';
 import { Injector, runInInjectionContext } from '@angular/core';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { LoggerService } from './logger.service';
 import { QUEUE_BACKUP_DB_NAME, QUEUE_BACKUP_STORE_NAME, QueueBackupService, type QueueBackupRecord } from './queue-backup.service';
 import type { QueuedAction } from './action-queue.types';
@@ -56,7 +56,7 @@ function byteLength(value: unknown): number {
 }
 
 interface GateResult { count: number; putsPerEdit: number; cumulativePutsPerEdit: number; adds: number; headerBytes: number; hotWindow: number; history: number; actions: number }
-interface SegmentDelta { puts: number; adds: number }
+interface SegmentDelta { puts: number; adds: number; edits: number }
 
 let queue: QueueBackupService;
 let factory: IDBFactory;
@@ -66,6 +66,10 @@ let puts = 0;
 let adds = 0;
 let baseline: GateResult | null = null;
 let largeStartPuts: number | null = null;
+let baselineStartPuts: number | null = null;
+let baselineOwner: string;
+let baselineProjectId: string;
+let baselineAuthority: SnapshotDurableAuthority;
 let largeOwner: string;
 let largeProjectId: string;
 let largeAuthority: SnapshotDurableAuthority;
@@ -101,14 +105,14 @@ async function runEdits(
     const drained = await queue.updateQueueStrictly(owner, () => []);
     if (drained.status !== 'committed' && drained.status !== 'no-write') throw new Error(drained.status);
   }
-  return { puts: puts - beforePuts, adds: adds - beforeAdds };
+  return { puts: puts - beforePuts, adds: adds - beforeAdds, edits: count };
 }
 
 async function gateResult(owner: string, count: number, delta: SegmentDelta, cumulativePuts: number): Promise<GateResult> {
   const record = await readRecord(owner);
   const complete = await queue.readCompleteLocalMutationJournal(owner);
   return {
-    count, putsPerEdit: delta.puts / count, cumulativePutsPerEdit: cumulativePuts / count, adds: delta.adds,
+    count, putsPerEdit: delta.puts / delta.edits, cumulativePutsPerEdit: cumulativePuts / count, adds: delta.adds,
     headerBytes: byteLength(record?.localMutationJournal),
     hotWindow: record?.localMutationJournal?.entries.length ?? 0,
     history: complete?.entries.length ?? 0,
@@ -131,46 +135,58 @@ describe.sequential('QueueBackup local mutation journal default bounded gate', (
       adds += 1;
       return originalAdd.apply(this, args);
     } as IDBObjectStore['add'];
+    baselineOwner = crypto.randomUUID();
+    baselineProjectId = crypto.randomUUID();
+    baselineAuthority = new SnapshotDurableAuthority({ indexedDB: factory, ownerUserId: baselineOwner });
     largeOwner = crypto.randomUUID();
     largeProjectId = crypto.randomUUID();
     largeAuthority = new SnapshotDurableAuthority({ indexedDB: factory, ownerUserId: largeOwner });
   });
 
   afterAll(() => {
+    baselineAuthority.close();
     largeAuthority.close();
     IDBObjectStore.prototype.put = originalPut;
     IDBObjectStore.prototype.add = originalAdd;
     vi.unstubAllGlobals();
   });
 
-  it('establishes the default 100-edit drained baseline', async () => {
-    const owner = crypto.randomUUID();
-    const authority = new SnapshotDurableAuthority({ indexedDB: factory, ownerUserId: owner });
-    try {
-      const delta = await runEdits(owner, crypto.randomUUID(), authority, 0, 100);
-      const result = await gateResult(owner, 100, delta, delta.puts);
-      expect(result.history).toBe(100);
-      expect(result.hotWindow).toBe(64);
+  // These are deterministic write-amplification gates, not wall-clock benchmarks.
+  // Keep real storage/history across small tests without relaxing the 2s timeout.
+  for (let batch = 1; batch <= 4; batch += 1) {
+    it(`establishes the default 100-edit drained baseline: batch ${batch}/4`, async () => {
+      if (baselineStartPuts === null) baselineStartPuts = puts;
+      const delta = await runEdits(baselineOwner, baselineProjectId, baselineAuthority, (batch - 1) * 25, 25);
+      const result = await gateResult(baselineOwner, batch * 25, delta, puts - baselineStartPuts);
+      expect(result.history).toBe(batch * 25);
+      expect(result.hotWindow).toBe(Math.min(batch * 25, 64));
       expect(result.actions).toBe(0);
       expect(result.adds).toBe(0);
       expect(result.putsPerEdit).toBeLessThanOrEqual(20);
-      baseline = result;
-    } finally { authority.close(); }
+      expect(result.cumulativePutsPerEdit).toBeLessThanOrEqual(20);
+      if (batch === 4) baseline = { ...result, putsPerEdit: result.cumulativePutsPerEdit };
+    });
+  }
+
+  it('normalizes batch write cost by batch edits, not accumulated history', async () => {
+    const result = await gateResult(largeOwner, 500, { puts: 1000, adds: 0, edits: 25 }, 10000);
+    expect(result.putsPerEdit).toBe(40);
+    expect(result.cumulativePutsPerEdit).toBe(20);
   });
 
-  for (let segment = 1; segment <= 5; segment += 1) {
-    it(`keeps the 500-edit drained path flat through segment 5/5: ${segment}`, async () => {
+  for (let segment = 1; segment <= 20; segment += 1) {
+    it(`keeps the 500-edit drained path flat: batch ${segment}/20`, async () => {
       expect(baseline).not.toBeNull();
       if (largeStartPuts === null) largeStartPuts = puts;
-      const delta = await runEdits(largeOwner, largeProjectId, largeAuthority, (segment - 1) * 100, 100);
-      const result = await gateResult(largeOwner, segment * 100, delta, puts - largeStartPuts);
-      expect(result.history).toBe(segment * 100);
-      expect(result.hotWindow).toBe(64);
+      const delta = await runEdits(largeOwner, largeProjectId, largeAuthority, (segment - 1) * 25, 25);
+      const result = await gateResult(largeOwner, segment * 25, delta, puts - largeStartPuts);
+      expect(result.history).toBe(segment * 25);
+      expect(result.hotWindow).toBe(Math.min(segment * 25, 64));
       expect(result.actions).toBe(0);
       expect(result.adds).toBe(0);
       expect(result.putsPerEdit).toBeLessThanOrEqual(baseline!.putsPerEdit + 0.25);
       expect(result.cumulativePutsPerEdit).toBeLessThanOrEqual(baseline!.putsPerEdit + 0.25);
-      if (segment === 5) {
+      if (segment === 20) {
         expect(result.headerBytes).toBeLessThanOrEqual(baseline!.headerBytes * 1.25);
         expect(result.putsPerEdit).toBeLessThanOrEqual(20);
         console.log('DEFAULT_GATE ' + JSON.stringify({ baseline, large: result }));
