@@ -161,6 +161,13 @@
       "reason": "Owns BEGIN/COMMIT so the owner floor, identity_version column/check, pre-request gate, reviewed RPC body patch, endpoint indexes and version guard install atomically; do not nest it in the generic rollback wrapper.",
       "rollbackStrategy": "Rehearse only on a task-owned synthetic clone after exporting connections, connection_identity_owner_floors, sync_operation_log, migration ledger and the data-safety package. A failure before COMMIT rolls back. After COMMIT, use a reviewed forward correction; do not rewrite v1 rows, infer tombstones, drop owner-floor history or claim the Data API upgrade succeeded without authenticated PostgREST readback.",
       "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261207110000_task_structure_keep_children_manifest.sql",
+      "category": "explicit-transaction",
+      "reason": "Installs exact-source-admitted structural helpers, owner/active-project-fenced manifest RPCs and their ACLs atomically with bounded locks; do not nest in generic rollback wrapper.",
+      "rollbackStrategy": "Before production execution preserve the local DataSafety package and access-controlled server tasks/connections/tombstones/operation-log/ledger/preimage export. Rehearse exact source on the task-owned synthetic clone. Any failure before COMMIT rolls back; after COMMIT preserve manifests and original identities and correct forward. Never blindly remove restoration guards or replay unmatched historical migrations.",
+      "requiresDataSafetyExport": true
     }
   ]
 }

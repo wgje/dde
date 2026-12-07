@@ -69,6 +69,14 @@ describe('task structure keep-children manifest contract', () => {
     expect(migration).toContain('ORDER BY m.task_id');
   });
 
+  it('rechecks current project ownership and active state before replay, restore, read or lookup', () => {
+    expect(migration.match(/project_not_owned_or_deleted/g)).toHaveLength(5);
+    expect(migration).toContain('IF v_existing.operation_id IS NOT NULL THEN');
+    expect(sqlTest).toContain('owner-transfer denial wrote task or manifest state');
+    expect(sqlTest).toContain('deleted-project denial wrote task or manifest state');
+    expect(sqlTest).toContain('PASS: project ownership/active state fences replay restore read and lookup');
+  });
+
   it('locks the complete member set and rejects missing/extra declared members', () => {
     expect(migration).toContain('ORDER BY t.id');
     expect(migration).toContain('FOR UPDATE');

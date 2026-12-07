@@ -71,6 +71,23 @@ describe('DemoPreviewSurfacesComponent memory isolation', () => {
     expect(fixture.nativeElement.querySelector('app-dock-status-machine')).not.toBeNull();
     expect(fixture.nativeElement.textContent).toContain('正在写方案');
   });
+  it('shows the leader Focus scrim before collapse and without it in the ready result', () => {
+    const before = render('focus', 'leader-collapse-before');
+    const beforeScene = before.nativeElement.querySelector('[data-testid="dock-v3-focus-scene"]') as HTMLElement;
+    const beforeBackdrop = before.nativeElement.querySelector('[data-testid="dock-v3-focus-backdrop"]') as HTMLElement;
+    expect(beforeScene.getAttribute('data-scrim')).toBe('on');
+    expect(beforeBackdrop.style.pointerEvents).toBe('auto');
+    before.destroy();
+    TestBed.resetTestingModule();
+
+    const result = render('focus', 'leader-collapse-result');
+    const resultScene = result.nativeElement.querySelector('[data-testid="dock-v3-focus-scene"]') as HTMLElement;
+    const resultBackdrop = result.nativeElement.querySelector('[data-testid="dock-v3-focus-backdrop"]') as HTMLElement;
+    expect(resultScene.getAttribute('data-scrim')).toBe('off');
+    expect(resultBackdrop.style.pointerEvents).toBe('none');
+    result.destroy();
+  });
+
   it('renders the real Gate card with local virtual content', () => {
     const fixture = render('gate');
     expect(fixture.debugElement.injector.get(GateService)).toBe(fixture.componentInstance.memory);

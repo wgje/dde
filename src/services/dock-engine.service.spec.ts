@@ -2,6 +2,7 @@ import { TestBed } from '@angular/core/testing';
 import { signal } from '@angular/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DockEngineService } from './dock-engine.service';
+import { DockSnapshotPersistenceService } from './dock-snapshot-persistence.service';
 import { TaskStore, SimpleSyncService } from '../core-bridge';
 import { ActionQueueService } from './action-queue.service';
 import { AuthService } from './auth.service';
@@ -552,6 +553,29 @@ describe('DockEngineService', () => {
     const c = service.entries().find(entry => entry.taskId === 'C');
     expect(b?.systemSelected).toBe(true);
     expect((b?.recommendedScore ?? 0) > (c?.recommendedScore ?? 0)).toBe(true);
+  });
+
+  it('rejects a scrim action bound to a replaced Focus session before persistence', async () => {
+    const persistence = TestBed.inject(DockSnapshotPersistenceService);
+    const persist = vi.spyOn(persistence, 'persistImmediateSnapshot');
+    const before = service.focusScrimOn();
+    await expect(service.setFocusScrim(!before, 'retired-session')).resolves.toBe(false);
+    expect(persist).not.toHaveBeenCalled();
+    expect(service.focusScrimOn()).toBe(before);
+  });
+
+  it('does not publish a stale scrim persistence completion into a replacement Focus session', async () => {
+    const persistence = TestBed.inject(DockSnapshotPersistenceService);
+    let currentSession = 'first-session';
+    vi.spyOn(service, 'focusSessionId').mockImplementation(() => currentSession);
+    let complete!: (persisted: boolean) => void;
+    vi.spyOn(persistence, 'persistImmediateSnapshot').mockImplementation(() => new Promise<boolean>(resolve => { complete = resolve; }));
+    const before = service.focusScrimOn();
+    const pending = service.setFocusScrim(!before, currentSession);
+    currentSession = 'replacement-session';
+    complete(true);
+    await expect(pending).resolves.toBe(false);
+    expect(service.focusScrimOn()).toBe(before);
   });
 
   it('toggleFocusMode should not expose entered focus state when snapshot persistence fails', async () => {

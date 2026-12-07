@@ -354,4 +354,53 @@ END;
 $isolated$;
 RESET ROLE;
 
+DO $forward_state$
+DECLARE
+  v_oid oid := pg_catalog.to_regprocedure('public.sync_upsert_connection__unguarded_20260628(jsonb)');
+  v_wrapper_oid oid := pg_catalog.to_regprocedure('public.sync_upsert_connection(jsonb)');
+  v_body text;
+  v_hash text;
+  v_owner oid;
+  v_secdef boolean;
+  v_config text[];
+  v_acl aclitem[];
+  v_wrapper_body text;
+BEGIN
+  IF v_oid IS NULL OR v_wrapper_oid IS NULL THEN
+    RAISE EXCEPTION '090 connection helper/wrapper missing';
+  END IF;
+  SELECT replace(p.prosrc, chr(13) || chr(10), chr(10)),
+    md5(replace(p.prosrc, chr(13) || chr(10), chr(10))),
+    p.proowner, p.prosecdef, p.proconfig, p.proacl
+    INTO v_body, v_hash, v_owner, v_secdef, v_config, v_acl
+    FROM pg_catalog.pg_proc p WHERE p.oid = v_oid;
+  IF v_hash <> 'ff79a3724c4e11a28b387837b8c82413' THEN
+    RAISE EXCEPTION '090 helper is not the reviewed final body: %', v_hash;
+  END IF;
+  IF v_owner IS DISTINCT FROM 'postgres'::regrole
+     OR v_secdef IS DISTINCT FROM true
+     OR v_config IS DISTINCT FROM ARRAY['search_path=public, pg_temp']::text[]
+     OR v_acl IS NULL THEN
+    RAISE EXCEPTION '090 helper metadata drift';
+  END IF;
+  IF has_function_privilege('anon', v_oid, 'EXECUTE')
+     OR has_function_privilege('authenticated', v_oid, 'EXECUTE')
+     OR has_function_privilege('service_role', v_oid, 'EXECUTE') THEN
+    RAISE EXCEPTION '090 helper is executable outside its owner';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_catalog.aclexplode(v_acl) acl
+    WHERE acl.privilege_type = 'EXECUTE' AND acl.grantee <> v_owner
+  ) THEN
+    RAISE EXCEPTION '090 helper ACL exposes EXECUTE to another role';
+  END IF;
+  SELECT replace(p.prosrc, chr(13) || chr(10), chr(10)) INTO v_wrapper_body
+    FROM pg_catalog.pg_proc p WHERE p.oid = v_wrapper_oid;
+  IF position('sync_upsert_connection__unguarded_20260628' IN v_wrapper_body) = 0
+     OR position('v_identity_version' IN v_wrapper_body) > 0 THEN
+    RAISE EXCEPTION '090 wrapper was patched instead of delegating to the reviewed helper';
+  END IF;
+  RAISE NOTICE 'PASS: 090 exact helper body/metadata and unchanged wrapper delegation';
+END;
+$forward_state$;
 ROLLBACK;

@@ -62,4 +62,35 @@ BEGIN
   RAISE NOTICE 'PASS: 8 domain-delete receipt scenarios; baseline/mode forwarding and no false ACK';
 END;
 $test$;
+DO $forward_state$
+DECLARE
+  v_oid oid;
+  v_body text;
+  v_hash text;
+BEGIN
+  SELECT p.oid, replace(p.prosrc, chr(13) || chr(10), chr(10)),
+    md5(replace(p.prosrc, chr(13) || chr(10), chr(10)))
+    INTO v_oid, v_body, v_hash
+    FROM pg_catalog.pg_proc p
+    JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public'
+      AND p.proname = 'sync_apply_command_domain_tables'
+      AND p.pronargs = 0 AND p.prorettype = 'trigger'::regtype;
+  IF v_oid IS NULL THEN RAISE EXCEPTION '040 domain helper missing'; END IF;
+  IF v_hash NOT IN ('d308f517497e753e3240d203a7d27ce3','a302d3c48f38986a18b3a2a9ab9daf79','771ff983a7688722a7503f8ff00a04b2') THEN
+    RAISE EXCEPTION '040 domain helper is not a reviewed final postimage: %', v_hash;
+  END IF;
+  IF position('task-delete-not-confirmed' IN v_body) = 0 THEN
+    RAISE EXCEPTION '040 domain helper is missing the receipt guard';
+  END IF;
+  IF has_function_privilege('anon', v_oid, 'EXECUTE')
+     OR has_function_privilege('authenticated', v_oid, 'EXECUTE') THEN
+    RAISE EXCEPTION '040 domain helper is executable by anon/authenticated';
+  END IF;
+  IF NOT has_function_privilege('service_role', v_oid, 'EXECUTE') THEN
+    RAISE EXCEPTION '040 domain helper is not executable by service_role';
+  END IF;
+  RAISE NOTICE 'PASS: 040 final postimage and helper ACL';
+END;
+$forward_state$;
 ROLLBACK;

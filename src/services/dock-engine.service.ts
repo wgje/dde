@@ -193,6 +193,8 @@ export class DockEngineService {
   private readonly suspendRecommendationLocked = signal(false);
   private readonly suspendChainRootTaskId = signal<string | null>(null);
   private readonly focusSessionContext = signal<{ id: string; startedAt: number } | null>(null);
+  /** Public identity for fencing async Focus actions against a replaced session. */
+  readonly focusSessionId = computed(() => this.focusSessionContext()?.id ?? null);
   private readonly softLimitNoticeShown = signal(false);
 
   private readonly localPersist = new TimerHandle();
@@ -707,10 +709,11 @@ export class DockEngineService {
     return this.setFocusScrim(!this.focusScrimOn());
   }
 
-  setFocusScrim(on: boolean): Promise<boolean> {
+  setFocusScrim(on: boolean, expectedFocusSessionId: string | null = this.focusSessionId()): Promise<boolean> {
+    if (this.focusSessionId() !== expectedFocusSessionId) return Promise.resolve(false);
     if (this.focusScrimOn() === on) return Promise.resolve(true);
     return this.persistDockSnapshotNow(this.entries(), { focusScrimOn: on }).then(persisted => {
-      if (!persisted) return false;
+      if (!persisted || this.focusSessionId() !== expectedFocusSessionId) return false;
       this.focusScrimOn.set(on);
       return true;
     });

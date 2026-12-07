@@ -662,9 +662,9 @@ const REVIEWED_DEFINITION_ONLY_DO_STATEMENT_SHA256 = new Set([
   // 20261129160000: fresh-init Project stale write no-op, preserving owner/replay lifecycle.
   '73a14aa14da604ffa6db4b1eff9e7d50d4a71033ff6f983278f48817e647da8d',
   // 20261206040000: exact-pre/postimage trigger body patch; names/signature and ACL preserved.
-  '6808449bd0020a1653929125bc09d4d59d945fbd65b7cdad48989f8d773fdaff',
+  '5ba4ec23c607f5e9fceeb868e0a417be4d9689b5b2a64c20e7632ea8bf806578',
   // 20261207090000: exact body patch of the reviewed connection upsert helper; names/ACL preserved.
-  '89ca144e1728a8dc005f2b9bd5e7169ea3dea1960552424a9cf8e6813e9e54b9',
+  '61d2d4f2d8a528f16ffd25077be08a29466728e20ee88249c188270d12f716d5',
   // 20261207110000: reviewed DO block creates owner-role policies only; no function lifecycle.
   'ec0a3879962b14d531d7b94c6785f6db82ab264eed923d754082213ca672116a',
 ]);

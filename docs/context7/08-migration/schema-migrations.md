@@ -65,3 +65,37 @@ The ordered exact-target plan is `docs/audits/2026-12-01-migration-forward-plan.
 Explicit recovery requires a client-generated UUID, exact path, finite baseline and reason. Changed intent under the same UUID fails. Inspection is bounded/keyset-paged; requeue uses row lock and CAS; normal claim tokens fence stale workers. It does not revive retired paths or change Storage. Full same-project child lookup indexes replace superseded parent/target single-key indexes.
 
 The refreshed 197-row ledger retains unresolved historical source/effect differences. Broad `db push`, including dry-run, stays blocked by the no-spawn guard. Never repair metadata, invent aliases or weaken guards to convert unknown history into success. Review only a concrete exact migration set and keep source/catalog preimages for forward recovery.
+
+## 2026-12-07 selected source-bound safety corrections
+
+The five-file 040/050/070/090/110 batch is a candidate until official target-bound
+applications and ledger/catalog readback exist. It does not authorize broad
+`db push`: the 107 unmatched local versions remain a genuine RED gate, not a list
+to replay or exempt. The established selected-MCP procedure is documented in
+`docs/audits/2026-12-01-migration-forward-plan.md`.
+
+- 040 now upgrades the formatted fresh-init `a6e7` body to the exact `771ff983`
+  postimage instead of misclassifying it as complete. Compact `154324` / `6b48`
+  preimages converge to `d308f517` / `a302d3c4`. The metadata gate runs before
+  accepting any final body; unknown body/owner/ACL/search-path drift is rejected.
+- 090 accepts an already-patched connection helper only when its complete body
+  MD5 is `ff79a3724c4e11a28b387837b8c82413` and its private postgres-owned
+  SECURITY DEFINER metadata matches. Mere marker presence is not convergence.
+  Default rollout remains legacy; no owner is implicitly promoted to hard mode.
+- 110 revalidates current project ownership and active state before apply/replay,
+  restore, member reads and manifest lookups. Historical manifest ownership does
+  not grant access after project transfer or soft deletion. The entire install
+  is transaction-bound with 5-second lock and 60-second statement limits;
+  pre-existing helper signatures require reviewed complete bodies and metadata,
+  and helper OIDs are retained instead of unconditionally dropped.
+- These corrections preserve existing row columns and RPC argument/return types;
+  the reviewed `src/types/supabase.ts` contract has no new structural fields.
+  Fresh-init embeddings are synchronized from exact source sections while
+  preserving unrelated trailing routine-completion convergence.
+
+Recovery evidence must include real local snapshots, original IDs, cursors,
+queues and unknown/review items, plus protected server graph/tombstone/log/ledger
+exports. A hash/count alone is not a restorable export. Private data and keys
+must stay out of the repository and chat. Local synthetic SQL rehearsals, encrypted
+export readback, production application and authenticated runtime smoke are
+separate proof categories; none implies the others.

@@ -12,6 +12,10 @@ describe('direct development preview registry', () => {
     expect(resolveDemoPreviewScenario('task', 'unknown')).toBeUndefined();
     expect(resolveDemoPreviewScenario('unknown', 'active')).toBeUndefined();
   });
+  it('includes isolated before and result views for leader collapse', () => {
+    expect(resolveDemoPreviewScenario('focus', 'leader-collapse-before')).toBeDefined();
+    expect(resolveDemoPreviewScenario('focus', 'leader-collapse-result')).toBeDefined();
+  });
   it('includes before and result views for interactive changes', () => {
     expect(resolveDemoPreviewScenario('dashboard', 'decision-pending')).toBeDefined();
     expect(resolveDemoPreviewScenario('dashboard', 'decision-ready')).toBeDefined();

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -134,6 +135,74 @@ describe('connection identity version contract', () => {
     expect(gate).toContain("(NULLIF(current_setting('request.jwt.claims', true), '')::jsonb)->>'role'");
     expect(gate.slice(bypassIndex, lockIndex)).toContain('RETURN;');
     expect(migration).toContain('TO anon, authenticated, service_role, authenticator;');
+  });
+
+  it('derives the reviewed final helper md5 from the exact fdcb preimage', () => {
+    const init = read('scripts/init-supabase.sql');
+    const marker = 'CREATE OR REPLACE FUNCTION public.sync_upsert_connection__unguarded_20260628(payload jsonb)';
+    const functionStart = init.indexOf(marker);
+    const bodyStart = init.indexOf('AS $$', functionStart) + 'AS $$'.length;
+    const bodyEnd = init.indexOf('$$;', bodyStart);
+    let body = init.slice(bodyStart, bodyEnd).replace(/\r\n/g, '\n');
+    const md5 = (value: string) => createHash('md5').update(value).digest('hex');
+    expect(functionStart).toBeGreaterThan(-1);
+    expect(bodyEnd).toBeGreaterThan(bodyStart);
+    expect(body.length).toBe(10951);
+    expect(md5(body)).toBe('fdcb737166c84f502f2a1f4c551bd8f2');
+    const replacements: Array<[string, string]> = [
+      [
+        "  v_local_deleted TIMESTAMPTZ := NULLIF(payload->'connection'->>'deleted_at', '')::TIMESTAMPTZ;",
+        "  v_local_deleted TIMESTAMPTZ := NULLIF(payload->'connection'->>'deleted_at', '')::TIMESTAMPTZ;\n  v_identity_version SMALLINT := COALESCE((v_conn->>'identity_version')::SMALLINT, 1);",
+      ],
+      [
+        '  IF v_endpoint_tombstone_deleted IS NOT NULL AND v_endpoint_tombstone_deleted >= v_local_freshness THEN',
+        '  IF v_endpoint_tombstone_deleted IS NOT NULL AND v_endpoint_tombstone_deleted >= v_local_freshness\n    AND v_identity_version = 1 THEN',
+      ],
+      [
+        'INSERT INTO public.connections AS c (id, project_id, source_id, target_id, title, description, deleted_at, updated_at)',
+        'INSERT INTO public.connections AS c (id, project_id, source_id, target_id, title, description, deleted_at, updated_at, identity_version)',
+      ],
+      [
+        "    NULLIF(v_conn->>'deleted_at', '')::TIMESTAMPTZ,\n    NOW()",
+        "    NULLIF(v_conn->>'deleted_at', '')::TIMESTAMPTZ,\n    NOW(),\n    v_identity_version",
+      ],
+      [
+        '        updated_at = NOW()',
+        '        updated_at = NOW(),\n        identity_version = GREATEST(c.identity_version, EXCLUDED.identity_version)',
+      ],
+      [
+        '  SELECT ct.deleted_at INTO v_same_id_tombstone_deleted',
+        "  IF public.connection_identity_owner_floor() = 2\n    AND NOT public.connection_identity_request_is_v2() THEN\n    RAISE EXCEPTION 'UPGRADE_REQUIRED' USING ERRCODE='P0001';\n  END IF;\n  SELECT ct.deleted_at INTO v_same_id_tombstone_deleted",
+      ],
+    ];
+    for (const [from, to] of replacements) body = body.split(from).join(to);
+    expect(body.length).toBe(11408);
+    expect(md5(body)).toBe('ff79a3724c4e11a28b387837b8c82413');
+  });
+
+  it('no-ops only the exact reviewed RPC body and reviewed helper metadata', () => {
+    const migration = read('supabase/migrations/20261207090000_connection_identity_version.sql');
+    const start = migration.indexOf('DO $connection_identity_rpc$');
+    const end = migration.indexOf('$connection_identity_rpc$;', start);
+    const rpc = migration.slice(start, end);
+    expect(rpc).toContain("v_final_body_md5 text := 'ff79a3724c4e11a28b387837b8c82413'");
+    expect(rpc).toContain('INTO v_definition,v_body,v_owner,v_secdef,v_config,v_acl');
+    expect(rpc).toContain("v_owner IS DISTINCT FROM 'postgres'::regrole");
+    expect(rpc).toContain('v_secdef IS DISTINCT FROM true');
+    expect(rpc).toContain("v_config IS DISTINCT FROM ARRAY['search_path=public, pg_temp']::text[]");
+    expect(rpc).toContain('v_acl IS NULL');
+    expect(rpc).toContain("pg_catalog.has_function_privilege('anon', v_fn, 'EXECUTE')");
+    expect(rpc).toContain("pg_catalog.has_function_privilege('authenticated', v_fn, 'EXECUTE')");
+    expect(rpc).toContain("pg_catalog.has_function_privilege('service_role', v_fn, 'EXECUTE')");
+    expect(rpc).toContain("acl.privilege_type = 'EXECUTE' AND acl.grantee <> v_owner");
+    const finalGate = rpc.indexOf('IF v_body_md5 = v_final_body_md5 THEN');
+    const preimageGate = rpc.indexOf("IF v_body_md5 <> 'fdcb737166c84f502f2a1f4c551bd8f2' THEN");
+    expect(finalGate).toBeGreaterThan(-1);
+    expect(preimageGate).toBeGreaterThan(finalGate);
+    expect(rpc).not.toContain('position(v_version_decl IN v_body) > 0');
+    expect(rpc).toContain('IF pg_catalog.md5(v_expected) <> v_final_body_md5 THEN');
+    expect(rpc).toContain('v_after_md5 IS DISTINCT FROM v_final_body_md5');
+    expect(rpc).toContain('postimage changed reviewed function metadata');
   });
 
   it('mirrors rollout 090 into the consolidated init script', () => {

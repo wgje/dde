@@ -15,6 +15,7 @@ import { NgClass, NgStyle } from '@angular/common';
 import { DockEngineService } from '../../../services/dock-engine.service';
 import { DynamicModalService } from '../../../services/dynamic-modal.service';
 import { FocusDockLeaderService } from '../../../services/focus-dock-leader.service';
+import { ProjectStateService } from '../../../services/project-state.service';
 import { GateService } from '../../../services/gate.service';
 import { FocusHudWindowService } from '../../../services/focus-hud-window.service';
 import { ToastService } from '../../../services/toast.service';
@@ -103,6 +104,7 @@ export class ParkingDockComponent implements OnDestroy {
   private readonly hostElement = inject(ElementRef<HTMLElement>);
   readonly engine = inject(DockEngineService);
   private readonly focusLeader = inject(FocusDockLeaderService);
+  private readonly projectState = inject(ProjectStateService);
   private readonly gateService = inject(GateService);
   private readonly modalLoader = inject(ModalLoaderService);
   private readonly dynamicModal = inject(DynamicModalService);
@@ -464,9 +466,37 @@ export class ParkingDockComponent implements OnDestroy {
       return;
     }
     if (this.gateActive()) return;
+
     const next = !this.engine.dockExpanded();
+    const owner = this.projectState.captureActiveProjectOwner();
+    const focusSessionId = this.engine.focusSessionId();
+    const shouldClearScrim = !next
+      && this.canMutateDock()
+      && this.engine.focusMode()
+      && this.engine.focusScrimOn();
+
+    if (shouldClearScrim) {
+      const cleared = await this.engine.setFocusScrim(false, focusSessionId);
+      if (
+        !cleared
+        || !this.projectState.isActiveProjectOwnerCurrent(owner)
+        || this.engine.focusSessionId() !== focusSessionId
+        || !this.engine.focusMode()
+      ) return;
+    }
+
+    if (
+      !this.projectState.isActiveProjectOwnerCurrent(owner)
+      || this.engine.focusSessionId() !== focusSessionId
+    ) return;
+
     const persisted = await this.engine.setDockExpanded(next, { persistPreference: true });
     if (!persisted) return;
+    if (
+      !this.projectState.isActiveProjectOwnerCurrent(owner)
+      || this.engine.focusSessionId() !== focusSessionId
+    ) return;
+
     if (next) {
       this.dragDrop.semicircleHoverExpanded.set(true);
       this.dragDrop.cancelAutoCollapse();

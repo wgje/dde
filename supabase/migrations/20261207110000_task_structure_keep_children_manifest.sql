@@ -1,3 +1,7 @@
+BEGIN;
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '60s';
+
 -- Operation-bound structural pre/post manifest for keep-children deletes.
 -- Candidate only: requires 20261206070000_task_structure_revision.sql.
 -- This migration does not alter legacy sync_delete_tasks or client transport.
@@ -10,6 +14,51 @@
 --   * forward and restore are each one database transaction.
 -- Full task rows, title, content, attachments, tags and attention metadata are
 -- deliberately not stored: restore writes structure fields only.
+
+-- Never silently replace a same-signature manual hotfix. Absent signatures are
+-- admitted for first install; exact reviewed prior/final bodies plus metadata
+-- are admitted for convergence. Retain helper OIDs instead of DROP/CREATE.
+DO $structure_function_preimages$
+DECLARE expected record; existing record; function_oid oid;
+BEGIN
+  FOR expected IN
+    SELECT * FROM (VALUES
+      ('public.task_structure_manifest_digest(uuid, uuid, uuid, text, jsonb)', ARRAY['78f01f44b006512e0e87776682b0af5c']::text[], false, 'search_path=pg_catalog', 'sql', 'i'),
+      ('public.task_structure_validate_members(jsonb)', ARRAY['a0e2a402c33afbb83e30c1629a2a778e']::text[], false, 'search_path=pg_catalog', 'plpgsql', 'v'),
+      ('public.task_structure_assert_valid_tree(uuid)', ARRAY['9deab8f4819c773964f67467108a4f4a']::text[], false, 'search_path=pg_catalog, pg_temp', 'plpgsql', 'v'),
+      ('public.sync_apply_task_structure_keep_children_v1(jsonb)', ARRAY['6352dcf23f585e69a5608d52a485ccea', 'e7b3f30625bfcaa460f5c9cf0c37b1c2']::text[], true, 'search_path=pg_catalog, pg_temp', 'plpgsql', 'v'),
+      ('public.sync_restore_task_structure_operation_v1(jsonb)', ARRAY['463ffd2aef96b9fcd470b256d3d37f79', '0d5bc53b205a31a4b17c5368b8171ea7']::text[], true, 'search_path=pg_catalog, pg_temp', 'plpgsql', 'v'),
+      ('public.sync_read_task_structure_members_v1(jsonb)', ARRAY['3a1b703a5bd43097b68910438e1e4394', '7576098bd853587ecb03e9b3ae907a14']::text[], true, 'search_path=pg_catalog, pg_temp', 'plpgsql', 'v'),
+      ('public.sync_get_task_structure_operation_v1(jsonb)', ARRAY['069c0aebb4e3c4d04e84fc6a86678905', '1d31897edcbd22ba4694fc734e77ff6a']::text[], true, 'search_path=pg_catalog, pg_temp', 'plpgsql', 'v'),
+      ('public.sync_get_task_structure_operation_for_task_v1(jsonb)', ARRAY['f38f5f79f5a3c917e8e9ee371009708a', '76c599f72ed4799ff19a2bfd9cf95fdb']::text[], true, 'search_path=pg_catalog, pg_temp', 'plpgsql', 'v')
+    ) AS reviewed(signature, body_md5s, security_definer, search_path, language_name, volatility)
+  LOOP
+    function_oid := pg_catalog.to_regprocedure(expected.signature);
+    IF function_oid IS NULL THEN CONTINUE; END IF;
+    SELECT p.*, l.lanname INTO existing FROM pg_catalog.pg_proc p
+      JOIN pg_catalog.pg_language l ON l.oid=p.prolang WHERE p.oid=function_oid;
+    IF pg_catalog.md5(pg_catalog.replace(existing.prosrc, chr(13)||chr(10), chr(10))) <> ALL(expected.body_md5s)
+      OR existing.proowner IS DISTINCT FROM 'postgres'::regrole
+      OR existing.prosecdef IS DISTINCT FROM expected.security_definer
+      OR existing.proconfig IS DISTINCT FROM ARRAY[expected.search_path]::text[]
+      OR existing.lanname IS DISTINCT FROM expected.language_name
+      OR existing.provolatile::text IS DISTINCT FROM expected.volatility
+      OR pg_catalog.has_function_privilege('anon', function_oid, 'EXECUTE')
+      OR pg_catalog.has_function_privilege('service_role', function_oid, 'EXECUTE')
+      OR pg_catalog.has_function_privilege('authenticated', function_oid, 'EXECUTE') IS DISTINCT FROM expected.security_definer
+      OR EXISTS (
+        SELECT 1 FROM pg_catalog.aclexplode(
+          COALESCE(existing.proacl, pg_catalog.acldefault('f', existing.proowner))) a
+        WHERE a.privilege_type <> 'EXECUTE' OR a.grantee NOT IN (existing.proowner,
+          CASE WHEN expected.security_definer THEN 'authenticated'::regrole::oid ELSE existing.proowner END)
+          OR (a.grantee <> existing.proowner AND a.is_grantable)
+      )
+    THEN
+      RAISE EXCEPTION 'unreviewed task structure function: %', expected.signature;
+    END IF;
+  END LOOP;
+END;
+$structure_function_preimages$;
 
 DO $preflight$
 BEGIN
@@ -270,7 +319,6 @@ REVOKE ALL ON FUNCTION public.task_structure_manifest_digest(uuid, uuid, uuid, t
   FROM PUBLIC, anon, authenticated, service_role;
 
 -- Validate the caller declaration without touching business rows.
-DROP FUNCTION IF EXISTS public.task_structure_validate_members(jsonb);
 CREATE OR REPLACE FUNCTION public.task_structure_validate_members(p_members JSONB)
 RETURNS TABLE (
   task_id UUID,
@@ -500,7 +548,18 @@ BEGIN
 
   SELECT * INTO v_existing FROM public.task_structure_operation_manifests m
   WHERE m.operation_id = v_operation_id FOR UPDATE;
-  IF FOUND THEN
+
+  -- Recheck the live project after locking the operation. This serializes owner
+  -- transfers with replay/restore and keeps a retired project from exposing or
+  -- mutating its structural recovery manifest.
+  PERFORM 1 FROM public.projects p
+  WHERE p.id = v_project_id AND p.owner_id = v_owner AND p.deleted_at IS NULL
+  FOR UPDATE;
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'project_not_owned_or_deleted');
+  END IF;
+
+  IF v_existing.operation_id IS NOT NULL THEN
     IF v_existing.owner_id <> v_owner OR v_existing.project_id <> v_project_id OR v_existing.kind <> 'keep-children' THEN
       RETURN jsonb_build_object('status', 'rejected', 'reason', 'operation_identity_mismatch');
     END IF;
@@ -535,11 +594,6 @@ BEGIN
         FROM public.task_structure_operation_members m WHERE m.operation_id = v_operation_id
       ), '[]'::jsonb)
     );
-  END IF;
-
-  PERFORM 1 FROM public.projects p WHERE p.id = v_project_id AND p.owner_id = v_owner FOR UPDATE;
-  IF NOT FOUND THEN
-    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'project_not_owned');
   END IF;
 
   PERFORM 1 FROM public.tasks t WHERE t.project_id = v_project_id ORDER BY t.id FOR UPDATE;
@@ -864,6 +918,14 @@ BEGIN
   IF v_existing.owner_id <> v_owner OR v_existing.kind <> 'keep-children' THEN
     RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'manifest_not_owned');
   END IF;
+
+  PERFORM 1 FROM public.projects p
+  WHERE p.id = v_existing.project_id AND p.owner_id = v_owner AND p.deleted_at IS NULL
+  FOR UPDATE;
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'project_not_owned_or_deleted');
+  END IF;
+
   IF v_existing.manifest_digest <> v_manifest_digest THEN
     RETURN jsonb_build_object('status', 'rejected', 'reason', 'manifest_digest_mismatch');
   END IF;
@@ -907,7 +969,6 @@ BEGIN
     RETURN jsonb_build_object('status', 'rejected', 'reason', 'connection_count_mismatch');
   END IF;
 
-  PERFORM 1 FROM public.projects p WHERE p.id = v_existing.project_id FOR UPDATE;
   PERFORM 1 FROM public.tasks t WHERE t.project_id = v_existing.project_id ORDER BY t.id FOR UPDATE;
 
   IF (SELECT count(*) FROM public.tasks t WHERE t.project_id = v_existing.project_id
@@ -1130,9 +1191,10 @@ BEGIN
     RETURN jsonb_build_object('status', 'rejected', 'reason', 'invalid_task_ids');
   END IF;
   IF NOT EXISTS (
-    SELECT 1 FROM public.projects p WHERE p.id = v_project_id AND p.owner_id = v_owner
+    SELECT 1 FROM public.projects p
+    WHERE p.id = v_project_id AND p.owner_id = v_owner AND p.deleted_at IS NULL
   ) THEN
-    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'project_not_owned');
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'project_not_owned_or_deleted');
   END IF;
   IF (SELECT count(*) FROM public.tasks t
       WHERE t.project_id = v_project_id AND t.id = ANY(v_task_ids)) <> cardinality(v_task_ids) THEN
@@ -1190,6 +1252,12 @@ BEGIN
   END IF;
   IF v_existing.owner_id <> v_owner OR v_existing.kind <> 'keep-children' THEN
     RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'manifest_not_owned');
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM public.projects p
+    WHERE p.id = v_existing.project_id AND p.owner_id = v_owner AND p.deleted_at IS NULL
+  ) THEN
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'project_not_owned_or_deleted');
   END IF;
   RETURN jsonb_build_object(
     'status', 'ok',
@@ -1255,6 +1323,12 @@ DECLARE
 BEGIN
   IF v_owner IS NULL OR v_project_id IS NULL OR v_deleted_task_id IS NULL THEN
     RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'missing required fields');
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM public.projects p
+    WHERE p.id = v_project_id AND p.owner_id = v_owner AND p.deleted_at IS NULL
+  ) THEN
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'project_not_owned_or_deleted');
   END IF;
   SELECT m.* INTO v_existing
   FROM public.task_structure_operation_manifests m
@@ -1358,3 +1432,5 @@ COMMENT ON FUNCTION public.sync_restore_task_structure_operation_v1(jsonb) IS
   'Exact structural inverse for a stored keep-children manifest; content is preserved.';
 
 NOTIFY pgrst, 'reload schema';
+
+COMMIT;

@@ -328,8 +328,16 @@ DECLARE
   v_fn oid := pg_catalog.to_regprocedure('public.sync_upsert_connection__unguarded_20260628(jsonb)');
   v_definition text;
   v_body text;
+  v_body_md5 text;
   v_after text;
+  v_after_md5 text;
   v_expected text;
+  v_owner oid;
+  v_secdef boolean;
+  v_config text[];
+  v_acl aclitem[];
+  -- Exact p.prosrc md5 after the six reviewed replacements on the fdcb... preimage.
+  v_final_body_md5 text := 'ff79a3724c4e11a28b387837b8c82413';
   v_version_anchor text := '  v_local_deleted TIMESTAMPTZ := NULLIF(payload->''connection''->>''deleted_at'', '''')::TIMESTAMPTZ;';
   v_version_decl text := v_version_anchor || chr(10) || '  v_identity_version SMALLINT := COALESCE((v_conn->>''identity_version'')::SMALLINT, 1);';
   v_tombstone_anchor text := '  IF v_endpoint_tombstone_deleted IS NOT NULL AND v_endpoint_tombstone_deleted >= v_local_freshness THEN';
@@ -348,19 +356,30 @@ DECLARE
 BEGIN
   IF v_fn IS NULL THEN RAISE EXCEPTION 'connection upsert helper missing'; END IF;
   SELECT replace(pg_catalog.pg_get_functiondef(v_fn),chr(13)||chr(10),chr(10)),
-         replace(p.prosrc,chr(13)||chr(10),chr(10))
-    INTO v_definition,v_body FROM pg_catalog.pg_proc p WHERE p.oid=v_fn;
-  IF position(v_version_decl IN v_body) > 0
-     AND (length(v_body)-length(replace(v_body,v_tombstone_guard,'')))/length(v_tombstone_guard)=2
-     AND position(v_columns_patched IN v_body)>0
-     AND position(v_values_patched IN v_body)>0
-     AND position(v_update_patched IN v_body)>0
-     AND position(v_floor_guard IN v_body)>0 THEN
+         replace(p.prosrc,chr(13)||chr(10),chr(10)),
+         p.proowner,p.prosecdef,p.proconfig,p.proacl
+    INTO v_definition,v_body,v_owner,v_secdef,v_config,v_acl
+    FROM pg_catalog.pg_proc p WHERE p.oid=v_fn;
+  IF v_owner IS DISTINCT FROM 'postgres'::regrole
+     OR v_secdef IS DISTINCT FROM true
+     OR v_config IS DISTINCT FROM ARRAY['search_path=public, pg_temp']::text[]
+     OR v_acl IS NULL
+     OR pg_catalog.has_function_privilege('anon', v_fn, 'EXECUTE')
+     OR pg_catalog.has_function_privilege('authenticated', v_fn, 'EXECUTE')
+     OR pg_catalog.has_function_privilege('service_role', v_fn, 'EXECUTE')
+     OR EXISTS (
+       SELECT 1 FROM pg_catalog.aclexplode(v_acl) acl
+       WHERE acl.privilege_type = 'EXECUTE' AND acl.grantee <> v_owner
+     ) THEN
+    RAISE EXCEPTION 'connection identity RPC reviewed metadata drift';
+  END IF;
+  v_body_md5 := pg_catalog.md5(v_body);
+  IF v_body_md5 = v_final_body_md5 THEN
     RAISE NOTICE 'connection identity RPC already at reviewed postimage';
     RETURN;
   END IF;
-  IF pg_catalog.md5(v_body) <> 'fdcb737166c84f502f2a1f4c551bd8f2' THEN
-    RAISE EXCEPTION 'unreviewed connection upsert preimage: %', pg_catalog.md5(v_body);
+  IF v_body_md5 <> 'fdcb737166c84f502f2a1f4c551bd8f2' THEN
+    RAISE EXCEPTION 'unreviewed connection upsert preimage: %', v_body_md5;
   END IF;
   IF (length(v_definition)-length(replace(v_definition,v_version_anchor,'')))/length(v_version_anchor)<>1
      OR (length(v_definition)-length(replace(v_definition,v_tombstone_anchor,'')))/length(v_tombstone_anchor)<>2
@@ -378,6 +397,10 @@ BEGIN
     v_values_anchor,v_values_patched),
     v_update_anchor,v_update_patched);
   v_expected := replace(v_expected, v_floor_anchor, v_floor_guard || v_floor_anchor);
+  IF pg_catalog.md5(v_expected) <> v_final_body_md5 THEN
+    RAISE EXCEPTION 'connection identity RPC expected postimage drift: expected %, got %',
+      v_final_body_md5, pg_catalog.md5(v_expected);
+  END IF;
   v_definition := replace(v_definition,v_version_anchor,v_version_decl);
   v_definition := replace(v_definition,v_tombstone_anchor,v_tombstone_guard);
   v_definition := replace(v_definition,v_columns_anchor,v_columns_patched);
@@ -386,9 +409,21 @@ BEGIN
   v_definition := replace(v_definition, v_floor_anchor, v_floor_guard || v_floor_anchor);
   EXECUTE v_definition;
   SELECT replace(p.prosrc,chr(13)||chr(10),chr(10)) INTO v_after FROM pg_catalog.pg_proc p WHERE p.oid=v_fn;
-  IF v_after IS DISTINCT FROM v_expected THEN
+  v_after_md5 := pg_catalog.md5(v_after);
+  IF v_after IS DISTINCT FROM v_expected OR v_after_md5 IS DISTINCT FROM v_final_body_md5 THEN
     RAISE EXCEPTION 'connection identity RPC postimage mismatch: expected %, got %',
-      pg_catalog.md5(v_expected), pg_catalog.md5(v_after);
+      v_final_body_md5, v_after_md5;
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_catalog.pg_proc p
+    WHERE p.oid=v_fn AND (
+      p.proowner IS DISTINCT FROM v_owner
+      OR p.prosecdef IS DISTINCT FROM v_secdef
+      OR p.proconfig IS DISTINCT FROM v_config
+      OR p.proacl IS DISTINCT FROM v_acl
+    )
+  ) THEN
+    RAISE EXCEPTION 'connection identity RPC postimage changed reviewed function metadata';
   END IF;
 END;
 $connection_identity_rpc$;

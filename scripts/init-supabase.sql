@@ -20678,7 +20678,7 @@ DO $migration$
 DECLARE
   definition text;
   body_hash text;
-  normalized_body text;
+  function_metadata record;
   baseline_replacement text;
   expected_postimage text;
   baseline_anchor text := '          ''base_updated_at'', NEW.base_updated_at,' || chr(10) || '          ''project_id'', COALESCE(';
@@ -20704,28 +20704,55 @@ DECLARE
 $guard$;
 BEGIN
   receipt_guard := replace(receipt_guard, chr(13) || chr(10), chr(10));
-  SELECT md5(replace(p.prosrc, chr(13) || chr(10), chr(10))), replace(pg_get_functiondef(p.oid), chr(13) || chr(10), chr(10)),
-    replace(p.prosrc, chr(13) || chr(10), chr(10)) INTO body_hash, definition, normalized_body
+  SELECT md5(replace(p.prosrc, chr(13) || chr(10), chr(10))), replace(pg_get_functiondef(p.oid), chr(13) || chr(10), chr(10))
+    INTO body_hash, definition
     FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
     WHERE n.nspname='public' AND p.proname='sync_apply_command_domain_tables'
       AND p.pronargs=0 AND p.prorettype='trigger'::regtype;
   IF body_hash IS NULL THEN RAISE EXCEPTION 'domain apply function missing'; END IF;
+  SELECT p.oid,p.proowner,p.prosecdef,p.proconfig,p.proacl INTO function_metadata
+    FROM pg_catalog.pg_proc p
+    WHERE p.oid=pg_catalog.to_regprocedure('public.sync_apply_command_domain_tables()');
+  IF function_metadata.proowner IS DISTINCT FROM 'postgres'::regrole
+    OR function_metadata.prosecdef IS DISTINCT FROM TRUE
+    OR function_metadata.proconfig IS DISTINCT FROM ARRAY['search_path=public, extensions, pg_temp']::text[]
+    OR pg_catalog.has_function_privilege('anon',function_metadata.oid,'EXECUTE')
+    OR pg_catalog.has_function_privilege('authenticated',function_metadata.oid,'EXECUTE')
+    OR NOT pg_catalog.has_function_privilege('service_role',function_metadata.oid,'EXECUTE')
+    OR EXISTS(SELECT 1 FROM pg_catalog.aclexplode(COALESCE(function_metadata.proacl,
+      pg_catalog.acldefault('f',function_metadata.proowner))) a
+      WHERE a.privilege_type <> 'EXECUTE'
+        OR a.grantee NOT IN(function_metadata.proowner,'service_role'::regrole::oid)
+        OR (a.grantee <> function_metadata.proowner AND a.is_grantable))
+  THEN RAISE EXCEPTION 'domain apply function metadata drift'; END IF;
   -- Running this after init-supabase.sql is a supported no-op. Only the exact
   -- reviewed postimages are accepted here; never infer state from a substring.
   -- a302d... is the exact outer-LF-trimmed postimage of the reviewed 6b preimage.
-  IF body_hash IN ('a6e7dfa78fe6762e8aef7f47ba5151fe','d308f517497e753e3240d203a7d27ce3','a302d3c48f38986a18b3a2a9ab9daf79') THEN
+  IF body_hash IN ('d308f517497e753e3240d203a7d27ce3','a302d3c48f38986a18b3a2a9ab9daf79','771ff983a7688722a7503f8ff00a04b2') THEN
     RAISE NOTICE 'offline task delete receipt boundary already present and verified';
     RETURN;
   END IF;
-  -- Two exact reviewed preimages. Both differ only in outer newline characters;
-  -- their function bodies share the same compressed anchors.
-  IF body_hash NOT IN ('154324450286d264ddce4a52c4d2c97b','6b48a1e4fd5e022df00c82f6aa00c6ee') THEN
+  -- Three exact reviewed preimages: the formatted fresh-init body (a6e7),
+  -- and the two compact production bodies (154/6b).
+  IF body_hash NOT IN ('a6e7dfa78fe6762e8aef7f47ba5151fe','154324450286d264ddce4a52c4d2c97b','6b48a1e4fd5e022df00c82f6aa00c6ee') THEN
     RAISE EXCEPTION 'unreviewed domain apply preimage: %',body_hash;
   END IF;
-  baseline_anchor := '''base_updated_at'',NEW.base_updated_at,''project_id'',COALESCE(';
-  baseline_replacement := '''base_updated_at'',NEW.base_updated_at,''base_updated_at_map'',jsonb_build_object(NEW.entity_id::text,NULLIF(NEW.base_updated_at,'''')),''project_id'',COALESCE(';
-  receipt_anchor := '      domain_status:=COALESCE(domain_result->>''status'',''unknown'');';
-  expected_postimage := md5(replace(replace(normalized_body, baseline_anchor, baseline_replacement), receipt_anchor, receipt_anchor || receipt_guard));
+  IF body_hash = 'a6e7dfa78fe6762e8aef7f47ba5151fe' THEN
+    baseline_replacement := '          ''base_updated_at'', NEW.base_updated_at,' || chr(10)
+      || '          ''base_updated_at_map'', jsonb_build_object(NEW.entity_id::text, NULLIF(NEW.base_updated_at, '''')),' || chr(10)
+      || '          ''project_id'', COALESCE(';
+    expected_postimage := '771ff983a7688722a7503f8ff00a04b2';
+  ELSIF body_hash = '154324450286d264ddce4a52c4d2c97b' THEN
+    baseline_anchor := '''base_updated_at'',NEW.base_updated_at,''project_id'',COALESCE(';
+    baseline_replacement := '''base_updated_at'',NEW.base_updated_at,''base_updated_at_map'',jsonb_build_object(NEW.entity_id::text,NULLIF(NEW.base_updated_at,'''')),''project_id'',COALESCE(';
+    receipt_anchor := '      domain_status:=COALESCE(domain_result->>''status'',''unknown'');';
+    expected_postimage := 'd308f517497e753e3240d203a7d27ce3';
+  ELSIF body_hash = '6b48a1e4fd5e022df00c82f6aa00c6ee' THEN
+    baseline_anchor := '''base_updated_at'',NEW.base_updated_at,''project_id'',COALESCE(';
+    baseline_replacement := '''base_updated_at'',NEW.base_updated_at,''base_updated_at_map'',jsonb_build_object(NEW.entity_id::text,NULLIF(NEW.base_updated_at,'''')),''project_id'',COALESCE(';
+    receipt_anchor := '      domain_status:=COALESCE(domain_result->>''status'',''unknown'');';
+    expected_postimage := 'a302d3c48f38986a18b3a2a9ab9daf79';
+  END IF;
   IF (length(definition)-length(replace(definition, baseline_anchor, '')))/length(baseline_anchor) <> 1
     OR (length(definition)-length(replace(definition, receipt_anchor, '')))/length(receipt_anchor) <> 1 THEN
     RAISE EXCEPTION 'domain apply patch anchors are not unique';
@@ -21355,8 +21382,16 @@ DECLARE
   v_fn oid := pg_catalog.to_regprocedure('public.sync_upsert_connection__unguarded_20260628(jsonb)');
   v_definition text;
   v_body text;
+  v_body_md5 text;
   v_after text;
+  v_after_md5 text;
   v_expected text;
+  v_owner oid;
+  v_secdef boolean;
+  v_config text[];
+  v_acl aclitem[];
+  -- Exact p.prosrc md5 after the six reviewed replacements on the fdcb... preimage.
+  v_final_body_md5 text := 'ff79a3724c4e11a28b387837b8c82413';
   v_version_anchor text := '  v_local_deleted TIMESTAMPTZ := NULLIF(payload->''connection''->>''deleted_at'', '''')::TIMESTAMPTZ;';
   v_version_decl text := v_version_anchor || chr(10) || '  v_identity_version SMALLINT := COALESCE((v_conn->>''identity_version'')::SMALLINT, 1);';
   v_tombstone_anchor text := '  IF v_endpoint_tombstone_deleted IS NOT NULL AND v_endpoint_tombstone_deleted >= v_local_freshness THEN';
@@ -21375,19 +21410,30 @@ DECLARE
 BEGIN
   IF v_fn IS NULL THEN RAISE EXCEPTION 'connection upsert helper missing'; END IF;
   SELECT replace(pg_catalog.pg_get_functiondef(v_fn),chr(13)||chr(10),chr(10)),
-         replace(p.prosrc,chr(13)||chr(10),chr(10))
-    INTO v_definition,v_body FROM pg_catalog.pg_proc p WHERE p.oid=v_fn;
-  IF position(v_version_decl IN v_body) > 0
-     AND (length(v_body)-length(replace(v_body,v_tombstone_guard,'')))/length(v_tombstone_guard)=2
-     AND position(v_columns_patched IN v_body)>0
-     AND position(v_values_patched IN v_body)>0
-     AND position(v_update_patched IN v_body)>0
-     AND position(v_floor_guard IN v_body)>0 THEN
+         replace(p.prosrc,chr(13)||chr(10),chr(10)),
+         p.proowner,p.prosecdef,p.proconfig,p.proacl
+    INTO v_definition,v_body,v_owner,v_secdef,v_config,v_acl
+    FROM pg_catalog.pg_proc p WHERE p.oid=v_fn;
+  IF v_owner IS DISTINCT FROM 'postgres'::regrole
+     OR v_secdef IS DISTINCT FROM true
+     OR v_config IS DISTINCT FROM ARRAY['search_path=public, pg_temp']::text[]
+     OR v_acl IS NULL
+     OR pg_catalog.has_function_privilege('anon', v_fn, 'EXECUTE')
+     OR pg_catalog.has_function_privilege('authenticated', v_fn, 'EXECUTE')
+     OR pg_catalog.has_function_privilege('service_role', v_fn, 'EXECUTE')
+     OR EXISTS (
+       SELECT 1 FROM pg_catalog.aclexplode(v_acl) acl
+       WHERE acl.privilege_type = 'EXECUTE' AND acl.grantee <> v_owner
+     ) THEN
+    RAISE EXCEPTION 'connection identity RPC reviewed metadata drift';
+  END IF;
+  v_body_md5 := pg_catalog.md5(v_body);
+  IF v_body_md5 = v_final_body_md5 THEN
     RAISE NOTICE 'connection identity RPC already at reviewed postimage';
     RETURN;
   END IF;
-  IF pg_catalog.md5(v_body) <> 'fdcb737166c84f502f2a1f4c551bd8f2' THEN
-    RAISE EXCEPTION 'unreviewed connection upsert preimage: %', pg_catalog.md5(v_body);
+  IF v_body_md5 <> 'fdcb737166c84f502f2a1f4c551bd8f2' THEN
+    RAISE EXCEPTION 'unreviewed connection upsert preimage: %', v_body_md5;
   END IF;
   IF (length(v_definition)-length(replace(v_definition,v_version_anchor,'')))/length(v_version_anchor)<>1
      OR (length(v_definition)-length(replace(v_definition,v_tombstone_anchor,'')))/length(v_tombstone_anchor)<>2
@@ -21405,6 +21451,10 @@ BEGIN
     v_values_anchor,v_values_patched),
     v_update_anchor,v_update_patched);
   v_expected := replace(v_expected, v_floor_anchor, v_floor_guard || v_floor_anchor);
+  IF pg_catalog.md5(v_expected) <> v_final_body_md5 THEN
+    RAISE EXCEPTION 'connection identity RPC expected postimage drift: expected %, got %',
+      v_final_body_md5, pg_catalog.md5(v_expected);
+  END IF;
   v_definition := replace(v_definition,v_version_anchor,v_version_decl);
   v_definition := replace(v_definition,v_tombstone_anchor,v_tombstone_guard);
   v_definition := replace(v_definition,v_columns_anchor,v_columns_patched);
@@ -21413,9 +21463,21 @@ BEGIN
   v_definition := replace(v_definition, v_floor_anchor, v_floor_guard || v_floor_anchor);
   EXECUTE v_definition;
   SELECT replace(p.prosrc,chr(13)||chr(10),chr(10)) INTO v_after FROM pg_catalog.pg_proc p WHERE p.oid=v_fn;
-  IF v_after IS DISTINCT FROM v_expected THEN
+  v_after_md5 := pg_catalog.md5(v_after);
+  IF v_after IS DISTINCT FROM v_expected OR v_after_md5 IS DISTINCT FROM v_final_body_md5 THEN
     RAISE EXCEPTION 'connection identity RPC postimage mismatch: expected %, got %',
-      pg_catalog.md5(v_expected), pg_catalog.md5(v_after);
+      v_final_body_md5, v_after_md5;
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_catalog.pg_proc p
+    WHERE p.oid=v_fn AND (
+      p.proowner IS DISTINCT FROM v_owner
+      OR p.prosecdef IS DISTINCT FROM v_secdef
+      OR p.proconfig IS DISTINCT FROM v_config
+      OR p.proacl IS DISTINCT FROM v_acl
+    )
+  ) THEN
+    RAISE EXCEPTION 'connection identity RPC postimage changed reviewed function metadata';
   END IF;
 END;
 $connection_identity_rpc$;
@@ -21570,6 +21632,7 @@ NOTIFY pgrst, 'reload schema';
 
 
 -- Source migration 20261207110000_task_structure_keep_children_manifest.sql
+
 -- Operation-bound structural pre/post manifest for keep-children deletes.
 -- Candidate only: requires 20261206070000_task_structure_revision.sql.
 -- This migration does not alter legacy sync_delete_tasks or client transport.
@@ -21582,6 +21645,51 @@ NOTIFY pgrst, 'reload schema';
 --   * forward and restore are each one database transaction.
 -- Full task rows, title, content, attachments, tags and attention metadata are
 -- deliberately not stored: restore writes structure fields only.
+
+-- Never silently replace a same-signature manual hotfix. Absent signatures are
+-- admitted for first install; exact reviewed prior/final bodies plus metadata
+-- are admitted for convergence. Retain helper OIDs instead of DROP/CREATE.
+DO $structure_function_preimages$
+DECLARE expected record; existing record; function_oid oid;
+BEGIN
+  FOR expected IN
+    SELECT * FROM (VALUES
+      ('public.task_structure_manifest_digest(uuid, uuid, uuid, text, jsonb)', ARRAY['78f01f44b006512e0e87776682b0af5c']::text[], false, 'search_path=pg_catalog', 'sql', 'i'),
+      ('public.task_structure_validate_members(jsonb)', ARRAY['a0e2a402c33afbb83e30c1629a2a778e']::text[], false, 'search_path=pg_catalog', 'plpgsql', 'v'),
+      ('public.task_structure_assert_valid_tree(uuid)', ARRAY['9deab8f4819c773964f67467108a4f4a']::text[], false, 'search_path=pg_catalog, pg_temp', 'plpgsql', 'v'),
+      ('public.sync_apply_task_structure_keep_children_v1(jsonb)', ARRAY['6352dcf23f585e69a5608d52a485ccea', 'e7b3f30625bfcaa460f5c9cf0c37b1c2']::text[], true, 'search_path=pg_catalog, pg_temp', 'plpgsql', 'v'),
+      ('public.sync_restore_task_structure_operation_v1(jsonb)', ARRAY['463ffd2aef96b9fcd470b256d3d37f79', '0d5bc53b205a31a4b17c5368b8171ea7']::text[], true, 'search_path=pg_catalog, pg_temp', 'plpgsql', 'v'),
+      ('public.sync_read_task_structure_members_v1(jsonb)', ARRAY['3a1b703a5bd43097b68910438e1e4394', '7576098bd853587ecb03e9b3ae907a14']::text[], true, 'search_path=pg_catalog, pg_temp', 'plpgsql', 'v'),
+      ('public.sync_get_task_structure_operation_v1(jsonb)', ARRAY['069c0aebb4e3c4d04e84fc6a86678905', '1d31897edcbd22ba4694fc734e77ff6a']::text[], true, 'search_path=pg_catalog, pg_temp', 'plpgsql', 'v'),
+      ('public.sync_get_task_structure_operation_for_task_v1(jsonb)', ARRAY['f38f5f79f5a3c917e8e9ee371009708a', '76c599f72ed4799ff19a2bfd9cf95fdb']::text[], true, 'search_path=pg_catalog, pg_temp', 'plpgsql', 'v')
+    ) AS reviewed(signature, body_md5s, security_definer, search_path, language_name, volatility)
+  LOOP
+    function_oid := pg_catalog.to_regprocedure(expected.signature);
+    IF function_oid IS NULL THEN CONTINUE; END IF;
+    SELECT p.*, l.lanname INTO existing FROM pg_catalog.pg_proc p
+      JOIN pg_catalog.pg_language l ON l.oid=p.prolang WHERE p.oid=function_oid;
+    IF pg_catalog.md5(pg_catalog.replace(existing.prosrc, chr(13)||chr(10), chr(10))) <> ALL(expected.body_md5s)
+      OR existing.proowner IS DISTINCT FROM 'postgres'::regrole
+      OR existing.prosecdef IS DISTINCT FROM expected.security_definer
+      OR existing.proconfig IS DISTINCT FROM ARRAY[expected.search_path]::text[]
+      OR existing.lanname IS DISTINCT FROM expected.language_name
+      OR existing.provolatile::text IS DISTINCT FROM expected.volatility
+      OR pg_catalog.has_function_privilege('anon', function_oid, 'EXECUTE')
+      OR pg_catalog.has_function_privilege('service_role', function_oid, 'EXECUTE')
+      OR pg_catalog.has_function_privilege('authenticated', function_oid, 'EXECUTE') IS DISTINCT FROM expected.security_definer
+      OR EXISTS (
+        SELECT 1 FROM pg_catalog.aclexplode(
+          COALESCE(existing.proacl, pg_catalog.acldefault('f', existing.proowner))) a
+        WHERE a.privilege_type <> 'EXECUTE' OR a.grantee NOT IN (existing.proowner,
+          CASE WHEN expected.security_definer THEN 'authenticated'::regrole::oid ELSE existing.proowner END)
+          OR (a.grantee <> existing.proowner AND a.is_grantable)
+      )
+    THEN
+      RAISE EXCEPTION 'unreviewed task structure function: %', expected.signature;
+    END IF;
+  END LOOP;
+END;
+$structure_function_preimages$;
 
 DO $preflight$
 BEGIN
@@ -21842,7 +21950,6 @@ REVOKE ALL ON FUNCTION public.task_structure_manifest_digest(uuid, uuid, uuid, t
   FROM PUBLIC, anon, authenticated, service_role;
 
 -- Validate the caller declaration without touching business rows.
-DROP FUNCTION IF EXISTS public.task_structure_validate_members(jsonb);
 CREATE OR REPLACE FUNCTION public.task_structure_validate_members(p_members JSONB)
 RETURNS TABLE (
   task_id UUID,
@@ -22072,7 +22179,18 @@ BEGIN
 
   SELECT * INTO v_existing FROM public.task_structure_operation_manifests m
   WHERE m.operation_id = v_operation_id FOR UPDATE;
-  IF FOUND THEN
+
+  -- Recheck the live project after locking the operation. This serializes owner
+  -- transfers with replay/restore and keeps a retired project from exposing or
+  -- mutating its structural recovery manifest.
+  PERFORM 1 FROM public.projects p
+  WHERE p.id = v_project_id AND p.owner_id = v_owner AND p.deleted_at IS NULL
+  FOR UPDATE;
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'project_not_owned_or_deleted');
+  END IF;
+
+  IF v_existing.operation_id IS NOT NULL THEN
     IF v_existing.owner_id <> v_owner OR v_existing.project_id <> v_project_id OR v_existing.kind <> 'keep-children' THEN
       RETURN jsonb_build_object('status', 'rejected', 'reason', 'operation_identity_mismatch');
     END IF;
@@ -22107,11 +22225,6 @@ BEGIN
         FROM public.task_structure_operation_members m WHERE m.operation_id = v_operation_id
       ), '[]'::jsonb)
     );
-  END IF;
-
-  PERFORM 1 FROM public.projects p WHERE p.id = v_project_id AND p.owner_id = v_owner FOR UPDATE;
-  IF NOT FOUND THEN
-    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'project_not_owned');
   END IF;
 
   PERFORM 1 FROM public.tasks t WHERE t.project_id = v_project_id ORDER BY t.id FOR UPDATE;
@@ -22436,6 +22549,14 @@ BEGIN
   IF v_existing.owner_id <> v_owner OR v_existing.kind <> 'keep-children' THEN
     RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'manifest_not_owned');
   END IF;
+
+  PERFORM 1 FROM public.projects p
+  WHERE p.id = v_existing.project_id AND p.owner_id = v_owner AND p.deleted_at IS NULL
+  FOR UPDATE;
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'project_not_owned_or_deleted');
+  END IF;
+
   IF v_existing.manifest_digest <> v_manifest_digest THEN
     RETURN jsonb_build_object('status', 'rejected', 'reason', 'manifest_digest_mismatch');
   END IF;
@@ -22479,7 +22600,6 @@ BEGIN
     RETURN jsonb_build_object('status', 'rejected', 'reason', 'connection_count_mismatch');
   END IF;
 
-  PERFORM 1 FROM public.projects p WHERE p.id = v_existing.project_id FOR UPDATE;
   PERFORM 1 FROM public.tasks t WHERE t.project_id = v_existing.project_id ORDER BY t.id FOR UPDATE;
 
   IF (SELECT count(*) FROM public.tasks t WHERE t.project_id = v_existing.project_id
@@ -22702,9 +22822,10 @@ BEGIN
     RETURN jsonb_build_object('status', 'rejected', 'reason', 'invalid_task_ids');
   END IF;
   IF NOT EXISTS (
-    SELECT 1 FROM public.projects p WHERE p.id = v_project_id AND p.owner_id = v_owner
+    SELECT 1 FROM public.projects p
+    WHERE p.id = v_project_id AND p.owner_id = v_owner AND p.deleted_at IS NULL
   ) THEN
-    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'project_not_owned');
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'project_not_owned_or_deleted');
   END IF;
   IF (SELECT count(*) FROM public.tasks t
       WHERE t.project_id = v_project_id AND t.id = ANY(v_task_ids)) <> cardinality(v_task_ids) THEN
@@ -22762,6 +22883,12 @@ BEGIN
   END IF;
   IF v_existing.owner_id <> v_owner OR v_existing.kind <> 'keep-children' THEN
     RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'manifest_not_owned');
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM public.projects p
+    WHERE p.id = v_existing.project_id AND p.owner_id = v_owner AND p.deleted_at IS NULL
+  ) THEN
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'project_not_owned_or_deleted');
   END IF;
   RETURN jsonb_build_object(
     'status', 'ok',
@@ -22827,6 +22954,12 @@ DECLARE
 BEGIN
   IF v_owner IS NULL OR v_project_id IS NULL OR v_deleted_task_id IS NULL THEN
     RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'missing required fields');
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM public.projects p
+    WHERE p.id = v_project_id AND p.owner_id = v_owner AND p.deleted_at IS NULL
+  ) THEN
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'project_not_owned_or_deleted');
   END IF;
   SELECT m.* INTO v_existing
   FROM public.task_structure_operation_manifests m

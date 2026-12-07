@@ -117,13 +117,13 @@ import { DemoPreviewMemoryService } from './demo-preview-memory.service';
             <app-dock-status-machine [forcedMode]="state() === 'minimal' ? 'minimal' : 'full'" />
           }
           @if (state() === 'gate') { <app-gate-card /> }
-          @if (state() === 'scene' || state() === 'follower-recovery' || state() === 'follower-exported' || state() === 'fragment' || state() === 'zen' || state() === 'burnout') {
+          @if (state() === 'scene' || state() === 'leader-collapse-before' || state() === 'leader-collapse-result' || state() === 'follower-recovery' || state() === 'follower-exported' || state() === 'fragment' || state() === 'zen' || state() === 'burnout') {
             <div class="contained-scene">
               @if (state() === 'follower-recovery' || state() === 'follower-exported') {
                 <button type="button" data-testid="follower-recovery-export" (click)="followerRecoveryExported.set(true)">导出安全包</button>
                 @if (followerRecoveryExported() || state() === 'follower-exported') { <output data-testid="follower-recovery-result">已保留待核对记录</output> }
               }
-              <app-dock-focus-scene [active]="true" [scrimOn]="true" [backdropInteractive]="state() !== 'follower-recovery' && state() !== 'follower-exported'" [sceneMode]="sceneMode()" [reducedMotion]="true" />
+              <app-dock-focus-scene [active]="true" [scrimOn]="sceneScrimOn()" [backdropInteractive]="state() !== 'follower-recovery' && state() !== 'follower-exported'" [sceneMode]="sceneMode()" [reducedMotion]="true" />
             </div>
           }
         }
@@ -301,6 +301,8 @@ export class DemoPreviewSurfacesComponent {
     this.siyuanMode.set(state === 'siyuan-direct' ? 'direct' : state === 'siyuan-cache' ? 'cache-only' : 'extension-relay');
     this.transferMessage.set(state === 'attachment-done' ? '虚拟附件已导入：2 个文件' : '虚拟附件：2 个文件');
   }
+  sceneScrimOn(): boolean { return this.state() !== 'leader-collapse-result'; }
+
   sceneMode(): 'steady' | 'fragment' | 'zen' | 'burnout' {
     const state = this.state();
     return state === 'fragment' || state === 'zen' || state === 'burnout' ? state : 'steady';

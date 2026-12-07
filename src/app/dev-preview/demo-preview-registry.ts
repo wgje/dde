@@ -7,6 +7,8 @@ export interface DemoPreviewScenario {
 
 /** Stable URLs describe fixtures, never persisted entity IDs or user data. */
 export const DEMO_PREVIEW_SCENARIOS: readonly DemoPreviewScenario[] = [
+  {"widget":"focus","state":"leader-collapse-before","title":"专注背景 · 收起前","steps":"真实背景组件的操作前状态；完整停泊坞折叠链由组件测试覆盖。"},
+  {"widget":"focus","state":"leader-collapse-result","title":"专注背景 · 收起后","steps":"保留专注、关闭幕帘的就绪结果；打开链接不会代执行折叠。"},
   {"widget":"sidebar","state":"follower-recovery","title":"跟随设备导航与安全出口","steps":"共享专注保持只读，本机侧栏可操作；只使用内存样例。"},
   {"widget":"focus","state":"follower-recovery","title":"跟随设备恢复入口","steps":"点击导出安全包，仅模拟内存结果。"},
   {"widget":"focus","state":"follower-exported","title":"跟随设备导出结果","steps":"结果示例，不会读取或下载真实数据。"},

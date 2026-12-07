@@ -599,6 +599,129 @@ BEGIN
 END;
 $test$;
 
+-- A transferred or retired project must not expose its structural manifest or
+-- allow an old owner to replay/restore through a previously valid operation.
+-- This stays in the first transaction so the pg_temp fixture helpers defined at
+-- the top remain available; the final ROLLBACK still isolates all fixtures.
+DO $project_scope$
+DECLARE
+  v_owner uuid := '7a2f3d19-3333-4c6b-9a31-1c2f22100003';
+  v_new_owner uuid := '7a2f3d19-4444-4c6b-9a31-1c2f22100004';
+  v_project uuid := '7a2f3d19-ccc1-4c6b-9a31-1c2f22100001';
+  v_root uuid := '7a2f3d19-ccc1-4c6b-9a31-1c2f22100002';
+  v_parent uuid := '7a2f3d19-ccc1-4c6b-9a31-1c2f22100003';
+  v_child uuid := '7a2f3d19-ccc1-4c6b-9a31-1c2f22100004';
+  v_grandchild uuid := '7a2f3d19-ccc1-4c6b-9a31-1c2f22100005';
+  v_operation uuid := '7a2f3d19-ccc1-4c6b-9a31-1c2f22100006';
+  v_restore_operation uuid := '7a2f3d19-ccc1-4c6b-9a31-1c2f22100007';
+  v_deleted_at timestamptz := '2026-12-07T11:00:00Z';
+  v_members jsonb;
+  v_apply_payload jsonb;
+  v_result jsonb;
+  v_manifest_digest text;
+  v_tasks_before jsonb;
+  v_tasks_after jsonb;
+  v_manifest_before jsonb;
+  v_manifest_after jsonb;
+BEGIN
+  INSERT INTO auth.users(id) VALUES (v_owner), (v_new_owner);
+  PERFORM set_config('request.jwt.claim.sub', v_owner::text, true);
+  PERFORM set_config('request.jwt.claims', jsonb_build_object('sub', v_owner, 'role', 'authenticated')::text, true);
+  INSERT INTO public.projects(id, owner_id, title) VALUES (v_project, v_owner, 'project scope fixture');
+  INSERT INTO public.tasks(id, project_id, parent_id, title, content, stage, "order", rank, x, y, short_id, parking_meta) VALUES
+    (v_root, v_project, NULL, 'root', 'root', 1, 1, 10000, 0, 0, 'R', NULL),
+    (v_parent, v_project, v_root, 'parent', 'parent', 2, 1, 10000, 10, 10, 'P', NULL),
+    (v_child, v_project, v_parent, 'child', 'child', 3, 1, 20000, 20, 20, 'C', NULL),
+    (v_grandchild, v_project, v_child, 'grandchild', 'grandchild', 4, 1, 30000, 30, 30, 'G', NULL);
+  v_members := pg_temp.kc_members_for_project(v_project, v_root, v_parent, v_child, v_grandchild, v_deleted_at);
+  v_apply_payload := jsonb_build_object(
+    'operation_id', v_operation, 'project_id', v_project, 'deleted_task_id', v_parent, 'members', v_members
+  );
+  v_result := public.sync_apply_task_structure_keep_children_v1(v_apply_payload);
+  IF v_result->>'status' <> 'applied' THEN
+    RAISE EXCEPTION 'project scope fixture forward failed: %', v_result;
+  END IF;
+  v_manifest_digest := v_result->>'manifest_digest';
+
+  PERFORM set_config('request.jwt.claim.sub', v_owner::text, true);
+  UPDATE public.projects SET owner_id = v_new_owner WHERE id = v_project;
+  SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id) INTO v_tasks_before FROM public.tasks t WHERE t.project_id = v_project;
+  SELECT to_jsonb(m) INTO v_manifest_before FROM public.task_structure_operation_manifests m WHERE m.operation_id = v_operation;
+
+  v_result := public.sync_apply_task_structure_keep_children_v1(v_apply_payload);
+  IF v_result->>'status' <> 'unauthorized' OR v_result->>'reason' <> 'project_not_owned_or_deleted' THEN
+    RAISE EXCEPTION 'old-owner replay was not denied: %', v_result;
+  END IF;
+  v_result := public.sync_restore_task_structure_operation_v1(jsonb_build_object(
+    'operation_id', v_operation, 'restore_operation_id', v_restore_operation,
+    'manifest_digest', v_manifest_digest
+  ));
+  IF v_result->>'status' <> 'unauthorized' OR v_result->>'reason' <> 'project_not_owned_or_deleted' THEN
+    RAISE EXCEPTION 'old-owner restore was not denied: %', v_result;
+  END IF;
+  v_result := public.sync_read_task_structure_members_v1(jsonb_build_object(
+    'project_id', v_project, 'task_ids', jsonb_build_array(v_parent)
+  ));
+  IF v_result->>'status' <> 'unauthorized' OR v_result->>'reason' <> 'project_not_owned_or_deleted' THEN
+    RAISE EXCEPTION 'old-owner read was not denied: %', v_result;
+  END IF;
+  v_result := public.sync_get_task_structure_operation_v1(jsonb_build_object('operation_id', v_operation));
+  IF v_result->>'status' <> 'unauthorized' OR v_result->>'reason' <> 'project_not_owned_or_deleted' THEN
+    RAISE EXCEPTION 'old-owner manifest read was not denied: %', v_result;
+  END IF;
+  v_result := public.sync_get_task_structure_operation_for_task_v1(jsonb_build_object(
+    'project_id', v_project, 'deleted_task_id', v_parent
+  ));
+  IF v_result->>'status' <> 'unauthorized' OR v_result->>'reason' <> 'project_not_owned_or_deleted' THEN
+    RAISE EXCEPTION 'old-owner task lookup was not denied: %', v_result;
+  END IF;
+
+  SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id) INTO v_tasks_after FROM public.tasks t WHERE t.project_id = v_project;
+  SELECT to_jsonb(m) INTO v_manifest_after FROM public.task_structure_operation_manifests m WHERE m.operation_id = v_operation;
+  IF v_tasks_after IS DISTINCT FROM v_tasks_before OR v_manifest_after IS DISTINCT FROM v_manifest_before THEN
+    RAISE EXCEPTION 'owner-transfer denial wrote task or manifest state';
+  END IF;
+
+  UPDATE public.projects SET owner_id = v_owner, deleted_at = now() WHERE id = v_project;
+  SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id) INTO v_tasks_before FROM public.tasks t WHERE t.project_id = v_project;
+  SELECT to_jsonb(m) INTO v_manifest_before FROM public.task_structure_operation_manifests m WHERE m.operation_id = v_operation;
+
+  v_result := public.sync_apply_task_structure_keep_children_v1(v_apply_payload);
+  IF v_result->>'status' <> 'unauthorized' OR v_result->>'reason' <> 'project_not_owned_or_deleted' THEN
+    RAISE EXCEPTION 'deleted-project replay was not denied: %', v_result;
+  END IF;
+  v_result := public.sync_restore_task_structure_operation_v1(jsonb_build_object(
+    'operation_id', v_operation, 'restore_operation_id', v_restore_operation,
+    'manifest_digest', v_manifest_digest
+  ));
+  IF v_result->>'status' <> 'unauthorized' OR v_result->>'reason' <> 'project_not_owned_or_deleted' THEN
+    RAISE EXCEPTION 'deleted-project restore was not denied: %', v_result;
+  END IF;
+  v_result := public.sync_read_task_structure_members_v1(jsonb_build_object(
+    'project_id', v_project, 'task_ids', jsonb_build_array(v_parent)
+  ));
+  IF v_result->>'status' <> 'unauthorized' OR v_result->>'reason' <> 'project_not_owned_or_deleted' THEN
+    RAISE EXCEPTION 'deleted-project read was not denied: %', v_result;
+  END IF;
+  v_result := public.sync_get_task_structure_operation_v1(jsonb_build_object('operation_id', v_operation));
+  IF v_result->>'status' <> 'unauthorized' OR v_result->>'reason' <> 'project_not_owned_or_deleted' THEN
+    RAISE EXCEPTION 'deleted-project manifest read was not denied: %', v_result;
+  END IF;
+  v_result := public.sync_get_task_structure_operation_for_task_v1(jsonb_build_object(
+    'project_id', v_project, 'deleted_task_id', v_parent
+  ));
+  IF v_result->>'status' <> 'unauthorized' OR v_result->>'reason' <> 'project_not_owned_or_deleted' THEN
+    RAISE EXCEPTION 'deleted-project task lookup was not denied: %', v_result;
+  END IF;
+
+  SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id) INTO v_tasks_after FROM public.tasks t WHERE t.project_id = v_project;
+  SELECT to_jsonb(m) INTO v_manifest_after FROM public.task_structure_operation_manifests m WHERE m.operation_id = v_operation;
+  IF v_tasks_after IS DISTINCT FROM v_tasks_before OR v_manifest_after IS DISTINCT FROM v_manifest_before THEN
+    RAISE EXCEPTION 'deleted-project denial wrote task or manifest state';
+  END IF;
+  RAISE NOTICE 'PASS: project ownership/active state fences replay restore read and lookup';
+END;
+$project_scope$;
 ROLLBACK;
 
 -- Connection parity, leaf operations, digest fencing and drift refusal.
