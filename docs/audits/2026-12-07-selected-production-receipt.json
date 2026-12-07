@@ -1,0 +1,168 @@
+{
+  "schemaVersion": 1,
+  "projectRef": "fkhihclpghmmtbbywvoj",
+  "database": "postgres",
+  "sourceGitSha": "300040f7fbf62358c702b382fde182a392cf9256",
+  "capturedAtUtc": "2026-12-07T01:45:35.074539+00:00",
+  "selectedProductionApplyVerified": true,
+  "productionProof": false,
+  "productionDatabaseDDLCalls": 5,
+  "productionBusinessWrites": 0,
+  "productionAuthWrites": 0,
+  "applicationProductionDeployments": 0,
+  "cloudflareConfigWrites": 1,
+  "supabaseProjectRestartRequests": 1,
+  "hostedLedgerAtomicity": "UNVERIFIED",
+  "beforeLedgerRows": 219,
+  "afterLedgerRows": 224,
+  "ledgerContentMd5": "62699bff018aa17387b5d963a6c0ebaf",
+  "historicalContentMd5": "0c457de21d935aef8354882a3c8b4a10",
+  "migrations": [
+    {
+      "path": "supabase/migrations/20261206040000_offline_task_delete_domain_receipts.sql",
+      "sourceVersion": "20261206040000",
+      "sourceSha256": "35466ab779c26048da21c40e2d20000e1b7b0ca34b5e19257f0cd78364dfaf48",
+      "sourceByteLength": 6413,
+      "remoteVersion": "20261207012745",
+      "ledgerName": "offline_task_delete_domain_receipts",
+      "remoteJoinedLfSha256": "35466ab779c26048da21c40e2d20000e1b7b0ca34b5e19257f0cd78364dfaf48",
+      "remoteByteLength": 6413,
+      "statementsMd5": "e48f257916d66d08f863d4d43d6fdd26",
+      "statementCount": 1,
+      "byteRelation": "EXACT",
+      "verification": "VERIFIED",
+      "exactSourceBytesTransmitted": true,
+      "sourceApplied": false,
+      "provenance": {
+        "origin": "DIRECT_MCP_EXACT_SOURCE_AND_LEDGER_SHA256"
+      }
+    },
+    {
+      "path": "supabase/migrations/20261206050000_task_delete_replay_boundary.sql",
+      "sourceVersion": "20261206050000",
+      "sourceSha256": "25708a4da33d424acbf677c6cb83f69ad64278d7c91cd308bb3d91398c78f422",
+      "sourceByteLength": 11056,
+      "remoteVersion": "20261207013010",
+      "ledgerName": "task_delete_replay_boundary",
+      "remoteJoinedLfSha256": "25708a4da33d424acbf677c6cb83f69ad64278d7c91cd308bb3d91398c78f422",
+      "remoteByteLength": 11056,
+      "statementsMd5": "60f96ab43fa85e917061be0b12cd7482",
+      "statementCount": 1,
+      "byteRelation": "EXACT",
+      "verification": "VERIFIED",
+      "exactSourceBytesTransmitted": true,
+      "sourceApplied": false,
+      "provenance": {
+        "origin": "DIRECT_MCP_EXACT_SOURCE_AND_LEDGER_SHA256"
+      }
+    },
+    {
+      "path": "supabase/migrations/20261206070000_task_structure_revision.sql",
+      "sourceVersion": "20261206070000",
+      "sourceSha256": "a3653399632c58516602e7c369599d43a3153e721876c51acd10882f9f72ca95",
+      "sourceByteLength": 3962,
+      "remoteVersion": "20261207013055",
+      "ledgerName": "task_structure_revision",
+      "remoteJoinedLfSha256": "a3653399632c58516602e7c369599d43a3153e721876c51acd10882f9f72ca95",
+      "remoteByteLength": 3962,
+      "statementsMd5": "3835885c45b99a4ba86bae7861f89b58",
+      "statementCount": 1,
+      "byteRelation": "EXACT",
+      "verification": "VERIFIED",
+      "exactSourceBytesTransmitted": true,
+      "sourceApplied": false,
+      "provenance": {
+        "origin": "DIRECT_MCP_EXACT_SOURCE_AND_LEDGER_SHA256"
+      }
+    },
+    {
+      "path": "supabase/migrations/20261207090000_connection_identity_version.sql",
+      "sourceVersion": "20261207090000",
+      "sourceSha256": "d75384801c21cc68224c1ad1c4e3c9e1ed08752fe691e712d4967318707e5d28",
+      "sourceByteLength": 25481,
+      "remoteVersion": "20261207013447",
+      "ledgerName": "connection_identity_version",
+      "remoteJoinedLfSha256": "b65dd8e5942df53dc9d37e52dacee2957b07d6bb7b4e58c8cea9dc4be4bc666c",
+      "remoteByteLength": 25480,
+      "statementsMd5": "c0bfb43501de775f40ce45022427aa6b",
+      "statementCount": 1,
+      "byteRelation": "FINAL_LF_OMISSION",
+      "verification": "VERIFIED",
+      "exactSourceBytesTransmitted": false,
+      "sourceApplied": false,
+      "provenance": {
+        "origin": "CALLER_OMITTED_TRAILING_LF_VERIFIED",
+        "sourceLastByte": 10,
+        "actualQuerySha256": "b65dd8e5942df53dc9d37e52dacee2957b07d6bb7b4e58c8cea9dc4be4bc666c",
+        "actualQueryByteLength": 25480,
+        "actualQueryLastByte": 59,
+        "hostToolItem": "chatcmpl-tool-881790d6dc628947",
+        "hostToolOrdinal": 308,
+        "hostToolTimestamp": "2026-12-07T01:34:47.355Z",
+        "platformTrimClaim": "RETRACTED",
+        "rule": "exactly source.subarray(0,-1), no other normalization"
+      }
+    },
+    {
+      "path": "supabase/migrations/20261207110000_task_structure_keep_children_manifest.sql",
+      "sourceVersion": "20261207110000",
+      "sourceSha256": "aa5baaf0168c355e2545ba3805be26d5201098934eccd5be1d29364e562238e0",
+      "sourceByteLength": 66618,
+      "remoteVersion": "20261207014340",
+      "ledgerName": "task_structure_keep_children_manifest",
+      "remoteJoinedLfSha256": "aa5baaf0168c355e2545ba3805be26d5201098934eccd5be1d29364e562238e0",
+      "remoteByteLength": 66618,
+      "statementsMd5": "b9df3f4d234b9656815782753ef07ece",
+      "statementCount": 1,
+      "byteRelation": "EXACT",
+      "verification": "VERIFIED",
+      "exactSourceBytesTransmitted": true,
+      "sourceApplied": false,
+      "provenance": {
+        "origin": "DIRECT_MCP_EXACT_SOURCE_AND_LEDGER_SHA256"
+      }
+    }
+  ],
+  "genericMigrationGate": {
+    "before": 107,
+    "after": 102,
+    "stillRed": true,
+    "pendingExemptions": 0
+  },
+  "runtimeSmoke": "NOT_RUN",
+  "health": {
+    "capturedAtUtc": "2026-12-07T01:23:29.295Z",
+    "db": true,
+    "rest": true,
+    "auth": true
+  },
+  "dataCountsAfter": {
+    "projects": 37,
+    "tasks": 138,
+    "connections": 10,
+    "manifests": 0,
+    "members": 0
+  },
+  "rollback": "frontend previous production retained; DB forward correction only; no deletion/resurrection of original evidence",
+  "recoveryEvidence": {
+    "serverExportReceipt": "tmp/root-production-paged-export-receipt-resume5-20261207.json",
+    "operationRows": 74920,
+    "operationDigest": "3d80f6218dedc7aebe05b1bdf19fd034",
+    "freshLiveAttestation": "tmp/root-production-paged-export-attestation-resume5-20261207.json",
+    "privateReplayReadback": "tmp/root-private-export-replay-roundtrip-resume5-20261207.json",
+    "browserExportInspection": "tmp/root-real-browser-safety-inspection-resume5-20261207.json",
+    "customerDataIncludedInRepository": false,
+    "limitations": [
+      "paged export is not one whole-database snapshot; operation rows independently attested against fresh exact ordered digest",
+      "private row replay uses in-memory SQLite, not PostgreSQL constraints; PG behavior is synthetic-only",
+      "Auth/Storage whole-project backups absent; no PITR; no claim of full-project restore"
+    ]
+  },
+  "limitations": [
+    "four exact source payloads;090 caller omitted exactly one final LF, separately proven and enumerated",
+    "hosted ledger+DDL atomicity not claimed",
+    "generic102 historical sources remain RED; no broad push",
+    "physical phone and authenticated production business smoke not yet verified",
+    "post-migration advisors found two policy initPlan findings; separate guarded correction pending"
+  ]
+}

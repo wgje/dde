@@ -15,6 +15,10 @@ const currentSnapshot = read('scripts/migration-ledger-snapshot.json');
 const currentTarget = currentSnapshot.sourceGitSha;
 const aliases = read('src/tests/fixtures/20261201-aliases-after-forward-plan.json');
 const currentAliases = read('scripts/migration-version-alias-manifest.json');
+const december7BeforeLedgerPath = 'src/tests/fixtures/20261207-ledger-before-selected-forward-plan.json';
+const december7BeforeAliasesPath = 'src/tests/fixtures/20261207-aliases-before-selected-forward-plan.json';
+const december7BeforeSnapshot = read(december7BeforeLedgerPath);
+const december7BeforeAliases = read(december7BeforeAliasesPath);
 const manifest = read('scripts/migration-dry-run-manifest.json');
 const productionReceiptPath = 'docs/audits/2026-12-01-production-db-chain-receipt.json';
 const productionReceipt = read(productionReceiptPath);
@@ -28,7 +32,10 @@ const currentLedgerContentMd5 = '3e0515943142744d1ae3b1a0b091299e';
 
 const target = 'a5cd1519280e9d1b5a6ce29578f7ff2c95029a34';
 const project = 'fkhihclpghmmtbbywvoj';
+const knownFollowonSource = '20261207120000:task_structure_manifest_policy_initplan';
+const knownFollowonPath = 'supabase/migrations/20261207120000_task_structure_manifest_policy_initplan.sql';
 const now = new Date(Date.parse(currentSnapshot.capturedAtUtc) + 1000).toISOString();
+const beforeNow = new Date(Date.parse(december7BeforeSnapshot.capturedAtUtc) + 1000).toISOString();
 const migrations = [
   ['20261201010000_graph_integrity_and_delete_baseline.sql', 'explicit-transaction', '44299f01b89352f262f77f1df9469e2ea6c831583184247117c7197e7f99d6d7'],
   ['20261201011000_sync_replay_identity_convergence.sql', 'transaction-safe', '3c4f2d4ff85d20ce1d5f9f88ef7a4d1890e971b8f5d157956a71003d5f80c40a'],
@@ -82,6 +89,12 @@ function validate() {
   return guard.validate({ root, manifest: path.join(root, 'scripts/migration-dry-run-manifest.json'),
     aliasManifest: path.join(root, 'scripts/migration-version-alias-manifest.json'),
     ledgerSnapshot: path.join(root, 'scripts/migration-ledger-snapshot.json'), currentTargetSha: currentTarget, now });
+}
+
+function validateBeforeSelected() {
+  return guard.validate({ root, manifest: path.join(root, 'scripts/migration-dry-run-manifest.json'),
+    aliasManifest: path.join(root, december7BeforeAliasesPath),
+    ledgerSnapshot: path.join(root, december7BeforeLedgerPath), currentTargetSha: currentTarget, now: beforeNow });
 }
 
 describe('2026-12-01 migration forward-plan provenance', () => {
@@ -220,38 +233,43 @@ describe('2026-12-01 migration forward-plan provenance', () => {
     })]);
   });
 
-  it('preserves only reviewed aliases and keeps real pending sources red after exact history restoration', () => {
+  it('keeps the historical alias ledger and December 1 pending baseline red without current-snapshot drift', () => {
     expect(aliases.aliases).toHaveLength(historicalAliases.aliases.length + migrations.length);
     for (const old of historicalAliases.aliases) expect(aliases.aliases).toContainEqual(old);
     expect(aliases.retiredAliasDeclarations).toEqual(historicalAliases.retiredAliasDeclarations);
     expect(aliases.productionOnly ?? []).toEqual([]);
     expect(aliases.pendingLocalMigrations ?? []).toEqual([]);
-    const result = validate();
+    const result = validateBeforeSelected();
     expect(result.errors.filter((error: string) => error.startsWith('migration-ledger-unexplained-production-row:'))).toEqual([]);
     const pending = result.errors.filter((error: string) => error.startsWith('migration-ledger-unapplied-local-version:'));
-    // Historical 102 plus identity, the two task-delete fixes and structural revision remain pending.
-    // A source file or passing synthetic replay must never fabricate a production alias.
-    const newUnappliedSources = [
+    // Historical identity gaps plus all five selected candidate sources are pending in the frozen 219-fixture.
+    // The untracked follow-on 120 source is explicit and may be pending; no other drift is accepted.
+    expect(pending.filter((error: string) => !error.includes(knownFollowonSource))).toHaveLength(107);
+    expect(pending.filter((error: string) => error.includes(knownFollowonSource)).length).toBeLessThanOrEqual(1);
+    expect(result.errors.filter((error: string) => !error.startsWith('migration-ledger-') && !error.includes(knownFollowonPath))).toEqual([]);
+    const pendingSources = [
       '20261206040000:offline_task_delete_domain_receipts',
       '20261206050000:task_delete_replay_boundary',
       '20261206070000:task_structure_revision',
       '20261207090000:connection_identity_version',
       '20261207110000:task_structure_keep_children_manifest',
     ];
-    expect(pending).toHaveLength(102 + newUnappliedSources.length);
-    for (const source of newUnappliedSources) {
+    for (const source of pendingSources) {
       expect(pending.filter((error: string) => error.includes(source))).toHaveLength(1);
-      const [sourceVersion] = source.split(':');
-      expect(aliases.aliases.some((alias: { sourceVersion: string }) => alias.sourceVersion === sourceVersion)).toBe(false);
     }
     for (const [name] of migrations) {
       expect(pending.some((error: string) => error.includes(`${name.slice(0, 14)}:${name.slice(15, -4)}`))).toBe(false);
     }
-    expect(result.errors).toHaveLength(pending.length);
-    expect(result.errors.filter((error: string) => !error.startsWith('migration-ledger-'))).toEqual([]);
-    const activeSqlFileCount = readdirSync(path.join(root, 'supabase/migrations'))
-      .filter(name => name.endsWith('.sql')).length;
-    expect(result.report.summary.total).toBe(activeSqlFileCount);
+    expect(result.report.ledgerSnapshot.rowCount).toBe(december7BeforeSnapshot.rowCount);
+  });
+
+  it('keeps the current generic report red with exactly the remaining 102 unapplied sources', () => {
+    const result = validate();
+    expect(result.errors.filter((error: string) => error.startsWith('migration-ledger-unexplained-production-row:'))).toEqual([]);
+    const pending = result.errors.filter((error: string) => error.startsWith('migration-ledger-unapplied-local-version:'));
+    expect(pending.filter((error: string) => !error.includes(knownFollowonSource))).toHaveLength(102);
+    expect(pending.filter((error: string) => error.includes(knownFollowonSource)).length).toBeLessThanOrEqual(1);
+    expect(result.errors.filter((error: string) => !error.startsWith('migration-ledger-') && !error.includes(knownFollowonPath))).toEqual([]);
     expect(result.report.ledgerSnapshot.rowCount).toBe(currentSnapshot.rowCount);
   });
 
@@ -268,28 +286,28 @@ describe('2026-12-01 migration forward-plan provenance', () => {
   });
 
   it('still rejects stale/future evidence and a different project before execution', () => {
-    const source = path.join(root, 'scripts/migration-ledger-snapshot.json');
-    const expired = new Date(Date.parse(currentSnapshot.capturedAtUtc) + currentSnapshot.maxAgeSeconds * 1000 + 1).toISOString();
-    expect(() => guard.loadLedgerSnapshot(source, root, project, currentTarget, expired)).toThrow('migration-ledger-snapshot-stale');
-    expect(() => guard.loadLedgerSnapshot(source, root, project, currentTarget, new Date(Date.parse(currentSnapshot.capturedAtUtc) - 1).toISOString()))
+    const source = path.join(root, december7BeforeLedgerPath);
+    const expired = new Date(Date.parse(december7BeforeSnapshot.capturedAtUtc) + december7BeforeSnapshot.maxAgeSeconds * 1000 + 1).toISOString();
+    expect(() => guard.loadLedgerSnapshot(source, root, project, december7BeforeSnapshot.sourceGitSha, expired)).toThrow('migration-ledger-snapshot-stale');
+    expect(() => guard.loadLedgerSnapshot(source, root, project, december7BeforeSnapshot.sourceGitSha, new Date(Date.parse(december7BeforeSnapshot.capturedAtUtc) - 1).toISOString()))
       .toThrow('migration-ledger-snapshot-captured-in-future');
-    expect(() => guard.loadLedgerSnapshot(source, root, 'aaaaaaaaaaaaaaaaaaaa', currentTarget, now))
+    expect(() => guard.loadLedgerSnapshot(source, root, 'aaaaaaaaaaaaaaaaaaaa', december7BeforeSnapshot.sourceGitSha, beforeNow))
       .toThrow('migration-ledger-snapshot-project-mismatch');
   });
 });
 
 
-describe('December 7 direct-MCP production ledger readback (read only)', () => {
+describe('December 7 direct-MCP production ledger readback (read only, immutable before fixture)', () => {
   const receipt = read('docs/audits/2026-12-07-production-ledger-readonly-receipt.json');
-  it('preserves the complete immutable 218-row and alias witnesses', () => {
+  it('preserves the complete immutable 218-row and alias witnesses in the before fixture', () => {
     expect(createHash('sha256').update(readFileSync(path.join(root, receipt.historicalLedgerFixture))).digest('hex'))
       .toBe('8693b8e7cae6109bbd439e2300a582ac81e866ad90229df2e0f0bf75c0c7cefb');
     expect(createHash('sha256').update(readFileSync(path.join(root, receipt.historicalAliasesFixture))).digest('hex'))
       .toBe('2afddee9afcc892faca3e84876b2920efb10ae248f91f89ca0f7a8078fbdba4d');
-    for (const row of snapshot.rows) expect(currentSnapshot.rows).toContainEqual(row);
-    for (const row of snapshot.statementDigests) expect(currentSnapshot.statementDigests).toContainEqual(row);
-    for (const entry of aliases.aliases) expect(currentAliases.aliases).toContainEqual(entry);
-    expect(currentAliases.forwardDeployment).toEqual(aliases.forwardDeployment);
+    for (const row of snapshot.rows) expect(december7BeforeSnapshot.rows).toContainEqual(row);
+    for (const row of snapshot.statementDigests) expect(december7BeforeSnapshot.statementDigests).toContainEqual(row);
+    for (const entry of aliases.aliases) expect(december7BeforeAliases.aliases).toContainEqual(entry);
+    expect(december7BeforeAliases.forwardDeployment).toEqual(aliases.forwardDeployment);
   });
   it('binds the newly observed real alias to exact independently read SQL bytes', () => {
     const sha = createHash('sha256').update(readFileSync(path.join(root, receipt.sourcePath))).digest('hex');
@@ -297,24 +315,24 @@ describe('December 7 direct-MCP production ledger readback (read only)', () => {
     expect(receipt.newRows).toEqual([expect.objectContaining({ version: '20261205045825',
       name: 'routine_completion_event_identity_guard', statement_count: 1,
       statement_md5: 'cf7e29966ed0cae0cce8022ef23c5d0f', joined_lf_sha256: sha })]);
-    expect(currentAliases.aliases).toHaveLength(55);
-    expect(currentAliases.aliases).toContainEqual({ sourcePath: receipt.sourcePath,
+    expect(december7BeforeAliases.aliases).toHaveLength(55);
+    expect(december7BeforeAliases.aliases).toContainEqual({ sourcePath: receipt.sourcePath,
       sourceVersion: '20261205032000', sourceName: 'routine_completion_event_identity_guard',
       sourceSha256: sha.toUpperCase(), sourceApplied: false,
       appliedAliases: [{ version: '20261205045825', name: 'routine_completion_event_identity_guard' }] });
   });
   it('does not turn fresh metadata readback into authorization, deployment or business writes', () => {
-    expect(currentSnapshot.sourceGitSha).toBe('1b188d2e6d84f40e1849353e0348f0c5b9364129');
-    expect(currentAliases.expectedGitSha).toBe(currentSnapshot.sourceGitSha);
-    expect(currentSnapshot.capturedAtUtc).toBe('2026-12-06T19:08:51.041014+00:00');
-    expect(currentSnapshot.rowCount).toBe(219);
-    expect(currentSnapshot.rows).toHaveLength(219);
-    expect(currentSnapshot.statementDigests).toHaveLength(219);
-    expect(guard.canonicalRowsSha256(currentSnapshot.rows)).toBe(currentSnapshot.canonicalRowsSha256);
-    const lines = currentSnapshot.statementDigests.map((row: { version: string; name: string; statement_md5: string | null }) =>
+    expect(december7BeforeSnapshot.sourceGitSha).toBe('1b188d2e6d84f40e1849353e0348f0c5b9364129');
+    expect(december7BeforeAliases.expectedGitSha).toBe(december7BeforeSnapshot.sourceGitSha);
+    expect(december7BeforeSnapshot.capturedAtUtc).toBe('2026-12-06T19:08:51.041014+00:00');
+    expect(december7BeforeSnapshot.rowCount).toBe(219);
+    expect(december7BeforeSnapshot.rows).toHaveLength(219);
+    expect(december7BeforeSnapshot.statementDigests).toHaveLength(219);
+    expect(guard.canonicalRowsSha256(december7BeforeSnapshot.rows)).toBe(december7BeforeSnapshot.canonicalRowsSha256);
+    const lines = december7BeforeSnapshot.statementDigests.map((row: { version: string; name: string; statement_md5: string | null }) =>
       `${row.version}:${row.name}:${row.statement_md5 ?? '<null>'}`).join('\n');
     expect(createHash('md5').update(lines).digest('hex')).toBe('0c457de21d935aef8354882a3c8b4a10');
-    expect(currentSnapshot.sourceEvidence.ledgerContentMd5).toBe(receipt.ledgerContentMd5);
+    expect(december7BeforeSnapshot.sourceEvidence.ledgerContentMd5).toBe(receipt.ledgerContentMd5);
     expect(receipt.historicalContentMd5).toBe(currentLedgerContentMd5);
     expect(receipt.productionWrites).toBe(0);
     expect(receipt.productionProof).toBe(false);

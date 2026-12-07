@@ -647,7 +647,8 @@ function applyStaticRename(state, certainty, oldName, newName) {
   if (existed) state.add(newName);
   certainty.set(newName, true);
 }
-// These complete DO statements only replace a reviewed existing function definition.
+// These exact reviewed DO statements preserve function declaration lifecycle.
+// They patch an existing definition or only alter known table policies.
 // Their source guards preserve declaration names, signatures, owner and ACL. This
 // exception proves declaration lifecycle only; it is not migration execution proof.
 // Hash the entire statement, including its procedural language and dollar delimiters:
@@ -667,6 +668,8 @@ const REVIEWED_DEFINITION_ONLY_DO_STATEMENT_SHA256 = new Set([
   '61d2d4f2d8a528f16ffd25077be08a29466728e20ee88249c188270d12f716d5',
   // 20261207110000: reviewed DO block creates owner-role policies only; no function lifecycle.
   'ec0a3879962b14d531d7b94c6785f6db82ab264eed923d754082213ca672116a',
+  // 20261207120000: exact policy-only InitPlan DO; no CREATE/DROP/ALTER FUNCTION.
+  'a2373cbd24c8454b3e5c708ec96495f39124b45786451a388b14cdae043048aa',
 ]);
 function analyzeDoBody(body, required, state, certainty) {
   const identifierSource = maskProceduralLiteralsAndComments(body);

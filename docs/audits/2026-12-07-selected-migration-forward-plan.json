@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "status": "HOLD_UNTIL_FINAL_CANDIDATE_CI_AND_FRESH_TARGET_GATES",
+  "status": "SELECTED_FIVE_APPLIED_APP_RELEASE_STILL_HOLD",
   "createdAt": "2026-12-07T00:21:39.681Z",
   "workspace": "D:\\Code\\dde-release-20261206",
   "candidateBaseCommit": "bcf3a6104d0b365b7554415a20ac38613934c382",
@@ -111,8 +111,8 @@
     "frontend": "exact prior deployment retained; verify old/new client compatibility before rollback; default relation mode remains legacy"
   },
   "productionProof": false,
-  "selectedProductionApplyVerified": false,
-  "productionDatabaseWrites": 0,
+  "selectedProductionApplyVerified": true,
+  "productionDatabaseWrites": 5,
   "cloudflareConfigWrites": 1,
   "supabaseProjectRestartRequests": 1,
   "applicationProductionDeployments": 0,
@@ -127,5 +127,12 @@
       "path": "packages/mcp-server-supabase/src/platform/api-platform.ts",
       "applyMigration": "passes exact name/query to POST /v1/projects/{ref}/database/migrations; suppresses SQL result; tool confirmation unchanged"
     }
-  }
+  },
+  "executionSourceGitSha": "300040f7fbf62358c702b382fde182a392cf9256",
+  "productionDatabaseDDLCalls": 5,
+  "productionBusinessWrites": 0,
+  "productionAuthWrites": 0,
+  "executionReceipt": "docs/audits/2026-12-07-selected-production-receipt.json",
+  "exactSourceByteMatches": 4,
+  "singleTerminalLfOmission": "090 CALLER_OMITTED_TRAILING_LF_VERIFIED;source unchanged;raw remote digest retained;no retry"
 }

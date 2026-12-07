@@ -722,9 +722,83 @@
         }
       ],
       "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261206040000_offline_task_delete_domain_receipts.sql",
+      "sourceVersion": "20261206040000",
+      "sourceName": "offline_task_delete_domain_receipts",
+      "sourceSha256": "35466AB779C26048DA21C40E2D20000E1B7B0CA34B5E19257F0CD78364DFAF48",
+      "appliedAliases": [
+        {
+          "version": "20261207012745",
+          "name": "offline_task_delete_domain_receipts"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261206050000_task_delete_replay_boundary.sql",
+      "sourceVersion": "20261206050000",
+      "sourceName": "task_delete_replay_boundary",
+      "sourceSha256": "25708A4DA33D424ACBF677C6CB83F69AD64278D7C91CD308BB3D91398C78F422",
+      "appliedAliases": [
+        {
+          "version": "20261207013010",
+          "name": "task_delete_replay_boundary"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261206070000_task_structure_revision.sql",
+      "sourceVersion": "20261206070000",
+      "sourceName": "task_structure_revision",
+      "sourceSha256": "A3653399632C58516602E7C369599D43A3153E721876C51ACD10882F9F72CA95",
+      "appliedAliases": [
+        {
+          "version": "20261207013055",
+          "name": "task_structure_revision"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261207090000_connection_identity_version.sql",
+      "sourceVersion": "20261207090000",
+      "sourceName": "connection_identity_version",
+      "sourceSha256": "D75384801C21CC68224C1AD1C4E3C9E1ED08752FE691E712D4967318707E5D28",
+      "appliedAliases": [
+        {
+          "version": "20261207013447",
+          "name": "connection_identity_version"
+        }
+      ],
+      "sourceApplied": false,
+      "provenance": {
+        "kind": "FINAL_LF_OMISSION",
+        "remoteJoinedLfSha256": "B65DD8E5942DF53DC9D37E52DACEE2957B07D6BB7B4E58C8CEA9DC4BE4BC666C",
+        "remoteByteLength": 25480,
+        "sourceByteLength": 25481,
+        "sourceLastByte": 10,
+        "origin": "CALLER_OMITTED_TRAILING_LF_VERIFIED",
+        "evidence": "docs/audits/2026-12-07-selected-production-receipt.json"
+      }
+    },
+    {
+      "sourcePath": "supabase/migrations/20261207110000_task_structure_keep_children_manifest.sql",
+      "sourceVersion": "20261207110000",
+      "sourceName": "task_structure_keep_children_manifest",
+      "sourceSha256": "AA5BAAF0168C355E2545BA3805BE26D5201098934ECCD5BE1D29364E562238E0",
+      "appliedAliases": [
+        {
+          "version": "20261207014340",
+          "name": "task_structure_keep_children_manifest"
+        }
+      ],
+      "sourceApplied": false
     }
   ],
-  "expectedGitSha": "1b188d2e6d84f40e1849353e0348f0c5b9364129",
+  "expectedGitSha": "300040f7fbf62358c702b382fde182a392cf9256",
   "retiredAliasDeclarations": [
     {
       "declaration": {
@@ -914,5 +988,15 @@
     "ledgerContentMd5": "0c457de21d935aef8354882a3c8b4a10",
     "productionWrites": 0
   },
-  "pendingLocalMigrations": []
+  "pendingLocalMigrations": [],
+  "selectedDecember7ForwardDeployment": {
+    "evidence": "docs/audits/2026-12-07-selected-production-receipt.json",
+    "sourceGitSha": "300040f7fbf62358c702b382fde182a392cf9256",
+    "selectedSources": 5,
+    "exactSourceByteMatches": 4,
+    "singleTerminalLfOmissions": 1,
+    "baselineRows": 219,
+    "afterRows": 224,
+    "ledgerContentMd5": "62699bff018aa17387b5d963a6c0ebaf"
+  }
 }

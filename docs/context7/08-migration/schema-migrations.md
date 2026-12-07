@@ -99,3 +99,22 @@ exports. A hash/count alone is not a restorable export. Private data and keys
 must stay out of the repository and chat. Local synthetic SQL rehearsals, encrypted
 export readback, production application and authenticated runtime smoke are
 separate proof categories; none implies the others.
+
+### 2026-12-07 selected hosted readback and policy-only follow-up
+
+The five selected migrations have actual hosted versions and per-statement PG
+SHA256 witnesses in `docs/audits/2026-12-07-selected-production-receipt.json`.
+Four statements match exact source bytes. The connection identity statement
+was transmitted by its caller without exactly the final LF; actual host tool
+arguments and PG bytes match. Keep the original source hash and raw remote
+hash separate; only an explicitly enumerated one-byte terminal-LF proof is
+accepted, never a general trim/normalization rule. No SQL token differs and no
+retry is justified merely to add that LF. Baseline219 statement fingerprints
+remain unchanged; the102 unmatched historical sources remain RED.
+
+Supabase's official RLS guidance recommends an uncorrelated
+`(SELECT auth.uid())` InitPlan for request-constant owner checks. The policy-only
+follow-up preserves postgres-only policy roles, all owner/correlation filters,
+RLS/FORCE RLS and table grants, and changes no columns or RPC signatures. These
+policies are defense-in-depth for private manifest tables, not a claim of
+measured user-visible speedup on the SECURITY DEFINER RPC path.

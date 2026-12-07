@@ -1,6 +1,7 @@
 // Schema contract reviewed 2026-12-07: 040/090/110 source-admission and owner/active-project fences
 // preserve the existing table columns and RPC argument/return signatures below.
 // Candidate SQL is rehearsed locally; this is not generated-from-production parity.
+// Policy-only manifest initPlan follow-up changes no table fields or RPC signatures.
 export type Json =
   | string
   | number

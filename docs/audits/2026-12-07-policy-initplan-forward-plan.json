@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "status": "HOLD_UNTIL_EXACT_CANDIDATE_COMMIT_CI_AND_FRESH_POLICY_GATES",
+  "projectRef": "fkhihclpghmmtbbywvoj",
+  "candidateBaseCommit": "300040f7fbf62358c702b382fde182a392cf9256",
+  "sourcePath": "supabase/migrations/20261207120000_task_structure_manifest_policy_initplan.sql",
+  "sourceSha256": "65dcf48448c3852c7307a69fd2314ba151b13e0bdb2117f86ba05ce83643c815",
+  "sourceBytes": 6040,
+  "migrationName": "task_structure_manifest_policy_initplan",
+  "executionRoute": "project-scoped Supabase MCP apply_migration, once, full UTF8 including finalLF",
+  "preApplyLedgerRows": 224,
+  "preApplyMaxVersion": "20261207014340",
+  "preApplyLedgerContentMd5": "62699bff018aa17387b5d963a6c0ebaf",
+  "requiresDataSafetyExport": true,
+  "existingProtectedExport": "D:/Code/dde-release-safety/20261207-production-paged-export-1796600681142",
+  "policyOnly": true,
+  "businessDml": false,
+  "authConfigWrites": false,
+  "newTableGrants": false,
+  "preimages": {
+    "manifests": "e0c5f772f714c133ab547fbb3f6befbd",
+    "members": "185dbf9bf88181a129a70ea5ab999661"
+  },
+  "postimages": {
+    "manifests": "14aaaf87120a738bf76d35f9e7adab64",
+    "members": "3de380ca0ce92f9ddb994969f04a3f68"
+  },
+  "localSqlEvidence": "tmp/root-policy-initplan-green-receipt-resume6-20261207.json",
+  "productionProof": false,
+  "productionDDLCalls": 0,
+  "hostedLedgerAtomicity": "UNVERIFIED",
+  "lostResponsePolicy": "read ledger/catalog first, never blindly retry",
+  "rollback": "retain original roles/ACL/RLS/FORCE and only forward-correct the exact policy predicates"
+}
