@@ -53,6 +53,7 @@ type AliasFixture = {
   productionOnly?: unknown[];
   pendingLocalMigrations?: unknown[];
   selectedDecember7ForwardDeployment?: Record<string, unknown>;
+  policyInitplanForwardDeployment?: Record<string, unknown>;
 };
 type ReceiptMigration = {
   path: string;
@@ -181,6 +182,8 @@ const beforeLedger = read('src/tests/fixtures/20261207-ledger-before-selected-fo
 const beforeAliases = read('src/tests/fixtures/20261207-aliases-before-selected-forward-plan.json') as AliasFixture;
 const afterLedger = read('src/tests/fixtures/20261207-ledger-after-selected-forward-plan.json') as LedgerFixture;
 const afterAliases = read('src/tests/fixtures/20261207-aliases-after-selected-forward-plan.json') as AliasFixture;
+const policyLedger = read('src/tests/fixtures/20261207-ledger-after-policy-initplan.json') as LedgerFixture;
+const policyAliases = read('src/tests/fixtures/20261207-aliases-after-policy-initplan.json') as AliasFixture;
 const currentLedger = read('scripts/migration-ledger-snapshot.json') as LedgerFixture;
 const currentAliases = read('scripts/migration-version-alias-manifest.json') as AliasFixture;
 
@@ -254,17 +257,42 @@ describe('selected December 7 production migration provenance', () => {
     for (const row of beforeLedger.rows) expect(afterLedger.rows).toContainEqual(row);
     for (const row of beforeLedger.statementDigests) expect(afterLedger.statementDigests).toContainEqual(row);
 
-    expect(currentLedger.rowCount).toBe(224);
-    expect(currentLedger.rows.slice(0, afterLedger.rowCount)).toEqual(afterLedger.rows);
-    expect(currentLedger.statementDigests.slice(0, afterLedger.rowCount)).toEqual(afterLedger.statementDigests);
-    expect(currentLedger.canonicalRowsSha256).toBe(afterLedger.canonicalRowsSha256);
+    expect(policyLedger.rowCount).toBe(225);
+    expect(policyLedger.rows).toHaveLength(225);
+    expect(policyLedger.statementDigests).toHaveLength(225);
+    expect(policyLedger.sourceGitSha).toBe('d1dd17d457d76015e4c01481a321aa31fd99ff61');
+    expect(policyLedger.sourceEvidence.ledgerContentMd5).toBe('06af86065aee8b3abafae01a236ede9c');
+    expect(policyLedger.canonicalRowsSha256).toBe('DCF7FAB1DA11A94220C4D5D6547C4FF89EF910E3494F4FDAF3423D5435303272');
+    expect(guard.canonicalRowsSha256(policyLedger.rows)).toBe(policyLedger.canonicalRowsSha256);
+    expect(policyLedger.rows.slice(0, afterLedger.rowCount)).toEqual(afterLedger.rows);
+    expect(policyLedger.statementDigests.slice(0, afterLedger.rowCount)).toEqual(afterLedger.statementDigests);
+
+    expect(currentLedger.rowCount).toBe(225);
+    expect(currentLedger.rows).toEqual(policyLedger.rows);
+    expect(currentLedger.statementDigests).toEqual(policyLedger.statementDigests);
+    expect(currentLedger.canonicalRowsSha256).toBe(policyLedger.canonicalRowsSha256);
+    expect(currentLedger.sourceEvidence.ledgerContentMd5).toBe(policyLedger.sourceEvidence.ledgerContentMd5);
     for (const entry of beforeAliases.aliases) expect(currentAliases.aliases).toContainEqual(entry);
   });
 
   it('registers exactly the real selected remote identities as aliases without claiming sourceApplied', () => {
     expect(afterAliases.aliases).toHaveLength(60);
-    expect(currentAliases.aliases).toHaveLength(60);
-    expect(currentAliases.expectedGitSha).toBe(sourceGitSha);
+    expect(policyAliases.aliases).toHaveLength(61);
+    expect(policyAliases.aliases.slice(0, afterAliases.aliases.length)).toEqual(afterAliases.aliases);
+    expect(policyAliases.expectedGitSha).toBe('d1dd17d457d76015e4c01481a321aa31fd99ff61');
+    expect(policyAliases.policyInitplanForwardDeployment).toEqual({
+      evidence: 'docs/audits/2026-12-07-policy-initplan-production-receipt.json',
+      sourceGitSha: 'd1dd17d457d76015e4c01481a321aa31fd99ff61',
+      selectedSources: 1,
+      exactSourceByteMatches: 0,
+      singleTerminalLfAdditions: 1,
+      baselineRows: 224,
+      afterRows: 225,
+      ledgerContentMd5: '06af86065aee8b3abafae01a236ede9c',
+    });
+    expect(currentAliases.aliases).toHaveLength(61);
+    expect(currentAliases.aliases).toEqual(policyAliases.aliases);
+    expect(currentAliases.expectedGitSha).toBe(policyAliases.expectedGitSha);
     expect(currentAliases.productionOnly ?? []).toEqual([]);
     expect(currentAliases.pendingLocalMigrations ?? []).toEqual([]);
     expect(currentAliases.selectedDecember7ForwardDeployment).toMatchObject({

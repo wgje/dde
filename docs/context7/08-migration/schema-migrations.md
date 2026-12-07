@@ -118,3 +118,15 @@ follow-up preserves postgres-only policy roles, all owner/correlation filters,
 RLS/FORCE RLS and table grants, and changes no columns or RPC signatures. These
 policies are defense-in-depth for private manifest tables, not a claim of
 measured user-visible speedup on the SECURITY DEFINER RPC path.
+
+
+The policy follow-up is now separately recorded in
+`docs/audits/2026-12-07-policy-initplan-production-receipt.json`. Its original
+6040-byte source ends in a semicolon, not LF. The successful caller payload
+adds exactly one terminal LF (6041 bytes); raw host and PG SHA256 match.
+This is a separate exact addition proof, not the earlier090 omission exception.
+The prior failed caller transcription rolled back and its unchanged224-row
+ledger/policies were read back before correction. Preserve failed-call evidence;
+never label it a source defect or platform normalization. Current225 rows
+still leave102 historical sources unmatched; neither aliases nor receipts
+authorize broad history replay or prove authenticated application behavior.

@@ -32,8 +32,7 @@ const currentLedgerContentMd5 = '3e0515943142744d1ae3b1a0b091299e';
 
 const target = 'a5cd1519280e9d1b5a6ce29578f7ff2c95029a34';
 const project = 'fkhihclpghmmtbbywvoj';
-const knownFollowonSource = '20261207120000:task_structure_manifest_policy_initplan';
-const knownFollowonPath = 'supabase/migrations/20261207120000_task_structure_manifest_policy_initplan.sql';
+const policyInitplanSource = '20261207120000:task_structure_manifest_policy_initplan';
 const now = new Date(Date.parse(currentSnapshot.capturedAtUtc) + 1000).toISOString();
 const beforeNow = new Date(Date.parse(december7BeforeSnapshot.capturedAtUtc) + 1000).toISOString();
 const migrations = [
@@ -243,10 +242,10 @@ describe('2026-12-01 migration forward-plan provenance', () => {
     expect(result.errors.filter((error: string) => error.startsWith('migration-ledger-unexplained-production-row:'))).toEqual([]);
     const pending = result.errors.filter((error: string) => error.startsWith('migration-ledger-unapplied-local-version:'));
     // Historical identity gaps plus all five selected candidate sources are pending in the frozen 219-fixture.
-    // The untracked follow-on 120 source is explicit and may be pending; no other drift is accepted.
-    expect(pending.filter((error: string) => !error.includes(knownFollowonSource))).toHaveLength(107);
-    expect(pending.filter((error: string) => error.includes(knownFollowonSource)).length).toBeLessThanOrEqual(1);
-    expect(result.errors.filter((error: string) => !error.startsWith('migration-ledger-') && !error.includes(knownFollowonPath))).toEqual([]);
+    // The later 120 apply must not rewrite this historical witness: 120 itself remains pending there.
+    expect(pending.filter((error: string) => !error.includes(policyInitplanSource))).toHaveLength(107);
+    expect(pending.filter((error: string) => error.includes(policyInitplanSource))).toHaveLength(1);
+    expect(result.errors).toHaveLength(108);
     const pendingSources = [
       '20261206040000:offline_task_delete_domain_receipts',
       '20261206050000:task_delete_replay_boundary',
@@ -267,9 +266,8 @@ describe('2026-12-01 migration forward-plan provenance', () => {
     const result = validate();
     expect(result.errors.filter((error: string) => error.startsWith('migration-ledger-unexplained-production-row:'))).toEqual([]);
     const pending = result.errors.filter((error: string) => error.startsWith('migration-ledger-unapplied-local-version:'));
-    expect(pending.filter((error: string) => !error.includes(knownFollowonSource))).toHaveLength(102);
-    expect(pending.filter((error: string) => error.includes(knownFollowonSource)).length).toBeLessThanOrEqual(1);
-    expect(result.errors.filter((error: string) => !error.startsWith('migration-ledger-') && !error.includes(knownFollowonPath))).toEqual([]);
+    expect(pending).toHaveLength(102);
+    expect(result.errors).toEqual(pending);
     expect(result.report.ledgerSnapshot.rowCount).toBe(currentSnapshot.rowCount);
   });
 
