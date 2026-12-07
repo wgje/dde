@@ -361,12 +361,34 @@ describe('Cloudflare migration artifact contracts', () => {
   it('Cloudflare headers explicitly keep the root app shell fresh and suppress Link headers', () => {
     const headers = read('public/_headers');
     const guard = read('scripts/ci/check-deploy-artifacts.cjs');
+    const wildcardBlock = headers.match(/^\/\*\r?\n((?:[ \t].*\r?\n)*)/m)?.[1] ?? '';
 
     expect(headers).toMatch(/^\/\r?\n(?:[ \t].*\r?\n)+/m);
     expect(headers).toMatch(/^\/\r?\n(?:[ \t].*\r?\n)*[ \t]+Cache-Control: .*no-store/im);
+    expect(headers).toMatch(/^\/index\.html\r?\n(?:[ \t].*\r?\n)*[ \t]+Cache-Control: .*no-store/im);
+    expect(headers).toMatch(/^\/launch\r?\n(?:[ \t].*\r?\n)*[ \t]+Cache-Control: .*no-store/im);
+    expect(headers).toMatch(/^\/launch\.html\r?\n(?:[ \t].*\r?\n)*[ \t]+Cache-Control: .*no-store/im);
     expect(headers).toMatch(/^\/\*\r?\n(?:[ \t].*\r?\n)*[ \t]+! Link/im);
+    expect(wildcardBlock).not.toMatch(/Cache-Control:/i);
     expect(guard).toContain('Cloudflare Pages serves the app shell at /');
     expect(guard).toContain('suppresses automatic Link/modulepreload headers');
+  });
+
+  it('header smoke follows clean URL redirects and checks the final launch response', () => {
+    const smoke = read('scripts/smoke/cloudflare-header-smoke.sh');
+
+    expect(smoke).toContain('fetch_final_headers()');
+    expect(smoke).toContain('assert_final_freshness()');
+    expect(smoke).toContain('assert_status_follow()');
+    expect(smoke).toContain('assert_final_url()');
+    expect(smoke).toContain('-o /dev/null -D -');
+    expect(smoke).toContain('url_effective');
+    expect(smoke).toContain('assert_status_follow "/launch.html" "200"');
+    expect(smoke).toContain('assert_final_url "/launch.html" "/launch"');
+    expect(smoke).toContain('assert_final_freshness "/launch"');
+    expect(smoke).toContain('assert_final_freshness "/launch.html"');
+    expect(smoke).toContain('assert_status_follow "/index.html" "200"');
+    expect(smoke).toContain('assert_final_freshness "/index.html"');
   });
 
   it('CSP allows Cloudflare Pages analytics beacon injected after deployment', () => {
