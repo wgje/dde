@@ -2857,3 +2857,12 @@ Deploy workflow 已经承担 secret 选择、构建、artifact guard、Sentry、
 - MDN AbortController：<https://developer.mozilla.org/en-US/docs/Web/API/AbortController>
 - Sentry Source Maps Uploading with CLI：<https://docs.sentry.io/platforms/javascript/sourcemaps/uploading/cli/>
 - Sentry Source Map troubleshooting：<https://docs.sentry.io/platforms/javascript/sourcemaps/troubleshooting_js/>
+
+
+### 2026-12-07 实际 clean URL 入口的 freshness 验收
+
+Cloudflare Pages 会把 `/launch.html` 重定向到无扩展名的 `/launch`；重定向先于 `_headers` 匹配。仅为源文件路径配置 no-store 不能证明最终文档遵守同一规则。为 `/launch.html` 与 `/launch` 分别保留精确 no-store 规则，不能用 broad Cache-Control 覆盖其他静态资源。header smoke 必须跟随重定向后只核验最后一个响应头块，避免301自身的no-store掩盖最终200的可缓存响应。`/index.html`最终根路径也遵循同一核验，含hash的JS仍immutable。
+
+本轮首次上线的所有355HTTP资源字节与workflow产物一致，但严格验收发现 `/launch` 最终头为public/max-age0/must-revalidate，因此单独前向修复并重新发布；不修改数据库、不清除浏览器数据、不修改旧回执掩盖差异。官方路由与头匹配依据通过Context7核验：
+- https://developers.cloudflare.com/pages/configuration/serving-pages/
+- https://developers.cloudflare.com/pages/configuration/headers/

@@ -30,6 +30,15 @@ fetch_headers() {
   curl -sS -L -I --max-time 15 "$ORIGIN$path"
 }
 
+fetch_final_headers() {
+  local path="$1"
+  # -L follows Pages clean-URL redirects; -D - emits every response block.
+  # Keep only the final block so redirect source headers cannot satisfy the assertion.
+  curl -sS -L -o /dev/null -D - --max-time 15 "$ORIGIN$path" \
+    | tr -d '\r' \
+    | awk 'BEGIN { RS="" } { last=$0 } END { print last }'
+}
+
 assert_header_match() {
   local path="$1" pattern="$2" desc="$3"
   local headers
@@ -67,6 +76,28 @@ assert_status() {
   fi
 }
 
+assert_status_follow() {
+  local path="$1" expected="$2"
+  local code
+  code="$(curl -sS -L -o /dev/null -w '%{http_code}' --max-time 15 "$ORIGIN$path" || echo '000')"
+  if [[ "$code" == "$expected" ]]; then
+    pass "$path (follow) → HTTP $code"
+  else
+    fail "$path (follow) expected $expected got $code"
+  fi
+}
+
+assert_final_url() {
+  local path="$1" expected_suffix="$2"
+  local effective
+  effective="$(curl -sS -L -o /dev/null -w '%{url_effective}' --max-time 15 "$ORIGIN$path" || true)"
+  if [[ "$effective" == "$ORIGIN$expected_suffix" || "$effective" == "$ORIGIN$expected_suffix/" ]]; then
+    pass "$path (follow) → $effective"
+  else
+    fail "$path (follow) expected final $ORIGIN$expected_suffix, got $effective"
+  fi
+}
+
 assert_freshness() {
   local path="$1"
   assert_header_match "$path" "Cache-Control: *.*no-store" "is no-store"
@@ -81,11 +112,43 @@ assert_freshness() {
   fi
 }
 
+assert_final_freshness() {
+  local path="$1"
+  local headers cf age
+  headers="$(fetch_final_headers "$path" || true)"
+  if ! echo "$headers" | grep -qiE "Cache-Control: *.*no-store"; then
+    fail "$path final response is not no-store"
+    echo "    --- final headers ---"
+    echo "$headers" | sed 's/^/    /'
+    return
+  fi
+  pass "$path final response is no-store"
+  cf="$(echo "$headers" | { grep -i '^cf-cache-status:' || true; } | tr -d '\r' | awk -F': *' '{print $2}' | tr 'A-Z' 'a-z' | head -n1)"
+  age="$(echo "$headers" | { grep -i '^age:' || true; } | tr -d '\r' | awk -F': *' '{print $2}' | head -n1)"
+  if [[ "$cf" == "hit" && -n "$age" && "$age" =~ ^[0-9]+$ && "$age" -gt 0 ]]; then
+    fail "$path final freshness violated — CF-Cache-Status=$cf, Age=$age"
+  else
+    pass "$path final freshness OK (cf=${cf:-none}, age=${age:-0})"
+  fi
+}
+
 echo "==== Cloudflare header smoke against $ORIGIN ===="
 
 assert_status "/" "200"
 assert_freshness "/"
 assert_header_absent "/" "^Link: .*rel=[\"']?modulepreload" "no Link rel=modulepreload (Early Hints disabled)"
+
+# Pages clean URL: /launch.html redirects to /launch. Check the direct clean URL
+# and the final response after following the redirect, never the redirect source.
+assert_status_follow "/launch" "200"
+assert_final_freshness "/launch"
+assert_status_follow "/launch.html" "200"
+assert_final_url "/launch.html" "/launch"
+assert_final_freshness "/launch.html"
+
+# Analogous index clean handling: keep the final-response freshness narrow.
+assert_status_follow "/index.html" "200"
+assert_final_freshness "/index.html"
 
 assert_status "/ngsw.json" "200"
 assert_freshness "/ngsw.json"

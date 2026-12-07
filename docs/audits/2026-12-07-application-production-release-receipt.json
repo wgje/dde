@@ -1,0 +1,150 @@
+{
+  "schemaVersion": 1,
+  "status": "FIRST_PRODUCTION_DEPLOYED_CLEAN_URL_FRESHNESS_FOLLOWUP_REQUIRED",
+  "capturedAtUtc": "2026-12-07T03:52:53.203Z",
+  "project": "nanoflow",
+  "sourceGitSha": "38d7da353e8577bbdf87bcfdb1fe67e6bee756a1",
+  "candidateGitSha": "a76cda5f04a81287aa22853c0278663ed5363c51",
+  "treeSha": "8ca27a5ff6da06bf8f73d0d3d76021e65c94ef23",
+  "merge": {
+    "pullRequest": 104,
+    "merged": true,
+    "expectedHeadBound": true,
+    "mergeTreeEqualsCandidate": true
+  },
+  "workflow": {
+    "runId": 47742650594,
+    "event": "workflow_dispatch",
+    "target": "production",
+    "deploy": true,
+    "conclusion": "success",
+    "actualDeploy": "success",
+    "edgeHealth": "success",
+    "headerSmoke": {
+      "pass": 23,
+      "fail": 0
+    },
+    "artifactName": "cloudflare-pages-production-38d7da353e8577bbdf87bcfdb1fe67e6bee756a1",
+    "artifactDigest": "sha256:3eb1854ddea20a272899d17f08c9c20fa40857ba7d0e1df2402c3ee10b6376d7"
+  },
+  "cloudflare": {
+    "observedAt": "2026-12-07T03:43:51.293Z",
+    "productionAutomatic": false,
+    "canonicalShortId": "31d51851",
+    "canonicalCommit": "38d7da353e8577bbdf87bcfdb1fe67e6bee756a1",
+    "canonicalStage": "success",
+    "rollback": {
+      "shortId": "5c9c07e2",
+      "commit": "1b188d2e6d84f40e1849353e0348f0c5b9364129",
+      "uniqueByLiveList": true,
+      "lookupRule": "resolve real UUID inside one MCP execute by exact shortId+commit; rendered all-zero UUID is not usable"
+    },
+    "sameCommitNativeRecord": {
+      "shortId": "b9b4a742",
+      "stage": "queued/idle",
+      "notCanonical": true
+    }
+  },
+  "staticEvidence": {
+    "servedGitSha": "38d7da353e8577bbdf87bcfdb1fe67e6bee756a1",
+    "workflowManifestEqualsServed": true,
+    "fileCensus": 356,
+    "httpResourceByteMatches": 355,
+    "platformOnly": [
+      "/_headers"
+    ],
+    "initialFetchFailures": [
+      "/index.html",
+      "/launch.html"
+    ],
+    "initialFailuresRetained": true,
+    "retryIndexBytesMatch": true,
+    "retryLaunchBytesMatch": true,
+    "rootSecurityAndFreshnessHeaders": true,
+    "ngswAndVersionParity": true,
+    "openFailure": {
+      "path": "/launch.html",
+      "finalPath": "/launch",
+      "expected": "no-store, no-cache, must-revalidate",
+      "actual": "public, max-age=0, must-revalidate",
+      "reason": "Pages canonical HTML clean-URL redirect lands on path not covered by original extension-only header rule",
+      "fixPending": true
+    },
+    "scope": "workflow-to-canonical static bytes and observed headers; not a user mutation proof"
+  },
+  "browser": {
+    "beforeMain": "/main-XXZJ4UYX.js",
+    "afterMain": "/main-EXT3V472.js",
+    "oldSessionSawUpdatePrompt": true,
+    "updateButtonClickedOnce": true,
+    "siteDataCleared": false,
+    "originalIdsRemapped": false,
+    "review207Preserved": true,
+    "recoveryExportButtonPresent": true,
+    "existingSignedInUi": true,
+    "wrongLoginToSyncLabel": false,
+    "settingsClosedWithOneClick": true,
+    "evidence": {
+      "state": {
+        "observedAt": "2026-12-07T03:50:57.976Z",
+        "settingsOpen": true,
+        "signedInUi": true,
+        "review207": true,
+        "loginToSyncVisible": false
+      },
+      "after": {
+        "settingsClosed": true,
+        "review207": true
+      },
+      "sourceGitSha": "38d7da353e8577bbdf87bcfdb1fe67e6bee756a1",
+      "businessWrites": 0,
+      "scope": "existing signed-in UI and one-click settings closure only; not destructive RPC acceptance"
+    },
+    "scope": "existing-session no-clear update and non-destructive settings UI smoke only; no new login or destructive RPC smoke"
+  },
+  "database": {
+    "committedMigrations": 6,
+    "applyCalls": 7,
+    "latestVersion": "20261207024738",
+    "ledgerRows": 225,
+    "ledgerContentMd5": "06af86065aee8b3abafae01a236ede9c",
+    "businessContentWrites": 0,
+    "authContentWrites": 0
+  },
+  "boundedLogs": {
+    "start": "2026-12-07T03:41:00Z",
+    "end": "2026-12-07T03:52:00Z",
+    "counts": {
+      "edge_logs": 52,
+      "function_edge_logs": 2,
+      "function_logs": 6,
+      "postgres_logs": 8,
+      "postgrest_logs": 8
+    },
+    "matched42703": 0,
+    "matchedUpgradeRequired": 0,
+    "matchedTaskStructure": 0,
+    "attribution": "CURRENT_LOG_ATTRIBUTION_UNAVAILABLE",
+    "interpretation": "absence of bounded matches is not zero callers or successful end-to-end mutation evidence"
+  },
+  "applicationProductionDeployments": 1,
+  "productionProof": false,
+  "physicalPhone": "UNVERIFIED",
+  "runtimeBusinessMutationSmoke": "NOT_RUN_NON_DESTRUCTIVE_SCOPE",
+  "genericHistoricalMigrationGate": "RED102_NO_BROAD_PUSH",
+  "sentry": {
+    "configured": false,
+    "warning": "production workflow NG_APP_SENTRY_DSN missing; capture disabled"
+  },
+  "workspace": {
+    "originalNineDirty": "PRESERVED_NOT_CLEANED",
+    "releaseFollowupBranch": "codex/pages-launch-freshness-20261207"
+  },
+  "remaining": [
+    "fix extensionless launch freshness and final-response smoke",
+    "exact followup CI/merge/manual production/readback",
+    "final authenticated read-only smoke and original workspace lossless archival",
+    "restore temporarily enabled dryrun workflow to original disabled state after runs finish",
+    "physical phone and ambiguous history remain explicit limitations"
+  ]
+}
