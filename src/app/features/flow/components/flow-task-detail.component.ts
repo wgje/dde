@@ -1,4 +1,5 @@
-import { Component, ChangeDetectionStrategy, Injector, input, output, computed, inject, OnDestroy, HostListener, ElementRef, effect, untracked, ViewChild, ChangeDetectorRef, signal } from '@angular/core';
+import { projectVisibleTaskHierarchy } from '../../../../utils/task-visible-hierarchy';
+import { Component, ChangeDetectionStrategy, Injector, input, output, computed, inject, OnDestroy, HostListener, ElementRef, effect, untracked, ViewChild, ChangeDetectorRef, signal, TemplateRef } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { UiStateService } from '../../../../services/ui-state.service';
@@ -81,6 +82,11 @@ export class FlowTaskDetailComponent implements OnDestroy {
   
   // 输入
   readonly task = input<Task | null>(null);
+  readonly displayId = computed(() => {
+    const task = this.task();
+    if (!task) return '';
+    return projectVisibleTaskHierarchy(this.projectState.tasks()).find(shown => shown.id === task.id)?.displayId ?? task.displayId;
+  });
   readonly position = input<{ x: number; y: number }>({ x: -1, y: -1 });
   readonly drawerHeight = input<number>(35); // vh unit
   readonly autoHeightEnabled = input<boolean>(true);
@@ -98,11 +104,23 @@ export class FlowTaskDetailComponent implements OnDestroy {
   readonly visibleAttentionDraftRows = this.attentionDraft.visibleRows;
   readonly hiddenAttentionRowCount = this.attentionDraft.hiddenRowCount;
 
+  // Content owns the height. Dragging only limits the available room, never adds empty space.
+  readonly mobileDrawerMaxHeight = computed(() => {
+    const available = 'calc(100% - 3.5rem - env(safe-area-inset-bottom, 0px))';
+    if (this.autoHeightEnabled()) return `min(70dvh, ${available})`;
+    const requested = this.drawerHeight();
+    const limit = Number.isFinite(requested) ? Math.min(70, Math.max(8, requested)) : 70;
+    return `min(${limit}vh, 70dvh, ${available})`;
+  });
+
   readonly isCompactMode = computed(() => !this.autoHeightEnabled() && this.drawerHeight() < 12);
   readonly sidecarSummary = computed(() => buildFlowTaskDetailSidecarSummary(this.task()));
   readonly contentMaxHeight = computed(() =>
     resolveTaskDetailContentMaxHeightClass(this.drawerHeight())
   );
+
+  /** Render navigation outside the scrolling/paint-contained drawer body. */
+  readonly mobileNavigation = input<TemplateRef<unknown> | null>(null);
 
   // Outputs
   readonly positionChange = output<{ x: number; y: number }>();
@@ -382,20 +400,20 @@ export class FlowTaskDetailComponent implements OnDestroy {
   async onExpectedMinutesChange(taskId: string, raw: string | number | null): Promise<boolean> {
     return this.plannerSave.persist(taskId, () => this.projectOwner.runOperation(
       taskId, this.task(), () => this.taskOpsAdapter.updateTaskExpectedMinutes(taskId, parseOptionalMinutes(raw)),
-    ));
+    ), 'expectedMinutes');
   }
 
   async onWaitMinutesChange(taskId: string, raw: string | number | null): Promise<boolean> {
     return this.plannerSave.persist(taskId, () => this.projectOwner.runOperation(
       taskId, this.task(), () => this.taskOpsAdapter.updateTaskWaitMinutes(taskId, parseOptionalMinutes(raw)),
-    ));
+    ), 'waitMinutes');
   }
 
   async onCognitiveLoadChange(taskId: string, raw: string | null): Promise<boolean> {
     const normalized = raw === 'high' || raw === 'low' ? raw : null;
     return this.plannerSave.persist(taskId, () => this.projectOwner.runOperation(
       taskId, this.task(), () => this.taskOpsAdapter.updateTaskCognitiveLoad(taskId, normalized),
-    ));
+    ), 'cognitiveLoad');
   }
 
   showSidecarBadgePreview(event: Event, badge: TaskSidecarBadge): void { this.sidecarBadgePreview.show(event, badge); }
@@ -630,9 +648,12 @@ export class FlowTaskDetailComponent implements OnDestroy {
     this.isResizingDrawer = true;
     this.isResizingChange.emit(true);
     this.drawerStartY = startY;
-    this.drawerStartHeight = this.drawerHeight();
-
-    const drawerEl = this.elementRef.nativeElement.querySelector('.absolute.z-30') as HTMLElement;
+    const drawerEl = this.mobileDrawer?.nativeElement
+      ?? (this.elementRef.nativeElement.querySelector('[data-testid="flow-mobile-detail-drawer"]') as HTMLElement | null);
+    const renderedHeight = drawerEl?.getBoundingClientRect().height ?? 0;
+    const viewportHeight = this.getViewportHeight();
+    this.drawerStartHeight = renderedHeight > 0 && viewportHeight > 0
+      ? (renderedHeight / viewportHeight) * 100 : this.drawerHeight();
     if (drawerEl) {
       drawerEl.style.willChange = 'height';
     }

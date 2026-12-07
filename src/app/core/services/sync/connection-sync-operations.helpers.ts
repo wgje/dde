@@ -406,6 +406,7 @@ export async function persistConnectionRpcReplayConflict(
     remoteUpdatedAt: input.result.remoteUpdatedAt ?? null,
     reason: input.result.reason ?? evidence.reason,
   };
+  const conflictReason = evidence.reason;
 
   return await options.conflictStorage.saveConflict({
     projectId: input.projectId,
@@ -427,7 +428,7 @@ export async function persistConnectionRpcReplayConflict(
       message: evidence.message,
       details,
       conflictedAt,
-      reason: evidence.reason,
+      reason: conflictReason,
     }],
   }).catch((saveError: unknown) => {
     options.logger.error('connection RPC 冲突证据保存异常', {

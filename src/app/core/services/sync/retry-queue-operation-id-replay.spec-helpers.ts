@@ -1,3 +1,4 @@
+import { LocalMutationStartupRecoveryService } from '../../../../services/local-mutation-startup-recovery.service';
 import { expect, it, vi } from 'vitest';
 import { Injector, signal, type DestroyRef } from '@angular/core';
 
@@ -65,7 +66,7 @@ export function createSupersessionActionQueueTestInjector(
   return Injector.create({
     parent,
     providers: [
-      ActionQueueService,
+      ActionQueueService, LocalMutationStartupRecoveryService,
       {
         provide: AuthService,
         useValue: {

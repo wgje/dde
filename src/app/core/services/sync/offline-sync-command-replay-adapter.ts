@@ -80,6 +80,7 @@ export interface OfflineSyncCommandRpcReplayClient {
     projectId: string;
     taskIds: string[];
     baseUpdatedAt: string | null;
+    baseUpdatedAtMap?: Record<string, string | null | undefined>;
     deleteMode?: 'soft' | 'purge';
   }): Promise<SyncRpcResult>;
   upsertConnection?(params: {
@@ -235,6 +236,11 @@ function offlineSyncCommandDomainReceipt(
       return { applied: false, decision: 'domain-apply-result-unverified' };
     }
     if (skippedIds.length > 0) return { applied: false, decision: 'task-delete-skipped' };
+    const deletedCount = result['deleted_count'];
+    if (typeof deletedCount !== 'number' || !Number.isSafeInteger(deletedCount)
+      || deletedCount < 0 || deletedCount > 1) {
+      return { applied: false, decision: 'domain-apply-result-unverified' };
+    }
   }
   return { applied: true, decision: domainStatus };
 }
@@ -368,6 +374,7 @@ export function createOfflineSyncCommandRpcDispatchers(
       projectId,
       taskIds: [command.entityId],
       baseUpdatedAt: command.baseUpdatedAt ?? null,
+      baseUpdatedAtMap: { [command.entityId]: command.baseUpdatedAt ?? null },
       deleteMode: command.command === 'task.permanently_delete' ? 'purge' : 'soft',
     });
     return toTaskDeleteReplayOutcome(result, command.entityId);
@@ -481,7 +488,13 @@ function toTaskDeleteReplayOutcome(
   requestedTaskId: string,
 ): OfflineSyncCommandReplayDispatchOutcome {
   const outcome = toReplayDispatchOutcome(result);
-  const skippedIds = result.skippedIds ?? [];
+  if (!outcome.success) return outcome;
+  const skippedIds = result.skippedIds;
+  if (!Array.isArray(skippedIds) || skippedIds.some(id => typeof id !== 'string')
+    || (skippedIds.length === 0 && (typeof result.affectedCount !== 'number'
+      || !Number.isSafeInteger(result.affectedCount) || result.affectedCount < 0 || result.affectedCount > 1))) {
+    return { ...outcome, success: false, decision: 'task-delete-result-unverified' };
+  }
   if (skippedIds.length === 0) return outcome;
 
   return {

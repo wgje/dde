@@ -1,0 +1,156 @@
+import { describe, expect, it } from 'vitest';
+import type { Connection, Project, Task } from '../../models';
+import { createProject, createTask } from '../../services/task-trash.service.spec-helpers';
+import { applyTaskStructureTokens } from '../../services/task-record-tracking-structure-token.helpers';
+import {
+  applyTaskStructureRecoveryPlan,
+  captureTaskStructureRecoveryReceipt,
+  planTaskStructureRecovery,
+} from '../../services/task-structure-recovery';
+
+const stamp = '2026-12-06T00:00:00.000Z';
+
+function fixture() {
+  const ownerUserId = crypto.randomUUID();
+  const parentId = crypto.randomUUID();
+  const childId = crypto.randomUUID();
+  const rootId = crypto.randomUUID();
+  const before = [
+    createTask({ id: rootId, updatedAt: stamp }),
+    createTask({ id: parentId, parentId: rootId, stage: 2, updatedAt: stamp }),
+    createTask({ id: childId, parentId, stage: 3, updatedAt: stamp }),
+  ];
+  const after = before.map(task => task.id === parentId ? { ...task, deletedAt: stamp }
+    : task.id === childId ? { ...task, parentId: rootId, stage: 2 } : task);
+  const tokenized = applyTaskStructureTokens(before, after);
+  const project: Project = { ...createProject(tokenized), id: crypto.randomUUID() };
+  const input = {
+    ownerUserId, projectGeneration: 0, projectId: project.id, operationId: crypto.randomUUID(),
+    deletedTaskId: parentId, createdAt: stamp, before, after: tokenized, connections: [],
+  };
+  const receipt = captureTaskStructureRecoveryReceipt(input);
+  receipt.witness.postStructureTokens = Object.fromEntries(
+    tokenized.filter(task => receipt.witness.taskIds.includes(task.id))
+      .map(task => [task.id, task.structureToken!] as const),
+  );
+  return { project, receipt, ownerUserId, childId, parentId, rootId };
+}
+
+describe('structure recovery parser, inverse and algorithm boundary', () => {
+  it('keeps the ordinary unchanged inverse reachable', () => {
+    const { project, receipt, childId, parentId } = fixture();
+    const plan = planTaskStructureRecovery(project, receipt);
+    expect(plan.ok).toBe(true);
+    if (!plan.ok) throw new Error('expected ordinary inverse plan');
+    const applied = applyTaskStructureRecoveryPlan(project, plan);
+    expect(applied.ok).toBe(true);
+    if (!applied.ok) throw new Error('expected ordinary inverse apply');
+    expect(applied.project.tasks.find(task => task.id === childId)?.parentId).toBe(parentId);
+  });
+
+  it('permits later content edits without reverting their title, body or updatedAt', () => {
+    const { project, receipt, childId } = fixture();
+    const later = '2026-12-06T01:00:00.000Z';
+    project.tasks = project.tasks.map(task => task.id === childId
+      ? { ...task, title: 'later title', content: 'later body', updatedAt: later } : task);
+    const plan = planTaskStructureRecovery(project, receipt);
+    expect(plan.ok).toBe(true);
+    if (!plan.ok) throw new Error('content-only edit must not retire structural intent');
+    const applied = applyTaskStructureRecoveryPlan(project, plan);
+    expect(applied.ok).toBe(true);
+    if (!applied.ok) throw new Error('expected content-preserving inverse');
+    expect(applied.project.tasks.find(task => task.id === childId)).toMatchObject({
+      title: 'later title', content: 'later body', updatedAt: later,
+    });
+  });
+
+  it('refuses non-finite structural values from imported recovery evidence', () => {
+    const { project, receipt } = fixture();
+    receipt.tasks[0].fields.rank.before = Number.POSITIVE_INFINITY;
+    expect(planTaskStructureRecovery(project, receipt).ok).toBe(false);
+  });
+
+  it.each([
+    { field: 'parentId', value: true },
+    { field: 'stage', value: 'not-a-stage' },
+    { field: 'order', value: false },
+    { field: 'displayId', value: 42 },
+    { field: 'x', value: null },
+  ] as const)('validates the actual domain type of $field instead of accepting any JSON scalar', ({ field, value }) => {
+    const { project, receipt } = fixture();
+    receipt.tasks[0].fields[field].before = value;
+    expect(planTaskStructureRecovery(project, receipt).ok).toBe(false);
+  });
+
+  it('rejects null relation records from imported evidence without throwing', () => {
+    const { project, receipt } = fixture();
+    const malformed = { ...receipt, connections: [null] };
+    expect(() => planTaskStructureRecovery(project, malformed as unknown as typeof receipt)).not.toThrow();
+    expect(planTaskStructureRecovery(project, malformed as unknown as typeof receipt).ok).toBe(false);
+  });
+
+  it('rejects a non-string relation title rather than restoring malformed user data', () => {
+    const { project, receipt, rootId, childId } = fixture();
+    const malformed = { ...receipt, connections: [{
+      id: crypto.randomUUID(), source: rootId, target: childId, title: 42,
+    }] };
+    expect(planTaskStructureRecovery(project, malformed as unknown as typeof receipt).ok).toBe(false);
+  });
+  it('refuses repeated task entries rather than silently taking a last inverse', () => {
+    const { project, receipt } = fixture();
+    receipt.tasks.push(structuredClone(receipt.tasks[0]));
+    expect(planTaskStructureRecovery(project, receipt).ok).toBe(false);
+  });
+
+  it('fails closed rather than throwing on a null imported witness map', () => {
+    const { project, receipt } = fixture();
+    const malformed = { ...receipt, witness: { ...receipt.witness, auditUpdatedAt: null } };
+    expect(() => planTaskStructureRecovery(project, malformed as unknown as typeof receipt)).not.toThrow();
+    expect(planTaskStructureRecovery(project, malformed as unknown as typeof receipt).ok).toBe(false);
+  });
+
+  it('enforces full ancestor depth even when earlier roots were already memoized', () => {
+    const ids = Array.from({ length: 102 }, () => crypto.randomUUID());
+    const deletedTask = createTask({ id: crypto.randomUUID(), deletedAt: stamp, updatedAt: stamp, structureToken: crypto.randomUUID() });
+    const before: Task[] = ids.map((id, index) => createTask({
+      id, parentId: index === 0 ? null : ids[index - 1], stage: index + 1, x: 100, updatedAt: stamp,
+    }));
+    const afterBase = before.map(task => ({ ...task, x: 101 }));
+    const tokenized = applyTaskStructureTokens([...before, deletedTask], [...afterBase, deletedTask]);
+    const project: Project = { ...createProject(tokenized), id: crypto.randomUUID() };
+    const input = {
+      ownerUserId: crypto.randomUUID(), projectGeneration: 0, projectId: project.id, operationId: crypto.randomUUID(),
+      deletedTaskId: deletedTask.id, createdAt: stamp,
+      before: [...before, deletedTask], after: tokenized, connections: [],
+    };
+    const receipt = captureTaskStructureRecoveryReceipt(input);
+    receipt.witness.postStructureTokens = Object.fromEntries(
+      tokenized.filter(task => receipt.witness.taskIds.includes(task.id))
+        .map(task => [task.id, task.structureToken!] as const),
+    );
+    const order = new Map<string, number>(ids.map((id, index) => [id, index]));
+    receipt.tasks.sort((left, right) => (order.get(left.taskId) ?? 0) - (order.get(right.taskId) ?? 0));
+    const plan = planTaskStructureRecovery(project, receipt);
+    expect(plan.ok).toBe(false);
+    if (!plan.ok) expect(plan.reason).toBe('max-depth');
+  });
+
+  it('indexes current relation identities once instead of rescanning for every saved relation', () => {
+    const { project, receipt, rootId, childId } = fixture();
+    let identityReads = 0;
+    const existingCount = 500;
+    const savedCount = 250;
+    project.connections = Array.from({ length: existingCount }, () => {
+      const id = crypto.randomUUID();
+      return {
+        get id(): string { identityReads++; return id; },
+        source: rootId, target: childId,
+      } satisfies Connection;
+    });
+    receipt.connections = Array.from({ length: savedCount }, () => ({
+      id: crypto.randomUUID(), source: rootId, target: childId, title: 'retained original relation',
+    }));
+    expect(planTaskStructureRecovery(project, receipt).ok).toBe(true);
+    expect(identityReads).toBeLessThanOrEqual(8 * (existingCount + savedCount + project.tasks.length));
+  });
+});

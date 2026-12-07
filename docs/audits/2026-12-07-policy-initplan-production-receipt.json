@@ -1,0 +1,141 @@
+{
+  "schemaVersion": 1,
+  "projectRef": "fkhihclpghmmtbbywvoj",
+  "database": "postgres",
+  "sourceGitSha": "d1dd17d457d76015e4c01481a321aa31fd99ff61",
+  "capturedAtUtc": "2026-12-07T02:47:57.722538+00:00",
+  "status": "APPLIED_READBACK_VERIFIED_APP_RELEASE_STILL_HOLD",
+  "productionProof": false,
+  "productionDDLCalls": 2,
+  "committedProductionMigrations": 1,
+  "productionBusinessWrites": 0,
+  "productionAuthWrites": 0,
+  "applicationProductionDeployments": 0,
+  "beforeLedgerRows": 224,
+  "afterLedgerRows": 225,
+  "beforeLedgerContentMd5": "62699bff018aa17387b5d963a6c0ebaf",
+  "ledgerContentMd5": "06af86065aee8b3abafae01a236ede9c",
+  "baseline224Md5": "62699bff018aa17387b5d963a6c0ebaf",
+  "sourcePath": "supabase/migrations/20261207120000_task_structure_manifest_policy_initplan.sql",
+  "sourceVersion": "20261207120000",
+  "sourceSha256": "65dcf48448c3852c7307a69fd2314ba151b13e0bdb2117f86ba05ce83643c815",
+  "sourceBytes": 6040,
+  "sourceLastByte": 59,
+  "remoteVersion": "20261207024738",
+  "ledgerName": "task_structure_manifest_policy_initplan",
+  "remoteSha256": "1faa6ac9e5df0ebe92eb916097c53c3ee8f586a3b5bbbea528989eb6b427ce2d",
+  "remoteBytes": 6041,
+  "remoteLastByte": 10,
+  "statementsMd5": "655e20a2f63f989fd7d753c37ee4465a",
+  "statementCount": 1,
+  "byteRelation": "SINGLE_TERMINAL_LF_ADDITION",
+  "exactSourceBytesTransmitted": false,
+  "provenance": {
+    "origin": "CALLER_APPENDED_TRAILING_LF_VERIFIED",
+    "hostToolOrdinal": 108658,
+    "hostToolCallId": "call_XalCpSlhCgi3nplVdAXlpY7Y",
+    "hostToolTimestamp": "2026-12-07T02:47:38Z",
+    "rule": "exactly Buffer.concat([source,Buffer.from(\"\\n\")]); no SQL token changes; no generic normalization"
+  },
+  "failedAttempt": {
+    "hostToolOrdinal": 108638,
+    "hostToolCallId": "call_MQ6xrMUTGZsXsKVAtxB3amOn",
+    "hostToolTimestamp": "2026-12-07T02:46:38Z",
+    "errorCode": "42703",
+    "origin": "CALLER_TRANSCRIPTION_ERROR",
+    "queryBytes": 6037,
+    "querySha256": "670654c43e7c6da105a79871c59d1cae0b9dd6cd502125e59b523583282f8380",
+    "sourceRemoval": {
+      "offset": 4863,
+      "length": 4,
+      "ascii": ".pol"
+    },
+    "alsoAppendedLf": true,
+    "rollbackReadbackAt": "2026-12-07T02:46:54.42422+00:00",
+    "ledgerRows": 224,
+    "initplanRows": 0,
+    "ledgerContentMd5": "62699bff018aa17387b5d963a6c0ebaf",
+    "oldPolicyImagesUnchanged": true,
+    "correctedOnlyAfterReadback": true
+  },
+  "policyImages": [
+    {
+      "table": "task_structure_operation_manifests",
+      "policy": "task_structure_manifests_owner_access",
+      "oldMd5": "e0c5f772f714c133ab547fbb3f6befbd",
+      "newMd5": "14aaaf87120a738bf76d35f9e7adab64"
+    },
+    {
+      "table": "task_structure_operation_members",
+      "policy": "task_structure_members_owner_access",
+      "oldMd5": "185dbf9bf88181a129a70ea5ab999661",
+      "newMd5": "3de380ca0ce92f9ddb994969f04a3f68"
+    }
+  ],
+  "unchangedPolicyMetadata": {
+    "owner": "postgres",
+    "roles": [
+      "postgres"
+    ],
+    "cmd": "*",
+    "permissive": true,
+    "rls": true,
+    "force": true,
+    "acl": "{postgres=arwdDxtm/postgres}"
+  },
+  "dataCountsAfter": {
+    "projects": 37,
+    "tasks": 138,
+    "connections": 10,
+    "manifests": 0,
+    "members": 0
+  },
+  "health": {
+    "observedAt": "2026-12-07T02:51:45.881Z",
+    "db": true,
+    "rest": true,
+    "auth": true
+  },
+  "performanceAdvisor": {
+    "checkedAfterApply": true,
+    "status": "complete",
+    "warningIssues": 0
+  },
+  "hostedLedgerAtomicity": "UNVERIFIED",
+  "runtimeSmoke": "NOT_RUN",
+  "genericHistoricalPending": 102,
+  "recoveryEvidence": "D:/Code/dde-release-safety/20261207-production-paged-export-1796600681142",
+  "rollback": "retain roles/ACL/RLS/FORCE; policy-only guarded forward correction if necessary; prior frontend deployment retained",
+  "limitations": [
+    "failed caller transcription was rolled back and separately read back before corrected apply",
+    "successful payload appends exactly one LF to original source; raw source and hosted hashes remain separate",
+    "zero performance warnings is a completed advisor observation, not blanket security or user-level performance proof",
+    "physical phone and authenticated post-release smoke remain unverified"
+  ],
+  "boundedLogObservation": {
+    "start": "2026-12-07T02:45:00Z",
+    "end": "2026-12-07T02:54:00Z",
+    "route": "DIRECT_MCP query_logs",
+    "counts": [
+      {
+        "source": "edge_logs",
+        "rows": 7,
+        "namedPolicy": 0,
+        "sqlstate42703": 0
+      },
+      {
+        "source": "postgres_logs",
+        "rows": 8,
+        "namedPolicy": 1,
+        "sqlstate42703": 1
+      },
+      {
+        "source": "postgrest_logs",
+        "rows": 11,
+        "namedPolicy": 0,
+        "sqlstate42703": 0
+      }
+    ],
+    "interpretation": "one named42703 observation is consistent with the recorded caller failure; counts are bounded observations, not full successful-call attribution or zero-error proof"
+  }
+}

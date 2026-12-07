@@ -8,9 +8,9 @@
     "widget_instances_legacy_retired": "The linked generated-type snapshot still contains the upgrade-only widget-instance archive table intentionally omitted from fresh-init."
   },
   "freshInitAheadOfGeneratedTypes": {},
-  "generatedTypeColumnsAheadOfFreshInit": {},
   "freshInitColumnsAheadOfGeneratedTypes": {},
   "migrationReplayColumnsAheadOfFreshInit": {},
+  "generatedTypeColumnsAheadOfFreshInit": {},
   "freshInitColumnsAheadOfMigrationReplay": {},
   "generatedTypeNotNullAheadOfFreshInit": {},
   "freshInitNotNullAheadOfGeneratedTypes": {},

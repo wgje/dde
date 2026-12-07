@@ -20,8 +20,23 @@ import { FEATURE_FLAGS } from '../config/feature-flags.config';
 import { AUTH_CONFIG } from '../config/auth.config';
 import { SYNC_CONFIG } from '../config/sync.config';
 import { SyncCoordinatorConflictService } from './sync-coordinator-conflicts.service';
-import { LocalBackupUiRestoreWriterPausedError } from './local-backup-ui-restore-writer-quiescence-tracker';
-import { localBackupUiRestoreWriterQuiescence } from './local-backup-ui-restore-writer-quiescence.service';
+import { QueueBackupService } from './queue-backup.service';
+import {
+  actionFingerprints,
+  canonicalProjects,
+  cursorFingerprints,
+  deadLetterFingerprints,
+  isSameReloadWitness,
+  retryFingerprints,
+  validateReloadProjects,
+  type ReloadCapturedWitness,
+} from './local-reload-checkpoint.helpers';
+import { captureLocalEditorInputEpoch } from './local-editor-input-epoch';
+import {
+  LocalBackupUiRestoreWriterPausedError,
+  readActiveLocalBackupUiRestoreWriters,
+} from './local-backup-ui-restore-writer-quiescence-tracker';
+import { localBackupUiRestoreWriterQuiescence, type PreparedLocalBackupUiRestoreWriterQuiescence } from './local-backup-ui-restore-writer-quiescence.service';
 import { buildSyncObservabilityContext } from './sync-coordinator-observability.helpers';
 import {
   getNonEmptyTaskDeleteBaseUpdatedAtMap,
@@ -58,6 +73,18 @@ interface PersistState {
 
 type PersistOutcome = { remoteConfirmed: boolean; projectId?: string };
 
+export interface ReloadCheckpointBarrier {
+  readonly ownerUserId: string;
+  readonly ownerFence: string;
+  release(): Promise<void>;
+}
+
+interface ActiveReloadCheckpointBarrier {
+  ownerUserId: string;
+  ownerFence: string;
+  prepared: PreparedLocalBackupUiRestoreWriterQuiescence;
+}
+
 interface PersistSnapshotContext {
   activeProject: Project | null;
   currentProject: Project | null;
@@ -84,6 +111,7 @@ export class SyncCoordinatorPersistService {
   private readonly syncStateService = inject(SyncStateService);
   private readonly tabSync = inject(TabSyncService);
   private readonly conflictCoordinator = inject(SyncCoordinatorConflictService);
+  private readonly queueBackup = inject(QueueBackupService);
 
   private readonly persistState = signal<PersistState>({
     isPersisting: false,
@@ -97,6 +125,7 @@ export class SyncCoordinatorPersistService {
   private localSnapshotTimer: ReturnType<typeof setTimeout> | null = null;
   private flushPendingPersistPromise: Promise<boolean> | null = null;
   private persistActiveProjectPromise: Promise<void> | null = null;
+  private activeReloadCheckpointBarrier: ActiveReloadCheckpointBarrier | null = null;
   private localChangeVersion = 0;
   /**
    * 上次全量离线快照写入时的 localChangeVersion（dirty-flag）。
@@ -222,6 +251,141 @@ export class SyncCoordinatorPersistService {
     return !hasProtectedOfflineProjects(this.projectState.projects(), handedOffProjectIds);
   }
 
+  /** Current local mutation generation captured by the reload witness. */
+  captureLocalChangeVersion(): number {
+    return this.localChangeVersion;
+  }
+
+  private buildReloadWitness(ownerUserId: string): ReloadCapturedWitness {
+    if (!this.projectState.hasAuthoritativeProjectCatalog(ownerUserId)) throw new Error('reload checkpoint project catalog is not hydrated');
+    const projects = this.projectState.getProjectsWithCurrentData();
+    const validation = validateReloadProjects(projects);
+    if (!validation.ok) throw new Error(`reload checkpoint projects invalid: ${validation.errors[0]}`);
+    const retrySnapshot = this.retryQueue.getOwnerItemsSnapshot(ownerUserId);
+    if (retrySnapshot.status !== 'ready') throw new Error('retry queue durability not confirmed');
+    const cursors = new Map(projects.map(project => [project.id, this.projectSyncCursor.getProjectSyncCursor(project.id)]));
+    return {
+      ownerUserId,
+      ownerFence: this.authService.captureAuthIdentityFence(),
+      localChangeVersion: this.localChangeVersion,
+      inputEpoch: captureLocalEditorInputEpoch(ownerUserId),
+      projects: canonicalProjects(projects),
+      actionQueue: actionFingerprints(this.actionQueue.pendingActions()),
+      retryQueue: retryFingerprints(retrySnapshot.items),
+      deadLetters: deadLetterFingerprints(this.actionQueue.deadLetterQueue()),
+      cursors: cursorFingerprints(cursors),
+    };
+  }
+
+  async beginReloadCheckpointBarrier(waitTimeoutMs?: number): Promise<ReloadCheckpointBarrier> {
+    if (this.activeReloadCheckpointBarrier !== null) throw new Error('reload checkpoint barrier is already active');
+    const ownerUserId = this.authService.currentUserId() ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
+    const ownerFence = this.authService.captureAuthIdentityFence();
+    const prepared = await localBackupUiRestoreWriterQuiescence.prepare(ownerUserId, { waitTimeoutMs });
+    const currentOwnerUserId = this.authService.currentUserId() ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
+    const currentFence = this.authService.captureAuthIdentityFence();
+    if (currentOwnerUserId !== ownerUserId || currentFence !== ownerFence) {
+      await prepared.abortBeforeMutation();
+      throw new Error('reload checkpoint owner changed while acquiring barrier');
+    }
+    const active: ActiveReloadCheckpointBarrier = { ownerUserId, ownerFence, prepared };
+    this.activeReloadCheckpointBarrier = active;
+    let releasePromise: Promise<void> | null = null;
+    return {
+      ownerUserId,
+      ownerFence,
+      release: () => {
+        if (releasePromise !== null) return releasePromise;
+        releasePromise = prepared.abortBeforeMutation().then(() => {
+          if (this.activeReloadCheckpointBarrier === active) this.activeReloadCheckpointBarrier = null;
+        }).catch(error => {
+          releasePromise = null;
+          throw error;
+        });
+        return releasePromise;
+      },
+    };
+  }
+
+  private assertReloadCheckpointBarrier(ownerUserId: string, ownerFence?: string): void {
+    if (this.activeReloadCheckpointBarrier?.ownerUserId !== ownerUserId
+      || (ownerFence !== undefined && this.activeReloadCheckpointBarrier.ownerFence !== ownerFence)) {
+      throw new Error('reload checkpoint barrier is required');
+    }
+  }
+
+  /** Witness capture is valid only while the writer barrier is held. */
+  async captureReloadWitness(): Promise<ReloadCapturedWitness> {
+    const ownerUserId = this.authService.currentUserId() ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
+    this.assertReloadCheckpointBarrier(ownerUserId, this.authService.captureAuthIdentityFence());
+    await this.assertReloadStorageSettled(ownerUserId);
+    return this.buildReloadWitness(ownerUserId);
+  }
+
+  private async assertReloadStorageSettled(ownerUserId: string): Promise<void> {
+    if (readActiveLocalBackupUiRestoreWriters(ownerUserId).length > 0) throw new Error('reload checkpoint local writer is active');
+    if (await this.queueBackup.inspectLocalMutationJournalForReload(ownerUserId) !== 'clear') {
+      throw new Error('reload checkpoint local mutation journal is not settled');
+    }
+  }
+  /** Only the pending-edit path forces the retry queue write to durable storage. */
+  async persistRetryQueueForReload(): Promise<void> {
+    if (!(await this.retryQueue.persistNow())) throw new Error('retry queue durability not confirmed');
+  }
+
+  /** Writes the snapshot and cursors only; no localMutationIntent marker or journal write. */
+  async persistLocalSnapshotForReload(reason: string): Promise<void> {
+    const ownerUserId = this.authService.currentUserId() ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
+    this.assertReloadCheckpointBarrier(ownerUserId, this.authService.captureAuthIdentityFence());
+    await this.assertReloadStorageSettled(ownerUserId);
+    if (!this.projectState.hasAuthoritativeProjectCatalog(ownerUserId)) {
+      throw new Error('reload checkpoint project catalog is not hydrated');
+    }
+    const projects = this.projectState.getProjectsWithCurrentData();
+    const validation = validateReloadProjects(projects);
+    if (!validation.ok) throw new Error(`reload checkpoint projects invalid: ${validation.errors[0]}`);
+    await this.projectData.saveOfflineSnapshotAndWait(projects, ownerUserId, { restoreWriterContinuation: true });
+    for (const project of projects) {
+      const cursor = this.projectSyncCursor.getProjectSyncCursor(project.id);
+      if (cursor) await this.projectSyncCursor.commitProjectSyncCursor(project.id, cursor);
+    }
+    await this.assertReloadStorageSettled(ownerUserId);
+    this.logger.info('PWA reload local durable snapshot written', { reason, projectCount: projects.length });
+  }
+
+  /** Durable owner queue + dead letters from the queue backup authority. */
+  async readDurableQueueWitness(ownerUserId: string): Promise<{ actionQueue: string[] | null; deadLetters: string[] | null }> {
+    this.assertReloadCheckpointBarrier(ownerUserId, this.authService.captureAuthIdentityFence());
+    const [actions, deadLetters] = await Promise.all([
+      this.queueBackup.restoreQueue(ownerUserId),
+      this.queueBackup.restoreDeadLetters(ownerUserId),
+    ]);
+    return {
+      actionQueue: actions === null ? null : actionFingerprints(actions),
+      deadLetters: deadLetters === null ? null : deadLetterFingerprints(deadLetters),
+    };
+  }
+
+  /** Synchronous fence before releasing the writer barrier. */
+  isReloadWitnessStillCurrent(captured: ReloadCapturedWitness): boolean {
+    try {
+      this.assertReloadCheckpointBarrier(captured.ownerUserId, this.authService.captureAuthIdentityFence());
+      return isSameReloadWitness(captured, this.buildReloadWitness(captured.ownerUserId));
+    } catch {
+      return false;
+    }
+  }
+
+  /** Final synchronous fence after the barrier release await and immediately before navigation. */
+  isReloadWitnessStillCurrentAfterBarrierRelease(captured: ReloadCapturedWitness): boolean {
+    try {
+      return this.activeReloadCheckpointBarrier === null
+        && isSameReloadWitness(captured, this.buildReloadWitness(captured.ownerUserId))
+        && this.authService.captureAuthIdentityFence() === captured.ownerFence;
+    } catch {
+      return false;
+    }
+  }
   async flushPendingPersistToCloud(reason: string, options?: { force?: boolean }): Promise<boolean> {
     if (this.flushPendingPersistPromise) {
       return this.flushPendingPersistPromise;

@@ -7,7 +7,12 @@ import { resolveSupabaseStorageKey } from './supabase-client-configuration';
 import { SupabaseClientOptionsFactoryService } from './supabase-client-options-factory.service';
 import { environment } from '../environments/environment';
 
-const createClientMock = vi.hoisted(() => vi.fn());
+const createClientMock = vi.hoisted(() => {
+  // The default no-isolate lane may already have loaded this service through LocalBackup.
+  // Re-evaluate its environment/SDK imports under this file's isolated recovery mocks.
+  vi.resetModules();
+  return vi.fn();
+});
 
 vi.mock('@supabase/supabase-js', () => ({
   createClient: createClientMock,

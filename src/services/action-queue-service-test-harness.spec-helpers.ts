@@ -1,3 +1,5 @@
+import { LocalMutationStartupRecoveryService } from './local-mutation-startup-recovery.service';
+import { planDeadLetterRecoveryAppend } from './queue-backup-deadletter-write.helpers';
 import { DestroyRef, Injector, type Signal } from '@angular/core';
 import { describe, expect, it, vi, type Mock } from 'vitest';
 
@@ -153,6 +155,14 @@ async function restoreMockDeadLetters(ownerUserId = 'test-user'): Promise<DeadLe
 }
 
 export const mockQueueBackupService = {
+  appendDeadLettersStrictly: vi.fn(async (incoming: DeadLetterItem[], ownerUserId = 'test-user', seed: DeadLetterItem[] = []) => {
+    const state = getMockQueueBackupOwnerState(ownerUserId);
+    const id = `dead-letter-backup:${ownerUserId}`;
+    const next = planDeadLetterRecoveryAppend(state.deadLetterRecordFound ? { id, ownerUserId, deadLetters: state.deadLetters } : undefined,
+      id, ownerUserId, incoming, seed);
+    if (next !== null) { state.deadLetters = next; state.deadLetterRecordFound = true; }
+    return next;
+  }),
   backupQueue: vi.fn(backupMockQueue),
   restoreQueue: vi.fn(restoreMockQueue),
   backupDeadLetters: vi.fn(async (deadLetters: DeadLetterItem[], ownerUserId = 'test-user') => {
@@ -160,6 +170,13 @@ export const mockQueueBackupService = {
     ownerState.deadLetters = deadLetters;
     ownerState.deadLetterRecordFound = true;
     return true;
+  }),
+  removeDeadLettersExactly: vi.fn(async (observed: DeadLetterItem[], ownerUserId = 'test-user') => {
+    const state = getMockQueueBackupOwnerState(ownerUserId);
+    state.deadLetters = state.deadLetters.filter(item => !observed.some(candidate =>
+      JSON.stringify(candidate) === JSON.stringify(item)));
+    state.deadLetterRecordFound = true;
+    return state.deadLetters;
   }),
   restoreDeadLetters: vi.fn(restoreMockDeadLetters),
   updateQueue: vi.fn(async (
@@ -498,6 +515,7 @@ export function createActionQueueServiceTestInjector(
   return Injector.create({
     providers: [
       ActionQueueService,
+      LocalMutationStartupRecoveryService,
       ActionQueueEnqueueMutationService,
       ActionQueueSyncWriterLeaseService,
       ActionQueueViewStateService,

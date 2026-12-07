@@ -38,6 +38,8 @@ describe('TextViewTaskOpsService', () => {
       addTask(...args.slice(0, 5))),
     repairMissingStageOne,
     repairMissingStageOneForUiOwner: vi.fn(() => repairMissingStageOne()),
+    deleteTask: vi.fn(),
+    deleteTaskKeepChildren: vi.fn(),
   };
   const mockToast = {
     info: vi.fn(),
@@ -210,6 +212,8 @@ describe('TextViewTaskOpsService', () => {
     mockDockEngine.dockTask.mockReset();
     mockParkingService.parkTask.mockReturnValue(true);
     mockDockEngine.dockTask.mockReturnValue(true);
+    mockTaskOpsAdapter.deleteTask.mockReset().mockResolvedValue(true);
+    mockTaskOpsAdapter.deleteTaskKeepChildren.mockReset().mockResolvedValue(true);
   });
 
   registerTextViewTaskOpsAutoScrollSpecs({
@@ -256,6 +260,7 @@ describe('TextViewTaskOpsService', () => {
 
   it('should keep task selected when parking rejects the task', async () => {
     const selectedTaskId = signal<string | null>('task-1');
+    mockProjectState.tasks.mockReturnValue([createTask({ id: 'task-1', stage: 1 })]);
     mockParkingService.parkTask.mockReturnValue(false);
 
     service.init({
@@ -277,6 +282,7 @@ describe('TextViewTaskOpsService', () => {
 
   it('should keep task selected when dock sync fails after parking succeeds', async () => {
     const selectedTaskId = signal<string | null>('task-1');
+    mockProjectState.tasks.mockReturnValue([createTask({ id: 'task-1', stage: 1 })]);
     mockDockEngine.dockTask.mockReturnValue(false);
 
     service.init({
@@ -299,6 +305,58 @@ describe('TextViewTaskOpsService', () => {
     expect(selectedTaskId()).toBe('task-1');
   });
 
+  it('should report parking failures and dedupe the same owner task', async () => {
+    const selectedTaskId = signal<string | null>('task-1');
+    currentStages = [{ stageNumber: 1, tasks: [createTask({ id: 'task-1', stage: 1 })] }];
+    mockProjectState.tasks.mockReturnValue([createTask({ id: 'task-1', stage: 1 })]);
+    let settlePark!: (value: boolean) => void;
+    mockParkingService.parkTask.mockImplementationOnce(
+      () => new Promise<boolean>(resolve => { settlePark = resolve; }),
+    );
+    service.init({ selectedTaskId, deleteConfirmTask: signal<Task | null>(null), deleteKeepChildren: signal(false), focusFlowNode: { emit: vi.fn() } as never, isMobile: signal(false), getStagesRef: () => undefined, getUnassignedRef: () => undefined });
+    const task = createTask({ id: 'task-1', stage: 1 });
+    const first = service.onParkTask(task);
+    const duplicate = service.onParkTask(task);
+    settlePark(false);
+    await Promise.all([first, duplicate]);
+    expect(mockParkingService.parkTask).toHaveBeenCalledOnce();
+    expect(mockToast.warning).toHaveBeenCalledWith('停泊未完成', '任务仍保留在文本视图，请稍后重试。');
+    expect(selectedTaskId()).toBe('task-1');
+  });
+
+  it('should report delete failure and keep the confirmation for retry', async () => {
+    const selectedTaskId = signal<string | null>('task-1');
+    const deleteConfirmTask = signal<Task | null>(createTask({ id: 'task-1', stage: 1 }));
+    currentStages = [{ stageNumber: 1, tasks: [createTask({ id: 'task-1', stage: 1 })] }];
+    mockProjectState.tasks.mockReturnValue([createTask({ id: 'task-1', stage: 1 })]);
+    mockTaskOpsAdapter.deleteTask.mockResolvedValueOnce(false);
+    service.init({ selectedTaskId, deleteConfirmTask, deleteKeepChildren: signal(false), focusFlowNode: { emit: vi.fn() } as never, isMobile: signal(false), getStagesRef: () => undefined, getUnassignedRef: () => undefined });
+    await service.onConfirmDelete(false);
+    expect(mockTaskOpsAdapter.deleteTask).toHaveBeenCalledWith('task-1');
+    expect(mockToast.warning).toHaveBeenCalledWith('删除未完成', '任务仍保留在当前项目中，请稍后重试。');
+    expect(deleteConfirmTask()).not.toBeNull();
+    expect(selectedTaskId()).toBe('task-1');
+  });
+
+  it('should dedupe the same owner delete and not close a later confirmation', async () => {
+    const other = createTask({ id: 'task-2', stage: 1 });
+    const firstTask = createTask({ id: 'task-1', stage: 1 });
+    const deleteConfirmTask = signal<Task | null>(firstTask);
+    currentStages = [{ stageNumber: 1, tasks: [firstTask, other] }];
+    mockProjectState.tasks.mockReturnValue([firstTask, other]);
+    let settleDelete!: (value: boolean) => void;
+    mockTaskOpsAdapter.deleteTask.mockImplementationOnce(() => new Promise<boolean>(resolve => { settleDelete = resolve; }));
+    service.init({ selectedTaskId: signal<string | null>(null), deleteConfirmTask, deleteKeepChildren: signal(false), focusFlowNode: { emit: vi.fn() } as never, isMobile: signal(false), getStagesRef: () => undefined, getUnassignedRef: () => undefined });
+    const first = service.onConfirmDelete(false);
+    const duplicate = service.onConfirmDelete(false);
+    expect(service.pendingDeleteTaskId()).toBe('task-1');
+    deleteConfirmTask.set(other);
+    settleDelete(true);
+    await Promise.all([first, duplicate]);
+    expect(mockTaskOpsAdapter.deleteTask).toHaveBeenCalledOnce();
+    expect(service.pendingDeleteTaskId()).toBeNull();
+    expect(deleteConfirmTask()).toBe(other);
+  });
   it('should clear browser text selection on the first blank-area click and deselect on the next click', () => {
     const selectedTaskId = signal<string | null>('task-1');
     const removeAllRanges = vi.fn();
@@ -730,6 +788,36 @@ describe('TextViewTaskOpsService', () => {
     expect(setEditingTask).toHaveBeenCalledWith('task-3', false);
     expect(selectedTaskId()).toBeNull();
     vi.useRealTimers();
+  });
+
+  it('resolves canonical drop stage and hidden parent for both insertion and end-of-stage reorder', () => {
+    const root=createTask({id:'drop-hidden',status:'archived'}), child=createTask({id:'drop-visible',stage:2,parentId:root.id});
+    currentStages=[{stageNumber:1,tasks:[{...child,stage:1,parentId:null}]}];
+    mockProjectState.getTask.mockImplementation(id=>id===child.id?child:id===root.id?root:null);
+    const resolve = (service as unknown as { resolveCanonicalStageDrop: (stage: number, before: string|null, exclude?: string) => {stage: number;parentId:string|null|undefined} }).resolveCanonicalStageDrop?.bind(service);
+    expect(resolve?.(1,child.id)).toEqual({stage:2,parentId:root.id});
+    expect(resolve?.(1,null,'dragged')).toEqual({stage:2,parentId:root.id});
+    expect(resolve?.(1,null,child.id)).toEqual({stage:2,parentId:root.id});
+    expect(child).toMatchObject({stage:2,parentId:root.id});
+    const normal=createTask({id:'normal-drop-root',stage:1,parentId:null});
+    currentStages=[{stageNumber:1,tasks:[{...child,stage:1,parentId:null},normal]}];
+    mockProjectState.getTask.mockImplementation(id=>id===child.id?child:id===root.id?root:id===normal.id?normal:null);
+    expect(resolve?.(1,normal.id,child.id)).toEqual({stage:1,parentId:null});
+  });
+
+  it('opens the displayed stage for archived-parent children without changing canonical creation inputs', async () => {
+    const parent = createTask({ id: 'hidden-root', status: 'archived' });
+    const child = createTask({ id: 'promoted-child', parentId: parent.id, stage: 2 });
+    currentStages = [{ stageNumber: 1, tasks: [{ ...child, parentId: null, stage: 1 }] }];
+    mockProjectState.getTask.mockImplementation(id => id === child.id ? child : id === parent.id ? parent : null);
+    const expandStage = vi.fn();
+    service.init({ selectedTaskId: signal<string | null>(null), deleteConfirmTask: signal<Task | null>(null), deleteKeepChildren: signal(false), focusFlowNode: { emit: vi.fn() } as never, isMobile: signal(false), getStagesRef: () => ({ expandStage } as never), getUnassignedRef: () => undefined });
+    await service.onJumpToTask(child.id);
+    expect(expandStage).toHaveBeenCalledWith(1);
+    expandStage.mockClear();
+    (service as unknown as { navigateToNewTask: (id: string, stage: number, current: () => boolean) => void }).navigateToNewTask(child.id, child.stage!, () => true);
+    expect(expandStage).toHaveBeenCalledWith(1);
+    expect(child).toMatchObject({ parentId: parent.id, stage: 2 });
   });
 
   it('should ignore linked-task jumps for deleted or archived tasks', async () => {

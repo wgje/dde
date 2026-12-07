@@ -14,37 +14,7 @@ import { FlowTaskOperationsService } from '../features/flow/services/flow-task-o
 import { TextStagesComponent } from '../features/text/components/text-stages.component';
 import { TextUnassignedComponent } from '../features/text/components/text-unassigned.component';
 import { TextUnfinishedComponent } from '../features/text/components/text-unfinished.component';
-import { AuthService } from '../../services/auth.service';
-import { DockEngineService } from '../../services/dock-engine.service';
-import { ParkingService } from '../../services/parking.service';
-import { ToastService } from '../../services/toast.service';
-import { LoggerService } from '../../services/logger.service';
-import { ExternalSourceLinkService } from '../core/external-sources/external-source-link.service';
-import { SiyuanPreviewService } from '../core/external-sources/siyuan/siyuan-preview.service';
-import { TextViewTaskOpsService } from '../features/text/services/text-view-task-ops.service';
-
-function createPreviewTask(): Task {
-  return {
-    id: crypto.randomUUID(), title: '归档任务演示', content: '', stage: 1,
-    parentId: null, order: 1, rank: 1000, status: 'active', x: 0, y: 0,
-    displayId: '1', createdDate: '2026-11-28T00:00:00.000Z',
-  };
-}
-
-// Component-scoped substitutes keep all preview interactions away from durable user state.
-const ARCHIVE_PREVIEW_LOCAL_PROVIDERS = [
-  { provide: AuthService, useValue: { currentUserId: () => null, captureAuthIdentityFence: () => null } },
-  { provide: DockEngineService, useFactory: () => ({ dockedTaskIds: signal(new Set<string>()), focusingEntry: signal(null) }) },
-  { provide: ParkingService, useValue: { parkTask: async () => false } },
-  { provide: ToastService, useValue: { info: () => {}, warning: () => {}, success: () => {}, error: () => {} } },
-  { provide: LoggerService, useFactory: () => {
-    const logger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {}, category: () => logger };
-    return logger;
-  } },
-  { provide: ExternalSourceLinkService, useFactory: () => ({ links: signal([]), activeLinksForTask: () => [] }) },
-  { provide: SiyuanPreviewService, useValue: { preview: async () => ({ status: 'unavailable' }) } },
-  { provide: TextViewTaskOpsService, useValue: { armContainerClickGuard: () => {} } },
-];
+import { DEMO_TASK_PREVIEW_PROVIDERS, createDemoTask } from './demo-task-preview.providers';
 
 function createPreviewUiState() {
   const stageFilter = signal<'all' | number>('all');
@@ -99,7 +69,7 @@ function createMemoryTaskAdapter() {
   imports: [TextStagesComponent, TextUnassignedComponent, TextUnfinishedComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   providers: [
-    ...ARCHIVE_PREVIEW_LOCAL_PROVIDERS,
+    ...DEMO_TASK_PREVIEW_PROVIDERS,
     TaskStore, ProjectStore, ConnectionStore, ProjectStateService, FlowTaskOperationsService,
     { provide: LayoutService, useValue: {} },
     { provide: UiStateService, useFactory: createPreviewUiState },
@@ -144,7 +114,7 @@ export class DemoTaskArchivePreviewComponent implements AfterViewInit {
 
   @Input() set previewState(value: string) {
     const item: Task = {
-      ...createPreviewTask(), title: '这项任务归档后应从文本栏消失',
+      ...createDemoTask('active'), title: '这项任务归档后应从文本栏消失',
       content: '- [ ] 归档后不再计入未完成事项',
       stage: value.startsWith('unassigned') ? null : 1,
       status: value.endsWith('-archived') ? 'archived' : 'active',

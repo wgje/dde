@@ -69,8 +69,10 @@ const freshInitDeferralManifest = JSON.parse(readFileSync(path.join(projectRoot,
 const generatedTypeGaps: string[] = [];
 const intentionallyDeferredFreshInitRpcNames = freshInitDeferralManifest.deferredRpcDeclarations.map(entry => entry.rpcName);
 const syncTransportNames = [
-  'sync_apply_offline_command', 'sync_delete_project', 'sync_delete_tasks',
-  'sync_get_offline_command_status', 'sync_increment_routine_completion',
+  'sync_apply_offline_command', 'sync_apply_task_structure_keep_children_v1', 'sync_delete_project', 'sync_delete_tasks',
+  'sync_get_offline_command_status', 'sync_get_task_structure_operation_for_task_v1',
+  'sync_get_task_structure_operation_v1', 'sync_increment_routine_completion',
+  'sync_read_task_structure_members_v1', 'sync_restore_task_structure_operation_v1',
   'sync_upsert_blackbox_entry', 'sync_upsert_connection',
   'sync_upsert_focus_session', 'sync_upsert_project',
   'sync_upsert_routine_task', 'sync_upsert_task',
@@ -99,6 +101,7 @@ const repositoryRpcIdentityRows = [
   'direct-rpc|src/app/core/services/sync/project-sync-probe.service.ts|get_accessible_project_probe',
   'direct-rpc|src/app/core/services/sync/project-sync-probe.service.ts|get_black_box_sync_watermark',
   'direct-rpc|src/services/black-box-sync-pull.helpers.ts|get_black_box_sync_watermark',
+  'direct-rpc|src/services/sync-rpc-client.service.ts|get_connection_identity_capability',
   'direct-rpc|src/app/core/services/sync/project-sync-probe.service.ts|get_project_sync_watermark',
   'direct-rpc|src/app/core/services/sync/project-sync-probe.service.ts|get_resume_recovery_probe',
   'direct-rpc|src/services/clock-sync.service.ts|get_server_time',
@@ -108,12 +111,17 @@ const repositoryRpcIdentityRows = [
   'direct-rpc|supabase/functions/transcribe/index.ts|release_transcription_quota',
   'direct-rpc|supabase/functions/_shared/attachment-object-retirement.ts|retire_attachment_objects',
   'sync-rpc-transport|src/services/sync-rpc-client.service.ts|sync_apply_offline_command',
+  'sync-rpc-transport|src/services/sync-rpc-client.service.ts|sync_apply_task_structure_keep_children_v1',
   'direct-rpc|src/services/sync-rpc-client.service.ts|sync_check_protocol',
   'sync-rpc-transport|src/services/sync-rpc-client.service.ts|sync_delete_project',
   'sync-rpc-transport|src/services/sync-rpc-client.service.ts|sync_delete_tasks',
   'sync-rpc-transport|src/services/sync-rpc-client.service.ts|sync_get_offline_command_status',
+  'sync-rpc-transport|src/services/sync-rpc-client.service.ts|sync_get_task_structure_operation_for_task_v1',
+  'sync-rpc-transport|src/services/sync-rpc-client.service.ts|sync_get_task_structure_operation_v1',
   'sync-rpc-transport|src/services/sync-rpc-client.service.ts|sync_increment_routine_completion',
   'direct-rpc|src/services/sync-rpc-client.service.ts|sync_pull_offline_projections',
+  'sync-rpc-transport|src/services/sync-rpc-client.service.ts|sync_read_task_structure_members_v1',
+  'sync-rpc-transport|src/services/sync-rpc-client.service.ts|sync_restore_task_structure_operation_v1',
   'sync-rpc-transport|src/services/sync-rpc-client.service.ts|sync_upsert_blackbox_entry',
   'sync-rpc-transport|src/services/sync-rpc-client.service.ts|sync_upsert_connection',
   'sync-rpc-transport|src/services/sync-rpc-client.service.ts|sync_upsert_focus_session',
@@ -762,15 +770,15 @@ class ProjectDataService {
     expect(report.missing).toEqual(['alpha']);
   });
 
-  it('binds the current repository to the exact 38-site identity matrix with no generated-type gaps', () => {
+  it('binds the current repository to the exact 44-site identity matrix with no generated-type gaps', () => {
     const report = coverage.analyzeRepositoryRpcFunctionCoverage(projectRoot);
 
     expect(report.references.map(reference =>
       `${reference.kind}|${reference.path}|${reference.name}`
     )).toEqual(repositoryRpcIdentityRows);
-    expect(report.rpcNames).toHaveLength(36);
+    expect(report.rpcNames).toHaveLength(42);
     expect(report.references.filter(reference => reference.kind === 'sync-rpc-transport'))
-      .toHaveLength(12);
+      .toHaveLength(17);
     expect(report.references
       .filter(reference => reference.kind === 'sync-rpc-transport')
       .map(reference => reference.name)).toEqual(syncTransportNames);

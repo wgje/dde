@@ -1,4 +1,6 @@
 import type { Project } from '../../../../models';
+import { isTaskStructureRecoveryReceipt } from '../../../../services/task-structure-recovery';
+import { isTaskStructureToken } from '../../../../services/task-record-tracking-structure-token.helpers';
 
 type UnknownRecord = Record<string, unknown>;
 
@@ -244,6 +246,11 @@ function validateTaskRequiredFields(
     : null;
 }
 
+function validateStructureToken(value: unknown, prefix: string, errors: string[]): void {
+  if (value === undefined) return;
+  if (!isTaskStructureToken(value)) addError(errors, `${prefix}.structureToken must be a recorder-issued UUID token`);
+}
+
 function validateTaskOptionalFields(
   value: UnknownRecord,
   prefix: string,
@@ -253,6 +260,8 @@ function validateTaskOptionalFields(
   validateOptionalString(value, 'completedAt', prefix, errors, true);
   validateOptionalString(value, 'deletedAt', prefix, errors, true);
   validateOptionalString(value, 'shortId', prefix, errors, true);
+  validateStructureToken(value['structureToken'], prefix, errors);
+  validateOptionalDecimalString(value, 'structureRevision', prefix, errors);
   validateOptionalString(value, 'dueDate', prefix, errors, true);
   validateOptionalBoolean(value, 'hasIncompleteTask', prefix, errors);
   validateOptionalStringArray(value, 'tags', prefix, errors);
@@ -403,7 +412,7 @@ function validateDeletedConnections(value: unknown, prefix: string, errors: stri
 }
 
 function validateDeletedMeta(value: unknown, prefix: string, errors: string[]): void {
-  if (value === undefined) return;
+  if (value === undefined || value === null) return;
   if (!isRecord(value)) {
     addError(errors, `${prefix} must be an object`);
     return;
@@ -420,7 +429,13 @@ function validateDeletedMeta(value: unknown, prefix: string, errors: string[]): 
   for (const field of TASK_NUMBER_FIELDS) {
     requireFiniteNumber(value, field, prefix, errors);
   }
+  validateStructureRecoveryReceipt(value['structureRecovery'], `${prefix}.structureRecovery`, errors);
   validateParkingMeta(value['parkingMeta'], `${prefix}.parkingMeta`, errors);
+}
+
+function validateStructureRecoveryReceipt(value: unknown, prefix: string, errors: string[]): void {
+  if (value === undefined) return;
+  if (!isTaskStructureRecoveryReceipt(value)) addError(errors, `${prefix} is malformed`);
 }
 
 function validateParkingMeta(value: unknown, prefix: string, errors: string[]): void {
@@ -627,6 +642,21 @@ function validateOptionalFiniteNumber(
   if (fieldValue === undefined || (nullable && fieldValue === null)) return;
   if (typeof fieldValue !== 'number' || !Number.isFinite(fieldValue)) {
     addError(errors, `${prefix}.${field} must be a finite number${nullable ? ' or null' : ''}`);
+  }
+}
+
+function validateOptionalDecimalString(
+  value: UnknownRecord,
+  field: string,
+  prefix: string,
+  errors: string[],
+): void {
+  const fieldValue = value[field];
+  if (fieldValue === undefined) return;
+  if (typeof fieldValue !== 'string'
+    || !/^\d+$/.test(fieldValue)
+    || BigInt(fieldValue) > 9223372036854775807n) {
+    addError(errors, `${prefix}.${field} must be a non-negative bigint decimal string`);
   }
 }
 

@@ -35,13 +35,20 @@ export function registerActionQueueProcessingNetworkRetrySpecs(
     await service.storage.persistQueueSnapshotForOwner('test-user', queue);
   }
 
-  function failThirdStrictMutation(): void {
+  function failTerminalRemovalStrictMutation(): void {
     const updateQueueStrictly = mockQueueBackupService.updateQueueStrictly.getMockImplementation();
     if (!updateQueueStrictly) throw new Error('QueueBackup strict update mock implementation is required');
-    mockQueueBackupService.updateQueueStrictly
-      .mockImplementationOnce(updateQueueStrictly)
-      .mockImplementationOnce(updateQueueStrictly)
-      .mockResolvedValueOnce({ status: 'storage-failed' });
+    let terminalRemovalFailed = false;
+    mockQueueBackupService.updateQueueStrictly.mockImplementation(async (ownerUserId, updater) => {
+      if (terminalRemovalFailed) return { status: 'storage-failed' };
+      const before = mockQueueBackupState.persistedQueue;
+      const next = updater([...before], { recordFound: mockQueueBackupState.recordFound });
+      if (next.length < before.length) {
+        terminalRemovalFailed = true;
+        return { status: 'storage-failed' };
+      }
+      return updateQueueStrictly(ownerUserId, updater);
+    });
   }
 
   function delayThirdStrictMutation(markStarted: () => void, gate: Promise<void>): void {
@@ -256,7 +263,7 @@ export function registerActionQueueProcessingNetworkRetrySpecs(
       setNetworkStatus(false);
       const actionAId = service.enqueue(createTestProjectAction());
       const actionBId = service.enqueue(createTestProjectAction());
-      failThirdStrictMutation();
+      failTerminalRemovalStrictMutation();
 
       setNetworkStatus(true);
       const result = await service.processQueue();
@@ -317,9 +324,10 @@ export function registerActionQueueProcessingNetworkRetrySpecs(
       releaseRemoval();
       const result = await processingPromise;
 
-      expect(result).toEqual({ processed: 0, failed: 1, movedToDeadLetter: 1 });
+      expect(result).toEqual({ processed: 0, failed: 1, movedToDeadLetter: 0 });
       expect(localStorage.getItem('nanoflow.action-queue.test-user')).toContain(dependentAction.id);
-      expect(localStorage.getItem('nanoflow.action-queue.test-user')).not.toContain(createActionId);
+      // The fence retired before the durable updater executed: preserve its recovery anchor.
+      expect(localStorage.getItem('nanoflow.action-queue.test-user')).toContain(createActionId);
       expect(localStorage.getItem('nanoflow.dead-letter-queue.test-user')).toContain(createActionId);
       expect(failureCallback).not.toHaveBeenCalled();
       expect(context.mockToastWarning).not.toHaveBeenCalled();

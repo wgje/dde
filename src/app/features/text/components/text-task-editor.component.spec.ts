@@ -20,6 +20,9 @@ import { registerTextTaskEditorPlannerSpecs } from './text-task-editor-planner.s
 import { registerTextTaskEditorPreviewStateSpecs } from './text-task-editor-preview-state.spec-helpers';
 import { createTextTaskEditorProjectStateHarness, registerTextTaskEditorProjectOwnershipSpecs } from './text-task-editor-project-ownership.spec-helpers';
 import { registerTextTaskEditorSelectionSpecs } from './text-task-editor-selection.spec-helpers';
+import { localBackupUiRestoreWriterQuiescence } from '../../../../services/local-backup-ui-restore-writer-quiescence.service';
+import { captureLocalEditorInputEpoch, resetLocalEditorInputEpochForTests } from '../../../../services/local-editor-input-epoch';
+import { readTextTaskEditorDraft } from './text-task-editor-draft-storage';
 
 describe('TextTaskEditorComponent', () => {
   let fixture: ComponentFixture<TextTaskEditorComponent>;
@@ -98,6 +101,7 @@ describe('TextTaskEditorComponent', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
     localStorage.clear();
+    resetLocalEditorInputEpochForTests();
     projectOwnership.reset();
     mockProjectState.getTask.mockReturnValue(null);
     mockUndoService.appliedReplay.set(null);
@@ -259,6 +263,39 @@ describe('TextTaskEditorComponent', () => {
       .toEqual(['恢复标题', '恢复正文', '恢复注意']);
   });
 
+  it('keeps an editor draft recoverable when the writer barrier rejects the content mutation', async () => {
+    let barrier: Awaited<ReturnType<typeof localBackupUiRestoreWriterQuiescence.prepare>> | null =
+      await localBackupUiRestoreWriterQuiescence.prepare('user-1');
+    const task = createTask({ id: 'barrier-draft', title: '旧标题', content: '旧内容' });
+    try {
+      mockTaskAdapter.updateTaskContent.mockImplementationOnce(() =>
+        localBackupUiRestoreWriterQuiescence.runAsync('user-1', 'project-state', async () => true));
+      render(task, { userId: 'user-1', projectId: 'project-a' });
+      const component = fixture.componentInstance as unknown as {
+        onContentInput(value: string): void;
+        localContent(): string;
+      };
+
+      component.onContentInput('屏障期间输入');
+      await Promise.resolve();
+
+      expect(component.localContent()).toBe('屏障期间输入');
+      expect(captureLocalEditorInputEpoch('user-1')).toBeGreaterThan(0);
+      expect(mockTaskAdapter.updateTaskContent).toHaveBeenCalledWith('barrier-draft', '屏障期间输入');
+      expect(readTextTaskEditorDraft({
+        userId: 'user-1', projectId: 'project-a', taskId: 'barrier-draft',
+      })?.content).toBe('屏障期间输入');
+
+      fixture.destroy();
+      await barrier.abortBeforeMutation();
+      barrier = null;
+      render(task, { userId: 'user-1', projectId: 'project-a' });
+      const restored = fixture.componentInstance as unknown as { localContent(): string };
+      expect(restored.localContent()).toBe('屏障期间输入');
+    } finally {
+      if (barrier) await barrier.abortBeforeMutation();
+    }
+  });
   registerTextTaskEditorMarkdownLinkSpecs({
     getFixture: () => fixture,
     render,

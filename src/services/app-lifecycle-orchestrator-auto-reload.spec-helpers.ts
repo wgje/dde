@@ -21,7 +21,7 @@ interface AppLifecycleAutoReloadSpecContext {
   toast: () => {
     warning: SpecMock;
   };
-  reloadViaForceClearCache: SpecMock;
+  autoReloadPage: SpecMock;
 }
 
 export function registerAppLifecycleAutoReloadSpecs(context: AppLifecycleAutoReloadSpecContext): void {
@@ -33,7 +33,7 @@ export function registerAppLifecycleAutoReloadSpecs(context: AppLifecycleAutoRel
         .filter(entry => entry.message === 'lifecycle.resume.fail');
 
     const expectNoAutoReload = (): void => {
-      expect(context.reloadViaForceClearCache).not.toHaveBeenCalled();
+      expect(context.autoReloadPage).not.toHaveBeenCalled();
       const reloadMessageCalls = context.sentry().captureMessage.mock.calls.filter(
         ([message]) => message === 'Lifecycle auto reload scheduled'
       );
@@ -108,7 +108,7 @@ export function registerAppLifecycleAutoReloadSpecs(context: AppLifecycleAutoRel
       );
 
       await vi.advanceTimersByTimeAsync(2000);
-      expect(context.reloadViaForceClearCache).toHaveBeenCalledTimes(1);
+      expect(context.autoReloadPage).toHaveBeenCalledTimes(1);
 
       const failCrumbs = findFailBreadcrumbs();
       expect(failCrumbs.length).toBeGreaterThanOrEqual(2);
@@ -140,7 +140,7 @@ export function registerAppLifecycleAutoReloadSpecs(context: AppLifecycleAutoRel
       await context.service().triggerResume('visibility-quick');
       await flushResumeWithoutDrainingLongTimers();
 
-      expect(context.reloadViaForceClearCache).not.toHaveBeenCalled();
+      expect(context.autoReloadPage).not.toHaveBeenCalled();
       const beforeReloadCalls = context.sentry().captureMessage.mock.calls.filter(
         ([message]) => message === 'Lifecycle auto reload scheduled'
       );
@@ -229,7 +229,7 @@ export function registerAppLifecycleAutoReloadSpecs(context: AppLifecycleAutoRel
         TestBed.inject(SessionRuntimeResetRegistry).resetAll(resetReason);
 
         await vi.advanceTimersByTimeAsync(2_000);
-        expect(context.reloadViaForceClearCache).not.toHaveBeenCalled();
+        expect(context.autoReloadPage).not.toHaveBeenCalled();
 
         await context.service().triggerResume('visibility-quick');
         await context.service().triggerResume('visibility-quick');
@@ -239,7 +239,7 @@ export function registerAppLifecycleAutoReloadSpecs(context: AppLifecycleAutoRel
         expect(reloadMessageCalls).toHaveLength(2);
 
         await vi.advanceTimersByTimeAsync(2_000);
-        expect(context.reloadViaForceClearCache).toHaveBeenCalledTimes(1);
+        expect(context.autoReloadPage).toHaveBeenCalledTimes(1);
       },
     );
   });

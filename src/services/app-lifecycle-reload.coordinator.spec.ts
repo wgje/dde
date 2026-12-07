@@ -6,8 +6,16 @@ import { AppLifecycleReloadCoordinator } from './app-lifecycle-reload.coordinato
 import { LoggerService } from './logger.service';
 import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
 import { ToastService } from './toast.service';
+import { SyncCoordinatorService } from './sync-coordinator.service';
+import { ProjectStateService } from './project-state.service';
+import { DisasterBackupService } from './disaster-backup.service';
 
-const reloadViaForceClearCacheMock = vi.hoisted(() => vi.fn());
+const reloadViaForceClearCacheMock = vi.hoisted(() => {
+  // The shared-worker lane may already have loaded this coordinator through SW
+  // lifecycle imports. Re-evaluate it before binding this file's recovery mock.
+  vi.resetModules();
+  return vi.fn();
+});
 
 vi.mock('../utils/force-clear-cache', () => ({
   reloadViaForceClearCache: reloadViaForceClearCacheMock,
@@ -15,6 +23,8 @@ vi.mock('../utils/force-clear-cache', () => ({
 
 describe('AppLifecycleReloadCoordinator', () => {
   let coordinator: AppLifecycleReloadCoordinator;
+  let autoReloadPage: ReturnType<typeof vi.fn>;
+  let reloadBarrierRelease: ReturnType<typeof vi.fn>;
   let loggerCategory: {
     info: ReturnType<typeof vi.fn>;
     warn: ReturnType<typeof vi.fn>;
@@ -31,6 +41,23 @@ describe('AppLifecycleReloadCoordinator', () => {
   let swUpdate: {
     isEnabled: boolean;
     activateUpdate: ReturnType<typeof vi.fn>;
+  };
+  let syncCoordinator: {
+    beginReloadCheckpointBarrier: ReturnType<typeof vi.fn>;
+    hasPendingLocalChanges: ReturnType<typeof vi.fn>;
+    captureReloadWitness: ReturnType<typeof vi.fn>;
+    persistRetryQueueForReload: ReturnType<typeof vi.fn>;
+    persistLocalSnapshotForReload: ReturnType<typeof vi.fn>;
+    readDurableQueueWitness: ReturnType<typeof vi.fn>;
+    isReloadWitnessStillCurrent: ReturnType<typeof vi.fn>;
+    isReloadWitnessStillCurrentAfterBarrierRelease: ReturnType<typeof vi.fn>;
+    flushPendingPersistToCloud: ReturnType<typeof vi.fn>;
+  };
+  let projectState: {
+    getProjectsWithCurrentData: ReturnType<typeof vi.fn>;
+  };
+  let disasterBackup: {
+    buildLocalReloadCheckpoint: ReturnType<typeof vi.fn>;
   };
 
   beforeEach(() => {
@@ -54,6 +81,32 @@ describe('AppLifecycleReloadCoordinator', () => {
       warning: vi.fn(),
     };
     swUpdate = { isEnabled: false, activateUpdate: vi.fn().mockResolvedValue(undefined) };
+    const witness = () => ({
+      ownerUserId: 'user-1', ownerFence: '1:user-1:', localChangeVersion: 1, inputEpoch: 0,
+      projects: '[]', actionQueue: [], retryQueue: [], deadLetters: [], cursors: {},
+    });
+    reloadBarrierRelease = vi.fn(async () => undefined);
+    syncCoordinator = {
+      beginReloadCheckpointBarrier: vi.fn(async () => ({
+        ownerUserId: 'user-1',
+        ownerFence: '1:user-1:',
+        release: reloadBarrierRelease,
+      })),
+      hasPendingLocalChanges: vi.fn().mockReturnValue(false),
+      captureReloadWitness: vi.fn(async () => witness()),
+      persistRetryQueueForReload: vi.fn().mockResolvedValue(undefined),
+      persistLocalSnapshotForReload: vi.fn().mockResolvedValue(undefined),
+      readDurableQueueWitness: vi.fn(async () => ({ actionQueue: [], deadLetters: [] })),
+      isReloadWitnessStillCurrent: vi.fn(() => true),
+      isReloadWitnessStillCurrentAfterBarrierRelease: vi.fn(() => true),
+      flushPendingPersistToCloud: vi.fn().mockResolvedValue(true),
+    };
+    projectState = { getProjectsWithCurrentData: vi.fn(() => [{ id: 'project-1' }]) };
+    disasterBackup = {
+      buildLocalReloadCheckpoint: vi.fn(async () => ({
+        projects: '[]', retryQueue: [], cursors: {}, metadata: true,
+      })),
+    };
 
     TestBed.configureTestingModule({
       providers: [
@@ -67,10 +120,15 @@ describe('AppLifecycleReloadCoordinator', () => {
         },
         { provide: SentryLazyLoaderService, useValue: sentry },
         { provide: ToastService, useValue: toast },
+        { provide: SyncCoordinatorService, useValue: syncCoordinator },
+        { provide: ProjectStateService, useValue: projectState },
+        { provide: DisasterBackupService, useValue: disasterBackup },
       ],
     });
 
     coordinator = TestBed.inject(AppLifecycleReloadCoordinator);
+    autoReloadPage = vi.fn();
+    Object.assign(coordinator, { reloadVersionPage: autoReloadPage });
   });
 
   afterEach(() => {
@@ -101,15 +159,227 @@ describe('AppLifecycleReloadCoordinator', () => {
     expect(resetVersionPrompt).toHaveBeenCalledOnce();
   });
 
-  it('does not clear when connectivity is lost during update activation', async () => {
+
+  it('holds one writer barrier from capture through checkpoint and releases before reload', async () => {
     swUpdate.isEnabled = true;
-    swUpdate.activateUpdate.mockImplementationOnce(async () => { online = false; });
+    const reload = vi.fn();
+    Object.assign(coordinator, { reloadVersionPage: reload });
+
+    await coordinator.triggerVersionReload(vi.fn(), vi.fn());
+
+    expect(syncCoordinator.beginReloadCheckpointBarrier.mock.invocationCallOrder[0])
+      .toBeLessThan(syncCoordinator.captureReloadWitness.mock.invocationCallOrder[0]);
+    expect(swUpdate.activateUpdate).not.toHaveBeenCalled();
+    expect(reloadBarrierRelease.mock.invocationCallOrder[0])
+      .toBeLessThan(reload.mock.invocationCallOrder[0]);
+  });
+
+  it('rechecks the final witness after an awaited barrier release before navigation', async () => {
+    swUpdate.isEnabled = true;
+    let releaseEntered!: () => void;
+    let releaseGate!: () => void;
+    const entered = new Promise<void>(resolve => { releaseEntered = resolve; });
+    const gate = new Promise<void>(resolve => { releaseGate = resolve; });
+    syncCoordinator.beginReloadCheckpointBarrier.mockResolvedValueOnce({
+      ownerUserId: 'user-1',
+      ownerFence: '1:user-1:',
+      release: vi.fn(async () => { releaseEntered(); await gate; }),
+    });
+    syncCoordinator.isReloadWitnessStillCurrentAfterBarrierRelease.mockReturnValueOnce(false);
+    const reload = vi.fn();
     const resetVersionPrompt = vi.fn();
+    Object.assign(coordinator, { reloadVersionPage: reload });
+
+    const pending = coordinator.triggerVersionReload(vi.fn(), resetVersionPrompt);
+    await entered;
+    releaseGate();
+    await pending;
+
+    expect(syncCoordinator.isReloadWitnessStillCurrentAfterBarrierRelease).toHaveBeenCalledOnce();
+    expect(reload).not.toHaveBeenCalled();
+    expect(resetVersionPrompt).toHaveBeenCalledOnce();
+  });
+
+  it('applies a ready version by reloading without deleting application caches', async () => {
+    swUpdate.isEnabled = true;
+    const reload = vi.fn();
+    Object.assign(coordinator, { reloadVersionPage: reload });
+    localStorage.setItem('pwa-update-synthetic-pending', 'preserved');
+    try {
+      await coordinator.triggerVersionReload(vi.fn(), vi.fn());
+      expect(syncCoordinator.persistRetryQueueForReload).not.toHaveBeenCalled();
+      expect(syncCoordinator.persistLocalSnapshotForReload).toHaveBeenCalledWith('pwa-version-reload');
+      expect(disasterBackup.buildLocalReloadCheckpoint).toHaveBeenCalledOnce();
+      expect(reload).toHaveBeenCalledOnce();
+      expect(reloadViaForceClearCacheMock).not.toHaveBeenCalled();
+      expect(localStorage.getItem('pwa-update-synthetic-pending')).toBe('preserved');
+    } finally { localStorage.removeItem('pwa-update-synthetic-pending'); }
+  });
+
+  it('keeps the update reachable when the cloud is paused at upgrade-required but the exact local witness matches', async () => {
+    swUpdate.isEnabled = true;
+    syncCoordinator.hasPendingLocalChanges.mockReturnValue(true);
+    syncCoordinator.flushPendingPersistToCloud.mockRejectedValueOnce(Object.assign(new Error('UPGRADE_REQUIRED'), { code: 'UPGRADE_REQUIRED' }));
+    const resetVersionPrompt = vi.fn();
+    const reload = vi.fn();
+    Object.assign(coordinator, { reloadVersionPage: reload });
 
     await coordinator.triggerVersionReload(vi.fn(), resetVersionPrompt);
 
-    expect(reloadViaForceClearCacheMock).not.toHaveBeenCalled();
+    expect(syncCoordinator.persistRetryQueueForReload).toHaveBeenCalledOnce();
+    expect(syncCoordinator.persistRetryQueueForReload.mock.invocationCallOrder[0])
+      .toBeLessThan(syncCoordinator.captureReloadWitness.mock.invocationCallOrder[0]);
+    expect(syncCoordinator.persistLocalSnapshotForReload).toHaveBeenCalledWith('pwa-version-reload');
+    expect(syncCoordinator.flushPendingPersistToCloud).not.toHaveBeenCalled();
+    expect(disasterBackup.buildLocalReloadCheckpoint).toHaveBeenCalledWith([{ id: 'project-1' }], 'user-1');
+    expect(swUpdate.activateUpdate).not.toHaveBeenCalled();
+    expect(reload).toHaveBeenCalledOnce();
+    expect(resetVersionPrompt).not.toHaveBeenCalled();
+  });
+
+  it('requires exact durable proof when dirty is false but the captured action queue is nonempty', async () => {
+    swUpdate.isEnabled = true;
+    syncCoordinator.captureReloadWitness.mockResolvedValueOnce({
+      ownerUserId: 'user-1', ownerFence: '1:user-1:', localChangeVersion: 1, inputEpoch: 0,
+      projects: '[]', actionQueue: ['action-1'], retryQueue: [], deadLetters: [], cursors: {},
+    });
+    syncCoordinator.readDurableQueueWitness.mockResolvedValueOnce({
+      actionQueue: ['action-1'], deadLetters: [],
+    });
+    const reload = vi.fn();
+    Object.assign(coordinator, { reloadVersionPage: reload });
+
+    await coordinator.triggerVersionReload(vi.fn(), vi.fn());
+
+    expect(syncCoordinator.persistLocalSnapshotForReload).toHaveBeenCalledWith('pwa-version-reload');
+    expect(disasterBackup.buildLocalReloadCheckpoint).toHaveBeenCalledOnce();
+    expect(swUpdate.activateUpdate).not.toHaveBeenCalled();
+    expect(reload).toHaveBeenCalledOnce();
+  });
+
+  it('proves nonempty projects even when dirty and all queues are empty', async () => {
+    swUpdate.isEnabled = true;
+    const projects = JSON.stringify([{ id: 'project-1' }]);
+    syncCoordinator.captureReloadWitness.mockResolvedValueOnce({
+      ownerUserId: 'user-1', ownerFence: '1:user-1:', localChangeVersion: 1, inputEpoch: 0,
+      projects, actionQueue: [], retryQueue: [], deadLetters: [], cursors: {},
+    });
+    disasterBackup.buildLocalReloadCheckpoint.mockResolvedValueOnce({
+      projects, retryQueue: [], cursors: {}, metadata: true,
+    });
+    const reload = vi.fn();
+    Object.assign(coordinator, { reloadVersionPage: reload });
+
+    await coordinator.triggerVersionReload(vi.fn(), vi.fn());
+
+    expect(syncCoordinator.persistLocalSnapshotForReload).toHaveBeenCalledOnce();
+    expect(disasterBackup.buildLocalReloadCheckpoint).toHaveBeenCalledOnce();
+    expect(reload).toHaveBeenCalledOnce();
+  });
+
+  it('persists a non-durable retry item before recapturing a no-dirty witness', async () => {
+    swUpdate.isEnabled = true;
+    const witness = (retryQueue: string[]) => ({
+      ownerUserId: 'user-1', ownerFence: '1:user-1:', localChangeVersion: 1, inputEpoch: 0,
+      projects: '[]', actionQueue: [], retryQueue, deadLetters: [], cursors: {},
+    });
+    syncCoordinator.captureReloadWitness
+      .mockResolvedValueOnce(witness(['retry-1']))
+      .mockResolvedValueOnce(witness(['retry-1']));
+    disasterBackup.buildLocalReloadCheckpoint.mockResolvedValueOnce({
+      projects: '[]', retryQueue: ['retry-1'], cursors: {}, metadata: true,
+    });
+    const reload = vi.fn();
+    Object.assign(coordinator, { reloadVersionPage: reload });
+
+    await coordinator.triggerVersionReload(vi.fn(), vi.fn());
+
+    expect(syncCoordinator.persistRetryQueueForReload).toHaveBeenCalledOnce();
+    expect(syncCoordinator.captureReloadWitness).toHaveBeenCalledTimes(2);
+    expect(syncCoordinator.persistLocalSnapshotForReload).toHaveBeenCalledWith('pwa-version-reload');
+    expect(reload).toHaveBeenCalledOnce();
+  });
+
+  it('holds when the same project id carries older durable content', async () => {
+    swUpdate.isEnabled = true;
+    syncCoordinator.hasPendingLocalChanges.mockReturnValue(true);
+    syncCoordinator.captureReloadWitness.mockResolvedValueOnce({
+      ownerUserId: 'user-1', ownerFence: '1:user-1:', localChangeVersion: 1, inputEpoch: 0,
+      projects: JSON.stringify([{ id: 'project-1', content: 'new' }]),
+      actionQueue: [], retryQueue: [], deadLetters: [], cursors: {},
+    });
+    disasterBackup.buildLocalReloadCheckpoint.mockResolvedValueOnce({
+      projects: JSON.stringify([{ id: 'project-1', content: 'old' }]),
+      retryQueue: [], cursors: {}, metadata: true,
+    });
+    const resetVersionPrompt = vi.fn();
+    const reload = vi.fn();
+    Object.assign(coordinator, { reloadVersionPage: reload });
+
+    await coordinator.triggerVersionReload(vi.fn(), resetVersionPrompt);
+
+    expect(swUpdate.activateUpdate).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
     expect(resetVersionPrompt).toHaveBeenCalledOnce();
+    expect(toast.warning).toHaveBeenCalledOnce();
+  });
+
+  it('holds when a pending queue action was not durable at capture', async () => {
+    swUpdate.isEnabled = true;
+    syncCoordinator.hasPendingLocalChanges.mockReturnValue(true);
+    syncCoordinator.readDurableQueueWitness.mockResolvedValueOnce({ actionQueue: ['extra-action'], deadLetters: [] });
+    const resetVersionPrompt = vi.fn();
+    const reload = vi.fn();
+    Object.assign(coordinator, { reloadVersionPage: reload });
+
+    await coordinator.triggerVersionReload(vi.fn(), resetVersionPrompt);
+
+    expect(swUpdate.activateUpdate).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
+    expect(resetVersionPrompt).toHaveBeenCalledOnce();
+  });
+
+  it('blocks the reload when a new edit arrives before the writer barrier is released', async () => {
+    swUpdate.isEnabled = true;
+    syncCoordinator.isReloadWitnessStillCurrent.mockReturnValueOnce(false);
+    const resetVersionPrompt = vi.fn();
+    const reload = vi.fn();
+    Object.assign(coordinator, { reloadVersionPage: reload });
+
+    await coordinator.triggerVersionReload(vi.fn(), resetVersionPrompt);
+
+    expect(swUpdate.activateUpdate).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
+    expect(resetVersionPrompt).toHaveBeenCalledOnce();
+    expect(toast.warning).toHaveBeenCalledOnce();
+  });
+
+  it('fails closed when the witness capture throws', async () => {
+    swUpdate.isEnabled = true;
+    syncCoordinator.captureReloadWitness.mockRejectedValueOnce(new Error('witness unavailable'));
+    const resetVersionPrompt = vi.fn();
+    const reload = vi.fn();
+    Object.assign(coordinator, { reloadVersionPage: reload });
+
+    await coordinator.triggerVersionReload(vi.fn(), resetVersionPrompt);
+
+    expect(swUpdate.activateUpdate).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
+    expect(resetVersionPrompt).toHaveBeenCalledOnce();
+  });
+
+  it('does not let diagnostic failures block the version reload or retry callback', async () => {
+    swUpdate.isEnabled = true;
+    const reload = vi.fn();
+    Object.assign(coordinator, { reloadVersionPage: reload });
+    const breadcrumb = vi.fn(() => { throw new Error('diagnostics unavailable'); });
+    await coordinator.triggerVersionReload(breadcrumb, vi.fn());
+    expect(reload).toHaveBeenCalledOnce();
+    reload.mockImplementationOnce(() => { throw new Error('navigation blocked'); });
+    loggerCategory.warn.mockImplementationOnce(() => { throw new Error('logger unavailable'); });
+    const retry = vi.fn();
+    await expect(coordinator.triggerVersionReload(vi.fn(), retry)).resolves.toBeUndefined();
+    expect(retry).toHaveBeenCalledOnce();
   });
 
   it('does not consume quota or schedule an automatic reload while offline', () => {
@@ -132,7 +402,7 @@ describe('AppLifecycleReloadCoordinator', () => {
 
     expect(localStorage.getItem('nanoflow.lifecycle.auto-reload')).toBeNull();
     expect(removeQuota).toHaveBeenCalledOnce();
-    expect(reloadViaForceClearCacheMock).not.toHaveBeenCalled();
+    expect(autoReloadPage).not.toHaveBeenCalled();
     coordinator.resetSessionRuntime();
     expect(removeQuota).toHaveBeenCalledOnce();
 
@@ -140,7 +410,7 @@ describe('AppLifecycleReloadCoordinator', () => {
     scheduleAutoReload();
     expect(JSON.parse(localStorage.getItem('nanoflow.lifecycle.auto-reload') ?? '{}').count).toBe(1);
     await vi.advanceTimersByTimeAsync(1500);
-    expect(reloadViaForceClearCacheMock).toHaveBeenCalledOnce();
+    expect(autoReloadPage).toHaveBeenCalledOnce();
   });
 
   it('keeps consumed quota after a successful online automatic reload', async () => {
@@ -153,24 +423,23 @@ describe('AppLifecycleReloadCoordinator', () => {
   it('does not restore committed quota after a successful online automatic reload', async () => {
     scheduleAutoReload();
     await vi.advanceTimersByTimeAsync(1500);
-    expect(reloadViaForceClearCacheMock).toHaveBeenCalledOnce();
+    expect(autoReloadPage).toHaveBeenCalledOnce();
     coordinator.resetSessionRuntime();
     expect(JSON.parse(localStorage.getItem('nanoflow.lifecycle.auto-reload') ?? '{}').count).toBe(1);
   });
 
-  it('keeps activation failure compatible with the force-clear recovery path', async () => {
+  it('navigates normally without activating the ready service worker', async () => {
     swUpdate.isEnabled = true;
-    swUpdate.activateUpdate.mockRejectedValueOnce(new Error('activation failed'));
     const addBreadcrumb = vi.fn();
+    const reload = vi.fn();
+    Object.assign(coordinator, { reloadVersionPage: reload });
 
     await coordinator.triggerVersionReload(addBreadcrumb, vi.fn());
 
-    expect(addBreadcrumb).toHaveBeenCalledWith(
-      'lifecycle.version-reload.activate-failed',
-      'manual',
-      { error: 'activation failed' },
-    );
-    expect(reloadViaForceClearCacheMock).toHaveBeenCalledOnce();
+    expect(swUpdate.activateUpdate).not.toHaveBeenCalled();
+    expect(addBreadcrumb).not.toHaveBeenCalled();
+    expect(reloadViaForceClearCacheMock).not.toHaveBeenCalled();
+    expect(reload).toHaveBeenCalledOnce();
   });
 
   it('cancels a pending timer and restores quota when session runtime resets', async () => {
@@ -179,23 +448,60 @@ describe('AppLifecycleReloadCoordinator', () => {
     coordinator.resetSessionRuntime();
     await vi.advanceTimersByTimeAsync(1500);
 
-    expect(reloadViaForceClearCacheMock).not.toHaveBeenCalled();
+    expect(autoReloadPage).not.toHaveBeenCalled();
     expect(localStorage.getItem('nanoflow.lifecycle.auto-reload')).toBeNull();
   });
 
+  it('does not auto reload when the checkpoint witness changes, and restores quota', async () => {
+    syncCoordinator.isReloadWitnessStillCurrent.mockReturnValueOnce(false);
+
+    scheduleAutoReload();
+    await vi.advanceTimersByTimeAsync(1500);
+
+    expect(autoReloadPage).not.toHaveBeenCalled();
+    expect(toast.warning).toHaveBeenCalledTimes(2);
+    expect(localStorage.getItem('nanoflow.lifecycle.auto-reload')).toBeNull();
+  });
+
+  it('does not auto reload when the post-release witness changes', async () => {
+    let releaseEntered!: () => void;
+    let releaseGate!: () => void;
+    const entered = new Promise<void>(resolve => { releaseEntered = resolve; });
+    const gate = new Promise<void>(resolve => { releaseGate = resolve; });
+    syncCoordinator.beginReloadCheckpointBarrier.mockResolvedValueOnce({
+      ownerUserId: 'user-1',
+      ownerFence: '1:user-1:',
+      release: vi.fn(async () => { releaseEntered(); await gate; }),
+    });
+    syncCoordinator.isReloadWitnessStillCurrentAfterBarrierRelease.mockReturnValueOnce(false);
+
+    scheduleAutoReload();
+    const advance = vi.advanceTimersByTimeAsync(1500);
+    await entered;
+    releaseGate();
+    await advance;
+
+    expect(autoReloadPage).not.toHaveBeenCalled();
+    expect(toast.warning).toHaveBeenCalledWith(
+      '自动恢复已暂缓',
+      '释放更新屏障期间本地状态发生变化',
+      { duration: 3000 },
+    );
+    expect(localStorage.getItem('nanoflow.lifecycle.auto-reload')).toBeNull();
+  });
   it('coalesces duplicate automatic reload scheduling', async () => {
     scheduleAutoReload();
     scheduleAutoReload();
     await vi.advanceTimersByTimeAsync(1500);
 
-    expect(reloadViaForceClearCacheMock).toHaveBeenCalledOnce();
+    expect(autoReloadPage).toHaveBeenCalledOnce();
     expect(toast.warning).toHaveBeenCalledOnce();
     expect(sentry.captureMessage).toHaveBeenCalledOnce();
   });
 
   it('contains failures thrown by the scheduled auto reload callback', async () => {
     const reloadError = new Error('reload failed');
-    reloadViaForceClearCacheMock.mockImplementationOnce(() => {
+    autoReloadPage.mockImplementationOnce(() => {
       throw reloadError;
     });
 
@@ -203,7 +509,7 @@ describe('AppLifecycleReloadCoordinator', () => {
 
     await vi.advanceTimersByTimeAsync(1500);
 
-    expect(reloadViaForceClearCacheMock).toHaveBeenCalledOnce();
+    expect(autoReloadPage).toHaveBeenCalledOnce();
     expect(loggerCategory.warn).toHaveBeenCalledWith(
       'Lifecycle auto reload failed',
       reloadError,
@@ -211,7 +517,7 @@ describe('AppLifecycleReloadCoordinator', () => {
   });
 
   it('allows auto reload to be rescheduled when the scheduled reload callback fails', async () => {
-    reloadViaForceClearCacheMock
+    autoReloadPage
       .mockImplementationOnce(() => {
         throw new Error('first reload failed');
       })
@@ -223,13 +529,13 @@ describe('AppLifecycleReloadCoordinator', () => {
     scheduleAutoReload('pageshow', 'second resume pipeline failed');
     await vi.advanceTimersByTimeAsync(1500);
 
-    expect(reloadViaForceClearCacheMock).toHaveBeenCalledTimes(2);
+    expect(autoReloadPage).toHaveBeenCalledTimes(2);
     expect(toast.warning).toHaveBeenCalledTimes(2);
     expect(sentry.captureMessage).toHaveBeenCalledTimes(2);
   });
 
   it('keeps failed auto reload retryable when the warning sink also fails', async () => {
-    reloadViaForceClearCacheMock
+    autoReloadPage
       .mockImplementationOnce(() => {
         throw new Error('reload failed');
       })
@@ -244,6 +550,6 @@ describe('AppLifecycleReloadCoordinator', () => {
     scheduleAutoReload('pageshow', 'resume pipeline failed again');
     await vi.advanceTimersByTimeAsync(1500);
 
-    expect(reloadViaForceClearCacheMock).toHaveBeenCalledTimes(2);
+    expect(autoReloadPage).toHaveBeenCalledTimes(2);
   });
 });

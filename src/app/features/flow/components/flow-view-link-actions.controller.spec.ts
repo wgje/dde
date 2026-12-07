@@ -135,6 +135,13 @@ describe('FlowViewLinkActionsController', () => {
     expect(refreshDiagram).toHaveBeenCalledTimes(1);
   });
 
+  it('propagates the exact connection id through the editor save payload', async () => {
+    link.saveConnectionContent.mockResolvedValueOnce(true);
+    await expect(controller.saveConnectionDescription({
+      sourceId: 'source-a', targetId: 'target-a', title: 'Title', description: 'Body', connectionId: 'relation-a',
+    })).resolves.toBe(true);
+    expect(link.saveConnectionContent).toHaveBeenLastCalledWith('source-a', 'target-a', 'Title', 'Body', 'relation-a');
+  });
   it('keeps the editor open and restores interaction when the latest save fails', async () => {
     const deferred = createDeferred<boolean>();
     link.saveConnectionContent.mockReturnValueOnce(deferred.promise);

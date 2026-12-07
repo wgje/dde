@@ -85,7 +85,7 @@
       }
 
       <!-- 工具栏 -->
-      <app-flow-toolbar
+      <app-flow-toolbar #mobileFlowToolbar
         [isLinkMode]="link.isLinkMode()"
         [isPaletteOpen]="isPaletteOpen()"
         [linkSourceTask]="link.linkSourceTask()"
@@ -111,6 +111,7 @@
 
       <!-- 任务详情面板 -->
       <app-flow-task-detail
+        [mobileNavigation]="mobileFlowToolbar.mobileNavigation"
         [task]="selectedTask()"
         [position]="taskDetailPos()"
         [drawerHeight]="drawerHeight()"
@@ -325,35 +326,34 @@
     </app-flow-task-detail>
   </div>
   
-  <!-- 删除确认弹窗 -->
-  <app-flow-delete-confirm
-    [task]="deleteConfirmTask()"
-    [keepChildren]="deleteKeepChildren()"
-    [hasChildren]="deleteConfirmTask() ? taskOps.hasChildren(deleteConfirmTask()!) : false"
-    [isMobile]="uiState.isMobile()"
-    (cancel)="deleteConfirmTask.set(null); deleteKeepChildren.set(false)"
-    (confirm)="confirmDelete($event)"
-    (keepChildrenChange)="deleteKeepChildren.set($event)">
-  </app-flow-delete-confirm>
-  
-  <!-- 批量删除确认弹窗 -->
-  <app-flow-batch-delete-dialog
-    [data]="batchDelete.dialogData()"
-    [isMobile]="uiState.isMobile()"
-    (cancel)="batchDelete.cancelBatchDelete()"
-    (confirm)="confirmBatchDelete()">
-  </app-flow-batch-delete-dialog>
-  
-  <!-- 级联分配确认对话框 -->
-  <app-flow-cascade-assign-dialog
-    [data]="cascadeAssign.dialogData()"
-    (confirm)="confirmCascadeAssign()"
-    (cancel)="cascadeAssign.cancel()">
-  </app-flow-cascade-assign-dialog>
-  
   <!-- 移动端右侧滑出项目面板 (桌面端不显示) -->
 </div>
 }
+
+<!-- 移动端与桌面端共用确认层；单实例，禁止在分支内复制 -->
+<app-flow-delete-confirm
+  [task]="deleteConfirmTask()"
+  [keepChildren]="deleteKeepChildren()"
+  [hasChildren]="deleteConfirmTask() ? taskOps.hasChildren(deleteConfirmTask()!) : false"
+  [isMobile]="uiState.isMobile()"
+  [pending]="isDeletePending()"
+  (cancel)="cancelDeleteConfirm()"
+  (confirm)="confirmDelete($event)"
+  (keepChildrenChange)="deleteKeepChildren.set($event)">
+</app-flow-delete-confirm>
+
+<app-flow-batch-delete-dialog
+  [data]="batchDelete.dialogData()"
+  [isMobile]="uiState.isMobile()"
+  (cancel)="batchDelete.cancelBatchDelete()"
+  (confirm)="confirmBatchDelete()">
+</app-flow-batch-delete-dialog>
+
+<app-flow-cascade-assign-dialog
+  [data]="cascadeAssign.dialogData()"
+  (confirm)="confirmCascadeAssign()"
+  (cancel)="cascadeAssign.cancel()">
+</app-flow-cascade-assign-dialog>
 
 <!-- 共享连接浮层（移动端与桌面端共用） -->
 @if (uiState.isMobile()) {

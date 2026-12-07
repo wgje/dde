@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { Injector, runInInjectionContext, signal } from '@angular/core';
 import { describe, expect, it } from 'vitest';
 import { TaskStore, ProjectStore, ConnectionStore } from '../app/core/state/stores';
@@ -8,7 +9,7 @@ import { UiStateService } from './ui-state.service';
 
 function task(fields: Partial<Task> = {}): Task {
   return {
-    id: crypto.randomUUID(), title: '可归档任务', content: '- [ ] 待办事项',
+    id: randomUUID(), title: '可归档任务', content: '- [ ] 待办事项',
     stage: 1, parentId: null, order: 1, rank: 1000, status: 'active',
     x: 0, y: 0, displayId: '1', createdDate: '2026-11-28T00:00:00.000Z',
     ...fields,
@@ -16,7 +17,7 @@ function task(fields: Partial<Task> = {}): Task {
 }
 
 function setup(tasks: Task[]) {
-  const projectId = crypto.randomUUID();
+  const projectId = randomUUID();
   const taskStore = new TaskStore();
   const projectStore = new ProjectStore();
   const connectionStore = new ConnectionStore();
@@ -92,8 +93,8 @@ describe('ProjectStateService main-view task visibility', () => {
     const child = task({ parentId: root.id, displayId: '1,a', stage: 2 });
     const { state, patch, projectId } = setup([root, child]);
     patch(root, { status: 'archived' });
-    expect(state.stages().flatMap(section => section.tasks)).toEqual([child]);
-    expect(state.allStage1Tasks()).toEqual([]);
+    expect(state.stages().flatMap(section => section.tasks)).toEqual([expect.objectContaining({id:child.id,stage:1,parentId:null})]);
+    expect(state.allStage1Tasks().map(task=>task.id)).toEqual([child.id]);
     const retained = [{ ...root, status: 'archived' }, child];
     expect(state.tasks()).toEqual(retained);
     expect(state.getProjectWithCurrentData(projectId)?.tasks).toEqual(retained);
@@ -101,6 +102,27 @@ describe('ProjectStateService main-view task visibility', () => {
     expect(state.getTask(root.id)?.content).toBe(root.content);
   });
 
+  it('promotes an archived-parent child visually without changing its recoverable source', () => {
+    const root = task({status:'archived'});
+    const child = task({parentId:root.id,stage:2,displayId:'1,a'});
+    const grandchild = task({parentId:child.id,stage:3,displayId:'1,a,a'});
+    const {state,patch,projectId}=setup([root,child,grandchild]);
+    const shown=state.stages().flatMap(section=>section.tasks);
+    expect(state.unfinishedItems().find(item=>item.taskId===child.id)?.taskDisplayId).toBe(shown.find(task=>task.id===child.id)?.displayId);
+    expect(shown.find(t=>t.id===child.id)).toMatchObject({parentId:null,stage:1});
+    expect(shown.find(t=>t.id===grandchild.id)).toMatchObject({parentId:child.id,stage:2});
+    expect(state.allStage1Tasks().map(t=>t.id)).toContain(child.id);
+    expect(state.getProjectWithCurrentData(projectId)?.tasks).toEqual([root,child,grandchild]);
+    patch(root,{status:'active'});
+    expect(state.stages().flatMap(section=>section.tasks).find(t=>t.id===child.id)).toMatchObject({parentId:root.id,stage:2,displayId:'1,a'});
+  });
+  it('filters real descendants by IDs even when display labels collide', () => {
+    const root=task({displayId:'1'});
+    const child=task({parentId:root.id,stage:2,displayId:'stale'});
+    const stranger=task({displayId:'1,a'});
+    const {state,filterMode}=setup([root,child,stranger]);filterMode.set(root.id);
+    expect(state.unfinishedItems().map(t=>t.taskId)).toEqual([root.id,child.id]);
+  });
   it('excludes archived todos while retaining the selected-root scope and whole-project counts', () => {
     const root = task();
     const archived = task({ parentId: root.id, displayId: '1,a', stage: 2, status: 'archived' });

@@ -17,8 +17,55 @@ import {
   isQueueBackupPersonalRestoreTransition,
   preservesPreparedRestoreActions,
 } from './action-queue-identity.helpers';
+import { preservedQueueBackupLocalMutationJournal } from './queue-backup-local-mutation-journal';
+import { mergeQueueBackupLocalMutationJournalRows, readQueueBackupLocalMutationEntryRows } from './queue-backup-local-mutation-entry-store';
 
 type UnknownRecord = Record<string, unknown>;
+function queueBackupOwnerFromRecordId(recordId: string): string | null {
+  return recordId.startsWith('queue-backup:') ? recordId.slice('queue-backup:'.length) : null;
+}
+function maxRetirementGeneration(journal: unknown, rows: readonly unknown[]): number {
+  let generation = 0;
+  if (journal !== undefined) {
+    const parsed = preservedQueueBackupLocalMutationJournal(journal);
+    generation = parsed.journalRetirementGeneration ?? 0;
+    for (const entry of parsed.entries) generation = Math.max(generation, entry.retirementGeneration ?? 0);
+  }
+  for (const row of rows) {
+    if (row === null || typeof row !== 'object' || Array.isArray(row)) continue;
+    const entry = (row as { entry?: unknown }).entry;
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const value = (entry as { retirementGeneration?: unknown }).retirementGeneration;
+    if (typeof value === 'number' && Number.isInteger(value) && value >= 0) generation = Math.max(generation, value);
+  }
+  return generation;
+}
+function preserveCompleteJournal(
+  ownerUserId: string,
+  journal: unknown,
+  rows: readonly unknown[],
+): ReturnType<typeof preservedQueueBackupLocalMutationJournal> {
+  return mergeQueueBackupLocalMutationJournalRows(
+    ownerUserId,
+    journal as ReturnType<typeof preservedQueueBackupLocalMutationJournal> | undefined,
+    rows,
+  );
+}function retireJournalAtGeneration(
+  journal: unknown,
+  generation: number,
+  retiredAt: string,
+  reason: string,
+): ReturnType<typeof preservedQueueBackupLocalMutationJournal> {
+  const current = preservedQueueBackupLocalMutationJournal(journal);
+  return {
+    ...current,
+    journalRetiredAt: retiredAt,
+    journalRetirementGeneration: generation,
+    entries: current.entries.map(entry => entry.phase === 'prepared'
+      ? { ...entry, phase: 'blocked' as const, blockedAt: retiredAt, blockedReason: reason }
+      : entry),
+  };
+}
 
 export async function restoreActionQueue(
   ownerUserId: string,
@@ -83,6 +130,7 @@ export async function restoreQueueBackupRecord(
     const store = tx.objectStore(QUEUE_BACKUP_STORE_NAME);
     const request = store.get(recordId);
     let protectionError: Error | undefined;
+    let writtenRecord: QueueBackupRecord | DeadLetterBackupRecord | null = null;
     request.onsuccess = () => {
       const current = request.result as QueueBackupRecord | DeadLetterBackupRecord | undefined;
       const transition = isUnknownRecord(current)
@@ -99,8 +147,40 @@ export async function restoreQueueBackupRecord(
           return;
         }
       }
-      if (record) store.put(record);
-      else store.delete(recordId);
+      const owner = queueBackupOwnerFromRecordId(recordId);
+      if (owner === null) {
+        // Dead-letter and other non-queue records keep their original rollback path.
+        writtenRecord = record;
+        if (writtenRecord) store.put(writtenRecord);
+        else store.delete(recordId);
+        return;
+      }
+      const rowsRequest = readQueueBackupLocalMutationEntryRows(store, owner);
+      rowsRequest.then(rows => {
+        let journal: ReturnType<typeof retireJournalAtGeneration> | undefined;
+        try {
+          const currentJournal = isUnknownRecord(current) ? current['localMutationJournal'] : undefined;
+          const incomingJournal = isUnknownRecord(record) ? record['localMutationJournal'] : undefined;
+          const generation = Math.max(
+            maxRetirementGeneration(currentJournal, rows),
+            maxRetirementGeneration(incomingJournal, rows),
+          ) + 1;
+          const retiredAt = new Date().toISOString();
+          const source = incomingJournal ?? currentJournal;
+          journal = source === undefined
+            ? { schemaVersion: 1, entries: [], journalRetirementGeneration: generation, journalRetiredAt: retiredAt }
+            : retireJournalAtGeneration(source, generation, retiredAt, 'data-safety-rollback');
+        } catch {
+          protectionError = new Error('DataSafety rollback cannot accept a malformed local mutation journal');
+          tx.abort();
+          return;
+        }
+        writtenRecord = journal && isUnknownRecord(record)
+          ? { ...record, localMutationJournal: journal } as QueueBackupRecord
+          : record;
+        if (writtenRecord) store.put(writtenRecord);
+        else store.delete(recordId);
+      }, () => { protectionError = new Error('DataSafety rollback cannot read local mutation rows'); tx.abort(); });
     };
     request.onerror = () => tx.abort();
     try {
@@ -111,7 +191,7 @@ export async function restoreQueueBackupRecord(
     const readback = await getFromStore<QueueBackupRecord | DeadLetterBackupRecord>(
       queueBackupDb, QUEUE_BACKUP_STORE_NAME, recordId,
     );
-    if (canonicalizePersistedValue(readback) !== canonicalizePersistedValue(record)) {
+    if (canonicalizePersistedValue(readback) !== canonicalizePersistedValue(writtenRecord)) {
       throw new Error('DataSafety queue backup rollback readback mismatch');
     }
   } finally {
@@ -184,14 +264,38 @@ async function restoreActionQueueToQueueBackup(
         tx.abort();
         return;
       }
-      nextRecord = {
-        ...existing,
-        id: recordId,
-        ownerUserId,
-        actions: queue,
-        savedAt: new Date().toISOString(),
-      } satisfies QueueBackupRecord;
-      store.put(nextRecord);
+      const savedAt = new Date().toISOString();
+      const rowsRequest = readQueueBackupLocalMutationEntryRows(store, ownerUserId);
+      rowsRequest.then(rows => {
+        // A restore retires every previously prepared mutation so an old token can never seal it later.
+        // The generation always moves forward past header, supplied preimage and every row.
+        let journal: ReturnType<typeof retireJournalAtGeneration> | undefined;
+        try {
+          // Preserve the complete row history in the inline preimage. The next
+          // prepare will bound it again; this preimage is the DataSafety rollback
+          // copy and must never drop historical entries before export.
+          const complete = rows.length > 0
+            ? preserveCompleteJournal(ownerUserId, existing?.localMutationJournal, rows)
+            : existing?.localMutationJournal;
+          if (complete !== undefined) {
+            const generation = maxRetirementGeneration(complete, rows) + 1;
+            journal = retireJournalAtGeneration(complete, generation, savedAt, 'data-safety-restore');
+          }
+        } catch {
+          protectionError = new Error('DataSafety restore cannot accept a malformed local mutation journal');
+          tx.abort();
+          return;
+        }
+        nextRecord = {
+          ...existing,
+          id: recordId,
+          ownerUserId,
+          actions: queue,
+          savedAt,
+          ...(journal ? { localMutationJournal: journal } : {}),
+        } satisfies QueueBackupRecord;
+        store.put(nextRecord);
+      }, () => { protectionError = new Error('DataSafety restore cannot read local mutation rows'); tx.abort(); });
     };
     request.onerror = () => tx.abort();
     try {

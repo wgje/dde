@@ -47,12 +47,22 @@ export class FlowViewLinkActionsController {
   }
 
   async saveConnectionDescription(data: ConnectionEditorSavePayload): Promise<boolean> {
-    const save = Promise.resolve().then(() => this.options.link.saveConnectionContent(
-        data.sourceId,
-        data.targetId,
-        data.title,
-        data.description,
-      ))
+    const save = Promise.resolve().then(() => (
+      data.connectionId
+        ? this.options.link.saveConnectionContent(
+            data.sourceId,
+            data.targetId,
+            data.title,
+            data.description,
+            data.connectionId,
+          )
+        : this.options.link.saveConnectionContent(
+            data.sourceId,
+            data.targetId,
+            data.title,
+            data.description,
+          )
+    ))
       .catch(error => {
         this.options.logger.warn('保存连接描述失败', {
           sourceId: data.sourceId,

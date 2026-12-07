@@ -72,7 +72,7 @@ export function registerConnectionSyncCanonicalTombstoneSpecs(
   }
 
   beforeEach(loadContext);
-    it('远端仅存在软删同端点连接时应复用其 id 执行恢复', async () => {
+    it('远端仅存在软删同端点连接时应保留本地 identity 并 terminal conflict', async () => {
       const connection: Connection = {
         id: 'connection-local-revive',
         source: 'task-a',
@@ -91,15 +91,18 @@ export function registerConnectionSyncCanonicalTombstoneSpecs(
         tasks: [],
         connections: [{ ...connection }],
       }]);
-
-      const result = await pushConnectionFromRetryQueue(connection);
-
-      expect(result).toBe(true);
-      expectRpcConnection({ id: 'connection-remote-soft-deleted' });
-      expect(getMockProjects()[0].connections[0].id).toBe('connection-remote-soft-deleted');
+      const failure = await pushConnectionFromRetryQueue(connection).catch(error => error as Error);
+      expect(failure).toBeInstanceOf(PermanentFailureError);
+      expect((failure as PermanentFailureError).originalError).toMatchObject({
+        code: 'CONNECTION_ENDPOINT_IDENTITY_CONFLICT',
+        isRetryable: false,
+      });
+      expect(mockSyncRpcClient.upsertConnection).not.toHaveBeenCalled();
+      expect(mockRetryQueue.add).not.toHaveBeenCalled();
+      expect(getMockProjects()[0].connections[0]).toEqual(connection);
     });
 
-    it('本地活跃连接遇到远端 active+deleted 混排时应优先复用 active id', async () => {
+    it('本地活跃连接遇到远端 active+deleted 混排时应保留本地 identity 并 terminal conflict', async () => {
       const connection: Connection = {
         id: 'connection-local-active',
         source: 'task-a',
@@ -126,15 +129,18 @@ export function registerConnectionSyncCanonicalTombstoneSpecs(
         tasks: [],
         connections: [{ ...connection }],
       }]);
-
-      const result = await pushConnectionFromRetryQueue(connection);
-
-      expect(result).toBe(true);
-      expectRpcConnection({ id: 'connection-remote-active' });
-      expect(getMockProjects()[0].connections[0].id).toBe('connection-remote-active');
+      const failure = await pushConnectionFromRetryQueue(connection).catch(error => error as Error);
+      expect(failure).toBeInstanceOf(PermanentFailureError);
+      expect((failure as PermanentFailureError).originalError).toMatchObject({
+        code: 'CONNECTION_ENDPOINT_IDENTITY_CONFLICT',
+        isRetryable: false,
+      });
+      expect(mockSyncRpcClient.upsertConnection).not.toHaveBeenCalled();
+      expect(mockRetryQueue.add).not.toHaveBeenCalled();
+      expect(getMockProjects()[0].connections[0]).toEqual(connection);
     });
 
-    it('本地软删连接遇到远端 active 同端点连接时应复用远端 id 完成删除', async () => {
+    it('本地软删连接遇到远端 active 同端点连接时应 terminal conflict 且不误删远端关系', async () => {
       const connection: Connection = {
         id: 'connection-local-delete',
         source: 'task-a',
@@ -154,15 +160,15 @@ export function registerConnectionSyncCanonicalTombstoneSpecs(
         tasks: [],
         connections: [{ ...connection }],
       }]);
-
-      const result = await pushConnectionFromRetryQueue(connection);
-
-      expect(result).toBe(true);
-      expectRpcConnection({
-        id: 'connection-remote-active',
-        deletedAt: '2026-04-11T00:02:00.000Z',
+      const failure = await pushConnectionFromRetryQueue(connection).catch(error => error as Error);
+      expect(failure).toBeInstanceOf(PermanentFailureError);
+      expect((failure as PermanentFailureError).originalError).toMatchObject({
+        code: 'CONNECTION_ENDPOINT_IDENTITY_CONFLICT',
+        isRetryable: false,
       });
-      expect(getMockProjects()[0].connections[0].id).toBe('connection-remote-active');
+      expect(mockSyncRpcClient.upsertConnection).not.toHaveBeenCalled();
+      expect(mockRetryQueue.add).not.toHaveBeenCalled();
+      expect(getMockProjects()[0].connections[0]).toEqual(connection);
     });
 
     it('同 id 时若服务端 deleted 状态更新更晚则不应被本地旧 active 状态覆盖', async () => {
@@ -239,7 +245,7 @@ export function registerConnectionSyncCanonicalTombstoneSpecs(
       });
     });
 
-    it('canonical id 重绑到本地已存在记录时应合并为单条连接', async () => {
+    it('canonical id 与本地记录冲突时应保留两条关系且不合并 tombstone', async () => {
       const connection: Connection = {
         id: 'connection-local-revived',
         source: 'task-a',
@@ -270,20 +276,20 @@ export function registerConnectionSyncCanonicalTombstoneSpecs(
           },
         ],
       }]);
-
-      const result = await pushConnectionFromRetryQueue(connection);
-
-      expect(result).toBe(true);
-      expect(getMockProjects()[0].connections.filter(item => item.id === 'connection-canonical')).toHaveLength(1);
-      expect(getMockProjects()[0].connections[0]).toEqual(expect.objectContaining({
-        id: 'connection-canonical',
-        deletedAt: undefined,
-        title: 'canonical title',
-        description: 'canonical description',
-      }));
+      const failure = await pushConnectionFromRetryQueue(connection).catch(error => error as Error);
+      expect(failure).toBeInstanceOf(PermanentFailureError);
+      expect((failure as PermanentFailureError).originalError).toMatchObject({
+        code: 'CONNECTION_ENDPOINT_IDENTITY_CONFLICT',
+        isRetryable: false,
+      });
+      expect(mockSyncRpcClient.upsertConnection).not.toHaveBeenCalled();
+      expect(mockRetryQueue.add).not.toHaveBeenCalled();
+      expect(getMockProjects()[0].connections).toHaveLength(2);
+      expect(getMockProjects()[0].connections.find(item => item.id === 'connection-local-revived')).toEqual(connection);
+      expect(getMockProjects()[0].connections.find(item => item.id === 'connection-canonical')).toEqual(expect.objectContaining({ id: 'connection-canonical', deletedAt: '2026-04-10T00:00:00.000Z', title: 'canonical title', description: 'canonical description' }));
     });
 
-    it('canonical rebinding 应保留比 old-id 更晚的本地 canonical 删除状态', async () => {
+    it('canonical 冲突应保留比 old-id 更晚的本地 canonical 删除状态', async () => {
       const connection: Connection = {
         id: 'connection-old-id-stale-active',
         source: 'task-a',
@@ -316,19 +322,19 @@ export function registerConnectionSyncCanonicalTombstoneSpecs(
           },
         ],
       }]);
-
-      const result = await pushConnectionFromRetryQueue(connection);
-
-      expect(result).toBe(true);
-      expectRpcConnection({
-        id: 'connection-canonical-fresher-local-delete',
-        deletedAt: '2026-04-12T00:00:00.000Z',
-        title: 'server title',
-        description: 'server description',
+      const failure = await pushConnectionFromRetryQueue(connection).catch(error => error as Error);
+      expect(failure).toBeInstanceOf(PermanentFailureError);
+      expect((failure as PermanentFailureError).originalError).toMatchObject({
+        code: 'CONNECTION_ENDPOINT_IDENTITY_CONFLICT',
+        isRetryable: false,
       });
+      expect(mockSyncRpcClient.upsertConnection).not.toHaveBeenCalled();
+      expect(mockRetryQueue.add).not.toHaveBeenCalled();
+      expect(getMockProjects()[0].connections.find(item => item.id === 'connection-old-id-stale-active')).toEqual(connection);
+      expect(getMockProjects()[0].connections.find(item => item.id === 'connection-canonical-fresher-local-delete')).toEqual(expect.objectContaining({ deletedAt: '2026-04-12T00:00:00.000Z', title: 'local canonical title', description: 'local canonical description' }));
     });
 
-    it('precheck canonical row 若服务端删除时间更晚则不应被本地旧 active 状态复活', async () => {
+    it('precheck canonical row 与旧 id 冲突时应保留服务端删除证据且不复活本地旧 active', async () => {
       const connection: Connection = {
         id: 'connection-local-stale-active',
         source: 'task-a',
@@ -360,23 +366,16 @@ export function registerConnectionSyncCanonicalTombstoneSpecs(
           },
         ],
       }]);
-
-      const result = await pushConnectionFromRetryQueue(connection);
-
-      expect(result).toBe(true);
-      expectRpcConnection({
-        id: 'connection-canonical-deleted-newer',
-        deletedAt: '2026-04-11T00:02:00.000Z',
-        title: 'server title',
-        description: 'server description',
+      const failure = await pushConnectionFromRetryQueue(connection).catch(error => error as Error);
+      expect(failure).toBeInstanceOf(PermanentFailureError);
+      expect((failure as PermanentFailureError).originalError).toMatchObject({
+        code: 'CONNECTION_ENDPOINT_IDENTITY_CONFLICT',
+        isRetryable: false,
       });
-      expect(getMockProjects()[0].connections.find(item => item.id === 'connection-canonical-deleted-newer')).toEqual(
-        expect.objectContaining({
-          deletedAt: '2026-04-11T00:02:00.000Z',
-          title: 'server title',
-          description: 'server description',
-        })
-      );
+      expect(mockSyncRpcClient.upsertConnection).not.toHaveBeenCalled();
+      expect(mockRetryQueue.add).not.toHaveBeenCalled();
+      expect(getMockProjects()[0].connections.find(item => item.id === 'connection-local-stale-active')).toEqual(connection);
+      expect(getMockProjects()[0].connections.find(item => item.id === 'connection-canonical-deleted-newer')).toEqual(expect.objectContaining({ title: 'old local title', description: 'old local description' }));
     });
 
     it('同 id tombstone 早于本地 active 更新时不应丢弃本地连接', async () => {
@@ -417,7 +416,7 @@ export function registerConnectionSyncCanonicalTombstoneSpecs(
       expect(getMockProjects()[0].connections[0]).not.toHaveProperty('deletedAt');
     });
 
-    it('stale replay 在旧 id 已不在本地时也应从 canonical row 回填 metadata', async () => {
+    it('stale replay 在旧 id 已不在本地时应 terminal conflict 且不接管 canonical row', async () => {
       const connection: Connection = {
         id: 'connection-stale-replay-old-id',
         source: 'task-a',
@@ -443,18 +442,18 @@ export function registerConnectionSyncCanonicalTombstoneSpecs(
           updatedAt: '2026-04-11T00:00:00.000Z',
         }],
       }]);
-
-      const result = await pushConnectionFromRetryQueue(connection);
-
-      expect(result).toBe(true);
-      expectRpcConnection({
-        id: 'connection-canonical-only',
-        title: 'canonical title',
-        description: 'canonical description',
+      const failure = await pushConnectionFromRetryQueue(connection).catch(error => error as Error);
+      expect(failure).toBeInstanceOf(PermanentFailureError);
+      expect((failure as PermanentFailureError).originalError).toMatchObject({
+        code: 'CONNECTION_ENDPOINT_IDENTITY_CONFLICT',
+        isRetryable: false,
       });
+      expect(mockSyncRpcClient.upsertConnection).not.toHaveBeenCalled();
+      expect(mockRetryQueue.add).not.toHaveBeenCalled();
+      expect(getMockProjects()[0].connections).toEqual([expect.objectContaining({ id: 'connection-canonical-only', title: 'canonical title', description: 'canonical description' })]);
     });
 
-    it('stale replay 在本地 canonical row 缺失且本地内容更新更晚时不应被远端旧空内容覆盖', async () => {
+    it('stale replay 在本地 canonical row 缺失时应 terminal conflict 且不覆盖本地更新内容', async () => {
       const connection: Connection = {
         id: 'connection-stale-replay-local-newer-content',
         source: 'task-a',
@@ -478,18 +477,18 @@ export function registerConnectionSyncCanonicalTombstoneSpecs(
         tasks: [],
         connections: [],
       }]);
-
-      const result = await pushConnectionFromRetryQueue(connection);
-
-      expect(result).toBe(true);
-      expectRpcConnection({
-        id: 'connection-canonical-older-empty',
-        title: 'fresh title',
-        description: 'fresh description',
+      const failure = await pushConnectionFromRetryQueue(connection).catch(error => error as Error);
+      expect(failure).toBeInstanceOf(PermanentFailureError);
+      expect((failure as PermanentFailureError).originalError).toMatchObject({
+        code: 'CONNECTION_ENDPOINT_IDENTITY_CONFLICT',
+        isRetryable: false,
       });
+      expect(mockSyncRpcClient.upsertConnection).not.toHaveBeenCalled();
+      expect(mockRetryQueue.add).not.toHaveBeenCalled();
+      expect(getMockProjects()[0].connections).toEqual([]);
     });
 
-    it('stale replay 在旧 id 已不在本地时不应清空 canonical row 的 deletedAt', async () => {
+    it('stale replay 在旧 id 已不在本地时应 terminal conflict 且不清空 canonical deletedAt', async () => {
       const connection: Connection = {
         id: 'connection-stale-replay-delete-old-id',
         source: 'task-a',
@@ -514,14 +513,15 @@ export function registerConnectionSyncCanonicalTombstoneSpecs(
           updatedAt: '2026-04-11T00:02:00.000Z',
         }],
       }]);
-
-      const result = await pushConnectionFromRetryQueue(connection);
-
-      expect(result).toBe(true);
-      expectRpcConnection({
-        id: 'connection-canonical-deleted',
-        deletedAt: '2026-04-11T00:02:00.000Z',
+      const failure = await pushConnectionFromRetryQueue(connection).catch(error => error as Error);
+      expect(failure).toBeInstanceOf(PermanentFailureError);
+      expect((failure as PermanentFailureError).originalError).toMatchObject({
+        code: 'CONNECTION_ENDPOINT_IDENTITY_CONFLICT',
+        isRetryable: false,
       });
+      expect(mockSyncRpcClient.upsertConnection).not.toHaveBeenCalled();
+      expect(mockRetryQueue.add).not.toHaveBeenCalled();
+      expect(getMockProjects()[0].connections).toEqual([expect.objectContaining({ id: 'connection-canonical-deleted', deletedAt: '2026-04-11T00:02:00.000Z' })]);
     });
 
     it('不同 id 的旧连接重放遇到更新的端点 tombstone 时不应复活已删连接', async () => {
@@ -584,7 +584,7 @@ export function registerConnectionSyncCanonicalTombstoneSpecs(
       });
     });
 
-    it('local canonical row 缺失时应使用服务端 canonical metadata 避免清空远端状态', async () => {
+    it('local canonical row 缺失时应 terminal conflict 且不接管服务端 canonical metadata', async () => {
       const connection: Connection = {
         id: 'connection-server-only-canonical-old-id',
         source: 'task-a',
@@ -605,16 +605,15 @@ export function registerConnectionSyncCanonicalTombstoneSpecs(
         tasks: [],
         connections: [],
       }]);
-
-      const result = await pushConnectionFromRetryQueue(connection);
-
-      expect(result).toBe(true);
-      expectRpcConnection({
-        id: 'connection-server-only-canonical',
-        deletedAt: '2026-04-11T00:02:00.000Z',
-        title: 'server title',
-        description: 'server description',
+      const failure = await pushConnectionFromRetryQueue(connection).catch(error => error as Error);
+      expect(failure).toBeInstanceOf(PermanentFailureError);
+      expect((failure as PermanentFailureError).originalError).toMatchObject({
+        code: 'CONNECTION_ENDPOINT_IDENTITY_CONFLICT',
+        isRetryable: false,
       });
+      expect(mockSyncRpcClient.upsertConnection).not.toHaveBeenCalled();
+      expect(mockRetryQueue.add).not.toHaveBeenCalled();
+      expect(getMockProjects()[0].connections).toEqual([]);
     });
 
-}
+    }

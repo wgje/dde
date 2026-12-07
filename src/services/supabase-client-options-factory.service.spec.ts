@@ -44,6 +44,10 @@ describe('SupabaseClientOptionsFactoryService auth storage', () => {
       flowType: 'pkce',
       persistSession: true,
     });
+
+    expect(options.global.headers).toEqual({
+      'x-nanoflow-connection-identity': '2',
+    });
   });
 
   it('rejects auth-js locking when Web Locks are unavailable instead of executing unlocked', async () => {

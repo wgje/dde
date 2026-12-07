@@ -18,6 +18,8 @@ describe('TextViewHeaderComponent task range selection', () => {
   }
 
   beforeEach(async () => {
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    document.body.innerHTML = '';
     TestBed.resetTestingModule();
     // This Vitest lane uses Angular JIT; supply the signal bindings that AOT emits in the app.
     const def = (TextViewHeaderComponent as unknown as { ɵcmp: { inputs: Record<string, unknown>; outputs: Record<string, string> } }).ɵcmp;
@@ -27,6 +29,7 @@ describe('TextViewHeaderComponent task range selection', () => {
     for (const name of ['menuToggle', 'columnCollapse', 'openChange', 'scopeChange']) def.outputs[name] = name;
     await TestBed.configureTestingModule({ imports: [TextViewHeaderComponent] }).compileComponents();
     fixture = TestBed.createComponent(TextViewHeaderComponent);
+    document.body.appendChild(fixture.nativeElement);
     fixture.componentRef.setInput('roots', roots);
     fixture.componentRef.setInput('isOpen', true);
     fixture.componentInstance.openChange.subscribe(open => fixture.componentRef.setInput('isOpen', open));
@@ -34,12 +37,22 @@ describe('TextViewHeaderComponent task range selection', () => {
     await fixture.whenStable();
     fixture.detectChanges();
   });
-  afterEach(() => fixture.destroy());
+  afterEach(() => {
+    fixture.destroy();
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    document.body.innerHTML = '';
+  });
 
-  it('keeps the search input grouped inside its shared focus-indicator row', () => {
+  it('keeps the search input grouped inside its shared focus-indicator row', async () => {
     const input = fixture.nativeElement.querySelector('input[role="combobox"]') as HTMLInputElement;
     expect(input).not.toBeNull();
     expect(input.parentElement?.classList.contains('scope-search')).toBe(true);
+    input.focus();
+    await Promise.resolve();
+    fixture.detectChanges();
+    const inputStyle = getComputedStyle(input);
+    expect(inputStyle.outlineStyle).toBe('none');
+    expect(inputStyle.boxShadow).toBe('none');
   });
 
   it('searches many branches by normalized name and display ID while keeping all tasks available', () => {
@@ -108,13 +121,5 @@ describe('TextViewHeaderComponent task range selection', () => {
     fixture.detectChanges();
     expect(fixture.componentInstance.query()).toBe('');
     expect(fixture.componentInstance.matches()).toHaveLength(80);
-  });
-  it('keeps the search row as the focus indicator without a native input outline', () => {
-    const input = fixture.nativeElement.querySelector('input') as HTMLInputElement;
-    input.focus();
-
-    const inputStyle = getComputedStyle(input);
-    expect(inputStyle.outlineStyle).toBe('none');
-    expect(inputStyle.boxShadow).toBe('none');
   });
 });

@@ -469,7 +469,7 @@ export function registerConnectionSyncActionQueueReplaySpecs(
     expect(leaseRemove).toHaveBeenCalledWith('abort', expect.any(Function));
   });
 
-  it('fenced replay canonicalizes a detached copy without mutating durable A', async () => {
+  it('fenced replay keeps same-id identity and never rewrites the durable payload', async () => {
     const context = getContext();
     const connection: Connection = {
       id: '10101010-1010-4010-8010-101010101010',
@@ -477,13 +477,12 @@ export function registerConnectionSyncActionQueueReplaySpecs(
       target: 'task-b',
       title: 'durable-action-title',
     };
-    const canonicalId = '20202020-2020-4020-8020-202020202020';
     context.mockClient.auth.getSession.mockResolvedValue({
       data: { session: { user: { id: 'test-user' } } },
     });
     context.setEndpointDedupResponses([{
       data: [{
-        id: canonicalId,
+        id: connection.id,
         deleted_at: null,
         updated_at: '2026-07-30T08:00:00.000Z',
         title: 'canonical-title',
@@ -508,7 +507,7 @@ export function registerConnectionSyncActionQueueReplaySpecs(
       title: 'durable-action-title',
     });
     expect(context.mockSyncRpcClient.upsertConnection).toHaveBeenCalledWith(
-      expect.objectContaining({ connection: expect.objectContaining({ id: canonicalId }) }),
+      expect.objectContaining({ connection: expect.objectContaining({ id: connection.id }) }),
     );
   });
 

@@ -51,6 +51,8 @@ import { BlackBoxSyncService } from './black-box-sync.service';
 import { TabSyncService } from './tab-sync.service';
 import { SyncCoordinatorConflictService } from './sync-coordinator-conflicts.service';
 import { SyncCoordinatorPersistService } from './sync-coordinator-persist.service';
+import { QueueBackupService } from './queue-backup.service';
+import { beginLocalBackupUiRestoreWriter } from './local-backup-ui-restore-writer-quiescence-tracker';
 import { SyncCoordinatorProjectRefreshService } from './sync-coordinator-project-refresh.service';
 import { SyncCoordinatorRuntimeService } from './sync-coordinator-runtime.service';
 import { FEATURE_FLAGS } from '../config/feature-flags.config';
@@ -119,6 +121,7 @@ const mockSyncService = {
   // 快路判定基准：项目增量拉取游标（null = 从未拉取过，快路必须 miss）
   ensureProjectSyncCursorLoaded: vi.fn().mockResolvedValue(null),
   commitProjectSyncTimestamp: vi.fn().mockResolvedValue(undefined),
+  getProjectSyncCursor: vi.fn().mockReturnValue(null),
   commitProjectSyncCursor: vi.fn().mockResolvedValue(undefined),
   buildProjectSyncCursorFromProject: vi.fn().mockImplementation((project: Project) => ({
     updatedAt: project.updatedAt,
@@ -173,6 +176,8 @@ const mockTaskSyncOpsService = {
 
 const mockActionQueueService = {
   queueSize: signal(0),
+  pendingActions: vi.fn().mockReturnValue([]),
+  deadLetterQueue: vi.fn().mockReturnValue([]),
   setQueueProcessCallbacks: vi.fn(),
   registerProcessor: vi.fn(),
   validateProcessors: vi.fn().mockReturnValue([]),
@@ -193,11 +198,19 @@ mockActionQueueService.getProjectPendingWriteState.mockImplementation(
 const mockRetryQueueService = {
   length: 0,
   getItems: vi.fn().mockReturnValue([]),
+  getOwnerItemsSnapshot: vi.fn().mockReturnValue({ status: 'ready', items: [] }),
+  persistNow: vi.fn().mockResolvedValue(true),
   getProjectPendingWriteState: vi.fn().mockReturnValue('clear'),
   removeByEntities: vi.fn().mockReturnValue([]),
   removeConnectionsReferencingTasks: vi.fn().mockReturnValue([]),
   pressureEvents: 0,
   clear: vi.fn(),
+};
+
+const mockQueueBackupService = {
+  restoreQueue: vi.fn().mockResolvedValue([]),
+  restoreDeadLetters: vi.fn().mockResolvedValue([]),
+  inspectLocalMutationJournalForReload: vi.fn().mockResolvedValue('clear'),
 };
 
 const mockBlackBoxSyncService = {
@@ -223,6 +236,7 @@ const mockConflictService = {
 
 const mockProjectStateService = {
   projects: signal<Project[]>([]),
+  hasAuthoritativeProjectCatalog: vi.fn().mockReturnValue(true),
   activeProject: signal<Project | null>(null),
   activeProjectId: signal<string | null>(null),
   updateProjects: vi.fn(),
@@ -269,6 +283,7 @@ const bindProjectStateMockImplementations = () => {
 
 const mockAuthService = {
   currentUserId: vi.fn().mockReturnValue('user-123'),
+  captureAuthIdentityFence: vi.fn().mockReturnValue('1:user-123:'),
   isConfigured: true,
 };
 
@@ -471,6 +486,7 @@ function buildCoordinatorProviders() {
     { provide: DeltaSyncCoordinatorService, useValue: mockDeltaSyncCoordinatorService },
     { provide: ProjectSyncOperationsService, useValue: mockProjectSyncOperationsService },
     SyncCoordinatorConflictService,
+    { provide: QueueBackupService, useValue: mockQueueBackupService },
     SyncCoordinatorPersistService,
     SyncCoordinatorProjectRefreshService,
     SyncCoordinatorRuntimeService,
@@ -536,6 +552,12 @@ describe('SyncCoordinatorService', () => {
 
     mockAuthService.currentUserId.mockReset();
     mockAuthService.currentUserId.mockReturnValue('user-123');
+    mockAuthService.captureAuthIdentityFence.mockReset();
+    mockAuthService.captureAuthIdentityFence.mockReturnValue('1:user-123:');
+    mockProjectStateService.hasAuthoritativeProjectCatalog.mockReset();
+    mockProjectStateService.hasAuthoritativeProjectCatalog.mockReturnValue(true);
+    mockQueueBackupService.inspectLocalMutationJournalForReload.mockReset();
+    mockQueueBackupService.inspectLocalMutationJournalForReload.mockResolvedValue('clear');
     mockTaskSyncOpsService.getTombstoneIdsWithStatus.mockReset();
     mockTaskSyncOpsService.getTombstoneIdsWithStatus.mockImplementation(async (projectId: string) => ({
       ids: await mockSyncService.getTombstoneIds(projectId),
@@ -598,6 +620,7 @@ describe('SyncCoordinatorService', () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.useRealTimers();
     (FEATURE_FLAGS as unknown as Record<string, boolean>).RESUME_WATERMARK_RPC_V1 = originalResumeWatermarkFlag;
     (FEATURE_FLAGS as unknown as Record<string, boolean>).USER_PROJECTS_WATERMARK_RPC_V1 = originalUserProjectsWatermarkFlag;
@@ -660,6 +683,150 @@ describe('SyncCoordinatorService', () => {
     expect(mockProjectStateService.projects()).toEqual([localProject]);
   });
 
+  it('holds reload capture for pending or unreadable local mutation journals', async () => {
+    vi.useRealTimers();
+    try {
+      const pendingBarrier = await service.beginReloadCheckpointBarrier();
+      try {
+        mockQueueBackupService.inspectLocalMutationJournalForReload.mockResolvedValueOnce('pending');
+        await expect(service.captureReloadWitness()).rejects.toThrow(/journal is not settled/i);
+      } finally {
+        await pendingBarrier.release();
+      }
+
+      const unreadableBarrier = await service.beginReloadCheckpointBarrier();
+      try {
+        mockQueueBackupService.inspectLocalMutationJournalForReload.mockResolvedValueOnce('unreadable');
+        await expect(service.captureReloadWitness()).rejects.toThrow(/journal is not settled/i);
+      } finally {
+        await unreadableBarrier.release();
+      }
+    } finally {
+      vi.useFakeTimers();
+    }
+  });
+
+  it('waits for an active local writer before admitting the reload barrier', async () => {
+    vi.useRealTimers();
+    const active = beginLocalBackupUiRestoreWriter('user-123', 'sync-persist', { heartbeat: false });
+    try {
+      let admitted = false;
+      const acquisition = service.beginReloadCheckpointBarrier(250).then(barrier => {
+        admitted = true;
+        return barrier;
+      });
+      await new Promise(resolve => setTimeout(resolve, 25));
+      expect(admitted).toBe(false);
+      active.release();
+      const barrier = await acquisition;
+      await barrier.release();
+    } finally {
+      active.release();
+      vi.useFakeTimers();
+    }
+  });
+
+  it('releases a stale barrier when the owner changes while prepare is waiting', async () => {
+    vi.useRealTimers();
+    const active = beginLocalBackupUiRestoreWriter('user-123', 'sync-persist', { heartbeat: false });
+    try {
+      const acquisition = service.beginReloadCheckpointBarrier(500);
+      await new Promise(resolve => setTimeout(resolve, 25));
+      mockAuthService.currentUserId.mockReturnValue('user-b');
+      mockAuthService.captureAuthIdentityFence.mockReturnValue('2:user-b:');
+      active.release();
+      await expect(acquisition).rejects.toThrow(/owner changed/i);
+
+      const recovered = await service.beginReloadCheckpointBarrier(250);
+      expect(recovered.ownerUserId).toBe('user-b');
+      expect(recovered.ownerFence).toBe('2:user-b:');
+      await recovered.release();
+    } finally {
+      active.release();
+      vi.useFakeTimers();
+    }
+  });
+
+  it('captures a legal hydrated empty catalog and rejects a metadata-only empty shell', async () => {
+    vi.useRealTimers();
+    try {
+      const barrier = await service.beginReloadCheckpointBarrier();
+      try {
+        const witness = await service.captureReloadWitness();
+
+        expect(witness.projects).toBe('[]');
+        expect(witness.ownerUserId).toBe('user-123');
+        expect(witness.ownerFence).toBe('1:user-123:');
+
+        mockProjectStateService.hasAuthoritativeProjectCatalog.mockReturnValueOnce(false);
+        await expect(service.captureReloadWitness()).rejects.toThrow(/not hydrated/i);
+      } finally {
+        await barrier.release();
+      }
+    } finally {
+      vi.useFakeTimers();
+    }
+  });
+
+  it('writes a hydrated empty reload snapshot but refuses a metadata-only shell', async () => {
+    vi.useRealTimers();
+    try {
+      const barrier = await service.beginReloadCheckpointBarrier();
+      try {
+        await service.persistLocalSnapshotForReload('pwa-version-reload');
+        expect(mockSyncService.saveOfflineSnapshotAndWait).toHaveBeenCalledWith(
+          [], 'user-123', { restoreWriterContinuation: true },
+        );
+
+        mockSyncService.saveOfflineSnapshotAndWait.mockClear();
+        mockProjectStateService.hasAuthoritativeProjectCatalog.mockReturnValueOnce(false);
+        await expect(service.persistLocalSnapshotForReload('pwa-version-reload'))
+          .rejects.toThrow(/not hydrated/i);
+        expect(mockSyncService.saveOfflineSnapshotAndWait).not.toHaveBeenCalled();
+      } finally {
+        await barrier.release();
+      }
+    } finally {
+      vi.useFakeTimers();
+    }
+  });
+
+  it('confirms RetryQueue durability before exposing a reload witness', async () => {
+    await service.persistRetryQueueForReload();
+    expect(mockRetryQueueService.persistNow).toHaveBeenCalledOnce();
+
+    mockRetryQueueService.persistNow.mockResolvedValueOnce(false);
+    await expect(service.persistRetryQueueForReload()).rejects.toThrow(/not confirmed/i);
+  });
+
+  it('writes the local durable snapshot and cursors for a PWA reload checkpoint without a cloud save', async () => {
+    const project = createTestProject({ id: 'project-reload-checkpoint' });
+    mockProjectStateService.projects.set([project]);
+    const cursor = { updatedAt: '2026-12-07T00:00:00.000Z', projectId: project.id };
+    mockSyncService.saveOfflineSnapshotAndWait.mockClear();
+    mockSyncService.commitProjectSyncCursor.mockClear();
+    mockSyncService.saveProjectSmart.mockClear();
+    mockSyncService.getProjectSyncCursor.mockReturnValueOnce(cursor);
+
+    vi.useRealTimers();
+    try {
+      const barrier = await service.beginReloadCheckpointBarrier();
+      try {
+        await service.persistLocalSnapshotForReload('pwa-version-reload');
+
+        expect(mockSyncService.saveOfflineSnapshotAndWait).toHaveBeenCalledWith(
+          [project], 'user-123', { restoreWriterContinuation: true },
+        );
+        expect(mockSyncService.getProjectSyncCursor).toHaveBeenCalledWith(project.id);
+        expect(mockSyncService.commitProjectSyncCursor).toHaveBeenCalledWith(project.id, cursor);
+        expect(mockSyncService.saveProjectSmart).not.toHaveBeenCalled();
+      } finally {
+        await barrier.release();
+      }
+    } finally {
+      vi.useFakeTimers();
+    }
+  });
   it('owner A→B→A during autosave should not let the old A completion clear dirty state', async () => {
     const project = createTestProject({
       id: 'project-owner-aba',
@@ -788,6 +955,7 @@ describe('SyncCoordinatorService 集成场景', () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     vi.useRealTimers();
   });
 
@@ -801,4 +969,9 @@ describe('SyncCoordinatorService 集成场景', () => {
     createTestTask,
     createMockSyncState,
   });
+});
+
+afterAll(() => {
+  expect(vi.isFakeTimers(), 'timer mode must be real after the suite').toBe(false);
+  expect(Reflect.get(globalThis.setTimeout, 'clock'), 'restored spies must not resurrect a fake timer implementation').toBeUndefined();
 });

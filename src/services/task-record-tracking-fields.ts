@@ -25,4 +25,5 @@ export const TRACKED_CONNECTION_FIELDS: Array<keyof Connection> = [
   'title',
   'deletedAt',
   'description',
+  'identityVersion',
 ];

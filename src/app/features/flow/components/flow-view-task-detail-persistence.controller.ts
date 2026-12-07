@@ -29,26 +29,33 @@ export interface FlowTaskDetailOwnership {
 export class FlowTaskDetailOwnerTracker implements FlowTaskDetailOwnership {
   private projectId: string | null;
   private taskId: string | null;
+  private projectGeneration: number | null;
   private generation = 0;
   private taskGeneration = 0;
 
   constructor(private readonly options: {
     activeProjectId: () => string | null;
+    activeProjectOwner?: () => Readonly<{ projectId: string | null; generation: number }>;
     activeTaskId: () => string | null;
     isTaskCurrent: (taskId: string, task?: Task) => boolean;
     retire: (projectChanged: boolean) => void;
   }) {
-    this.projectId = options.activeProjectId();
+    const projectOwner = options.activeProjectOwner?.();
+    this.projectId = projectOwner?.projectId ?? options.activeProjectId();
+    this.projectGeneration = projectOwner?.generation ?? null;
     this.taskId = options.activeTaskId();
   }
 
   sync(): void {
-    const projectId = this.options.activeProjectId();
+    const projectOwner = this.options.activeProjectOwner?.();
+    const projectId = projectOwner?.projectId ?? this.options.activeProjectId();
     const taskId = this.options.activeTaskId();
     const previousTaskId = this.taskId;
-    const projectChanged = projectId !== this.projectId;
+    const projectChanged = projectId !== this.projectId
+      || (projectOwner !== undefined && projectOwner.generation !== this.projectGeneration);
     const taskChanged = taskId !== this.taskId;
     if (!projectChanged && !taskChanged) return;
+    this.projectGeneration = projectOwner?.generation ?? this.projectGeneration;
     this.projectId = projectId;
     this.taskId = taskId;
     if (projectChanged) this.generation++;
@@ -89,6 +96,27 @@ export class FlowTaskDetailOwnerTracker implements FlowTaskDetailOwnership {
   async runOperation(taskId: string, task: Task | null, save: () => Promise<boolean>): Promise<boolean> {
     const operation = this.startOperation(taskId, task, save);
     return !!operation && await operation.result && operation.isCurrent();
+  }
+
+  /** A successful destructive operation retires this task even though the canonical entity disappears. */
+  async runTaskDeletion(taskRef: FlowTaskDetailOwner, save: () => Promise<boolean>): Promise<boolean> {
+    const saved = await save();
+    return saved && this.isDeletionOwnerCurrent(taskRef);
+  }
+
+  private isDeletionOwnerCurrent(owner: FlowTaskDetailOwner): boolean {
+    this.sync();
+    const sameIdentity = owner.projectId === this.projectId
+      && owner.generation === this.generation
+      && owner.taskId === this.taskId
+      && owner.taskGeneration === this.taskGeneration;
+    if (sameIdentity) return true;
+    // The selected task may disappear as the canonical tombstone replaces the active row.
+    return owner.projectId === this.projectId
+      && owner.generation === this.generation
+      && owner.taskId !== null
+      && this.taskId === null
+      && owner.taskGeneration + 1 === this.taskGeneration;
   }
 }
 

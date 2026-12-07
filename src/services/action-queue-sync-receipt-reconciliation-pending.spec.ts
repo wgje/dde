@@ -1,3 +1,4 @@
+import { LocalMutationStartupRecoveryService } from './local-mutation-startup-recovery.service';
 import { Injector, runInInjectionContext, signal } from '@angular/core';
 import { IDBFactory } from 'fake-indexeddb';
 import { QUEUE_CONFIG, SYNC_CONFIG } from '../config';
@@ -43,7 +44,7 @@ describe('Routine/Preferences receipt reconciliation durable queue integration',
     const destroyRef = createMockDestroyRef();
     const base = createActionQueueServiceTestInjector(owner, destroyRef.destroyRef);
     const injector = Injector.create({ parent: base, providers: [
-      ActionQueueService, ActionQueueEnqueueMutationService, ActionQueueSyncWriterLeaseService,
+      ActionQueueService, LocalMutationStartupRecoveryService, ActionQueueEnqueueMutationService, ActionQueueSyncWriterLeaseService,
       ActionQueueViewStateService, ActionQueueStorageService, ActionQueueOwnerStorageService,
       ActionQueueSchedulerService, QueueBackupService,
       { provide: AuthService, useValue: { currentUserId: owner,

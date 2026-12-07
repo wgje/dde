@@ -8,15 +8,15 @@ All links use `/#/dev-preview/<widget>/<state>`. Names below are exact registry 
 
 | Widget | Registered states | Real UI covered |
 |---|---|---|
-| controls | project-create, delete-confirm, config-help, gate-actions | new-project/delete-confirm/config-help dialogs and gate action buttons |
+| controls | login-ready, login-complete, project-create, delete-confirm, config-help, gate-actions | new-project/delete-confirm/config-help dialogs and gate action buttons |
 | knowledge | bound, preview, unbound | actual knowledge chip, binding form and standalone content popover with virtual text/children |
-| task | active, completed, archived, sidecar, sidecar-summary, sidecar-expanded, siyuan | actual task card/editor, planner/attention sidecar, bound virtual knowledge block |
+| task | active, completed, archived, sidecar, sidecar-summary, sidecar-expanded, parking-only, parking-planning, combined-expanded, combined-parked, combined-mobile, combined-mobile-parked, combined-save-result, combined-attention-result, siyuan | actual task card/editor, independent parking planning and task-attention groups, bound virtual knowledge block |
 | filters | top, top-search, top-selected, top-empty, top-mobile, stage, stage-selected, root, root-selected, mobile, mobile-scope, mobile-selected, mobile-stage, mobile-stage-selected, mobile-root, mobile-root-selected | actual searchable Text header and inline stage/root controls; combined 390×844 mobile fixture, 48 virtual roots, local-only selection and fresh instances |
 | sidebar | default, tablet, mobile, expired, mobile-exception-stack, long-name | real workspace sidebar with virtual projects; exception stack combines mobile, expired identity, configuration help, lazy tool fallbacks and deferred sync placeholder |
 | task-tree | expanded, collapsed, mobile, connections, connections-incoming, connections-both, connections-collapsed | actual stage card and incoming/outgoing task connection controls |
 | desktop-dock | console, main, backup, waiting, planner, planner-complete, low-load, no-detail, wait-presets, radar-preview, radar-panorama, radar-overflow, radar-groups | actual console stack, radar and planner quick-edit panel |
 | dock | create, created, mobile-entry, mobile-open | inline task form, transparent collapsed mobile entry, and directly mounted result drawer; real component fixture tested in demo-dock-preview.component.spec.ts |
-| flow | normal, sidecar, parked, focused, search, detail, detail-completed, legend, overview, overview-collapsed, overview-mobile | real GoJS model/canvas and SVG minimap; formal body/sidecar/port helpers; actual detail editor and completion result; minimap legend |
+| flow | normal, sidecar, parked, focused, search, detail, detail-completed, detail-edit, detail-edit-mobile, detail-parked, detail-parked-mobile, detail-save-result, detail-attention-result, legend, overview, overview-collapsed, overview-mobile | real GoJS model/canvas and SVG minimap; formal body/sidecar/port helpers; actual detail editor and completion result; minimap legend |
 | inbox | panel, mobile, recorder, recording, transcription, strata | actual Black Box panel/date groups/entry/text input/recorder, mobile inbox, historical strata |
 | black-box | unread, read, completed | actual individual entry actions/result states |
 | focus | full, minimal, gate, daily, daily-completed, fragment, scene, zen, burnout | actual status HUD, gate card, daily slot and normal focus-scene/zen leaves |
@@ -29,9 +29,9 @@ All links use `/#/dev-preview/<widget>/<state>`. Names below are exact registry 
 
 | flow-controls | batch-toolbar, batch-toolbar-mobile, batch-delete, cascade-assign, delete-confirm, link-type, link-action, link-action-parent, link-delete-hint, connection-preview, connection-edit, connection-parent, toolbar, toolbar-mobile, toolbar-link | actual ready Flow menus, dialogs, toolbar and editable connection |
 | flow-panels | palette, palette-unassigned, palette-blackbox, palette-history, right-panel | actual Palette and project panel with explicitly scoped inbox data |
-| text-lists | unassigned, unassigned-mobile, unassigned-edit, unfinished, unfinished-mobile, mobile-todo, delete-single, delete-children | actual normal Text helper lists, drawer and delete controls |
+| text-lists | unassigned, unassigned-mobile, unassigned-edit, unfinished, unfinished-mobile, mobile-todo, mobile-todo-collapsed, delete-single, delete-children | actual normal Text helper lists, drawer and delete controls |
 | focus-shell | trigger, gate-overlay, gate-complete | real entry button and full gate overlay with isolated actions |
-| feedback | sync, sync-compact, toast-success, toast-info, pwa, parking-reminder, parking-eviction | real ready sync/toast/install/parking feedback |
+| feedback | sync, sync-compact, sync-upgrade-required, toast-success, toast-info, update-ready, update-applied, pwa, parking-reminder, parking-eviction | real ready sync/toast/install/parking/version-update feedback |
 ## What “covered” means here
 
 - **Fixture leaf**: a registered example mounts the real component or its actual extracted UI leaf. This proves source reuse, not every combination.
@@ -41,7 +41,7 @@ All links use `/#/dev-preview/<widget>/<state>`. Names below are exact registry 
 
 ## Current completion boundary
 
-- Registry currently contains **141 explicit normal-state examples**, including sidecar summary/expanded editor, virtual SiYuan binding/content/children, desktop Dock console/radar/planner, task auxiliary lists, Flow menus/dialogs/panels/overview, full settings sections, Focus gate shell and ready feedback.
+- The registry is the authoritative inventory of explicit examples, including sidecar editor, SiYuan, Dock/planner, Flow, Text regroup and delete, settings, Focus and update outcomes. Counts are emitted by the preview coverage guard.
 - The previous missing source-fixture items 1–5 are now implemented and registered. The normal Demo panel derives its examples from this same registry; no separate hand-maintained four-card subset.
 - Real native PiP windows, timers expiring in wall-clock time, actual microphone/file/extension permissions and remote writes are intentionally not executed by virtual examples. Their real UI is represented where safe, not claimed as production integration proof.
 - Full shell navigation remains ordinary Demo coverage, while leaf examples use isolated state. Not every possible state combination, drag-and-drop topology algorithm or animation intermediate frame is part of this normal-state matrix.
@@ -104,7 +104,7 @@ The earlier source scan listed 96 production selector files under src/app (dev-p
 | `app-flow-view` | `src/app/features/flow/components/flow-view.component.ts` | ordinary Demo structural shell |
 | `app-mobile-black-box-drawer` | `src/app/features/flow/components/mobile-black-box-drawer.component.ts` | fixture leaf: inbox/* |
 | `app-mobile-drawer-container` | `src/app/features/flow/components/mobile-drawer-container.component.ts` | ordinary Demo structural shell |
-| `app-mobile-todo-drawer` | `src/app/features/flow/components/mobile-todo-drawer.component.ts` | fixture leaf: text-lists/mobile-todo |
+| `app-mobile-todo-drawer` | `src/app/features/flow/components/mobile-todo-drawer.component.ts` | fixture leaf: text-lists/mobile-todo*, both expanded and initialized-collapsed states |
 | `app-focus-mode` | `src/app/features/focus/focus-mode.component.ts` | ordinary Demo shell; no isolated global-store preview by design |
 | `app-focus-session-trigger` | `src/app/features/focus/components/focus-session-trigger.component.ts` | fixture leaf: focus-shell/* |
 | `app-black-box-date-group` | `src/app/features/focus/components/black-box/black-box-date-group.component.ts` | fixture leaf: inbox/* |
@@ -153,7 +153,7 @@ The earlier source scan listed 96 production selector files under src/app (dev-p
 | `app-pwa-install-prompt-banner` | `src/app/shared/components/pwa-install-prompt-banner.component.ts` | fixture leaf: feedback/pwa |
 | `app-reset-password` | `src/app/shared/components/reset-password.component.ts` | out of agreed normal-state scope |
 | `app-sync-status` | `src/app/shared/components/sync-status.component.ts` | fixture leaf: feedback/sync* |
-| `app-toast-container` | `src/app/shared/components/toast-container.component.ts` | fixture leaf: feedback/toast* |
+| `app-toast-container` | `src/app/shared/components/toast-container.component.ts` | fixture leaf: feedback/toast*, feedback/update-* |
 | `app-knowledge-anchor-popover` | `src/app/shared/components/knowledge-anchor/knowledge-anchor-popover.component.ts` | fixture leaf: knowledge/* and task/siyuan |
 | `app-knowledge-anchor` | `src/app/shared/components/knowledge-anchor/knowledge-anchor.component.ts` | fixture leaf: knowledge/* and task/siyuan |
 | `app-config-help-modal` | `src/app/shared/modals/config-help-modal.component.ts` | fixture leaf: controls/* |
@@ -222,3 +222,20 @@ GitHub merge enforcement additionally requires an administrator to mark `demo-pr
 ## 2026-12-05 safe Demo reset
 
 Development Demo workspaces use dedicated UUID localhost subdomains; resetting navigates to a new one without deleting the prior origin, IndexedDB, queues or localStorage. Legacy 127.0.0.1 storage remains intact. Production and authenticated workspaces cannot run reset. Fresh project receipts are granted only after owner-scoped snapshot persistence succeeds. Preview fixtures remain memory-only and production routes still omit them.
+
+## Login first-confirm regression preview (2026-12-05)
+
+`controls/login-ready` mounts the actual `app-login-modal` with isolated fake
+credentials. One submit removes the dialog/backdrop host. `controls/login-complete`
+is a directly mounted result, not an action. These explicit development fixtures
+extend the authentication normal-state exclusion narrowly; they never instantiate
+AuthService or access network/storage. The coordinator regression separately proves
+the real SIGNED_IN-before-signIn-result race and stale-owner safety.
+
+## 2026-12-06 Flow delete interaction coverage
+
+- Direct preview `flow/detail-delete-mobile` mounts the actual mobile detail action; clicking delete opens the actual FlowDeleteConfirmComponent rather than immediately mutating a fake tombstone. Cancel retains the original task; confirm updates only this fixture and removes the selected detail.
+- `flow/detail-delete-confirm-mobile` and `flow/detail-deleted-mobile` initialize confirmation/result UI without executing a delete action. Every direct-link instance is memory-only and fresh.
+- These leaf fixtures do not mount the full FlowView orchestrator. Production owner/selection/async deletion orchestration is separately verified by its real-view integration regression, not claimed by the leaf fixture.
+
+- Batch deletion modal keyboard/close result: `flow-controls/batch-delete` and `flow-controls/batch-delete-result` use a real modal with a memory-only dismissal result; direct result does not perform a deletion.

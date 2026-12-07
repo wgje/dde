@@ -1,3 +1,5 @@
+import { FLOATING_TREE_CONFIG } from '../config/layout.config';
+import { projectVisibleTaskHierarchy, collectTaskSubtreeIds } from '../utils/task-visible-hierarchy';
 import { Injectable, computed, inject } from '@angular/core';
 import { Project, Task, Connection, UnfinishedItem } from '../models';
 import { LayoutService } from './layout.service';
@@ -110,6 +112,7 @@ export class ProjectStateService {
   private readonly connectionStore = inject(ConnectionStore);
   private readonly beforeActiveProjectChangeListeners = new Set<BeforeActiveProjectChangeListener>();
   private activeProjectGeneration = 0;
+  private authoritativeCatalogOwnerUserId: string | null = null;
   
   // ========== 核心数据状态（代理到 Store） ==========
   
@@ -138,8 +141,10 @@ export class ProjectStateService {
     return this.tasks().filter(task => !task.deletedAt && task.status !== 'archived');
   });
 
+  readonly displayTasks = computed(() => projectVisibleTaskHierarchy(this.tasks()));
+
   readonly stages = computed(() => {
-    const assigned = this.visibleTasks().filter(task => task.stage !== null);
+    const assigned = this.displayTasks().filter(task => task.stage !== null);
     
     const stagesMap = new Map<number, Task[]>();
     assigned.forEach(t => {
@@ -169,31 +174,27 @@ export class ProjectStateService {
 
   private readonly filteredTaskTodoSnapshot = computed<TaskTodoSnapshot>(() => {
     const filter = this.uiState.filterMode();
-    let rootDisplayId = '';
+    let scope: Set<string> | undefined;
 
     if (filter !== 'all') {
-      const root = this.getTask(filter);
-      if (root) rootDisplayId = root.displayId;
+      scope = collectTaskSubtreeIds(this.tasks(), filter);
     }
 
-    return this.collectTaskTodoSnapshot(rootDisplayId);
+    return this.collectTaskTodoSnapshot(scope);
   });
 
   private readonly projectTaskTodoSnapshot = computed<TaskTodoSnapshot>(() => {
     return this.collectTaskTodoSnapshot();
   });
 
-  private collectTaskTodoSnapshot(rootDisplayId: string = ''): TaskTodoSnapshot {
-    const tasks = this.visibleTasks();
+  private collectTaskTodoSnapshot(scope?: ReadonlySet<string>): TaskTodoSnapshot {
+    const tasks = this.displayTasks();
     const unfinishedItems: UnfinishedItem[] = [];
     let total = 0;
     let completed = 0;
 
     tasks.forEach(task => {
-      if (rootDisplayId) {
-        const isDescendant = task.displayId === rootDisplayId || task.displayId.startsWith(rootDisplayId + ',');
-        if (!isDescendant) return;
-      }
+      if (scope && !scope.has(task.id)) return;
 
       const todoStats = this.extractTaskTodoStats(task.content || '');
       total += todoStats.total;
@@ -231,22 +232,26 @@ export class ProjectStateService {
   });
 
   readonly rootTasks = computed(() => {
-    const tasks = this.visibleTasks();
-    const tasksWithUnfinished = tasks.filter(task => {
-      return this.extractTaskTodoStats(task.content || '').pending > 0;
-    });
-    
-    return tasks.filter(task => task.stage === 1).filter(root => {
-      if (tasksWithUnfinished.some(u => u.id === root.id)) return true;
-      return tasksWithUnfinished.some(u => u.displayId.startsWith(root.displayId + ','));
-    });
+    const display = this.displayTasks();
+    const byId = new Map(display.map(task => [task.id, task]));
+    const pendingRoots = new Set<string>();
+    for (const task of display) {
+      if (!this.extractTaskTodoStats(task.content || '').pending) continue;
+      let current = task;
+      const seen = new Set<string>();
+      while (current.parentId && !seen.has(current.id) && seen.size < FLOATING_TREE_CONFIG.MAX_SUBTREE_DEPTH) {
+        seen.add(current.id);
+        const parent = byId.get(current.parentId);
+        if (!parent) break;
+        current = parent;
+      }
+      pendingRoots.add(current.id);
+    }
+    return display.filter(task => task.stage === 1 && pendingRoots.has(task.id));
   });
 
-  readonly allStage1Tasks = computed(() => {
-    return this.visibleTasks()
-      .filter(task => task.stage === 1)
-      .sort((a, b) => a.rank - b.rank);
-  });
+  readonly allStage1Tasks = computed(() => this.displayTasks()
+    .filter(task => task.stage === 1).sort((a, b) => a.rank - b.rank));
 
   private extractTaskTodoStats(content: string): {
     total: number;
@@ -453,6 +458,7 @@ export class ProjectStateService {
       const snapshot = this.captureStoreSnapshot();
       try {
         this.replaceProjects(projects, owner, continuation);
+        this.authoritativeCatalogOwnerUserId = owner;
       } catch (error) {
         this.restoreStoreSnapshot(snapshot, owner);
         throw error;
@@ -466,6 +472,15 @@ export class ProjectStateService {
 
   assertWriteOwner(ownerUserId: string): void {
     this.resolveWriteOwner(ownerUserId);
+  }
+
+  /** Runtime proof that ProjectStore/TaskStore/ConnectionStore were authoritatively hydrated for this owner. */
+  hasAuthoritativeProjectCatalog(ownerUserId?: string): boolean {
+    try {
+      return this.authoritativeCatalogOwnerUserId === this.resolveWriteOwner(ownerUserId);
+    } catch {
+      return false;
+    }
   }
 
   private replaceProjects(
@@ -531,6 +546,9 @@ export class ProjectStateService {
   setProjectsMetadataOnly(projects: Project[], ownerUserId?: string): void {
     const owner = this.resolveWriteOwner(ownerUserId);
     this.runGuardedProjectStateMutation(() => {
+      if (this.authoritativeCatalogOwnerUserId !== owner || projects.length === 0) {
+        this.authoritativeCatalogOwnerUserId = null;
+      }
       const incomingProjectIds = new Set(projects.map(project => project.id));
       const activeProjectId = this.projectStore.activeProjectId();
       if (activeProjectId && !incomingProjectIds.has(activeProjectId)) {
@@ -633,6 +651,7 @@ export class ProjectStateService {
       this.projectStore.clear();
       this.taskStore.clear();
       this.connectionStore.clear();
+      this.authoritativeCatalogOwnerUserId = null;
     }, owner);
   }
   

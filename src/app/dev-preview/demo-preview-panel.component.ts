@@ -2,7 +2,7 @@ import { ChangeDetectionStrategy, Component, computed, signal } from '@angular/c
 import { DEMO_PREVIEW_SCENARIOS, demoPreviewHref, type DemoPreviewScenario } from './demo-preview-registry';
 
 const WIDGET_LABELS: Record<string, string> = {
-  sidebar: '项目导航', 'text-layout': '文本区域', filters: '手机筛选', task: '任务卡片与思源块', 'task-tree': '任务阶段与关联',
+  'text-view': '文本归档与拖放', sidebar: '项目导航', 'text-layout': '文本区域', filters: '手机筛选', task: '任务卡片与思源块', 'task-tree': '任务阶段与关联',
   'task-archive': '归档任务', dock: '停泊任务', 'desktop-dock': '桌面停泊坞', flow: '流程图',
   'flow-controls': '流程图操作', 'flow-panels': '流程图侧栏', inbox: '黑匣子', 'black-box': '黑匣子记录',
   focus: '专注模式', 'focus-shell': '专注提醒', 'focus-decision': '专注决策', status: '状态栏',
@@ -42,6 +42,8 @@ interface PreviewGroup {
           <header class="catalog-header">
             <div>
               <h2 id="demo-preview-title">界面示例目录</h2>
+              <p>选择示例名，会在新标签打开原组件的独立预览；切回本页即可继续原来的操作。</p>
+              <p class="catalog-hint">新增的示例会自动出现在这里。预览使用虚拟数据，不修改本工作区。</p>
             </div>
             <button type="button" class="close-button" aria-label="关闭示例目录" (click)="close()">×</button>
           </header>
@@ -60,6 +62,7 @@ interface PreviewGroup {
                     @for (example of group.examples; track example.widget + '/' + example.state) {
                       <a [href]="href(example.widget, example.state)" target="_blank" rel="noopener noreferrer">
                         <strong>{{ example.title }}</strong>
+                        <span>{{ example.steps }}</span>
                       </a>
                     }
                   </div>

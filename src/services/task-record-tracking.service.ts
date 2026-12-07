@@ -1,3 +1,4 @@
+import { buildTaskRecordLocalMutationEvidence } from './task-record-tracking-local-mutation-evidence';
 /** TaskRecordTrackingService - 任务操作记录、撤销重做、变更追踪与同步结果处理。 */
 import { DestroyRef, Injectable, inject } from '@angular/core';
 import { ProjectStateService, type ActiveProjectOwner } from './project-state.service';
@@ -38,20 +39,49 @@ import {
 } from './task-record-tracking-offline-snapshot.helpers';
 import { TaskRecordSyncResultController } from './task-record-sync-result.controller';
 import { createProjectTaskDeleteBatchOperationId } from './project-operation-child-operation-id';
+import { applyTaskStructureTokensToProject } from './task-record-tracking-structure-token.helpers';
+import {
+  bindTaskStructureRecoveryPostTokens,
+  guardStructureRecoveryReceiptContinuity,
+} from './task-structure-recovery';
+import type { TaskStructureRestorePlan } from './task-structure-keep-children-plan';
+
+type StructureRecoveryBinding = {
+  deletedTaskId: string;
+  operationId: string;
+};
 
 type RecordAndUpdateDurablyOptions = {
   updateType?: 'content' | 'structure' | 'position';
   debouncedUndo?: boolean;
   recordUndo?: boolean;
+  /** Internal, validated one-shot binder for a receipt created by this mutator. */
+  structureRecoveryBinding?: StructureRecoveryBinding;
+  /** Internal, exact receipt identity consumed by restore or permanent deletion. */
+  structureRecoveryConsumption?: StructureRecoveryBinding;
+  /** Server-manifest inverse when a fresh device has no local receipt. */
+  structureRestore?: TaskStructureRestorePlan;
 };
-
 type RecordUpdateContext = {
   projectId: string;
   uiOwner: ActiveProjectOwner;
   requireCurrentUiOwner: boolean;
   ownerUserId: string | null;
   generation: number;
+  authFence: string;
 };
+
+type RecordDurableCommitInput = {
+    afterProject: Project;
+    beforeConnectionMap: Map<string, Connection>;
+    beforeTaskMap: Map<string, Task>;
+    canPublishUi: () => boolean;
+    outboxActions: EnqueueParams[];
+    ownerUserId: string | null;
+    targetProjectId: string;
+    isCurrent(): boolean;
+};
+type PreparedRecordDurableCommit = { localOnlySnapshot: true | 'already-persisted'; notifyCommittedQueue?: boolean };
 
 @Injectable({
   providedIn: 'root'
@@ -85,6 +115,7 @@ export class TaskRecordTrackingService {
   private isUpdating = false;
   private recordUpdateTail: Promise<unknown> | null = null;
   private recordUpdateGeneration = 0;
+  private destroyed = false;
 
   /** undo/redo 事务锁：prepare 与 commit 之间只允许一个重放事务，连按快捷键直接忽略 */
   private undoRedoTransactionInFlight = false;
@@ -98,6 +129,7 @@ export class TaskRecordTrackingService {
       () => { this.recordUpdateGeneration += 1; },
     );
     this.destroyRef.onDestroy(() => {
+      this.destroyed = true;
       this.recordUpdateGeneration += 1;
       unregisterRuntimeReset();
       this.syncResultController.destroy();
@@ -277,6 +309,7 @@ export class TaskRecordTrackingService {
     options: RecordAndUpdateDurablyOptions,
     explicitProjectId?: string,
   ): Promise<boolean> {
+    if (this.destroyed) return Promise.resolve(false);
     const project = explicitProjectId
       ? this.projectState.getProjectWithCurrentData(explicitProjectId)
       : this.projectState.activeProject();
@@ -288,6 +321,7 @@ export class TaskRecordTrackingService {
       requireCurrentUiOwner: explicitProjectId !== undefined,
       ownerUserId: this.resolveRecoverableOutboxOwnerUserId(),
       generation: this.recordUpdateGeneration,
+      authFence: this.authService.captureAuthIdentityFence(),
     };
     const ownerUserId = context.ownerUserId ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
     try {
@@ -302,12 +336,23 @@ export class TaskRecordTrackingService {
       () => this.runRecordAndUpdateDurably(mutator, options, context),
     );
     const currentTail = this.recordUpdateTail;
-    const result = currentTail ? currentTail.then(run, run) : run();
-    this.recordUpdateTail = result.finally(() => {
-      if (this.recordUpdateTail === result) {
-        this.recordUpdateTail = null;
-      }
-    }).catch(() => undefined);
+    let releaseTail!: () => void;
+    // Reserve before invoking run: a synchronous mutator may enqueue another write.
+    const tail = new Promise<void>(resolve => { releaseTail = resolve; });
+    this.recordUpdateTail = tail;
+    const finish = (): void => {
+      if (this.recordUpdateTail === tail) this.recordUpdateTail = null;
+      releaseTail();
+    };
+    let result: Promise<boolean>;
+    try {
+      result = currentTail ? currentTail.then(run, run) : run();
+    } catch (error) {
+      finish();
+      return Promise.reject(error);
+    }
+    // The barrier always settles successfully; caller failure remains on the original result.
+    void result.then(finish, finish);
     return result;
   }
 
@@ -340,19 +385,19 @@ export class TaskRecordTrackingService {
       const currentVersion = project.version ?? 0;
       const beforeTaskMap = new Map(project.tasks.map(t => [t.id, t] as const));
       const beforeConnectionMap = buildTaskRecordTrackingConnectionMap(project.connections, this.logger);
-      const afterProject = this.normalizeProjectConnections(mutator(project));
+      const afterProject = this.createCapturedMutationProject(project, mutator, options);
+      if (!afterProject) return false;
       const outboxActions = this.collectOutboxActions(
         afterProject, beforeTaskMap, beforeConnectionMap,
-        context.ownerUserId,
+        context.ownerUserId, options.structureRestore,
       );
       const preCommit = await this.prepareDurableCommit({
         afterProject,
-        beforeConnectionMap,
-        beforeTaskMap,
-        outboxActions,
+        beforeConnectionMap, beforeTaskMap, outboxActions,
         ownerUserId: context.ownerUserId,
         canPublishUi: () => this.projectState.isActiveProjectOwnerCurrent(context.uiOwner),
         targetProjectId,
+        isCurrent: () => this.isRecordUpdateContextCurrent(context),
       });
       if (!preCommit) return false;
       if (!this.isRecordUpdateContextCurrent(context)) return false;
@@ -371,11 +416,37 @@ export class TaskRecordTrackingService {
         targetProjectId,
         updateType,
       });
-      return !context.requireCurrentUiOwner
-        || this.projectState.isActiveProjectOwnerCurrent(context.uiOwner);
+      return this.isRecordUpdateContextCurrent(context) && (!context.requireCurrentUiOwner
+        || this.projectState.isActiveProjectOwnerCurrent(context.uiOwner));
     } finally {
       this.isUpdating = false;
     }
+  }
+
+  private createCapturedMutationProject(
+    project: Project, mutator: (project: Project) => Project, options: RecordAndUpdateDurablyOptions,
+  ): Project | null {
+      // Callbacks receive a detached working image, never authoritative Store objects.
+      const mutatedProject = this.normalizeProjectConnections(mutator(structuredClone(project)));
+      const tokenizedProject = applyTaskStructureTokensToProject(project, mutatedProject);
+      const validatedProject = options.structureRecoveryBinding
+        ? bindTaskStructureRecoveryPostTokens({
+            beforeProject: project,
+            mutatedProject,
+            tokenizedProject,
+            binding: options.structureRecoveryBinding,
+          })
+        : guardStructureRecoveryReceiptContinuity(project, tokenizedProject, options.structureRecoveryConsumption);
+      if (!validatedProject) {
+        this.logger.warn('[TaskRecord] 拒绝结构恢复收据绑定或篡改', {
+          projectId: project.id,
+          deletedTaskId: options.structureRecoveryBinding?.deletedTaskId ?? null,
+        });
+        return null;
+      }
+      // The durable bytes and later ProjectState publication must share one captured image.
+      // A mutator may retain its returned objects and mutate them while IndexedDB is awaiting.
+      return structuredClone(validatedProject);
   }
 
   private beginRecordUpdate(context: RecordUpdateContext): Project | null {
@@ -425,15 +496,7 @@ export class TaskRecordTrackingService {
     }, currentVersion);
   }
 
-  private async prepareDurableCommit(input: {
-    afterProject: Project;
-    beforeConnectionMap: Map<string, Connection>;
-    beforeTaskMap: Map<string, Task>;
-    canPublishUi: () => boolean;
-    outboxActions: EnqueueParams[];
-    ownerUserId: string | null;
-    targetProjectId: string;
-  }): Promise<{ localOnlySnapshot: true | 'already-persisted' } | false> {
+  private async prepareDurableCommit(input: RecordDurableCommitInput): Promise<PreparedRecordDurableCommit | false> {
     if (hasMissingRecoverableTaskRecordTrackingOutboxIntent({
       project: input.afterProject,
       beforeTaskMap: input.beforeTaskMap,
@@ -445,12 +508,7 @@ export class TaskRecordTrackingService {
       return false;
     }
 
-    const persisted = await this.persistOutboxActionsDurably(
-      input.targetProjectId,
-      input.outboxActions,
-      input.canPublishUi,
-    );
-    if (!persisted) return false;
+    if (input.outboxActions.length > 0) return this.persistJournalSnapshotBeforeCommit(input);
 
     const localOnlySnapshot = await this.persistLocalOnlyOfflineSnapshotBeforeCommit(
       input.targetProjectId,
@@ -462,6 +520,39 @@ export class TaskRecordTrackingService {
     return localOnlySnapshot ? { localOnlySnapshot } : false;
   }
 
+  private async persistJournalSnapshotBeforeCommit(input: RecordDurableCommitInput): Promise<PreparedRecordDurableCommit | false> {
+      if (!input.ownerUserId) return false;
+      try {
+        const result = await this.actionQueue.commitLocalMutationDurablyForOwner(
+          input.ownerUserId, input.outboxActions, {
+            projects: buildImmediateOfflineSnapshotProjects({
+              currentProjects: this.projectState.getProjectsWithCurrentData(),
+              targetProjectId: input.targetProjectId, afterProject: input.afterProject,
+            }),
+            evidence: buildTaskRecordLocalMutationEvidence({ project: input.afterProject,
+              beforeTasks: input.beforeTaskMap, beforeConnections: input.beforeConnectionMap,
+              actions: input.outboxActions }),
+            snapshots: {
+              reserve: (...args) => this.syncCoordinator.reserveLocalMutationSnapshot(...args),
+              commit: prepared => this.syncCoordinator.commitLocalMutationSnapshot(prepared),
+            },
+            isCurrent: input.isCurrent,
+          },
+        );
+        if (result.status !== 'committed') {
+          this.logger.warn('Local mutation retained without UI publication', { projectId: input.targetProjectId, status: result.status, stage: result.stage,
+            reason: result.status === 'blocked' ? result.reason : 'storage-failed' });
+          this.reportDurableOutboxPreCommitFailure(input.targetProjectId, input.outboxActions[0], input.canPublishUi);
+          return false;
+        }
+        return { localOnlySnapshot: 'already-persisted', notifyCommittedQueue: true };
+      } catch (error) {
+        this.logger.warn('Local mutation commit failed; original evidence retained', { projectId: input.targetProjectId, error });
+        this.reportDurableOutboxPreCommitFailure(input.targetProjectId, input.outboxActions[0], input.canPublishUi);
+        return false;
+      }
+  }
+
   private async finishDurableCommit(input: {
     afterProject: Project;
     beforeConnectionMap: Map<string, Connection>;
@@ -470,7 +561,7 @@ export class TaskRecordTrackingService {
     currentVersion: number;
     options: RecordAndUpdateDurablyOptions;
     ownerUserId: string | null;
-    preCommit: { localOnlySnapshot: true | 'already-persisted' };
+    preCommit: { localOnlySnapshot: true | 'already-persisted'; notifyCommittedQueue?: boolean };
     targetProjectId: string;
     updateType: NonNullable<RecordAndUpdateDurablyOptions['updateType']>;
   }): Promise<void> {
@@ -492,6 +583,10 @@ export class TaskRecordTrackingService {
       );
     }
 
+    if (input.preCommit.notifyCommittedQueue && input.ownerUserId) {
+      // Queue view was conditionally published at seal; wake processing only after ProjectState/undo.
+      this.actionQueue.notifyCommittedLocalMutation();
+    }
     this.syncCoordinator.markLocalChanges(input.updateType);
     this.syncCoordinator.schedulePersist();
     if (input.preCommit.localOnlySnapshot !== 'already-persisted') {
@@ -610,11 +705,13 @@ export class TaskRecordTrackingService {
     beforeTaskMap: Map<string, Task>,
     beforeConnectionMap: Map<string, Connection>,
     ownerUserId: string | null,
+    structureRestore?: TaskStructureRestorePlan,
   ): EnqueueParams[] {
     return collectTaskRecordTrackingOutboxActions({
       project: afterProject,
       beforeTaskMap,
       beforeConnectionMap,
+      structureRestore,
       ...this.createOutboxContext(ownerUserId),
     });
   }
@@ -649,64 +746,13 @@ export class TaskRecordTrackingService {
   }
 
   private isRecordUpdateContextCurrent(context: RecordUpdateContext): boolean {
-    return context.generation === this.recordUpdateGeneration
-      && context.ownerUserId === this.resolveRecoverableOutboxOwnerUserId();
+    return !this.destroyed && context.generation === this.recordUpdateGeneration
+      && context.ownerUserId === this.resolveRecoverableOutboxOwnerUserId()
+      && context.authFence === this.authService.captureAuthIdentityFence();
   }
 
   private resolveRecoverableOutboxOwnerUserId(): string | null {
     return this.authService.currentUserId() ?? this.authService.peekPersistedOwnerHint();
-  }
-
-  private async persistOutboxActionsDurably(
-    projectId: string, actions: EnqueueParams[],
-    canPublishUi: () => boolean,
-  ): Promise<boolean> {
-    const ownerUserId = this.resolveOutboxQueueOwnerUserId(actions);
-    if (actions.length > 1) {
-      try {
-        const actionIds = ownerUserId
-          ? await this.actionQueue.enqueueManyDurablyForOwner(ownerUserId, actions)
-          : await this.actionQueue.enqueueManyDurably(actions);
-        if (
-          actionIds.length !== actions.length ||
-          actionIds.some(actionId => typeof actionId !== 'string' || actionId.length === 0)
-        ) {
-          this.reportDurableOutboxPreCommitFailure(projectId, actions[0], canPublishUi);
-          return false;
-        }
-        return true;
-      } catch (error) {
-        this.logger.error('ActionQueue bulk durable enqueue 异常，本地变更未提交', {
-          projectId,
-          actionCount: actions.length,
-          error,
-        });
-        this.reportDurableOutboxPreCommitFailure(projectId, actions[0], canPublishUi);
-        return false;
-      }
-    }
-    for (const action of actions) {
-      try {
-        const actionId = ownerUserId
-          ? await this.actionQueue.enqueueDurablyForOwner(ownerUserId, action)
-          : await this.actionQueue.enqueueDurably(action);
-        if (!actionId) {
-          this.reportDurableOutboxPreCommitFailure(projectId, action, canPublishUi);
-          return false;
-        }
-      } catch (error) {
-        this.logger.error('ActionQueue durable enqueue 异常，本地变更未提交', {
-          projectId,
-          entityType: action.entityType,
-          entityId: action.entityId,
-          error,
-        });
-        this.reportDurableOutboxPreCommitFailure(projectId, action, canPublishUi);
-        return false;
-      }
-    }
-
-    return true;
   }
 
   private resolveOutboxQueueOwnerUserId(actions: EnqueueParams[]): string | null {

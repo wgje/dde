@@ -1,4 +1,4 @@
-import { Component, ChangeDetectionStrategy, input, output, computed, inject, HostListener, ViewChild, ElementRef, signal } from '@angular/core';
+import { Component, ChangeDetectionStrategy, input, output, computed, inject, HostListener, ViewChild, ElementRef, signal, TemplateRef } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { UiStateService } from '../../../../services/ui-state.service';
 import { ProjectStateService } from '../../../../services/project-state.service';
@@ -19,14 +19,13 @@ import type { FlowRelationDisplayMode } from '../services/flow-diagram-config.se
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [CommonModule],
   template: `
-    <!-- 移动端顶部工具栏：侧边栏切换按钮 + 返回文本视图 -->
-    @if (uiState.isMobile()) {
-      <div class="absolute left-2 z-30 flex items-center gap-2 transition-all duration-200"
-           [style.top]="mobileTopPosition()">
+    <!-- Share the same navigation template with the drawer: its boundary owns positioning. -->
+    <ng-template #mobileNavigation>
+      <nav data-testid="flow-mobile-navigation" aria-label="流程图导航" class="flex items-center gap-2">
         <!-- 侧边栏/项目列表切换按钮 -->
         <button 
           (click)="toggleSidebar.emit()"
-          class="theme-toolbar-btn backdrop-blur rounded-lg shadow-sm border p-1.5 flex items-center"
+          class="theme-toolbar-btn backdrop-blur rounded-lg shadow-sm border min-h-11 min-w-11 justify-center px-2 flex items-center"
           title="打开项目列表">
           <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16" />
@@ -36,13 +35,18 @@ import type { FlowRelationDisplayMode } from '../services/flow-diagram-config.se
         <!-- 返回文本视图按钮 -->
         <button 
           (click)="goBackToText.emit()"
-          class="theme-toolbar-btn backdrop-blur rounded-lg shadow-sm border p-1.5 flex items-center gap-1"
+          class="theme-toolbar-btn backdrop-blur rounded-lg shadow-sm border min-h-11 min-w-11 justify-center px-2 flex items-center gap-1"
           title="返回文本视图">
           <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7" />
           </svg>
           <span class="text-[10px] font-medium">文本</span>
         </button>
+      </nav>
+    </ng-template>
+    @if (uiState.isMobile() && !uiState.isFlowDetailOpen()) {
+      <div class="absolute left-2 top-2 z-30 pointer-events-auto" style="left:max(0.5rem,env(safe-area-inset-left));top:max(0.5rem,env(safe-area-inset-top))">
+        <ng-container *ngTemplateOutlet="mobileNavigation" />
       </div>
     }
 
@@ -297,17 +301,8 @@ export class FlowToolbarComponent {
   readonly userSession = inject(UserSessionService);
   private readonly toast = inject(ToastService);
 
-  /**
-   * 基准高度：手机端 667px 设备上实测的最佳详情抽屉高度（转换为 vh），用于归一化
-   * 调色板高度为 80px 时：
-   * - 场景一（重新进入）: 24.73vh - 详情抽屉高度
-   * - 场景二（直接点击）: 8.5vh - 详情抽屉高度
-   * 工具栏top = 抽屉高度vh × 屏幕高度px
-   */
-  private static readonly MOBILE_BASE_HEIGHT_PX = 667;
-  private static readonly MOBILE_OPTIMAL_VH_REENTER = 24.73;
-  private static readonly MOBILE_OPTIMAL_VH_DIRECT = 8.5;
-  
+  @ViewChild('mobileNavigation', { static: true }) mobileNavigation!: TemplateRef<unknown>;
+
   @ViewChild('exportMenu') exportMenuRef!: ElementRef;
   
   // 输入
@@ -357,49 +352,8 @@ export class FlowToolbarComponent {
     }
   });
 
-  /** 当前视口高度（回退到基准高度） */
-  private viewportHeight(): number {
-    if (typeof window !== 'undefined') {
-      const visualHeight = window.visualViewport?.height ?? 0;
-      if (visualHeight > 0) {
-        return visualHeight;
-      }
-      if (window.innerHeight > 0) {
-        return window.innerHeight;
-      }
-    }
-    return FlowToolbarComponent.MOBILE_BASE_HEIGHT_PX;
-  }
+  readonly mobileBottomPosition = computed(() => '8px');
 
-  
-  // 计算移动端工具栏底部位置
-  // 抽屉在顶部，工具栏固定在底部
-  readonly mobileBottomPosition = computed(() => {
-    return '8px'; // 固定在底部
-  });
-  
-  // 计算移动端顶部按钮位置
-  // 当详情栏展开时，按钮紧贴抽屉底部边缘
-  readonly mobileTopPosition = computed(() => {
-    if (!this.uiState.isFlowDetailOpen()) {
-      return '8px'; // 详情栏关闭时，固定在顶部
-    }
-    
-    // 详情栏开启时，工具栏位置 = 抽屉高度的像素值
-    // 抽屉从顶部 top:0 向下延伸 height.vh，所以工具栏 top = 抽屉高度转px
-    const drawerVh = this.drawerHeightVh();
-    const vh = this.viewportHeight();
-    
-    // 如果传入的高度无效，使用场景二的默认最优值
-    if (!drawerVh || Number.isNaN(drawerVh)) {
-      return `${(FlowToolbarComponent.MOBILE_OPTIMAL_VH_DIRECT / 100) * vh}px`;
-    }
-    
-    // 将抽屉的 vh 高度转换为像素值，作为工具栏的 top 位置
-    // 这样无论屏幕高度如何，工具栏始终紧贴抽屉底部，保持相对位置一致
-    return `${(drawerVh / 100) * vh}px`;
-  });
-  
   toggleExportMenu() {
     this.isExportMenuOpen = !this.isExportMenuOpen;
   }

@@ -207,7 +207,7 @@ interface TrashChildCountIndex {
       <!-- 确认永久删除对话框 -->
       @if (confirmDeleteTask()) {
         <div class="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 backdrop-blur-sm animate-fade-in"
-             (click)="confirmDeleteTask.set(null)">
+             (click)="cancelPermanentDelete()">
           <div class="bg-white dark:bg-stone-900 rounded-xl shadow-2xl border border-stone-200 dark:border-stone-700 p-5 w-80 mx-4 animate-scale-in"
                (click)="$event.stopPropagation()">
             <div class="flex items-center gap-3 mb-3">
@@ -229,7 +229,7 @@ interface TrashChildCountIndex {
             </p>
             <div class="flex gap-2">
               <button 
-                (click)="confirmDeleteTask.set(null)"
+                (click)="cancelPermanentDelete()"
                 class="flex-1 px-3 py-2 bg-stone-100 dark:bg-stone-800 hover:bg-stone-200 dark:hover:bg-stone-700 text-stone-700 dark:text-stone-300 text-sm font-medium rounded-lg transition-all">
                 取消
               </button>
@@ -485,48 +485,133 @@ export class TrashModalComponent {
   /**
    * 恢复任务
    */
+  readonly pendingActionKeys = signal<ReadonlySet<string>>(new Set<string>());
+  private readonly pendingActionTokens = new Map<string, symbol>();
+  private readonly pendingResourceActions = new Map<string, symbol>();
+  readonly confirmDeleteKey = signal<string | null>(null);
+
+  private resourceActionKey(owner: ProjectUiOwner, resource: string): string {
+    return `${owner.projectId}\u0000${owner.generation}\u0000${resource}`;
+  }
+
+  private runOwnerAction(
+    keys: string | readonly string[],
+    owner: ProjectUiOwner,
+    canPublishUi: () => boolean,
+    action: () => Promise<void>,
+  ): Promise<void> {
+    const leaseKeys = (typeof keys === 'string' ? [keys] : keys)
+      .map(key => `${owner.projectId}\u0000${owner.generation}\u0000${key}`);
+    if (leaseKeys.some(key => this.pendingActionTokens.has(key))) return Promise.resolve();
+    const token = Symbol(leaseKeys[0]);
+    for (const key of leaseKeys) this.pendingActionTokens.set(key, token);
+    this.pendingActionKeys.update(current => new Set([...current, ...leaseKeys]));
+    return action().finally(() => {
+      for (const key of leaseKeys) {
+        if (this.pendingActionTokens.get(key) !== token) continue;
+        this.pendingActionTokens.delete(key);
+      }
+      this.pendingActionKeys.update(current => {
+        const next = new Set(current);
+        for (const key of leaseKeys) next.delete(key);
+        return next;
+      });
+    });
+  }
+
+  private runResourceAction(
+    owner: ProjectUiOwner,
+    resource: string,
+    canPublishUi: () => boolean,
+    action: () => Promise<void>,
+  ): Promise<void> {
+    const resourceKey = this.resourceActionKey(owner, resource);
+    if (this.pendingResourceActions.has(resourceKey)) return Promise.resolve();
+    const operation = Symbol(resourceKey);
+    this.pendingResourceActions.set(resourceKey, operation);
+    return this.runOwnerAction(`resource:${resource}`, owner, canPublishUi, action)
+      .finally(() => {
+        if (this.pendingResourceActions.get(resourceKey) === operation) {
+          this.pendingResourceActions.delete(resourceKey);
+        }
+      });
+  }
+
+  private isProjectBarrierPending(owner: ProjectUiOwner): boolean {
+    return this.pendingResourceActions.has(this.resourceActionKey(owner, 'trash'));
+  }
+
+  private confirmKeyFor(owner: ProjectUiOwner, task: Task): string {
+    return this.resourceActionKey(owner, `confirm:${task.id}`);
+  }
+
+  /**
+   * 恢复任务
+   */
   async restoreTask(task: Task): Promise<void> {
     const captured = this.captureOwner(task.id);
-    if (!captured) return;
-    if (!hasCompleteTrashDeletedTaskMeta(task.deletedMeta)) {
+    if (!captured || this.isProjectBarrierPending(captured.owner)) return;
+    if (!hasCompleteTrashDeletedTaskMeta(task.deletedMeta)
+      && this.projectState.activeProject()?.syncSource === 'local-only') {
       this.toast.warning(
         '无法恢复任务',
         '原始结构信息缺失，任务仍保留在回收站中。',
       );
       return;
     }
-    const restored = await this.taskOpsAdapter.restoreTask(task.id);
-    if (!this.isOwnerCurrent(captured.owner, captured.canPublishUi)) return;
-    if (restored) {
-      this.toast.success('已恢复', `任务 "${task.title}" 已恢复`);
-      return;
-    }
-    this.toast.warning('恢复失败', '任务恢复本地保存失败，请释放浏览器存储空间后重试');
+    await this.runResourceAction(captured.owner, `task:${task.id}`, captured.canPublishUi, async () => {
+      try {
+        const restored = await this.taskOpsAdapter.restoreTask(task.id);
+        if (!this.isOwnerCurrent(captured.owner, captured.canPublishUi)) return;
+        if (restored) {
+          this.toast.success('已恢复', `任务 "${task.title}" 已恢复`);
+          return;
+        }
+        this.toast.warning('恢复失败', '任务恢复本地保存失败，请释放浏览器存储空间后重试');
+      } catch {
+        if (!this.isOwnerCurrent(captured.owner, captured.canPublishUi)) return;
+        this.toast.warning('恢复失败', '任务恢复本地保存失败，请释放浏览器存储空间后重试');
+      }
+    });
   }
-  
+
   /**
    * 取消归档任务
    */
   async unarchiveTask(task: Task): Promise<void> {
     const captured = this.captureOwner(task.id);
-    if (!captured) return;
-    const restored = await this.taskOpsAdapter.updateTaskStatus(task.id, 'active', captured.owner.projectId);
-    if (!this.isOwnerCurrent(captured.owner, captured.canPublishUi)) return;
-    if (restored) {
-      this.toast.success('已取消归档', `任务 "${task.title}" 已恢复到主视图`);
-      return;
-    }
-    this.toast.warning('取消归档失败', '任务状态本地保存失败，请释放浏览器存储空间后重试');
+    if (!captured || this.isProjectBarrierPending(captured.owner)) return;
+    await this.runResourceAction(captured.owner, `task:${task.id}`, captured.canPublishUi, async () => {
+      try {
+        const restored = await this.taskOpsAdapter.updateTaskStatus(task.id, 'active', captured.owner.projectId);
+        if (!this.isOwnerCurrent(captured.owner, captured.canPublishUi)) return;
+        if (restored) {
+          this.toast.success('已取消归档', `任务 "${task.title}" 已恢复到主视图`);
+          return;
+        }
+        this.toast.warning('取消归档失败', '任务状态本地保存失败，请释放浏览器存储空间后重试');
+      } catch {
+        if (!this.isOwnerCurrent(captured.owner, captured.canPublishUi)) return;
+        this.toast.warning('取消归档失败', '任务状态本地保存失败，请释放浏览器存储空间后重试');
+      }
+    });
   }
-  
+
   /**
    * 确认永久删除
    */
   confirmPermanentDelete(task: Task) {
-    if (!this.captureOwner(task.id)) return;
+    const captured = this.captureOwner(task.id);
+    if (!captured) return;
+    this.confirmDeleteKey.set(this.confirmKeyFor(captured.owner, task));
     this.confirmDeleteTask.set(task);
   }
-  
+
+  cancelPermanentDelete(): void {
+    this.confirmDeleteTask.set(null);
+    this.confirmDeleteKey.set(null);
+  }
+
   /**
    * 执行永久删除
    */
@@ -534,23 +619,37 @@ export class TrashModalComponent {
     const task = this.confirmDeleteTask();
     if (!task) return;
     const captured = this.captureOwner(task.id);
-    if (!captured) return;
-    const canPublishUi = () => this.isOwnerCurrent(captured.owner, captured.canPublishUi);
-    const outcome = await this.taskOpsAdapter.permanentlyDeleteTaskWithOutcome(task.id, canPublishUi);
-    if (!canPublishUi()) return;
-    switch (outcome.status) {
-      case 'success':
-        this.toast.success('已删除', `任务 "${task.title}" 已永久删除`);
-        this.confirmDeleteTask.set(null);
-        return;
-      case 'blocked':
-        return;
-      case 'operation-failure':
+    if (!captured || this.isProjectBarrierPending(captured.owner)) return;
+    const confirmKey = this.confirmDeleteKey() ?? this.confirmKeyFor(captured.owner, task);
+    await this.runResourceAction(captured.owner, `task:${task.id}`, captured.canPublishUi, async () => {
+      const canPublishUi = () => this.isOwnerCurrent(captured.owner, captured.canPublishUi);
+      try {
+        const outcome = await this.taskOpsAdapter.permanentlyDeleteTaskWithOutcome(task.id, canPublishUi);
+        if (!canPublishUi()) return;
+        switch (outcome.status) {
+          case 'success':
+            this.toast.success('已删除', `任务 "${task.title}" 已永久删除`);
+            const visibleConfirmTask = this.confirmDeleteTask();
+            const visibleConfirmKey = this.confirmDeleteKey()
+              ?? (visibleConfirmTask ? this.confirmKeyFor(captured.owner, visibleConfirmTask) : null);
+            if (visibleConfirmKey === confirmKey) {
+              this.confirmDeleteTask.set(null);
+              this.confirmDeleteKey.set(null);
+            }
+            return;
+          case 'blocked':
+            return;
+          case 'operation-failure':
+            this.toast.warning('永久删除未完成', '任务仍保留在回收站中，请稍后重试。');
+            return;
+        }
+      } catch {
+        if (!canPublishUi()) return;
         this.toast.warning('永久删除未完成', '任务仍保留在回收站中，请稍后重试。');
-        return;
-    }
+      }
+    });
   }
-  
+
   /**
    * 确认清空回收站
    */
@@ -558,19 +657,28 @@ export class TrashModalComponent {
     if (!this.captureOwner()) return;
     this.showEmptyConfirm.set(true);
   }
-  
+
   /**
    * 执行清空回收站
    */
   async executeEmptyTrash(): Promise<void> {
     const captured = this.captureOwner();
     if (!captured) return;
-    const canPublishUi = () => this.isOwnerCurrent(captured.owner, captured.canPublishUi);
-    const emptied = await this.taskOpsAdapter.emptyTrash(canPublishUi);
-    if (!canPublishUi()) return;
-    if (emptied) {
-      this.showEmptyConfirm.set(false);
-      this.toast.success('已清空', '回收站已清空');
-    }
+    await this.runResourceAction(captured.owner, 'trash', captured.canPublishUi, async () => {
+      const canPublishUi = () => this.isOwnerCurrent(captured.owner, captured.canPublishUi);
+      try {
+        const emptied = await this.taskOpsAdapter.emptyTrash(canPublishUi);
+        if (!canPublishUi()) return;
+        if (emptied) {
+          this.showEmptyConfirm.set(false);
+          this.toast.success('已清空', '回收站已清空');
+          return;
+        }
+        this.toast.warning('清空未完成', '回收站内容仍保留，请稍后重试。');
+      } catch {
+        if (!canPublishUi()) return;
+        this.toast.warning('清空未完成', '回收站内容仍保留，请稍后重试。');
+      }
+    });
   }
 }

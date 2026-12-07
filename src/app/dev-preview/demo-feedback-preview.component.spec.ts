@@ -1,3 +1,4 @@
+import {By} from '@angular/platform-browser';
 import {TestBed} from '@angular/core/testing';
 import {afterEach,describe,expect,it,vi} from 'vitest';
 import {DemoFeedbackPreviewComponent} from './demo-feedback-preview.component';
@@ -6,7 +7,7 @@ import {PwaInstallPromptBannerComponent} from '../shared/components/pwa-install-
 async function render(state:string){for(const [type,names]of [[SyncStatusComponent,['compact','embedded']],[PwaInstallPromptBannerComponent,['top']]]as Array<[unknown,string[]]>){const d=(type as {ɵcmp:{inputs:Record<string,unknown>}}).ɵcmp;d.inputs={...d.inputs};for(const n of names)d.inputs[n]=[n,1,null];}await TestBed.configureTestingModule({imports:[DemoFeedbackPreviewComponent]}).compileComponents();const f=TestBed.createComponent(DemoFeedbackPreviewComponent);f.componentRef.setInput('state',state);f.detectChanges();if(!state.startsWith('parking')) await f.whenStable();f.detectChanges();return f;}
 describe('real feedback safe fixtures',()=>{
  afterEach(()=>{vi.restoreAllMocks();TestBed.resetTestingModule();});
- it.each(['sync','sync-expired','sync-paused','sync-restored','sync-frozen','sync-review','sync-review-embedded','sync-exported','sync-compact','toast','toast-info','pwa','parking-reminder','parking-eviction'])('mounts ready %s without actual remote services',async state=>{const f=await render(state);expect(f.nativeElement.querySelector('[data-testid=demo-feedback-preview]')).toBeTruthy();expect(f.nativeElement.textContent.trim().length).toBeGreaterThan(0);f.destroy();});
+ it.each(['sync','sync-expired','sync-paused','sync-upgrade-required','sync-restored','sync-frozen','sync-review','sync-review-embedded','sync-exported','sync-compact','toast','toast-info','pwa','parking-reminder','parking-eviction'])('mounts ready %s without actual remote services',async state=>{const f=await render(state);expect(f.nativeElement.querySelector('[data-testid=demo-feedback-preview]')).toBeTruthy();expect(f.nativeElement.textContent.trim().length).toBeGreaterThan(0);f.destroy();});
  it.each(['sync-expired','sync-paused'])('renders retained account and honest session status in %s',async state=>{
   const f=await render(state);const text=f.nativeElement.textContent as string;
   expect(f.componentInstance.memory.currentUserId()).toBe('preview-user');
@@ -26,17 +27,27 @@ describe('real feedback safe fixtures',()=>{
   expect(text).toContain(state==='sync-frozen'?'队列持久化状态尚未确认':'3 个旧版离线同步项待核对');
   if(state==='sync-frozen') { expect(text).toContain('持久化状态尚未确认');
   expect(text).not.toContain('关闭页面可能丢失'); expect(text).not.toContain('storage_failure'); }
-  expect(text).toContain('导出安全包');
+  expect(text).toContain('完整恢复包');
   f.destroy();
  });
+ it('upgrade-required sync state exposes one safe update action without refreshing',async()=>{const f=await render('sync-upgrade-required');const text=f.nativeElement.textContent as string;expect(text).not.toContain('登录后继续');expect(text).not.toContain('云同步暂停');expect(text).toContain('需要更新应用');const cta=f.nativeElement.querySelector('[data-testid=sync-update-required-cta]') as HTMLButtonElement;expect(cta).toBeTruthy();cta.click();await f.whenStable();f.detectChanges();expect(f.componentInstance.memory.result()).toContain('安全更新入口');f.destroy();});
  it('safety export acts only on memory and result link does not execute an export',async()=>{
   const f=await render('sync-review');
   const network=vi.spyOn(globalThis,'fetch');
-  const button=Array.from(f.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>).find(b=>b.textContent?.includes('导出安全包'))!;
+  const button=Array.from(f.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>).find(b=>b.textContent?.includes('完整恢复包'))!;
   expect(button).toBeTruthy();button.click();await f.whenStable();f.detectChanges();
-  expect(f.nativeElement.textContent).toContain('安全包导出已模拟');
+  expect(f.nativeElement.textContent).toContain('完整恢复包已模拟');
   expect(network).not.toHaveBeenCalled();f.destroy();TestBed.resetTestingModule();
   const result=await render('sync-exported');
   expect(result.nativeElement.textContent).toContain('未读取真实数据或下载文件');result.destroy();
  });
+ it.each(['sync','sync-compact','sync-upgrade-required','toast','toast-info','update-ready','update-applied','pwa','parking-reminder','parking-eviction'])('mounts ready %s without actual remote services',async state=>{const f=await render(state);expect(f.nativeElement.querySelector('[data-testid=demo-feedback-preview]')).toBeTruthy();expect(f.nativeElement.textContent.trim().length).toBeGreaterThan(0);f.destroy();});
+ it('real update action stays in memory and fresh ready resets',async()=>{const fetchSpy=vi.spyOn(globalThis,'fetch');const setItemSpy=vi.spyOn(Storage.prototype,'setItem');const f=await render('update-ready');const button=Array.from(f.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>).find(b=>b.textContent?.includes('立即刷新'));expect(button).toBeTruthy();button!.click();await f.whenStable();f.detectChanges();expect(f.componentInstance.memory.result()).toContain('新版本已应用');expect(f.nativeElement.textContent).not.toContain('立即刷新');expect(fetchSpy).not.toHaveBeenCalled();expect(setItemSpy).not.toHaveBeenCalled();f.componentInstance.memory.reset('update-ready');f.detectChanges();expect(f.componentInstance.memory.result()).toBe('');expect(f.nativeElement.textContent).toContain('立即刷新');f.destroy();});
+ it('applied update result is ready without executing an action',async()=>{const f=await render('update-applied');expect(f.nativeElement.textContent).toContain('新版本已应用');expect(f.nativeElement.textContent).not.toContain('立即刷新');f.destroy();});
+ it('real install button only executes the memory prompt',async()=>{const f=await render('pwa');const network=vi.spyOn(globalThis,'fetch');const button=Array.from(f.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>).find(b=>b.textContent?.includes('安装应用'));expect(button).toBeTruthy();button!.click();await f.whenStable();f.detectChanges();expect(f.componentInstance.memory.promptVisible()).toBe(false);expect(network).not.toHaveBeenCalled();f.destroy();});
+ it('real parking action updates only the memory reminder result',async()=>{const f=await render('parking-reminder');const button=Array.from(f.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>).find(b=>b.textContent?.includes('切换到此任务'));expect(button).toBeTruthy();button!.click();await Promise.resolve();await Promise.resolve();f.detectChanges();expect(f.componentInstance.memory.result()).toContain('虚拟任务');f.destroy();});
+ it('real toast action changes virtual result and dismisses',async()=>{const f=await render('toast');const button=Array.from(f.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>).find(b=>b.textContent?.includes('查看结果'));expect(button).toBeTruthy();button!.click();await f.whenStable();f.detectChanges();expect(f.componentInstance.memory.messages()).toHaveLength(0);expect(f.componentInstance.memory.result()).toContain('虚拟结果');f.destroy();});
+ it('sync failed-row action passes complete selected evidence to the real component',async()=>{const f=await render('sync-failures');const component=f.debugElement.query(By.directive(SyncStatusComponent)).componentInstance as SyncStatusComponent;expect(component.showDeadLetters()).toBe(true);f.detectChanges();const selected=f.componentInstance.memory.deadLetterQueue()[0];const dismiss=vi.spyOn(f.componentInstance.memory,'dismissDeadLetter');const button=Array.from(f.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>).find(b=>b.textContent?.trim()==='忽略'||b.title==='忽略'||b.title==='放弃');expect(button).toBeTruthy();button!.click();await f.whenStable();f.detectChanges();expect(dismiss).toHaveBeenCalledWith(selected.action.id,selected);expect(f.componentInstance.memory.deadLetterSize()).toBe(0);f.destroy();});
+ it('sync result state mounts without performing an action',async()=>{const f=await render('sync-cleared');expect(f.componentInstance.memory.deadLetterSize()).toBe(0);expect(f.debugElement.query(By.directive(SyncStatusComponent))).toBeTruthy();f.destroy();});
+
 });

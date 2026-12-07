@@ -2,7 +2,6 @@ import { TestBed } from '@angular/core/testing';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-
 import { TextTaskCardComponent } from './text-task-card.component';
 import { DockEngineService } from '../../../../services/dock-engine.service';
 import { ProjectStateService } from '../../../../services/project-state.service';
@@ -16,23 +15,21 @@ import { TextViewTaskOpsService } from '../services/text-view-task-ops.service';
 import type { Task } from '../../../../models';
 import { KnowledgeAnchorComponent } from '../../../shared/components/knowledge-anchor/knowledge-anchor.component';
 import { KnowledgeAnchorStubComponent } from '../../../../tests/stubs/knowledge-anchor.stub';
-
 describe('TextTaskCardComponent', () => {
   const mockDockEngine = {
     dockedTaskIds: vi.fn(() => new Set<string>()),
     focusingEntry: vi.fn(() => null),
   };
-
   const mockProjectState = {
     compressDisplayId: vi.fn((displayId: string) => displayId),
     activeProjectId: vi.fn(() => null),
     getTask: vi.fn(() => null),
+    captureActiveProjectOwner: vi.fn(() => ({ projectId: 'project-1', generation: 1 })),
+    isActiveProjectOwnerCurrent: vi.fn(() => true)
   };
-
   const mockLogger = {
     warn: vi.fn(),
   };
-
   const mockTaskAdapter = {
     updateTaskTitle: vi.fn(),
     updateTaskContent: vi.fn(),
@@ -42,32 +39,26 @@ describe('TextTaskCardComponent', () => {
     updateTaskCognitiveLoad: vi.fn(),
     updateTaskAttachments: vi.fn(),
   };
-
   const mockChangeTracker = {
     lockTaskField: vi.fn(),
     unlockTaskField: vi.fn(),
   };
-
   const mockUiState = {
     markEditing: vi.fn(),
   };
-
   const mockAttachmentService = {
     uploadFile: vi.fn(),
     markAsDeleted: vi.fn(),
   };
-
   const mockToast = {
     info: vi.fn(),
     warning: vi.fn(),
     success: vi.fn(),
     error: vi.fn(),
   };
-
   const mockTextViewOps = {
     armContainerClickGuard: vi.fn(),
   };
-
   const createTask = (overrides: Partial<Task> = {}): Task => ({
     id: 'task-1',
     title: '购置零件',
@@ -90,7 +81,6 @@ describe('TextTaskCardComponent', () => {
     displayId: '1,a',
     ...overrides,
   });
-
   const createComponent = (selected: boolean) => {
     const component = TestBed.runInInjectionContext(() => new TextTaskCardComponent()) as unknown as {
       task: () => Task;
@@ -106,7 +96,6 @@ describe('TextTaskCardComponent', () => {
       onCardClick: (event: Event) => void;
       select: { emit: ReturnType<typeof vi.fn> };
     };
-
     component.task = () => createTask();
     component.isMobile = () => false;
     component.isSelected = () => selected;
@@ -117,11 +106,9 @@ describe('TextTaskCardComponent', () => {
     component.stageNumber = () => 1;
     return component;
   };
-
   beforeEach(async () => {
     vi.clearAllMocks();
     mockProjectState.getTask.mockReturnValue(null);
-
     await TestBed.configureTestingModule({
       imports: [TextTaskCardComponent],
       providers: [
@@ -142,19 +129,15 @@ describe('TextTaskCardComponent', () => {
       })
       .compileComponents();
   });
-
   afterEach(() => {
     document.body
       .querySelectorAll('[data-testid="text-task-sidecar-preview"]')
       .forEach(element => element.remove());
   });
-
   it('should keep virtual list containment for collapsed cards', () => {
     const component = createComponent(false);
-
     expect(component.cardClasses['virtual-list-item']).toBe(true);
   });
-
   it('should expose derived sidecar badges for collapsed task previews', () => {
     const component = createComponent(false) as unknown as {
       task: () => Task;
@@ -175,21 +158,16 @@ describe('TextTaskCardComponent', () => {
       outgoing: [{ targetId: 'task-2' }],
       incoming: [{ sourceId: 'task-3' }],
     });
-
     expect(component.sidecarSummary().badges.map(badge => badge.label)).toEqual([
       '风险1',
-      '等待10m',
-      '高负荷',
       '需联调',
     ]);
   });
-
   it('should use a project-styled floating sidecar preview window', () => {
     const source = readFileSync(
       join(process.cwd(), 'src/app/features/text/components/text-task-card.component.ts'),
       'utf-8',
     );
-
     expect(source).toContain('data-testid="text-task-sidecar-trigger"');
     expect(source).toContain('[attr.aria-describedby]="sidecarPreviewDescriptionId()"');
     expect(source).toContain('role="tooltip"');
@@ -212,7 +190,6 @@ describe('TextTaskCardComponent', () => {
     expect(source).not.toContain('.text-task-sidecar-trigger:hover .text-task-sidecar-popover');
     expect(source).not.toContain('.text-task-card:hover .text-task-sidecar-popover');
   });
-
   it('should expose sidecar preview lines as an accessible button description', () => {
     const component = createComponent(false) as unknown as {
       task: () => Task;
@@ -221,12 +198,10 @@ describe('TextTaskCardComponent', () => {
       sidecarPreviewDescriptionText: () => string;
     };
     component.task = () => createTask({ id: 'task:with spaces' });
-    component.sidecarPreviewLines = () => ['等待：10 分钟', '高负荷'];
-
+    component.sidecarPreviewLines = () => ['注意1：确认接口', '资料：2 个'];
     expect(component.sidecarPreviewDescriptionId()).toBe('text-task-sidecar-description-task_with_spaces');
-    expect(component.sidecarPreviewDescriptionText()).toBe('任务僚机摘要：等待：10 分钟；高负荷');
+    expect(component.sidecarPreviewDescriptionText()).toBe('任务僚机摘要：注意1：确认接口；资料：2 个');
   });
-
   it('should place the sidecar preview in viewport space to avoid clipping by scroll containers', () => {
     const component = createComponent(false) as unknown as {
       sidecarPreviewLines: () => string[];
@@ -238,9 +213,7 @@ describe('TextTaskCardComponent', () => {
     Object.defineProperty(trigger, 'getBoundingClientRect', {
       value: () => ({ left: 100, right: 140, top: 200, height: 18, width: 40, bottom: 218, x: 100, y: 200, toJSON: () => ({}) }),
     });
-
     component.showSidecarPreview({ currentTarget: trigger } as unknown as Event);
-
     const preview = document.body.querySelector('[data-testid="text-task-sidecar-preview"]') as HTMLElement | null;
     expect(preview).not.toBeNull();
     expect(preview?.getAttribute('role')).toBe('tooltip');
@@ -248,11 +221,9 @@ describe('TextTaskCardComponent', () => {
     expect(preview?.style.position).toBe('fixed');
     expect(preview?.style.left).toBe('148px');
     expect(preview?.textContent).toContain('注意2：更多内容');
-
     component.hideSidecarPreview();
     expect(document.body.querySelector('[data-testid="text-task-sidecar-preview"]')).toBeNull();
   });
-
   it('should toggle the floating sidecar preview from the trigger click on mobile', () => {
     const component = createComponent(false) as unknown as {
       task: () => Task;
@@ -260,7 +231,7 @@ describe('TextTaskCardComponent', () => {
       onSidecarTriggerClick: (event: Event) => void;
     };
     component.task = () => createTask({ wait_minutes: 10 });
-    component.sidecarPreviewLines = () => ['等待：10 分钟'];
+    component.sidecarPreviewLines = () => ['注意1：确认接口'];
     const trigger = document.createElement('button');
     Object.defineProperty(trigger, 'getBoundingClientRect', {
       value: () => ({ left: 100, right: 140, top: 200, height: 18, width: 40, bottom: 218, x: 100, y: 200, toJSON: () => ({}) }),
@@ -274,21 +245,16 @@ describe('TextTaskCardComponent', () => {
       stopPropagation,
       preventDefault,
     } as unknown as Event;
-
     component.onSidecarTriggerClick(event);
-
     const preview = document.body.querySelector('[data-testid="text-task-sidecar-preview"]') as HTMLElement | null;
     expect(preview).not.toBeNull();
     expect(preview?.dataset['pinned']).toBe('true');
-    expect(preview?.textContent).toContain('等待：10 分钟');
+    expect(preview?.textContent).toContain('注意1：确认接口');
     expect(stopPropagation).toHaveBeenCalledTimes(1);
     expect(preventDefault).toHaveBeenCalledTimes(1);
-
     component.onSidecarTriggerClick(event);
-
     expect(document.body.querySelector('[data-testid="text-task-sidecar-preview"]')).toBeNull();
   });
-
   it('should remove the floating sidecar preview when sidecar signals disappear', () => {
     const component = createComponent(false) as unknown as {
       task: () => Task;
@@ -297,12 +263,11 @@ describe('TextTaskCardComponent', () => {
       syncSidecarPreviewWithSummary: () => void;
     };
     component.task = () => createTask({ wait_minutes: 10 });
-    component.sidecarPreviewLines = () => ['等待：10 分钟'];
+    component.sidecarPreviewLines = () => ['注意1：确认接口'];
     const trigger = document.createElement('button');
     Object.defineProperty(trigger, 'getBoundingClientRect', {
       value: () => ({ left: 100, right: 140, top: 200, height: 18, width: 40, bottom: 218, x: 100, y: 200, toJSON: () => ({}) }),
     });
-
     component.onSidecarTriggerClick({
       cancelable: true,
       currentTarget: trigger,
@@ -311,32 +276,24 @@ describe('TextTaskCardComponent', () => {
       preventDefault: vi.fn(),
     } as unknown as Event);
     expect(document.body.querySelector('[data-testid="text-task-sidecar-preview"]')).not.toBeNull();
-
     component.task = () => createTask({ wait_minutes: null, tags: [] });
     component.sidecarPreviewLines = () => [];
     component.syncSidecarPreviewWithSummary();
-
     expect(document.body.querySelector('[data-testid="text-task-sidecar-preview"]')).toBeNull();
   });
-
   it('should opt out of virtual list containment once the card is expanded', () => {
     const component = createComponent(true);
-
     expect(component.cardClasses['virtual-list-item']).toBe(false);
   });
-
   it('should emit select on repeated desktop clicks when the card is unselected again', () => {
     const component = createComponent(false);
     const stopPropagation = vi.fn();
     const emitSpy = vi.spyOn(component.select, 'emit');
-
     component.onCardClick({ stopPropagation } as unknown as Event);
     component.onCardClick({ stopPropagation } as unknown as Event);
-
     expect(emitSpy).toHaveBeenCalledTimes(2);
     expect(stopPropagation).toHaveBeenCalledTimes(2);
   });
-
   it('should clear selection and still keep button-contained svg clicks non-selecting', () => {
     const component = createComponent(false) as unknown as {
       onCardClick: (event: Event) => void;
@@ -345,7 +302,6 @@ describe('TextTaskCardComponent', () => {
     const button = document.createElement('button');
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     button.appendChild(svg);
-
     const stopPropagation = vi.fn();
     const emitSpy = vi.spyOn(component.select, 'emit');
     const removeAllRanges = vi.fn();
@@ -355,10 +311,8 @@ describe('TextTaskCardComponent', () => {
       isCollapsed: false,
       removeAllRanges,
     } as unknown as Selection);
-
     try {
       component.onCardClick({ target: svg, stopPropagation } as unknown as Event);
-
       expect(removeAllRanges).not.toHaveBeenCalled();
       expect(emitSpy).not.toHaveBeenCalled();
       expect(stopPropagation).toHaveBeenCalledTimes(1);
@@ -366,7 +320,6 @@ describe('TextTaskCardComponent', () => {
       getSelectionSpy.mockRestore();
     }
   });
-
   it('should ignore a late click when the task input is no longer available', () => {
     const component = createComponent(false) as unknown as {
       task: () => Task;
@@ -378,22 +331,17 @@ describe('TextTaskCardComponent', () => {
     component.task = () => {
       throw new Error('task missing');
     };
-
     expect(() => component.onCardClick({ stopPropagation } as unknown as Event)).not.toThrow();
     expect(emitSpy).not.toHaveBeenCalled();
     expect(stopPropagation).toHaveBeenCalledTimes(1);
   });
-
   it('should arm the container click guard when a selected card receives a primary pointer down', () => {
     const component = createComponent(true) as unknown as {
       onCardPointerDown: (event: PointerEvent) => void;
     };
-
     component.onCardPointerDown({ button: 0, isPrimary: true } as unknown as PointerEvent);
-
     expect(mockTextViewOps.armContainerClickGuard).toHaveBeenCalledTimes(1);
   });
-
   it('should ignore mobile body touch starts so stage scrolling keeps priority', () => {
     const component = createComponent(false) as unknown as {
       isMobile: () => boolean;
@@ -402,22 +350,17 @@ describe('TextTaskCardComponent', () => {
     };
     const emitSpy = vi.spyOn(component.touchStart, 'emit');
     component.isMobile = () => true;
-
     component.onTouchStart({} as TouchEvent);
-
     expect(emitSpy).not.toHaveBeenCalled();
   });
-
   it('should keep the mobile drag handle visible for selected cards', () => {
     const component = createComponent(true) as unknown as {
       isMobile: () => boolean;
       showMobileDragHandle: () => boolean;
     };
     component.isMobile = () => true;
-
     expect(component.showMobileDragHandle()).toBe(true);
   });
-
   it('should emit mobile drag start only from the explicit handle touch', () => {
     const component = createComponent(false) as unknown as {
       isMobile: () => boolean;
@@ -433,9 +376,7 @@ describe('TextTaskCardComponent', () => {
       preventDefault,
     } as unknown as TouchEvent;
     component.isMobile = () => true;
-
     component.onDragHandleTouchStart(event);
-
     expect(preventDefault).toHaveBeenCalledTimes(1);
     expect(stopPropagation).toHaveBeenCalledTimes(1);
     expect(emitSpy).toHaveBeenCalledWith({
@@ -444,7 +385,6 @@ describe('TextTaskCardComponent', () => {
       gestureMode: 'handle',
     });
   });
-
   it('should allow selected mobile cards to start dragging from the explicit handle', () => {
     const component = createComponent(true) as unknown as {
       isMobile: () => boolean;
@@ -460,9 +400,7 @@ describe('TextTaskCardComponent', () => {
       preventDefault,
     } as unknown as TouchEvent;
     component.isMobile = () => true;
-
     component.onDragHandleTouchStart(event);
-
     expect(preventDefault).toHaveBeenCalledTimes(1);
     expect(stopPropagation).toHaveBeenCalledTimes(1);
     expect(emitSpy).toHaveBeenCalledWith({
@@ -471,7 +409,6 @@ describe('TextTaskCardComponent', () => {
       gestureMode: 'handle',
     });
   });
-
   it('should not emit select when clicking an anchor inside the card', () => {
     const component = createComponent(false) as unknown as {
       onCardClick: (event: Event) => void;
@@ -480,13 +417,10 @@ describe('TextTaskCardComponent', () => {
     const anchor = document.createElement('a');
     const stopPropagation = vi.fn();
     const emitSpy = vi.spyOn(component.select, 'emit');
-
     component.onCardClick({ target: anchor, stopPropagation } as unknown as Event);
-
     expect(emitSpy).not.toHaveBeenCalled();
     expect(stopPropagation).toHaveBeenCalledTimes(1);
   });
-
   it('should emit openLinkedTask when collapsed preview task link is clicked', () => {
     const component = createComponent(false) as unknown as {
       onContentPreviewClick: (event: MouseEvent) => void;
@@ -500,13 +434,10 @@ describe('TextTaskCardComponent', () => {
     const stopPropagation = vi.fn();
     const preventDefault = vi.fn();
     const event = { target: anchor, stopPropagation, preventDefault } as unknown as MouseEvent;
-
     component.onContentPreviewClick(event);
-
     expect(preventDefault).toHaveBeenCalledTimes(1);
     expect(emitSpy).toHaveBeenCalledWith({ taskId: 'linked-task', event });
   });
-
   it('should prevent blocked link clicks inside collapsed preview', () => {
     const component = createComponent(false) as unknown as {
       onContentPreviewClick: (event: MouseEvent) => void;
@@ -518,14 +449,11 @@ describe('TextTaskCardComponent', () => {
     anchor.setAttribute('data-link-kind', 'blocked');
     const stopPropagation = vi.fn();
     const preventDefault = vi.fn();
-
     component.onContentPreviewClick({ target: anchor, stopPropagation, preventDefault } as unknown as MouseEvent);
-
     expect(stopPropagation).toHaveBeenCalledTimes(1);
     expect(preventDefault).toHaveBeenCalledTimes(1);
     expect(emitSpy).not.toHaveBeenCalled();
   });
-
   it('should handle local links inside collapsed preview without selecting the card', async () => {
     const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
     const writeText = vi.fn().mockResolvedValue(undefined);
@@ -534,7 +462,6 @@ describe('TextTaskCardComponent', () => {
       configurable: true,
       value: { writeText },
     });
-
     try {
       const component = createComponent(false) as unknown as {
         onContentPreviewClick: (event: MouseEvent) => void;
@@ -547,10 +474,8 @@ describe('TextTaskCardComponent', () => {
       anchor.setAttribute('data-local-link-path', 'C:\\Docs\\Plan.md');
       const stopPropagation = vi.fn();
       const preventDefault = vi.fn();
-
       component.onContentPreviewClick({ target: anchor, stopPropagation, preventDefault } as unknown as MouseEvent);
       await Promise.resolve();
-
       expect(stopPropagation).toHaveBeenCalledTimes(1);
       expect(preventDefault).toHaveBeenCalledTimes(1);
       expect(emitSpy).not.toHaveBeenCalled();
@@ -564,6 +489,16 @@ describe('TextTaskCardComponent', () => {
         Reflect.deleteProperty(navigator as object, 'clipboard');
       }
     }
+  });
+  it('does not let another card reset an active continuity session', () => {
+    const component = createComponent(false) as unknown as {
+      task: () => Task;
+      ngOnInit: () => void;
+      editorPreview: () => boolean;
+    };
+    component.task = () => createTask({ id: 'unrelated-card-task' });
+    component.ngOnInit();
+    expect(component.editorPreview()).toBe(true);
   });
   it('reports all actual task status labels, including archived', () => {
     const card = TestBed.runInInjectionContext(() => new TextTaskCardComponent());

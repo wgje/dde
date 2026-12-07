@@ -737,7 +737,7 @@
         var supabaseUrl = 'https://your-project.supabase.co';
         var supabaseAnonKey = 'YOUR_SUPABASE_ANON_KEY';
         if (supabaseUrl === 'https://your-project.supabase.co' || supabaseAnonKey === 'YOUR_SUPABASE_ANON_KEY') return;
-        var headers = { 'apikey': supabaseAnonKey, 'Authorization': 'Bearer ' + authToken, 'Content-Type': 'application/json' };
+        var headers = { 'apikey': supabaseAnonKey, 'Authorization': 'Bearer ' + authToken, 'Content-Type': 'application/json', 'x-nanoflow-connection-identity': '2' };
         var baseUrl = supabaseUrl + '/rest/v1';
         fetch(baseUrl + '/rpc/get_server_time', { method: 'POST', headers: headers })
           .then(function(r) { if (!r.ok) return null; return r.json(); })

@@ -858,6 +858,84 @@ describe('ActionQueueStorageService', () => {
     mockToastService,
   });
 
+  describe('upgrade-required durable replay retention', () => {
+    async function seedDurableAction() {
+      const action = createMockAction({ retryCount: LOCAL_QUEUE_CONFIG.MAX_RETRIES + 1,
+        payload: { projectId: 'proj-1', sourceUserId: 'user-a',
+          task: { id: 'task-1', title: 'Original pending edit', content: 'Original content' } as never } });
+      await service.persistQueueSnapshotForOwner('user-a', [action]);
+      service.loadQueueFromStorage();
+      await flushQueueBackupRestore();
+      expect(ctx.pendingActions()).toEqual([action]);
+      return action;
+    }
+
+    it('persists an upgrade pause past the retry limit without changing owner, action or payload identity', async () => {
+      const action = await seedDurableAction();
+      expect(await service.handleRetryDurably(action, { code: 'P0001', message: 'UPGRADE_REQUIRED' })).toBe('retry');
+      const pending = await service.loadQueueSnapshotForOwner('user-a');
+      expect(pending).toHaveLength(1);
+      expect(pending?.[0]).toMatchObject({ id: action.id, operationId: action.operationId,
+        retryCount: action.retryCount, payload: action.payload, errorType: 'deferred', syncState: 'retry_scheduled' });
+      expect(service.deadLetterQueue()).toEqual([]);
+      expect(ctx.dequeue).not.toHaveBeenCalled();
+      service.loadQueueFromStorage();
+      await flushQueueBackupRestore();
+      expect(ctx.pendingActions()[0]).toMatchObject({ id: action.id, operationId: action.operationId,
+        retryCount: action.retryCount, payload: action.payload, errorType: 'deferred' });
+    });
+
+    it('durably pauses through the snapshot fallback when the IndexedDB mutation attempt fails', async () => {
+      const action = await seedDurableAction();
+      mockQueueBackupService.updateQueue.mockRejectedValueOnce(new Error('synthetic IDB mutation failure'));
+      expect(await service.handleRetryDurably(action, { code: 'P0001', message: 'UPGRADE_REQUIRED' }))
+        .toBe('retry');
+      const mirror = JSON.parse(localStorage.getItem(`${LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY}.user-a`)!);
+      expect(mirror).toHaveLength(1);
+      expect(mirror[0]).toMatchObject({ id: action.id, operationId: action.operationId,
+        retryCount: action.retryCount, payload: action.payload, errorType: 'deferred' });
+      expect(ctx.pendingActions()).toEqual(mirror);
+      expect(service.deadLetterQueue()).toEqual([]);
+      expect(ctx.dequeue).not.toHaveBeenCalled();
+    });
+
+    it('does not treat a written local mirror as durable authority when both IndexedDB attempts fail', async () => {
+      const action = await seedDurableAction();
+      mockQueueBackupService.updateQueue.mockRejectedValueOnce(new Error('synthetic IDB mutation failure'));
+      mockQueueBackupService.backupQueue.mockResolvedValueOnce(false);
+      expect(await service.handleRetryDurably(action, { code: 'P0001', message: 'UPGRADE_REQUIRED' }))
+        .toBe('persistence-failed');
+      expect(ctx.pendingActions()).toEqual([action]);
+      expect(await mockQueueBackupService.restoreQueue('user-a')).toEqual([action]);
+      const recovered = await service.loadQueueSnapshotForOwner('user-a');
+      expect(recovered).toHaveLength(1);
+      expect(recovered?.[0]).toMatchObject({ id: action.id, operationId: action.operationId,
+        retryCount: action.retryCount, payload: action.payload });
+      expect(service.deadLetterQueue()).toEqual([]);
+      expect(ctx.dequeue).not.toHaveBeenCalled();
+    });
+
+    it('does not claim durable pause or consume the original action when all persistence paths fail', async () => {
+      const action = await seedDurableAction();
+      mockQueueBackupService.updateQueue.mockRejectedValueOnce(new Error('synthetic IDB mutation failure'));
+      mockQueueBackupService.backupQueue.mockResolvedValueOnce(false);
+      const localWrite = vi.spyOn(localStorage, 'setItem').mockImplementation(() => {
+        throw new DOMException('synthetic mirror quota failure', 'QuotaExceededError');
+      });
+      try {
+        expect(await service.handleRetryDurably(action, { code: 'P0001', message: 'UPGRADE_REQUIRED' }))
+          .toBe('persistence-failed');
+        expect(localWrite).toHaveBeenCalled();
+        expect(ctx.pendingActions()).toEqual([action]);
+        expect(await service.loadQueueSnapshotForOwner('user-a')).toEqual([action]);
+        expect(service.deadLetterQueue()).toEqual([]);
+        expect(ctx.dequeue).not.toHaveBeenCalled();
+      } finally {
+        localWrite.mockRestore();
+      }
+    });
+  });
+
   // ==================== pauseDependentActions ====================
 
   registerActionQueueStorageTailSpecs({

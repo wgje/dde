@@ -1,5 +1,6 @@
 import { readFocusArchiveDeadLetterExportSnapshot } from './focus-conflict-archive-backup.helpers';
 import { FOCUS_CONFIG } from '../config/focus.config';
+import { offlineSnapshotWriteOrder } from './offline-snapshot-write-order.controller';
 import { PARKING_CONFIG } from '../config/parking.config';
 import { isProjectSyncCursor } from '../app/core/state/persistence';
 import type {
@@ -104,8 +105,15 @@ interface DisasterBackupLocalStateParts {
   conflicts: BackupLocalState['conflicts'];
   externalSourcePendingLinks: BackupLocalState['externalSourcePendingLinks'];
   attachmentUploadOutbox: BackupPendingAttachmentUpload[];
-  projectCursors: unknown[];
+  projectCursorRead: DisasterBackupProjectCursorReadReceipt | null;
   offlineCommandStoreExport?: OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown>;
+}
+
+export interface DisasterBackupProjectCursorReadReceipt {
+  ownerUserId: string;
+  projectIds: string[];
+  rows: unknown[];
+  missingProjectIds: string[];
 }
 
 export class DisasterBackupLocalStateReader {
@@ -129,6 +137,20 @@ export class DisasterBackupLocalStateReader {
     );
   }
 
+  async readReloadCheckpointState(
+    ownerUserId: string,
+    visibleProjectIds: Set<string>,
+  ): Promise<{
+    localState: BackupLocalState;
+    projectCursorRead: DisasterBackupProjectCursorReadReceipt | null;
+  }> {
+    const parts = await this.readLocalStateParts(ownerUserId, visibleProjectIds, ownerUserId);
+    return {
+      localState: this.buildLocalState(ownerUserId, visibleProjectIds, parts, ownerUserId),
+      projectCursorRead: parts.projectCursorRead,
+    };
+  }
+
   private async readLocalStateParts(
     ownerUserId: string | null,
     visibleProjectIds: Set<string>,
@@ -145,7 +167,7 @@ export class DisasterBackupLocalStateReader {
       conflicts,
       externalSourcePendingLinks,
       attachmentUploadOutbox,
-      projectCursors,
+      projectCursorRead,
       offlineCommandStoreExport,
     ] = await Promise.all([
       this.readSnapshotFromIndexedDb(snapshotOwnerUserId),
@@ -179,7 +201,7 @@ export class DisasterBackupLocalStateReader {
       conflicts,
       externalSourcePendingLinks,
       attachmentUploadOutbox,
-      projectCursors,
+      projectCursorRead,
       offlineCommandStoreExport,
     };
   }
@@ -190,10 +212,12 @@ export class DisasterBackupLocalStateReader {
     parts: DisasterBackupLocalStateParts,
     snapshotOwnerUserId: string | null,
   ): BackupLocalState {
+    const pendingWrites = snapshotOwnerUserId ? offlineSnapshotWriteOrder.exportOwner(snapshotOwnerUserId) : [];
     return {
       offlineSnapshot: {
         localStorage: this.readOfflineSnapshotFromLocalStorage(snapshotOwnerUserId),
         indexedDb: parts.indexedSnapshot,
+        ...(pendingWrites.length ? { pendingWrites } : {}),
       },
       dockSnapshot: parts.dockSnapshot,
       launchSnapshot: parts.launchSnapshot,
@@ -214,7 +238,7 @@ export class DisasterBackupLocalStateReader {
         actionQueue: parts.actionQueue,
         deadLetters: parts.deadLetters,
         syncState: this.deps.readSyncState?.() ?? null,
-        projectCursors: parts.projectCursors,
+        projectCursors: parts.projectCursorRead?.rows ?? [],
         dataSafetyAuditPersistence: this.deps.dataSafetyAuditPersistence,
         offlineCommandStoreExport: parts.offlineCommandStoreExport,
       }),
@@ -224,32 +248,35 @@ export class DisasterBackupLocalStateReader {
   private async readProjectCursors(
     ownerUserId: string | null,
     visibleProjectIds: Set<string>,
-  ): Promise<unknown[]> {
-    if (!ownerUserId || visibleProjectIds.size === 0) {
-      return [];
+  ): Promise<DisasterBackupProjectCursorReadReceipt | null> {
+    if (!ownerUserId) return null;
+    const projectIds = [...visibleProjectIds].sort();
+    if (projectIds.length === 0) {
+      return { ownerUserId, projectIds, rows: [], missingProjectIds: [] };
     }
 
-    const db = await openExistingDb('nanoflow-store-cache');
-    if (!db) return [];
-
+    let db: IDBDatabase | null | undefined;
     try {
-      if (!db.objectStoreNames.contains('sync_cursors')) {
-        return [];
-      }
+      db = await openExistingDb('nanoflow-store-cache');
+      if (!db || !db.objectStoreNames.contains('sync_cursors')) return null;
 
-      const cursors: unknown[] = [];
-      for (const projectId of [...visibleProjectIds].sort()) {
+      const rows: unknown[] = [];
+      const missingProjectIds: string[] = [];
+      for (const projectId of projectIds) {
         const key = `project:${ownerUserId}:${projectId}`;
         const row = await getByKey<unknown>(db, 'sync_cursors', key);
-        if (row === null) continue;
+        if (row === null || row === undefined) {
+          missingProjectIds.push(projectId);
+          continue;
+        }
         if (!isCanonicalProjectCursorRecord(row, key, ownerUserId, projectId)) {
           throw new Error(`sync cursor record ${key} is invalid`);
         }
-        cursors.push({ projectId, userId: ownerUserId, cursor: row['cursor'] });
+        rows.push({ projectId, userId: ownerUserId, cursor: row['cursor'] });
       }
-      return cursors;
+      return { ownerUserId, projectIds, rows, missingProjectIds };
     } finally {
-      db.close();
+      db?.close();
     }
   }
 

@@ -125,7 +125,9 @@ function isFile(filePath: string): boolean {
 function resolveLocalModule(importerPath: string, specifier: string): string | null {
   const basePath = path.resolve(path.dirname(importerPath), specifier);
   const candidates = [basePath];
-  if (!path.extname(basePath)) {
+  // A dot in the basename is not proof of a complete extension: imports such as
+  // `./action-queue.types` still resolve to `action-queue.types.ts`.
+  if (!isFile(basePath)) {
     candidates.push(...localModuleExtensions.map(extension => `${basePath}${extension}`));
   }
   candidates.push(...localModuleExtensions.map(extension => path.join(basePath, `index${extension}`)));
@@ -138,6 +140,8 @@ function entryViolation(entryPath: string, reason: 'missing' | 'untracked'): str
 
 export function findTrackedRuntimeScripts(root: string): string[] {
   return listTrackedFiles(root, ['scripts'])
+    .filter(filePath => !filePath.startsWith('scripts/measurements/'))
+    .filter(filePath => !/\.(?:spec|test)\.[^.]+$/u.test(filePath))
     .filter(filePath => runtimeSourceExtensions.has(path.extname(filePath).toLowerCase()))
     .sort();
 }

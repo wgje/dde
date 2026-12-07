@@ -158,6 +158,11 @@ function isStructuredTerminalBusinessError(error: QueueRetryError): boolean {
 
 export function classifyQueueRetryError(error: string | QueueRetryError): QueueRetryErrorClassification {
   const normalizedError = normalizeRetryErrorPure(error);
+  if (String(normalizedError.code ?? '') === 'UPGRADE_REQUIRED'
+    || (String(normalizedError.code ?? '') === 'P0001'
+      && /^upgrade_required$/i.test(normalizedError.message.trim()))) {
+    return 'deferred';
+  }
   if (isStructuredTerminalBusinessError(normalizedError)) {
     return 'business';
   }

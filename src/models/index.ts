@@ -56,6 +56,54 @@ export interface TaskAttentionDraftItem {
   createdAt?: string;
   updatedAt?: string;
 }
+export type TaskStructureRecoveryValue = string | number | boolean | null;
+
+export interface TaskStructureRecoveryFieldValue {
+  before: TaskStructureRecoveryValue;
+  after: TaskStructureRecoveryValue;
+}
+
+export interface TaskStructureRecoveryJsonFieldValue {
+  before: Record<string, unknown> | null;
+  after: Record<string, unknown> | null;
+}
+
+export interface TaskStructureRecoveryTaskEntry {
+  taskId: string;
+  fields: {
+    parentId: TaskStructureRecoveryFieldValue;
+    stage: TaskStructureRecoveryFieldValue;
+    order: TaskStructureRecoveryFieldValue;
+    rank: TaskStructureRecoveryFieldValue;
+    x: TaskStructureRecoveryFieldValue;
+    y: TaskStructureRecoveryFieldValue;
+    displayId: TaskStructureRecoveryFieldValue;
+    /** Optional on legacy receipts; new receipts always write this pair. */
+    parkingMeta?: TaskStructureRecoveryJsonFieldValue;
+  };
+}
+
+export interface TaskStructureRecoveryReceipt {
+  version: 1;
+  operationId: string;
+  kind: 'keep-children-recovery';
+  ownerUserId: string;
+  projectId: string;
+  projectGeneration: number;
+  deletedTaskId: string;
+  createdAt: string;
+  tasks: TaskStructureRecoveryTaskEntry[];
+  connections: Connection[];
+  witness: {
+    /** Audit baseline only; never a structural revision. */
+    auditUpdatedAt: Record<string, string | null>;
+    /** Local recorder-issued structureToken per witnessed task at the receipt postimage. */
+    postStructureTokens?: Record<string, string>;
+    /** Remote bigint revision, JSON-safe decimal string. Never a local structureToken. */
+    structuralRevision?: string | null;
+    taskIds: string[];
+  };
+}
 
 /**
  * Task model.
@@ -76,6 +124,11 @@ export interface Task {
   /** 完成状态首次落地时间；用于历史沉积层稳定排序，避免被 updatedAt 后续编辑扰动 */
   completedAt?: string | null;
   displayId: string;
+
+  /** Local structural identity issued by the authoritative recorder. Not a remote revision. */
+  structureToken?: string;
+  /** Exact server-owned decimal revision received with the hydrated row. */
+  structureRevision?: string;
   shortId?: string;
   hasIncompleteTask?: boolean;
   deletedAt?: string | null;
@@ -90,6 +143,7 @@ export interface Task {
     x: number;
     y: number;
     parkingMeta?: import('./parking').TaskParkingMeta | null;
+    structureRecovery?: TaskStructureRecoveryReceipt | null;
   };
 
   attachments?: Attachment[];
@@ -125,6 +179,8 @@ export interface Connection {
   deletedAt?: string | null;
   /** 最后更新时间戳 */
   updatedAt?: string;
+  /** 1/省略=旧端点唯一；2=显式独立关系，仅新建关系使用。 */
+  identityVersion?: 1 | 2;
 }
 
 /**

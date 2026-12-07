@@ -65,3 +65,68 @@ The ordered exact-target plan is `docs/audits/2026-12-01-migration-forward-plan.
 Explicit recovery requires a client-generated UUID, exact path, finite baseline and reason. Changed intent under the same UUID fails. Inspection is bounded/keyset-paged; requeue uses row lock and CAS; normal claim tokens fence stale workers. It does not revive retired paths or change Storage. Full same-project child lookup indexes replace superseded parent/target single-key indexes.
 
 The refreshed 197-row ledger retains unresolved historical source/effect differences. Broad `db push`, including dry-run, stays blocked by the no-spawn guard. Never repair metadata, invent aliases or weaken guards to convert unknown history into success. Review only a concrete exact migration set and keep source/catalog preimages for forward recovery.
+
+## 2026-12-07 selected source-bound safety corrections
+
+The five-file 040/050/070/090/110 batch is a candidate until official target-bound
+applications and ledger/catalog readback exist. It does not authorize broad
+`db push`: the 107 unmatched local versions remain a genuine RED gate, not a list
+to replay or exempt. The established selected-MCP procedure is documented in
+`docs/audits/2026-12-01-migration-forward-plan.md`.
+
+- 040 now upgrades the formatted fresh-init `a6e7` body to the exact `771ff983`
+  postimage instead of misclassifying it as complete. Compact `154324` / `6b48`
+  preimages converge to `d308f517` / `a302d3c4`. The metadata gate runs before
+  accepting any final body; unknown body/owner/ACL/search-path drift is rejected.
+- 090 accepts an already-patched connection helper only when its complete body
+  MD5 is `ff79a3724c4e11a28b387837b8c82413` and its private postgres-owned
+  SECURITY DEFINER metadata matches. Mere marker presence is not convergence.
+  Default rollout remains legacy; no owner is implicitly promoted to hard mode.
+- 110 revalidates current project ownership and active state before apply/replay,
+  restore, member reads and manifest lookups. Historical manifest ownership does
+  not grant access after project transfer or soft deletion. The entire install
+  is transaction-bound with 5-second lock and 60-second statement limits;
+  pre-existing helper signatures require reviewed complete bodies and metadata,
+  and helper OIDs are retained instead of unconditionally dropped.
+- These corrections preserve existing row columns and RPC argument/return types;
+  the reviewed `src/types/supabase.ts` contract has no new structural fields.
+  Fresh-init embeddings are synchronized from exact source sections while
+  preserving unrelated trailing routine-completion convergence.
+
+Recovery evidence must include real local snapshots, original IDs, cursors,
+queues and unknown/review items, plus protected server graph/tombstone/log/ledger
+exports. A hash/count alone is not a restorable export. Private data and keys
+must stay out of the repository and chat. Local synthetic SQL rehearsals, encrypted
+export readback, production application and authenticated runtime smoke are
+separate proof categories; none implies the others.
+
+### 2026-12-07 selected hosted readback and policy-only follow-up
+
+The five selected migrations have actual hosted versions and per-statement PG
+SHA256 witnesses in `docs/audits/2026-12-07-selected-production-receipt.json`.
+Four statements match exact source bytes. The connection identity statement
+was transmitted by its caller without exactly the final LF; actual host tool
+arguments and PG bytes match. Keep the original source hash and raw remote
+hash separate; only an explicitly enumerated one-byte terminal-LF proof is
+accepted, never a general trim/normalization rule. No SQL token differs and no
+retry is justified merely to add that LF. Baseline219 statement fingerprints
+remain unchanged; the102 unmatched historical sources remain RED.
+
+Supabase's official RLS guidance recommends an uncorrelated
+`(SELECT auth.uid())` InitPlan for request-constant owner checks. The policy-only
+follow-up preserves postgres-only policy roles, all owner/correlation filters,
+RLS/FORCE RLS and table grants, and changes no columns or RPC signatures. These
+policies are defense-in-depth for private manifest tables, not a claim of
+measured user-visible speedup on the SECURITY DEFINER RPC path.
+
+
+The policy follow-up is now separately recorded in
+`docs/audits/2026-12-07-policy-initplan-production-receipt.json`. Its original
+6040-byte source ends in a semicolon, not LF. The successful caller payload
+adds exactly one terminal LF (6041 bytes); raw host and PG SHA256 match.
+This is a separate exact addition proof, not the earlier090 omission exception.
+The prior failed caller transcription rolled back and its unchanged224-row
+ledger/policies were read back before correction. Preserve failed-call evidence;
+never label it a source defect or platform normalization. Current225 rows
+still leave102 historical sources unmatched; neither aliases nor receipts
+authorize broad history replay or prove authenticated application behavior.

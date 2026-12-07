@@ -6,7 +6,7 @@ import {
   isInteractiveSelectionTarget,
 } from '../../../../utils/text-selection';
 
-export type ConnectionEditorSaveContext = Pick<ConnectionEditorData, 'sourceId' | 'targetId' | 'title' | 'description'>;
+export type ConnectionEditorSaveContext = Pick<ConnectionEditorData, 'sourceId' | 'targetId' | 'title' | 'description'> & Pick<Partial<ConnectionEditorData>, 'connectionId'>;
 
 export interface ConnectionEditorSessionIdentity {
   readonly key: string;
@@ -23,6 +23,7 @@ export interface ConnectionEditorSavePayload {
   targetId: string;
   title: string;
   description: string;
+  connectionId?: string;
 }
 
 export interface ConnectionEditorSessionState {
@@ -167,6 +168,7 @@ export function createConnectionEditorSaveContext(data: ConnectionEditorData): C
     targetId: data.targetId,
     title: data.title || '',
     description: data.description || '',
+    ...(data.connectionId ? { connectionId: data.connectionId } : {}),
   };
 }
 
@@ -193,6 +195,7 @@ export function resolveConnectionEditorSavePayload(
     targetId: context.targetId,
     title: draft.title,
     description: draft.description,
+    ...(context.connectionId ? { connectionId: context.connectionId } : {}),
     payloadKey,
   };
 }

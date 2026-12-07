@@ -203,6 +203,14 @@ describe('FlowLinkRelinkService', () => {
     );
   });
 
+  it('跨树重连携带被拖动关系的 ID 而不是只传旧端点', async () => {
+    const result = await service.handleCrossTreeRelink('old-source', 'old-target', 'new-source', 'new-target', 'from', 'relation-a');
+
+    expect(result).toBe('success');
+    expect(mockTaskOps.connectionAdapter.relinkCrossTreeConnection).toHaveBeenCalledWith(
+      'old-source', 'old-target', 'new-source', 'new-target', 'relation-a',
+    );
+  });
   it('跨树重连本地持久化失败时不显示成功提示', async () => {
     mockTaskOps.connectionAdapter.relinkCrossTreeConnection.mockResolvedValueOnce(false);
 
@@ -213,15 +221,18 @@ describe('FlowLinkRelinkService', () => {
     expect(mockToast.error).toHaveBeenCalledWith('重连失败', '关联变更未能写入本地队列');
   });
 
-  it('跨树重连发现未删除的重复关联时取消操作', async () => {
+  it('跨树重连目标端点已有平行关联时仍按关系身份继续，不按端点取消', async () => {
     mockProjectState.activeProject.mockReturnValue({
       connections: [{ id: 'existing', source: 'new-source', target: 'new-target', deletedAt: null } satisfies Connection],
     });
 
     const result = await service.handleCrossTreeRelink('old-source', 'old-target', 'new-source', 'new-target', 'to');
 
-    expect(result).toBe('cancelled');
-    expect(mockTaskOps.connectionAdapter.relinkCrossTreeConnection).not.toHaveBeenCalled();
-    expect(mockToast.warning).toHaveBeenCalledWith('连接已存在', '"新起点" 到 "新终点" 的关联已存在');
+    expect(result).toBe('success');
+    expect(mockTaskOps.connectionAdapter.relinkCrossTreeConnection).toHaveBeenCalledWith(
+      'old-source', 'old-target', 'new-source', 'new-target',
+    );
+    expect(mockToast.warning).not.toHaveBeenCalledWith('连接已存在', expect.anything());
+    expect(mockToast.success).toHaveBeenCalled();
   });
 });

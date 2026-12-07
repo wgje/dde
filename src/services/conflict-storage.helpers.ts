@@ -34,7 +34,7 @@ export interface OperationConflictRecord {
   message: string;
   details?: unknown;
   conflictedAt: string;
-  reason: 'remote-newer' | 'remote-tombstone' | 'version_mismatch';
+  reason: 'remote-newer' | 'remote-tombstone' | 'identity-conflict' | 'version_mismatch';
 }
 
 export interface DeferredConflictSnapshot {

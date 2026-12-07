@@ -252,6 +252,12 @@ export class ConnectionTombstoneLookupService {
       assertConnectionReplayFenceCurrent(replayFence);
       if (idResult.error || idResult.tombstoneFound) return idResult;
 
+      // v2 identity is the explicit relation id. An endpoint tombstone belonging
+      // to a sibling relation is not evidence about this relation.
+      if (connection.identityVersion === 2) {
+        return { tombstoneFound: false, error: null };
+      }
+
       const endpointResult = await this.queryEndpointConnectionTombstone(
         client,
         projectId,

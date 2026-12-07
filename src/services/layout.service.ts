@@ -1,8 +1,9 @@
+import { taskSiblingLabel } from '../utils/task-visible-hierarchy';
 import { Injectable, inject } from '@angular/core';
 import { Task, Project } from '../models';
 import { ToastService } from './toast.service';
 import { LoggerService } from './logger.service';
-import { LAYOUT_CONFIG, LETTERS } from '../config';
+import { LAYOUT_CONFIG } from '../config';
 import { hasIncompleteMarkdownTodo } from '../utils/markdown-todo';
 import {
   fixOrphanedTasks as fixOrphanedTasksIntegrity,
@@ -256,7 +257,7 @@ export class LayoutService {
       if (parent.stage !== null && child.stage !== parent.stage + 1) {
         child.stage = parent.stage + 1;
       }
-      const letter = LETTERS[idx % LETTERS.length];
+      const letter = taskSiblingLabel(idx);
       child.displayId = `${parent.displayId},${letter}`;
       stack.push({ parentId: child.id, depth: depth + 1 });
     });
@@ -344,6 +345,11 @@ export class LayoutService {
     if (visibleAssignedTasks.length === 0 || visibleAssignedTasks.some(task => task.stage === 1)) {
       return;
     }
+
+    // An archived/deleted ancestor is still authoritative and restorable. View promotion must
+    // not become a durable reparent during an unrelated edit or automatic layout repair.
+    const hiddenIds = new Set(tasks.filter(task => !isVisibleTask(task)).map(task => task.id));
+    if (tasks.some(task => task.parentId && hiddenIds.has(task.parentId))) return;
 
     const minVisibleStage = Math.min(...visibleAssignedTasks.map(task => task.stage ?? 1));
     if (!Number.isFinite(minVisibleStage) || minVisibleStage <= 1) {

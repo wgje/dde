@@ -1,13 +1,17 @@
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { computed, signal } from '@angular/core';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ParkingDockComponent } from '../parking-dock.component';
 import { DockPlannerQuickEditComponent } from './dock-planner-quick-edit.component';
 import { DockMobileDrawerComponent } from './dock-mobile-drawer.component';
+const parkingDockStyles = readFileSync(resolve(process.cwd(), 'src/app/features/parking/parking-dock.component.scss'), 'utf8');
 import { DockConsoleStackComponent } from './dock-console-stack.component';
 import { DockEngineService } from '../../../../services/dock-engine.service';
 import { DynamicModalService } from '../../../../services/dynamic-modal.service';
 import { FocusDockLeaderService } from '../../../../services/focus-dock-leader.service';
+import { ProjectStateService } from '../../../../services/project-state.service';
 import { GateService } from '../../../../services/gate.service';
 import { PerformanceTierService } from '../../../../services/performance-tier.service';
 import { FocusHudWindowService } from '../../../../services/focus-hud-window.service';
@@ -52,6 +56,14 @@ type MockPendingDecisionEntry = Partial<DockPendingDecisionEntry>
   & Pick<DockPendingDecisionEntry, 'taskId' | 'title' | 'lane' | 'load' | 'expectedMinutes' | 'recommendedScore'>;
 
 describe('ParkingDockComponent v4', () => {
+  it('uses dark theme surfaces for the ordinary dock shell and cards', () => {
+    expect(parkingDockStyles).toContain(':host-context([data-color-mode="dark"]) .dock-bar:not(.focus-session-active) {');
+    expect(parkingDockStyles).toContain('--dock-surface: var(--theme-card-bg)');
+    expect(parkingDockStyles).toContain('--dock-text: var(--theme-text-dark)');
+    expect(parkingDockStyles).toContain('--dock-main-surface: color-mix(');
+    expect(parkingDockStyles).toContain('--dock-secondary-surface: color-mix(');
+  });
+
   let fixture: ComponentFixture<ParkingDockComponent>;
   let component: ParkingDockComponent;
   let uiState: UiStateService;
@@ -59,6 +71,7 @@ describe('ParkingDockComponent v4', () => {
   const dockedEntries = signal<MockDockEntry[]>([]);
   const focusMode = signal(false);
   const focusScrimOn = signal(true);
+  const focusSessionId = signal<string | null>('focus-session-1');
   const focusTransition = signal<DockFocusTransitionState | null>(null);
   const focusChromeRestoring = signal(false);
   const dockExpanded = signal(true);
@@ -88,6 +101,7 @@ describe('ParkingDockComponent v4', () => {
     ),
     focusMode,
     focusScrimOn,
+    focusSessionId,
     focusTransition,
     focusChromePhase: computed(() =>
       resolveDockFocusChromePhase(
@@ -150,7 +164,7 @@ describe('ParkingDockComponent v4', () => {
       focusScrimOn.update(value => !value);
       return Promise.resolve(true);
     }),
-    setFocusScrim: vi.fn((on: boolean) => focusScrimOn.set(on)),
+    setFocusScrim: vi.fn((on: boolean) => { focusScrimOn.set(on); return Promise.resolve(true); }),
     beginFocusTransition: vi.fn((state: DockFocusTransitionState) => focusTransition.set(state)),
     endFocusTransition: vi.fn(() => focusTransition.set(null)),
     beginFocusChromeRestore: vi.fn((durationMs: number = PARKING_CONFIG.DOCK_ANIMATION_MS) => {
@@ -230,6 +244,11 @@ describe('ParkingDockComponent v4', () => {
     projects: signal<Project[]>([]),
   };
 
+  const mockProjectState = {
+    captureActiveProjectOwner: vi.fn(() => ({ projectId: 'project-1', generation: 1 })),
+    isActiveProjectOwnerCurrent: vi.fn(() => true),
+  };
+
   const mockModalLoader = {
     loadSettingsModal: vi.fn().mockResolvedValue(ParkingDockComponent),
   };
@@ -251,7 +270,9 @@ describe('ParkingDockComponent v4', () => {
     dockedEntries.set([]);
     focusMode.set(false);
     focusScrimOn.set(true);
+    focusSessionId.set('focus-session-1');
     focusTransition.set(null);
+    mockProjectState.isActiveProjectOwnerCurrent.mockReturnValue(true);
     focusChromeRestoring.set(false);
     dockExpanded.set(true);
     pendingDecision.set(null);
@@ -304,6 +325,7 @@ describe('ParkingDockComponent v4', () => {
         { provide: TaskStore, useValue: mockTaskStore },
         { provide: ProjectStore, useValue: mockProjectStore },
         { provide: FocusDockLeaderService, useValue: mockFocusLeader },
+        { provide: ProjectStateService, useValue: mockProjectState },
         { provide: GateService, useValue: mockGateService },
         { provide: ModalLoaderService, useValue: mockModalLoader },
         { provide: DynamicModalService, useValue: mockDynamicModal },
@@ -645,6 +667,107 @@ describe('ParkingDockComponent v4', () => {
 
     expect(mockEngine.setDockExpanded).not.toHaveBeenCalled();
     expect(mockEngine.toggleFocusMode).not.toHaveBeenCalled();
+  });
+
+  it('collapsing a leader Focus dock clears the scrim before hiding the dock and keeps Focus active', async () => {
+    focusMode.set(true);
+    focusScrimOn.set(true);
+    dockExpanded.set(true);
+    const order: string[] = [];
+    mockEngine.setFocusScrim.mockImplementationOnce(async (on: boolean) => {
+      order.push('scrim');
+      focusScrimOn.set(on);
+      return true;
+    });
+    mockEngine.setDockExpanded.mockImplementationOnce(async (expanded: boolean) => {
+      order.push('dock');
+      dockExpanded.set(expanded);
+      return true;
+    });
+
+    await component.toggleDockExpanded();
+
+    expect(order).toEqual(['scrim', 'dock']);
+    expect(mockEngine.setFocusScrim).toHaveBeenCalledWith(false, 'focus-session-1');
+    expect(mockEngine.setDockExpanded).toHaveBeenCalledWith(false, { persistPreference: true });
+    expect(focusMode()).toBe(true);
+    expect(focusScrimOn()).toBe(false);
+    expect(dockExpanded()).toBe(false);
+  });
+
+  it('does not collapse a leader Focus dock when clearing the scrim fails', async () => {
+    focusMode.set(true);
+    focusScrimOn.set(true);
+    dockExpanded.set(true);
+    mockEngine.setFocusScrim.mockResolvedValueOnce(false);
+
+    await component.toggleDockExpanded();
+
+    expect(mockEngine.setFocusScrim).toHaveBeenCalledWith(false, 'focus-session-1');
+    expect(mockEngine.setDockExpanded).not.toHaveBeenCalled();
+    expect(focusMode()).toBe(true);
+    expect(focusScrimOn()).toBe(true);
+    expect(dockExpanded()).toBe(true);
+  });
+
+  it('keeps follower collapse pass-through without clearing scrim', async () => {
+    focusMode.set(true);
+    focusScrimOn.set(true);
+    mockFocusLeader.isReadOnlyFollower.set(true);
+
+    await component.toggleDockExpanded();
+
+    expect(mockEngine.setFocusScrim).not.toHaveBeenCalled();
+    expect(mockEngine.setDockExpanded).toHaveBeenCalledWith(false, { persistPreference: true });
+  });
+
+  it('keeps mobile dock toggling in the drawer without Focus mutations', async () => {
+    focusMode.set(true);
+    focusScrimOn.set(true);
+    uiState.isMobile.set(true);
+
+    await component.toggleDockExpanded();
+
+    expect(mockEngine.setFocusScrim).not.toHaveBeenCalled();
+    expect(mockEngine.setDockExpanded).not.toHaveBeenCalled();
+  });
+
+  it('does not apply a stale scrim completion after the project owner changes', async () => {
+    focusMode.set(true);
+    focusScrimOn.set(true);
+    dockExpanded.set(true);
+    let ownerCurrent = true;
+    let resolveScrim: (value: boolean) => void = () => undefined;
+    mockProjectState.isActiveProjectOwnerCurrent.mockImplementation(() => ownerCurrent);
+    mockEngine.setFocusScrim.mockReturnValueOnce(new Promise<boolean>(resolve => {
+      resolveScrim = resolve;
+    }));
+
+    const collapse = component.toggleDockExpanded();
+    ownerCurrent = false;
+    resolveScrim(true);
+    await collapse;
+
+    expect(mockEngine.setDockExpanded).not.toHaveBeenCalled();
+    expect(dockExpanded()).toBe(true);
+  });
+
+  it('does not apply a stale scrim completion after the Focus session changes', async () => {
+    focusMode.set(true);
+    focusScrimOn.set(true);
+    dockExpanded.set(true);
+    let resolveScrim: (value: boolean) => void = () => undefined;
+    mockEngine.setFocusScrim.mockReturnValueOnce(new Promise<boolean>(resolve => {
+      resolveScrim = resolve;
+    }));
+
+    const collapse = component.toggleDockExpanded();
+    focusSessionId.set('focus-session-2');
+    resolveScrim(true);
+    await collapse;
+
+    expect(mockEngine.setDockExpanded).not.toHaveBeenCalled();
+    expect(dockExpanded()).toBe(true);
   });
 
   it('collapsing dock should close planner quick edit through the portal-restoring wrapper', async () => {

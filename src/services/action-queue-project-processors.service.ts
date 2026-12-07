@@ -204,18 +204,12 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
 
   private markRemoteActionSuccess(actionId: string): true { this.actionQueue.markActionSyncedRemotely(actionId); return true; }
 
-  private hasConflictingOwnerHints(
-    action: QueuedAction,
-    actionType: string,
+  private async quarantineConflictingOwnerHints(
+    action: QueuedAction, actionType: string, context: QueueProcessorContext | undefined,
     ...candidates: Array<string | null | undefined>
-  ): boolean {
+  ): Promise<ActionQueueProcessorResult | null> {
     const reason = buildConflictingOwnerHintsReason(actionType, candidates);
-    if (!reason) {
-      return false;
-    }
-
-    this.quarantineLegacyQueueAction(action, reason);
-    return true;
+    return reason ? await this.quarantineLegacyQueueAction(action, reason, context) : null;
   }
 
   private async replayDeferredTaskDeletes(
@@ -456,8 +450,7 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
   }
 
   private async processProjectDelete(
-    action: QueuedAction,
-    processorContext?: QueueProcessorContext,
+    action: QueuedAction, processorContext?: QueueProcessorContext,
   ): Promise<ActionQueueProcessorResult> {
     const payload = action.payload as ProjectDeletePayload;
     const projectId = payload.projectId ?? action.entityId;
@@ -466,13 +459,9 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
       this.logger.warn('project:delete 延后：用户认证状态尚未就绪');
       return this.actionQueue.deferRetry(buildAuthPendingRetryErrorPure('project:delete', projectId));
     }
-    if (this.hasConflictingOwnerHints(action, 'project:delete', payload.sourceUserId, payload.userId)) {
-      return true;
-    }
     const sourceUserId = resolveActionSourceUserIdPure(payload.sourceUserId, payload.userId);
-    if (this.shouldStopProjectDelete(action, userId, payload, sourceUserId)) {
-      return true;
-    }
+    const stopDecision = await this.guardProjectDelete(action, userId, payload, sourceUserId, processorContext);
+    if (stopDecision !== null) return stopDecision;
     if (!sourceUserId) {
       return false;
     }
@@ -538,10 +527,21 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
     }
   }
 
+  private async guardProjectDelete(
+    action: QueuedAction, userId: string, payload: ProjectDeletePayload, sourceUserId: string | null,
+    context?: QueueProcessorContext,
+  ): Promise<ActionQueueProcessorResult | null> {
+    const conflict = await this.quarantineConflictingOwnerHints(
+      action, 'project:delete', context, payload.sourceUserId, payload.userId,
+    );
+    if (conflict !== null) return conflict;
+    const stop = await this.applyProjectStopDecision(action, resolveProjectDeleteStopDecision({
+      projectId: payload.projectId ?? action.entityId, sourceUserId, userId,
+    }), context);
+    return stop === false ? null : stop;
+  }
   private async processProjectMutation(
-    action: QueuedAction,
-    actionType: ProjectMutationActionType,
-    mutationKind: ProjectMutationKind,
+    action: QueuedAction, actionType: ProjectMutationActionType, mutationKind: ProjectMutationKind,
     processorContext?: QueueProcessorContext,
   ): Promise<ActionQueueProcessorResult> {
     const userId = this.authService.currentUserId();
@@ -557,15 +557,15 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
     if (action.localHandoff || payload.conflictHandoff) {
       return this.processActivatedProjectHandoff(action, payload, mutationContext, processorContext);
     }
-    if (this.shouldStopProjectMutation(action, userId, payload, mutationKind)) {
-      return true;
-    }
-
+    const stop = await this.shouldStopProjectMutation(action, userId, payload, mutationKind, processorContext);
+    if (stop !== false) return stop;
     try {
       const result = await this.saveProjectMutation(payload, userId, action.operationId);
       const failureTransferred = payload.writePlan === undefined
         && this.wasProjectFailureTransferredToRetryQueue(result, payload);
-      return await this.resolveProjectMutationResult(action, payload, result, mutationContext, failureTransferred);
+      return await this.resolveProjectMutationResult(
+        action, payload, result, mutationContext, failureTransferred, processorContext,
+      );
     } catch (error) {
       return this.handleProjectMutationError(action.id, actionType, payload, mutationContext, error);
     }
@@ -620,11 +620,9 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
   }
 
   private async resolveProjectMutationResult(
-    action: QueuedAction,
-    payload: ProjectPayload,
-    result: ProjectSyncResult,
-    mutationContext: ProjectMutationContext,
-    failureTransferred: boolean,
+    action: QueuedAction, payload: ProjectPayload, result: ProjectSyncResult,
+    mutationContext: ProjectMutationContext, failureTransferred: boolean,
+    processorContext?: QueueProcessorContext,
   ): Promise<ActionQueueProcessorResult> {
     if (result.conflict) {
       return this.handleProjectMutationConflict(payload, result, mutationContext);
@@ -644,45 +642,58 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
       );
     }
 
-    const stalenessResult = this.resolveStaleProjectMutation(action.id, result, mutationContext, failureTransferred);
-    if (stalenessResult !== null) {
-      return stalenessResult;
-    }
-
-    return this.resolveCurrentProjectMutationResult(action, payload, result, mutationContext, failureTransferred);
+    const stale = this.resolveStaleProjectMutation(
+      action, result, mutationContext, failureTransferred, processorContext,
+    );
+    if (stale !== null) return stale;
+    return this.resolveCurrentProjectMutationResult(
+      action, payload, result, mutationContext, failureTransferred, processorContext,
+    );
   }
 
   private resolveStaleProjectMutation(
-    actionId: string,
-    result: ProjectSyncResult,
-    mutationContext: ProjectMutationContext,
-    failureTransferred: boolean,
+    action: QueuedAction, result: ProjectSyncResult, mutationContext: ProjectMutationContext,
+    failureTransferred: boolean, context?: QueueProcessorContext,
   ): ActionQueueProcessorResult | null {
+    const retryError = () => buildProjectSyncRetryErrorPure(
+      result, mutationContext.actionType, mutationContext.projectId,
+    );
+    if (!this.isProcessorContextCurrent(context)) return this.actionQueue.deferRetry(retryError());
     const staleness = this.getProjectMutationStaleness(mutationContext);
     if (staleness === 'project-view-stale') {
-      this.actionQueue.markActionResolvedWithoutRemote(actionId);
+      this.actionQueue.markActionResolvedWithoutRemote(action.id);
       return true;
     }
+    if (staleness !== 'queue-view-stale') return null;
+    if (result.success || result.conflict === true || failureTransferred) return true;
+    if (result.terminal === true) return this.actionQueue.deferRetry(retryError());
+    return this.actionQueue.failRetry(retryError());
+  }
 
-    if (staleness !== 'queue-view-stale') {
-      return null;
-    }
-
-    if (result.success || result.conflict === true || failureTransferred || result.terminal === true) {
-      return true;
-    }
-
-    return this.actionQueue.failRetry(
+  private async quarantineTerminalProjectMutation(
+    action: QueuedAction, result: ProjectSyncResult, mutationContext: ProjectMutationContext,
+    context?: QueueProcessorContext,
+  ): Promise<ActionQueueProcessorResult> {
+    const confirmed = await this.confirmDeadLetterDurably(
+      mutationContext.ownerUserId, action, result.failureReason ?? '项目同步失败',
+      () => this.getProjectMutationStaleness(mutationContext) === 'current'
+        && this.isProcessorContextCurrent(context),
+    );
+    return confirmed || this.actionQueue.deferRetry(
       buildProjectSyncRetryErrorPure(result, mutationContext.actionType, mutationContext.projectId),
     );
   }
 
+  private confirmDeadLetterDurably(
+    ownerUserId: string, action: QueuedAction, reason: string, fence: () => boolean,
+  ): Promise<boolean> {
+    return this.actionQueue.moveToDeadLetterDurablyForOwner(ownerUserId, action, reason, fence)
+      .then(status => status === 'dead-letter');
+  }
   private async resolveCurrentProjectMutationResult(
-    action: QueuedAction,
-    payload: ProjectPayload,
-    result: ProjectSyncResult,
-    mutationContext: ProjectMutationContext,
-    failureTransferred: boolean,
+    action: QueuedAction, payload: ProjectPayload, result: ProjectSyncResult,
+    mutationContext: ProjectMutationContext, failureTransferred: boolean,
+    processorContext?: QueueProcessorContext,
   ): Promise<ActionQueueProcessorResult> {
     if (result.success) {
       this.updateProjectVersionIfNeeded(payload.project.id, result.newVersion);
@@ -690,12 +701,9 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
     }
 
     if (result.terminal) {
-      this.logger.warn(`${mutationContext.actionType} 永久失败，已转入死信`, {
-        projectId: payload.project.id,
-        failureReason: result.failureReason,
-      });
-      this.actionQueue.moveToDeadLetter(action, result.failureReason ?? '项目同步失败');
-      return true;
+      return await this.quarantineTerminalProjectMutation(
+        action, result, mutationContext, processorContext,
+      );
     }
 
     if (result.hasTerminalConflicts) return this.handleProjectMutationConflict(payload, result, mutationContext);
@@ -822,35 +830,26 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
     return doesProjectRetryPayloadMatchPure(payload, queuedProjectRetry);
   }
 
-  private applyProjectStopDecision(action: QueuedAction, decision: ProjectProcessorStopDecision): boolean {
-    if (decision.kind === 'continue') {
-      return false;
-    }
-
+  private async applyProjectStopDecision(
+    action: QueuedAction, decision: ProjectProcessorStopDecision, context?: QueueProcessorContext,
+  ): Promise<ActionQueueProcessorResult> {
+    if (decision.kind === 'continue') return false;
     if (decision.kind === 'warn') {
       this.logger.warn(decision.message, decision.data);
       return true;
     }
-
-    this.quarantineLegacyQueueAction(action, decision.reason);
-    return true;
+    return await this.quarantineLegacyQueueAction(action, decision.reason, context);
   }
 
   private shouldStopProjectMutation(
-    action: QueuedAction,
-    userId: string,
-    payload: ProjectPayload,
-    actionType: 'create' | 'update'
-  ): boolean {
-    const currentProject = this.projectState.getProject(payload.project.id);
+    action: QueuedAction, userId: string, payload: ProjectPayload, actionType: 'create' | 'update',
+    context?: QueueProcessorContext,
+  ): Promise<ActionQueueProcessorResult> {
     return this.applyProjectStopDecision(action, resolveProjectMutationStopDecision({
-      actionType,
-      currentProjectSyncSource: currentProject?.syncSource,
-      payloadProjectSyncSource: payload.project.syncSource,
-      projectId: payload.project.id,
-      sourceUserId: payload.sourceUserId,
-      userId,
-    }));
+      actionType, currentProjectSyncSource: this.projectState.getProject(payload.project.id)?.syncSource,
+      payloadProjectSyncSource: payload.project.syncSource, projectId: payload.project.id,
+      sourceUserId: payload.sourceUserId, userId,
+    }), context);
   }
 
   private async persistProjectConflictEvidence(
@@ -878,30 +877,34 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
     });
   }
 
-  private shouldStopProjectDelete(
-    action: QueuedAction,
-    userId: string,
-    payload: ProjectDeletePayload,
-    sourceUserId: string | null,
-  ): boolean {
-    return this.applyProjectStopDecision(action, resolveProjectDeleteStopDecision({
-      projectId: payload.projectId ?? action.entityId,
-      sourceUserId,
-      userId,
-    }));
-  }
 
-  private quarantineLegacyQueueAction(action: QueuedAction, reason: string): void {
-    this.logger.warn('检测到需人工确认的离线队列项，已转入失败记录', {
-      actionId: action.id,
-      entityType: action.entityType,
-      entityId: action.entityId,
-      reason,
+
+  private async quarantineLegacyQueueAction(
+    action: QueuedAction, reason: string, processorContext?: QueueProcessorContext,
+  ): Promise<ActionQueueProcessorResult> {
+    const ownerUserId = this.authService.currentUserId();
+    if (!ownerUserId) return this.deferQuarantine(action, reason);
+    this.logger.warn('检测到需人工确认的离线队列项，正在持久化转入失败记录', {
+      actionId: action.id, entityType: action.entityType, entityId: action.entityId, reason,
     });
-    this.actionQueue.moveToDeadLetter(action, reason);
+    if (!await this.confirmDeadLetterDurably(
+      ownerUserId, action, reason, () => this.isProcessorContextCurrent(processorContext),
+    )) return this.deferQuarantine(action, reason);
     if (!this.legacyQueueWarningShown) {
       this.legacyQueueWarningShown = true;
       this.toast.warning('检测到待确认的离线变更', '旧版或跨账号的队列项已转入失败记录，请确认后再重试');
     }
+    return true;
+  }
+
+  private isProcessorContextCurrent(context?: QueueProcessorContext): boolean {
+    return !context || (context.leaseSignal?.aborted !== true && context.isCurrent?.() !== false);
+  }
+
+  private deferQuarantine(action: QueuedAction, reason: string): ActionQueueProcessorResult {
+    return this.actionQueue.deferRetry({
+      code: 'SYNC_ACTION_QUARANTINE_PENDING', message: '离线队列项尚未完成持久化隔离，已保留原队列',
+      details: { reason: 'quarantine_not_confirmed', actionId: action.id, quarantineReason: reason },
+    });
   }
 }

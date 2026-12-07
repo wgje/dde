@@ -95,15 +95,15 @@ describe('parent-child-connection-integrity — filterParentChildDuplicateConnec
     expect(result).toBe(connections);
   });
 
-  it('过滤掉与活动父子关系重复的连接', () => {
+  it('view-only endpoint dedupe preserves every persisted relation record', () => {
     const tasks = [task({ id: 'c', parentId: 'p' })];
     const connections = [
       connection({ id: 'dup', source: 'p', target: 'c' }),
       connection({ id: 'other', source: 'x', target: 'y' }),
     ];
     const result = filterParentChildDuplicateConnections(tasks, connections);
-    expect(result).toHaveLength(1);
-    expect(result[0].id).toBe('other');
+    expect(result).toBe(connections);
+    expect(result.map(c => c.id)).toEqual(['dup', 'other']);
   });
 
   it('已软删除的重复连接被保留（避免破坏可恢复状态）', () => {
@@ -134,14 +134,13 @@ describe('parent-child-connection-integrity — softDeleteParentChildDuplicateCo
     expect(result).toBe(connections);
   });
 
-  it('对匹配的连接打上 deletedAt 与 updatedAt', () => {
+  it('never invents a tombstone for an endpoint-only match', () => {
     const tasks = [task({ id: 'c', parentId: 'p' })];
     const connections = [connection({ id: 'dup', source: 'p', target: 'c' })];
     const result = softDeleteParentChildDuplicateConnections(tasks, connections, NOW);
-    expect(result).toHaveLength(1);
-    expect(result[0].deletedAt).toBe(NOW);
-    expect(result[0].updatedAt).toBe(NOW);
-    // 原数组未被就地修改
+    expect(result).toBe(connections);
+    expect(result[0].deletedAt).toBeNull();
+    expect(result[0].updatedAt).toBe('2026-01-01T00:00:00Z');
     expect(connections[0].deletedAt).toBeNull();
   });
 

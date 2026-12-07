@@ -8,6 +8,7 @@ import {
 import {
   createMockAction,
   mockLoggerCategory,
+  mockQueueBackupService,
   mockToastService,
 } from './action-queue-storage.spec-helpers';
 
@@ -175,11 +176,15 @@ export function registerActionQueueStorageCoreSpecs(
       const service = context.getService();
       const action = createMockAction();
       service.moveToDeadLetter(action, 'test');
+      mockQueueBackupService.removeDeadLettersExactly.mockClear();
 
       service.dismissDeadLetter(action.id);
 
       expect(service.deadLetterSize()).toBe(0);
       expect(service.hasDeadLetters()).toBe(false);
+      expect(mockQueueBackupService.removeDeadLettersExactly).toHaveBeenCalledWith(
+        [expect.objectContaining({ action: expect.objectContaining({ id: action.id }) })], 'user-a',
+      );
     });
 
     it('dismissDeadLetter should preserve a remote-newer focus conflict at the service boundary', () => {
@@ -439,14 +444,22 @@ export function registerActionQueueStorageCoreSpecs(
 
     it('clearDeadLetterQueue should remove all items', () => {
       const service = context.getService();
-      service.moveToDeadLetter(createMockAction(), 'r1');
-      service.moveToDeadLetter(createMockAction(), 'r2');
+      const first = createMockAction();
+      const second = createMockAction();
+      service.moveToDeadLetter(first, 'r1');
+      service.moveToDeadLetter(second, 'r2');
       expect(service.deadLetterSize()).toBe(2);
+      mockQueueBackupService.removeDeadLettersExactly.mockClear();
 
       service.clearDeadLetterQueue();
 
       expect(service.deadLetterSize()).toBe(0);
       expect(service.hasDeadLetters()).toBe(false);
+      expect(mockQueueBackupService.removeDeadLettersExactly).toHaveBeenCalledWith(
+        [expect.objectContaining({ action: expect.objectContaining({ id: first.id }) }),
+          expect.objectContaining({ action: expect.objectContaining({ id: second.id }) })],
+        'user-a',
+      );
     });
 
     it('clearDeadLetterQueue should preserve remote-newer focus conflicts while clearing ordinary failures', () => {

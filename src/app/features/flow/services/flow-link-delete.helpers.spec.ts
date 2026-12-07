@@ -10,9 +10,11 @@ describe('flow-link-delete.helpers', () => {
       from: 'source-task',
       to: 'target-task',
       isCrossTree: true,
+      connectionId: 'relation-a',
     })).toEqual({
       fromKey: 'source-task',
       toKey: 'target-task',
+      connectionId: 'relation-a',
       isCrossTree: true,
     });
 
@@ -34,15 +36,25 @@ describe('flow-link-delete.helpers', () => {
     expect(resolveFlowLinkDeleteRequest({ from: '', to: 'target-task' })).toBeNull();
   });
 
+  it('keeps same-endpoint relation delete requests bound to their original IDs', () => {
+    expect(resolveCrossTreeDeleteRequests([
+      { from: 'parent', to: 'child', isCrossTree: true, connectionId: 'legacy-v1' },
+      { from: 'parent', to: 'child', isCrossTree: true, connectionId: 'explicit-v2' },
+    ])).toEqual([
+      { fromKey: 'parent', toKey: 'child', connectionId: 'legacy-v1', isCrossTree: true },
+      { fromKey: 'parent', toKey: 'child', connectionId: 'explicit-v2', isCrossTree: true },
+    ]);
+  });
+
   it('filters selected links down to cross-tree delete requests', () => {
     expect(resolveCrossTreeDeleteRequests([
-      { from: 'source-a', to: 'target-a', isCrossTree: true },
+      { from: 'source-a', to: 'target-a', isCrossTree: true, connectionId: 'relation-a' },
       { from: 'parent', to: 'child', isCrossTree: false },
-      { from: 'source-b', to: 'target-b', isCrossTree: true },
+      { from: 'source-b', to: 'target-b', isCrossTree: true, connectionId: 'relation-b' },
       { from: 'broken' },
     ])).toEqual([
-      { fromKey: 'source-a', toKey: 'target-a', isCrossTree: true },
-      { fromKey: 'source-b', toKey: 'target-b', isCrossTree: true },
+      { fromKey: 'source-a', toKey: 'target-a', connectionId: 'relation-a', isCrossTree: true },
+      { fromKey: 'source-b', toKey: 'target-b', connectionId: 'relation-b', isCrossTree: true },
     ]);
   });
 });

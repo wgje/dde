@@ -8,7 +8,7 @@
  * - chunkIds：把 id 列表按 size 切片（≤size 时单片返回副本）
  * - normalizeIds：去空白 + 去重，保持插入序
  * - getSnapshotByteSize：快照 JSON 的 UTF-8 字节数（TextEncoder，降级到 length）
- * - normalizeOfflineSnapshotProject：离线快照项目归一（保留软删任务、仅恢复活跃任务间连接）
+ * - normalizeOfflineSnapshotProject：离线快照项目归一（完整保留任务、连线和原始恢复证据；显示过滤由视图负责）
  *
  * 为什么抽离：AGENTS.md §12 单文件 ≤ 800 行硬线；ProjectDataService 长期越界，
  * 这些纯工具自洽且零依赖服务态，适合先行下切。

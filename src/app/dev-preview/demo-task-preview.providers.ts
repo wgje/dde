@@ -25,10 +25,17 @@ export function createDemoTask(state: string): Task {
     stage: 1, parentId: null, order: 1, rank: 1,
     status: state === 'completed' || state === 'archived' ? state : 'active',
     x: 0, y: 0, createdDate: date, displayId: '1',
-    ...(state.startsWith('sidecar') ? {
-      expected_minutes: 25, wait_minutes: 10, cognitive_load: 'high' as const,
+    ...(state.startsWith('parking') ? {
+      expected_minutes: state === 'parking-planning-result' ? 42 : 25,
+      wait_minutes: state === 'parking-planning-result' ? 12 : 10, cognitive_load: 'high' as const,
+    } : {}),
+    ...(state === 'parking-only' || state === 'parking-parked' || state === 'parking-mobile-parked' ? { parkingMeta: { state: 'parked' as const, parkedAt: date,
+      lastVisitedAt: null, contextSnapshot: null, reminder: null, pinned: false } } : {}),
+    ...(state.startsWith('sidecar') || state.startsWith('attention') || state.startsWith('parking-attention') ? {
       attentionMeta: { items: [{ id: crypto.randomUUID(), text: '确认按钮位置和文字',
-        level: 'warning' as const, done: false, createdAt: date, updatedAt: date }] },
+        level: 'warning' as const, done: false, createdAt: date, updatedAt: date },
+        ...(state === 'attention-result' ? [{ id: crypto.randomUUID(), text: '上线前检查',
+          level: 'info' as const, done: false, createdAt: date, updatedAt: date }] : [])] },
     } : {}),
   };
 }
@@ -60,7 +67,6 @@ export class DemoTaskPreviewMemory {
   }
   park(id: string): void {
     const task = this.getTask(id); if (!task || task.status !== 'active') return;
-    this.dockedTaskIds.update(ids => new Set([...ids, id]));
     void this.patch(id, { parkingMeta: { state: 'parked', parkedAt: new Date().toISOString(), lastVisitedAt: null,
       contextSnapshot: null, reminder: null, pinned: false } });
   }

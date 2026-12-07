@@ -21,6 +21,7 @@ import { SettingsModalBackupComponent, SettingsBackupAction } from '../shared/mo
 import { SettingsModalSiyuanComponent, SettingsSiyuanAction } from '../shared/modals/settings-modal-siyuan.component';
 import type { LocalBackupRestorePreview } from '../shared/modals/settings-modal/local-backup-ui.service';
 import { DEFAULT_FOCUS_PREFERENCES, FocusPreferences } from '../../models/focus';
+import { isDevelopmentDemoWorkspace } from '../../utils/demo-workspace-origin';
 import { DemoPreviewMemoryService } from './demo-preview-memory.service';
 
 @Component({
@@ -116,13 +117,13 @@ import { DemoPreviewMemoryService } from './demo-preview-memory.service';
             <app-dock-status-machine [forcedMode]="state() === 'minimal' ? 'minimal' : 'full'" />
           }
           @if (state() === 'gate') { <app-gate-card /> }
-          @if (state() === 'scene' || state() === 'follower-recovery' || state() === 'follower-exported' || state() === 'fragment' || state() === 'zen' || state() === 'burnout') {
+          @if (state() === 'scene' || state() === 'leader-collapse-before' || state() === 'leader-collapse-result' || state() === 'follower-recovery' || state() === 'follower-exported' || state() === 'fragment' || state() === 'zen' || state() === 'burnout') {
             <div class="contained-scene">
               @if (state() === 'follower-recovery' || state() === 'follower-exported') {
                 <button type="button" data-testid="follower-recovery-export" (click)="followerRecoveryExported.set(true)">导出安全包</button>
                 @if (followerRecoveryExported() || state() === 'follower-exported') { <output data-testid="follower-recovery-result">已保留待核对记录</output> }
               }
-              <app-dock-focus-scene [active]="true" [scrimOn]="true" [backdropInteractive]="state() !== 'follower-recovery' && state() !== 'follower-exported'" [sceneMode]="sceneMode()" [reducedMotion]="true" />
+              <app-dock-focus-scene [active]="true" [scrimOn]="sceneScrimOn()" [backdropInteractive]="state() !== 'follower-recovery' && state() !== 'follower-exported'" [sceneMode]="sceneMode()" [reducedMotion]="true" />
             </div>
           }
         }
@@ -132,6 +133,9 @@ import { DemoPreviewMemoryService } from './demo-preview-memory.service';
         @case ('recovery') {
           <div class="contained-overlay">
             <app-trash-modal [show]="true" [projectOwner]="memory.owner" [canPublishUi]="memory.canPublishUi" />
+            @if (memory.recoveryPending()) {
+              <button type="button" data-testid="recovery-release" (click)="releaseRecovery()">完成恢复</button>
+            }
           </div>
           <p role="status">{{ memory.toastMessage() }}</p>
         }
@@ -228,6 +232,8 @@ export class DemoPreviewSurfacesComponent {
   private readonly persistentReady = signal(false);
   @Input({ alias: 'widget' }) set widgetInput(value: string) { this.widget.set(value); }
   @Input({ alias: 'state' }) set stateInput(value: string) { this.state.set(value); }
+  private recoveryRelease: (() => void) | null = null;
+  releaseRecovery(): void { this.memory.setRecoveryPendingWait(null); this.recoveryRelease?.(); this.recoveryRelease = null; this.memory.releaseRecovery(); }
   readonly memory = inject(DemoPreviewMemoryService);
   readonly theme = signal<ThemeType>('default');
   readonly colorMode = signal<ColorMode>('light');
@@ -295,6 +301,8 @@ export class DemoPreviewSurfacesComponent {
     this.siyuanMode.set(state === 'siyuan-direct' ? 'direct' : state === 'siyuan-cache' ? 'cache-only' : 'extension-relay');
     this.transferMessage.set(state === 'attachment-done' ? '虚拟附件已导入：2 个文件' : '虚拟附件：2 个文件');
   }
+  sceneScrimOn(): boolean { return this.state() !== 'leader-collapse-result'; }
+
   sceneMode(): 'steady' | 'fragment' | 'zen' | 'burnout' {
     const state = this.state();
     return state === 'fragment' || state === 'zen' || state === 'burnout' ? state : 'steady';
@@ -303,6 +311,7 @@ export class DemoPreviewSurfacesComponent {
   constructor() {
     effect(() => {
       const state = this.state();
+      const key = this.persistentKey();
       if (this.widget() === 'settings') this.colorMode.set(state === 'dark' ? 'dark' : state === 'system' ? 'system' : 'light');
       const widget = this.widget();
       untracked(() => {
@@ -311,13 +320,65 @@ export class DemoPreviewSurfacesComponent {
           this.focusPreferences.set({ ...DEFAULT_FOCUS_PREFERENCES, ...(state === 'focus-off' ? { gateEnabled: false, strataEnabled: false, blackBoxEnabled: false } : {}) });
           this.memory.resetDailyState(state === 'routines-completed' ? 'daily-completed' : state);
         }
-        if (widget === 'recovery') this.memory.resetRecoveryState(state);
+        if (widget === 'recovery') { this.memory.resetRecoveryState(state); if (state === 'pending') this.memory.setRecoveryPendingWait(new Promise(resolve => queueMicrotask(() => this.recoveryRelease = resolve))); }
         if (widget === 'black-box') this.memory.resetBlackBoxState(state);
         if (widget === 'focus' || widget === 'daily') this.memory.resetDailyState(state);
         if (widget === 'focus' || widget === 'status') this.memory.resetStatusState(state);
-
+        this.restorePersistent(key);
         this.persistentReady.set(true);
       });
     });
+    effect(() => {
+      if (!this.persistentReady()) return;
+      const key = this.persistentKey();
+      const snapshot = { version: 1, theme: this.theme(), colorMode: this.colorMode(), focusPreferences: this.focusPreferences(), routineTitle: this.routineTitle(), routineMax: this.routineMax(), memory: this.memory.snapshot(), transfer: this.transferSnapshot() };
+      if (!this.canPersist(key)) return;
+      try { localStorage.setItem(`nanoflow.demo-preview.${key}`, JSON.stringify(snapshot)); } catch { /* the interactive preview remains usable */ }
+    });
   }
-}
+  private canPersist(key: string): boolean { return /^[a-z][a-z0-9-]{0,40}$/.test(key) && isDevelopmentDemoWorkspace(); }
+  private restorePersistent(key: string): void {
+    if (!this.canPersist(key)) return;
+    try {
+      const raw = localStorage.getItem(`nanoflow.demo-preview.${key}`);
+      if (!raw) return;
+      const value: unknown = JSON.parse(raw);
+      if (!value || typeof value !== 'object') return;
+      const data = value as Record<string, unknown>;
+      if (data.version !== 1) return;
+      this.restoreBasicPreferences(data);
+      this.restoreFocusPreferences(data.focusPreferences);
+      this.memory.restoreSnapshot(data.memory);
+      this.restoreTransferSnapshot(data.transfer);
+    } catch { /* preserve malformed bytes and use the in-memory baseline */ }
+  }
+  private restoreBasicPreferences(data: Record<string, unknown>): void {
+      if (data.theme === 'default' || data.theme === 'ocean' || data.theme === 'forest' || data.theme === 'sunset' || data.theme === 'lavender') this.theme.set(data.theme);
+      if (data.colorMode === 'light' || data.colorMode === 'dark' || data.colorMode === 'system') this.colorMode.set(data.colorMode);
+      if (typeof data.routineTitle === 'string') this.routineTitle.set(data.routineTitle);
+      if (typeof data.routineMax === 'number' && data.routineMax >= 1 && data.routineMax <= 24) this.routineMax.set(data.routineMax);
+  }
+  private restoreFocusPreferences(value: unknown): void {
+      if (value && typeof value === 'object') {
+        const prefs = value as Record<string, unknown>;
+        const defaults = DEFAULT_FOCUS_PREFERENCES;
+        const restored = { ...defaults };
+        for (const property of ['gateEnabled', 'blackBoxEnabled', 'strataEnabled'] as const) if (typeof prefs[property] === 'boolean') restored[property] = prefs[property];
+        for (const property of ['restReminderHighLoadMinutes', 'restReminderLowLoadMinutes', 'routineResetHourLocal'] as const) if (typeof prefs[property] === 'number' && Number.isFinite(prefs[property])) restored[property] = prefs[property];
+        this.focusPreferences.set(restored);
+      }
+  }
+  private transferSnapshot() {
+    return { autoResolve: this.autoResolve(), transferMessage: this.transferMessage(), restoreStep: this.restoreStep(), backupAuthorized: this.backupAuthorized(), backupHasHandle: this.backupHasHandle(), backupNeedsResume: this.backupNeedsResume(), backupAuto: this.backupAuto(), backupLast: this.backupLast(), selectedBackup: this.selectedBackup(), siyuanMode: this.siyuanMode(), siyuanMessage: this.siyuanMessage() };
+  }
+  private restoreTransferSnapshot(value: unknown): void {
+    if (!value || typeof value !== 'object') return;
+    const data = value as Record<string, unknown>;
+    const booleans = { autoResolve: this.autoResolve, backupAuthorized: this.backupAuthorized, backupHasHandle: this.backupHasHandle, backupNeedsResume: this.backupNeedsResume, backupAuto: this.backupAuto };
+    for (const key of Object.keys(booleans) as (keyof typeof booleans)[]) if (typeof data[key] === 'boolean') booleans[key].set(data[key]);
+    const texts = { transferMessage: this.transferMessage, backupLast: this.backupLast, siyuanMessage: this.siyuanMessage };
+    for (const key of Object.keys(texts) as (keyof typeof texts)[]) if (typeof data[key] === 'string') texts[key].set(data[key]);
+    if (data.restoreStep === 'idle' || data.restoreStep === 'list' || data.restoreStep === 'preview' || data.restoreStep === 'done') this.restoreStep.set(data.restoreStep);
+    if (data.siyuanMode === 'extension-relay' || data.siyuanMode === 'direct' || data.siyuanMode === 'cache-only') this.siyuanMode.set(data.siyuanMode);
+    if (typeof data.selectedBackup === 'number' && data.selectedBackup >= -1 && data.selectedBackup < this.virtualFiles.length) this.selectedBackup.set(data.selectedBackup);
+  }}

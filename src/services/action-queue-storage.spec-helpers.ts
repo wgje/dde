@@ -1,3 +1,9 @@
+import {
+  filterDeadLettersByRemovals,
+  getDeadLetterRecoveryDigest,
+  planDeadLetterRecoveryAppend,
+  planDeadLetterSnapshot,
+} from './queue-backup-deadletter-write.helpers';
 import { signal } from '@angular/core';
 import { vi } from 'vitest';
 
@@ -29,11 +35,41 @@ export const mockNetworkAwarenessService = {
 const mockQueueBackupState = {
   queues: new Map<string, QueuedAction[]>(),
   deadLetters: new Map<string, DeadLetterItem[]>(),
+  removedDeadLetters: new Map<string, Set<string>>(),
   recordFoundOwners: new Set<string>(),
   deadLetterRecordFoundOwners: new Set<string>(),
 };
 
+function mockDeadLetterRecord(ownerUserId: string): unknown {
+  return mockQueueBackupState.deadLetterRecordFoundOwners.has(ownerUserId)
+    ? { id: `dead-letter-backup:${ownerUserId}`, ownerUserId,
+      deadLetters: mockQueueBackupState.deadLetters.get(ownerUserId) ?? [], savedAt: 'mock' }
+    : undefined;
+}
+
+function mockRemoveDeadLettersExactly(observed: DeadLetterItem[], ownerUserId: string): DeadLetterItem[] | null {
+  const current = mockQueueBackupState.deadLetterRecordFoundOwners.has(ownerUserId)
+    ? (mockQueueBackupState.deadLetters.get(ownerUserId) ?? []) : null;
+  if (current === null) return observed.length === 0 ? [] : null;
+  const removed = mockQueueBackupState.removedDeadLetters.get(ownerUserId) ?? new Set<string>();
+  const observedDigests = new Set(observed.map(item => getDeadLetterRecoveryDigest(ownerUserId, item)));
+  for (const digest of observedDigests) removed.add(digest);
+  const committed = current.filter(item => !observedDigests.has(getDeadLetterRecoveryDigest(ownerUserId, item)));
+  mockQueueBackupState.removedDeadLetters.set(ownerUserId, removed);
+  mockQueueBackupState.deadLetters.set(ownerUserId, committed);
+  mockQueueBackupState.deadLetterRecordFoundOwners.add(ownerUserId);
+  return committed;
+}
+
 export const mockQueueBackupService = {
+  readFocusConflictArchiveRecordForOwner: vi.fn(async () => null),
+  appendDeadLettersStrictly: vi.fn(async (incoming: DeadLetterItem[], ownerUserId: string, seed: DeadLetterItem[] = []) => {
+    const id = `dead-letter-backup:${ownerUserId}`;
+    const next = planDeadLetterRecoveryAppend(mockQueueBackupState.deadLetterRecordFoundOwners.has(ownerUserId)
+      ? { id, ownerUserId, deadLetters: mockQueueBackupState.deadLetters.get(ownerUserId) ?? [] } : undefined, id, ownerUserId, incoming, seed);
+    if (next !== null) { mockQueueBackupState.deadLetters.set(ownerUserId, next); mockQueueBackupState.deadLetterRecordFoundOwners.add(ownerUserId); }
+    return next;
+  }),
   backupQueue: vi.fn(async (queue: QueuedAction[], ownerUserId: string) => {
     mockQueueBackupState.queues.set(ownerUserId, queue);
     mockQueueBackupState.recordFoundOwners.add(ownerUserId);
@@ -44,16 +80,26 @@ export const mockQueueBackupService = {
       ? (mockQueueBackupState.queues.get(ownerUserId) ?? [])
       : null
   )),
+  removeDeadLettersExactly: vi.fn(async (observed: DeadLetterItem[], ownerUserId: string) =>
+    mockRemoveDeadLettersExactly(observed, ownerUserId)),
   backupDeadLetters: vi.fn(async (deadLetters: DeadLetterItem[], ownerUserId: string) => {
-    mockQueueBackupState.deadLetters.set(ownerUserId, deadLetters);
+    const recordId = `dead-letter-backup:${ownerUserId}`;
+    const removalRecordId = `dead-letter-removal:${ownerUserId}`;
+    const removedSet = mockQueueBackupState.removedDeadLetters.get(ownerUserId) ?? new Set<string>();
+    const next = planDeadLetterSnapshot(mockDeadLetterRecord(ownerUserId), removedSet.size > 0
+      ? { id: removalRecordId, ownerUserId, removed: [...removedSet], savedAt: 'mock' } : undefined,
+    recordId, removalRecordId, ownerUserId, deadLetters);
+    if (next === null) return false;
+    mockQueueBackupState.deadLetters.set(ownerUserId, next);
     mockQueueBackupState.deadLetterRecordFoundOwners.add(ownerUserId);
     return true;
   }),
-  restoreDeadLetters: vi.fn(async (ownerUserId: string) => (
-    mockQueueBackupState.deadLetterRecordFoundOwners.has(ownerUserId)
-      ? (mockQueueBackupState.deadLetters.get(ownerUserId) ?? [])
-      : null
-  )),
+  restoreDeadLetters: vi.fn(async (ownerUserId: string) => {
+    if (!mockQueueBackupState.deadLetterRecordFoundOwners.has(ownerUserId)) return null;
+    const removed = mockQueueBackupState.removedDeadLetters.get(ownerUserId);
+    const items = mockQueueBackupState.deadLetters.get(ownerUserId) ?? [];
+    return removed && removed.size > 0 ? filterDeadLettersByRemovals(ownerUserId, items, removed) : items;
+  }),
   updateQueue: vi.fn(async (
     ownerUserId: string,
     updater: (
@@ -72,8 +118,11 @@ export const mockQueueBackupService = {
 };
 
 export function resetQueueBackupMocks(): void {
+  mockQueueBackupService.readFocusConflictArchiveRecordForOwner.mockReset();
+  mockQueueBackupService.readFocusConflictArchiveRecordForOwner.mockResolvedValue(null);
   mockQueueBackupState.queues.clear();
   mockQueueBackupState.deadLetters.clear();
+  mockQueueBackupState.removedDeadLetters.clear();
   mockQueueBackupState.recordFoundOwners.clear();
   mockQueueBackupState.deadLetterRecordFoundOwners.clear();
   mockQueueBackupService.backupQueue.mockReset();
@@ -90,16 +139,27 @@ export function resetQueueBackupMocks(): void {
   ));
   mockQueueBackupService.backupDeadLetters.mockReset();
   mockQueueBackupService.backupDeadLetters.mockImplementation(async (deadLetters: DeadLetterItem[], ownerUserId: string) => {
-    mockQueueBackupState.deadLetters.set(ownerUserId, deadLetters);
+    const recordId = `dead-letter-backup:${ownerUserId}`;
+    const removalRecordId = `dead-letter-removal:${ownerUserId}`;
+    const removedSet = mockQueueBackupState.removedDeadLetters.get(ownerUserId) ?? new Set<string>();
+    const next = planDeadLetterSnapshot(mockDeadLetterRecord(ownerUserId), removedSet.size > 0
+      ? { id: removalRecordId, ownerUserId, removed: [...removedSet], savedAt: 'mock' } : undefined,
+    recordId, removalRecordId, ownerUserId, deadLetters);
+    if (next === null) return false;
+    mockQueueBackupState.deadLetters.set(ownerUserId, next);
     mockQueueBackupState.deadLetterRecordFoundOwners.add(ownerUserId);
     return true;
   });
+  mockQueueBackupService.removeDeadLettersExactly.mockReset();
+  mockQueueBackupService.removeDeadLettersExactly.mockImplementation(
+    async (observed: DeadLetterItem[], ownerUserId: string) => mockRemoveDeadLettersExactly(observed, ownerUserId));
   mockQueueBackupService.restoreDeadLetters.mockReset();
-  mockQueueBackupService.restoreDeadLetters.mockImplementation(async (ownerUserId: string) => (
-    mockQueueBackupState.deadLetterRecordFoundOwners.has(ownerUserId)
-      ? (mockQueueBackupState.deadLetters.get(ownerUserId) ?? [])
-      : null
-  ));
+  mockQueueBackupService.restoreDeadLetters.mockImplementation(async (ownerUserId: string) => {
+    if (!mockQueueBackupState.deadLetterRecordFoundOwners.has(ownerUserId)) return null;
+    const removed = mockQueueBackupState.removedDeadLetters.get(ownerUserId);
+    const items = mockQueueBackupState.deadLetters.get(ownerUserId) ?? [];
+    return removed && removed.size > 0 ? filterDeadLettersByRemovals(ownerUserId, items, removed) : items;
+  });
   mockQueueBackupService.updateQueue.mockReset();
   mockQueueBackupService.updateQueue.mockImplementation(async (
     ownerUserId: string,

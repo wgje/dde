@@ -1,3 +1,4 @@
+import { exportLocalMutationRecoveryEvidence, collectLocalMutationRecoveryValidationErrors } from './local-mutation-data-safety-bridge';
 import { decodeFocusConflictArchiveRecord } from './focus-conflict-archive.helpers';
 import { filterArchivedFocusActions, filterArchivedFocusDeadLetters } from './focus-conflict-archive-queue.helpers';
 import { preflightFocusArchiveActionQueue, readFocusConflictArchiveBackupRecord } from './focus-conflict-archive-backup.helpers';
@@ -56,7 +57,15 @@ import {
 } from './data-safety-indexeddb-local-state';
 import { DATA_SAFETY_RESTORE_MARKER_HEARTBEAT_MS } from './data-safety-indexeddb-restore-marker-lease';
 import { collectConflictRestoreValidationErrors } from './data-safety-conflict-restore.helpers';
-import { collectOfflineSnapshotRestoreValidationErrors } from './data-safety-offline-snapshot-restore.helpers';
+import {
+  collectOfflineSnapshotPendingJournalRestoreConflicts,
+  collectOfflineSnapshotRestoreValidationErrors,
+} from './data-safety-offline-snapshot-restore.helpers';
+import {
+  capturePendingSnapshotEvidence,
+  readPendingSnapshotJournalExport,
+  resolveExportPendingWrites,
+} from './data-safety-pending-snapshot.helpers';
 
 interface IndexedDbDataSafetySnapshotRows {
   projects: UnknownRecord[];
@@ -154,6 +163,17 @@ export async function exportDataSafetyPackageFromIndexedDb(
   db: IDBDatabase,
   options: IndexedDbDataSafetyExportOptions,
 ): Promise<DataSafetyExportPackage> {
+  // Synchronous owner fence before any async work, with full union validation (foreign/rebind rejects).
+  const pendingWrites = collectExportPendingWrites(
+    options.ownerUserId,
+    options.offlineSnapshots?.pendingWrites,
+  );
+  const durableJournal = await readPendingSnapshotJournalExport(options.ownerUserId);
+  const offlineSnapshots = buildOfflineSnapshotMirrors(
+    options.offlineSnapshots,
+    pendingWrites,
+    durableJournal,
+  );
   const [projects, tasks, connections, syncCursors, meta] = await Promise.all([
     getAllFromStore<UnknownRecord>(db, DB_CONFIG.stores.projects),
     getAllFromStore<UnknownRecord>(db, DB_CONFIG.stores.tasks),
@@ -162,6 +182,7 @@ export async function exportDataSafetyPackageFromIndexedDb(
     getFromStore<UnknownRecord>(db, DB_CONFIG.stores.meta, 'meta'),
   ]);
   const retryQueue = options.retryQueue ?? [];
+  const localMutationRecovery = await exportLocalMutationRecoveryEvidence(options.ownerUserId);
   const focusConflictArchives = await readFocusConflictArchiveBackupRecord(options.ownerUserId);
   const actionQueue = filterArchivedFocusActions(options.actionQueue ?? [], focusConflictArchives);
   const deadLetters = filterArchivedFocusDeadLetters(options.deadLetters ?? [], focusConflictArchives);
@@ -172,10 +193,42 @@ export async function exportDataSafetyPackageFromIndexedDb(
 
   return buildDataSafetyExportPackageFromRows(
     { projects, tasks, connections, syncCursors, meta },
-    { retryQueue, actionQueue, deadLetters, focusConflictArchives },
-    options,
+    { retryQueue, actionQueue, deadLetters, focusConflictArchives, localMutationRecovery },
+    { ...options, offlineSnapshots },
     offlineCommandStoreExport,
   );
+}
+
+/**
+ * Export must never drop recovery bytes: valid evidence is normalized; malformed supplied evidence is
+ * retained verbatim so restore fails closed with an explanation instead of losing the payload.
+ */
+function collectExportPendingWrites(
+  ownerUserId: string,
+  supplied: DataSafetyOfflineSnapshotMirrors['pendingWrites'],
+): DataSafetyOfflineSnapshotMirrors['pendingWrites'] {
+  try {
+    return resolveExportPendingWrites(ownerUserId, supplied);
+  } catch {
+    const registry = capturePendingSnapshotEvidence(ownerUserId);
+    const raw = Array.isArray(supplied) ? supplied : [];
+    return [...registry, ...raw] as DataSafetyOfflineSnapshotMirrors['pendingWrites'];
+  }
+}
+
+/** Preserves the legacy `{localStorage, indexedDb}` shape when no recovery evidence exists. */
+function buildOfflineSnapshotMirrors(
+  supplied: DataSafetyOfflineSnapshotMirrors | null | undefined,
+  pendingWrites: DataSafetyOfflineSnapshotMirrors['pendingWrites'] | undefined,
+  durableJournal: DataSafetyOfflineSnapshotMirrors['pendingJournal'] | null,
+): DataSafetyOfflineSnapshotMirrors | null | undefined {
+  const hasWrites = pendingWrites !== undefined && pendingWrites.length > 0;
+  if (!hasWrites && !durableJournal) return supplied;
+  return {
+    ...(supplied ?? {}),
+    ...(hasWrites ? { pendingWrites } : {}),
+    ...(durableJournal ? { pendingJournal: durableJournal } : {}),
+  };
 }
 
 function buildDataSafetyExportPackageFromRows(
@@ -185,6 +238,7 @@ function buildDataSafetyExportPackageFromRows(
     actionQueue: DataSafetyQueuedAction[];
     deadLetters: DataSafetyDeadLetterItem[];
     focusConflictArchives: DataSafetyLocalStateSnapshot['focusConflictArchives'];
+    localMutationRecovery?: DataSafetyLocalStateSnapshot['localMutationRecovery'];
   },
   options: IndexedDbDataSafetyExportOptions,
   offlineCommandStoreExport?: OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown>,
@@ -204,6 +258,7 @@ function buildDataSafetyExportPackageFromRows(
     actionQueue: queues.actionQueue,
     deadLetters: queues.deadLetters,
     focusConflictArchives: queues.focusConflictArchives,
+    ...(queues.localMutationRecovery ? { localMutationRecovery: queues.localMutationRecovery } : {}),
     conflicts: options.conflicts ?? [],
     taskTombstones: options.taskTombstones ?? {},
     connectionTombstones: options.connectionTombstones ?? [],
@@ -226,12 +281,10 @@ function buildDataSafetyExportPackageFromRows(
     },
   };
   if (offlineCommandStoreExport) {
-    const pendingOfflineCommands = offlineCommandStoreExport.commands.filter(command =>
-      command.status === 'pending'
-      || command.status === 'sent'
-      || command.status === 'unknown'
-      || command.status === 'rejected',
-    ).length;
+    const commands = Array.isArray(offlineCommandStoreExport.commands)
+      ? offlineCommandStoreExport.commands
+      : [];
+    const pendingOfflineCommands = commands.filter(command => isPendingOfflineCommand(command.status)).length;
     syncSnapshot.syncState.pendingCount += pendingOfflineCommands;
     syncSnapshot.queueCounts.retryQueue += pendingOfflineCommands;
     return buildOfflineCommandDataSafetyPackage({
@@ -256,6 +309,13 @@ function buildDataSafetyExportPackageFromRows(
     replayLog: options.replayLog ?? [],
     lastWriteExplain: options.lastWriteExplain ?? null,
   });
+}
+
+function isPendingOfflineCommand(status: unknown): boolean {
+  return status === 'pending'
+    || status === 'sent'
+    || status === 'unknown'
+    || status === 'rejected';
 }
 
 export async function restoreDataSafetyPackageToIndexedDb(
@@ -296,7 +356,7 @@ async function executeDataSafetyRestore(
 ): Promise<IndexedDbDataSafetyRestoreResult> {
   const current = await readCurrentLocalData(db);
   const plan = buildRestorePlan(pkg, current);
-  const localStatePreflightErrors = collectLocalStatePreflightErrors(pkg);
+  const localStatePreflightErrors = await collectLocalStatePreflightErrors(pkg);
   if (localStatePreflightErrors.length > 0) {
     return buildLocalStatePreflightFailure(plan, localStatePreflightErrors);
   }
@@ -409,11 +469,13 @@ function validateRestorePackage(
   };
 }
 
-function collectLocalStatePreflightErrors(pkg: DataSafetyExportPackage): string[] {
+async function collectLocalStatePreflightErrors(pkg: DataSafetyExportPackage): Promise<string[]> {
   return [
+    ...await collectLocalMutationRecoveryValidationErrors(pkg.localState.localMutationRecovery, pkg.ownerUserId),
     ...collectTombstoneRestoreValidationErrors(pkg),
     ...collectConflictRestoreValidationErrors(pkg),
     ...collectOfflineSnapshotRestoreValidationErrors(pkg),
+    ...await collectOfflineSnapshotPendingJournalRestoreConflicts(pkg),
   ];
 }
 

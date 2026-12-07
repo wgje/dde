@@ -1,3 +1,4 @@
+import { LocalMutationStartupRecoveryService } from '../../services/local-mutation-startup-recovery.service';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { DestroyRef, Injector, runInInjectionContext, signal } from '@angular/core';
 import { ActionQueueService } from '../../services/action-queue.service';
@@ -84,7 +85,7 @@ describe('Sync Integrity Invariants (2026-02-07)', () => {
 
     const injector = Injector.create({
       providers: [
-        ActionQueueService,
+        ActionQueueService, LocalMutationStartupRecoveryService,
         ActionQueueEnqueueMutationService,
         ActionQueueOwnerStorageService,
         ActionQueueSchedulerService,

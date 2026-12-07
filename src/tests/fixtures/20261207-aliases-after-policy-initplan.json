@@ -1,0 +1,1034 @@
+{
+  "schemaVersion": 2,
+  "format": "MIGRATION_VERSION_ALIASES_V1",
+  "ledgerSnapshotPath": "scripts/migration-ledger-snapshot.json",
+  "expectedProjectRef": "fkhihclpghmmtbbywvoj",
+  "aliases": [
+    {
+      "sourcePath": "supabase/migrations/20260609020000_drop_entity_uuid_defaults.sql",
+      "sourceVersion": "20260609020000",
+      "sourceName": "drop_entity_uuid_defaults",
+      "sourceSha256": "752669279232AFD7A59A8B914CA71BAD80B49A8CCB2D3849F949A5660EAB27AD",
+      "appliedAliases": [
+        {
+          "version": "20261124034742",
+          "name": "entity_uuid_defaults_and_user_preferences_identity_convergence"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20260715005823_attachment_cleanup_cloud_outbox.sql",
+      "sourceVersion": "20260715005823",
+      "sourceName": "attachment_cleanup_cloud_outbox",
+      "sourceSha256": "3910A91DB8FD9C367F1C1A8FD3338BF4772EB15CC6F4C4210566BD68BDAA4484",
+      "appliedAliases": [
+        {
+          "version": "20261124034216",
+          "name": "attachment_cleanup_outbox_convergence"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20260715016000_safe_delete_tasks_retirement.sql",
+      "sourceVersion": "20260715016000",
+      "sourceName": "safe_delete_tasks_retirement",
+      "sourceSha256": "DC8A4EBC4E48347B70E3BD095BEAB537EF78573785D05501A3C7FCEC4F1C13F0",
+      "appliedAliases": [
+        {
+          "version": "20261124040138",
+          "name": "destructive_helper_service_role_contract_convergence"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20260715018200_project_delta_keyset_covering_indexes.sql",
+      "sourceVersion": "20260715018200",
+      "sourceName": "project_delta_keyset_covering_indexes",
+      "sourceSha256": "4E52B6A2F8440A4F943124920133A75325C12EB5DFEA7A435047A9C99278B59D",
+      "appliedAliases": [
+        {
+          "version": "20261124023512",
+          "name": "project_delta_keyset_covering_indexes"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20260715018400_widget_active_lookup_indexes.sql",
+      "sourceVersion": "20260715018400",
+      "sourceName": "widget_active_lookup_indexes",
+      "sourceSha256": "0A793F4A9E095B2BA5BC54F60AEC3F594956070CC32B86B620D8D2A4355997E6",
+      "appliedAliases": [
+        {
+          "version": "20261124023525",
+          "name": "widget_active_lookup_indexes"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20260715018600_black_box_keyset_covering_index.sql",
+      "sourceVersion": "20260715018600",
+      "sourceName": "black_box_keyset_covering_index",
+      "sourceSha256": "525A198C3EBC712DBD02C4A62E45186708B120A17002669E3BC841B0CF4F8C14",
+      "appliedAliases": [
+        {
+          "version": "20261124033209",
+          "name": "black_box_keyset_covering_index_transactional"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20260716000200_personal_retention_cleanup_indexes.sql",
+      "sourceVersion": "20260716000200",
+      "sourceName": "personal_retention_cleanup_indexes",
+      "sourceSha256": "CED4D7081A76776CD01E63AE8E1FD35DD55B462438A9587E61FC5E9ABF813C25",
+      "appliedAliases": [
+        {
+          "version": "20261124023536",
+          "name": "personal_retention_cleanup_indexes"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20260716001500_dr_maintenance_cleanup_indexes.sql",
+      "sourceVersion": "20260716001500",
+      "sourceName": "dr_maintenance_cleanup_indexes",
+      "sourceSha256": "7CC0C64F5688928E5B9650732BC86A752A76FFA58593EDF54A24751988BC005A",
+      "appliedAliases": [
+        {
+          "version": "20261124023547",
+          "name": "dr_maintenance_cleanup_indexes"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20260716043500_widget_operational_retention.sql",
+      "sourceVersion": "20260716043500",
+      "sourceName": "widget_operational_retention",
+      "sourceSha256": "2F289D080192E111246F5D068985F961CE7115C7EDDA675720B3BA88F949ECBF",
+      "appliedAliases": [
+        {
+          "version": "20261124035626",
+          "name": "widget_operational_retention_function_and_cron"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20260718003100_task_tombstone_keyset_pagination.sql",
+      "sourceVersion": "20260718003100",
+      "sourceName": "task_tombstone_keyset_pagination",
+      "sourceSha256": "821657508C154DFFEA3CE3093EACB08416FBF0330CBF576115DD71FEBFDC1847",
+      "appliedAliases": [
+        {
+          "version": "20261124035323",
+          "name": "keyset_index_and_required_identity_convergence"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20260727000000_sync_upsert_task_write_intent_guard.sql",
+      "sourceVersion": "20260727000000",
+      "sourceName": "sync_upsert_task_write_intent_guard",
+      "sourceSha256": "CFBA7F44E31736780061B2619CB33966EAF7BBE858AC2371CDDB443A458E324F",
+      "appliedAliases": [
+        {
+          "version": "20261124040517",
+          "name": "sync_upsert_task_write_intent_guard_apply"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20260728000100_widget_legacy_retired_primary_keys.sql",
+      "sourceVersion": "20260728000100",
+      "sourceName": "widget_legacy_retired_primary_keys",
+      "sourceSha256": "3B37FB2EEB03057CA3AD0700F8819B7D45FBC7F88F38E5A57E48365D21102B39",
+      "appliedAliases": [
+        {
+          "version": "20261124034615",
+          "name": "widget_legacy_retired_primary_keys_convergence"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20260730000000_transcription_usage_quota_immutability.sql",
+      "sourceVersion": "20260730000000",
+      "sourceName": "transcription_usage_quota_immutability",
+      "sourceSha256": "E6385360F93555357A96E30D33AD2B374FE85A8CBC3C50D254592A78068366DE",
+      "appliedAliases": [
+        {
+          "version": "20261124035042",
+          "name": "internal_auxiliary_table_acl_convergence"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20260731000000_external_source_link_operation_identity.sql",
+      "sourceVersion": "20260731000000",
+      "sourceName": "external_source_link_operation_identity",
+      "sourceSha256": "95E23396F147E9BED67C1DFCBF11DDCC53908579E1A4D6C62EC3F4453025D5AF",
+      "appliedAliases": [
+        {
+          "version": "20261124034105",
+          "name": "external_source_link_operation_identity_convergence"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261121060000_widget_focus_action_durable_receipt.sql",
+      "sourceVersion": "20261121060000",
+      "sourceName": "widget_focus_action_durable_receipt",
+      "sourceSha256": "515CD80C5C8B9B72E6D240BA2E27BA54DD24A98D3912EF1A61BE3740F9E3AB08",
+      "appliedAliases": [
+        {
+          "version": "20261122053816",
+          "name": "widget_focus_action_durable_receipt"
+        },
+        {
+          "version": "20261122053936",
+          "name": "widget_focus_action_durable_receipt_exact_repair"
+        }
+      ],
+      "sourceApplied": true
+    },
+    {
+      "sourcePath": "supabase/migrations/20261123010000_non_destructive_security_definer_read_rpc_invoker.sql",
+      "sourceVersion": "20261123010000",
+      "sourceName": "non_destructive_security_definer_read_rpc_invoker",
+      "sourceSha256": "FD6C469633A0D27AC67B57E9E68876B9D231E7A7BBB6909BD2BCFBE90A1E1D27",
+      "appliedAliases": [
+        {
+          "version": "20261123024603",
+          "name": "non_destructive_security_definer_read_rpc_invoker"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261128090000_atomic_focus_routine_owner_upsert.sql",
+      "sourceVersion": "20261128090000",
+      "sourceName": "atomic_focus_routine_owner_upsert",
+      "sourceSha256": "CCCBD1BF1CCAE22ADCA064299F1845A7CDE497D3620127C216E261632D61555D",
+      "appliedAliases": [
+        {
+          "version": "20261128153245",
+          "name": "atomic_focus_routine_owner_upsert_20261128090000"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261128100000_offline_command_receipt_identity.sql",
+      "sourceVersion": "20261128100000",
+      "sourceName": "offline_command_receipt_identity",
+      "sourceSha256": "56D6DFF4C1F837091FD5210CB058DFECBD58AD194FD1A5435BB280844D020EE6",
+      "appliedAliases": [
+        {
+          "version": "20261128154611",
+          "name": "offline_command_receipt_identity_20261128100000"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261128170000_sync_upsert_connection_stale_fail_closed.sql",
+      "sourceVersion": "20261128170000",
+      "sourceName": "sync_upsert_connection_stale_fail_closed",
+      "sourceSha256": "DCEF54929D67F445BFC5C4F420E0C74404955113EA824539654D4A8994D03BC1",
+      "appliedAliases": [
+        {
+          "version": "20261128155847",
+          "name": "sync_upsert_connection_stale_fail_closed_20261128170000"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261129120000_sync_upsert_blackbox_entry_owner_conflict_fence.sql",
+      "sourceVersion": "20261129120000",
+      "sourceName": "sync_upsert_blackbox_entry_owner_conflict_fence",
+      "sourceSha256": "C98E638FB243ABDBFD864B007A47C3D8AB73ABB3F29E74D6AE8DFB892C97CEAF",
+      "sourceApplied": false,
+      "appliedAliases": [
+        {
+          "version": "20261130141823",
+          "name": "sync_upsert_blackbox_entry_owner_conflict_fence"
+        }
+      ]
+    },
+    {
+      "sourcePath": "supabase/migrations/20261129140000_updated_at_trigger_deduplication.sql",
+      "sourceVersion": "20261129140000",
+      "sourceName": "updated_at_trigger_deduplication",
+      "sourceSha256": "950D30A077A89E3D12C942B01E622036FF3D302910AA19CD9F3502FD8C119AAC",
+      "sourceApplied": false,
+      "appliedAliases": [
+        {
+          "version": "20261130141902",
+          "name": "updated_at_trigger_deduplication"
+        }
+      ]
+    },
+    {
+      "sourcePath": "supabase/migrations/20261129150000_sync_upsert_blackbox_stale_noop.sql",
+      "sourceVersion": "20261129150000",
+      "sourceName": "sync_upsert_blackbox_stale_noop",
+      "sourceSha256": "A648F3BA1BF4D236E19827EA146792F2393BBF2AD3F2391B100BA98FB02BC4DC",
+      "sourceApplied": false,
+      "appliedAliases": [
+        {
+          "version": "20261130141957",
+          "name": "sync_upsert_blackbox_stale_noop"
+        }
+      ]
+    },
+    {
+      "sourcePath": "supabase/migrations/20261129160000_sync_upsert_project_stale_noop.sql",
+      "sourceVersion": "20261129160000",
+      "sourceName": "sync_upsert_project_stale_noop",
+      "sourceSha256": "06789A37267BC716D7766657ECD9BEAA767DB5C6138513C3721A437A28D782E6",
+      "sourceApplied": false,
+      "appliedAliases": [
+        {
+          "version": "20261130142027",
+          "name": "sync_upsert_project_stale_noop"
+        }
+      ]
+    },
+    {
+      "sourcePath": "supabase/migrations/20261129170000_widget_user_foreign_key_indexes.sql",
+      "sourceVersion": "20261129170000",
+      "sourceName": "widget_user_foreign_key_indexes",
+      "sourceSha256": "65C964AC391C33C37B06F6E67DB64BD9DE06F85B7099832800D15AC09027BA69",
+      "sourceApplied": false,
+      "appliedAliases": [
+        {
+          "version": "20261130142104",
+          "name": "widget_user_foreign_key_indexes"
+        }
+      ]
+    },
+    {
+      "sourcePath": "supabase/migrations/20261130110000_revoke_direct_task_project_delete.sql",
+      "sourceVersion": "20261130110000",
+      "sourceName": "revoke_direct_task_project_delete",
+      "sourceSha256": "D71D4AEAF79F3000E337B338A2C01117456D57EB125AD6E2F53D725EAF547EF8",
+      "sourceApplied": false,
+      "appliedAliases": [
+        {
+          "version": "20261130142141",
+          "name": "revoke_direct_task_project_delete"
+        }
+      ]
+    },
+    {
+      "sourcePath": "supabase/migrations/20261130120000_sync_delete_tasks_require_baseline.sql",
+      "sourceVersion": "20261130120000",
+      "sourceName": "sync_delete_tasks_require_baseline",
+      "sourceSha256": "8B72147B79869E9DE25B22F9141CE153B2638AD33CB28698287274B7B0037664",
+      "sourceApplied": false,
+      "appliedAliases": [
+        {
+          "version": "20261130142206",
+          "name": "sync_delete_tasks_require_baseline"
+        }
+      ]
+    },
+    {
+      "sourcePath": "supabase/migrations/20261130130000_core_table_authenticated_privilege_convergence.sql",
+      "sourceVersion": "20261130130000",
+      "sourceName": "core_table_authenticated_privilege_convergence",
+      "sourceSha256": "405A8E82175DDE7DBEAEA76A31CE9586015CC422F9136BAA30C50066A17E8A20",
+      "sourceApplied": false,
+      "appliedAliases": [
+        {
+          "version": "20261130142250",
+          "name": "core_table_authenticated_privilege_convergence"
+        }
+      ]
+    },
+    {
+      "sourcePath": "supabase/migrations/20260509145500_sync_rpc_lww_upsert_semantics.sql",
+      "sourceVersion": "20260509145500",
+      "sourceName": "sync_rpc_lww_upsert_semantics",
+      "sourceSha256": "204976840C042142969099BE078A1406F42C7567D7DA0DF9C89CE6001959CD51",
+      "appliedAliases": [
+        {
+          "version": "20260510023348",
+          "name": "sync_rpc_lww_upsert_semantics"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20260518162000_external_source_links_stale_write_protection.sql",
+      "sourceVersion": "20260518162000",
+      "sourceName": "external_source_links_stale_write_protection",
+      "sourceSha256": "51FDAC349AAC86D5B18645402459940DE543A275422951F8005005C04357C89F",
+      "appliedAliases": [
+        {
+          "version": "20260518163812",
+          "name": "external_source_links_stale_write_protection"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20260521090000_optimize_parked_tasks_delta.sql",
+      "sourceVersion": "20260521090000",
+      "sourceName": "optimize_parked_tasks_delta",
+      "sourceSha256": "23CD881BA946D5B4DD2E03D8E2083ECBB131D465BC8D30FBB8DDBDB46A0F2A51",
+      "appliedAliases": [
+        {
+          "version": "20260525045715",
+          "name": "optimize_parked_tasks_delta"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20260531124000_advisor_followup_index_cleanup.sql",
+      "sourceVersion": "20260531124000",
+      "sourceName": "advisor_followup_index_cleanup",
+      "sourceSha256": "66C8C12A672345EDAD917365892B2DD45C5CECC3C52C09CA371C025FE6CC1035",
+      "appliedAliases": [
+        {
+          "version": "20260531082821",
+          "name": "advisor_followup_index_cleanup"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20260531125000_quarantine_digest_and_audit_origin_hardening.sql",
+      "sourceVersion": "20260531125000",
+      "sourceName": "quarantine_digest_and_audit_origin_hardening",
+      "sourceSha256": "32ECF3693F3C30399D15BB63FE9DC6AE3E0E8FC963FA72AFAF5AFB5F112731D6",
+      "appliedAliases": [
+        {
+          "version": "20260531084259",
+          "name": "quarantine_digest_and_audit_origin_hardening"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20260531130000_quarantine_missing_timestamp_capture.sql",
+      "sourceVersion": "20260531130000",
+      "sourceName": "quarantine_missing_timestamp_capture",
+      "sourceSha256": "021A7C477DB24C9F98F0E2F1CF71FC3E66D89D9FE8F2357375FEC56DC5FEE053",
+      "appliedAliases": [
+        {
+          "version": "20260531085402",
+          "name": "quarantine_missing_timestamp_capture"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261201010000_graph_integrity_and_delete_baseline.sql",
+      "sourceVersion": "20261201010000",
+      "sourceName": "graph_integrity_and_delete_baseline",
+      "sourceSha256": "44299F01B89352F262F77F1DF9469E2EA6C831583184247117C7197E7F99D6D7",
+      "appliedAliases": [
+        {
+          "version": "20261201060503",
+          "name": "graph_integrity_and_delete_baseline"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261201011000_sync_replay_identity_convergence.sql",
+      "sourceVersion": "20261201011000",
+      "sourceName": "sync_replay_identity_convergence",
+      "sourceSha256": "3C4F2D4FF85D20CE1D5F9F88EF7A4D1890E971B8F5D157956A71003D5F80C40A",
+      "appliedAliases": [
+        {
+          "version": "20261201060519",
+          "name": "sync_replay_identity_convergence"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261201012000_offline_command_retryable_domain_apply.sql",
+      "sourceVersion": "20261201012000",
+      "sourceName": "offline_command_retryable_domain_apply",
+      "sourceSha256": "FCE533CC880DC71296526A9D5AB432AF0C0D1C5B14F2AA1496109410266EBD21",
+      "appliedAliases": [
+        {
+          "version": "20261201060534",
+          "name": "offline_command_retryable_domain_apply"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261201013000_attachment_cleanup_recovery.sql",
+      "sourceVersion": "20261201013000",
+      "sourceName": "attachment_cleanup_recovery",
+      "sourceSha256": "EB0C9D0DAD43CD01B42B8E0AD6D59168737292251CC6759E52B4C398BEE4D30C",
+      "appliedAliases": [
+        {
+          "version": "20261201060549",
+          "name": "attachment_cleanup_recovery"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261201014000_graph_reference_lookup_indexes.sql",
+      "sourceVersion": "20261201014000",
+      "sourceName": "graph_reference_lookup_indexes",
+      "sourceSha256": "C8F007EB9422AA780C7E2CF23D335018BF46FEBC55C2DDD4040478DC3B4FE119",
+      "appliedAliases": [
+        {
+          "version": "20261201060603",
+          "name": "graph_reference_lookup_indexes"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261201015000_scheduled_maintenance_acl_convergence.sql",
+      "sourceVersion": "20261201015000",
+      "sourceName": "scheduled_maintenance_acl_convergence",
+      "sourceSha256": "B7B6FDF5AF16ABE26A0A05DF906AC9DCA201AF81427D565426DFB2752B04A020",
+      "appliedAliases": [
+        {
+          "version": "20261201060618",
+          "name": "scheduled_maintenance_acl_convergence"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261201016000_task_mutation_semantic_convergence.sql",
+      "sourceVersion": "20261201016000",
+      "sourceName": "task_mutation_semantic_convergence",
+      "sourceSha256": "6FEF11701A180C03C35E8030F565E8B8126E018964777FD4A99E67742D379746",
+      "appliedAliases": [
+        {
+          "version": "20261201060633",
+          "name": "task_mutation_semantic_convergence"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261201018000_connection_tombstone_insert_guard.sql",
+      "sourceVersion": "20261201018000",
+      "sourceName": "connection_tombstone_insert_guard",
+      "sourceSha256": "8417BEB5C009A319136E9D4F5F76D5EE3EC89D91A35C33906976E1D582110706",
+      "appliedAliases": [
+        {
+          "version": "20261201060649",
+          "name": "connection_tombstone_insert_guard"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261201019000_bounded_maintenance_convergence.sql",
+      "sourceVersion": "20261201019000",
+      "sourceName": "bounded_maintenance_convergence",
+      "sourceSha256": "88216EC988AA2AB9802139AF6438A84DBDFE244540A9A6FE9F9345527A03547A",
+      "appliedAliases": [
+        {
+          "version": "20261201060706",
+          "name": "bounded_maintenance_convergence"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261201020000_active_project_connection_guard.sql",
+      "sourceVersion": "20261201020000",
+      "sourceName": "active_project_connection_guard",
+      "sourceSha256": "C72171625E983233B955FBE8320E6CBF23D0526DF8EA334F2CA2D9D746F35A75",
+      "appliedAliases": [
+        {
+          "version": "20261201060721",
+          "name": "active_project_connection_guard"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261201021000_widget_notify_bounded_devices_rpc.sql",
+      "sourceVersion": "20261201021000",
+      "sourceName": "widget_notify_bounded_devices_rpc",
+      "sourceSha256": "2F38A9A192E63C78C30CA12CCBFF56DBEF244EE36226AC8F8403227D24E48BF7",
+      "appliedAliases": [
+        {
+          "version": "20261201060736",
+          "name": "widget_notify_bounded_devices_rpc"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261201022000_trigger_helper_acl_convergence.sql",
+      "sourceVersion": "20261201022000",
+      "sourceName": "trigger_helper_acl_convergence",
+      "sourceSha256": "646B08268F549A38EB7809F0AAF531C75D87B66E46DFA3CB6D1529FC22EE7392",
+      "appliedAliases": [
+        {
+          "version": "20261201060753",
+          "name": "trigger_helper_acl_convergence"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261201023000_task_active_project_guard.sql",
+      "sourceVersion": "20261201023000",
+      "sourceName": "task_active_project_guard",
+      "sourceSha256": "6EE7D4E4350B9B1732B55779BB3D3F5C24F9581C42669698CDCFEC570903764C",
+      "appliedAliases": [
+        {
+          "version": "20261201060808",
+          "name": "task_active_project_guard"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261201024000_read_surface_acl_convergence.sql",
+      "sourceVersion": "20261201024000",
+      "sourceName": "read_surface_acl_convergence",
+      "sourceSha256": "10D45D38FAA6E26E546B64D8AFAE8C8DAD045C37BCF60391A4B23B542A0687CF",
+      "appliedAliases": [
+        {
+          "version": "20261201060824",
+          "name": "read_surface_acl_convergence"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261201025000_task_content_type_guard.sql",
+      "sourceVersion": "20261201025000",
+      "sourceName": "task_content_type_guard",
+      "sourceSha256": "033C002E2935810E3CC9669B0D7BE015F819E548F88F29CDC5DCBC678FCCA718",
+      "appliedAliases": [
+        {
+          "version": "20261201060839",
+          "name": "task_content_type_guard"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261201026000_exact_duplicate_index_retirement.sql",
+      "sourceVersion": "20261201026000",
+      "sourceName": "exact_duplicate_index_retirement",
+      "sourceSha256": "ECFAA6D062315BB3590066FA6ADA070BF0B68F0A4B6BA69E2A98A27F5222F947",
+      "appliedAliases": [
+        {
+          "version": "20261201060855",
+          "name": "exact_duplicate_index_retirement"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261201027000_vault_helper_owner_only.sql",
+      "sourceVersion": "20261201027000",
+      "sourceName": "vault_helper_owner_only",
+      "sourceSha256": "C846A3435B872BA73ED777AC3895CB59097337B132F5E72A6568792C904BF24F",
+      "appliedAliases": [
+        {
+          "version": "20261201060911",
+          "name": "vault_helper_owner_only"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261201028000_blackbox_owner_lifecycle_policy.sql",
+      "sourceVersion": "20261201028000",
+      "sourceName": "blackbox_owner_lifecycle_policy",
+      "sourceSha256": "1E41BD4E2B43AE17F764CE0E9929BA7BAB1D1501726EE4C91E20C4E94252CBD1",
+      "appliedAliases": [
+        {
+          "version": "20261201060926",
+          "name": "blackbox_owner_lifecycle_policy"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261201029000_internal_rpc_acl_retirement.sql",
+      "sourceVersion": "20261201029000",
+      "sourceName": "internal_rpc_acl_retirement",
+      "sourceSha256": "79EF4CD50DF20348712370A6A380B827E7CF2128A83322AF3FF07EFA59785286",
+      "appliedAliases": [
+        {
+          "version": "20261201060941",
+          "name": "internal_rpc_acl_retirement"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261201030000_cleanup_dispatch_correlation.sql",
+      "sourceVersion": "20261201030000",
+      "sourceName": "cleanup_dispatch_correlation",
+      "sourceSha256": "D9AA85C5E54B7A4A498079AC25ACA96EFA71A85D17C855B473F24BFFCBE68A66",
+      "appliedAliases": [
+        {
+          "version": "20261201060956",
+          "name": "cleanup_dispatch_correlation"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261201031000_cas_soft_delete_convergence.sql",
+      "sourceVersion": "20261201031000",
+      "sourceName": "cas_soft_delete_convergence",
+      "sourceSha256": "1443F868BDE461B4B25EE97FA48E23533A6DAF6CFC5933183ADB2444760252C6",
+      "appliedAliases": [
+        {
+          "version": "20261201061013",
+          "name": "cas_soft_delete_convergence"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261205032000_routine_completion_event_identity_guard.sql",
+      "sourceVersion": "20261205032000",
+      "sourceName": "routine_completion_event_identity_guard",
+      "sourceSha256": "BD38C8E98D78D2F66F5C966208F8C4C5C7EA3598FD6E5E36978A8FF6D41E9615",
+      "appliedAliases": [
+        {
+          "version": "20261205045825",
+          "name": "routine_completion_event_identity_guard"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261206040000_offline_task_delete_domain_receipts.sql",
+      "sourceVersion": "20261206040000",
+      "sourceName": "offline_task_delete_domain_receipts",
+      "sourceSha256": "35466AB779C26048DA21C40E2D20000E1B7B0CA34B5E19257F0CD78364DFAF48",
+      "appliedAliases": [
+        {
+          "version": "20261207012745",
+          "name": "offline_task_delete_domain_receipts"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261206050000_task_delete_replay_boundary.sql",
+      "sourceVersion": "20261206050000",
+      "sourceName": "task_delete_replay_boundary",
+      "sourceSha256": "25708A4DA33D424ACBF677C6CB83F69AD64278D7C91CD308BB3D91398C78F422",
+      "appliedAliases": [
+        {
+          "version": "20261207013010",
+          "name": "task_delete_replay_boundary"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261206070000_task_structure_revision.sql",
+      "sourceVersion": "20261206070000",
+      "sourceName": "task_structure_revision",
+      "sourceSha256": "A3653399632C58516602E7C369599D43A3153E721876C51ACD10882F9F72CA95",
+      "appliedAliases": [
+        {
+          "version": "20261207013055",
+          "name": "task_structure_revision"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261207090000_connection_identity_version.sql",
+      "sourceVersion": "20261207090000",
+      "sourceName": "connection_identity_version",
+      "sourceSha256": "D75384801C21CC68224C1AD1C4E3C9E1ED08752FE691E712D4967318707E5D28",
+      "appliedAliases": [
+        {
+          "version": "20261207013447",
+          "name": "connection_identity_version"
+        }
+      ],
+      "sourceApplied": false,
+      "provenance": {
+        "kind": "FINAL_LF_OMISSION",
+        "remoteJoinedLfSha256": "B65DD8E5942DF53DC9D37E52DACEE2957B07D6BB7B4E58C8CEA9DC4BE4BC666C",
+        "remoteByteLength": 25480,
+        "sourceByteLength": 25481,
+        "sourceLastByte": 10,
+        "origin": "CALLER_OMITTED_TRAILING_LF_VERIFIED",
+        "evidence": "docs/audits/2026-12-07-selected-production-receipt.json"
+      }
+    },
+    {
+      "sourcePath": "supabase/migrations/20261207110000_task_structure_keep_children_manifest.sql",
+      "sourceVersion": "20261207110000",
+      "sourceName": "task_structure_keep_children_manifest",
+      "sourceSha256": "AA5BAAF0168C355E2545BA3805BE26D5201098934ECCD5BE1D29364E562238E0",
+      "appliedAliases": [
+        {
+          "version": "20261207014340",
+          "name": "task_structure_keep_children_manifest"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261207120000_task_structure_manifest_policy_initplan.sql",
+      "sourceVersion": "20261207120000",
+      "sourceName": "task_structure_manifest_policy_initplan",
+      "sourceSha256": "65DCF48448C3852C7307A69FD2314BA151B13E0BDB2117F86BA05CE83643C815",
+      "appliedAliases": [
+        {
+          "version": "20261207024738",
+          "name": "task_structure_manifest_policy_initplan"
+        }
+      ],
+      "sourceApplied": false,
+      "provenance": {
+        "kind": "SINGLE_TERMINAL_LF_ADDITION",
+        "remoteJoinedLfSha256": "1FAA6AC9E5DF0EBE92EB916097C53C3EE8F586A3B5BBBEA528989EB6B427CE2D",
+        "remoteByteLength": 6041,
+        "sourceByteLength": 6040,
+        "sourceLastByte": 59,
+        "origin": "CALLER_APPENDED_TRAILING_LF_VERIFIED",
+        "evidence": "docs/audits/2026-12-07-policy-initplan-production-receipt.json"
+      }
+    }
+  ],
+  "expectedGitSha": "d1dd17d457d76015e4c01481a321aa31fd99ff61",
+  "retiredAliasDeclarations": [
+    {
+      "declaration": {
+        "sourcePath": "supabase/migrations/20260628193000_sync_rpc_payload_digest_replay_guard.sql",
+        "sourceVersion": "20260628193000",
+        "sourceName": "sync_rpc_payload_digest_replay_guard",
+        "sourceSha256": "427157D0972ABE1BB1031FA6152D670A70D9F0CDE2792F42C8BBCB415E0A2BF0",
+        "appliedAliases": [
+          {
+            "version": "20261124035458",
+            "name": "sync_delete_tasks_purge_rowtype_repair"
+          }
+        ],
+        "sourceApplied": false
+      },
+      "reason": "Remote row only rewrites purge SELECT syntax; it does not install the payload-digest schema/trigger/wrappers in this source. Exact restored remote SQL is evidence, not equivalent execution."
+    },
+    {
+      "declaration": {
+        "sourcePath": "supabase/migrations/20260629031500_external_source_links_operation_id.sql",
+        "sourceVersion": "20260629031500",
+        "sourceName": "external_source_links_operation_id",
+        "sourceSha256": "EB14E15B71F8E7129796DEC75D536DD252E385E02FDF24653AA0768FCB1305B9",
+        "appliedAliases": [
+          {
+            "version": "20261124034443",
+            "name": "external_source_links_operation_column_convergence"
+          }
+        ],
+        "sourceApplied": false
+      },
+      "reason": "Declared remote statement is SELECT 1 only. Actual operation-column/index contributor is 20261124034105; a no-op ledger row is not a source execution alias."
+    },
+    {
+      "declaration": {
+        "sourcePath": "supabase/migrations/20260715019000_attachment_internal_table_privilege_convergence.sql",
+        "sourceVersion": "20260715019000",
+        "sourceName": "attachment_internal_table_privilege_convergence",
+        "sourceSha256": "9F6ADC2F892AB47817DCD01873413D196A01C4DE85FA23C5122914A773227285",
+        "appliedAliases": [
+          {
+            "version": "20261124035145",
+            "name": "attachment_internal_table_privilege_separation"
+          }
+        ],
+        "sourceApplied": false
+      },
+      "reason": "Declared remote statement is SELECT 1 only. Actual auxiliary ACL contributor is 20261124035042; no-op is not source execution proof."
+    },
+    {
+      "declaration": {
+        "sourcePath": "supabase/migrations/20260716000900_function_execute_privilege_convergence.sql",
+        "sourceVersion": "20260716000900",
+        "sourceName": "function_execute_privilege_convergence",
+        "sourceSha256": "D0EBCC41362EF8322E474B28BAA650DF8D16F272D8ED177A3827A098DBF1AE82",
+        "appliedAliases": [
+          {
+            "version": "20261124040010",
+            "name": "rls_helper_execute_privilege_convergence"
+          }
+        ],
+        "sourceApplied": false
+      },
+      "reason": "Remote row changes only current_user_id and user_accessible_project_ids ACLs; source also hardens two other owner helpers and eleven trigger/maintenance functions. Nine trigger postconditions fail on the fresh live catalog."
+    },
+    {
+      "declaration": {
+        "sourcePath": "supabase/migrations/20260716052000_routine_tasks_keyset_index_convergence.sql",
+        "sourceVersion": "20260716052000",
+        "sourceName": "routine_tasks_keyset_index_convergence",
+        "sourceSha256": "D9653C8DDC10EA1952BBFFBD7F73604114745E88CAADAFC94EFCEC886FBD6BC5",
+        "appliedAliases": [
+          {
+            "version": "20261124035710",
+            "name": "routine_tasks_keyset_index_source_record"
+          }
+        ],
+        "sourceApplied": false
+      },
+      "reason": "Declared remote statement is SELECT 1 only. Actual routine keyset index contributor is 20261124035323; no-op is not source execution proof."
+    },
+    {
+      "declaration": {
+        "sourcePath": "supabase/migrations/20260718003000_projects_owner_updated_id_keyset_convergence.sql",
+        "sourceVersion": "20260718003000",
+        "sourceName": "projects_owner_updated_id_keyset_convergence",
+        "sourceSha256": "4C684B54ECCFED20EFD8560DFE883DAD21F34A5715414BB5DDE9B9FEFD201307",
+        "appliedAliases": [
+          {
+            "version": "20261124035733",
+            "name": "projects_owner_updated_id_keyset_source_record"
+          }
+        ],
+        "sourceApplied": false
+      },
+      "reason": "Declared remote statement is SELECT 1 only. Actual project keyset index contributor is 20261124035323; no-op is not source execution proof."
+    },
+    {
+      "declaration": {
+        "sourcePath": "supabase/migrations/20260718003200_tasks_created_at_keyset_convergence.sql",
+        "sourceVersion": "20260718003200",
+        "sourceName": "tasks_created_at_keyset_convergence",
+        "sourceSha256": "02F186349D7BFABB2359AB15A90F57C3B1BDAE58D5FEC018041C9DDA2E9A0DEB",
+        "appliedAliases": [
+          {
+            "version": "20261124035723",
+            "name": "tasks_created_at_keyset_source_record"
+          }
+        ],
+        "sourceApplied": false
+      },
+      "reason": "Declared remote statement is SELECT 1 only. Actual index/not-null contributor is 20261124035323; source also includes bounded backfill/check/default semantics absent from that no-op."
+    },
+    {
+      "declaration": {
+        "sourcePath": "supabase/migrations/20260803000000_external_source_links_update_owner_guard.sql",
+        "sourceVersion": "20260803000000",
+        "sourceName": "external_source_links_update_owner_guard",
+        "sourceSha256": "BCD52D2FA0AC9E867A23033F7E9EB86576223CDFE167716A015AE5612C738271",
+        "appliedAliases": [
+          {
+            "version": "20261124034417",
+            "name": "external_source_links_update_owner_guard_convergence"
+          }
+        ],
+        "sourceApplied": false
+      },
+      "reason": "Declared remote statement is SELECT 1 only. Actual owner UPDATE policy contributor is 20261124034105; no-op is not source execution proof."
+    },
+    {
+      "declaration": {
+        "sourcePath": "supabase/migrations/20260715017000_sync_upsert_task_explainability.sql",
+        "sourceVersion": "20260715017000",
+        "sourceName": "sync_upsert_task_explainability",
+        "sourceSha256": "C50EE45E5E2EB36E2E8B1C12E8714131F2B5E4E3F6E1800B680545BB0E16FDF0",
+        "appliedAliases": [
+          {
+            "version": "20261124040405",
+            "name": "sync_upsert_task_explainability_helper"
+          }
+        ],
+        "sourceApplied": false
+      },
+      "reason": "Remote row creates only sync_task_changed_fields and revokes its grants; source also replaces the public sync_upsert_task wrapper. A later distinct migration creates that wrapper. Preserve that composition in the effect map, not as whole-source execution alias."
+    },
+    {
+      "declaration": {
+        "sourcePath": "supabase/migrations/20260729000000_widget_black_box_action_idempotency.sql",
+        "sourceVersion": "20260729000000",
+        "sourceName": "widget_black_box_action_idempotency",
+        "sourceSha256": "001B62ABE5CF9F898F06BE4FFF311F8B1F09A8494AA71C2DBF90E23E0056E5B4",
+        "appliedAliases": [
+          {
+            "version": "20261124034228",
+            "name": "widget_black_box_action_receipt_convergence"
+          }
+        ],
+        "sourceApplied": false
+      },
+      "reason": "Remote row creates the black-box receipt table/action but omits the source cleanup_widget_operational_state replacement. Separate receipt cleanup appears in a later recorded Nov30 migration; current combined retention is a superseding contract, not execution of this entire source."
+    }
+  ],
+  "effectReview": {
+    "reviewedAtUtc": "2026-12-01T03:42:48.645726Z",
+    "evidence": "docs/audits/2026-12-01-migration-ledger-effect-map.md",
+    "rawLedgerStatementsSha256": "e315cb8252bbc089d098f9ad7a6c6d2e24ac98fbeabb049177497d2b91d218d0",
+    "exactHistoricalFilesRestored": 71,
+    "removedUnsupportedDeclarations": 10,
+    "addedExactSourceAliases": 6,
+    "productionWritesByReviewer": 0
+  },
+  "forwardDeployment": {
+    "verifiedAtUtc": "2026-12-01T06:13:14.736254Z",
+    "evidence": "docs/audits/2026-12-01-production-db-chain-receipt.json",
+    "selectedSources": 21,
+    "exactServerStatementByteMatches": 21,
+    "ledgerContentMd5": "3e0515943142744d1ae3b1a0b091299e",
+    "beforeRows": 197,
+    "afterRows": 218,
+    "preForwardFixture": "src/tests/fixtures/20261201-aliases-before-forward-plan.json"
+  },
+  "ledgerReadbackRefresh": {
+    "capturedAtUtc": "2026-12-07T03:08:51.041014+08:00",
+    "evidence": "docs/audits/2026-12-07-production-ledger-readonly-receipt.json",
+    "beforeRows": 218,
+    "afterRows": 219,
+    "ledgerContentMd5": "0c457de21d935aef8354882a3c8b4a10",
+    "productionWrites": 0
+  },
+  "pendingLocalMigrations": [],
+  "selectedDecember7ForwardDeployment": {
+    "evidence": "docs/audits/2026-12-07-selected-production-receipt.json",
+    "sourceGitSha": "300040f7fbf62358c702b382fde182a392cf9256",
+    "selectedSources": 5,
+    "exactSourceByteMatches": 4,
+    "singleTerminalLfOmissions": 1,
+    "baselineRows": 219,
+    "afterRows": 224,
+    "ledgerContentMd5": "62699bff018aa17387b5d963a6c0ebaf"
+  },
+  "policyInitplanForwardDeployment": {
+    "evidence": "docs/audits/2026-12-07-policy-initplan-production-receipt.json",
+    "sourceGitSha": "d1dd17d457d76015e4c01481a321aa31fd99ff61",
+    "selectedSources": 1,
+    "exactSourceByteMatches": 0,
+    "singleTerminalLfAdditions": 1,
+    "baselineRows": 224,
+    "afterRows": 225,
+    "ledgerContentMd5": "06af86065aee8b3abafae01a236ede9c"
+  }
+}

@@ -4,20 +4,20 @@ function getConnectionPairKey(sourceId: string, targetId: string): string {
   return `${sourceId}->${targetId}`;
 }
 
+/** The parentId relation is authoritative; connections are never inferred from it. */
 export function buildActiveParentChildEdgeSet(tasks: Task[]): Set<string> {
   const edgeSet = new Set<string>();
-
   for (const task of tasks) {
-    if (task.deletedAt || !task.parentId || task.parentId === task.id) {
-      continue;
-    }
-
+    if (task.deletedAt || !task.parentId || task.parentId === task.id) continue;
     edgeSet.add(getConnectionPairKey(task.parentId, task.id));
   }
-
   return edgeSet;
 }
 
+/**
+ * Kept for view-only callers. Persisted connections must not be deleted or
+ * filtered from storage merely because their endpoints resemble a parentId.
+ */
 export function isParentChildDuplicateConnection(
   tasks: Task[],
   sourceId: string,
@@ -26,58 +26,19 @@ export function isParentChildDuplicateConnection(
   return buildActiveParentChildEdgeSet(tasks).has(getConnectionPairKey(sourceId, targetId));
 }
 
+/** View projection only: never pass persisted connections here for import/normalize writes. */
 export function filterParentChildDuplicateConnections(
-  tasks: Task[],
+  _tasks: Task[],
   connections: Connection[],
 ): Connection[] {
-  const parentChildEdgeSet = buildActiveParentChildEdgeSet(tasks);
-  if (parentChildEdgeSet.size === 0) {
-    return connections;
-  }
-
-  let changed = false;
-  const filteredConnections = connections.filter(connection => {
-    const keepConnection = !!connection.deletedAt || !parentChildEdgeSet.has(
-      getConnectionPairKey(connection.source, connection.target),
-    );
-
-    if (!keepConnection) {
-      changed = true;
-    }
-
-    return keepConnection;
-  });
-
-  return changed ? filteredConnections : connections;
+  return connections;
 }
 
+/** Persisted relations are preserved; view-only dedupe lives in the projection layer. */
 export function softDeleteParentChildDuplicateConnections(
-  tasks: Task[],
+  _tasks: Task[],
   connections: Connection[],
-  now: string,
+  _now: string,
 ): Connection[] {
-  const parentChildEdgeSet = buildActiveParentChildEdgeSet(tasks);
-  if (parentChildEdgeSet.size === 0) {
-    return connections;
-  }
-
-  let changed = false;
-  const normalizedConnections = connections.map(connection => {
-    if (connection.deletedAt) {
-      return connection;
-    }
-
-    if (!parentChildEdgeSet.has(getConnectionPairKey(connection.source, connection.target))) {
-      return connection;
-    }
-
-    changed = true;
-    return {
-      ...connection,
-      deletedAt: now,
-      updatedAt: now,
-    };
-  });
-
-  return changed ? normalizedConnections : connections;
+  return connections;
 }

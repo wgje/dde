@@ -1,6 +1,6 @@
 import { inject, Injectable } from '@angular/core';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import type { SyncRpcResult } from '../../../../services/sync-rpc-client.service';
+import { SyncRpcClientService, type SyncRpcResult } from '../../../../services/sync-rpc-client.service';
 import { supabaseErrorToError, type EnhancedError } from '../../../../utils/supabase-error';
 import { TaskSyncOperationsBase } from './task-sync-operations-base.service';
 import { buildTaskDeleteBaseUpdatedAtMap } from './task-sync-delete-base-updated-at.helpers';
@@ -36,6 +36,7 @@ import {
 
 @Injectable({ providedIn: 'root' })
 export class TaskSyncDeleteService extends TaskSyncOperationsBase {
+  private readonly syncRpc = inject(SyncRpcClientService);
   private readonly taskDeleteRpcWriteAudit = inject(TaskDeleteRpcWriteAuditService);
   private readonly taskDeleteRpcRejectionReporter = inject(TaskDeleteRpcRejectionReporterService);
   private readonly taskDeleteConflictCapture = inject(TaskDeleteConflictCaptureService);
@@ -195,6 +196,41 @@ export class TaskSyncDeleteService extends TaskSyncOperationsBase {
     });
     await this.queueSingleTaskDeleteForRetry(request, true);
     return false;
+  }
+
+  /** Read the authoritative preimage/revision used to bind a keep-children forward. */
+  async readTaskStructureMembers(
+    projectId: string, taskIds: string[], operationId: string, abortSignal?: AbortSignal,
+  ): Promise<SyncRpcResult> {
+    return await this.syncRpc.readTaskStructureMembers({ projectId, taskIds, operationId, abortSignal });
+  }
+
+  /** Apply a keep-children structural forward; legacy sync_delete_tasks is not called on this path. */
+  async applyTaskStructureKeepChildren(
+    payload: Parameters<SyncRpcClientService['applyTaskStructureKeepChildren']>[0]['payload'],
+    abortSignal?: AbortSignal,
+  ): Promise<SyncRpcResult> {
+    return await this.syncRpc.applyTaskStructureKeepChildren({ payload, abortSignal });
+  }
+
+  /** Read the server-owned manifest digest before restoring. */
+  async getTaskStructureOperation(operationId: string, abortSignal?: AbortSignal): Promise<SyncRpcResult> {
+    return await this.syncRpc.getTaskStructureOperation({ operationId, abortSignal });
+  }
+  async getTaskStructureOperationForTask(
+    projectId: string,
+    deletedTaskId: string,
+    abortSignal?: AbortSignal,
+  ): Promise<SyncRpcResult> {
+    return await this.syncRpc.getTaskStructureOperationForTask({ projectId, deletedTaskId, abortSignal });
+  }
+
+  /** Restore exactly one server-owned keep-children manifest. */
+  async restoreTaskStructureOperation(
+    payload: Parameters<SyncRpcClientService['restoreTaskStructureOperation']>[0]['payload'],
+    abortSignal?: AbortSignal,
+  ): Promise<SyncRpcResult> {
+    return await this.syncRpc.restoreTaskStructureOperation({ payload, abortSignal });
   }
 
   /** 安全批量软删除任务 */

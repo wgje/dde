@@ -13,6 +13,8 @@ import { ToastService } from '../../../services/toast.service';
 import { SyncCoordinatorService } from '../../../services/sync-coordinator.service';
 import { ConflictAutoResolverService } from '../../../services/conflict-auto-resolver.service';
 import { ProjectStore } from '../../core/state/stores';
+import { ProjectStateService } from '../../../services/project-state.service';
+import { DisasterBackupService } from '../../../services/disaster-backup.service';
 
 const retainedMessage = '远端专注会话已更新，本地变更已保留等待处理';
 function failedItem(id: string, retained = false): DeadLetterItem {
@@ -37,6 +39,8 @@ describe('DashboardModalComponent real queue template', () => {
     dismissDeadLetter: vi.fn(), clearDeadLetterQueue: vi.fn(), downloadEscapeExport: vi.fn(),
   };
   const toast = { success: vi.fn(), warning: vi.fn(), error: vi.fn() };
+  const projectStateMock = { getProjectsWithCurrentData: vi.fn(() => []) };
+  const disasterBackupMock = { buildLocalBlob: vi.fn().mockResolvedValue({ blob: new Blob(['{}']), deferredCloudUserState: false }) };
   const retry = { processQueue: vi.fn().mockResolvedValue(undefined) };
   const buttons = () => Array.from(fixture.nativeElement.querySelectorAll('button')) as HTMLButtonElement[];
   const button = (text: string) => {
@@ -67,6 +71,8 @@ describe('DashboardModalComponent real queue template', () => {
         { provide: SyncCoordinatorService, useValue: {} },
         { provide: ConflictAutoResolverService, useValue: {} },
         { provide: ProjectStore, useValue: {} },
+        { provide: ProjectStateService, useValue: projectStateMock },
+        { provide: DisasterBackupService, useValue: disasterBackupMock },
       ],
     }).compileComponents();
   });
@@ -80,14 +86,14 @@ describe('DashboardModalComponent real queue template', () => {
 
   it('normal retry and ignore pass action.id, preserving existing actions', () => {
     render(); button('重试').click(); button('忽略').click();
-    expect(queue.retryDeadLetter).toHaveBeenCalledWith('normal-1');
-    expect(queue.dismissDeadLetter).toHaveBeenCalledWith('normal-1');
+    expect(queue.retryDeadLetter).toHaveBeenCalledWith('normal-1', deadLetters().find(item => item.action.id === 'normal-1'));
+    expect(queue.dismissDeadLetter).toHaveBeenCalledWith('normal-1', deadLetters().find(item => item.action.id === 'normal-1'));
   });
 
-  it('normal failures still allow explicit clear-all', () => {
+  it('normal failures allow explicit clear-all without claiming unconfirmed durable success', () => {
     render(); button('全部清空').click();
     expect(queue.clearDeadLetterQueue).toHaveBeenCalledOnce();
-    expect(toast.success).toHaveBeenCalledOnce();
+    expect(toast.success).not.toHaveBeenCalled();
   });
 
   it.each(['', 'invalid-date'])('invalid date %j is explicit unknown, never NaN or fabricated now', value => {
@@ -125,8 +131,8 @@ describe('DashboardModalComponent real queue template', () => {
     const retries = buttons().filter(item => item.textContent?.trim() === '重试');
     const ignores = buttons().filter(item => item.textContent?.trim() === '忽略');
     retries[1].click(); ignores[1].click();
-    expect(queue.retryDeadLetter).toHaveBeenCalledWith('normal-1');
-    expect(queue.dismissDeadLetter).toHaveBeenCalledWith('normal-1');
+    expect(queue.retryDeadLetter).toHaveBeenCalledWith('normal-1', deadLetters().find(item => item.action.id === 'normal-1'));
+    expect(queue.dismissDeadLetter).toHaveBeenCalledWith('normal-1', deadLetters().find(item => item.action.id === 'normal-1'));
     fixture.componentInstance.clearAllDeadLetters(); expect(queue.clearDeadLetterQueue).not.toHaveBeenCalled();
   });
 
@@ -148,10 +154,12 @@ describe('DashboardModalComponent real queue template', () => {
     expect(queue.retryDeadLetter).not.toHaveBeenCalled();
     expect(queue.dismissDeadLetter).not.toHaveBeenCalled();
   });
-  it('full queue backup only exports and does not process, remove or requeue retained data', () => {
+  it('full recovery package exports without processing, removing or requeueing retained data', async () => {
     deadLetters.set([failedItem('focus-1', true)]); render();
-    button('下载完整队列备份').click();
-    expect(queue.downloadEscapeExport).toHaveBeenCalledOnce();
+    button('导出完整恢复包').click();
+    await fixture.whenStable();
+    expect(disasterBackupMock.buildLocalBlob).toHaveBeenCalledOnce();
+    expect(queue.downloadEscapeExport).not.toHaveBeenCalled();
     expect(queue.processQueue).not.toHaveBeenCalled(); expect(retry.processQueue).not.toHaveBeenCalled();
     expect(queue.retryDeadLetter).not.toHaveBeenCalled(); expect(queue.dismissDeadLetter).not.toHaveBeenCalled();
     expect(queue.clearDeadLetterQueue).not.toHaveBeenCalled();

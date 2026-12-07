@@ -164,6 +164,36 @@ describe('ConnectionPushErrorHandlerService', () => {
     expect(enqueueRetry).not.toHaveBeenCalled();
   });
 
+  it('turns endpoint identity conflicts into permanent failures instead of retrying', async () => {
+    const enqueueRetry = vi.fn(async () => true);
+    const error = createEnhancedError(
+      'remote endpoint identity occupied',
+      'ConnectionEndpointIdentityConflictError',
+      false,
+      { code: 'CONNECTION_ENDPOINT_IDENTITY_CONFLICT' },
+    );
+
+    const failure = await service.handlePushConnectionError(
+      error,
+      connection,
+      'project-1',
+      false,
+      'user-1',
+      'operation-1',
+      enqueueRetry,
+    ).catch(caught => caught as PermanentFailureError);
+
+    expect(failure).toBeInstanceOf(PermanentFailureError);
+    const permanent = failure as PermanentFailureError;
+    expect(permanent.originalError).toBe(error);
+    expect(permanent.context).toMatchObject({
+      operation: 'pushConnection.endpointIdentityConflict',
+      connectionId: 'connection-1',
+      projectId: 'project-1',
+    });
+    expect(enqueueRetry).not.toHaveBeenCalled();
+  });
+
   it('leaves retry replay circuit accounting to the queue runner', async () => {
     const enqueueRetry = vi.fn(async () => true);
     const error = createEnhancedError('gateway unavailable', 'GatewayError', true);
@@ -181,4 +211,57 @@ describe('ConnectionPushErrorHandlerService', () => {
     expect(retryQueue.recordCircuitFailure).not.toHaveBeenCalled();
     expect(enqueueRetry).not.toHaveBeenCalled();
   });
-});
+
+  it('enqueues a fresh upgrade-required failure with the exact connection identity intact', async () => {
+    const enqueueRetry = vi.fn(async (..._args: unknown[]) => true);
+    const error = createEnhancedError('UPGRADE_REQUIRED', 'UpgradeRequiredError', false);
+
+    const handled = await service.handlePushConnectionError(
+      error, connection, 'project-1', false, 'user-1', 'operation-1', enqueueRetry,
+    );
+
+    expect(handled).toBe(false);
+    expect(retryQueue.recordCircuitFailure).not.toHaveBeenCalled();
+    expect(sentry.captureException).not.toHaveBeenCalled();
+    expect(enqueueRetry).toHaveBeenCalledTimes(1);
+    expect(enqueueRetry).toHaveBeenCalledWith(
+      connection, 'project-1', 'user-1', undefined, 'operation-1',
+      expect.objectContaining({ errorType: 'UpgradeRequiredError' }),
+    );
+    expect(enqueueRetry.mock.calls[0][0]).toBe(connection);
+  });
+
+  it('throws the same upgrade error back on replay without re-enqueue, circuit or sentry', async () => {
+    const enqueueRetry = vi.fn(async () => true);
+    const error = createEnhancedError('UPGRADE_REQUIRED', 'UpgradeRequiredError', false);
+
+    await expect(service.handlePushConnectionError(
+      error, connection, 'project-1', true, 'user-1', 'operation-1', enqueueRetry,
+    )).rejects.toBe(error);
+
+    expect(enqueueRetry).not.toHaveBeenCalled();
+    expect(retryQueue.recordCircuitFailure).not.toHaveBeenCalled();
+    expect(sentry.captureException).not.toHaveBeenCalled();
+  });
+
+  it('does not swallow a failing upgrade enqueue into success', async () => {
+    const enqueueFailure = new Error('retry storage unavailable');
+    const enqueueRetry = vi.fn().mockRejectedValue(enqueueFailure);
+    const error = createEnhancedError('UPGRADE_REQUIRED', 'UpgradeRequiredError', false);
+
+    await expect(service.handlePushConnectionError(
+      error, connection, 'project-1', false, 'user-1', 'operation-1', enqueueRetry,
+    )).rejects.toBe(enqueueFailure);
+  });
+
+  it('keeps ordinary business failures non-queued and out of the upgrade channel', async () => {
+    const enqueueRetry = vi.fn(async () => true);
+    const error = createEnhancedError('invalid stage value', 'BusinessRuleError', false);
+
+    const handled = await service.handlePushConnectionError(
+      error, connection, 'project-1', false, 'user-1', 'operation-1', enqueueRetry,
+    );
+
+    expect(handled).toBe(false);
+    expect(enqueueRetry).not.toHaveBeenCalled();
+  });});

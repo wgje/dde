@@ -97,6 +97,15 @@ describe('mapTaskRowToTask', () => {
     expect(task.attentionMeta?.items).toHaveLength(1);
   });
 
+  it('preserves the exact decimal structure revision received from the row', () => {
+    const task = mapTaskRowToTask(createCompleteTaskRow({
+      id: 'task-revision',
+      structure_revision: '9007199254740993',
+    }), reporter);
+
+    expect(task.structureRevision).toBe('9007199254740993');
+  });
+
   it('preserves explicit null metadata while keeping omitted legacy columns undefined', () => {
     const explicitNullTask = mapTaskRowToTask(createCompleteTaskRow({
       id: 'task-null-meta',

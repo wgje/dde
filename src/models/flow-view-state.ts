@@ -51,6 +51,8 @@ export type ConnectionEditorMode = 'preview' | 'edit';
 export interface ConnectionEditorData {
   sourceId: string;
   targetId: string;
+  /** 跨树关联的 canonical entity ID；父子关系或旧快照可省略。 */
+  connectionId?: string;
   /** 联系块标题（外显内容） */
   title: string;
   /** 联系块详细描述 */

@@ -15,7 +15,7 @@ async function render(state: string) {
   const bindings: Array<[unknown, string[], string[]]> = [
     [TextViewHeaderComponent, ['isMobile', 'isOpen', 'roots', 'selected', 'label'], ['menuToggle', 'columnCollapse', 'openChange', 'scopeChange']],
     [TextStageCardComponent, ['stage', 'isMobile', 'isExpanded', 'selectedTaskId', 'draggingTaskId', 'isDragOver', 'dropTargetInfo', 'userId', 'projectId'], ['toggleExpand', 'taskSelect', 'addSibling', 'addChild', 'deleteTask', 'parkTask', 'attachmentError', 'openLinkedTask', 'taskDragStart', 'taskDragEnd', 'taskDragOver', 'taskTouchStart', 'taskTouchMove', 'taskTouchEnd', 'taskTouchCancel', 'stageDragOver', 'stageDragLeave', 'stageDrop']],
-    [TextTaskCardComponent, ['task', 'isSelected', 'isMobile', 'isDragging', 'userId', 'projectId', 'connections', 'stageNumber'], ['select', 'addSibling', 'addChild', 'deleteTask', 'parkTask', 'attachmentError', 'openLinkedTask', 'dragStart', 'dragEnd', 'dragOver', 'touchStart', 'touchMove', 'touchEnd', 'touchCancel']],
+    [TextTaskCardComponent, ['task', 'displayTask', 'isSelected', 'isMobile', 'isDragging', 'userId', 'projectId', 'connections', 'stageNumber'], ['select', 'addSibling', 'addChild', 'deleteTask', 'parkTask', 'attachmentError', 'openLinkedTask', 'dragStart', 'dragEnd', 'dragOver', 'touchStart', 'touchMove', 'touchEnd', 'touchCancel']],
     [TextTaskEditorComponent, ['task', 'isMobile', 'userId', 'projectId', 'connections', 'initialPreview'], ['addSibling', 'addChild', 'deleteTask', 'parkTask', 'attachmentError', 'openLinkedTask', 'previewModeChange']],
     [TextUnassignedComponent, ['isMobile', 'draggingTaskId'], ['taskClick', 'createUnassigned', 'dragStart', 'dragEnd', 'touchStart', 'touchMove', 'touchEnd', 'touchCancel', 'openLinkedTask']],
     [TextUnfinishedComponent, ['isMobile'], ['jumpToTask']],
@@ -40,6 +40,19 @@ async function render(state: string) {
 afterEach(() => { TestBed.resetTestingModule(); vi.restoreAllMocks(); });
 
 describe('real responsive text-area preview', () => {
+  it('preserves open stage and canonical editor bindings when task data changes', async () => {
+    const view = await render('default');
+    try {
+      const stages = view.debugElement.query(By.directive(TextStagesComponent)).componentInstance as TextStagesComponent;
+      stages.collapsedStages.set(new Set());
+      const task = view.componentInstance.memory.source.task();
+      view.componentInstance.memory.source.patch(task.id, { title: 'Updated while open' });
+      view.detectChanges(); await view.whenStable(); view.detectChanges();
+      expect(stages.isStageExpanded(1)).toBe(true);
+      const card = view.debugElement.queryAll(By.directive(TextTaskCardComponent)).find(node => node.componentInstance.task().id === task.id);
+      expect(card?.componentInstance.task()).toBe(view.componentInstance.memory.source.getTask(task.id));
+    } finally { view.destroy(); }
+  });
   it('mounts the stage-open result without performing a task action', async () => {
     const view = await render('mobile-stage-open');
     try {
@@ -109,6 +122,21 @@ describe('real responsive text-area preview', () => {
     } finally { view.destroy(); }
   });
 
+  it('initializes delete-pending without dispatching a delete or durable write', async () => {
+    const write = vi.spyOn(Storage.prototype, 'setItem');
+    const view = await render('delete-pending');
+    try {
+      const confirm = view.nativeElement.querySelector('[data-testid="confirm-delete-btn"]') as HTMLButtonElement;
+      const cancel = view.nativeElement.querySelector('[data-testid="cancel-delete-btn"]') as HTMLButtonElement;
+      expect(view.componentInstance.pendingDelete()).not.toBeNull();
+      expect(view.componentInstance.deletePending()).toBe(true);
+      expect(confirm.disabled).toBe(true);
+      expect(cancel.disabled).toBe(true);
+      expect(confirm.textContent).toContain('删除中');
+      expect(view.componentInstance.memory.allTasks()).toHaveLength(9);
+      expect(write).not.toHaveBeenCalled();
+    } finally { view.destroy(); }
+  });
   it('filters real stages without changing the full in-memory task set', async () => {
     const view = await render('default');
     try {
@@ -142,4 +170,24 @@ describe('real responsive text-area preview', () => {
       expect(second.nativeElement.textContent).not.toContain('新建的同级任务');
     } finally { second.destroy(); }
   });
+  it('keeps the newest stage choice after a root-filter change in the real preview', async () => {
+    const view=await render('default');
+    try {
+      const component=view.debugElement.query(By.directive(TextStagesComponent)).componentInstance as TextStagesComponent;
+      const memory=view.componentInstance.memory;
+      const root=memory.source.task();
+      const child=memory.allTasks().find(task=>task.stage===2)!;
+      memory.source.additionalTasks.update(tasks=>tasks.map(task=>task.id===child.id?{...task,parentId:root.id}:task));
+      view.detectChanges();
+      const before=memory.allTasks().map(task=>({...task}));
+      component.setStageFilter(3);component.setRootFilter(root.id);component.setStageFilter(2);
+      await view.whenStable();view.detectChanges();
+      expect(memory.stageFilter()).toBe(2);
+      const rendered=view.debugElement.queryAll(By.directive(TextStageCardComponent));
+      expect(rendered).toHaveLength(1);
+      expect((rendered[0].componentInstance as TextStageCardComponent).stage().stageNumber).toBe(2);
+      expect(memory.allTasks()).toEqual(before);
+    } finally {view.destroy();}
+  });
+
 });

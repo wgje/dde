@@ -23,6 +23,7 @@
  */
 
 import { canonicalizePersistedValue } from './action-queue-identity.helpers';
+import type { TaskStructureKeepChildrenRpcPayload, TaskStructureKeepChildrenRestoreRpcPayload } from '../models/task-structure-keep-children-manifest';
 import { Injectable, inject, computed, signal } from '@angular/core';
 import { LoggerService } from './logger.service';
 import { SupabaseClientService } from './supabase-client.service';
@@ -33,6 +34,7 @@ import { assertSyncOperationId } from '../utils/sync-operation-id';
 import { createSyncReplayReconciliationError } from '../utils/sync-replay-reconciliation-error';
 
 export type SyncRpcStatus =
+  | 'ok'
   | 'applied'
   | 'idempotent-replay'
   | 'remote-newer'
@@ -120,7 +122,13 @@ export type SyncRpcName =
   | 'sync_delete_tasks'
   | 'sync_apply_offline_command'
   | 'sync_pull_offline_projections'
-  | 'sync_get_offline_command_status';
+  | 'sync_get_offline_command_status'
+  | 'get_connection_identity_capability'
+  | 'sync_read_task_structure_members_v1'
+  | 'sync_apply_task_structure_keep_children_v1'
+  | 'sync_get_task_structure_operation_v1'
+  | 'sync_get_task_structure_operation_for_task_v1'
+  | 'sync_restore_task_structure_operation_v1';
 
 const SYNC_RPC_NAMES: ReadonlySet<string> = new Set<SyncRpcName>([
   'sync_upsert_task',
@@ -136,6 +144,12 @@ const SYNC_RPC_NAMES: ReadonlySet<string> = new Set<SyncRpcName>([
   'sync_apply_offline_command',
   'sync_pull_offline_projections',
   'sync_get_offline_command_status',
+  'get_connection_identity_capability',
+  'sync_read_task_structure_members_v1',
+  'sync_apply_task_structure_keep_children_v1',
+  'sync_get_task_structure_operation_v1',
+  'sync_get_task_structure_operation_for_task_v1',
+  'sync_restore_task_structure_operation_v1',
 ]);
 
 function isSyncRpcName(name: string): name is SyncRpcName {
@@ -151,6 +165,13 @@ interface SyncRpcEnvironmentSlice {
   canonicalOrigin?: string;
 }
 
+export type ConnectionIdentityRolloutMode = 'legacy' | 'dual' | 'hard';
+
+export interface ConnectionIdentityCapabilitySnapshot {
+  mode: ConnectionIdentityRolloutMode;
+  floor: 1 | 2;
+  v2WriteAllowed: boolean;
+}
 @Injectable({ providedIn: 'root' })
 export class SyncRpcClientService {
   private readonly logger = inject(LoggerService).category('SyncRpc');
@@ -506,6 +527,72 @@ export class SyncRpcClientService {
     return count > 0 ? filtered : null;
   }
 
+  /** Owner-scoped exact structural preimage/revision readback. */
+  async readTaskStructureMembers(params: {
+    operationId: string;
+    projectId: string;
+    taskIds: string[];
+    abortSignal?: AbortSignal;
+  }): Promise<SyncRpcResult> {
+    return this.invokeRpc('sync_read_task_structure_members_v1', {
+      operation_id: params.operationId,
+      project_id: params.projectId,
+      task_ids: params.taskIds,
+      protocol_version: this.clientProtocolVersion(),
+      ...this.buildAuditFields(),
+    }, params.abortSignal);
+  }
+
+  /** Atomic keep-children forward with a server-authored structural manifest. */
+  async applyTaskStructureKeepChildren(params: {
+    payload: TaskStructureKeepChildrenRpcPayload;
+    abortSignal?: AbortSignal;
+  }): Promise<SyncRpcResult> {
+    return this.invokeRpc('sync_apply_task_structure_keep_children_v1', {
+      ...params.payload,
+      protocol_version: this.clientProtocolVersion(),
+      ...this.buildAuditFields(),
+    }, params.abortSignal);
+  }
+
+  /** Owner-scoped manifest readback used to bind restore to the exact forward operation. */
+  async getTaskStructureOperation(params: {
+    operationId: string;
+    abortSignal?: AbortSignal;
+  }): Promise<SyncRpcResult> {
+    return this.invokeRpc('sync_get_task_structure_operation_v1', {
+      operation_id: params.operationId,
+      protocol_version: this.clientProtocolVersion(),
+      ...this.buildAuditFields(),
+    }, params.abortSignal);
+  }
+
+  /** Owner/project/task-scoped manifest lookup for a device without the local receipt. */
+  async getTaskStructureOperationForTask(params: {
+    projectId: string;
+    deletedTaskId: string;
+    abortSignal?: AbortSignal;
+  }): Promise<SyncRpcResult> {
+    return this.invokeRpc('sync_get_task_structure_operation_for_task_v1', {
+      project_id: params.projectId,
+      deleted_task_id: params.deletedTaskId,
+      protocol_version: this.clientProtocolVersion(),
+      ...this.buildAuditFields(),
+    }, params.abortSignal);
+  }
+
+  /** Exact structural inverse; content and later non-structural edits are preserved. */
+  async restoreTaskStructureOperation(params: {
+    payload: TaskStructureKeepChildrenRestoreRpcPayload;
+    abortSignal?: AbortSignal;
+  }): Promise<SyncRpcResult> {
+    return this.invokeRpc('sync_restore_task_structure_operation_v1', {
+      ...params.payload,
+      protocol_version: this.clientProtocolVersion(),
+      ...this.buildAuditFields(),
+    }, params.abortSignal);
+  }
+
   // ---------------- internals ----------------
 
   /** Owner-scoped field-LWW projection pull; callers must gate this by field-lww capability. */
@@ -540,6 +627,27 @@ export class SyncRpcClientService {
     });
   }
 
+  /** Owner-scoped connection identity capability; read-only and side-effect free. */
+  async readConnectionIdentityCapability(): Promise<ConnectionIdentityCapabilitySnapshot> {
+    const client = await this.supabase.clientAsync();
+    if (client == null) {
+      return { mode: 'legacy', floor: 1, v2WriteAllowed: false };
+    }
+    const { data, error } = await client.rpc('get_connection_identity_capability' as never);
+    if (error) throw error;
+    const raw = Array.isArray(data) ? data[0] : data;
+    if (!raw || typeof raw !== 'object') {
+      return { mode: 'legacy', floor: 1, v2WriteAllowed: false };
+    }
+    const row = raw as { mode?: unknown; floor?: unknown; v2_write_allowed?: unknown };
+    const mode = row.mode === 'dual' || row.mode === 'hard' ? row.mode : 'legacy';
+    const floor = row.floor === 2 ? 2 : 1;
+    return {
+      mode,
+      floor,
+      v2WriteAllowed: row.v2_write_allowed === true && mode !== 'legacy',
+    };
+  }
   private async invokeRpc(
     name: SyncRpcName,
     payload: Record<string, unknown>,
@@ -639,6 +747,7 @@ export class SyncRpcClientService {
 
   private parseStatus(raw: unknown): SyncRpcStatus {
     const known: SyncRpcStatus[] = [
+      'ok',
       'applied',
       'idempotent-replay',
       'remote-newer',
@@ -811,6 +920,7 @@ export class SyncRpcClientService {
       description: conn.description ?? null,
       updated_at: aliased.updatedAt ?? null,
       deleted_at: conn.deletedAt ?? null,
+      ...(conn.identityVersion === undefined ? {} : { identity_version: conn.identityVersion }),
     };
   }
 

@@ -39,3 +39,46 @@ header:hover .text-pane-disclosure,
 /* Both summaries share one compact row; New must not stretch just one header. */
 .text-list-heading { box-sizing: border-box; height: 44px; min-height: 44px; padding-block: 8px; }
 .text-list-heading .text-pane-create { min-height: 28px; height: 28px; padding-block: 4px; }
+
+/* Match the feedback contour to the card's inner edge, not its rectangular hit box.
+   Keep this scoped: native task/menu feedback elsewhere must remain unchanged. */
+.text-list-section {
+  --text-list-radius: 0.75rem;
+  --text-list-inset: 0.5rem;
+}
+.unfinished-section,
+.text-list-surface { border-radius: var(--text-list-radius); }
+.text-list-heading {
+  position: relative;
+  border-radius: max(0px, calc(var(--text-list-radius) - var(--text-list-inset)));
+  touch-action: manipulation;
+}
+.text-list-heading,
+.text-list-heading * { -webkit-tap-highlight-color: transparent; }
+.text-list-heading::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  border-radius: inherit;
+  background: var(--theme-text, #57534e);
+  opacity: 0;
+  transition: opacity 120ms ease-out;
+}
+/* A summary is not a floating button: scaling detaches it from the card edge. */
+.text-list-section .text-list-heading:active { transform: none; }
+.text-list-heading:active:not(:has(button:active))::before { opacity: 0.1; }
+@media (hover: hover) and (pointer: fine) {
+  .text-list-heading:hover:not(:has(button:hover))::before { opacity: 0.05; }
+  .text-list-heading:active:not(:has(button:active))::before { opacity: 0.1; }
+}
+/* The nested New action keeps its own feedback and never flashes the whole row. */
+.text-list-heading .text-pane-create {
+  border-radius: max(0px, calc(var(--text-list-radius) - var(--text-list-inset)));
+}
+.text-list-heading .text-pane-create:active {
+  background: var(--theme-bg, #f5f5f4);
+}
+@media (prefers-reduced-motion: reduce) {
+  .text-list-heading::before { transition: none; }
+}

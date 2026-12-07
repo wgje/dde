@@ -57,6 +57,7 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
     },
     logInfo: (message, context) => this.logger.info(message, context),
     logWarn: (message, context) => this.logger.warn(message, context),
+    signalUpgradeRequired: () => this.syncStateService.setCloudSyncPausedReason('upgrade-required'),
   });
 
   /** 推送任务到云端（LWW upsert，支持 tombstone 检查和重试队列） */

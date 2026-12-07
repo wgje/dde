@@ -7,6 +7,7 @@ type SupabaseLikeError = {
 
 let taskCompletedAtColumnUnavailable = false;
 let taskAttentionMetaColumnUnavailable = false;
+let taskStructureRevisionColumnUnavailable = false;
 
 function normalizeErrorText(error: unknown): string {
   if (typeof error === 'string') {
@@ -52,21 +53,27 @@ export function isMissingTaskAttentionMetaColumnError(error: unknown): boolean {
     && text.includes('does not exist');
 }
 
+export function isMissingTaskStructureRevisionColumnError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const candidate = error as SupabaseLikeError;
+  const text = normalizeErrorText(error);
+  return candidate.code === '42703'
+    && text.includes('structure_revision')
+    && text.includes('does not exist');
+}
+
 export function markTaskCompletedAtColumnUnavailable(error?: unknown): boolean {
   if (error !== undefined) {
     const missingCompletedAt = isMissingTaskCompletedAtColumnError(error);
     const missingAttentionMeta = isMissingTaskAttentionMetaColumnError(error);
-    if (!missingCompletedAt && !missingAttentionMeta) {
+    const missingStructureRevision = isMissingTaskStructureRevisionColumnError(error);
+    if (!missingCompletedAt && !missingAttentionMeta && !missingStructureRevision) {
       return false;
     }
 
-    if (missingAttentionMeta) {
-      taskAttentionMetaColumnUnavailable = true;
-    }
-
-    if (!missingCompletedAt) {
-      return true;
-    }
+    if (missingAttentionMeta) taskAttentionMetaColumnUnavailable = true;
+    if (missingStructureRevision) taskStructureRevisionColumnUnavailable = true;
+    if (!missingCompletedAt) return true;
   }
 
   taskCompletedAtColumnUnavailable = true;
@@ -83,7 +90,7 @@ export function markTaskAttentionMetaColumnUnavailable(error?: unknown): boolean
 }
 
 export function getCompatibleTaskSelectFields(fields: string): string {
-  if (!taskCompletedAtColumnUnavailable && !taskAttentionMetaColumnUnavailable) {
+  if (!taskCompletedAtColumnUnavailable && !taskAttentionMetaColumnUnavailable && !taskStructureRevisionColumnUnavailable) {
     return fields;
   }
 
@@ -107,6 +114,7 @@ export function stripUnavailableTaskFields(fields: string): string {
   const unavailableFields = new Set<string>();
   if (taskCompletedAtColumnUnavailable) unavailableFields.add('completed_at');
   if (taskAttentionMetaColumnUnavailable) unavailableFields.add('attention_meta');
+  if (taskStructureRevisionColumnUnavailable) unavailableFields.add('structure_revision');
   return stripFields(fields, unavailableFields);
 }
 
@@ -131,4 +139,5 @@ export function omitTaskAttentionMetaColumn<T extends Record<string, unknown>>(r
 export function resetTaskSchemaCompatibilityForTests(): void {
   taskCompletedAtColumnUnavailable = false;
   taskAttentionMetaColumnUnavailable = false;
+  taskStructureRevisionColumnUnavailable = false;
 }

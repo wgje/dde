@@ -178,7 +178,13 @@ export class ProjectOperationConflictService {
     if (sessionContext && !this.canSettleConflictStateForOwner(sessionContext, projectId, 'resolveConflict:delete-conflict')) {
       return false;
     }
-    const currentStoredConflict = await this.conflictStorage.getConflict(projectId);
+    let currentStoredConflict: ConflictRecord | null;
+    try {
+      currentStoredConflict = await this.conflictStorage.getConflict(projectId);
+    } catch {
+      // A read failure is ambiguous (absent vs. storage failure); keep the active conflict.
+      return false;
+    }
     if (sessionContext && !this.canSettleConflictStateForOwner(sessionContext, projectId, 'resolveConflict:after-get-conflict')) {
       return false;
     }
@@ -190,9 +196,15 @@ export class ProjectOperationConflictService {
       || (!!currentStoredConflict && doesStoredConflictMatchFingerprint(currentStoredConflict, conflictFingerprint));
     if (conflictFingerprint && !canDeleteStoredConflict) return false;
     if (currentStoredConflict && canDeleteStoredConflict) {
-      const deleted = await this.conflictStorage.deleteConflict(projectId, ownerUserId, {
-        expectedRecord: currentStoredConflict,
-      });
+      let deleted = false;
+      try {
+        deleted = await this.conflictStorage.deleteConflict(projectId, ownerUserId, {
+          expectedRecord: currentStoredConflict,
+        });
+      } catch {
+        // Transaction abort/rejection must stay a failed cleanup, never a completed resolution.
+        return false;
+      }
       if (!deleted) return false;
       if (sessionContext && !this.canSettleConflictStateForOwner(sessionContext, projectId, 'resolveConflict:after-delete-conflict')) {
         return false;

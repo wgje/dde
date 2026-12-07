@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+
 const read = (file: string) => readFileSync(path.join(process.cwd(), 'scripts', file), 'utf8');
 describe('checked Supabase initialization entry point', () => {
   it('runs the prerequisite guard before the frozen application bootstrap and stops on error', () => {

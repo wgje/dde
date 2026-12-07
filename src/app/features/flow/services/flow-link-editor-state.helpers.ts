@@ -28,6 +28,7 @@ interface ExistingConnectionEditorInput {
 interface NewConnectionEditorDataInput {
   sourceId: string;
   targetId: string;
+  connectionId?: string;
   title: string;
   description: string;
   isCrossTree: boolean;
@@ -39,12 +40,14 @@ export function isSameConnectionEditor(
   currentEditor: ConnectionEditorData | null,
   sourceId: string,
   targetId: string,
-  isCrossTree: boolean
+  isCrossTree: boolean,
+  connectionId?: string,
 ): currentEditor is ConnectionEditorData {
   return !!currentEditor &&
     currentEditor.sourceId === sourceId &&
     currentEditor.targetId === targetId &&
-    currentEditor.isCrossTree === isCrossTree;
+    currentEditor.isCrossTree === isCrossTree &&
+    (!connectionId || currentEditor.connectionId === connectionId);
 }
 
 export function resolveExistingConnectionEditorAction(
@@ -97,6 +100,7 @@ export function createConnectionEditorData(
   return {
     sourceId: input.sourceId,
     targetId: input.targetId,
+    ...(input.connectionId ? { connectionId: input.connectionId } : {}),
     title: input.title,
     description: input.description,
     isCrossTree: input.isCrossTree,

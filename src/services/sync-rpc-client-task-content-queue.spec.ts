@@ -1,3 +1,4 @@
+import { LocalMutationStartupRecoveryService } from './local-mutation-startup-recovery.service';
 import { Injector, runInInjectionContext, signal } from '@angular/core';
 import { IDBFactory } from 'fake-indexeddb';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -25,7 +26,7 @@ describe('task content RPC rejection retains actual durable ActionQueue evidence
   function queue() {
     const destroy = createMockDestroyRef();
     const parent = createActionQueueServiceTestInjector(owner, destroy.destroyRef);
-    const injector = Injector.create({ parent, providers: [ActionQueueService, ActionQueueEnqueueMutationService,
+    const injector = Injector.create({ parent, providers: [ActionQueueService, LocalMutationStartupRecoveryService, ActionQueueEnqueueMutationService,
       ActionQueueSyncWriterLeaseService, ActionQueueViewStateService, ActionQueueStorageService,
       ActionQueueOwnerStorageService, ActionQueueSchedulerService, QueueBackupService,
       { provide: AuthService, useValue: { currentUserId: owner, captureAuthIdentityFence: () => 'test-owner-fence' } },

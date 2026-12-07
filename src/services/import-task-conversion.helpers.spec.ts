@@ -23,6 +23,26 @@ describe('convertExportTaskToTask', () => {
     };
   }
 
+  it('preserves a local structure token and maps receipt post tokens with IDs', () => {
+    const token = crypto.randomUUID();
+    const childToken = crypto.randomUUID();
+    const restored = convertExportTaskToTask(createExportTask({
+      structureToken: token,
+      deletedAt: now,
+      deletedMeta: {
+        parentId: null, stage: 1, order: 0, rank: 10000, x: 0, y: 0,
+        structureRecovery: {
+          version: 1, operationId: crypto.randomUUID(), kind: 'keep-children-recovery',
+          ownerUserId: crypto.randomUUID(), projectId: 'p', projectGeneration: 0,
+          deletedTaskId: 'task-1', createdAt: now, tasks: [], connections: [],
+          witness: { taskIds: ['child'], auditUpdatedAt: { child: now }, postStructureTokens: { child: childToken } },
+        },
+      },
+    }));
+    expect(restored.structureToken).toBe(token);
+    expect(restored.deletedMeta?.structureRecovery?.witness.postStructureTokens).toEqual({ child: childToken });
+  });
+
   it('preserves exact object identity when restoring exported metadata', () => {
     const restored = convertExportTaskToTask(createExportTask({ attachments: [{
       id: 'same-attachment', name: 'file.txt', size: 2, mimeType: 'text/plain',
@@ -146,6 +166,61 @@ describe('convertExportTaskToTask', () => {
         reminder: null,
       }),
     }));
+  });
+
+  it('maps recovery evidence ids and parent references while preserving original bytes', () => {
+    const idMap = new Map([
+      ['task-1', 'new-task-1'],
+      ['parent-1', 'new-parent-1'],
+      ['child-1', 'new-child-1'],
+      ['root-1', 'new-root-1'],
+      ['connection-1', 'new-connection-1'],
+    ]);
+    const deletedConnections = [{
+      id: 'deleted-connection', source: 'parent-1', target: 'child-1', title: 'legacy',
+    }];
+    const task = convertExportTaskToTask(createExportTask({
+      parentId: 'parent-1',
+      deletedAt: '2026-06-08T00:00:00.000Z',
+      deletedMeta: {
+        parentId: 'root-1', stage: 2, order: 4, rank: 500, x: 6, y: 7,
+        structureRecovery: {"version":1,"operationId":"operation-1","kind":"keep-children-recovery","ownerUserId":"owner-1","projectId":"project-1","projectGeneration":2,"deletedTaskId":"parent-1","createdAt":"2026-06-08T00:00:00.000Z","tasks":[{"taskId":"child-1","fields":{"parentId":{"before":"parent-1","after":"root-1"},"stage":{"before":3,"after":2},"order":{"before":4,"after":4},"rank":{"before":500,"after":500},"x":{"before":6,"after":6},"y":{"before":7,"after":7},"displayId":{"before":"3,a","after":"2,a"}}}],"connections":[{"id":"connection-1","source":"parent-1","target":"child-1"}],"witness":{"auditUpdatedAt":{"child-1":"2026-06-08T00:00:00.000Z"},"taskIds":["child-1"]}},
+      },
+      deletedConnections,
+    }), { idMap, now });
+
+    expect(task.parentId).toBe('new-parent-1');
+    expect(task.deletedConnections).toEqual([{ ...deletedConnections[0], id: 'deleted-connection',
+      source: 'new-parent-1', target: 'new-child-1' }]);
+    expect(task.deletedMeta).toEqual(expect.objectContaining({
+      parentId: 'new-root-1', stage: 2, order: 4, rank: 500, x: 6, y: 7,
+      structureRecovery: expect.objectContaining({
+        deletedTaskId: 'new-parent-1',
+        tasks: [expect.objectContaining({ taskId: 'new-child-1', fields: expect.objectContaining({
+          parentId: { before: 'new-parent-1', after: 'new-root-1' },
+          displayId: { before: '3,a', after: '2,a' },
+        }) })],
+        witness: expect.objectContaining({
+          auditUpdatedAt: { 'new-child-1': '2026-06-08T00:00:00.000Z' },
+          taskIds: ['new-child-1'],
+        }),
+      }),
+    }));
+  });
+
+  it('drops a malformed recovery receipt but preserves legacy deletion metadata', () => {
+    const task = convertExportTaskToTask(createExportTask({
+      deletedAt: '2026-06-08T00:00:00.000Z',
+      deletedMeta: {
+        parentId: 'parent-1', stage: 2, order: 4, rank: 500, x: 6, y: 7,
+        structureRecovery: { ...{"version":1,"operationId":"operation-1","kind":"keep-children-recovery","ownerUserId":"owner-1","projectId":"project-1","projectGeneration":2,"deletedTaskId":"parent-1","createdAt":"2026-06-08T00:00:00.000Z","tasks":[{"taskId":"child-1","fields":{"parentId":{"before":"parent-1","after":"root-1"},"stage":{"before":3,"after":2},"order":{"before":4,"after":4},"rank":{"before":500,"after":500},"x":{"before":6,"after":6},"y":{"before":7,"after":7},"displayId":{"before":"3,a","after":"2,a"}}}],"connections":[{"id":"connection-1","source":"parent-1","target":"child-1"}],"witness":{"auditUpdatedAt":{"child-1":"2026-06-08T00:00:00.000Z"},"taskIds":["child-1"]}}, tasks: [{ taskId: 'child-1', fields: {} }] },
+      } as unknown as ExportTask['deletedMeta'],
+    }), { now });
+
+    expect(task.deletedMeta).toEqual(expect.objectContaining({
+      parentId: 'parent-1', stage: 2, order: 4, rank: 500, x: 6, y: 7,
+    }));
+    expect(task.deletedMeta?.structureRecovery).toBeUndefined();
   });
 
   it('preserves exported task attention metadata on import', () => {

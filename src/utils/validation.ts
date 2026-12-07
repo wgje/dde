@@ -8,6 +8,7 @@ import {
   TaskAttentionLevel,
   TaskAttentionMeta,
   TaskStatus,
+  TaskStructureRecoveryReceipt,
 } from '../models';
 import { ATTACHMENT_CONFIG } from '../config/attachment.config';
 import { AttachmentScanMetadata, SCAN_STATUS, ScanStatus } from '../config/virus-scan.config';
@@ -17,6 +18,8 @@ import { sanitizePlannerFields } from './planner-fields';
 import { sanitizeParkingMeta } from './parking-meta-sanitizer';
 import { utilLogger } from './standalone-logger';
 import { resolveTaskCompletionTimestamp } from './task-completion-time';
+import { isTaskStructureRecoveryReceipt } from '../services/task-structure-recovery';
+import { isTaskStructureToken } from '../services/task-record-tracking-structure-token.helpers';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const MAX_ATTACHMENT_SIZE = ATTACHMENT_CONFIG.MAX_FILE_SIZE;
@@ -610,6 +613,7 @@ function warnSanitizeTaskFixes(task: Record<string, unknown>, fixes: string[]): 
 
 export function sanitizeTask(rawTask: unknown): Task {
   const task = rawTask as Record<string, unknown>;
+  const recovery = sanitizeDeletedRecoveryEvidence(task);
   const plannerFields = sanitizePlannerFields({
     expectedMinutes: task.expected_minutes,
     waitMinutes: task.wait_minutes,
@@ -637,6 +641,7 @@ export function sanitizeTask(rawTask: unknown): Task {
     completedAt,
     displayId: String(task.displayId || '?'),
     shortId: typeof task.shortId === 'string' ? task.shortId : undefined,
+    structureToken: isTaskStructureToken(task.structureToken) ? task.structureToken : undefined,
     hasIncompleteTask: Boolean(task.hasIncompleteTask),
     deletedAt: typeof task.deletedAt === 'string' ? task.deletedAt : null,
     attachments: sanitizeTaskAttachments(task),
@@ -648,6 +653,7 @@ export function sanitizeTask(rawTask: unknown): Task {
     wait_minutes: plannerFields.waitMinutes,
     parkingMeta: sanitizeParkingMeta(task.parkingMeta),
     attentionMeta: sanitizeAttentionMeta(task.attentionMeta),
+    ...recovery,
   };
 }
 
@@ -703,6 +709,96 @@ function sanitizeProjectViewState(value: unknown): Project['viewState'] {
     positionX: Number(value.positionX),
     positionY: Number(value.positionY),
   };
+}
+
+
+function sanitizeDeletedRecoveryEvidence(task: Record<string, unknown>): Pick<Task, 'deletedMeta' | 'deletedConnections'> {
+  const rawMeta = task['deletedMeta'];
+  const rawConnections = task['deletedConnections'];
+  if (rawMeta === undefined && rawConnections === undefined) return {};
+
+  const meta = sanitizeDeletedMeta(rawMeta);
+  const deletedConnections = sanitizeDeletedConnections(rawConnections);
+  if (meta === undefined && deletedConnections === undefined) {
+    utilLogger.warn('sanitizeTask: dropped malformed deleted recovery evidence', {
+      taskId: typeof task['id'] === 'string' ? task['id'] : null,
+      rawMeta,
+      rawConnections,
+    });
+    return {};
+  }
+  return {
+    ...(meta !== undefined ? { deletedMeta: meta } : {}),
+    ...(deletedConnections !== undefined ? { deletedConnections } : {}),
+  };
+}
+
+function sanitizeDeletedMeta(value: unknown): Task['deletedMeta'] | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) return undefined;
+  const parentId = value['parentId'];
+  if (parentId !== null && (typeof parentId !== 'string' || parentId.length === 0)) return undefined;
+  const stage = value['stage'];
+  if (stage !== null && (!Number.isInteger(stage) || (stage as number) < 1)) return undefined;
+  const order = finiteNumber(value['order']);
+  const rank = finiteNumber(value['rank']);
+  const x = finiteNumber(value['x']);
+  const y = finiteNumber(value['y']);
+  if (order === undefined || rank === undefined || x === undefined || y === undefined) return undefined;
+
+  const meta: NonNullable<Task['deletedMeta']> = {
+    parentId: parentId as string | null,
+    stage: stage as number | null,
+    order,
+    rank,
+    x,
+    y,
+  };
+  if (value['parkingMeta'] !== undefined) {
+    meta.parkingMeta = sanitizeParkingMeta(value['parkingMeta']) ?? null;
+  }
+  if (value['structureRecovery'] !== undefined) {
+    const receipt = sanitizeStructureRecoveryReceipt(value['structureRecovery']);
+    if (receipt) meta.structureRecovery = receipt;
+    else utilLogger.warn('sanitizeTask: dropped malformed structureRecovery receipt', { rawReceipt: value['structureRecovery'] });
+  }
+  return meta;
+}
+
+function sanitizeDeletedConnections(value: unknown): Connection[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) return undefined;
+  const connections: Connection[] = [];
+  for (const item of value) {
+    if (!isRecord(item)) return undefined;
+    if (typeof item['id'] !== 'string' || item['id'].length === 0) return undefined;
+    if (typeof item['source'] !== 'string' || item['source'].length === 0) return undefined;
+    if (typeof item['target'] !== 'string' || item['target'].length === 0) return undefined;
+    for (const key of ['title', 'description', 'updatedAt'] as const) {
+      const field = item[key];
+      if (field !== undefined && field !== null && typeof field !== 'string') return undefined;
+    }
+    const deletedAt = item['deletedAt'];
+    if (deletedAt !== undefined && deletedAt !== null && typeof deletedAt !== 'string') return undefined;
+    connections.push({
+      id: item['id'],
+      source: item['source'],
+      target: item['target'],
+      ...(item['title'] !== undefined ? { title: item['title'] as string | undefined } : {}),
+      ...(item['description'] !== undefined ? { description: item['description'] as string | undefined } : {}),
+      ...(item['updatedAt'] !== undefined ? { updatedAt: item['updatedAt'] as string | undefined } : {}),
+      ...(item['deletedAt'] !== undefined ? { deletedAt: item['deletedAt'] as string | null | undefined } : {}),
+    });
+  }
+  return connections;
+}
+
+function sanitizeStructureRecoveryReceipt(value: unknown): TaskStructureRecoveryReceipt | undefined {
+  return isTaskStructureRecoveryReceipt(value) ? structuredClone(value) : undefined;
+}
+
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }
 
 export function sanitizeProject(rawProject: unknown): Project {

@@ -36,6 +36,7 @@ import {
   createFailedActionSettlement,
   type FailedActionSettlement,
 } from './action-queue-owner-storage-failed-settlement.helpers';
+import { canonicalizePersistedValue, hasExactActionIdentity } from './action-queue-identity.helpers';
 
 export interface ActionQueueOwnerSnapshotBaseline {
   recordFound: boolean;
@@ -89,7 +90,7 @@ export interface FailedOwnerActionSettlementDeps {
     updater: (queue: QueuedAction[]) => QueuedAction[],
   ) => Promise<QueuedAction[] | null>;
   buildDeadLetterQueue: (actionId: string, item: DeadLetterItem) => Promise<DeadLetterItem[]>;
-  saveDeadLetterQueue: (queue: DeadLetterItem[]) => boolean;
+  saveDeadLetterQueue: (queue: DeadLetterItem[]) => boolean | Promise<boolean>;
 }
 
 export async function settleFailedOwnerAction(
@@ -100,8 +101,12 @@ export async function settleFailedOwnerAction(
   deps: FailedOwnerActionSettlementDeps,
 ): Promise<'retry' | 'dead-letter' | 'missing'> {
   const queue = await deps.loadQueue();
-  const existingAction = queue.find(item => item.id === action.id);
-  if (!existingAction) {
+  const observedMatches = queue.filter(item => item.id === action.id);
+  if (observedMatches.length > 1
+    || (observedMatches.length === 1 && !hasExactSettlementIdentity(observedMatches[0], action))) {
+    throw new Error(`owner-scoped 失败 action 身份已变化: ${action.id}`);
+  }
+  if (observedMatches.length === 0) {
     deps.logger.debug('旧 owner 队列中未找到待收口的失败 action', {
       ownerUserId,
       actionId: action.id,
@@ -109,6 +114,7 @@ export async function settleFailedOwnerAction(
     return 'missing';
   }
 
+  const existingAction = observedMatches[0];
   const settlement = createFailedActionSettlement(existingAction, error);
   if (settlement.shouldDeadLetter) {
     await moveFailedOwnerActionToDeadLetter(
@@ -119,10 +125,12 @@ export async function settleFailedOwnerAction(
 
   let retried = false;
   const updatedQueue = await deps.persistQueueMutation(latestQueue => {
-    retried = latestQueue.some(item => item.id === action.id);
-    return retried
-      ? buildFailedActionRetryQueue(latestQueue, action.id, settlement)
-      : latestQueue;
+    const matches = latestQueue.filter(item => item.id === action.id);
+    if (matches.length !== 1 || !hasExactSettlementIdentity(matches[0], existingAction)) {
+      throw new Error(`owner-scoped 失败 action 身份已变化: ${action.id}`);
+    }
+    retried = true;
+    return buildFailedActionRetryQueue(latestQueue, action.id, settlement);
   });
   if (updatedQueue === null) {
     throw new Error(`owner-scoped 失败 action 重试收口保存失败: ${ownerUserId}`);
@@ -161,7 +169,7 @@ async function moveFailedOwnerActionToDeadLetter(
     failedAt: new Date().toISOString(),
     reason: buildFailedOwnerDeadLetterReason(settlement.errorType, settlement.errorMessage),
   });
-  if (!deps.saveDeadLetterQueue(deadLetters)) {
+  if (!await deps.saveDeadLetterQueue(deadLetters)) {
     runtime.freezeQueueWrites('storage_failure');
     runtime.triggerStorageFailureEscapeMode();
     throw new Error(`owner-scoped dead-letter 保存失败: ${ownerUserId}`);
@@ -169,7 +177,11 @@ async function moveFailedOwnerActionToDeadLetter(
 
   let removed = false;
   const updatedQueue = await deps.persistQueueMutation(latestQueue => {
-    const nextQueue = latestQueue.filter(item => item.id !== actionId);
+    const matches = latestQueue.filter(item => item.id === actionId);
+    if (matches.length !== 1 || !hasExactSettlementIdentity(matches[0], authorizedAction)) {
+      throw new Error(`owner-scoped dead-letter 收口身份已变化: ${actionId}`);
+    }
+    const nextQueue = latestQueue.filter(item => item !== matches[0]);
     removed = nextQueue.length !== latestQueue.length;
     return nextQueue;
   });
@@ -182,6 +194,11 @@ async function moveFailedOwnerActionToDeadLetter(
       actionId,
     });
   }
+}
+
+function hasExactSettlementIdentity(current: QueuedAction, expected: QueuedAction): boolean {
+  return hasExactActionIdentity(current, expected)
+    && canonicalizePersistedValue(current.localHandoff) === canonicalizePersistedValue(expected.localHandoff);
 }
 
 interface BackupQueueMutationResult {

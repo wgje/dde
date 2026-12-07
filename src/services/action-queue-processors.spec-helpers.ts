@@ -81,6 +81,8 @@ export const mockActionQueueService = {
   markActionSyncedRemotely: vi.fn(),
   markActionResolvedWithoutRemote: vi.fn(),
   moveToDeadLetter: vi.fn(),
+  moveToDeadLetterDurably: vi.fn().mockResolvedValue('dead-letter'),
+  moveToDeadLetterDurablyForOwner: vi.fn().mockResolvedValue('dead-letter'),
   deferRetry: vi.fn((error) => ({ outcome: 'defer-retry', error })),
   failRetry: vi.fn((error) => ({ outcome: 'failed', error })),
   discardActions: vi.fn(),
@@ -123,6 +125,10 @@ export const mockSyncService = {
   buildActionQueueReplayPayloadSignature: vi.fn(buildConnectionReplayPayloadSignature),
   pushConnectionFromActionQueue: vi.fn().mockResolvedValue({ outcome: 'applied' }),
   deleteTask: vi.fn().mockResolvedValue(true),
+  readTaskStructureMembers: vi.fn().mockResolvedValue({ status: 'ok', raw: { members: [] } }),
+  applyTaskStructureKeepChildren: vi.fn().mockResolvedValue({ status: 'applied', raw: {} }),
+  getTaskStructureOperation: vi.fn().mockResolvedValue({ status: 'ok', raw: {} }),
+  restoreTaskStructureOperation: vi.fn().mockResolvedValue({ status: 'applied', raw: {} }),
   saveUserPreferences: vi.fn().mockResolvedValue(true),
   saveFocusSession: vi.fn().mockResolvedValue({ ok: true }),
   upsertRoutineTask: vi.fn().mockResolvedValue({ ok: true }),
@@ -188,6 +194,14 @@ function resetProcessorHarnessMocks(): void {
   mockSyncService.pushConnectionFromActionQueue.mockReset();
   mockSyncService.pushConnectionFromActionQueue.mockResolvedValue({ outcome: 'applied' });
   mockSyncService.deleteTask.mockResolvedValue(true);
+  mockSyncService.readTaskStructureMembers.mockReset();
+  mockSyncService.readTaskStructureMembers.mockResolvedValue({ status: 'ok', raw: { members: [] } });
+  mockSyncService.applyTaskStructureKeepChildren.mockReset();
+  mockSyncService.applyTaskStructureKeepChildren.mockResolvedValue({ status: 'applied', raw: {} });
+  mockSyncService.getTaskStructureOperation.mockReset();
+  mockSyncService.getTaskStructureOperation.mockResolvedValue({ status: 'ok', raw: {} });
+  mockSyncService.restoreTaskStructureOperation.mockReset();
+  mockSyncService.restoreTaskStructureOperation.mockResolvedValue({ status: 'applied', raw: {} });
   mockSyncService.saveUserPreferences.mockResolvedValue(true);
   mockSyncService.saveFocusSession.mockResolvedValue({ ok: true });
   mockSyncService.upsertRoutineTask.mockResolvedValue({ ok: true });
@@ -209,6 +223,10 @@ function resetProcessorHarnessMocks(): void {
   mockActionQueueService.isQueueViewCurrent.mockReturnValue(true);
   mockActionQueueService.getCurrentOwnerStorageLoadState.mockReset();
   mockActionQueueService.getCurrentOwnerStorageLoadState.mockReturnValue('loading');
+  mockActionQueueService.moveToDeadLetterDurably.mockReset();
+  mockActionQueueService.moveToDeadLetterDurably.mockResolvedValue('dead-letter');
+  mockActionQueueService.moveToDeadLetterDurablyForOwner.mockReset();
+  mockActionQueueService.moveToDeadLetterDurablyForOwner.mockResolvedValue('dead-letter');
   mockActionQueueService.settleProjectDeleteSuccessForOwner.mockReset();
   mockActionQueueService.settleProjectDeleteSuccessForOwner.mockResolvedValue(1);
   mockActionQueueService.settleExactCurrentProjectDeleteSuccess.mockReset();

@@ -418,11 +418,15 @@ export class AppAuthCoordinatorService {
     const { previousUserIdHint, submissionGeneration } = submission;
     try {
       const result = await this.auth.signIn(
-        this.authEmail(),
-        this.authPassword(),
-        () => this.isAuthSubmissionCurrent(submissionGeneration, [previousUserIdHint]),
+        this.authEmail(), this.authPassword(),
+        identity => this.isAuthSubmissionCurrent(submissionGeneration,
+          identity?.userId ? [previousUserIdHint, identity.userId] : [previousUserIdHint]),
       );
-      if (!this.isAuthSubmissionCurrent(submissionGeneration, [previousUserIdHint])) {
+      // SIGNED_IN may adopt this response owner first: accept it, but keep
+      // generation and different-owner fences for genuinely stale submissions.
+      const allowedUserIds = isFailure(result)
+        ? [previousUserIdHint] : [previousUserIdHint, result.value.userId ?? null];
+      if (!this.isAuthSubmissionCurrent(submissionGeneration, allowedUserIds)) {
         return;
       }
       if (isFailure(result)) {

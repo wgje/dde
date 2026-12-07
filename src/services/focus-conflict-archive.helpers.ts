@@ -3,6 +3,7 @@ import type { FocusSessionRecord } from '../models/parking-dock';
 import type { DeadLetterItem, FocusSessionPayload } from './action-queue.types';
 import { canonicalizePersistedValue } from './action-queue-identity.helpers';
 import { filterArchivedFocusDeadLetters } from './focus-conflict-archive-queue.helpers';
+import { writeDeadLetterSnapshotTransaction } from './queue-backup-deadletter-write.helpers';
 
 export interface FocusConflictRemoteEvidence {
   record: FocusSessionRecord;
@@ -275,16 +276,29 @@ export async function readFocusConflictArchivesInDatabase(db: IDBDatabase, optio
 export async function filterArchivedFocusConflictsInDatabase(db: IDBDatabase, options: StoreOptions, items: DeadLetterItem[]): Promise<DeadLetterItem[]> {
   return withoutArchived(items, (await readSnapshot(db, options)).archiveRecord);
 }
-export async function backupDeadLettersWithFocusArchives(db: IDBDatabase, options: StoreOptions, items: DeadLetterItem[]): Promise<boolean> {
+/**
+ * Generic snapshots stay additive and capacity-exact; only archived Focus material is filtered.
+ * A removal tombstone may not be bypassed by a stale snapshot.
+ */
+function deadLetterBelongsToOwner(item: DeadLetterItem, owner: string): boolean {
+  if (!isRecord(item) || !isRecord(item.action)) return false;
+  const payload = item.action.payload;
+  if (!isRecord(payload)) return true;
+  return [payload['sourceUserId'], payload['userId'], item.action.localHandoff?.ownerUserId]
+    .every(binding => binding === undefined || binding === owner);
+}
+export async function backupDeadLettersWithFocusArchives(db: IDBDatabase, options: StoreOptions, items: DeadLetterItem[]): Promise<DeadLetterItem[] | null> {
+  if (!items.every(item => deadLetterBelongsToOwner(item, options.ownerUserId))) return null;
+  let archive: FocusConflictArchiveRecord | null | undefined;
   for (let attempt = 0; attempt < 4; attempt += 1) {
-    const snapshot = await readSnapshot(db, options);
-    const record: DeadLetterRecord = { id: options.deadLetterId, ownerUserId: options.ownerUserId,
-      deadLetters: withoutArchived(items, snapshot.archiveRecord), savedAt: new Date().toISOString() };
-    const result = await compareAndWrite(db, options, snapshot, record, undefined, () => true);
-    if (result === 'retry') continue;
-    return result === 'committed';
+    archive = await validateArchiveRecord(
+      (await readValues(db, options.storeName, [options.archiveRecordId]))[0], options) ?? null;
+    const filtered = withoutArchived(items, archive ?? undefined);
+    const record = await writeDeadLetterSnapshotTransaction(db, options.storeName, options.deadLetterId,
+      `dead-letter-removal:${options.ownerUserId}`, options.ownerUserId, filtered);
+    if (record !== null) return withoutArchived(record, archive ?? undefined);
   }
-  return false;
+  return null;
 }
 
 export type ProjectConflictResolutionArchiveResult =

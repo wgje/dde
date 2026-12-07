@@ -373,6 +373,38 @@ export class ActionQueueRetrySupersessionController {
     return null;
   }
 
+  /**
+   * Reserve exact old RetryQueue identities BEFORE hashing a local-mutation intent.
+   * The supplied commit owns snapshot/journal/seal; no runnable action is written here.
+   * Reserved source rows remain recoverable if the saga crashes before queue seal.
+   */
+  async runLocalMutationWithReservations<T>(
+    ownerUserId: string,
+    actions: QueuedAction[],
+    isCurrent: () => boolean,
+    commit: (reservedActions: QueuedAction[], isContextCurrent: () => boolean) => Promise<T>,
+  ): Promise<T | null> {
+    const context = this.captureContext(ownerUserId);
+    const cancellation = new AbortController();
+    const current = () => isCurrent() && this.isLeaseContextCurrent(context, cancellation.signal);
+    try {
+      // This is LOCAL persistence, not a cloud flush. A busy network writer lease must
+      // never stall typing in another tab. RetryQueue reservation itself uses its exact-ID CAS.
+      if (!current()) return null;
+      const selections = this.options.isRetrySupersessionSupported?.() === false
+        ? [] : await this.inspectSelections(actions, ownerUserId, cancellation.signal);
+      if (!current() || selections === 'unknown') return null;
+      const reservations = this.buildReservations(selections, ownerUserId);
+      if (!await this.reserveAll(reservations, context, cancellation.signal) || !current()) return null;
+      const reservedActions = actions.map(action => this.withReservations(action,
+        reservations.filter(reservation => this.isReservationForAction(reservation, action, ownerUserId))));
+      return await commit(reservedActions, current);
+    } catch (error) {
+      this.options.warn('Local mutation retry supersession held; original source rows retained', error);
+    } finally { cancellation.abort(); }
+    return null;
+  }
+
   createPersistenceFence(
     ownerUserId: string,
     generation: number,

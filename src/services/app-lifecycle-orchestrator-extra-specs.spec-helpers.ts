@@ -36,7 +36,7 @@ export interface AppLifecycleOrchestratorExtraSpecsContext {
     flushPendingPersistToCloud: SpecMock;
     refreshBlackBoxWatermarkIfNeeded: SpecMock;
   };
-  reloadViaForceClearCache: SpecMock;
+  autoReloadPage: SpecMock;
 }
 
 export function registerAppLifecycleOrchestratorExtraSpecs(
@@ -48,13 +48,12 @@ export function registerAppLifecycleOrchestratorExtraSpecs(
     simpleSync: context.simpleSync,
     sentry: context.sentry,
     toast: context.toast,
-    reloadViaForceClearCache: context.reloadViaForceClearCache,
+    autoReloadPage: context.autoReloadPage,
   });
 
   registerAppLifecycleVersionPromptSpecs({
     service: context.service,
     toast: context.toast,
-    reloadViaForceClearCache: context.reloadViaForceClearCache,
   });
 
   registerAppLifecycleFocusGateSpecs({

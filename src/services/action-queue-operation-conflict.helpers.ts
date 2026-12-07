@@ -6,7 +6,7 @@ export interface RemoteVersionConflictEvidence {
   details?: unknown;
   operationId?: string;
   remoteEntity?: Task | Connection;
-  reason: 'remote-newer' | 'remote-tombstone';
+  reason: 'remote-newer' | 'remote-tombstone' | 'identity-conflict';
 }
 
 export function resolveRemoteVersionConflictEvidence(
@@ -27,7 +27,9 @@ export function resolveRemoteVersionConflictEvidence(
         ...(readStringProperty(details, 'operationId')
           ? { operationId: readStringProperty(details, 'operationId') } : {}),
         remoteEntity: resolveRemoteEntity(details) ?? resolveRemoteEntity(candidate),
-        reason: code.includes('TOMBSTONE') ? 'remote-tombstone' : 'remote-newer',
+        reason: code.includes('TOMBSTONE')
+          ? 'remote-tombstone'
+          : code === 'CONNECTION_ENDPOINT_IDENTITY_CONFLICT' ? 'identity-conflict' : 'remote-newer',
       };
     }
   }

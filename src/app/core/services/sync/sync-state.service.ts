@@ -16,7 +16,7 @@ import type { OperationConflictRecord } from '../../../../services/conflict-stor
 import { SYNC_CONFIG } from '../../../../config/sync.config';
 import { EventBusService } from '../../../../services/event-bus.service';
 
-export type CloudSyncPausedReason = 'no-session' | 'refresh-failed';
+export type CloudSyncPausedReason = 'no-session' | 'refresh-failed' | 'upgrade-required';
 
 /**
  * 同步状态

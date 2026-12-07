@@ -1,3 +1,4 @@
+import type { PreparedLocalMutationSnapshot, CommittedLocalMutationSnapshotProof, LocalMutationSnapshotProofRequest, QueueBackupLocalMutationSnapshotMarker } from './local-mutation-snapshot.types';
 /**
  * SyncCoordinatorService - 同步协调服务
  * 
@@ -33,7 +34,7 @@ import { Project } from '../models';
 import { Result, OperationError } from '../utils/result';
 import { BlackBoxSyncService } from './black-box-sync.service';
 import { SyncCoordinatorConflictService } from './sync-coordinator-conflicts.service';
-import { SyncCoordinatorPersistService } from './sync-coordinator-persist.service';
+import { SyncCoordinatorPersistService, type ReloadCheckpointBarrier } from './sync-coordinator-persist.service';
 import { SyncCoordinatorProjectRefreshService } from './sync-coordinator-project-refresh.service';
 import { SyncCoordinatorRuntimeService } from './sync-coordinator-runtime.service';
 import { executeSyncByDirection } from './sync-coordinator-direction.helpers';
@@ -360,6 +361,42 @@ export class SyncCoordinatorService {
    * 在页面切入后台/卸载前抢发一次云端持久化。
    * 同步本地快照仍是第一优先级；此方法仅在有待同步改动且在线时尝试补齐跨设备可见性。
    */
+  /** Excludes queue/snapshot writers from capture through update activation. */
+  beginReloadCheckpointBarrier(waitTimeoutMs?: number): Promise<ReloadCheckpointBarrier> {
+    return this.persistCoordinator.beginReloadCheckpointBarrier(waitTimeoutMs);
+  }
+
+  /** Exact reload witness, including forced retry-queue durability. */
+  captureReloadWitness() {
+    return this.persistCoordinator.captureReloadWitness();
+  }
+
+  persistRetryQueueForReload(): Promise<void> {
+    return this.persistCoordinator.persistRetryQueueForReload();
+  }
+
+  captureLocalChangeVersion(): number {
+    return this.persistCoordinator.captureLocalChangeVersion();
+  }
+
+  /** Snapshot + cursor write only; no local mutation journal marker. */
+  persistLocalSnapshotForReload(reason: string): Promise<void> {
+    return this.persistCoordinator.persistLocalSnapshotForReload(reason);
+  }
+
+  readDurableQueueWitness(ownerUserId: string) {
+    return this.persistCoordinator.readDurableQueueWitness(ownerUserId);
+  }
+
+  isReloadWitnessStillCurrent(captured: Parameters<SyncCoordinatorPersistService['isReloadWitnessStillCurrent']>[0]): boolean {
+    return this.persistCoordinator.isReloadWitnessStillCurrent(captured);
+  }
+
+  isReloadWitnessStillCurrentAfterBarrierRelease(
+    captured: Parameters<SyncCoordinatorPersistService['isReloadWitnessStillCurrentAfterBarrierRelease']>[0],
+  ): boolean {
+    return this.persistCoordinator.isReloadWitnessStillCurrentAfterBarrierRelease(captured);
+  }
   async flushPendingPersistToCloud(reason: string, options?: { force?: boolean }): Promise<boolean> {
     return this.persistCoordinator.flushPendingPersistToCloud(reason, options);
   }
@@ -399,6 +436,20 @@ export class SyncCoordinatorService {
 
   async loadStartupOfflineSnapshot(options?: OfflineSnapshotLoadOptions): Promise<StartupOfflineSnapshotLoadResult> {
     return this.projectData.loadStartupOfflineSnapshot(options);
+  }
+
+  reserveLocalMutationSnapshot(
+    projects: Project[], ownerUserId: string, marker: QueueBackupLocalMutationSnapshotMarker, candidateId: string,
+  ): Promise<PreparedLocalMutationSnapshot> {
+    return this.projectData.reserveLocalMutationSnapshot(projects, ownerUserId, marker, candidateId);
+  }
+
+  commitLocalMutationSnapshot(prepared: PreparedLocalMutationSnapshot): Promise<CommittedLocalMutationSnapshotProof> {
+    return this.projectData.commitLocalMutationSnapshot(prepared);
+  }
+
+  recoverLocalMutationSnapshotProof(request: LocalMutationSnapshotProofRequest): Promise<CommittedLocalMutationSnapshotProof> {
+    return this.projectData.recoverLocalMutationSnapshotProof(request);
   }
 
   saveOfflineSnapshot(projects: Project[], ownerUserId?: string | null): void {

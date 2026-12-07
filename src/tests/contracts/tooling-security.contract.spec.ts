@@ -138,6 +138,13 @@ describe('tooling security contracts', () => {
     expect(source).not.toContain('mockSupabaseClient.from.mockClear();');
   });
 
+  it('default browser config must isolate files instead of reusing cached mocked service modules', () => {
+    const source = readText('vitest.config.mts');
+
+    expect(source).toContain('isolate: true');
+    expect(source).not.toContain('isolate: false');
+  });
+
   it('services lane must isolate files because it includes browser storage and IndexedDB specs', () => {
     const source = readText('vitest.services.config.mts');
 
@@ -432,10 +439,14 @@ describe('tooling security contracts', () => {
       fs.mkdirSync(path.join(tempDir, 'scripts'), { recursive: true });
       fs.writeFileSync(
         path.join(tempDir, 'scripts/codegraph-entry.cjs'),
-        "require('node:fs');\nrequire('./tracked-helper');\n",
+        "require('node:fs');\nrequire('./tracked-helper');\nrequire('./dotted.service');\n",
       );
       fs.writeFileSync(
         path.join(tempDir, 'scripts/tracked-helper.cjs'),
+        "module.exports = {};\n",
+      );
+      fs.writeFileSync(
+        path.join(tempDir, 'scripts/dotted.service.cjs'),
         "module.exports = {};\n",
       );
       expect(spawnSync('git', ['init', '--quiet'], {
@@ -445,6 +456,7 @@ describe('tooling security contracts', () => {
       expect(spawnSync('git', ['add', '--',
         'scripts/codegraph-entry.cjs',
         'scripts/tracked-helper.cjs',
+        'scripts/dotted.service.cjs',
       ], {
         cwd: tempDir,
         encoding: 'utf8',

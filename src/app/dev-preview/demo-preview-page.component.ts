@@ -1,4 +1,5 @@
 import { DemoWorkspacePreviewComponent } from './demo-workspace-preview.component';
+import { DemoTextViewPreviewComponent } from './demo-text-view-preview.component';
 import { DemoSidebarPreviewComponent } from './demo-sidebar-preview.component';
 import { DemoTextFiltersPreviewComponent } from './demo-text-filters-preview.component';
 import { DemoTextLayoutPreviewComponent } from './demo-text-layout-preview.component';
@@ -27,7 +28,7 @@ import { resolveDemoPreviewScenario } from './demo-preview-registry';
 /** Deliberately does not inject workspace/auth/sync/persistence services. */
 @Component({
   selector: 'app-demo-preview-page', standalone: true,
-  imports: [DemoWorkspacePreviewComponent, DemoSidebarPreviewComponent, DemoTextFiltersPreviewComponent, DemoTextLayoutPreviewComponent, DemoQueueRestorePreviewComponent, DemoTaskArchivePreviewComponent, DemoDockEntryPreviewComponent, DemoFlowPanelsPreviewComponent, DemoFeedbackPreviewComponent, DemoFocusShellPreviewComponent, DemoFlowControlsPreviewComponent, DemoTextListsPreviewComponent, DemoControlsPreviewComponent, DemoKnowledgePreviewComponent, DemoDesktopDockPreviewComponent, DemoTaskTreePreviewComponent, DemoBlackBoxPreviewComponent, DemoFlowPreviewComponent, DemoFocusDecisionPreviewComponent, DemoDashboardPreviewComponent, DemoDockPreviewComponent, DemoTaskPreviewComponent, DemoPreviewSurfacesComponent],
+  imports: [DemoWorkspacePreviewComponent, DemoTextViewPreviewComponent, DemoSidebarPreviewComponent, DemoTextFiltersPreviewComponent, DemoTextLayoutPreviewComponent, DemoQueueRestorePreviewComponent, DemoTaskArchivePreviewComponent, DemoDockEntryPreviewComponent, DemoFlowPanelsPreviewComponent, DemoFeedbackPreviewComponent, DemoFocusShellPreviewComponent, DemoFlowControlsPreviewComponent, DemoTextListsPreviewComponent, DemoControlsPreviewComponent, DemoKnowledgePreviewComponent, DemoDesktopDockPreviewComponent, DemoTaskTreePreviewComponent, DemoBlackBoxPreviewComponent, DemoFlowPreviewComponent, DemoFocusDecisionPreviewComponent, DemoDashboardPreviewComponent, DemoDockPreviewComponent, DemoTaskPreviewComponent, DemoPreviewSurfacesComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <main data-testid="dev-preview-page">
@@ -38,6 +39,7 @@ import { resolveDemoPreviewScenario } from './demo-preview-registry';
         @for (key of [example.widget + "/" + example.state]; track key) {
         @switch (widget()) {
           @case ('demo-workspace') { <app-demo-workspace-preview [state]="state()" /> }
+          @case ('text-view') { <app-demo-text-view-preview [state]="state()" /> }
           @case ('task-archive') { <app-demo-task-archive-preview [previewState]="state()" /> }
           @case ('desktop-dock') { <app-demo-desktop-dock-preview [state]="state()" /> }
           @case ('sidebar') { <app-demo-sidebar-preview [state]="state()" /> }
@@ -69,7 +71,7 @@ import { resolveDemoPreviewScenario } from './demo-preview-registry';
       } @else { <h1 data-testid="dev-preview-not-found">找不到这个示例</h1><p>请检查小部件和状态链接，没有进入真实工作区。</p> }
     </main>
   `,
-  styles: [`:host{display:block;height:100%;overflow:auto;background:var(--theme-bg,#fafaf9);color:var(--theme-text,#292524)}main{max-width:1100px;margin:auto;padding:32px}header{display:flex;justify-content:space-between;gap:20px}h1{font-size:24px;margin:24px 0 12px}p{margin:12px 0;font-size:14px}a{color:#4f46e5}`],
+  styles: [`:host{display:block;height:100%;overflow:auto;background:var(--theme-bg,#fafaf9);color:var(--theme-text,#292524)}main{max-width:1100px;margin:auto;padding:32px}@media(max-width:599px){main{padding:16px}header{gap:12px}h1{font-size:20px}}header{display:flex;justify-content:space-between;gap:20px}h1{font-size:24px;margin:24px 0 12px}p{margin:12px 0;font-size:14px}a{color:#4f46e5}`],
 })
 export class DemoPreviewPageComponent {
   readonly widget = input('');

@@ -192,6 +192,46 @@ describe('export build utils', () => {
     await expect(result.blob?.text()).resolves.toContain('"checksum": "checksum"');
   });
 
+  it('preserves complete deletion recovery evidence through export without rewriting ids or connection bytes', () => {
+    const receipt = {
+      version: 1 as const,
+      operationId: 'operation-1',
+      kind: 'keep-children-recovery' as const,
+      ownerUserId: 'owner-1',
+      projectId: 'p1',
+      projectGeneration: 3,
+      deletedTaskId: 'parent',
+      createdAt: '2026-06-08T00:00:00.000Z',
+      tasks: [],
+      connections: [],
+      witness: { auditUpdatedAt: {}, taskIds: ['parent'] },
+    };
+    const deletedConnections = [{
+      id: 'deleted-connection', source: 'parent', target: 'child',
+      title: 'legacy', updatedAt: '2026-06-08T01:00:00.000Z', deletedAt: null,
+    }];
+    const project = makeProject({
+      id: 'p1',
+      tasks: [makeTask({
+        id: 'parent', deletedAt: '2026-06-08T00:00:00.000Z',
+        deletedMeta: { parentId: null, stage: 1, order: 2, rank: 300, x: 4, y: 5, structureRecovery: receipt },
+        deletedConnections,
+      })],
+    });
+
+    const exported = sanitizeProjectForExport(project, () => []);
+
+    expect(exported.tasks[0].deletedMeta).toEqual(project.tasks[0].deletedMeta);
+    expect(exported.tasks[0].deletedConnections).toEqual(deletedConnections);
+  });
+
+  it('preserves an authoritative local structure token through export instead of dropping it', () => {
+    const token = crypto.randomUUID();
+    const project = makeProject({ id: 'p1', tasks: [makeTask({ id: 'token-task', structureToken: token })] });
+    const exported = sanitizeProjectForExport(project, () => []);
+    expect(exported.tasks[0].structureToken).toBe(token);
+  });
+
   it('generates stable export filenames with type suffixes', () => {
     expect(generateExportFilename('single-project', new Date('2026-06-08T01:02:03.000Z')))
       .toBe('nanoflow-backup-project-20260608-010203.json');

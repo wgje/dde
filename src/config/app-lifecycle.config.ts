@@ -41,6 +41,9 @@ export const APP_LIFECYCLE_CONFIG = {
    */
   SW_UPDATE_INITIAL_CHECK_DELAY_MS: 10 * 1000,
 
+  /** Worker 通信失联不能永久占用更新检查或刷新按钮。 */
+  SW_UPDATE_CHECK_TIMEOUT_MS: 30 * 1000,
+
   /**
    * 页面保持前台时的版本检查间隔（毫秒）
    */

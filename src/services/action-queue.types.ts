@@ -10,6 +10,7 @@ import {
   RoutineTask,
 } from '../models/parking-dock';
 import type { TaskWriteIntent } from './sync-rpc-client.service';
+import type { TaskStructureKeepChildrenPlan, TaskStructureRestorePlan } from './task-structure-keep-children-plan';
 
 export interface ProjectSaveWritePlan {
   taskUpsertIds: string[];
@@ -136,6 +137,8 @@ export interface TaskPayload {
   projectId: string;
   sourceUserId?: string;
   writeIntent?: TaskWriteIntent;
+  /** Exact inverse of an applied keep-children manifest; never a generic upsert. */
+  structureRestore?: TaskStructureRestorePlan;
 }
 
 export interface TaskDeletePayload {
@@ -143,6 +146,8 @@ export interface TaskDeletePayload {
   projectId: string;
   sourceUserId?: string;
   baseUpdatedAt?: string | null;
+  /** Present only for keep-children deletes; suppresses legacy sync_delete_tasks replay. */
+  structureKeepChildren?: TaskStructureKeepChildrenPlan;
 }
 
 export interface AttachmentUploadPayload {

@@ -379,7 +379,8 @@ export class FlowLinkRelinkService {
     oldTargetId: string,
     newSourceId: string,
     newTargetId: string,
-    changedEnd: 'from' | 'to'
+    changedEnd: 'from' | 'to',
+    connectionId?: string,
   ): Promise<ParentChildRelinkResult> {
     if (this.guardHintOnlyLinkMutation('重连关联')) {
       return 'cancelled';
@@ -394,8 +395,6 @@ export class FlowLinkRelinkService {
     if (context.result) return context.result;
 
     const { sourceTask, targetTask } = context;
-    const duplicateResult = this.cancelDuplicateCrossTreeRelink(sourceTask, targetTask);
-    if (duplicateResult) return duplicateResult;
 
     this.logger.info('执行跨树连接重连', {
       oldSourceId,
@@ -407,7 +406,13 @@ export class FlowLinkRelinkService {
       targetTitle: targetTask.title
     });
 
-    const saved = await this.taskOps.connectionAdapter.relinkCrossTreeConnection(oldSourceId, oldTargetId, newSourceId, newTargetId);
+    const saved = await (connectionId
+      ? this.taskOps.connectionAdapter.relinkCrossTreeConnection(
+          oldSourceId, oldTargetId, newSourceId, newTargetId, connectionId,
+        )
+      : this.taskOps.connectionAdapter.relinkCrossTreeConnection(
+          oldSourceId, oldTargetId, newSourceId, newTargetId,
+        ));
     if (!saved) {
       this.toast.error('重连失败', '关联变更未能写入本地队列');
       return 'error';
@@ -463,20 +468,6 @@ export class FlowLinkRelinkService {
     }
 
     return null;
-  }
-
-  private cancelDuplicateCrossTreeRelink(sourceTask: Task, targetTask: Task): 'cancelled' | null {
-    const project = this.projectState.activeProject();
-    const existingConnection = project?.connections?.find(
-      c => c.source === sourceTask.id && c.target === targetTask.id && !c.deletedAt
-    );
-
-    if (!existingConnection) {
-      return null;
-    }
-
-    this.toast.warning('连接已存在', `"${sourceTask.title}" 到 "${targetTask.title}" 的关联已存在`);
-    return 'cancelled';
   }
 
   private showCrossTreeRelinkSuccess(

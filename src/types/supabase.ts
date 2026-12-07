@@ -1,3 +1,7 @@
+// Schema contract reviewed 2026-12-07: 040/090/110 source-admission and owner/active-project fences
+// preserve the existing table columns and RPC argument/return signatures below.
+// Candidate SQL is rehearsed locally; this is not generated-from-production parity.
+// Policy-only manifest initPlan follow-up changes no table fields or RPC signatures.
 export type Json =
   | string
   | number
@@ -366,6 +370,51 @@ export type Database = {
         }
         Relationships: []
       }
+      connection_identity_owner_floors: {
+        Row: {
+          activated_at: string | null
+          floor: number
+          owner_id: string
+          updated_at: string
+        }
+        Insert: {
+          activated_at?: string | null
+          floor?: number
+          owner_id: string
+          updated_at?: string
+        }
+        Update: {
+          activated_at?: string | null
+          floor?: number
+          owner_id?: string
+          updated_at?: string
+        }
+        Relationships: []
+      }
+      connection_identity_rollout: {
+        Row: {
+          mode: string
+          owner_id: string
+          reason: string | null
+          updated_at: string
+          updated_by: string
+        }
+        Insert: {
+          mode?: string
+          owner_id: string
+          reason?: string | null
+          updated_at?: string
+          updated_by?: string
+        }
+        Update: {
+          mode?: string
+          owner_id?: string
+          reason?: string | null
+          updated_at?: string
+          updated_by?: string
+        }
+        Relationships: []
+      }
       connection_tombstones: {
         Row: {
           connection_id: string
@@ -413,6 +462,7 @@ export type Database = {
           created_at: string | null
           deleted_at: string | null
           description: string | null
+          identity_version: number
           id: string
           project_id: string
           source_id: string
@@ -424,6 +474,7 @@ export type Database = {
           created_at?: string | null
           deleted_at?: string | null
           description?: string | null
+          identity_version?: number
           id: string
           project_id: string
           source_id: string
@@ -435,6 +486,7 @@ export type Database = {
           created_at?: string | null
           deleted_at?: string | null
           description?: string | null
+          identity_version?: number
           id?: string
           project_id?: string
           source_id?: string
@@ -1352,6 +1404,148 @@ export type Database = {
         }
         Relationships: []
       }
+      task_structure_operation_manifests: {
+        Row: {
+          connection_count: number
+          connection_manifest: Json
+          created_at: string
+          kind: string
+          manifest_digest: string
+          member_count: number
+          operation_id: string
+          owner_id: string
+          project_id: string
+          request_digest: string
+          restore_operation_id: string | null
+          restore_request_digest: string | null
+          restored_at: string | null
+          status: string
+        }
+        Insert: {
+          connection_count?: number
+          connection_manifest?: Json
+          created_at?: string
+          kind: string
+          manifest_digest: string
+          member_count: number
+          operation_id: string
+          owner_id: string
+          project_id: string
+          request_digest: string
+          restore_operation_id?: string | null
+          restore_request_digest?: string | null
+          restored_at?: string | null
+          status: string
+        }
+        Update: {
+          connection_count?: number
+          connection_manifest?: Json
+          created_at?: string
+          kind?: string
+          manifest_digest?: string
+          member_count?: number
+          operation_id?: string
+          owner_id?: string
+          project_id?: string
+          request_digest?: string
+          restore_operation_id?: string | null
+          restore_request_digest?: string | null
+          restored_at?: string | null
+          status?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "task_structure_operation_manifests_project_id_fkey"
+            columns: ["project_id"]
+            isOneToOne: false
+            referencedRelation: "projects"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      task_structure_operation_members: {
+        Row: {
+          operation_id: string
+          post_deleted_at: string | null
+          post_order: number | null
+          post_parent_id: string | null
+          post_parking_meta: Json | null
+          post_rank: number | null
+          post_short_id: string | null
+          post_stage: number | null
+          post_structure_revision: number
+          post_x: number | null
+          post_y: number | null
+          pre_deleted_at: string | null
+          pre_order: number | null
+          pre_parent_id: string | null
+          pre_parking_meta: Json | null
+          pre_rank: number | null
+          pre_short_id: string | null
+          pre_stage: number | null
+          pre_structure_revision: number
+          pre_x: number | null
+          pre_y: number | null
+          task_id: string
+        }
+        Insert: {
+          operation_id: string
+          post_deleted_at?: string | null
+          post_order?: number | null
+          post_parent_id?: string | null
+          post_parking_meta?: Json | null
+          post_rank?: number | null
+          post_short_id?: string | null
+          post_stage?: number | null
+          post_structure_revision: number
+          post_x?: number | null
+          post_y?: number | null
+          pre_deleted_at?: string | null
+          pre_order?: number | null
+          pre_parent_id?: string | null
+          pre_parking_meta?: Json | null
+          pre_rank?: number | null
+          pre_short_id?: string | null
+          pre_stage?: number | null
+          pre_structure_revision: number
+          pre_x?: number | null
+          pre_y?: number | null
+          task_id: string
+        }
+        Update: {
+          operation_id?: string
+          post_deleted_at?: string | null
+          post_order?: number | null
+          post_parent_id?: string | null
+          post_parking_meta?: Json | null
+          post_rank?: number | null
+          post_short_id?: string | null
+          post_stage?: number | null
+          post_structure_revision?: number
+          post_x?: number | null
+          post_y?: number | null
+          pre_deleted_at?: string | null
+          pre_order?: number | null
+          pre_parent_id?: string | null
+          pre_parking_meta?: Json | null
+          pre_rank?: number | null
+          pre_short_id?: string | null
+          pre_stage?: number | null
+          pre_structure_revision?: number
+          pre_x?: number | null
+          pre_y?: number | null
+          task_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "task_structure_operation_members_operation_id_fkey"
+            columns: ["operation_id"]
+            isOneToOne: false
+            referencedRelation: "task_structure_operation_manifests"
+            referencedColumns: ["operation_id"]
+          },
+        ]
+      }
       task_tombstones: {
         Row: {
           deleted_at: string
@@ -1409,6 +1603,7 @@ export type Database = {
           short_id: string | null
           stage: number | null
           status: string | null
+          structure_revision: number
           tags: Json | null
           title: string
           updated_at: string | null
@@ -1436,6 +1631,7 @@ export type Database = {
           short_id?: string | null
           stage?: number | null
           status?: string | null
+          structure_revision?: number
           tags?: Json | null
           title?: string
           updated_at?: string | null
@@ -1463,6 +1659,7 @@ export type Database = {
           short_id?: string | null
           stage?: number | null
           status?: string | null
+          structure_revision?: number
           tags?: Json | null
           title?: string
           updated_at?: string | null
@@ -2326,6 +2523,26 @@ export type Database = {
         Args: { p_operation_id: string; p_user_id: string; p_payload: Json }
         Returns: Json
       }
+      sync_apply_task_structure_keep_children_v1: {
+        Args: { payload: Json }
+        Returns: Json
+      }
+      sync_get_task_structure_operation_v1: {
+        Args: { payload: Json }
+        Returns: Json
+      }
+      sync_get_task_structure_operation_for_task_v1: {
+        Args: { payload: Json }
+        Returns: Json
+      }
+      sync_read_task_structure_members_v1: {
+        Args: { payload: Json }
+        Returns: Json
+      }
+      sync_restore_task_structure_operation_v1: {
+        Args: { payload: Json }
+        Returns: Json
+      }
       sync_retry_offline_command_domain: {
         Args: { p_operation_id: string; p_identity: Json; p_digest: string }
         Returns: Json
@@ -2513,6 +2730,7 @@ export type Database = {
         Returns: Json
       }
       get_black_box_sync_watermark: { Args: never; Returns: string | null }
+      get_connection_identity_capability: { Args: never; Returns: Json }
       get_dashboard_stats: { Args: never; Returns: Json }
       get_full_project_data: { Args: { p_project_id: string }; Returns: Json }
       get_project_sync_watermark: {

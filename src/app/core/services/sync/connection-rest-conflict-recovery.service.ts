@@ -4,8 +4,10 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import type { Connection } from '../../../../models';
 import { ClockSyncService } from '../../../../services/clock-sync.service';
 import { LoggerService } from '../../../../services/logger.service';
-import { ConnectionCanonicalIdentityService } from './connection-canonical-identity.service';
-import { ConnectionCanonicalPrecheckService } from './connection-canonical-precheck.service';
+import {
+  ConnectionCanonicalPrecheckService,
+  createConnectionEndpointIdentityConflictError,
+} from './connection-canonical-precheck.service';
 import {
   createConnectionClockUncertainError,
   createRemoteNewerConflictError,
@@ -23,7 +25,6 @@ import {
 
 @Injectable({ providedIn: 'root' })
 export class ConnectionRestConflictRecoveryService {
-  private readonly canonicalIdentity = inject(ConnectionCanonicalIdentityService);
   private readonly canonicalPrecheck = inject(ConnectionCanonicalPrecheckService);
   private readonly clockSync = inject(ClockSyncService);
   private readonly connectionRestPersistence = inject(ConnectionRestPersistenceService);
@@ -133,7 +134,18 @@ export class ConnectionRestConflictRecoveryService {
       throw conflictRecoveryError;
     }
 
-    this.canonicalIdentity.applyCanonicalConnectionIdentity(projectId, connection, racedCanonicalMatch);
+    // Different ids are ambiguous provenance, not an idempotent replay. Keep the
+    // local relation intact and surface a terminal identity conflict.
+    if (racedCanonicalMatch.id !== connection.id) {
+      throw createConnectionEndpointIdentityConflictError(
+        connection,
+        projectId,
+        racedCanonicalMatch.id,
+      );
+    }
+
+    // Same id is the same logical relation; the unique violation is a replay
+    // race and a standard LWW freshness check / idempotent upsert remains valid.
     const canonicalRemoteConnection = await this.connectionRestPersistence.loadRemoteConnectionFreshness(
       client,
       connection.id,

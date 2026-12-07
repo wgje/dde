@@ -48,6 +48,8 @@
           {{ pendingCount() }} 待同步
         } @else if (!isOnline()) {
           离线
+        } @else if (isUpgradeRequired()) {
+          需要更新应用
         } @else if (sessionExpired() || isCloudSyncPaused()) {
           本地可用
         } @else if (offlineMode()) {
@@ -127,6 +129,8 @@
             {{ pendingCount() }} 待同步
           } @else if (!isOnline()) {
             离线模式
+          } @else if (isUpgradeRequired()) {
+            需要更新应用
           } @else if (sessionExpired() || isCloudSyncPaused()) {
             本地数据可用
           } @else if (offlineMode()) {
@@ -199,19 +203,13 @@
 
     @if (preservedRemoteFocusConflictCount() > 0) {
       <div class="p-2 bg-amber-50 dark:bg-amber-900/20 border border-amber-300 dark:border-amber-700 rounded-lg text-[10px] text-amber-900 dark:text-amber-200">
-        <div>云端已有较新专注快照。本地快照仍保留在失败操作中；先导出队列材料（不含待核对/冲突）与安全包，再核对，不要清除站点数据。</div>
+        <div>云端已有较新专注快照。本地快照仍保留在失败操作中；先导出完整恢复包，再核对，不要清除站点数据。</div>
         <button
           data-testid="sync-status-export-focus-conflict"
-          (click)="exportPendingData(); $event.stopPropagation()"
-          class="mt-1.5 px-2 py-1 font-medium bg-amber-700 hover:bg-amber-800 text-white rounded transition-colors">
-          下载队列材料
-        </button>
-        <button
-          data-testid="sync-status-export-safety-package-focus"
           (click)="exportSafetyPackage(); $event.stopPropagation()"
           [disabled]="isExportingSafetyPackage()"
-          class="mt-1.5 ml-1.5 px-2 py-1 font-medium bg-stone-700 hover:bg-stone-800 text-white rounded transition-colors disabled:opacity-50">
-          {{ isExportingSafetyPackage() ? '正在生成安全包…' : '导出安全包' }}
+          class="mt-1.5 px-2 py-1 font-medium bg-amber-700 hover:bg-amber-800 text-white rounded transition-colors disabled:opacity-50">
+          {{ isExportingSafetyPackage() ? '正在生成完整恢复包…' : '⬇️ 完整恢复包' }}
         </button>
         <button
           data-testid="sync-status-archive-focus-conflict"
@@ -232,7 +230,7 @@
             <div class="text-[11px] font-bold text-red-700 dark:text-red-300">同步严重滞后</div>
             <div class="text-[10px] text-red-600 dark:text-red-400">
               @if (deadLetterCount() > preservedRemoteFocusConflictCount()) {
-                {{ deadLetterCount() - preservedRemoteFocusConflictCount() }} 个操作失败，请先导出队列材料（不含待核对/冲突）与安全包核对。
+                {{ deadLetterCount() - preservedRemoteFocusConflictCount() }} 个操作失败，请先导出完整恢复包核对。
               } @else {
                 {{ pendingCount() }} 个操作待同步，请连接网络
               }
@@ -241,16 +239,10 @@
         </div>
         <button
           data-testid="sync-status-export-pending"
-          (click)="exportPendingData(); $event.stopPropagation()"
-          class="w-full mt-2 py-1.5 text-[11px] font-bold bg-red-600 hover:bg-red-700 text-white rounded transition-colors">
-          ⬇️ 下载队列材料
-        </button>
-        <button
-          data-testid="sync-status-export-safety-package-critical"
           (click)="exportSafetyPackage(); $event.stopPropagation()"
           [disabled]="isExportingSafetyPackage()"
-          class="w-full mt-1 py-1.5 text-[11px] font-bold bg-stone-700 hover:bg-stone-800 text-white rounded transition-colors disabled:opacity-50">
-          {{ isExportingSafetyPackage() ? '正在生成安全包…' : '⬇️ 导出安全包（含待核对与冲突）' }}
+          class="w-full mt-2 py-1.5 text-[11px] font-bold bg-red-600 hover:bg-red-700 text-white rounded transition-colors disabled:opacity-50">
+          {{ isExportingSafetyPackage() ? '正在生成完整恢复包…' : '⬇️ 完整恢复包' }}
         </button>
       </div>
     }
@@ -269,7 +261,7 @@
 
         @if (showDeadLetters()) {
           <div class="space-y-1 max-h-24 overflow-y-auto">
-            @for (item of deadLetters(); track item.action.id) {
+            @for (item of deadLetters(); track item) {
               <div class="flex items-center justify-between p-1 bg-white dark:bg-stone-700 rounded border border-stone-100 dark:border-stone-600 text-[10px]">
                 <div class="min-w-0 flex-1">
                   <span class="text-stone-600 dark:text-stone-300 truncate">{{ getActionLabel(item.action) }}</span>
@@ -280,14 +272,14 @@
                 <div class="flex gap-0.5 ml-1">
                   @if (!isPreservedRemoteFocusConflict(item)) {
                     <button
-                      (click)="retryDeadLetter(item.action.id); $event.stopPropagation()"
+                      (click)="retryDeadLetter(item.action.id, item); $event.stopPropagation()"
                       class="p-0.5 text-amber-600 hover:bg-amber-50 rounded"
                       title="重试">
                       ↻
                     </button>
                   }
                   <button
-                    (click)="dismissDeadLetter(item.action.id); $event.stopPropagation()"
+                    (click)="dismissDeadLetter(item.action.id, item); $event.stopPropagation()"
                     class="p-0.5 text-stone-400 hover:bg-stone-100 rounded"
                     [disabled]="isPreservedRemoteFocusConflict(item)"
                     [title]="isPreservedRemoteFocusConflict(item) ? '待核对的本地快照不能放弃' : '放弃'">
@@ -308,6 +300,18 @@
       <div class="text-[11px] leading-4 text-sky-600 dark:text-sky-400 bg-sky-50 dark:bg-sky-900/30 px-2 py-1 rounded">
         离线模式 · 数据安全，联网后自动同步
       </div>
+    } @else if (isUpgradeRequired()) {
+      <div class="flex items-center justify-between gap-2 text-[10px] text-sky-600 dark:text-sky-400 bg-sky-50 dark:bg-sky-900/30 px-2 py-1 rounded">
+        <span>需要更新应用</span>
+        <button
+          type="button"
+          data-testid="sync-update-required-cta"
+          (click)="applyUpdate(); $event.stopPropagation()"
+          [disabled]="isApplyingUpdate()"
+          class="px-2 py-0.5 font-medium bg-sky-100 dark:bg-sky-800 hover:bg-sky-200 dark:hover:bg-sky-700 rounded disabled:opacity-50">
+          {{ isApplyingUpdate() ? '正在更新…' : '更新' }}
+        </button>
+      </div>
     } @else if (sessionExpired() || isCloudSyncPaused()) {
       <div class="text-[10px] text-sky-600 dark:text-sky-400 bg-sky-50 dark:bg-sky-900/30 px-2 py-1 rounded">
         {{ cloudSessionStatus() }}
@@ -320,7 +324,7 @@
 	        <div class="text-[10px] text-amber-700 dark:text-amber-300 mb-1">⚠️ {{ queueFreezeStatusText() }}</div>
 	        @if (frozenQueueActionCount() > 0) {
 	          <div class="text-[10px] text-amber-600 dark:text-amber-400 mb-1">
-	            当前运行队列 {{ frozenQueueActionCount() }} 个操作；持久化状态尚未确认。请先导出材料并保留站点数据
+	            当前运行队列 {{ frozenQueueActionCount() }} 个操作；持久化状态尚未确认。请先导出完整恢复包并保留站点数据
 	          </div>
         }
         <button data-testid="sync-retry-storage" type="button"
@@ -328,17 +332,13 @@
           class="w-full min-h-10 rounded bg-amber-200 px-2 py-1 text-xs font-medium text-amber-900 disabled:opacity-50 dark:bg-amber-800 dark:text-amber-100">
           {{ isRetrying() ? '正在重试…' : '重试存储' }}
         </button>
-        <button
-          (click)="exportPendingData(); $event.stopPropagation()"
-          class="w-full py-1 text-[10px] font-medium bg-amber-200 dark:bg-amber-800 hover:bg-amber-300 dark:hover:bg-amber-700 text-amber-800 dark:text-amber-200 rounded transition-colors">
-          ⬇️ 导出待同步队列材料
-        </button>
+
         <button
           data-testid="sync-status-export-safety-package"
           (click)="exportSafetyPackage(); $event.stopPropagation()"
           [disabled]="isExportingSafetyPackage()"
-          class="w-full mt-1 py-1 text-[10px] font-medium bg-stone-200 dark:bg-stone-700 hover:bg-stone-300 dark:hover:bg-stone-600 text-stone-700 dark:text-stone-200 rounded transition-colors disabled:opacity-50">
-          {{ isExportingSafetyPackage() ? '正在生成安全包…' : '⬇️ 导出安全包（含待核对与冲突）' }}
+          class="w-full py-1 text-[10px] font-medium bg-amber-200 dark:bg-amber-800 hover:bg-amber-300 dark:hover:bg-amber-700 text-amber-800 dark:text-amber-200 rounded transition-colors disabled:opacity-50">
+          {{ isExportingSafetyPackage() ? '正在生成完整恢复包…' : '⬇️ 完整恢复包' }}
         </button>
       </div>
     }
@@ -367,21 +367,21 @@
 }
 
 <ng-template #legacyReviewPanel>
-      <!-- 待核对记录：独立于死信与冻结，必须可达安全包出口 -->
+      <!-- 待核对记录：独立于死信与冻结，必须可达完整恢复包出口 -->
       @if (legacyReviewCount() > 0) {
         <div data-testid="legacy-review-export" class="p-2 bg-amber-50 dark:bg-amber-900/30 border border-amber-200 dark:border-amber-800 rounded-lg">
           <div class="text-[10px] font-medium text-amber-800 dark:text-amber-200">
             {{ legacyReviewCount() }} 个旧版离线同步项待核对
           </div>
           <p class="mt-1 text-[10px] text-amber-700 dark:text-amber-300">
-            这些记录不会被自动重放。请导出安全包后核对，不要清除站点数据。
+            这些记录不会被自动重放。请导出完整恢复包后核对，不要清除站点数据。
           </p>
           <button
             data-testid="sync-status-export-safety-package-legacy-review"
             (click)="exportSafetyPackage(); $event.stopPropagation()"
             [disabled]="isExportingSafetyPackage()"
             class="mt-1.5 px-2 py-1 text-[10px] font-medium bg-amber-700 hover:bg-amber-800 text-white rounded disabled:opacity-50">
-            {{ isExportingSafetyPackage() ? '正在生成安全包…' : '导出安全包（含待核对）' }}
+            {{ isExportingSafetyPackage() ? '正在生成完整恢复包…' : '导出完整恢复包' }}
           </button>
         </div>
       }
@@ -400,7 +400,7 @@
         <h3 class="font-bold text-stone-700 dark:text-stone-200 text-xs">同步状态</h3>
       </div>
       <span class="text-[10px] text-stone-400 dark:text-stone-500">
-        {{ sessionExpired() ? '会话过期' : isCloudSyncPaused() ? '本地可用' : !isLoggedIn() ? '未登录' : isOnline() && !offlineMode() ? '在线' : offlineMode() ? '连接中断' : '离线' }}
+        {{ sessionExpired() ? '会话过期' : isUpgradeRequired() ? '需要更新' : isCloudSyncPaused() ? '本地可用' : !isLoggedIn() ? '未登录' : isOnline() && !offlineMode() ? '在线' : offlineMode() ? '连接中断' : '离线' }}
       </span>
     </div>
 
@@ -445,6 +445,19 @@
       </div>
 
       <ng-container *ngTemplateOutlet="legacyReviewPanel"></ng-container>
+      @if (isUpgradeRequired() && !embedded()) {
+        <div class="flex items-center justify-between gap-2 p-2 bg-sky-50 dark:bg-sky-900/30 border border-sky-100 dark:border-sky-800 rounded-lg">
+          <span class="text-[10px] text-sky-700 dark:text-sky-300">需要更新应用</span>
+          <button
+            type="button"
+            data-testid="sync-update-required-cta"
+            (click)="applyUpdate(); $event.stopPropagation()"
+            [disabled]="isApplyingUpdate()"
+            class="px-2 py-1 text-[10px] font-medium bg-sky-600 hover:bg-sky-700 text-white rounded disabled:opacity-50">
+            {{ isApplyingUpdate() ? '正在更新…' : '更新' }}
+          </button>
+        </div>
+      }
       <!-- 死信队列 -->
       @if (deadLetterCount() > 0) {
         <div class="p-2 bg-red-50 dark:bg-red-900/30 border border-red-100 dark:border-red-800 rounded-lg">
@@ -463,15 +476,16 @@
           </div>
 
           @if (preservedRemoteFocusConflictCount() > 0) {
-            <p class="mt-2 text-[10px] text-amber-800 dark:text-amber-200">云端已有较新专注快照；本地快照仍保留，请先导出队列材料（不含待核对/冲突）与安全包核对，不要清除站点数据。</p>
+            <p class="mt-2 text-[10px] text-amber-800 dark:text-amber-200">云端已有较新专注快照；本地快照仍保留，请先导出完整恢复包核对，不要清除站点数据。</p>
           }
-          <button data-testid="sync-status-export-full-panel" (click)="exportPendingData(); $event.stopPropagation()"
-            class="mt-2 px-2 py-1 text-[10px] bg-amber-700 text-white rounded">下载队列材料</button>
+          <button data-testid="sync-status-export-full-panel" (click)="exportSafetyPackage(); $event.stopPropagation()"
+            [disabled]="isExportingSafetyPackage()"
+            class="mt-2 px-2 py-1 text-[10px] bg-amber-700 text-white rounded disabled:opacity-50">{{ isExportingSafetyPackage() ? '正在生成完整恢复包…' : '完整恢复包' }}</button>
 
           <!-- 死信详情列表 -->
           @if (showDeadLetters()) {
             <div class="mt-2 space-y-1.5 max-h-32 overflow-y-auto">
-              @for (item of deadLetters(); track item.action.id) {
+              @for (item of deadLetters(); track item) {
                 <div class="flex items-center justify-between p-1.5 bg-white dark:bg-stone-700 rounded text-[10px]">
                   <div class="flex-1 min-w-0 mr-2">
                     <div class="font-medium text-red-700 dark:text-red-300 truncate">{{ getActionLabel(item.action) }}</div>
@@ -481,7 +495,7 @@
                   </div>
                   <div class="flex gap-0.5 flex-shrink-0">
                     <button
-                      (click)="retryDeadLetter(item.action.id); $event.stopPropagation()"
+                      (click)="retryDeadLetter(item.action.id, item); $event.stopPropagation()"
                       class="p-0.5 bg-amber-100 dark:bg-amber-900/50 hover:bg-amber-200 dark:hover:bg-amber-800/50 text-amber-700 dark:text-amber-300 rounded"
                       [disabled]="isPreservedRemoteFocusConflict(item)"
                       [title]="isPreservedRemoteFocusConflict(item) ? '云端较新，请先导出核对' : '重试'">
@@ -490,7 +504,7 @@
                       </svg>
                     </button>
                     <button
-                      (click)="dismissDeadLetter(item.action.id); $event.stopPropagation()"
+                      (click)="dismissDeadLetter(item.action.id, item); $event.stopPropagation()"
                       class="p-0.5 bg-stone-100 dark:bg-stone-600 hover:bg-stone-200 dark:hover:bg-stone-500 text-stone-500 dark:text-stone-300 rounded"
                       [disabled]="isPreservedRemoteFocusConflict(item)"
                     [title]="isPreservedRemoteFocusConflict(item) ? '待核对的本地快照不能放弃' : '放弃'">

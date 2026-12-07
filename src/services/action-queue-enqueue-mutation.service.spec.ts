@@ -307,6 +307,41 @@ describe('ActionQueueEnqueueMutationService', () => {
 
 
 
+  it('preserves a structural restore after a structural delete instead of dropping it', () => {
+    const existing: QueuedAction = {
+      id: 'structure-delete',
+      operationId: 'operation-delete',
+      type: 'delete',
+      entityType: 'task',
+      entityId: 'task-structure',
+      payload: { taskId: 'task-structure', projectId: 'project-structure', structureKeepChildren: {} } as never,
+      timestamp: 1_000,
+      localCommittedAt: 1_000,
+      syncState: 'pending_sync',
+      retryCount: 0,
+    };
+    const restoreAction: EnqueueParams = {
+      type: 'update', entityType: 'task', entityId: 'task-structure',
+      payload: {
+        task: { id: 'task-structure' } as never,
+        projectId: 'project-structure',
+        writeIntent: 'task_structure_update',
+        structureRestore: {} as never,
+      },
+    };
+    const restoreQueued: QueuedAction = {
+      ...existing,
+      id: 'structure-restore',
+      operationId: 'operation-restore',
+      type: 'update',
+      payload: restoreAction.payload as never,
+      timestamp: 2_000,
+      localCommittedAt: 2_000,
+    };
+    const mutation = service.buildCurrentOwnerEnqueueMutation([existing], restoreAction, restoreQueued);
+    expect(mutation.wasEnqueued).toBe(true);
+    expect(mutation.nextQueue.map(action => action.id)).toEqual(['structure-delete', 'structure-restore']);
+  });
 });
 
 function createSupersessionReservation(token: string): RetryQueueSupersessionReservation {

@@ -18,7 +18,6 @@ export interface FlowLinkDataSeed {
 
 export function buildFlowLinkDataSeed(input: FlowLinkDataSeedInput): FlowLinkDataSeed {
   const linkDataArray = createParentChildLinks(input.tasksToShow);
-  const parentChildPairs = createParentChildPairKeys(input.tasks);
   const taskIdSet = new Set(input.tasksToShow.map(task => task.id));
   const taskStageMap = createTaskStageMap(input.tasksToShow);
   const stageNodeCount = createStageNodeCount(input.tasksToShow);
@@ -27,10 +26,8 @@ export function buildFlowLinkDataSeed(input: FlowLinkDataSeedInput): FlowLinkDat
   for (const connection of input.project.connections) {
     if (connection.deletedAt) continue;
 
-    const pairKey = `${connection.source}->${connection.target}`;
     if (
-      parentChildPairs.has(pairKey)
-      || !taskIdSet.has(connection.source)
+      !taskIdSet.has(connection.source)
       || !taskIdSet.has(connection.target)
       || !shouldShowCrossTreeLink(connection, input.relationDisplay)
     ) {
@@ -50,15 +47,6 @@ export function buildFlowLinkDataSeed(input: FlowLinkDataSeedInput): FlowLinkDat
   };
 }
 
-export function createParentChildPairKeys(tasks: readonly Task[]): Set<string> {
-  const parentChildPairs = new Set<string>();
-  for (const task of tasks) {
-    if (task.parentId) {
-      parentChildPairs.add(`${task.parentId}->${task.id}`);
-    }
-  }
-  return parentChildPairs;
-}
 
 export function createTaskStageMap(tasksToShow: readonly Task[]): Map<string, number | null> {
   return new Map(tasksToShow.map(task => [task.id, task.stage]));
@@ -74,8 +62,9 @@ export function createStageNodeCount(tasksToShow: readonly Task[]): Map<number, 
 }
 
 function createParentChildLinks(tasksToShow: readonly Task[]): GoJSLinkData[] {
+  const visibleIds = new Set(tasksToShow.map(task => task.id));
   return tasksToShow
-    .filter(task => task.parentId)
+    .filter(task => task.parentId && visibleIds.has(task.parentId))
     .map(task => ({
       key: `${task.parentId}-${task.id}`,
       from: task.parentId!,
@@ -86,7 +75,8 @@ function createParentChildLinks(tasksToShow: readonly Task[]): GoJSLinkData[] {
 
 function createCrossTreeLinkData(connection: Project['connections'][number]): GoJSLinkData {
   return {
-    key: `cross-${connection.source}-${connection.target}`,
+    key: `cross-${connection.id}`,
+    connectionId: connection.id,
     from: connection.source,
     to: connection.target,
     isCrossTree: true,

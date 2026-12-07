@@ -1,6 +1,7 @@
-import { Injectable, Injector, inject, ElementRef, NgZone, type EventEmitter, type Signal, type WritableSignal } from '@angular/core';
+import { isTaskWithinRoot } from '../../../../utils/task-visible-hierarchy';
+import { Injectable, Injector, inject, ElementRef, NgZone, signal, type EventEmitter, type Signal, type WritableSignal } from '@angular/core';
 import { TaskOperationAdapterService } from '../../../../services/task-operation-adapter.service';
-import { ProjectStateService } from '../../../../services/project-state.service';
+import { ProjectStateService, type ActiveProjectOwner } from '../../../../services/project-state.service';
 import { UiStateService } from '../../../../services/ui-state.service';
 import { UserSessionService } from '../../../../services/user-session.service';
 import { ToastService } from '../../../../services/toast.service';
@@ -65,6 +66,8 @@ export class TextViewTaskOpsService {
   private readonly logger = inject(LoggerService).category('TextViewOps');
   private readonly parkingService = inject(ParkingService);
   private readonly dockEngine = inject(DockEngineService);
+  private readonly pendingOperations = new Map<string, symbol>();
+  readonly pendingDeleteTaskId = signal<string | null>(null);
 
   private get taskOpsAdapter(): TaskOperationAdapterService {
     return this.injector.get(TaskOperationAdapterService);
@@ -82,6 +85,33 @@ export class TextViewTaskOpsService {
   /** 初始化：接收组件 signal 和 ViewChild 引用 */
   init(ctx: TextViewOpsContext): void {
     this.ctx = ctx;
+  }
+
+  private async runResourceOperation(
+    key: string,
+    owner: ActiveProjectOwner,
+    operation: () => Promise<void>,
+  ): Promise<void> {
+    const leaseKey = `${owner.projectId}\u0000${owner.generation}\u0000${key}`;
+    if (this.pendingOperations.has(leaseKey)) return;
+    const token = Symbol(leaseKey);
+    this.pendingOperations.set(leaseKey, token);
+    try {
+      await operation();
+    } finally {
+      if (this.pendingOperations.get(leaseKey) === token) this.pendingOperations.delete(leaseKey);
+    }
+  }
+
+  private captureMutationOwner(taskId?: string): ActiveProjectOwner | null {
+    const owner = this.projectState.captureActiveProjectOwner();
+    if (!owner.projectId) return null;
+    if (taskId && !this.projectState.tasks().some(task => task.id === taskId)) return null;
+    return owner;
+  }
+
+  private isMutationOwnerCurrent(owner: ActiveProjectOwner): boolean {
+    return this.projectState.isActiveProjectOwnerCurrent(owner);
   }
 
   private guardHintOnlyMutation(actionLabel: string): boolean {
@@ -102,6 +132,8 @@ export class TextViewTaskOpsService {
     this.pendingTimers.forEach(timer => clearTimeout(timer));
     this.pendingTimers.length = 0;
     this.pendingContainerClickGuardTaskId = null;
+    this.pendingOperations.clear();
+    this.pendingDeleteTaskId.set(null);
     this.createOwnership.destroy();
   }
 
@@ -412,11 +444,7 @@ export class TextViewTaskOpsService {
       return true;
     }
 
-    if (!rootTask.displayId || !task.displayId) {
-      return false;
-    }
-
-    return task.displayId.startsWith(`${rootTask.displayId},`);
+    return isTaskWithinRoot(this.projectState.getTask(task.id) ?? task, rootTask.id, id => this.projectState.getTask(id));
   }
 
   private ensureStageTaskVisible(task: Task): void {
@@ -471,9 +499,10 @@ export class TextViewTaskOpsService {
     if (!isNavigableLinkedTask(task)) return;
 
     if (hasStageAssignment(task)) {
+      const stage = this.displayStageForTask(taskId, task.stage)!;
       this.ensureStageTaskVisible(task);
-      this.ctx.getStagesRef()?.expandStage(task.stage);
-      if (this.uiState.stageFilter() !== 'all' && this.uiState.stageFilter() !== task.stage) {
+      this.ctx.getStagesRef()?.expandStage(stage);
+      if (this.uiState.stageFilter() !== 'all' && this.uiState.stageFilter() !== stage) {
         this.uiState.setStageFilter('all');
       }
       this.ctx.selectedTaskId.set(taskId);
@@ -618,23 +647,30 @@ export class TextViewTaskOpsService {
     if (this.guardHintOnlyMutation('停泊任务')) {
       return;
     }
+    const owner = this.captureMutationOwner(task.id);
+    if (!owner) return;
 
-    const parked = await this.parkingService.parkTask(task.id);
-    if (!parked) {
-      return;
-    }
-
-    if (PARKING_CONFIG.DOCK_PARK_BUTTON_SYNC_MODE === 'on') {
-      const docked = await this.dockEngine.dockTask(task.id, undefined, {
-        sourceSection: 'text',
-        zoneSource: 'auto',
-      });
-      if (!docked) {
+    await this.runResourceOperation(`park:${task.id}`, owner, async () => {
+      const parked = await this.parkingService.parkTask(task.id);
+      if (!this.isMutationOwnerCurrent(owner)) return;
+      if (!parked) {
+        this.toast.warning('停泊未完成', '任务仍保留在文本视图，请稍后重试。');
         return;
       }
-    }
-    // 停泊后取消选中，回到列表视图
-    this.ctx.selectedTaskId.set(null);
+
+      if (PARKING_CONFIG.DOCK_PARK_BUTTON_SYNC_MODE === 'on') {
+        const docked = await this.dockEngine.dockTask(task.id, undefined, {
+          sourceSection: 'text',
+          zoneSource: 'auto',
+        });
+        if (!this.isMutationOwnerCurrent(owner)) return;
+        if (!docked) {
+          this.toast.warning('停泊同步未完成', '任务已停泊，但未同步到停泊坞。');
+          return;
+        }
+      }
+      this.ctx.selectedTaskId.set(null);
+    });
   }
 
   async onConfirmDelete(keepChildren: boolean): Promise<void> {
@@ -643,17 +679,38 @@ export class TextViewTaskOpsService {
     }
 
     const task = this.ctx.deleteConfirmTask();
-    if (task) {
-      const deleted = keepChildren
-        ? await this.taskOpsAdapter.deleteTaskKeepChildren(task.id)
-        : await this.taskOpsAdapter.deleteTask(task.id);
-      if (!deleted) {
-        return;
-      }
+    if (!task) return;
+    const owner = this.captureMutationOwner(task.id);
+    if (!owner) {
+      this.toast.warning('无法删除任务', '任务已不在当前项目中，请重新选择。');
+      return;
+    }
 
-      this.ctx.selectedTaskId.set(null);
-      this.ctx.deleteConfirmTask.set(null);
-      this.ctx.deleteKeepChildren.set(false);
+    this.pendingDeleteTaskId.set(task.id);
+    try {
+      await this.runResourceOperation(`delete:${task.id}`, owner, async () => {
+        try {
+          const deleted = keepChildren
+          ? await this.taskOpsAdapter.deleteTaskKeepChildren(task.id)
+            : await this.taskOpsAdapter.deleteTask(task.id);
+          if (!this.isMutationOwnerCurrent(owner)) return;
+          if (!deleted) {
+            this.toast.warning('删除未完成', '任务仍保留在当前项目中，请稍后重试。');
+            return;
+          }
+
+          if (this.ctx.deleteConfirmTask()?.id === task.id) {
+            this.ctx.selectedTaskId.set(null);
+            this.ctx.deleteConfirmTask.set(null);
+            this.ctx.deleteKeepChildren.set(false);
+          }
+        } catch {
+          if (!this.isMutationOwnerCurrent(owner)) return;
+          this.toast.warning('删除未完成', '任务仍保留在当前项目中，请稍后重试。');
+        }
+      });
+    } finally {
+      if (this.pendingDeleteTaskId() === task.id) this.pendingDeleteTaskId.set(null);
     }
   }
 
@@ -707,6 +764,7 @@ export class TextViewTaskOpsService {
 
   private navigateToNewTask(taskId: string, stage: number | null, canPublishUi: () => boolean): void {
     if (!canPublishUi()) return;
+    stage = this.displayStageForTask(taskId, stage);
     if (stage) {
       this.ctx.getStagesRef()?.expandStage(stage);
       if (this.uiState.stageFilter() !== 'all' && this.uiState.stageFilter() !== stage) {
@@ -715,6 +773,10 @@ export class TextViewTaskOpsService {
     }
     this.ctx.selectedTaskId.set(taskId);
     this.scrollToTaskAndFocusWhen(taskId, 'input[data-title-input]', canPublishUi);
+  }
+
+  displayStageForTask(taskId: string, fallback: number | null): number | null {
+    return this.projectState.stages().find(stage => stage.tasks.some(task => task.id === taskId))?.stageNumber ?? fallback;
   }
 
   private uiOwner(owner: TextViewTaskCreateOwner): () => boolean {
@@ -735,6 +797,20 @@ export class TextViewTaskOpsService {
    * @param beforeTaskId 插入位置之前的任务 ID（null 表示阶段末尾）
    * @returns undefined=不推断, null=无父, string=继承的父 ID
    */
+  // Stage headers are projections. Placement beside a task inherits its authoritative topology.
+  resolveCanonicalStageDrop(stageNumber: number, beforeTaskId: string | null, excludeTaskId?: string): { stage: number; parentId: string | null | undefined } {
+    const shown = this.projectState.stages().find(stage => stage.stageNumber === stageNumber)?.tasks ?? [];
+    const before = beforeTaskId && shown.some(task => task.id === beforeTaskId) ? this.projectState.getTask(beforeTaskId) : null;
+    const reference = (before
+      ? before
+      : [...shown].reverse().map(task => this.projectState.getTask(task.id) ?? task).find(task => task.id !== excludeTaskId))
+      ?? (excludeTaskId && shown.some(task => task.id === excludeTaskId) ? this.projectState.getTask(excludeTaskId) : null);
+    if (reference && reference.stage !== null && !reference.deletedAt && reference.status !== 'archived') {
+      return { stage: reference.stage, parentId: this.inferParentIdForDrop(reference.stage, reference.id) };
+    }
+    return { stage: stageNumber, parentId: this.inferParentIdForDrop(stageNumber, beforeTaskId) };
+  }
+
   inferParentIdForDrop(stageNumber: number, beforeTaskId: string | null): string | null | undefined {
     if (beforeTaskId) {
       // 有明确的插入位置（在某个任务之前）

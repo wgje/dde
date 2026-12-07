@@ -1,3 +1,4 @@
+import type { PreparedLocalMutationSnapshot, CommittedLocalMutationSnapshotProof, LocalMutationSnapshotProofRequest, QueueBackupLocalMutationSnapshotMarker } from '../../../../services/local-mutation-snapshot.types';
 /**
  * ProjectDataService - 项目数据加载服务
  * 
@@ -38,6 +39,8 @@ import {
 } from './project-offline-snapshot.service';
 import {
   ProjectParkedTasksDataService,
+  type ParkedTaskCacheCheckpointOptions,
+  type ParkedTaskCacheCheckpointResult,
   type ParkedTaskCacheSnapshot,
   type ParkedTaskCacheSaveOptions,
   type ParkedTaskDeltaResult,
@@ -64,6 +67,8 @@ import {
 import { ProjectTaskDataService } from './project-task-data.service';
 
 export type {
+  ParkedTaskCacheCheckpointOptions,
+  ParkedTaskCacheCheckpointResult,
   ParkedTaskCacheSnapshot,
   ParkedTaskDeltaResult,
   ParkedTaskEntry,
@@ -449,6 +454,20 @@ export class ProjectDataService {
    *
    * 先写 IndexedDB，再保留 localStorage 作为迁移兼容兜底。
    */
+  reserveLocalMutationSnapshot(
+    projects: Project[], ownerUserId: string, marker: QueueBackupLocalMutationSnapshotMarker, candidateId: string,
+  ): Promise<PreparedLocalMutationSnapshot> {
+    return this.offlineSnapshots.reserveLocalMutationSnapshot(projects, ownerUserId, marker, candidateId);
+  }
+
+  commitLocalMutationSnapshot(prepared: PreparedLocalMutationSnapshot): Promise<CommittedLocalMutationSnapshotProof> {
+    return this.offlineSnapshots.commitLocalMutationSnapshot(prepared);
+  }
+
+  recoverLocalMutationSnapshotProof(request: LocalMutationSnapshotProofRequest): Promise<CommittedLocalMutationSnapshotProof> {
+    return this.offlineSnapshots.recoverLocalMutationSnapshotProof(request);
+  }
+
   saveOfflineSnapshot(projects: Project[], ownerUserId?: string | null): void {
     this.offlineSnapshots.saveOfflineSnapshot(projects, ownerUserId);
   }
@@ -522,6 +541,15 @@ export class ProjectDataService {
       : snapshotOrOptions as ParkedTaskCacheSaveOptions | undefined;
     if (!ownerUserId || !snapshot) return;
     await this.parkedTasksData.saveParkedTasksCache(ownerUserId, snapshot, saveOptions);
+  }
+
+  /** 停泊增量 checkpoint：只有 entries 与 cursor 同事务提交后才返回 saved。 */
+  async saveParkedTasksCacheCheckpoint(
+    ownerUserId: string,
+    snapshot: ParkedTaskCacheSnapshot,
+    options?: ParkedTaskCacheCheckpointOptions,
+  ): Promise<ParkedTaskCacheCheckpointResult> {
+    return await this.parkedTasksData.saveParkedTasksCacheCheckpoint(ownerUserId, snapshot, options);
   }
 
   /**
@@ -618,7 +646,8 @@ export class ProjectDataService {
       title: row.title || undefined,
       description: row.description || undefined,
       deletedAt: row.deleted_at || undefined,
-      updatedAt: row.updated_at || undefined
+      updatedAt: row.updated_at || undefined,
+      ...(row.identity_version === 1 || row.identity_version === 2 ? { identityVersion: row.identity_version } : {})
     };
   }
 }

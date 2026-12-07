@@ -220,8 +220,38 @@ describe('SubtreeOperationsService', () => {
       const result = service.wouldCreateCycle('A', 'B', 'C', tasks);
       expect(result).toBe(false);
     });
-  });
 
+    it('terminates and fails closed when the existing ancestor chain already contains a short cycle', () => {
+      const tasks = [
+        createTask({ id: 'A', parentId: 'B' }),
+        createTask({ id: 'B', parentId: 'A' }),
+        createTask({ id: 'target' }),
+      ];
+      expect(service.wouldCreateCycle('target', 'A', 'target', tasks)).toBe(true);
+    });
+
+    it('handles 100 ancestor edges and fails closed at 101', () => {
+      const maxEdges = FLOATING_TREE_CONFIG.MAX_SUBTREE_DEPTH;
+      const candidate = createTask({ id: 'candidate' });
+      const target = createTask({ id: 'target' });
+      const atLimit = [
+        candidate,
+        target,
+        ...Array.from({ length: maxEdges + 1 }, (_, index) => createTask({
+          id: index === 0 ? 'top' : ('level-' + index),
+          parentId: index === 0 ? null : index === 1 ? 'top' : ('level-' + (index - 1)),
+        })),
+      ];
+      expect(service.wouldCreateCycle(candidate.id, 'level-' + maxEdges, target.id, atLimit)).toBe(false);
+      const beyond = [...atLimit, createTask({ id: 'level-' + (maxEdges + 1), parentId: 'level-' + maxEdges })];
+      expect(service.wouldCreateCycle(candidate.id, 'level-' + (maxEdges + 1), target.id, beyond)).toBe(true);
+    });
+
+    it('fails closed when the insertion target is absent from the authoritative task set', () => {
+      const tasks = [createTask({ id: 'candidate' })];
+      expect(service.wouldCreateCycle('candidate', 'candidate', 'missing-target', tasks)).toBe(true);
+    });
+  });
   describe('cascadeUpdateChildrenStage', () => {
     it('级联更新所有子任务的 stage', () => {
       const tasks = [
@@ -326,56 +356,36 @@ describe('SubtreeOperationsService', () => {
   });
 
   describe('updateParentChildConnections', () => {
-    it('将旧父与新父重合的活跃 shadow connection 软删除，不再新增父子 connection', () => {
+    it('does not infer tombstones for endpoint-overlapping persisted relations', () => {
       const connections: Connection[] = [
-        { id: 'c1', source: 'oldParent', target: 'task1' },
-        { id: 'c2', source: 'newParent', target: 'task1' },
+        { id: 'c1', source: 'oldParent', target: 'task1', title: 'original relation', deletedAt: null },
+        { id: 'c2', source: 'newParent', target: 'task1', title: 'independent relation', deletedAt: null },
         { id: 'c3', source: 'x', target: 'y' },
       ];
+      const before = structuredClone(connections);
       const result = service.updateParentChildConnections('task1', 'oldParent', 'newParent', connections);
 
-      expect(result).toEqual([
-        expect.objectContaining({
-          id: 'c1',
-          source: 'oldParent',
-          target: 'task1',
-          deletedAt: expect.any(String),
-          updatedAt: expect.any(String),
-        }),
-        expect.objectContaining({
-          id: 'c2',
-          source: 'newParent',
-          target: 'task1',
-          deletedAt: expect.any(String),
-          updatedAt: expect.any(String),
-        }),
-        { id: 'c3', source: 'x', target: 'y' },
-      ]);
+      expect(result).toBe(connections);
+      expect(connections).toEqual(before);
     });
 
-    it('新父节点为 null 时只软删除旧父的 shadow connection', () => {
+    it('preserves the original array when moving to or from the root', () => {
       const connections: Connection[] = [
         { id: 'c1', source: 'oldParent', target: 'task1' },
         { id: 'c2', source: 'x', target: 'y' },
       ];
-      const result = service.updateParentChildConnections('task1', 'oldParent', null, connections);
-
-      expect(result[0]).toEqual(expect.objectContaining({
-        id: 'c1',
-        deletedAt: expect.any(String),
-        updatedAt: expect.any(String),
-      }));
-      expect(result[1]).toEqual({ id: 'c2', source: 'x', target: 'y' });
+      expect(service.updateParentChildConnections('task1', 'oldParent', null, connections)).toBe(connections);
+      expect(connections).toHaveLength(2);
     });
 
-    it('已软删除或无关的连接保持不变', () => {
+    it('keeps existing tombstones and unrelated relations unchanged', () => {
       const connections: Connection[] = [
         { id: 'c1', source: 'oldParent', target: 'task1', deletedAt: '2026-04-18T00:00:00.000Z', updatedAt: '2026-04-18T00:00:00.000Z' },
         { id: 'c2', source: 'parent', target: 'other-task' },
       ];
-      const result = service.updateParentChildConnections('task1', null, 'parent', connections);
-
-      expect(result).toEqual(connections);
+      const before = structuredClone(connections);
+      expect(service.updateParentChildConnections('task1', null, 'parent', connections)).toBe(connections);
+      expect(connections).toEqual(before);
     });
   });
 });

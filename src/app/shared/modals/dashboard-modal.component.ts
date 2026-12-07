@@ -19,6 +19,9 @@ import {
 import type { Connection, Task } from '../../../models';
 import { ConflictTaskDiffComponent, TaskResolutionMap } from '../components/conflict-task-diff.component';
 import { ProjectStore } from '../../core/state/stores';
+import { ProjectStateService } from '../../../services/project-state.service';
+import { LoggerService } from '../../../services/logger.service';
+import { DisasterBackupService } from '../../../services/disaster-backup.service';
 
 type TabKey = 'status' | 'conflicts' | 'queue';
 type ConflictAction = 'local' | 'remote' | 'merge' | 'plan' | 'resume';
@@ -90,6 +93,10 @@ export class DashboardModalComponent implements OnInit {
   private autoResolver = inject(ConflictAutoResolverService);
   private toastService = inject(ToastService);
   private projectStore = inject(ProjectStore);
+  private readonly projectState = inject(ProjectStateService);
+  private readonly disasterBackup = inject(DisasterBackupService);
+  private readonly logger = inject(LoggerService).category('DashboardModal');
+  readonly isExportingSafetyPackage = signal(false);
 
   @Output() close = new EventEmitter<void>();
   @Output() openConflictCenter = new EventEmitter<void>();
@@ -189,26 +196,61 @@ export class DashboardModalComponent implements OnInit {
       && item.action.lastError?.includes('远端专注会话已更新，本地变更已保留等待处理') === true;
   }
 
-  retryDeadLetter(itemId: string): void {
+  async retryDeadLetter(itemId: string, observed?: DeadLetterItem): Promise<void> {
     const item = this.deadLetters().find(candidate => candidate.action.id === itemId);
     if (!item || this.isPreservedRemoteFocusConflict(item)) return;
-    this.actionQueue.retryDeadLetter(itemId);
+    try {
+      if (!await this.actionQueue.retryDeadLetter(itemId, observed ?? item)) {
+        this.toastService.warning('未能重试', '失败记录已保留');
+      }
+    } catch {
+      this.toastService.warning('未能重试', '失败记录已保留');
+    }
   }
 
-  dismissDeadLetter(itemId: string): void {
+  dismissDeadLetter(itemId: string, observed?: DeadLetterItem): void {
     const item = this.deadLetters().find(candidate => candidate.action.id === itemId);
     if (!item || this.isPreservedRemoteFocusConflict(item)) return;
-    this.actionQueue.dismissDeadLetter(itemId);
+    this.actionQueue.dismissDeadLetter(itemId, observed ?? item);
   }
 
-  exportPendingData(): void {
-    this.actionQueue.downloadEscapeExport();
+  async exportSafetyPackage(): Promise<void> {
+    if (this.isExportingSafetyPackage()) return;
+    this.isExportingSafetyPackage.set(true);
+    try {
+      const projects = this.projectState.getProjectsWithCurrentData();
+      const { blob, deferredCloudUserState } = await this.disasterBackup.buildLocalBlob(projects, {
+        autoBackupEnabled: false,
+        autoBackupIntervalMs: 0,
+      });
+      const url = URL.createObjectURL(blob);
+      try {
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = `nanoflow-full-recovery-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.json`;
+        document.body.appendChild(anchor);
+        anchor.click();
+        document.body.removeChild(anchor);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+      if (deferredCloudUserState) {
+        this.toastService.warning('完整恢复包已导出', '云端用户状态本次未完整读取，包内 coverage 会标明该限制。');
+      } else {
+        this.toastService.success('完整恢复包已导出', '待核对记录、冲突证据与本地恢复材料已包含。');
+      }
+    } catch (error) {
+      this.logger.warn('导出完整恢复包失败', String(error));
+      this.toastService.error('完整恢复包导出失败', '本地队列与核对记录仍保留，请重试并检查浏览器存储。');
+    } finally {
+      this.isExportingSafetyPackage.set(false);
+    }
   }
 
   clearAllDeadLetters(): void {
     if (this.hasPreservedRemoteFocusConflict()) return;
     this.actionQueue.clearDeadLetterQueue();
-    this.toastService.success('已清空', '所有失败记录已清空');
+    // Durable removal is asynchronous; the queue view confirms its result.
   }
 
   async resyncProject(): Promise<void> {
@@ -435,6 +477,7 @@ export class DashboardModalComponent implements OnInit {
       'remote-newer': '云端版本较新',
       'remote-tombstone': '云端已删除',
       version_mismatch: '版本不匹配',
+      'identity-conflict': '关系身份冲突',
     };
 
     return labels[reason];

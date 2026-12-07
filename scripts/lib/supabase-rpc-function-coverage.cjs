@@ -647,7 +647,8 @@ function applyStaticRename(state, certainty, oldName, newName) {
   if (existed) state.add(newName);
   certainty.set(newName, true);
 }
-// These complete DO statements only replace a reviewed existing function definition.
+// These exact reviewed DO statements preserve function declaration lifecycle.
+// They patch an existing definition or only alter known table policies.
 // Their source guards preserve declaration names, signatures, owner and ACL. This
 // exception proves declaration lifecycle only; it is not migration execution proof.
 // Hash the entire statement, including its procedural language and dollar delimiters:
@@ -661,6 +662,14 @@ const REVIEWED_DEFINITION_ONLY_DO_STATEMENT_SHA256 = new Set([
   'c57ba49eadef4aa2fd405ba64c3b57b07d59efa0baa21c9880133a5e47dcfb21',
   // 20261129160000: fresh-init Project stale write no-op, preserving owner/replay lifecycle.
   '73a14aa14da604ffa6db4b1eff9e7d50d4a71033ff6f983278f48817e647da8d',
+  // 20261206040000: exact-pre/postimage trigger body patch; names/signature and ACL preserved.
+  '5ba4ec23c607f5e9fceeb868e0a417be4d9689b5b2a64c20e7632ea8bf806578',
+  // 20261207090000: exact body patch of the reviewed connection upsert helper; names/ACL preserved.
+  '61d2d4f2d8a528f16ffd25077be08a29466728e20ee88249c188270d12f716d5',
+  // 20261207110000: reviewed DO block creates owner-role policies only; no function lifecycle.
+  'ec0a3879962b14d531d7b94c6785f6db82ab264eed923d754082213ca672116a',
+  // 20261207120000: exact policy-only InitPlan DO; no CREATE/DROP/ALTER FUNCTION.
+  'a2373cbd24c8454b3e5c708ec96495f39124b45786451a388b14cdae043048aa',
 ]);
 function analyzeDoBody(body, required, state, certainty) {
   const identifierSource = maskProceduralLiteralsAndComments(body);

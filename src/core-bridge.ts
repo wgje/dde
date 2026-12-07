@@ -22,12 +22,17 @@ export { RetryQueueService } from './app/core/services/sync/retry-queue.service'
 export type { RetryableEntityType } from './app/core/services/sync/retry-queue.service';
 export type { RetryQueueItem } from './app/core/services/sync/retry-queue.types';
 
+// Offline snapshot validation — 被 local-reload-checkpoint.helpers 使用（重启前快照校验）
+export { validateOfflineSnapshotProjects } from './app/core/services/sync/project-offline-snapshot-validation';
+
 // SessionManagerService — 被 app-lifecycle-orchestrator, event-driven-sync-pulse 使用
 export { SessionManagerService } from './app/core/services/sync/session-manager.service';
 
 // ProjectDataService — 被 parking 轻量停泊任务加载、delta-sync-coordinator 使用
 export { ProjectDataService } from './app/core/services/sync/project-data.service';
 export type {
+  ParkedTaskCacheCheckpointOptions,
+  ParkedTaskCacheCheckpointResult,
   ParkedTaskCacheSaveOptions,
   ParkedTaskDeltaResult,
   ParkedTaskRemoval,

@@ -1,0 +1,310 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { QueueProcessorContext } from './action-queue-processing.types';
+import {
+  getProcessor,
+  mockActionQueueService,
+  mockAuthService,
+  mockSyncService,
+  setupActionQueueProcessorsHarness,
+  type QueuedAction,
+} from './action-queue-processors.spec-helpers';
+
+const projectId = '20000000-0000-4000-8000-000000000001';
+const parentId = '00000000-0000-4000-8000-000000000001';
+const rootId = '00000000-0000-4000-8000-000000000003';
+const connectionId = '00000000-0000-4000-8000-000000000002';
+const forwardOperationId = '10000000-0000-4000-8000-000000000001';
+const restoreOperationId = '10000000-0000-4000-8000-000000000003';
+const requestDigest = 'b'.repeat(64);
+const manifestDigest = 'c'.repeat(64);
+const deletedAt = '2026-12-07T00:00:00.000Z';
+const postgresDeletedAt = '2026-12-07T00:00:00.000000+00:00';
+
+const active = {
+  parentId: rootId, stage: 2, order: 1, rank: 10000, x: 0, y: 0,
+  shortId: 'P', deletedAt: null, parkingMeta: null,
+};
+const deletedPost = { ...active, stage: null, deletedAt, parkingMeta: null };
+
+const forwardPlan = {
+  version: 1 as const, kind: 'keep-children' as const, projectId, deletedTaskId: parentId,
+  members: [{ taskId: parentId, pre: active, post: deletedPost }],
+  connectionIds: [connectionId],
+};
+
+const manifestMember = (preRevision: string, postRevision: string) => ({
+  task_id: parentId,
+  pre_revision: preRevision,
+  post_revision: postRevision,
+  pre_parent_id: active.parentId, pre_stage: active.stage, pre_order: active.order,
+  pre_rank: active.rank, pre_x: active.x, pre_y: active.y, pre_short_id: active.shortId,
+  pre_deleted_at: active.deletedAt, pre_parking_meta: active.parkingMeta,
+  post_parent_id: deletedPost.parentId, post_stage: deletedPost.stage, post_order: deletedPost.order,
+  post_rank: deletedPost.rank, post_x: deletedPost.x, post_y: deletedPost.y,
+  post_short_id: deletedPost.shortId, post_deleted_at: deletedPost.deletedAt,
+  post_parking_meta: deletedPost.parkingMeta,
+});
+
+const forwardReceiptRaw = {
+  status: 'applied', operation_id: forwardOperationId, project_id: projectId,
+  member_count: 1, connection_count: 1,
+  connection_manifest: [{ connection_id: connectionId }],
+  request_digest: requestDigest, manifest_digest: manifestDigest,
+  members: [manifestMember('0', '1')],
+};
+
+const appliedManifestRaw = {
+  ...forwardReceiptRaw,
+  status: 'ok',
+  manifest_status: 'applied',
+  restore_operation_id: null,
+};
+
+function context(isCurrent: () => boolean = () => true): QueueProcessorContext {
+  return { leaseSignal: new AbortController().signal, isCurrent };
+}
+
+function forwardAction() {
+  return {
+    id: 'forward-action', operationId: forwardOperationId,
+    type: 'delete', entityType: 'task', entityId: parentId,
+    payload: { taskId: parentId, projectId, sourceUserId: 'test-user', structureKeepChildren: forwardPlan },
+  } as QueuedAction;
+}
+
+const restorePlan = {
+  version: 1 as const, kind: 'keep-children-restore' as const, projectId, deletedTaskId: parentId,
+  operationId: forwardOperationId,
+  members: [{ taskId: parentId, pre: deletedPost, post: active }],
+  connectionIds: [connectionId],
+};
+
+const restoreManifestRaw = {
+  ...forwardReceiptRaw,
+  status: 'ok',
+  manifest_status: 'applied',
+  restore_operation_id: null,
+};
+
+const restoreReceiptRaw = {
+  status: 'applied', operation_id: forwardOperationId, restore_operation_id: restoreOperationId,
+  project_id: projectId, manifest_digest: manifestDigest,
+  restored_count: 1, connection_count: 1, restored_connection_count: 1, connection_ids: [connectionId],
+  members: [{ task_id: parentId, restored_revision: '2' }],
+};
+
+function restoreAction() {
+  return {
+    id: 'restore-action', operationId: restoreOperationId,
+    entityType: 'task', entityId: parentId,
+    payload: {
+      task: { id: parentId }, projectId, sourceUserId: 'test-user',
+      writeIntent: 'task_structure_update', structureRestore: restorePlan,
+    },
+  } as QueuedAction;
+}
+
+describe('task structural queue processors', () => {
+  beforeEach(() => {
+    setupActionQueueProcessorsHarness();
+    mockActionQueueService.markActionSyncedRemotely.mockClear();
+  });
+
+  it('task:delete with structureKeepChildren uses the authoritative manifest RPC and skips legacy delete', async () => {
+    mockSyncService.getTaskStructureOperation.mockResolvedValueOnce({ status: 'rejected', reason: 'manifest_not_found' });
+    mockSyncService.readTaskStructureMembers.mockResolvedValueOnce({
+      status: 'ok', raw: { status: 'ok', project_id: projectId, members: [{
+        task_id: parentId, structure_revision: '0', parent_id: rootId, stage: 2,
+        order: 1, rank: 10000, x: 0, y: 0, short_id: 'P', deleted_at: null, parking_meta: null,
+      }] },
+    });
+    mockSyncService.applyTaskStructureKeepChildren.mockResolvedValueOnce({
+      status: 'applied', raw: forwardReceiptRaw,
+    });
+    const result = await getProcessor('task:delete')(forwardAction(), context());
+    expect(result).toBe(true);
+    expect(mockSyncService.readTaskStructureMembers).toHaveBeenCalledWith(
+      projectId, [parentId], forwardOperationId, expect.any(AbortSignal),
+    );
+    expect(mockSyncService.applyTaskStructureKeepChildren).toHaveBeenCalledWith(
+      expect.objectContaining({
+        operation_id: forwardOperationId, project_id: projectId, deleted_task_id: parentId,
+        connections: [{ connection_id: connectionId }],
+        members: [expect.objectContaining({ task_id: parentId, expected_pre_revision: '0' })],
+      }), expect.any(AbortSignal),
+    );
+    expect(mockSyncService.deleteTask).not.toHaveBeenCalled();
+  });
+
+  it('ACK-loss replay reads the exact manifest and never rebuilds a different revision payload', async () => {
+    mockSyncService.getTaskStructureOperation.mockResolvedValueOnce({
+      status: 'ok', raw: appliedManifestRaw,
+    });
+    const result = await getProcessor('task:delete')(forwardAction(), context());
+    expect(result).toBe(true);
+    expect(mockSyncService.readTaskStructureMembers).not.toHaveBeenCalled();
+    expect(mockSyncService.applyTaskStructureKeepChildren).not.toHaveBeenCalled();
+    expect(mockActionQueueService.markActionSyncedRemotely).toHaveBeenCalledWith(expect.anything());
+  });
+
+  it('refuses to ACK a reapplied manifest whose member identity drifted from the original plan', async () => {
+    mockSyncService.getTaskStructureOperation.mockResolvedValueOnce({
+      status: 'ok', raw: {
+        ...appliedManifestRaw,
+        members: [{ ...manifestMember('0', '1'), task_id: rootId }],
+      },
+    });
+    const result = await getProcessor('task:delete')(forwardAction(), context());
+    expect(result).toMatchObject({
+      outcome: 'failed',
+      error: { message: 'structure manifest member identity mismatch' },
+    });
+    expect(mockActionQueueService.markActionSyncedRemotely).not.toHaveBeenCalled();
+  });
+
+  it('re-reads and binds a restored manifest after an operation_already_restored rejection', async () => {
+    mockSyncService.getTaskStructureOperation
+      .mockResolvedValueOnce({ status: 'rejected', reason: 'manifest_not_found' })
+      .mockResolvedValueOnce({
+        status: 'ok',
+        raw: { ...appliedManifestRaw, manifest_status: 'restored', restore_operation_id: restoreOperationId },
+      });
+    mockSyncService.readTaskStructureMembers.mockResolvedValueOnce({
+      status: 'ok', raw: { status: 'ok', project_id: projectId, members: [{
+        task_id: parentId, structure_revision: '0', parent_id: rootId, stage: 2,
+        order: 1, rank: 10000, x: 0, y: 0, short_id: 'P', deleted_at: null, parking_meta: null,
+      }] },
+    });
+    mockSyncService.applyTaskStructureKeepChildren.mockResolvedValueOnce({
+      status: 'rejected', reason: 'operation_already_restored',
+    });
+    const result = await getProcessor('task:delete')(forwardAction(), context());
+    expect(result).toBe(true);
+    expect(mockSyncService.getTaskStructureOperation).toHaveBeenCalledTimes(2);
+  });
+
+  it('refuses an operation_already_restored rejection whose manifest is still applied', async () => {
+    mockSyncService.getTaskStructureOperation
+      .mockResolvedValueOnce({ status: 'rejected', reason: 'manifest_not_found' })
+      .mockResolvedValueOnce({ status: 'ok', raw: appliedManifestRaw });
+    mockSyncService.readTaskStructureMembers.mockResolvedValueOnce({
+      status: 'ok', raw: { status: 'ok', project_id: projectId, members: [{
+        task_id: parentId, structure_revision: '0', parent_id: rootId, stage: 2,
+        order: 1, rank: 10000, x: 0, y: 0, short_id: 'P', deleted_at: null, parking_meta: null,
+      }] },
+    });
+    mockSyncService.applyTaskStructureKeepChildren.mockResolvedValueOnce({
+      status: 'rejected', reason: 'operation_already_restored',
+    });
+    const result = await getProcessor('task:delete')(forwardAction(), context());
+    expect(result).toMatchObject({
+      outcome: 'failed',
+      error: { message: 'operation_already_restored did not resolve to restored manifest' },
+    });
+  });
+
+  it.each([
+    ['auth incarnation', (action: QueuedAction) => {
+      void action;
+      mockAuthService.captureAuthIdentityFence
+        .mockReturnValueOnce('fence-old')
+        .mockReturnValueOnce('fence-old')
+        .mockReturnValue('fence-new');
+      mockActionQueueService.moveToDeadLetterDurably.mockResolvedValueOnce('dead-letter');
+    }],
+    ['payload mutation', (action: QueuedAction) => {
+      mockActionQueueService.moveToDeadLetterDurably.mockImplementationOnce(async () => {
+        action.payload = {
+          ...(action.payload as Record<string, unknown>),
+          baseUpdatedAt: 'mutated-during-preflight',
+        };
+        return 'dead-letter';
+      });
+    }],
+    ['queue replacement', (action: QueuedAction) => {
+      void action;
+      mockActionQueueService.isQueueViewCurrent
+        .mockReturnValueOnce(true)
+        .mockReturnValue(false);
+      mockActionQueueService.moveToDeadLetterDurably.mockResolvedValueOnce('dead-letter');
+    }],
+  ])('defers when %s changes inside the shouldStop preflight await', async (_label, arrange) => {
+    const action = forwardAction();
+    action.payload = { ...(action.payload as Record<string, unknown>), sourceUserId: 'legacy-user' };
+    arrange(action);
+
+    const result = await getProcessor('task:delete')(action, context());
+
+    expect(result).toMatchObject({ outcome: 'defer-retry' });
+    expect(mockActionQueueService.moveToDeadLetterDurably).toHaveBeenCalledOnce();
+    expect(mockActionQueueService.markActionSyncedRemotely).not.toHaveBeenCalled();
+    expect(mockSyncService.deleteTask).not.toHaveBeenCalled();
+    expect(mockSyncService.getTaskStructureOperation).not.toHaveBeenCalled();
+    expect(mockSyncService.applyTaskStructureKeepChildren).not.toHaveBeenCalled();
+  });
+
+  it('does not ACK a structure delete when the full replay fence changes across the manifest await', async () => {
+    mockSyncService.getTaskStructureOperation.mockResolvedValueOnce({ status: 'ok', raw: appliedManifestRaw });
+    const fence = vi.fn().mockReturnValueOnce(true).mockReturnValueOnce(false);
+    const result = await getProcessor('task:delete')(forwardAction(), context(fence));
+    expect(result).toMatchObject({ outcome: 'defer-retry' });
+    expect(mockSyncService.readTaskStructureMembers).not.toHaveBeenCalled();
+    expect(mockSyncService.applyTaskStructureKeepChildren).not.toHaveBeenCalled();
+    expect(mockActionQueueService.markActionSyncedRemotely).not.toHaveBeenCalled();
+  });
+
+  it('does not ACK when the owner/payload fence is stale after an await', async () => {
+    mockSyncService.getTaskStructureOperation.mockResolvedValueOnce({ status: 'rejected', reason: 'manifest_not_found' });
+    const result = await getProcessor('task:delete')(forwardAction(), context(() => false));
+    expect(result).toMatchObject({ outcome: 'defer-retry' });
+    expect(mockSyncService.readTaskStructureMembers).not.toHaveBeenCalled();
+    expect(mockActionQueueService.markActionSyncedRemotely).not.toHaveBeenCalled();
+  });
+
+  it('task:update with structureRestore uses the exact manifest restore RPC', async () => {
+    mockSyncService.getTaskStructureOperation.mockResolvedValueOnce({ status: 'ok', raw: restoreManifestRaw });
+    mockSyncService.restoreTaskStructureOperation.mockResolvedValueOnce({
+      status: 'applied', raw: restoreReceiptRaw,
+    });
+    const result = await getProcessor('task:update')(restoreAction(), context());
+    expect(result).toBe(true);
+    expect(mockSyncService.getTaskStructureOperation).toHaveBeenCalledWith(forwardOperationId, expect.any(AbortSignal));
+    expect(mockSyncService.restoreTaskStructureOperation).toHaveBeenCalledWith({
+      operation_id: forwardOperationId, restore_operation_id: restoreOperationId,
+      manifest_digest: manifestDigest,
+    }, expect.any(AbortSignal));
+    expect(mockSyncService.pushTask).not.toHaveBeenCalled();
+  });
+
+  it('same-operation restored replay requires the full manifest binding, not just the restore id', async () => {
+    mockSyncService.getTaskStructureOperation.mockResolvedValueOnce({
+      status: 'ok', raw: { ...restoreManifestRaw, manifest_status: 'restored', restore_operation_id: restoreOperationId },
+    });
+    const result = await getProcessor('task:update')(restoreAction(), context());
+    expect(result).toBe(true);
+    expect(mockSyncService.restoreTaskStructureOperation).not.toHaveBeenCalled();
+  });
+
+  it('refuses a restored manifest owned by another operation', async () => {
+    mockSyncService.getTaskStructureOperation.mockResolvedValueOnce({
+      status: 'ok', raw: {
+        ...restoreManifestRaw, manifest_status: 'restored',
+        restore_operation_id: '10000000-0000-4000-8000-000000000009',
+      },
+    });
+    await expect(getProcessor('task:update')(restoreAction(), context()))
+      .rejects.toThrow('restored by another operation');
+    expect(mockActionQueueService.markActionSyncedRemotely).not.toHaveBeenCalled();
+  });
+
+  it('does not ACK a restore when the fence changed while the RPC was in flight', async () => {
+    mockSyncService.getTaskStructureOperation.mockResolvedValueOnce({ status: 'ok', raw: restoreManifestRaw });
+    mockSyncService.restoreTaskStructureOperation.mockResolvedValueOnce({
+      status: 'applied', raw: restoreReceiptRaw,
+    });
+    const fence = vi.fn().mockReturnValueOnce(true).mockReturnValueOnce(false);
+    const result = await getProcessor('task:update')(restoreAction(), context(fence));
+    expect(result).toMatchObject({ outcome: 'defer-retry' });
+    expect(mockActionQueueService.markActionSyncedRemotely).not.toHaveBeenCalled();
+  });
+});

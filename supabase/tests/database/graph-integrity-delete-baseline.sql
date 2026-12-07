@@ -70,7 +70,7 @@ BEGIN
   END IF;
   SELECT row_payload INTO STRICT v_before FROM graph_integrity_exports WHERE task_id = v_child;
   SELECT to_jsonb(t) INTO STRICT v_after FROM public.tasks t WHERE t.id = v_child;
-  IF (v_after - 'parent_id' - 'updated_at') IS DISTINCT FROM (v_before - 'parent_id' - 'updated_at')
+  IF (v_after - 'parent_id' - 'updated_at' - 'structure_revision') IS DISTINCT FROM (v_before - 'parent_id' - 'updated_at' - 'structure_revision')
     OR v_after->>'parent_id' IS NOT NULL OR v_after->>'deleted_at' IS NULL
     OR (v_after->>'updated_at')::timestamptz < (v_before->>'updated_at')::timestamptz
   THEN

@@ -643,7 +643,7 @@ describe('offline-sync-command-replay-adapter', () => {
 
   it('routes task soft-delete and purge through the guarded batch-delete RPC', async () => {
     const rpc = {
-      deleteTasks: vi.fn().mockResolvedValue({ status: 'applied' }),
+      deleteTasks: vi.fn().mockResolvedValue({ status: 'applied', affectedCount: 1, skippedIds: [], raw: {} }),
       upsertTask: vi.fn().mockResolvedValue({ status: 'applied' }),
       upsertUserPreferences: vi.fn().mockResolvedValue({ status: 'applied' }),
       upsertFocusSession: vi.fn().mockResolvedValue({ status: 'applied' }),

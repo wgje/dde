@@ -35,7 +35,7 @@ export class DemoDashboardPreviewComponent implements AfterViewInit {
   @Input({ alias: 'state' }) set stateInput(value: string) {
     this.state.set(value);
     this.memory.reset(value);
-    this.dashboard?.setActiveTab(value === 'queue' ? 'queue' : ['decision-pending', 'decision-ready', 'conflicts', 'conflicts-unavailable', 'conflicts-stale-snapshot', 'resolved'].includes(value) ? 'conflicts' : 'status');
+    this.applyFixtureTab();
   }
   async resolveFixture(): Promise<void> {
     const data = this.memory.resolutionData;
@@ -43,6 +43,15 @@ export class DemoDashboardPreviewComponent implements AfterViewInit {
     this.state.set('resolved');
   }
   ngAfterViewInit(): void {
-    queueMicrotask(() => this.dashboard?.setActiveTab(this.state() === 'queue' ? 'queue' : ['decision-pending', 'decision-ready', 'conflicts', 'conflicts-unavailable', 'conflicts-stale-snapshot', 'resolved'].includes(this.state()) ? 'conflicts' : 'status'));
+    queueMicrotask(() => this.applyFixtureTab());
+  }
+  private applyFixtureTab(): void {
+    const value = this.state();
+    const tab = value === 'queue' || value.startsWith('failures') || value === 'dismissed' || value === 'dismiss-failed'
+      ? 'queue'
+      : ['decision-pending', 'decision-ready', 'conflicts', 'conflicts-unavailable', 'conflicts-stale-snapshot', 'resolved'].includes(value) ? 'conflicts' : 'status';
+    if (!this.dashboard) return;
+    this.dashboard.setActiveTab(tab);
+    if (tab === 'queue' && value !== 'queue') this.dashboard.showDeadLetters.set(true);
   }
 }

@@ -3,6 +3,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 
 import type { Connection } from '../../../../models';
 import { LoggerService } from '../../../../services/logger.service';
+import { type EnhancedError } from '../../../../utils/supabase-error';
 import {
   ConnectionCanonicalIdentityService,
   type EndpointConnectionMatch,
@@ -12,6 +13,23 @@ import {
   assertConnectionReplayFenceCurrent,
   type ConnectionActionQueueReplayFence,
 } from './connection-sync-operations.helpers';
+
+export function createConnectionEndpointIdentityConflictError(
+  connection: Connection,
+  projectId: string,
+  remoteConnectionId: string,
+): EnhancedError {
+  return Object.assign(
+    new Error('远端同端点关系已由不同关系 ID 占用，已保留本地关系等待显式解决'),
+    {
+      name: 'ConnectionEndpointIdentityConflictError',
+      errorType: 'ConnectionEndpointIdentityConflictError',
+      code: 'CONNECTION_ENDPOINT_IDENTITY_CONFLICT',
+      isRetryable: false,
+      details: `connectionId=${connection.id}, remoteConnectionId=${remoteConnectionId}, projectId=${projectId}, source=${connection.source}, target=${connection.target}`,
+    },
+  ) as EnhancedError;
+}
 
 @Injectable({ providedIn: 'root' })
 export class ConnectionCanonicalPrecheckService {
@@ -33,9 +51,11 @@ export class ConnectionCanonicalPrecheckService {
       return;
     }
 
+    // Endpoint siblings may coexist in v2, but can never hydrate one another.
+    // Legacy v1 still exposes an explicit identity conflict rather than rebinding.
     if (canonicalEndpointMatch.id !== connection.id) {
-      assertConnectionReplayFenceCurrent(replayFence);
-      this.logger.info('检测到远端同端点连接，复用既有 id 继续同步', {
+      if (connection.identityVersion === 2 || canonicalEndpointMatch.identity_version === 2) return;
+      this.logger.warn('远端同端点关系已由不同关系 ID 占用，拒绝静默改写本地身份', {
         connectionId: connection.id,
         existingConnectionId: canonicalEndpointMatch.id,
         projectId,
@@ -44,10 +64,19 @@ export class ConnectionCanonicalPrecheckService {
         remoteDeletedAt: canonicalEndpointMatch.deleted_at,
         localDeletedAt: connection.deletedAt,
       });
-      this.canonicalIdentity.applyCanonicalConnectionIdentity(projectId, connection, canonicalEndpointMatch);
-      return;
+      throw createConnectionEndpointIdentityConflictError(
+        connection,
+        projectId,
+        canonicalEndpointMatch.id,
+      );
     }
 
+    // A response from a different protocol generation cannot authorize a local
+    // upgrade/downgrade. The server write guard decides this without losing intent.
+    if ((connection.identityVersion ?? 1) !== (canonicalEndpointMatch.identity_version ?? 1)) return;
+
+    // Same relation id and protocol: reuse canonical state only when it is at
+    // least as fresh. Endpoint equality alone never establishes identity.
     if (this.canonicalIdentity.isCanonicalMatchAtLeastAsFresh(canonicalEndpointMatch, connection)) {
       assertConnectionReplayFenceCurrent(replayFence);
       this.canonicalIdentity.applyCanonicalConnectionState(projectId, connection, canonicalEndpointMatch);
@@ -67,7 +96,7 @@ export class ConnectionCanonicalPrecheckService {
       assertConnectionReplayFenceCurrent(replayFence);
       const response = await client
         .from('connections')
-        .select('id,deleted_at,updated_at,title,description')
+        .select('id,deleted_at,updated_at,title,description,identity_version')
         .eq('project_id', projectId)
         .eq('source_id', connection.source)
         .eq('target_id', connection.target);
@@ -86,7 +115,12 @@ export class ConnectionCanonicalPrecheckService {
       return null;
     }
 
-    const activeMatch = data.find(match => !match.deleted_at) ?? null;
-    return activeMatch ?? pickNewestDeletedEndpointMatch(data);
+    const exactMatch = data.find(match => match.id === connection.id);
+    if (exactMatch) return exactMatch;
+
+    const version = connection.identityVersion ?? 1;
+    const sameVersionMatches = data.filter(match => (match.identity_version ?? 1) === version);
+    const activeMatch = sameVersionMatches.find(match => !match.deleted_at) ?? null;
+    return activeMatch ?? pickNewestDeletedEndpointMatch(sameVersionMatches);
   }
 }

@@ -82,11 +82,11 @@ describe('TaskRecordTrackingService debounced record tracking', () => {
         ),
       }));
 
-      expect(mockActionQueue.enqueueDurably).toHaveBeenCalledWith(expect.objectContaining({
+      await vi.waitFor(() => expect(mockActionQueue.enqueueDurably).toHaveBeenCalledWith(expect.objectContaining({
         type: 'update',
         entityType: 'task',
         entityId: 'task-default-debounced-durable',
-      }));
+      })));
       expect(mockProjectState.updateProjects).not.toHaveBeenCalled();
       expect(mockUndoService.recordActionDebounced).not.toHaveBeenCalled();
       expect(mockChangeTracker.trackTaskUpdate).not.toHaveBeenCalled();
@@ -110,13 +110,21 @@ describe('TaskRecordTrackingService debounced record tracking', () => {
       expect(service.lastUpdateType).toBe('content');
     });
 
-    it('should soft-delete shadow connections during debounced updates', async () => {
+    it('should preserve an existing relation that shares parent-child endpoints during debounced updates', async () => {
+      const connection = createConnection({
+        id: 'conn-shadow',
+        source: 'task-1',
+        target: 'task-2',
+        title: '旧标题',
+        description: '旧描述',
+        updatedAt: '2026-06-13T00:00:00.000Z',
+      });
       const project = createProject({
         tasks: [
           createTask({ id: 'task-1', parentId: null }),
           createTask({ id: 'task-2', parentId: 'task-1' }),
         ],
-        connections: [createConnection({ id: 'conn-shadow', source: 'task-1', target: 'task-2' })],
+        connections: [connection],
       });
 
       mockProjectState.activeProject.mockReturnValue(project);
@@ -129,12 +137,13 @@ describe('TaskRecordTrackingService debounced record tracking', () => {
 
       await expect(service.recordAndUpdateDebounced((currentProject) => ({ ...currentProject }))).resolves.toBe(true);
 
-      expect(project.connections[0]).toEqual(
-        expect.objectContaining({
-          id: 'conn-shadow',
-          deletedAt: expect.any(String),
-          updatedAt: expect.any(String),
-        })
+      expect(project.connections).toHaveLength(1);
+      // Detached durable capture must preserve relation values, not mutable object references.
+      expect(project.connections[0]).toEqual(connection);
+      expect(project.connections[0]).not.toHaveProperty('deletedAt');
+      expect(mockChangeTracker.trackConnectionUpdate).not.toHaveBeenCalledWith(
+        'proj-1',
+        expect.objectContaining({ id: 'conn-shadow', deletedAt: expect.anything() }),
       );
     });
 
@@ -159,7 +168,7 @@ describe('TaskRecordTrackingService debounced record tracking', () => {
         'proj-1',
         expect.objectContaining({ title: '新标题', description: '旧描述' })
       );
-      expect(mockActionQueue.enqueueDurably).toHaveBeenCalledWith(expect.objectContaining({
+      await vi.waitFor(() => expect(mockActionQueue.enqueueDurably).toHaveBeenCalledWith(expect.objectContaining({
         type: 'update',
         entityType: 'connection',
         entityId: 'conn-1',
@@ -168,7 +177,7 @@ describe('TaskRecordTrackingService debounced record tracking', () => {
           sourceUserId: 'test-user',
           connection: expect.objectContaining({ id: 'conn-1', title: '新标题' }),
         }),
-      }));
+      })));
     });
 
     it('should enqueue durable outbox entry when creating a connection', async () => {
@@ -196,7 +205,7 @@ describe('TaskRecordTrackingService debounced record tracking', () => {
         'proj-1',
         expect.objectContaining({ id: 'conn-created' }),
       );
-      expect(mockActionQueue.enqueueDurably).toHaveBeenCalledWith(expect.objectContaining({
+      await vi.waitFor(() => expect(mockActionQueue.enqueueDurably).toHaveBeenCalledWith(expect.objectContaining({
         type: 'create',
         entityType: 'connection',
         entityId: 'conn-created',
@@ -205,7 +214,7 @@ describe('TaskRecordTrackingService debounced record tracking', () => {
           sourceUserId: 'test-user',
           connection: expect.objectContaining({ id: 'conn-created' }),
         }),
-      }));
+      })));
     });
 
     it('should enqueue connection soft delete as a durable delete operation', async () => {
@@ -230,7 +239,7 @@ describe('TaskRecordTrackingService debounced record tracking', () => {
         'proj-1',
         expect.objectContaining({ id: 'conn-delete', deletedAt: '2026-06-13T00:10:00.000Z' }),
       );
-      expect(mockActionQueue.enqueueDurably).toHaveBeenCalledWith(expect.objectContaining({
+      await vi.waitFor(() => expect(mockActionQueue.enqueueDurably).toHaveBeenCalledWith(expect.objectContaining({
         type: 'delete',
         entityType: 'connection',
         entityId: 'conn-delete',
@@ -242,7 +251,7 @@ describe('TaskRecordTrackingService debounced record tracking', () => {
             deletedAt: '2026-06-13T00:10:00.000Z',
           }),
         }),
-      }));
+      })));
     });
 
     it('should track active connection update by id even when deleted history shares the same endpoints', async () => {
@@ -366,7 +375,7 @@ describe('TaskRecordTrackingService debounced record tracking', () => {
         expect.objectContaining({ id: 'task-1' }),
         expect.arrayContaining(['attentionMeta']),
       );
-      expect(mockActionQueue.enqueueDurably).toHaveBeenCalledWith(expect.objectContaining({
+      await vi.waitFor(() => expect(mockActionQueue.enqueueDurably).toHaveBeenCalledWith(expect.objectContaining({
         type: 'update',
         entityType: 'task',
         entityId: 'task-1',
@@ -380,7 +389,7 @@ describe('TaskRecordTrackingService debounced record tracking', () => {
             }),
           }),
         }),
-      }));
+      })));
     });
   });
 

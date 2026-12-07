@@ -1,5 +1,7 @@
+import { FieldSaveTracker } from '../../../../utils/field-save-tracker';
 import type { Task, TaskAttentionDraftItem } from '../../../../models';
 import type { ActiveProjectOwner } from '../../../../services/project-state.service';
+import { markLocalEditorInputAttempt } from '../../../../services/local-editor-input-epoch';
 import { taskAttentionMetaToDraftItems } from '../../../../utils/task-sidecar';
 import { buildTextTaskEditorPlannerDraftState } from './text-task-editor.helpers';
 import {
@@ -49,6 +51,9 @@ interface TextTaskEditorDraftPersistenceControllerOptions {
 const DRAFT_FIELDS: readonly TextTaskEditorDraftField[] = ['title', 'content', 'expectedMinutes', 'waitMinutes', 'cognitiveLoad', 'attentionRows'];
 
 export class TextTaskEditorDraftPersistenceController {
+  private sidecarOwnerKey: string | null = null;
+  private readonly plannerSaves = new FieldSaveTracker<string>();
+  private readonly attentionSaves = new FieldSaveTracker<string>();
   private readonly submittedText = new TextTaskEditorSubmittedTextController();
   readonly textSaveState = this.submittedText.saveState;
   private readonly provisional = new Map<TextTaskEditorDraftField, ProvisionalField>();
@@ -94,6 +99,18 @@ export class TextTaskEditorDraftPersistenceController {
     this.submittedText.clearSettledProtection('title', ticket.submissionKey, task.title || '');
     this.submittedText.clearSettledProtection('content', ticket.submissionKey, task.content || '');
     this.submittedText.clearFailedSaveStateWhenSettled();
+  }
+  retainTextDraft(field: TextTaskEditorSubmittedField, taskId: string, value: string): boolean {
+    const ticket = this.captureTicket(taskId);
+    if (!ticket) return false;
+    const currentTask = this.options.getTask();
+    // Composition is not a committed edit: keep it recoverable but never let a durable submit clear it.
+    const currentValue = field === 'title' ? currentTask.title ?? '' : currentTask.content ?? '';
+    if (value !== currentValue) {
+      markLocalEditorInputAttempt(ticket.scope.userId);
+      this.writeAndConfirm(ticket, field, value);
+    }
+    return true;
   }
 
   async submitText(
@@ -157,8 +174,10 @@ export class TextTaskEditorDraftPersistenceController {
     if (!ticket) return false;
     this.persistField(ticket, field, value, currentValue);
     if (!ticket.scope.userId || !this.isCurrent(ticket)) return false;
+    const saves = kind === 'planner' ? this.plannerSaves : this.attentionSaves;
+    const saveTicket = saves.start(field);
     const sequence = kind === 'attention' ? this.options.startAttentionSave() : 0;
-    if (kind === 'planner') this.options.startPlannerSave();
+    if (kind === 'planner') this.publishPlannerSaveState();
     let saved = false;
     try {
       if (!this.isCurrent(ticket)) return false;
@@ -167,11 +186,13 @@ export class TextTaskEditorDraftPersistenceController {
       saved = false;
     }
     if (!this.isCurrent(ticket)) return false;
+    if (!saves.isCurrent(saveTicket)) return saved;
     if (saved) this.clearFieldIfMatches(ticket, field, value);
     if (!this.isCurrent(ticket)) return false;
+    if (!saves.finish(saveTicket, saved)) return saved;
     const publish = kind === 'attention'
       ? this.options.finishAttentionSave(sequence, saved)
-      : (this.options.finishPlannerSave(saved), true);
+      : (this.publishPlannerSaveState(), true);
     if (publish && this.isCurrent(ticket)) this.options.markForCheck();
     return saved;
   }
@@ -181,10 +202,17 @@ export class TextTaskEditorDraftPersistenceController {
     const owner = this.options.captureOwner(taskId);
     if (!owner) return null;
     const scope = { userId: this.observedUserId, projectId: owner.projectId, taskId };
-    return Object.freeze({
+    const ticket = Object.freeze({
       owner, scope, scopeKey: JSON.stringify([scope.userId, owner.projectId, taskId]), userGeneration: this.userGeneration,
       submissionKey: JSON.stringify([scope.userId, this.userGeneration, owner.projectId, owner.generation, taskId]),
     });
+    if (this.sidecarOwnerKey !== ticket.submissionKey) {
+      this.plannerSaves.reset();
+      this.attentionSaves.reset();
+      this.options.retireSidecarSaveState();
+      this.sidecarOwnerKey = ticket.submissionKey;
+    }
+    return ticket;
   }
 
   private isCurrent(ticket: DraftTicket): boolean {
@@ -200,12 +228,21 @@ export class TextTaskEditorDraftPersistenceController {
       === ticket.submissionKey;
   }
 
+  private publishPlannerSaveState(): void {
+    if (this.plannerSaves.state === 'saving') this.options.startPlannerSave();
+    else this.options.finishPlannerSave(this.plannerSaves.state === 'idle');
+  }
+
   private retireSaveState(): void {
+    this.sidecarOwnerKey = null;
+    this.plannerSaves.reset();
+    this.attentionSaves.reset();
     this.submittedText.saveState.set('idle');
     this.options.retireSidecarSaveState();
   }
   private persistField(ticket: DraftTicket, field: TextTaskEditorDraftField, value: DraftValue, current: DraftValue): void {
     if (!this.isCurrent(ticket)) return;
+    if (!this.valuesEqual(field, value, current)) markLocalEditorInputAttempt(ticket.scope.userId);
     const retained = this.provisional.get(field);
     if (retained?.bound?.scopeKey === ticket.scopeKey) {
       const latest = this.replaceProvisional(field, retained.source, ticket, value);

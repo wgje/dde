@@ -80,12 +80,12 @@ export class ConnectionAdapterService {
   /**
    * 删除连接
    */
-  async removeConnection(sourceId: string, targetId: string): Promise<boolean> {
+  async removeConnection(sourceId: string, targetId: string, connectionId?: string): Promise<boolean> {
     if (this.blockHintOnlyMutation('编辑关联')) {
       return false;
     }
 
-    const saved = await this.taskOps.removeConnectionDurably(sourceId, targetId);
+    const saved = await this.taskOps.removeConnectionDurably(sourceId, targetId, connectionId);
     if (!saved) {
       this.logger.warn('删除连接本地持久化失败，未显示成功反馈', { sourceId, targetId });
       return false;
@@ -119,13 +119,16 @@ export class ConnectionAdapterService {
     oldSourceId: string,
     oldTargetId: string,
     newSourceId: string,
-    newTargetId: string
+    newTargetId: string,
+    connectionId?: string,
   ): Promise<boolean> {
     if (this.blockHintOnlyMutation('编辑关联')) {
       return false;
     }
 
-    const saved = await this.taskOps.relinkCrossTreeConnectionDurably(oldSourceId, oldTargetId, newSourceId, newTargetId);
+    const saved = connectionId
+      ? await this.taskOps.relinkCrossTreeConnectionDurably(oldSourceId, oldTargetId, newSourceId, newTargetId, connectionId)
+      : await this.taskOps.relinkCrossTreeConnectionDurably(oldSourceId, oldTargetId, newSourceId, newTargetId);
     if (!saved) {
       this.logger.warn('重连连接本地持久化失败，未显示成功反馈', { oldSourceId, oldTargetId, newSourceId, newTargetId });
       return false;
@@ -154,12 +157,24 @@ export class ConnectionAdapterService {
   /**
    * 更新连接内容（标题和描述）
    */
-  async updateConnectionContent(sourceId: string, targetId: string, title: string, description: string): Promise<boolean> {
+  async updateConnectionContent(
+    sourceId: string,
+    targetId: string,
+    title: string,
+    description: string,
+    connectionId?: string,
+  ): Promise<boolean> {
     if (this.blockHintOnlyMutation('编辑关联')) {
       return false;
     }
 
-    const saved = await this.taskOps.updateConnectionContentDurably(sourceId, targetId, title, description);
+    const saved = await this.taskOps.updateConnectionContentDurably(
+      sourceId,
+      targetId,
+      title,
+      description,
+      connectionId,
+    );
     if (!saved) {
       this.logger.warn('更新连接内容本地持久化失败，未标记编辑态', { sourceId, targetId });
       return false;

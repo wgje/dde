@@ -647,42 +647,56 @@ export class TaskOperationService {
     oldSourceId: string,
     oldTargetId: string,
     newSourceId: string,
-    newTargetId: string
+    newTargetId: string,
+    connectionId?: string,
   ): Promise<boolean> {
-    return this.taskConn.relinkCrossTreeConnection(oldSourceId, oldTargetId, newSourceId, newTargetId);
+    return this.taskConn.relinkCrossTreeConnection(oldSourceId, oldTargetId, newSourceId, newTargetId, connectionId);
   }
 
   relinkCrossTreeConnectionDurably(
     oldSourceId: string,
     oldTargetId: string,
     newSourceId: string,
-    newTargetId: string
+    newTargetId: string,
+    connectionId?: string,
   ): Promise<boolean> {
-    return this.taskConn.relinkCrossTreeConnectionDurably(oldSourceId, oldTargetId, newSourceId, newTargetId);
+    return this.taskConn.relinkCrossTreeConnectionDurably(oldSourceId, oldTargetId, newSourceId, newTargetId, connectionId);
   }
 
   /**
    * 移除连接（使用软删除策略）
    * @see TaskConnectionService.removeConnection
    */
-  removeConnection(sourceId: string, targetId: string): Promise<boolean> {
-    return this.taskConn.removeConnection(sourceId, targetId);
+  removeConnection(sourceId: string, targetId: string, connectionId?: string): Promise<boolean> {
+    return this.taskConn.removeConnection(sourceId, targetId, connectionId);
   }
 
-  removeConnectionDurably(sourceId: string, targetId: string): Promise<boolean> {
-    return this.taskConn.removeConnectionDurably(sourceId, targetId);
+  removeConnectionDurably(sourceId: string, targetId: string, connectionId?: string): Promise<boolean> {
+    return this.taskConn.removeConnectionDurably(sourceId, targetId, connectionId);
   }
 
   /**
    * 更新连接内容（标题和描述）
    * @see TaskConnectionService.updateConnectionContent
    */
-  updateConnectionContent(sourceId: string, targetId: string, title: string, description: string): Promise<boolean> {
-    return this.taskConn.updateConnectionContent(sourceId, targetId, title, description);
+  updateConnectionContent(
+    sourceId: string,
+    targetId: string,
+    title: string,
+    description: string,
+    connectionId?: string,
+  ): Promise<boolean> {
+    return this.taskConn.updateConnectionContent(sourceId, targetId, title, description, connectionId);
   }
 
-  updateConnectionContentDurably(sourceId: string, targetId: string, title: string, description: string): Promise<boolean> {
-    return this.taskConn.updateConnectionContentDurably(sourceId, targetId, title, description);
+  updateConnectionContentDurably(
+    sourceId: string,
+    targetId: string,
+    title: string,
+    description: string,
+    connectionId?: string,
+  ): Promise<boolean> {
+    return this.taskConn.updateConnectionContentDurably(sourceId, targetId, title, description, connectionId);
   }
 
   // ========== 私有辅助方法 ==========

@@ -1,10 +1,13 @@
-import { Injectable, inject } from '@angular/core';
-import { SwUpdate } from '@angular/service-worker';
+import { Injectable, Injector, inject } from '@angular/core';
 import { APP_LIFECYCLE_CONFIG } from '../config/app-lifecycle.config';
-import { reloadViaForceClearCache } from '../utils/force-clear-cache';
+import { withLifecycleTimeout } from './app-lifecycle-timing.helpers';
 import { LoggerService } from './logger.service';
 import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
 import { ToastService } from './toast.service';
+import { SyncCoordinatorService } from './sync-coordinator.service';
+import { verifyReloadCheckpoint, type ReloadCapturedWitness } from './local-reload-checkpoint.helpers';
+import { ProjectStateService } from './project-state.service';
+import { DisasterBackupService } from './disaster-backup.service';
 import type { AppResumeReason } from './app-lifecycle-orchestrator.service';
 
 type LifecycleBreadcrumb = (
@@ -20,40 +23,164 @@ export class AppLifecycleReloadCoordinator {
   private readonly logger = inject(LoggerService).category('LifecycleOrchestrator');
   private readonly sentryLazyLoader = inject(SentryLazyLoaderService);
   private readonly toast = inject(ToastService);
-  private readonly swUpdate = inject(SwUpdate, { optional: true });
+  private readonly syncCoordinator = inject(SyncCoordinatorService, { optional: true });
+  private readonly injector = inject(Injector);
 
   private autoReloadQuotaReserved = false;
   private autoReloadTimer: ReturnType<typeof setTimeout> | null = null;
 
   async triggerVersionReload(
-    addLifecycleBreadcrumb: LifecycleBreadcrumb,
+    _addLifecycleBreadcrumb: LifecycleBreadcrumb,
     resetVersionPrompt: () => void,
   ): Promise<void> {
+    const syncCoordinator = this.syncCoordinator;
+    let barrier: Awaited<ReturnType<SyncCoordinatorService['beginReloadCheckpointBarrier']>> | null = null;
+    let witness: ReloadCapturedWitness | null = null;
+    let allowReload = false;
     try {
       if (!this.isOnlineForReload()) {
         resetVersionPrompt();
         return;
       }
-      if (this.swUpdate?.isEnabled) {
-        try {
-          await this.swUpdate.activateUpdate();
-          addLifecycleBreadcrumb('lifecycle.version-reload.activate-ok', 'manual', {});
-        } catch (err) {
-          addLifecycleBreadcrumb('lifecycle.version-reload.activate-failed', 'manual', {
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
+      if (!syncCoordinator) {
+        this.toast.warning('更新已暂缓', '本地同步状态尚未就绪，请稍后重试', { duration: 3000 });
+        resetVersionPrompt();
+        return;
       }
-
+      barrier = await syncCoordinator.beginReloadCheckpointBarrier(
+        APP_LIFECYCLE_CONFIG.SW_UPDATE_CHECK_TIMEOUT_MS,
+      );
+      witness = await this.buildReloadWitness(syncCoordinator);
+      if (!witness) {
+        this.toast.warning('更新已暂缓', '本地改动尚未保存完成，请稍后重试', { duration: 3000 });
+        resetVersionPrompt();
+        return;
+      }
+      if (this.stopForChangedWitness(
+        syncCoordinator, witness, resetVersionPrompt, '检测到新的本地输入，请保存后再更新',
+      )) return;
       if (!this.isOnlineForReload()) {
         resetVersionPrompt();
         return;
       }
-      reloadViaForceClearCache();
+      allowReload = true;
     } catch (err) {
-      this.logger.warn('triggerVersionReload failed', err);
+      this.warnSafely('triggerVersionReload failed', err);
+      resetVersionPrompt();
+    } finally {
+      if (barrier) {
+        try { await barrier.release(); } catch (releaseError) {
+          allowReload = false;
+          this.warnSafely('triggerVersionReload barrier release failed', releaseError);
+          resetVersionPrompt();
+        }
+      }
+    }
+    try {
+      if (!allowReload || !syncCoordinator || !witness) return;
+      // No await may appear between this post-release fence and navigation.
+      if (!syncCoordinator.isReloadWitnessStillCurrentAfterBarrierRelease(witness)) {
+        this.toast.warning('更新已暂缓', '释放更新屏障期间检测到新的本地输入，请保存后再更新', { duration: 3000 });
+        resetVersionPrompt();
+        return;
+      }
+      // Normal deployment upgrades must preserve NGSW's ready assets, offline
+      // caches and the user's durable queues. Cache repair is a separate path.
+      this.reloadVersionPage();
+    } catch (err) {
+      this.warnSafely('triggerVersionReload failed', err);
       resetVersionPrompt();
     }
+  }
+
+  /**
+   * Capture, snapshot write, durable read-back and activation all run under the
+   * same writer barrier. The witness never crosses a releasable quiescence gap.
+   */
+  private async buildReloadWitness(
+    syncCoordinator: SyncCoordinatorService,
+  ): Promise<ReloadCapturedWitness | null> {
+    const witness = await this.prepareReloadWitness(syncCoordinator);
+    const projectState = this.injector.get(ProjectStateService, null);
+    const disasterBackup = this.injector.get(DisasterBackupService, null);
+    if (!projectState || !disasterBackup) return null;
+    const projects = projectState.getProjectsWithCurrentData();
+    await withLifecycleTimeout(
+      syncCoordinator.persistLocalSnapshotForReload('pwa-version-reload'),
+      APP_LIFECYCLE_CONFIG.SW_UPDATE_CHECK_TIMEOUT_MS,
+    );
+    const [durableQueue, backup] = await Promise.all([
+      withLifecycleTimeout(
+        syncCoordinator.readDurableQueueWitness(witness.ownerUserId),
+        APP_LIFECYCLE_CONFIG.SW_UPDATE_CHECK_TIMEOUT_MS,
+      ),
+      withLifecycleTimeout(
+        disasterBackup.buildLocalReloadCheckpoint(projects, witness.ownerUserId),
+        APP_LIFECYCLE_CONFIG.SW_UPDATE_CHECK_TIMEOUT_MS,
+      ),
+    ]);
+    const proof = verifyReloadCheckpoint(witness, {
+      projects: backup.projects,
+      actionQueue: durableQueue.actionQueue,
+      retryQueue: backup.retryQueue,
+      deadLetters: durableQueue.deadLetters,
+      cursors: backup.cursors,
+      metadata: backup.metadata,
+    });
+    if (!proof.ok) {
+      this.logger.warn('Version reload local checkpoint incomplete', {
+        reason: proof.reason,
+        projectCount: proof.projectCount,
+        actionQueueCount: proof.actionQueueCount,
+        retryQueueCount: proof.retryQueueCount,
+        deadLetterCount: proof.deadLetterCount,
+        cursorCount: proof.cursorCount,
+      });
+      return null;
+    }
+    return witness;
+  }
+
+  private async prepareReloadWitness(
+    syncCoordinator: SyncCoordinatorService,
+  ): Promise<ReloadCapturedWitness> {
+    const hasPending = syncCoordinator.hasPendingLocalChanges();
+    if (hasPending) await this.persistRetryQueue(syncCoordinator);
+    let witness = await withLifecycleTimeout(
+      syncCoordinator.captureReloadWitness(), APP_LIFECYCLE_CONFIG.SW_UPDATE_CHECK_TIMEOUT_MS,
+    );
+    if (!hasPending && witness.retryQueue.length > 0) {
+      await this.persistRetryQueue(syncCoordinator);
+      witness = await withLifecycleTimeout(
+        syncCoordinator.captureReloadWitness(), APP_LIFECYCLE_CONFIG.SW_UPDATE_CHECK_TIMEOUT_MS,
+      );
+    }
+    return witness;
+  }
+
+  private persistRetryQueue(syncCoordinator: SyncCoordinatorService): Promise<void> {
+    return withLifecycleTimeout(
+      syncCoordinator.persistRetryQueueForReload(),
+      APP_LIFECYCLE_CONFIG.SW_UPDATE_CHECK_TIMEOUT_MS,
+    );
+  }
+
+  private stopForChangedWitness(
+    syncCoordinator: SyncCoordinatorService,
+    witness: ReloadCapturedWitness,
+    resetVersionPrompt: () => void,
+    message: string,
+    logMessage?: string,
+  ): boolean {
+    if (syncCoordinator.isReloadWitnessStillCurrent(witness)) return false;
+    if (logMessage) this.logger.warn(logMessage);
+    this.toast.warning('更新已暂缓', message, { duration: 3000 });
+    resetVersionPrompt();
+    return true;
+  }
+
+  private reloadVersionPage(): void {
+    window.location.reload();
   }
 
   maybeScheduleAutoReload(
@@ -89,20 +216,51 @@ export class AppLifecycleReloadCoordinator {
 
     this.autoReloadTimer = setTimeout(() => {
       this.autoReloadTimer = null;
-      if (!this.isOnlineForReload()) {
+      void this.performAutomaticReload(reason);
+    }, 1500);
+  }
+
+  private async performAutomaticReload(_reason: AppResumeReason): Promise<void> {
+    const syncCoordinator = this.syncCoordinator;
+    if (!this.isOnlineForReload() || !syncCoordinator) {
+      this.autoReloadQuotaReserved = false;
+      this.restoreAutoReloadQuota();
+      return;
+    }
+    let barrier: Awaited<ReturnType<SyncCoordinatorService['beginReloadCheckpointBarrier']>> | null = null;
+    try {
+      barrier = await syncCoordinator.beginReloadCheckpointBarrier(
+        APP_LIFECYCLE_CONFIG.SW_UPDATE_CHECK_TIMEOUT_MS,
+      );
+      const witness = await this.buildReloadWitness(syncCoordinator);
+      if (!witness || !syncCoordinator.isReloadWitnessStillCurrent(witness)) {
+        await barrier.release();
+        barrier = null;
         this.autoReloadQuotaReserved = false;
         this.restoreAutoReloadQuota();
+        this.toast.warning('自动恢复已暂缓', '本地改动尚未安全落盘，请稍后重试', { duration: 3000 });
         return;
       }
-      try {
-        reloadViaForceClearCache();
-        this.autoReloadQuotaReserved = false;
-      } catch (error) {
+      await barrier.release();
+      barrier = null;
+      if (!syncCoordinator.isReloadWitnessStillCurrentAfterBarrierRelease(witness)) {
         this.autoReloadQuotaReserved = false;
         this.restoreAutoReloadQuota();
-        this.warnSafely('Lifecycle auto reload failed', error);
+        this.toast.warning('自动恢复已暂缓', '释放更新屏障期间本地状态发生变化', { duration: 3000 });
+        return;
       }
-    }, 1500);
+      this.autoReloadQuotaReserved = false;
+      this.reloadVersionPage();
+    } catch (error) {
+      if (barrier) {
+        try { await barrier.release(); } catch (releaseError) {
+          this.warnSafely('Lifecycle auto reload barrier release failed', releaseError);
+        }
+      }
+      this.autoReloadQuotaReserved = false;
+      this.restoreAutoReloadQuota();
+      this.warnSafely('Lifecycle auto reload failed', error);
+    }
   }
 
   private isOnlineForReload(): boolean {

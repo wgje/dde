@@ -33,8 +33,31 @@ import type {
   QueueBackupPersonalRestoreTransitionV2,
 } from './action-queue.types';
 import { inspectLocalHandoffProtection } from './action-queue-held-action.controller';
+import { verifySnapshotLocalMutationProof } from './offline-snapshot-durable-authority';
+import {
+  QUEUE_BACKUP_LOCAL_MUTATION_MAX_INLINE_WINDOW,
+  boundQueueBackupLocalMutationJournal,
+  mergeQueueBackupLocalMutationJournalRows,
+  queueBackupLocalMutationEntryRows,
+  queueBackupLocalMutationClaimIds,
+  queueBackupLocalMutationClaimRows,
+  queueBackupLocalMutationEntryRowId,
+  queueBackupLocalMutationEntryRowPrefix,
+  readQueueBackupLocalMutationEntryRows,
+  isQueueBackupLocalMutationEntryRow,
+  isQueueBackupLocalMutationClaimRowIdOwned,
+  queueBackupLocalMutationLegacyWitnessRow,
+} from './queue-backup-local-mutation-entry-store';
+import { findGenericSnapshotHandoffRejection } from './queue-backup-snapshot-handoff-authority.helpers';
+import {
+  appendDeadLetterRecoveryTransaction,
+  filterDeadLettersByRemovals,
+  readDeadLetterRemovalDigests,
+  removeDeadLetterRecoveryTransaction,
+} from './queue-backup-deadletter-write.helpers';
 import {
   canonicalizePersistedValue,
+  digestPersistedActions,
   getQueueBackupPersonalRestoreReceiptId,
   isQueueBackupPersonalRestoreTransition,
   planQueueBackupPersonalRestore,
@@ -58,6 +81,81 @@ import {
   type QueueBackupRestoreProviderResult,
   type QueueBackupRestoreProviderUnreadableReason,
 } from './queue-backup-restore-provider.helpers';
+import {
+  createQueueBackupLocalMutationIntent,
+  type QueueBackupLocalMutationAuthGuard,
+  type QueueBackupLocalMutationEntryInspection,
+  findQueueBackupLocalMutationActionConflict,
+  hasExactQueueBackupLocalMutationProof,
+  isQueueBackupLocalMutationEntryCurrent,
+  planActivateQueueBackupLocalMutationJournal,
+  planPrepareQueueBackupLocalMutationJournal,
+  preservedQueueBackupLocalMutationJournal,
+  retirePreparedQueueBackupLocalMutationJournal,
+  validateQueueBackupLocalMutationJournalEntry,
+  type QueueBackupLocalMutationActivateResult,
+  type QueueBackupLocalMutationJournal,
+  type QueueBackupLocalMutationPrepareResult,
+  type QueueBackupLocalMutationProofToken,
+  type QueueBackupLocalMutationSealBinding,
+} from './queue-backup-local-mutation-journal';
+/**
+ * SHA-256 of a canonical JSON value for legacy evidence migration.
+ *
+ * Prepare runs inside a live IndexedDB readwrite transaction. Awaiting Web Crypto
+ * there would let the transaction auto-commit between the claim check and the
+ * write, so the digest must be synchronous. This is only used once per legacy
+ * record (first row-backed prepare), never on the steady-state hot path.
+ */
+function sha256CanonicalValue(value: unknown): string {
+  const bytes = new TextEncoder().encode(canonicalizePersistedValue(value));
+  const bitLength = bytes.length * 8;
+  const padded = new Uint8Array(Math.ceil((bytes.length + 9) / 64) * 64);
+  padded.set(bytes);
+  padded[bytes.length] = 0x80;
+  new DataView(padded.buffer).setUint32(padded.length - 4, bitLength >>> 0, false);
+  new DataView(padded.buffer).setUint32(padded.length - 8, Math.floor(bitLength / 0x100000000), false);
+  const K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ]);
+  let h0 = 0x6a09e667; let h1 = 0xbb67ae85; let h2 = 0x3c6ef372; let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f; let h5 = 0x9b05688c; let h6 = 0x1f83d9ab; let h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+  const rotate = (value: number, bits: number): number => (value >>> bits) | (value << (32 - bits));
+  for (let offset = 0; offset < padded.length; offset += 64) {
+    for (let i = 0; i < 16; i++) w[i] = (padded[offset + i * 4] << 24) | (padded[offset + i * 4 + 1] << 16)
+      | (padded[offset + i * 4 + 2] << 8) | padded[offset + i * 4 + 3];
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotate(w[i - 15], 7) ^ rotate(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = rotate(w[i - 2], 17) ^ rotate(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h0; let b = h1; let c = h2; let d = h3; let e = h4; let f = h5; let g = h6; let h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + K[i] + w[i]) >>> 0;
+      const S0 = rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + temp1) >>> 0;
+      d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+  const hex = [h0, h1, h2, h3, h4, h5, h6, h7]
+    .map(word => word.toString(16).padStart(8, '0')).join('');
+  return `sha256:${hex}`;
+}
+
 export const QUEUE_BACKUP_DB_NAME = 'nanoflow-queue-backup';
 export const QUEUE_BACKUP_DB_VERSION = 1;
 export const QUEUE_BACKUP_STORE_NAME = 'queue-backup';
@@ -112,11 +210,20 @@ export interface QueueBackupRecord {
   actions: QueuedAction[];
   savedAt: string;
   personalRestoreTransition?: QueueBackupPersonalRestoreTransition | QueueBackupPersonalRestoreTransitionV2;
+  /** Versioned local mutation evidence. Legacy writers must preserve this field. */
+  localMutationJournal?: QueueBackupLocalMutationJournal;
 }
 export interface DeadLetterBackupRecord {
   id: string;
   ownerUserId: string;
   deadLetters: DeadLetterItem[];
+  savedAt: string;
+}
+/** Separate evidence record for explicit user-authorized dead-letter removal; never mixed into queue snapshots. */
+export interface DeadLetterRemovalRecord {
+  id: string;
+  ownerUserId: string;
+  removed: string[];
   savedAt: string;
 }
 export interface QueueBackupUpdateContext {
@@ -134,6 +241,7 @@ export type QueueBackupProtectedHandoffReason =
   | 'required'
   | 'reserved'
   | 'effects-applied'
+  | 'complete'
   | 'malformed';
 
 export type QueueBackupStrictUpdateResult =
@@ -161,7 +269,7 @@ export interface QueueBackupSnapshotBaseline {
 export type QueueBackupSnapshotCommitResult = QueueBackupStrictUpdateResult
   | { status: 'stale'; queue: QueuedAction[] };
 
-type QueueBackupMutationIntent = 'normal' | 'explicit-full-wipe';
+type QueueBackupMutationIntent = 'normal' | 'explicit-full-wipe' | 'generic-snapshot';
 export type QueueBackupProjectRetryResult = QueueBackupStrictUpdateResult
   | { status: 'archived'; queue: QueuedAction[]; record: FocusConflictArchiveRecord }
   | { status: 'intent-retained'; queue: QueuedAction[] }
@@ -205,13 +313,61 @@ export class QueueBackupService {
     return `dead-letter-backup:${ownerUserId}`;
   }
 
+  getDeadLetterRemovalRecordId(ownerUserId: string): string {
+    return `dead-letter-removal:${ownerUserId}`;
+  }
+
   /**
    * Seed or import a complete owner queue when no concurrent runtime writer exists.
    * Runtime snapshot persistence must use backupQueueSnapshotIfCurrent instead.
    */
   async backupQueue(queue: QueuedAction[], ownerUserId: string): Promise<boolean> {
-    const result = await this.updateQueueWithIntent(ownerUserId, () => queue, 'normal');
+    const result = await this.updateQueueWithIntent(ownerUserId, () => queue, 'generic-snapshot');
     return result.status === 'committed';
+  }
+
+  async appendDeadLettersStrictly(deadLetters: DeadLetterItem[], ownerUserId: string, seed: DeadLetterItem[] = []): Promise<DeadLetterItem[] | null> {
+    if (typeof indexedDB === 'undefined' || !ownerUserId) return null;
+    let db: IDBDatabase | undefined;
+    try {
+      const captured = structuredClone(deadLetters);
+      const capturedSeed = structuredClone(seed);
+      db = await this.openQueueBackupDb();
+      return await appendDeadLetterRecoveryTransaction(db, QUEUE_BACKUP_STORE_NAME,
+        this.getDeadLetterBackupRecordId(ownerUserId), this.getDeadLetterRemovalRecordId(ownerUserId),
+        ownerUserId, captured, capturedSeed);
+    } catch (error) {
+      this.logger.warn('IndexedDB 原子追加死信失败，保留原操作', { ownerUserId, error });
+    } finally { db?.close(); }
+    return null;
+  }
+
+  async snapshotDeadLetters(deadLetters: DeadLetterItem[], ownerUserId: string): Promise<DeadLetterItem[] | null> {
+    if (typeof indexedDB === 'undefined' || !ownerUserId) return null;
+    let db: IDBDatabase | undefined;
+    try {
+      const captured = structuredClone(deadLetters);
+      db = await this.openQueueBackupDb();
+      return await backupDeadLettersWithFocusArchives(db, this.focusArchiveStoreOptions(ownerUserId), captured);
+    } catch (error) {
+      this.logger.error('IndexedDB 死信快照合并异常', error);
+    } finally { db?.close(); }
+    return null;
+  }
+
+  async removeDeadLettersExactly(observed: DeadLetterItem[], ownerUserId: string): Promise<DeadLetterItem[] | null> {
+    if (typeof indexedDB === 'undefined' || !ownerUserId) return null;
+    let db: IDBDatabase | undefined;
+    try {
+      const captured = structuredClone(observed);
+      db = await this.openQueueBackupDb();
+      return await removeDeadLetterRecoveryTransaction(db, QUEUE_BACKUP_STORE_NAME,
+        this.getDeadLetterBackupRecordId(ownerUserId), this.getDeadLetterRemovalRecordId(ownerUserId),
+        ownerUserId, captured);
+    } catch (error) {
+      this.logger.warn('IndexedDB 精确移除死信失败，保留原恢复记录', { ownerUserId, error });
+    } finally { db?.close(); }
+    return null;
   }
 
   /**
@@ -250,6 +406,19 @@ export class QueueBackupService {
     return stale && (result.status === 'committed' || result.status === 'no-write')
       ? { status: 'stale', queue: result.queue }
       : result;
+  }
+
+  async readFocusConflictArchiveRecordForOwner(ownerUserId: string): Promise<FocusConflictArchiveRecord | null> {
+    if (typeof indexedDB === 'undefined') return null;
+    let db: IDBDatabase | undefined;
+    try {
+      db = await this.openQueueBackupDb();
+      const [raw] = await this.readQueueBackupStoreValues(db, [getFocusConflictArchiveRecordId(ownerUserId)]);
+      return await decodeFocusConflictArchiveRecord(raw, ownerUserId);
+    } catch {
+      // eslint-disable-next-line no-restricted-syntax -- best-effort cache read; absence is represented as null.
+      return null;
+    } finally { db?.close(); }
   }
 
   getFocusConflictArchiveRecordId(ownerUserId: string): string {
@@ -305,6 +474,7 @@ export class QueueBackupService {
     finally { db?.close(); }
   }
 
+
   async filterArchivedFocusConflictDeadLetters(ownerUserId: string, items: DeadLetterItem[]): Promise<DeadLetterItem[] | null> {
     if (typeof indexedDB === 'undefined') return null;
     let db: IDBDatabase | undefined;
@@ -321,16 +491,7 @@ export class QueueBackupService {
   }
 
   async backupDeadLetters(deadLetters: DeadLetterItem[], ownerUserId: string): Promise<boolean> {
-    if (typeof indexedDB === 'undefined') return false;
-    let db: IDBDatabase | undefined;
-    try {
-      db = await this.openQueueBackupDb();
-      return await backupDeadLettersWithFocusArchives(db, this.focusArchiveStoreOptions(ownerUserId), deadLetters);
-    } catch (error) {
-      this.logger.warn('死信备份写入异常', error);
-      return false;
-    }
-    finally { db?.close(); }
+    return (await this.snapshotDeadLetters(deadLetters, ownerUserId)) !== null;
   }
 
   /**
@@ -383,7 +544,7 @@ export class QueueBackupService {
       }
       if (sourceArchiveState === 'archived') {
         guard.archived = true;
-        return base.filter(value => archiveState(value) !== 'archived');
+        return base.filter(value => value.id !== source.id || identity(value) !== identity(source));
       }
       if (base.some(value => (value.id === source.id || value.operationId === source.operationId)
         && (identity(value) !== identity(source) || value.syncState === 'syncing'))) {
@@ -398,13 +559,750 @@ export class QueueBackupService {
     return guard.retained ? { status: 'intent-retained', queue: result.queue } : result;
   }
 
+
+  /**
+   * One-time evidence migration for records written before entry rows existed.
+   * The digest is synchronous because the caller is inside a live transaction.
+   */
+  private legacyInlineMigrationEvidence(journal: QueueBackupLocalMutationJournal): QueueBackupLocalMutationJournal {
+    if (journal.journalEntryRows === 1) return journal;
+    return {
+      ...journal,
+      legacyInlineSha256: sha256CanonicalValue(journal.entries),
+      legacyInlineCount: journal.entries.length,
+    };
+  }
+
+  /**
+   * Persist an immutable prepared local-mutation intent. It never appends runnable
+   * queue actions. Exact retry is idempotent; an operation-id reuse with changed
+   * intent is refused without replacing the original evidence.
+   */
+  async prepareLocalMutationJournal(
+    ownerUserId: string,
+    intentInput: Parameters<typeof createQueueBackupLocalMutationIntent>[0],
+  ): Promise<QueueBackupLocalMutationPrepareResult> {
+    if (typeof indexedDB === 'undefined' || !ownerUserId || intentInput.ownerUserId !== ownerUserId) {
+      return { status: 'rejected', reason: 'owner-mismatch' };
+    }
+    let built: Awaited<ReturnType<typeof createQueueBackupLocalMutationIntent>>;
+    try {
+      built = await createQueueBackupLocalMutationIntent(intentInput);
+    } catch {
+      return { status: 'malformed-intent' };
+    }
+    const intentCanonical = canonicalizePersistedValue(built.intent);
+    const expectedPayloadBinding = await digestPersistedActions([...built.intent.actions]);
+    if (expectedPayloadBinding !== built.intent.expectedSnapshot.payloadBinding) {
+      return { status: 'malformed-intent' };
+    }
+    const recordId = this.getQueueBackupRecordId(ownerUserId);
+    let db: IDBDatabase | undefined;
+    try {
+      db = await this.openQueueBackupDb();
+      return await new Promise<QueueBackupLocalMutationPrepareResult>((resolve) => {
+        let settled = false;
+        let pendingResult: QueueBackupLocalMutationPrepareResult | null = null;
+        const settle = (result: QueueBackupLocalMutationPrepareResult): void => {
+          if (!settled) { settled = true; resolve(result); }
+        };
+        const tx = db!.transaction(QUEUE_BACKUP_STORE_NAME, 'readwrite');
+        const store = tx.objectStore(QUEUE_BACKUP_STORE_NAME);
+        const request = store.get(recordId);
+        const exactRowRequest = store.get(
+          queueBackupLocalMutationEntryRowId(ownerUserId, built.intentIdentity),
+        );
+        exactRowRequest.onerror = () => { settle({ status: 'storage-failed' }); tx.abort(); };
+        request.onerror = () => { settle({ status: 'storage-failed' }); tx.abort(); };
+        let headerRead = false;
+        let exactRowRead = false;
+        const finishPrepareReads = (): void => {
+          if (!headerRead || !exactRowRead) return;
+          const existing = request.result as QueueBackupRecord | undefined;
+          if (existing !== undefined && !this.isQueueBackupRecordForOwner(existing, recordId, ownerUserId)) {
+            settle({ status: 'rejected', reason: 'malformed-record' });
+            tx.abort();
+            return;
+          }
+          try {
+            const journal = preservedQueueBackupLocalMutationJournal(existing?.localMutationJournal);
+            const rawExactRow = exactRowRequest.result;
+            let exactRowEntry: QueueBackupLocalMutationJournal['entries'][number] | undefined;
+            if (rawExactRow !== undefined) {
+              if (!isQueueBackupLocalMutationEntryRow(rawExactRow, ownerUserId, built.intentIdentity)) {
+                settle({ status: 'conflict', reason: 'malformed-journal' });
+                tx.abort();
+                return;
+              }
+              exactRowEntry = rawExactRow.entry;
+              if (canonicalizePersistedValue(exactRowEntry.intent) !== intentCanonical) {
+                settle({ status: 'conflict', reason: 'intent-conflict' });
+                tx.abort();
+                return;
+              }
+            }
+            const planned = planPrepareQueueBackupLocalMutationJournal(
+              journal, built.intent, built.intentIdentity, new Date().toISOString(),
+              journal.journalRetirementGeneration ?? 0,
+            );
+            if ('conflict' in planned) {
+              settle({ status: 'conflict', reason: 'intent-conflict' });
+              tx.abort();
+              return;
+            }
+            // A retry may have been evicted from the bounded inline window. The
+            // exact row is authoritative then; never rewrite it or bump its count.
+            if (exactRowEntry) {
+              settle({
+                status: exactRowEntry.phase === 'activated' ? 'already-activated' : 'already-prepared',
+                identity: built.intentIdentity,
+              });
+              return;
+            }
+            // The first row-backed write must migrate EVERY legacy inline entry
+            // before the hot window can drop one. Later writes only add the new
+            // entry. Retrying an already-known inline intent also migrates, so an
+            // old record becomes durable even if no new intent ever arrives.
+            const migratingLegacy = journal.journalEntryRows !== 1 && journal.entries.length > 0;
+            const addedEntry = planned.changed
+              ? planned.journal.entries[planned.journal.entries.length - 1]
+              : planned.entry;
+            if (!addedEntry) {
+              settle({ status: 'conflict', reason: 'malformed-journal' });
+              tx.abort();
+              return;
+            }
+            const persistedEntries = migratingLegacy ? planned.journal.entries : [addedEntry];
+            // O(1) identity-reuse check via claim rows instead of scanning all
+            // history. A legacy entry may only be claimed by its own identity.
+            const expectedClaims = new Map<string, string>();
+            for (const entry of persistedEntries) {
+              const ids = queueBackupLocalMutationClaimIds(
+                ownerUserId, entry.intent.operationIds, entry.intent.actionIds,
+              );
+              for (const id of ids) {
+                const owner = expectedClaims.get(id);
+                if (owner !== undefined && owner !== entry.intentIdentity) {
+                  settle({ status: 'conflict', reason: 'intent-conflict' });
+                  tx.abort();
+                  return;
+                }
+                expectedClaims.set(id, entry.intentIdentity);
+              }
+            }
+            const claims = [...expectedClaims.keys()].map(id => ({ id, request: store.get(id) }));
+            const claimedBy = new Map<string, string>();
+            let pending = claims.length;
+            let failed = false;
+            const finishClaims = (): void => {
+              if (failed) return;
+              for (const [id, actualIdentity] of claimedBy) {
+                if (actualIdentity !== expectedClaims.get(id)) {
+                  settle({ status: 'conflict', reason: 'intent-conflict' });
+                  tx.abort();
+                  return;
+                }
+              }
+              if (!planned.changed && !migratingLegacy) {
+                settle({
+                  status: planned.entry.phase === 'activated' ? 'already-activated' : 'already-prepared',
+                  identity: built.intentIdentity,
+                });
+                return;
+              }
+              const preparedAt = new Date().toISOString();
+              const persistedJournal = { schemaVersion: 1 as const, entries: persistedEntries };
+              for (const row of queueBackupLocalMutationEntryRows(ownerUserId, persistedJournal)) {
+                store.put(row);
+              }
+              for (const claim of queueBackupLocalMutationClaimRows(ownerUserId, persistedEntries)) {
+                store.put(claim);
+              }
+              const legacy = migratingLegacy
+                ? this.legacyInlineMigrationEvidence(journal)
+                : undefined;
+              if (legacy && migratingLegacy) {
+                store.put(queueBackupLocalMutationLegacyWitnessRow(
+                  ownerUserId,
+                  { schemaVersion: 1, entries: journal.entries,
+                    legacyInlineSha256: legacy.legacyInlineSha256,
+                    legacyInlineCount: legacy.legacyInlineCount },
+                ));
+              }
+              const bounded = boundQueueBackupLocalMutationJournal({
+                ...planned.journal,
+                ...(legacy?.legacyInlineSha256 !== undefined
+                  ? {
+                      legacyInlineSha256: legacy.legacyInlineSha256,
+                      legacyInlineCount: legacy.legacyInlineCount,
+                    }
+                  : {}),
+                journalEntryCount: (journal.journalEntryCount ?? journal.entries.length)
+                  + (planned.changed ? 1 : 0),
+                journalEntryRows: 1,
+              });
+              const nextRecord: QueueBackupRecord = {
+                ...existing,
+                id: recordId,
+                ownerUserId,
+                actions: existing?.actions ?? [],
+                savedAt: preparedAt,
+                localMutationJournal: bounded,
+              };
+              store.put(nextRecord);
+              pendingResult = planned.changed
+                ? { status: 'prepared', identity: built.intentIdentity }
+                : {
+                    status: planned.entry.phase === 'activated' ? 'already-activated' : 'already-prepared',
+                    identity: built.intentIdentity,
+                  };
+            };
+            if (pending === 0) {
+              finishClaims();
+              return;
+            }
+            for (const { id, request: claim } of claims) {
+              claim.onsuccess = () => {
+                const value = claim.result;
+                if (value !== undefined) {
+                  if (!isQueueBackupLocalMutationClaimRowIdOwned(value, id, ownerUserId)) {
+                    failed = true;
+                    settle({ status: 'conflict', reason: 'malformed-journal' });
+                    tx.abort();
+                    return;
+                  }
+                  const identity = (value as { intentIdentity: string }).intentIdentity;
+                  claimedBy.set(id, identity);
+                }
+                pending -= 1;
+                if (pending === 0) finishClaims();
+              };
+              claim.onerror = () => { failed = true; settle({ status: 'storage-failed' }); tx.abort(); };
+            }
+          } catch {
+            settle({ status: 'conflict', reason: 'malformed-journal' });
+            tx.abort();
+          }
+        };
+        request.onsuccess = () => { headerRead = true; finishPrepareReads(); };
+        exactRowRequest.onsuccess = () => { exactRowRead = true; finishPrepareReads(); };
+        tx.oncomplete = () => settle(pendingResult ?? { status: 'storage-failed' });
+        tx.onerror = () => settle({ status: 'storage-failed' });
+        tx.onabort = () => settle({ status: 'storage-failed' });
+      });
+    } catch (error) {
+      this.logger.error('IndexedDB prepare local mutation journal failed', error);
+      return { status: 'storage-failed' };
+    } finally {
+      db?.close();
+    }
+  }
+  /**
+   * Exact-entry inspection for startup recovery. Unlike the legacy null-returning
+   * read, this never collapses "absent" and "unreadable": a caller that clears a
+   * prepared fence must be able to distinguish them.
+   *
+   * Absence is only provable when the record is fully enumerable inline (legacy
+   * pre-row record). A row-backed header may have history outside its hot window,
+   * so a missing row there is reported as unreadable, not absent.
+   */
+  async inspectLocalMutationJournalEntry(
+    ownerUserId: string,
+    intentIdentity: string,
+  ): Promise<QueueBackupLocalMutationEntryInspection> {
+    if (typeof indexedDB === 'undefined') return { status: 'unreadable' };
+    if (!ownerUserId || !intentIdentity) return { status: 'unreadable' };
+    let db: IDBDatabase | undefined;
+    try {
+      db = await this.openQueueBackupDb();
+      const recordId = this.getQueueBackupRecordId(ownerUserId);
+      const values = await this.readQueueBackupStoreValues(db, [
+        queueBackupLocalMutationEntryRowId(ownerUserId, intentIdentity), recordId,
+      ]);
+      const rawRecord = values[1];
+      if (rawRecord !== undefined && !this.isQueueBackupRecordForOwner(rawRecord, recordId, ownerUserId)) {
+        return { status: 'unreadable' };
+      }
+      const record = rawRecord as QueueBackupRecord | undefined;
+      const inline = preservedQueueBackupLocalMutationJournal(record?.localMutationJournal);
+      if (record?.localMutationJournal !== undefined
+        && inline.journalEntryRows === 1
+        && inline.entries.length > QUEUE_BACKUP_LOCAL_MUTATION_MAX_INLINE_WINDOW) {
+        // Only the inline window is bounded. journalEntryCount is the full history.
+        return { status: 'unreadable' };
+      }
+      if (record?.localMutationJournal !== undefined && inline.journalEntryRows === 1
+        && inline.journalEntryCount !== undefined
+        && inline.journalEntryCount < inline.entries.length) {
+        return { status: 'unreadable' };
+      }
+      const rawRow = values[0];
+      if (rawRow !== undefined) {
+        // A row without its owner header/epoch cannot prove retirement state.
+        if (record === undefined) return { status: 'unreadable' };
+        if (!isQueueBackupLocalMutationEntryRow(rawRow, ownerUserId, intentIdentity)) {
+          return { status: 'unreadable' };
+        }
+        const entry = rawRow.entry;
+        const inlineEntry = inline.entries.find(candidate => candidate.intentIdentity === intentIdentity);
+        if (inlineEntry !== undefined
+          && canonicalizePersistedValue(inlineEntry) !== canonicalizePersistedValue(entry)) {
+          return { status: 'unreadable' };
+        }
+        if (!isQueueBackupLocalMutationEntryCurrent(inline, entry) && entry.phase === 'prepared') {
+          return { status: 'unreadable' };
+        }
+        return { status: 'present', entry };
+      }
+      const inlineEntry = inline.entries.find(candidate => candidate.intentIdentity === intentIdentity);
+      if (inlineEntry !== undefined) {
+        // Row-backed history must never fall back to a hot-inline copy that has no row.
+        if (inline.journalEntryRows === 1) return { status: 'unreadable' };
+        if (!isQueueBackupLocalMutationEntryCurrent(inline, inlineEntry) && inlineEntry.phase === 'prepared') {
+          return { status: 'unreadable' };
+        }
+        return { status: 'present', entry: inlineEntry };
+      }
+      // Row-backed records can have history outside the inline window: absence
+      // is not provable without a full scan, so hold instead of clearing.
+      if (inline.journalEntryRows === 1) return { status: 'unreadable' };
+      return { status: 'absent' };
+    } catch {
+      return { status: 'unreadable' };
+    } finally {
+      db?.close();
+    }
+  }
+
+  /**
+   * Crash-restart recovery read: the exact prepared entry, whether it lives in a
+   * row (bounded hot path) or only inline (legacy pre-migration record).
+   * Returns null when the entry is absent, blocked, or already activated.
+   */
+  async readPreparedLocalMutationJournalEntry(
+    ownerUserId: string,
+    intentIdentity: string,
+  ): Promise<QueueBackupLocalMutationJournal['entries'][number] | null> {
+    if (typeof indexedDB === 'undefined' || !ownerUserId || !intentIdentity) return null;
+    const entry = await this.readOwnerLocalMutationEntryForSeal(ownerUserId, intentIdentity);
+    return entry?.phase === 'prepared' ? entry : null;
+  }
+
+  /**
+   * Crash-restart DISCOVERY: every prepared entry owned by this user, from rows
+   * and from the legacy inline window. Blocked/activated entries are excluded.
+   * A caller must still verify each returned intent against its own records.
+   */
+  async listPreparedLocalMutationJournalEntries(
+    ownerUserId: string,
+  ): Promise<QueueBackupLocalMutationJournal['entries']> {
+    const journal = await this.readCompleteLocalMutationJournal(ownerUserId);
+    return journal === null ? [] : journal.entries.filter(entry => entry.phase === 'prepared');
+  }
+
+  /**
+   * Complete history for export/inspection: inline window merged with every
+   * entry row for the owner. Never truncates; blocked entries are retained.
+   */
+  async readCompleteLocalMutationJournal(
+    ownerUserId: string,
+  ): Promise<QueueBackupLocalMutationJournal | null> {
+    if (typeof indexedDB === 'undefined' || !ownerUserId) return null;
+    let db: IDBDatabase | undefined;
+    try {
+      db = await this.openQueueBackupDb();
+      const recordId = this.getQueueBackupRecordId(ownerUserId);
+      const tx = db.transaction(QUEUE_BACKUP_STORE_NAME, 'readonly');
+      const store = tx.objectStore(QUEUE_BACKUP_STORE_NAME);
+      // Issue every request synchronously: an IndexedDB transaction auto-commits
+      // as soon as control returns to the event loop with no pending requests.
+      const rowsRequest = readQueueBackupLocalMutationEntryRows(store, ownerUserId);
+      const recordRequest = store.get(recordId);
+      const [rows, record] = await Promise.all([
+        rowsRequest,
+        new Promise<QueueBackupRecord | undefined>((resolve, reject) => {
+          recordRequest.onsuccess = () => resolve(recordRequest.result as QueueBackupRecord | undefined);
+          recordRequest.onerror = () => reject(recordRequest.error);
+        }),
+      ]);
+      if (record !== undefined && !this.isQueueBackupRecordForOwner(record, recordId, ownerUserId)) return null;
+      const inline = record?.localMutationJournal;
+      if (inline === undefined && rows.length === 0) return null;
+      return mergeQueueBackupLocalMutationJournalRows(ownerUserId, inline, rows);
+    } catch {
+      // eslint-disable-next-line no-restricted-syntax -- best-effort cache read; absence is represented as null.
+      return null;
+    } finally {
+      db?.close();
+    }
+  }
+
+  /** Reload gate: clear, current prepared intent, or unprovable owner evidence. */
+  async inspectLocalMutationJournalForReload(
+    ownerUserId: string,
+  ): Promise<'clear' | 'pending' | 'unreadable'> {
+    if (typeof indexedDB === 'undefined' || !ownerUserId) return 'unreadable';
+    let db: IDBDatabase | undefined;
+    try {
+      db = await this.openQueueBackupDb();
+      const recordId = this.getQueueBackupRecordId(ownerUserId);
+      const tx = db.transaction(QUEUE_BACKUP_STORE_NAME, 'readonly');
+      const store = tx.objectStore(QUEUE_BACKUP_STORE_NAME);
+      const rowsRequest = readQueueBackupLocalMutationEntryRows(store, ownerUserId);
+      const recordRequest = store.get(recordId);
+      const [rows, rawRecord] = await Promise.all([
+        rowsRequest,
+        new Promise<QueueBackupRecord | undefined>((resolve, reject) => {
+          recordRequest.onsuccess = () => resolve(recordRequest.result as QueueBackupRecord | undefined);
+          recordRequest.onerror = () => reject(recordRequest.error);
+        }),
+      ]);
+      if (rawRecord !== undefined && !this.isQueueBackupRecordForOwner(rawRecord, recordId, ownerUserId)) {
+        return 'unreadable';
+      }
+      const inline = rawRecord?.localMutationJournal;
+      if (inline === undefined && rows.length === 0) return 'clear';
+      const journal = mergeQueueBackupLocalMutationJournalRows(ownerUserId, inline, rows);
+      if (journal.journalEntryCount !== undefined && journal.journalEntryCount > journal.entries.length) {
+        return 'unreadable';
+      }
+      const prepared = journal.entries.filter(entry => entry.phase === 'prepared');
+      for (const entry of prepared) {
+        if (!await validateQueueBackupLocalMutationJournalEntry(entry)) return 'unreadable';
+      }
+      return prepared.length > 0 ? 'pending' : 'clear';
+    } catch {
+      return 'unreadable';
+    } finally {
+      db?.close();
+    }
+  }
+
+  /**
+   * Seal exactly one prepared journal entry after a synchronous, in-transaction
+   * proof recheck. The supplied proof is never authoritative by itself.
+   */
+  async activateLocalMutationJournal(
+    ownerUserId: string,
+    identity: { intentIdentity: string; payloadBinding: string },
+    proof: QueueBackupLocalMutationSealBinding,
+    token: QueueBackupLocalMutationProofToken | null,
+    authGuard?: QueueBackupLocalMutationAuthGuard,
+  ): Promise<QueueBackupLocalMutationActivateResult> {
+    if (typeof indexedDB === 'undefined') return { status: 'storage-failed' };
+    // Token lineage alone survives Auth A-B-A; the captured incarnation must still be current.
+    if (authGuard !== undefined && !authGuard.isCurrent()) {
+      return { status: 'proof-rejected', reason: 'auth-incarnation-retired' };
+    }
+    if (!token || typeof token !== 'object') return { status: 'proof-rejected', reason: 'authority-unavailable' };
+    const recordId = this.getQueueBackupRecordId(ownerUserId);
+    const preflight = await this.readOwnerLocalMutationEntryForSeal(ownerUserId, identity.intentIdentity);
+    if (!preflight) return { status: 'conflict', reason: 'malformed-journal' };
+    let intentCanonical: string;
+    try {
+      intentCanonical = canonicalizePersistedValue(preflight.intent);
+      if (!await validateQueueBackupLocalMutationJournalEntry(preflight)) {
+        return { status: 'conflict', reason: 'malformed-journal' };
+      }
+    } catch {
+      return { status: 'conflict', reason: 'malformed-journal' };
+    }
+    let db: IDBDatabase | undefined;
+    try {
+      db = await this.openQueueBackupDb();
+      return await new Promise<QueueBackupLocalMutationActivateResult>((resolve) => {
+        let settled = false;
+        let pendingResult: QueueBackupLocalMutationActivateResult | null = null;
+        const settle = (result: QueueBackupLocalMutationActivateResult): void => {
+          if (!settled) { settled = true; resolve(result); }
+        };
+        const tx = db!.transaction(QUEUE_BACKUP_STORE_NAME, 'readwrite');
+        const store = tx.objectStore(QUEUE_BACKUP_STORE_NAME);
+        const request = store.get(recordId);
+        request.onsuccess = () => {
+          const existing = request.result as QueueBackupRecord | undefined;
+          if (!existing || !this.isQueueBackupRecordForOwner(existing, recordId, ownerUserId)) {
+            settle({ status: 'missing' });
+            tx.abort();
+            return;
+          }
+          try {
+            const journal = preservedQueueBackupLocalMutationJournal(existing.localMutationJournal);
+            if (!isQueueBackupLocalMutationEntryCurrent(journal, preflight)) {
+              settle({ status: 'conflict', reason: 'identity-conflict' });
+              tx.abort();
+              return;
+            }
+            const entryRowRequest = store.get(
+              queueBackupLocalMutationEntryRowId(ownerUserId, identity.intentIdentity),
+            );
+            entryRowRequest.onerror = () => { settle({ status: 'storage-failed' }); tx.abort(); };
+            entryRowRequest.onsuccess = () => {
+              const rowValue = entryRowRequest.result as { entry?: unknown } | undefined;
+              const rowEntry = rowValue && typeof rowValue === 'object'
+                ? rowValue.entry as QueueBackupLocalMutationJournal['entries'][number] | undefined
+                : undefined;
+              // The row is authoritative once it exists; the inline copy is a hint only.
+              const currentEntry = rowEntry?.intentIdentity === identity.intentIdentity ? rowEntry : preflight;
+              sealWithEntry(currentEntry);
+            };
+            if (authGuard !== undefined && !authGuard.isCurrent()) {
+              settle({ status: 'proof-rejected', reason: 'auth-incarnation-retired' });
+              tx.abort();
+              return;
+            }
+            const sealWithEntry = (entry: QueueBackupLocalMutationJournal['entries'][number]): void => {
+            const inlineEntry = journal.entries.find(candidate => candidate.intentIdentity === identity.intentIdentity);
+            // Any byte drift between the inline hint and the row is tamper evidence, not a stale copy to ignore.
+            if (inlineEntry !== undefined
+              && (canonicalizePersistedValue(inlineEntry) !== canonicalizePersistedValue(entry)
+                || canonicalizePersistedValue(inlineEntry.intent) !== intentCanonical)) {
+              settle({ status: 'conflict', reason: 'malformed-journal' });
+              tx.abort();
+              return;
+            }
+            const expected = entry.intent.expectedSnapshot;
+            if (identity.payloadBinding !== expected.payloadBinding
+              || proof.ownerUserId !== ownerUserId
+              || proof.candidateId !== expected.candidateId
+              || proof.intentIdentity !== identity.intentIdentity
+              || proof.payloadBinding !== identity.payloadBinding) {
+              settle({ status: 'conflict', reason: 'identity-conflict' });
+              tx.abort();
+              return;
+            }
+            if (!isQueueBackupLocalMutationEntryCurrent(journal, entry)) {
+              settle({ status: 'conflict', reason: 'identity-conflict' });
+              tx.abort();
+              return;
+            }
+            if (entry.phase === 'blocked') {
+              settle({ status: 'conflict', reason: 'identity-conflict' });
+              tx.abort();
+              return;
+            }
+            if (entry.phase === 'activated') {
+              if (!entry.proof || !hasExactQueueBackupLocalMutationProof(entry.proof, proof)) {
+                settle({ status: 'conflict', reason: 'identity-conflict' });
+                tx.abort();
+                return;
+              }
+              settle({ status: 'already-activated', identity: identity.intentIdentity, queue: existing.actions });
+              return;
+            }
+            // Transaction-local digest recheck cannot await crypto. The immutable entry was
+            // re-hashed outside this transaction; here we reject any byte drift/tamper and any
+            // concurrent canonicalization change before the authority proof can release actions.
+            if (canonicalizePersistedValue(entry.intent) !== intentCanonical) {
+              settle({ status: 'conflict', reason: 'malformed-journal' });
+              tx.abort();
+              return;
+            }
+            const verification = verifySnapshotLocalMutationProof(proof, token);
+            if (verification.status !== 'verified') {
+              settle({ status: 'proof-rejected', reason: verification.reason });
+              tx.abort();
+              return;
+            }
+            if (findQueueBackupLocalMutationActionConflict(existing.actions, entry.intent.actions)) {
+              settle({ status: 'conflict', reason: 'action-conflict' });
+              tx.abort();
+              return;
+            }
+            const sealedAt = new Date().toISOString();
+            const activationJournal: QueueBackupLocalMutationJournal = inlineEntry === undefined
+              ? { ...journal, entries: [entry] }
+              : { ...journal, entries: journal.entries.map(candidate =>
+                  candidate.intentIdentity === entry.intentIdentity ? entry : candidate) };
+            const activated = planActivateQueueBackupLocalMutationJournal(activationJournal, {
+              ...proof,
+              sealedAt,
+              verification: 'verified',
+            });
+            if (activated.existing) {
+              settle({ status: 'already-activated', identity: identity.intentIdentity, queue: existing.actions });
+              return;
+            }
+            // Re-check immediately before the write: Auth A-B-A during any awaited preflight must not seal.
+            if (authGuard !== undefined && !authGuard.isCurrent()) {
+              settle({ status: 'proof-rejected', reason: 'auth-incarnation-retired' });
+              tx.abort();
+              return;
+            }
+            const nextActions = [...existing.actions, ...entry.intent.actions];
+            for (const row of queueBackupLocalMutationEntryRows(ownerUserId, {
+              schemaVersion: 1, entries: [activated.entry],
+            })) {
+              store.put(row);
+            }
+            store.put({
+              ...existing,
+              id: recordId,
+              ownerUserId,
+              actions: nextActions,
+              savedAt: sealedAt,
+              localMutationJournal: boundQueueBackupLocalMutationJournal(activated.journal),
+            } satisfies QueueBackupRecord);
+            // Post-write guard: an incarnation change before transaction commit must abort the whole write.
+            if (authGuard !== undefined && !authGuard.isCurrent()) {
+              settle({ status: 'proof-rejected', reason: 'auth-incarnation-retired' });
+              tx.abort();
+              return;
+            }
+            pendingResult = {
+              status: 'activated', identity: identity.intentIdentity, queue: nextActions, entry: activated.entry,
+            };
+            };
+          } catch (error) {
+            settle({ status: 'conflict', reason: 'malformed-journal' });
+            tx.abort();
+          }
+        };
+        tx.oncomplete = () => settle(pendingResult ?? { status: 'storage-failed' });
+        request.onerror = () => settle({ status: 'storage-failed' });
+        tx.onerror = () => settle({ status: 'storage-failed' });
+        tx.onabort = () => settle({ status: 'storage-failed' });
+      });
+    } catch (error) {
+      this.logger.error('IndexedDB activate local mutation journal failed', error);
+      return { status: 'storage-failed' };
+    } finally {
+      db?.close();
+    }
+  }
+  /** Row-first lookup; legacy inline entries (pre-migration) remain readable. */
+  private async readOwnerLocalMutationEntryForSeal(
+    ownerUserId: string,
+    intentIdentity: string,
+  ): Promise<QueueBackupLocalMutationJournal['entries'][number] | null> {
+    let db: IDBDatabase | undefined;
+    try {
+      db = await this.openQueueBackupDb();
+      const recordId = this.getQueueBackupRecordId(ownerUserId);
+      const values = await this.readQueueBackupStoreValues(db, [
+        queueBackupLocalMutationEntryRowId(ownerUserId, intentIdentity), recordId,
+      ]);
+      const row = values[0] as { entry?: unknown } | undefined;
+      if (row && typeof row === 'object' && row.entry !== undefined) {
+        const candidate = row.entry as QueueBackupLocalMutationJournal['entries'][number];
+        if (candidate.intentIdentity === intentIdentity) return candidate;
+      }
+      const record = values[1] as QueueBackupRecord | undefined;
+      if (!record || !this.isQueueBackupRecordForOwner(record, recordId, ownerUserId)) return null;
+      const journal = preservedQueueBackupLocalMutationJournal(record.localMutationJournal);
+      return journal.entries.find(candidate => candidate.intentIdentity === intentIdentity) ?? null;
+    } catch {
+      // eslint-disable-next-line no-restricted-syntax -- best-effort cache read; absence is represented as null.
+      return null;
+    } finally {
+      db?.close();
+    }
+  }
+
+  private async readOwnerLocalMutationJournalForSeal(
+    ownerUserId: string,
+    intentIdentity: string,
+  ): Promise<QueueBackupLocalMutationJournal['entries'][number] | null> {
+    let db: IDBDatabase | undefined;
+    try {
+      db = await this.openQueueBackupDb();
+      const recordId = this.getQueueBackupRecordId(ownerUserId);
+      const values = await this.readQueueBackupStoreValues(db, [recordId]);
+      const record = values[0] as QueueBackupRecord | undefined;
+      if (!record || !this.isQueueBackupRecordForOwner(record, recordId, ownerUserId)) return null;
+      const journal = preservedQueueBackupLocalMutationJournal(record.localMutationJournal);
+      return journal.entries.find(candidate => candidate.intentIdentity === intentIdentity) ?? null;
+    } catch {
+      // eslint-disable-next-line no-restricted-syntax -- best-effort cache read; absence is represented as null.
+      return null;
+    } finally {
+      db?.close();
+    }
+  }
+
+
   async clearQueueForFullWipe(ownerUserId: string): Promise<boolean> {
-    const result = await this.updateQueueWithIntent(
-      ownerUserId,
-      () => [],
-      'explicit-full-wipe',
-    );
-    return result.status === 'committed';
+    if (typeof indexedDB === 'undefined') return false;
+    const recordId = this.getQueueBackupRecordId(ownerUserId);
+    let db: IDBDatabase | undefined;
+    try {
+      db = await this.openQueueBackupDb();
+      return await new Promise<boolean>((resolve) => {
+        let settled = false;
+        const settle = (value: boolean): void => {
+          if (!settled) { settled = true; resolve(value); }
+        };
+        const tx = db!.transaction(QUEUE_BACKUP_STORE_NAME, 'readwrite');
+        const store = tx.objectStore(QUEUE_BACKUP_STORE_NAME);
+        const request = store.get(recordId);
+        request.onsuccess = () => {
+          const existing = request.result as QueueBackupRecord | undefined;
+          if (existing !== undefined && !this.isQueueBackupRecordForOwner(existing, recordId, ownerUserId)) {
+            tx.abort();
+            return;
+          }
+          if (existing?.personalRestoreTransition) {
+            tx.abort();
+            return;
+          }
+          try {
+            const retiredAt = new Date().toISOString();
+            const currentJournal = preservedQueueBackupLocalMutationJournal(existing?.localMutationJournal);
+            const retirementGeneration = (currentJournal.journalRetirementGeneration ?? 0) + 1;
+            const retired = existing?.localMutationJournal
+              ? retirePreparedQueueBackupLocalMutationJournal(currentJournal, retiredAt, 'explicit-full-wipe')
+              : currentJournal;
+            // Entry rows are authoritative: retire them in the SAME transaction so a late
+            // token can never seal a prepared row that the inline window forgot. Rows are
+            // counted, never deleted: the retired evidence stays exportable.
+            const prefix = queueBackupLocalMutationEntryRowPrefix(ownerUserId);
+            const rowsCursor = store.openCursor(IDBKeyRange.bound(prefix, `${prefix}\uffff`));
+            rowsCursor.onerror = () => { settle(false); tx.abort(); };
+            rowsCursor.onsuccess = () => {
+              const cursor = rowsCursor.result;
+              if (!cursor) {
+                store.put({
+                  ...existing,
+                  id: recordId,
+                  ownerUserId,
+                  actions: [],
+                  savedAt: retiredAt,
+                  localMutationJournal: {
+                    ...retired,
+                    journalRetirementGeneration: retirementGeneration,
+                  },
+                } satisfies QueueBackupRecord);
+                return;
+              }
+              const row = cursor.value as { entry?: { phase?: unknown; retirementGeneration?: number } } | null;
+              const entry = row?.entry;
+              if (entry && entry.phase === 'prepared') {
+                cursor.update({
+                  ...(row as object),
+                  entry: {
+                    ...(entry as object),
+                    phase: 'blocked',
+                    blockedAt: retiredAt,
+                    blockedReason: 'explicit-full-wipe',
+                  },
+                });
+              }
+              cursor.continue();
+            };
+          } catch {
+            tx.abort();
+          }
+        };
+        request.onerror = () => tx.abort();
+        tx.oncomplete = () => settle(true);
+        tx.onerror = () => settle(false);
+        tx.onabort = () => settle(false);
+      });
+    } catch {
+      return false;
+    } finally {
+      db?.close();
+    }
   }
 
   async applyPersonalBackupRestoreTransition(
@@ -705,9 +1603,7 @@ export class QueueBackupService {
           && transition.ownerUserId === ownerUserId
           && preservesPreparedRestoreActions(currentActions, nextActions, transition);
       state.rejection = !preservesRestore && [validatedV2, transition].some(value => value !== undefined) ? { status: 'protected-restore' } : null;
-      state.rejection ??= intent === 'explicit-full-wipe'
-        ? null
-        : this.findProtectedHandoffRemoval(currentActions, nextActions);
+      state.rejection ??= this.findIntentHandoffRejection(intent, currentActions, nextActions);
       if (state.rejection) { transaction.abort(); return; }
       store.put({
         ...existingRecord, id: recordId, ownerUserId, actions: nextActions,
@@ -886,6 +1782,24 @@ export class QueueBackupService {
     return null;
   }
 
+  private findGenericSnapshotHandoffRejection(
+    currentActions: QueuedAction[],
+    nextActions: QueuedAction[],
+  ): QueueBackupStrictUpdateResult | null {
+    return findGenericSnapshotHandoffRejection(currentActions, nextActions);
+  }
+
+  private findIntentHandoffRejection(
+    intent: QueueBackupMutationIntent,
+    currentActions: QueuedAction[],
+    nextActions: QueuedAction[],
+  ): QueueBackupStrictUpdateResult | null {
+    if (intent === 'explicit-full-wipe') return null;
+    return intent === 'generic-snapshot'
+      ? this.findGenericSnapshotHandoffRejection(currentActions, nextActions)
+      : this.findProtectedHandoffRemoval(currentActions, nextActions);
+  }
+
   /**
    * 从 IndexedDB 恢复队列
    * 优先恢复当前用户的备份，若无则检查 legacy 备份
@@ -918,7 +1832,12 @@ export class QueueBackupService {
 
         request.onsuccess = () => {
           const data = request.result as QueueBackupRecord | undefined;
-          if (Array.isArray(data?.actions)) {
+          if (data !== undefined) {
+            if (!this.isQueueBackupRecordForOwner(data, recordId, ownerUserId)) {
+              db.close();
+              resolve(null);
+              return;
+            }
             db.close();
             this.logger.info('从 IndexedDB 恢复队列备份', {
               count: data.actions.length,
@@ -947,16 +1866,22 @@ export class QueueBackupService {
     let db: IDBDatabase | undefined;
     try {
       const recordId = this.getDeadLetterBackupRecordId(ownerUserId);
+      const removalRecordId = this.getDeadLetterRemovalRecordId(ownerUserId);
       db = await this.openQueueBackupDb();
-      const [value] = await this.readQueueBackupStoreValues(db, [recordId]);
+      const [value, removalValue] = await this.readQueueBackupStoreValues(db, [recordId, removalRecordId]);
       const data = value as DeadLetterBackupRecord | undefined;
-      if (!Array.isArray(data?.deadLetters)) return null;
+      if (!data || data.id !== recordId || data.ownerUserId !== ownerUserId
+        || typeof data.savedAt !== 'string' || !Array.isArray(data.deadLetters)) return null;
+      const removed = readDeadLetterRemovalDigests(removalValue, removalRecordId, ownerUserId);
+      if (!removed) return null;
+      const visible = filterDeadLettersByRemovals(ownerUserId, data.deadLetters, removed);
+      if (!visible) return null;
       this.logger.info('从 IndexedDB 恢复死信队列备份', {
-        count: data.deadLetters.length, savedAt: data.savedAt,
+        count: visible.length, savedAt: data.savedAt,
       });
-      return data.deadLetters;
+      return visible;
     } catch (e) {
-      this.logger.warn('IndexedDB 死信队列恢复异常', e);
+      this.logger.warn('IndexedDB 死信队列异常', e);
     } finally { db?.close(); }
     return null;
   }

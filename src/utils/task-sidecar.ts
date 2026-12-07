@@ -18,13 +18,15 @@ export interface TaskSidecarSummary {
 
 export interface BuildTaskSidecarSummaryOptions {
   knowledgeAnchorCount?: number;
-  isDocked?: boolean;
-  isDockFocused?: boolean;
   now?: Date;
 }
 
 const DUE_SOON_WINDOW_MS = 24 * 60 * 60 * 1000;
 const MAX_TAG_BADGES = 2;
+
+export function createEmptyTaskAttentionDraftRow(): TaskAttentionDraftItem {
+  return { id: crypto.randomUUID(), text: '', level: 'info', done: false };
+}
 
 export function taskAttentionMetaToText(meta: TaskAttentionMeta | null | undefined): string {
   return (meta?.items ?? [])
@@ -133,25 +135,6 @@ function appendRiskBadge(badges: TaskSidecarBadge[], tooltipLines: string[], ris
   tooltipLines.push(`风险：${riskReasons.join('、')}`);
 }
 
-function appendPlanningBadges(badges: TaskSidecarBadge[], tooltipLines: string[], task: Task): void {
-  if (typeof task.wait_minutes === 'number' && Number.isFinite(task.wait_minutes) && task.wait_minutes > 0) {
-    const waitMinutes = Math.floor(task.wait_minutes);
-    pushBadge(badges, 'wait', `等待${waitMinutes}m`, 'wait');
-    tooltipLines.push(`等待：${waitMinutes} 分钟`);
-  }
-
-  if (task.cognitive_load === 'high') {
-    pushBadge(badges, 'load', '高负荷', 'load');
-    tooltipLines.push('认知负荷：高');
-  }
-
-  if (typeof task.expected_minutes === 'number' && Number.isFinite(task.expected_minutes) && task.expected_minutes > 0) {
-    const expectedMinutes = Math.floor(task.expected_minutes);
-    pushBadge(badges, 'expected', `预计${expectedMinutes}m`, 'time');
-    tooltipLines.push(`预计：${expectedMinutes} 分钟`);
-  }
-}
-
 function appendResourceBadge(
   badges: TaskSidecarBadge[],
   tooltipLines: string[],
@@ -166,28 +149,6 @@ function appendResourceBadge(
   }
 }
 
-function appendStateBadges(
-  badges: TaskSidecarBadge[],
-  tooltipLines: string[],
-  task: Task,
-  options: BuildTaskSidecarSummaryOptions,
-): void {
-  const stateLabels: string[] = [];
-  if (task.parkingMeta?.state === 'parked') {
-    stateLabels.push('已停泊');
-    pushBadge(badges, 'parked', '已停泊', 'state');
-  }
-  if (options.isDockFocused) {
-    stateLabels.push('专注中');
-    pushBadge(badges, 'focused', '专注中', 'state');
-  } else if (options.isDocked) {
-    stateLabels.push('已入坞');
-  }
-  if (stateLabels.length > 0) {
-    tooltipLines.push(`状态：${stateLabels.join('、')}`);
-  }
-}
-
 function appendTagBadges(badges: TaskSidecarBadge[], tooltipLines: string[], task: Task): void {
   const visibleTags = (task.tags ?? [])
     .map(tag => tag.trim())
@@ -199,6 +160,7 @@ function appendTagBadges(badges: TaskSidecarBadge[], tooltipLines: string[], tas
   }
 }
 
+/** Task-local context only; parking, scheduling and focus have independent UI projections. */
 export function buildTaskSidecarSummary(
   task: Task,
   options: BuildTaskSidecarSummaryOptions = {},
@@ -213,9 +175,7 @@ export function buildTaskSidecarSummary(
 
   appendAttentionBadges(badges, tooltipLines, activeAttentionItems);
   appendRiskBadge(badges, tooltipLines, riskReasons);
-  appendPlanningBadges(badges, tooltipLines, task);
   appendResourceBadge(badges, tooltipLines, task, options.knowledgeAnchorCount ?? 0);
-  appendStateBadges(badges, tooltipLines, task, options);
   appendTagBadges(badges, tooltipLines, task);
 
   return {
