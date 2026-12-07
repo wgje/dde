@@ -1,0 +1,72 @@
+{
+  "baselineGitSha": "0fef9fd5334801333b45d0091bdcd5979d914c66",
+  "productionProof": false,
+  "productionAuthWrites": 0,
+  "notes": [
+    "25 distinct local spec files; 293 passed tests, zero failures/pending in these runs only",
+    "Whole contracts previously stopped at WIP CRLF guard; not green",
+    "Raw review export/restore and wipe preflight remain active concurrent write sets",
+    "No claim of physical-device acceptance or production loss caused by reproduced source defects"
+  ],
+  "scopes": [
+    "precise-incremental-dedupe",
+    "legacy-action-quarantine-evidence"
+  ],
+  "candidateCommit": null,
+  "actualSourceMatrix": {
+    "assertions": 482,
+    "sourceSha256": "03b3d97355d6060f7853b8b6e31e2a224f0d513fd27647ac61e35d38a2c68d7f",
+    "path": "tmp/root-sync-precision-matrix-20261207.json",
+    "failed": 0
+  },
+  "schemaVersion": 1,
+  "globalGoalComplete": false,
+  "releaseGate": "HOLD_PENDING_RAW_REVIEW_EXPORT_RESTORE_AND_WIPE_GUARD",
+  "capturedAtUtc": "2026-12-07T05:37:08.8808741Z",
+  "productionDeployments": 0,
+  "localTestRuns": [
+    {
+      "success": true,
+      "tests": 61,
+      "passed": 61,
+      "pending": 0,
+      "failed": 0,
+      "files": 11,
+      "sha256": "cfee111404702dda7fceec10ef23bdc172b06933577f155efb3ac812093cc41d",
+      "path": "tmp/root-cross-chain-tests-20261207.json"
+    },
+    {
+      "success": true,
+      "tests": 52,
+      "passed": 52,
+      "pending": 0,
+      "failed": 0,
+      "files": 9,
+      "sha256": "95b9be96e7a443882f8b3a5a538d8805f7bb5f75e8f4493891cfbe7e051996ec",
+      "path": "tmp/root-tree-chain-tests-20261207.json"
+    },
+    {
+      "success": true,
+      "tests": 180,
+      "passed": 180,
+      "pending": 0,
+      "failed": 0,
+      "files": 5,
+      "sha256": "b984de7287994b7d3793e777e95480f4661218db6241250e78da0aeb4d34a404",
+      "path": "tmp/root-frozen-precision-quarantine-tests-20261207.json"
+    }
+  ],
+  "productionBusinessWrites": 0,
+  "sourceSha256": {
+    "src/services/action-queue-storage.helpers.ts": "a685336ffe0e9013ba8dd0feb0ee6578d10016019239cca5c929e6ea6a0017f6",
+    "src/services/action-queue-storage.service.spec.ts": "50ab8059fc69c3e47875f996bc454be7ecdbafa5c7c29b2846a3386a968afe9e",
+    "src/services/action-queue-legacy-review-evidence.helpers.spec.ts": "62dd487c3527ff4e5e782a2be82287ed6eecf38462d58a71722e73cb1821311c",
+    "src/app/core/services/sync/project-sync-drift.helpers.spec.ts": "9f69fbaca8fcc4b60010f203539be4f4286c3df2ae73aa4ada464f83c8fd5b38",
+    "src/app/core/services/sync/sync-delta-projection.ts": "03b3d97355d6060f7853b8b6e31e2a224f0d513fd27647ac61e35d38a2c68d7f",
+    "src/app/core/services/sync/sync-delta-projection.spec.ts": "d321c4c8b89e8f235f3607ddad288a1e5650721bc2f91fcc3b4df5a3d0d1fb2e",
+    "src/services/action-queue-owner-storage-legacy-quarantine.helper.ts": "705b96d86b4c38ea1cb83aa652d4e72cae6e6dbc2f070a653036a83031e99ec1",
+    "src/services/action-queue-owner-storage-legacy-quarantine.helper.spec.ts": "ae9fe6c2d7c5aeee23665e8c76576ed46cef78556f61d49de16000e73d776cf6",
+    "src/services/action-queue-storage-owner-settlement.spec-helpers.ts": "c1c033aec92d438f567aebd239d8636c44ac67090fcb7a450d1b35f715af3faf",
+    "src/services/action-queue-legacy-review-evidence.helpers.ts": "91c602e5e466cbd9de94158999fa65aba96d304a2ec784cf6a393033d6f7f88c"
+  }
+}

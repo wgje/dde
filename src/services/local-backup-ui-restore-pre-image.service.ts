@@ -210,6 +210,9 @@ function buildPreImageCandidate(
       indexedDb: localState.retryQueueIndexedDbItems,
       localStorage: localState.retryQueueLocalStorageValue,
       legacyReviewLocalStorageValue: localState.legacyRetryReviewLocalStorageValue ?? null,
+      ...(localState.legacyActionReviewLocalStorageValue === undefined
+        ? {}
+        : { legacyActionReview: localState.legacyActionReviewLocalStorageValue }),
       restoredItems: sources.retryQueueRestoreItems,
     },
     deadLetters: {

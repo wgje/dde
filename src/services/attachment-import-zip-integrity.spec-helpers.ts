@@ -59,6 +59,77 @@ export function registerAttachmentImportZipIntegritySpecs(
       ]);
     });
 
+    it('keeps both generations of a replaced attachment as separate import bindings', async () => {
+      const oldGeneration = '11111111-1111-4111-8111-111111111111';
+      const currentGeneration = '22222222-2222-4222-8222-222222222222';
+      const zipData = createStoredZip([
+        {
+          path: 'manifest.json',
+          text: JSON.stringify(manifestWith([
+            manifestAttachment({
+              id: 'replaced-att',
+              taskIds: ['task-old'],
+              projectIds: ['project-1'],
+              storageGeneration: oldGeneration,
+              size: 3,
+              bundlePath: `attachments/replaced-att--${oldGeneration}.txt`,
+            }),
+            manifestAttachment({
+              id: 'replaced-att',
+              taskIds: ['task-current'],
+              projectIds: ['project-1'],
+              storageGeneration: currentGeneration,
+              size: 3,
+              bundlePath: `attachments/replaced-att--${currentGeneration}.txt`,
+            }),
+          ])),
+        },
+        { path: `attachments/replaced-att--${oldGeneration}.txt`, text: 'old' },
+        { path: `attachments/replaced-att--${currentGeneration}.txt`, text: 'new' },
+      ]);
+
+      const items = await context.getService().extractAttachmentsFromZip(zipData, new Map());
+
+      expect(items.map(item => item.taskId)).toEqual(['task-old', 'task-current']);
+      expect(await items[0]!.data!.text()).toBe('old');
+      expect(await items[1]!.data!.text()).toBe('new');
+    });
+
+    it('keeps a legacy id and a generated id that only looks like a generation suffix distinct', async () => {
+      const zipData = createStoredZip([
+        {
+          path: 'manifest.json',
+          text: JSON.stringify(manifestWith([
+            manifestAttachment({
+              id: 'legacy-att',
+              taskIds: ['task-legacy'],
+              projectIds: ['project-1'],
+              size: 6,
+              bundlePath: 'attachments/legacy-att.txt',
+            }),
+            manifestAttachment({
+              id: 'legacy-att--ffffffff-ffff-4fff-8fff-ffffffffffff',
+              taskIds: ['task-generated'],
+              projectIds: ['project-1'],
+              size: 9,
+              bundlePath: 'attachments/legacy-att--ffffffff-ffff-4fff-8fff-ffffffffffff.txt',
+            }),
+          ])),
+        },
+        { path: 'attachments/legacy-att.txt', text: 'legacy' },
+        { path: 'attachments/legacy-att--ffffffff-ffff-4fff-8fff-ffffffffffff.txt', text: 'generated' },
+      ]);
+
+      const items = await context.getService().extractAttachmentsFromZip(zipData, new Map());
+
+      expect(items.map(item => item.metadata.id)).toEqual([
+        'legacy-att',
+        'legacy-att--ffffffff-ffff-4fff-8fff-ffffffffffff',
+      ]);
+      expect(await items[0]!.data!.text()).toBe('legacy');
+      expect(await items[1]!.data!.text()).toBe('generated');
+    });
+
     it('无 manifest 时应回退 taskAttachmentMap 路径匹配', async () => {
       const zipData = createStoredZip([
         { path: 'attachments/task-1/att-1.txt', text: 'fallback' },

@@ -20,6 +20,11 @@ import {
   type DataSafetyRetryQueueItem,
 } from './data-safety-package';
 import {
+  assertLegacyActionReviewOwnerEnvelope,
+  captureLegacyActionReviewForOwner,
+  type LegacyActionReviewOwnerEnvelope,
+} from './legacy-action-review-backup.helpers';
+import {
   buildOfflineCommandDataSafetyPackage,
   extractOfflineCommandStoreExportForRestore,
   hasEmbeddedOfflineCommandStoreExport,
@@ -89,6 +94,12 @@ export interface IndexedDbDataSafetyExportOptions {
   app: DataSafetyAppSnapshot;
   retryQueue?: DataSafetyRetryQueueItem[];
   legacyRetryReview?: NonNullable<DataSafetyLocalStateSnapshot['legacyRetryReview']>;
+  /**
+   * Owner-bound ActionQueue review envelope already captured by the caller. When omitted the
+   * exporter captures it internally after all async IndexedDB reads, so export can never silently
+   * drop owner review/archive evidence.
+   */
+  legacyActionReview?: LegacyActionReviewOwnerEnvelope;
   actionQueue?: DataSafetyQueuedAction[];
   deadLetters?: DataSafetyDeadLetterItem[];
   conflicts?: unknown[];
@@ -191,10 +202,18 @@ export async function exportDataSafetyPackageFromIndexedDb(
     options.ownerUserId,
   );
 
+  // Capture only after every async IndexedDB read: the scan must reflect one stable local-storage
+  // image, and capture failure must reject the export rather than produce a complete-looking package.
+  if (options.legacyActionReview !== undefined) {
+    assertLegacyActionReviewOwnerEnvelope(options.legacyActionReview, options.ownerUserId);
+  }
+  const legacyActionReview = options.legacyActionReview
+    ?? captureLegacyActionReviewForOwner(options.ownerUserId);
+
   return buildDataSafetyExportPackageFromRows(
     { projects, tasks, connections, syncCursors, meta },
     { retryQueue, actionQueue, deadLetters, focusConflictArchives, localMutationRecovery },
-    { ...options, offlineSnapshots },
+    { ...options, offlineSnapshots, legacyActionReview },
     offlineCommandStoreExport,
   );
 }
@@ -255,6 +274,9 @@ function buildDataSafetyExportPackageFromRows(
   const localState = {
     retryQueue: queues.retryQueue,
     legacyRetryReview: options.legacyRetryReview ?? [],
+    ...(options.legacyActionReview === undefined
+      ? {}
+      : { legacyActionReview: options.legacyActionReview }),
     actionQueue: queues.actionQueue,
     deadLetters: queues.deadLetters,
     focusConflictArchives: queues.focusConflictArchives,
@@ -376,7 +398,7 @@ async function executeDataSafetyRestore(
     if (!await markerHeartbeat.verifyOwnership()) {
       throw new DataSafetyRestoreMarkerOwnershipLostError();
     }
-    await restoreLocalState(pkg, localStateRollbackSnapshot.retryQueueRestoreItems);
+    await restoreLocalState(pkg, localStateRollbackSnapshot.retryQueueRestoreItems, markerHeartbeat.hasOwnership);
     if (hasEmbeddedOfflineCommandStoreExport(pkg)) {
       await restoreOfflineCommandStoreFromPackage(pkg);
     }
@@ -500,6 +522,9 @@ async function rollbackFailedRestore(
   }
   const errors = [restoreFailure];
   try {
+    if (markerHeartbeat && !await markerHeartbeat.verifyOwnership()) {
+      throw new Error('data-safety restore marker ownership lost before local-state rollback');
+    }
     await restoreLocalStateSnapshot(
       pkg.ownerUserId,
       localStateRollbackSnapshot,

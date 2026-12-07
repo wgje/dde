@@ -129,6 +129,19 @@ describe('task structure operation manifest adapter', () => {
     expect(recovery.restorePlan.localStructureRevisions).toEqual({ [parentId]: '1' });
   });
 
+  it('rejects a partial connection preimage instead of treating it as a legacy manifest', () => {
+    const partial = {
+      ...manifestEnvelope(),
+      connection_manifest: [{ connection_id: connectionId.toUpperCase(), pre_deleted_at: postgresDeletedAt }],
+    };
+    expect(() => parseTaskStructureOperationManifest(
+      { status: 'ok', raw: partial },
+      { ...forwardPlan, connectionIds: [connectionId, crypto.randomUUID()] },
+      forwardOperationId,
+      'forward',
+    )).toThrow('structure manifest connection set mismatch');
+  });
+
   it('binds a cross-device restore plan to the manifest post revision', () => {
     const recovery = parseTaskStructureRecoveryManifest(
       { status: 'ok', raw: manifestEnvelope() }, projectId, parentId,

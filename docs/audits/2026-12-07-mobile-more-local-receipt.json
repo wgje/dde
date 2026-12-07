@@ -1,0 +1,90 @@
+{
+  "schemaVersion": 1,
+  "recordedAt": "2026-12-07T08:00:49.885Z",
+  "scope": "Mobile More disclosure preserving original colors, outlines and drag controller",
+  "files": [
+    {
+      "path": "src/app/features/flow/components/flow-task-detail.component.ts",
+      "sha256": "9fbc97636287b9835ae0b5d01759740b7038b9b2aa889811c88b60637dfca18a"
+    },
+    {
+      "path": "src/app/features/flow/components/flow-task-detail.component.html",
+      "sha256": "9fe5df9db4b9651a1135500fc52343fe917a1998e32e31e1ba258c31d6205e5b"
+    },
+    {
+      "path": "src/app/dev-preview/demo-flow-detail-preview.component.ts",
+      "sha256": "2d2765eb93ee6dbbcfe7c1572d661f79d60c7df0f93169d0c5cfb4d096919480"
+    },
+    {
+      "path": "src/app/dev-preview/demo-flow-detail-preview.component.spec.ts",
+      "sha256": "895fe9b3e55b36a3b8d2c7b4f89a215f6d1f8f883772c12fe264125d9b70cefe"
+    },
+    {
+      "path": "src/app/dev-preview/demo-preview-registry.ts",
+      "sha256": "2b2a503f2b26ac53ec16821ea6302e256b6d0f16d6767c015ab7370ac1c2b918"
+    },
+    {
+      "path": "docs/handbook/02-use-nanoflow/02-flow-view.md",
+      "sha256": "e7824ab69ff35d1f05e17ad729da217d644e8ffacd813238e8b7392f39891020"
+    }
+  ],
+  "backup": "D:/Code/dde-release-safety/mobile-more-1796629919392",
+  "defaultActions": [
+    "complete or undo",
+    "add child",
+    "more"
+  ],
+  "secondaryActions": [
+    "parking planning",
+    "reminder",
+    "add sibling",
+    "archive or restore",
+    "delete with existing confirmation"
+  ],
+  "behavior": [
+    "content-sized expansion",
+    "Escape returns focus",
+    "scope changes reset More",
+    "closing clears nested reminder"
+  ],
+  "verification": {
+    "focused": {
+      "files": 6,
+      "passed": 145,
+      "failed": 0,
+      "log": "tmp/mobile-more-final-tests-20261207.log"
+    },
+    "eslint": {
+      "exit": 0,
+      "warnings": 0,
+      "log": "tmp/mobile-more-final-eslint-20261207.log"
+    },
+    "typecheck": {
+      "exit": 0,
+      "log": "tmp/mobile-more-final-typecheck-20261207.log"
+    },
+    "previewGuard": {
+      "exit": 0,
+      "scenarios": 259,
+      "changedComponents": 2,
+      "log": "tmp/mobile-more-final-preview-guard-20261207.log"
+    },
+    "diffCheck": {
+      "exit": 0
+    },
+    "redEvidence": "tmp/mobile-more-red-20261207.log",
+    "desktopTemplate": "unchanged against preimage",
+    "browser": "NOT_RUN_THIS_REVISION",
+    "physicalPhone": "NOT_OBSERVED"
+  },
+  "previewUrls": {
+    "before": "http://127.0.0.1:4338/#/dev-preview/flow/detail-actions-mobile",
+    "result": "http://127.0.0.1:4338/#/dev-preview/flow/detail-actions-more-mobile",
+    "action": "Click More. Result URL initializes expanded memory fixture; no business action."
+  },
+  "CONTEXT7": "N/A local component and template",
+  "productionWrites": 0,
+  "productionProof": false,
+  "release": "LOCAL_UNCOMMITTED_NOT_DEPLOYED",
+  "supersedes": "Latest user request supersedes earlier no-more decision; previous receipts remain historical"
+}

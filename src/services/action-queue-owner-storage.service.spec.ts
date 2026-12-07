@@ -799,6 +799,24 @@ describe('ActionQueueOwnerStorageService', () => {
     expect(restoredRuntime.triggerStorageFailureEscapeMode).not.toHaveBeenCalled();
   });
 
+  it('fails closed when owner dead-letter evidence is malformed before a quarantine merge', async () => {
+    const rawDeadLetter = JSON.stringify([createDeadLetter('legacy-raw-dead-letter')]);
+    const ownerMirror = '{"malformed":"owner-evidence"}';
+    localStorage.setItem(LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY, rawDeadLetter);
+    localStorage.setItem('nanoflow.dead-letter-queue.__legacy_unknown__', ownerMirror);
+    const runtime = createRuntime([]);
+    queueBackupService.restoreDeadLetters.mockResolvedValueOnce(null);
+
+    const outcome = await service.loadCurrentDeadLettersFromStorage(1, 'user-a', () => 1, runtime);
+
+    expect(outcome).toBe('failed');
+    expect(localStorage.getItem(LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY)).toBe(rawDeadLetter);
+    expect(localStorage.getItem('nanoflow.dead-letter-queue.__legacy_unknown__')).toBe(ownerMirror);
+    expect(runtime.freezeQueueWrites).toHaveBeenCalledWith('storage_failure');
+    expect(runtime.triggerStorageFailureEscapeMode).toHaveBeenCalled();
+    expect(queueBackupService.backupDeadLetters).not.toHaveBeenCalled();
+  });
+
   it('recovers dead letters from IndexedDB when localStorage.getItem throws instead of freezing as corrupt', async () => {
     const durableDeadLetter = createDeadLetter('local-dead-letter-read-denied');
     const restoredRuntime = createRuntime([]);

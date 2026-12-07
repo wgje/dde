@@ -4,6 +4,7 @@ import {
   collectLegacyRetryReviewQueueIdentityOverlapErrors,
   collectLegacyRetryReviewValidationErrors,
 } from './legacy-retry-review-backup.helpers';
+import { assertLegacyActionReviewOwnerEnvelope } from './legacy-action-review-backup.helpers';
 import {
   collectPendingSnapshotJournalValidationErrors,
   collectPendingSnapshotRestoreValidationErrors,
@@ -90,6 +91,7 @@ function validateDataSafetyLocalState(
       value['legacyRetryReview'],
     ));
   }
+  validateDataSafetyLegacyActionReview(value['legacyActionReview'], errors, ownerUserId);
   validateDataSafetyActionQueue(value['actionQueue'], errors);
   validateArray(value, 'deadLetters', errors);
   if (value['focusConflictArchives'] !== undefined && value['focusConflictArchives'] !== null) {
@@ -102,6 +104,20 @@ function validateDataSafetyLocalState(
   }
   validateArray(value, 'conflicts', errors);
   validateDataSafetyPendingSnapshots(value['offlineSnapshots'], ownerUserId, errors);
+}
+
+
+function validateDataSafetyLegacyActionReview(value: unknown, errors: string[], ownerUserId: unknown): void {
+  if (value === undefined) return;
+  try {
+    if (typeof ownerUserId !== 'string' || ownerUserId.length === 0) {
+      errors.push('localState.legacyActionReview requires package ownerUserId');
+      return;
+    }
+    assertLegacyActionReviewOwnerEnvelope(value, ownerUserId);
+  } catch (error) {
+    errors.push(`localState.legacyActionReview is invalid: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 function validateDataSafetyActionQueue(value: unknown, errors: string[]): void {
@@ -240,6 +256,15 @@ function validateDataSafetyIntegrity(value: unknown, localState: unknown, errors
   if (typeof value['checksum'] !== 'string') {
     errors.push('integrity.checksum is required');
   }
+  if (isRecord(localState) && localState['legacyActionReview'] !== undefined) {
+    const tableCounts = value['tableCounts'];
+    const review = localState['legacyActionReview'];
+    const count = isRecord(review) && Array.isArray(review['snapshots']) ? review['snapshots'].length : -1;
+    if (count < 0 || count > 0 && (!isRecord(tableCounts) || tableCounts['legacyActionReview'] !== count)) {
+      errors.push('integrity.tableCounts.legacyActionReview must match localState.legacyActionReview');
+    }
+  }
+
   if (isRecord(localState) && localState['legacyRetryReview'] !== undefined) {
     const tableCounts = value['tableCounts'];
     const reviewItems = localState['legacyRetryReview'];

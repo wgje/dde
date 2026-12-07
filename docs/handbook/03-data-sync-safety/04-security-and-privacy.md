@@ -218,3 +218,7 @@ Markdown 的可读性不是信任背书。一个看起来像项目链接的文�
 ## 清理 checkpoint 失败时的保护（2026-11-29）
 
 附件维护任务无法保存扫描 checkpoint 时会返回可重试错误，不会伪报成功或推进扫描游标；待处理对象和任务元数据保持可恢复。
+
+## 2026-12-07 备份中的 ActionQueue 遗留证据
+
+数据安全包的 `localState.legacyActionReview` 只保存与包 owner 绑定的原始 review/归档证据；unknown/global 材料只通过独立的 `legacyActionReviewDeviceRecovery` 做设备级排查，不能混入账号数据包。校验必须同时满足 owner、键类型、原始字节和 absence receipt；恢复只合并保留的同 ID 版本，不自动重放旧动作。导出或恢复时不要手工剥离该字段，也不要把它转换成当前待同步队列。

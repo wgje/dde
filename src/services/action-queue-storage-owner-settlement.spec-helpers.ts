@@ -553,7 +553,7 @@ export function registerActionQueueStorageOwnerSettlementSpecs(
 
       expect(context.getService().deadLetterQueue()).toEqual([]);
       expect(localStorage.getItem(`${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.user-a`)).toBeNull();
-      expect(localStorage.getItem(LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY)).toBeNull();
+      expect(localStorage.getItem(LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY)).toContain('legacy-global-dead-letter');
     });
 
     it('loadDeadLetterFromStorage should quarantine legacy global dead-letter even for local-user', () => {
@@ -569,7 +569,7 @@ export function registerActionQueueStorageOwnerSettlementSpecs(
 
       expect(context.getService().deadLetterQueue()).toEqual([]);
       expect(localStorage.getItem(`${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.${AUTH_CONFIG.LOCAL_MODE_USER_ID}`)).toBeNull();
-      expect(localStorage.getItem(LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY)).toBeNull();
+      expect(localStorage.getItem(LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY)).toContain('legacy-local-dead-letter');
     });
 
     it('restoreDeadLettersFromBackupItems should merge owner dead letters without duplicating or reviving stale entries', () => {

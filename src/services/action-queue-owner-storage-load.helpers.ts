@@ -15,6 +15,7 @@ import {
 import type { CategoryLogger } from './logger.service';
 import type { ToastService } from './toast.service';
 import type { OwnerStorageRestoreOutcome } from './action-queue-restore-barrier.controller';
+import { LegacyQuarantineFailedError } from './action-queue-owner-storage-legacy-quarantine.helper';
 import {
   filterLocallyRemovedQueuedActions,
   readOwnerQueueRemovalJournal,
@@ -158,6 +159,13 @@ function loadCurrentQueueSnapshotFromStorage(
   try {
     saved = deps.loadScopedOrLegacyStorage(LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY, runtime);
   } catch (error) {
+    if (error instanceof LegacyQuarantineFailedError) {
+      deps.logger.warn('legacy queue quarantine failed; refusing to acknowledge an empty load', { error });
+      return {
+        ...initialResult,
+        corruptLocalSnapshot: buildCorruptQueueSnapshot(restoreOwnerUserId, error, deps),
+      };
+    }
     // Read failures (denied storage, security policy, quota/access errors) are
     // not evidence that the stored JSON is corrupt. Keep the existing runtime
     // and let the durable IndexedDB restore decide recovery.

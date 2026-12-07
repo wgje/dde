@@ -22,25 +22,32 @@ import type { FlowRelationDisplayMode } from '../services/flow-diagram-config.se
     <!-- Share the same navigation template with the drawer: its boundary owns positioning. -->
     <ng-template #mobileNavigation>
       <nav data-testid="flow-mobile-navigation" aria-label="流程图导航" class="flex items-center gap-2">
-        <!-- 侧边栏/项目列表切换按钮 -->
-        <button 
+        <!-- Keep the historical compact face; the transparent button owns the touch target. -->
+        <button
+          type="button"
           (click)="toggleSidebar.emit()"
-          class="theme-toolbar-btn backdrop-blur rounded-lg shadow-sm border min-h-11 min-w-11 justify-center px-2 flex items-center"
+          class="flow-mobile-nav-hit"
+          aria-label="打开项目列表"
           title="打开项目列表">
-          <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16" />
-          </svg>
+          <span class="flow-mobile-nav-face theme-toolbar-btn backdrop-blur rounded-lg shadow-sm border p-1.5 flex items-center">
+            <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" aria-hidden="true" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16" />
+            </svg>
+          </span>
         </button>
-        
-        <!-- 返回文本视图按钮 -->
-        <button 
+
+        <button
+          type="button"
           (click)="goBackToText.emit()"
-          class="theme-toolbar-btn backdrop-blur rounded-lg shadow-sm border min-h-11 min-w-11 justify-center px-2 flex items-center gap-1"
+          class="flow-mobile-nav-hit"
+          aria-label="返回文本视图"
           title="返回文本视图">
-          <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7" />
-          </svg>
-          <span class="text-[10px] font-medium">文本</span>
+          <span class="flow-mobile-nav-face theme-toolbar-btn backdrop-blur rounded-lg shadow-sm border p-1.5 flex items-center gap-1">
+            <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" aria-hidden="true" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7" />
+            </svg>
+            <span class="text-[10px] font-medium">文本</span>
+          </span>
         </button>
       </nav>
     </ng-template>
@@ -292,7 +299,14 @@ import type { FlowRelationDisplayMode } from '../services/flow-diagram-config.se
         <button (click)="cancelLinkMode.emit()" class="ml-2 px-1.5 py-0.5 bg-white/20 rounded hover:bg-white/30 transition-colors">取消</button>
       </div>
     }
-  `
+  `,
+  styles: [`
+    .flow-mobile-nav-hit { display: flex; align-items: center; justify-content: center; min-width: 44px; min-height: 44px; padding: 0; border: 0; border-radius: 8px; background: transparent; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+    .flow-mobile-nav-face { pointer-events: none; }
+    .flow-mobile-nav-hit:active .flow-mobile-nav-face { filter: brightness(.94); }
+    .flow-mobile-nav-hit:focus-visible { outline: none; }
+    .flow-mobile-nav-hit:focus-visible .flow-mobile-nav-face { outline: 2px solid #818cf8; outline-offset: 2px; }
+  `]
 })
 export class FlowToolbarComponent {
   // P2-1 迁移：直接注入子服务

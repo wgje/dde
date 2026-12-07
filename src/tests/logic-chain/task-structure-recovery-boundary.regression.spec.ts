@@ -135,6 +135,56 @@ describe('structure recovery parser, inverse and algorithm boundary', () => {
     if (!plan.ok) expect(plan.reason).toBe('max-depth');
   });
 
+  it('does not accept a sub-millisecond-different connection tombstone as the receipt time', () => {
+    const { project, receipt, rootId, childId } = fixture();
+    const connectionId = crypto.randomUUID();
+    receipt.connections = [{
+      id: connectionId,
+      source: rootId,
+      target: childId,
+      title: 'exact restored relation',
+      updatedAt: '2026-12-06T00:00:00.123100Z',
+    }];
+    receipt.createdAt = '2026-12-06T00:00:00.123900Z';
+    project.connections = [{
+      id: connectionId,
+      source: rootId,
+      target: childId,
+      title: 'exact restored relation',
+      deletedAt: '2026-12-06T00:00:00.123100Z',
+      updatedAt: '2026-12-06T00:00:00.123100Z',
+    }];
+
+    expect(planTaskStructureRecovery(project, receipt)).toMatchObject({
+      ok: false,
+      reason: 'connection-id-collision',
+      connectionIds: [connectionId],
+    });
+  });
+
+  it('accepts the same connection tombstone instant across an equivalent timezone offset', () => {
+    const { project, receipt, rootId, childId } = fixture();
+    const connectionId = crypto.randomUUID();
+    receipt.connections = [{
+      id: connectionId,
+      source: rootId,
+      target: childId,
+      title: 'exact restored relation',
+      updatedAt: '2026-12-06T00:00:00.123100Z',
+    }];
+    receipt.createdAt = '2026-12-05T16:00:00.123100-08:00';
+    project.connections = [{
+      id: connectionId,
+      source: rootId,
+      target: childId,
+      title: 'exact restored relation',
+      deletedAt: '2026-12-06T00:00:00.123100Z',
+      updatedAt: '2026-12-06T00:00:00.123100Z',
+    }];
+
+    expect(planTaskStructureRecovery(project, receipt).ok).toBe(true);
+  });
+
   it('indexes current relation identities once instead of rescanning for every saved relation', () => {
     const { project, receipt, rootId, childId } = fixture();
     let identityReads = 0;

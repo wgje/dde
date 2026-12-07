@@ -1,0 +1,124 @@
+{
+  "schemaVersion": 1,
+  "scope": "Flow mobile task detail handle: tracking, edge resistance, damped return",
+  "recordedAt": "2026-12-07T07:44:28.235944+00:00",
+  "baseHead": "0fef9fd5334801333b45d0091bdcd5979d914c66",
+  "files": [
+    {
+      "path": "src/app/features/flow/components/flow-task-detail.component.ts",
+      "sha256": "55b1ce73fb5a49ca8af6bad3853aac62292067f17c955a2c6ed36a62ed8f214f"
+    },
+    {
+      "path": "src/app/features/flow/components/flow-task-detail.component.html",
+      "sha256": "00614bd7c59aefcb0c92ca1887a0d69636832e974ec24ec3843b747b4a7dbba8"
+    },
+    {
+      "path": "src/app/features/flow/components/flow-task-detail-resize.controller.ts",
+      "sha256": "65e7413bffb52b3ddfcd2cac6e0e3868c137b9c030541a1002e8330648205ff9"
+    },
+    {
+      "path": "src/app/features/flow/components/flow-task-detail-resize.controller.spec.ts",
+      "sha256": "7313b8d2797ccf1efed70cee23a45f1a9d11cf863dafe8231fd00d50e8bb41ed"
+    },
+    {
+      "path": "src/app/features/flow/components/flow-task-detail-drawer-height.spec-helpers.ts",
+      "sha256": "8c73b57b1b03b86d0eceb0af8e55e0efc465c8621aea4ec8d8ab5cfb803fec52"
+    },
+    {
+      "path": "src/app/dev-preview/demo-flow-detail-preview.component.ts",
+      "sha256": "7f69afb05f21d609d122e4177c0e8e475ceced99ac63a8fc17640f8fd5413bda"
+    },
+    {
+      "path": "src/app/dev-preview/demo-flow-detail-preview.component.spec.ts",
+      "sha256": "ae4874f1cf5777c95e5855a70e310ba74997b244dfdf0ed2caa68bb68cd8525a"
+    },
+    {
+      "path": "src/app/dev-preview/demo-preview-registry.ts",
+      "sha256": "0a111c207fae94085c0f05fbf4719c805bf82621c4ef2188cd9e7ba49a1fcdf3"
+    },
+    {
+      "path": "docs/handbook/02-use-nanoflow/02-flow-view.md",
+      "sha256": "d0492bbdb1f14bce3d50aad58656e1d43b89e0f571e43d49f5c88cccb9ced82f"
+    },
+    {
+      "path": "docs/context7/feature-workflows.md",
+      "sha256": "228c7bd853d76dd7bd83360e2632b7334063077e20fb2b3da50e345cfbb2cf36"
+    }
+  ],
+  "rootCauses": [
+    "height:auto with cap alone did not follow outward drag",
+    "100ms transition retargeted on every move",
+    "first pointer sample won each frame instead of the latest sample",
+    "hard boundary clamp had no presentation-only resistance",
+    "component host had zero height; containing block must own limits",
+    "summing child boxes missed collapsed/descendant margin geometry"
+  ],
+  "implementation": [
+    "Transient pixel height only during interaction, intrinsic auto sizing at rest",
+    "Newest sample per rAF; final pending move flushed on release",
+    "Bounded rational rubber-band curve and critically damped return",
+    "Only clamped vh reaches parent; final pixel height held through parent frame publication",
+    "Actual containing block/content geometry; content padding counted once",
+    "Cancel on owner/task/open/mobile scope change, blur, resize/visualViewport resize, hidden document, multitouch, missing mouseup, destroy",
+    "Lifecycle cancellation remains installed through rebound",
+    "No false-to-true active notification on regrab; inverse resistance preserves continuity",
+    "Original UI colors/borders/action handlers remain"
+  ],
+  "tests": {
+    "focused": {
+      "log": "tmp/mobile-drawer-motion-terminal-tests-20261207.log",
+      "files": 6,
+      "passed": 140,
+      "failed": 0
+    },
+    "eslint": {
+      "log": "tmp/mobile-drawer-motion-terminal-eslint-20261207.log",
+      "status": "PASS"
+    },
+    "typecheck": {
+      "log": "tmp/mobile-drawer-motion-terminal-typecheck-20261207.log",
+      "status": "PASS"
+    },
+    "previewGuard": {
+      "log": "tmp/mobile-drawer-motion-terminal-preview-guard-20261207.log",
+      "status": "PASS"
+    },
+    "diffCheck": "PASS (session 38009 exit 0)"
+  },
+  "browser": {
+    "tool": "Ego Lite",
+    "spaceId": 20,
+    "realComponentWidth": 390,
+    "normalMouseStartHeight": 233.6875,
+    "normalMouseAfter60pxUp": 173.6875,
+    "overpull300pxHeight": 275.0625,
+    "releaseHeight": 233.6875,
+    "restHeightMode": "auto",
+    "navigationGapPx": 3,
+    "nativeTouchStartHeight": 233.6875,
+    "nativeTouchAfter50pxUp": 183.6875,
+    "nativeTouchLog": "tmp/mobile-drawer-motion-browser-03.log",
+    "animatedReturnLog": "tmp/mobile-drawer-motion-browser-04.log",
+    "finalCoreMotionLog": "tmp/mobile-drawer-motion-browser-07-final.log",
+    "longContentLog": "tmp/mobile-drawer-motion-browser-05.log",
+    "sampledAnimatedReturn": "monotonic >40 frames; follows reduced-motion preference",
+    "note": "Core browser verification predates final lifecycle-listener-only patch; that patch has focused tests",
+    "physicalPhone": "NOT_OBSERVED"
+  },
+  "review": {
+    "agent": "migration_110_controlled",
+    "firstFindings": "2P2/1P3 addressed; two followup coverage comments addressed by test rename and rebound cancellation tests",
+    "followupResult": "No new P1/P2 on reviewed source",
+    "finalLifecyclePatch": "root regression coverage after reviewer final"
+  },
+  "previewUrls": {
+    "before": "http://127.0.0.1:4338/#/dev-preview/flow/detail-drag-mobile",
+    "result": "http://127.0.0.1:4338/#/dev-preview/flow/detail-drag-released-mobile",
+    "action": "Drag bottom handle within range, beyond edge, then release. Result URL initializes a resting fixture; does not perform gesture."
+  },
+  "CONTEXT7": "N/A local component/controller change",
+  "productionWrites": 0,
+  "productionProof": false,
+  "release": "HOLD_LOCAL_UNCOMMITTED",
+  "rollback": "D:/Code/dde-release-safety/drawer-motion-1796627512798; preserve other concurrent writes"
+}

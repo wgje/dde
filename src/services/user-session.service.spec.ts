@@ -655,21 +655,112 @@ describe('UserSessionService', () => {
       expect(sessionStorage.getItem('nanoflow.optimistic-snapshot')).toBeNull();
     });
 
-    it('应清理 action queue 持久化键', async () => {
-      localStorage.setItem('nanoflow.action-queue', JSON.stringify([{ id: 'q-1' }]));
-      localStorage.setItem('nanoflow.dead-letter-queue', JSON.stringify([{ id: 'd-1' }]));
+    it('verified-absent preflight 允许原 cleanup 全链路执行', async () => {
       localStorage.setItem('nanoflow.local-connection-tombstones', JSON.stringify([{ id: 'conn-1' }]));
+      sessionStorage.setItem('nanoflow.undo-history', 'sensitive');
 
       await service.clearAllLocalData();
 
-      expect(localStorage.getItem('nanoflow.action-queue')).toBeNull();
-      expect(localStorage.getItem('nanoflow.dead-letter-queue')).toBeNull();
+      expect(mockDockSnapshotPersistence['discardPendingPersist']).toHaveBeenCalled();
+      expect(mockProjectState['clearData']).toHaveBeenCalled();
+      expect(mockActionQueue['clearQueueForFullWipe']).toHaveBeenCalled();
+      expect(mockActionQueue['clearDeadLetterQueue']).toHaveBeenCalled();
+      expect(mockRetryQueue['clear']).toHaveBeenCalled();
+      expect(mockConflictStorage['clearAllFallbackStorage']).toHaveBeenCalled();
+      expect((service as unknown as { clearIndexedDB: ReturnType<typeof vi.fn> }).clearIndexedDB)
+        .toHaveBeenCalled();
+      expect(localStorage.getItem('nanoflow.local-connection-tombstones')).toBeNull();
+      expect(sessionStorage.getItem('nanoflow.undo-history')).toBeNull();
+    });
+
+    it('preflight 允许空数组并保留受保护 ActionQueue 键，同时清理 owner-scoped 队列', async () => {
+      localStorage.setItem('nanoflow.action-queue', '[]');
+      localStorage.setItem('nanoflow.dead-letter-queue', '[]');
+      localStorage.setItem('nanoflow.action-queue.legacy-review.__legacy_unknown__', '[]');
+      localStorage.setItem('nanoflow.action-queue.legacy-review-archive.__legacy_unknown__', '[]');
+      localStorage.setItem('nanoflow.action-queue.user-123', JSON.stringify([{ id: 'q-1' }]));
+      localStorage.setItem('nanoflow.dead-letter-queue.user-123', JSON.stringify([{ id: 'd-1' }]));
+      localStorage.setItem('nanoflow.local-connection-tombstones', JSON.stringify([{ id: 'conn-1' }]));
+
+      await service.clearAllLocalData('user-123');
+
+      expect(localStorage.getItem('nanoflow.action-queue')).toBe('[]');
+      expect(localStorage.getItem('nanoflow.dead-letter-queue')).toBe('[]');
+      expect(localStorage.getItem('nanoflow.action-queue.legacy-review.__legacy_unknown__')).toBe('[]');
+      expect(localStorage.getItem('nanoflow.action-queue.legacy-review-archive.__legacy_unknown__')).toBe('[]');
+      expect(localStorage.getItem('nanoflow.action-queue.user-123')).toBeNull();
+      expect(localStorage.getItem('nanoflow.dead-letter-queue.user-123')).toBeNull();
       expect(localStorage.getItem('nanoflow.local-connection-tombstones')).toBeNull();
       expect(mockActionQueue['clearQueueForFullWipe']).toHaveBeenCalled();
       expect(mockActionQueue['clearQueue']).not.toHaveBeenCalled();
       expect(mockActionQueue['clearDeadLetterQueue']).toHaveBeenCalled();
       expect(mockRetryQueue['clear']).toHaveBeenCalled();
       expect(mockRetryQueue['closeStorageConnections']).toHaveBeenCalled();
+    });
+
+    it('受保护 ActionQueue 证据会在任何清理副作用前阻断 full wipe', async () => {
+      const protectedKey = 'nanoflow.action-queue.legacy-review.user-999';
+      localStorage.setItem(protectedKey, JSON.stringify([{ action: { id: 'legacy-review' } }]));
+      localStorage.setItem('nanoflow.local-connection-tombstones', JSON.stringify([{ id: 'conn-1' }]));
+      sessionStorage.setItem('nanoflow.undo-history', 'sensitive');
+
+      await expect(service.clearAllLocalData('user-123')).rejects.toMatchObject({
+        code: 'ACTION_QUEUE_REVIEW_WIPE_BLOCKED',
+        reason: 'evidence_present',
+        keys: [protectedKey],
+      });
+
+      expect(mockDockSnapshotPersistence['discardPendingPersist']).not.toHaveBeenCalled();
+      expect(mockProjectState['clearData']).not.toHaveBeenCalled();
+      expect(mockUiState['clearAllState']).not.toHaveBeenCalled();
+      expect(mockActionQueue['clearQueueForFullWipe']).not.toHaveBeenCalled();
+      expect(mockActionQueue['clearDeadLetterQueue']).not.toHaveBeenCalled();
+      expect(mockRetryQueue['clear']).not.toHaveBeenCalled();
+      expect(mockConflictStorage['clearAllFallbackStorage']).not.toHaveBeenCalled();
+      expect((service as unknown as { clearIndexedDB: ReturnType<typeof vi.fn> }).clearIndexedDB)
+        .not.toHaveBeenCalled();
+      expect(localStorage.getItem(protectedKey)).not.toBeNull();
+      expect(localStorage.getItem('nanoflow.local-connection-tombstones')).not.toBeNull();
+      expect(sessionStorage.getItem('nanoflow.undo-history')).toBe('sensitive');
+    });
+
+    it('preflight 后跨 realm 写入的非空证据不会被删除，并在 Layer-1 末端报告 failure', async () => {
+      const lateKey = 'nanoflow.action-queue.legacy-review-archive.user-999';
+      const discard = mockDockSnapshotPersistence['discardPendingPersist'] as ReturnType<typeof vi.fn>;
+      discard.mockImplementation(async () => {
+        localStorage.setItem(lateKey, JSON.stringify([{ storageKey: 'late', rawValue: '[]' }]));
+      });
+
+      await expect(service.clearAllLocalData()).rejects.toMatchObject({
+        code: 'ACTION_QUEUE_REVIEW_WIPE_BLOCKED',
+        reason: 'evidence_present',
+        keys: [lateKey],
+      });
+
+      expect(localStorage.getItem(lateKey)).not.toBeNull();
+      expect(mockActionQueue['clearQueueForFullWipe']).toHaveBeenCalled();
+      expect(mockConflictStorage['clearAllFallbackStorage']).not.toHaveBeenCalled();
+      expect((service as unknown as { clearIndexedDB: ReturnType<typeof vi.fn> }).clearIndexedDB)
+        .not.toHaveBeenCalled();
+    });
+
+    it('清理末端出现新证据时报告 failure，不记录 fullwipe 完成', async () => {
+      const lateKey = 'nanoflow.action-queue.legacy-review-archive.__legacy_unknown__';
+      const clearIndexedDBSpy = (service as unknown as { clearIndexedDB: ReturnType<typeof vi.fn> }).clearIndexedDB;
+      clearIndexedDBSpy.mockImplementation(async () => {
+        localStorage.setItem(lateKey, JSON.stringify([{ storageKey: 'late', rawValue: '[]' }]));
+        return true;
+      });
+
+      await expect(service.clearAllLocalData()).rejects.toMatchObject({
+        code: 'ACTION_QUEUE_REVIEW_WIPE_BLOCKED',
+        reason: 'evidence_present',
+        keys: [lateKey],
+      });
+
+      expect(mockLoggerCategory.info).toHaveBeenCalledWith('执行完整的本地数据清理', { userId: undefined });
+      expect(mockLoggerCategory.info).not.toHaveBeenCalledWith('本地数据清理完成');
+      expect(localStorage.getItem(lateKey)).not.toBeNull();
     });
 
     it('应清理用户偏好前缀键', async () => {

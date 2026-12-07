@@ -1,6 +1,7 @@
 import type { ProjectConflictResolutionSettlementInput } from './project-conflict-resolution-settlement.helpers';
 import { filterArchivedFocusActions, filterArchivedFocusDeadLetters } from './focus-conflict-archive-queue.helpers';
 import { readFocusArchiveRestoredDeadLetters, readFocusConflictArchiveBackupRecord } from './focus-conflict-archive-backup.helpers';
+import { captureLegacyActionReviewDeviceRecovery, captureLegacyActionReviewForOwner } from './legacy-action-review-backup.helpers';
 import { LocalBackupUiRestoreOwnershipLostError } from './local-backup-ui-restore-stage-protocol';
 /**
  * ActionQueueStorageService — 操作队列存储与辅助服务
@@ -1200,11 +1201,23 @@ export class ActionQueueStorageService {
    * 用于队列冻结时用户手动下载备份
    */
   exportPendingActionsAsJson(): string {
+    const ownerUserId = this.getCurrentOwnerUserId();
+    const legacyActionReview = captureLegacyActionReviewForOwner(ownerUserId);
+    const legacyActionReviewDeviceRecovery = captureLegacyActionReviewDeviceRecovery();
     return buildActionQueueEscapeExportJson({
       pendingActions: this.ctx.pendingActions(),
       deadLetterQueue: this.deadLetterQueue(),
       frozenState: this.queueFrozen(),
       freezeReason: this.queueFreezeReason(),
+      ownerUserId,
+      legacyActionReview,
+      legacyActionReviewDeviceRecovery,
+      legacyActionReviewCoverage: legacyActionReview.foreignEvidenceCount > 0
+        || legacyActionReviewDeviceRecovery.foreignEvidenceCount > 0
+        ? 'incomplete'
+        : legacyActionReview.verifiedAbsent && legacyActionReviewDeviceRecovery.verifiedAbsent
+          ? 'verified-absent'
+          : 'captured',
     });
   }
 
@@ -1228,6 +1241,20 @@ export class ActionQueueStorageService {
       // Queue evidence remains exportable, but the payload must say the
       // review/conflict material could not be captured completely.
       this.logger.warn('待核对记录或冲突证据读取失败，队列导出会明确标记覆盖范围受限', { error });
+      input.legacyActionReviewCoverage = 'incomplete';
+    }
+    try {
+      input.legacyActionReview = captureLegacyActionReviewForOwner(ownerUserId);
+      input.legacyActionReviewDeviceRecovery = captureLegacyActionReviewDeviceRecovery();
+      input.legacyActionReviewCoverage = input.legacyActionReview.foreignEvidenceCount > 0
+        || input.legacyActionReviewDeviceRecovery.foreignEvidenceCount > 0
+        ? 'incomplete'
+        : input.legacyActionReview.verifiedAbsent && input.legacyActionReviewDeviceRecovery.verifiedAbsent
+          ? 'verified-absent'
+          : 'captured';
+    } catch (error) {
+      input.legacyActionReviewCoverage = 'incomplete';
+      this.logger.warn('legacy ActionQueue review evidence capture failed; export marked incomplete', { error });
     }
     try {
       input.focusConflictArchives = await readFocusConflictArchiveBackupRecord(ownerUserId);

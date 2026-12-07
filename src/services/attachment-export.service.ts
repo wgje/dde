@@ -17,6 +17,7 @@ import {
   createSimpleZip,
   calculateAttachmentSha256,
   generateAttachmentBundlePath,
+  isValidAttachmentStorageGeneration,
   summarizeAttachmentDownloadResults,
   ZipFileEntry,
 } from './attachment-export.helpers';
@@ -262,13 +263,14 @@ export class AttachmentExportService {
     task: Task,
     attachment: Attachment,
   ): void {
-    const existing = attachmentMap.get(attachment.id);
+    const identity = buildAttachmentManifestIdentity(attachment);
+    const existing = attachmentMap.get(identity);
     if (existing) {
       appendAttachmentManifestReference(existing, task.id, projectId);
       return;
     }
 
-    attachmentMap.set(attachment.id, this.createAttachmentManifest(projectId, task.id, attachment));
+    attachmentMap.set(identity, this.createAttachmentManifest(projectId, task.id, attachment));
   }
 
   private createAttachmentManifest(
@@ -581,4 +583,12 @@ export class AttachmentExportService {
       currentItem,
     }));
   }
+}
+
+function buildAttachmentManifestIdentity(attachment: Attachment): string {
+  const generation = attachment.storageGeneration;
+  if (generation !== undefined && !isValidAttachmentStorageGeneration(generation)) {
+    throw new Error('Invalid attachment storage generation; export refused');
+  }
+  return JSON.stringify([attachment.id, generation ?? null]);
 }

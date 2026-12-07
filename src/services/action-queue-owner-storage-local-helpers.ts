@@ -1,4 +1,3 @@
-import { AUTH_CONFIG } from '../config/auth.config';
 import type { DeadLetterItem, QueuedAction } from './action-queue.types';
 import { getAccessibleLocalStorage, LOCAL_QUEUE_CONFIG } from './action-queue-storage.helpers';
 import type { QueueSnapshot } from './action-queue-owner-storage.types';
@@ -24,10 +23,10 @@ export interface ActionQueueOwnerScopedStorageOptions {
   logger: ActionQueueOwnerStorageLocalLogger;
 }
 
-export function clearLegacyGlobalStorageForLocalOwner(ownerUserId: string, baseKey: string): void {
-  if (ownerUserId === AUTH_CONFIG.LOCAL_MODE_USER_ID) {
-    localStorage.removeItem(baseKey);
-  }
+export function clearLegacyGlobalStorageForLocalOwner(_ownerUserId: string, _baseKey: string): void {
+  // The legacy global key is read-only evidence. It is never removed here:
+  // a read-before-remove across realms is not an atomic compare-and-swap, and
+  // another client may have replaced the raw bytes after this caller read them.
 }
 
 export function writeOwnerScopedLocalStorageValue(
@@ -65,8 +64,6 @@ export function readOwnerQueueSnapshotFromLocalStorage(
   try {
     scopedValue = storage.getItem(storageKey);
   } catch (error) {
-    // Storage access/security/quota failures are not corrupt JSON evidence.
-    // Do not manufacture a corrupt snapshot: durable IndexedDB remains authoritative.
     warnLocalStorageReadFailure(options, '读取 owner-scoped 队列存储失败，尝试 IndexedDB 备份恢复', {
       ownerUserId: options.ownerUserId,
       storageKey,
@@ -91,10 +88,7 @@ export function readOwnerQueueSnapshotFromLocalStorage(
     }
     return {
       found: true,
-      queue: filterLocallyRemovedQueuedActions(
-        normalizeQueueForOutbox(queue),
-        removedActionIdentities,
-      ),
+      queue: filterLocallyRemovedQueuedActions(normalizeQueueForOutbox(queue), removedActionIdentities),
       removedActionIdentities,
       storageKey,
     };
@@ -111,8 +105,29 @@ export function readOwnerQueueSnapshotFromLocalStorage(
 export function readOwnerDeadLetterSnapshotFromLocalStorage(
   options: ActionQueueOwnerScopedStorageOptions,
 ): DeadLetterItem[] {
+  return readOwnerDeadLetterSnapshot(options, false);
+}
+
+/**
+ * Evidence merges must never substitute [] for an unreadable or malformed
+ * owner mirror. Restore callers retain their legacy best-effort view by using
+ * the non-strict reader.
+ */
+export function readOwnerDeadLetterSnapshotStrictForEvidence(
+  options: ActionQueueOwnerScopedStorageOptions,
+): DeadLetterItem[] {
+  return readOwnerDeadLetterSnapshot(options, true);
+}
+
+function readOwnerDeadLetterSnapshot(
+  options: ActionQueueOwnerScopedStorageOptions,
+  strict: boolean,
+): DeadLetterItem[] {
   const storage = getAccessibleLocalStorage();
-  if (!storage) return [];
+  if (!storage) {
+    if (strict) throw new Error('owner-scoped dead-letter storage is unavailable');
+    return [];
+  }
 
   let scopedValue: string | null;
   try {
@@ -120,9 +135,9 @@ export function readOwnerDeadLetterSnapshotFromLocalStorage(
       options.getScopedStorageKey(LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY, options.ownerUserId),
     );
   } catch (error) {
-    // This helper is also used by merge/export callers outside the restore
-    // coordinator. Returning an empty local view is safer than throwing and
-    // does not label malformed data; the durable copy remains authoritative.
+    if (strict) {
+      throw new Error(`owner-scoped dead-letter snapshot is unreadable: ${formatLocalStorageError(error)}`);
+    }
     warnLocalStorageReadFailure(options, '读取 owner-scoped dead-letter 存储失败，按空本地视图处理', {
       ownerUserId: options.ownerUserId,
       error,
@@ -134,15 +149,25 @@ export function readOwnerDeadLetterSnapshotFromLocalStorage(
   }
 
   try {
-    const queue = JSON.parse(scopedValue) as DeadLetterItem[];
-    return Array.isArray(queue) ? queue : [];
+    const queue = JSON.parse(scopedValue) as unknown;
+    if (!Array.isArray(queue)) {
+      throw new Error('owner-scoped dead-letter snapshot is not an array');
+    }
+    return queue as DeadLetterItem[];
   } catch (error) {
-    warnLocalStorageReadFailure(options, '读取 owner-scoped dead-letter 失败，按空队列处理', {
+    warnLocalStorageReadFailure(options, '读取 owner-scoped dead-letter 失败，原始镜像保留不覆盖', {
       ownerUserId: options.ownerUserId,
       error,
     });
+    if (strict) {
+      throw new Error(`owner-scoped dead-letter snapshot is malformed: ${formatLocalStorageError(error)}`);
+    }
     return [];
   }
+}
+
+function formatLocalStorageError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function warnLocalStorageReadFailure(

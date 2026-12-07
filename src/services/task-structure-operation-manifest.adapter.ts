@@ -3,6 +3,7 @@ import {
   structureValuesEqual,
   type TaskStructureKeepChildrenPlan,
   type TaskStructurePlanValues,
+  type TaskStructureRestoreConnection,
   type TaskStructureRestorePlan,
 } from './task-structure-keep-children-plan';
 import {
@@ -105,6 +106,10 @@ export function parseTaskStructureRecoveryManifest(
       post: structureValuesFromManifestMember(member, 'pre'),
     };
   });
+  const rawConnections = requireArray(body['connection_manifest'], 'structure recovery connection set mismatch');
+  const connectionIds = rawConnections.map(raw =>
+    assertCanonicalUuid(requireRecord(raw, 'malformed structure recovery connection')['connection_id'], 'connectionId'));
+  const connections = parseRestoreConnections(rawConnections);
   const restorePlan: TaskStructureRestorePlan = {
     version: 1,
     kind: 'keep-children-restore',
@@ -112,8 +117,8 @@ export function parseTaskStructureRecoveryManifest(
     deletedTaskId: assertCanonicalUuid(body['deleted_task_id'], 'deletedTaskId'),
     operationId,
     members,
-    connectionIds: requireArray(body['connection_manifest'], 'structure recovery connection set mismatch')
-      .map(raw => assertCanonicalUuid(requireRecord(raw, 'malformed structure recovery connection')['connection_id'], 'connectionId')),
+    connectionIds,
+    ...(connections ? { connections } : {}),
     localStructureRevisions,
   };
   const manifest = parseTaskStructureOperationManifest(result, restorePlan, operationId, 'inverse');
@@ -167,6 +172,23 @@ export function parseTaskStructureOperationManifest(
     restoreOperationId,
     receipt,
   };
+}
+
+function parseRestoreConnections(rawConnections: unknown[]): TaskStructureRestoreConnection[] | null {
+  if (rawConnections.length === 0) return [];
+  const values = rawConnections.map(raw =>
+    requireRecord(raw, 'malformed structure recovery connection')['pre_deleted_at']);
+  if (values.every(value => value === undefined)) return null;
+  if (values.some(value => value !== null && typeof value !== 'string')) {
+    throw new Error('malformed structure recovery connection preimage');
+  }
+  return rawConnections.map(raw => {
+    const connection = requireRecord(raw, 'malformed structure recovery connection');
+    return {
+      id: assertCanonicalUuid(connection['connection_id'], 'connectionId'),
+      deletedAt: nullableTimestamp(connection['pre_deleted_at'], 'connection.preDeletedAt'),
+    };
+  });
 }
 
 function assertManifestMatchesPlan(

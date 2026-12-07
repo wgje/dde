@@ -5,6 +5,12 @@ import { isPersistedQueuedAction } from './action-queue-identity.helpers';
 import type { QueueBackupService } from './queue-backup.service';
 import type { FocusConflictArchiveRecord } from './focus-conflict-archive.helpers';
 import type { DeadLetterItem, QueuedAction } from './action-queue.types';
+import {
+  assertLegacyActionReviewDeviceEnvelope,
+  assertLegacyActionReviewOwnerEnvelope,
+  type LegacyActionReviewDeviceEnvelope,
+  type LegacyActionReviewOwnerEnvelope,
+} from './legacy-action-review-backup.helpers';
 
 export interface ActionQueueEscapeExportInput {
   pendingActions: readonly QueuedAction[];
@@ -17,9 +23,15 @@ export interface ActionQueueEscapeExportInput {
   focusConflictArchiveStatus?: 'captured' | 'unavailable' | 'not-captured';
   /** Owner-scoped legacy review records retained for inspection. */
   legacyRetryReview?: readonly unknown[];
+  /** Owner-bound raw review evidence; never contains unknown/foreign payloads. */
+  legacyActionReview?: LegacyActionReviewOwnerEnvelope;
+  /** Separate device-only recovery material; may contain unknown/global raw and must never become an account package. */
+  legacyActionReviewDeviceRecovery?: LegacyActionReviewDeviceEnvelope;
   /** Owner-scoped durable conflict evidence retained for inspection. */
   conflicts?: readonly unknown[];
   recoveryCoverage?: 'queue-materials-and-evidence' | 'queue-materials-only';
+  /** Separate ActionQueue review coverage; 'not-captured' never claims completeness. */
+  legacyActionReviewCoverage?: 'captured' | 'verified-absent' | 'incomplete' | 'not-captured';
   /** Preserve colliding original/current intents for inspection without authorizing replay. */
   archiveIdentityConflict?: {
     reason: 'archive-identity-conflict'; message: string;
@@ -39,8 +51,13 @@ export function buildActionQueueEscapeExportJson(input: ActionQueueEscapeExportI
     ...(input.focusConflictArchives === undefined ? {} : { focusConflictArchives: input.focusConflictArchives }),
     focusConflictArchiveStatus: input.focusConflictArchiveStatus ?? 'not-captured',
     legacyRetryReview: input.legacyRetryReview ?? [],
+    ...(input.legacyActionReview === undefined ? {} : { legacyActionReview: input.legacyActionReview }),
+    ...(input.legacyActionReviewDeviceRecovery === undefined
+      ? {}
+      : { legacyActionReviewDeviceRecovery: input.legacyActionReviewDeviceRecovery }),
     conflicts: input.conflicts ?? [],
     recoveryCoverage: input.recoveryCoverage ?? 'queue-materials-only',
+    legacyActionReviewCoverage: input.legacyActionReviewCoverage ?? 'not-captured',
     ...(input.archiveIdentityConflict ? { archiveIdentityConflict: input.archiveIdentityConflict } : {}),
     metadata: { version: 1, source: 'action-queue-escape',
       ...(input.archiveIdentityConflict ? { restorePolicy: 'inspect-only' } : {}) },
@@ -109,6 +126,19 @@ function readEscapeEvidence(source: unknown, ownerUserId: string): Record<string
   }
   const declaredOwner = evidence['ownerUserId'] ?? inferEscapeOwner(evidence['pendingActions']);
   if (declaredOwner !== ownerUserId) throw new Error('escape ActionQueue export owner mismatch or unverified');
+  if (evidence['legacyActionReview'] !== undefined) {
+    assertLegacyActionReviewOwnerEnvelope(evidence['legacyActionReview'], ownerUserId);
+  }
+  if (evidence['legacyActionReviewDeviceRecovery'] !== undefined) {
+    assertLegacyActionReviewDeviceEnvelope(evidence['legacyActionReviewDeviceRecovery']);
+  }
+  if (evidence['legacyActionReviewCoverage'] !== undefined
+    && evidence['legacyActionReviewCoverage'] !== 'captured'
+    && evidence['legacyActionReviewCoverage'] !== 'verified-absent'
+    && evidence['legacyActionReviewCoverage'] !== 'incomplete'
+    && evidence['legacyActionReviewCoverage'] !== 'not-captured') {
+    throw new Error('escape ActionQueue review coverage is invalid');
+  }
   for (const action of evidence['pendingActions']) {
     if (getQueuedActionRestoreOwnerHints(action).length !== 1) {
       throw new Error('escape ActionQueue action owner is unverified');

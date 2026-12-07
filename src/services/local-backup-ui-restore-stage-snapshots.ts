@@ -17,6 +17,10 @@ import { createSyncOperationId, isSyncOperationId } from '../utils/sync-operatio
 import { isValidUUID } from '../utils/validation';
 import { parseLegacyRetryReviewStorageValue } from './legacy-retry-review-backup.helpers';
 import {
+  assertLegacyActionReviewOwnerEnvelope,
+  type LegacyActionReviewOwnerEnvelope,
+} from './legacy-action-review-backup.helpers';
+import {
   normalizeDockSnapshotRestoreSnapshot,
   normalizeLaunchSnapshotRestoreSnapshot,
   normalizeParkedTaskCacheRestoreSnapshot,
@@ -54,6 +58,7 @@ export interface LocalBackupUiRestoreRetryQueuePreImage {
   indexedDb: UnknownRecord[] | null;
   localStorage: string | null;
   legacyReviewLocalStorageValue?: string | null;
+  legacyActionReview?: LegacyActionReviewOwnerEnvelope;
   restoredItems: UnknownRecord[];
 }
 
@@ -229,6 +234,9 @@ function normalizeRetryQueueStageSnapshot(value: unknown): unknown {
     ...(snapshot['legacyReviewLocalStorageValue'] === undefined
       ? {}
       : { legacyReviewLocalStorageValue: snapshot['legacyReviewLocalStorageValue'] }),
+    ...(snapshot['legacyActionReview'] === undefined
+      ? {}
+      : { legacyActionReview: snapshot['legacyActionReview'] }),
     restoredItems: snapshot['restoredItems'],
   };
 }
@@ -359,6 +367,11 @@ function decodeRetryQueue(
   const restoredItems = record['restoredItems'];
   const schemaVersion = record['schemaVersion'];
   const legacyReviewLocalStorageValue = record['legacyReviewLocalStorageValue'];
+  const legacyActionReview = record['legacyActionReview'];
+  if (legacyActionReview !== undefined) {
+    try { assertLegacyActionReviewOwnerEnvelope(legacyActionReview, ownerUserId); }
+    catch { throw invalidSlot('retryQueue'); }
+  }
   if ((schemaVersion !== 2 && schemaVersion !== 3)
     || !isNullableString(record['localStorage'])
     || (schemaVersion === 3 && !isNullableString(legacyReviewLocalStorageValue))
@@ -380,6 +393,7 @@ function decodeRetryQueue(
     indexedDb,
     localStorage: record['localStorage'],
     ...(legacyReviewLocalStorageValue === undefined ? {} : { legacyReviewLocalStorageValue }),
+    ...(legacyActionReview === undefined ? {} : { legacyActionReview }),
     restoredItems: restoredItems.map(item => ({
       ...item,
       data: { ...(item['data'] as UnknownRecord) },

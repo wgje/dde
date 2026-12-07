@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { SupabaseClient } from '@supabase/supabase-js';
 
 import type { Project } from '../../../../models';
+import { PermanentFailureError } from '../../../../utils/permanent-failure-error';
 import { ClockSyncService } from '../../../../services/clock-sync.service';
 import { LoggerService } from '../../../../services/logger.service';
 import { RequestThrottleService } from '../../../../services/request-throttle.service';
@@ -44,6 +45,177 @@ function createSupabaseClient(userId: string): SupabaseClient {
 }
 
 describe('ProjectPushService', () => {
+  function createRefreshRetryHarness(options: {
+    isSessionExpiredError: ReturnType<typeof vi.fn>;
+    handleAuthErrorWithRefresh: ReturnType<typeof vi.fn>;
+    handleSessionExpired: ReturnType<typeof vi.fn>;
+    upsertProject: ReturnType<typeof vi.fn>;
+  }) {
+    const service = Object.create(ProjectPushService.prototype) as {
+      pushProjectWithResult: ProjectPushService["pushProjectWithResult"];
+      logger: { warn: ReturnType<typeof vi.fn> };
+      syncStateService: { syncState: () => { sessionExpired: boolean; lastSyncTime: string } };
+      sessionManager: typeof options;
+      throttle: { execute: ReturnType<typeof vi.fn> };
+      clockSync: { recordServerTimestamp: ReturnType<typeof vi.fn> };
+      sentryLazyLoader: { captureMessage: ReturnType<typeof vi.fn> };
+      projectDataService: { loadFullProjectOptimized: ReturnType<typeof vi.fn> };
+      syncRpcClient: {
+        isFeatureEnabled: ReturnType<typeof vi.fn>;
+        isClientRejected: ReturnType<typeof vi.fn>;
+        checkProtocol: ReturnType<typeof vi.fn>;
+        upsertProject: ReturnType<typeof vi.fn>;
+      };
+      rpcResultHandler: { handle: ReturnType<typeof vi.fn> };
+      getSupabaseClientHandler: () => Promise<SupabaseClient | null>;
+      durableRetryHandler: DurableRetryHandler;
+    };
+    Object.assign(service, {
+      logger: { warn: vi.fn() },
+      syncStateService: {
+        syncState: vi.fn(() => ({
+          sessionExpired: false,
+          lastSyncTime: '2026-12-07T00:00:00.000Z',
+        })),
+      },
+      sessionManager: {
+        tryRefreshSession: vi.fn(async () => false),
+        isSessionExpiredError: options.isSessionExpiredError,
+        handleAuthErrorWithRefresh: options.handleAuthErrorWithRefresh,
+        handleSessionExpired: options.handleSessionExpired,
+        isRlsPolicyViolation: vi.fn(() => false),
+      },
+      throttle: {
+        execute: vi.fn(async (_key: string, executor: () => Promise<boolean>) => executor()),
+      },
+      clockSync: { recordServerTimestamp: vi.fn() },
+      sentryLazyLoader: { captureMessage: vi.fn() },
+      projectDataService: { loadFullProjectOptimized: vi.fn(async () => null) },
+      syncRpcClient: {
+        isFeatureEnabled: vi.fn(() => true),
+        isClientRejected: vi.fn(() => false),
+        checkProtocol: vi.fn(),
+        upsertProject: options.upsertProject,
+      },
+      rpcResultHandler: { handle: vi.fn(async () => true) },
+      getSupabaseClientHandler: vi.fn(async () => createSupabaseClient('user-refresh-retry')),
+      durableRetryHandler: vi.fn<DurableRetryHandler>().mockResolvedValue(true),
+    });
+    return service;
+  }
+
+  it('pushProjectWithResult 在 401 刷新成功后应通过同一 RPC executor 重试一次', async () => {
+    const authError = { code: '401', message: 'JWT expired' };
+    const upsertProject = vi.fn()
+      .mockRejectedValueOnce(authError)
+      .mockResolvedValueOnce({
+        status: 'applied',
+        serverUpdatedAt: '2026-12-07T00:00:01.000Z',
+        raw: { status: 'applied' },
+      });
+    const service = createRefreshRetryHarness({
+      isSessionExpiredError: vi.fn(() => true),
+      handleAuthErrorWithRefresh: vi.fn(async () => true),
+      handleSessionExpired: vi.fn(),
+      upsertProject,
+    });
+    const project = createProject('project-refresh-retry-success');
+
+    const result = await service.pushProjectWithResult(
+      project,
+      false,
+      'user-refresh-retry',
+      undefined,
+      undefined,
+      'op-refresh-retry-success',
+    );
+
+    expect(result).toEqual({ success: true, retryEnqueued: false });
+    expect(service.syncRpcClient.upsertProject).toHaveBeenCalledTimes(2);
+    expect(service.syncRpcClient.upsertProject.mock.calls[0]?.[0]).toEqual(
+      service.syncRpcClient.upsertProject.mock.calls[1]?.[0],
+    );
+    expect(service.sessionManager.handleAuthErrorWithRefresh).toHaveBeenCalledOnce();
+    expect(service.sessionManager.handleAuthErrorWithRefresh).toHaveBeenCalledWith('pushProject', {
+      projectId: project.id,
+      errorCode: '401',
+    });
+    expect(service.sessionManager.handleSessionExpired).not.toHaveBeenCalled();
+    expect(service.durableRetryHandler).not.toHaveBeenCalled();
+    expect(service.rpcResultHandler.handle).toHaveBeenCalledOnce();
+  });
+
+  it('pushProjectWithResult 在 401 刷新失败时应只入一次 durable fallback', async () => {
+    const upsertProject = vi.fn().mockRejectedValueOnce({ code: '401', message: 'JWT expired' });
+    const service = createRefreshRetryHarness({
+      isSessionExpiredError: vi.fn(() => true),
+      handleAuthErrorWithRefresh: vi.fn(async () => false),
+      handleSessionExpired: vi.fn(() => {
+        throw new PermanentFailureError('Session expired', undefined, { context: 'pushProject' });
+      }),
+      upsertProject,
+    });
+    const project = createProject('project-refresh-retry-failure');
+
+    const result = await service.pushProjectWithResult(
+      project,
+      false,
+      'user-refresh-retry',
+      undefined,
+      undefined,
+      'op-refresh-retry-failure',
+    );
+
+    expect(result).toMatchObject({
+      success: false,
+      retryEnqueued: false,
+      failureReason: 'Session expired',
+      terminal: true,
+    });
+    expect(service.syncRpcClient.upsertProject).toHaveBeenCalledOnce();
+    expect(service.sessionManager.handleAuthErrorWithRefresh).toHaveBeenCalledOnce();
+    expect(service.durableRetryHandler).toHaveBeenCalledOnce();
+    expect(service.sessionManager.handleSessionExpired).toHaveBeenCalledOnce();
+    expect(service.rpcResultHandler.handle).not.toHaveBeenCalled();
+  });
+
+  it('pushProjectWithResult 刷新成功后再次 401 时应只重试一次并保留 durable fallback', async () => {
+    const authError = { code: '401', message: 'JWT expired' };
+    const upsertProject = vi.fn()
+      .mockRejectedValueOnce(authError)
+      .mockRejectedValueOnce(authError);
+    const service = createRefreshRetryHarness({
+      isSessionExpiredError: vi.fn(() => true),
+      handleAuthErrorWithRefresh: vi.fn(async () => true),
+      handleSessionExpired: vi.fn(() => {
+        throw new PermanentFailureError('Session expired', undefined, { context: 'pushProject.retryAfterRefresh' });
+      }),
+      upsertProject,
+    });
+    const project = createProject('project-refresh-retry-twice');
+
+    const result = await service.pushProjectWithResult(
+      project,
+      false,
+      'user-refresh-retry',
+      undefined,
+      undefined,
+      'op-refresh-retry-twice',
+    );
+
+    expect(result).toMatchObject({
+      success: false,
+      retryEnqueued: false,
+      failureReason: 'Session expired',
+      terminal: true,
+    });
+    expect(service.syncRpcClient.upsertProject).toHaveBeenCalledTimes(2);
+    expect(service.sessionManager.handleAuthErrorWithRefresh).toHaveBeenCalledOnce();
+    expect(service.durableRetryHandler).toHaveBeenCalledOnce();
+    expect(service.sessionManager.handleSessionExpired).toHaveBeenCalledOnce();
+    expect(service.rpcResultHandler.handle).not.toHaveBeenCalled();
+  });
+
   it('retains the direct project version conflict without a low-level toast', async () => {
     const warning = vi.fn();
     const conflict = Object.assign(new Error('remote project changed'), { name: 'VersionConflictError', errorType: 'VersionConflictError', code: 'PROJECT_REMOTE_NEWER', isRetryable: false });

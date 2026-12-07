@@ -1,4 +1,3 @@
-import { AUTH_CONFIG } from '../config/auth.config';
 import { shouldDiscardAfterProjectDeleteSuccess } from './action-queue-query.helpers';
 import { LOCAL_QUEUE_CONFIG } from './action-queue-storage.service';
 import { writeOwnerScopedLocalStorageValue } from './action-queue-owner-storage-local-helpers';
@@ -464,9 +463,6 @@ export class ActionQueueDurableRemovalController {
 
     try {
       localStorage.removeItem(`${LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY}.${ownerUserId}`);
-      if (ownerUserId === AUTH_CONFIG.LOCAL_MODE_USER_ID) {
-        localStorage.removeItem(LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY);
-      }
     } catch (error) {
       this.options.warnSafely(
         'discard 后旧 owner 队列镜像清理失败',

@@ -56,6 +56,34 @@ describe('project sync drift helpers', () => {
       id: 'conn-z',
     });
   });
+
+  it('selects the newer payload and advances nextCursor for reverse-ordered microsecond task/connection rows', () => {
+    const taskNewer = '2026-12-07T04:00:00.123900+00:00';
+    const taskOlder = '2026-12-07T04:00:00.123100+00:00';
+    const connNewer = '2026-12-07T04:00:00.123800+00:00';
+    const connOlder = '2026-12-07T04:00:00.123000+00:00';
+    const drift = buildProjectDeltaDrift({
+      taskRows: [
+        taskRow('task-a', taskNewer, 'newer'),
+        taskRow('task-a', taskOlder, 'older'),
+      ],
+      connectionRows: [
+        connectionRow('conn-a', connNewer),
+        connectionRow('conn-a', connOlder),
+      ],
+      lastCursor: null,
+      rowToTask: (row) => task(row.id, row.updated_at, row.title),
+      rowToConnection: (row) => connection(row.id, row.updated_at),
+    });
+
+    expect(drift.tasks.map((item) => [item.id, item.updatedAt, item.title])).toEqual([
+      ['task-a', taskNewer, 'newer'],
+    ]);
+    expect(drift.connections.map((item) => [item.id, item.updatedAt])).toEqual([
+      ['conn-a', connNewer],
+    ]);
+    expect(drift.nextCursor).toEqual({ updatedAt: taskNewer, entityType: 'task', id: 'task-a' });
+  });
 });
 
 function taskRow(id: string, updatedAt: string, title: string): TaskRow {

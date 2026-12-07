@@ -34,6 +34,11 @@ export interface TaskStructureKeepChildrenPlan {
   connectionIds: string[];
 }
 
+export interface TaskStructureRestoreConnection {
+  id: string;
+  deletedAt: string | null;
+}
+
 export interface TaskStructureRestorePlan {
   version: 1;
   kind: 'keep-children-restore';
@@ -42,6 +47,8 @@ export interface TaskStructureRestorePlan {
   operationId: string;
   members: TaskStructurePlanMember[];
   connectionIds: string[];
+  /** Server connection preimages when the manifest carries them (newer manifests). */
+  connections?: TaskStructureRestoreConnection[];
   /** Exact local structural preimage revisions required by a cross-device restore. */
   localStructureRevisions?: Readonly<Record<string, string>>;
 }

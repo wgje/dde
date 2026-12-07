@@ -147,7 +147,18 @@ export function summarizeAttachmentDownloadResults(
 export function generateAttachmentBundlePath(attachment: Attachment): string {
   const ext = getFileExtension(attachment.name);
   const safeId = attachment.id.replace(/[^a-zA-Z0-9-]/g, '');
-  return `${ATTACHMENT_EXPORT_CONFIG.ATTACHMENTS_DIR}/${safeId}${ext}`;
+  if (attachment.storageGeneration === undefined) {
+    return `${ATTACHMENT_EXPORT_CONFIG.ATTACHMENTS_DIR}/${safeId}${ext}`;
+  }
+  if (!isValidAttachmentStorageGeneration(attachment.storageGeneration)) {
+    throw new Error('Invalid attachment storage generation; export refused');
+  }
+  return `${ATTACHMENT_EXPORT_CONFIG.ATTACHMENTS_DIR}/${safeId}--${attachment.storageGeneration}${ext}`;
+}
+
+/** Mirrors the Storage-path/SQL UUID contract; omitted generation is the explicit legacy identity. */
+export function isValidAttachmentStorageGeneration(generation: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(generation);
 }
 
 export function createAttachmentExportManifest(

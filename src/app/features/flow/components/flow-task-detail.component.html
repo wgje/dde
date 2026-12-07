@@ -73,9 +73,11 @@
      data-testid="flow-mobile-detail-drawer"
      draggable="false"
      (dragstart)="$event.preventDefault(); $event.stopPropagation()"
-     class="absolute left-0 right-0 z-30 pointer-events-auto bg-white/95 dark:bg-stone-800/95 backdrop-blur-xl border-b border-stone-200 dark:border-stone-700 shadow-[0_4px_20px_rgba(0,0,0,0.1)] rounded-b-2xl flex flex-col transition-all duration-100"
+     class="absolute left-0 right-0 z-30 pointer-events-auto bg-white/95 dark:bg-stone-800/95 backdrop-blur-xl border-b border-stone-200 dark:border-stone-700 shadow-[0_4px_20px_rgba(0,0,0,0.1)] rounded-b-2xl flex flex-col transition-shadow duration-100"
        [style.top.px]="0"
-       [style.height]="'auto'"
+       [style.height]="mobileDrawerHeight()"
+       [style.transition]="mobileResizeActive() ? 'none' : null"
+       [style.will-change]="mobileResizeActive() ? 'height' : null"
        [style.max-height]="mobileDrawerMaxHeight()"
        style="transform: translateZ(0); backface-visibility: hidden;">
     <!-- 标题栏：导航独立悬挂在抽屉底边 -->
@@ -88,6 +90,7 @@
     <!-- 内容区域 - 更紧凑 -->
     <div
          #mobileDrawerContent
+         [style.flex-grow]="mobileResizeActive() ? 1 : null"
          class="mobile-drawer-content flex-initial min-h-0 overflow-y-auto px-3 pb-1 overscroll-contain"
          (touchstart)="onContentTouchStart($event)"
          (touchmove)="onContentTouchMove($event)"
@@ -102,6 +105,7 @@
     <!-- 拖动条 - 紧凑 -->
        <div
          #mobileDrawerHandle
+         data-testid="flow-task-detail-resize-handle"
          class="relative flex justify-center py-1 cursor-grab active:cursor-grabbing touch-none flex-shrink-0"
          (touchstart)="startDrawerResize($event)"
          (mousedown)="startDrawerResize($event)"
@@ -537,8 +541,37 @@
     </div>
   }
 
-  <fieldset data-testid="flow-task-parking-planner-mobile" class="min-w-0 space-y-2 rounded-md border border-stone-200 p-2 dark:border-stone-600">
-    <legend class="px-1 text-xs font-medium text-stone-700 dark:text-stone-200">停泊规划</legend>
+
+
+  <!-- 常用操作；低频操作保留原样收进更多 -->
+  <div #mobileActionSection data-mobile-action-section
+       [hidden]="isCompactMode()"
+       (keydown.escape)="closeMobileMoreActions(mobileMoreButton); $event.stopPropagation()">
+    <div class="grid grid-cols-3 gap-1 mt-2">
+      <button type="button" (click)="toggleStatus.emit(task)"
+        class="min-h-11 min-w-0 px-1 py-1 text-[10px] font-medium rounded border transition-all"
+        [ngClass]="{
+          'bg-emerald-50 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-700': task.status !== 'completed',
+          'bg-stone-50 dark:bg-stone-700 text-stone-600 dark:text-stone-300 border-stone-200 dark:border-stone-600': task.status === 'completed'
+        }">
+        {{task.status === 'completed' ? '撤销' : '完成'}}
+      </button>
+      <button type="button" (click)="addChild.emit(task)"
+        class="min-h-11 min-w-0 px-1 py-1 bg-retro-rust/10 text-retro-rust border border-retro-rust/30 text-[10px] font-medium rounded transition-all">
+        +下级
+      </button>
+      <button #mobileMoreButton type="button" aria-label="更多任务操作"
+        [attr.aria-expanded]="showMobileMoreActions()"
+        [attr.aria-controls]="'flow-mobile-more-' + task.id"
+        (click)="toggleMobileMoreActions()"
+        class="min-h-11 min-w-0 px-1 py-1 bg-stone-50 dark:bg-stone-700 text-stone-600 dark:text-stone-300 border border-stone-200 dark:border-stone-600 text-[10px] font-medium rounded transition-all">
+        更多
+      </button>
+    </div>
+    @if (showMobileMoreActions()) {
+      <div data-testid="flow-mobile-more-actions" [id]="'flow-mobile-more-' + task.id">
+  <fieldset data-testid="flow-task-parking-planner-mobile" class="mt-2 min-w-0 space-y-1 rounded-md border border-stone-200 p-1.5 dark:border-stone-600">
+    <legend class="px-1 text-[10px] font-medium text-stone-700 dark:text-stone-200">停泊规划</legend>
     @if (isEditMode()) {
       <div class="grid grid-cols-3 gap-1">
         <input
@@ -571,8 +604,8 @@
           规划字段本地保存失败，请稍后重试
         </div>
       }
-    } @else {
-      <div class="flex flex-wrap gap-2 text-xs text-stone-600 dark:text-stone-300">
+    } @else if ((task.expected_minutes ?? 0) > 0 || (task.wait_minutes ?? 0) > 0 || task.cognitive_load) {
+      <div data-testid="flow-task-planning-summary-mobile" class="flex flex-wrap gap-2 text-[10px] text-stone-600 dark:text-stone-300">
         @if ((task.expected_minutes ?? 0) > 0) { <span>预计 {{ task.expected_minutes }}m</span> }
         @if ((task.wait_minutes ?? 0) > 0) { <span>等待 {{ task.wait_minutes }}m</span> }
         @if (task.cognitive_load) { <span>{{ task.cognitive_load === 'high' ? '高负荷' : '低负荷' }}</span> }
@@ -580,7 +613,7 @@
     }
     <div class="flex gap-1">
       <button (click)="onParkTaskClick(task, $event)"
-        type="button" class="flex-1 px-1.5 py-1 bg-amber-50 dark:bg-amber-900/20 hover:bg-amber-500 text-amber-600 dark:text-amber-400 hover:text-white border border-amber-200 dark:border-amber-700 hover:border-amber-500 text-[9px] font-medium rounded transition-all"
+        type="button" class="min-h-11 flex-1 px-1.5 py-1 bg-amber-50 dark:bg-amber-900/20 hover:bg-amber-500 text-amber-600 dark:text-amber-400 hover:text-white border border-amber-200 dark:border-amber-700 hover:border-amber-500 text-[9px] font-medium rounded transition-all"
         title="停泊任务，稍后处理">
         {{ task.parkingMeta?.state === 'parked' ? '已停泊' : '停泊' }}
       </button>
@@ -589,7 +622,7 @@
           type="button"
           data-testid="flow-task-reminder-trigger"
           (click)="onReminderTriggerClick(task, $event)"
-          class="w-full px-1.5 py-1 text-[9px] font-medium rounded transition-all border"
+          class="min-h-11 w-full px-1.5 py-1 text-[10px] font-medium rounded transition-all border"
           [ngClass]="task.parkingMeta?.state === 'parked'
             ? 'bg-sky-50 dark:bg-sky-900/20 hover:bg-sky-500 text-sky-600 dark:text-sky-300 hover:text-white border-sky-200 dark:border-sky-700'
             : 'bg-sky-50/70 dark:bg-sky-900/15 text-sky-600 dark:text-sky-300 border-sky-200 dark:border-sky-700 hover:bg-sky-100 dark:hover:bg-sky-900/25'">
@@ -622,52 +655,29 @@
       </div>
     </div>
   </fieldset>
-
-  <!-- 操作按钮 -->
-  <div
-       #mobileActionSection
-       data-mobile-action-section
-       class="overflow-hidden transition-all duration-150"
-       [class.max-h-0]="isCompactMode()"
-       [class.opacity-0]="isCompactMode()"
-       [class.pointer-events-none]="isCompactMode()"
-       [class.max-h-32]="!isCompactMode()"
-       [class.opacity-100]="!isCompactMode()">
-    <div class="flex gap-1 mt-2">
-      <button (click)="addSibling.emit(task)"
-        class="flex-1 px-1.5 py-1 bg-retro-teal/10 text-retro-teal border border-retro-teal/30 text-[9px] font-medium rounded transition-all">
+        <div class="grid grid-cols-3 gap-1 mt-2">
+      <button type="button" (click)="addSibling.emit(task)"
+        class="min-h-11 min-w-0 px-1 py-1 bg-retro-teal/10 text-retro-teal border border-retro-teal/30 text-[10px] font-medium rounded transition-all">
         +同级
       </button>
-      <button (click)="addChild.emit(task)"
-        class="flex-1 px-1.5 py-1 bg-retro-rust/10 text-retro-rust border border-retro-rust/30 text-[9px] font-medium rounded transition-all">
-        +下级
-      </button>
-      <button (click)="toggleStatus.emit(task)"
-        class="flex-1 px-1.5 py-1 text-[9px] font-medium rounded border transition-all"
-        [ngClass]="{
-          'bg-emerald-50 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-700': task.status !== 'completed',
-          'bg-stone-50 dark:bg-stone-700 text-stone-600 dark:text-stone-300 border-stone-200 dark:border-stone-600': task.status === 'completed'
-        }">
-        {{task.status === 'completed' ? '撤销' : '完成'}}
-      </button>
-    </div>
-    <div class="flex gap-1 mt-1">
-      <button (click)="archiveTask.emit(task)"
-        class="flex-1 px-1.5 py-1 text-[9px] font-medium rounded transition-all border"
+      <button type="button" (click)="archiveTask.emit(task)"
+        class="min-h-11 min-w-0 px-1 py-1 text-[10px] font-medium rounded transition-all border"
         [ngClass]="{
           'bg-violet-50 dark:bg-violet-900/30 text-violet-600 dark:text-violet-300 border-violet-200 dark:border-violet-700': task.status !== 'archived',
           'bg-stone-50 dark:bg-stone-700 text-stone-600 dark:text-stone-300 border-stone-200 dark:border-stone-600': task.status === 'archived'
         }">
         {{task.status === 'archived' ? '取消归档' : '归档'}}
       </button>
-
       <button
         #mobileDeleteButton
+        type="button"
         data-mobile-delete-button
         (click)="deleteTask.emit(task)"
-        class="px-1.5 py-1 bg-stone-50 dark:bg-stone-700 text-stone-400 dark:text-stone-500 border border-stone-200 dark:border-stone-600 hover:bg-red-500 dark:hover:bg-red-600 hover:text-white hover:border-red-500 text-[9px] font-medium rounded transition-all">
+        class="min-h-11 min-w-0 px-1 py-1 bg-stone-50 dark:bg-stone-700 text-stone-400 dark:text-stone-500 border border-stone-200 dark:border-stone-600 hover:bg-red-500 dark:hover:bg-red-600 hover:text-white hover:border-red-500 text-[10px] font-medium rounded transition-all">
         删除
       </button>
-    </div>
+        </div>
+      </div>
+    }
   </div>
 </ng-template>

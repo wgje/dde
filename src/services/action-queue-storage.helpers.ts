@@ -86,11 +86,16 @@ export type QueueRetryErrorClassification =
 
 export type LegacyQueueSource = 'legacy-global-queue' | 'legacy-idb-backup';
 
-export interface LegacyActionReviewItem {
+export interface LegacyActionReviewEvidence {
   action: QueuedAction;
   source: LegacyQueueSource;
   capturedAt: string;
   ownerUserId: string;
+}
+
+export interface LegacyActionReviewItem extends LegacyActionReviewEvidence {
+  /** Flat evidence versions retained when the same queue ID arrives with a different action/source. */
+  retainedVersions?: LegacyActionReviewEvidence[];
 }
 
 export const LEGACY_UNKNOWN_OWNER_USER_ID = '__legacy_unknown__';

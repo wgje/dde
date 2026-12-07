@@ -5,6 +5,7 @@ import type { SyncRpcResult, SyncRpcStatus, TaskWriteIntent } from './sync-rpc-c
 import { buildStoreRestoreOperations } from './data-safety-package-restore-plan.helpers';
 import { validateDataSafetyPackageContents } from './data-safety-package-validation.helpers';
 import type { LegacyRetryReviewBackupItem } from './legacy-retry-review-backup.helpers';
+import type { LegacyActionReviewOwnerEnvelope } from './legacy-action-review-backup.helpers';
 import type { BackupPendingOfflineSnapshotWrite } from '../../supabase/functions/_shared/backup-utils';
 import type { DataSafetyPendingSnapshotJournal } from './data-safety-pending-snapshot.helpers';
 
@@ -73,6 +74,8 @@ export interface DataSafetyLocalStateSnapshot {
   localMutationRecovery?: DataSafetyLocalMutationRecovery;
   retryQueue: DataSafetyRetryQueueItem[];
   legacyRetryReview?: LegacyRetryReviewBackupItem[];
+  /** Legacy ActionQueue evidence remains raw/inspect-only and never replays as a queue action. */
+  legacyActionReview?: LegacyActionReviewOwnerEnvelope;
   actionQueue: DataSafetyQueuedAction[];
   deadLetters: DataSafetyDeadLetterItem[];
   /** Verified local conflict history, always inspect-only. */
@@ -194,6 +197,7 @@ export interface DataSafetyIntegritySnapshot {
     syncCursors: number;
     retryQueue: number;
     legacyRetryReview?: number;
+    legacyActionReview?: number;
     actionQueue: number;
     deadLetters: number;
     pendingSnapshots?: number;
@@ -330,6 +334,7 @@ export function buildDataSafetyExportPackage(input: BuildDataSafetyExportPackage
   const localState: DataSafetyLocalStateSnapshot = {
     ...input.localState,
     legacyRetryReview: input.localState.legacyRetryReview ?? [],
+    ...(input.localState.legacyActionReview === undefined ? {} : { legacyActionReview: input.localState.legacyActionReview }),
   };
   const replaySource = {
     schemaVersion: DATA_SAFETY_PACKAGE_SCHEMA_VERSION,
@@ -486,6 +491,7 @@ function buildTableCounts(
   localState: DataSafetyLocalStateSnapshot,
 ): DataSafetyIntegritySnapshot['tableCounts'] {
   const legacyRetryReviewCount = (localState.legacyRetryReview ?? []).length;
+  const legacyActionReviewCount = localState.legacyActionReview?.snapshots.length ?? 0;
   const pendingSnapshotCount = (localState.offlineSnapshots?.pendingWrites ?? []).length;
   return {
     projects: localData.projects.length,
@@ -496,6 +502,7 @@ function buildTableCounts(
     actionQueue: localState.actionQueue.length,
     deadLetters: localState.deadLetters.length,
     ...(legacyRetryReviewCount > 0 ? { legacyRetryReview: legacyRetryReviewCount } : {}),
+    ...(legacyActionReviewCount > 0 ? { legacyActionReview: legacyActionReviewCount } : {}),
     ...(pendingSnapshotCount > 0 ? { pendingSnapshots: pendingSnapshotCount } : {}),
   };
 }

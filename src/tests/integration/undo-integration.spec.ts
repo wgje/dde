@@ -23,13 +23,17 @@ import { ParkingService } from '../../services/parking.service';
 import { ActionQueueService } from '../../services/action-queue.service';
 import { AuthService } from '../../services/auth.service';
 import { Project, Task } from '../../models';
+import { readActiveLocalBackupUiRestoreWriters } from '../../services/local-backup-ui-restore-writer-quiescence-tracker';
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
 
 // Mock services
 const mockSyncCoordinator = {
   markLocalChanges: vi.fn(),
   schedulePersist: vi.fn(),
-  hasPendingLocalChanges: vi.fn(() => false)
+  hasPendingLocalChanges: vi.fn(() => false),
+  saveOfflineSnapshotAndWait: vi.fn(async () => undefined),
+  reserveLocalMutationSnapshot: vi.fn(async () => ({ id: 'snapshot-reservation-1' })),
+  commitLocalMutationSnapshot: vi.fn(async () => undefined),
 };
 
 const mockOptimisticState = {
@@ -92,17 +96,27 @@ const mockParkingService = {
 
 const mockActionQueueService = {
   enqueueDurably: vi.fn(() => Promise.resolve('queued-action-1')),
+  commitLocalMutationDurablyForOwner: vi.fn(async (_ownerUserId: string, _actions: unknown[], input: { isCurrent: () => boolean }) => {
+    if (!input.isCurrent()) {
+      return { status: 'blocked', stage: 'before-reserve', reason: 'stale-writer' };
+    }
+    return { status: 'committed', queue: [] };
+  }),
+  notifyCommittedLocalMutation: vi.fn(),
 };
 
 const mockAuthService = {
   currentUserId: vi.fn(() => 'test-user'),
+  captureAuthIdentityFence: vi.fn(() => '1:test-user:'),
+  sessionInitialized: vi.fn(() => true),
+  authState: vi.fn(() => ({ isCheckingSession: false })),
+  runtimeState: vi.fn(() => 'ready'),
 };
 
 describe('撤销功能集成测试', () => {
   let taskAdapter: TaskOperationAdapterService;
   let connectionAdapter: ConnectionAdapterService;
   let undoService: UndoService;
-  let layoutService: LayoutService;
   
   // 测试项目
   let testProject: Project;
@@ -193,10 +207,17 @@ describe('撤销功能集成测试', () => {
     connectionAdapter = TestBed.inject(ConnectionAdapterService);
     undoService = TestBed.inject(UndoService);
     TestBed.inject(ProjectStateService);
-    layoutService = TestBed.inject(LayoutService);
+    TestBed.inject(LayoutService);
   });
 
-  afterEach(() => {
+  const waitForWriterDrain = async (): Promise<void> => {
+    await vi.waitFor(() => {
+      expect(readActiveLocalBackupUiRestoreWriters('test-user')).toEqual([]);
+    }, { timeout: 2000, interval: 10 });
+  };
+
+  afterEach(async () => {
+    await waitForWriterDrain();
     undoService?.clearHistory();
     vi.clearAllMocks();
   });
@@ -222,23 +243,10 @@ describe('撤销功能集成测试', () => {
       
       // 添加跨树连接
       await connectionAdapter.addCrossTreeConnection('task-1', 'task-2');
-      const undoAction = undoService.undo();
-      expect(undoAction).not.toBeNull();
       
-      // 应用撤销快照
-      if (undoAction && typeof undoAction === 'object' && 'data' in undoAction) {
-        const before = undoAction.data.before;
-        projectsSignal.update(projects => projects.map(p => {
-          if (p.id === undoAction.projectId) {
-            return layoutService.rebalance({
-              ...p,
-              tasks: before.tasks ?? p.tasks,
-              connections: before.connections ?? p.connections
-            });
-          }
-          return p;
-        }));
-      }
+      // 执行真实撤销业务链路（UndoService -> TaskRecordTrackingService -> ProjectState）
+      const applied = await taskAdapter.performUndo();
+      expect(applied).toBe(true);
       
       // 验证连接已恢复
       expect(projectsSignal()[0].connections.length).toBe(0);
@@ -267,24 +275,9 @@ describe('撤销功能集成测试', () => {
       // 分配任务
       await taskAdapter.moveTaskToStage('unassigned-1', 2, undefined, 'task-1');
       
-      // 执行撤销
-      const undoAction = undoService.undo();
-      expect(undoAction).not.toBeNull();
-      
-      // 应用撤销快照
-      if (undoAction && typeof undoAction === 'object' && 'data' in undoAction) {
-        const before = undoAction.data.before;
-        projectsSignal.update(projects => projects.map(p => {
-          if (p.id === undoAction.projectId) {
-            return layoutService.rebalance({
-              ...p,
-              tasks: before.tasks ?? p.tasks,
-              connections: before.connections ?? p.connections
-            });
-          }
-          return p;
-        }));
-      }
+      // 执行真实撤销业务链路（UndoService -> TaskRecordTrackingService -> ProjectState）
+      const applied = await taskAdapter.performUndo();
+      expect(applied).toBe(true);
       
       // 验证任务恢复到待分配状态
       const restoredTask = projectsSignal()[0].tasks.find(t => t.id === 'unassigned-1');
@@ -315,24 +308,9 @@ describe('撤销功能集成测试', () => {
       // 迁移子树
       await taskAdapter.moveSubtreeToNewParent('task-1a', 'task-2');
       
-      // 执行撤销
-      const undoAction = undoService.undo();
-      expect(undoAction).not.toBeNull();
-      
-      // 应用撤销快照
-      if (undoAction && typeof undoAction === 'object' && 'data' in undoAction) {
-        const before = undoAction.data.before;
-        projectsSignal.update(projects => projects.map(p => {
-          if (p.id === undoAction.projectId) {
-            return layoutService.rebalance({
-              ...p,
-              tasks: before.tasks ?? p.tasks,
-              connections: before.connections ?? p.connections
-            });
-          }
-          return p;
-        }));
-      }
+      // 执行真实撤销业务链路（UndoService -> TaskRecordTrackingService -> ProjectState）
+      const applied = await taskAdapter.performUndo();
+      expect(applied).toBe(true);
       
       // 验证恢复到原始状态
       const restoredTask = projectsSignal()[0].tasks.find(t => t.id === 'task-1a');
