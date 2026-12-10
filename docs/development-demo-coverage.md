@@ -24,7 +24,7 @@ All links use `/#/dev-preview/<widget>/<state>`. Names below are exact registry 
 | status | normal, focusing, waiting, queued, waiting-done, stalled, minimal | actual task status machine normal rows |
 | settings | appearance, light, dark, system, focus, focus-off, routines, routines-completed, all | actual appearance/focus/routines sections |
 | settings | data, data-preview, data-done, safety-preview, safety-done, attachment, attachment-done, siyuan-relay, siyuan-direct, siyuan-cache, backup-setup, backup-resume, backup-enabled, backup-list, backup-preview, backup-done | actual transfer, SiYuan and backup sections with virtual import/restore/directory data; no real permissions/files/network |
-| recovery | before, restored | actual trash dialog and virtual restoration result |
+| recovery | before, structure-before, restored | actual trash dialog, operation preview and virtual restoration result |
 | dashboard | status, queue | actual dashboard normal local status and pending-queue/retry result |
 
 | flow-controls | batch-toolbar, batch-toolbar-mobile, batch-delete, cascade-assign, delete-confirm, link-type, link-action, link-action-parent, link-delete-hint, connection-preview, connection-edit, connection-parent, toolbar, toolbar-mobile, toolbar-link | actual ready Flow menus, dialogs, toolbar and editable connection |
@@ -239,3 +239,5 @@ the real SIGNED_IN-before-signIn-result race and stale-owner safety.
 - These leaf fixtures do not mount the full FlowView orchestrator. Production owner/selection/async deletion orchestration is separately verified by its real-view integration regression, not claimed by the leaf fixture.
 
 - Batch deletion modal keyboard/close result: `flow-controls/batch-delete` and `flow-controls/batch-delete-result` use a real modal with a memory-only dismissal result; direct result does not perform a deletion.
+
+- Text association selection: `task-tree/connections` mounts two same-target rows. `task-tree/connections-located` opens directly on the memory-only result.

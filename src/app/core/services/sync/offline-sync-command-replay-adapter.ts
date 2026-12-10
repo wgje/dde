@@ -6,6 +6,7 @@ import type {
   RetryQueueUnknownOutcomeReconcileResult,
 } from './retry-queue.types';
 import type { SyncRpcResult, TaskWriteIntent } from '../../../../services/sync-rpc-client.service';
+import { isStructuralTaskPayload } from '../../../../services/action-queue.types';
 import type { OfflineCommandStore } from '../../../../services/sync/offline-command-store';
 import {
   OFFLINE_SYNC_COMMAND_KINDS,
@@ -578,6 +579,10 @@ export async function replayOfflineSyncCommand(
 ): Promise<OfflineSyncCommandReplayResult> {
   if (command.status === 'acked' || command.status === 'rejected' || command.status === 'superseded') {
     return { status: 'skipped', reason: 'terminal' };
+  }
+  if (command.entityType === 'task' && isStructuralTaskPayload(command.normalizedResultPatch)) {
+    await quarantineUnsupportedCommand(command, 'task-structure-dedicated-action-queue', options);
+    return { status: 'skipped', reason: 'unsupported' };
   }
   if (!isRegisteredCommand(command.command)) {
     await quarantineUnsupportedCommand(command, 'unknown-command-kind', options);

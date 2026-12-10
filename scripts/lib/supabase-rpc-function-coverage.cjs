@@ -670,6 +670,10 @@ const REVIEWED_DEFINITION_ONLY_DO_STATEMENT_SHA256 = new Set([
   'ec0a3879962b14d531d7b94c6785f6db82ab264eed923d754082213ca672116a',
   // 20261207120000: exact policy-only InitPlan DO; no CREATE/DROP/ALTER FUNCTION.
   'a2373cbd24c8454b3e5c708ec96495f39124b45786451a388b14cdae043048aa',
+  // 20261211010000: exact preimage-guarded connection helper patch; target name and postimage are pinned.
+  '6668ebe0b03f89c64d6c11f639e549ccb620069af284d8e45be232e29990c7f9',
+  // 20261211030000: pinned connection argument replacement in the offline domain trigger.
+  'ee4a7f8d278a18a24472b1a9071d922a6a935b1853d667404f72112a4e77a355',
 ]);
 function analyzeDoBody(body, required, state, certainty) {
   const identifierSource = maskProceduralLiteralsAndComments(body);

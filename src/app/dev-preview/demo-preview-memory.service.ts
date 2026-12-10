@@ -1,3 +1,4 @@
+import type { TrashRestorePreview } from '../../services/task-trash.service';
 import { Injectable, computed, signal } from '@angular/core';
 import type { BlackBoxEntry, Project, Task } from '../../models';
 import type { StatusMachineEntry, DailySlotEntry, DockEntry } from '../../models/parking-dock';
@@ -102,23 +103,51 @@ export class DemoPreviewMemoryService {
     this.statusMachineEntries.set(states[state] ? [states[state]] : Object.values(states));
   }
   resetRecoveryState(state: string): void {
-    this.tasks.set([this.task('待恢复的演示任务', 'active', state !== 'restored'), this.task('已归档的演示任务', 'archived')]);
+    const root = this.task('待恢复的演示任务', 'active', state !== 'restored');
+    if (state === 'structure-changed' || state === 'standalone-restored') {
+      const parent = this.task('子任务的新上级', 'active');
+      const child = this.task('已移动的演示子任务', 'active');
+      this.tasks.set([state === 'standalone-restored' ? { ...root, deletedAt: null, stage: null } : root,
+        parent, { ...child, parentId: parent.id, stage: 2 }]);
+    } else {
+      this.tasks.set([root, this.task('已归档的演示任务', 'archived')]);
+    }
+    this.recoveryStructureChanged.set(state === 'structure-changed');
     this.recoveryRejected.set(state === 'failed');
+    this.recoveryStructure.set(state === 'structure-before');
+    this.recoveryStandalone.set(state === 'standalone-before');
     this.recoveryPending.set(false);
     this.recoveryWait = null;
-    this.toastMessage.set(state === 'restored' ? '演示任务已恢复到主视图，可刷新重新开始。' : '');
+    this.toastMessage.set(state === 'standalone-restored' ? '演示任务已恢复到待分配。'
+      : state === 'restored' ? '演示任务已恢复到主视图，可刷新重新开始。' : '');
   }
   resetBlackBoxState(state: string): void {
     const entry = this.entry('记下一个想法，之后再处理');
     this.blackBoxEntries.set([{ ...entry, isRead: state === 'read' || state === 'completed', isCompleted: state === 'completed' }]);
   }
   readonly recoveryRejected = signal(false);
+  private readonly recoveryStructure = signal(false);
+  private readonly recoveryStructureChanged = signal(false);
+  private readonly recoveryStandalone = signal(false);
   readonly recoveryPending = signal(false);
   private recoveryWait: Promise<void> | null = null;
   readonly canPublishUi = () => true;
   setRecoveryPendingWait(wait: Promise<void> | null): void { this.recoveryWait = wait; }
   holdRecoveryUntilResolved(): void { this.recoveryPending.set(true); }
   releaseRecovery(): void { this.recoveryPending.set(false); }
+  async previewRestoreTask(id: string): Promise<TrashRestorePreview> {
+    if (this.recoveryStandalone()) return { kind: 'standalone' };
+    if (this.recoveryStructureChanged()) return { kind: 'standalone', operationId: id };
+    if (id === this.deletedTasks()[0]?.id && this.recoveryStructure()) {
+      return { kind: 'structure', operationId: id, taskTitles: ['待恢复的演示任务', '保留的演示子任务'], connectionCount: 1, canRestoreTaskOnly: true };
+    }
+    return { kind: 'legacy' };
+  }
+
+  async restoreStandaloneTask(id: string, operationId?: string): Promise<boolean> {
+    if (operationId !== undefined && operationId !== id) return false;
+    return this.patchTask(id, { deletedAt: null, stage: null, parentId: null });
+  }
   async restoreTask(id: string): Promise<boolean> {
     if (this.recoveryWait) await this.recoveryWait;
     if (this.recoveryRejected()) throw new Error('development-preview-restore-rejected');

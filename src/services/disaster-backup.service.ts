@@ -366,6 +366,8 @@ export class DisasterBackupService {
       createdAt: undefined,
       updatedAt: connection.updatedAt,
       deletedAt: connection.deletedAt,
+      ...(connection.identityVersion === undefined ? {} : { identityVersion: connection.identityVersion }),
+      ...(connection.relationKind === undefined ? {} : { relationKind: connection.relationKind }),
     };
   }
 

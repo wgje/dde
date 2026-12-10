@@ -1,6 +1,6 @@
 import type { RetryQueueItem } from './retry-queue.types';
 import type { SyncRpcResult } from '../../../../services/sync-rpc-client.service';
-import type { QueuedAction } from '../../../../services/action-queue.types';
+import { isStructuralTaskPayload, type QueuedAction } from '../../../../services/action-queue.types';
 import {
   createOfflineSyncCommand,
   type HybridLogicalClock,
@@ -68,6 +68,9 @@ export function queuedActionToOfflineCommand(
   action: QueuedAction,
   context: LegacyOfflineCommandAdapterContext,
 ): LegacyOfflineCommandAdapterResult {
+  if (action.entityType === 'task' && isStructuralTaskPayload(action.payload)) {
+    throw new Error('Task structure commands require the dedicated ActionQueue processor');
+  }
   const entityType = mapActionEntityType(action.entityType);
   if (typeof action.entityId !== 'string' || action.entityId.length === 0) {
     throw new Error('ActionQueue action is missing an entity id');

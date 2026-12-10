@@ -45,7 +45,7 @@ describe('task-connection-query.helpers', () => {
     });
   });
 
-  it('返回跨树关联并排除父子结构边', () => {
+  it('保留同端点的持久化关联，同时把 parentId 留在结构投影中', () => {
     const source = createTask({ id: 'source' });
     const child = createTask({ id: 'child', parentId: 'source' });
     const target = createTask({ id: 'target' });
@@ -53,7 +53,7 @@ describe('task-connection-query.helpers', () => {
     const project = createProject({
       tasks: [source, child, target, incoming],
       connections: [
-        { id: 'parent-child', source: 'source', target: 'child' },
+        { id: 'parent-child', source: 'source', target: 'child', description: '业务说明', relationKind: 'reference' },
         { id: 'cross-out', source: 'source', target: 'target', description: 'blocks' },
         { id: 'cross-in', source: 'incoming', target: 'source', description: 'relates' },
       ],
@@ -61,15 +61,23 @@ describe('task-connection-query.helpers', () => {
 
     const result = getTaskConnections(project, 'source');
 
-    expect(result.outgoing).toEqual([
-      {
-        targetId: 'target',
-        targetTask: target,
-        description: 'blocks',
-      },
-    ]);
+    expect(result.outgoing).toHaveLength(2);
+    expect(result.outgoing[0]).toEqual({
+      connectionId: 'parent-child',
+      targetId: 'child',
+      targetTask: child,
+      description: '业务说明',
+      relationKind: 'reference',
+    });
+    expect(result.outgoing[1]).toEqual({
+      connectionId: 'cross-out',
+      targetId: 'target',
+      targetTask: target,
+      description: 'blocks',
+    });
     expect(result.incoming).toEqual([
       {
+        connectionId: 'cross-in',
         sourceId: 'incoming',
         sourceTask: incoming,
         description: 'relates',

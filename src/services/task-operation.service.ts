@@ -1,9 +1,10 @@
 import { Injectable, inject } from '@angular/core';
-import { Task, Project, Attachment, TaskAttentionDraftItem } from '../models';
+import { Task, Project, Attachment, TaskAttentionDraftItem, Connection } from '../models';
 import { LayoutService } from './layout.service';
 import {
   DurableDeleteResult,
   DurableRestoreResult,
+  type TrashRestorePreview,
   TaskTrashService,
 } from './task-trash.service';
 import { SubtreeOperationsService } from './subtree-operations.service';
@@ -475,8 +476,18 @@ export class TaskOperationService {
     return this.trashService.restoreTask(taskId);
   }
 
-  restoreTaskDurably(taskId: string): Promise<DurableRestoreResult> {
-    return this.trashService.restoreTaskDurably(taskId);
+  previewRestoreTask(taskId: string): Promise<TrashRestorePreview> {
+    return this.trashService.previewRestoreTask(taskId);
+  }
+
+  restoreStandaloneTaskDurably(taskId: string, operationId?: string): Promise<boolean> {
+    return this.trashService.restoreStandaloneTaskDurably(taskId, operationId);
+  }
+
+  restoreTaskDurably(taskId: string, expectedOperationId?: string | null): Promise<DurableRestoreResult> {
+    return expectedOperationId === undefined
+      ? this.trashService.restoreTaskDurably(taskId)
+      : this.trashService.restoreTaskDurably(taskId, expectedOperationId);
   }
 
   /**
@@ -631,12 +642,20 @@ export class TaskOperationService {
    * 添加跨树连接
    * @see TaskConnectionService.addCrossTreeConnection
    */
-  addCrossTreeConnection(sourceId: string, targetId: string): Promise<boolean> {
-    return this.taskConn.addCrossTreeConnection(sourceId, targetId);
+  addCrossTreeConnection(
+    sourceId: string,
+    targetId: string,
+    relationKind: NonNullable<Connection['relationKind']> = 'reference',
+  ): Promise<boolean> {
+    return this.taskConn.addCrossTreeConnection(sourceId, targetId, relationKind);
   }
 
-  addCrossTreeConnectionDurably(sourceId: string, targetId: string): Promise<boolean> {
-    return this.taskConn.addCrossTreeConnectionDurably(sourceId, targetId);
+  addCrossTreeConnectionDurably(
+    sourceId: string,
+    targetId: string,
+    relationKind: NonNullable<Connection['relationKind']> = 'reference',
+  ): Promise<boolean> {
+    return this.taskConn.addCrossTreeConnectionDurably(sourceId, targetId, relationKind);
   }
 
   /**

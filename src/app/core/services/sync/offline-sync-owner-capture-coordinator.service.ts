@@ -1,4 +1,5 @@
 import { Injectable, inject } from '@angular/core';
+import { isStructuralTaskPayload } from '../../../../services/action-queue.types';
 import { AuthService } from '../../../../services/auth.service';
 import { SyncRpcClientService } from '../../../../services/sync-rpc-client.service';
 import { FEATURE_FLAGS } from '../../../../config/feature-flags.config';
@@ -162,6 +163,7 @@ export class OfflineSyncOwnerCaptureCoordinatorService {
       throw new Error('ActionQueue owner changed while capturing legacy commands');
     }
     for (const action of this.actionQueue.pendingActions()) {
+      if (action.entityType === 'task' && isStructuralTaskPayload(action.payload)) continue;
       const adapted = queuedActionToOfflineCommand(action, context).command;
       await this.captureLegacyCandidate(ownerUserId, store, byOperationId, adapted,
         async () => actionHooks.captureQueuedAction(ownerUserId, action), action);

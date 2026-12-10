@@ -222,6 +222,8 @@ describe('convertBackupDataToExportData', () => {
         source: 'task-completed',
         target: 'task-2',
         updatedAt: '2026-06-08T06:00:00.000Z',
+        relationKind: 'reference',
+        identityVersion: 2,
       }],
     }));
 
@@ -233,6 +235,8 @@ describe('convertBackupDataToExportData', () => {
     expect(exportData?.projects[0].connections[0]).toEqual(expect.objectContaining({
       id: 'connection-lww',
       updatedAt: '2026-06-08T06:00:00.000Z',
+      relationKind: 'reference',
+      identityVersion: 2,
     }));
   });
 

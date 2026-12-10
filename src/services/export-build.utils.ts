@@ -150,6 +150,7 @@ export interface ExportTask {
   deletedAt?: string | null;
   /** 完整删除前结构元数据；恢复必须保留原 ID/字节 */
   deletedMeta?: Task['deletedMeta'];
+  lastTaskOnlyRestore?: Task['lastTaskOnlyRestore'];
   /** 删除前保存的显式连接；恢复必须保留原 ID/关系 */
   deletedConnections?: Connection[];
   /** 停泊元数据（A3.11：导出时清除 contextSnapshot） */
@@ -173,6 +174,10 @@ export interface ExportConnection {
   updatedAt?: string;
   /** 软删除时间戳（回收站中的连接） */
   deletedAt?: string | null;
+  /** 显式业务关系语义；缺省表示历史未知。 */
+  relationKind?: 'dependency' | 'reference';
+  /** 显式关系身份版本；缺省保留旧端点唯一语义。 */
+  identityVersion?: 1 | 2;
 }
 
 /**
@@ -356,6 +361,7 @@ function sanitizeTaskForExport(
     hasIncompleteTask: task.hasIncompleteTask,
     deletedAt: task.deletedAt,
     ...(task.deletedMeta !== undefined ? { deletedMeta: structuredClone(task.deletedMeta) } : {}),
+    ...(task.lastTaskOnlyRestore ? { lastTaskOnlyRestore: structuredClone(task.lastTaskOnlyRestore) } : {}),
     ...(task.deletedConnections !== undefined
       ? { deletedConnections: structuredClone(task.deletedConnections) }
       : {}),
@@ -426,6 +432,8 @@ function sanitizeConnectionForExport(connection: Connection): ExportConnection {
     description: connection.description,
     updatedAt: connection.updatedAt,
     deletedAt: connection.deletedAt,
+    ...(connection.relationKind === undefined ? {} : { relationKind: connection.relationKind }),
+    ...(connection.identityVersion === undefined ? {} : { identityVersion: connection.identityVersion }),
   };
 }
 

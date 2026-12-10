@@ -8,6 +8,7 @@ import type {
 } from '../models';
 import type { TaskParkingMeta } from '../models/parking';
 import type { ExportTask } from './export.service';
+import { sanitizeLastTaskOnlyRestore } from '../utils/validation';
 
 export interface ConvertExportTaskOptions {
   idMap?: ReadonlyMap<string, string>;
@@ -24,6 +25,7 @@ export function convertExportTaskToTask(
     ? (options.idMap?.get(exportTask.parentId) ?? exportTask.parentId)
     : null;
   const recovered = normalizeImportedRecoveryEvidence(exportTask, options.idMap);
+  const lastTaskOnlyRestore = options.idMap ? undefined : sanitizeLastTaskOnlyRestore(exportTask.lastTaskOnlyRestore, newId);
 
   return {
     id: newId,
@@ -51,6 +53,7 @@ export function convertExportTaskToTask(
     hasIncompleteTask: exportTask.hasIncompleteTask,
     deletedAt: exportTask.deletedAt,
     ...(recovered.deletedMeta ? { deletedMeta: recovered.deletedMeta } : {}),
+    ...(lastTaskOnlyRestore ? { lastTaskOnlyRestore } : {}),
     ...(recovered.deletedConnections ? { deletedConnections: recovered.deletedConnections } : {}),
     parkingMeta: normalizeImportedParkingMeta(exportTask.parkingMeta, now),
     attentionMeta: exportTask.attentionMeta ?? null,

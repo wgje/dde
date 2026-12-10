@@ -2,7 +2,7 @@ import { Injectable, inject } from '@angular/core';
 import { FLOATING_TREE_CONFIG } from '../../../../config';
 import type { Task } from '../../../../models';
 import { LoggerService } from '../../../../services/logger.service';
-import type { SyncRpcResult, TaskWriteIntent } from '../../../../services/sync-rpc-client.service';
+import type { SyncRpcResult, TaskStructureTaskOnlyRestoreRpcPayload, TaskWriteIntent } from '../../../../services/sync-rpc-client.service';
 import type { TaskStructureKeepChildrenRpcPayload, TaskStructureKeepChildrenRestoreRpcPayload } from '../../../../models/task-structure-keep-children-manifest';
 import type { RetryQueueUnknownOutcomeReconcileResult } from './retry-queue.types';
 import { TaskSyncDeleteService } from './task-sync-delete.service';
@@ -116,6 +116,10 @@ export class TaskSyncOperationsService {
     abortSignal?: AbortSignal,
   ): Promise<SyncRpcResult> {
     return await this.deleteOps.getTaskStructureOperationForTask(projectId, deletedTaskId, abortSignal);
+  }
+
+  async restoreTaskOnly(payload: TaskStructureTaskOnlyRestoreRpcPayload, abortSignal?: AbortSignal): Promise<SyncRpcResult> {
+    return await this.deleteOps.restoreTaskOnly(payload, abortSignal);
   }
 
   async restoreTaskStructureOperation(

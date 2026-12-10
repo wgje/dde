@@ -13,6 +13,9 @@
 import { vi, describe, it, expect, beforeEach } from 'vitest';
 import { Injector, runInInjectionContext } from '@angular/core';
 import { TaskTrashService } from './task-trash.service';
+import { captureTaskStructureRecoveryReceipt } from './task-structure-recovery';
+import { sanitizeProjectForExport } from './export-build.utils';
+import { convertExportTaskToTask } from './import-task-conversion.helpers';
 import { LoggerService } from './logger.service';
 import { LayoutService } from './layout.service';
 import { ParkingService } from './parking.service';
@@ -245,6 +248,28 @@ describe('TaskTrashService', () => {
       expect(childTask?.stage).toBe(1);
     });
     
+    it('keeps earlier connection tombstones out of a keep-children deletion receipt', async () => {
+      const root = createTask({ id: 'root' });
+      const child = createTask({ id: 'child', parentId: 'root', stage: 2 });
+      const external = createTask({ id: 'external' });
+      const earlier = {
+        id: 'older-link', source: 'root', target: 'child', title: 'Earlier link',
+        updatedAt: '2026-04-01T00:00:00.000Z', deletedAt: '2026-04-01T00:00:00.000Z',
+      };
+      const externalLink = {
+        id: 'external-link', source: 'root', target: 'external', description: 'External relation',
+      };
+      currentProject = { ...createProject([root, child, external]), syncSource: 'local-only', connections: [earlier, externalLink] };
+
+      const result = await service.deleteTaskDurably(root.id, true);
+
+      expect(result.saved).toBe(true);
+      expect(result.deletedConnectionIds).toEqual([externalLink.id]);
+      expect(currentProject.connections).toEqual([earlier]);
+      expect(currentProject.tasks.find(task => task.id === root.id)?.deletedMeta?.structureRecovery?.connections)
+        .toEqual([externalLink]);
+    });
+
     it('删除任务应同时删除相关连接', async () => {
       const task1 = createTask({ id: 'task1' });
       const task2 = createTask({ id: 'task2' });
@@ -700,6 +725,51 @@ describe('TaskTrashService', () => {
       expect(currentProject.tasks.find(t => t.id === 'task-1')?.deletedAt).toBeNull();
     });
 
+    it('archives the exact local receipt after restoring a root without pulling back a moved child', async () => {
+      const initialRoot = createTask({ content: 'keep root content' });
+      const initialChild = createTask({ parentId: initialRoot.id, stage: 2 });
+      const otherParent = createTask();
+      const deletedAt = '2026-12-11T01:00:00.000Z';
+      const root = { ...initialRoot, stage: null, deletedAt, structureToken: crypto.randomUUID() };
+      const promoted = { ...initialChild, parentId: null, stage: 1, structureToken: crypto.randomUUID() };
+      const receipt = captureTaskStructureRecoveryReceipt({
+        ownerUserId: 'local-user', projectId: 'project-1', projectGeneration: 1,
+        operationId: crypto.randomUUID(), deletedTaskId: root.id, createdAt: deletedAt,
+        before: [initialRoot, initialChild], after: [root, promoted], connections: [],
+        postStructureTokens: { [root.id]: root.structureToken, [promoted.id]: promoted.structureToken },
+      });
+      const moved = { ...promoted, parentId: otherParent.id, stage: 2, structureToken: crypto.randomUUID() };
+      currentProject = { ...createProject([{
+        ...root, deletedMeta: { parentId: null, stage: 1, order: root.order, rank: root.rank, x: root.x, y: root.y,
+          structureRecovery: receipt },
+      }, moved, otherParent]), syncSource: 'local-only' };
+
+      await expect(service.previewRestoreTask(root.id)).resolves.toEqual({ kind: 'standalone', operationId: receipt.operationId });
+      await expect(service.restoreStandaloneTaskDurably(root.id, receipt.operationId)).resolves.toBe(true);
+      expect(currentProject.tasks[1]).toBe(moved);
+      expect(currentProject.tasks[0].deletedMeta).toBeUndefined();
+      const exported = sanitizeProjectForExport(currentProject, () => []).tasks.find(task => task.id === root.id)!;
+      expect(convertExportTaskToTask(exported).lastTaskOnlyRestore?.receipt).toEqual(receipt);
+      expect(recordAndUpdateDurablyOptions).toHaveProperty('structureRecoveryConsumption.operationId', receipt.operationId);
+    });
+
+    it('safely restores a historical task with no structure evidence into the unassigned area', async () => {
+      const root = createTask({ id: 'legacy-root', title: '原任务', content: '原内容',
+        parentId: 'missing-parent', deletedAt: '2026-11-01T00:00:00.000Z' });
+      const child = createTask({ id: 'deleted-child', parentId: root.id, deletedAt: root.deletedAt });
+      currentProject = { ...createProject([root, child]), syncSource: 'local-only' };
+
+      await expect(service.previewRestoreTask(root.id)).resolves.toEqual({ kind: 'standalone' });
+      await expect(service.restoreStandaloneTaskDurably(root.id)).resolves.toBe(true);
+      expect(currentProject.tasks).toEqual([
+        expect.objectContaining({ id: root.id, title: root.title, content: root.content,
+          deletedAt: null, parentId: null, stage: null }),
+        child,
+      ]);
+      expect(mockTombstoneService.clearLocalTombstones).toHaveBeenCalledWith(currentProject.id, [root.id]);
+      await expect(service.restoreStandaloneTaskDurably(root.id)).resolves.toBe(false);
+    });
+
     it('restoreTask 默认入口 durable 写入失败时不得清理 tombstone 或提交 UI 恢复', async () => {
       const task = createTask({
         id: 'task-1',
@@ -720,6 +790,76 @@ describe('TaskTrashService', () => {
   });
 
   describe('跨设备结构恢复', () => {
+    it('previews effects without writing and fences the confirmed manifest operation', async () => {
+      const { project, rootId, plan } = crossDeviceFixture();
+      currentProject = project;
+      manifestRecovery.loadRestorePlan.mockResolvedValue({
+        operationId: plan.operationId, projectId: project.id, deletedTaskId: rootId,
+        manifestDigest: 'c'.repeat(64), restorePlan: plan,
+      });
+
+      await expect(service.previewRestoreTask(rootId)).resolves.toEqual({
+        kind: 'structure', operationId: plan.operationId, taskTitles: ['root', 'child'], connectionCount: 1,
+      });
+      expect(recordAndUpdateDurably).not.toHaveBeenCalled();
+      await expect(service.restoreTaskDurably(rootId, crypto.randomUUID()))
+        .resolves.toMatchObject({ saved: false, blockedReason: 'structure-recovery-rejected' });
+      expect(recordAndUpdateDurably).not.toHaveBeenCalled();
+      await expect(service.restoreTaskDurably(rootId, plan.operationId)).resolves.toMatchObject({ saved: true });
+    });
+
+    it('restores only the deleted root from a valid manifest after another device moves its child', async () => {
+      const { project, rootId, childId, plan } = crossDeviceFixture();
+      const newParentId = crypto.randomUUID();
+      const root = { ...project.tasks[0], structureRevision: '5' };
+      const child = { ...project.tasks[1], parentId: newParentId, stage: 2, content: 'latest child edit', structureRevision: '8' };
+      currentProject = { ...project, tasks: [root, child, createTask({ id: newParentId })] };
+      plan.localStructureRevisions = { [rootId]: '5', [childId]: '7' };
+      manifestRecovery.loadRestorePlan.mockResolvedValue({
+        operationId: plan.operationId, projectId: project.id, deletedTaskId: rootId,
+        manifestDigest: 'c'.repeat(64), restorePlan: plan,
+      });
+
+      await expect(service.previewRestoreTask(rootId)).resolves.toEqual({ kind: 'standalone', operationId: plan.operationId });
+      await expect(service.restoreStandaloneTaskDurably(rootId, crypto.randomUUID())).resolves.toBe(false);
+      await expect(service.restoreStandaloneTaskDurably(rootId, plan.operationId)).resolves.toBe(true);
+      expect(currentProject.tasks[0]).toMatchObject({ id: rootId, content: root.content, deletedAt: null, parentId: null, stage: null });
+      expect(currentProject.tasks[1]).toBe(child);
+      expect(currentProject.connections).toBe(project.connections);
+      expect(recordAndUpdateDurablyOptions).toMatchObject({ structureTaskOnlyRestore: {
+        operationId: plan.operationId, deletedTaskId: rootId, expectedDeletedAt: root.deletedAt,
+      } });
+      expect(recordAndUpdateDurablyOptions).not.toHaveProperty('structureRestore');
+      expect(mockTombstoneService.clearLocalTombstones).toHaveBeenCalledExactlyOnceWith(project.id, [rootId]);
+    });
+
+    it('refuses both recovery modes if the deleted root revision has changed', async () => {
+      const { project, rootId, childId, plan } = crossDeviceFixture();
+      plan.localStructureRevisions = { [rootId]: '5', [childId]: '7' };
+      currentProject = { ...project, tasks: [{ ...project.tasks[0], structureRevision: '6' }, project.tasks[1]] };
+      manifestRecovery.loadRestorePlan.mockResolvedValue({ restorePlan: plan });
+      await expect(service.previewRestoreTask(rootId)).resolves.toEqual({ kind: 'blocked', reason: 'structure-recovery-rejected' });
+      await expect(service.restoreStandaloneTaskDurably(rootId, plan.operationId)).resolves.toBe(false);
+    });
+
+    it('refuses a restore preview when deletion changes during manifest lookup', async () => {
+      const { project, rootId } = crossDeviceFixture();
+      currentProject = project;
+      const lookup = createDeferred<unknown>();
+      manifestRecovery.loadRestorePlan.mockReturnValueOnce(lookup.promise);
+
+      const preview = service.previewRestoreTask(rootId);
+      currentProject = {
+        ...project,
+        tasks: project.tasks.map(task => task.id === rootId
+          ? { ...task, deletedAt: '2026-12-11T00:00:00.000Z' } : task),
+      };
+      lookup.resolve(null);
+
+      await expect(preview).resolves.toEqual({ kind: 'blocked', reason: 'structure-recovery-rejected' });
+      expect(recordAndUpdateDurably).not.toHaveBeenCalled();
+    });
+
     it('无本地收据时按服务端 manifest 恢复原拓扑并发出精确 outbox 计划', async () => {
       const { project, rootId, childId, connectionId, plan } = crossDeviceFixture();
       currentProject = project;

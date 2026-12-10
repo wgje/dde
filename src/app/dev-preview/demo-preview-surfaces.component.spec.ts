@@ -118,7 +118,10 @@ describe('DemoPreviewSurfacesComponent memory isolation', () => {
     await fixture.whenStable();
     fixture.detectChanges();
     expect(memory.deletedTasks()).toHaveLength(1);
-    expect(fixture.nativeElement.textContent).toContain('恢复失败');
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(fixture.nativeElement.textContent).toContain('恢复失败');
+    });
   });
   it('renders real daily-slot actions and changes only local progress', async () => {
     const fixture = render('focus', 'daily');
@@ -258,6 +261,69 @@ describe('DemoPreviewSurfacesComponent memory isolation', () => {
     fixture.componentInstance.siyuanAction('test'); fixture.detectChanges();
     expect(fixture.nativeElement.textContent).toContain('没有网络请求');
   });
+  it('mounts the real trash and leaves the example unchanged until the reviewed structure is confirmed', async () => {
+    const fixture = render('recovery', 'structure-before');
+    const component = fixture.nativeElement.querySelector('app-trash-modal') as HTMLElement;
+    const start = component.querySelector('button[title="恢复任务"]') as HTMLButtonElement;
+    expect(start).not.toBeNull();
+    start.click();
+    await fixture.whenStable();
+    fixture.detectChanges();
+    const plan = await vi.waitFor(() => {
+      fixture.detectChanges();
+      const renderedPlan = component.querySelector('[data-testid="trash-structure-plan"]') as HTMLElement;
+      expect(renderedPlan).not.toBeNull();
+      return renderedPlan;
+    });
+    expect(plan.textContent).toContain('保留的演示子任务');
+    expect(fixture.componentInstance.memory.deletedTasks()).toHaveLength(1);
+    (plan.querySelector('button') as HTMLButtonElement).click();
+    await fixture.whenStable();
+    fixture.detectChanges();
+    await vi.waitFor(() => expect(fixture.componentInstance.memory.deletedTasks()).toHaveLength(0));
+  });
+
+  it('offers an isolated task recovery when the historic structure is missing', async () => {
+    const fixture = render('recovery', 'standalone-before');
+    const root = fixture.componentInstance.memory.deletedTasks()[0];
+    const start = fixture.nativeElement.querySelector('button[title="恢复任务"]') as HTMLButtonElement;
+    start.click();
+    const confirm = await vi.waitFor(() => {
+      fixture.detectChanges();
+      const button = fixture.nativeElement.querySelector('[data-testid="trash-standalone-plan"] button') as HTMLButtonElement;
+      expect(button.textContent?.trim()).toBe('仅恢复任务');
+      return button;
+    });
+    confirm.click();
+    await vi.waitFor(() => expect(fixture.componentInstance.memory.tasks().find(task => task.id === root.id))
+      .toMatchObject({ deletedAt: null, parentId: null, stage: null }));
+  });
+
+  it('restores just the root after a child moved and leaves the child at its new parent', async () => {
+    const fixture = render('recovery', 'structure-changed');
+    const memory = fixture.componentInstance.memory;
+    const root = memory.deletedTasks()[0];
+    const child = memory.tasks().find(task => task.parentId !== null)!;
+    (fixture.nativeElement.querySelector('button[title="恢复任务"]') as HTMLButtonElement).click();
+    const plan = await vi.waitFor(() => {
+      fixture.detectChanges();
+      const plan = fixture.nativeElement.querySelector('[data-testid="trash-standalone-plan"]') as HTMLElement;
+      expect(plan?.textContent).toContain('子任务保留当前位置');
+      return plan;
+    });
+    (plan.querySelector('button') as HTMLButtonElement).click();
+    await vi.waitFor(() => expect(memory.tasks().find(task => task.id === root.id))
+      .toMatchObject({ deletedAt: null, stage: null }));
+    expect(memory.tasks().find(task => task.id === child.id)).toBe(child);
+  });
+
+  it('shows the root-only result on initial mount without replaying the action', () => {
+    const fixture = render('recovery', 'standalone-restored');
+    expect(fixture.nativeElement.querySelector('app-trash-modal')).not.toBeNull();
+    expect(fixture.componentInstance.memory.deletedTasks()).toHaveLength(0);
+    expect(fixture.componentInstance.memory.tasks().some(task => task.parentId !== null)).toBe(true);
+  });
+
   it('starts a new component with a new baseline and does not retain previous edits', async () => {
     const first = render('recovery');
     await first.componentInstance.memory.restoreTask(first.componentInstance.memory.deletedTasks()[0].id);

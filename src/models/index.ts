@@ -134,6 +134,7 @@ export interface Task {
   deletedAt?: string | null;
 
   // Client-only restore metadata (not persisted as task columns).
+  lastTaskOnlyRestore?: { restoredAt: string; receipt: TaskStructureRecoveryReceipt };
   deletedConnections?: Connection[];
   deletedMeta?: {
     parentId: string | null;
@@ -181,6 +182,8 @@ export interface Connection {
   updatedAt?: string;
   /** 1/省略=旧端点唯一；2=显式独立关系，仅新建关系使用。 */
   identityVersion?: 1 | 2;
+  /** 显式业务关系语义；缺省表示历史关系，不能按端点猜测。 */
+  relationKind?: 'dependency' | 'reference';
 }
 
 /**

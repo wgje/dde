@@ -159,6 +159,8 @@ describe('export build utils', () => {
         target: 'task-2',
         updatedAt: '2026-06-08T01:23:45.000Z',
         deletedAt: null,
+        relationKind: 'dependency',
+        identityVersion: 2,
       }],
     });
 
@@ -168,6 +170,8 @@ describe('export build utils', () => {
       id: 'connection-1',
       updatedAt: '2026-06-08T01:23:45.000Z',
       deletedAt: null,
+      relationKind: 'dependency',
+      identityVersion: 2,
     }));
   });
 

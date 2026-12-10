@@ -18,7 +18,7 @@ import {
 import { FlowLinkTransientUiController } from './flow-link-transient-ui.controller';
 import { FlowLinkEditorDragController } from './flow-link-editor-drag.controller';
 import { FlowLinkConnectionEditorController } from './flow-link-connection-editor.controller';
-import { Task } from '../../../../models';
+import type { Connection, Task } from '../../../../models';
 import { 
   LinkTypeDialogData, 
   ConnectionEditorData,
@@ -355,7 +355,7 @@ export class FlowLinkService {
   /**
    * 确认创建关联连接（跨树）
    */
-  async confirmCrossTreeLink(): Promise<boolean> {
+  async confirmCrossTreeLink(relationKind: NonNullable<Connection['relationKind']> = 'reference'): Promise<boolean> {
     const dialog = this.linkTypeDialog();
     if (!dialog) return false;
     const owner = this.captureTransientUiOwner();
@@ -379,7 +379,7 @@ export class FlowLinkService {
       if (!this.isTransientUiOwnerCurrent(owner)) return false;
     }
 
-    const saved = await this.taskOps.connectionAdapter.addCrossTreeConnection(dialog.sourceId, dialog.targetId);
+    const saved = await this.taskOps.connectionAdapter.addCrossTreeConnection(dialog.sourceId, dialog.targetId, relationKind);
     if (!this.isTransientUiOwnerCurrent(owner)) return saved;
     if (!saved) {
       this.toast.error('创建关联失败', '关联变更未能写入本地队列');

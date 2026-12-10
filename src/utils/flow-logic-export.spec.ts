@@ -32,6 +32,7 @@ function connection(overrides: Pick<Connection, 'id' | 'source' | 'target'> & Pa
     description: overrides.description,
     updatedAt: overrides.updatedAt ?? '2026-01-01T00:00:00.000Z',
     deletedAt: overrides.deletedAt,
+    relationKind: overrides.relationKind,
   };
 }
 
@@ -82,7 +83,7 @@ describe('exportProjectLogic', () => {
         }),
       ],
       connections: [
-        connection({ id: 'cross', source: 'root', target: 'floating', title: 'Cross' }),
+        connection({ id: 'cross', source: 'root', target: 'floating', title: 'Cross', relationKind: 'reference' }),
         connection({ id: 'duplicate-parent-child', source: 'root', target: 'child', title: 'Duplicate' }),
         connection({ id: 'orphan', source: 'root', target: 'missing', title: 'Orphan' }),
         connection({ id: 'self-loop', source: 'floating', target: 'floating', title: 'Loop' }),
@@ -93,23 +94,29 @@ describe('exportProjectLogic', () => {
 
     expect(result.stats).toEqual({
       totalTasks: 3,
-      totalConnections: 2,
+      totalConnections: 3,
       roots: 1,
       floatingRoots: 1,
       maxTreeDepth: 2,
     });
     expect(result.invariants.map(item => item.code)).toEqual(expect.arrayContaining([
       'ORPHAN_CONNECTIONS',
-      'DUPLICATE_PARENT_CHILD_EDGE',
+      'PARENT_ENDPOINT_OVERLAP',
       'CROSS_TREE_CYCLE',
       'SELF_LOOP_CONNECTION',
     ]));
     expect(result.warnings).toEqual(expect.arrayContaining([
       '发现 1 条孤儿连接（端点缺失）',
-      '发现 1 条与 parentId 重复的历史父子边（数据污染，建议清理）',
+      '发现 1 条关联与 parentId 端点重合；语义未知，已完整保留，请逐条核对',
     ]));
     expect(result.mermaid).toContain('flowchart TD');
     expect(result.mermaid).toContain('N_root ==> N_child');
+    expect(result.mermaid).toContain('N_root -. "Duplicate" .-> N_child');
+    expect(result.yaml).toContain('id: "duplicate-parent-child"');
+    expect(result.yaml).toContain('source_id: "root"');
+    expect(result.yaml).toContain('relation_kind: "unknown"');
+    expect(result.yaml).toContain('relation_kind: "reference"');
+    expect(result.yaml).toContain('target_id: "child"');
     expect(result.mermaid).toContain('N_root -. "Cross" .-> N_floating');
     expect(result.yaml).toContain('project:');
     expect(result.yaml).toContain('parking_meta:');

@@ -1,5 +1,19 @@
 import type { LinkDataRef } from '../../../../models/flow-view-state';
 
+export function isSavedFlowConnectionLink(
+  linkData: Record<string, unknown> | null | undefined,
+): boolean {
+  const projectionSource = linkData?.['linkSource'];
+  if (projectionSource === 'hierarchy') return false;
+  if (projectionSource === 'stored-connection') return true;
+
+  // Legacy snapshots predate linkSource. A canonical connection ID is safer than the old
+  // styling flag, which merely described the rendered template.
+  const connectionId = linkData?.['connectionId'];
+  return typeof connectionId === 'string' && connectionId.length > 0 ||
+    linkData?.['isCrossTree'] === true;
+}
+
 export interface FlowLinkDeleteRequest {
   fromKey: string;
   toKey: string;
@@ -27,7 +41,7 @@ export function resolveFlowLinkDeleteRequest(
     fromKey,
     toKey,
     ...(typeof connectionId === 'string' && connectionId ? { connectionId } : {}),
-    isCrossTree: linkData?.['isCrossTree'] === true,
+    isCrossTree: isSavedFlowConnectionLink(linkData),
   };
 }
 

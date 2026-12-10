@@ -101,6 +101,65 @@ describe('DemoFlowControlsPreviewComponent real safe controls', () => {
     expect(fixture.componentInstance.memory.selectionCount()).toBe(0);
     fixture.destroy();
   });
+  it('emits the selected relation kind from the real link-type dialog', async () => {
+    const fixture = await render('link-type');
+    const dialog = fixture.debugElement.query(By.directive(FlowLinkTypeDialogComponent));
+    const buttons = Array.from(dialog.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>);
+    const dependency = buttons.find(button => button.textContent?.trim() === '任务依赖');
+    expect(dependency).toBeDefined();
+    dependency?.click();
+    expect(fixture.componentInstance.memory.message()).toBe('已建立虚拟任务依赖');
+    const reference = buttons.find(button => button.textContent?.trim() === '关联引用');
+    expect(reference).toBeDefined();
+    reference?.click();
+    expect(fixture.componentInstance.memory.message()).toBe('已建立虚拟关联引用');
+    fixture.destroy();
+  });
+
+  it('labels a persisted connection as an association instead of a tree edge', async () => {
+    const fixture = await render('link-action');
+    try {
+      expect(fixture.nativeElement.textContent).toContain('关联');
+      expect(fixture.nativeElement.textContent).not.toContain('跨树连接');
+      expect(Array.from(fixture.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>)
+        .some((button) => button.textContent?.trim() === '编辑')).toBe(true);
+    } finally { fixture.destroy(); }
+  });
+
+  it('opens the real association editor from the menu', async () => {
+    const before = await render('link-action');
+    const edit = Array.from(before.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>)
+      .find(button => button.textContent?.trim() === '编辑');
+    edit?.click();
+    before.detectChanges();
+    expect(before.debugElement.query(By.directive(FlowConnectionEditorComponent))).not.toBeNull();
+    expect(before.componentInstance.connection().mode).toBe('edit');
+    before.destroy();
+  });
+
+  it('renders the association editor result directly', async () => {
+    const result = await render('link-action-edit-result');
+    expect(result.debugElement.query(By.directive(FlowConnectionEditorComponent))).not.toBeNull();
+    expect(result.componentInstance.connection().mode).toBe('edit');
+    result.destroy();
+  });
+
+  it('keeps the derived hierarchy action separate from a stored connection', async () => {
+    const fixture = await render('link-action-parent');
+    try {
+      expect(fixture.nativeElement.textContent).toContain('父子关系');
+      expect(fixture.nativeElement.textContent).toContain('解除');
+      expect(fixture.nativeElement.textContent).not.toContain('编辑');
+    } finally { fixture.destroy(); }
+  });
+
+  it('labels deletion of a persisted connection as removing an association', async () => {
+    const fixture = await render('link-delete-hint');
+    try {
+      expect(fixture.nativeElement.textContent).toContain('删除关联');
+    } finally { fixture.destroy(); }
+  });
+
   it('keeps connection edits in memory and initializes another preview freshly', async () => {
     const fixture = await render('connection-edit');
     const editor = fixture.debugElement.query(By.directive(FlowConnectionEditorComponent)).componentInstance as FlowConnectionEditorComponent;

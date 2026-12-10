@@ -45,9 +45,9 @@ export function checkInvariants(input: InvariantInput): InvariantCheckResult[] {
     message: 'connection.source/target 指向的 task 不存在（已归档/软删/脏数据）',
   });
   appendConnectionInvariant(results, input.duplicateParentChildConnections, {
-    code: 'DUPLICATE_PARENT_CHILD_EDGE',
+    code: 'PARENT_ENDPOINT_OVERLAP',
     severity: 'warning',
-    message: 'connections 含与 parentId 重复的历史父子边，建议清理',
+    message: '持久化关联与父子关系端点重合，记录独立保留',
   });
   appendCycleInvariant(results, input.cycles);
   appendDepthInvariant(results, input);

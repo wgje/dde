@@ -454,7 +454,8 @@ function sameConnectionIdentityAndBody(left: Connection, right: Connection): boo
     && left.target === right.target
     && (left.title ?? null) === (right.title ?? null)
     && (left.description ?? null) === (right.description ?? null)
-    && (left.identityVersion ?? 1) === (right.identityVersion ?? 1);
+    && (left.identityVersion ?? 1) === (right.identityVersion ?? 1)
+    && (left.relationKind ?? null) === (right.relationKind ?? null);
 }
 
 function isExactConnectionTombstonePostimage(
@@ -561,7 +562,11 @@ function isConnectionRecord(value: unknown): value is Connection {
     if (fieldValue !== undefined && fieldValue !== null && typeof fieldValue !== 'string') return false;
   }
   const deletedAt = connection['deletedAt'];
-  return deletedAt === undefined || deletedAt === null || typeof deletedAt === 'string';
+  if (deletedAt !== undefined && deletedAt !== null && typeof deletedAt !== 'string') return false;
+  const relationKind = connection['relationKind'];
+  return relationKind === undefined
+    || relationKind === 'dependency'
+    || relationKind === 'reference';
 }
 
 export function isTaskStructureRecoveryReceipt(value: unknown): value is TaskStructureRecoveryReceipt {

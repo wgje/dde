@@ -23378,3 +23378,636 @@ END;
 $task_structure_manifest_policy_initplan$;
 
 NOTIFY pgrst, 'reload schema';
+
+-- Source migration 20261211010000_connection_relation_kind.sql
+
+-- Persist explicit business relation semantics. NULL means legacy unknown;
+-- omission by an older writer preserves an already-known value.
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '60s';
+
+ALTER TABLE public.connections
+  ADD COLUMN IF NOT EXISTS relation_kind TEXT;
+COMMENT ON COLUMN public.connections.relation_kind IS
+  'Explicit business relation semantic. NULL means historical/legacy unknown; never inferred from endpoints.';
+
+DO $relation_kind_column$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_constraint
+    WHERE conrelid = 'public.connections'::regclass
+      AND conname = 'connections_relation_kind_check'
+  ) THEN
+    ALTER TABLE public.connections
+      ADD CONSTRAINT connections_relation_kind_check
+      CHECK (relation_kind IS NULL OR relation_kind IN ('dependency', 'reference'));
+  END IF;
+END
+$relation_kind_column$;
+
+-- Older bulk/REST writers can send NULL for an omitted column. Preserve the
+-- classification already attached to this record when the update lacks a value.
+CREATE OR REPLACE FUNCTION public.preserve_connection_relation_kind()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = pg_catalog
+AS $function$
+BEGIN
+  NEW.relation_kind := OLD.relation_kind;
+  RETURN NEW;
+END;
+$function$;
+REVOKE ALL ON FUNCTION public.preserve_connection_relation_kind()
+  FROM PUBLIC, anon, authenticated, service_role;
+DROP TRIGGER IF EXISTS preserve_connection_relation_kind ON public.connections;
+CREATE TRIGGER preserve_connection_relation_kind
+  BEFORE UPDATE OF relation_kind ON public.connections
+  FOR EACH ROW WHEN (OLD.relation_kind IS NOT NULL AND NEW.relation_kind IS NULL)
+  EXECUTE FUNCTION public.preserve_connection_relation_kind();
+
+DO $relation_kind_rpc$
+DECLARE
+  v_fn oid := pg_catalog.to_regprocedure('public.sync_upsert_connection__unguarded_20260628(jsonb)');
+  v_body text;
+  v_definition text;
+  v_after text;
+  v_expected_body_md5 CONSTANT text := 'b6baaad032e7d3a55a5c3ceaa397b804';
+BEGIN
+  IF v_fn IS NULL THEN RAISE EXCEPTION 'connection upsert helper missing'; END IF;
+  SELECT pg_catalog.pg_get_functiondef(v_fn),
+         replace(p.prosrc,chr(13)||chr(10),chr(10))
+    INTO v_definition,v_body
+    FROM pg_catalog.pg_proc p WHERE p.oid=v_fn;
+  IF position('v_relation_kind TEXT' IN v_body) > 0
+     AND position('relation_kind = CASE WHEN' IN v_body) > 0 THEN
+    IF pg_catalog.md5(v_body) <> v_expected_body_md5 THEN
+      RAISE EXCEPTION 'relation kind RPC postimage drift: %', pg_catalog.md5(v_body);
+    END IF;
+    RETURN;
+  END IF;
+  IF pg_catalog.md5(v_body) <> 'ff79a3724c4e11a28b387837b8c82413' THEN
+    RAISE EXCEPTION 'relation kind requires reviewed identity-version RPC postimage';
+  END IF;
+  IF position('  v_identity_version SMALLINT := COALESCE((v_conn->>''identity_version'')::SMALLINT, 1);' IN v_body) = 0
+     OR position('  SELECT ct.deleted_at INTO v_same_id_tombstone_deleted' IN v_body) = 0
+     OR position('INSERT INTO public.connections AS c (id, project_id, source_id, target_id, title, description, deleted_at, updated_at, identity_version)' IN v_body) = 0
+     OR position('    NOW(),'||chr(10)||'    v_identity_version' IN v_body) = 0
+     OR position('        identity_version = GREATEST(c.identity_version, EXCLUDED.identity_version)' IN v_body) = 0 THEN
+    RAISE EXCEPTION 'relation kind RPC anchors drift';
+  END IF;
+  v_definition := replace(v_definition,
+    '  v_identity_version SMALLINT := COALESCE((v_conn->>''identity_version'')::SMALLINT, 1);',
+    '  v_identity_version SMALLINT := COALESCE((v_conn->>''identity_version'')::SMALLINT, 1);'||chr(10)||'  v_relation_kind TEXT := v_conn->>''relation_kind'';');
+  v_definition := replace(v_definition,
+    '  SELECT ct.deleted_at INTO v_same_id_tombstone_deleted',
+    '  IF v_relation_kind IS NOT NULL AND v_relation_kind NOT IN (''dependency'', ''reference'') THEN'||chr(10)||'    RAISE EXCEPTION ''invalid connection relation kind'' USING ERRCODE=''23514'';'||chr(10)||'  END IF;'||chr(10)||'  SELECT ct.deleted_at INTO v_same_id_tombstone_deleted');
+  v_definition := replace(v_definition,
+    'INSERT INTO public.connections AS c (id, project_id, source_id, target_id, title, description, deleted_at, updated_at, identity_version)',
+    'INSERT INTO public.connections AS c (id, project_id, source_id, target_id, title, description, deleted_at, updated_at, identity_version, relation_kind)');
+  v_definition := replace(v_definition,
+    '    NOW(),'||chr(10)||'    v_identity_version',
+    '    NOW(),'||chr(10)||'    v_identity_version,'||chr(10)||'    v_relation_kind');
+  v_definition := replace(v_definition,
+    '        identity_version = GREATEST(c.identity_version, EXCLUDED.identity_version)',
+    '        identity_version = GREATEST(c.identity_version, EXCLUDED.identity_version),'||chr(10)||'        relation_kind = CASE WHEN v_relation_kind IS NOT NULL AND NOT v_is_stale THEN EXCLUDED.relation_kind ELSE c.relation_kind END');
+  EXECUTE v_definition;
+  SELECT replace(p.prosrc,chr(13)||chr(10),chr(10)) INTO v_after FROM pg_catalog.pg_proc p WHERE p.oid=v_fn;
+  IF pg_catalog.md5(v_after) <> v_expected_body_md5 THEN
+    RAISE EXCEPTION 'relation kind RPC postcondition failed: %', pg_catalog.md5(v_after);
+  END IF;
+END
+$relation_kind_rpc$;
+
+COMMENT ON COLUMN public.connections.identity_version IS
+  '1 = legacy endpoint-unique relation; 2 = explicit independent relation identity (monotonic, never downgraded).';
+
+NOTIFY pgrst, 'reload schema';
+
+-- Source migration 20261211020000_task_structure_standalone_restore.sql
+
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '60s';
+
+-- Task-only recovery is a terminal, owner-bound recovery mode for a keep-children
+-- deletion whose original structure can no longer be restored. It restores only
+-- the deleted root as unassigned and never moves children or changes content or
+-- connections. The receipt is the audit source of truth for that decision.
+
+DO $preflight$
+BEGIN
+  IF pg_catalog.to_regclass('public.task_structure_operation_manifests') IS NULL
+     OR pg_catalog.to_regclass('public.task_structure_operation_members') IS NULL
+     OR pg_catalog.to_regclass('public.tasks') IS NULL
+     OR pg_catalog.to_regclass('public.connections') IS NULL
+     OR pg_catalog.to_regclass('public.task_tombstones') IS NULL THEN
+    RAISE EXCEPTION 'task-only restore requires the task structure manifest foundation';
+  END IF;
+  IF pg_catalog.to_regprocedure('public.task_structure_manifest_digest(uuid, uuid, uuid, text, jsonb)') IS NULL THEN
+    RAISE EXCEPTION 'task-only restore requires reviewed manifest digest function';
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_attribute a
+    WHERE a.attrelid = 'public.tasks'::regclass
+      AND a.attname = 'structure_revision'
+      AND NOT a.attisdropped
+      AND a.atttypid = 'bigint'::regtype
+  ) THEN
+    RAISE EXCEPTION 'task-only restore requires tasks.structure_revision';
+  END IF;
+  IF (SELECT count(*) FROM pg_catalog.pg_constraint c
+      WHERE c.contype = 'f' AND c.convalidated AND NOT c.condeferrable
+        AND c.confrelid = 'public.tasks'::regclass
+        AND ((c.conrelid = 'public.tasks'::regclass AND c.conname = 'tasks_parent_project_fkey')
+          OR (c.conrelid = 'public.connections'::regclass AND c.conname IN (
+            'connections_source_project_fkey', 'connections_target_project_fkey')))) <> 3 THEN
+    RAISE EXCEPTION 'task-only restore requires verified parent and connection endpoint foreign keys';
+  END IF;
+END
+$preflight$;
+
+CREATE TABLE IF NOT EXISTS public.task_structure_task_only_restore_receipts (
+  operation_id UUID PRIMARY KEY
+    REFERENCES public.task_structure_operation_manifests(operation_id) ON DELETE CASCADE,
+  owner_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  project_id UUID NOT NULL REFERENCES public.projects(id) ON DELETE CASCADE,
+  deleted_task_id UUID NOT NULL,
+  expected_deleted_at TIMESTAMPTZ NOT NULL,
+  restore_operation_id UUID NOT NULL UNIQUE,
+  request_digest TEXT NOT NULL CHECK (request_digest ~ '^[0-9a-f]{64}$'),
+  manifest_digest TEXT NOT NULL CHECK (manifest_digest ~ '^[0-9a-f]{64}$'),
+  restored_revision BIGINT NOT NULL CHECK (restored_revision >= 0),
+  restored_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_structure_task_only_restores_owner_project
+  ON public.task_structure_task_only_restore_receipts (owner_id, project_id, restored_at DESC);
+CREATE INDEX IF NOT EXISTS idx_task_structure_task_only_restores_project
+  ON public.task_structure_task_only_restore_receipts (project_id);
+
+ALTER TABLE public.task_structure_task_only_restore_receipts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.task_structure_task_only_restore_receipts FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS task_structure_task_only_restores_owner_access
+  ON public.task_structure_task_only_restore_receipts;
+CREATE POLICY task_structure_task_only_restores_owner_access
+  ON public.task_structure_task_only_restore_receipts FOR ALL TO authenticated
+  USING (owner_id = auth.uid())
+  WITH CHECK (owner_id = auth.uid());
+REVOKE ALL ON TABLE public.task_structure_task_only_restore_receipts
+  FROM PUBLIC, anon, authenticated, service_role;
+
+-- A task-only recovery permanently consumes the structural inverse. Even if a
+-- later writer tries to call the older full-manifest restore, the terminal
+-- receipt prevents the manifest from claiming a full structural restore.
+CREATE OR REPLACE FUNCTION public.guard_task_structure_task_only_terminal()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = pg_catalog
+AS $function$
+BEGIN
+  IF NEW.status = 'restored' AND EXISTS (
+    SELECT 1 FROM public.task_structure_task_only_restore_receipts r
+    WHERE r.operation_id = NEW.operation_id
+  ) THEN
+    RAISE EXCEPTION 'task-only restore is terminal'
+      USING ERRCODE = 'P0001';
+  END IF;
+  RETURN NEW;
+END;
+$function$;
+
+DROP TRIGGER IF EXISTS zz_task_structure_task_only_terminal_guard
+  ON public.task_structure_operation_manifests;
+CREATE TRIGGER zz_task_structure_task_only_terminal_guard
+  BEFORE UPDATE OF status ON public.task_structure_operation_manifests
+  FOR EACH ROW
+  EXECUTE FUNCTION public.guard_task_structure_task_only_terminal();
+REVOKE ALL ON FUNCTION public.guard_task_structure_task_only_terminal()
+  FROM PUBLIC, anon, authenticated, service_role;
+
+CREATE OR REPLACE FUNCTION public.sync_restore_task_only_v1(payload JSONB)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $function$
+DECLARE
+  v_owner UUID := auth.uid();
+  v_operation_id UUID := NULLIF(payload->>'operation_id', '')::UUID;
+  v_project_id UUID := NULLIF(payload->>'project_id', '')::UUID;
+  v_deleted_task_id UUID := NULLIF(payload->>'deleted_task_id', '')::UUID;
+  v_expected_deleted_at TIMESTAMPTZ;
+  v_expected_deleted_ms BIGINT;
+  v_declared_digest TEXT := NULLIF(payload->>'manifest_digest', '');
+  v_restore_operation_id UUID := NULLIF(payload->>'restore_operation_id', '')::UUID;
+  v_manifest public.task_structure_operation_manifests%ROWTYPE;
+  v_receipt public.task_structure_task_only_restore_receipts%ROWTYPE;
+  v_member public.task_structure_operation_members%ROWTYPE;
+  v_root public.tasks%ROWTYPE;
+  v_member_count INTEGER;
+  v_deleted_member_count INTEGER;
+  v_restored_revision BIGINT;
+  v_restore_digest TEXT;
+  v_changed INTEGER;
+BEGIN
+  IF v_owner IS NULL OR v_operation_id IS NULL OR v_project_id IS NULL
+     OR v_deleted_task_id IS NULL OR v_restore_operation_id IS NULL
+     OR NULLIF(payload->>'expected_deleted_at', '') IS NULL THEN
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'missing required fields');
+  END IF;
+
+  BEGIN
+    v_expected_deleted_at := (payload->>'expected_deleted_at')::TIMESTAMPTZ;
+    v_expected_deleted_ms := floor(extract(epoch FROM v_expected_deleted_at) * 1000)::BIGINT;
+  EXCEPTION WHEN invalid_datetime_format OR datetime_field_overflow THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'invalid_expected_deleted_at');
+  END;
+
+  PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(v_operation_id::TEXT, 0));
+
+  SELECT * INTO v_manifest
+  FROM public.task_structure_operation_manifests m
+  WHERE m.operation_id = v_operation_id
+  FOR UPDATE;
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'manifest_not_found');
+  END IF;
+  IF v_manifest.owner_id <> v_owner OR v_manifest.kind <> 'keep-children' THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'manifest_not_owned');
+  END IF;
+  IF v_manifest.project_id <> v_project_id THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'manifest_project_mismatch');
+  END IF;
+
+  PERFORM 1 FROM public.projects p
+  WHERE p.id = v_project_id AND p.owner_id = v_owner AND p.deleted_at IS NULL
+  FOR UPDATE;
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'project_not_owned_or_deleted');
+  END IF;
+
+  IF payload ? 'manifest_digest' AND v_declared_digest IS DISTINCT FROM v_manifest.manifest_digest THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'manifest_digest_mismatch');
+  END IF;
+
+  v_restore_digest := public.task_structure_manifest_digest(
+    v_owner, v_project_id, v_restore_operation_id, 'task-only-restore',
+    jsonb_build_object(
+      'source_operation_id', v_operation_id,
+      'deleted_task_id', v_deleted_task_id,
+      'expected_deleted_at_ms', v_expected_deleted_ms,
+      'manifest_digest', v_manifest.manifest_digest
+    )
+  );
+
+  SELECT * INTO v_receipt
+  FROM public.task_structure_task_only_restore_receipts r
+  WHERE r.operation_id = v_operation_id
+  FOR UPDATE;
+  IF FOUND THEN
+    IF v_receipt.owner_id <> v_owner OR v_receipt.project_id <> v_project_id
+       OR v_receipt.deleted_task_id <> v_deleted_task_id
+       OR v_receipt.manifest_digest <> v_manifest.manifest_digest THEN
+      RETURN jsonb_build_object('status', 'rejected', 'reason', 'receipt_identity_mismatch');
+    END IF;
+    IF v_receipt.restore_operation_id = v_restore_operation_id THEN
+      IF v_receipt.request_digest = v_restore_digest
+         AND floor(extract(epoch FROM v_receipt.expected_deleted_at) * 1000)::BIGINT = v_expected_deleted_ms THEN
+        RETURN jsonb_build_object(
+          'status', 'idempotent-replay',
+          'operation_id', v_operation_id,
+          'restore_operation_id', v_restore_operation_id,
+          'project_id', v_project_id,
+          'deleted_task_id', v_deleted_task_id,
+          'expected_deleted_at', v_expected_deleted_at,
+          'manifest_digest', v_manifest.manifest_digest,
+          'request_digest', v_receipt.request_digest,
+          'restored_revision', v_receipt.restored_revision::TEXT,
+          'restored_count', 1,
+          'connection_count', 0,
+          'restored_connection_count', 0
+        );
+      END IF;
+      RETURN jsonb_build_object('status', 'rejected', 'reason', 'restore_request_mismatch');
+    END IF;
+    RETURN jsonb_build_object(
+      'status', 'rejected', 'reason', 'task_only_already_restored',
+      'operation_id', v_operation_id,
+      'restore_operation_id', v_receipt.restore_operation_id,
+      'project_id', v_receipt.project_id,
+      'deleted_task_id', v_receipt.deleted_task_id,
+      'expected_deleted_at', v_receipt.expected_deleted_at,
+      'manifest_digest', v_receipt.manifest_digest
+    );
+  END IF;
+
+  IF v_manifest.status = 'restored' THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'operation_already_restored');
+  END IF;
+  IF v_manifest.status <> 'applied' THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'operation_not_applied');
+  END IF;
+
+  SELECT count(*) INTO v_member_count
+  FROM public.task_structure_operation_members m
+  WHERE m.operation_id = v_operation_id;
+  IF v_member_count <> v_manifest.member_count OR v_member_count < 1 THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'member_count_mismatch');
+  END IF;
+
+  SELECT count(*) INTO v_deleted_member_count
+  FROM public.task_structure_operation_members m
+  WHERE m.operation_id = v_operation_id
+    AND m.pre_deleted_at IS NULL
+    AND m.post_deleted_at IS NOT NULL;
+  IF v_deleted_member_count <> 1 THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'deleted_parent_identity_mismatch');
+  END IF;
+
+  SELECT * INTO v_member
+  FROM public.task_structure_operation_members m
+  WHERE m.operation_id = v_operation_id
+    AND m.task_id = v_deleted_task_id
+    AND m.pre_deleted_at IS NULL
+    AND m.post_deleted_at IS NOT NULL;
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'deleted_task_identity_mismatch');
+  END IF;
+  IF floor(extract(epoch FROM v_member.post_deleted_at) * 1000)::BIGINT IS DISTINCT FROM v_expected_deleted_ms THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'deletion_time_mismatch');
+  END IF;
+  IF v_member.post_parent_id IS DISTINCT FROM v_member.pre_parent_id
+     OR v_member.post_stage IS NOT NULL
+     OR v_member.post_order IS DISTINCT FROM v_member.pre_order
+     OR v_member.post_rank IS DISTINCT FROM v_member.pre_rank
+     OR v_member.post_x IS DISTINCT FROM v_member.pre_x
+     OR v_member.post_y IS DISTINCT FROM v_member.pre_y
+     OR v_member.post_short_id IS DISTINCT FROM v_member.pre_short_id
+     OR v_member.post_parking_meta IS NOT NULL THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'malformed_manifest_root_postimage');
+  END IF;
+
+  -- The root's UPDATE lock fences INSERT and retarget operations through its
+  -- immediate parent/endpoint foreign keys. Lock existing direct children and
+  -- incident links as well, including deleted rows that a writer could revive
+  -- without changing the foreign key. No other project rows are needed.
+  SELECT * INTO v_root
+  FROM public.tasks t
+  WHERE t.id = v_deleted_task_id AND t.project_id = v_project_id
+  FOR UPDATE;
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'member_missing');
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM public.task_tombstones tt
+    WHERE tt.task_id = v_deleted_task_id AND tt.project_id = v_project_id
+  ) THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'task_tombstoned');
+  END IF;
+  IF v_root.deleted_at IS NULL THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'root_not_deleted');
+  END IF;
+  IF v_root.deleted_at IS DISTINCT FROM v_member.post_deleted_at
+     OR v_root.structure_revision IS DISTINCT FROM v_member.post_structure_revision
+     OR v_root.parent_id IS DISTINCT FROM v_member.post_parent_id
+     OR v_root.stage IS DISTINCT FROM v_member.post_stage
+     OR v_root."order" IS DISTINCT FROM v_member.post_order
+     OR v_root.rank IS DISTINCT FROM v_member.post_rank
+     OR v_root.x IS DISTINCT FROM v_member.post_x
+     OR v_root.y IS DISTINCT FROM v_member.post_y
+     OR v_root.short_id IS DISTINCT FROM v_member.post_short_id
+     OR v_root.parking_meta IS DISTINCT FROM v_member.post_parking_meta THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'root_postimage_mismatch');
+  END IF;
+
+  PERFORM 1 FROM public.tasks t
+  WHERE t.project_id = v_project_id AND t.parent_id = v_deleted_task_id
+  ORDER BY t.id FOR UPDATE;
+  PERFORM 1 FROM public.connections c
+  WHERE c.project_id = v_project_id AND (c.source_id = v_deleted_task_id OR c.target_id = v_deleted_task_id)
+  ORDER BY c.id FOR UPDATE;
+
+  IF EXISTS (
+    SELECT 1 FROM public.tasks t
+    WHERE t.project_id = v_project_id
+      AND t.parent_id = v_deleted_task_id
+      AND t.deleted_at IS NULL
+  ) THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'live_child_exists');
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM public.connections c
+    WHERE c.project_id = v_project_id
+      AND c.deleted_at IS NULL
+      AND (c.source_id = v_deleted_task_id OR c.target_id = v_deleted_task_id)
+  ) THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'active_connection_exists');
+  END IF;
+
+  UPDATE public.tasks t
+  SET parent_id = NULL,
+      stage = NULL,
+      parking_meta = NULL,
+      deleted_at = NULL,
+      updated_at = now()
+  WHERE t.id = v_deleted_task_id
+    AND t.project_id = v_project_id
+    AND t.deleted_at = v_expected_deleted_at
+    AND t.structure_revision = v_member.post_structure_revision
+  RETURNING t.structure_revision INTO v_restored_revision;
+  GET DIAGNOSTICS v_changed = ROW_COUNT;
+  IF v_changed <> 1 OR v_restored_revision IS DISTINCT FROM v_member.post_structure_revision + 1 THEN
+    RAISE EXCEPTION 'task-only restore postcondition mismatch' USING ERRCODE = 'P0001';
+  END IF;
+
+  INSERT INTO public.task_structure_task_only_restore_receipts (
+    operation_id, owner_id, project_id, deleted_task_id, expected_deleted_at,
+    restore_operation_id, request_digest, manifest_digest, restored_revision
+  ) VALUES (
+    v_operation_id, v_owner, v_project_id, v_deleted_task_id, v_expected_deleted_at,
+    v_restore_operation_id, v_restore_digest, v_manifest.manifest_digest, v_restored_revision
+  );
+
+  RETURN jsonb_build_object(
+    'status', 'applied',
+    'operation_id', v_operation_id,
+    'restore_operation_id', v_restore_operation_id,
+    'project_id', v_project_id,
+    'deleted_task_id', v_deleted_task_id,
+    'expected_deleted_at', v_expected_deleted_at,
+    'manifest_digest', v_manifest.manifest_digest,
+    'request_digest', v_restore_digest,
+    'restored_revision', v_restored_revision::TEXT,
+    'restored_count', 1,
+    'connection_count', 0,
+    'restored_connection_count', 0
+  );
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION public.sync_restore_task_only_v1(JSONB)
+  FROM PUBLIC, anon, service_role;
+GRANT EXECUTE ON FUNCTION public.sync_restore_task_only_v1(JSONB)
+  TO authenticated;
+
+CREATE OR REPLACE FUNCTION public.sync_get_task_structure_task_only_restore_v1(payload JSONB)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $function$
+DECLARE
+  v_owner UUID := auth.uid();
+  v_operation_id UUID := NULLIF(payload->>'operation_id', '')::UUID;
+  v_restore_operation_id UUID := NULLIF(payload->>'restore_operation_id', '')::UUID;
+  v_receipt public.task_structure_task_only_restore_receipts%ROWTYPE;
+BEGIN
+  IF v_owner IS NULL OR (v_operation_id IS NULL AND v_restore_operation_id IS NULL)
+     OR (v_operation_id IS NOT NULL AND v_restore_operation_id IS NOT NULL) THEN
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'missing_or_ambiguous_identity');
+  END IF;
+
+  IF v_operation_id IS NOT NULL THEN
+    SELECT * INTO v_receipt
+    FROM public.task_structure_task_only_restore_receipts r
+    WHERE r.owner_id = v_owner AND r.operation_id = v_operation_id;
+  ELSE
+    SELECT * INTO v_receipt
+    FROM public.task_structure_task_only_restore_receipts r
+    WHERE r.owner_id = v_owner AND r.restore_operation_id = v_restore_operation_id;
+  END IF;
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'receipt_not_found');
+  END IF;
+
+  RETURN jsonb_build_object(
+    'status', 'ok',
+    'mode', 'task-only',
+    'operation_id', v_receipt.operation_id,
+    'restore_operation_id', v_receipt.restore_operation_id,
+    'project_id', v_receipt.project_id,
+    'deleted_task_id', v_receipt.deleted_task_id,
+    'expected_deleted_at', v_receipt.expected_deleted_at,
+    'manifest_digest', v_receipt.manifest_digest,
+    'request_digest', v_receipt.request_digest,
+    'restored_revision', v_receipt.restored_revision::TEXT,
+    'restored_at', v_receipt.restored_at
+  );
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION public.sync_get_task_structure_task_only_restore_v1(JSONB)
+  FROM PUBLIC, anon, service_role;
+GRANT EXECUTE ON FUNCTION public.sync_get_task_structure_task_only_restore_v1(JSONB)
+  TO authenticated;
+
+COMMENT ON TABLE public.task_structure_task_only_restore_receipts IS
+  'Terminal audit receipt for restoring only a keep-children deleted root into the unassigned lane; the original full structure is no longer restorable.';
+COMMENT ON FUNCTION public.sync_restore_task_only_v1(JSONB) IS
+  'Owner-bound task-only recovery for a keep-children deletion. It restores the deleted root as unassigned and never moves children, changes content, or restores connections.';
+COMMENT ON FUNCTION public.sync_get_task_structure_task_only_restore_v1(JSONB) IS
+  'Owner-scoped readback of the terminal task-only restoration receipt.';
+
+NOTIFY pgrst, 'reload schema';
+
+-- Source migration 20261211030000_offline_connection_domain_payload.sql
+-- Prevent old clients from projecting or applying an authoritative task structure
+-- receipt through the generic command log. Already captured records are retained.
+CREATE OR REPLACE FUNCTION public.guard_offline_task_structure_command()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $guard$
+BEGIN
+  RAISE EXCEPTION 'task_structure_dedicated_action_queue_required' USING ERRCODE = '23514';
+END;
+$guard$;
+REVOKE ALL ON FUNCTION public.guard_offline_task_structure_command() FROM PUBLIC, anon, authenticated, service_role;
+DROP TRIGGER IF EXISTS guard_offline_task_structure_command ON public.sync_command_log;
+CREATE TRIGGER guard_offline_task_structure_command
+  BEFORE INSERT OR UPDATE OF domain_retry_generation ON public.sync_command_log
+  FOR EACH ROW
+  WHEN (NEW.entity_type = 'task' AND NEW.normalized_result_patch ?| ARRAY[
+    'structureKeepChildren', 'structureRestore', 'structureTaskOnlyRestore'
+  ]) EXECUTE FUNCTION public.guard_offline_task_structure_command();
+
+CREATE OR REPLACE FUNCTION public.sync_offline_connection_rpc_payload(p_patch JSONB)
+RETURNS JSONB
+LANGUAGE sql
+IMMUTABLE
+SET search_path = pg_catalog, pg_temp
+AS $function$
+  WITH input AS (
+    SELECT CASE WHEN jsonb_typeof(p_patch) = 'object' THEN p_patch ELSE '{}'::jsonb END AS patch
+  ), source AS (
+    SELECT patch,
+      CASE WHEN jsonb_typeof(patch->'connection') = 'object' THEN patch->'connection' ELSE patch END AS connection
+    FROM input
+  )
+  SELECT jsonb_strip_nulls(
+    connection || jsonb_build_object(
+      'project_id', COALESCE(NULLIF(connection->'project_id','null'::jsonb), NULLIF(connection->'projectId','null'::jsonb), NULLIF(patch->'project_id','null'::jsonb), NULLIF(patch->'projectId','null'::jsonb)),
+      'source_id', COALESCE(NULLIF(connection->'source_id','null'::jsonb), NULLIF(connection->'source','null'::jsonb)),
+      'target_id', COALESCE(NULLIF(connection->'target_id','null'::jsonb), NULLIF(connection->'target','null'::jsonb)),
+      'deleted_at', COALESCE(NULLIF(connection->'deleted_at','null'::jsonb), NULLIF(connection->'deletedAt','null'::jsonb)),
+      'updated_at', COALESCE(NULLIF(connection->'updated_at','null'::jsonb), NULLIF(connection->'updatedAt','null'::jsonb)),
+      'identity_version', COALESCE(NULLIF(connection->'identity_version','null'::jsonb), NULLIF(connection->'identityVersion','null'::jsonb)),
+      'relation_kind', COALESCE(NULLIF(connection->'relation_kind','null'::jsonb), NULLIF(connection->'relationKind','null'::jsonb))
+    )
+  )
+  FROM source;
+$function$;
+ALTER FUNCTION public.sync_offline_connection_rpc_payload(JSONB) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.sync_offline_connection_rpc_payload(JSONB) FROM PUBLIC, anon, authenticated, service_role;
+COMMENT ON FUNCTION public.sync_offline_connection_rpc_payload(JSONB) IS
+  'Maps the versioned offline connection envelope to the snake_case connection upsert payload without mutating the stored command digest.';
+-- These are the exact fresh-init and production function bodies reviewed for this change.
+-- Retain the deployed function definition and ACL, changing only the connection argument.
+DO $offline_connection_domain_patch$
+DECLARE
+  v_oid oid := pg_catalog.to_regprocedure('public.sync_apply_command_domain_tables()');
+  v_helper oid := pg_catalog.to_regprocedure('public.sync_offline_connection_rpc_payload(jsonb)');
+  v_before text;
+  v_expected_after text;
+  v_after text;
+  v_definition text;
+  v_old CONSTANT text := 'COALESCE(NEW.normalized_result_patch->''connection'',NEW.normalized_result_patch)';
+  v_new CONSTANT text := 'public.sync_offline_connection_rpc_payload(NEW.normalized_result_patch)';
+BEGIN
+  SELECT md5(replace(p.prosrc, chr(13) || chr(10), chr(10))),
+         replace(pg_catalog.pg_get_functiondef(p.oid), chr(13) || chr(10), chr(10))
+    INTO v_before, v_definition
+    FROM pg_catalog.pg_proc p
+   WHERE p.oid = v_oid AND p.prorettype = 'trigger'::regtype;
+
+  v_expected_after := CASE v_before
+    WHEN 'd308f517497e753e3240d203a7d27ce3' THEN '8cab17cca4e94a7ce18d8d185025e3a9'
+    WHEN 'd35c14e7dbc1befe97ffdc5d5dac8f8d' THEN 'afa82b345cb6f8331c5af6c17840db9e'
+  END;
+  IF v_before IN ('8cab17cca4e94a7ce18d8d185025e3a9', 'afa82b345cb6f8331c5af6c17840db9e') THEN
+    v_expected_after := v_before;
+  ELSIF v_expected_after IS NULL OR length(v_definition) - length(replace(v_definition, v_old, '')) <> length(v_old) THEN
+    RAISE EXCEPTION 'unreviewed offline domain apply preimage: %', v_before;
+  ELSE
+    v_definition := replace(v_definition, v_old, v_new);
+    EXECUTE v_definition;
+  END IF;
+
+  SELECT md5(replace(p.prosrc, chr(13) || chr(10), chr(10))) INTO v_after
+    FROM pg_catalog.pg_proc p WHERE p.oid = v_oid;
+  IF v_after IS DISTINCT FROM v_expected_after THEN
+    RAISE EXCEPTION 'offline connection domain postimage drift: %', v_after;
+  END IF;
+  IF has_function_privilege('anon', v_helper, 'EXECUTE')
+     OR has_function_privilege('authenticated', v_helper, 'EXECUTE')
+     OR has_function_privilege('service_role', v_helper, 'EXECUTE') THEN
+    RAISE EXCEPTION 'offline connection helper ACL drift';
+  END IF;
+  IF has_function_privilege('anon', v_oid, 'EXECUTE')
+     OR has_function_privilege('authenticated', v_oid, 'EXECUTE')
+     OR NOT has_function_privilege('service_role', v_oid, 'EXECUTE') THEN
+    RAISE EXCEPTION 'offline domain apply ACL drift';
+  END IF;
+END;
+$offline_connection_domain_patch$;

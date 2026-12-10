@@ -86,6 +86,12 @@ const restoreManifestRaw = {
   restore_operation_id: null,
 };
 
+const taskOnlyReceiptRaw = {
+  status: 'applied', operation_id: forwardOperationId, restore_operation_id: restoreOperationId,
+  project_id: projectId, deleted_task_id: parentId, expected_deleted_at: postgresDeletedAt,
+  manifest_digest: manifestDigest, restored_revision: '2', restored_count: 1,
+  connection_count: 0, restored_connection_count: 0,
+};
 const restoreReceiptRaw = {
   status: 'applied', operation_id: forwardOperationId, restore_operation_id: restoreOperationId,
   project_id: projectId, manifest_digest: manifestDigest,
@@ -93,6 +99,23 @@ const restoreReceiptRaw = {
   members: [{ task_id: parentId, restored_revision: '2' }],
 };
 
+function taskOnlyAction() {
+  return {
+    id: 'task-only-action', operationId: restoreOperationId,
+    entityType: 'task', entityId: parentId,
+    payload: {
+      task: { id: parentId, deletedAt: null },
+      projectId,
+      sourceUserId: 'test-user',
+      writeIntent: 'task_soft_delete',
+      structureTaskOnlyRestore: {
+        operationId: forwardOperationId,
+        deletedTaskId: parentId,
+        expectedDeletedAt: deletedAt,
+      },
+    },
+  } as QueuedAction;
+}
 function restoreAction() {
   return {
     id: 'restore-action', operationId: restoreOperationId,
@@ -276,9 +299,87 @@ describe('task structural queue processors', () => {
     expect(mockSyncService.pushTask).not.toHaveBeenCalled();
   });
 
+  it('task:update with structureTaskOnlyRestore uses the root-only RPC without moving children', async () => {
+    mockSyncService.getTaskStructureOperation.mockResolvedValueOnce({ status: 'ok', raw: { ...restoreManifestRaw, deleted_task_id: parentId } });
+    mockSyncService.restoreTaskOnly.mockResolvedValueOnce({ status: 'applied', raw: taskOnlyReceiptRaw });
+    const result = await getProcessor('task:update')(taskOnlyAction(), context());
+    expect(result).toBe(true);
+    expect(mockSyncService.getTaskStructureOperation).toHaveBeenCalledWith(forwardOperationId, expect.any(AbortSignal));
+    expect(mockSyncService.restoreTaskOnly).toHaveBeenCalledWith({
+      operation_id: forwardOperationId,
+      restore_operation_id: restoreOperationId,
+      project_id: projectId,
+      deleted_task_id: parentId,
+      expected_deleted_at: deletedAt,
+      manifest_digest: manifestDigest,
+    }, expect.any(AbortSignal));
+    expect(mockSyncService.restoreTaskStructureOperation).not.toHaveBeenCalled();
+    expect(mockSyncService.pushTask).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [{ ...manifestMember('0', '1'), task_id: rootId }],
+    [manifestMember('0', '1'), { ...manifestMember('0', '1'), task_id: rootId }],
+    [{ ...manifestMember('0', '1'), post_deleted_at: '2026-12-07T00:00:00.000001+00:00' }],
+  ].map(members => ({ members })))('does not submit task-only recovery for mismatched root evidence', async ({ members }) => {
+    mockSyncService.getTaskStructureOperation.mockResolvedValueOnce({
+      status: 'ok', raw: { ...restoreManifestRaw, member_count: members.length, members },
+    });
+    await expect(getProcessor('task:update')(taskOnlyAction(), context()))
+      .rejects.toThrow('task-only manifest root identity mismatch');
+    expect(mockSyncService.restoreTaskOnly).not.toHaveBeenCalled();
+  });
+
+  it('does not ACK an applied task-only receipt for a different manifest digest', async () => {
+    mockSyncService.getTaskStructureOperation.mockResolvedValueOnce({ status: 'ok', raw: restoreManifestRaw });
+    mockSyncService.restoreTaskOnly.mockResolvedValueOnce({
+      status: 'applied', raw: { ...taskOnlyReceiptRaw, manifest_digest: requestDigest },
+    });
+    await expect(getProcessor('task:update')(taskOnlyAction(), context()))
+      .rejects.toThrow('task-only receipt manifest digest mismatch');
+  });
+
+  it.each([false, true])('requires bound terminal task-only receipt evidence (complete: %s)', async complete => {
+    const reason = 'task_only_already_restored';
+    mockSyncService.getTaskStructureOperation.mockResolvedValueOnce({ status: 'ok', raw: restoreManifestRaw });
+    mockSyncService.restoreTaskOnly.mockResolvedValueOnce({
+      status: 'rejected', reason, raw: {
+        ...taskOnlyReceiptRaw, status: 'rejected', reason,
+        restore_operation_id: '90000000-0000-4000-8000-000000000006',
+        manifest_digest: complete ? manifestDigest : undefined,
+      },
+    });
+    const outcome = getProcessor('task:update')(taskOnlyAction(), context());
+    if (complete) await expect(outcome).resolves.toBe(true);
+    else await expect(outcome).rejects.toThrow(/digest/i);
+  });
+
+  it.each([false, true])('rereads the manifest after a concurrent full restore (restored: %s)', async restored => {
+    mockSyncService.getTaskStructureOperation
+      .mockResolvedValueOnce({ status: 'ok', raw: restoreManifestRaw })
+      .mockResolvedValueOnce({
+        status: 'ok', raw: restored ? {
+          ...restoreManifestRaw, manifest_status: 'restored', restore_operation_id: restoreOperationId,
+        } : restoreManifestRaw,
+      });
+    mockSyncService.restoreTaskOnly.mockResolvedValueOnce({ status: 'rejected', reason: 'operation_already_restored' });
+    const outcome = getProcessor('task:update')(taskOnlyAction(), context());
+    if (restored) await expect(outcome).resolves.toBe(true);
+    else await expect(outcome).rejects.toThrow('task-only operation_already_restored did not resolve to the same restored manifest');
+    expect(mockSyncService.getTaskStructureOperation).toHaveBeenCalledTimes(2);
+  });
+
+  it('task-only replay ACKs an already restored manifest without a second write', async () => {
+    mockSyncService.getTaskStructureOperation.mockResolvedValueOnce({
+      status: 'ok', raw: { ...restoreManifestRaw, deleted_task_id: parentId, manifest_status: 'restored', restore_operation_id: restoreOperationId },
+    });
+    const result = await getProcessor('task:update')(taskOnlyAction(), context());
+    expect(result).toBe(true);
+    expect(mockSyncService.restoreTaskOnly).not.toHaveBeenCalled();
+  });
   it('same-operation restored replay requires the full manifest binding, not just the restore id', async () => {
     mockSyncService.getTaskStructureOperation.mockResolvedValueOnce({
-      status: 'ok', raw: { ...restoreManifestRaw, manifest_status: 'restored', restore_operation_id: restoreOperationId },
+      status: 'ok', raw: { ...restoreManifestRaw, deleted_task_id: parentId, manifest_status: 'restored', restore_operation_id: restoreOperationId },
     });
     const result = await getProcessor('task:update')(restoreAction(), context());
     expect(result).toBe(true);

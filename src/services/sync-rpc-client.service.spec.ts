@@ -599,6 +599,7 @@ describe('SyncRpcClientService', () => {
         target: 't-2',
         title: 'Link',
         description: 'Link detail',
+        relationKind: 'dependency',
         updatedAt: '2026-04-30T02:00:00.000Z',
         deletedAt: null,
         projectId: 'p-1',
@@ -611,8 +612,29 @@ describe('SyncRpcClientService', () => {
     expect(cap.connection.target_id).toBe('t-2');
     expect(cap.connection.title).toBe('Link');
     expect(cap.connection.description).toBe('Link detail');
+    expect(cap.connection.relation_kind).toBe('dependency');
     expect(cap.connection.updated_at).toBe('2026-04-30T02:00:00.000Z');
     expect(cap.connection.deleted_at).toBeNull();
+  });
+
+  it('upsertConnection: 旧记录缺少 relation_kind 时不推测语义', async () => {
+    const env = syncRpcEnv();
+    env.syncRpcEnabled = true;
+    let captured: unknown = null;
+    const rpc = vi.fn(async (_name, payload) => {
+      captured = payload;
+      return { data: { status: 'applied', connection_id: 'c-legacy' }, error: null };
+    });
+    const service = buildService(rpc as never);
+    await service.upsertConnection({
+      operationId: TEST_OPERATION_ID,
+      connection: {
+        id: 'c-legacy', source: 't-1', target: 't-2', projectId: 'p-1',
+      } as unknown as Connection,
+      baseUpdatedAt: null,
+    });
+    const cap = captured as { connection: Record<string, unknown> };
+    expect(Object.prototype.hasOwnProperty.call(cap.connection, 'relation_kind')).toBe(false);
   });
 
   it('upsertBlackboxEntry: 序列化完整黑匣子同步字段', async () => {

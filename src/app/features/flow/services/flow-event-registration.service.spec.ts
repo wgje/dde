@@ -24,6 +24,9 @@ describe('flow-event-registration.service.ts', () => {
 
   it('移动端单击关联块时应显式以预览态打开编辑器', () => {
     expect(source).toContain("mode: 'preview'");
+    expect(source).toContain('const isSavedConnection = isSavedFlowConnectionLink(linkData);');
+    expect(source).toContain('isCrossTree: isSavedConnection');
+    expect(source).not.toContain('if (linkData?.isCrossTree) {');
   });
 
   it('背景点击处理在移动端编辑态下应切换到预览模式而非关闭', () => {

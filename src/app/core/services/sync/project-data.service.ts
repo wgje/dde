@@ -647,7 +647,8 @@ export class ProjectDataService {
       description: row.description || undefined,
       deletedAt: row.deleted_at || undefined,
       updatedAt: row.updated_at || undefined,
-      ...(row.identity_version === 1 || row.identity_version === 2 ? { identityVersion: row.identity_version } : {})
+      ...(row.identity_version === 1 || row.identity_version === 2 ? { identityVersion: row.identity_version } : {}),
+      ...(row.relation_kind === 'dependency' || row.relation_kind === 'reference' ? { relationKind: row.relation_kind } : {})
     };
   }
 }

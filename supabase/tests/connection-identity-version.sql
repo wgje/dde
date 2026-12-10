@@ -374,8 +374,12 @@ BEGIN
     p.proowner, p.prosecdef, p.proconfig, p.proacl
     INTO v_body, v_hash, v_owner, v_secdef, v_config, v_acl
     FROM pg_catalog.pg_proc p WHERE p.oid = v_oid;
-  IF v_hash <> 'ff79a3724c4e11a28b387837b8c82413' THEN
-    RAISE EXCEPTION '090 helper is not the reviewed final body: %', v_hash;
+  IF v_hash <> 'b6baaad032e7d3a55a5c3ceaa397b804' THEN
+    RAISE EXCEPTION 'relation-kind helper is not the reviewed final body: %', v_hash;
+  END IF;
+  IF position('v_relation_kind TEXT' IN v_body) = 0
+     OR position('relation_kind = CASE WHEN v_relation_kind IS NOT NULL AND NOT v_is_stale' IN v_body) = 0 THEN
+    RAISE EXCEPTION 'relation-kind RPC semantics missing';
   END IF;
   IF v_owner IS DISTINCT FROM 'postgres'::regrole
      OR v_secdef IS DISTINCT FROM true

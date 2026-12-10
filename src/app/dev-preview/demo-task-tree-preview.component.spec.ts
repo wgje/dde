@@ -55,6 +55,35 @@ describe('real task stage and connection previews',()=>{
  it.each(['expanded','collapsed','mobile'])('renders actual stage component in %s state',async state=>{const view=await render(state);try{expect(view.debugElement.query(By.directive(TextStageCardComponent))).not.toBeNull();expect(view.nativeElement.querySelector('header button').getAttribute('aria-expanded')).toBe(state==='collapsed'?'false':'true');}finally{view.destroy();}});
  it('real stage expand button changes local expansion',async()=>{const view=await render('collapsed');try{view.nativeElement.querySelector('header button').click();view.detectChanges();expect(view.componentInstance.expanded()).toBe(true);}finally{view.destroy();}});
  it('real connection selection shows the selected local task',async()=>{const view=await render('connections');try{const connection=view.debugElement.query(By.directive(TextTaskConnectionsComponent)).componentInstance as TextTaskConnectionsComponent;connection.onOpenTask(view.componentInstance.memory.additionalTasks()[0],new Event('click'));view.detectChanges();expect(view.nativeElement.textContent).toContain('已定位：新建的子任务');}finally{view.destroy();}});
+ it('mounts both independent associations with the same target and opens the target from either', async () => {
+   const view = await render('connections');
+   try {
+     const root = view.nativeElement as HTMLElement;
+     const cards = Array.from(root.querySelectorAll<HTMLButtonElement>('.text-task-connection-card'));
+     expect(cards).toHaveLength(2);
+     expect(cards[0].textContent).toContain('接下来要做的任务');
+     expect(cards[1].textContent).toContain('验收时一并核对');
+     for (const card of cards) {
+       view.componentInstance.selectedTitle.set('');
+       card.click();
+       view.detectChanges();
+       expect(root.querySelector('[role="status"]')?.textContent).toContain('已定位：新建的子任务');
+     }
+   } finally {
+     view.destroy();
+   }
+ });
+ it.each([
+   ['connections-located', '已定位：新建的子任务'],
+   ['connections', '点击关联可定位虚拟任务'],
+ ])('mounts %s directly with the matching local result', async (state, status) => {
+   const view = await render(state);
+   try {
+     expect(view.nativeElement.querySelector('[role="status"]').textContent).toContain(status);
+   } finally {
+     view.destroy();
+   }
+ });
  it.each(['connections-incoming','connections-both','connections-collapsed'])('renders actual connection branch %s',async state=>{const view=await render(state);try{const panel=view.debugElement.query(By.directive(TextTaskConnectionsComponent)).componentInstance as TextTaskConnectionsComponent;expect(panel.connections?.incoming.length).toBe(state==='connections-collapsed'?0:1);if(state==='connections-collapsed')expect(panel.isCollapsed()).toBe(true);}finally{view.destroy();}});
  it.each(['expanded','collapsed','mobile'])('mounts a unified count and solid disclosure in %s',async state=>{const view=await render(state);try{expect(view.nativeElement.querySelector('.stage-task-count')).not.toBeNull();expect(view.nativeElement.querySelector('.text-pane-disclosure svg')?.getAttribute('fill')).toBe('currentColor');}finally{view.destroy();}});
 

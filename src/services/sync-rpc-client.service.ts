@@ -47,6 +47,15 @@ export type SyncRpcStatus =
   | 'unauthorized'
   | 'reconciliation-pending';
 
+export interface TaskStructureTaskOnlyRestoreRpcPayload {
+  operation_id: string;
+  restore_operation_id: string;
+  project_id: string;
+  deleted_task_id: string;
+  expected_deleted_at: string;
+  manifest_digest?: string;
+}
+
 export interface SyncRpcResult {
   status: SyncRpcStatus;
   reason?: string;
@@ -128,7 +137,8 @@ export type SyncRpcName =
   | 'sync_apply_task_structure_keep_children_v1'
   | 'sync_get_task_structure_operation_v1'
   | 'sync_get_task_structure_operation_for_task_v1'
-  | 'sync_restore_task_structure_operation_v1';
+  | 'sync_restore_task_structure_operation_v1'
+  | 'sync_restore_task_only_v1';
 
 const SYNC_RPC_NAMES: ReadonlySet<string> = new Set<SyncRpcName>([
   'sync_upsert_task',
@@ -150,6 +160,7 @@ const SYNC_RPC_NAMES: ReadonlySet<string> = new Set<SyncRpcName>([
   'sync_get_task_structure_operation_v1',
   'sync_get_task_structure_operation_for_task_v1',
   'sync_restore_task_structure_operation_v1',
+  'sync_restore_task_only_v1',
 ]);
 
 function isSyncRpcName(name: string): name is SyncRpcName {
@@ -581,6 +592,18 @@ export class SyncRpcClientService {
     }, params.abortSignal);
   }
 
+  /** Root-only recovery for a stale keep-children inverse; children and connections stay put. */
+  async restoreTaskOnly(params: {
+    payload: TaskStructureTaskOnlyRestoreRpcPayload;
+    abortSignal?: AbortSignal;
+  }): Promise<SyncRpcResult> {
+    return this.invokeRpc('sync_restore_task_only_v1', {
+      ...params.payload,
+      protocol_version: this.clientProtocolVersion(),
+      ...this.buildAuditFields(),
+    }, params.abortSignal);
+  }
+
   /** Exact structural inverse; content and later non-structural edits are preserved. */
   async restoreTaskStructureOperation(params: {
     payload: TaskStructureKeepChildrenRestoreRpcPayload;
@@ -921,6 +944,7 @@ export class SyncRpcClientService {
       updated_at: aliased.updatedAt ?? null,
       deleted_at: conn.deletedAt ?? null,
       ...(conn.identityVersion === undefined ? {} : { identity_version: conn.identityVersion }),
+      ...(conn.relationKind === undefined ? {} : { relation_kind: conn.relationKind }),
     };
   }
 

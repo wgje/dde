@@ -129,6 +129,7 @@ export const mockSyncService = {
   applyTaskStructureKeepChildren: vi.fn().mockResolvedValue({ status: 'applied', raw: {} }),
   getTaskStructureOperation: vi.fn().mockResolvedValue({ status: 'ok', raw: {} }),
   restoreTaskStructureOperation: vi.fn().mockResolvedValue({ status: 'applied', raw: {} }),
+  restoreTaskOnly: vi.fn().mockResolvedValue({ status: 'applied', raw: {} }),
   saveUserPreferences: vi.fn().mockResolvedValue(true),
   saveFocusSession: vi.fn().mockResolvedValue({ ok: true }),
   upsertRoutineTask: vi.fn().mockResolvedValue({ ok: true }),

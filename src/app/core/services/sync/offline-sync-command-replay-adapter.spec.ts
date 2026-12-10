@@ -75,6 +75,29 @@ function handler(overrides: Partial<RetryOperationHandler> = {}): RetryOperation
 
 describe('offline-sync-command-replay-adapter', () => {
   it.each([
+    ['structureKeepChildren', 'task.delete'],
+    ['structureRestore', 'task.update'],
+    ['structureTaskOnlyRestore', 'task.update'],
+  ] as const)('quarantines a previously captured %s before reconciling or writing', async (marker, kind) => {
+    const current = command('unknown', kind);
+    const candidate = { ...current, normalizedResultPatch: {
+      ...current.normalizedResultPatch, [marker]: { operationId: current.operationId },
+    } };
+    const dispatch = vi.fn();
+    const reconcile = vi.fn();
+    const quarantine = vi.fn();
+    const taskHandler = handler({ reconcileUnknownOutcome: reconcile });
+    expect(await replayOfflineSyncCommand(candidate, taskHandler, {
+      commands: { [kind]: dispatch }, quarantineUnsupported: quarantine,
+    })).toEqual({ status: 'skipped', reason: 'unsupported' });
+    expect(quarantine).toHaveBeenCalledWith(candidate, 'task-structure-dedicated-action-queue');
+    expect(reconcile).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(taskHandler.pushTask).not.toHaveBeenCalled();
+    expect(taskHandler.deleteTask).not.toHaveBeenCalled();
+  });
+
+  it.each([
     { kind: 'task.delete', result: { status: 'applied', skipped_ids: ['entity-1'] }, decision: 'task-delete-skipped' },
     { kind: 'connection.update', result: { status: 'applied', stale_payload: true }, decision: 'stale-payload' },
   ] as const)('verifies domain proof when a repeated $kind ingest returns applied', async fixture => {
