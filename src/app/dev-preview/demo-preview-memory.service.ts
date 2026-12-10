@@ -1,6 +1,6 @@
 import type { TrashRestorePreview } from '../../services/task-trash.service';
 import { Injectable, computed, signal } from '@angular/core';
-import type { BlackBoxEntry, Project, Task } from '../../models';
+import type { BlackBoxEntry, Connection, Project, Task } from '../../models';
 import type { StatusMachineEntry, DailySlotEntry, DockEntry } from '../../models/parking-dock';
 
 /** Per-preview state. No storage, auth, timers, HTTP, or root stores. */
@@ -9,8 +9,9 @@ export class DemoPreviewMemoryService {
   readonly projectId = crypto.randomUUID();
   readonly owner = { projectId: this.projectId, generation: 1 };
   readonly tasks = signal<Task[]>([this.task('待恢复的演示任务', 'active', true), this.task('已归档的演示任务', 'archived')]);
+  private readonly connections = signal<Connection[]>([]);
   readonly deletedTasks = computed(() => this.tasks().filter(task => !!task.deletedAt));
-  readonly activeProject = computed<Project>(() => ({ id: this.projectId, name: '恢复示例', description: '只操作当前预览的虚拟任务', createdDate: '2026-01-01T12:00:00.000Z', tasks: this.tasks(), connections: [] }));
+  readonly activeProject = computed<Project>(() => ({ id: this.projectId, name: '恢复示例', description: '只操作当前预览的虚拟任务', createdDate: '2026-01-01T12:00:00.000Z', tasks: this.tasks(), connections: this.connections() }));
   readonly toastMessage = signal('');
   readonly tick = signal(0);
   readonly muteWaitTone = signal(false);
@@ -103,8 +104,17 @@ export class DemoPreviewMemoryService {
     this.statusMachineEntries.set(states[state] ? [states[state]] : Object.values(states));
   }
   resetRecoveryState(state: string): void {
-    const root = this.task('待恢复的演示任务', 'active', state !== 'restored');
-    if (state === 'structure-changed' || state === 'standalone-restored') {
+    const structureRestored = state === 'structure-restored';
+    const root = this.task('待恢复的演示任务', 'active', !structureRestored && state !== 'restored');
+    this.connections.set([]);
+    this.structureChildId = null;
+    if (state === 'structure-before' || structureRestored) {
+      const child = this.task('保留的演示子任务', 'active');
+      this.structureChildId = child.id;
+      this.tasks.set([root, structureRestored ? { ...child, parentId: root.id, stage: 2 } : child,
+        this.task('已归档的演示任务', 'archived')]);
+      if (structureRestored) this.restoreFixtureConnection(root.id, child.id);
+    } else if (state === 'structure-changed' || state === 'standalone-restored') {
       const parent = this.task('子任务的新上级', 'active');
       const child = this.task('已移动的演示子任务', 'active');
       this.tasks.set([state === 'standalone-restored' ? { ...root, deletedAt: null, stage: null } : root,
@@ -119,6 +129,7 @@ export class DemoPreviewMemoryService {
     this.recoveryPending.set(false);
     this.recoveryWait = null;
     this.toastMessage.set(state === 'standalone-restored' ? '演示任务已恢复到待分配。'
+      : structureRestored ? '已恢复原结构。'
       : state === 'restored' ? '演示任务已恢复到主视图，可刷新重新开始。' : '');
   }
   resetBlackBoxState(state: string): void {
@@ -127,6 +138,7 @@ export class DemoPreviewMemoryService {
   }
   readonly recoveryRejected = signal(false);
   private readonly recoveryStructure = signal(false);
+  private structureChildId: string | null = null;
   private readonly recoveryStructureChanged = signal(false);
   private readonly recoveryStandalone = signal(false);
   readonly recoveryPending = signal(false);
@@ -148,10 +160,24 @@ export class DemoPreviewMemoryService {
     if (operationId !== undefined && operationId !== id) return false;
     return this.patchTask(id, { deletedAt: null, stage: null, parentId: null });
   }
-  async restoreTask(id: string): Promise<boolean> {
+  async restoreTask(id: string, operationId?: string | null): Promise<boolean> {
     if (this.recoveryWait) await this.recoveryWait;
     if (this.recoveryRejected()) throw new Error('development-preview-restore-rejected');
+    const childId = this.structureChildId;
+    if (this.recoveryStructure() && childId) {
+      if (id !== this.deletedTasks()[0]?.id || operationId !== id) return false;
+      this.tasks.update(tasks => tasks.map(task => {
+        if (task.id === id) return { ...task, deletedAt: null };
+        if (task.id === childId) return { ...task, parentId: id, stage: 2 };
+        return task;
+      }));
+      this.restoreFixtureConnection(id, childId);
+      return true;
+    }
     return this.patchTask(id, { deletedAt: null });
+  }
+  private restoreFixtureConnection(parentId: string, childId: string): void {
+    this.connections.set([{ id: crypto.randomUUID(), source: parentId, target: childId, relationKind: 'reference' }]);
   }
   async updateTaskStatus(id: string, status: Task['status']): Promise<boolean> { return this.patchTask(id, { status }); }
   private patchTask(id: string, patch: Partial<Task>): boolean {

@@ -169,12 +169,13 @@ describe('keep-children deletion -> original-structure recovery', () => {
     expect(deletion.saved).toBe(true);
     expect(task(childId)).toMatchObject({ parentId: rootId, stage: 2 });
     expect(task(secondChildId)).toMatchObject({ parentId: rootId, stage: 2 });
-    expect(task(siblingId)).toMatchObject({ order: 4, rank: 22000 + LAYOUT_CONFIG.RANK_STEP, displayId: '1,c' });
+    expect(task(parentId).stage).toBeNull();
+    expect(task(siblingId)).toMatchObject({ order: 3, rank: 22000 + LAYOUT_CONFIG.RANK_STEP, displayId: '1,c' });
 
     const receipt = task(parentId).deletedMeta?.structureRecovery;
     if (!receipt) throw new Error('expected recovery receipt');
     const siblingEntry = receipt.tasks.find(entry => entry.taskId === siblingId);
-    expect(siblingEntry?.fields.order).toEqual({ before: 2, after: 4 });
+    expect(siblingEntry?.fields.order).toEqual({ before: 2, after: 3 });
     expect(siblingEntry?.fields.rank).toEqual({ before: 22000, after: 22000 + LAYOUT_CONFIG.RANK_STEP });
     expect(siblingEntry?.fields.displayId).toEqual({ before: '1,b', after: '1,c' });
 

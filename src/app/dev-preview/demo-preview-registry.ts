@@ -220,6 +220,7 @@ export const DEMO_PREVIEW_SCENARIOS: readonly DemoPreviewScenario[] = [
   {"widget":"recovery","state":"before","title":"恢复 · 操作前","steps":"点击恢复虚拟记录。"},
   {"widget":"recovery","state":"standalone-before","title":"回收站 · 仅恢复任务","steps":"点击恢复，确认把无原结构凭证的虚拟任务放回待分配。"},
   {"widget":"recovery","state":"structure-before","title":"回收站 · 核对原结构","steps":"点击恢复查看虚拟回执，然后确认或取消。"},
+  {"widget":"recovery","state":"structure-restored","title":"恢复 · 原结构结果","steps":"查看完整恢复后的虚拟状态。"},
   {"widget":"recovery","state":"structure-changed","title":"恢复 · 子任务已移动","steps":"点击恢复，再选仅恢复任务，虚拟子任务留在当前位置。"},
   {"widget":"recovery","state":"standalone-restored","title":"恢复 · 仅恢复任务结果","steps":"查看虚拟任务已恢复后的状态。"},
   {"widget":"recovery","state":"restored","title":"恢复 · 操作结果","steps":"直接查看已恢复的结果。"},

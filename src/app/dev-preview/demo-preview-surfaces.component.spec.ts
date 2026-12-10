@@ -280,7 +280,22 @@ describe('DemoPreviewSurfacesComponent memory isolation', () => {
     (plan.querySelector('button') as HTMLButtonElement).click();
     await fixture.whenStable();
     fixture.detectChanges();
-    await vi.waitFor(() => expect(fixture.componentInstance.memory.deletedTasks()).toHaveLength(0));
+    const memory = fixture.componentInstance.memory;
+    await vi.waitFor(() => expect(memory.deletedTasks()).toHaveLength(0));
+    const child = memory.tasks().find(task => task.title === '保留的演示子任务')!;
+    const root = memory.tasks().find(task => task.title === '待恢复的演示任务')!;
+    expect(child).toMatchObject({ parentId: root.id, stage: 2 });
+    expect(memory.activeProject().connections).toMatchObject([{ source: root.id, target: child.id }]);
+  });
+
+  it('mounts the full restore result without performing a recovery action', () => {
+    const fixture = render('recovery', 'structure-restored');
+    const memory = fixture.componentInstance.memory;
+    const root = memory.tasks().find(task => task.title === '待恢复的演示任务')!;
+    const child = memory.tasks().find(task => task.parentId === root.id)!;
+    expect(fixture.nativeElement.querySelector('app-trash-modal')).not.toBeNull();
+    expect(memory.deletedTasks()).toHaveLength(0);
+    expect(memory.activeProject().connections).toMatchObject([{ source: root.id, target: child.id }]);
   });
 
   it('offers an isolated task recovery when the historic structure is missing', async () => {
