@@ -1,5 +1,7 @@
 import { Injector } from '@angular/core';
+import { get, set } from 'idb-keyval';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { AttachmentUploadOutboxService } from './attachment-upload-outbox.service';
 
 vi.mock('idb-keyval', () => ({
   clear: vi.fn().mockResolvedValue(undefined),
@@ -40,19 +42,11 @@ function ensureNativeOutboxStore(): Promise<void> {
 
 describe('AttachmentUploadOutboxService fallback storage', () => {
   const ownerUserId = 'user-1';
-  let serviceClass: typeof import('./attachment-upload-outbox.service').AttachmentUploadOutboxService;
-  let mockGet: ReturnType<typeof vi.fn>;
-  let mockSet: ReturnType<typeof vi.fn>;
+  const mockGet = vi.mocked(get);
+  const mockSet = vi.mocked(set);
 
-  beforeEach(async () => {
-    vi.resetModules();
+  beforeEach(() => {
     localStorage.clear();
-
-    const idbKeyval = await import('idb-keyval');
-    const module = await import('./attachment-upload-outbox.service');
-    serviceClass = module.AttachmentUploadOutboxService;
-    mockGet = vi.mocked(idbKeyval.get);
-    mockSet = vi.mocked(idbKeyval.set);
     mockGet.mockReset();
     mockSet.mockReset();
     mockGet.mockResolvedValue(null);
@@ -62,9 +56,9 @@ describe('AttachmentUploadOutboxService fallback storage', () => {
   it('falls back to localStorage when IndexedDB save fails and restores the pending Blob', async () => {
     const service = Injector.create({
       providers: [
-        { provide: serviceClass, useClass: serviceClass },
+        { provide: AttachmentUploadOutboxService, useClass: AttachmentUploadOutboxService },
       ],
-    }).get(serviceClass);
+    }).get(AttachmentUploadOutboxService);
     const blob = new Blob(['fallback attachment'], { type: 'text/plain' });
     mockSet.mockRejectedValueOnce(new Error('idb unavailable'));
 
@@ -82,9 +76,9 @@ describe('AttachmentUploadOutboxService fallback storage', () => {
 
     const restoredService = Injector.create({
       providers: [
-        { provide: serviceClass, useClass: serviceClass },
+        { provide: AttachmentUploadOutboxService, useClass: AttachmentUploadOutboxService },
       ],
-    }).get(serviceClass);
+    }).get(AttachmentUploadOutboxService);
     mockGet.mockRejectedValueOnce(new Error('idb still unavailable'));
 
     const restored = await restoredService.readPendingUpload({
@@ -107,9 +101,9 @@ describe('AttachmentUploadOutboxService fallback storage', () => {
   it('keeps fallback uploads isolated by owner for list and read operations', async () => {
     const service = Injector.create({
       providers: [
-        { provide: serviceClass, useClass: serviceClass },
+        { provide: AttachmentUploadOutboxService, useClass: AttachmentUploadOutboxService },
       ],
-    }).get(serviceClass);
+    }).get(AttachmentUploadOutboxService);
     const blob = new Blob(['owner-a fallback'], { type: 'text/plain' });
     mockSet.mockRejectedValueOnce(new Error('idb unavailable'));
     await service.savePendingUpload({
@@ -135,9 +129,9 @@ describe('AttachmentUploadOutboxService fallback storage', () => {
   it('clears a stale fallback record after IndexedDB save succeeds for the same blobKey', async () => {
     const service = Injector.create({
       providers: [
-        { provide: serviceClass, useClass: serviceClass },
+        { provide: AttachmentUploadOutboxService, useClass: AttachmentUploadOutboxService },
       ],
-    }).get(serviceClass);
+    }).get(AttachmentUploadOutboxService);
     mockSet.mockRejectedValueOnce(new Error('idb unavailable'));
 
     await service.savePendingUpload({
@@ -166,9 +160,9 @@ describe('AttachmentUploadOutboxService fallback storage', () => {
 
     const restoredService = Injector.create({
       providers: [
-        { provide: serviceClass, useClass: serviceClass },
+        { provide: AttachmentUploadOutboxService, useClass: AttachmentUploadOutboxService },
       ],
-    }).get(serviceClass);
+    }).get(AttachmentUploadOutboxService);
     mockGet.mockRejectedValueOnce(new Error('idb temporarily unavailable'));
 
     await expect(restoredService.readPendingUpload({
@@ -182,9 +176,9 @@ describe('AttachmentUploadOutboxService fallback storage', () => {
     await ensureNativeOutboxStore();
     const service = Injector.create({
       providers: [
-        { provide: serviceClass, useClass: serviceClass },
+        { provide: AttachmentUploadOutboxService, useClass: AttachmentUploadOutboxService },
       ],
-    }).get(serviceClass);
+    }).get(AttachmentUploadOutboxService);
     const identity = {
       ownerUserId,
       operationId: 'attachment:create:attachment-successor',
