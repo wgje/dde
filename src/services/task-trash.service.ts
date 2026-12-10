@@ -573,6 +573,9 @@ export class TaskTrashService {
     const project = this.getActiveProject();
     const root = project?.tasks.find(task => task.id === taskId);
     if (!project || !root?.deletedAt) return { kind: 'blocked', reason: 'missing-deleted-meta' };
+    if (root.deletedMeta?.unverifiedStructureRecovery !== undefined) {
+      return { kind: 'blocked', reason: 'structure-recovery-rejected' };
+    }
 
     const receipt = root.deletedMeta?.structureRecovery;
     if (receipt) {
@@ -641,7 +644,8 @@ export class TaskTrashService {
 
   private canRestoreStandaloneTask(project: Project, root: Task): boolean {
     return project.syncSource === 'local-only'
-      && !!root.deletedAt && !root.deletedMeta?.structureRecovery && !root.deletedConnections?.length
+      && !!root.deletedAt && !root.deletedMeta?.structureRecovery
+      && root.deletedMeta?.unverifiedStructureRecovery === undefined && !root.deletedConnections?.length
       && !project.tasks.some(task => !task.deletedAt && task.parentId === root.id);
   }
 
@@ -796,6 +800,11 @@ export class TaskTrashService {
     const idsToRestore = collectTrashRestoreTaskIds(taskId, activeP.tasks);
     const blockedTaskIds = collectTrashRestoreMissingMetadataTaskIds(activeP.tasks, idsToRestore);
     const rootTask = activeP.tasks.find(task => task.id === taskId);
+    if (rootTask?.deletedMeta?.unverifiedStructureRecovery !== undefined) {
+      return this.rejectStructureRecovery(taskId, activeP.id, {
+        ok: false, reason: 'malformed-receipt', taskIds: [taskId], connectionIds: [],
+      });
+    }
     const structureReceipt = rootTask?.deletedMeta?.structureRecovery;
     const restoreRuntimeTicket = this.projectState.captureActiveProjectOwner?.() ?? null;
     const restoreAuthFence = this.authService.captureAuthIdentityFence?.() ?? this.authService.currentUserId();

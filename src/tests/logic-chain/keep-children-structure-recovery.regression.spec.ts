@@ -192,6 +192,25 @@ describe('keep-children deletion -> original-structure recovery', () => {
       title: 'later sibling title', content: 'later sibling body',
     });
   });
+  it('keeps a quarantined recovery receipt out of every local restore entry point', async () => {
+    await deleteKeepingChildren();
+    const root = task(parentId);
+    const meta = root.deletedMeta!;
+    const { structureRecovery, ...legacyProperties } = meta;
+    const evidence = { ...structureRecovery, tasks: [{ taskId: childId, fields: {} }] };
+    project = { ...project, tasks: project.tasks.map(item => item.id === parentId
+      ? { ...item, deletedMeta: { ...legacyProperties, unverifiedStructureRecovery: evidence } }
+      : item) };
+    const before = structuredClone(project);
+    clearTombstones.mockClear();
+
+    expect(await service.previewRestoreTask(parentId)).toEqual({ kind: 'blocked', reason: 'structure-recovery-rejected' });
+    expect(await service.restoreStandaloneTaskDurably(parentId)).toBe(false);
+    expect(await service.restoreTaskDurably(parentId)).toMatchObject({ saved: false, blockedReason: 'structure-recovery-rejected' });
+    expect(project).toEqual(before);
+    expect(clearTombstones).not.toHaveBeenCalled();
+  });
+
   it('restores original structure without replacing a later content edit', async () => {
     await deleteKeepingChildren();
     project = { ...project, tasks: project.tasks.map(item => item.id === childId

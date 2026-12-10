@@ -149,6 +149,8 @@ export interface Task {
     y: number;
     parkingMeta?: import('./parking').TaskParkingMeta | null;
     structureRecovery?: TaskStructureRecoveryReceipt | null;
+    /** Preserved for export when the original receipt cannot authorize a restore. */
+    unverifiedStructureRecovery?: unknown;
   };
 
   attachments?: Attachment[];

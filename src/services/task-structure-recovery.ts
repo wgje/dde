@@ -608,8 +608,14 @@ export function isTaskStructureRecoveryReceipt(value: unknown): value is TaskStr
   if (typeof receipt.ownerUserId !== 'string' || receipt.ownerUserId.length === 0) return false;
   if (!Number.isInteger(receipt.projectGeneration)) return false;
   if (typeof receipt.witness !== 'object' || receipt.witness === null || !Array.isArray(receipt.witness.taskIds)) return false;
-  const audit = receipt.witness.auditUpdatedAt;
-  if (typeof audit !== 'object' || audit === null || Array.isArray(audit)) return false;
+  const { auditUpdatedAt, changeCounts, importDisposition } = receipt.witness;
+  if (typeof auditUpdatedAt !== 'object' || auditUpdatedAt === null || Array.isArray(auditUpdatedAt)) return false;
+  if (receipt.witness.taskIds.some(id => typeof id !== 'string' || id.length === 0)) return false;
+  if (Object.values(auditUpdatedAt).some(value => value !== null && typeof value !== 'string')) return false;
+  if (changeCounts !== undefined && (!changeCounts
+    || !Number.isInteger(changeCounts.tasks) || changeCounts.tasks < 0
+    || !Number.isInteger(changeCounts.connections) || changeCounts.connections < 0)) return false;
+  if (importDisposition !== undefined && importDisposition !== 'identity-remapped') return false;
   if (receipt.witness.postStructureTokens !== undefined) {
     if (!receipt.witness.postStructureTokens || typeof receipt.witness.postStructureTokens !== 'object'
       || Array.isArray(receipt.witness.postStructureTokens)) return false;

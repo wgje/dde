@@ -262,7 +262,7 @@ describe('convertExportTaskToTask', () => {
     );
     expect(sanitized.deletedMeta?.structureRecovery?.connections).toEqual(receipt.connections);
   });
-  it('drops a malformed recovery receipt but preserves legacy deletion metadata', () => {
+  it('preserves a malformed receipt for export without authorizing legacy recovery', () => {
     const task = convertExportTaskToTask(createExportTask({
       deletedAt: '2026-06-08T00:00:00.000Z',
       deletedMeta: {
@@ -275,6 +275,12 @@ describe('convertExportTaskToTask', () => {
       parentId: 'parent-1', stage: 2, order: 4, rank: 500, x: 6, y: 7,
     }));
     expect(task.deletedMeta?.structureRecovery).toBeUndefined();
+    const evidence = task.deletedMeta?.unverifiedStructureRecovery;
+    expect(evidence).toMatchObject({ operationId: 'operation-1', tasks: [{ taskId: 'child-1', fields: {} }] });
+    const project = { id: 'imported-project', tasks: [sanitizeTask(task)], connections: [] } as unknown as Project;
+    const exported = sanitizeProjectForExport(project, () => []).tasks[0];
+    const reimported = convertExportTaskToTask(exported, { now });
+    expect(reimported.deletedMeta?.unverifiedStructureRecovery).toEqual(evidence);
   });
 
   it('preserves exported task attention metadata on import', () => {

@@ -763,7 +763,7 @@ describe('validation — deletion recovery evidence sanitization', () => {
     expect(task.deletedConnections).toEqual(deletedConnections);
   });
 
-  it('drops only a malformed receipt while preserving valid legacy deletion metadata', () => {
+  it('separates malformed receipt evidence from valid deletion metadata', () => {
     const receipt = {"version":1,"operationId":"operation-1","kind":"keep-children-recovery","ownerUserId":"owner-1","projectId":"project-1","projectGeneration":2,"deletedTaskId":"parent-1","createdAt":"2026-06-08T00:00:00.000Z","tasks":[{"taskId":"child-1","fields":{"parentId":{"before":"parent-1","after":"root-1"},"stage":{"before":3,"after":2},"order":{"before":4,"after":4},"rank":{"before":500,"after":500},"x":{"before":6,"after":6},"y":{"before":7,"after":7},"displayId":{"before":"3,a","after":"2,a"}}}],"connections":[{"id":"connection-1","source":"parent-1","target":"child-1","title":"legacy"}],"witness":{"auditUpdatedAt":{"child-1":"2026-06-08T00:00:00.000Z"},"taskIds":["child-1"]}};
     const task = sanitizeTask({
       id: 'parent-1',
@@ -778,6 +778,9 @@ describe('validation — deletion recovery evidence sanitization', () => {
       parentId: null, stage: 1, order: 2, rank: 300, x: 4, y: 5,
     }));
     expect(task.deletedMeta?.structureRecovery).toBeUndefined();
+    expect(task.deletedMeta?.unverifiedStructureRecovery).toEqual({
+      ...receipt, tasks: [{ taskId: 'child-1', fields: {} }],
+    });
   });
 
   it('drops malformed deletedConnections without weakening deletedMeta', () => {

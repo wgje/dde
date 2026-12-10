@@ -771,10 +771,13 @@ function sanitizeDeletedMeta(value: unknown): Task['deletedMeta'] | undefined {
   if (value['parkingMeta'] !== undefined) {
     meta.parkingMeta = sanitizeParkingMeta(value['parkingMeta']) ?? null;
   }
-  if (value['structureRecovery'] !== undefined) {
+  if (value['structureRecovery'] != null) {
     const receipt = sanitizeStructureRecoveryReceipt(value['structureRecovery']);
     if (receipt) meta.structureRecovery = receipt;
-    else utilLogger.warn('sanitizeTask: dropped malformed structureRecovery receipt', { rawReceipt: value['structureRecovery'] });
+    else meta.unverifiedStructureRecovery = structuredClone(value['structureRecovery']);
+  }
+  if (value['unverifiedStructureRecovery'] !== undefined) {
+    meta.unverifiedStructureRecovery = structuredClone(value['unverifiedStructureRecovery']);
   }
   return meta;
 }
