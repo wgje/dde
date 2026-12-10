@@ -97,6 +97,10 @@ export interface TaskStructureRecoveryReceipt {
   witness: {
     /** Audit baseline only; never a structural revision. */
     auditUpdatedAt: Record<string, string | null>;
+    /** Counts recorded when the mutation is captured; older receipts may omit this evidence. */
+    changeCounts?: { tasks: number; connections: number };
+    /** Retained evidence from another project or task identity. */
+    importDisposition?: 'identity-remapped';
     /** Local recorder-issued structureToken per witnessed task at the receipt postimage. */
     postStructureTokens?: Record<string, string>;
     /** Remote bigint revision, JSON-safe decimal string. Never a local structureToken. */

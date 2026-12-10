@@ -583,7 +583,8 @@ export class TaskTrashService {
         return this.describeRestorePlan(project, receipt.operationId,
           plan.tasks.map(task => task.taskId), plan.connections.length, canRestoreTaskOnly);
       }
-      return canRestoreTaskOnly && plan.reason === 'stale-structural-change'
+      return canRestoreTaskOnly
+        && (plan.reason === 'stale-structural-change' || plan.reason === 'missing-structural-witness')
         ? { kind: 'standalone', operationId: receipt.operationId }
         : { kind: 'blocked', reason: 'structure-recovery-rejected' };
     }

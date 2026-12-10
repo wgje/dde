@@ -1,6 +1,6 @@
 import type { Project, Task, TaskStructureRecoveryReceipt } from '../models';
 import { structureValuesEqual, type TaskStructureRestorePlan } from './task-structure-keep-children-plan';
-import { isTaskStructureRecoveryReceipt } from './task-structure-recovery';
+import { isTaskStructureRecoveryReceipt, sameStructureRecoveryInstant } from './task-structure-recovery';
 import { taskPlanValues } from './task-structure-restore-application';
 
 export interface TaskOnlyRestoreBinding {
@@ -25,8 +25,9 @@ export function canRestoreTaskOnlyFromReceipt(
 ): boolean {
   if (!isTaskStructureRecoveryReceipt(receipt) || receipt.projectId !== project.id
     || receipt.deletedTaskId !== root.id || !ownerUserId || receipt.ownerUserId !== ownerUserId
-    || !root.deletedAt || Date.parse(root.deletedAt) !== Date.parse(receipt.createdAt)
+    || !sameStructureRecoveryInstant(root.deletedAt, receipt.createdAt)
     || !root.structureToken || receipt.witness.structuralRevision != null
+    || receipt.witness.importDisposition !== undefined
     || receipt.witness.postStructureTokens?.[root.id] !== root.structureToken) return false;
 
   return hasStandaloneTopology(project, root);

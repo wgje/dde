@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { Connection, Project, Task } from '../../models';
 import { createProject, createTask } from '../../services/task-trash.service.spec-helpers';
 import { applyTaskStructureTokens } from '../../services/task-record-tracking-structure-token.helpers';
+import { canRestoreTaskOnlyFromReceipt } from '../../services/task-structure-task-only-restore';
 import {
   applyTaskStructureRecoveryPlan,
   captureTaskStructureRecoveryReceipt,
@@ -10,7 +11,7 @@ import {
 
 const stamp = '2026-12-06T00:00:00.000Z';
 
-function fixture() {
+function fixture(makeConnections?: (rootId: string, childId: string) => Connection[]) {
   const ownerUserId = crypto.randomUUID();
   const parentId = crypto.randomUUID();
   const childId = crypto.randomUUID();
@@ -19,14 +20,15 @@ function fixture() {
     createTask({ id: rootId, updatedAt: stamp }),
     createTask({ id: parentId, parentId: rootId, stage: 2, updatedAt: stamp }),
     createTask({ id: childId, parentId, stage: 3, updatedAt: stamp }),
-  ];
+  ].map(task => ({ ...task, structureToken: crypto.randomUUID() }));
   const after = before.map(task => task.id === parentId ? { ...task, deletedAt: stamp }
     : task.id === childId ? { ...task, parentId: rootId, stage: 2 } : task);
   const tokenized = applyTaskStructureTokens(before, after);
   const project: Project = { ...createProject(tokenized), id: crypto.randomUUID() };
   const input = {
     ownerUserId, projectGeneration: 0, projectId: project.id, operationId: crypto.randomUUID(),
-    deletedTaskId: parentId, createdAt: stamp, before, after: tokenized, connections: [],
+    deletedTaskId: parentId, createdAt: stamp, before, after: tokenized,
+    connections: makeConnections?.(rootId, childId) ?? [],
   };
   const receipt = captureTaskStructureRecoveryReceipt(input);
   receipt.witness.postStructureTokens = Object.fromEntries(
@@ -37,6 +39,54 @@ function fixture() {
 }
 
 describe('structure recovery parser, inverse and algorithm boundary', () => {
+  it.each(['root', 'promoted child', 'whole change entry'])(
+    'rejects a structural receipt with missing evidence for %s',
+    (omitted) => {
+      const { project, receipt, childId, parentId } = fixture();
+      const id = omitted === 'root' ? parentId : childId;
+      receipt.witness.taskIds = receipt.witness.taskIds.filter(taskId => taskId !== id);
+      delete receipt.witness.auditUpdatedAt[id];
+      delete receipt.witness.postStructureTokens?.[id];
+      if (omitted === 'whole change entry') {
+        receipt.tasks = receipt.tasks.filter(entry => entry.taskId !== id);
+      }
+      expect(planTaskStructureRecovery(project, receipt)).toMatchObject({
+        ok: false, reason: 'missing-structural-witness',
+      });
+    },
+  );
+
+  it('keeps legacy root-only recovery available when the full change count is unknown', () => {
+    const { project, receipt, parentId, ownerUserId } = fixture();
+    delete receipt.witness.changeCounts;
+    expect(planTaskStructureRecovery(project, receipt)).toMatchObject({
+      ok: false, reason: 'missing-structural-witness',
+    });
+    const deletedParent = project.tasks.find(task => task.id === parentId)!;
+    expect(canRestoreTaskOnlyFromReceipt(project, deletedParent, receipt, ownerUserId)).toBe(true);
+  });
+
+  it('refuses detached import evidence even if all original IDs and tokens are available', () => {
+    const { project, receipt, parentId, ownerUserId } = fixture();
+    receipt.witness.importDisposition = 'identity-remapped';
+    expect(planTaskStructureRecovery(project, receipt)).toMatchObject({
+      ok: false, reason: 'missing-structural-witness',
+    });
+    const deletedParent = project.tasks.find(task => task.id === parentId)!;
+    expect(canRestoreTaskOnlyFromReceipt(project, deletedParent, receipt, ownerUserId)).toBe(false);
+  });
+
+  it('requires an exact deletion instant for local task-only recovery', () => {
+    const { project, receipt, parentId, ownerUserId } = fixture();
+    const deletedParent = project.tasks.find(task => task.id === parentId)!;
+    deletedParent.deletedAt = '2026-12-06T00:00:00.123100Z';
+    receipt.createdAt = '2026-12-06T00:00:00.123900Z';
+    expect(canRestoreTaskOnlyFromReceipt(project, deletedParent, receipt, ownerUserId)).toBe(false);
+    expect(planTaskStructureRecovery(project, receipt)).toMatchObject({ ok: false, reason: 'stale-structural-change' });
+    receipt.createdAt = '2026-12-05T16:00:00.123100-08:00';
+    expect(canRestoreTaskOnlyFromReceipt(project, deletedParent, receipt, ownerUserId)).toBe(true);
+  });
+
   it('keeps the ordinary unchanged inverse reachable', () => {
     const { project, receipt, childId, parentId } = fixture();
     const plan = planTaskStructureRecovery(project, receipt);
@@ -136,16 +186,16 @@ describe('structure recovery parser, inverse and algorithm boundary', () => {
   });
 
   it('does not accept a sub-millisecond-different connection tombstone as the receipt time', () => {
-    const { project, receipt, rootId, childId } = fixture();
     const connectionId = crypto.randomUUID();
-    receipt.connections = [{
+    const { project, receipt, rootId, childId } = fixture((rootId, childId) => [{
       id: connectionId,
       source: rootId,
       target: childId,
       title: 'exact restored relation',
       updatedAt: '2026-12-06T00:00:00.123100Z',
-    }];
+    }]);
     receipt.createdAt = '2026-12-06T00:00:00.123900Z';
+    project.tasks.find(task => task.id === receipt.deletedTaskId)!.deletedAt = receipt.createdAt;
     project.connections = [{
       id: connectionId,
       source: rootId,
@@ -163,16 +213,16 @@ describe('structure recovery parser, inverse and algorithm boundary', () => {
   });
 
   it('accepts the same connection tombstone instant across an equivalent timezone offset', () => {
-    const { project, receipt, rootId, childId } = fixture();
     const connectionId = crypto.randomUUID();
-    receipt.connections = [{
+    const { project, receipt, rootId, childId } = fixture((rootId, childId) => [{
       id: connectionId,
       source: rootId,
       target: childId,
       title: 'exact restored relation',
       updatedAt: '2026-12-06T00:00:00.123100Z',
-    }];
+    }]);
     receipt.createdAt = '2026-12-05T16:00:00.123100-08:00';
+    project.tasks.find(task => task.id === receipt.deletedTaskId)!.deletedAt = receipt.createdAt;
     project.connections = [{
       id: connectionId,
       source: rootId,
@@ -186,10 +236,14 @@ describe('structure recovery parser, inverse and algorithm boundary', () => {
   });
 
   it('indexes current relation identities once instead of rescanning for every saved relation', () => {
-    const { project, receipt, rootId, childId } = fixture();
     let identityReads = 0;
     const existingCount = 500;
     const savedCount = 250;
+    const { project, receipt, rootId, childId } = fixture((source, target) => (
+      Array.from({ length: savedCount }, () => ({
+        id: crypto.randomUUID(), source, target, title: 'retained original relation',
+      }))
+    ));
     project.connections = Array.from({ length: existingCount }, () => {
       const id = crypto.randomUUID();
       return {
@@ -197,9 +251,6 @@ describe('structure recovery parser, inverse and algorithm boundary', () => {
         source: rootId, target: childId,
       } satisfies Connection;
     });
-    receipt.connections = Array.from({ length: savedCount }, () => ({
-      id: crypto.randomUUID(), source: rootId, target: childId, title: 'retained original relation',
-    }));
     expect(planTaskStructureRecovery(project, receipt).ok).toBe(true);
     expect(identityReads).toBeLessThanOrEqual(8 * (existingCount + savedCount + project.tasks.length));
   });
