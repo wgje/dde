@@ -521,25 +521,35 @@ function parseJsonLinesFromText(text: string): Array<Record<string, unknown>> {
     .map((line) => JSON.parse(line) as Record<string, unknown>);
 }
 
-async function waitForLogEvent(
+function waitForLogEvent(
   filePath: string,
   event: string,
   timeoutMs = 10_000,
   predicate: (entry: Record<string, unknown>) => boolean = () => true,
 ): Promise<Record<string, unknown>> {
-  const deadline = Date.now() + timeoutMs;
+  const eventPromise = (async () => {
+    const deadline = Date.now() + timeoutMs;
 
-  while (Date.now() < deadline) {
-    if (fs.existsSync(filePath)) {
-      const match = parseJsonLines(filePath).find((entry) => entry.event === event && predicate(entry));
-      if (match) {
-        return match;
+    while (Date.now() < deadline) {
+      if (fs.existsSync(filePath)) {
+        const text = fs.readFileSync(filePath, 'utf8');
+        // The writer may still be appending the last record, even if its JSON is valid.
+        const completedRecords = text.slice(0, text.lastIndexOf('\n') + 1);
+        const match = parseJsonLinesFromText(completedRecords).find((entry) => entry.event === event && predicate(entry));
+        if (match) {
+          return match;
+        }
       }
+      await new Promise((resolve) => setTimeout(resolve, 25));
     }
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
 
-  throw new Error(`Timed out waiting for log event ${event} in ${filePath}`);
+    // A permanently truncated final record remains invalid evidence at the deadline.
+    if (fs.existsSync(filePath)) parseJsonLines(filePath);
+    throw new Error(`Timed out waiting for log event ${event} in ${filePath}`);
+  })();
+  // Callers may await this only after a parallel writer or another log event.
+  void eventPromise.catch(() => undefined);
+  return eventPromise;
 }
 
 function waitForExit(child: ChildProcessWithoutNullStreams): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
@@ -594,57 +604,67 @@ function writeMcpFrame(child: ChildProcessWithoutNullStreams, message: unknown):
   child.stdin.write(payload);
 }
 
-async function writeManyJsonLines(
+function writeManyJsonLines(
   child: ChildProcessWithoutNullStreams,
   messages: unknown[],
   stopSignal: Promise<unknown>,
 ): Promise<void> {
-  let streamClosed = false;
-  let stopRequested = false;
-  let notifyStreamError: (() => void) | undefined;
-  const streamErrorSignal = new Promise<void>((resolve) => {
-    notifyStreamError = resolve;
-  });
-  const stopSignalSettled = stopSignal.then(() => {
-    stopRequested = true;
-  });
-  const onError = () => {
-    streamClosed = true;
-    notifyStreamError?.();
-  };
-  child.stdin.on('error', onError);
-  try {
-    for (const message of messages) {
-      if (stopRequested || streamClosed || child.stdin.destroyed || child.stdin.writableEnded) {
-        return;
-      }
-
-      const line = `${JSON.stringify(message)}\n`;
-      const canContinue = child.stdin.write(line);
-      if (canContinue) {
-        await Promise.race([
-          new Promise<void>((resolve) => setImmediate(resolve)),
-          stopSignalSettled,
-          streamErrorSignal,
-        ]);
-        continue;
-      }
-
-      await Promise.race([
-        new Promise<void>((resolve) => child.stdin.once('drain', resolve)),
-        stopSignalSettled,
-        streamErrorSignal,
-      ]);
-    }
-  } finally {
-    const detachInputErrorHandler = () => {
-      child.stdin.off('error', onError);
+  const writePromise = (async () => {
+    let streamClosed = false;
+    let stopRequested = false;
+    let notifyStreamError: (() => void) | undefined;
+    const streamErrorSignal = new Promise<void>((resolve) => {
+      notifyStreamError = resolve;
+    });
+    const stopSignalSettled = stopSignal.then(() => {
+      stopRequested = true;
+    });
+    void stopSignalSettled.catch(() => undefined);
+    const onError = () => {
+      streamClosed = true;
+      notifyStreamError?.();
     };
-    if (child.stdin.closed) detachInputErrorHandler();
-    else child.stdin.once('close', detachInputErrorHandler);
-  }
-}
+    child.stdin.on('error', onError);
+    try {
+      for (const message of messages) {
+        if (stopRequested || streamClosed || child.stdin.destroyed || child.stdin.writableEnded) {
+          return;
+        }
 
+        const line = `${JSON.stringify(message)}\n`;
+        const canContinue = child.stdin.write(line);
+        if (canContinue) {
+          await Promise.race([
+            new Promise<void>((resolve) => setImmediate(resolve)),
+            stopSignalSettled,
+            streamErrorSignal,
+          ]);
+          continue;
+        }
+
+        let onDrain: (() => void) | undefined;
+        const drainSignal = new Promise<void>((resolve) => {
+          onDrain = resolve;
+          child.stdin.once('drain', resolve);
+        });
+        try {
+          await Promise.race([drainSignal, stopSignalSettled, streamErrorSignal]);
+        } finally {
+          if (onDrain) child.stdin.off('drain', onDrain);
+        }
+      }
+    } finally {
+      const detachInputErrorHandler = () => {
+        child.stdin.off('error', onError);
+      };
+      if (child.stdin.closed) detachInputErrorHandler();
+      else child.stdin.once('close', detachInputErrorHandler);
+    }
+  })();
+  // Preserve a rejected stop signal for a later await without an unhandled rejection.
+  void writePromise.catch(() => undefined);
+  return writePromise;
+}
 async function removeTempRoot(root: string): Promise<void> {
   dirtyFixtureRoots.delete(root);
   for (let attempt = 0; attempt < 5; attempt += 1) {
@@ -877,6 +897,113 @@ describe('generate-codegraph-nanoflow-overlay', { timeout: 10_000 }, () => {
     expect(process.env.NANOFLOW_CODEGRAPH_OVERLAY_WORKER_ENABLED).toBe('0');
     expect(process.env.NANOFLOW_CODEGRAPH_OVERLAY_PREWARM).toBe('0');
     expect(WRAPPER_REPO_OVERLAY_ENV).toEqual(expect.objectContaining(DIRECT_FIXTURE_ENV));
+  });
+
+  describe('JSONL log polling', () => {
+    it('reads complete events before an unfinished append', async () => {
+      const logPath = process.env.NANOFLOW_CODEGRAPH_MCP_LOG!;
+      const readyEvent = { event: 'ready', bytes: 2048 };
+      fs.writeFileSync(logPath, `${JSON.stringify(readyEvent)}\r\n{"event":"next`);
+
+      await expect(waitForLogEvent(logPath, 'ready', 250)).resolves.toEqual(readyEvent);
+      expect(() => parseJsonLines(logPath)).toThrow(SyntaxError);
+    });
+
+    it('waits for appended fragments and the final newline before parsing an event', async () => {
+      const logPath = process.env.NANOFLOW_CODEGRAPH_MCP_LOG!;
+      fs.writeFileSync(logPath, '{"event":"fragmented","bytes":');
+      let settled = false;
+      const eventPromise = waitForLogEvent(logPath, 'fragmented', 250);
+      void eventPromise.then(() => { settled = true; }, () => { settled = true; });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(settled).toBe(false);
+
+      fs.appendFileSync(logPath, '2048}');
+      await new Promise<void>((resolve) => setTimeout(resolve, 30));
+      expect(settled).toBe(false);
+
+      fs.appendFileSync(logPath, '\n');
+      await expect(eventPromise).resolves.toEqual({ event: 'fragmented', bytes: 2048 });
+    });
+
+    it.each([
+      '{broken}\n',
+      '{"event":"ready"}\n{broken}\n',
+    ])('rejects complete malformed records: %j', async (contents) => {
+      const logPath = process.env.NANOFLOW_CODEGRAPH_MCP_LOG!;
+      fs.writeFileSync(logPath, contents);
+      await expect(waitForLogEvent(logPath, 'ready', 250)).rejects.toBeInstanceOf(SyntaxError);
+    });
+
+    it('strictly validates a still-truncated final record when polling times out', async () => {
+      const logPath = process.env.NANOFLOW_CODEGRAPH_MCP_LOG!;
+      fs.writeFileSync(logPath, '{"event":"unfinished');
+      await expect(waitForLogEvent(logPath, 'missing', 25)).rejects.toBeInstanceOf(SyntaxError);
+      expect(() => parseJsonLines(logPath)).toThrow(SyntaxError);
+    });
+
+    it.each(['malformed', 'timeout', 'predicate'] as const)(
+      'observes an early %s rejection without changing a later await',
+      async (failureKind) => {
+        const logPath = process.env.NANOFLOW_CODEGRAPH_MCP_LOG!;
+        fs.writeFileSync(logPath, failureKind === 'malformed' ? '{broken}\n' : '{"event":"ready"}\n');
+        const originalError = new Error('log predicate failed');
+        const unhandled: unknown[] = [];
+        const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+        process.on('unhandledRejection', onUnhandled);
+        let eventPromise: Promise<Record<string, unknown>> | undefined;
+        try {
+          eventPromise = waitForLogEvent(
+            logPath,
+            failureKind === 'timeout' ? 'missing' : 'ready',
+            25,
+            () => { throw originalError; },
+          );
+          await new Promise<void>((resolve) => setTimeout(resolve, 50));
+          const error = await eventPromise.catch((reason: unknown) => reason);
+          expect(await eventPromise.catch((reason: unknown) => reason)).toBe(error);
+          if (failureKind === 'predicate') expect(error).toBe(originalError);
+          else if (failureKind === 'malformed') expect(error).toBeInstanceOf(SyntaxError);
+          else expect(error).toEqual(expect.objectContaining({ message: expect.stringContaining('Timed out waiting for log event missing') }));
+          expect(unhandled).toEqual([]);
+        } finally {
+          await eventPromise?.catch(() => undefined);
+          process.off('unhandledRejection', onUnhandled);
+        }
+      },
+    );
+
+    it.each(['active', 'backpressured', 'empty'] as const)(
+      'observes a rejected stop signal for an %s writer without changing a later await',
+      async (writerState) => {
+        const input = new Writable({
+          highWaterMark: 1,
+          write(_chunk, _encoding, callback) { if (writerState !== 'backpressured') callback(); },
+        });
+        const child = { stdin: input } as ChildProcessWithoutNullStreams;
+        const closed = new Promise<void>((resolve) => input.once('close', resolve));
+        const originalError = new Error('log polling failed');
+        const unhandled: unknown[] = [];
+        const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+        process.on('unhandledRejection', onUnhandled);
+        let rejectStop: ((reason: Error) => void) | undefined;
+        const stopSignal = new Promise<never>((_resolve, reject) => { rejectStop = reject; });
+        const writePromise = writeManyJsonLines(child, writerState === 'empty' ? [] : [{ id: 1 }], stopSignal);
+        try {
+          rejectStop!(originalError);
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          const result = await writePromise.catch((reason: unknown) => reason);
+          expect(result).toBe(writerState === 'empty' ? undefined : originalError);
+          expect(input.listenerCount('drain')).toBe(0);
+          expect(unhandled).toEqual([]);
+        } finally {
+          await writePromise.catch(() => undefined);
+          input.destroy();
+          await closed;
+          process.off('unhandledRejection', onUnhandled);
+        }
+      },
+    );
   });
 
   const context: CodegraphOverlaySpecContext = {
