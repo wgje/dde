@@ -15,6 +15,7 @@ function createContext() {
     deletedMeta: { parentId: null, stage: 1, order: 0, rank: 0, x: 0, y: 0, parkingMeta: null },
   };
   const adapter = {
+    previewRestoreTask: vi.fn().mockResolvedValue({ kind: 'legacy' }),
     restoreTask: vi.fn().mockResolvedValue(true),
     updateTaskStatus: vi.fn().mockResolvedValue(true),
     permanentlyDeleteTaskWithOutcome: vi.fn().mockResolvedValue({ status: 'success' }),
@@ -50,6 +51,7 @@ describe('trash action settlement real-component regression', () => {
     const { component, task, adapter, toast } = createContext();
     adapter.restoreTask.mockRejectedValueOnce(new Error('durable write rejected'));
     await expect(component.restoreTask(task)).resolves.toBeUndefined();
+    expect(adapter.restoreTask).toHaveBeenCalledWith(task.id, null);
     expect(toast.warning).toHaveBeenCalledOnce();
     expect(toast.success).not.toHaveBeenCalled();
   });
@@ -92,6 +94,7 @@ describe('trash action settlement real-component regression', () => {
     const pending = new Promise<boolean>((_resolve, fail) => { reject = fail; });
     adapter.restoreTask.mockImplementation(() => pending);
     const result = component.restoreTask(task);
+    await vi.waitFor(() => expect(adapter.restoreTask).toHaveBeenCalledOnce());
     revokeOwner();
     reject(new Error('old-owner durable write rejected'));
     await expect(result).resolves.toBeUndefined();
@@ -184,6 +187,7 @@ describe('trash action settlement real-component regression', () => {
     let settle!: (value: boolean) => void;
     adapter.restoreTask.mockImplementationOnce(() => new Promise<boolean>(resolve => { settle = resolve; }));
     const restoring = component.restoreTask(task);
+    await vi.waitFor(() => expect(adapter.restoreTask).toHaveBeenCalledOnce());
     component.confirmDeleteTask.set(task);
     const deleting = component.executePermanentDelete();
     settle(false);
