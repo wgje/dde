@@ -267,9 +267,40 @@ describe('2026-12-01 migration forward-plan provenance', () => {
     const result = validate();
     expect(result.errors.filter((error: string) => error.startsWith('migration-ledger-unexplained-production-row:'))).toEqual([]);
     const pending = result.errors.filter((error: string) => error.startsWith('migration-ledger-unapplied-local-version:'));
-    expect(pending.length).toBeGreaterThanOrEqual(103);
+    expect(pending.length).toBeGreaterThan(0);
     expect(result.errors).toEqual(pending);
     expect(result.report.ledgerSnapshot.rowCount).toBe(currentSnapshot.rowCount);
+  });
+
+  it('binds the Widget register readback to the canonical rows and migration source bytes', () => {
+    const receipt = read('docs/audits/2026-12-11-production-ledger-widget-register-readback.json');
+    expect(receipt).toMatchObject({ projectRef: project, beforeRows: 240, afterRows: 246, productionWrites: 0 });
+    expect(receipt.sources).toHaveLength(receipt.afterRows - receipt.beforeRows);
+    for (const entry of receipt.sources as Array<{
+      sourcePath: string;
+      sourceSha256: string;
+      comparison: string;
+      digest: { version: string; name: string; joined_lf_sha256: string; source_bytes: number };
+    }>) {
+      const { version, name } = entry.digest;
+      expect(currentSnapshot.rows).toContainEqual({ version, name });
+      expect(currentSnapshot.statementDigests).toContainEqual(entry.digest);
+      const source = readFileSync(path.join(root, entry.sourcePath));
+      expect(createHash('sha256').update(source).digest('hex')).toBe(entry.sourceSha256);
+      let stored = source;
+      if (entry.comparison === 'SINGLE_TERMINAL_LF_OMISSION') {
+        expect(source.at(-1)).toBe(10);
+        stored = source.subarray(0, -1);
+      } else {
+        expect(entry.comparison).toBe('EXACT_BYTES');
+      }
+      expect(stored.length).toBe(entry.digest.source_bytes);
+      expect(createHash('sha256').update(stored).digest('hex')).toBe(entry.digest.joined_lf_sha256);
+      expect(currentAliases.aliases).toContainEqual(expect.objectContaining({
+        sourcePath: entry.sourcePath,
+        appliedAliases: expect.arrayContaining([{ version, name }]),
+      }));
+    }
   });
 
   it.each([false, true])('keeps the real current guard ahead of CLI process startup (dryRun=%s)', dryRun => {

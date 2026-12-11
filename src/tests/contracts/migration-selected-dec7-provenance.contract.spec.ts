@@ -276,7 +276,8 @@ describe('selected December 7 production migration provenance', () => {
   });
 
   it('binds each recovered December 10 alias to its local source bytes and production digest', () => {
-    const recovered = currentAliases.aliases.slice(policyAliases.aliases.length);
+    const recovered = currentAliases.aliases.slice(policyAliases.aliases.length)
+      .filter(entry => entry.appliedAliases.some(alias => alias.version <= '20261210014438'));
     const expectedVersions = [
       '20261209174344', '20261209180414', '20261209180644',
       '20261209181547', '20261209183649', '20261210014438',
