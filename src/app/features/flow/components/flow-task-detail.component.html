@@ -543,139 +543,132 @@
 
 
 
-  <!-- 常用操作；低频操作保留原样收进更多 -->
-  <div #mobileActionSection data-mobile-action-section
+  <div #mobileActionSection data-mobile-action-section class="mobile-actions"
        [hidden]="isCompactMode()"
        (keydown.escape)="closeMobileMoreActions(mobileMoreButton); $event.stopPropagation()">
-    <div class="grid grid-cols-3 gap-1 mt-2">
-      <button type="button" (click)="toggleStatus.emit(task)"
-        class="min-h-11 min-w-0 px-1 py-1 text-[10px] font-medium rounded border transition-all"
-        [ngClass]="{
-          'bg-emerald-50 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-700': task.status !== 'completed',
-          'bg-stone-50 dark:bg-stone-700 text-stone-600 dark:text-stone-300 border-stone-200 dark:border-stone-600': task.status === 'completed'
-        }">
-        {{task.status === 'completed' ? '撤销' : '完成'}}
+    <div class="mobile-action-row">
+      <button type="button" class="mobile-action" (click)="toggleStatus.emit(task)"
+              [attr.data-tone]="task.status === 'completed' ? 'neutral' : 'complete'">
+        @if (task.status === 'completed') {
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M8 5 3 10l5 5M3 10h10a5 5 0 1 1 0 10h-2"/></svg>
+        } @else {
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></svg>
+        }
+        {{ task.status === 'completed' ? '撤销' : '完成' }}
       </button>
-      <button type="button" (click)="addChild.emit(task)"
-        class="min-h-11 min-w-0 px-1 py-1 bg-retro-rust/10 text-retro-rust border border-retro-rust/30 text-[10px] font-medium rounded transition-all">
-        +下级
+      <button type="button" class="mobile-action" data-tone="child" (click)="addChild.emit(task)">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+        下级
       </button>
-      <button #mobileMoreButton type="button" aria-label="更多任务操作"
-        [attr.aria-expanded]="showMobileMoreActions()"
-        [attr.aria-controls]="'flow-mobile-more-' + task.id"
-        (click)="toggleMobileMoreActions()"
-        class="min-h-11 min-w-0 px-1 py-1 bg-stone-50 dark:bg-stone-700 text-stone-600 dark:text-stone-300 border border-stone-200 dark:border-stone-600 text-[10px] font-medium rounded transition-all">
+      <button #mobileMoreButton type="button" class="mobile-action" data-tone="neutral" aria-label="更多任务操作"
+              [attr.aria-expanded]="showMobileMoreActions()"
+              [attr.aria-controls]="'flow-mobile-more-' + task.id"
+              (click)="toggleMobileMoreActions()">
+        <svg aria-hidden="true" class="mobile-action-dots" viewBox="0 0 24 24"><circle cx="4" cy="12" r="2.1"/><circle cx="12" cy="12" r="2.1"/><circle cx="20" cy="12" r="2.1"/></svg>
         更多
       </button>
     </div>
     @if (showMobileMoreActions()) {
-      <div data-testid="flow-mobile-more-actions" [id]="'flow-mobile-more-' + task.id">
-  <fieldset data-testid="flow-task-parking-planner-mobile" class="mt-2 min-w-0 space-y-1 rounded-md border border-stone-200 p-1.5 dark:border-stone-600">
-    <legend class="px-1 text-[10px] font-medium text-stone-700 dark:text-stone-200">停泊规划</legend>
-    @if (isEditMode()) {
-      <div class="grid grid-cols-3 gap-1">
-        <input
-          type="number"
-          min="1"
-          [ngModel]="task.expected_minutes ?? ''"
-          (ngModelChange)="onExpectedMinutesChange(task.id, $event)"
-          class="w-full text-[10px] border border-stone-200 dark:border-stone-600 rounded px-1.5 py-1 focus:outline-none focus:ring-1 focus:ring-indigo-300 dark:focus:ring-indigo-500 bg-white dark:bg-stone-700"
-          aria-label="停泊预计时长（分钟）" placeholder="预计(min)">
-        <select
-          aria-label="停泊认知负荷" [ngModel]="task.cognitive_load ?? ''"
-          (ngModelChange)="onCognitiveLoadChange(task.id, $event)"
-          class="w-full text-[10px] border border-stone-200 dark:border-stone-600 rounded px-1.5 py-1 focus:outline-none focus:ring-1 focus:ring-indigo-300 dark:focus:ring-indigo-500 bg-white dark:bg-stone-700 text-stone-600 dark:text-stone-300">
-          <option value="">负荷未设</option>
-          <option value="low">低负荷</option>
-          <option value="high">高负荷</option>
-        </select>
-        <input
-          type="number"
-          min="1"
-          [ngModel]="task.wait_minutes ?? ''"
-          (ngModelChange)="onWaitMinutesChange(task.id, $event)"
-          class="w-full text-[10px] border border-stone-200 dark:border-stone-600 rounded px-1.5 py-1 focus:outline-none focus:ring-1 focus:ring-indigo-300 dark:focus:ring-indigo-500 bg-white dark:bg-stone-700"
-          aria-label="停泊等待时长（分钟）" placeholder="等待(min)">
-      </div>
-      @if (plannerSaveState() === 'failed') {
-        <div
-          data-testid="flow-task-planner-save-error-mobile"
-          class="rounded border border-amber-200 bg-amber-50 px-1.5 py-1 text-[10px] text-amber-700 dark:border-amber-700 dark:bg-amber-900/20 dark:text-amber-200">
-          规划字段本地保存失败，请稍后重试
-        </div>
-      }
-    } @else if ((task.expected_minutes ?? 0) > 0 || (task.wait_minutes ?? 0) > 0 || task.cognitive_load) {
-      <div data-testid="flow-task-planning-summary-mobile" class="flex flex-wrap gap-2 text-[10px] text-stone-600 dark:text-stone-300">
-        @if ((task.expected_minutes ?? 0) > 0) { <span>预计 {{ task.expected_minutes }}m</span> }
-        @if ((task.wait_minutes ?? 0) > 0) { <span>等待 {{ task.wait_minutes }}m</span> }
-        @if (task.cognitive_load) { <span>{{ task.cognitive_load === 'high' ? '高负荷' : '低负荷' }}</span> }
-      </div>
-    }
-    <div class="flex gap-1">
-      <button (click)="onParkTaskClick(task, $event)"
-        type="button" class="min-h-11 flex-1 px-1.5 py-1 bg-amber-50 dark:bg-amber-900/20 hover:bg-amber-500 text-amber-600 dark:text-amber-400 hover:text-white border border-amber-200 dark:border-amber-700 hover:border-amber-500 text-[9px] font-medium rounded transition-all"
-        title="停泊任务，稍后处理">
-        {{ task.parkingMeta?.state === 'parked' ? '已停泊' : '停泊' }}
-      </button>
-      <div class="relative flex-1" (mouseleave)="closeReminderMenu()">
-        <button
-          type="button"
-          data-testid="flow-task-reminder-trigger"
-          (click)="onReminderTriggerClick(task, $event)"
-          class="min-h-11 w-full px-1.5 py-1 text-[10px] font-medium rounded transition-all border"
-          [ngClass]="task.parkingMeta?.state === 'parked'
-            ? 'bg-sky-50 dark:bg-sky-900/20 hover:bg-sky-500 text-sky-600 dark:text-sky-300 hover:text-white border-sky-200 dark:border-sky-700'
-            : 'bg-sky-50/70 dark:bg-sky-900/15 text-sky-600 dark:text-sky-300 border-sky-200 dark:border-sky-700 hover:bg-sky-100 dark:hover:bg-sky-900/25'">
-          @if (task.parkingMeta?.reminder) { 提醒 {{ task.parkingMeta?.reminder?.reminderAt | date:'HH:mm' }} } @else { 提醒 }
-        </button>
-        @if (showReminderMenu()) {
-          <div
-            class="absolute bottom-full right-0 mb-2 min-w-[120px] rounded-lg border border-stone-200 dark:border-stone-700 bg-white/95 dark:bg-stone-800/95 shadow-lg p-1.5 z-10"
-            data-testid="flow-task-reminder-menu">
-            @for (preset of reminderPresets; track preset.minutes) {
-              <button
-                type="button"
-                [attr.data-testid]="'flow-task-reminder-preset-' + preset.minutes"
-                (click)="setReminderPreset(task.id, preset.minutes); $event.stopPropagation()"
-                class="w-full text-left px-2 py-1 text-[10px] rounded hover:bg-stone-100 dark:hover:bg-stone-700 text-stone-600 dark:text-stone-300">
-                {{ preset.label }}
-              </button>
-            }
-            @if (task.parkingMeta?.reminder) {
-              <button
-                type="button"
-                data-testid="flow-task-reminder-clear"
-                (click)="clearReminder(task.id); $event.stopPropagation()"
-                class="w-full text-left px-2 py-1 text-[10px] rounded hover:bg-stone-100 dark:hover:bg-stone-700 text-stone-500 dark:text-stone-400">
-                取消提醒
-              </button>
+      <div [id]="'flow-mobile-more-' + task.id" class="mobile-actions-expanded" data-testid="flow-mobile-more-actions">
+        <section class="mobile-parking-planner" data-testid="flow-task-parking-planner-mobile"
+                 [attr.aria-labelledby]="'flow-mobile-planner-heading-' + task.id">
+          <div class="mobile-planner-heading">
+            <h4 [id]="'flow-mobile-planner-heading-' + task.id">停泊规划</h4>
+            @if (!isEditMode() && ((task.expected_minutes ?? 0) > 0 || (task.wait_minutes ?? 0) > 0 || task.cognitive_load)) {
+              <div class="mobile-planner-summary" data-testid="flow-task-planning-summary-mobile">
+                @if (task.cognitive_load) { <span class="mobile-planner-load">{{ task.cognitive_load === 'high' ? '高负荷' : '低负荷' }}</span> }
+                @if ((task.expected_minutes ?? 0) > 0) { <span>预计 {{ task.expected_minutes }}m</span> }
+                @if ((task.wait_minutes ?? 0) > 0) { <span>等待 {{ task.wait_minutes }}m</span> }
+              </div>
             }
           </div>
-        }
-      </div>
-    </div>
-  </fieldset>
-        <div class="grid grid-cols-3 gap-1 mt-2">
-      <button type="button" (click)="addSibling.emit(task)"
-        class="min-h-11 min-w-0 px-1 py-1 bg-retro-teal/10 text-retro-teal border border-retro-teal/30 text-[10px] font-medium rounded transition-all">
-        +同级
-      </button>
-      <button type="button" (click)="archiveTask.emit(task)"
-        class="min-h-11 min-w-0 px-1 py-1 text-[10px] font-medium rounded transition-all border"
-        [ngClass]="{
-          'bg-violet-50 dark:bg-violet-900/30 text-violet-600 dark:text-violet-300 border-violet-200 dark:border-violet-700': task.status !== 'archived',
-          'bg-stone-50 dark:bg-stone-700 text-stone-600 dark:text-stone-300 border-stone-200 dark:border-stone-600': task.status === 'archived'
-        }">
-        {{task.status === 'archived' ? '取消归档' : '归档'}}
-      </button>
-      <button
-        #mobileDeleteButton
-        type="button"
-        data-mobile-delete-button
-        (click)="deleteTask.emit(task)"
-        class="min-h-11 min-w-0 px-1 py-1 bg-stone-50 dark:bg-stone-700 text-stone-400 dark:text-stone-500 border border-stone-200 dark:border-stone-600 hover:bg-red-500 dark:hover:bg-red-600 hover:text-white hover:border-red-500 text-[10px] font-medium rounded transition-all">
-        删除
-      </button>
+          @if (isEditMode()) {
+            <div class="grid grid-cols-3 gap-1">
+              <input
+                type="number"
+                min="1"
+                [ngModel]="task.expected_minutes ?? ''"
+                (ngModelChange)="onExpectedMinutesChange(task.id, $event)"
+                class="w-full text-[10px] border border-stone-200 dark:border-stone-600 rounded px-1.5 py-1 focus:outline-none focus:ring-1 focus:ring-indigo-300 dark:focus:ring-indigo-500 bg-white dark:bg-stone-700"
+                aria-label="停泊预计时长（分钟）" placeholder="预计(min)">
+              <select
+                aria-label="停泊认知负荷" [ngModel]="task.cognitive_load ?? ''"
+                (ngModelChange)="onCognitiveLoadChange(task.id, $event)"
+                class="w-full text-[10px] border border-stone-200 dark:border-stone-600 rounded px-1.5 py-1 focus:outline-none focus:ring-1 focus:ring-indigo-300 dark:focus:ring-indigo-500 bg-white dark:bg-stone-700 text-stone-600 dark:text-stone-300">
+                <option value="">负荷未设</option>
+                <option value="low">低负荷</option>
+                <option value="high">高负荷</option>
+              </select>
+              <input
+                type="number"
+                min="1"
+                [ngModel]="task.wait_minutes ?? ''"
+                (ngModelChange)="onWaitMinutesChange(task.id, $event)"
+                class="w-full text-[10px] border border-stone-200 dark:border-stone-600 rounded px-1.5 py-1 focus:outline-none focus:ring-1 focus:ring-indigo-300 dark:focus:ring-indigo-500 bg-white dark:bg-stone-700"
+                aria-label="停泊等待时长（分钟）" placeholder="等待(min)">
+            </div>
+            @if (plannerSaveState() === 'failed') {
+              <div
+                data-testid="flow-task-planner-save-error-mobile"
+                class="rounded border border-amber-200 bg-amber-50 px-1.5 py-1 text-[10px] text-amber-700 dark:border-amber-700 dark:bg-amber-900/20 dark:text-amber-200">
+                规划字段本地保存失败，请稍后重试
+              </div>
+            }
+          }
+          <div class="mobile-action-row mobile-planner-actions">
+            <button type="button" class="mobile-action" data-tone="park" title="停泊任务，稍后处理"
+                    (click)="onParkTaskClick(task, $event)">
+              <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="4.5" r="2"/><path d="M12 6.5V21M8 10h8M3 14v2a9 5 0 0 0 18 0v-2M1.5 15.5 3 14l2 2m14 0 2-2 1.5 1.5"/></svg>
+              {{ task.parkingMeta?.state === 'parked' ? '已停泊' : '停泊' }}
+            </button>
+            <div class="relative min-w-0" (mouseleave)="closeReminderMenu()">
+              <button type="button" class="mobile-action w-full" data-tone="reminder" data-testid="flow-task-reminder-trigger"
+                      (click)="onReminderTriggerClick(task, $event)">
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M10 20a2 2 0 0 0 4 0M18 8a6 6 0 1 0-12 0c0 5-1.5 6-3 8h18c-1.5-2-3-3-3-8Z"/></svg>
+                @if (task.parkingMeta?.reminder) { 提醒 {{ task.parkingMeta?.reminder?.reminderAt | date:'HH:mm' }} } @else { 提醒 }
+              </button>
+              @if (showReminderMenu()) {
+                <div
+                  class="absolute bottom-full right-0 mb-2 min-w-[120px] rounded-lg border border-stone-200 dark:border-stone-700 bg-white/95 dark:bg-stone-800/95 shadow-lg p-1.5 z-10"
+                  data-testid="flow-task-reminder-menu">
+                  @for (preset of reminderPresets; track preset.minutes) {
+                    <button
+                      type="button"
+                      [attr.data-testid]="'flow-task-reminder-preset-' + preset.minutes"
+                      (click)="setReminderPreset(task.id, preset.minutes); $event.stopPropagation()"
+                      class="w-full text-left px-2 py-1 text-[10px] rounded hover:bg-stone-100 dark:hover:bg-stone-700 text-stone-600 dark:text-stone-300">
+                      {{ preset.label }}
+                    </button>
+                  }
+                  @if (task.parkingMeta?.reminder) {
+                    <button
+                      type="button"
+                      data-testid="flow-task-reminder-clear"
+                      (click)="clearReminder(task.id); $event.stopPropagation()"
+                      class="w-full text-left px-2 py-1 text-[10px] rounded hover:bg-stone-100 dark:hover:bg-stone-700 text-stone-500 dark:text-stone-400">
+                      取消提醒
+                    </button>
+                  }
+                </div>
+              }
+            </div>
+          </div>
+        </section>
+        <div class="mobile-action-row">
+          <button type="button" class="mobile-action" data-tone="sibling" (click)="addSibling.emit(task)">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+            同级
+          </button>
+          <button type="button" class="mobile-action" [attr.data-tone]="task.status === 'archived' ? 'neutral' : 'archive'"
+                  (click)="archiveTask.emit(task)">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="5" rx="1.5"/><path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8m-9 4h4"/></svg>
+            {{ task.status === 'archived' ? '取消归档' : '归档' }}
+          </button>
+          <button #mobileDeleteButton type="button" class="mobile-action" data-tone="delete" data-mobile-delete-button
+                  (click)="deleteTask.emit(task)">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h18M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M5 6l1 14a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1l1-14M10 10v7m4-7v7"/></svg>
+            删除
+          </button>
         </div>
       </div>
     }
