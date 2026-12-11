@@ -253,9 +253,17 @@ ffprobe -v error -select_streams v:0 `
 
 使用同源隔离宿主 `app.nanoflow.widgetgate`。先在 Launcher 添加标有「NanoFlow Gate 验收」的 `2×2` 小组件，再读回新实例的 `appWidgetId`、Android user 和 provider。此轮新建 `332`（user 0）。创建轨迹 `7e7e30fc-e5ad-415e-8050-5d292a861317` 完成创建后在自动终审阶段停止，ADB 独立确认了实例。ARTEMIS Pro 只读轨迹 `681a4bfd-9fc0-4007-a991-40522d76853f` 五项通过，操作记录中没有输入动作。
 
-1. 对 `332` 使用测试账号走真实 Widget 注册服务。验收回环页通过 USB reverse 发起请求，以显式 intent 回到隔离宿主。原生回调和生产数据库均读回实例 `332` 与代际 `1`。正式域名的 TWA 登录与回跳须用正式包单独验证。
+1. 对 `332` 使用测试账号走真实 Widget 注册服务。验收回环页通过 USB reverse 发起请求，以显式 intent 回到隔离宿主。原生回调和生产数据库均读回实例 `332` 与代际 `1`。正式 TWA 登录与回跳须单独验证。并行安装的验收包应使用独立 application ID、回调 scheme 和匹配签名的测试域 Asset Links，以免重新绑定正式安装。
 2. 用合成数据准备一条可见的 Gate 卡片。此轮测试账号已有 Focus 投影，临时验收 APK 只为指定合成条目选中 Gate。动作代码与候选版本相同，Focus 会话没有改动。
 3. 断开默认网络，点一次「已读」。桌面立即移除该卡片。此时服务端仍显示未读、未完成，匹配回执数为 `0`。
 4. 恢复网络，读回该条目为已读、未完成。相同测试设备、代际与动作恰好产生 `1` 条回执，原生日志随后记录成功。验收结束后软删除合成条目并保留回执，重新核对 Wi-Fi，同时移除 USB reverse、停止回环服务并恢复普通验收 APK。
 
 这一轮覆盖主空间创建、测试账号注册、原生回调、离线即时反馈和联网后一次结算。正式 TWA 回跳与发布、手机布局、Web 详情栏回弹及双设备同步时延仍需各自实测。
+
+### 2026-12-12 主空间桌面移除复验
+
+1. 读回确认 `332` 为隔离验收实例。长按桌面上的小组件本身，在 Launcher 菜单点「移除」，随后再次查询 `adb shell dumpsys appwidget`。预期只有验收实例消失，正式实例 `326–330` 和布局实例 `331` 仍在。
+2. 在设备日志中核对 `APPWIDGET_DELETED` 和实例 `332` 的处理时间。下载安装到手机的 APK 若已接入服务端卸载，应再读回该实例的 `uninstalled_at`。离线时需记录待补发，恢复网络后核对只结算该实例。
+3. 本轮 `332` 已从 Launcher 移除。ADB 确认其余实例与验收 APK 仍在。设备记录了 `widget_instance_uninstall`，随后因它是该隔离安装的最后一个组件而记录 `widget_instance_uninstall_all`。Supabase 独立读回 `332` 仍为活动状态，代际为 `1`。当前验收 APK 的卸载链路止于本地，服务端结算仍待修复和复验。
+
+ARTEMIS Pro 轨迹 `7f00fd4c-3454-46e4-ad3d-0540e69fad00` 识别了组件，但菜单坐标偏移，停止后由 ADB 基于实时画面完成一次有效点击。录屏为 `D:/Tools/artemis-local/widgetgate-authenticated-20261212/widgetgate-332-removal-action.mp4`，`ffprobe` 读回 1280×852、749 帧、168.94 秒。
