@@ -41,6 +41,7 @@ const REQUIRED_RUNTIME_CLOSURE = Object.freeze([
   'scripts/lib/codegraph-overlay-current-schema.cjs',
   'scripts/contracts/codegraph-overlay-current-schema.json',
   'scripts/contracts/codegraph-overlay-current-generation.json',
+  'scripts/contracts/codegraph-overlay-current-capacity.json',
   'scripts/contracts/codegraph-overlay-metadata-v1-schema.json',
   'scripts/contracts/codegraph-overlay-metadata-v1-generation.json',
   'scripts/lib/codegraph-nanoflow-overlay-v1-schema-angular-support.cjs',

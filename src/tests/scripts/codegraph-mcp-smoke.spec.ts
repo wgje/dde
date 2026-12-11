@@ -45,6 +45,7 @@ function makeFreshMcpProject(): string {
     path.join('contracts', 'codegraph-overlay-generation-v1.json'),
     path.join('contracts', 'codegraph-overlay-current-schema.json'),
     path.join('contracts', 'codegraph-overlay-current-generation.json'),
+    path.join('contracts', 'codegraph-overlay-current-capacity.json'),
     path.join('contracts', 'codegraph-overlay-metadata-v1-schema.json'),
     path.join('contracts', 'codegraph-overlay-metadata-v1-generation.json'),
     path.join('lib', 'codegraph-context-outcome.cjs'),

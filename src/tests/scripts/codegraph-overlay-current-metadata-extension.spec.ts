@@ -177,10 +177,10 @@ describe('registered current metadata extension and frozen predecessor', () => {
     const legacyPath = path.join(dir, 'scripts/contracts/codegraph-overlay-generation-v1.json');
     const legacy = JSON.parse(fs.readFileSync(legacyPath, 'utf8')); legacy.limits.generationBytes = 1;
     fs.writeFileSync(legacyPath, JSON.stringify(legacy, null, 2) + '\n');
-    const currentPath = path.join(dir, 'scripts/contracts/codegraph-overlay-current-generation.json');
-    const currentGeneration = JSON.parse(fs.readFileSync(currentPath, 'utf8'));
-    currentGeneration.limits.generationBytes = measured;
-    fs.writeFileSync(currentPath, JSON.stringify(currentGeneration, null, 2) + '\n');
+    const capacityPath = path.join(dir, 'scripts/contracts/codegraph-overlay-current-capacity.json');
+    const capacity = JSON.parse(fs.readFileSync(capacityPath, 'utf8'));
+    capacity.generationBytes = measured;
+    fs.writeFileSync(capacityPath, JSON.stringify(capacity, null, 2) + '\n');
     const localPublisher = require(path.join(dir, 'scripts/lib/codegraph-overlay-generation-publisher.cjs'));
     const localReader = require(path.join(dir, 'scripts/lib/codegraph-overlay-current-receipt.cjs'));
     const digest = crypto.createHash('sha256').update('fixture').digest('hex');
@@ -206,7 +206,12 @@ describe('registered current metadata extension and frozen predecessor', () => {
     expect(() => current.selectOverlaySchemaProfile('f'.repeat(64))).toThrow('unregistered');
     expect(predecessor.OVERLAY_V1_SCHEMA_DIGEST).toBe('0cf35177cabc7261e0d8aa7040d083acc4c5c5c03a3c966a19982d35192a9e22');
   });
-  it.each(cases)('publishes and strictly reads back $relation using the same registered current digest', metadata => {
+  const priorCurrentDigest = '10de5b7e89f344a19ef5df869765128aa254e641b2e4b4fac5c9eeef9bf17c58';
+  const roundTrips = [
+    ...cases.map(metadata => ({ metadata, schemaDigest: current.CURRENT_SCHEMA_DIGEST })),
+    { metadata: cases[0], schemaDigest: priorCurrentDigest },
+  ];
+  it.each(roundTrips)('publishes and strictly reads back $metadata.relation for schema $schemaDigest', ({ metadata, schemaDigest }) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'current-metadata-extension-')); paths.push(dir);
     const digest = crypto.createHash('sha256').update('fixture').digest('hex');
     const lease = { barrier: { state: 'HELD', owner: 'test', fence: 1, heldEpoch: 0 },
@@ -214,8 +219,8 @@ describe('registered current metadata extension and frozen predecessor', () => {
     const result = publisher.createOverlayGenerationPublisher({ readLeaseEvidence: () => lease,
       transactionId: () => 'tx-' + 'a'.repeat(32) }).publish({ projectRoot: dir, overlay: overlay(metadata, dir),
       publishedAt: '2026-08-03T00:00:00.000Z', configDigest: digest, setupDigest: digest,
-      sourceManifestDigest: digest, toolchainDigest: digest, overlaySchemaDigest: current.CURRENT_SCHEMA_DIGEST });
-    expect(result.current.overlaySchemaDigest).toBe(current.CURRENT_SCHEMA_DIGEST);
+      sourceManifestDigest: digest, toolchainDigest: digest, overlaySchemaDigest: schemaDigest });
+    expect(result.current.overlaySchemaDigest).toBe(schemaDigest);
     const read = reader.readOverlayCurrentReceipt(dir);
     expect(read, JSON.stringify(read)).toMatchObject({ ok: true });
     expect(read.overlay.graph.nodes[0].metadata).toEqual(metadata);
