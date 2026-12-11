@@ -95,13 +95,15 @@ internal class NanoflowWidgetReplayStore(
     ownerDeviceId: String,
     bindingGeneration: Int,
     runtimeId: String,
+    onlyEventId: String? = null,
   ): List<NanoflowWidgetReplayEvent> = mutex.withLock {
     var takenOver = emptyList<NanoflowWidgetReplayEvent>()
     context.widgetDataStore.edit { prefs ->
       val current = readLocked(prefs)
       val now = System.currentTimeMillis()
       val eligible = current.filter {
-        it.ownerDeviceId == ownerDeviceId && it.bindingGeneration == bindingGeneration &&
+        (onlyEventId == null || it.eventId == onlyEventId) &&
+          it.ownerDeviceId == ownerDeviceId && it.bindingGeneration == bindingGeneration &&
           (it.kind == "gate-navigation" || it.kind == "gate-action" || it.kind == "focus-action") &&
           (it.status == "pending" || it.status == "failed" ||
             (it.status == "processing" && it.processingRuntimeId != runtimeId))
@@ -155,7 +157,8 @@ internal class NanoflowWidgetReplayStore(
     left.operationId == right.operationId && left.kind == right.kind && left.appWidgetId == right.appWidgetId &&
       left.delta == right.delta && left.gateAction == right.gateAction && left.entryId == right.entryId &&
       left.focusAction == right.focusAction && left.taskId == right.taskId && left.waitMinutes == right.waitMinutes && left.targetIndex == right.targetIndex &&
-      left.ownerDeviceId == right.ownerDeviceId && left.bindingGeneration == right.bindingGeneration
+      left.ownerDeviceId == right.ownerDeviceId && left.bindingGeneration == right.bindingGeneration &&
+      left.appWidgetInstanceId == right.appWidgetInstanceId
 
   private fun isReplayable(status: String): Boolean = status == "pending" || status == "processing" || status == "failed"
 
@@ -202,8 +205,9 @@ internal suspend fun NanoflowWidgetStore.updateDurableReplayEvent(
 internal suspend fun NanoflowWidgetStore.takeoverDurableReplayEvents(
   ownerDeviceId: String,
   bindingGeneration: Int,
+  onlyEventId: String? = null,
 ): List<NanoflowWidgetReplayEvent> = withReplayOwner(ownerDeviceId, bindingGeneration) {
-  NanoflowWidgetReplayStore(context).takeover(ownerDeviceId, bindingGeneration, NanoflowWidgetReplayRuntime.id)
+  NanoflowWidgetReplayStore(context).takeover(ownerDeviceId, bindingGeneration, NanoflowWidgetReplayRuntime.id, onlyEventId)
 } ?: emptyList()
 
 internal suspend fun NanoflowWidgetStore.claimDurableReplayEvent(

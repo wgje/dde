@@ -1,14 +1,19 @@
 package app.nanoflow.host
 
+import android.appwidget.AppWidgetManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import androidx.work.await
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -30,13 +35,26 @@ internal object NanoflowWidgetDurableReplayCoordinator {
       appWidgetId = appWidgetId,
       gateAction = gateAction,
       entryId = entryId,
+      appWidgetInstanceId = store.readInstanceId(appWidgetId),
       ownerDeviceId = binding?.deviceId ?: "unbound",
       bindingGeneration = binding?.bindingGeneration ?: 0,
       createdAtMs = now,
       updatedAtMs = now,
     )
     store.persistDurableReplayEvent(event)
-    replayPendingLocked(appContext, store, event.ownerDeviceId, event.bindingGeneration)
+    if (event.appWidgetInstanceId != null && entryId != null && binding != null &&
+      widgetGateAction(gateAction) != null
+    ) {
+      try {
+        withContext(NonCancellable) { NanoflowWidgetGateReplayWorker.schedule(appContext, event.eventId).await() }
+      } catch (error: CancellationException) {
+        throw error
+      } catch (error: Exception) {
+        reportFailure(error)
+      }
+    }
+    // Present this tap immediately. Older durable events are recovered independently.
+    replayGateAction(appContext, store, event)
   }
 
   fun submitFocusAction(
@@ -176,9 +194,7 @@ internal object NanoflowWidgetDurableReplayCoordinator {
       putExtra(NanoflowWidgetActionFactory.EXTRA_GATE_ACTION, claimed.gateAction)
       putExtra(NanoflowWidgetReceiver.EXTRA_GATE_ENTRY_ID, entryId)
     }
-    val validAction = claimed.gateAction == NanoflowWidgetActionFactory.GATE_ACTION_READ ||
-      claimed.gateAction == NanoflowWidgetActionFactory.GATE_ACTION_COMPLETE
-    if (!validAction || entryId == null) {
+    if (widgetGateAction(claimed.gateAction) == null || entryId == null) {
       runCatching { NanoflowWidgetGateActionHandler.handle(context, claimed.appWidgetId, intent, claimed) }
         .onFailure(::reportFailure)
       store.updateDurableReplayEvent(claimed.eventId, "rejected", "gate-action identity is incomplete")
@@ -188,20 +204,67 @@ internal object NanoflowWidgetDurableReplayCoordinator {
       store.updateDurableReplayEvent(claimed.eventId, "rejected", "widget binding was unavailable when the action was captured")
       return
     }
-    val succeeded = try {
-      NanoflowWidgetGateActionHandler.handle(context, claimed.appWidgetId, intent, claimed)
-    } catch (error: CancellationException) {
-      throw error
-    } catch (error: Throwable) {
-      store.updateDurableReplayEvent(claimed.eventId, "failed", error.message ?: error.javaClass.simpleName)
-      reportFailure(error)
-      return
+    settleGateDelivery(store, claimed) {
+      if (claimed.appWidgetInstanceId?.let { it != store.readInstanceId(claimed.appWidgetId) } == true) {
+        WidgetGateDelivery.REJECTED
+      } else {
+        NanoflowWidgetGateActionHandler.handle(context, claimed.appWidgetId, intent, claimed)
+      }
     }
-    store.updateDurableReplayEvent(
-      claimed.eventId,
-      if (succeeded) "finished" else "failed",
-      if (succeeded) null else "remote action was not confirmed",
-    )
+  }
+
+  internal suspend fun recoverGateAction(context: Context, eventId: String): Boolean = replayMutex.withLock {
+    val appContext = context.applicationContext
+    val store = NanoflowWidgetStore(appContext)
+    val binding = store.readBinding() ?: return@withLock false
+    val event = store.takeoverDurableReplayEvents(binding.deviceId, binding.bindingGeneration, eventId)
+      .singleOrNull() ?: return@withLock false
+    if (event.kind != "gate-action") return@withLock false
+    val claimed = store.claimDurableReplayEvent(event) ?: return@withLock false
+    val action = widgetGateAction(claimed.gateAction)
+    val entryId = claimed.entryId
+    val delivery = settleGateDelivery(store, claimed) {
+      val installed = AppWidgetManager.getInstance(appContext).getAppWidgetIds(
+        ComponentName(appContext, NanoflowWidgetReceiver::class.java),
+      )
+      if (action == null || entryId.isNullOrBlank() || claimed.appWidgetInstanceId == null ||
+        claimed.appWidgetId !in installed || claimed.appWidgetInstanceId != store.readInstanceId(claimed.appWidgetId)
+      ) {
+        WidgetGateDelivery.REJECTED
+      } else {
+        NanoflowWidgetRepository(appContext).markBlackBoxEntry(
+          claimed.appWidgetId, entryId, action, claimed.ownerDeviceId, claimed.operationId, claimed.bindingGeneration,
+        )
+      }
+    }
+    if (delivery != WidgetGateDelivery.RETRY) {
+      if (delivery == WidgetGateDelivery.CONFIRMED && action == BlackBoxEntryAction.READ) {
+        NanoflowWidgetRefreshWorker.scheduleGateReadCooldownRefresh(appContext, claimed.appWidgetId)
+      }
+      NanoflowWidgetRefreshWorker.enqueue(appContext, reason = "gate-action-recovered")
+    }
+    delivery == WidgetGateDelivery.RETRY
+  }
+
+  private suspend fun settleGateDelivery(
+    store: NanoflowWidgetStore,
+    event: NanoflowWidgetReplayEvent,
+    submit: suspend () -> WidgetGateDelivery,
+  ): WidgetGateDelivery {
+    val delivery = try {
+      if (event.attemptCount > MAX_WIDGET_GATE_ATTEMPTS) WidgetGateDelivery.RETRY else submit()
+    } catch (error: CancellationException) {
+      withContext(NonCancellable) {
+        store.updateDurableReplayEvent(event.eventId, "failed", "gate replay interrupted")
+      }
+      throw error
+    } catch (error: Exception) {
+      reportFailure(error)
+      WidgetGateDelivery.RETRY
+    }
+    val state = delivery.settlement(event.attemptCount)
+    withContext(NonCancellable) { store.updateDurableReplayEvent(event.eventId, state.status, state.error) }
+    return state.delivery
   }
 
   private suspend fun replayFocusAction(
