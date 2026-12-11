@@ -71,7 +71,7 @@ object NanoflowWidgetGateActionHandler {
   suspend fun handleWithDurableReplay(context: Context, appWidgetId: Int, intent: Intent) =
     NanoflowWidgetDurableReplayCoordinator.submitGateAction(context, appWidgetId, intent)
 
-  suspend fun handle(context: Context, appWidgetId: Int, intent: Intent, event: NanoflowWidgetReplayEvent): Boolean {
+  internal suspend fun handle(context: Context, appWidgetId: Int, intent: Intent, event: NanoflowWidgetReplayEvent): WidgetGateDelivery {
     val appContext = context.applicationContext
     val gateAction = intent.getStringExtra(NanoflowWidgetActionFactory.EXTRA_GATE_ACTION)
     val entryAction = when (gateAction) {
@@ -94,7 +94,7 @@ object NanoflowWidgetGateActionHandler {
           launchIntent = NanoFlowLaunchIntent.OPEN_FOCUS_TOOLS,
         ),
       )
-      return false
+      return WidgetGateDelivery.REJECTED
     }
 
     val repository = NanoflowWidgetRepository(appContext)
@@ -110,7 +110,6 @@ object NanoflowWidgetGateActionHandler {
         repository.resolveDisplayedGateEntries(appWidgetId, it)
       }.getOrDefault(emptyList())
     }.orEmpty()
-    val displayedGateEntryId = displayedGateEntries.firstOrNull()?.entryId?.takeIf { it.isNotBlank() }
     val entryId = fillInEntryId
 
     NanoflowWidgetTelemetry.info(
@@ -136,7 +135,7 @@ object NanoflowWidgetGateActionHandler {
         Toast.makeText(appContext, "大门暂无待处理条目", Toast.LENGTH_SHORT).show()
       }
       NanoflowWidgetRefreshWorker.enqueue(appContext, reason = "gate-action-${entryAction.wireValue}-empty")
-      return false
+      return WidgetGateDelivery.REJECTED
     }
 
     val currentTargetPreview = displayedGateEntries.firstOrNull { it.entryId == entryId }
@@ -169,7 +168,7 @@ object NanoflowWidgetGateActionHandler {
     val optimisticSnapshot = when (optimisticResult) {
       is WidgetOptimisticResult.Committed -> optimisticResult.snapshot
       WidgetOptimisticResult.CurrentNoSnapshot -> null
-      WidgetOptimisticResult.RejectedStale -> return false
+      WidgetOptimisticResult.RejectedStale -> return WidgetGateDelivery.REJECTED
     }
 
     if (optimisticSnapshot != null) {
@@ -205,11 +204,11 @@ object NanoflowWidgetGateActionHandler {
     entryAction: BlackBoxEntryAction,
     optimisticSnapshot: WidgetBlackBoxOptimisticSnapshot?,
     event: NanoflowWidgetReplayEvent,
-  ): Boolean {
+  ): WidgetGateDelivery {
     val appContext = context.applicationContext
     val repository = NanoflowWidgetRepository(appContext)
 
-    val success = runCatching {
+    val delivery = runCatching {
       repository.markBlackBoxEntry(
         appWidgetId,
         entryId,
@@ -220,10 +219,10 @@ object NanoflowWidgetGateActionHandler {
       )
     }.getOrElse { error ->
       if (error is CancellationException) throw error
-      false
+      WidgetGateDelivery.RETRY
     }
 
-    if (success) {
+    if (delivery == WidgetGateDelivery.CONFIRMED) {
       if (optimisticSnapshot == null) {
         // 无法做乐观补丁时，在后台拉一轮权威 summary；正常缓存命中路径不等待网络。
         runCatching {
@@ -247,8 +246,9 @@ object NanoflowWidgetGateActionHandler {
         NanoflowWidgetRefreshWorker.scheduleGateReadCooldownRefresh(appContext, appWidgetId)
       }
       NanoflowWidgetRefreshWorker.enqueue(appContext, reason = "gate-action-${entryAction.wireValue}")
-      return true
+      return delivery
     }
+    if (delivery == WidgetGateDelivery.RETRY) return delivery
 
     val reportRemoteFailure = {
       NanoflowWidgetTelemetry.warn(
@@ -281,12 +281,12 @@ object NanoflowWidgetGateActionHandler {
         )
       }.getOrDefault(WidgetOptimisticResult.Committed(Unit))
     } ?: WidgetOptimisticResult.Committed(Unit)
-    if (rollbackResult === WidgetOptimisticResult.RejectedStale) return false
+    if (rollbackResult === WidgetOptimisticResult.RejectedStale) return WidgetGateDelivery.REJECTED
     withContext(Dispatchers.Main) {
-      Toast.makeText(appContext, "网络繁忙，请稍后重试", Toast.LENGTH_SHORT).show()
+      Toast.makeText(appContext, "操作未同步，请打开应用检查", Toast.LENGTH_SHORT).show()
     }
-    NanoflowWidgetRefreshWorker.enqueue(appContext, reason = "gate-action-${entryAction.wireValue}-retry")
-    return false
+    NanoflowWidgetRefreshWorker.enqueue(appContext, reason = "gate-action-${entryAction.wireValue}-rejected")
+    return WidgetGateDelivery.REJECTED
   }
 
   private suspend fun renderCurrentWidget(

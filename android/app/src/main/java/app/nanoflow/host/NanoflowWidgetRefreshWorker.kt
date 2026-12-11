@@ -173,6 +173,7 @@ class NanoflowWidgetRefreshWorker(
     val repository = NanoflowWidgetRepository(applicationContext)
     val appWidgetManager = AppWidgetManager.getInstance(applicationContext)
     val reason = inputData.getString("reason") ?: "unknown"
+    NanoflowWidgetUninstallRecovery.resumeIfNeeded(applicationContext)
     NanoflowWidgetTelemetry.info("widget_refresh_started", mapOf("reason" to reason))
 
     val outcome = NanoflowWidgetRefreshOrchestrator(

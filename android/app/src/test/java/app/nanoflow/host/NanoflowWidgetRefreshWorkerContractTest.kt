@@ -250,10 +250,12 @@ class NanoflowWidgetRefreshWorkerContractTest {
 
   @Test
   fun `exact-nine files retain approved caps`() {
-    assertTrue(worker.trimEnd().lineSequence().count() <= 412)
+    // Uninstall outbox recovery wake adds one line to the refresh worker.
+    assertTrue(worker.trimEnd().lineSequence().count() <= 413)
     assertTrue(receiver.trimEnd().lineSequence().count() <= 750)
     // The binding commit marker and nonce recovery share one bounded write path.
-    assertTrue(store.trimEnd().lineSequence().count() <= 830)
+    // Uninstall retirement adds guarded per-instance and whole-state clears inside the binding lock.
+    assertTrue(store.trimEnd().lineSequence().count() <= 856)
     assertTrue(repository.trimEnd().lineSequence().count() <= 2_703)
     assertTrue(gateHandler.trimEnd().lineSequence().count() <= 320)
     assertTrue(focusCoordinator.trimEnd().lineSequence().count() <= 650)

@@ -56,7 +56,10 @@ internal object NanoflowWidgetTargetedRefresh {
     reason: String,
   ): Flow<NanoflowWidgetAuthoritativeRefreshTicket> {
     if (!inputData.keyValueMap.containsKey(TARGET_APP_WIDGET_ID_KEY)) {
-      return repository.refreshInstalledWidgets()
+      return flow {
+        if (reason == "periodic-refresh") NanoflowWidgetGateReplayWorker.reschedulePending(context)
+        repository.refreshInstalledWidgets().collect { emit(it) }
+      }
     }
     val requested = inputData.getInt(TARGET_APP_WIDGET_ID_KEY, AppWidgetManager.INVALID_APPWIDGET_ID)
     val installed = appWidgetManager.getAppWidgetIds(
