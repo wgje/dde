@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
+import { buildSupabaseCorsAllowHeaders } from '../../../supabase/functions/_shared/cors-headers.ts';
 import {
   normalizeSql,
   type SchemaCoverageModule,
@@ -520,6 +521,15 @@ describe('Widget backend foundation contract', () => {
     const bindingService = readText('src/services/widget-binding.service.ts');
     expect(bindingService).toContain("action: 'register'");
     expect(bindingService).not.toContain("action: 'rotate'");
+  });
+
+  it('preserves the deployed CORS headers used by Web widget registration', () => {
+    const shared = readText('supabase/functions/_shared/widget-common.ts');
+    expect(shared).toContain("'Access-Control-Allow-Headers': buildSupabaseCorsAllowHeaders()");
+    expect(buildSupabaseCorsAllowHeaders().split(', ')).toEqual([
+      'authorization', 'x-client-info', 'apikey', 'content-type',
+      'x-retry-count', 'x-nanoflow-connection-identity',
+    ]);
   });
 
   it('register and rotate commit device and instance before issuing a binding token', () => {
