@@ -430,4 +430,108 @@ SELECT pg_temp.expect_true(
   'terminal project owner transfer should remain allowed'
 );
 
+-- A trusted definer task upsert must reach the existing-row UPDATE path for a
+-- live claimed child. batch_upsert_tasks writes with INSERT ... ON CONFLICT, and
+-- PostgreSQL fires BEFORE INSERT before it resolves the conflict, so the fence
+-- must admit only that exact candidate and let the UPDATE pass re-validate.
+SET LOCAL ROLE authenticated;
+SELECT set_config('request.jwt.claim.sub', 'b1000000-0000-4000-8000-000000000001', true),
+       set_config('request.jwt.claims',
+         '{"role":"authenticated","sub":"b1000000-0000-4000-8000-000000000001"}', true);
+DO $rpc_claimed_child_update$
+DECLARE
+  v_before RECORD;
+  v_after RECORD;
+  v_result JSONB;
+BEGIN
+  SELECT * INTO v_before FROM public.tasks
+  WHERE id = 'b3000000-0000-4000-8000-000000000002';
+
+  v_result := public.sync_upsert_task(jsonb_build_object(
+    'operation_id', 'b6000000-0000-4000-8000-000000000001',
+    'protocol_version', 1,
+    'base_updated_at', v_before.updated_at,
+    'task', jsonb_build_object(
+      'id', v_before.id,
+      'project_id', v_before.project_id,
+      'title', v_before.title,
+      'content', 'claimed child text after rpc',
+      'updated_at', v_before.updated_at,
+      'stage', v_before.stage,
+      'parent_id', v_before.parent_id,
+      'parentId', v_before.parent_id,
+      'order', v_before."order",
+      'rank', v_before.rank,
+      'status', 'active',
+      'x', v_before.x,
+      'y', v_before.y,
+      'short_id', v_before.short_id,
+      'write_intent', 'task_text_update'
+    )
+  ));
+  IF v_result->>'status' IS DISTINCT FROM 'applied' THEN
+    RAISE EXCEPTION 'TASK_STRUCTURE_CLAIM_ASSERT: claimed child RPC upsert failed: %', v_result;
+  END IF;
+
+  SELECT * INTO v_after FROM public.tasks
+  WHERE id = 'b3000000-0000-4000-8000-000000000002';
+  IF v_after.content IS DISTINCT FROM 'claimed child text after rpc'
+     OR v_after.parent_id IS DISTINCT FROM v_before.parent_id
+     OR v_after.stage IS DISTINCT FROM v_before.stage
+     OR v_after.deleted_at IS DISTINCT FROM v_before.deleted_at THEN
+    RAISE EXCEPTION 'TASK_STRUCTURE_CLAIM_ASSERT: claimed child RPC postimage mismatch';
+  END IF;
+
+  -- The same payload without a write intent still quarantines before writing.
+  v_result := public.sync_upsert_task(jsonb_build_object(
+    'operation_id', 'b6000000-0000-4000-8000-000000000002',
+    'protocol_version', 1,
+    'base_updated_at', v_after.updated_at,
+    'task', jsonb_build_object(
+      'id', v_after.id,
+      'project_id', v_after.project_id,
+      'title', v_after.title,
+      'content', 'claimed child text without intent',
+      'updated_at', v_after.updated_at,
+      'stage', v_after.stage,
+      'parent_id', v_after.parent_id,
+      'parentId', v_after.parent_id,
+      'order', v_after."order",
+      'rank', v_after.rank,
+      'status', 'active',
+      'x', v_after.x,
+      'y', v_after.y,
+      'short_id', v_after.short_id
+    )
+  ));
+  IF v_result->>'status' IS DISTINCT FROM 'quarantined'
+     OR v_result->>'reason' IS DISTINCT FROM 'task_write_intent_required' THEN
+    RAISE EXCEPTION 'TASK_STRUCTURE_CLAIM_ASSERT: missing intent no longer quarantines: %', v_result;
+  END IF;
+  IF (SELECT content FROM public.tasks WHERE id = v_after.id)
+       IS DISTINCT FROM 'claimed child text after rpc' THEN
+    RAISE EXCEPTION 'TASK_STRUCTURE_CLAIM_ASSERT: quarantined write mutated the task';
+  END IF;
+END;
+$rpc_claimed_child_update$;
+
+-- The same INSERT shape outside the trusted definer path stays fenced even
+-- though a live row exists; only the UPDATE trigger may admit it.
+SELECT pg_temp.expect_pending_error(
+  $sql$INSERT INTO public.tasks(id, project_id, title, content, stage, "order", rank, x, y, short_id)
+       VALUES ('b3000000-0000-4000-8000-000000000002', 'b2000000-0000-4000-8000-000000000001',
+               'direct insert', 'direct insert', 1, 2, 200, 10, 20, 'C')$sql$,
+  'task_structure_restore_pending'
+);
+-- Resurrection of the claimed deleted root cannot enter through INSERT either.
+SELECT pg_temp.expect_pending_error(
+  $sql$INSERT INTO public.tasks(id, project_id, title, content, stage, "order", rank, x, y, short_id)
+       VALUES ('b3000000-0000-4000-8000-000000000001', 'b2000000-0000-4000-8000-000000000001',
+               'resurrect', 'resurrect', 1, 1, 100, 0, 0, 'R')$sql$,
+  'task_structure_restore_pending'
+);
+RESET ROLE;
+SELECT set_config('request.jwt.claim.sub', '', true),
+       set_config('request.jwt.claims', '', true);
+
 ROLLBACK;

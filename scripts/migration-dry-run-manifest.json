@@ -231,6 +231,13 @@
       "reason": "Owns BEGIN/COMMIT to replace a guarded trigger function and verify its postimage and privilege envelope before commit.",
       "rollbackStrategy": "Rehearse exact preimage upgrade, rejected drift and fresh init in an isolated Supabase sandbox. Capture the exact function definition, owner, grants and enabled trigger before production. A pre-commit failure rolls back. After commit use a reviewed forward correction that preserves replay and quarantine history.",
       "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261212180000_claimed_task_upsert_update_path.sql",
+      "category": "explicit-transaction",
+      "reason": "Replaces the task-structure lifecycle guard in one transaction so a trusted definer INSERT ... ON CONFLICT for an existing live claimed child reaches the UPDATE path, while root, resurrection, deletion and direct-caller writes stay fenced.",
+      "rollbackStrategy": "Rehearse the exact 20261211160000 guard preimage (body md5 2a6a8bc38106edf0cf6a8f1cfc64e105), the new postimage (4d53e224a4ff1bf6668d4cf292c30c00) and a rejected preimage on a task-owned synthetic Supabase sandbox. A pre-commit failure rolls back the replacement. After commit forward-correct by reapplying the 20261211160000 body; claims, receipts, ACLs and the trigger binding are not rewritten.",
+      "requiresDataSafetyExport": true
     }
   ]
 }

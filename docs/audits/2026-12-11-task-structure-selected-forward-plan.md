@@ -1,11 +1,14 @@
 # Task structure selected forward plan — 2026-12-11
 
-Status: `CANDIDATE_ONLY`; `productionWrites=0`; `productionProof=false`;
-`releaseGate=PRODUCTION_GATE_HOLD`.
+Status: `STEPS1_4_APPLIED_VERIFIED`; `productionWrites=4` (schema applies;
+widget writes separate); `productionProof=false`;
+`releaseGate=PRODUCTION_GATE_HOLD` (pending authenticated mutation smoke and
+publication).
 
-This document records the reviewed forward plan for four deferred migrations. It
-does not authorize a deploy, a database write, a ledger repair, an Auth change or
-a production smoke.
+This document records the reviewed forward plan for four deferred migrations and
+the project-bound receipts for steps 1–4, which are applied and verified. It
+does not authorize a deploy, a ledger repair, an Auth change or a production
+smoke.
 
 ## Frozen candidate
 
@@ -13,28 +16,33 @@ a production smoke.
 | --- | --- |
 | Worktree | `C:\Users\MI\.codex\worktrees\task-tree-recovery-20261211\dde` |
 | Branch | `codex/task-tree-recovery-20261211` |
-| Candidate head | `11fe6a3336f9ab4a2be3b32cf527f4896ce53c6a` |
+| Candidate head | `b0b7e29440acdbf09d8c5384f4d13d65ec28726e` |
+| Frozen candidate (2026-12-11) | `11fe6a3336f9ab4a2be3b32cf527f4896ce53c6a` (superseded) |
 | Pull request | `wgje/dde#107` (draft, open, `mergeable_state=clean`) |
 | Project | `fkhihclpghmmtbbywvoj` (`postgres`) |
-| CI run | `48804676240` — 3/3 checks `success` on the exact head |
+| CI run | `48827420001` — 3/3 checks `success` on `b0b7e294` |
 | CI checks | `Build, Validate, Deploy`; `Cloudflare Pages`; `Test Without Deploy Secrets` |
-| Preview | `version.json` reports the candidate SHA; Cloudflare preview `38c0c9af.nanoflow.pages.dev` |
+| Preview (2026-12-11) | `38c0c9af.nanoflow.pages.dev`; `version.json` matched the then-candidate SHA |
 
 CI green is an exact-head build/test gate. It is not production proof and does
 not prove that the candidate migrations were applied to the hosted project.
 
 ## Exact source set
 
-The table records the final reviewed SQL bytes. Step 2 supersedes the bytes tested by the CI run above. The new revision needs its own CI result.
+The table records the final reviewed SQL bytes and the live ledger version each file was applied under. CI run `48827420001` is 3/3 green on the current head `b0b7e294`; the earlier run `48804676240` tested `11fe6a33`.
 
-| Step | Version | File | Bytes | SHA-256 | Transaction |
-| --- | --- | --- | --- | --- | --- |
-| 1 | `20261211120000` | `supabase/migrations/20261211120000_sync_command_projection_tombstone_client_parity.sql` | 623 | `215c37873ab55b39984ab63007d7e43b191c7db00b62c5f99f98d69491bd2c6a` | implicit (generic rollback wrapper) |
-| 2 | `20261211122000` | `supabase/migrations/20261211122000_sync_command_domain_tombstone_admission.sql` | 25555 | `5d3809a8a7d7e6879797bf9697868540a8846b484706d03ce49881bbdc4f67cb` | explicit `BEGIN/COMMIT` |
-| 3 | `20261211123000` | `supabase/migrations/20261211123000_offline_projection_restore_version_readback.sql` | 889 | `b936aab709b1acfd2fa024bc76ed89cb496a2b293a4d0dafbcd0fc984c2b97d5` | implicit (generic rollback wrapper) |
-| 4 | `20261211160000` | `supabase/migrations/20261211160000_task_structure_lifecycle_claims.sql` | 81328 | `d1004ffcee6189b26dbaa6e038d685fd4a3257e36adc8ffe2afdf75bda40ba5d` | explicit `BEGIN/COMMIT` |
+| Step | Version | Live ledger version | File | Bytes | SHA-256 | Transaction |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | `20261211120000` | `20261211164332` | `supabase/migrations/20261211120000_sync_command_projection_tombstone_client_parity.sql` | 623 | `215c37873ab55b39984ab63007d7e43b191c7db00b62c5f99f98d69491bd2c6a` | implicit (generic rollback wrapper) |
+| 2 | `20261211122000` | `20261211170050` | `supabase/migrations/20261211122000_sync_command_domain_tombstone_admission.sql` | 25555 | `5d3809a8a7d7e6879797bf9697868540a8846b484706d03ce49881bbdc4f67cb` | explicit `BEGIN/COMMIT` |
+| 3 | `20261211123000` | `20261211170454` | `supabase/migrations/20261211123000_offline_projection_restore_version_readback.sql` | 889 | `b936aab709b1acfd2fa024bc76ed89cb496a2b293a4d0dafbcd0fc984c2b97d5` | implicit (generic rollback wrapper) |
+| 4 | `20261211160000` | `20261211171412` | `supabase/migrations/20261211160000_task_structure_lifecycle_claims.sql` | 81328 | `d1004ffcee6189b26dbaa6e038d685fd4a3257e36adc8ffe2afdf75bda40ba5d` | explicit `BEGIN/COMMIT` |
 
 The four source-hash markers in `scripts/init-supabase.sql` identify their fresh-init mirrors.
+
+Steps 1–4 were applied from the reviewed files in the table; each live ledger
+version is listed in the table. Step 1's stored statement digest matches the file
+SHA-256; the step 2–4 catalog postimages are in the receipts below.
 
 ## Ledger baseline
 
@@ -47,16 +55,89 @@ The four source-hash markers in `scripts/init-supabase.sql` identify their fresh
 | Versions MD5 | `8fd18d98f54483a8f30ffe221041e466` | re-derived: `md5(versions.join(','))` over the 240 ordered `rows` |
 | Full ledger fingerprint | `18e7801c11f6f161a29a46ff2c664052` | recorded by the coordinator; formula not reproduced in this read-only pass |
 
-The candidate versions are **absent** from the 240-row ledger. The latest
-receipt (`docs/audits/2026-12-10-database-chain-production-ledger-r163.json:81-82`)
-still records `releaseGate=PRODUCTION_GATE_HOLD` and
-`productionProof=false`.
+The local snapshot still records the pre-apply 240-row baseline; the candidate
+versions are absent from it. The live project ledger now has 244 rows and
+carries steps 1–4 (below). The latest receipt
+(`docs/audits/2026-12-10-database-chain-production-ledger-r163.json:81-82`)
+still records `releaseGate=PRODUCTION_GATE_HOLD` and `productionProof=false`.
+
+### Live ledger readback
+
+| Item | Value |
+| --- | --- |
+| Ledger rows | `244` |
+| Ledger head (max version) | `20261211171412` |
+| Ordered-version MD5 | `94a54e73f4aa7999d85d6258cbc27b68` |
+
+After step 1 the ledger read 241 rows with head `20261211164332`, ordered
+fingerprint `478d209edd99f8704fe0cf2b25468eb0` and full fingerprint
+`9fb3a6140206558fa83c25515d3f28f8`; steps 2–4 brought it to the state above.
+
+The local `scripts/migration-ledger-snapshot.json` still records the pre-apply
+240-row baseline, so the local snapshot guard remains RED (historical 106); no
+alias or ledger repair was executed.
+
+## Step 1 project-bound receipt (applied and verified)
+
+Read back from project `fkhihclpghmmtbbywvoj` (`postgres`):
+
+| Item | Observed value |
+| --- | --- |
+| Live ledger version | `20261211164332` |
+| Migration name | `sync_command_projection_tombstone_client_parity` |
+| Stored statement | statement 1 plus terminal LF; SHA-256 `215c37873ab55b39984ab63007d7e43b191c7db00b62c5f99f98d69491bd2c6a` |
+| `public.sync_command_projection.restore_version` | exists, `jsonb` |
+| Projection/domain definitions | unchanged from the preimage |
+| Existing command-log triggers | all 3 unchanged |
+| Scoped restore/export attestation | SHA-256 `ea34f88218585fef232823b8a54664287dd079e4070fc1afe0daee64eaa8a0d4b`; 20/20 scopes; 75,018 operation rows; 75,675 total scoped records; no managed PITR |
+
+The live ledger version `20261211164332` differs from the local file version
+`20261211120000`; the migration name and stored-statement digest bind the row to
+the reviewed file.
+
+## Steps 2–4 project-bound receipts (applied and verified)
+
+All four steps are applied on `fkhihclpghmmtbbywvoj`; the live ledger versions
+are `20261211164332`, `20261211170050`, `20261211170454` and `20261211171412`.
+
+### Step 2 — `20261211170050` (domain tombstone admission)
+
+- Source: `20261211122000_sync_command_domain_tombstone_admission.sql`, 25,555
+  bytes, SHA-256 `5d3809a8a7d7e6879797bf9697868540a8846b484706d03ce49881bbdc4f67cb`.
+- `public.sync_command_log.tombstone_rejection` is `jsonb`.
+- Catalog bodies: ingress `1f78cdfe971bfc5ba0309c044c81c0b4`; projection
+  `52547c56d2925873ce0b5ab6fb7c6a1e`; domain unchanged
+  `afa82b345cb6f8331c5af6c17840db9e`.
+- Six command triggers present: original structure guard, tombstone guard,
+  tombstone rejection, normal projection, domain, lifecycle projection.
+
+### Step 3 — `20261211170454` (restore-version readback)
+
+- Source: `20261211123000_offline_projection_restore_version_readback.sql`, 889
+  bytes, SHA-256 `b936aab709b1acfd2fa024bc76ed89cb496a2b293a4d0dafbcd0fc984c2b97d5`.
+- `sync_pull_offline_projections_v2()` returns `restore_version`; execute is
+  `authenticated` only; body `f039faa1558e65737f5b4376adec6a5b`. v1 body
+  `26842856b12197e144e6dde5328cce68` unchanged.
+- Hosted signed-in legacy and v2 HTTP 200 (each empty array); anonymous v2
+  HTTP 401, SQLSTATE `42501`. Bounded edge/postgres logs contain one expected
+  anonymous-probe record each.
+
+### Step 4 — `20261211171412` (lifecycle claims)
+
+- Source: `20261211160000_task_structure_lifecycle_claims.sql`, 81,328 bytes,
+  SHA-256 `d1004ffcee6189b26dbaa6e038d685fd4a3257e36adc8ffe2afdf75bda40ba5d`.
+- Catalog: `task_structure_lifecycle_claims` has forced RLS and owner-only ACL;
+  three secondary indexes plus primary key; all three application guards
+  enabled.
+- Validator: `{claims:0,pending_manifests:0,status:ok}`.
+- Cleanup bodies: tasks `53d77e9205e41e61390ff661e9d693ae`; connections
+  `e13425aa2be4b0e5695cc811ae43ba67`.
 
 ## Guard classification
 
 `node scripts/validate-migration-dry-run-rollback.cjs --json` exits `1` with
-`106` unapplied-source errors: the known `102` historical RED sources plus these
-four candidates.
+`106` unapplied-source errors against the local 240-row snapshot: the known `102`
+historical RED sources plus these four candidates.
 
 | Version | Guard path |
 | --- | --- |
@@ -66,9 +147,10 @@ four candidates.
 | `20261211160000` | explicit transaction; manifest entry `scripts/migration-dry-run-manifest.json:222`, `requiresDataSafetyExport=true` |
 
 The generic ledger check emits `migration-ledger-unapplied-local-version`
-(`validate-migration-dry-run-rollback.cjs:601`). It is expected RED for pending
-sources and must not be waived with a fake alias, `--include-all` or a ledger
-repair.
+(`validate-migration-dry-run-rollback.cjs:601`). It is expected RED against the
+pre-apply local snapshot and must not be waived with a fake alias, `--include-all`
+or a ledger repair. The live ledger now carries all four rows; no waiver, alias
+or repair was executed.
 
 ## Preimages available in history
 
@@ -117,6 +199,8 @@ replacements. Each apply must capture the live preimage and record the
 server-generated postimage in the receipt.
 
 ## Per-step gates and readback
+
+All four steps are applied; the receipts above record the observed values.
 
 Apply one exact UTF-8 source per step through the project-scoped Supabase MCP
 `apply_migration` route; never synthesize SQL. After every step, read the actual
@@ -210,19 +294,25 @@ The PostgreSQL sandbox loaded 12 current function definitions from the protected
 
 ## Production state and blocking items
 
-- Production writes in this plan: **zero**. No migration was applied, no ledger
-  row was created or repaired, no Auth/Storage change was made.
+- Historical freeze (2026-12-11): zero production writes had occurred at that
+  time.
+- Applied since the freeze: steps 1–4 on `fkhihclpghmmtbbywvoj` (live ledger
+  versions `20261211164332`, `20261211170050`, `20261211170454`,
+  `20261211171412`); receipts above. `productionWrites=4` schema applies; widget
+  writes are separate. No ledger repair, no Auth/Storage change, no deploy.
 - Release: **NO_RELEASE**; `PRODUCTION_GATE_HOLD`; `productionProof=false`.
-- Ledger: 240 rows, head `20261211051732`; candidates absent.
-- Generic guard: 106 RED (102 historical + 4 candidates); no exemption.
-- Blocking before any production apply:
-  1. Capture the current browser safety package and refresh the attested server fingerprints immediately before applying.
-  2. Refresh the live function, ACL, trigger and retention fingerprints immediately before each selected apply.
-  3. Real old-client compatibility (legacy REST readers and clients without
-     `restore_version`/claims).
-  4. Target-bound per-step apply with the readback above.
-  5. Authenticated smoke, bounded logs, rollback readiness and release-scope
-     verification.
+  Hold pending authenticated mutation smoke and publication.
+- Ledger: local snapshot 240 rows, head `20261211051732` (historical); live 244
+  rows, max `20261211171412`.
+- Snapshot guard: historical 106 errors; no generic ledger aliases or repair
+  executed.
+- CI: run `48827420001` — 3/3 `success` on `b0b7e294`.
+- Pages at observation: production still serves `5c28cfb`; rollback deployment
+  `68e5e66a-93d8-4065-a707-3fd988ba83b5`.
+- Remaining release gates:
+  1. Authenticated mutation smoke against the hosted project.
+  2. Publication: deploy Pages and verify the served candidate.
+  3. Bounded smoke logs, rollback readiness and release-scope verification.
 - Known limitations from the Dec-7 plan
   (`docs/audits/2026-12-07-selected-migration-forward-plan.json:89-92`): the
   paged export is not one whole-database snapshot; Auth/Storage whole-project
@@ -232,4 +322,5 @@ The PostgreSQL sandbox loaded 12 current function definitions from the protected
 
 Nothing in this document authorizes production reads of business rows, writes,
 Auth changes, a deploy, a ledger repair or a release. No customer payload or
-secret is included. The document is a candidate gate record only.
+secret is included. The document is a gate record for applied steps 1–4;
+release remains held.
