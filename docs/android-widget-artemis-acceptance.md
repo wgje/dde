@@ -9,7 +9,7 @@
 - 这是专用测试平板，允许辅助组件自动安装和保持唤醒；这些开关不能代替 USB 调试、USB 安装和系统无障碍授权。不要为了测试关闭所有系统保护。
 - 首先调用 `mobile_diagnose(attempt_fix=false)`；认证异常才加 `verify_credentials=true`，截图/层级异常才加 `probe_device=true`。自动修复前检查设备是否被其他任务占用。
 - 一台设备同一时刻只由一个操作任务控制。任务明确绑定 `device_serial`；有多台设备时不能猜目标。
-- 副空间可以测试。每次记录当前 Android user、应用安装范围和 widget 的 user；主空间和副空间的桌面实例、登录与缓存不能混为一谈。不要在主空间删除已有实例来修副空间问题。
+- 当前测试固定使用主空间（Android user 0）。每次记录当前 Android user、应用安装范围和小组件所属用户。副空间记录仅作历史参考。
 
 只读基线可检查：
 
@@ -76,13 +76,13 @@ adb -s <serial> shell dumpsys appwidget
 
 旧设计背景见 [Android Host Scaffold](android-widget-host-scaffold.md)；其中最初的单阶段 widget-register 描述不是新票据协议的验收标准。
 
-## 测试平板的完整使用方法（user 10 副空间）
+## 测试平板的完整使用方法（user 0 主空间）
 
-本节用于专用测试平板，只针对当前测试空间和测试账号。主空间的实例、登录态和缓存不参与本轮结论。桌面已有实例先记录，本轮只新建一个实例并标记为 `T-<日期>-<序号>`，不删除、不复用旧实例。
+本节用于专用测试平板，仅使用主空间和测试账号。副空间的实例、登录态和缓存不参与本轮结论。桌面已有实例先记录，本轮只新建一个实例并标记为 `T-<日期>-<序号>`，不删除、不复用旧实例。
 
 ### 0. 测试前准备和回执
 
-1. 在平板上切到 **user 10 副空间**，确认当前页面是该空间桌面。不要让 ARTEMIS 自行切换空间。
+1. 在平板上切到 **user 0 主空间**，确认当前页面是该空间桌面。不要让 ARTEMIS 自行切换空间。
 2. 确认平板已解锁、USB 调试和 USB 安装授权有效；同一时刻只运行一个设备操作任务。
 3. 在 PowerShell 固定 ARTEMIS 使用的 ADB server，并记录设备、空间、应用和既有小组件：
 
@@ -99,28 +99,28 @@ adb -s <serial> shell dumpsys appwidget
 
 4. 将输出保存到本轮回执，并记录候选 APK SHA-256、源码 revision、Web 部署版本、Supabase 目标和迁移回执。版本或目标不一致就停止，不能以“能安装”替代候选对齐。
 5. 专用机配置允许 `ARTEMIS_HELPER_AUTO_INSTALL=true` 与 `ARTEMIS_KEEP_DEVICE_AWAKE=true`。保持唤醒会写设备全局设置，测试结束必须写回第 3 步保存的原值并重新读取核对。读不到原值就记录 `UNKNOWN`，不要猜值。
-6. 先运行 `mobile_diagnose(attempt_fix=false, device_serial="a472af56")`。只有诊断明确需要时才运行 `probe_device=true`；设备被其他任务占用就停止，不抢占。
+6. 先运行 `mobile_diagnose(attempt_fix=false, device_serial="a472af56")`。确认辅助组件已启用、可达，并记录版本。如诊断显示空闲设备的辅助组件缺失、禁用或过期，运行 `mobile_diagnose(attempt_fix=true, device_serial="a472af56")` 后读回。需要确认截图与层级时加 `probe_device=true`。设备若已被占用，先等前一个操作任务结束。
 
 ### 1. 从 Launcher 创建小组件
 
-1. 保持在 user 10 桌面，长按空白处，打开系统「小组件／添加小部件」入口。不同 Launcher 的文字可能不同。
-2. 选择 **NanoFlow**，放置默认 `4 × 2` 尺寸。若系统先显示配置页，选择本轮测试账号并继续，不选主空间或旧实例。
+1. 保持在 user 0 桌面，长按空白处，打开系统「小组件／添加小部件」入口。不同 Launcher 的文字可能不同。
+2. 选择 **NanoFlow** 并使用 Launcher 提供的默认尺寸。在本台 HyperOS 上进入底部「安卓小部件」，滚动到「NanoFlow Android Host」，点按 `NanoFlow 2×2` 预览完成放置。若系统先显示配置页，选择本轮测试账号并继续，核对仍在主空间且本次配置对应新实例。
 3. 记录新分配的 `appWidgetId`、桌面位置和尺寸，并标记 `T-<日期>-<序号>`。截取创建后的首屏，确认新实例显示 setup/loading，而不是已有账号的旧摘要。
 4. 若桌面已有 NanoFlow 实例，在 `dumpsys appwidget` 和截图里分别标记“既有”与“本轮新建”。
 
-**创建通过条件**：新实例属于 user 10，host/provider 映射一致，初始无旧账号摘要，且没有改动其他实例。
+**创建通过条件**：新实例属于 user 0，host/provider 映射一致，初始无旧账号摘要，且没有改动其他实例。
 
 ### 2. 绑定测试账号
 
 1. 只在 NanoFlow 应用/TWA 中用测试账号登录。密码、token 和回调 URL 不进入报告，也不发送给 ARTEMIS。
-2. 从本轮新实例点按一次，等待宿主启动 NanoFlow。当前协议是短期 bootstrap ticket、Web 会话校验 owner context、原生固定 owner/nonce、register ticket、服务端原子注册、回调和摘要刷新。短票据不是长期设备密钥。
+2. 从本轮新实例点按一次，等待宿主启动 NanoFlow。生产 `0.1.2 / code 3` 使用单阶段注册，应核对 `widget-register`、原生回调和摘要刷新。两阶段候选另行核对短期 bootstrap ticket、Web 会话校验 owner context、原生固定 owner/nonce、register ticket、原子注册、回调和摘要刷新。
 3. 返回桌面，等待一轮刷新，不要连续点按或在等待时删除组件。失败时保留现场，记录时间、实例标记、可见文案和当前测试账号。
 4. 绑定通过必须同时具备：组件不再显示 `Widget 尚未连接`/`等待绑定`；实例、owner、nonce 映射可读回；摘要或明确的已连接状态可见；启动 URL 不含长期 secret 或 push token。
 5. 没有 FCM token 时也应完成绑定。推送只影响刷新速度，不能成为首次绑定前置条件。
 
 ### 3. 响应、刷新和连通性
 
-使用一个隔离的合成任务，先记录预期状态，每项只操作一次：
+使用一个隔离的合成任务，先记录预期状态，每项只操作一次。Gate 只展示日期早于当天且符合冷却规则的黑匣子条目，需提前在测试数据中准备可见的样例。短程任务先验证目标内容和操作按钮，再单独发起点击轮次。不要用上下拖拽退出 Gate 卡片，卡片拖拽会标记已读或完成。出现既有条目可见性变化时停止手势并核对设备与服务端时间：
 
 | 检查 | 平板操作 | 必须读回 |
 | --- | --- | --- |
@@ -130,30 +130,30 @@ adb -s <serial> shell dumpsys appwidget
 | 手动刷新 | 点刷新入口一次 | 记录前后摘要和时间；HTTP 200 单独不足以证明业务成功 |
 | 尺寸 | 将本轮实例横向或纵向拉伸一次 | 布局按实际尺寸调整，无旧尺寸空白/裁切；随后读回摘要 |
 
-在线连通性顺序为：在线刷新并记录摘要 → 在测试范围内短暂断网 → 刷新一次 → 恢复网络 → 刷新一次。断网期间可以保留有效摘要，但不能显示成最新云数据；恢复后确认只补一次，没有重复完成或重复注册。
+用 `adb shell` 发起不带凭据的 HTTPS 探测，确认页面和 Supabase 域名都能收到响应，再以本轮实例的认证请求检查实际业务连通。离线显示与离线写入分别验收。离线显示依次记录在线摘要、断网后的缓存以及恢复联网后的远端摘要。离线写入仅使用合成任务，核对待同步记录、联网后的服务端回执与最终状态，只允许一次业务效果。通过 `finally` 恢复网络原状态并重新探测两个域名。
 
 跨设备时，在另一台测试设备只修改本轮合成任务，记录提交确认时间。分别记录本机桌面首次可见变化、手动刷新后的时间和服务端确认版本。对 FCM 可用、FCM 不可用和离线恢复分别记录延迟。旋转、缩放和连续点按前录屏，检查操作后的第一帧、最终布局和过程中是否出现旧内容回闪。只有一台设备时，跨设备延迟记为未测。
 
 ### 4. 过期、账号隔离和重建
 
-每项作为独立场景。场景结束后先恢复 user 10 测试账号，再进入下一项：
+每项作为独立场景。场景结束后先恢复 user 0 测试账号，再进入下一项：
 
 - **过期**：在隔离服务条件下使 binding/token 过期。组件进入 setup/重新登录，旧 Focus、Parking、Black Box 正文不再显示。
 - **账号切换**：A → B → A。B 期间不得显示 A 摘要；切回 A 时恢复或明确重绑，旧 owner 请求不得提交给 B。
-- **多实例**：在 user 10 再建一个本轮实例，分别记录 instance/nonce，验证一个实例卡住不覆盖另一个实例。
+- **多实例**：在 user 0 再建一个本轮实例，分别记录 instance/nonce，验证一个实例卡住不覆盖另一个实例。
 - **删除重建**：只删除本轮新建实例，再添加新实例；只清理该实例生命周期状态，不卸载应用、不清业务数据、不删除既有实例。
 
 ### 5. ARTEMIS 任务和证据
 
-业务轮使用 `model="Pro"`、`verification_level="checkpoints"`。任务描述写明 `device_serial=a472af56`、`Android user=10`、本轮实例标记、允许的合成任务、操作次数上限、禁止清数据/切空间/操作既有实例及失败即停条件。每分钟内至少一次调用 `mobile_manage_task(action="status")`；完成后检查 `mobile_inspect_trace`、`notes/output.md`、stdout 和 stderr。stderr 不存在就记录“文件不存在”，不能写“无错误”。
+业务轮使用 `model="Pro"`、`verification_level="checkpoints"`。任务描述写明 `device_serial=a472af56`、`Android user=0`、本轮实例标记、允许的合成任务、操作次数上限、禁止清数据/切空间/操作既有实例及失败即停条件。每分钟内至少一次调用 `mobile_manage_task(action="status")`；完成后检查 `mobile_inspect_trace`、`notes/output.md`、stdout 和 stderr。stderr 不存在就记录“文件不存在”，不能写“无错误”。
 
 静态布局用截图验证，拖拽/回弹用录屏验证，绑定/动作/同步用实例和服务读回验证，证据不能互相替代。报告包含 serial、user、APK hash、Web/Supabase 目标、instance/appWidgetId、操作序列与逐项读回、截图/录屏路径、唤醒设置原值和恢复值、`productionWrites` 及未完成项。
 
 ### 6. 失败即停与恢复
 
-设备 user 不是 10、实例归属不明、测试账号不符、按钮无反馈、出现来源不明的冲突、回调过期/重复、摘要 owner 不一致、候选版本/hash 不一致、恢复网络后出现重复写入时，立即停止当前任务，不连点、不删数据。保存现场截图与 trace，再在应用中核对当前会话和同步状态后决定能否重试。
+设备 user 不是 0、实例归属不明、测试账号不符、按钮无反馈、出现来源不明的冲突、回调过期/重复、摘要 owner 不一致、候选版本/hash 不一致、恢复网络后出现重复写入时，立即停止当前任务，不连点、不删数据。保存现场截图与 trace，再在应用中核对当前会话和同步状态后决定能否重试。
 
-结束时回到 user 10 桌面；如需删除，只删本轮新建实例。恢复网络与设备唤醒原值，再读回 `dumpsys appwidget`、`am get-current-user` 和 `stay_on_while_plugged_in`。任一恢复状态读不回来，验收保持 `HOLD/UNKNOWN`。
+结束时回到 user 0 桌面；如需删除，只删本轮新建实例。恢复网络与设备唤醒原值，再读回 `dumpsys appwidget`、`am get-current-user` 和 `stay_on_while_plugged_in`。任一恢复状态读不回来，验收保持 `HOLD/UNKNOWN`。
 
 ## 当前实测边界（2026-12-10）
 
@@ -180,3 +180,35 @@ adb -s <serial> shell dumpsys appwidget
 5. 真实全链必须改用带网络和 production bootstrap 的宿主候选；`widgetlab` 只做布局/Launcher 验收。
 
 如果没有主空间确认弹窗，停止重试并保留 `INSTALL_FAILED_USER_RESTRICTED` 现场，不清数据、不卸载既有应用。
+
+## 2026-12-11 主空间实测
+
+- 平板 `a472af56`、Android 16、user 0，现有安装为 `app.nanoflow.twa 0.1.2 / code 3`。ARTEMIS 必需检查 5/5 通过。辅助组件 v1.2.0 已安装且可达，FFmpeg 和 scrcpy 已就绪。
+- 生产实例 `326` 的单阶段注册返回 HTTP 200，原生回调被接受，后续摘要返回 HTTP 200 且桌面可见。记录的首次摘要成功距点击约 59 秒，距回调约 36 秒。
+- 该实例在关闭 Wi-Fi 且蜂窝数据关闭时仍显示缓存摘要。Wi-Fi 恢复后，生产页面请求返回 HTTP 200。这轮离线测验未执行小组件动作。
+- Clash 运行时，平板探测经 VPN 虚拟地址收到 NanoFlow 页面、Supabase Auth、Widget Edge 和 Firebase 注册端点的 HTTP 响应。认证接口的无凭据响应只证明可达。
+- Pro 只读观测 `4f4d4cfa-e9a9-4ac4-b3df-b6466451d002` 七项通过。主空间现有尺寸可显示完整摘要和操作区，本轮未操作任务。
+- Pro 创建与绑定 `f5451860-d18d-4251-b610-bafea177c24d` 新建实例 `327`。ADB 读回 `326` 和 `327` 的 Launcher host 和 NanoFlow provider 均属 user 0。`327` 点按一次沿用已登录会话，约 61 秒后桌面可见摘要，`326` 同时可见。自动验证器本轮 1 项通过、7 项无结论。新建与最终绑定以实际步骤、ADB 读回和截图为准。
+- 实例 `327` 第一次点按前显示「组件实例已变化」。已有设备凭据可用于发起摘要请求，但新实例在首次注册前尚不存在，服务端返回 `INSTANCE_NOT_ACTIVE`，原生与真正的实例变更使用同一句提示。
+- 缩放任务 `7446a69c-b0a8-47eb-990d-1b451db9c96b` 在拖动后未产出终态。ADB 复测进入右侧实例的「尺寸调节」，横向与纵向尝试后未观察到尺寸变化，也未读到尺寸变更事件。最终回到桌面，两个实例均可见。缩放适配与动画保留为未通过验收。
+- Android 候选为 `INSTANCE_NOT_ACTIVE` 显示连接说明，为 `INSTANCE_BINDING_MISMATCH` 保留重新连接提示。原生定向回归 24/24 通过。候选尚待匹配 APK 的主空间复验。
+- 主空间 Pro 试跑 `7c4aaf17-1395-4884-a9b2-7f2a01e407be` 在尝试下拖退出 Gate 后发现旧条目消失。取消任务并保留步骤 8 和 9。测试账号的黑匣子表在对应时间窗内新增、更新、完成、软删计数均为 0。设备端可见性变化尚未确定原因，本轮未建立合成条目或完成服务端动作验收。
+- ADB 原生日志在该试跑窗口未见小组件 Gate 点击事件。生产实例 `326` 的三轮取数到重绘间隔分别约 6.0、6.2、5.6 秒，均发生在等待 `327` 取数结束的阶段。这个时间只描述同一刷新批次内的重绘等待。
+- 候选原生全量回归为 22 suites / 161 tests，失败和跳过均为 0。已提交的单个小组件摘要可在下一实例取数前重绘，账号切换和请求代际保护仍由原有校验处理。该改动尚无候选包真机时延对比。
+- 生产单阶段实例与两阶段候选需要各自提供验收结果。离线动作补传、缩放录屏和跨设备延迟仍须验收。
+
+### 主空间候选包复验
+
+- 定向覆盖安装使用 `adb -P 5038 -s a472af56 install -r --user 0`，原包已留作回退。候选和原包签名一致，设备读回候选 SHA-256 为 `562e56d8c97ef7417dcf5274ee4e04239086e0865104dc07a61ace17328288d3`，版本 `0.1.2 / code 3`。Android 单元测试 23 套、165 项全部通过。Android 同一包名在各用户空间共享 APK，本次实操与截图只来自 user 0。
+- 候选安装后，user 0 既有实例 `326`、`327` 仍在，主屏显示两个 Gate 摘要。ARTEMIS 辅助组件 v1.2.0 截图和层级探测通过。Pro 轨迹 `2ee08a8d-03cd-46f6-a18f-854c1bfb7bf0` 已取消，现场只显示 Gate 卡片，Focus / Dock 任务正文点按待独立复验。
+- 网络恢复后再次读回 user 0 和实例 `326`、`327`。辅助组件截图和层级探测通过，桌面两个实例均显示 Gate。Pro 轨迹 `0122a9b5-3afa-4bbc-9c8b-193e1cc84eff` 已生成计划，但操作模型请求在 180 秒超时，未录得执行步骤。通过 ADB 和辅助组件取得的只读结果单独计入，Focus / Dock 正文点按与候选业务动作继续标记为未验收。
+- 候选新建绑定、缩放、动作补传和第二设备仍待验证。开发宿主安装不代表 Web 或 Supabase 候选已部署。
+
+### 主空间离线布局样例
+
+1. 核对 APK 包名为 `app.nanoflow.widgetlab`、无 `INTERNET` 权限，平板当前为 `user 0`。从 ADB 5038 安装该 APK，在平板上处理系统安装提示，随后用 `pm list packages --user 0 app.nanoflow.widgetlab` 读回安装结果。
+2. 从 Launcher 的小组件选择器创建一个布局样例实例。用 `adb -P 5038 -s <serial> shell dumpsys appwidget` 读回新 `appWidgetId`，确认它的 provider 包名是 `app.nanoflow.widgetlab`。
+3. 只向这个实例加载合成数据。运行 `adb -P 5038 -s <serial> shell am start --user 0 -n app.nanoflow.widgetlab/app.nanoflow.host.WidgetLayoutLabActivity --ez seed true --ei appWidgetId <id>`。回到桌面，验证该实例在实际尺寸下的布局、缩放和录屏。
+4. 合成数据只用于界面验收。绑定、账号隔离、离线动作补传和跨设备更新使用带网络的测试宿主与隔离数据，分别核对服务端回执。
+
+2026-12-11 复测：签名 APK SHA-256 为 `ed81dcf2db0b1b868c864fa8e33023fc6a8a1bf299bc24098d8a7669646d398d`。主空间两次安装均返回 `INSTALL_FAILED_USER_RESTRICTED`，在辅助组件观察窗口内未发现系统确认对话框，包管理器读回未安装。主空间的 ARTEMIS 5/5 检查、ADB 截图和层级通过。Pro `c4e9d793-7e1f-41eb-944e-13e03c6f1208` 完成一次只读观察，自动复核三项无结论，`stderr.log` 未生成。既有实例 `326`、`327` 仍可见。

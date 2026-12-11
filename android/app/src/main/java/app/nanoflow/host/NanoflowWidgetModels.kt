@@ -1,5 +1,8 @@
 package app.nanoflow.host
 
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.ExperimentalSerializationApi
@@ -276,3 +279,41 @@ data class WidgetTaskCard(
   val isMain: Boolean,
   val valid: Boolean = true,
 )
+
+internal object NanoflowWidgetPushTokenDedupe {
+  fun shouldPersist(
+    token: String,
+    pending: String?,
+    registered: String?,
+    acknowledgedAtMs: Long,
+    nowMs: Long,
+  ): Boolean {
+    if (pending?.trim() == token) return false
+    return registered?.trim() != token || acknowledgedAtMs <= 0L || nowMs - acknowledgedAtMs >= 24 * 60 * 60 * 1000L
+  }
+}
+
+internal fun stripSensitiveWidgetSummary(summary: WidgetSummaryResponse) = summary.copy(
+  focus = summary.focus.copy(title = null, projectTitle = null),
+  blackBox = summary.blackBox.copy(
+    previews = summary.blackBox.previews.map { it.copy(content = null, projectTitle = null) },
+    gatePreview = summary.blackBox.gatePreview.copy(content = null, projectTitle = null),
+  ),
+  dock = summary.dock.copy(items = summary.dock.items.map { it.copy(title = null, projectTitle = null) }),
+)
+
+internal fun pendingFocusMutationActionKey(id: Int) = stringPreferencesKey("instance.$id.pendingFocusMutationAction")
+internal fun pendingFocusMutationIssuedAtKey(id: Int) = longPreferencesKey("instance.$id.pendingFocusMutationIssuedAtMs")
+
+internal sealed interface NanoflowWidgetFocusMutationDelivery {
+  data object NoPublication : NanoflowWidgetFocusMutationDelivery
+  data class ToastOnly(val messageRes: Int) : NanoflowWidgetFocusMutationDelivery
+
+  data class Refresh(
+    val messageRes: Int,
+    val reason: String,
+    val waitReminderMinutes: Int? = null,
+  ) : NanoflowWidgetFocusMutationDelivery
+
+  data class OpenApp(val taskId: String, val taskIndex: Int = -1) : NanoflowWidgetFocusMutationDelivery
+}

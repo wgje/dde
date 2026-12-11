@@ -129,6 +129,7 @@ class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
           preferredEntrySource = request.entrySource,
           launchIntent = request.launchIntent,
           requestedTaskIndex = request.taskIndex,
+          requestedTaskId = request.taskId,
           gateEntryId = request.gateEntryId,
         )
         PreparedLaunch(request = request, uri = launchUri)
@@ -269,6 +270,7 @@ class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
         ?.let { value -> NanoFlowLaunchIntent.entries.find { it.name == value } }
         ?: NanoFlowLaunchIntent.OPEN_WORKSPACE,
       taskIndex = intent?.getIntExtra(NanoflowWidgetReceiver.EXTRA_TASK_INDEX, -1) ?: -1,
+      taskId = intent?.getStringExtra(NanoflowWidgetReceiver.EXTRA_TASK_ID)?.takeIf { it.isNotBlank() },
       entrySource = intent?.getStringExtra(EXTRA_ENTRY_SOURCE)
         ?.let { value -> NanoFlowEntrySource.entries.find { it.name == value } }
         ?: NanoFlowEntrySource.TWA,
@@ -292,6 +294,7 @@ class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
     val launchIntent: NanoFlowLaunchIntent,
     val taskIndex: Int,
     val entrySource: NanoFlowEntrySource,
+    val taskId: String? = null,
     val gateEntryId: String? = null,
   )
 
@@ -313,6 +316,7 @@ class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
       appWidgetId: Int,
       launchIntent: NanoFlowLaunchIntent,
       taskIndex: Int = -1,
+      taskId: String? = null,
       gateEntryId: String? = null,
     ): Intent {
       return Intent(context, NanoflowTwaLauncherActivity::class.java).apply {
@@ -322,6 +326,9 @@ class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
         putExtra(EXTRA_ENTRY_SOURCE, NanoFlowEntrySource.WIDGET.name)
         if (taskIndex >= 0) {
           putExtra(NanoflowWidgetReceiver.EXTRA_TASK_INDEX, taskIndex)
+        }
+        if (!taskId.isNullOrBlank()) {
+          putExtra(NanoflowWidgetReceiver.EXTRA_TASK_ID, taskId)
         }
         if (!gateEntryId.isNullOrBlank()) {
           putExtra(EXTRA_GATE_ENTRY_ID, gateEntryId)

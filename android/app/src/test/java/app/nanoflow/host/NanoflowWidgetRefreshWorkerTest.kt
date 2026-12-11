@@ -13,6 +13,9 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.After
@@ -37,6 +40,24 @@ class NanoflowWidgetRefreshWorkerTest {
   @After
   fun closeWorkManager() {
     if (workManagerInitialized) WorkManagerTestInitHelper.closeWorkDatabase()
+  }
+
+  @Test
+  fun `unregistered instance requests setup while a binding mismatch requests reconnection`() {
+    val repository = NanoflowWidgetRepository(context)
+    val unregistered = "INSTANCE_NOT_ACTIVE"
+    val mismatch = "INSTANCE_BINDING_MISMATCH"
+
+    assertEquals(context.getString(R.string.nanoflow_widget_setup_detail), repository.buildSetupSupportingLine(unregistered))
+    assertEquals(
+      context.getString(R.string.nanoflow_widget_setup_required),
+      repository.buildSetupStatusLine(WidgetSummaryResponse(code = unregistered)),
+    )
+    assertEquals(context.getString(R.string.nanoflow_widget_setup_instance_changed), repository.buildSetupSupportingLine(mismatch))
+    assertEquals(
+      context.getString(R.string.nanoflow_widget_target_changed),
+      repository.buildSetupStatusLine(WidgetSummaryResponse(code = mismatch)),
+    )
   }
 
   @Test
@@ -376,7 +397,7 @@ class NanoflowWidgetRefreshWorkerTest {
         accepted = listOf(stale).retainCurrentRefreshSuccessTickets { ticket ->
           events += "widget_refresh_succeeded-${ticket.appWidgetId}"
         }
-        accepted
+        flowOf(*accepted.toTypedArray())
       },
       render = { ticket ->
         events += "mutation-${ticket.appWidgetId}"
@@ -446,7 +467,7 @@ class NanoflowWidgetRefreshWorkerTest {
     val ticket = registry.issue(null, bindingEpoch = 3, appWidgetId = 42)
     val renderEvents = mutableListOf<String>()
     val cancellingRender = NanoflowWidgetRefreshOrchestrator(
-      refresh = { renderEvents += "refresh"; listOf(ticket) },
+      refresh = { renderEvents += "refresh"; flowOf(ticket) },
       render = { renderEvents += "render"; throw CancellationException("render") },
       ensureToken = { renderEvents += "token" },
       reportFailure = { stage, _ -> renderEvents += "report-$stage" },
@@ -456,7 +477,7 @@ class NanoflowWidgetRefreshWorkerTest {
 
     val tokenEvents = mutableListOf<String>()
     val cancellingToken = NanoflowWidgetRefreshOrchestrator(
-      refresh = { tokenEvents += "refresh"; listOf(ticket) },
+      refresh = { tokenEvents += "refresh"; flowOf(ticket) },
       render = { tokenEvents += "render" },
       ensureToken = { tokenEvents += "token"; throw CancellationException("token") },
       reportFailure = { stage, _ -> tokenEvents += "report-$stage" },
@@ -469,7 +490,7 @@ class NanoflowWidgetRefreshWorkerTest {
   fun `non-cancellation token failures become retry`() = runBlocking {
     val events = mutableListOf<String>()
     val failedToken = NanoflowWidgetRefreshOrchestrator(
-      refresh = { events += "refresh"; emptyList() },
+      refresh = { events += "refresh"; emptyFlow() },
       render = { events += "render" },
       ensureToken = { events += "token"; error("fcm token unavailable") },
       reportFailure = { stage, _ -> events += "report-$stage" },
@@ -483,7 +504,7 @@ class NanoflowWidgetRefreshWorkerTest {
   fun `token reporter failure stays contained while outcome remains retry`() = runBlocking {
     val events = mutableListOf<String>()
     val failedToken = NanoflowWidgetRefreshOrchestrator(
-      refresh = { events += "refresh"; emptyList() },
+      refresh = { events += "refresh"; emptyFlow() },
       render = { events += "render" },
       ensureToken = { events += "token"; error("fcm token unavailable") },
       reportFailure = { stage, _ -> events += "report-$stage"; error("telemetry") },
@@ -491,6 +512,29 @@ class NanoflowWidgetRefreshWorkerTest {
 
     assertEquals(NanoflowWidgetRefreshOutcome.RETRY, failedToken.run())
     assertEquals(listOf("refresh", "token", "report-token"), events)
+  }
+
+  @Test
+  fun `first committed widget renders before next refresh and survives its failure`() = runBlocking {
+    val registry = NanoflowWidgetAuthoritativeRefreshAttemptRegistry()
+    val first = registry.issue(null, bindingEpoch = 3, appWidgetId = 42)
+    val events = mutableListOf<String>()
+    val orchestrator = NanoflowWidgetRefreshOrchestrator(
+      refresh = {
+        flow {
+          events += "refresh-42"
+          emit(first)
+          events += "refresh-43"
+          error("second fetch failed")
+        }
+      },
+      render = { ticket -> events += "render-${ticket.appWidgetId}" },
+      ensureToken = { events += "token" },
+      reportFailure = { stage, _ -> events += "report-$stage" },
+    )
+
+    assertEquals(NanoflowWidgetRefreshOutcome.RETRY, orchestrator.run())
+    assertEquals(listOf("refresh-42", "render-42", "refresh-43", "report-refresh"), events)
   }
 
   @Test

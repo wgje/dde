@@ -227,6 +227,7 @@ class NanoflowWidgetReceiver : AppWidgetProvider() {
         appWidgetId = appWidgetId,
         launchIntent = NanoFlowLaunchIntent.OPEN_WORKSPACE,
         taskIndex = taskIndex,
+        taskId = intent.getStringExtra(EXTRA_TASK_ID)?.takeIf { it.isNotBlank() },
       ),
     )
   }
@@ -247,6 +248,7 @@ class NanoflowWidgetReceiver : AppWidgetProvider() {
         appWidgetId = appWidgetId,
         launchIntent = NanoFlowLaunchIntent.OPEN_FOCUS_TOOLS,
         taskIndex = taskIndex,
+        taskId = intent.getStringExtra(EXTRA_TASK_ID)?.takeIf { it.isNotBlank() },
       ),
     )
   }

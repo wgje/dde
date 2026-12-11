@@ -118,19 +118,6 @@ internal object NanoflowWidgetBindingMirrorRecovery {
   }
 }
 
-internal object NanoflowWidgetPushTokenDedupe {
-  fun shouldPersist(
-    token: String,
-    pending: String?,
-    registered: String?,
-    acknowledgedAtMs: Long,
-    nowMs: Long,
-  ): Boolean {
-    if (pending?.trim() == token) return false
-    return registered?.trim() != token || acknowledgedAtMs <= 0L || nowMs - acknowledgedAtMs >= 24 * 60 * 60 * 1000L
-  }
-}
-
 internal class NanoflowWidgetRenderTicket internal constructor(
   private val fence: NanoflowWidgetProcessCommitFence,
   private val token: NanoflowWidgetProcessCommitFence.Token,
