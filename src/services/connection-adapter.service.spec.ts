@@ -191,6 +191,7 @@ describe('ConnectionAdapterService', () => {
         'New Title',
         'New desc',
         undefined,
+        undefined,
       );
       expect(taskOps.updateConnectionContent).not.toHaveBeenCalled();
       expect(uiState.markEditing).toHaveBeenCalled();
@@ -207,8 +208,25 @@ describe('ConnectionAdapterService', () => {
         'New Title',
         'New desc',
         'relation-a',
+        undefined,
       );
       expect(taskOps.updateConnectionContent).not.toHaveBeenCalled();
+      expect(uiState.markEditing).toHaveBeenCalled();
+    });
+
+    it('显式关联类型应原样转发', async () => {
+      await expect(
+        service.updateConnectionContent('src-1', 'tgt-1', 'New Title', 'New desc', 'relation-a', 'dependency'),
+      ).resolves.toBe(true);
+
+      expect(taskOps.updateConnectionContentDurably).toHaveBeenCalledWith(
+        'src-1',
+        'tgt-1',
+        'New Title',
+        'New desc',
+        'relation-a',
+        'dependency',
+      );
       expect(uiState.markEditing).toHaveBeenCalled();
     });
 

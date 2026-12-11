@@ -111,6 +111,7 @@ export class FlowEventRegistrationService {
             isCrossTree: isSavedConnection,
             mode: 'preview',  // 移动端单击先进入预览模式，再次点击预览区域或同一关联块才进入编辑模式
             connectionId: typeof linkData.connectionId === 'string' ? linkData.connectionId : undefined,
+            relationKind: linkData.relationSemantics === 'dependency' || linkData.relationSemantics === 'reference' ? linkData.relationSemantics : undefined,
           });
         }
       } else {
@@ -121,6 +122,7 @@ export class FlowEventRegistrationService {
             isCrossTree: true,
             mode: 'preview',
             connectionId: typeof linkData.connectionId === 'string' ? linkData.connectionId : undefined,
+            relationKind: linkData.relationSemantics === 'dependency' || linkData.relationSemantics === 'reference' ? linkData.relationSemantics : undefined,
           });
         }
       }

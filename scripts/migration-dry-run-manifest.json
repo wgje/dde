@@ -240,6 +240,13 @@
       "requiresDataSafetyExport": true
     },
     {
+      "path": "supabase/migrations/20261212210000_widget_register_atomic_generation.sql",
+      "category": "explicit-transaction",
+      "reason": "Adds the service-role-only Widget registration RPC as one transaction. Device binding, requested instance and eligible sibling generation changes commit together when the RPC is called.",
+      "rollbackStrategy": "Capture the deployed registration Edge version and the affected device and instance preimages. Rehearse forward and rejected writes in a synthetic database. Restore the previous Edge version before retiring an installed RPC if required. Keep device and instance identities and generations monotonic during a forward correction.",
+      "requiresDataSafetyExport": true
+    },
+    {
       "path": "supabase/migrations/20261212213000_widget_uninstall_settlement.sql",
       "category": "explicit-transaction",
       "reason": "Adds one service-role routine that locks the current Widget device before settling removal of one exact instance.",

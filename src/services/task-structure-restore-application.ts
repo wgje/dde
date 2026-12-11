@@ -4,6 +4,7 @@ import { FLOATING_TREE_CONFIG } from '../config/layout.config';
 import {
   structureValuesEqual,
   type TaskStructurePlanValues,
+  type TaskStructureRestoreConnectionState,
   type TaskStructureRestorePlan,
 } from './task-structure-keep-children-plan';
 
@@ -19,9 +20,12 @@ export type TaskStructureRestoreApplicationRefusalReason =
   | 'missing-connection-endpoint'
   | 'connection-identity-mismatch'
   | 'ambiguous-connection-tombstone'
+  | 'connection-postimage-mismatch'
   | 'parent-not-visible'
   | 'cycle'
-  | 'max-depth';
+  | 'max-depth'
+  | 'external-child-under-deleted-root'
+  | 'external-connection-on-deleted-root';
 
 export interface TaskStructureRestoreApplicationRefusal {
   ok: false;
@@ -101,6 +105,13 @@ export function applyTaskStructureRestorePlanToProject(input: {
     }
   }
 
+  // SQL parity (`external_child_added_under_deleted_parent`): the inverse must
+  // not silently adopt an active child created under the deleted root after the delete.
+  const externalChildIds = findExternalActiveChildIds(project, plan.deletedTaskId);
+  if (externalChildIds.length > 0) {
+    return refuse('external-child-under-deleted-root', externalChildIds);
+  }
+
   const connectionsById = new Map<string, Project['connections'][number]>();
   for (const connection of project.connections) {
     const identity = normalizeUuid(connection.id);
@@ -139,6 +150,7 @@ export function applyTaskStructureRestorePlanToProject(input: {
   });
   const tasksByIdAfterRestore = new Map(tasks.map(task => [normalizeUuid(task.id), task]));
   const connectionIds: string[] = [];
+  const restoreConnectionValues = new Map<string, TaskStructureRestoreConnectionState | null>();
   for (const rawConnectionId of plan.connectionIds) {
     const identity = normalizeUuid(rawConnectionId);
     const connection = connectionsById.get(identity);
@@ -162,7 +174,10 @@ export function applyTaskStructureRestorePlanToProject(input: {
     if (!serverConnection) {
       // Legacy manifests carry no connection preimage. Preserve any tombstone
       // instead of inferring provenance from endpoint equality or root time.
-      if (!connection.deletedAt) connectionIds.push(connection.id);
+      if (!connection.deletedAt) {
+        connectionIds.push(connection.id);
+        restoreConnectionValues.set(identity, null);
+      }
       continue;
     }
     if (connection.deletedAt) {
@@ -170,23 +185,44 @@ export function applyTaskStructureRestorePlanToProject(input: {
         || !sameRestoreInstant(connection.deletedAt, serverConnection.deletedAt)) {
         return refuse('ambiguous-connection-tombstone', [], [rawConnectionId]);
       }
-      connectionIds.push(connection.id);
-      continue;
+    } else if (serverConnection.deletedAt !== null) {
+      return refuse('ambiguous-connection-tombstone', [], [rawConnectionId]);
     }
-    if (serverConnection.deletedAt !== null) {
-      // The local relation is active although the server preimage was a tombstone.
-      // Do not silently adopt unproven relation identity.
-      continue;
+    if (serverConnection.post && connectionPostimageMismatch(project.id, connection, serverConnection.post)) {
+      return refuse('connection-postimage-mismatch', [], [rawConnectionId]);
     }
     connectionIds.push(connection.id);
+    restoreConnectionValues.set(identity, serverConnection.pre ?? null);
+  }
+
+  // SQL parity (`external_connection_added_to_deleted_task`): the inverse must
+  // not silently adopt an active incident connection created after the delete.
+  const externalConnectionIds = findExternalActiveConnectionIds(
+    project, plan.deletedTaskId, seenConnectionIds,
+  );
+  if (externalConnectionIds.length > 0) {
+    return refuse('external-connection-on-deleted-root', [], externalConnectionIds);
   }
 
   const topologyRefusal = validateAppliedTopology(tasks, membersById, restoredTaskIds);
   if (topologyRefusal) return topologyRefusal;
 
-  const connectionIdsToRestore = new Set(connectionIds.map(normalizeUuid));
   const connections = project.connections.map(connection => {
-    if (!connectionIdsToRestore.has(normalizeUuid(connection.id))) return connection;
+    const identity = normalizeUuid(connection.id);
+    if (!restoreConnectionValues.has(identity)) return connection;
+    const restored = restoreConnectionValues.get(identity);
+    if (restored) {
+      return {
+        ...connection,
+        source: restored.source,
+        target: restored.target,
+        title: restored.title ?? undefined,
+        description: restored.description ?? undefined,
+        deletedAt: restored.deletedAt,
+        identityVersion: restored.identityVersion ?? undefined,
+        updatedAt: now,
+      };
+    }
     return connection.deletedAt
       ? { ...connection, deletedAt: null, updatedAt: now }
       : connection;
@@ -300,6 +336,53 @@ function refuse(
   return { ok: false, reason, taskIds, connectionIds };
 }
 
+function connectionPostimageMismatch(
+  projectId: string,
+  connection: Project['connections'][number],
+  post: TaskStructureRestoreConnectionState,
+): boolean {
+  return !sameUuidIdentity(post.projectId, projectId)
+    || !sameUuidIdentity(connection.source, post.source)
+    || !sameUuidIdentity(connection.target, post.target)
+    || (connection.title ?? null) !== post.title
+    || (connection.description ?? null) !== post.description
+    || (post.updatedAt === null
+      ? connection.updatedAt != null
+      : typeof connection.updatedAt !== 'string' || !sameRestoreInstant(connection.updatedAt, post.updatedAt))
+    || (connection.identityVersion ?? null) !== (post.identityVersion ?? null);
+}
+
+/** Active child rows whose parent is the deleted root (SQL `external_child_added_under_deleted_parent`). */
+function findExternalActiveChildIds(project: Project, deletedTaskId: string): string[] {
+  const deletedIdentity = normalizeUuid(deletedTaskId);
+  const ids: string[] = [];
+  for (const task of project.tasks) {
+    if (!task.deletedAt && task.parentId && normalizeUuid(task.parentId) === deletedIdentity) {
+      ids.push(task.id);
+    }
+  }
+  return ids;
+}
+
+/** Active incident connections outside the manifest (SQL `external_connection_added_to_deleted_task`). */
+function findExternalActiveConnectionIds(
+  project: Project,
+  deletedTaskId: string,
+  manifestConnectionIds: ReadonlySet<string>,
+): string[] {
+  const deletedIdentity = normalizeUuid(deletedTaskId);
+  const ids: string[] = [];
+  for (const connection of project.connections) {
+    if (connection.deletedAt) continue;
+    if (manifestConnectionIds.has(normalizeUuid(connection.id))) continue;
+    if (normalizeUuid(connection.source) === deletedIdentity
+      || normalizeUuid(connection.target) === deletedIdentity) {
+      ids.push(connection.id);
+    }
+  }
+  return ids;
+}
+
 function validateRestorePlanShape(plan: unknown): TaskStructureRestoreApplicationRefusal | null {
   if (!isRecord(plan)) return refuse('malformed-plan');
   if (plan['version'] !== 1 || plan['kind'] !== 'keep-children-restore') {
@@ -361,6 +444,17 @@ function validateConnectionPreimages(
       || !isNullableTimestamp(connection['deletedAt'])) {
       return refuse('malformed-plan');
     }
+    const before = connection['pre'];
+    const after = connection['post'];
+    if ((before !== undefined || after !== undefined)
+      && (!isRestoreConnectionState(before) || !isRestoreConnectionState(after)
+        || !sameUuidIdentity(before.projectId, after.projectId)
+        || !sameUuidIdentity(before.source, after.source)
+        || !sameUuidIdentity(before.target, after.target)
+        || before.identityVersion !== after.identityVersion
+        || connection['deletedAt'] !== after.deletedAt)) {
+      return refuse('malformed-plan', [], [connection['id']]);
+    }
     const identity = normalizeUuid(connection['id']);
     if (preimageIdentities.has(identity) || !connectionIdentities.has(identity)) {
       return refuse('malformed-plan', [], [connection['id']]);
@@ -392,6 +486,14 @@ function validateStructureRevisions(
     return refuse('malformed-plan', [...memberIdentities]);
   }
   return null;
+}
+
+function isRestoreConnectionState(value: unknown): value is TaskStructureRestoreConnectionState {
+  if (!isRecord(value)) return false;
+  return isIdentity(value['projectId']) && isIdentity(value['source']) && isIdentity(value['target'])
+    && isNullableString(value['title']) && isNullableString(value['description'])
+    && isNullableTimestamp(value['updatedAt']) && isNullableTimestamp(value['deletedAt'])
+    && (value['identityVersion'] === null || value['identityVersion'] === 1 || value['identityVersion'] === 2);
 }
 
 function isPlanValues(value: unknown): value is TaskStructurePlanValues {

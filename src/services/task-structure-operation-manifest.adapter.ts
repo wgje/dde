@@ -4,6 +4,7 @@ import {
   type TaskStructureKeepChildrenPlan,
   type TaskStructurePlanValues,
   type TaskStructureRestoreConnection,
+  type TaskStructureRestoreConnectionState,
   type TaskStructureRestorePlan,
 } from './task-structure-keep-children-plan';
 import {
@@ -176,19 +177,58 @@ export function parseTaskStructureOperationManifest(
 
 function parseRestoreConnections(rawConnections: unknown[]): TaskStructureRestoreConnection[] | null {
   if (rawConnections.length === 0) return [];
-  const values = rawConnections.map(raw =>
-    requireRecord(raw, 'malformed structure recovery connection')['pre_deleted_at']);
-  if (values.every(value => value === undefined)) return null;
-  if (values.some(value => value !== null && typeof value !== 'string')) {
+  const records = rawConnections.map(raw => requireRecord(raw, 'malformed structure recovery connection'));
+  if (records.some(record => record['post_deleted_at'] !== undefined)) {
+    // Full v3 wire: every row must carry complete pre and post snapshots.
+    return records.map(record => {
+      const post = parseConnectionSnapshot(record, 'post');
+      const pre = parseConnectionSnapshot(record, 'pre');
+      return {
+        id: assertCanonicalUuid(record['connection_id'], 'connectionId'),
+        deletedAt: post.deletedAt,
+        post,
+        pre,
+      };
+    });
+  }
+  if (records.every(record => record['pre_deleted_at'] === undefined)) return null;
+  // Legacy v1/v2 wire: only the pre-delete tombstone was emitted. Preserve the
+  // historical meaning (ABA tombstone; restore clears to active).
+  if (records.some(record => record['pre_deleted_at'] !== null && typeof record['pre_deleted_at'] !== 'string')) {
     throw new Error('malformed structure recovery connection preimage');
   }
-  return rawConnections.map(raw => {
-    const connection = requireRecord(raw, 'malformed structure recovery connection');
-    return {
-      id: assertCanonicalUuid(connection['connection_id'], 'connectionId'),
-      deletedAt: nullableTimestamp(connection['pre_deleted_at'], 'connection.preDeletedAt'),
-    };
-  });
+  return records.map(record => ({
+    id: assertCanonicalUuid(record['connection_id'], 'connectionId'),
+    deletedAt: nullableTimestamp(record['pre_deleted_at'], 'connection.preDeletedAt'),
+  }));
+}
+
+function parseConnectionSnapshot(
+  record: Record<string, unknown>,
+  prefix: 'pre' | 'post',
+): TaskStructureRestoreConnectionState {
+  const field = (name: string): unknown => {
+    const key = `${prefix}_${name}`;
+    if (!(key in record)) throw new Error(`malformed structure recovery connection ${prefix} snapshot`);
+    return record[key];
+  };
+  return {
+    projectId: assertCanonicalUuid(field('project_id'), 'connection.projectId'),
+    source: assertCanonicalUuid(field('source_id'), 'connection.source'),
+    target: assertCanonicalUuid(field('target_id'), 'connection.target'),
+    title: nullableString(field('title')),
+    description: nullableString(field('description')),
+    updatedAt: nullableTimestamp(field('updated_at'), 'connection.updatedAt'),
+    deletedAt: nullableTimestamp(field('deleted_at'), 'connection.deletedAt'),
+    identityVersion: connectionIdentityVersion(field('identity_version')),
+  };
+}
+
+function connectionIdentityVersion(value: unknown): 1 | 2 | null {
+  const version = nullableInteger(value, 'connection.identityVersion');
+  if (version === null) return null;
+  if (version !== 1 && version !== 2) throw new Error('invalid connection.identityVersion');
+  return version;
 }
 
 function assertManifestMatchesPlan(

@@ -704,8 +704,9 @@ export class TaskOperationService {
     title: string,
     description: string,
     connectionId?: string,
+    relationKind?: NonNullable<Connection['relationKind']>,
   ): Promise<boolean> {
-    return this.taskConn.updateConnectionContent(sourceId, targetId, title, description, connectionId);
+    return this.taskConn.updateConnectionContent(sourceId, targetId, title, description, connectionId, relationKind);
   }
 
   updateConnectionContentDurably(
@@ -714,8 +715,9 @@ export class TaskOperationService {
     title: string,
     description: string,
     connectionId?: string,
+    relationKind?: NonNullable<Connection['relationKind']>,
   ): Promise<boolean> {
-    return this.taskConn.updateConnectionContentDurably(sourceId, targetId, title, description, connectionId);
+    return this.taskConn.updateConnectionContentDurably(sourceId, targetId, title, description, connectionId, relationKind);
   }
 
   // ========== 私有辅助方法 ==========

@@ -31,7 +31,7 @@ function createTask(overrides: Partial<Task> = {}): Task {
 function createComponent() {
   const taskOpsAdapter = {
     previewRestoreTask: vi.fn().mockResolvedValue({ kind: 'legacy' }),
-    restoreTask: vi.fn().mockResolvedValue(true),
+    restoreTaskWithOutcome: vi.fn().mockResolvedValue({ status: 'success' }),
     restoreStandaloneTask: vi.fn().mockResolvedValue(true),
     updateTaskStatus: vi.fn().mockResolvedValue(true),
     permanentlyDeleteTask: vi.fn().mockResolvedValue(true),
@@ -78,17 +78,17 @@ function createComponent() {
 describe('TrashModalComponent', () => {
   it('restoreTask should warn when durable restore fails', async () => {
     const { component, setActiveProject, taskOpsAdapter, toast } = createComponent();
-    taskOpsAdapter.restoreTask.mockResolvedValueOnce(false);
+    taskOpsAdapter.restoreTaskWithOutcome.mockResolvedValueOnce({ status: 'operation-failure' });
     const task = createRestorableDeletedTask({ id: 'task-restore' });
     setActiveProject('project-a', [task]);
 
     await component.restoreTask(task);
 
-    expect(taskOpsAdapter.restoreTask).toHaveBeenCalledWith('task-restore', null);
+    expect(taskOpsAdapter.restoreTaskWithOutcome).toHaveBeenCalledWith('task-restore', null);
     expect(toast.success).not.toHaveBeenCalled();
     expect(toast.warning).toHaveBeenCalledWith(
       '恢复失败',
-      '任务恢复本地保存失败，请释放浏览器存储空间后重试',
+      '任务恢复未保存，请重试。',
     );
   });
 
@@ -99,7 +99,7 @@ describe('TrashModalComponent', () => {
 
     await component.restoreTask(task);
 
-    expect(taskOpsAdapter.restoreTask).toHaveBeenCalledWith(task.id, null);
+    expect(taskOpsAdapter.restoreTaskWithOutcome).toHaveBeenCalledWith(task.id, null);
     expect(toast.success).toHaveBeenCalledWith('已恢复', '任务 "恢复成功" 已恢复');
     expect(toast.warning).not.toHaveBeenCalled();
   });
@@ -112,7 +112,7 @@ describe('TrashModalComponent', () => {
 
     await component.restoreTask(task);
 
-    expect(taskOpsAdapter.restoreTask).not.toHaveBeenCalled();
+    expect(taskOpsAdapter.restoreTaskWithOutcome).not.toHaveBeenCalled();
     expect(toast.warning).toHaveBeenCalledWith(
       '无法恢复任务',
       '原始结构信息缺失，任务仍保留在回收站中。',
@@ -126,7 +126,7 @@ describe('TrashModalComponent', () => {
 
     await component.restoreTask(task);
 
-    expect(taskOpsAdapter.restoreTask).toHaveBeenCalledWith('task-fresh-device', null);
+    expect(taskOpsAdapter.restoreTaskWithOutcome).toHaveBeenCalledWith('task-fresh-device', null);
     expect(toast.success).toHaveBeenCalledWith('已恢复', '任务 "跨设备恢复" 已恢复');
     expect(toast.warning).not.toHaveBeenCalled();
   });
@@ -141,13 +141,13 @@ describe('TrashModalComponent', () => {
 
     await component.restoreTask(task);
     expect(component.restorePlanFor(task.id)).toMatchObject({ kind: 'structure', taskTitles: ['父任务', '子任务'] });
-    expect(taskOpsAdapter.restoreTask).not.toHaveBeenCalled();
+    expect(taskOpsAdapter.restoreTaskWithOutcome).not.toHaveBeenCalled();
 
     await component.confirmStructureRestore(task, 'operation-b');
-    expect(taskOpsAdapter.restoreTask).not.toHaveBeenCalled();
+    expect(taskOpsAdapter.restoreTaskWithOutcome).not.toHaveBeenCalled();
     await component.confirmStructureRestore(task, 'operation-a');
-    expect(taskOpsAdapter.restoreTask).toHaveBeenCalledOnce();
-    expect(taskOpsAdapter.restoreTask).toHaveBeenCalledWith(task.id, 'operation-a');
+    expect(taskOpsAdapter.restoreTaskWithOutcome).toHaveBeenCalledOnce();
+    expect(taskOpsAdapter.restoreTaskWithOutcome).toHaveBeenCalledWith(task.id, 'operation-a');
   });
 
   it('unarchiveTask should warn when durable status update fails', async () => {
@@ -187,23 +187,23 @@ describe('TrashModalComponent', () => {
     component.confirmPermanentDelete(createTask({ id: 'task-a' }));
     component.confirmEmptyTrash();
 
-    expect(taskOpsAdapter.restoreTask).not.toHaveBeenCalled();
+    expect(taskOpsAdapter.restoreTaskWithOutcome).not.toHaveBeenCalled();
     expect(taskOpsAdapter.updateTaskStatus).not.toHaveBeenCalled();
     expect(component.confirmDeleteTask()).toBeNull();
     expect(component.showEmptyConfirm()).toBe(false);
   });
 
   it('suppresses a stale restore tail after A switches to B', async () => {
-    let resolveRestore!: (saved: boolean) => void;
+    let resolveRestore!: (outcome: { status: 'success' }) => void;
     const { component, setActiveProject, setCanPublishUi, taskOpsAdapter, toast } = createComponent();
     const taskA = createRestorableDeletedTask({ id: 'task-a' });
     setActiveProject('project-a', [taskA]);
-    taskOpsAdapter.restoreTask.mockReturnValueOnce(new Promise(resolve => { resolveRestore = resolve; }));
+    taskOpsAdapter.restoreTaskWithOutcome.mockReturnValueOnce(new Promise(resolve => { resolveRestore = resolve; }));
 
     const completion = component.restoreTask(taskA);
     setCanPublishUi(false);
     setActiveProject('project-b', [createTask({ id: 'task-b' })]);
-    resolveRestore(true);
+    resolveRestore({ status: 'success' });
     await completion;
 
     expect(toast.success).not.toHaveBeenCalled();

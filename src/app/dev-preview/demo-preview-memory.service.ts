@@ -1,3 +1,4 @@
+import type { TaskRestoreOutcome } from '../../services/task-operation-trash-adapter.controller';
 import type { TrashRestorePreview } from '../../services/task-trash.service';
 import { Injectable, computed, signal } from '@angular/core';
 import type { BlackBoxEntry, Connection, Project, Task } from '../../models';
@@ -123,14 +124,15 @@ export class DemoPreviewMemoryService {
       this.tasks.set([root, this.task('已归档的演示任务', 'archived')]);
     }
     this.recoveryStructureChanged.set(state === 'structure-changed');
-    this.recoveryRejected.set(state === 'failed');
+    this.recoveryRejected.set(state === 'failed' || state === 'restore-connection-changed');
     this.recoveryStructure.set(state === 'structure-before');
     this.recoveryStandalone.set(state === 'standalone-before');
     this.recoveryPending.set(false);
     this.recoveryWait = null;
     this.toastMessage.set(state === 'standalone-restored' ? '演示任务已恢复到待分配。'
       : structureRestored ? '已恢复原结构。'
-      : state === 'restored' ? '演示任务已恢复到主视图，可刷新重新开始。' : '');
+      : state === 'restored' ? '演示任务已恢复到主视图，可刷新重新开始。'
+      : state === 'restore-connection-changed' ? '恢复失败 任务连线已变化，请重新打开恢复计划核对。' : '');
   }
   resetBlackBoxState(state: string): void {
     const entry = this.entry('记下一个想法，之后再处理');
@@ -160,6 +162,11 @@ export class DemoPreviewMemoryService {
     if (operationId !== undefined && operationId !== id) return false;
     return this.patchTask(id, { deletedAt: null, stage: null, parentId: null });
   }
+  async restoreTaskWithOutcome(id: string, operationId?: string | null): Promise<TaskRestoreOutcome> {
+    if (this.recoveryRejected()) return { status: 'structure-recovery-rejected', reason: 'connection-postimage-mismatch' };
+    return { status: await this.restoreTask(id, operationId) ? 'success' : 'operation-failure' };
+  }
+
   async restoreTask(id: string, operationId?: string | null): Promise<boolean> {
     if (this.recoveryWait) await this.recoveryWait;
     if (this.recoveryRejected()) throw new Error('development-preview-restore-rejected');

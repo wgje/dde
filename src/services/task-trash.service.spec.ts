@@ -907,6 +907,27 @@ describe('TaskTrashService', () => {
       await expect(service.previewRestoreTask(rootId)).resolves.toEqual({ kind: 'standalone', operationId: plan.operationId });
     });
 
+    it('offers task-only recovery when the saved connection differs from its post-delete snapshot', async () => {
+      const { project, rootId, childId, connectionId, plan } = crossDeviceFixture();
+      plan.localStructureRevisions = { [rootId]: '5', [childId]: '7' };
+      const current = project.connections[0];
+      const post = {
+        projectId: project.id, source: rootId, target: childId,
+        title: current.title ?? null, description: 'description at deletion',
+        updatedAt: current.updatedAt ?? null, deletedAt: current.deletedAt ?? null, identityVersion: null,
+      };
+      plan.connections = [{ id: connectionId, deletedAt: post.deletedAt, post, pre: { ...post, deletedAt: null } }];
+      currentProject = {
+        ...project,
+        tasks: [{ ...project.tasks[0], structureRevision: '5' }, { ...project.tasks[1], structureRevision: '7' }],
+      };
+      manifestRecovery.loadRestorePlan.mockResolvedValue({ restorePlan: plan });
+
+      await expect(service.previewRestoreTask(rootId)).resolves.toEqual({ kind: 'standalone', operationId: plan.operationId });
+      expect(recordAndUpdateDurably).not.toHaveBeenCalled();
+      expect(currentProject.connections[0]).toBe(current);
+    });
+
     it('refuses both recovery modes if the deleted root revision has changed', async () => {
       const { project, rootId, childId, plan } = crossDeviceFixture();
       plan.localStructureRevisions = { [rootId]: '5', [childId]: '7' };
@@ -1081,6 +1102,7 @@ describe('TaskTrashService', () => {
 
       expect(result.saved).toBe(false);
       expect(result.blockedReason).toBe('structure-recovery-rejected');
+      expect(result.structureRefusal).toBe('stale-structural-change');
       expect(currentProject.tasks.find(task => task.id === rootId)?.deletedAt).toBeTruthy();
       expect(mockTombstoneService.clearLocalTombstones).not.toHaveBeenCalled();
     });

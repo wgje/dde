@@ -262,8 +262,9 @@ export class TaskConnectionService {
     title: string,
     description: string,
     connectionId?: string,
+    relationKind?: NonNullable<Connection['relationKind']>,
   ): Promise<boolean> {
-    return this.updateConnectionContentDurably(sourceId, targetId, title, description, connectionId);
+    return this.updateConnectionContentDurably(sourceId, targetId, title, description, connectionId, relationKind);
   }
 
   async updateConnectionContentDurably(
@@ -272,7 +273,9 @@ export class TaskConnectionService {
     title: string,
     description: string,
     connectionId?: string,
+    relationKind?: NonNullable<Connection['relationKind']>,
   ): Promise<boolean> {
+    if (relationKind !== undefined && !connectionId) return false;
     const activeP = this.getActiveProject();
     if (!activeP) return false;
     if (!this.resolveActiveConnectionForLegacyMutation(activeP, sourceId, targetId, connectionId)) {
@@ -290,7 +293,7 @@ export class TaskConnectionService {
       return {
         ...p,
         connections: p.connections.map(connection => connection.id === current.id
-          ? { ...connection, title, description, updatedAt: now }
+          ? { ...connection, title, description, ...(relationKind ? { relationKind } : {}), updatedAt: now }
           : connection),
       };
     });

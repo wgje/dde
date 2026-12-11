@@ -223,6 +223,8 @@ node scripts/supabase-cli.cjs secrets set CLEANUP_ATTACHMENTS_SECRET=...
 
 ### `widget-register`
 
+注册和轮换依赖数据库 RPC `apply_widget_register_binding`。发布先应用对应迁移并核对权限，再部署 Edge Function。验证同一次调用写入设备和目标实例，并更新同账号、同安装、原代际仍有效的实例。历史代际无法确认的实例通过重新绑定恢复。
+
 安全冒烟路径：
 
 1. 用真实登录用户完成 widget 绑定或重新绑定。

@@ -2764,6 +2764,15 @@ export type Database = {
         }
         Returns: Json
       }
+      apply_widget_register_binding: {
+        Args: {
+          p_device_patch: Json
+          p_instance?: Json
+          p_observed_device: Json
+          p_user_id: string
+        }
+        Returns: Json
+      }
       apply_widget_uninstall_instance: {
         Args: {
           p_binding_generation: number

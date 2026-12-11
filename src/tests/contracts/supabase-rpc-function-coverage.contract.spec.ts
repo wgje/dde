@@ -89,6 +89,7 @@ const repositoryRpcIdentityRows = [
   'direct-rpc|supabase/functions/widget-black-box-action/index.ts|apply_widget_black_box_action',
   'direct-rpc|supabase/functions/widget-focus-action/index.ts|apply_widget_focus_action',
   'direct-rpc|supabase/functions/widget-focus-action/index.ts|apply_widget_focus_action',
+  'direct-rpc|supabase/functions/widget-register/index.ts|apply_widget_register_binding',
   'direct-rpc|supabase/functions/widget-uninstall/index.ts|apply_widget_uninstall_instance',
   'direct-rpc|src/app/core/services/sync/tombstone.service.ts|batch_get_tombstones',
   'direct-rpc|supabase/functions/cleanup-attachments/cleanup-outbox.ts|claim_attachment_cleanup_jobs',
@@ -773,13 +774,13 @@ class ProjectDataService {
     expect(report.missing).toEqual(['alpha']);
   });
 
-  it('binds the current repository to the exact 47-site identity matrix with no generated-type gaps', () => {
+  it('binds the current repository to the exact 48-site identity matrix with no generated-type gaps', () => {
     const report = coverage.analyzeRepositoryRpcFunctionCoverage(projectRoot);
 
     expect(report.references.map(reference =>
       `${reference.kind}|${reference.path}|${reference.name}`
     )).toEqual(repositoryRpcIdentityRows);
-    expect(report.rpcNames).toHaveLength(45);
+    expect(report.rpcNames).toHaveLength(46);
     expect(report.references.filter(reference => reference.kind === 'sync-rpc-transport'))
       .toHaveLength(18);
     expect(report.references
