@@ -1,0 +1,118 @@
+package app.nanoflow.host
+
+import android.content.Context
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.runBlocking
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
+class NanoflowWidgetBootstrapFinalizationTest {
+  private val context: Context = ApplicationProvider.getApplicationContext()
+  private val securePreferences by lazy {
+    context.getSharedPreferences("bootstrap-finalization-test", Context.MODE_PRIVATE)
+  }
+
+  @Before
+  fun resetWidgetState() {
+    runBlocking {
+      context.widgetDataStore.edit { it.clear() }
+      securePreferences.edit().clear().commit()
+    }
+  }
+
+  private fun newStore() = NanoflowWidgetStore(context, securePreferences)
+
+  @Test
+  fun `finalization verifies instance and clears the exact pending nonce`() = runBlocking {
+    val store = newStore()
+    store.persistInstanceId(HOST_ID, "instance-a")
+    val nonce = store.issueBootstrapNonce(HOST_ID, null)
+
+    store.finalizeBootstrapPayload(payload("instance-a", nonce), acceptedPushToken = null)
+
+    assertEquals("device-a", store.readBinding()?.deviceId)
+    assertEquals("instance-a", store.readInstanceId(HOST_ID))
+    assertNull(store.readPendingBootstrap(HOST_ID))
+  }
+
+  @Test
+  fun `finalization never clears a newer pending nonce`() = runBlocking {
+    val store = newStore()
+    store.persistInstanceId(HOST_ID, "instance-a")
+    val staleNonce = store.issueBootstrapNonce(HOST_ID, null)
+    val newerNonce = store.issueBootstrapNonce(HOST_ID, null)
+
+    assertFailsWith<IllegalStateException> {
+      store.finalizeBootstrapPayload(payload("instance-a", staleNonce), acceptedPushToken = null)
+    }
+
+    assertEquals(newerNonce, store.readPendingBootstrap(HOST_ID)?.nonce)
+    assertNull(store.readBinding())
+  }
+
+  @Test
+  fun `finalization rejects an instance that changed after the callback`() = runBlocking {
+    val store = newStore()
+    store.persistInstanceId(HOST_ID, "instance-current")
+    val nonce = store.issueBootstrapNonce(HOST_ID, null)
+
+    assertFailsWith<IllegalStateException> {
+      store.finalizeBootstrapPayload(payload("instance-stale", nonce), acceptedPushToken = null)
+    }
+
+    assertEquals(nonce, store.readPendingBootstrap(HOST_ID)?.nonce)
+    assertNull(store.readBinding())
+  }
+
+  @Test
+  fun `recovery requires evidence of this secure commit even for the same binding generation`() = runBlocking {
+    val secure = context.getSharedPreferences("widget-bootstrap-commit-fixture", Context.MODE_PRIVATE)
+    val store = NanoflowWidgetStore(context, secure)
+    store.seedWidgetBinding(payload("instance-a", "unused"), acceptedPushToken = null)
+    val nonce = store.issueBootstrapNonce(HOST_ID, null)
+    val commitKey = "binding.mirror.bootstrapCommit"
+    context.widgetDataStore.edit { prefs ->
+      prefs[stringPreferencesKey("binding.mirror.phase")] = "INVALIDATING"
+      prefs[stringPreferencesKey(commitKey)] = "next-commit"
+      prefs[intPreferencesKey("binding.mirror.bootstrapHost")] = HOST_ID
+      prefs[stringPreferencesKey("binding.mirror.bootstrapInstance")] = "instance-a"
+      prefs[stringPreferencesKey("binding.mirror.bootstrapNonce")] = nonce
+    }
+
+    assertNull(store.readBinding())
+    assertEquals(nonce, store.readPendingBootstrap(HOST_ID)?.nonce)
+
+    secure.edit().putString(commitKey, "next-commit").commit()
+    assertEquals("device-a", store.readBinding()?.deviceId)
+    assertNull(store.readPendingBootstrap(HOST_ID))
+    assertEquals("device-a", store.readBinding()?.deviceId)
+  }
+
+  private fun payload(instanceId: String, nonce: String) = WidgetBootstrapPayload(
+    widgetToken = "widget-token-a",
+    installationId = "installation-a",
+    deviceId = "device-a",
+    supabaseUrl = "https://example.supabase.co",
+    bindingGeneration = 7,
+    expiresAt = "2035-01-01T00:00:00Z",
+    bootstrapNonce = nonce,
+    instanceId = instanceId,
+    hostInstanceId = HOST_ID.toString(),
+  )
+
+  private companion object {
+    const val HOST_ID = 901
+  }
+}

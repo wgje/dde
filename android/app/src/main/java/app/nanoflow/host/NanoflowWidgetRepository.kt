@@ -598,7 +598,7 @@ class NanoflowWidgetRepository(private val context: Context) {
     }
 
     if (System.currentTimeMillis() - pendingBootstrap.issuedAtMs > bootstrapTtlMs) {
-      store.clearPendingBootstrap(hostWidgetId)
+      store.clearPendingBootstrapIfMatches(hostWidgetId, pendingBootstrap.nonce)
       NanoflowWidgetTelemetry.warn(
         "widget_bootstrap_callback_rejected",
         mapOf(
@@ -664,8 +664,7 @@ class NanoflowWidgetRepository(private val context: Context) {
       return false
     }
 
-    store.applyBootstrapPayload(payload, pendingBootstrap.requestedPushToken)
-    store.clearPendingBootstrap(hostWidgetId)
+    store.finalizeBootstrapPayload(payload, pendingBootstrap.requestedPushToken)
     NanoflowWidgetTelemetry.info(
       "widget_bootstrap_callback_accepted",
       mapOf(

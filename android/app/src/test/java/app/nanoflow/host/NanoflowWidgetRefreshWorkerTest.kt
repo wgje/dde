@@ -131,7 +131,7 @@ class NanoflowWidgetRefreshWorkerTest {
   @Test
   fun `real store rebind clears A state and rejects its in-flight commit`() = runBlocking {
     val store = testStore("rebind")
-    store.applyBootstrapPayload(bindingPayload("device-a", 7), acceptedPushToken = null)
+    store.seedWidgetBinding(bindingPayload("device-a", 7), acceptedPushToken = null)
     val seeded = store.beginAuthoritativeRefresh(42)
     assertNotNull(
       store.commitAuthoritativeRefresh(
@@ -141,7 +141,7 @@ class NanoflowWidgetRefreshWorkerTest {
     )
     val stale = store.beginAuthoritativeRefresh(42)
 
-    store.applyBootstrapPayload(bindingPayload("device-b", 8), acceptedPushToken = null)
+    store.seedWidgetBinding(bindingPayload("device-b", 8), acceptedPushToken = null)
 
     assertNull(store.readSummary(42))
     assertNull(
@@ -155,7 +155,7 @@ class NanoflowWidgetRefreshWorkerTest {
   @Test
   fun `real store clear rejects in-flight owner and ownerless cache promotion`() = runBlocking {
     val store = testStore("clear")
-    store.applyBootstrapPayload(bindingPayload("device-clear", 9), acceptedPushToken = null)
+    store.seedWidgetBinding(bindingPayload("device-clear", 9), acceptedPushToken = null)
     val stale = store.beginAuthoritativeRefresh(43)
 
     store.clearBindingState(clearPendingPushToken = false)
@@ -180,7 +180,7 @@ class NanoflowWidgetRefreshWorkerTest {
   @Test
   fun `real store latest same-widget attempt wins`() = runBlocking {
     val store = testStore("latest")
-    store.applyBootstrapPayload(bindingPayload("device-latest", 10), acceptedPushToken = null)
+    store.seedWidgetBinding(bindingPayload("device-latest", 10), acceptedPushToken = null)
     val first = store.beginAuthoritativeRefresh(44)
     val second = store.beginAuthoritativeRefresh(44)
 
@@ -202,11 +202,11 @@ class NanoflowWidgetRefreshWorkerTest {
   @Test
   fun `gate snapshot from A cannot save or rollback after rebind to B`() = runBlocking {
     val store = testStore("optimistic-gate-rebind")
-    store.applyBootstrapPayload(bindingPayload("device-gate-a", 20), acceptedPushToken = null)
+    store.seedWidgetBinding(bindingPayload("device-gate-a", 20), acceptedPushToken = null)
     seedSummary(store, 50, "OWNER_A")
     val stale = optimisticSnapshot(store.readOptimisticSummary(50))
 
-    store.applyBootstrapPayload(bindingPayload("device-gate-b", 21), acceptedPushToken = null)
+    store.seedWidgetBinding(bindingPayload("device-gate-b", 21), acceptedPushToken = null)
     seedSummary(store, 50, "OWNER_B")
 
     assertEquals(
@@ -234,7 +234,7 @@ class NanoflowWidgetRefreshWorkerTest {
   @Test
   fun `focus snapshot from A cannot create ownerless state after clear`() = runBlocking {
     val store = testStore("optimistic-focus-clear")
-    store.applyBootstrapPayload(bindingPayload("device-focus-a", 22), acceptedPushToken = null)
+    store.seedWidgetBinding(bindingPayload("device-focus-a", 22), acceptedPushToken = null)
     seedSummary(store, 51, "OWNER_A")
     val stale = optimisticSnapshot(store.readOptimisticSummary(51))
 
@@ -261,12 +261,12 @@ class NanoflowWidgetRefreshWorkerTest {
   @Test
   fun `A to B to A rejects the old optimistic binding epoch`() = runBlocking {
     val store = testStore("optimistic-epoch")
-    store.applyBootstrapPayload(bindingPayload("device-epoch-a", 23), acceptedPushToken = null)
+    store.seedWidgetBinding(bindingPayload("device-epoch-a", 23), acceptedPushToken = null)
     seedSummary(store, 52, "OWNER_A_OLD")
     val stale = optimisticSnapshot(store.readOptimisticSummary(52))
 
-    store.applyBootstrapPayload(bindingPayload("device-epoch-b", 24), acceptedPushToken = null)
-    store.applyBootstrapPayload(bindingPayload("device-epoch-a", 23), acceptedPushToken = null)
+    store.seedWidgetBinding(bindingPayload("device-epoch-b", 24), acceptedPushToken = null)
+    store.seedWidgetBinding(bindingPayload("device-epoch-a", 23), acceptedPushToken = null)
     seedSummary(store, 52, "OWNER_A_CURRENT")
 
     assertEquals(
@@ -284,7 +284,7 @@ class NanoflowWidgetRefreshWorkerTest {
   @Test
   fun `current exact-owner optimistic snapshot commits and remains readable`() = runBlocking {
     val store = testStore("optimistic-current")
-    store.applyBootstrapPayload(bindingPayload("device-current", 25), acceptedPushToken = null)
+    store.seedWidgetBinding(bindingPayload("device-current", 25), acceptedPushToken = null)
     seedSummary(store, 53, "CURRENT")
     val current = optimisticSnapshot(store.readOptimisticSummary(53))
 
@@ -304,7 +304,7 @@ class NanoflowWidgetRefreshWorkerTest {
   @Test
   fun `authoritative latest attempt rejects an older optimistic snapshot`() = runBlocking {
     val store = testStore("optimistic-authoritative-compose")
-    store.applyBootstrapPayload(bindingPayload("device-compose", 26), acceptedPushToken = null)
+    store.seedWidgetBinding(bindingPayload("device-compose", 26), acceptedPushToken = null)
     seedSummary(store, 54, "CURRENT")
     val optimistic = optimisticSnapshot(store.readOptimisticSummary(54))
     val authoritative = store.beginAuthoritativeRefresh(54)
@@ -330,7 +330,7 @@ class NanoflowWidgetRefreshWorkerTest {
   @Test
   fun `optimistic read distinguishes current no snapshot from ownerless rejection`() = runBlocking {
     val store = testStore("optimistic-no-snapshot")
-    store.applyBootstrapPayload(bindingPayload("device-current-empty", 27), acceptedPushToken = null)
+    store.seedWidgetBinding(bindingPayload("device-current-empty", 27), acceptedPushToken = null)
 
     assertEquals(WidgetOptimisticResult.CurrentNoSnapshot, store.readOptimisticSummary(55))
 
@@ -341,7 +341,7 @@ class NanoflowWidgetRefreshWorkerTest {
   @Test
   fun `real store rebind after model draft rejects normalization signature and binder publication`() = runBlocking {
     val store = testStore("model-rebind")
-    store.applyBootstrapPayload(bindingPayload("device-model-a", 11), acceptedPushToken = null)
+    store.seedWidgetBinding(bindingPayload("device-model-a", 11), acceptedPushToken = null)
     val attempt = store.beginAuthoritativeRefresh(45)
     val committed = assertNotNull(
       store.commitAuthoritativeRefresh(
@@ -354,7 +354,7 @@ class NanoflowWidgetRefreshWorkerTest {
       selectGate(pageIndex = 2, entryId = "entry-a")
     }
 
-    store.applyBootstrapPayload(bindingPayload("device-model-b", 12), acceptedPushToken = null)
+    store.seedWidgetBinding(bindingPayload("device-model-b", 12), acceptedPushToken = null)
 
     assertFalse(store.commitAuthoritativeRenderPreparation(committed, preparation))
     assertFalse(store.persistSignatureIfCurrent(committed, 45, "focus:large"))

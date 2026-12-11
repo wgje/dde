@@ -295,7 +295,7 @@ class NanoflowWidgetDurableReplayTest {
     context.widgetDataStore.edit { it.clear() }
     securePreferences.edit().clear().commit()
     val store = NanoflowWidgetStore(context, securePreferences)
-    store.applyBootstrapPayload(
+    store.seedWidgetBinding(
       WidgetBootstrapPayload(
         widgetToken = "widget-token-$deviceId",
         installationId = "installation-$deviceId",

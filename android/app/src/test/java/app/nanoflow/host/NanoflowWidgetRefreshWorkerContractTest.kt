@@ -31,7 +31,7 @@ class NanoflowWidgetRefreshWorkerContractTest {
 
   @Test
   fun `bootstrap phase A invalidates attempts and owner state before secure commit`() {
-    val bootstrap = blockAfter(store, "suspend fun applyBootstrapPayload")
+    val bootstrap = blockAfter(store, "suspend fun finalizeBootstrapPayload")
     val invalidate = bootstrap.indexOf("invalidateWidgetBinding()")
     val clearOwnerState = bootstrap.indexOf("authoritativeState.clearMismatched")
     val secureCommit = bootstrap.indexOf("secureTransitionFence.commit")
@@ -178,8 +178,13 @@ class NanoflowWidgetRefreshWorkerContractTest {
   }
 
   @Test
-  fun `binding rebind and clear invalidate Focus generation before suspension`() {
-    listOf("applyBootstrapPayload", "clearBindingState", "clearAllWidgetState").forEach { method ->
+  fun `verified bootstrap and clear invalidate Focus generation before binding mutations`() {
+    val bootstrap = blockAfter(store, "suspend fun finalizeBootstrapPayload")
+    val validation = bootstrap.indexOf("check(snapshot[instanceKey]")
+    val invalidateBootstrap = bootstrap.indexOf("invalidateWidgetBinding()")
+    assertTrue(validation in 0 until invalidateBootstrap)
+    assertTrue(invalidateBootstrap < bootstrap.indexOf("writeBindingMirror(prefs, pending)"))
+    listOf("clearBindingState", "clearAllWidgetState").forEach { method ->
       val transition = blockAfter(store, "suspend fun $method")
       val invalidate = transition.indexOf("invalidateWidgetBinding()")
       assertTrue(invalidate in 0 until transition.indexOf("bindingMutex.withLock"), method)
@@ -247,7 +252,8 @@ class NanoflowWidgetRefreshWorkerContractTest {
   fun `exact-nine files retain approved caps`() {
     assertTrue(worker.trimEnd().lineSequence().count() <= 412)
     assertTrue(receiver.trimEnd().lineSequence().count() <= 750)
-    assertTrue(store.trimEnd().lineSequence().count() <= 779)
+    // The binding commit marker and nonce recovery share one bounded write path.
+    assertTrue(store.trimEnd().lineSequence().count() <= 830)
     assertTrue(repository.trimEnd().lineSequence().count() <= 2_703)
     assertTrue(gateHandler.trimEnd().lineSequence().count() <= 320)
     assertTrue(focusCoordinator.trimEnd().lineSequence().count() <= 650)
