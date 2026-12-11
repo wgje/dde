@@ -37,7 +37,7 @@ internal class NanoflowWidgetReplayStore(
     context.widgetDataStore.edit { prefs ->
       val current = readLocked(prefs)
       if (current.any { it.eventId == event.eventId }) return@edit
-      if (isReplayable(event.status) && current.count { isReplayable(it.status) } >= MAX_PENDING_EVENTS) {
+      if (isReplayable(event.status) && current.count { needsRetention(it.status) } >= MAX_PENDING_EVENTS) {
         rejected = true
         return@edit
       }
@@ -162,11 +162,13 @@ internal class NanoflowWidgetReplayStore(
 
   private fun isReplayable(status: String): Boolean = status == "pending" || status == "processing" || status == "failed"
 
+  private fun needsRetention(status: String): Boolean = isReplayable(status) || status == "needs-review"
+
   private fun retainEvents(events: List<NanoflowWidgetReplayEvent>): List<NanoflowWidgetReplayEvent> {
-    val terminalHistoryIds = events.filterNot { isReplayable(it.status) }
+    val terminalHistoryIds = events.filterNot { needsRetention(it.status) }
       .takeLast(MAX_TERMINAL_HISTORY)
       .mapTo(HashSet()) { it.eventId }
-    return events.filter { isReplayable(it.status) || it.eventId in terminalHistoryIds }
+    return events.filter { needsRetention(it.status) || it.eventId in terminalHistoryIds }
   }
 
   private fun readLocked(snapshot: Preferences): List<NanoflowWidgetReplayEvent> =

@@ -213,14 +213,17 @@ internal object NanoflowWidgetDurableReplayCoordinator {
     }
   }
 
-  internal suspend fun recoverGateAction(context: Context, eventId: String): Boolean = replayMutex.withLock {
+  internal suspend fun recoverGateAction(context: Context, eventId: String): Boolean {
     val appContext = context.applicationContext
     val store = NanoflowWidgetStore(appContext)
-    val binding = store.readBinding() ?: return@withLock false
-    val event = store.takeoverDurableReplayEvents(binding.deviceId, binding.bindingGeneration, eventId)
-      .singleOrNull() ?: return@withLock false
-    if (event.kind != "gate-action") return@withLock false
-    val claimed = store.claimDurableReplayEvent(event) ?: return@withLock false
+    val claimed = replayMutex.withLock {
+      val binding = store.readBinding() ?: return@withLock null
+      val event = store.takeoverDurableReplayEvents(binding.deviceId, binding.bindingGeneration, eventId)
+        .singleOrNull() ?: return@withLock null
+      if (event.kind == "gate-action") store.claimDurableReplayEvent(event) else null
+    } ?: return false
+    // The durable claim fences duplicates while this worker waits for the network.
+    // A later widget tap can persist and render without waiting on that request.
     val action = widgetGateAction(claimed.gateAction)
     val entryId = claimed.entryId
     val delivery = settleGateDelivery(store, claimed) {
@@ -243,7 +246,7 @@ internal object NanoflowWidgetDurableReplayCoordinator {
       }
       NanoflowWidgetRefreshWorker.enqueue(appContext, reason = "gate-action-recovered")
     }
-    delivery == WidgetGateDelivery.RETRY
+    return delivery == WidgetGateDelivery.RETRY
   }
 
   private suspend fun settleGateDelivery(

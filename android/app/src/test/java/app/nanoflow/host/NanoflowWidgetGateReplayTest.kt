@@ -102,6 +102,17 @@ class NanoflowWidgetGateReplayTest {
     }
   }
 
+  @Test
+  fun `unconfirmed action remains inspectable after terminal history rolls over`() = runBlocking {
+    val store = NanoflowWidgetReplayStore(RuntimeEnvironment.getApplication())
+    val unresolved = event("needs-review").copy(status = "needs-review")
+    store.persist(unresolved)
+    repeat(65) { store.persist(event("finished-$it").copy(status = "finished")) }
+    assertEquals(unresolved, store.read().single { it.eventId == unresolved.eventId })
+    assertEquals(64, store.read().count { it.eventId.startsWith("finished-") })
+    assertNull(store.takeover("gate-device", 4, "current-process", unresolved.eventId).singleOrNull())
+  }
+
   private fun event(id: String) = NanoflowWidgetReplayEvent(
     eventId = id, operationId = "operation-$id", kind = "gate-action", appWidgetId = 10,
     gateAction = NanoflowWidgetActionFactory.GATE_ACTION_READ, entryId = "fixture", ownerDeviceId = "gate-device",
