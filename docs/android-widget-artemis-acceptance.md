@@ -219,7 +219,7 @@ Pro 轨迹 `cbf9c3b7-8e85-402e-b217-bf93752177c3` 在 user 0 创建实例 `328`�
 3. 只向这个实例加载合成数据。运行 `adb -P 5038 -s <serial> shell am start -W --user 0 -f 0x10008000 -n app.nanoflow.widgetlab/app.nanoflow.host.WidgetLayoutLabActivity --ez seed true --ei appWidgetId <id>`。看到「已加载合成布局样例」后回到桌面，验证该实例在实际尺寸下的布局、缩放和录屏。
 4. 合成数据只用于界面验收。绑定、账号隔离、离线动作补传和跨设备更新使用带网络的测试宿主与隔离数据，分别核对服务端回执。
 
-2026-12-11 复测：签名 APK SHA-256 为 `ed81dcf2db0b1b868c864fa8e33023fc6a8a1bf299bc24098d8a7669646d398d`。主空间两次安装均返回 `INSTALL_FAILED_USER_RESTRICTED`，在辅助组件观察窗口内未发现系统确认对话框，包管理器读回未安装。主空间的 ARTEMIS 5/5 检查、ADB 截图和层级通过。Pro `c4e9d793-7e1f-41eb-944e-13e03c6f1208` 完成一次只读观察，自动复核三项无结论，`stderr.log` 未生成。既有实例 `326`、`327` 仍可见。
+2026-12-11 历史复测（次日已解决，见下节）：签名 APK SHA-256 为 `ed81dcf2db0b1b868c864fa8e33023fc6a8a1bf299bc24098d8a7669646d398d`。主空间两次安装均返回 `INSTALL_FAILED_USER_RESTRICTED`，在辅助组件观察窗口内未发现系统确认对话框，包管理器读回未安装。主空间的 ARTEMIS 5/5 检查、ADB 截图和层级通过。Pro `c4e9d793-7e1f-41eb-944e-13e03c6f1208` 完成一次只读观察，自动复核三项无结论，`stderr.log` 未生成。既有实例 `326`、`327` 仍可见。
 
 ### 2026-12-12 主空间安装与录屏复验
 
@@ -247,4 +247,15 @@ ffprobe -v error -select_streams v:0 `
 - 已安装的 `code 5` 在加载样例时触发两条 ANR。设备线程栈显示 `RemoteViewsService.onBind` 在应用主线程调用 `NanoflowWidgetActionFactory.onCreate()`，并同步等待 `refreshItems()` 的 `runBlocking`。应用焦点和 `APPWIDGET_UPDATE` 因此超时。
 - 独立构建目录 `D:/Tools/artemis-local/widgetlab-mainspace-anr-20261212` 的布局包 `0.1.2-lab-anr / code 6` 将列表读取移到已有的 `onDataSetChanged()` 回调，`onCreate()` 直接返回。原生回归 58 套、432 项通过。签名与 `code 5` 相同，仍无 `INTERNET` 权限。主空间覆盖安装后，设备 `base.apk` 的 SHA-256 与构建件 `67eee9d7846541dcd78f2dd6a8b406ffa81481b1d021f43e6b01a429ca5691ea` 一致。
 - 只对 `331` 加载合成样例。Activity 显示成功，Launcher 显示样例列表和操作区。长按桌面第二页的测试组件，选择「尺寸调节」，拖动右侧手柄，将组件从窄尺寸拉宽。退出编辑模式后宽尺寸保留，列表与操作区重新排布，未出现新的布局包 ANR。既有 `app.nanoflow.twa` 实例 `326` 至 `330` 的 provider 读回一致。
-- 缩放录屏 `D:/Tools/artemis-local/widgetlab-mainspace-anr-20261212/widgetlab-331-resize.mp4`，H.264，1280×852，11.62 秒，91 帧。缩放验收覆盖这台 HyperOS 平板的一次横向拉宽。Web 详情栏阻尼与回弹、其他机型和跨设备时延待单独实测。同一修复已经进入正式宿主的候选源码。候选宿主原生回归 27 套、181 项通过。`app.nanoflow.twa 0.1.2 / code 3` 调试 APK 已核对生产 Web 和 Supabase 端点，SHA-256 为 `a7b6dc2ce8ed9185703e2aa735ac1a1e0d48ea6bad605c5b4d320ac7eaacfde9`。该构建未启用 FCM，尚未覆盖安装到平板。真实测试账号重新绑定、离线补传和正式宿主发布仍是独立验收项。
+- 缩放录屏 `D:/Tools/artemis-local/widgetlab-mainspace-anr-20261212/widgetlab-331-resize.mp4`，H.264，1280×852，11.62 秒，91 帧。缩放验收覆盖这台 HyperOS 平板的一次横向拉宽。Web 详情栏阻尼与回弹、其他机型和跨设备时延待单独实测。同一修复已经进入正式宿主的候选源码。候选宿主原生回归 27 套、181 项通过。`app.nanoflow.twa 0.1.2 / code 3` 调试 APK 已核对生产 Web 和 Supabase 端点，SHA-256 为 `a7b6dc2ce8ed9185703e2aa735ac1a1e0d48ea6bad605c5b4d320ac7eaacfde9`。该构建未启用 FCM，尚未覆盖安装到平板。测试账号绑定与离线补传的独立实机复验见下节。正式宿主 APK 的分发仍待验收。
+
+### 2026-12-12 主空间测试账号绑定与离线重放
+
+使用同源隔离宿主 `app.nanoflow.widgetgate`。先在 Launcher 添加标有「NanoFlow Gate 验收」的 `2×2` 小组件，再读回新实例的 `appWidgetId`、Android user 和 provider。此轮新建 `332`（user 0）。创建轨迹 `7e7e30fc-e5ad-415e-8050-5d292a861317` 完成创建后在自动终审阶段停止，ADB 独立确认了实例。ARTEMIS Pro 只读轨迹 `681a4bfd-9fc0-4007-a991-40522d76853f` 五项通过，操作记录中没有输入动作。
+
+1. 对 `332` 使用测试账号走真实 Widget 注册服务。验收回环页通过 USB reverse 发起请求，以显式 intent 回到隔离宿主。原生回调和生产数据库均读回实例 `332` 与代际 `1`。正式域名的 TWA 登录与回跳须用正式包单独验证。
+2. 用合成数据准备一条可见的 Gate 卡片。此轮测试账号已有 Focus 投影，临时验收 APK 只为指定合成条目选中 Gate。动作代码与候选版本相同，Focus 会话没有改动。
+3. 断开默认网络，点一次「已读」。桌面立即移除该卡片。此时服务端仍显示未读、未完成，匹配回执数为 `0`。
+4. 恢复网络，读回该条目为已读、未完成。相同测试设备、代际与动作恰好产生 `1` 条回执，原生日志随后记录成功。验收结束后软删除合成条目并保留回执，重新核对 Wi-Fi，同时移除 USB reverse、停止回环服务并恢复普通验收 APK。
+
+这一轮覆盖主空间创建、测试账号注册、原生回调、离线即时反馈和联网后一次结算。正式 TWA 回跳与发布、手机布局、Web 详情栏回弹及双设备同步时延仍需各自实测。
