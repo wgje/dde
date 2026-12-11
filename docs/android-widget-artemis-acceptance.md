@@ -165,10 +165,10 @@ adb -s <serial> shell dumpsys appwidget
 
 - ARTEMIS 诊断 5 项必需检查通过。辅助组件 v1.2.0 成功返回截图和 47 个界面元素。Pro trace `93c3d7fe-34b0-4d49-b78b-9773f87d1469` 完成一次只读观察，确认副空间桌面可见既有实例 8 的专注界面和常用动作。此任务关闭了自动终审，完成结论取自截图、笔记与 ADB 读回。
 - Pro trace `6025f47d-8d12-4f8c-827c-b7c8f1b24771` 开启终审后完成，桌面小组件可见性一项通过，失败及不确定均为 0。`stdout.log` 记录终审结果，本次未生成 `stderr.log`。检查范围为既有实例的只读画面。
-- 独立布局测试包 `app.nanoflow.widgetlab` 已构建。当前 SHA-256 为 `fd67e2924d743211b99efc9efa77ebd163c80cfc5b79aae303764b12f558713e`，APK 无 `INTERNET` 权限、版本 `0.1.2 / code 5`，只包含本地合成样例。它只能验证 Launcher 展示和尺寸交互，不能作为真实绑定、云同步或离线补传的通过证据。
+- 独立布局测试包 `app.nanoflow.widgetlab` 已构建。该次构建的 SHA-256 为 `fd67e2924d743211b99efc9efa77ebd163c80cfc5b79aae303764b12f558713e`，APK 无 `INTERNET` 权限、版本 `0.1.2 / code 5`，只包含本地合成样例。它只能验证 Launcher 展示和尺寸交互，不能作为真实绑定、云同步或离线补传的通过证据。
 - 定向安装到 user 10 时，HyperOS 返回 `INSTALL_FAILED_USER_RESTRICTED: Install canceled by user`；系统安装确认 Activity 运行在主空间 user 0，而当前操作空间是 user 10，候选包仍未安装。副空间现有 NanoFlow 仍为 `0.1.2 / code 3`。
 - 原生宿主回归当前为 `58 suites / 429 tests / 408 widget tests`，0 failures / 0 errors / 0 skipped。真实新建、绑定、动作同步、离线补传、手机适配、平板缩放、动画和跨设备延迟仍为 `NOT_RUN` 或 `UNKNOWN`。
-- 当前 ARTEMIS 必需检查 5/5 通过；可选 `scrcpy` 未安装，因此拖拽/阻尼/动画录屏证据暂不可用。只有一台设备，跨设备延迟保持 `UNKNOWN`。
+- 当日 ARTEMIS 必需检查 5/5 通过。该次副空间验收未录屏。主空间的录屏实测见下节。只有一台设备，跨设备延迟保持 `UNKNOWN`。
 ### HyperOS 多用户安装顺序
 
 布局包安装确认由主空间承接，不能在 user 10 副空间等待弹窗：
@@ -216,7 +216,35 @@ Pro 轨迹 `cbf9c3b7-8e85-402e-b217-bf93752177c3` 在 user 0 创建实例 `328`�
 
 1. 核对 APK 包名为 `app.nanoflow.widgetlab`、无 `INTERNET` 权限，平板当前为 `user 0`。从 ADB 5038 安装该 APK，在平板上处理系统安装提示，随后用 `pm list packages --user 0 app.nanoflow.widgetlab` 读回安装结果。
 2. 从 Launcher 的小组件选择器创建一个布局样例实例。用 `adb -P 5038 -s <serial> shell dumpsys appwidget` 读回新 `appWidgetId`，确认它的 provider 包名是 `app.nanoflow.widgetlab`。
-3. 只向这个实例加载合成数据。运行 `adb -P 5038 -s <serial> shell am start --user 0 -n app.nanoflow.widgetlab/app.nanoflow.host.WidgetLayoutLabActivity --ez seed true --ei appWidgetId <id>`。回到桌面，验证该实例在实际尺寸下的布局、缩放和录屏。
+3. 只向这个实例加载合成数据。运行 `adb -P 5038 -s <serial> shell am start -W --user 0 -f 0x10008000 -n app.nanoflow.widgetlab/app.nanoflow.host.WidgetLayoutLabActivity --ez seed true --ei appWidgetId <id>`。看到「已加载合成布局样例」后回到桌面，验证该实例在实际尺寸下的布局、缩放和录屏。
 4. 合成数据只用于界面验收。绑定、账号隔离、离线动作补传和跨设备更新使用带网络的测试宿主与隔离数据，分别核对服务端回执。
 
 2026-12-11 复测：签名 APK SHA-256 为 `ed81dcf2db0b1b868c864fa8e33023fc6a8a1bf299bc24098d8a7669646d398d`。主空间两次安装均返回 `INSTALL_FAILED_USER_RESTRICTED`，在辅助组件观察窗口内未发现系统确认对话框，包管理器读回未安装。主空间的 ARTEMIS 5/5 检查、ADB 截图和层级通过。Pro `c4e9d793-7e1f-41eb-944e-13e03c6f1208` 完成一次只读观察，自动复核三项无结论，`stderr.log` 未生成。既有实例 `326`、`327` 仍可见。
+
+### 2026-12-12 主空间安装与录屏复验
+
+- 平板 `a472af56`（Android 16、user 0）通过 ARTEMIS 5/5 必需检查。辅助组件 v1.2.0 已安装、启用且可达。`scrcpy 5.0.1` 和 FFmpeg 工具链已就绪。普通 PowerShell 若未找到 `scrcpy`，可直接使用下方绝对路径。
+- 对主空间录制了 5.38 秒 USB 实机画面。`ffprobe` 读回 H.264、1280×852、37 帧。文件为 `D:/Tools/artemis-local/widget-mainspace-recording-smoke-20261212-032940.mp4`。本次连通性录制没有输入动作。
+- HyperOS 在主空间显示「USB安装提示」，包名对应的界面名称为「NanoFlow 布局验收」。未点击时，界面倒计时后自动关闭，ADB 报 `INSTALL_FAILED_USER_RESTRICTED: Install canceled by user`。确认界面包与名称后，点击一次「继续安装」，ADB 返回 `Success`。
+- 主空间已安装 `app.nanoflow.widgetlab 0.1.2-lab / code 5`。拉取设备 `base.apk` 后，与签名源包的 SHA-256 `ed81dcf2db0b1b868c864fa8e33023fc6a8a1bf299bc24098d8a7669646d398d` 一致。包内没有 `INTERNET` 权限。既有 `app.nanoflow.twa` 实例 `326` 至 `330` 仍归属原 provider。
+- 可从 Launcher 小组件列表添加，或打开 `WidgetLayoutLabActivity` 使用「添加测试小组件」。HyperOS 的快捷入口受该应用自己的「权限管理 → 其他权限 → 桌面快捷方式」控制。拒绝时 Launcher 会记录 `add widget failed … has no permission`，即使 API 已接受启动请求。仅为布局包打开该权限后，新实例 `331` 已由 `dumpsys appwidget` 确认为 user 0 的 `app.nanoflow.widgetlab` 实例。
+
+```powershell
+$env:ADB = 'D:\Tools\artemis-platform-tools-37.0.3\platform-tools\adb.exe'
+$env:ADB_SERVER_SOCKET = 'tcp:127.0.0.1:5038'
+$env:ANDROID_ADB_SERVER_PORT = '5038'
+$recording = Join-Path $PWD 'widget-mainspace-verification.mp4'
+& 'D:\Tools\artemis-scrcpy-5.0.1\scrcpy-win64-v5.0.1\scrcpy.exe' `
+  --serial=a472af56 --no-playback --no-control --no-audio --max-size=1280 `
+  --max-fps=30 --time-limit=20 "--record=$recording"
+ffprobe -v error -select_streams v:0 `
+  -show_entries stream=codec_name,width,height,nb_frames:format=duration,size `
+  -of json $recording
+```
+
+#### 布局包 ANR 修复与缩放结果
+
+- 已安装的 `code 5` 在加载样例时触发两条 ANR。设备线程栈显示 `RemoteViewsService.onBind` 在应用主线程调用 `NanoflowWidgetActionFactory.onCreate()`，并同步等待 `refreshItems()` 的 `runBlocking`。应用焦点和 `APPWIDGET_UPDATE` 因此超时。
+- 独立构建目录 `D:/Tools/artemis-local/widgetlab-mainspace-anr-20261212` 的布局包 `0.1.2-lab-anr / code 6` 将列表读取移到已有的 `onDataSetChanged()` 回调，`onCreate()` 直接返回。原生回归 58 套、432 项通过。签名与 `code 5` 相同，仍无 `INTERNET` 权限。主空间覆盖安装后，设备 `base.apk` 的 SHA-256 与构建件 `67eee9d7846541dcd78f2dd6a8b406ffa81481b1d021f43e6b01a429ca5691ea` 一致。
+- 只对 `331` 加载合成样例。Activity 显示成功，Launcher 显示样例列表和操作区。长按桌面第二页的测试组件，选择「尺寸调节」，拖动右侧手柄，将组件从窄尺寸拉宽。退出编辑模式后宽尺寸保留，列表与操作区重新排布，未出现新的布局包 ANR。既有 `app.nanoflow.twa` 实例 `326` 至 `330` 的 provider 读回一致。
+- 缩放录屏 `D:/Tools/artemis-local/widgetlab-mainspace-anr-20261212/widgetlab-331-resize.mp4`，H.264，1280×852，11.62 秒，91 帧。缩放验收覆盖这台 HyperOS 平板的一次横向拉宽。Web 详情栏阻尼与回弹、其他机型和跨设备时延待单独实测。同一修复已经进入正式宿主的候选源码。候选宿主原生回归 27 套、181 项通过。`app.nanoflow.twa 0.1.2 / code 3` 调试 APK 已核对生产 Web 和 Supabase 端点，SHA-256 为 `a7b6dc2ce8ed9185703e2aa735ac1a1e0d48ea6bad605c5b4d320ac7eaacfde9`。该构建未启用 FCM，尚未覆盖安装到平板。真实测试账号重新绑定、离线补传和正式宿主发布仍是独立验收项。
