@@ -252,7 +252,7 @@ describe('2026-12-01 migration forward-plan provenance', () => {
       '20261206070000:task_structure_revision',
       '20261207090000:connection_identity_version',
       '20261207110000:task_structure_keep_children_manifest',
-      '20261211010000:connection_relation_kind',
+      '20261211001935:connection_relation_kind',
     ];
     for (const source of pendingSources) {
       expect(pending.filter((error: string) => error.includes(source))).toHaveLength(1);

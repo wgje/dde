@@ -80,7 +80,7 @@ describe('offline command capability alignment', () => {
     }
     expect(initDomainApply.replace(/\s+/g, ' ').trim()).toBe(forwardDomainApply.replace(/\s+/g, ' ').trim());
     expect(connectionDeleteFenceSql).toContain('idx_sync_command_domain_apply_log_user');
-    const mapperSql = read('supabase/migrations/20261211030000_offline_connection_domain_payload.sql');
+    const mapperSql = read('supabase/migrations/20261211002532_offline_connection_domain_payload.sql');
     const patchStart = mapperSql.indexOf('DO $offline_connection_domain_patch$');
     const patchEnd = mapperSql.indexOf('$offline_connection_domain_patch$;', patchStart);
     const patch = mapperSql.slice(patchStart, patchEnd + '$offline_connection_domain_patch$;'.length);

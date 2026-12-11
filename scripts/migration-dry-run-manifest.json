@@ -177,25 +177,39 @@
       "requiresDataSafetyExport": true
     },
     {
-      "path": "supabase/migrations/20261211010000_connection_relation_kind.sql",
+      "path": "supabase/migrations/20261211001935_connection_relation_kind.sql",
       "category": "explicit-transaction",
       "reason": "Adds a nullable relation_kind column/check and patches the reviewed connection upsert helper atomically; historical rows remain unknown and old writers preserve existing semantics.",
       "rollbackStrategy": "Rehearse on the task-owned synthetic Supabase clone after exporting connections, sync operation logs and the data-safety package. Any failure before COMMIT rolls back. After COMMIT, forward-correct without backfilling legacy relation kinds, inferring semantics from endpoints, or dropping the guard.",
       "requiresDataSafetyExport": true
     },
     {
-      "path": "supabase/migrations/20261211020000_task_structure_standalone_restore.sql",
+      "path": "supabase/migrations/20261211002339_task_structure_standalone_restore.sql",
       "category": "explicit-transaction",
       "reason": "Adds the owner-scoped task-only restore and its terminal receipt. The migration owns its transaction and validates the foreign-key and structural revision preconditions.",
       "rollbackStrategy": "Rehearse against the task-owned synthetic clone. Before production preserve the data-safety package and protected manifest/task/connection/receipt preimages. Any pre-commit error rolls back. After COMMIT, preserve audit rows and correct forward without replaying the structural inverse.",
       "requiresDataSafetyExport": true
     },
     {
-      "path": "supabase/migrations/20261211030000_offline_connection_domain_payload.sql",
+      "path": "supabase/migrations/20261211002532_offline_connection_domain_payload.sql",
       "category": "explicit-transaction",
       "reason": "Installs the private offline connection payload mapper, applies an exact-preimage replacement to the domain trigger, and fences task structure commands at the command log in one transaction.",
       "rollbackStrategy": "Replay both reviewed function preimages on a task-owned synthetic clone. Verify the resulting function hash, ACL, stored envelope and domain receipt. Any error before COMMIT rolls back. After COMMIT, correct forward without changing existing envelopes or replay digests.",
       "requiresDataSafetyExport": true
+    },
+    {
+      "reason": "Reasserts the complete owner-bound task-only restore witness checks after initial deployment; exact postimage is guarded and migration owns BEGIN/COMMIT.",
+      "rollbackStrategy": "Rehearse on isolated synthetic Supabase clone. After commit, preserve receipt and task identities and correct forward; do not delete terminal receipts or replay structure inverses.",
+      "requiresDataSafetyExport": true,
+      "category": "explicit-transaction",
+      "path": "supabase/migrations/20261211002805_task_structure_standalone_restore_hardening.sql"
+    },
+    {
+      "reason": "Changes the private owner policy to evaluate auth.uid() as a stable InitPlan for row-scaling performance; migration owns BEGIN/COMMIT.",
+      "rollbackStrategy": "Rehearse policy before/after definitions on isolated synthetic clone; restore previous owner predicate only if needed, preserving RLS and table ACLs.",
+      "requiresDataSafetyExport": true,
+      "category": "explicit-transaction",
+      "path": "supabase/migrations/20261211005524_task_structure_task_only_restore_policy_initplan.sql"
     }
   ]
 }

@@ -55,13 +55,13 @@ describe('connection identity version contract', () => {
   });
 
   it('adds relation kind support without rewriting historical rows', () => {
-    const migration = read('supabase/migrations/20261211010000_connection_relation_kind.sql');
+    const migration = read('supabase/migrations/20261211001935_connection_relation_kind.sql');
     expect(migration).toContain('ADD COLUMN IF NOT EXISTS relation_kind TEXT');
     expect(migration).toContain("CHECK (relation_kind IS NULL OR relation_kind IN ('dependency', 'reference'))");
     expect(migration).toContain("relation_kind = CASE WHEN v_relation_kind IS NOT NULL AND NOT v_is_stale THEN EXCLUDED.relation_kind ELSE c.relation_kind END");
     expect(migration).not.toMatch(/UPDATE\s+public\.connections\s+SET\s+relation_kind/i);
     const manifest = JSON.parse(read('scripts/migration-dry-run-manifest.json')) as { entries: Array<{ path: string }> };
-    expect(manifest.entries.some((entry: { path: string }) => entry.path === 'supabase/migrations/20261211010000_connection_relation_kind.sql')).toBe(true);
+    expect(manifest.entries.some((entry: { path: string }) => entry.path === 'supabase/migrations/20261211001935_connection_relation_kind.sql')).toBe(true);
   });
 
   it('reads identity_version in every connection projection', () => {
