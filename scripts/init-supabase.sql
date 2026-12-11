@@ -25779,7 +25779,7 @@ BEGIN
 END;
 $preflight$;
 
--- Source migration 20261211122000_sync_command_domain_tombstone_admission.sql sha256 2a083770fb874bbef31ab696715905c06e0c6ed793f7e597077a584057ee12a6
+-- Source migration 20261211122000_sync_command_domain_tombstone_admission.sql sha256 5d3809a8a7d7e6879797bf9697868540a8846b484706d03ce49881bbdc4f67cb
 SET LOCAL lock_timeout = '5s';
 SET LOCAL statement_timeout = '60s';
 
@@ -26118,6 +26118,266 @@ EXECUTE FUNCTION public.sync_apply_command_domain_tables();
 
 COMMENT ON COLUMN public.sync_command_log.tombstone_rejection IS
   'Owner/entity tombstone admission evidence assigned at ingest. Excluded from the client command identity and digest.';
+
+-- Install admission and its synchronous RPC result in the same transaction.
+-- CREATE OR REPLACE keeps the RPC owner, ACL, and identity intact.
+DO $ingress_preflight$
+DECLARE
+  v_ingress oid := 'public.sync_apply_offline_command(jsonb)'::regprocedure;
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_proc p
+    WHERE p.oid = v_ingress
+      AND p.proowner = 'postgres'::regrole
+      AND p.prosecdef
+      AND p.proconfig = ARRAY['search_path=public, extensions, pg_temp']::text[]
+      AND md5(replace(p.prosrc, chr(13) || chr(10), chr(10))) IN (
+        'd82b8c21348a4b2a9d63e58c657a6afa', '1f78cdfe971bfc5ba0309c044c81c0b4'
+      )
+      AND NOT has_function_privilege('anon', p.oid, 'EXECUTE')
+      AND has_function_privilege('authenticated', p.oid, 'EXECUTE')
+      AND has_function_privilege('service_role', p.oid, 'EXECUTE')
+  ) THEN
+    RAISE EXCEPTION 'offline tombstone admission requires the reviewed command ingress body and grants';
+  END IF;
+END;
+$ingress_preflight$;
+
+CREATE OR REPLACE FUNCTION public.sync_apply_offline_command(payload JSONB)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, extensions, pg_temp
+AS $$
+DECLARE
+  v_user UUID := auth.uid();
+  v_operation_id UUID;
+  v_entity_id UUID;
+  v_operation_text TEXT := NULLIF(COALESCE(payload->>'operationId', payload->>'operation_id'), '');
+  v_entity_type TEXT := NULLIF(payload->>'entityType', '');
+  v_entity_id_text TEXT := NULLIF(payload->>'entityId', '');
+  v_command TEXT := NULLIF(payload->>'command', '');
+  v_installation_id TEXT := NULLIF(COALESCE(payload->>'installationId', payload->>'installation_id'), '');
+  v_device_id TEXT := NULLIF(payload->>'deviceId', '');
+  v_clock JSONB := COALESCE(payload->'logicalClock', '{}'::jsonb);
+  v_physical_ms BIGINT;
+  v_logical BIGINT;
+  v_existing public.sync_command_log%ROWTYPE;
+  v_capabilities JSONB;
+  v_capability_enabled BOOLEAN := false;
+  v_reason TEXT;
+  v_supported_command BOOLEAN := false;
+  v_command_identity JSONB;
+  v_command_digest TEXT;
+  v_existing_identity JSONB;
+  v_tombstone_rejection JSONB;
+BEGIN
+  IF v_user IS NULL THEN
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'auth_required');
+  END IF;
+
+  IF jsonb_typeof(payload) <> 'object' OR v_operation_text IS NULL THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'invalid-command-envelope');
+  END IF;
+
+  BEGIN
+    v_operation_id := v_operation_text::UUID;
+  EXCEPTION WHEN invalid_text_representation THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'invalid-operation-id');
+  END;
+
+  IF v_entity_type IS NULL OR v_entity_id_text IS NULL OR v_command IS NULL
+     OR v_installation_id IS NULL OR v_device_id IS NULL
+     OR jsonb_typeof(v_clock) IS DISTINCT FROM 'object'
+     OR jsonb_typeof(payload->'normalizedResultPatch') IS DISTINCT FROM 'object'
+     OR jsonb_typeof(COALESCE(payload->'dependencyOperationIds', '[]'::jsonb)) IS DISTINCT FROM 'array'
+     THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'invalid-command-envelope');
+  END IF;
+
+  IF payload ? 'fieldVersions' AND jsonb_typeof(payload->'fieldVersions') IS DISTINCT FROM 'object' THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'invalid-field-versions');
+  END IF;
+
+  IF jsonb_typeof(v_clock->'physicalMs') IS DISTINCT FROM 'number'
+     OR jsonb_typeof(v_clock->'logical') IS DISTINCT FROM 'number'
+     OR (payload ? 'baseVersion' AND NULLIF(payload->>'baseVersion', '') IS NOT NULL
+       AND NULLIF(payload->>'baseVersion', '') !~ '^-?[0-9]+$')
+     OR (payload ? 'fieldVersions' AND EXISTS (
+       SELECT 1 FROM jsonb_each(payload->'fieldVersions') AS field_entry
+       WHERE jsonb_typeof(field_entry.value) IS DISTINCT FROM 'object'
+          OR jsonb_typeof(field_entry.value->'physicalMs') IS DISTINCT FROM 'number'
+          OR jsonb_typeof(field_entry.value->'logical') IS DISTINCT FROM 'number'
+          OR jsonb_typeof(field_entry.value->'deviceId') IS DISTINCT FROM 'string'
+          OR jsonb_typeof(field_entry.value->'operationId') IS DISTINCT FROM 'string'
+     )) THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'invalid-logical-clock');
+  END IF;
+
+  IF v_entity_type NOT IN ('task', 'project', 'connection', 'black_box_entry', 'preference', 'focus_session', 'routine_task', 'routine_completion')
+     OR split_part(v_command, '.', 1) <> v_entity_type THEN
+    v_reason := 'unsupported-command-entity';
+  ELSE
+    v_supported_command := CASE v_entity_type
+      WHEN 'project' THEN v_command IN ('project.create', 'project.update', 'project.delete', 'project.restore')
+      WHEN 'task' THEN v_command IN (
+        'task.create', 'task.update', 'task.delete', 'task.permanently_delete', 'task.restore',
+        'task.move', 'task.reorder', 'task.detach', 'task.assign', 'task.tags.update',
+        'task.parking_meta.update', 'task.attention_items.update', 'task.todo.update'
+      )
+      WHEN 'connection' THEN v_command IN ('connection.create', 'connection.update', 'connection.restore', 'connection.reorder')
+      WHEN 'black_box_entry' THEN v_command IN ('black_box_entry.create', 'black_box_entry.update')
+      WHEN 'preference' THEN v_command IN ('preference.create', 'preference.update')
+      WHEN 'focus_session' THEN v_command IN ('focus_session.create', 'focus_session.update')
+      WHEN 'routine_task' THEN v_command IN ('routine_task.create', 'routine_task.update')
+      WHEN 'routine_completion' THEN v_command = 'routine_completion.create'
+      ELSE false
+    END;
+
+    IF NOT v_supported_command THEN
+      v_reason := 'unsupported-domain-command';
+    ELSIF jsonb_typeof(payload->'fieldVersions') IS NOT NULL
+          AND jsonb_typeof(payload->'fieldVersions') <> 'object' THEN
+      v_reason := 'invalid-field-versions';
+    END IF;
+  END IF;
+
+  BEGIN
+    v_entity_id := v_entity_id_text::UUID;
+    v_physical_ms := (v_clock->>'physicalMs')::BIGINT;
+    v_logical := (v_clock->>'logical')::BIGINT;
+  EXCEPTION WHEN invalid_text_representation OR numeric_value_out_of_range THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'invalid-identity-or-logical-clock');
+  END;
+
+  IF v_physical_ms < 0 OR v_logical < 0 THEN
+    RETURN jsonb_build_object('status', 'rejected', 'reason', 'invalid-logical-clock');
+  END IF;
+
+  SELECT capabilities
+    INTO v_capabilities
+    FROM public.sync_protocol_state
+    WHERE scope = 'global';
+  v_capability_enabled := COALESCE(v_capabilities, '[]'::jsonb) @> '["command-envelope-v1"]'::jsonb;
+
+  IF NOT v_capability_enabled THEN
+    v_reason := COALESCE(v_reason, 'command-capability-disabled');
+  END IF;
+
+  IF v_reason IS NOT NULL THEN
+    PERFORM public.record_sync_write_quarantine(
+      v_operation_id,
+      v_user,
+      COALESCE(v_entity_type, 'offline-command'),
+      v_entity_id,
+      NULL,
+      NULL,
+      v_reason,
+      payload
+    );
+    RETURN jsonb_build_object('status', 'quarantined', 'reason', v_reason, 'operationId', v_operation_id);
+  END IF;
+
+  IF payload->>'ownerUserId' IS DISTINCT FROM v_user::TEXT THEN
+    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'command-owner-mismatch');
+  END IF;
+  v_command_identity := public.sync_offline_command_identity(payload, v_user);
+  v_command_digest := encode(extensions.digest(v_command_identity::TEXT, 'sha256'), 'hex');
+
+  -- Serialize retries and new commands for the same owner/entity before projection.
+  PERFORM pg_advisory_xact_lock(hashtextextended(
+    v_user::TEXT || ':' || v_entity_type || ':' || v_entity_id::TEXT, 401201));
+
+  SELECT * INTO v_existing
+    FROM public.sync_command_log
+    WHERE operation_id = v_operation_id FOR UPDATE;
+  IF FOUND THEN
+    IF v_existing.user_id <> v_user THEN
+      RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'operation_id_owned_by_other_user');
+    END IF;
+    IF v_existing.command_digest IS NULL THEN
+      RETURN public.sync_retry_offline_command_domain(v_operation_id, v_command_identity, v_command_digest);
+    END IF;
+    v_existing_identity := public.sync_offline_command_identity(v_existing.envelope, v_existing.user_id);
+    IF v_existing_identity IS DISTINCT FROM v_command_identity
+       OR v_existing.command_digest IS DISTINCT FROM v_command_digest THEN
+      RETURN jsonb_build_object('status', 'rejected', 'reason', 'operation_id_command_mismatch', 'operationId', v_operation_id);
+    END IF;
+    RETURN public.sync_retry_offline_command_domain(v_operation_id, v_command_identity, v_command_digest);
+  END IF;
+
+  INSERT INTO public.sync_command_log (
+    operation_id, user_id, installation_id, device_id, entity_type, entity_id,
+    command, logical_clock_physical_ms, logical_clock_logical, base_version,
+    base_updated_at, dependency_operation_ids, intent, normalized_result_patch,
+    field_versions, envelope, status, command_digest
+  ) VALUES (
+    v_operation_id,
+    v_user,
+    v_installation_id,
+    v_device_id,
+    v_entity_type,
+    v_entity_id,
+    v_command,
+    v_physical_ms,
+    v_logical,
+    NULLIF(payload->>'baseVersion', '')::BIGINT,
+    NULLIF(COALESCE(payload->>'baseUpdatedAt', payload->>'base_updated_at'), ''),
+    COALESCE(payload->'dependencyOperationIds', '[]'::jsonb),
+    COALESCE(payload->'intent', '{}'::jsonb),
+    payload->'normalizedResultPatch',
+    COALESCE(payload->'fieldVersions', '{}'::jsonb),
+    payload,
+    'accepted-shadow',
+    v_command_digest
+  )
+  RETURNING tombstone_rejection INTO v_tombstone_rejection;
+
+  IF v_tombstone_rejection IS NOT NULL THEN
+    RETURN jsonb_build_object(
+      'status', 'rejected',
+      'reason', COALESCE(v_tombstone_rejection->>'reason', 'blocked-by-tombstone'),
+      'operationId', v_operation_id,
+      'commandStatus', 'accepted-shadow',
+      'entityType', v_entity_type,
+      'entityId', v_entity_id,
+      'commandIdentity', v_command_identity,
+      'commandDigest', v_command_digest,
+      'domainApplyStatus', 'blocked-by-tombstone',
+      'domainApplyResult', v_tombstone_rejection,
+      'appliedToDomainTables', false,
+      'projectionApplied', false
+    );
+  END IF;
+
+  RETURN jsonb_build_object(
+    'status', 'accepted-shadow',
+    'operationId', v_operation_id,
+    'entityType', v_entity_type,
+    'entityId', v_entity_id,
+    'commandIdentity', v_command_identity,
+    'commandDigest', v_command_digest,
+    'appliedToDomainTables', false,
+    'projectionApplied', COALESCE(v_capabilities, '[]'::jsonb) @> '["field-lww-v1"]'::jsonb
+  );
+EXCEPTION WHEN unique_violation THEN
+  SELECT * INTO v_existing
+    FROM public.sync_command_log
+    WHERE operation_id = v_operation_id FOR UPDATE;
+  IF FOUND AND v_existing.user_id = v_user THEN
+    IF v_existing.command_digest IS NULL THEN
+      RETURN public.sync_retry_offline_command_domain(v_operation_id, v_command_identity, v_command_digest);
+    END IF;
+    v_existing_identity := public.sync_offline_command_identity(v_existing.envelope, v_existing.user_id);
+    IF v_existing_identity IS DISTINCT FROM v_command_identity
+       OR v_existing.command_digest IS DISTINCT FROM v_command_digest THEN
+      RETURN jsonb_build_object('status', 'rejected', 'reason', 'operation_id_command_mismatch', 'operationId', v_operation_id);
+    END IF;
+    RETURN public.sync_retry_offline_command_domain(v_operation_id, v_command_identity, v_command_digest);
+  END IF;
+  RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'operation_id_owned_by_other_user');
+END;
+$$;
 
 -- Source migration 20261211123000_offline_projection_restore_version_readback.sql sha256 b936aab709b1acfd2fa024bc76ed89cb496a2b293a4d0dafbcd0fc984c2b97d5
 -- Additive readback for clients that understand the restore frontier.
@@ -28158,5 +28418,6 @@ BEGIN
   RETURN v_deleted_count;
 END;
 $$;
+
 
 NOTIFY pgrst, 'reload schema';

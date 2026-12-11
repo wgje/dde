@@ -3070,6 +3070,7 @@ export type Database = {
         Returns: undefined
       }
       soft_delete_project: { Args: { p_project_id: string }; Returns: boolean }
+      /** Tombstone rejection returns the original operation ID with both applied flags false. */
       sync_apply_offline_command: { Args: { payload: Json }; Returns: Json }
       sync_canonical_payload_digest: {
         Args: { p_payload: Json }
