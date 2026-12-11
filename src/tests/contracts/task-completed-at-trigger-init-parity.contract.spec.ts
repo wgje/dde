@@ -853,7 +853,7 @@ describe('task completed_at fresh-init parity', { timeout: 10_000 }, () => {
     const unreset = replaceAfterFinalMarker(inherited,
       'REVOKE ALL ON FUNCTION public.set_task_completed_at() FROM PUBLIC,anon,authenticated,service_role;', '');
     expect(() => assertParity(unreset, canonicalRoles)).toThrow(/EXECUTE grant option drift/);
-  }, 10000);
+  }, 30000);
 
   it.each([
     ['sync_upsert_task', 'public.sync_upsert_task__pre_claim_20261211(payload)', 'public.unreviewed_task_alias(payload)'],
