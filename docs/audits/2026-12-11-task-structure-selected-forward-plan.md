@@ -202,7 +202,11 @@ Step 2 switches tombstone admission and its synchronous command receipt in the s
 
 The regression reproduced `accepted-shadow` and `projectionApplied:true` with the previous ingress body. It passed with the atomic change. The final four SQL files replayed against the pre-candidate synthetic schema. All five SQL fixtures passed both after upgrade and after final fresh initialization (`27f8451272818a6cddf1b579987bdc0c8605639c808a7cf0a2f52d888d12edb5`). Six focused Vitest files passed 150 tests.
 
-The protected server export was decrypted into an in-memory row store and independently compared with a current read-only live digest. All 20 scopes matched, including 75,018 original operation rows. The local attestation SHA-256 is `ea34f88218585fef232823b8a54664287dd079e4070fc1afe0daee64eaa8a0d4b`. The private copies remain outside the repository. The browser safety package, PostgreSQL rehearsal with live object definitions beyond the verified ingress preimage, and authenticated compatibility still require evidence.
+The protected server export was decrypted into an in-memory row store and independently compared with a current read-only live digest. All 20 scopes matched, including 75,018 original operation rows. The local attestation SHA-256 is `ea34f88218585fef232823b8a54664287dd079e4070fc1afe0daee64eaa8a0d4b`. The private copies remain outside the repository. The browser safety package and compatibility through an authenticated hosted client still require evidence.
+
+### Rehearsal with production function definitions
+
+The PostgreSQL sandbox loaded 12 current function definitions from the protected export and verified each function body against the captured production digest. The four selected migrations and five rollback-only SQL fixtures passed against that baseline using synthetic rows. Catalog readback confirmed both authenticated pull signatures, private claims, the new ingress body, and the preserved production domain trigger function body. The sandbox was stopped and retained. This rehearsal covers function definitions and synthetic behavior. The actual hosted PostgREST and browser tests remain part of release acceptance.
 
 ## Production state and blocking items
 
@@ -213,7 +217,7 @@ The protected server export was decrypted into an in-memory row store and indepe
 - Generic guard: 106 RED (102 historical + 4 candidates); no exemption.
 - Blocking before any production apply:
   1. Capture the current browser safety package and refresh the attested server fingerprints immediately before applying.
-  2. Live-preimage rehearsal on the target-bound project.
+  2. Refresh the live function, ACL, trigger and retention fingerprints immediately before each selected apply.
   3. Real old-client compatibility (legacy REST readers and clients without
      `restore_version`/claims).
   4. Target-bound per-step apply with the readback above.
