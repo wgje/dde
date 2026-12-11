@@ -1081,6 +1081,7 @@ describe('TaskTrashService', () => {
 
       expect(result.saved).toBe(false);
       expect(result.blockedReason).toBe('structure-recovery-rejected');
+      expect(result.structureRefusal).toBe('stale-structural-change');
       expect(currentProject.tasks.find(task => task.id === rootId)?.deletedAt).toBeTruthy();
       expect(mockTombstoneService.clearLocalTombstones).not.toHaveBeenCalled();
     });

@@ -120,8 +120,14 @@ describe('DemoPreviewSurfacesComponent memory isolation', () => {
     expect(memory.deletedTasks()).toHaveLength(1);
     await vi.waitFor(() => {
       fixture.detectChanges();
-      expect(fixture.nativeElement.textContent).toContain('恢复失败');
+      expect(fixture.nativeElement.textContent).toContain('任务连线已变化，请重新打开恢复计划核对。');
     });
+  });
+  it('shows the connection refusal on initial mount and retains the deleted task', () => {
+    const fixture = render('recovery', 'restore-connection-changed');
+    expect(fixture.nativeElement.querySelector('app-trash-modal')).not.toBeNull();
+    expect(fixture.nativeElement.textContent).toContain('任务连线已变化，请重新打开恢复计划核对。');
+    expect(fixture.componentInstance.memory.deletedTasks()).toHaveLength(1);
   });
   it('renders real daily-slot actions and changes only local progress', async () => {
     const fixture = render('focus', 'daily');

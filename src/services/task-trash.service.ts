@@ -67,10 +67,13 @@ export interface DeleteResult {
 /**
  * 恢复操作结果
  */
+export type TrashRestoreRefusal = TaskStructureRecoveryBlockedReason | TaskStructureRestoreApplicationRefusal['reason'];
+
 export interface RestoreResult {
   restoredTaskIds: Set<string>;
   restoredConnectionIds: string[];
   blockedReason?: 'missing-deleted-meta' | 'structure-recovery-rejected';
+  structureRefusal?: TrashRestoreRefusal;
   blockedTaskIds?: Set<string>;
 }
 
@@ -987,6 +990,7 @@ export class TaskTrashService {
     return this.createDurableRestoreResult({
       ...this.createEmptyRestoreResult(),
       blockedReason: 'structure-recovery-rejected',
+      structureRefusal: refusal.reason,
       blockedTaskIds: new Set(refusal.taskIds.length > 0 ? refusal.taskIds : [taskId]),
     }, false);
   }
@@ -1009,6 +1013,7 @@ export class TaskTrashService {
     return this.createDurableRestoreResult({
       ...this.createEmptyRestoreResult(),
       blockedReason: 'structure-recovery-rejected',
+      structureRefusal: refusal.reason,
       blockedTaskIds: new Set(refusal.taskIds.length > 0 ? refusal.taskIds : [taskId]),
     }, false);
   }
