@@ -818,9 +818,105 @@
         "origin": "CALLER_APPENDED_TRAILING_LF_VERIFIED",
         "evidence": "docs/audits/2026-12-07-policy-initplan-production-receipt.json"
       }
+    },
+    {
+      "sourcePath": "supabase/migrations/20261208101500_trigger_execute_privilege_hardening.sql",
+      "sourceVersion": "20261208101500",
+      "sourceName": "trigger_execute_privilege_hardening",
+      "sourceSha256": "5128228CADD635001ADA3FAD043176FE882C79015D818250FB2E9A5357742817",
+      "appliedAliases": [
+        {
+          "version": "20261209174344",
+          "name": "20261208101500_trigger_execute_privilege_hardening"
+        }
+      ],
+      "sourceApplied": false,
+      "provenance": {
+        "kind": "FINAL_LF_OMISSION",
+        "remoteJoinedLfSha256": "E58DE6A133DA99C1002815F4A473F14D0C8C51785809279B24FD3B0DC8824E1A",
+        "remoteByteLength": 3080,
+        "sourceByteLength": 3081,
+        "sourceLastByte": 10,
+        "origin": "CALLER_OMITTED_TRAILING_LF_VERIFIED",
+        "evidence": "docs/audits/2026-12-10-database-chain-production-ledger-r162.json"
+      }
+    },
+    {
+      "sourcePath": "supabase/migrations/20261208120000_task_rpc_timestamp_outcome.sql",
+      "sourceVersion": "20261208120000",
+      "sourceName": "task_rpc_timestamp_outcome",
+      "sourceSha256": "8D2D1396BD7E1AC792EA8BCFCA087464CDA7E3336FC0142801FF8F7B28B1D5B0",
+      "appliedAliases": [
+        {
+          "version": "20261209180414",
+          "name": "20261208120000_task_rpc_timestamp_outcome"
+        }
+      ],
+      "sourceApplied": false,
+      "provenance": {
+        "kind": "FINAL_LF_OMISSION",
+        "remoteJoinedLfSha256": "CA0FAD132EEE822D7DF6FB23151A9F4CCDBE5D16C02F63C7C960B7093066441B",
+        "remoteByteLength": 6642,
+        "sourceByteLength": 6643,
+        "sourceLastByte": 10,
+        "origin": "CALLER_OMITTED_TRAILING_LF_VERIFIED",
+        "evidence": "docs/audits/2026-12-10-database-chain-production-ledger-r162.json"
+      }
+    },
+    {
+      "sourcePath": "supabase/migrations/20261208110000_attachment_restore_durable_holds.sql",
+      "sourceVersion": "20261208110000",
+      "sourceName": "attachment_restore_durable_holds",
+      "sourceSha256": "F5D8D4D77ABFFEC20FA6CB18D9F622816642764657F8A33646CCB31C48DA3F50",
+      "appliedAliases": [
+        {
+          "version": "20261209180644",
+          "name": "attachment_restore_durable_holds"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261207211500_attachment_thumbnail_object_evidence.sql",
+      "sourceVersion": "20261207211500",
+      "sourceName": "attachment_thumbnail_object_evidence",
+      "sourceSha256": "E262E0F93C7A167BC24B58C1C48B8A2F565AD3428BCA6DD63598A8815CDFDA98",
+      "appliedAliases": [
+        {
+          "version": "20261209181547",
+          "name": "attachment_thumbnail_object_evidence_exact_source_repair"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261209150000_command_domain_task_write_intent.sql",
+      "sourceVersion": "20261209150000",
+      "sourceName": "command_domain_task_write_intent",
+      "sourceSha256": "C39C9C893955AF99B1EC995D85E077353106EC4449C1239A13B195C13B414D41",
+      "appliedAliases": [
+        {
+          "version": "20261209183649",
+          "name": "command_domain_task_write_intent_exact_source_apply"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261210100000_external_source_links_lowercase_constraint_repair.sql",
+      "sourceVersion": "20261210100000",
+      "sourceName": "external_source_links_lowercase_constraint_repair",
+      "sourceSha256": "4A469EFCB559167CF83FA3BD0BFDDA1E3FC1F5C0660E906618F744626459BE82",
+      "appliedAliases": [
+        {
+          "version": "20261210014438",
+          "name": "external_source_links_lowercase_constraint_repair_20261210"
+        }
+      ],
+      "sourceApplied": false
     }
   ],
-  "expectedGitSha": "d1dd17d457d76015e4c01481a321aa31fd99ff61",
+  "expectedGitSha": "c5e3a6ff789e861635e7d3f0e352ad534268c507",
   "retiredAliasDeclarations": [
     {
       "declaration": {
@@ -1030,5 +1126,18 @@
     "baselineRows": 224,
     "afterRows": 225,
     "ledgerContentMd5": "06af86065aee8b3abafae01a236ede9c"
+  },
+  "productionOnly": [
+    {
+      "version": "20261209175430",
+      "name": "20261207211500_attachment_thumbnail_object_evidence",
+      "reason": "Known manual transcription retained for provenance only; statement bytes differ from checked-in source and exact repair is separately recorded at 20261209181547. Do not alias this row to the source."
+    }
+  ],
+  "december10LedgerProvenance": {
+    "evidence": [
+      "docs/audits/2026-12-10-database-chain-production-ledger-r162.json",
+      "docs/audits/2026-12-10-database-chain-production-ledger-r163.json"
+    ]
   }
 }

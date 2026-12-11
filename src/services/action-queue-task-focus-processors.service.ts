@@ -16,6 +16,7 @@ import {
   buildAuthPendingRetryError,
   buildOperationError,
   buildTaskProcessorRetryError,
+  buildTaskStructureReconciliationPendingRetryError,
   buildTaskSyncRetryError,
   isDeferredQueueError,
   resolveActionSourceUserId,
@@ -647,6 +648,12 @@ export class ActionQueueTaskFocusProcessorsService {
       this.assertTaskOnlyRestoreReceipt(result.raw, payload.projectId, binding, action.operationId, manifestDigest);
       return this.markRemoteActionSuccess(action.id);
     }
+    if (result.status === 'reconciliation-pending') {
+      return this.deferTaskStructureReconciliationPending(
+        action, 'task-only restore', binding.deletedTaskId, payload.projectId,
+        binding.operationId, manifestDigest, result,
+      );
+    }
     if (result.status === 'rejected' && result.reason === 'task_only_already_restored') {
       const terminal = this.requireTaskOnlyRecord(result.raw, 'malformed task-only terminal receipt');
       if (terminal['status'] !== 'rejected' || terminal['reason'] !== result.reason) {
@@ -756,6 +763,109 @@ export class ActionQueueTaskFocusProcessorsService {
     return value as Record<string, unknown>;
   }
 
+  private deferTaskStructureReconciliationPending(
+    action: QueuedAction,
+    label: string,
+    taskId: string,
+    projectId: string,
+    sourceOperationId: string,
+    manifestDigest: string,
+    result: { raw: unknown; reason?: string },
+  ): ActionQueueProcessorResult {
+    if (!action.operationId) throw new Error(`${label} requires operationId`);
+    const reconciliationSummary = this.assertTaskStructureReconciliationPending(
+      result.raw, label, projectId, sourceOperationId, action.operationId, manifestDigest, result.reason,
+    );
+    return this.actionQueue.deferRetry(buildTaskStructureReconciliationPendingRetryError({
+      taskId,
+      projectId,
+      sourceOperationId,
+      restoreOperationId: action.operationId,
+      rpcReason: result.reason ?? 'unknown',
+      reconciliationSummary,
+    }));
+  }
+
+  private assertTaskStructureReconciliationPending(
+    raw: unknown,
+    label: string,
+    projectId: string,
+    operationId: string,
+    restoreOperationId: string,
+    manifestDigest: string,
+    rpcReason: string | undefined,
+  ): string {
+    const body = this.requireTaskOnlyRecord(raw, `malformed ${label} reconciliation receipt`);
+    if (body['status'] !== 'reconciliation-pending'
+      || body['reason'] !== 'dedicated_projection_reconciliation_pending'
+      || rpcReason !== body['reason']) {
+      throw new Error(`unexpected ${label} reconciliation status`);
+    }
+    this.assertReconciliationUuid(body['project_id'], projectId, `${label} reconciliation project mismatch`);
+    this.assertReconciliationUuid(body['operation_id'], operationId, `${label} reconciliation operation mismatch`);
+    this.assertReconciliationUuid(
+      body['restore_operation_id'], restoreOperationId, `${label} reconciliation restore operation mismatch`,
+    );
+    const reconciliation = this.requireTaskOnlyRecord(
+      body['reconciliation'], `malformed ${label} reconciliation evidence`,
+    );
+    const blockers = [
+      ...this.taskStructureReconciliationBlockers(
+        reconciliation['tasks'], 'task', label, operationId, restoreOperationId, manifestDigest,
+      ),
+      ...this.taskStructureReconciliationBlockers(
+        reconciliation['connections'], 'connection', label, operationId, restoreOperationId, manifestDigest,
+      ),
+    ];
+    if (blockers.length === 0) throw new Error(`${label} reconciliation evidence has no blocker`);
+    return `${blockers.length} blocker(s) [${blockers.slice(0, 3).join('; ')}${blockers.length > 3 ? '; …' : ''}]`;
+  }
+
+  private taskStructureReconciliationBlockers(
+    items: unknown,
+    entityType: 'task' | 'connection',
+    label: string,
+    operationId: string,
+    restoreOperationId: string,
+    manifestDigest: string,
+  ): string[] {
+    if (!Array.isArray(items)) throw new Error(`malformed ${label} reconciliation ${entityType}s`);
+    return items.map(item => {
+      const blocker = this.requireTaskOnlyRecord(item, `malformed ${label} reconciliation blocker`);
+      if (blocker['required'] !== true || blocker['cleared'] !== false) {
+        throw new Error(`${label} reconciliation evidence contains a non-blocker`);
+      }
+      if (blocker['entity_type'] !== entityType) {
+        throw new Error(`${label} reconciliation entity type mismatch`);
+      }
+      const entityId = assertCanonicalUuid(blocker['entity_id'], `${label} reconciliation entity`).toLowerCase();
+      const reason = blocker['reason'];
+      if (typeof reason !== 'string' || !/^[a-z0-9_]{1,80}$/.test(reason)) {
+        throw new Error(`malformed ${label} reconciliation reason`);
+      }
+      if (blocker['source_operation_id'] !== undefined) {
+        this.assertReconciliationUuid(
+          blocker['source_operation_id'], operationId, `${label} blocker source operation mismatch`,
+        );
+      }
+      if (blocker['restore_operation_id'] !== undefined) {
+        this.assertReconciliationUuid(
+          blocker['restore_operation_id'], restoreOperationId, `${label} blocker restore operation mismatch`,
+        );
+      }
+      if (blocker['manifest_digest'] !== undefined
+        && assertSha256Digest(blocker['manifest_digest']) !== manifestDigest) {
+        throw new Error(`${label} blocker manifest digest mismatch`);
+      }
+      return `${entityType}:${entityId}=${reason}`;
+    });
+  }
+
+  private assertReconciliationUuid(value: unknown, expected: string, message: string): void {
+    if (typeof value !== 'string' || assertCanonicalUuid(value, 'reconciliation binding').toLowerCase()
+      !== expected.toLowerCase()) throw new Error(message);
+  }
+
   private async flushTaskStructureRestore(
     action: QueuedAction,
     plan: NonNullable<TaskPayload['structureRestore']>,
@@ -801,6 +911,12 @@ export class ActionQueueTaskFocusProcessorsService {
         applied: manifest.receipt,
       });
       return this.markRemoteActionSuccess(action.id);
+    }
+    if (result.status === 'reconciliation-pending') {
+      return this.deferTaskStructureReconciliationPending(
+        action, 'structure restore', plan.deletedTaskId, plan.projectId,
+        plan.operationId, manifest.manifestDigest, result,
+      );
     }
     throw new Error(`structure restore rejected: ${result.status}/${result.reason ?? 'unknown'}`);
   }

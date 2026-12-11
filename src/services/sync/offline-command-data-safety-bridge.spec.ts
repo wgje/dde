@@ -86,6 +86,37 @@ describe('offline-command-data-safety-bridge', () => {
     expect(pkg.localData.meta).toEqual(expect.objectContaining({ offlineCommandStore: expect.any(Object) }));
   });
 
+  it.each(['pending', 'rejected'] as const)('exports rejected rows with a %s envelope as evidence only', status => {
+    const source = storeExport();
+    source.commands[0] = { ...source.commands[0]!, status: 'rejected', command: { ...command, status } };
+    const legacyRetry = {
+      id: 'old-queue-id', operationId: command.operationId, type: 'task', operation: 'upsert',
+      data: { id: command.entityId, content: 'queued before rejection' },
+      createdAt: 1, retryCount: 4, sourceUserId: command.ownerUserId, projectId: command.projectId,
+    };
+    const pkg = buildOfflineCommandDataSafetyPackage({
+      storeExport: source,
+      exportedAt: '2026-11-14T00:00:00.000Z',
+      ownerUserId: command.ownerUserId,
+      app: { appVersion: 'test', syncProtocolVersion: 1, deploymentEpoch: 1 },
+      localData: { projects: [{ id: 'project-1' }], tasks: [], connections: [], syncCursors: [] },
+      localState: { retryQueue: [legacyRetry] },
+      syncSnapshot: {
+        syncState: { lastSyncTime: null, pendingCount: 0 }, projectCursors: [],
+        queueCounts: { retryQueue: 0, actionQueue: 0, deadLetters: 0 },
+      },
+    });
+
+    expect(pkg.localState.retryQueue).toEqual([]);
+    expect(pkg.localState.legacyRetryReview).toEqual([expect.objectContaining({ item: legacyRetry })]);
+    expect(pkg.replayLog).toContainEqual(expect.objectContaining({
+      operationId: command.operationId,
+      rpc: expect.objectContaining({ status: 'rejected' }),
+      lww: { decision: 'blocked', reason: 'offline-command-rejected' },
+    }));
+    expect(extractOfflineCommandStoreExportForRestore(pkg)).toEqual(source);
+    expect(validateDataSafetyExportPackage(pkg)).toMatchObject({ valid: true, errors: [] });
+  });
   it('extracts the complete owner-scoped command store for restore', () => {
     const pkg = buildOfflineCommandDataSafetyPackage({
       storeExport: storeExport(),

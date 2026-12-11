@@ -89,6 +89,8 @@ export interface OfflineQuarantineRecord {
 
 export interface OfflineCommandStoreWrite<TCommand = unknown, TProjection = unknown> {
   ownerUserId: string;
+  /** When set, write only if the stored projection still matches this preimage. */
+  expectedProjection?: OfflineProjectionRecord<TProjection> | null;
   projection: Omit<OfflineProjectionRecord<TProjection>, 'key' | 'schemaVersion'> & {
     key?: string;
   };
@@ -110,6 +112,13 @@ export interface OfflineCommandStoreExport<TCommand = unknown, TProjection = unk
   conflictEvidence?: Array<OfflineConflictEvidenceRecord>;
 }
 
+export interface OfflineCommandReplayQuarantineEvidence {
+  readonly reason: string;
+  readonly raw: unknown;
+  readonly quarantinedAt: string;
+  readonly key?: string;
+}
+
 export interface OfflineCommandReplayUpdate {
   readonly ownerUserId: string;
   readonly operationId: string;
@@ -119,6 +128,10 @@ export interface OfflineCommandReplayUpdate {
   readonly rawResponse?: unknown;
   readonly serverUpdatedAt?: string;
   readonly lastSyncTimeEffect?: string;
+  /** Reject the update when the stored command no longer has this status. */
+  readonly expectedStatus?: OfflineCommandStoreCommandStatus;
+  /** Optional quarantine evidence committed atomically with status and audit. */
+  readonly quarantineEvidence?: OfflineCommandReplayQuarantineEvidence;
 }
 
 export interface OfflineCommandStoreOptions {
@@ -130,13 +143,30 @@ export interface OfflineCommandStoreOptions {
   idFactory?: () => string;
 }
 
+export type OfflineCommandLocalCommitResult<TCommand, TProjection> =
+  | { readonly kind: 'written' }
+  | {
+    readonly kind: 'already-recorded';
+    readonly command: OfflineCommandRecord<TCommand>;
+    readonly projection: OfflineProjectionRecord<TProjection> | null;
+  }
+  | {
+    readonly kind: 'projection-changed';
+    readonly projection: OfflineProjectionRecord<TProjection> | null;
+  };
+
 export interface OfflineCommandStore {
   init(): Promise<void>;
   commitLocalChange<TCommand, TProjection>(
     input: OfflineCommandStoreWrite<TCommand, TProjection>,
-  ): Promise<void>;
+  ): Promise<OfflineCommandLocalCommitResult<TCommand, TProjection>>;
   getProjection<TProjection>(ownerUserId: string, key: string): Promise<OfflineProjectionRecord<TProjection> | null>;
   putProjection<TProjection>(record: Omit<OfflineProjectionRecord<TProjection>, 'schemaVersion'>): Promise<void>;
+  updateProjection<TProjection>(
+    ownerUserId: string,
+    key: string,
+    update: ProjectionUpdate<TProjection>,
+  ): Promise<boolean>;
   listProjections<TProjection>(ownerUserId: string): Promise<Array<OfflineProjectionRecord<TProjection>>>;
   listCommands<TCommand>(
     ownerUserId: string,
@@ -149,6 +179,28 @@ export interface OfflineCommandStore {
   listConflictEvidence(ownerUserId: string): Promise<Array<OfflineConflictEvidenceRecord>>;
   exportOwner<TCommand, TProjection>(ownerUserId: string): Promise<OfflineCommandStoreExport<TCommand, TProjection>>;
   restoreOwner<TCommand, TProjection>(payload: OfflineCommandStoreExport<TCommand, TProjection>): Promise<void>;
+}
+
+type ProjectionUpdate<TProjection> = (
+  current: OfflineProjectionRecord<TProjection> | null,
+) => Omit<OfflineProjectionRecord<TProjection>, 'schemaVersion'> | null;
+
+function prepareProjectionUpdate<TProjection>(
+  ownerUserId: string,
+  key: string,
+  current: OfflineProjectionRecord<TProjection> | undefined,
+  update: ProjectionUpdate<TProjection>,
+): OfflineProjectionRecord<TProjection> | null {
+  if (!ownerUserId || !key.startsWith(`${ownerUserId}:projection:`)
+      || (current && current.ownerUserId !== ownerUserId)) {
+    throw new Error('Offline projection owner mismatch');
+  }
+  const next = update(current ?? null);
+  if (!next) return null;
+  if (next.ownerUserId !== ownerUserId || next.key !== key) {
+    throw new Error('Offline projection owner or key mismatch');
+  }
+  return withSchemaVersion(next);
 }
 
 function projectionKey(ownerUserId: string, entityType: string, entityId: string): string {
@@ -189,12 +241,51 @@ function assertOwnerConsistency<TCommand, TProjection>(input: OfflineCommandStor
 }
 
 
+function prepareLocalChange<TCommand, TProjection>(input: OfflineCommandStoreWrite<TCommand, TProjection>) {
+  assertOwnerConsistency(input);
+  const projection = withSchemaVersion({
+    ...input.projection,
+    key: input.projection.key ?? projectionKey(input.ownerUserId, input.projection.entityType, input.projection.entityId),
+  });
+  const command = withSchemaVersion({
+    ...input.command,
+    key: input.command.key ?? commandKey(input.ownerUserId, input.command.operationId),
+  });
+  const audit = withSchemaVersion({
+    ...input.audit,
+    key: input.audit.key ?? auditKey(input.ownerUserId, input.audit.operationId),
+  });
+  const conflictEvidence = (input.conflictEvidence ?? []).map(item => withSchemaVersion({
+    ...item,
+    key: item.key ?? conflictEvidenceKey(input.ownerUserId, item.conflictId),
+  }));
+  return { projection, command, audit, conflictEvidence };
+}
+
 function stableJson(value: unknown): string {
   if (value === undefined) return 'undefined';
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
   if (Array.isArray(value)) return '[' + value.map(stableJson).join(',') + ']';
   const record = value as Record<string, unknown>;
   return '{' + Object.keys(record).sort().map(key => JSON.stringify(key) + ':' + stableJson(record[key])).join(',') + '}';
+}
+
+function projectionMatches<TProjection>(
+  actual: OfflineProjectionRecord<TProjection> | undefined,
+  expected: OfflineProjectionRecord<TProjection> | null,
+): boolean {
+  return expected === null
+    ? actual === undefined
+    : actual !== undefined && stableJson(actual) === stableJson(expected);
+}
+
+function assertStoredProjectionOwner<TProjection>(
+  projection: OfflineProjectionRecord<TProjection> | undefined,
+  ownerUserId: string,
+): void {
+  if (projection && projection.ownerUserId !== ownerUserId) {
+    throw new Error('Offline projection owner mismatch');
+  }
 }
 
 function operationIdentity(value: unknown): string {
@@ -223,6 +314,28 @@ function applyReplayUpdate<TCommand>(
         ...(update.rawResponse === undefined ? {} : { rawResponse: update.rawResponse }) }
     : record.command;
   return { ...record, status: update.status, updatedAt: update.updatedAt ?? now, command: command as TCommand };
+}
+
+function matchesExpectedStatus(
+  record: OfflineCommandRecord<unknown>,
+  update: OfflineCommandReplayUpdate,
+): boolean {
+  return update.expectedStatus === undefined || record.status === update.expectedStatus;
+}
+
+function toReplayQuarantineRecord(
+  update: OfflineCommandReplayUpdate,
+  idFactory: () => string,
+): OfflineQuarantineRecord | null {
+  const evidence = update.quarantineEvidence;
+  if (!evidence) return null;
+  return withSchemaVersion({
+    ownerUserId: update.ownerUserId,
+    reason: evidence.reason,
+    raw: evidence.raw,
+    quarantinedAt: evidence.quarantinedAt,
+    key: evidence.key ?? quarantineKey(update.ownerUserId, idFactory),
+  });
 }
 
 function requestToPromise<T>(request: IDBRequest<T>): Promise<T> {
@@ -281,25 +394,12 @@ export class IndexedDbOfflineCommandStore implements OfflineCommandStore {
     await this.open();
   }
 
-  async commitLocalChange<TCommand, TProjection>(input: OfflineCommandStoreWrite<TCommand, TProjection>): Promise<void> {
+  async commitLocalChange<TCommand, TProjection>(
+    input: OfflineCommandStoreWrite<TCommand, TProjection>,
+  ): Promise<OfflineCommandLocalCommitResult<TCommand, TProjection>> {
     const db = await this.open();
-    assertOwnerConsistency(input);
-    const projection = withSchemaVersion({
-      ...input.projection,
-      key: input.projection.key ?? projectionKey(input.ownerUserId, input.projection.entityType, input.projection.entityId),
-    });
-    const command = withSchemaVersion({
-      ...input.command,
-      key: input.command.key ?? commandKey(input.ownerUserId, input.command.operationId),
-    });
-    const audit = withSchemaVersion({
-      ...input.audit,
-      key: input.audit.key ?? auditKey(input.ownerUserId, input.audit.operationId),
-    });
-    const conflictEvidence = (input.conflictEvidence ?? []).map(item => withSchemaVersion({
-      ...item,
-      key: item.key ?? conflictEvidenceKey(input.ownerUserId, item.conflictId),
-    }));
+    const { projection, command, audit, conflictEvidence } = prepareLocalChange(input);
+    const expectedProjection = input.expectedProjection;
 
     const transaction = db.transaction(
       [
@@ -310,20 +410,50 @@ export class IndexedDbOfflineCommandStore implements OfflineCommandStore {
       ],
       'readwrite',
     );
+    const projectionStore = transaction.objectStore(OFFLINE_COMMAND_STORE_NAMES.projections);
     const commandStore = transaction.objectStore(OFFLINE_COMMAND_STORE_NAMES.commands);
     const commandCheck = commandStore.get(command.key);
+    let result: OfflineCommandLocalCommitResult<TCommand, TProjection> = { kind: 'written' };
     let writeError: unknown;
+    const writeRecords = () => {
+      projectionStore.put(projection);
+      commandStore.put(command);
+      transaction.objectStore(OFFLINE_COMMAND_STORE_NAMES.audits).put(audit);
+      const evidenceStore = transaction.objectStore(OFFLINE_COMMAND_STORE_NAMES.conflictEvidence);
+      conflictEvidence.forEach(item => evidenceStore.put(item));
+    };
     // IndexedDB serializes overlapping readwrite transactions across connections.
-    // Check the identity under that same transaction before replacing any records.
+    // Check command identity and the projection preimage under that same transaction.
     commandCheck.onsuccess = () => {
       try {
         const existingCommand = commandCheck.result as OfflineCommandRecord<TCommand> | undefined;
-        if (existingCommand) assertOperationIdempotent(existingCommand, command);
-        transaction.objectStore(OFFLINE_COMMAND_STORE_NAMES.projections).put(projection);
-        commandStore.put(command);
-        transaction.objectStore(OFFLINE_COMMAND_STORE_NAMES.audits).put(audit);
-        const evidenceStore = transaction.objectStore(OFFLINE_COMMAND_STORE_NAMES.conflictEvidence);
-        conflictEvidence.forEach(item => evidenceStore.put(item));
+        if (existingCommand) {
+          assertOperationIdempotent(existingCommand, command);
+          const storedProjection = projectionStore.get(projection.key);
+          storedProjection.onsuccess = () => {
+            result = { kind: 'already-recorded', command: existingCommand, projection: storedProjection.result ?? null };
+          };
+          return;
+        }
+        if (expectedProjection === undefined) {
+          writeRecords();
+          return;
+        }
+        const projectionCheck = projectionStore.get(projection.key);
+        projectionCheck.onsuccess = () => {
+          try {
+            const currentProjection = projectionCheck.result as OfflineProjectionRecord<TProjection> | undefined;
+            assertStoredProjectionOwner(currentProjection, input.ownerUserId);
+            if (!projectionMatches(currentProjection, expectedProjection)) {
+              result = { kind: 'projection-changed', projection: currentProjection ?? null };
+              return;
+            }
+            writeRecords();
+          } catch (error) {
+            writeError = error;
+            transaction.abort();
+          }
+        };
       } catch (error) {
         writeError = error;
         transaction.abort();
@@ -332,6 +462,7 @@ export class IndexedDbOfflineCommandStore implements OfflineCommandStore {
     await transactionToPromise(transaction).catch(error => {
       throw writeError ?? error;
     });
+    return result;
   }
 
   async getProjection<TProjection>(ownerUserId: string, key: string): Promise<OfflineProjectionRecord<TProjection> | null> {
@@ -363,6 +494,33 @@ export class IndexedDbOfflineCommandStore implements OfflineCommandStore {
     await transactionToPromise(tx);
   }
 
+  async updateProjection<TProjection>(
+    ownerUserId: string,
+    key: string,
+    update: ProjectionUpdate<TProjection>,
+  ): Promise<boolean> {
+    const db = await this.open();
+    const tx = db.transaction(OFFLINE_COMMAND_STORE_NAMES.projections, 'readwrite');
+    const projections = tx.objectStore(OFFLINE_COMMAND_STORE_NAMES.projections);
+    const request = projections.get(key);
+    let applied = false;
+    let writeError: unknown;
+    request.onsuccess = () => {
+      try {
+        const next = prepareProjectionUpdate(ownerUserId, key, request.result, update);
+        if (next) {
+          projections.put(next);
+          applied = true;
+        }
+      } catch (error) {
+        writeError = error;
+        tx.abort();
+      }
+    };
+    await transactionToPromise(tx).catch(error => { throw writeError ?? error; });
+    return applied;
+  }
+
   async listCommands<TCommand>(
     ownerUserId: string,
     status?: OfflineCommandStoreCommandStatus,
@@ -376,29 +534,40 @@ export class IndexedDbOfflineCommandStore implements OfflineCommandStore {
 
   async updateReplayResult<TCommand>(update: OfflineCommandReplayUpdate): Promise<OfflineCommandRecord<TCommand> | null> {
     const db = await this.open();
-    const transaction = db.transaction([OFFLINE_COMMAND_STORE_NAMES.commands, OFFLINE_COMMAND_STORE_NAMES.audits], 'readwrite');
+    const quarantine = toReplayQuarantineRecord(update, this.idFactory);
+    const names: string[] = [OFFLINE_COMMAND_STORE_NAMES.commands, OFFLINE_COMMAND_STORE_NAMES.audits];
+    if (quarantine) names.push(OFFLINE_COMMAND_STORE_NAMES.quarantine);
+    const transaction = db.transaction(names, 'readwrite');
+    const completion = transactionToPromise(transaction);
     const commandStore = transaction.objectStore(OFFLINE_COMMAND_STORE_NAMES.commands);
     const auditStore = transaction.objectStore(OFFLINE_COMMAND_STORE_NAMES.audits);
-    const current = await requestToPromise<OfflineCommandRecord<TCommand> | undefined>(commandStore.get(commandKey(update.ownerUserId, update.operationId)));
-    if (!current || current.ownerUserId !== update.ownerUserId) {
-      await transactionToPromise(transaction);
-      return null;
+    try {
+      const current = await requestToPromise<OfflineCommandRecord<TCommand> | undefined>(commandStore.get(commandKey(update.ownerUserId, update.operationId)));
+      if (!current || current.ownerUserId !== update.ownerUserId || !matchesExpectedStatus(current, update)) {
+        await completion;
+        return null;
+      }
+      const updated = applyReplayUpdate(current, update, this.now());
+      commandStore.put(updated);
+      const audit = await requestToPromise<OfflineAuditRecord | undefined>(auditStore.get(auditKey(update.ownerUserId, update.operationId)));
+      if (audit && audit.ownerUserId === update.ownerUserId) {
+        auditStore.put(withSchemaVersion({
+          ...audit,
+          queueResult: update.status,
+          ...(update.decision === undefined ? {} : { conflictDecision: update.decision, remoteDecision: update.decision }),
+          ...(update.rawResponse === undefined ? {} : { remoteResponse: update.rawResponse }),
+          ...(update.serverUpdatedAt === undefined ? {} : { serverUpdatedAt: update.serverUpdatedAt }),
+          ...(update.lastSyncTimeEffect === undefined ? {} : { lastSyncTimeEffect: update.lastSyncTimeEffect }),
+        }));
+      }
+      if (quarantine) transaction.objectStore(OFFLINE_COMMAND_STORE_NAMES.quarantine).put(quarantine);
+      await completion;
+      return updated;
+    } catch (error) {
+      try { transaction.abort(); } catch { /* IndexedDB may have already aborted. */ }
+      await completion.catch(() => undefined);
+      throw error;
     }
-    const updated = applyReplayUpdate(current, update, this.now());
-    commandStore.put(updated);
-    const audit = await requestToPromise<OfflineAuditRecord | undefined>(auditStore.get(auditKey(update.ownerUserId, update.operationId)));
-    if (audit && audit.ownerUserId === update.ownerUserId) {
-      auditStore.put(withSchemaVersion({
-        ...audit,
-        queueResult: update.status,
-        ...(update.decision === undefined ? {} : { conflictDecision: update.decision, remoteDecision: update.decision }),
-        ...(update.rawResponse === undefined ? {} : { remoteResponse: update.rawResponse }),
-        ...(update.serverUpdatedAt === undefined ? {} : { serverUpdatedAt: update.serverUpdatedAt }),
-        ...(update.lastSyncTimeEffect === undefined ? {} : { lastSyncTimeEffect: update.lastSyncTimeEffect }),
-      }));
-    }
-    await transactionToPromise(transaction);
-    return updated;
   }
 
   async getAudit(ownerUserId: string, operationId: string): Promise<OfflineAuditRecord | null> {
@@ -551,27 +720,29 @@ export class LocalStorageOfflineCommandStore implements OfflineCommandStore {
 
   async commitLocalChange<TCommand, TProjection>(
     input: OfflineCommandStoreWrite<TCommand, TProjection>,
-  ): Promise<void> {
-    assertOwnerConsistency(input);
+  ): Promise<OfflineCommandLocalCommitResult<TCommand, TProjection>> {
+    const { projection, command, audit, conflictEvidence } = prepareLocalChange(input);
+    const expectedProjection = input.expectedProjection;
     const envelope = this.readEnvelope();
-    const projection = withSchemaVersion({
-      ...input.projection,
-      key: input.projection.key ?? projectionKey(input.ownerUserId, input.projection.entityType, input.projection.entityId),
-    });
-    const command = withSchemaVersion({
-      ...input.command,
-      key: input.command.key ?? commandKey(input.ownerUserId, input.command.operationId),
-    });
-    const audit = withSchemaVersion({
-      ...input.audit,
-      key: input.audit.key ?? auditKey(input.ownerUserId, input.audit.operationId),
-    });
-    const conflictEvidence = (input.conflictEvidence ?? []).map(item => withSchemaVersion({
-      ...item,
-      key: item.key ?? conflictEvidenceKey(input.ownerUserId, item.conflictId),
-    }));
     const existingCommand = envelope.commands.find(item => item.key === command.key);
-    if (existingCommand) assertOperationIdempotent(existingCommand, command);
+    if (existingCommand) {
+      assertOperationIdempotent(existingCommand, command);
+      const storedProjection = envelope.projections.find(item => item.key === projection.key);
+      return {
+        kind: 'already-recorded',
+        command: existingCommand as OfflineCommandRecord<TCommand>,
+        projection: (storedProjection as OfflineProjectionRecord<TProjection> | undefined) ?? null,
+      };
+    }
+    const currentProjection = (
+      envelope.projections.find(item => item.key === projection.key) as OfflineProjectionRecord<TProjection> | undefined
+    );
+    if (expectedProjection !== undefined) {
+      assertStoredProjectionOwner(currentProjection, input.ownerUserId);
+      if (!projectionMatches(currentProjection, expectedProjection)) {
+        return { kind: 'projection-changed', projection: currentProjection ?? null };
+      }
+    }
     envelope.projections = envelope.projections.filter(item => item.key !== projection.key);
     envelope.commands = envelope.commands.filter(item => item.key !== command.key);
     envelope.audits = envelope.audits.filter(item => item.key !== audit.key);
@@ -583,6 +754,7 @@ export class LocalStorageOfflineCommandStore implements OfflineCommandStore {
       envelope.conflictEvidence.push(item);
     });
     this.writeEnvelope(envelope);
+    return { kind: 'written' };
   }
 
   async getProjection<TProjection>(ownerUserId: string, key: string): Promise<OfflineProjectionRecord<TProjection> | null> {
@@ -604,6 +776,22 @@ export class LocalStorageOfflineCommandStore implements OfflineCommandStore {
     this.writeEnvelope(envelope);
   }
 
+  async updateProjection<TProjection>(
+    ownerUserId: string,
+    key: string,
+    update: ProjectionUpdate<TProjection>,
+  ): Promise<boolean> {
+    const envelope = this.readEnvelope();
+    const index = envelope.projections.findIndex(item => item.key === key);
+    const current = envelope.projections[index] as OfflineProjectionRecord<TProjection> | undefined;
+    const next = prepareProjectionUpdate(ownerUserId, key, current, update);
+    if (!next) return false;
+    if (index < 0) envelope.projections.push(next);
+    else envelope.projections[index] = next;
+    this.writeEnvelope(envelope);
+    return true;
+  }
+
   async listCommands<TCommand>(ownerUserId: string, status?: OfflineCommandStoreCommandStatus): Promise<Array<OfflineCommandRecord<TCommand>>> {
     const envelope = this.readEnvelope();
     return envelope.commands.filter(item => item.ownerUserId === ownerUserId && (!status || item.status === status)) as Array<OfflineCommandRecord<TCommand>>;
@@ -613,17 +801,27 @@ export class LocalStorageOfflineCommandStore implements OfflineCommandStore {
     const envelope = this.readEnvelope();
     const index = envelope.commands.findIndex(item => item.ownerUserId === update.ownerUserId && item.operationId === update.operationId);
     if (index < 0) return null;
-    const updated = applyReplayUpdate(envelope.commands[index] as OfflineCommandRecord<TCommand>, update, this.now());
-    envelope.commands[index] = updated as OfflineCommandRecord<unknown>;
-    const audit = envelope.audits.find(item => item.ownerUserId === update.ownerUserId && item.operationId === update.operationId);
-    if (audit) {
-      audit.queueResult = update.status;
-      if (update.decision !== undefined) { audit.conflictDecision = update.decision; audit.remoteDecision = update.decision; }
-      if (update.rawResponse !== undefined) audit.remoteResponse = update.rawResponse;
-      if (update.serverUpdatedAt !== undefined) audit.serverUpdatedAt = update.serverUpdatedAt;
-      if (update.lastSyncTimeEffect !== undefined) audit.lastSyncTimeEffect = update.lastSyncTimeEffect;
-    }
-    this.writeEnvelope(envelope);
+    const current = envelope.commands[index] as OfflineCommandRecord<TCommand>;
+    if (current.ownerUserId !== update.ownerUserId || !matchesExpectedStatus(current, update)) return null;
+    const updated = applyReplayUpdate(current, update, this.now());
+    const quarantine = toReplayQuarantineRecord(update, this.idFactory);
+    const commands = envelope.commands.slice();
+    commands[index] = updated as OfflineCommandRecord<unknown>;
+    const audits = envelope.audits.map(audit => {
+      if (audit.ownerUserId !== update.ownerUserId || audit.operationId !== update.operationId) return audit;
+      return {
+        ...audit,
+        queueResult: update.status,
+        ...(update.decision === undefined ? {} : { conflictDecision: update.decision, remoteDecision: update.decision }),
+        ...(update.rawResponse === undefined ? {} : { remoteResponse: update.rawResponse }),
+        ...(update.serverUpdatedAt === undefined ? {} : { serverUpdatedAt: update.serverUpdatedAt }),
+        ...(update.lastSyncTimeEffect === undefined ? {} : { lastSyncTimeEffect: update.lastSyncTimeEffect }),
+      };
+    });
+    const quarantineRecords = quarantine
+      ? [...envelope.quarantine.filter(item => item.key !== quarantine.key), quarantine]
+      : envelope.quarantine;
+    this.writeEnvelope({ ...envelope, commands, audits, quarantine: quarantineRecords });
     return updated;
   }
 

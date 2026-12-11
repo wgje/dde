@@ -670,8 +670,14 @@ const REVIEWED_DEFINITION_ONLY_DO_STATEMENT_SHA256 = new Set([
   'ec0a3879962b14d531d7b94c6785f6db82ab264eed923d754082213ca672116a',
   // 20261207120000: exact policy-only InitPlan DO; no CREATE/DROP/ALTER FUNCTION.
   'a2373cbd24c8454b3e5c708ec96495f39124b45786451a388b14cdae043048aa',
+  // 20261208101500: exact EXECUTE ACL changes for already-present trigger functions.
+  'e0f02d1fc1865506cf81c8a48190ade5f8da5d23baa02c167d90b14a74c62e24',
+  // 20261208120000: exact private task-upsert patch; signature, owner and ACL are verified.
+  '8fb7259da51e5f0ba98389f9c2c2b280c0d67f0fa60fbf2e0e9d4a6d2b7fc75b',
   // 20261211010000: exact preimage-guarded connection helper patch; target name and postimage are pinned.
   '6668ebe0b03f89c64d6c11f639e549ccb620069af284d8e45be232e29990c7f9',
+  // 20261211051732: exact private hook setup; public declarations retain their signatures.
+  'c8e91ca59d46c71aa2830caf5acaab31863475fe53ca0610210051cde1b32a12',
   // 20261211030000: pinned connection argument replacement in the offline domain trigger.
   'ee4a7f8d278a18a24472b1a9071d922a6a935b1853d667404f72112a4e77a355',
 ]);

@@ -245,8 +245,8 @@ function main() {
     report.freshInitUnsafeViewPrivileges,
     [],
   );
-  expectCount(errors, 'production RPC reference sites', rpcReport.references.length, 45);
-  expectCount(errors, 'production RPC function names', rpcReport.rpcNames.length, 43);
+  expectCount(errors, 'production RPC reference sites', rpcReport.references.length, 46);
+  expectCount(errors, 'production RPC function names', rpcReport.rpcNames.length, 44);
   expectList(
     errors,
     'unresolved production RPC reference sites',

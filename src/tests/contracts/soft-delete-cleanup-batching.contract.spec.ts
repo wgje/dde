@@ -42,9 +42,23 @@ function expectAttachmentAwareSoftDeleteCleanup(taskCleanup: string): void {
   expect(taskCleanup).toContain(
     'from public.tasks as tasks join public.projects as projects on projects.id = tasks.project_id',
   );
-  expect(taskCleanup).toContain(
-    "where tasks.deleted_at is not null and tasks.deleted_at < now() - interval '30 days' order by tasks.deleted_at asc, tasks.id asc limit v_batch_size for update of tasks skip locked",
-  );
+  const candidateLimit = taskCleanup.indexOf('limit v_batch_size');
+  const candidateSql = taskCleanup.slice(0, candidateLimit);
+  expect(candidateSql).toContain("where tasks.deleted_at is not null and tasks.deleted_at < now() - interval '30 days'");
+  expect(candidateSql).toContain('order by tasks.deleted_at asc, tasks.id asc');
+  expect(candidateLimit).toBeGreaterThan(0);
+  expect(taskCleanup).toContain('for update of tasks skip locked');
+  if (taskCleanup.includes('public.attachment_object_restore_holds')) {
+    const tryLock = taskCleanup.indexOf('pg_try_advisory_xact_lock(');
+    const rowLock = taskCleanup.indexOf('for update of tasks skip locked');
+    const attachmentMutation = taskCleanup.indexOf('set attachments = null');
+    expect(candidateSql).toContain('and not exists ( select 1 from public.attachment_object_restore_holds');
+    expect(tryLock).toBeGreaterThan(candidateLimit);
+    expect(rowLock).toBeGreaterThan(tryLock);
+    expect(taskCleanup.slice(rowLock, attachmentMutation)).toContain('if v_has_hold then continue;');
+  } else {
+    expect(taskCleanup).toContain('limit v_batch_size for update of tasks skip locked');
+  }
   expect(taskCleanup).toContain('public.attachment_object_paths(');
   expect(taskCleanup).toContain('pg_advisory_xact_lock(');
   expect(taskCleanup).toContain("'nanoflow:attachment:attachments:' || attachment_path");
@@ -100,7 +114,10 @@ function expectBoundedSoftDeleteCleanup(sql: string): void {
   expect(connectionCleanup).toContain("security definer set search_path = ''");
   expect(connectionCleanup).toContain('v_batch_size constant integer := 5000;');
   expect(connectionCleanup).toContain(
-    "from public.connections as connections where connections.deleted_at is not null and connections.deleted_at < now() - interval '30 days' order by connections.deleted_at asc, connections.id asc limit v_batch_size for update of connections skip locked",
+    "from public.connections as connections where connections.deleted_at is not null and connections.deleted_at < now() - interval '30 days'",
+  );
+  expect(connectionCleanup).toContain(
+    'order by connections.deleted_at asc, connections.id asc limit v_batch_size for update of connections skip locked',
   );
   expectTombstoneBeforeDelete(connectionCleanup, 'connection_tombstones', 'connections');
 
@@ -126,6 +143,17 @@ describe('soft-delete physical cleanup batching', () => {
   it('keeps fresh-init aligned with the stable retention indexes', () => {
     const sql = read(initPath);
     expectBoundedSoftDeleteCleanup(sql);
+
+    const taskCleanup = functionDefinition(sql, 'create or replace function public.cleanup_old_deleted_tasks()');
+    const admission = 'not public.task_structure_has_retention_claim(tasks.project_id, tasks.id)';
+    expect(taskCleanup.indexOf(admission)).toBeGreaterThan(0);
+    expect(taskCleanup.indexOf(admission)).toBeLessThan(taskCleanup.indexOf('limit v_batch_size'));
+    expect(taskCleanup).toContain('if not found or public.task_structure_has_retention_claim(task_record.project_id, task_record.task_id) then continue;');
+
+    const connectionCleanup = functionDefinition(sql, 'create or replace function public.cleanup_old_deleted_connections()');
+    const filter = "and not exists ( select 1 from public.task_structure_lifecycle_claims c where c.entity_type = 'connection' and c.entity_id = connections.id and c.project_id = connections.project_id )";
+    expect(connectionCleanup.indexOf(filter)).toBeGreaterThan(0);
+    expect(connectionCleanup.indexOf(filter)).toBeLessThan(connectionCleanup.indexOf('limit v_batch_size'));
 
     const normalized = normalize(sql);
     expect(normalized).toContain(

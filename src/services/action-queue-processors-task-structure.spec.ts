@@ -1,6 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { QueueProcessorContext } from './action-queue-processing.types';
 import {
+  buildFailedActionRetryQueue,
+  createFailedActionSettlement,
+} from './action-queue-owner-storage-failed-settlement.helpers';
+import { classifyQueueRetryError, type QueueRetryError } from './action-queue-storage.helpers';
+import type { QueuedAction as PersistedQueuedAction } from './action-queue.types';
+import {
   getProcessor,
   mockActionQueueService,
   mockAuthService,
@@ -98,6 +104,53 @@ const restoreReceiptRaw = {
   restored_count: 1, connection_count: 1, restored_connection_count: 1, connection_ids: [connectionId],
   members: [{ task_id: parentId, restored_revision: '2' }],
 };
+
+function reconciliationBlocker(entityType: 'task' | 'connection', entityId: string, reason: string) {
+  return {
+    required: true, cleared: false, reason, entity_type: entityType, entity_id: entityId,
+    source_operation_id: forwardOperationId, restore_operation_id: restoreOperationId,
+    manifest_digest: manifestDigest, must_not_escape: 'server-discard-this-field',
+  };
+}
+
+function reconciliationPendingRaw(includeConnection = true) {
+  return {
+    status: 'reconciliation-pending', reason: 'dedicated_projection_reconciliation_pending',
+    operation_id: forwardOperationId, restore_operation_id: restoreOperationId, project_id: projectId,
+    reconciliation: {
+      tasks: [
+        reconciliationBlocker('task', parentId, 'projection_tombstone_operation_mismatch'),
+        reconciliationBlocker('task', rootId, 'projection_lifecycle_clock_invalid'),
+        reconciliationBlocker('task', '00000000-0000-4000-8000-000000000004', 'projection_lifecycle_clock_exhausted'),
+      ],
+      connections: includeConnection
+        ? [reconciliationBlocker('connection', connectionId, 'projection_tombstone_missing')]
+        : [],
+    },
+  };
+}
+
+function deferredError(result: unknown): QueueRetryError {
+  if (!result || typeof result !== 'object' || (result as { outcome?: unknown }).outcome !== 'defer-retry') {
+    throw new Error('expected deferred queue result');
+  }
+  return (result as { error: QueueRetryError }).error;
+}
+
+const invalidReconciliationCases: Array<[
+  string,
+  (raw: ReturnType<typeof reconciliationPendingRaw>) => void,
+  RegExp,
+]> = [
+  ['non-blocker evidence', raw => { raw.reconciliation.tasks[0].required = false; }, /contains a non-blocker/],
+  ['empty blocker evidence', raw => {
+    raw.reconciliation.tasks = [];
+    raw.reconciliation.connections = [];
+  }, /evidence has no blocker/],
+  ['unbound blocker source', raw => {
+    raw.reconciliation.tasks[0].source_operation_id = rootId;
+  }, /blocker source operation mismatch/],
+];
 
 function taskOnlyAction() {
   return {
@@ -284,6 +337,88 @@ describe('task structural queue processors', () => {
     expect(mockActionQueueService.markActionSyncedRemotely).not.toHaveBeenCalled();
   });
 
+  it('defers a full structure restore until reconciliation proof and keeps the same operation retryable', async () => {
+    const action = restoreAction();
+    mockSyncService.getTaskStructureOperation.mockResolvedValue({ status: 'ok', raw: restoreManifestRaw });
+    mockSyncService.restoreTaskStructureOperation
+      .mockResolvedValueOnce({
+        status: 'reconciliation-pending', reason: 'dedicated_projection_reconciliation_pending',
+        raw: reconciliationPendingRaw(),
+      })
+      .mockResolvedValueOnce({ status: 'applied', raw: restoreReceiptRaw });
+
+    const first = await getProcessor('task:update')(action, context());
+    const error = deferredError(first);
+    expect(classifyQueueRetryError(error)).toBe('deferred');
+    expect(error).toMatchObject({
+      code: 'SYNC_TASK_STRUCTURE_RECONCILIATION_PENDING',
+      details: {
+        reason: 'sync-replay-reconciliation-pending',
+        deferred: true,
+        retryable: true,
+        operationId: restoreOperationId,
+        sourceOperationId: forwardOperationId,
+        restoreOperationId,
+        rpcReason: 'dedicated_projection_reconciliation_pending',
+        structureReconciliationReason: 'dedicated_projection_reconciliation_pending',
+      },
+    });
+    expect(error.details?.['reconciliationSummary']).toContain('4 blocker(s)');
+    expect(error.message).toContain('projection_tombstone_operation_mismatch');
+    expect(error.message).toContain('projection_lifecycle_clock_exhausted');
+    expect(error.message).not.toContain(connectionId);
+    expect(error.message).not.toContain('server-discard-this-field');
+    const exhaustedBudget = {
+      ...action, id: 'restore-action', operationId: restoreOperationId, retryCount: 999,
+    } as unknown as PersistedQueuedAction;
+    const settlement = createFailedActionSettlement(exhaustedBudget, error);
+    expect(settlement).toMatchObject({ errorType: 'deferred', shouldDeadLetter: false });
+    const [retried] = buildFailedActionRetryQueue([exhaustedBudget], exhaustedBudget.id, settlement);
+    expect(retried).toMatchObject({
+      id: exhaustedBudget.id,
+      operationId: exhaustedBudget.operationId,
+      retryCount: 999,
+      errorType: 'deferred',
+      lastError: expect.stringContaining('4 blocker(s)'),
+    });
+    expect(mockActionQueueService.markActionSyncedRemotely).not.toHaveBeenCalled();
+    expect(mockSyncService.pushTask).not.toHaveBeenCalled();
+
+    await expect(getProcessor('task:update')(action, context())).resolves.toBe(true);
+    expect(mockSyncService.restoreTaskStructureOperation).toHaveBeenCalledTimes(2);
+    expect(mockActionQueueService.markActionSyncedRemotely).toHaveBeenCalledOnce();
+    expect(mockSyncService.pushTask).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['project', { project_id: rootId }, /reconciliation project mismatch/],
+    ['manifest operation', { operation_id: rootId }, /reconciliation operation mismatch/],
+    ['restore operation', { restore_operation_id: forwardOperationId }, /reconciliation restore operation mismatch/],
+  ])('rejects a reconciliation-pending response with mismatched %s binding', async (_label, override, message) => {
+    mockSyncService.getTaskStructureOperation.mockResolvedValueOnce({ status: 'ok', raw: restoreManifestRaw });
+    mockSyncService.restoreTaskStructureOperation.mockResolvedValueOnce({
+      status: 'reconciliation-pending', reason: 'dedicated_projection_reconciliation_pending',
+      raw: { ...reconciliationPendingRaw(), ...override },
+    });
+    await expect(getProcessor('task:update')(restoreAction(), context())).rejects.toThrow(message);
+    expect(mockActionQueueService.deferRetry).not.toHaveBeenCalled();
+    expect(mockActionQueueService.markActionSyncedRemotely).not.toHaveBeenCalled();
+  });
+
+  it.each(invalidReconciliationCases)('rejects %s instead of deferring a false pending receipt', async (
+    _label, mutate, message,
+  ) => {
+    const raw = reconciliationPendingRaw();
+    mutate(raw);
+    mockSyncService.getTaskStructureOperation.mockResolvedValueOnce({ status: 'ok', raw: restoreManifestRaw });
+    mockSyncService.restoreTaskStructureOperation.mockResolvedValueOnce({
+      status: 'reconciliation-pending', reason: 'dedicated_projection_reconciliation_pending', raw,
+    });
+    await expect(getProcessor('task:update')(restoreAction(), context())).rejects.toThrow(message);
+    expect(mockActionQueueService.deferRetry).not.toHaveBeenCalled();
+    expect(mockActionQueueService.markActionSyncedRemotely).not.toHaveBeenCalled();
+  });
+
   it('task:update with structureRestore uses the exact manifest restore RPC', async () => {
     mockSyncService.getTaskStructureOperation.mockResolvedValueOnce({ status: 'ok', raw: restoreManifestRaw });
     mockSyncService.restoreTaskStructureOperation.mockResolvedValueOnce({
@@ -296,6 +431,39 @@ describe('task structural queue processors', () => {
       operation_id: forwardOperationId, restore_operation_id: restoreOperationId,
       manifest_digest: manifestDigest,
     }, expect.any(AbortSignal));
+    expect(mockSyncService.pushTask).not.toHaveBeenCalled();
+  });
+
+  it('defers a task-only restore until reconciliation proof and settles only after same-operation success', async () => {
+    const action = taskOnlyAction();
+    mockSyncService.getTaskStructureOperation.mockResolvedValue({
+      status: 'ok', raw: { ...restoreManifestRaw, deleted_task_id: parentId },
+    });
+    mockSyncService.restoreTaskOnly
+      .mockResolvedValueOnce({
+        status: 'reconciliation-pending', reason: 'dedicated_projection_reconciliation_pending',
+        raw: reconciliationPendingRaw(false),
+      })
+      .mockResolvedValueOnce({ status: 'applied', raw: taskOnlyReceiptRaw });
+
+    const first = await getProcessor('task:update')(action, context());
+    const error = deferredError(first);
+    expect(classifyQueueRetryError(error)).toBe('deferred');
+    expect(error).toMatchObject({
+      code: 'SYNC_TASK_STRUCTURE_RECONCILIATION_PENDING',
+      details: {
+        operationId: restoreOperationId,
+        sourceOperationId: forwardOperationId,
+        restoreOperationId,
+        rpcReason: 'dedicated_projection_reconciliation_pending',
+      },
+    });
+    expect(mockActionQueueService.markActionSyncedRemotely).not.toHaveBeenCalled();
+    expect(mockSyncService.pushTask).not.toHaveBeenCalled();
+
+    await expect(getProcessor('task:update')(action, context())).resolves.toBe(true);
+    expect(mockSyncService.restoreTaskOnly).toHaveBeenCalledTimes(2);
+    expect(mockActionQueueService.markActionSyncedRemotely).toHaveBeenCalledOnce();
     expect(mockSyncService.pushTask).not.toHaveBeenCalled();
   });
 

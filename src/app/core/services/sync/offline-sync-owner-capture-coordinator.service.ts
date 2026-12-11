@@ -65,10 +65,11 @@ export class OfflineSyncOwnerCaptureCoordinatorService {
       requiredCapabilities: OFFLINE_SYNC_REMOTE_CAPABILITIES,
       protocolProbe: () => this.syncRpc.checkProtocol(),
       capturePendingLegacyCommands: (ownerUserId, store) => this.capturePendingLegacyCommands(ownerUserId, store),
-      pullProjections: (ownerUserId, store) => pullAndApplyOfflineSyncProjections({
+      pullProjections: (ownerUserId, store, isCurrentOwner) => pullAndApplyOfflineSyncProjections({
         ownerUserId,
         store,
         transport: createOfflineSyncProjectionRpcTransport(this.syncRpc),
+        isCurrentOwner,
       }).then(() => undefined),
       replayPendingCommands: async (ownerUserId, store) => {
         const handler = this.retryQueue.getOperationHandler();

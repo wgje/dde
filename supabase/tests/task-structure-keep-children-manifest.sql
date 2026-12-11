@@ -378,12 +378,22 @@ BEGIN
   INTO v_structure_before
   FROM public.tasks
   WHERE id IN (SELECT task_id FROM public.task_structure_operation_members WHERE operation_id = v_drift_operation);
+  INSERT INTO public.sync_command_projection(user_id, entity_type, entity_id, fields, field_versions, tombstone)
+  VALUES (v_owner, 'task', v_grandchild, '{}'::jsonb, '{}'::jsonb,
+    jsonb_build_object('physicalMs', 1, 'logical', 0, 'deviceId', 'synthetic', 'operationId', v_drift_operation));
   v_result := public.sync_restore_task_structure_operation_v1(jsonb_build_object(
     'operation_id', v_drift_operation, 'restore_operation_id', gen_random_uuid(),
     'manifest_digest', v_result->>'manifest_digest'
   ));
   IF v_result->>'status' <> 'rejected' OR v_result->>'reason' <> 'member_revision_or_postimage_mismatch' THEN
     RAISE EXCEPTION 'postimage drift restore not rejected: %', v_result;
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM public.sync_command_projection
+    WHERE user_id = v_owner AND entity_type = 'task' AND entity_id = v_grandchild
+      AND tombstone->>'operationId' = v_drift_operation::text
+  ) THEN
+    RAISE EXCEPTION 'failed restore changed projection tombstone';
   END IF;
   IF (SELECT COALESCE(jsonb_agg(jsonb_build_object(
     'id', id, 'parent_id', parent_id, 'stage', stage, 'order', "order", 'rank', rank,
@@ -643,37 +653,46 @@ BEGIN
   END IF;
   v_manifest_digest := v_result->>'manifest_digest';
 
-  PERFORM set_config('request.jwt.claim.sub', v_owner::text, true);
-  UPDATE public.projects SET owner_id = v_new_owner WHERE id = v_project;
+  BEGIN
+    UPDATE public.projects SET owner_id = v_new_owner WHERE id = v_project;
+    RAISE EXCEPTION 'claimed project owner transfer must be rejected';
+  EXCEPTION WHEN SQLSTATE 'P0001' THEN
+    IF SQLERRM <> 'task_structure_owner_transfer_pending' THEN RAISE; END IF;
+  END;
+  IF NOT EXISTS (SELECT 1 FROM public.projects WHERE id = v_project AND owner_id = v_owner) THEN
+    RAISE EXCEPTION 'owner transfer denial changed the project owner';
+  END IF;
+  PERFORM set_config('request.jwt.claim.sub', v_new_owner::text, true);
+  PERFORM set_config('request.jwt.claims', jsonb_build_object('sub', v_new_owner, 'role', 'authenticated')::text, true);
   SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id) INTO v_tasks_before FROM public.tasks t WHERE t.project_id = v_project;
   SELECT to_jsonb(m) INTO v_manifest_before FROM public.task_structure_operation_manifests m WHERE m.operation_id = v_operation;
 
   v_result := public.sync_apply_task_structure_keep_children_v1(v_apply_payload);
   IF v_result->>'status' <> 'unauthorized' OR v_result->>'reason' <> 'project_not_owned_or_deleted' THEN
-    RAISE EXCEPTION 'old-owner replay was not denied: %', v_result;
+    RAISE EXCEPTION 'non-owner replay was not denied: %', v_result;
   END IF;
   v_result := public.sync_restore_task_structure_operation_v1(jsonb_build_object(
     'operation_id', v_operation, 'restore_operation_id', v_restore_operation,
     'manifest_digest', v_manifest_digest
   ));
-  IF v_result->>'status' <> 'unauthorized' OR v_result->>'reason' <> 'project_not_owned_or_deleted' THEN
-    RAISE EXCEPTION 'old-owner restore was not denied: %', v_result;
+  IF v_result->>'status' <> 'unauthorized' OR v_result->>'reason' <> 'manifest_not_owned' THEN
+    RAISE EXCEPTION 'non-owner restore was not denied: %', v_result;
   END IF;
   v_result := public.sync_read_task_structure_members_v1(jsonb_build_object(
     'project_id', v_project, 'task_ids', jsonb_build_array(v_parent)
   ));
   IF v_result->>'status' <> 'unauthorized' OR v_result->>'reason' <> 'project_not_owned_or_deleted' THEN
-    RAISE EXCEPTION 'old-owner read was not denied: %', v_result;
+    RAISE EXCEPTION 'non-owner read was not denied: %', v_result;
   END IF;
   v_result := public.sync_get_task_structure_operation_v1(jsonb_build_object('operation_id', v_operation));
-  IF v_result->>'status' <> 'unauthorized' OR v_result->>'reason' <> 'project_not_owned_or_deleted' THEN
-    RAISE EXCEPTION 'old-owner manifest read was not denied: %', v_result;
+  IF v_result->>'status' <> 'unauthorized' OR v_result->>'reason' <> 'manifest_not_owned' THEN
+    RAISE EXCEPTION 'non-owner manifest read was not denied: %', v_result;
   END IF;
   v_result := public.sync_get_task_structure_operation_for_task_v1(jsonb_build_object(
     'project_id', v_project, 'deleted_task_id', v_parent
   ));
   IF v_result->>'status' <> 'unauthorized' OR v_result->>'reason' <> 'project_not_owned_or_deleted' THEN
-    RAISE EXCEPTION 'old-owner task lookup was not denied: %', v_result;
+    RAISE EXCEPTION 'non-owner task lookup was not denied: %', v_result;
   END IF;
 
   SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id) INTO v_tasks_after FROM public.tasks t WHERE t.project_id = v_project;
@@ -682,7 +701,9 @@ BEGIN
     RAISE EXCEPTION 'owner-transfer denial wrote task or manifest state';
   END IF;
 
-  UPDATE public.projects SET owner_id = v_owner, deleted_at = now() WHERE id = v_project;
+  PERFORM set_config('request.jwt.claim.sub', v_owner::text, true);
+  PERFORM set_config('request.jwt.claims', jsonb_build_object('sub', v_owner, 'role', 'authenticated')::text, true);
+  UPDATE public.projects SET deleted_at = now() WHERE id = v_project;
   SELECT jsonb_agg(to_jsonb(t) ORDER BY t.id) INTO v_tasks_before FROM public.tasks t WHERE t.project_id = v_project;
   SELECT to_jsonb(m) INTO v_manifest_before FROM public.task_structure_operation_manifests m WHERE m.operation_id = v_operation;
 
@@ -955,19 +976,25 @@ BEGIN
     'connections', jsonb_build_array(jsonb_build_object('connection_id', v_drift_connection))
   ));
   v_manifest_digest := v_result->>'manifest_digest';
-  UPDATE public.connections SET title = 'later title' WHERE id = v_drift_connection;
+  BEGIN
+    UPDATE public.connections SET title = 'later title' WHERE id = v_drift_connection;
+    RAISE EXCEPTION 'generic change must not consume a claimed connection';
+  EXCEPTION WHEN SQLSTATE 'P0001' THEN
+    IF SQLERRM <> 'connection_structure_restore_pending' THEN RAISE; END IF;
+  END;
+  IF EXISTS (SELECT 1 FROM public.connections WHERE id = v_drift_connection AND title = 'later title')
+     OR (SELECT deleted_at FROM public.tasks WHERE id = v_drift_parent) IS NULL THEN
+    RAISE EXCEPTION 'rejected connection edit changed domain state';
+  END IF;
   v_result := public.sync_restore_task_structure_operation_v1(jsonb_build_object(
     'operation_id', v_drift_operation, 'restore_operation_id', v_drift_restore,
     'manifest_digest', v_manifest_digest
   ));
-  IF v_result->>'status' <> 'rejected' OR v_result->>'reason' <> 'connection_postimage_mismatch' THEN
-    RAISE EXCEPTION 'connection drift was not refused: %', v_result;
+  IF v_result->>'status' IS DISTINCT FROM 'applied'
+     OR NOT EXISTS (SELECT 1 FROM public.connections WHERE id = v_drift_connection AND deleted_at IS NULL) THEN
+    RAISE EXCEPTION 'claimed connection did not remain restorable: %', v_result;
   END IF;
-  IF (SELECT title FROM public.connections WHERE id = v_drift_connection) <> 'later title'
-    OR (SELECT deleted_at FROM public.tasks WHERE id = v_drift_parent) IS NULL THEN
-    RAISE EXCEPTION 'connection drift restore wrote partial state';
-  END IF;
-  RAISE NOTICE 'PASS: connection drift refuses restore with zero writes';
+  RAISE NOTICE 'PASS: generic connection edit rejected and original connection restored';
 
   -- New active connections under the deleted parent block restore.
   INSERT INTO public.tasks(id, project_id, parent_id, title, content, stage, "order", rank, x, y, short_id, parking_meta) VALUES
@@ -1002,4 +1029,159 @@ BEGIN
   RAISE NOTICE 'PASS: external connection blocks restore';
 END;
 $connection_parity$;
+ROLLBACK;
+
+-- Dedicated lifecycle claims, generic fences, and exact projection reconciliation.
+BEGIN;
+SET LOCAL statement_timeout = '60s';
+
+CREATE FUNCTION pg_temp.claim_member(
+  p_task_id uuid, p_revision bigint, p_pre_parent uuid, p_pre_stage integer, p_pre_order integer,
+  p_pre_rank numeric, p_pre_x numeric, p_pre_y numeric, p_pre_short text, p_pre_deleted timestamptz,
+  p_pre_parking jsonb, p_post_parent uuid, p_post_stage integer, p_post_order integer, p_post_rank numeric,
+  p_post_x numeric, p_post_y numeric, p_post_short text, p_post_deleted timestamptz, p_post_parking jsonb
+) RETURNS jsonb LANGUAGE sql IMMUTABLE AS $function$
+  SELECT jsonb_build_object(
+    'task_id', p_task_id, 'expected_pre_revision', p_revision::text,
+    'parent_id', p_pre_parent, 'stage', p_pre_stage, 'order', p_pre_order,
+    'rank', p_pre_rank, 'x', p_pre_x, 'y', p_pre_y, 'short_id', p_pre_short,
+    'deleted_at', p_pre_deleted, 'parking_meta', p_pre_parking,
+    'post_parent_id', p_post_parent, 'post_stage', p_post_stage,
+    'post_order', p_post_order, 'post_rank', p_post_rank,
+    'post_x', p_post_x, 'post_y', p_post_y, 'post_short_id', p_post_short,
+    'post_deleted_at', p_post_deleted, 'post_parking_meta', p_post_parking
+  );
+$function$;
+
+CREATE FUNCTION pg_temp.claim_members_for_project(
+  p_project uuid, p_root uuid, p_parent uuid, p_child uuid, p_deleted_at timestamptz
+) RETURNS jsonb LANGUAGE sql STABLE AS $function$
+  WITH p AS (SELECT * FROM public.tasks WHERE id=p_parent AND project_id=p_project),
+       c AS (SELECT * FROM public.tasks WHERE id=p_child AND project_id=p_project),
+       g AS (SELECT t.* FROM public.tasks t JOIN p ON t.id=p.parent_id AND t.project_id=p_project)
+  SELECT jsonb_build_array(
+    pg_temp.claim_member(p_parent,p.structure_revision,p.parent_id,p.stage,p."order",p.rank,p.x,p.y,p.short_id,p.deleted_at,p.parking_meta,
+      p.parent_id,NULL,p."order",p.rank,p.x,p.y,p.short_id,p_deleted_at,NULL),
+    pg_temp.claim_member(p_child,c.structure_revision,c.parent_id,c.stage,c."order",c.rank,c.x,c.y,c.short_id,c.deleted_at,c.parking_meta,
+      p.parent_id,COALESCE(g.stage+1,1),c."order",c.rank,c.x,c.y,c.short_id,NULL,NULL)
+  ) FROM p,c,g;
+$function$;
+
+DO $claim_lifecycle$
+DECLARE
+  v_owner uuid := '8a2f3d19-1111-4c6b-9a31-1c2f22100001';
+  v_project uuid := '8a2f3d19-3333-4c6b-9a31-1c2f22100003';
+  v_root uuid := '8a2f3d19-5555-4c6b-9a31-1c2f22100005';
+  v_parent uuid := '8a2f3d19-6666-4c6b-9a31-1c2f22100006';
+  v_child uuid := '8a2f3d19-7777-4c6b-9a31-1c2f22100007';
+  v_operation uuid := gen_random_uuid();
+  v_overlap uuid := gen_random_uuid();
+  v_restore uuid := gen_random_uuid();
+  v_unmatched uuid := gen_random_uuid();
+  v_members jsonb;
+  v_result jsonb;
+  v_projection public.sync_command_projection%ROWTYPE;
+  v_claim_count integer;
+BEGIN
+  INSERT INTO auth.users(id) VALUES (v_owner);
+  PERFORM set_config('request.jwt.claim.sub', v_owner::text, true);
+  PERFORM set_config('request.jwt.claims', jsonb_build_object('sub', v_owner, 'role', 'authenticated')::text, true);
+  INSERT INTO public.projects(id, owner_id, title) VALUES (v_project, v_owner, 'claim lifecycle');
+  INSERT INTO public.tasks(id, project_id, parent_id, title, content, stage, "order", rank, x, y, short_id)
+  VALUES
+    (v_root, v_project, NULL, 'root', 'root', 1, 1, 10000, 0, 0, 'R'),
+    (v_parent, v_project, v_root, 'parent', 'parent', 2, 1, 10000, 10, 10, 'P'),
+    (v_child, v_project, v_parent, 'child', 'child', 3, 1, 20000, 20, 20, 'C');
+
+  v_members := pg_temp.claim_members_for_project(v_project, v_root, v_parent, v_child, now());
+  v_result := public.sync_apply_task_structure_keep_children_v1(jsonb_build_object(
+    'operation_id', v_operation, 'project_id', v_project, 'deleted_task_id', v_parent, 'members', v_members
+  ));
+  IF v_result->>'status' <> 'applied' THEN RAISE EXCEPTION 'claim forward failed: %', v_result; END IF;
+
+  SELECT count(*) INTO v_claim_count FROM public.task_structure_lifecycle_claims WHERE operation_id = v_operation;
+  IF v_claim_count <> 2 THEN RAISE EXCEPTION 'claim count mismatch: %', v_claim_count; END IF;
+
+  v_result := public.sync_apply_task_structure_keep_children_v1(jsonb_build_object(
+    'operation_id', v_overlap, 'project_id', v_project, 'deleted_task_id', v_parent, 'members', v_members
+  ));
+  IF v_result->>'reason' <> 'task_structure_lifecycle_claim_conflict' THEN
+    RAISE EXCEPTION 'overlap was not fenced: %', v_result;
+  END IF;
+
+  v_result := public.sync_delete_tasks(jsonb_build_object(
+    'operation_id', gen_random_uuid(), 'project_id', v_project,
+    'task_ids', jsonb_build_array(v_child), 'delete_mode', 'purge'
+  ));
+  IF v_result->>'reason' <> 'task_structure_restore_pending' THEN
+    RAISE EXCEPTION 'generic purge was not fenced: %', v_result;
+  END IF;
+
+  v_result := public.sync_upsert_task(jsonb_build_object(
+    'operation_id', gen_random_uuid(),
+    'task', jsonb_build_object('id', v_parent, 'project_id', v_project, 'deleted_at', NULL, 'content', 'restore attempt')
+  ));
+  IF v_result->>'reason' <> 'dedicated_task_structure_restore_required' THEN
+    RAISE EXCEPTION 'generic root restore was not fenced: %', v_result;
+  END IF;
+
+  INSERT INTO public.sync_command_projection(user_id, entity_type, entity_id, fields, field_versions, tombstone)
+  VALUES
+    (v_owner, 'task', v_parent, '{}'::jsonb, '{}'::jsonb,
+      jsonb_build_object('physicalMs', 8000000000000000, 'logical', 9, 'deviceId', 'synthetic', 'operationId', v_operation)),
+    (v_owner, 'task', v_child, '{}'::jsonb, '{}'::jsonb,
+      jsonb_build_object('physicalMs', 1, 'logical', 0, 'deviceId', 'synthetic', 'operationId', v_unmatched));
+
+  v_result := public.sync_restore_task_structure_operation_v1(jsonb_build_object(
+    'operation_id', v_operation, 'restore_operation_id', v_restore,
+    'manifest_digest', (SELECT manifest_digest FROM public.task_structure_operation_manifests WHERE operation_id = v_operation)
+  ));
+  IF v_result->>'status' IS DISTINCT FROM 'reconciliation-pending'
+     OR NOT (v_result->'reconciliation'->'tasks' @> jsonb_build_array(
+       jsonb_build_object('entity_id', v_child::text, 'reason', 'projection_tombstone_operation_mismatch')
+     ))
+     OR (v_result->'reconciliation'->'tasks' @> '[{"cleared":true}]'::jsonb) THEN
+    RAISE EXCEPTION 'unmatched projection must block the whole restore: %', v_result;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM public.task_structure_lifecycle_claims WHERE operation_id = v_operation)
+     OR EXISTS (SELECT 1 FROM public.sync_operation_log WHERE operation_id = v_restore)
+     OR EXISTS (SELECT 1 FROM public.tasks WHERE id = v_parent AND deleted_at IS NULL)
+     OR NOT EXISTS (SELECT 1 FROM public.sync_command_projection
+        WHERE user_id = v_owner AND entity_type = 'task' AND entity_id = v_parent AND tombstone IS NOT NULL) THEN
+    RAISE EXCEPTION 'blocked restore changed the domain, claims, projections or log';
+  END IF;
+  UPDATE public.sync_command_projection
+  SET tombstone = jsonb_set(tombstone, '{operationId}', to_jsonb(v_operation::text))
+  WHERE user_id = v_owner AND entity_type = 'task' AND entity_id = v_child;
+  v_result := public.sync_restore_task_structure_operation_v1(jsonb_build_object(
+    'operation_id', v_operation, 'restore_operation_id', v_restore,
+    'manifest_digest', (SELECT manifest_digest FROM public.task_structure_operation_manifests WHERE operation_id = v_operation)
+  ));
+  IF v_result->>'status' IS DISTINCT FROM 'applied' THEN RAISE EXCEPTION 'claim restore retry failed: %', v_result; END IF;
+
+  SELECT * INTO v_projection FROM public.sync_command_projection
+  WHERE user_id = v_owner AND entity_type = 'task' AND entity_id = v_parent;
+  IF v_projection.tombstone IS NOT NULL
+     OR v_projection.restore_version->>'operationId' IS DISTINCT FROM v_restore::text
+     OR (v_projection.restore_version->>'physicalMs')::bigint <= 8000000000000000 THEN
+    RAISE EXCEPTION 'exact projection tombstone was not cleared';
+  END IF;
+
+  SELECT * INTO v_projection FROM public.sync_command_projection
+  WHERE user_id = v_owner AND entity_type = 'task' AND entity_id = v_child;
+  IF v_projection.tombstone IS NOT NULL THEN
+    RAISE EXCEPTION 'reconciled projection still has a tombstone';
+  END IF;
+
+  IF NOT (v_result->'reconciliation'->'tasks' @> jsonb_build_array(
+    jsonb_build_object('entity_id', v_child::text, 'cleared', true)
+  )) THEN
+    RAISE EXCEPTION 'reconciliation evidence missing exact task result: %', v_result;
+  END IF;
+
+  SELECT count(*) INTO v_claim_count FROM public.task_structure_lifecycle_claims WHERE operation_id = v_operation;
+  IF v_claim_count <> 0 THEN RAISE EXCEPTION 'claims were not released: %', v_claim_count; END IF;
+  RAISE NOTICE 'PASS: claims, generic fences, exact projection clearing and release';
+END;
+$claim_lifecycle$;
 ROLLBACK;

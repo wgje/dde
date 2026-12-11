@@ -127,6 +127,34 @@ export function buildTaskSyncRetryError(
   };
 }
 
+export function buildTaskStructureReconciliationPendingRetryError(evidence: {
+  taskId: string;
+  projectId: string;
+  sourceOperationId: string;
+  restoreOperationId: string;
+  rpcReason: string;
+  reconciliationSummary: string;
+}): QueueRetryError {
+  return {
+    code: 'SYNC_TASK_STRUCTURE_RECONCILIATION_PENDING',
+    message: `结构恢复等待投影对账: ${evidence.reconciliationSummary}`,
+    details: {
+      reason: 'sync-replay-reconciliation-pending',
+      deferred: true,
+      retryable: true,
+      operationId: evidence.restoreOperationId,
+      actionType: 'task:update',
+      taskId: evidence.taskId,
+      projectId: evidence.projectId,
+      sourceOperationId: evidence.sourceOperationId,
+      restoreOperationId: evidence.restoreOperationId,
+      rpcReason: evidence.rpcReason,
+      structureReconciliationReason: evidence.rpcReason,
+      reconciliationSummary: evidence.reconciliationSummary,
+    },
+  };
+}
+
 export function buildTaskProcessorRetryError(
   error: unknown,
   actionType: 'task:create' | 'task:update' | 'task:delete',

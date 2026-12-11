@@ -1,0 +1,83 @@
+{
+  "format": "NANOFLOW_DATABASE_CHAIN_PRODUCTION_LEDGER_REFRESH_V1",
+  "capturedAtUtc": "2026-12-10T05:29:28.964038Z",
+  "projectRef": "fkhihclpghmmtbbywvoj",
+  "projectUrl": "https://fkhihclpghmmtbbywvoj.supabase.co",
+  "sourceGitSha": "3f575907c4c643cbc08cf664897108cb25168bc3",
+  "ledger": {
+    "beforeRows": 231,
+    "afterRows": 232,
+    "latestVersion": "20261210014438",
+    "previous231IdentityMd5": "9e4ad8cc13123c292327882af9a74bb8",
+    "previous231LedgerContentMd5": "d04d804223208c6851d3bc69a97cb61a",
+    "fullLedgerContentMd5": "38807c3feaca1c95460fdb13a0cfe9e2",
+    "completeIdentityMd5": "4d0924bd157a2b41c1a67f7a6e407764",
+    "canonicalRowsSha256": "F01FE94979F1B8D7B7A88F2AD16CA9C4B0A52DFD283F501A666424E0C453A070",
+    "latestStatement": {
+      "version": "20261210014438",
+      "name": "external_source_links_lowercase_constraint_repair_20261210",
+      "statementCount": 1,
+      "statementBytes": 3415,
+      "statementMd5": "72bb29d93ebe427bc2523dac61e3d887",
+      "statementSha256": "4a469efcb559167cf83fa3bd0bfdda1e3fc1f5c0660e906618f744626459be82"
+    },
+    "fullLedgerContentMd5Formula": "md5(string_agg(version || ':' || coalesce(name,'') || ':' || coalesce(md5(statements::text),'<null>'), E'\\n' ORDER BY version))",
+    "priorCaptureDigestCorrection": {
+      "incorrectPriorFormulaResult": "0722103f3232e57f44eba5281f65b017",
+      "correctedAtUtc": "2026-12-10T05:29:28.964038Z",
+      "correctedFormula": "md5(string_agg(version || ':' || coalesce(name,'') || ':' || coalesce(md5(statements::text),'<null>'), E'\\n' ORDER BY version))",
+      "note": "The earlier value was calculated with md5(array_to_string(statements, E'\\n')) rather than the established statements::text serialization. The corrected digest was queried directly from production for the same 231-row prefix."
+    },
+    "separateReadbackVerification": {
+      "tool": "mcp__supabase.list_migrations",
+      "queryId": "direct-mcp-ledger-list-r163-20261210",
+      "rowCount": 232,
+      "latestVersion": "20261210014438"
+    }
+  },
+  "constraints": {
+    "table": "public.external_source_links",
+    "columns": {
+      "target_id": "text",
+      "uri": "text"
+    },
+    "targetIdCheck": {
+      "name": "external_source_links_target_id_check",
+      "definition": "CHECK ((target_id ~ '^\\\\d{14}-[a-z0-9]{7}$'::text))",
+      "validated": true
+    },
+    "uriCheck": {
+      "name": "external_source_links_uri_check",
+      "definition": "CHECK ((uri ~ '^siyuan://blocks/\\\\d{14}-[a-z0-9]{7}\\\\?focus=1$'::text))",
+      "validated": true
+    },
+    "existingRowsCount": 5,
+    "invalidTargetIdCount": 0,
+    "invalidUriCount": 0,
+    "queryEvidence": {
+      "tool": "mcp__supabase.execute_sql",
+      "queryId": "direct-mcp-external-source-constraints-r163-20261210",
+      "query": "select conname, pg_get_constraintdef(oid) as definition, convalidated from pg_constraint where conrelid = 'public.external_source_links'::regclass and (pg_get_constraintdef(oid) ilike '%target_id%' or pg_get_constraintdef(oid) ilike '%uri%') order by conname",
+      "resultRowCount": 2
+    },
+    "rowEvidence": {
+      "tool": "mcp__supabase.execute_sql",
+      "queryId": "direct-mcp-external-source-rows-r163-20261210",
+      "query": "select count(*)::integer as row_count, count(*) filter (where target_id !~ '^\\\\d{14}-[a-z0-9]{7}$')::integer as invalid_target_id_count, count(*) filter (where uri !~ '^siyuan://blocks/\\\\d{14}-[a-z0-9]{7}\\\\?focus=1$')::integer as invalid_uri_count from public.external_source_links",
+      "resultRowCount": 1
+    }
+  },
+  "verification": {
+    "methods": [
+      "Supabase project-bound list_migrations readback",
+      "Supabase direct SQL migration ledger and statement fingerprint readback",
+      "Supabase catalog constraint and existing-row validation readback"
+    ],
+    "statementMd5MatchesLocalFile": true,
+    "statementSha256MatchesLocalFile": true,
+    "completeMigrationIdentityCountMatchesSnapshot": true
+  },
+  "productionProof": false,
+  "releaseGate": "PRODUCTION_GATE_HOLD",
+  "note": "This receipt verifies the production migration-ledger tail and the deployed constraint postcondition only. It does not establish end-to-end release, Android widget operation, client rollout, full database restore, or production-wide correctness."
+}

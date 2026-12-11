@@ -164,11 +164,15 @@ function readValidEnvelope(
   if (serialized === null) return null;
   const parsed = parseOfflineSyncCommand(serialized);
   if (parsed.kind !== 'valid') return null;
+  // Older local reconciliation recorded a rejection only on the outer row.
+  // It is terminal evidence and can never serve as an ACK or replay candidate.
+  const statusMatches = parsed.value.status === record.status
+    || (record.status === 'rejected' && isActiveStatus(parsed.value.status));
   return parsed.value.ownerUserId === ownerUserId
     && parsed.value.operationId === record.operationId
     && parsed.value.entityType === record.entityType
     && parsed.value.entityId === record.entityId
-    && parsed.value.status === record.status
+    && statusMatches
     ? parsed.value
     : null;
 }

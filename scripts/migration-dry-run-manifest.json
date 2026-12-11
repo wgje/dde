@@ -210,6 +210,27 @@
       "requiresDataSafetyExport": true,
       "category": "explicit-transaction",
       "path": "supabase/migrations/20261211005524_task_structure_task_only_restore_policy_initplan.sql"
+    },
+    {
+      "path": "supabase/migrations/20261211122000_sync_command_domain_tombstone_admission.sql",
+      "category": "explicit-transaction",
+      "reason": "Switches the projection function and its domain-admission trigger ordering in one transaction, following the behavior-neutral restore column migration.",
+      "rollbackStrategy": "Verify the old trigger behavior after the column-only upgrade and the complete new path on a task-owned synthetic Supabase sandbox. A pre-commit failure rolls back the switch. After commit correct forward while preserving command, projection and domain receipt history.",
+      "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261211160000_task_structure_lifecycle_claims.sql",
+      "category": "explicit-transaction",
+      "reason": "Activates task structure claims, write guards, projection reconciliation and claim-aware retention in one transaction.",
+      "rollbackStrategy": "Replay the exact SQL on a synthetic upgrade and fresh init. Before release preserve task, connection, projection, claim, receipt and cleanup-function preimages. Before commit any migration error rolls back all activation. After commit use reviewable forward correction that retains claim and receipt identities.",
+      "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261209150000_command_domain_task_write_intent.sql",
+      "category": "explicit-transaction",
+      "reason": "Owns BEGIN/COMMIT to replace a guarded trigger function and verify its postimage and privilege envelope before commit.",
+      "rollbackStrategy": "Rehearse exact preimage upgrade, rejected drift and fresh init in an isolated Supabase sandbox. Capture the exact function definition, owner, grants and enabled trigger before production. A pre-commit failure rolls back. After commit use a reviewed forward correction that preserves replay and quarantine history.",
+      "requiresDataSafetyExport": true
     }
   ]
 }

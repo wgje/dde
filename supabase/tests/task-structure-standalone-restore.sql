@@ -255,11 +255,17 @@ DELETE FROM public.connections WHERE id = 'cccccccc-cccc-4ccc-8ccc-ccccccccccc2'
 
 -- Successful task-only recovery for project A, with a moved child and a
 -- soft-deleted connection that must remain untouched.
+INSERT INTO public.sync_command_projection(user_id, entity_type, entity_id, fields, field_versions, tombstone)
+VALUES ('11111111-1111-4111-8111-111111111111', 'task',
+  'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1', '{}'::JSONB, '{}'::JSONB,
+  jsonb_build_object('physicalMs', 1, 'logical', 0, 'deviceId', 'synthetic',
+    'operationId', 'dddddddd-dddd-4ddd-8ddd-ddddddddddd1'));
 SELECT set_config('request.jwt.claim.sub', '11111111-1111-4111-8111-111111111111', true);
 SELECT set_config('request.jwt.claims', '{"sub":"11111111-1111-4111-8111-111111111111","role":"authenticated"}', true);
 SET LOCAL ROLE authenticated;
 DO $restore_a$
 DECLARE
+  v_owner UUID := '11111111-1111-4111-8111-111111111111';
   v_root UUID := 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1';
   v_child_a1 UUID := 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2';
   v_child_a2 UUID := 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3';
@@ -271,6 +277,8 @@ DECLARE
   v_root_revision BIGINT;
   v_manifest JSONB;
   v_payload JSONB;
+  v_projection public.sync_command_projection%ROWTYPE;
+  v_first_reconciliation JSONB;
 BEGIN
   SELECT deleted_at INTO STRICT v_deleted_at FROM public.tasks WHERE id = v_root;
   v_manifest := public.sync_get_task_structure_operation_v1(jsonb_build_object('operation_id', v_operation));
@@ -295,6 +303,13 @@ BEGIN
   v_result := public.sync_restore_task_only_v1(v_payload);
   IF v_result->>'status' <> 'applied' OR v_result->>'restored_count' <> '1' THEN
     RAISE EXCEPTION 'task-only restore failed: %', v_result;
+  END IF;
+  v_first_reconciliation := v_result->'reconciliation';
+  SELECT * INTO v_projection FROM public.sync_command_projection
+  WHERE user_id = v_owner AND entity_type = 'task' AND entity_id = v_root;
+  IF v_projection.tombstone IS NOT NULL
+     OR v_projection.restore_version->>'operationId' IS DISTINCT FROM v_restore::TEXT THEN
+    RAISE EXCEPTION 'task-only exact projection tombstone was not cleared';
   END IF;
 
   IF (SELECT deleted_at FROM public.tasks WHERE id = v_root) IS NOT NULL
@@ -341,7 +356,8 @@ BEGIN
     'expected_deleted_at', to_char(v_deleted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
     'restore_operation_id', v_restore
   ));
-  IF v_result->>'status' <> 'idempotent-replay' THEN
+  IF v_result->>'status' <> 'idempotent-replay'
+     OR v_result->'reconciliation' IS DISTINCT FROM v_first_reconciliation THEN
     RAISE EXCEPTION 'same-operation replay was not idempotent: %', v_result;
   END IF;
 
@@ -370,6 +386,18 @@ END;
 $restore_a$;
 
 RESET ROLE;
+
+DO $claim_release$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM public.task_structure_lifecycle_claims
+    WHERE operation_id = 'dddddddd-dddd-4ddd-8ddd-ddddddddddd1'
+  ) THEN
+    RAISE EXCEPTION 'task-only restore did not release lifecycle claims';
+  END IF;
+  RAISE NOTICE 'PASS: task-only restore released lifecycle claims';
+END;
+$claim_release$;
 
 -- The old full-manifest restore must not turn a task-only receipt into a full
 -- structural restore. Even after the terminal receipt, its status transition is

@@ -89,6 +89,8 @@ export interface SyncRpcResult {
   projectionApplied?: boolean;
   domainApplyStatus?: string;
   domainApplyResult?: unknown;
+  /** Dedicated structure-restore projection reconciliation evidence. */
+  reconciliation?: unknown;
   appliedToDomainTables?: boolean;
   /** 服务端判定 payload 陈旧并保留了远端权威状态。 */
   stalePayload?: boolean;
@@ -199,6 +201,7 @@ export class SyncRpcClientService {
 
   /** protocol 探测结果缓存；undefined 表示尚未探测（或上次为瞬时失败，可再探）。 */
   private protocolProbeResult: SyncProtocolInfo | null | undefined;
+  private nextProjectionV2ProbeAt = 0;
 
   /** in-flight protocol 探测去重。 */
   private protocolProbePromise: Promise<SyncProtocolInfo | null> | null = null;
@@ -263,7 +266,7 @@ export class SyncRpcClientService {
   }
 
   /** 服务端确定性"没有该 RPC"的错误码：PGRST202（schema cache 未找到函数）/ 42883（undefined_function）。 */
-  private isDeterministicProtocolProbeError(error: { code?: unknown }): boolean {
+  private isMissingRpcError(error: { code?: unknown }): boolean {
     return error.code === 'PGRST202' || error.code === '42883';
   }
 
@@ -276,7 +279,7 @@ export class SyncRpcClientService {
       }
       const { data, error } = await client.rpc('sync_check_protocol' as never);
       if (error) {
-        if (this.isDeterministicProtocolProbeError(error)) {
+        if (this.isMissingRpcError(error)) {
           this.logger.warn(`sync_check_protocol_failed: ${error.message}`);
           this.protocolProbeResult = null;
           return null;
@@ -619,10 +622,24 @@ export class SyncRpcClientService {
   // ---------------- internals ----------------
 
   /** Owner-scoped field-LWW projection pull; callers must gate this by field-lww capability. */
-  async pullOfflineProjections(): Promise<unknown[]> {
+  async pullOfflineProjections(ownerUserId: string): Promise<unknown[]> {
     const client = await this.supabase.clientAsync();
     if (client == null) return [];
-    const { data, error } = await client.rpc('sync_pull_offline_projections' as never);
+    if (Date.now() >= this.nextProjectionV2ProbeAt) {
+      const current = await client.rpc('sync_pull_offline_projections_v2');
+      if (!current.error) return Array.isArray(current.data) ? current.data : [];
+      if (!this.isMissingRpcError(current.error)) throw current.error;
+      this.nextProjectionV2ProbeAt = Date.now() + SyncRpcClientService.PROTOCOL_PROBE_RETRY_COOLDOWN_MS;
+    }
+    // Legacy rows omit owner identity, so pin this request to the verified session.
+    const sessionResult = await client.auth.getSession();
+    if (sessionResult.error) throw sessionResult.error;
+    const session = sessionResult.data.session;
+    if (!session?.access_token || session.user.id !== ownerUserId) {
+      throw new Error('Offline projection request owner changed');
+    }
+    const { data, error } = await client.rpc('sync_pull_offline_projections' as never)
+      .setHeader('Authorization', `Bearer ${session.access_token}`);
     if (error) throw error;
     return Array.isArray(data) ? data : [];
   }

@@ -1,10 +1,10 @@
 {
   "format": "SUPABASE_SCHEMA_MIGRATIONS_V1",
   "source": "mcp__supabase.execute_sql",
-  "capturedAtUtc": "2026-12-07T02:47:57.722538+00:00",
+  "capturedAtUtc": "2026-12-11T10:20:09.219798+00:00",
   "projectRef": "fkhihclpghmmtbbywvoj",
-  "sourceGitSha": "d1dd17d457d76015e4c01481a321aa31fd99ff61",
-  "query": "Direct MCP ordered ledger content/baseline224 digest, new120 raw statement SHA256/bytes and policy/catalog/count readback",
+  "sourceGitSha": "c5e3a6ff789e861635e7d3f0e352ad534268c507",
+  "query": "Read-only MCP migration-ledger identity, ordered statement digests, and first 225 historical-row continuity.",
   "rows": [
     {
       "version": "20260126000000",
@@ -905,19 +905,79 @@
     {
       "version": "20261207024738",
       "name": "task_structure_manifest_policy_initplan"
+    },
+    {
+      "version": "20261209174344",
+      "name": "20261208101500_trigger_execute_privilege_hardening"
+    },
+    {
+      "version": "20261209175430",
+      "name": "20261207211500_attachment_thumbnail_object_evidence"
+    },
+    {
+      "version": "20261209180414",
+      "name": "20261208120000_task_rpc_timestamp_outcome"
+    },
+    {
+      "version": "20261209180644",
+      "name": "attachment_restore_durable_holds"
+    },
+    {
+      "version": "20261209181547",
+      "name": "attachment_thumbnail_object_evidence_exact_source_repair"
+    },
+    {
+      "version": "20261209183649",
+      "name": "command_domain_task_write_intent_exact_source_apply"
+    },
+    {
+      "version": "20261210014438",
+      "name": "external_source_links_lowercase_constraint_repair_20261210"
+    },
+    {
+      "version": "20261210235056",
+      "name": "connection_identity_pre_request_acl"
+    },
+    {
+      "version": "20261211001935",
+      "name": "connection_relation_kind"
+    },
+    {
+      "version": "20261211002339",
+      "name": "task_structure_standalone_restore"
+    },
+    {
+      "version": "20261211002532",
+      "name": "offline_connection_domain_payload"
+    },
+    {
+      "version": "20261211002805",
+      "name": "task_structure_standalone_restore_hardening"
+    },
+    {
+      "version": "20261211005524",
+      "name": "task_structure_task_only_restore_policy_initplan"
+    },
+    {
+      "version": "20261211023506",
+      "name": "sync_command_projection_tombstone_order_and_first_write_lock"
+    },
+    {
+      "version": "20261211051732",
+      "name": "connection_identity_pre_request_private_hook"
     }
   ],
-  "rowCount": 225,
-  "canonicalRowsSha256": "DCF7FAB1DA11A94220C4D5D6547C4FF89EF910E3494F4FDAF3423D5435303272",
-  "expectedGitSha": "d1dd17d457d76015e4c01481a321aa31fd99ff61",
+  "rowCount": 240,
+  "canonicalRowsSha256": "4F743757EAE57FFFF97F94AC006FED6522BBFDFDCC604026249A57896953BAF1",
+  "expectedGitSha": "c5e3a6ff789e861635e7d3f0e352ad534268c507",
   "maxAgeSeconds": 86400,
   "sourceEvidence": {
     "tool": "mcp__supabase.execute_sql",
-    "queryId": "direct-mcp-policy-initplan-forward-20261207",
-    "query": "Direct MCP ordered ledger content/baseline224 digest, new120 raw statement SHA256/bytes and policy/catalog/count readback",
-    "resultRowCount": 225,
-    "captureMethod": "224 immutable ledger identities and statement fingerprints independently attested unchanged; new120 identity/MD5/raw PG SHA256 read directly; host query proves source plus one finalLF",
-    "ledgerContentMd5": "06af86065aee8b3abafae01a236ede9c",
+    "queryId": "direct-mcp-ledger-readback-20261211",
+    "query": "Read-only MCP migration-ledger identity, ordered statement digests, and first 225 historical-row continuity.",
+    "resultRowCount": 240,
+    "captureMethod": "Verified the existing 225 statement digests against the production prefix. Appended 15 ordered identities and statement digests from the read-only MCP. Asserted the complete row hash and statement digest against production. The Git SHA binds this observation to a source baseline, not a deployment.",
+    "ledgerContentMd5": "8ca91e969d040fa99e01cd4fe9ba3586",
     "catalogCapturedAtUtc": "2026-12-01T06:10:18.625241+00:00",
     "catalogFileSha256": "58983ba3c9282fdeccfaff8ae7532183fae17ec991078c1bfa96b4859a6e69de",
     "rawStatementsExportSha256": "80703b2965693a0ed1957d259e1146111a02e0d1ab2be83ab95d0d0df6bba104",
@@ -1462,10 +1522,16 @@
     "refreshPreviousCaptureAtUtc": "2026-12-01T06:13:14.736254Z",
     "refreshEvidencePath": "docs/audits/2026-12-07-production-ledger-readonly-receipt.json",
     "queryIdKind": "local capture label, not a server-supplied request ID",
-    "baselineRows": 224,
-    "baselineContentMd5": "62699bff018aa17387b5d963a6c0ebaf",
+    "baselineRows": 225,
+    "baselineContentMd5": "06af86065aee8b3abafae01a236ede9c",
     "selectedReceipt": "docs/audits/2026-12-07-selected-production-receipt.json",
-    "policyInitplanReceipt": "docs/audits/2026-12-07-policy-initplan-production-receipt.json"
+    "policyInitplanReceipt": "docs/audits/2026-12-07-policy-initplan-production-receipt.json",
+    "previousSnapshot": {
+      "sourceGitSha": "d1dd17d457d76015e4c01481a321aa31fd99ff61",
+      "capturedAtUtc": "2026-12-07T02:47:57.722538+00:00",
+      "rowCount": 225,
+      "canonicalRowsSha256": "DCF7FAB1DA11A94220C4D5D6547C4FF89EF910E3494F4FDAF3423D5435303272"
+    }
   },
   "statementDigests": [
     {
@@ -5132,6 +5198,171 @@
       "source_bytes": 6041,
       "statement_sha256s": [
         "1faa6ac9e5df0ebe92eb916097c53c3ee8f586a3b5bbbea528989eb6b427ce2d"
+      ]
+    },
+    {
+      "version": "20261209174344",
+      "name": "20261208101500_trigger_execute_privilege_hardening",
+      "statement_md5": "5783ad14c218923102f28a83c2b7b965",
+      "statement_count": 1,
+      "joined_lf_sha256": "e58de6a133da99c1002815f4a473f14d0c8c51785809279b24fd3b0dc8824e1a",
+      "source_bytes": 3080,
+      "statement_sha256s": [
+        "e58de6a133da99c1002815f4a473f14d0c8c51785809279b24fd3b0dc8824e1a"
+      ]
+    },
+    {
+      "version": "20261209175430",
+      "name": "20261207211500_attachment_thumbnail_object_evidence",
+      "statement_md5": "253391de18fcd32be035357ab3bb506c",
+      "statement_count": 1,
+      "joined_lf_sha256": "65b5e8696fdde89c4c2366c513f06c4332fc72c7e5b12bd1fabf38bee7336326",
+      "source_bytes": 6076,
+      "statement_sha256s": [
+        "65b5e8696fdde89c4c2366c513f06c4332fc72c7e5b12bd1fabf38bee7336326"
+      ]
+    },
+    {
+      "version": "20261209180414",
+      "name": "20261208120000_task_rpc_timestamp_outcome",
+      "statement_md5": "fb3ce50213330ee8a082120f72dd966b",
+      "statement_count": 1,
+      "joined_lf_sha256": "ca0fad132eee822d7df6fb23151a9f4ccdbe5d16c02f63c7c960b7093066441b",
+      "source_bytes": 6642,
+      "statement_sha256s": [
+        "ca0fad132eee822d7df6fb23151a9f4ccdbe5d16c02f63c7c960b7093066441b"
+      ]
+    },
+    {
+      "version": "20261209180644",
+      "name": "attachment_restore_durable_holds",
+      "statement_md5": "478c42041c7a66f0004cb246e0bb8cee",
+      "statement_count": 1,
+      "joined_lf_sha256": "f5d8d4d77abffec20fa6cb18d9f622816642764657f8a33646ccb31c48da3f50",
+      "source_bytes": 35725,
+      "statement_sha256s": [
+        "f5d8d4d77abffec20fa6cb18d9f622816642764657f8a33646ccb31c48da3f50"
+      ]
+    },
+    {
+      "version": "20261209181547",
+      "name": "attachment_thumbnail_object_evidence_exact_source_repair",
+      "statement_md5": "e7a81b5a8dd051877f52a0d9522fe8f8",
+      "statement_count": 1,
+      "joined_lf_sha256": "e262e0f93c7a167bc24b58c1c48b8a2f565ad3428bca6dd63598a8815cdfda98",
+      "source_bytes": 6065,
+      "statement_sha256s": [
+        "e262e0f93c7a167bc24b58c1c48b8a2f565ad3428bca6dd63598a8815cdfda98"
+      ]
+    },
+    {
+      "version": "20261209183649",
+      "name": "command_domain_task_write_intent_exact_source_apply",
+      "statement_md5": "fe1c51c070e8f62882231ea9c51eb41d",
+      "statement_count": 1,
+      "joined_lf_sha256": "c39c9c893955af99b1ec995d85e077353106ec4449c1239a13b195c13b414d41",
+      "source_bytes": 17529,
+      "statement_sha256s": [
+        "c39c9c893955af99b1ec995d85e077353106ec4449c1239a13b195c13b414d41"
+      ]
+    },
+    {
+      "version": "20261210014438",
+      "name": "external_source_links_lowercase_constraint_repair_20261210",
+      "statement_md5": "243eca3c64c7821457bc213b9f3b4b46",
+      "statement_count": 1,
+      "joined_lf_sha256": "4a469efcb559167cf83fa3bd0bfdda1e3fc1f5c0660e906618f744626459be82",
+      "source_bytes": 3415,
+      "statement_sha256s": [
+        "4a469efcb559167cf83fa3bd0bfdda1e3fc1f5c0660e906618f744626459be82"
+      ]
+    },
+    {
+      "version": "20261210235056",
+      "name": "connection_identity_pre_request_acl",
+      "statement_md5": "059de0a680a1c86ed5eca3574634756b",
+      "statement_count": 1,
+      "joined_lf_sha256": "bec92e7c481478cbca7b7ce0a2ff771cb067d4003c4b92c6fbdca88a7e11ddb1",
+      "source_bytes": 204,
+      "statement_sha256s": [
+        "bec92e7c481478cbca7b7ce0a2ff771cb067d4003c4b92c6fbdca88a7e11ddb1"
+      ]
+    },
+    {
+      "version": "20261211001935",
+      "name": "connection_relation_kind",
+      "statement_md5": "1cc94aea107a7c582fad610fa03c7c32",
+      "statement_count": 1,
+      "joined_lf_sha256": "59dd216d5f303c8cb868ec169e32be893327e49988b61cdcdb39e6813b788367",
+      "source_bytes": 5474,
+      "statement_sha256s": [
+        "59dd216d5f303c8cb868ec169e32be893327e49988b61cdcdb39e6813b788367"
+      ]
+    },
+    {
+      "version": "20261211002339",
+      "name": "task_structure_standalone_restore",
+      "statement_md5": "908db02508a26acd55e2e790e7f12e1a",
+      "statement_count": 1,
+      "joined_lf_sha256": "33e7777e25f0ef2ad0f7b5bab2bb23b56c541d505cd8c1e0fa5a41c8e6a6fd28",
+      "source_bytes": 13620,
+      "statement_sha256s": [
+        "33e7777e25f0ef2ad0f7b5bab2bb23b56c541d505cd8c1e0fa5a41c8e6a6fd28"
+      ]
+    },
+    {
+      "version": "20261211002532",
+      "name": "offline_connection_domain_payload",
+      "statement_md5": "6592211b1a6a3e5fd131b734eeb3ea53",
+      "statement_count": 1,
+      "joined_lf_sha256": "05249d7a2b557560274b429d12cc5db9d69ea97eadc4c20ca8690f1aba6bf72c",
+      "source_bytes": 4645,
+      "statement_sha256s": [
+        "05249d7a2b557560274b429d12cc5db9d69ea97eadc4c20ca8690f1aba6bf72c"
+      ]
+    },
+    {
+      "version": "20261211002805",
+      "name": "task_structure_standalone_restore_hardening",
+      "statement_md5": "92d9590ae171e66c2de3af2d7cd1cded",
+      "statement_count": 1,
+      "joined_lf_sha256": "c62334e31b160aa58ba68d38b90d7ba802ffeba88f92ab3c5e278886fc8a00be",
+      "source_bytes": 10188,
+      "statement_sha256s": [
+        "c62334e31b160aa58ba68d38b90d7ba802ffeba88f92ab3c5e278886fc8a00be"
+      ]
+    },
+    {
+      "version": "20261211005524",
+      "name": "task_structure_task_only_restore_policy_initplan",
+      "statement_md5": "752867a2e12598fb1950a08ea1edc80a",
+      "statement_count": 1,
+      "joined_lf_sha256": "8ee6e942fff198f8fe72c90a49cb86faeee50da2496f129ecb13831bceb5a621",
+      "source_bytes": 463,
+      "statement_sha256s": [
+        "8ee6e942fff198f8fe72c90a49cb86faeee50da2496f129ecb13831bceb5a621"
+      ]
+    },
+    {
+      "version": "20261211023506",
+      "name": "sync_command_projection_tombstone_order_and_first_write_lock",
+      "statement_md5": "1917c942a4c32594d4179f12dcb51f33",
+      "statement_count": 1,
+      "joined_lf_sha256": "026179fc6b211a950834a6bec1c88ed254810023eae07fec25a12198de31ecf2",
+      "source_bytes": 3742,
+      "statement_sha256s": [
+        "026179fc6b211a950834a6bec1c88ed254810023eae07fec25a12198de31ecf2"
+      ]
+    },
+    {
+      "version": "20261211051732",
+      "name": "connection_identity_pre_request_private_hook",
+      "statement_md5": "7d84733dfa479f7d3494070a379d78b2",
+      "statement_count": 1,
+      "joined_lf_sha256": "ee3a515e244ad6ed5092f21b68d72ea902346035e41b526fd0de529eb8f90154",
+      "source_bytes": 4537,
+      "statement_sha256s": [
+        "ee3a515e244ad6ed5092f21b68d72ea902346035e41b526fd0de529eb8f90154"
       ]
     }
   ]

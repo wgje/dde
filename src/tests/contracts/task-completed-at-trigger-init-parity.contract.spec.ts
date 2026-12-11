@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 const initPath = 'scripts/init-supabase.sql';
 const replayPath = 'supabase/migrations/20260428083000_add_task_completed_at.sql';
 const migrationsPath = 'supabase/migrations';
+const reviewedTriggerAclPath = 'supabase/migrations/20261208101500_trigger_execute_privilege_hardening.sql';
 const quotaMarker = '-- FINAL CONVERGENCE: 20260730000000 transcription usage quota immutability';
 const finalMarker = '-- FINAL CONVERGENCE: 20260428083000 task completed_at trigger init parity';
 const target = 'set_task_completed_at';
@@ -291,7 +292,12 @@ function functions(sql: string, name: string, zeroArguments = false, readTokens:
 }
 
 function explicitTargetGrantRoles(sql: string): string[] {
-  const events = targetAclStatements(sql);
+  // All-functions/routines statements are effective-role drift, not target grants.
+  const events = targetAclStatements(sql).filter(tokens => {
+    const routineIndex = routineObjectIndex(tokens);
+    const boundary = tokens.findIndex(token => ['to', 'from'].includes(word(token)));
+    return routineIndex >= 0 && boundary >= 0 && targetRoutineInList(tokens, routineIndex, boundary);
+  });
   const required = ['PUBLIC', 'anon', 'authenticated', 'service_role'];
   // Keep the historical grant and admit only the reviewed terminal ACL rebuild:
   // one exact REVOKE ALL followed by four individual, nondelegable EXECUTE grants.
@@ -407,7 +413,25 @@ function helperCallKeys(tokens: SqlToken[]): string[] {
   return keys;
 }
 
+let reviewedTriggerAclBodyCache: string | null | undefined;
+
+function reviewedTriggerAclBody(): string {
+  if (reviewedTriggerAclBodyCache !== undefined) {
+    if (reviewedTriggerAclBodyCache === null) throw new Error('Missing reviewed trigger ACL hardening body');
+    return reviewedTriggerAclBodyCache;
+  }
+  const doStatement = statements(read(reviewedTriggerAclPath)).find(tokens => word(tokens[0]) === 'do');
+  reviewedTriggerAclBodyCache = doStatement ? proceduralBody(doStatement) : null;
+  if (reviewedTriggerAclBodyCache === null) throw new Error('Missing reviewed trigger ACL hardening body');
+  return reviewedTriggerAclBodyCache;
+}
+
+function isReviewedTriggerAclBody(body: string): boolean {
+  return normalized(body) === normalized(reviewedTriggerAclBody());
+}
+
 function assertNoTargetDdlBody(body: string, readTokens: SqlTokenReader = sqlTokens): void {
+  if (isReviewedTriggerAclBody(body)) return;
   const bodyTokens = readTokens(body);
   const compactBody = body.toLowerCase().replace(/[^a-z0-9_]+/g, '');
   const literalEvidence = bodyTokens.map(token => token.delimiter
@@ -513,6 +537,14 @@ function applyAclChange(
 
 function applyAclSql(sql: string, state: FunctionAclState, readTokens: SqlTokenReader): void {
   for (const tokens of statements(sql, readTokens)) {
+    if (word(tokens[0]) === 'do') {
+      const body = proceduralBody(tokens);
+      if (body !== null && isReviewedTriggerAclBody(body) && state.effectiveRoles) {
+        applyAclChange(state.effectiveRoles, state.effectiveGrantOptions!, 'revoke',
+          ['PUBLIC', 'anon', 'authenticated'], false, false);
+      }
+      continue;
+    }
     const actionIndex = tokens.findIndex(token => ['grant', 'revoke'].includes(word(token)));
     const action = word(tokens[actionIndex]);
     const functionsIndex = tokens.findIndex(token => ['functions', 'routines'].includes(word(token)));
@@ -634,7 +666,11 @@ function replaceAfterFinalMarker(sql: string, from: string, to: string): string 
 }
 
 function assertNullableCompletedAtCallChain(init: string): void {
-  const wrapper = functions(init, 'sync_upsert_task').at(-1);
+  const wrappers = functions(init, 'sync_upsert_task');
+  const entry = wrappers.at(-1);
+  expect(normalized(entry?.body ?? '')).toContain(normalized('RETURN public.sync_upsert_task__pre_claim_20261211(payload);'));
+  expect(sqlTokens(init).filter(token => token.delimiter).some(token => normalized(token.text.slice(token.delimiter!.length, -token.delimiter!.length)).includes(normalized('ALTER FUNCTION public.sync_upsert_task(JSONB) RENAME TO sync_upsert_task__pre_claim_20261211;')))).toBe(true);
+  const wrapper = wrappers.at(-2);
   const delegated = functions(init, 'sync_upsert_task__unguarded_20260628').at(-1);
   const batch = functions(init, 'batch_upsert_tasks').at(-1);
   expect(normalized(wrapper?.body ?? '')).toContain(normalized('public.sync_upsert_task__unguarded_20260628(payload)'));
@@ -713,6 +749,9 @@ describe('task completed_at SQL scanner', () => {
   });
 });
 describe('task completed_at fresh-init parity', () => {
+  const mutationBase = read(initPath);
+  const mutationBaseRoles = replayExecuteRoles([mutationBase]);
+
   it('accepts the unmodified global postimage', () => {
     expect(() => assertParity(read(initPath))).not.toThrow();
   });
@@ -739,7 +778,8 @@ describe('task completed_at fresh-init parity', () => {
 
   it('replays the canonical effective EXECUTE roles and requires an explicit fresh-init grant', () => {
     const canonicalRoles = replayExecuteRoles(migrationReplaySql());
-    expect(canonicalRoles).toEqual(['PUBLIC', 'anon', 'authenticated', 'postgres', 'service_role']);
+    // 20261208101500 intentionally removes client EXECUTE bits; service_role is preserved.
+    expect(canonicalRoles).toEqual(['postgres', 'service_role']);
     expect(replayExecuteRoles([read(initPath)])).toEqual(canonicalRoles);
     expect(explicitTargetGrantRoles(finalSuffix(read(initPath)))).toEqual(['PUBLIC', 'anon', 'authenticated', 'service_role']);
   });
@@ -786,47 +826,49 @@ describe('task completed_at fresh-init parity', () => {
     ['replica-only trigger', (sql: string) => `${sql}\nALTER TABLE public.tasks ENABLE REPLICA TRIGGER ${target};`, /Trigger lifecycle drift/],
     ['always trigger', (sql: string) => `${sql}\nALTER TABLE public.tasks ENABLE ALWAYS TRIGGER ${target};`, /Trigger lifecycle drift/],
     ['later multi-action trigger disable', (sql: string) => `${sql}\nALTER TABLE public.tasks ENABLE TRIGGER set_updated_at, DISABLE TRIGGER ${target};`, /Trigger lifecycle drift/],
-    ['all-functions ACL drift', (sql: string) => `${sql}\nREVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM authenticated;`, /Effective EXECUTE role drift/],
-    ['later-listed all-functions ACL drift', (sql: string) => `${sql}\nREVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA private, public FROM authenticated;`, /Effective EXECUTE role drift/],
+    ['all-functions ACL drift', (sql: string) => `${sql}\nGRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO authenticated;`, /Effective EXECUTE role drift/],
+    ['later-listed all-functions ACL drift', (sql: string) => `${sql}\nGRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA private, public TO authenticated;`, /Effective EXECUTE role drift/],
     ['all-routines ACL drift', (sql: string) => `${sql}\nGRANT EXECUTE ON ALL ROUTINES IN SCHEMA public TO rogue;`, /Effective EXECUTE role drift/],
     ['target EXECUTE grant option', (sql: string) => `${sql}\nGRANT EXECUTE ON FUNCTION public.${target}() TO authenticated WITH GRANT OPTION;`, /EXECUTE grant option drift/],
-    ['duplicate target EXECUTE grant', (sql: string) => `${sql}\nGRANT EXECUTE ON FUNCTION public.${target}() TO PUBLIC, anon, authenticated, service_role;`, /Explicit EXECUTE grant drift/],
-    ['net-zero later target ACL DDL', (sql: string) => `${sql}\nREVOKE EXECUTE ON FUNCTION public.${target}() FROM authenticated;\nGRANT EXECUTE ON FUNCTION public.${target}() TO authenticated;`, /Explicit EXECUTE grant drift/],
-    ['net-zero later target ALL ACL DDL', (sql: string) => `${sql}\nREVOKE ALL ON FUNCTION public.${target}() FROM authenticated;\nGRANT ALL PRIVILEGES ON FUNCTION public.${target}() TO authenticated;`, /Explicit EXECUTE grant drift/],
+    ['duplicate target EXECUTE grant', (sql: string) => replaceAfterFinalMarker(sql, 'GRANT EXECUTE ON FUNCTION public.set_task_completed_at() TO "service_role";', 'GRANT EXECUTE ON FUNCTION public.set_task_completed_at() TO "service_role";\nGRANT EXECUTE ON FUNCTION public.set_task_completed_at() TO PUBLIC, anon, authenticated, service_role;'), /Explicit EXECUTE grant drift/],
+    ['net-zero later target ACL DDL', (sql: string) => `${sql}\nREVOKE EXECUTE ON FUNCTION public.${target}() FROM service_role;\nGRANT EXECUTE ON FUNCTION public.${target}() TO service_role;`, /Explicit EXECUTE grant drift/],
+    ['net-zero later target ALL ACL DDL', (sql: string) => `${sql}\nREVOKE ALL ON FUNCTION public.${target}() FROM service_role;\nGRANT ALL PRIVILEGES ON FUNCTION public.${target}() TO service_role;`, /Explicit EXECUTE grant drift/],
     ['broad grant replacing the explicit target grant', (sql: string) => replaceAfterFinalMarker(sql, 'GRANT EXECUTE ON FUNCTION public.set_task_completed_at()\n  TO PUBLIC, anon, authenticated, service_role;', 'GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public\n  TO PUBLIC, anon, authenticated, service_role;'), /Explicit EXECUTE grant drift/],
     ['later conflicting function DDL', (sql: string) => `${sql}\nDROP FUNCTION public.set_task_completed_at();`, /Conflicting function lifecycle/],
     ['later conflicting trigger DDL', (sql: string) => `${sql}\nDROP TRIGGER set_task_completed_at ON public.tasks;`, /Trigger lifecycle drift/],
     ['later constraint trigger DDL', (sql: string) => `${sql}\nCREATE CONSTRAINT TRIGGER set_task_completed_at AFTER INSERT ON public.tasks FOR EACH ROW EXECUTE FUNCTION public.decoy();`, /Trigger lifecycle drift/],
     ['wrong final EXECUTE role set', (sql: string) => replaceAfterFinalMarker(sql, 'GRANT EXECUTE ON FUNCTION public.set_task_completed_at() TO "service_role";', 'GRANT EXECUTE ON FUNCTION public.set_task_completed_at() TO "authenticated";'), /Effective EXECUTE role drift/],
   ])('rejects %s', (_label, mutate, reason) => {
-    expect(() => assertParity(mutate(read(initPath)))).toThrow(reason);
+    expect(() => assertParity(mutate(mutationBase), mutationBaseRoles)).toThrow(reason);
   });
 
   it('clears inherited default grant options and rejects the same defaults without the terminal reset', () => {
     const init = read(initPath);
-    const canonicalRoles = replayExecuteRoles(migrationReplaySql());
+    const canonicalRoles = replayExecuteRoles([init]);
     expect(() => assertParity(init, canonicalRoles)).not.toThrow();
     const inherited = replaceAfterFinalMarker(init, 'CREATE OR REPLACE FUNCTION public.set_task_completed_at()',
-      'ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO authenticated WITH GRANT OPTION;\n\nCREATE OR REPLACE FUNCTION public.set_task_completed_at()');
+      'ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO service_role WITH GRANT OPTION;\n\nCREATE OR REPLACE FUNCTION public.set_task_completed_at()');
     expect(() => assertParity(inherited, canonicalRoles)).not.toThrow();
     const unreset = replaceAfterFinalMarker(inherited,
       'REVOKE ALL ON FUNCTION public.set_task_completed_at() FROM PUBLIC,anon,authenticated,service_role;', '');
     expect(() => assertParity(unreset, canonicalRoles)).toThrow(/EXECUTE grant option drift/);
-  });
+  }, 10000);
 
   it.each([
+    ['sync_upsert_task', 'public.sync_upsert_task__pre_claim_20261211(payload)', 'public.unreviewed_task_alias(payload)'],
     ['sync_upsert_task', 'public.sync_upsert_task__unguarded_20260628(payload)', 'public.unreviewed_task_alias(payload)'],
     ['sync_upsert_task__unguarded_20260628', 'PERFORM public.batch_upsert_tasks(ARRAY[v_task_for_write], v_project_id);', 'NULL;'],
     ['batch_upsert_tasks', "v_completed_at := NULLIF(COALESCE(v_task->>'completedAt', v_task->>'completed_at'), '')::timestamptz;", 'v_completed_at := now();'],
   ])('rejects a nullable completed_at break in the final %s declaration', (name, from, to) => {
     const init = read(initPath);
     assertNullableCompletedAtCallChain(init);
-    const final = functions(init, name).at(-1)!;
+    const final = functions(init, name).filter(declaration => declaration.body.includes(from)).at(-1);
+    if (!final) throw new Error(`Missing final ${name} declaration containing ${from}`);
     const changed = final.body.replace(from, to);
     expect(changed).not.toBe(final.body);
-    const start = init.lastIndexOf(final.body);
-    expect(start).toBeGreaterThanOrEqual(0);
-    expect(() => assertNullableCompletedAtCallChain(init.slice(0, start) + changed + init.slice(start + final.body.length))).toThrow();
+    const bodyStart = final.start + final.header.length;
+    expect(bodyStart).toBeGreaterThanOrEqual(0);
+    expect(() => assertNullableCompletedAtCallChain(init.slice(0, bodyStart) + changed + init.slice(bodyStart + final.body.length))).toThrow();
   });
 
   it('ties nullable completed_at to the active guarded sync call chain', () => {

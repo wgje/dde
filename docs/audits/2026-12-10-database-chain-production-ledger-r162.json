@@ -1,0 +1,128 @@
+{
+  "format": "NANOFLOW_DATABASE_CHAIN_PRODUCTION_LEDGER_REFRESH_V1",
+  "capturedAtUtc": "2026-12-09T18:43:50+00:00",
+  "projectRef": "fkhihclpghmmtbbywvoj",
+  "projectUrl": "https://fkhihclpghmmtbbywvoj.supabase.co",
+  "sourceGitSha": "3f575907c4c643cbc08cf664897108cb25168bc3",
+  "ledger": {
+    "beforeRows": 225,
+    "afterRows": 231,
+    "latestVersion": "20261209183649",
+    "historical225LedgerContentMd5": "06af86065aee8b3abafae01a236ede9c",
+    "fullLedgerContentMd5": "ccc821afd5f22468d0590ff414fe3cb5",
+    "canonicalRowsSha256": "58BA0B5A6DFA15C5837248F47439FBC31CC27E74A88062F2C6020250DDBDEC77",
+    "appendedStatementSha256": {
+      "20261209174344": "e58de6a133da99c1002815f4a473f14d0c8c51785809279b24fd3b0dc8824e1a",
+      "20261209175430": "65b5e8696fdde89c4c2366c513f06c4332fc72c7e5b12bd1fabf38bee7336326",
+      "20261209180414": "ca0fad132eee822d7df6fb23151a9f4ccdbe5d16c02f63c7c960b7093066441b",
+      "20261209180644": "f5d8d4d77abffec20fa6cb18d9f622816642764657f8a33646ccb31c48da3f50",
+      "20261209181547": "e262e0f93c7a167bc24b58c1c48b8a2f565ad3428bca6dd63598a8815cdfda98",
+      "20261209183649": "c39c9c893955af99b1ec995d85e077353106ec4449c1239a13b195c13b414d41"
+    }
+  },
+  "sourceDisposition": {
+    "exactSourceAliasesAdded": 3,
+    "mismatchedRowRetainedWithoutAlias": {
+      "version": "20261209175430",
+      "name": "20261207211500_attachment_thumbnail_object_evidence",
+      "statementSha256": "65b5e8696fdde89c4c2366c513f06c4332fc72c7e5b12bd1fabf38bee7336326",
+      "sourceAliasDeclared": false,
+      "note": "Retained unchanged; exact source repair separately recorded at 20261209181547."
+    },
+    "finalLfOmissionAliasesAdded": 2,
+    "finalLfOmissionAliases": {
+      "20261209174344": {
+        "sourceVersion": "20261208101500",
+        "name": "20261208101500_trigger_execute_privilege_hardening",
+        "sourceByteLength": 3081,
+        "remoteByteLength": 3080,
+        "remoteJoinedLfSha256": "e58de6a133da99c1002815f4a473f14d0c8c51785809279b24fd3b0dc8824e1a"
+      },
+      "20261209180414": {
+        "sourceVersion": "20261208120000",
+        "name": "20261208120000_task_rpc_timestamp_outcome",
+        "sourceByteLength": 6643,
+        "remoteByteLength": 6642,
+        "remoteJoinedLfSha256": "ca0fad132eee822d7df6fb23151a9f4ccdbe5d16c02f63c7c960b7093066441b"
+      }
+    },
+    "note": "Rows are classified by checked-in source bytes vs direct remote statement bytes: exact aliases have identical SHA-256 and length; final-LF omissions differ only by the checked-in source single terminal LF."
+  },
+  "databasePostimage": {
+    "function": "public.sync_apply_command_domain_tables()",
+    "bodyMd5": "d35c14e7dbc1befe97ffdc5d5dac8f8d",
+    "bodySha256": "0a26860dd605848519609fde1e70df4de7240877f4a35de60f1eb9322898cd1f",
+    "owner": "postgres",
+    "securityDefiner": true,
+    "searchPath": [
+      "public",
+      "extensions",
+      "pg_temp"
+    ],
+    "acl": "{postgres=X/postgres,service_role=X/postgres}",
+    "anonExecute": false,
+    "authenticatedExecute": false,
+    "serviceRoleExecute": true,
+    "enabledTriggerCount": 1,
+    "writeIntentForwardedFromNormalizedIntent": true,
+    "writeIntentForwardedFromEnvelope": true,
+    "taskDeleteReceiptGuard": true
+  },
+  "productionProof": false,
+  "releaseGate": "PRODUCTION_GATE_HOLD",
+  "note": "Migration/function readback is partial proof. Full production release still requires target-bound deploy, integrity/restore evidence, fresh client smoke, logs, rollback readiness, and release-scope verification.",
+  "operationalLogs": {
+    "windowUtc": {
+      "start": "2026-12-09T00:00:00Z",
+      "end": "2026-12-10T00:00:00Z"
+    },
+    "edgeGateway": {
+      "requests": 1078,
+      "status2xx": 1078,
+      "status3xx": 0,
+      "status4xx": 0,
+      "status5xx": 0
+    },
+    "widgetSummary": {
+      "functionVersion": 19,
+      "requests": 81,
+      "httpStatus": 200,
+      "gatewayAuthorizationParserError": "invalid",
+      "interpretation": "Function config has verify_jwt=false and application parses the opaque widget bearer token itself; these are successful HTTP responses, not gateway 401s.",
+      "responseBodySemanticSuccess": "UNVERIFIED"
+    },
+    "otherFunctionRequests": [
+      {
+        "slug": "widget-notify",
+        "version": 24,
+        "count": 1,
+        "httpStatus": 202
+      },
+      {
+        "slug": "cleanup-attachments",
+        "version": 9,
+        "count": 1,
+        "httpStatus": 200
+      }
+    ],
+    "postgresErrors": {
+      "records": 10,
+      "sqlStates": {
+        "42601": 3,
+        "42P01": 3,
+        "P0001": 1,
+        "08P01": 1,
+        "42703": 1,
+        "42702": 1
+      },
+      "attribution": "PARTIAL",
+      "knownInvestigationFailuresRolledBack": [
+        "08P01 manual migration call with invalid NUL payload",
+        "P0001 reconstructed migration statement failed a postcondition and transaction rolled back"
+      ],
+      "remainingUnattributedCount": 8,
+      "note": "Log projection has no authoritative caller identity for remaining rows; they are not asserted to be production user failures."
+    },
+    "interpretation": "No 4xx/5xx edge responses were observed in this fixed daily window. Gateway and Postgres log counts do not prove zero client-side failures or production-wide correctness."
+  }
+}
