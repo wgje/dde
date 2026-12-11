@@ -586,8 +586,14 @@ export class TaskTrashService {
         return this.describeRestorePlan(project, receipt.operationId,
           plan.tasks.map(task => task.taskId), plan.connections.length, canRestoreTaskOnly);
       }
+      const connectionEvidenceFailure = plan.reason === 'duplicate-connection-id'
+        || plan.reason === 'connection-id-collision'
+        || plan.reason === 'missing-connection-endpoint'
+        || plan.reason === 'connection-endpoint-missing';
       return canRestoreTaskOnly
-        && (plan.reason === 'stale-structural-change' || plan.reason === 'missing-structural-witness')
+        && (connectionEvidenceFailure
+          || plan.reason === 'stale-structural-change'
+          || plan.reason === 'missing-structural-witness')
         ? { kind: 'standalone', operationId: receipt.operationId }
         : { kind: 'blocked', reason: 'structure-recovery-rejected' };
     }
@@ -626,7 +632,12 @@ export class TaskTrashService {
         return this.describeRestorePlan(current, plan.operationId,
           plan.members.map(member => member.taskId), checked.restoredConnectionIds.length, canRestoreTaskOnly);
       }
-      return canRestoreTaskOnly && checked.reason === 'stale-structural-change'
+      const connectionEvidenceFailure = checked.reason === 'missing-plan-connection'
+        || checked.reason === 'missing-connection-endpoint'
+        || checked.reason === 'connection-identity-mismatch'
+        || checked.reason === 'ambiguous-connection-tombstone';
+      return canRestoreTaskOnly
+        && (checked.reason === 'stale-structural-change' || connectionEvidenceFailure)
         ? { kind: 'standalone', operationId: plan.operationId }
         : blocked;
     } catch (error) {

@@ -386,15 +386,28 @@ describe('task structural queue processors', () => {
     expect(mockSyncService.restoreTaskStructureOperation).not.toHaveBeenCalled();
   });
 
-  it('refuses a restored manifest owned by another operation', async () => {
+  it('converges and ACKs when another operation already restored the manifest', async () => {
     mockSyncService.getTaskStructureOperation.mockResolvedValueOnce({
       status: 'ok', raw: {
         ...restoreManifestRaw, manifest_status: 'restored',
         restore_operation_id: '10000000-0000-4000-8000-000000000009',
       },
     });
-    await expect(getProcessor('task:update')(restoreAction(), context()))
-      .rejects.toThrow('restored by another operation');
+    await expect(getProcessor('task:update')(restoreAction(), context())).resolves.toBe(true);
+    expect(mockSyncService.pullTasks).toHaveBeenCalledOnce();
+    expect(mockSyncService.pullTasks).toHaveBeenCalledWith(projectId);
+    expect(mockActionQueueService.markActionSyncedRemotely).toHaveBeenCalledOnce();
+  });
+
+  it('does not ACK another operation restore when the convergence pull fails', async () => {
+    mockSyncService.getTaskStructureOperation.mockResolvedValueOnce({
+      status: 'ok', raw: {
+        ...restoreManifestRaw, manifest_status: 'restored',
+        restore_operation_id: '10000000-0000-4000-8000-000000000009',
+      },
+    });
+    mockSyncService.pullTasks.mockRejectedValueOnce(new Error('pull failed'));
+    await expect(getProcessor('task:update')(restoreAction(), context())).rejects.toThrow('pull failed');
     expect(mockActionQueueService.markActionSyncedRemotely).not.toHaveBeenCalled();
   });
 

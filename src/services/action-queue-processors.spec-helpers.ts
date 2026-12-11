@@ -125,6 +125,7 @@ export const mockSyncService = {
   buildActionQueueReplayPayloadSignature: vi.fn(buildConnectionReplayPayloadSignature),
   pushConnectionFromActionQueue: vi.fn().mockResolvedValue({ outcome: 'applied' }),
   deleteTask: vi.fn().mockResolvedValue(true),
+  pullTasks: vi.fn().mockResolvedValue([]),
   readTaskStructureMembers: vi.fn().mockResolvedValue({ status: 'ok', raw: { members: [] } }),
   applyTaskStructureKeepChildren: vi.fn().mockResolvedValue({ status: 'applied', raw: {} }),
   getTaskStructureOperation: vi.fn().mockResolvedValue({ status: 'ok', raw: {} }),

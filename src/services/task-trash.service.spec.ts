@@ -753,6 +753,48 @@ describe('TaskTrashService', () => {
       expect(recordAndUpdateDurablyOptions).toHaveProperty('structureRecoveryConsumption.operationId', receipt.operationId);
     });
 
+    it('offers standalone restore when local receipt connection evidence collides', async () => {
+      const rootId = crypto.randomUUID();
+      const childId = crypto.randomUUID();
+      const connectionId = crypto.randomUUID();
+      const deletedAt = '2026-12-11T02:00:00.000Z';
+      const rootBefore = createTask({
+        id: rootId, parentId: null, stage: 1, order: 0, rank: 10000,
+        x: 0, y: 0, shortId: 'R', content: 'root body', deletedAt: null,
+      });
+      const childBefore = createTask({
+        id: childId, parentId: rootId, stage: 2, order: 1, rank: 20000,
+        x: 10, y: 20, shortId: 'C', content: 'child body', deletedAt: null,
+      });
+      const connection = {
+        id: connectionId, source: rootId, target: childId,
+        title: 'original relation', description: 'original body',
+        deletedAt: null, updatedAt: deletedAt,
+      };
+      const rootAfter = { ...rootBefore, deletedAt, structureToken: crypto.randomUUID() };
+      const childAfter = { ...childBefore, parentId: null, stage: 1, structureToken: crypto.randomUUID() };
+      const receipt = captureTaskStructureRecoveryReceipt({
+        ownerUserId: 'local-user', projectId: 'project-1', projectGeneration: 1,
+        operationId: crypto.randomUUID(), deletedTaskId: rootId, createdAt: deletedAt,
+        before: [rootBefore, childBefore], after: [rootAfter, childAfter], connections: [connection],
+        postStructureTokens: { [rootId]: rootAfter.structureToken, [childId]: childAfter.structureToken },
+      });
+      const collidingConnection = {
+        ...connection, title: 'colliding relation', deletedAt, updatedAt: deletedAt,
+      };
+      currentProject = {
+        ...createProject([{
+          ...rootAfter,
+          deletedMeta: { parentId: null, stage: 1, order: rootAfter.order, rank: rootAfter.rank, x: rootAfter.x, y: rootAfter.y,
+            structureRecovery: receipt },
+        }, childAfter]),
+        connections: [collidingConnection],
+        syncSource: 'local-only',
+      };
+
+      await expect(service.previewRestoreTask(rootId)).resolves.toEqual({ kind: 'standalone', operationId: receipt.operationId });
+    });
+
     it('safely restores a historical task with no structure evidence into the unassigned area', async () => {
       const root = createTask({ id: 'legacy-root', title: '原任务', content: '原内容',
         parentId: 'missing-parent', deletedAt: '2026-11-01T00:00:00.000Z' });
@@ -831,6 +873,38 @@ describe('TaskTrashService', () => {
       } });
       expect(recordAndUpdateDurablyOptions).not.toHaveProperty('structureRestore');
       expect(mockTombstoneService.clearLocalTombstones).toHaveBeenCalledExactlyOnceWith(project.id, [rootId]);
+    });
+
+    it('offers standalone restore when a manifest connection is missing', async () => {
+      const { project, rootId, childId, plan } = crossDeviceFixture();
+      const missingConnectionId = crypto.randomUUID();
+      plan.localStructureRevisions = { [rootId]: '5', [childId]: '7' };
+      plan.connectionIds = [missingConnectionId];
+      plan.connections = [{ id: missingConnectionId, deletedAt: '2026-12-07T10:00:00.000Z' }];
+      currentProject = {
+        ...project,
+        tasks: [{ ...project.tasks[0], structureRevision: '5' }, { ...project.tasks[1], structureRevision: '7' }],
+      };
+      manifestRecovery.loadRestorePlan.mockResolvedValue({
+        operationId: plan.operationId, projectId: project.id, deletedTaskId: rootId,
+        manifestDigest: 'c'.repeat(64), restorePlan: plan,
+      });
+      await expect(service.previewRestoreTask(rootId)).resolves.toEqual({ kind: 'standalone', operationId: plan.operationId });
+    });
+
+    it('offers standalone restore when a manifest connection tombstone is ambiguous', async () => {
+      const { project, rootId, childId, plan } = crossDeviceFixture();
+      plan.localStructureRevisions = { [rootId]: '5', [childId]: '7' };
+      plan.connections = [{ id: plan.connectionIds[0], deletedAt: '2026-12-07T10:00:00.001Z' }];
+      currentProject = {
+        ...project,
+        tasks: [{ ...project.tasks[0], structureRevision: '5' }, { ...project.tasks[1], structureRevision: '7' }],
+      };
+      manifestRecovery.loadRestorePlan.mockResolvedValue({
+        operationId: plan.operationId, projectId: project.id, deletedTaskId: rootId,
+        manifestDigest: 'c'.repeat(64), restorePlan: plan,
+      });
+      await expect(service.previewRestoreTask(rootId)).resolves.toEqual({ kind: 'standalone', operationId: plan.operationId });
     });
 
     it('refuses both recovery modes if the deleted root revision has changed', async () => {

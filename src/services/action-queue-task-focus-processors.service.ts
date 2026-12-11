@@ -776,14 +776,15 @@ export class ActionQueueTaskFocusProcessorsService {
       operation, plan, plan.operationId, 'inverse',
     );
     if (manifest.manifestStatus === 'restored') {
+      // A different device may have completed this manifest first. The parsed
+      // manifest is already bound to this project's full structural receipt.
+      // Pull once before ACK so local state converges instead of retrying forever.
       if (manifest.restoreOperationId?.toLowerCase() !== action.operationId.toLowerCase()) {
-        throw new Error('structure manifest was restored by another operation');
+        await this.taskSyncOps.pullTasks(plan.projectId);
+        if (!isCurrent()) return stale();
       }
-      // Same-operation replay: the full manifest binding above is the ACK,
-      // never the lone status/restore_operation_id pair.
       return this.markRemoteActionSuccess(action.id);
     }
-
     const result = await this.taskSyncOps.restoreTaskStructureOperation({
       operation_id: plan.operationId,
       restore_operation_id: action.operationId,

@@ -1603,7 +1603,53 @@ export type Database = {
           },
         ]
       }
-      task_tombstones: {
+      task_structure_task_only_restore_receipts: {
+        Row: {
+          deleted_task_id: string
+          expected_deleted_at: string
+          manifest_digest: string
+          operation_id: string
+          owner_id: string
+          project_id: string
+          request_digest: string
+          restore_operation_id: string
+          restored_at: string
+          restored_revision: number
+        }
+        Insert: {
+          deleted_task_id: string
+          expected_deleted_at: string
+          manifest_digest: string
+          operation_id: string
+          owner_id: string
+          project_id: string
+          request_digest: string
+          restore_operation_id: string
+          restored_at?: string
+          restored_revision: number
+        }
+        Update: {
+          deleted_task_id?: string
+          expected_deleted_at?: string
+          manifest_digest?: string
+          operation_id?: string
+          owner_id?: string
+          project_id?: string
+          request_digest?: string
+          restore_operation_id?: string
+          restored_at?: string
+          restored_revision?: number
+        }
+        Relationships: [
+          {
+            foreignKeyName: "task_structure_task_only_restore_receipts_operation_id_fkey"
+            columns: ["operation_id"]
+            isOneToOne: true
+            referencedRelation: "task_structure_operation_manifests"
+            referencedColumns: ["operation_id"]
+          },
+        ]
+      }      task_tombstones: {
         Row: {
           deleted_at: string
           deleted_by: string | null
