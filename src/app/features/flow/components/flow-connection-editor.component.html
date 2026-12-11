@@ -81,6 +81,35 @@
           <!-- 跨树连接：支持编辑标题和描述 -->
           @if (isEditMode()) {
             <!-- 编辑模式 -->
+            <!-- 关联类型：仅显式点击时写入，渲染/失焦不自动分类 -->
+            @if (renderedData()?.connectionId && !readOnly()) {
+              <div
+                class="flex items-center gap-1"
+                role="group"
+                aria-label="关联类型"
+                data-testid="connection-relation-kind">
+                <button
+                  type="button"
+                  (click)="onRelationKindChange('reference')"
+                  [attr.aria-pressed]="editingRelationKind === 'reference'"
+                  class="flex-1 min-h-9 px-2 text-xs rounded border transition-colors"
+                  [ngClass]="editingRelationKind === 'reference'
+                    ? 'border-indigo-400 bg-indigo-50 text-indigo-700 dark:border-indigo-500 dark:bg-indigo-900/40 dark:text-indigo-200'
+                    : 'border-stone-200 text-stone-500 hover:border-indigo-300 dark:border-stone-700 dark:text-stone-400'">
+                  引用
+                </button>
+                <button
+                  type="button"
+                  (click)="onRelationKindChange('dependency')"
+                  [attr.aria-pressed]="editingRelationKind === 'dependency'"
+                  class="flex-1 min-h-9 px-2 text-xs rounded border transition-colors"
+                  [ngClass]="editingRelationKind === 'dependency'
+                    ? 'border-indigo-400 bg-indigo-50 text-indigo-700 dark:border-indigo-500 dark:bg-indigo-900/40 dark:text-indigo-200'
+                    : 'border-stone-200 text-stone-500 hover:border-indigo-300 dark:border-stone-700 dark:text-stone-400'">
+                  依赖
+                </button>
+              </div>
+            }
             <!-- 标题输入 -->
             <div>
               <label class="text-[9px] text-stone-400 dark:text-stone-500 font-medium block mb-0.5">标题（外显）</label>

@@ -59,6 +59,8 @@ export class DemoFlowControlsMemory {
         @case ('link-delete-hint') { <app-flow-link-delete-hint [hint]="deleteHint" (confirm)="result('已解除虚拟关联')" (cancel)="result('保留虚拟关联')" /> }
         @case ('connection-preview') { <ng-container *ngTemplateOutlet="editor" /> }
         @case ('connection-edit') { <ng-container *ngTemplateOutlet="editor" /> }
+        @case ('connection-edit-unclassified') { <ng-container *ngTemplateOutlet="editor" /> }
+        @case ('connection-edit-reclassified') { <ng-container *ngTemplateOutlet="editor" /> }
         @case ('connection-parent') { <ng-container *ngTemplateOutlet="editor" /> }
         @case ('toolbar') { <ng-container *ngTemplateOutlet="toolbar" /> }
         @case ('toolbar-mobile') { <ng-container *ngTemplateOutlet="toolbar" /> }
@@ -88,8 +90,8 @@ export class DemoFlowControlsPreviewComponent {
   readonly linkMenu: LinkActionMenu = { link: { data: {} }, x: 160, y: 220, isCrossTree: true };
   readonly parentMenu = { ...this.linkMenu, isCrossTree: false };
   readonly deleteHint: LinkDeleteHint = { link: { data: {} }, x: 160, y: 160, isCrossTree: true };
-  readonly connection = signal<ConnectionEditorData>({ sourceId: this.source.id, targetId: this.target.id, title: '方案完成后开始实现', description: '这是一条可编辑的虚拟关联。', isCrossTree: true, mode: 'preview', x: 16, y: 32 });
-  constructor() { effect(() => { const state = this.state(); this.associationEditorOpen.set(false); this.memory.mobile.set(state === 'toolbar-mobile'); this.linkMode.set(state === 'toolbar-link'); this.connection.update(value => ({ ...value, mode: state === 'connection-edit' || state === 'link-action-edit-result' ? 'edit' : 'preview', isCrossTree: state !== 'connection-parent' })); }); }
+  readonly connection = signal<ConnectionEditorData>({ connectionId: crypto.randomUUID(), sourceId: this.source.id, targetId: this.target.id, title: '方案完成后开始实现', description: '这是一条可编辑的虚拟关联。', relationKind: 'reference', isCrossTree: true, mode: 'preview', x: 16, y: 32 });
+  constructor() { effect(() => { const state = this.state(); this.associationEditorOpen.set(false); this.memory.mobile.set(state === 'toolbar-mobile'); this.linkMode.set(state === 'toolbar-link'); this.connection.update(value => ({ ...value, mode: state === 'connection-edit' || state === 'connection-edit-unclassified' || state === 'connection-edit-reclassified' || state === 'link-action-edit-result' ? 'edit' : 'preview', relationKind: state === 'connection-edit-reclassified' ? 'dependency' : state === 'connection-edit-unclassified' ? undefined : 'reference', isCrossTree: state !== 'connection-parent' })); }); }
   private task(title: string, stage: number): Task { return { id: crypto.randomUUID(), title, content: '可放心操作的虚拟任务', stage, parentId: null, order: 1, rank: 100, status: 'active', x: 0, y: 0, createdDate: '2026-01-01T12:00:00.000Z', displayId: String(stage) }; }
   finishBatch(confirmed: boolean): void { this.controlClosed.set(true); this.result(confirmed ? '已删除虚拟任务' : '已取消删除'); }
   readonly associationEditorOpen = signal(false);
@@ -99,7 +101,7 @@ export class DemoFlowControlsPreviewComponent {
     this.result('已请求编辑虚拟关联');
   }
   result(message: string): void { this.memory.message.set(message); }
-  saveConnection(payload: ConnectionEditorSavePayload): void { this.connection.update(value => ({ ...value, title: payload.title, description: payload.description })); this.result('虚拟关联已保存'); }
+  saveConnection(payload: ConnectionEditorSavePayload): void { this.connection.update(value => ({ ...value, title: payload.title, description: payload.description, relationKind: payload.relationKind ?? value.relationKind })); this.result('虚拟关联已保存'); }
   connectionMode(mode: 'preview' | 'edit'): void { this.connection.update(value => ({ ...value, mode })); }
   cycleRelation(): void { this.relationMode.update(value => value === 'all' ? 'focused' : value === 'focused' ? 'hidden' : 'all'); }
 }

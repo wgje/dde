@@ -168,6 +168,7 @@ export class ConnectionAdapterService {
     title: string,
     description: string,
     connectionId?: string,
+    relationKind?: NonNullable<Connection['relationKind']>,
   ): Promise<boolean> {
     if (this.blockHintOnlyMutation('编辑关联')) {
       return false;
@@ -179,6 +180,7 @@ export class ConnectionAdapterService {
       title,
       description,
       connectionId,
+      relationKind,
     );
     if (!saved) {
       this.logger.warn('更新连接内容本地持久化失败，未标记编辑态', { sourceId, targetId });

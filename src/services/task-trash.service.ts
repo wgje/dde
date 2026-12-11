@@ -638,7 +638,8 @@ export class TaskTrashService {
       const connectionEvidenceFailure = checked.reason === 'missing-plan-connection'
         || checked.reason === 'missing-connection-endpoint'
         || checked.reason === 'connection-identity-mismatch'
-        || checked.reason === 'ambiguous-connection-tombstone';
+        || checked.reason === 'ambiguous-connection-tombstone'
+        || checked.reason === 'connection-postimage-mismatch';
       return canRestoreTaskOnly
         && (checked.reason === 'stale-structural-change' || connectionEvidenceFailure)
         ? { kind: 'standalone', operationId: plan.operationId }

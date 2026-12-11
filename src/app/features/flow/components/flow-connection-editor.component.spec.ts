@@ -678,6 +678,79 @@ describe('FlowConnectionEditorComponent', () => {
     expect(modeChangeSpy).toHaveBeenCalledWith('preview');
   });
 
+  it('编辑态显式选择关联类型后才在保存载荷中携带 relationKind', () => {
+    const dataSignal = signal<any>({
+      sourceId: 'source-task',
+      targetId: 'target-task',
+      connectionId: 'relation-a',
+      title: '旧标题',
+      description: '旧描述',
+      relationKind: 'reference',
+      x: 160,
+      y: 240,
+      isCrossTree: true,
+      mode: 'edit',
+    });
+    (component as any).position = signal({ x: 160, y: 240 });
+    (component as any).connectionTasks = signal({
+      source: createTask({ id: 'source-task', displayId: 'A' }),
+      target: createTask({ id: 'target-task', displayId: 'B' }),
+    });
+    (component as any).data = dataSignal;
+    const saveSpy = vi.fn();
+    component.save.subscribe(saveSpy);
+
+    fixture.detectChanges();
+    expect(saveSpy).not.toHaveBeenCalled();
+
+    const dependency = Array.from(
+      fixture.nativeElement.querySelectorAll('[data-testid="connection-relation-kind"] button') as NodeListOf<HTMLButtonElement>,
+    ).find(button => button.textContent?.trim() === '依赖');
+    expect(dependency).toBeDefined();
+    dependency!.click();
+    vi.advanceTimersByTime(600);
+    fixture.detectChanges();
+
+    expect(saveSpy).toHaveBeenCalledWith(expect.objectContaining({
+      sourceId: 'source-task',
+      targetId: 'target-task',
+      connectionId: 'relation-a',
+      relationKind: 'dependency',
+    }));
+  });
+
+  it('未显式切换关联类型时退出编辑不会写 relationKind', () => {
+    const dataSignal = signal<any>({
+      sourceId: 'source-task',
+      targetId: 'target-task',
+      connectionId: 'relation-a',
+      title: '旧标题',
+      description: '旧描述',
+      relationKind: 'reference',
+      x: 160,
+      y: 240,
+      isCrossTree: true,
+      mode: 'edit',
+    });
+    (component as any).position = signal({ x: 160, y: 240 });
+    (component as any).connectionTasks = signal({
+      source: createTask({ id: 'source-task', displayId: 'A' }),
+      target: createTask({ id: 'target-task', displayId: 'B' }),
+    });
+    (component as any).data = dataSignal;
+    const saveSpy = vi.fn();
+    component.save.subscribe(saveSpy);
+
+    fixture.detectChanges();
+    component.editingTitle = '旧标题';
+    component.editingDescription = '旧描述';
+    component.exitEditMode();
+    vi.advanceTimersByTime(600);
+
+    expect(component.relationKindDirty).toBe(false);
+    expect(saveSpy.mock.calls.every(([payload]) => !('relationKind' in payload))).toBe(true);
+  });
+
   registerFlowConnectionEditorSaveSyncSpecs({
     getFixture: () => fixture,
     getComponent: () => component,

@@ -94,6 +94,8 @@ export const DEMO_PREVIEW_SCENARIOS: readonly DemoPreviewScenario[] = [
   {"widget":"flow-controls","state":"link-delete-hint","title":"Flow 控件 · 解除关联","steps":"操作真实菜单和工具，只修改虚拟状态。"},
   {"widget":"flow-controls","state":"connection-preview","title":"Flow 控件 · 关联内容","steps":"操作真实菜单和工具，只修改虚拟状态。"},
   {"widget":"flow-controls","state":"connection-edit","title":"Flow 控件 · 编辑关联","steps":"操作真实菜单和工具，只修改虚拟状态。"},
+  {"widget":"flow-controls","state":"connection-edit-unclassified","title":"Flow 控件 · 未分类关联","steps":"打开旧关联，点击依赖或引用进行分类。"},
+  {"widget":"flow-controls","state":"connection-edit-reclassified","title":"Flow 控件 · 关联类型结果","steps":"直接查看显式分类结果，打开链接不提交变更。"},
   {"widget":"flow-controls","state":"connection-parent","title":"Flow 控件 · 父子关联","steps":"操作真实菜单和工具，只修改虚拟状态。"},
   {"widget":"flow-controls","state":"toolbar","title":"Flow 控件 · 工具栏","steps":"操作真实菜单和工具，只修改虚拟状态。"},
   {"widget":"flow-controls","state":"toolbar-mobile","title":"Flow 控件 · 手机工具栏","steps":"操作真实菜单和工具，只修改虚拟状态。"},

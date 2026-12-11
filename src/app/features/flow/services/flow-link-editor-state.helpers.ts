@@ -3,6 +3,7 @@ import {
   ConnectionEditorMode,
   PanelPosition,
 } from '../../../../models/flow-view-state';
+import type { Connection } from '../../../../models';
 import { UI_CONFIG } from '../../../../config';
 
 export type ExistingConnectionEditorAction =
@@ -23,12 +24,14 @@ interface ExistingConnectionEditorInput {
   requestedMode: ConnectionEditorMode;
   editorMode: ConnectionEditorMode;
   isMobile: boolean;
+  relationKind?: Connection['relationKind'];
 }
 
 interface NewConnectionEditorDataInput {
   sourceId: string;
   targetId: string;
   connectionId?: string;
+  relationKind?: Connection['relationKind'];
   title: string;
   description: string;
   isCrossTree: boolean;
@@ -56,7 +59,8 @@ export function resolveExistingConnectionEditorAction(
   const syncedPreviewData = syncPreviewEditorContent(
     input.currentEditor,
     input.title,
-    input.description
+    input.description,
+    input.relationKind,
   );
 
   if (shouldPromoteMobilePreviewEditor(input)) {
@@ -76,7 +80,8 @@ export function resolveExistingConnectionEditorAction(
   const contentChanged =
     input.currentEditor.mode !== 'edit' &&
     (input.currentEditor.title !== input.title ||
-      input.currentEditor.description !== input.description);
+      input.currentEditor.description !== input.description ||
+      (input.relationKind !== undefined && input.currentEditor.relationKind !== input.relationKind));
   const modeChanged = input.currentEditor.mode !== input.editorMode;
 
   if (!modeChanged && !contentChanged) {
@@ -101,6 +106,7 @@ export function createConnectionEditorData(
     sourceId: input.sourceId,
     targetId: input.targetId,
     ...(input.connectionId ? { connectionId: input.connectionId } : {}),
+    ...(input.relationKind ? { relationKind: input.relationKind } : {}),
     title: input.title,
     description: input.description,
     isCrossTree: input.isCrossTree,
@@ -129,7 +135,8 @@ export function scheduleConnectionEditorTextareaResize(
 function syncPreviewEditorContent(
   currentEditor: ConnectionEditorData,
   title: string,
-  description: string
+  description: string,
+  relationKind?: Connection['relationKind'],
 ): ConnectionEditorData {
   return currentEditor.mode === 'edit'
     ? currentEditor
@@ -137,6 +144,7 @@ function syncPreviewEditorContent(
         ...currentEditor,
         title,
         description,
+        ...(relationKind ? { relationKind } : {}),
       };
 }
 
