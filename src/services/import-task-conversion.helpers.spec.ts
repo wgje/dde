@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import type { Project, TaskStructureRecoveryReceipt } from '../models';
 import type { ExportTask } from './export.service';
+import { sanitizeProjectForExport } from './export-build.utils';
 import { convertExportTaskToTask } from './import-task-conversion.helpers';
+import { planTaskStructureRecovery } from './task-structure-recovery';
+import { sanitizeTask } from '../utils/validation';
 
 describe('convertExportTaskToTask', () => {
   const now = '2026-06-09T00:00:00.000Z';
@@ -168,7 +172,7 @@ describe('convertExportTaskToTask', () => {
     }));
   });
 
-  it('maps recovery evidence ids and parent references while preserving original bytes', () => {
+  it('keeps remapped import receipt evidence on its original identity and marks it non-restorable', () => {
     const idMap = new Map([
       ['task-1', 'new-task-1'],
       ['parent-1', 'new-parent-1'],
@@ -195,20 +199,70 @@ describe('convertExportTaskToTask', () => {
     expect(task.deletedMeta).toEqual(expect.objectContaining({
       parentId: 'new-root-1', stage: 2, order: 4, rank: 500, x: 6, y: 7,
       structureRecovery: expect.objectContaining({
-        deletedTaskId: 'new-parent-1',
-        tasks: [expect.objectContaining({ taskId: 'new-child-1', fields: expect.objectContaining({
-          parentId: { before: 'new-parent-1', after: 'new-root-1' },
-          displayId: { before: '3,a', after: '2,a' },
+        ownerUserId: 'owner-1', projectId: 'project-1', deletedTaskId: 'parent-1',
+        tasks: [expect.objectContaining({ taskId: 'child-1', fields: expect.objectContaining({
+          parentId: { before: 'parent-1', after: 'root-1' },
         }) })],
+        connections: [{ id: 'connection-1', source: 'parent-1', target: 'child-1' }],
         witness: expect.objectContaining({
-          auditUpdatedAt: { 'new-child-1': '2026-06-08T00:00:00.000Z' },
-          taskIds: ['new-child-1'],
+          auditUpdatedAt: { 'child-1': '2026-06-08T00:00:00.000Z' },
+          taskIds: ['child-1'],
         }),
       }),
     }));
+    expect(task.deletedMeta?.structureRecovery?.witness.importDisposition).toBe('identity-remapped');
+    expect(task.deletedMeta?.structureRecovery?.witness.structuralRevision).toBeUndefined();
+    const sanitized = sanitizeTask(task);
+    expect(sanitized.deletedMeta?.structureRecovery?.witness.importDisposition).toBe('identity-remapped');
+    const copiedProject = { id: 'copied-project', tasks: [sanitized], connections: [] } as unknown as Project;
+    const exportedCopy = sanitizeProjectForExport(copiedProject, () => []).tasks[0];
+    const reimported = convertExportTaskToTask(exportedCopy, { now });
+    expect(reimported.deletedMeta?.structureRecovery).toEqual(sanitized.deletedMeta?.structureRecovery);
+    const plan = planTaskStructureRecovery(
+      { id: 'project-1', tasks: [], connections: [] } as unknown as Project,
+      sanitized.deletedMeta!.structureRecovery!
+    );
+    expect(plan.ok).toBe(false);
   });
 
-  it('drops a malformed recovery receipt but preserves legacy deletion metadata', () => {
+  it('round-trips parking recovery pairs and connection semantics without changing identity', () => {
+    const receipt: TaskStructureRecoveryReceipt = {
+      version: 1, operationId: 'operation-preserved', kind: 'keep-children-recovery',
+      ownerUserId: 'owner-1', projectId: 'project-1', projectGeneration: 2,
+      deletedTaskId: 'parent-1', createdAt: '2026-06-08T00:00:00.000Z',
+      tasks: [{
+        taskId: 'child-1',
+        fields: {
+          parentId: { before: 'parent-1', after: 'root-1' },
+          stage: { before: 3, after: 2 }, order: { before: 4, after: 4 },
+          rank: { before: 500, after: 500 }, x: { before: 6, after: 6 }, y: { before: 7, after: 7 },
+          displayId: { before: '3,a', after: '2,a' },
+          parkingMeta: { before: { bucket: 'later', parkedAt: '2026-06-08T00:00:00.000Z' }, after: null },
+        },
+      }],
+      connections: [{
+        id: 'connection-1', source: 'parent-1', target: 'child-1',
+        relationKind: 'dependency', identityVersion: 2,
+      }],
+      witness: { auditUpdatedAt: { 'child-1': null }, taskIds: ['child-1'], changeCounts: { tasks: 1, connections: 1 } },
+    };
+    const task = convertExportTaskToTask(createExportTask({
+      deletedAt: '2026-06-08T00:00:00.000Z',
+      deletedMeta: { parentId: null, stage: 1, order: 0, rank: 10000, x: 0, y: 0, structureRecovery: receipt },
+    }), { now });
+
+    expect(task.deletedMeta?.structureRecovery?.tasks[0].fields.parkingMeta).toEqual(
+      receipt.tasks[0].fields.parkingMeta,
+    );
+    expect(task.deletedMeta?.structureRecovery?.connections).toEqual(receipt.connections);
+    expect(task.deletedMeta?.structureRecovery?.witness.structuralRevision).toBeUndefined();
+    const sanitized = sanitizeTask(task);
+    expect(sanitized.deletedMeta?.structureRecovery?.tasks[0].fields.parkingMeta).toEqual(
+      receipt.tasks[0].fields.parkingMeta,
+    );
+    expect(sanitized.deletedMeta?.structureRecovery?.connections).toEqual(receipt.connections);
+  });
+  it('preserves a malformed receipt for export without authorizing legacy recovery', () => {
     const task = convertExportTaskToTask(createExportTask({
       deletedAt: '2026-06-08T00:00:00.000Z',
       deletedMeta: {
@@ -221,6 +275,12 @@ describe('convertExportTaskToTask', () => {
       parentId: 'parent-1', stage: 2, order: 4, rank: 500, x: 6, y: 7,
     }));
     expect(task.deletedMeta?.structureRecovery).toBeUndefined();
+    const evidence = task.deletedMeta?.unverifiedStructureRecovery;
+    expect(evidence).toMatchObject({ operationId: 'operation-1', tasks: [{ taskId: 'child-1', fields: {} }] });
+    const project = { id: 'imported-project', tasks: [sanitizeTask(task)], connections: [] } as unknown as Project;
+    const exported = sanitizeProjectForExport(project, () => []).tasks[0];
+    const reimported = convertExportTaskToTask(exported, { now });
+    expect(reimported.deletedMeta?.unverifiedStructureRecovery).toEqual(evidence);
   });
 
   it('preserves exported task attention metadata on import', () => {

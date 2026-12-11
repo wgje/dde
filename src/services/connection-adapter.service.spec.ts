@@ -94,7 +94,7 @@ describe('ConnectionAdapterService', () => {
     it('添加连接成功后才显示成功提示', async () => {
       await expect(service.addCrossTreeConnection('src-1', 'tgt-1')).resolves.toBe(true);
 
-      expect(taskOps.addCrossTreeConnectionDurably).toHaveBeenCalledWith('src-1', 'tgt-1');
+      expect(taskOps.addCrossTreeConnectionDurably).toHaveBeenCalledWith('src-1', 'tgt-1', 'reference');
       expect(taskOps.addCrossTreeConnection).not.toHaveBeenCalled();
       expect(toastService.success).toHaveBeenCalledWith('已添加关联', undefined, { duration: 3000 });
     });

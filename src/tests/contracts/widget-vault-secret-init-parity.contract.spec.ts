@@ -196,12 +196,20 @@ const decemberFunctions = [
   ['20261201011000_sync_replay_identity_convergence.sql', 'sync_rpc_replay_identity'],
   ['20261201011000_sync_replay_identity_convergence.sql', 'sync_operation_log_fill_payload_digest'],
   ['20261201011000_sync_replay_identity_convergence.sql', 'sync_resolve_operation_replay'],
-  ['20261201012000_offline_command_retryable_domain_apply.sql', 'sync_apply_command_domain_tables'],
   ['20261201012000_offline_command_retryable_domain_apply.sql', 'sync_retry_offline_command_domain'],
   ['20261201012000_offline_command_retryable_domain_apply.sql', 'sync_get_offline_command_status'],
-  ['20261201012000_offline_command_retryable_domain_apply.sql', 'sync_apply_offline_command'],
   ['20261201013000_attachment_cleanup_recovery.sql', 'inspect_attachment_cleanup_dead_letters'],
   ['20261201013000_attachment_cleanup_recovery.sql', 'requeue_attachment_cleanup_dead_letter'],
+] as const;
+const domainApplySources = [
+  '20261201012000_offline_command_retryable_domain_apply.sql',
+  '20261209150000_command_domain_task_write_intent.sql',
+] as const;
+// 20261211122000 redefines the reviewed offline-command ingest in place so tombstone
+// admission is reported synchronously; both reviewed bodies must appear in this order.
+const offlineCommandSources = [
+  '20261201012000_offline_command_retryable_domain_apply.sql',
+  '20261211122000_sync_command_domain_tombstone_admission.sql',
 ] as const;
 const cleanupSecretNames = ['widget_notify_base_url', 'cleanup_attachments_bearer'];
 const cleanupInvokerSources = [
@@ -244,6 +252,20 @@ function assertAppendixSources(appendix: string): void {
     const reviewed = one(definitions(read(`supabase/migrations/${sourceName}`), name), `${sourceName} public.${name}`);
     expect(normalized(installed.body), name).toBe(normalized(reviewed.body));
   }
+  const installedDomainApply = definitions(appendix, 'sync_apply_command_domain_tables');
+  expect(installedDomainApply, 'appendix domain-apply source lineage').toHaveLength(domainApplySources.length);
+  for (const [index, sourceName] of domainApplySources.entries()) {
+    const reviewed = one(definitions(read(`supabase/migrations/${sourceName}`), 'sync_apply_command_domain_tables'), sourceName);
+    expect(installedDomainApply[index].body, sourceName).toBe(reviewed.body);
+  }
+  const installedOfflineCommand = definitions(appendix, 'sync_apply_offline_command');
+  expect(installedOfflineCommand, 'appendix offline-command source lineage').toHaveLength(offlineCommandSources.length);
+  for (const [index, sourceName] of offlineCommandSources.entries()) {
+    const reviewed = one(definitions(read(`supabase/migrations/${sourceName}`), 'sync_apply_offline_command'), sourceName);
+    expect(normalized(installedOfflineCommand[index].body), sourceName).toBe(normalized(reviewed.body));
+  }
+  expect(installedDomainApply[1].body).toContain('v_write_intent');
+  expect(installedDomainApply[1].body).not.toContain('connection.delete');
   expect(targetDdl(appendix)).toEqual([]);
   expect(executableCalls(appendix)).toBe(assertReviewedCleanupInvokers(appendix));
 }
@@ -332,7 +354,7 @@ describe('widget Vault helper SQL scanner', () => {
   });
 });
 describe('widget Vault helper fresh-init parity', () => {
-  it('binds the reviewed appendix to exact Nov 30 migration blocks and terminal Dec 1 function bodies', () => {
+  it('binds the reviewed appendix to exact Nov 30, Dec 1 and reviewed writeIntent function bodies', () => {
     const init = read(initPath);
     const start = init.indexOf(reviewedAppendixMarker);
     expect(start).toBeGreaterThanOrEqual(0);

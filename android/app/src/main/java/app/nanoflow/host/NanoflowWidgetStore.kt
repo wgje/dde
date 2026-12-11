@@ -63,6 +63,10 @@ class NanoflowWidgetStore internal constructor(
   private val bindingMirrorEpochKey = longPreferencesKey("binding.mirror.epoch")
   private val bindingMirrorDeviceIdKey = stringPreferencesKey("binding.mirror.deviceId")
   private val bindingMirrorGenerationKey = intPreferencesKey("binding.mirror.generation")
+  private val bootstrapCommitKey = stringPreferencesKey("binding.mirror.bootstrapCommit")
+  private val bootstrapHostKey = intPreferencesKey("binding.mirror.bootstrapHost")
+  private val bootstrapInstanceKey = stringPreferencesKey("binding.mirror.bootstrapInstance")
+  private val bootstrapNonceKey = stringPreferencesKey("binding.mirror.bootstrapNonce")
   private val pendingBootstrapNoncePrefix = "instance.bootstrapNonce."
   private val pendingBootstrapIssuedAtPrefix = "instance.bootstrapIssuedAt."
   private val pendingBootstrapPushTokenPrefix = "instance.bootstrapPushToken."
@@ -224,28 +228,27 @@ class NanoflowWidgetStore internal constructor(
     true
   }
 
-  suspend fun applyBootstrapPayload(payload: WidgetBootstrapPayload, acceptedPushToken: String?) {
-    val normalizedWidgetToken = payload.widgetToken.trim().takeIf { it.isNotBlank() } ?: return
-    val normalizedInstallationId = payload.installationId.trim().takeIf { it.isNotBlank() } ?: return
-    val normalizedDeviceId = payload.deviceId.trim().takeIf { it.isNotBlank() } ?: return
-    val normalizedExpiresAt = payload.expiresAt.trim().takeIf { it.isNotBlank() } ?: return
-    val normalizedSupabaseUrl = payload.supabaseUrl
-      ?.trim()
-      ?.trimEnd('/')
-      ?.takeIf { it.isNotBlank() }
-    val normalizedAcceptedPushToken = acceptedPushToken
-      ?.trim()
-      ?.takeIf { it.isNotBlank() }
-    val hostWidgetId = payload.hostInstanceId.toIntOrNull()
-    val hostInstanceId = payload.instanceId?.trim()?.takeIf { it.isNotBlank() }
-
+  suspend fun finalizeBootstrapPayload(payload: WidgetBootstrapPayload, acceptedPushToken: String?) {
+    val normalizedWidgetToken = payload.widgetToken.trim().also { require(it.isNotEmpty()) }
+    val normalizedInstallationId = payload.installationId.trim().also { require(it.isNotEmpty()) }
+    val normalizedDeviceId = payload.deviceId.trim().also { require(it.isNotEmpty()) }
+    val normalizedExpiresAt = payload.expiresAt.trim().also { require(it.isNotEmpty()) }
+    val normalizedSupabaseUrl = payload.supabaseUrl?.trim()?.trimEnd('/')?.takeIf { it.isNotBlank() }
+    val normalizedAcceptedPushToken = acceptedPushToken?.trim()?.takeIf { it.isNotBlank() }
+    val hostWidgetId = requireNotNull(payload.hostInstanceId.toIntOrNull())
+    val hostInstanceId = requireNotNull(payload.instanceId?.trim()?.takeIf { it.isNotBlank() })
+    val nonceKey = stringPreferencesKey(pendingBootstrapNonceKey(hostWidgetId))
+    val instanceKey = instanceIdKey(hostWidgetId)
     val target = NanoflowWidgetBindingIdentity(normalizedDeviceId, payload.bindingGeneration)
-    authoritativeRefreshAttempts.invalidateWidgetBinding()
     bindingMutex.withLock {
       val snapshot = context.widgetDataStore.data.first()
+      check(snapshot[instanceKey] == hostInstanceId && snapshot[nonceKey] == payload.bootstrapNonce) {
+        "Bootstrap instance or nonce was superseded"
+      }
       migrateLegacySecureFields(snapshot)
       authoritativeRefreshAttempts.invalidateWidgetBinding()
       processFence.replaceBinding(null)
+      val commitId = UUID.randomUUID().toString()
       val pending = NanoflowWidgetBindingMirror(
         NanoflowWidgetBindingMirrorPhase.INVALIDATING,
         (snapshot[bindingMirrorEpochKey] ?: 0L) + 1L,
@@ -253,6 +256,10 @@ class NanoflowWidgetStore internal constructor(
       )
       context.widgetDataStore.edit { prefs ->
         writeBindingMirror(prefs, pending)
+        prefs[bootstrapCommitKey] = commitId
+        prefs[bootstrapHostKey] = hostWidgetId
+        prefs[bootstrapInstanceKey] = hostInstanceId
+        prefs[bootstrapNonceKey] = payload.bootstrapNonce
         authoritativeState.clearMismatched(prefs, target, pending.epoch)
         NanoflowWidgetFocusHintPreferences.clearAll(prefs)
       }
@@ -262,6 +269,7 @@ class NanoflowWidgetStore internal constructor(
           .putString("binding.installationId", normalizedInstallationId)
           .putString("binding.deviceId", normalizedDeviceId)
           .putString("binding.widgetToken", normalizedWidgetToken)
+          .putString(bootstrapCommitKey.name, commitId)
           .putInt("binding.bindingGeneration", payload.bindingGeneration)
           .putString("binding.expiresAt", normalizedExpiresAt)
           .putString("binding.supabaseUrl", normalizedSupabaseUrl)
@@ -276,8 +284,13 @@ class NanoflowWidgetStore internal constructor(
       retireLegacySecureFields(snapshot)
       context.widgetDataStore.edit { prefs ->
         check(readBindingMirror(prefs) == pending) { "Widget binding transition was superseded" }
+        check(prefs[instanceKey] == hostInstanceId && prefs[nonceKey] == payload.bootstrapNonce) {
+          "Bootstrap instance or nonce was superseded"
+        }
+        // The binding becomes readable in the same write that consumes its nonce.
+        removePendingBootstrap(prefs, hostWidgetId)
+        clearBootstrapCommit(prefs)
         writeBindingMirror(prefs, pending.copy(phase = NanoflowWidgetBindingMirrorPhase.ACTIVE))
-        if (hostWidgetId != null && hostInstanceId != null) prefs[instanceIdKey(hostWidgetId)] = hostInstanceId
       }
       processFence.replaceBinding(target)
     }
@@ -290,26 +303,27 @@ class NanoflowWidgetStore internal constructor(
       ?.takeIf { it.isNotBlank() }
   }
 
-  suspend fun issueBootstrapNonce(appWidgetId: Int, requestedPushToken: String?): String {
-    val nonce = UUID.randomUUID().toString()
-    val issuedAtMs = System.currentTimeMillis()
-    val normalizedRequestedPushToken = requestedPushToken
-      ?.trim()
-      ?.takeIf { it.isNotBlank() }
+  suspend fun issueBootstrapNonce(appWidgetId: Int, requestedPushToken: String?): String =
+    bindingMutex.withLock {
+      val nonce = UUID.randomUUID().toString()
+      val issuedAtMs = System.currentTimeMillis()
+      val normalizedRequestedPushToken = requestedPushToken
+        ?.trim()
+        ?.takeIf { it.isNotBlank() }
 
-    context.widgetDataStore.edit { prefs ->
-      prefs[stringPreferencesKey(pendingBootstrapNonceKey(appWidgetId))] = nonce
-      prefs[longPreferencesKey(pendingBootstrapIssuedAtKey(appWidgetId))] = issuedAtMs
-      val requestedPushTokenKey = stringPreferencesKey(pendingBootstrapPushTokenKey(appWidgetId))
-      if (normalizedRequestedPushToken == null) {
-        prefs.remove(requestedPushTokenKey)
-      } else {
-        prefs[requestedPushTokenKey] = normalizedRequestedPushToken
+      context.widgetDataStore.edit { prefs ->
+        prefs[stringPreferencesKey(pendingBootstrapNonceKey(appWidgetId))] = nonce
+        prefs[longPreferencesKey(pendingBootstrapIssuedAtKey(appWidgetId))] = issuedAtMs
+        val requestedPushTokenKey = stringPreferencesKey(pendingBootstrapPushTokenKey(appWidgetId))
+        if (normalizedRequestedPushToken == null) {
+          prefs.remove(requestedPushTokenKey)
+        } else {
+          prefs[requestedPushTokenKey] = normalizedRequestedPushToken
+        }
       }
-    }
 
-    return nonce
-  }
+      nonce
+    }
 
   suspend fun readPendingBootstrap(appWidgetId: Int): PendingBootstrapState? {
     val snapshot = context.widgetDataStore.data.first()
@@ -319,30 +333,41 @@ class NanoflowWidgetStore internal constructor(
     return PendingBootstrapState(nonce = nonce, issuedAtMs = issuedAtMs, requestedPushToken = requestedPushToken)
   }
 
-  suspend fun clearPendingBootstrap(appWidgetId: Int) {
+  suspend fun clearPendingBootstrap(appWidgetId: Int) = bindingMutex.withLock {
+    context.widgetDataStore.edit { removePendingBootstrap(it, appWidgetId) }
+  }
+
+  suspend fun clearPendingBootstrapIfMatches(appWidgetId: Int, expectedNonce: String) = bindingMutex.withLock {
     context.widgetDataStore.edit { prefs ->
-      prefs.remove(stringPreferencesKey(pendingBootstrapNonceKey(appWidgetId)))
-      prefs.remove(longPreferencesKey(pendingBootstrapIssuedAtKey(appWidgetId)))
-      prefs.remove(stringPreferencesKey(pendingBootstrapPushTokenKey(appWidgetId)))
+      if (prefs[stringPreferencesKey(pendingBootstrapNonceKey(appWidgetId))] == expectedNonce) {
+        removePendingBootstrap(prefs, appWidgetId)
+      }
     }
   }
 
-  suspend fun persistInstanceId(appWidgetId: Int, instanceId: String) =
-    context.widgetDataStore.edit { it[instanceIdKey(appWidgetId)] = instanceId }
+  private fun removePendingBootstrap(prefs: MutablePreferences, appWidgetId: Int) {
+    prefs.remove(stringPreferencesKey(pendingBootstrapNonceKey(appWidgetId)))
+    prefs.remove(longPreferencesKey(pendingBootstrapIssuedAtKey(appWidgetId)))
+    prefs.remove(stringPreferencesKey(pendingBootstrapPushTokenKey(appWidgetId)))
+  }
 
-  suspend fun ensureInstanceId(appWidgetId: Int): String {
+  suspend fun persistInstanceId(appWidgetId: Int, instanceId: String) = bindingMutex.withLock {
+    context.widgetDataStore.edit { it[instanceIdKey(appWidgetId)] = instanceId }
+  }
+
+  suspend fun ensureInstanceId(appWidgetId: Int): String = bindingMutex.withLock {
     val snapshot = context.widgetDataStore.data.first()
     val key = instanceIdKey(appWidgetId)
     val existing = snapshot[key]
     if (!existing.isNullOrBlank()) {
-      return existing
+      existing
+    } else {
+      val instanceId = UUID.randomUUID().toString()
+      context.widgetDataStore.edit { prefs ->
+        prefs[key] = instanceId
+      }
+      instanceId
     }
-
-    val instanceId = UUID.randomUUID().toString()
-    context.widgetDataStore.edit { prefs ->
-      prefs[key] = instanceId
-    }
-    return instanceId
   }
 
   suspend fun readInstanceId(appWidgetId: Int): String? = context.widgetDataStore.data.first()[instanceIdKey(appWidgetId)]
@@ -515,11 +540,13 @@ class NanoflowWidgetStore internal constructor(
     )
     context.widgetDataStore.edit { prefs ->
       writeBindingMirror(prefs, pending)
+      clearBootstrapCommit(prefs)
       authoritativeState.clearMismatched(prefs, null, pending.epoch)
       NanoflowWidgetFocusHintPreferences.clearAll(prefs)
     }
     synchronized(pushTokenLock) {
       val editor = securePreferences.edit().remove("binding.widgetToken")
+        .remove(bootstrapCommitKey.name)
         .remove("binding.bindingGeneration").remove("binding.expiresAt")
         .remove("binding.registeredPushToken").remove("binding.registeredPushTokenAckAtMs")
       if (clearPendingPushToken) editor.remove("binding.pendingPushToken")
@@ -742,10 +769,38 @@ class NanoflowWidgetStore internal constructor(
     val identity = secure?.let { NanoflowWidgetBindingIdentity(it.deviceId, it.bindingGeneration) }
     val current = readBindingMirror(snapshot)
     val resolved = NanoflowWidgetBindingMirrorRecovery.resolve(current, identity)
-    if (resolved != current) context.widgetDataStore.edit { writeBindingMirror(it, resolved) }
+    val commitId = snapshot[bootstrapCommitKey]
+    if (commitId != null) {
+      val hostId = snapshot[bootstrapHostKey]
+      val instanceId = snapshot[bootstrapInstanceKey]
+      val nonce = snapshot[bootstrapNonceKey]
+      if (current?.phase != NanoflowWidgetBindingMirrorPhase.INVALIDATING ||
+        resolved.phase != NanoflowWidgetBindingMirrorPhase.ACTIVE ||
+        securePreferences.getString(bootstrapCommitKey.name, null) != commitId ||
+        hostId == null || instanceId == null || nonce == null || snapshot[instanceIdKey(hostId)] != instanceId ||
+        snapshot[stringPreferencesKey(pendingBootstrapNonceKey(hostId))] != nonce
+      ) {
+        processFence.replaceBinding(null)
+        return null
+      }
+      context.widgetDataStore.edit { prefs ->
+        removePendingBootstrap(prefs, hostId)
+        clearBootstrapCommit(prefs)
+        writeBindingMirror(prefs, resolved)
+      }
+    } else if (resolved != current) {
+      context.widgetDataStore.edit { writeBindingMirror(it, resolved) }
+    }
     val active = resolved.phase == NanoflowWidgetBindingMirrorPhase.ACTIVE && resolved.target == identity
     processFence.replaceBinding(if (active) identity else null)
     return secure?.takeIf { active }
+  }
+
+  private fun clearBootstrapCommit(prefs: MutablePreferences) {
+    prefs.remove(bootstrapCommitKey)
+    prefs.remove(bootstrapHostKey)
+    prefs.remove(bootstrapInstanceKey)
+    prefs.remove(bootstrapNonceKey)
   }
 
   private fun readBindingMirror(prefs: Preferences): NanoflowWidgetBindingMirror? {

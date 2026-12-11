@@ -132,6 +132,19 @@ export interface ConnectionPayload {
   sourceUserId?: string;
 }
 
+export function isStructuralTaskPayload(payload: unknown): boolean {
+  if (!payload || typeof payload !== 'object') return false;
+  const value = payload as Record<string, unknown>;
+  return value['structureKeepChildren'] !== undefined || value['structureRestore'] !== undefined
+    || value['structureTaskOnlyRestore'] !== undefined;
+}
+
+export interface TaskStructureTaskOnlyRestoreBinding {
+  operationId: string;
+  deletedTaskId: string;
+  expectedDeletedAt: string;
+}
+
 export interface TaskPayload {
   task: Task;
   projectId: string;
@@ -139,6 +152,8 @@ export interface TaskPayload {
   writeIntent?: TaskWriteIntent;
   /** Exact inverse of an applied keep-children manifest; never a generic upsert. */
   structureRestore?: TaskStructureRestorePlan;
+  /** Root-only recovery when the original structure is no longer safely invertible. */
+  structureTaskOnlyRestore?: TaskStructureTaskOnlyRestoreBinding;
 }
 
 export interface TaskDeletePayload {

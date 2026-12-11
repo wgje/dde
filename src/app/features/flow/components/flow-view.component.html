@@ -391,5 +391,5 @@
   [data]="link.linkTypeDialog()"
   (cancel)="link.cancelLinkCreate()"
   (parentChildLink)="confirmParentChildLink()"
-  (crossTreeLink)="confirmCrossTreeLink()">
+  (crossTreeLink)="confirmCrossTreeLink($event)">
 </app-flow-link-type-dialog>

@@ -1,6 +1,7 @@
 import { Injector, runInInjectionContext } from '@angular/core';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Connection, Project, Task } from '../../models';
+import { LAYOUT_CONFIG } from '../../config';
 import { TombstoneService } from '../../core-bridge';
 import { AuthService } from '../../services/auth.service';
 import { LayoutService } from '../../services/layout.service';
@@ -9,6 +10,7 @@ import { ParkingService } from '../../services/parking.service';
 import { ProjectStateService } from '../../services/project-state.service';
 import { TaskRecordTrackingService } from '../../services/task-record-tracking.service';
 import { TaskTrashService } from '../../services/task-trash.service';
+import { ToastService } from '../../services/toast.service';
 import { createProject, createTask } from '../../services/task-trash.service.spec-helpers';
 import { sanitizeProjectForExport, type ExportProject } from '../../services/export-build.utils';
 import { convertExportTaskToTask } from '../../services/import-task-conversion.helpers';
@@ -36,6 +38,7 @@ describe('keep-children deletion -> original-structure recovery', () => {
   let originalRelation: Connection;
   let clearTombstones: ReturnType<typeof vi.fn>;
   let beforeMutation: (() => void) | null;
+  let layoutService: { rebalance: ReturnType<typeof vi.fn> };
 
   const task = (id: string): Task => {
     const found = project.tasks.find(candidate => candidate.id === id);
@@ -69,6 +72,7 @@ describe('keep-children deletion -> original-structure recovery', () => {
     project.connections = [originalRelation];
     clearTombstones = vi.fn();
     beforeMutation = null;
+    layoutService = { rebalance: vi.fn((value: Project) => value) };
     const recorder = {
       recordAndUpdateDurably: vi.fn(async (
         mutate: (value: Project) => Project,
@@ -108,7 +112,7 @@ describe('keep-children deletion -> original-structure recovery', () => {
     };
     const injector = Injector.create({ providers: [
       { provide: LoggerService, useValue: { category: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }) } },
-      { provide: LayoutService, useValue: { rebalance: (value: Project) => value } },
+      { provide: LayoutService, useValue: layoutService },
       { provide: ProjectStateService, useValue: {
         activeProject: () => project, getTask: (id: string) => task(id),
         captureActiveProjectOwner: () => ({ projectId: project.id, generation: projectGeneration }),
@@ -139,6 +143,72 @@ describe('keep-children deletion -> original-structure recovery', () => {
       rank: originalChild.rank, x: originalChild.x, y: originalChild.y,
     });
     expect(project.connections).toContainEqual(originalRelation);
+  });
+
+  it('captures real sibling order, rank and display changes and restores them without replacing later content', async () => {
+    const siblingId = crypto.randomUUID();
+    const secondChildId = crypto.randomUUID();
+    project = {
+      ...project,
+      connections: [],
+      tasks: [
+        createTask({ id: rootId, parentId: null, stage: 1, order: 1, rank: 10000, x: 10, y: 10, displayId: '1', title: 'root' }),
+        createTask({ id: parentId, parentId: rootId, stage: 2, order: 1, rank: 20000, x: 20, y: 20, displayId: '1,a', title: 'deleted parent' }),
+        createTask({ id: childId, parentId, stage: 3, order: 1, rank: 21000, x: 30, y: 30, displayId: '1,a,a', title: 'first promoted child' }),
+        createTask({ id: secondChildId, parentId, stage: 3, order: 2, rank: 22000, x: 40, y: 40, displayId: '1,a,b', title: 'second promoted child' }),
+        createTask({ id: siblingId, parentId: rootId, stage: 2, order: 2, rank: 22000, x: 50, y: 50, displayId: '1,b', title: 'sibling' }),
+      ],
+    };
+    const realLayout = runInInjectionContext(Injector.create({ providers: [
+      { provide: LoggerService, useValue: { category: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }) } },
+      { provide: ToastService, useValue: { warning: vi.fn() } },
+    ] }), () => new LayoutService());
+    layoutService.rebalance.mockImplementation((value: Project) => realLayout.rebalance(value));
+
+    const deletion = await service.deleteTaskDurably(parentId, true);
+    expect(deletion.saved).toBe(true);
+    expect(task(childId)).toMatchObject({ parentId: rootId, stage: 2 });
+    expect(task(secondChildId)).toMatchObject({ parentId: rootId, stage: 2 });
+    expect(task(parentId).stage).toBeNull();
+    expect(task(siblingId)).toMatchObject({ order: 3, rank: 22000 + LAYOUT_CONFIG.RANK_STEP, displayId: '1,c' });
+
+    const receipt = task(parentId).deletedMeta?.structureRecovery;
+    if (!receipt) throw new Error('expected recovery receipt');
+    const siblingEntry = receipt.tasks.find(entry => entry.taskId === siblingId);
+    expect(siblingEntry?.fields.order).toEqual({ before: 2, after: 3 });
+    expect(siblingEntry?.fields.rank).toEqual({ before: 22000, after: 22000 + LAYOUT_CONFIG.RANK_STEP });
+    expect(siblingEntry?.fields.displayId).toEqual({ before: '1,b', after: '1,c' });
+
+    project = { ...project, tasks: project.tasks.map(item => item.id === siblingId
+      ? { ...item, title: 'later sibling title', content: 'later sibling body', updatedAt: new Date().toISOString() }
+      : item) };
+    const restore = await service.restoreTaskDurably(parentId);
+    expect(restore.saved).toBe(true);
+    expect(task(parentId).deletedAt).toBeNull();
+    expect(task(childId)).toMatchObject({ parentId, stage: 3, order: 1, rank: 21000, displayId: '1,a,a' });
+    expect(task(secondChildId)).toMatchObject({ parentId, stage: 3, order: 2, rank: 22000, displayId: '1,a,b' });
+    expect(task(siblingId)).toMatchObject({
+      parentId: rootId, stage: 2, order: 2, rank: 22000, displayId: '1,b',
+      title: 'later sibling title', content: 'later sibling body',
+    });
+  });
+  it('keeps a quarantined recovery receipt out of every local restore entry point', async () => {
+    await deleteKeepingChildren();
+    const root = task(parentId);
+    const meta = root.deletedMeta!;
+    const { structureRecovery, ...legacyProperties } = meta;
+    const evidence = { ...structureRecovery, tasks: [{ taskId: childId, fields: {} }] };
+    project = { ...project, tasks: project.tasks.map(item => item.id === parentId
+      ? { ...item, deletedMeta: { ...legacyProperties, unverifiedStructureRecovery: evidence } }
+      : item) };
+    const before = structuredClone(project);
+    clearTombstones.mockClear();
+
+    expect(await service.previewRestoreTask(parentId)).toEqual({ kind: 'blocked', reason: 'structure-recovery-rejected' });
+    expect(await service.restoreStandaloneTaskDurably(parentId)).toBe(false);
+    expect(await service.restoreTaskDurably(parentId)).toMatchObject({ saved: false, blockedReason: 'structure-recovery-rejected' });
+    expect(project).toEqual(before);
+    expect(clearTombstones).not.toHaveBeenCalled();
   });
 
   it('restores original structure without replacing a later content edit', async () => {

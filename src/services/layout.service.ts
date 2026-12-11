@@ -82,25 +82,25 @@ export class LayoutService {
       return project;
     }
     
-    const tasks = project.tasks.map(t => ({ ...t }));
-    const isVisibleTask = this.isVisibleLayoutTask;
+    const tasks = project.tasks.map(task => task.deletedAt ? task : { ...task });
+    const layoutTasks = tasks.filter(task => !task.deletedAt);
     const byId = this.createTaskMap(tasks);
 
-    this.initializeRebalanceTasks(tasks, byId);
+    this.initializeRebalanceTasks(layoutTasks, tasks, byId);
 
-    this.repairMissingStageOne(tasks, byId, isVisibleTask);
-    this.normalizeStageOrdersAndPositions(tasks);
-    this.normalizeUnassignedTasks(tasks);
+    // Hidden ancestors still participate in the stage repair safety check.
+    this.repairMissingStageOne(tasks, byId, this.isVisibleLayoutTask);
+    this.normalizeStageOrdersAndPositions(layoutTasks);
+    this.normalizeUnassignedTasks(layoutTasks);
 
-    this.refreshTaskMap(byId, tasks);
-    const allRoots = this.getVisibleAssignedRoots(tasks);
-    const stage1Roots = allRoots.filter(t => t.stage === 1);
+    const allRoots = this.getVisibleAssignedRoots(layoutTasks);
+    const stage1Roots = allRoots.filter(task => task.stage === 1);
 
     this.assignRootDisplayIds(allRoots, stage1Roots);
-    this.assignChildDisplayIds(tasks, byId, allRoots);
-    this.normalizeMissingDisplayIds(tasks);
-    this.cascadeRanks(tasks, byId, stage1Roots);
-    this.renumberAssignedOrders(tasks);
+    this.assignChildDisplayIds(layoutTasks, byId, allRoots);
+    this.normalizeMissingDisplayIds(layoutTasks);
+    this.cascadeRanks(layoutTasks, byId, stage1Roots);
+    this.renumberAssignedOrders(layoutTasks);
 
     return { ...project, tasks };
   }
@@ -115,15 +115,10 @@ export class LayoutService {
     return byId;
   }
 
-  private refreshTaskMap(byId: Map<string, Task>, tasks: Task[]): void {
-    byId.clear();
-    tasks.forEach(task => byId.set(task.id, task));
-  }
-
-  private initializeRebalanceTasks(tasks: Task[], byId: Map<string, Task>): void {
+  private initializeRebalanceTasks(tasks: Task[], allTasks: Task[], byId: Map<string, Task>): void {
     tasks.forEach(task => {
       if (!task.shortId) {
-        task.shortId = this.generateShortId(tasks);
+        task.shortId = this.generateShortId(allTasks);
       }
     });
 
@@ -143,7 +138,7 @@ export class LayoutService {
     if (!task.parentId) return;
 
     const parent = byId.get(task.parentId);
-    if (!parent || parent.stage === null) return;
+    if (!parent || parent.deletedAt || parent.stage === null) return;
 
     if (task.stage === null || task.stage <= parent.stage) {
       task.stage = parent.stage + 1;
@@ -325,14 +320,15 @@ export class LayoutService {
   }
 
   private renumberAssignedOrders(tasks: Task[]): void {
-    tasks
-      .filter(task => task.stage !== null)
-      .sort((a, b) => a.stage! - b.stage! || a.rank - b.rank)
-      .forEach((task, _idx, arr) => {
-        const sameStage = arr.filter(candidate => candidate.stage === task.stage);
-        const position = sameStage.findIndex(candidate => candidate.id === task.id);
-        task.order = position + 1;
-      });
+    const orderByStage = new Map<number, number>();
+    const assigned = tasks.filter(task => task.stage !== null);
+    assigned.sort((a, b) => a.stage! - b.stage! || a.rank - b.rank);
+    for (const task of assigned) {
+      const stage = task.stage!;
+      const order = (orderByStage.get(stage) ?? 0) + 1;
+      task.order = order;
+      orderByStage.set(stage, order);
+    }
   }
 
   /** 阶段 1 整层缺席时，将最早的可见阶段补回根层，避免后续阶段全部变成 O 系孤儿链。 */

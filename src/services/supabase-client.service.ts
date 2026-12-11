@@ -16,6 +16,7 @@ import {
   buildSupabaseRequestSignature,
   getSupabaseRequestMethod,
   isGatewayRetrySafeSupabaseRequest,
+  isLegacyOwnerBoundProjectionRequest,
   redactSupabaseRequestUrl,
 } from './supabase-fetch-request.helpers';
 import {
@@ -610,7 +611,8 @@ export class SupabaseClientService {
       : url instanceof URL
         ? url.href
         : (url as Request).url;
-    if (!urlStr) return false;
+    // Keep the legacy projection request attached to its original owner.
+    if (!urlStr || isLegacyOwnerBoundProjectionRequest(url)) return false;
     // 排除 auth 端点避免递归
     if (urlStr.includes('/auth/v1/')) return false;
     return true;

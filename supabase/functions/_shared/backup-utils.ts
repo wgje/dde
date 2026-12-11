@@ -122,6 +122,8 @@ export interface BackupConnection {
   createdAt?: string;
   updatedAt?: string;
   deletedAt?: string | null;
+  relationKind?: 'dependency' | 'reference';
+  identityVersion?: 1 | 2;
 }
 
 export interface BackupAttachmentMeta {

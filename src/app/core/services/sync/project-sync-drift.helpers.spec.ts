@@ -129,6 +129,7 @@ function connectionRow(id: string, updatedAt: string): ConnectionRow {
     deleted_at: null,
     updated_at: updatedAt,
     identity_version: 1,
+    relation_kind: null,
   };
 }
 

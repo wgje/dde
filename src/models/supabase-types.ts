@@ -523,6 +523,8 @@ export interface ConnectionRow {
   description: string | null;
   /** 1/省略=旧端点唯一；2=显式独立关系。 */
   identity_version: 1 | 2;
+  /** 显式业务语义；NULL/缺省=历史未知。 */
+  relation_kind: 'dependency' | 'reference' | null;
   created_at: string;
   updated_at: string;
   /** 软删除时间戳，存在表示已标记删除 */
@@ -538,6 +540,8 @@ export interface ConnectionInsert {
   title?: string | null;
   description?: string | null;
   deleted_at?: string | null;
+  identity_version?: 1 | 2;
+  relation_kind?: 'dependency' | 'reference' | null;
 }
 
 /** 连接更新数据 */
@@ -545,6 +549,7 @@ export interface ConnectionUpdate {
   title?: string | null;
   description?: string | null;
   deleted_at?: string | null;
+  relation_kind?: 'dependency' | 'reference' | null;
 }
 
 

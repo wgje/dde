@@ -278,7 +278,7 @@ function isVisibleEndpointAfterRestore(
   }
   return !task.deletedAt && task.status !== 'archived';
 }
-function taskPlanValues(task: Task): TaskStructurePlanValues {
+export function taskPlanValues(task: Task): TaskStructurePlanValues {
   return {
     parentId: task.parentId ?? null,
     stage: task.stage ?? null,

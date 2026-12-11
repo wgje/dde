@@ -21,20 +21,56 @@ describe('connection identity version contract', () => {
     expect(service).not.toContain('constructor() {\n    void this.connectionIdentityCapability.warm();\n  }');
   });
 
-  it('carries the declaration through RPC and REST writes but omits legacy v1', () => {
+  it('carries identity and explicit relation semantics through RPC and REST writes', () => {
     const rpc = read('src/services/sync-rpc-client.service.ts');
     expect(rpc).toContain("...(conn.identityVersion === undefined ? {} : { identity_version: conn.identityVersion })");
+    expect(rpc).toContain("...(conn.relationKind === undefined ? {} : { relation_kind: conn.relationKind })");
     const rest = read('src/app/core/services/sync/connection-rest-persistence.service.ts');
     expect(rest).toContain("...(connection.identityVersion === undefined ? {} : { identity_version: connection.identityVersion })");
+    expect(rest).toContain("...(connection.relationKind === undefined ? {} : { relation_kind: connection.relationKind })");
+  });
+
+  it('keeps historical relation semantics unknown and only writes explicit kinds', () => {
+    const model = read('src/models/index.ts');
+    expect(model).toContain("relationKind?: 'dependency' | 'reference'");
+    expect(model).not.toContain("relationKind: 'dependency' | 'reference' =");
+    const create = read('src/services/task-connection.service.ts');
+    expect(create).toContain("relationKind: NonNullable<Connection['relationKind']> = 'reference'");
+    expect(create).toContain('identityVersion,');
+    expect(create).toContain('identityVersion,\n          relationKind,');
+  });
+
+  it('carries relation_kind through projections, import/export and backups', () => {
+    const config = read('src/config/sync.config.ts');
+    expect(config).toContain("CONNECTION_FIELDS: 'id,source_id,target_id,title,description,deleted_at,updated_at,identity_version,relation_kind'");
+    expect(config).toContain("CONNECTION_FULL_FIELDS: 'id,project_id,source_id,target_id,title,description,deleted_at,updated_at,identity_version,relation_kind'");
+    for (const path of [
+      'src/app/core/services/sync/project-data.service.ts',
+      'src/services/export-build.utils.ts',
+      'src/services/import-backup-conversion.helpers.ts',
+      'src/services/import.service.ts',
+      'src/utils/validation.ts',
+      'supabase/functions/_shared/backup-utils.ts',
+    ]) expect(read(path), path).toContain('relationKind');
+  });
+
+  it('adds relation kind support without rewriting historical rows', () => {
+    const migration = read('supabase/migrations/20261211001935_connection_relation_kind.sql');
+    expect(migration).toContain('ADD COLUMN IF NOT EXISTS relation_kind TEXT');
+    expect(migration).toContain("CHECK (relation_kind IS NULL OR relation_kind IN ('dependency', 'reference'))");
+    expect(migration).toContain("relation_kind = CASE WHEN v_relation_kind IS NOT NULL AND NOT v_is_stale THEN EXCLUDED.relation_kind ELSE c.relation_kind END");
+    expect(migration).not.toMatch(/UPDATE\s+public\.connections\s+SET\s+relation_kind/i);
+    const manifest = JSON.parse(read('scripts/migration-dry-run-manifest.json')) as { entries: Array<{ path: string }> };
+    expect(manifest.entries.some((entry: { path: string }) => entry.path === 'supabase/migrations/20261211001935_connection_relation_kind.sql')).toBe(true);
   });
 
   it('reads identity_version in every connection projection', () => {
     const config = read('src/config/sync.config.ts');
     expect(config).toContain(
-      "CONNECTION_FIELDS: 'id,source_id,target_id,title,description,deleted_at,updated_at,identity_version'",
+      "CONNECTION_FIELDS: 'id,source_id,target_id,title,description,deleted_at,updated_at,identity_version,relation_kind'",
     );
     expect(config).toContain(
-      "CONNECTION_FULL_FIELDS: 'id,project_id,source_id,target_id,title,description,deleted_at,updated_at,identity_version'",
+      "CONNECTION_FULL_FIELDS: 'id,project_id,source_id,target_id,title,description,deleted_at,updated_at,identity_version,relation_kind'",
     );
   });
 

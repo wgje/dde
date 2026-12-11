@@ -27,7 +27,11 @@ export interface OfflineSyncOwnerCaptureCoordinatorOptions {
   /** Capabilities that must be advertised by the remote server; local guarantees are always present. */
   readonly requiredCapabilities?: readonly OfflineSyncCapability[];
   readonly protocolProbe: () => Promise<SyncProtocolInfo | null>;
-  readonly pullProjections?: (ownerUserId: string, store: OfflineCommandStore) => Promise<void>;
+  readonly pullProjections?: (
+    ownerUserId: string,
+    store: OfflineCommandStore,
+    isCurrentOwner: () => boolean,
+  ) => Promise<void>;
   /** Drains durable commands only after the capability gate enables command mode. */
   readonly capturePendingLegacyCommands?: (ownerUserId: string, store: OfflineCommandStore) => Promise<void>;
   readonly replayPendingCommands?: (ownerUserId: string, store: OfflineCommandStore) => Promise<void>;
@@ -192,13 +196,14 @@ export class OfflineSyncOwnerCaptureCoordinator {
     this.retryRequired = capability.mode !== 'command';
     if (capability.mode !== 'command') return capability;
 
+    const isCurrentOwner = () => this.isCurrentOwner(ownerUserId, store, generation);
     try {
       // Pull before replay so dependency decisions use the latest projection; a failed pull keeps capture alive and defers replay.
-      if (this.options.pullProjections) await this.options.pullProjections(ownerUserId, store);
+      if (this.options.pullProjections) await this.options.pullProjections(ownerUserId, store, isCurrentOwner);
       if (!this.isCurrentOwner(ownerUserId, store, generation)) return null;
       if (this.options.replayPendingCommands) await this.options.replayPendingCommands(ownerUserId, store);
       if (!this.isCurrentOwner(ownerUserId, store, generation)) return null;
-      if (this.options.pullProjections) await this.options.pullProjections(ownerUserId, store);
+      if (this.options.pullProjections) await this.options.pullProjections(ownerUserId, store, isCurrentOwner);
       if (!this.isCurrentOwner(ownerUserId, store, generation)) return null;
       this.retryRequired = false;
       return capability;

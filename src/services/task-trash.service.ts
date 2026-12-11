@@ -28,6 +28,12 @@ import {
   type TaskStructureRestoreApplicationRefusal,
 } from './task-structure-restore-application';
 import type { TaskStructureRestorePlan } from './task-structure-keep-children-plan';
+import {
+  canRestoreTaskOnlyFromManifest,
+  canRestoreTaskOnlyFromReceipt,
+  restoreTaskToUnassigned,
+  type TaskOnlyRestoreBinding,
+} from './task-structure-task-only-restore';
 import { Project, Task, Connection, type TaskStructureRecoveryReceipt } from '../models';
 import { AUTH_CONFIG, TRASH_CONFIG } from '../config';
 import {
@@ -75,6 +81,12 @@ export interface DurableDeleteResult extends DeleteResult {
 export interface DurableRestoreResult extends RestoreResult {
   saved: boolean;
 }
+
+export type TrashRestorePreview =
+  | { kind: 'legacy' }
+  | { kind: 'standalone'; operationId?: string }
+  | { kind: 'structure'; operationId: string; taskTitles: string[]; connectionCount: number; canRestoreTaskOnly?: true }
+  | { kind: 'blocked'; reason: 'missing-deleted-meta' | 'structure-recovery-rejected' };
 
 interface SingleDeleteSelection {
   idsToDelete: Set<string>;
@@ -135,6 +147,7 @@ export class TaskTrashService {
       structureRecoveryBinding?: { deletedTaskId: string; operationId: string };
       structureRecoveryConsumption?: { deletedTaskId: string; operationId: string };
       structureRestore?: TaskStructureRestorePlan;
+      structureTaskOnlyRestore?: TaskOnlyRestoreBinding;
     } = {},
   ): Promise<boolean> {
     return this.recorder.recordAndUpdateDurably(mutator, {
@@ -355,8 +368,8 @@ export class TaskTrashService {
       ...project,
       tasks: project.tasks.map(task => this.createSingleSoftDeleteTaskDraft(task, context)),
       connections: project.connections.filter(
-        connection => !context.idsToDelete.has(connection.source)
-          && !context.idsToDelete.has(connection.target)
+        connection => connection.deletedAt
+          || (!context.idsToDelete.has(connection.source) && !context.idsToDelete.has(connection.target))
       )
     });
   }
@@ -388,7 +401,8 @@ export class TaskTrashService {
     const now = new Date().toISOString();
     const plannedSelection = this.createSingleDeleteSelection(activeP, taskId, keepChildren);
     const plannedDeletedConnections = activeP.connections.filter(
-      connection => plannedSelection.idsToDelete.has(connection.source) || plannedSelection.idsToDelete.has(connection.target)
+      connection => !connection.deletedAt
+        && (plannedSelection.idsToDelete.has(connection.source) || plannedSelection.idsToDelete.has(connection.target))
     );
     const operationId = crypto.randomUUID();
     let committedIdsToDelete = plannedSelection.idsToDelete;
@@ -400,7 +414,8 @@ export class TaskTrashService {
       const selection = this.createSingleDeleteSelection(project, taskId, keepChildren);
       const idsToDelete = selection.idsToDelete;
       const deletedConnections = project.connections.filter(
-        connection => idsToDelete.has(connection.source) || idsToDelete.has(connection.target)
+        connection => !connection.deletedAt
+          && (idsToDelete.has(connection.source) || idsToDelete.has(connection.target))
       );
       const mutationContext: SingleDeleteMutationContext = {
         deletedTask: authoritativeTask,
@@ -554,13 +569,224 @@ export class TaskTrashService {
   restoreTask(taskId: string): Promise<DurableRestoreResult> {
     return this.restoreTaskDurably(taskId);
   }
-  async restoreTaskDurably(taskId: string): Promise<DurableRestoreResult> {
+  async previewRestoreTask(taskId: string): Promise<TrashRestorePreview> {
+    const project = this.getActiveProject();
+    const root = project?.tasks.find(task => task.id === taskId);
+    if (!project || !root?.deletedAt) return { kind: 'blocked', reason: 'missing-deleted-meta' };
+    if (root.deletedMeta?.unverifiedStructureRecovery !== undefined) {
+      return { kind: 'blocked', reason: 'structure-recovery-rejected' };
+    }
+
+    const receipt = root.deletedMeta?.structureRecovery;
+    if (receipt) {
+      const ownerUserId = this.resolveStructureRecoveryOwner(project);
+      const plan = planTaskStructureRecovery(project, receipt, { ownerUserId: ownerUserId ?? '' });
+      const canRestoreTaskOnly = canRestoreTaskOnlyFromReceipt(project, root, receipt, ownerUserId);
+      if (plan.ok) {
+        return this.describeRestorePlan(project, receipt.operationId,
+          plan.tasks.map(task => task.taskId), plan.connections.length, canRestoreTaskOnly);
+      }
+      const connectionEvidenceFailure = plan.reason === 'duplicate-connection-id'
+        || plan.reason === 'connection-id-collision'
+        || plan.reason === 'missing-connection-endpoint'
+        || plan.reason === 'connection-endpoint-missing';
+      return canRestoreTaskOnly
+        && (connectionEvidenceFailure
+          || plan.reason === 'stale-structural-change'
+          || plan.reason === 'missing-structural-witness')
+        ? { kind: 'standalone', operationId: receipt.operationId }
+        : { kind: 'blocked', reason: 'structure-recovery-rejected' };
+    }
+
+    if (project.syncSource !== 'local-only' && this.manifestRecovery) {
+      return this.previewSyncedRestore(project, root, this.manifestRecovery);
+    }
+    return this.previewLegacyRestore(project, root);
+  }
+
+  private async previewSyncedRestore(
+    project: Project,
+    root: Task,
+    recovery: TaskStructureManifestRecoveryService,
+  ): Promise<TrashRestorePreview> {
+    const blocked: TrashRestorePreview = { kind: 'blocked', reason: 'structure-recovery-rejected' };
+    const runtimeTicket = this.projectState.captureActiveProjectOwner?.() ?? null;
+    const authFence = this.authService.captureAuthIdentityFence?.() ?? this.authService.currentUserId();
+    try {
+      const manifest = await recovery.loadRestorePlan(project.id, root.id);
+      const current = this.getActiveProject();
+      if (!current || current.id !== project.id
+        || !sameRecoveryRuntimeTicket(runtimeTicket, this.projectState.captureActiveProjectOwner?.() ?? null)
+        || authFence !== (this.authService.captureAuthIdentityFence?.() ?? this.authService.currentUserId())) {
+        return blocked;
+      }
+      const currentRoot = current.tasks.find(task => task.id === root.id);
+      if (!currentRoot?.deletedAt || currentRoot.deletedAt !== root.deletedAt || currentRoot.deletedMeta?.structureRecovery) {
+        return blocked;
+      }
+      if (!manifest) return this.previewLegacyRestore(current, currentRoot);
+      const plan = manifest.restorePlan;
+      const checked = applyTaskStructureRestorePlanToProject({ project: current, plan, now: currentRoot.deletedAt });
+      const canRestoreTaskOnly = canRestoreTaskOnlyFromManifest(current, currentRoot, plan);
+      if (checked.ok) {
+        return this.describeRestorePlan(current, plan.operationId,
+          plan.members.map(member => member.taskId), checked.restoredConnectionIds.length, canRestoreTaskOnly);
+      }
+      const connectionEvidenceFailure = checked.reason === 'missing-plan-connection'
+        || checked.reason === 'missing-connection-endpoint'
+        || checked.reason === 'connection-identity-mismatch'
+        || checked.reason === 'ambiguous-connection-tombstone';
+      return canRestoreTaskOnly
+        && (checked.reason === 'stale-structural-change' || connectionEvidenceFailure)
+        ? { kind: 'standalone', operationId: plan.operationId }
+        : blocked;
+    } catch (error) {
+      this.logger.warn('无法读取任务恢复凭证', { projectId: project.id, taskId: root.id, error });
+      return blocked;
+    }
+  }
+
+  private previewLegacyRestore(project: Project, root: Task): TrashRestorePreview {
+    const ids = collectTrashRestoreTaskIds(root.id, project.tasks);
+    if (collectTrashRestoreMissingMetadataTaskIds(project.tasks, ids).size === 0) return { kind: 'legacy' };
+    return this.canRestoreStandaloneTask(project, root) ? { kind: 'standalone' }
+      : { kind: 'blocked', reason: 'missing-deleted-meta' };
+  }
+
+  private canRestoreStandaloneTask(project: Project, root: Task): boolean {
+    return project.syncSource === 'local-only'
+      && !!root.deletedAt && !root.deletedMeta?.structureRecovery
+      && root.deletedMeta?.unverifiedStructureRecovery === undefined && !root.deletedConnections?.length
+      && !project.tasks.some(task => !task.deletedAt && task.parentId === root.id);
+  }
+
+  async restoreStandaloneTaskDurably(taskId: string, operationId?: string): Promise<boolean> {
+    if (operationId !== undefined) return this.restoreTaskOnlyWithEvidence(taskId, operationId);
+    const project = this.getActiveProject();
+    const root = project?.tasks.find(task => task.id === taskId);
+    if (!project || !root || !this.canRestoreStandaloneTask(project, root)) return false;
+    const runtimeTicket = this.projectState.captureActiveProjectOwner?.() ?? null;
+    const authFence = this.authService.captureAuthIdentityFence?.() ?? this.authService.currentUserId();
+    const expected = new Set([taskId]);
+    if (collectTrashRestoreMissingMetadataTaskIds(project.tasks, expected).size === 0) return false;
+
+    let applied = false;
+    const saved = await this.recordAndUpdateDurably(current => {
+      const task = current.tasks.find(candidate => candidate.id === taskId);
+      if (current.id !== project.id || !task || task.deletedAt !== root.deletedAt
+        || !sameRecoveryRuntimeTicket(runtimeTicket, this.projectState.captureActiveProjectOwner?.() ?? null)
+        || authFence !== (this.authService.captureAuthIdentityFence?.() ?? this.authService.currentUserId())
+        || !this.canRestoreStandaloneTask(current, task)
+        || collectTrashRestoreMissingMetadataTaskIds(current.tasks, expected).size === 0) return current;
+      const restored: Task = {
+        ...task,
+        title: task.title.trim() || task.content.trim() ? task.title : '新任务',
+        deletedAt: null,
+        parentId: null,
+        stage: null,
+        updatedAt: new Date().toISOString(),
+      };
+      applied = true;
+      return { ...current, tasks: current.tasks.map(candidate => candidate.id === taskId ? restored : candidate) };
+    });
+    if (!saved || !applied) return false;
+    this.tombstoneService.clearLocalTombstones(project.id, [taskId]);
+    return true;
+  }
+
+  private async restoreTaskOnlyWithEvidence(taskId: string, operationId: string): Promise<boolean> {
+    const project = this.getActiveProject();
+    const root = project?.tasks.find(task => task.id === taskId);
+    if (!project || !root?.deletedAt) return false;
+    const key = this.createRestoreInFlightKey(project.id, taskId);
+    if (this.restoreInFlight.has(key)) return false;
+    this.restoreInFlight.add(key);
+    try {
+      return await this.restoreTaskOnlyOnce(project, root, operationId, root.deletedAt);
+    } finally {
+      this.restoreInFlight.delete(key);
+    }
+  }
+
+  private async restoreTaskOnlyOnce(
+    project: Project, root: Task, operationId: string, expectedDeletedAt: string,
+  ): Promise<boolean> {
+    const runtimeTicket = this.projectState.captureActiveProjectOwner?.() ?? null;
+    const authFence = this.authService.captureAuthIdentityFence?.() ?? this.authService.currentUserId();
+    const scopeCurrent = () => sameRecoveryRuntimeTicket(
+      runtimeTicket, this.projectState.captureActiveProjectOwner?.() ?? null,
+    ) && authFence === (this.authService.captureAuthIdentityFence?.() ?? this.authService.currentUserId());
+    const receipt = root.deletedMeta?.structureRecovery;
+    const evidence = await this.taskOnlyEvidence(project, root, operationId);
+    if (!evidence || !scopeCurrent()) return false;
+
+    const binding = { operationId, deletedTaskId: root.id, expectedDeletedAt };
+    let applied = false;
+    const saved = await this.recordAndUpdateDurably(current => {
+      const task = current.tasks.find(candidate => candidate.id === root.id);
+      if (current.id !== project.id || !task || task.deletedAt !== expectedDeletedAt
+        || !scopeCurrent() || !evidence(current, task)) return current;
+      const restoredAt = new Date().toISOString();
+      const restored = restoreTaskToUnassigned(task, restoredAt);
+      if (task.deletedMeta?.structureRecovery) {
+        restored.lastTaskOnlyRestore = { restoredAt, receipt: task.deletedMeta.structureRecovery };
+      }
+      restored.deletedMeta = undefined;
+      restored.deletedConnections = undefined;
+      applied = true;
+      return { ...current, tasks: current.tasks.map(candidate => candidate.id === root.id ? restored : candidate) };
+    }, {
+      structureTaskOnlyRestore: binding,
+      ...(receipt ? { structureRecoveryConsumption: { deletedTaskId: root.id, operationId } } : {}),
+    });
+    if (!saved || !applied || !scopeCurrent()) return false;
+    this.tombstoneService.clearLocalTombstones(project.id, [root.id]);
+    return true;
+  }
+
+  private async taskOnlyEvidence(
+    project: Project, root: Task, operationId: string,
+  ): Promise<((project: Project, task: Task) => boolean) | null> {
+    const receipt = root.deletedMeta?.structureRecovery;
+    if (receipt) {
+      if (receipt.operationId !== operationId) return null;
+      const expectedIdentity = stableRecoveryReceiptIdentity(receipt);
+      return (current, task) => {
+        const evidence = task.deletedMeta?.structureRecovery;
+        return !!evidence && stableRecoveryReceiptIdentity(evidence) === expectedIdentity
+          && canRestoreTaskOnlyFromReceipt(current, task, evidence, this.resolveStructureRecoveryOwner(current));
+      };
+    }
+    if (project.syncSource === 'local-only' || !this.manifestRecovery) return null;
+    const manifest = await this.manifestRecovery.loadRestorePlan(project.id, root.id).catch(error => {
+      this.logger.warn('无法读取仅恢复任务的凭证', { projectId: project.id, taskId: root.id, error });
+      return null;
+    });
+    if (!manifest || manifest.restorePlan.operationId !== operationId) return null;
+    return (current, task) => !task.deletedMeta?.structureRecovery
+      && canRestoreTaskOnlyFromManifest(current, task, manifest.restorePlan);
+  }
+
+  private describeRestorePlan(
+    project: Project,
+    operationId: string,
+    taskIds: readonly string[],
+    connectionCount: number,
+    canRestoreTaskOnly: boolean,
+  ): TrashRestorePreview {
+    const titlesById = new Map(project.tasks.map(task => [task.id.toLowerCase(), task.title]));
+    const taskTitles = taskIds.map(id => titlesById.get(id.toLowerCase()) || '未命名任务');
+    return { kind: 'structure', operationId, taskTitles, connectionCount,
+      ...(canRestoreTaskOnly ? { canRestoreTaskOnly: true } : {}) };
+  }
+
+  async restoreTaskDurably(taskId: string, expectedOperationId?: string | null): Promise<DurableRestoreResult> {
     const activeP = this.getActiveProject();
     if (!activeP) {
       return this.createDurableRestoreResult(this.createEmptyRestoreResult(), false);
     }
 
-    if (!activeP.tasks.some(task => task.id === taskId)) {
+    if (!activeP.tasks.some(task => task.id === taskId && task.deletedAt)) {
       this.logger.warn(`任务不存在: ${taskId}`);
       return this.createDurableRestoreResult(this.createEmptyRestoreResult(), false);
     }
@@ -571,18 +797,31 @@ export class TaskTrashService {
     }
     this.restoreInFlight.add(restoreKey);
     try {
-      return await this.restoreTaskDurablyOnce(taskId, activeP);
+      return await this.restoreTaskDurablyOnce(taskId, activeP, expectedOperationId);
     } finally {
       this.restoreInFlight.delete(restoreKey);
     }
   }
 
-  private async restoreTaskDurablyOnce(taskId: string, activeP: Project): Promise<DurableRestoreResult> {
+  private async restoreTaskDurablyOnce(
+    taskId: string,
+    activeP: Project,
+    expectedOperationId?: string | null,
+  ): Promise<DurableRestoreResult> {
     const idsToRestore = collectTrashRestoreTaskIds(taskId, activeP.tasks);
     const blockedTaskIds = collectTrashRestoreMissingMetadataTaskIds(activeP.tasks, idsToRestore);
     const rootTask = activeP.tasks.find(task => task.id === taskId);
+    if (rootTask?.deletedMeta?.unverifiedStructureRecovery !== undefined) {
+      return this.rejectStructureRecovery(taskId, activeP.id, {
+        ok: false, reason: 'malformed-receipt', taskIds: [taskId], connectionIds: [],
+      });
+    }
     const structureReceipt = rootTask?.deletedMeta?.structureRecovery;
     const restoreRuntimeTicket = this.projectState.captureActiveProjectOwner?.() ?? null;
+    const restoreAuthFence = this.authService.captureAuthIdentityFence?.() ?? this.authService.currentUserId();
+    const currentRestoreScope = () => sameRecoveryRuntimeTicket(
+      restoreRuntimeTicket, this.projectState.captureActiveProjectOwner?.() ?? null,
+    ) && restoreAuthFence === (this.authService.captureAuthIdentityFence?.() ?? this.authService.currentUserId());
     let crossDevicePlan: TaskStructureRestorePlan | null = null;
 
     if (!structureReceipt && activeP.syncSource === 'local-only' && blockedTaskIds.size > 0) {
@@ -599,10 +838,7 @@ export class TaskTrashService {
       } else {
         try {
           const manifest = await this.manifestRecovery.loadRestorePlan(activeP.id, taskId);
-          if (!sameRecoveryRuntimeTicket(
-            restoreRuntimeTicket,
-            this.projectState.captureActiveProjectOwner?.() ?? null,
-          )) {
+          if (!currentRestoreScope()) {
             return this.rejectCrossDeviceRestore(taskId, activeP.id, {
               ok: false, reason: 'stale-structural-change', taskIds: [taskId], connectionIds: [],
             });
@@ -627,6 +863,13 @@ export class TaskTrashService {
       }
     }
 
+    if (expectedOperationId !== undefined
+      && (structureReceipt?.operationId ?? crossDevicePlan?.operationId ?? null) !== expectedOperationId) {
+      return this.rejectCrossDeviceRestore(taskId, activeP.id, {
+        ok: false, reason: 'stale-structural-change', taskIds: [taskId], connectionIds: [],
+      });
+    }
+
     const savedConnections = collectTrashSavedConnections(activeP.tasks, idsToRestore);
     const admittedStructureReceiptIdentity = structureReceipt
       ? stableRecoveryReceiptIdentity(structureReceipt)
@@ -646,12 +889,13 @@ export class TaskTrashService {
     let saved: boolean;
     try {
       saved = await this.recordAndUpdateDurably(project => {
+        if (!currentRestoreScope() || project.id !== activeP.id) {
+          throw new TaskStructureRestoreMutationRefusal({
+            ok: false, reason: 'stale-structural-change', taskIds: [taskId], connectionIds: [],
+          });
+        }
         if (structureReceipt) {
           const currentReceipt = project.tasks.find(task => task.id === taskId)?.deletedMeta?.structureRecovery;
-          if (!sameRecoveryRuntimeTicket(restoreRuntimeTicket, this.projectState.captureActiveProjectOwner?.() ?? null)) {
-            structureRefusal = reconstructStructureRecoveryRefusal('stale-structural-change', taskId, currentReceipt, structureReceipt);
-            return project;
-          }
           if (!currentReceipt || stableRecoveryReceiptIdentity(currentReceipt) !== admittedStructureReceiptIdentity) {
             structureRefusal = reconstructStructureRecoveryRefusal('stale-structural-change', taskId, currentReceipt, structureReceipt);
             return project;
@@ -682,11 +926,6 @@ export class TaskTrashService {
         }
 
         if (crossDevicePlan) {
-          if (!sameRecoveryRuntimeTicket(restoreRuntimeTicket, this.projectState.captureActiveProjectOwner?.() ?? null)) {
-            throw new TaskStructureRestoreMutationRefusal({
-              ok: false, reason: 'stale-structural-change', taskIds: [taskId], connectionIds: [],
-            });
-          }
           const applied = applyTaskStructureRestorePlanToProject({ project, plan: crossDevicePlan, now });
           if (applied.ok === false) throw new TaskStructureRestoreMutationRefusal(applied);
           restoredConnectionIds = applied.restoredConnectionIds;

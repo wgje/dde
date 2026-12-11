@@ -33,6 +33,7 @@ NanoFlow 把 Supabase 当成正式数据平面，而不是“可选云端增强�
 - [实例最小接线与首次验收](#实例最小接线与首次验收)
 - [RLS 与 ownership 核验](#rls-与-ownership-核验)
 - [私有附件桶、软删除与 30 天清理](#私有附件桶软删除与-30-天清理)
+- [PostgREST 请求前置检查](#postgrest-请求前置检查)
 - [迁移与类型生成](#迁移与类型生成)
 - [备份与恢复边界](#备份与恢复边界)
 - [安全诊断顺序](#安全诊断顺序)
@@ -329,6 +330,12 @@ order by schemaname, tablename, policyname;
 - 桶或 policy 配错时，用户会看到附件上传失败、跨设备附件打不开，或者签名 URL 生成失败后附件被立即清理；
 - 清理函数缺席时，用户界面可能暂时看不出异常，但 30 天后的对象回收不会完成，Storage 成本和陈旧对象会持续累积。
 
+## PostgREST 请求前置检查
+
+PostgREST 切换到请求角色后执行连接身份前置检查。迁移 `20261211051732_connection_identity_pre_request_private_hook` 将当前数据库的入口切换到 `nanoflow_internal`，原有连接身份策略仍由原函数执行。保持 `nanoflow_internal` 在 Data API 暴露列表之外。
+
+如果小组件注册或 Data API 报 `permission denied for function enforce_connection_identity_request`，先核对迁移版本、当前数据库的 `pgrst.db_pre_request` 和请求角色的执行权限。发布后用允许匿名读取的 `app_config` 验证 API，再核对旧公开 RPC 仍被拒绝。小组件还需要真机验证注册、回调和摘要刷新。
+
 ## 迁移与类型生成
 
 当前仓库把 migration 和 TypeScript 类型生成拆成两个明确步骤。不要只做其中一个。
@@ -505,6 +512,10 @@ Supabase 相关问题不要一上来就写 SQL、删缓存或改 policy。先按
 - 不要告诉用户“仓库已经自带服务端自动备份/告警”；当前树里没有可用的 backup-full / incremental 流水线，`backup-alert` 零字节占位已移除，生产侧函数仍需独立审查。
 - 不要在没导出当前数据前，让用户清浏览器数据、切换多个设备同时恢复，或手工在生产库改大量记录。
 
+### 连线语义和单任务恢复的迁移顺序
+
+先部署 `20261211010000`、`20261211020000`、`20261211030000`，再发布会读取 `relation_kind`、调用 `sync_restore_task_only_v1` 的客户端。迁移前核对目标项目、生产迁移台账和已有函数定义。离线关联迁移会匹配经过验证的函数体，只更新传给连线 RPC 的参数，原离线命令和摘要继续用于重试。
+
 ## 下一步
 
 ### 项目头分页 RPC 漂移修复
@@ -557,7 +568,9 @@ deleted 排除和 anon 无 EXECUTE；生产 DDL 之后仍需回读版本和 boun
 
 ### 数据库逻辑链修复与恢复（2026-12-01）
 
-同步遇到 `reconciliation-pending` 时保留原 operation ID、正文、队列和审计。Routine、日常完成与偏好设置延后处理此状态，不因普通预算耗尽移入会过期的终态。旧回执身份无法证明时，先导出诊断包对账，不清日志、不改 ID 重发、不宣告成功。
+同步遇到 `reconciliation-pending` 时保留原 operation ID、正文、队列和审计。Routine、日常完成与偏好设置延后处理此状态，不因普通预算耗尽移入会过期的终态。
+
+同步写入遇到 PostgreSQL `40001`、`40P01` 或 `55P03` 时，事务已经回滚。客户端保留原 operation ID，把操作按服务压力延后并保留普通重试预算；不要换 ID、清队列或把这类错误当业务失败。旧回执身份无法证明时，先导出诊断包对账，不清日志、不改 ID 重发、不宣告成功。
 
 附件清理只有扫描、CAS、Storage 和 checkpoint 均完成才返回 HTTP 200；部分失败返回 500，配置或 checkpoint 缺失返回 503。失败 outbox 作业达到 10 次后进入死信。维护人员通过 service-role `inspect_attachment_cleanup_dead_letters` 分页检查，再用客户端生成的 recovery UUID、精确路径、当前 updated_at 与原因调用 `requeue_attachment_cleanup_dead_letter`。旧基线返回 conflict；同 UUID 重试返回原结果；改变意图失败。审计表保留旧次数和错误，作业完成后仍可导出。恢复队列不会恢复已退休路径。
 
@@ -583,6 +596,8 @@ deleted 排除和 anon 无 EXECUTE；生产 DDL 之后仍需回读版本和 boun
 前后像；不能根据旧连线的端点猜测父子关系。项目已软删除或当前所有者已变化时，
 旧恢复清单不再授权恢复、重放或读取；系统应拒绝并保留原证据，而非强行覆盖。
 归属转移不会自动把旧账号的恢复权限交给新账号。
+
+候选流程用结构凭据保护待恢复任务和对应连线。定时清理跳过相关记录，其余已到期记录继续按批清理。完整恢复失败时事务回滚，客户端保留原操作 ID 与对账原因。待恢复成员证据缺失时停止迁移，先从原操作凭据核对，再决定处理方式。
 
 迁移检查中的“已存在”不代表“已正确安装”。函数正文、所有者、执行权限和搜索路径
 必须与已审查的精确版本一致；不接受只凭一段标记文本跳过检查。新装实例也必须真正

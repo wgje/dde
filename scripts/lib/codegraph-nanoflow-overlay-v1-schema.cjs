@@ -325,7 +325,14 @@ class OverlaySchemaEngine {
     if (bytes > this.limits.singleStringBytes
       || this.counts.stringTokens > this.limits.stringTokens
       || this.counts.decodedStringBytes > this.limits.decodedStringBytes) {
-      fail('OVERLAY_SCHEMA_STRING_LIMIT', schemaPath);
+      fail('OVERLAY_SCHEMA_STRING_LIMIT', schemaPath, {
+        singleStringBytes: bytes,
+        maxSingleStringBytes: this.limits.singleStringBytes,
+        stringTokens: this.counts.stringTokens,
+        maxStringTokens: this.limits.stringTokens,
+        decodedStringBytes: this.counts.decodedStringBytes,
+        maxDecodedStringBytes: this.limits.decodedStringBytes,
+      });
     }
   }
 

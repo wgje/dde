@@ -72,7 +72,7 @@ const syncTransportNames = [
   'sync_apply_offline_command', 'sync_apply_task_structure_keep_children_v1', 'sync_delete_project', 'sync_delete_tasks',
   'sync_get_offline_command_status', 'sync_get_task_structure_operation_for_task_v1',
   'sync_get_task_structure_operation_v1', 'sync_increment_routine_completion',
-  'sync_read_task_structure_members_v1', 'sync_restore_task_structure_operation_v1',
+  'sync_read_task_structure_members_v1', 'sync_restore_task_only_v1', 'sync_restore_task_structure_operation_v1',
   'sync_upsert_blackbox_entry', 'sync_upsert_connection',
   'sync_upsert_focus_session', 'sync_upsert_project',
   'sync_upsert_routine_task', 'sync_upsert_task',
@@ -120,7 +120,9 @@ const repositoryRpcIdentityRows = [
   'sync-rpc-transport|src/services/sync-rpc-client.service.ts|sync_get_task_structure_operation_v1',
   'sync-rpc-transport|src/services/sync-rpc-client.service.ts|sync_increment_routine_completion',
   'direct-rpc|src/services/sync-rpc-client.service.ts|sync_pull_offline_projections',
+  'direct-rpc|src/services/sync-rpc-client.service.ts|sync_pull_offline_projections_v2',
   'sync-rpc-transport|src/services/sync-rpc-client.service.ts|sync_read_task_structure_members_v1',
+  'sync-rpc-transport|src/services/sync-rpc-client.service.ts|sync_restore_task_only_v1',
   'sync-rpc-transport|src/services/sync-rpc-client.service.ts|sync_restore_task_structure_operation_v1',
   'sync-rpc-transport|src/services/sync-rpc-client.service.ts|sync_upsert_blackbox_entry',
   'sync-rpc-transport|src/services/sync-rpc-client.service.ts|sync_upsert_connection',
@@ -770,15 +772,15 @@ class ProjectDataService {
     expect(report.missing).toEqual(['alpha']);
   });
 
-  it('binds the current repository to the exact 44-site identity matrix with no generated-type gaps', () => {
+  it('binds the current repository to the exact 46-site identity matrix with no generated-type gaps', () => {
     const report = coverage.analyzeRepositoryRpcFunctionCoverage(projectRoot);
 
     expect(report.references.map(reference =>
       `${reference.kind}|${reference.path}|${reference.name}`
     )).toEqual(repositoryRpcIdentityRows);
-    expect(report.rpcNames).toHaveLength(42);
+    expect(report.rpcNames).toHaveLength(44);
     expect(report.references.filter(reference => reference.kind === 'sync-rpc-transport'))
-      .toHaveLength(17);
+      .toHaveLength(18);
     expect(report.references
       .filter(reference => reference.kind === 'sync-rpc-transport')
       .map(reference => reference.name)).toEqual(syncTransportNames);

@@ -40,7 +40,8 @@ export interface TaskOperationTrashAdapterControllerOptions {
     deleteTasksBatchDurably(explicitIds: string[]): Promise<DurableDeleteResultLike>;
     emptyTrashDurably(): Promise<DurableDeleteResultLike>;
     permanentlyDeleteTaskDurably(taskId: string): Promise<DurableDeleteResultLike>;
-    restoreTaskDurably(taskId: string): Promise<DurableRestoreResultLike>;
+    restoreStandaloneTaskDurably(taskId: string, operationId?: string): Promise<boolean>;
+    restoreTaskDurably(taskId: string, expectedOperationId?: string | null): Promise<DurableRestoreResultLike>;
   };
   logger: {
     warn(message: string, data: Record<string, unknown>): void;
@@ -167,13 +168,21 @@ export class TaskOperationTrashAdapterController {
     return this.options.core.calculateBatchDeleteImpact(explicitIds);
   }
 
-  async restoreTask(taskId: string): Promise<boolean> {
+  restoreStandaloneTask(taskId: string, operationId?: string): Promise<boolean> {
+    if (this.options.blockLocalMutation('恢复任务')) return Promise.resolve(false);
+    this.markStructureEditing();
+    return this.options.core.restoreStandaloneTaskDurably(taskId, operationId);
+  }
+
+  async restoreTask(taskId: string, expectedOperationId?: string | null): Promise<boolean> {
     if (this.options.blockLocalMutation('恢复任务')) {
       return false;
     }
 
     this.markStructureEditing();
-    const result = await this.options.core.restoreTaskDurably(taskId);
+    const result = expectedOperationId === undefined
+      ? await this.options.core.restoreTaskDurably(taskId)
+      : await this.options.core.restoreTaskDurably(taskId, expectedOperationId);
     if (!result.saved) {
       if (result.blockedReason === 'missing-deleted-meta') {
         this.options.logger.warn('任务恢复被数据安全门禁阻止', {

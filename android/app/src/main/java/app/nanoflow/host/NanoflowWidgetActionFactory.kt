@@ -8,6 +8,20 @@ import android.widget.RemoteViewsService
 import app.nanoflow.host.R
 import kotlinx.coroutines.runBlocking
 
+internal fun nanoflowWidgetStableItemId(
+  identity: String?,
+  discriminator: String,
+  fallbackKey: String,
+): Long {
+  val key = if (!identity.isNullOrBlank()) "$identity:$discriminator" else fallbackKey
+  var hash = -0x340d631b7bdddcdbL
+  for (byte in key.encodeToByteArray()) {
+    hash = hash xor (byte.toLong() and 0xFF)
+    hash *= 0x100000001b3L
+  }
+  return hash
+}
+
 /**
  * 集合视图 Factory：把当前 widget 的中心内容区 / Refresh 翻译成一组 item。
  *
@@ -249,7 +263,17 @@ class NanoflowWidgetActionFactory(
     LIST_KIND_CONTENT -> 2
     else -> 1
   }
-  override fun getItemId(position: Int): Long = position.toLong()
+  override fun getItemId(position: Int): Long {
+    val item = items.getOrNull(position) ?: return position.toLong()
+    val identity = item.taskId?.takeIf { it.isNotBlank() }
+      ?: item.gateEntryId?.takeIf { it.isNotBlank() }
+    val discriminator = when {
+      !item.focusAction.isNullOrBlank() -> "${item.focusAction}:${item.waitMinutes ?: 0}"
+      !item.gateAction.isNullOrBlank() -> item.gateAction
+      else -> item.kind.name
+    }
+    return nanoflowWidgetStableItemId(identity, discriminator, "${item.kind}:$position")
+  }
   override fun hasStableIds(): Boolean = true
 
   private fun emptyItemView(): RemoteViews =
@@ -317,6 +341,7 @@ class NanoflowWidgetActionFactory(
         )
       }
       return contentCards.mapIndexed { index, card ->
+        val task = model.tasks.getOrNull(index)
         ActionItem(
           label = card.title,
           selected = false,
@@ -326,7 +351,8 @@ class NanoflowWidgetActionFactory(
           metaStart = card.metaStart,
           metaEnd = card.metaEnd,
           interactionHint = card.interactionHint,
-          taskIndex = if (model.tasks.isNotEmpty() && index <= model.tasks.lastIndex) index else -1,
+          taskIndex = if (task != null) index else -1,
+          taskId = task?.taskId?.takeIf { it.isNotBlank() },
           clickable = true,
           primaryAction = model.primaryAction,
         )

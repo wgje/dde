@@ -175,6 +175,69 @@
       "reason": "Two private manifest owner policies change to exact reviewed request-constant auth.uid() InitPlans; the guarded payload owns BEGIN/COMMIT and cannot be nested in the generic rollback wrapper.",
       "rollbackStrategy": "Rehearse exact pre/post metadata and negative rollback in the task-owned PostgreSQL sandbox; preserve original policy predicates/roles and forward-correct only. No business DML, table grants or Auth configuration changes.",
       "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261211001935_connection_relation_kind.sql",
+      "category": "explicit-transaction",
+      "reason": "Adds a nullable relation_kind column/check and patches the reviewed connection upsert helper atomically; historical rows remain unknown and old writers preserve existing semantics.",
+      "rollbackStrategy": "Rehearse on the task-owned synthetic Supabase clone after exporting connections, sync operation logs and the data-safety package. Any failure before COMMIT rolls back. After COMMIT, forward-correct without backfilling legacy relation kinds, inferring semantics from endpoints, or dropping the guard.",
+      "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261211002339_task_structure_standalone_restore.sql",
+      "category": "explicit-transaction",
+      "reason": "Adds the owner-scoped task-only restore and its terminal receipt. The migration owns its transaction and validates the foreign-key and structural revision preconditions.",
+      "rollbackStrategy": "Rehearse against the task-owned synthetic clone. Before production preserve the data-safety package and protected manifest/task/connection/receipt preimages. Any pre-commit error rolls back. After COMMIT, preserve audit rows and correct forward without replaying the structural inverse.",
+      "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261211002532_offline_connection_domain_payload.sql",
+      "category": "explicit-transaction",
+      "reason": "Installs the private offline connection payload mapper, applies an exact-preimage replacement to the domain trigger, and fences task structure commands at the command log in one transaction.",
+      "rollbackStrategy": "Replay both reviewed function preimages on a task-owned synthetic clone. Verify the resulting function hash, ACL, stored envelope and domain receipt. Any error before COMMIT rolls back. After COMMIT, correct forward without changing existing envelopes or replay digests.",
+      "requiresDataSafetyExport": true
+    },
+    {
+      "reason": "Reasserts the complete owner-bound task-only restore witness checks after initial deployment; exact postimage is guarded and migration owns BEGIN/COMMIT.",
+      "rollbackStrategy": "Rehearse on isolated synthetic Supabase clone. After commit, preserve receipt and task identities and correct forward; do not delete terminal receipts or replay structure inverses.",
+      "requiresDataSafetyExport": true,
+      "category": "explicit-transaction",
+      "path": "supabase/migrations/20261211002805_task_structure_standalone_restore_hardening.sql"
+    },
+    {
+      "reason": "Changes the private owner policy to evaluate auth.uid() as a stable InitPlan for row-scaling performance; migration owns BEGIN/COMMIT.",
+      "rollbackStrategy": "Rehearse policy before/after definitions on isolated synthetic clone; restore previous owner predicate only if needed, preserving RLS and table ACLs.",
+      "requiresDataSafetyExport": true,
+      "category": "explicit-transaction",
+      "path": "supabase/migrations/20261211005524_task_structure_task_only_restore_policy_initplan.sql"
+    },
+    {
+      "path": "supabase/migrations/20261211122000_sync_command_domain_tombstone_admission.sql",
+      "category": "explicit-transaction",
+      "reason": "Switches the projection function and its domain-admission trigger ordering in one transaction, following the behavior-neutral restore column migration.",
+      "rollbackStrategy": "Verify the old trigger behavior after the column-only upgrade and the complete new path on a task-owned synthetic Supabase sandbox. A pre-commit failure rolls back the switch. After commit correct forward while preserving command, projection and domain receipt history.",
+      "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261211160000_task_structure_lifecycle_claims.sql",
+      "category": "explicit-transaction",
+      "reason": "Activates task structure claims, write guards, projection reconciliation and claim-aware retention in one transaction.",
+      "rollbackStrategy": "Replay the exact SQL on a synthetic upgrade and fresh init. Before release preserve task, connection, projection, claim, receipt and cleanup-function preimages. Before commit any migration error rolls back all activation. After commit use reviewable forward correction that retains claim and receipt identities.",
+      "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261209150000_command_domain_task_write_intent.sql",
+      "category": "explicit-transaction",
+      "reason": "Owns BEGIN/COMMIT to replace a guarded trigger function and verify its postimage and privilege envelope before commit.",
+      "rollbackStrategy": "Rehearse exact preimage upgrade, rejected drift and fresh init in an isolated Supabase sandbox. Capture the exact function definition, owner, grants and enabled trigger before production. A pre-commit failure rolls back. After commit use a reviewed forward correction that preserves replay and quarantine history.",
+      "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261212180000_claimed_task_upsert_update_path.sql",
+      "category": "explicit-transaction",
+      "reason": "Replaces the task-structure lifecycle guard in one transaction so a trusted definer INSERT ... ON CONFLICT for an existing live claimed child reaches the UPDATE path, while root, resurrection, deletion and direct-caller writes stay fenced.",
+      "rollbackStrategy": "Rehearse the exact 20261211160000 guard preimage (body md5 2a6a8bc38106edf0cf6a8f1cfc64e105), the new postimage (4d53e224a4ff1bf6668d4cf292c30c00) and a rejected preimage on a task-owned synthetic Supabase sandbox. A pre-commit failure rolls back the replacement. After commit forward-correct by reapplying the 20261211160000 body; claims, receipts, ACLs and the trigger binding are not rewritten.",
+      "requiresDataSafetyExport": true
     }
   ]
 }

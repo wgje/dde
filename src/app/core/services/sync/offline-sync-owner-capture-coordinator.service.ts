@@ -1,4 +1,5 @@
 import { Injectable, inject } from '@angular/core';
+import { isStructuralTaskPayload } from '../../../../services/action-queue.types';
 import { AuthService } from '../../../../services/auth.service';
 import { SyncRpcClientService } from '../../../../services/sync-rpc-client.service';
 import { FEATURE_FLAGS } from '../../../../config/feature-flags.config';
@@ -64,10 +65,11 @@ export class OfflineSyncOwnerCaptureCoordinatorService {
       requiredCapabilities: OFFLINE_SYNC_REMOTE_CAPABILITIES,
       protocolProbe: () => this.syncRpc.checkProtocol(),
       capturePendingLegacyCommands: (ownerUserId, store) => this.capturePendingLegacyCommands(ownerUserId, store),
-      pullProjections: (ownerUserId, store) => pullAndApplyOfflineSyncProjections({
+      pullProjections: (ownerUserId, store, isCurrentOwner) => pullAndApplyOfflineSyncProjections({
         ownerUserId,
         store,
         transport: createOfflineSyncProjectionRpcTransport(this.syncRpc),
+        isCurrentOwner,
       }).then(() => undefined),
       replayPendingCommands: async (ownerUserId, store) => {
         const handler = this.retryQueue.getOperationHandler();
@@ -162,6 +164,7 @@ export class OfflineSyncOwnerCaptureCoordinatorService {
       throw new Error('ActionQueue owner changed while capturing legacy commands');
     }
     for (const action of this.actionQueue.pendingActions()) {
+      if (action.entityType === 'task' && isStructuralTaskPayload(action.payload)) continue;
       const adapted = queuedActionToOfflineCommand(action, context).command;
       await this.captureLegacyCandidate(ownerUserId, store, byOperationId, adapted,
         async () => actionHooks.captureQueuedAction(ownerUserId, action), action);

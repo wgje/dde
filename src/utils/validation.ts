@@ -614,6 +614,7 @@ function warnSanitizeTaskFixes(task: Record<string, unknown>, fixes: string[]): 
 export function sanitizeTask(rawTask: unknown): Task {
   const task = rawTask as Record<string, unknown>;
   const recovery = sanitizeDeletedRecoveryEvidence(task);
+  const lastTaskOnlyRestore = sanitizeLastTaskOnlyRestore(task.lastTaskOnlyRestore, task.id);
   const plannerFields = sanitizePlannerFields({
     expectedMinutes: task.expected_minutes,
     waitMinutes: task.wait_minutes,
@@ -654,6 +655,7 @@ export function sanitizeTask(rawTask: unknown): Task {
     parkingMeta: sanitizeParkingMeta(task.parkingMeta),
     attentionMeta: sanitizeAttentionMeta(task.attentionMeta),
     ...recovery,
+    ...(lastTaskOnlyRestore ? { lastTaskOnlyRestore } : {}),
   };
 }
 
@@ -679,15 +681,27 @@ function sanitizeProjectConnections(rawConnections: unknown, taskIds: Set<string
   return rawConnections
     .filter(isRecord)
     .filter(conn => Boolean(conn.source && conn.target))
-    .map(conn => ({
-      id: conn.id ? String(conn.id) : crypto.randomUUID(),
-      source: String(conn.source),
-      target: String(conn.target),
-      title: conn.title ? String(conn.title) : undefined,
-      description: conn.description ? String(conn.description) : undefined,
-      updatedAt: typeof conn.updatedAt === 'string' ? conn.updatedAt : undefined,
-      deletedAt: conn.deletedAt ? String(conn.deletedAt) : undefined,
-    }))
+    .map(conn => {
+      const relationKind: Connection['relationKind'] =
+        conn.relationKind === 'dependency' || conn.relationKind === 'reference'
+          ? conn.relationKind
+          : undefined;
+      const identityVersion: Connection['identityVersion'] =
+        conn.identityVersion === 1 || conn.identityVersion === 2
+          ? conn.identityVersion
+          : undefined;
+      return {
+        id: conn.id ? String(conn.id) : crypto.randomUUID(),
+        source: String(conn.source),
+        target: String(conn.target),
+        title: conn.title ? String(conn.title) : undefined,
+        description: conn.description ? String(conn.description) : undefined,
+        updatedAt: typeof conn.updatedAt === 'string' ? conn.updatedAt : undefined,
+        deletedAt: conn.deletedAt ? String(conn.deletedAt) : undefined,
+        ...(relationKind === undefined ? {} : { relationKind }),
+        ...(identityVersion === undefined ? {} : { identityVersion }),
+      };
+    })
     .filter(conn => taskIds.has(conn.source) && taskIds.has(conn.target) && conn.source !== conn.target);
 }
 
@@ -757,10 +771,13 @@ function sanitizeDeletedMeta(value: unknown): Task['deletedMeta'] | undefined {
   if (value['parkingMeta'] !== undefined) {
     meta.parkingMeta = sanitizeParkingMeta(value['parkingMeta']) ?? null;
   }
-  if (value['structureRecovery'] !== undefined) {
+  if (value['structureRecovery'] != null) {
     const receipt = sanitizeStructureRecoveryReceipt(value['structureRecovery']);
     if (receipt) meta.structureRecovery = receipt;
-    else utilLogger.warn('sanitizeTask: dropped malformed structureRecovery receipt', { rawReceipt: value['structureRecovery'] });
+    else meta.unverifiedStructureRecovery = structuredClone(value['structureRecovery']);
+  }
+  if (value['unverifiedStructureRecovery'] !== undefined) {
+    meta.unverifiedStructureRecovery = structuredClone(value['unverifiedStructureRecovery']);
   }
   return meta;
 }
@@ -780,6 +797,11 @@ function sanitizeDeletedConnections(value: unknown): Connection[] | undefined {
     }
     const deletedAt = item['deletedAt'];
     if (deletedAt !== undefined && deletedAt !== null && typeof deletedAt !== 'string') return undefined;
+    const relationKind = item['relationKind'];
+    if (relationKind !== undefined && relationKind !== null
+      && relationKind !== 'dependency' && relationKind !== 'reference') return undefined;
+    const identityVersion = item['identityVersion'];
+    if (identityVersion !== undefined && identityVersion !== 1 && identityVersion !== 2) return undefined;
     connections.push({
       id: item['id'],
       source: item['source'],
@@ -788,9 +810,18 @@ function sanitizeDeletedConnections(value: unknown): Connection[] | undefined {
       ...(item['description'] !== undefined ? { description: item['description'] as string | undefined } : {}),
       ...(item['updatedAt'] !== undefined ? { updatedAt: item['updatedAt'] as string | undefined } : {}),
       ...(item['deletedAt'] !== undefined ? { deletedAt: item['deletedAt'] as string | null | undefined } : {}),
+      ...(relationKind === 'dependency' || relationKind === 'reference' ? { relationKind } : {}),
+      ...(identityVersion === 1 || identityVersion === 2 ? { identityVersion } : {}),
     });
   }
   return connections;
+}
+
+export function sanitizeLastTaskOnlyRestore(value: unknown, taskId: unknown): Task['lastTaskOnlyRestore'] {
+  if (!isRecord(value) || typeof value['restoredAt'] !== 'string' || !Number.isFinite(Date.parse(value['restoredAt']))) return;
+  const receipt = sanitizeStructureRecoveryReceipt(value['receipt']);
+  if (!receipt || receipt.deletedTaskId !== taskId) return;
+  return { restoredAt: value['restoredAt'], receipt };
 }
 
 function sanitizeStructureRecoveryReceipt(value: unknown): TaskStructureRecoveryReceipt | undefined {

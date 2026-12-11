@@ -66,6 +66,35 @@ describe('offline-sync-reconcile-policy', () => {
     });
   });
 
+  it('retains lifecycle ordering across empty restore, ordinary edits and a new delete', () => {
+    const init = createEmptyOfflineSyncProjectionState({ content: 'before' });
+    const restore = command({ command: 'task.restore', normalizedResultPatch: {},
+      logicalClock: { physicalMs: 400, logical: 0 }, operationId: 'restore' });
+    const restored = reconcileOfflineSyncCommand(init, restore);
+    expect(restored.applied).toBe(true);
+    expect(restored.state.restoreVersion?.command).toBe(restore);
+    expect(restored.state.fieldVersions).toEqual({});
+
+    const sameRestore = reconcileOfflineSyncCommand(restored.state, restore);
+    expect(sameRestore.applied).toBe(false);
+    expect(sameRestore.state).toBe(restored.state);
+    const edited = reconcileOfflineSyncCommand(restored.state, command({
+      logicalClock: { physicalMs: 500, logical: 0 }, operationId: 'edit',
+    }));
+    const delayedDelete = reconcileOfflineSyncCommand(edited.state, command({
+      command: 'task.delete', normalizedResultPatch: {}, logicalClock: { physicalMs: 390, logical: 0 },
+      operationId: 'delayed-delete',
+    }));
+    expect(delayedDelete.applied).toBe(false);
+    expect(delayedDelete.evidence[0]).toMatchObject({ reason: 'restore-supersedes-command', winningCommand: restore });
+    const newDelete = reconcileOfflineSyncCommand(edited.state, command({
+      command: 'task.delete', normalizedResultPatch: {}, logicalClock: { physicalMs: 600, logical: 0 },
+      operationId: 'new-delete',
+    }));
+    expect(newDelete.state.tombstone?.operationId).toBe('new-delete');
+    expect(newDelete.state.restoreVersion?.operationId).toBe('restore');
+  });
+
   it('lets a tombstone block edits until an explicit newer restore', () => {
     const deleted = command({ command: 'task.delete', normalizedResultPatch: {}, logicalClock: { physicalMs: 200, logical: 0 }, operationId: 'op-delete' });
     const edit = command({ normalizedResultPatch: { content: 'edit-after-delete' }, logicalClock: { physicalMs: 300, logical: 0 }, operationId: 'op-edit' });

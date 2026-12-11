@@ -30,7 +30,9 @@ function createTask(overrides: Partial<Task> = {}): Task {
 
 function createComponent() {
   const taskOpsAdapter = {
+    previewRestoreTask: vi.fn().mockResolvedValue({ kind: 'legacy' }),
     restoreTask: vi.fn().mockResolvedValue(true),
+    restoreStandaloneTask: vi.fn().mockResolvedValue(true),
     updateTaskStatus: vi.fn().mockResolvedValue(true),
     permanentlyDeleteTask: vi.fn().mockResolvedValue(true),
     permanentlyDeleteTaskWithOutcome: vi.fn<
@@ -82,7 +84,7 @@ describe('TrashModalComponent', () => {
 
     await component.restoreTask(task);
 
-    expect(taskOpsAdapter.restoreTask).toHaveBeenCalledWith('task-restore');
+    expect(taskOpsAdapter.restoreTask).toHaveBeenCalledWith('task-restore', null);
     expect(toast.success).not.toHaveBeenCalled();
     expect(toast.warning).toHaveBeenCalledWith(
       '恢复失败',
@@ -97,7 +99,7 @@ describe('TrashModalComponent', () => {
 
     await component.restoreTask(task);
 
-    expect(taskOpsAdapter.restoreTask).toHaveBeenCalledWith(task.id);
+    expect(taskOpsAdapter.restoreTask).toHaveBeenCalledWith(task.id, null);
     expect(toast.success).toHaveBeenCalledWith('已恢复', '任务 "恢复成功" 已恢复');
     expect(toast.warning).not.toHaveBeenCalled();
   });
@@ -106,6 +108,7 @@ describe('TrashModalComponent', () => {
     const { component, setActiveProject, taskOpsAdapter, toast } = createComponent();
     const task = createTask({ id: 'task-missing-meta', deletedAt: '2026-06-15T00:00:00.000Z' });
     setActiveProject('project-a', [task], 'local-only');
+    taskOpsAdapter.previewRestoreTask.mockResolvedValueOnce({ kind: 'blocked', reason: 'missing-deleted-meta' });
 
     await component.restoreTask(task);
 
@@ -123,9 +126,28 @@ describe('TrashModalComponent', () => {
 
     await component.restoreTask(task);
 
-    expect(taskOpsAdapter.restoreTask).toHaveBeenCalledWith('task-fresh-device');
+    expect(taskOpsAdapter.restoreTask).toHaveBeenCalledWith('task-fresh-device', null);
     expect(toast.success).toHaveBeenCalledWith('已恢复', '任务 "跨设备恢复" 已恢复');
     expect(toast.warning).not.toHaveBeenCalled();
+  });
+
+  it('shows a structure plan before writing and confirms only its operation ID', async () => {
+    const { component, setActiveProject, taskOpsAdapter } = createComponent();
+    const task = createRestorableDeletedTask({ id: 'task-structure', title: '父任务' });
+    setActiveProject('project-a', [task]);
+    taskOpsAdapter.previewRestoreTask.mockResolvedValueOnce({
+      kind: 'structure', operationId: 'operation-a', taskTitles: ['父任务', '子任务'], connectionCount: 1,
+    });
+
+    await component.restoreTask(task);
+    expect(component.restorePlanFor(task.id)).toMatchObject({ kind: 'structure', taskTitles: ['父任务', '子任务'] });
+    expect(taskOpsAdapter.restoreTask).not.toHaveBeenCalled();
+
+    await component.confirmStructureRestore(task, 'operation-b');
+    expect(taskOpsAdapter.restoreTask).not.toHaveBeenCalled();
+    await component.confirmStructureRestore(task, 'operation-a');
+    expect(taskOpsAdapter.restoreTask).toHaveBeenCalledOnce();
+    expect(taskOpsAdapter.restoreTask).toHaveBeenCalledWith(task.id, 'operation-a');
   });
 
   it('unarchiveTask should warn when durable status update fails', async () => {

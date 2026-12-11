@@ -59,11 +59,16 @@ describe('active-project connection RPC convergence', () => {
     expect(behavior).toMatch(/ACTIVE_PROJECT_CONNECTION_GUARD_FAILED/);
   });
 
-  it('has a canonical explicit final helper and untouched wrapper in fresh-init', () => {
+  it('has a canonical explicit final helper and unchanged guarded delegate in fresh-init', () => {
     const finalHelpers = bodies(init, 'sync_upsert_connection__unguarded_20260628');
     expect(finalHelpers.length, 'root installs an explicit postimage').toBeGreaterThan(0);
     expect(['fdcb737166c84f502f2a1f4c551bd8f2', '63cd1187056cc0614d66ccc7d899905b']).toContain(md5(finalHelpers.at(-1)!));
     const wrappers = bodies(init, 'sync_upsert_connection');
-    expect(md5(wrappers.at(-1)!)).toBe('d60e468523b33219ba0aa44dfd747864');
+    expect(md5(wrappers.at(-2)!)).toBe('d60e468523b33219ba0aa44dfd747864');
+    const lifecycle = init.slice(init.indexOf('-- Source migration 20261211160000_task_structure_lifecycle_claims.sql')).replace(/\s+/g, ' ');
+    expect(lifecycle).toContain('ALTER FUNCTION public.sync_upsert_connection(JSONB) RENAME TO sync_upsert_connection__pre_claim_20261211;');
+    expect(lifecycle).toContain('REVOKE ALL ON FUNCTION public.sync_upsert_connection__pre_claim_20261211(JSONB) FROM PUBLIC, anon, authenticated, service_role;');
+    expect(wrappers.at(-1)).toContain("public.sync_entity_xact_lock(v_user, 'connection', v_connection_id)");
+    expect(wrappers.at(-1)).toContain('RETURN public.sync_upsert_connection__pre_claim_20261211(payload);');
   });
 });

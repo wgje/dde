@@ -57,12 +57,21 @@ describe('flow diagram link data helpers', () => {
     });
 
     expect(seed.linkDataArray).toEqual([
-      expect.objectContaining({ key: 'root-child', from: 'root', to: 'child', isCrossTree: false }),
+      expect.objectContaining({
+        key: 'root-child',
+        from: 'root',
+        to: 'child',
+        isCrossTree: false,
+        linkSource: 'hierarchy',
+        relationSemantics: 'hierarchy',
+      }),
       expect.objectContaining({
         key: 'cross-visible-cross',
         from: 'root',
         to: 'related',
         isCrossTree: true,
+        linkSource: 'stored-connection',
+        relationSemantics: 'legacy-unknown',
         category: 'crossTree',
         title: 'Visible',
         description: 'Keep',
@@ -104,7 +113,7 @@ describe('flow diagram link data helpers', () => {
         id: 'explicit-v2',
         source: 'root',
         target: 'child',
-        identityVersion: 2,
+        identityVersion: 2, relationKind: 'dependency',
         title: 'Explicit title',
         description: 'Explicit body',
       },
@@ -134,7 +143,23 @@ describe('flow diagram link data helpers', () => {
         description: 'Explicit body',
       }),
     ]);
-    expect(seed.linkDataArray[0]).toMatchObject({ from: 'root', to: 'child', isCrossTree: false });
+    expect(seed.linkDataArray[0]).toMatchObject({
+      from: 'root',
+      to: 'child',
+      isCrossTree: false,
+      linkSource: 'hierarchy',
+      relationSemantics: 'hierarchy',
+    });
+    expect(seed.linkDataArray[1]).toMatchObject({
+      connectionId: 'legacy-v1',
+      linkSource: 'stored-connection',
+      relationSemantics: 'legacy-unknown',
+    });
+    expect(seed.linkDataArray[2]).toMatchObject({
+      connectionId: 'explicit-v2',
+      linkSource: 'stored-connection',
+      relationSemantics: 'dependency',
+    });
   });
 
   it('keeps distinct relations reachable when they share the same endpoint pair', () => {

@@ -16,6 +16,7 @@ import {
   buildAuthPendingRetryError,
   buildOperationError,
   buildTaskProcessorRetryError,
+  buildTaskStructureReconciliationPendingRetryError,
   buildTaskSyncRetryError,
   isDeferredQueueError,
   resolveActionSourceUserId,
@@ -32,6 +33,8 @@ import {
   parseTaskStructureOperationManifest,
 } from './task-structure-operation-manifest.adapter';
 import {
+  assertCanonicalUuid,
+  assertSha256Digest,
   buildTaskStructureKeepChildrenRpcPayload,
   parseTaskStructureKeepChildrenAppliedReceipt,
   parseTaskStructureKeepChildrenRestoreReceipt,
@@ -57,6 +60,14 @@ import { UserSessionService } from './user-session.service';
 type FocusSessionActionType = 'focus-session:create' | 'focus-session:update';
 type RoutineTaskActionType = 'routine-task:create' | 'routine-task:update';
 type RoutineCompletionActionType = 'routine-completion:create' | 'routine-completion:update';
+
+// Date.parse compares offset-adjusted milliseconds. PostgreSQL retains another three digits.
+function matchesTaskOnlyDeletionInstant(value: unknown, expected: string): boolean {
+  if (typeof value !== 'string' || Date.parse(value) !== Date.parse(expected)) return false;
+  const remainingPrecision = (timestamp: string): string =>
+    (timestamp.match(/\.(\d+)(?:Z|[+-]\d{2}:\d{2})$/i)?.[1] ?? '').padEnd(6, '0').slice(3);
+  return remainingPrecision(value) === remainingPrecision(expected);
+}
 
 @Injectable({
   providedIn: 'root'
@@ -228,9 +239,11 @@ export class ActionQueueTaskFocusProcessorsService {
     const isFenceCurrent = this.createTaskReplayFence(action, payload, userId, context!);
     if (!isFenceCurrent()) return this.deferTaskReplay(actionType, payload);
     try {
-      return payload.structureRestore
-        ? await this.flushTaskStructureRestore(action, payload.structureRestore, leaseSignal, isFenceCurrent)
-        : await this.flushTaskUpsert(action, payload, actionType, leaseSignal, isFenceCurrent);
+      return payload.structureTaskOnlyRestore
+        ? await this.flushTaskTaskOnlyRestore(action, payload, leaseSignal, isFenceCurrent)
+        : payload.structureRestore
+          ? await this.flushTaskStructureRestore(action, payload.structureRestore, leaseSignal, isFenceCurrent)
+          : await this.flushTaskUpsert(action, payload, actionType, leaseSignal, isFenceCurrent);
     } catch (error) {
       if (!isFenceCurrent()) return this.deferTaskReplay(actionType, payload);
       this.logProcessorFailure(actionType, error, { taskId: payload.task.id, projectId: payload.projectId });
@@ -592,6 +605,267 @@ export class ActionQueueTaskFocusProcessorsService {
     throw new Error(`structure keep-children rejected: ${result.status}/${result.reason ?? 'unknown'}`);
   }
 
+  private async flushTaskTaskOnlyRestore(
+    action: QueuedAction,
+    payload: TaskPayload,
+    signal?: AbortSignal,
+    isCurrent: () => boolean = () => true,
+  ): Promise<ActionQueueProcessorResult> {
+    if (!action.operationId) throw new Error('task-only restore requires operationId');
+    const binding = payload.structureTaskOnlyRestore;
+    if (!binding) throw new Error('task-only restore binding missing');
+    const stale = (): ActionQueueProcessorResult => this.actionQueue.deferRetry(
+      buildTaskSyncRetryError('task:update', binding.deletedTaskId, payload.projectId),
+    );
+
+    const operation = await this.taskSyncOps.getTaskStructureOperation(binding.operationId, signal);
+    if (!isCurrent()) return stale();
+    if (operation.status !== 'ok') {
+      throw new Error(`task-only manifest read failed: ${operation.status}/${operation.reason ?? 'unknown'}`);
+    }
+    const manifestBody = this.requireTaskOnlyRecord(operation.raw, 'malformed task-only manifest');
+    if (manifestBody['status'] !== 'ok') throw new Error('unexpected task-only manifest envelope status');
+    const manifestDigest = this.assertTaskOnlyManifestIdentity(manifestBody, payload.projectId, binding);
+    if (manifestBody['manifest_status'] === 'restored') {
+      // A full or task-only restore already settled this root. Do not replay
+      // a task update that could overwrite a newer remote lifecycle.
+      return this.markRemoteActionSuccess(action.id);
+    }
+    if (manifestBody['manifest_status'] !== 'applied') {
+      throw new Error(`unexpected task-only manifest status: ${String(manifestBody['manifest_status'])}`);
+    }
+
+    const result = await this.taskSyncOps.restoreTaskOnly({
+      operation_id: binding.operationId,
+      restore_operation_id: action.operationId,
+      project_id: payload.projectId,
+      deleted_task_id: binding.deletedTaskId,
+      expected_deleted_at: binding.expectedDeletedAt,
+      manifest_digest: manifestDigest,
+    }, signal);
+    if (!isCurrent()) return stale();
+    if (result.status === 'applied' || result.status === 'idempotent-replay') {
+      this.assertTaskOnlyRestoreReceipt(result.raw, payload.projectId, binding, action.operationId, manifestDigest);
+      return this.markRemoteActionSuccess(action.id);
+    }
+    if (result.status === 'reconciliation-pending') {
+      return this.deferTaskStructureReconciliationPending(
+        action, 'task-only restore', binding.deletedTaskId, payload.projectId,
+        binding.operationId, manifestDigest, result,
+      );
+    }
+    if (result.status === 'rejected' && result.reason === 'task_only_already_restored') {
+      const terminal = this.requireTaskOnlyRecord(result.raw, 'malformed task-only terminal receipt');
+      if (terminal['status'] !== 'rejected' || terminal['reason'] !== result.reason) {
+        throw new Error('unexpected task-only terminal receipt status');
+      }
+      const settledBy = this.assertTaskOnlyReceiptIdentity(terminal, payload.projectId, binding, manifestDigest);
+      if (settledBy === action.operationId.toLowerCase()) {
+        throw new Error('task-only terminal receipt must belong to a different restore operation');
+      }
+      return this.markRemoteActionSuccess(action.id);
+    }
+    if (result.status === 'rejected' && result.reason === 'operation_already_restored') {
+      const settled = await this.taskSyncOps.getTaskStructureOperation(binding.operationId, signal);
+      if (!isCurrent()) return stale();
+      const settledBody = this.requireTaskOnlyRecord(settled.raw, 'malformed settled task-only manifest');
+      if (settled.status !== 'ok' || settledBody['status'] !== 'ok' || settledBody['manifest_status'] !== 'restored'
+        || this.assertTaskOnlyManifestIdentity(settledBody, payload.projectId, binding) !== manifestDigest) {
+        throw new Error('task-only operation_already_restored did not resolve to the same restored manifest');
+      }
+      return this.markRemoteActionSuccess(action.id);
+    }
+    throw new Error(`task-only restore rejected: ${result.status}/${result.reason ?? 'unknown'}`);
+  }
+
+  private assertTaskOnlyManifestIdentity(
+    body: Record<string, unknown>,
+    projectId: string,
+    binding: NonNullable<TaskPayload['structureTaskOnlyRestore']>,
+  ): string {
+    if (assertCanonicalUuid(body['operation_id'], 'operationId').toLowerCase()
+      !== binding.operationId.toLowerCase()) {
+      throw new Error('task-only manifest operation mismatch');
+    }
+    if (assertCanonicalUuid(body['project_id'], 'projectId').toLowerCase()
+      !== projectId.toLowerCase()) {
+      throw new Error('task-only manifest project mismatch');
+    }
+    const deletedTaskId = body['deleted_task_id'];
+    if (deletedTaskId !== undefined && (typeof deletedTaskId !== 'string'
+      || assertCanonicalUuid(deletedTaskId, 'deletedTaskId').toLowerCase() !== binding.deletedTaskId.toLowerCase())) {
+      throw new Error('task-only manifest deleted task mismatch');
+    }
+    const members = body['members'];
+    if (!Array.isArray(members) || body['member_count'] !== members.length) {
+      throw new Error('task-only manifest member count mismatch');
+    }
+    const roots = members.map(member => this.requireTaskOnlyRecord(member, 'malformed task-only manifest member'))
+      .filter(member => member['pre_deleted_at'] === null && member['post_deleted_at'] != null);
+    if (roots.length !== 1
+      || assertCanonicalUuid(roots[0]['task_id'], 'rootTaskId').toLowerCase() !== binding.deletedTaskId.toLowerCase()
+      || !matchesTaskOnlyDeletionInstant(roots[0]['post_deleted_at'], binding.expectedDeletedAt)) {
+      throw new Error('task-only manifest root identity mismatch');
+    }
+    const digest = assertSha256Digest(body['manifest_digest']);
+    if (body['manifest_status'] === 'restored') {
+      assertCanonicalUuid(body['restore_operation_id'], 'restoreOperationId');
+    }
+    return digest;
+  }
+
+  private assertTaskOnlyRestoreReceipt(
+    raw: unknown,
+    projectId: string,
+    binding: NonNullable<TaskPayload['structureTaskOnlyRestore']>,
+    restoreOperationId: string,
+    manifestDigest: string,
+  ): void {
+    const body = this.requireTaskOnlyRecord(raw, 'malformed task-only restore receipt');
+    if (body['status'] !== 'applied' && body['status'] !== 'idempotent-replay') {
+      throw new Error('unexpected task-only restore receipt status');
+    }
+    if (this.assertTaskOnlyReceiptIdentity(body, projectId, binding, manifestDigest) !== restoreOperationId.toLowerCase()) {
+      throw new Error('task-only receipt restore operation mismatch');
+    }
+    if (body['restored_count'] !== 1 || body['connection_count'] !== 0
+      || body['restored_connection_count'] !== 0) {
+      throw new Error('task-only receipt changed more than the root');
+    }
+  }
+
+  private assertTaskOnlyReceiptIdentity(
+    body: Record<string, unknown>,
+    projectId: string,
+    binding: NonNullable<TaskPayload['structureTaskOnlyRestore']>,
+    manifestDigest: string,
+  ): string {
+    if (assertCanonicalUuid(body['operation_id'], 'operationId').toLowerCase() !== binding.operationId.toLowerCase()) {
+      throw new Error('task-only receipt operation mismatch');
+    }
+    if (assertCanonicalUuid(body['project_id'], 'projectId').toLowerCase() !== projectId.toLowerCase()) {
+      throw new Error('task-only receipt project mismatch');
+    }
+    if (assertCanonicalUuid(body['deleted_task_id'], 'deletedTaskId').toLowerCase() !== binding.deletedTaskId.toLowerCase()) {
+      throw new Error('task-only receipt deleted task mismatch');
+    }
+    if (!matchesTaskOnlyDeletionInstant(body['expected_deleted_at'], binding.expectedDeletedAt)) {
+      throw new Error('task-only receipt deletion time mismatch');
+    }
+    if (assertSha256Digest(body['manifest_digest']) !== manifestDigest) {
+      throw new Error('task-only receipt manifest digest mismatch');
+    }
+    return assertCanonicalUuid(body['restore_operation_id'], 'restoreOperationId').toLowerCase();
+  }
+
+  private requireTaskOnlyRecord(value: unknown, message: string): Record<string, unknown> {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(message);
+    return value as Record<string, unknown>;
+  }
+
+  private deferTaskStructureReconciliationPending(
+    action: QueuedAction,
+    label: string,
+    taskId: string,
+    projectId: string,
+    sourceOperationId: string,
+    manifestDigest: string,
+    result: { raw: unknown; reason?: string },
+  ): ActionQueueProcessorResult {
+    if (!action.operationId) throw new Error(`${label} requires operationId`);
+    const reconciliationSummary = this.assertTaskStructureReconciliationPending(
+      result.raw, label, projectId, sourceOperationId, action.operationId, manifestDigest, result.reason,
+    );
+    return this.actionQueue.deferRetry(buildTaskStructureReconciliationPendingRetryError({
+      taskId,
+      projectId,
+      sourceOperationId,
+      restoreOperationId: action.operationId,
+      rpcReason: result.reason ?? 'unknown',
+      reconciliationSummary,
+    }));
+  }
+
+  private assertTaskStructureReconciliationPending(
+    raw: unknown,
+    label: string,
+    projectId: string,
+    operationId: string,
+    restoreOperationId: string,
+    manifestDigest: string,
+    rpcReason: string | undefined,
+  ): string {
+    const body = this.requireTaskOnlyRecord(raw, `malformed ${label} reconciliation receipt`);
+    if (body['status'] !== 'reconciliation-pending'
+      || body['reason'] !== 'dedicated_projection_reconciliation_pending'
+      || rpcReason !== body['reason']) {
+      throw new Error(`unexpected ${label} reconciliation status`);
+    }
+    this.assertReconciliationUuid(body['project_id'], projectId, `${label} reconciliation project mismatch`);
+    this.assertReconciliationUuid(body['operation_id'], operationId, `${label} reconciliation operation mismatch`);
+    this.assertReconciliationUuid(
+      body['restore_operation_id'], restoreOperationId, `${label} reconciliation restore operation mismatch`,
+    );
+    const reconciliation = this.requireTaskOnlyRecord(
+      body['reconciliation'], `malformed ${label} reconciliation evidence`,
+    );
+    const blockers = [
+      ...this.taskStructureReconciliationBlockers(
+        reconciliation['tasks'], 'task', label, operationId, restoreOperationId, manifestDigest,
+      ),
+      ...this.taskStructureReconciliationBlockers(
+        reconciliation['connections'], 'connection', label, operationId, restoreOperationId, manifestDigest,
+      ),
+    ];
+    if (blockers.length === 0) throw new Error(`${label} reconciliation evidence has no blocker`);
+    return `${blockers.length} blocker(s) [${blockers.slice(0, 3).join('; ')}${blockers.length > 3 ? '; …' : ''}]`;
+  }
+
+  private taskStructureReconciliationBlockers(
+    items: unknown,
+    entityType: 'task' | 'connection',
+    label: string,
+    operationId: string,
+    restoreOperationId: string,
+    manifestDigest: string,
+  ): string[] {
+    if (!Array.isArray(items)) throw new Error(`malformed ${label} reconciliation ${entityType}s`);
+    return items.map(item => {
+      const blocker = this.requireTaskOnlyRecord(item, `malformed ${label} reconciliation blocker`);
+      if (blocker['required'] !== true || blocker['cleared'] !== false) {
+        throw new Error(`${label} reconciliation evidence contains a non-blocker`);
+      }
+      if (blocker['entity_type'] !== entityType) {
+        throw new Error(`${label} reconciliation entity type mismatch`);
+      }
+      const entityId = assertCanonicalUuid(blocker['entity_id'], `${label} reconciliation entity`).toLowerCase();
+      const reason = blocker['reason'];
+      if (typeof reason !== 'string' || !/^[a-z0-9_]{1,80}$/.test(reason)) {
+        throw new Error(`malformed ${label} reconciliation reason`);
+      }
+      if (blocker['source_operation_id'] !== undefined) {
+        this.assertReconciliationUuid(
+          blocker['source_operation_id'], operationId, `${label} blocker source operation mismatch`,
+        );
+      }
+      if (blocker['restore_operation_id'] !== undefined) {
+        this.assertReconciliationUuid(
+          blocker['restore_operation_id'], restoreOperationId, `${label} blocker restore operation mismatch`,
+        );
+      }
+      if (blocker['manifest_digest'] !== undefined
+        && assertSha256Digest(blocker['manifest_digest']) !== manifestDigest) {
+        throw new Error(`${label} blocker manifest digest mismatch`);
+      }
+      return `${entityType}:${entityId}=${reason}`;
+    });
+  }
+
+  private assertReconciliationUuid(value: unknown, expected: string, message: string): void {
+    if (typeof value !== 'string' || assertCanonicalUuid(value, 'reconciliation binding').toLowerCase()
+      !== expected.toLowerCase()) throw new Error(message);
+  }
+
   private async flushTaskStructureRestore(
     action: QueuedAction,
     plan: NonNullable<TaskPayload['structureRestore']>,
@@ -612,14 +886,15 @@ export class ActionQueueTaskFocusProcessorsService {
       operation, plan, plan.operationId, 'inverse',
     );
     if (manifest.manifestStatus === 'restored') {
+      // A different device may have completed this manifest first. The parsed
+      // manifest is already bound to this project's full structural receipt.
+      // Pull once before ACK so local state converges instead of retrying forever.
       if (manifest.restoreOperationId?.toLowerCase() !== action.operationId.toLowerCase()) {
-        throw new Error('structure manifest was restored by another operation');
+        await this.taskSyncOps.pullTasks(plan.projectId);
+        if (!isCurrent()) return stale();
       }
-      // Same-operation replay: the full manifest binding above is the ACK,
-      // never the lone status/restore_operation_id pair.
       return this.markRemoteActionSuccess(action.id);
     }
-
     const result = await this.taskSyncOps.restoreTaskStructureOperation({
       operation_id: plan.operationId,
       restore_operation_id: action.operationId,
@@ -636,6 +911,12 @@ export class ActionQueueTaskFocusProcessorsService {
         applied: manifest.receipt,
       });
       return this.markRemoteActionSuccess(action.id);
+    }
+    if (result.status === 'reconciliation-pending') {
+      return this.deferTaskStructureReconciliationPending(
+        action, 'structure restore', plan.deletedTaskId, plan.projectId,
+        plan.operationId, manifest.manifestDigest, result,
+      );
     }
     throw new Error(`structure restore rejected: ${result.status}/${result.reason ?? 'unknown'}`);
   }

@@ -672,6 +672,15 @@ describe('FlowLinkService', () => {
     });
   });
 
+  it('passes the explicit dependency kind to the durable connection writer', async () => {
+    mockProjectState.getTask.mockImplementation((taskId: string) => ({ id: taskId, title: taskId, stage: 1, parentId: null }));
+    service.showLinkTypeDialog('source-task', 'target-task', 120, 200);
+    mockTaskOps.connectionAdapter.addCrossTreeConnection.mockResolvedValueOnce(true);
+
+    await expect(service.confirmCrossTreeLink('dependency')).resolves.toBe(true);
+    expect(mockTaskOps.connectionAdapter.addCrossTreeConnection).toHaveBeenCalledWith('source-task', 'target-task', 'dependency');
+  });
+
   it('桌面端项目切换应立即退役旧项目连接 UI，同项目重复发布应保留', () => {
     uiStateMock.isMobile.set(false);
     TestBed.flushEffects();

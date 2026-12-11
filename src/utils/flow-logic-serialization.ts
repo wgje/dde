@@ -33,7 +33,7 @@ export function buildMermaid(
   appendMermaidHeader(lines);
   appendMermaidStageGroups(lines, groupTasksByStage(tasks), ctx);
   appendMermaidParentEdges(lines, tasks);
-  appendMermaidCrossTreeEdges(lines, connections);
+  appendMermaidStoredEdges(lines, connections, ctx.redactPII);
 
   return lines.join('\n') + '\n';
 }
@@ -63,7 +63,7 @@ function appendMermaidHeader(lines: string[]): void {
   lines.push('flowchart TD');
   lines.push('  %% NanoFlow 逻辑网骨架');
   lines.push('  %% 节点: [[..]]=待分配  ((..))=已分配  {{..}}=已完成  /..\\=停泊中');
-  lines.push('  %% 边:   ==>  父子    -. "标签" .->  跨树关联');
+  lines.push('  %% 边:   ==>  父子    -. "标签" .->  持久化关联');
   lines.push('');
 }
 
@@ -98,13 +98,13 @@ function appendMermaidParentEdges(lines: string[], tasks: readonly Task[]): void
   }
 }
 
-function appendMermaidCrossTreeEdges(lines: string[], connections: readonly Connection[]): void {
+function appendMermaidStoredEdges(lines: string[], connections: readonly Connection[], redactPII: boolean): void {
   if (connections.length > 0) {
     lines.push('');
-    lines.push('  %% ---- 跨树关联 ----');
+    lines.push('  %% ---- 持久化关联 ----');
     for (const connection of connections) {
       const rawLabel = connection.title || '';
-      const label = mermaidEscape(truncate(rawLabel, MERMAID_LABEL_MAX));
+      const label = mermaidEscape(truncate(redactPII ? redact(rawLabel) : rawLabel, MERMAID_LABEL_MAX));
       if (label) {
         lines.push(`  ${mermaidNodeId(connection.source)} -. "${label}" .-> ${mermaidNodeId(connection.target)}`);
       } else {
@@ -267,7 +267,7 @@ function writeRulesYaml(w: YamlWriter, ctx: SerializeContext): void {
     w.listItem(() => w.scalar('parentId 非空：child.stage == parent.stage + 1，或两者同为 null'));
     w.listItem(() => w.scalar('stage == null 的任务不能作为已分配任务的父节点'));
     w.listItem(() => w.scalar('connection.from ≠ connection.to（禁止自环）'));
-    w.listItem(() => w.scalar('connection (from,to) 不能与 (parentId,child) 对重复'));
+    w.listItem(() => w.scalar('父子关系由 parentId 表达，持久化关联以自身 ID 独立保存'));
     w.listItem(() => w.scalar(`任务树深度 <= ${ctx.maxDepth}`));
     w.listItem(() => w.scalar('archived / 软删除 / 端点缺失的连接已在导出前剔除'));
   });
@@ -356,19 +356,28 @@ function renderConnection(
   taskById: ReadonlyMap<string, Task>,
   ctx: SerializeContext,
 ): void {
-  const src = taskById.get(c.source);
-  const tgt = taskById.get(c.target);
   const rawLabel = c.title ?? '';
   const label = ctx.redactPII ? redact(rawLabel) : rawLabel;
+  w.kv('id', c.id);
+  w.kv('source_id', c.source);
+  w.kv('target_id', c.target);
+  w.kv('relation_kind', c.relationKind ?? 'unknown');
   w.kv('label', label);
-  w.kv('from_displayId', src?.displayId || src?.id || c.source);
-  if (src) {
-    w.kv('from_title', ctx.redactPII ? redact(src.title || '') : src.title || '');
-  }
-  w.kv('to_displayId', tgt?.displayId || tgt?.id || c.target);
-  if (tgt) {
-    w.kv('to_title', ctx.redactPII ? redact(tgt.title || '') : tgt.title || '');
-  }
+  w.kv('description', ctx.redactPII ? redact(c.description ?? '') : c.description ?? '');
+  w.kvNullable('updated_at', c.updatedAt ?? null);
+  writeConnectionEndpoint(w, 'from', c.source, taskById.get(c.source), ctx.redactPII);
+  writeConnectionEndpoint(w, 'to', c.target, taskById.get(c.target), ctx.redactPII);
+}
+
+function writeConnectionEndpoint(
+  w: YamlWriter,
+  side: 'from' | 'to',
+  id: string,
+  task: Task | undefined,
+  redactPII: boolean,
+): void {
+  w.kv(`${side}_displayId`, task?.displayId || id);
+  if (task) w.kv(`${side}_title`, redactPII ? redact(task.title || '') : task.title || '');
 }
 
 function mermaidNodeId(taskId: string): string {

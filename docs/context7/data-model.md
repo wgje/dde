@@ -70,8 +70,12 @@ Canonical TypeScript source: `src/models/core-types.ts`.
 | `target` | `string` | target task ID |
 | `title` | `string | undefined` | label |
 | `description` | `string | undefined` | detail |
+| `relationKind` | `reference` or `dependency` or omitted | Explicit business meaning. Omitted or SQL `NULL` preserves an unclassified historical relation. |
 | `deletedAt` | `string | null | undefined` | soft delete timestamp |
 | `updatedAt` | `string | undefined` | LWW revision |
+
+`Task.parentId` is the source of the task tree. Flow derives its structural edges from the current task data. A saved `Connection` is addressed by its own ID in Flow, Text, sync, and export. Multiple saved relations can share endpoints with one another or with a structural edge. Endpoint equality alone never removes a record or supplies missing business meaning.
+Task-only restore receipts are owner-bound terminal records in `task_structure_task_only_restore_receipts`. They preserve the original operation and manifest digests, expected deletion timestamp, restored revision, and restore operation ID. The `sync_restore_task_only_v1` RPC restores only the deleted root into the unassigned lane after validating manifest witnesses; it never reconstructs children or connections. If a full structural restore completed on another device, the queue reads the bound manifest, pulls the project once, and settles the local action.
 
 ## Project
 

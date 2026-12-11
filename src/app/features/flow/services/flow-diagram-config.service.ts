@@ -100,12 +100,27 @@ export interface GoJSNodeData {
 /**
  * GoJS 连接数据结构
  */
+export type FlowLinkProjectionSource = 'hierarchy' | 'stored-connection';
+export type FlowLinkRelationSemantics =
+  | 'hierarchy'
+  | 'dependency'
+  | 'reference'
+  | 'legacy-unknown';
+
 export interface GoJSLinkData {
   key: string;
   from: string;
   to: string;
+  /**
+   * Runtime route kind retained for existing templates and saved snapshots.
+   * New decision logic must use linkSource instead of inferring meaning from endpoints.
+   */
   isCrossTree: boolean;
-  /** 跨树关联的 canonical entity ID；父子关系没有独立 relation entity。 */
+  /** Drawing authority: Task.parentId or a persisted Connection entity. */
+  linkSource?: FlowLinkProjectionSource;
+  /** Business semantics; legacy connections remain explicitly unknown. */
+  relationSemantics?: FlowLinkRelationSemantics;
+  /** 持久化关联的 canonical entity ID；父子关系没有独立 relation entity。 */
   connectionId?: string;
   /** 稳定曲率：避免 GoJS 在刷新/重建后按自动曲率重新选择路径。 */
   curviness?: number;

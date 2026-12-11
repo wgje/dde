@@ -177,7 +177,7 @@ class NanoflowWidgetRefreshWorker(
 
     val outcome = NanoflowWidgetRefreshOrchestrator(
       refresh = {
-        repository.refreshInstalledWidgets()
+        NanoflowWidgetTargetedRefresh.refreshFlow(inputData, applicationContext, appWidgetManager, repository, reason)
       },
       render = { ticket ->
         val applied = NanoflowWidgetReceiver.renderAndApplyWidget(

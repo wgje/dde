@@ -297,7 +297,7 @@
       "test": "src/app/dev-preview/demo-preview-surfaces.component.spec.ts",
       "scenario": {
         "widget": "recovery",
-        "state": "before"
+        "state": "structure-before"
       }
     },
     "app-black-box-panel": {

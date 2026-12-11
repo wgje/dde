@@ -52,6 +52,47 @@ describe('SyncRpcClientService', () => {
     expect(matches(deleted, ['deleted-task'])).toBe(true);
   });
 
+  it('reads projection restore versions using the current owner-scoped RPC', async () => {
+    const rows = [{ entity_id: 'task', restore_version: { operationId: 'restore' } }];
+    const rpc = vi.fn(async () => ({ data: rows, error: null }));
+    const service = buildService(rpc);
+    await expect(service.pullOfflineProjections('owner-a')).resolves.toEqual(rows);
+    expect(rpc.mock.calls).toEqual([['sync_pull_offline_projections_v2', undefined]]);
+  });
+
+  it('briefly reuses the legacy projection endpoint only after a missing RPC response', async () => {
+    const legacyRows = [{ entity_id: 'legacy-task' }];
+    const rpc = vi.fn(async (name: string) => name === 'sync_pull_offline_projections_v2'
+      ? { data: null, error: { code: 'PGRST202', message: 'no matching function' } }
+      : { data: legacyRows, error: null });
+    const setHeader = vi.fn();
+    const service = buildService(rpc, undefined, setHeader);
+    await expect(service.pullOfflineProjections('owner-a')).resolves.toEqual(legacyRows);
+    await expect(service.pullOfflineProjections('owner-a')).resolves.toEqual(legacyRows);
+    expect(rpc.mock.calls.map(([name]) => name)).toEqual([
+      'sync_pull_offline_projections_v2', 'sync_pull_offline_projections', 'sync_pull_offline_projections',
+    ]);
+    expect(setHeader.mock.calls).toEqual([
+      ['Authorization', 'Bearer test-token'], ['Authorization', 'Bearer test-token'],
+    ]);
+  });
+
+  it('skips the legacy projection request when the Supabase session already belongs to another owner', async () => {
+    const rpc = vi.fn(async (_name: string) => ({
+      data: null, error: { code: 'PGRST202', message: 'no matching function' },
+    }));
+    await expect(buildService(rpc, { user: { id: 'owner-b' }, access_token: 'test-token' })
+      .pullOfflineProjections('owner-a')).rejects.toThrow('Offline projection request owner changed');
+    expect(rpc.mock.calls).toEqual([['sync_pull_offline_projections_v2', undefined]]);
+  });
+
+  it('propagates a projection RPC permission failure without probing the legacy endpoint', async () => {
+    const failure = { code: '42501', message: 'permission denied' };
+    const rpc = vi.fn(async () => ({ data: null, error: failure }));
+    await expect(buildService(rpc).pullOfflineProjections('owner-a')).rejects.toEqual(failure);
+    expect(rpc.mock.calls).toEqual([['sync_pull_offline_projections_v2', undefined]]);
+  });
+
   it('reads owner-scoped domain apply status separately from command ingestion', async () => {
     const env = syncRpcEnv();
     env.syncRpcEnabled = true;
@@ -599,6 +640,7 @@ describe('SyncRpcClientService', () => {
         target: 't-2',
         title: 'Link',
         description: 'Link detail',
+        relationKind: 'dependency',
         updatedAt: '2026-04-30T02:00:00.000Z',
         deletedAt: null,
         projectId: 'p-1',
@@ -611,8 +653,29 @@ describe('SyncRpcClientService', () => {
     expect(cap.connection.target_id).toBe('t-2');
     expect(cap.connection.title).toBe('Link');
     expect(cap.connection.description).toBe('Link detail');
+    expect(cap.connection.relation_kind).toBe('dependency');
     expect(cap.connection.updated_at).toBe('2026-04-30T02:00:00.000Z');
     expect(cap.connection.deleted_at).toBeNull();
+  });
+
+  it('upsertConnection: 旧记录缺少 relation_kind 时不推测语义', async () => {
+    const env = syncRpcEnv();
+    env.syncRpcEnabled = true;
+    let captured: unknown = null;
+    const rpc = vi.fn(async (_name, payload) => {
+      captured = payload;
+      return { data: { status: 'applied', connection_id: 'c-legacy' }, error: null };
+    });
+    const service = buildService(rpc as never);
+    await service.upsertConnection({
+      operationId: TEST_OPERATION_ID,
+      connection: {
+        id: 'c-legacy', source: 't-1', target: 't-2', projectId: 'p-1',
+      } as unknown as Connection,
+      baseUpdatedAt: null,
+    });
+    const cap = captured as { connection: Record<string, unknown> };
+    expect(Object.prototype.hasOwnProperty.call(cap.connection, 'relation_kind')).toBe(false);
   });
 
   it('upsertBlackboxEntry: 序列化完整黑匣子同步字段', async () => {

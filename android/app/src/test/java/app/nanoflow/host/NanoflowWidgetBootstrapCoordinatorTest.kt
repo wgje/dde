@@ -15,6 +15,10 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class NanoflowWidgetBootstrapCoordinatorTest {
+  private companion object {
+    const val ACCEPTED_WIDGET_ID = 329
+  }
+
   @Test
   fun `submit returns before persistence completes`() = runBlocking {
     val consumeStarted = CompletableDeferred<Unit>()
@@ -38,6 +42,31 @@ class NanoflowWidgetBootstrapCoordinatorTest {
     assertTrue(outcome.accepted)
     assertEquals(1L, outcome.generation)
     assertEquals(fingerprint("callback-a"), outcome.fingerprint)
+  }
+
+  @Test
+  fun `completed outcome carries only the widget id of an accepted callback`() = runBlocking {
+    suspend fun outcomeFor(consumption: NanoflowWidgetBootstrapConsumption): NanoflowWidgetBootstrapOutcome.Completed {
+      val outcomes = Channel<NanoflowWidgetBootstrapOutcome>(Channel.UNLIMITED)
+      val coordinator = NanoflowWidgetBootstrapCoordinator<String>(
+        scope = this,
+        processingContext = EmptyCoroutineContext,
+        deliveryContext = EmptyCoroutineContext,
+        fingerprint = { fingerprint(it) },
+        consume = { consumption },
+      )
+      val owner = coordinator.attach { outcomes.trySend(it).getOrThrow() }
+      coordinator.submit(owner, "callback-a")
+      return assertIs<NanoflowWidgetBootstrapOutcome.Completed>(outcomes.receive())
+    }
+
+    val accepted = outcomeFor(NanoflowWidgetBootstrapConsumption.accepted(329))
+    assertTrue(accepted.accepted)
+    assertEquals(329, accepted.appWidgetId)
+
+    val rejected = outcomeFor(NanoflowWidgetBootstrapConsumption.rejected())
+    assertFalse(rejected.accepted)
+    assertEquals(null, rejected.appWidgetId)
   }
 
   @Test
@@ -291,7 +320,13 @@ class NanoflowWidgetBootstrapCoordinatorTest {
       maxPendingRequests = maxPendingRequests,
       fingerprint = fingerprint,
       reportFailure = reportFailure,
-      consume = consume,
+      consume = { request ->
+        if (consume(request)) {
+          NanoflowWidgetBootstrapConsumption.accepted(ACCEPTED_WIDGET_ID)
+        } else {
+          NanoflowWidgetBootstrapConsumption.rejected()
+        }
+      },
     )
   }
 

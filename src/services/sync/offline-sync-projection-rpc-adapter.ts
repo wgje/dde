@@ -10,19 +10,20 @@ export interface OfflineSyncProjectionPullTransport {
 }
 
 export interface OfflineSyncProjectionRpcClient {
-  pullOfflineProjections(): Promise<unknown[]>;
+  pullOfflineProjections(ownerUserId: string): Promise<unknown[]>;
 }
 
 export function createOfflineSyncProjectionRpcTransport(
   client: OfflineSyncProjectionRpcClient,
 ): OfflineSyncProjectionPullTransport {
-  return { fetchProjections: async () => client.pullOfflineProjections() };
+  return { fetchProjections: ownerUserId => client.pullOfflineProjections(ownerUserId) };
 }
 
 export interface PullAndApplyOfflineSyncProjectionsInput {
   readonly ownerUserId: string;
   readonly transport: OfflineSyncProjectionPullTransport;
   readonly store: OfflineCommandStore;
+  readonly isCurrentOwner?: () => boolean;
 }
 
 /**
@@ -33,12 +34,15 @@ export interface PullAndApplyOfflineSyncProjectionsInput {
 export async function pullAndApplyOfflineSyncProjections(
   input: PullAndApplyOfflineSyncProjectionsInput,
 ): Promise<ApplyOfflineSyncProjectionPullResult> {
+  if (input.isCurrentOwner?.() === false) return { applied: 0, skipped: 0 };
   const raw = await input.transport.fetchProjections(input.ownerUserId);
+  if (input.isCurrentOwner?.() === false) return { applied: 0, skipped: 0 };
   const rows = normalizeProjectionRows(raw, input.ownerUserId);
   return applyOfflineSyncProjectionPull({
     ownerUserId: input.ownerUserId,
     rows,
     store: input.store,
+    isCurrentOwner: input.isCurrentOwner,
   });
 }
 
@@ -59,6 +63,7 @@ function normalizeProjectionRows(
       return [];
     }
     const tombstone = value['tombstone'];
+    const restoreVersion = value['restore_version'];
     const version = typeof value['version'] === 'number' ? value['version'] : undefined;
     return [{
       ownerUserId,
@@ -67,6 +72,7 @@ function normalizeProjectionRows(
       fields,
       fieldVersions,
       ...(tombstone === undefined ? {} : { tombstone }),
+      ...(restoreVersion === undefined ? {} : { restoreVersion }),
       updatedAt,
       ...(version === undefined ? {} : { version }),
     }];

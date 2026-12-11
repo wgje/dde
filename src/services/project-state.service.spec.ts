@@ -232,11 +232,10 @@ describe('ProjectStateService - taskConnectionsMap', () => {
     expect(result.outgoing).toHaveLength(0);
   });
 
-  it('should filter out parent-child relationships from connections', () => {
+  it('keeps a persisted relation whose endpoints coincide with parentId', () => {
     const parentTask = createTask({ id: 'parent', title: 'Parent' });
     const childTask = createTask({ id: 'child', title: 'Child', parentId: 'parent' });
-    // 父子关系的连接应该被过滤
-    const parentChildConn = createConnection('parent', 'child');
+    const parentChildConn = { ...createConnection('parent', 'child'), relationKind: 'reference' as const };
     
     const project = createProject({
       id: 'proj-1',
@@ -249,18 +248,20 @@ describe('ProjectStateService - taskConnectionsMap', () => {
     const parentResult = service.getTaskConnections('parent');
     const childResult = service.getTaskConnections('child');
     
-    // 父子连接应该被过滤掉
-    expect(parentResult.outgoing).toHaveLength(0);
-    expect(childResult.incoming).toHaveLength(0);
+    expect(parentResult.outgoing).toEqual([
+      expect.objectContaining({ connectionId: parentChildConn.id, targetId: 'child', relationKind: 'reference' }),
+    ]);
+    expect(childResult.incoming).toEqual([
+      expect.objectContaining({ connectionId: parentChildConn.id, sourceId: 'parent', relationKind: 'reference' }),
+    ]);
   });
 
-  it('should include non-parent-child connections even between parent and child', () => {
+  it('keeps both same-endpoint business relation and a separate cross-tree relation', () => {
     const parentTask = createTask({ id: 'parent', title: 'Parent' });
     const childTask = createTask({ id: 'child', title: 'Child', parentId: 'parent' });
     const siblingTask = createTask({ id: 'sibling', title: 'Sibling' });
     
-    // 父子关系连接（应过滤）+ 跨树连接（应保留）
-    const parentChildConn = createConnection('parent', 'child');
+    const parentChildConn = { ...createConnection('parent', 'child'), relationKind: 'reference' as const };
     const crossConn = createConnection('child', 'sibling', '跨树依赖');
     
     const project = createProject({
@@ -273,8 +274,9 @@ describe('ProjectStateService - taskConnectionsMap', () => {
     
     const childResult = service.getTaskConnections('child');
     
-    // 父子连接被过滤，跨树连接保留
-    expect(childResult.incoming).toHaveLength(0);
+    expect(childResult.incoming).toEqual([
+      expect.objectContaining({ connectionId: parentChildConn.id, sourceId: 'parent' }),
+    ]);
     expect(childResult.outgoing).toHaveLength(1);
     expect(childResult.outgoing[0].targetId).toBe('sibling');
   });

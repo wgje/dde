@@ -11,6 +11,29 @@ const pending = (details: Record<string, unknown> = {}): QueueRetryError => ({
   details: { reason: 'focus-snapshot-reconciliation-pending', retryable: true, deferred: true, ...details },
 });
 
+describe('database transaction retry deferral', () => {
+  it.each(['40001', '40P01', '55P03'])('defers SQLSTATE %s with the base delay and no budget burn', code => {
+    const error: QueueRetryError = { code, message: 'transaction aborted' };
+    expect(classifyQueueRetryError(error)).toBe('deferred');
+    expect(describeDeferredRetryReason(error)).toBe('server-pressure');
+    expect(resolveDeferredRetryDelay(error)).toBe(QUEUE_CONFIG.RETRY_BASE_DELAY);
+    expect(createFailedActionSettlement({ retryCount: 999 } as QueuedAction, error))
+      .toMatchObject({ errorType: 'deferred', shouldDeadLetter: false, syncState: 'retry_scheduled' });
+  });
+
+  it('respects an explicit non-retryable database transaction error', () => {
+    expect(classifyQueueRetryError({ code: '40001', message: 'aborted', details: { retryable: false } })).toBe('unknown');
+  });
+
+  it('accepts the preserved database transaction error type', () => {
+    const error: QueueRetryError = {
+      message: 'transaction aborted',
+      details: { errorType: 'DatabaseTransactionRetryableError' },
+    };
+    expect(classifyQueueRetryError(error)).toBe('deferred');
+  });
+});
+
 describe('Focus snapshot reconciliation deferral is exact and nonterminal', () => {
   it('uses the exact reason and fixed base delay, not browser suspension polling', () => {
     expect(classifyQueueRetryError(pending())).toBe('deferred');

@@ -89,7 +89,9 @@ describe('task structure manifest policy initplan contract', () => {
     // The former tail (routine completion function) is still present.
     expect(initSql).toContain('sync_increment_routine_completion__unguarded_20260628');
     expect(initSql.indexOf('CREATE POLICY task_structure_manifests_owner_access')).toBeLessThan(blockStart);
-    const section = initSql.slice(blockStart);
+    const blockEnd = initSql.indexOf("NOTIFY pgrst, 'reload schema';", markerAt);
+    expect(blockEnd).toBeGreaterThan(markerAt);
+    const section = initSql.slice(blockStart, blockEnd);
     expect(section).toContain(MANIFESTS_OLD);
     expect(section).toContain(MANIFESTS_NEW);
     expect(section).toContain(MEMBERS_OLD);

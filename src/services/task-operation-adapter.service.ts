@@ -713,8 +713,16 @@ export class TaskOperationAdapterService {
   }
 
   /** 恢复已删除的任务 */
-  async restoreTask(taskId: string): Promise<boolean> {
-    return this.trashAdapter.restoreTask(taskId);
+  previewRestoreTask(taskId: string) {
+    return this.core.previewRestoreTask(taskId);
+  }
+
+  restoreStandaloneTask(taskId: string, operationId?: string): Promise<boolean> {
+    return this.trashAdapter.restoreStandaloneTask(taskId, operationId);
+  }
+
+  async restoreTask(taskId: string, expectedOperationId?: string | null): Promise<boolean> {
+    return this.trashAdapter.restoreTask(taskId, expectedOperationId);
   }
 
   /** 清空回收站 */

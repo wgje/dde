@@ -677,6 +677,31 @@ async function flushAuthAutoRefresh(service: SupabaseClientService): Promise<voi
       expect(response.status).toBe(504);
     });
 
+    it('does not retry a legacy projection 401 with credentials from a new session', async () => {
+      const mutable = service as unknown as {
+        canInitialize: boolean;
+        supabaseUrl: string;
+        supabaseAnonKey: string;
+        supabase: typeof authClientMock;
+        buildClientOptions: () => { global: { fetch: (url: string, options?: RequestInit) => Promise<Response> } };
+      };
+      mutable.canInitialize = true;
+      mutable.supabaseUrl = 'https://example.supabase.co';
+      mutable.supabaseAnonKey = 'anon-key';
+      mutable.supabase = authClientMock;
+      fetchSpy.mockResolvedValueOnce(new Response('expired', { status: 401 }));
+
+      const refreshCalls = authClientMock.auth.refreshSession.mock.calls.length;
+      const response = await mutable.buildClientOptions().global.fetch(
+        'https://example.supabase.co/rest/v1/rpc/sync_pull_offline_projections',
+        { method: 'POST', body: '{}', headers: { Authorization: 'Bearer test-token' } },
+      );
+
+      expect(response.status).toBe(401);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(authClientMock.auth.refreshSession.mock.calls.length).toBe(refreshCalls);
+    });
+
     it('写入 RPC 401 自愈后返回 504 时，不应叠加自动网关重试', async () => {
       const mutable = service as unknown as {
         canInitialize: boolean;

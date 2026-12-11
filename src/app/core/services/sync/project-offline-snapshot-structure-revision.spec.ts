@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { normalizeOfflineSnapshotProject } from './project-data-projection';
 import { validateOfflineSnapshotProjects } from './project-offline-snapshot-validation';
 
-function snapshotWithRevision(structureRevision: unknown): unknown[] {
+function snapshotWithRevision(structureRevision: unknown) {
   return [{
     id: '20000000-0000-4000-8000-000000000001',
     name: 'project',
@@ -23,7 +23,7 @@ function snapshotWithRevision(structureRevision: unknown): unknown[] {
       status: 'active',
       structureRevision,
     }],
-    connections: [],
+    connections: [] as unknown[],
   }];
 }
 
@@ -41,5 +41,22 @@ describe('offline snapshot structure revision', () => {
   it('rejects a non-string or out-of-range structural revision', () => {
     expect(validateOfflineSnapshotProjects(snapshotWithRevision(1))).toMatchObject({ valid: false });
     expect(validateOfflineSnapshotProjects(snapshotWithRevision('9223372036854775808'))).toMatchObject({ valid: false });
+  });
+  it('keeps historical unknown relations and validates explicit kinds before normalizing stored rows', () => {
+    const [project] = snapshotWithRevision('12');
+    const source = project.tasks[0];
+    const target = { ...source, id: crypto.randomUUID() };
+    project.tasks.push(target);
+    const legacy = { id: crypto.randomUUID(), source: source.id, target: target.id };
+    const explicit = { ...legacy, id: crypto.randomUUID(), relationKind: 'reference' };
+    project.connections.push(legacy, explicit);
+    const checked = validateOfflineSnapshotProjects([project]);
+    expect(checked.valid).toBe(true);
+    if (!checked.valid) return;
+    expect(normalizeOfflineSnapshotProject(checked.projects[0]).connections).toEqual([legacy, explicit]);
+    project.connections[1] = { ...explicit, relationKind: 'parent-child' };
+    expect(validateOfflineSnapshotProjects([project])).toMatchObject({ valid: false,
+      errors: expect.arrayContaining([expect.stringMatching(/relationKind/)]),
+    });
   });
 });

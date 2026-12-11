@@ -26,6 +26,8 @@ export interface OfflineSyncProjectionState {
   readonly fields: JsonObject;
   readonly fieldVersions: Readonly<Record<string, OfflineSyncFieldVersion>>;
   readonly tombstone?: OfflineSyncTombstone;
+  /** Lifecycle order stays available even when restore changes no fields. */
+  readonly restoreVersion?: OfflineSyncFieldVersion;
 }
 
 export interface OfflineSyncConflictEvidence {
@@ -40,7 +42,8 @@ export interface OfflineSyncConflictEvidence {
   readonly winningCommand?: OfflineSyncCommandEnvelope;
   readonly losingVersion: OfflineSyncFieldVersion;
   readonly winningVersion: OfflineSyncFieldVersion;
-  readonly reason: 'older-field-write' | 'tombstone-wins' | 'edit-blocked-by-tombstone' | 'restore-wins';
+  readonly reason: 'older-field-write' | 'tombstone-wins' | 'edit-blocked-by-tombstone' | 'restore-wins'
+    | 'restore-supersedes-command';
 }
 
 export interface OfflineSyncReconcileResult {
@@ -94,23 +97,23 @@ export function createEmptyOfflineSyncProjectionState(
  * Apply one command deterministically. Older arrivals are retained as evidence,
  * while a tombstone blocks ordinary edits until an explicit restore command.
  */
-function evidenceForTombstone(
+function evidenceForLifecycle(
   command: OfflineSyncCommandEnvelope,
   reason: OfflineSyncConflictEvidence['reason'],
-  tombstone: OfflineSyncTombstone,
+  winner: OfflineSyncFieldVersion,
   losingValue?: JsonValue,
   winningValue?: JsonValue,
 ): OfflineSyncConflictEvidence {
   return {
     entityId: command.entityId,
     losingOperationId: command.operationId,
-    winningOperationId: tombstone.operationId,
+    winningOperationId: winner.operationId,
     losingValue,
     winningValue,
     losingCommand: command,
-    winningCommand: tombstone.command,
+    winningCommand: winner.command,
     losingVersion: commandVersion(command),
-    winningVersion: tombstone,
+    winningVersion: winner,
     reason,
   };
 }
@@ -148,7 +151,7 @@ function reconcileDeleteCommand(
       state: current,
       appliedFields: [],
       applied: false,
-      evidence: [evidenceForTombstone(command, 'older-field-write', current.tombstone)],
+      evidence: [evidenceForLifecycle(command, 'older-field-write', current.tombstone)],
     };
   }
   const evidence = Object.entries(current.fieldVersions).map(([field, version]) =>
@@ -162,11 +165,7 @@ function reconcileDeleteCommand(
     ),
   );
   return {
-    state: {
-      fields: cloneFields(current.fields),
-      fieldVersions: cloneFieldVersions(current.fieldVersions),
-      tombstone: incomingVersion,
-    },
+    state: { ...current, tombstone: incomingVersion },
     appliedFields: [],
     applied: true,
     evidence,
@@ -182,7 +181,7 @@ function reconcileTombstonedCommand(
     state: current,
     appliedFields: [],
     applied: false,
-    evidence: [evidenceForTombstone(command, 'edit-blocked-by-tombstone', current.tombstone)],
+    evidence: [evidenceForLifecycle(command, 'edit-blocked-by-tombstone', current.tombstone)],
   };
 }
 
@@ -196,7 +195,7 @@ function reconcileRestoreCommand(
     state: current,
     appliedFields: [],
     applied: false,
-    evidence: [evidenceForTombstone(command, 'tombstone-wins', current.tombstone)],
+    evidence: [evidenceForLifecycle(command, 'tombstone-wins', current.tombstone)],
   };
 }
 
@@ -256,14 +255,25 @@ export function reconcileOfflineSyncCommand(
   command: OfflineSyncCommandEnvelope,
 ): OfflineSyncReconcileResult {
   const incomingVersion = commandVersion(command);
-  if (isDeleteCommand(command)) return reconcileDeleteCommand(current, command, incomingVersion);
+  const deleting = isDeleteCommand(command);
+  const restoring = isRestoreCommand(command);
+  if ((deleting || restoring) && current.restoreVersion
+    && compareVersion(incomingVersion, current.restoreVersion) <= 0) {
+    return {
+      state: current,
+      appliedFields: [],
+      applied: false,
+      evidence: [evidenceForLifecycle(command, 'restore-supersedes-command', current.restoreVersion)],
+    };
+  }
+  if (deleting) return reconcileDeleteCommand(current, command, incomingVersion);
   const blocked = reconcileTombstonedCommand(current, command);
   if (blocked) return blocked;
   const blockedRestore = reconcileRestoreCommand(current, command, incomingVersion);
   if (blockedRestore) return blockedRestore;
 
   const patch = applyFieldPatch(current, command, incomingVersion);
-  const restoreEvidence = isRestoreCommand(command) && current.tombstone
+  const restoreEvidence = restoring && current.tombstone
     ? [{
       entityId: command.entityId,
       losingOperationId: current.tombstone.operationId,
@@ -279,10 +289,12 @@ export function reconcileOfflineSyncCommand(
     state: {
       fields: patch.fields,
       fieldVersions: patch.fieldVersions,
-      ...(isRestoreCommand(command) ? {} : current.tombstone ? { tombstone: current.tombstone } : {}),
+      ...(restoring ? { restoreVersion: incomingVersion } : current.restoreVersion
+        ? { restoreVersion: current.restoreVersion }
+        : {}),
     },
     appliedFields: patch.appliedFields,
-    applied: patch.appliedFields.length > 0 || isRestoreCommand(command),
+    applied: patch.appliedFields.length > 0 || restoring,
     evidence: [...patch.evidence, ...restoreEvidence],
   };
 }

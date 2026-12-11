@@ -225,6 +225,14 @@ export class TaskSyncDeleteService extends TaskSyncOperationsBase {
     return await this.syncRpc.getTaskStructureOperationForTask({ projectId, deletedTaskId, abortSignal });
   }
 
+  /** Restore only the deleted root of a keep-children operation; never move children or connections. */
+  async restoreTaskOnly(
+    payload: Parameters<SyncRpcClientService['restoreTaskOnly']>[0]['payload'],
+    abortSignal?: AbortSignal,
+  ): Promise<SyncRpcResult> {
+    return await this.syncRpc.restoreTaskOnly({ payload, abortSignal });
+  }
+
   /** Restore exactly one server-owned keep-children manifest. */
   async restoreTaskStructureOperation(
     payload: Parameters<SyncRpcClientService['restoreTaskStructureOperation']>[0]['payload'],

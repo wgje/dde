@@ -42,6 +42,7 @@ function createOptions(
         deletedTaskIds: new Set(['task-1']),
         saved: true,
       }),
+      restoreStandaloneTaskDurably: vi.fn().mockResolvedValue(true),
       restoreTaskDurably: vi.fn().mockResolvedValue({
         restoredConnectionIds: [],
         restoredTaskIds: new Set(['task-1']),
@@ -240,6 +241,7 @@ describe('TaskOperationTrashAdapterController', () => {
     const options = createOptions({
       core: {
         ...createOptions().core,
+        restoreStandaloneTaskDurably: vi.fn().mockResolvedValue(true),
         restoreTaskDurably: vi.fn().mockResolvedValue({
           restoredConnectionIds: [],
           restoredTaskIds: new Set<string>(),

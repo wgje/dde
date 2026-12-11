@@ -62,7 +62,7 @@ let nextConnectionsRegionId = 0;
                   关联到
                 </div>
                 <div class="text-task-connections-list space-y-1">
-                  @for (conn of connections.outgoing; track conn.targetId) {
+                  @for (conn of connections.outgoing; track conn.connectionId) {
                     <button type="button"
                          class="text-task-connection-card flex w-full min-w-0 items-start gap-2 p-1.5 bg-violet-50/50 rounded-lg border border-violet-100 group enabled:cursor-pointer enabled:hover:bg-violet-100/50 disabled:cursor-default disabled:border-stone-200 disabled:bg-stone-50 disabled:opacity-70 transition-colors text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-violet-500"
                          [disabled]="!conn.targetTask"
@@ -74,7 +74,7 @@ let nextConnectionsRegionId = 0;
                           <span class="text-[11px] text-violet-700 truncate font-medium">{{conn.targetTask?.title || '未命名'}}</span>
                         </span>
                         @if (conn.description) {
-                          <span class="block text-[10px] text-violet-500 mt-0.5 italic truncate">"{{conn.description}}"</span>
+                          <span class="block text-[11px] text-violet-700 mt-0.5 italic truncate">"{{conn.description}}"</span>
                         }
                       </span>
                       <svg class="w-3 h-3 flex-shrink-0"
@@ -98,7 +98,7 @@ let nextConnectionsRegionId = 0;
                   被关联
                 </div>
                 <div class="text-task-connections-list space-y-1">
-                  @for (conn of connections.incoming; track conn.sourceId) {
+                  @for (conn of connections.incoming; track conn.connectionId) {
                     <button type="button"
                          class="text-task-connection-card flex w-full min-w-0 items-start gap-2 p-1.5 bg-indigo-50/50 rounded-lg border border-indigo-100 group enabled:cursor-pointer enabled:hover:bg-indigo-100/50 disabled:cursor-default disabled:border-stone-200 disabled:bg-stone-50 disabled:opacity-70 transition-colors text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-indigo-500"
                          [disabled]="!conn.sourceTask"
@@ -110,7 +110,7 @@ let nextConnectionsRegionId = 0;
                           <span class="text-[11px] text-indigo-700 truncate font-medium">{{conn.sourceTask?.title || '未命名'}}</span>
                         </span>
                         @if (conn.description) {
-                          <span class="block text-[10px] text-indigo-500 mt-0.5 italic truncate">"{{conn.description}}"</span>
+                          <span class="block text-[11px] text-indigo-700 mt-0.5 italic truncate">"{{conn.description}}"</span>
                         }
                       </span>
                       <svg class="w-3 h-3 flex-shrink-0"

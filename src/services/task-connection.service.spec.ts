@@ -197,7 +197,7 @@ describe('TaskConnectionService', () => {
     expect(activeProject.connections).toHaveLength(0);
   });
 
-  it('addCrossTreeConnection 不应创建与 parentId 重复的非法连接', async () => {
+  it('addCrossTreeConnection 允许与 parentId 端点重合的独立业务关联', async () => {
     activeProject = createProject();
     activeProject.tasks = activeProject.tasks.map(task => (
       task.id === 'task-2'
@@ -205,10 +205,16 @@ describe('TaskConnectionService', () => {
         : task
     ));
 
-    const saved = await service.addCrossTreeConnection('task-1', 'task-2');
+    const saved = await service.addCrossTreeConnection('task-1', 'task-2', 'reference');
 
-    expect(saved).toBe(false);
-    expect(activeProject.connections).toHaveLength(0);
+    expect(saved).toBe(true);
+    expect(activeProject.connections).toHaveLength(1);
+    expect(activeProject.connections[0]).toMatchObject({
+      source: 'task-1',
+      target: 'task-2',
+      relationKind: 'reference',
+    });
+    expect(activeProject.tasks.find(task => task.id === 'task-2')?.parentId).toBe('task-1');
   });
 
   it('addCrossTreeConnection 在持久化阶段端点失效时返回 false 且零变更', async () => {

@@ -2,6 +2,8 @@
 // preserve the existing table columns and RPC argument/return signatures below.
 // Candidate SQL is rehearsed locally; this is not generated-from-production parity.
 // Policy-only manifest initPlan follow-up changes no table fields or RPC signatures.
+// The 20261211160000 retention recheck adds only a private nanoflow_internal helper.
+// The public schema and RPC signatures below are unchanged.
 export type Json =
   | string
   | number
@@ -189,6 +191,72 @@ export type Database = {
           task_id?: string
         }
         Relationships: []
+      }
+      attachment_restore_runs: {
+        Row: {
+          owner_id: string
+          restore_run_id: string
+          payload_digest: string
+          state: string
+          created_at: string
+          updated_at: string
+          released_at: string | null
+        }
+        Insert: {
+          owner_id: string
+          restore_run_id: string
+          payload_digest: string
+          state?: string
+          created_at?: string
+          updated_at?: string
+          released_at?: string | null
+        }
+        Update: {
+          owner_id?: string
+          restore_run_id?: string
+          payload_digest?: string
+          state?: string
+          created_at?: string
+          updated_at?: string
+          released_at?: string | null
+        }
+        Relationships: []
+      }
+      attachment_object_restore_holds: {
+        Row: {
+          owner_id: string
+          restore_run_id: string
+          object_path: string
+          project_id: string
+          task_id: string
+          bucket: string
+          held_at: string
+        }
+        Insert: {
+          owner_id: string
+          restore_run_id: string
+          object_path: string
+          project_id: string
+          task_id: string
+          bucket?: string
+          held_at?: string
+        }
+        Update: {
+          owner_id?: string
+          restore_run_id?: string
+          object_path?: string
+          project_id?: string
+          task_id?: string
+          bucket?: string
+          held_at?: string
+        }
+        Relationships: [{
+          foreignKeyName: "attachment_object_restore_holds_owner_id_restore_run_id_fkey"
+          columns: ["owner_id", "restore_run_id"]
+          isOneToOne: false
+          referencedRelation: "attachment_restore_runs"
+          referencedColumns: ["owner_id", "restore_run_id"]
+        }]
       }
       attachment_scans: {
         Row: {
@@ -463,6 +531,7 @@ export type Database = {
           deleted_at: string | null
           description: string | null
           identity_version: number
+          relation_kind: 'dependency' | 'reference' | null
           id: string
           project_id: string
           source_id: string
@@ -475,6 +544,7 @@ export type Database = {
           deleted_at?: string | null
           description?: string | null
           identity_version?: number
+          relation_kind?: 'dependency' | 'reference' | null
           id: string
           project_id: string
           source_id: string
@@ -487,6 +557,7 @@ export type Database = {
           deleted_at?: string | null
           description?: string | null
           identity_version?: number
+          relation_kind?: 'dependency' | 'reference' | null
           id?: string
           project_id?: string
           source_id?: string
@@ -954,6 +1025,7 @@ export type Database = {
           operation_id: string
           received_at: string
           status: string
+          tombstone_rejection: Json | null
           user_id: string
         }
         Insert: {
@@ -976,6 +1048,7 @@ export type Database = {
           operation_id: string
           received_at?: string
           status?: string
+          tombstone_rejection?: Json | null
           user_id: string
         }
         Update: {
@@ -998,6 +1071,7 @@ export type Database = {
           operation_id?: string
           received_at?: string
           status?: string
+          tombstone_rejection?: Json | null
           user_id?: string
         }
         Relationships: []
@@ -1008,6 +1082,7 @@ export type Database = {
           entity_type: string
           field_versions: Json
           fields: Json
+          restore_version: Json | null
           tombstone: Json | null
           updated_at: string
           user_id: string
@@ -1017,6 +1092,7 @@ export type Database = {
           entity_type: string
           field_versions?: Json
           fields?: Json
+          restore_version?: Json | null
           tombstone?: Json | null
           updated_at?: string
           user_id: string
@@ -1026,6 +1102,7 @@ export type Database = {
           entity_type?: string
           field_versions?: Json
           fields?: Json
+          restore_version?: Json | null
           tombstone?: Json | null
           updated_at?: string
           user_id?: string
@@ -1403,6 +1480,102 @@ export type Database = {
           user_id?: string
         }
         Relationships: []
+      }
+      task_structure_lifecycle_claims: {
+        Row: {
+          claimed_at: string
+          entity_id: string
+          entity_type: string
+          operation_id: string
+          owner_id: string
+          project_id: string
+        }
+        Insert: {
+          claimed_at?: string
+          entity_id: string
+          entity_type: string
+          operation_id: string
+          owner_id: string
+          project_id: string
+        }
+        Update: {
+          claimed_at?: string
+          entity_id?: string
+          entity_type?: string
+          operation_id?: string
+          owner_id?: string
+          project_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "task_structure_lifecycle_claims_operation_id_fkey"
+            columns: ["operation_id"]
+            isOneToOne: false
+            referencedRelation: "task_structure_operation_manifests"
+            referencedColumns: ["operation_id"]
+          },
+          {
+            foreignKeyName: "task_structure_lifecycle_claims_project_id_fkey"
+            columns: ["project_id"]
+            isOneToOne: false
+            referencedRelation: "projects"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
+      task_structure_task_only_restore_receipts: {
+        Row: {
+          deleted_task_id: string
+          expected_deleted_at: string
+          manifest_digest: string
+          operation_id: string
+          owner_id: string
+          project_id: string
+          request_digest: string
+          restore_operation_id: string
+          restored_at: string
+          restored_revision: number
+        }
+        Insert: {
+          deleted_task_id: string
+          expected_deleted_at: string
+          manifest_digest: string
+          operation_id: string
+          owner_id: string
+          project_id: string
+          request_digest: string
+          restore_operation_id: string
+          restored_at?: string
+          restored_revision: number
+        }
+        Update: {
+          deleted_task_id?: string
+          expected_deleted_at?: string
+          manifest_digest?: string
+          operation_id?: string
+          owner_id?: string
+          project_id?: string
+          request_digest?: string
+          restore_operation_id?: string
+          restored_at?: string
+          restored_revision?: number
+        }
+        Relationships: [
+          {
+            foreignKeyName: "task_structure_task_only_restore_receipts_operation_id_fkey"
+            columns: ["operation_id"]
+            isOneToOne: true
+            referencedRelation: "task_structure_operation_manifests"
+            referencedColumns: ["operation_id"]
+          },
+          {
+            foreignKeyName: "task_structure_task_only_restore_receipts_project_id_fkey"
+            columns: ["project_id"]
+            isOneToOne: false
+            referencedRelation: "projects"
+            referencedColumns: ["id"]
+          },
+        ]
       }
       task_structure_operation_manifests: {
         Row: {
@@ -2539,6 +2712,14 @@ export type Database = {
         Args: { payload: Json }
         Returns: Json
       }
+      sync_restore_task_only_v1: {
+        Args: { payload: Json }
+        Returns: Json
+      }
+      sync_get_task_structure_task_only_restore_v1: {
+        Args: { payload: Json }
+        Returns: Json
+      }
       sync_restore_task_structure_operation_v1: {
         Args: { payload: Json }
         Returns: Json
@@ -2586,6 +2767,14 @@ export type Database = {
       archive_old_task_change_audit: {
         Args: { p_retention?: string }
         Returns: number
+      }
+      acquire_attachment_restore_hold: {
+        Args: { p_owner_id: string; p_restore_run_id: string; p_tasks: Json }
+        Returns: Json
+      }
+      read_attachment_restore_hold: {
+        Args: { p_owner_id: string; p_restore_run_id?: string | null; p_page_size?: number; p_cursor?: string | null }
+        Returns: Json
       }
       attachment_object_delete_allowed: {
         Args: { p_bucket: string; p_path: string }
@@ -2881,6 +3070,7 @@ export type Database = {
         Returns: undefined
       }
       soft_delete_project: { Args: { p_project_id: string }; Returns: boolean }
+      /** Tombstone rejection returns the original operation ID with both applied flags false. */
       sync_apply_offline_command: { Args: { payload: Json }; Returns: Json }
       sync_canonical_payload_digest: {
         Args: { p_payload: Json }
@@ -2959,6 +3149,19 @@ export type Database = {
           fields: Json
           tombstone: Json
           updated_at: string
+        }[]
+      }
+      sync_pull_offline_projections_v2: {
+        Args: never
+        Returns: {
+          entity_id: string
+          entity_type: string
+          field_versions: Json
+          fields: Json
+          restore_version: Json
+          tombstone: Json
+          updated_at: string
+          user_id: string
         }[]
       }
       sync_resolve_operation_replay: {

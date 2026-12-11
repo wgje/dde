@@ -2,12 +2,12 @@ import type {
   AttachmentType,
   Connection,
   Task,
-  TaskStructureRecoveryFieldValue,
   TaskStructureRecoveryReceipt,
-  TaskStructureRecoveryTaskEntry,
 } from '../models';
 import type { TaskParkingMeta } from '../models/parking';
 import type { ExportTask } from './export.service';
+import { sanitizeLastTaskOnlyRestore } from '../utils/validation';
+import { isTaskStructureRecoveryReceipt } from './task-structure-recovery';
 
 export interface ConvertExportTaskOptions {
   idMap?: ReadonlyMap<string, string>;
@@ -24,6 +24,7 @@ export function convertExportTaskToTask(
     ? (options.idMap?.get(exportTask.parentId) ?? exportTask.parentId)
     : null;
   const recovered = normalizeImportedRecoveryEvidence(exportTask, options.idMap);
+  const lastTaskOnlyRestore = options.idMap ? undefined : sanitizeLastTaskOnlyRestore(exportTask.lastTaskOnlyRestore, newId);
 
   return {
     id: newId,
@@ -51,6 +52,7 @@ export function convertExportTaskToTask(
     hasIncompleteTask: exportTask.hasIncompleteTask,
     deletedAt: exportTask.deletedAt,
     ...(recovered.deletedMeta ? { deletedMeta: recovered.deletedMeta } : {}),
+    ...(lastTaskOnlyRestore ? { lastTaskOnlyRestore } : {}),
     ...(recovered.deletedConnections ? { deletedConnections: recovered.deletedConnections } : {}),
     parkingMeta: normalizeImportedParkingMeta(exportTask.parkingMeta, now),
     attentionMeta: exportTask.attentionMeta ?? null,
@@ -96,6 +98,11 @@ function normalizeImportedRecoveryEvidence(
         ...(rawMeta.parkingMeta !== undefined ? { parkingMeta: structuredClone(rawMeta.parkingMeta) } : {}),
       };
   if (mappedReceipt) deletedMeta.structureRecovery = mappedReceipt;
+  if (rawMeta?.unverifiedStructureRecovery !== undefined) {
+    deletedMeta.unverifiedStructureRecovery = structuredClone(rawMeta.unverifiedStructureRecovery);
+  } else if (!mappedReceipt && rawMeta?.structureRecovery != null) {
+    deletedMeta.unverifiedStructureRecovery = structuredClone(rawMeta.structureRecovery);
+  }
   return {
     deletedMeta,
     ...(deletedConnections ? { deletedConnections } : {}),
@@ -105,109 +112,24 @@ function normalizeImportedRecoveryEvidence(
 function mapImportedConnections(
   connections: Connection[] | undefined,
   idMap: ReadonlyMap<string, string> | undefined,
-  regenerateConnectionIds = false,
 ): Connection[] | undefined {
   if (!Array.isArray(connections)) return undefined;
   return connections.map(connection => ({
     ...structuredClone(connection),
-    id: regenerateConnectionIds && idMap ? crypto.randomUUID() : connection.id,
     source: idMap?.get(connection.source) ?? connection.source,
     target: idMap?.get(connection.target) ?? connection.target,
   }));
 }
 
 function normalizeImportedStructureReceipt(
-  value: TaskStructureRecoveryReceipt | null | undefined,
+  value: unknown,
   idMap: ReadonlyMap<string, string> | undefined,
 ): TaskStructureRecoveryReceipt | null {
-  if (!value || typeof value !== 'object') return null;
-  if (value.version !== 1 || value.kind !== 'keep-children-recovery') return null;
-  if (typeof value.ownerUserId !== 'string' || value.ownerUserId.length === 0) return null;
-  if (typeof value.projectId !== 'string' || value.projectId.length === 0) return null;
-  if (!Number.isInteger(value.projectGeneration)) return null;
-  if (typeof value.operationId !== 'string' || value.operationId.length === 0) return null;
-  if (typeof value.deletedTaskId !== 'string' || value.deletedTaskId.length === 0) return null;
-  if (typeof value.createdAt !== 'string' || value.createdAt.length === 0) return null;
-  if (!Array.isArray(value.tasks) || !Array.isArray(value.connections)) return null;
-  if (!value.witness || !Array.isArray(value.witness.taskIds) || !value.witness.auditUpdatedAt
-    || typeof value.witness.auditUpdatedAt !== 'object' || Array.isArray(value.witness.auditUpdatedAt)) return null;
-
-  const taskIds = new Set<string>();
-  const tasks: TaskStructureRecoveryTaskEntry[] = [];
-  for (const entry of value.tasks) {
-    if (!entry || typeof entry.taskId !== 'string' || entry.taskId.length === 0 || !entry.fields) return null;
-    if (taskIds.has(entry.taskId)) return null;
-    taskIds.add(entry.taskId);
-    for (const key of RECOVERY_FIELDS) {
-      if (!isRecoveryPair(entry.fields[key], key)) return null;
-    }
-    tasks.push({
-      taskId: idMap?.get(entry.taskId) ?? entry.taskId,
-      fields: {
-        parentId: mapParentIdPair(entry.fields.parentId, idMap),
-        stage: structuredClone(entry.fields.stage),
-        order: structuredClone(entry.fields.order),
-        rank: structuredClone(entry.fields.rank),
-        x: structuredClone(entry.fields.x),
-        y: structuredClone(entry.fields.y),
-        displayId: structuredClone(entry.fields.displayId),
-      },
-    });
-  }
-
-  const connections = mapImportedConnections(value.connections, idMap, Boolean(idMap));
-  if (!connections) return null;
-  const auditUpdatedAt = structuredClone(value.witness.auditUpdatedAt);
-  const mappedAudit: Record<string, string | null> = {};
-  for (const taskId of Object.keys(auditUpdatedAt)) {
-    const mappedTaskId = idMap?.get(taskId) ?? taskId;
-    mappedAudit[mappedTaskId] = auditUpdatedAt[taskId];
-  }
-  return {
-    version: 1,
-    operationId: value.operationId,
-    kind: 'keep-children-recovery',
-    ownerUserId: value.ownerUserId,
-    projectId: value.projectId,
-    projectGeneration: value.projectGeneration,
-    deletedTaskId: idMap?.get(value.deletedTaskId) ?? value.deletedTaskId,
-    createdAt: value.createdAt,
-    tasks,
-    connections,
-    witness: {
-      auditUpdatedAt: mappedAudit,
-      ...(value.witness.postStructureTokens
-        ? { postStructureTokens: Object.fromEntries(
-            Object.entries(value.witness.postStructureTokens)
-              .map(([taskId, token]) => [idMap?.get(taskId) ?? taskId, token] as const),
-          ) }
-        : {}),
-      ...(value.witness.structuralRevision !== undefined
-        ? { structuralRevision: value.witness.structuralRevision }
-        : {}),
-      taskIds: value.witness.taskIds.map(taskId => idMap?.get(taskId) ?? taskId),
-    },
-  };
-}
-
-const RECOVERY_FIELDS = ['parentId', 'stage', 'order', 'rank', 'x', 'y', 'displayId'] as const;
-
-function isRecoveryPair(value: TaskStructureRecoveryFieldValue | undefined, key: typeof RECOVERY_FIELDS[number]): value is TaskStructureRecoveryFieldValue {
-  if (!value || !Object.prototype.hasOwnProperty.call(value, 'before') || !Object.prototype.hasOwnProperty.call(value, 'after')) return false;
-  return isRecoveryValue(key, value.before) && isRecoveryValue(key, value.after);
-}
-
-function isRecoveryValue(key: typeof RECOVERY_FIELDS[number], value: unknown): boolean {
-  if (key === 'parentId') return value === null || typeof value === 'string';
-  if (key === 'displayId') return typeof value === 'string';
-  if (key === 'stage') return value === null || (typeof value === 'number' && Number.isInteger(value));
-  return typeof value === 'number' && Number.isFinite(value);
-}
-
-function mapParentIdPair(pair: TaskStructureRecoveryFieldValue, idMap: ReadonlyMap<string, string> | undefined): TaskStructureRecoveryFieldValue {
-  const mapValue = (value: TaskStructureRecoveryFieldValue['before']) =>
-    typeof value === 'string' ? (idMap?.get(value) ?? value) : value;
-  return { before: mapValue(pair.before), after: mapValue(pair.after) };
+  if (!isTaskStructureRecoveryReceipt(value)) return null;
+  const receipt = structuredClone(value);
+  // A copied project preserves the original operation and its identities as evidence.
+  if (idMap) receipt.witness.importDisposition = 'identity-remapped';
+  return receipt;
 }
 
 function buildImportedCompletedAt(exportTask: ExportTask, now: string): string | null {

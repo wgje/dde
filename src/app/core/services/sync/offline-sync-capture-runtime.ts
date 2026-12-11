@@ -1,4 +1,4 @@
-import type { QueuedAction } from '../../../../services/action-queue.types';
+import { isStructuralTaskPayload, type QueuedAction } from '../../../../services/action-queue.types';
 import type { OfflineCommandStore } from '../../../../services/sync/offline-command-store';
 import type {
   OfflineSyncCapabilityDecision,
@@ -92,6 +92,7 @@ function createCaptureHooks(input: CaptureHooksInput): {
         assertExplicitSourceOwner(ownerUserId, baseContext.ownerUserId);
         // The immutable runtime owner wins; a payload alias may not rebind the command owner.
         assertExplicitSourceOwner(readPayloadSourceOwner(action.payload), baseContext.ownerUserId);
+        if (action.entityType === 'task' && isStructuralTaskPayload(action.payload)) return;
         await commit(queuedActionToOfflineCommand(action, baseContext));
       },
     },

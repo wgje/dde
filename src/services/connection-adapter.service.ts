@@ -13,6 +13,7 @@
  * - 触发撤销操作
  */
 import { Injectable, inject } from '@angular/core';
+import type { Connection } from '../models';
 import { TaskOperationService } from './task-operation.service';
 import { UiStateService } from './ui-state.service';
 import { ToastService } from './toast.service';
@@ -46,12 +47,16 @@ export class ConnectionAdapterService {
   /**
    * 添加跨树连接
    */
-  async addCrossTreeConnection(sourceId: string, targetId: string): Promise<boolean> {
+  async addCrossTreeConnection(
+    sourceId: string,
+    targetId: string,
+    relationKind: NonNullable<Connection['relationKind']> = 'reference',
+  ): Promise<boolean> {
     if (this.blockHintOnlyMutation('编辑关联')) {
       return false;
     }
 
-    const saved = await this.taskOps.addCrossTreeConnectionDurably(sourceId, targetId);
+    const saved = await this.taskOps.addCrossTreeConnectionDurably(sourceId, targetId, relationKind);
     if (!saved) {
       this.logger.warn('添加连接本地持久化失败，未显示成功反馈', { sourceId, targetId });
       return false;

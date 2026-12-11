@@ -21,6 +21,8 @@ const approvedPatches = [
   { label: 'Project stale no-op', tag: '$migration$', marker: '-- FINAL CONVERGENCE: 20261129160000 Project stale upsert no-op', sha256: '0daed60b68420fc46012f459f59a3d8017338d740bf9d26c1e67eeb2031b2908' },
   { label: 'offline task delete receipt boundary', tag: '$migration$', marker: '-- Source migration 20261206040000_offline_task_delete_domain_receipts.sql', sha256: 'a995b0c4eafd480ab22dee31f3a9ef31e760d7fb32a437e42d423e0b65ceca3e' },
   { label: 'manifest policy InitPlan only', tag: '$task_structure_manifest_policy_initplan$', marker: '-- 120_task_structure_manifest_policy_initplan', sha256: '10ac483f380a703d69c7c49125fd3dd5eb1619107d1aa7b4296ac17aba4aa21a' },
+  { label: 'connection relation kind helper patch', tag: '$relation_kind_rpc$', marker: '-- Source migration 20261211010000_connection_relation_kind.sql', sha256: '6024aa833c2ca58effb68a8af9f44139dd39298c52d0f9cb43a4ede75475faa6' },
+  { label: 'offline connection payload boundary patch', tag: '$offline_connection_domain_patch$', marker: '-- Source migration 20261211030000_offline_connection_domain_payload.sql', sha256: 'd0669458c4160f8d181994b297e558da23479057450f3d029c23b174a3ac3cfb' },
 ].map(patch => {
   const offset = init.indexOf(patch.marker);
   const start = init.indexOf(`DO ${patch.tag}`, offset);
@@ -50,7 +52,12 @@ describe('reviewed definition-only RPC SQL patches', () => {
     assertUnknown(`${declaration}\n${patch.sql.replace('DECLARE', 'DECLARE\n-- new unreviewed comment')}`);
   });
   it.each(approvedPatches)('rejects appended dynamic EXECUTE inside $label', patch => {
-    assertUnknown(`${declaration}\n${patch.sql.replace(`END;\n${patch.tag}`, `  EXECUTE unknown_definition;\nEND;\n${patch.tag}`)}`);
+    const closeWithSemicolon = `END;\n${patch.tag}`;
+    const changed = patch.sql.includes(closeWithSemicolon)
+      ? patch.sql.replace(closeWithSemicolon, `  EXECUTE unknown_definition;\n${closeWithSemicolon}`)
+      : patch.sql.replace(`END\n${patch.tag}`, `  EXECUTE unknown_definition;\nEND\n${patch.tag}`);
+    expect(changed).not.toBe(patch.sql);
+    assertUnknown(`${declaration}\n${changed}`);
   });
   it.each(approvedPatches)('rejects an unreviewed procedural-language header for $label', patch => {
     assertUnknown(`${declaration}\n${patch.sql.replace('DO ', 'DO LANGUAGE plpgsql ')}`);

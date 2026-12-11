@@ -12,12 +12,26 @@ const migrationPath = path.join(
 const migration = existsSync(migrationPath) ? readFileSync(migrationPath, 'utf8') : '';
 const bootstrap = readFileSync(path.join(root, 'scripts', 'init-supabase.sql'), 'utf8');
 const taskFunctionMarker = 'CREATE OR REPLACE FUNCTION public.sync_upsert_task(payload JSONB)';
+const lifecycleMarker = '-- Source migration 20261211160000_task_structure_lifecycle_claims.sql';
 
 function normalize(sql: string): string {
   return sql.replace(/\s+/g, ' ').trim();
 }
 
 function getLastTaskFunctionSection(sql: string): string {
+  const lifecycleStart = sql.indexOf(lifecycleMarker);
+  if (lifecycleStart >= 0) {
+    const lifecycle = normalize(sql.slice(lifecycleStart));
+    const move = 'ALTER FUNCTION public.sync_upsert_task(JSONB) RENAME TO sync_upsert_task__pre_claim_20261211;';
+    expect(lifecycle).toContain(move);
+    expect(lifecycle).toContain('REVOKE ALL ON FUNCTION public.sync_upsert_task__pre_claim_20261211(JSONB) FROM PUBLIC, anon, authenticated, service_role;');
+    expect(lifecycle).toContain('GRANT EXECUTE ON FUNCTION public.sync_upsert_task(JSONB) TO authenticated;');
+    const publicWrapper = lifecycle.match(/CREATE OR REPLACE FUNCTION public\.sync_upsert_task\(payload JSONB\)[\s\S]*?\$function\$;/)?.[0];
+    expect(publicWrapper).toContain('RETURN public.sync_upsert_task__pre_claim_20261211(payload);');
+    expect(publicWrapper).toContain("'reason', 'dedicated_task_structure_restore_required'");
+    expect(publicWrapper).not.toContain('public.sync_upsert_task__unguarded_20260628(payload)');
+    sql = sql.slice(0, lifecycleStart);
+  }
   const start = sql.lastIndexOf(taskFunctionMarker);
   expect(start, 'sync_upsert_task final definition missing').toBeGreaterThanOrEqual(0);
   const end = sql.indexOf('\n$$;', start);
@@ -32,7 +46,7 @@ describe('sync_upsert_task write-intent guard contract', () => {
     expect(migration).toContain('Rollback: reapply the sync_upsert_task wrapper and batch_upsert_tasks grants from 20260726000000');
   });
 
-  it('keeps the deployed and fresh-init wrapper definitions identical', () => {
+  it('keeps the original guard intact behind the fresh-init lifecycle wrapper', () => {
     expect(getLastTaskFunctionSection(bootstrap)).toBe(getLastTaskFunctionSection(migration));
   });
 
@@ -86,9 +100,10 @@ describe('sync_upsert_task write-intent guard contract', () => {
     const serviceRoleGrant = 'GRANT EXECUTE ON FUNCTION public.batch_upsert_tasks(jsonb[], uuid) TO service_role;';
 
     for (const sql of [migration, bootstrap]) {
-      const finalGuard = normalize(sql.slice(sql.lastIndexOf(taskFunctionMarker)));
-      expect(finalGuard).toContain(normalize(revoke));
-      expect(finalGuard).not.toContain(normalize(serviceRoleGrant));
+      const normalized = normalize(sql);
+      const revokeIndex = normalized.lastIndexOf(normalize(revoke));
+      expect(revokeIndex).toBeGreaterThanOrEqual(0);
+      expect(normalized.lastIndexOf(normalize(serviceRoleGrant))).toBeLessThan(revokeIndex);
     }
   });
 

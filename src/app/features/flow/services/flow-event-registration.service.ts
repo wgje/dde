@@ -10,6 +10,7 @@ import { TaskOperationAdapterService } from '../../../../services/task-operation
 import { UiStateService } from '../../../../services/ui-state.service';
 import { ToastService } from '../../../../services/toast.service';
 import { LoggerService } from '../../../../services/logger.service';
+import { isSavedFlowConnectionLink } from './flow-link-delete.helpers';
 import * as go from 'gojs';
 
 /**
@@ -82,9 +83,10 @@ export class FlowEventRegistrationService {
    */
   registerLinkClickHandler(): void {
     this.eventService.onLinkClick((linkData, x, y, isDoubleClick = false) => {
+      const isSavedConnection = isSavedFlowConnectionLink(linkData);
       this.logger.debug('onLinkClick 回调触发', {
         linkData,
-        isCrossTree: linkData?.isCrossTree,
+        isCrossTree: isSavedConnection,
         x,
         y,
         isMobile: this.uiState.isMobile(),
@@ -95,26 +97,26 @@ export class FlowEventRegistrationService {
       if (this.uiState.isMobile()) {
         if (isDoubleClick) {
           // 长按/双击：显示操作菜单（编辑 + 删除）
-          this.logger.debug('移动端长按/双击：显示操作菜单', { isCrossTree: linkData?.isCrossTree });
+          this.logger.debug('移动端长按/双击：显示操作菜单', { isCrossTree: isSavedConnection });
           this.link.showLinkActionMenu(linkData, x, y);
         } else {
           // 单击：打开编辑器，先进入预览模式
           // 用户在预览模式下点击预览区域才会进入编辑模式
           this.logger.debug('移动端单击：打开连接编辑器（预览模式）', {
-            isCrossTree: linkData?.isCrossTree,
+            isCrossTree: isSavedConnection,
             from: linkData.from,
             to: linkData.to
           });
           this.link.openConnectionEditor(linkData.from, linkData.to, linkData.description || '', x, y, linkData.title || '', {
-            isCrossTree: !!linkData?.isCrossTree,
+            isCrossTree: isSavedConnection,
             mode: 'preview',  // 移动端单击先进入预览模式，再次点击预览区域或同一关联块才进入编辑模式
             connectionId: typeof linkData.connectionId === 'string' ? linkData.connectionId : undefined,
           });
         }
       } else {
-        // 桌面端：跨树连接线打开编辑器，普通连接线不处理（由右键菜单处理）
-        if (linkData?.isCrossTree) {
-          this.logger.debug('桌面端：打开跨树连接编辑器', { from: linkData.from, to: linkData.to });
+        // 桌面端：持久化关联打开编辑器；结构派生的父子线不进入关联编辑。
+        if (isSavedConnection) {
+          this.logger.debug('桌面端：打开关联编辑器', { from: linkData.from, to: linkData.to });
           this.link.openConnectionEditor(linkData.from, linkData.to, linkData.description || '', x, y, linkData.title || '', {
             isCrossTree: true,
             mode: 'preview',

@@ -798,6 +798,8 @@ function toExportConnection(connection: BackupConnection): ExportConnection {
     description: connection.description,
     updatedAt: connection.updatedAt,
     deletedAt: connection.deletedAt,
+    ...(connection.relationKind === undefined ? {} : { relationKind: connection.relationKind }),
+    ...(connection.identityVersion === undefined ? {} : { identityVersion: connection.identityVersion }),
   };
 }
 

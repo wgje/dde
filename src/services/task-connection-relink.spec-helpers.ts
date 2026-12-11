@@ -147,7 +147,7 @@ export function registerTaskConnectionRelinkSpecs(
     expect(getActiveProject().connections).toEqual([oldRelation]);
   });
 
-  it('relinkCrossTreeConnection 不应重连到与 parentId 重复的非法端点对', async () => {
+  it('relinkCrossTreeConnection 只改变关系端点，不把 parentId 结构改写成业务连线', async () => {
     const oldRelation = { id: 'conn-old', source: 'task-3', target: 'task-4', updatedAt: BASE_CONNECTION_UPDATED_AT };
     const { service, recorder, getActiveProject, setActiveProject } = getContext();
     const project = createProject([oldRelation]);
@@ -160,9 +160,13 @@ export function registerTaskConnectionRelinkSpecs(
 
     const saved = await service.relinkCrossTreeConnection('task-3', 'task-4', 'task-1', 'task-2');
 
-    expect(saved).toBe(false);
-    expect(recorder.recordAndUpdateDurably).not.toHaveBeenCalled();
-    expect(getActiveProject().connections).toEqual([oldRelation]);
+    expect(saved).toBe(true);
+    expect(recorder.recordAndUpdateDurably).toHaveBeenCalledTimes(1);
+    expect(getActiveProject().connections).toHaveLength(1);
+    expect(getActiveProject().connections[0]).toMatchObject({
+      id: 'conn-old', source: 'task-1', target: 'task-2', updatedAt: expect.any(String),
+    });
+    expect(getActiveProject().tasks.find(task => task.id === 'task-2')?.parentId).toBe('task-1');
   });
 
   it('relinkCrossTreeConnection 队列失败时不提交成功状态', async () => {

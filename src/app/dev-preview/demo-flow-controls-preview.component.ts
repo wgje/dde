@@ -52,8 +52,9 @@ export class DemoFlowControlsMemory {
         @case ('batch-delete') { <app-flow-batch-delete-dialog [data]="controlClosed() ? null : batchData" (confirm)="finishBatch(true)" (cancel)="finishBatch(false)" /> }
         @case ('cascade-assign') { <app-flow-cascade-assign-dialog [data]="cascadeData" (confirm)="result('已将虚拟子树分配到阶段 2')" (cancel)="result('已取消分配')" /> }
         @case ('delete-confirm') { <app-flow-delete-confirm [task]="source" [hasChildren]="true" [keepChildren]="keepChildren()" (keepChildrenChange)="keepChildren.set($event)" (confirm)="result($event ? '删除虚拟任务，保留子任务' : '删除虚拟任务和子任务')" (cancel)="result('已取消删除')" /> }
-        @case ('link-type') { <app-flow-link-type-dialog [data]="linkTypeData" (parentChildLink)="result('已建立虚拟父子关系')" (crossTreeLink)="result('已建立虚拟跨树关系')" (cancel)="result('已取消连线')" /> }
-        @case ('link-action') { <app-flow-link-action-menu [menu]="linkMenu" (edit)="result('已请求编辑虚拟关联')" (view)="result('已请求查看虚拟关联')" (deleteLink)="result('已解除虚拟关联')" (cancel)="result('已关闭菜单')" /> }
+        @case ('link-type') { <app-flow-link-type-dialog [data]="linkTypeData" (parentChildLink)="result('已建立虚拟父子关系')" (crossTreeLink)="result($event === 'dependency' ? '已建立虚拟任务依赖' : '已建立虚拟关联引用')" (cancel)="result('已取消连线')" /> }
+        @case ('link-action') { @if (associationEditorOpen()) { <ng-container *ngTemplateOutlet="editor" /> } @else { <app-flow-link-action-menu [menu]="linkMenu" (edit)="openAssociationEditor()" (view)="result('已请求查看虚拟关联')" (deleteLink)="result('已解除虚拟关联')" (cancel)="result('已关闭菜单')" /> } }
+        @case ('link-action-edit-result') { <ng-container *ngTemplateOutlet="editor" /> }
         @case ('link-action-parent') { <app-flow-link-action-menu [menu]="parentMenu" (edit)="result('已请求编辑虚拟关系')" (view)="result('已请求查看虚拟关系')" (deleteLink)="result('已解除虚拟父子关系')" (cancel)="result('已关闭菜单')" /> }
         @case ('link-delete-hint') { <app-flow-link-delete-hint [hint]="deleteHint" (confirm)="result('已解除虚拟关联')" (cancel)="result('保留虚拟关联')" /> }
         @case ('connection-preview') { <ng-container *ngTemplateOutlet="editor" /> }
@@ -88,9 +89,15 @@ export class DemoFlowControlsPreviewComponent {
   readonly parentMenu = { ...this.linkMenu, isCrossTree: false };
   readonly deleteHint: LinkDeleteHint = { link: { data: {} }, x: 160, y: 160, isCrossTree: true };
   readonly connection = signal<ConnectionEditorData>({ sourceId: this.source.id, targetId: this.target.id, title: '方案完成后开始实现', description: '这是一条可编辑的虚拟关联。', isCrossTree: true, mode: 'preview', x: 16, y: 32 });
-  constructor() { effect(() => { const state = this.state(); this.memory.mobile.set(state === 'toolbar-mobile'); this.linkMode.set(state === 'toolbar-link'); this.connection.update(value => ({ ...value, mode: state === 'connection-edit' ? 'edit' : 'preview', isCrossTree: state !== 'connection-parent' })); }); }
+  constructor() { effect(() => { const state = this.state(); this.associationEditorOpen.set(false); this.memory.mobile.set(state === 'toolbar-mobile'); this.linkMode.set(state === 'toolbar-link'); this.connection.update(value => ({ ...value, mode: state === 'connection-edit' || state === 'link-action-edit-result' ? 'edit' : 'preview', isCrossTree: state !== 'connection-parent' })); }); }
   private task(title: string, stage: number): Task { return { id: crypto.randomUUID(), title, content: '可放心操作的虚拟任务', stage, parentId: null, order: 1, rank: 100, status: 'active', x: 0, y: 0, createdDate: '2026-01-01T12:00:00.000Z', displayId: String(stage) }; }
   finishBatch(confirmed: boolean): void { this.controlClosed.set(true); this.result(confirmed ? '已删除虚拟任务' : '已取消删除'); }
+  readonly associationEditorOpen = signal(false);
+  openAssociationEditor(): void {
+    this.associationEditorOpen.set(true);
+    this.connectionMode('edit');
+    this.result('已请求编辑虚拟关联');
+  }
   result(message: string): void { this.memory.message.set(message); }
   saveConnection(payload: ConnectionEditorSavePayload): void { this.connection.update(value => ({ ...value, title: payload.title, description: payload.description })); this.result('虚拟关联已保存'); }
   connectionMode(mode: 'preview' | 'edit'): void { this.connection.update(value => ({ ...value, mode })); }

@@ -42,6 +42,14 @@ describe('task delete forward boundary', () => {
     expect(test).toContain('replay IS DISTINCT FROM result');
     expect(test).toContain('empty deletion field was normalized into implicit restore');
     expect(test).toContain('foreign tombstone ownership bypass');
+    expect(test).toContain('historical over-limit ACK replay');
+    expect(test).toContain('generate_series(1, 101)');
+    expect(test).toContain('generate_series(1, 102)');
+    expect(test).toContain('changed historical payload did not fail closed');
+    expect(test).toContain('new over-limit delete was not rejected');
+    expect(test).toContain('historical claimed task-upsert ACK was not replayed exactly');
+    expect(test).toContain('dedicated_task_structure_restore_required');
+    expect(test).toContain('public.sync_rpc_replay_identity');
     expect(test).toContain('ROLLBACK');
   });
 

@@ -24,8 +24,8 @@ import type {
  * 用于 O(1) 查询任务的出入连接
  */
 export interface TaskConnectionInfo {
-  outgoing: { targetId: string; targetTask: Task | undefined; description?: string }[];
-  incoming: { sourceId: string; sourceTask: Task | undefined; description?: string }[];
+  outgoing: { connectionId: string; targetId: string; targetTask: Task | undefined; description?: string; relationKind?: Connection['relationKind'] }[];
+  incoming: { connectionId: string; sourceId: string; sourceTask: Task | undefined; description?: string; relationKind?: Connection['relationKind'] }[];
 }
 
 interface TaskTodoSnapshot {
@@ -291,14 +291,6 @@ export class ProjectStateService {
     const tasks = project.tasks;
     const connections = project.connections;
     
-    // 构建父子关系 Set（O(n)）
-    const parentChildPairs = new Set<string>();
-    for (const t of tasks) {
-      if (t.parentId) {
-        parentChildPairs.add(`${t.parentId}->${t.id}`);
-      }
-    }
-    
     // 构建任务 ID -> Task 映射（O(n)）
     const taskMap = new Map<string, Task>();
     for (const t of tasks) {
@@ -315,16 +307,15 @@ export class ProjectStateService {
     for (const conn of connections) {
       // 【P1-13 修复】跳过软删除的连接
       if (conn.deletedAt) continue;
-      const pairKey = `${conn.source}->${conn.target}`;
-      if (parentChildPairs.has(pairKey)) continue; // 跳过父子关系
-      
       // 添加到 source 的 outgoing
       const sourceInfo = result.get(conn.source);
       if (sourceInfo) {
         sourceInfo.outgoing.push({
+          connectionId: conn.id,
           targetId: conn.target,
           targetTask: taskMap.get(conn.target),
-          description: conn.description
+          description: conn.description,
+          ...(conn.relationKind === undefined ? {} : { relationKind: conn.relationKind }),
         });
       }
       
@@ -332,9 +323,11 @@ export class ProjectStateService {
       const targetInfo = result.get(conn.target);
       if (targetInfo) {
         targetInfo.incoming.push({
+          connectionId: conn.id,
           sourceId: conn.source,
           sourceTask: taskMap.get(conn.source),
-          description: conn.description
+          description: conn.description,
+          ...(conn.relationKind === undefined ? {} : { relationKind: conn.relationKind }),
         });
       }
     }

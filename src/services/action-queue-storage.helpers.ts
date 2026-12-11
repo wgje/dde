@@ -12,6 +12,7 @@ import {
   isBrowserSuspensionError as isBrowserSuspensionErrorPure,
   isPartialRetryHandoffError as isPartialRetryHandoffErrorPure,
   isRateLimitRetryError as isRateLimitRetryErrorPure,
+  isDatabaseTransactionRetryError as isDatabaseTransactionRetryErrorPure,
   isServerPressureRetryError as isServerPressureRetryErrorPure,
   isSyncRpcCapabilityRetryError as isSyncRpcCapabilityRetryErrorPure,
   normalizeRetryError as normalizeRetryErrorPure,
@@ -178,6 +179,7 @@ export function classifyQueueRetryError(error: string | QueueRetryError): QueueR
     || isAuthPendingRetryErrorPure(normalizedError)
     || isRateLimitRetryErrorPure(normalizedError)
     || isServerPressureRetryErrorPure(normalizedError)
+    || isDatabaseTransactionRetryErrorPure(normalizedError)
     || isSyncRpcCapabilityRetryErrorPure(normalizedError)
     || isFocusSnapshotReconciliationRetryErrorPure(normalizedError)
     || isSyncReplayReconciliationError(normalizedError)

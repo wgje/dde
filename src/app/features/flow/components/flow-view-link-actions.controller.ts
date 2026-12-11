@@ -1,3 +1,4 @@
+import type { Connection } from '../../../../models';
 import type { FlowLinkService } from '../services/flow-link.service';
 import type {
   ConnectionEditorSavePayload,
@@ -37,8 +38,8 @@ export class FlowViewLinkActionsController {
       });
   }
 
-  confirmCrossTreeLink(): void {
-    void this.options.link.confirmCrossTreeLink()
+  confirmCrossTreeLink(relationKind?: NonNullable<Connection['relationKind']>): void {
+    void this.options.link.confirmCrossTreeLink(relationKind)
       .then(created => {
         if (created) {
           this.options.refreshDiagram();
