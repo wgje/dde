@@ -11,6 +11,7 @@ source_paths:
   - android/app/src/main/res/values/strings.xml
   - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetReceiver.kt
   - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetRefreshWorker.kt
+  - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetGateReplayWorker.kt
   - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetRepository.kt
   - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetActionActivity.kt
   - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetActionService.kt
@@ -91,6 +92,12 @@ NanoFlow 当前只保留 Android 手机端小组件路径。它适合在桌面�
 
 没有 FCM 或 push 不可用时，小组件不会直接失效，而是退化到上面这些兜底路径。你应该把 `手动刷新`、`解锁补刷`、`打开应用后的 burst` 和 `15 分钟周期刷新` 当成正常预期。
 
+### Gate 离线操作
+
+已绑定的小组件可以在断网时处理缓存中的 Gate 条目。点一次「已读」或「完成」后，桌面会先更新该条目。网络恢复后，Android 会在后台重试原操作，无需重新点按。桌面变化早于云端确认，其他设备会在同步后看到结果。
+
+如果系统暂停后台任务，恢复网络后同步可能需要一些时间。若提示「操作未同步，请打开应用检查」，先打开 NanoFlow 核对当前账号和条目状态，再决定是否操作。
+
 ## 点按后会去哪里
 
 | 入口 | 当前行为 |
@@ -117,7 +124,7 @@ NanoFlow 当前只保留 Android 手机端小组件路径。它适合在桌面�
 | `摘要刷新已暂停，请打开 NanoFlow` | 服务端返回了 refresh-disabled，宿主会进入退避窗口 | 打开应用确认服务可用性；短时间内连续猛刷不会绕过这个窗口 |
 | `关联目标已变化，请打开 NanoFlow` | 原来的任务/项目上下文已经变化、软删或实例关联失效 | 打开应用确认目标是否还存在；必要时删掉组件后重新添加 |
 | `Widget 连接未完成，请回到桌面重新点按组件` | bootstrap 回调被拒绝、过期，或者桌面上的实例已经变了 | 回桌面重新点组件；如果已经换号或删过组件，优先重新登录或重加组件 |
-| Toast `网络繁忙，请稍后重试` | Gate / Focus 的乐观更新被远端失败回滚 | 等网络恢复后重试，不要假定刚才那次本地动画已经真正提交成功 |
+| Toast `网络繁忙，请稍后重试` | Focus 操作提交失败或被拒绝 | 等网络恢复后重试，不要假定刚才那次本地动画已经真正提交成功 |
 
 恢复顺序建议固定为：先确认当前账号和网络，再打开 NanoFlow 一次，接着回桌面手动刷新，最后才是删除并重新添加组件。这样最不容易把“暂时未追平”误判成“数据没了”。
 
