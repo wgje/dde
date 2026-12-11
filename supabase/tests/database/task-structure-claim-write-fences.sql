@@ -482,6 +482,40 @@ BEGIN
     RAISE EXCEPTION 'TASK_STRUCTURE_CLAIM_ASSERT: claimed child RPC postimage mismatch';
   END IF;
 
+  -- A structural RPC must reach the UPDATE fence after the INSERT candidate
+  -- is admitted. Moving back under the claimed deleted parent is forbidden.
+  BEGIN
+    PERFORM public.sync_upsert_task(jsonb_build_object(
+      'operation_id', 'b6000000-0000-4000-8000-000000000003',
+      'protocol_version', 1,
+      'base_updated_at', v_after.updated_at,
+      'task', jsonb_build_object(
+        'id', v_after.id,
+        'project_id', v_after.project_id,
+        'title', v_after.title,
+        'content', v_after.content,
+        'updated_at', v_after.updated_at,
+        'stage', 2,
+        'parent_id', 'b3000000-0000-4000-8000-000000000001',
+        'parentId', 'b3000000-0000-4000-8000-000000000001',
+        'order', v_after."order",
+        'rank', v_after.rank,
+        'x', v_after.x,
+        'y', v_after.y,
+        'short_id', v_after.short_id,
+        'write_intent', 'task_structure_update'
+      )
+    ));
+    RAISE EXCEPTION 'TASK_STRUCTURE_CLAIM_ASSERT: structural RPC bypassed the UPDATE fence'
+      USING ERRCODE = 'XX000';
+  EXCEPTION WHEN SQLSTATE 'P0001' THEN
+    IF SQLERRM <> 'task_structure_restore_pending' THEN RAISE; END IF;
+  END;
+  IF (SELECT parent_id FROM public.tasks WHERE id = v_after.id)
+       IS DISTINCT FROM v_after.parent_id THEN
+    RAISE EXCEPTION 'TASK_STRUCTURE_CLAIM_ASSERT: rejected structural RPC changed the parent';
+  END IF;
+
   -- The same payload without a write intent still quarantines before writing.
   v_result := public.sync_upsert_task(jsonb_build_object(
     'operation_id', 'b6000000-0000-4000-8000-000000000002',
