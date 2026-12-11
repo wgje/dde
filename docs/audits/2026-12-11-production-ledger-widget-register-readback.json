@@ -1,0 +1,125 @@
+{
+  "source": "mcp__supabase.execute_sql",
+  "projectRef": "fkhihclpghmmtbbywvoj",
+  "capturedAtUtc": "2026-12-11T22:51:01.968283Z",
+  "sourceGitSha": "ed1a78c8ee27fe4be60b4c7578b1ee6240692dbe",
+  "query": "Read-only MCP schema_migrations count, ordered PostgreSQL statement-array MD5 for the whole ledger and prior 240-row prefix, and six per-statement SHA-256 digests.",
+  "beforeRows": 240,
+  "lastPriorVersion": "20261211051732",
+  "afterRows": 246,
+  "lastVersion": "20261211223403",
+  "prefixLedgerContentMd5": "8ca91e969d040fa99e01cd4fe9ba3586",
+  "ledgerContentMd5": "094602b42b639991bad5221962510a8f",
+  "canonicalRowsSha256": "8C87FFB747D945A24F3017D24AD50F5A0E8042F651F43A3E62596D319FA400C2",
+  "productionWrites": 0,
+  "sources": [
+    {
+      "sourceVersion": "20261211120000",
+      "sourcePath": "supabase/migrations/20261211120000_sync_command_projection_tombstone_client_parity.sql",
+      "sourceSha256": "215c37873ab55b39984ab63007d7e43b191c7db00b62c5f99f98d69491bd2c6a",
+      "sourceByteLength": 623,
+      "comparison": "SINGLE_TERMINAL_LF_OMISSION",
+      "digest": {
+        "version": "20261211164332",
+        "name": "sync_command_projection_tombstone_client_parity",
+        "statement_md5": "7fe8c42262aa7beacc702f1cc34bf6dc",
+        "statement_count": 1,
+        "joined_lf_sha256": "72e6a88e58e7d1e47edbaa099eb40b18b255ef12af8ab3c7c25db98a56b16722",
+        "source_bytes": 622,
+        "statement_sha256s": [
+          "72e6a88e58e7d1e47edbaa099eb40b18b255ef12af8ab3c7c25db98a56b16722"
+        ]
+      }
+    },
+    {
+      "sourceVersion": "20261211122000",
+      "sourcePath": "supabase/migrations/20261211122000_sync_command_domain_tombstone_admission.sql",
+      "sourceSha256": "5d3809a8a7d7e6879797bf9697868540a8846b484706d03ce49881bbdc4f67cb",
+      "sourceByteLength": 25555,
+      "comparison": "EXACT_BYTES",
+      "digest": {
+        "version": "20261211170050",
+        "name": "sync_command_domain_tombstone_admission",
+        "statement_md5": "f51332bac3d0cad1a6ec31369bd661f4",
+        "statement_count": 1,
+        "joined_lf_sha256": "5d3809a8a7d7e6879797bf9697868540a8846b484706d03ce49881bbdc4f67cb",
+        "source_bytes": 25555,
+        "statement_sha256s": [
+          "5d3809a8a7d7e6879797bf9697868540a8846b484706d03ce49881bbdc4f67cb"
+        ]
+      }
+    },
+    {
+      "sourceVersion": "20261211123000",
+      "sourcePath": "supabase/migrations/20261211123000_offline_projection_restore_version_readback.sql",
+      "sourceSha256": "b936aab709b1acfd2fa024bc76ed89cb496a2b293a4d0dafbcd0fc984c2b97d5",
+      "sourceByteLength": 889,
+      "comparison": "EXACT_BYTES",
+      "digest": {
+        "version": "20261211170454",
+        "name": "offline_projection_restore_version_readback",
+        "statement_md5": "3cce37085a5a7b0ebde3b65e5b0504b7",
+        "statement_count": 1,
+        "joined_lf_sha256": "b936aab709b1acfd2fa024bc76ed89cb496a2b293a4d0dafbcd0fc984c2b97d5",
+        "source_bytes": 889,
+        "statement_sha256s": [
+          "b936aab709b1acfd2fa024bc76ed89cb496a2b293a4d0dafbcd0fc984c2b97d5"
+        ]
+      }
+    },
+    {
+      "sourceVersion": "20261211160000",
+      "sourcePath": "supabase/migrations/20261211160000_task_structure_lifecycle_claims.sql",
+      "sourceSha256": "d1004ffcee6189b26dbaa6e038d685fd4a3257e36adc8ffe2afdf75bda40ba5d",
+      "sourceByteLength": 81328,
+      "comparison": "EXACT_BYTES",
+      "digest": {
+        "version": "20261211171412",
+        "name": "task_structure_lifecycle_claims",
+        "statement_md5": "762246133c635a4be5ae2c9e2c676433",
+        "statement_count": 1,
+        "joined_lf_sha256": "d1004ffcee6189b26dbaa6e038d685fd4a3257e36adc8ffe2afdf75bda40ba5d",
+        "source_bytes": 81328,
+        "statement_sha256s": [
+          "d1004ffcee6189b26dbaa6e038d685fd4a3257e36adc8ffe2afdf75bda40ba5d"
+        ]
+      }
+    },
+    {
+      "sourceVersion": "20261212180000",
+      "sourcePath": "supabase/migrations/20261212180000_claimed_task_upsert_update_path.sql",
+      "sourceSha256": "594d2ce17ea0c0d271436e3630f45e8b8ae78f94afe8bd32ba9ea15f63ae928c",
+      "sourceByteLength": 12480,
+      "comparison": "EXACT_BYTES",
+      "digest": {
+        "version": "20261211175911",
+        "name": "claimed_task_upsert_update_path",
+        "statement_md5": "a11010dffe7e6e6181107a5a3f1672e2",
+        "statement_count": 1,
+        "joined_lf_sha256": "594d2ce17ea0c0d271436e3630f45e8b8ae78f94afe8bd32ba9ea15f63ae928c",
+        "source_bytes": 12480,
+        "statement_sha256s": [
+          "594d2ce17ea0c0d271436e3630f45e8b8ae78f94afe8bd32ba9ea15f63ae928c"
+        ]
+      }
+    },
+    {
+      "sourceVersion": "20261212210000",
+      "sourcePath": "supabase/migrations/20261212210000_widget_register_atomic_generation.sql",
+      "sourceSha256": "11cf63c2ee46bf1e81b63f2bf7ad2332bbb10b8543a98bbb83963403543fd504",
+      "sourceByteLength": 19693,
+      "comparison": "EXACT_BYTES",
+      "digest": {
+        "version": "20261211223403",
+        "name": "widget_register_atomic_generation",
+        "statement_md5": "5a2776d6f6febbbcce4e9ffda62bc74c",
+        "statement_count": 1,
+        "joined_lf_sha256": "11cf63c2ee46bf1e81b63f2bf7ad2332bbb10b8543a98bbb83963403543fd504",
+        "source_bytes": 19693,
+        "statement_sha256s": [
+          "11cf63c2ee46bf1e81b63f2bf7ad2332bbb10b8543a98bbb83963403543fd504"
+        ]
+      }
+    }
+  ]
+}

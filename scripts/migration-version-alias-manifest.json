@@ -914,6 +914,93 @@
         }
       ],
       "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261211120000_sync_command_projection_tombstone_client_parity.sql",
+      "sourceVersion": "20261211120000",
+      "sourceName": "sync_command_projection_tombstone_client_parity",
+      "sourceSha256": "215C37873AB55B39984AB63007D7E43B191C7DB00B62C5F99F98D69491BD2C6A",
+      "appliedAliases": [
+        {
+          "version": "20261211164332",
+          "name": "sync_command_projection_tombstone_client_parity"
+        }
+      ],
+      "sourceApplied": false,
+      "provenance": {
+        "kind": "SINGLE_TERMINAL_LF_OMISSION",
+        "remoteJoinedLfSha256": "72E6A88E58E7D1E47EDBAA099EB40B18B255EF12AF8AB3C7C25DB98A56B16722",
+        "remoteByteLength": 622,
+        "sourceByteLength": 623,
+        "sourceLastByte": 10,
+        "origin": "REMOTE_BYTE_COMPARISON",
+        "evidence": "docs/audits/2026-12-11-production-ledger-widget-register-readback.json"
+      }
+    },
+    {
+      "sourcePath": "supabase/migrations/20261211122000_sync_command_domain_tombstone_admission.sql",
+      "sourceVersion": "20261211122000",
+      "sourceName": "sync_command_domain_tombstone_admission",
+      "sourceSha256": "5D3809A8A7D7E6879797BF9697868540A8846B484706D03CE49881BBDC4F67CB",
+      "appliedAliases": [
+        {
+          "version": "20261211170050",
+          "name": "sync_command_domain_tombstone_admission"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261211123000_offline_projection_restore_version_readback.sql",
+      "sourceVersion": "20261211123000",
+      "sourceName": "offline_projection_restore_version_readback",
+      "sourceSha256": "B936AAB709B1ACFD2FA024BC76ED89CB496A2B293A4D0DAFBCD0FC984C2B97D5",
+      "appliedAliases": [
+        {
+          "version": "20261211170454",
+          "name": "offline_projection_restore_version_readback"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261211160000_task_structure_lifecycle_claims.sql",
+      "sourceVersion": "20261211160000",
+      "sourceName": "task_structure_lifecycle_claims",
+      "sourceSha256": "D1004FFCEE6189B26DBAA6E038D685FD4A3257E36ADC8FFE2AFDF75BDA40BA5D",
+      "appliedAliases": [
+        {
+          "version": "20261211171412",
+          "name": "task_structure_lifecycle_claims"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261212180000_claimed_task_upsert_update_path.sql",
+      "sourceVersion": "20261212180000",
+      "sourceName": "claimed_task_upsert_update_path",
+      "sourceSha256": "594D2CE17EA0C0D271436E3630F45E8B8AE78F94AFE8BD32BA9EA15F63AE928C",
+      "appliedAliases": [
+        {
+          "version": "20261211175911",
+          "name": "claimed_task_upsert_update_path"
+        }
+      ],
+      "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261212210000_widget_register_atomic_generation.sql",
+      "sourceVersion": "20261212210000",
+      "sourceName": "widget_register_atomic_generation",
+      "sourceSha256": "11CF63C2EE46BF1E81B63F2BF7AD2332BBB10B8543A98BBB83963403543FD504",
+      "appliedAliases": [
+        {
+          "version": "20261211223403",
+          "name": "widget_register_atomic_generation"
+        }
+      ],
+      "sourceApplied": false
     }
   ],
   "expectedGitSha": "c5e3a6ff789e861635e7d3f0e352ad534268c507",
@@ -1139,5 +1226,14 @@
       "docs/audits/2026-12-10-database-chain-production-ledger-r162.json",
       "docs/audits/2026-12-10-database-chain-production-ledger-r163.json"
     ]
+  },
+  "widgetRegisterLedgerReadback": {
+    "evidence": "docs/audits/2026-12-11-production-ledger-widget-register-readback.json",
+    "sourceGitSha": "ed1a78c8ee27fe4be60b4c7578b1ee6240692dbe",
+    "beforeRows": 240,
+    "afterRows": 246,
+    "exactSourceByteMatches": 5,
+    "singleTerminalLfOmissions": 1,
+    "ledgerContentMd5": "094602b42b639991bad5221962510a8f"
   }
 }
