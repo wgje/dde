@@ -751,6 +751,33 @@ describe('FlowConnectionEditorComponent', () => {
     expect(saveSpy.mock.calls.every(([payload]) => !('relationKind' in payload))).toBe(true);
   });
 
+  it('没有精确关系 ID 时不渲染关联类型选择，也不会写分类', () => {
+    const dataSignal = signal<any>({
+      sourceId: 'source-task',
+      targetId: 'target-task',
+      title: '旧标题',
+      description: '旧描述',
+      relationKind: 'reference',
+      x: 160,
+      y: 240,
+      isCrossTree: true,
+      mode: 'edit',
+    });
+    (component as any).position = signal({ x: 160, y: 240 });
+    (component as any).connectionTasks = signal({
+      source: createTask({ id: 'source-task', displayId: 'A' }),
+      target: createTask({ id: 'target-task', displayId: 'B' }),
+    });
+    (component as any).data = dataSignal;
+
+    fixture.detectChanges();
+
+    expect(fixture.nativeElement.querySelector('[data-testid="connection-relation-kind"]')).toBeNull();
+    component.onRelationKindChange('dependency');
+    expect(component.relationKindDirty).toBe(false);
+    expect(component.editingRelationKind).toBe('reference');
+  });
+
   registerFlowConnectionEditorSaveSyncSpecs({
     getFixture: () => fixture,
     getComponent: () => component,

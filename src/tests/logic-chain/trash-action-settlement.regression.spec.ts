@@ -5,6 +5,7 @@ import { ProjectStateService } from '../../services/project-state.service';
 import { TaskOperationAdapterService } from '../../services/task-operation-adapter.service';
 import { ToastService } from '../../services/toast.service';
 import { TrashModalComponent } from '../../app/shared/modals/trash-modal.component';
+import type { TaskRestoreOutcome } from '../../services/task-operation-trash-adapter.controller';
 
 function createContext() {
   const task: Task = {
@@ -16,7 +17,8 @@ function createContext() {
   };
   const adapter = {
     previewRestoreTask: vi.fn().mockResolvedValue({ kind: 'legacy' }),
-    restoreTask: vi.fn().mockResolvedValue(true),
+    restoreTaskWithOutcome: vi.fn<(taskId: string, operationId?: string | null) => Promise<TaskRestoreOutcome>>()
+      .mockResolvedValue({ status: 'success' }),
     updateTaskStatus: vi.fn().mockResolvedValue(true),
     permanentlyDeleteTaskWithOutcome: vi.fn().mockResolvedValue({ status: 'success' }),
     emptyTrash: vi.fn().mockResolvedValue(true),
@@ -42,16 +44,16 @@ describe('trash action settlement real-component regression', () => {
   it('control: a durable restore still publishes one success', async () => {
     const { component, task, adapter, toast } = createContext();
     await component.restoreTask(task);
-    expect(adapter.restoreTask).toHaveBeenCalledOnce();
+    expect(adapter.restoreTaskWithOutcome).toHaveBeenCalledOnce();
     expect(toast.success).toHaveBeenCalledOnce();
     expect(toast.warning).not.toHaveBeenCalled();
   });
 
   it('contains a rejected restore and reports failure without claiming success', async () => {
     const { component, task, adapter, toast } = createContext();
-    adapter.restoreTask.mockRejectedValueOnce(new Error('durable write rejected'));
+    adapter.restoreTaskWithOutcome.mockRejectedValueOnce(new Error('durable write rejected'));
     await expect(component.restoreTask(task)).resolves.toBeUndefined();
-    expect(adapter.restoreTask).toHaveBeenCalledWith(task.id, null);
+    expect(adapter.restoreTaskWithOutcome).toHaveBeenCalledWith(task.id, null);
     expect(toast.warning).toHaveBeenCalledOnce();
     expect(toast.success).not.toHaveBeenCalled();
   });
@@ -91,10 +93,10 @@ describe('trash action settlement real-component regression', () => {
   it('contains a late rejection without publishing to a revoked owner', async () => {
     const { component, task, adapter, toast, revokeOwner } = createContext();
     let reject!: (reason: Error) => void;
-    const pending = new Promise<boolean>((_resolve, fail) => { reject = fail; });
-    adapter.restoreTask.mockImplementation(() => pending);
+    const pending = new Promise<TaskRestoreOutcome>((_resolve, fail) => { reject = fail; });
+    adapter.restoreTaskWithOutcome.mockImplementation(() => pending);
     const result = component.restoreTask(task);
-    await vi.waitFor(() => expect(adapter.restoreTask).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(adapter.restoreTaskWithOutcome).toHaveBeenCalledOnce());
     revokeOwner();
     reject(new Error('old-owner durable write rejected'));
     await expect(result).resolves.toBeUndefined();
@@ -103,10 +105,10 @@ describe('trash action settlement real-component regression', () => {
   });
   it('releases a failed task action so an explicit retry can succeed', async () => {
     const { component, task, adapter, toast } = createContext();
-    adapter.restoreTask.mockRejectedValueOnce(new Error('first write failed'));
+    adapter.restoreTaskWithOutcome.mockRejectedValueOnce(new Error('first write failed'));
     await expect(component.restoreTask(task)).resolves.toBeUndefined();
     await expect(component.restoreTask(task)).resolves.toBeUndefined();
-    expect(adapter.restoreTask).toHaveBeenCalledTimes(2);
+    expect(adapter.restoreTaskWithOutcome).toHaveBeenCalledTimes(2);
     expect(toast.warning).toHaveBeenCalledOnce();
     expect(toast.success).toHaveBeenCalledOnce();
   });
@@ -184,15 +186,15 @@ describe('trash action settlement real-component regression', () => {
 
   it('does not dispatch a conflicting permanent delete while the same task restore is pending', async () => {
     const { component, task, adapter } = createContext();
-    let settle!: (value: boolean) => void;
-    adapter.restoreTask.mockImplementationOnce(() => new Promise<boolean>(resolve => { settle = resolve; }));
+    let settle!: (value: TaskRestoreOutcome) => void;
+    adapter.restoreTaskWithOutcome.mockImplementationOnce(() => new Promise<TaskRestoreOutcome>(resolve => { settle = resolve; }));
     const restoring = component.restoreTask(task);
-    await vi.waitFor(() => expect(adapter.restoreTask).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(adapter.restoreTaskWithOutcome).toHaveBeenCalledOnce());
     component.confirmDeleteTask.set(task);
     const deleting = component.executePermanentDelete();
-    settle(false);
+    settle({ status: 'operation-failure' });
     await Promise.all([restoring, deleting]);
-    expect(adapter.restoreTask).toHaveBeenCalledOnce();
+    expect(adapter.restoreTaskWithOutcome).toHaveBeenCalledOnce();
     expect(adapter.permanentlyDeleteTaskWithOutcome).not.toHaveBeenCalled();
     expect(component.confirmDeleteTask()).toBe(task);
   });
