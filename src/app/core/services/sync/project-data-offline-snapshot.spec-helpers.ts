@@ -905,10 +905,7 @@ export function registerProjectDataOfflineSnapshotSpecs(): void {
           const service = createProjectDataOfflineSnapshotService();
           const firstSave = service.saveOfflineSnapshotAndWait(createSnapshotProject('open-timeout'));
           saves.push(firstSave);
-          const outcomePromise = observeSnapshotSave(
-            firstSave,
-            6000,
-          );
+          const firstRejected = expect(firstSave).rejects.toBeDefined();
           const pendingSave = service.saveOfflineSnapshotAndWait(createSnapshotProject('open-pending'));
           saves.push(pendingSave);
           const pendingOutcomePromise = observeSnapshotSave(
@@ -921,13 +918,10 @@ export function registerProjectDataOfflineSnapshotSpecs(): void {
           expect(pendingOutcome.status).toBe('pending');
           expectNoDataSafetyAudit(AUTH_CONFIG.LOCAL_MODE_USER_ID);
 
-          await vi.advanceTimersByTimeAsync(6000);
-          const outcome = await outcomePromise;
-
-          // No-event open = durable authority unavailable; never ACK, both saves defer.
-          expect(outcome.status).toBe('rejected');
-          await vi.advanceTimersByTimeAsync(5000);
-          await expect(pendingSave).rejects.toBeDefined();
+          // Let both serialized open timeouts settle before asserting rejection.
+          const pendingRejected = expect(pendingSave).rejects.toBeDefined();
+          await vi.advanceTimersByTimeAsync(11000);
+          await Promise.all([firstRejected, pendingRejected]);
           expectNoDataSafetyAudit(AUTH_CONFIG.LOCAL_MODE_USER_ID);
         } finally {
           // The second serialized open has its own timeout; drain both writers before resetting globals.
