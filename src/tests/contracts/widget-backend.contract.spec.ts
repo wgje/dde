@@ -503,6 +503,25 @@ describe('Widget backend foundation contract', () => {
     expect(registerFn).toContain('buildStaleBindingGenerationPayload(');
   });
 
+  it('widget register rejects unkeyed explicit rotate before any database access', () => {
+    const registerFn = readText('supabase/functions/widget-register/index.ts');
+    const actionParse = registerFn.indexOf("const action: WidgetRegisterAction = body.action ?? 'register'");
+    const rejection = registerFn.indexOf("code: 'WIDGET_ROTATE_OPERATION_REQUIRED'");
+    const rpc = registerFn.indexOf("client.rpc('apply_widget_register_binding'");
+
+    expect(actionParse).toBeGreaterThanOrEqual(0);
+    expect(rejection).toBeGreaterThan(actionParse);
+    expect(rejection).toBeLessThan(rpc);
+    expect(registerFn.slice(rejection - 200, rejection + 200)).toContain("action === 'rotate'");
+    const firstDatabaseAccess = registerFn.indexOf('await loadWidgetCapabilities(client)');
+    expect(firstDatabaseAccess).toBeGreaterThan(rejection);
+    // Implicit renewal for normal register is server-derived and must stay intact.
+    expect(registerFn).toContain("action: needsRotation ? 'rotate' : 'register'");
+    const bindingService = readText('src/services/widget-binding.service.ts');
+    expect(bindingService).toContain("action: 'register'");
+    expect(bindingService).not.toContain("action: 'rotate'");
+  });
+
   it('register and rotate commit device and instance before issuing a binding token', () => {
     const source = readText('supabase/functions/widget-register/index.ts');
     const registration = source.slice(source.indexOf('const needsRotation = tokenNeedsRotation'));

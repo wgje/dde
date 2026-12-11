@@ -15,7 +15,6 @@ import {
   logWidgetEvent,
   mergeJsonObjects,
   normalizeWidgetPlatform,
-  redactId,
   readWidgetRequestJson,
   serviceNotConfiguredPayload,
   sha256Hex,
@@ -228,6 +227,16 @@ Deno.serve(async (req: Request) => {
   if (action !== 'register' && action !== 'rotate' && action !== 'revoke' && action !== 'revoke-all' && action !== 'uninstall-instance') {
     return jsonResponse({ error: 'Unsupported action', code: 'INVALID_ACTION' }, responseHeaders, 400);
   }
+  // An unkeyed explicit rotate cannot be replayed safely: a fresh retry would advance
+  // the binding generation again. Reject it before any database access. Server-derived
+  // rotation for register (owner/secret/revocation/expiry) remains unchanged below.
+  if (action === 'rotate') {
+    return jsonResponse({
+      error: 'Explicit rotate requires a stable operation identity',
+      code: 'WIDGET_ROTATE_OPERATION_REQUIRED',
+    }, responseHeaders, 400);
+  }
+
   const expectedBindingGeneration = normalizeExpectedBindingGeneration(body.expectedBindingGeneration);
   if (isExpectedBindingGenerationProvided(body.expectedBindingGeneration) && expectedBindingGeneration === null) {
     return jsonResponse({ error: 'expectedBindingGeneration must be a positive integer', code: 'INVALID_BINDING_GENERATION' }, responseHeaders, 400);
