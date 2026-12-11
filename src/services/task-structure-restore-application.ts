@@ -21,7 +21,9 @@ export type TaskStructureRestoreApplicationRefusalReason =
   | 'ambiguous-connection-tombstone'
   | 'parent-not-visible'
   | 'cycle'
-  | 'max-depth';
+  | 'max-depth'
+  | 'external-child-under-deleted-root'
+  | 'external-connection-on-deleted-root';
 
 export interface TaskStructureRestoreApplicationRefusal {
   ok: false;
@@ -101,6 +103,13 @@ export function applyTaskStructureRestorePlanToProject(input: {
     }
   }
 
+  // SQL parity (`external_child_added_under_deleted_parent`): the inverse must
+  // not silently adopt an active child created under the deleted root after the delete.
+  const externalChildIds = findExternalActiveChildIds(project, plan.deletedTaskId);
+  if (externalChildIds.length > 0) {
+    return refuse('external-child-under-deleted-root', externalChildIds);
+  }
+
   const connectionsById = new Map<string, Project['connections'][number]>();
   for (const connection of project.connections) {
     const identity = normalizeUuid(connection.id);
@@ -174,11 +183,18 @@ export function applyTaskStructureRestorePlanToProject(input: {
       continue;
     }
     if (serverConnection.deletedAt !== null) {
-      // The local relation is active although the server preimage was a tombstone.
-      // Do not silently adopt unproven relation identity.
-      continue;
+      return refuse('ambiguous-connection-tombstone', [], [rawConnectionId]);
     }
     connectionIds.push(connection.id);
+  }
+
+  // SQL parity (`external_connection_added_to_deleted_task`): the inverse must
+  // not silently adopt an active incident connection created after the delete.
+  const externalConnectionIds = findExternalActiveConnectionIds(
+    project, plan.deletedTaskId, seenConnectionIds,
+  );
+  if (externalConnectionIds.length > 0) {
+    return refuse('external-connection-on-deleted-root', [], externalConnectionIds);
   }
 
   const topologyRefusal = validateAppliedTopology(tasks, membersById, restoredTaskIds);
@@ -298,6 +314,37 @@ function refuse(
   connectionIds: string[] = [],
 ): TaskStructureRestoreApplicationRefusal {
   return { ok: false, reason, taskIds, connectionIds };
+}
+
+/** Active child rows whose parent is the deleted root (SQL `external_child_added_under_deleted_parent`). */
+function findExternalActiveChildIds(project: Project, deletedTaskId: string): string[] {
+  const deletedIdentity = normalizeUuid(deletedTaskId);
+  const ids: string[] = [];
+  for (const task of project.tasks) {
+    if (!task.deletedAt && task.parentId && normalizeUuid(task.parentId) === deletedIdentity) {
+      ids.push(task.id);
+    }
+  }
+  return ids;
+}
+
+/** Active incident connections outside the manifest (SQL `external_connection_added_to_deleted_task`). */
+function findExternalActiveConnectionIds(
+  project: Project,
+  deletedTaskId: string,
+  manifestConnectionIds: ReadonlySet<string>,
+): string[] {
+  const deletedIdentity = normalizeUuid(deletedTaskId);
+  const ids: string[] = [];
+  for (const connection of project.connections) {
+    if (connection.deletedAt) continue;
+    if (manifestConnectionIds.has(normalizeUuid(connection.id))) continue;
+    if (normalizeUuid(connection.source) === deletedIdentity
+      || normalizeUuid(connection.target) === deletedIdentity) {
+      ids.push(connection.id);
+    }
+  }
+  return ids;
 }
 
 function validateRestorePlanShape(plan: unknown): TaskStructureRestoreApplicationRefusal | null {

@@ -310,7 +310,7 @@ describe('task structure restore application', () => {
       x: 0, y: 0, deletedAt,
     });
     const children = Array.from({ length: 400 }, (_, index) => createTask({
-      id: crypto.randomUUID(), parentId: rootId, stage: 2, order: index, rank: index,
+      id: crypto.randomUUID(), parentId: null, stage: 1, order: index, rank: index,
       x: index, y: index,
     }));
     const connections: Connection[] = children.map(child => createConnection({
@@ -382,5 +382,46 @@ describe('task structure restore application', () => {
     const withoutChild = { ...project, tasks: project.tasks.filter(task => task.id !== childId) };
     const result = applyTaskStructureRestorePlanToProject({ project: withoutChild, plan, now: deletedAt });
     expect(result).toMatchObject({ ok: false, reason: 'missing-plan-member', taskIds: [childId] });
+  });
+
+  it('refuses an active child added under the deleted root after the delete', () => {
+    const { project, plan, rootId } = fixture();
+    const externalChild = createTask({
+      id: crypto.randomUUID(), parentId: rootId, stage: 2, order: 5, rank: 5, x: 5, y: 5,
+    });
+    const withExternal = { ...project, tasks: [...project.tasks, externalChild] };
+    const before = JSON.stringify(withExternal);
+
+    const result = applyTaskStructureRestorePlanToProject({ project: withExternal, plan, now: deletedAt });
+
+    expect(result).toMatchObject({
+      ok: false, reason: 'external-child-under-deleted-root', taskIds: [externalChild.id],
+    });
+    expect(JSON.stringify(withExternal)).toBe(before);
+  });
+
+  it('refuses when a planned connection is already active but the manifest records a tombstone', () => {
+    const { project, plan, connectionId } = fixture();
+    const reactivated = { ...project, connections: [{ ...project.connections[0], deletedAt: null }] };
+
+    const result = applyTaskStructureRestorePlanToProject({ project: reactivated, plan, now: deletedAt });
+
+    expect(result).toMatchObject({ ok: false, reason: 'ambiguous-connection-tombstone', connectionIds: [connectionId] });
+  });
+
+  it('refuses an active incident connection added to the deleted root after the delete', () => {
+    const { project, plan, rootId, childId } = fixture();
+    const externalConnection = createConnection({
+      id: crypto.randomUUID(), source: rootId, target: childId, updatedAt: deletedAt,
+    });
+    const withExternal = { ...project, connections: [...project.connections, externalConnection] };
+    const before = JSON.stringify(withExternal);
+
+    const result = applyTaskStructureRestorePlanToProject({ project: withExternal, plan, now: deletedAt });
+
+    expect(result).toMatchObject({
+      ok: false, reason: 'external-connection-on-deleted-root', connectionIds: [externalConnection.id],
+    });
+    expect(JSON.stringify(withExternal)).toBe(before);
   });
 });
