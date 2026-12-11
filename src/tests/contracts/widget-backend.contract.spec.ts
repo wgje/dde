@@ -503,6 +503,20 @@ describe('Widget backend foundation contract', () => {
     expect(registerFn).toContain('buildStaleBindingGenerationPayload(');
   });
 
+  it('register and rotate commit device and instance before issuing a binding token', () => {
+    const source = readText('supabase/functions/widget-register/index.ts');
+    const registration = source.slice(source.indexOf('const needsRotation = tokenNeedsRotation'));
+
+    expect(registration.match(/\.rpc\('apply_widget_register_binding'/g)).toHaveLength(1);
+    expect(registration).toContain('p_observed_device: observedDevice');
+    expect(registration).toContain('p_instance: instancePatch');
+    expect(registration).toContain('result.device_id !== canonicalDeviceId');
+    expect(registration).toContain('result.binding_generation !== bindingGeneration');
+    expect(registration).toContain('result.instance_id !== (instance?.id ?? null)');
+    expect(registration.indexOf("code: 'REGISTER_FAILED'")).toBeLessThan(registration.indexOf('    widgetToken,'));
+    expect(registration).not.toMatch(/\.from\('widget_(?:devices|instances)'\)/);
+  });
+
   it('widget edge functions must preserve auth split, binding generation checks, and private no-store responses', () => {
     const registerFn = readText('supabase/functions/widget-register/index.ts');
     const summaryFn = readText('supabase/functions/widget-summary/index.ts');

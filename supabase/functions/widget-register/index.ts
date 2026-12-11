@@ -68,10 +68,6 @@ interface WidgetDeviceRow {
 
 const WIDGET_DEVICE_SELECT = 'id,user_id,platform,installation_id,secret_hash,token_hash,push_token,push_token_updated_at,capabilities,binding_generation,revoked_at,expires_at,last_bound_user_hash';
 
-interface WidgetInstanceRow {
-  id: string;
-}
-
 function isUuidLike(value: unknown): value is string {
   return typeof value === 'string'
     && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
@@ -99,7 +95,7 @@ function normalizeInstancePayload(value: unknown): WidgetInstancePayload | null 
   if (!isNonEmptyText(record.sizeBucket, 32)) return null;
 
   return {
-    id: record.id,
+    id: record.id.toLowerCase(),
     hostInstanceId: record.hostInstanceId.trim(),
     sizeBucket: record.sizeBucket.trim(),
     configScope: record.configScope === 'global-summary' ? 'global-summary' : 'global-summary',
@@ -170,43 +166,6 @@ async function findDeviceById(
 
   if (error) throw new Error(`findDeviceById failed: ${error.message}`);
   return (data as WidgetDeviceRow | null) ?? null;
-}
-
-async function upsertWidgetInstance(
-  client: ReturnType<typeof createServiceRoleClient>,
-  userId: string,
-  platform: WidgetPlatform,
-  deviceId: string,
-  bindingGeneration: number,
-  instance: WidgetInstancePayload,
-): Promise<WidgetInstanceRow> {
-  const now = new Date().toISOString();
-
-  const { data, error } = await client
-    .from('widget_instances')
-    .upsert({
-      id: instance.id,
-      device_id: deviceId,
-      user_id: userId,
-      platform,
-      host_instance_id: instance.hostInstanceId,
-      size_bucket: instance.sizeBucket,
-      config_scope: instance.configScope ?? 'global-summary',
-      privacy_mode: instance.privacyMode ?? 'minimal',
-      binding_generation: bindingGeneration,
-      installed_at: now,
-      last_seen_at: now,
-      uninstalled_at: null,
-      updated_at: now,
-    }, { onConflict: 'device_id,host_instance_id' })
-    .select('id')
-    .single();
-
-  if (error) {
-    throw new Error(`upsert widget instance failed: ${error.message}`);
-  }
-
-  return data as WidgetInstanceRow;
 }
 
 Deno.serve(async (req: Request) => {
@@ -444,7 +403,7 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ error: 'Failed to uninstall widget instance', code: 'INSTANCE_UNINSTALL_FAILED' }, responseHeaders, 500);
     }
 
-    const uninstalled = Boolean((data as WidgetInstanceRow | null)?.id);
+    const uninstalled = Boolean((data as { id: string } | null)?.id);
     if (uninstalled) {
       logWidgetEvent('widget_instance_uninstall', {
         userId: auth.userId,
@@ -470,7 +429,10 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ error: 'deviceSecret is required', code: 'DEVICE_SECRET_REQUIRED' }, responseHeaders, 400);
   }
 
-  const deviceId = body.deviceId;
+  const deviceId = body.deviceId.toLowerCase();
+  if (body.pushToken !== undefined && body.pushToken !== null && typeof body.pushToken !== 'string') {
+    return jsonResponse({ error: 'pushToken must be a string or null', code: 'INVALID_PUSH_TOKEN' }, responseHeaders, 400);
+  }
   const deviceSecret = body.deviceSecret.trim();
   if (deviceSecret.length < 16) {
     return jsonResponse({ error: 'deviceSecret must be at least 16 characters', code: 'DEVICE_SECRET_TOO_SHORT' }, responseHeaders, 400);
@@ -549,8 +511,8 @@ Deno.serve(async (req: Request) => {
     secret: deviceSecret,
   });
   const tokenHash = await sha256Hex(widgetToken);
-  const trimmedPushToken = typeof body.pushToken === 'string' ? body.pushToken.trim() : null;
-  const deviceUpsert: Record<string, unknown> = {
+  const devicePatch: Record<string, unknown> = {
+    action: needsRotation ? 'rotate' : 'register',
     id: canonicalDeviceId,
     user_id: auth.userId,
     platform,
@@ -559,46 +521,49 @@ Deno.serve(async (req: Request) => {
     token_hash: tokenHash,
     capabilities: mergeJsonObjects(existing?.capabilities, requestedCapabilities),
     binding_generation: bindingGeneration,
-    last_seen_at: nowIso,
-    revoked_at: null,
-    revoke_reason: null,
     expires_at: expiresAt,
     last_bound_user_hash: userHash,
-    updated_at: nowIso,
   };
-
   if (body.pushToken !== undefined) {
-    deviceUpsert.push_token = trimmedPushToken;
-    deviceUpsert.push_token_updated_at = nowIso;
+    devicePatch.push_token = body.pushToken?.trim() ?? null;
   }
+  const observedDevice = existing ? {
+    id: existing.id,
+    user_id: existing.user_id,
+    platform: existing.platform,
+    installation_id: existing.installation_id,
+    binding_generation: existing.binding_generation,
+    token_hash: existing.token_hash ?? null,
+    secret_hash: existing.secret_hash,
+    revoked_at: existing.revoked_at,
+    expires_at: existing.expires_at,
+  } : null;
+  const instancePatch = instance ? {
+    id: instance.id,
+    host_instance_id: instance.hostInstanceId,
+    size_bucket: instance.sizeBucket,
+    config_scope: instance.configScope ?? 'global-summary',
+    privacy_mode: instance.privacyMode ?? 'minimal',
+    binding_generation: bindingGeneration,
+  } : null;
+  const { data: bindingResult, error: bindingError } = await client.rpc('apply_widget_register_binding', {
+    p_user_id: auth.userId,
+    p_device_patch: devicePatch,
+    p_observed_device: observedDevice,
+    p_instance: instancePatch,
+  });
 
-  let upsertError: { message: string } | null = null;
-  if (existing) {
-    const { data, error } = await client
-      .from('widget_devices')
-      .update(deviceUpsert)
-      .eq('id', canonicalDeviceId)
-      .eq('binding_generation', existing.binding_generation)
-      .select('id,binding_generation')
-      .maybeSingle();
-    upsertError = error;
-    if (!error && !data) {
-      return jsonResponse(buildStaleBindingGenerationPayload(existing, capabilities), responseHeaders, 409);
-    }
-  } else {
-    const { error } = await client
-      .from('widget_devices')
-      .upsert(deviceUpsert, { onConflict: 'id' });
-    upsertError = error;
+  const result = bindingResult && typeof bindingResult === 'object' && !Array.isArray(bindingResult)
+    ? bindingResult as Record<string, unknown> : null;
+
+  if (bindingError?.code === '23505') {
+    return jsonResponse({ error: 'Widget registration identity conflict', code: 'WIDGET_REGISTER_IDENTITY_CONFLICT' }, responseHeaders, 409);
   }
-
-  if (upsertError) {
-    console.error('[WidgetRegister] upsert failed', {
-      userId: redactId(auth.userId),
-      platform,
-      installationId: redactId(installationId),
-      message: upsertError.message,
-    });
+  if (!bindingError && result?.ok === false && result.status === 409 && typeof result.code === 'string') {
+    return jsonResponse({ error: 'Widget registration state changed', code: result.code }, responseHeaders, 409);
+  }
+  if (bindingError || result?.ok !== true || result.device_id !== canonicalDeviceId
+    || result.binding_generation !== bindingGeneration || result.instance_id !== (instance?.id ?? null)) {
     logWidgetEvent('widget_register_failure', {
       userId: auth.userId,
       deviceId: canonicalDeviceId,
@@ -609,10 +574,7 @@ Deno.serve(async (req: Request) => {
     });
     return jsonResponse({ error: 'Failed to register widget device', code: 'REGISTER_FAILED' }, responseHeaders, 500);
   }
-
-  const instanceRow = instance
-    ? await upsertWidgetInstance(client, auth.userId, platform, canonicalDeviceId, bindingGeneration, instance)
-    : null;
+  const instanceId = instance?.id ?? null;
 
   logWidgetEvent('widget_register_success', {
     userId: auth.userId,
@@ -621,11 +583,11 @@ Deno.serve(async (req: Request) => {
     action,
     bindingGeneration,
   });
-  if (instance && instanceRow) {
+  if (instanceId) {
     logWidgetEvent('widget_instance_install', {
       userId: auth.userId,
       deviceId: canonicalDeviceId,
-      instanceId: instanceRow.id,
+      instanceId,
       platform,
       bindingGeneration,
     });
@@ -638,6 +600,6 @@ Deno.serve(async (req: Request) => {
     widgetToken,
     summaryPath: '/functions/v1/widget-summary',
     capabilities: publicCapabilities,
-    instance: instanceRow ? { id: instanceRow.id } : null,
+    instance: instanceId ? { id: instanceId } : null,
   }, responseHeaders, 200);
 });
