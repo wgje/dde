@@ -1,6 +1,6 @@
 # Task structure selected forward plan — 2026-12-11
 
-Status: `STEPS1_4_APPLIED_VERIFIED`; `productionWrites=4` (schema applies;
+Status: `HOSTED_STRUCTURE_SMOKE_VERIFIED`; `productionWrites=5` (schema applies;
 widget writes separate); `productionProof=false`;
 `releaseGate=PRODUCTION_GATE_HOLD` (pending authenticated mutation smoke and
 publication).
@@ -292,25 +292,35 @@ The protected server export was decrypted into an in-memory row store and indepe
 
 The PostgreSQL sandbox loaded 12 current function definitions from the protected export and verified each function body against the captured production digest. The four selected migrations and five rollback-only SQL fixtures passed against that baseline using synthetic rows. Catalog readback confirmed both authenticated pull signatures, private claims, the new ingress body, and the preserved production domain trigger function body. The sandbox was stopped and retained. This rehearsal covers function definitions and synthetic behavior. The actual hosted PostgREST and browser tests remain part of release acceptance.
 
+## Claimed-child upsert correction and hosted smoke
+
+The authenticated test account reproduced `P0001 task_structure_restore_pending` when editing a child promoted by keep-children deletion. `batch_upsert_tasks` fires `BEFORE INSERT` before its existing-row conflict update. The guard originally rejected the insert candidate before it could validate the update. The forward correction admits only the authenticated claim owner in the trusted definer path and checks an existing live non-root task under a lock. The conflict update still enforces the structure fence.
+
+Source `20261212180000_claimed_task_upsert_update_path.sql` was applied as `20261211175911`. The 12,480-byte stored statement is byte-identical to the reviewed source, SHA-256 `594d2ce17ea0c0d271436e3630f45e8b8ae78f94afe8bd32ba9ea15f63ae928c`. The live trigger body changed from `2a6a8bc38106edf0cf6a8f1cfc64e105` to `4d53e224a4ff1bf6668d4cf292c30c00`. It remains invoker, owned by `postgres`, with owner-only execution. The captured definition of the predecessor has SHA-256 `862d4461bb01fe301b8327d205120f8304f1bbed12ab042767e779b50a0a6720`.
+
+An isolated Supabase sandbox reproduced the failure and passed the same RPC after the correction. The authenticated structural RPC still rejects a move below the pending deleted parent. Fresh initialization, the dedicated structure restore, and claim retention fixtures also passed. The sandbox was stopped with data retained.
+
+The same hosted test project passed keep-children, exact replay and changed-payload rejection. After the correction, the ordinary text RPC returned `applied` and changed only `content`. Full restore returned `applied` for both members, restored the same reference connection and preserved the later text. Restore replay returned `idempotent-replay`. The synthetic project was archived with a receipt. Production validation returned zero pending manifests and zero claims, with four applied smoke receipts. Link identity v2 remains owner-gated. The smoke used the legacy-compatible identity path with an explicit `reference` relation kind.
+
 ## Production state and blocking items
 
 - Historical freeze (2026-12-11): zero production writes had occurred at that
   time.
 - Applied since the freeze: steps 1–4 on `fkhihclpghmmtbbywvoj` (live ledger
   versions `20261211164332`, `20261211170050`, `20261211170454`,
-  `20261211171412`); receipts above. `productionWrites=4` schema applies; widget
+  `20261211171412`); receipts above, plus correction `20261211175911`. `productionWrites=5` schema applies; widget
   writes are separate. No ledger repair, no Auth/Storage change, no deploy.
 - Release: **NO_RELEASE**; `PRODUCTION_GATE_HOLD`; `productionProof=false`.
-  Hold pending authenticated mutation smoke and publication.
-- Ledger: local snapshot 240 rows, head `20261211051732` (historical); live 244
-  rows, max `20261211171412`.
+  Hold pending publication and production bundle smoke.
+- Ledger: local snapshot 240 rows, head `20261211051732` (historical); live 245
+  rows, max `20261211175911`, ordered-version MD5 `9e293f826be446356d5d8047e0d6758c`.
 - Snapshot guard: historical 106 errors; no generic ledger aliases or repair
   executed.
 - CI: run `48827420001` — 3/3 `success` on `b0b7e294`.
 - Pages at observation: production still serves `5c28cfb`; rollback deployment
   `68e5e66a-93d8-4065-a707-3fd988ba83b5`.
 - Remaining release gates:
-  1. Authenticated mutation smoke against the hosted project.
+  1. Authenticate and verify the published application bundle.
   2. Publication: deploy Pages and verify the served candidate.
   3. Bounded smoke logs, rollback readiness and release-scope verification.
 - Known limitations from the Dec-7 plan
@@ -322,5 +332,5 @@ The PostgreSQL sandbox loaded 12 current function definitions from the protected
 
 Nothing in this document authorizes production reads of business rows, writes,
 Auth changes, a deploy, a ledger repair or a release. No customer payload or
-secret is included. The document is a gate record for applied steps 1–4;
+secret is included. The document is a gate record for applied steps 1–4 and the upsert correction;
 release remains held.

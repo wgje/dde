@@ -40,7 +40,7 @@ class NanoflowWidgetBootstrapActivity : Activity() {
     when (outcome) {
       is NanoflowWidgetBootstrapOutcome.Completed -> {
         if (outcome.accepted) {
-          handleAcceptedBootstrap()
+          handleAcceptedBootstrap(outcome.appWidgetId)
         } else {
           showBootstrapToast(R.string.nanoflow_widget_bootstrap_failed_toast)
           finish()
@@ -61,13 +61,22 @@ class NanoflowWidgetBootstrapActivity : Activity() {
     }
   }
 
-  private fun handleAcceptedBootstrap() {
+  private fun handleAcceptedBootstrap(targetAppWidgetId: Int?) {
     completeAcceptedBootstrap(
       syncPeriodicRefresh = {
         NanoflowWidgetRefreshWorker.syncPeriodicRefresh(
           applicationContext,
           enabled = NanoflowWidgetReceiver.hasInstalledWidgets(applicationContext),
         )
+      },
+      enqueueTargeted = targetAppWidgetId?.let { appWidgetId ->
+        {
+          NanoflowWidgetTargetedRefresh.enqueue(
+            applicationContext,
+            appWidgetId = appWidgetId,
+            reason = "bootstrap-callback-target",
+          )
+        }
       },
       enqueueFollowUp = {
         NanoflowWidgetRefreshWorker.enqueue(
@@ -110,6 +119,7 @@ class NanoflowWidgetBootstrapActivity : Activity() {
 
 internal fun completeAcceptedBootstrap(
   syncPeriodicRefresh: () -> Unit,
+  enqueueTargeted: (() -> Unit)? = null,
   enqueueFollowUp: () -> Unit,
   launchHome: () -> Unit,
   finish: () -> Unit,
@@ -121,6 +131,13 @@ internal fun completeAcceptedBootstrap(
       reportFailure = reportFailure,
       action = syncPeriodicRefresh,
     )
+    if (enqueueTargeted != null) {
+      attemptBootstrapCompletionStep(
+        step = "targeted-enqueue",
+        reportFailure = reportFailure,
+        action = enqueueTargeted,
+      )
+    }
     attemptBootstrapCompletionStep(
       step = "follow-up-enqueue",
       reportFailure = reportFailure,

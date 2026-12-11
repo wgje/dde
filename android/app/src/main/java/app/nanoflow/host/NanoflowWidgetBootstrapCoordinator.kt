@@ -24,6 +24,7 @@ internal sealed interface NanoflowWidgetBootstrapOutcome {
     override val generation: Long,
     override val fingerprint: String,
     val accepted: Boolean,
+    val appWidgetId: Int?,
   ) : NanoflowWidgetBootstrapOutcome
 
   data class Failed(
@@ -31,6 +32,20 @@ internal sealed interface NanoflowWidgetBootstrapOutcome {
     override val fingerprint: String,
     val exceptionType: String,
   ) : NanoflowWidgetBootstrapOutcome
+}
+
+/** Exact host widget named by one accepted callback; never inferred from the current Activity intent. */
+internal data class NanoflowWidgetBootstrapConsumption(
+  val accepted: Boolean,
+  val appWidgetId: Int?,
+) {
+  companion object {
+    fun accepted(appWidgetId: Int): NanoflowWidgetBootstrapConsumption =
+      NanoflowWidgetBootstrapConsumption(accepted = true, appWidgetId = appWidgetId)
+
+    fun rejected(): NanoflowWidgetBootstrapConsumption =
+      NanoflowWidgetBootstrapConsumption(accepted = false, appWidgetId = null)
+  }
 }
 
 /** Serializes process-local bootstrap persistence while Activity owners remain replaceable. */
@@ -41,7 +56,7 @@ internal class NanoflowWidgetBootstrapCoordinator<Request>(
   private val maxPendingRequests: Int = DEFAULT_MAX_PENDING_REQUESTS,
   private val fingerprint: (Request) -> String,
   private val reportFailure: (NanoflowWidgetBootstrapOutcome.Failed) -> Unit = {},
-  private val consume: suspend (Request) -> Boolean,
+  private val consume: suspend (Request) -> NanoflowWidgetBootstrapConsumption,
 ) {
   private val lock = Any()
   private val pending = ArrayDeque<PendingRequest<Request>>()
@@ -234,7 +249,7 @@ internal class NanoflowWidgetBootstrapCoordinator<Request>(
   )
 
   private sealed interface ConsumptionResult {
-    data class Completed(val accepted: Boolean) : ConsumptionResult
+    data class Completed(val consumption: NanoflowWidgetBootstrapConsumption) : ConsumptionResult
     data class Failed(val exceptionType: String) : ConsumptionResult
 
     fun toOutcome(generation: Long, fingerprint: String): NanoflowWidgetBootstrapOutcome {
@@ -242,7 +257,8 @@ internal class NanoflowWidgetBootstrapCoordinator<Request>(
         is Completed -> NanoflowWidgetBootstrapOutcome.Completed(
           generation = generation,
           fingerprint = fingerprint,
-          accepted = accepted,
+          accepted = consumption.accepted,
+          appWidgetId = consumption.appWidgetId,
         )
         is Failed -> NanoflowWidgetBootstrapOutcome.Failed(
           generation = generation,

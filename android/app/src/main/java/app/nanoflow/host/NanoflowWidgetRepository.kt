@@ -541,14 +541,14 @@ class NanoflowWidgetRepository(private val context: Context) {
     return resolveDisplayedGateEntries(appWidgetId, summary, privacyMode)
   }
 
-  suspend fun consumeBootstrapUri(uri: Uri?): Boolean {
+  internal suspend fun consumeBootstrapUri(uri: Uri?): NanoflowWidgetBootstrapConsumption {
     val payload = NanoflowBootstrapContract.parseBootstrapPayload(uri)
     if (payload == null) {
       NanoflowWidgetTelemetry.warn(
         "widget_bootstrap_callback_rejected",
         mapOf("reason" to "invalid-payload"),
       )
-      return false
+      return NanoflowWidgetBootstrapConsumption.rejected()
     }
 
     val hostWidgetId = payload.hostInstanceId.toIntOrNull()
@@ -560,7 +560,7 @@ class NanoflowWidgetRepository(private val context: Context) {
           "hostInstanceId" to payload.hostInstanceId,
         ),
       )
-      return false
+      return NanoflowWidgetBootstrapConsumption.rejected()
     }
 
     NanoflowWidgetTelemetry.info(
@@ -582,7 +582,7 @@ class NanoflowWidgetRepository(private val context: Context) {
           "reason" to "widget-not-installed",
         ),
       )
-      return false
+      return NanoflowWidgetBootstrapConsumption.rejected()
     }
 
     val pendingBootstrap = store.readPendingBootstrap(hostWidgetId)
@@ -594,7 +594,7 @@ class NanoflowWidgetRepository(private val context: Context) {
           "reason" to "pending-bootstrap-missing",
         ),
       )
-      return false
+      return NanoflowWidgetBootstrapConsumption.rejected()
     }
 
     if (System.currentTimeMillis() - pendingBootstrap.issuedAtMs > bootstrapTtlMs) {
@@ -606,7 +606,7 @@ class NanoflowWidgetRepository(private val context: Context) {
           "reason" to "pending-bootstrap-expired",
         ),
       )
-      return false
+      return NanoflowWidgetBootstrapConsumption.rejected()
     }
 
     val identity = store.ensureDeviceIdentity()
@@ -618,7 +618,7 @@ class NanoflowWidgetRepository(private val context: Context) {
           "reason" to "installation-mismatch",
         ),
       )
-      return false
+      return NanoflowWidgetBootstrapConsumption.rejected()
     }
     if (payload.deviceId != identity.deviceId) {
       NanoflowWidgetTelemetry.warn(
@@ -628,7 +628,7 @@ class NanoflowWidgetRepository(private val context: Context) {
           "reason" to "device-mismatch",
         ),
       )
-      return false
+      return NanoflowWidgetBootstrapConsumption.rejected()
     }
     if (payload.bootstrapNonce != pendingBootstrap.nonce) {
       NanoflowWidgetTelemetry.warn(
@@ -638,7 +638,7 @@ class NanoflowWidgetRepository(private val context: Context) {
           "reason" to "nonce-mismatch",
         ),
       )
-      return false
+      return NanoflowWidgetBootstrapConsumption.rejected()
     }
 
     val localInstanceId = store.readInstanceId(hostWidgetId)
@@ -650,7 +650,7 @@ class NanoflowWidgetRepository(private val context: Context) {
           "reason" to "instance-missing",
         ),
       )
-      return false
+      return NanoflowWidgetBootstrapConsumption.rejected()
     }
     if (payload.instanceId != localInstanceId) {
       NanoflowWidgetTelemetry.warn(
@@ -661,7 +661,7 @@ class NanoflowWidgetRepository(private val context: Context) {
           "instanceId" to NanoflowWidgetTelemetry.redactId(localInstanceId),
         ),
       )
-      return false
+      return NanoflowWidgetBootstrapConsumption.rejected()
     }
 
     store.finalizeBootstrapPayload(payload, pendingBootstrap.requestedPushToken)
@@ -674,7 +674,7 @@ class NanoflowWidgetRepository(private val context: Context) {
         "instanceId" to NanoflowWidgetTelemetry.redactId(localInstanceId),
       ),
     )
-    return true
+    return NanoflowWidgetBootstrapConsumption.accepted(hostWidgetId)
   }
 
   suspend fun rememberPushToken(pushToken: String) {
@@ -738,11 +738,14 @@ class NanoflowWidgetRepository(private val context: Context) {
     val appWidgetManager = AppWidgetManager.getInstance(context)
     val componentName = ComponentName(context, NanoflowWidgetReceiver::class.java)
     for (appWidgetId in appWidgetManager.getAppWidgetIds(componentName)) {
-      var committed: NanoflowWidgetAuthoritativeRefreshTicket? = null
-      refreshSummary(appWidgetId) { committed = it }
-      // Emit after the commit callback releases its binding lock.
-      committed?.let { emit(it) }
+      refreshWidget(appWidgetId)?.let { emit(it) }
     }
+  }
+
+  internal suspend fun refreshWidget(appWidgetId: Int): NanoflowWidgetAuthoritativeRefreshTicket? {
+    var committed: NanoflowWidgetAuthoritativeRefreshTicket? = null
+    refreshSummary(appWidgetId) { committed = it }
+    return committed
   }
 
   /**
