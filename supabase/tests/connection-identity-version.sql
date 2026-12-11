@@ -320,7 +320,7 @@ RESET ROLE;
 SELECT set_config('request.jwt.claim.sub', '3b2f70ed-1111-4f67-9c58-0f44f39f2101', true);
 SELECT set_config('request.jwt.claims', jsonb_build_object(
   'sub', '3b2f70ed-1111-4f67-9c58-0f44f39f2101', 'role', 'authenticated')::text, true);
-SET LOCAL ROLE authenticated;
+SET LOCAL ROLE authenticator;
 DO $hard_gate$
 BEGIN
   PERFORM set_config('request.headers', '{}', true);
@@ -404,6 +404,15 @@ BEGIN
      OR position('v_identity_version' IN v_wrapper_body) > 0 THEN
     RAISE EXCEPTION '090 wrapper was patched instead of delegating to the reviewed helper';
   END IF;
+  IF has_function_privilege('anon', 'public.enforce_connection_identity_request()', 'EXECUTE')
+     OR has_function_privilege('authenticated', 'public.enforce_connection_identity_request()', 'EXECUTE')
+     OR has_function_privilege('service_role', 'public.enforce_connection_identity_request()', 'EXECUTE') THEN
+    RAISE EXCEPTION '090 pre-request gate is exposed as a direct RPC';
+  END IF;
+  IF NOT has_function_privilege('authenticator', 'public.enforce_connection_identity_request()', 'EXECUTE') THEN
+    RAISE EXCEPTION '090 pre-request gate is not executable by authenticator';
+  END IF;
+  RAISE NOTICE 'PASS: 090 pre-request gate ACL is authenticator-only';
   RAISE NOTICE 'PASS: 090 exact helper body/metadata and unchanged wrapper delegation';
 END;
 $forward_state$;
