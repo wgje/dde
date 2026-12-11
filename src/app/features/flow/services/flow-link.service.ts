@@ -32,9 +32,14 @@ interface OpenConnectionEditorOptions {
   isCrossTree: boolean;
   mode: ConnectionEditorMode;
   connectionId?: string;
+  relationKind?: Connection['relationKind'];
 }
 
 type TransientUiOwner = { projectId: string | null; generation: number };
+
+function resolveStoredRelationKind(value: unknown): NonNullable<Connection['relationKind']> | undefined {
+  return value === 'dependency' || value === 'reference' ? value : undefined;
+}
 
 /**
  * FlowLinkService - 连接线管理服务
@@ -161,8 +166,8 @@ export class FlowLinkService {
     isMobile: () => this.uiState.isMobile(),
     guardMutation: actionLabel => this.guardHintOnlyLinkMutation(actionLabel),
     getTask: taskId => this.projectState.getTask(taskId),
-    updateConnectionContent: (sourceId, targetId, title, description, connectionId) =>
-      this.taskOps.connectionAdapter.updateConnectionContent(sourceId, targetId, title, description, connectionId),
+    updateConnectionContent: (sourceId, targetId, title, description, connectionId, relationKind) =>
+      this.taskOps.connectionAdapter.updateConnectionContent(sourceId, targetId, title, description, connectionId, relationKind),
     removeConnection: (sourceId, targetId, connectionId) =>
       this.taskOps.connectionAdapter.removeConnection(sourceId, targetId, connectionId),
     detachTask: taskId => this.taskOps.detachTask(taskId),
@@ -647,6 +652,7 @@ export class FlowLinkService {
       isCrossTree: true,
       mode: 'edit',
       connectionId,
+      relationKind: resolveStoredRelationKind(linkData.relationSemantics),
     });
   }
   
@@ -670,6 +676,7 @@ export class FlowLinkService {
       isCrossTree: false,
       mode: 'preview',
       connectionId,
+      relationKind: resolveStoredRelationKind(linkData.relationSemantics),
     });
   }
   

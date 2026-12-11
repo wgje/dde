@@ -417,6 +417,7 @@ describe('FlowLinkService', () => {
       '新标题',
       '新描述',
       'explicit-v2',
+      undefined,
     );
   });
 

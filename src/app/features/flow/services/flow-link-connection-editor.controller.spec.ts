@@ -6,7 +6,7 @@ import type {
   ConnectionEditorData,
   PanelPosition,
 } from '../../../../models/flow-view-state';
-import type { Task } from '../../../../models';
+import type { Connection, Task } from '../../../../models';
 
 describe('FlowLinkConnectionEditorController', () => {
   let connectionEditorData: ReturnType<typeof signal<ConnectionEditorData | null>>;
@@ -19,6 +19,7 @@ describe('FlowLinkConnectionEditorController', () => {
     title: string,
     description: string,
     connectionId?: string,
+    relationKind?: Connection['relationKind'],
   ) => Promise<boolean>>>;
   let removeConnection: ReturnType<typeof vi.fn<(sourceId: string, targetId: string, connectionId?: string) => Promise<boolean>>>;
   let detachTask: ReturnType<typeof vi.fn<(taskId: string) => Promise<boolean>>>;
@@ -112,11 +113,30 @@ describe('FlowLinkConnectionEditorController', () => {
       'New title',
       'New description',
       'relation-a',
+      undefined,
     );
     expect(connectionEditorData()).toMatchObject({
       title: 'New title',
       description: 'New description',
     });
+  });
+
+  it('persists an explicit relation kind with the canonical connection id', async () => {
+    connectionEditorData.set(editor({ relationKind: 'reference' }));
+
+    await expect(controller.saveContent(
+      'source-task', 'target-task', 'Old title', 'Old description', 'dependency',
+    )).resolves.toBe(true);
+
+    expect(updateConnectionContent).toHaveBeenCalledWith(
+      'source-task',
+      'target-task',
+      'Old title',
+      'Old description',
+      'relation-a',
+      'dependency',
+    );
+    expect(connectionEditorData()).toMatchObject({ relationKind: 'dependency' });
   });
 
   it('keeps existing editor content when durable content save fails', async () => {
@@ -249,6 +269,7 @@ describe('FlowLinkConnectionEditorController', () => {
       'Second title',
       'Second description',
       'relation-a',
+      undefined,
     );
 
     secondSave.resolve(true);
@@ -283,6 +304,7 @@ describe('FlowLinkConnectionEditorController', () => {
       'A1',
       'A1 description',
       'relation-a',
+      undefined,
     );
     expect(updateConnectionContent).toHaveBeenNthCalledWith(
       2,
@@ -291,6 +313,7 @@ describe('FlowLinkConnectionEditorController', () => {
       'B1',
       'B1 description',
       'relation-b',
+      undefined,
     );
 
     secondConnectionSave.resolve(true);
@@ -308,6 +331,7 @@ describe('FlowLinkConnectionEditorController', () => {
       'A2',
       'A2 description',
       'relation-a',
+      undefined,
     );
 
     laterFirstConnectionSave.resolve(true);

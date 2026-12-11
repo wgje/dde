@@ -2,8 +2,8 @@ import { Component, Injector, inject, signal, Output, EventEmitter, Input, compu
 import { CommonModule } from '@angular/common';
 import { ProjectStateService } from '../../../services/project-state.service';
 import { TaskOperationAdapterService } from '../../../services/task-operation-adapter.service';
-import type { ProjectUiOwner } from '../../../services/task-operation-trash-adapter.controller';
-import type { TrashRestorePreview } from '../../../services/task-trash.service';
+import type { ProjectUiOwner, TaskRestoreOutcome } from '../../../services/task-operation-trash-adapter.controller';
+import type { TrashRestorePreview, TrashRestoreRefusal } from '../../../services/task-trash.service';
 import { ToastService } from '../../../services/toast.service';
 import { Task } from '../../../models';
 import { FLOATING_TREE_CONFIG, TRASH_CONFIG } from '../../../config';
@@ -660,14 +660,40 @@ export class TrashModalComponent {
     captured: { owner: ProjectUiOwner; canPublishUi: () => boolean },
     operationId: string | null,
   ): Promise<void> {
-    const restored = await this.taskOpsAdapter.restoreTask(task.id, operationId).catch(() => false);
+    const outcome = await this.taskOpsAdapter.restoreTaskWithOutcome(task.id, operationId)
+      .catch((): TaskRestoreOutcome => ({ status: 'operation-failure' }));
     if (!this.isOwnerCurrent(captured.owner, captured.canPublishUi)) return;
-    if (restored) {
+    if (outcome.status === 'success') {
       this.toast.success('已恢复', `任务 "${task.title}" 已恢复`);
-    } else {
-      this.toast.warning('恢复失败', operationId
-        ? '结构已变更或保存失败，请重新核对恢复计划。'
-        : '任务恢复本地保存失败，请释放浏览器存储空间后重试');
+    } else if (outcome.status === 'structure-recovery-rejected') {
+      this.toast.warning('恢复失败', this.restoreRefusalMessage(outcome.reason));
+    } else if (outcome.status === 'missing-deleted-meta') {
+      this.toast.warning('无法恢复任务', '原始结构信息缺失，任务仍保留在回收站中。');
+    } else if (outcome.status === 'operation-failure') {
+      this.toast.warning('恢复失败', '任务恢复未保存，请重试。');
+    }
+  }
+
+  private restoreRefusalMessage(reason?: TrashRestoreRefusal): string {
+    switch (reason) {
+      case 'connection-postimage-mismatch':
+      case 'ambiguous-connection-tombstone':
+      case 'connection-identity-mismatch':
+      case 'missing-plan-connection':
+      case 'missing-connection-endpoint':
+      case 'connection-endpoint-missing':
+      case 'connection-id-collision':
+      case 'external-connection-on-deleted-root':
+        return '任务连线已变化，请重新打开恢复计划核对。';
+      case 'external-child-under-deleted-root':
+      case 'stale-structural-change':
+      case 'parent-not-visible':
+      case 'parent-not-restored':
+      case 'cycle':
+      case 'max-depth':
+        return '任务层级已变化，请重新打开恢复计划核对。';
+      default:
+        return '恢复凭证或任务状态已变化，请重新打开恢复计划核对。';
     }
   }
 

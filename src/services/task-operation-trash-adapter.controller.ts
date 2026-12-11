@@ -1,3 +1,5 @@
+import type { DurableRestoreResult, TrashRestoreRefusal } from './task-trash.service';
+
 type DeleteSnapshotType = '删除';
 
 interface SnapshotRef {
@@ -9,11 +11,11 @@ interface DurableDeleteResultLike {
   saved: boolean;
 }
 
-interface DurableRestoreResultLike {
-  saved: boolean;
-  blockedReason?: 'missing-deleted-meta' | 'structure-recovery-rejected';
-  blockedTaskIds?: Set<string>;
-}
+type DurableRestoreResultLike = Pick<DurableRestoreResult, 'saved' | 'blockedReason' | 'blockedTaskIds' | 'structureRefusal'>;
+
+export type TaskRestoreOutcome =
+  | { status: 'success' | 'blocked' | 'missing-deleted-meta' | 'operation-failure' }
+  | { status: 'structure-recovery-rejected'; reason?: TrashRestoreRefusal };
 
 export type TaskOperationUiOwner = () => boolean;
 
@@ -175,8 +177,12 @@ export class TaskOperationTrashAdapterController {
   }
 
   async restoreTask(taskId: string, expectedOperationId?: string | null): Promise<boolean> {
+    return (await this.restoreTaskWithOutcome(taskId, expectedOperationId)).status === 'success';
+  }
+
+  async restoreTaskWithOutcome(taskId: string, expectedOperationId?: string | null): Promise<TaskRestoreOutcome> {
     if (this.options.blockLocalMutation('恢复任务')) {
-      return false;
+      return { status: 'blocked' };
     }
 
     this.markStructureEditing();
@@ -190,14 +196,17 @@ export class TaskOperationTrashAdapterController {
           reason: result.blockedReason,
           blockedTaskIds: [...(result.blockedTaskIds ?? [])],
         });
-        return false;
+        return { status: 'missing-deleted-meta' };
+      }
+      if (result.blockedReason === 'structure-recovery-rejected') {
+        return { status: result.blockedReason, reason: result.structureRefusal };
       }
 
       this.options.logger.warn('任务恢复本地持久化失败，未提交 UI 更新', { taskId });
-      return false;
+      return { status: 'operation-failure' };
     }
 
-    return true;
+    return { status: 'success' };
   }
 
   async emptyTrash(canPublishUi: TaskOperationUiOwner = () => true): Promise<boolean> {
