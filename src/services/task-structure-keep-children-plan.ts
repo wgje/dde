@@ -34,9 +34,29 @@ export interface TaskStructureKeepChildrenPlan {
   connectionIds: string[];
 }
 
+export interface TaskStructureRestoreConnectionState {
+  projectId: string;
+  source: string;
+  target: string;
+  title: string | null;
+  description: string | null;
+  updatedAt: string | null;
+  deletedAt: string | null;
+  identityVersion: 1 | 2 | null;
+}
+
 export interface TaskStructureRestoreConnection {
   id: string;
+  /**
+   * ABA tombstone used to validate the current local row. Full v3 rows set this
+   * to the server post-delete `post_deleted_at`; legacy v1/v2 rows keep the
+   * historical `pre_deleted_at` meaning.
+   */
   deletedAt: string | null;
+  /** Post-delete server state (`post_*`); present on full v3 rows. */
+  post?: TaskStructureRestoreConnectionState;
+  /** Pre-delete server state applied on restore (`pre_*`); present on full v3 rows. */
+  pre?: TaskStructureRestoreConnectionState;
 }
 
 export interface TaskStructureRestorePlan {

@@ -163,4 +163,30 @@ describe('task structure operation manifest adapter', () => {
     })).toBe(false);
     expect(deletedPost.deletedAt).toBe(localDeletedAt);
   });
+
+  it('maps full v3 connection pre/post snapshots and uses post_deleted_at as the ABA tombstone', () => {
+    const v3Connection = {
+      connection_id: connectionId.toUpperCase(),
+      pre_project_id: projectId.toUpperCase(), pre_source_id: rootId.toUpperCase(), pre_target_id: parentId.toUpperCase(),
+      pre_title: 'relation', pre_description: 'desc', pre_updated_at: '2026-12-06T00:00:00.000Z',
+      pre_deleted_at: null, pre_identity_version: 1,
+      post_project_id: projectId.toUpperCase(), post_source_id: rootId.toUpperCase(), post_target_id: parentId.toUpperCase(),
+      post_title: 'relation', post_description: 'desc', post_updated_at: postgresDeletedAt,
+      post_deleted_at: postgresDeletedAt, post_identity_version: 1,
+    };
+    const recovery = parseTaskStructureRecoveryManifest(
+      { status: 'ok', raw: manifestEnvelope({ connection_manifest: [v3Connection] }) },
+      projectId, parentId,
+    );
+    const connection = recovery.restorePlan.connections?.[0];
+    expect(connection?.deletedAt).toBe(postgresDeletedAt);
+    expect(connection?.post).toMatchObject({
+      deletedAt: postgresDeletedAt, updatedAt: postgresDeletedAt,
+      source: rootId.toUpperCase(), target: parentId.toUpperCase(), identityVersion: 1,
+    });
+    expect(connection?.pre).toMatchObject({
+      deletedAt: null, updatedAt: '2026-12-06T00:00:00.000Z',
+      source: rootId.toUpperCase(), target: parentId.toUpperCase(), identityVersion: 1,
+    });
+  });
 });

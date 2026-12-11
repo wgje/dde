@@ -136,6 +136,10 @@ describe('task structure restore application', () => {
     }],
     ['non-record localStructureRevisions', plan => ({ ...plan, localStructureRevisions: [] })],
     ['non-record connections', plan => ({ ...plan, connections: {} })],
+    ['connection snapshot missing its post-delete state', plan => ({
+      ...plan,
+      connections: [{ ...plan.connections![0], pre: {} }],
+    })],
     ...missingValueCases,
   ];
 
@@ -423,5 +427,38 @@ describe('task structure restore application', () => {
       ok: false, reason: 'external-connection-on-deleted-root', connectionIds: [externalConnection.id],
     });
     expect(JSON.stringify(withExternal)).toBe(before);
+  });
+
+  it('keeps a historical pre-delete tombstone tombstoned on restore', () => {
+    const { project, plan, rootId, childId, connectionId } = fixture();
+    const historical = '2026-12-06T00:00:00.000Z';
+    const v3Plan: TaskStructureRestorePlan = {
+      ...plan,
+      connections: [{
+        id: connectionId,
+        deletedAt,
+        post: { projectId: project.id, source: rootId, target: childId, title: 'keep me', description: 'keep this description', updatedAt: deletedAt, deletedAt, identityVersion: null },
+        pre: { projectId: project.id, source: rootId, target: childId, title: 'keep me', description: 'keep this description', updatedAt: historical, deletedAt: historical, identityVersion: null },
+      }],
+    };
+    const result = applyTaskStructureRestorePlanToProject({ project, plan: v3Plan, now: '2026-12-07T11:00:00.000Z' });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.project.connections.find(connection => connection.id === connectionId)?.deletedAt).toBe(historical);
+  });
+
+  it('refuses a restore when the local connection postimage diverged from the server snapshot', () => {
+    const { project, plan, rootId, childId, connectionId } = fixture();
+    const v3Plan: TaskStructureRestorePlan = {
+      ...plan,
+      connections: [{
+        id: connectionId,
+        deletedAt,
+        post: { projectId: project.id, source: rootId, target: childId, title: 'server title', description: 'keep this description', updatedAt: deletedAt, deletedAt, identityVersion: null },
+        pre: { projectId: project.id, source: rootId, target: childId, title: 'keep me', description: 'keep this description', updatedAt: '2026-12-06T00:00:00.000Z', deletedAt: null, identityVersion: null },
+      }],
+    };
+    const result = applyTaskStructureRestorePlanToProject({ project, plan: v3Plan, now: '2026-12-07T11:00:00.000Z' });
+    expect(result).toMatchObject({ ok: false, reason: 'connection-postimage-mismatch', connectionIds: [connectionId] });
   });
 });
