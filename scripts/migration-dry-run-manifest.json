@@ -238,6 +238,13 @@
       "reason": "Replaces the task-structure lifecycle guard in one transaction so a trusted definer INSERT ... ON CONFLICT for an existing live claimed child reaches the UPDATE path, while root, resurrection, deletion and direct-caller writes stay fenced.",
       "rollbackStrategy": "Rehearse the exact 20261211160000 guard preimage (body md5 2a6a8bc38106edf0cf6a8f1cfc64e105), the new postimage (4d53e224a4ff1bf6668d4cf292c30c00) and a rejected preimage on a task-owned synthetic Supabase sandbox. A pre-commit failure rolls back the replacement. After commit forward-correct by reapplying the 20261211160000 body; claims, receipts, ACLs and the trigger binding are not rewritten.",
       "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261212213000_widget_uninstall_settlement.sql",
+      "category": "explicit-transaction",
+      "reason": "Adds one service-role routine that locks the current Widget device before settling removal of one exact instance.",
+      "rollbackStrategy": "Rehearse apply and repeat in a synthetic database. Restore or disable the Widget uninstall Edge endpoint before removing the routine. Preserve the original instance tombstones and binding generations.",
+      "requiresDataSafetyExport": true
     }
   ]
 }

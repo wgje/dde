@@ -28,6 +28,9 @@ verify_jwt = false
 [functions.widget-focus-action]
 verify_jwt = false
 
+[functions.widget-uninstall]
+verify_jwt = false
+
 [api]
 enabled = true
 # Port to use for the API URL.

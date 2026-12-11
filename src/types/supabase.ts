@@ -2764,6 +2764,20 @@ export type Database = {
         }
         Returns: Json
       }
+      apply_widget_uninstall_instance: {
+        Args: {
+          p_binding_generation: number
+          p_device_id: string
+          p_host_instance_id: string
+          p_installation_id: string
+          p_instance_id: string
+          p_platform: string
+          p_secret_hash: string
+          p_token_hash: string
+          p_user_id: string
+        }
+        Returns: Json
+      }
       archive_old_task_change_audit: {
         Args: { p_retention?: string }
         Returns: number

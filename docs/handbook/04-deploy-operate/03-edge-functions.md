@@ -12,6 +12,7 @@ source_paths:
   - supabase/functions/_shared/widget-common.ts
   - supabase/functions/_shared/widget-fcm.ts
   - supabase/functions/widget-register/index.ts
+  - supabase/functions/widget-uninstall/index.ts
   - supabase/functions/widget-summary/index.ts
   - supabase/functions/widget-notify/index.ts
   - supabase/functions/widget-focus-action/index.ts
@@ -68,6 +69,7 @@ NanoFlow 当前真正需要运维的 Edge Functions 分成四组：语音转写�
 | --- | --- | --- |
 | `transcribe` | `verify_jwt = false` | 必须有 `Authorization: Bearer <user-jwt>`；函数内用 service-role client 调 `auth.getUser()` 校验 |
 | `widget-register` | `verify_jwt = false` | 必须有用户 JWT；失败返回 `401 AUTH_REQUIRED` |
+| `widget-uninstall` | `verify_jwt = false` | 校验 widget token、设备密钥、当前代际及精确实例。重复移除请求保留首次移除时间 |
 | `widget-summary` | `verify_jwt = false` | 必须有 widget bearer token；失败时不仅看 HTTP 状态，还要看 `trustState` 和 `degradedReasons` |
 | `widget-focus-action` / `widget-black-box-action` | `verify_jwt = false` | 必须有 widget bearer token，并校验 `token_hash` / `secret_hash` / `binding_generation` / `expires_at` |
 | `widget-notify` | `verify_jwt = false` | 二选一：标准 webhook 签名头 + `WIDGET_NOTIFY_WEBHOOK_SECRET`，或用户 JWT + `directNotify: true` 请求体 |
@@ -155,6 +157,8 @@ npm run supabase:status
 ```bash
 node scripts/supabase-cli.cjs functions deploy transcribe
 node scripts/supabase-cli.cjs functions deploy widget-register
+# 先部署并核对 apply_widget_uninstall_instance RPC，再发布原生 APK。
+node scripts/supabase-cli.cjs functions deploy widget-uninstall
 node scripts/supabase-cli.cjs functions deploy widget-summary
 node scripts/supabase-cli.cjs functions deploy widget-notify
 node scripts/supabase-cli.cjs functions deploy widget-focus-action
