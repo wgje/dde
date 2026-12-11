@@ -748,7 +748,8 @@ describe('task completed_at SQL scanner', () => {
     expect(() => assertNoProceduralTargetDdl(`${first}\n${second}\nSELECT public.parity_a();`)).not.toThrow();
   });
 });
-describe('task completed_at fresh-init parity', () => {
+// Full postimage and ACL replay scan the complete bootstrap SQL.
+describe('task completed_at fresh-init parity', { timeout: 10_000 }, () => {
   const mutationBase = read(initPath);
   const mutationBaseRoles = replayExecuteRoles([mutationBase]);
 
@@ -839,9 +840,8 @@ describe('task completed_at fresh-init parity', () => {
     ['later constraint trigger DDL', (sql: string) => `${sql}\nCREATE CONSTRAINT TRIGGER set_task_completed_at AFTER INSERT ON public.tasks FOR EACH ROW EXECUTE FUNCTION public.decoy();`, /Trigger lifecycle drift/],
     ['wrong final EXECUTE role set', (sql: string) => replaceAfterFinalMarker(sql, 'GRANT EXECUTE ON FUNCTION public.set_task_completed_at() TO "service_role";', 'GRANT EXECUTE ON FUNCTION public.set_task_completed_at() TO "authenticated";'), /Effective EXECUTE role drift/],
   ])('rejects %s', (_label, mutate, reason) => {
-    // Each case replays the complete init SQL and the effective ACL history.
     expect(() => assertParity(mutate(mutationBase), mutationBaseRoles)).toThrow(reason);
-  }, 10000);
+  });
 
   it('clears inherited default grant options and rejects the same defaults without the terminal reset', () => {
     const init = read(initPath);
