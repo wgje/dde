@@ -95,7 +95,7 @@ export class DemoFlowDetailPreviewComponent implements AfterViewInit {
     if (value.includes('content-')) this.memory.message.set('');
     if (value.startsWith('detail-actions-') || value.startsWith('detail-drag-')) this.memory.patch(this.memory.task().id, {
       title: '核心逻辑实现', content: '交付核心业务逻辑。\n- [ ] 编写单元测试', attentionMeta: undefined,
-      expected_minutes: undefined, wait_minutes: undefined, cognitive_load: undefined,
+      expected_minutes: undefined, wait_minutes: undefined, cognitive_load: value.startsWith('detail-actions-') ? 'low' : undefined,
     });
     this.uiState.isMobile.set(value.endsWith('mobile'));
     this.uiState.isFlowDetailOpen.set(!value.includes('navigation-collapsed'));
