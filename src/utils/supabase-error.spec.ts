@@ -316,6 +316,7 @@ describe('supabase-error', () => {
     it.each([
       ['40P01', 'deadlock detected'],
       ['40001', 'could not serialize access due to concurrent update'],
+      ['55P03', 'lock not available'],
     ])('classifies aborted transaction SQLSTATE %s as retryable', (code, message) => {
       const result = supabaseErrorToError({ code, message });
 

@@ -2,6 +2,8 @@
 // preserve the existing table columns and RPC argument/return signatures below.
 // Candidate SQL is rehearsed locally; this is not generated-from-production parity.
 // Policy-only manifest initPlan follow-up changes no table fields or RPC signatures.
+// The 20261211160000 retention recheck adds only a private nanoflow_internal helper.
+// The public schema and RPC signatures below are unchanged.
 export type Json =
   | string
   | number

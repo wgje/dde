@@ -14,18 +14,30 @@ function harness(initial: QueuedAction[]) {
   let queue = initial; let owner = 'owner-a'; let generation = 1;
   const failClosed = vi.fn(); const publish = vi.fn(); const notify = vi.fn();
   const stage = vi.fn(async (value: QueuedAction, reason: string): Promise<DeadLetterItem | null> => ({ action: value, reason, failedAt: '2026-12-06T00:00:00Z' }));
+  const moveToDeadLetter = vi.fn(); const scheduleRetry = vi.fn();
   const persist = vi.fn(async (_owner: string, update: (queue: QueuedAction[]) => QueuedAction[]) => { queue = update(queue); return queue; });
   const controller = new ActionQueueRetrySettlementController({
     logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }, toast: { error: vi.fn() },
-    updatePendingActions: vi.fn(), saveQueueToStorage: vi.fn(), moveToDeadLetter: vi.fn(), scheduleRetry: vi.fn(), getActionLabel: () => 'task',
+    updatePendingActions: vi.fn(), saveQueueToStorage: vi.fn(), moveToDeadLetter, scheduleRetry, getActionLabel: () => 'task',
     captureCurrentOwnerStorageFence: () => { const captured = generation; return () => captured === generation; }, getCurrentOwnerUserId: () => owner, persistQueueMutationForOwner: persist, applyPersistedQueue: publish,
     stageDeadLetter: stage, restoreTerminalTargetPending: vi.fn(async () => {}),
     notifyDeadLetterMoved: notify, failClosed,
   });
-  return { controller, stage, persist, failClosed, publish, notify, queue: () => queue,
+  return { controller, stage, persist, failClosed, publish, notify, moveToDeadLetter, scheduleRetry, queue: () => queue,
     setQueue: (next: QueuedAction[]) => { queue = next; }, setOwner: (next: string) => { owner = next; generation++; } };
 }
 const terminal = 'permission denied';
+describe('database transaction retry budget', () => {
+  it.each(['40001', '40P01', '55P03'])('defers SQLSTATE %s at the retry limit', code => {
+    const original = { ...action(), retryCount: 5 };
+    const h = harness([original]);
+
+    expect(h.controller.handleRetry(original, { code, message: 'transaction aborted' })).toBe('retry');
+    expect(h.moveToDeadLetter).not.toHaveBeenCalled();
+    expect(h.scheduleRetry).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('current-owner durable failure settlement', () => {
   it('awaits a durable dead-letter acknowledgement and preserves pending on failure', async () => {
     const original = action(); const h = harness([original]);

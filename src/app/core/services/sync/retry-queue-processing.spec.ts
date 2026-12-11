@@ -25,6 +25,13 @@ describe('retry queue processing helpers', () => {
     expect(isRetryQueueServerPressureError(
       Object.assign(new Error('设备处于离线状态'), { errorType: 'OfflineError' }),
     )).toBe(true);
+    expect(isRetryQueueServerPressureError({ code: '40001', message: 'transaction aborted' })).toBe(true);
+    expect(isRetryQueueServerPressureError({ code: '40P01', message: 'deadlock detected' })).toBe(true);
+    expect(isRetryQueueServerPressureError({ code: '55P03', message: 'lock not available' })).toBe(true);
+    expect(isRetryQueueServerPressureError(
+      Object.assign(new Error('transaction aborted'), { errorType: 'DatabaseTransactionRetryableError' }),
+    )).toBe(true);
+    expect(isRetryQueueServerPressureError({ code: '40001', message: 'aborted', details: { retryable: false } })).toBe(false);
     // 业务拒绝不得混入延后通道
     expect(isRetryQueueServerPressureError(
       Object.assign(new Error('version conflict'), { errorType: 'VersionConflictError' }),

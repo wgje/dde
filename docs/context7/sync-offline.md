@@ -60,6 +60,7 @@ Important concepts:
 - direct project upsert with remote freshness checks
 - tombstone loading and retention
 - RetryQueue for failed writes
+- Recognized PostgreSQL transaction aborts (`40001`, `40P01`, `55P03`) defer ActionQueue and RetryQueue with the original operation identity and retry budget.
 - polling instead of default Realtime
 
 Relevant config:

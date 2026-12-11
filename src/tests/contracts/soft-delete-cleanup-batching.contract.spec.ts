@@ -139,6 +139,17 @@ describe('soft-delete physical cleanup batching', () => {
   it('ships bounded tombstone-first task and connection cleanup functions', () => {
     expectBoundedSoftDeleteCleanup(read(migrationPath));
   });
+  it.each([initPath, 'supabase/migrations/20261211160000_task_structure_lifecycle_claims.sql'])(
+    'rechecks connection retention after acquiring the project lock in %s',
+    (file) => {
+      const sql = read(file);
+      const cleanup = functionDefinition(sql, 'create or replace function public.cleanup_old_deleted_connections()');
+      expect(cleanup).toContain('locked_connections as materialized ( select connection_id, project_id from expired_connections where nanoflow_internal.try_task_structure_project_shared_lock(project_id) ), eligible_connections as materialized ( select connection_id, project_id from locked_connections where not nanoflow_internal.has_connection_retention_claim(project_id, connection_id) )');
+      const normalized = normalize(sql);
+      expect(normalized).toContain('returns boolean language plpgsql volatile security invoker set search_path = pg_catalog as $claim$');
+      expect(normalized).toContain('revoke all on function nanoflow_internal.has_connection_retention_claim(uuid, uuid) from public, anon, authenticated, service_role;');
+    },
+  );
 
   it('keeps fresh-init aligned with the stable retention indexes', () => {
     const sql = read(initPath);

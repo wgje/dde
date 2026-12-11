@@ -568,7 +568,9 @@ deleted 排除和 anon 无 EXECUTE；生产 DDL 之后仍需回读版本和 boun
 
 ### 数据库逻辑链修复与恢复（2026-12-01）
 
-同步遇到 `reconciliation-pending` 时保留原 operation ID、正文、队列和审计。Routine、日常完成与偏好设置延后处理此状态，不因普通预算耗尽移入会过期的终态。旧回执身份无法证明时，先导出诊断包对账，不清日志、不改 ID 重发、不宣告成功。
+同步遇到 `reconciliation-pending` 时保留原 operation ID、正文、队列和审计。Routine、日常完成与偏好设置延后处理此状态，不因普通预算耗尽移入会过期的终态。
+
+同步写入遇到 PostgreSQL `40001`、`40P01` 或 `55P03` 时，事务已经回滚。客户端保留原 operation ID，把操作按服务压力延后并保留普通重试预算；不要换 ID、清队列或把这类错误当业务失败。旧回执身份无法证明时，先导出诊断包对账，不清日志、不改 ID 重发、不宣告成功。
 
 附件清理只有扫描、CAS、Storage 和 checkpoint 均完成才返回 HTTP 200；部分失败返回 500，配置或 checkpoint 缺失返回 503。失败 outbox 作业达到 10 次后进入死信。维护人员通过 service-role `inspect_attachment_cleanup_dead_letters` 分页检查，再用客户端生成的 recovery UUID、精确路径、当前 updated_at 与原因调用 `requeue_attachment_cleanup_dead_letter`。旧基线返回 conflict；同 UUID 重试返回原结果；改变意图失败。审计表保留旧次数和错误，作业完成后仍可导出。恢复队列不会恢复已退休路径。
 

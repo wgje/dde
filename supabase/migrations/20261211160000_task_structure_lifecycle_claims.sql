@@ -1929,6 +1929,23 @@ BEGIN
 END;
 $$;
 
+-- Query after the project lock using a fresh READ COMMITTED snapshot.
+CREATE OR REPLACE FUNCTION nanoflow_internal.has_connection_retention_claim(
+  p_project_id uuid, p_connection_id uuid
+) RETURNS boolean
+LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_catalog
+AS $claim$
+BEGIN
+  RETURN EXISTS (
+    SELECT 1 FROM public.task_structure_lifecycle_claims c
+    WHERE c.entity_type = 'connection' AND c.entity_id = p_connection_id
+      AND c.project_id = p_project_id
+  );
+END;
+$claim$;
+REVOKE ALL ON FUNCTION nanoflow_internal.has_connection_retention_claim(uuid, uuid)
+  FROM PUBLIC, anon, authenticated, service_role;
+
 CREATE OR REPLACE FUNCTION public.cleanup_old_deleted_connections()
 RETURNS integer
 LANGUAGE plpgsql
@@ -1953,10 +1970,15 @@ BEGIN
     LIMIT v_batch_size
     FOR UPDATE OF connections SKIP LOCKED
   ),
-  eligible_connections AS MATERIALIZED (
+  locked_connections AS MATERIALIZED (
     SELECT connection_id, project_id
     FROM expired_connections
     WHERE nanoflow_internal.try_task_structure_project_shared_lock(project_id)
+  ),
+  eligible_connections AS MATERIALIZED (
+    SELECT connection_id, project_id
+    FROM locked_connections
+    WHERE NOT nanoflow_internal.has_connection_retention_claim(project_id, connection_id)
   ),
   connection_tombstone_rows AS (
     INSERT INTO public.connection_tombstones (

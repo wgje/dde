@@ -1,4 +1,5 @@
 import { extractErrorMessage } from '../utils/result';
+import { isDatabaseTransactionRetrySqlState } from '../utils/supabase-error';
 import type { QueueRetryError } from './action-queue-storage.service';
 
 export type DeferredActionQueueRetry = {
@@ -37,13 +38,27 @@ export function getProcessorRetryError(result: ActionQueueProcessorResult): Queu
 
 export function toActionQueueRetryError(error: unknown): QueueRetryError {
   if (error && typeof error === 'object') {
-    const maybeError = error as { code?: unknown; message?: unknown; details?: unknown };
+    const maybeError = error as { code?: unknown; message?: unknown; details?: unknown; errorType?: unknown; isRetryable?: unknown };
+    const code = typeof maybeError.code === 'string' || typeof maybeError.code === 'number'
+      ? String(maybeError.code)
+      : undefined;
+    const errorType = typeof maybeError.errorType === 'string' ? maybeError.errorType : undefined;
+    const isRetryable = typeof maybeError.isRetryable === 'boolean' ? maybeError.isRetryable : undefined;
+    const details = maybeError.details && typeof maybeError.details === 'object'
+      ? maybeError.details as Record<string, unknown>
+      : undefined;
+    const sqlState = typeof code === 'string' && isDatabaseTransactionRetrySqlState(code)
+      ? code.toUpperCase()
+      : undefined;
+    const hasEvidence = errorType !== undefined || sqlState !== undefined || isRetryable !== undefined;
+    const mergedDetails = hasEvidence
+      ? { ...(details ?? {}), ...(errorType ? { errorType } : {}), ...(sqlState ? { sqlState } : {}),
+        ...(isRetryable !== undefined ? { isRetryable } : {}) }
+      : details;
     return {
-      code: typeof maybeError.code === 'string' ? maybeError.code : undefined,
+      code,
       message: extractErrorMessage(error),
-      details: maybeError.details && typeof maybeError.details === 'object'
-        ? maybeError.details as Record<string, unknown>
-        : undefined,
+      details: mergedDetails,
     };
   }
 
