@@ -2,10 +2,11 @@ import { DemoWorkspaceService } from '../../../services/demo-workspace.service';
 import { DockEngineService } from '../../../services/dock-engine.service';
 import { BlackBoxService } from '../../../services/black-box.service';
 import { LocalBackupService } from '../../../services/local-backup.service';
-import { signal } from '@angular/core';
+import { signal, type WritableSignal } from '@angular/core';
 import { Subject } from 'rxjs';
 import { describe, expect, it, vi } from 'vitest';
 
+import type { DockFocusChromePhase } from '../../../utils/dock-focus-phase';
 import {
   createProjectShellControllerGraphFromContext,
 } from './project-shell-controller-graph.factory';
@@ -32,6 +33,9 @@ function createContext(): ProjectShellGraphContext {
       focusChromePhase: signal('idle'),
       focusMode: signal(false),
       focusScrimOn: signal(false),
+    },
+    focusLeader: {
+      isReadOnlyFollower: signal(false),
     },
     flowCommand: {
       centerOnNode: vi.fn(),
@@ -81,15 +85,36 @@ describe('createProjectShellControllerGraphFromContext', () => {
 
     expect(graph.template.uiState).toBe(context.uiState);
     expect(graph.template.projectState).toBe(context.projectState);
-    expect(graph.template.dockTakeoverPhase).toBe(
-      context.dockEngine.focusChromePhase,
-    );
+    expect(graph.template.dockTakeoverPhase()).toBe('idle');
     expect(graph.template.flowIntentActivated()).toBe(false);
 
     graph.controllers.viewActions.switchToFlow();
 
     expect(graph.template.flowIntentActivated()).toBe(true);
     expect(context.uiState.activeView()).toBe('flow');
+  });
+
+  it('keeps a read-only follower main content interactive while the local leader is taken over', () => {
+    const context = createContext();
+    const graph = createProjectShellControllerGraphFromContext(context);
+    const phase = context.dockEngine.focusChromePhase as unknown as WritableSignal<DockFocusChromePhase>;
+    const follower = context.focusLeader.isReadOnlyFollower as unknown as WritableSignal<boolean>;
+
+    (context.dockEngine.focusMode as unknown as WritableSignal<boolean>).set(true);
+    (context.dockEngine.focusScrimOn as unknown as WritableSignal<boolean>).set(true);
+    phase.set('focused');
+
+    expect(graph.template.dockTakeoverMainNonInteractive()).toBe(true);
+    expect(graph.template.dockTakeoverMainOpacity()).toBe(0.5);
+
+    follower.set(true);
+
+    expect(graph.template.dockTakeoverPhase()).toBe('idle');
+    expect(graph.template.dockTakeoverMainNonInteractive()).toBe(false);
+    expect(graph.template.dockTakeoverMainHidden()).toBe(false);
+    expect(graph.template.dockTakeoverMainOpacity()).toBe(1);
+    expect(graph.template.dockTakeoverMainFilter()).toBe('none');
+    expect(graph.template.dockTakeoverMainTransform()).toBe('translateY(0) scale(1)');
   });
 
   it('provides the lifecycle and template-facing controllers as one graph', () => {

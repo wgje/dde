@@ -98,6 +98,14 @@ const consoleMotion = PARKING_CONFIG.MOTION.console;
       transform-origin: top right;
     }
 
+    /* 只读跟随 / 过渡相位：卡片只显示。父层 pointer-events:none 不会压住子元素
+       显式声明的 auto，所以这里必须显式把卡片及其子树一起透传。 */
+    :host(.pointer-events-none) .console-card,
+    :host(.pointer-events-none) .console-card.depth-card,
+    :host(.pointer-events-none) .console-card * {
+      pointer-events: none;
+    }
+
     .console-card.depth-card:hover,
     .console-card.depth-card:focus-visible {
       box-shadow:
