@@ -21,6 +21,7 @@ import {
 } from './supabase-fetch-request.helpers';
 import {
   createBrowserNetworkSuspendedError,
+  getRemainingBrowserNetworkResumeDelayMs,
   isBrowserNetworkSuspendedError,
   isBrowserNetworkSuspendedWindow,
 } from '../utils/browser-network-suspension';
@@ -78,6 +79,11 @@ export class SupabaseClientService {
   private readonly MAX_FETCH_GATEWAY_RETRIES = 2; // 最多额外重试 2 次（总共 3 次请求）
   private readonly FETCH_GATEWAY_RETRY_BASE_MS = 300; // 指数退避基数：300ms → 600ms
   private readonly FETCH_GATEWAY_RETRY_JITTER_MS = 150; // 抖动上限，避免雷鸣群效应
+  // 显式认证操作等待浏览器网络恢复宽限窗时多留的余量，确保窗口真正结束
+  private readonly EXPLICIT_AUTH_RESUME_MARGIN_MS = 50;
+  private readonly EXPLICIT_AUTH_PROBE_TIMEOUT_MS = 5_000;
+  // Covers the maximum resume wait, probe, and the client fetch deadline.
+  private readonly EXPLICIT_AUTH_PUBLICATION_BARRIER_RESERVE_MS = 15_000;
 
   private reachabilityProbePromise: Promise<boolean> | null = null;
   private readonly connectivityListeners = new Set<SupabaseConnectivityListener>();
@@ -478,11 +484,41 @@ export class SupabaseClientService {
   signOut(): Promise<void> {
     return this.clientAsync().then(client => {
       if (!client) return;
-      const operation = client.auth.signOut().then(result => {
+      // Fence candidate publication during both the resume wait and revocation.
+      const operation = (async () => {
+        await this.awaitExplicitAuthResumeWindow();
+        if (this.isOfflineMode()
+          && (typeof navigator === 'undefined' || navigator.onLine !== false)
+          && (typeof document === 'undefined' || document.visibilityState === 'visible')) {
+          const reachable = await this.probeReachability({
+            force: true,
+            timeoutMs: this.EXPLICIT_AUTH_PROBE_TIMEOUT_MS,
+          });
+          if (!reachable) throw new DOMException('Device is offline', 'NetworkError');
+        }
+        const result = await client.auth.signOut();
         if (result?.error) throw result.error;
-      });
-      this.authClientLifecycle.holdPublicationUntil(operation, SUPABASE_CLIENT_FETCH_MAX_MS);
+      })();
+      this.authClientLifecycle.holdPublicationUntil(
+        operation,
+        SUPABASE_CLIENT_FETCH_MAX_MS + this.EXPLICIT_AUTH_PUBLICATION_BARRIER_RESERVE_MS,
+      );
       return operation;
+    });
+  }
+
+  /**
+   * 显式登出是用户主动操作：页面刚恢复可见/联网时，浏览器网络宽限窗会在请求
+   * 真正发出前就合成错误拒绝。等宽限窗结束后再发起这一次登出请求。
+   * 真正离线或页面不可见时不等待，保留原有的快速失败语义。
+   */
+  private async awaitExplicitAuthResumeWindow(): Promise<void> {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+    const remainingMs = getRemainingBrowserNetworkResumeDelayMs();
+    if (remainingMs <= 0) return;
+    await new Promise<void>(resolve => {
+      setTimeout(resolve, remainingMs + this.EXPLICIT_AUTH_RESUME_MARGIN_MS);
     });
   }
   private async supabaseFetch(

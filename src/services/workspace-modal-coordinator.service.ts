@@ -252,7 +252,7 @@ export class WorkspaceModalCoordinatorService {
 
   // ── Login ──────────────────────────────────────────────────────────
 
-  async openLoginModal(): Promise<void> {
+  async openLoginModal(options?: { initialEmail?: string | null }): Promise<void> {
     if (this._loginModalRef) {
       this.toast.info('登录窗口已打开', '请先完成当前登录流程');
       return;
@@ -264,6 +264,7 @@ export class WorkspaceModalCoordinatorService {
       const component = await this.modalLoader.loadLoginModal();
       this._loginModalRef = this.dynamicModal.open(component, {
         inputs: {
+          initialEmail: options?.initialEmail ?? null,
           authError: this.authCoord.authError(),
           isLoading: this.authCoord.isAuthLoading(),
           resetPasswordSent: this.authCoord.resetPasswordSent()

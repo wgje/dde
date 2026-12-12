@@ -138,6 +138,18 @@ Mobile sync highlights:
 - `MOBILE_SYNC_CONFIG.DISABLE_ATTACHMENT_SYNC_ON_CELLULAR = true`
 - `MOBILE_SYNC_CONFIG.DISABLE_AUTO_SYNC_ON_LOW_QUALITY = true`
 
+### Browser suspension recovery window
+
+`isBrowserNetworkSuspendedError()` only treats genuine browser evidence
+(`ERR_NETWORK_IO_SUSPENDED` in an error object's message) as a reason to arm the
+bounded resume grace window. Each genuine error object arms at most once, so
+re-classifying the same error cannot slide the deadline. Message-only or serialized
+suspension values still classify as suspended but do not arm. Errors created locally
+by `createBrowserNetworkSuspendedError()` are a consequence of an already-armed
+window or offline mode; re-classifying them must not extend the window. Otherwise
+retry and classification loops keep deferring the connectivity probe and offline mode
+never recovers. Hidden pages stay suspended regardless of the error grace, and
+`visibilitychange`/`online`/`pageshow` arm their own bounded grace.
 ## Field Selection Rule
 
 Supabase task reads must include `content`. Current task field selectors also include attachments, tags, priority, due dates, planning fields, `parking_meta`, and `attention_meta`.
@@ -313,3 +325,7 @@ A structural plan must contain the complete supported version, kind, project/roo
 A delete-only write without its frozen entity row keeps its original delete direction and CAS baseline. An active hydrated row alone is not evidence to turn that delete into an upsert. For tasks with equal structural revisions and equal structure, newer timestamps can establish authority for content and Dock fields; equal revisions with conflicting structure remain ambiguous. Rebase comparison and derived operation identity cover every serialized task field, including expected/cognitive/wait values and recovery metadata, so changed payloads cannot reuse an old operation key. The original queued action remains exportable and inspectable.
 
 If an invalid structural action stays pending, its project's mirrors intentionally stay deferred. Export the original action and recovery diagnostics, identify its operation/owner/project, and resolve or retry the structural operation through the recovery flow. Do not clear the queue, replace its operation ID, fabricate a baseline, or silently release the fence to make synchronization look successful.
+
+### Deterministic snapshot timeout regression (2026-12-13)
+
+The no-event IndexedDB-open regression keeps two simultaneous snapshot saves and asserts both reject when localStorage also fails. Snapshot encoding uses real asynchronous Web Crypto; fake-clock advancement must wait for both writers to reach the open boundary before advancing their deadlines. The test gates on observed open attempts (or an already settled writer), retains the bounded deadline loop and unchanged rejection/audit assertions. This changes test scheduling only, not persistence or timeout behavior. A synthetic delayed digest reproduces the old race and passes with the gate.

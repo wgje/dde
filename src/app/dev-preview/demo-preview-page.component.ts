@@ -80,6 +80,13 @@ export class DemoPreviewPageComponent {
   readonly state = input('');
   readonly scenario = computed(() => resolveDemoPreviewScenario(this.widget(), this.state()));
   constructor() {
-    afterNextRender(() => { document.getElementById('initial-loader')?.remove(); });
+    afterNextRender(() => {
+      document.getElementById('initial-loader')?.remove();
+      // The shared launch-loader watchdog otherwise keeps polling and, at 25s, performs
+      // an ngsw-bypass reload that destroys in-memory dev-preview state (e.g. an open modal).
+      // A rendered preview is ready; signal the same contract the real shell uses.
+      window.__NANOFLOW_BOOT_STAGE__ = 'ready';
+      window.dispatchEvent(new CustomEvent('nanoflow:boot-stage', { detail: { stage: 'ready' } }));
+    });
   }
 }

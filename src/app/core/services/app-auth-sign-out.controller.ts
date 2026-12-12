@@ -106,7 +106,7 @@ export class AppAuthSignOutController {
     try {
       return await this.options.signOutRemoteSession();
     } catch (error) {
-      const notice = getSupabaseSignOutFailureNotice();
+      const notice = getSupabaseSignOutFailureNotice(error);
       this.options.logError(notice.logMessage, error);
       this.options.showError(notice.toastTitle, notice.toastMessage);
       return false;

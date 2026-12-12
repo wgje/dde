@@ -147,3 +147,10 @@ Widget credential requests require a valid hosted Supabase origin pinned in Buil
 
 Android browser and TWA bootstrap callback navigation waits for an explicit user gesture. Dispatch alone does not prove navigation succeeded: the in-memory callback stays available for retry or intent fallback until explicit dismissal or document teardown. It is not persisted as a token-bearing URL.
 Chrome reference checked through Context7 on 2026-12-13: https://developer.chrome.com/docs/android/intents states that Chrome does not launch external applications for Intent URIs initiated without a user gesture. The TWA callback uses a synchronous user action for both custom-scheme and intent fallback paths; timers are not a replacement for that gesture.
+Session-expired sidebar relogin initializes relogin mode and opens the existing LoginModal through the modal coordinator. Only the current session email is prefilled; no credential is read or submitted, and local tasks remain untouched. The login modal applies `initialEmail` once, so a user edit is never overwritten.
+
+## Explicit signout recovery and publication fence (2026-12-13)
+
+`SupabaseClientService.signOut()` holds client publication immediately over the entire operation: browser resume grace, an optional five-second reachability probe for a stale offline flag, and remote session revocation. The publication deadline includes the 120-second fetch ceiling plus a 15-second reserve for the preflight work. A failed probe rejects before `auth.signOut()`; it does not clear the local session or wake background sync recovery. The existing signout scope is unchanged.
+
+User notices classify listener readiness, suspended or failed network requests, server failures and invalid sessions without displaying raw transport messages. An ambiguous response does not justify promising that remote revocation did not happen. Pending local queue evidence remains preserved and must be reconciled independently of successful session signout.

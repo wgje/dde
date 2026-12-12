@@ -146,6 +146,16 @@ describe('WorkspaceShellActionsController', () => {
     expect(source).not.toContain('this.options.signOutController.');
   });
 
+  it('opens the login dialog when relogin is requested from the sidebar', async () => {
+    const { controller, options } = createController();
+
+    controller.startRelogin();
+    await Promise.resolve();
+
+    expect(options.authCoord.startRelogin).toHaveBeenCalledTimes(1);
+    expect(options.modalCoord.openLoginModal).toHaveBeenCalledTimes(1);
+  });
+
   it('opens a project and checks the mobile focus gate', () => {
     const { controller, options } = createController();
 

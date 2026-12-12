@@ -30,6 +30,9 @@ function createController(
     signOutController: {
       signOut: vi.fn().mockResolvedValue(undefined),
     },
+    modalCoord: {
+      openLoginModal: vi.fn().mockResolvedValue(undefined),
+    },
     ...overrides,
   };
 
@@ -63,8 +66,36 @@ describe('WorkspaceShellAuthActionsController', () => {
     expect(options.authCoord.switchToLogin).toHaveBeenCalledTimes(1);
     expect(options.authCoord.switchToResetPassword).toHaveBeenCalledTimes(1);
     expect(options.authCoord.startRelogin).toHaveBeenCalledTimes(1);
+    expect(options.modalCoord.openLoginModal).toHaveBeenCalledWith({ initialEmail: null });
     expect(options.authCoord.handleMigrationComplete).toHaveBeenCalledTimes(1);
     expect(options.authCoord.closeMigrationModal).toHaveBeenCalledTimes(1);
+  });
+
+  it('prefills only the current session email when opening the relogin dialog', () => {
+    const { controller, options } = createController();
+    options.authCoord.sessionEmail = () => 'owner@example.com';
+
+    controller.startRelogin();
+
+    expect(options.modalCoord.openLoginModal).toHaveBeenCalledWith({
+      initialEmail: 'owner@example.com',
+    });
+  });
+
+  it('opens the login dialog after initializing relogin state', async () => {
+    const order: string[] = [];
+    const { controller, options } = createController();
+    options.authCoord.startRelogin = vi.fn(() => {
+      order.push('relogin');
+    });
+    options.modalCoord.openLoginModal = vi.fn(async () => {
+      order.push('modal');
+    });
+
+    controller.startRelogin();
+    await Promise.resolve();
+
+    expect(order).toEqual(['relogin', 'modal']);
   });
 
   it('forwards modal auth submissions to the auth modal delegate', async () => {

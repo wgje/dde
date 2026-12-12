@@ -407,6 +407,7 @@ export class AppAuthCoordinatorService {
     this.coldBootSilent = false;
   }
 
+  // eslint-disable-next-line max-lines-per-function -- login submission fences and session restoration are one ordered flow
   async handleLogin(
     event?: Event,
     opts?: { closeSettings?: boolean; skipPostAuthNavigation?: boolean; onOutcome?: (authenticated: boolean) => void },
@@ -446,6 +447,7 @@ export class AppAuthCoordinatorService {
         submissionGeneration,
         loginOptions,
       );
+      this.publishSyncSessionRestoredAfterLogin(authenticated, userId, previousUserIdHint, submissionGeneration);
     } catch (e: unknown) {
       if (this.isAuthSubmissionCurrent(submissionGeneration)) {
         this.authError.set(getAuthFlowErrorMessage(e));
@@ -542,6 +544,24 @@ export class AppAuthCoordinatorService {
         this.isAuthLoading.set(false);
       }
     }
+  }
+
+  /**
+   * 云登录可能只清了 AuthService 的过期标记，而同步层仍保留 sessionExpired；
+   * 成功登录后复用既有恢复事件统一清理暂停原因、终止失效与重试回路。
+   */
+  private publishSyncSessionRestoredAfterLogin(
+    authenticated: boolean,
+    userId: string,
+    previousUserIdHint: string | null,
+    submissionGeneration: number,
+  ): void {
+    if (!authenticated
+      || !this.isAuthSubmissionCurrent(submissionGeneration, [previousUserIdHint, userId])
+      || !this.syncState.isSessionExpired()) {
+      return;
+    }
+    this.eventBus.publishSessionRestored(userId, 'AppAuthCoordinator.login');
   }
 
   private finishSuccessfulLogin(

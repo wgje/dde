@@ -298,3 +298,34 @@ describe('LoginModalComponent', () => {
     });
   });
 });
+
+describe('LoginModalComponent initialEmail prefill', () => {
+  afterEach(() => {
+    TestBed.resetTestingModule();
+  });
+
+  it('prefills the email from the relogin input', () => {
+    TestBed.configureTestingModule({ imports: [LoginModalComponent] });
+    const fixture = TestBed.createComponent(LoginModalComponent);
+    fixture.componentRef.setInput('initialEmail', 'owner@example.com');
+    fixture.detectChanges();
+    expect(fixture.componentInstance.email()).toBe('owner@example.com');
+  });
+
+  it('keeps an empty email when no relogin input is provided', () => {
+    TestBed.configureTestingModule({ imports: [LoginModalComponent] });
+    const fixture = TestBed.createComponent(LoginModalComponent);
+    fixture.detectChanges();
+    expect(fixture.componentInstance.email()).toBe('');
+  });
+
+  it('does not overwrite a user edit after the first prefill', () => {
+    TestBed.configureTestingModule({ imports: [LoginModalComponent] });
+    const fixture = TestBed.createComponent(LoginModalComponent);
+    fixture.componentRef.setInput('initialEmail', 'owner@example.com');
+    fixture.detectChanges();
+    fixture.componentInstance.email.set('typed@example.com');
+    fixture.detectChanges();
+    expect(fixture.componentInstance.email()).toBe('typed@example.com');
+  });
+});

@@ -26,4 +26,28 @@ describe('development Dock preview routes', () => {
     expect(!!fixture.nativeElement.querySelector('[data-testid="dock-v3-mobile-task-drawer"]')).toBe(state === 'mobile-open');
     fixture.destroy();
   });
+
+  it('signals boot ready so the launch loader watchdog stops instead of bypass-reloading a live preview', async () => {
+    const loader = document.createElement('div');
+    loader.id = 'initial-loader';
+    document.body.appendChild(loader);
+    const stages: Array<string | undefined> = [];
+    const onStage = (event: Event) => stages.push((event as CustomEvent<{ stage?: string }>).detail?.stage);
+    window.addEventListener('nanoflow:boot-stage', onStage);
+    try {
+      await TestBed.configureTestingModule({ imports: [DemoPreviewPageComponent] }).compileComponents();
+      const fixture = TestBed.createComponent(DemoPreviewPageComponent);
+      fixture.detectChanges();
+      TestBed.flushEffects();
+      fixture.detectChanges();
+
+      expect(stages).toContain('ready');
+      expect(window.__NANOFLOW_BOOT_STAGE__).toBe('ready');
+      expect(document.getElementById('initial-loader')).toBeNull();
+      fixture.destroy();
+    } finally {
+      window.removeEventListener('nanoflow:boot-stage', onStage);
+      loader.remove();
+    }
+  });
 });

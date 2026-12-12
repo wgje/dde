@@ -8,7 +8,7 @@ import { ProjectSaveTaskBatchService } from './project-save-task-batch.service';
 import { ProjectSaveEntityStateService } from './project-save-entity-state.service';
 import { RetryQueueService } from './retry-queue.service';
 
-import { createBrowserNetworkSuspendedError, isBrowserNetworkSuspendedError, resetBrowserNetworkSuspensionTrackingForTests } from '../../../../utils/browser-network-suspension';
+import { isBrowserNetworkSuspendedError, resetBrowserNetworkSuspensionTrackingForTests } from '../../../../utils/browser-network-suspension';
 
 function createService(): ProjectSaveTaskBatchService {
   const injector = Injector.create({ providers: [
@@ -43,7 +43,7 @@ function replayContext() {
 describe('durable project intent during suspended replay', () => {
   afterEach(() => resetBrowserNetworkSuspensionTrackingForTests());
   it('uses frozen task intent after restart when live ChangeTracker evidence is empty', async () => {
-    isBrowserNetworkSuspendedError(createBrowserNetworkSuspendedError());
+    isBrowserNetworkSuspendedError(new TypeError('net::ERR_NETWORK_IO_SUSPENDED'));
     const first = replayContext();
     await createService().pushProjectTasks(first.context, [task]);
     expect(first.addToRetryQueueDurably).toHaveBeenCalledTimes(1);

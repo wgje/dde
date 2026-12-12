@@ -1,0 +1,87 @@
+{
+  "date": "2026-12-13",
+  "scope": "sidebar-relogin-prefill-and-real-login-modal-preview",
+  "sourceBaseline": "9eaf8f752bebc2150b694ab4a1b0c829a95125ee",
+  "sourceState": "WORKTREE_CANDIDATE",
+  "rootCause": "Sidebar startRelogin only flipped isReloginMode whose only computed consumer had no template or caller, so the click produced no visible login form. The existing LoginModal entry was never invoked.",
+  "change": {
+    "authDispatch": "workspace-shell-auth-actions.controller.ts calls the existing modalCoord.openLoginModal with only the current session email.",
+    "prefillBoundary": "workspace-modal-coordinator.service.ts forwards initialEmail; login-modal.component.ts applies it once through an @Input setter and never overwrites a later user edit.",
+    "preview": "demo-sidebar-preview mounts the real LoginModalComponent on the expired relogin action with isolated fake outputs; no auth, network or persistence is used.",
+    "previewUrls": {
+      "before": "http://localhost:3000/#/dev-preview/sidebar/expired",
+      "result": "http://localhost:3000/#/dev-preview/sidebar/expired-relogin"
+    },
+    "files": [
+      "src/app/shared/modals/login-modal.component.ts",
+      "src/app/shared/modals/login-modal.component.spec.ts",
+      "src/services/workspace-modal-coordinator.service.ts",
+      "src/services/workspace-modal-coordinator.service.spec.ts",
+      "src/app/core/shell/workspace-shell-modal-actions.controller.ts",
+      "src/app/core/shell/workspace-shell-auth-actions.controller.ts",
+      "src/app/core/shell/workspace-shell-auth-actions.controller.spec.ts",
+      "src/app/dev-preview/demo-sidebar-preview.component.ts",
+      "src/app/dev-preview/demo-sidebar-preview.component.spec.ts",
+      "src/app/dev-preview/demo-sidebar-preview.providers.ts",
+      "src/app/dev-preview/demo-preview-registry.ts",
+      "docs/context7/architecture.md",
+      "docs/handbook/01-get-started/05-startup-login-and-status.md"
+    ],
+    "sha256": {
+      "src/app/shared/modals/login-modal.component.ts": "AF89BFA60AEE7F5F68C5E3EF09AB115C6147D494815B35D07E0A54BE2166D51F",
+      "src/services/workspace-modal-coordinator.service.ts": "6EFB576B0CF1B6DCAC10634F7C08FF97004A79C7751014FCE8297C92D87A9EE5",
+      "src/app/core/shell/workspace-shell-modal-actions.controller.ts": "43E99FB9C82BAEA795610C8B8FDA075082129435C377B1214D9EB9E329DB3B3F",
+      "src/app/core/shell/workspace-shell-auth-actions.controller.ts": "0D5C1645055FB3ED8BC24509D497A5F9CF926905BA9596E37C20D67D212812E0",
+      "src/app/dev-preview/demo-sidebar-preview.component.ts": "68A25C738777EE6BA9060F8CD091AE50112F2AD1396C603D8DF9A99FFEEF3574",
+      "src/app/dev-preview/demo-sidebar-preview.providers.ts": "E68B9B4A8DF9BA5437E561CDF20CA540B383082890BC8C63A66EEB50A44BC20A",
+      "src/app/dev-preview/demo-preview-registry.ts": "DF271D6787ADF0023DE29AD985B6A62EA4618FB04EC8E0E363D7F12A61C8469B"
+    }
+  },
+  "verification": {
+    "focusedTests": "7 files / 103 tests passed",
+    "typecheck": "passed",
+    "eslintChangedFiles": "passed",
+    "demoPreviewGuard": "277 scenarios, changedComponentCount 1 (login modal is classified out-of-scope authentication), ok=true",
+    "encodingGuard": "passed",
+    "humanDocsCoupled": "passed",
+    "context7Coupled": "passed",
+    "gitDiffCheck": "passed",
+    "logs": [
+      "D:/Tools/artemis-local/sidebar-relogin-preview-tests5.log",
+      "D:/Tools/artemis-local/sidebar-relogin-typecheck2.log",
+      "D:/Tools/artemis-local/sidebar-relogin-eslint2.log",
+      "D:/Tools/artemis-local/sidebar-relogin-demo-guard.log"
+    ],
+    "browserPreview": {
+      "tool": "Ego Lite",
+      "beforeUrl": "http://localhost:3000/#/dev-preview/sidebar/expired",
+      "resultUrl": "http://localhost:3000/#/dev-preview/sidebar/expired-relogin",
+      "beforeDialogCount": 0,
+      "afterClickDialogCount": 1,
+      "prefilledEmail": "preview-user@example.invalid",
+      "resultUrlDirectRender": "real login modal visible with prefilled demo email; no click performed",
+      "screenshots": {
+        "result": "C:/Users/MI/ego/sidebar-relogin-20261213/result.png",
+        "afterClick": "C:/Users/MI/ego/sidebar-relogin-20261213/after-click.png"
+      },
+      "screenshotSha256": {
+        "result": "7047910E58381A144088165F16386F3FF8CD303E68C1FED329425F2113BF95EC",
+        "afterClick": "E4A4B15570E5B0C4AFC51EFBA8DDB7DFCA206A4C941AD044F6862893A0D95C79"
+      }
+    }
+  },
+  "notYetProven": [
+    "Physical-device login submission and real authenticated sync",
+    "Production deployment",
+    "The preview modal is a real component with fake outputs; it does not exercise the real modal coordinator or Supabase auth"
+  ],
+  "concurrentWorkUntouched": [
+    "docs/android-widget-artemis-acceptance.md",
+    "docs/context7/sync-offline.md",
+    "src/app/core/services/sync/project-data-offline-snapshot.spec-helpers.ts",
+    "src/app/core/shell/workspace-shell-actions.controller.spec.ts",
+    "src/app/core/shell/workspace-shell-actions-lazy-load-host.controller.spec.ts",
+    "docs/audits/2026-12-13-widget-preview-login-readback.json"
+  ],
+  "productionProof": false
+}

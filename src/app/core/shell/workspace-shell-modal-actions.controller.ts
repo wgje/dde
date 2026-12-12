@@ -20,7 +20,7 @@ export interface WorkspaceShellModalActionsCoordinator {
   openDashboard(options?: { initialTab?: string }): Promise<void>;
   openDashboardFromSettings(): Promise<void>;
   openConflictCenterFromDashboard(): void;
-  openLoginModal(): Promise<void>;
+  openLoginModal(options?: { initialEmail?: string | null }): Promise<void>;
   captureProjectUiOwner(): ProjectUiOwner | null;
   openTrashModal(owner?: ProjectUiOwner | null): Promise<void>;
   openConfigHelpModal(): Promise<void>;
@@ -82,8 +82,8 @@ export class WorkspaceShellModalActionsController {
     this.options.modalCoord.openConflictCenterFromDashboard();
   }
 
-  openLoginModal(): Promise<void> {
-    return this.options.modalCoord.openLoginModal();
+  openLoginModal(options?: { initialEmail?: string | null }): Promise<void> {
+    return this.options.modalCoord.openLoginModal(options);
   }
 
   openTrashModal(owner?: ProjectUiOwner | null): Promise<void> {

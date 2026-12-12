@@ -8,6 +8,7 @@ import {
   inject,
   Injector,
   input,
+  Input,
   OnDestroy,
   Output,
   signal,
@@ -212,6 +213,15 @@ export class LoginModalComponent implements OnDestroy {
   isLoading = input(false);
   /** 重置密码邮件是否已发送（由父组件控制） */
   resetPasswordSentInput = input<boolean>(false, { alias: 'resetPasswordSent' });
+  /** 重新登录时预填的邮箱；只影响输入框，不发起认证。 */
+  @Input()
+  set initialEmail(value: string | null | undefined) {
+    if (this.initialEmailApplied) return;
+    this.initialEmailApplied = true;
+    const initial = value ?? null;
+    if (initial && !this.email()) this.email.set(initial);
+  }
+  private initialEmailApplied = false;
   
   // 内部状态：用于模态框内部清除错误
   private _internalError = signal<string | null>(null);
