@@ -55,6 +55,29 @@ class NanoflowWidgetClickPendingIntentTest {
   }
 
   @Test
+  fun `blocked gate root still opens workspace directly`() {
+    val pending = NanoflowWidgetReceiver.primaryActionPendingIntent(
+      context, 329, WidgetPrimaryAction.BLOCK_GATE_ACTIONS,
+    )
+    val shadow = Shadows.shadowOf(pending)
+    assertTrue(shadow.isActivity)
+    assertEquals(context.packageName, shadow.savedIntent.component?.packageName)
+    assertEquals(NanoflowTwaLauncherActivity::class.java.name, shadow.savedIntent.component?.className)
+    assertEquals(NanoFlowLaunchIntent.OPEN_WORKSPACE.name, shadow.savedIntent.getStringExtra("extra.LAUNCH_INTENT"))
+  }
+
+  @Test
+  fun `blocked gate content card uses direct activity template`() {
+    val pending = NanoflowWidgetReceiver.contentListClickTemplatePendingIntent(
+      context, 329, WidgetPrimaryAction.BLOCK_GATE_ACTIONS,
+    )
+    val shadow = Shadows.shadowOf(pending)
+    assertTrue(shadow.isActivity)
+    assertFalse(shadow.isImmutable)
+    assertEquals(NanoflowTwaLauncherActivity::class.java.name, shadow.savedIntent.component?.className)
+  }
+
+  @Test
   fun `content list template is mutable direct activity target`() {
     val pending = NanoflowWidgetReceiver.contentListClickTemplatePendingIntent(
       context, 327, WidgetPrimaryAction.OPEN_FOCUS_TOOLS,
