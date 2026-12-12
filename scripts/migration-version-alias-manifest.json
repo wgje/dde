@@ -1206,7 +1206,13 @@
     "ledgerContentMd5": "0c457de21d935aef8354882a3c8b4a10",
     "productionWrites": 0
   },
-  "pendingLocalMigrations": [],
+  "pendingLocalMigrations": [
+    {
+      "version": "20261212230000",
+      "name": "task_structure_parking_null_semantics",
+      "reason": "Source and exact function rollback reviewed in an isolated sandbox; production application and hosted ledger readback are pending. Do not treat this as applied."
+    }
+  ],
   "selectedDecember7ForwardDeployment": {
     "evidence": "docs/audits/2026-12-07-selected-production-receipt.json",
     "sourceGitSha": "300040f7fbf62358c702b382fde182a392cf9256",
