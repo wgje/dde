@@ -5,6 +5,7 @@ import { SupabaseClientOptionsFactoryService } from './supabase-client-options-f
 import { LoggerService } from './logger.service';
 import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
 import {
+  getRemainingBrowserNetworkResumeDelayMs,
   resetBrowserNetworkSuspensionTrackingForTests,
 } from '../utils/browser-network-suspension';
 import {
@@ -794,6 +795,67 @@ async function flushAuthAutoRefresh(service: SupabaseClientService): Promise<voi
       authClientMock.auth.signOut.mockResolvedValueOnce({ error });
 
       await expect(service.signOut()).rejects.toBe(error);
+    });
+
+    function markConfigured(): void {
+      const mutable = service as unknown as {
+        canInitialize: boolean;
+        supabaseUrl: string;
+        supabaseAnonKey: string;
+      };
+      mutable.canInitialize = true;
+      mutable.supabaseUrl = 'https://example.supabase.co';
+      mutable.supabaseAnonKey = 'anon-key';
+    }
+
+    it('waits out the browser network resume grace before calling auth.signOut', async () => {
+      markConfigured();
+      await service.clientAsync();
+      vi.useFakeTimers();
+      getRemainingBrowserNetworkResumeDelayMs();
+      window.dispatchEvent(new Event('online'));
+      expect(getRemainingBrowserNetworkResumeDelayMs()).toBeGreaterThan(0);
+
+      const operation = service.signOut();
+      await vi.advanceTimersByTimeAsync(0);
+      await Promise.resolve();
+      expect(authClientMock.auth.signOut).not.toHaveBeenCalled();
+      const lifecycle = (service as unknown as { authClientLifecycle: { publicationBarrier: Promise<void> | null } }).authClientLifecycle;
+      expect(lifecycle.publicationBarrier).not.toBeNull();
+
+      await vi.advanceTimersByTimeAsync(5100);
+      await operation;
+      expect(authClientMock.auth.signOut).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not wait for the resume grace when the device is offline', async () => {
+      markConfigured();
+      await service.clientAsync();
+      vi.useFakeTimers();
+      getRemainingBrowserNetworkResumeDelayMs();
+      window.dispatchEvent(new Event('online'));
+      setNavigatorOnLine(false);
+
+      const operation = service.signOut();
+      await vi.advanceTimersByTimeAsync(0);
+      await Promise.resolve();
+      expect(authClientMock.auth.signOut).toHaveBeenCalledTimes(1);
+      await operation;
+    });
+
+    it('does not wait for the resume grace when the page is hidden', async () => {
+      markConfigured();
+      await service.clientAsync();
+      vi.useFakeTimers();
+      getRemainingBrowserNetworkResumeDelayMs();
+      window.dispatchEvent(new Event('online'));
+      setVisibilityState('hidden');
+
+      const operation = service.signOut();
+      await vi.advanceTimersByTimeAsync(0);
+      await Promise.resolve();
+      expect(authClientMock.auth.signOut).toHaveBeenCalledTimes(1);
+      await operation;
     });
   });
 });
