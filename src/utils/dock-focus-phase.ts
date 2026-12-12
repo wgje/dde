@@ -6,6 +6,13 @@ import type {
 export type DockFocusUiPhase = DockFocusTransitionPhase | 'idle';
 export type DockFocusChromePhase = DockFocusUiPhase | 'restoring';
 
+export function resolveLocalDockFocusChromePhase(
+  phase: DockFocusChromePhase,
+  isReadOnlyFollower: boolean,
+): DockFocusChromePhase {
+  return isReadOnlyFollower ? 'idle' : phase;
+}
+
 export function resolveDockFocusChromeLayoutLocked(
   phase: DockFocusChromePhase,
 ): boolean {

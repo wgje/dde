@@ -144,4 +144,4 @@ motion, and retain task nodes during reversal. Summary headers share 44px height
 
 - `DockFocusSceneComponent.backdropInteractive`: ParkingDock binds it to canMutateDock. Followers retain the visual scrim but pointer events pass through so safety export/navigation remain reachable. Direct memory fixtures focus/follower-recovery and focus/follower-exported cover the boundary.
 
-- Workspace chrome projects shared Focus phase through local follower authority: read-only followers use idle navigation chrome while engine/shared state stays unchanged. Both sidebar blur/pointer guards and workspace takeover derive from this one projection; fixture sidebar/follower-recovery uses real sidebar.
+- `resolveLocalDockFocusChromePhase` projects shared Focus state for both project content and sidebar chrome. A read-only follower keeps those surfaces visible and interactive. `ParkingDockComponent` makes the display console inert and pointer-transparent for followers and during session transitions. The takeover control stays available. The `desktop-dock/follower-overlay-before` and `desktop-dock/follower-overlay` previews exercise pointer hit testing.

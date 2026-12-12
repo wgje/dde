@@ -17,8 +17,9 @@
             class="relative z-20"
             [overrideEntries]="exitConsoleEntries()"
             [canMutate]="canMutateDock()"
-            [class.pointer-events-auto]="focusSessionInteractive()"
-            [class.pointer-events-none]="!focusSessionInteractive()"
+            [class.pointer-events-auto]="!focusConsolePassThrough()"
+            [class.pointer-events-none]="focusConsolePassThrough()"
+            [attr.inert]="focusConsolePassThrough() ? '' : null"
             [attr.data-focus-phase]="focusSessionPhase()">
           </app-dock-console-stack>
         }
