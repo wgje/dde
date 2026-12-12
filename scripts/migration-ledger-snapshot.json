@@ -1,10 +1,10 @@
 {
   "format": "SUPABASE_SCHEMA_MIGRATIONS_V1",
   "source": "mcp__supabase.execute_sql",
-  "capturedAtUtc": "2026-12-11T22:51:01.968283Z",
+  "capturedAtUtc": "2026-12-12T00:30:37.711918Z",
   "projectRef": "fkhihclpghmmtbbywvoj",
-  "sourceGitSha": "ed1a78c8ee27fe4be60b4c7578b1ee6240692dbe",
-  "query": "Read-only MCP schema_migrations count, ordered PostgreSQL statement-array MD5 for the whole ledger and prior 240-row prefix, and six per-statement SHA-256 digests.",
+  "sourceGitSha": "6427fdca56a5e900d56d67f7b843060b922c3996",
+  "query": "Read-only MCP schema_migrations count, ordered PostgreSQL statement-array MD5 for the whole 247-row ledger and prior 246-row prefix, and one per-statement SHA-256 digest.",
   "rows": [
     {
       "version": "20260126000000",
@@ -989,19 +989,26 @@
     {
       "version": "20261211223403",
       "name": "widget_register_atomic_generation"
+    },
+    {
+      "version": "20261211235341",
+      "name": "widget_uninstall_settlement"
     }
   ],
-  "rowCount": 246,
-  "canonicalRowsSha256": "8C87FFB747D945A24F3017D24AD50F5A0E8042F651F43A3E62596D319FA400C2",
-  "expectedGitSha": "ed1a78c8ee27fe4be60b4c7578b1ee6240692dbe",
+  "rowCount": 247,
+  "canonicalRowsSha256": "543528DE2ACFD9ECB25C04C933FB2E30555579DD76CD905592F8E48C0282603D",
+  "expectedGitSha": "6427fdca56a5e900d56d67f7b843060b922c3996",
   "maxAgeSeconds": 86400,
   "sourceEvidence": {
     "tool": "mcp__supabase.execute_sql",
-    "queryId": "direct-mcp-ledger-readback-widget-register-20261211",
-    "query": "Read-only MCP schema_migrations count, ordered PostgreSQL statement-array MD5 for the whole ledger and prior 240-row prefix, and six per-statement SHA-256 digests.",
-    "resultRowCount": 246,
-    "captureMethod": "Matched the previous 240-row PostgreSQL statement-array fingerprint before appending six live rows. Verified five byte-exact sources and one verified omitted terminal LF against the pinned Git blobs.",
-    "ledgerContentMd5": "094602b42b639991bad5221962510a8f",
+    "queryId": "direct-mcp-ledger-readback-widget-uninstall-20261212",
+    "query": "Read-only MCP schema_migrations count, ordered PostgreSQL statement-array MD5 for the whole 247-row ledger and prior 246-row prefix, and one per-statement SHA-256 digest.",
+    "resultRowCount": 247,
+    "captureMethod": "Matched the checked-in 246-row PostgreSQL statement-array fingerprint before appending one live row. Verified the local widget-uninstall source byte-identical to the hosted statement.",
+    "ledgerContentMd5": "1fd936ea67c9441e8ba57f7555baf6b2",
+    "prefixLedgerContentMd5": "094602b42b639991bad5221962510a8f",
+    "readbackReceipt": "docs/audits/2026-12-12-production-ledger-widget-uninstall-readback.json",
+    "productionWrites": 0,
     "catalogCapturedAtUtc": "2026-12-01T06:10:18.625241+00:00",
     "catalogFileSha256": "58983ba3c9282fdeccfaff8ae7532183fae17ec991078c1bfa96b4859a6e69de",
     "rawStatementsExportSha256": "80703b2965693a0ed1957d259e1146111a02e0d1ab2be83ab95d0d0df6bba104",
@@ -5455,6 +5462,17 @@
       "source_bytes": 19693,
       "statement_sha256s": [
         "11cf63c2ee46bf1e81b63f2bf7ad2332bbb10b8543a98bbb83963403543fd504"
+      ]
+    },
+    {
+      "version": "20261211235341",
+      "name": "widget_uninstall_settlement",
+      "statement_md5": "a3ede69152bc11f85e69138e93b21ae2",
+      "statement_count": 1,
+      "joined_lf_sha256": "49a8443a53b1bc62cd8587ffafdddb14d3e9818f3e8da72362dde14f43ebab10",
+      "source_bytes": 3070,
+      "statement_sha256s": [
+        "49a8443a53b1bc62cd8587ffafdddb14d3e9818f3e8da72362dde14f43ebab10"
       ]
     }
   ]

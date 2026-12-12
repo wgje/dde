@@ -1001,9 +1001,22 @@
         }
       ],
       "sourceApplied": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20261212213000_widget_uninstall_settlement.sql",
+      "sourceVersion": "20261212213000",
+      "sourceName": "widget_uninstall_settlement",
+      "sourceSha256": "49A8443A53B1BC62CD8587FFAFDDDB14D3E9818F3E8DA72362DDE14F43EBAB10",
+      "appliedAliases": [
+        {
+          "version": "20261211235341",
+          "name": "widget_uninstall_settlement"
+        }
+      ],
+      "sourceApplied": false
     }
   ],
-  "expectedGitSha": "ed1a78c8ee27fe4be60b4c7578b1ee6240692dbe",
+  "expectedGitSha": "6427fdca56a5e900d56d67f7b843060b922c3996",
   "retiredAliasDeclarations": [
     {
       "declaration": {
@@ -1235,5 +1248,14 @@
     "exactSourceByteMatches": 5,
     "singleTerminalLfOmissions": 1,
     "ledgerContentMd5": "094602b42b639991bad5221962510a8f"
+  },
+  "widgetUninstallLedgerReadback": {
+    "evidence": "docs/audits/2026-12-12-production-ledger-widget-uninstall-readback.json",
+    "sourceGitSha": "6427fdca56a5e900d56d67f7b843060b922c3996",
+    "beforeRows": 246,
+    "afterRows": 247,
+    "exactSourceByteMatches": 1,
+    "ledgerContentMd5": "1fd936ea67c9441e8ba57f7555baf6b2",
+    "productionWrites": 0
   }
 }
