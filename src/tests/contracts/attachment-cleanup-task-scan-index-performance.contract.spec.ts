@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest';
 const initPath = 'scripts/init-supabase.sql';
 const querySourcePath = 'supabase/functions/cleanup-attachments/index.ts';
 const migrationPath =
-  'supabase/migrations/20260715019300_tasks_nonempty_attachments_scan_index.sql';
+  'supabase/migrations/archive/20261213-superseded-source-provenance/20260715019300_tasks_nonempty_attachments_scan_index.sql';
 const migrationManifestPath = 'scripts/migration-dry-run-manifest.json';
 
 function read(relativePath: string): string {
@@ -84,7 +84,7 @@ describe('attachment cleanup task scan index performance', () => {
     expect(migration).not.toContain('commit;');
   });
 
-  it('registers the concurrent migration and its rollback command', () => {
+  it('removes the superseded concurrent migration from the active dry-run manifest', () => {
     const manifest = JSON.parse(read(migrationManifestPath)) as {
       entries: Array<{
         path: string;
@@ -94,16 +94,8 @@ describe('attachment cleanup task scan index performance', () => {
         requiresDataSafetyExport: boolean;
       }>;
     };
-    const entry = manifest.entries.find(item => item.path === migrationPath);
+    const entry = manifest.entries.find(item => item.path.endsWith('/20260715019300_tasks_nonempty_attachments_scan_index.sql'));
 
-    expect(entry).toEqual(expect.objectContaining({
-      path: migrationPath,
-      category: 'out-of-transaction',
-      requiresDataSafetyExport: true,
-    }));
-    expect(entry?.reason).toContain('CREATE INDEX CONCURRENTLY');
-    expect(entry?.rollbackStrategy).toContain(
-      'DROP INDEX CONCURRENTLY IF EXISTS public.idx_tasks_nonempty_attachments_id',
-    );
+    expect(entry).toBeUndefined();
   });
 });

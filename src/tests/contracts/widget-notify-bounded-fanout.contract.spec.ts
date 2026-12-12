@@ -4,7 +4,7 @@ import { pathToFileURL } from 'node:url';
 
 import { describe, expect, it } from 'vitest';
 
-const migrationPath = 'supabase/migrations/20260716001000_widget_notify_bounded_fanout_rpc.sql';
+const migrationPath = 'supabase/migrations/archive/20261213-superseded-source-provenance/20260716001000_widget_notify_bounded_fanout_rpc.sql';
 const initPath = 'scripts/init-supabase.sql';
 const notifyPath = 'supabase/functions/widget-notify/index.ts';
 const fanoutPath = 'supabase/functions/widget-notify/fanout.ts';

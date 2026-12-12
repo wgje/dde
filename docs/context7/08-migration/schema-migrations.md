@@ -190,3 +190,22 @@ The migration gate moved from 98 to 90 unmatched sources and remains
 data/ACL equivalence or production proof. Do not re-run archived files on a new project.
 
 Evidence: [retired-index archive receipt](../../audits/2026-12-13-retired-index-archive-readback.json).
+
+## 2026-12-13 superseded source archive
+
+Thirteen historical sources with complete applied-successor evidence are archived under
+`supabase/migrations/archive/20261213-superseded-source-provenance/` with original bytes and
+SHA-256 preserved. Seven concurrent-index sources are covered by the transactional
+`20261124030751`; final index definitions match, while lock/build behavior differs. The
+operation-id and owner-policy sources are covered by `20261124034105`; the widget fanout source
+by `20261201060736`; the cron cleanup source by `20261201060706`; and the task created-at source
+by the baseline default plus `20261124035323`.
+
+The cron successor intentionally revokes `service_role` EXECUTE and does not carry the source
+comment; the task successor fails closed on NULLs instead of replaying the source's bounded
+backfill. These are documented semantic deltas, not byte-identical execution.
+
+`20260716002300` remains active because its local 4230-byte file does not match the applied
+ledger statement's 3841 bytes. The migration gate moved from 90 to 77 unmatched sources and
+remains `PRODUCTION_GATE_HOLD`. Evidence:
+[superseded source archive receipt](../../audits/2026-12-13-superseded-source-archive-readback.json).

@@ -4,7 +4,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 const migrationPath =
-  'supabase/migrations/20260716001400_cron_job_run_details_batched_cleanup.sql';
+  'supabase/migrations/archive/20261213-superseded-source-provenance/20260716001400_cron_job_run_details_batched_cleanup.sql';
 const initPath = 'scripts/init-supabase.sql';
 
 function read(relativePath: string): string {

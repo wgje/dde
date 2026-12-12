@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 const migrationDirectory = 'supabase/migrations';
 const initPath = 'scripts/init-supabase.sql';
 const migrationPath =
-  'supabase/migrations/20260803000000_external_source_links_update_owner_guard.sql';
+  'supabase/migrations/archive/20261213-superseded-source-provenance/20260803000000_external_source_links_update_owner_guard.sql';
 const writerPath = 'src/services/external-source-link-remote-writer.service.ts';
 const servicePath = 'src/app/core/external-sources/external-source-link.service.ts';
 const identifier = '(?:"(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_$]*)';

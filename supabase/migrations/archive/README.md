@@ -63,3 +63,19 @@ NanoFlow 早期通过大量增量迁移逐步完善数据库对象（RLS、索�
 归档依据：每个源文件只包含索引形状校验与一条 `DROP INDEX IF EXISTS`，没有 ACL 或数据写入；`scripts/init-supabase.sql` 中对应索引均为先建后删的净退役；已应用迁移 `20261124030832_legacy_index_redundancy_retirement_apply.sql` 的文件 SHA-256 `9759081af013d19d57b8b307ed0d7927109a5c482db3cd241b32686883e86e6c` 与账本 `joined_lf_sha256` 一致，并包含全部 8 条同名 drop；当前生产目录只读核对这 8 个索引均为 0 行。
 
 归档后这些文件不再作为待应用迁移扫描；不要对新项目重新执行。批次回执见 `docs/audits/2026-12-13-retired-index-archive-readback.json`。
+## 2026-12-13 superseded source provenance batch
+
+13 historical sources whose final effects are covered by applied successors are archived under
+`20261213-superseded-source-provenance/` with original bytes and SHA-256 preserved. The batch
+includes seven concurrent-index sources superseded by the transactional `20261124030751`, the
+operation-id/owner-policy sources superseded by `20261124034105`, the widget fanout source
+superseded by `20261201060736`, the cron cleanup source superseded by `20261201060706`, and the
+task created-at source covered by the baseline default plus `20261124035323`.
+
+`20260716002300_bounded_project_head_keyset_rpc.sql` is intentionally not archived: its local
+4230-byte file (MD5 `701679237b5401fb6f1be563586dd562`) does not match the applied ledger
+statement (3841 bytes, MD5 `c1a1adf0a699d87cae605c47670d726d`). Do not use semantic similarity to
+bypass that byte mismatch.
+
+The migration gate moved from 90 to 77 unmatched sources and remains `PRODUCTION_GATE_HOLD`.
+Receipt: `docs/audits/2026-12-13-superseded-source-archive-readback.json`.

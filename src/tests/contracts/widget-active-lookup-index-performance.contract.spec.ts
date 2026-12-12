@@ -10,7 +10,7 @@ const createMigrationPath =
 const cleanupMigrationPath =
   'supabase/migrations/20260715018500_widget_active_lookup_index_cleanup.sql';
 const boundedFanoutMigrationPath =
-  'supabase/migrations/20260716001000_widget_notify_bounded_fanout_rpc.sql';
+  'supabase/migrations/archive/20261213-superseded-source-provenance/20260716001000_widget_notify_bounded_fanout_rpc.sql';
 const expiresAtRetirementMigrationPath =
   'supabase/migrations/archive/20261213-retired-index-provenance/20260728000600_widget_devices_expires_at_unused_index_retirement.sql';
 const registerFunctionPath = 'supabase/functions/widget-register/index.ts';

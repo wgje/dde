@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 const initPath = 'scripts/init-supabase.sql';
 const servicePath = 'src/app/core/external-sources/external-source-link.service.ts';
 const createMigrationPath =
-  'supabase/migrations/20260715018800_external_source_links_id_cursor_index.sql';
+  'supabase/migrations/archive/20261213-superseded-source-provenance/20260715018800_external_source_links_id_cursor_index.sql';
 const cleanupMigrationPath =
   'supabase/migrations/20260715018900_external_source_links_final_convergence.sql';
 const manifestPath = 'scripts/migration-dry-run-manifest.json';
@@ -92,7 +92,7 @@ describe('external_source_links keyset and fresh-init contract', () => {
     expect(migration).not.toContain('drop index concurrently');
   });
 
-  it('keeps only concurrent creation in the manifest and records rollback SQL', () => {
+  it('removes the superseded concurrent creation from the manifest and keeps cleanup rollback SQL', () => {
     const cleanup = normalize(read(cleanupMigrationPath));
     const manifest = JSON.parse(read(manifestPath)) as {
       entries: Array<{
@@ -103,16 +103,10 @@ describe('external_source_links keyset and fresh-init contract', () => {
         requiresDataSafetyExport: boolean;
       }>;
     };
-    const createEntry = manifest.entries.find(item => item.path === createMigrationPath);
+    const createEntry = manifest.entries.find(item => item.path.endsWith('/20260715018800_external_source_links_id_cursor_index.sql'));
     const cleanupEntry = manifest.entries.find(item => item.path === cleanupMigrationPath);
 
-    expect(createEntry).toEqual(expect.objectContaining({
-      category: 'out-of-transaction',
-      requiresDataSafetyExport: true,
-    }));
-    expect(createEntry?.rollbackStrategy).toContain(
-      'DROP INDEX CONCURRENTLY IF EXISTS public.external_source_links_user_id_cursor_idx',
-    );
+    expect(createEntry).toBeUndefined();
     expect(cleanupEntry).toBeUndefined();
     expect(cleanup).toContain(
       'rollback: create index concurrently external_source_links_user_updated_idx on public.external_source_links(user_id, updated_at desc);',

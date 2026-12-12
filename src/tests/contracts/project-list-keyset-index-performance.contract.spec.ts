@@ -7,7 +7,7 @@ import * as projectCloudListModule from '../../app/core/services/sync/project-cl
 import { CURRENT_SUPABASE_INIT_VERSION } from './supabase-init-version.spec-helpers';
 
 const sourcePath = 'src/app/core/services/sync/project-cloud-list.service.ts';
-const migrationPath = 'supabase/migrations/20260716000700_projects_owner_id_active_index.sql';
+const migrationPath = 'supabase/migrations/archive/20261213-superseded-source-provenance/20260716000700_projects_owner_id_active_index.sql';
 const initPath = 'scripts/init-supabase.sql';
 const migrationManifestPath = 'scripts/migration-dry-run-manifest.json';
 
@@ -81,20 +81,12 @@ describe('project list keyset and index performance', () => {
         requiresDataSafetyExport: boolean;
       }>;
     };
-    const entry = manifest.entries.find(item => item.path === migrationPath);
+    const entry = manifest.entries.find(item => item.path.endsWith('/20260716000700_projects_owner_id_active_index.sql'));
 
     expect(initSource).toContain(`-- 版本: ${CURRENT_SUPABASE_INIT_VERSION}`);
     expect(init).toContain(
       'create index if not exists idx_projects_owner_id_active on public.projects (owner_id, id) where deleted_at is null;',
     );
-    expect(entry).toEqual(expect.objectContaining({
-      path: migrationPath,
-      category: 'out-of-transaction',
-      requiresDataSafetyExport: true,
-    }));
-    expect(entry?.reason).toContain('CREATE INDEX CONCURRENTLY');
-    expect(entry?.rollbackStrategy).toContain(
-      'DROP INDEX CONCURRENTLY IF EXISTS public.idx_projects_owner_id_active',
-    );
+    expect(entry).toBeUndefined();
   });
 });
