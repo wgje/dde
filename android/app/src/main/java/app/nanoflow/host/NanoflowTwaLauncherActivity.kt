@@ -60,6 +60,8 @@ class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
     // 传 null 绕过这条恢复路径；LauncherActivity 自己不关心任何恢复的 UI 状态，无副作用。
     super.onCreate(null)
     lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
+    // 启动时补发“已写 outbox、入队前进程被杀”的卸载意图；IO 协程不阻塞 trampoline。
+    NanoflowWidgetUninstallRecovery.wake(applicationContext)
     // TWA Launcher 必须保持纯 trampoline：任何设置页引导都不能插在 launchTwa() 之前，
     // 否则普通桌面图标点击会先露出启动窗口再 finish，用户看到的就是白屏闪退。
     launchFromCurrentIntent()

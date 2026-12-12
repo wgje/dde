@@ -1,14 +1,23 @@
 package app.nanoflow.host
 
 import android.content.Context
+import androidx.work.BackoffPolicy
+import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import androidx.work.await
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 internal sealed interface NanoflowWidgetUninstallDrainOutcome {
   data object Idle : NanoflowWidgetUninstallDrainOutcome
@@ -158,7 +167,9 @@ internal object NanoflowWidgetUninstallDrain {
     val remaining = outbox.read()
     runCatching { vault.prune(remaining.mapTo(HashSet()) { it.operationId }) }
     return when {
-      sawRetry -> NanoflowWidgetUninstallDrainOutcome.Retryable
+      // Open intents beyond the batch bound must not be reported as settled: retry this same
+      // node so the bounded scheduler continues without appending new work.
+      sawRetry || remaining.isNotEmpty() -> NanoflowWidgetUninstallDrainOutcome.Retryable
       sawReview -> NanoflowWidgetUninstallDrainOutcome.NeedsReview
       completed > 0 -> NanoflowWidgetUninstallDrainOutcome.Completed
       else -> NanoflowWidgetUninstallDrainOutcome.Idle
@@ -171,6 +182,12 @@ class NanoflowWidgetUninstallWorker(
   workerParams: WorkerParameters,
 ) : CoroutineWorker(appContext, workerParams) {
   override suspend fun doWork(): Result {
+    // A request persisted by the previous release has no schedule version. It must never touch
+    // the transport or spend its own retry budget; hand the durable outbox to the versioned,
+    // connectivity-constrained queue instead.
+    if (inputData.getInt(SCHEDULE_VERSION_KEY, 0) < SCHEDULE_VERSION) {
+      return forwardLegacySchedule()
+    }
     val outcome = try {
       NanoflowWidgetUninstallDrain.run(
         context = applicationContext,
@@ -192,13 +209,34 @@ class NanoflowWidgetUninstallWorker(
     }
   }
 
-  companion object {
-    internal const val UNIQUE_WORK_NAME = "nanoflow-widget-uninstall-outbox"
+  private suspend fun forwardLegacySchedule(): Result {
+    val hasOpen = try {
+      NanoflowWidgetUninstallOutbox(applicationContext).hasOpen()
+    } catch (error: CancellationException) {
+      throw error
+    } catch (error: Throwable) {
+      NanoflowWidgetTelemetry.warn("widget_uninstall_legacy_state_unreadable", error = error)
+      true
+    }
+    if (!hasOpen) return Result.success()
+    // Retrying this legacy node only retries the handoff; it never performs a transport attempt.
+    return if (recoverDurably(applicationContext)) Result.success() else Result.retry()
+  }
 
+  companion object {
+    internal const val SCHEDULE_VERSION = 2
+    internal const val SCHEDULE_VERSION_KEY = "scheduleVersion"
+    internal const val UNIQUE_WORK_NAME = "nanoflow-widget-uninstall-outbox-v$SCHEDULE_VERSION"
+    internal const val LEGACY_UNIQUE_WORK_NAME = "nanoflow-widget-uninstall-outbox"
+    internal const val BACKOFF_SECONDS = 10L
+
+    /**
+     * A capture appends so an intent written while a drain is already running is processed by the
+     * next node instead of waiting for another wake. Work requires connectivity, so an offline
+     * capture waits without spending retry attempts or accruing backoff.
+     */
     fun enqueue(context: Context): UUID {
-      val request = OneTimeWorkRequestBuilder<NanoflowWidgetUninstallWorker>()
-        .setInputData(Data.Builder().putString("reason", "widget-deleted").build())
-        .build()
+      val request = buildRequest()
       WorkManager.getInstance(context).enqueueUniqueWork(
         UNIQUE_WORK_NAME,
         ExistingWorkPolicy.APPEND_OR_REPLACE,
@@ -206,6 +244,46 @@ class NanoflowWidgetUninstallWorker(
       )
       return request.id
     }
+
+    /**
+     * Startup/periodic recovery for an intent whose enqueue was lost with the process. KEEP
+     * re-arms only when nothing is pending: a queued drain already reads every open intent, so
+     * repeated wakes cannot grow the chain. WorkManager applies this check atomically.
+     * True only after the enqueue transaction has committed.
+     */
+    internal suspend fun recoverDurably(context: Context): Boolean {
+      return try {
+        WorkManager.getInstance(context).enqueueUniqueWork(
+          UNIQUE_WORK_NAME,
+          ExistingWorkPolicy.KEEP,
+          buildRequest(),
+        ).await()
+        true
+      } catch (error: CancellationException) {
+        throw error
+      } catch (error: Throwable) {
+        NanoflowWidgetTelemetry.warn("widget_uninstall_schedule_await_failed", error = error)
+        false
+      }
+    }
+
+    /** Only the unversioned predecessor; the versioned queue is left untouched. */
+    internal fun cancelLegacySchedule(context: Context) {
+      WorkManager.getInstance(context).cancelUniqueWork(LEGACY_UNIQUE_WORK_NAME)
+    }
+
+    internal fun buildRequest() = OneTimeWorkRequestBuilder<NanoflowWidgetUninstallWorker>()
+      .setInputData(
+        Data.Builder()
+          .putString("reason", "widget-deleted")
+          .putInt(SCHEDULE_VERSION_KEY, SCHEDULE_VERSION)
+          .build(),
+      )
+      .setConstraints(
+        Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build(),
+      )
+      .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, BACKOFF_SECONDS, TimeUnit.SECONDS)
+      .build()
   }
 }
 
@@ -215,23 +293,41 @@ class NanoflowWidgetUninstallWorker(
  * 15-minute periodic refresh so a device with no widgets left keeps waking until settlement.
  */
 internal object NanoflowWidgetUninstallRecovery {
-  suspend fun resumeIfNeeded(context: Context) {
+  private val startupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+  /** App launch hook: a lost enqueue is re-armed without blocking the trampoline. */
+  fun wake(context: Context) {
+    val appContext = context.applicationContext
+    startupScope.launch { resumeIfNeeded(appContext) }
+  }
+
+  /** @return false when an open intent could not be handed to the constrained queue. */
+  suspend fun resumeIfNeeded(context: Context): Boolean {
     val hasOpen = try {
       NanoflowWidgetUninstallOutbox(context).hasOpen()
     } catch (error: CancellationException) {
       throw error
     } catch (error: Throwable) {
       NanoflowWidgetTelemetry.warn("widget_uninstall_recovery_state_unreadable", error = error)
-      return
+      return false
     }
-    if (!hasOpen) return
-    try {
-      NanoflowWidgetUninstallWorker.enqueue(context)
+    if (!hasOpen) {
+      // Nothing left to settle: retire a stale unversioned chain so it cannot run its old
+      // schedule after the upgrade.
+      runCatching { NanoflowWidgetUninstallWorker.cancelLegacySchedule(context) }
+      return true
+    }
+    val armed = try {
+      NanoflowWidgetUninstallWorker.recoverDurably(context)
     } catch (error: CancellationException) {
       throw error
     } catch (error: Throwable) {
       NanoflowWidgetTelemetry.warn("widget_uninstall_recovery_enqueue_failed", error = error)
+      false
     }
+    if (!armed) return false
+    // Only after the constrained queue is durable may the pre-upgrade chain be retired.
+    runCatching { NanoflowWidgetUninstallWorker.cancelLegacySchedule(context) }
     try {
       NanoflowWidgetRefreshWorker.syncPeriodicRefresh(context, enabled = true)
     } catch (error: CancellationException) {
@@ -239,5 +335,6 @@ internal object NanoflowWidgetUninstallRecovery {
     } catch (error: Throwable) {
       NanoflowWidgetTelemetry.warn("widget_uninstall_recovery_periodic_failed", error = error)
     }
+    return true
   }
 }

@@ -133,7 +133,7 @@ NanoFlow 当前只保留 Android 手机端小组件路径。它适合在桌面�
 源码里的解绑和重绑边界是这样的：
 
 - 删除单个组件时，会清掉这个 `appWidgetId` 的本地实例状态、页码、选中项、缓存摘要、pending bootstrap 和 layout 签名。
-- 支持桌面移除同步的版本会先保留该实例的移除请求，再清理本机状态。离线移除时桌面立即更新，网络恢复后补发。同一设备上的其他小组件继续使用各自的绑定。
+- 支持桌面移除同步的版本会先保留该实例的移除请求，再清理本机状态。离线移除时，桌面立即更新，待办等到联网再发送。如果系统冻结了后台任务，打开 NanoFlow 一次即可恢复补传。同一设备上的其他小组件继续使用各自的绑定。
 - 删除最后一个组件时，还会额外清掉共享 binding 和 pending push token。下一次再添加组件，就一定会重新走 bootstrap。
 - 如果服务端返回的是 `WIDGET_TOKEN_REQUIRED`、`DEVICE_NOT_FOUND`、`DEVICE_REVOKED`、`BINDING_MISMATCH`、`TOKEN_EXPIRED` 或 `TOKEN_INVALID`，宿主会主动清掉本地 binding；你看到的结果通常就是重新回到 setup/auth-required。
 - 如果返回的是 `INSTANCE_CONTEXT_REQUIRED`、`INSTANCE_CONTEXT_INVALID`、`INSTANCE_NOT_ACTIVE` 或 `INSTANCE_BINDING_MISMATCH`，宿主会清掉这个组件实例的上下文；最安全的用户恢复就是先打开应用，必要时把这个组件删掉再重加。
