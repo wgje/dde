@@ -257,7 +257,7 @@ class NanoflowWidgetRefreshWorker(
 
   companion object {
     private const val UNIQUE_WORK_NAME = "nanoflow-widget-refresh"
-    private const val UNIQUE_PERIODIC_WORK_NAME = "nanoflow-widget-refresh-periodic"
+    internal const val UNIQUE_PERIODIC_WORK_NAME = "nanoflow-widget-refresh-periodic"
     private const val TWA_SESSION_BURST_WORK_PREFIX = "nanoflow-widget-twa-session-burst"
     private const val FOCUS_WAIT_REMINDER_WORK_PREFIX = "nanoflow-widget-focus-wait-reminder"
     private const val GATE_READ_COOLDOWN_REFRESH_WORK_PREFIX = "nanoflow-widget-gate-read-cooldown"

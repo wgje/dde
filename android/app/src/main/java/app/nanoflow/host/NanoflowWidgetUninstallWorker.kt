@@ -193,7 +193,8 @@ class NanoflowWidgetUninstallWorker(
         context = applicationContext,
         store = NanoflowWidgetStore(applicationContext),
         outbox = NanoflowWidgetUninstallOutbox(applicationContext),
-        remote = NanoflowWidgetUninstallHttpTransport(),
+        remote = remoteProviderForTest?.invoke(applicationContext)
+          ?: NanoflowWidgetUninstallHttpTransport(),
       )
     } catch (error: CancellationException) {
       throw error
@@ -201,12 +202,14 @@ class NanoflowWidgetUninstallWorker(
       NanoflowWidgetTelemetry.warn("widget_uninstall_worker_failed", error = error)
       return Result.retry()
     }
-    return when (outcome) {
+    val result = when (outcome) {
       NanoflowWidgetUninstallDrainOutcome.Idle,
       NanoflowWidgetUninstallDrainOutcome.Completed -> Result.success()
       NanoflowWidgetUninstallDrainOutcome.Retryable -> Result.retry()
       NanoflowWidgetUninstallDrainOutcome.NeedsReview -> Result.failure()
     }
+    settleWidgetPeriodicRefresh(applicationContext)
+    return result
   }
 
   private suspend fun forwardLegacySchedule(): Result {
@@ -229,6 +232,7 @@ class NanoflowWidgetUninstallWorker(
     internal const val UNIQUE_WORK_NAME = "nanoflow-widget-uninstall-outbox-v$SCHEDULE_VERSION"
     internal const val LEGACY_UNIQUE_WORK_NAME = "nanoflow-widget-uninstall-outbox"
     internal const val BACKOFF_SECONDS = 10L
+    internal var remoteProviderForTest: ((Context) -> NanoflowWidgetUninstallRemote)? = null
 
     /**
      * A capture appends so an intent written while a drain is already running is processed by the
@@ -288,6 +292,20 @@ class NanoflowWidgetUninstallWorker(
 }
 
 /**
+ * Terminal hook: keep the 15-minute refresh only while a widget or an actionable intent remains.
+ * It runs through the lifecycle FIFO so a concurrent placement/binding cannot lose its wake.
+ */
+internal suspend fun settleWidgetPeriodicRefresh(context: Context) {
+  try {
+    NanoflowWidgetLifecycleCallbackProcessCoordinator.settleUninstallPeriodicRefresh(context)
+  } catch (error: CancellationException) {
+    throw error
+  } catch (error: Throwable) {
+    NanoflowWidgetTelemetry.warn("widget_uninstall_periodic_settle_failed", error = error)
+  }
+}
+
+/**
  * Startup/periodic wake for a committed intent whose enqueue was lost with the process.
  * WorkManager persists retry state across process death and reboot; this hook also re-arms the
  * 15-minute periodic refresh so a device with no widgets left keeps waking until settlement.
@@ -313,8 +331,9 @@ internal object NanoflowWidgetUninstallRecovery {
     }
     if (!hasOpen) {
       // Nothing left to settle: retire a stale unversioned chain so it cannot run its old
-      // schedule after the upgrade.
+      // schedule after the upgrade, and stop the periodic wake once no widget remains.
       runCatching { NanoflowWidgetUninstallWorker.cancelLegacySchedule(context) }
+      settleWidgetPeriodicRefresh(context)
       return true
     }
     val armed = try {

@@ -5,6 +5,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.os.Bundle
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -245,6 +246,27 @@ internal object NanoflowWidgetLifecycleCallbackProcessCoordinator {
       },
       finish = finish,
     )
+  }
+
+  /**
+   * Re-evaluates the 15-minute periodic refresh after the uninstall drain settles. The lifecycle
+   * FIFO serializes this with widget placement/binding callbacks, so a widget installed
+   * concurrently cannot lose its periodic wake.
+   */
+  suspend fun settleUninstallPeriodicRefresh(context: Context) {
+    val appContext = context.applicationContext
+    val finished = CompletableDeferred<Unit>()
+    coordinator.submit(
+      work = {
+        attempt {
+          val keepPeriodicRefresh = installedWidgetIds(appContext).isNotEmpty() ||
+            NanoflowWidgetUninstallOutbox(appContext).hasOpen()
+          NanoflowWidgetRefreshWorker.syncPeriodicRefresh(appContext, keepPeriodicRefresh)
+        }
+      },
+      finish = { finished.complete(Unit) },
+    )
+    finished.await()
   }
 
   private suspend fun NanoflowWidgetLifecycleCallbackAttemptScope.processUpdate(
