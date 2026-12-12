@@ -125,7 +125,26 @@ describe('android host contract', () => {
     expect(repository).toContain('widget_bootstrap_callback_accepted');
     expect(repository).toContain('widget_bootstrap_callback_rejected');
     expect(repository).not.toContain('widget-register');
-    expect(bootstrapCoordinator).toContain('consume = repository::consumeBootstrapUri');
+    // Consumption is wrapped now: the durable bootstrap follow-up must run only after the
+    // repository accepted the callback, and the coordinator must stay off native widget-register.
+    const consumeIndex = bootstrapCoordinator.indexOf('consume = { uri ->');
+    const wrappedConsumeIndex = bootstrapCoordinator.indexOf(
+      'repository.consumeBootstrapUri(uri)',
+      consumeIndex,
+    );
+    const acceptedIndex = bootstrapCoordinator.indexOf('if (consumption.accepted)', consumeIndex);
+    const durableScheduleIndex = bootstrapCoordinator.indexOf(
+      'enqueueAcceptedBootstrapRefresh(appContext, consumption.appWidgetId)',
+      consumeIndex,
+    );
+    expect(consumeIndex).toBeGreaterThanOrEqual(0);
+    expect(wrappedConsumeIndex).toBeGreaterThan(consumeIndex);
+    expect(acceptedIndex).toBeGreaterThan(wrappedConsumeIndex);
+    expect(durableScheduleIndex).toBeGreaterThan(acceptedIndex);
+    expect(bootstrapCoordinator).toMatch(
+      /if \(consumption\.accepted\) \{[\s\S]*?enqueueAcceptedBootstrapRefresh\(appContext, consumption\.appWidgetId\)/,
+    );
+    expect(bootstrapCoordinator).not.toContain('widget-register');
     expect(bootstrapActivity).toContain('returnToWidgetHostSurface');
     expect(bootstrapActivity).toContain('Intent.ACTION_MAIN');
     expect(bootstrapActivity).toContain('Intent.CATEGORY_HOME');
