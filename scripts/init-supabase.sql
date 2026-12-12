@@ -29237,7 +29237,7 @@ GRANT EXECUTE ON FUNCTION public.apply_widget_uninstall_instance(UUID, UUID, TEX
 COMMENT ON FUNCTION public.apply_widget_uninstall_instance(UUID, UUID, TEXT, TEXT, TEXT, TEXT, INTEGER, UUID, TEXT) IS
   'Retires one widget instance after locking and checking the current device binding. Repeated requests preserve the first uninstall timestamp.';
 
--- Source migration 20261212230000_task_structure_parking_null_semantics.sql
+-- Source migration 20261212093854_task_structure_parking_null_semantics.sql
 SET LOCAL lock_timeout = '5s';
 SET LOCAL statement_timeout = '60s';
 

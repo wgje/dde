@@ -1,5 +1,5 @@
 -- Synthetic-only regression for JSONB literal null in task-structure manifests.
--- Run after the full local init (or the released schema plus 20261212230000).
+-- Run after the full local init (or the released schema plus 20261212093854).
 -- The whole file rolls back.
 BEGIN;
 SET LOCAL statement_timeout = '60s';

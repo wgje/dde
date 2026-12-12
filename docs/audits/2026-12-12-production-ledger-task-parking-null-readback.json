@@ -1,0 +1,96 @@
+{
+  "source": "mcp__supabase.execute_sql",
+  "projectRef": "fkhihclpghmmtbbywvoj",
+  "capturedAtUtc": "2026-12-12T11:04:42.154755Z",
+  "sourceGitSha": "e294de14efe7243a94bc432c18a6c8ba536e4393",
+  "query": "Read-only MCP schema_migrations count, target statement fingerprints, JSONB-null behavior, and function ACL/body readback.",
+  "beforeRows": 247,
+  "afterRows": 248,
+  "lastVersion": "20261212093854",
+  "lastVersionName": "task_structure_parking_null_semantics",
+  "canonicalRowsSha256": "75DE40B0974439A1C305F5D925B67D4A8D23EF78AA97F2B45A1FFA2D4BABFC19",
+  "ledgerContentMd5": "bb407013ed185e46488e69a6eedec383",
+  "productionWrites": 0,
+  "sources": [
+    {
+      "sourceVersion": "20261212093854",
+      "sourcePath": "supabase/migrations/20261212093854_task_structure_parking_null_semantics.sql",
+      "sourceName": "task_structure_parking_null_semantics",
+      "sourceSha256": "15058D7CEAC945ADE77DE231B5EC4DAB69214439EC81458E09D96EC48062590B",
+      "sourceByteLength": 5551,
+      "comparison": "EXACT_BYTES",
+      "remoteVersion": "20261212093854",
+      "remoteName": "task_structure_parking_null_semantics",
+      "statementMd5": "540f9549da17dbd5c88631eda72f3b06",
+      "statementCount": 1,
+      "joinedLfSha256": "15058d7ceac945ade77de231b5ec4dab69214439ec81458e09d96ec48062590b",
+      "statementSha256s": [
+        "15058d7ceac945ade77de231b5ec4dab69214439ec81458e09d96ec48062590b"
+      ],
+      "exactSourceByteMatch": true,
+      "sourceFileState": "UNCOMMITTED_WORKTREE",
+      "sourceCommittedInGitSha": false
+    }
+  ],
+  "nullSemanticsReadback": {
+    "sqlNullVsJsonNull": true,
+    "jsonNullVsSqlNull": true,
+    "emptyObjectVsSqlNull": false,
+    "jsonNullVsJsonNull": true,
+    "objectEquality": true
+  },
+  "functionReadback": [
+    {
+      "signature": "task_structure_parking_meta_equal(jsonb,jsonb)",
+      "owner": "postgres",
+      "securityDefiner": false,
+      "acl": "postgres=X/postgres",
+      "bodyMd5": "38848a9fcc0ccb9eb8525c691b6167e9"
+    },
+    {
+      "signature": "sync_apply_task_structure_keep_children_v1__legacy(jsonb)",
+      "owner": "postgres",
+      "securityDefiner": true,
+      "acl": "postgres=X/postgres",
+      "bodyMd5": "e7546917f77b800efc6d9775440d4bcd"
+    },
+    {
+      "signature": "sync_restore_task_structure_operation_v1__legacy(jsonb)",
+      "owner": "postgres",
+      "securityDefiner": true,
+      "acl": "postgres=X/postgres",
+      "bodyMd5": "839f8af9ce62df367b4aa9cd377ba5c7"
+    },
+    {
+      "signature": "sync_restore_task_only_v1__legacy(jsonb)",
+      "owner": "postgres",
+      "securityDefiner": true,
+      "acl": "postgres=X/postgres",
+      "bodyMd5": "6e45c0e8bd285bb83c9b5bde27474d72"
+    },
+    {
+      "signature": "sync_restore_task_only_v1(jsonb)",
+      "owner": "postgres",
+      "securityDefiner": true,
+      "acl": "postgres=X/postgres,authenticated=X/postgres",
+      "bodyMd5": "08f9a8241355e28c7b128a4a826a1755"
+    }
+  ],
+  "verification": {
+    "targetLedgerRowFound": true,
+    "ledgerRowCountMatches": true,
+    "sourceStatementByteMatch": true,
+    "statementCountMatches": true,
+    "joinedLfShaMatches": true,
+    "canonicalRowsShaMatches": true,
+    "nullSemanticsVerified": true,
+    "functionAclReadbackVerified": true,
+    "productionProof": false,
+    "sourceGitCommitContainsExactBytes": false
+  },
+  "releaseGate": "PRODUCTION_GATE_HOLD",
+  "note": "This receipt proves the migration ledger row, statement bytes, JSONB-null behavior, and function ACL snapshot for the target migration. It does not establish end-to-end release, Android widget operation, client rollout, or full database restore.",
+  "sourceFileState": "UNCOMMITTED_WORKTREE",
+  "sourceCommittedInGitSha": false,
+  "sourceGitShaRole": "ledger capture baseline; exact migration bytes were matched from the uncommitted working tree"
+}

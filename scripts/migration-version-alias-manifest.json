@@ -977,6 +977,19 @@
       "sourceApplied": false
     },
     {
+      "sourcePath": "supabase/migrations/20261212093854_task_structure_parking_null_semantics.sql",
+      "sourceVersion": "20261212093854",
+      "sourceName": "task_structure_parking_null_semantics",
+      "sourceSha256": "15058D7CEAC945ADE77DE231B5EC4DAB69214439EC81458E09D96EC48062590B",
+      "appliedAliases": [
+        {
+          "version": "20261212093854",
+          "name": "task_structure_parking_null_semantics"
+        }
+      ],
+      "sourceApplied": true
+    },
+    {
       "sourcePath": "supabase/migrations/20261212180000_claimed_task_upsert_update_path.sql",
       "sourceVersion": "20261212180000",
       "sourceName": "claimed_task_upsert_update_path",
@@ -1016,7 +1029,7 @@
       "sourceApplied": false
     }
   ],
-  "expectedGitSha": "6427fdca56a5e900d56d67f7b843060b922c3996",
+  "expectedGitSha": "e294de14efe7243a94bc432c18a6c8ba536e4393",
   "retiredAliasDeclarations": [
     {
       "declaration": {
@@ -1206,13 +1219,7 @@
     "ledgerContentMd5": "0c457de21d935aef8354882a3c8b4a10",
     "productionWrites": 0
   },
-  "pendingLocalMigrations": [
-    {
-      "version": "20261212230000",
-      "name": "task_structure_parking_null_semantics",
-      "reason": "Source and exact function rollback reviewed in an isolated sandbox; production application and hosted ledger readback are pending. Do not treat this as applied."
-    }
-  ],
+  "pendingLocalMigrations": [],
   "selectedDecember7ForwardDeployment": {
     "evidence": "docs/audits/2026-12-07-selected-production-receipt.json",
     "sourceGitSha": "300040f7fbf62358c702b382fde182a392cf9256",
@@ -1263,5 +1270,25 @@
     "exactSourceByteMatches": 1,
     "ledgerContentMd5": "1fd936ea67c9441e8ba57f7555baf6b2",
     "productionWrites": 0
+  },
+  "taskStructureParkingNullLedgerReadback": {
+    "capturedAtUtc": "2026-12-12T11:04:42.154755Z",
+    "evidence": "docs/audits/2026-12-12-production-ledger-task-parking-null-readback.json",
+    "beforeRows": 247,
+    "afterRows": 248,
+    "version": "20261212093854",
+    "name": "task_structure_parking_null_semantics",
+    "statementCount": 1,
+    "statementMd5": "540f9549da17dbd5c88631eda72f3b06",
+    "joinedLfSha256": "15058d7ceac945ade77de231b5ec4dab69214439ec81458e09d96ec48062590b",
+    "exactSourceByteMatch": true,
+    "productionWrites": 0,
+    "sourceGitSha": "e294de14efe7243a94bc432c18a6c8ba536e4393",
+    "exactSourceByteMatches": 1,
+    "singleTerminalLfOmissions": 0,
+    "canonicalRowsSha256": "75DE40B0974439A1C305F5D925B67D4A8D23EF78AA97F2B45A1FFA2D4BABFC19",
+    "ledgerContentMd5": "bb407013ed185e46488e69a6eedec383",
+    "sourceFileState": "UNCOMMITTED_WORKTREE",
+    "sourceCommittedInGitSha": false
   }
 }
