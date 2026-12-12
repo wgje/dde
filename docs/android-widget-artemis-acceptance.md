@@ -276,3 +276,13 @@ ARTEMIS Pro 轨迹 `7f00fd4c-3454-46e4-ad3d-0540e69fad00` 识别了组件，但�
 4. 恢复 Wi-Fi，先不打开应用，读回云端状态；若 HyperOS 冻结进程，分别标记后台补传未通过和待办仍保留。当前样本 `05:55:40.909Z` 冻结，`05:58:06Z` 云端仍活动。打开隔离应用后原进程解冻，同一待办只启动一次 HTTP，`05:58:29.774405Z` 云端结算，`05:58:30.564Z` 原生确认。切回桌面，确保现有组件仍在、临时回环已撤销。
 
 录屏 `D:/Tools/artemis-local/widget-uninstall-integrated-v7-20261212/widget341-v7-offline-removal.mp4`（H.264、1280×852、572 帧、155.69 秒）覆盖桌面操作；较晚的前台补传由 `widget341-v7-removal-events.log` 和数据库读回确认。后台自动恢复、正式 TWA、手机适配及跨设备时延没有在此样本验收通过。
+
+### 2026-12-12 主空间卡片导航与空白区点击
+
+- 环境复核：`a472af56`、Android user 0，ARTEMIS 必需检查 5/5；helper v1.2.0 已安装、启用且可达。scrcpy 5.0.1 与 FFmpeg 已实际录制并解析视频。此前 `INSTALL_FAILED_USER_RESTRICTED` 为历史记录；本轮原包覆盖安装返回 `Success`，不再阻断主空间测试。
+- 根因：gate 主点击曾走 broadcast 分支，Android 后台 Activity 启动限制使卡片无反应；改用直接 Activity PendingIntent。root 与集合模板分别使用独立 requestCode，root immutable、集合 mutable，已读/完成仍保留专用 broadcast 与持久重放链。
+- 空白死区来自占满剩余高度的 ListView。最终布局使用受限 FrameLayout 包含按内容测量的 ListView，并为 FrameLayout 显式绑定打开动作，避免依赖 Launcher 的触摸冒泡。没有改变原按钮配色或业务动作。
+- 中间 ScrollView 候选虽通过普通 inflater 测试，实机却报 `Class not allowed to be inflated android.widget.ScrollView`；已撤销。回归现在通过 `RemoteViews.apply()` 加载，覆盖实际受支持布局边界。官方支持列表：<https://developer.android.com/reference/android/widget/RemoteViews>（Context7 当日核对）。
+- 最终 APK SHA-256：`B945F62011B77FB2A2790E1A15224E7688B59546D2B32773987F9435C2D854A4`，绑定 `https://nanoflow.pages.dev` 与本项目 Supabase。原生 37 套 / 280 项测试通过，0 failures/errors/skips；覆盖安装 `Success`。
+- 本轮录屏逐一点击空白 `(600,600)`、标题 `(700,150)`、卡片 `(700,300)`，三次均读回 Chrome `CustomTabActivity`；每次返回桌面。录屏 `D:/Tools/artemis-local/widget-launch-B945F620/gate-clicks.mp4`，H.264、1280×852、329 帧、20.40 秒。坐标只适用于本轮平板布局，应先截图确认再复用。
+- 未执行已读、完成、删除、归档或清数据。既有正式实例 `326–330` 与布局实例 `331` 保留。本次只证明当前 APK 导航可用；新建绑定、离线补传、正式 APK 分发、手机适配和双设备时延仍需独立证据，`productionProof=false`。

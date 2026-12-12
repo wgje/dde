@@ -78,6 +78,22 @@ class NanoflowWidgetClickPendingIntentTest {
   }
 
   @Test
+  fun `blocked gate root and collection use distinct pending intent identities`() {
+    val root = NanoflowWidgetReceiver.primaryActionPendingIntent(
+      context, 329, WidgetPrimaryAction.BLOCK_GATE_ACTIONS,
+    )
+    val collection = NanoflowWidgetReceiver.contentListClickTemplatePendingIntent(
+      context, 329, WidgetPrimaryAction.BLOCK_GATE_ACTIONS,
+    )
+
+    assertNotEquals(Shadows.shadowOf(root).requestCode, Shadows.shadowOf(collection).requestCode)
+    assertTrue(Shadows.shadowOf(root).isImmutable)
+    assertFalse(Shadows.shadowOf(collection).isImmutable)
+    assertTrue(Shadows.shadowOf(root).isActivity)
+    assertTrue(Shadows.shadowOf(collection).isActivity)
+  }
+
+  @Test
   fun `content list template is mutable direct activity target`() {
     val pending = NanoflowWidgetReceiver.contentListClickTemplatePendingIntent(
       context, 327, WidgetPrimaryAction.OPEN_FOCUS_TOOLS,

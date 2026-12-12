@@ -558,7 +558,7 @@ class NanoflowWidgetReceiver : AppWidgetProvider() {
       val requestKey = when (action) {
         WidgetPrimaryAction.OPEN_WORKSPACE -> ACTION_CLICK_OPEN_APP
         WidgetPrimaryAction.OPEN_FOCUS_TOOLS -> ACTION_CLICK_OPEN_FOCUS_TOOLS
-        WidgetPrimaryAction.BLOCK_GATE_ACTIONS -> "content_template|gate_workspace"
+        WidgetPrimaryAction.BLOCK_GATE_ACTIONS -> "primary_action|gate_workspace"
       }
       val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
       return PendingIntent.getActivity(
