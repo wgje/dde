@@ -7,7 +7,7 @@ import { CURRENT_SUPABASE_INIT_VERSION } from './supabase-init-version.spec-help
 
 const querySourcePath = 'src/app/core/services/sync/connection-tombstone-lookup.service.ts';
 const migrationPath =
-  'supabase/migrations/20260716000600_connection_tombstone_legacy_lookup_index.sql';
+  'supabase/migrations/archive/20261213-superseded-source-provenance/20260716000600_connection_tombstone_legacy_lookup_index.sql';
 const initPath = 'scripts/init-supabase.sql';
 const migrationManifestPath = 'scripts/migration-dry-run-manifest.json';
 
@@ -67,7 +67,7 @@ describe('connection tombstone legacy lookup index performance', () => {
     );
   });
 
-  it('registers the concurrent migration with an explicit rollback', () => {
+  it('removes the superseded concurrent migration from the active dry-run manifest', () => {
     const manifest = JSON.parse(read(migrationManifestPath)) as {
       entries: Array<{
         path: string;
@@ -77,16 +77,8 @@ describe('connection tombstone legacy lookup index performance', () => {
         requiresDataSafetyExport: boolean;
       }>;
     };
-    const entry = manifest.entries.find(item => item.path === migrationPath);
+    const entry = manifest.entries.find(item => item.path.endsWith('/20260716000600_connection_tombstone_legacy_lookup_index.sql'));
 
-    expect(entry).toEqual(expect.objectContaining({
-      path: migrationPath,
-      category: 'out-of-transaction',
-      requiresDataSafetyExport: true,
-    }));
-    expect(entry?.reason).toContain('CREATE INDEX CONCURRENTLY');
-    expect(entry?.rollbackStrategy).toContain(
-      'DROP INDEX CONCURRENTLY IF EXISTS public.idx_connection_tombstones_legacy_project_deleted',
-    );
+    expect(entry).toBeUndefined();
   });
 });

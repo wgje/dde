@@ -211,6 +211,23 @@ describe('coupled-change working-tree-or-head evidence', { timeout: 20_000 }, ()
     });
   }
 
+  it('does not require schema types for archived provenance-only SQL', () => {
+    const root = initRepo();
+    const archived = 'supabase/migrations/archive/20261213-superseded-source-provenance/legacy-source.sql';
+    writeFixture(root, archived, 'alter table public.tasks add column legacy_probe int;\n');
+    expectPassed(runGuard(root, [`--files=${archived}`]));
+  });
+
+  it('still requires schema types for active migration SQL', () => {
+    const root = initRepo();
+    const active = 'supabase/migrations/20990101000000_active_schema_probe.sql';
+    writeFixture(root, active, 'alter table public.tasks add column active_probe int;\n');
+    const result = runGuard(root, [`--files=${active}`]);
+    expect(result.status, `${result.stdout}${result.stderr}`).toBe(1);
+    expect(result.stderr).toContain('supabase-schema-types');
+    expect(result.stderr).toContain(active);
+  });
+
   it('orders mixed-case trigger diagnostics ordinally', () => {
     const root = initRepo();
     for (const name of ['B.sql', 'Z.sql', 'a.sql']) writeFixture(root, `supabase/migrations/${name}`, 'create table t(id int);\n');

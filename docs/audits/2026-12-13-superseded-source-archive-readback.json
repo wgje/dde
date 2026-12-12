@@ -1,0 +1,270 @@
+{
+  "date": "2026-12-13",
+  "scope": "thirteen-superseded-source-provenance-sources",
+  "sourceBaseline": "af88d0b4d1ec7b7786ae7360a2f6b24128b09e6f",
+  "sourceState": "WORKTREE_CANDIDATE",
+  "archiveDir": "supabase/migrations/archive/20261213-superseded-source-provenance",
+  "ledgerReadback": {
+    "capturedAt": "2026-12-12T20:20:59.82604+00:00",
+    "projectRef": "fkhihclpghmmtbbywvoj",
+    "source": "DIRECT_MCP supabase.execute_sql"
+  },
+  "files": [
+    {
+      "name": "20260504152000_external_source_links_lowercase_block_ids.sql",
+      "bytes": 1057,
+      "sha256": "082AF040D66F6EA231E741306F471AEA9A0016E4170043CCF6C3EBDFF8C38F9E",
+      "successors": [
+        {
+          "version": "20261210014438",
+          "path": "supabase/migrations/20261210100000_external_source_links_lowercase_constraint_repair.sql",
+          "bytes": 3415,
+          "sha256": "4A469EFCB559167CF83FA3BD0BFDDA1E3FC1F5C0660E906618F744626459BE82",
+          "md5": "72bb29d93ebe427bc2523dac61e3d887",
+          "note": "Stronger preflight and stable final lowercase target/uri constraints."
+        }
+      ]
+    },
+    {
+      "name": "20260629031500_external_source_links_operation_id.sql",
+      "bytes": 701,
+      "sha256": "EB14E15B71F8E7129796DEC75D536DD252E385E02FDF24653AA0768FCB1305B9",
+      "successors": [
+        {
+          "version": "20261124034105",
+          "path": "supabase/migrations/20261124034105_external_source_link_operation_identity_convergence.sql",
+          "bytes": 2753,
+          "sha256": "32937B5E08EC88ED256D81177EAE94FC319E9C5F16A1C0CE6CC025F2AE398528",
+          "md5": "6d62ea871811b82c6529fd1134f3586a",
+          "note": "Same operation_id column, unique index and comment."
+        }
+      ]
+    },
+    {
+      "name": "20260715018800_external_source_links_id_cursor_index.sql",
+      "bytes": 203,
+      "sha256": "CF40C1B8A619B9BFF932505755EB1A95460A4F89A12F1947B7C87FDCD5E5C53C",
+      "successors": [
+        {
+          "version": "20261124030751",
+          "path": "supabase/migrations/20261124030751_concurrent_index_additions_transactional_backfill.sql",
+          "bytes": 1021,
+          "sha256": "CED618C58E67272D7134C0FEAC67D2FB5CC33D4B66D277C6BB66536C4D403D28",
+          "md5": "1225b7b355330fed1b9ec375d3271973",
+          "note": "Same final index definition; transactional successor rather than CONCURRENTLY."
+        }
+      ]
+    },
+    {
+      "name": "20260715019100_cleanup_logs_attachment_cursor_index.sql",
+      "bytes": 233,
+      "sha256": "5C2BD5ECC537497D76347B7713234DE5BE4A70B4E4008AF59E49974D0B462AA4",
+      "successors": [
+        {
+          "version": "20261124030751",
+          "path": "supabase/migrations/20261124030751_concurrent_index_additions_transactional_backfill.sql",
+          "bytes": 1021,
+          "sha256": "CED618C58E67272D7134C0FEAC67D2FB5CC33D4B66D277C6BB66536C4D403D28",
+          "md5": "1225b7b355330fed1b9ec375d3271973",
+          "note": "Same final index definition; transactional successor rather than CONCURRENTLY."
+        }
+      ]
+    },
+    {
+      "name": "20260715019300_tasks_nonempty_attachments_scan_index.sql",
+      "bytes": 247,
+      "sha256": "DB1977DB4C26C2E10FD6401F2E12DB83BCC6A189E5A31B5C08FF666D80EC402B",
+      "successors": [
+        {
+          "version": "20261124030751",
+          "path": "supabase/migrations/20261124030751_concurrent_index_additions_transactional_backfill.sql",
+          "bytes": 1021,
+          "sha256": "CED618C58E67272D7134C0FEAC67D2FB5CC33D4B66D277C6BB66536C4D403D28",
+          "md5": "1225b7b355330fed1b9ec375d3271973",
+          "note": "Same final index definition; transactional successor rather than CONCURRENTLY."
+        }
+      ]
+    },
+    {
+      "name": "20260716000000_tasks_attachments_containment_gin_index.sql",
+      "bytes": 371,
+      "sha256": "A08DC83D56DC6FA780045BE28B521B8F8027675002A384C3DB538C6255FE0F39",
+      "successors": [
+        {
+          "version": "20261124030751",
+          "path": "supabase/migrations/20261124030751_concurrent_index_additions_transactional_backfill.sql",
+          "bytes": 1021,
+          "sha256": "CED618C58E67272D7134C0FEAC67D2FB5CC33D4B66D277C6BB66536C4D403D28",
+          "md5": "1225b7b355330fed1b9ec375d3271973",
+          "note": "Same final index definition; transactional successor rather than CONCURRENTLY."
+        }
+      ]
+    },
+    {
+      "name": "20260716000400_tasks_project_created_id_index.sql",
+      "bytes": 291,
+      "sha256": "55E5F1FBA6F95BDC6002DFD5E9C85E0C6A05FCE30ECB65D78C22AA1A2FB79C40",
+      "successors": [
+        {
+          "version": "20261124030751",
+          "path": "supabase/migrations/20261124030751_concurrent_index_additions_transactional_backfill.sql",
+          "bytes": 1021,
+          "sha256": "CED618C58E67272D7134C0FEAC67D2FB5CC33D4B66D277C6BB66536C4D403D28",
+          "md5": "1225b7b355330fed1b9ec375d3271973",
+          "note": "Same final index definition; transactional successor rather than CONCURRENTLY."
+        }
+      ]
+    },
+    {
+      "name": "20260716000600_connection_tombstone_legacy_lookup_index.sql",
+      "bytes": 526,
+      "sha256": "936307B63499ED38538892406B259C9033B42A4A58B4C677C7068CD3396405F9",
+      "successors": [
+        {
+          "version": "20261124030751",
+          "path": "supabase/migrations/20261124030751_concurrent_index_additions_transactional_backfill.sql",
+          "bytes": 1021,
+          "sha256": "CED618C58E67272D7134C0FEAC67D2FB5CC33D4B66D277C6BB66536C4D403D28",
+          "md5": "1225b7b355330fed1b9ec375d3271973",
+          "note": "Same final index definition; transactional successor rather than CONCURRENTLY."
+        }
+      ]
+    },
+    {
+      "name": "20260716000700_projects_owner_id_active_index.sql",
+      "bytes": 415,
+      "sha256": "F8934E1F17F31B0AD8A66166F4AF02F211518D19DFD27E38BF5C50BC8AE2538B",
+      "successors": [
+        {
+          "version": "20261124030751",
+          "path": "supabase/migrations/20261124030751_concurrent_index_additions_transactional_backfill.sql",
+          "bytes": 1021,
+          "sha256": "CED618C58E67272D7134C0FEAC67D2FB5CC33D4B66D277C6BB66536C4D403D28",
+          "md5": "1225b7b355330fed1b9ec375d3271973",
+          "note": "Same final index definition; transactional successor rather than CONCURRENTLY."
+        }
+      ]
+    },
+    {
+      "name": "20260716001000_widget_notify_bounded_fanout_rpc.sql",
+      "bytes": 1667,
+      "sha256": "E366C042913312982385FAFC7DDBCBBE976AFF01C472C239133E9BE9F330A3BD",
+      "successors": [
+        {
+          "version": "20261201060736",
+          "path": "supabase/migrations/20261201021000_widget_notify_bounded_devices_rpc.sql",
+          "bytes": 4841,
+          "sha256": "2F38A9A192E63C78C30CA12CCBFF56DBEF244EE36226AC8F8403227D24E48BF7",
+          "md5": "e4f5f26c35caffe9895b4d57e4b5520c",
+          "note": "Successor comment names this exact source and SHA-256."
+        }
+      ]
+    },
+    {
+      "name": "20260716001400_cron_job_run_details_batched_cleanup.sql",
+      "bytes": 1653,
+      "sha256": "B84C47E8908D1269CC596B76DE7F2B3754883DD6B00A105A0CD4665170A48E38",
+      "successors": [
+        {
+          "version": "20261201060706",
+          "path": "supabase/migrations/20261201019000_bounded_maintenance_convergence.sql",
+          "bytes": 8402,
+          "sha256": "88216EC988AA2AB9802139AF6438A84DBDFE244540A9A6FE9F9345527A03547A",
+          "md5": "8aef36fbd2b5cb812512c40444f56d9e",
+          "note": "Same function body; successor intentionally revokes service_role EXECUTE and does not carry the source comment."
+        }
+      ]
+    },
+    {
+      "name": "20260718003200_tasks_created_at_keyset_convergence.sql",
+      "bytes": 1469,
+      "sha256": "02F186349D7BFABB2359AB15A90F57C3B1BDAE58D5FEC018041C9DDA2E9A0DEB",
+      "successors": [
+        {
+          "version": "20260126074130",
+          "path": "supabase/migrations/20260126074130_remote_commit.sql",
+          "note": "Baseline applied tasks.created_at DEFAULT now(); source default is redundant.",
+          "baseline": true
+        },
+        {
+          "version": "20261124035323",
+          "path": "supabase/migrations/20261124035323_keyset_index_and_required_identity_convergence.sql",
+          "bytes": 1429,
+          "sha256": "A7775643BF29A9E83C67E025F12A8D1B3D6C747952838E4415DAE55AB608F750",
+          "md5": "a23d774d9ebf7515912fc1fd4da62b98",
+          "note": "Fail-closed SET NOT NULL; the source bounded backfill/check is not replayed."
+        }
+      ]
+    },
+    {
+      "name": "20260803000000_external_source_links_update_owner_guard.sql",
+      "bytes": 904,
+      "sha256": "BCD52D2FA0AC9E867A23033F7E9EB86576223CDFE167716A015AE5612C738271",
+      "successors": [
+        {
+          "version": "20261124034105",
+          "path": "supabase/migrations/20261124034105_external_source_link_operation_identity_convergence.sql",
+          "bytes": 2753,
+          "sha256": "32937B5E08EC88ED256D81177EAE94FC319E9C5F16A1C0CE6CC025F2AE398528",
+          "md5": "6d62ea871811b82c6529fd1134f3586a",
+          "note": "Same owner UPDATE policy. The retired no-op 20261124034417 is not execution proof."
+        }
+      ]
+    }
+  ],
+  "excluded": [
+    {
+      "name": "20260716002300_bounded_project_head_keyset_rpc.sql",
+      "reason": "No ledger row exists for this version. Its local 4006-byte file (MD5 369748b6767a274a135c806aeac14ef9) remains an unapplied source among the 77 unmatched sources; it is not archived.",
+      "active": true,
+      "localBytes": 4006,
+      "localMd5": "369748b6767a274a135c806aeac14ef9"
+    },
+    {
+      "name": "20261127081154_restore_project_head_keyset_rpc.sql",
+      "reason": "Applied ledger version exists, but the local 4230-byte file (MD5 701679237b5401fb6f1be563586dd562) does not match the applied 3841-byte statement (MD5 c1a1adf0a699d87cae605c47670d726d). This is a separate provenance mismatch, not an alias of 20260716002300.",
+      "active": true,
+      "localBytes": 4230,
+      "localMd5": "701679237b5401fb6f1be563586dd562",
+      "appliedStatementBytes": 3841,
+      "appliedStatementMd5": "c1a1adf0a699d87cae605c47670d726d"
+    },
+    {
+      "name": "20260715017400_user_preferences_storage_rls_initplan.sql",
+      "reason": "Needs evidence and forward convergence; not archived."
+    },
+    {
+      "name": "20260716031311_black_box_status_not_null_convergence.sql",
+      "reason": "Needs evidence and forward convergence; live catalog already shows NOT NULL, but no complete successor proof for this source."
+    },
+    {
+      "name": "20260716052000_routine_tasks_keyset_index_convergence.sql",
+      "reason": "New object applied; old object retirement not proven."
+    },
+    {
+      "name": "20260718003000_projects_owner_updated_id_keyset_convergence.sql",
+      "reason": "New object applied; old object retirement not proven."
+    },
+    {
+      "name": "20260716000300_personal_retention_batched_cleanup.sql",
+      "reason": "Semantic security drift; search_path/ACL decision required before archive."
+    }
+  ],
+  "qualityGate": {
+    "beforeUnmatched": 90,
+    "afterUnmatched": 77,
+    "exitCode": 1,
+    "status": "PRODUCTION_GATE_HOLD",
+    "command": "node scripts/validate-migration-dry-run-rollback.cjs --root ."
+  },
+  "productionWrites": 0,
+  "productionProof": false,
+  "releaseGate": "PRODUCTION_GATE_HOLD",
+  "notes": [
+    "Seven concurrent-index sources are superseded by 20261124030751; final index definitions match, lock/build behavior differs.",
+    "20260716001400 intentionally loses service_role EXECUTE and its comment in the successor; this is a stricter security posture, not byte-identical execution.",
+    "20260718003200 source bounded backfill/check is not replayed; the applied successor fails closed on nulls and the default already exists from 20260126074130.",
+    "The retired no-op 20261124034417 is not used as proof for 20260803000000; the actual policy contributor is 20261124034105.",
+    "20260716002300 is an unapplied local source with no ledger row; 20261127081154 is applied but has a separate local/applied statement byte mismatch."
+  ]
+}

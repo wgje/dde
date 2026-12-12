@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 const initPath = 'scripts/init-supabase.sql';
 const querySourcePath = 'supabase/functions/cleanup-attachments/index.ts';
 const createMigrationPath =
-  'supabase/migrations/20260715019100_cleanup_logs_attachment_cursor_index.sql';
+  'supabase/migrations/archive/20261213-superseded-source-provenance/20260715019100_cleanup_logs_attachment_cursor_index.sql';
 const cleanupMigrationPath =
   'supabase/migrations/20260715019200_cleanup_logs_cursor_and_privilege_cleanup.sql';
 const migrationManifestPath = 'scripts/migration-dry-run-manifest.json';
@@ -96,7 +96,7 @@ describe('cleanup_logs attachment cursor index performance', () => {
     }
   });
 
-  it('keeps only concurrent creation in the safety manifest and records rollback SQL', () => {
+  it('removes the superseded concurrent creation from the safety manifest and keeps cleanup rollback SQL', () => {
     const cleanup = normalize(read(cleanupMigrationPath));
     const manifest = JSON.parse(read(migrationManifestPath)) as {
       entries: Array<{
@@ -107,18 +107,10 @@ describe('cleanup_logs attachment cursor index performance', () => {
         requiresDataSafetyExport: boolean;
       }>;
     };
-    const createEntry = manifest.entries.find(entry => entry.path === createMigrationPath);
+    const createEntry = manifest.entries.find(entry => entry.path.endsWith('/20260715019100_cleanup_logs_attachment_cursor_index.sql'));
     const cleanupEntry = manifest.entries.find(entry => entry.path === cleanupMigrationPath);
 
-    expect(createEntry).toEqual(expect.objectContaining({
-      path: createMigrationPath,
-      category: 'out-of-transaction',
-      requiresDataSafetyExport: true,
-    }));
-    expect(createEntry?.reason).toContain('CREATE INDEX CONCURRENTLY');
-    expect(createEntry?.rollbackStrategy).toContain(
-      'DROP INDEX CONCURRENTLY IF EXISTS public.idx_cleanup_logs_attachment_cursor',
-    );
+    expect(createEntry).toBeUndefined();
     expect(cleanupEntry).toBeUndefined();
     expect(cleanup).toContain(
       'rollback: create index concurrently idx_cleanup_logs_type on public.cleanup_logs(type);',

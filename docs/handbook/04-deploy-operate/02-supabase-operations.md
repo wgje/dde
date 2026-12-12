@@ -650,3 +650,23 @@ RLS/FORCE与表权限。不要为了消除顾问提示给表新增访问权，�
 不要对新项目重新执行归档文件，也不要把目录中不存在索引当成数据或 ACL 等价证明。
 迁移门禁从 98 条未匹配来源降到 90 条，仍未通过，继续保持 `PRODUCTION_GATE_HOLD`。
 批次回执见 `docs/audits/2026-12-13-retired-index-archive-readback.json`。
+
+### 2026-12-13 被后继覆盖的来源归档
+
+13 个已有完整后继证据的历史来源已归档到
+`supabase/migrations/archive/20261213-superseded-source-provenance/`，原始字节与 SHA-256
+保留。7 个并发索引来源由事务式 `20261124030751` 覆盖，最终索引定义一致但锁行为不同；
+operation-id 与 owner policy 来源由 `20261124034105` 覆盖；widget fanout 由
+`20261201060736` 覆盖；cron cleanup 由 `20261201060706` 覆盖；task created-at 由基线默认值
+与 `20261124035323` 覆盖。
+
+cron 后继有意撤销 `service_role` EXECUTE 且不保留来源注释；task 后继在存在 NULL 时
+fail-closed，不重放来源的有界回填。这些是已登记的安全收紧，不是逐字节执行等价。
+
+`20260716002300` 仍留在活动目录：账本没有该版本行，本地 4006 字节文件
+（MD5 `369748b6767a274a135c806aeac14ef9`）仍是 77 条未应用来源之一。另一个版本
+`20261127081154` 已应用，但本地 4230 字节文件（MD5 `701679237b5401fb6f1be563586dd562`）
+与已应用语句的 3841 字节（MD5 `c1a1adf0a699d87cae605c47670d726d`）不一致，必须单独登记，
+不能当作 `20260716002300` 的别名或用语义相似绕过。迁移门禁从 90 条未匹配来源降到 77 条，
+仍未通过，继续保持 `PRODUCTION_GATE_HOLD`。批次回执见
+`docs/audits/2026-12-13-superseded-source-archive-readback.json`。

@@ -32,7 +32,7 @@ const RULES = [
   {
     name: 'supabase-schema-types',
     description: 'DDL 类 migration 改动需要同步刷新前端 Supabase 类型',
-    triggers: [/^supabase\/migrations\/.*\.sql$/],
+    triggers: [/^supabase\/migrations\/(?!archive\/).*\.sql$/],
     requireAny: [
       'src/types/supabase.ts',
     ],
