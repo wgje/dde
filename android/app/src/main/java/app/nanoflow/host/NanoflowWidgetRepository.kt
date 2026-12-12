@@ -674,7 +674,7 @@ class NanoflowWidgetRepository(private val context: Context) {
         "instanceId" to NanoflowWidgetTelemetry.redactId(localInstanceId),
       ),
     )
-    return NanoflowWidgetBootstrapConsumption.accepted(hostWidgetId)
+    return NanoflowWidgetBootstrapConsumption.accepted(hostWidgetId, payload.bindingGeneration)
   }
 
   suspend fun rememberPushToken(pushToken: String) {
@@ -734,10 +734,11 @@ class NanoflowWidgetRepository(private val context: Context) {
     publish: () -> Unit,
   ): Boolean = ticket.commitIfCurrent { runCatching(publish) }
 
-  internal fun refreshInstalledWidgets() = flow {
+  internal fun refreshInstalledWidgets(excludedAppWidgetId: Int? = null) = flow {
     val appWidgetManager = AppWidgetManager.getInstance(context)
     val componentName = ComponentName(context, NanoflowWidgetReceiver::class.java)
     for (appWidgetId in appWidgetManager.getAppWidgetIds(componentName)) {
+      if (appWidgetId == excludedAppWidgetId) continue
       refreshWidget(appWidgetId)?.let { emit(it) }
     }
   }
@@ -2440,10 +2441,8 @@ class NanoflowWidgetRepository(private val context: Context) {
     return summary.trustState == "auth-required"
   }
 
-  private fun resolveWidgetSupabaseUrl(): String {
-    return store.readRuntimeSupabaseUrl()
-      ?: BuildConfig.NANOFLOW_SUPABASE_URL.trimEnd('/')
-  }
+  private fun resolveWidgetSupabaseUrl(): String =
+    NanoflowWidgetEndpointPolicy.requireRequestOrigin(store.readRuntimeSupabaseUrl())
 
   private fun isBindingExpired(binding: StoredWidgetBinding): Boolean {
     val expiresAt = runCatching { Instant.parse(binding.expiresAt) }.getOrNull()
@@ -2497,6 +2496,7 @@ class NanoflowWidgetRepository(private val context: Context) {
     return withContext(Dispatchers.IO) {
       val connection = (URL(url).openConnection() as HttpURLConnection).apply {
         requestMethod = "POST"
+        instanceFollowRedirects = false
         connectTimeout = 10_000
         readTimeout = 10_000
         doOutput = true
@@ -2511,8 +2511,9 @@ class NanoflowWidgetRepository(private val context: Context) {
       }
 
       connection.outputStream.bufferedWriter().use { it.write(body) }
-      val bodyText = readBody(connection)
-      HttpResponse(statusCode = connection.responseCode, body = bodyText)
+      val statusCode = connection.responseCode
+      val bodyText = if (statusCode in 300..399) "" else readBody(connection)
+      HttpResponse(statusCode = statusCode, body = bodyText)
     }
   }
 

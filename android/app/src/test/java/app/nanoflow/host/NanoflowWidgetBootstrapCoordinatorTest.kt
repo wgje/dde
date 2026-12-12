@@ -60,7 +60,7 @@ class NanoflowWidgetBootstrapCoordinatorTest {
       return assertIs<NanoflowWidgetBootstrapOutcome.Completed>(outcomes.receive())
     }
 
-    val accepted = outcomeFor(NanoflowWidgetBootstrapConsumption.accepted(329))
+    val accepted = outcomeFor(NanoflowWidgetBootstrapConsumption.accepted(329, 7))
     assertTrue(accepted.accepted)
     assertEquals(329, accepted.appWidgetId)
 
@@ -322,7 +322,7 @@ class NanoflowWidgetBootstrapCoordinatorTest {
       reportFailure = reportFailure,
       consume = { request ->
         if (consume(request)) {
-          NanoflowWidgetBootstrapConsumption.accepted(ACCEPTED_WIDGET_ID)
+          NanoflowWidgetBootstrapConsumption.accepted(ACCEPTED_WIDGET_ID, 7)
         } else {
           NanoflowWidgetBootstrapConsumption.rejected()
         }

@@ -133,7 +133,7 @@ NanoFlow 当前只保留 Android 手机端小组件路径。它适合在桌面�
 源码里的解绑和重绑边界是这样的：
 
 - 删除单个组件时，会清掉这个 `appWidgetId` 的本地实例状态、页码、选中项、缓存摘要、pending bootstrap 和 layout 签名。
-- 支持桌面移除同步的版本会先保留该实例的移除请求，再清理本机状态。离线移除时桌面立即更新，网络恢复后补发。同一设备上的其他小组件继续使用各自的绑定。
+- 支持桌面移除同步的版本会先保留该实例的移除请求，再清理本机状态。离线移除时，桌面立即更新，待办等到联网再发送。如果系统冻结了后台任务，打开 NanoFlow 一次即可恢复补传。同一设备上的其他小组件继续使用各自的绑定。
 - 删除最后一个组件时，还会额外清掉共享 binding 和 pending push token。下一次再添加组件，就一定会重新走 bootstrap。
 - 如果服务端返回的是 `WIDGET_TOKEN_REQUIRED`、`DEVICE_NOT_FOUND`、`DEVICE_REVOKED`、`BINDING_MISMATCH`、`TOKEN_EXPIRED` 或 `TOKEN_INVALID`，宿主会主动清掉本地 binding；你看到的结果通常就是重新回到 setup/auth-required。
 - 如果返回的是 `INSTANCE_CONTEXT_REQUIRED`、`INSTANCE_CONTEXT_INVALID`、`INSTANCE_NOT_ACTIVE` 或 `INSTANCE_BINDING_MISMATCH`，宿主会清掉这个组件实例的上下文；最安全的用户恢复就是先打开应用，必要时把这个组件删掉再重加。
@@ -146,7 +146,7 @@ NanoFlow 当前只保留 Android 手机端小组件路径。它适合在桌面�
 
 当前源码的隐私边界是明确的：
 
-- widget 宿主持有的是只读 widget token，不是你的完整 Web 用户会话；
+- widget 宿主持有的是限定小组件能力的 token，不是你的完整 Web 用户会话；
 - 如果你没有显式开启小组件隐私模式，本地缓存会优先保留摘要正文，方便桌面直接显示；
 - 如果你已经开启隐私模式，本地缓存会主动抹掉 Focus 标题、项目标题、Black Box 正文、Dock 任务标题等敏感明文，只保留计数和状态；
 - widget 遥测日志会对 instanceId、taskId、entryId 一类标识做脱敏显示，而不是原样输出。
@@ -170,3 +170,7 @@ NanoFlow 当前只保留 Android 手机端小组件路径。它适合在桌面�
 - 继续看 Focus 行为：[Focus 专注模式](04-focus-mode.md)。
 - 继续看同步与冲突：[同步与冲突处理](../03-data-sync-safety/02-sync-and-conflicts.md)。
 - 需要运维云端路径时，再看 [Edge Functions](../04-deploy-operate/03-edge-functions.md) 和 [Supabase 运维](../04-deploy-operate/02-supabase-operations.md)。
+
+## 外部链接与操作安全
+
+从外部链接进入时，应用只导航到对应界面。旧的 Gate 已读/完成链接会打开专注工具，实际状态变更仍由你在界面或桌面组件上点按。系统会拒绝其他普通 App 伪造的小组件广播；这不影响正常的系统组件生命周期和宿主创建的点击动作。

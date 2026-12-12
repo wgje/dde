@@ -43,12 +43,12 @@ class NanoflowWidgetUninstallOutboxTest {
   fun `the same open incarnation is persisted once and a new incarnation is accepted`(): Unit = runBlocking {
     val outbox = NanoflowWidgetUninstallOutbox(context)
     val first = intent()
-    outbox.put(first)
-    outbox.put(first.copy(operationId = UUID.randomUUID().toString()))
+    assertTrue(outbox.put(first))
+    assertTrue(!outbox.put(first.copy(operationId = UUID.randomUUID().toString())))
     assertEquals(listOf(first.operationId), outbox.read().map { it.operationId })
 
     val recreated = intent(host = first.appWidgetId)
-    outbox.put(recreated)
+    assertTrue(outbox.put(recreated))
     assertEquals(2, outbox.read().size)
   }
 
@@ -91,6 +91,21 @@ class NanoflowWidgetUninstallOutboxTest {
     assertTrue(outbox.remove(pending.operationId))
     assertTrue(outbox.read().isEmpty())
     assertTrue(!outbox.hasOpen())
+  }
+
+  @Test
+  fun `a busy admission releases the speculative attempt`(): Unit = runBlocking {
+    val outbox = NanoflowWidgetUninstallOutbox(context)
+    val pending = intent()
+    outbox.put(pending)
+    assertTrue(outbox.claim(pending.operationId) is NanoflowWidgetUninstallClaim.Claimed)
+
+    outbox.releaseAttempt(pending.operationId, "TRANSPORT_BUSY")
+
+    val released = outbox.read().single()
+    assertEquals("failed", released.status)
+    assertEquals(0, released.attemptCount)
+    assertEquals("TRANSPORT_BUSY", released.lastError)
   }
 
   @Test

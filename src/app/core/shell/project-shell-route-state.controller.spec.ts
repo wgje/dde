@@ -108,6 +108,22 @@ describe('ProjectShellRouteStateController', () => {
     expect(disabled.resolveRouteChangeState().degradeMobileStartupRoute).toBe(false);
   });
 
+  it('normalizes crafted widget gate mutation URLs to read-only navigation', () => {
+    const controller = createController({
+      currentUrl: '/projects?entry=widget&intent=mark-gate-complete&widgetGateEntryId=55555555-5555-4555-8555-555555555555',
+      projectId: 'project-1',
+    });
+
+    const state = controller.resolveRouteChangeState();
+
+    expect(state.startupEntryIntent).toMatchObject({
+      entry: 'widget',
+      intent: 'open-focus-tools',
+      widgetGateEntryId: null,
+    });
+    expect(state.startupEntryIntent?.rawIntent).toBe('mark-gate-complete');
+  });
+
   it('keeps startup route parsing outside ProjectShellRouteController', () => {
     const source = readFileSync(
       join(__dirname, 'project-shell-route.controller.ts'),

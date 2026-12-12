@@ -308,3 +308,33 @@ ARTEMIS Pro 轨迹 `7f00fd4c-3454-46e4-ad3d-0540e69fad00` 识别了组件，但�
 - 隔离包 `app.nanoflow.widgetgate` `0.1.2-reconnect-v5` 装机 SHA-256 `63461e28cdc558702da350403fc316429b1be3e5c5e10b2d9511cae219f9b0bf`。Launcher 新建实例 `339`，USB 回环注册及原生回调成功；云端读回代际 `1`。首个摘要 HTTP 200 后，主空间显示缓存摘要。这只覆盖单实例，不等于并发回调或正式 TWA 成功。
 - 默认网络为 `none` 时在 Launcher 移除 `339`；原生 `04:46:24.156Z` 保留操作回执，离线云端读回仍活动。系统先于 `04:46:24.839Z` 冻结该包 UID，恢复 Wi-Fi 后等待到 `04:50:30Z` 仍未结算。`04:50:55.440Z` 从前台拉起隔离包，同一进程被解冻，原操作重放；服务端 `04:50:59.970875Z` 落卸载时间，原生 `04:51:00.599Z` 确认 HTTP 200 和本地清理。这个样本验证前台恢复与离线数据留存，未通过后台自动结算；也不证明 Clash 规则有误。
 - 证据位于 `D:/Tools/artemis-local/widget-uninstall-bound-20261212/`：`widget339-first-render.mp4`、`widget339-v5-offline-removal.mp4`、`widget339-v5-removal-events.log`、`widget339-v5-system-events.log`。离线移除录屏 H.264、1280×852、588 帧，覆盖移除与 Wi-Fi 恢复；前台结算较晚，由系统、原生日志及数据库读回证明。复测后实例 `326–331` 保留，Wi-Fi 恢复、平板回到 Launcher、临时 USB 回环与主机监听均已移除。
+
+### 2026-12-12 主空间 v7：VPN 断网保护与补传
+
+1. 在主空间 `user 0` 用隔离 APK `app.nanoflow.widgetgate` `0.1.2-reconnect-v7`，从 Launcher「小部件 → 安卓小部件 → NanoFlow 移除验收」新增。核对新增实例号和 provider，再用测试账号绑定；不要操作正式 `app.nanoflow.twa` 的组件。本轮为 `341`，包与构建件 SHA-256 均为 `360ab8ab16022d44166da9242ad2ae2f6799dd33ff122df4b0a27d65befd75b8`。ARTEMIS 通过 `helper` 读取截图和层级，ADB 在本机使用服务端口 `5038`。
+2. 绑定并返回桌面。云端读回代际 `1`，摘要 HTTP 200 并显示；本轮记录一次 bootstrap 定向请求，两次独立的 TWA session burst 请求。并发回调合并以 258 项原生测试为准，该样本只覆盖一个绑定。
+3. 记录实例号、现有组件列表和 Wi-Fi 原始状态。保留 VPN、关闭 Wi-Fi，确认默认网络为 `none`，再长按隔离组件并点击「移除」。本轮 app 内 VPN 仍说已验证，但识别不到可用传输，记录 `KNOWN_NO_PHYSICAL` 并且没有读取凭据或发 HTTP。只移除了 `341`。
+4. 恢复 Wi-Fi，先不打开应用，读回云端状态；若 HyperOS 冻结进程，分别标记后台补传未通过和待办仍保留。当前样本 `05:55:40.909Z` 冻结，`05:58:06Z` 云端仍活动。打开隔离应用后原进程解冻，同一待办只启动一次 HTTP，`05:58:29.774405Z` 云端结算，`05:58:30.564Z` 原生确认。切回桌面，确保现有组件仍在、临时回环已撤销。
+
+录屏 `D:/Tools/artemis-local/widget-uninstall-integrated-v7-20261212/widget341-v7-offline-removal.mp4`（H.264、1280×852、572 帧、155.69 秒）覆盖桌面操作；较晚的前台补传由 `widget341-v7-removal-events.log` 和数据库读回确认。后台自动恢复、正式 TWA、手机适配及跨设备时延没有在此样本验收通过。
+
+### 2026-12-12 主空间卡片导航与空白区点击
+
+- 环境复核：`a472af56`、Android user 0，ARTEMIS 必需检查 5/5；helper v1.2.0 已安装、启用且可达。scrcpy 5.0.1 与 FFmpeg 已实际录制并解析视频。此前 `INSTALL_FAILED_USER_RESTRICTED` 为历史记录；本轮原包覆盖安装返回 `Success`，不再阻断主空间测试。
+- 根因：gate 主点击曾走 broadcast 分支，Android 后台 Activity 启动限制使卡片无反应；改用直接 Activity PendingIntent。root 与集合模板分别使用独立 requestCode，root immutable、集合 mutable，已读/完成仍保留专用 broadcast 与持久重放链。
+- 空白死区来自占满剩余高度的 ListView。最终布局使用受限 FrameLayout 包含按内容测量的 ListView，并为 FrameLayout 显式绑定打开动作，避免依赖 Launcher 的触摸冒泡。没有改变原按钮配色或业务动作。
+- 中间 ScrollView 候选虽通过普通 inflater 测试，实机却报 `Class not allowed to be inflated android.widget.ScrollView`；已撤销。回归现在通过 `RemoteViews.apply()` 加载，覆盖实际受支持布局边界。官方支持列表：<https://developer.android.com/reference/android/widget/RemoteViews>（Context7 当日核对）。
+- 最终 APK SHA-256：`B945F62011B77FB2A2790E1A15224E7688B59546D2B32773987F9435C2D854A4`，绑定 `https://nanoflow.pages.dev` 与本项目 Supabase。原生 37 套 / 280 项测试通过，0 failures/errors/skips；覆盖安装 `Success`。
+- 本轮录屏逐一点击空白 `(600,600)`、标题 `(700,150)`、卡片 `(700,300)`，三次均读回 Chrome `CustomTabActivity`；每次返回桌面。录屏 `D:/Tools/artemis-local/widget-launch-B945F620/gate-clicks.mp4`，H.264、1280×852、329 帧、20.40 秒。坐标只适用于本轮平板布局，应先截图确认再复用。
+- 未执行已读、完成、删除、归档或清数据。既有正式实例 `326–330` 与布局实例 `331` 保留。本次只证明当前 APK 导航可用；新建绑定、离线补传、正式 APK 分发、手机适配和双设备时延仍需独立证据，`productionProof=false`。
+
+### 2026-12-13 主空间环境与安全边界复验
+
+- ARTEMIS 重新诊断 5/5 必需检查通过；helper v1.2.0 已安装、启用、协议可用，FFmpeg 与 scrcpy 可用。Pro 只读轨迹 `fb15da85-fef8-4146-ac23-01ed8a20ae68` 完成，6 项检查通过、0 失败、0 无结论。当前为 Android user 0；截图、层级可读，桌面可见的五个正式小组件均显示“Widget 尚未连接”。工具通过不代表绑定通过。
+- 严格端点候选覆盖安装返回 `Success`，设备拉回 APK SHA-256 为 `C9F6199CD994BFC5EDEF9A791D2FD695E9BF5FFD087C4B50800669E7460A3E09`，与构建件一致。已核验 BuildConfig 的 Supabase 项目及网页源。回退包保存于本机 `D:/Tools/artemis-local/widget-security-C9F6199C/rollback-base.apk`；不卸载、不清数据。
+- 用不同 UID 的 `app.nanoflow.widgetlab` 发送伪造刷新广播，系统投递记录明确为 `Permission Denial ... requires android.permission.BIND_APPWIDGET`。`am broadcast` 的 result=0 本身不能证明是否投递。正常宿主按钮仍须单独实测。
+- 已定位未连接的一个实因：线上 Web 注册后无用户手势回跳被 Chrome 拦截，TWA 分支又未提供手动入口。候选统一等待用户点击，并保留被拦截后的兼容重试卡片；网页修复尚待发布与真实 callback/摘要刷新验收。不得通过清数据或复制控制台中的 token 绕过回跳。
+- 预览入口：`http://localhost:3000/#/dev-preview/startup-hint/widget-callback-pending`；结果态 `http://localhost:3000/#/dev-preview/startup-hint/widget-callback-navigation-result`。预览不发送凭据、不操作设备，不替代实机。
+
+历史安装限制与缺少录屏工具均已解决；一台平板不能证明手机适配和跨设备时延，仍保留 UNKNOWN。
+最终端点/重定向候选再次覆盖安装成功，设备 APK 读回 SHA-256 `B67E9378E383F881C01A87B72B630BA4F6345380135158EC1C5828F6ED3A5B3D`。原生最终回归 39 suites / 312 tests，0 失败、0 错误、0 跳过；保留中途一次 WorkManager 时序失败及后续独立/全量通过记录。部署测试矩阵 54 个报告共 13,473 项：13,404 通过、69 原有跳过、0 失败。上述仍不替代正式网页回跳与摘要刷新验收。

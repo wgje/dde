@@ -245,6 +245,46 @@ describe('BeforeUnloadManagerService', () => {
       expect(secondEvent.defaultPrevented).toBe(true);
       expect(secondEvent.returnValue).toBe('您有未保存的内容，确定要离开吗？');
     });
+
+    it('确认跳过只在有限窗口内有效，过期后恢复未保存确认', () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-13T00:00:00.000Z'));
+      try {
+        const cb = vi.fn(() => true);
+        service.register('confirming-save', cb);
+        service.initialize();
+
+        service.suppressNextConfirmation(1000);
+        vi.setSystemTime(new Date('2026-12-13T00:00:01.001Z'));
+
+        const event = new Event('beforeunload', { cancelable: true }) as BeforeUnloadEvent;
+        Object.defineProperty(event, 'returnValue', { configurable: true, writable: true, value: undefined });
+        window.dispatchEvent(event);
+
+        expect(cb).toHaveBeenCalledTimes(1);
+        expect(event.defaultPrevented).toBe(true);
+        expect(event.returnValue).toBe('您有未保存的内容，确定要离开吗？');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('显式取消后立即恢复未保存确认，不等待窗口过期', () => {
+      const cb = vi.fn(() => true);
+      service.register('confirming-save', cb);
+      service.initialize();
+
+      service.suppressNextConfirmation();
+      service.clearSuppressedConfirmation();
+
+      const event = new Event('beforeunload', { cancelable: true }) as BeforeUnloadEvent;
+      Object.defineProperty(event, 'returnValue', { configurable: true, writable: true, value: undefined });
+      window.dispatchEvent(event);
+
+      expect(cb).toHaveBeenCalledTimes(1);
+      expect(event.defaultPrevented).toBe(true);
+      expect(event.returnValue).toBe('您有未保存的内容，确定要离开吗？');
+    });
   });
 
   describe('passive unload 保存', () => {
