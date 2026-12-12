@@ -1,6 +1,7 @@
 package app.nanoflow.host
 
 import android.appwidget.AppWidgetManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -13,6 +14,26 @@ import androidx.lifecycle.LifecycleRegistry
 import androidx.lifecycle.lifecycleScope
 import com.google.androidbrowserhelper.trusted.LauncherActivity
 import com.google.androidbrowserhelper.trusted.TwaProviderPicker
+
+/**
+ * Activity extras are not an authenticated command channel. Gate mutations must
+ * use the widget receiver's owner/generation-fenced durable replay path.
+ */
+internal data class SafeActivityLaunchSelection(
+  val launchIntent: NanoFlowLaunchIntent,
+)
+
+internal fun selectSafeActivityLaunch(
+  requestedIntent: NanoFlowLaunchIntent,
+): SafeActivityLaunchSelection {
+  val launchIntent = when (requestedIntent) {
+    NanoFlowLaunchIntent.MARK_GATE_READ,
+    NanoFlowLaunchIntent.MARK_GATE_COMPLETE,
+    -> NanoFlowLaunchIntent.OPEN_FOCUS_TOOLS
+    else -> requestedIntent
+  }
+  return SafeActivityLaunchSelection(launchIntent)
+}
 
 class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
   private val lifecycleRegistry = LifecycleRegistry(this)
@@ -60,6 +81,8 @@ class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
     // 传 null 绕过这条恢复路径；LauncherActivity 自己不关心任何恢复的 UI 状态，无副作用。
     super.onCreate(null)
     lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
+    // 启动时补发“已写 outbox、入队前进程被杀”的卸载意图；IO 协程不阻塞 trampoline。
+    NanoflowWidgetUninstallRecovery.wake(applicationContext)
     // TWA Launcher 必须保持纯 trampoline：任何设置页引导都不能插在 launchTwa() 之前，
     // 否则普通桌面图标点击会先露出启动窗口再 finish，用户看到的就是白屏闪退。
     launchFromCurrentIntent()
@@ -263,20 +286,25 @@ class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
   }
 
   private fun resolveLaunchRequest(): LaunchRequest {
-    return cachedLaunchRequest ?: LaunchRequest(
-      appWidgetId = intent?.getIntExtra(EXTRA_APP_WIDGET_ID, AppWidgetManager.INVALID_APPWIDGET_ID)
-        ?: AppWidgetManager.INVALID_APPWIDGET_ID,
-      launchIntent = intent?.getStringExtra(EXTRA_LAUNCH_INTENT)
+    return cachedLaunchRequest ?: run {
+      val requestedIntent = intent?.getStringExtra(EXTRA_LAUNCH_INTENT)
         ?.let { value -> NanoFlowLaunchIntent.entries.find { it.name == value } }
-        ?: NanoFlowLaunchIntent.OPEN_WORKSPACE,
-      taskIndex = intent?.getIntExtra(NanoflowWidgetReceiver.EXTRA_TASK_INDEX, -1) ?: -1,
-      taskId = intent?.getStringExtra(NanoflowWidgetReceiver.EXTRA_TASK_ID)?.takeIf { it.isNotBlank() },
-      entrySource = intent?.getStringExtra(EXTRA_ENTRY_SOURCE)
-        ?.let { value -> NanoFlowEntrySource.entries.find { it.name == value } }
-        ?: NanoFlowEntrySource.TWA,
-      gateEntryId = intent?.getStringExtra(EXTRA_GATE_ENTRY_ID),
-    ).also { request ->
-      cachedLaunchRequest = request
+        ?: NanoFlowLaunchIntent.OPEN_WORKSPACE
+      val safeSelection = selectSafeActivityLaunch(requestedIntent)
+      LaunchRequest(
+        appWidgetId = intent?.getIntExtra(EXTRA_APP_WIDGET_ID, AppWidgetManager.INVALID_APPWIDGET_ID)
+          ?: AppWidgetManager.INVALID_APPWIDGET_ID,
+        launchIntent = safeSelection.launchIntent,
+        taskIndex = intent?.getIntExtra(NanoflowWidgetReceiver.EXTRA_TASK_INDEX, -1) ?: -1,
+        taskId = intent?.getStringExtra(NanoflowWidgetReceiver.EXTRA_TASK_ID)?.takeIf { it.isNotBlank() },
+        entrySource = intent?.getStringExtra(EXTRA_ENTRY_SOURCE)
+          ?.let { value -> NanoFlowEntrySource.entries.find { it.name == value } }
+          ?: NanoFlowEntrySource.TWA,
+        // Gate mutations are receiver-only; Activity extras must never carry an entry target.
+        gateEntryId = null,
+      ).also { request ->
+        cachedLaunchRequest = request
+      }
     }
   }
 
@@ -319,8 +347,17 @@ class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
       taskId: String? = null,
       gateEntryId: String? = null,
     ): Intent {
-      return Intent(context, NanoflowTwaLauncherActivity::class.java).apply {
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+      // Keep the installed applicationId and the host class name explicit. Widget PendingIntents
+      // are created outside the Activity process; a component/package mismatch otherwise appears
+      // as a silent launcher no-op with no receiver broadcast and no app-side log.
+      val component = ComponentName(context.packageName, NanoflowTwaLauncherActivity::class.java.name)
+      return Intent().apply {
+        this.component = component
+        setPackage(context.packageName)
+        // getActivity() requires NEW_TASK. CLEAR_TASK is intentionally omitted: it is unnecessary
+        // for a launcher-triggered widget tap and some OEM hosts silently drop that launch shape.
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        data = Uri.parse("nanoflow-widget://launch/$appWidgetId/${launchIntent.queryValue}")
         putExtra(EXTRA_APP_WIDGET_ID, appWidgetId)
         putExtra(EXTRA_LAUNCH_INTENT, launchIntent.name)
         putExtra(EXTRA_ENTRY_SOURCE, NanoFlowEntrySource.WIDGET.name)

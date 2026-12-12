@@ -13,11 +13,13 @@ export function resolveWorkspaceStartupEntryIntentAction(
   startupEntryIntent: StartupEntryIntent,
   options: WorkspaceStartupEntryIntentOptions,
 ): WorkspaceStartupEntryIntentAction {
+  // Web 启动意图没有合法的 gate mutation 生产者：真实小组件按钮由原生接收器持久化重放执行。
+  // 即使收到伪造的 typed 对象，也只做只读导航，绝不进入持久化写入。
   if (
     startupEntryIntent.intent === 'mark-gate-read'
     || startupEntryIntent.intent === 'mark-gate-complete'
   ) {
-    return { kind: 'widget-gate-mutation' };
+    return { kind: 'open-sidebar-tools', loadBlackBoxRecorder: false };
   }
 
   if (

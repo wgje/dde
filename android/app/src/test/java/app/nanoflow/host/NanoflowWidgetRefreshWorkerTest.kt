@@ -585,7 +585,7 @@ class NanoflowWidgetRefreshWorkerTest {
     widgetToken = "widget-token-$deviceId",
     installationId = "installation-$deviceId",
     deviceId = deviceId,
-    supabaseUrl = "https://example.supabase.co",
+    supabaseUrl = testWidgetSupabaseUrl(),
     bindingGeneration = generation,
     expiresAt = "2035-01-01T00:00:00Z",
     bootstrapNonce = "nonce-$deviceId",

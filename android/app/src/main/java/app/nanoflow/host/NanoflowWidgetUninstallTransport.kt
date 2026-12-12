@@ -1,8 +1,8 @@
 package app.nanoflow.host
 
+import android.content.Context
 import java.io.InputStream
 import java.net.HttpURLConnection
-import java.net.URI
 import java.net.URL
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -45,18 +45,9 @@ internal const val MAX_WIDGET_UNINSTALL_RESPONSE_BYTES = 16 * 1024
 private const val WIDGET_UNINSTALL_PATH = "functions/v1/widget-uninstall"
 private val uninstallResponseJson = Json { ignoreUnknownKeys = true }
 
-/** HTTPS-only origin: no credentials, query, fragment, or path. */
-internal fun normalizeUninstallOrigin(raw: String?): String? {
-  val value = raw?.trim()?.trimEnd('/') ?: return null
-  if (value.isEmpty()) return null
-  val uri = runCatching { URI(value) }.getOrNull() ?: return null
-  if (!uri.scheme.equals("https", ignoreCase = true)) return null
-  if (uri.host.isNullOrBlank()) return null
-  if (uri.userInfo != null || uri.query != null || uri.fragment != null) return null
-  val path = uri.path.orEmpty()
-  if (path.isNotEmpty() && path != "/") return null
-  return value
-}
+/** Stored uninstall origin must be present and equal the build-time pinned project. */
+internal fun normalizeUninstallOrigin(raw: String?): String? =
+  NanoflowWidgetEndpointPolicy.resolvePinnedOrigin(raw, BuildConfig.NANOFLOW_SUPABASE_URL)
 
 internal fun classifyUninstallResponse(
   statusCode: Int,
@@ -70,6 +61,7 @@ internal fun classifyUninstallResponse(
   val already =
     parsed?.get("alreadyUninstalled")?.let { runCatching { it.jsonPrimitive.booleanOrNull }.getOrNull() } == true
   return when {
+    statusCode in 300..399 -> NanoflowWidgetUninstallRemoteResult.Terminal("UNTRUSTED_REDIRECT", statusCode)
     statusCode in 200..299 && ok && uninstalled -> NanoflowWidgetUninstallRemoteResult.Uninstalled
     statusCode in 200..299 && ok && already -> NanoflowWidgetUninstallRemoteResult.AlreadyUninstalled
     statusCode in 200..299 -> NanoflowWidgetUninstallRemoteResult.Terminal(
@@ -85,7 +77,32 @@ internal fun classifyUninstallResponse(
   }
 }
 
-internal class NanoflowWidgetUninstallHttpTransport : NanoflowWidgetUninstallRemote {
+private fun logUninstallHttpStage(
+  stage: String,
+  intent: NanoflowWidgetUninstallIntent,
+  fields: Map<String, Any?> = emptyMap(),
+) {
+  val safeFields = linkedMapOf<String, Any?>(
+    "stage" to stage,
+    "operationId" to NanoflowWidgetTelemetry.redactId(intent.operationId),
+  )
+  safeFields.putAll(fields)
+  NanoflowWidgetTelemetry.info("widget_uninstall_http_$stage", safeFields)
+}
+
+private fun NanoflowWidgetUninstallRemoteResult.telemetryOutcome(): String = when (this) {
+  NanoflowWidgetUninstallRemoteResult.Uninstalled -> "uninstalled"
+  NanoflowWidgetUninstallRemoteResult.AlreadyUninstalled -> "already-uninstalled"
+  is NanoflowWidgetUninstallRemoteResult.Retryable -> "retryable"
+  is NanoflowWidgetUninstallRemoteResult.Terminal -> "terminal"
+}
+
+internal class NanoflowWidgetUninstallHttpTransport(
+  private val context: Context,
+  private val networkAvailable: (Context) -> Boolean = ::hasValidatedDefaultNetwork,
+  private val boundary: NanoflowWidgetUninstallHttpBoundary = NanoflowWidgetUninstallHttpBoundary(),
+  private val expectedNetwork: NanoflowWidgetUninstallNetworkSnapshot? = null,
+) : NanoflowWidgetUninstallRemote {
   private val json = Json {
     ignoreUnknownKeys = true
     encodeDefaults = true
@@ -95,6 +112,12 @@ internal class NanoflowWidgetUninstallHttpTransport : NanoflowWidgetUninstallRem
     intent: NanoflowWidgetUninstallIntent,
     credential: NanoflowWidgetUninstallCredential,
   ): NanoflowWidgetUninstallRemoteResult = withContext(Dispatchers.IO) {
+    if (!networkAvailable(context) || !isSnapshotCurrent(context, expectedNetwork)) {
+      logUninstallNetworkGate("http-preflight", expectedNetwork, matches = false)
+      logUninstallHttpStage("finished", intent, mapOf("outcome" to "network-unavailable"))
+      return@withContext NanoflowWidgetUninstallRemoteResult.Retryable("NETWORK_UNAVAILABLE")
+    }
+    logUninstallNetworkGate("http-preflight", expectedNetwork, matches = true)
     if (credential.apiOrigin != intent.apiOrigin ||
       credential.widgetToken.isBlank() || credential.deviceSecret.isBlank()
     ) {
@@ -117,9 +140,51 @@ internal class NanoflowWidgetUninstallHttpTransport : NanoflowWidgetUninstallRem
         operationId = intent.operationId,
       ),
     )
+    val state = NanoflowWidgetUninstallHttpState()
+    try {
+      boundary.await(state) {
+        executeBlocking(intent, credential, origin, body, state)
+      }
+    } catch (error: NanoflowWidgetUninstallHttpTimeout) {
+      logUninstallHttpStage("finished", intent, mapOf("outcome" to "timeout"))
+      NanoflowWidgetUninstallRemoteResult.Retryable("TRANSPORT_TIMEOUT")
+    } catch (error: NanoflowWidgetUninstallHttpBusy) {
+      logUninstallHttpStage("finished", intent, mapOf("outcome" to "transport-busy"))
+      NanoflowWidgetUninstallRemoteResult.Retryable("TRANSPORT_BUSY")
+    } catch (error: NanoflowWidgetUninstallHttpCancelled) {
+      logUninstallHttpStage("finished", intent, mapOf("outcome" to "cancelled"))
+      throw CancellationException("widget uninstall HTTP cancelled", error)
+    } catch (error: CancellationException) {
+      logUninstallHttpStage("finished", intent, mapOf("outcome" to "cancelled"))
+      throw error
+    } catch (error: Throwable) {
+      logUninstallHttpStage(
+        "finished",
+        intent,
+        mapOf("outcome" to "transport-error", "errorType" to error.javaClass.simpleName),
+      )
+      NanoflowWidgetUninstallRemoteResult.Retryable("TRANSPORT_ERROR")
+    }
+  }
+
+  private fun executeBlocking(
+    intent: NanoflowWidgetUninstallIntent,
+    credential: NanoflowWidgetUninstallCredential,
+    origin: String,
+    body: String,
+    state: NanoflowWidgetUninstallHttpState,
+  ): NanoflowWidgetUninstallRemoteResult {
+    if (state.isCancelled()) throw NanoflowWidgetUninstallHttpCancelled()
+    if (!isSnapshotCurrent(context, expectedNetwork)) {
+      logUninstallNetworkGate("http-open", expectedNetwork, matches = false)
+      return NanoflowWidgetUninstallRemoteResult.Retryable("NETWORK_UNAVAILABLE")
+    }
+    logUninstallNetworkGate("http-open", expectedNetwork, matches = true)
+    logUninstallHttpStage("started", intent)
     val connection = try {
       (URL("$origin/$WIDGET_UNINSTALL_PATH").openConnection() as HttpURLConnection).apply {
         requestMethod = "POST"
+        instanceFollowRedirects = false
         connectTimeout = 10_000
         readTimeout = 10_000
         doOutput = true
@@ -133,23 +198,56 @@ internal class NanoflowWidgetUninstallHttpTransport : NanoflowWidgetUninstallRem
         setRequestProperty("x-widget-client-version", BuildConfig.NANOFLOW_WIDGET_CLIENT_VERSION)
       }
     } catch (error: Throwable) {
-      return@withContext NanoflowWidgetUninstallRemoteResult.Retryable("TRANSPORT_ERROR")
+      logUninstallHttpStage(
+        "finished",
+        intent,
+        mapOf("outcome" to "open-error", "errorType" to error.javaClass.simpleName),
+      )
+      return NanoflowWidgetUninstallRemoteResult.Retryable("TRANSPORT_ERROR")
     }
     try {
+      if (!state.publish(connection)) throw NanoflowWidgetUninstallHttpCancelled()
+      if (!isSnapshotCurrent(context, expectedNetwork)) {
+        logUninstallNetworkGate("http-write", expectedNetwork, matches = false)
+        return NanoflowWidgetUninstallRemoteResult.Retryable("NETWORK_UNAVAILABLE")
+      }
+      logUninstallNetworkGate("http-write", expectedNetwork, matches = true)
+      logUninstallHttpStage("connection-opened", intent)
+      logUninstallHttpStage("write-started", intent)
+      if (state.isCancelled()) throw NanoflowWidgetUninstallHttpCancelled()
       connection.outputStream.bufferedWriter(Charsets.UTF_8).use { it.write(body) }
+      logUninstallHttpStage("write-finished", intent)
+      logUninstallHttpStage("response-wait-started", intent)
       val statusCode = connection.responseCode
-      val text = readBoundedBody(connection, statusCode)
-      if (text == null) {
+      logUninstallHttpStage("response-received", intent, mapOf("statusCode" to statusCode))
+      val text = if (statusCode in 300..399) "" else readBoundedBody(connection, statusCode)
+      val result = if (text == null) {
         NanoflowWidgetUninstallRemoteResult.Terminal("RESPONSE_TOO_LARGE", statusCode)
       } else {
         classifyUninstallResponse(statusCode, text)
       }
-    } catch (error: CancellationException) {
+      logUninstallHttpStage(
+        "finished",
+        intent,
+        mapOf("statusCode" to statusCode, "outcome" to result.telemetryOutcome()),
+      )
+      return result
+    } catch (error: NanoflowWidgetUninstallHttpCancelled) {
+      logUninstallHttpStage("finished", intent, mapOf("outcome" to "cancelled"))
       throw error
     } catch (error: Throwable) {
-      NanoflowWidgetUninstallRemoteResult.Retryable("TRANSPORT_ERROR")
+      logUninstallHttpStage(
+        "finished",
+        intent,
+        mapOf("outcome" to "transport-error", "errorType" to error.javaClass.simpleName),
+      )
+      return NanoflowWidgetUninstallRemoteResult.Retryable("TRANSPORT_ERROR")
     } finally {
-      connection.disconnect()
+      if (state.release(connection)) {
+        logUninstallHttpStage("disconnect-started", intent)
+        runCatching { connection.disconnect() }
+        logUninstallHttpStage("disconnect", intent)
+      }
     }
   }
 

@@ -18,6 +18,16 @@ class NanoflowWidgetBootstrapActivityContractTest {
       ?: error("NanoflowWidgetBootstrapActivity.kt was not found from ${Path.of("").toAbsolutePath()}")
     sourcePath.toFile().readText()
   }
+  private val coordinatorSource: String by lazy {
+    val candidates = listOf(
+      Path.of("src/main/java/app/nanoflow/host/NanoflowWidgetBootstrapCoordinator.kt"),
+      Path.of("app/src/main/java/app/nanoflow/host/NanoflowWidgetBootstrapCoordinator.kt"),
+      Path.of("android/app/src/main/java/app/nanoflow/host/NanoflowWidgetBootstrapCoordinator.kt"),
+    )
+    val sourcePath = candidates.firstOrNull(Files::exists)
+      ?: error("NanoflowWidgetBootstrapCoordinator.kt was not found from ${Path.of("").toAbsolutePath()}")
+    sourcePath.toFile().readText()
+  }
 
   @Test
   fun `bootstrap Activity never blocks or consumes persistence directly`() {
@@ -61,11 +71,30 @@ class NanoflowWidgetBootstrapActivityContractTest {
   }
 
   @Test
+  fun `accepted bootstrap leaves refresh scheduling to durable consumption`() {
+    assertFalse(source.contains("NanoflowWidgetTargetedRefresh"), "the Activity must not own the durable refresh handoff")
+    assertFalse(source.contains("enqueueFollowUp"))
+    assertFalse(source.contains("enqueueTargeted"))
+  }
+
+  @Test
+  fun `accepted binding schedules its first refresh from durable consumption`() {
+    val consumeIndex = coordinatorSource.indexOf("repository.consumeBootstrapUri(uri)")
+    val acceptedIndex = coordinatorSource.indexOf("if (consumption.accepted)")
+    val enqueueIndex = coordinatorSource.indexOf(
+      "enqueueAcceptedBootstrapRefresh(\n            appContext,\n            consumption.appWidgetId,\n            consumption.bindingGeneration,",
+    )
+
+    assertTrue(consumeIndex >= 0, "consumption must own the scheduling handoff")
+    assertTrue(acceptedIndex > consumeIndex, "only an accepted binding may schedule a refresh")
+    assertTrue(enqueueIndex > acceptedIndex, "refresh scheduling must follow the committed binding")
+  }
+
+  @Test
   fun `accepted completion attempts scheduling home and finish in order`() {
     assertTrue(source.contains("internal fun completeAcceptedBootstrap("))
     val body = functionBody("internal fun completeAcceptedBootstrap")
     val periodicIndex = body.indexOf("step = \"periodic-refresh-sync\"")
-    val followUpIndex = body.indexOf("step = \"follow-up-enqueue\"")
     val homeIndex = body.indexOf("step = \"home-launch\"")
     val finallyIndex = body.indexOf("finally")
     val finishIndex = body.indexOf("finish()")
@@ -73,8 +102,7 @@ class NanoflowWidgetBootstrapActivityContractTest {
     val finishReportIndex = body.indexOf("runCatching { reportFailure(\"finish\", error) }", finishCatchIndex)
 
     assertTrue(periodicIndex >= 0, "periodic refresh synchronization must be attempted")
-    assertTrue(followUpIndex > periodicIndex, "follow-up enqueue must follow periodic synchronization")
-    assertTrue(homeIndex > followUpIndex, "HOME launch must follow follow-up enqueue")
+    assertTrue(homeIndex > periodicIndex, "HOME launch must follow periodic synchronization")
     assertTrue(finallyIndex > homeIndex, "finish must be owned by a final completion boundary")
     assertTrue(finishIndex > finallyIndex, "finish must run from finally")
     assertTrue(finishCatchIndex > finishIndex, "finish failure must be caught inside finally")
@@ -104,10 +132,6 @@ class NanoflowWidgetBootstrapActivityContractTest {
           events += "periodic-refresh-sync"
           error("periodic failed")
         },
-        enqueueFollowUp = {
-          events += "follow-up-enqueue"
-          error("follow-up failed")
-        },
         launchHome = {
           events += "home-launch"
           error("HOME failed")
@@ -129,8 +153,6 @@ class NanoflowWidgetBootstrapActivityContractTest {
       listOf(
         "periodic-refresh-sync",
         "report-periodic-refresh-sync",
-        "follow-up-enqueue",
-        "report-follow-up-enqueue",
         "home-launch",
         "report-home-launch",
         "finish",
@@ -146,7 +168,6 @@ class NanoflowWidgetBootstrapActivityContractTest {
     fun deliver(label: String) {
       completeAcceptedBootstrap(
         syncPeriodicRefresh = { events += "$label-periodic" },
-        enqueueFollowUp = { events += "$label-follow-up" },
         launchHome = { events += "$label-home" },
         finish = {
           events += "$label-finish"
@@ -167,12 +188,10 @@ class NanoflowWidgetBootstrapActivityContractTest {
     assertEquals(
       listOf(
         "first-periodic",
-        "first-follow-up",
         "first-home",
         "first-finish",
         "first-report-finish",
         "second-periodic",
-        "second-follow-up",
         "second-home",
         "second-finish",
         "second-report-finish",

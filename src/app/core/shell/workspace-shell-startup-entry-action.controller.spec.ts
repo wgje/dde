@@ -61,8 +61,8 @@ describe('WorkspaceShellStartupEntryActionController', () => {
     expect(deferredClearOwner).toBe('caller');
   });
 
-  it('delegates widget gate mutations to the mutation effect', () => {
-    const { controller, mutationEffect } = createController();
+  it('never delegates crafted widget gate mutations to the mutation effect', () => {
+    const { controller, loadBlackBoxRecorder, mutationEffect, preloadSidebarTools, setSidebarOpen } = createController();
     const context = {
       clearDeferredAfterSuccess: true,
       onFailure: vi.fn(),
@@ -74,11 +74,11 @@ describe('WorkspaceShellStartupEntryActionController', () => {
       widgetGateEntryId: 'entry-1',
     }), context);
 
-    expect(mutationEffect.apply).toHaveBeenCalledWith({
-      intent: 'mark-gate-read',
-      widgetGateEntryId: 'entry-1',
-    }, context);
-    expect(deferredClearOwner).toBe('mutation-effect');
+    expect(mutationEffect.apply).not.toHaveBeenCalled();
+    expect(setSidebarOpen).toHaveBeenCalledWith(true);
+    expect(preloadSidebarTools).toHaveBeenCalledWith('intent');
+    expect(loadBlackBoxRecorder).not.toHaveBeenCalled();
+    expect(deferredClearOwner).toBe('caller');
   });
 
   it('opens and preloads sidebar tools for focus tool intents', () => {
