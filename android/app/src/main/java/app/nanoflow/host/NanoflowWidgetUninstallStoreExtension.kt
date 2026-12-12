@@ -1,0 +1,83 @@
+package app.nanoflow.host
+
+import java.util.UUID
+import kotlinx.coroutines.flow.first
+
+internal fun NanoflowWidgetStore.persistUninstallCredential(
+  operationId: String,
+  credential: NanoflowWidgetUninstallCredential,
+  vault: NanoflowWidgetUninstallVault,
+) = vault.put(operationId, credential)
+
+internal fun NanoflowWidgetStore.clearUninstallCredential(
+  operationId: String,
+  vault: NanoflowWidgetUninstallVault,
+) = vault.clear(operationId)
+
+internal suspend fun NanoflowWidgetStore.knownWidgetIds(): Set<Int> =
+  context.widgetDataStore.data.first().asMap().keys.mapNotNull { key ->
+    val name = key.name
+    name.removePrefix("instance.").removeSuffix(".id").toIntOrNull()
+      ?.takeIf { name.startsWith("instance.") && name.endsWith(".id") }
+  }.toSet()
+
+/** Captures the exact active binding before local retirement clears the instance. */
+internal suspend fun NanoflowWidgetStore.prepareUninstallForDeletion(
+  appWidgetId: Int,
+  vault: NanoflowWidgetUninstallVault,
+): NanoflowWidgetUninstallPreparation {
+  val binding = readBinding()
+    ?: return NanoflowWidgetUninstallPreparation.LocalOnly("active-binding-unavailable")
+  if (binding.bindingGeneration < 1) {
+    return NanoflowWidgetUninstallPreparation.LocalOnly("binding-generation-unavailable")
+  }
+  val instanceId = readInstanceId(appWidgetId)?.trim()?.takeIf(String::isNotEmpty)
+    ?: return NanoflowWidgetUninstallPreparation.LocalOnly("instance-unavailable")
+  val sizeBucket = readSizeBucket(appWidgetId)?.trim()?.takeIf(String::isNotEmpty)
+    ?: return NanoflowWidgetUninstallPreparation.LocalOnly("size-unavailable")
+  val apiOrigin = uninstallApiOrigin() ?: return NanoflowWidgetUninstallPreparation.Blocked
+  val identity = runCatching { ensureDeviceIdentity() }.getOrNull()
+    ?: return NanoflowWidgetUninstallPreparation.Blocked
+  if (identity.deviceId != binding.deviceId) return NanoflowWidgetUninstallPreparation.Blocked
+  if (vault.readInstallationId() != identity.installationId) return NanoflowWidgetUninstallPreparation.Blocked
+  val now = System.currentTimeMillis()
+  return NanoflowWidgetUninstallPreparation.Ready(
+    NanoflowWidgetUninstallCapture(
+      intent = NanoflowWidgetUninstallIntent(
+        operationId = UUID.randomUUID().toString(),
+        appWidgetId = appWidgetId,
+        instanceId = instanceId,
+        hostInstanceId = appWidgetId.toString(),
+        sizeBucket = sizeBucket,
+        deviceId = binding.deviceId,
+        installationId = identity.installationId,
+        bindingGeneration = binding.bindingGeneration,
+        apiOrigin = apiOrigin,
+        createdAtMs = now,
+        updatedAtMs = now,
+      ),
+      credential = NanoflowWidgetUninstallCredential(
+        widgetToken = binding.widgetToken,
+        deviceSecret = identity.deviceSecret,
+        apiOrigin = apiOrigin,
+      ),
+    ),
+  )
+}
+
+/** Recovery-only credential re-capture; requires the exact unchanged device/generation/installation. */
+internal suspend fun NanoflowWidgetStore.captureUninstallCredential(
+  intent: NanoflowWidgetUninstallIntent,
+  vault: NanoflowWidgetUninstallVault,
+): NanoflowWidgetUninstallCredential? {
+  val binding = readBinding() ?: return null
+  if (binding.deviceId != intent.deviceId || binding.bindingGeneration != intent.bindingGeneration) return null
+  val identity = runCatching { ensureDeviceIdentity() }.getOrNull() ?: return null
+  if (identity.deviceId != intent.deviceId || identity.installationId != intent.installationId) return null
+  if (vault.readInstallationId() != intent.installationId) return null
+  if (uninstallApiOrigin() != intent.apiOrigin) return null
+  return NanoflowWidgetUninstallCredential(binding.widgetToken, identity.deviceSecret, intent.apiOrigin)
+}
+
+internal fun NanoflowWidgetStore.uninstallApiOrigin(): String? =
+  normalizeUninstallOrigin(readRuntimeSupabaseUrl() ?: BuildConfig.NANOFLOW_SUPABASE_URL)

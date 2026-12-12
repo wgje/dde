@@ -18,6 +18,7 @@ source_paths:
 | `virus-scan` | file scan workflow | scanner credentials if configured |
 | `cleanup-attachments` | stale attachment cleanup | service-side access |
 | `widget-register` | Widget device registration and rotation through the atomic `apply_widget_register_binding` RPC | user auth |
+| `widget-uninstall` | Retire one Android widget instance | widget bearer and current device binding |
 | `widget-summary` | widget summary read | user auth |
 | `widget-notify` | widget refresh notification | FCM credentials |
 | `widget-black-box-action` | Black Box widget actions | user auth |

@@ -11,6 +11,7 @@ source_paths:
   - android/app/src/main/res/values/strings.xml
   - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetReceiver.kt
   - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetRefreshWorker.kt
+  - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetGateReplayWorker.kt
   - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetRepository.kt
   - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetActionActivity.kt
   - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetActionService.kt
@@ -80,7 +81,7 @@ NanoFlow 当前只保留 Android 手机端小组件路径。它适合在桌面�
 
 | 触发点 | 宿主会做什么 | 你该期待什么 |
 | --- | --- | --- |
-| 新增组件 | `onUpdate()` 立即渲染，并排队一轮刷新 | 新组件很快会有初始界面，但首次摘要通常要等绑定完成 |
+| 新增组件 | `onUpdate()` 先渲染初始界面并排队刷新，列表在桌面请求数据时填充 | 可以先继续操作桌面，首次摘要通常要等绑定完成 |
 | 调整尺寸 | `onAppWidgetOptionsChanged()` 立即重绘，并排队一轮刷新 | 拉伸后布局会变，摘要随后跟上 |
 | 手动点刷新 | 只排队一个 WorkManager 刷新任务 | 每个实例拿到可用摘要后分别重绘，多个实例可能先后更新 |
 | 手机解锁 | `USER_PRESENT` 最多每 2 分钟触发一次自动补刷 | 没有 FCM 时，这是最重要的追平路径之一 |
@@ -90,6 +91,12 @@ NanoFlow 当前只保留 Android 手机端小组件路径。它适合在桌面�
 | 成功 bootstrap | 最多尝试 10 秒 inline refresh，随后再排一轮 follow-up | 刚绑定完成时，桌面可能先显示“已连接，摘要稍后会自动刷新” |
 
 没有 FCM 或 push 不可用时，小组件不会直接失效，而是退化到上面这些兜底路径。你应该把 `手动刷新`、`解锁补刷`、`打开应用后的 burst` 和 `15 分钟周期刷新` 当成正常预期。
+
+### Gate 离线操作
+
+已绑定的小组件可以在断网时处理缓存中的 Gate 条目。点一次「已读」或「完成」后，桌面会先更新该条目。网络恢复后，Android 会在后台重试原操作，无需重新点按。桌面变化早于云端确认，其他设备会在同步后看到结果。
+
+如果系统暂停后台任务，恢复网络后同步可能需要一些时间。若提示「操作未同步，请打开应用检查」，先打开 NanoFlow 核对当前账号和条目状态，再决定是否操作。
 
 ## 点按后会去哪里
 
@@ -117,7 +124,7 @@ NanoFlow 当前只保留 Android 手机端小组件路径。它适合在桌面�
 | `摘要刷新已暂停，请打开 NanoFlow` | 服务端返回了 refresh-disabled，宿主会进入退避窗口 | 打开应用确认服务可用性；短时间内连续猛刷不会绕过这个窗口 |
 | `关联目标已变化，请打开 NanoFlow` | 原来的任务/项目上下文已经变化、软删或实例关联失效 | 打开应用确认目标是否还存在；必要时删掉组件后重新添加 |
 | `Widget 连接未完成，请回到桌面重新点按组件` | bootstrap 回调被拒绝、过期，或者桌面上的实例已经变了 | 回桌面重新点组件；如果已经换号或删过组件，优先重新登录或重加组件 |
-| Toast `网络繁忙，请稍后重试` | Gate / Focus 的乐观更新被远端失败回滚 | 等网络恢复后重试，不要假定刚才那次本地动画已经真正提交成功 |
+| Toast `网络繁忙，请稍后重试` | Focus 操作提交失败或被拒绝 | 等网络恢复后重试，不要假定刚才那次本地动画已经真正提交成功 |
 
 恢复顺序建议固定为：先确认当前账号和网络，再打开 NanoFlow 一次，接着回桌面手动刷新，最后才是删除并重新添加组件。这样最不容易把“暂时未追平”误判成“数据没了”。
 
@@ -126,6 +133,7 @@ NanoFlow 当前只保留 Android 手机端小组件路径。它适合在桌面�
 源码里的解绑和重绑边界是这样的：
 
 - 删除单个组件时，会清掉这个 `appWidgetId` 的本地实例状态、页码、选中项、缓存摘要、pending bootstrap 和 layout 签名。
+- 支持桌面移除同步的版本会先保留该实例的移除请求，再清理本机状态。离线移除时桌面立即更新，网络恢复后补发。同一设备上的其他小组件继续使用各自的绑定。
 - 删除最后一个组件时，还会额外清掉共享 binding 和 pending push token。下一次再添加组件，就一定会重新走 bootstrap。
 - 如果服务端返回的是 `WIDGET_TOKEN_REQUIRED`、`DEVICE_NOT_FOUND`、`DEVICE_REVOKED`、`BINDING_MISMATCH`、`TOKEN_EXPIRED` 或 `TOKEN_INVALID`，宿主会主动清掉本地 binding；你看到的结果通常就是重新回到 setup/auth-required。
 - 如果返回的是 `INSTANCE_CONTEXT_REQUIRED`、`INSTANCE_CONTEXT_INVALID`、`INSTANCE_NOT_ACTIVE` 或 `INSTANCE_BINDING_MISMATCH`，宿主会清掉这个组件实例的上下文；最安全的用户恢复就是先打开应用，必要时把这个组件删掉再重加。

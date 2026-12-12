@@ -247,6 +247,13 @@
       "requiresDataSafetyExport": true
     },
     {
+      "path": "supabase/migrations/20261212213000_widget_uninstall_settlement.sql",
+      "category": "explicit-transaction",
+      "reason": "Adds one service-role routine that locks the current Widget device before settling removal of one exact instance.",
+      "rollbackStrategy": "Rehearse apply and repeat in a synthetic database. Restore or disable the Widget uninstall Edge endpoint before removing the routine. Preserve the original instance tombstones and binding generations.",
+      "requiresDataSafetyExport": true
+    },
+    {
       "path": "supabase/migrations/20261212230000_task_structure_parking_null_semantics.sql",
       "category": "explicit-transaction",
       "reason": "Normalizes SQL NULL and JSONB literal null at task-structure pre/postimage comparison boundaries without relaxing object equality, revision fences, digests, replay, or ACLs.",
