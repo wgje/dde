@@ -140,6 +140,7 @@ export function setup(options?: {
   };
   const syncStateMock = {
     resetSessionExpired: vi.fn(),
+    isSessionExpired: vi.fn(() => false),
   };
 
   const injector = Injector.create({
@@ -792,6 +793,78 @@ describe('isLoginData type guard (tested indirectly via handleLogin)', () => {
     await Promise.resolve();
 
     expect(modalMock.show).not.toHaveBeenCalledWith('migration');
+  });
+});
+
+describe('cloud login sync session restoration', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  function prepareSuccessfulLogin(
+    authMock: ReturnType<typeof setup>['authMock'],
+    service: ReturnType<typeof setup>['service'],
+  ): void {
+    authMock.signIn.mockResolvedValue({ ok: true, value: { userId: 'user-1' } });
+    service.authEmail.set('test@example.com');
+    service.authPassword.set('password123');
+  }
+
+  it('成功云登录在仅同步层标记过期时应发布 session-restored 清除残留状态', async () => {
+    const { service, authMock, syncStateMock, eventBus } = setup();
+    const restoredSources: string[] = [];
+    const subscription = eventBus.onSessionRestored$.subscribe(event => restoredSources.push(event.source));
+    prepareSuccessfulLogin(authMock, service);
+    syncStateMock.isSessionExpired.mockReturnValue(true);
+
+    await service.handleLogin();
+    subscription.unsubscribe();
+
+    expect(restoredSources).toEqual(['AppAuthCoordinator.login']);
+  });
+
+  it('同步层未残留过期标记时不重复发布 session-restored', async () => {
+    const { service, authMock, syncStateMock, eventBus } = setup();
+    const restoredSources: string[] = [];
+    const subscription = eventBus.onSessionRestored$.subscribe(event => restoredSources.push(event.source));
+    prepareSuccessfulLogin(authMock, service);
+    syncStateMock.isSessionExpired.mockReturnValue(false);
+
+    await service.handleLogin();
+    subscription.unsubscribe();
+
+    expect(restoredSources).toEqual([]);
+  });
+
+  it('登录失败时即使同步层标记过期也不发布 session-restored', async () => {
+    const { service, authMock, syncStateMock, eventBus } = setup();
+    const restoredSources: string[] = [];
+    const subscription = eventBus.onSessionRestored$.subscribe(event => restoredSources.push(event.source));
+    authMock.signIn.mockResolvedValue({ ok: false, error: new Error('bad credentials') });
+    service.authEmail.set('test@example.com');
+    service.authPassword.set('password123');
+    syncStateMock.isSessionExpired.mockReturnValue(true);
+
+    await service.handleLogin();
+    subscription.unsubscribe();
+
+    expect(restoredSources).toEqual([]);
+  });
+
+  it('提交代际已过期时不发布 session-restored', async () => {
+    const { service, authMock, syncStateMock, userSessionMock, eventBus, userId } = setup();
+    const restoredSources: string[] = [];
+    const subscription = eventBus.onSessionRestored$.subscribe(event => restoredSources.push(event.source));
+    prepareSuccessfulLogin(authMock, service);
+    syncStateMock.isSessionExpired.mockReturnValue(true);
+    userSessionMock.setCurrentUser.mockImplementation(async () => {
+      userId.set('other-user');
+    });
+
+    await service.handleLogin();
+    subscription.unsubscribe();
+
+    expect(restoredSources).toEqual([]);
   });
 });
 
