@@ -148,30 +148,43 @@ function readScopedStructuralAction(
 
 function isParseableStructure(payload: Record<string, unknown>): boolean {
   const keepChildren = payload['structureKeepChildren'];
-  if (keepChildren !== undefined && !isParseablePlan(keepChildren, false)) return false;
+  if (keepChildren !== undefined && !isParseablePlan(keepChildren, 'keep-children')) return false;
   const restore = payload['structureRestore'];
-  if (restore !== undefined && !isParseablePlan(restore, true)) return false;
+  if (restore !== undefined && !isParseablePlan(restore, 'keep-children-restore')) return false;
   const taskOnlyRestore = payload['structureTaskOnlyRestore'];
-  if (taskOnlyRestore !== undefined && !isRecord(taskOnlyRestore)) return false;
+  if (taskOnlyRestore !== undefined && !isParseableTaskOnlyRestore(taskOnlyRestore)) return false;
   return true;
 }
 
-function isParseablePlan(plan: unknown, withConnections: boolean): boolean {
+function isParseablePlan(plan: unknown, kind: 'keep-children' | 'keep-children-restore'): boolean {
   if (!isRecord(plan)) return false;
-  const deletedTaskId = plan['deletedTaskId'];
-  if (deletedTaskId !== undefined && !isNonEmptyString(deletedTaskId)) return false;
-  const members = plan['members'];
-  if (members !== undefined && !isTaskMemberArray(members)) return false;
-  const connectionIds = plan['connectionIds'];
-  if (connectionIds !== undefined && !isIdArray(connectionIds)) return false;
-  const connections = plan['connections'];
-  if (withConnections && connections !== undefined && !isConnectionRefArray(connections)) return false;
+  if (plan['version'] !== 1 || plan['kind'] !== kind) return false;
+  if (!isNonEmptyString(plan['projectId']) || !isNonEmptyString(plan['deletedTaskId'])) return false;
+  if (kind === 'keep-children-restore' && !isNonEmptyString(plan['operationId'])) return false;
+  if (!isTaskMemberArray(plan['members'])) return false;
+  if (!isIdArray(plan['connectionIds'])) return false;
+  if (kind === 'keep-children-restore') {
+    const connections = plan['connections'];
+    if (connections !== undefined && !isConnectionRefArray(connections)) return false;
+    const revisions = plan['localStructureRevisions'];
+    if (revisions !== undefined && !isStringRecord(revisions)) return false;
+  }
   return true;
+}
+
+function isParseableTaskOnlyRestore(value: unknown): boolean {
+  return isRecord(value)
+    && isNonEmptyString(value['operationId'])
+    && isNonEmptyString(value['deletedTaskId'])
+    && isNonEmptyString(value['expectedDeletedAt']);
 }
 
 function isTaskMemberArray(value: unknown): boolean {
-  return Array.isArray(value)
-    && value.every(member => isRecord(member) && isNonEmptyString(member['taskId']));
+  return Array.isArray(value) && value.length > 0
+    && value.every(member => isRecord(member)
+      && isNonEmptyString(member['taskId'])
+      && isPlanValues(member['pre'])
+      && isPlanValues(member['post']));
 }
 
 function isIdArray(value: unknown): boolean {
@@ -180,7 +193,13 @@ function isIdArray(value: unknown): boolean {
 
 function isConnectionRefArray(value: unknown): boolean {
   return Array.isArray(value)
-    && value.every(connection => isRecord(connection) && isNonEmptyString(connection['id']));
+    && value.every(connection => isRecord(connection)
+      && isNonEmptyString(connection['id'])
+      && isNullableTimestamp(connection['deletedAt']));
+}
+
+function isStringRecord(value: unknown): boolean {
+  return isRecord(value) && Object.values(value).every(isNonEmptyString);
 }
 
 function addKeepChildrenFootprint(
@@ -342,6 +361,35 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0;
+}
+
+function isPlanValues(value: unknown): boolean {
+  return isRecord(value)
+    && isNullableString(value['parentId'])
+    && isNullableInteger(value['stage'])
+    && isFiniteNumber(value['order'])
+    && isFiniteNumber(value['rank'])
+    && isFiniteNumber(value['x'])
+    && isFiniteNumber(value['y'])
+    && isNullableString(value['shortId'])
+    && isNullableTimestamp(value['deletedAt'])
+    && (value['parkingMeta'] === null || isRecord(value['parkingMeta']));
+}
+
+function isNullableString(value: unknown): boolean {
+  return value === null || typeof value === 'string';
+}
+
+function isNullableInteger(value: unknown): boolean {
+  return value === null || Number.isInteger(value);
+}
+
+function isFiniteNumber(value: unknown): boolean {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function isNullableTimestamp(value: unknown): boolean {
+  return value === null || isNonEmptyString(value);
 }
 
 function normalizeId(id: string): string {

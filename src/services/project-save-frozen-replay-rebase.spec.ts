@@ -146,6 +146,118 @@ describe('frozen project mirror replay rebase', () => {
     expect(result.payload.taskDeleteBaseUpdatedAtMap).toEqual({ [ROOT_TASK]: '2026-12-12T00:04:00.000Z' });
   });
 
+  it('keeps an explicit task delete when the frozen payload has no row', () => {
+    const frozenProject = createProject([]);
+    const authoritative = createProject([createTask({ id: ROOT_TASK, structureRevision: '7' })]);
+    const payload = createPayload(
+      frozenProject,
+      createPlan({ taskUpsertIds: [], taskDeleteIds: [ROOT_TASK], taskWriteIntents: {} }),
+      [ROOT_TASK],
+    );
+    payload.taskDeleteBaseUpdatedAtMap = { [ROOT_TASK]: '2026-12-12T00:04:00.000Z' };
+
+    const result = rebaseFrozenProjectMirror({ payload, authoritative });
+
+    expect(result.payload.writePlan?.taskDeleteIds).toEqual([ROOT_TASK]);
+    expect(result.payload.writePlan?.taskUpsertIds).toEqual([]);
+    expect(result.payload.project.tasks).toEqual([]);
+    expect(result.rebasedTaskIds).toEqual([]);
+  });
+
+  it('keeps an explicit connection delete when the frozen payload has no row', () => {
+    const frozenProject = createProject([createTask({ id: ROOT_TASK }), createTask({ id: CHILD_TASK })]);
+    const authoritative = createProject(
+      [createTask({ id: ROOT_TASK }), createTask({ id: CHILD_TASK })],
+      [createConnection({ id: CONNECTION_ID, updatedAt: '2026-12-12T00:10:00.000Z' })],
+    );
+    const payload = createPayload(
+      frozenProject,
+      createPlan({
+        taskUpsertIds: [],
+        taskWriteIntents: {},
+        connectionUpsertIds: [],
+        connectionDeleteIds: [CONNECTION_ID],
+      }),
+    );
+
+    const result = rebaseFrozenProjectMirror({ payload, authoritative });
+
+    expect(result.payload.writePlan?.connectionDeleteIds).toEqual([CONNECTION_ID]);
+    expect(result.payload.writePlan?.connectionUpsertIds).toEqual([]);
+  });
+
+  it('rebases a newer body-only edit when the structure revision is unchanged', () => {
+    const frozen = createProject([createTask({
+      id: ROOT_TASK, structureRevision: '7', updatedAt: '2026-12-12T00:10:00.000Z', content: 'old',
+    })]);
+    const authoritative = createProject([createTask({
+      id: ROOT_TASK, structureRevision: '7', updatedAt: '2026-12-12T00:12:00.000Z', content: 'new',
+    })]);
+    const payload = createPayload(
+      frozen,
+      createPlan({ taskUpsertIds: [ROOT_TASK], taskWriteIntents: { [ROOT_TASK]: 'task_full_upsert' } }),
+    );
+
+    const result = rebaseFrozenProjectMirror({ payload, authoritative });
+
+    expect(result.rebasedTaskIds).toEqual([ROOT_TASK]);
+    expect(result.payload.project.tasks[0]?.content).toBe('new');
+  });
+
+  it('rebases a newer dock-only edit when the structure revision is unchanged', () => {
+    const frozen = createProject([createTask({
+      id: ROOT_TASK, structureRevision: '7', updatedAt: '2026-12-12T00:10:00.000Z', expected_minutes: 15,
+    })]);
+    const authoritative = createProject([createTask({
+      id: ROOT_TASK, structureRevision: '7', updatedAt: '2026-12-12T00:12:00.000Z', expected_minutes: 30,
+    })]);
+    const payload = createPayload(
+      frozen,
+      createPlan({ taskUpsertIds: [ROOT_TASK], taskWriteIntents: { [ROOT_TASK]: 'task_full_upsert' } }),
+    );
+
+    const result = rebaseFrozenProjectMirror({ payload, authoritative });
+
+    expect(result.rebasedTaskIds).toEqual([ROOT_TASK]);
+    expect(result.payload.project.tasks[0]?.expected_minutes).toBe(30);
+  });
+
+  it('keeps a newer frozen body-only edit over an older store row', () => {
+    const frozen = createProject([createTask({
+      id: ROOT_TASK, structureRevision: '7', updatedAt: '2026-12-12T00:12:00.000Z', content: 'frozen',
+    })]);
+    const authoritative = createProject([createTask({
+      id: ROOT_TASK, structureRevision: '7', updatedAt: '2026-12-12T00:10:00.000Z', content: 'store',
+    })]);
+    const payload = createPayload(
+      frozen,
+      createPlan({ taskUpsertIds: [ROOT_TASK], taskWriteIntents: { [ROOT_TASK]: 'task_full_upsert' } }),
+    );
+
+    const result = rebaseFrozenProjectMirror({ payload, authoritative });
+
+    expect(result.payload).toBe(payload);
+    expect(result.rebasedTaskIds).toEqual([]);
+  });
+
+  it('changes the rebase key when planning fields differ at the same revision', () => {
+    const frozen = createProject([createTask({ id: ROOT_TASK, structureRevision: '5' })]);
+    const payload = createPayload(
+      frozen,
+      createPlan({ taskUpsertIds: [ROOT_TASK], taskWriteIntents: { [ROOT_TASK]: 'task_full_upsert' } }),
+    );
+    const first = rebaseFrozenProjectMirror({
+      payload,
+      authoritative: createProject([createTask({ id: ROOT_TASK, structureRevision: '7', expected_minutes: 15 })]),
+    });
+    const second = rebaseFrozenProjectMirror({
+      payload,
+      authoritative: createProject([createTask({ id: ROOT_TASK, structureRevision: '7', expected_minutes: 30 })]),
+    });
+
+    expect(first.rebaseKey).not.toBe(second.rebaseKey);
+  });
+
   it('drops a connection delete that the authoritative state no longer holds', () => {
     const frozenProject = createProject(
       [createTask({ id: ROOT_TASK }), createTask({ id: CHILD_TASK, parentId: ROOT_TASK })],

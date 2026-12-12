@@ -5,8 +5,8 @@
  * 已结算，这份快照里的 tombstone / parent / connection 状态就是过期的。
  * 直接用旧快照重放会把已恢复的任务重新 tombstone，或重复连接变更。
  *
- * 这里以 structureRevision（服务端结构修订）、deletedAt 与结构字段本身为准，
- * 把过期实体替换为当前权威本地实体（保留最新正文），并重建写集；
+ * 这里以 structureRevision（服务端结构修订）、deletedAt、结构字段与完整业务字段为准，
+ * 把过期实体替换为当前权威本地实体（保留最新正文与 Dock/恢复字段），并重建写集；
  * 原队列 action 不被修改，作为原始证据保留。
  *
  * 数据安全边界：
@@ -14,8 +14,8 @@
  *   入队之后发生的远端变更（sync_delete_tasks 以 base 做 CAS）。
  * - 只按 payload 已排的写集改判方向；权威出现 tombstone 时丢弃过期 upsert，
  *   不能凭空补一条本 action 从未排过的 delete。
- * - 只有当前 store 行可证明不旧于冻结行（structureRevision 单调，缺失时看 updatedAt/deletedAt）
- *   才作为权威；更旧/同代/无法比较时保留冻结行，绝不覆盖或剪枝。
+ * - 只有当前 store 行可证明不旧于冻结行（structureRevision 单调；修订相同且结构一致时
+ *   由 updatedAt 决定正文/Dock 变更）才作为权威；更旧/同代/无法比较时保留冻结行。
  * - 本地缺失 ≠ 已删除：缺失行保留冻结数据；无时间证据的连接不得写出（调用方整体延后），
  *   只有显式墓碑才丢弃 upsert。
  * - id 查找大小写不敏感，但不改写已持久化的 id 文本。
@@ -105,10 +105,14 @@ function rebaseTasks(
     const payloadTask = payloadTasks.get(id);
     // 本地缺失 ≠ 已删除：可能只是项目尚未水合，保留冻结行，等待完整证据或显式墓碑。
     if (!current) continue;
-    // 只有能证明当前行不旧于冻结行时才允许改写方向/剪枝；更旧、同代或无法比较时保留冻结行。
-    if (payloadTask && resolveTaskAuthority(payloadTask, current) !== 'current') continue;
     const wasUpsert = state.upserts.has(id);
     const wasDelete = state.deletes.has(id);
+    // 冻结快照里没有这一行时没有内容/时间证据可比较；显式删除必须保持删除方向。
+    // 把 delete 反转为 upsert 会复活用户已要求删除的任务；服务端删除 CAS 仍会
+    // 拒绝删除基线之后发生的远端变更，因此保留删除是 fail-closed 的。
+    if (!payloadTask && wasDelete) continue;
+    // 只有能证明当前行不旧于冻结行时才允许改写方向/剪枝；更旧、同代或无法比较时保留冻结行。
+    if (payloadTask && resolveTaskAuthority(payloadTask, current) !== 'current') continue;
     if (current.deletedAt) {
       if (!wasDelete) {
         // 显式墓碑：丢弃过期 upsert，不凭空补 delete。
@@ -124,7 +128,7 @@ function rebaseTasks(
       state.upserts.add(id);
     }
     const changedClass = wasUpsert !== state.upserts.has(id) || wasDelete !== state.deletes.has(id);
-    if (changedClass || !payloadTask || isTaskStructurallyStale(payloadTask, current)) {
+    if (changedClass || !payloadTask || isTaskPayloadStale(payloadTask, current)) {
       state.rebasedIds.add(id);
       state.replacements.set(id, withPreservedId(payloadTask, current));
     }
@@ -149,6 +153,10 @@ function rebaseConnections(
       }
       continue;
     }
+    const wasUpsert = state.upserts.has(id);
+    const wasDelete = state.deletes.has(id);
+    // 同任务：冻结快照缺少该连接行时没有可比较证据，显式删除不能被反转为 upsert。
+    if (!payloadConnection && wasDelete) continue;
     if (payloadConnection) {
       const authority = resolveConnectionAuthority(payloadConnection, current);
       if (authority !== 'current') {
@@ -159,8 +167,6 @@ function rebaseConnections(
         continue;
       }
     }
-    const wasUpsert = state.upserts.has(id);
-    const wasDelete = state.deletes.has(id);
     if (current.deletedAt) {
       if (!wasDelete) {
         state.upserts.delete(id);
@@ -192,7 +198,11 @@ function resolveTaskAuthority(payloadTask: Task, currentTask: Task): RowAuthorit
   if (payloadRevision !== null && currentRevision !== null) {
     if (currentRevision > payloadRevision) return 'current';
     if (currentRevision < payloadRevision) return 'payload';
-    return 'ambiguous';
+    // 结构修订相同且结构字段一致时，正文/Dock 字段仍可能各自更新；此时用
+    // updatedAt 决定谁更新，否则旧冻结正文会覆盖更新的本地编辑。结构字段不一致
+    // 而修订号相同属于不可解释状态，继续 fail-closed 保留冻结行。
+    if (taskStructureKey(payloadTask) !== taskStructureKey(currentTask)) return 'ambiguous';
+    return resolveTimestampAuthority(payloadTask, currentTask);
   }
   return resolveTimestampAuthority(payloadTask, currentTask);
 }
@@ -379,10 +389,10 @@ function orderIds(originalIds: string[], ids: Set<string>, idText: Map<string, s
   return ordered;
 }
 
-function isTaskStructurallyStale(payloadTask: Task, currentTask: Task): boolean {
+function isTaskPayloadStale(payloadTask: Task, currentTask: Task): boolean {
   if ((payloadTask.structureRevision ?? null) !== (currentTask.structureRevision ?? null)) return true;
   if (!!payloadTask.deletedAt !== !!currentTask.deletedAt) return true;
-  return taskStructureKey(payloadTask) !== taskStructureKey(currentTask);
+  return taskMirrorKey(payloadTask) !== taskMirrorKey(currentTask);
 }
 
 function taskStructureKey(task: Task): string {
@@ -448,9 +458,13 @@ function buildRebaseKey(
 }
 
 function taskMirrorKey(task: Task): string {
-  return stableValue([
-    task.title,
-    task.content,
+  // 覆盖完整持久化/恢复面：任何会进入 sync payload 或恢复证据的字段都必须参与，
+  // 否则同时间戳的字段变化会复用旧 operation id，触发 operation_id_payload_mismatch。
+  return stableValue([taskMirrorStructureFields(task), taskMirrorBusinessFields(task)]);
+}
+
+function taskMirrorStructureFields(task: Task): readonly unknown[] {
+  return [
     task.stage ?? null,
     task.parentId ?? null,
     task.order,
@@ -458,18 +472,32 @@ function taskMirrorKey(task: Task): string {
     task.x,
     task.y,
     task.status,
-    task.updatedAt ?? null,
     task.structureRevision ?? null,
     task.shortId ?? null,
+    task.displayId ?? null,
     task.deletedAt ?? null,
+    task.deletedMeta ?? null,
+    task.deletedConnections ?? null,
+    task.hasIncompleteTask ?? null,
     task.parkingMeta ?? null,
+  ];
+}
+
+function taskMirrorBusinessFields(task: Task): readonly unknown[] {
+  return [
+    task.title,
+    task.content,
+    task.updatedAt ?? null,
     task.attachments ?? null,
     task.tags ?? null,
     task.priority ?? null,
     task.dueDate ?? null,
     task.completedAt ?? null,
+    task.expected_minutes ?? null,
+    task.cognitive_load ?? null,
+    task.wait_minutes ?? null,
     task.attentionMeta ?? null,
-  ]);
+  ];
 }
 
 function collectIdText(payload: ProjectPayload, plan: ProjectSaveWritePlan): Map<string, string> {

@@ -159,6 +159,7 @@ describe('project save structural fence', () => {
 
     expect([...fence.taskIds].sort()).toEqual([ROOT_TASK, CHILD_TASK].sort());
     expect([...fence.connectionIds]).toEqual([MANIFEST_CONNECTION]);
+    expect(hasUnknownStructuralCoverage(fence)).toBe(false);
     expect(isTaskFenced(fence, CHILD_TASK)).toBe(true);
     expect(isTaskFenced(fence, UNRELATED_TASK)).toBe(false);
     expect(isConnectionFenced(fence, MANIFEST_CONNECTION)).toBe(true);
@@ -170,6 +171,7 @@ describe('project save structural fence', () => {
       { userId: OWNER, projectId: PROJECT_ID },
     );
 
+    expect(hasUnknownStructuralCoverage(fence)).toBe(false);
     expect(isTaskFenced(fence, ROOT_TASK)).toBe(true);
     expect(isConnectionFenced(fence, MANIFEST_CONNECTION)).toBe(true);
   });
@@ -312,6 +314,55 @@ describe('project save structural fence', () => {
     expect(fence.taskIds.has(CHILD_TASK)).toBe(true);
     expect(fence.connectionIds.has(MANIFEST_CONNECTION)).toBe(true);
     expect(isTaskFenced(fence, UNRELATED_TASK)).toBe(true);
+  });
+
+  it('fails closed when required structural plan fields are missing or invalid', () => {
+    const base = keepChildrenPayload();
+    const validPlan = base.structureKeepChildren as Record<string, unknown>;
+    const invalidPlans: unknown[] = [
+      {},
+      { ...validPlan, version: 2 },
+      { ...validPlan, kind: 'keep-children-restore' },
+      { ...validPlan, deletedTaskId: undefined },
+      { ...validPlan, members: [] },
+      { ...validPlan, members: [{ taskId: ROOT_TASK }] },
+      { ...validPlan, connectionIds: undefined },
+      { ...validPlan, connectionIds: [42] },
+    ];
+    for (const plan of invalidPlans) {
+      const fence = collectStructuralFenceFootprint(
+        [actionWithPayload(keepChildrenPayload({ structureKeepChildren: plan }))],
+        { userId: OWNER, projectId: PROJECT_ID },
+      );
+      expect(hasUnknownStructuralCoverage(fence)).toBe(true);
+      expect(isTaskFenced(fence, UNRELATED_TASK)).toBe(true);
+    }
+  });
+
+  it('fails closed for incomplete restore and root-only recovery plans', () => {
+    const restore = createRestoreAction().payload as unknown as Record<string, unknown>;
+    const restorePlan = restore['structureRestore'] as Record<string, unknown>;
+    const invalidRestorePlans: unknown[] = [
+      { ...restorePlan, operationId: undefined },
+      { ...restorePlan, members: [] },
+      { ...restorePlan, connections: [{ id: MANIFEST_CONNECTION }] },
+      { ...restorePlan, localStructureRevisions: { [ROOT_TASK]: '' } },
+    ];
+    for (const plan of invalidRestorePlans) {
+      const fence = collectStructuralFenceFootprint(
+        [actionWithPayload({ ...restore, structureRestore: plan })],
+        { userId: OWNER, projectId: PROJECT_ID },
+      );
+      expect(hasUnknownStructuralCoverage(fence)).toBe(true);
+    }
+    const taskOnlyRestore = { operationId: 'operation-keep-children', deletedTaskId: ROOT_TASK };
+    const fence = collectStructuralFenceFootprint(
+      [actionWithPayload({
+        task: { id: ROOT_TASK }, projectId: PROJECT_ID, sourceUserId: OWNER, structureTaskOnlyRestore: taskOnlyRestore,
+      })],
+      { userId: OWNER, projectId: PROJECT_ID },
+    );
+    expect(hasUnknownStructuralCoverage(fence)).toBe(true);
   });
 
   it('does not throw on malformed arrays and keeps root entity evidence', () => {
