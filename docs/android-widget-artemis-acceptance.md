@@ -267,3 +267,12 @@ ffprobe -v error -select_streams v:0 `
 3. 本轮 `332` 已从 Launcher 移除。ADB 确认其余实例与验收 APK 仍在。设备记录了 `widget_instance_uninstall`，随后因它是该隔离安装的最后一个组件而记录 `widget_instance_uninstall_all`。Supabase 独立读回 `332` 仍为活动状态，代际为 `1`。当前验收 APK 的卸载链路止于本地，服务端结算仍待修复和复验。
 
 ARTEMIS Pro 轨迹 `7f00fd4c-3454-46e4-ad3d-0540e69fad00` 识别了组件，但菜单坐标偏移，停止后由 ADB 基于实时画面完成一次有效点击。录屏为 `D:/Tools/artemis-local/widgetgate-authenticated-20261212/widgetgate-332-removal-action.mp4`，`ffprobe` 读回 1280×852、749 帧、168.94 秒。
+
+### 2026-12-12 主空间 v7：VPN 断网保护与补传
+
+1. 在主空间 `user 0` 用隔离 APK `app.nanoflow.widgetgate` `0.1.2-reconnect-v7`，从 Launcher「小部件 → 安卓小部件 → NanoFlow 移除验收」新增。核对新增实例号和 provider，再用测试账号绑定；不要操作正式 `app.nanoflow.twa` 的组件。本轮为 `341`，包与构建件 SHA-256 均为 `360ab8ab16022d44166da9242ad2ae2f6799dd33ff122df4b0a27d65befd75b8`。ARTEMIS 通过 `helper` 读取截图和层级，ADB 在本机使用服务端口 `5038`。
+2. 绑定并返回桌面。云端读回代际 `1`，摘要 HTTP 200 并显示；本轮记录一次 bootstrap 定向请求，两次独立的 TWA session burst 请求。并发回调合并以 258 项原生测试为准，该样本只覆盖一个绑定。
+3. 记录实例号、现有组件列表和 Wi-Fi 原始状态。保留 VPN、关闭 Wi-Fi，确认默认网络为 `none`，再长按隔离组件并点击「移除」。本轮 app 内 VPN 仍说已验证，但识别不到可用传输，记录 `KNOWN_NO_PHYSICAL` 并且没有读取凭据或发 HTTP。只移除了 `341`。
+4. 恢复 Wi-Fi，先不打开应用，读回云端状态；若 HyperOS 冻结进程，分别标记后台补传未通过和待办仍保留。当前样本 `05:55:40.909Z` 冻结，`05:58:06Z` 云端仍活动。打开隔离应用后原进程解冻，同一待办只启动一次 HTTP，`05:58:29.774405Z` 云端结算，`05:58:30.564Z` 原生确认。切回桌面，确保现有组件仍在、临时回环已撤销。
+
+录屏 `D:/Tools/artemis-local/widget-uninstall-integrated-v7-20261212/widget341-v7-offline-removal.mp4`（H.264、1280×852、572 帧、155.69 秒）覆盖桌面操作；较晚的前台补传由 `widget341-v7-removal-events.log` 和数据库读回确认。后台自动恢复、正式 TWA、手机适配及跨设备时延没有在此样本验收通过。
