@@ -117,6 +117,32 @@ function createLocalBackupService(
   ] }).get(DisasterBackupService);
 }
 
+function createRemoteBackupService(
+  logger: {
+    info: ReturnType<typeof vi.fn>;
+    warn: ReturnType<typeof vi.fn>;
+    error: ReturnType<typeof vi.fn>;
+    debug: ReturnType<typeof vi.fn>;
+  },
+  queryError: unknown,
+): DisasterBackupService {
+  const { client } = createBackupTableClient({}, { error: queryError });
+  return Injector.create({ providers: [
+    { provide: DisasterBackupService, useClass: DisasterBackupService },
+    { provide: LoggerService, useValue: { category: () => logger } },
+    { provide: AuthService, useValue: { currentUserId: vi.fn(() => 'user-1') } },
+    { provide: ThemeService, useValue: { theme: signal('forest'), colorMode: signal('dark') } },
+    { provide: UiStateService, useValue: { layoutDirection: signal('rtl'), floatingWindowPref: signal('fixed') } },
+    { provide: PreferenceService, useValue: { autoResolveConflicts: signal(false) } },
+    { provide: FocusPreferenceService, useValue: { preferences: signal({}), getPreferences: vi.fn(() => ({})) } },
+    { provide: BlackBoxService, useValue: { entriesMap: signal(new Map()) } },
+    { provide: ConflictStorageService, useValue: { getAllConflicts: vi.fn().mockResolvedValue([]) } },
+    { provide: SupabaseClientService, useValue: { isConfigured: true, client: vi.fn(() => client) } },
+    { provide: ExternalSourceLinkService, useValue: { ensureLoaded: vi.fn().mockResolvedValue(undefined), activeLinksForTask: vi.fn(() => []) } },
+    { provide: ExternalSourceCacheService, useValue: { loadPendingLinks: vi.fn().mockResolvedValue([]) } },
+  ] }).get(DisasterBackupService);
+}
+
 function createActionQueueOwnerStorageService(): ActionQueueOwnerStorageService {
   return Injector.create({ providers: [
     { provide: ActionQueueOwnerStorageService, useClass: ActionQueueOwnerStorageService },
@@ -1124,6 +1150,45 @@ describe('DisasterBackupService', () => {
       '备份远端用户状态读取已延后，继续生成本地备份',
       expect.objectContaining({ table: 'user_preferences' }),
     );
+  });
+
+  it.each([
+    ['503', { code: '503', message: 'Service unavailable' }],
+    ['408', { code: '408', message: 'Request timeout' }],
+    ['429', { code: '429', message: 'Too many requests' }],
+  ])('buildLocalPayload defers cloud coverage on transient %s without losing local data', async (_label, queryError) => {
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+    const service = createRemoteBackupService(logger, queryError);
+
+    const payload = await service.buildLocalPayload([createProject()], {
+      autoBackupEnabled: true,
+      autoBackupIntervalMs: 900000,
+    });
+
+    expect(payload.projects).toHaveLength(1);
+    expect(payload.coverage).toEqual(expect.objectContaining({
+      includesProjectData: true,
+      includesLocalState: true,
+      includesCloudUserState: false,
+    }));
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.stringContaining('exporting local evidence with cloud coverage deferred'),
+      expect.objectContaining({ table: 'user_preferences' }),
+    );
+    expect(logger.error).not.toHaveBeenCalled();
+  });
+
+  it('buildLocalPayload keeps auth failures fail-closed instead of exporting a partial cloud snapshot', async () => {
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+    const service = createRemoteBackupService(logger, { code: '401', message: 'Unauthorized' });
+
+    await expect(service.buildLocalPayload([createProject()], {
+      autoBackupEnabled: true,
+      autoBackupIntervalMs: 900000,
+    })).rejects.toThrow(/Backup table user_preferences query failed/);
+
+    expect(logger.warn).not.toHaveBeenCalled();
+    expect(logger.error).toHaveBeenCalled();
   });
 
   it('buildLocalPayload should include only current owner conflict records from real conflict storage', async () => {
