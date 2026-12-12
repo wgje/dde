@@ -19,7 +19,7 @@ export interface StartupEntryIntent {
   rawIntent: string | null;
   /** Android 小组件经 TWA bootstrap 进入时，entry 会是 twa，这里保留小组件来源语义。 */
   androidWidgetBootstrap?: true;
-  /** 小组件大门按钮透传的 BlackBoxEntry ID（mark-gate-read / mark-gate-complete 专用）。 */
+  /** 历史小组件 gate entry ID 兼容字段；Web 启动入口不执行 gate mutation，解析结果恒为 null。 */
   widgetGateEntryId: string | null;
 }
 
@@ -112,6 +112,14 @@ function isWidgetGateMutationIntent(value: StartupEntryIntentKind | null): value
   return value === 'mark-gate-read' || value === 'mark-gate-complete';
 }
 
+function normalizeWebStartupEntryIntentKind(
+  value: StartupEntryIntentKind | null,
+): StartupEntryIntentKind | null {
+  // Web URL 和持久化启动意图没有合法的 gate mutation 生产者：真实小组件按钮由原生接收器
+  // 持久化重放执行。伪造或历史遗留的 mark-gate-* 一律降级为只读导航，绝不触发写入。
+  return isWidgetGateMutationIntent(value) ? 'open-focus-tools' : value;
+}
+
 function isUuidLike(value: string | null): value is string {
   return typeof value === 'string' && UUID_LIKE_PATTERN.test(value);
 }
@@ -152,15 +160,12 @@ export function resolveStartupEntryIntent(routeUrl: string | null): StartupEntry
   }
 
   const rawIntent = params.get('intent');
-  const rawGateEntryId = params.get('widgetGateEntryId');
   const parsedIntent = isStartupEntryIntentKind(rawIntent) ? rawIntent : null;
   const intent: StartupEntryIntent = {
     entry: rawEntry,
-    intent: parsedIntent,
+    intent: normalizeWebStartupEntryIntentKind(parsedIntent),
     rawIntent,
-    widgetGateEntryId: isWidgetGateMutationIntent(parsedIntent) && isUuidLike(rawGateEntryId)
-      ? rawGateEntryId
-      : null,
+    widgetGateEntryId: null,
   };
 
   if (rawEntry === 'twa' && params.get('widgetBootstrap') === '1') {
@@ -186,17 +191,15 @@ export function normalizeStartupEntryIntent(value: unknown): StartupEntryIntent 
     : typeof record.intent === 'string'
       ? record.intent
       : null;
-  const intent = typeof record.intent === 'string' && isStartupEntryIntentKind(record.intent)
+  const parsedIntent = typeof record.intent === 'string' && isStartupEntryIntentKind(record.intent)
     ? record.intent
     : null;
 
-  const rawGateEntryId = typeof record.widgetGateEntryId === 'string' ? record.widgetGateEntryId : null;
-
   const intentValue: StartupEntryIntent = {
     entry: rawEntry,
-    intent,
+    intent: normalizeWebStartupEntryIntentKind(parsedIntent),
     rawIntent,
-    widgetGateEntryId: isWidgetGateMutationIntent(intent) && isUuidLike(rawGateEntryId) ? rawGateEntryId : null,
+    widgetGateEntryId: null,
   };
 
   if (rawEntry === 'twa' && record.androidWidgetBootstrap === true) {

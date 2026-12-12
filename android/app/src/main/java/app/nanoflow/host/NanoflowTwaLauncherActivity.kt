@@ -15,6 +15,26 @@ import androidx.lifecycle.lifecycleScope
 import com.google.androidbrowserhelper.trusted.LauncherActivity
 import com.google.androidbrowserhelper.trusted.TwaProviderPicker
 
+/**
+ * Activity extras are not an authenticated command channel. Gate mutations must
+ * use the widget receiver's owner/generation-fenced durable replay path.
+ */
+internal data class SafeActivityLaunchSelection(
+  val launchIntent: NanoFlowLaunchIntent,
+)
+
+internal fun selectSafeActivityLaunch(
+  requestedIntent: NanoFlowLaunchIntent,
+): SafeActivityLaunchSelection {
+  val launchIntent = when (requestedIntent) {
+    NanoFlowLaunchIntent.MARK_GATE_READ,
+    NanoFlowLaunchIntent.MARK_GATE_COMPLETE,
+    -> NanoFlowLaunchIntent.OPEN_FOCUS_TOOLS
+    else -> requestedIntent
+  }
+  return SafeActivityLaunchSelection(launchIntent)
+}
+
 class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
   private val lifecycleRegistry = LifecycleRegistry(this)
   override val lifecycle: Lifecycle
@@ -266,20 +286,25 @@ class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
   }
 
   private fun resolveLaunchRequest(): LaunchRequest {
-    return cachedLaunchRequest ?: LaunchRequest(
-      appWidgetId = intent?.getIntExtra(EXTRA_APP_WIDGET_ID, AppWidgetManager.INVALID_APPWIDGET_ID)
-        ?: AppWidgetManager.INVALID_APPWIDGET_ID,
-      launchIntent = intent?.getStringExtra(EXTRA_LAUNCH_INTENT)
+    return cachedLaunchRequest ?: run {
+      val requestedIntent = intent?.getStringExtra(EXTRA_LAUNCH_INTENT)
         ?.let { value -> NanoFlowLaunchIntent.entries.find { it.name == value } }
-        ?: NanoFlowLaunchIntent.OPEN_WORKSPACE,
-      taskIndex = intent?.getIntExtra(NanoflowWidgetReceiver.EXTRA_TASK_INDEX, -1) ?: -1,
-      taskId = intent?.getStringExtra(NanoflowWidgetReceiver.EXTRA_TASK_ID)?.takeIf { it.isNotBlank() },
-      entrySource = intent?.getStringExtra(EXTRA_ENTRY_SOURCE)
-        ?.let { value -> NanoFlowEntrySource.entries.find { it.name == value } }
-        ?: NanoFlowEntrySource.TWA,
-      gateEntryId = intent?.getStringExtra(EXTRA_GATE_ENTRY_ID),
-    ).also { request ->
-      cachedLaunchRequest = request
+        ?: NanoFlowLaunchIntent.OPEN_WORKSPACE
+      val safeSelection = selectSafeActivityLaunch(requestedIntent)
+      LaunchRequest(
+        appWidgetId = intent?.getIntExtra(EXTRA_APP_WIDGET_ID, AppWidgetManager.INVALID_APPWIDGET_ID)
+          ?: AppWidgetManager.INVALID_APPWIDGET_ID,
+        launchIntent = safeSelection.launchIntent,
+        taskIndex = intent?.getIntExtra(NanoflowWidgetReceiver.EXTRA_TASK_INDEX, -1) ?: -1,
+        taskId = intent?.getStringExtra(NanoflowWidgetReceiver.EXTRA_TASK_ID)?.takeIf { it.isNotBlank() },
+        entrySource = intent?.getStringExtra(EXTRA_ENTRY_SOURCE)
+          ?.let { value -> NanoFlowEntrySource.entries.find { it.name == value } }
+          ?: NanoFlowEntrySource.TWA,
+        // Gate mutations are receiver-only; Activity extras must never carry an entry target.
+        gateEntryId = null,
+      ).also { request ->
+        cachedLaunchRequest = request
+      }
     }
   }
 

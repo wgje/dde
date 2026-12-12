@@ -232,7 +232,7 @@ class NanoflowWidgetStore internal constructor(
     val normalizedInstallationId = payload.installationId.trim().also { require(it.isNotEmpty()) }
     val normalizedDeviceId = payload.deviceId.trim().also { require(it.isNotEmpty()) }
     val normalizedExpiresAt = payload.expiresAt.trim().also { require(it.isNotEmpty()) }
-    val normalizedSupabaseUrl = payload.supabaseUrl?.trim()?.trimEnd('/')?.takeIf { it.isNotBlank() }
+    val normalizedSupabaseUrl = NanoflowWidgetEndpointPolicy.validatedBootstrapOriginOrNull(payload.supabaseUrl)
     val normalizedAcceptedPushToken = acceptedPushToken?.trim()?.takeIf { it.isNotBlank() }
     val hostWidgetId = requireNotNull(payload.hostInstanceId.toIntOrNull())
     val hostInstanceId = requireNotNull(payload.instanceId?.trim()?.takeIf { it.isNotBlank() })

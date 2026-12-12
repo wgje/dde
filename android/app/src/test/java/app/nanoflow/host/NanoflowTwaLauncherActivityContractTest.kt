@@ -3,9 +3,15 @@ package app.nanoflow.host
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
 class NanoflowTwaLauncherActivityContractTest {
   private val source: String by lazy {
     val candidates = listOf(
@@ -66,6 +72,49 @@ class NanoflowTwaLauncherActivityContractTest {
     assertTrue(immediateBody.contains("commitPreparedLaunch"))
     assertFalse(immediateBody.contains("launchCoordinator"))
     assertFalse(immediateBody.contains("lifecycleScope"))
+  }
+
+  @Test
+  fun `external gate mutation extras are downgraded to safe focus navigation`() {
+    val entryId = "11111111-1111-4111-8111-111111111111"
+    listOf(
+      NanoFlowLaunchIntent.MARK_GATE_READ,
+      NanoFlowLaunchIntent.MARK_GATE_COMPLETE,
+    ).forEach { requested ->
+      val selection = selectSafeActivityLaunch(requested)
+      assertEquals(NanoFlowLaunchIntent.OPEN_FOCUS_TOOLS, selection.launchIntent)
+
+      val launchUri = NanoflowBootstrapContract.buildLaunchUri(
+        NanoFlowEntrySource.TWA,
+        selection.launchIntent,
+        bridgeContext = null,
+        gateEntryId = null,
+      ).toString()
+      assertTrue(launchUri.contains("intent=open-focus-tools"))
+      assertFalse(launchUri.contains("mark-gate-"))
+      assertFalse(launchUri.contains("widgetGateEntryId"))
+    }
+  }
+
+  @Test
+  fun `launcher navigation intents remain unchanged`() {
+    listOf(
+      NanoFlowLaunchIntent.OPEN_WORKSPACE,
+      NanoFlowLaunchIntent.OPEN_FOCUS_TOOLS,
+      NanoFlowLaunchIntent.OPEN_BLACKBOX_RECORDER,
+    ).forEach { requested ->
+      val selection = selectSafeActivityLaunch(requested)
+      assertEquals(requested, selection.launchIntent)
+    }
+  }
+
+  @Test
+  fun `launcher request resolution uses the safe selection boundary`() {
+    val body = functionBody("private fun resolveLaunchRequest")
+    assertTrue(body.contains("selectSafeActivityLaunch("))
+    assertTrue(body.contains("safeSelection.launchIntent"))
+    assertTrue(body.contains("gateEntryId = null"))
+    assertFalse(body.contains("getStringExtra(EXTRA_GATE_ENTRY_ID)"))
   }
 
   @Test

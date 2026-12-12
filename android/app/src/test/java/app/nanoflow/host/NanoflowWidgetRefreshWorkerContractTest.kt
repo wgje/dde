@@ -249,6 +249,12 @@ class NanoflowWidgetRefreshWorkerContractTest {
   }
 
   @Test
+  fun `credential transports refuse redirects`() {
+    assertTrue(blockAfter(repository, "private suspend fun postJson").contains("instanceFollowRedirects = false"))
+    assertTrue(readSource("NanoflowWidgetUninstallTransport.kt").contains("instanceFollowRedirects = false"))
+  }
+
+  @Test
   fun `exact-nine files retain approved caps`() {
     // Uninstall outbox recovery wake adds one line to the refresh worker.
     // Bootstrap follow-up sweep state owns the claim settle/release decision.

@@ -14,18 +14,24 @@ function startupIntent(input: Partial<StartupEntryIntent>): StartupEntryIntent {
 }
 
 describe('resolveWorkspaceStartupEntryIntentAction', () => {
-  it('routes widget gate mutations to the mutation action', () => {
+  it('degrades crafted widget gate mutation intents to read-only sidebar tools', () => {
     expect(resolveWorkspaceStartupEntryIntentAction(startupIntent({
       intent: 'mark-gate-read',
       rawIntent: 'mark-gate-read',
       widgetGateEntryId: 'entry-1',
-    }), { blackBoxEnabled: true })).toEqual({ kind: 'widget-gate-mutation' });
+    }), { blackBoxEnabled: true })).toEqual({
+      kind: 'open-sidebar-tools',
+      loadBlackBoxRecorder: false,
+    });
 
     expect(resolveWorkspaceStartupEntryIntentAction(startupIntent({
       intent: 'mark-gate-complete',
       rawIntent: 'mark-gate-complete',
       widgetGateEntryId: 'entry-1',
-    }), { blackBoxEnabled: true })).toEqual({ kind: 'widget-gate-mutation' });
+    }), { blackBoxEnabled: true })).toEqual({
+      kind: 'open-sidebar-tools',
+      loadBlackBoxRecorder: false,
+    });
   });
 
   it('opens sidebar tools and gates blackbox recorder loading by preference', () => {

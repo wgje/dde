@@ -278,6 +278,9 @@ export const DEMO_PREVIEW_SCENARIOS: readonly DemoPreviewScenario[] = [
   {"widget":"dashboard","state":"failures","title":"仪表盘 · failures","steps":"只操作虚拟同步队列，不发送网络请求。"},
   {"widget":"dashboard","state":"dismissed","title":"仪表盘 · dismissed","steps":"只操作虚拟同步队列，不发送网络请求。"},
   {"widget":"dashboard","state":"dismiss-failed","title":"仪表盘 · dismiss-failed","steps":"只操作虚拟同步队列，不发送网络请求。"},
+  {"widget":"startup-hint","state":"widget-callback-pending","title":"启动提示 · 小组件回跳待确认","steps":"真实启动提示覆盖层；点返回小组件或兼容模式回跳查看结果。打开链接不会执行真实跳转。"},
+  {"widget":"startup-hint","state":"widget-callback-navigation-result","title":"启动提示 · 小组件回跳结果","steps":"展示已触发回跳的预览结果；不执行真实导航。"},
+  {"widget":"startup-hint","state":"widget-callback-dismissed","title":"启动提示 · 暂时留在当前页面","steps":"展示暂时留在当前页面的结果；不执行真实导航。"},
 ];
 
 export function resolveDemoPreviewScenario(widget: string, state: string): DemoPreviewScenario | undefined {

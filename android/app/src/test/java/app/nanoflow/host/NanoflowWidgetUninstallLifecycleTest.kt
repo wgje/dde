@@ -526,6 +526,91 @@ class NanoflowWidgetUninstallLifecycleTest {
     assertNull(store.readBinding(), "whole-state clear still runs after capture")
   }
 
+  @Test
+  fun `a legacy binding stored under another project is blocked without clearing evidence`(): Unit = runBlocking {
+    val host = 322
+    val instanceId = UUID.randomUUID().toString()
+    seedBoundWidget(host, instanceId)
+    secure.edit().putString("binding.supabaseUrl", "https://otheraccount.supabase.co").commit()
+    val vault = NanoflowWidgetUninstallVault(context, secure)
+
+    val preparation = store.prepareUninstallForDeletion(host, vault)
+
+    assertTrue(preparation is NanoflowWidgetUninstallPreparation.Blocked)
+    assertNotNull(store.readBinding())
+    assertEquals(instanceId, store.readInstanceId(host))
+    assertTrue(NanoflowWidgetUninstallOutbox(context).read().isEmpty())
+  }
+
+  @Test
+  fun `recovery re-capture is refused when the stored project no longer matches the pin`(): Unit = runBlocking {
+    val host = 323
+    val instanceId = UUID.randomUUID().toString()
+    seedBoundWidget(host, instanceId)
+    val vault = NanoflowWidgetUninstallVault(context, secure)
+    val preparation = store.prepareUninstallForDeletion(host, vault)
+    assertTrue(preparation is NanoflowWidgetUninstallPreparation.Ready)
+    val capture = (preparation as NanoflowWidgetUninstallPreparation.Ready).capture
+
+    secure.edit().putString("binding.supabaseUrl", "https://otheraccount.supabase.co").commit()
+
+    assertNull(store.captureUninstallCredential(capture.intent, vault))
+  }
+
+  @Test
+  fun `a missing legacy origin settles as terminal without retry or request`(): Unit = runBlocking {
+    val host = 324
+    val instanceId = UUID.randomUUID().toString()
+    seedBoundWidget(host, instanceId)
+    val vault = NanoflowWidgetUninstallVault(context, secure)
+    val preparation = store.prepareUninstallForDeletion(host, vault)
+    assertTrue(preparation is NanoflowWidgetUninstallPreparation.Ready)
+    val intent = (preparation as NanoflowWidgetUninstallPreparation.Ready).capture.intent
+    NanoflowWidgetUninstallOutbox(context).put(intent)
+    secure.edit().remove("binding.supabaseUrl").commit()
+
+    val outcome = NanoflowWidgetUninstallDrain.run(
+      context = context,
+      store = store,
+      outbox = NanoflowWidgetUninstallOutbox(context),
+      remote = NanoflowWidgetUninstallRemote { _, _ -> error("missing origin must not send") },
+      isInstalled = { false },
+    )
+
+    assertEquals(NanoflowWidgetUninstallDrainOutcome.NeedsReview, outcome)
+    assertTrue(NanoflowWidgetUninstallOutbox(context).read().isEmpty())
+    assertEquals("origin-unavailable", NanoflowWidgetUninstallOutbox(context).readTerminalEvidence().single().code)
+    assertNotNull(store.readBinding(), "origin rejection must preserve binding evidence")
+    assertEquals(instanceId, store.readInstanceId(host))
+  }
+
+  @Test
+  fun `a foreign origin settles as terminal without retry or request`(): Unit = runBlocking {
+    val host = 325
+    val instanceId = UUID.randomUUID().toString()
+    seedBoundWidget(host, instanceId)
+    val vault = NanoflowWidgetUninstallVault(context, secure)
+    val preparation = store.prepareUninstallForDeletion(host, vault)
+    assertTrue(preparation is NanoflowWidgetUninstallPreparation.Ready)
+    val intent = (preparation as NanoflowWidgetUninstallPreparation.Ready).capture.intent
+    NanoflowWidgetUninstallOutbox(context).put(intent)
+    secure.edit().putString("binding.supabaseUrl", "https://otheraccount.supabase.co").commit()
+
+    val outcome = NanoflowWidgetUninstallDrain.run(
+      context = context,
+      store = store,
+      outbox = NanoflowWidgetUninstallOutbox(context),
+      remote = NanoflowWidgetUninstallRemote { _, _ -> error("foreign origin must not send") },
+      isInstalled = { false },
+    )
+
+    assertEquals(NanoflowWidgetUninstallDrainOutcome.NeedsReview, outcome)
+    assertTrue(NanoflowWidgetUninstallOutbox(context).read().isEmpty())
+    assertEquals("origin-mismatch", NanoflowWidgetUninstallOutbox(context).readTerminalEvidence().single().code)
+    assertNotNull(store.readBinding(), "origin rejection must preserve binding evidence")
+    assertEquals(instanceId, store.readInstanceId(host))
+  }
+
   private suspend fun seedBoundWidget(host: Int, instanceId: String, generation: Int = 1) {
     val identity = store.ensureDeviceIdentity()
     store.persistInstanceId(host, instanceId)
@@ -536,7 +621,7 @@ class NanoflowWidgetUninstallLifecycleTest {
         widgetToken = "widget-token-$host",
         installationId = identity.installationId,
         deviceId = identity.deviceId,
-        supabaseUrl = "https://example.supabase.co",
+        supabaseUrl = testWidgetSupabaseUrl(),
         bindingGeneration = generation,
         expiresAt = "2099-01-01T00:00:00Z",
         bootstrapNonce = nonce,

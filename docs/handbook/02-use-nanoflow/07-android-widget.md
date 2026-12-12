@@ -146,7 +146,7 @@ NanoFlow 当前只保留 Android 手机端小组件路径。它适合在桌面�
 
 当前源码的隐私边界是明确的：
 
-- widget 宿主持有的是只读 widget token，不是你的完整 Web 用户会话；
+- widget 宿主持有的是限定小组件能力的 token，不是你的完整 Web 用户会话；
 - 如果你没有显式开启小组件隐私模式，本地缓存会优先保留摘要正文，方便桌面直接显示；
 - 如果你已经开启隐私模式，本地缓存会主动抹掉 Focus 标题、项目标题、Black Box 正文、Dock 任务标题等敏感明文，只保留计数和状态；
 - widget 遥测日志会对 instanceId、taskId、entryId 一类标识做脱敏显示，而不是原样输出。
@@ -170,3 +170,7 @@ NanoFlow 当前只保留 Android 手机端小组件路径。它适合在桌面�
 - 继续看 Focus 行为：[Focus 专注模式](04-focus-mode.md)。
 - 继续看同步与冲突：[同步与冲突处理](../03-data-sync-safety/02-sync-and-conflicts.md)。
 - 需要运维云端路径时，再看 [Edge Functions](../04-deploy-operate/03-edge-functions.md) 和 [Supabase 运维](../04-deploy-operate/02-supabase-operations.md)。
+
+## 外部链接与操作安全
+
+从外部链接进入时，应用只导航到对应界面。旧的 Gate 已读/完成链接会打开专注工具，实际状态变更仍由你在界面或桌面组件上点按。系统会拒绝其他普通 App 伪造的小组件广播；这不影响正常的系统组件生命周期和宿主创建的点击动作。

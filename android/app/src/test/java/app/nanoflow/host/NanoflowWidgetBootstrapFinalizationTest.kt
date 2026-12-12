@@ -135,11 +135,82 @@ class NanoflowWidgetBootstrapFinalizationTest {
     assertEquals(7, NanoflowWidgetPendingBootstrapRefreshStore(context).readAll().single().bindingGeneration)
   }
 
+  @Test
+  fun `finalization rejects a foreign supabase endpoint before any secure write`() = runBlocking {
+    val store = newStore()
+    store.persistInstanceId(HOST_ID, "instance-a")
+    val nonce = store.issueBootstrapNonce(HOST_ID, null)
+
+    assertFailsWith<IllegalArgumentException> {
+      store.finalizeBootstrapPayload(
+        payload("instance-a", nonce).copy(supabaseUrl = "https://evil.example.com"),
+        acceptedPushToken = null,
+      )
+    }
+
+    assertTrue(securePreferences.all.isEmpty())
+    assertNull(store.readBinding())
+    assertEquals(nonce, store.readPendingBootstrap(HOST_ID)?.nonce)
+  }
+
+  @Test
+  fun `finalization rejects the placeholder supabase endpoint before any secure write`() = runBlocking {
+    val store = newStore()
+    store.persistInstanceId(HOST_ID, "instance-a")
+    val nonce = store.issueBootstrapNonce(HOST_ID, null)
+
+    assertFailsWith<IllegalArgumentException> {
+      store.finalizeBootstrapPayload(
+        payload("instance-a", nonce).copy(supabaseUrl = "https://your-project.supabase.co"),
+        acceptedPushToken = null,
+      )
+    }
+
+    assertTrue(securePreferences.all.isEmpty())
+    assertNull(store.readBinding())
+  }
+
+  @Test
+  fun `finalization rejects a different hosted project before any secure write`() = runBlocking {
+    val store = newStore()
+    store.persistInstanceId(HOST_ID, "instance-a")
+    val nonce = store.issueBootstrapNonce(HOST_ID, null)
+
+    assertFailsWith<IllegalArgumentException> {
+      store.finalizeBootstrapPayload(
+        payload("instance-a", nonce).copy(supabaseUrl = "https://otheraccount.supabase.co"),
+        acceptedPushToken = null,
+      )
+    }
+
+    assertTrue(securePreferences.all.isEmpty())
+    assertNull(store.readBinding())
+    assertEquals(nonce, store.readPendingBootstrap(HOST_ID)?.nonce)
+  }
+
+  @Test
+  fun `finalization records the valid pin when the callback omits the endpoint`() = runBlocking {
+    val store = newStore()
+    store.persistInstanceId(HOST_ID, "instance-a")
+    val nonce = store.issueBootstrapNonce(HOST_ID, null)
+
+    store.finalizeBootstrapPayload(
+      payload("instance-a", nonce).copy(supabaseUrl = null),
+      acceptedPushToken = null,
+    )
+
+    assertEquals(testWidgetSupabaseUrl(), store.readRuntimeSupabaseUrl())
+    assertEquals(
+      testWidgetSupabaseUrl(),
+      NanoflowWidgetEndpointPolicy.requireRequestOrigin(store.readRuntimeSupabaseUrl()),
+    )
+  }
+
   private fun payload(instanceId: String, nonce: String) = WidgetBootstrapPayload(
     widgetToken = "widget-token-a",
     installationId = "installation-a",
     deviceId = "device-a",
-    supabaseUrl = "https://example.supabase.co",
+    supabaseUrl = testWidgetSupabaseUrl(),
     bindingGeneration = 7,
     expiresAt = "2035-01-01T00:00:00Z",
     bootstrapNonce = nonce,

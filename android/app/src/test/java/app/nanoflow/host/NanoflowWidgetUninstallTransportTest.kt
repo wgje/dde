@@ -8,14 +8,21 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class NanoflowWidgetUninstallTransportTest {
+  private val pin = requireNotNull(
+    NanoflowWidgetEndpointPolicy.normalizeHostedOrigin(BuildConfig.NANOFLOW_SUPABASE_URL),
+  ) { "Android widget unit tests require -Pnanoflow.supabaseUrl=<real hosted project>" }
+
   @Test
-  fun `only https origins without credentials query or path are accepted`() {
-    assertEquals("https://example.supabase.co", normalizeUninstallOrigin("https://example.supabase.co/"))
-    assertNull(normalizeUninstallOrigin("http://example.supabase.co"))
-    assertNull(normalizeUninstallOrigin("https://user:pass@example.supabase.co"))
-    assertNull(normalizeUninstallOrigin("https://example.supabase.co/functions/v1"))
-    assertNull(normalizeUninstallOrigin("https://example.supabase.co?x=1"))
+  fun `only the pinned https origin without credentials query or path is accepted`() {
+    assertEquals(pin, normalizeUninstallOrigin("$pin/"))
+    assertEquals(pin, normalizeUninstallOrigin(pin.uppercase()))
+    assertNull(normalizeUninstallOrigin("https://otheraccount.supabase.co"))
+    assertNull(normalizeUninstallOrigin("http://${pin.removePrefix("https://")}"))
+    assertNull(normalizeUninstallOrigin("https://user:pass@${pin.removePrefix("https://")}"))
+    assertNull(normalizeUninstallOrigin("$pin/functions/v1"))
+    assertNull(normalizeUninstallOrigin("$pin?x=1"))
     assertNull(normalizeUninstallOrigin("  "))
+    assertNull(normalizeUninstallOrigin(null))
   }
 
   @Test
@@ -82,6 +89,15 @@ class NanoflowWidgetUninstallTransportTest {
     assertTrue(source.contains("ThreadPoolExecutor"))
     assertTrue(source.contains("SynchronousQueue"))
     assertTrue(source.contains("future.get("))
+    assertTrue(source.contains("instanceFollowRedirects = false"))
+  }
+
+  @Test
+  fun `redirect responses are terminal and never followed`() {
+    assertEquals(
+      NanoflowWidgetUninstallRemoteResult.Terminal("UNTRUSTED_REDIRECT", 307),
+      classifyUninstallResponse(307, ""),
+    )
   }
 
   @Test

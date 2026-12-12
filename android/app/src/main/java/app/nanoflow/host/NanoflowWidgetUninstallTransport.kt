@@ -3,7 +3,6 @@ package app.nanoflow.host
 import android.content.Context
 import java.io.InputStream
 import java.net.HttpURLConnection
-import java.net.URI
 import java.net.URL
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -46,18 +45,9 @@ internal const val MAX_WIDGET_UNINSTALL_RESPONSE_BYTES = 16 * 1024
 private const val WIDGET_UNINSTALL_PATH = "functions/v1/widget-uninstall"
 private val uninstallResponseJson = Json { ignoreUnknownKeys = true }
 
-/** HTTPS-only origin: no credentials, query, fragment, or path. */
-internal fun normalizeUninstallOrigin(raw: String?): String? {
-  val value = raw?.trim()?.trimEnd('/') ?: return null
-  if (value.isEmpty()) return null
-  val uri = runCatching { URI(value) }.getOrNull() ?: return null
-  if (!uri.scheme.equals("https", ignoreCase = true)) return null
-  if (uri.host.isNullOrBlank()) return null
-  if (uri.userInfo != null || uri.query != null || uri.fragment != null) return null
-  val path = uri.path.orEmpty()
-  if (path.isNotEmpty() && path != "/") return null
-  return value
-}
+/** Stored uninstall origin must be present and equal the build-time pinned project. */
+internal fun normalizeUninstallOrigin(raw: String?): String? =
+  NanoflowWidgetEndpointPolicy.resolvePinnedOrigin(raw, BuildConfig.NANOFLOW_SUPABASE_URL)
 
 internal fun classifyUninstallResponse(
   statusCode: Int,
@@ -71,6 +61,7 @@ internal fun classifyUninstallResponse(
   val already =
     parsed?.get("alreadyUninstalled")?.let { runCatching { it.jsonPrimitive.booleanOrNull }.getOrNull() } == true
   return when {
+    statusCode in 300..399 -> NanoflowWidgetUninstallRemoteResult.Terminal("UNTRUSTED_REDIRECT", statusCode)
     statusCode in 200..299 && ok && uninstalled -> NanoflowWidgetUninstallRemoteResult.Uninstalled
     statusCode in 200..299 && ok && already -> NanoflowWidgetUninstallRemoteResult.AlreadyUninstalled
     statusCode in 200..299 -> NanoflowWidgetUninstallRemoteResult.Terminal(
@@ -193,6 +184,7 @@ internal class NanoflowWidgetUninstallHttpTransport(
     val connection = try {
       (URL("$origin/$WIDGET_UNINSTALL_PATH").openConnection() as HttpURLConnection).apply {
         requestMethod = "POST"
+        instanceFollowRedirects = false
         connectTimeout = 10_000
         readTimeout = 10_000
         doOutput = true
@@ -228,7 +220,7 @@ internal class NanoflowWidgetUninstallHttpTransport(
       logUninstallHttpStage("response-wait-started", intent)
       val statusCode = connection.responseCode
       logUninstallHttpStage("response-received", intent, mapOf("statusCode" to statusCode))
-      val text = readBoundedBody(connection, statusCode)
+      val text = if (statusCode in 300..399) "" else readBoundedBody(connection, statusCode)
       val result = if (text == null) {
         NanoflowWidgetUninstallRemoteResult.Terminal("RESPONSE_TOO_LARGE", statusCode)
       } else {

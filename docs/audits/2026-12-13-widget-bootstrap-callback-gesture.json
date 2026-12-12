@@ -1,0 +1,45 @@
+{
+  "date": "2026-12-13",
+  "scope": "android-widget-bootstrap-callback",
+  "sourceBaseline": "d5f55462b5ac2e9bc30bbf78aff80ea91c269efe",
+  "sourceState": "WORKTREE_CANDIDATE",
+  "rootCause": "TWA treated isTwa as a direct-navigation surface; Chrome 148 blocked the no-gesture nanoflow-widget callback without throwing, so the native receiver never observed the callback.",
+  "change": {
+    "controller": "src/app/core/shell/workspace-shell-android-widget-manual-callback.controller.ts",
+    "controllerSha256": "94B7B74B0E64516DFCFCD530C16EB1866243E5CE07087B1C4630609F369099E4",
+    "spec": "src/app/core/shell/workspace-shell-android-widget-manual-callback.controller.spec.ts",
+    "specSha256": "A87D9843CA2B054A1C9CCBEA63BB23C46007A54E81D78199E74A3BA54395A604",
+    "beforeUnloadManager": "src/services/before-unload-manager.service.ts",
+    "beforeUnloadManagerSha256": "36AE6E10266876CF3D6099A6E332D8B4FBFC186E271256ED14BCA30005784661",
+    "preview": "src/app/dev-preview/demo-startup-hint-overlay-preview.component.ts",
+    "previewSha256": "A3BC0A32BB9F1BBE1DBAB4EDE05E89C70AE1D5716AF7757E6BEBFDCFC4E8EFBE",
+    "behavior": [
+      "Android browser and TWA both wait for an explicit user action before external-scheme callback navigation.",
+      "The beforeunload suppression is registered before navigation is dispatched, so the browser cannot prompt on the way out.",
+      "Primary action assigns callbackUrl; compatibility action replaces with callbackIntentUrl.",
+      "A dispatched but silently blocked navigation keeps the pending callback, so the overlay stays available for retry or the intent fallback.",
+      "Only an explicit dismiss or an actual document teardown clears the pending callback.",
+      "Suppression is one-shot with a default 1000 ms window (hard cap 5000 ms); a thrown dispatch or explicit dismiss clears it immediately. A silently blocked navigation therefore cannot skip a much later unsaved-change confirmation."
+    ],
+    "handbook": "docs/handbook/01-get-started/05-startup-login-and-status.md",
+    "beforeUnloadManagerSpec": "src/services/before-unload-manager.service.spec.ts",
+    "beforeUnloadManagerSpecSha256": "EB492545D83B9DACDD467B416ACFBCB71BDE89E352DE3DF5215C0FDA45DEEE8F",
+    "previewSpec": "src/app/dev-preview/demo-startup-hint-overlay-preview.component.spec.ts",
+    "previewSpecSha256": "CA3E40CBDFF3FA7E0FA1A1706D566EA87DDD372565792FF03DA987A37B73FA4D"
+  },
+  "verification": {
+    "focusedSpec": "68/68 passed across 7 focused files (controller 13, beforeunload 27, preview 8, lazy-load 17, overlays 3)",
+    "relatedShellSpecs": "included in the 68-test focused run",
+    "typecheck": "passed",
+    "eslintChangedFiles": "passed",
+    "demoPreviewGuard": "274 scenarios, 0 changed components",
+    "gitDiffCheck": "passed"
+  },
+  "notYetProven": [
+    "Physical TWA tap and native receiver callback on exact APK",
+    "Summary refresh after accepted callback",
+    "Back/forward-cache restore after a successful callback may re-show the overlay until dismissed (in-memory signal only)",
+    "Cross-device latency"
+  ],
+  "productionProof": false
+}

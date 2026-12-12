@@ -286,3 +286,14 @@ ARTEMIS Pro 轨迹 `7f00fd4c-3454-46e4-ad3d-0540e69fad00` 识别了组件，但�
 - 最终 APK SHA-256：`B945F62011B77FB2A2790E1A15224E7688B59546D2B32773987F9435C2D854A4`，绑定 `https://nanoflow.pages.dev` 与本项目 Supabase。原生 37 套 / 280 项测试通过，0 failures/errors/skips；覆盖安装 `Success`。
 - 本轮录屏逐一点击空白 `(600,600)`、标题 `(700,150)`、卡片 `(700,300)`，三次均读回 Chrome `CustomTabActivity`；每次返回桌面。录屏 `D:/Tools/artemis-local/widget-launch-B945F620/gate-clicks.mp4`，H.264、1280×852、329 帧、20.40 秒。坐标只适用于本轮平板布局，应先截图确认再复用。
 - 未执行已读、完成、删除、归档或清数据。既有正式实例 `326–330` 与布局实例 `331` 保留。本次只证明当前 APK 导航可用；新建绑定、离线补传、正式 APK 分发、手机适配和双设备时延仍需独立证据，`productionProof=false`。
+
+### 2026-12-13 主空间环境与安全边界复验
+
+- ARTEMIS 重新诊断 5/5 必需检查通过；helper v1.2.0 已安装、启用、协议可用，FFmpeg 与 scrcpy 可用。Pro 只读轨迹 `fb15da85-fef8-4146-ac23-01ed8a20ae68` 完成，6 项检查通过、0 失败、0 无结论。当前为 Android user 0；截图、层级可读，桌面可见的五个正式小组件均显示“Widget 尚未连接”。工具通过不代表绑定通过。
+- 严格端点候选覆盖安装返回 `Success`，设备拉回 APK SHA-256 为 `C9F6199CD994BFC5EDEF9A791D2FD695E9BF5FFD087C4B50800669E7460A3E09`，与构建件一致。已核验 BuildConfig 的 Supabase 项目及网页源。回退包保存于本机 `D:/Tools/artemis-local/widget-security-C9F6199C/rollback-base.apk`；不卸载、不清数据。
+- 用不同 UID 的 `app.nanoflow.widgetlab` 发送伪造刷新广播，系统投递记录明确为 `Permission Denial ... requires android.permission.BIND_APPWIDGET`。`am broadcast` 的 result=0 本身不能证明是否投递。正常宿主按钮仍须单独实测。
+- 已定位未连接的一个实因：线上 Web 注册后无用户手势回跳被 Chrome 拦截，TWA 分支又未提供手动入口。候选统一等待用户点击，并保留被拦截后的兼容重试卡片；网页修复尚待发布与真实 callback/摘要刷新验收。不得通过清数据或复制控制台中的 token 绕过回跳。
+- 预览入口：`http://localhost:3000/#/dev-preview/startup-hint/widget-callback-pending`；结果态 `http://localhost:3000/#/dev-preview/startup-hint/widget-callback-navigation-result`。预览不发送凭据、不操作设备，不替代实机。
+
+历史安装限制与缺少录屏工具均已解决；一台平板不能证明手机适配和跨设备时延，仍保留 UNKNOWN。
+最终端点/重定向候选再次覆盖安装成功，设备 APK 读回 SHA-256 `B67E9378E383F881C01A87B72B630BA4F6345380135158EC1C5828F6ED3A5B3D`。原生最终回归 39 suites / 312 tests，0 失败、0 错误、0 跳过；保留中途一次 WorkManager 时序失败及后续独立/全量通过记录。部署测试矩阵 54 个报告共 13,473 项：13,404 通过、69 原有跳过、0 失败。上述仍不替代正式网页回跳与摘要刷新验收。

@@ -85,7 +85,7 @@ The earlier source scan listed 96 production selector files under src/app (dev-p
 | `app-workspace-shell-core` | `src/app/core/shell/workspace-shell-core.component.ts` | ordinary Demo structural shell |
 | `app-workspace-sidebar-panel` | `src/app/core/shell/workspace-sidebar-panel.component.ts` | ordinary Demo structural shell |
 | `app-workspace-sidebar` | `src/app/core/shell/workspace-sidebar.component.ts` | ordinary Demo structural shell |
-| `app-workspace-startup-hint-overlays` | `src/app/core/shell/workspace-startup-hint-overlays.component.ts` | out of agreed normal-state scope |
+| `app-workspace-startup-hint-overlays` | `src/app/core/shell/workspace-startup-hint-overlays.component.ts` | fixture leaf: startup-hint/* |
 | `app-flow-batch-delete-dialog` | `src/app/features/flow/components/flow-batch-delete-dialog.component.ts` | fixture leaf: flow-controls/* |
 | `app-flow-batch-toolbar` | `src/app/features/flow/components/flow-batch-toolbar.component.ts` | fixture leaf: flow-controls/* |
 | `app-flow-cascade-assign-dialog` | `src/app/features/flow/components/flow-cascade-assign-dialog.component.ts` | fixture leaf: flow-controls/* |
@@ -205,7 +205,7 @@ The source-accounting table above is an inventory, **not** proof that every list
 
 ### Honest remaining coverage boundary
 
-There are still separate integration surfaces without an isolated normal-state fixture: full Flow/Text/Focus workspace containers, legacy dock planner/zen wrappers, workspace/sidebar/startup overlays, and authentication/error/recovery wrappers. Their leaf examples or ordinary unit tests are not equivalent to rendering those containers. The guard intentionally exposes such a gap when that component is changed; it must not be silenced with a fictitious mapping.
+There are still separate integration surfaces without an isolated normal-state fixture: full Flow/Text/Focus workspace containers, legacy dock planner/zen wrappers, workspace/sidebar containers, and authentication/error/recovery wrappers. The startup-hint overlay now has its own real-component leaf fixture. Their leaf examples or ordinary unit tests are not equivalent to rendering those containers. The guard intentionally exposes such a gap when that component is changed; it must not be silenced with a fictitious mapping.
 
 This gate is a source/fixture-test contract, not pixel-perfect browser verification, HMR verification or proof of every possible UI state. New state branches in an existing component still need representative fixture states and human review. Flow screenshot acceptance remains unresolved as recorded above. No browser was replaced or connected to Chrome by this follow-up.
 

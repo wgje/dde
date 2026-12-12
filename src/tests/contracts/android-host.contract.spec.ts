@@ -32,6 +32,34 @@ describe('android host contract', () => {
     expect(build).toContain('androidbrowserhelper');
   });
 
+  it('protects exported widget actions with BIND_APPWIDGET', () => {
+    const manifest = readText('android/app/src/main/AndroidManifest.xml');
+    const receiver = readText('android/app/src/main/java/app/nanoflow/host/NanoflowWidgetReceiver.kt');
+
+    const receiverBlock = sliceBetween(
+      manifest,
+      'android:name="app.nanoflow.host.NanoflowWidgetReceiver"',
+      '</receiver>',
+    );
+    expect(receiverBlock).toContain('android:exported="true"');
+    expect(receiverBlock).toContain('android:permission="android.permission.BIND_APPWIDGET"');
+
+    // Every custom action stays on the protected receiver; none may move to an unprotected component.
+    for (const action of [
+      'ACTION_CLICK_OPEN_APP',
+      'ACTION_CLICK_OPEN_FOCUS_TOOLS',
+      'ACTION_CLICK_GATE_BLOCKED',
+      'ACTION_CLICK_ITEM',
+      'ACTION_FORCE_REFRESH',
+    ]) {
+      expect(receiver).toContain(`${action} ->`);
+    }
+    expect(receiver).toContain('Intent(context, NanoflowWidgetReceiver::class.java)');
+
+    // Navigation stays on the explicit Activity path, not the exported receiver.
+    expect(receiver).toContain('NanoflowTwaLauncherActivity.intentForWidget');
+  });
+
   it('keeps widget launches on the TWA path without launcher watchdog fallback code', () => {
     const launcher = readText('android/app/src/main/java/app/nanoflow/host/NanoflowTwaLauncherActivity.kt');
     const launchFlow = sliceBetween(

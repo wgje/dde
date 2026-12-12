@@ -117,8 +117,6 @@ internal object NanoflowWidgetUninstallDrain {
         }
       }
       if (credential == null) {
-        // A superseded binding can never authenticate this intent again; a missing or
-        // transitioning binding is only a bounded retry.
         logUninstallStage("binding-read-started", claimed)
         val binding = try {
           store.readBinding()
@@ -132,6 +130,8 @@ internal object NanoflowWidgetUninstallDrain {
           (binding.deviceId != claimed.deviceId || binding.bindingGeneration != claimed.bindingGeneration)
         ) {
           outbox.markTerminal(claimed.operationId, "binding-superseded")
+          sawReview = true
+        } else if (binding != null && store.settleUninstallOriginFailure(claimed, outbox)) {
           sawReview = true
         } else {
           outbox.markFailed(claimed.operationId, "credential-unavailable")

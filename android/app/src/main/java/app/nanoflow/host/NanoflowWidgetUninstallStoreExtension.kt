@@ -79,5 +79,25 @@ internal suspend fun NanoflowWidgetStore.captureUninstallCredential(
   return NanoflowWidgetUninstallCredential(binding.widgetToken, identity.deviceSecret, intent.apiOrigin)
 }
 
+/** Stored binding origin must resolve to the build-time pin; a foreign project blocks the capture. */
 internal fun NanoflowWidgetStore.uninstallApiOrigin(): String? =
-  normalizeUninstallOrigin(readRuntimeSupabaseUrl() ?: BuildConfig.NANOFLOW_SUPABASE_URL)
+  NanoflowWidgetEndpointPolicy.resolvePinnedOrigin(readRuntimeSupabaseUrl(), BuildConfig.NANOFLOW_SUPABASE_URL)
+
+/** Distinguishes a permanently unusable stored origin from a transient credential gap. */
+internal fun NanoflowWidgetStore.uninstallOriginFailureCode(): String? {
+  val storedOrigin = readRuntimeSupabaseUrl()
+  if (storedOrigin.isNullOrBlank()) return "origin-unavailable"
+  return if (NanoflowWidgetEndpointPolicy.resolvePinnedOrigin(storedOrigin, BuildConfig.NANOFLOW_SUPABASE_URL) == null) {
+    "origin-mismatch"
+  } else null
+}
+
+/** Settles a same-owner intent whose stored origin can never authenticate, without a request. */
+internal suspend fun NanoflowWidgetStore.settleUninstallOriginFailure(
+  intent: NanoflowWidgetUninstallIntent,
+  outbox: NanoflowWidgetUninstallOutbox,
+): Boolean {
+  val failure = uninstallOriginFailureCode() ?: return false
+  outbox.markTerminal(intent.operationId, failure)
+  return true
+}
