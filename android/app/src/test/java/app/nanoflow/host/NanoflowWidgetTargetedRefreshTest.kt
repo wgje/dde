@@ -2,6 +2,7 @@ package app.nanoflow.host
 
 import android.appwidget.AppWidgetManager
 import android.content.Context
+import androidx.datastore.preferences.core.edit
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.Configuration
 import androidx.work.ListenableWorker
@@ -49,6 +50,9 @@ class NanoflowWidgetTargetedRefreshTest {
   fun setUp() {
     context.getSharedPreferences("nanoflow-widget-bootstrap-exclusions", Context.MODE_PRIVATE)
       .edit().clear().commit()
+    context.getSharedPreferences("targeted-refresh-secure", Context.MODE_PRIVATE)
+      .edit().clear().commit()
+    runBlocking { context.widgetDataStore.edit { it.clear() } }
     val configuration = Configuration.Builder()
       .setExecutor(HoldingExecutor())
       .setTaskExecutor(SynchronousExecutor())
@@ -68,6 +72,16 @@ class NanoflowWidgetTargetedRefreshTest {
       329,
       NanoflowWidgetTargetedRefresh.resolveTargetAppWidgetId(329, intArrayOf(326, 327, 328, 329)),
     )
+  }
+
+
+  @Test
+  fun `recovery clears a marker once its exact host is no longer installed`() = runBlocking {
+    context.widgetDataStore.edit { prefs ->
+      prefs[pendingBootstrapRefreshKey(330)] = "7:123"
+    }
+    NanoflowWidgetTargetedRefresh.recoverPendingBootstrapRefreshes(context)
+    assertTrue(NanoflowWidgetPendingBootstrapRefreshStore(context).readAll().isEmpty())
   }
 
   @Test
@@ -199,7 +213,7 @@ class NanoflowWidgetTargetedRefreshTest {
   fun `targeted work stays isolated and exclusion state is claimed once`() {
     assertTrue(source.contains("nanoflow-widget-refresh-target"))
     assertTrue(source.contains("getAppWidgetIds"))
-    assertTrue(source.contains("repository.refreshWidget(appWidgetId)"))
+    assertTrue(source.contains("NanoflowWidgetTwaSessionRefresh.refreshIfCurrentSession"))
     assertTrue(source.contains("!inputData.keyValueMap.containsKey(TARGET_APP_WIDGET_ID_KEY)"), "invalid target work must not fall back to every widget")
     assertTrue(source.contains("emptyFlow()"), "stale ids must settle without a network pass")
     assertTrue(source.contains("private const val WORK_PREFIX = \"nanoflow-widget-refresh-target\""))
@@ -211,11 +225,13 @@ class NanoflowWidgetTargetedRefreshTest {
     assertTrue(source.contains("getWorkInfoById(targetedWorkId).get()"))
     assertTrue(source.contains("ClaimNotPersisted"))
     assertTrue(
-      source.indexOf("onBootstrapSweep(claim)") < source.lastIndexOf("repository.refreshWidget(appWidgetId)"),
+      source.indexOf("onBootstrapSweep(claim)") < source.lastIndexOf("NanoflowWidgetTwaSessionRefresh.refreshIfCurrentSession"),
       "the claim must be registered before the sweep can suspend or throw",
     )
     assertTrue(source.contains("BOOTSTRAP_FOLLOW_UP_DEBOUNCE_MS"))
     assertTrue(source.contains("ExistingWorkPolicy.APPEND_OR_REPLACE"))
+    assertTrue(source.contains("recoverPendingBootstrapRefreshesIfPeriodic"))
+    assertTrue(source.contains("enqueueAcceptedBootstrapRefresh(context, marker.appWidgetId, marker.bindingGeneration)"))
     assertFalse(source.contains("ExistingWorkPolicy.REPLACE"), "REPLACE would cancel a running pass and drop other evidence")
   }
 
@@ -279,6 +295,8 @@ class NanoflowWidgetTargetedRefreshTest {
       Path.of("android/app/src/main/java/app/nanoflow/host/NanoflowWidgetRefreshWorker.kt"),
     ).firstOrNull(Files::exists)?.toFile()?.readText() ?: error("worker source missing")
     assertTrue(worker.contains("settleOrRelease { orchestrator.run() }"), "the worker must own the settlement decision")
+    assertTrue(worker.contains("recoverPendingBootstrapRefreshesIfPeriodic"))
+    assertTrue(worker.contains("clearCompletedPendingBootstrapRefresh(applicationContext, inputData)"))
   }
   private fun awaitTargetedState(
     manager: WorkManager,

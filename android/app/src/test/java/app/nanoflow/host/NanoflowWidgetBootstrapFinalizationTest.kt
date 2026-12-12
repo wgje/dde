@@ -15,6 +15,7 @@ import org.robolectric.annotation.Config
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -45,6 +46,39 @@ class NanoflowWidgetBootstrapFinalizationTest {
     assertEquals("device-a", store.readBinding()?.deviceId)
     assertEquals("instance-a", store.readInstanceId(HOST_ID))
     assertNull(store.readPendingBootstrap(HOST_ID))
+    val pending = NanoflowWidgetPendingBootstrapRefreshStore(context)
+    val marker = pending.readAll().single()
+    assertEquals(HOST_ID, marker.appWidgetId)
+    assertEquals(7, marker.bindingGeneration)
+
+    pending.clear(HOST_ID, 6)
+    assertEquals(1, pending.readAll().size)
+    pending.clear(HOST_ID, 7)
+    assertTrue(pending.readAll().isEmpty())
+  }
+
+  @Test
+  fun `pending refresh marker survives until its exact binding generation clears it`() = runBlocking {
+    val store = newStore()
+    store.persistInstanceId(HOST_ID, "instance-a")
+    val nonce = store.issueBootstrapNonce(HOST_ID, null)
+    store.finalizeBootstrapPayload(payload("instance-a", nonce), acceptedPushToken = null)
+
+    context.widgetDataStore.edit { prefs ->
+      prefs[stringPreferencesKey("binding.refreshPending.$HOST_ID")] = "6:123"
+    }
+    val pending = NanoflowWidgetPendingBootstrapRefreshStore(context)
+    assertTrue(pending.readAll().isEmpty())
+    pending.clear(HOST_ID, 6)
+    assertTrue(pending.readAll().isEmpty())
+
+    context.widgetDataStore.edit { prefs ->
+      prefs[stringPreferencesKey("binding.refreshPending.$HOST_ID")] = "7:123"
+    }
+    pending.clear(HOST_ID, 6)
+    assertEquals(7, pending.readAll().single().bindingGeneration)
+    store.clearBindingState()
+    assertTrue(pending.readAll().isEmpty())
   }
 
   @Test
@@ -98,6 +132,7 @@ class NanoflowWidgetBootstrapFinalizationTest {
     assertEquals("device-a", store.readBinding()?.deviceId)
     assertNull(store.readPendingBootstrap(HOST_ID))
     assertEquals("device-a", store.readBinding()?.deviceId)
+    assertEquals(7, NanoflowWidgetPendingBootstrapRefreshStore(context).readAll().single().bindingGeneration)
   }
 
   private fun payload(instanceId: String, nonce: String) = WidgetBootstrapPayload(

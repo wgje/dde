@@ -1,5 +1,4 @@
 package app.nanoflow.host
-
 import android.content.SharedPreferences
 import android.content.Context
 import androidx.datastore.preferences.core.MutablePreferences
@@ -17,13 +16,13 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import java.util.UUID
-
 internal val Context.widgetDataStore by preferencesDataStore(name = "nanoflow_widget")
 internal fun instanceIdKey(id: Int) = stringPreferencesKey("instance.$id.id")
 internal fun sizeBucketKey(id: Int) = stringPreferencesKey("instance.$id.sizeBucket")
 internal fun gatePageIndexKey(id: Int) = intPreferencesKey("instance.$id.gatePageIndex")
 internal fun lastAppliedLayoutSignatureKey(id: Int) = stringPreferencesKey("instance.$id.lastAppliedLayoutSignature")
-
+internal val internalBindingMirrorPhaseKey = stringPreferencesKey("binding.mirror.phase")
+internal val internalBindingMirrorGenerationKey = intPreferencesKey("binding.mirror.generation")
 internal data class NanoflowWidgetOptimisticSummarySnapshot(
   val summary: WidgetSummaryResponse,
   val ticket: NanoflowWidgetAuthoritativeRefreshTicket,
@@ -59,10 +58,10 @@ class NanoflowWidgetStore internal constructor(
   private val legacyBindingGenerationKey = intPreferencesKey("binding.bindingGeneration")
   private val legacyExpiresAtKey = stringPreferencesKey("binding.expiresAt")
   private val legacyPendingPushTokenKey = stringPreferencesKey("binding.pendingPushToken")
-  private val bindingMirrorPhaseKey = stringPreferencesKey("binding.mirror.phase")
+  private val bindingMirrorPhaseKey = internalBindingMirrorPhaseKey
   private val bindingMirrorEpochKey = longPreferencesKey("binding.mirror.epoch")
   private val bindingMirrorDeviceIdKey = stringPreferencesKey("binding.mirror.deviceId")
-  private val bindingMirrorGenerationKey = intPreferencesKey("binding.mirror.generation")
+  private val bindingMirrorGenerationKey = internalBindingMirrorGenerationKey
   private val bootstrapCommitKey = stringPreferencesKey("binding.mirror.bootstrapCommit")
   private val bootstrapHostKey = intPreferencesKey("binding.mirror.bootstrapHost")
   private val bootstrapInstanceKey = stringPreferencesKey("binding.mirror.bootstrapInstance")
@@ -287,15 +286,15 @@ class NanoflowWidgetStore internal constructor(
         check(prefs[instanceKey] == hostInstanceId && prefs[nonceKey] == payload.bootstrapNonce) {
           "Bootstrap instance or nonce was superseded"
         }
-        // The binding becomes readable in the same write that consumes its nonce.
+        // Activation and its refresh marker share one transaction, so process death cannot lose it.
         removePendingBootstrap(prefs, hostWidgetId)
         clearBootstrapCommit(prefs)
         writeBindingMirror(prefs, pending.copy(phase = NanoflowWidgetBindingMirrorPhase.ACTIVE))
+        writePendingBootstrapRefresh(prefs, hostWidgetId, target.bindingGeneration)
       }
       processFence.replaceBinding(target)
     }
   }
-
   fun readRuntimeSupabaseUrl(): String? = secureTransitionFence.readIfTrusted {
     securePreferences.getString("binding.supabaseUrl", null)
       ?.trim()
@@ -524,7 +523,6 @@ class NanoflowWidgetStore internal constructor(
     check(secureTransitionFence.commit { securePreferences.edit().remove("binding.registeredPushToken")
       .remove("binding.registeredPushTokenAckAtMs").commit() }) { "Registered push token clear failed" }
   }
-
   suspend fun clearBindingState(clearPendingPushToken: Boolean = false) {
     authoritativeRefreshAttempts.invalidateWidgetBinding()
     processFence.replaceBinding(null)
@@ -541,6 +539,7 @@ class NanoflowWidgetStore internal constructor(
     context.widgetDataStore.edit { prefs ->
       writeBindingMirror(prefs, pending)
       clearBootstrapCommit(prefs)
+      clearPendingBootstrapRefreshMarkers(prefs)
       authoritativeState.clearMismatched(prefs, null, pending.epoch)
       NanoflowWidgetFocusHintPreferences.clearAll(prefs)
     }
@@ -559,7 +558,6 @@ class NanoflowWidgetStore internal constructor(
       writeBindingMirror(prefs, pending.copy(phase = NanoflowWidgetBindingMirrorPhase.EMPTY))
     }
   }
-
   /**
    * Retires one widget incarnation inside the binding lock. A host that is still installed or a
    * different stored instance id makes this a no-op, so a UUID created on the same host after the
@@ -628,6 +626,7 @@ class NanoflowWidgetStore internal constructor(
             || name.startsWith(pendingBootstrapNoncePrefix)
             || name.startsWith(pendingBootstrapIssuedAtPrefix)
             || name.startsWith(pendingBootstrapPushTokenPrefix)
+            || name.startsWith(PENDING_BOOTSTRAP_REFRESH_PREFIX)
         }
         keysToRemove.forEach { prefs.remove(it) }
       }
@@ -816,6 +815,7 @@ class NanoflowWidgetStore internal constructor(
         removePendingBootstrap(prefs, hostId)
         clearBootstrapCommit(prefs)
         writeBindingMirror(prefs, resolved)
+        resolved.target?.let { writePendingBootstrapRefresh(prefs, hostId, it.bindingGeneration) }
       }
     } else if (resolved != current) {
       context.widgetDataStore.edit { writeBindingMirror(it, resolved) }
@@ -824,7 +824,6 @@ class NanoflowWidgetStore internal constructor(
     processFence.replaceBinding(if (active) identity else null)
     return secure?.takeIf { active }
   }
-
   private fun clearBootstrapCommit(prefs: MutablePreferences) {
     prefs.remove(bootstrapCommitKey)
     prefs.remove(bootstrapHostKey)

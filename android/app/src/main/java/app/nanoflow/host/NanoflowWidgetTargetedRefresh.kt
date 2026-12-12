@@ -72,6 +72,7 @@ internal object NanoflowWidgetTargetedRefresh {
   internal const val BOOTSTRAP_EVIDENCE_PROTOCOL_VERSION = 2
   internal const val BOOTSTRAP_FOLLOW_UP_TAG = "nanoflow-widget-refresh-bootstrap-followup"
   internal const val BOOTSTRAP_CLAIM_OWNER_KEY = "bootstrapClaimOwner"
+  internal const val PENDING_REFRESH_GENERATION_KEY = "pendingRefreshGeneration"
   private const val WORK_PREFIX = "nanoflow-widget-refresh-target"
   private const val BOOTSTRAP_FOLLOW_UP_DEBOUNCE_MS = 2_000L
   private val directExecutor = Executor { command -> command.run() }
@@ -82,10 +83,15 @@ internal object NanoflowWidgetTargetedRefresh {
    * enqueue failure removes exactly that evidence and leaves a durable fallback marker, and every
    * sweep also drops evidence whose work id has no provable WorkInfo.
    *
-   * A process crash between the binding commit and these external enqueues is not covered: the
-   * widget then waits for the periodic pass or the next accepted bootstrap.
+   * The binding transaction also writes a durable pending-refresh marker. Recovery schedules any
+   * marker whose exact targeted work is absent, and the marker is cleared only after that work
+   * succeeds. A process crash between binding commit and enqueue therefore cannot drop the refresh.
    */
-  fun enqueueAcceptedBootstrapRefresh(context: Context, appWidgetId: Int?) {
+  fun enqueueAcceptedBootstrapRefresh(
+    context: Context,
+    appWidgetId: Int?,
+    bindingGeneration: Int? = null,
+  ) {
     val store = NanoflowWidgetBootstrapExclusions(context)
     if (appWidgetId == null) {
       requestFallback(store, appWidgetId = null)
@@ -100,7 +106,9 @@ internal object NanoflowWidgetTargetedRefresh {
       )
       requestFallback(store, appWidgetId = appWidgetId)
     }
-    val operation = runCatching { enqueueTargeted(context, appWidgetId, targetedWorkId) }
+    val operation = runCatching {
+      enqueueTargeted(context, appWidgetId, targetedWorkId, bindingGeneration)
+    }
       .onFailure { error ->
         store.removeWork(appWidgetId, targetedWorkId)
         requestFallback(store, appWidgetId = appWidgetId)
@@ -123,6 +131,49 @@ internal object NanoflowWidgetTargetedRefresh {
         NanoflowWidgetTelemetry.warn(
           "widget_bootstrap_followup_enqueue_failed",
           mapOf("appWidgetId" to appWidgetId),
+          error,
+        )
+      }
+  }
+
+  /**
+   * Re-arms bootstrap refreshes whose binding committed but whose targeted enqueue never landed.
+   * Called from process attach and periodic refresh; successful work clears its marker in the worker.
+   */
+  suspend fun recoverPendingBootstrapRefreshes(context: Context) {
+    val pending = NanoflowWidgetPendingBootstrapRefreshStore(context)
+    for (marker in pending.readAll()) {
+      if (!NanoflowWidgetReceiver.hasInstalledWidgets(context, marker.appWidgetId)) {
+        pending.clear(marker.appWidgetId, marker.bindingGeneration)
+        continue
+      }
+      val states = runCatching {
+        withContext(Dispatchers.IO) {
+          WorkManager.getInstance(context).getWorkInfosForUniqueWork(targetWorkName(marker.appWidgetId)).get()
+        }
+      }.getOrNull()
+      when {
+        states == null -> enqueueAcceptedBootstrapRefresh(context, marker.appWidgetId, marker.bindingGeneration)
+        states.any { it.state == WorkInfo.State.SUCCEEDED } ->
+          pending.clear(marker.appWidgetId, marker.bindingGeneration)
+        states.any {
+          it.state == WorkInfo.State.ENQUEUED ||
+            it.state == WorkInfo.State.RUNNING ||
+            it.state == WorkInfo.State.BLOCKED
+        } -> Unit
+        else -> enqueueAcceptedBootstrapRefresh(context, marker.appWidgetId, marker.bindingGeneration)
+      }
+    }
+  }
+
+  /** Periodic refresh is the durable fallback when no Activity attach occurs after a crash. */
+  suspend fun recoverPendingBootstrapRefreshesIfPeriodic(context: Context, reason: String) {
+    if (reason != "periodic-refresh") return
+    runCatching { recoverPendingBootstrapRefreshes(context) }
+      .onFailure { error ->
+        NanoflowWidgetTelemetry.warn(
+          "widget_bootstrap_pending_recovery_failed",
+          mapOf("reason" to reason),
           error,
         )
       }
@@ -197,6 +248,7 @@ internal object NanoflowWidgetTargetedRefresh {
     context: Context,
     appWidgetId: Int,
     targetedWorkId: UUID,
+    bindingGeneration: Int?,
   ): Operation {
     NanoflowWidgetTelemetry.info(
       "widget_refresh_targeted_enqueued",
@@ -208,6 +260,11 @@ internal object NanoflowWidgetTargetedRefresh {
         Data.Builder()
           .putString("reason", "bootstrap-callback-target")
           .putInt(TARGET_APP_WIDGET_ID_KEY, appWidgetId)
+          .apply {
+            bindingGeneration?.takeIf { it > 0 }?.let {
+              putInt(PENDING_REFRESH_GENERATION_KEY, it)
+            }
+          }
           .build(),
       )
       .build()
@@ -260,7 +317,7 @@ internal object NanoflowWidgetTargetedRefresh {
           // Legacy follows and every periodic/manual pass stay a plain full sweep and never
           // read or clear the durable bootstrap batch.
           for (appWidgetId in installed) {
-            repository.refreshWidget(appWidgetId)?.let { emit(it) }
+            NanoflowWidgetTwaSessionRefresh.refreshIfCurrentSession(inputData, context, repository, reason, appWidgetId)?.let { emit(it) }
           }
           return@flow
         }
@@ -284,7 +341,7 @@ internal object NanoflowWidgetTargetedRefresh {
             }
             for (appWidgetId in installed) {
               if (appWidgetId in excluded) continue
-              repository.refreshWidget(appWidgetId)?.let { emit(it) }
+              NanoflowWidgetTwaSessionRefresh.refreshIfCurrentSession(inputData, context, repository, reason, appWidgetId)?.let { emit(it) }
             }
           }
         }
@@ -304,6 +361,7 @@ internal object NanoflowWidgetTargetedRefresh {
     }
     return flow { repository.refreshWidget(requested)?.let { emit(it) } }
   }
+
 
   /**
    * Union of widgets whose exact targeted work is provably still scheduled, running, blocked, or

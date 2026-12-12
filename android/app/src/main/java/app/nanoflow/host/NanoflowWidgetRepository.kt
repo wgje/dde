@@ -674,7 +674,7 @@ class NanoflowWidgetRepository(private val context: Context) {
         "instanceId" to NanoflowWidgetTelemetry.redactId(localInstanceId),
       ),
     )
-    return NanoflowWidgetBootstrapConsumption.accepted(hostWidgetId)
+    return NanoflowWidgetBootstrapConsumption.accepted(hostWidgetId, payload.bindingGeneration)
   }
 
   suspend fun rememberPushToken(pushToken: String) {

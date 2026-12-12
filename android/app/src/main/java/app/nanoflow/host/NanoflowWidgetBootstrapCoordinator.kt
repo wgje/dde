@@ -38,13 +38,22 @@ internal sealed interface NanoflowWidgetBootstrapOutcome {
 internal data class NanoflowWidgetBootstrapConsumption(
   val accepted: Boolean,
   val appWidgetId: Int?,
+  val bindingGeneration: Int?,
 ) {
   companion object {
-    fun accepted(appWidgetId: Int): NanoflowWidgetBootstrapConsumption =
-      NanoflowWidgetBootstrapConsumption(accepted = true, appWidgetId = appWidgetId)
+    fun accepted(appWidgetId: Int, bindingGeneration: Int): NanoflowWidgetBootstrapConsumption =
+      NanoflowWidgetBootstrapConsumption(
+        accepted = true,
+        appWidgetId = appWidgetId,
+        bindingGeneration = bindingGeneration,
+      )
 
     fun rejected(): NanoflowWidgetBootstrapConsumption =
-      NanoflowWidgetBootstrapConsumption(accepted = false, appWidgetId = null)
+      NanoflowWidgetBootstrapConsumption(
+        accepted = false,
+        appWidgetId = null,
+        bindingGeneration = null,
+      )
   }
 }
 
@@ -291,6 +300,9 @@ internal class NanoflowWidgetBootstrapCoordinator<Request>(
 
 internal object NanoflowWidgetBootstrapProcessCoordinator {
   private val lock = Any()
+  private val recoveryLock = Any()
+  private val recoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private var recoveryStarted = false
 
   @Volatile
   private var coordinator: NanoflowWidgetBootstrapCoordinator<Uri?>? = null
@@ -299,7 +311,28 @@ internal object NanoflowWidgetBootstrapProcessCoordinator {
     context: Context,
     deliver: (NanoflowWidgetBootstrapOutcome) -> Unit,
   ): NanoflowWidgetBootstrapOwner {
-    return coordinator(context).attach(deliver)
+    val current = coordinator(context)
+    startPendingRefreshRecovery(context.applicationContext)
+    return current.attach(deliver)
+  }
+
+  /** Re-arms a binding whose process died before its targeted refresh was enqueued. */
+  private fun startPendingRefreshRecovery(appContext: Context) {
+    synchronized(recoveryLock) {
+      if (recoveryStarted) return
+      recoveryStarted = true
+    }
+    recoveryScope.launch {
+      runCatching {
+        NanoflowWidgetTargetedRefresh.recoverPendingBootstrapRefreshes(appContext)
+      }.onFailure { error ->
+        NanoflowWidgetTelemetry.warn(
+          event = "widget_bootstrap_pending_recovery_failed",
+          fields = mapOf("source" to "activity-attach"),
+          error = error,
+        )
+      }
+    }
   }
 
   fun submit(owner: NanoflowWidgetBootstrapOwner, callbackUri: Uri?): Long? {
@@ -336,7 +369,11 @@ internal object NanoflowWidgetBootstrapProcessCoordinator {
         // The binding is committed before delivery, so schedule the first refresh here instead
         // of in the Activity; an Activity/process death must not drop it.
         if (consumption.accepted) {
-          NanoflowWidgetTargetedRefresh.enqueueAcceptedBootstrapRefresh(appContext, consumption.appWidgetId)
+          NanoflowWidgetTargetedRefresh.enqueueAcceptedBootstrapRefresh(
+            appContext,
+            consumption.appWidgetId,
+            consumption.bindingGeneration,
+          )
         }
         consumption
       },

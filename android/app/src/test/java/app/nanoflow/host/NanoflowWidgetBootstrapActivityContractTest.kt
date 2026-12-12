@@ -82,7 +82,7 @@ class NanoflowWidgetBootstrapActivityContractTest {
     val consumeIndex = coordinatorSource.indexOf("repository.consumeBootstrapUri(uri)")
     val acceptedIndex = coordinatorSource.indexOf("if (consumption.accepted)")
     val enqueueIndex = coordinatorSource.indexOf(
-      "enqueueAcceptedBootstrapRefresh(appContext, consumption.appWidgetId)",
+      "enqueueAcceptedBootstrapRefresh(\n            appContext,\n            consumption.appWidgetId,\n            consumption.bindingGeneration,",
     )
 
     assertTrue(consumeIndex >= 0, "consumption must own the scheduling handoff")
