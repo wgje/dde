@@ -35,6 +35,17 @@ import { createTask } from './retry-queue-test-data.spec-helpers';
 import { createRetryQueueServiceSpecHarness, type RetryQueueServiceSpecHarness } from './retry-queue-service.spec-fixture';
 
 const OWNER = 'owner-a';
+const planValues = {
+  parentId: null,
+  stage: 1,
+  order: 0,
+  rank: 500,
+  x: 0,
+  y: 0,
+  shortId: null,
+  deletedAt: null,
+  parkingMeta: null,
+};
 const ENTITY_ID = '10000000-0000-4000-8000-000000000001';
 const ACTION_ID = '10000000-0000-4000-8000-000000000002';
 const ACTION_OPERATION_ID = '10000000-0000-4000-8000-000000000003';
@@ -112,7 +123,11 @@ function structuralKeepChildrenAction(overrides: {
         kind: 'keep-children',
         projectId,
         deletedTaskId: '10000000-0000-4000-8000-000000000016',
-        members: [{ taskId: overrides.memberTaskId ?? MEMBER_TASK_ID, pre: {}, post: {} }],
+        members: [{
+          taskId: overrides.memberTaskId ?? MEMBER_TASK_ID,
+          pre: planValues,
+          post: planValues,
+        }],
         connectionIds: [MANIFEST_CONNECTION_ID],
       },
     },

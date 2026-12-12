@@ -14,6 +14,17 @@ const MEMBER_TASK = 'task-member';
 const OTHER_TASK = 'task-other';
 const MANIFEST_CONNECTION = 'connection-member';
 const OTHER_CONNECTION = 'connection-other';
+const planValues = {
+  parentId: null,
+  stage: 1,
+  order: 0,
+  rank: 500,
+  x: 0,
+  y: 0,
+  shortId: null,
+  deletedAt: null,
+  parkingMeta: null,
+};
 
 function keepChildrenAction(overrides: {
   owner?: string | null;
@@ -38,7 +49,11 @@ function keepChildrenAction(overrides: {
         kind: 'keep-children',
         projectId: overrides.projectId ?? PROJECT_ID,
         deletedTaskId: taskId,
-        members: [{ taskId, pre: {}, post: {} }],
+        members: [{
+          taskId,
+          pre: planValues,
+          post: planValues,
+        }],
         connectionIds: [overrides.connectionId ?? MANIFEST_CONNECTION],
       },
     },
