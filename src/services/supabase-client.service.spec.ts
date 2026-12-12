@@ -828,6 +828,16 @@ async function flushAuthAutoRefresh(service: SupabaseClientService): Promise<voi
       expect(authClientMock.auth.signOut).toHaveBeenCalledTimes(1);
     });
 
+    it('rechecks stale offline state once before explicit signout', async () => {
+      markConfigured();
+      await service.clientAsync();
+      service.isOfflineMode.set(true);
+      fetchSpy.mockResolvedValueOnce(new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }));
+      await service.signOut();
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(service.isOfflineMode()).toBe(false);
+      expect(authClientMock.auth.signOut).toHaveBeenCalledTimes(1);
+    });
     it('does not wait for the resume grace when the device is offline', async () => {
       markConfigured();
       await service.clientAsync();

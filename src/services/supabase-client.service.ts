@@ -484,6 +484,11 @@ export class SupabaseClientService {
       // Fence candidate publication during both the resume wait and revocation.
       const operation = (async () => {
         await this.awaitExplicitAuthResumeWindow();
+        if (this.isOfflineMode()
+          && (typeof navigator === 'undefined' || navigator.onLine !== false)
+          && (typeof document === 'undefined' || document.visibilityState === 'visible')) {
+          await this.probeReachability({ force: true, timeoutMs: 5000 });
+        }
         const result = await client.auth.signOut();
         if (result?.error) throw result.error;
       })();

@@ -302,6 +302,18 @@ describe('app-auth-coordinator.helpers', () => {
     });
   });
 
+  it('classifies signout failures without exposing raw auth errors', () => {
+    expect(getSupabaseSignOutFailureNotice(new Error('AUTH_SIGN_OUT_LISTENER_UNAVAILABLE')).toastMessage)
+      .toContain('认证尚未就绪');
+    expect(getSupabaseSignOutFailureNotice({ name: 'BrowserNetworkSuspendedError' }).toastMessage)
+      .toContain('网络连接尚未恢复');
+    expect(getSupabaseSignOutFailureNotice({ status: 503 }).toastMessage)
+      .toContain('认证服务暂时不可用');
+    expect(getSupabaseSignOutFailureNotice({ status: 401, message: 'SECRET_TOKEN' }).toastMessage)
+      .toContain('会话校验未通过');
+    expect(getSupabaseSignOutFailureNotice({ message: 'SECRET_TOKEN' }).toastMessage)
+      .not.toContain('SECRET_TOKEN');
+  });
   it('keeps explicit non-project return URLs and blank root routes unchanged', () => {
     expect(resolveSafePostAuthNavigationTarget({
       returnUrl: '/',

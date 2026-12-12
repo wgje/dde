@@ -302,14 +302,25 @@ export function buildWidgetRevocationFailureNotice(error: OperationError): SignO
   };
 }
 
-export function getSupabaseSignOutFailureNotice(): SignOutFailureNotice {
+export function getSupabaseSignOutFailureNotice(error?: unknown): SignOutFailureNotice {
+  const details = error && typeof error === 'object' ? error as Record<string, unknown> : {};
+  const status = typeof details['status'] === 'number' ? details['status'] : 0;
+  let message = '远端会话吊销失败；请在网络恢复后重试，当前不会退出登录';
+  if (details['message'] === 'AUTH_SIGN_OUT_LISTENER_UNAVAILABLE') {
+    message = '认证尚未就绪；请稍后重试，当前不会退出登录';
+  } else if (details['name'] === 'BrowserNetworkSuspendedError' || details['name'] === 'AuthRetryableFetchError') {
+    message = '网络连接尚未恢复；请稍后重试，当前不会退出登录';
+  } else if (status >= 500) {
+    message = '认证服务暂时不可用；请稍后重试，当前不会退出登录';
+  } else if (status === 401 || status === 403) {
+    message = '会话校验未通过；请重新登录后重试，当前数据保留';
+  }
   return {
     logMessage: 'Supabase 远端登出失败，中断登出流程',
     toastTitle: '退出登录失败',
-    toastMessage: '远端会话吊销失败；请在网络恢复后重试，当前不会退出登录',
+    toastMessage: message,
   };
 }
-
 export function getLocalCleanupFailureNotice(): SignOutFailureNotice {
   return {
     logMessage: '本地数据清理失败，继续完成登出流程',
