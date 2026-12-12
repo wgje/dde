@@ -65,17 +65,20 @@ NanoFlow 早期通过大量增量迁移逐步完善数据库对象（RLS、索�
 归档后这些文件不再作为待应用迁移扫描；不要对新项目重新执行。批次回执见 `docs/audits/2026-12-13-retired-index-archive-readback.json`。
 ## 2026-12-13 superseded source provenance batch
 
-13 historical sources whose final effects are covered by applied successors are archived under
-`20261213-superseded-source-provenance/` with original bytes and SHA-256 preserved. The batch
-includes seven concurrent-index sources superseded by the transactional `20261124030751`, the
+13 historical sources whose final object state is covered by applied successors are archived under
+`20261213-superseded-source-provenance/` with original bytes and SHA-256 preserved. Documented
+ACL/backfill/lock deltas apply. The batch includes seven concurrent-index sources superseded by the transactional `20261124030751`, the
 operation-id/owner-policy sources superseded by `20261124034105`, the widget fanout source
 superseded by `20261201060736`, the cron cleanup source superseded by `20261201060706`, and the
 task created-at source covered by the baseline default plus `20261124035323`.
 
-`20260716002300_bounded_project_head_keyset_rpc.sql` is intentionally not archived: its local
-4230-byte file (MD5 `701679237b5401fb6f1be563586dd562`) does not match the applied ledger
-statement (3841 bytes, MD5 `c1a1adf0a699d87cae605c47670d726d`). Do not use semantic similarity to
-bypass that byte mismatch.
+`20260716002300_bounded_project_head_keyset_rpc.sql` is intentionally not archived: it has no
+ledger row and remains an unapplied local source (4006 bytes, MD5
+`369748b6767a274a135c806aeac14ef9`) among the 77 unmatched sources. Separately,
+`20261127081154_restore_project_head_keyset_rpc.sql` is applied, but its local 4230-byte file
+(MD5 `701679237b5401fb6f1be563586dd562`) does not match the applied 3841-byte statement
+(MD5 `c1a1adf0a699d87cae605c47670d726d`); that is a separate provenance mismatch, not an alias
+of `20260716002300`. Do not use semantic similarity to bypass either record.
 
 The migration gate moved from 90 to 77 unmatched sources and remains `PRODUCTION_GATE_HOLD`.
 Receipt: `docs/audits/2026-12-13-superseded-source-archive-readback.json`.

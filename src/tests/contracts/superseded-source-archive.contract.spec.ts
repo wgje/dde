@@ -26,7 +26,15 @@ interface ArchiveFile {
 
 interface Receipt {
   files: ArchiveFile[];
-  excluded: Array<{ name: string; reason: string; active?: boolean }>;
+  excluded: Array<{
+    name: string;
+    reason: string;
+    active?: boolean;
+    localBytes?: number;
+    localMd5?: string;
+    appliedStatementBytes?: number;
+    appliedStatementMd5?: string;
+  }>;
   qualityGate: { beforeUnmatched: number; afterUnmatched: number; exitCode: number; status: string };
   productionWrites: number;
   productionProof: boolean;
@@ -118,13 +126,44 @@ describe('superseded source archive', () => {
     expect(required).toContain('alter table public.tasks alter column created_at set not null;');
   });
 
-  it('keeps the byte-mismatched bounded project-head source active and out of the archive', () => {
-    const excluded = receipt.excluded.find(row => row.name === '20260716002300_bounded_project_head_keyset_rpc.sql');
-    expect(excluded).toBeDefined();
-    expect(excluded?.active).toBe(true);
-    expect(excluded?.reason).toContain('4230');
-    expect(excluded?.reason).toContain('3841');
-    expect(existsSync(path.join(process.cwd(), 'supabase/migrations/20260716002300_bounded_project_head_keyset_rpc.sql'))).toBe(true);
+  it('keeps unapplied and applied byte-mismatch provenance separate', () => {
+    const unapplied = receipt.excluded.find(row => row.name === '20260716002300_bounded_project_head_keyset_rpc.sql');
+    expect(unapplied).toMatchObject({
+      active: true,
+      localBytes: 4006,
+      localMd5: '369748b6767a274a135c806aeac14ef9',
+    });
+    expect(unapplied?.reason).toContain('No ledger row');
+
+    const unappliedPath = path.join(process.cwd(), 'supabase/migrations/20260716002300_bounded_project_head_keyset_rpc.sql');
+    expect(existsSync(unappliedPath)).toBe(true);
+    const unappliedBytes = readFileSync(unappliedPath);
+    expect(unappliedBytes.byteLength).toBe(4006);
+    expect(md5(unappliedBytes)).toBe('369748b6767a274a135c806aeac14ef9');
+    expect(receipt.files.some(file => file.name === '20260716002300_bounded_project_head_keyset_rpc.sql')).toBe(false);
+
+    const applied = receipt.excluded.find(row => row.name === '20261127081154_restore_project_head_keyset_rpc.sql');
+    expect(applied).toMatchObject({
+      active: true,
+      localBytes: 4230,
+      localMd5: '701679237b5401fb6f1be563586dd562',
+      appliedStatementBytes: 3841,
+      appliedStatementMd5: 'c1a1adf0a699d87cae605c47670d726d',
+    });
+    expect(applied?.reason).toContain('separate provenance mismatch');
+
+    const appliedPath = path.join(process.cwd(), 'supabase/migrations/20261127081154_restore_project_head_keyset_rpc.sql');
+    expect(existsSync(appliedPath)).toBe(true);
+    const appliedBytes = readFileSync(appliedPath);
+    expect(appliedBytes.byteLength).toBe(4230);
+    expect(md5(appliedBytes)).toBe('701679237b5401fb6f1be563586dd562');
+    expect(appliedBytes.equals(unappliedBytes)).toBe(false);
+
+    const ledger = JSON.parse(readFileSync(path.join(process.cwd(), 'scripts/migration-ledger-snapshot.json'), 'utf8')) as {
+      rows: Array<{ version: string }>;
+    };
+    expect(ledger.rows.some(row => row.version === '20260716002300')).toBe(false);
+    expect(ledger.rows.some(row => row.version === '20261127081154')).toBe(true);
   });
 
   it('keeps the migration gate red and the production proof false', () => {

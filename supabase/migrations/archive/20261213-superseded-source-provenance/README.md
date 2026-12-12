@@ -1,6 +1,6 @@
 # 2026-12-13 superseded source provenance
 
-This directory preserves 13 historical migration sources whose final effects are covered by applied successor migrations. The files are byte-identical to the versions removed from the active migration root.
+This directory preserves 13 historical migration sources whose final object state is covered by applied successor migrations; documented ACL/backfill/lock deltas apply. The files are byte-identical to the versions removed from the active migration root.
 
 | Source | Applied successor evidence |
 | --- | --- |
@@ -20,6 +20,6 @@ This directory preserves 13 historical migration sources whose final effects are
 
 The seven concurrent-index sources are superseded by a transactional index batch. Final index definitions are identical; the lock/build behavior differs and is not claimed as byte-identical execution.
 
-`20260716002300_bounded_project_head_keyset_rpc.sql` is deliberately not in this batch: the local 4230-byte file (MD5 `701679237b5401fb6f1be563586dd562`) does not match the applied ledger statement (3841 bytes, MD5 `c1a1adf0a699d87cae605c47670d726d`). Semantic equivalence was not used to bypass that byte mismatch.
+`20260716002300_bounded_project_head_keyset_rpc.sql` is deliberately not in this batch: it has no ledger row and remains an unapplied local source (4006 bytes, MD5 `369748b6767a274a135c806aeac14ef9`) among the 77 unmatched sources. Separately, `20261127081154_restore_project_head_keyset_rpc.sql` is applied, but its local 4230-byte file (MD5 `701679237b5401fb6f1be563586dd562`) does not match the applied 3841-byte statement (MD5 `c1a1adf0a699d87cae605c47670d726d`); that is a separate provenance mismatch, not an alias of `20260716002300`. Semantic equivalence was not used to bypass either record.
 
 Do not re-run archived files on a new project. The archive preserves provenance only; it is not permission to replay history or a production-proof claim. Receipt: `docs/audits/2026-12-13-superseded-source-archive-readback.json`.

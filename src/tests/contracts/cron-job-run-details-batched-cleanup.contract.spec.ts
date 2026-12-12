@@ -5,7 +5,9 @@ import { describe, expect, it } from 'vitest';
 
 const migrationPath =
   'supabase/migrations/archive/20261213-superseded-source-provenance/20260716001400_cron_job_run_details_batched_cleanup.sql';
+const successorPath = 'supabase/migrations/20261201019000_bounded_maintenance_convergence.sql';
 const initPath = 'scripts/init-supabase.sql';
+const convergenceMarker = '-- Scheduled maintenance functions converged to pg_cron owner-only execution.';
 
 function read(relativePath: string): string {
   const absolutePath = path.join(process.cwd(), relativePath);
@@ -37,7 +39,7 @@ function expectBoundedCleanup(sql: string): void {
 }
 
 describe('cron job run details bounded cleanup', () => {
-  it('ships a bounded service-role-only forward migration', () => {
+  it('preserves the historical bounded cleanup source', () => {
     const sql = read(migrationPath);
     expectBoundedCleanup(sql);
 
@@ -50,18 +52,30 @@ describe('cron job run details bounded cleanup', () => {
     );
   });
 
-  it('keeps fresh-init bounded and never clears all cron history', () => {
+  it('keeps the applied successor owner-only', () => {
+    const normalized = normalize(read(successorPath));
+    expect(normalized).toContain(
+      'revoke all on function public.cleanup_cron_job_run_details(interval) from public,anon,authenticated,service_role;',
+    );
+    expect(normalized).not.toContain(
+      'grant execute on function public.cleanup_cron_job_run_details(interval) to service_role;',
+    );
+  });
+
+  it('keeps fresh-init bounded, owner-only, and never clears all cron history', () => {
     const sql = read(initPath);
     expectBoundedCleanup(sql);
 
-    const normalized = normalize(sql);
-    expect(normalized).toContain(
-      'revoke all on function public.cleanup_cron_job_run_details(interval) from public, anon, authenticated, service_role;',
+    const markerIndex = sql.lastIndexOf(convergenceMarker);
+    expect(markerIndex).toBeGreaterThanOrEqual(0);
+    const finalInit = normalize(sql.slice(markerIndex));
+    expect(finalInit).toContain(
+      'revoke all on function public.cleanup_cron_job_run_details(interval) from public,anon,authenticated,service_role;',
     );
-    expect(normalized).toContain(
+    expect(finalInit).not.toContain(
       'grant execute on function public.cleanup_cron_job_run_details(interval) to service_role;',
     );
-    expect(normalized).not.toContain('delete from cron.job_run_details;');
-    expect(normalized).not.toContain('truncate cron.job_run_details');
+    expect(normalize(sql)).not.toContain('delete from cron.job_run_details;');
+    expect(normalize(sql)).not.toContain('truncate cron.job_run_details');
   });
 });

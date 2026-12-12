@@ -4,7 +4,6 @@
 // Policy-only manifest initPlan follow-up changes no table fields or RPC signatures.
 // The 20261211160000 retention recheck adds only a private nanoflow_internal helper.
 // The public schema and RPC signatures below are unchanged.
-// The 2026-12-13 superseded-source archive move changes no table fields or RPC signatures.
 export type Json =
   | string
   | number

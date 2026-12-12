@@ -215,8 +215,19 @@
   "excluded": [
     {
       "name": "20260716002300_bounded_project_head_keyset_rpc.sql",
-      "reason": "Local 4230-byte file MD5 701679237b5401fb6f1be563586dd562 does not match applied ledger statement 3841 bytes MD5 c1a1adf0a699d87cae605c47670d726d. Semantic equivalence was not used to bypass the byte mismatch.",
-      "active": true
+      "reason": "No ledger row exists for this version. Its local 4006-byte file (MD5 369748b6767a274a135c806aeac14ef9) remains an unapplied source among the 77 unmatched sources; it is not archived.",
+      "active": true,
+      "localBytes": 4006,
+      "localMd5": "369748b6767a274a135c806aeac14ef9"
+    },
+    {
+      "name": "20261127081154_restore_project_head_keyset_rpc.sql",
+      "reason": "Applied ledger version exists, but the local 4230-byte file (MD5 701679237b5401fb6f1be563586dd562) does not match the applied 3841-byte statement (MD5 c1a1adf0a699d87cae605c47670d726d). This is a separate provenance mismatch, not an alias of 20260716002300.",
+      "active": true,
+      "localBytes": 4230,
+      "localMd5": "701679237b5401fb6f1be563586dd562",
+      "appliedStatementBytes": 3841,
+      "appliedStatementMd5": "c1a1adf0a699d87cae605c47670d726d"
     },
     {
       "name": "20260715017400_user_preferences_storage_rls_initplan.sql",
@@ -253,6 +264,7 @@
     "Seven concurrent-index sources are superseded by 20261124030751; final index definitions match, lock/build behavior differs.",
     "20260716001400 intentionally loses service_role EXECUTE and its comment in the successor; this is a stricter security posture, not byte-identical execution.",
     "20260718003200 source bounded backfill/check is not replayed; the applied successor fails closed on nulls and the default already exists from 20260126074130.",
-    "The retired no-op 20261124034417 is not used as proof for 20260803000000; the actual policy contributor is 20261124034105."
+    "The retired no-op 20261124034417 is not used as proof for 20260803000000; the actual policy contributor is 20261124034105.",
+    "20260716002300 is an unapplied local source with no ledger row; 20261127081154 is applied but has a separate local/applied statement byte mismatch."
   ]
 }
