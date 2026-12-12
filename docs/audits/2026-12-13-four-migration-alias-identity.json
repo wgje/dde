@@ -131,5 +131,23 @@
     "Top-level data and ACL effects of other historical sources are not proven.",
     "No production migration was applied by this change.",
     "The migration gate remains RED by design."
-  ]
+  ],
+  "crossContractScope": {
+    "failure": "migration-selected-dec7-provenance selected the December cohort by manifest tail plus a lexical version filter; the four later May aliases sorted before 20261210014438 and polluted the cohort.",
+    "fix": "Select the December cohort by exact expected target versions, assert each appears once and was absent from the policy snapshot, and assert later aliases still exist but stay outside the cohort.",
+    "fullContracts": {
+      "command": "npm run test:contracts",
+      "files": 153,
+      "tests": 1511,
+      "failures": 0,
+      "log": "D:/Tools/artemis-local/alias-scope-contracts2.log"
+    },
+    "focused": {
+      "files": 2,
+      "tests": 19,
+      "failures": 0,
+      "log": "D:/Tools/artemis-local/alias-scope-focused.log"
+    },
+    "typecheck": "passed"
+  }
 }

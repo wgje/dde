@@ -26,3 +26,13 @@ No source version is in the ledger. No target version or target name is already 
 These are identity declarations only. They do not execute SQL, do not prove current catalog, data or ACL equivalence, and do not close the remaining 98 historical sources. No production writes or proof are claimed.
 
 Evidence: [`2026-12-13-four-migration-alias-identity.json`](2026-12-13-four-migration-alias-identity.json).
+
+## Cross-contract scope correction
+
+The December 7 provenance contract previously selected its December alias cohort by slicing the
+manifest after the policy snapshot and filtering by lexical version. The four May aliases added
+here sort before `20261210014438`, so that heuristic included them and the contract failed with
+ten targets instead of six. The contract now selects by the exact six expected target versions,
+asserts each is unique and absent from the policy snapshot, and asserts that later aliases still
+exist but remain outside the cohort. Full contracts: 153 files / 1,511 tests / 0 failures;
+focused: 2 files / 19 tests; typecheck passed.
