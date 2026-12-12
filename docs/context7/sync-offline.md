@@ -305,3 +305,11 @@ The projection pull captures the authenticated owner and local generation. It ch
 Keep-children and restore operations protect the tasks and saved connections in their queued write set until settlement. Project mirrors, ordinary entity replays and conflict handoffs check that set before remote writes. A batch can still send unrelated entities. A whole-project conflict handoff waits while any protected member is pending or the owner queue cannot be verified.
 
 A frozen project update waits for authoritative local hydration before reconciling stale structure. The original queued payload and delete baselines remain available for export and inspection. A changed replay payload gets a stable derived operation ID. A stale upsert cannot create a new delete intent.
+
+### Frozen mirror authority and malformed-plan coverage (2026-12-12)
+
+A structural plan must contain the complete supported version, kind, project/root identity, nonempty members with pre/post values, and connection IDs. A malformed or incomplete plan gives unknown coverage: defer all mirrors for that owner/project, retain the original action, and allow unrelated projects to proceed. Do not infer that an empty footprint means no protected dependencies.
+
+A delete-only write without its frozen entity row keeps its original delete direction and CAS baseline. An active hydrated row alone is not evidence to turn that delete into an upsert. For tasks with equal structural revisions and equal structure, newer timestamps can establish authority for content and Dock fields; equal revisions with conflicting structure remain ambiguous. Rebase comparison and derived operation identity cover every serialized task field, including expected/cognitive/wait values and recovery metadata, so changed payloads cannot reuse an old operation key. The original queued action remains exportable and inspectable.
+
+If an invalid structural action stays pending, its project's mirrors intentionally stay deferred. Export the original action and recovery diagnostics, identify its operation/owner/project, and resolve or retry the structural operation through the recovery flow. Do not clear the queue, replace its operation ID, fabricate a baseline, or silently release the fence to make synchronization look successful.
