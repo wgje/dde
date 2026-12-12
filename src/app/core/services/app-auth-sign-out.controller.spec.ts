@@ -123,7 +123,7 @@ describe('AppAuthSignOutController', () => {
     );
     expect(options.showError).toHaveBeenCalledWith(
       '设备吊销失败',
-      expect.stringContaining('当前不会退出登录'),
+      expect.stringContaining('本地数据保留'),
     );
   });
 

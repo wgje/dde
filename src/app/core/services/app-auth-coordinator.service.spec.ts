@@ -325,7 +325,7 @@ describe('signOut resilience', () => {
     });
     expect(toastMock.error).toHaveBeenCalledWith(
       '设备吊销失败',
-      expect.stringContaining('当前不会退出登录')
+      expect.stringContaining('本地数据保留')
     );
   });
 
@@ -363,7 +363,7 @@ describe('signOut resilience', () => {
     expect(logger.error).toHaveBeenCalledWith('Supabase 远端登出失败，中断登出流程', error);
     expect(toastMock.error).toHaveBeenCalledWith(
       '退出登录失败',
-      expect.stringContaining('当前不会退出登录'),
+      expect.stringContaining('本地数据保留'),
     );
   });
 });

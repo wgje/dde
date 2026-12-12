@@ -1,6 +1,7 @@
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { Injector } from '@angular/core';
 import { SupabaseClientService } from './supabase-client.service';
+import { SUPABASE_CLIENT_FETCH_MAX_MS } from '../config/timeout.config';
 import { SupabaseClientOptionsFactoryService } from './supabase-client-options-factory.service';
 import { LoggerService } from './logger.service';
 import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
@@ -837,6 +838,41 @@ async function flushAuthAutoRefresh(service: SupabaseClientService): Promise<voi
       expect(fetchSpy).toHaveBeenCalledTimes(1);
       expect(service.isOfflineMode()).toBe(false);
       expect(authClientMock.auth.signOut).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps the session when the stale offline probe fails', async () => {
+      markConfigured();
+      await service.clientAsync();
+      service.isOfflineMode.set(true);
+      fetchSpy.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+
+      await expect(service.signOut()).rejects.toMatchObject({ name: 'NetworkError' });
+
+      expect(authClientMock.auth.signOut).not.toHaveBeenCalled();
+      expect(service.isOfflineMode()).toBe(true);
+    });
+
+    it('keeps publication fenced through the full explicit signout budget', async () => {
+      markConfigured();
+      await service.clientAsync();
+      vi.useFakeTimers();
+      authClientMock.auth.signOut.mockReturnValueOnce(new Promise(() => {}));
+
+      const operation = service.signOut();
+      await vi.advanceTimersByTimeAsync(0);
+      const lifecycle = (service as unknown as {
+        authClientLifecycle: { publicationBarrier: Promise<void> | null };
+      }).authClientLifecycle;
+      const barrier = lifecycle.publicationBarrier;
+      expect(barrier).not.toBeNull();
+      let released = false;
+      void barrier?.then(() => { released = true; });
+
+      await vi.advanceTimersByTimeAsync(SUPABASE_CLIENT_FETCH_MAX_MS);
+      expect(released).toBe(false);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(released).toBe(true);
+      void operation;
     });
     it('does not wait for the resume grace when the device is offline', async () => {
       markConfigured();

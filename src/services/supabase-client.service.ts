@@ -81,6 +81,9 @@ export class SupabaseClientService {
   private readonly FETCH_GATEWAY_RETRY_JITTER_MS = 150; // 抖动上限，避免雷鸣群效应
   // 显式认证操作等待浏览器网络恢复宽限窗时多留的余量，确保窗口真正结束
   private readonly EXPLICIT_AUTH_RESUME_MARGIN_MS = 50;
+  private readonly EXPLICIT_AUTH_PROBE_TIMEOUT_MS = 5_000;
+  // Covers the maximum resume wait, probe, and the client fetch deadline.
+  private readonly EXPLICIT_AUTH_PUBLICATION_BARRIER_RESERVE_MS = 15_000;
 
   private reachabilityProbePromise: Promise<boolean> | null = null;
   private readonly connectivityListeners = new Set<SupabaseConnectivityListener>();
@@ -487,12 +490,19 @@ export class SupabaseClientService {
         if (this.isOfflineMode()
           && (typeof navigator === 'undefined' || navigator.onLine !== false)
           && (typeof document === 'undefined' || document.visibilityState === 'visible')) {
-          await this.probeReachability({ force: true, timeoutMs: 5000 });
+          const reachable = await this.probeReachability({
+            force: true,
+            timeoutMs: this.EXPLICIT_AUTH_PROBE_TIMEOUT_MS,
+          });
+          if (!reachable) throw new DOMException('Device is offline', 'NetworkError');
         }
         const result = await client.auth.signOut();
         if (result?.error) throw result.error;
       })();
-      this.authClientLifecycle.holdPublicationUntil(operation, SUPABASE_CLIENT_FETCH_MAX_MS);
+      this.authClientLifecycle.holdPublicationUntil(
+        operation,
+        SUPABASE_CLIENT_FETCH_MAX_MS + this.EXPLICIT_AUTH_PUBLICATION_BARRIER_RESERVE_MS,
+      );
       return operation;
     });
   }
