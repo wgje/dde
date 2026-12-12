@@ -2,7 +2,7 @@
 title: Schema Migrations
 status: canonical
 audience: ai-agent, maintainer, operator
-last_verified: 2026-06-09
+last_verified: 2026-12-13
 source_paths:
   - supabase/migrations/
   - src/models/
@@ -154,3 +154,21 @@ and the current documentation also records that SQL `NULL` and JSON `null`
 remain distinct values in JSON/JSONB data. The migration's narrow equivalence
 is therefore a compatibility rule at this RPC boundary, not a general JSON
 comparison rule.
+
+## 2026-12-13 four historical alias identities
+
+Four historical local sources are now declared as aliases of already-applied ledger
+rows: `20260511024000` -> `20260512035436`, `20260511030000` -> `20260512035416`,
+`20260531063500` -> `20260531064621`, and `20260531070000` -> `20260531065823`.
+
+Each source SHA-256 is pinned in the alias manifest. Each target local file's byte
+length and MD5 equal the hosted `schema_migrations.statements` capture, and normalized
+SQL equality was checked with string/dollar-quote/comment-aware normalization. Three
+same-name later revisions are negative controls and are not aliases.
+
+This is an identity declaration only. It executes no SQL, does not prove current
+catalog, data or ACL equivalence, and does not close the remaining 98 unmatched
+historical sources. The migration gate moved from 102 to 98 unmatched and remains
+`PRODUCTION_GATE_HOLD`.
+
+Evidence: [four-migration alias receipt](../../audits/2026-12-13-four-migration-alias-identity.json).

@@ -1,0 +1,135 @@
+{
+  "date": "2026-12-13",
+  "scope": "four-historical-migration-alias-identity",
+  "sourceBaseline": "137abedb46b8e0003e463e95e571f5ca06ffad12",
+  "sourceState": "WORKTREE_CANDIDATE",
+  "projectRef": "fkhihclpghmmtbbywvoj",
+  "method": {
+    "normalization": "Remove line and nested block comments; collapse whitespace outside literals to one space; preserve single-quoted, E-string, U& string, double-quoted identifier and dollar-quoted literal bodies.",
+    "remoteStatementCapture": "mcp__supabase__execute_sql",
+    "remoteCapturedAtUtc": "2026-12-12T18:54:37.610932+00:00",
+    "remoteQuery": "SELECT current_timestamp, version, name, cardinality(statements), octet_length(array_to_string(statements,E'\\n')), md5(array_to_string(statements,E'\\n')) FROM supabase_migrations.schema_migrations WHERE version IN (...) ORDER BY version",
+    "ledgerSnapshot": "scripts/migration-ledger-snapshot.json",
+    "ledgerCapturedAtUtc": "2026-12-12T11:04:42.154755Z",
+    "ledgerRows": 248,
+    "ledgerSourceGitSha": "e294de14efe7243a94bc432c18a6c8ba536e4393"
+  },
+  "aliases": [
+    {
+      "sourcePath": "supabase/migrations/20260511024000_prevent_project_blackbox_resurrection.sql",
+      "sourceVersion": "20260511024000",
+      "sourceName": "prevent_project_blackbox_resurrection",
+      "sourceSha256": "923874DA259628167B99C5BC3323B895DBC68BF83C0231F7FAE2556310B4E3C4",
+      "targetPath": "supabase/migrations/20260512035436_prevent_project_blackbox_resurrection.sql",
+      "targetVersion": "20260512035436",
+      "targetName": "prevent_project_blackbox_resurrection",
+      "targetBytes": 1074,
+      "targetMd5": "60c93d92e1e8d76785ec9a6c9c71c38f",
+      "remoteStatementCount": 1,
+      "remoteStatementBytes": 1074,
+      "remoteStatementMd5": "60c93d92e1e8d76785ec9a6c9c71c38f",
+      "targetBytesEqualRemote": true,
+      "normalizedSqlEqual": true,
+      "normalizedSqlSha256": "29c5339d9450cc527575b0caf1d59b75b9ca38c35ed60e6b0612ca6d2dc1983e"
+    },
+    {
+      "sourcePath": "supabase/migrations/20260511030000_fix_sync_rpc_non_task_apply_typos.sql",
+      "sourceVersion": "20260511030000",
+      "sourceName": "fix_sync_rpc_non_task_apply_typos",
+      "sourceSha256": "6A2DFBE613B625AC583291C4989C512B19BFC4FFD4296D557B4C23F50AF58614",
+      "targetPath": "supabase/migrations/20260512035416_fix_sync_rpc_non_task_apply_typos.sql",
+      "targetVersion": "20260512035416",
+      "targetName": "fix_sync_rpc_non_task_apply_typos",
+      "targetBytes": 13843,
+      "targetMd5": "461db4e51c19a1ddc4c3112bafd9e7c6",
+      "remoteStatementCount": 1,
+      "remoteStatementBytes": 13843,
+      "remoteStatementMd5": "461db4e51c19a1ddc4c3112bafd9e7c6",
+      "targetBytesEqualRemote": true,
+      "normalizedSqlEqual": true,
+      "normalizedSqlSha256": "5cdae991e431f28339c0100f81e6cb1674c0242e87008257189419fac915b790"
+    },
+    {
+      "sourcePath": "supabase/migrations/20260531063500_sync_upsert_task_missing_timestamp_guard.sql",
+      "sourceVersion": "20260531063500",
+      "sourceName": "sync_upsert_task_missing_timestamp_guard",
+      "sourceSha256": "6DBF446FB95D51EF3DEA7DB9E22B0608649618C5987DA23AFB30754BAF519B8B",
+      "targetPath": "supabase/migrations/20260531064621_sync_upsert_task_missing_timestamp_guard.sql",
+      "targetVersion": "20260531064621",
+      "targetName": "sync_upsert_task_missing_timestamp_guard",
+      "targetBytes": 6019,
+      "targetMd5": "5baad245c87946d0daa4fcda95898908",
+      "remoteStatementCount": 1,
+      "remoteStatementBytes": 6019,
+      "remoteStatementMd5": "5baad245c87946d0daa4fcda95898908",
+      "targetBytesEqualRemote": true,
+      "normalizedSqlEqual": true,
+      "normalizedSqlSha256": "ce5eb659a2e4a03552156abf971b0fc3bf7af3f1031153a6086ce61e5e3eb8fa"
+    },
+    {
+      "sourcePath": "supabase/migrations/20260531070000_task_change_audit_forensics.sql",
+      "sourceVersion": "20260531070000",
+      "sourceName": "task_change_audit_forensics",
+      "sourceSha256": "AAE890E7403AA99DFB68179FB3648E28E5CFA34923A62EEE5ABCAE0263744044",
+      "targetPath": "supabase/migrations/20260531065823_task_change_audit_forensics.sql",
+      "targetVersion": "20260531065823",
+      "targetName": "task_change_audit_forensics",
+      "targetBytes": 2966,
+      "targetMd5": "f8ebcc08014e9aa2b7e70a025390fd2a",
+      "remoteStatementCount": 1,
+      "remoteStatementBytes": 2966,
+      "remoteStatementMd5": "f8ebcc08014e9aa2b7e70a025390fd2a",
+      "targetBytesEqualRemote": true,
+      "normalizedSqlEqual": true,
+      "normalizedSqlSha256": "9a7e994bf2dbe1f378c26ca8505b830c8d6345b68f4f4d0e063830ab46e61382"
+    }
+  ],
+  "negativeControls": [
+    {
+      "sourcePath": "supabase/migrations/20260511021000_sync_rpc_server_timestamps_for_non_task_entities.sql",
+      "targetPath": "supabase/migrations/20260512035145_sync_rpc_server_timestamps_for_non_task_entities.sql",
+      "normalizedSqlEqual": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20260512050000_batch_upsert_tasks_stale_write_protection.sql",
+      "targetPath": "supabase/migrations/20260518153447_batch_upsert_tasks_stale_write_protection.sql",
+      "normalizedSqlEqual": false
+    },
+    {
+      "sourcePath": "supabase/migrations/20260515100000_sync_rpc_stale_write_protection.sql",
+      "targetPath": "supabase/migrations/20260518153620_sync_rpc_stale_write_protection.sql",
+      "normalizedSqlEqual": false
+    }
+  ],
+  "collisions": {
+    "sourceVersionInLedger": 0,
+    "targetVersionSharedWithAnotherAlias": 0,
+    "targetNameSharedWithAnotherAlias": 0
+  },
+  "guard": {
+    "command": "npm run quality:guard:migration-dry-run",
+    "beforeUnmatchedLocalVersions": 102,
+    "afterUnmatchedLocalVersions": 98,
+    "beforeExitCode": 1,
+    "afterExitCode": 1,
+    "beforeLog": "D:/Tools/artemis-local/alias-guard-before.log",
+    "afterLog": "D:/Tools/artemis-local/alias-guard-final.log",
+    "status": "PRODUCTION_GATE_HOLD"
+  },
+  "tests": {
+    "command": "npx vitest run --config vitest.config.mts src/tests/contracts/migration-four-alias-identity.contract.spec.ts src/tests/contracts/migration-repair-version-alias.contract.spec.ts",
+    "files": 2,
+    "tests": 9,
+    "failures": 0,
+    "log": "D:/Tools/artemis-local/alias-focused-tests-final.log"
+  },
+  "productionWrites": 0,
+  "productionProof": false,
+  "notYetProven": [
+    "The remaining 98 historical local sources are not reconciled.",
+    "These aliases prove statement identity for four pairs, not current catalog equivalence.",
+    "Top-level data and ACL effects of other historical sources are not proven.",
+    "No production migration was applied by this change.",
+    "The migration gate remains RED by design."
+  ]
+}
