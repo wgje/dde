@@ -168,6 +168,60 @@ describe('browser-network-suspension tracking', () => {
     expect(isBrowserNetworkSuspendedWindow()).toBe(false);
   });
 
+  it('does not slide the recovery window when the same genuine suspension error is classified again', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-13T00:00:00Z'));
+
+    const genuine = new TypeError('Failed to fetch: net::ERR_NETWORK_IO_SUSPENDED');
+    expect(isBrowserNetworkSuspendedError(genuine)).toBe(true);
+    expect(getRemainingBrowserNetworkResumeDelayMs()).toBe(5_000);
+
+    vi.advanceTimersByTime(4_000);
+    expect(isBrowserNetworkSuspendedError(genuine)).toBe(true);
+    expect(getRemainingBrowserNetworkResumeDelayMs()).toBe(1_000);
+
+    vi.advanceTimersByTime(2_000);
+    expect(isBrowserNetworkSuspendedError(genuine)).toBe(true);
+    expect(getRemainingBrowserNetworkResumeDelayMs()).toBe(0);
+    expect(isBrowserNetworkSuspendedWindow()).toBe(false);
+  });
+
+  it('arms a fresh window for a distinct genuine suspension error', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-13T00:00:00Z'));
+
+    expect(isBrowserNetworkSuspendedError(new TypeError('net::ERR_NETWORK_IO_SUSPENDED'))).toBe(true);
+    vi.advanceTimersByTime(5_001);
+    expect(getRemainingBrowserNetworkResumeDelayMs()).toBe(0);
+
+    expect(isBrowserNetworkSuspendedError(new TypeError('net::ERR_NETWORK_IO_SUSPENDED'))).toBe(true);
+    expect(getRemainingBrowserNetworkResumeDelayMs()).toBe(5_000);
+  });
+
+  it('classifies message-only suspension values without treating them as new browser evidence', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-13T00:00:00Z'));
+
+    expect(isBrowserNetworkSuspendedError('Browser network IO suspended')).toBe(true);
+    expect(isBrowserNetworkSuspendedError(new Error('Browser network IO suspended'))).toBe(true);
+    expect(getRemainingBrowserNetworkResumeDelayMs()).toBe(0);
+  });
+
+  it('re-arms a genuine error after reset because classification state is cleared', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-13T00:00:00Z'));
+
+    const genuine = new TypeError('net::ERR_NETWORK_IO_SUSPENDED');
+    expect(isBrowserNetworkSuspendedError(genuine)).toBe(true);
+    expect(getRemainingBrowserNetworkResumeDelayMs()).toBe(5_000);
+
+    resetBrowserNetworkSuspensionTrackingForTests();
+    expect(getRemainingBrowserNetworkResumeDelayMs()).toBe(0);
+
+    expect(isBrowserNetworkSuspendedError(genuine)).toBe(true);
+    expect(getRemainingBrowserNetworkResumeDelayMs()).toBe(5_000);
+  });
+
   it('keeps hidden documents suspended even after the error grace expires', () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-12-13T00:00:00Z'));

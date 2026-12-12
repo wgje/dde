@@ -8,6 +8,7 @@ const SYNTHETIC_SUSPENSION_MARKER = Symbol('nanoflow.browser-network-suspension.
 let trackingInitialized = false;
 let networkBlockedUntil = 0;
 let registeredListenerCleanups: Array<() => void> = [];
+let classifiedGenuineSuspensionErrors = new WeakSet<object>();
 
 function armNetworkResumeGrace(graceMs = NETWORK_VISIBLE_RESUME_GRACE_MS): void {
   networkBlockedUntil = Math.max(networkBlockedUntil, Date.now() + graceMs);
@@ -104,6 +105,7 @@ export function resetBrowserNetworkSuspensionTrackingForTests(): void {
   }
 
   networkBlockedUntil = 0;
+  classifiedGenuineSuspensionErrors = new WeakSet<object>();
   trackingInitialized = false;
 }
 
@@ -118,10 +120,24 @@ export function isBrowserNetworkSuspendedError(error: unknown): boolean {
 
   const message = String((error as { message?: string })?.message ?? error ?? '').toLowerCase();
   const suspended = message.includes('network_io_suspended') || message.includes('network io suspended');
-  if (suspended) {
+  if (!suspended) {
+    return false;
+  }
+
+  // Only genuine Chromium evidence may arm recovery. Serialized or message-only
+  // suspension values classify as suspended but are not new browser evidence.
+  // The same error object is evidence once; re-classifying it must not slide
+  // the deadline forward.
+  if (message.includes('err_network_io_suspended') && isObjectError(error)
+    && !classifiedGenuineSuspensionErrors.has(error)) {
+    classifiedGenuineSuspensionErrors.add(error);
     armNetworkResumeGrace(NETWORK_ERROR_RESUME_GRACE_MS);
   }
-  return suspended;
+  return true;
+}
+
+function isObjectError(error: unknown): error is object {
+  return (typeof error === 'object' && error !== null) || typeof error === 'function';
 }
 
 function isSyntheticSuspensionError(error: unknown): boolean {

@@ -1,26 +1,25 @@
 {
   "date": "2026-12-13",
   "branch": "codex/widget-auth-acceptance-followup-20261213",
-  "baseHead": "06a4e08914f84650ce4c848a54f28d512a817a04",
+  "baseHead": "4db980a10d3e94b1cfb8750b4dbb6aa020f60cae",
   "symptom": "Physical tablet (a472af56, user 0, e2990c07 preview) showed 'Browser network IO suspended' after a correctly filled credential submit and the error persisted for minutes while the page was visible and online.",
-  "rootCause": "isBrowserNetworkSuspendedError() armed a fresh 5s resume window every time it classified a locally created BrowserNetworkSuspendedError. supabaseFetch() throws that synthetic error whenever a suspension window is armed or offline mode is set, so retry/classification loops kept extending the window; probeReachability() and connectivity recovery skip work while the window is armed, so offline mode could not recover.",
-  "fix": "Synthetic suspension errors (marker or same-name, including serialized/foreign instances) still classify as suspension but no longer arm or extend the window. Only genuine browser evidence (ERR_NETWORK_IO_SUSPENDED message) arms one bounded 5s grace. Hidden-document suspension and visibility/online/pageshow grace are unchanged.",
+  "rootCause": "Two layers. First, isBrowserNetworkSuspendedError() armed a fresh 5s window every time it classified a locally created BrowserNetworkSuspendedError, while supabaseFetch() throws that synthetic error whenever a window is armed or offline mode is set, so retry/classification loops kept extending the window. Second, the first fix still re-armed on every classification of a genuine ERR_NETWORK_IO_SUSPENDED error and treated message-only or serialized suspension values as new evidence, so the same error object could still slide the deadline.",
+  "fix": "Synthetic suspension errors (marker or same-name) still classify as suspension but never arm. Only genuine Chromium evidence (ERR_NETWORK_IO_SUSPENDED) from an error object arms the bounded 5s grace, and at most once per object identity via a WeakSet. Message-only or serialized suspension values still classify but do not arm. resetBrowserNetworkSuspensionTrackingForTests() clears the identity set. Hidden-document suspension and visibility/online/pageshow grace are unchanged.",
   "files": [
     "src/utils/browser-network-suspension.ts",
     "src/utils/browser-network-suspension.spec.ts",
-    "src/services/action-queue-scheduler.service.spec.ts",`n    "src/app/core/services/sync/project-save-durable-intent-replay.spec.ts",
-    "docs/context7/sync-offline.md"
+    "src/services/action-queue-scheduler.service.spec.ts",
+    "src/app/core/services/sync/project-save-durable-intent-replay.spec.ts",
+    "docs/context7/sync-offline.md",
+    "docs/audits/2026-12-13-browser-network-suspension-self-extension.json"
   ],
-  "red": "src/utils/browser-network-suspension.spec.ts: repeated classification of a locally created suspension error extended the window to 5000ms (expected 0); 1 failed / 6 passed.",
-  "green": "7 suspension tests pass; scheduler tests updated to arm the window with genuine ERR_NETWORK_IO_SUSPENDED evidence instead of the removed synthetic-arming behavior; 30/30 pass.",
-  "focusedSuite": "6 files / 290 tests pass (suspension, supabase-error, supabase-client, auth, connectivity-recovery, action-queue scheduler); full sync lane 120 files / 1521 tests pass.",
+  "red": "Layer 1: repeated classification of a locally created suspension error extended the window to 5000ms (expected 0); 1 failed / 6 passed. Layer 2 after the first fix: same genuine error re-classification slid the deadline and message-only values armed; 2 failed / 9 passed.",
+  "green": "11/11 suspension tests pass, including same-object idempotence, distinct-object re-arm, message-only no-arm, and reset clearing identity state.",
+  "focusedSuite": "7 files / 295 tests pass (suspension, supabase-error, supabase-client, auth, connectivity-recovery, action-queue scheduler, project-save durable replay).",
   "gates": [
     "npm run typecheck: pass",
-    "eslint changed files: pass",
-    "quality:guard:encoding: 4857 files pass",
-    "quality:guard:coupled-changes: pass",
-    "quality:guard:context7-coupled: pass",
-    "quality:guard:human-docs-coupled: pass",
+    "eslint changed files: 0 errors",
+    "quality:guard:encoding: 4858 files pass",
     "git diff --check: clean"
   ],
   "boundaries": {

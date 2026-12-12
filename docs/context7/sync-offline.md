@@ -141,13 +141,15 @@ Mobile sync highlights:
 ### Browser suspension recovery window
 
 `isBrowserNetworkSuspendedError()` only treats genuine browser evidence
-(`ERR_NETWORK_IO_SUSPENDED` in the error message) as a reason to arm the bounded
-resume grace window. Errors created locally by `createBrowserNetworkSuspendedError()`
-are a consequence of an already-armed window or offline mode; re-classifying them
-must not extend the window. Otherwise retry and classification loops keep deferring
-the connectivity probe and offline mode never recovers. Hidden pages stay suspended
-regardless of the error grace, and `visibilitychange`/`online`/`pageshow` arm their
-own bounded grace.
+(`ERR_NETWORK_IO_SUSPENDED` in an error object's message) as a reason to arm the
+bounded resume grace window. Each genuine error object arms at most once, so
+re-classifying the same error cannot slide the deadline. Message-only or serialized
+suspension values still classify as suspended but do not arm. Errors created locally
+by `createBrowserNetworkSuspendedError()` are a consequence of an already-armed
+window or offline mode; re-classifying them must not extend the window. Otherwise
+retry and classification loops keep deferring the connectivity probe and offline mode
+never recovers. Hidden pages stay suspended regardless of the error grace, and
+`visibilitychange`/`online`/`pageshow` arm their own bounded grace.
 ## Field Selection Rule
 
 Supabase task reads must include `content`. Current task field selectors also include attachments, tags, priority, due dates, planning fields, `parking_meta`, and `attention_meta`.
