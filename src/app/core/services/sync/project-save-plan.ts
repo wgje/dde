@@ -1,6 +1,10 @@
 import type { Connection, Project, Task } from '../../../../models';
 import type { ProjectSaveWritePlan } from '../../../../services/action-queue.types';
 import type { TaskWriteIntent } from '../../../../services/sync-rpc-client.service';
+import {
+  applyStructuralFenceToSavePlan,
+  type StructuralFenceFootprint,
+} from '../../../../services/project-save-structural-fence';
 
 export interface ProjectSavePlanInput {
   taskIds: string[];
@@ -51,6 +55,8 @@ export interface ProjectSavePreparationInput {
   changes: ProjectSaveChangeSummary;
   pendingTaskIdsToDelete: string[];
   writePlan?: ProjectSaveWritePlan;
+  /** pending/in-flight 结构计划的精确足迹；命中项不得进入普通 mirror 写集。 */
+  structuralFence?: StructuralFenceFootprint;
 }
 
 export interface ProjectSavePreparation {
@@ -61,6 +67,9 @@ export interface ProjectSavePreparation {
   taskSnapshotById: Map<string, Task>;
   connectionSnapshotById: Map<string, Connection>;
   writePlan?: ProjectSaveWritePlan;
+  /** 被结构栅栏拦下的精确实体；必须作为未完成结果上报，不能静默成功。 */
+  blockedTaskIds: string[];
+  blockedConnectionIds: string[];
 }
 
 export interface RemoteExistingTaskIdsQueryFailureInput {
@@ -150,7 +159,7 @@ export function buildProjectSavePlan(input: ProjectSavePlanInput): ProjectSavePl
 
 export function buildProjectSavePreparation(input: ProjectSavePreparationInput): ProjectSavePreparation {
   const snapshot = createProjectSaveSnapshot(input.project);
-  const savePlan = input.writePlan
+  const plannedSavePlan = input.writePlan
     ? { taskUpsertIds: [...input.writePlan.taskUpsertIds], taskDeleteIds: [...input.writePlan.taskDeleteIds], connectionUpsertIds: [...input.writePlan.connectionUpsertIds], connectionDeleteIds: [...input.writePlan.connectionDeleteIds] }
     : buildProjectSavePlan({
       taskIds: snapshot.tasks.map(task => task.id),
@@ -158,6 +167,8 @@ export function buildProjectSavePreparation(input: ProjectSavePreparationInput):
       taskIdsToDelete: input.pendingTaskIdsToDelete,
       connectionIdsToDelete: snapshot.connections.filter(connection => !!connection.deletedAt).map(connection => connection.id),
     });
+  const fencedSavePlan = applyStructuralFenceToSavePlan(plannedSavePlan, input.structuralFence);
+  const savePlan = fencedSavePlan.plan;
 
   return {
     snapshot,
@@ -175,6 +186,8 @@ export function buildProjectSavePreparation(input: ProjectSavePreparationInput):
     taskSnapshotById: new Map(snapshot.tasks.map(task => [task.id, task])),
     connectionSnapshotById: new Map(snapshot.connections.map(connection => [connection.id, connection])),
     writePlan: input.writePlan,
+    blockedTaskIds: fencedSavePlan.blockedTaskIds,
+    blockedConnectionIds: fencedSavePlan.blockedConnectionIds,
   };
 }
 

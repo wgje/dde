@@ -130,3 +130,27 @@ ledger/policies were read back before correction. Preserve failed-call evidence;
 never label it a source defect or platform normalization. Current225 rows
 still leave102 historical sources unmatched; neither aliases nor receipts
 authorize broad history replay or prove authenticated application behavior.
+
+## 2026-12-12 task-structure parking null semantics
+
+`20261212093854_task_structure_parking_null_semantics.sql` narrows a comparison
+boundary in the task-structure parking/recovery RPCs. PostgreSQL distinguishes
+SQL `NULL` from the JSONB literal `null`; the migration intentionally treats
+those two representations as equivalent for the parking metadata preimage
+check, while keeping JSON objects and SQL `NULL` distinct. This prevents a
+valid legacy JSONB-null preimage from being rejected without broadening object
+matching.
+
+The production readback is recorded in
+[`docs/audits/2026-12-12-production-ledger-task-parking-null-readback.json`](../../audits/2026-12-12-production-ledger-task-parking-null-readback.json).
+It includes the target ledger transition, statement/source digests, function
+owner and ACL readback, and the explicit `productionProof=false` gate. A local
+source hash or hosted readback is not by itself a release approval; retain the
+migration ledger, rollback/export evidence, and authenticated smoke evidence
+separately.
+
+Supabase's JSON guidance recommends `jsonb` for queryable structured payloads,
+and the current documentation also records that SQL `NULL` and JSON `null`
+remain distinct values in JSON/JSONB data. The migration's narrow equivalence
+is therefore a compatibility rule at this RPC boundary, not a general JSON
+comparison rule.

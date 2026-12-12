@@ -128,6 +128,18 @@ interface RemoteBackupReadState {
   deferred: boolean;
 }
 
+const REMOTE_BACKUP_READ_FAIL_CLOSED_TYPES = new Set([
+  'AuthError',
+  'PermissionError',
+  'UpgradeRequiredError',
+  'ValidationError',
+  'BusinessRuleError',
+  'ForeignKeyError',
+]);
+
+function isSafeRemoteBackupReadDefer(error: { errorType?: string; isRetryable?: boolean }): boolean {
+  return error.isRetryable === true && !REMOTE_BACKUP_READ_FAIL_CLOSED_TYPES.has(error.errorType ?? '');
+}
 @Injectable({
   providedIn: 'root',
 })
@@ -489,6 +501,7 @@ export class DisasterBackupService {
     };
   }
 
+  // eslint-disable-next-line max-lines-per-function -- remote read classification and local fallback stay ordered around each await
   private async fetchUserScopedRows<T>(
     table: BackupTable,
     userId: string | null,
@@ -527,6 +540,14 @@ export class DisasterBackupService {
           this.markRemoteBackupReadDeferred(remoteReadState, table, enhanced.errorType);
           return [];
         }
+        if (isSafeRemoteBackupReadDefer(enhanced)) {
+          this.markRemoteBackupReadDeferred(remoteReadState, table, enhanced.errorType);
+          this.logger.warn('Failed to fetch backup table; exporting local evidence with cloud coverage deferred', {
+            table,
+            errorType: enhanced.errorType,
+          });
+          return [];
+        }
 
         this.logger.error('Failed to fetch backup table', { table, error: result.error });
         throw new Error(`Backup table ${table} query failed: ${enhanced.message}`);
@@ -539,6 +560,14 @@ export class DisasterBackupService {
       const enhanced = supabaseErrorToError(error);
       if (isBrowserNetworkSuspendedError(enhanced)) {
         this.markRemoteBackupReadDeferred(remoteReadState, table, enhanced.errorType);
+        return [];
+      }
+      if (isSafeRemoteBackupReadDefer(enhanced)) {
+        this.markRemoteBackupReadDeferred(remoteReadState, table, enhanced.errorType);
+        this.logger.warn('Backup table read threw; exporting local evidence with cloud coverage deferred', {
+          table,
+          errorType: enhanced.errorType,
+        });
         return [];
       }
 

@@ -21,6 +21,8 @@ import {
 import { QueueBackupService } from './queue-backup.service';
 import { ToastService } from './toast.service';
 import { createMockDestroyRef } from '../test-setup.mocks';
+import type { RetryQueueItem } from '../app/core/services/sync/retry-queue.types';
+import { createRetryQueueServiceSpecHarness, resetRetryQueueServiceSpecEnvironment } from '../app/core/services/sync/retry-queue-service.spec-fixture';
 import { createOfflineCommandStore } from './sync/offline-command-store';
 import { OfflineSyncCommandCoordinator } from './sync/offline-sync-command-coordinator';
 import { ThemeService } from './theme.service';
@@ -111,6 +113,32 @@ function createLocalBackupService(
       ensureLoaded: ensureExternalSourceLinksLoaded,
       activeLinksForTask: vi.fn(activeLinksForTask),
     } },
+    { provide: ExternalSourceCacheService, useValue: { loadPendingLinks: vi.fn().mockResolvedValue([]) } },
+  ] }).get(DisasterBackupService);
+}
+
+function createRemoteBackupService(
+  logger: {
+    info: ReturnType<typeof vi.fn>;
+    warn: ReturnType<typeof vi.fn>;
+    error: ReturnType<typeof vi.fn>;
+    debug: ReturnType<typeof vi.fn>;
+  },
+  queryError: unknown,
+): DisasterBackupService {
+  const { client } = createBackupTableClient({}, { error: queryError });
+  return Injector.create({ providers: [
+    { provide: DisasterBackupService, useClass: DisasterBackupService },
+    { provide: LoggerService, useValue: { category: () => logger } },
+    { provide: AuthService, useValue: { currentUserId: vi.fn(() => 'user-1') } },
+    { provide: ThemeService, useValue: { theme: signal('forest'), colorMode: signal('dark') } },
+    { provide: UiStateService, useValue: { layoutDirection: signal('rtl'), floatingWindowPref: signal('fixed') } },
+    { provide: PreferenceService, useValue: { autoResolveConflicts: signal(false) } },
+    { provide: FocusPreferenceService, useValue: { preferences: signal({}), getPreferences: vi.fn(() => ({})) } },
+    { provide: BlackBoxService, useValue: { entriesMap: signal(new Map()) } },
+    { provide: ConflictStorageService, useValue: { getAllConflicts: vi.fn().mockResolvedValue([]) } },
+    { provide: SupabaseClientService, useValue: { isConfigured: true, client: vi.fn(() => client) } },
+    { provide: ExternalSourceLinkService, useValue: { ensureLoaded: vi.fn().mockResolvedValue(undefined), activeLinksForTask: vi.fn(() => []) } },
     { provide: ExternalSourceCacheService, useValue: { loadPendingLinks: vi.fn().mockResolvedValue([]) } },
   ] }).get(DisasterBackupService);
 }
@@ -549,6 +577,96 @@ describe('DisasterBackupService', () => {
     expect(serialized.localState?.deadLetters).toEqual(deadLetters);
   });
 
+  it('preserves a scoped-parked ordinary RetryQueue replay across unrelated settlement and active snapshots', async () => {
+    const owner = 'user-1';
+    const parkedId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const parkedTaskId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const parkedOperationId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const unrelatedId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    const unrelatedTaskId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+    const baseUpdatedAt = '2026-12-12T00:00:05.000Z';
+    const createdAt = Date.now() - 1000;
+    const parked: RetryQueueItem = {
+      id: parkedId,
+      type: 'task',
+      operation: 'delete',
+      data: { id: parkedTaskId, baseUpdatedAt },
+      projectId: 'project-parked',
+      retryCount: 2,
+      createdAt,
+      sourceUserId: owner,
+      operationId: parkedOperationId,
+      lastFailure: {
+        errorType: 'TimeoutError',
+        message: 'remote outcome unknown',
+        recordedAt: createdAt + 1,
+        remoteOutcome: 'unknown',
+      },
+    };
+    const unrelated: RetryQueueItem = {
+      ...parked,
+      id: unrelatedId,
+      projectId: 'project-unrelated',
+      data: { id: unrelatedTaskId, baseUpdatedAt },
+      retryCount: 1,
+      operationId: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
+    };
+    const key = 'nanoflow.retry-queue';
+    localStorage.setItem(key, JSON.stringify({ version: 1, items: [parked, unrelated] }));
+
+    const service = createLocalBackupService();
+    const first = await service.buildLocalBlob([createProject()], {
+      autoBackupEnabled: false, autoBackupIntervalMs: 900000,
+    });
+    const firstItems = first.payload.localState?.retryQueue as RetryQueueItem[];
+    expect(firstItems).toHaveLength(2);
+    const firstParked = firstItems.find(item => item.id === parkedId);
+    expect(firstParked).toEqual(JSON.parse(JSON.stringify(parked)));
+    expect((JSON.parse(await first.blob.text()) as BackupData).localState?.retryQueue)
+      .toEqual(first.payload.localState?.retryQueue);
+
+    // Unrelated replay settlement removes only its durable row; the parked record stays byte-equivalent.
+    localStorage.setItem(key, JSON.stringify({ version: 1, items: [parked] }));
+    const settledItems = (JSON.parse(localStorage.getItem(key) ?? '') as { items: RetryQueueItem[] }).items;
+    expect(settledItems).toEqual([JSON.parse(JSON.stringify(parked))]);
+
+    // Active snapshots before/after settlement must export the same parked record.
+    const second = await service.buildLocalBlob([createProject()], {
+      autoBackupEnabled: false, autoBackupIntervalMs: 900000,
+    });
+    const secondItems = second.payload.localState?.retryQueue as RetryQueueItem[];
+    expect(secondItems).toEqual([JSON.parse(JSON.stringify(parked))]);
+    expect(secondItems[0]).toEqual(firstParked);
+    expect((JSON.parse(await second.blob.text()) as BackupData).localState?.retryQueue)
+      .toEqual(secondItems);
+
+    // Restore must preserve the original payload, IDs, CAS baseline and retry metadata.
+    const harness = createRetryQueueServiceSpecHarness({ clearLocalStorage: false });
+    harness.authServiceMock.currentUserId.mockReturnValue(owner);
+    try {
+      const restoredCount = await (harness.service as unknown as {
+        restoreFromBackupItems(
+          items: unknown[],
+          ownerUserId: string,
+          policy: { validationNow: number; terminalEvidence: 'forbid' },
+        ): Promise<number>;
+      }).restoreFromBackupItems(secondItems, owner, {
+        validationNow: Date.now(),
+        terminalEvidence: 'forbid',
+      });
+      expect(restoredCount).toBe(1);
+      expect(harness.service.getItems()).toEqual([JSON.parse(JSON.stringify(parked))]);
+      expect(harness.service.getItems()[0]).toMatchObject({
+        id: parkedId,
+        operationId: parkedOperationId,
+        retryCount: 2,
+        data: { id: parkedTaskId, baseUpdatedAt },
+      });
+    } finally {
+      await harness.teardown();
+      resetRetryQueueServiceSpecEnvironment();
+    }
+  });
   it('safety package retains review-only evidence without replaying or consuming it', async () => {
     const key = 'nanoflow.retry-queue.legacy-review.user-1';
     const review = [{
@@ -1032,6 +1150,45 @@ describe('DisasterBackupService', () => {
       '备份远端用户状态读取已延后，继续生成本地备份',
       expect.objectContaining({ table: 'user_preferences' }),
     );
+  });
+
+  it.each([
+    ['503', { code: '503', message: 'Service unavailable' }],
+    ['408', { code: '408', message: 'Request timeout' }],
+    ['429', { code: '429', message: 'Too many requests' }],
+  ])('buildLocalPayload defers cloud coverage on transient %s without losing local data', async (_label, queryError) => {
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+    const service = createRemoteBackupService(logger, queryError);
+
+    const payload = await service.buildLocalPayload([createProject()], {
+      autoBackupEnabled: true,
+      autoBackupIntervalMs: 900000,
+    });
+
+    expect(payload.projects).toHaveLength(1);
+    expect(payload.coverage).toEqual(expect.objectContaining({
+      includesProjectData: true,
+      includesLocalState: true,
+      includesCloudUserState: false,
+    }));
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.stringContaining('exporting local evidence with cloud coverage deferred'),
+      expect.objectContaining({ table: 'user_preferences' }),
+    );
+    expect(logger.error).not.toHaveBeenCalled();
+  });
+
+  it('buildLocalPayload keeps auth failures fail-closed instead of exporting a partial cloud snapshot', async () => {
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+    const service = createRemoteBackupService(logger, { code: '401', message: 'Unauthorized' });
+
+    await expect(service.buildLocalPayload([createProject()], {
+      autoBackupEnabled: true,
+      autoBackupIntervalMs: 900000,
+    })).rejects.toThrow(/Backup table user_preferences query failed/);
+
+    expect(logger.warn).not.toHaveBeenCalled();
+    expect(logger.error).toHaveBeenCalled();
   });
 
   it('buildLocalPayload should include only current owner conflict records from real conflict storage', async () => {

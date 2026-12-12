@@ -15,6 +15,7 @@ import { LoggerService } from './logger.service';
 import { ProjectStateService } from './project-state.service';
 import { ToastService } from './toast.service';
 import { UserSessionService } from './user-session.service';
+import { isQueuedEntityWriteFenced, resolveStructuralQueueWriteGate } from './structural-queue-write-gate';
 
 type ConnectionActionType = 'connection:create' | 'connection:update' | 'connection:delete';
 
@@ -79,6 +80,10 @@ export class ActionQueueConnectionProcessorsService {
         this.buildConnectionSyncRetryError(actionType, payload.connection.id, payload.projectId),
       );
     }
+
+    // 结构计划持有的 manifest connection 不得被普通 connection replay 改写。
+    const gateStop = this.structuralQueueWriteGateStop(actionType, payload.connection.id, payload.projectId, userId);
+    if (gateStop) return gateStop;
 
     try {
       return await this.flushConnectionMutation(action, payload, actionType, leaseSignal, isFenceCurrent);
@@ -226,6 +231,24 @@ export class ActionQueueConnectionProcessorsService {
     return this.deferConnectionReplay(actionType, payload);
   }
 
+  /** 队列 replay 的结构写入门：只拦精确匹配的 connection；unknown 状态 fail closed，保留原 payload/operationId。 */
+  private structuralQueueWriteGateStop(
+    actionType: ConnectionActionType,
+    connectionId: string,
+    projectId: string,
+    ownerUserId: string,
+  ): ActionQueueProcessorResult | null {
+    const gate = resolveStructuralQueueWriteGate(this.actionQueue, projectId, ownerUserId);
+    if (!isQueuedEntityWriteFenced(gate, { connectionId })) return null;
+    this.logger.info(`${actionType} 延后：结构计划持有该 connection 的 preimage`, {
+      connectionId,
+      projectId,
+      gate: gate.state,
+    });
+    return this.actionQueue.deferRetry(
+      this.buildConnectionSyncRetryError(actionType, connectionId, projectId),
+    );
+  }
   private deferConnectionReplay(
     actionType: ConnectionActionType,
     payload: ConnectionPayload,

@@ -9,15 +9,17 @@
  * 从 SimpleSyncService 提取，Sprint 9 技术债务修复。
  */
 
-import { Injectable, inject } from '@angular/core';
+import { Injectable, Injector, inject } from '@angular/core';
 import type { Project } from '../../../../models';
 import { ChangeTrackerService } from '../../../../services/change-tracker.service';
 import type { ProjectChangeSummary } from '../../../../services/change-tracker.types';
 import { LoggerService } from '../../../../services/logger.service';
 import { SessionRuntimeResetRegistry } from '../../../../services/session-runtime-reset.service';
+import { ActionQueueService } from '../../../../services/action-queue.service';
 import {
   type BatchSyncCallbacks,
   type BatchSyncResult,
+  type ProjectSaveBatchContext,
   type ProjectSaveRetryTracker,
   type ProjectSaveRuntimeContext,
   type ProjectSaveState,
@@ -25,6 +27,13 @@ import {
 } from './batch-sync.types';
 import { buildProjectSavePreparation } from './project-save-plan';
 import type { ProjectSaveWritePlan } from '../../../../services/action-queue.types';
+import {
+  collectStructuralFenceFootprint,
+  createStructuralFenceFootprint,
+  isConnectionFenced,
+  isTaskFenced,
+  type StructuralFenceFootprint,
+} from '../../../../services/project-save-structural-fence';
 import { ProjectSaveBatchExecutorService } from './project-save-batch-executor.service';
 import { ProjectSaveEntityStateService } from './project-save-entity-state.service';
 import { ProjectSaveRuntimeService } from './project-save-runtime.service';
@@ -35,6 +44,7 @@ export type { BatchSyncCallbacks, BatchSyncResult } from './batch-sync.types';
   providedIn: 'root'
 })
 export class BatchSyncService {
+  private readonly injector = inject(Injector);
   private readonly logger = inject(LoggerService).category('BatchSync');
   private readonly changeTracker = inject(ChangeTrackerService);
   private readonly entityState = inject(ProjectSaveEntityStateService);
@@ -80,51 +90,93 @@ export class BatchSyncService {
       return this.callbacksNotInitializedResult(state);
     }
 
+    // 变更快照只读一次：栅栏判定与写集构建必须基于同一份 changes。
+    const changes = this.normalizeProjectChanges(this.changeTracker.getProjectChanges(project.id));
+    const ingressFence = this.resolveIngressFence(project, userId, changes, taskIdsToDelete, writePlan);
+    if ('success' in ingressFence) return ingressFence;
+
     const runtimeContext = this.createProjectSaveRuntimeContext(
       callbacks,
       project,
       userId,
+      changes,
       state,
       taskIdsToDelete,
       taskDeleteBaseUpdatedAtMap,
       operationId,
       writePlan,
+      ingressFence,
       () => sessionGeneration === this.sessionGeneration,
     );
+    runtimeContext.resolveStructuralFence = () => this.resolveStructuralFence(project.id, userId);
     const preflight = await this.runtime.runProjectSavePreflight(runtimeContext);
     if (preflight.result) {
       return preflight.result;
     }
 
+    // preflight 期间可能捕获新的结构计划，或 owner 已切换；真实写入口前必须重读。
+    const boundaryFence = this.resolveBoundaryFence(project, userId, changes, runtimeContext);
+    if ('success' in boundaryFence) return boundaryFence;
+    runtimeContext.structuralFence = boundaryFence;
+
+    return this.runPreparedProjectSave(runtimeContext, changes, preflight.client);
+  }
+
+  private runPreparedProjectSave(
+    runtimeContext: ProjectSaveRuntimeContext,
+    changes: ProjectChangeSummary,
+    client: ProjectSaveBatchContext['client'],
+  ): Promise<BatchSyncResult> {
     const preparation = buildProjectSavePreparation({
-      project,
-      changes: runtimeContext.changes,
+      project: runtimeContext.project,
+      changes,
       pendingTaskIdsToDelete: runtimeContext.pendingTaskIdsToDelete,
       writePlan: runtimeContext.writePlan,
+      structuralFence: runtimeContext.structuralFence,
     });
-
     return this.batchExecutor.runProjectSaveBatch({
       ...runtimeContext,
-      client: preflight.client,
+      client,
       batchChangeRevision: this.entityState.getBatchChangeRevision(),
       preparation,
       projectSnapshot: preparation.snapshot,
     });
   }
 
+  private resolveBoundaryFence(
+    project: Project,
+    userId: string,
+    changes: ProjectChangeSummary,
+    runtimeContext: ProjectSaveRuntimeContext,
+  ): StructuralFenceFootprint | BatchSyncResult {
+    const fence = this.resolveStructuralFence(project.id, userId);
+    if (fence === 'unknown') {
+      this.logger.warn('项目云端持久化延后：preflight 后结构栅栏状态未知', { projectId: project.id, userId });
+      return this.structuralFenceUnknownResult();
+    }
+    const blocked = this.collectFencedWriteIds(
+      project, changes, runtimeContext.pendingTaskIdsToDelete, runtimeContext.writePlan, fence,
+    );
+    if (!blocked.blocked) return fence;
+    this.logger.info('结构操作未结算，项目保存零写入延后', { projectId: project.id, ...blocked });
+    return this.structuralFenceBlockedResult(blocked.taskIds, blocked.connectionIds);
+  }
+
   private createProjectSaveRuntimeContext(
     callbacks: BatchSyncCallbacks,
     project: Project,
     userId: string,
+    changes: ProjectChangeSummary,
     state: ProjectSaveState,
     taskIdsToDelete?: string[],
     taskDeleteBaseUpdatedAtMap?: TaskDeleteBaseUpdatedAtMap,
     operationId?: string,
     writePlan?: ProjectSaveWritePlan,
+    structuralFence?: StructuralFenceFootprint,
     isSessionCurrent: () => boolean = () => true,
   ): ProjectSaveRuntimeContext {
-    const changes = this.normalizeProjectChanges(this.changeTracker.getProjectChanges(project.id));
-    const pendingTaskIdsToDelete = taskIdsToDelete ?? changes.taskIdsToDelete;
+    const pendingTaskIdsToDelete = (taskIdsToDelete ?? changes.taskIdsToDelete)
+      .filter(taskId => !isTaskFenced(structuralFence, taskId));
     const effectiveTaskDeleteBaseUpdatedAtMap = taskDeleteBaseUpdatedAtMap
       ?? this.getNonEmptyTaskDeleteBaseUpdatedAtMap(changes.taskDeleteBaseUpdatedAtMap);
     const retryTracker = this.createProjectSaveRetryTracker(
@@ -146,6 +198,7 @@ export class BatchSyncService {
       changes,
       pendingTaskIdsToDelete,
       taskDeleteBaseUpdatedAtMap: effectiveTaskDeleteBaseUpdatedAtMap,
+      structuralFence,
       state,
       retryTracker,
       isSessionCurrent,
@@ -281,6 +334,99 @@ export class BatchSyncService {
 
     const durableMarkers = state.retryEnqueued.filter(marker => durablyConfirmedRetryMarkers.has(marker));
     state.retryEnqueued.splice(0, state.retryEnqueued.length, ...durableMarkers);
+  }
+
+  /**
+   * 同一 owner/project 的 pending 或 in-flight 结构计划决定 mirror 写集边界。
+   * 队列 owner 状态未知时 fail-closed（保留重试），不得假设“没有结构计划”。
+   */
+  private resolveStructuralFence(projectId: string, userId: string): StructuralFenceFootprint | 'unknown' {
+    const queue = this.injector.get(ActionQueueService, null);
+    if (!queue) return createStructuralFenceFootprint();
+    const pendingWriteState = typeof queue.getProjectPendingWriteState === 'function'
+      ? queue.getProjectPendingWriteState(projectId, userId)
+      : 'unknown';
+    if (pendingWriteState === 'unknown') return 'unknown';
+    return collectStructuralFenceFootprint(
+      queue.getPendingActionsForProject(projectId),
+      { userId, projectId },
+    );
+  }
+
+  /**
+   * 执行期解析结构栅栏：payload 冻结的 writePlan 可能早于结构计划，不能只在入队时判定。
+   * 命中栅栏时零写入延后——先消费 operation_id 再丢迟发 delete 会被服务端
+   * `operation_id_payload_mismatch` 或去重结果永久断链。
+   */
+  private resolveIngressFence(
+    project: Project,
+    userId: string,
+    changes: ProjectChangeSummary,
+    taskIdsToDelete: string[] | undefined,
+    writePlan: ProjectSaveWritePlan | undefined,
+  ): StructuralFenceFootprint | BatchSyncResult {
+    const fence = this.resolveStructuralFence(project.id, userId);
+    if (fence === 'unknown') {
+      this.logger.warn('项目云端持久化延后：结构操作栅栏状态未知', { projectId: project.id, userId });
+      return this.structuralFenceUnknownResult();
+    }
+    const blocked = this.collectFencedWriteIds(project, changes, taskIdsToDelete, writePlan, fence);
+    if (!blocked.blocked) return fence;
+    this.logger.info('结构操作未结算，项目保存零写入延后', { projectId: project.id, ...blocked });
+    return this.structuralFenceBlockedResult(blocked.taskIds, blocked.connectionIds);
+  }
+
+  /** 栅栏足迹与本次真实写集的交集；命中即零写入延后。 */
+  private collectFencedWriteIds(
+    project: Project,
+    changes: ProjectChangeSummary,
+    taskIdsToDelete: string[] | undefined,
+    writePlan: ProjectSaveWritePlan | undefined,
+    fence: StructuralFenceFootprint,
+  ): { blocked: boolean; taskIds: string[]; connectionIds: string[] } {
+    const taskCandidates = new Set<string>([
+      ...(writePlan?.taskUpsertIds ?? []),
+      ...(writePlan?.taskDeleteIds ?? []),
+      ...(taskIdsToDelete ?? []),
+      ...changes.tasksToCreate.map(task => task.id),
+      ...changes.tasksToUpdate.map(task => task.id),
+      ...changes.taskIdsToDelete,
+    ]);
+    const connectionCandidates = new Set<string>([
+      ...(writePlan?.connectionUpsertIds ?? []),
+      ...(writePlan?.connectionDeleteIds ?? []),
+      ...changes.connectionsToCreate.map(connection => connection.id),
+      ...changes.connectionsToUpdate.map(connection => connection.id),
+      ...changes.connectionsToDelete.map(connection => connection.id),
+      ...project.connections.filter(connection => !!connection.deletedAt).map(connection => connection.id),
+    ]);
+    const taskIds = [...taskCandidates].filter(id => isTaskFenced(fence, id));
+    const connectionIds = [...connectionCandidates].filter(id => isConnectionFenced(fence, id));
+    return { blocked: taskIds.length > 0 || connectionIds.length > 0, taskIds, connectionIds };
+  }
+
+  private structuralFenceBlockedResult(taskIds: string[], connectionIds: string[]): BatchSyncResult {
+    return {
+      success: false,
+      projectPushed: false,
+      failedTaskIds: taskIds,
+      failedConnectionIds: connectionIds,
+      retryEnqueued: [],
+      partialRetryHandoff: true,
+      failureReason: 'blocked by pending structural operation',
+    };
+  }
+
+  private structuralFenceUnknownResult(): BatchSyncResult {
+    return {
+      success: false,
+      projectPushed: false,
+      failedTaskIds: [],
+      failedConnectionIds: [],
+      retryEnqueued: [],
+      partialRetryHandoff: true,
+      failureReason: 'structural fence state unknown: pending structural operation cannot be ruled out',
+    };
   }
 
   private callbacksNotInitializedResult(state: ProjectSaveState): BatchSyncResult {

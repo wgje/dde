@@ -67,6 +67,8 @@ export const DEMO_PREVIEW_SCENARIOS: readonly DemoPreviewScenario[] = [
   {"widget":"focus-shell","state":"trigger","title":"专注入口 · 进入与退出","steps":"真实 Focus 外壳，操作只改变本例；不接管主工作区。"},
   {"widget":"focus-shell","state":"gate-overlay","title":"专注入口 · 处理遗留想法","steps":"真实 Focus 外壳，操作只改变本例；不接管主工作区。"},
   {"widget":"focus-shell","state":"gate-complete","title":"专注入口 · 沉积完成","steps":"真实 Focus 外壳，操作只改变本例；不接管主工作区。"},
+  {"widget":"focus-shell","state":"gate-recovery-export-before","title":"专注入口 · 沉积之门恢复包导出","steps":"真实 Focus 外壳；点击导出只调用内存桩，不产生文件、不改动沉积项。"},
+  {"widget":"focus-shell","state":"gate-recovery-export-result","title":"专注入口 · 恢复包导出结果","steps":"直接打开即结果态；不自动导出、不产生文件。"},
   {"widget":"feedback","state":"sync","title":"页面反馈 · 同步状态","steps":"真实反馈组件，虚拟结果；不触发安装、权限或网络。"},
   {"widget":"feedback","state":"sync-expired","title":"页面反馈 · sync-expired","steps":"真实反馈组件，虚拟结果；不触发安装、权限或网络。"},
   {"widget":"feedback","state":"sync-paused","title":"页面反馈 · sync-paused","steps":"真实反馈组件，虚拟结果；不触发安装、权限或网络。"},

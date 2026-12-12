@@ -91,7 +91,9 @@ describe('ActionQueueProjectProcessorsService', () => {
   const taskSyncOps = { deleteTask: vi.fn().mockResolvedValue(true) };
   const projectState = {
     getProject: vi.fn((): Project | undefined => undefined),
+    getProjectWithCurrentData: vi.fn((): Project | undefined => undefined),
     getProjectsWithCurrentData: vi.fn((): Project[] => []),
+    hasAuthoritativeProjectCatalog: vi.fn(() => true),
     updateProjects: vi.fn(),
   };
   const auth = {

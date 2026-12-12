@@ -900,33 +900,31 @@ export function registerProjectDataOfflineSnapshotSpecs(): void {
           open: vi.fn(() => request as unknown as IDBOpenDBRequest),
         } as unknown as IDBFactory);
 
-        const saves: Promise<void>[] = [];
+        const outcomes: string[] = [];
+        const record = (save: Promise<void>) => {
+          void save.then(
+            () => { outcomes.push('resolved'); },
+            () => { outcomes.push('rejected'); },
+          );
+        };
         try {
           const service = createProjectDataOfflineSnapshotService();
-          const firstSave = service.saveOfflineSnapshotAndWait(createSnapshotProject('open-timeout'));
-          saves.push(firstSave);
-          const firstRejected = expect(firstSave).rejects.toBeDefined();
-          const pendingSave = service.saveOfflineSnapshotAndWait(createSnapshotProject('open-pending'));
-          saves.push(pendingSave);
-          const pendingOutcomePromise = observeSnapshotSave(
-            pendingSave,
-            50,
-          );
-          await vi.advanceTimersByTimeAsync(50);
-          const pendingOutcome = await pendingOutcomePromise;
+          record(service.saveOfflineSnapshotAndWait(createSnapshotProject('open-timeout')));
+          record(service.saveOfflineSnapshotAndWait(createSnapshotProject('open-pending')));
 
-          expect(pendingOutcome.status).toBe('pending');
+          await vi.advanceTimersByTimeAsync(50);
+          expect(outcomes).toEqual([]);
           expectNoDataSafetyAudit(AUTH_CONFIG.LOCAL_MODE_USER_ID);
 
-          // Let both serialized open timeouts settle before asserting rejection.
-          const pendingRejected = expect(pendingSave).rejects.toBeDefined();
-          await vi.advanceTimersByTimeAsync(11000);
-          await Promise.all([firstRejected, pendingRejected]);
+          // A writer can arm its next timeout after the previous deadline's promise settles.
+          // Step the clock in bounded rounds so an unsettled save fails the assertion, not the runner timeout.
+          for (let round = 0; round < 5 && outcomes.length < 2; round++) {
+            await vi.advanceTimersByTimeAsync(5_000);
+          }
+          expect(outcomes).toEqual(['rejected', 'rejected']);
           expectNoDataSafetyAudit(AUTH_CONFIG.LOCAL_MODE_USER_ID);
         } finally {
-          // The second serialized open has its own timeout; drain both writers before resetting globals.
-          await vi.advanceTimersByTimeAsync(11000);
-          await Promise.allSettled(saves);
+          await vi.advanceTimersByTimeAsync(5_000);
           localStorageSetItemSpy.mockRestore();
           vi.useRealTimers();
           vi.unstubAllGlobals();
