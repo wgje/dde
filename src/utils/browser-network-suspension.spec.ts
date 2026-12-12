@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  createBrowserNetworkSuspendedError,
   ensureBrowserNetworkSuspensionTracking,
+  getRemainingBrowserNetworkResumeDelayMs,
+  isBrowserNetworkSuspendedError,
+  isBrowserNetworkSuspendedWindow,
   resetBrowserNetworkSuspensionTrackingForTests,
 } from './browser-network-suspension';
 
@@ -30,6 +34,7 @@ function createListenerTarget(): ListenerTarget {
 
 describe('browser-network-suspension tracking', () => {
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     resetBrowserNetworkSuspensionTrackingForTests();
@@ -131,5 +136,44 @@ describe('browser-network-suspension tracking', () => {
     expect(replacementDocument.listenerCount('visibilitychange')).toBe(1);
     expect(replacementWindow.listenerCount('pageshow')).toBe(1);
     expect(replacementWindow.listenerCount('online')).toBe(1);
+  });
+
+  it('does not extend the resume window when a locally created suspension error is classified repeatedly', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-13T00:00:00Z'));
+
+    const synthetic = createBrowserNetworkSuspendedError();
+    expect(isBrowserNetworkSuspendedError(synthetic)).toBe(true);
+    expect(getRemainingBrowserNetworkResumeDelayMs()).toBe(0);
+
+    vi.advanceTimersByTime(10_000);
+
+    expect(isBrowserNetworkSuspendedError(synthetic)).toBe(true);
+    expect(getRemainingBrowserNetworkResumeDelayMs()).toBe(0);
+    expect(isBrowserNetworkSuspendedWindow()).toBe(false);
+  });
+
+  it('arms one bounded recovery window for a genuine browser suspension error', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-13T00:00:00Z'));
+
+    const genuine = new TypeError('Failed to fetch: net::ERR_NETWORK_IO_SUSPENDED');
+    expect(isBrowserNetworkSuspendedError(genuine)).toBe(true);
+    expect(getRemainingBrowserNetworkResumeDelayMs()).toBe(5_000);
+    expect(isBrowserNetworkSuspendedWindow()).toBe(true);
+
+    vi.advanceTimersByTime(5_001);
+
+    expect(getRemainingBrowserNetworkResumeDelayMs()).toBe(0);
+    expect(isBrowserNetworkSuspendedWindow()).toBe(false);
+  });
+
+  it('keeps hidden documents suspended even after the error grace expires', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-13T00:00:00Z'));
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+
+    expect(isBrowserNetworkSuspendedWindow()).toBe(true);
+    expect(getRemainingBrowserNetworkResumeDelayMs()).toBe(0);
   });
 });

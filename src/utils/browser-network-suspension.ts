@@ -3,6 +3,7 @@ const NETWORK_ONLINE_RESUME_GRACE_MS = 5000;
 const NETWORK_ERROR_RESUME_GRACE_MS = 5000;
 const BROWSER_NETWORK_SUSPENDED_ERROR_NAME = 'BrowserNetworkSuspendedError';
 const BROWSER_NETWORK_SUSPENDED_ERROR_MESSAGE = 'Browser network IO suspended';
+const SYNTHETIC_SUSPENSION_MARKER = Symbol('nanoflow.browser-network-suspension.synthetic');
 
 let trackingInitialized = false;
 let networkBlockedUntil = 0;
@@ -91,6 +92,7 @@ export function getRemainingBrowserNetworkResumeDelayMs(): number {
 export function createBrowserNetworkSuspendedError(): Error {
   const error = new Error(BROWSER_NETWORK_SUSPENDED_ERROR_MESSAGE);
   error.name = BROWSER_NETWORK_SUSPENDED_ERROR_NAME;
+  Object.defineProperty(error, SYNTHETIC_SUSPENSION_MARKER, { value: true });
   return error;
 }
 
@@ -106,8 +108,11 @@ export function resetBrowserNetworkSuspensionTrackingForTests(): void {
 }
 
 export function isBrowserNetworkSuspendedError(error: unknown): boolean {
-  if ((error as { name?: string } | null)?.name === BROWSER_NETWORK_SUSPENDED_ERROR_NAME) {
-    armNetworkResumeGrace(NETWORK_ERROR_RESUME_GRACE_MS);
+  if (isSyntheticSuspensionError(error)) {
+    // Synthetic errors are produced *because* a suspension window is already
+    // armed (or offline mode is set). Classifying them is not new evidence and
+    // must never extend the window, otherwise retry/classification loops keep
+    // deferring the recovery probe forever.
     return true;
   }
 
@@ -117,4 +122,12 @@ export function isBrowserNetworkSuspendedError(error: unknown): boolean {
     armNetworkResumeGrace(NETWORK_ERROR_RESUME_GRACE_MS);
   }
   return suspended;
+}
+
+function isSyntheticSuspensionError(error: unknown): boolean {
+  if ((error as Record<symbol, unknown> | null)?.[SYNTHETIC_SUSPENSION_MARKER] === true) {
+    return true;
+  }
+
+  return (error as { name?: string } | null)?.name === BROWSER_NETWORK_SUSPENDED_ERROR_NAME;
 }

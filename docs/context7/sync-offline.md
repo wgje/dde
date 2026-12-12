@@ -138,6 +138,16 @@ Mobile sync highlights:
 - `MOBILE_SYNC_CONFIG.DISABLE_ATTACHMENT_SYNC_ON_CELLULAR = true`
 - `MOBILE_SYNC_CONFIG.DISABLE_AUTO_SYNC_ON_LOW_QUALITY = true`
 
+### Browser suspension recovery window
+
+`isBrowserNetworkSuspendedError()` only treats genuine browser evidence
+(`ERR_NETWORK_IO_SUSPENDED` in the error message) as a reason to arm the bounded
+resume grace window. Errors created locally by `createBrowserNetworkSuspendedError()`
+are a consequence of an already-armed window or offline mode; re-classifying them
+must not extend the window. Otherwise retry and classification loops keep deferring
+the connectivity probe and offline mode never recovers. Hidden pages stay suspended
+regardless of the error grace, and `visibilitychange`/`online`/`pageshow` arm their
+own bounded grace.
 ## Field Selection Rule
 
 Supabase task reads must include `content`. Current task field selectors also include attachments, tags, priority, due dates, planning fields, `parking_meta`, and `attention_meta`.

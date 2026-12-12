@@ -5,7 +5,6 @@ import { ActionQueueSchedulerService } from './action-queue-scheduler.service';
 import { LoggerService } from './logger.service';
 import type { ActionQueueSchedulerRuntime } from './action-queue-scheduler.service';
 import {
-  createBrowserNetworkSuspendedError,
   ensureBrowserNetworkSuspensionTracking,
   isBrowserNetworkSuspendedError,
   resetBrowserNetworkSuspensionTrackingForTests,
@@ -319,7 +318,7 @@ describe('ActionQueueSchedulerService', () => {
 
   it('defers queue processing beyond the browser network suspension window', () => {
     vi.spyOn(Date, 'now').mockReturnValue(1000);
-    isBrowserNetworkSuspendedError(createBrowserNetworkSuspendedError());
+    isBrowserNetworkSuspendedError(new TypeError('net::ERR_NETWORK_IO_SUSPENDED'));
     const runtime = createRuntime();
 
     service.requestQueueProcessing('online', runtime);
@@ -347,7 +346,7 @@ describe('ActionQueueSchedulerService', () => {
 
   it('keeps deferred retry scheduling when debug logging fails during browser suspension', () => {
     vi.spyOn(Date, 'now').mockReturnValue(1000);
-    isBrowserNetworkSuspendedError(createBrowserNetworkSuspendedError());
+    isBrowserNetworkSuspendedError(new TypeError('net::ERR_NETWORK_IO_SUSPENDED'));
     const runtime = createRuntime();
     logger.debug.mockImplementationOnce(() => {
       throw new Error('debug failed');
@@ -464,7 +463,7 @@ describe('ActionQueueSchedulerService', () => {
     const suspendedRuntime = createRuntime();
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
     vi.spyOn(Date, 'now').mockReturnValue(1000);
-    isBrowserNetworkSuspendedError(createBrowserNetworkSuspendedError());
+    isBrowserNetworkSuspendedError(new TypeError('net::ERR_NETWORK_IO_SUSPENDED'));
     service.requestQueueProcessing('online', suspendedRuntime);
     expect(window.__NANOFLOW_STARTUP_TRACE__).toEqual(expect.arrayContaining([
       expect.objectContaining({ event: 'action_queue.scheduler_decision', data: { reason: 'online', decision: 'suspended' } }),
