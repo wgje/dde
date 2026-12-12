@@ -2,7 +2,7 @@
 title: Supabase 运维
 status: canonical
 audience: operator
-last_verified: 2026-11-25
+last_verified: 2026-12-13
 category: deploy-operate
 source_paths:
   - README.md
@@ -638,3 +638,15 @@ RLS/FORCE与表权限。不要为了消除顾问提示给表新增访问权，�
 与090漏换行分别精确登记，不使用通用trim。后续执行必须在传输前核对完整query
 与冻结源码的字节/hash，避免人工转录SQL。官方性能顾问本次完整检查无warning，
 这不代表所有安全告警已消除、实测性能提升或生产交互已经验收。
+
+### 2026-12-13 退役索引归档批次
+
+8 个仅退役旧索引的历史迁移（`20260728000400` 至 `20260728001100`）已归档到
+`supabase/migrations/archive/20261213-retired-index-provenance/`，原始字节与 SHA-256
+保留。它们在 `scripts/init-supabase.sql` 中均为先建后删；已应用迁移
+`20261124030832` 包含同名 drop，后继文件 SHA-256 与账本 `joined_lf_sha256` 一致；
+当前目录只读核对这 8 个索引均为 0 行。
+
+不要对新项目重新执行归档文件，也不要把目录中不存在索引当成数据或 ACL 等价证明。
+迁移门禁从 98 条未匹配来源降到 90 条，仍未通过，继续保持 `PRODUCTION_GATE_HOLD`。
+批次回执见 `docs/audits/2026-12-13-retired-index-archive-readback.json`。

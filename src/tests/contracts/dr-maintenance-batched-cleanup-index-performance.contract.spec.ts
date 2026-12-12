@@ -8,7 +8,7 @@ const indexMigrationPath =
 const functionMigrationPath =
   'supabase/migrations/20260716001600_dr_maintenance_batched_cleanup.sql';
 const quarantineUserReasonUnusedIndexRetirementMigrationPath =
-  'supabase/migrations/20260728000400_sync_write_quarantine_user_reason_unused_index_retirement.sql';
+  'supabase/migrations/archive/20261213-retired-index-provenance/20260728000400_sync_write_quarantine_user_reason_unused_index_retirement.sql';
 const initPath = 'scripts/init-supabase.sql';
 const manifestPath = 'scripts/migration-dry-run-manifest.json';
 
@@ -304,12 +304,13 @@ describe('DR maintenance bounded cleanup and index performance', () => {
         path: string;
       }>;
     };
-    const matchingMigrationFiles = fs.readdirSync(path.join(process.cwd(), 'supabase/migrations'))
+    const activeMatchingMigrationFiles = fs.readdirSync(path.join(process.cwd(), 'supabase/migrations'))
       .filter(name => name.includes('sync_write_quarantine_user_reason_unused_index_retirement'));
 
-    expect(matchingMigrationFiles).toEqual([
-      '20260728000400_sync_write_quarantine_user_reason_unused_index_retirement.sql',
-    ]);
+    expect(activeMatchingMigrationFiles).toEqual([]);
+    expect(
+      fs.existsSync(path.join(process.cwd(), quarantineUserReasonUnusedIndexRetirementMigrationPath)),
+    ).toBe(true);
 
     for (const sql of [migration, init]) {
       expect(sql).toContain("to_regclass('public.sync_write_quarantine_user_reason_idx')");

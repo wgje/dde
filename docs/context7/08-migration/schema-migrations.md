@@ -172,3 +172,21 @@ historical sources. The migration gate moved from 102 to 98 unmatched and remain
 `PRODUCTION_GATE_HOLD`.
 
 Evidence: [four-migration alias receipt](../../audits/2026-12-13-four-migration-alias-identity.json).
+
+## 2026-12-13 eight proven retired-index archives
+
+Eight historical migrations (`20260728000400` through `20260728001100`) only validate and
+drop unused legacy indexes. Their original bytes now live in
+`supabase/migrations/archive/20261213-retired-index-provenance/` with SHA-256 preserved.
+
+Each index is created and later dropped in `scripts/init-supabase.sql` (net absent), and the
+applied `20261124030832_legacy_index_redundancy_retirement_apply.sql` contains all eight
+`DROP INDEX IF EXISTS` statements. The successor file SHA-256
+`9759081af013d19d57b8b307ed0d7927109a5c482db3cd241b32686883e86e6c` equals the ledger
+`joined_lf_sha256`. A fresh read-only catalog check returned zero rows for all eight index names.
+
+The migration gate moved from 98 to 90 unmatched sources and remains
+`PRODUCTION_GATE_HOLD`. This is fresh-init and catalog-absence evidence, not current
+data/ACL equivalence or production proof. Do not re-run archived files on a new project.
+
+Evidence: [retired-index archive receipt](../../audits/2026-12-13-retired-index-archive-readback.json).
