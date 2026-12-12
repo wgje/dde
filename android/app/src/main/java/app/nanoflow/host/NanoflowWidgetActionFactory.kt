@@ -34,7 +34,7 @@ class NanoflowWidgetActionFactory(
   private val listKind: String = LIST_KIND_TABS,
 ) : RemoteViewsService.RemoteViewsFactory {
 
-  private data class ActionItem(
+  internal data class ActionItem(
     val label: String,
     val selected: Boolean,
     val kind: Kind,
@@ -502,7 +502,7 @@ class NanoflowWidgetActionFactory(
     return result
   }
 
-  private fun buildFillInIntent(item: ActionItem): Intent {
+  internal fun buildFillInIntent(item: ActionItem): Intent {
     val fill = Intent()
     fill.putExtra(NanoflowWidgetReceiver.EXTRA_APP_WIDGET_ID, appWidgetId)
     val itemType = when (item.kind) {

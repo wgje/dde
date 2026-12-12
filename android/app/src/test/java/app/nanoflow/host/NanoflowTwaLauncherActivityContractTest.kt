@@ -69,6 +69,18 @@ class NanoflowTwaLauncherActivityContractTest {
   }
 
   @Test
+  fun `widget launch intent is an explicit app activity without clear task`() {
+    val body = functionBody("fun intentForWidget")
+
+    assertTrue(body.contains("ComponentName(context.packageName"))
+    assertTrue(body.contains("NanoflowTwaLauncherActivity::class.java.name"))
+    assertTrue(body.contains("setPackage(context.packageName)"))
+    assertTrue(body.contains("Intent.FLAG_ACTIVITY_NEW_TASK"))
+    assertFalse(body.contains("Intent.FLAG_ACTIVITY_CLEAR_TASK"))
+    assertTrue(body.contains("nanoflow-widget://launch/"))
+  }
+
+  @Test
   fun `onNewIntent retires the previous generation before relaunching`() {
     val body = functionBody("override fun onNewIntent")
     val retireIndex = body.indexOf("retireGeneration()")

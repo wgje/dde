@@ -1,6 +1,7 @@
 package app.nanoflow.host
 
 import android.appwidget.AppWidgetManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -321,8 +322,17 @@ class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
       taskId: String? = null,
       gateEntryId: String? = null,
     ): Intent {
-      return Intent(context, NanoflowTwaLauncherActivity::class.java).apply {
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+      // Keep the installed applicationId and the host class name explicit. Widget PendingIntents
+      // are created outside the Activity process; a component/package mismatch otherwise appears
+      // as a silent launcher no-op with no receiver broadcast and no app-side log.
+      val component = ComponentName(context.packageName, NanoflowTwaLauncherActivity::class.java.name)
+      return Intent().apply {
+        this.component = component
+        setPackage(context.packageName)
+        // getActivity() requires NEW_TASK. CLEAR_TASK is intentionally omitted: it is unnecessary
+        // for a launcher-triggered widget tap and some OEM hosts silently drop that launch shape.
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        data = Uri.parse("nanoflow-widget://launch/$appWidgetId/${launchIntent.queryValue}")
         putExtra(EXTRA_APP_WIDGET_ID, appWidgetId)
         putExtra(EXTRA_LAUNCH_INTENT, launchIntent.name)
         putExtra(EXTRA_ENTRY_SOURCE, NanoFlowEntrySource.WIDGET.name)
