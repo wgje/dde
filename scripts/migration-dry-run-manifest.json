@@ -245,6 +245,13 @@
       "reason": "Adds the service-role-only Widget registration RPC as one transaction. Device binding, requested instance and eligible sibling generation changes commit together when the RPC is called.",
       "rollbackStrategy": "Capture the deployed registration Edge version and the affected device and instance preimages. Rehearse forward and rejected writes in a synthetic database. Restore the previous Edge version before retiring an installed RPC if required. Keep device and instance identities and generations monotonic during a forward correction.",
       "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261212230000_task_structure_parking_null_semantics.sql",
+      "category": "explicit-transaction",
+      "reason": "Normalizes SQL NULL and JSONB literal null at task-structure pre/postimage comparison boundaries without relaxing object equality, revision fences, digests, replay, or ACLs.",
+      "rollbackStrategy": "Rehearse the reviewed legacy function preimages, the JSONB-null RED fixture, and the exact forward patch on a task-owned synthetic Supabase sandbox. A pre-commit failure rolls back. After commit use a reviewed forward correction that preserves the helper and all operation receipts.",
+      "requiresDataSafetyExport": true
     }
   ]
 }

@@ -168,7 +168,7 @@ adb -s <serial> shell dumpsys appwidget
 - 独立布局测试包 `app.nanoflow.widgetlab` 已构建。当前 SHA-256 为 `fd67e2924d743211b99efc9efa77ebd163c80cfc5b79aae303764b12f558713e`，APK 无 `INTERNET` 权限、版本 `0.1.2 / code 5`，只包含本地合成样例。它只能验证 Launcher 展示和尺寸交互，不能作为真实绑定、云同步或离线补传的通过证据。
 - 定向安装到 user 10 时，HyperOS 返回 `INSTALL_FAILED_USER_RESTRICTED: Install canceled by user`；系统安装确认 Activity 运行在主空间 user 0，而当前操作空间是 user 10，候选包仍未安装。副空间现有 NanoFlow 仍为 `0.1.2 / code 3`。
 - 原生宿主回归当前为 `58 suites / 429 tests / 408 widget tests`，0 failures / 0 errors / 0 skipped。真实新建、绑定、动作同步、离线补传、手机适配、平板缩放、动画和跨设备延迟仍为 `NOT_RUN` 或 `UNKNOWN`。
-- 当前 ARTEMIS 必需检查 5/5 通过；可选 `scrcpy` 未安装，因此拖拽/阻尼/动画录屏证据暂不可用。只有一台设备，跨设备延迟保持 `UNKNOWN`。
+- 该次副空间检查中，ARTEMIS 必需检查 5/5 通过，当时尚未安装 `scrcpy`。主空间录屏工具的安装和实测见下节。只有一台设备，双设备延迟待测。
 ### HyperOS 多用户安装顺序
 
 布局包安装确认由主空间承接，不能在 user 10 副空间等待弹窗：
@@ -219,4 +219,27 @@ Pro 轨迹 `cbf9c3b7-8e85-402e-b217-bf93752177c3` 在 user 0 创建实例 `328`�
 3. 只向这个实例加载合成数据。运行 `adb -P 5038 -s <serial> shell am start --user 0 -n app.nanoflow.widgetlab/app.nanoflow.host.WidgetLayoutLabActivity --ez seed true --ei appWidgetId <id>`。回到桌面，验证该实例在实际尺寸下的布局、缩放和录屏。
 4. 合成数据只用于界面验收。绑定、账号隔离、离线动作补传和跨设备更新使用带网络的测试宿主与隔离数据，分别核对服务端回执。
 
-2026-12-11 复测：签名 APK SHA-256 为 `ed81dcf2db0b1b868c864fa8e33023fc6a8a1bf299bc24098d8a7669646d398d`。主空间两次安装均返回 `INSTALL_FAILED_USER_RESTRICTED`，在辅助组件观察窗口内未发现系统确认对话框，包管理器读回未安装。主空间的 ARTEMIS 5/5 检查、ADB 截图和层级通过。Pro `c4e9d793-7e1f-41eb-944e-13e03c6f1208` 完成一次只读观察，自动复核三项无结论，`stderr.log` 未生成。既有实例 `326`、`327` 仍可见。
+2026-12-11 历史复测（安装问题已解决，见下节）：签名 APK SHA-256 为 `ed81dcf2db0b1b868c864fa8e33023fc6a8a1bf299bc24098d8a7669646d398d`。主空间两次安装均返回 `INSTALL_FAILED_USER_RESTRICTED`，在辅助组件观察窗口内未发现系统确认对话框，包管理器读回未安装。主空间的 ARTEMIS 5/5 检查、ADB 截图和层级通过。Pro `c4e9d793-7e1f-41eb-944e-13e03c6f1208` 完成一次只读观察，自动复核三项无结论，`stderr.log` 未生成。既有实例 `326`、`327` 仍可见。
+
+### 主空间辅助组件与录屏
+
+平板 `a472af56` 当前处于 Android 主空间（`user 0`）。ARTEMIS 必需检查 5/5 通过，Helper v1.2.0 已安装、启用且可达，实机探测返回截图和 18 个界面节点。主空间已查询到 `app.nanoflow.widgetlab`。此前 HyperOS 的 USB 安装提示在倒计时结束后自动取消。验收包在主空间确认「继续安装」后，ADB 返回 `Success`，包管理器读回通过。Pro 只读轨迹 `f8ba2553-6729-41be-88ee-4b231be71f07` 通过 5 项检查，确认辅助组件返回的界面可以用于主空间验收。
+
+复装时先确认 Android user 为 `0`、设备已解锁且无人占用，再发起安装并观察「继续安装」确认框。提示被系统拦截或再次倒计时取消时，记录当前页面与安装结果。需要现场操作时，只处理平板上的安装确认或无障碍授权页，随后重跑 `mobile_diagnose(probe_device=true)`，核对后端为 `helper` 且截图和层级均可读取。
+
+使用 `scrcpy 5.0.1` 和 FFmpeg 已录制并读回 4.59 秒 H.264 视频（1280×852、17 帧）。从已有 USB 会话录制操作时，沿用 ARTEMIS 的 ADB 端口。用手在平板上操作，或串行下发 ARTEMIS Pro 任务。连通性录制没有输入动作。
+
+```powershell
+$env:ADB = 'D:\Tools\artemis-platform-tools-37.0.3\platform-tools\adb.exe'
+$env:ADB_SERVER_SOCKET = 'tcp:127.0.0.1:5038'
+$env:ANDROID_ADB_SERVER_PORT = '5038'
+$recording = Join-Path $PWD 'widget-mainspace-verification.mp4'
+& 'D:\Tools\artemis-scrcpy-5.0.1\scrcpy-win64-v5.0.1\scrcpy.exe' `
+  --serial=a472af56 --no-playback --no-control --no-audio --max-size=1280 `
+  --max-fps=30 --time-limit=20 "--record=$recording"
+ffprobe -v error -select_streams v:0 `
+  -show_entries stream=codec_name,width,height,nb_frames:format=duration `
+  -of json $recording
+```
+
+小组件的创建和绑定按上文操作。录制时从点击前开始，保留回跳和首次重绘，另用实例 ID、原生日志和服务端回执验证绑定与同步。拖拽和回弹需录制实际手势，跨设备延迟需第二台设备。

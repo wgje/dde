@@ -681,6 +681,8 @@ const REVIEWED_DEFINITION_ONLY_DO_STATEMENT_SHA256 = new Set([
   'c8e91ca59d46c71aa2830caf5acaab31863475fe53ca0610210051cde1b32a12',
   // 20261211030000: pinned connection argument replacement in the offline domain trigger.
   'ee4a7f8d278a18a24472b1a9071d922a6a935b1853d667404f72112a4e77a355',
+  // 20261212230000: exact preimage-gated JSONB-null patch of task-structure legacy bodies.
+  '646c3bbaad544aa23054ba01fcdc5f9033642e085bcb026913a2eb213c5498de',
 ]);
 function analyzeDoBody(body, required, state, certainty) {
   const identifierSource = maskProceduralLiteralsAndComments(body);

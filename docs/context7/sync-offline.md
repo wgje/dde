@@ -63,6 +63,8 @@ Important concepts:
 - Recognized PostgreSQL transaction aborts (`40001`, `40P01`, `55P03`) defer ActionQueue and RetryQueue with the original operation identity and retry budget.
 - polling instead of default Realtime
 
+Task structure operations compare `parking_meta` in the captured task state and the stored row. The keep-children and restore RPCs treat SQL `NULL` and JSONB `null` as two representations of an unset value. Other values use exact JSONB equality. The comparison leaves stored metadata and existing receipts intact.
+
 Relevant config:
 
 | Config | Value |
