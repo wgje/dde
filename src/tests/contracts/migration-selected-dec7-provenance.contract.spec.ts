@@ -276,12 +276,28 @@ describe('selected December 7 production migration provenance', () => {
   });
 
   it('binds each recovered December 10 alias to its local source bytes and production digest', () => {
-    const recovered = currentAliases.aliases.slice(policyAliases.aliases.length)
-      .filter(entry => entry.appliedAliases.some(alias => alias.version <= '20261210014438'));
     const expectedVersions = [
       '20261209174344', '20261209180414', '20261209180644',
       '20261209181547', '20261209183649', '20261210014438',
     ];
+    const policyTargets = new Set(
+      policyAliases.aliases.flatMap(entry => entry.appliedAliases.map(alias => alias.version)),
+    );
+    // Select the historical cohort by its exact applied target versions. Slicing the manifest
+    // tail would let later aliases whose versions sort before 20261210014438 pollute this set.
+    const recovered = expectedVersions.map(version => {
+      const entries = currentAliases.aliases.filter(entry =>
+        entry.appliedAliases.some(alias => alias.version === version),
+      );
+      expect(entries).toHaveLength(1);
+      expect(policyTargets.has(version)).toBe(false);
+      return entries[0];
+    });
+    const laterTargets = currentAliases.aliases
+      .slice(policyAliases.aliases.length)
+      .flatMap(entry => entry.appliedAliases.map(alias => alias.version))
+      .filter(version => !expectedVersions.includes(version));
+    expect(laterTargets.length).toBeGreaterThan(0);
     expect(recovered.flatMap(entry => entry.appliedAliases.map(row => row.version))).toEqual(expectedVersions);
 
     const digests = new Map(currentLedger.statementDigests.map(digest => [digest.version, digest]));
