@@ -3,6 +3,7 @@ import { ActivatedRoute, Router } from '@angular/router';
 import { describe, expect, it, vi } from 'vitest';
 
 import { DockEngineService } from '../../../services/dock-engine.service';
+import { FocusDockLeaderService } from '../../../services/focus-dock-leader.service';
 import { HandoffCoordinatorService } from '../../../services/handoff-coordinator.service';
 import { LaunchSnapshotService } from '../../../services/launch-snapshot.service';
 import { LoggerService } from '../../../services/logger.service';
@@ -20,6 +21,7 @@ import {
 
 const PROVIDER_TOKENS = [
   ['dockEngine', DockEngineService],
+  ['focusLeader', FocusDockLeaderService],
   ['flowCommand', FlowCommandService],
   ['handoffCoordinator', HandoffCoordinatorService],
   ['projectState', ProjectStateService],

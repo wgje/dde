@@ -850,6 +850,11 @@ describe('ParkingDockComponent v4', () => {
     expect(scrim.classList.contains('active')).toBe(true);
     expect(scrim.style.pointerEvents).toBe('none');
     expect(component.canMutateDock()).toBe(false);
+    const consoleStack = fixture.nativeElement.querySelector('app-dock-console-stack') as HTMLElement | null;
+    expect(consoleStack).toBeTruthy();
+    expect(consoleStack?.classList.contains('pointer-events-none')).toBe(true);
+    expect(consoleStack?.classList.contains('pointer-events-auto')).toBe(false);
+    expect(consoleStack?.hasAttribute('inert')).toBe(true);
     const banner = fixture.nativeElement.querySelector('[data-testid="dock-v3-follower-banner"]');
     const takeover = banner?.querySelector('[data-testid="dock-v3-takeover-button"]') as HTMLButtonElement | null;
     expect(banner?.textContent).toContain('正在跟随另一端的 Focus');

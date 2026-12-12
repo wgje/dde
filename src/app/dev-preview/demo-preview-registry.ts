@@ -129,6 +129,8 @@ export const DEMO_PREVIEW_SCENARIOS: readonly DemoPreviewScenario[] = [
   {"widget":"desktop-dock","state":"radar-panorama","title":"桌面停泊坞 · 全景候选","steps":"真实停泊坞组件；选择、等待和属性修改只留在本例。"},
   {"widget":"desktop-dock","state":"radar-overflow","title":"桌面停泊坞 · 更多候选","steps":"真实停泊坞组件；选择、等待和属性修改只留在本例。"},
   {"widget":"desktop-dock","state":"radar-groups","title":"桌面停泊坞 · 推荐分组","steps":"真实停泊坞组件；选择、等待和属性修改只留在本例。"},
+  {"widget":"desktop-dock","state":"follower-overlay-before","title":"桌面停泊坞 · 只读跟随（修复前）","steps":"复现修复前卡片仍接收指针的投影；页面显示「新建」按钮上方实际命中的元素。"},
+  {"widget":"desktop-dock","state":"follower-overlay","title":"桌面停泊坞 · 只读跟随（修复后）","steps":"只读跟随卡片只显示、不抢指针；打开即探测「新建」按钮上方的命中元素。"},
   {"widget":"task-tree","state":"expanded","title":"任务树 · 展开阶段","steps":"展开、编辑任务和查看关联，无真实数据写入。"},
   {"widget":"task-tree","state":"collapsed","title":"任务树 · 折叠阶段","steps":"展开、编辑任务和查看关联，无真实数据写入。"},
   {"widget":"task-tree","state":"mobile","title":"任务树 · 手机卡片","steps":"展开、编辑任务和查看关联，无真实数据写入。"},

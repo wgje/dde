@@ -54,6 +54,11 @@ export interface FloatingHudWindowState {
   supported: boolean;
 }
 
+export interface FocusConsolePointerState {
+  focusSessionInteractive: boolean;
+  canMutateDock: boolean;
+}
+
 export interface FocusConsoleStageState {
   focusSessionMounted: boolean;
   focusSessionPhase: DockFocusUiPhase;
@@ -126,6 +131,14 @@ export function resolveFocusSceneTransitionPhase(
   phase: DockFocusUiPhase,
 ): DockFocusTransitionPhase | null {
   return phase === 'idle' ? null : phase;
+}
+
+/**
+ * 卡片只显示、不抢指针：只读跟随者不能操作停泊坞，过渡相位也还没到可交互稳态。
+ * 这两种情况下卡片仍要可见，但不能成为文本栏按钮上方的命中目标。
+ */
+export function shouldPassThroughFocusConsole(state: FocusConsolePointerState): boolean {
+  return !state.focusSessionInteractive || !state.canMutateDock;
 }
 
 export function shouldMountFocusConsoleStage(state: FocusConsoleStageState): boolean {
