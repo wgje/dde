@@ -20,6 +20,7 @@ import {
 } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { GateService } from '../../../../../services/gate.service';
+import { FullRecoveryDownloadService } from '../../../../../services/full-recovery-download.service';
 import { StrataService } from '../../../../../services/strata.service';
 import { GateCardComponent } from './gate-card.component';
 import { GateActionsComponent } from './gate-actions.component';
@@ -57,6 +58,15 @@ import { GateActionsComponent } from './gate-actions.component';
         </main>
 
         <footer class="gate-footer">
+          <button
+            type="button"
+            class="gate-recovery-export"
+            data-testid="gate-recovery-export"
+            [disabled]="recoveryDownload.exporting()"
+            [attr.data-exporting]="recoveryDownload.exporting()"
+            (click)="requestRecoveryExport()">
+            {{ recoveryDownload.exporting() ? '正在生成恢复包…' : '导出恢复包' }}
+          </button>
           <app-gate-actions />
         </footer>
 
@@ -120,6 +130,28 @@ import { GateActionsComponent } from './gate-actions.component';
       position: relative;
       z-index: 1;
       width: min(980px, 100%);
+    }
+
+    .gate-recovery-export {
+      display: block;
+      margin: 0 auto 0.75rem;
+      padding: 0.45rem 0.9rem;
+      border: 1px solid rgba(255, 255, 255, 0.24);
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.06);
+      color: rgba(255, 255, 255, 0.82);
+      font-size: 0.75rem;
+      letter-spacing: 0.08em;
+      cursor: pointer;
+    }
+
+    .gate-recovery-export:disabled {
+      cursor: wait;
+      opacity: 0.55;
+    }
+
+    .gate-recovery-export:hover:not(:disabled) {
+      background: rgba(255, 255, 255, 0.12);
     }
 
     .gate-header {
@@ -314,8 +346,13 @@ export class GateOverlayComponent implements OnDestroy {
   @Input() lockBodyScroll = true;
   private previousBodyOverflow: string | null = null;
   readonly gateService = inject(GateService);
+  readonly recoveryDownload = inject(FullRecoveryDownloadService);
   private readonly strataService = inject(StrataService);
 
+  /** Export recovery evidence without acknowledging or completing any Gate entry. */
+  requestRecoveryExport(): void {
+    void this.recoveryDownload.export().catch(() => undefined);
+  }
   /** 大门关闭事件 */
   readonly closed = output<void>();
 

@@ -50,6 +50,44 @@ describe('ProjectConflictDirectSyncService', () => {
   };
   let service: ProjectConflictDirectSyncService;
 
+  function clearActionQueue() {
+    return {
+      getProjectPendingWriteState: vi.fn(() => 'clear' as const),
+      getPendingActionsForProject: vi.fn(() => [] as QueuedAction[]),
+    };
+  }
+
+  function structuralKeepChildrenAction(taskId = 'task-a', connectionId = 'connection-a'): QueuedAction {
+    return {
+      id: 'structural-action', operationId: 'structural-operation',
+      type: 'delete', entityType: 'task', entityId: taskId,
+      payload: {
+        taskId, projectId: 'project-a', sourceUserId: 'owner-a',
+        structureKeepChildren: {
+          version: 1, kind: 'keep-children', projectId: 'project-a', deletedTaskId: taskId,
+          members: [{ taskId, pre: {}, post: {} }],
+          connectionIds: [connectionId],
+        },
+      },
+    } as unknown as QueuedAction;
+  }
+
+  function createServiceWithQueue(queue: unknown): ProjectConflictDirectSyncService {
+    const injector = Injector.create({ providers: [
+      ProjectConflictDirectSyncService,
+      { provide: SyncRpcClientService, useValue: rpc },
+      { provide: ActionQueueService, useValue: queue },
+      { provide: ConflictStorageService, useValue: {} },
+      { provide: AuthService, useValue: {
+        currentUserId: () => 'owner-a',
+        captureAuthIdentityFence: () => 'fence-a',
+      } },
+      { provide: UserSessionService, useValue: { isSessionContextCurrent: () => true } },
+      { provide: SyncWriterLeaseService, useValue: {} },
+    ] });
+    return runInInjectionContext(injector, () => injector.get(ProjectConflictDirectSyncService));
+  }
+
   beforeEach(() => {
     vi.clearAllMocks();
     calls.length = 0;
@@ -73,7 +111,7 @@ describe('ProjectConflictDirectSyncService', () => {
       providers: [
         ProjectConflictDirectSyncService,
         { provide: SyncRpcClientService, useValue: rpc },
-        { provide: ActionQueueService, useValue: {} },
+        { provide: ActionQueueService, useValue: clearActionQueue() },
         { provide: ConflictStorageService, useValue: {} },
         { provide: AuthService, useValue: {
           currentUserId: () => 'owner-a',
@@ -131,7 +169,7 @@ describe('ProjectConflictDirectSyncService', () => {
     const injector = Injector.create({ providers: [ProjectConflictDirectSyncService,
       { provide: SyncRpcClientService, useValue: { ...rpc, matchesProjectWriteState: matches } },
       { provide: ProjectDataService, useValue: loader },
-      { provide: ActionQueueService, useValue: {} }, { provide: ConflictStorageService, useValue: {} },
+      { provide: ActionQueueService, useValue: clearActionQueue() }, { provide: ConflictStorageService, useValue: {} },
       { provide: AuthService, useValue: { currentUserId: () => 'owner-a', captureAuthIdentityFence: () => 'fence-a' } },
       { provide: UserSessionService, useValue: { isSessionContextCurrent: () => true } },
       { provide: SyncWriterLeaseService, useValue: {} },
@@ -163,7 +201,7 @@ describe('ProjectConflictDirectSyncService', () => {
       const injector = Injector.create({ providers: [ProjectConflictDirectSyncService,
         { provide: SyncRpcClientService, useValue: { ...rpc, matchesProjectWriteState: matches } },
         { provide: ProjectDataService, useValue: loader },
-        { provide: ActionQueueService, useValue: {} }, { provide: ConflictStorageService, useValue: {} },
+        { provide: ActionQueueService, useValue: clearActionQueue() }, { provide: ConflictStorageService, useValue: {} },
         { provide: AuthService, useValue: { currentUserId: () => owner, captureAuthIdentityFence: () => 'fence-a' } },
         { provide: UserSessionService, useValue: { isSessionContextCurrent: () => true } },
         { provide: SyncWriterLeaseService, useValue: {} },
@@ -360,6 +398,74 @@ describe('ProjectConflictDirectSyncService', () => {
     for (const effect of [rpc.upsertProject, rpc.upsertTask, rpc.deleteTasks, rpc.upsertConnection,
       publicSave, taskDelete, reserve, snapshot, publish, clearConflict, remove]) expect(effect).not.toHaveBeenCalled();
   });
+  it('defers the whole direct graph before any write when a structural fence is pending', async () => {
+    const pendingActions: QueuedAction[] = [structuralKeepChildrenAction('task-b')];
+    const subject = createServiceWithQueue({
+      getProjectPendingWriteState: () => 'pending',
+      getPendingActionsForProject: () => pendingActions,
+    });
+
+    const result = await subject.execute(request(new AbortController().signal));
+
+    expect(result).toEqual({ status: 'fence-pending' });
+    expect(rpc.upsertProject).not.toHaveBeenCalled();
+    expect(rpc.upsertTask).not.toHaveBeenCalled();
+    expect(rpc.deleteTasks).not.toHaveBeenCalled();
+    expect(rpc.upsertConnection).not.toHaveBeenCalled();
+  });
+
+  it('defers on unknown queue state instead of assuming the fence is clear', async () => {
+    const subject = createServiceWithQueue({});
+
+    const result = await subject.execute(request(new AbortController().signal));
+
+    expect(result).toEqual({ status: 'fence-pending' });
+    expect(rpc.upsertProject).not.toHaveBeenCalled();
+  });
+
+  it('re-reads the fence after the project write and stops before task routes', async () => {
+    const pendingActions: QueuedAction[] = [];
+    let pendingState: 'pending' | 'clear' = 'clear';
+    const subject = createServiceWithQueue({
+      getProjectPendingWriteState: () => pendingState,
+      getPendingActionsForProject: () => pendingActions,
+    });
+    rpc.upsertProject.mockImplementationOnce(async () => {
+      pendingActions.push(structuralKeepChildrenAction('task-a'));
+      pendingState = 'pending';
+      return applied();
+    });
+
+    const result = await subject.execute(request(new AbortController().signal));
+
+    expect(result).toEqual({ status: 'fence-pending' });
+    expect(rpc.upsertProject).toHaveBeenCalledOnce();
+    expect(rpc.upsertTask).not.toHaveBeenCalled();
+    expect(rpc.deleteTasks).not.toHaveBeenCalled();
+    expect(rpc.upsertConnection).not.toHaveBeenCalled();
+  });
+
+  it('re-reads the fence between task writes and stops the remaining graph', async () => {
+    const pendingActions: QueuedAction[] = [];
+    let pendingState: 'pending' | 'clear' = 'clear';
+    const subject = createServiceWithQueue({
+      getProjectPendingWriteState: () => pendingState,
+      getPendingActionsForProject: () => pendingActions,
+    });
+    rpc.upsertTask.mockImplementationOnce(async ({ task }) => {
+      calls.push(`task:${task.id}`);
+      pendingActions.push(structuralKeepChildrenAction('task-b'));
+      pendingState = 'pending';
+      return applied();
+    });
+
+    const result = await subject.execute(request(new AbortController().signal));
+
+    expect(result).toEqual({ status: 'fence-pending' });
+    expect(rpc.upsertTask).toHaveBeenCalledOnce();
+    expect(rpc.deleteTasks).not.toHaveBeenCalled();
+    expect(rpc.upsertConnection).not.toHaveBeenCalled();
+  });
 });
 
 describe('ProjectConflictDirectSyncService durable handoff', () => {
@@ -375,6 +481,8 @@ describe('ProjectConflictDirectSyncService durable handoff', () => {
     transitionLocalHandoffStrictlyForOwner: vi.fn(),
     activateLocalHandoffStrictlyForOwner: vi.fn(),
     processQueue: vi.fn(),
+    getProjectPendingWriteState: vi.fn(() => 'clear' as const),
+    getPendingActionsForProject: vi.fn(() => [] as QueuedAction[]),
   };
   const conflictStorage = {
     persistProjectConflictLocalHandoffRequirement: vi.fn(),
@@ -393,6 +501,44 @@ describe('ProjectConflictDirectSyncService durable handoff', () => {
   const writerLease = { requestLease: vi.fn() };
   const settlement = vi.fn();
   let service: ProjectConflictDirectSyncService;
+
+  function clearActionQueue() {
+    return {
+      getProjectPendingWriteState: vi.fn(() => 'clear' as const),
+      getPendingActionsForProject: vi.fn(() => [] as QueuedAction[]),
+    };
+  }
+
+  function structuralKeepChildrenAction(taskId = 'task-a', connectionId = 'connection-a'): QueuedAction {
+    return {
+      id: 'structural-action', operationId: 'structural-operation',
+      type: 'delete', entityType: 'task', entityId: taskId,
+      payload: {
+        taskId, projectId: 'project-a', sourceUserId: 'owner-a',
+        structureKeepChildren: {
+          version: 1, kind: 'keep-children', projectId: 'project-a', deletedTaskId: taskId,
+          members: [{ taskId, pre: {}, post: {} }],
+          connectionIds: [connectionId],
+        },
+      },
+    } as unknown as QueuedAction;
+  }
+
+  function createServiceWithQueue(queue: unknown): ProjectConflictDirectSyncService {
+    const injector = Injector.create({ providers: [
+      ProjectConflictDirectSyncService,
+      { provide: SyncRpcClientService, useValue: rpc },
+      { provide: ActionQueueService, useValue: queue },
+      { provide: ConflictStorageService, useValue: {} },
+      { provide: AuthService, useValue: {
+        currentUserId: () => 'owner-a',
+        captureAuthIdentityFence: () => 'fence-a',
+      } },
+      { provide: UserSessionService, useValue: { isSessionContextCurrent: () => true } },
+      { provide: SyncWriterLeaseService, useValue: {} },
+    ] });
+    return runInInjectionContext(injector, () => injector.get(ProjectConflictDirectSyncService));
+  }
 
   beforeEach(() => {
     vi.clearAllMocks();

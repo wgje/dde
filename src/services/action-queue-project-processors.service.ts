@@ -55,6 +55,14 @@ import {
   createProjectTaskDeleteHandoffOperationId,
   createProjectTaskDeleteOperationId,
 } from './project-operation-child-operation-id';
+import { createDerivedSyncOperationId } from '../utils/sync-operation-id';
+import { normalizeQueuedActionOperationId } from './action-queue-outbox-normalization.helpers';
+import { rebaseFrozenProjectMirror } from './project-save-frozen-replay-rebase';
+import {
+  isQueuedEntityWriteFenced,
+  isWholeProjectWriteFenced,
+  resolveStructuralQueueWriteGate,
+} from './structural-queue-write-gate';
 import { ProjectStateService } from './project-state.service';
 import { doesActiveConflictMatchSnapshot } from './project-operation-conflict-fingerprint';
 import { ToastService } from './toast.service';
@@ -219,13 +227,18 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
     taskDeleteBaseUpdatedAtMap?: ProjectPayload['taskDeleteBaseUpdatedAtMap'],
     mutationContext?: ProjectMutationContext,
     operationId?: string,
-  ): Promise<void> {
-    if (!taskIdsToDelete || taskIdsToDelete.length === 0) {
-      return;
-    }
+    replayIdentity?: DeferredDeleteReplayIdentity,
+  ): Promise<boolean> {
+    if (!taskIdsToDelete || taskIdsToDelete.length === 0) return true;
 
     const uniqueTaskIds = collectDeferredTaskDeleteIds(taskIdsToDelete);
     const replayOwnerUserId = sourceUserId ?? mutationContext?.ownerUserId;
+    const preservedOriginalTaskIds = collectPreservedDeleteTaskIds(uniqueTaskIds, taskDeleteBaseUpdatedAtMap, replayIdentity);
+    const resolveDeleteParent = (taskIds: string[]): string | undefined => (
+      taskIds.every(taskId => preservedOriginalTaskIds.has(normalizeTaskId(taskId)))
+        ? replayIdentity?.originalOperationId ?? operationId
+        : operationId
+    );
 
     for (let index = 0; index < uniqueTaskIds.length; index++) {
       const remainingTaskIds = uniqueTaskIds.slice(index);
@@ -240,20 +253,25 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
           project,
           remainingTaskIds,
           taskDeleteBaseUpdatedAtMap,
-          operationId,
+          resolveDeleteParent(remainingTaskIds),
         );
-        return;
+        return true;
       }
-      if (action === 'stop') return;
+      if (action === 'stop') return true;
+
+      const taskId = remainingTaskIds[0];
+      const gate = resolveStructuralQueueWriteGate(this.actionQueue, project.id, replayOwnerUserId);
+      if (isQueuedEntityWriteFenced(gate, { taskId })) return false;
 
       await this.replaySingleDeferredTaskDelete(
         project,
-        remainingTaskIds[0],
+        taskId,
         sourceUserId,
         taskDeleteBaseUpdatedAtMap,
-        operationId,
+        resolveDeleteParent([taskId]),
       );
     }
+    return true;
   }
 
   private resolveDeferredTaskDeleteReplayAction(
@@ -555,20 +573,155 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
       userId, payload.project.id, actionType, action.localHandoff !== undefined,
     );
     if (action.localHandoff || payload.conflictHandoff) {
+      const fenceStop = this.structuralFenceStopForHandoff(payload);
+      if (fenceStop) return fenceStop;
       return this.processActivatedProjectHandoff(action, payload, mutationContext, processorContext);
     }
     const stop = await this.shouldStopProjectMutation(action, userId, payload, mutationKind, processorContext);
     if (stop !== false) return stop;
     try {
-      const result = await this.saveProjectMutation(payload, userId, action.operationId);
-      const failureTransferred = payload.writePlan === undefined
-        && this.wasProjectFailureTransferredToRetryQueue(result, payload);
+      const reconciled = this.reconcileFrozenProjectMirror(action, payload, actionType);
+      if (reconciled.deferred) return reconciled.deferred;
+      const effectiveOperationId = reconciled.operationId ?? action.operationId;
+      const result = await this.saveProjectMutation(reconciled.payload, userId, effectiveOperationId);
+      const failureTransferred = reconciled.payload.writePlan === undefined
+        && this.wasProjectFailureTransferredToRetryQueue(result, reconciled.payload);
       return await this.resolveProjectMutationResult(
-        action, payload, result, mutationContext, failureTransferred, processorContext,
+        action, reconciled.payload, result, mutationContext, failureTransferred, processorContext, effectiveOperationId,
       );
     } catch (error) {
       return this.handleProjectMutationError(action.id, actionType, payload, mutationContext, error);
     }
+  }
+
+  /**
+   * conflict handoff 直接走 SyncRpcClient，不经过 BatchSync 结构栅栏；
+   * 结构计划未结算时先延后，避免同一批成员被 handoff 直写。
+   */
+  private structuralFenceStopForHandoff(payload: ProjectPayload): ActionQueueProcessorResult | null {
+    const gate = resolveStructuralQueueWriteGate(
+      this.actionQueue, payload.project.id, this.authService.currentUserId(),
+    );
+    return isWholeProjectWriteFenced(gate)
+      ? this.deferStructuralFenceWrite(payload.project.id)
+      : null;
+  }
+
+  private deferStructuralFenceWrite(projectId: string): ActionQueueProcessorResult {
+    return this.actionQueue.deferRetry({
+      code: 'SYNC_STRUCTURAL_FENCE_PENDING',
+      message: '结构操作尚未结算，项目写入已延后',
+      details: { projectId, reason: 'structural_fence_pending' },
+    });
+  }
+
+  /**
+   * 结构操作结算后，frozen mirror 的 tombstone/parent/connection 状态可能已过期。
+   *
+   * 只有当前 store 确实存在、且可证明不旧于冻结行的行才参与重建（由 rebase 单调校验）；
+   * 缺失行保留冻结快照（无时间证据的连接整体延后），由服务端 server-arrival LWW 结算；
+   * 只有显式墓碑或 writePlan 的
+   * 删除意图才移除实体。catalog 级标记只用于判断本地 catalog 是否就绪，不能证明单个
+   * 项目的实体完整性，因此不在此处授权 per-project 剪枝。
+   */
+  private reconcileFrozenProjectMirror(
+    action: QueuedAction,
+    payload: ProjectPayload,
+    actionType: ProjectMutationActionType,
+  ): { payload: ProjectPayload; operationId?: string; deferred?: ActionQueueProcessorResult } {
+    if (actionType !== 'project:update') return { payload };
+    const ownerUserId = payload.sourceUserId ?? this.authService.currentUserId();
+    if (!ownerUserId) return { payload };
+    if (!this.hasAuthoritativeProjectCatalog(ownerUserId)) {
+      // catalog 尚未就绪（启动恢复/水合未完成）时整体延后；任一 setProjects 恢复
+      // catalog 后即可解锁，避免首次水合之后永久无法回放。
+      return { payload, deferred: this.deferFrozenMirrorHydration(payload, action) };
+    }
+    const authoritative = this.projectState.getProjectWithCurrentData(payload.project.id);
+    if (!authoritative) {
+      // 无权威项目时不能跑单调重建，但未带 wire 时间的连接 upsert 仍不得照旧发出。
+      const untimedConnectionIds = collectUntimedConnectionUpsertIds(payload);
+      return untimedConnectionIds.length > 0
+        ? { payload, deferred: this.deferFrozenMirrorConnectionFreshness(payload, untimedConnectionIds) }
+        : { payload };
+    }
+    const rebased = rebaseFrozenProjectMirror({ payload, authoritative });
+    if (rebased.unprovenConnectionIds.length > 0) {
+      // 缺失连接没有时间证据时服务端无法识别陈旧身份字段，整体延后而不是照旧发出。
+      return { payload, deferred: this.deferFrozenMirrorConnectionFreshness(payload, rebased.unprovenConnectionIds) };
+    }
+    if (rebased.rebasedTaskIds.length === 0 && rebased.rebasedConnectionIds.length === 0) {
+      return { payload };
+    }
+    // 已消费的 operation_id 不接受变更后的业务 payload（服务端 operation_id_payload_mismatch），
+    // 因此为重建结果派生稳定幂等键：同一权威状态重试仍会去重。
+    const sourceOperationId = this.resolveFrozenReplayOperationId(action);
+    if (sourceOperationId === null) {
+      // 持久冻结样本既无 operationId 也无稳定 action id：没有可复用身份，不新造。
+      return { payload, deferred: this.deferFrozenMirrorIdentity(payload, action) };
+    }
+    const operationId = createDerivedSyncOperationId(
+      sourceOperationId,
+      `frozen-mirror-rebase:${payload.project.id}:${rebased.rebaseKey}`,
+    );
+    this.logger.info('结构结算后的 frozen mirror 已按当前权威状态重建', {
+      projectId: payload.project.id,
+      actionId: action.id,
+      operationId,
+      rebasedTaskIds: rebased.rebasedTaskIds,
+      rebasedConnectionIds: rebased.rebasedConnectionIds,
+    });
+    return { payload: rebased.payload, operationId };
+  }
+
+
+  private deferFrozenMirrorHydration(payload: ProjectPayload, action: QueuedAction): ActionQueueProcessorResult {
+    this.logger.info('权威 catalog 未证明，项目 mirror 回放延后', {
+      projectId: payload.project.id,
+      actionId: action.id,
+    });
+    return this.actionQueue.deferRetry({
+      code: 'SYNC_PROJECT_MIRROR_HYDRATION_PENDING',
+      message: '权威本地数据尚未就绪，项目镜像回放延后',
+      details: { projectId: payload.project.id, reason: 'authoritative_catalog_pending' },
+    });
+  }
+
+  private deferFrozenMirrorConnectionFreshness(
+    payload: ProjectPayload,
+    connectionIds: string[],
+  ): ActionQueueProcessorResult {
+    return this.actionQueue.deferRetry({
+      code: 'SYNC_PROJECT_MIRROR_CONNECTION_FRESHNESS_PENDING',
+      message: '缺失连接缺少时间证据，项目镜像回放延后',
+      details: { projectId: payload.project.id, connectionIds, reason: 'connection_freshness_pending' },
+    });
+  }
+
+  private deferFrozenMirrorIdentity(payload: ProjectPayload, action: QueuedAction): ActionQueueProcessorResult {
+    return this.actionQueue.deferRetry({
+      code: 'SYNC_PROJECT_MIRROR_IDENTITY_PENDING',
+      message: '项目镜像缺少可复用身份，回放延后',
+      details: { projectId: payload.project.id, actionId: action.id, reason: 'operation_identity_pending' },
+    });
+  }
+
+  /** 缺 operationId 的持久化样本复用既有兼容身份（action.id → 派生 id）；无证据则返回 null。 */
+  private resolveFrozenReplayOperationId(action: QueuedAction): string | null {
+    if (typeof action.operationId === 'string' && action.operationId.length > 0) return action.operationId;
+    if (typeof action.id === 'string' && action.id.length > 0) {
+      return normalizeQueuedActionOperationId(action.operationId, action.id);
+    }
+    return null;
+  }
+
+  private hasAuthoritativeProjectCatalog(ownerUserId: string): boolean {
+    const projectState = this.projectState as ProjectStateService & {
+      hasAuthoritativeProjectCatalog?: (targetOwnerUserId?: string) => boolean;
+    };
+    return typeof projectState.hasAuthoritativeProjectCatalog === 'function'
+      ? projectState.hasAuthoritativeProjectCatalog(ownerUserId)
+      : false;
   }
 
   private async processActivatedProjectHandoff(
@@ -619,10 +772,15 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
     return this.projectSaveCoordinator.save(payload.project, userId, payload.taskIdsToDelete);
   }
 
+  /**
+   * 后置删除的父 operationId 选择：未变更的单个删除保留原始父 id（此前 RPC 幂等），
+   * 仅新增/基线变化的删除使用重建后的父 id；batch handoff 的 id 已绑定实际子集 payload。
+   */
   private async resolveProjectMutationResult(
     action: QueuedAction, payload: ProjectPayload, result: ProjectSyncResult,
     mutationContext: ProjectMutationContext, failureTransferred: boolean,
-    processorContext?: QueueProcessorContext,
+    processorContext: QueueProcessorContext | undefined,
+    effectiveOperationId: string | undefined,
   ): Promise<ActionQueueProcessorResult> {
     if (result.conflict) {
       return this.handleProjectMutationConflict(payload, result, mutationContext);
@@ -632,14 +790,21 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
       const persistedProject = result.newVersion !== undefined
         ? { ...payload.project, version: result.newVersion }
         : payload.project;
-      await this.replayDeferredTaskDeletes(
+      const originalPayload = action.payload as ProjectPayload;
+      const deletesHandled = await this.replayDeferredTaskDeletes(
         persistedProject,
         payload.taskIdsToDelete,
         payload.sourceUserId,
         payload.taskDeleteBaseUpdatedAtMap,
         mutationContext,
-        action.operationId,
+        effectiveOperationId,
+        {
+          originalOperationId: action.operationId,
+          originalTaskIds: originalPayload.taskIdsToDelete ?? [],
+          originalBaseMap: originalPayload.taskDeleteBaseUpdatedAtMap,
+        },
       );
+      if (!deletesHandled) return this.deferStructuralFenceWrite(payload.project.id);
     }
 
     const stale = this.resolveStaleProjectMutation(
@@ -907,4 +1072,64 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
       details: { reason: 'quarantine_not_confirmed', actionId: action.id, quarantineReason: reason },
     });
   }
+}
+
+interface DeferredDeleteReplayIdentity {
+  originalOperationId: string | undefined;
+  originalTaskIds: readonly string[];
+  originalBaseMap: ProjectPayload['taskDeleteBaseUpdatedAtMap'];
+}
+
+/** 未变更的单个删除沿用原父 operationId，保证此前 RPC 的幂等；仅新增/基线变化的删除使用新父 id。 */
+function collectPreservedDeleteTaskIds(
+  effectiveTaskIds: string[],
+  effectiveBaseMap: ProjectPayload['taskDeleteBaseUpdatedAtMap'],
+  identity: DeferredDeleteReplayIdentity | undefined,
+): Set<string> {
+  const preserved = new Set<string>();
+  if (!identity || !identity.originalOperationId) return preserved;
+  const originalTaskIds = new Set(identity.originalTaskIds.map(normalizeTaskId));
+  for (const taskId of effectiveTaskIds) {
+    const normalized = normalizeTaskId(taskId);
+    if (!originalTaskIds.has(normalized)) continue;
+    if (sameDeleteBase(identity.originalBaseMap, effectiveBaseMap, taskId)) preserved.add(normalized);
+  }
+  return preserved;
+}
+
+function sameDeleteBase(
+  original: ProjectPayload['taskDeleteBaseUpdatedAtMap'],
+  effective: ProjectPayload['taskDeleteBaseUpdatedAtMap'],
+  taskId: string,
+): boolean {
+  const originalHas = !!original && Object.prototype.hasOwnProperty.call(original, taskId);
+  const effectiveHas = !!effective && Object.prototype.hasOwnProperty.call(effective, taskId);
+  if (originalHas !== effectiveHas) return false;
+  if (!originalHas) return true;
+  return (original?.[taskId] ?? null) === (effective?.[taskId] ?? null);
+}
+
+function normalizeTaskId(taskId: string): string {
+  return taskId.toLowerCase();
+}
+
+/** 无权威项目早退前检查：计划 upsert 的连接若没有任何 wire 时间（updated_at/deleted_at），不得照旧发出。 */
+function collectUntimedConnectionUpsertIds(payload: ProjectPayload): string[] {
+  const connections = payload.project.connections ?? [];
+  const planned = payload.writePlan?.connectionUpsertIds
+    ?? connections.filter(connection => !connection.deletedAt).map(connection => connection.id);
+  const byId = new Map(connections.map(connection => [normalizeTaskId(connection.id), connection]));
+  const untimed: string[] = [];
+  for (const connectionId of planned) {
+    const connection = byId.get(normalizeTaskId(connectionId));
+    if (!connection) continue;
+    if (hasWireTimestamp(connection.updatedAt) || hasWireTimestamp(connection.deletedAt)) continue;
+    untimed.push(connectionId);
+  }
+  return untimed;
+}
+
+function hasWireTimestamp(value: string | null | undefined): boolean {
+  if (typeof value !== 'string' || value.length === 0) return false;
+  return Number.isFinite(Date.parse(value));
 }

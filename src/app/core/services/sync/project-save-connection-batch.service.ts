@@ -1,6 +1,7 @@
 import { Injectable, inject } from '@angular/core';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { Connection } from '../../../../models';
+import { isConnectionFenced } from '../../../../services/project-save-structural-fence';
 import { ConflictStorageService } from '../../../../services/conflict-storage.service';
 import { resolveRemoteVersionConflictEvidence } from '../../../../services/action-queue-operation-conflict.helpers';
 import { LoggerService } from '../../../../services/logger.service';
@@ -83,6 +84,15 @@ export class ProjectSaveConnectionBatchService {
     }
   }
 
+  /** 批次循环里结构计划可能在任意 await 之后被捕获；每个真实连接写前重读。 */
+  private isConnectionFenceBlocked(context: ProjectSaveBatchContext, connection: Connection): boolean {
+    const fence = context.resolveStructuralFence?.();
+    if (fence !== 'unknown' && !(fence && isConnectionFenced(fence, connection.id))) return false;
+    context.state.structuralFenceBlocked = true;
+    context.state.failedConnectionIds.push(connection.id);
+    return true;
+  }
+
   private delay(ms: number): Promise<void> {
     return new Promise(resolve => setTimeout(resolve, ms));
   }
@@ -90,6 +100,10 @@ export class ProjectSaveConnectionBatchService {
   private getDeletedConnections(context: ProjectSaveBatchContext, connectionTombstoneIds: Set<string>): Connection[] {
     return context.projectSnapshot.connections.filter(conn => {
       if (!conn.deletedAt || connectionTombstoneIds.has(conn.id)) {
+        return false;
+      }
+      // pending/in-flight 结构计划持有的 manifest connection 不得被普通 mirror 删除。
+      if (isConnectionFenced(context.structuralFence, conn.id)) {
         return false;
       }
 
@@ -141,6 +155,7 @@ export class ProjectSaveConnectionBatchService {
   ): Promise<void> {
     try {
       const connection = deletedConnections[index];
+      if (this.isConnectionFenceBlocked(context, connection)) return;
       this.retryQueue.removeByEntityForOwner('connection', connection.id, context.userId);
       const connectionResult = await this.pushConnectionWithOptionalOperationId(context, connection);
       if (!context.isSessionCurrent()) {
@@ -426,6 +441,7 @@ export class ProjectSaveConnectionBatchService {
   ): Promise<void> {
     try {
       const connection = connectionsToSync[index];
+      if (this.isConnectionFenceBlocked(context, connection)) return;
       this.retryQueue.removeByEntityForOwner('connection', connection.id, context.userId);
       const connectionResult = await this.pushConnectionWithOptionalOperationId(context, connection);
       if (!context.isSessionCurrent()) {

@@ -57,6 +57,7 @@ import { LoggerService } from './logger.service';
 import { ProjectStateService } from './project-state.service';
 import { ToastService } from './toast.service';
 import { UserSessionService } from './user-session.service';
+import { isQueuedEntityWriteFenced, isStructuralSettlementPayload, resolveStructuralQueueWriteGate } from './structural-queue-write-gate';
 type FocusSessionActionType = 'focus-session:create' | 'focus-session:update';
 type RoutineTaskActionType = 'routine-task:create' | 'routine-task:update';
 type RoutineCompletionActionType = 'routine-completion:create' | 'routine-completion:update';
@@ -238,6 +239,11 @@ export class ActionQueueTaskFocusProcessorsService {
     if (!leaseSignal || leaseSignal.aborted) return this.deferTaskReplay(actionType, payload);
     const isFenceCurrent = this.createTaskReplayFence(action, payload, userId, context!);
     if (!isFenceCurrent()) return this.deferTaskReplay(actionType, payload);
+    // 结构计划依赖的 preimage 不允许被普通 task replay 改写；结算 action 自身豁免。
+    if (!isStructuralSettlementPayload(payload)) {
+      const gateStop = this.structuralQueueWriteGateStop(actionType, payload.task.id, payload.projectId, userId);
+      if (gateStop) return gateStop;
+    }
     try {
       return payload.structureTaskOnlyRestore
         ? await this.flushTaskTaskOnlyRestore(action, payload, leaseSignal, isFenceCurrent)
@@ -282,6 +288,22 @@ export class ActionQueueTaskFocusProcessorsService {
     return this.deferTaskReplay(actionType, payload);
   }
 
+  /** 队列 replay 的结构写入门：只拦精确匹配的 task；unknown 状态 fail closed，保留原 payload/operationId。 */
+  private structuralQueueWriteGateStop(
+    actionType: 'task:create' | 'task:update' | 'task:delete',
+    taskId: string,
+    projectId: string,
+    ownerUserId: string,
+  ): ActionQueueProcessorResult | null {
+    const gate = resolveStructuralQueueWriteGate(this.actionQueue, projectId, ownerUserId);
+    if (!isQueuedEntityWriteFenced(gate, { taskId })) return null;
+    this.logger.info(`${actionType} 延后：结构计划持有该 task 的 preimage`, {
+      taskId,
+      projectId,
+      gate: gate.state,
+    });
+    return this.actionQueue.deferRetry(buildTaskSyncRetryError(actionType, taskId, projectId));
+  }
   private deferTaskReplay(
     actionType: 'task:create' | 'task:update',
     payload: TaskPayload,
@@ -486,6 +508,11 @@ export class ActionQueueTaskFocusProcessorsService {
       return stop;
     }
     if (!isFenceCurrent()) return stale();
+    // keep-children 结算自身豁免；其余 task:delete 命中栅栏时必须延后回放。
+    if (!isStructuralSettlementPayload(payload)) {
+      const gateStop = this.structuralQueueWriteGateStop('task:delete', payload.taskId, payload.projectId, userId);
+      if (gateStop) return gateStop;
+    }
 
     try {
       if (payload.structureKeepChildren) {

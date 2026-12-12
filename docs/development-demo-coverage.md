@@ -30,7 +30,7 @@ All links use `/#/dev-preview/<widget>/<state>`. Names below are exact registry 
 | flow-controls | batch-toolbar, batch-toolbar-mobile, batch-delete, cascade-assign, delete-confirm, link-type, link-action, link-action-parent, link-delete-hint, connection-preview, connection-edit, connection-parent, toolbar, toolbar-mobile, toolbar-link | actual ready Flow menus, dialogs, toolbar and editable connection |
 | flow-panels | palette, palette-unassigned, palette-blackbox, palette-history, right-panel | actual Palette and project panel with explicitly scoped inbox data |
 | text-lists | unassigned, unassigned-mobile, unassigned-edit, unfinished, unfinished-mobile, mobile-todo, mobile-todo-collapsed, delete-single, delete-children | actual normal Text helper lists, drawer and delete controls |
-| focus-shell | trigger, gate-overlay, gate-complete | real entry button and full gate overlay with isolated actions |
+| focus-shell | trigger, gate-overlay, gate-recovery-export-before, gate-recovery-export-result, gate-complete | real entry button, full gate overlay, and memory-only recovery export before/result |
 | feedback | sync, sync-compact, sync-upgrade-required, toast-success, toast-info, update-ready, update-applied, pwa, parking-reminder, parking-eviction | real ready sync/toast/install/parking/version-update feedback |
 ## What “covered” means here
 

@@ -336,6 +336,8 @@ PostgREST 切换到请求角色后执行连接身份前置检查。迁移 `20261
 
 如果小组件注册或 Data API 报 `permission denied for function enforce_connection_identity_request`，先核对迁移版本、当前数据库的 `pgrst.db_pre_request` 和请求角色的执行权限。发布后用允许匿名读取的 `app_config` 验证 API，再核对旧公开 RPC 仍被拒绝。小组件还需要真机验证注册、回调和摘要刷新。
 
+如果「删除并保留子任务」返回 `keep-children declared preimage mismatch`，先核对结构操作凭证与任务的停泊字段。迁移 `20261212093854_task_structure_parking_null_semantics` 将 SQL 空值与 JSON 字面量 `null` 视作同一个未设置状态，并保留对其他值的精确检查。复验应使用新测试项目，分别核对结构恢复、仅恢复父任务及后续移动时被拒绝的结果。
+
 ## 迁移与类型生成
 
 当前仓库把 migration 和 TypeScript 类型生成拆成两个明确步骤。不要只做其中一个。

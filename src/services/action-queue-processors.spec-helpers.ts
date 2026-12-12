@@ -95,6 +95,7 @@ export const mockActionQueueService = {
   subscribeToOwnerStorageLoadStateChanges: vi.fn(() => vi.fn()),
   queueFrozen: vi.fn(() => false),
   getCurrentOwnerStorageLoadState: vi.fn(() => 'loading' as const),
+  getPendingActionsForProject: vi.fn((): unknown[] => []),
 };
 
 const mockAttachmentProcessors = {
@@ -141,6 +142,7 @@ export const mockProjectStateService = {
   updateProjects: vi.fn(),
   getProject: vi.fn<(projectId: string) => { id: string; syncSource?: string } | undefined>(() => undefined),
   getProjectWithCurrentData: vi.fn<ProjectStateService['getProjectWithCurrentData']>(() => undefined),
+  hasAuthoritativeProjectCatalog: vi.fn(() => true),
 };
 export const mockAuthService = {
   currentUserId: vi.fn<() => string | null>(() => 'test-user'),
@@ -188,6 +190,7 @@ function resetProcessorHarnessMocks(): void {
   mockUserSessionService.isSessionContextCurrent.mockReturnValue(true);
   mockProjectStateService.getProject.mockReturnValue(undefined);
   mockProjectStateService.getProjectWithCurrentData.mockReturnValue(undefined);
+  mockActionQueueService.getPendingActionsForProject.mockReturnValue([]);
   mockSyncService.saveProjectSmart.mockResolvedValue({ success: true, newVersion: 2 });
   mockSyncService.loadFullProjectOptimized.mockResolvedValue(null);
   mockSyncService.deleteProjectFromCloud.mockResolvedValue({ ok: true, value: undefined });

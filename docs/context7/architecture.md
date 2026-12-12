@@ -69,6 +69,14 @@ Regression coverage lives in `project-state-task-visibility.spec.ts` and the iso
 | Flow | `src/app/features/flow/` | GoJS templates, layout, events, diagram lifecycle |
 | Observability | `src/services/sentry-lazy-loader.service.ts`, `src/services/logger.service.ts` | lazy Sentry capture, categorized logging |
 
+## Recovery package export
+
+The Focus Gate recovery action is a read-only evidence export boundary. `FullRecoveryDownloadService` captures an auth identity fence before reading `ProjectStateService.getProjectsWithCurrentData()` and rechecks the fence before creating a download. It never acknowledges or completes the Gate and never clears RetryQueue, ActionQueue, conflict, cursor, or recovery evidence. Repeated clicks are serialized by its `exporting` signal.
+
+The package includes local recovery evidence even when a retryable cloud read fails. `DisasterBackupService` marks `coverage.includesCloudUserState=false` and records the deferred table/reason in diagnostics while preserving local project, queue, conflict, cursor, and replay material. Authentication, permission, upgrade, validation, business-rule, and foreign-key errors remain fail-closed. The Gate click handler consumes the rejected promise after the service has shown its user-facing error so one failure does not become a second unhandled-rejection report.
+
+The development preview states `gate-recovery-export-before` and `gate-recovery-export-result` exercise this boundary with an in-memory exporter; they do not create files, touch storage, or perform network writes.
+
 ## Rendering Model
 
 Angular components should be standalone and use `ChangeDetectionStrategy.OnPush`. Angular 19 function APIs such as `input()`, `output()`, and `viewChild()` are preferred for new code.

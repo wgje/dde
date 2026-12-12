@@ -3,6 +3,7 @@ import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { GateService } from '../../../../../services/gate.service';
+import { FullRecoveryDownloadService } from '../../../../../services/full-recovery-download.service';
 import { StrataService } from '../../../../../services/strata.service';
 import { StrataLayer } from '../../../../../models/focus';
 import { GateActionsComponent } from './gate-actions.component';
@@ -40,12 +41,20 @@ describe('GateOverlayComponent', () => {
     markAsCompleted: vi.fn(),
   };
 
+  const recoveryExporting = signal(false);
+  const mockRecoveryDownload = {
+    exporting: recoveryExporting,
+    export: vi.fn<() => Promise<void>>(),
+  };
+
   const mockStrataService = {
     layers,
   };
 
   beforeEach(async () => {
     vi.clearAllMocks();
+    recoveryExporting.set(false);
+    mockRecoveryDownload.export.mockResolvedValue(undefined);
 
     layers.set([
       {
@@ -63,6 +72,7 @@ describe('GateOverlayComponent', () => {
       providers: [
         { provide: GateService, useValue: mockGateService },
         { provide: StrataService, useValue: mockStrataService },
+        { provide: FullRecoveryDownloadService, useValue: mockRecoveryDownload },
       ],
     })
       .overrideComponent(GateOverlayComponent, {
@@ -92,6 +102,18 @@ describe('GateOverlayComponent', () => {
 
     const chips = fixture.nativeElement.querySelectorAll('.rubble-chip');
     expect(chips.length).toBe(3);
+  });
+
+  it('consumes recovery export rejection at the click boundary', async () => {
+    mockRecoveryDownload.export.mockRejectedValueOnce(new Error('export failed'));
+    fixture.detectChanges();
+
+    const button = fixture.nativeElement.querySelector('[data-testid="gate-recovery-export"]') as HTMLButtonElement;
+    expect(button).not.toBeNull();
+    expect(() => button.click()).not.toThrow();
+    await new Promise<void>(resolve => setTimeout(resolve, 0));
+
+    expect(mockRecoveryDownload.export).toHaveBeenCalledTimes(1);
   });
 
   it('should render completion message safely', () => {

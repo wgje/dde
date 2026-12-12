@@ -140,7 +140,7 @@ function getWorkingTreeFiles() {
 }
 
 function getHeadCommitFiles() {
-  return getGitFiles(['diff-tree', '--no-commit-id', '--name-only', '-r', '--diff-filter=ACMRD', 'HEAD']);
+  return getGitFiles(['diff-tree', '--no-commit-id', '--name-only', '-r', '--find-renames', '--diff-filter=ACMRD', 'HEAD']);
 }
 
 function canResolveGitRef(ref) {
