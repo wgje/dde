@@ -1,0 +1,67 @@
+{
+  "date": "2026-12-13",
+  "branch": "codex/widget-auth-acceptance-followup-20261213",
+  "watchdogFix": {
+    "commit": "c01756362ee615b0f2aabf0e55900fc284c74aca",
+    "rootCause": "DemoPreviewPageComponent.afterNextRender removed #initial-loader without notifying the shared index.html startup watchdog; after 25s it reloaded with ngsw-bypass + nanoflow-startup-recovery=bypass-worker-v1, destroying the in-memory login modal.",
+    "fix": "Set window.__NANOFLOW_BOOT_STAGE__='ready' and dispatch nanoflow:boot-stage after loader removal; real failure recovery unchanged.",
+    "files": [
+      "src/app/dev-preview/demo-preview-page.component.ts",
+      "src/app/dev-preview/demo-preview-page.component.spec.ts"
+    ],
+    "red": "1 failed without ready stage",
+    "green": "3 files / 31 tests passed"
+  },
+  "candidatePreview": {
+    "deploymentId": "e2990c07-4657-4230-b819-9db9c1a97b69",
+    "host": "e2990c07.nanoflow.pages.dev",
+    "sourceGitSha": "4334431530c69e66fb5b3bb90a251b441ce5b3e0",
+    "apkSha256": "E8DA36DD9E695034ED2AFC370F8C27B6C9299BB3052AA912BEF6FAE6A47C3E5F",
+    "widgetInstancesPreserved": "326-330 formal app.nanoflow.twa, 331 lab"
+  },
+  "traces": {
+    "87e2b78e-5ebf-4f2d-a8a2-ca2b876de79e": {
+      "result": "3 pass / 0 fail / 0 actions; 5 formal widgets showed 尚未连接, no authorization dialog, lab instance not on visible page",
+      "evidence": [
+        "D:/Tools/artemis-local/traces/images/243369c27ee37e62cb37f78d50ff248c8f9ca468c366236d6f76889fa8f4f15f.jpg",
+        "D:/Tools/artemis-local/traces/web_1797105656_87e2b78e_PASS_2026-12-13T04-01-00/recording_001.mp4"
+      ],
+      "rejectedClaim": "agent note said no images saved; initial image and H.264 recording exist"
+    },
+    "1e9d9d3b-0959-4a1f-9b43-c8164511cca0": {
+      "result": "single relogin click opened one prefilled modal; watchdog reloaded before edit; result-state direct link auto-opens modal",
+      "limit": "not edit/cancel proof"
+    },
+    "b5a6929e-7ab8-4923-9799-cab6d9720e43": {
+      "result": "target misaligned: requested port 3001 but stayed on 3000; cancelled",
+      "limit": "not a 3001 reproduction"
+    },
+    "48a69dbb-8c6b-408a-a02b-55ae3c201a2a": {
+      "result": "on port 3001: 2 actions (edit virtual email, click cancel); root viewed step 2 overlay with correct email; live hierarchy on same 3001 path confirmed no dialog",
+      "automaticReview": "0 pass / 0 fail / 9 inconclusive (final check error); not promoted to auto-pass",
+      "evidence": [
+        "D:/Tools/artemis-local/traces/48a69dbb-8c6b-408a-a02b-55ae3c201a2a/step_2_overlay.jpg"
+      ],
+      "limit": "cancel button text partly hidden by keyboard/clipboard toast; no pixel-level press claim"
+    }
+  },
+  "environment": {
+    "device": "a472af56",
+    "android": "16",
+    "user": 0,
+    "helper": "1.2.0 / versionCode 6, installed, enabled, reachable",
+    "scrcpy": "5.0.1 at D:/Tools/artemis-scrcpy-5.0.1/scrcpy-win64-v5.0.1/scrcpy.exe",
+    "ffmpeg": "ready",
+    "artemisDiagnose": "5/5 required checks pass",
+    "crossDeviceLatency": "UNKNOWN (single device)",
+    "receipt": "D:/Tools/artemis-local/mainspace-environment-resume-20261213.json"
+  },
+  "deviceApk": {
+    "current": "preview-origin E8DA36DD9E695034ED2AFC370F8C27B6C9299BB3052AA912BEF6FAE6A47C3E5F",
+    "restoreTarget": "B67E9378E383F881C01A87B72B630BA4F6345380135158EC1C5828F6ED3A5B3D",
+    "restoreSource": "D:/Tools/artemis-local/widget-security-B67E9378/installed-base.apk",
+    "restoreStatus": "pending"
+  },
+  "productionProof": false,
+  "releaseGate": "PRODUCTION_GATE_HOLD"
+}
