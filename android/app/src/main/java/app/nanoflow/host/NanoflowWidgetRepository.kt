@@ -749,15 +749,9 @@ class NanoflowWidgetRepository(private val context: Context) {
   }
 
   /**
-   * 大门 1-tap 已读 / 完成：直接调用 widget-black-box-action 边缘函数把 black_box_entries
+   * 大门已读与完成通过 widget-black-box-action 写入 black_box_entries
    * 对应行的 is_read / is_completed 置为 true，而不启动 TWA。
    * `read` 只启动 30 分钟缄默，不代表完成；冷却到期后未完成条目会再次出现。
-   *
-   * 返回值 == true 表示服务端成功 PATCH；本地乐观缓存由调用方在提交前处理。
-   *
-   * 设计口径：
-   * - 本方法只负责远端提交；调用方负责在提交前先做本地乐观补丁并立即重绘。
-   * - 不触发 refreshSummary：让调用方决定（避免一次点击触发两轮 HTTP 放大服务端压力）。
    */
   internal suspend fun applyOptimisticBlackBoxAction(
     appWidgetId: Int,
@@ -1156,10 +1150,10 @@ class NanoflowWidgetRepository(private val context: Context) {
     return true
   }
 
-  suspend fun markBlackBoxEntry(
+  internal suspend fun markBlackBoxEntry(
     appWidgetId: Int, entryId: String, action: BlackBoxEntryAction,
     ownerDeviceId: String, operationId: String, originBindingGeneration: Int,
-  ): Boolean {
+  ): WidgetGateDelivery {
     val binding = store.readBinding()
     if (binding == null) {
       NanoflowWidgetTelemetry.warn(
@@ -1170,7 +1164,7 @@ class NanoflowWidgetRepository(private val context: Context) {
           "action" to action.wireValue,
         ),
       )
-      return false
+      return WidgetGateDelivery.REJECTED
     }
 
     if (binding.deviceId != ownerDeviceId || binding.bindingGeneration != originBindingGeneration) {
@@ -1178,7 +1172,7 @@ class NanoflowWidgetRepository(private val context: Context) {
         "widget_black_box_action_failure",
         mapOf("appWidgetId" to appWidgetId, "reason" to "binding-changed", "action" to action.wireValue),
       )
-      return false
+      return WidgetGateDelivery.REJECTED
     }
 
     val requestBody = json.encodeToString(
@@ -1197,6 +1191,7 @@ class NanoflowWidgetRepository(private val context: Context) {
         body = requestBody,
       )
     }.getOrElse { error ->
+      if (error is CancellationException) throw error
       NanoflowWidgetTelemetry.warn(
         "widget_black_box_action_failure",
         mapOf(
@@ -1207,10 +1202,11 @@ class NanoflowWidgetRepository(private val context: Context) {
         ),
         error,
       )
-      return false
+      return WidgetGateDelivery.RETRY
     }
 
-    if (response.statusCode !in 200..299) {
+    val delivery = classifyWidgetGateDelivery(response.statusCode, response.body, entryId, action)
+    if (delivery != WidgetGateDelivery.CONFIRMED) {
       NanoflowWidgetTelemetry.warn(
         "widget_black_box_action_failure",
         mapOf(
@@ -1220,7 +1216,7 @@ class NanoflowWidgetRepository(private val context: Context) {
           "reason" to "http-${response.statusCode}",
         ),
       )
-      return false
+      return delivery
     }
 
     NanoflowWidgetTelemetry.info(
@@ -1231,7 +1227,7 @@ class NanoflowWidgetRepository(private val context: Context) {
         "action" to action.wireValue,
       ),
     )
-    return true
+    return WidgetGateDelivery.CONFIRMED
   }
 
   internal suspend fun refreshSummary(
@@ -1575,7 +1571,8 @@ class NanoflowWidgetRepository(private val context: Context) {
         )
       }
     }
-    val summary = effectiveSummaryWithFocusHint(appWidgetId, storedSummary, preparation)
+    val displaySummary = effectiveSummaryWithFocusHint(appWidgetId, storedSummary, preparation)
+    val summary = if (binding == null) displaySummary else store.projectPendingWidgetGateActions(displaySummary, appWidgetId, binding)
 
     val showAuthRequired = summary.trustState == "auth-required"
     val showSetup = summary.code in bootstrapRequiredCodes

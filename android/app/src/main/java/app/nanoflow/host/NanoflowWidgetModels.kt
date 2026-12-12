@@ -259,6 +259,7 @@ data class NanoflowWidgetReplayEvent(
   val status: String = "pending",
   val attemptCount: Int = 0,
   val processingRuntimeId: String? = null,
+  val appWidgetInstanceId: String? = null,
   val createdAtMs: Long,
   val updatedAtMs: Long,
   val lastError: String? = null,

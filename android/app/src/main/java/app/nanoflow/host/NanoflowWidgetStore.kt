@@ -560,14 +560,33 @@ class NanoflowWidgetStore internal constructor(
     }
   }
 
-  suspend fun clearWidgetState(appWidgetId: Int) {
+  /**
+   * Retires one widget incarnation inside the binding lock. A host that is still installed or a
+   * different stored instance id makes this a no-op, so a UUID created on the same host after the
+   * delete callback survives. The instance comparison is repeated inside the write itself.
+   */
+  suspend fun clearWidgetState(
+    appWidgetId: Int,
+    expectedInstanceId: String? = null,
+    isInstalled: (() -> Boolean)? = null,
+  ): Boolean {
     authoritativeRefreshAttempts.invalidateWidget(appWidgetId)
     processFence.invalidate()
-    bindingMutex.withLock {
+    val installed = isInstalled ?: { NanoflowWidgetReceiver.hasInstalledWidgets(context, appWidgetId) }
+    return bindingMutex.withLock {
+      if (installed()) return@withLock false
+      val current = context.widgetDataStore.data.first()[instanceIdKey(appWidgetId)]
+      if (current == null) return@withLock true
+      if (expectedInstanceId != null && current != expectedInstanceId) return@withLock false
+      var cleared = false
       context.widgetDataStore.edit { prefs ->
-        authoritativeState.clearBindingScopedState(prefs, appWidgetId)
-        clearLocalWidgetState(prefs, appWidgetId)
+        if (expectedInstanceId == null || prefs[instanceIdKey(appWidgetId)] == expectedInstanceId) {
+          authoritativeState.clearBindingScopedState(prefs, appWidgetId)
+          clearLocalWidgetState(prefs, appWidgetId)
+          cleared = true
+        }
       }
+      cleared
     }
   }
 
@@ -587,10 +606,19 @@ class NanoflowWidgetStore internal constructor(
     }
   }
 
-  suspend fun clearAllWidgetState(clearPendingPushToken: Boolean = false) {
+  /**
+   * Whole-state retirement guarded inside the binding lock. A widget bound after the caller's
+   * snapshot makes this a no-op, so a re-created incarnation is never wiped by a stale clear.
+   */
+  suspend fun clearAllWidgetState(
+    clearPendingPushToken: Boolean = false,
+    isInstalled: (() -> Boolean)? = null,
+  ): Boolean {
     authoritativeRefreshAttempts.invalidateWidgetBinding()
     processFence.replaceBinding(null)
-    bindingMutex.withLock {
+    val installed = isInstalled ?: { NanoflowWidgetReceiver.hasInstalledWidgets(context) }
+    return bindingMutex.withLock {
+      if (installed()) return@withLock false
       clearBindingStateLocked(clearPendingPushToken)
       context.widgetDataStore.edit { prefs ->
         val keysToRemove = prefs.asMap().keys.filter { key ->
@@ -603,6 +631,7 @@ class NanoflowWidgetStore internal constructor(
         }
         keysToRemove.forEach { prefs.remove(it) }
       }
+      true
     }
   }
 

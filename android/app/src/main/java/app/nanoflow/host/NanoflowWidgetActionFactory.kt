@@ -70,8 +70,8 @@ class NanoflowWidgetActionFactory(
   private var items: List<ActionItem> = emptyList()
 
   override fun onCreate() {
-    // 初次加载：预热数据集。
-    refreshItems()
+    // RemoteViewsService.onBind 在主线程调用 onCreate，不能在这里读取数据集：
+    // runBlocking + DataStore 会阻塞主线程触发 ANR；首次数据由 onDataSetChanged 提供。
   }
 
   override fun onDataSetChanged() {
