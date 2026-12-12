@@ -1,0 +1,109 @@
+{
+  "date": "2026-12-13",
+  "scope": "eight-proven-pure-index-retirement-sources",
+  "sourceBaseline": "052dda336155c7b73f2a5fa5c2c9eccdcbb92fa1",
+  "sourceState": "WORKTREE_CANDIDATE",
+  "archiveDir": "supabase/migrations/archive/20261213-retired-index-provenance",
+  "files": [
+    {
+      "name": "20260728000400_sync_write_quarantine_user_reason_unused_index_retirement.sql",
+      "targetIndex": "sync_write_quarantine_user_reason_idx",
+      "sha256": "df3f20a89969a612c1aa160ab009edaed700e63c731cfc4f009e6806f97eaaff",
+      "bytes": 2233
+    },
+    {
+      "name": "20260728000500_widget_request_rate_limits_blocked_until_unused_index_retirement.sql",
+      "targetIndex": "idx_widget_request_rate_limits_blocked_until",
+      "sha256": "8a51ae63dfb043f0d47105ebd2c457b24f548fc82b764dc6fc794c7b2d74d4b9",
+      "bytes": 2389
+    },
+    {
+      "name": "20260728000600_widget_devices_expires_at_unused_index_retirement.sql",
+      "targetIndex": "idx_widget_devices_expires_at",
+      "sha256": "2e41906fd7fc885765ae3464915f88d364d8c0d24255faf01446933b86994eca",
+      "bytes": 2078
+    },
+    {
+      "name": "20260728000700_sync_operation_log_payload_digest_unused_index_retirement.sql",
+      "targetIndex": "idx_sync_operation_log_payload_digest",
+      "sha256": "d5b282465205d7cf1725e52648fc2150914a2de6e621d299a4a3d571c2ba15a7",
+      "bytes": 2309
+    },
+    {
+      "name": "20260728000800_sync_operation_log_entity_created_unused_index_retirement.sql",
+      "targetIndex": "idx_sync_operation_log_entity_created",
+      "sha256": "5f34817ced589e4964952df43be9a2008c3c4e282328663ffc47e99c914a78b0",
+      "bytes": 2243
+    },
+    {
+      "name": "20260728000900_task_change_audit_archive_project_unused_index_retirement.sql",
+      "targetIndex": "task_change_audit_archive_project_id_changed_at_idx",
+      "sha256": "5d05fed73075408ea59a6b752afa5c3acb13f653a3ca12ab08329d8f879fb674",
+      "bytes": 2306
+    },
+    {
+      "name": "20260728001000_task_change_audit_archive_task_unused_index_retirement.sql",
+      "targetIndex": "task_change_audit_archive_task_id_changed_at_idx",
+      "sha256": "fc22ac9e5de00389f3006906c4766a7a100f830deaf2374c3979d7a36f160228",
+      "bytes": 2270
+    },
+    {
+      "name": "20260728001100_task_change_audit_archive_owner_unused_index_retirement.sql",
+      "targetIndex": "task_change_audit_archive_owner_id_changed_at_idx",
+      "sha256": "2f56b71243ba2679f27b8d17452571a8449cdba496800cae0bbf38168f4b33f4",
+      "bytes": 2282
+    }
+  ],
+  "structure": "Each source contains a read-only DO block validating the exact legacy index shape, SET LOCAL lock_timeout, and one DROP INDEX IF EXISTS. No top-level GRANT/REVOKE/INSERT/UPDATE/DELETE/CREATE/ALTER/TRUNCATE/COMMENT ON statement.",
+  "init": {
+    "path": "scripts/init-supabase.sql",
+    "netEffect": "dropped",
+    "perIndex": {
+      "createCount": 1,
+      "dropCount": 1,
+      "lastStatement": "DROP"
+    }
+  },
+  "appliedSuccessor": {
+    "version": "20261124030832",
+    "name": "legacy_index_redundancy_retirement_apply",
+    "path": "supabase/migrations/20261124030832_legacy_index_redundancy_retirement_apply.sql",
+    "fileSha256": "9759081af013d19d57b8b307ed0d7927109a5c482db3cd241b32686883e86e6c",
+    "ledgerJoinedLfSha256": "9759081af013d19d57b8b307ed0d7927109a5c482db3cd241b32686883e86e6c",
+    "fileMatchesLedger": true,
+    "statementCount": 1,
+    "containsAllEightDrops": true,
+    "captured": "2026-12-12T19:44:43.597083+00:00"
+  },
+  "currentCatalogReadback": {
+    "source": "parent coordinator Supabase MCP execute_sql",
+    "indexNames": [
+      "sync_write_quarantine_user_reason_idx",
+      "idx_widget_request_rate_limits_blocked_until",
+      "idx_widget_devices_expires_at",
+      "idx_sync_operation_log_payload_digest",
+      "idx_sync_operation_log_entity_created",
+      "task_change_audit_archive_project_id_changed_at_idx",
+      "task_change_audit_archive_task_id_changed_at_idx",
+      "task_change_audit_archive_owner_id_changed_at_idx"
+    ],
+    "rowCount": 0,
+    "expected": "zero rows",
+    "captured": "2026-12-12T19:54:06.800272+00:00",
+    "projectRef": "fkhihclpghmmtbbywvoj"
+  },
+  "proofReport": {
+    "json": "D:/Tools/artemis-local/migration-supersession-proof.json",
+    "jsonSha256": "876B4AB9A1BF57AB8ECBA88DC67A7CDB23CFCB0880E8F5635D4890EF07743D11",
+    "markdown": "D:/Tools/artemis-local/migration-supersession-proof.md",
+    "markdownSha256": "04347C9D727F2C4279656BB8AECA5979C9BC70E70DB843EC3FACDCD9BA76BC1E"
+  },
+  "qualityGate": {
+    "beforeUnmatched": 98,
+    "afterExpectedUnmatched": 90,
+    "status": "RED_EXPECTED"
+  },
+  "productionProof": false,
+  "releaseGate": "PRODUCTION_GATE_HOLD",
+  "headAtArchive": "052dda336155c7b73f2a5fa5c2c9eccdcbb92fa1"
+}
