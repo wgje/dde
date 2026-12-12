@@ -23,6 +23,7 @@ import { SyncRpcClientService, type SyncRpcResult } from './sync-rpc-client.serv
 import { SyncWriterLeaseService, type LeaseHandle } from './sync-writer-lease.service';
 import { UserSessionService } from './user-session.service';
 import { createDerivedSyncOperationId } from '../utils/sync-operation-id';
+import { isWholeProjectWriteFenced, resolveStructuralQueueWriteGate } from './structural-queue-write-gate';
 import {
   createProjectConflictHandoffPayloadDigest,
   createProjectConflictHandoffReservationId,
@@ -54,6 +55,7 @@ export interface ProjectConflictActivatedHandoffRequest {
 export type ProjectConflictDirectSyncResult =
   | { status: 'applied'; confirmedProject?: Project }
   | { status: 'aborted' }
+  | { status: 'fence-pending' }
   | { status: 'conflict'; result: SyncRpcResult }
   | { status: 'partial'; skippedIds: string[] };
 
@@ -359,6 +361,9 @@ export class ProjectConflictDirectSyncService {
   }
 
   async execute(input: ProjectConflictDirectSyncRequest): Promise<ProjectConflictDirectSyncResult> {
+    // 整图写入：任何结构栅栏/unknown 都必须整体延后，不能只按本次 writePlan 子集判断。
+    const initialFence = this.structuralFenceStop(input);
+    if (initialFence) return initialFence;
     if (!this.isDirectSyncFenceCurrent(input)) return { status: 'aborted' };
 
     const projectResult = await this.syncRpcClient.upsertProject({
@@ -369,10 +374,14 @@ export class ProjectConflictDirectSyncService {
       abortSignal: input.abortSignal,
     });
     if (!this.isDirectSyncFenceCurrent(input)) return { status: 'aborted' };
+    const afterProjectFence = this.structuralFenceStop(input);
+    if (afterProjectFence) return afterProjectFence;
     if (!isApplied(projectResult)) return this.confirmConvergedDecision(input, projectResult, 'project', input.resolvedProject.id);
 
     const remoteTasks = new Map((input.remoteProject?.tasks ?? []).map(task => [task.id, task]));
     for (const task of [...input.resolvedProject.tasks].sort(byId)) {
+      const taskFence = this.structuralFenceStop(input);
+      if (taskFence) return taskFence;
       const result = await this.syncRpcClient.upsertTask({
         operationId: createProjectTaskUpsertOperationId(
           input.operationId, input.resolvedProject.id, task,
@@ -388,6 +397,8 @@ export class ProjectConflictDirectSyncService {
     }
 
     if (input.taskIdsToDelete.length > 0) {
+      const deleteFence = this.structuralFenceStop(input);
+      if (deleteFence) return deleteFence;
       const result = await this.syncRpcClient.deleteTasks({
         operationId: createProjectTaskDeleteBatchOperationId(
           input.operationId,
@@ -412,6 +423,8 @@ export class ProjectConflictDirectSyncService {
       (input.remoteProject?.connections ?? []).map(connection => [connection.id, connection]),
     );
     for (const connection of [...input.resolvedProject.connections].sort(byId)) {
+      const connectionFence = this.structuralFenceStop(input);
+      if (connectionFence) return connectionFence;
       const result = await this.syncRpcClient.upsertConnection({
         operationId: createProjectConnectionUpsertOperationId(
           input.operationId, input.resolvedProject.id, connection,
@@ -428,6 +441,17 @@ export class ProjectConflictDirectSyncService {
     return { status: 'applied' };
   }
 
+  /**
+   * 每个真实写入口之前重读结构栅栏。整图 direct sync 会 upsert 全部 task/connection，
+   * 因此任何非 clear（含 unknown）都必须整体延后；action/payload/operationId 保持不变，
+   * 交由调用方转回队列或已有 handoff 重试。
+   */
+  private structuralFenceStop(input: ProjectConflictDirectSyncRequest): ProjectConflictDirectSyncResult | null {
+    const gate = resolveStructuralQueueWriteGate(
+      this.actionQueue, input.resolvedProject.id, input.ownerUserId,
+    );
+    return isWholeProjectWriteFenced(gate) ? { status: 'fence-pending' } : null;
+  }
   private async confirmConvergedDecision(
     input: ProjectConflictDirectSyncRequest, result: SyncRpcResult,
     entityType: 'project' | 'task' | 'connection', entityId: string,

@@ -229,6 +229,7 @@ Pro 轨迹 `cbf9c3b7-8e85-402e-b217-bf93752177c3` 在 user 0 创建实例 `328`�
 - 主空间已安装 `app.nanoflow.widgetlab 0.1.2-lab / code 5`。拉取设备 `base.apk` 后，与签名源包的 SHA-256 `ed81dcf2db0b1b868c864fa8e33023fc6a8a1bf299bc24098d8a7669646d398d` 一致。包内没有 `INTERNET` 权限。既有 `app.nanoflow.twa` 实例 `326` 至 `330` 仍归属原 provider。
 - 可从 Launcher 小组件列表添加，或打开 `WidgetLayoutLabActivity` 使用「添加测试小组件」。HyperOS 的快捷入口受该应用自己的「权限管理 → 其他权限 → 桌面快捷方式」控制。拒绝时 Launcher 会记录 `add widget failed … has no permission`，即使 API 已接受启动请求。仅为布局包打开该权限后，新实例 `331` 已由 `dumpsys appwidget` 确认为 user 0 的 `app.nanoflow.widgetlab` 实例。
 - Pro 只读轨迹 `f8ba2553-6729-41be-88ee-4b231be71f07` 通过 5 项检查。本轮现场探测经辅助组件返回截图和 18 个界面节点；第二段实录读回 H.264、1280×852、4.59 秒。
+- 主空间再次通过 ADB 用户、辅助组件包和 ARTEMIS 探测核验。Pro 只读轨迹 `1b7d8fa0-8c05-4a57-9f5c-43f5906e221d` 完成一次桌面观察，检出 NanoFlow 布局样例与移除验收组件。当天历史业务链路以各实例对应的绑定和结算证据为准。
 
 复装时确认 user 为 `0`、设备已解锁且无人占用，发起安装后观察「继续安装」确认框。出现系统拦截或倒计时取消时，先保存页面和安装结果。需要现场操作时，处理平板上的安装确认或无障碍授权，再运行 `mobile_diagnose(probe_device=true)` 核对截图、层级和 `helper` 后端。
 
@@ -272,3 +273,38 @@ ffprobe -v error -select_streams v:0 `
 3. 本轮 `332` 已从 Launcher 移除。ADB 确认其余实例与验收 APK 仍在。设备记录了 `widget_instance_uninstall`，随后因它是该隔离安装的最后一个组件而记录 `widget_instance_uninstall_all`。Supabase 独立读回 `332` 仍为活动状态，代际为 `1`。当前验收 APK 的卸载链路止于本地，服务端结算仍待修复和复验。
 
 ARTEMIS Pro 轨迹 `7f00fd4c-3454-46e4-ad3d-0540e69fad00` 识别了组件，但菜单坐标偏移，停止后由 ADB 基于实时画面完成一次有效点击。录屏为 `D:/Tools/artemis-local/widgetgate-authenticated-20261212/widgetgate-332-removal-action.mp4`，`ffprobe` 读回 1280×852、749 帧、168.94 秒。
+
+### 2026-12-12 联网移除闭环
+
+隔离宿主的实例 `333` 创建、绑定后，在平板 Launcher 在线移除。服务端在点击后约 4.9 秒记录 `uninstalled_at`，Edge 返回 HTTP 200。实例 `326–331` 和测试设备绑定保留。该次验证使用与 PR #109 合并源码一致的隔离验收 APK，绑定经 USB 回环完成。
+
+原生卸载、云端结算和正式 TWA 回跳分别核验。验收时把移除前的 Launcher 实例号、原生日志时间与云端实例记录关联，防止把移除其他实例或单纯隐藏卡片计为成功。
+
+### 2026-12-12 离线移除、覆盖升级与重连
+
+- 主空间从 Launcher 的「安卓小部件」目录新建隔离实例 `335`，并以 ADB 核对 provider 与实例号。测试账号通过 USB 回环完成注册和回跳，随后桌面显示云端摘要。ARTEMIS Pro 从精选列表进入了系统目录，但未完成放置。确认代理已停止后，依据实时层级用 ADB 放置；系统读回只增加 `335`。录屏 `D:/Tools/artemis-local/widget-uninstall-reconnect-20261212/launcher-placement-confirmed.mp4` 为 22.72 秒 H.264。
+- 在旧包、无默认网络时移除 `335`。原生日志保留卸载操作，云端 `uninstalled_at` 仍为空，`326–331` 均仍在。覆盖安装同签名隔离候选 `0.1.2-reconnect-v2` 后，系统日志显示 HyperOS 拒绝该包因 `MY_PACKAGE_REPLACED` 广播后台启动。
+- 仅允许隔离包自启动，再次离线覆盖安装。Launcher 继续显示，包升级工作得到系统接收。真实网络恢复后，JobScheduler 显示 `CONNECTIVITY` 已满足和 10 秒退避，仍因 `Restricted due to: frozen` 延迟。临时将该包省电策略设为「无限制」后再读，仍为 frozen。设备证据记录到实际待办与系统调度，无需推测网络失败原因。
+- 打开隔离应用后，云端于 `01:06:15.816617Z` 结算 `335`，原生日志于 `01:06:18.287138Z` 确认同一操作。本轮验证待办跨升级留存、联网约束与前台恢复；这台 HyperOS 的后台自动结算仍受系统冻结影响。测试结束后将隔离包自启动和省电策略恢复到原值，Wi-Fi 已恢复。未对正式安装调整权限。
+
+### 2026-12-12 新版离线移除与周期刷新回收
+
+- 主空间在隔离版 `0.1.2-reconnect-v3`（源码 `31e23122`）新建并绑定实例 `337`。USB 回环收到原生回调，云端代际为 `1`，摘要请求返回 200 并显示。正式 TWA 回跳另行验收。
+- 断网时桌面保留缓存摘要。Launcher 于 `02:01:11Z` 移除 `337`，原生保留卸载待办，云端记录仍有效。Wi-Fi 于 `02:01:33Z` 验证连通。后台任务在观察时仍为 `RUNNING`，待办为 `processing`，所属进程当时未冻结。
+- 于 `02:07:07Z` 切回隔离应用。此后系统取消并重启同一 WorkSpec。云端于 `02:07:10.791004Z` 结算，原生于 `02:07:13Z` 记录确认。WorkManager 数据库读回 15 分钟周期任务为 `CANCELLED`，Launcher 仍保有 `326–331`。空跑任务和后台重连时延继续单独跟踪。
+- 验收录屏 `D:/Tools/artemis-local/widget-uninstall-terminal-31e23122/widget337-offline-reconnect.mp4`，H.264、1280×852、117.60 秒。验收后平板恢复 Wi-Fi、回到桌面，USB 回环已移除。
+
+
+### 2026-12-12 离线移除调度去重与前台补传
+
+- 主空间使用隔离候选 `0.1.2-reconnect-v4` 新建并绑定实例 `338`，云端代际为 `1`，桌面显示云端摘要。绑定首次刷新对同一实例发起两次摘要请求，已保留日志供修复和复验。
+- `03:04:37Z` 在默认网络不可用时从 Launcher 移除。WorkManager 只增加一个卸载 WorkSpec。凭据读取成功，首次 HTTP 从 `03:04:37.954Z` 持续到 `03:10:46.002Z` 并以 `SocketException` 结束。后台诊断读取到隔离 APK 的 UID 被 Android 标记为 `APP_BACKGROUND`，同 UID 的 DNS 与代理探测失败。ADB shell 走系统代理及无显式代理的探测均收到了 Edge HTTP 405，说明请求到达服务端。当前证据定位到后台连接及传输等待，具体 HTTP 阶段和 Clash 规则的影响仍待确认。
+- `03:24:57.649Z` 打开隔离应用，原操作再次执行。数据库于 `03:25:03.318Z` 确认移除。原生端收到 HTTP 200，于 `03:25:06.072Z` 确认同一操作。WorkSpec 读回 `SUCCEEDED`、两次尝试，15 分钟周期项为 `CANCELLED`，无新增的空跑卸载 WorkSpec。`326–331` 均保留。
+- 录屏 `D:/Tools/artemis-local/widget-uninstall-dedup-20261212/widget338-offline-reconnect.mp4` 为 174.53 秒 H.264。`widget338-settlement-events.txt` 与 `widget338-work-observation.txt` 在同一目录。Wi-Fi 已恢复，平板已回桌面，USB 回环和临时登录服务已移除。后台自动结算、正式 TWA 回跳及双设备时延尚待独立验收。
+
+### 2026-12-12 主空间 v5：首次刷新与离线移除
+
+- 主空间 `user 0` 的辅助组件 v1.2.0 可安装、启用和连接。ARTEMIS 5/5 必需检查通过，截图和层级实际经 `helper` 读取。若普通 PowerShell 的 ADB 5037 找不到设备，先确认 ARTEMIS 使用的服务端；这台机器是 `adb -P 5038 -s a472af56`，录屏进程可临时设置 `ADB_SERVER_SOCKET=tcp:127.0.0.1:5038`。不重启或替换另一 ADB 服务。
+- 隔离包 `app.nanoflow.widgetgate` `0.1.2-reconnect-v5` 装机 SHA-256 `63461e28cdc558702da350403fc316429b1be3e5c5e10b2d9511cae219f9b0bf`。Launcher 新建实例 `339`，USB 回环注册及原生回调成功；云端读回代际 `1`。首个摘要 HTTP 200 后，主空间显示缓存摘要。这只覆盖单实例，不等于并发回调或正式 TWA 成功。
+- 默认网络为 `none` 时在 Launcher 移除 `339`；原生 `04:46:24.156Z` 保留操作回执，离线云端读回仍活动。系统先于 `04:46:24.839Z` 冻结该包 UID，恢复 Wi-Fi 后等待到 `04:50:30Z` 仍未结算。`04:50:55.440Z` 从前台拉起隔离包，同一进程被解冻，原操作重放；服务端 `04:50:59.970875Z` 落卸载时间，原生 `04:51:00.599Z` 确认 HTTP 200 和本地清理。这个样本验证前台恢复与离线数据留存，未通过后台自动结算；也不证明 Clash 规则有误。
+- 证据位于 `D:/Tools/artemis-local/widget-uninstall-bound-20261212/`：`widget339-first-render.mp4`、`widget339-v5-offline-removal.mp4`、`widget339-v5-removal-events.log`、`widget339-v5-system-events.log`。离线移除录屏 H.264、1280×852、588 帧，覆盖移除与 Wi-Fi 恢复；前台结算较晚，由系统、原生日志及数据库读回证明。复测后实例 `326–331` 保留，Wi-Fi 恢复、平板回到 Launcher、临时 USB 回环与主机监听均已移除。

@@ -50,7 +50,7 @@ export function createTerminalConflictPipeline(batchSync: BatchSyncService, proj
     { provide: TaskSyncOperationsService, useValue: {} },
     { provide: ProjectDeleteCoordinatorService, useValue: {} },
     { provide: ProjectDataService, useValue: { loadFullProjectOptimized: vi.fn().mockResolvedValue(remoteProject ?? null) } },
-    { provide: ProjectStateService, useValue: { getProject: () => project } },
+    { provide: ProjectStateService, useValue: { getProject: () => project, getProjectWithCurrentData: () => project, hasAuthoritativeProjectCatalog: () => true } },
     { provide: AuthService, useValue: { currentUserId: () => 'user-a', captureAuthIdentityFence: () => 'fence-a' } },
     { provide: UserSessionService, useValue: { getCurrentSessionGeneration: () => 1, isSessionContextCurrent: () => true } },
     { provide: ConflictStorageService, useValue: evidence },

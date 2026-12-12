@@ -73,7 +73,14 @@ function createHarness(remote: Project) {
     { provide: BlackBoxSyncService, useValue: {} },
     { provide: ClockSyncService, useValue: { getEstimatedServerTime: () => new Date(DECISION) } },
     { provide: SyncRpcClientService, useValue: rpc },
-    { provide: ActionQueueService, useValue: {} },
+    {
+      provide: ActionQueueService,
+      useValue: {
+        // Normal baseline writes: explicit owner snapshot, no pending structural plan.
+        getProjectPendingWriteState: () => 'clear' as const,
+        getPendingActionsForProject: () => [],
+      },
+    },
     { provide: ConflictStorageService, useValue: {} },
     { provide: AuthService, useValue: { currentUserId: () => 'owner-a', captureAuthIdentityFence: () => 'fence-a' } },
     { provide: UserSessionService, useValue: { isSessionContextCurrent: () => true } },

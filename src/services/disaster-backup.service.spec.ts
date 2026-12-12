@@ -21,6 +21,8 @@ import {
 import { QueueBackupService } from './queue-backup.service';
 import { ToastService } from './toast.service';
 import { createMockDestroyRef } from '../test-setup.mocks';
+import type { RetryQueueItem } from '../app/core/services/sync/retry-queue.types';
+import { createRetryQueueServiceSpecHarness, resetRetryQueueServiceSpecEnvironment } from '../app/core/services/sync/retry-queue-service.spec-fixture';
 import { createOfflineCommandStore } from './sync/offline-command-store';
 import { OfflineSyncCommandCoordinator } from './sync/offline-sync-command-coordinator';
 import { ThemeService } from './theme.service';
@@ -549,6 +551,96 @@ describe('DisasterBackupService', () => {
     expect(serialized.localState?.deadLetters).toEqual(deadLetters);
   });
 
+  it('preserves a scoped-parked ordinary RetryQueue replay across unrelated settlement and active snapshots', async () => {
+    const owner = 'user-1';
+    const parkedId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const parkedTaskId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const parkedOperationId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const unrelatedId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    const unrelatedTaskId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+    const baseUpdatedAt = '2026-12-12T00:00:05.000Z';
+    const createdAt = Date.now() - 1000;
+    const parked: RetryQueueItem = {
+      id: parkedId,
+      type: 'task',
+      operation: 'delete',
+      data: { id: parkedTaskId, baseUpdatedAt },
+      projectId: 'project-parked',
+      retryCount: 2,
+      createdAt,
+      sourceUserId: owner,
+      operationId: parkedOperationId,
+      lastFailure: {
+        errorType: 'TimeoutError',
+        message: 'remote outcome unknown',
+        recordedAt: createdAt + 1,
+        remoteOutcome: 'unknown',
+      },
+    };
+    const unrelated: RetryQueueItem = {
+      ...parked,
+      id: unrelatedId,
+      projectId: 'project-unrelated',
+      data: { id: unrelatedTaskId, baseUpdatedAt },
+      retryCount: 1,
+      operationId: 'ffffffff-ffff-4fff-8fff-ffffffffffff',
+    };
+    const key = 'nanoflow.retry-queue';
+    localStorage.setItem(key, JSON.stringify({ version: 1, items: [parked, unrelated] }));
+
+    const service = createLocalBackupService();
+    const first = await service.buildLocalBlob([createProject()], {
+      autoBackupEnabled: false, autoBackupIntervalMs: 900000,
+    });
+    const firstItems = first.payload.localState?.retryQueue as RetryQueueItem[];
+    expect(firstItems).toHaveLength(2);
+    const firstParked = firstItems.find(item => item.id === parkedId);
+    expect(firstParked).toEqual(JSON.parse(JSON.stringify(parked)));
+    expect((JSON.parse(await first.blob.text()) as BackupData).localState?.retryQueue)
+      .toEqual(first.payload.localState?.retryQueue);
+
+    // Unrelated replay settlement removes only its durable row; the parked record stays byte-equivalent.
+    localStorage.setItem(key, JSON.stringify({ version: 1, items: [parked] }));
+    const settledItems = (JSON.parse(localStorage.getItem(key) ?? '') as { items: RetryQueueItem[] }).items;
+    expect(settledItems).toEqual([JSON.parse(JSON.stringify(parked))]);
+
+    // Active snapshots before/after settlement must export the same parked record.
+    const second = await service.buildLocalBlob([createProject()], {
+      autoBackupEnabled: false, autoBackupIntervalMs: 900000,
+    });
+    const secondItems = second.payload.localState?.retryQueue as RetryQueueItem[];
+    expect(secondItems).toEqual([JSON.parse(JSON.stringify(parked))]);
+    expect(secondItems[0]).toEqual(firstParked);
+    expect((JSON.parse(await second.blob.text()) as BackupData).localState?.retryQueue)
+      .toEqual(secondItems);
+
+    // Restore must preserve the original payload, IDs, CAS baseline and retry metadata.
+    const harness = createRetryQueueServiceSpecHarness({ clearLocalStorage: false });
+    harness.authServiceMock.currentUserId.mockReturnValue(owner);
+    try {
+      const restoredCount = await (harness.service as unknown as {
+        restoreFromBackupItems(
+          items: unknown[],
+          ownerUserId: string,
+          policy: { validationNow: number; terminalEvidence: 'forbid' },
+        ): Promise<number>;
+      }).restoreFromBackupItems(secondItems, owner, {
+        validationNow: Date.now(),
+        terminalEvidence: 'forbid',
+      });
+      expect(restoredCount).toBe(1);
+      expect(harness.service.getItems()).toEqual([JSON.parse(JSON.stringify(parked))]);
+      expect(harness.service.getItems()[0]).toMatchObject({
+        id: parkedId,
+        operationId: parkedOperationId,
+        retryCount: 2,
+        data: { id: parkedTaskId, baseUpdatedAt },
+      });
+    } finally {
+      await harness.teardown();
+      resetRetryQueueServiceSpecEnvironment();
+    }
+  });
   it('safety package retains review-only evidence without replaying or consuming it', async () => {
     const key = 'nanoflow.retry-queue.legacy-review.user-1';
     const review = [{

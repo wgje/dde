@@ -299,3 +299,9 @@ The recovery confirmation checks the same operation again before writing. If a c
 ### Owner-tenured projection pull and local reconciliation
 
 The projection pull captures the authenticated owner and local generation. It checks the generation after the response and again inside the same IndexedDB readwrite transaction that checks and installs the projection. Compatibility requests to the legacy projection RPC use the same owner's session for that request; an expired legacy request cannot retry with a different session. Missing legacy restore metadata retains the stored restore frontier. An offline command whose local projection preimage changed rereads it and recomputes the command before writing the command, projection, audit and conflict evidence together. The LocalStorage fallback uses a single synchronous envelope read/check/write in the current tab. IndexedDB, the primary path, provides transaction isolation across connections.
+
+### Concurrent writes during task structure settlement
+
+Keep-children and restore operations protect the tasks and saved connections in their queued write set until settlement. Project mirrors, ordinary entity replays and conflict handoffs check that set before remote writes. A batch can still send unrelated entities. A whole-project conflict handoff waits while any protected member is pending or the owner queue cannot be verified.
+
+A frozen project update waits for authoritative local hydration before reconciling stale structure. The original queued payload and delete baselines remain available for export and inspection. A changed replay payload gets a stable derived operation ID. A stale upsert cannot create a new delete intent.

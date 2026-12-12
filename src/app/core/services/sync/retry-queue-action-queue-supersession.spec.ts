@@ -32,7 +32,7 @@ import {
 } from './retry-queue-operation-id-replay.spec-helpers';
 import type { RetryQueueItem } from './retry-queue.types';
 import { createTask } from './retry-queue-test-data.spec-helpers';
-import { createRetryQueueServiceSpecHarness } from './retry-queue-service.spec-fixture';
+import { createRetryQueueServiceSpecHarness, type RetryQueueServiceSpecHarness } from './retry-queue-service.spec-fixture';
 
 const OWNER = 'owner-a';
 const ENTITY_ID = '10000000-0000-4000-8000-000000000001';
@@ -41,6 +41,9 @@ const ACTION_OPERATION_ID = '10000000-0000-4000-8000-000000000003';
 const RETRY_ID = '10000000-0000-4000-8000-000000000004';
 const RETRY_OPERATION_ID = '10000000-0000-4000-8000-000000000005';
 const TOKEN = '10000000-0000-4000-8000-000000000006';
+const MEMBER_TASK_ID = '10000000-0000-4000-8000-000000000011';
+const OTHER_TASK_ID = '10000000-0000-4000-8000-000000000012';
+const MANIFEST_CONNECTION_ID = '10000000-0000-4000-8000-000000000013';
 
 function reservation(): RetryQueueSupersessionReservation {
   return {
@@ -85,6 +88,80 @@ function action(): QueuedAction {
     retryCount: 0,
     retryQueueSupersessions: [reservation()],
   };
+}
+
+function structuralKeepChildrenAction(overrides: {
+  owner?: string | null;
+  projectId?: string;
+  memberTaskId?: string;
+  keepChildren?: unknown;
+} = {}): QueuedAction {
+  const projectId = overrides.projectId ?? 'project-a';
+  return {
+    id: '10000000-0000-4000-8000-000000000014',
+    operationId: '10000000-0000-4000-8000-000000000015',
+    type: 'delete',
+    entityType: 'task',
+    entityId: '10000000-0000-4000-8000-000000000016',
+    payload: {
+      taskId: '10000000-0000-4000-8000-000000000016',
+      projectId,
+      sourceUserId: overrides.owner === undefined ? OWNER : overrides.owner ?? undefined,
+      structureKeepChildren: overrides.keepChildren ?? {
+        version: 1,
+        kind: 'keep-children',
+        projectId,
+        deletedTaskId: '10000000-0000-4000-8000-000000000016',
+        members: [{ taskId: overrides.memberTaskId ?? MEMBER_TASK_ID, pre: {}, post: {} }],
+        connectionIds: [MANIFEST_CONNECTION_ID],
+      },
+    },
+  } as unknown as QueuedAction;
+}
+
+function untaggedTaskItem(taskId = MEMBER_TASK_ID, projectId = 'project-a'): RetryQueueItem {
+  return {
+    id: '10000000-0000-4000-8000-000000000017',
+    type: 'task',
+    operation: 'upsert',
+    data: { id: taskId } as RetryQueueItem['data'],
+    projectId,
+    retryCount: 0,
+    createdAt: 1,
+    sourceUserId: OWNER,
+    operationId: '10000000-0000-4000-8000-000000000018',
+  };
+}
+
+function untaggedConnectionItem(connectionId = MANIFEST_CONNECTION_ID): RetryQueueItem {
+  return {
+    id: '10000000-0000-4000-8000-000000000020',
+    type: 'connection',
+    operation: 'upsert',
+    data: { id: connectionId } as RetryQueueItem['data'],
+    projectId: 'project-a',
+    retryCount: 0,
+    createdAt: 1,
+    sourceUserId: OWNER,
+    operationId: '10000000-0000-4000-8000-000000000021',
+  };
+}
+
+function enableSupersessionHarness(harness: RetryQueueServiceSpecHarness): void {
+  harness.setOnline(true);
+  harness.authServiceMock.currentUserId.mockReturnValue(OWNER);
+  harness.syncWriterLeaseMock.isFeatureEnabled.mockReturnValue(true);
+  harness.syncWriterLeaseMock.requestLease.mockResolvedValue({
+    tabId: 'tab-test',
+    lockName: 'nanoflow-sync:test:owner-a:__global__',
+    mode: 'idb-lease' as const,
+    signal: new AbortController().signal,
+    release: vi.fn(async () => undefined),
+  });
+  vi.spyOn(
+    harness.service as unknown as { saveToStorageImmediate(): Promise<boolean> },
+    'saveToStorageImmediate',
+  ).mockResolvedValue(true);
 }
 
 async function createLoadedRetryQueueHarness(clearLocalStorage = true) {
@@ -498,6 +575,309 @@ describe('RetryQueue / ActionQueue supersession boundary', () => {
       await harness.teardown();
       vi.unstubAllGlobals();
     }
+  });
+  it('defers an untagged member task while its keep-children plan is durable', async () => {
+    const clearOrphans = vi.fn().mockResolvedValue(true);
+    const controller = new RetryQueueActionQueueSupersessionController({
+      getBridge: () => createRetryQueueActionQueueSupersessionBridge(OWNER, [structuralKeepChildrenAction()]),
+      clearOrphanReservations: clearOrphans,
+    });
+
+    await expect(controller.beforeReplay(untaggedTaskItem(), createSupersessionLease()))
+      .resolves.toBe('defer-entity');
+    await expect(controller.beforeReplay(untaggedTaskItem(OTHER_TASK_ID), createSupersessionLease()))
+      .resolves.toBe('proceed');
+    await expect(controller.beforeReplay(untaggedTaskItem(MEMBER_TASK_ID, 'project-b'), createSupersessionLease()))
+      .resolves.toBe('proceed');
+    expect(clearOrphans).not.toHaveBeenCalled();
+  });
+
+  it('defers a manifest connection replay and leaves foreign owners alone', async () => {
+    const foreignOwnerController = new RetryQueueActionQueueSupersessionController({
+      getBridge: () => createRetryQueueActionQueueSupersessionBridge(
+        OWNER,
+        [structuralKeepChildrenAction({ owner: 'owner-b' })],
+      ),
+      clearOrphanReservations: vi.fn().mockResolvedValue(true),
+    });
+    const controller = new RetryQueueActionQueueSupersessionController({
+      getBridge: () => createRetryQueueActionQueueSupersessionBridge(OWNER, [structuralKeepChildrenAction()]),
+      clearOrphanReservations: vi.fn().mockResolvedValue(true),
+    });
+
+    await expect(controller.beforeReplay(untaggedConnectionItem(), createSupersessionLease()))
+      .resolves.toBe('defer-entity');
+    await expect(controller.beforeReplay(untaggedConnectionItem('connection-other'), createSupersessionLease()))
+      .resolves.toBe('proceed');
+    await expect(foreignOwnerController.beforeReplay(untaggedConnectionItem(), createSupersessionLease()))
+      .resolves.toBe('proceed');
+  });
+
+  it('defers a fenced successor before clearing its orphan reservation', async () => {
+    const clearOrphans = vi.fn().mockResolvedValue(true);
+    const controller = new RetryQueueActionQueueSupersessionController({
+      getBridge: () => createRetryQueueActionQueueSupersessionBridge(OWNER, [
+        structuralKeepChildrenAction({ memberTaskId: ENTITY_ID }),
+      ]),
+      clearOrphanReservations: clearOrphans,
+    });
+    const successor = {
+      ...retryItem(),
+      id: '10000000-0000-4000-8000-000000000008',
+      operationId: '10000000-0000-4000-8000-000000000007',
+    };
+
+    await expect(controller.beforeReplay(successor, createSupersessionLease())).resolves.toBe('defer-entity');
+    expect(clearOrphans).not.toHaveBeenCalled();
+  });
+
+  it('parks a task replay without project receipt as an entity fence', async () => {
+    const item = untaggedTaskItem();
+    delete item.projectId;
+    const controller = new RetryQueueActionQueueSupersessionController({
+      getBridge: () => createRetryQueueActionQueueSupersessionBridge(OWNER, []),
+      clearOrphanReservations: vi.fn().mockResolvedValue(true),
+    });
+
+    await expect(controller.beforeReplay(item, createSupersessionLease())).resolves.toBe('defer-entity');
+  });
+
+  it('re-checks the structural fence after an awaited unknown-outcome reconciliation', async () => {
+    const harness = createRetryQueueServiceSpecHarness();
+    try {
+      harness.setOnline(true);
+      harness.authServiceMock.currentUserId.mockReturnValue(OWNER);
+      harness.syncWriterLeaseMock.isFeatureEnabled.mockReturnValue(true);
+      harness.syncWriterLeaseMock.requestLease.mockResolvedValue({
+        tabId: 'tab-test',
+        lockName: 'nanoflow-sync:test:owner-a:__global__',
+        mode: 'idb-lease' as const,
+        signal: new AbortController().signal,
+        release: vi.fn(async () => undefined),
+      });
+      vi.spyOn(
+        harness.service as unknown as { saveToStorageImmediate(): Promise<boolean> },
+        'saveToStorageImmediate',
+      ).mockResolvedValue(true);
+
+      const task = createTask('fence-after-reconcile');
+      let fenceVisible = false;
+      const bridge = createRetryQueueActionQueueSupersessionBridge(OWNER, []);
+      bridge.restoreQueueSnapshot = vi.fn(async () => ({
+        recordFound: true,
+        actions: fenceVisible ? [structuralKeepChildrenAction({ memberTaskId: task.id })] : [],
+        savedAt: 'now',
+      }));
+      harness.service.configureActionQueueSupersessionBridge(bridge);
+      harness.handler.reconcileUnknownOutcome = vi.fn(async () => {
+        fenceVisible = true;
+        return 'replay' as const;
+      });
+      harness.service.add(
+        'task',
+        'upsert',
+        task,
+        'project-a',
+        OWNER,
+        undefined,
+        'task_full_upsert',
+        undefined,
+        '10000000-0000-4000-8000-000000000019',
+        { errorType: 'TimeoutError', message: 'timeout', remoteOutcome: 'unknown', recordedAt: 1 },
+      );
+
+      await harness.service.processQueueSlice({ maxItems: 1, maxDurationMs: 1000 });
+
+      expect(harness.handler.reconcileUnknownOutcome).toHaveBeenCalledTimes(1);
+      expect(harness.handler.pushTask).not.toHaveBeenCalled();
+      expect(harness.service.getItems()).toEqual([
+        expect.objectContaining({ data: expect.objectContaining({ id: task.id }), retryCount: 0 }),
+      ]);
+    } finally {
+      await harness.teardown();
+      vi.restoreAllMocks();
+    }
+  });
+  it('defers an entity covered by a legacy owner-less structural plan', async () => {
+    const controller = new RetryQueueActionQueueSupersessionController({
+      getBridge: () => createRetryQueueActionQueueSupersessionBridge(OWNER, [
+        structuralKeepChildrenAction({ owner: null }),
+      ]),
+      clearOrphanReservations: vi.fn().mockResolvedValue(true),
+    });
+
+    await expect(controller.beforeReplay(untaggedTaskItem(MEMBER_TASK_ID), createSupersessionLease()))
+      .resolves.toBe('defer-entity');
+    await expect(controller.beforeReplay(untaggedTaskItem(OTHER_TASK_ID), createSupersessionLease()))
+      .resolves.toBe('proceed');
+  });
+
+  it('fails closed when an owner-less structural plan cannot be enumerated', async () => {
+    const controller = new RetryQueueActionQueueSupersessionController({
+      getBridge: () => createRetryQueueActionQueueSupersessionBridge(OWNER, [
+        structuralKeepChildrenAction({ owner: null, keepChildren: 'corrupt' }),
+      ]),
+      clearOrphanReservations: vi.fn().mockResolvedValue(true),
+    });
+
+    await expect(controller.beforeReplay(untaggedTaskItem(OTHER_TASK_ID), createSupersessionLease()))
+      .resolves.toBe('defer-project');
+  });
+
+  it('uses the plan scope when the envelope receipt is unusable', async () => {
+    for (const envelopeProjectId of [undefined, null, '', '   ', 42, {}]) {
+      const action = structuralKeepChildrenAction();
+      const payload = {
+        ...(action.payload as unknown as Record<string, unknown>),
+        projectId: envelopeProjectId,
+      };
+      const controller = new RetryQueueActionQueueSupersessionController({
+        getBridge: () => createRetryQueueActionQueueSupersessionBridge(OWNER, [
+          { ...action, payload } as unknown as QueuedAction,
+        ]),
+        clearOrphanReservations: vi.fn().mockResolvedValue(true),
+      });
+
+      await expect(controller.beforeReplay(untaggedTaskItem(MEMBER_TASK_ID, 'project-a'), createSupersessionLease()))
+        .resolves.toBe('defer-entity');
+      await expect(controller.beforeReplay(untaggedTaskItem(OTHER_TASK_ID, 'project-a'), createSupersessionLease()))
+        .resolves.toBe('proceed');
+      await expect(controller.beforeReplay(untaggedTaskItem(OTHER_TASK_ID, 'project-b'), createSupersessionLease()))
+        .resolves.toBe('proceed');
+    }
+  });
+
+  it('parks every project when no structural scope is provable', async () => {
+    const action = structuralKeepChildrenAction({ projectId: '' });
+    const controller = new RetryQueueActionQueueSupersessionController({
+      getBridge: () => createRetryQueueActionQueueSupersessionBridge(OWNER, [action]),
+      clearOrphanReservations: vi.fn().mockResolvedValue(true),
+    });
+
+    for (const projectId of ['project-a', 'project-b']) {
+      await expect(controller.beforeReplay(untaggedTaskItem(OTHER_TASK_ID, projectId), createSupersessionLease()))
+        .resolves.toBe('defer-project');
+    }
+  });
+  it('drains unrelated entities while a known entity fence parks only its item', async () => {
+    const harness = createRetryQueueServiceSpecHarness();
+    try {
+      enableSupersessionHarness(harness);
+      const fenced = createTask('fenced-entity');
+      const unrelated = createTask('unrelated-entity');
+      const bridge = createRetryQueueActionQueueSupersessionBridge(OWNER, [
+        structuralKeepChildrenAction({ memberTaskId: fenced.id }),
+      ]);
+      harness.service.configureActionQueueSupersessionBridge(bridge);
+      harness.service.add('task', 'upsert', fenced, 'project-a', OWNER, undefined, 'task_full_upsert', undefined,
+        '10000000-0000-4000-8000-000000000022');
+      harness.service.add('task', 'upsert', unrelated, 'project-a', OWNER, undefined, 'task_full_upsert', undefined,
+        '10000000-0000-4000-8000-000000000023');
+
+      const slice = await harness.service.processQueueSlice({ maxItems: 10, maxDurationMs: 1000 });
+
+      expect(harness.handler.pushTask).toHaveBeenCalledTimes(1);
+      expect(harness.handler.pushTask).toHaveBeenCalledWith(
+        expect.objectContaining({ id: unrelated.id }),
+        'project-a', OWNER, 'task_full_upsert', '10000000-0000-4000-8000-000000000023',
+      );
+      expect(harness.service.getItems()).toEqual([
+        expect.objectContaining({ data: expect.objectContaining({ id: fenced.id }), retryCount: 0 }),
+      ]);
+      expect(slice.completed).toBe(false);
+
+      bridge.restoreQueueSnapshot = vi.fn(async () => ({ recordFound: true, actions: [], savedAt: 'now' }));
+      await harness.service.processQueueSlice({ maxItems: 10, maxDurationMs: 1000 });
+
+      expect(harness.handler.pushTask).toHaveBeenCalledTimes(2);
+      expect(harness.handler.pushTask).toHaveBeenLastCalledWith(
+        expect.objectContaining({ id: fenced.id }),
+        'project-a', OWNER, 'task_full_upsert', '10000000-0000-4000-8000-000000000022',
+      );
+      expect(harness.service.getItems()).toEqual([]);
+    } finally {
+      await harness.teardown();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('parks an ambiguous project without starving another project', async () => {
+    const harness = createRetryQueueServiceSpecHarness();
+    try {
+      enableSupersessionHarness(harness);
+      const blocked = createTask('ambiguous-project-task');
+      const sibling = createTask('ambiguous-project-sibling');
+      const other = createTask('other-project-task');
+      const bridge = createRetryQueueActionQueueSupersessionBridge(OWNER, [
+        structuralKeepChildrenAction({ projectId: 'project-a', keepChildren: 'corrupt' }),
+      ]);
+      harness.service.configureActionQueueSupersessionBridge(bridge);
+      harness.service.add('task', 'upsert', blocked, 'project-a', OWNER, undefined, 'task_full_upsert', undefined,
+        '10000000-0000-4000-8000-000000000024');
+      harness.service.add('task', 'upsert', sibling, 'project-a', OWNER, undefined, 'task_full_upsert', undefined,
+        '10000000-0000-4000-8000-000000000025');
+      harness.service.add('task', 'upsert', other, 'project-b', OWNER, undefined, 'task_full_upsert', undefined,
+        '10000000-0000-4000-8000-000000000026');
+
+      await harness.service.processQueueSlice({ maxItems: 10, maxDurationMs: 1000 });
+
+      expect(harness.handler.pushTask).toHaveBeenCalledTimes(1);
+      expect(harness.handler.pushTask).toHaveBeenCalledWith(
+        expect.objectContaining({ id: other.id }),
+        'project-b', OWNER, 'task_full_upsert', '10000000-0000-4000-8000-000000000026',
+      );
+      expect(harness.service.getItems().map(item => item.data.id)).toEqual([blocked.id, sibling.id]);
+
+      bridge.restoreQueueSnapshot = vi.fn(async () => ({ recordFound: true, actions: [], savedAt: 'now' }));
+      await harness.service.processQueueSlice({ maxItems: 10, maxDurationMs: 1000 });
+
+      expect(harness.handler.pushTask).toHaveBeenCalledTimes(3);
+      expect(harness.service.getItems()).toEqual([]);
+    } finally {
+      await harness.teardown();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('keeps the whole-slice stop when the global supersession gate is unavailable', async () => {
+    const harness = createRetryQueueServiceSpecHarness();
+    try {
+      harness.setOnline(true);
+      harness.authServiceMock.currentUserId.mockReturnValue(OWNER);
+      harness.syncWriterLeaseMock.isFeatureEnabled.mockReturnValue(false);
+      harness.service.configureActionQueueSupersessionBridge(
+        createRetryQueueActionQueueSupersessionBridge(OWNER, []),
+      );
+      harness.service.add('task', 'upsert', createTask('global-gate-a'), 'project-a', OWNER,
+        undefined, 'task_full_upsert', undefined, '10000000-0000-4000-8000-000000000027');
+      harness.service.add('task', 'upsert', createTask('global-gate-b'), 'project-b', OWNER,
+        undefined, 'task_full_upsert', undefined, '10000000-0000-4000-8000-000000000028');
+
+      const slice = await harness.service.processQueueSlice({ maxItems: 10, maxDurationMs: 1000 });
+
+      expect(harness.handler.pushTask).not.toHaveBeenCalled();
+      expect(harness.service.getItems()).toHaveLength(2);
+      expect(slice.completed).toBe(false);
+    } finally {
+      await harness.teardown();
+      vi.restoreAllMocks();
+    }
+  });
+  it('parks both observed scopes when the structural envelope and plan project disagree', async () => {
+    const action = structuralKeepChildrenAction();
+    const payload = action.payload as unknown as Record<string, unknown>;
+    (payload.structureKeepChildren as Record<string, unknown>).projectId = 'project-b';
+    const controller = new RetryQueueActionQueueSupersessionController({
+      getBridge: () => createRetryQueueActionQueueSupersessionBridge(OWNER, [action]),
+      clearOrphanReservations: vi.fn().mockResolvedValue(true),
+    });
+
+    await expect(controller.beforeReplay(untaggedTaskItem(MEMBER_TASK_ID, 'project-a'), createSupersessionLease()))
+      .resolves.toBe('defer-entity');
+    await expect(controller.beforeReplay(untaggedTaskItem(MEMBER_TASK_ID, 'project-b'), createSupersessionLease()))
+      .resolves.toBe('defer-entity');
+    await expect(controller.beforeReplay(untaggedTaskItem(MEMBER_TASK_ID, 'project-c'), createSupersessionLease()))
+      .resolves.toBe('proceed');
   });
 });
 
