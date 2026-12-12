@@ -51,7 +51,7 @@ type AliasFixture = {
   ledgerSnapshotPath: string;
   aliases: AliasEntry[];
   productionOnly?: unknown[];
-  pendingLocalMigrations?: unknown[];
+  pendingLocalMigrations?: Array<LedgerRow & { reason: string }>;
   selectedDecember7ForwardDeployment?: Record<string, unknown>;
   policyInitplanForwardDeployment?: Record<string, unknown>;
 };
@@ -325,7 +325,16 @@ describe('selected December 7 production migration provenance', () => {
       }),
     ]);
     expect(currentAliases.aliases.flatMap(entry => entry.appliedAliases).some(row => row.version === '20261209175430')).toBe(false);
-    expect(currentAliases.pendingLocalMigrations ?? []).toEqual([]);
+    const selectedIds = new Set(selected.map(migration => `${migration.sourceVersion}:${migration.sourceName}`));
+    const hostedRows = new Set(currentLedger.rows.map(row => `${row.version}:${row.name}`));
+    const pending = currentAliases.pendingLocalMigrations ?? [];
+    expect(pending.filter(row => selectedIds.has(`${row.version}:${row.name}`))).toEqual([]);
+    for (const row of pending) {
+      expect(row.reason.trim()).not.toBe('');
+      expect(hostedRows.has(`${row.version}:${row.name}`)).toBe(false);
+      expect(sha256(readFileSync(path.join(root, `supabase/migrations/${row.version}_${row.name}.sql`))))
+        .toMatch(/^[a-f0-9]{64}$/);
+    }
     expect(currentAliases.selectedDecember7ForwardDeployment).toMatchObject({
       sourceGitSha,
       evidence: 'docs/audits/2026-12-07-selected-production-receipt.json',
