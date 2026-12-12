@@ -734,10 +734,11 @@ class NanoflowWidgetRepository(private val context: Context) {
     publish: () -> Unit,
   ): Boolean = ticket.commitIfCurrent { runCatching(publish) }
 
-  internal fun refreshInstalledWidgets() = flow {
+  internal fun refreshInstalledWidgets(excludedAppWidgetId: Int? = null) = flow {
     val appWidgetManager = AppWidgetManager.getInstance(context)
     val componentName = ComponentName(context, NanoflowWidgetReceiver::class.java)
     for (appWidgetId in appWidgetManager.getAppWidgetIds(componentName)) {
+      if (appWidgetId == excludedAppWidgetId) continue
       refreshWidget(appWidgetId)?.let { emit(it) }
     }
   }

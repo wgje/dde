@@ -317,7 +317,8 @@ internal object NanoflowWidgetBootstrapProcessCoordinator {
   }
 
   private fun createCoordinator(context: Context): NanoflowWidgetBootstrapCoordinator<Uri?> {
-    val repository = NanoflowWidgetRepository(context)
+    val appContext = context.applicationContext
+    val repository = NanoflowWidgetRepository(appContext)
     return NanoflowWidgetBootstrapCoordinator(
       fingerprint = ::bootstrapRequestFingerprint,
       reportFailure = { failure ->
@@ -330,7 +331,15 @@ internal object NanoflowWidgetBootstrapProcessCoordinator {
           ),
         )
       },
-      consume = repository::consumeBootstrapUri,
+      consume = { uri ->
+        val consumption = repository.consumeBootstrapUri(uri)
+        // The binding is committed before delivery, so schedule the first refresh here instead
+        // of in the Activity; an Activity/process death must not drop it.
+        if (consumption.accepted) {
+          NanoflowWidgetTargetedRefresh.enqueueAcceptedBootstrapRefresh(appContext, consumption.appWidgetId)
+        }
+        consumption
+      },
     )
   }
 

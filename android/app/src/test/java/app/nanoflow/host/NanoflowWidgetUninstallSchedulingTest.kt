@@ -93,10 +93,10 @@ class NanoflowWidgetUninstallSchedulingTest {
         outbox.put(intent(host = 402))
         NanoflowWidgetUninstallWorker.enqueue(context)
 
-        // A single drain reads every open intent, so scheduling twice must not drop either one.
+        // A single drain reads every open intent, so two distinct captures append two nodes.
         assertEquals(setOf(401, 402), outbox.read().map { it.appWidgetId }.toSet())
         val work = infos(context)
-        assertTrue(work.isNotEmpty())
+        assertEquals(2, work.size)
         assertTrue(work.all { it.constraints.requiredNetworkType == NetworkType.CONNECTED })
     }
 
@@ -215,12 +215,42 @@ class NanoflowWidgetUninstallSchedulingTest {
   }
 
   @Test
-  fun `recovery arms the durable intent when no work exists`() = withWorkManager { context ->
-    NanoflowWidgetUninstallWorker.recoverDurably(context)
+  fun `recovery arms a persisted intent when no work exists`() = withWorkManager { context ->
+    NanoflowWidgetUninstallOutbox(context).put(intent(host = 504))
+
+    assertTrue(NanoflowWidgetUninstallRecovery.resumeIfNeeded(context))
 
     val queued = infos(context).single()
     assertEquals(WorkInfo.State.ENQUEUED, queued.state)
     assertEquals(NetworkType.CONNECTED, queued.constraints.requiredNetworkType)
+    assertEquals(504, NanoflowWidgetUninstallOutbox(context).read().single().appWidgetId)
+  }
+
+  @Test
+  fun `keep recovery and a later capture append to one chain`() = withWorkManager { context ->
+    val outbox = NanoflowWidgetUninstallOutbox(context)
+    assertTrue(outbox.put(intent(host = 404)))
+    assertTrue(NanoflowWidgetUninstallRecovery.resumeIfNeeded(context))
+
+    assertTrue(outbox.put(intent(host = 405)))
+    NanoflowWidgetUninstallWorker.enqueue(context)
+
+    assertEquals(2, infos(context).size)
+    assertEquals(setOf(404, 405), outbox.read().map { it.appWidgetId }.toSet())
+  }
+
+  @Test
+  fun `keep recovery does not append after capture appends to a queued chain`() = withWorkManager { context ->
+    val outbox = NanoflowWidgetUninstallOutbox(context)
+    assertTrue(outbox.put(intent(host = 406)))
+    NanoflowWidgetUninstallWorker.enqueue(context)
+    assertTrue(outbox.put(intent(host = 407)))
+    NanoflowWidgetUninstallWorker.enqueue(context)
+
+    repeat(3) { NanoflowWidgetUninstallWorker.recoverDurably(context) }
+
+    assertEquals(2, infos(context).size)
+    assertEquals(setOf(406, 407), outbox.read().map { it.appWidgetId }.toSet())
   }
 
   @Test

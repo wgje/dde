@@ -176,9 +176,10 @@ class NanoflowWidgetRefreshWorker(
     NanoflowWidgetUninstallRecovery.resumeIfNeeded(applicationContext)
     NanoflowWidgetTelemetry.info("widget_refresh_started", mapOf("reason" to reason))
 
-    val outcome = NanoflowWidgetRefreshOrchestrator(
+    val bootstrapSweep = NanoflowWidgetBootstrapSweepState()
+    val orchestrator = NanoflowWidgetRefreshOrchestrator(
       refresh = {
-        NanoflowWidgetTargetedRefresh.refreshFlow(inputData, applicationContext, appWidgetManager, repository, reason)
+        NanoflowWidgetTargetedRefresh.refreshFlow(inputData, applicationContext, appWidgetManager, repository, reason, bootstrapSweep)
       },
       render = { ticket ->
         val applied = NanoflowWidgetReceiver.renderAndApplyWidget(
@@ -207,8 +208,8 @@ class NanoflowWidgetRefreshWorker(
           error,
         )
       },
-    ).run()
-    return if (outcome == NanoflowWidgetRefreshOutcome.SUCCESS) Result.success() else Result.retry()
+    )
+    return bootstrapSweep.settleOrRelease { orchestrator.run() }
   }
 
   private suspend fun ensureFcmTokenPersisted(context: Context) {

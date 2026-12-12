@@ -1,8 +1,11 @@
 package app.nanoflow.host
 
+import java.nio.file.Files
+import java.nio.file.Path
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class NanoflowWidgetUninstallTransportTest {
   @Test
@@ -61,6 +64,24 @@ class NanoflowWidgetUninstallTransportTest {
       NanoflowWidgetUninstallRemoteResult.Terminal("DEVICE_REVOKED", 401),
       classifyUninstallResponse(401, """{"ok":false,"code":"DEVICE_REVOKED"}"""),
     )
+  }
+
+  @Test
+  fun `transport has validated-network preflight and bounded blocking bridge`() {
+    val source = listOf(
+      "src/main/java/app/nanoflow/host/NanoflowWidgetUninstallTransport.kt",
+      "app/src/main/java/app/nanoflow/host/NanoflowWidgetUninstallTransport.kt",
+      "android/app/src/main/java/app/nanoflow/host/NanoflowWidgetUninstallTransport.kt",
+      "src/main/java/app/nanoflow/host/NanoflowWidgetUninstallNetwork.kt",
+      "app/src/main/java/app/nanoflow/host/NanoflowWidgetUninstallNetwork.kt",
+      "android/app/src/main/java/app/nanoflow/host/NanoflowWidgetUninstallNetwork.kt",
+    ).map(Path::of).filter(Files::exists).joinToString("\n") { it.toFile().readText() }
+
+    assertTrue(source.contains("NETWORK_UNAVAILABLE"))
+    assertTrue(source.contains("NET_CAPABILITY_VALIDATED"))
+    assertTrue(source.contains("ThreadPoolExecutor"))
+    assertTrue(source.contains("SynchronousQueue"))
+    assertTrue(source.contains("future.get("))
   }
 
   @Test

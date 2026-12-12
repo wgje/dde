@@ -5,6 +5,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.os.Bundle
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -188,31 +189,60 @@ internal object NanoflowWidgetLifecycleCallbackProcessCoordinator {
     val appContext = context.applicationContext
     coordinator.submit(
       work = {
+        val attempts = mutableListOf<DeletedWidgetAttempt>()
         var allDeleted = true
+        var capturedNewIntent = false
         appWidgetIds.forEach { widgetId ->
-          if (!processDeleted(appContext, widgetId)) allDeleted = false
-        }
-        // The enqueue-time hint can be stale. Only a fresh serialized read may authorize a
-        // whole-state clear, and a failed per-widget retirement must never fall back to one.
-        val installedNow = installedWidgetIds(appContext)
-        if (allDeleted && installedNow.isEmpty()) {
-          var allowedToClearAll = false
-          attempt {
-            val store = lifecycleStore(appContext)
-            allowedToClearAll = prepareKnownUninstalls(appContext, store)
-            if (allowedToClearAll) {
-              store.clearAllWidgetState(clearPendingPushToken = true) {
-                installedWidgetIds(appContext).isNotEmpty()
-              }
+          val attempt = captureDeleted(appContext, widgetId)
+          if (attempt == null) {
+            allDeleted = false
+          } else {
+            if (attempt.captured) capturedNewIntent = true
+            if (attempt.blocked) {
+              allDeleted = false
+            } else {
+              attempts += attempt
             }
           }
-          if (allowedToClearAll) attempt { enqueueUninstallWorker(appContext) }
+        }
+
+        // Capture any missed incarnation before retirement clears the binding. This still happens
+        // before the single batch append, so one Worker sees every intent captured by this callback.
+        val installedNow = installedWidgetIds(appContext)
+        var allowedToClearAll = false
+        if (allDeleted && installedNow.isEmpty()) {
+          attempt {
+            val store = lifecycleStore(appContext)
+            allowedToClearAll = prepareKnownUninstalls(appContext, store) {
+              capturedNewIntent = true
+            }
+          }
+        }
+
+        // One batch owns one append. Recovery remains the KEEP path for a persisted intent whose
+        // enqueue was lost before this callback could commit it.
+        if (capturedNewIntent) attempt { enqueueUninstallWorker(appContext) }
+
+        // Retire only after the durable intent is visible to the scheduler. A failed retirement
+        // never falls back to a whole-state clear for another widget.
+        attempts.forEach { attempt ->
+          if (retireDeleted(appContext, attempt)) {
+            attempt { logDeletedInstance(attempt.instanceId, attempt.widgetId) }
+          } else {
+            allDeleted = false
+          }
+        }
+        if (allDeleted && installedNow.isEmpty() && allowedToClearAll) {
+          attempt {
+            lifecycleStore(appContext).clearAllWidgetState(clearPendingPushToken = true) {
+              installedWidgetIds(appContext).isNotEmpty()
+            }
+          }
         }
         attempt {
           val keepPeriodicRefresh = installedNow.isNotEmpty() ||
             NanoflowWidgetUninstallOutbox(appContext).hasOpen()
           NanoflowWidgetRefreshWorker.syncPeriodicRefresh(appContext, keepPeriodicRefresh)
-          if (keepPeriodicRefresh) enqueueUninstallWorker(appContext)
         }
       },
       finish = finish,
@@ -228,20 +258,25 @@ internal object NanoflowWidgetLifecycleCallbackProcessCoordinator {
       work = {
         attempt { NanoflowWidgetTelemetry.info("widget_instance_uninstall_all") }
         var allowedToClearAll = false
+        var capturedNewIntent = false
         attempt {
           val store = lifecycleStore(appContext)
-          allowedToClearAll = prepareKnownUninstalls(appContext, store)
-          if (allowedToClearAll) {
-            store.clearAllWidgetState(clearPendingPushToken = true) {
+          allowedToClearAll = prepareKnownUninstalls(appContext, store) {
+            capturedNewIntent = true
+          }
+        }
+        // Schedule the durable intent before retirement so a later clear failure cannot lose it.
+        if (capturedNewIntent) attempt { enqueueUninstallWorker(appContext) }
+        if (allowedToClearAll) {
+          attempt {
+            lifecycleStore(appContext).clearAllWidgetState(clearPendingPushToken = true) {
               installedWidgetIds(appContext).isNotEmpty()
             }
           }
         }
-        if (allowedToClearAll) attempt { enqueueUninstallWorker(appContext) }
         attempt {
           val keepPeriodicRefresh = NanoflowWidgetUninstallOutbox(appContext).hasOpen()
           NanoflowWidgetRefreshWorker.syncPeriodicRefresh(appContext, keepPeriodicRefresh)
-          if (keepPeriodicRefresh) enqueueUninstallWorker(appContext)
         }
       },
       finish = finish,
@@ -346,10 +381,18 @@ internal object NanoflowWidgetLifecycleCallbackProcessCoordinator {
     attempt { NanoflowWidgetReceiver.notifyActionListsDataChanged(appWidgetManager, appWidgetId) }
   }
 
-  private suspend fun NanoflowWidgetLifecycleCallbackAttemptScope.processDeleted(
+  private data class DeletedWidgetAttempt(
+    val widgetId: Int,
+    val store: NanoflowWidgetStore?,
+    val instanceId: String?,
+    val blocked: Boolean,
+    val captured: Boolean,
+  )
+
+  private suspend fun NanoflowWidgetLifecycleCallbackAttemptScope.captureDeleted(
     context: Context,
     widgetId: Int,
-  ): Boolean {
+  ): DeletedWidgetAttempt? {
     if (widgetId in installedWidgetIds(context)) {
       attempt {
         NanoflowWidgetTelemetry.info(
@@ -357,15 +400,17 @@ internal object NanoflowWidgetLifecycleCallbackProcessCoordinator {
           mapOf("appWidgetId" to widgetId, "reason" to "still-installed"),
         )
       }
-      return false
+      return null
     }
     var instanceId: String? = null
-    var cleared = false
+    var store: NanoflowWidgetStore? = null
+    var captured = false
     var blocked = false
     attempt {
-      val store = lifecycleStore(context)
+      val readyStore = lifecycleStore(context)
+      store = readyStore
       val vault = NanoflowWidgetUninstallVault.forContext(context)
-      instanceId = store.readInstanceId(widgetId)
+      instanceId = readyStore.readInstanceId(widgetId)
       val outbox = NanoflowWidgetUninstallOutbox(context)
       val existingIntent = instanceId?.let { expected ->
         outbox.read().firstOrNull {
@@ -374,22 +419,30 @@ internal object NanoflowWidgetLifecycleCallbackProcessCoordinator {
         }
       }
       if (existingIntent == null) {
-        when (val preparation = store.prepareUninstallForDeletion(widgetId, vault)) {
+        when (val preparation = readyStore.prepareUninstallForDeletion(widgetId, vault)) {
           is NanoflowWidgetUninstallPreparation.Ready -> {
-            outbox.put(preparation.capture.intent)
-            store.persistUninstallCredential(
-              preparation.capture.intent.operationId,
-              preparation.capture.credential,
-              vault,
-            )
-            enqueueUninstallWorker(context)
-            NanoflowWidgetTelemetry.info(
-              "widget_uninstall_captured",
-              mapOf(
-                "appWidgetId" to widgetId,
-                "operationId" to NanoflowWidgetTelemetry.redactId(preparation.capture.intent.operationId),
-              ),
-            )
+            captured = outbox.put(preparation.capture.intent)
+            try {
+              readyStore.persistUninstallCredential(
+                preparation.capture.intent.operationId,
+                preparation.capture.credential,
+                vault,
+              )
+            } catch (error: CancellationException) {
+              throw error
+            } catch (error: Throwable) {
+              blocked = true
+              NanoflowWidgetTelemetry.warn("widget_uninstall_capture_incomplete", error = error)
+            }
+            if (captured && !blocked) {
+              NanoflowWidgetTelemetry.info(
+                "widget_uninstall_captured",
+                mapOf(
+                  "appWidgetId" to widgetId,
+                  "operationId" to NanoflowWidgetTelemetry.redactId(preparation.capture.intent.operationId),
+                ),
+              )
+            }
           }
           is NanoflowWidgetUninstallPreparation.LocalOnly -> NanoflowWidgetTelemetry.info(
             "widget_uninstall_local_only",
@@ -404,27 +457,34 @@ internal object NanoflowWidgetLifecycleCallbackProcessCoordinator {
           }
         }
       }
-      if (!blocked) {
-        cleared = retireLocalStateIfExact(context, store, widgetId, instanceId)
-      }
     }
-    if (blocked || !cleared) return false
-    attempt {
-      NanoflowWidgetTelemetry.info(
-        "widget_instance_uninstall",
-        mapOf(
-          "appWidgetId" to widgetId,
-          "instanceId" to NanoflowWidgetTelemetry.redactId(instanceId),
-        ),
-      )
-    }
-    return true
+    return DeletedWidgetAttempt(widgetId, store, instanceId, blocked, captured)
+  }
+
+  private suspend fun retireDeleted(
+    context: Context,
+    attempt: DeletedWidgetAttempt,
+  ): Boolean {
+    if (attempt.blocked) return false
+    val store = attempt.store ?: return false
+    return retireLocalStateIfExact(context, store, attempt.widgetId, attempt.instanceId)
+  }
+
+  private fun logDeletedInstance(instanceId: String?, widgetId: Int) {
+    NanoflowWidgetTelemetry.info(
+      "widget_instance_uninstall",
+      mapOf(
+        "appWidgetId" to widgetId,
+        "instanceId" to NanoflowWidgetTelemetry.redactId(instanceId),
+      ),
+    )
   }
 
   /** Captures intents for instances whose delete callback was missed before a whole-state clear. */
   private suspend fun NanoflowWidgetLifecycleCallbackAttemptScope.prepareKnownUninstalls(
     context: Context,
     store: NanoflowWidgetStore,
+    onCaptured: () -> Unit,
   ): Boolean {
     val outbox = NanoflowWidgetUninstallOutbox(context)
     val vault = NanoflowWidgetUninstallVault.forContext(context)
@@ -441,7 +501,7 @@ internal object NanoflowWidgetLifecycleCallbackProcessCoordinator {
       }
       when (val preparation = store.prepareUninstallForDeletion(widgetId, vault)) {
         is NanoflowWidgetUninstallPreparation.Ready -> {
-          outbox.put(preparation.capture.intent)
+          if (outbox.put(preparation.capture.intent)) onCaptured()
           store.persistUninstallCredential(
             preparation.capture.intent.operationId,
             preparation.capture.credential,

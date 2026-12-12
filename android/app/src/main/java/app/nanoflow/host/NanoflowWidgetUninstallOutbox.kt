@@ -90,18 +90,20 @@ internal class NanoflowWidgetUninstallOutbox(private val context: Context) {
     (readTerminal(snapshot[widgetUninstallTerminalKey]) + legacy).distinctBy { it.operationId }
   }
 
-  suspend fun put(intent: NanoflowWidgetUninstallIntent) {
-    mutex.withLock {
-      context.widgetDataStore.edit { prefs ->
-        val current = readIntents(prefs[widgetUninstallOutboxKey])
-        if (current.any { it.operationId == intent.operationId }) return@edit
-        if (current.any { sameOpenIncarnation(it, intent) }) return@edit
-        if (current.count { it.status in WIDGET_UNINSTALL_OPEN_STATUSES } >= MAX_WIDGET_UNINSTALL_INTENTS) {
-          throw IllegalStateException("Widget uninstall outbox is full")
-        }
-        writeIntents(prefs, current + intent)
+  /** @return true only when this call committed a newly captured intent. */
+  suspend fun put(intent: NanoflowWidgetUninstallIntent): Boolean = mutex.withLock {
+    var inserted = false
+    context.widgetDataStore.edit { prefs ->
+      val current = readIntents(prefs[widgetUninstallOutboxKey])
+      if (current.any { it.operationId == intent.operationId }) return@edit
+      if (current.any { sameOpenIncarnation(it, intent) }) return@edit
+      if (current.count { it.status in WIDGET_UNINSTALL_OPEN_STATUSES } >= MAX_WIDGET_UNINSTALL_INTENTS) {
+        throw IllegalStateException("Widget uninstall outbox is full")
       }
+      writeIntents(prefs, current + intent)
+      inserted = true
     }
+    inserted
   }
 
   /** Claims one intent; a stale claim from a dead process is recoverable. */
@@ -148,6 +150,17 @@ internal class NanoflowWidgetUninstallOutbox(private val context: Context) {
   suspend fun markFailed(operationId: String, reason: String) = update(operationId) { existing ->
     existing.copy(
       status = "failed",
+      processingRuntimeId = null,
+      lastError = reason,
+      updatedAtMs = System.currentTimeMillis(),
+    )
+  }
+
+  /** Releases an admission/preflight attempt that never reached the remote transport. */
+  suspend fun releaseAttempt(operationId: String, reason: String) = update(operationId) { existing ->
+    existing.copy(
+      status = "failed",
+      attemptCount = (existing.attemptCount - 1).coerceAtLeast(0),
       processingRuntimeId = null,
       lastError = reason,
       updatedAtMs = System.currentTimeMillis(),

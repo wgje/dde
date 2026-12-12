@@ -2,11 +2,13 @@ package app.nanoflow.host
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.net.Network
 import androidx.datastore.preferences.core.edit
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -83,6 +85,174 @@ class NanoflowWidgetUninstallLifecycleTest {
       NanoflowWidgetUninstallVault(context, secure).read(intent.operationId),
       "credential must survive the whole-state binding clear",
     )
+  }
+
+  @Test
+  fun `a last-widget delete and disable callback append exactly once`(): Unit = runBlocking {
+    val host = 327
+    val instanceId = UUID.randomUUID().toString()
+    seedBoundWidget(host, instanceId)
+    NanoflowWidgetLifecycleCallbackProcessCoordinator.installedWidgetIdsProviderForTest = { emptySet() }
+    NanoflowWidgetLifecycleCallbackProcessCoordinator.storeProviderForTest = { store }
+    val enqueues = AtomicInteger()
+    NanoflowWidgetLifecycleCallbackProcessCoordinator.enqueueUninstallWorkerForTest = {
+      enqueues.incrementAndGet()
+    }
+
+    val deleted = CountDownLatch(1)
+    NanoflowWidgetLifecycleCallbackProcessCoordinator.submitDeleted(
+      context = context,
+      appWidgetIds = intArrayOf(host),
+      hasWidgetsRemaining = false,
+      finish = { deleted.countDown() },
+    )
+    assertTrue(deleted.await(10, TimeUnit.SECONDS), "delete callback did not finish")
+
+    val disabled = CountDownLatch(1)
+    NanoflowWidgetLifecycleCallbackProcessCoordinator.submitDisabled(
+      context = context,
+      finish = { disabled.countDown() },
+    )
+    assertTrue(disabled.await(10, TimeUnit.SECONDS), "disable callback did not finish")
+
+    assertEquals(1, enqueues.get())
+    val intent = NanoflowWidgetUninstallOutbox(context).read().single()
+    assertEquals(instanceId, intent.instanceId)
+    assertNotNull(NanoflowWidgetUninstallVault(context, secure).read(intent.operationId))
+  }
+
+  @Test
+  fun `a partially deleted batch still schedules the captured intent`(): Unit = runBlocking {
+    val host = 328
+    val stillInstalled = 329
+    val hostInstanceId = UUID.randomUUID().toString()
+    val stillInstanceId = UUID.randomUUID().toString()
+    seedBoundWidget(host, hostInstanceId)
+    seedBoundWidget(stillInstalled, stillInstanceId)
+    NanoflowWidgetLifecycleCallbackProcessCoordinator.installedWidgetIdsProviderForTest = { setOf(stillInstalled) }
+    NanoflowWidgetLifecycleCallbackProcessCoordinator.storeProviderForTest = { store }
+    val enqueues = AtomicInteger()
+    NanoflowWidgetLifecycleCallbackProcessCoordinator.enqueueUninstallWorkerForTest = {
+      enqueues.incrementAndGet()
+    }
+    val finished = CountDownLatch(1)
+
+    NanoflowWidgetLifecycleCallbackProcessCoordinator.submitDeleted(
+      context = context,
+      appWidgetIds = intArrayOf(host, stillInstalled),
+      hasWidgetsRemaining = true,
+      finish = { finished.countDown() },
+    )
+
+    assertTrue(finished.await(10, TimeUnit.SECONDS), "partial delete callback did not finish")
+    assertEquals(1, enqueues.get())
+    val captured = NanoflowWidgetUninstallOutbox(context).read().single()
+    assertEquals(host, captured.appWidgetId)
+    assertEquals(hostInstanceId, captured.instanceId)
+    assertNull(store.readInstanceId(host), "the deleted widget must be retired")
+    assertEquals(stillInstanceId, store.readInstanceId(stillInstalled), "the live widget must remain bound")
+  }
+
+  @Test
+  fun `credential commit failure keeps the capture scheduled and binding intact`(): Unit = runBlocking {
+    val host = 330
+    val instanceId = UUID.randomUUID().toString()
+    seedBoundWidget(host, instanceId)
+    val identity = store.ensureDeviceIdentity()
+    val failingPreferences = FailingCredentialPreferences(identity.installationId)
+    NanoflowWidgetUninstallVault.factoryForTest = { NanoflowWidgetUninstallVault(context, failingPreferences) }
+    NanoflowWidgetLifecycleCallbackProcessCoordinator.installedWidgetIdsProviderForTest = { emptySet() }
+    NanoflowWidgetLifecycleCallbackProcessCoordinator.storeProviderForTest = { store }
+    val enqueues = AtomicInteger()
+    NanoflowWidgetLifecycleCallbackProcessCoordinator.enqueueUninstallWorkerForTest = {
+      enqueues.incrementAndGet()
+    }
+    val finished = CountDownLatch(1)
+
+    NanoflowWidgetLifecycleCallbackProcessCoordinator.submitDeleted(
+      context = context,
+      appWidgetIds = intArrayOf(host),
+      hasWidgetsRemaining = false,
+      finish = { finished.countDown() },
+    )
+
+    assertTrue(finished.await(10, TimeUnit.SECONDS), "delete callback did not finish")
+    assertEquals(1, enqueues.get())
+    val captured = NanoflowWidgetUninstallOutbox(context).read().single()
+    assertEquals(host, captured.appWidgetId)
+    assertEquals(instanceId, captured.instanceId)
+    assertNotNull(store.readBinding(), "a failed credential commit must keep the binding recoverable")
+    assertEquals(instanceId, store.readInstanceId(host), "a failed credential commit must not retire the widget")
+  }
+
+  @Test
+  fun `unavailable default network leaves the pending intent and vault untouched`(): Unit = runBlocking {
+    val host = 331
+    val instanceId = UUID.randomUUID().toString()
+    seedBoundWidget(host, instanceId)
+    captureWithoutWorkerWake(host)
+    val identity = store.ensureDeviceIdentity()
+    val throwingPreferences = FailingCredentialPreferences(identity.installationId, throwOnRead = true)
+    val vault = NanoflowWidgetUninstallVault(context, throwingPreferences)
+    val outbox = NanoflowWidgetUninstallOutbox(context)
+    var remoteCalls = 0
+
+    val outcome = NanoflowWidgetUninstallDrain.run(
+      context = context,
+      store = store,
+      outbox = outbox,
+      remote = NanoflowWidgetUninstallRemote { _, _ ->
+        remoteCalls += 1
+        NanoflowWidgetUninstallRemoteResult.Uninstalled
+      },
+      vault = vault,
+      isInstalled = { false },
+      networkAvailable = { false },
+    )
+
+    assertEquals(NanoflowWidgetUninstallDrainOutcome.Retryable, outcome)
+    val pending = outbox.read().single()
+    assertEquals("pending", pending.status)
+    assertEquals(0, pending.attemptCount)
+    assertEquals(0, remoteCalls)
+  }
+
+  @Test
+  fun `snapshot loss before claim leaves the intent and vault untouched`(): Unit = runBlocking {
+    val host = 332
+    val instanceId = UUID.randomUUID().toString()
+    seedBoundWidget(host, instanceId)
+    captureWithoutWorkerWake(host)
+    val identity = store.ensureDeviceIdentity()
+    val throwingPreferences = FailingCredentialPreferences(identity.installationId, throwOnRead = true)
+    val vault = NanoflowWidgetUninstallVault(context, throwingPreferences)
+    val outbox = NanoflowWidgetUninstallOutbox(context)
+    var remoteCalls = 0
+
+    val outcome = NanoflowWidgetUninstallDrain.run(
+      context = context,
+      store = store,
+      outbox = outbox,
+      remote = NanoflowWidgetUninstallRemote { _, _ ->
+        remoteCalls += 1
+        NanoflowWidgetUninstallRemoteResult.Uninstalled
+      },
+      vault = vault,
+      isInstalled = { false },
+      networkAvailable = { true },
+      networkSnapshot = NanoflowWidgetUninstallNetworkSnapshot(
+        network = testNetwork(12),
+        hasInternet = true,
+        isValidated = true,
+        isVpn = false,
+      ),
+    )
+
+    assertEquals(NanoflowWidgetUninstallDrainOutcome.Retryable, outcome)
+    val pending = outbox.read().single()
+    assertEquals("pending", pending.status)
+    assertEquals(0, pending.attemptCount)
+    assertEquals(0, remoteCalls)
   }
 
   @Test
@@ -390,4 +560,49 @@ class NanoflowWidgetUninstallLifecycleTest {
     )
     assertTrue(finished.await(10, TimeUnit.SECONDS), "deletion callback did not finish")
   }
+}
+
+private fun testNetwork(id: Int): Network =
+  Network::class.java.getDeclaredConstructor(Int::class.javaPrimitiveType).apply {
+    isAccessible = true
+  }.newInstance(id)
+
+private class FailingCredentialPreferences(
+  private val installationId: String,
+  private val throwOnRead: Boolean = false,
+) : SharedPreferences {
+  override fun getAll(): MutableMap<String, *> = mutableMapOf<String, Any?>()
+
+  override fun getString(key: String?, defValue: String?): String? {
+    if (throwOnRead) throw IllegalStateException("credential read should not occur")
+    return if (key == "binding.installationId") installationId else defValue
+  }
+
+  override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? = defValues
+  override fun getInt(key: String?, defValue: Int): Int = defValue
+  override fun getLong(key: String?, defValue: Long): Long = defValue
+  override fun getFloat(key: String?, defValue: Float): Float = defValue
+  override fun getBoolean(key: String?, defValue: Boolean): Boolean = defValue
+  override fun contains(key: String?): Boolean = false
+  override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor {
+    override fun putString(key: String?, value: String?): SharedPreferences.Editor =
+      throw IllegalStateException("credential write failed")
+    override fun putStringSet(key: String?, values: MutableSet<String>?): SharedPreferences.Editor = this
+    override fun putInt(key: String?, value: Int): SharedPreferences.Editor = this
+    override fun putLong(key: String?, value: Long): SharedPreferences.Editor = this
+    override fun putFloat(key: String?, value: Float): SharedPreferences.Editor = this
+    override fun putBoolean(key: String?, value: Boolean): SharedPreferences.Editor = this
+    override fun remove(key: String?): SharedPreferences.Editor = this
+    override fun clear(): SharedPreferences.Editor = this
+    override fun commit(): Boolean = false
+    override fun apply(): Unit = Unit
+  }
+
+  override fun registerOnSharedPreferenceChangeListener(
+    listener: SharedPreferences.OnSharedPreferenceChangeListener?,
+  ): Unit = Unit
+
+  override fun unregisterOnSharedPreferenceChangeListener(
+    listener: SharedPreferences.OnSharedPreferenceChangeListener?,
+  ): Unit = Unit
 }

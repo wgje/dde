@@ -251,7 +251,8 @@ class NanoflowWidgetRefreshWorkerContractTest {
   @Test
   fun `exact-nine files retain approved caps`() {
     // Uninstall outbox recovery wake adds one line to the refresh worker.
-    assertTrue(worker.trimEnd().lineSequence().count() <= 413)
+    // Bootstrap follow-up sweep state owns the claim settle/release decision.
+    assertTrue(worker.trimEnd().lineSequence().count() <= 414)
     assertTrue(receiver.trimEnd().lineSequence().count() <= 750)
     // The binding commit marker and nonce recovery share one bounded write path.
     // Uninstall retirement adds guarded per-instance and whole-state clears inside the binding lock.

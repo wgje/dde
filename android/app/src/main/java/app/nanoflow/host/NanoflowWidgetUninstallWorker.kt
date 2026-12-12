@@ -19,6 +19,18 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
+/** Diagnostics contain only stage labels and non-secret boolean/status fields. */
+private fun logUninstallStage(
+  stage: String,
+  intent: NanoflowWidgetUninstallIntent? = null,
+  fields: Map<String, Any?> = emptyMap(),
+) {
+  val safeFields = linkedMapOf<String, Any?>("stage" to stage)
+  intent?.operationId?.let { safeFields["operationId"] = NanoflowWidgetTelemetry.redactId(it) }
+  safeFields.putAll(fields)
+  NanoflowWidgetTelemetry.info("widget_uninstall_stage", safeFields)
+}
+
 internal sealed interface NanoflowWidgetUninstallDrainOutcome {
   data object Idle : NanoflowWidgetUninstallDrainOutcome
   data object Completed : NanoflowWidgetUninstallDrainOutcome
@@ -40,9 +52,22 @@ internal object NanoflowWidgetUninstallDrain {
     vault: NanoflowWidgetUninstallVault = NanoflowWidgetUninstallVault.forContext(context),
     isInstalled: (Int) -> Boolean = { NanoflowWidgetReceiver.hasInstalledWidgets(context, it) },
     maxIntents: Int = 8,
+    networkAvailable: () -> Boolean = { true },
+    networkSnapshot: NanoflowWidgetUninstallNetworkSnapshot? = null,
   ): NanoflowWidgetUninstallDrainOutcome {
     val open = outbox.read()
     if (open.isEmpty()) return NanoflowWidgetUninstallDrainOutcome.Idle
+    // Do not spend the finite retry budget or touch credentials while the app-visible default
+    // network is unusable. WorkManager will re-deliver this same durable intent when it returns.
+    if (!networkAvailable()) {
+      logUninstallNetworkGate("claim-preflight", networkSnapshot, matches = false)
+      NanoflowWidgetTelemetry.info("widget_uninstall_network_unavailable")
+      return NanoflowWidgetUninstallDrainOutcome.Retryable
+    }
+    if (!isSnapshotCurrent(context, networkSnapshot)) {
+      logUninstallNetworkGate("claim-preflight", networkSnapshot, matches = false)
+      return NanoflowWidgetUninstallDrainOutcome.Retryable
+    }
     var sawRetry = false
     var sawReview = false
     var completed = 0
@@ -60,6 +85,12 @@ internal object NanoflowWidgetUninstallDrain {
           continue
         }
       }
+      if (!isSnapshotCurrent(context, networkSnapshot)) {
+        logUninstallNetworkGate("before-vault", networkSnapshot, matches = false)
+        outbox.releaseAttempt(claimed.operationId, "NETWORK_UNAVAILABLE")
+        sawRetry = true
+        continue
+      }
       val storedInstanceId = store.readInstanceId(claimed.appWidgetId)
       if (isInstalled(claimed.appWidgetId) && storedInstanceId == claimed.instanceId) {
         // The exact incarnation is live again (registration in flight); never settle it.
@@ -67,8 +98,11 @@ internal object NanoflowWidgetUninstallDrain {
         sawRetry = true
         continue
       }
+      logUninstallStage("credential-read-started", claimed)
       var credential = vault.read(claimed.operationId)
+      logUninstallStage("credential-read-finished", claimed, mapOf("present" to (credential != null)))
       if (credential == null) {
+        logUninstallStage("binding-capture-started", claimed)
         val recovered = try {
           store.captureUninstallCredential(claimed, vault)
         } catch (error: CancellationException) {
@@ -76,6 +110,7 @@ internal object NanoflowWidgetUninstallDrain {
         } catch (error: Throwable) {
           null
         }
+        logUninstallStage("binding-capture-finished", claimed, mapOf("recovered" to (recovered != null)))
         if (recovered != null) {
           runCatching { vault.put(claimed.operationId, recovered) }
           credential = recovered
@@ -84,6 +119,7 @@ internal object NanoflowWidgetUninstallDrain {
       if (credential == null) {
         // A superseded binding can never authenticate this intent again; a missing or
         // transitioning binding is only a bounded retry.
+        logUninstallStage("binding-read-started", claimed)
         val binding = try {
           store.readBinding()
         } catch (error: CancellationException) {
@@ -91,6 +127,7 @@ internal object NanoflowWidgetUninstallDrain {
         } catch (error: Throwable) {
           null
         }
+        logUninstallStage("binding-read-finished", claimed, mapOf("present" to (binding != null)))
         if (binding != null &&
           (binding.deviceId != claimed.deviceId || binding.bindingGeneration != claimed.bindingGeneration)
         ) {
@@ -122,13 +159,20 @@ internal object NanoflowWidgetUninstallDrain {
       when (result) {
         NanoflowWidgetUninstallRemoteResult.Uninstalled,
         NanoflowWidgetUninstallRemoteResult.AlreadyUninstalled -> {
+          logUninstallStage("state-cleanup-started", claimed)
           try {
-            store.clearWidgetState(claimed.appWidgetId, claimed.instanceId) {
+            val cleared = store.clearWidgetState(claimed.appWidgetId, claimed.instanceId) {
               isInstalled(claimed.appWidgetId)
             }
+            logUninstallStage("state-cleanup-finished", claimed, mapOf("cleared" to cleared))
           } catch (error: CancellationException) {
             throw error
           } catch (error: Throwable) {
+            logUninstallStage(
+              "state-cleanup-finished",
+              claimed,
+              mapOf("cleared" to false, "errorType" to error.javaClass.simpleName),
+            )
             NanoflowWidgetTelemetry.warn(
               "widget_uninstall_local_retire_failed",
               mapOf("appWidgetId" to claimed.appWidgetId),
@@ -151,7 +195,11 @@ internal object NanoflowWidgetUninstallDrain {
           }
         }
         is NanoflowWidgetUninstallRemoteResult.Retryable -> {
-          outbox.markFailed(claimed.operationId, result.code)
+          if (result.code == "TRANSPORT_BUSY" || result.code == "NETWORK_UNAVAILABLE") {
+            outbox.releaseAttempt(claimed.operationId, result.code)
+          } else {
+            outbox.markFailed(claimed.operationId, result.code)
+          }
           sawRetry = true
         }
         is NanoflowWidgetUninstallRemoteResult.Terminal -> {
@@ -188,15 +236,21 @@ class NanoflowWidgetUninstallWorker(
     if (inputData.getInt(SCHEDULE_VERSION_KEY, 0) < SCHEDULE_VERSION) {
       return forwardLegacySchedule()
     }
+    val networkSnapshot = captureValidatedDefaultNetwork(applicationContext)
     val outcome = try {
       NanoflowWidgetUninstallDrain.run(
         context = applicationContext,
         store = NanoflowWidgetStore(applicationContext),
         outbox = NanoflowWidgetUninstallOutbox(applicationContext),
         remote = remoteProviderForTest?.invoke(applicationContext)
-          ?: NanoflowWidgetUninstallHttpTransport(),
+          ?: NanoflowWidgetUninstallHttpTransport(applicationContext, expectedNetwork = networkSnapshot),
+        networkAvailable = {
+          networkAvailableProviderForTest?.invoke() ?: hasValidatedDefaultNetwork(applicationContext)
+        },
+        networkSnapshot = networkSnapshot,
       )
     } catch (error: CancellationException) {
+      NanoflowWidgetTelemetry.info("widget_uninstall_worker_cancelled")
       throw error
     } catch (error: Throwable) {
       NanoflowWidgetTelemetry.warn("widget_uninstall_worker_failed", error = error)
@@ -211,7 +265,6 @@ class NanoflowWidgetUninstallWorker(
     settleWidgetPeriodicRefresh(applicationContext)
     return result
   }
-
   private suspend fun forwardLegacySchedule(): Result {
     val hasOpen = try {
       NanoflowWidgetUninstallOutbox(applicationContext).hasOpen()
@@ -233,6 +286,7 @@ class NanoflowWidgetUninstallWorker(
     internal const val LEGACY_UNIQUE_WORK_NAME = "nanoflow-widget-uninstall-outbox"
     internal const val BACKOFF_SECONDS = 10L
     internal var remoteProviderForTest: ((Context) -> NanoflowWidgetUninstallRemote)? = null
+    internal var networkAvailableProviderForTest: (() -> Boolean)? = null
 
     /**
      * A capture appends so an intent written while a drain is already running is processed by the

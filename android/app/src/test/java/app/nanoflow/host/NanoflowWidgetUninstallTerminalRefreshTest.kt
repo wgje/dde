@@ -57,11 +57,13 @@ class NanoflowWidgetUninstallTerminalRefreshTest {
       .build()
     WorkManagerTestInitHelper.initializeTestWorkManager(context, configuration)
     NanoflowWidgetLifecycleCallbackProcessCoordinator.installedWidgetIdsProviderForTest = { emptySet() }
+    NanoflowWidgetUninstallWorker.networkAvailableProviderForTest = { true }
   }
 
   @After
   fun tearDown(): Unit = runBlocking {
     NanoflowWidgetUninstallWorker.remoteProviderForTest = null
+    NanoflowWidgetUninstallWorker.networkAvailableProviderForTest = null
     NanoflowWidgetUninstallVault.factoryForTest = null
     NanoflowWidgetLifecycleCallbackProcessCoordinator.installedWidgetIdsProviderForTest = null
     context.widgetDataStore.edit { it.clear() }
@@ -109,6 +111,22 @@ class NanoflowWidgetUninstallTerminalRefreshTest {
 
     assertEquals(1, outbox.read().size)
     assertEquals(WorkInfo.State.ENQUEUED, periodicState())
+  }
+
+  @Test
+  fun `worker does not claim or read credentials when no validated network exists`() = runBlocking {
+    val outbox = NanoflowWidgetUninstallOutbox(context)
+    seedIntent(outbox, host = 705)
+    NanoflowWidgetUninstallWorker.networkAvailableProviderForTest = { false }
+    NanoflowWidgetUninstallWorker.remoteProviderForTest = {
+      NanoflowWidgetUninstallRemote { _, _ -> error("remote must not be called") }
+    }
+
+    assertEquals(ListenableWorker.Result.retry(), buildWorker().doWork())
+
+    val pending = outbox.read().single()
+    assertEquals("pending", pending.status)
+    assertEquals(0, pending.attemptCount)
   }
 
   @Test

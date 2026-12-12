@@ -40,7 +40,7 @@ class NanoflowWidgetBootstrapActivity : Activity() {
     when (outcome) {
       is NanoflowWidgetBootstrapOutcome.Completed -> {
         if (outcome.accepted) {
-          handleAcceptedBootstrap(outcome.appWidgetId)
+          handleAcceptedBootstrap()
         } else {
           showBootstrapToast(R.string.nanoflow_widget_bootstrap_failed_toast)
           finish()
@@ -61,29 +61,15 @@ class NanoflowWidgetBootstrapActivity : Activity() {
     }
   }
 
-  private fun handleAcceptedBootstrap(targetAppWidgetId: Int?) {
+  private fun handleAcceptedBootstrap() {
+    // Refresh scheduling is owned by bootstrap consumption (NanoflowWidgetBootstrapProcessCoordinator)
+    // so a process death after the binding commits cannot drop the first refresh.
     completeAcceptedBootstrap(
       syncPeriodicRefresh = {
         NanoflowWidgetRefreshWorker.syncPeriodicRefresh(
           applicationContext,
           enabled = NanoflowWidgetReceiver.hasInstalledWidgets(applicationContext),
         )
-      },
-      enqueueTargeted = targetAppWidgetId?.let { appWidgetId ->
-        {
-          NanoflowWidgetTargetedRefresh.enqueue(
-            applicationContext,
-            appWidgetId = appWidgetId,
-            reason = "bootstrap-callback-target",
-          )
-        }
-      },
-      enqueueFollowUp = {
-        NanoflowWidgetRefreshWorker.enqueue(
-          applicationContext,
-          reason = "bootstrap-callback-followup",
-        )
-        NanoflowWidgetTelemetry.info("widget_bootstrap_followup_submitted")
       },
       launchHome = ::returnToWidgetHostSurface,
       finish = ::finish,
@@ -119,8 +105,6 @@ class NanoflowWidgetBootstrapActivity : Activity() {
 
 internal fun completeAcceptedBootstrap(
   syncPeriodicRefresh: () -> Unit,
-  enqueueTargeted: (() -> Unit)? = null,
-  enqueueFollowUp: () -> Unit,
   launchHome: () -> Unit,
   finish: () -> Unit,
   reportFailure: (String, Throwable) -> Unit,
@@ -130,18 +114,6 @@ internal fun completeAcceptedBootstrap(
       step = "periodic-refresh-sync",
       reportFailure = reportFailure,
       action = syncPeriodicRefresh,
-    )
-    if (enqueueTargeted != null) {
-      attemptBootstrapCompletionStep(
-        step = "targeted-enqueue",
-        reportFailure = reportFailure,
-        action = enqueueTargeted,
-      )
-    }
-    attemptBootstrapCompletionStep(
-      step = "follow-up-enqueue",
-      reportFailure = reportFailure,
-      action = enqueueFollowUp,
     )
     attemptBootstrapCompletionStep(
       step = "home-launch",
