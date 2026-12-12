@@ -896,15 +896,28 @@ export function registerProjectDataOfflineSnapshotSpecs(): void {
           onupgradeneeded: null,
           onblocked: null,
         };
+        const outcomes: string[] = [];
+        const opensByName = new Map<string, number>();
+        let releaseOpenGate!: () => void;
+        const openGate = new Promise<void>(resolve => { releaseOpenGate = resolve; });
+        const openGateIfReady = (): void => {
+          if (outcomes.length > 0 || [...opensByName.values()].some(count => count >= 2)) {
+            releaseOpenGate();
+          }
+        };
         vi.stubGlobal('indexedDB', {
-          open: vi.fn(() => request as unknown as IDBOpenDBRequest),
+          open: vi.fn((name?: string) => {
+            const key = String(name ?? '');
+            opensByName.set(key, (opensByName.get(key) ?? 0) + 1);
+            openGateIfReady();
+            return request as unknown as IDBOpenDBRequest;
+          }),
         } as unknown as IDBFactory);
 
-        const outcomes: string[] = [];
         const record = (save: Promise<void>) => {
           void save.then(
-            () => { outcomes.push('resolved'); },
-            () => { outcomes.push('rejected'); },
+            () => { outcomes.push('resolved'); openGateIfReady(); },
+            () => { outcomes.push('rejected'); openGateIfReady(); },
           );
         };
         try {
@@ -912,6 +925,10 @@ export function registerProjectDataOfflineSnapshotSpecs(): void {
           record(service.saveOfflineSnapshotAndWait(createSnapshotProject('open-timeout')));
           record(service.saveOfflineSnapshotAndWait(createSnapshotProject('open-pending')));
 
+          // Web Crypto is real async; a fake-clock round can finish before the second save arms
+          // its open timeout. Wait until both saves reach indexedDB.open (or one already settles)
+          // before advancing virtual time, so the assertion cannot race real async setup.
+          await openGate;
           await vi.advanceTimersByTimeAsync(50);
           expect(outcomes).toEqual([]);
           expectNoDataSafetyAudit(AUTH_CONFIG.LOCAL_MODE_USER_ID);

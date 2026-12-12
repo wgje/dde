@@ -2,7 +2,7 @@
 title: 启动、登录与状态提示
 status: canonical
 audience: user, operator
-last_verified: 2026-07-15
+last_verified: 2026-12-13
 category: get-started
 source_paths:
   - src/workspace-shell.component.ts
@@ -185,7 +185,7 @@ Android 小组件、通知或深链接可能带着一个“进入后应该打开
 
 ### 2026-12-04 界面整理
 
-侧边栏更新只调整搜索宽度、文字层级和异常信息排布。登录过期时仍保留账号设置入口，重新登录不会清除本地任务；工具加载失败后可以重试。
+侧边栏更新只调整搜索宽度、文字层级和异常信息排布。登录过期时仍保留账号设置入口；点击“重新登录”会直接打开登录窗口，只预填当前会话邮箱，且不会清除本地任务；工具加载失败后可以重试。
 
 ## 开发演示与账号边界
 

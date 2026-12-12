@@ -2,6 +2,7 @@ import { TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WorkspaceSidebarPanelComponent } from '../core/shell/workspace-sidebar-panel.component';
+import { LoginModalComponent } from '../shared/modals/login-modal.component';
 import { DemoSidebarPreviewComponent } from './demo-sidebar-preview.component';
 
 async function render(state: string) {
@@ -21,7 +22,7 @@ async function render(state: string) {
 afterEach(() => { TestBed.resetTestingModule(); vi.restoreAllMocks(); });
 
 describe('real sidebar preview', () => {
-  it.each(['default', 'tablet', 'mobile', 'expired', 'mobile-exception-stack', 'long-name'])('mounts the actual ready sidebar for %s', async state => {
+  it.each(['default', 'tablet', 'mobile', 'expired', 'expired-relogin', 'mobile-exception-stack', 'long-name'])('mounts the actual ready sidebar for %s', async state => {
     const view = await render(state);
     try {
       expect(view.debugElement.query(By.directive(WorkspaceSidebarPanelComponent))).not.toBeNull();
@@ -32,19 +33,60 @@ describe('real sidebar preview', () => {
       expect(view.nativeElement.querySelector('[data-testid="focus-tool-fallback"]')).not.toBeNull();
       expect(view.nativeElement.querySelector('[data-testid="recorder-tool-fallback"]')).not.toBeNull();
       expect(view.nativeElement.querySelector('[data-testid="login-btn"]') !== null).toBe(
-        state !== 'expired' && state !== 'mobile-exception-stack',
+        state !== 'expired' && state !== 'expired-relogin' && state !== 'mobile-exception-stack',
       );
       expect(view.nativeElement.textContent).toContain('检查状态');
-      expect(view.componentInstance.memory.sessionExpired()).toBe(state === 'expired' || state === 'mobile-exception-stack');
+      expect(view.componentInstance.memory.sessionExpired()).toBe(
+        state === 'expired' || state === 'expired-relogin' || state === 'mobile-exception-stack',
+      );
       expect(view.componentInstance.memory.isMobile()).toBe(state === 'mobile' || state === 'mobile-exception-stack');
       expect(view.nativeElement.querySelector('[data-testid="project-selector-backdrop"]') !== null).toBe(state === 'mobile' || state === 'mobile-exception-stack');
-      if (state === 'expired' || state === 'mobile-exception-stack') expect(view.nativeElement.textContent).toContain('登录已过期');
+      if (state === 'expired' || state === 'expired-relogin' || state === 'mobile-exception-stack') {
+        expect(view.nativeElement.textContent).toContain('登录已过期');
+      }
       if (state === 'mobile-exception-stack') {
         expect(view.componentInstance.memory.currentUserId()).toBe('preview-expired-user');
         expect(view.componentInstance.memory.offlineMode()).toBe(true);
         expect(view.nativeElement.textContent).toContain('配置帮助');
       }
       if (state === 'long-name') expect(view.nativeElement.textContent).toContain('移动端与桌面端界面一致性优化及验收');
+    } finally { view.destroy(); }
+  });
+
+  it('opens the real login modal from the expired sidebar button and prefills a demo email', async () => {
+    const view = await render('expired');
+    try {
+      const button = view.nativeElement.querySelector(
+        '[data-testid="session-expired-relogin-button"]',
+      ) as HTMLButtonElement;
+      expect(button).not.toBeNull();
+      expect(view.nativeElement.querySelector('[data-testid="login-modal"]')).toBeNull();
+
+      button.click();
+      view.detectChanges();
+      await view.whenStable();
+      view.detectChanges();
+
+      expect(view.nativeElement.querySelector('[data-testid="login-modal"]')).not.toBeNull();
+      const modal = view.debugElement.query(By.directive(LoginModalComponent));
+      expect(modal).not.toBeNull();
+      expect(modal.componentInstance.email()).toBe('preview-user@example.invalid');
+      const email = view.nativeElement.querySelector('[data-testid="email-input"]') as HTMLInputElement;
+      expect(email.value).toBe('preview-user@example.invalid');
+      expect(view.nativeElement.textContent).toContain('已打开登录窗口（演示），没有请求认证');
+    } finally { view.destroy(); }
+  });
+
+  it('renders the relogin result state without performing a click', async () => {
+    const view = await render('expired-relogin');
+    try {
+      expect(view.nativeElement.querySelector('[data-testid="login-modal"]')).not.toBeNull();
+      const modal = view.debugElement.query(By.directive(LoginModalComponent));
+      expect(modal).not.toBeNull();
+      expect(modal.componentInstance.email()).toBe('preview-user@example.invalid');
+      const email = view.nativeElement.querySelector('[data-testid="email-input"]') as HTMLInputElement;
+      expect(email.value).toBe('preview-user@example.invalid');
+      expect(view.componentInstance.memory.loginModalOpen()).toBe(true);
     } finally { view.destroy(); }
   });
 

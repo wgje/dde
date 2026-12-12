@@ -1,11 +1,12 @@
 import { ChangeDetectionStrategy, Component, inject, Input } from '@angular/core';
 import { WorkspaceSidebarPanelComponent } from '../core/shell/workspace-sidebar-panel.component';
+import { LoginModalComponent } from '../shared/modals/login-modal.component';
 import { DemoSidebarPreviewMemory } from './demo-sidebar-preview.providers';
 
 /** A contained real sidebar. All callbacks are local to this fixture instance. */
 @Component({
   selector: 'app-demo-sidebar-preview', standalone: true,
-  imports: [WorkspaceSidebarPanelComponent], providers: [DemoSidebarPreviewMemory],
+  imports: [WorkspaceSidebarPanelComponent, LoginModalComponent], providers: [DemoSidebarPreviewMemory],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <section class="sidebar-preview" [class.mobile-preview]="state === 'mobile' || state === 'mobile-exception-stack'"
@@ -16,8 +17,17 @@ import { DemoSidebarPreviewMemory } from './demo-sidebar-preview.providers';
           <button type="button" (click)="memory.isSidebarOpen.set(true)">打开项目导航</button>
         }
       </div>
+      @if (memory.loginModalOpen()) {
+        <app-login-modal
+          [initialEmail]="memory.previewLoginEmail()"
+          (close)="memory.closePreviewLogin()"
+          (login)="memory.submitPreviewLogin()"
+          (signup)="memory.submitPreviewSignup()"
+          (resetPassword)="memory.submitPreviewReset()"
+          (localMode)="memory.submitPreviewLocalMode()" />
+      }
     </section>
-    <p class="preview-note">同步区展示真实的延迟加载占位；工具入口不请求麦克风或登录。</p>
+    <p class="preview-note">同步区展示真实的延迟加载占位；登录窗口只使用虚拟邮箱，不请求认证或写入数据。</p>
     <p role="status" data-testid="sidebar-preview-result">{{ memory.result() }}</p>
   `,
   styles: [`

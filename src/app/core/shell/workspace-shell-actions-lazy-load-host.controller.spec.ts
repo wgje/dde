@@ -129,6 +129,19 @@ describe('createWorkspaceShellActionsLazyLoadHost', () => {
     expect(openSettings).toHaveBeenCalledTimes(1);
   });
 
+  it('dispatches sidebar relogin through the lazy-loaded actions controller', async () => {
+    const startRelogin = vi.fn();
+    const createActionsController = vi.fn().mockResolvedValue({ startRelogin });
+    const host = createWorkspaceShellActionsLazyLoadHost(
+      createOptions({ createActionsController }),
+    );
+
+    await host.startRelogin();
+
+    expect(createActionsController).toHaveBeenCalledTimes(1);
+    expect(startRelogin).toHaveBeenCalledTimes(1);
+  });
+
   it('warns and skips unknown deferred action names without lazy loading', async () => {
     const createActionsController = vi.fn().mockResolvedValue({
       openSettings: vi.fn(),

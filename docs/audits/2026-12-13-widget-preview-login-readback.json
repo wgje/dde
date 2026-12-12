@@ -1,0 +1,66 @@
+{
+  "date": "2026-12-13",
+  "sourceGitSha": "9eaf8f752bebc2150b694ab4a1b0c829a95125ee",
+  "codeMergedAs": "406f617a437f3f1a3914f07b81bb5f5871640eed",
+  "ci": {
+    "checksPassed": 3,
+    "checksFailed": 0
+  },
+  "localMergedMatrix": {
+    "exitCode": 1,
+    "reports": 46,
+    "totalTests": 10869,
+    "passedTests": 10800,
+    "failedTests": 1,
+    "pendingTests": 68,
+    "failure": "project-data offline snapshot second waiter timeout rejection race",
+    "log": "D:/Tools/artemis-local/pr114-9eaf-merged-deploy-tests.log",
+    "status": "RED retained; failing lane fixed deterministically in followup",
+    "followup": {
+      "rootCause": "real asynchronous WebCrypto completion raced fake timers before second open timeout was armed",
+      "productCodeChanged": false,
+      "sameLane": {
+        "files": 24,
+        "passed": 507,
+        "skipped": 66,
+        "failed": 0
+      },
+      "delayedDigestControl": {
+        "withoutGate": "RED",
+        "withGate": "GREEN"
+      },
+      "specHelperSha256": "c1b870653a7c3e0a82487fa44a8542aed6b4ed872f2788cab19156e1a4b8b1d4"
+    }
+  },
+  "preview": {
+    "deploymentId": "da1e7560-0730-423c-b6de-511281ecf2aa",
+    "versionReadbackMatches": true,
+    "host": "da1e7560.nanoflow.pages.dev",
+    "apkSha256": "C2173D8AC011B56ECC892D4C539BA439516EB95E9B6A550AB14BA0AA43296F07",
+    "loginFormObserved": false,
+    "loginSubmitted": false,
+    "callbackObserved": false,
+    "summaryObserved": false,
+    "carrier": "Chrome CustomTab, expected for preview without DigitalAssetLinks",
+    "traceIds": [
+      "820ed692-4f21-4cd2-a464-3a85d406b048",
+      "9fc7ea04-d0e0-4f00-b4a2-0c2e5dd455c3",
+      "a7bbfddb-1c3a-441b-8538-b21dd93168d8",
+      "ad214271-4401-4008-99fe-08ac9a4ecc6b"
+    ],
+    "unsupportedAgentInferencesRejected": [
+      "no summary in8seconds proves no delayedrefresh",
+      "CustomTab proves nativehostneverstarted"
+    ]
+  },
+  "deviceRestored": {
+    "install": "Success",
+    "apkSha256": "B67E9378E383F881C01A87B72B630BA4F6345380135158EC1C5828F6ED3A5B3D",
+    "readbackMatches": true,
+    "webOrigin": "https://nanoflow.pages.dev",
+    "home": true,
+    "dataCleared": false
+  },
+  "productionProof": false,
+  "releaseGate": "PRODUCTION_GATE_HOLD"
+}

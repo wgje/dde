@@ -273,11 +273,20 @@ describe('WorkspaceModalCoordinatorService', () => {
 
     const openCall = mockDynamicModal.open.mock.calls[0] as unknown[];
     const config = openCall[1] as Record<string, unknown>;
+    expect(config['inputs']).toHaveProperty('initialEmail');
     expect(config['inputs']).toHaveProperty('authError');
     expect(config['inputs']).toHaveProperty('isLoading');
     expect(config['inputs']).toHaveProperty('resetPasswordSent');
     expect(config['closeOnBackdropClick']).toBe(false);
     expect(config['closeOnEscape']).toBe(false);
+  });
+
+  it('passes the relogin email to the login modal input', async () => {
+    await service.openLoginModal({ initialEmail: 'owner@example.com' });
+
+    const openCall = mockDynamicModal.open.mock.calls[0] as unknown[];
+    const config = openCall[1] as { inputs?: Record<string, unknown> };
+    expect(config.inputs?.['initialEmail']).toBe('owner@example.com');
   });
 
   it('should not open login modal twice while an existing login modal is active', async () => {
