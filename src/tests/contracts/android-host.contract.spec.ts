@@ -134,7 +134,7 @@ describe('android host contract', () => {
     );
     const acceptedIndex = bootstrapCoordinator.indexOf('if (consumption.accepted)', consumeIndex);
     const durableScheduleIndex = bootstrapCoordinator.indexOf(
-      'enqueueAcceptedBootstrapRefresh(appContext, consumption.appWidgetId)',
+      'NanoflowWidgetTargetedRefresh.enqueueAcceptedBootstrapRefresh(',
       consumeIndex,
     );
     expect(consumeIndex).toBeGreaterThanOrEqual(0);
@@ -142,7 +142,7 @@ describe('android host contract', () => {
     expect(acceptedIndex).toBeGreaterThan(wrappedConsumeIndex);
     expect(durableScheduleIndex).toBeGreaterThan(acceptedIndex);
     expect(bootstrapCoordinator).toMatch(
-      /if \(consumption\.accepted\) \{[\s\S]*?enqueueAcceptedBootstrapRefresh\(appContext, consumption\.appWidgetId\)/,
+      /if \(consumption\.accepted\) \{\s*NanoflowWidgetTargetedRefresh\.enqueueAcceptedBootstrapRefresh\(\s*appContext,\s*consumption\.appWidgetId,\s*consumption\.bindingGeneration,\s*\)/,
     );
     expect(bootstrapCoordinator).not.toContain('widget-register');
     expect(bootstrapActivity).toContain('returnToWidgetHostSurface');
