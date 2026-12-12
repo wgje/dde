@@ -8,12 +8,12 @@
   "files": [
     "src/utils/browser-network-suspension.ts",
     "src/utils/browser-network-suspension.spec.ts",
-    "src/services/action-queue-scheduler.service.spec.ts",
+    "src/services/action-queue-scheduler.service.spec.ts",`n    "src/app/core/services/sync/project-save-durable-intent-replay.spec.ts",
     "docs/context7/sync-offline.md"
   ],
   "red": "src/utils/browser-network-suspension.spec.ts: repeated classification of a locally created suspension error extended the window to 5000ms (expected 0); 1 failed / 6 passed.",
   "green": "7 suspension tests pass; scheduler tests updated to arm the window with genuine ERR_NETWORK_IO_SUSPENDED evidence instead of the removed synthetic-arming behavior; 30/30 pass.",
-  "focusedSuite": "6 files / 290 tests pass (suspension, supabase-error, supabase-client, auth, connectivity-recovery, action-queue scheduler).",
+  "focusedSuite": "6 files / 290 tests pass (suspension, supabase-error, supabase-client, auth, connectivity-recovery, action-queue scheduler); full sync lane 120 files / 1521 tests pass.",
   "gates": [
     "npm run typecheck: pass",
     "eslint changed files: pass",
