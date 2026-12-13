@@ -70,6 +70,11 @@
   ],
   "preAssertions": [
     {
+      "id": "attachment-restore-released-absent",
+      "query": "select count(*) from public.attachment_restore_runs where state = 'released'",
+      "expect": 0
+    },
+    {
       "id": "ledger-baseline",
       "query": "select count(*) as row_count, max(version) as max_version from supabase_migrations.schema_migrations",
       "expect": {
@@ -130,12 +135,12 @@
     },
     {
       "id": "rotate-rpc-present",
-      "query": "select to_regprocedure('public.apply_widget_rotate_with_receipt(uuid,jsonb,jsonb)') is not null",
+      "query": "select to_regprocedure('public.apply_widget_rotate_with_receipt(uuid,uuid,text,integer,jsonb,jsonb,jsonb,timestamp with time zone)') is not null",
       "expect": true
     },
     {
       "id": "bootstrap-rpcs-present",
-      "query": "select to_regprocedure('public.inspect_widget_bootstrap_ticket(text)') is not null and to_regprocedure('public.redeem_widget_bootstrap_context(text)') is not null and to_regprocedure('public.apply_widget_bootstrap_ticket_binding(text,jsonb,jsonb)') is not null",
+      "query": "select to_regprocedure('public.inspect_widget_bootstrap_ticket(jsonb,uuid)') is not null and to_regprocedure('public.redeem_widget_bootstrap_context(jsonb,uuid)') is not null and to_regprocedure('public.apply_widget_bootstrap_ticket_binding(jsonb,uuid,jsonb,jsonb,jsonb)') is not null",
       "expect": true
     },
     {
@@ -194,16 +199,33 @@
       }
     ],
     "sharedSources": [
-      "supabase/functions/_shared/widget-common.ts"
+      "supabase/functions/_shared/widget-common.ts",
+      "supabase/functions/_shared/cors-headers.ts",
+      "supabase/functions/_shared/widget-normalization.ts",
+      "supabase/functions/widget-bootstrap-ticket/bootstrap-ticket-codec.ts",
+      "supabase/functions/widget-focus-action/focus-reorder.ts",
+      "supabase/functions/widget-register/widget-owner-context.ts",
+      "supabase/functions/widget-summary/summary-version.ts"
     ],
-    "rollback": "Redeploy the previously captured Edge version for each function; do not roll SQL back to make an Edge rollback appear successful."
+    "rollback": "Redeploy the previously captured Edge version for each function; do not roll SQL back to make an Edge rollback appear successful.",
+    "requiredSecrets": [
+      {
+        "name": "WIDGET_TOKEN_SIGNING_KEY",
+        "pattern": "^[0-9a-f]{64}$",
+        "verification": "After Edge deploy, a read-only invalid-body call to widget-register must return a validation error and never 503 WIDGET_TOKEN_SIGNING_UNAVAILABLE; secret value is never recorded in this manifest."
+      }
+    ],
+    "postDeploySmoke": [
+      "widget-register invalid-body call returns validation error (not 503 WIDGET_TOKEN_SIGNING_UNAVAILABLE)",
+      "widget-bootstrap-ticket invalid-body call returns validation error (not 503)"
+    ]
   },
   "android": {
     "requiredAfterEdge": true,
     "rebuildFromSourceGitSha": true,
     "candidateArtifact": "android/app/build/outputs/apk/debug/app-debug.apk",
-    "candidateObservedSha256": "B8FEFA586E4A32B5F17270AEB1D83E544A5EC1D4E618F013C9CDBA41D3FE6460",
-    "note": "The observed APK predates the selected release commit and must be rebuilt from the committed release source before installation."
+    "candidateObservedSha256": "FD3411D6039AFE0F85FB181580F8D50E1DB71C40878ECBA3433B7E4282E954B5",
+    "note": "Rebuilt from the committed release tree (HEAD 7300a297; source binding 8579b58e) with :app:assembleDebug --rerun-tasks; install only after the selected SQL and Edge revisions are live."
   },
   "rollback": [
     {

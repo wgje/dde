@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -33,7 +33,7 @@ type Manifest = {
   migrations: Migration[];
   preAssertions: Assertion[];
   postAssertions: Assertion[];
-  edge: { deployAfterSql: boolean; deployBeforeWeb: boolean; functions: Array<{ slug: string; verifyJwt: boolean; source: string }>; sharedSources: string[]; rollback: string };
+  edge: { deployAfterSql: boolean; deployBeforeWeb: boolean; functions: Array<{ slug: string; verifyJwt: boolean; source: string }>; sharedSources: string[]; requiredSecrets: Array<{ name: string; pattern: string; verification: string }>; postDeploySmoke: string[]; rollback: string };
   android: { requiredAfterEdge: boolean; rebuildFromSourceGitSha: boolean; candidateArtifact: string; candidateObservedSha256: string };
   rollback: Array<{ scope: string; policy: string }>;
   gates: { expectedGuardAfterPending: { unappliedHistorical: number; unappliedCurrent: number } };
@@ -63,6 +63,24 @@ function assertAssertions(items: Assertion[], label: string): void {
     expect(item.query !== undefined || item.source !== undefined).toBe(true);
     expect(item).toHaveProperty('expect');
   }
+}
+
+function relativeImports(file: string): string[] {
+  const source = readFileSync(path.join(root, file), 'utf8');
+  return [...source.matchAll(/from\s+['"](\.[^'"]+)['"]/g)].map(match => match[1]);
+}
+
+function resolveRelative(fromFile: string, spec: string): string {
+  return path.posix.normalize(path.posix.join(path.posix.dirname(fromFile), spec));
+}
+
+function ddlParamTypes(sql: string, name: string): string[] {
+  const match = sql.match(new RegExp(`CREATE OR REPLACE FUNCTION public\\.${name}\\(([\\s\\S]*?)\\)\\s*RETURNS`, 'i'));
+  if (!match) throw new Error(`missing function definition: ${name}`);
+  return match[1].split(',').map(part => part.trim()).filter(Boolean).map(part => {
+    const type = part.replace(/\s+default\s+[\s\S]*$/i, '').trim().split(/\s+/).slice(1).join(' ').toLowerCase();
+    return type === 'timestamptz' ? 'timestamp with time zone' : type;
+  });
 }
 
 describe('selected Widget hold release manifest', () => {
@@ -166,5 +184,53 @@ describe('selected Widget hold release manifest', () => {
     expect(manifest.android.candidateArtifact).toContain('app-debug.apk');
     expect(manifest.rollback.map(item => item.scope)).toEqual(['sql', 'edge', 'web', 'android']);
     expect(manifest.gates.expectedGuardAfterPending).toEqual({ unappliedHistorical: 90, unappliedCurrent: 0 });
+  });
+
+  it('declares the full transitive Edge source closure and the signing-key gate', () => {
+    const closure = new Set<string>();
+    const queue = manifest.edge.functions.map(fn => `${fn.source}/index.ts`);
+    while (queue.length > 0) {
+      const file = queue.pop() as string;
+      for (const spec of relativeImports(file)) {
+        const resolved = resolveRelative(file, spec);
+        expect(existsSync(path.join(root, resolved))).toBe(true);
+        if (!closure.has(resolved)) {
+          closure.add(resolved);
+          queue.push(resolved);
+        }
+      }
+    }
+    expect([...closure].sort()).toEqual([...manifest.edge.sharedSources].sort());
+    const secret = manifest.edge.requiredSecrets.find(item => item.name === 'WIDGET_TOKEN_SIGNING_KEY');
+    expect(secret).toBeDefined();
+    expect(secret?.pattern).toBe('^[0-9a-f]{64}$');
+    expect(secret).not.toHaveProperty('value');
+    expect(manifest.edge.postDeploySmoke.join(' ')).toContain('503 WIDGET_TOKEN_SIGNING_UNAVAILABLE');
+  });
+
+  it('blocks apply until historical released attachment rows are absent', () => {
+    const assertion = manifest.preAssertions.find(item => item.id === 'attachment-restore-released-absent');
+    expect(assertion).toBeDefined();
+    expect(assertion?.query).toContain('attachment_restore_runs');
+    expect(assertion?.query).toContain("state = 'released'");
+    expect(assertion?.expect).toBe(0);
+  });
+
+  it('pins post-apply RPC assertions to the migration definitions', () => {
+    const sql = manifest.migrations.map(migration => readFileSync(path.join(root, migration.path), 'utf8')).join('\n');
+    const expectations: Array<{ assertionId: string; name: string; types: string[] }> = [
+      { assertionId: 'release-rpc-present', name: 'release_attachment_restore_hold', types: ['uuid', 'uuid', 'text', 'text'] },
+      { assertionId: 'register-rpc-present', name: 'apply_widget_register_binding', types: ['uuid', 'jsonb', 'jsonb', 'jsonb'] },
+      { assertionId: 'rotate-rpc-present', name: 'apply_widget_rotate_with_receipt', types: ['uuid', 'uuid', 'text', 'integer', 'jsonb', 'jsonb', 'jsonb', 'timestamp with time zone'] },
+      { assertionId: 'bootstrap-rpcs-present', name: 'inspect_widget_bootstrap_ticket', types: ['jsonb', 'uuid'] },
+      { assertionId: 'bootstrap-rpcs-present', name: 'redeem_widget_bootstrap_context', types: ['jsonb', 'uuid'] },
+      { assertionId: 'bootstrap-rpcs-present', name: 'apply_widget_bootstrap_ticket_binding', types: ['jsonb', 'uuid', 'jsonb', 'jsonb', 'jsonb'] },
+    ];
+    for (const expectation of expectations) {
+      const types = ddlParamTypes(sql, expectation.name);
+      expect(types).toEqual(expectation.types);
+      const assertion = manifest.postAssertions.find(item => item.id === expectation.assertionId);
+      expect(assertion?.query).toContain(`public.${expectation.name}(${types.join(',')})`);
+    }
   });
 });
