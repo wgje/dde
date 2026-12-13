@@ -552,6 +552,8 @@ $t_owner_transfer$;
 
 DO $t_transfer_same_id_rebind$
 DECLARE
+  v_owner_a UUID := 'd2130000-0000-4000-8000-000000000001';
+  v_new_instance UUID := 'd2130000-0000-4000-8000-000000000432';
   v_owner_b UUID := 'd2130000-0000-4000-8000-000000000002';
   v_device UUID := 'd2130000-0000-4000-8000-000000000107';
   v_instance UUID := 'd2130000-0000-4000-8000-000000000431';
@@ -567,16 +569,32 @@ BEGIN
     pg_temp.t_instance(v_instance, 't-transfer-rebind', 3)
   ) INTO v_result;
 
-  IF v_result->>'ok' IS DISTINCT FROM 'true'
-    OR (v_result->>'instance_id')::UUID IS DISTINCT FROM v_instance
+  IF v_result->>'ok' IS DISTINCT FROM 'false'
+    OR (v_result->>'status')::INTEGER IS DISTINCT FROM 409
+    OR v_result->>'code' IS DISTINCT FROM 'WIDGET_INSTANCE_IDENTITY_CONFLICT'
   THEN
-    RAISE EXCEPTION 'same-id owner transfer failed: %', v_result;
+    RAISE EXCEPTION 'same-id cross-owner transfer was not refused: %', v_result;
   END IF;
-  IF (SELECT user_id FROM public.widget_instances WHERE id = v_instance) IS DISTINCT FROM v_owner_b THEN
-    RAISE EXCEPTION 'same-id instance was not rebound to the new owner';
+  IF (SELECT user_id FROM public.widget_instances WHERE id = v_instance) IS DISTINCT FROM v_owner_a
+    OR (SELECT installed_at FROM public.widget_instances WHERE id = v_instance) IS DISTINCT FROM '2000-01-01T00:00:00Z'::TIMESTAMPTZ
+  THEN
+    RAISE EXCEPTION 'refused transfer changed the original owner history';
   END IF;
-  IF (SELECT installed_at FROM public.widget_instances WHERE id = v_instance) <= '2000-01-01T00:00:00Z'::TIMESTAMPTZ THEN
-    RAISE EXCEPTION 'same-id rebind did not refresh installed_at';
+
+  SELECT public.apply_widget_register_binding(
+    v_owner_b,
+    pg_temp.t_patch('rotate', v_device, v_owner_b, 't-transfer-rebind',
+      pg_temp.t_gen('transfer-rebind-secret'), pg_temp.t_gen('transfer-rebind-token-3'), 3),
+    v_observed,
+    pg_temp.t_instance(v_new_instance, 't-transfer-rebind', 3)
+  ) INTO v_result;
+  IF v_result->>'ok' IS DISTINCT FROM 'true'
+    OR (v_result->>'instance_id')::UUID IS DISTINCT FROM v_new_instance
+    OR (SELECT user_id FROM public.widget_instances WHERE id = v_new_instance) IS DISTINCT FROM v_owner_b
+    OR (SELECT user_id FROM public.widget_instances WHERE id = v_instance) IS DISTINCT FROM v_owner_a
+    OR (SELECT uninstalled_at FROM public.widget_instances WHERE id = v_instance) IS NULL
+  THEN
+    RAISE EXCEPTION 'new UUID transfer did not preserve old history and activate new owner: %', v_result;
   END IF;
 END;
 $t_transfer_same_id_rebind$;

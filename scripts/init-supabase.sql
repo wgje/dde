@@ -24884,6 +24884,7 @@ $r161_write_intent_verify$;
 COMMENT ON FUNCTION public.sync_apply_command_domain_tables() IS
   'Owner-scoped command domain apply. Task writes forward envelope intent.writeIntent in both flat and nested task payloads before the write-intent guard; task deletes retain exact receipt checks.';
 
+BEGIN;
 -- Source migration 20261210100000_external_source_links_lowercase_constraint_repair.sql sha256 4a469efcb559167cf83fa3bd0bfdda1e3fc1f5c0660e906618f744626459be82
 -- Forward-only convergence for SiYuan block-id constraints.
 -- Existing uppercase or otherwise invalid pointers are never rewritten; the
@@ -24969,6 +24970,7 @@ ALTER TABLE public.external_source_links
 ALTER TABLE public.external_source_links
   RENAME CONSTRAINT external_source_links_uri_lowercase_check
   TO external_source_links_uri_check;
+COMMIT;
 
 -- Source migration 20261211010000_connection_relation_kind.sql
 
@@ -25151,18 +25153,10 @@ REVOKE ALL ON TABLE public.task_structure_task_only_restore_receipts
 -- later writer tries to call the older full-manifest restore, the terminal
 -- receipt prevents the manifest from claiming a full structural restore.
 CREATE OR REPLACE FUNCTION public.guard_task_structure_task_only_terminal()
-RETURNS trigger
-LANGUAGE plpgsql
-SECURITY INVOKER
-SET search_path = pg_catalog
-AS $function$
+RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $function$
 BEGIN
-  IF NEW.status = 'restored' AND EXISTS (
-    SELECT 1 FROM public.task_structure_task_only_restore_receipts r
-    WHERE r.operation_id = NEW.operation_id
-  ) THEN
-    RAISE EXCEPTION 'task-only restore is terminal'
-      USING ERRCODE = 'P0001';
+  IF NEW.status = 'restored' AND EXISTS (SELECT 1 FROM public.task_structure_task_only_restore_receipts r WHERE r.operation_id = NEW.operation_id) THEN
+    RAISE EXCEPTION 'task-only restore is terminal' USING ERRCODE = 'P0001';
   END IF;
   RETURN NEW;
 END;
@@ -25443,48 +25437,17 @@ GRANT EXECUTE ON FUNCTION public.sync_restore_task_only_v1(JSONB)
   TO authenticated;
 
 CREATE OR REPLACE FUNCTION public.sync_get_task_structure_task_only_restore_v1(payload JSONB)
-RETURNS JSONB
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = pg_catalog, pg_temp
-AS $function$
+RETURNS JSONB LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $function$
 DECLARE
   v_owner UUID := auth.uid();
   v_operation_id UUID := NULLIF(payload->>'operation_id', '')::UUID;
   v_restore_operation_id UUID := NULLIF(payload->>'restore_operation_id', '')::UUID;
   v_receipt public.task_structure_task_only_restore_receipts%ROWTYPE;
 BEGIN
-  IF v_owner IS NULL OR (v_operation_id IS NULL AND v_restore_operation_id IS NULL)
-     OR (v_operation_id IS NOT NULL AND v_restore_operation_id IS NOT NULL) THEN
-    RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'missing_or_ambiguous_identity');
-  END IF;
-
-  IF v_operation_id IS NOT NULL THEN
-    SELECT * INTO v_receipt
-    FROM public.task_structure_task_only_restore_receipts r
-    WHERE r.owner_id = v_owner AND r.operation_id = v_operation_id;
-  ELSE
-    SELECT * INTO v_receipt
-    FROM public.task_structure_task_only_restore_receipts r
-    WHERE r.owner_id = v_owner AND r.restore_operation_id = v_restore_operation_id;
-  END IF;
-  IF NOT FOUND THEN
-    RETURN jsonb_build_object('status', 'rejected', 'reason', 'receipt_not_found');
-  END IF;
-
-  RETURN jsonb_build_object(
-    'status', 'ok',
-    'mode', 'task-only',
-    'operation_id', v_receipt.operation_id,
-    'restore_operation_id', v_receipt.restore_operation_id,
-    'project_id', v_receipt.project_id,
-    'deleted_task_id', v_receipt.deleted_task_id,
-    'expected_deleted_at', v_receipt.expected_deleted_at,
-    'manifest_digest', v_receipt.manifest_digest,
-    'request_digest', v_receipt.request_digest,
-    'restored_revision', v_receipt.restored_revision::TEXT,
-    'restored_at', v_receipt.restored_at
-  );
+  IF v_owner IS NULL OR (v_operation_id IS NULL AND v_restore_operation_id IS NULL) OR (v_operation_id IS NOT NULL AND v_restore_operation_id IS NOT NULL) THEN RETURN jsonb_build_object('status', 'unauthorized', 'reason', 'missing_or_ambiguous_identity'); END IF;
+  IF v_operation_id IS NOT NULL THEN SELECT * INTO v_receipt FROM public.task_structure_task_only_restore_receipts r WHERE r.owner_id = v_owner AND r.operation_id = v_operation_id; ELSE SELECT * INTO v_receipt FROM public.task_structure_task_only_restore_receipts r WHERE r.owner_id = v_owner AND r.restore_operation_id = v_restore_operation_id; END IF;
+  IF NOT FOUND THEN RETURN jsonb_build_object('status', 'rejected', 'reason', 'receipt_not_found'); END IF;
+  RETURN jsonb_build_object('status', 'ok', 'mode', 'task-only', 'operation_id', v_receipt.operation_id, 'restore_operation_id', v_receipt.restore_operation_id, 'project_id', v_receipt.project_id, 'deleted_task_id', v_receipt.deleted_task_id, 'expected_deleted_at', v_receipt.expected_deleted_at, 'manifest_digest', v_receipt.manifest_digest, 'request_digest', v_receipt.request_digest, 'restored_revision', v_receipt.restored_revision::TEXT, 'restored_at', v_receipt.restored_at);
 END;
 $function$;
 
@@ -26400,6 +26363,7 @@ GRANT EXECUTE ON FUNCTION public.sync_pull_offline_projections_v2() TO authentic
 
 NOTIFY pgrst, 'reload schema';
 
+BEGIN;
 -- Source migration 20261211160000_task_structure_lifecycle_claims.sql sha256 d1004ffcee6189b26dbaa6e038d685fd4a3257e36adc8ffe2afdf75bda40ba5d
 SET LOCAL lock_timeout = '5s';
 SET LOCAL statement_timeout = '60s';
@@ -28421,6 +28385,7 @@ $$;
 
 
 NOTIFY pgrst, 'reload schema';
+COMMIT;
 
 -- Source migration 20261212180000_claimed_task_upsert_update_path.sql sha256 594d2ce17ea0c0d271436e3630f45e8b8ae78f94afe8bd32ba9ea15f63ae928c
 SET LOCAL lock_timeout = '5s';
@@ -29367,3 +29332,4216 @@ REVOKE ALL ON FUNCTION public.sync_restore_task_structure_operation_v1__legacy(J
 REVOKE ALL ON FUNCTION public.sync_restore_task_only_v1__legacy(JSONB)
   FROM PUBLIC, anon, authenticated, service_role;
 NOTIFY pgrst, 'reload schema';
+
+-- BEGIN 20261213020000_widget_register_owner_history_generation.sql
+-- Forward merge: production atomic-generation registration + owner history.
+-- Production already carries the explicit-rotate sibling-generation promotion;
+-- this forward keeps that behavior and adds owner-scoped host identity so a
+-- new account can bind the same installation without erasing prior-owner rows.
+-- It is intentionally additive to the frozen 081300/090100 sources; do not
+-- replace production with either old body.
+BEGIN;
+SET LOCAL statement_timeout = '30s';
+SET LOCAL lock_timeout = '5s';
+SET LOCAL TIME ZONE 'UTC';
+
+-- Approved preimages are exactly one of:
+--   1. one canonical old UNIQUE(device_id, host_instance_id) object (the
+--      constraint-backed index is not counted as a second object), or
+--   2. the exact canonical owner-scoped unique index, with no old object.
+-- Any other unique object, same-name drift, unknown owner, NULL/duplicate
+-- candidate, or mixed state aborts before DDL. The preimage row count and ID
+-- digest are captured so the postcondition can prove rows and IDs survived.
+DO $widget_instance_owner_scope$
+DECLARE
+  v_table_oid OID := pg_catalog.to_regclass('public.widget_instances');
+  v_attnum_id SMALLINT;
+  v_attnum_device SMALLINT;
+  v_attnum_user SMALLINT;
+  v_attnum_host SMALLINT;
+  v_old_constraint_count INTEGER := 0;
+  v_old_index_count INTEGER := 0;
+  v_final_index_count INTEGER := 0;
+  v_other_unique_count INTEGER := 0;
+  v_old_kind TEXT;
+  v_old_name TEXT;
+  v_old_def TEXT;
+  v_old_index_name TEXT;
+  v_old_index_def TEXT;
+  v_state TEXT;
+  v_duplicate_groups BIGINT := 0;
+  v_null_rows BIGINT := 0;
+  v_row_count BIGINT := 0;
+  v_id_digest TEXT;
+  v_register_oid OID := pg_catalog.to_regprocedure('public.apply_widget_register_binding(uuid,jsonb,jsonb,jsonb)');
+BEGIN
+  IF v_table_oid IS NULL THEN
+    RAISE EXCEPTION 'WIDGET_OWNER_SCOPE_TABLE_MISSING' USING ERRCODE = 'P0001';
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_class AS class_row
+    JOIN pg_catalog.pg_roles AS role_row ON role_row.oid = class_row.relowner
+    WHERE class_row.oid = v_table_oid AND class_row.relkind = 'r'
+      AND role_row.rolname = 'postgres'
+  ) THEN
+    RAISE EXCEPTION 'WIDGET_OWNER_SCOPE_TABLE_OWNER_OR_KIND_DRIFT' USING ERRCODE = 'P0001';
+  END IF;
+  LOCK TABLE public.widget_instances IN SHARE ROW EXCLUSIVE MODE;
+
+  SELECT attribute_row.attnum INTO v_attnum_id
+  FROM pg_catalog.pg_attribute AS attribute_row
+  WHERE attribute_row.attrelid = v_table_oid AND attribute_row.attname = 'id'
+    AND NOT attribute_row.attisdropped AND attribute_row.atttypid = 'uuid'::regtype AND attribute_row.attnotnull;
+  SELECT attribute_row.attnum INTO v_attnum_device
+  FROM pg_catalog.pg_attribute AS attribute_row
+  WHERE attribute_row.attrelid = v_table_oid AND attribute_row.attname = 'device_id'
+    AND NOT attribute_row.attisdropped AND attribute_row.atttypid = 'uuid'::regtype AND attribute_row.attnotnull;
+  SELECT attribute_row.attnum INTO v_attnum_user
+  FROM pg_catalog.pg_attribute AS attribute_row
+  WHERE attribute_row.attrelid = v_table_oid AND attribute_row.attname = 'user_id'
+    AND NOT attribute_row.attisdropped AND attribute_row.atttypid = 'uuid'::regtype AND attribute_row.attnotnull;
+  SELECT attribute_row.attnum INTO v_attnum_host
+  FROM pg_catalog.pg_attribute AS attribute_row
+  WHERE attribute_row.attrelid = v_table_oid AND attribute_row.attname = 'host_instance_id'
+    AND NOT attribute_row.attisdropped AND attribute_row.atttypid = 'text'::regtype AND attribute_row.attnotnull;
+  IF v_attnum_id IS NULL OR v_attnum_device IS NULL OR v_attnum_user IS NULL OR v_attnum_host IS NULL THEN
+    RAISE EXCEPTION 'WIDGET_OWNER_SCOPE_REQUIRED_COLUMN_TYPE_OR_NULLABILITY_DRIFT' USING ERRCODE = 'P0001';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_constraint AS constraint_row
+    JOIN pg_catalog.pg_index AS index_meta ON index_meta.indexrelid = constraint_row.conindid
+    WHERE constraint_row.conrelid = v_table_oid AND constraint_row.contype = 'p'
+      AND constraint_row.conkey = ARRAY[v_attnum_id]::SMALLINT[]
+      AND constraint_row.condeferrable = FALSE AND constraint_row.condeferred = FALSE
+      AND constraint_row.convalidated AND index_meta.indisunique AND index_meta.indisvalid
+      AND index_meta.indisready AND index_meta.indislive AND index_meta.indisprimary
+      AND index_meta.indpred IS NULL AND index_meta.indexprs IS NULL
+  ) THEN
+    RAISE EXCEPTION 'WIDGET_OWNER_SCOPE_PRIMARY_KEY_DRIFT' USING ERRCODE = 'P0001';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_constraint AS constraint_row
+    WHERE constraint_row.conrelid = v_table_oid AND constraint_row.contype = 'f'
+      AND constraint_row.conkey = ARRAY[v_attnum_device]::SMALLINT[]
+      AND constraint_row.confrelid = 'public.widget_devices'::regclass
+      AND constraint_row.confdeltype = 'c' AND constraint_row.confupdtype = 'a'
+      AND constraint_row.condeferrable = FALSE AND constraint_row.convalidated
+  ) OR NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_constraint AS constraint_row
+    WHERE constraint_row.conrelid = v_table_oid AND constraint_row.contype = 'f'
+      AND constraint_row.conkey = ARRAY[v_attnum_user]::SMALLINT[]
+      AND constraint_row.confrelid = 'auth.users'::regclass
+      AND constraint_row.confdeltype = 'c' AND constraint_row.confupdtype = 'a'
+      AND constraint_row.condeferrable = FALSE AND constraint_row.convalidated
+  ) THEN
+    RAISE EXCEPTION 'WIDGET_OWNER_SCOPE_FOREIGN_KEY_DRIFT' USING ERRCODE = 'P0001';
+  END IF;
+
+  SELECT count(*), min(constraint_row.conname::TEXT),
+         min(pg_catalog.pg_get_constraintdef(constraint_row.oid, TRUE))
+  INTO v_old_constraint_count, v_old_name, v_old_def
+  FROM pg_catalog.pg_constraint AS constraint_row
+  WHERE constraint_row.conrelid = v_table_oid AND constraint_row.contype = 'u'
+    AND constraint_row.conname = 'widget_instances_device_id_host_instance_id_key';
+  IF v_old_constraint_count = 1 THEN
+    v_old_kind := 'constraint';
+  END IF;
+  IF v_old_constraint_count = 1 AND NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_constraint AS constraint_row
+    JOIN pg_catalog.pg_index AS index_meta ON index_meta.indexrelid = constraint_row.conindid
+    JOIN pg_catalog.pg_class AS index_class ON index_class.oid = index_meta.indexrelid
+    JOIN pg_catalog.pg_class AS table_class ON table_class.oid = constraint_row.conrelid
+    JOIN pg_catalog.pg_am AS access_method ON access_method.oid = index_class.relam
+    WHERE constraint_row.conrelid = v_table_oid
+      AND constraint_row.conname = 'widget_instances_device_id_host_instance_id_key'
+      AND constraint_row.conkey = ARRAY[v_attnum_device, v_attnum_host]::SMALLINT[]
+      AND constraint_row.condeferrable = FALSE AND constraint_row.condeferred = FALSE
+      AND constraint_row.convalidated
+      AND pg_catalog.regexp_replace(pg_catalog.pg_get_constraintdef(constraint_row.oid, TRUE), '\s+', ' ', 'g') = 'UNIQUE (device_id, host_instance_id)'
+      AND index_meta.indisunique AND index_meta.indisvalid AND index_meta.indisready
+      AND index_meta.indislive AND index_meta.indisprimary = FALSE
+      AND index_meta.indisexclusion = FALSE AND index_meta.indimmediate
+      AND index_meta.indpred IS NULL AND index_meta.indexprs IS NULL
+      AND index_meta.indnkeyatts = 2 AND index_meta.indnatts = 2
+      AND access_method.amname = 'btree'
+      AND pg_catalog.pg_get_userbyid(index_class.relowner) = pg_catalog.pg_get_userbyid(table_class.relowner)
+      AND pg_catalog.pg_get_indexdef(index_meta.indexrelid) =
+          'CREATE UNIQUE INDEX widget_instances_device_id_host_instance_id_key ON public.widget_instances USING btree (device_id, host_instance_id)'
+  ) THEN
+    RAISE EXCEPTION 'WIDGET_OWNER_SCOPE_OLD_CONSTRAINT_SHAPE_DRIFT name=% definition=%',
+      v_old_name, v_old_def USING ERRCODE = 'P0001';
+  END IF;
+
+  SELECT count(*), min(index_class.relname::TEXT),
+         min(pg_catalog.pg_get_indexdef(index_meta.indexrelid))
+  INTO v_old_index_count, v_old_index_name, v_old_index_def
+  FROM pg_catalog.pg_index AS index_meta
+  JOIN pg_catalog.pg_class AS index_class ON index_class.oid = index_meta.indexrelid
+  WHERE index_meta.indrelid = v_table_oid AND index_meta.indisunique
+    AND index_class.relname = 'widget_instances_device_id_host_instance_id_key'
+    AND NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_constraint AS constraint_row
+      WHERE constraint_row.conrelid = v_table_oid AND constraint_row.conindid = index_meta.indexrelid
+    );
+  IF v_old_index_count = 1 THEN
+    -- A standalone old index is the preimage; keep its own name/definition.
+    v_old_kind := 'index';
+    v_old_name := v_old_index_name;
+    v_old_def := v_old_index_def;
+  ELSIF v_old_constraint_count = 1 THEN
+    -- The COUNT above nulls the constraint aliases; restore the validated
+    -- constraint identity before the DROP.
+    SELECT constraint_row.conname::TEXT,
+           pg_catalog.pg_get_constraintdef(constraint_row.oid, TRUE)
+    INTO v_old_name, v_old_def
+    FROM pg_catalog.pg_constraint AS constraint_row
+    WHERE constraint_row.conrelid = v_table_oid
+      AND constraint_row.contype = 'u'
+      AND constraint_row.conname = 'widget_instances_device_id_host_instance_id_key';
+    v_old_kind := 'constraint';
+  END IF;
+  IF v_old_index_count = 1 AND NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_index AS index_meta
+    JOIN pg_catalog.pg_class AS index_class ON index_class.oid = index_meta.indexrelid
+    JOIN pg_catalog.pg_class AS table_class ON table_class.oid = index_meta.indrelid
+    JOIN pg_catalog.pg_am AS access_method ON access_method.oid = index_class.relam
+    WHERE index_meta.indrelid = v_table_oid
+      AND index_meta.indisunique AND index_meta.indisvalid AND index_meta.indisready
+      AND index_meta.indislive AND index_meta.indisprimary = FALSE
+      AND index_meta.indisexclusion = FALSE AND index_meta.indimmediate
+      AND index_meta.indpred IS NULL AND index_meta.indexprs IS NULL
+      AND index_meta.indnkeyatts = 2 AND index_meta.indnatts = 2
+      AND access_method.amname = 'btree'
+      AND pg_catalog.pg_get_userbyid(index_class.relowner) = pg_catalog.pg_get_userbyid(table_class.relowner)
+      AND pg_catalog.pg_get_indexdef(index_meta.indexrelid) =
+          'CREATE UNIQUE INDEX widget_instances_device_id_host_instance_id_key ON public.widget_instances USING btree (device_id, host_instance_id)'
+      AND (
+        SELECT pg_catalog.array_agg(attribute_row.attname::TEXT ORDER BY key_row.ord)
+        FROM pg_catalog.unnest(index_meta.indkey) WITH ORDINALITY AS key_row(attnum, ord)
+        JOIN pg_catalog.pg_attribute AS attribute_row
+          ON attribute_row.attrelid = index_meta.indrelid AND attribute_row.attnum = key_row.attnum
+      ) = ARRAY['device_id', 'host_instance_id']::TEXT[]
+  ) THEN
+    RAISE EXCEPTION 'WIDGET_OWNER_SCOPE_OLD_INDEX_SHAPE_DRIFT name=% definition=%',
+      v_old_index_name, v_old_index_def USING ERRCODE = 'P0001';
+  END IF;
+
+  SELECT count(*) INTO v_final_index_count
+  FROM pg_catalog.pg_index AS index_meta
+  JOIN pg_catalog.pg_class AS index_class ON index_class.oid = index_meta.indexrelid
+  WHERE index_meta.indrelid = v_table_oid AND index_meta.indisunique
+    AND index_class.relname = 'widget_instances_device_owner_host_key';
+  IF v_final_index_count = 1 AND NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_index AS index_meta
+    JOIN pg_catalog.pg_class AS index_class ON index_class.oid = index_meta.indexrelid
+    JOIN pg_catalog.pg_class AS table_class ON table_class.oid = index_meta.indrelid
+    JOIN pg_catalog.pg_am AS access_method ON access_method.oid = index_class.relam
+    WHERE index_meta.indrelid = v_table_oid
+      AND index_meta.indisunique AND index_meta.indisvalid AND index_meta.indisready
+      AND index_meta.indislive AND index_meta.indisprimary = FALSE
+      AND index_meta.indisexclusion = FALSE AND index_meta.indimmediate
+      AND index_meta.indpred IS NULL AND index_meta.indexprs IS NULL
+      AND index_meta.indnkeyatts = 3 AND index_meta.indnatts = 3
+      AND access_method.amname = 'btree'
+      AND pg_catalog.pg_get_userbyid(index_class.relowner) = pg_catalog.pg_get_userbyid(table_class.relowner)
+      AND pg_catalog.pg_get_indexdef(index_meta.indexrelid) =
+          'CREATE UNIQUE INDEX widget_instances_device_owner_host_key ON public.widget_instances USING btree (device_id, user_id, host_instance_id)'
+      AND NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_constraint AS constraint_row
+        WHERE constraint_row.conrelid = v_table_oid AND constraint_row.conindid = index_meta.indexrelid
+      )
+      AND (
+        SELECT pg_catalog.array_agg(attribute_row.attname::TEXT ORDER BY key_row.ord)
+        FROM pg_catalog.unnest(index_meta.indkey) WITH ORDINALITY AS key_row(attnum, ord)
+        JOIN pg_catalog.pg_attribute AS attribute_row
+          ON attribute_row.attrelid = index_meta.indrelid AND attribute_row.attnum = key_row.attnum
+      ) = ARRAY['device_id', 'user_id', 'host_instance_id']::TEXT[]
+  ) THEN
+    RAISE EXCEPTION 'WIDGET_OWNER_SCOPE_FINAL_INDEX_SHAPE_DRIFT' USING ERRCODE = 'P0001';
+  END IF;
+
+  IF pg_catalog.to_regclass('public.widget_instances_device_id_host_instance_id_key') IS NOT NULL
+    AND v_old_constraint_count + v_old_index_count = 0 THEN
+    RAISE EXCEPTION 'WIDGET_OWNER_SCOPE_OLD_NAME_DRIFT' USING ERRCODE = 'P0001';
+  END IF;
+  IF pg_catalog.to_regclass('public.widget_instances_device_owner_host_key') IS NOT NULL
+    AND v_final_index_count = 0 THEN
+    RAISE EXCEPTION 'WIDGET_OWNER_SCOPE_FINAL_NAME_DRIFT' USING ERRCODE = 'P0001';
+  END IF;
+
+  SELECT count(*) INTO v_other_unique_count FROM (
+    SELECT constraint_row.oid::TEXT AS object_id FROM pg_catalog.pg_constraint AS constraint_row
+    WHERE constraint_row.conrelid = v_table_oid AND constraint_row.contype = 'u'
+      AND constraint_row.conname <> 'widget_instances_device_id_host_instance_id_key'
+    UNION ALL
+    SELECT index_meta.indexrelid::TEXT FROM pg_catalog.pg_index AS index_meta
+    JOIN pg_catalog.pg_class AS index_class ON index_class.oid = index_meta.indexrelid
+    WHERE index_meta.indrelid = v_table_oid AND index_meta.indisunique AND NOT index_meta.indisprimary
+      AND index_class.relname NOT IN ('widget_instances_device_owner_host_key', 'widget_instances_device_id_host_instance_id_key')
+      AND NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_constraint AS constraint_row
+        WHERE constraint_row.conrelid = v_table_oid AND constraint_row.conindid = index_meta.indexrelid
+      )
+  ) AS other_unique;
+  IF v_other_unique_count <> 0 OR v_old_constraint_count > 1 OR v_old_index_count > 1
+    OR v_final_index_count > 1
+    OR (v_old_constraint_count + v_old_index_count + v_final_index_count) > 1
+  THEN
+    RAISE EXCEPTION 'WIDGET_OWNER_SCOPE_UNIQUE_OBJECT_COUNT old_constraints=% old_indexes=% final_indexes=% other=%',
+      v_old_constraint_count, v_old_index_count, v_final_index_count, v_other_unique_count USING ERRCODE = 'P0001';
+  END IF;
+
+  SELECT count(*) INTO v_duplicate_groups FROM (
+    SELECT 1 FROM public.widget_instances
+    GROUP BY device_id, user_id, host_instance_id HAVING count(*) > 1
+  ) AS duplicate_candidate;
+  SELECT count(*) INTO v_null_rows FROM public.widget_instances
+  WHERE device_id IS NULL OR user_id IS NULL OR host_instance_id IS NULL;
+  IF v_duplicate_groups <> 0 OR v_null_rows <> 0 THEN
+    RAISE EXCEPTION 'WIDGET_OWNER_SCOPE_DUPLICATE_OR_NULL_CANDIDATE duplicate_groups=% null_rows=%',
+      v_duplicate_groups, v_null_rows USING ERRCODE = 'P0001';
+  END IF;
+
+  IF v_old_constraint_count + v_old_index_count = 1 AND v_final_index_count = 0 THEN
+    v_state := 'pre';
+  ELSIF v_old_constraint_count + v_old_index_count = 0 AND v_final_index_count = 1 THEN
+    v_state := 'post';
+  ELSE
+    RAISE EXCEPTION 'WIDGET_OWNER_SCOPE_PREIMAGE_NOT_APPROVED old_constraints=% old_indexes=% final_indexes=%',
+      v_old_constraint_count, v_old_index_count, v_final_index_count USING ERRCODE = 'P0001';
+  END IF;
+
+  IF v_register_oid IS NULL
+    OR (SELECT count(*) FROM pg_catalog.pg_proc AS function_row
+        JOIN pg_catalog.pg_namespace AS namespace_row ON namespace_row.oid = function_row.pronamespace
+        WHERE namespace_row.nspname = 'public' AND function_row.proname = 'apply_widget_register_binding') <> 1
+    OR NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_proc AS function_row
+      WHERE function_row.oid = v_register_oid
+        AND function_row.proowner = 'postgres'::regrole AND function_row.prosecdef
+        AND function_row.proconfig = ARRAY['search_path=""']::TEXT[]
+        AND function_row.prorettype = 'jsonb'::regtype AND function_row.prokind = 'f'
+        AND function_row.pronargdefaults = 1
+        AND function_row.proargnames = ARRAY['p_user_id', 'p_device_patch', 'p_observed_device', 'p_instance']::TEXT[]
+        AND pg_catalog.has_function_privilege('service_role', function_row.oid, 'EXECUTE')
+        AND NOT pg_catalog.has_function_privilege('anon', function_row.oid, 'EXECUTE')
+        AND NOT pg_catalog.has_function_privilege('authenticated', function_row.oid, 'EXECUTE')
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_catalog.aclexplode(COALESCE(function_row.proacl, pg_catalog.acldefault('f', function_row.proowner))) AS acl
+          WHERE acl.grantee NOT IN (function_row.proowner, 'service_role'::regrole) OR acl.grantee = 0
+        )
+    )
+  THEN
+    RAISE EXCEPTION 'WIDGET_OWNER_SCOPE_REGISTER_AUTHORITY_DRIFT' USING ERRCODE = 'P0001';
+  END IF;
+
+  -- Exact reviewed preimages only. Marker text alone is not authority:
+  -- production atomic-generation (edb43840...), the reviewed owner-history
+  -- source (e8b5a27f...), or this migration's own final body (e0d1375a...).
+  -- The old 081300 body (10a45f0a...) and any spoof are rejected.
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_proc AS function_row
+    WHERE function_row.oid = v_register_oid
+      AND pg_catalog.md5(function_row.prosrc) = ANY (ARRAY[
+        'edb43840d1db3e7705785097f6649429',
+        'e8b5a27ff8881e6644b72866fc93b0a8',
+        'e0d1375ac51960053cb2b62c66899c7f'
+      ]::TEXT[])
+      AND (function_row.prosrc LIKE '%v_sibling_promotion_eligible%'
+        OR function_row.prosrc LIKE '%v_owner_changed%')
+  ) THEN
+    RAISE EXCEPTION 'WIDGET_REGISTER_PREIMAGE_UNRECOGNIZED' USING ERRCODE = 'P0001';
+  END IF;
+
+  SELECT count(*), pg_catalog.md5(COALESCE(pg_catalog.string_agg(id::TEXT, ',' ORDER BY id), ''))
+  INTO v_row_count, v_id_digest FROM public.widget_instances;
+
+  DROP TABLE IF EXISTS pg_temp.r160_widget_owner_scope_preimage;
+  CREATE TEMP TABLE pg_temp.r160_widget_owner_scope_preimage (
+    state TEXT NOT NULL, old_kind TEXT, old_name TEXT, old_def TEXT,
+    row_count BIGINT NOT NULL, id_digest TEXT NOT NULL
+  ) ON COMMIT DROP;
+  INSERT INTO pg_temp.r160_widget_owner_scope_preimage
+  VALUES (v_state, v_old_kind, v_old_name, v_old_def, v_row_count, v_id_digest);
+
+  RAISE NOTICE 'WIDGET_OWNER_SCOPE_PREIMAGE state=% old_kind=% old_name=% rows=% id_digest=%',
+    v_state, v_old_kind, v_old_name, v_row_count, v_id_digest;
+
+  IF v_state = 'pre' THEN
+    IF v_old_kind = 'constraint' THEN
+      EXECUTE pg_catalog.format('ALTER TABLE public.widget_instances DROP CONSTRAINT %I', v_old_name);
+    ELSE
+      EXECUTE pg_catalog.format('DROP INDEX public.%I', v_old_name);
+    END IF;
+    EXECUTE 'CREATE UNIQUE INDEX widget_instances_device_owner_host_key ON public.widget_instances (device_id, user_id, host_instance_id)';
+  END IF;
+END
+$widget_instance_owner_scope$;
+
+CREATE OR REPLACE FUNCTION public.apply_widget_register_binding(
+  p_user_id UUID,
+  p_device_patch JSONB,
+  p_observed_device JSONB,
+  p_instance JSONB DEFAULT NULL
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $apply_widget_register_binding$
+DECLARE
+  v_now TIMESTAMPTZ;
+  v_action TEXT;
+  v_device_id UUID;
+  v_platform TEXT;
+  v_installation_id TEXT;
+  v_secret_hash TEXT;
+  v_token_hash TEXT;
+  v_patch_generation INTEGER;
+  v_expires_at TIMESTAMPTZ;
+  v_push_token TEXT;
+  v_push_token_present BOOLEAN;
+  v_capabilities JSONB;
+  v_last_bound_user_hash TEXT;
+  v_observed_id UUID;
+  v_observed_user_id UUID;
+  v_observed_platform TEXT;
+  v_observed_installation_id TEXT;
+  v_observed_generation INTEGER;
+  v_observed_token_hash TEXT;
+  v_observed_secret_hash TEXT;
+  v_observed_revoked_at TIMESTAMPTZ;
+  v_observed_expires_at TIMESTAMPTZ;
+  v_instance_id UUID;
+  v_instance_host_instance_id TEXT;
+  v_instance_size_bucket TEXT;
+  v_instance_config_scope TEXT;
+  v_instance_privacy_mode TEXT;
+  v_instance_generation INTEGER;
+  v_device public.widget_devices%ROWTYPE;
+  v_installation_owner public.widget_devices%ROWTYPE;
+  v_instance public.widget_instances%ROWTYPE;
+  v_instance_found BOOLEAN;
+  v_device_found BOOLEAN;
+  v_generation INTEGER;
+  v_previous_generation INTEGER;
+  v_sibling_promotion_eligible BOOLEAN := FALSE;
+  v_previous_owner_id UUID;
+  v_owner_changed BOOLEAN := FALSE;
+  v_instance_by_id public.widget_instances%ROWTYPE;
+  v_instance_id_result UUID;
+  v_keys TEXT[];
+  v_allowed TEXT[];
+BEGIN
+  v_now := pg_catalog.clock_timestamp();
+  IF p_user_id IS NULL THEN
+    RAISE EXCEPTION 'WIDGET_REGISTER_INVALID_OWNER' USING ERRCODE = '22023';
+  END IF;
+  IF p_device_patch IS NULL OR pg_catalog.jsonb_typeof(p_device_patch) IS DISTINCT FROM 'object' THEN
+    RAISE EXCEPTION 'WIDGET_REGISTER_INVALID_DEVICE_PATCH' USING ERRCODE = '22023';
+  END IF;
+
+  SELECT pg_catalog.array_agg(key) INTO v_keys FROM pg_catalog.jsonb_object_keys(p_device_patch) AS key;
+  v_allowed := ARRAY[
+    'action','id','user_id','platform','installation_id','secret_hash','token_hash',
+    'capabilities','binding_generation','expires_at','last_bound_user_hash','push_token'
+  ];
+  IF EXISTS (SELECT 1 FROM pg_catalog.unnest(v_keys) AS key WHERE key <> ALL(v_allowed)) THEN
+    RAISE EXCEPTION 'WIDGET_REGISTER_UNKNOWN_DEVICE_FIELD' USING ERRCODE = '22023';
+  END IF;
+
+  v_action := p_device_patch->>'action';
+  IF v_action IS NULL OR v_action NOT IN ('register', 'rotate') THEN
+    RAISE EXCEPTION 'WIDGET_REGISTER_INVALID_ACTION' USING ERRCODE = '22023';
+  END IF;
+  IF NULLIF(p_device_patch->>'user_id', '')::UUID IS DISTINCT FROM p_user_id THEN
+    RAISE EXCEPTION 'WIDGET_REGISTER_OWNER_PATCH_MISMATCH' USING ERRCODE = '22023';
+  END IF;
+  IF NOT (p_device_patch ? 'binding_generation') THEN
+    RAISE EXCEPTION 'WIDGET_REGISTER_PATCH_GENERATION_REQUIRED' USING ERRCODE = '22023';
+  END IF;
+
+  v_device_id := NULLIF(p_device_patch->>'id', '')::UUID;
+  v_platform := NULLIF(p_device_patch->>'platform', '');
+  v_installation_id := NULLIF(p_device_patch->>'installation_id', '');
+  v_secret_hash := NULLIF(p_device_patch->>'secret_hash', '');
+  v_token_hash := NULLIF(p_device_patch->>'token_hash', '');
+  v_patch_generation := NULLIF(p_device_patch->>'binding_generation', '')::INTEGER;
+  v_expires_at := NULLIF(p_device_patch->>'expires_at', '')::TIMESTAMPTZ;
+  v_capabilities := p_device_patch->'capabilities';
+  v_last_bound_user_hash := NULLIF(p_device_patch->>'last_bound_user_hash', '');
+  v_push_token_present := p_device_patch ? 'push_token';
+  v_push_token := p_device_patch->>'push_token';
+
+  IF v_device_id IS NULL OR v_platform IS DISTINCT FROM 'android-widget'
+    OR v_installation_id IS NULL OR pg_catalog.length(v_installation_id) > 128
+    OR v_secret_hash IS NULL OR v_secret_hash !~ '^[0-9a-f]{64}$'
+    OR v_token_hash IS NULL OR v_token_hash !~ '^[0-9a-f]{64}$'
+    OR v_patch_generation IS NULL OR v_patch_generation < 1
+    OR v_expires_at IS NULL OR v_expires_at <= v_now
+    OR v_capabilities IS NULL OR pg_catalog.jsonb_typeof(v_capabilities) IS DISTINCT FROM 'object'
+    OR v_last_bound_user_hash IS NULL OR v_last_bound_user_hash !~ '^[0-9a-f]{64}$'
+  THEN
+    RAISE EXCEPTION 'WIDGET_REGISTER_INVALID_DEVICE_FIELDS' USING ERRCODE = '22023';
+  END IF;
+  IF v_push_token_present AND v_push_token IS NOT NULL
+    AND (pg_catalog.length(v_push_token) = 0 OR pg_catalog.length(v_push_token) > 4096)
+  THEN
+    RAISE EXCEPTION 'WIDGET_REGISTER_INVALID_PUSH_TOKEN' USING ERRCODE = '22023';
+  END IF;
+
+  IF p_instance IS NOT NULL THEN
+    IF pg_catalog.jsonb_typeof(p_instance) IS DISTINCT FROM 'object' THEN
+      RAISE EXCEPTION 'WIDGET_REGISTER_INVALID_INSTANCE' USING ERRCODE = '22023';
+    END IF;
+    SELECT pg_catalog.array_agg(key) INTO v_keys FROM pg_catalog.jsonb_object_keys(p_instance) AS key;
+    v_allowed := ARRAY['id','host_instance_id','size_bucket','config_scope','privacy_mode','binding_generation'];
+    IF EXISTS (SELECT 1 FROM pg_catalog.unnest(v_keys) AS key WHERE key <> ALL(v_allowed)) THEN
+      RAISE EXCEPTION 'WIDGET_REGISTER_UNKNOWN_INSTANCE_FIELD' USING ERRCODE = '22023';
+    END IF;
+    IF NOT (p_instance ? 'id')
+      OR NOT (p_instance ? 'host_instance_id')
+      OR NOT (p_instance ? 'size_bucket')
+      OR NOT (p_instance ? 'config_scope')
+      OR NOT (p_instance ? 'privacy_mode')
+      OR NOT (p_instance ? 'binding_generation')
+    THEN
+      RAISE EXCEPTION 'WIDGET_REGISTER_INCOMPLETE_INSTANCE' USING ERRCODE = '22023';
+    END IF;
+    v_instance_id := NULLIF(p_instance->>'id', '')::UUID;
+    v_instance_host_instance_id := NULLIF(p_instance->>'host_instance_id', '');
+    v_instance_size_bucket := NULLIF(p_instance->>'size_bucket', '');
+    v_instance_config_scope := NULLIF(p_instance->>'config_scope', '');
+    v_instance_privacy_mode := NULLIF(p_instance->>'privacy_mode', '');
+    v_instance_generation := NULLIF(p_instance->>'binding_generation', '')::INTEGER;
+    IF v_instance_id IS NULL
+      OR v_instance_host_instance_id IS NULL OR pg_catalog.length(v_instance_host_instance_id) > 128
+      OR v_instance_size_bucket IS NULL OR pg_catalog.length(v_instance_size_bucket) > 32
+      OR v_instance_config_scope IS DISTINCT FROM 'global-summary'
+      OR v_instance_privacy_mode IS DISTINCT FROM 'minimal'
+      OR v_instance_generation IS NULL OR v_instance_generation < 1
+    THEN
+      RAISE EXCEPTION 'WIDGET_REGISTER_INVALID_INSTANCE_FIELDS' USING ERRCODE = '22023';
+    END IF;
+  END IF;
+
+  IF p_observed_device IS NOT NULL THEN
+    IF pg_catalog.jsonb_typeof(p_observed_device) IS DISTINCT FROM 'object' THEN
+      RAISE EXCEPTION 'WIDGET_REGISTER_INVALID_OBSERVED_DEVICE' USING ERRCODE = '22023';
+    END IF;
+    SELECT pg_catalog.array_agg(key) INTO v_keys FROM pg_catalog.jsonb_object_keys(p_observed_device) AS key;
+    v_allowed := ARRAY[
+      'id','user_id','platform','installation_id','binding_generation','token_hash',
+      'secret_hash','revoked_at','expires_at'
+    ];
+    IF EXISTS (SELECT 1 FROM pg_catalog.unnest(v_keys) AS key WHERE key <> ALL(v_allowed)) THEN
+      RAISE EXCEPTION 'WIDGET_REGISTER_UNKNOWN_OBSERVED_FIELD' USING ERRCODE = '22023';
+    END IF;
+    IF NOT (p_observed_device ? 'id')
+      OR NOT (p_observed_device ? 'user_id')
+      OR NOT (p_observed_device ? 'platform')
+      OR NOT (p_observed_device ? 'installation_id')
+      OR NOT (p_observed_device ? 'binding_generation')
+      OR NOT (p_observed_device ? 'token_hash')
+      OR NOT (p_observed_device ? 'secret_hash')
+      OR NOT (p_observed_device ? 'revoked_at')
+      OR NOT (p_observed_device ? 'expires_at')
+    THEN
+      RAISE EXCEPTION 'WIDGET_REGISTER_INCOMPLETE_OBSERVED_DEVICE' USING ERRCODE = '22023';
+    END IF;
+    v_observed_id := NULLIF(p_observed_device->>'id', '')::UUID;
+    v_observed_user_id := NULLIF(p_observed_device->>'user_id', '')::UUID;
+    v_observed_platform := NULLIF(p_observed_device->>'platform', '');
+    v_observed_installation_id := NULLIF(p_observed_device->>'installation_id', '');
+    v_observed_generation := NULLIF(p_observed_device->>'binding_generation', '')::INTEGER;
+    v_observed_token_hash := NULLIF(p_observed_device->>'token_hash', '');
+    v_observed_secret_hash := NULLIF(p_observed_device->>'secret_hash', '');
+    v_observed_revoked_at := NULLIF(p_observed_device->>'revoked_at', '')::TIMESTAMPTZ;
+    v_observed_expires_at := NULLIF(p_observed_device->>'expires_at', '')::TIMESTAMPTZ;
+    IF v_observed_id IS NULL OR v_observed_user_id IS NULL
+      OR v_observed_generation IS NULL OR v_observed_generation < 1
+      OR v_observed_installation_id IS NULL OR v_observed_platform IS NULL
+      OR v_observed_secret_hash IS NULL OR v_observed_expires_at IS NULL
+    THEN
+      RAISE EXCEPTION 'WIDGET_REGISTER_INCOMPLETE_OBSERVED_DEVICE' USING ERRCODE = '22023';
+    END IF;
+  END IF;
+
+  -- Global lock order: installation namespace -> device namespace -> rows.
+  PERFORM pg_catalog.pg_advisory_xact_lock(
+    pg_catalog.hashtextextended('widget-installation:' || v_platform || ':' || v_installation_id, 0)
+  );
+  PERFORM pg_catalog.pg_advisory_xact_lock(
+    pg_catalog.hashtextextended('widget-device:' || v_device_id::TEXT, 0)
+  );
+
+  SELECT devices.* INTO v_installation_owner
+  FROM public.widget_devices AS devices
+  WHERE devices.platform = v_platform AND devices.installation_id = v_installation_id
+  FOR UPDATE;
+  IF v_installation_owner.id IS NOT NULL AND v_installation_owner.id IS DISTINCT FROM v_device_id THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 409, 'code', 'WIDGET_INSTALLATION_IDENTITY_CONFLICT',
+      'error', 'installationId is already bound to a different device'
+    );
+  END IF;
+
+  SELECT devices.* INTO v_device
+  FROM public.widget_devices AS devices
+  WHERE devices.id = v_device_id
+  FOR UPDATE;
+  v_device_found := FOUND;
+
+  -- Row-lock waits can consume the patch TTL after the advisory locks. The
+  -- clock is refreshed only now, and FOUND above is preserved separately.
+  v_now := pg_catalog.clock_timestamp();
+  IF v_expires_at <= v_now THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 409, 'code', 'WIDGET_DEVICE_PATCH_EXPIRED',
+      'error', 'Widget registration patch expired while waiting for its identity row lock'
+    );
+  END IF;
+
+  IF v_device_found THEN
+    IF p_observed_device IS NULL THEN
+      RETURN pg_catalog.jsonb_build_object(
+        'ok', FALSE, 'status', 409, 'code', 'WIDGET_DEVICE_STALE',
+        'error', 'Existing device requires an observed generation and identity'
+      );
+    END IF;
+    IF v_device.id IS DISTINCT FROM v_observed_id
+      OR v_device.user_id IS DISTINCT FROM v_observed_user_id
+      OR v_device.platform IS DISTINCT FROM v_observed_platform
+      OR v_device.installation_id IS DISTINCT FROM v_observed_installation_id
+      OR v_device.binding_generation IS DISTINCT FROM v_observed_generation
+      OR v_device.token_hash IS DISTINCT FROM v_observed_token_hash
+      OR v_device.secret_hash IS DISTINCT FROM v_observed_secret_hash
+      OR v_device.revoked_at IS DISTINCT FROM v_observed_revoked_at
+      OR v_device.expires_at IS DISTINCT FROM v_observed_expires_at
+    THEN
+      RETURN pg_catalog.jsonb_build_object(
+        'ok', FALSE, 'status', 409, 'code', 'WIDGET_DEVICE_STALE',
+        'error', 'Observed widget device identity is stale'
+      );
+    END IF;
+    IF v_device.platform IS DISTINCT FROM v_platform
+      OR v_device.installation_id IS DISTINCT FROM v_installation_id
+    THEN
+      RETURN pg_catalog.jsonb_build_object(
+        'ok', FALSE, 'status', 409, 'code', 'WIDGET_INSTALLATION_IDENTITY_CONFLICT',
+        'error', 'Patch installation identity does not match the locked device'
+      );
+    END IF;
+    IF v_device.user_id IS DISTINCT FROM p_user_id
+      AND v_device.secret_hash IS DISTINCT FROM v_secret_hash
+    THEN
+      RETURN pg_catalog.jsonb_build_object(
+        'ok', FALSE, 'status', 409, 'code', 'WIDGET_DEVICE_OWNER_CONFLICT',
+        'error', 'Observed device belongs to another owner without matching secret proof'
+      );
+    END IF;
+
+    v_previous_generation := v_device.binding_generation;
+    v_sibling_promotion_eligible :=
+      v_device.user_id = p_user_id
+      AND v_device.revoked_at IS NULL
+      AND v_device.expires_at > v_now
+      AND v_secret_hash = v_device.secret_hash;
+    v_previous_owner_id := v_device.user_id;
+    v_owner_changed := v_device.user_id IS DISTINCT FROM p_user_id;
+
+    IF v_action = 'rotate' THEN
+      v_generation := v_device.binding_generation + 1;
+    ELSE
+      IF v_device.user_id IS DISTINCT FROM p_user_id
+        OR v_device.secret_hash IS DISTINCT FROM v_secret_hash
+        OR v_device.revoked_at IS NOT NULL
+        OR v_device.expires_at <= v_now
+      THEN
+        RETURN pg_catalog.jsonb_build_object(
+          'ok', FALSE, 'status', 409, 'code', 'WIDGET_DEVICE_ROTATION_REQUIRED',
+          'error', 'Register requires rotation for owner, secret, revocation or expiry evidence'
+        );
+      END IF;
+      v_generation := v_device.binding_generation;
+    END IF;
+  ELSE
+    IF p_observed_device IS NOT NULL THEN
+      RETURN pg_catalog.jsonb_build_object(
+        'ok', FALSE, 'status', 409, 'code', 'WIDGET_DEVICE_STALE',
+        'error', 'Observed device no longer exists'
+      );
+    END IF;
+    v_generation := 1;
+  END IF;
+
+  IF v_generation < 1 OR v_generation > 2147483647 THEN
+    RAISE EXCEPTION 'WIDGET_REGISTER_GENERATION_OVERFLOW' USING ERRCODE = '22023';
+  END IF;
+  IF v_patch_generation IS DISTINCT FROM v_generation THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 409, 'code', 'WIDGET_DEVICE_GENERATION_CONFLICT',
+      'error', 'Patch generation does not match the action-derived generation'
+    );
+  END IF;
+  IF v_instance_generation IS NOT NULL AND v_instance_generation IS DISTINCT FROM v_generation THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 409, 'code', 'WIDGET_INSTANCE_GENERATION_MISMATCH',
+      'error', 'Instance generation does not match device generation'
+    );
+  END IF;
+
+  IF v_device.id IS NOT NULL AND p_instance IS NOT NULL THEN
+    SELECT instances.* INTO v_instance
+    FROM public.widget_instances AS instances
+    WHERE instances.device_id = v_device_id
+      AND instances.host_instance_id = v_instance_host_instance_id
+      AND instances.user_id = p_user_id
+    FOR UPDATE;
+    v_instance_found := FOUND;
+    IF v_instance_found AND v_instance.id IS DISTINCT FROM v_instance_id THEN
+      RETURN pg_catalog.jsonb_build_object(
+        'ok', FALSE, 'status', 409, 'code', 'WIDGET_INSTANCE_IDENTITY_CONFLICT',
+        'error', 'hostInstanceId is already bound to a different instance id'
+      );
+    END IF;
+
+    SELECT instances.* INTO v_instance_by_id
+    FROM public.widget_instances AS instances
+    WHERE instances.id = v_instance_id
+    FOR UPDATE;
+    IF v_instance_by_id.id IS NOT NULL AND NOT (
+      v_instance_by_id.device_id = v_device_id
+      AND v_instance_by_id.user_id = p_user_id
+      AND v_instance_by_id.host_instance_id = v_instance_host_instance_id
+    ) THEN
+      RETURN pg_catalog.jsonb_build_object(
+        'ok', FALSE, 'status', 409, 'code', 'WIDGET_INSTANCE_IDENTITY_CONFLICT',
+        'error', 'instance id is already bound to a different owner, device, or host instance'
+      );
+    END IF;
+  END IF;
+
+  IF v_device.id IS NULL THEN
+    INSERT INTO public.widget_devices (
+      id, user_id, platform, installation_id, push_token, push_token_updated_at,
+      secret_hash, token_hash, capabilities, binding_generation, expires_at,
+      last_seen_at, last_bound_user_hash, revoked_at, revoke_reason, updated_at
+    ) VALUES (
+      v_device_id, p_user_id, v_platform, v_installation_id, v_push_token,
+      CASE WHEN v_push_token_present THEN v_now ELSE NULL END, v_secret_hash,
+      v_token_hash, v_capabilities, v_generation, v_expires_at, v_now,
+      v_last_bound_user_hash, NULL, NULL, v_now
+    ) RETURNING * INTO v_device;
+  ELSE
+    UPDATE public.widget_devices AS devices
+    SET user_id = p_user_id,
+        secret_hash = v_secret_hash,
+        token_hash = v_token_hash,
+        capabilities = v_capabilities,
+        binding_generation = v_generation,
+        expires_at = v_expires_at,
+        last_seen_at = v_now,
+        last_bound_user_hash = v_last_bound_user_hash,
+        revoked_at = NULL,
+        revoke_reason = NULL,
+        push_token = CASE WHEN v_push_token_present THEN v_push_token ELSE devices.push_token END,
+        push_token_updated_at = CASE WHEN v_push_token_present THEN v_now ELSE devices.push_token_updated_at END,
+        updated_at = v_now
+    WHERE devices.id = v_device_id
+    RETURNING * INTO v_device;
+  END IF;
+
+  -- Explicit rotate only: promote active same-owner siblings from the exact
+  -- previous generation. The prior device binding must have been active
+  -- (unrevoked and unexpired). Require the caller's submitted secret to
+  -- match the locked device and the owner to remain the same. Reviving or
+  -- replacing a device binding never promotes sibling instances.
+  IF v_action = 'rotate' AND v_device_found AND v_sibling_promotion_eligible THEN
+    UPDATE public.widget_instances AS instances
+    SET binding_generation = v_generation,
+        updated_at = v_now
+    WHERE instances.device_id = v_device_id
+      AND instances.user_id = p_user_id
+      AND instances.platform = v_platform
+      AND instances.uninstalled_at IS NULL
+      AND instances.binding_generation = v_previous_generation
+      AND (v_instance_id IS NULL OR instances.id <> v_instance_id);
+  END IF;
+
+  -- Owner transfer retires only the previous owner's active instances. The
+  -- owner-scoped host identity remains independent, so the new owner can bind
+  -- the same hostInstanceId without overwriting prior-owner history.
+  IF v_owner_changed THEN
+    UPDATE public.widget_instances AS instances
+    SET uninstalled_at = COALESCE(instances.uninstalled_at, v_now),
+        updated_at = v_now
+    WHERE instances.device_id = v_device_id
+      AND instances.user_id = v_previous_owner_id
+      AND instances.uninstalled_at IS NULL;
+  END IF;
+
+  IF p_instance IS NOT NULL THEN
+    SELECT instances.* INTO v_instance
+    FROM public.widget_instances AS instances
+    WHERE instances.device_id = v_device_id
+      AND instances.host_instance_id = v_instance_host_instance_id
+      AND instances.user_id = p_user_id
+    FOR UPDATE;
+    v_instance_found := FOUND;
+    IF v_instance_found THEN
+      IF v_instance.id IS DISTINCT FROM v_instance_id THEN
+        RAISE EXCEPTION 'WIDGET_INSTANCE_IDENTITY_CONFLICT' USING ERRCODE = '23505';
+      END IF;
+      UPDATE public.widget_instances AS instances
+      SET user_id = p_user_id,
+          platform = v_platform,
+          size_bucket = v_instance_size_bucket,
+          config_scope = v_instance_config_scope,
+          privacy_mode = v_instance_privacy_mode,
+          binding_generation = v_generation,
+          installed_at = v_now,
+          last_seen_at = v_now,
+          uninstalled_at = NULL,
+          updated_at = v_now
+      WHERE instances.device_id = v_device_id
+        AND instances.host_instance_id = v_instance_host_instance_id
+        AND instances.user_id = p_user_id
+      RETURNING * INTO v_instance;
+    ELSE
+      INSERT INTO public.widget_instances (
+        id, device_id, user_id, platform, host_instance_id, size_bucket,
+        config_scope, privacy_mode, binding_generation, installed_at, last_seen_at,
+        uninstalled_at, updated_at
+      ) VALUES (
+        v_instance_id, v_device_id, p_user_id, v_platform, v_instance_host_instance_id,
+        v_instance_size_bucket, v_instance_config_scope, v_instance_privacy_mode,
+        v_generation, v_now, v_now, NULL, v_now
+      ) RETURNING * INTO v_instance;
+    END IF;
+    v_instance_id_result := v_instance.id;
+  ELSE
+    v_instance_id_result := NULL;
+  END IF;
+
+  RETURN pg_catalog.jsonb_build_object(
+    'ok', TRUE,
+    'device_id', v_device.id,
+    'binding_generation', v_device.binding_generation,
+    'instance_id', v_instance_id_result
+  );
+END;
+$apply_widget_register_binding$;
+
+ALTER FUNCTION public.apply_widget_register_binding(UUID, JSONB, JSONB, JSONB) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.apply_widget_register_binding(UUID, JSONB, JSONB, JSONB) FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.apply_widget_register_binding(UUID, JSONB, JSONB, JSONB) TO service_role;
+COMMENT ON FUNCTION public.apply_widget_register_binding(UUID, JSONB, JSONB, JSONB) IS
+  'Atomically CASes widget device identity and upserts its instance; owner changes retain and retire prior-owner instances while owner-scoped host identity stays unique.';
+
+
+-- Postcondition: exact final index present, canonical old object absent, no
+-- other unique object, rows/IDs preserved, and the RPC retains its reviewed
+-- signature, owner, search_path, and service_role-only authority.
+DO $widget_instance_owner_scope_postcondition$
+DECLARE
+  v_preimage RECORD;
+  v_table_oid OID := 'public.widget_instances'::regclass;
+  v_final_index_oid OID := pg_catalog.to_regclass('public.widget_instances_device_owner_host_key');
+  v_old_constraint_count INTEGER := 0;
+  v_old_index_count INTEGER := 0;
+  v_final_index_count INTEGER := 0;
+  v_other_unique_count INTEGER := 0;
+  v_duplicate_groups BIGINT := 0;
+  v_row_count BIGINT := 0;
+  v_id_digest TEXT;
+  v_register_oid OID := pg_catalog.to_regprocedure('public.apply_widget_register_binding(uuid,jsonb,jsonb,jsonb)');
+BEGIN
+  SELECT * INTO v_preimage FROM pg_temp.r160_widget_owner_scope_preimage;
+  IF v_preimage.state IS NULL THEN
+    RAISE EXCEPTION 'WIDGET_OWNER_SCOPE_PREIMAGE_MISSING' USING ERRCODE = 'P0001';
+  END IF;
+
+  IF v_final_index_oid IS NULL OR NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_index AS index_meta
+    JOIN pg_catalog.pg_class AS index_class ON index_class.oid = index_meta.indexrelid
+    JOIN pg_catalog.pg_class AS table_class ON table_class.oid = index_meta.indrelid
+    JOIN pg_catalog.pg_am AS access_method ON access_method.oid = index_class.relam
+    WHERE index_meta.indexrelid = v_final_index_oid AND index_meta.indrelid = v_table_oid
+      AND index_meta.indisunique AND index_meta.indisvalid AND index_meta.indisready
+      AND index_meta.indislive AND index_meta.indisprimary = FALSE
+      AND index_meta.indisexclusion = FALSE AND index_meta.indimmediate
+      AND index_meta.indpred IS NULL AND index_meta.indexprs IS NULL
+      AND index_meta.indnkeyatts = 3 AND index_meta.indnatts = 3
+      AND access_method.amname = 'btree'
+      AND index_class.relowner = 'postgres'::regrole
+      AND table_class.relowner = 'postgres'::regrole
+      AND pg_catalog.pg_get_indexdef(index_meta.indexrelid) =
+          'CREATE UNIQUE INDEX widget_instances_device_owner_host_key ON public.widget_instances USING btree (device_id, user_id, host_instance_id)'
+      AND NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_constraint AS constraint_row
+        WHERE constraint_row.conrelid = v_table_oid AND constraint_row.conindid = index_meta.indexrelid
+      )
+      AND (
+        SELECT pg_catalog.array_agg(attribute_row.attname::TEXT ORDER BY key_row.ord)
+        FROM pg_catalog.unnest(index_meta.indkey) WITH ORDINALITY AS key_row(attnum, ord)
+        JOIN pg_catalog.pg_attribute AS attribute_row
+          ON attribute_row.attrelid = index_meta.indrelid AND attribute_row.attnum = key_row.attnum
+      ) = ARRAY['device_id', 'user_id', 'host_instance_id']::TEXT[]
+  ) THEN
+    RAISE EXCEPTION 'WIDGET_OWNER_SCOPE_FINAL_INDEX_MISSING_OR_DRIFT' USING ERRCODE = 'P0001';
+  END IF;
+
+  SELECT count(*) INTO v_old_constraint_count FROM pg_catalog.pg_constraint AS constraint_row
+  WHERE constraint_row.conrelid = v_table_oid AND constraint_row.contype = 'u'
+    AND constraint_row.conname = 'widget_instances_device_id_host_instance_id_key';
+  SELECT count(*) INTO v_old_index_count FROM pg_catalog.pg_index AS index_meta
+  JOIN pg_catalog.pg_class AS index_class ON index_class.oid = index_meta.indexrelid
+  WHERE index_meta.indrelid = v_table_oid
+    AND index_class.relname = 'widget_instances_device_id_host_instance_id_key'
+    AND index_meta.indisunique
+    AND NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_constraint AS constraint_row
+      WHERE constraint_row.conrelid = v_table_oid AND constraint_row.conindid = index_meta.indexrelid
+    );
+  IF v_old_constraint_count <> 0 OR v_old_index_count <> 0 THEN
+    RAISE EXCEPTION 'WIDGET_OWNER_SCOPE_OLD_UNIQUE_OBJECT_REMAINS old_constraints=% old_indexes=%',
+      v_old_constraint_count, v_old_index_count USING ERRCODE = 'P0001';
+  END IF;
+
+  SELECT count(*) INTO v_final_index_count FROM pg_catalog.pg_index AS index_meta
+  JOIN pg_catalog.pg_class AS index_class ON index_class.oid = index_meta.indexrelid
+  WHERE index_meta.indrelid = v_table_oid
+    AND index_class.relname = 'widget_instances_device_owner_host_key' AND index_meta.indisunique;
+  IF v_final_index_count <> 1 THEN
+    RAISE EXCEPTION 'WIDGET_OWNER_SCOPE_FINAL_INDEX_COUNT=%', v_final_index_count USING ERRCODE = 'P0001';
+  END IF;
+
+  SELECT count(*) INTO v_other_unique_count FROM (
+    SELECT constraint_row.oid::TEXT AS object_id FROM pg_catalog.pg_constraint AS constraint_row
+    WHERE constraint_row.conrelid = v_table_oid AND constraint_row.contype = 'u'
+      AND constraint_row.conname <> 'widget_instances_device_id_host_instance_id_key'
+    UNION ALL
+    SELECT index_meta.indexrelid::TEXT FROM pg_catalog.pg_index AS index_meta
+    JOIN pg_catalog.pg_class AS index_class ON index_class.oid = index_meta.indexrelid
+    WHERE index_meta.indrelid = v_table_oid AND index_meta.indisunique AND NOT index_meta.indisprimary
+      AND index_class.relname NOT IN ('widget_instances_device_owner_host_key', 'widget_instances_device_id_host_instance_id_key')
+      AND NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_constraint AS constraint_row
+        WHERE constraint_row.conrelid = v_table_oid AND constraint_row.conindid = index_meta.indexrelid
+      )
+  ) AS other_unique;
+  IF v_other_unique_count <> 0 THEN
+    RAISE EXCEPTION 'WIDGET_OWNER_SCOPE_OTHER_UNIQUE_OBJECT_COUNT=%', v_other_unique_count USING ERRCODE = 'P0001';
+  END IF;
+
+  SELECT count(*) INTO v_duplicate_groups FROM (
+    SELECT 1 FROM public.widget_instances
+    GROUP BY device_id, user_id, host_instance_id HAVING count(*) > 1
+  ) AS duplicate_candidate;
+  IF v_duplicate_groups <> 0 THEN
+    RAISE EXCEPTION 'WIDGET_OWNER_SCOPE_POST_DUPLICATE_GROUPS=%', v_duplicate_groups USING ERRCODE = 'P0001';
+  END IF;
+
+  SELECT count(*), pg_catalog.md5(COALESCE(pg_catalog.string_agg(id::TEXT, ',' ORDER BY id), ''))
+  INTO v_row_count, v_id_digest FROM public.widget_instances;
+  IF v_row_count <> v_preimage.row_count OR v_id_digest IS DISTINCT FROM v_preimage.id_digest THEN
+    RAISE EXCEPTION 'WIDGET_OWNER_SCOPE_ROWS_OR_IDS_CHANGED before_rows=% before_digest=% after_rows=% after_digest=%',
+      v_preimage.row_count, v_preimage.id_digest, v_row_count, v_id_digest USING ERRCODE = 'P0001';
+  END IF;
+
+  IF v_register_oid IS NULL
+    OR (SELECT count(*) FROM pg_catalog.pg_proc AS function_row
+        JOIN pg_catalog.pg_namespace AS namespace_row ON namespace_row.oid = function_row.pronamespace
+        WHERE namespace_row.nspname = 'public' AND function_row.proname = 'apply_widget_register_binding') <> 1
+    OR NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_proc AS function_row
+      WHERE function_row.oid = v_register_oid
+        AND function_row.proowner = 'postgres'::regrole AND function_row.prosecdef
+        AND function_row.proconfig = ARRAY['search_path=""']::TEXT[]
+        AND function_row.prorettype = 'jsonb'::regtype AND function_row.prokind = 'f'
+        AND function_row.pronargdefaults = 1
+        AND function_row.proargnames = ARRAY['p_user_id', 'p_device_patch', 'p_observed_device', 'p_instance']::TEXT[]
+        AND pg_catalog.has_function_privilege('service_role', function_row.oid, 'EXECUTE')
+        AND NOT pg_catalog.has_function_privilege('anon', function_row.oid, 'EXECUTE')
+        AND NOT pg_catalog.has_function_privilege('authenticated', function_row.oid, 'EXECUTE')
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_catalog.aclexplode(COALESCE(function_row.proacl, pg_catalog.acldefault('f', function_row.proowner))) AS acl
+          WHERE acl.grantee NOT IN (function_row.proowner, 'service_role'::regrole) OR acl.grantee = 0
+        )
+    )
+    OR NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_proc AS function_row
+      WHERE function_row.oid = v_register_oid
+        AND pg_catalog.md5(function_row.prosrc) = 'e0d1375ac51960053cb2b62c66899c7f'
+        AND function_row.prosrc LIKE '%v_sibling_promotion_eligible%'
+        AND function_row.prosrc LIKE '%v_owner_changed%'
+    )
+  THEN
+    RAISE EXCEPTION 'WIDGET_OWNER_SCOPE_POST_REGISTER_AUTHORITY_DRIFT' USING ERRCODE = 'P0001';
+  END IF;
+
+  RAISE NOTICE 'WIDGET_OWNER_SCOPE_POSTCONDITION rows=% id_digest=% final_index=%',
+    v_row_count, v_id_digest, v_final_index_oid;
+END
+$widget_instance_owner_scope_postcondition$;
+
+COMMIT;
+
+-- END 20261213020000_widget_register_owner_history_generation.sql
+
+-- BEGIN 20261213010000_attachment_restore_hold_release.sql
+-- Explicit release for durable attachment restore holds.
+-- A hold row is retained as evidence and is never deleted by this migration.
+-- Release only transitions the run holding -> released with an owner-scoped,
+-- digest-CAS receipt:
+--   published: every held path must still be referenced by an active attachment
+--              in the same owner/project/task; otherwise the run stays holding.
+--   abandoned: the caller proved local rollback/no write; the server still
+--              verifies owner, holding state and the exact cumulative digest.
+--   settled:   every held path must still resolve to an attachment row on the
+--              same owner/project/task even when the task, the project or the
+--              attachment itself is soft-deleted, and at least one such
+--              tombstoned reference must exist. Used after a successful restore
+--              of trash data; it never deletes objects or bypasses retention.
+-- No TTL. No automatic release. No direct table write grant.
+-- This migration does not restore, upload, delete or rewrite Storage objects.
+
+ALTER TABLE public.attachment_restore_runs
+  ADD COLUMN IF NOT EXISTS released_reason text,
+  ADD COLUMN IF NOT EXISTS released_by uuid;
+
+DO $receipt_constraint$
+BEGIN
+  -- Replace the named check atomically so reapplying this candidate also upgrades
+  -- the earlier two-mode check. Invalid historical receipts still fail closed.
+  ALTER TABLE public.attachment_restore_runs
+    DROP CONSTRAINT IF EXISTS attachment_restore_runs_released_receipt_check;
+  ALTER TABLE public.attachment_restore_runs
+    ADD CONSTRAINT attachment_restore_runs_released_receipt_check
+    CHECK (
+      (state = 'released') = (released_reason IS NOT NULL)
+      AND (released_reason IS NULL OR released_reason IN ('published', 'abandoned', 'settled'))
+    );
+END;
+$receipt_constraint$;
+
+COMMENT ON COLUMN public.attachment_restore_runs.released_reason IS
+  'Explicit release mode: published (active attachment proof), abandoned (proven local rollback) or settled (tombstone-retained references after a successful restore).';
+COMMENT ON COLUMN public.attachment_restore_runs.released_by IS
+  'Authenticated owner that released the run; null when released by service_role without a user subject.';
+
+CREATE OR REPLACE FUNCTION public.release_attachment_restore_hold(
+  p_owner_id uuid,
+  p_restore_run_id uuid,
+  p_expected_digest text,
+  p_mode text
+) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, public AS $release$
+DECLARE
+  v_state text;
+  v_digest text;
+  v_released_at timestamptz;
+  v_released_reason text;
+  v_released_by uuid;
+  v_object_count integer;
+  v_unreferenced integer := 0;
+  v_unreferenced_paths jsonb := '[]'::jsonb;
+  v_active_count integer := 0;
+  v_deleted_count integer := 0;
+BEGIN
+  IF current_setting('transaction_isolation') IS DISTINCT FROM 'read committed' THEN
+    RAISE EXCEPTION 'attachment restore hold release requires READ COMMITTED isolation' USING ERRCODE = '25000';
+  END IF;
+  IF p_owner_id IS NULL OR p_restore_run_id IS NULL
+    OR p_expected_digest IS NULL OR p_expected_digest !~ '^[0-9a-f]{64}$'
+    OR p_mode IS NULL OR p_mode NOT IN ('published', 'abandoned', 'settled') THEN
+    RAISE EXCEPTION 'invalid attachment restore hold release request' USING ERRCODE = '22023';
+  END IF;
+  IF auth.role() IS DISTINCT FROM 'service_role'
+    AND (auth.uid() IS NULL OR auth.uid() IS DISTINCT FROM p_owner_id) THEN
+    RETURN jsonb_build_object('status','unauthorized','run_id',p_restore_run_id,
+      'reason','owner_auth_mismatch');
+  END IF;
+
+  -- Same run key as acquire: append and release serialize on the bare run id.
+  PERFORM pg_advisory_xact_lock(
+    hashtext('attachment_restore_hold_run'),
+    hashtext(p_restore_run_id::text)
+  );
+  IF EXISTS (
+    SELECT 1 FROM public.attachment_restore_runs
+    WHERE restore_run_id = p_restore_run_id AND owner_id IS DISTINCT FROM p_owner_id
+  ) THEN
+    RETURN jsonb_build_object('status','unauthorized','run_id',p_restore_run_id,
+      'reason','restore_run_owner_mismatch');
+  END IF;
+
+  SELECT state, payload_digest, released_at, released_reason, released_by
+    INTO v_state, v_digest, v_released_at, v_released_reason, v_released_by
+  FROM public.attachment_restore_runs
+  WHERE owner_id = p_owner_id AND restore_run_id = p_restore_run_id
+  FOR UPDATE;
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('status','missing','run_id',p_restore_run_id);
+  END IF;
+
+  SELECT count(*) INTO v_object_count
+  FROM public.attachment_object_restore_holds
+  WHERE owner_id = p_owner_id AND restore_run_id = p_restore_run_id;
+
+  IF v_state = 'released' THEN
+    IF v_digest IS DISTINCT FROM p_expected_digest THEN
+      RETURN jsonb_build_object('status','stale','run_id',p_restore_run_id,
+        'reason','released_digest_mismatch','payload_digest',v_digest,
+        'expected_digest',p_expected_digest);
+    END IF;
+    RETURN jsonb_build_object('status','already-released','run_id',p_restore_run_id,
+      'payload_digest',v_digest,'object_count',v_object_count,
+      'released_at',v_released_at,'mode',v_released_reason,'released_by',v_released_by);
+  END IF;
+
+  IF v_digest IS DISTINCT FROM p_expected_digest THEN
+    RETURN jsonb_build_object('status','stale','run_id',p_restore_run_id,
+      'reason','digest_mismatch','payload_digest',v_digest,
+      'expected_digest',p_expected_digest);
+  END IF;
+
+  IF p_mode = 'published' THEN
+    -- Set-based: one scan of this run's holds, one path resolution per distinct
+    -- owner/project/task. No per-path advisory lock here; retirement re-checks
+    -- "referenced" inside its own path lock, so a concurrent user delete after
+    -- release is the normal post-publish case, not data loss.
+    WITH held AS MATERIALIZED (
+      SELECT h.object_path, h.project_id, h.task_id
+      FROM public.attachment_object_restore_holds AS h
+      WHERE h.owner_id = p_owner_id AND h.restore_run_id = p_restore_run_id
+    ), task_paths AS MATERIALIZED (
+      SELECT t.id AS task_id, t.project_id,
+        public.attachment_object_paths(p_owner_id, t.project_id, t.id, t.attachments, true) AS paths
+      FROM public.tasks AS t
+      JOIN public.projects AS p ON p.id = t.project_id
+      WHERE p.owner_id = p_owner_id
+        AND t.deleted_at IS NULL AND p.deleted_at IS NULL
+        AND (t.project_id, t.id) IN (SELECT DISTINCT h.project_id, h.task_id FROM held AS h)
+    )
+    SELECT count(*) FILTER (WHERE tp.paths IS NULL OR NOT (h.object_path = ANY(tp.paths))),
+      coalesce(jsonb_agg(h.object_path ORDER BY h.object_path COLLATE "C")
+        FILTER (WHERE tp.paths IS NULL OR NOT (h.object_path = ANY(tp.paths))), '[]'::jsonb)
+      INTO v_unreferenced, v_unreferenced_paths
+    FROM held AS h
+    LEFT JOIN task_paths AS tp
+      ON tp.task_id = h.task_id AND tp.project_id = h.project_id;
+
+    IF v_unreferenced > 0 THEN
+      IF jsonb_array_length(v_unreferenced_paths) > 20 THEN
+        SELECT coalesce(jsonb_agg(value ORDER BY value), '[]'::jsonb)
+          INTO v_unreferenced_paths
+        FROM (SELECT jsonb_array_elements_text(v_unreferenced_paths) AS value LIMIT 20) AS bounded;
+      END IF;
+      RETURN jsonb_build_object('status','not-ready','run_id',p_restore_run_id,
+        'reason','unreferenced_hold_paths',
+        'unreferenced_count',v_unreferenced,
+        'unreferenced_paths',v_unreferenced_paths);
+    END IF;
+  END IF;
+
+  IF p_mode = 'settled' THEN
+    -- Tombstone-aware reconciliation: every held path must still resolve to an
+    -- attachment row on the same owner/project/task even when the task, the
+    -- project or the attachment itself is soft-deleted. Missing references are
+    -- never treated as deletion evidence, so they stay not-ready. At least one
+    -- tombstoned reference is required; otherwise the caller must use published.
+    WITH held AS MATERIALIZED (
+      SELECT h.object_path, h.project_id, h.task_id
+      FROM public.attachment_object_restore_holds AS h
+      WHERE h.owner_id = p_owner_id AND h.restore_run_id = p_restore_run_id
+    ), classified AS MATERIALIZED (
+      SELECT h.object_path,
+        coalesce(bool_or(CASE WHEN t.id IS NULL OR p.id IS NULL THEN false ELSE
+          h.object_path = ANY(public.attachment_object_paths(
+            p_owner_id, t.project_id, t.id, t.attachments, false))
+        END), false) AS retained,
+        coalesce(bool_or(CASE WHEN t.id IS NULL OR p.id IS NULL THEN false ELSE
+          t.deleted_at IS NULL AND p.deleted_at IS NULL
+          AND h.object_path = ANY(public.attachment_object_paths(
+            p_owner_id, t.project_id, t.id, t.attachments, true))
+        END), false) AS active
+      FROM held AS h
+      LEFT JOIN public.tasks AS t
+        ON t.id = h.task_id AND t.project_id = h.project_id
+      LEFT JOIN public.projects AS p
+        ON p.id = h.project_id AND p.owner_id = p_owner_id
+      GROUP BY h.object_path
+    )
+    SELECT count(*) FILTER (WHERE active),
+      count(*) FILTER (WHERE retained AND NOT active),
+      count(*) FILTER (WHERE NOT retained),
+      coalesce(jsonb_agg(object_path ORDER BY object_path COLLATE "C")
+        FILTER (WHERE NOT retained), '[]'::jsonb)
+      INTO v_active_count, v_deleted_count, v_unreferenced, v_unreferenced_paths
+    FROM classified;
+
+    IF v_unreferenced > 0 THEN
+      IF jsonb_array_length(v_unreferenced_paths) > 20 THEN
+        SELECT coalesce(jsonb_agg(value ORDER BY value), '[]'::jsonb)
+          INTO v_unreferenced_paths
+        FROM (SELECT jsonb_array_elements_text(v_unreferenced_paths) AS value LIMIT 20) AS bounded;
+      END IF;
+      RETURN jsonb_build_object('status','not-ready','run_id',p_restore_run_id,
+        'reason','unreferenced_hold_paths',
+        'active_count',v_active_count,
+        'deleted_count',v_deleted_count,
+        'unreferenced_count',v_unreferenced,
+        'unreferenced_paths',v_unreferenced_paths);
+    END IF;
+
+    IF v_deleted_count = 0 THEN
+      RETURN jsonb_build_object('status','not-ready','run_id',p_restore_run_id,
+        'reason','no_deleted_reference',
+        'active_count',v_active_count,
+        'deleted_count',0,
+        'unreferenced_count',0);
+    END IF;
+  END IF;
+
+  UPDATE public.attachment_restore_runs
+  SET state = 'released',
+      released_at = now(),
+      released_reason = p_mode,
+      released_by = auth.uid(),
+      updated_at = now()
+  WHERE owner_id = p_owner_id
+    AND restore_run_id = p_restore_run_id
+    AND state = 'holding'
+    AND payload_digest = p_expected_digest
+  RETURNING released_at, released_by INTO v_released_at, v_released_by;
+
+  IF v_released_at IS NULL THEN
+    -- The row lock makes this a defensive path only. Re-read to report the
+    -- exact state instead of guessing success.
+    SELECT state, payload_digest, released_at, released_reason, released_by
+      INTO v_state, v_digest, v_released_at, v_released_reason, v_released_by
+    FROM public.attachment_restore_runs
+    WHERE owner_id = p_owner_id AND restore_run_id = p_restore_run_id;
+    IF v_state = 'released' AND v_digest = p_expected_digest THEN
+      RETURN jsonb_build_object('status','already-released','run_id',p_restore_run_id,
+        'payload_digest',v_digest,'object_count',v_object_count,
+        'released_at',v_released_at,'mode',v_released_reason,'released_by',v_released_by);
+    END IF;
+    RETURN jsonb_build_object('status','stale','run_id',p_restore_run_id,
+      'reason','release_race','payload_digest',v_digest,
+      'expected_digest',p_expected_digest);
+  END IF;
+
+  RETURN jsonb_build_object('status','released','run_id',p_restore_run_id,
+    'payload_digest',v_digest,'object_count',v_object_count,
+    'released_at',v_released_at,'mode',p_mode,'released_by',v_released_by);
+END;
+$release$;
+REVOKE ALL ON FUNCTION public.release_attachment_restore_hold(uuid,uuid,text,text)
+  FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.release_attachment_restore_hold(uuid,uuid,text,text)
+  TO authenticated, service_role;
+COMMENT ON FUNCTION public.release_attachment_restore_hold(uuid,uuid,text,text) IS
+  'Owner-scoped, digest-CAS release of a durable attachment restore hold. Hold rows stay as evidence.';
+
+-- Read released runs by id for explainability: the list mode still shows only
+-- holding runs, while a released run remains readable with its receipt.
+CREATE OR REPLACE FUNCTION public.read_attachment_restore_hold(
+  p_owner_id uuid,
+  p_restore_run_id uuid DEFAULT NULL,
+  p_page_size integer DEFAULT 100,
+  p_cursor text DEFAULT NULL
+) RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, public AS $read$
+DECLARE
+  v_page integer := least(greatest(coalesce(p_page_size,100),1),100);
+  v_offset integer := 0;
+  v_rows jsonb;
+  v_has_more boolean;
+  v_state text;
+  v_digest text;
+  v_count integer;
+  v_missing integer;
+  v_released_at timestamptz;
+  v_released_reason text;
+  v_released_by uuid;
+BEGIN
+  IF p_owner_id IS NULL THEN
+    RAISE EXCEPTION 'attachment restore hold owner required' USING ERRCODE = '22023';
+  END IF;
+  IF auth.role() IS DISTINCT FROM 'service_role'
+    AND (auth.uid() IS NULL OR auth.uid() IS DISTINCT FROM p_owner_id) THEN
+    RETURN jsonb_build_object('status','unauthorized','reason','owner_auth_mismatch');
+  END IF;
+  IF p_cursor IS NOT NULL THEN
+    IF p_cursor !~ '^[0-9]+$' THEN
+      RAISE EXCEPTION 'invalid attachment restore hold cursor' USING ERRCODE = '22023';
+    END IF;
+    v_offset := p_cursor::integer;
+  END IF;
+
+  IF p_restore_run_id IS NULL THEN
+    SELECT coalesce(jsonb_agg(to_jsonb(r) ORDER BY r.created_at, r.restore_run_id::text COLLATE "C"),'[]'::jsonb)
+      INTO v_rows
+    FROM (
+      SELECT owner_id,restore_run_id,payload_digest,state,created_at,updated_at,released_at,
+        released_reason,released_by
+      FROM public.attachment_restore_runs
+      WHERE owner_id=p_owner_id AND state='holding'
+      ORDER BY created_at ASC, restore_run_id::text COLLATE "C"
+      LIMIT v_page + 1 OFFSET v_offset
+    ) AS r;
+    v_has_more := jsonb_array_length(v_rows) > v_page;
+    IF v_has_more THEN v_rows := v_rows - v_page; END IF;
+    RETURN jsonb_build_object('status','holding','runs',v_rows,
+      'has_more',v_has_more,
+      'next_cursor',CASE WHEN v_has_more THEN (v_offset + v_page)::text ELSE NULL END);
+  END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM public.attachment_restore_runs
+    WHERE restore_run_id=p_restore_run_id AND owner_id IS DISTINCT FROM p_owner_id
+  ) THEN
+    RETURN jsonb_build_object('status','unauthorized','run_id',p_restore_run_id,
+      'reason','restore_run_owner_mismatch');
+  END IF;
+  SELECT state,payload_digest,released_at,released_reason,released_by
+    INTO v_state,v_digest,v_released_at,v_released_reason,v_released_by
+  FROM public.attachment_restore_runs
+  WHERE owner_id=p_owner_id AND restore_run_id=p_restore_run_id;
+  IF NOT FOUND THEN
+    IF EXISTS (
+      SELECT 1 FROM public.attachment_restore_runs
+      WHERE restore_run_id=p_restore_run_id AND owner_id IS DISTINCT FROM p_owner_id
+    ) THEN
+      RETURN jsonb_build_object('status','unauthorized','run_id',p_restore_run_id,
+        'reason','restore_run_owner_mismatch');
+    END IF;
+    RETURN jsonb_build_object('status','missing','run_id',p_restore_run_id);
+  END IF;
+
+  SELECT count(*) INTO v_count
+  FROM public.attachment_object_restore_holds
+  WHERE owner_id=p_owner_id AND restore_run_id=p_restore_run_id;
+  SELECT count(*) INTO v_missing
+  FROM public.attachment_object_restore_holds AS h
+  WHERE h.owner_id=p_owner_id AND h.restore_run_id=p_restore_run_id
+    AND NOT EXISTS (
+      SELECT 1 FROM storage.objects AS o
+      WHERE o.bucket_id='attachments' AND o.name COLLATE "C" = h.object_path COLLATE "C"
+    );
+
+  SELECT coalesce(jsonb_agg(to_jsonb(h) ORDER BY h.object_path COLLATE "C",h.bucket COLLATE "C"),'[]'::jsonb)
+    INTO v_rows
+  FROM (
+    SELECT h.owner_id,h.restore_run_id,h.bucket,h.object_path,h.project_id,h.task_id,h.held_at,
+      EXISTS(
+        SELECT 1 FROM storage.objects AS o
+        WHERE o.bucket_id='attachments' AND o.name COLLATE "C" = h.object_path COLLATE "C"
+      ) AS object_present
+    FROM public.attachment_object_restore_holds AS h
+    WHERE h.owner_id=p_owner_id AND h.restore_run_id=p_restore_run_id
+    ORDER BY h.object_path COLLATE "C",h.bucket COLLATE "C"
+    LIMIT v_page + 1 OFFSET v_offset
+  ) AS h;
+  v_has_more := jsonb_array_length(v_rows) > v_page;
+  IF v_has_more THEN v_rows := v_rows - v_page; END IF;
+
+  RETURN jsonb_build_object('status',v_state,'run_id',p_restore_run_id,
+    'payload_digest',v_digest,'object_count',v_count,'missing_count',v_missing,
+    'objects',v_rows,'has_more',v_has_more,
+    'next_cursor',CASE WHEN v_has_more THEN (v_offset + v_page)::text ELSE NULL END,
+    'released_at',v_released_at,'released_reason',v_released_reason,'released_by',v_released_by);
+END;
+$read$;
+REVOKE ALL ON FUNCTION public.read_attachment_restore_hold(uuid,uuid,integer,text)
+  FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.read_attachment_restore_hold(uuid,uuid,integer,text)
+  TO authenticated, service_role;
+
+-- ---------------------------------------------------------------------------
+-- Fence convergence: only a run still in state 'holding' shields objects.
+-- Released runs keep their hold rows as evidence but no longer block retirement,
+-- cleanup or claim. Eight fence points below are the complete set from the
+-- durable-hold migration; no other fence exists in source.
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.retire_attachment_objects_internal(
+  p_owner_id uuid, p_objects jsonb, p_reason text
+) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, public AS $retire$
+DECLARE
+  target record;
+  path text;
+  v_project_id uuid;
+  v_task_id uuid;
+  existing_owner uuid;
+  persisted_operation_id text;
+  existing_paths text[] := ARRAY[]::text[];
+  result_objects jsonb := '[]'::jsonb;
+BEGIN
+  IF current_setting('transaction_isolation') IS DISTINCT FROM 'read committed' THEN
+    RAISE EXCEPTION 'attachment retirement requires READ COMMITTED isolation' USING ERRCODE = '25000';
+  END IF;
+  IF p_owner_id IS NULL OR jsonb_typeof(p_objects) IS DISTINCT FROM 'array'
+    OR jsonb_array_length(p_objects) NOT BETWEEN 1 AND 100
+    OR p_reason IS NULL OR length(p_reason) NOT BETWEEN 1 AND 160 THEN
+    RAISE EXCEPTION 'invalid attachment retirement request' USING ERRCODE = '22023';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM jsonb_array_elements(p_objects) AS e(value)
+    WHERE jsonb_typeof(value) IS DISTINCT FROM 'object'
+      OR jsonb_typeof(value->'object_path') IS DISTINCT FROM 'string'
+      OR jsonb_typeof(value->'operation_id') IS DISTINCT FROM 'string'
+      OR length(value->>'operation_id') NOT BETWEEN 1 AND 255
+      OR length(value->>'object_path') NOT BETWEEN 1 AND 1024
+      OR value->>'object_path' !~ '^[0-9a-fA-F-]{36}/[0-9a-fA-F-]{36}/[0-9a-fA-F-]{36}/[a-zA-Z0-9_-]+[.][a-zA-Z0-9_-]+$'
+      OR split_part(value->>'object_path','/',1) IS DISTINCT FROM p_owner_id::text
+  ) THEN
+    RAISE EXCEPTION 'invalid attachment retirement identity' USING ERRCODE = '22023';
+  END IF;
+  FOR path IN SELECT object_path FROM (
+    SELECT DISTINCT value->>'object_path' AS object_path
+    FROM jsonb_array_elements(p_objects)
+  ) AS ordered_paths ORDER BY object_path COLLATE "C" LOOP
+    PERFORM pg_advisory_xact_lock(hashtextextended('nanoflow:attachment:attachments:' || path, 0));
+  END LOOP;
+  FOR target IN SELECT value FROM jsonb_array_elements(p_objects) LOOP
+    path := target.value->>'object_path';
+    v_project_id := split_part(path,'/',2)::uuid;
+    v_task_id := split_part(path,'/',3)::uuid;
+    SELECT p.owner_id INTO existing_owner FROM public.projects AS p WHERE p.id = v_project_id;
+    IF FOUND AND existing_owner IS DISTINCT FROM p_owner_id THEN
+      RETURN jsonb_build_object('status','unauthorized');
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM public.tasks AS t JOIN public.projects AS p ON p.id = t.project_id
+      WHERE t.id = v_task_id AND t.project_id = v_project_id
+        AND path = ANY(public.attachment_object_paths(p.owner_id,t.project_id,t.id,t.attachments,true))
+    ) THEN
+      RETURN jsonb_build_object('status','referenced');
+    END IF;
+    IF EXISTS (SELECT 1 FROM public.attachment_object_retirements AS r
+      WHERE r.bucket = 'attachments' AND r.object_path = path
+        AND (r.owner_id <> p_owner_id OR r.project_id <> v_project_id OR r.task_id <> v_task_id)) THEN
+      RAISE EXCEPTION 'retirement identity conflict' USING ERRCODE = '22023';
+    END IF;
+    IF EXISTS (SELECT 1 FROM public.attachment_object_restore_holds AS h
+      JOIN public.attachment_restore_runs AS r
+        ON r.owner_id = h.owner_id AND r.restore_run_id = h.restore_run_id
+      WHERE h.bucket = 'attachments' AND h.object_path = path
+        AND r.state = 'holding'
+        AND h.owner_id IS DISTINCT FROM p_owner_id) THEN
+      RETURN jsonb_build_object('status','unauthorized','reason','hold_owner_mismatch','path',path);
+    END IF;
+    IF EXISTS (SELECT 1 FROM public.attachment_object_retirements AS r
+      WHERE r.bucket = 'attachments' AND r.object_path = path) THEN
+      existing_paths := array_append(existing_paths, path);
+      CONTINUE;
+    END IF;
+    IF EXISTS (SELECT 1 FROM public.attachment_object_restore_holds AS h
+      JOIN public.attachment_restore_runs AS r
+        ON r.owner_id = h.owner_id AND r.restore_run_id = h.restore_run_id
+      WHERE h.bucket = 'attachments' AND h.object_path = path
+        AND r.state = 'holding') THEN
+      RETURN jsonb_build_object('status','shielded','path',path);
+    END IF;
+  END LOOP;
+  INSERT INTO public.attachment_object_retirements(bucket,object_path,owner_id,project_id,task_id,operation_id,reason)
+    SELECT 'attachments',value->>'object_path',p_owner_id,
+      split_part(value->>'object_path','/',2)::uuid,split_part(value->>'object_path','/',3)::uuid,
+      value->>'operation_id',p_reason
+    FROM jsonb_array_elements(p_objects)
+    ON CONFLICT (bucket,object_path) DO NOTHING;
+  FOR target IN SELECT value FROM jsonb_array_elements(p_objects) LOOP
+    path := target.value->>'object_path';
+    SELECT r.operation_id INTO persisted_operation_id
+    FROM public.attachment_object_retirements AS r
+    WHERE r.bucket = 'attachments' AND r.object_path = path;
+    IF persisted_operation_id IS NULL THEN
+      RAISE EXCEPTION 'attachment retirement receipt missing durable row' USING ERRCODE = 'XX000';
+    END IF;
+    result_objects := result_objects || jsonb_build_array(jsonb_build_object(
+      'path', path,
+      'operationId', persisted_operation_id,
+      'status', CASE WHEN path = ANY(existing_paths) THEN 'already-retired' ELSE 'retired' END
+    ));
+  END LOOP;
+  RETURN jsonb_build_object('status','retired','ownerId',p_owner_id,'objects',result_objects);
+END;
+$retire$;
+REVOKE ALL ON FUNCTION public.retire_attachment_objects_internal(uuid,jsonb,text)
+  FROM PUBLIC, anon, authenticated, service_role;
+
+CREATE OR REPLACE FUNCTION public.retire_attachment_cleanup_job_path()
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $outbox$
+DECLARE outcome jsonb;
+BEGIN
+  outcome := public.retire_attachment_objects_internal(NEW.owner_id,
+    jsonb_build_array(jsonb_build_object('object_path',NEW.object_path,
+      'operation_id','cloud-cleanup:' || md5(NEW.bucket || ':' || NEW.object_path))), 'cloud-cleanup');
+  IF outcome->>'status' = 'shielded' THEN
+    RAISE EXCEPTION 'attachment cleanup refused: durable restore hold' USING ERRCODE = '23514';
+  END IF;
+  IF outcome->>'status' NOT IN ('retired', 'already-retired') THEN
+    RAISE EXCEPTION 'attachment cleanup refused: object remains referenced' USING ERRCODE = '23514';
+  END IF;
+  RETURN NEW;
+END;
+$outbox$;
+REVOKE ALL ON FUNCTION public.retire_attachment_cleanup_job_path()
+  FROM PUBLIC, anon, authenticated, service_role;
+
+CREATE OR REPLACE FUNCTION public.cleanup_old_deleted_tasks()
+RETURNS INTEGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = ''
+AS $$
+DECLARE
+  v_batch_size CONSTANT INTEGER := 5000;
+  v_deleted_count INTEGER := 0;
+  v_attachment_job_count INTEGER := 0;
+  task_record RECORD;
+  connection_record RECORD;
+  attachment_path TEXT;
+  attachment_paths TEXT[];
+  v_attachments JSONB;
+  v_has_hold BOOLEAN;
+BEGIN
+  FOR task_record IN
+    SELECT tasks.id AS task_id,
+      tasks.project_id,
+      projects.owner_id
+    FROM public.tasks AS tasks
+    JOIN public.projects AS projects ON projects.id = tasks.project_id
+    WHERE tasks.deleted_at IS NOT NULL
+      AND tasks.deleted_at < NOW() - INTERVAL '30 days'
+      AND NOT public.task_structure_has_retention_claim(tasks.project_id, tasks.id)
+      AND NOT EXISTS (
+        SELECT 1 FROM public.attachment_object_restore_holds AS h
+        JOIN public.attachment_restore_runs AS r
+          ON r.owner_id = h.owner_id AND r.restore_run_id = h.restore_run_id
+        WHERE h.project_id = tasks.project_id
+          AND h.task_id = tasks.id
+          AND r.state = 'holding'
+      )
+    ORDER BY tasks.deleted_at ASC, tasks.id ASC
+    LIMIT v_batch_size
+  LOOP
+    IF NOT nanoflow_internal.try_task_structure_project_shared_lock(task_record.project_id) THEN
+      CONTINUE;
+    END IF;
+
+    -- Never block on task advisory while holding a task row. A concurrent
+    -- acquire/claim owns the task key; skip this candidate and revisit later.
+    IF NOT pg_try_advisory_xact_lock(hashtextextended(
+      'nanoflow:attachment:restore-task:' || task_record.project_id::text || ':' || task_record.task_id::text,
+      0
+    )) THEN
+      CONTINUE;
+    END IF;
+
+    SELECT tasks.attachments
+      INTO v_attachments
+    FROM public.tasks AS tasks
+    JOIN public.projects AS projects ON projects.id = tasks.project_id
+    WHERE tasks.id = task_record.task_id
+      AND tasks.project_id = task_record.project_id
+      AND projects.owner_id = task_record.owner_id
+      AND tasks.deleted_at IS NOT NULL
+      AND tasks.deleted_at < NOW() - INTERVAL '30 days'
+      AND NOT EXISTS (
+        SELECT 1 FROM public.attachment_object_restore_holds AS h
+        JOIN public.attachment_restore_runs AS r
+          ON r.owner_id = h.owner_id AND r.restore_run_id = h.restore_run_id
+        WHERE h.project_id = tasks.project_id
+          AND h.task_id = tasks.id
+          AND r.state = 'holding'
+      )
+    FOR UPDATE OF tasks SKIP LOCKED;
+
+    IF NOT FOUND OR public.task_structure_has_retention_claim(task_record.project_id, task_record.task_id) THEN
+      CONTINUE;
+    END IF;
+
+    -- Close the selection/acquire window. The task identity was locked above,
+    -- so a hold added after candidate selection is visible here.
+    IF EXISTS (
+      SELECT 1 FROM public.attachment_object_restore_holds AS h
+      JOIN public.attachment_restore_runs AS r
+        ON r.owner_id = h.owner_id AND r.restore_run_id = h.restore_run_id
+      WHERE h.project_id = task_record.project_id
+        AND h.task_id = task_record.task_id
+        AND r.state = 'holding'
+    ) THEN
+      CONTINUE;
+    END IF;
+
+    attachment_paths := public.attachment_object_paths(
+      task_record.owner_id,
+      task_record.project_id,
+      task_record.task_id,
+      v_attachments,
+      false
+    );
+    FOR attachment_path IN
+      SELECT object_path
+      FROM (SELECT DISTINCT unnest(attachment_paths) AS object_path) AS ordered_paths
+      ORDER BY object_path COLLATE "C"
+    LOOP
+      PERFORM pg_advisory_xact_lock(
+        hashtextextended('nanoflow:attachment:attachments:' || attachment_path, 0)
+      );
+    END LOOP;
+
+    SELECT EXISTS(
+      SELECT 1 FROM public.attachment_object_restore_holds AS h
+      JOIN public.attachment_restore_runs AS r
+        ON r.owner_id = h.owner_id AND r.restore_run_id = h.restore_run_id
+      WHERE h.bucket = 'attachments'
+        AND h.object_path = ANY(attachment_paths)
+        AND r.state = 'holding'
+    ) INTO v_has_hold;
+    IF v_has_hold THEN
+      CONTINUE;
+    END IF;
+
+    IF cardinality(attachment_paths) > 0 THEN
+      UPDATE public.tasks
+      SET attachments = NULL
+      WHERE id = task_record.task_id;
+
+      INSERT INTO public.attachment_cleanup_jobs (
+        bucket, object_path, owner_id, project_id, task_id
+      )
+      SELECT 'attachments', paths.object_path,
+        task_record.owner_id, task_record.project_id, task_record.task_id
+      FROM unnest(attachment_paths) AS paths(object_path)
+      ON CONFLICT (bucket, object_path) DO NOTHING;
+      v_attachment_job_count := v_attachment_job_count + cardinality(attachment_paths);
+    END IF;
+
+    INSERT INTO public.task_tombstones (task_id, project_id, deleted_at, deleted_by)
+    VALUES (task_record.task_id, task_record.project_id, NOW(), NULL)
+    ON CONFLICT (task_id) DO UPDATE SET
+      project_id = EXCLUDED.project_id,
+      deleted_at = EXCLUDED.deleted_at,
+      deleted_by = EXCLUDED.deleted_by;
+
+    FOR connection_record IN
+      SELECT connections.id AS connection_id, connections.project_id
+      FROM public.connections AS connections
+      WHERE connections.project_id = task_record.project_id
+        AND (connections.source_id = task_record.task_id
+          OR connections.target_id = task_record.task_id)
+      FOR UPDATE
+    LOOP
+      INSERT INTO public.connection_tombstones (
+        connection_id, project_id, deleted_at, deleted_by
+      )
+      VALUES (connection_record.connection_id, connection_record.project_id, NOW(), NULL)
+      ON CONFLICT (connection_id) DO UPDATE SET
+        project_id = EXCLUDED.project_id,
+        deleted_at = EXCLUDED.deleted_at,
+        deleted_by = EXCLUDED.deleted_by;
+      DELETE FROM public.connections WHERE id = connection_record.connection_id;
+    END LOOP;
+
+    DELETE FROM public.tasks WHERE id = task_record.task_id;
+    v_deleted_count := v_deleted_count + 1;
+  END LOOP;
+
+  IF v_deleted_count > 0 THEN
+    INSERT INTO public.cleanup_logs (type, details)
+    VALUES ('deleted_tasks_cleanup', jsonb_build_object(
+      'deleted_count', v_deleted_count,
+      'attachment_job_count', v_attachment_job_count,
+      'cleanup_time', NOW(),
+      'mode', 'bounded_retire_attachment_jobs_then_delete'
+    ));
+  END IF;
+  RETURN v_deleted_count;
+END;
+$$;
+REVOKE ALL ON FUNCTION public.cleanup_old_deleted_tasks()
+  FROM PUBLIC, anon, authenticated, service_role;
+
+CREATE OR REPLACE FUNCTION public.claim_task_attachment_cleanup(
+  p_task_id UUID,
+  p_project_id UUID,
+  p_expected_updated_at TIMESTAMPTZ,
+  p_remaining_attachments JSONB,
+  p_jobs JSONB
+)
+RETURNS BOOLEAN LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+  v_updated BOOLEAN := false;
+  v_path TEXT;
+BEGIN
+  IF p_expected_updated_at IS NULL THEN
+    RETURN false;
+  END IF;
+  IF p_remaining_attachments IS NOT NULL
+    AND jsonb_typeof(p_remaining_attachments) <> 'array' THEN
+    RAISE EXCEPTION 'remaining attachments must be a JSON array or null';
+  END IF;
+  IF p_jobs IS NULL OR jsonb_typeof(p_jobs) <> 'array' THEN
+    RAISE EXCEPTION 'attachment cleanup jobs must be a JSON array';
+  END IF;
+  IF jsonb_array_length(p_jobs) = 0 THEN
+    RAISE EXCEPTION 'attachment cleanup jobs must not be empty';
+  END IF;
+  IF EXISTS (
+    SELECT 1
+    FROM jsonb_to_recordset(p_jobs) AS job(
+      bucket TEXT, object_path TEXT, owner_id UUID, project_id UUID, task_id UUID
+    )
+    WHERE job.bucket IS DISTINCT FROM 'attachments'
+      OR job.object_path IS NULL
+      OR job.owner_id IS NULL
+      OR job.project_id IS DISTINCT FROM p_project_id
+      OR job.task_id IS DISTINCT FROM p_task_id
+  ) THEN
+    RAISE EXCEPTION 'attachment cleanup job ownership does not match the task claim';
+  END IF;
+
+  -- Task advisory -> target task row -> path. The row lock is required before
+  -- any path lock because ordinary task upsert takes the row first and then
+  -- evaluates attachment path triggers; path-before-row would deadlock it.
+  PERFORM pg_advisory_xact_lock(hashtextextended(
+    'nanoflow:attachment:restore-task:' || p_project_id::text || ':' || p_task_id::text,
+    0
+  ));
+
+  PERFORM 1
+  FROM public.tasks AS task
+  WHERE task.id = p_task_id
+    AND task.project_id = p_project_id
+    AND task.updated_at = p_expected_updated_at
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RETURN false;
+  END IF;
+
+  FOR v_path IN
+    SELECT object_path FROM (
+      SELECT DISTINCT job.object_path
+      FROM jsonb_to_recordset(p_jobs) AS job(
+        bucket TEXT, object_path TEXT, owner_id UUID, project_id UUID, task_id UUID
+      )
+    ) AS ordered_paths
+    ORDER BY object_path COLLATE "C"
+  LOOP
+    PERFORM pg_advisory_xact_lock(
+      hashtextextended('nanoflow:attachment:attachments:' || v_path, 0)
+    );
+  END LOOP;
+
+  IF EXISTS (
+    SELECT 1 FROM public.attachment_object_restore_holds AS h
+    JOIN public.attachment_restore_runs AS r
+      ON r.owner_id = h.owner_id AND r.restore_run_id = h.restore_run_id
+    WHERE h.project_id = p_project_id
+      AND h.task_id = p_task_id
+      AND r.state = 'holding'
+  ) OR EXISTS (
+    SELECT 1 FROM public.attachment_object_restore_holds AS h
+    JOIN public.attachment_restore_runs AS r
+      ON r.owner_id = h.owner_id AND r.restore_run_id = h.restore_run_id
+    WHERE h.bucket = 'attachments'
+      AND h.object_path IN (
+        SELECT job.object_path
+        FROM jsonb_to_recordset(p_jobs) AS job(
+          bucket TEXT, object_path TEXT, owner_id UUID, project_id UUID, task_id UUID
+        )
+      )
+      AND r.state = 'holding'
+  ) THEN
+    RETURN false;
+  END IF;
+
+  UPDATE public.tasks AS task
+  SET attachments = CASE
+    WHEN p_remaining_attachments IS NULL
+      OR jsonb_array_length(p_remaining_attachments) = 0
+      THEN NULL
+    ELSE p_remaining_attachments
+  END
+  WHERE task.id = p_task_id
+    AND task.project_id = p_project_id
+    AND task.updated_at = p_expected_updated_at
+  RETURNING true INTO v_updated;
+
+  IF NOT COALESCE(v_updated, false) THEN
+    RETURN false;
+  END IF;
+
+  INSERT INTO public.attachment_cleanup_jobs (
+    bucket, object_path, owner_id, project_id, task_id
+  )
+  SELECT job.bucket, job.object_path, job.owner_id, job.project_id, job.task_id
+  FROM jsonb_to_recordset(p_jobs) AS job(
+    bucket TEXT, object_path TEXT, owner_id UUID, project_id UUID, task_id UUID
+  )
+  ON CONFLICT (bucket, object_path) DO NOTHING;
+
+  RETURN true;
+END;
+$$;
+REVOKE ALL ON FUNCTION public.claim_task_attachment_cleanup(uuid,uuid,timestamptz,jsonb,jsonb)
+  FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.claim_task_attachment_cleanup(uuid,uuid,timestamptz,jsonb,jsonb)
+  TO service_role;
+
+NOTIFY pgrst, 'reload schema';
+
+-- END 20261213010000_attachment_restore_hold_release.sql
+
+-- BEGIN 20261213030000_widget_rotate_receipts.sql
+-- Explicit widget rotate idempotency receipt.
+-- The existing apply_widget_register_binding RPC remains the only device/instance
+-- CAS writer. This wrapper adds an operation receipt and replay validation.
+BEGIN;
+SET LOCAL statement_timeout = '30s';
+SET LOCAL lock_timeout = '5s';
+SET LOCAL TIME ZONE 'UTC';
+
+-- Approved receipt-table states are only: absent, or the exact reviewed
+-- shape below. A same-name view, wrong column/type/default/nullability, extra
+-- index, widened ACL, disabled RLS, policy, trigger, or foreign-key drift
+-- aborts before CREATE TABLE / CREATE INDEX / ALTER TABLE.
+DO $widget_rotate_receipts_precondition$
+DECLARE
+  v_table_oid OID := pg_catalog.to_regclass('public.widget_rotate_receipts');
+  v_table_state TEXT;
+  v_rotate_oid OID := pg_catalog.to_regprocedure('public.apply_widget_rotate_with_receipt(uuid,uuid,text,integer,jsonb,jsonb,jsonb,timestamp with time zone)');
+  v_rotate_count INTEGER := 0;
+  v_column_count INTEGER := 0;
+  v_column_mismatch INTEGER := 0;
+  v_constraint_count INTEGER := 0;
+  v_index_count INTEGER := 0;
+  v_user_attnum SMALLINT;
+  v_device_attnum SMALLINT;
+BEGIN
+  SELECT count(*) INTO v_rotate_count
+  FROM pg_catalog.pg_proc AS function_row
+  JOIN pg_catalog.pg_namespace AS namespace_row ON namespace_row.oid = function_row.pronamespace
+  WHERE namespace_row.nspname = 'public' AND function_row.proname = 'apply_widget_rotate_with_receipt';
+
+  IF v_rotate_count > 1 THEN
+    RAISE EXCEPTION 'WIDGET_ROTATE_RECEIPTS_FUNCTION_OVERLOAD_COUNT=%', v_rotate_count USING ERRCODE = 'P0001';
+  END IF;
+
+  IF v_table_oid IS NULL THEN
+    v_table_state := 'absent';
+    IF pg_catalog.to_regclass('public.idx_widget_rotate_receipts_device') IS NOT NULL THEN
+      RAISE EXCEPTION 'WIDGET_ROTATE_RECEIPTS_ORPHAN_INDEX' USING ERRCODE = 'P0001';
+    END IF;
+    IF v_rotate_count <> 0 THEN
+      RAISE EXCEPTION 'WIDGET_ROTATE_RECEIPTS_ORPHAN_FUNCTION' USING ERRCODE = 'P0001';
+    END IF;
+    IF pg_catalog.to_regclass('public.widget_devices') IS NULL OR pg_catalog.to_regclass('auth.users') IS NULL THEN
+      RAISE EXCEPTION 'WIDGET_ROTATE_RECEIPTS_FOREIGN_KEY_TARGET_MISSING' USING ERRCODE = 'P0001';
+    END IF;
+  ELSE
+    v_table_state := 'present';
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_class AS class_row
+      JOIN pg_catalog.pg_roles AS role_row ON role_row.oid = class_row.relowner
+      WHERE class_row.oid = v_table_oid AND class_row.relkind = 'r'
+        AND class_row.relpersistence = 'p' AND role_row.rolname = 'postgres'
+    ) THEN
+      RAISE EXCEPTION 'WIDGET_ROTATE_RECEIPTS_TABLE_OWNER_OR_KIND_DRIFT' USING ERRCODE = 'P0001';
+    END IF;
+
+    SELECT count(*) INTO v_column_count
+    FROM pg_catalog.pg_attribute AS attribute_row
+    WHERE attribute_row.attrelid = v_table_oid AND attribute_row.attnum > 0
+      AND NOT attribute_row.attisdropped;
+    SELECT count(*) INTO v_column_mismatch
+    FROM (VALUES
+      (1::SMALLINT, 'user_id'::TEXT, 'uuid'::regtype, TRUE, FALSE),
+      (2::SMALLINT, 'device_id'::TEXT, 'uuid'::regtype, TRUE, FALSE),
+      (3::SMALLINT, 'operation_id'::TEXT, 'uuid'::regtype, TRUE, FALSE),
+      (4::SMALLINT, 'request_digest'::TEXT, 'text'::regtype, TRUE, FALSE),
+      (5::SMALLINT, 'expected_generation'::TEXT, 'integer'::regtype, TRUE, FALSE),
+      (6::SMALLINT, 'resulting_generation'::TEXT, 'integer'::regtype, TRUE, FALSE),
+      (7::SMALLINT, 'token_hash'::TEXT, 'text'::regtype, TRUE, FALSE),
+      (8::SMALLINT, 'instance_id'::TEXT, 'uuid'::regtype, FALSE, FALSE),
+      (9::SMALLINT, 'binding_expires_at'::TEXT, 'timestamp with time zone'::regtype, TRUE, FALSE),
+      (10::SMALLINT, 'replaced_at'::TEXT, 'timestamp with time zone'::regtype, TRUE, TRUE)
+    ) AS expected(attnum, attname, atttypid, attnotnull, hasdef)
+    LEFT JOIN pg_catalog.pg_attribute AS attribute_row
+      ON attribute_row.attrelid = v_table_oid AND attribute_row.attnum = expected.attnum
+     AND attribute_row.attname = expected.attname AND NOT attribute_row.attisdropped
+    WHERE attribute_row.attname IS NULL OR attribute_row.atttypid <> expected.atttypid
+      OR attribute_row.atttypmod <> -1 OR attribute_row.attnotnull <> expected.attnotnull
+      OR attribute_row.atthasdef <> expected.hasdef;
+    IF v_column_count <> 10 OR v_column_mismatch <> 0 THEN
+      RAISE EXCEPTION 'WIDGET_ROTATE_RECEIPTS_COLUMN_DRIFT columns=% mismatches=%',
+        v_column_count, v_column_mismatch USING ERRCODE = 'P0001';
+    END IF;
+    IF (SELECT pg_catalog.pg_get_expr(default_row.adbin, default_row.adrelid)
+        FROM pg_catalog.pg_attrdef AS default_row
+        WHERE default_row.adrelid = v_table_oid AND default_row.adnum = 10) IS DISTINCT FROM 'now()' THEN
+      RAISE EXCEPTION 'WIDGET_ROTATE_RECEIPTS_REPLACED_AT_DEFAULT_DRIFT' USING ERRCODE = 'P0001';
+    END IF;
+
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_constraint AS constraint_row
+      JOIN pg_catalog.pg_index AS index_meta ON index_meta.indexrelid = constraint_row.conindid
+      WHERE constraint_row.conrelid = v_table_oid
+        AND constraint_row.conname = 'widget_rotate_receipts_pkey'
+        AND constraint_row.contype = 'p' AND constraint_row.conkey = ARRAY[1,2,3]::SMALLINT[]
+        AND constraint_row.condeferrable = FALSE AND constraint_row.condeferred = FALSE
+        AND constraint_row.convalidated AND index_meta.indisunique AND index_meta.indisvalid
+        AND index_meta.indisready AND index_meta.indislive AND index_meta.indisprimary
+        AND index_meta.indpred IS NULL AND index_meta.indexprs IS NULL
+        AND index_meta.indnkeyatts = 3 AND index_meta.indnatts = 3
+    ) THEN
+      RAISE EXCEPTION 'WIDGET_ROTATE_RECEIPTS_PRIMARY_KEY_DRIFT' USING ERRCODE = 'P0001';
+    END IF;
+
+    SELECT count(*) INTO v_constraint_count
+    FROM pg_catalog.pg_constraint AS constraint_row
+    WHERE constraint_row.conrelid = v_table_oid AND constraint_row.contype = 'f';
+    SELECT attribute_row.attnum INTO v_user_attnum
+    FROM pg_catalog.pg_attribute AS attribute_row
+    WHERE attribute_row.attrelid = 'auth.users'::regclass AND attribute_row.attname = 'id'
+      AND NOT attribute_row.attisdropped;
+    SELECT attribute_row.attnum INTO v_device_attnum
+    FROM pg_catalog.pg_attribute AS attribute_row
+    WHERE attribute_row.attrelid = 'public.widget_devices'::regclass AND attribute_row.attname = 'id'
+      AND NOT attribute_row.attisdropped;
+    IF v_constraint_count <> 2 OR v_user_attnum IS NULL OR v_device_attnum IS NULL
+      OR NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_constraint AS constraint_row
+        WHERE constraint_row.conrelid = v_table_oid
+          AND constraint_row.conname = 'widget_rotate_receipts_user_id_fkey'
+          AND constraint_row.contype = 'f' AND constraint_row.conkey = ARRAY[1]::SMALLINT[]
+          AND constraint_row.confrelid = 'auth.users'::regclass
+          AND constraint_row.confkey = ARRAY[v_user_attnum]::SMALLINT[]
+          AND constraint_row.confdeltype = 'c' AND constraint_row.confupdtype = 'a'
+          AND constraint_row.confmatchtype = 's' AND constraint_row.condeferrable = FALSE
+          AND constraint_row.convalidated
+      )
+      OR NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_constraint AS constraint_row
+        WHERE constraint_row.conrelid = v_table_oid
+          AND constraint_row.conname = 'widget_rotate_receipts_device_id_fkey'
+          AND constraint_row.contype = 'f' AND constraint_row.conkey = ARRAY[2]::SMALLINT[]
+          AND constraint_row.confrelid = 'public.widget_devices'::regclass
+          AND constraint_row.confkey = ARRAY[v_device_attnum]::SMALLINT[]
+          AND constraint_row.confdeltype = 'c' AND constraint_row.confupdtype = 'a'
+          AND constraint_row.confmatchtype = 's' AND constraint_row.condeferrable = FALSE
+          AND constraint_row.convalidated
+      )
+    THEN
+      RAISE EXCEPTION 'WIDGET_ROTATE_RECEIPTS_FOREIGN_KEY_DRIFT' USING ERRCODE = 'P0001';
+    END IF;
+
+    SELECT count(*) INTO v_constraint_count
+    FROM pg_catalog.pg_constraint AS constraint_row
+    WHERE constraint_row.conrelid = v_table_oid AND constraint_row.contype = 'c';
+    IF v_constraint_count <> 4
+      OR NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_constraint AS constraint_row
+        WHERE constraint_row.conrelid = v_table_oid AND constraint_row.contype = 'c'
+          AND constraint_row.conname = 'widget_rotate_receipts_request_digest_check'
+          AND constraint_row.conkey = ARRAY[4]::SMALLINT[] AND constraint_row.condeferrable = FALSE
+          AND constraint_row.convalidated
+          AND regexp_replace(regexp_replace(pg_catalog.pg_get_constraintdef(constraint_row.oid, FALSE), ':[:]text', '', 'g'), '\s+', '', 'g')
+              = $r160_check$CHECK((request_digest~'^[0-9a-f]{64}$'))$r160_check$
+      )
+      OR NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_constraint AS constraint_row
+        WHERE constraint_row.conrelid = v_table_oid AND constraint_row.contype = 'c'
+          AND constraint_row.conname = 'widget_rotate_receipts_expected_generation_check'
+          AND constraint_row.conkey = ARRAY[5]::SMALLINT[] AND constraint_row.condeferrable = FALSE
+          AND constraint_row.convalidated
+          AND pg_catalog.regexp_replace(pg_catalog.pg_get_constraintdef(constraint_row.oid, FALSE), '\s+', '', 'g')
+              = $r160_check$CHECK((expected_generation>=1))$r160_check$
+      )
+      OR NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_constraint AS constraint_row
+        WHERE constraint_row.conrelid = v_table_oid AND constraint_row.contype = 'c'
+          AND constraint_row.conname = 'widget_rotate_receipts_resulting_generation_check'
+          AND constraint_row.conkey = ARRAY[6]::SMALLINT[] AND constraint_row.condeferrable = FALSE
+          AND constraint_row.convalidated
+          AND pg_catalog.regexp_replace(pg_catalog.pg_get_constraintdef(constraint_row.oid, FALSE), '\s+', '', 'g')
+              = $r160_check$CHECK((resulting_generation>=2))$r160_check$
+      )
+      OR NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_constraint AS constraint_row
+        WHERE constraint_row.conrelid = v_table_oid AND constraint_row.contype = 'c'
+          AND constraint_row.conname = 'widget_rotate_receipts_token_hash_check'
+          AND constraint_row.conkey = ARRAY[7]::SMALLINT[] AND constraint_row.condeferrable = FALSE
+          AND constraint_row.convalidated
+          AND regexp_replace(regexp_replace(pg_catalog.pg_get_constraintdef(constraint_row.oid, FALSE), ':[:]text', '', 'g'), '\s+', '', 'g')
+              = $r160_check$CHECK((token_hash~'^[0-9a-f]{64}$'))$r160_check$
+      )
+    THEN
+      RAISE EXCEPTION 'WIDGET_ROTATE_RECEIPTS_CHECK_DRIFT' USING ERRCODE = 'P0001';
+    END IF;
+
+    SELECT count(*) INTO v_index_count
+    FROM pg_catalog.pg_class AS index_class
+    JOIN pg_catalog.pg_index AS index_meta ON index_meta.indexrelid = index_class.oid
+    WHERE index_meta.indrelid = v_table_oid AND index_class.relkind = 'i';
+    IF v_index_count <> 2
+      OR NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_index AS index_meta
+        JOIN pg_catalog.pg_class AS index_class ON index_class.oid = index_meta.indexrelid
+        JOIN pg_catalog.pg_class AS table_class ON table_class.oid = index_meta.indrelid
+        JOIN pg_catalog.pg_am AS access_method ON access_method.oid = index_class.relam
+        WHERE index_meta.indrelid = v_table_oid
+          AND index_class.relname = 'idx_widget_rotate_receipts_device'
+          AND index_meta.indisunique = FALSE AND index_meta.indisvalid AND index_meta.indisready
+          AND index_meta.indislive AND index_meta.indisprimary = FALSE AND index_meta.indimmediate
+          AND index_meta.indpred IS NULL AND index_meta.indexprs IS NULL
+          AND index_meta.indnkeyatts = 2 AND index_meta.indnatts = 2
+          AND access_method.amname = 'btree'
+          AND pg_catalog.pg_get_userbyid(index_class.relowner) = pg_catalog.pg_get_userbyid(table_class.relowner)
+          AND pg_catalog.pg_get_indexdef(index_meta.indexrelid) =
+              'CREATE INDEX idx_widget_rotate_receipts_device ON public.widget_rotate_receipts USING btree (device_id, user_id)'
+          AND (
+            SELECT pg_catalog.array_agg(attribute_row.attname::TEXT ORDER BY key_row.ord)
+            FROM pg_catalog.unnest(index_meta.indkey) WITH ORDINALITY AS key_row(attnum, ord)
+            JOIN pg_catalog.pg_attribute AS attribute_row
+              ON attribute_row.attrelid = index_meta.indrelid AND attribute_row.attnum = key_row.attnum
+          ) = ARRAY['device_id', 'user_id']::TEXT[]
+      )
+    THEN
+      RAISE EXCEPTION 'WIDGET_ROTATE_RECEIPTS_INDEX_DRIFT' USING ERRCODE = 'P0001';
+    END IF;
+
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_class AS class_row
+      WHERE class_row.oid = v_table_oid AND class_row.relrowsecurity AND class_row.relforcerowsecurity
+    ) THEN
+      RAISE EXCEPTION 'WIDGET_ROTATE_RECEIPTS_RLS_DRIFT' USING ERRCODE = 'P0001';
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_policy AS policy_row WHERE policy_row.polrelid = v_table_oid) THEN
+      RAISE EXCEPTION 'WIDGET_ROTATE_RECEIPTS_POLICY_DRIFT' USING ERRCODE = 'P0001';
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM pg_catalog.pg_trigger AS trigger_row
+      WHERE trigger_row.tgrelid = v_table_oid AND NOT trigger_row.tgisinternal
+    ) THEN
+      RAISE EXCEPTION 'WIDGET_ROTATE_RECEIPTS_TRIGGER_DRIFT' USING ERRCODE = 'P0001';
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM pg_catalog.pg_class AS class_row
+      CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(class_row.relacl, pg_catalog.acldefault('r', class_row.relowner))) AS acl
+      WHERE class_row.oid = v_table_oid AND acl.grantee <> class_row.relowner
+    ) OR EXISTS (
+      SELECT 1 FROM pg_catalog.pg_attribute AS attribute_row
+      WHERE attribute_row.attrelid = v_table_oid AND attribute_row.attnum > 0
+        AND attribute_row.attacl IS NOT NULL
+    ) THEN
+      RAISE EXCEPTION 'WIDGET_ROTATE_RECEIPTS_ACL_DRIFT' USING ERRCODE = 'P0001';
+    END IF;
+
+    IF v_rotate_count = 1 AND NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_proc AS function_row
+      WHERE function_row.oid = v_rotate_oid
+        AND function_row.proowner = 'postgres'::regrole AND function_row.prosecdef
+        AND function_row.proconfig = ARRAY['search_path=""']::TEXT[]
+        AND function_row.prorettype = 'jsonb'::regtype AND function_row.prokind = 'f'
+        AND function_row.pronargdefaults = 0
+        AND pg_catalog.has_function_privilege('service_role', function_row.oid, 'EXECUTE')
+        AND NOT pg_catalog.has_function_privilege('anon', function_row.oid, 'EXECUTE')
+        AND NOT pg_catalog.has_function_privilege('authenticated', function_row.oid, 'EXECUTE')
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_catalog.aclexplode(COALESCE(function_row.proacl, pg_catalog.acldefault('f', function_row.proowner))) AS acl
+          WHERE acl.grantee NOT IN (function_row.proowner, 'service_role'::regrole) OR acl.grantee = 0
+        )
+    ) THEN
+      RAISE EXCEPTION 'WIDGET_ROTATE_RECEIPTS_EXISTING_FUNCTION_AUTHORITY_DRIFT' USING ERRCODE = 'P0001';
+    END IF;
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_proc AS function_row
+    WHERE function_row.oid = pg_catalog.to_regprocedure('public.apply_widget_register_binding(uuid,jsonb,jsonb,jsonb)')
+      AND function_row.proowner = 'postgres'::regrole AND function_row.prosecdef
+      AND function_row.proconfig = ARRAY['search_path=""']::TEXT[]
+      AND function_row.prorettype = 'jsonb'::regtype AND function_row.prokind = 'f'
+      AND function_row.pronargdefaults = 1
+      AND pg_catalog.has_function_privilege('service_role', function_row.oid, 'EXECUTE')
+      AND NOT pg_catalog.has_function_privilege('anon', function_row.oid, 'EXECUTE')
+      AND NOT pg_catalog.has_function_privilege('authenticated', function_row.oid, 'EXECUTE')
+      AND NOT EXISTS (
+        SELECT 1 FROM pg_catalog.aclexplode(COALESCE(function_row.proacl, pg_catalog.acldefault('f', function_row.proowner))) AS acl
+        WHERE acl.grantee NOT IN (function_row.proowner, 'service_role'::regrole) OR acl.grantee = 0
+      )
+  ) THEN
+    RAISE EXCEPTION 'WIDGET_ROTATE_RECEIPTS_REGISTER_DEPENDENCY_DRIFT' USING ERRCODE = 'P0001';
+  END IF;
+
+  RAISE NOTICE 'WIDGET_ROTATE_RECEIPTS_PREIMAGE state=%', v_table_state;
+END
+$widget_rotate_receipts_precondition$;
+
+CREATE TABLE IF NOT EXISTS public.widget_rotate_receipts (
+  user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  device_id UUID NOT NULL REFERENCES public.widget_devices(id) ON DELETE CASCADE,
+  operation_id UUID NOT NULL,
+  request_digest TEXT NOT NULL CHECK (request_digest ~ '^[0-9a-f]{64}$'),
+  expected_generation INTEGER NOT NULL CHECK (expected_generation >= 1),
+  resulting_generation INTEGER NOT NULL CHECK (resulting_generation >= 2),
+  token_hash TEXT NOT NULL CHECK (token_hash ~ '^[0-9a-f]{64}$'),
+  instance_id UUID NULL,
+  binding_expires_at TIMESTAMPTZ NOT NULL,
+  replaced_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (user_id, device_id, operation_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_widget_rotate_receipts_device
+  ON public.widget_rotate_receipts (device_id, user_id);
+
+ALTER TABLE public.widget_rotate_receipts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.widget_rotate_receipts FORCE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.widget_rotate_receipts FROM PUBLIC, anon, authenticated, service_role;
+
+CREATE OR REPLACE FUNCTION public.apply_widget_rotate_with_receipt(
+  p_user_id UUID,
+  p_operation_id UUID,
+  p_request_digest TEXT,
+  p_expected_generation INTEGER,
+  p_device_patch JSONB,
+  p_observed_device JSONB,
+  p_instance JSONB,
+  p_binding_expires_at TIMESTAMPTZ
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $apply_widget_rotate_with_receipt$
+DECLARE
+  v_device_id UUID;
+  v_platform TEXT;
+  v_installation_id TEXT;
+  v_action TEXT;
+  v_token_hash TEXT;
+  v_device public.widget_devices%ROWTYPE;
+  v_receipt public.widget_rotate_receipts%ROWTYPE;
+  v_core JSONB;
+  v_generation INTEGER;
+  v_instance_id UUID;
+  v_stored_owner UUID;
+  v_stored_token_hash TEXT;
+BEGIN
+  IF p_user_id IS NULL THEN
+    RAISE EXCEPTION 'WIDGET_ROTATE_INVALID_OWNER' USING ERRCODE = '22023';
+  END IF;
+  IF p_operation_id IS NULL THEN
+    RAISE EXCEPTION 'WIDGET_ROTATE_OPERATION_ID_REQUIRED' USING ERRCODE = '22023';
+  END IF;
+  IF p_request_digest IS NULL OR p_request_digest !~ '^[0-9a-f]{64}$' THEN
+    RAISE EXCEPTION 'WIDGET_ROTATE_INVALID_DIGEST' USING ERRCODE = '22023';
+  END IF;
+  IF p_expected_generation IS NULL OR p_expected_generation < 1 THEN
+    RAISE EXCEPTION 'WIDGET_ROTATE_INVALID_EXPECTED_GENERATION' USING ERRCODE = '22023';
+  END IF;
+  IF p_binding_expires_at IS NULL THEN
+    RAISE EXCEPTION 'WIDGET_ROTATE_INVALID_BINDING_EXPIRY' USING ERRCODE = '22023';
+  END IF;
+  IF p_device_patch IS NULL OR pg_catalog.jsonb_typeof(p_device_patch) IS DISTINCT FROM 'object' THEN
+    RAISE EXCEPTION 'WIDGET_ROTATE_INVALID_DEVICE_PATCH' USING ERRCODE = '22023';
+  END IF;
+
+  v_action := p_device_patch->>'action';
+  IF v_action IS DISTINCT FROM 'rotate' THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'WIDGET_ROTATE_INVALID_ACTION',
+      'error', 'Rotate wrapper requires action=rotate'
+    );
+  END IF;
+
+  v_device_id := NULLIF(p_device_patch->>'id', '')::UUID;
+  v_platform := NULLIF(p_device_patch->>'platform', '');
+  v_installation_id := NULLIF(p_device_patch->>'installation_id', '');
+  v_token_hash := NULLIF(p_device_patch->>'token_hash', '');
+  IF v_device_id IS NULL OR v_platform IS DISTINCT FROM 'android-widget'
+    OR v_installation_id IS NULL OR pg_catalog.length(v_installation_id) > 128
+    OR v_token_hash IS NULL OR v_token_hash !~ '^[0-9a-f]{64}$'
+    OR NULLIF(p_device_patch->>'expires_at', '')::TIMESTAMPTZ IS DISTINCT FROM p_binding_expires_at
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'WIDGET_ROTATE_INVALID_DEVICE_PATCH',
+      'error', 'Rotate wrapper received invalid device patch fields'
+    );
+  END IF;
+
+  -- Same global lock order as apply_widget_register_binding:
+  -- installation namespace -> device namespace -> rows.
+  PERFORM pg_catalog.pg_advisory_xact_lock(
+    pg_catalog.hashtextextended('widget-installation:' || v_platform || ':' || v_installation_id, 0)
+  );
+  PERFORM pg_catalog.pg_advisory_xact_lock(
+    pg_catalog.hashtextextended('widget-device:' || v_device_id::TEXT, 0)
+  );
+
+  SELECT devices.* INTO v_device
+  FROM public.widget_devices AS devices
+  WHERE devices.id = v_device_id
+  FOR UPDATE;
+
+  IF v_device.id IS NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 409, 'code', 'WIDGET_ROTATE_DEVICE_NOT_FOUND',
+      'error', 'Widget device is not registered'
+    );
+  END IF;
+
+  SELECT receipts.* INTO v_receipt
+  FROM public.widget_rotate_receipts AS receipts
+  WHERE receipts.user_id = p_user_id
+    AND receipts.device_id = v_device_id
+    AND receipts.operation_id = p_operation_id
+  FOR UPDATE;
+
+  IF v_receipt.operation_id IS NOT NULL THEN
+    IF v_receipt.request_digest IS DISTINCT FROM p_request_digest
+      OR v_receipt.expected_generation IS DISTINCT FROM p_expected_generation
+    THEN
+      RETURN pg_catalog.jsonb_build_object(
+        'ok', FALSE, 'status', 409, 'code', 'WIDGET_ROTATE_OPERATION_CONFLICT',
+        'error', 'Rotate operationId was reused with a different request identity'
+      );
+    END IF;
+
+    IF v_device.user_id IS DISTINCT FROM p_user_id THEN
+      RETURN pg_catalog.jsonb_build_object(
+        'ok', FALSE, 'status', 409, 'code', 'WIDGET_ROTATE_OWNER_CONFLICT',
+        'error', 'Rotate receipt belongs to a different current owner'
+      );
+    END IF;
+
+    -- A replay must never hand back a bearer that is already dead.
+    IF v_device.revoked_at IS NOT NULL OR v_device.expires_at <= pg_catalog.clock_timestamp() THEN
+      RETURN pg_catalog.jsonb_build_object(
+        'ok', FALSE, 'status', 409, 'code', 'WIDGET_ROTATE_RECEIPT_INACTIVE',
+        'error', 'Widget rotate receipt binding is revoked or expired',
+        'binding_generation', v_device.binding_generation
+      );
+    END IF;
+
+    IF v_device.binding_generation IS DISTINCT FROM v_receipt.resulting_generation
+      OR v_device.token_hash IS DISTINCT FROM v_receipt.token_hash
+    THEN
+      RETURN pg_catalog.jsonb_build_object(
+        'ok', FALSE, 'status', 409, 'code', 'STALE_BINDING_GENERATION',
+        'error', 'Widget binding moved past the rotate receipt',
+        'binding_generation', v_device.binding_generation
+      );
+    END IF;
+
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', TRUE,
+      'replayed', TRUE,
+      'device_id', v_receipt.device_id,
+      'binding_generation', v_receipt.resulting_generation,
+      'instance_id', v_receipt.instance_id,
+      'token_hash', v_receipt.token_hash,
+      'binding_expires_at', v_receipt.binding_expires_at
+    );
+  END IF;
+
+  IF v_device.binding_generation IS DISTINCT FROM p_expected_generation THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 409, 'code', 'STALE_BINDING_GENERATION',
+      'error', 'Widget binding generation changed before rotate',
+      'binding_generation', v_device.binding_generation
+    );
+  END IF;
+
+  v_core := public.apply_widget_register_binding(
+    p_user_id,
+    p_device_patch,
+    p_observed_device,
+    p_instance
+  );
+
+  IF COALESCE((v_core->>'ok')::BOOLEAN, FALSE) IS NOT TRUE THEN
+    RETURN v_core;
+  END IF;
+
+  v_generation := (v_core->>'binding_generation')::INTEGER;
+  v_instance_id := NULLIF(v_core->>'instance_id', '')::UUID;
+  -- Returning an error payload here would COMMIT the core device/instance write
+  -- without a receipt. Raise instead so the whole RPC call rolls back atomically.
+  IF v_generation IS DISTINCT FROM p_expected_generation + 1 THEN
+    RAISE EXCEPTION 'ROTATE_GENERATION_INVARIANT_VIOLATED expected % got %',
+      p_expected_generation + 1, v_generation
+      USING ERRCODE = 'XX000';
+  END IF;
+
+  -- The receipt must describe the row that was actually committed, not only
+  -- what the core function reported.
+  SELECT devices.user_id, devices.token_hash
+  INTO v_stored_owner, v_stored_token_hash
+  FROM public.widget_devices AS devices
+  WHERE devices.id = v_device_id;
+  IF v_stored_owner IS DISTINCT FROM p_user_id
+    OR v_stored_token_hash IS DISTINCT FROM v_token_hash
+  THEN
+    RAISE EXCEPTION 'ROTATE_DEVICE_READBACK_MISMATCH'
+      USING ERRCODE = 'XX000';
+  END IF;
+
+  INSERT INTO public.widget_rotate_receipts (
+    user_id, device_id, operation_id, request_digest, expected_generation,
+    resulting_generation, token_hash, instance_id, binding_expires_at
+  ) VALUES (
+    p_user_id, v_device_id, p_operation_id, p_request_digest, p_expected_generation,
+    v_generation, v_token_hash, v_instance_id, p_binding_expires_at
+  );
+
+  RETURN pg_catalog.jsonb_build_object(
+    'ok', TRUE,
+    'replayed', FALSE,
+    'device_id', v_device_id,
+    'binding_generation', v_generation,
+    'instance_id', v_instance_id,
+    'token_hash', v_token_hash,
+    'binding_expires_at', p_binding_expires_at
+  );
+END;
+$apply_widget_rotate_with_receipt$;
+
+ALTER FUNCTION public.apply_widget_rotate_with_receipt(UUID, UUID, TEXT, INTEGER, JSONB, JSONB, JSONB, TIMESTAMPTZ)
+  OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.apply_widget_rotate_with_receipt(UUID, UUID, TEXT, INTEGER, JSONB, JSONB, JSONB, TIMESTAMPTZ)
+  FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.apply_widget_rotate_with_receipt(UUID, UUID, TEXT, INTEGER, JSONB, JSONB, JSONB, TIMESTAMPTZ)
+  TO service_role;
+
+COMMENT ON FUNCTION public.apply_widget_rotate_with_receipt(UUID, UUID, TEXT, INTEGER, JSONB, JSONB, JSONB, TIMESTAMPTZ) IS
+  'Idempotently rotates a widget binding using the existing atomic register core plus an operation receipt; replay requires the current owner, generation and token hash to match.';
+
+-- Postcondition: the receipt table and rotate RPC are exactly the reviewed
+-- shape, with no widened ACL, no policy, no trigger, and no extra index.
+DO $widget_rotate_receipts_postcondition$
+DECLARE
+  v_table_oid OID := pg_catalog.to_regclass('public.widget_rotate_receipts');
+  v_rotate_oid OID := pg_catalog.to_regprocedure('public.apply_widget_rotate_with_receipt(uuid,uuid,text,integer,jsonb,jsonb,jsonb,timestamp with time zone)');
+  v_column_count INTEGER := 0;
+  v_column_mismatch INTEGER := 0;
+  v_constraint_count INTEGER := 0;
+  v_index_count INTEGER := 0;
+  v_user_attnum SMALLINT;
+  v_device_attnum SMALLINT;
+BEGIN
+  IF v_table_oid IS NULL THEN
+    RAISE EXCEPTION 'WIDGET_ROTATE_RECEIPTS_POST_TABLE_MISSING' USING ERRCODE = 'P0001';
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_class AS class_row
+    JOIN pg_catalog.pg_roles AS role_row ON role_row.oid = class_row.relowner
+    WHERE class_row.oid = v_table_oid AND class_row.relkind = 'r'
+      AND class_row.relpersistence = 'p' AND role_row.rolname = 'postgres'
+  ) THEN
+    RAISE EXCEPTION 'WIDGET_ROTATE_RECEIPTS_POST_TABLE_DRIFT' USING ERRCODE = 'P0001';
+  END IF;
+
+  SELECT count(*) INTO v_column_count FROM pg_catalog.pg_attribute AS attribute_row
+  WHERE attribute_row.attrelid = v_table_oid AND attribute_row.attnum > 0 AND NOT attribute_row.attisdropped;
+  SELECT count(*) INTO v_column_mismatch
+  FROM (VALUES
+    (1::SMALLINT, 'user_id'::TEXT, 'uuid'::regtype, TRUE, FALSE),
+    (2::SMALLINT, 'device_id'::TEXT, 'uuid'::regtype, TRUE, FALSE),
+    (3::SMALLINT, 'operation_id'::TEXT, 'uuid'::regtype, TRUE, FALSE),
+    (4::SMALLINT, 'request_digest'::TEXT, 'text'::regtype, TRUE, FALSE),
+    (5::SMALLINT, 'expected_generation'::TEXT, 'integer'::regtype, TRUE, FALSE),
+    (6::SMALLINT, 'resulting_generation'::TEXT, 'integer'::regtype, TRUE, FALSE),
+    (7::SMALLINT, 'token_hash'::TEXT, 'text'::regtype, TRUE, FALSE),
+    (8::SMALLINT, 'instance_id'::TEXT, 'uuid'::regtype, FALSE, FALSE),
+    (9::SMALLINT, 'binding_expires_at'::TEXT, 'timestamp with time zone'::regtype, TRUE, FALSE),
+    (10::SMALLINT, 'replaced_at'::TEXT, 'timestamp with time zone'::regtype, TRUE, TRUE)
+  ) AS expected(attnum, attname, atttypid, attnotnull, hasdef)
+  LEFT JOIN pg_catalog.pg_attribute AS attribute_row
+    ON attribute_row.attrelid = v_table_oid AND attribute_row.attnum = expected.attnum
+   AND attribute_row.attname = expected.attname AND NOT attribute_row.attisdropped
+  WHERE attribute_row.attname IS NULL OR attribute_row.atttypid <> expected.atttypid
+    OR attribute_row.atttypmod <> -1 OR attribute_row.attnotnull <> expected.attnotnull
+    OR attribute_row.atthasdef <> expected.hasdef;
+  IF v_column_count <> 10 OR v_column_mismatch <> 0 THEN
+    RAISE EXCEPTION 'WIDGET_ROTATE_RECEIPTS_POST_COLUMN_DRIFT columns=% mismatches=%',
+      v_column_count, v_column_mismatch USING ERRCODE = 'P0001';
+  END IF;
+  IF (SELECT pg_catalog.pg_get_expr(default_row.adbin, default_row.adrelid)
+      FROM pg_catalog.pg_attrdef AS default_row
+      WHERE default_row.adrelid = v_table_oid AND default_row.adnum = 10) IS DISTINCT FROM 'now()' THEN
+    RAISE EXCEPTION 'WIDGET_ROTATE_RECEIPTS_POST_DEFAULT_DRIFT' USING ERRCODE = 'P0001';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_constraint AS constraint_row
+    JOIN pg_catalog.pg_index AS index_meta ON index_meta.indexrelid = constraint_row.conindid
+    WHERE constraint_row.conrelid = v_table_oid
+      AND constraint_row.conname = 'widget_rotate_receipts_pkey'
+      AND constraint_row.contype = 'p' AND constraint_row.conkey = ARRAY[1,2,3]::SMALLINT[]
+      AND constraint_row.condeferrable = FALSE AND constraint_row.condeferred = FALSE
+      AND constraint_row.convalidated AND index_meta.indisunique AND index_meta.indisvalid
+      AND index_meta.indisready AND index_meta.indislive AND index_meta.indisprimary
+      AND index_meta.indpred IS NULL AND index_meta.indexprs IS NULL
+      AND index_meta.indnkeyatts = 3 AND index_meta.indnatts = 3
+  ) THEN
+    RAISE EXCEPTION 'WIDGET_ROTATE_RECEIPTS_POST_PRIMARY_KEY_DRIFT' USING ERRCODE = 'P0001';
+  END IF;
+
+  SELECT count(*) INTO v_constraint_count FROM pg_catalog.pg_constraint AS constraint_row
+  WHERE constraint_row.conrelid = v_table_oid AND constraint_row.contype = 'f';
+  SELECT attribute_row.attnum INTO v_user_attnum FROM pg_catalog.pg_attribute AS attribute_row
+  WHERE attribute_row.attrelid = 'auth.users'::regclass AND attribute_row.attname = 'id' AND NOT attribute_row.attisdropped;
+  SELECT attribute_row.attnum INTO v_device_attnum FROM pg_catalog.pg_attribute AS attribute_row
+  WHERE attribute_row.attrelid = 'public.widget_devices'::regclass AND attribute_row.attname = 'id' AND NOT attribute_row.attisdropped;
+  IF v_constraint_count <> 2 OR v_user_attnum IS NULL OR v_device_attnum IS NULL
+    OR NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_constraint AS constraint_row
+      WHERE constraint_row.conrelid = v_table_oid AND constraint_row.conname = 'widget_rotate_receipts_user_id_fkey'
+        AND constraint_row.contype = 'f' AND constraint_row.conkey = ARRAY[1]::SMALLINT[]
+        AND constraint_row.confrelid = 'auth.users'::regclass AND constraint_row.confkey = ARRAY[v_user_attnum]::SMALLINT[]
+        AND constraint_row.confdeltype = 'c' AND constraint_row.confupdtype = 'a'
+        AND constraint_row.confmatchtype = 's' AND constraint_row.condeferrable = FALSE AND constraint_row.convalidated
+    )
+    OR NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_constraint AS constraint_row
+      WHERE constraint_row.conrelid = v_table_oid AND constraint_row.conname = 'widget_rotate_receipts_device_id_fkey'
+        AND constraint_row.contype = 'f' AND constraint_row.conkey = ARRAY[2]::SMALLINT[]
+        AND constraint_row.confrelid = 'public.widget_devices'::regclass AND constraint_row.confkey = ARRAY[v_device_attnum]::SMALLINT[]
+        AND constraint_row.confdeltype = 'c' AND constraint_row.confupdtype = 'a'
+        AND constraint_row.confmatchtype = 's' AND constraint_row.condeferrable = FALSE AND constraint_row.convalidated
+    )
+  THEN
+    RAISE EXCEPTION 'WIDGET_ROTATE_RECEIPTS_POST_FOREIGN_KEY_DRIFT' USING ERRCODE = 'P0001';
+  END IF;
+
+  SELECT count(*) INTO v_constraint_count FROM pg_catalog.pg_constraint AS constraint_row
+  WHERE constraint_row.conrelid = v_table_oid AND constraint_row.contype = 'c';
+  IF v_constraint_count <> 4
+    OR NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_constraint AS constraint_row
+      WHERE constraint_row.conrelid = v_table_oid AND constraint_row.contype = 'c'
+        AND constraint_row.conname = 'widget_rotate_receipts_request_digest_check'
+        AND constraint_row.conkey = ARRAY[4]::SMALLINT[] AND constraint_row.condeferrable = FALSE
+        AND constraint_row.convalidated
+        AND regexp_replace(regexp_replace(pg_catalog.pg_get_constraintdef(constraint_row.oid, FALSE), ':[:]text', '', 'g'), '\s+', '', 'g')
+            = $r160_check$CHECK((request_digest~'^[0-9a-f]{64}$'))$r160_check$
+    )
+    OR NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_constraint AS constraint_row
+      WHERE constraint_row.conrelid = v_table_oid AND constraint_row.contype = 'c'
+        AND constraint_row.conname = 'widget_rotate_receipts_expected_generation_check'
+        AND constraint_row.conkey = ARRAY[5]::SMALLINT[] AND constraint_row.condeferrable = FALSE
+        AND constraint_row.convalidated
+        AND pg_catalog.regexp_replace(pg_catalog.pg_get_constraintdef(constraint_row.oid, FALSE), '\s+', '', 'g')
+            = $r160_check$CHECK((expected_generation>=1))$r160_check$
+    )
+    OR NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_constraint AS constraint_row
+      WHERE constraint_row.conrelid = v_table_oid AND constraint_row.contype = 'c'
+        AND constraint_row.conname = 'widget_rotate_receipts_resulting_generation_check'
+        AND constraint_row.conkey = ARRAY[6]::SMALLINT[] AND constraint_row.condeferrable = FALSE
+        AND constraint_row.convalidated
+        AND pg_catalog.regexp_replace(pg_catalog.pg_get_constraintdef(constraint_row.oid, FALSE), '\s+', '', 'g')
+            = $r160_check$CHECK((resulting_generation>=2))$r160_check$
+    )
+    OR NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_constraint AS constraint_row
+      WHERE constraint_row.conrelid = v_table_oid AND constraint_row.contype = 'c'
+        AND constraint_row.conname = 'widget_rotate_receipts_token_hash_check'
+        AND constraint_row.conkey = ARRAY[7]::SMALLINT[] AND constraint_row.condeferrable = FALSE
+        AND constraint_row.convalidated
+        AND regexp_replace(regexp_replace(pg_catalog.pg_get_constraintdef(constraint_row.oid, FALSE), ':[:]text', '', 'g'), '\s+', '', 'g')
+            = $r160_check$CHECK((token_hash~'^[0-9a-f]{64}$'))$r160_check$
+    )
+  THEN
+    RAISE EXCEPTION 'WIDGET_ROTATE_RECEIPTS_POST_CHECK_DRIFT' USING ERRCODE = 'P0001';
+  END IF;
+
+  SELECT count(*) INTO v_index_count FROM pg_catalog.pg_class AS index_class
+  JOIN pg_catalog.pg_index AS index_meta ON index_meta.indexrelid = index_class.oid
+  WHERE index_meta.indrelid = v_table_oid AND index_class.relkind = 'i';
+  IF v_index_count <> 2 OR NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_index AS index_meta
+    JOIN pg_catalog.pg_class AS index_class ON index_class.oid = index_meta.indexrelid
+    JOIN pg_catalog.pg_class AS table_class ON table_class.oid = index_meta.indrelid
+    JOIN pg_catalog.pg_am AS access_method ON access_method.oid = index_class.relam
+    WHERE index_meta.indrelid = v_table_oid AND index_class.relname = 'idx_widget_rotate_receipts_device'
+      AND index_meta.indisunique = FALSE AND index_meta.indisvalid AND index_meta.indisready
+      AND index_meta.indislive AND index_meta.indisprimary = FALSE AND index_meta.indimmediate
+      AND index_meta.indpred IS NULL AND index_meta.indexprs IS NULL
+      AND index_meta.indnkeyatts = 2 AND index_meta.indnatts = 2 AND access_method.amname = 'btree'
+      AND pg_catalog.pg_get_userbyid(index_class.relowner) = pg_catalog.pg_get_userbyid(table_class.relowner)
+      AND pg_catalog.pg_get_indexdef(index_meta.indexrelid) =
+          'CREATE INDEX idx_widget_rotate_receipts_device ON public.widget_rotate_receipts USING btree (device_id, user_id)'
+      AND (
+        SELECT pg_catalog.array_agg(attribute_row.attname::TEXT ORDER BY key_row.ord)
+        FROM pg_catalog.unnest(index_meta.indkey) WITH ORDINALITY AS key_row(attnum, ord)
+        JOIN pg_catalog.pg_attribute AS attribute_row
+          ON attribute_row.attrelid = index_meta.indrelid AND attribute_row.attnum = key_row.attnum
+      ) = ARRAY['device_id', 'user_id']::TEXT[]
+  ) THEN
+    RAISE EXCEPTION 'WIDGET_ROTATE_RECEIPTS_POST_INDEX_DRIFT' USING ERRCODE = 'P0001';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_class AS class_row
+    WHERE class_row.oid = v_table_oid AND class_row.relrowsecurity AND class_row.relforcerowsecurity
+  ) OR EXISTS (SELECT 1 FROM pg_catalog.pg_policy AS policy_row WHERE policy_row.polrelid = v_table_oid)
+    OR EXISTS (SELECT 1 FROM pg_catalog.pg_trigger AS trigger_row WHERE trigger_row.tgrelid = v_table_oid AND NOT trigger_row.tgisinternal)
+    OR EXISTS (
+      SELECT 1 FROM pg_catalog.pg_class AS class_row
+      CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(class_row.relacl, pg_catalog.acldefault('r', class_row.relowner))) AS acl
+      WHERE class_row.oid = v_table_oid AND acl.grantee <> class_row.relowner
+    )
+    OR EXISTS (
+      SELECT 1 FROM pg_catalog.pg_attribute AS attribute_row
+      WHERE attribute_row.attrelid = v_table_oid AND attribute_row.attnum > 0 AND attribute_row.attacl IS NOT NULL
+    )
+  THEN
+    RAISE EXCEPTION 'WIDGET_ROTATE_RECEIPTS_POST_SECURITY_DRIFT' USING ERRCODE = 'P0001';
+  END IF;
+
+  IF v_rotate_oid IS NULL
+    OR (SELECT count(*) FROM pg_catalog.pg_proc AS function_row
+        JOIN pg_catalog.pg_namespace AS namespace_row ON namespace_row.oid = function_row.pronamespace
+        WHERE namespace_row.nspname = 'public' AND function_row.proname = 'apply_widget_rotate_with_receipt') <> 1
+    OR NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_proc AS function_row
+      WHERE function_row.oid = v_rotate_oid
+        AND function_row.proowner = 'postgres'::regrole AND function_row.prosecdef
+        AND function_row.proconfig = ARRAY['search_path=""']::TEXT[]
+        AND function_row.prorettype = 'jsonb'::regtype AND function_row.prokind = 'f'
+        AND function_row.pronargdefaults = 0
+        AND function_row.proargnames = ARRAY['p_user_id','p_operation_id','p_request_digest','p_expected_generation','p_device_patch','p_observed_device','p_instance','p_binding_expires_at']::TEXT[]
+        AND pg_catalog.has_function_privilege('service_role', function_row.oid, 'EXECUTE')
+        AND NOT pg_catalog.has_function_privilege('anon', function_row.oid, 'EXECUTE')
+        AND NOT pg_catalog.has_function_privilege('authenticated', function_row.oid, 'EXECUTE')
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_catalog.aclexplode(COALESCE(function_row.proacl, pg_catalog.acldefault('f', function_row.proowner))) AS acl
+          WHERE acl.grantee NOT IN (function_row.proowner, 'service_role'::regrole) OR acl.grantee = 0
+        )
+    )
+  THEN
+    RAISE EXCEPTION 'WIDGET_ROTATE_RECEIPTS_POST_FUNCTION_AUTHORITY_DRIFT' USING ERRCODE = 'P0001';
+  END IF;
+
+  RAISE NOTICE 'WIDGET_ROTATE_RECEIPTS_POSTCONDITION ok';
+END
+$widget_rotate_receipts_postcondition$;
+COMMIT;
+-- END 20261213030000_widget_rotate_receipts.sql
+
+-- BEGIN 20261213040000_widget_summary_dock_completion_filter.sql
+-- Align widget summary dock count with the completed-task exclusion used by the
+-- client projection. Completed parked rows remain in the watermark set so a
+-- completion still invalidates stale summaries.
+--
+-- Source preimage: 20260522141000_widget_gate_read_cooldown_reassert.sql
+-- SHA256: 199be1b750ff8e0ef6778405c33d18d49cd419f9a43a6b18ad64a5a0a158d2bd
+-- Reviewed prosrc preimage: d1544a056adccd0fe745573d9d739345b3824e10fdbdd0bda8278191fa962fd8
+-- Reviewed prosrc init body: 8e007ced01d1fe6ef24a6bd65b5200c080991362d5fccbfa5904db2bfe8ac1bf
+-- Reviewed prosrc postimage: 18772b41cb1a4394c43ad34b092c6efe809bc95a3646ce1b64494753161529b6
+-- This migration changes only dock count eligibility; all gate cooldown, owner,
+-- project, soft-delete and preview behavior is intentionally unchanged. The
+-- preimage guard also pins language, signature defaults and the ACL boundary
+-- before the function body is replaced.
+
+DO $widget_summary_dock_preimage_guard$
+DECLARE
+  v_function oid := to_regprocedure('public.widget_summary_wave1(uuid,date,integer)');
+  v_owner text;
+  v_language_oid oid;
+  v_security_definer boolean;
+  v_volatility "char";
+  v_config text[];
+  v_return_type oid;
+  v_arg_names text[];
+  v_arg_default_count smallint;
+  v_arg_defaults text;
+  v_body_hash text;
+  v_preimage_hash constant text := 'd1544a056adccd0fe745573d9d739345b3824e10fdbdd0bda8278191fa962fd8';
+  v_init_preimage_hash constant text := '8e007ced01d1fe6ef24a6bd65b5200c080991362d5fccbfa5904db2bfe8ac1bf';
+  v_postimage_hash constant text := '18772b41cb1a4394c43ad34b092c6efe809bc95a3646ce1b64494753161529b6';
+BEGIN
+  IF v_function IS NULL THEN
+    RAISE EXCEPTION 'widget_summary_wave1 preimage is missing';
+  END IF;
+  SELECT p.prosrc, pg_catalog.pg_get_userbyid(p.proowner),
+         p.prolang, p.prosecdef, p.provolatile, p.proconfig, p.prorettype,
+         p.proargnames, p.pronargdefaults,
+         pg_catalog.pg_get_expr(p.proargdefaults, 0)
+    INTO v_body_hash, v_owner,
+         v_language_oid, v_security_definer, v_volatility, v_config, v_return_type,
+         v_arg_names, v_arg_default_count, v_arg_defaults
+    FROM pg_proc AS p
+   WHERE p.oid = v_function;
+  v_body_hash := encode(extensions.digest(v_body_hash, 'sha256'), 'hex');
+  IF v_owner IS DISTINCT FROM 'postgres'
+     OR v_language_oid IS DISTINCT FROM (
+       SELECT l.oid FROM pg_catalog.pg_language AS l WHERE l.lanname = 'plpgsql'
+     )
+     OR v_security_definer IS NOT TRUE
+     OR v_volatility IS DISTINCT FROM 's'
+     OR v_return_type IS DISTINCT FROM 'jsonb'::regtype
+     OR v_arg_names IS DISTINCT FROM ARRAY['p_user_id', 'p_today', 'p_preview_limit']::text[]
+     OR v_arg_default_count IS DISTINCT FROM 1
+     OR v_arg_defaults IS DISTINCT FROM '6'
+     OR NOT (
+       (v_body_hash = v_preimage_hash AND v_config = ARRAY['search_path=pg_catalog, public']::text[])
+       OR (v_body_hash = v_init_preimage_hash AND v_config = ARRAY['search_path=public, pg_catalog']::text[])
+       OR (v_body_hash = v_postimage_hash AND v_config = ARRAY['search_path=pg_catalog, public']::text[])
+     ) THEN
+    RAISE EXCEPTION 'widget_summary_wave1 preimage is not the reviewed gate-cooldown shape';
+  END IF;
+  IF EXISTS (
+    SELECT 1
+      FROM pg_catalog.pg_proc AS metadata
+      CROSS JOIN LATERAL pg_catalog.aclexplode(
+        COALESCE(metadata.proacl, pg_catalog.acldefault('f', metadata.proowner))
+      ) AS acl
+      LEFT JOIN pg_catalog.pg_roles AS grantee ON grantee.oid = acl.grantee
+     WHERE metadata.oid = v_function
+       AND acl.privilege_type = 'EXECUTE'
+       AND (
+         acl.grantee = 0
+         OR grantee.rolname IS NULL
+         OR grantee.rolname NOT IN ('postgres', 'service_role')
+         OR (grantee.rolname = 'service_role' AND acl.is_grantable)
+       )
+  ) THEN
+    RAISE EXCEPTION 'widget_summary_wave1 preimage ACL is outside the reviewed boundary';
+  END IF;
+  IF NOT has_function_privilege('service_role', v_function, 'EXECUTE')
+     OR has_function_privilege('anon', v_function, 'EXECUTE')
+     OR has_function_privilege('authenticated', v_function, 'EXECUTE') THEN
+    RAISE EXCEPTION 'widget_summary_wave1 preimage ACL is outside the reviewed boundary';
+  END IF;
+END;
+$widget_summary_dock_preimage_guard$;
+
+-- Reassert Widget Gate read cooldown after device verification found remote drift:
+-- - `read` hides an unfinished entry from Gate for 30 minutes.
+-- - After the cooldown, the same unfinished entry can reappear with read-age metadata.
+-- This keeps widget-summary aligned with the in-app Gate pendingBlackBoxEntries() filter.
+
+create or replace function public.widget_summary_wave1(
+  p_user_id uuid,
+  p_today date,
+  p_preview_limit int default 6
+)
+returns jsonb
+language plpgsql
+stable
+security definer
+set search_path = pg_catalog, public
+as $$
+declare
+  v_session_json jsonb := null;
+  v_accessible_project_ids uuid[] := array[]::uuid[];
+  v_pending_count int := 0;
+  v_unread_count int := 0;
+  v_preview jsonb := '[]'::jsonb;
+  v_black_box_watermark timestamptz;
+  v_gate_read_cooldown_cutoff timestamptz := now() - interval '30 minutes';
+  v_next_gate_review_at timestamptz;
+  v_dock_count int := 0;
+  v_dock_watermark timestamptz;
+begin
+  select jsonb_build_object(
+    'id', id,
+    'updated_at', updated_at,
+    'session_state', session_state
+  )
+    into v_session_json
+    from public.focus_sessions
+    where user_id = p_user_id
+    order by updated_at desc
+    limit 1;
+
+  select coalesce(array_agg(id), array[]::uuid[])
+    into v_accessible_project_ids
+    from public.projects
+    where owner_id = p_user_id
+      and deleted_at is null;
+
+  select count(*)::int
+    into v_pending_count
+    from public.black_box_entries
+    where user_id = p_user_id
+      and deleted_at is null
+      and is_completed = false
+      and is_archived = false
+      and date < p_today
+      and (snooze_until is null or snooze_until <= p_today)
+      and (is_read = false or updated_at <= v_gate_read_cooldown_cutoff);
+
+  select count(*)::int
+    into v_unread_count
+    from public.black_box_entries
+    where user_id = p_user_id
+      and deleted_at is null
+      and is_read = false
+      and is_completed = false
+      and is_archived = false
+      and date < p_today
+      and (snooze_until is null or snooze_until <= p_today);
+
+  select max(updated_at)
+    into v_black_box_watermark
+    from public.black_box_entries
+    where user_id = p_user_id
+      and deleted_at is null
+      and is_archived = false
+      and date < p_today;
+
+  select min(updated_at + interval '30 minutes')
+    into v_next_gate_review_at
+    from public.black_box_entries
+    where user_id = p_user_id
+      and deleted_at is null
+      and is_read = true
+      and is_completed = false
+      and is_archived = false
+      and date < p_today
+      and (snooze_until is null or snooze_until <= p_today)
+      and updated_at > v_gate_read_cooldown_cutoff;
+
+  select coalesce(jsonb_agg(
+      jsonb_build_object(
+        'id', bb.id,
+        'date', bb.date,
+        'project_id', bb.project_id,
+        'content', bb.content,
+        'is_read', bb.is_read,
+        'created_at', bb.created_at,
+        'snooze_until', bb.snooze_until,
+        'updated_at', bb.updated_at
+      ) order by bb.created_at asc
+    ), '[]'::jsonb)
+    into v_preview
+    from (
+      select id, date, project_id, content, is_read, created_at, snooze_until, updated_at
+        from public.black_box_entries
+        where user_id = p_user_id
+          and deleted_at is null
+          and is_completed = false
+          and is_archived = false
+          and date < p_today
+          and (snooze_until is null or snooze_until <= p_today)
+          and (is_read = false or updated_at <= v_gate_read_cooldown_cutoff)
+        order by created_at asc
+        limit greatest(p_preview_limit, 0)
+    ) bb;
+
+  if array_length(v_accessible_project_ids, 1) is not null then
+    select (count(*) filter (where status is distinct from 'completed'))::int,
+           max(updated_at)
+      into v_dock_count, v_dock_watermark
+      from public.tasks
+      where project_id = any(v_accessible_project_ids)
+        and deleted_at is null
+        and parking_meta @> '{"state":"parked"}'::jsonb;
+  end if;
+
+  return jsonb_build_object(
+    'focusSession', v_session_json,
+    'accessibleProjectIds', to_jsonb(v_accessible_project_ids),
+    'pendingBlackBoxCount', v_pending_count,
+    'unreadBlackBoxCount', v_unread_count,
+    'nextGateReviewAt', v_next_gate_review_at,
+    'blackBoxPreview', v_preview,
+    'blackBoxWatermark', v_black_box_watermark,
+    'dockCount', v_dock_count,
+    'dockWatermark', v_dock_watermark
+  );
+end;
+$$;
+
+revoke all on function public.widget_summary_wave1(uuid, date, int) from public, anon, authenticated;
+grant execute on function public.widget_summary_wave1(uuid, date, int) to service_role;
+comment on function public.widget_summary_wave1(uuid, date, int) is
+  'Widget summary 第一波聚合：focus_sessions + projects + black_box read cooldown pending/unread counts/preview/watermark + dock count/watermark 合并到单次 RPC。';
+
+-- END 20261213040000_widget_summary_dock_completion_filter.sql
+
+-- BEGIN 20261213050000_widget_bootstrap_tickets.sql
+-- One-time widget bootstrap ticket receipts.
+-- The encrypted ticket is issued by the Edge function. This migration stores
+-- only a canonical payload digest and a sanitized redemption result. It never
+-- stores the opaque ticket, raw device secret, widget token, or secret hash.
+
+BEGIN;
+SET LOCAL statement_timeout = '30s';
+SET LOCAL lock_timeout = '5s';
+SET LOCAL TIME ZONE 'UTC';
+
+-- Approved receipt-table states are only: absent, or the exact reviewed
+-- shape below. A same-name view, wrong column/type/default/nullability, extra
+-- index, widened ACL, disabled RLS, policy, trigger, or foreign-key drift
+-- aborts before the idempotent CREATE statements. Replaying the exact reviewed
+-- definition is allowed; any drift still fails closed.
+DO $widget_bootstrap_receipts_precondition$
+DECLARE
+  v_table_oid OID := pg_catalog.to_regclass('public.widget_bootstrap_receipts');
+  v_table_state TEXT;
+  v_column_count INTEGER := 0;
+  v_column_mismatch INTEGER := 0;
+  v_constraint_count INTEGER := 0;
+  v_index_count INTEGER := 0;
+  v_user_attnum SMALLINT;
+BEGIN
+  IF v_table_oid IS NULL THEN
+    v_table_state := 'absent';
+    IF pg_catalog.to_regclass('public.idx_widget_bootstrap_receipts_user') IS NOT NULL
+      OR pg_catalog.to_regclass('public.idx_widget_bootstrap_receipts_expiry') IS NOT NULL
+    THEN
+      RAISE EXCEPTION 'WIDGET_BOOTSTRAP_RECEIPTS_ORPHAN_INDEX' USING ERRCODE = 'P0001';
+    END IF;
+    IF pg_catalog.to_regclass('public.widget_devices') IS NULL
+      OR pg_catalog.to_regclass('auth.users') IS NULL
+    THEN
+      RAISE EXCEPTION 'WIDGET_BOOTSTRAP_RECEIPTS_FOREIGN_KEY_TARGET_MISSING' USING ERRCODE = 'P0001';
+    END IF;
+    IF pg_catalog.to_regprocedure('public.widget_bootstrap_ticket_uuid(text)') IS NOT NULL
+      OR pg_catalog.to_regprocedure('public.widget_bootstrap_ticket_normalize(jsonb,uuid)') IS NOT NULL
+      OR pg_catalog.to_regprocedure('public.widget_bootstrap_ticket_resolve_device(uuid,text,text,boolean)') IS NOT NULL
+      OR pg_catalog.to_regprocedure('public.widget_bootstrap_ticket_assert_device_snapshot(jsonb,jsonb)') IS NOT NULL
+      OR pg_catalog.to_regprocedure('public.inspect_widget_bootstrap_ticket(jsonb,uuid)') IS NOT NULL
+      OR pg_catalog.to_regprocedure('public.redeem_widget_bootstrap_context(jsonb,uuid)') IS NOT NULL
+      OR pg_catalog.to_regprocedure('public.apply_widget_bootstrap_ticket_binding(jsonb,uuid,jsonb,jsonb,jsonb)') IS NOT NULL
+      OR pg_catalog.to_regprocedure('public.cleanup_widget_bootstrap_ticket_receipts(integer)') IS NOT NULL
+    THEN
+      RAISE EXCEPTION 'WIDGET_BOOTSTRAP_RECEIPTS_ORPHAN_FUNCTION' USING ERRCODE = 'P0001';
+    END IF;
+  ELSE
+    v_table_state := 'present';
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_class AS class_row
+      JOIN pg_catalog.pg_roles AS role_row ON role_row.oid = class_row.relowner
+      WHERE class_row.oid = v_table_oid AND class_row.relkind = 'r'
+        AND class_row.relpersistence = 'p' AND role_row.rolname = 'postgres'
+    ) THEN
+      RAISE EXCEPTION 'WIDGET_BOOTSTRAP_RECEIPTS_TABLE_OWNER_OR_KIND_DRIFT' USING ERRCODE = 'P0001';
+    END IF;
+
+    SELECT count(*) INTO v_column_count
+    FROM pg_catalog.pg_attribute AS attribute_row
+    WHERE attribute_row.attrelid = v_table_oid AND attribute_row.attnum > 0
+      AND NOT attribute_row.attisdropped;
+    SELECT count(*) INTO v_column_mismatch
+    FROM (VALUES
+      (1::SMALLINT, 'ticket_id'::TEXT, 'uuid'::regtype, TRUE, FALSE),
+      (2::SMALLINT, 'ticket_digest'::TEXT, 'text'::regtype, TRUE, FALSE),
+      (3::SMALLINT, 'user_id'::TEXT, 'uuid'::regtype, TRUE, FALSE),
+      (4::SMALLINT, 'device_id'::TEXT, 'uuid'::regtype, TRUE, FALSE),
+      (5::SMALLINT, 'installation_id'::TEXT, 'text'::regtype, TRUE, FALSE),
+      (6::SMALLINT, 'phase'::TEXT, 'text'::regtype, TRUE, FALSE),
+      (7::SMALLINT, 'host_instance_id'::TEXT, 'text'::regtype, TRUE, FALSE),
+      (8::SMALLINT, 'bootstrap_nonce'::TEXT, 'uuid'::regtype, TRUE, FALSE),
+      (9::SMALLINT, 'instance_id'::TEXT, 'uuid'::regtype, TRUE, FALSE),
+      (10::SMALLINT, 'issued_at'::TEXT, 'timestamp with time zone'::regtype, TRUE, FALSE),
+      (11::SMALLINT, 'expires_at'::TEXT, 'timestamp with time zone'::regtype, TRUE, FALSE),
+      (12::SMALLINT, 'consumed_at'::TEXT, 'timestamp with time zone'::regtype, TRUE, TRUE),
+      (13::SMALLINT, 'result'::TEXT, 'jsonb'::regtype, TRUE, FALSE)
+    ) AS expected(attnum, attname, atttypid, attnotnull, hasdef)
+    LEFT JOIN pg_catalog.pg_attribute AS attribute_row
+      ON attribute_row.attrelid = v_table_oid AND attribute_row.attnum = expected.attnum
+     AND attribute_row.attname = expected.attname AND NOT attribute_row.attisdropped
+    WHERE attribute_row.attname IS NULL OR attribute_row.atttypid <> expected.atttypid
+      OR attribute_row.atttypmod <> -1 OR attribute_row.attnotnull <> expected.attnotnull
+      OR attribute_row.atthasdef <> expected.hasdef;
+    IF v_column_count <> 13 OR v_column_mismatch <> 0 THEN
+      RAISE EXCEPTION 'WIDGET_BOOTSTRAP_RECEIPTS_COLUMN_DRIFT columns=% mismatches=%',
+        v_column_count, v_column_mismatch USING ERRCODE = 'P0001';
+    END IF;
+    IF pg_catalog.regexp_replace(
+        (SELECT pg_catalog.pg_get_expr(default_row.adbin, default_row.adrelid)
+         FROM pg_catalog.pg_attrdef AS default_row
+         WHERE default_row.adrelid = v_table_oid AND default_row.adnum = 12),
+        '^pg_catalog\.', '') IS DISTINCT FROM 'clock_timestamp()' THEN
+      RAISE EXCEPTION 'WIDGET_BOOTSTRAP_RECEIPTS_CONSUMED_AT_DEFAULT_DRIFT' USING ERRCODE = 'P0001';
+    END IF;
+
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_constraint AS constraint_row
+      JOIN pg_catalog.pg_index AS index_meta ON index_meta.indexrelid = constraint_row.conindid
+      WHERE constraint_row.conrelid = v_table_oid
+        AND constraint_row.conname = 'widget_bootstrap_receipts_pkey'
+        AND constraint_row.contype = 'p' AND constraint_row.conkey = ARRAY[1]::SMALLINT[]
+        AND constraint_row.condeferrable = FALSE AND constraint_row.condeferred = FALSE
+        AND constraint_row.convalidated AND index_meta.indisunique AND index_meta.indisvalid
+        AND index_meta.indisready AND index_meta.indislive AND index_meta.indisprimary
+        AND index_meta.indpred IS NULL AND index_meta.indexprs IS NULL
+        AND index_meta.indnkeyatts = 1 AND index_meta.indnatts = 1
+    ) THEN
+      RAISE EXCEPTION 'WIDGET_BOOTSTRAP_RECEIPTS_PRIMARY_KEY_DRIFT' USING ERRCODE = 'P0001';
+    END IF;
+
+    SELECT count(*) INTO v_constraint_count
+    FROM pg_catalog.pg_constraint AS constraint_row
+    WHERE constraint_row.conrelid = v_table_oid AND constraint_row.contype = 'f';
+    SELECT attribute_row.attnum INTO v_user_attnum
+    FROM pg_catalog.pg_attribute AS attribute_row
+    WHERE attribute_row.attrelid = 'auth.users'::regclass AND attribute_row.attname = 'id'
+      AND NOT attribute_row.attisdropped;
+    IF v_constraint_count <> 1 OR v_user_attnum IS NULL
+      OR NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_constraint AS constraint_row
+        WHERE constraint_row.conrelid = v_table_oid
+          AND constraint_row.conname = 'widget_bootstrap_receipts_user_id_fkey'
+          AND constraint_row.contype = 'f' AND constraint_row.conkey = ARRAY[3]::SMALLINT[]
+          AND constraint_row.confrelid = 'auth.users'::regclass
+          AND constraint_row.confkey = ARRAY[v_user_attnum]::SMALLINT[]
+          AND constraint_row.confdeltype = 'c' AND constraint_row.confupdtype = 'a'
+          AND constraint_row.confmatchtype = 's' AND constraint_row.condeferrable = FALSE
+          AND constraint_row.convalidated
+      )
+    THEN
+      RAISE EXCEPTION 'WIDGET_BOOTSTRAP_RECEIPTS_FOREIGN_KEY_DRIFT' USING ERRCODE = 'P0001';
+    END IF;
+
+    SELECT count(*) INTO v_constraint_count
+    FROM pg_catalog.pg_constraint AS constraint_row
+    WHERE constraint_row.conrelid = v_table_oid AND constraint_row.contype = 'c';
+    IF v_constraint_count <> 7
+      OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint AS constraint_row
+        WHERE constraint_row.conrelid = v_table_oid AND constraint_row.contype = 'c'
+          AND constraint_row.conkey = ARRAY[2]::SMALLINT[] AND constraint_row.convalidated)
+      OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint AS constraint_row
+        WHERE constraint_row.conrelid = v_table_oid AND constraint_row.contype = 'c'
+          AND constraint_row.conkey = ARRAY[5]::SMALLINT[] AND constraint_row.convalidated)
+      OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint AS constraint_row
+        WHERE constraint_row.conrelid = v_table_oid AND constraint_row.contype = 'c'
+          AND constraint_row.conkey = ARRAY[6]::SMALLINT[] AND constraint_row.convalidated)
+      OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint AS constraint_row
+        WHERE constraint_row.conrelid = v_table_oid AND constraint_row.contype = 'c'
+          AND constraint_row.conkey = ARRAY[7]::SMALLINT[] AND constraint_row.convalidated)
+      OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint AS constraint_row
+        WHERE constraint_row.conrelid = v_table_oid AND constraint_row.contype = 'c'
+          AND constraint_row.conkey = ARRAY[13]::SMALLINT[] AND constraint_row.convalidated)
+      OR (SELECT count(*) FROM pg_catalog.pg_constraint AS constraint_row
+        WHERE constraint_row.conrelid = v_table_oid AND constraint_row.contype = 'c'
+          AND constraint_row.convalidated
+          AND pg_catalog.pg_get_constraintdef(constraint_row.oid, FALSE) LIKE '%expires_at%'
+          AND pg_catalog.pg_get_constraintdef(constraint_row.oid, FALSE) LIKE '%issued_at%') <> 2
+    THEN
+      RAISE EXCEPTION 'WIDGET_BOOTSTRAP_RECEIPTS_CHECK_DRIFT' USING ERRCODE = 'P0001';
+    END IF;
+
+    SELECT count(*) INTO v_index_count
+    FROM pg_catalog.pg_class AS index_class
+    JOIN pg_catalog.pg_index AS index_meta ON index_meta.indexrelid = index_class.oid
+    WHERE index_meta.indrelid = v_table_oid AND index_class.relkind = 'i';
+    IF v_index_count <> 3
+      OR NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_index AS index_meta
+        JOIN pg_catalog.pg_class AS index_class ON index_class.oid = index_meta.indexrelid
+        JOIN pg_catalog.pg_class AS table_class ON table_class.oid = index_meta.indrelid
+        JOIN pg_catalog.pg_am AS access_method ON access_method.oid = index_class.relam
+        WHERE index_meta.indrelid = v_table_oid
+          AND index_class.relname = 'idx_widget_bootstrap_receipts_user'
+          AND index_meta.indisunique = FALSE AND index_meta.indisvalid AND index_meta.indisready
+          AND index_meta.indislive AND index_meta.indisprimary = FALSE AND index_meta.indimmediate
+          AND index_meta.indpred IS NULL AND index_meta.indexprs IS NULL
+          AND index_meta.indnkeyatts = 1 AND index_meta.indnatts = 1
+          AND access_method.amname = 'btree'
+          AND pg_catalog.pg_get_userbyid(index_class.relowner) = pg_catalog.pg_get_userbyid(table_class.relowner)
+          AND pg_catalog.pg_get_indexdef(index_meta.indexrelid) =
+              'CREATE INDEX idx_widget_bootstrap_receipts_user ON public.widget_bootstrap_receipts USING btree (user_id)'
+      )
+      OR NOT EXISTS (
+        SELECT 1 FROM pg_catalog.pg_index AS index_meta
+        JOIN pg_catalog.pg_class AS index_class ON index_class.oid = index_meta.indexrelid
+        JOIN pg_catalog.pg_class AS table_class ON table_class.oid = index_meta.indrelid
+        JOIN pg_catalog.pg_am AS access_method ON access_method.oid = index_class.relam
+        WHERE index_meta.indrelid = v_table_oid
+          AND index_class.relname = 'idx_widget_bootstrap_receipts_expiry'
+          AND index_meta.indisunique = FALSE AND index_meta.indisvalid AND index_meta.indisready
+          AND index_meta.indislive AND index_meta.indisprimary = FALSE AND index_meta.indimmediate
+          AND index_meta.indpred IS NULL AND index_meta.indexprs IS NULL
+          AND index_meta.indnkeyatts = 2 AND index_meta.indnatts = 2
+          AND access_method.amname = 'btree'
+          AND pg_catalog.pg_get_userbyid(index_class.relowner) = pg_catalog.pg_get_userbyid(table_class.relowner)
+          AND pg_catalog.pg_get_indexdef(index_meta.indexrelid) =
+              'CREATE INDEX idx_widget_bootstrap_receipts_expiry ON public.widget_bootstrap_receipts USING btree (expires_at, ticket_id)'
+      )
+    THEN
+      RAISE EXCEPTION 'WIDGET_BOOTSTRAP_RECEIPTS_INDEX_DRIFT' USING ERRCODE = 'P0001';
+    END IF;
+
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_class AS class_row
+      WHERE class_row.oid = v_table_oid AND class_row.relrowsecurity AND class_row.relforcerowsecurity
+    ) THEN
+      RAISE EXCEPTION 'WIDGET_BOOTSTRAP_RECEIPTS_RLS_DRIFT' USING ERRCODE = 'P0001';
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_policy AS policy_row WHERE policy_row.polrelid = v_table_oid) THEN
+      RAISE EXCEPTION 'WIDGET_BOOTSTRAP_RECEIPTS_POLICY_DRIFT' USING ERRCODE = 'P0001';
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM pg_catalog.pg_trigger AS trigger_row
+      WHERE trigger_row.tgrelid = v_table_oid AND NOT trigger_row.tgisinternal
+    ) THEN
+      RAISE EXCEPTION 'WIDGET_BOOTSTRAP_RECEIPTS_TRIGGER_DRIFT' USING ERRCODE = 'P0001';
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM pg_catalog.pg_class AS class_row
+      CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(class_row.relacl, pg_catalog.acldefault('r', class_row.relowner))) AS acl
+      WHERE class_row.oid = v_table_oid AND acl.grantee <> class_row.relowner
+    ) OR EXISTS (
+      SELECT 1 FROM pg_catalog.pg_attribute AS attribute_row
+      WHERE attribute_row.attrelid = v_table_oid AND attribute_row.attnum > 0
+        AND attribute_row.attacl IS NOT NULL
+    ) THEN
+      RAISE EXCEPTION 'WIDGET_BOOTSTRAP_RECEIPTS_ACL_DRIFT' USING ERRCODE = 'P0001';
+    END IF;
+  END IF;
+
+  RAISE NOTICE 'WIDGET_BOOTSTRAP_RECEIPTS_PREIMAGE state=%', v_table_state;
+END
+$widget_bootstrap_receipts_precondition$;
+
+CREATE TABLE IF NOT EXISTS public.widget_bootstrap_receipts (
+  ticket_id UUID PRIMARY KEY,
+  ticket_digest TEXT NOT NULL CHECK (ticket_digest ~ '^[0-9a-f]{64}$'),
+  user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+  device_id UUID NOT NULL,
+  installation_id TEXT NOT NULL CHECK (
+    installation_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+  ),
+  phase TEXT NOT NULL CHECK (phase IN ('owner-context', 'register')),
+  host_instance_id TEXT NOT NULL CHECK (
+    host_instance_id ~ '^[1-9][0-9]{0,9}$'
+    AND host_instance_id::BIGINT BETWEEN 1 AND 2147483647
+  ),
+  bootstrap_nonce UUID NOT NULL,
+  instance_id UUID NOT NULL,
+  issued_at TIMESTAMPTZ NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  consumed_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.clock_timestamp(),
+  result JSONB NOT NULL CHECK (pg_catalog.jsonb_typeof(result) = 'object'),
+  CHECK (expires_at > issued_at),
+  CHECK (expires_at = issued_at + INTERVAL '300 seconds')
+);
+
+ALTER TABLE public.widget_bootstrap_receipts OWNER TO postgres;
+
+CREATE INDEX IF NOT EXISTS idx_widget_bootstrap_receipts_user
+  ON public.widget_bootstrap_receipts (user_id);
+
+CREATE INDEX IF NOT EXISTS idx_widget_bootstrap_receipts_expiry
+  ON public.widget_bootstrap_receipts (expires_at, ticket_id);
+
+ALTER TABLE public.widget_bootstrap_receipts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.widget_bootstrap_receipts FORCE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.widget_bootstrap_receipts
+  FROM PUBLIC, anon, authenticated, service_role;
+
+CREATE OR REPLACE FUNCTION public.widget_bootstrap_ticket_uuid(p_value TEXT)
+RETURNS UUID
+LANGUAGE plpgsql
+IMMUTABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $widget_bootstrap_ticket_uuid$
+BEGIN
+  IF p_value IS NULL
+    OR p_value !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+  THEN
+    RAISE EXCEPTION 'WIDGET_BOOTSTRAP_INVALID_UUID' USING ERRCODE = '22023';
+  END IF;
+  RETURN p_value::UUID;
+END;
+$widget_bootstrap_ticket_uuid$;
+
+ALTER FUNCTION public.widget_bootstrap_ticket_uuid(TEXT) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.widget_bootstrap_ticket_uuid(TEXT)
+  FROM PUBLIC, anon, authenticated, service_role;
+COMMENT ON FUNCTION public.widget_bootstrap_ticket_uuid(TEXT) IS
+  'Strict lowercase UUID-v1..v5 parser for widget bootstrap ticket payloads.';
+CREATE OR REPLACE FUNCTION public.widget_bootstrap_ticket_normalize(
+  p_ticket JSONB,
+  p_user_id UUID
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $widget_bootstrap_ticket_normalize$
+DECLARE
+  v_keys TEXT[];
+  v_allowed TEXT[] := ARRAY[
+    'v','ticketId','phase','deviceId','installationId','hostInstanceId',
+    'bootstrapNonce','instanceId','sizeBucket','clientVersion',
+    'pendingPushToken','originOwnerUserId','secretHash','deviceOwnerUserId',
+    'deviceBindingGeneration','deviceTokenHash','issuedAtMs','expiresAtMs'
+  ];
+  v_text TEXT;
+  v_phase TEXT;
+  v_ticket_id UUID;
+  v_device_id UUID;
+  v_installation_id TEXT;
+  v_host_instance_id TEXT;
+  v_host_number BIGINT;
+  v_bootstrap_nonce UUID;
+  v_instance_id UUID;
+  v_size_bucket TEXT;
+  v_client_version TEXT;
+  v_pending_push_token TEXT;
+  v_origin_owner_user_id UUID;
+  v_secret_hash TEXT;
+  v_device_owner_user_id UUID;
+  v_device_binding_generation INTEGER;
+  v_device_token_hash TEXT;
+  v_issued_at_ms BIGINT;
+  v_expires_at_ms BIGINT;
+  v_now_ms BIGINT;
+  v_digest TEXT;
+BEGIN
+  IF p_user_id IS NULL THEN
+    RAISE EXCEPTION 'WIDGET_BOOTSTRAP_INVALID_OWNER' USING ERRCODE = '22023';
+  END IF;
+  IF p_ticket IS NULL
+    OR pg_catalog.jsonb_typeof(p_ticket) IS DISTINCT FROM 'object'
+  THEN
+    RAISE EXCEPTION 'WIDGET_BOOTSTRAP_INVALID_TICKET' USING ERRCODE = '22023';
+  END IF;
+
+  SELECT pg_catalog.array_agg(key ORDER BY key) INTO v_keys
+  FROM pg_catalog.jsonb_object_keys(p_ticket) AS key;
+  IF v_keys IS NULL
+    OR pg_catalog.cardinality(v_keys) <> 18
+    OR NOT (p_ticket ?& v_allowed)
+  THEN
+    RAISE EXCEPTION 'WIDGET_BOOTSTRAP_INVALID_TICKET_FIELDS' USING ERRCODE = '22023';
+  END IF;
+
+  IF pg_catalog.jsonb_typeof(p_ticket->'v') IS DISTINCT FROM 'number'
+    OR p_ticket->>'v' IS DISTINCT FROM '1'
+  THEN
+    RAISE EXCEPTION 'WIDGET_BOOTSTRAP_INVALID_VERSION' USING ERRCODE = '22023';
+  END IF;
+
+  v_phase := p_ticket->>'phase';
+  IF pg_catalog.jsonb_typeof(p_ticket->'phase') IS DISTINCT FROM 'string'
+    OR v_phase IS NULL
+    OR v_phase NOT IN ('owner-context', 'register')
+  THEN
+    RAISE EXCEPTION 'WIDGET_BOOTSTRAP_INVALID_PHASE' USING ERRCODE = '22023';
+  END IF;
+
+  v_ticket_id := public.widget_bootstrap_ticket_uuid(p_ticket->>'ticketId');
+  v_device_id := public.widget_bootstrap_ticket_uuid(p_ticket->>'deviceId');
+  v_installation_id := p_ticket->>'installationId';
+  PERFORM public.widget_bootstrap_ticket_uuid(v_installation_id);
+  v_bootstrap_nonce := public.widget_bootstrap_ticket_uuid(p_ticket->>'bootstrapNonce');
+  v_instance_id := public.widget_bootstrap_ticket_uuid(p_ticket->>'instanceId');
+
+  v_text := p_ticket->>'hostInstanceId';
+  IF pg_catalog.jsonb_typeof(p_ticket->'hostInstanceId') IS DISTINCT FROM 'string'
+    OR v_text IS NULL
+    OR v_text !~ '^[1-9][0-9]{0,9}$'
+  THEN
+    RAISE EXCEPTION 'WIDGET_BOOTSTRAP_INVALID_HOST_INSTANCE' USING ERRCODE = '22023';
+  END IF;
+  v_host_number := v_text::BIGINT;
+  IF v_host_number < 1 OR v_host_number > 2147483647 THEN
+    RAISE EXCEPTION 'WIDGET_BOOTSTRAP_INVALID_HOST_INSTANCE' USING ERRCODE = '22023';
+  END IF;
+  v_host_instance_id := v_host_number::TEXT;
+
+  v_size_bucket := p_ticket->>'sizeBucket';
+  IF pg_catalog.jsonb_typeof(p_ticket->'sizeBucket') IS DISTINCT FROM 'string'
+    OR v_size_bucket IS NULL
+    OR pg_catalog.length(v_size_bucket) < 1
+    OR pg_catalog.length(v_size_bucket) > 32
+  THEN
+    RAISE EXCEPTION 'WIDGET_BOOTSTRAP_INVALID_SIZE_BUCKET' USING ERRCODE = '22023';
+  END IF;
+
+  v_client_version := p_ticket->>'clientVersion';
+  IF pg_catalog.jsonb_typeof(p_ticket->'clientVersion') IS DISTINCT FROM 'string'
+    OR v_client_version IS NULL
+    OR pg_catalog.length(v_client_version) < 1
+    OR pg_catalog.length(v_client_version) > 128
+  THEN
+    RAISE EXCEPTION 'WIDGET_BOOTSTRAP_INVALID_CLIENT_VERSION' USING ERRCODE = '22023';
+  END IF;
+  IF pg_catalog.jsonb_typeof(p_ticket->'pendingPushToken') = 'null' THEN
+    v_pending_push_token := NULL;
+  ELSIF pg_catalog.jsonb_typeof(p_ticket->'pendingPushToken') = 'string' THEN
+    v_pending_push_token := p_ticket->>'pendingPushToken';
+    IF v_pending_push_token IS NULL
+      OR pg_catalog.length(v_pending_push_token) < 1
+      OR pg_catalog.length(v_pending_push_token) > 4096
+    THEN
+      RAISE EXCEPTION 'WIDGET_BOOTSTRAP_INVALID_PUSH_TOKEN' USING ERRCODE = '22023';
+    END IF;
+  ELSE
+    RAISE EXCEPTION 'WIDGET_BOOTSTRAP_INVALID_PUSH_TOKEN' USING ERRCODE = '22023';
+  END IF;
+
+  IF pg_catalog.jsonb_typeof(p_ticket->'originOwnerUserId') = 'null' THEN
+    v_origin_owner_user_id := NULL;
+  ELSIF pg_catalog.jsonb_typeof(p_ticket->'originOwnerUserId') = 'string' THEN
+    v_origin_owner_user_id := public.widget_bootstrap_ticket_uuid(
+      p_ticket->>'originOwnerUserId'
+    );
+  ELSE
+    RAISE EXCEPTION 'WIDGET_BOOTSTRAP_INVALID_ORIGIN_OWNER' USING ERRCODE = '22023';
+  END IF;
+
+  IF v_phase = 'register' AND v_origin_owner_user_id IS NULL THEN
+    RAISE EXCEPTION 'WIDGET_BOOTSTRAP_ORIGIN_OWNER_REQUIRED' USING ERRCODE = '22023';
+  END IF;
+
+  v_secret_hash := p_ticket->>'secretHash';
+  IF pg_catalog.jsonb_typeof(p_ticket->'secretHash') IS DISTINCT FROM 'string'
+    OR v_secret_hash IS NULL
+    OR v_secret_hash !~ '^[0-9a-f]{64}$'
+  THEN
+    RAISE EXCEPTION 'WIDGET_BOOTSTRAP_INVALID_SECRET_HASH' USING ERRCODE = '22023';
+  END IF;
+
+  IF pg_catalog.jsonb_typeof(p_ticket->'deviceOwnerUserId') = 'null' THEN
+    v_device_owner_user_id := NULL;
+  ELSIF pg_catalog.jsonb_typeof(p_ticket->'deviceOwnerUserId') = 'string' THEN
+    v_device_owner_user_id := public.widget_bootstrap_ticket_uuid(
+      p_ticket->>'deviceOwnerUserId'
+    );
+  ELSE
+    RAISE EXCEPTION 'WIDGET_BOOTSTRAP_INVALID_DEVICE_OWNER' USING ERRCODE = '22023';
+  END IF;
+
+  IF pg_catalog.jsonb_typeof(p_ticket->'deviceBindingGeneration') = 'null' THEN
+    v_device_binding_generation := NULL;
+  ELSIF pg_catalog.jsonb_typeof(p_ticket->'deviceBindingGeneration') = 'number'
+    AND p_ticket->>'deviceBindingGeneration' ~ '^[1-9][0-9]{0,9}$'
+    AND (p_ticket->>'deviceBindingGeneration')::BIGINT BETWEEN 1 AND 2147483647
+  THEN
+    v_device_binding_generation := (p_ticket->>'deviceBindingGeneration')::INTEGER;
+  ELSE
+    RAISE EXCEPTION 'WIDGET_BOOTSTRAP_INVALID_DEVICE_GENERATION' USING ERRCODE = '22023';
+  END IF;
+
+  IF pg_catalog.jsonb_typeof(p_ticket->'deviceTokenHash') = 'null' THEN
+    v_device_token_hash := NULL;
+  ELSIF pg_catalog.jsonb_typeof(p_ticket->'deviceTokenHash') = 'string'
+    AND p_ticket->>'deviceTokenHash' ~ '^[0-9a-f]{64}$'
+  THEN
+    v_device_token_hash := p_ticket->>'deviceTokenHash';
+  ELSE
+    RAISE EXCEPTION 'WIDGET_BOOTSTRAP_INVALID_DEVICE_TOKEN_HASH' USING ERRCODE = '22023';
+  END IF;
+
+  IF v_device_owner_user_id IS NULL THEN
+    IF v_device_binding_generation IS NOT NULL OR v_device_token_hash IS NOT NULL THEN
+      RAISE EXCEPTION 'WIDGET_BOOTSTRAP_INVALID_DEVICE_SNAPSHOT' USING ERRCODE = '22023';
+    END IF;
+  ELSIF v_device_binding_generation IS NULL THEN
+    RAISE EXCEPTION 'WIDGET_BOOTSTRAP_INVALID_DEVICE_SNAPSHOT' USING ERRCODE = '22023';
+  END IF;
+
+  IF pg_catalog.jsonb_typeof(p_ticket->'issuedAtMs') IS DISTINCT FROM 'number' THEN
+    RAISE EXCEPTION 'WIDGET_BOOTSTRAP_INVALID_ISSUED_AT' USING ERRCODE = '22023';
+  END IF;
+  v_text := p_ticket->>'issuedAtMs';
+  IF v_text IS NULL OR v_text !~ '^[0-9]{1,15}$' THEN
+    RAISE EXCEPTION 'WIDGET_BOOTSTRAP_INVALID_ISSUED_AT' USING ERRCODE = '22023';
+  END IF;
+  v_issued_at_ms := v_text::BIGINT;
+
+  IF pg_catalog.jsonb_typeof(p_ticket->'expiresAtMs') IS DISTINCT FROM 'number' THEN
+    RAISE EXCEPTION 'WIDGET_BOOTSTRAP_INVALID_EXPIRES_AT' USING ERRCODE = '22023';
+  END IF;
+  v_text := p_ticket->>'expiresAtMs';
+  IF v_text IS NULL OR v_text !~ '^[0-9]{1,15}$' THEN
+    RAISE EXCEPTION 'WIDGET_BOOTSTRAP_INVALID_EXPIRES_AT' USING ERRCODE = '22023';
+  END IF;
+  v_expires_at_ms := v_text::BIGINT;
+
+  v_now_ms := pg_catalog.floor(
+    EXTRACT(EPOCH FROM pg_catalog.clock_timestamp()) * 1000
+  )::BIGINT;
+  IF v_issued_at_ms < 0
+    OR v_expires_at_ms <= v_issued_at_ms
+    OR v_expires_at_ms - v_issued_at_ms <> 300000
+    OR v_now_ms < v_issued_at_ms - 15000
+    OR v_now_ms >= v_expires_at_ms
+  THEN
+    RAISE EXCEPTION 'WIDGET_BOOTSTRAP_TICKET_EXPIRED' USING ERRCODE = '22023';
+  END IF;
+
+  v_digest := pg_catalog.encode(
+    extensions.digest(
+      pg_catalog.convert_to(p_ticket::TEXT, 'UTF8'),
+      'sha256'
+    ),
+    'hex'
+  );
+
+  RETURN pg_catalog.jsonb_build_object(
+    'ticketId', v_ticket_id,
+    'phase', v_phase,
+    'deviceId', v_device_id,
+    'installationId', v_installation_id,
+    'hostInstanceId', v_host_instance_id,
+    'bootstrapNonce', v_bootstrap_nonce,
+    'instanceId', v_instance_id,
+    'sizeBucket', v_size_bucket,
+    'clientVersion', v_client_version,
+    'pendingPushToken', v_pending_push_token,
+    'originOwnerUserId', v_origin_owner_user_id,
+    'secretHash', v_secret_hash,
+    'deviceOwnerUserId', v_device_owner_user_id,
+    'deviceBindingGeneration', v_device_binding_generation,
+    'deviceTokenHash', v_device_token_hash,
+    'issuedAtMs', v_issued_at_ms,
+    'expiresAtMs', v_expires_at_ms,
+    'digest', v_digest
+  );
+END;
+$widget_bootstrap_ticket_normalize$;
+
+ALTER FUNCTION public.widget_bootstrap_ticket_normalize(JSONB, UUID) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.widget_bootstrap_ticket_normalize(JSONB, UUID)
+  FROM PUBLIC, anon, authenticated, service_role;
+COMMENT ON FUNCTION public.widget_bootstrap_ticket_normalize(JSONB, UUID) IS
+  'Strict ticket shape, identity, owner-phase, and TTL validation shared by bootstrap redemption RPCs.';
+CREATE OR REPLACE FUNCTION public.widget_bootstrap_ticket_resolve_device(
+  p_device_id UUID,
+  p_installation_id TEXT,
+  p_secret_hash TEXT,
+  p_lock BOOLEAN
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $widget_bootstrap_ticket_resolve_device$
+DECLARE
+  v_by_id public.widget_devices%ROWTYPE;
+  v_by_installation public.widget_devices%ROWTYPE;
+BEGIN
+  IF p_device_id IS NULL
+    OR p_installation_id IS NULL
+    OR p_secret_hash IS NULL
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE,
+      'status', 409,
+      'code', 'WIDGET_BOOTSTRAP_IDENTITY_CONFLICT',
+      'error', 'Widget bootstrap identity is not valid for the current device namespace'
+    );
+  END IF;
+
+  IF COALESCE(p_lock, FALSE) THEN
+    SELECT devices.* INTO v_by_id
+    FROM public.widget_devices AS devices
+    WHERE devices.id = p_device_id
+    FOR UPDATE;
+
+    SELECT devices.* INTO v_by_installation
+    FROM public.widget_devices AS devices
+    WHERE devices.platform = 'android-widget'
+      AND devices.installation_id = p_installation_id
+    FOR UPDATE;
+  ELSE
+    SELECT devices.* INTO v_by_id
+    FROM public.widget_devices AS devices
+    WHERE devices.id = p_device_id;
+
+    SELECT devices.* INTO v_by_installation
+    FROM public.widget_devices AS devices
+    WHERE devices.platform = 'android-widget'
+      AND devices.installation_id = p_installation_id;
+  END IF;
+
+  IF v_by_id.id IS NOT NULL THEN
+    IF v_by_id.platform IS DISTINCT FROM 'android-widget'
+      OR v_by_id.installation_id IS DISTINCT FROM p_installation_id
+      OR v_by_id.secret_hash IS DISTINCT FROM p_secret_hash
+    THEN
+      RETURN pg_catalog.jsonb_build_object(
+        'ok', FALSE,
+        'status', 409,
+        'code', 'WIDGET_BOOTSTRAP_IDENTITY_CONFLICT',
+        'error', 'Widget bootstrap identity is not valid for the current device namespace'
+      );
+    END IF;
+    IF v_by_installation.id IS NOT NULL
+      AND v_by_installation.id IS DISTINCT FROM v_by_id.id
+    THEN
+      RETURN pg_catalog.jsonb_build_object(
+        'ok', FALSE,
+        'status', 409,
+        'code', 'WIDGET_BOOTSTRAP_IDENTITY_CONFLICT',
+        'error', 'Widget bootstrap identity is not valid for the current device namespace'
+      );
+    END IF;
+
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', TRUE,
+      'state', 'existing',
+      'deviceId', v_by_id.id,
+      'userId', v_by_id.user_id,
+      'platform', v_by_id.platform,
+      'installationId', v_by_id.installation_id,
+      'bindingGeneration', v_by_id.binding_generation,
+      'tokenHash', v_by_id.token_hash,
+      'revokedAt', v_by_id.revoked_at,
+      'expiresAt', v_by_id.expires_at
+    );
+  END IF;
+
+  IF v_by_installation.id IS NOT NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE,
+      'status', 409,
+      'code', 'WIDGET_BOOTSTRAP_IDENTITY_CONFLICT',
+      'error', 'Widget bootstrap identity is not valid for the current device namespace'
+    );
+  END IF;
+
+  RETURN pg_catalog.jsonb_build_object('ok', TRUE, 'state', 'new');
+END;
+$widget_bootstrap_ticket_resolve_device$;
+
+ALTER FUNCTION public.widget_bootstrap_ticket_resolve_device(UUID, TEXT, TEXT, BOOLEAN) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.widget_bootstrap_ticket_resolve_device(UUID, TEXT, TEXT, BOOLEAN)
+  FROM PUBLIC, anon, authenticated, service_role;
+COMMENT ON FUNCTION public.widget_bootstrap_ticket_resolve_device(UUID, TEXT, TEXT, BOOLEAN) IS
+  'Validates a ticket device identity against the exact device and installation namespaces, optionally locking rows.';
+CREATE OR REPLACE FUNCTION public.widget_bootstrap_ticket_assert_device_snapshot(
+  p_ticket JSONB,
+  p_device_state JSONB
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+IMMUTABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $widget_bootstrap_ticket_assert_device_snapshot$
+DECLARE
+  v_snapshot_owner UUID := NULLIF(p_ticket->>'deviceOwnerUserId', '')::UUID;
+  v_snapshot_generation INTEGER := NULLIF(p_ticket->>'deviceBindingGeneration', '')::INTEGER;
+  v_snapshot_token_hash TEXT := NULLIF(p_ticket->>'deviceTokenHash', '');
+  v_state TEXT := p_device_state->>'state';
+BEGIN
+  IF v_snapshot_owner IS NULL THEN
+    IF v_state IS DISTINCT FROM 'new' THEN
+      RETURN pg_catalog.jsonb_build_object(
+        'ok', FALSE, 'status', 409, 'code', 'WIDGET_BOOTSTRAP_DEVICE_CHANGED',
+        'error', 'Widget device namespace changed; start a fresh bootstrap attempt'
+      );
+    END IF;
+    RETURN pg_catalog.jsonb_build_object('ok', TRUE);
+  END IF;
+
+  IF v_state IS DISTINCT FROM 'existing'
+    OR p_device_state->>'userId' IS DISTINCT FROM v_snapshot_owner::TEXT
+    OR (p_device_state->>'bindingGeneration')::INTEGER IS DISTINCT FROM v_snapshot_generation
+    OR NULLIF(p_device_state->>'tokenHash', '') IS DISTINCT FROM v_snapshot_token_hash
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 409, 'code', 'WIDGET_BOOTSTRAP_DEVICE_CHANGED',
+      'error', 'Widget device namespace changed; start a fresh bootstrap attempt'
+    );
+  END IF;
+
+  RETURN pg_catalog.jsonb_build_object('ok', TRUE);
+END;
+$widget_bootstrap_ticket_assert_device_snapshot$;
+
+ALTER FUNCTION public.widget_bootstrap_ticket_assert_device_snapshot(JSONB, JSONB) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.widget_bootstrap_ticket_assert_device_snapshot(JSONB, JSONB)
+  FROM PUBLIC, anon, authenticated, service_role;
+COMMENT ON FUNCTION public.widget_bootstrap_ticket_assert_device_snapshot(JSONB, JSONB) IS
+  'Compares an issued ticket device snapshot with the current owner/generation/token namespace; absent devices must remain absent until the exact ticket consumes them.';
+
+CREATE OR REPLACE FUNCTION public.inspect_widget_bootstrap_ticket(
+  p_ticket JSONB,
+  p_user_id UUID
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $inspect_widget_bootstrap_ticket$
+DECLARE
+  v_ticket JSONB;
+  v_receipt public.widget_bootstrap_receipts%ROWTYPE;
+  v_device JSONB;
+  v_origin_owner UUID;
+  v_ticket_id UUID;
+  v_digest TEXT;
+  v_snapshot JSONB;
+BEGIN
+  IF p_user_id IS NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'WIDGET_BOOTSTRAP_INVALID_OWNER',
+      'error', 'Authenticated widget bootstrap owner is required'
+    );
+  END IF;
+
+  v_ticket := public.widget_bootstrap_ticket_normalize(p_ticket, p_user_id);
+  v_ticket_id := (v_ticket->>'ticketId')::UUID;
+  v_digest := v_ticket->>'digest';
+  v_origin_owner := NULLIF(v_ticket->>'originOwnerUserId', '')::UUID;
+
+  IF v_origin_owner IS NOT NULL AND v_origin_owner IS DISTINCT FROM p_user_id THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 409, 'code', 'WIDGET_BOOTSTRAP_OWNER_CONFLICT',
+      'error', 'Widget bootstrap ticket is pinned to another owner'
+    );
+  END IF;
+
+  v_device := public.widget_bootstrap_ticket_resolve_device(
+    (v_ticket->>'deviceId')::UUID,
+    v_ticket->>'installationId',
+    v_ticket->>'secretHash',
+    FALSE
+  );
+  IF COALESCE((v_device->>'ok')::BOOLEAN, FALSE) IS NOT TRUE THEN
+    RETURN v_device;
+  END IF;
+
+  SELECT receipts.* INTO v_receipt
+  FROM public.widget_bootstrap_receipts AS receipts
+  WHERE receipts.ticket_id = v_ticket_id;
+
+  IF FOUND THEN
+    IF v_receipt.ticket_digest IS DISTINCT FROM v_digest
+      OR v_receipt.user_id IS DISTINCT FROM p_user_id
+      OR v_receipt.phase IS DISTINCT FROM v_ticket->>'phase'
+    THEN
+      RETURN pg_catalog.jsonb_build_object(
+        'ok', FALSE, 'status', 409, 'code', 'WIDGET_BOOTSTRAP_TICKET_CONFLICT',
+        'error', 'Widget bootstrap ticket conflicts with an existing receipt'
+      );
+    END IF;
+    -- A historical receipt is evidence, not authority to resurrect a retired token.
+    -- New, unconsumed tickets still reach the core so they can rotate/rebind.
+    IF v_receipt.phase = 'register' AND NOT EXISTS (
+      SELECT 1
+      FROM public.widget_devices AS current_device
+      JOIN public.widget_instances AS current_instance
+        ON current_instance.id = v_receipt.instance_id
+        AND current_instance.device_id = current_device.id
+      WHERE current_device.id = v_receipt.device_id
+        AND current_device.user_id = p_user_id
+        AND current_device.platform = 'android-widget'
+        AND current_device.installation_id = v_ticket->>'installationId'
+        AND current_device.secret_hash = v_ticket->>'secretHash'
+        AND current_device.revoked_at IS NULL
+        AND current_device.expires_at > pg_catalog.clock_timestamp()
+        AND current_device.expires_at = (v_receipt.result->>'expiresAt')::TIMESTAMPTZ
+        AND current_device.token_hash = v_receipt.result->>'tokenHash'
+        AND current_device.binding_generation = (v_receipt.result->>'bindingGeneration')::INTEGER
+        AND current_instance.user_id = p_user_id
+        AND current_instance.platform = 'android-widget'
+        AND current_instance.host_instance_id = v_ticket->>'hostInstanceId'
+        AND current_instance.size_bucket = v_ticket->>'sizeBucket'
+        AND current_instance.binding_generation = current_device.binding_generation
+        AND current_instance.uninstalled_at IS NULL
+    ) THEN
+      RETURN pg_catalog.jsonb_build_object(
+        'ok', FALSE, 'status', 409, 'code', 'WIDGET_BOOTSTRAP_RECEIPT_STALE',
+        'error', 'Widget binding changed; start a fresh bootstrap attempt'
+      );
+    END IF;
+    IF v_receipt.phase = 'owner-context' THEN
+      v_snapshot := public.widget_bootstrap_ticket_assert_device_snapshot(v_ticket, v_device);
+      IF COALESCE((v_snapshot->>'ok')::BOOLEAN, FALSE) IS NOT TRUE THEN
+        RETURN v_snapshot;
+      END IF;
+    END IF;
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', TRUE, 'consumed', TRUE, 'result', v_receipt.result
+    );
+  END IF;
+
+  v_snapshot := public.widget_bootstrap_ticket_assert_device_snapshot(v_ticket, v_device);
+  IF COALESCE((v_snapshot->>'ok')::BOOLEAN, FALSE) IS NOT TRUE THEN
+    RETURN v_snapshot;
+  END IF;
+
+  RETURN pg_catalog.jsonb_build_object('ok', TRUE, 'consumed', FALSE);
+END;
+$inspect_widget_bootstrap_ticket$;
+
+ALTER FUNCTION public.inspect_widget_bootstrap_ticket(JSONB, UUID) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.inspect_widget_bootstrap_ticket(JSONB, UUID)
+  FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.inspect_widget_bootstrap_ticket(JSONB, UUID) TO service_role;
+COMMENT ON FUNCTION public.inspect_widget_bootstrap_ticket(JSONB, UUID) IS
+  'Read-only ticket inspection: validates TTL and identity, then reports whether the ticket has a same-owner receipt.';
+CREATE OR REPLACE FUNCTION public.redeem_widget_bootstrap_context(
+  p_ticket JSONB,
+  p_user_id UUID
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $redeem_widget_bootstrap_context$
+DECLARE
+  v_ticket JSONB;
+  v_ticket_id UUID;
+  v_device_id UUID;
+  v_installation_id TEXT;
+  v_digest TEXT;
+  v_origin_owner UUID;
+  v_receipt public.widget_bootstrap_receipts%ROWTYPE;
+  v_device JSONB;
+  v_instance_id UUID;
+  v_instance_count BIGINT;
+  v_result JSONB;
+  v_snapshot JSONB;
+BEGIN
+  IF p_user_id IS NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'WIDGET_BOOTSTRAP_INVALID_OWNER',
+      'error', 'Authenticated widget bootstrap owner is required'
+    );
+  END IF;
+
+  v_ticket := public.widget_bootstrap_ticket_normalize(p_ticket, p_user_id);
+  IF v_ticket->>'phase' IS DISTINCT FROM 'owner-context' THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'WIDGET_BOOTSTRAP_INVALID_PHASE',
+      'error', 'Context redemption requires the owner-context ticket phase'
+    );
+  END IF;
+
+  v_origin_owner := NULLIF(v_ticket->>'originOwnerUserId', '')::UUID;
+  IF v_origin_owner IS NOT NULL AND v_origin_owner IS DISTINCT FROM p_user_id THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 409, 'code', 'WIDGET_BOOTSTRAP_OWNER_CONFLICT',
+      'error', 'Widget bootstrap ticket is pinned to another owner'
+    );
+  END IF;
+
+  v_ticket_id := (v_ticket->>'ticketId')::UUID;
+  v_device_id := (v_ticket->>'deviceId')::UUID;
+  v_installation_id := v_ticket->>'installationId';
+  v_digest := v_ticket->>'digest';
+
+  -- Global lock order: installation namespace -> device namespace ->
+  -- ticket namespace -> device row -> receipt row.
+  PERFORM pg_catalog.pg_advisory_xact_lock(
+    pg_catalog.hashtextextended(
+      'widget-installation:android-widget:' || v_installation_id, 0
+    )
+  );
+  PERFORM pg_catalog.pg_advisory_xact_lock(
+    pg_catalog.hashtextextended('widget-device:' || v_device_id::TEXT, 0)
+  );
+  PERFORM pg_catalog.pg_advisory_xact_lock(
+    pg_catalog.hashtextextended('widget-bootstrap-ticket:' || v_ticket_id::TEXT, 0)
+  );
+
+  PERFORM 1
+  FROM public.widget_devices AS devices
+  WHERE devices.id = v_device_id
+  FOR UPDATE;
+
+  SELECT receipts.* INTO v_receipt
+  FROM public.widget_bootstrap_receipts AS receipts
+  WHERE receipts.ticket_id = v_ticket_id
+  FOR UPDATE;
+
+  v_device := public.widget_bootstrap_ticket_resolve_device(
+    v_device_id,
+    v_installation_id,
+    v_ticket->>'secretHash',
+    TRUE
+  );
+  IF COALESCE((v_device->>'ok')::BOOLEAN, FALSE) IS NOT TRUE THEN
+    RETURN v_device;
+  END IF;
+  -- Lock waits must not extend the encrypted ticket's authorization window.
+  -- Use the original payload; the normalized object also contains a digest.
+  v_ticket := public.widget_bootstrap_ticket_normalize(p_ticket, p_user_id);
+
+  IF v_receipt.ticket_id IS NOT NULL THEN
+    IF v_receipt.ticket_digest IS DISTINCT FROM v_digest
+      OR v_receipt.user_id IS DISTINCT FROM p_user_id
+      OR v_receipt.phase IS DISTINCT FROM 'owner-context'
+    THEN
+      RETURN pg_catalog.jsonb_build_object(
+        'ok', FALSE, 'status', 409, 'code', 'WIDGET_BOOTSTRAP_TICKET_CONFLICT',
+        'error', 'Widget bootstrap ticket conflicts with an existing receipt'
+      );
+    END IF;
+    v_snapshot := public.widget_bootstrap_ticket_assert_device_snapshot(v_ticket, v_device);
+    IF COALESCE((v_snapshot->>'ok')::BOOLEAN, FALSE) IS NOT TRUE THEN
+      RETURN v_snapshot;
+    END IF;
+    RETURN v_receipt.result;
+  END IF;
+
+  v_snapshot := public.widget_bootstrap_ticket_assert_device_snapshot(v_ticket, v_device);
+  IF COALESCE((v_snapshot->>'ok')::BOOLEAN, FALSE) IS NOT TRUE THEN
+    RETURN v_snapshot;
+  END IF;
+
+  SELECT count(*), min(instances.id::TEXT)::UUID
+  INTO v_instance_count, v_instance_id
+  FROM public.widget_instances AS instances
+  WHERE instances.device_id = v_device_id
+    AND instances.user_id = p_user_id
+    AND instances.host_instance_id = v_ticket->>'hostInstanceId';
+
+  IF v_instance_count > 1 THEN
+    RAISE EXCEPTION 'WIDGET_BOOTSTRAP_HISTORY_AMBIGUOUS' USING ERRCODE = 'XX000';
+  END IF;
+  v_result := pg_catalog.jsonb_build_object(
+    'ok', TRUE,
+    'protocolVersion', 3,
+    'phase', 'owner-context',
+    'ticketId', v_ticket_id,
+    'ownerUserId', p_user_id,
+    'deviceId', v_device_id,
+    'installationId', v_installation_id,
+    'hostInstanceId', v_ticket->>'hostInstanceId',
+    'bootstrapNonce', (v_ticket->>'bootstrapNonce')::UUID,
+    'instanceId', v_instance_id
+  );
+
+  INSERT INTO public.widget_bootstrap_receipts (
+    ticket_id, ticket_digest, user_id, device_id, installation_id, phase,
+    host_instance_id, bootstrap_nonce, instance_id, issued_at, expires_at, result
+  ) VALUES (
+    v_ticket_id,
+    v_digest,
+    p_user_id,
+    v_device_id,
+    v_installation_id,
+    'owner-context',
+    v_ticket->>'hostInstanceId',
+    (v_ticket->>'bootstrapNonce')::UUID,
+    (v_ticket->>'instanceId')::UUID,
+    TIMESTAMPTZ 'epoch' + ((v_ticket->>'issuedAtMs')::DOUBLE PRECISION * INTERVAL '1 millisecond'),
+    TIMESTAMPTZ 'epoch' + ((v_ticket->>'expiresAtMs')::DOUBLE PRECISION * INTERVAL '1 millisecond'),
+    v_result
+  )
+  ON CONFLICT (ticket_id) DO NOTHING;
+
+  IF NOT FOUND THEN
+    SELECT receipts.* INTO v_receipt
+    FROM public.widget_bootstrap_receipts AS receipts
+    WHERE receipts.ticket_id = v_ticket_id
+    FOR UPDATE;
+    IF NOT FOUND
+      OR v_receipt.ticket_digest IS DISTINCT FROM v_digest
+      OR v_receipt.user_id IS DISTINCT FROM p_user_id
+      OR v_receipt.phase IS DISTINCT FROM 'owner-context'
+    THEN
+      RETURN pg_catalog.jsonb_build_object(
+        'ok', FALSE, 'status', 409, 'code', 'WIDGET_BOOTSTRAP_TICKET_CONFLICT',
+        'error', 'Widget bootstrap ticket conflicts with an existing receipt'
+      );
+    END IF;
+    RETURN v_receipt.result;
+  END IF;
+
+  RETURN v_result;
+END;
+$redeem_widget_bootstrap_context$;
+
+ALTER FUNCTION public.redeem_widget_bootstrap_context(JSONB, UUID) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.redeem_widget_bootstrap_context(JSONB, UUID)
+  FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.redeem_widget_bootstrap_context(JSONB, UUID) TO service_role;
+COMMENT ON FUNCTION public.redeem_widget_bootstrap_context(JSONB, UUID) IS
+  'Consumes one owner-context ticket and returns exact authenticated-user host history without writing device or instance bindings.';
+CREATE OR REPLACE FUNCTION public.apply_widget_bootstrap_ticket_binding(
+  p_ticket JSONB,
+  p_user_id UUID,
+  p_device_patch JSONB,
+  p_observed_device JSONB,
+  p_instance JSONB
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $apply_widget_bootstrap_ticket_binding$
+DECLARE
+  v_ticket JSONB;
+  v_ticket_id UUID;
+  v_device_id UUID;
+  v_installation_id TEXT;
+  v_secret_hash TEXT;
+  v_digest TEXT;
+  v_origin_owner UUID;
+  v_receipt public.widget_bootstrap_receipts%ROWTYPE;
+  v_device_state JSONB;
+  v_core JSONB;
+  v_result JSONB;
+  v_device public.widget_devices%ROWTYPE;
+  v_instance public.widget_instances%ROWTYPE;
+  v_observed JSONB;
+  v_generation INTEGER;
+  v_instance_id UUID;
+  v_snapshot JSONB;
+BEGIN
+  IF p_user_id IS NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'WIDGET_BOOTSTRAP_INVALID_OWNER',
+      'error', 'Authenticated widget bootstrap owner is required'
+    );
+  END IF;
+
+  v_ticket := public.widget_bootstrap_ticket_normalize(p_ticket, p_user_id);
+  IF v_ticket->>'phase' IS DISTINCT FROM 'register' THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'WIDGET_BOOTSTRAP_INVALID_PHASE',
+      'error', 'Binding redemption requires the register ticket phase'
+    );
+  END IF;
+
+  v_origin_owner := NULLIF(v_ticket->>'originOwnerUserId', '')::UUID;
+  IF v_origin_owner IS NULL OR v_origin_owner IS DISTINCT FROM p_user_id THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 409, 'code', 'WIDGET_BOOTSTRAP_OWNER_CONFLICT',
+      'error', 'Widget bootstrap ticket is pinned to another owner'
+    );
+  END IF;
+
+  IF p_device_patch IS NULL
+    OR pg_catalog.jsonb_typeof(p_device_patch) IS DISTINCT FROM 'object'
+    OR p_instance IS NULL
+    OR pg_catalog.jsonb_typeof(p_instance) IS DISTINCT FROM 'object'
+    OR (p_observed_device IS NOT NULL
+        AND pg_catalog.jsonb_typeof(p_observed_device) NOT IN ('object', 'null'))
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'WIDGET_BOOTSTRAP_INVALID_PATCH',
+      'error', 'Widget bootstrap binding requires an object device patch and instance'
+    );
+  END IF;
+
+  v_ticket_id := (v_ticket->>'ticketId')::UUID;
+  v_device_id := (v_ticket->>'deviceId')::UUID;
+  v_installation_id := v_ticket->>'installationId';
+  v_secret_hash := v_ticket->>'secretHash';
+  v_digest := v_ticket->>'digest';
+
+  IF p_device_patch->>'id' IS DISTINCT FROM v_ticket->>'deviceId'
+    OR p_device_patch->>'user_id' IS DISTINCT FROM p_user_id::TEXT
+    OR p_device_patch->>'platform' IS DISTINCT FROM 'android-widget'
+    OR p_device_patch->>'installation_id' IS DISTINCT FROM v_installation_id
+    OR p_device_patch->>'secret_hash' IS DISTINCT FROM v_secret_hash
+    OR p_device_patch->>'action' IS NULL
+    OR p_device_patch->>'action' NOT IN ('register', 'rotate')
+    OR p_device_patch->>'token_hash' IS NULL
+    OR p_device_patch->>'token_hash' !~ '^[0-9a-f]{64}$'
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'WIDGET_BOOTSTRAP_PATCH_MISMATCH',
+      'error', 'Widget bootstrap device patch does not match the ticket identity'
+    );
+  END IF;
+
+  IF p_instance->>'id' IS DISTINCT FROM v_ticket->>'instanceId'
+    OR p_instance->>'host_instance_id' IS DISTINCT FROM v_ticket->>'hostInstanceId'
+    OR p_instance->>'size_bucket' IS DISTINCT FROM v_ticket->>'sizeBucket'
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'WIDGET_BOOTSTRAP_PATCH_MISMATCH',
+      'error', 'Widget bootstrap instance does not match the ticket scope'
+    );
+  END IF;
+
+  IF v_ticket->'pendingPushToken' = 'null'::JSONB THEN
+    IF p_device_patch ? 'push_token' THEN
+      RETURN pg_catalog.jsonb_build_object(
+        'ok', FALSE, 'status', 400, 'code', 'WIDGET_BOOTSTRAP_PATCH_MISMATCH',
+        'error', 'Widget bootstrap device patch contains an unexpected push token'
+      );
+    END IF;
+  ELSIF p_device_patch->>'push_token' IS DISTINCT FROM v_ticket->>'pendingPushToken' THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'WIDGET_BOOTSTRAP_PATCH_MISMATCH',
+      'error', 'Widget bootstrap device patch does not match the ticket push token'
+    );
+  END IF;
+  IF p_observed_device IS NOT NULL
+    AND pg_catalog.jsonb_typeof(p_observed_device) = 'object'
+  THEN
+    IF p_observed_device->>'id' IS DISTINCT FROM v_ticket->>'deviceId'
+      OR p_observed_device->>'platform' IS DISTINCT FROM 'android-widget'
+      OR p_observed_device->>'installation_id' IS DISTINCT FROM v_installation_id
+      OR p_observed_device->>'secret_hash' IS DISTINCT FROM v_secret_hash
+    THEN
+      RETURN pg_catalog.jsonb_build_object(
+        'ok', FALSE, 'status', 400, 'code', 'WIDGET_BOOTSTRAP_PATCH_MISMATCH',
+        'error', 'Widget bootstrap observed device does not match the ticket identity'
+      );
+    END IF;
+    v_observed := p_observed_device;
+  ELSE
+    v_observed := NULL;
+  END IF;
+
+  -- Global lock order: installation namespace -> device namespace ->
+  -- ticket namespace -> device row -> receipt row -> core rows.
+  PERFORM pg_catalog.pg_advisory_xact_lock(
+    pg_catalog.hashtextextended(
+      'widget-installation:android-widget:' || v_installation_id, 0
+    )
+  );
+  PERFORM pg_catalog.pg_advisory_xact_lock(
+    pg_catalog.hashtextextended('widget-device:' || v_device_id::TEXT, 0)
+  );
+  PERFORM pg_catalog.pg_advisory_xact_lock(
+    pg_catalog.hashtextextended('widget-bootstrap-ticket:' || v_ticket_id::TEXT, 0)
+  );
+
+  PERFORM 1
+  FROM public.widget_devices AS devices
+  WHERE devices.id = v_device_id
+  FOR UPDATE;
+
+  SELECT receipts.* INTO v_receipt
+  FROM public.widget_bootstrap_receipts AS receipts
+  WHERE receipts.ticket_id = v_ticket_id
+  FOR UPDATE;
+
+  v_device_state := public.widget_bootstrap_ticket_resolve_device(
+    v_device_id,
+    v_installation_id,
+    v_secret_hash,
+    TRUE
+  );
+  IF COALESCE((v_device_state->>'ok')::BOOLEAN, FALSE) IS NOT TRUE THEN
+    RETURN v_device_state;
+  END IF;
+  -- Lock waits must not extend the encrypted ticket's authorization window.
+  -- Use the original payload; the normalized object also contains a digest.
+  v_ticket := public.widget_bootstrap_ticket_normalize(p_ticket, p_user_id);
+
+  IF v_receipt.ticket_id IS NOT NULL THEN
+    IF v_receipt.ticket_digest IS DISTINCT FROM v_digest
+      OR v_receipt.user_id IS DISTINCT FROM p_user_id
+      OR v_receipt.phase IS DISTINCT FROM 'register'
+    THEN
+      RETURN pg_catalog.jsonb_build_object(
+        'ok', FALSE, 'status', 409, 'code', 'WIDGET_BOOTSTRAP_TICKET_CONFLICT',
+        'error', 'Widget bootstrap ticket conflicts with an existing receipt'
+      );
+    END IF;
+    -- A historical receipt is evidence, not authority to resurrect a retired token.
+    -- New, unconsumed tickets still reach the core so they can rotate/rebind.
+    IF v_receipt.phase = 'register' AND NOT EXISTS (
+      SELECT 1
+      FROM public.widget_devices AS current_device
+      JOIN public.widget_instances AS current_instance
+        ON current_instance.id = v_receipt.instance_id
+        AND current_instance.device_id = current_device.id
+      WHERE current_device.id = v_receipt.device_id
+        AND current_device.user_id = p_user_id
+        AND current_device.platform = 'android-widget'
+        AND current_device.installation_id = v_ticket->>'installationId'
+        AND current_device.secret_hash = v_ticket->>'secretHash'
+        AND current_device.revoked_at IS NULL
+        AND current_device.expires_at > pg_catalog.clock_timestamp()
+        AND current_device.expires_at = (v_receipt.result->>'expiresAt')::TIMESTAMPTZ
+        AND current_device.token_hash = v_receipt.result->>'tokenHash'
+        AND current_device.binding_generation = (v_receipt.result->>'bindingGeneration')::INTEGER
+        AND current_instance.user_id = p_user_id
+        AND current_instance.platform = 'android-widget'
+        AND current_instance.host_instance_id = v_ticket->>'hostInstanceId'
+        AND current_instance.size_bucket = v_ticket->>'sizeBucket'
+        AND current_instance.binding_generation = current_device.binding_generation
+        AND current_instance.uninstalled_at IS NULL
+    ) THEN
+      RETURN pg_catalog.jsonb_build_object(
+        'ok', FALSE, 'status', 409, 'code', 'WIDGET_BOOTSTRAP_RECEIPT_STALE',
+        'error', 'Widget binding changed; start a fresh bootstrap attempt'
+      );
+    END IF;
+    RETURN v_receipt.result;
+  END IF;
+
+  v_snapshot := public.widget_bootstrap_ticket_assert_device_snapshot(v_ticket, v_device_state);
+  IF COALESCE((v_snapshot->>'ok')::BOOLEAN, FALSE) IS NOT TRUE THEN
+    RETURN v_snapshot;
+  END IF;
+
+  v_core := public.apply_widget_register_binding(
+    p_user_id,
+    p_device_patch,
+    v_observed,
+    p_instance
+  );
+  IF COALESCE((v_core->>'ok')::BOOLEAN, FALSE) IS NOT TRUE THEN
+    RETURN v_core;
+  END IF;
+
+  IF v_core->>'device_id' IS DISTINCT FROM v_device_id::TEXT THEN
+    RAISE EXCEPTION 'WIDGET_BOOTSTRAP_CORE_DEVICE_MISMATCH' USING ERRCODE = 'XX000';
+  END IF;
+  v_generation := (v_core->>'binding_generation')::INTEGER;
+  v_instance_id := NULLIF(v_core->>'instance_id', '')::UUID;
+  IF v_instance_id IS NULL
+    OR v_instance_id IS DISTINCT FROM (v_ticket->>'instanceId')::UUID
+  THEN
+    RAISE EXCEPTION 'WIDGET_BOOTSTRAP_CORE_INSTANCE_MISMATCH' USING ERRCODE = 'XX000';
+  END IF;
+  SELECT devices.* INTO v_device
+  FROM public.widget_devices AS devices
+  WHERE devices.id = v_device_id;
+  IF NOT FOUND
+    OR v_device.user_id IS DISTINCT FROM p_user_id
+    OR v_device.platform IS DISTINCT FROM 'android-widget'
+    OR v_device.installation_id IS DISTINCT FROM v_installation_id
+    OR v_device.secret_hash IS DISTINCT FROM v_secret_hash
+    OR v_device.binding_generation IS DISTINCT FROM v_generation
+    OR v_device.token_hash IS DISTINCT FROM p_device_patch->>'token_hash'
+    OR v_device.expires_at IS DISTINCT FROM NULLIF(p_device_patch->>'expires_at', '')::TIMESTAMPTZ
+  THEN
+    RAISE EXCEPTION 'WIDGET_BOOTSTRAP_DEVICE_READBACK_MISMATCH' USING ERRCODE = 'XX000';
+  END IF;
+
+  SELECT instances.* INTO v_instance
+  FROM public.widget_instances AS instances
+  WHERE instances.id = v_instance_id;
+  IF NOT FOUND
+    OR v_instance.device_id IS DISTINCT FROM v_device_id
+    OR v_instance.user_id IS DISTINCT FROM p_user_id
+    OR v_instance.platform IS DISTINCT FROM 'android-widget'
+    OR v_instance.host_instance_id IS DISTINCT FROM v_ticket->>'hostInstanceId'
+    OR v_instance.size_bucket IS DISTINCT FROM v_ticket->>'sizeBucket'
+    OR v_instance.binding_generation IS DISTINCT FROM v_generation
+    OR v_instance.uninstalled_at IS NOT NULL
+  THEN
+    RAISE EXCEPTION 'WIDGET_BOOTSTRAP_INSTANCE_READBACK_MISMATCH' USING ERRCODE = 'XX000';
+  END IF;
+
+  v_result := pg_catalog.jsonb_build_object(
+    'ok', TRUE,
+    'protocolVersion', 3,
+    'phase', 'register',
+    'ticketId', v_ticket_id,
+    'ownerUserId', p_user_id,
+    'deviceId', v_device_id,
+    'installationId', v_installation_id,
+    'hostInstanceId', v_ticket->>'hostInstanceId',
+    'bootstrapNonce', (v_ticket->>'bootstrapNonce')::UUID,
+    'instanceId', v_instance_id,
+    'bindingGeneration', v_generation,
+    'expiresAt', v_device.expires_at,
+    'tokenHash', v_device.token_hash
+  );
+
+  INSERT INTO public.widget_bootstrap_receipts (
+    ticket_id, ticket_digest, user_id, device_id, installation_id, phase,
+    host_instance_id, bootstrap_nonce, instance_id, issued_at, expires_at, result
+  ) VALUES (
+    v_ticket_id,
+    v_digest,
+    p_user_id,
+    v_device_id,
+    v_installation_id,
+    'register',
+    v_ticket->>'hostInstanceId',
+    (v_ticket->>'bootstrapNonce')::UUID,
+    (v_ticket->>'instanceId')::UUID,
+    TIMESTAMPTZ 'epoch' + ((v_ticket->>'issuedAtMs')::DOUBLE PRECISION * INTERVAL '1 millisecond'),
+    TIMESTAMPTZ 'epoch' + ((v_ticket->>'expiresAtMs')::DOUBLE PRECISION * INTERVAL '1 millisecond'),
+    v_result
+  );
+
+  RETURN v_result;
+END;
+$apply_widget_bootstrap_ticket_binding$;
+
+ALTER FUNCTION public.apply_widget_bootstrap_ticket_binding(JSONB, UUID, JSONB, JSONB, JSONB)
+  OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.apply_widget_bootstrap_ticket_binding(JSONB, UUID, JSONB, JSONB, JSONB)
+  FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.apply_widget_bootstrap_ticket_binding(JSONB, UUID, JSONB, JSONB, JSONB)
+  TO service_role;
+COMMENT ON FUNCTION public.apply_widget_bootstrap_ticket_binding(JSONB, UUID, JSONB, JSONB, JSONB) IS
+  'Atomically applies the existing widget register binding core and commits one sanitized ticket receipt; core failures do not consume the ticket.';
+
+CREATE OR REPLACE FUNCTION public.cleanup_widget_bootstrap_ticket_receipts(
+  p_limit INTEGER DEFAULT 1000
+)
+RETURNS INTEGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $cleanup_widget_bootstrap_ticket_receipts$
+DECLARE
+  v_limit INTEGER;
+  v_deleted INTEGER;
+BEGIN
+  v_limit := LEAST(GREATEST(COALESCE(p_limit, 1000), 1), 1000);
+
+  WITH doomed AS (
+    SELECT receipts.ticket_id
+    FROM public.widget_bootstrap_receipts AS receipts
+    WHERE receipts.expires_at < pg_catalog.clock_timestamp() - INTERVAL '7 days'
+    ORDER BY receipts.expires_at, receipts.ticket_id
+    LIMIT v_limit
+    FOR UPDATE SKIP LOCKED
+  )
+  DELETE FROM public.widget_bootstrap_receipts AS receipts
+  USING doomed
+  WHERE receipts.ticket_id = doomed.ticket_id;
+
+  GET DIAGNOSTICS v_deleted = ROW_COUNT;
+  RETURN v_deleted;
+END;
+$cleanup_widget_bootstrap_ticket_receipts$;
+
+ALTER FUNCTION public.cleanup_widget_bootstrap_ticket_receipts(INTEGER) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.cleanup_widget_bootstrap_ticket_receipts(INTEGER)
+  FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.cleanup_widget_bootstrap_ticket_receipts(INTEGER)
+  TO service_role;
+COMMENT ON FUNCTION public.cleanup_widget_bootstrap_ticket_receipts(INTEGER) IS
+  'Deletes at most 1000 bootstrap receipts whose ticket expired more than seven days ago; no scheduler is installed.';
+
+-- Postcondition: the receipt table and every bootstrap RPC are exactly the
+-- reviewed shape and authority. A replayed definition either matches this
+-- state or aborts; it never silently widens ACL, RLS or signature surface.
+DO $widget_bootstrap_receipts_postcondition$
+DECLARE
+  v_table_oid OID := pg_catalog.to_regclass('public.widget_bootstrap_receipts');
+  v_column_count INTEGER := 0;
+  v_constraint_count INTEGER := 0;
+  v_index_count INTEGER := 0;
+  v_function_oid OID;
+  v_function_signature TEXT;
+BEGIN
+  IF v_table_oid IS NULL OR NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_class AS class_row
+    JOIN pg_catalog.pg_roles AS role_row ON role_row.oid = class_row.relowner
+    WHERE class_row.oid = v_table_oid AND class_row.relkind = 'r'
+      AND class_row.relpersistence = 'p' AND role_row.rolname = 'postgres'
+  ) THEN
+    RAISE EXCEPTION 'WIDGET_BOOTSTRAP_RECEIPTS_POST_TABLE_DRIFT' USING ERRCODE = 'P0001';
+  END IF;
+
+  SELECT count(*) INTO v_column_count
+  FROM pg_catalog.pg_attribute AS attribute_row
+  WHERE attribute_row.attrelid = v_table_oid AND attribute_row.attnum > 0
+    AND NOT attribute_row.attisdropped;
+  SELECT count(*) INTO v_constraint_count
+  FROM pg_catalog.pg_constraint AS constraint_row
+  WHERE constraint_row.conrelid = v_table_oid AND constraint_row.contype = 'c';
+  SELECT count(*) INTO v_index_count
+  FROM pg_catalog.pg_class AS index_class
+  JOIN pg_catalog.pg_index AS index_meta ON index_meta.indexrelid = index_class.oid
+  WHERE index_meta.indrelid = v_table_oid AND index_class.relkind = 'i';
+  IF v_column_count <> 13 OR v_constraint_count <> 7 OR v_index_count <> 3
+    OR (SELECT count(*) FROM pg_catalog.pg_constraint AS constraint_row
+        WHERE constraint_row.conrelid = v_table_oid AND constraint_row.contype = 'f') <> 1
+    OR NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_constraint AS constraint_row
+      WHERE constraint_row.conrelid = v_table_oid AND constraint_row.contype = 'p'
+        AND constraint_row.conname = 'widget_bootstrap_receipts_pkey'
+        AND constraint_row.conkey = ARRAY[1]::SMALLINT[]
+    )
+  THEN
+    RAISE EXCEPTION 'WIDGET_BOOTSTRAP_RECEIPTS_POST_SHAPE_DRIFT' USING ERRCODE = 'P0001';
+  END IF;
+
+  IF (SELECT count(*) FROM pg_catalog.pg_index AS index_meta
+      WHERE index_meta.indrelid = v_table_oid
+        AND pg_catalog.pg_get_indexdef(index_meta.indexrelid) IN (
+          'CREATE INDEX idx_widget_bootstrap_receipts_user ON public.widget_bootstrap_receipts USING btree (user_id)',
+          'CREATE INDEX idx_widget_bootstrap_receipts_expiry ON public.widget_bootstrap_receipts USING btree (expires_at, ticket_id)'
+        )) <> 2
+  THEN
+    RAISE EXCEPTION 'WIDGET_BOOTSTRAP_RECEIPTS_POST_INDEX_DRIFT' USING ERRCODE = 'P0001';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_class AS class_row
+    WHERE class_row.oid = v_table_oid AND class_row.relrowsecurity AND class_row.relforcerowsecurity
+  )
+    OR EXISTS (SELECT 1 FROM pg_catalog.pg_policy AS policy_row WHERE policy_row.polrelid = v_table_oid)
+    OR EXISTS (
+      SELECT 1 FROM pg_catalog.pg_trigger AS trigger_row
+      WHERE trigger_row.tgrelid = v_table_oid AND NOT trigger_row.tgisinternal
+    )
+    OR EXISTS (
+      SELECT 1 FROM pg_catalog.pg_class AS class_row
+      CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(class_row.relacl, pg_catalog.acldefault('r', class_row.relowner))) AS acl
+      WHERE class_row.oid = v_table_oid AND acl.grantee <> class_row.relowner
+    )
+    OR EXISTS (
+      SELECT 1 FROM pg_catalog.pg_attribute AS attribute_row
+      WHERE attribute_row.attrelid = v_table_oid AND attribute_row.attnum > 0 AND attribute_row.attacl IS NOT NULL
+    )
+  THEN
+    RAISE EXCEPTION 'WIDGET_BOOTSTRAP_RECEIPTS_POST_SECURITY_DRIFT' USING ERRCODE = 'P0001';
+  END IF;
+
+  FOREACH v_function_signature IN ARRAY ARRAY[
+    'public.widget_bootstrap_ticket_uuid(text)',
+    'public.widget_bootstrap_ticket_normalize(jsonb,uuid)',
+    'public.widget_bootstrap_ticket_resolve_device(uuid,text,text,boolean)',
+    'public.widget_bootstrap_ticket_assert_device_snapshot(jsonb,jsonb)',
+    'public.inspect_widget_bootstrap_ticket(jsonb,uuid)',
+    'public.redeem_widget_bootstrap_context(jsonb,uuid)',
+    'public.apply_widget_bootstrap_ticket_binding(jsonb,uuid,jsonb,jsonb,jsonb)',
+    'public.cleanup_widget_bootstrap_ticket_receipts(integer)'
+  ]::TEXT[]
+  LOOP
+    v_function_oid := pg_catalog.to_regprocedure(v_function_signature);
+    IF v_function_oid IS NULL OR NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_proc AS function_row
+      WHERE function_row.oid = v_function_oid
+        AND function_row.proowner = 'postgres'::regrole AND function_row.prosecdef
+        AND function_row.proconfig = ARRAY['search_path=""']::TEXT[]
+        AND function_row.prokind = 'f'
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_catalog.aclexplode(COALESCE(function_row.proacl, pg_catalog.acldefault('f', function_row.proowner))) AS acl
+          WHERE acl.grantee NOT IN (function_row.proowner, 'service_role'::regrole) OR acl.grantee = 0
+        )
+    ) THEN
+      RAISE EXCEPTION 'WIDGET_BOOTSTRAP_RECEIPTS_POST_FUNCTION_AUTHORITY_DRIFT %', v_function_signature USING ERRCODE = 'P0001';
+    END IF;
+  END LOOP;
+
+  IF NOT pg_catalog.has_function_privilege('service_role', 'public.inspect_widget_bootstrap_ticket(jsonb,uuid)', 'EXECUTE')
+    OR NOT pg_catalog.has_function_privilege('service_role', 'public.redeem_widget_bootstrap_context(jsonb,uuid)', 'EXECUTE')
+    OR NOT pg_catalog.has_function_privilege('service_role', 'public.apply_widget_bootstrap_ticket_binding(jsonb,uuid,jsonb,jsonb,jsonb)', 'EXECUTE')
+    OR NOT pg_catalog.has_function_privilege('service_role', 'public.cleanup_widget_bootstrap_ticket_receipts(integer)', 'EXECUTE')
+    OR pg_catalog.has_function_privilege('anon', 'public.inspect_widget_bootstrap_ticket(jsonb,uuid)', 'EXECUTE')
+    OR pg_catalog.has_function_privilege('authenticated', 'public.inspect_widget_bootstrap_ticket(jsonb,uuid)', 'EXECUTE')
+    OR pg_catalog.has_function_privilege('anon', 'public.redeem_widget_bootstrap_context(jsonb,uuid)', 'EXECUTE')
+    OR pg_catalog.has_function_privilege('authenticated', 'public.redeem_widget_bootstrap_context(jsonb,uuid)', 'EXECUTE')
+    OR pg_catalog.has_function_privilege('anon', 'public.apply_widget_bootstrap_ticket_binding(jsonb,uuid,jsonb,jsonb,jsonb)', 'EXECUTE')
+    OR pg_catalog.has_function_privilege('authenticated', 'public.apply_widget_bootstrap_ticket_binding(jsonb,uuid,jsonb,jsonb,jsonb)', 'EXECUTE')
+    OR pg_catalog.has_function_privilege('service_role', 'public.widget_bootstrap_ticket_normalize(jsonb,uuid)', 'EXECUTE')
+    OR pg_catalog.has_function_privilege('service_role', 'public.widget_bootstrap_ticket_resolve_device(uuid,text,text,boolean)', 'EXECUTE')
+    OR pg_catalog.has_function_privilege('service_role', 'public.widget_bootstrap_ticket_assert_device_snapshot(jsonb,jsonb)', 'EXECUTE')
+    OR pg_catalog.has_function_privilege('service_role', 'public.widget_bootstrap_ticket_uuid(text)', 'EXECUTE')
+  THEN
+    RAISE EXCEPTION 'WIDGET_BOOTSTRAP_RECEIPTS_POST_EXECUTE_ACL_DRIFT' USING ERRCODE = 'P0001';
+  END IF;
+
+  RAISE NOTICE 'WIDGET_BOOTSTRAP_RECEIPTS_POSTCONDITION ok';
+END
+$widget_bootstrap_receipts_postcondition$;
+COMMIT;
+
+-- END 20261213050000_widget_bootstrap_tickets.sql

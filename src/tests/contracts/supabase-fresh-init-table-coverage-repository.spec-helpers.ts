@@ -319,8 +319,8 @@ export function registerSupabaseFreshInitRepositorySpecs(
   });
 
   it('keeps the static RPC denominator aligned with fresh-init and generated-type drift', () => {
-    expect(rpcReport.references).toHaveLength(48);
-    expect(rpcReport.rpcNames).toHaveLength(46);
+    expect(rpcReport.references).toHaveLength(55);
+    expect(rpcReport.rpcNames).toHaveLength(53);
     expect(rpcReport.unresolvedDynamicSites).toEqual([]);
     expect(rpcReport.missingFromFreshInit).toEqual([]);
     expect(rpcReport.freshInitRpcDeclarations.indeterminate).toEqual([]);
@@ -422,6 +422,7 @@ export function registerSupabaseFreshInitRepositorySpecs(
     const result = spawnSync(process.execPath, [validatorPath], {
       cwd: projectRoot,
       encoding: 'utf8',
+      timeout: 60_000,
     });
 
     expect(result.status, result.stderr || result.stdout).toBe(0);
@@ -444,8 +445,8 @@ export function registerSupabaseFreshInitRepositorySpecs(
     expect(result.stdout).toContain('- fresh-init unsafe view privilege states: 0');
     expect(result.stdout).toContain('- fresh-init redundant index groups: 0');
     expect(result.stdout).toContain('- migration replay redundant index groups: 0');
-    expect(result.stdout).toContain('- production RPC reference sites: 48');
-    expect(result.stdout).toContain('- production RPC function names: 46');
+    expect(result.stdout).toContain('- production RPC reference sites: 55');
+    expect(result.stdout).toContain('- production RPC function names: 53');
     expect(result.stdout).toContain('- fresh-init RPC functions missing: 0');
     expect(result.stdout).toContain('- generated RPC function types missing: 0');
 
@@ -455,5 +456,5 @@ export function registerSupabaseFreshInitRepositorySpecs(
     expect(packageJson.scripts?.['quality:guard:supabase-schema-coverage']).toBe(
       'node scripts/validate-supabase-schema-coverage.cjs',
     );
-  }, 30_000);
+  }, 75_000);
 }

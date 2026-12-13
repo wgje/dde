@@ -73,6 +73,10 @@ function loadWidgetSummaryFocusHelpers(): {
   const sourceText = readText('supabase/functions/widget-summary/index.ts');
   const functionNames = [
     'isPlainObject',
+    'normalizeIsoTimestamp',
+    'resolveWaitEndAt',
+    'buildEntryStatusAuthority',
+    'reconcileSlotWithEntryAuthority',
     'toSlotList',
     'isMasterSlot',
     'toStringArray',
@@ -476,7 +480,9 @@ describe('Widget backend foundation contract', () => {
 
     expect(summaryFn).toContain('readWidgetRequestText(req)');
     expect(notifyFn).toContain('readWidgetRequestText(req)');
-    expect(focusActionFn).toContain('readWidgetRequestJson<RequestBody>(req)');
+    expect(focusActionFn).toContain('readWidgetRequestJson<unknown>(req)');
+    expect(focusActionFn).toContain("if (typeof parsedBody !== 'object' || parsedBody === null || Array.isArray(parsedBody))");
+    expect(focusActionFn).toContain('body = parsedBody as RequestBody;');
 
     expect(blackBoxActionFn).not.toContain('await req.json()');
     expect(blackBoxActionFn).toContain('MAX_WIDGET_REQUEST_BODY_BYTES');
@@ -517,7 +523,10 @@ describe('Widget backend foundation contract', () => {
     const firstDatabaseAccess = registerFn.indexOf('await loadWidgetCapabilities(client)');
     expect(firstDatabaseAccess).toBeGreaterThan(rejection);
     // Implicit renewal for normal register is server-derived and must stay intact.
-    expect(registerFn).toContain("action: needsRotation ? 'rotate' : 'register'");
+    expect(registerFn).toContain("const effectiveAction = action === 'rotate' || needsRotation ? 'rotate' : 'register'");
+    expect(registerFn).toContain("client.rpc('apply_widget_rotate_with_receipt'");
+    expect(registerFn).toContain('p_operation_id: operationId');
+    expect(registerFn).toContain('p_request_digest: rotateRequestDigest');
     const bindingService = readText('src/services/widget-binding.service.ts');
     expect(bindingService).toContain("action: 'register'");
     expect(bindingService).not.toContain("action: 'rotate'");
@@ -539,10 +548,11 @@ describe('Widget backend foundation contract', () => {
     expect(registration.match(/\.rpc\('apply_widget_register_binding'/g)).toHaveLength(1);
     expect(registration).toContain('p_observed_device: observedDevice');
     expect(registration).toContain('p_instance: instancePatch');
-    expect(registration).toContain('result.device_id !== canonicalDeviceId');
-    expect(registration).toContain('result.binding_generation !== bindingGeneration');
-    expect(registration).toContain('result.instance_id !== (instance?.id ?? null)');
-    expect(registration.indexOf("code: 'REGISTER_FAILED'")).toBeLessThan(registration.indexOf('    widgetToken,'));
+    expect(registration).toContain('canonicalDeviceIdResult !== canonicalDeviceId');
+    expect(registration).toContain("action !== 'rotate' && canonicalBindingGeneration !== bindingGeneration");
+    expect(registration).toContain('canonicalInstanceId === instance.id');
+    expect(registration).toContain('|| !validInstanceResult');
+    expect(registration.indexOf("code: 'REGISTER_FAILED'")).toBeLessThan(registration.indexOf('widgetToken: responseWidgetToken'));
     expect(registration).not.toMatch(/\.from\('widget_(?:devices|instances)'\)/);
   });
 
@@ -604,7 +614,7 @@ describe('Widget backend foundation contract', () => {
     expect(summaryFn).toContain('function isMasterSlot(slot: FocusTaskSlotLike | null | undefined): boolean');
     expect(summaryFn).toContain('function applyMainTaskHint(slots: FocusTaskSlotLike[], mainTaskId: string | null): FocusTaskSlotLike[]');
     expect(summaryFn).toContain('item.isMaster === true || item.isMain === true');
-    expect(summaryFn).toContain('const commandCenterTasksWithMain = !hasMainSlot && derivedMainSlot');
+    expect(summaryFn).toContain('const commandCenterTasksWithMain = !hasMainSlot && reconciledMainSlot');
     expect(summaryFn).toContain('const commandCenterOrderIds = (state.commandCenterOrderIds?.length ?? 0) > 0');
     expect(summaryFn).toContain('mainTaskId');
     expect(summaryFn).toContain("explicitMainEntry?.taskId ?? sessionMainTaskId");
@@ -727,8 +737,10 @@ describe('Widget backend foundation contract', () => {
     expect(shared).toContain('notifyIpPerMinute');
     expect(shared).toContain('normalizeWidgetLimitNumber(value.notifyUserPerMinute');
     expect(shared).toContain('normalizeWidgetLimitNumber(value.notifyIpPerMinute');
-    expect(shared).toContain('function createOpaqueWidgetTokenSeed(): string {');
-    expect(shared).toContain('return base64UrlEncode(createOpaqueWidgetTokenSeed());');
+    expect(shared).toContain('const signingKey = readWidgetTokenSigningKey();');
+    expect(shared).toContain("'HMAC', hash: 'SHA-256'");
+    expect(shared).toContain("'nanoflow/widget-bearer/v1', payload.userId, payload.deviceId");
+    expect(shared).toContain('payload.deviceSecretHash');
     expect(shared).toContain('clientVersionPrefixes');
     expect(shared).toContain('evaluateWidgetCapabilities(');
     expect(shared).toContain('buildWidgetClientCapabilitiesPatch');

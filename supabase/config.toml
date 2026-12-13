@@ -16,6 +16,9 @@ verify_jwt = false
 [functions.widget-register]
 verify_jwt = false
 
+[functions.widget-bootstrap-ticket]
+verify_jwt = false
+
 [functions.widget-summary]
 verify_jwt = false
 

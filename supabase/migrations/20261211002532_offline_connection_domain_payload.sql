@@ -4,6 +4,31 @@ BEGIN;
 SET LOCAL lock_timeout = '5s';
 SET LOCAL statement_timeout = '60s';
 
+-- Fail closed on pre-existing ACL drift before this migration repairs it.
+-- CREATE OR REPLACE preserves an existing function ACL, and the REVOKE below
+-- would otherwise erase the evidence before the postimage guard can observe it.
+DO $offline_connection_acl_precondition$
+DECLARE
+  v_oid oid := pg_catalog.to_regprocedure('public.sync_apply_command_domain_tables()');
+  v_helper oid := pg_catalog.to_regprocedure('public.sync_offline_connection_rpc_payload(jsonb)');
+BEGIN
+  IF v_helper IS NOT NULL AND (
+    has_function_privilege('anon', v_helper, 'EXECUTE')
+    OR has_function_privilege('authenticated', v_helper, 'EXECUTE')
+    OR has_function_privilege('service_role', v_helper, 'EXECUTE')
+  ) THEN
+    RAISE EXCEPTION 'offline connection helper ACL drift';
+  END IF;
+  IF v_oid IS NOT NULL AND (
+    has_function_privilege('anon', v_oid, 'EXECUTE')
+    OR has_function_privilege('authenticated', v_oid, 'EXECUTE')
+    OR NOT has_function_privilege('service_role', v_oid, 'EXECUTE')
+  ) THEN
+    RAISE EXCEPTION 'offline domain apply ACL drift';
+  END IF;
+END;
+$offline_connection_acl_precondition$;
+
 -- Prevent old clients from projecting or applying an authoritative task structure
 -- receipt through the generic command log. Already captured records are retained.
 CREATE OR REPLACE FUNCTION public.guard_offline_task_structure_command()

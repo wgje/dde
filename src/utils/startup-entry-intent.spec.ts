@@ -244,3 +244,88 @@ describe('normalizeAndroidWidgetBootstrapRequest', () => {
     });
   });
 });
+
+
+describe('Android widget bootstrap ticket envelope', () => {
+  const ticketId = '66666666-6666-4666-8666-666666666666';
+  const ownerId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const ticket = `v1.${'a'.repeat(16)}.${'b'.repeat(48)}`;
+
+  function ticketRoute(overrides: Record<string, string | null> = {}): string {
+    const params = new URLSearchParams({
+      entry: 'twa',
+      intent: 'open-workspace',
+      widgetBootstrap: '1',
+      widgetBootstrapReturnUri: 'nanoflow-widget://bootstrap',
+      widgetInstallationId: '11111111-1111-4111-8111-111111111111',
+      widgetDeviceId: '22222222-2222-4222-8222-222222222222',
+      widgetClientVersion: 'android-widget/0.1.3',
+      widgetInstanceId: '33333333-3333-4333-8333-333333333333',
+      widgetHostInstanceId: '42',
+      widgetSizeBucket: '4x2',
+      widgetBootstrapNonce: '44444444-4444-4444-8444-444444444444',
+      widgetBootstrapPhase: 'register',
+      widgetOriginOwnerUserId: ownerId,
+      widgetBootstrapTicket: ticket,
+      widgetBootstrapTicketId: ticketId,
+    });
+    for (const [key, value] of Object.entries(overrides)) {
+      if (value === null) params.delete(key);
+      else params.set(key, value);
+    }
+    return `/projects?${params.toString()}`;
+  }
+
+  it('parses a ticket request without any raw device secret or push token', () => {
+    expect(resolveAndroidWidgetBootstrapRequest(ticketRoute())).toEqual({
+      callbackUri: 'nanoflow-widget://bootstrap',
+      installationId: '11111111-1111-4111-8111-111111111111',
+      deviceId: '22222222-2222-4222-8222-222222222222',
+      deviceSecret: null,
+      clientVersion: 'android-widget/0.1.3',
+      instanceId: '33333333-3333-4333-8333-333333333333',
+      hostInstanceId: '42',
+      sizeBucket: '4x2',
+      bootstrapNonce: '44444444-4444-4444-8444-444444444444',
+      pendingPushToken: null,
+      originOwnerUserId: ownerId,
+      bootstrapPhase: 'register',
+      bootstrapTicket: ticket,
+      bootstrapTicketId: ticketId,
+    });
+  });
+
+  it('allows owner-context without a pinned owner', () => {
+    const request = resolveAndroidWidgetBootstrapRequest(ticketRoute({
+      widgetBootstrapPhase: 'owner-context',
+      widgetOriginOwnerUserId: null,
+    }));
+    expect(request?.bootstrapPhase).toBe('owner-context');
+    expect(request?.originOwnerUserId).toBeUndefined();
+    expect(request?.bootstrapTicket).toBe(ticket);
+  });
+
+  it('rejects mixed ticket plus secret or push token', () => {
+    expect(resolveAndroidWidgetBootstrapRequest(ticketRoute({ widgetDeviceSecret: 'legacy-secret' }))).toBeNull();
+    expect(resolveAndroidWidgetBootstrapRequest(ticketRoute({ widgetPendingPushToken: 'push-token' }))).toBeNull();
+  });
+
+  it('rejects incomplete, malformed, and duplicate ticket fields', () => {
+    expect(resolveAndroidWidgetBootstrapRequest(ticketRoute({ widgetBootstrapTicketId: null }))).toBeNull();
+    expect(resolveAndroidWidgetBootstrapRequest(ticketRoute({ widgetBootstrapTicket: null }))).toBeNull();
+    expect(resolveAndroidWidgetBootstrapRequest(ticketRoute({ widgetBootstrapPhase: null }))).toBeNull();
+    expect(resolveAndroidWidgetBootstrapRequest(ticketRoute({ widgetBootstrapTicketId: 'ABCDEF12-3456-4789-8ABC-DEF123456789' }))).toBeNull();
+    expect(resolveAndroidWidgetBootstrapRequest(ticketRoute({ widgetDeviceId: 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA' }))).toBeNull();
+    expect(resolveAndroidWidgetBootstrapRequest(ticketRoute({ widgetBootstrapTicket: 'v1.bad.bad' }))).toBeNull();
+    expect(resolveAndroidWidgetBootstrapRequest(`${ticketRoute()}&widgetBootstrapTicket=${encodeURIComponent(ticket)}`)).toBeNull();
+  });
+
+  it('normalizes the persisted ticket request without changing its identity', () => {
+    const request = resolveAndroidWidgetBootstrapRequest(ticketRoute());
+    expect(normalizeAndroidWidgetBootstrapRequest({ ...request })).toEqual(request);
+    expect(normalizeAndroidWidgetBootstrapRequest({
+      ...request,
+      deviceSecret: 'legacy-secret',
+    })).toBeNull();
+  });
+});

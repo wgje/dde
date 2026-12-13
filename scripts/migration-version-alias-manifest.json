@@ -1271,7 +1271,33 @@
     "ledgerContentMd5": "0c457de21d935aef8354882a3c8b4a10",
     "productionWrites": 0
   },
-  "pendingLocalMigrations": [],
+  "pendingLocalMigrations": [
+    {
+      "version": "20261213010000",
+      "name": "attachment_restore_hold_release",
+      "reason": "Restores owner-scoped digest-CAS release for durable attachment holds; must be applied before clients consume the new release contract."
+    },
+    {
+      "version": "20261213020000",
+      "name": "widget_register_owner_history_generation",
+      "reason": "Adds owner-scoped Widget instance history and generation; required before owner-context and ticket Edge deployment."
+    },
+    {
+      "version": "20261213030000",
+      "name": "widget_rotate_receipts",
+      "reason": "Adds idempotent Widget rotate receipts and depends on owner-history generation."
+    },
+    {
+      "version": "20261213040000",
+      "name": "widget_summary_dock_completion_filter",
+      "reason": "Aligns summary dock completed-task exclusion with the client projection in the same release."
+    },
+    {
+      "version": "20261213050000",
+      "name": "widget_bootstrap_tickets",
+      "reason": "Adds expiring single-use bootstrap tickets with device snapshot fences after owner-history and rotate receipts."
+    }
+  ],
   "selectedDecember7ForwardDeployment": {
     "evidence": "docs/audits/2026-12-07-selected-production-receipt.json",
     "sourceGitSha": "300040f7fbf62358c702b382fde182a392cf9256",

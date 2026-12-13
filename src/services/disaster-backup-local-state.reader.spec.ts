@@ -451,6 +451,38 @@ describe('DisasterBackupLocalStateReader', () => {
     }));
   });
 
+  it('keeps unverified legacy cleanup bytes out of owner backups while retaining their count', async () => {
+    const snapshotPendingCleanups = vi.fn().mockResolvedValue({
+      schemaVersion: 1,
+      ownerUserId: 'user-1',
+      nextSequence: 2,
+      records: [{
+        ownerUserId: 'user-1',
+        path: 'user-1/project-1/task-1/object.png',
+        operationId: 'cleanup-operation-1',
+        createdAt: '2026-12-08T00:00:00.000Z',
+        updatedAt: '2026-12-08T00:01:00.000Z',
+        sequence: 1,
+        attemptCount: 0,
+        bucketName: 'attachments',
+      }],
+      legacyRecords: [{ storageKey: 'legacy-key', raw: { ownerUserId: 'other-owner', bytes: 'foreign' } }],
+      readWindow: { startedAt: '2026-12-08T00:00:00.000Z', finishedAt: '2026-12-08T00:01:00.000Z' },
+    });
+    const state = await createReader({
+      attachmentCleanupOutbox: { snapshotPendingCleanups } as never,
+    }).readLocalState('user-1', new Set(['project-1']));
+    expect(state.attachmentCleanupOutbox).toEqual([
+      expect.objectContaining({ source: 'cleanup-outbox', ownerUserId: 'user-1' }),
+    ]);
+    expect(JSON.stringify(state.attachmentCleanupOutbox)).not.toContain('other-owner');
+    expect(state.attachmentCleanupMetadata).toMatchObject({
+      ownerUserId: 'user-1',
+      recordCount: 1,
+      legacyEvidenceCount: 1,
+    });
+  });
+
   describe('project cursor export integrity', () => {
     it.each([
       ['scope', createProjectCursorRecord({ scope: 'task' })],

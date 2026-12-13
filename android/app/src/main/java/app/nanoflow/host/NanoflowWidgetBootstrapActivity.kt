@@ -41,6 +41,8 @@ class NanoflowWidgetBootstrapActivity : Activity() {
       is NanoflowWidgetBootstrapOutcome.Completed -> {
         if (outcome.accepted) {
           handleAcceptedBootstrap()
+        } else if (outcome.ownerSelected && outcome.appWidgetId != null) {
+          relaunchOwnerContinuation(outcome.appWidgetId)
         } else {
           showBootstrapToast(R.string.nanoflow_widget_bootstrap_failed_toast)
           finish()
@@ -59,6 +61,18 @@ class NanoflowWidgetBootstrapActivity : Activity() {
         finish()
       }
     }
+  }
+
+  private fun relaunchOwnerContinuation(appWidgetId: Int) {
+    // Owner selected: continue into the register phase with the new instance UUID.
+    startActivity(
+      NanoflowTwaLauncherActivity.intentForWidget(
+        applicationContext,
+        appWidgetId,
+        NanoFlowLaunchIntent.OPEN_WORKSPACE,
+      ),
+    )
+    finish()
   }
 
   private fun handleAcceptedBootstrap() {

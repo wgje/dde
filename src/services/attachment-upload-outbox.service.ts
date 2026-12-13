@@ -158,6 +158,24 @@ export class AttachmentUploadOutboxService {
         === buildAttachmentReplayPayloadSignature(payload);
   }
 
+  /**
+   * Read-only count for release gating. Never hydrates blobs, repairs storage or
+   * touches another owner's records.
+   */
+  async countPendingUploads(ownerUserId: string): Promise<number> {
+    if (!this.isNonEmptyString(ownerUserId)) return 0;
+    const keys = new Set<string>();
+    for (const [storageKey, candidate] of await this.loadStoredEntries()) {
+      if (!this.isOwnerScopedStoredRecord(candidate)) continue;
+      if (typeof storageKey !== 'string' || storageKey !== this.getStorageKey(candidate)) continue;
+      if (candidate.ownerUserId === ownerUserId) keys.add(storageKey);
+    }
+    for (const record of this.loadAllFallbackRecords(false)) {
+      if (record.ownerUserId === ownerUserId) keys.add(this.getStorageKey(record));
+    }
+    return keys.size;
+  }
+
   async listPendingUploads(
     ownerUserId: string,
     options: AttachmentUploadReadOptions = {},

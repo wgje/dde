@@ -7,12 +7,48 @@ const WIDGET_BINDING_OUTBOX_STORE_NAME = 'operations';
 
 export type WidgetBindingOutboxOperationType = 'revoke-all';
 
+/**
+ * Why a queued command is no longer allowed to execute.
+ * A reconciled command is preserved verbatim (operationId/createdAt/updatedAt) and
+ * never resent; it exists for export, inspection and explanation.
+ */
+export type WidgetBindingOutboxReconciliationReason =
+  | 'owner-mismatch'
+  | 'session-fence-mismatch'
+  | 'legacy-owner-unknown'
+  | 'identity-fence-unavailable'
+  | 'owner-changed-during-invoke';
+
+export interface WidgetBindingOutboxReconciliation {
+  reason: WidgetBindingOutboxReconciliationReason;
+  detectedAt: string;
+  /** Identity observed at the moment the mismatch was detected (never a token). */
+  observedOwnerUserId: string | null;
+  observedIdentityFence: string | null;
+}
+
+/** Owner boundary captured when the command is enqueued. */
+export interface WidgetBindingOutboxCommandIdentity {
+  ownerUserId: string;
+  /** sha256 digest of the auth session identity; the raw JWT is never stored. */
+  identityFence: string;
+  fenceCapturedAt: string;
+}
+
 export interface WidgetBindingOutboxOperation {
   operationId: string;
   type: WidgetBindingOutboxOperationType;
   createdAt: string;
   updatedAt: string;
   attemptCount: number;
+  /** Absent on legacy records written before owner fencing. */
+  ownerUserId?: string;
+  identityFence?: string;
+  fenceCapturedAt?: string;
+  /** Present once the command is quarantined; bars any further execution. */
+  reconciliation?: WidgetBindingOutboxReconciliation;
+  /** Set when the remote call returned success but the command could not be acked. */
+  remoteRevokedAt?: string;
 }
 
 export interface WidgetBindingOutboxStoreOptions {
@@ -36,7 +72,12 @@ export class WidgetBindingOutboxStore {
     this.dbProvider = options?.dbProvider ?? (() => this.openDefaultDb());
   }
 
-  async enqueueRevokeAll(): Promise<WidgetBindingOutboxOperation> {
+  /**
+   * Enqueue one revoke-all command bound to an explicit owner identity.
+   * Deduplicates only against another executable command for the SAME owner and
+   * SAME session fence, so a legacy/quarantined record is never rewritten.
+   */
+  async enqueueRevokeAll(identity: WidgetBindingOutboxCommandIdentity): Promise<WidgetBindingOutboxOperation> {
     const db = await this.requireDb();
 
     return new Promise((resolve, reject) => {
@@ -47,7 +88,11 @@ export class WidgetBindingOutboxStore {
 
       getAllRequest.onsuccess = () => {
         const existing = (getAllRequest.result as WidgetBindingOutboxOperation[])
-          .find(item => item.type === 'revoke-all');
+          .find(item => item.type === 'revoke-all'
+            && item.reconciliation === undefined
+            && item.remoteRevokedAt === undefined
+            && item.ownerUserId === identity.ownerUserId
+            && item.identityFence === identity.identityFence);
         if (existing) {
           operation = existing;
           return;
@@ -60,6 +105,9 @@ export class WidgetBindingOutboxStore {
           createdAt: now,
           updatedAt: now,
           attemptCount: 0,
+          ownerUserId: identity.ownerUserId,
+          identityFence: identity.identityFence,
+          fenceCapturedAt: identity.fenceCapturedAt,
         };
         const addRequest = store.add(operation);
         addRequest.onerror = () => reject(addRequest.error);
@@ -77,6 +125,7 @@ export class WidgetBindingOutboxStore {
     });
   }
 
+  /** All records, including quarantined ones: inspection / export surface. */
   async readPending(): Promise<WidgetBindingOutboxOperation[]> {
     const db = await this.dbProvider();
     if (!db) {
@@ -97,7 +146,20 @@ export class WidgetBindingOutboxStore {
     });
   }
 
-  /** 记录一次失败尝试：递增 attemptCount 并刷新 updatedAt，供永久失败封顶判断使用 */
+  /** Persist a caller-built record verbatim (used for unidentified/quarantined intents). */
+  async put(operation: WidgetBindingOutboxOperation): Promise<void> {
+    const db = await this.requireDb();
+
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(this.storeName, 'readwrite');
+      const request = tx.objectStore(this.storeName).put(operation);
+      request.onerror = () => reject(request.error);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? request.error);
+      tx.onabort = () => reject(tx.error ?? request.error);
+    });
+  }
+  /** Record one failed execution attempt: increments attemptCount and updatedAt. */
   async markAttempt(operationId: string): Promise<void> {
     const db = await this.dbProvider();
     if (!db) {
@@ -123,6 +185,49 @@ export class WidgetBindingOutboxStore {
       };
       request.onerror = () => reject(request.error);
       tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error ?? request.error);
+    });
+  }
+
+  /**
+   * Quarantine a command without executing it again.
+   * operationId, createdAt, updatedAt and every payload field stay untouched;
+   * only the reconciliation block (and optional remote-revoked evidence) is added.
+   */
+  async markReconciliation(
+    operationId: string,
+    reconciliation: WidgetBindingOutboxReconciliation,
+    options: { remoteRevokedAt?: string } = {},
+  ): Promise<boolean> {
+    const db = await this.dbProvider();
+    if (!db) {
+      return false;
+    }
+
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(this.storeName, 'readwrite');
+      const store = tx.objectStore(this.storeName);
+      const request = store.get(operationId);
+      let updated = false;
+
+      request.onsuccess = () => {
+        const operation = request.result as WidgetBindingOutboxOperation | undefined;
+        if (!operation) {
+          return;
+        }
+
+        store.put({
+          ...operation,
+          reconciliation: operation.reconciliation ?? reconciliation,
+          ...(options.remoteRevokedAt && !operation.remoteRevokedAt
+            ? { remoteRevokedAt: options.remoteRevokedAt }
+            : {}),
+        });
+        updated = true;
+      };
+      request.onerror = () => reject(request.error);
+      tx.oncomplete = () => resolve(updated);
       tx.onerror = () => reject(tx.error);
       tx.onabort = () => reject(tx.error ?? request.error);
     });

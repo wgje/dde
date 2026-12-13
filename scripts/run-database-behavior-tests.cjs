@@ -17,7 +17,51 @@ const DATABASE = 'sandbox';
 const SCRATCH_ROOT = '/tmp/codex-db-behavior';
 const LABEL_MANAGED = 'codex.postgres-sandbox.managed';
 const LABEL_SANDBOX_ID = 'codex.postgres-sandbox.id';
-const DEFAULT_EXPECT_COUNT = 25;
+// Frozen set equality: a renamed, missing or extra SQL behaviour test is a
+// refusal, never an implicit re-baseline of the runner.
+const BEHAVIOR_TEST_FILES = Object.freeze([
+  'active-project-connection-guard.sql',
+  'attachment-cleanup-recovery.sql',
+  'attachment-restore-hold-release.sql',
+  'blackbox-owner-lifecycle-policy.sql',
+  'bounded-maintenance.sql',
+  'cleanup-dispatch-correlation.sql',
+  'connection-identity-pre-request-private-hook.sql',
+  'connection-tombstone-insert-guard.sql',
+  'database-chain-access-matrix.sql',
+  'fresh-optional-rls-event-hook.sql',
+  'graph-integrity-delete-baseline.sql',
+  'internal-rpc-acl-retirement.sql',
+  'offline-command-retry.sql',
+  'offline-command-tombstone-receipt.sql',
+  'owner-deleted-project-tombstone-read.sql',
+  'read-surface-acl-convergence-preconditions.sql',
+  'read-surface-acl-convergence.sql',
+  'replay-identity.sql',
+  'routine-completion-identity-regression.sql',
+  'storage-policy-access-matrix.sql',
+  'sync-command-domain-tombstone-admission.sql',
+  'sync-command-projection-tombstone-parity.sql',
+  'task-active-project-guard.sql',
+  'task-content-type-guard.sql',
+  'task-delete-connection-cascade.sql',
+  'task-delete-input-bound.sql',
+  'task-mutation-semantic.sql',
+  'task-structure-claim-retention.sql',
+  'task-structure-claim-write-fences.sql',
+  'trigger-helper-acl.sql',
+  'vault-helper-owner-only.sql',
+  'widget-bootstrap-tickets.test.sql',
+  'widget-focus-receipt-generation.sql',
+  'widget-notify-bounded-devices.sql',
+  'widget-register-atomic-generation.sql',
+  'widget-register-owner-history-generation.sql',
+  'widget-rollout-compatibility.test.sql',
+  'widget-rotate-receipts.sql',
+  'widget-summary-completed-dock.sql',
+  'widget-uninstall-settlement.sql',
+]);
+const DEFAULT_EXPECT_COUNT = BEHAVIOR_TEST_FILES.length;
 const DEFAULT_TIMEOUT_MS = 120000;
 const DEFAULT_STATEMENT_TIMEOUT_MS = 90000;
 const MAX_CAPTURE_CHARS = 4000;
@@ -293,6 +337,10 @@ function runCli(argv, deps = {}) {
   const files = enumeration.files || [];
   if (enumeration.error) addRefusal('ENUMERATION_FAILED', enumeration.error);
   else if (files.length !== expectedCount) addRefusal('ENUMERATION_MISMATCH', `expected ${expectedCount} SQL tests, found ${files.length}`);
+  else if (expectedCount === DEFAULT_EXPECT_COUNT && files.some((file, index) => file.name !== BEHAVIOR_TEST_FILES[index])) {
+    const firstMismatch = files.findIndex((file, index) => file.name !== BEHAVIOR_TEST_FILES[index]);
+    addRefusal('ENUMERATION_MISMATCH', `SQL test set drifted from the frozen manifest at ${files[firstMismatch]?.name || 'end'}`);
+  }
 
   let initSha256 = null;
   const initPath = path.join(repoRoot, INIT_REL);
@@ -494,6 +542,7 @@ module.exports = {
   isContained,
   psqlArgs,
   dockerRunArgs,
+  BEHAVIOR_TEST_FILES,
   DEFAULT_EXPECT_COUNT,
   DATABASE,
   SCRATCH_ROOT,

@@ -546,6 +546,14 @@
         "widget": "demo-workspace",
         "state": "default"
       }
+    },
+    "app-settings-modal-attachment-hold": {
+      "test": "src/app/dev-preview/demo-attachment-hold-preview.component.spec.ts",
+      "scenario": {
+        "widget": "attachment-hold",
+        "state": "review"
+      },
+      "entry": "src/app/dev-preview/demo-attachment-hold-preview.component.ts"
     }
   }
 }

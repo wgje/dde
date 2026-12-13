@@ -797,12 +797,66 @@ function compareExcludedNativeFunctionEndpoints(left, right) {
     || String(left.nativeName).localeCompare(String(right.nativeName));
 }
 
+const MAX_NATIVE_FUNCTION_ANNOTATION_LINES = 20;
+const NATIVE_FUNCTION_DECLARATION_PATTERN = /^[ \t]*(?:(?:override|suspend|public|private|protected|internal|open|abstract|final|operator|infix|tailrec|inline|external)\s+)*fun\s+(?:<[^>\n]+>\s*)?(`[^`\r\n]+`|[A-Za-z_][\w]*)\s*/;
+const KOTLIN_LEADING_ANNOTATION_PATTERN = /^[ \t]*@[A-Za-z_][\w]*(?::[A-Za-z_][\w]*)?(?:\([^()]*\))?[ \t]*/;
+
+function stripLeadingKotlinAnnotations(lineText) {
+  let text = lineText;
+  for (;;) {
+    const stripped = text.replace(KOTLIN_LEADING_ANNOTATION_PATTERN, '');
+    if (stripped === text) return text;
+    text = stripped;
+  }
+}
+
+function nativeFunctionNameOnLine(source, lineNumber) {
+  const lineOffset = offsetAtLine(source, lineNumber);
+  if (lineOffset >= source.length) return '';
+  const lineText = source.slice(lineOffset, readLineEndOffset(source, lineOffset));
+  const match = NATIVE_FUNCTION_DECLARATION_PATTERN.exec(stripLeadingKotlinAnnotations(lineText));
+  return match?.[1] ?? '';
+}
+
+function annotationParenDepthAfterLine(depth, lineText) {
+  let next = depth;
+  for (const char of lineText) {
+    if (char === '(') next += 1;
+    else if (char === ')') next = Math.max(0, next - 1);
+  }
+  return next;
+}
+
+function nativeFunctionNameAtDeclaration(source, startLine) {
+  const direct = nativeFunctionNameOnLine(source, startLine);
+  if (direct) return direct;
+  let parenDepth = 0;
+  let sawAnnotation = false;
+  for (let offset = 0; offset < MAX_NATIVE_FUNCTION_ANNOTATION_LINES; offset += 1) {
+    const lineNumber = startLine + offset;
+    const lineOffset = offsetAtLine(source, lineNumber);
+    if (lineOffset >= source.length) return '';
+    const lineText = source.slice(lineOffset, readLineEndOffset(source, lineOffset));
+    if (parenDepth > 0) {
+      parenDepth = annotationParenDepthAfterLine(parenDepth, lineText);
+      continue;
+    }
+    const trimmed = lineText.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('@')) {
+      sawAnnotation = true;
+      parenDepth = annotationParenDepthAfterLine(0, lineText);
+      continue;
+    }
+    if (!sawAnnotation) return '';
+    return nativeFunctionNameOnLine(source, lineNumber);
+  }
+  return '';
+}
+
 function assertNativeFunctionSourceIdentity(source, file, startLine, nativeName) {
   const maskedSource = maskAndroidKotlinNonCode(source);
-  const lineOffset = offsetAtLine(maskedSource, startLine);
-  const lineText = maskedSource.slice(lineOffset, readLineEndOffset(maskedSource, lineOffset));
-  const match = /^[ \t]*(?:(?:suspend|public|private|protected|internal|open|abstract|final|operator|infix|tailrec|inline|external)\s+)*fun\s+(?:<[^>\n]+>\s*)?([A-Za-z_][\w]*)\s*/.exec(lineText);
-  const sourceName = match?.[1] ?? '';
+  const sourceName = nativeFunctionNameAtDeclaration(maskedSource, startLine);
   if (!sourceName || sourceName !== nativeName) {
     fail('native-function-identity-mismatch', 'Native Android function does not map back to its indexed source line', {
       file,

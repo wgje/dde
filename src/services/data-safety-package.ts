@@ -84,6 +84,45 @@ export interface DataSafetyLocalStateSnapshot {
   taskTombstones: unknown;
   connectionTombstones: unknown;
   offlineSnapshots?: DataSafetyOfflineSnapshotMirrors | null;
+  /** Owner-scoped cleanup intents; inspect-only, never automatically replayed on restore. */
+  attachmentCleanupOutbox?: DataSafetyAttachmentCleanupEntry[];
+  /** Explicit cleanup-outbox read metadata. Kept even when the owner has zero records. */
+  attachmentCleanupMetadata?: DataSafetyAttachmentCleanupMetadata;
+}
+
+export interface DataSafetyAttachmentCleanupRecordEntry extends UnknownRecord {
+  source: 'cleanup-outbox';
+  ownerUserId: string;
+  path: string;
+  operationId: string;
+  createdAt: string;
+  updatedAt: string;
+  attemptCount: number;
+  sequence?: number;
+  lastError?: string;
+  bucketName?: string;
+}
+
+/** Raw legacy evidence. The querying owner is not proof of the entry owner. */
+export interface DataSafetyAttachmentCleanupLegacyEntry extends UnknownRecord {
+  source: 'unverified-legacy';
+  queryOwnerUserId: string;
+  ownerUserId: null;
+  storageKey: unknown;
+  raw: unknown;
+}
+
+export type DataSafetyAttachmentCleanupEntry =
+  | DataSafetyAttachmentCleanupRecordEntry
+  | DataSafetyAttachmentCleanupLegacyEntry;
+
+export interface DataSafetyAttachmentCleanupMetadata extends UnknownRecord {
+  schemaVersion: 1;
+  ownerUserId: string;
+  nextSequence: number | null;
+  recordCount: number;
+  legacyEvidenceCount: number;
+  readWindow: { startedAt: string; finishedAt: string };
 }
 
 export interface DataSafetySyncStateSnapshot extends UnknownRecord {

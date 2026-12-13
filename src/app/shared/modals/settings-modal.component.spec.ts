@@ -405,6 +405,28 @@ describe('SettingsModalComponent', () => {
     expect(loadFile).toHaveBeenCalledWith(file, [project]);
   });
 
+  it('routes the real transfer device-original action into the parent service handler without downloading', async () => {
+    const handleDeviceOriginal = vi.spyOn(component.localBackupUI, 'handleDownloadDeviceLocalOriginal')
+      .mockResolvedValue(undefined);
+    const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockImplementation(() => 'blob:not-used');
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    fixture.detectChanges();
+
+    const transfer = fixture.debugElement.query(By.css('app-settings-modal-transfer'));
+    const button = transfer.nativeElement.querySelector(
+      '[data-testid="settings-device-local-original-export"]',
+    ) as HTMLButtonElement | null;
+    expect(button).toBeTruthy();
+
+    button!.click();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(handleDeviceOriginal).toHaveBeenCalledTimes(1);
+    expect(createObjectURL).not.toHaveBeenCalled();
+    expect(click).not.toHaveBeenCalled();
+  });
+
   it('should route a full BackupData file selected through ordinary import into safe restore', async () => {
     const project = createProject('project-1', []);
     fixture.componentRef.setInput('projects', [project]);

@@ -27,6 +27,8 @@ import type { TaskStructureKeepChildrenRpcPayload, TaskStructureKeepChildrenRest
 import { Injectable, inject, computed, signal } from '@angular/core';
 import { LoggerService } from './logger.service';
 import { SupabaseClientService } from './supabase-client.service';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import type { Database } from '../types/supabase';
 import { environment } from '../environments/environment';
 import type { Task, Connection, BlackBoxEntry, Project, UserPreferences } from '../models';
 import type { FocusSessionRecord, RoutineCompletionMutation, RoutineTask } from '../models/parking-dock';
@@ -176,6 +178,25 @@ interface SyncRpcEnvironmentSlice {
   deploymentTarget?: string;
   sentryRelease?: string;
   canonicalOrigin?: string;
+}
+
+/** Minimal identity + payload contract for the owner-pinned attachment-restore hold RPCs. */
+export interface PinnedAttachmentRestoreHoldParams {
+  ownerUserId: string;
+  runId: string;
+  pageSize: number;
+  cursor: string | null;
+  tasks: readonly unknown[];
+  isCurrent: () => boolean;
+}
+
+/** Explicit release request for one durable attachment-restore hold run. */
+export interface PinnedAttachmentRestoreHoldReleaseParams {
+  ownerUserId: string;
+  runId: string;
+  expectedDigest: string;
+  mode: 'published' | 'abandoned' | 'settled';
+  isCurrent: () => boolean;
 }
 
 export type ConnectionIdentityRolloutMode = 'legacy' | 'dual' | 'hard';
@@ -665,6 +686,119 @@ export class SyncRpcClientService {
       protocol_version: this.clientProtocolVersion(),
       ...this.buildAuditFields(),
     });
+  }
+
+  /**
+   * Owner-pinned acquire for the attachment-restore durable hold.
+   *
+   * Authorization is resolved once from the shared client, cross-checked against the
+   * caller's owner, and pinned onto this single PostgREST request. isCurrent is
+   * evaluated before any dispatch, after client resolution, and after the session
+   * read; a failed check dispatches nothing.
+   */
+  async acquireAttachmentRestoreHoldPinned(params: PinnedAttachmentRestoreHoldParams): Promise<unknown> {
+    return await this.invokePinnedHoldRpc('acquire', params);
+  }
+
+  /** Owner-pinned bounded page read for the attachment-restore durable hold. */
+  async readAttachmentRestoreHoldPinned(params: PinnedAttachmentRestoreHoldParams): Promise<unknown> {
+    return await this.invokePinnedHoldRpc('read', params);
+  }
+
+  /**
+   * Owner-pinned digest-CAS release for the attachment-restore durable hold.
+   * The server verifies the exact cumulative hold-set digest; the client never
+   * re-derives or relaxes it. A failed fence check dispatches nothing.
+   */
+  async releaseAttachmentRestoreHoldPinned(params: PinnedAttachmentRestoreHoldReleaseParams): Promise<unknown> {
+    const dispatch = () => {
+      if (!params.isCurrent()) throw new Error('attachment restore hold identity changed');
+    };
+    dispatch();
+    const client = await this.supabase.clientAsync();
+    dispatch();
+    if (!client) throw new Error('supabase unavailable');
+    const session = await this.readPinnedHoldSession(client, params.ownerUserId);
+    dispatch();
+    const builder = client.rpc('release_attachment_restore_hold', {
+      p_owner_id: params.ownerUserId,
+      p_restore_run_id: params.runId,
+      p_expected_digest: params.expectedDigest,
+      p_mode: params.mode,
+    });
+    const { data, error } = await builder.setHeader('Authorization', 'Bearer ' + session.access_token);
+    dispatch();
+    if (error) throw error;
+    return data;
+  }
+
+  private async invokePinnedHoldRpc(
+    kind: 'acquire' | 'read',
+    params: PinnedAttachmentRestoreHoldParams,
+  ): Promise<unknown> {
+    const dispatch = () => {
+      if (!params.isCurrent()) throw new Error('attachment restore hold identity changed');
+    };
+    dispatch();
+    if (kind === 'acquire') return await this.callPinnedHoldAcquire(params, dispatch);
+    return await this.callPinnedHoldRead(params, dispatch);
+  }
+
+  private async readPinnedHoldSession(
+    client: SupabaseClient<Database>,
+    ownerUserId: string,
+  ): Promise<{ access_token: string; user: { id: string } }> {
+    const { data, error } = await client.auth.getSession();
+    if (error) throw error;
+    const session = data.session;
+    if (!session?.access_token || !session.user?.id) {
+      throw new Error('attachment restore hold session unavailable');
+    }
+    if (session.user.id !== ownerUserId) {
+      throw new Error('attachment restore hold owner mismatch');
+    }
+    return { access_token: session.access_token, user: { id: session.user.id } };
+  }
+
+  private async callPinnedHoldAcquire(
+    params: PinnedAttachmentRestoreHoldParams,
+    dispatch: () => void,
+  ): Promise<unknown> {
+    const client = await this.supabase.clientAsync();
+    dispatch();
+    if (!client) throw new Error('supabase unavailable');
+    const session = await this.readPinnedHoldSession(client, params.ownerUserId);
+    dispatch();
+    const builder = client.rpc('acquire_attachment_restore_hold', {
+      p_owner_id: params.ownerUserId,
+      p_restore_run_id: params.runId,
+      p_tasks: params.tasks as never,
+    });
+    const { data, error } = await builder.setHeader('Authorization', 'Bearer ' + session.access_token);
+    dispatch();
+    if (error) throw error;
+    return data;
+  }
+
+  private async callPinnedHoldRead(
+    params: PinnedAttachmentRestoreHoldParams,
+    dispatch: () => void,
+  ): Promise<unknown> {
+    const client = await this.supabase.clientAsync();
+    dispatch();
+    if (!client) throw new Error('supabase unavailable');
+    const session = await this.readPinnedHoldSession(client, params.ownerUserId);
+    dispatch();
+    const builder = client.rpc('read_attachment_restore_hold', {
+      p_owner_id: params.ownerUserId,
+      p_restore_run_id: params.runId,
+      p_page_size: params.pageSize,
+      p_cursor: params.cursor,
+    });
+    const { data, error } = await builder.setHeader('Authorization', 'Bearer ' + session.access_token);
+    dispatch();
+    if (error) throw error;
+    return data;
   }
 
   /** Owner-scoped connection identity capability; read-only and side-effect free. */

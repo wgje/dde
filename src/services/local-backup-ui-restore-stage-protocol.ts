@@ -122,6 +122,11 @@ export async function runLocalBackupUiRestoreStageProtocol(
     await runtime.finalize('completed');
     return { status: 'completed', stageResults };
   } catch (error) {
+    // Data has already passed final readback. Keep its journal for forward
+    // finalization; an evidence/storage error must not roll it back.
+    if (runtime.marker().state === 'completed' && runtime.marker().phase === 'finalizing') {
+      return blockedResult(error, isOwnershipLost(error), 'completed', stageResults);
+    }
     if (isOwnershipLost(error)) {
       return blockedResult(error, true, 'partial', stageResults);
     }
@@ -266,6 +271,9 @@ async function rollbackStages(
     return { status: 'rolled-back', error: originalError, stageResults };
   } catch (rollbackError) {
     const ownershipLost = isOwnershipLost(rollbackError);
+    if (runtime.marker().state === 'rolled-back' && runtime.marker().phase === 'finalizing') {
+      return blockedResult(rollbackError, ownershipLost, 'rolled-back', stageResults);
+    }
     if (!ownershipLost) await recordRollbackFailure(runtime, rollbackError).catch(() => undefined);
     return blockedResult(rollbackError, ownershipLost, 'partial', stageResults);
   }
