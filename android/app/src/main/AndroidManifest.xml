@@ -113,11 +113,18 @@
             android:taskAffinity=""
             android:theme="@style/Theme.NanoFlow.WidgetAction" />
 
+        <!--
+            安全边界：本 receiver 同时承接系统 AppWidget 生命周期广播，以及 App 自己创建的
+            PendingIntent 广播（gate/tab/focus/refresh）。导出但无权限时，任意第三方应用都可
+            显式发送 ACTION_CLICK_ITEM，借本 App 已鉴权的 widget token 触发写入。
+            BIND_APPWIDGET 仅放行系统/Launcher 与组件所属 UID 自身；普通第三方应用无法获得。
+        -->
         <receiver
             android:name="app.nanoflow.host.NanoflowWidgetReceiver"
             android:enabled="true"
             android:exported="true"
-            android:label="@string/nanoflow_widget_label">
+            android:label="@string/nanoflow_widget_label"
+            android:permission="android.permission.BIND_APPWIDGET">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
             </intent-filter>

@@ -7,6 +7,7 @@ import { SpeechToTextService } from '../../services/speech-to-text.service';
 import { BlackBoxService } from '../../services/black-box.service';
 import { ToastService } from '../../services/toast.service';
 import { LoggerService } from '../../services/logger.service';
+import { FullRecoveryDownloadService } from '../../services/full-recovery-download.service';
 @Injectable()
 class FocusShellMemory {
  readonly active=signal(true);readonly completed=signal(false);readonly message=signal('');
@@ -16,9 +17,16 @@ class FocusShellMemory {
  markAsRead=()=>this.message.set('虚拟想法已标记已读');markAsCompleted=()=>{this.active.set(false);this.completed.set(true);this.message.set('虚拟想法已完成');};
  notifyAnimationStarted=()=>{};onEnteringComplete=()=>{};onHeaveReadComplete=()=>{};onHeavyDropComplete=()=>{};onSettlingComplete=()=>{};
 }
+/** Memory-only exporter: counts clicks and toggles the public signal; no files, storage or network. */
+@Injectable()
+export class FocusShellRecoveryExportStub {
+ readonly exporting=signal(false);calls=0;
+ async export():Promise<void>{this.calls+=1;this.exporting.set(true);await Promise.resolve();this.exporting.set(false);}
+}
 @Component({selector:'app-demo-focus-shell-preview',standalone:true,changeDetection:ChangeDetectionStrategy.OnPush,
- imports:[FocusSessionTriggerComponent,GateOverlayComponent],providers:[FocusShellMemory,
- {provide:GateService,useExisting:FocusShellMemory},{provide:StrataService,useValue:{layers:()=>[{date:'2026-11-26'},{date:'2026-11-25'}]}},
+ imports:[FocusSessionTriggerComponent,GateOverlayComponent],providers:[FocusShellMemory,FocusShellRecoveryExportStub,
+ {provide:GateService,useExisting:FocusShellMemory},{provide:FullRecoveryDownloadService,useExisting:FocusShellRecoveryExportStub},
+ {provide:StrataService,useValue:{layers:()=>[{date:'2026-11-26'},{date:'2026-11-25'}]}},
  {provide:SpeechToTextService,useFactory:()=>({isRecording:signal(false),isTranscribing:signal(false),isSupported:()=>false,cancelRecording:()=>{}})},
  {provide:BlackBoxService,useValue:{createDurably:async()=>({ok:true})}},
  {provide:ToastService,useValue:{success:()=>{},error:()=>{}}},{provide:LoggerService,useValue:{debug:()=>{},info:()=>{},warn:()=>{},error:()=>{}}}],
@@ -28,7 +36,11 @@ class FocusShellMemory {
  </section>`,styles:[`:host{display:block}.focus-shell-preview{position:relative;transform:translateZ(0);min-height:900px;overflow:hidden;border-radius:16px;background:#09090b;color:#f8fafc;padding:16px}.result{position:relative;z-index:10000}`],
 })
 export class DemoFocusShellPreviewComponent implements OnChanges{
- @Input() state='gate-overlay';readonly memory=inject(FocusShellMemory);
- ngOnChanges():void{this.memory.active.set(this.state!=='gate-complete');this.memory.completed.set(this.state==='gate-complete');}
+ @Input() state='gate-overlay';readonly memory=inject(FocusShellMemory);readonly recoveryExport=inject(FocusShellRecoveryExportStub);
+ ngOnChanges():void{
+  this.memory.active.set(this.state!=='gate-complete');
+  this.memory.completed.set(this.state==='gate-complete');
+  if(this.state==='gate-recovery-export-result')this.memory.message.set('恢复包已导出（预览不写入文件）');
+ }
  toggle():void{this.memory.message.set(this.memory.message() ? '已退出虚拟专注模式' : '已进入虚拟专注模式');}
 }

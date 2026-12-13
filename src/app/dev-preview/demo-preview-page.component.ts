@@ -24,12 +24,13 @@ import { DemoDockEntryPreviewComponent } from './demo-dock-entry-preview.compone
 import { DemoDockFocusPreviewComponent } from './demo-dock-focus-preview.component';
 import { DemoTaskPreviewComponent } from './demo-task-preview.component';
 import { DemoPreviewSurfacesComponent } from './demo-preview-surfaces.component';
+import { DemoStartupHintOverlayPreviewComponent } from './demo-startup-hint-overlay-preview.component';
 import { resolveDemoPreviewScenario } from './demo-preview-registry';
 
 /** Deliberately does not inject workspace/auth/sync/persistence services. */
 @Component({
   selector: 'app-demo-preview-page', standalone: true,
-  imports: [DemoWorkspacePreviewComponent, DemoTextViewPreviewComponent, DemoSidebarPreviewComponent, DemoTextFiltersPreviewComponent, DemoTextLayoutPreviewComponent, DemoQueueRestorePreviewComponent, DemoTaskArchivePreviewComponent, DemoDockEntryPreviewComponent, DemoDockFocusPreviewComponent, DemoFlowPanelsPreviewComponent, DemoFeedbackPreviewComponent, DemoFocusShellPreviewComponent, DemoFlowControlsPreviewComponent, DemoTextListsPreviewComponent, DemoControlsPreviewComponent, DemoKnowledgePreviewComponent, DemoDesktopDockPreviewComponent, DemoTaskTreePreviewComponent, DemoBlackBoxPreviewComponent, DemoFlowPreviewComponent, DemoFocusDecisionPreviewComponent, DemoDashboardPreviewComponent, DemoDockPreviewComponent, DemoTaskPreviewComponent, DemoPreviewSurfacesComponent],
+  imports: [DemoStartupHintOverlayPreviewComponent, DemoWorkspacePreviewComponent, DemoTextViewPreviewComponent, DemoSidebarPreviewComponent, DemoTextFiltersPreviewComponent, DemoTextLayoutPreviewComponent, DemoQueueRestorePreviewComponent, DemoTaskArchivePreviewComponent, DemoDockEntryPreviewComponent, DemoDockFocusPreviewComponent, DemoFlowPanelsPreviewComponent, DemoFeedbackPreviewComponent, DemoFocusShellPreviewComponent, DemoFlowControlsPreviewComponent, DemoTextListsPreviewComponent, DemoControlsPreviewComponent, DemoKnowledgePreviewComponent, DemoDesktopDockPreviewComponent, DemoTaskTreePreviewComponent, DemoBlackBoxPreviewComponent, DemoFlowPreviewComponent, DemoFocusDecisionPreviewComponent, DemoDashboardPreviewComponent, DemoDockPreviewComponent, DemoTaskPreviewComponent, DemoPreviewSurfacesComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <main data-testid="dev-preview-page" [attr.data-widget]="widget()">
@@ -50,6 +51,7 @@ import { resolveDemoPreviewScenario } from './demo-preview-registry';
           @case ('flow-controls') { <app-demo-flow-controls-preview [state]="state()" /> }
           @case ('text-lists') { <app-demo-text-lists-preview [state]="state()" /> }
           @case ('feedback') { <app-demo-feedback-preview [state]="state()" /> }
+          @case ('startup-hint') { <app-demo-startup-hint-overlay-preview [state]="state()" /> }
                   @case ('focus-shell') { <app-demo-focus-shell-preview [state]="state()" /> }
                   @case ('flow-panels') { <app-demo-flow-panels-preview [state]="state()" /> }
                   @case ('controls') { <app-demo-controls-preview [state]="state()" /> }

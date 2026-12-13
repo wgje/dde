@@ -43,6 +43,7 @@ describe('offline-sync-command-replay-processor', () => {
     const coordinator = new OfflineSyncCommandCoordinator({ store });
     const candidate = command('op-domain-error', 'task.update');
     await coordinator.commitEnvelope(candidate, { id: 'entity-op-domain-error', content: 'offline' });
+    const updateReplayResult = vi.spyOn(store, 'updateReplayResult');
     const processor = new OfflineSyncCommandReplayProcessor({
       store,
       ownerUserId: 'owner-replay',
@@ -65,6 +66,67 @@ describe('offline-sync-command-replay-processor', () => {
       reason: 'remote-replay-not-applied:domain-apply-error',
       raw: expect.objectContaining({ command: candidate }),
     }));
+    expect(updateReplayResult).toHaveBeenCalledWith(expect.objectContaining({
+      status: 'rejected',
+      expectedStatus: 'pending',
+      quarantineEvidence: expect.objectContaining({
+        reason: 'remote-replay-not-applied:domain-apply-error',
+        key: 'owner-replay:quarantine:replay:op-domain-error',
+      }),
+    }));
+  });
+
+  it('keeps a remotely rejected command pending when its quarantine evidence cannot be committed', async () => {
+    const store = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: 'replay-processor-atomic-reject-failure' });
+    const coordinator = new OfflineSyncCommandCoordinator({ store });
+    const candidate = command('op-domain-error-atomic', 'task.update');
+    await coordinator.commitEnvelope(candidate, { id: 'entity-op-domain-error-atomic', content: 'offline' });
+    const updateReplayResult = store.updateReplayResult.bind(store);
+    vi.spyOn(store, 'updateReplayResult').mockImplementation(async update => {
+      if (update.quarantineEvidence) throw new Error('quarantine write failed');
+      return updateReplayResult(update);
+    });
+    const separateQuarantine = vi.spyOn(store, 'quarantine');
+    const processor = new OfflineSyncCommandReplayProcessor({
+      store,
+      ownerUserId: 'owner-replay',
+      handler: handler(),
+      replayOptions: { commands: { 'task.update': vi.fn().mockResolvedValue({
+        success: false,
+        decision: 'domain-rejected',
+        rawResponse: { applied: false },
+      }) } },
+    });
+
+    await expect(processor.drain()).resolves.toEqual({ attempted: 1, acked: 0, rejected: 0, unknown: 0, unsupported: 0 });
+    const exported = await store.exportOwner<OfflineSyncCommandEnvelope, unknown>('owner-replay');
+    expect(exported.commands[0]).toMatchObject({ status: 'pending' });
+    expect(exported.quarantine).toEqual([]);
+    expect(separateQuarantine).not.toHaveBeenCalled();
+  });
+
+  it('keeps an unsupported command pending and does not write quarantine separately when atomic persistence fails', async () => {
+    const store = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: 'replay-processor-atomic-unsupported-failure' });
+    const coordinator = new OfflineSyncCommandCoordinator({ store });
+    const candidate = command('op-pref-atomic', 'preference.delete');
+    await coordinator.commitEnvelope(candidate, { id: 'entity-op-pref-atomic' });
+    const updateReplayResult = store.updateReplayResult.bind(store);
+    vi.spyOn(store, 'updateReplayResult').mockImplementation(async update => {
+      if (update.quarantineEvidence) throw new Error('quarantine write failed');
+      return updateReplayResult(update);
+    });
+    const separateQuarantine = vi.spyOn(store, 'quarantine');
+    const processor = new OfflineSyncCommandReplayProcessor({
+      store,
+      ownerUserId: 'owner-replay',
+      handler: handler(),
+    });
+
+    await expect(processor.drain()).resolves.toEqual({ attempted: 1, acked: 0, rejected: 0, unknown: 0, unsupported: 0 });
+    expect(separateQuarantine).not.toHaveBeenCalled();
+    const exported = await store.exportOwner<OfflineSyncCommandEnvelope, unknown>('owner-replay');
+    expect(exported.commands[0]).toMatchObject({ status: 'pending' });
+    expect(exported.quarantine).toEqual([]);
   });
 
   it.each(['pending', 'unknown'] as const)('exports and restores a %s stale no-op without acknowledging or changing command identity', async status => {

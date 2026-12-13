@@ -9,6 +9,7 @@ import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.Flow
 
 internal data class NanoflowWidgetRefreshTrackedEnqueue(
   val requestId: UUID,
@@ -147,29 +148,27 @@ internal object NanoflowWidgetRefreshHandoffProcessCoordinator {
 internal enum class NanoflowWidgetRefreshOutcome { SUCCESS, RETRY }
 
 internal class NanoflowWidgetRefreshOrchestrator(
-  private val refresh: suspend () -> List<NanoflowWidgetAuthoritativeRefreshTicket>,
+  private val refresh: () -> Flow<NanoflowWidgetAuthoritativeRefreshTicket>,
   private val render: suspend (NanoflowWidgetAuthoritativeRefreshTicket) -> Unit,
   private val ensureToken: suspend () -> Unit,
   private val reportFailure: (String, Throwable) -> Unit,
 ) {
   suspend fun run(): NanoflowWidgetRefreshOutcome {
-    val tickets = try {
-      refresh()
+    var retry = false
+    try {
+      refresh().collect { ticket ->
+        try {
+          render(ticket)
+        } catch (error: Throwable) {
+          error.rethrowCancellation()
+          retry = true
+          reportSafely("render", error)
+        }
+      }
     } catch (error: Throwable) {
       error.rethrowCancellation()
       reportSafely("refresh", error)
       return NanoflowWidgetRefreshOutcome.RETRY
-    }
-
-    var retry = false
-    tickets.forEach { ticket ->
-      try {
-        render(ticket)
-      } catch (error: Throwable) {
-        error.rethrowCancellation()
-        retry = true
-        reportSafely("render", error)
-      }
     }
     try {
       ensureToken()

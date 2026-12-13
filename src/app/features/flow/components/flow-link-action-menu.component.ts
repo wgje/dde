@@ -30,13 +30,13 @@ import { resolveFlowLinkActionMenuPosition } from './flow-link-overlay-position.
           <!-- 操作菜单头部 -->
           <div class="px-3 py-1.5 bg-gradient-to-r from-violet-50 to-indigo-50 dark:from-violet-900/30 dark:to-indigo-900/30 border-b border-violet-100 dark:border-violet-800">
             <span class="text-[10px] font-medium text-violet-700 dark:text-violet-300">
-              {{ m.isCrossTree ? '🔗 跨树连接' : '🔀 父子关系' }}
+              {{ m.isCrossTree ? '🔗 关联' : '🔀 父子关系' }}
             </span>
           </div>
           
           <!-- 操作按钮 -->
           <div class="p-2 flex gap-2">
-            <!-- 编辑按钮（仅跨树连接显示） -->
+            <!-- 编辑按钮（仅持久化关联显示） -->
             @if (m.isCrossTree) {
               <button 
                 (click)="edit.emit()"

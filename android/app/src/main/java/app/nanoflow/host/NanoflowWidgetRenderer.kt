@@ -110,6 +110,12 @@ object NanoflowWidgetRenderer {
     renderModeHeader(views, model)
 
     if (useGateLayout) {
+      // Bind unused body explicitly: some launchers do not bubble clicks from
+      // non-interactive collection containers to the RemoteViews root.
+      views.setOnClickPendingIntent(
+        R.id.nano_widget_gate_content_frame,
+        NanoflowWidgetReceiver.primaryActionPendingIntent(context, appWidgetId, model.primaryAction),
+      )
       renderGateCountRing(views, model)
       renderContentList(context, views, appWidgetId, model)
       if (model.isGateMode) {

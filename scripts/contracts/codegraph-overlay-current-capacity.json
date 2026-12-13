@@ -1,0 +1,11 @@
+{
+  "baseSchemaDigest": "10de5b7e89f344a19ef5df869765128aa254e641b2e4b4fac5c9eeef9bf17c58",
+  "schemaDigest": "2607c7f1951baa4b421f8ef2395e799ad00240fbf14ab0902e29d4f59e0cc82e",
+  "schemaLimits": {
+    "artifactBytes": 419430400,
+    "decodedStringBytes": 268435456,
+    "valueTokens": 10000000,
+    "stringTokens": 13000000
+  },
+  "generationBytes": 805306368
+}

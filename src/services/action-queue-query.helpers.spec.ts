@@ -26,7 +26,55 @@ function createAction(
   };
 }
 
+function createStructuralAction(overrides: {
+  envelopeProjectId?: unknown;
+  planProjectId?: unknown;
+} = {}): QueuedAction {
+  return createAction({
+    type: 'delete',
+    payload: {
+      taskId: 'task-1',
+      projectId: overrides.envelopeProjectId,
+      sourceUserId: 'owner-a',
+      structureKeepChildren: {
+        version: 1,
+        kind: 'keep-children',
+        projectId: overrides.planProjectId,
+        deletedTaskId: 'task-1',
+        members: [],
+        connectionIds: [],
+      },
+    } as unknown as TaskPayload,
+  });
+}
+
 describe('action queue query helpers', () => {
+  describe('getPendingActionsForProject', () => {
+    it('covers both observed scopes when the envelope and plan project disagree', () => {
+      const action = createStructuralAction({ envelopeProjectId: 'project-1', planProjectId: 'project-2' });
+
+      expect(actionQueueQueries.getPendingActionsForProject([action], 'project-1')).toEqual([action]);
+      expect(actionQueueQueries.getPendingActionsForProject([action], 'project-2')).toEqual([action]);
+      expect(actionQueueQueries.getPendingActionsForProject([action], 'project-3')).toEqual([]);
+    });
+
+    it('uses the plan scope when the envelope project identity is unusable', () => {
+      for (const envelopeProjectId of [undefined, null, '', '   ', 42]) {
+        const action = createStructuralAction({ envelopeProjectId, planProjectId: 'project-2' });
+
+        expect(actionQueueQueries.getPendingActionsForProject([action], 'project-2')).toEqual([action]);
+        expect(actionQueueQueries.getPendingActionsForProject([action], 'project-1')).toEqual([]);
+      }
+    });
+
+    it('keeps non-structural task filtering on the envelope project', () => {
+      const action = createAction();
+
+      expect(actionQueueQueries.getPendingActionsForProject([action], 'project-1')).toEqual([action]);
+      expect(actionQueueQueries.getPendingActionsForProject([action], 'project-2')).toEqual([]);
+    });
+  });
+
   describe('hasUnscopedPendingProjectWrite', () => {
     const hasUnscopedPendingProjectWrite = (
       actionQueueQueries as unknown as {
@@ -48,6 +96,23 @@ describe('action queue query helpers', () => {
       expect(hasUnscopedPendingProjectWrite?.([taskWithoutProjectId])).toBe(true);
       expect(hasUnscopedPendingProjectWrite?.([connectionWithoutProjectId])).toBe(true);
       expect(hasUnscopedPendingProjectWrite?.([validTask])).toBe(false);
+    });
+
+    it('treats structural actions as scoped when either envelope or plan project is valid', () => {
+      expect(hasUnscopedPendingProjectWrite?.([
+        createStructuralAction({ envelopeProjectId: undefined, planProjectId: 'project-1' }),
+      ])).toBe(false);
+      expect(hasUnscopedPendingProjectWrite?.([
+        createStructuralAction({ envelopeProjectId: 'project-1', planProjectId: 'project-2' }),
+      ])).toBe(false);
+    });
+
+    it('flags structural actions with no valid project identity as unscoped', () => {
+      for (const projectId of [undefined, null, '', '   ', 42]) {
+        expect(hasUnscopedPendingProjectWrite?.([
+          createStructuralAction({ envelopeProjectId: projectId, planProjectId: projectId }),
+        ])).toBe(true);
+      }
     });
   });
 

@@ -59,6 +59,25 @@ describe('action-queue-owner-storage-failed-settlement.helpers', () => {
     expect(updated.errorType).toBe('deferred');
   });
 
+  it('defers database transaction conflicts at the retry limit without changing operation identity', () => {
+    const action = createAction({ retryCount: LOCAL_QUEUE_CONFIG.MAX_RETRIES });
+    const settlement = createFailedActionSettlement(action, {
+      code: '40001',
+      message: 'task_structure_project_lock_busy',
+    });
+
+    const [updated] = buildFailedActionRetryQueue([action], action.id, settlement);
+
+    expect(settlement.shouldDeadLetter).toBe(false);
+    expect(updated).toEqual(expect.objectContaining({
+      id: action.id,
+      operationId: action.operationId,
+      retryCount: LOCAL_QUEUE_CONFIG.MAX_RETRIES,
+      errorType: 'deferred',
+      syncState: 'retry_scheduled',
+    }));
+  });
+
   it('marks retry-budget failures for dead-letter settlement', () => {
     const action = createAction({
       retryCount: LOCAL_QUEUE_CONFIG.MAX_RETRIES,

@@ -46,3 +46,20 @@ NanoFlow 早期通过大量增量迁移逐步完善数据库对象（RLS、索�
 - 改了表/RLS/RPC/触发器/索引/视图 → 必须同步更新 `scripts/init-supabase.sql` + `npm run db:types`
 - 活跃迁移文件请在 `supabase/migrations/` 根目录管理，不要放进 archive
 - Archive 内的文件已全部整合进 `init-supabase.sql`，**不要对新项目重新执行**
+
+## 2026-12-13 退役索引证据归档批次
+
+以下 8 个纯索引退役迁移已归档到 `20261213-retired-index-provenance/`，原始字节与 SHA-256 均保留：
+
+- `20260728000400_sync_write_quarantine_user_reason_unused_index_retirement.sql`
+- `20260728000500_widget_request_rate_limits_blocked_until_unused_index_retirement.sql`
+- `20260728000600_widget_devices_expires_at_unused_index_retirement.sql`
+- `20260728000700_sync_operation_log_payload_digest_unused_index_retirement.sql`
+- `20260728000800_sync_operation_log_entity_created_unused_index_retirement.sql`
+- `20260728000900_task_change_audit_archive_project_unused_index_retirement.sql`
+- `20260728001000_task_change_audit_archive_task_unused_index_retirement.sql`
+- `20260728001100_task_change_audit_archive_owner_unused_index_retirement.sql`
+
+归档依据：每个源文件只包含索引形状校验与一条 `DROP INDEX IF EXISTS`，没有 ACL 或数据写入；`scripts/init-supabase.sql` 中对应索引均为先建后删的净退役；已应用迁移 `20261124030832_legacy_index_redundancy_retirement_apply.sql` 的文件 SHA-256 `9759081af013d19d57b8b307ed0d7927109a5c482db3cd241b32686883e86e6c` 与账本 `joined_lf_sha256` 一致，并包含全部 8 条同名 drop；当前生产目录只读核对这 8 个索引均为 0 行。
+
+归档后这些文件不再作为待应用迁移扫描；不要对新项目重新执行。批次回执见 `docs/audits/2026-12-13-retired-index-archive-readback.json`。

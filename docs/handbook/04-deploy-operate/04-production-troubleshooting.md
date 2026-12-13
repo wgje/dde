@@ -516,6 +516,10 @@ source_paths:
 
 若启动 trace 已出现 `app.bootstrap_complete` 与 `user_session.snapshot_prehydrate`（或 `user_session.offline_snapshot_prehydrate`），但没有工作区 handoff，应检查首次路由是否被守卫取消，不要直接归因于缓存。项目守卫需要在同步快照预填充确认初始身份后捕获异步会话上下文。空身份到已验证快照身份的同代初始化可继续；预填充中的账号或代次切换，以及后续等待中的切换仍必须拒绝。使用 `src/services/guards/project.guard.spec.ts` 回归冷启动和隔离场景，不要靠清除本地存储或移除恢复围栏绕过。
 
+### 发布后关联列表读取失败
+
+在数据库确认 `public.connections.relation_kind` 已就位，再检查 API 是否已刷新 schema 缓存。仅恢复任务无法同步时，核对 `sync_restore_task_only_v1` 和认证角色权限，并按队列中的操作 ID 检查回执。保留原队列记录以便重试和排查。
+
 ## 下一步
 
 小地图定位与缩放改动可在开发构建的 `/#/dev-preview/flow/overview-dense` 验证；

@@ -1,0 +1,68 @@
+{
+  "device": "a472af56",
+  "androidUser": 0,
+  "sourceBaseline": "136cee46900a66537b6f90186dd1aa642ff6d04e",
+  "sourceState": "WORKTREE_CANDIDATE",
+  "apkSha256": "B945F62011B77FB2A2790E1A15224E7688B59546D2B32773987F9435C2D854A4",
+  "installResult": "Success",
+  "nativeTests": {
+    "suites": 37,
+    "tests": 280,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0
+  },
+  "physicalObservations": [
+    {
+      "foreground": "  ResumedActivity: ActivityRecord{137681927 u0 com.android.chrome/org.chromium.chrome.browser.customtabs.CustomTabActivity t2097}",
+      "point": [
+        600,
+        600
+      ],
+      "target": "blank",
+      "utc": "2026-12-12T15:42:57.4398301Z"
+    },
+    {
+      "foreground": "  ResumedActivity: ActivityRecord{137681927 u0 com.android.chrome/org.chromium.chrome.browser.customtabs.CustomTabActivity t2097}",
+      "point": [
+        700,
+        150
+      ],
+      "target": "header",
+      "utc": "2026-12-12T15:43:00.9052801Z"
+    },
+    {
+      "foreground": "  ResumedActivity: ActivityRecord{137681927 u0 com.android.chrome/org.chromium.chrome.browser.customtabs.CustomTabActivity t2097}",
+      "point": [
+        700,
+        300
+      ],
+      "target": "card",
+      "utc": "2026-12-12T15:43:04.4552180Z"
+    }
+  ],
+  "video": {
+    "path": "D:/Tools/artemis-local/widget-launch-B945F620/gate-clicks.mp4",
+    "codec": "h264",
+    "width": 1280,
+    "height": 852,
+    "frames": 329,
+    "seconds": 20.401867
+  },
+  "preservedWidgetIds": [
+    326,
+    327,
+    328,
+    329,
+    330,
+    331
+  ],
+  "productionProof": false,
+  "remaining": [
+    "fullLifecycle",
+    "offlineMutationOnExactApk",
+    "phoneAdaptation",
+    "crossDeviceLatency",
+    "apkDistribution"
+  ]
+}

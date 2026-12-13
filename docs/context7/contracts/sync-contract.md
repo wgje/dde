@@ -180,3 +180,11 @@ Every success-shaped offline ingest status requires command identity and nested 
 Project delete requires a finite matching `base_updated_at`; missing/invalid inputs produce durable rejects. Tombstoned tasks accept only the FK-required parent detach after physical deletion, with other business fields unchanged. Audit, export and restore preserve original IDs and task content.
 
 Public behavioral seams are the SQL files under `supabase/tests/database`, the real two-session `scripts/tests/db-chain-concurrency.py`, and ActionQueue reconciliation integration specs. Synthetic evidence remains distinct from production application and authenticated readback.
+
+## Connection semantics and task-only recovery
+
+`connections.relation_kind` carries `reference` or `dependency`. Existing null and legacy missing values are read as unknown. Old writers that omit the field or send an explicit null preserve previously saved semantics. Offline domain application maps camelCase connection fields to the RPC payload at the call boundary, retaining the persisted envelope, operation ID and digest.
+
+After a keep-children deletion, restoring the original structure requires a matching owner/project operation manifest and the expected member revisions. A task-only restore uses a separate durable queue intent and RPC. Its binding includes the original operation, project, deleted root, deletion instant and manifest digest. Queue acknowledgement requires a matching terminal response. If a concurrent full restore settles the operation, replay reads the owner-scoped manifest again to confirm settlement. The task-only RPC restores the root to the unassigned lane and preserves descendants, task content and the saved connection deletion state.
+
+The three migrations must run in version order before clients start selecting `relation_kind` or submitting `sync_restore_task_only_v1`. Rehearse both reviewed dispatcher bodies and run the connection identity, offline replay and recovery SQL tests before applying a selected production migration.

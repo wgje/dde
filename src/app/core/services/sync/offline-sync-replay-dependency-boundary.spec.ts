@@ -3,6 +3,7 @@ import { IDBFactory } from 'fake-indexeddb';
 import { IndexedDbOfflineCommandStore } from '../../../../services/sync/offline-command-store';
 import { OfflineSyncCommandCoordinator } from '../../../../services/sync/offline-sync-command-coordinator';
 import { createOfflineSyncCommand, type OfflineSyncCommandEnvelope } from '../../../../services/sync/offline-sync-command-envelope';
+import { OfflineSyncReplayDependencyFrontier } from './offline-sync-replay-dependency-frontier';
 import { OfflineSyncCommandReplayProcessor } from './offline-sync-command-replay-processor';
 import type { RetryOperationHandler } from './retry-queue.types';
 
@@ -43,6 +44,19 @@ describe('actual replay processor dependency boundary', () => {
     await processor.drain();
     expect(dispatch).not.toHaveBeenCalled();
     expect((await store.listCommands<OfflineSyncCommandEnvelope>('dependency-owner', 'pending')).map(x => x.operationId)).toContain('child');
+  });
+  it('retains historical outer rejections as valid evidence without dispatching them or their dependents', async () => {
+    const { store, add } = setup();
+    await add('parent', [], 100);
+    await add('child', ['parent'], 200);
+    const records = await store.listCommands<OfflineSyncCommandEnvelope>('dependency-owner');
+    const frontier = new OfflineSyncReplayDependencyFrontier({
+      ownerUserId: 'dependency-owner',
+      records: records.map(record => record.operationId === 'parent' ? { ...record, status: 'rejected' } : record),
+    });
+
+    expect(frontier.invalidRecords).toEqual([]);
+    expect(frontier.takeReady()).toBeNull();
   });
   it('uses actual parent ACK instead of timestamp order to release a child', async () => {
     const { dispatch, processor, add } = setup();

@@ -1,0 +1,22 @@
+{
+  "source": "mcp__supabase__execute_sql",
+  "capturedAtUtc": "2026-12-12T15:43:39.022988+00:00",
+  "projectRef": "fkhihclpghmmtbbywvoj",
+  "sourceGitSha": "f679e9e10599b8a9abfc0cf9c278cc70ff4ad5c7",
+  "sourcePath": "supabase/migrations/20261212093854_task_structure_parking_null_semantics.sql",
+  "sourceCommittedInGitSha": true,
+  "sourceFileState": "COMMITTED_EXACT_BYTES",
+  "sourceByteLength": 5551,
+  "sourceSha256": "15058d7ceac945ade77de231b5ec4dab69214439ec81458e09d96ec48062590b",
+  "remoteVersion": "20261212093854",
+  "remoteName": "task_structure_parking_null_semantics",
+  "statementCount": 1,
+  "statementBytes": 5551,
+  "statementMd5": "540f9549da17dbd5c88631eda72f3b06",
+  "statementSha256": "15058d7ceac945ade77de231b5ec4dab69214439ec81458e09d96ec48062590b",
+  "exactSourceByteMatch": true,
+  "historicalReceipt": "2026-12-12-production-ledger-task-parking-null-readback.json",
+  "productionWrites": 0,
+  "productionProof": false,
+  "releaseGate": "PRODUCTION_GATE_HOLD"
+}

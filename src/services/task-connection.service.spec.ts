@@ -197,7 +197,7 @@ describe('TaskConnectionService', () => {
     expect(activeProject.connections).toHaveLength(0);
   });
 
-  it('addCrossTreeConnection 不应创建与 parentId 重复的非法连接', async () => {
+  it('addCrossTreeConnection 允许与 parentId 端点重合的独立业务关联', async () => {
     activeProject = createProject();
     activeProject.tasks = activeProject.tasks.map(task => (
       task.id === 'task-2'
@@ -205,10 +205,16 @@ describe('TaskConnectionService', () => {
         : task
     ));
 
-    const saved = await service.addCrossTreeConnection('task-1', 'task-2');
+    const saved = await service.addCrossTreeConnection('task-1', 'task-2', 'reference');
 
-    expect(saved).toBe(false);
-    expect(activeProject.connections).toHaveLength(0);
+    expect(saved).toBe(true);
+    expect(activeProject.connections).toHaveLength(1);
+    expect(activeProject.connections[0]).toMatchObject({
+      source: 'task-1',
+      target: 'task-2',
+      relationKind: 'reference',
+    });
+    expect(activeProject.tasks.find(task => task.id === 'task-2')?.parentId).toBe('task-1');
   });
 
   it('addCrossTreeConnection 在持久化阶段端点失效时返回 false 且零变更', async () => {
@@ -355,6 +361,55 @@ describe('TaskConnectionService', () => {
       updatedAt: expect.any(String),
     }));
     expect(activeProject.connections[0].updatedAt).not.toBe(BASE_CONNECTION_UPDATED_AT);
+  });
+
+  it('updateConnectionContent 显式关联类型时按关系 ID 写入 relationKind', async () => {
+    activeProject = createProject([
+      {
+        id: 'conn-1',
+        source: 'task-1',
+        target: 'task-2',
+        title: 'Old',
+        description: 'Old description',
+        updatedAt: BASE_CONNECTION_UPDATED_AT,
+      },
+    ]);
+
+    const saved = await service.updateConnectionContent(
+      'task-1', 'task-2', 'Old', 'Old description', 'conn-1', 'dependency',
+    );
+
+    expect(saved).toBe(true);
+    expect(activeProject.connections[0]).toMatchObject({ relationKind: 'dependency' });
+  });
+
+  it('refuses classification without a connection ID even when the endpoints are unique', async () => {
+    const connection = { id: 'conn-1', source: 'task-1', target: 'task-2', title: 'Existing' };
+    activeProject = createProject([connection]);
+
+    await expect(service.updateConnectionContent(
+      'task-1', 'task-2', 'Existing', '', undefined, 'dependency',
+    )).resolves.toBe(false);
+    expect(recorder.recordAndUpdateDurably).not.toHaveBeenCalled();
+    expect(activeProject.connections[0]).toBe(connection);
+  });
+
+  it('updateConnectionContent 未显式分类时保留 legacy undefined，不自动推断', async () => {
+    activeProject = createProject([
+      {
+        id: 'conn-1',
+        source: 'task-1',
+        target: 'task-2',
+        title: 'Old',
+        description: 'Old description',
+        updatedAt: BASE_CONNECTION_UPDATED_AT,
+      },
+    ]);
+
+    const saved = await service.updateConnectionContent('task-1', 'task-2', 'New', 'New description', 'conn-1');
+
+    expect(saved).toBe(true);
+    expect(activeProject.connections[0].relationKind).toBeUndefined();
   });
 
   it('updateConnectionContent 默认入口本地持久化失败时不提交 UI 内容变更', async () => {

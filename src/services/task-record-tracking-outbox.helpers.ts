@@ -1,5 +1,5 @@
 import type { Connection, Project, Task } from '../models';
-import type { EnqueueParams } from './action-queue.types';
+import type { EnqueueParams, TaskStructureTaskOnlyRestoreBinding } from './action-queue.types';
 import type { TaskWriteIntent } from './sync-rpc-client.service';
 import { TRACKED_CONNECTION_FIELDS, TRACKED_TASK_FIELDS } from './task-record-tracking-fields';
 import {
@@ -26,6 +26,7 @@ export interface CollectTaskRecordTrackingOutboxActionsInput {
   sourceUserId: string | null | undefined;
   logger: TaskRecordOutboxLogger;
   structureRestore?: TaskStructureRestorePlan;
+  structureTaskOnlyRestore?: TaskStructureTaskOnlyRestoreBinding;
 }
 
 export interface HasTaskRecordTrackingOutboxMutationsInput {
@@ -47,9 +48,10 @@ export function collectTaskRecordTrackingOutboxActions({
   sourceUserId,
   logger,
   structureRestore,
+  structureTaskOnlyRestore,
 }: CollectTaskRecordTrackingOutboxActionsInput): EnqueueParams[] {
   const structural = collectStructuralOutboxActions(
-    project, beforeTaskMap, beforeConnectionMap, sourceUserId, logger, structureRestore,
+    project, beforeTaskMap, beforeConnectionMap, sourceUserId, logger, structureRestore, structureTaskOnlyRestore,
   );
   const ordinary = [
     ...collectTaskOutboxActions(project, beforeTaskMap, sourceUserId, logger),
@@ -71,6 +73,7 @@ function collectStructuralOutboxActions(
   sourceUserId: string | null | undefined,
   logger: TaskRecordOutboxLogger,
   structureRestore?: TaskStructureRestorePlan,
+  structureTaskOnlyRestore?: TaskStructureTaskOnlyRestoreBinding,
 ): StructuralOutboxResult {
   const beforeProject: Project = {
     ...project,
@@ -114,6 +117,36 @@ function collectStructuralOutboxActions(
           sourceUserId: sourceUserId ?? undefined,
           baseUpdatedAt: beforeTask.updatedAt,
           structureKeepChildren: plan,
+        },
+      });
+      continue;
+    }
+
+    const explicitTaskOnly = structureTaskOnlyRestore
+      && !!beforeTask.deletedAt && !task.deletedAt
+      && sameUuidIdentity(structureTaskOnlyRestore.deletedTaskId, task.id)
+      && beforeTask.deletedAt === structureTaskOnlyRestore.expectedDeletedAt
+      && (!beforeReceipt || sameUuidIdentity(beforeReceipt.operationId, structureTaskOnlyRestore.operationId))
+      ? structureTaskOnlyRestore
+      : null;
+
+    if (structureTaskOnlyRestore && beforeTask.deletedAt && !task.deletedAt && !explicitTaskOnly) {
+      throw new Error('task-only restore binding does not match the local lifecycle');
+    }
+
+    if (explicitTaskOnly) {
+      if (project.syncSource === 'local-only') continue;
+      coveredTaskIds.add(task.id);
+      actions.push({
+        type: 'update',
+        entityType: 'task',
+        entityId: task.id,
+        payload: {
+          task,
+          projectId: project.id,
+          sourceUserId: sourceUserId ?? undefined,
+          writeIntent: 'task_soft_delete',
+          structureTaskOnlyRestore: explicitTaskOnly,
         },
       });
       continue;

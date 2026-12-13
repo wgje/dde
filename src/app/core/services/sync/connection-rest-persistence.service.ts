@@ -87,6 +87,7 @@ export class ConnectionRestPersistenceService {
     description: string | null;
     deleted_at: string | null;
     identity_version?: 1 | 2;
+    relation_kind?: 'dependency' | 'reference';
   } {
     return {
       id: connection.id,
@@ -97,6 +98,7 @@ export class ConnectionRestPersistenceService {
       description: connection.description || null,
       deleted_at: connection.deletedAt || null,
       ...(connection.identityVersion === undefined ? {} : { identity_version: connection.identityVersion }),
+      ...(connection.relationKind === undefined ? {} : { relation_kind: connection.relationKind }),
     };
   }
 

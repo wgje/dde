@@ -1,0 +1,33 @@
+{
+  "source": "mcp__supabase.execute_sql",
+  "projectRef": "fkhihclpghmmtbbywvoj",
+  "capturedAtUtc": "2026-12-12T00:30:37.711918Z",
+  "sourceGitSha": "6427fdca56a5e900d56d67f7b843060b922c3996",
+  "query": "Read-only MCP schema_migrations count, ordered PostgreSQL statement-array MD5 for the whole 247-row ledger and prior 246-row prefix, and one per-statement SHA-256 digest.",
+  "beforeRows": 246,
+  "lastPriorVersion": "20261211223403",
+  "afterRows": 247,
+  "lastVersion": "20261211235341",
+  "prefixLedgerContentMd5": "094602b42b639991bad5221962510a8f",
+  "ledgerContentMd5": "1fd936ea67c9441e8ba57f7555baf6b2",
+  "canonicalRowsSha256": "543528DE2ACFD9ECB25C04C933FB2E30555579DD76CD905592F8E48C0282603D",
+  "productionWrites": 0,
+  "sources": [
+    {
+      "sourceVersion": "20261212213000",
+      "sourcePath": "supabase/migrations/20261212213000_widget_uninstall_settlement.sql",
+      "sourceName": "widget_uninstall_settlement",
+      "sourceSha256": "49A8443A53B1BC62CD8587FFAFDDDB14D3E9818F3E8DA72362DDE14F43EBAB10",
+      "sourceByteLength": 3070,
+      "comparison": "EXACT_BYTES",
+      "remoteVersion": "20261211235341",
+      "remoteName": "widget_uninstall_settlement",
+      "statementMd5": "a3ede69152bc11f85e69138e93b21ae2",
+      "statementCount": 1,
+      "joinedLfSha256": "49a8443a53b1bc62cd8587ffafdddb14d3e9818f3e8da72362dde14f43ebab10",
+      "statementSha256s": [
+        "49a8443a53b1bc62cd8587ffafdddb14d3e9818f3e8da72362dde14f43ebab10"
+      ]
+    }
+  ]
+}

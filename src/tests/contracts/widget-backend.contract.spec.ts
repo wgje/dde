@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
+import { buildSupabaseCorsAllowHeaders } from '../../../supabase/functions/_shared/cors-headers.ts';
 import {
   normalizeSql,
   type SchemaCoverageModule,
@@ -501,6 +502,48 @@ describe('Widget backend foundation contract', () => {
     expect(registerFn).toContain("code: 'INVALID_BINDING_GENERATION'");
     expect(registerFn).toContain(".eq('binding_generation',");
     expect(registerFn).toContain('buildStaleBindingGenerationPayload(');
+  });
+
+  it('widget register rejects unkeyed explicit rotate before any database access', () => {
+    const registerFn = readText('supabase/functions/widget-register/index.ts');
+    const actionParse = registerFn.indexOf("const action: WidgetRegisterAction = body.action ?? 'register'");
+    const rejection = registerFn.indexOf("code: 'WIDGET_ROTATE_OPERATION_REQUIRED'");
+    const rpc = registerFn.indexOf("client.rpc('apply_widget_register_binding'");
+
+    expect(actionParse).toBeGreaterThanOrEqual(0);
+    expect(rejection).toBeGreaterThan(actionParse);
+    expect(rejection).toBeLessThan(rpc);
+    expect(registerFn.slice(rejection - 200, rejection + 200)).toContain("action === 'rotate'");
+    const firstDatabaseAccess = registerFn.indexOf('await loadWidgetCapabilities(client)');
+    expect(firstDatabaseAccess).toBeGreaterThan(rejection);
+    // Implicit renewal for normal register is server-derived and must stay intact.
+    expect(registerFn).toContain("action: needsRotation ? 'rotate' : 'register'");
+    const bindingService = readText('src/services/widget-binding.service.ts');
+    expect(bindingService).toContain("action: 'register'");
+    expect(bindingService).not.toContain("action: 'rotate'");
+  });
+
+  it('preserves the deployed CORS headers used by Web widget registration', () => {
+    const shared = readText('supabase/functions/_shared/widget-common.ts');
+    expect(shared).toContain("'Access-Control-Allow-Headers': buildSupabaseCorsAllowHeaders()");
+    expect(buildSupabaseCorsAllowHeaders().split(', ')).toEqual([
+      'authorization', 'x-client-info', 'apikey', 'content-type',
+      'x-retry-count', 'x-nanoflow-connection-identity',
+    ]);
+  });
+
+  it('register and rotate commit device and instance before issuing a binding token', () => {
+    const source = readText('supabase/functions/widget-register/index.ts');
+    const registration = source.slice(source.indexOf('const needsRotation = tokenNeedsRotation'));
+
+    expect(registration.match(/\.rpc\('apply_widget_register_binding'/g)).toHaveLength(1);
+    expect(registration).toContain('p_observed_device: observedDevice');
+    expect(registration).toContain('p_instance: instancePatch');
+    expect(registration).toContain('result.device_id !== canonicalDeviceId');
+    expect(registration).toContain('result.binding_generation !== bindingGeneration');
+    expect(registration).toContain('result.instance_id !== (instance?.id ?? null)');
+    expect(registration.indexOf("code: 'REGISTER_FAILED'")).toBeLessThan(registration.indexOf('    widgetToken,'));
+    expect(registration).not.toMatch(/\.from\('widget_(?:devices|instances)'\)/);
   });
 
   it('widget edge functions must preserve auth split, binding generation checks, and private no-store responses', () => {

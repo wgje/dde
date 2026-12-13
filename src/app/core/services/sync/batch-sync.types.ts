@@ -5,6 +5,7 @@ import type { TaskWriteIntent } from '../../../../services/sync-rpc-client.servi
 import type { ProjectSavePreparation } from './project-save-plan';
 import type { RetryQueueLastFailure, TaskDeleteBaseUpdatedAtMap } from './retry-queue.types';
 import type { ProjectSaveWritePlan } from '../../../../services/action-queue.types';
+import type { StructuralFenceFootprint } from '../../../../services/project-save-structural-fence';
 
 export type { TaskDeleteBaseUpdatedAtMap } from './retry-queue.types';
 
@@ -58,6 +59,8 @@ export interface ProjectSaveState {
   retryEnqueued: string[];
   projectPushed: boolean;
   taskPurgeSucceeded: boolean;
+  /** 有实体因 pending/in-flight 结构计划被拦下；结果必须保留为未完成。 */
+  structuralFenceBlocked?: boolean;
 }
 
 export interface ProjectSaveRetryTracker {
@@ -76,6 +79,9 @@ export interface ProjectSaveRuntimeContext {
   changes: ProjectChangeSummary;
   pendingTaskIdsToDelete: string[];
   taskDeleteBaseUpdatedAtMap?: TaskDeleteBaseUpdatedAtMap;
+  structuralFence?: StructuralFenceFootprint;
+  /** 执行期重读栅栏；每个真实写入口在异步边界后调用。 */
+  resolveStructuralFence?: () => StructuralFenceFootprint | 'unknown';
   state: ProjectSaveState;
   retryTracker: ProjectSaveRetryTracker;
   isSessionCurrent: () => boolean;
@@ -96,6 +102,8 @@ export interface PreparedProjectSaveBatch {
   tasksToSync: Task[];
   connectionTombstoneIds: Set<string>;
   connectionUpsertIds: Set<string>;
+  blockedTaskIds: string[];
+  blockedConnectionIds: string[];
 }
 
 export interface ConnectionReadiness {

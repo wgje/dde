@@ -342,6 +342,34 @@ describe('ActionQueueEnqueueMutationService', () => {
     expect(mutation.wasEnqueued).toBe(true);
     expect(mutation.nextQueue.map(action => action.id)).toEqual(['structure-delete', 'structure-restore']);
   });
+
+  it('preserves a root-only task recovery after a structural delete', () => {
+    const existing: QueuedAction = {
+      id: 'structure-delete', operationId: 'operation-delete', type: 'delete', entityType: 'task',
+      entityId: 'task-structure',
+      payload: { taskId: 'task-structure', projectId: 'project-structure', structureKeepChildren: {} } as never,
+      timestamp: 1_000, localCommittedAt: 1_000, syncState: 'pending_sync', retryCount: 0,
+    };
+    const action: EnqueueParams = {
+      type: 'update', entityType: 'task', entityId: 'task-structure',
+      payload: {
+        task: { id: 'task-structure' } as never,
+        projectId: 'project-structure',
+        writeIntent: 'task_soft_delete',
+        structureTaskOnlyRestore: {
+          operationId: 'operation-delete', deletedTaskId: 'task-structure',
+          expectedDeletedAt: '2026-12-07T12:00:00.000Z',
+        },
+      },
+    };
+    const queued: QueuedAction = {
+      ...existing, id: 'task-only-restore', operationId: 'operation-restore', type: 'update',
+      payload: action.payload as never, timestamp: 2_000, localCommittedAt: 2_000,
+    };
+    const mutation = service.buildCurrentOwnerEnqueueMutation([existing], action, queued);
+    expect(mutation.wasEnqueued).toBe(true);
+    expect(mutation.nextQueue.map(value => value.id)).toEqual(['structure-delete', 'task-only-restore']);
+  });
 });
 
 function createSupersessionReservation(token: string): RetryQueueSupersessionReservation {

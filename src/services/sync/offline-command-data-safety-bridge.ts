@@ -18,6 +18,10 @@ import {
   OfflineProjectionRecord,
   OfflineAuditRecord,
 } from './offline-command-store';
+import {
+  mergeLegacyRetryReviewItems,
+  type LegacyRetryReviewBackupItem,
+} from '../legacy-retry-review-backup.helpers';
 import type {
   OfflineSyncCommandEnvelope,
   OfflineSyncCommandStatus,
@@ -190,11 +194,25 @@ function mergeLocalState<TProjection>(
   existing: Partial<DataSafetyLocalStateSnapshot> | undefined,
   storeExport: OfflineCommandStoreExport<OfflineSyncCommandEnvelope, TProjection>,
 ): DataSafetyLocalStateSnapshot {
-  const pendingCommands = storeExport.commands.filter(command => isReplayPending(command.status));
-  const retryQueue = [
-    ...(existing?.retryQueue ?? []),
-    ...pendingCommands.map(toRetryQueueItem),
-  ];
+  const terminalRejections = new Map(storeExport.commands
+    .filter(command => command.status === 'rejected')
+    .map(command => [command.operationId, command]));
+  const rejectedRetryEvidence: LegacyRetryReviewBackupItem[] = [];
+  const retryQueue = (existing?.retryQueue ?? []).filter(item => {
+    const rejected = terminalRejections.get(item.operationId);
+    const id = item.data['id'];
+    // A shared operation ID alone does not establish ownership or entity identity.
+    if (!rejected || item.sourceUserId !== rejected.ownerUserId || item.type !== rejected.entityType
+      || typeof id !== 'string' || id !== rejected.entityId) return true;
+    rejectedRetryEvidence.push({
+      item: { ...item, data: { ...item.data, id } },
+      reason: 'offline-command-rejected',
+      quarantinedAt: rejected.updatedAt,
+      ownerUserId: rejected.ownerUserId,
+    });
+    return false;
+  });
+  retryQueue.push(...storeExport.commands.filter(command => isReplayPending(command.status)).map(toRetryQueueItem));
   // Keep the legacy conflict restore contract strict: quarantine and the new
   // command-store evidence are carried in meta/replayLog, not masqueraded as
   // legacy ConflictRecord values.
@@ -203,7 +221,9 @@ function mergeLocalState<TProjection>(
     // Preserve additive recovery/evidence fields; overwrite only the explicitly projected queues.
     ...existing,
     retryQueue,
-    legacyRetryReview: existing?.legacyRetryReview ?? [],
+    legacyRetryReview: rejectedRetryEvidence.length === 0
+      ? existing?.legacyRetryReview ?? []
+      : mergeLegacyRetryReviewItems(existing?.legacyRetryReview ?? [], rejectedRetryEvidence, storeExport.ownerUserId),
     actionQueue: existing?.actionQueue ?? [],
     deadLetters: existing?.deadLetters ?? [],
     conflicts,
@@ -214,7 +234,7 @@ function mergeLocalState<TProjection>(
 }
 
 function isReplayPending(status: OfflineSyncCommandStatus): boolean {
-  return status === 'pending' || status === 'sent' || status === 'unknown' || status === 'rejected';
+  return status === 'pending' || status === 'sent' || status === 'unknown';
 }
 
 function toRetryQueueItem(command: OfflineCommandRecord<OfflineSyncCommandEnvelope>) {
@@ -239,10 +259,10 @@ function buildCommandReplayEntries(
   commands: readonly OfflineCommandRecord<OfflineSyncCommandEnvelope>[],
 ): DataSafetyReplayEntry[] {
   return commands
-    .filter(command => !isReplayPending(command.command.status))
+    .filter(command => !isReplayPending(command.status))
     .map(command => {
       const envelope = command.command;
-      const status = envelope.remoteResult?.decision ?? envelope.status;
+      const status = envelope.remoteResult?.decision ?? command.status;
       return {
         operationId: envelope.operationId,
         entityType: toDataSafetyEntityType(envelope.entityType),
@@ -257,7 +277,7 @@ function buildCommandReplayEntries(
           decision: envelope.remoteResult?.decision,
           rawResponse: envelope.remoteResult?.rawResponse,
         },
-        lww: toLwwDecision(envelope.status),
+        lww: toLwwDecision(command.status),
         lastSyncTime: { before: null, after: null, advanced: false },
       };
     });

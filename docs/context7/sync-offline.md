@@ -60,7 +60,10 @@ Important concepts:
 - direct project upsert with remote freshness checks
 - tombstone loading and retention
 - RetryQueue for failed writes
+- Recognized PostgreSQL transaction aborts (`40001`, `40P01`, `55P03`) defer ActionQueue and RetryQueue with the original operation identity and retry budget.
 - polling instead of default Realtime
+
+Task structure operations compare `parking_meta` in the captured task state and the stored row. The keep-children and restore RPCs treat SQL `NULL` and JSONB `null` as two representations of an unset value. Other values use exact JSONB equality. The comparison leaves stored metadata and existing receipts intact.
 
 Relevant config:
 
@@ -235,7 +238,11 @@ Local-only projects and the local-mode user return before queue resolution. Miss
 
 Offline command replay is bound to the complete business command identity, not to an operation ID alone. The identity includes the owner, operation/entity identity, command, intent, normalized result patch, logical clock, dependency IDs, field versions, and version baseline; transport/deployment metadata is intentionally excluded. `sync_apply_offline_command` returns `rejected` for a same-owner operation-ID collision with a different identity and `reconciliation-pending` for historical receipts whose identity cannot be proven. The client replay adapter and unknown-outcome owner coordinator must require the same identity before acknowledging a receipt.
 
-`IndexedDbOfflineCommandStore.commitLocalChange` checks an existing operation ID and writes the command, projection, audit, and conflict evidence in one readwrite transaction. Concurrent different-content submissions therefore reject without replacing the prior projection or audit; identical submissions remain idempotent. This preserves Exportable, Restorable, Replayable, and Explainable guarantees.
+`IndexedDbOfflineCommandStore.commitLocalChange` checks an existing operation ID and writes the command, projection, audit, and conflict evidence in one readwrite transaction. Concurrent different-content submissions therefore reject without replacing the prior projection or audit; identical submissions remain idempotent. Once a command reaches `acked`, `rejected`, or `superseded`, the same operation identity cannot be recaptured into a replayable status; terminal evidence is preserved. This preserves Exportable, Restorable, Replayable, and Explainable guarantees.
+
+When the projection and domain-apply capabilities are enabled together, deletion and restoration become visible in the command projection only after a matching successful domain receipt. A failed restore retains the tombstone. A successful restore records its operation version separately from the field clocks, so an older pending edit or delete cannot replay across it. Terminal admission results keep the winning version and previous retry evidence. Dedicated task-only and tree-structure restore RPCs still use their own structure revisions. Joint activation requires reconciling their deletion receipts with the projection lifecycle and verifying concurrent restore and command replay. Existing tombstones with unproven origin require reconciliation evidence. A delayed delete older than the recorded restore version is also ignored when only the projection capability is active. Both dedicated restore RPCs have reproduced a live task with a retained projection tombstone in rollback-only PostgreSQL fixtures. The offline ingress, projection trigger and new admission path use the same entity lock key. The dedicated and legacy paths still need a common locking contract.
+
+Existing IndexedDB rows populated by the projection RPC may contain flat clocks. The local command coordinator converts complete clocks to its internal shape before comparing a mutation. If stored clock evidence is malformed, capture stops before replacing the projection or writing a new command or audit. The original projection remains exportable. The additive owner-scoped projection RPC returns the restore version with the shadow projection. The client records this version even when a restore changed no fields. On older servers the prior read RPC remains usable during rollout.
 
 The forward migrations are `20261128100000_offline_command_receipt_identity.sql` and `20261128090000_atomic_focus_routine_owner_upsert.sql`. Both remain capability/deployment gated; local and remote focused tests are not production deployment proof.
 
@@ -282,3 +289,27 @@ PostgreSQL timestamp/timestamptz resolution is one microsecond (fractional preci
 The delta task/connection dedupe must compare the original updatedAt strings with the same precise comparator used by the project cursor. Only identical IDs are deduplicated. Equivalent instants retain the later input object; missing/malformed timestamp fallback remains the existing contract. Payloads, IDs, content and original timestamp strings are not rewritten. The algorithm remains one pass with one Map entry per ID; it does not introduce an all-pairs scan.
 
 The selected payload and nextCursor must agree even when a newer microsecond record precedes an older one. Advancing the cursor still requires the existing durable merge boundary; this fix adds no acknowledgement, replay, queue mutation or database migration. Export/restore retains original IDs, queues and cursor representation. Regression evidence and production status are tracked separately in `docs/audits/2026-12-07-full-chain-continuation.md`; a local precision fix is not evidence that every conflict or production data path is closed.
+
+## Recovering a task after keeping its children
+
+The recovery plan checks the delete operation receipt and affected structure revisions. When the original structure can no longer be safely restored, **仅恢复任务** returns the parent task to the unassigned lane and preserves the children's current positions. Existing task content and connection records keep their current state. A local-only historical record without a receipt can support task-only recovery when the local project still owns the deleted task. The full local inverse requires the captured counts and witnesses for every changed task and saved relation. A legacy receipt without that evidence can support task-only recovery when the original deleted task still matches. A project copy with remapped IDs retains the source receipt as evidence. Cross-device recovery needs a matching server receipt. The Sync contract describes the queue and server acknowledgements.
+
+The recovery confirmation checks the same operation again before writing. If a connection or task hierarchy changed after review, the trash keeps the task and tells the user what changed so they can reopen the plan. A persistence failure is reported separately. The boolean restore API is still available to existing callers; the trash uses a typed outcome to preserve the reason.
+
+### Owner-tenured projection pull and local reconciliation
+
+The projection pull captures the authenticated owner and local generation. It checks the generation after the response and again inside the same IndexedDB readwrite transaction that checks and installs the projection. Compatibility requests to the legacy projection RPC use the same owner's session for that request; an expired legacy request cannot retry with a different session. Missing legacy restore metadata retains the stored restore frontier. An offline command whose local projection preimage changed rereads it and recomputes the command before writing the command, projection, audit and conflict evidence together. The LocalStorage fallback uses a single synchronous envelope read/check/write in the current tab. IndexedDB, the primary path, provides transaction isolation across connections.
+
+### Concurrent writes during task structure settlement
+
+Keep-children and restore operations protect the tasks and saved connections in their queued write set until settlement. Project mirrors, ordinary entity replays and conflict handoffs check that set before remote writes. A batch can still send unrelated entities. A whole-project conflict handoff waits while any protected member is pending or the owner queue cannot be verified.
+
+A frozen project update waits for authoritative local hydration before reconciling stale structure. The original queued payload and delete baselines remain available for export and inspection. A changed replay payload gets a stable derived operation ID. A stale upsert cannot create a new delete intent.
+
+### Frozen mirror authority and malformed-plan coverage (2026-12-12)
+
+A structural plan must contain the complete supported version, kind, project/root identity, nonempty members with pre/post values, and connection IDs. A malformed or incomplete plan gives unknown coverage: defer all mirrors for that owner/project, retain the original action, and allow unrelated projects to proceed. Do not infer that an empty footprint means no protected dependencies.
+
+A delete-only write without its frozen entity row keeps its original delete direction and CAS baseline. An active hydrated row alone is not evidence to turn that delete into an upsert. For tasks with equal structural revisions and equal structure, newer timestamps can establish authority for content and Dock fields; equal revisions with conflicting structure remain ambiguous. Rebase comparison and derived operation identity cover every serialized task field, including expected/cognitive/wait values and recovery metadata, so changed payloads cannot reuse an old operation key. The original queued action remains exportable and inspectable.
+
+If an invalid structural action stays pending, its project's mirrors intentionally stay deferred. Export the original action and recovery diagnostics, identify its operation/owner/project, and resolve or retry the structural operation through the recovery flow. Do not clear the queue, replace its operation ID, fabricate a baseline, or silently release the fence to make synchronization look successful.

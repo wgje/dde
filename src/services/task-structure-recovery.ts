@@ -91,7 +91,6 @@ export function captureTaskStructureRecoveryReceipt(input: TaskStructureRecovery
     throw new TypeError('structure recovery receipt requires unique task ids');
   }
   const entries: TaskStructureRecoveryTaskEntry[] = [];
-  const changedTaskIds: string[] = [];
 
   for (const taskId of [...beforeById.keys()].sort()) {
     if (taskId === input.deletedTaskId) continue;
@@ -112,14 +111,10 @@ export function captureTaskStructureRecoveryReceipt(input: TaskStructureRecovery
         parkingMeta: jsonField(beforeTask.parkingMeta ?? null, afterTask.parkingMeta ?? null),
       },
     });
-    changedTaskIds.push(taskId);
   }
 
-  const taskIds = [...new Set([
-    input.deletedTaskId,
-    ...changedTaskIds,
-    ...input.connections.flatMap(connection => [connection.source, connection.target]),
-  ])].sort();
+  const expectedIds = collectRecoveryWitnessTaskIds(input.deletedTaskId, entries, input.connections);
+  const taskIds = [...expectedIds].sort();
   const auditUpdatedAt: Record<string, string | null> = {};
   for (const taskId of taskIds) auditUpdatedAt[taskId] = afterById.get(taskId)?.updatedAt ?? null;
 
@@ -137,9 +132,10 @@ export function captureTaskStructureRecoveryReceipt(input: TaskStructureRecovery
     witness: {
       taskIds,
       auditUpdatedAt,
+      changeCounts: { tasks: entries.length, connections: input.connections.length },
       ...(input.postStructureTokens ? {
         postStructureTokens: Object.fromEntries(
-          Object.entries(input.postStructureTokens).filter(([taskId]) => taskIds.includes(taskId)),
+          Object.entries(input.postStructureTokens).filter(([taskId]) => expectedIds.has(taskId)),
         ),
       } : {}),
       ...(input.structuralRevision != null ? { structuralRevision: input.structuralRevision } : {}),
@@ -248,17 +244,20 @@ export function planTaskStructureRecovery(
       return refuse('owner-mismatch', receipt.witness.taskIds);
     }
   }
-  if (receipt.witness.structuralRevision != null) {
+  if (receipt.witness.structuralRevision != null || receipt.witness.importDisposition !== undefined) {
     return refuse('missing-structural-witness', receipt.witness.taskIds);
   }
-  if (!receipt.witness.postStructureTokens
-    || Object.keys(receipt.witness.postStructureTokens).length === 0) {
+  if (!hasCompleteLocalRecoveryWitness(receipt)) {
     return refuse('missing-structural-witness', receipt.witness.taskIds);
   }
 
   const tasksById = indexUnique(project.tasks);
   if (tasksById.size !== project.tasks.length) return refuse('duplicate-task');
-  if (!tasksById.has(receipt.deletedTaskId)) return refuse('missing-task', [receipt.deletedTaskId]);
+  const root = tasksById.get(receipt.deletedTaskId);
+  if (!root) return refuse('missing-task', [receipt.deletedTaskId]);
+  if (!sameStructureRecoveryInstant(root.deletedAt, receipt.createdAt)) {
+    return refuse('stale-structural-change', [receipt.deletedTaskId]);
+  }
 
   const connectionIds = new Set<string>();
   for (const connection of receipt.connections) {
@@ -398,6 +397,35 @@ function canonicalReceiptValue(value: unknown): unknown {
     .sort(([left], [right]) => left.localeCompare(right))
     .map(([key, item]) => [key, canonicalReceiptValue(item)]));
 }
+function collectRecoveryWitnessTaskIds(
+  deletedTaskId: string,
+  entries: readonly TaskStructureRecoveryTaskEntry[],
+  connections: readonly Connection[],
+): Set<string> {
+  const ids = new Set([deletedTaskId]);
+  for (const entry of entries) ids.add(entry.taskId);
+  for (const connection of connections) {
+    ids.add(connection.source);
+    ids.add(connection.target);
+  }
+  return ids;
+}
+
+function hasCompleteLocalRecoveryWitness(receipt: TaskStructureRecoveryReceipt): boolean {
+  const { taskIds, auditUpdatedAt, postStructureTokens, changeCounts } = receipt.witness;
+  if (!postStructureTokens || changeCounts?.tasks !== receipt.tasks.length
+    || changeCounts.connections !== receipt.connections.length) return false;
+
+  const expectedIds = collectRecoveryWitnessTaskIds(receipt.deletedTaskId, receipt.tasks, receipt.connections);
+  const listedIds = new Set(taskIds);
+  if (listedIds.size !== taskIds.length || listedIds.size !== expectedIds.size
+    || Object.keys(postStructureTokens).length !== expectedIds.size
+    || Object.keys(auditUpdatedAt).length !== expectedIds.size) return false;
+
+  return [...expectedIds].every(id => listedIds.has(id)
+    && Object.hasOwn(postStructureTokens, id) && Object.hasOwn(auditUpdatedAt, id));
+}
+
 function indexUnique(tasks: readonly Task[]): Map<string, Task> {
   const result = new Map<string, Task>();
   for (const task of tasks) result.set(task.id, task);
@@ -454,7 +482,8 @@ function sameConnectionIdentityAndBody(left: Connection, right: Connection): boo
     && left.target === right.target
     && (left.title ?? null) === (right.title ?? null)
     && (left.description ?? null) === (right.description ?? null)
-    && (left.identityVersion ?? 1) === (right.identityVersion ?? 1);
+    && (left.identityVersion ?? 1) === (right.identityVersion ?? 1)
+    && (left.relationKind ?? null) === (right.relationKind ?? null);
 }
 
 function isExactConnectionTombstonePostimage(
@@ -464,18 +493,17 @@ function isExactConnectionTombstonePostimage(
 ): boolean {
   if (!sameConnectionIdentityAndBody(local, original) || !local.deletedAt) return false;
   if (original.deletedAt) return false;
-  return sameInstant(local.deletedAt, receiptCreatedAt)
-    || sameInstant(local.updatedAt, receiptCreatedAt);
+  return sameStructureRecoveryInstant(local.deletedAt, receiptCreatedAt)
+    || sameStructureRecoveryInstant(local.updatedAt, receiptCreatedAt);
 }
 
 const TIMESTAMP_FRACTION_PATTERN = /([Tt ]\d{2}:\d{2}:\d{2})\.(\d+)/;
 const MICROSECONDS_PER_MILLISECOND = 1000n;
 
-function sameInstant(left: string | null | undefined, right: string | null | undefined): boolean {
-  if (left === right) return true;
+export function sameStructureRecoveryInstant(left: string | null | undefined, right: string | null | undefined): boolean {
   if (!left || !right) return false;
   const leftMicros = parseTimestampMicros(left);
-  const rightMicros = parseTimestampMicros(right);
+  const rightMicros = left === right ? leftMicros : parseTimestampMicros(right);
   return leftMicros !== null && rightMicros !== null && leftMicros === rightMicros;
 }
 
@@ -561,7 +589,11 @@ function isConnectionRecord(value: unknown): value is Connection {
     if (fieldValue !== undefined && fieldValue !== null && typeof fieldValue !== 'string') return false;
   }
   const deletedAt = connection['deletedAt'];
-  return deletedAt === undefined || deletedAt === null || typeof deletedAt === 'string';
+  if (deletedAt !== undefined && deletedAt !== null && typeof deletedAt !== 'string') return false;
+  const relationKind = connection['relationKind'];
+  return relationKind === undefined
+    || relationKind === 'dependency'
+    || relationKind === 'reference';
 }
 
 export function isTaskStructureRecoveryReceipt(value: unknown): value is TaskStructureRecoveryReceipt {
@@ -576,8 +608,14 @@ export function isTaskStructureRecoveryReceipt(value: unknown): value is TaskStr
   if (typeof receipt.ownerUserId !== 'string' || receipt.ownerUserId.length === 0) return false;
   if (!Number.isInteger(receipt.projectGeneration)) return false;
   if (typeof receipt.witness !== 'object' || receipt.witness === null || !Array.isArray(receipt.witness.taskIds)) return false;
-  const audit = receipt.witness.auditUpdatedAt;
-  if (typeof audit !== 'object' || audit === null || Array.isArray(audit)) return false;
+  const { auditUpdatedAt, changeCounts, importDisposition } = receipt.witness;
+  if (typeof auditUpdatedAt !== 'object' || auditUpdatedAt === null || Array.isArray(auditUpdatedAt)) return false;
+  if (receipt.witness.taskIds.some(id => typeof id !== 'string' || id.length === 0)) return false;
+  if (Object.values(auditUpdatedAt).some(value => value !== null && typeof value !== 'string')) return false;
+  if (changeCounts !== undefined && (!changeCounts
+    || !Number.isInteger(changeCounts.tasks) || changeCounts.tasks < 0
+    || !Number.isInteger(changeCounts.connections) || changeCounts.connections < 0)) return false;
+  if (importDisposition !== undefined && importDisposition !== 'identity-remapped') return false;
   if (receipt.witness.postStructureTokens !== undefined) {
     if (!receipt.witness.postStructureTokens || typeof receipt.witness.postStructureTokens !== 'object'
       || Array.isArray(receipt.witness.postStructureTokens)) return false;

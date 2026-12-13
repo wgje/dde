@@ -1,5 +1,6 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.93.2';
 
+import { buildSupabaseCorsAllowHeaders } from './cors-headers.ts';
 import { normalizeWidgetLimitNumber } from './widget-normalization.ts';
 
 export type Json =
@@ -668,7 +669,7 @@ export function getCorsHeaders(
 
   return {
     'Access-Control-Allow-Origin': isAllowed ? origin! : ALLOWED_ORIGINS[0],
-    'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+    'Access-Control-Allow-Headers': buildSupabaseCorsAllowHeaders(),
     'Access-Control-Allow-Methods': allowedMethods,
     'Vary': 'Origin',
   };

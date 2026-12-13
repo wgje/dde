@@ -165,18 +165,30 @@
             android:layout_width="match_parent"
             android:layout_height="2dp" />
 
-        <!-- 中央大卡片：单条展示；使用 ListView 避开部分 MIUI/HyperOS 对 AdapterViewFlipper 的 RemoteViews 错误页。 -->
-        <ListView
-            android:id="@+id/nano_widget_content_list"
+        <!-- 中央大卡片：gate 模式只有 1 条。weighted FrameLayout 限定可视区，
+             内部 ScrollView + wrap_content ListView 让列表只占内容高度；列表下方
+             空白不再属于 ListView 触摸区，点击落到 root 的整卡 PendingIntent。
+             内容高于可视区时由 ScrollView 滚动，动作按钮仍留在界内。 -->
+        <FrameLayout
+            android:id="@+id/nano_widget_gate_content_frame"
             android:layout_width="match_parent"
             android:layout_height="0dp"
             android:layout_weight="1"
-            android:clipChildren="true"
-            android:clipToPadding="true"
-            android:fadingEdge="none"
-            android:overScrollMode="never"
-            android:requiresFadingEdge="none"
-            android:scrollbars="none" />
+            android:clipChildren="true">
+
+            <ListView
+                    android:id="@+id/nano_widget_content_list"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:clipChildren="true"
+                    android:clipToPadding="true"
+                    android:clickable="false"
+                    android:focusable="false"
+                    android:fadingEdge="none"
+                    android:overScrollMode="never"
+                    android:requiresFadingEdge="none"
+                    android:scrollbars="none" />
+        </FrameLayout>
 
         <TextView
             android:layout_width="match_parent"

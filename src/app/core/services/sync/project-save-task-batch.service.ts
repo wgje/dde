@@ -16,6 +16,7 @@ import { RetryQueueService } from './retry-queue.service';
 import type { ProjectSaveBatchContext, ProjectSaveTaskPushContext } from './batch-sync.types';
 import { decidePositionOnlyTaskPushFailure } from './project-save-plan';
 import { ProjectSaveEntityStateService } from './project-save-entity-state.service';
+import { isTaskFenced } from '../../../../services/project-save-structural-fence';
 
 @Injectable({ providedIn: 'root' })
 export class ProjectSaveTaskBatchService {
@@ -122,6 +123,7 @@ export class ProjectSaveTaskBatchService {
   ): Promise<void> {
     try {
       const task = sortedTasks[index];
+      if (this.isTaskFenceBlocked(context, task)) return;
       this.retryQueue.removeByEntityForOwner('task', task.id, context.userId);
       const changedFields = context.changes.taskUpdateFieldsById[task.id];
       const taskResult = await this.pushTaskForProjectSaveBatch({
@@ -162,6 +164,15 @@ export class ProjectSaveTaskBatchService {
     } catch (error) {
       await this.handleProjectTaskPushError(context, sortedTasks, index, error);
     }
+  }
+
+  /** 批次循环里结构计划可能在任意 await 之后被捕获；每个真实 task 写前重读。 */
+  private isTaskFenceBlocked(context: ProjectSaveBatchContext, task: Task): boolean {
+    const fence = context.resolveStructuralFence?.();
+    if (fence !== 'unknown' && !(fence && isTaskFenced(fence, task.id))) return false;
+    context.state.structuralFenceBlocked = true;
+    context.state.failedTaskIds.push(task.id);
+    return true;
   }
 
   private isPositionOnlyTaskUpdate(changedFields: string[] | undefined): boolean | undefined {

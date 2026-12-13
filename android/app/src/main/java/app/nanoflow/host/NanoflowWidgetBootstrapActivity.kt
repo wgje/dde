@@ -62,19 +62,14 @@ class NanoflowWidgetBootstrapActivity : Activity() {
   }
 
   private fun handleAcceptedBootstrap() {
+    // Refresh scheduling is owned by bootstrap consumption (NanoflowWidgetBootstrapProcessCoordinator)
+    // so a process death after the binding commits cannot drop the first refresh.
     completeAcceptedBootstrap(
       syncPeriodicRefresh = {
         NanoflowWidgetRefreshWorker.syncPeriodicRefresh(
           applicationContext,
           enabled = NanoflowWidgetReceiver.hasInstalledWidgets(applicationContext),
         )
-      },
-      enqueueFollowUp = {
-        NanoflowWidgetRefreshWorker.enqueue(
-          applicationContext,
-          reason = "bootstrap-callback-followup",
-        )
-        NanoflowWidgetTelemetry.info("widget_bootstrap_followup_submitted")
       },
       launchHome = ::returnToWidgetHostSurface,
       finish = ::finish,
@@ -110,7 +105,6 @@ class NanoflowWidgetBootstrapActivity : Activity() {
 
 internal fun completeAcceptedBootstrap(
   syncPeriodicRefresh: () -> Unit,
-  enqueueFollowUp: () -> Unit,
   launchHome: () -> Unit,
   finish: () -> Unit,
   reportFailure: (String, Throwable) -> Unit,
@@ -120,11 +114,6 @@ internal fun completeAcceptedBootstrap(
       step = "periodic-refresh-sync",
       reportFailure = reportFailure,
       action = syncPeriodicRefresh,
-    )
-    attemptBootstrapCompletionStep(
-      step = "follow-up-enqueue",
-      reportFailure = reportFailure,
-      action = enqueueFollowUp,
     )
     attemptBootstrapCompletionStep(
       step = "home-launch",

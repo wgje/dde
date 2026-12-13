@@ -144,6 +144,25 @@ describe('desktop Dock real component memory preview',()=>{
       expect(view.nativeElement.querySelectorAll('.constellation-star').length).toBeGreaterThan(0);
     }finally{view.destroy();}
   });
+  it('legacy follower overlay still owns pointer hit testing before the fix',async()=>{
+    const legacy=await render('follower-overlay-before');try{
+      const stack=legacy.debugElement.query(By.directive(DockConsoleStackComponent)).nativeElement as HTMLElement;
+      expect(stack.classList.contains('pointer-events-auto')).toBe(true);
+      expect(stack.classList.contains('pointer-events-none')).toBe(false);
+      expect(stack.hasAttribute('inert')).toBe(false);
+      expect(legacy.nativeElement.querySelector('[data-testid="dock-follower-probe-target"]')).not.toBeNull();
+    }finally{legacy.destroy();}
+  });
+  it('read-only follower overlay releases pointer hit testing to the content underneath',async()=>{
+    const fixed=await render('follower-overlay');try{
+      const stack=fixed.debugElement.query(By.directive(DockConsoleStackComponent)).nativeElement as HTMLElement;
+      expect(stack.classList.contains('pointer-events-none')).toBe(true);
+      expect(stack.classList.contains('pointer-events-auto')).toBe(false);
+      expect(stack.hasAttribute('inert')).toBe(true);
+      const readout=fixed.nativeElement.querySelector('[data-testid="dock-follower-probe-readout"]') as HTMLElement;
+      expect(readout.textContent?.trim()).not.toBe('');
+    }finally{fixed.destroy();}
+  });
   it('two desktop previews never share their in-memory engine',async()=>{
     const first=await render();const second=TestBed.createComponent(DemoDesktopDockPreviewComponent);
     second.detectChanges();await second.whenStable();second.detectChanges();try{

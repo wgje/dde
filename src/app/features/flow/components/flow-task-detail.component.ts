@@ -1,6 +1,6 @@
 import { TaskDetailResizeController, measureTaskDetailResizeContentHeight } from './flow-task-detail-resize.controller';
 import { projectVisibleTaskHierarchy } from '../../../../utils/task-visible-hierarchy';
-import { Component, ChangeDetectionStrategy, Injector, input, output, computed, inject, OnDestroy, HostListener, ElementRef, effect, untracked, ViewChild, ChangeDetectorRef, signal, TemplateRef } from '@angular/core';
+import { Component, ChangeDetectionStrategy, Injector, input, output, computed, inject, OnDestroy, HostListener, ElementRef, effect, untracked, ViewChild, ChangeDetectorRef, signal, TemplateRef, afterNextRender, type AfterRenderRef } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { UiStateService } from '../../../../services/ui-state.service';
@@ -46,6 +46,7 @@ const DRAWER_MAX_HEIGHT_VH = 70;
   // Host defaults to pointer-events none; interactive children explicitly opt in.
   host: { style: 'pointer-events: none' },
   templateUrl: './flow-task-detail.component.html',
+  styleUrl: './flow-task-detail-mobile-actions.css',
 })
 export class FlowTaskDetailComponent implements OnDestroy {
   // P2-1 迁移：直接注入子服务
@@ -105,6 +106,9 @@ export class FlowTaskDetailComponent implements OnDestroy {
   readonly hiddenAttentionRowCount = this.attentionDraft.hiddenRowCount;
 
   readonly showMobileMoreActions = signal(false);
+  private readonly fitMobileMoreActions = signal(false);
+  private mobileMoreRender: AfterRenderRef | null = null;
+  private mobileMoreAnimation: Animation | null = null;
   readonly mobileResizeHeight = signal<number | null>(null);
   readonly mobileResizeActive = signal(false);
   readonly mobileDrawerHeight = computed(() => {
@@ -117,13 +121,13 @@ export class FlowTaskDetailComponent implements OnDestroy {
   readonly mobileDrawerMaxHeight = computed(() => {
     if (this.mobileResizeHeight() !== null) return 'none';
     const available = 'calc(100% - 3.5rem - env(safe-area-inset-bottom, 0px))';
-    if (this.autoHeightEnabled()) return `min(70dvh, ${available})`;
+    if (this.autoHeightEnabled() || this.fitMobileMoreActions()) return `min(70dvh, ${available})`;
     const requested = this.drawerHeight();
     const limit = Number.isFinite(requested) ? Math.min(70, Math.max(8, requested)) : 70;
     return `min(${limit}vh, 70dvh, ${available})`;
   });
 
-  readonly isCompactMode = computed(() => !this.mobileResizeActive() && !this.autoHeightEnabled() && this.drawerHeight() < 12);
+  readonly isCompactMode = computed(() => !this.mobileResizeActive() && !this.autoHeightEnabled() && !this.fitMobileMoreActions() && this.drawerHeight() < 12);
   readonly sidecarSummary = computed(() => buildFlowTaskDetailSidecarSummary(this.task()));
   readonly contentMaxHeight = computed(() =>
     resolveTaskDetailContentMaxHeightClass(this.drawerHeight())
@@ -259,18 +263,73 @@ export class FlowTaskDetailComponent implements OnDestroy {
 
   private resetMobileDrawerScope(): void {
     this.cleanupDrawerResizeListeners();
-    this.closeMobileMoreActions();
+    this.cancelMobileMoreMotion();
+    this.showMobileMoreActions.set(false);
+    this.fitMobileMoreActions.set(false);
+    this.closeReminderMenu();
   }
 
   toggleMobileMoreActions(): void {
-    this.showMobileMoreActions.update(open => !open);
-    this.closeReminderMenu();
+    this.setMobileMoreActions(!this.showMobileMoreActions());
   }
 
-  closeMobileMoreActions(trigger?: HTMLButtonElement): void {
-    this.showMobileMoreActions.set(false);
+  closeMobileMoreActions(trigger: HTMLButtonElement): void {
+    this.setMobileMoreActions(false);
+    trigger.focus();
+  }
+
+  private setMobileMoreActions(open: boolean): void {
+    if (this.showMobileMoreActions() === open) return;
+    const drawer = this.mobileDrawer?.nativeElement;
+    const from = drawer?.getBoundingClientRect().height ?? 0;
+    this.cancelMobileMoreMotion();
+    this.showMobileMoreActions.set(open);
+    this.fitMobileMoreActions.set(open);
     this.closeReminderMenu();
-    trigger?.focus();
+    if (!drawer || this.mobileResizeActive()) return;
+
+    this.mobileMoreRender = afterNextRender(() => {
+      this.mobileMoreRender = null;
+      const to = drawer.getBoundingClientRect().height;
+      const reveal = () => {
+        if (open) this.revealMobileMoreActions();
+      };
+      if (!drawer.animate || from <= 0 || Math.abs(from - to) < 1
+        || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+        reveal();
+        return;
+      }
+      const motion = drawer.animate([
+        { height: `${from}px`, maxHeight: 'none' },
+        { height: `${to}px`, maxHeight: 'none' },
+      ], { duration: 220, easing: 'cubic-bezier(0.2, 0.75, 0.25, 1)' });
+      this.mobileMoreAnimation = motion;
+      motion.onfinish = () => {
+        this.mobileMoreAnimation = null;
+        reveal();
+      };
+    }, { injector: this.injector });
+  }
+
+  private revealMobileMoreActions(): void {
+    const content = this.mobileDrawerContent?.nativeElement;
+    const panel = content?.querySelector('[data-testid="flow-mobile-more-actions"]');
+    if (!content || !panel) return;
+    const panelBounds = panel.getBoundingClientRect();
+    const contentBounds = content.getBoundingClientRect();
+    const overflow = panelBounds.height > content.clientHeight
+      ? panelBounds.top - contentBounds.top : panelBounds.bottom - contentBounds.bottom;
+    if (overflow > 0) content.scrollTop += overflow;
+  }
+
+  private cancelMobileMoreMotion(): void {
+    this.mobileMoreRender?.destroy();
+    this.mobileMoreRender = null;
+    if (this.mobileMoreAnimation) {
+      this.mobileMoreAnimation.onfinish = null;
+      this.mobileMoreAnimation.cancel();
+      this.mobileMoreAnimation = null;
+    }
   }
 
   private armPreviewEntryGuard(): void {
@@ -693,6 +752,8 @@ export class FlowTaskDetailComponent implements OnDestroy {
     if (!this.drawerResize.start(this.measureDrawerResizeBounds(startY))) {
       this.mobileResizeActive.set(false); return;
     }
+    this.cancelMobileMoreMotion();
+    this.fitMobileMoreActions.set(false);
     this.bindDrawerResizeListeners();
   }
 
@@ -843,6 +904,7 @@ export class FlowTaskDetailComponent implements OnDestroy {
   // ========== 生命周期管理 ==========
   ngOnDestroy(): void {
     this.isComponentDestroyed = true;
+    this.cancelMobileMoreMotion();
     this.plannerSave.destroy();
     this.hideSidecarBadgePreview();
     this.cancelPendingAutoHeight();

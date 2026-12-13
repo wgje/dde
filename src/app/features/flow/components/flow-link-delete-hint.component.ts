@@ -21,7 +21,7 @@ import { resolveFlowLinkDeleteHintPosition } from './flow-link-overlay-position.
           <button 
             (click)="confirm.emit()"
             class="px-3 py-1.5 bg-red-500 text-white text-xs font-medium rounded hover:bg-red-600 transition-all">
-            {{ h.isCrossTree ? '删除连接' : '解除关系' }}
+            {{ h.isCrossTree ? '删除关联' : '解除关系' }}
           </button>
           <button 
             (click)="cancel.emit()"

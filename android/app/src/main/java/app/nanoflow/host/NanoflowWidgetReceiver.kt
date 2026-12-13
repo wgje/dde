@@ -227,6 +227,7 @@ class NanoflowWidgetReceiver : AppWidgetProvider() {
         appWidgetId = appWidgetId,
         launchIntent = NanoFlowLaunchIntent.OPEN_WORKSPACE,
         taskIndex = taskIndex,
+        taskId = intent.getStringExtra(EXTRA_TASK_ID)?.takeIf { it.isNotBlank() },
       ),
     )
   }
@@ -247,6 +248,7 @@ class NanoflowWidgetReceiver : AppWidgetProvider() {
         appWidgetId = appWidgetId,
         launchIntent = NanoFlowLaunchIntent.OPEN_FOCUS_TOOLS,
         taskIndex = taskIndex,
+        taskId = intent.getStringExtra(EXTRA_TASK_ID)?.takeIf { it.isNotBlank() },
       ),
     )
   }
@@ -535,18 +537,16 @@ class NanoflowWidgetReceiver : AppWidgetProvider() {
       appWidgetId: Int,
       action: WidgetPrimaryAction,
     ): PendingIntent {
-      if (action == WidgetPrimaryAction.BLOCK_GATE_ACTIONS) {
-        return broadcastPendingIntent(
-          context = context,
-          intentAction = ACTION_CLICK_GATE_BLOCKED,
-          requestCode = requestCodeFor(appWidgetId, ACTION_CLICK_GATE_BLOCKED),
-          extras = mapOf(EXTRA_APP_WIDGET_ID to appWidgetId),
-        )
-      }
+      // The gate read/complete controls remain receiver actions, but the card/root
+      // navigation must always be a direct Activity PendingIntent. Routing a card
+      // tap through a receiver and then startActivity is blocked by Android 14+
+      // background-activity-start rules on HyperOS, which made the card appear inert.
       val launchIntent = when (action) {
         WidgetPrimaryAction.OPEN_WORKSPACE -> NanoFlowLaunchIntent.OPEN_WORKSPACE
         WidgetPrimaryAction.OPEN_FOCUS_TOOLS -> NanoFlowLaunchIntent.OPEN_FOCUS_TOOLS
-        WidgetPrimaryAction.BLOCK_GATE_ACTIONS -> NanoFlowLaunchIntent.OPEN_FOCUS_TOOLS
+        // A blocked gate still opens the workspace; only its read/complete
+        // controls are blocked behind the gate action receiver.
+        WidgetPrimaryAction.BLOCK_GATE_ACTIONS -> NanoFlowLaunchIntent.OPEN_WORKSPACE
       }
       val activityIntent = NanoflowTwaLauncherActivity.intentForWidget(
         context = context,
@@ -558,7 +558,7 @@ class NanoflowWidgetReceiver : AppWidgetProvider() {
       val requestKey = when (action) {
         WidgetPrimaryAction.OPEN_WORKSPACE -> ACTION_CLICK_OPEN_APP
         WidgetPrimaryAction.OPEN_FOCUS_TOOLS -> ACTION_CLICK_OPEN_FOCUS_TOOLS
-        WidgetPrimaryAction.BLOCK_GATE_ACTIONS -> ACTION_CLICK_GATE_BLOCKED
+        WidgetPrimaryAction.BLOCK_GATE_ACTIONS -> "primary_action|gate_workspace"
       }
       val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
       return PendingIntent.getActivity(
@@ -653,13 +653,12 @@ class NanoflowWidgetReceiver : AppWidgetProvider() {
       appWidgetId: Int,
       action: WidgetPrimaryAction,
     ): PendingIntent {
-      if (action == WidgetPrimaryAction.BLOCK_GATE_ACTIONS) {
-        return actionListClickTemplatePendingIntent(context, appWidgetId)
-      }
       val launchIntent = when (action) {
         WidgetPrimaryAction.OPEN_WORKSPACE -> NanoFlowLaunchIntent.OPEN_WORKSPACE
         WidgetPrimaryAction.OPEN_FOCUS_TOOLS -> NanoFlowLaunchIntent.OPEN_FOCUS_TOOLS
-        WidgetPrimaryAction.BLOCK_GATE_ACTIONS -> NanoFlowLaunchIntent.OPEN_FOCUS_TOOLS
+        // A blocked gate still opens the workspace; only its read/complete
+        // controls are blocked behind the gate action receiver.
+        WidgetPrimaryAction.BLOCK_GATE_ACTIONS -> NanoFlowLaunchIntent.OPEN_WORKSPACE
       }
       val template = NanoflowTwaLauncherActivity.intentForWidget(
         context = context,
@@ -673,7 +672,7 @@ class NanoflowWidgetReceiver : AppWidgetProvider() {
       val requestKey = "content_template|" + when (action) {
         WidgetPrimaryAction.OPEN_WORKSPACE -> "workspace"
         WidgetPrimaryAction.OPEN_FOCUS_TOOLS -> "focus_tools"
-        WidgetPrimaryAction.BLOCK_GATE_ACTIONS -> "gate_blocked"
+        WidgetPrimaryAction.BLOCK_GATE_ACTIONS -> "gate_workspace"
       }
       return PendingIntent.getActivity(
         context,

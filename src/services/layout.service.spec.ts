@@ -195,6 +195,26 @@ describe('LayoutService', () => {
   });
 
   describe('rebalance', () => {
+    it('preserves tombstones without counting them in assigned or unassigned layout', () => {
+      const root = createTask({ id: 'root', stage: 1 });
+      const assigned = createTask({ id: 'assigned', parentId: root.id, stage: 2, rank: 3000 });
+      const unassigned = createTask({ id: 'unassigned', stage: null, rank: 3000 });
+      const deletedAt = '2026-06-01T00:00:00.000Z';
+      const deletedChild = { ...createTask({ id: 'deleted-child', parentId: root.id, stage: null }), deletedAt };
+      const deletedRoot = { ...createTask({ id: 'deleted-root', stage: null }), deletedAt, shortId: 'NF-AAAA' };
+      const allocate = vi.spyOn(service, 'generateShortId');
+      const tasks = [root, deletedChild, assigned, deletedRoot, unassigned];
+      const result = service.rebalance(createProject(tasks)).tasks;
+
+      expect(result.map(task => task.id)).toEqual(tasks.map(task => task.id));
+      expect(result[1]).toBe(deletedChild);
+      expect(result[3]).toBe(deletedRoot);
+      expect(result[2].order).toBe(1);
+      expect(result[4].order).toBe(1);
+      expect(allocate).toHaveBeenCalledTimes(3);
+      expect(allocate.mock.calls[0][0]).toContain(deletedRoot);
+    });
+
     it('空项目不出错', () => {
       const project = createProject();
       const result = service.rebalance(project);

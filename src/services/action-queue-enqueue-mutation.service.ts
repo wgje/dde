@@ -4,6 +4,7 @@ import { ToastService } from './toast.service';
 import { LOCAL_QUEUE_CONFIG } from './action-queue-storage.service';
 import {
   EnqueueParams,
+  isStructuralTaskPayload,
   OperationPriority,
   PreferencePayload,
   ProjectPayload,
@@ -516,10 +517,4 @@ export class ActionQueueEnqueueMutationService {
     const syncState = action.syncState ?? 'pending_sync';
     return syncState !== 'local_committed' && syncState !== 'pending_sync';
   }
-}
-
-function isStructuralTaskPayload(payload: unknown): boolean {
-  if (!payload || typeof payload !== 'object') return false;
-  const value = payload as Record<string, unknown>;
-  return value['structureKeepChildren'] !== undefined || value['structureRestore'] !== undefined;
 }

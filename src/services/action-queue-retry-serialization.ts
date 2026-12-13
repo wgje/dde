@@ -15,6 +15,7 @@
 import { isSyncReplayReconciliationError } from '../utils/sync-replay-reconciliation-error';
 import { QUEUE_CONFIG, SYNC_CONFIG } from '../config';
 import { getRemainingBrowserNetworkResumeDelayMs } from '../utils/browser-network-suspension';
+import { isDatabaseTransactionRetrySqlState } from '../utils/supabase-error';
 import type { QueueRetryError } from './action-queue-storage.service';
 
 export type DeferredRetryReason =
@@ -27,6 +28,14 @@ export type DeferredRetryReason =
   | 'focus-snapshot-reconciliation-pending'
   | 'sync-replay-reconciliation-pending'
   | 'upgrade-required';
+
+export function isDatabaseTransactionRetryError(error: QueueRetryError): boolean {
+  if (error.details?.['retryable'] === false || error.details?.['isRetryable'] === false) return false;
+  if (error.details?.['errorType'] === 'DatabaseTransactionRetryableError') return true;
+  return isDatabaseTransactionRetrySqlState(error.code)
+    || isDatabaseTransactionRetrySqlState(error.details?.['sqlState'])
+    || isDatabaseTransactionRetrySqlState(error.details?.['sqlstate']);
+}
 
 const SERVER_PRESSURE_MESSAGE_FRAGMENTS = [
   'internal server error',
@@ -205,7 +214,7 @@ function resolveRateLimitRetryDelay(error: QueueRetryError): number {
 }
 
 export function resolveDeferredRetryDelay(error: QueueRetryError): number {
-  if (isRateLimitRetryError(error) || isServerPressureRetryError(error)) {
+  if (isRateLimitRetryError(error) || isServerPressureRetryError(error) || isDatabaseTransactionRetryError(error)) {
     return resolveRateLimitRetryDelay(error);
   }
 
@@ -251,7 +260,7 @@ export function describeDeferredRetryReason(
     return 'rate-limit';
   }
 
-  if (isServerPressureRetryError(error)) {
+  if (isServerPressureRetryError(error) || isDatabaseTransactionRetryError(error)) {
     return 'server-pressure';
   }
 

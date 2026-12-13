@@ -44,6 +44,7 @@ import {
   waitForManualRetryQueueResumeWindow,
 } from './retry-queue-runner-slice.helpers';
 import { getValidRetryQueueSliceItems } from './retry-queue-runner-valid-items.helpers';
+import { RetryQueueSupersessionContinuationController } from './retry-queue-supersession-continuation.controller';
 
 export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
   private readonly unknownOutcomeFenceController = new RetryQueueUnknownOutcomeFenceController({
@@ -62,6 +63,8 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
     info: (message, data) => this.logger.info(message, data),
     tryRecoverStoragePressure: () => this.tryRecoverQueueFullPressure(true),
   });
+  private readonly supersessionContinuation = new RetryQueueSupersessionContinuationController({
+    decide: (item, lease) => this.handleActionQueueSupersessionBeforeReplay(item, lease), findPersistedItem: id => this.findPersistedItemByQueueId(id), getQueueViewGeneration: () => this.queueViewGeneration });
   private readonly runnerSuccess = new RetryQueueRunnerSuccessController({
     getRefreshedItemDuringProcessing: item => this.getRefreshedItemDuringProcessing(item),
     wasItemRefreshedDuringProcessing: item => this.wasItemRefreshedDuringProcessing(item),
@@ -302,32 +305,29 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
       ) {
         deferredProjectIds.add(projectScopeId);
       }
-      if (result === 'break') {
-        break;
-      }
+      if (result === 'defer-project' && projectScopeId) deferredProjectIds.add(projectScopeId);
+      if (result === 'defer-entity' || result === 'defer-project') continue;
+      if (result === 'break') break;
     }
   }
   protected async processQueueSliceItem(
     runtime: RetryQueueSliceRuntime,
     item: RetryQueueItem,
-  ): Promise<RetryQueueItemProcessResult> {
-    const supersessionDecision = await this.handleActionQueueSupersessionBeforeReplay(item, runtime.leaseHandle);
-    if (supersessionDecision === 'defer') {
-      runtime.stoppedByBudget = true;
-      return 'break';
-    }
-    const replayItem = supersessionDecision === 'proceed-after-clear'
-      ? this.findPersistedItemByQueueId(item.id) ?? item : item;
-    if (supersessionDecision === 'proceed-after-clear') runtime.generation = this.queueViewGeneration;
+  ): Promise<RetryQueueItemProcessResult | 'defer-entity' | 'defer-project'> {
+    const continuation = await this.supersessionContinuation.beforeReplay(item, runtime);
+    if (continuation.outcome !== 'proceed') return continuation.outcome;
+    let replayItem = continuation.item;
     const preflightResult = this.handleQueueSliceItemPreflight(runtime, replayItem);
     if (preflightResult) {
       return preflightResult;
     }
     this.notifyQueueSliceSyncStart(runtime);
+    const pendingUnknownOutcome = replayItem.lastFailure?.remoteOutcome === 'unknown';
     const reconcileResult = await this.settleOrDeferUnknownOutcomeItem(runtime, replayItem);
-    if (reconcileResult) {
-      return reconcileResult;
-    }
+    if (reconcileResult) return reconcileResult;
+    const recheck = await this.supersessionContinuation.afterReconcile(replayItem, pendingUnknownOutcome, runtime);
+    if (recheck.outcome !== 'proceed') return recheck.outcome;
+    replayItem = recheck.item;
     if (!this.isQueueSliceSettlementCurrent(runtime, replayItem)) {
       return 'break';
     }
@@ -353,7 +353,7 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
   protected abstract handleActionQueueSupersessionBeforeReplay(
     item: RetryQueueItem,
     lease: LeaseHandle | null,
-  ): Promise<'proceed' | 'proceed-after-clear' | 'defer'>;
+  ): Promise<'proceed' | 'proceed-after-clear' | 'defer' | 'defer-entity' | 'defer-project'>;
   /**
    * §5.2/§5.6 unknown-outcome 对账：timeout/abort 后服务端可能已写入，重放前先对账。
    * 命中 → 按成功结算；对账失败 → 保持状态整片延后（不消耗 retryCount）；

@@ -196,3 +196,181 @@ BEGIN
 END;
 $receipt$;
 ROLLBACK;
+
+
+-- Exact historical task-delete ACKs must win before the current 100-ID bound,
+-- while a changed payload and a brand-new over-limit operation remain rejected.
+BEGIN;
+DO $historical_delete_replay_boundary$
+DECLARE
+  v_owner uuid := gen_random_uuid();
+  v_project uuid := gen_random_uuid();
+  v_operation uuid := gen_random_uuid();
+  v_new_operation uuid := gen_random_uuid();
+  v_task uuid := gen_random_uuid();
+  v_claim_operation uuid := gen_random_uuid();
+  v_upsert_operation uuid := gen_random_uuid();
+  v_new_upsert_operation uuid := gen_random_uuid();
+  v_ids jsonb;
+  v_changed_ids jsonb;
+  v_payload jsonb;
+  v_changed_payload jsonb;
+  v_new_payload jsonb;
+  v_ack jsonb;
+  v_task_payload jsonb;
+  v_task_ack jsonb;
+  v_result jsonb;
+  v_rejected boolean := false;
+BEGIN
+  INSERT INTO auth.users(id) VALUES(v_owner);
+  PERFORM set_config('request.jwt.claim.sub', v_owner::text, true);
+  PERFORM set_config('request.jwt.claims',
+    jsonb_build_object('sub', v_owner, 'role', 'authenticated')::text, true);
+  INSERT INTO public.projects(id, owner_id, title)
+    VALUES(v_project, v_owner, 'historical task-delete replay boundary');
+  INSERT INTO public.tasks(id, project_id, title, content, deleted_at, updated_at)
+    VALUES(v_task, v_project, 'claimed root', 'claimed root', now(), now());
+
+  SELECT jsonb_agg(gen_random_uuid()) INTO v_ids
+  FROM generate_series(1, 101);
+  SELECT jsonb_agg(gen_random_uuid()) INTO v_changed_ids
+  FROM generate_series(1, 102);
+  v_payload := jsonb_build_object(
+    'operation_id', v_operation,
+    'project_id', v_project,
+    'task_ids', v_ids,
+    'delete_mode', 'purge'
+  );
+  v_ack := jsonb_build_object(
+    'status', 'applied',
+    'operation_id', v_operation,
+    'project_id', v_project,
+    'deleted_count', 101
+  );
+
+  INSERT INTO public.sync_operation_log(
+    operation_id, user_id, entity_type, entity_id, status, result_payload,
+    payload_digest, replay_payload_digest, replay_identity_digest
+  ) VALUES (
+    v_operation, v_owner, 'task-delete', v_project, 'applied', v_ack,
+    encode(extensions.digest(v_payload::text, 'sha256'), 'hex'),
+    public.sync_rpc_replay_payload_digest(v_payload),
+    encode(extensions.digest(
+      public.sync_rpc_replay_identity(v_operation, v_owner, v_payload)::text,
+      'sha256'
+    ), 'hex')
+  );
+
+  -- Matching historical ACK: the over-limit historical payload is returned
+  -- without entering shape, claim, or current batch-bound validation.
+  v_result := public.sync_delete_tasks(v_payload);
+  IF v_result IS DISTINCT FROM v_ack THEN
+    RAISE EXCEPTION 'historical over-limit ACK was not replayed exactly: %', v_result;
+  END IF;
+
+  -- Same operation id with changed business payload: fail closed before the
+  -- current bound, with the stable digest mismatch reason.
+  v_changed_payload := jsonb_set(
+    v_payload, '{task_ids}', v_changed_ids, true
+  );
+  v_result := public.sync_delete_tasks(v_changed_payload);
+  IF v_result->>'status' IS DISTINCT FROM 'unauthorized'
+     OR v_result->>'reason' IS DISTINCT FROM 'operation_id_payload_mismatch'
+     OR v_result->>'operation_id' IS DISTINCT FROM v_operation::text THEN
+    RAISE EXCEPTION 'changed historical payload did not fail closed: %', v_result;
+  END IF;
+
+  -- A new operation id still has to satisfy the current 100-ID boundary.
+  v_new_payload := jsonb_set(
+    v_payload, '{operation_id}', to_jsonb(v_new_operation), true
+  );
+  BEGIN
+    v_result := public.sync_delete_tasks(v_new_payload);
+  EXCEPTION WHEN SQLSTATE '22023' THEN
+    v_rejected := SQLERRM LIKE '%at most 100 task ids%';
+  END;
+  IF v_rejected IS DISTINCT FROM true THEN
+    RAISE EXCEPTION 'new over-limit delete was not rejected by the current bound: %', v_result;
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM public.sync_operation_log
+    WHERE operation_id = v_new_operation
+  ) THEN
+    RAISE EXCEPTION 'rejected new over-limit operation created a receipt';
+  END IF;
+
+  -- Historical generic task upsert ACK must also precede a live claim fence.
+  -- The claim fixture deliberately matches the root-restore fence shape.
+  INSERT INTO public.task_structure_operation_manifests(
+    operation_id, owner_id, project_id, kind, request_digest, manifest_digest,
+    member_count, connection_count, connection_manifest, status
+  ) VALUES (
+    v_claim_operation, v_owner, v_project, 'keep-children',
+    repeat('1', 64), repeat('2', 64), 1, 0, '[]'::jsonb, 'applied'
+  );
+  INSERT INTO public.task_structure_operation_members(
+    operation_id, task_id, pre_structure_revision, post_structure_revision,
+    pre_parent_id, pre_stage, pre_order, pre_rank, pre_x, pre_y, pre_short_id,
+    pre_deleted_at, pre_parking_meta,
+    post_parent_id, post_stage, post_order, post_rank, post_x, post_y, post_short_id,
+    post_deleted_at, post_parking_meta
+  ) VALUES (
+    v_claim_operation, v_task, 0, 1,
+    NULL, 1, 1, 1, 0, 0, 'R',
+    NULL, '{}'::jsonb,
+    NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+    now(), NULL
+  );
+  INSERT INTO public.task_structure_lifecycle_claims(
+    entity_type, entity_id, operation_id, owner_id, project_id
+  ) VALUES ('task', v_task, v_claim_operation, v_owner, v_project);
+
+  v_task_payload := jsonb_build_object(
+    'operation_id', v_upsert_operation,
+    'task', jsonb_build_object(
+      'id', v_task,
+      'project_id', v_project,
+      'deleted_at', NULL,
+      'content', 'historical claimed restore'
+    )
+  );
+  v_task_ack := jsonb_build_object(
+    'status', 'applied',
+    'operation_id', v_upsert_operation,
+    'task_id', v_task
+  );
+  INSERT INTO public.sync_operation_log(
+    operation_id, user_id, entity_type, entity_id, status, result_payload,
+    payload_digest, replay_payload_digest, replay_identity_digest
+  ) VALUES (
+    v_upsert_operation, v_owner, 'task', v_task, 'applied', v_task_ack,
+    encode(extensions.digest(v_task_payload::text, 'sha256'), 'hex'),
+    public.sync_rpc_replay_payload_digest(v_task_payload),
+    encode(extensions.digest(
+      public.sync_rpc_replay_identity(v_upsert_operation, v_owner, v_task_payload)::text,
+      'sha256'
+    ), 'hex')
+  );
+  v_result := public.sync_upsert_task(v_task_payload);
+  IF v_result IS DISTINCT FROM v_task_ack THEN
+    RAISE EXCEPTION 'historical claimed task-upsert ACK was not replayed exactly: %', v_result;
+  END IF;
+
+  v_result := public.sync_upsert_task(jsonb_set(
+    v_task_payload, '{operation_id}', to_jsonb(v_new_upsert_operation), true
+  ));
+  IF v_result->>'status' IS DISTINCT FROM 'rejected'
+     OR v_result->>'reason' IS DISTINCT FROM 'dedicated_task_structure_restore_required' THEN
+    RAISE EXCEPTION 'new claimed task upsert bypassed the claim fence: %', v_result;
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM public.sync_operation_log
+    WHERE operation_id = v_new_upsert_operation
+  ) THEN
+    RAISE EXCEPTION 'rejected claimed task upsert created a receipt';
+  END IF;
+
+  RAISE NOTICE 'PASS: historical over-limit ACK replay, changed-payload mismatch, new bound rejection, and claimed upsert ACK precedence';
+END;
+$historical_delete_replay_boundary$;
+ROLLBACK;

@@ -4,6 +4,7 @@ import { LoggerService } from '../../../../services/logger.service';
 import { SentryLazyLoaderService } from '../../../../services/sentry-lazy-loader.service';
 import { RECOVERABLE_SYNC_ERROR_MESSAGES } from '../../../../config';
 import { nowISO } from '../../../../utils/date';
+import type { Project, Task } from '../../../../models';
 import { createProjectTaskDeleteBatchOperationId } from '../../../../services/project-operation-child-operation-id';
 import { RetryQueueService } from './retry-queue.service';
 import { SyncStateService } from './sync-state.service';
@@ -16,6 +17,12 @@ import { classifyProjectSaveFailures } from './project-save-plan';
 import { ProjectSaveConnectionBatchService } from './project-save-connection-batch.service';
 import { ProjectSaveEntityStateService } from './project-save-entity-state.service';
 import { ProjectSaveTaskBatchService } from './project-save-task-batch.service';
+import {
+  type StructuralFenceFootprint,
+  hasStructuralFence,
+  isConnectionFenced,
+  isTaskFenced,
+} from '../../../../services/project-save-structural-fence';
 
 @Injectable({ providedIn: 'root' })
 export class ProjectSaveBatchExecutorService {
@@ -31,30 +38,48 @@ export class ProjectSaveBatchExecutorService {
   async runProjectSaveBatch(context: ProjectSaveBatchContext): Promise<BatchSyncResult> {
     try {
       const prepared = await this.prepareProjectSaveBatch(context);
+      this.recordStructuralFenceBlocks(context, prepared);
       if (!context.isSessionCurrent()) {
         return this.createProjectSessionChangedResult(context);
       }
-      const projectPushResult = await this.pushProjectMetadata(context);
+      const projectPushResult = await this.projectPushWithFenceBoundary(context);
       if (projectPushResult) {
         return projectPushResult;
       }
 
+      const beforePurgeStop = this.refreshStructuralFence(context);
+      if (beforePurgeStop) return beforePurgeStop;
       await this.purgeDeletedTasks(context);
       if (!context.isSessionCurrent()) {
         return this.createProjectSessionChangedResult(context);
       }
+      const afterPurgeStop = this.refreshStructuralFence(context);
+      if (afterPurgeStop) return afterPurgeStop;
       await this.connectionBatch.pushDeletedConnections(context, prepared.connectionTombstoneIds);
       if (!context.isSessionCurrent()) {
         return this.createProjectSessionChangedResult(context);
       }
-      const successfulTaskIds = await this.taskBatch.pushProjectTasks(context, prepared.tasksToSync);
+      const beforeTaskPushStop = this.refreshStructuralFence(context);
+      if (beforeTaskPushStop) return beforeTaskPushStop;
+      const successfulTaskIds = await this.taskBatch.pushProjectTasks(
+        context,
+        this.filterFencedTasks(context, prepared.tasksToSync),
+      );
       if (!context.isSessionCurrent()) {
         return this.createProjectSessionChangedResult(context);
       }
-      await this.connectionBatch.pushActiveConnections(context, prepared, successfulTaskIds);
+      const beforeActiveConnectionStop = this.refreshStructuralFence(context);
+      if (beforeActiveConnectionStop) return beforeActiveConnectionStop;
+      await this.connectionBatch.pushActiveConnections(
+        context,
+        this.filterFencedConnectionUpserts(context, prepared),
+        successfulTaskIds,
+      );
       if (!context.isSessionCurrent()) {
         return this.createProjectSessionChangedResult(context);
       }
+      const beforeFinishStop = this.refreshStructuralFence(context);
+      if (beforeFinishStop) return beforeFinishStop;
 
       return this.finishProjectSaveBatch(context, prepared.tasksToSync.length);
     } catch (error) {
@@ -69,6 +94,8 @@ export class ProjectSaveBatchExecutorService {
         tasksToSync: [],
         connectionTombstoneIds: new Set<string>(),
         connectionUpsertIds: new Set<string>(),
+        blockedTaskIds: [],
+        blockedConnectionIds: [],
       };
     }
     const { preparation, projectSnapshot, project, state } = context;
@@ -91,7 +118,136 @@ export class ProjectSaveBatchExecutorService {
       );
     });
     const connectionTombstoneIds = await context.callbacks.getConnectionTombstoneIds(projectSnapshot.id);
-    return { tasksToSync, connectionTombstoneIds, connectionUpsertIds };
+    return {
+      tasksToSync,
+      connectionTombstoneIds,
+      connectionUpsertIds,
+      blockedTaskIds: preparation.blockedTaskIds,
+      blockedConnectionIds: this.collectBlockedConnectionIds(context, projectSnapshot),
+    };
+  }
+
+  private async projectPushWithFenceBoundary(
+    context: ProjectSaveBatchContext,
+  ): Promise<BatchSyncResult | null> {
+    const fenceStop = this.refreshStructuralFence(context);
+    if (fenceStop) return fenceStop;
+    return this.pushProjectMetadata(context);
+  }
+
+  /**
+   * 每个真实写入口在异步边界后以当前 owner/project 重读栅栏。
+   * owner 切换会让队列状态变为 unknown，必须 fail-closed 停止整批；
+   * 已知足迹并入批次上下文，只过滤受影响的写，不再整批停机。
+   */
+  private refreshStructuralFence(context: ProjectSaveBatchContext): BatchSyncResult | null {
+    if (!context.resolveStructuralFence) return null;
+    const fence = context.resolveStructuralFence();
+    if (fence === 'unknown') {
+      context.state.structuralFenceBlocked = true;
+      return this.createStructuralFenceStopResult(context, 'structural fence state unknown');
+    }
+    this.mergeStructuralFence(context, fence);
+    return null;
+  }
+
+  private mergeStructuralFence(context: ProjectSaveBatchContext, fence: StructuralFenceFootprint): void {
+    if (!hasStructuralFence(fence)) return;
+    if (!context.structuralFence) {
+      context.structuralFence = fence;
+      return;
+    }
+    for (const taskId of fence.taskIds) context.structuralFence.taskIds.add(taskId);
+    for (const connectionId of fence.connectionIds) context.structuralFence.connectionIds.add(connectionId);
+  }
+
+  /** 已知栅栏只过滤过期写；被拦下的实体保留为未完成，交给重试回放。 */
+  private filterFencedTasks(context: ProjectSaveBatchContext, tasks: Task[]): Task[] {
+    const fence = context.structuralFence;
+    if (!hasStructuralFence(fence)) return tasks;
+    return tasks.filter(task => {
+      if (!isTaskFenced(fence, task.id)) return true;
+      this.markTaskFenceBlocked(context, task.id);
+      return false;
+    });
+  }
+
+  private filterFencedConnectionUpserts(
+    context: ProjectSaveBatchContext,
+    prepared: PreparedProjectSaveBatch,
+  ): PreparedProjectSaveBatch {
+    const fence = context.structuralFence;
+    if (!hasStructuralFence(fence)) return prepared;
+    const connectionUpsertIds = new Set<string>();
+    for (const connectionId of prepared.connectionUpsertIds) {
+      if (isConnectionFenced(fence, connectionId)) {
+        this.markConnectionFenceBlocked(context, connectionId);
+        continue;
+      }
+      connectionUpsertIds.add(connectionId);
+    }
+    return { ...prepared, connectionUpsertIds };
+  }
+
+  private filterFencedTaskDeletes(context: ProjectSaveBatchContext, taskDeleteIds: string[]): string[] {
+    const fence = context.structuralFence;
+    if (!hasStructuralFence(fence)) return taskDeleteIds;
+    return taskDeleteIds.filter(taskId => {
+      if (!isTaskFenced(fence, taskId)) return true;
+      this.markTaskFenceBlocked(context, taskId);
+      return false;
+    });
+  }
+
+  private markTaskFenceBlocked(context: ProjectSaveBatchContext, taskId: string): void {
+    context.state.structuralFenceBlocked = true;
+    if (!context.state.failedTaskIds.includes(taskId)) context.state.failedTaskIds.push(taskId);
+  }
+
+  private markConnectionFenceBlocked(context: ProjectSaveBatchContext, connectionId: string): void {
+    context.state.structuralFenceBlocked = true;
+    if (!context.state.failedConnectionIds.includes(connectionId)) {
+      context.state.failedConnectionIds.push(connectionId);
+    }
+  }
+
+  private createStructuralFenceStopResult(
+    context: ProjectSaveBatchContext,
+    failureReason: string,
+  ): BatchSyncResult {
+    this.syncState.setSyncing(false);
+    return {
+      success: false,
+      projectPushed: context.state.projectPushed,
+      failedTaskIds: Array.from(new Set(context.state.failedTaskIds)),
+      failedConnectionIds: Array.from(new Set(context.state.failedConnectionIds)),
+      retryEnqueued: Array.from(new Set(context.state.retryEnqueued)),
+      partialRetryHandoff: true,
+      failureReason,
+    };
+  }
+
+  /** deletedAt 连接由快照驱动删除，不经过 savePlan.connectionDeleteIds，必须单独栅栏。 */
+  private collectBlockedConnectionIds(context: ProjectSaveBatchContext, projectSnapshot: Project): string[] {
+    const fence = context.structuralFence;
+    if (!hasStructuralFence(fence)) return [];
+    const blocked = new Set<string>(context.preparation.blockedConnectionIds);
+    for (const connection of projectSnapshot.connections) {
+      if (connection.deletedAt && isConnectionFenced(fence, connection.id)) blocked.add(connection.id);
+    }
+    return [...blocked];
+  }
+
+  private recordStructuralFenceBlocks(context: ProjectSaveBatchContext, prepared: PreparedProjectSaveBatch): void {
+    if (prepared.blockedTaskIds.length === 0 && prepared.blockedConnectionIds.length === 0) return;
+    context.state.structuralFenceBlocked = true;
+    context.state.failedTaskIds.push(...prepared.blockedTaskIds);
+    context.state.failedConnectionIds.push(...prepared.blockedConnectionIds);
+    this.logger.info('结构操作未结算，已栅栏普通 mirror 写入', {
+      projectId: context.project.id,
+      blockedTaskIds: prepared.blockedTaskIds,
+      blockedConnectionIds: prepared.blockedConnectionIds,
+    });
   }
 
   private reconcileSuppressedProjectTasks(context: ProjectSaveBatchContext): string[] {
@@ -165,20 +321,22 @@ export class ProjectSaveBatchExecutorService {
   private pushProjectForMetadata(
     context: ProjectSaveBatchContext,
   ): ReturnType<ProjectSaveBatchContext['callbacks']['pushProject']> {
+    // sync_upsert_project 携带删除列表；结构栅栏成员不得经 project RPC 删除。
+    const pendingTaskIdsToDelete = this.filterFencedTaskDeletes(context, context.pendingTaskIdsToDelete);
     if (context.taskDeleteBaseUpdatedAtMap !== undefined) {
       return context.operationId === undefined
         ? context.callbacks.pushProject(
             context.projectSnapshot,
             false,
             context.userId,
-            context.pendingTaskIdsToDelete,
+            pendingTaskIdsToDelete,
             context.taskDeleteBaseUpdatedAtMap,
           )
         : context.callbacks.pushProject(
             context.projectSnapshot,
             false,
             context.userId,
-            context.pendingTaskIdsToDelete,
+            pendingTaskIdsToDelete,
             context.taskDeleteBaseUpdatedAtMap,
             context.operationId,
           );
@@ -189,13 +347,13 @@ export class ProjectSaveBatchExecutorService {
           context.projectSnapshot,
           false,
           context.userId,
-          context.pendingTaskIdsToDelete,
+          pendingTaskIdsToDelete,
         )
       : context.callbacks.pushProject(
           context.projectSnapshot,
           false,
           context.userId,
-          context.pendingTaskIdsToDelete,
+          pendingTaskIdsToDelete,
           undefined,
           context.operationId,
         );
@@ -244,7 +402,7 @@ export class ProjectSaveBatchExecutorService {
   }
 
   private async purgeDeletedTasks(context: ProjectSaveBatchContext): Promise<void> {
-    const taskDeleteIds = context.preparation.savePlan.taskDeleteIds;
+    const taskDeleteIds = this.filterFencedTaskDeletes(context, context.preparation.savePlan.taskDeleteIds);
     if (taskDeleteIds.length === 0) {
       return;
     }
@@ -425,7 +583,11 @@ export class ProjectSaveBatchExecutorService {
       retryEnqueued: failureClassification.retryEnqueued,
       ...(failureClassification.hasTerminalConflicts ? { hasTerminalConflicts: true } : {}),
       partialRetryHandoff: success ? undefined : failureClassification.partialRetryHandoff,
-      failureReason: success ? undefined : failureClassification.failureReason,
+      failureReason: success
+        ? undefined
+        : context.state.structuralFenceBlocked
+          ? 'blocked by pending structural operation'
+          : failureClassification.failureReason,
     };
   }
 

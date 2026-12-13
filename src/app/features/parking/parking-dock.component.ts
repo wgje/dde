@@ -151,6 +151,10 @@ export class ParkingDockComponent implements OnDestroy {
   readonly focusSceneTransitionPhase = computed<DockFocusTransitionPhase | null>(() =>
     DockFocusUi.resolveFocusSceneTransitionPhase(this.focusSessionPhase()),
   );
+  readonly focusConsolePassThrough = computed(() => DockFocusUi.shouldPassThroughFocusConsole({
+    focusSessionInteractive: this.focusSessionInteractive(),
+    canMutateDock: this.canMutateDock(),
+  }));
   readonly focusConsoleStageMounted = computed(() => DockFocusUi.shouldMountFocusConsoleStage({
     focusSessionMounted: this.focusSessionMounted(),
     focusSessionPhase: this.focusSessionPhase(),

@@ -7,7 +7,7 @@ const WIDGET_LABELS: Record<string, string> = {
   'flow-controls': '流程图操作', 'flow-panels': '流程图侧栏', inbox: '黑匣子', 'black-box': '黑匣子记录',
   focus: '专注模式', 'focus-shell': '专注提醒', 'focus-decision': '专注决策', status: '状态栏',
   settings: '设置', 'settings-queue': '队列恢复', knowledge: '外部知识块', recovery: '恢复操作', dashboard: '状态面板',
-  controls: '确认与操作', feedback: '提示与反馈',
+  controls: '确认与操作', feedback: '提示与反馈', 'startup-hint': '启动提示',
 };
 
 interface PreviewGroup {

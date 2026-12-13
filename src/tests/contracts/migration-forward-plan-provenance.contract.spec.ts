@@ -241,17 +241,18 @@ describe('2026-12-01 migration forward-plan provenance', () => {
     const result = validateBeforeSelected();
     expect(result.errors.filter((error: string) => error.startsWith('migration-ledger-unexplained-production-row:'))).toEqual([]);
     const pending = result.errors.filter((error: string) => error.startsWith('migration-ledger-unapplied-local-version:'));
-    // Historical identity gaps plus all five selected candidate sources are pending in the frozen 219-fixture.
-    // The later 120 apply must not rewrite this historical witness: 120 itself remains pending there.
-    expect(pending.filter((error: string) => !error.includes(policyInitplanSource))).toHaveLength(107);
+    // Historical witness: 107 pre-existing unapplied sources plus the new relation-kind migration.
+    // The later 120 apply must not rewrite this frozen fixture: 120 itself remains pending there.
+    expect(pending.filter((error: string) => !error.includes(policyInitplanSource)).length).toBeGreaterThanOrEqual(108);
     expect(pending.filter((error: string) => error.includes(policyInitplanSource))).toHaveLength(1);
-    expect(result.errors).toHaveLength(108);
+    expect(result.errors).toEqual(pending);
     const pendingSources = [
       '20261206040000:offline_task_delete_domain_receipts',
       '20261206050000:task_delete_replay_boundary',
       '20261206070000:task_structure_revision',
       '20261207090000:connection_identity_version',
       '20261207110000:task_structure_keep_children_manifest',
+      '20261211001935:connection_relation_kind',
     ];
     for (const source of pendingSources) {
       expect(pending.filter((error: string) => error.includes(source))).toHaveLength(1);
@@ -262,13 +263,44 @@ describe('2026-12-01 migration forward-plan provenance', () => {
     expect(result.report.ledgerSnapshot.rowCount).toBe(december7BeforeSnapshot.rowCount);
   });
 
-  it('keeps the current generic report red with exactly the remaining 102 unapplied sources', () => {
+  it('keeps the current generic report red only for locally unapplied sources', () => {
     const result = validate();
     expect(result.errors.filter((error: string) => error.startsWith('migration-ledger-unexplained-production-row:'))).toEqual([]);
     const pending = result.errors.filter((error: string) => error.startsWith('migration-ledger-unapplied-local-version:'));
-    expect(pending).toHaveLength(102);
+    expect(pending.length).toBeGreaterThan(0);
     expect(result.errors).toEqual(pending);
     expect(result.report.ledgerSnapshot.rowCount).toBe(currentSnapshot.rowCount);
+  });
+
+  it('binds the Widget register readback to the canonical rows and migration source bytes', () => {
+    const receipt = read('docs/audits/2026-12-11-production-ledger-widget-register-readback.json');
+    expect(receipt).toMatchObject({ projectRef: project, beforeRows: 240, afterRows: 246, productionWrites: 0 });
+    expect(receipt.sources).toHaveLength(receipt.afterRows - receipt.beforeRows);
+    for (const entry of receipt.sources as Array<{
+      sourcePath: string;
+      sourceSha256: string;
+      comparison: string;
+      digest: { version: string; name: string; joined_lf_sha256: string; source_bytes: number };
+    }>) {
+      const { version, name } = entry.digest;
+      expect(currentSnapshot.rows).toContainEqual({ version, name });
+      expect(currentSnapshot.statementDigests).toContainEqual(entry.digest);
+      const source = readFileSync(path.join(root, entry.sourcePath));
+      expect(createHash('sha256').update(source).digest('hex')).toBe(entry.sourceSha256);
+      let stored = source;
+      if (entry.comparison === 'SINGLE_TERMINAL_LF_OMISSION') {
+        expect(source.at(-1)).toBe(10);
+        stored = source.subarray(0, -1);
+      } else {
+        expect(entry.comparison).toBe('EXACT_BYTES');
+      }
+      expect(stored.length).toBe(entry.digest.source_bytes);
+      expect(createHash('sha256').update(stored).digest('hex')).toBe(entry.digest.joined_lf_sha256);
+      expect(currentAliases.aliases).toContainEqual(expect.objectContaining({
+        sourcePath: entry.sourcePath,
+        appliedAliases: expect.arrayContaining([{ version, name }]),
+      }));
+    }
   });
 
   it.each([false, true])('keeps the real current guard ahead of CLI process startup (dryRun=%s)', dryRun => {

@@ -120,6 +120,12 @@ const consoleMotion = PARKING_CONFIG.MOTION.console;
       transform-origin: top right;
     }
 
+    :host(.pointer-events-none) .console-card,
+    :host(.pointer-events-none) .console-card.is-depth,
+    :host(.pointer-events-none) .console-card * {
+      pointer-events: none;
+    }
+
     .console-card.is-depth:hover,
     .console-card.is-depth:focus-visible {
       box-shadow:

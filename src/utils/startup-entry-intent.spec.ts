@@ -52,14 +52,29 @@ describe('resolveStartupEntryIntent', () => {
     });
   });
 
-  it('should keep widget gate entry ids scoped to gate mutation intents', () => {
-    expect(resolveStartupEntryIntent(`/projects?entry=widget&intent=mark-gate-read&widgetGateEntryId=${gateEntryId}`)).toEqual({
-      entry: 'widget',
-      intent: 'mark-gate-read',
-      rawIntent: 'mark-gate-read',
-      widgetGateEntryId: gateEntryId,
-    });
+  it('degrades widget gate mutation intents to read-only navigation for every entry source', () => {
+    for (const entry of ['shortcut', 'widget', 'twa'] as const) {
+      expect(resolveStartupEntryIntent(
+        `/projects?entry=${entry}&intent=mark-gate-read&widgetGateEntryId=${gateEntryId}`,
+      )).toEqual({
+        entry,
+        intent: 'open-focus-tools',
+        rawIntent: 'mark-gate-read',
+        widgetGateEntryId: null,
+      });
 
+      expect(resolveStartupEntryIntent(
+        `/projects?entry=${entry}&intent=mark-gate-complete&widgetGateEntryId=${gateEntryId}`,
+      )).toEqual({
+        entry,
+        intent: 'open-focus-tools',
+        rawIntent: 'mark-gate-complete',
+        widgetGateEntryId: null,
+      });
+    }
+  });
+
+  it('should never attach a widget gate entry id to a non-mutation intent', () => {
     expect(resolveStartupEntryIntent(`/projects?entry=widget&intent=open-workspace&widgetGateEntryId=${gateEntryId}`)).toEqual({
       entry: 'widget',
       intent: 'open-workspace',
@@ -107,7 +122,7 @@ describe('normalizeStartupEntryIntent', () => {
     });
   });
 
-  it('should keep persisted widget gate entry ids scoped to gate mutation intents', () => {
+  it('normalizes persisted legacy widget gate mutation intents to read-only navigation', () => {
     expect(normalizeStartupEntryIntent({
       entry: 'widget',
       intent: 'mark-gate-complete',
@@ -115,9 +130,9 @@ describe('normalizeStartupEntryIntent', () => {
       widgetGateEntryId: gateEntryId,
     })).toEqual({
       entry: 'widget',
-      intent: 'mark-gate-complete',
+      intent: 'open-focus-tools',
       rawIntent: 'mark-gate-complete',
-      widgetGateEntryId: gateEntryId,
+      widgetGateEntryId: null,
     });
 
     expect(normalizeStartupEntryIntent({

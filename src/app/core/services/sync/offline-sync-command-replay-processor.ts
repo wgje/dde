@@ -1,12 +1,12 @@
 import type {
   OfflineCommandRecord,
+  OfflineCommandReplayQuarantineEvidence,
   OfflineCommandReplayUpdate,
   OfflineCommandStore,
   OfflineCommandStoreCommandStatus,
 } from '../../../../services/sync/offline-command-store';
 import type { OfflineSyncCommandEnvelope } from '../../../../services/sync/offline-sync-command-envelope';
 import {
-  createOfflineSyncUnsupportedCommandQuarantiner,
   replayOfflineSyncCommand,
   type OfflineSyncCommandReplayOptions,
   type OfflineSyncCommandReplayResult,
@@ -35,6 +35,12 @@ type PersistedReplayFields = Omit<
   'ownerUserId' | 'operationId' | 'status' | 'updatedAt'
 >;
 
+type PendingQuarantine = {
+  readonly reason: string;
+  readonly raw: unknown;
+  readonly key: string;
+};
+
 /**
  * Drains the durable command store through the existing guarded replay seam.
  * Dependencies release only after the parent ACK is durably recorded for the
@@ -55,11 +61,9 @@ export class OfflineSyncCommandReplayProcessor {
       records: await this.loadCandidates(),
     });
     const result = { attempted: 0, acked: 0, rejected: 0, unknown: 0, unsupported: 0 };
-    const quarantineUnsupported = createOfflineSyncUnsupportedCommandQuarantiner(this.options.store, this.now);
     const replayOptions: OfflineSyncCommandReplayOptions = {
       ...this.options.replayOptions,
       captureRemoteEvidence: true,
-      quarantineUnsupported,
     };
 
     while (true) {
@@ -77,9 +81,25 @@ export class OfflineSyncCommandReplayProcessor {
   ): Promise<boolean> {
     const command = record.command;
     result.attempted += 1;
+    const pendingQuarantine: { value: PendingQuarantine | null } = { value: null };
+    const replayOptionsForCommand: OfflineSyncCommandReplayOptions = {
+      ...replayOptions,
+      quarantineUnsupported: async (unsupportedCommand, reason) => {
+        if (unsupportedCommand.ownerUserId !== this.options.ownerUserId
+          || unsupportedCommand.operationId !== record.operationId
+          || replayOperationIdentity(unsupportedCommand) !== replayOperationIdentity(record.command)) {
+          return;
+        }
+        pendingQuarantine.value = {
+          reason,
+          raw: unsupportedCommand,
+          key: `${this.options.ownerUserId}:quarantine:unsupported:${record.operationId}`,
+        };
+      },
+    };
     let replay: OfflineSyncCommandReplayResult;
     try {
-      replay = await replayOfflineSyncCommand(command, this.options.handler, replayOptions);
+      replay = await replayOfflineSyncCommand(command, this.options.handler, replayOptionsForCommand);
     } catch (error) {
       if (!await this.persistResult(record, 'unknown', {
         decision: 'transport-error',
@@ -92,20 +112,11 @@ export class OfflineSyncCommandReplayProcessor {
     const status = this.mapStatus(replay);
     if (status === null) return true;
     const storedStatus: OfflineCommandStoreCommandStatus = status === 'unsupported' ? 'rejected' : status;
-    if (!await this.persistResult(record, storedStatus, this.replayUpdateFields(replay))) return false;
+    const quarantineEvidence = this.quarantineEvidenceFor(record, status, replay, pendingQuarantine.value);
+    if (!await this.persistResult(record, storedStatus, this.replayUpdateFields(replay), quarantineEvidence)) return false;
 
     result[status] += 1;
     if (status === 'acked') frontier.acknowledge(record.operationId);
-    if (status === 'rejected' && replay.status === 'replayed') {
-      const decision = replay.decision ?? 'unspecified';
-      await this.options.store.quarantine({
-        ownerUserId: this.options.ownerUserId,
-        reason: `remote-replay-not-applied:${decision}`,
-        raw: { command, replay },
-        quarantinedAt: this.now(),
-        key: `${this.options.ownerUserId}:quarantine:replay:${record.operationId}`,
-      });
-    }
     return true;
   }
 
@@ -128,16 +139,49 @@ export class OfflineSyncCommandReplayProcessor {
     return this.options.store.listCommands<unknown>(this.options.ownerUserId);
   }
 
+  private quarantineEvidenceFor(
+    record: OfflineCommandRecord<OfflineSyncCommandEnvelope>,
+    status: 'acked' | 'rejected' | 'unknown' | 'unsupported',
+    replay: OfflineSyncCommandReplayResult,
+    unsupported: PendingQuarantine | null,
+  ): OfflineCommandReplayQuarantineEvidence | undefined {
+    if (status === 'unsupported') {
+      const evidence = unsupported ?? {
+        reason: 'unsupported-replay',
+        raw: record.command,
+        key: `${this.options.ownerUserId}:quarantine:unsupported:${record.operationId}`,
+      };
+      return {
+        reason: evidence.reason,
+        raw: evidence.raw,
+        quarantinedAt: this.now(),
+        key: evidence.key,
+      };
+    }
+    if (status === 'rejected' && replay.status === 'replayed') {
+      return {
+        reason: `remote-replay-not-applied:${replay.decision ?? 'unspecified'}`,
+        raw: { command: record.command, replay },
+        quarantinedAt: this.now(),
+        key: `${this.options.ownerUserId}:quarantine:replay:${record.operationId}`,
+      };
+    }
+    return undefined;
+  }
+
   private async persistResult(
     record: OfflineCommandRecord<OfflineSyncCommandEnvelope>,
     status: OfflineCommandStoreCommandStatus,
     fields: PersistedReplayFields,
+    quarantineEvidence?: OfflineCommandReplayQuarantineEvidence,
   ): Promise<boolean> {
     try {
       const updated = await this.options.store.updateReplayResult<OfflineSyncCommandEnvelope>({
         ownerUserId: this.options.ownerUserId,
         operationId: record.operationId,
         status,
+        expectedStatus: record.status,
+        ...(quarantineEvidence === undefined ? {} : { quarantineEvidence }),
         ...fields,
         updatedAt: this.now(),
       });

@@ -24,13 +24,13 @@ All links use `/#/dev-preview/<widget>/<state>`. Names below are exact registry 
 | status | normal, focusing, waiting, queued, waiting-done, stalled, minimal | actual task status machine normal rows |
 | settings | appearance, light, dark, system, focus, focus-off, routines, routines-completed, all | actual appearance/focus/routines sections |
 | settings | data, data-preview, data-done, safety-preview, safety-done, attachment, attachment-done, siyuan-relay, siyuan-direct, siyuan-cache, backup-setup, backup-resume, backup-enabled, backup-list, backup-preview, backup-done | actual transfer, SiYuan and backup sections with virtual import/restore/directory data; no real permissions/files/network |
-| recovery | before, restored | actual trash dialog and virtual restoration result |
+| recovery | before, structure-before, restored | actual trash dialog, operation preview and virtual restoration result |
 | dashboard | status, queue | actual dashboard normal local status and pending-queue/retry result |
 
 | flow-controls | batch-toolbar, batch-toolbar-mobile, batch-delete, cascade-assign, delete-confirm, link-type, link-action, link-action-parent, link-delete-hint, connection-preview, connection-edit, connection-parent, toolbar, toolbar-mobile, toolbar-link | actual ready Flow menus, dialogs, toolbar and editable connection |
 | flow-panels | palette, palette-unassigned, palette-blackbox, palette-history, right-panel | actual Palette and project panel with explicitly scoped inbox data |
 | text-lists | unassigned, unassigned-mobile, unassigned-edit, unfinished, unfinished-mobile, mobile-todo, mobile-todo-collapsed, delete-single, delete-children | actual normal Text helper lists, drawer and delete controls |
-| focus-shell | trigger, gate-overlay, gate-complete | real entry button and full gate overlay with isolated actions |
+| focus-shell | trigger, gate-overlay, gate-recovery-export-before, gate-recovery-export-result, gate-complete | real entry button, full gate overlay, and memory-only recovery export before/result |
 | feedback | sync, sync-compact, sync-upgrade-required, toast-success, toast-info, update-ready, update-applied, pwa, parking-reminder, parking-eviction | real ready sync/toast/install/parking/version-update feedback |
 ## What “covered” means here
 
@@ -85,7 +85,7 @@ The earlier source scan listed 96 production selector files under src/app (dev-p
 | `app-workspace-shell-core` | `src/app/core/shell/workspace-shell-core.component.ts` | ordinary Demo structural shell |
 | `app-workspace-sidebar-panel` | `src/app/core/shell/workspace-sidebar-panel.component.ts` | ordinary Demo structural shell |
 | `app-workspace-sidebar` | `src/app/core/shell/workspace-sidebar.component.ts` | ordinary Demo structural shell |
-| `app-workspace-startup-hint-overlays` | `src/app/core/shell/workspace-startup-hint-overlays.component.ts` | out of agreed normal-state scope |
+| `app-workspace-startup-hint-overlays` | `src/app/core/shell/workspace-startup-hint-overlays.component.ts` | fixture leaf: startup-hint/* |
 | `app-flow-batch-delete-dialog` | `src/app/features/flow/components/flow-batch-delete-dialog.component.ts` | fixture leaf: flow-controls/* |
 | `app-flow-batch-toolbar` | `src/app/features/flow/components/flow-batch-toolbar.component.ts` | fixture leaf: flow-controls/* |
 | `app-flow-cascade-assign-dialog` | `src/app/features/flow/components/flow-cascade-assign-dialog.component.ts` | fixture leaf: flow-controls/* |
@@ -205,7 +205,7 @@ The source-accounting table above is an inventory, **not** proof that every list
 
 ### Honest remaining coverage boundary
 
-There are still separate integration surfaces without an isolated normal-state fixture: full Flow/Text/Focus workspace containers, legacy dock planner/zen wrappers, workspace/sidebar/startup overlays, and authentication/error/recovery wrappers. Their leaf examples or ordinary unit tests are not equivalent to rendering those containers. The guard intentionally exposes such a gap when that component is changed; it must not be silenced with a fictitious mapping.
+There are still separate integration surfaces without an isolated normal-state fixture: full Flow/Text/Focus workspace containers, legacy dock planner/zen wrappers, workspace/sidebar containers, and authentication/error/recovery wrappers. The startup-hint overlay now has its own real-component leaf fixture. Their leaf examples or ordinary unit tests are not equivalent to rendering those containers. The guard intentionally exposes such a gap when that component is changed; it must not be silenced with a fictitious mapping.
 
 This gate is a source/fixture-test contract, not pixel-perfect browser verification, HMR verification or proof of every possible UI state. New state branches in an existing component still need representative fixture states and human review. Flow screenshot acceptance remains unresolved as recorded above. No browser was replaced or connected to Chrome by this follow-up.
 
@@ -247,3 +247,5 @@ the real SIGNED_IN-before-signIn-result race and stale-owner safety.
 - These leaf fixtures do not mount the full FlowView orchestrator. Production owner/selection/async deletion orchestration is separately verified by its real-view integration regression, not claimed by the leaf fixture.
 
 - Batch deletion modal keyboard/close result: `flow-controls/batch-delete` and `flow-controls/batch-delete-result` use a real modal with a memory-only dismissal result; direct result does not perform a deletion.
+
+- Text association selection: `task-tree/connections` mounts two same-target rows. `task-tree/connections-located` opens directly on the memory-only result.

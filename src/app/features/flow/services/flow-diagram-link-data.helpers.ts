@@ -70,6 +70,8 @@ function createParentChildLinks(tasksToShow: readonly Task[]): GoJSLinkData[] {
       from: task.parentId!,
       to: task.id,
       isCrossTree: false,
+      linkSource: 'hierarchy',
+      relationSemantics: 'hierarchy',
     }));
 }
 
@@ -80,6 +82,8 @@ function createCrossTreeLinkData(connection: Project['connections'][number]): Go
     from: connection.source,
     to: connection.target,
     isCrossTree: true,
+    linkSource: 'stored-connection',
+    relationSemantics: connection.relationKind ?? 'legacy-unknown',
     category: 'crossTree',
     title: connection.title || '',
     description: connection.description || '',

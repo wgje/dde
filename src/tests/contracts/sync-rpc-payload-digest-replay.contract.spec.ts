@@ -7,6 +7,7 @@ const userPreferencesMigrationPath = 'supabase/migrations/20260615020000_sync_up
 const focusConsoleMigrationPath = 'supabase/migrations/20260615030000_sync_upsert_focus_console_rpcs.sql';
 const replayGuardForwardMigrationPath = 'supabase/migrations/20260628193000_sync_rpc_payload_digest_replay_guard.sql';
 const replayDigestStabilityMigrationPath = 'supabase/migrations/20260726000000_sync_rpc_replay_digest_stability.sql';
+const lifecycleClaimsMigrationPath = 'supabase/migrations/20261211160000_task_structure_lifecycle_claims.sql';
 const bootstrapPath = 'scripts/init-supabase.sql';
 
 const syncMutationFunctions = [
@@ -62,7 +63,7 @@ function getLastFunctionSection(sql: string, functionName: string): string {
 
 function getFunctionSections(sql: string, functionName: string): string[] {
   const pattern = new RegExp(
-    String.raw`CREATE OR REPLACE FUNCTION public\.${functionName}\(payload JSONB\)[\s\S]*?\n\$\$;`,
+    String.raw`CREATE OR REPLACE FUNCTION public\.${functionName}\(payload JSONB\)[\s\S]*?AS (\$[A-Za-z_0-9]*\$)[\s\S]*?\n\1;`,
     'g',
   );
   return [...sql.matchAll(pattern)].map(match => match[0]);
@@ -301,6 +302,23 @@ describe('sync RPC payload digest replay guard contract', () => {
       expect(replayIndex).toBeGreaterThanOrEqual(0);
       expect(shapeValidationIndex).toBeGreaterThan(replayIndex);
       expect(batchValidationIndex).toBeGreaterThan(replayIndex);
+    }
+  });
+
+  it('resolves historical generic task and connection ACKs before claim fences', () => {
+    for (const relativePath of [lifecycleClaimsMigrationPath, bootstrapPath]) {
+      const sql = readSql(relativePath);
+
+      for (const functionName of ['sync_upsert_task', 'sync_upsert_connection']) {
+        const section = normalize(getLastFunctionSection(sql, functionName));
+        const replayIndex = section.indexOf(
+          'v_replay_result := public.sync_resolve_operation_replay(v_op_id, v_user, payload)',
+        );
+        const claimFenceIndex = section.indexOf('public.sync_entity_xact_lock(v_user,');
+
+        expect(replayIndex).toBeGreaterThanOrEqual(0);
+        expect(claimFenceIndex).toBeGreaterThan(replayIndex);
+      }
     }
   });
 

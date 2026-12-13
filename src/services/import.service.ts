@@ -719,6 +719,8 @@ export class ImportService {
       description: exportConn.description,
       updatedAt: exportConn.updatedAt,
       deletedAt: exportConn.deletedAt,
+      ...(exportConn.relationKind === undefined ? {} : { relationKind: exportConn.relationKind }),
+      ...(exportConn.identityVersion === undefined ? {} : { identityVersion: exportConn.identityVersion }),
     };
   }
   

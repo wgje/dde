@@ -295,12 +295,12 @@ class NanoflowWidgetDurableReplayTest {
     context.widgetDataStore.edit { it.clear() }
     securePreferences.edit().clear().commit()
     val store = NanoflowWidgetStore(context, securePreferences)
-    store.applyBootstrapPayload(
+    store.seedWidgetBinding(
       WidgetBootstrapPayload(
         widgetToken = "widget-token-$deviceId",
         installationId = "installation-$deviceId",
         deviceId = deviceId,
-        supabaseUrl = "https://example.supabase.co",
+        supabaseUrl = testWidgetSupabaseUrl(),
         bindingGeneration = generation,
         expiresAt = "2035-01-01T00:00:00Z",
         bootstrapNonce = "nonce-$deviceId",

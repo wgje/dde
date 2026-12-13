@@ -29,6 +29,7 @@ import {
   RetryQueueActionQueueSupersessionController,
   type RetryQueueActionQueueSupersessionBridge,
   type RetryQueueActionQueueSupersessionContext,
+  type RetryQueueSupersessionReplayDecision,
 } from './retry-queue-action-queue-supersession.controller';
 import { buildConnectionReplayPayloadSignature } from './connection-sync-operations.helpers';
 import { buildActionQueuePayloadSignature } from '../../../../services/action-queue-identity.helpers';
@@ -393,7 +394,7 @@ export class RetryQueueService extends RetryQueueStorageLayer {
   protected async handleActionQueueSupersessionBeforeReplay(
     item: RetryQueueItem,
     lease: LeaseHandle | null,
-  ): Promise<'proceed' | 'proceed-after-clear' | 'defer'> {
+  ): Promise<RetryQueueSupersessionReplayDecision> {
     return await this.actionQueueSupersession.beforeReplay(item, lease);
   }
 

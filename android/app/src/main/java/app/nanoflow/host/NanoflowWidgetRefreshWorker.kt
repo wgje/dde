@@ -89,6 +89,7 @@ internal class NanoflowWidgetAuthoritativeStatePreferences(
     prefs.remove(stringPreferencesKey("instance.bootstrapNonce.$id"))
     prefs.remove(longPreferencesKey("instance.bootstrapIssuedAt.$id"))
     prefs.remove(stringPreferencesKey("instance.bootstrapPushToken.$id"))
+    prefs.remove(stringPreferencesKey("binding.refreshPending.$id"))
   }
 
   fun readAuthoritativeSummary(
@@ -173,11 +174,14 @@ class NanoflowWidgetRefreshWorker(
     val repository = NanoflowWidgetRepository(applicationContext)
     val appWidgetManager = AppWidgetManager.getInstance(applicationContext)
     val reason = inputData.getString("reason") ?: "unknown"
+    NanoflowWidgetUninstallRecovery.resumeIfNeeded(applicationContext)
     NanoflowWidgetTelemetry.info("widget_refresh_started", mapOf("reason" to reason))
+    NanoflowWidgetTargetedRefresh.recoverPendingBootstrapRefreshesIfPeriodic(applicationContext, reason)
 
-    val outcome = NanoflowWidgetRefreshOrchestrator(
+    val bootstrapSweep = NanoflowWidgetBootstrapSweepState()
+    val orchestrator = NanoflowWidgetRefreshOrchestrator(
       refresh = {
-        repository.refreshInstalledWidgets()
+        NanoflowWidgetTargetedRefresh.refreshFlow(inputData, applicationContext, appWidgetManager, repository, reason, bootstrapSweep)
       },
       render = { ticket ->
         val applied = NanoflowWidgetReceiver.renderAndApplyWidget(
@@ -206,8 +210,12 @@ class NanoflowWidgetRefreshWorker(
           error,
         )
       },
-    ).run()
-    return if (outcome == NanoflowWidgetRefreshOutcome.SUCCESS) Result.success() else Result.retry()
+    )
+    return bootstrapSweep.settleOrRelease { orchestrator.run() }.also { result ->
+      if (result == androidx.work.ListenableWorker.Result.success()) {
+        clearCompletedPendingBootstrapRefresh(applicationContext, inputData)
+      }
+    }
   }
 
   private suspend fun ensureFcmTokenPersisted(context: Context) {
@@ -256,7 +264,7 @@ class NanoflowWidgetRefreshWorker(
 
   companion object {
     private const val UNIQUE_WORK_NAME = "nanoflow-widget-refresh"
-    private const val UNIQUE_PERIODIC_WORK_NAME = "nanoflow-widget-refresh-periodic"
+    internal const val UNIQUE_PERIODIC_WORK_NAME = "nanoflow-widget-refresh-periodic"
     private const val TWA_SESSION_BURST_WORK_PREFIX = "nanoflow-widget-twa-session-burst"
     private const val FOCUS_WAIT_REMINDER_WORK_PREFIX = "nanoflow-widget-focus-wait-reminder"
     private const val GATE_READ_COOLDOWN_REFRESH_WORK_PREFIX = "nanoflow-widget-gate-read-cooldown"
@@ -306,18 +314,11 @@ class NanoflowWidgetRefreshWorker(
         return
       }
       prefs.edit().putLong(TWA_SESSION_BURST_LAST_AT_KEY, nowMs).apply()
-
       val workManager = WorkManager.getInstance(context)
-      TWA_SESSION_BURST_DELAYS_SECONDS.forEachIndexed { index, delaySeconds ->
-        val request = OneTimeWorkRequestBuilder<NanoflowWidgetRefreshWorker>()
-          .setInitialDelay(delaySeconds, TimeUnit.SECONDS)
-          .setInputData(
-            Data.Builder()
-              .putString("reason", "$reason-${delaySeconds}s")
-              .build(),
-          )
-          .build()
-
+      val requests = NanoflowWidgetTwaSessionRefresh.buildBurstRequests(
+        context, reason, nowMs, TWA_SESSION_BURST_DELAYS_SECONDS,
+      )
+      requests.forEachIndexed { index, request ->
         workManager.enqueueUniqueWork(
           "$TWA_SESSION_BURST_WORK_PREFIX-$index",
           ExistingWorkPolicy.REPLACE,

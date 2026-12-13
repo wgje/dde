@@ -217,12 +217,81 @@ describe('offline command stores', () => {
     await expect(store.listCommands('user-1')).resolves.toHaveLength(1);
   });
 
+  it('fences a stale projection preimage without writing command or audit in IndexedDB', async () => {
+    const store = new IndexedDbOfflineCommandStore({ indexedDb, dbName: 'projection-cas-indexeddb' });
+    await store.putProjection({
+      key: 'user-1:projection:task:task-1', ownerUserId: 'user-1', entityType: 'task', entityId: 'task-1',
+      value: { name: 'remote' }, version: 2, updatedAt: '2026-11-14T00:00:02.000Z',
+    });
+    const before = await store.exportOwner('user-1');
+
+    await expect(store.commitLocalChange({ ...write, expectedProjection: null })).resolves.toEqual({
+      kind: 'projection-changed', projection: before.projections[0],
+    });
+    await expect(store.exportOwner('user-1')).resolves.toEqual(before);
+  });
+
+  it('fences a stale projection preimage without writing command or audit in LocalStorage', async () => {
+    const values = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => { values.set(key, value); },
+      removeItem: () => undefined, clear: () => undefined, key: () => null, length: 0,
+    } as unknown as Storage;
+    const store = new LocalStorageOfflineCommandStore({ storage });
+    await store.putProjection({
+      key: 'user-1:projection:task:task-1', ownerUserId: 'user-1', entityType: 'task', entityId: 'task-1',
+      value: { name: 'remote' }, version: 2, updatedAt: '2026-11-14T00:00:02.000Z',
+    });
+    const before = await store.exportOwner('user-1');
+
+    await expect(store.commitLocalChange({ ...write, expectedProjection: null })).resolves.toEqual({
+      kind: 'projection-changed', projection: before.projections[0],
+    });
+    await expect(store.exportOwner('user-1')).resolves.toEqual(before);
+  });
+
   it('accepts duplicate idempotent writes and rejects conflicting operation collisions', async () => {
     const store = new IndexedDbOfflineCommandStore({ indexedDb, dbName: 'idempotent-' + Math.random() });
     await store.commitLocalChange(write);
-    await expect(store.commitLocalChange(write)).resolves.toBeUndefined();
+    await expect(store.commitLocalChange(write)).resolves.toMatchObject({ kind: 'already-recorded' });
     await expect(store.commitLocalChange({ ...write, command: { ...write.command, command: { type: 'different' } } })).rejects.toThrow('operationId collision');
   });
+
+  it('fences a terminal command from recapture in IndexedDB', async () => {
+    const store = new IndexedDbOfflineCommandStore({ indexedDb, dbName: 'terminal-recapture-indexeddb' });
+    await store.commitLocalChange(write);
+    await store.updateReplayResult({
+      ownerUserId: 'user-1', operationId: 'op-1', status: 'rejected', decision: 'domain-rejected',
+    });
+    const before = await store.exportOwner('user-1');
+
+    await expect(store.commitLocalChange(write)).resolves.toMatchObject({
+      kind: 'already-recorded', command: before.commands[0], projection: before.projections[0],
+    });
+    await expect(store.exportOwner('user-1')).resolves.toEqual(before);
+  });
+
+  it('fences a terminal command from recapture in LocalStorage', async () => {
+    const values = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => { values.set(key, value); },
+      removeItem: () => undefined, clear: () => undefined, key: () => null, length: 0,
+    } as unknown as Storage;
+    const store = new LocalStorageOfflineCommandStore({ storage });
+    await store.commitLocalChange(write);
+    await store.updateReplayResult({
+      ownerUserId: 'user-1', operationId: 'op-1', status: 'rejected', decision: 'domain-rejected',
+    });
+    const before = await store.exportOwner('user-1');
+
+    await expect(store.commitLocalChange(write)).resolves.toMatchObject({
+      kind: 'already-recorded', command: before.commands[0], projection: before.projections[0],
+    });
+    await expect(store.exportOwner('user-1')).resolves.toEqual(before);
+  });
+
   it('rejects concurrent operation collisions across connections without overwriting committed evidence', async () => {
     const dbName = 'concurrent-command-collision';
     const first = new IndexedDbOfflineCommandStore({ indexedDb, dbName });
@@ -245,7 +314,7 @@ describe('offline command stores', () => {
       second.commitLocalChange(conflictingWrite),
     ]);
 
-    expect(outcomes[0]).toEqual({ status: 'fulfilled', value: undefined });
+    expect(outcomes[0]).toEqual({ status: 'fulfilled', value: { kind: 'written' } });
     expect(outcomes[1]).toEqual({ status: 'rejected', reason: expect.objectContaining({ message: 'Offline command operationId collision' }) });
     const exported = await second.exportOwner('user-1');
     expect(exported.projections).toEqual([expect.objectContaining({ value: { name: 'offline' }, version: 1 })]);
@@ -278,12 +347,126 @@ describe('offline command stores', () => {
     await expect(Promise.all([
       first.commitLocalChange(write),
       second.commitLocalChange(write),
-    ])).resolves.toEqual([undefined, undefined]);
+    ])).resolves.toEqual([{ kind: 'written' }, expect.objectContaining({ kind: 'already-recorded' })]);
 
     const exported = await first.exportOwner('user-1');
     expect(exported.projections).toHaveLength(1);
     expect(exported.commands).toHaveLength(1);
     expect(exported.audits).toHaveLength(1);
+  });
+
+  it('commits rejected replay status, audit, and quarantine evidence atomically with expected-status fencing', async () => {
+    const store = new IndexedDbOfflineCommandStore({ indexedDb, dbName: 'replay-atomic-quarantine' });
+    await store.commitLocalChange(write);
+    const evidence = {
+      reason: 'remote-replay-not-applied:domain-rejected',
+      raw: { command: write.command.command, replay: { success: false } },
+      quarantinedAt: '2026-11-14T00:00:01.000Z',
+      key: 'user-1:quarantine:replay:op-1',
+    };
+
+    await expect(store.updateReplayResult({
+      ownerUserId: 'user-1', operationId: 'op-1', status: 'rejected', expectedStatus: 'pending',
+      decision: 'domain-rejected', rawResponse: { applied: false }, quarantineEvidence: evidence,
+    })).resolves.toMatchObject({ status: 'rejected' });
+    const exported = await store.exportOwner('user-1');
+    expect(exported.commands[0]).toMatchObject({ status: 'rejected' });
+    expect(exported.audits[0]).toMatchObject({ queueResult: 'rejected', remoteDecision: 'domain-rejected' });
+    expect(exported.quarantine).toEqual([expect.objectContaining(evidence)]);
+
+    await expect(store.updateReplayResult({
+      ownerUserId: 'user-1', operationId: 'op-1', status: 'rejected', expectedStatus: 'pending',
+      quarantineEvidence: { ...evidence, key: 'user-1:quarantine:replay:op-1-stale' },
+    })).resolves.toBeNull();
+    await expect(store.updateReplayResult({
+      ownerUserId: 'user-2', operationId: 'op-1', status: 'rejected', expectedStatus: 'pending',
+      quarantineEvidence: { ...evidence, key: 'user-2:quarantine:replay:op-1' },
+    })).resolves.toBeNull();
+    const after = await store.exportOwner('user-1');
+    expect(after.commands[0]).toMatchObject({ status: 'rejected' });
+    expect(after.quarantine).toHaveLength(1);
+  });
+
+  it('rolls back replay status and audit when quarantine evidence cannot be committed', async () => {
+    const store = new IndexedDbOfflineCommandStore({ indexedDb, dbName: 'replay-atomic-quarantine-failure' });
+    await store.commitLocalChange(write);
+    const before = await store.exportOwner('user-1');
+
+    await expect(store.updateReplayResult({
+      ownerUserId: 'user-1', operationId: 'op-1', status: 'rejected', expectedStatus: 'pending',
+      decision: 'domain-rejected',
+      quarantineEvidence: {
+        reason: 'remote-replay-not-applied:domain-rejected',
+        raw: { uncloneable: () => undefined },
+        quarantinedAt: '2026-11-14T00:00:01.000Z',
+        key: 'user-1:quarantine:replay:op-1',
+      },
+    })).rejects.toThrow();
+
+    await expect(store.exportOwner('user-1')).resolves.toEqual(before);
+  });
+
+  it('commits replay status and quarantine evidence in one LocalStorage envelope and fences stale status', async () => {
+    const values = new Map<string, string>();
+    const storage = { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => { values.set(key, value); }, removeItem: () => undefined, clear: () => undefined, key: () => null, length: 0 } as unknown as Storage;
+    const store = new LocalStorageOfflineCommandStore({ storage });
+    await store.commitLocalChange(write);
+    const evidence = {
+      reason: 'remote-replay-not-applied:domain-rejected',
+      raw: { command: write.command.command, replay: { success: false } },
+      quarantinedAt: '2026-11-14T00:00:01.000Z',
+      key: 'user-1:quarantine:replay:op-1',
+    };
+
+    await expect(store.updateReplayResult({
+      ownerUserId: 'user-1', operationId: 'op-1', status: 'rejected', expectedStatus: 'pending',
+      decision: 'domain-rejected', rawResponse: { applied: false }, quarantineEvidence: evidence,
+    })).resolves.toMatchObject({ status: 'rejected' });
+    const exported = await store.exportOwner('user-1');
+    expect(exported.commands[0]).toMatchObject({ status: 'rejected' });
+    expect(exported.audits[0]).toMatchObject({ queueResult: 'rejected', remoteDecision: 'domain-rejected' });
+    expect(exported.quarantine).toEqual([expect.objectContaining(evidence)]);
+
+    const before = values.get('nanoflow-offline-command-store:local-storage') ?? '';
+    await expect(store.updateReplayResult({
+      ownerUserId: 'user-1', operationId: 'op-1', status: 'rejected', expectedStatus: 'pending',
+      quarantineEvidence: { ...evidence, key: 'user-1:quarantine:replay:op-1-stale' },
+    })).resolves.toBeNull();
+    expect(values.get('nanoflow-offline-command-store:local-storage')).toBe(before);
+    expect((await store.exportOwner('user-1')).quarantine).toHaveLength(1);
+  });
+
+  it('keeps LocalStorage replay status pending when the envelope write fails', async () => {
+    const values = new Map<string, string>();
+    let failWrites = false;
+    const storage = {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        if (failWrites) throw new Error('storage write failed');
+        values.set(key, value);
+      },
+      removeItem: () => undefined, clear: () => undefined, key: () => null, length: 0,
+    } as unknown as Storage;
+    const store = new LocalStorageOfflineCommandStore({ storage });
+    await store.commitLocalChange(write);
+    const before = values.get('nanoflow-offline-command-store:local-storage') ?? '';
+
+    failWrites = true;
+    await expect(store.updateReplayResult({
+      ownerUserId: 'user-1', operationId: 'op-1', status: 'rejected', expectedStatus: 'pending',
+      quarantineEvidence: {
+        reason: 'remote-replay-not-applied:domain-rejected',
+        raw: { command: write.command.command },
+        quarantinedAt: '2026-11-14T00:00:01.000Z',
+        key: 'user-1:quarantine:replay:op-1',
+      },
+    })).rejects.toThrow('storage write failed');
+    failWrites = false;
+
+    expect(values.get('nanoflow-offline-command-store:local-storage')).toBe(before);
+    const exported = await store.exportOwner('user-1');
+    expect(exported.commands[0]).toMatchObject({ status: 'pending' });
+    expect(exported.quarantine).toEqual([]);
   });
 
   it('supports localStorage fallback with a versioned envelope', async () => {

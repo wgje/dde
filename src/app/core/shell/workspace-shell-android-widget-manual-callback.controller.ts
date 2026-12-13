@@ -10,7 +10,8 @@ interface WorkspaceShellAndroidWidgetManualCallbackWindow {
 
 interface WorkspaceShellAndroidWidgetManualCallbackOptions {
   pendingCallback: WritableSignal<AndroidWidgetBootstrapCallbackResult | null>;
-  beforeUnloadManager: Pick<BeforeUnloadManagerService, 'suppressNextConfirmation'>;
+  beforeUnloadManager: Pick<BeforeUnloadManagerService, 'suppressNextConfirmation'>
+    & Partial<Pick<BeforeUnloadManagerService, 'clearSuppressedConfirmation'>>;
   logger: Pick<CategoryLogger, 'warn'>;
   getWindow: () => WorkspaceShellAndroidWidgetManualCallbackWindow | undefined;
   getDocument: () => Document | object | undefined;
@@ -26,8 +27,9 @@ export class WorkspaceShellAndroidWidgetManualCallbackController {
     if (!windowRef) return;
 
     const runtimePlatform = this.options.readRuntimePlatform();
+    // Chrome blocks external-scheme navigations without a user gesture. A TWA is
+    // rendered by Chrome too, so both Android surfaces need the explicit action.
     const requiresManualCallback = runtimePlatform.isAndroid
-      && !runtimePlatform.isTwa
       && this.options.getDocument() !== undefined;
 
     if (!requiresManualCallback) {
@@ -45,39 +47,59 @@ export class WorkspaceShellAndroidWidgetManualCallbackController {
   }
 
   continueManualCallback(): void {
-    this.navigateWithUserGesture('assign', 'Android widget callback 使用显式确认回跳');
+    this.navigateWithUserGesture('assign', 'callbackUrl', 'Android widget callback 使用显式确认回跳');
   }
 
   useIntentFallback(): void {
-    this.navigateWithUserGesture('replace', 'Android widget callback 使用显式 intent fallback');
+    this.navigateWithUserGesture('replace', 'callbackIntentUrl', 'Android widget callback 使用显式 intent fallback');
   }
 
   dismiss(): void {
+    this.clearSuppressedConfirmationSafely();
     this.options.pendingCallback.set(null);
   }
 
-  private navigateWithUserGesture(action: 'assign' | 'replace', logMessage: string): void {
+  private navigateWithUserGesture(
+    action: 'assign' | 'replace',
+    target: 'callbackUrl' | 'callbackIntentUrl',
+    logMessage: string,
+  ): void {
     const callback = this.options.pendingCallback();
     const windowRef = this.options.getWindow();
     if (!callback || !windowRef) return;
 
     this.safeWarn(logMessage);
-    try {
-      windowRef.location[action](callback.callbackIntentUrl);
-    } catch (error) {
-      this.safeWarn('Android widget callback 回跳失败', { action, error });
-      return;
-    }
-
+    // Register the beforeunload suppression before dispatching navigation, or the
+    // browser may prompt on the way out and never deliver the callback.
     try {
       this.options.beforeUnloadManager.suppressNextConfirmation();
     } catch (error) {
-      this.safeWarn('Android widget callback beforeunload 抑制失败，已继续清理 pending callback', {
+      this.safeWarn('Android widget callback beforeunload 抑制失败，继续尝试回跳', {
         action,
         error,
       });
     }
-    this.options.pendingCallback.set(null);
+
+    try {
+      windowRef.location[action](callback[target]);
+    } catch (error) {
+      this.clearSuppressedConfirmationSafely();
+      this.safeWarn('Android widget callback 回跳失败', { action, error });
+      return;
+    }
+
+    // A dispatched navigation can still be silently blocked (external scheme
+    // without a trusted gesture), so keep the pending callback for retry or the
+    // intent fallback. Only an explicit dismiss or an actual document teardown
+    // clears it.
+  }
+
+  private clearSuppressedConfirmationSafely(): void {
+    try {
+      this.options.beforeUnloadManager.clearSuppressedConfirmation?.();
+    } catch (error) {
+      this.safeWarn('Android widget callback beforeunload 抑制取消失败', { error });
+    }
   }
 
   private safeWarn(message: string, data?: unknown): void {

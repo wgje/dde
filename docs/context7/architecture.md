@@ -69,6 +69,14 @@ Regression coverage lives in `project-state-task-visibility.spec.ts` and the iso
 | Flow | `src/app/features/flow/` | GoJS templates, layout, events, diagram lifecycle |
 | Observability | `src/services/sentry-lazy-loader.service.ts`, `src/services/logger.service.ts` | lazy Sentry capture, categorized logging |
 
+## Recovery package export
+
+The Focus Gate recovery action is a read-only evidence export boundary. `FullRecoveryDownloadService` captures an auth identity fence before reading `ProjectStateService.getProjectsWithCurrentData()` and rechecks the fence before creating a download. It never acknowledges or completes the Gate and never clears RetryQueue, ActionQueue, conflict, cursor, or recovery evidence. Repeated clicks are serialized by its `exporting` signal.
+
+The package includes local recovery evidence even when a retryable cloud read fails. `DisasterBackupService` marks `coverage.includesCloudUserState=false` and records the deferred table/reason in diagnostics while preserving local project, queue, conflict, cursor, and replay material. Authentication, permission, upgrade, validation, business-rule, and foreign-key errors remain fail-closed. The Gate click handler consumes the rejected promise after the service has shown its user-facing error so one failure does not become a second unhandled-rejection report.
+
+The development preview states `gate-recovery-export-before` and `gate-recovery-export-result` exercise this boundary with an in-memory exporter; they do not create files, touch storage, or perform network writes.
+
 ## Rendering Model
 
 Angular components should be standalone and use `ChangeDetectionStrategy.OnPush`. Angular 19 function APIs such as `input()`, `output()`, and `viewChild()` are preferred for new code.
@@ -128,3 +136,14 @@ Cloud data access should use typed mappers and centralized error conversion thro
 Development previews mount real Flow, Focus, Gate and capture leaves with component-scoped memory providers. Preview-only Focus triggers can suppress the global workspace event, and an embedded Gate can opt out of body-scroll locking while preserving the parent overflow value. These seams do not alter the ordinary workspace event path.
 
 Flow palette previews may receive an explicit local Black Box projection. The production palette still reads the normal focus store when no projection is supplied; the optional projection prevents a preview from reading account-wide state.
+
+## External widget navigation authority (2026-12-13)
+
+The exported widget provider requires `android.permission.BIND_APPWIDGET`. System lifecycle callbacks and app-created PendingIntents retain their authority; an arbitrary app broadcast cannot borrow the stored widget credential. A shell command may itself hold this permission, so security verification uses a different unprivileged application UID and the system broadcast delivery record.
+
+Public Activity extras and public/deferred Web startup URLs are navigation inputs. Historical `mark-gate-read` and `mark-gate-complete` intents open Focus tools and discard the target entry instead of mutating data. The startup action resolver repeats the safe navigation boundary. User-pressed Gate controls retain the dedicated native durable replay or in-app action path; an entity UUID is never proof of user intent.
+
+Widget credential requests require a valid hosted Supabase origin pinned in BuildConfig. A missing or placeholder pin rejects bootstrap before secure writes, even when a runtime URL names a syntactically valid project. Stored and archived uninstall origins must equal the pin. Rejection preserves binding, pending bootstrap and outbox evidence.
+
+Android browser and TWA bootstrap callback navigation waits for an explicit user gesture. Dispatch alone does not prove navigation succeeded: the in-memory callback stays available for retry or intent fallback until explicit dismissal or document teardown. It is not persisted as a token-bearing URL.
+Chrome reference checked through Context7 on 2026-12-13: https://developer.chrome.com/docs/android/intents states that Chrome does not launch external applications for Intent URIs initiated without a user gesture. The TWA callback uses a synchronous user action for both custom-scheme and intent fallback paths; timers are not a replacement for that gesture.

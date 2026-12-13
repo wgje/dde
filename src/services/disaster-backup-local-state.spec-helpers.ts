@@ -80,13 +80,14 @@ export function registerDisasterBackupLocalStateSpecs(context: DisasterBackupLoc
 
       const service = injector.get(DisasterBackupService);
 
-      await expect(service.buildLocalPayload([context.createProject()], {
+      const payload = await service.buildLocalPayload([context.createProject()], {
         autoBackupEnabled: true,
         autoBackupIntervalMs: 900000,
-      })).rejects.toThrow(/Backup table user_preferences query failed/i);
-      expect(logger.error).toHaveBeenCalledWith(
-        'Failed to fetch backup table',
-        expect.objectContaining({ table: 'user_preferences', error: queryError }),
+      });
+      expect(payload.coverage.includesCloudUserState).toBe(false);
+      expect(logger.warn).toHaveBeenCalledWith(
+        'Failed to fetch backup table; exporting local evidence with cloud coverage deferred',
+        expect.objectContaining({ table: 'user_preferences', errorType: 'ServiceUnavailableError' }),
       );
     });
 
