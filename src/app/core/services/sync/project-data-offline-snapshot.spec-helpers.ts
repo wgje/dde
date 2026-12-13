@@ -886,6 +886,7 @@ export function registerProjectDataOfflineSnapshotSpecs(): void {
       }, 10000);
 
       it('saveOfflineSnapshotAndWait 在 IndexedDB open 无事件且 localStorage 失败时应超时拒绝', async () => {
+        const realSetTimeout = globalThis.setTimeout;
         vi.useFakeTimers();
         const localStorageSetItemSpy = mockOfflineSnapshotStorageQuota('user-1');
         const request: FakeOpenRequest = {
@@ -918,7 +919,16 @@ export function registerProjectDataOfflineSnapshotSpecs(): void {
 
           // A writer can arm its next timeout after the previous deadline's promise settles.
           // Step the clock in bounded rounds so an unsettled save fails the assertion, not the runner timeout.
+          // The save path first awaits a real Web Crypto digest before it arms the 5s IndexedDB
+          // timeout. On a slow CI runner virtual time can exhaust this budget before that digest
+          // resolves, leaving no timer to advance. Yield to the real loop until the timeout is armed.
+          const flushRealAsyncWork = async (): Promise<void> => {
+            for (let wait = 0; wait < 50 && vi.getTimerCount() === 0; wait++) {
+              await new Promise<void>(resolve => realSetTimeout(resolve, 20));
+            }
+          };
           for (let round = 0; round < 5 && outcomes.length < 2; round++) {
+            await flushRealAsyncWork();
             await vi.advanceTimersByTimeAsync(5_000);
           }
           expect(outcomes).toEqual(['rejected', 'rejected']);

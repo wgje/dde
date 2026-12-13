@@ -2,6 +2,25 @@
 
 本指南用于 NanoFlow 测试机，不代替发布门禁。工具就绪、模型任务完成、小组件业务通过是三个不同结论。
 
+## 2026-12-13 当前状态（CURRENT）
+
+> 本节晚于下列历史记录；旧段落的失败现场保留，不回写成通过。
+
+- 设备与工具：`a472af56`、Android 16、user 0；直接 `mobile_diagnose` 5/5 必需检查通过，helper 1.2.0/code6/protocol2 已安装、启用、可达；scrcpy 5.0.1 与 FFmpeg 可用；无进行中的 ARTEMIS 任务。
+- 历史阻断：`scrcpy` 缺失与 `INSTALL_FAILED_USER_RESTRICTED` 均为 **HISTORICAL/RESOLVED**，依据为本轮实机诊断、`scrcpy --version` 和主空间安装成功；旧段落只作历史证据。
+- 候选 APK：`app.nanoflow.twa 0.1.2 / code 3`，SHA-256 `FD3411D6039AFE0F85FB181580F8D50E1DB71C40878ECBA3433B7E4282E954B5`；已安装到 user 0，设备拉取的 `base.apk` 哈希与构建产物一致。
+- 生产 SQL：5 条选定迁移经 Supabase MCP 逐条执行成功；读回 ledger 253 行，max `20261213105529`；既有 34 个小组件实例 ID 摘要 `73e88d66…` 未变；历史 `released` 行数为 0。回执：`D:\Tools\artemis-local\selected-mcp-release-20261213\`。
+- 生产 Edge：5 个函数已部署并读回 source parity（`allEqual=true`）与鉴权 smoke（`allPassed=true`，无效请求返回 400/401，不是 503）。版本：bootstrap-ticket 1、register 12、summary 20、focus-action 12、black-box-action 12。
+- 实际创建：本轮通过 Launcher 新建 `appWidgetId=342`，系统 `dumpsys appwidget` 读回 user 0 / `app.nanoflow.twa`，既有 326–331 均保留。截图：`D:/Tools/artemis-local/widget342-created-20261213.png`；scrcpy 实际录制得到 `widget342-toolchain-recording-20261213.mp4`（H.264，1920×1280，23.954 秒）。这段静态录屏证明录制链可用，不能证明拖拽丝滑。
+- 未完成：本次修复 Web 尚未部署；新组件342的真实绑定、动作、离线补传、缩放/旋转与摘要读回仍为 **NOT_RUN**。一台平板不能证明手机布局或跨设备时延，两项保持 `UNKNOWN`。
+
+### 本轮执行路径（只新建一个实例）
+
+1. user 0 桌面空白处长按 → 系统「小组件」→「安卓小部件」→「NanoFlow Android Host」→ `NanoFlow 2×2`；只放置本轮新实例，记录新 `appWidgetId`，不操作既有实例。
+2. 点击新实例，用测试账号完成登录/绑定；等待回调与首轮摘要刷新，读回实例、owner、回调接受和摘要 HTTP 200。
+3. 另起录屏验证拖拽、阻尼、回弹与首次刷新；录屏只作为动效证据。
+4. 另起离线轮次验证断网动作与恢复补传；再单独验证 2×2、横向/纵向拉伸、旋转和系统字体放大。每项使用独立回执，不能合并成一次“全部通过”。
+
 ## 测试边界与配置
 
 - ARTEMIS 独立安装在 `D:\Tools\artemis`，本机运行配置在 `D:\Tools\artemis-local`；业务依赖不混入 Python 环境。
@@ -166,7 +185,7 @@ adb -s <serial> shell dumpsys appwidget
 - ARTEMIS 诊断 5 项必需检查通过。辅助组件 v1.2.0 成功返回截图和 47 个界面元素。Pro trace `93c3d7fe-34b0-4d49-b78b-9773f87d1469` 完成一次只读观察，确认副空间桌面可见既有实例 8 的专注界面和常用动作。此任务关闭了自动终审，完成结论取自截图、笔记与 ADB 读回。
 - Pro trace `6025f47d-8d12-4f8c-827c-b7c8f1b24771` 开启终审后完成，桌面小组件可见性一项通过，失败及不确定均为 0。`stdout.log` 记录终审结果，本次未生成 `stderr.log`。检查范围为既有实例的只读画面。
 - 独立布局测试包 `app.nanoflow.widgetlab` 已构建。该次构建的 SHA-256 为 `fd67e2924d743211b99efc9efa77ebd163c80cfc5b79aae303764b12f558713e`，APK 无 `INTERNET` 权限、版本 `0.1.2 / code 5`，只包含本地合成样例。它只能验证 Launcher 展示和尺寸交互，不能作为真实绑定、云同步或离线补传的通过证据。
-- 定向安装到 user 10 时，HyperOS 返回 `INSTALL_FAILED_USER_RESTRICTED: Install canceled by user`；系统安装确认 Activity 运行在主空间 user 0，而当前操作空间是 user 10，候选包仍未安装。副空间现有 NanoFlow 仍为 `0.1.2 / code 3`。
+- 定向安装到 user 10 时，HyperOS 返回 `INSTALL_FAILED_USER_RESTRICTED: Install canceled by user`；系统安装确认 Activity 运行在主空间 user 0，而当前操作空间是 user 10，候选包仍未安装。副空间现有 NanoFlow 仍为 `0.1.2 / code 3`。（历史：2026-12-13 主空间安装限制已解除，见 CURRENT。）
 - 原生宿主回归当前为 `58 suites / 429 tests / 408 widget tests`，0 failures / 0 errors / 0 skipped。真实新建、绑定、动作同步、离线补传、手机适配、平板缩放、动画和跨设备延迟仍为 `NOT_RUN` 或 `UNKNOWN`。
 - 当日 ARTEMIS 必需检查 5/5 通过。该次副空间验收未录屏。主空间的录屏实测见下节。只有一台设备，跨设备延迟保持 `UNKNOWN`。
 ### HyperOS 多用户安装顺序
@@ -219,7 +238,7 @@ Pro 轨迹 `cbf9c3b7-8e85-402e-b217-bf93752177c3` 在 user 0 创建实例 `328`�
 3. 只向这个实例加载合成数据。运行 `adb -P 5038 -s <serial> shell am start -W --user 0 -f 0x10008000 -n app.nanoflow.widgetlab/app.nanoflow.host.WidgetLayoutLabActivity --ez seed true --ei appWidgetId <id>`。看到「已加载合成布局样例」后回到桌面，验证该实例在实际尺寸下的布局、缩放和录屏。
 4. 合成数据只用于界面验收。绑定、账号隔离、离线动作补传和跨设备更新使用带网络的测试宿主与隔离数据，分别核对服务端回执。
 
-2026-12-11 历史复测（次日已解决，见下节）：签名 APK SHA-256 为 `ed81dcf2db0b1b868c864fa8e33023fc6a8a1bf299bc24098d8a7669646d398d`。主空间两次安装均返回 `INSTALL_FAILED_USER_RESTRICTED`，在辅助组件观察窗口内未发现系统确认对话框，包管理器读回未安装。主空间的 ARTEMIS 5/5 检查、ADB 截图和层级通过。Pro `c4e9d793-7e1f-41eb-944e-13e03c6f1208` 完成一次只读观察，自动复核三项无结论，`stderr.log` 未生成。既有实例 `326`、`327` 仍可见。
+2026-12-11 历史复测（HISTORICAL/RESOLVED；2026-12-13 主空间安装与辅助组件均通过，见 CURRENT）：签名 APK SHA-256 为 `ed81dcf2db0b1b868c864fa8e33023fc6a8a1bf299bc24098d8a7669646d398d`。主空间两次安装均返回 `INSTALL_FAILED_USER_RESTRICTED`，在辅助组件观察窗口内未发现系统确认对话框，包管理器读回未安装。主空间的 ARTEMIS 5/5 检查、ADB 截图和层级通过。Pro `c4e9d793-7e1f-41eb-944e-13e03c6f1208` 完成一次只读观察，自动复核三项无结论，`stderr.log` 未生成。既有实例 `326`、`327` 仍可见。
 
 ### 2026-12-12 主空间安装与录屏复验
 
@@ -355,7 +374,7 @@ ARTEMIS Pro 轨迹 `7f00fd4c-3454-46e4-ad3d-0540e69fad00` 识别了组件，但�
 - `scrcpy 5.0.1` 与 FFmpeg 已就绪，拖拽、阻尼、回弹和首次刷新可以录屏；录屏只证明动效，不证明业务写入。
 - 手机/平板适配：平板固定 user 0，用本轮新实例在默认 `2x2`、横向拉伸、纵向拉伸、旋转、系统字体放大下各观察一次；每次读回 `appWidgetId` 与尺寸，确认无裁切、重叠、空白和不可点区域。手机布局必须在真实手机或等价最小宽度环境单独验收。
 - 2026-12-13 隔离预览 Pro 任务 `a87b7fea-af8d-48e7-a00f-1733462f2b2a` 的边界：`status=completed`、`test_summary` 报 10 passed，但权威 `elapsed_seconds=746.5`，超过任务自定的 8 分钟预算，因此“端到端 8 分钟预算”应记为 **FAIL**，不能按 `notes/output.md` 的 PASS 复述。`output.md` 的“4 次交互”未计入 Step 2 的等待和 ADB 启动，只能按 step ledger 解释，不能当作操作次数上限证明。界面观察（目标 URL 打开、`返回小组件` 反馈、`暂时留在当前页面` 生效）可作为隔离预览 UI 链证据；录屏由框架托管 330.9 秒，但设备端没有本次新增 mp4，未取得本地文件路径，录屏产物路径记为 `UNKNOWN`。该任务不构成真实小组件绑定或业务验收。
-- 当前边界：新 APK 尚未在真实设备完成两阶段绑定；真实创建、绑定、动作、离线、账号切换与远端读回仍为 `NOT_RUN`。一台平板不能证明手机布局与跨设备延迟，这两项保持 `UNKNOWN`。本地回放、隔离预览和工具就绪都不等于生产部署或业务通过。
+- 当前边界：新 APK（SHA-256 `FD3411D6039AFE0F85FB181580F8D50E1DB71C40878ECBA3433B7E4282E954B5`）已安装到 user 0，但真实创建、绑定、动作、离线、账号切换与远端读回仍为 `NOT_RUN`。一台平板不能证明手机布局与跨设备延迟，这两项保持 `UNKNOWN`。本地回放、隔离预览和工具就绪都不等于生产部署或业务通过。
 
 ### 2026-12-13 Root evidence reconciliation
 
