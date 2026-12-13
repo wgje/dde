@@ -1,0 +1,81 @@
+import { ChangeDetectionStrategy, Component, Input, OnChanges, ViewChild, inject } from '@angular/core';
+import { DockConsoleStackComponent } from '../features/parking/components/dock-console-stack.component';
+import { DockMobileDrawerComponent } from '../features/parking/components/dock-mobile-drawer.component';
+import { DEMO_DESKTOP_DOCK_PROVIDERS, DemoDesktopDockMemory } from './demo-desktop-dock-preview.providers';
+
+@Component({
+  selector: 'app-demo-dock-focus-preview',
+  standalone: true,
+  imports: [DockConsoleStackComponent, DockMobileDrawerComponent],
+  providers: DEMO_DESKTOP_DOCK_PROVIDERS,
+  changeDetection: ChangeDetectionStrategy.OnPush,
+  template: `
+    <section class="focus-preview" aria-label="手机 Focus 停泊坞演示">
+      <div class="focus-main" [hidden]="state === 'mobile-focus-preview' && !returnedToMain" [attr.inert]="state === 'mobile-focus-open' ? '' : null">
+        <app-dock-console-stack [overrideEntries]="memory.consoleEntries()" [canMutate]="true" [spaciousMobile]="true" [quietPresentation]="true" />
+      </div>
+      <app-dock-mobile-drawer
+        [entries]="memory.orderedDockEntries()"
+        [projects]="[]"
+        [focusActive]="true"
+        [interactive]="true"
+        [readOnly]="false"
+        [activeView]="'text'"
+        (taskConfirmed)="memory.switchToTask($event)"
+        (dismissed)="closeDrawer()" />
+    </section>
+  `,
+  styles: [`
+    :host { display: block; }
+    .focus-preview {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100dvh;
+      margin: 0;
+      overflow: hidden;
+      container-type: size;
+      transform: translateZ(0);
+      border: 0;
+      border-radius: 0;
+      background: radial-gradient(ellipse at 50% 42%, #202e26 0%, #111814 68%);
+      color: #eef2e9;
+      --dock-focus-mobile-width: calc(100cqw - 24px);
+      --dock-focus-mobile-height: calc(100cqh - 136px);
+    }
+    .focus-main {
+      position: absolute;
+      inset: 52px 12px 52px;
+      display: grid;
+      place-items: center;
+    }
+    .focus-main[hidden] { display: none; }
+  `],
+})
+export class DemoDockFocusPreviewComponent implements OnChanges {
+  @Input() state = 'mobile-focus';
+  @ViewChild(DockMobileDrawerComponent) private drawer?: DockMobileDrawerComponent;
+  readonly memory = inject(DemoDesktopDockMemory);
+  returnedToMain = false;
+
+  constructor() { this.memory.reset('mobile-focus'); }
+
+  ngOnChanges(): void {
+    this.returnedToMain = false;
+    this.memory.reset('mobile-focus');
+    queueMicrotask(() => this.applyState());
+  }
+
+  ngAfterViewInit(): void { queueMicrotask(() => this.applyState()); }
+
+  closeDrawer(): void { this.returnedToMain = true; }
+
+  private applyState(): void {
+    if (!this.drawer) return;
+    const opened = this.state !== 'mobile-focus';
+    const candidate = this.memory.comboSelectEntries()[0]?.taskId ?? null;
+    this.drawer.opened.set(opened);
+    this.drawer.sheetExpanded.set(false);
+    this.drawer.previewTaskId.set(this.state === 'mobile-focus-preview' ? candidate : null);
+  }
+}

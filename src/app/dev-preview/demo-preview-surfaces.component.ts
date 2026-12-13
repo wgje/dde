@@ -123,7 +123,7 @@ import { DemoPreviewMemoryService } from './demo-preview-memory.service';
                 <button type="button" data-testid="follower-recovery-export" (click)="followerRecoveryExported.set(true)">导出安全包</button>
                 @if (followerRecoveryExported() || state() === 'follower-exported') { <output data-testid="follower-recovery-result">已保留待核对记录</output> }
               }
-              <app-dock-focus-scene [active]="true" [scrimOn]="sceneScrimOn()" [backdropInteractive]="state() !== 'follower-recovery' && state() !== 'follower-exported'" [sceneMode]="sceneMode()" [reducedMotion]="true" />
+              <app-dock-focus-scene [active]="true" [scrimOn]="sceneScrimOn()" [backdropInteractive]="state() !== 'follower-recovery' && state() !== 'follower-exported'" [sceneMode]="sceneMode()" [reducedMotion]="true" [quietPresentation]="true" [keepStageWithScrimOff]="true" />
             </div>
           }
         }

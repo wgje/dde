@@ -251,7 +251,11 @@ Focus 场景中的遮罩、雷达和 Zen 画面都是帮助收窄注意力的界
 
 抽屉采用圆弧上沿和柔和的任务边界，主要操作保留至少 44px 的触控区域。系统启用减弱动态效果时，面板入场和任务行装饰过渡关闭；这不会改变任务数据与确认顺序。
 
-手机收起入口使用透明背景、停泊坞文字与数量、向上箭头，保留至少 44px 触控高度；Focus 为次要文字操作。开发隔离预览：`/#/dev-preview/dock/mobile-entry`（点击展开）、`/#/dev-preview/dock/mobile-open`（展开结果）、`/#/dev-preview/dock/mobile-expanded`（拖动展开结果）。示例仅存于本页内存，不写真实工作区或云端。
+进入 Focus 后，当前主任务占据主要阅读空间，底部只保留低对比的停泊坞入口。抽屉展开时任务列表覆盖在下半屏；选择候选后，预览直接显示在背景上，不再套一层任务卡。关闭预览回到当前任务；只有点“设为当前任务”才会切换主任务。
+
+手机收起入口使用透明背景、停泊坞文字与数量、向上箭头，保留至少 44px 触控高度；Focus 为次要文字操作。开发隔离预览：`/#/dev-preview/dock/mobile-entry`（点击展开）、`/#/dev-preview/dock/mobile-open`（展开结果）、`/#/dev-preview/dock/mobile-expanded`（拖动展开结果）、`/#/dev-preview/dock/mobile-focus`（Focus 主任务）、`/#/dev-preview/dock/mobile-focus-open`（Focus 抽屉）、`/#/dev-preview/dock/mobile-focus-preview`（贴墙预览）。示例仅存于本页内存，不写真实工作区或云端。
+
+桌面 Focus 的开发预览可直接打开 `/#/dev-preview/desktop-dock/main` 和 `/#/dev-preview/desktop-dock/radar-preview`。主任务卡保持居中；候选预览贴在左侧背景，确认后才切换。
 
 
 ### 2026-12-04 界面整理

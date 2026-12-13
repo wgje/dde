@@ -5,6 +5,8 @@
       [sceneMode]="focusSceneMode()"
       [performanceTier]="focusTransitionService.performanceTier()"
       [reducedMotion]="reducedMotion()"
+      [quietPresentation]="true"
+      [keepStageWithScrimOff]="true"
       [transitionPhase]="focusSceneTransitionPhase()"
       [stageTransform]="focusStageTransform()"
       [backgroundImageUrl]="focusBackgroundUrl"
@@ -15,6 +17,10 @@
         @if (focusConsoleStageMounted()) {
           <app-dock-console-stack
             class="relative z-20"
+            [hidden]="isMobile() && !!mobileDockPreviewTaskId()"
+            [attr.inert]="isMobile() && mobileDockOpen() ? '' : null"
+            [spaciousMobile]="isMobile()"
+            [quietPresentation]="true"
             [overrideEntries]="exitConsoleEntries()"
             [canMutate]="canMutateDock()"
             [class.pointer-events-auto]="!focusConsolePassThrough()"
@@ -25,8 +31,8 @@
         }
 
         @if (!strictSampleMode && engine.pendingDecision() && engine.pendingDecisionEntries().length > 0) {
-          <app-dock-pending-decision class="pending-decision-enter absolute left-1/2 -translate-x-1/2 z-30 pointer-events-auto min-w-[380px] max-w-[540px]"
-            style="top: 40px;" [class.pointer-events-none]="!focusSessionInteractive()"
+          <app-dock-pending-decision class="focus-decision pending-decision-enter absolute left-1/2 -translate-x-1/2 z-30 pointer-events-auto"
+            [class.pointer-events-none]="!focusSessionInteractive()"
             [attr.data-focus-phase]="focusSessionPhase()"
             [reason]="engine.pendingDecision()?.reason || ''" [remainingMinutes]="pendingDecisionRemainingMinutes()"
             [entries]="engine.pendingDecisionEntries()" [blocked]="pendingDecisionActionsBlocked()"
@@ -36,7 +42,7 @@
 
         @if (!strictSampleMode && blankPeriodActive()) {
           <div
-            class="blank-period-card blank-period-enter absolute left-1/2 top-10 -translate-x-1/2 z-30 w-[min(92vw,420px)] rounded-[28px] px-5 py-4 pointer-events-auto"
+            class="focus-decision blank-period-card blank-period-enter absolute left-1/2 -translate-x-1/2 z-30 rounded-[28px] px-5 py-4 pointer-events-auto"
             [class.pointer-events-none]="!focusSessionInteractive()"
             [attr.data-focus-phase]="focusSessionPhase()"
             data-testid="dock-v3-blank-period-card">
@@ -67,27 +73,47 @@
       }
     </app-dock-focus-scene>
 
-    @if (takeoverBannerVisible()) {
-      <div class="dock-follower-banner" role="status" data-testid="dock-v3-follower-banner">
-        <span class="dock-follower-mark" aria-hidden="true">↗</span>
-        <span class="dock-follower-copy"><strong>正在跟随另一端的 Focus</strong><small>主控端负责更改任务；此设备保持只读。</small></span>
-        <button type="button" (click)="takeOverFocusControl()" data-testid="dock-v3-takeover-button">申请接管</button>
-      </div>
+    @if (focusSessionMounted()) {
+      <header class="dock-focus-heading" [class.is-mobile]="isMobile()" [attr.data-following]="takeoverBannerVisible() ? 'true' : null"
+        [hidden]="isMobile() && !!mobileDockPreviewTaskId()"
+        [attr.inert]="!focusSessionInteractive() || gateActive() || (isMobile() && mobileDockOpen()) ? '' : null"
+        data-testid="dock-focus-heading">
+        <div class="dock-focus-heading-status">
+          <span class="dock-focus-heading-mark" aria-hidden="true"></span>
+          <strong>Focus</strong>
+          @if (takeoverBannerVisible()) {
+            <span class="dock-focus-following" data-testid="dock-v3-follower-banner" title="正在跟随另一端的 Focus；当前设备只读。">只读跟随<span class="sr-only">，正在跟随另一端的 Focus。</span></span>
+          } @else if (focusStatusLabel() !== 'Focus') {
+            <span>{{ focusStatusLabel() }}</span>
+          }
+        </div>
+        <div class="dock-focus-heading-actions">
+          @if (takeoverBannerVisible()) {
+            <button type="button" (click)="takeOverFocusControl()" data-testid="dock-v3-takeover-button">申请接管</button>
+          } @else {
+            <button type="button" [attr.aria-pressed]="engine.focusScrimOn()" aria-label="背景" (click)="onScrimToggle()" data-testid="dock-focus-background">背景</button>
+          }
+          <button type="button" [attr.aria-expanded]="focusStatusExpanded()" (click)="focusStatusExpanded.set(!focusStatusExpanded())" aria-label="状态机" data-testid="dock-focus-status-toggle">状态</button>
+          <button type="button" [disabled]="!canMutateDock()" (click)="onFocusSessionToggle()" data-testid="dock-focus-exit-trigger">退出 Focus</button>
+        </div>
+      </header>
     }
 
     @if (focusFloatingUiMounted()) {
-      @if (helpFeedback.showHelpNudge() && !helpFeedback.showHelpOverlay()) {
+      @if (!isMobile() && helpFeedback.showHelpNudge() && !helpFeedback.showHelpOverlay()) {
         <div
-          class="focus-floating-ui fixed left-1/2 top-6 z-[66] -translate-x-1/2 rounded-full border border-indigo-400/30 bg-slate-900/88 px-4 py-2 text-[11px] text-slate-100 shadow-lg backdrop-blur-sm"
+          class="focus-floating-ui fixed left-1/2 top-6 z-[66] -translate-x-1/2 rounded-full border border-[#58695b] bg-[#1b2620] px-4 py-2 text-[11px] text-[#c7d0c5] shadow-lg backdrop-blur-sm"
           [attr.data-focus-phase]="focusSessionPhase()"
           data-testid="dock-v3-help-nudge">
-          按 <span class="font-mono text-indigo-300">Alt + H</span> 或状态机问号按钮查看专注操作帮助
+          按 <span class="font-mono text-[#c3d4b2]">Alt + H</span> 或状态机问号按钮查看专注操作帮助
         </div>
       }
 
+      @if (!isMobile()) {
       <button
         type="button"
-        class="focus-floating-ui fixed z-[67] right-6 bottom-12 w-12 h-12 rounded-full border flex items-center justify-center text-3xl font-light pb-1 transition-transform pointer-events-auto"
+        class="focus-floating-ui dock-backup-tool fixed z-[67] pointer-events-auto"
+        [hidden]="!dockExpanded()"
         [ngClass]="canCreateBackupTask()
           ? 'bg-emerald-800 hover:bg-emerald-700 text-white shadow-md shadow-black/15 border-emerald-700/35 hover:scale-105 active:scale-95'
           : 'bg-slate-800/90 text-slate-500 border-slate-600/50 shadow-none cursor-not-allowed'"
@@ -97,8 +123,9 @@
         (click)="createBackupTaskFromFab()"
         aria-label="创建备选任务"
         data-testid="dock-v3-backup-fab">
-        +
+        新建备选
       </button>
+      }
     }
 
     @if (focusTransitionService.flipGhost(); as ghost) {
@@ -124,9 +151,11 @@
     @if (focusFloatingUiMounted()) {
       <div
         class="focus-floating-ui focus-floating-ui-hud fixed z-[66]"
+        [class.focus-status-closed]="!focusStatusExpanded()"
+        [class.focus-status-mobile]="isMobile()"
         [class.pointer-events-auto]="focusSessionInteractive() && !hudMinimalPassThrough()"
         [class.pointer-events-none]="!focusSessionInteractive() || hudMinimalPassThrough()"
-        [ngStyle]="hudContainerStyle()"
+        [ngStyle]="isMobile() ? null : hudContainerStyle()"
         [attr.data-pass-through]="hudMinimalPassThrough() ? 'true' : null"
         [attr.data-focus-phase]="focusSessionPhase()"
         data-testid="dock-v3-status-machine-container">
@@ -161,7 +190,7 @@
             (click)="$event.stopPropagation()">
             <div class="mb-4 flex items-start justify-between gap-4">
               <div>
-                <div class="text-[11px] font-semibold tracking-[0.18em] uppercase text-indigo-300/80">Focus Help</div>
+                <div class="text-[11px] font-semibold tracking-[0.18em] uppercase text-[#c3d4b2]">Focus Help</div>
                 <h4 class="mt-1 text-lg font-semibold">专注操作帮助</h4>
                 <p class="mt-1 text-sm text-slate-300">
                   先用显式按钮完成主要操作，快捷方式只作为加速器，不再承担主路径。
@@ -229,13 +258,13 @@
           aria-modal="true"
           aria-label="退出专注模式确认"
           data-testid="dock-v3-exit-confirm">
-          <div class="focus-exit-confirm-card w-[min(92vw,500px)] rounded-2xl border border-slate-600/70 bg-slate-900/95 p-4 text-slate-100 shadow-2xl">
+          <div class="focus-exit-confirm-card w-[min(92vw,500px)] rounded-xl border p-4 text-stone-100">
             <div class="mb-3 flex items-center justify-between gap-3">
               <div>
                 <h4 class="text-sm font-semibold">退出专注模式</h4>
                 <p class="mt-1 text-xs text-slate-300">
                   {{ exitFlowStep() === 'primary'
-                    ? '先决定是否继续保留当前专注上下文。'
+                    ? '保存并退出会保留停泊任务和等待状态。'
                     : '只有在你确认结束专注时，才会出现保留或清空停泊坞的选择。' }}
                 </p>
               </div>
@@ -272,19 +301,26 @@
                 </button>
                 <button
                   type="button"
-                  class="min-h-[44px] rounded-xl bg-indigo-600 px-3 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
+                  class="focus-exit-save min-h-[44px] rounded-lg px-3 py-2 text-xs font-semibold"
+                  (click)="confirmExitFocus('save-exit')"
+                  data-testid="dock-focus-save-and-exit">
+                  保存并退出
+                </button>
+                <button
+                  type="button"
+                  class="min-h-[44px] rounded-lg px-3 py-2 text-xs text-stone-300 hover:bg-stone-800"
                   aria-keyshortcuts="Enter"
                   aria-label="结束专注"
                   (click)="confirmExitFocus('request-end-focus')"
                   data-testid="dock-v3-exit-request-end">
-                  结束专注…
+                  更多退出选项…
                 </button>
               </div>
             } @else {
               <div class="flex flex-col gap-2">
                 <button
                   type="button"
-                  class="min-h-[44px] rounded-xl bg-indigo-600 px-3 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
+                  class="focus-exit-save min-h-[44px] rounded-lg px-3 py-2 text-xs font-semibold"
                   aria-label="结束专注并保留停泊坞"
                   (click)="confirmExitFocus('save-exit')"
                   data-testid="dock-v3-exit-save">
@@ -337,8 +373,8 @@
         [interactive]="!focusSessionMounted() || focusSessionInteractive()"
         [readOnly]="!canMutateDock()"
         [activeView]="activeView()"
-        [showTrigger]="!focusSessionMounted() || !engine.focusScrimOn()"
-        (taskConfirmed)="onDockCardClick($event)"
+        [showTrigger]="true"
+        (taskConfirmed)="confirmMobileDockPreview($event)"
         (focusRequested)="onFocusSessionToggle()"
         (createRequested)="requestMobileDockCreate()"
         (dismissed)="closePlannerQuickEdit(false)">
@@ -357,6 +393,7 @@
     @if (!isMobile() && !hideSemicircleOnMobileFlow()) {
       <div
         class="dock-semicircle dock-semicircle-enter"
+        [class.dock-quiet-entry]="focusSessionMounted() && !semicircleExpanded()"
         [class.expanded]="semicircleExpanded()"
         [class.drag-active]="dragDrop.dropState() !== 'idle' && dragDrop.dropState() !== 'reject'"
         [style.left]="dockCenterLeft()"
@@ -440,7 +477,7 @@
                 [disabled]="!canUseInlineDockCreate()"
                 class="dock-panel-action px-4 py-1.5 rounded-full text-xs font-semibold transition-colors"
                 [ngClass]="showNewTaskForm()
-                  ? 'bg-indigo-500/90 text-white hover:bg-indigo-400'
+                  ? 'bg-[#c3d4b2] text-[#1c281e] hover:bg-[#d2dfc3]'
                   : 'bg-slate-800/80 text-slate-200 hover:bg-slate-700'"
                 style="min-height: 44px;"
                 [attr.aria-label]="showNewTaskForm() ? '收起新建任务表单' : '新建停泊任务'"
@@ -469,10 +506,10 @@
               [hidden]="!focusSessionMounted()"
               class="dock-panel-action px-4 py-1.5 rounded-full text-xs font-bold transition-colors"
               [ngClass]="focusSessionMounted() && engine.focusScrimOn()
-                ? 'bg-gradient-to-r from-indigo-500 to-violet-500 text-white'
+                ? 'bg-[#c3d4b2] text-[#1c281e]'
                 : 'bg-slate-800/80 text-slate-300 hover:bg-slate-700'"
               [style.box-shadow]="focusSessionMounted() && engine.focusScrimOn()
-                ? '0 0 20px rgba(99,102,241,0.35), 0 0 6px rgba(139,92,246,0.4)'
+                ? '0 0 0 1px #58695b'
                 : 'none'"
               style="min-height: 44px;"
               [attr.aria-label]="engine.focusScrimOn() ? '关闭背景聚焦' : '开启背景聚焦'"
@@ -638,7 +675,7 @@
                     [class.idle]="entry.status === 'pending_start'">
                   </div>
                   @if (entry.isMain) {
-                    <span class="text-[9px] text-indigo-300 font-semibold">主任务</span>
+                    <span class="text-[9px] text-[#c3d4b2] font-semibold">主任务</span>
                   } @else if (entry.lane === 'combo-select') {
                     <span class="text-[9px] text-slate-500">副任务</span>
                   } @else {

@@ -28,6 +28,7 @@ import { DockEngineLifecycleService } from './dock-engine-lifecycle.service';
 import { 
   buildConsoleVisibleOrderHint, 
   findConsoleEvictionCandidate, 
+  isWaitingLike,
   patchAllEntries, 
   patchEntryByTaskId 
 } from './dock-engine.utils';
@@ -268,11 +269,23 @@ export class DockEntryCrudService {
     this.fragmentRest.stopFragmentEntryCountdown();
     this.fragmentRest.setFragmentDismissed(false);
 
+    // A newer explicit choice supersedes an eviction that is still waiting for
+    // its exit animation. The task state is already final; only the visual
+    // acknowledgement remains.
+    const staleEviction = this.ctx.pendingRadarEviction();
+    if (staleEviction && staleEviction !== taskId) {
+      this.flushRadarEviction(staleEviction);
+    } else if (staleEviction === taskId) {
+      this.radarEvictionTimeout.cancel();
+      this.ctx.pendingRadarEviction.set(null);
+    }
+
     const target = this.ctx.entries().find(e => e.taskId === taskId && e.status !== 'completed');
     if (!target) return null;
 
     const currentFocusId = this.ctx.focusingEntry()?.taskId ?? null;
-    const preVisible = this.ctx.consoleVisibleEntries();
+    const preVisible = this.ctx.consoleVisibleEntries().filter(entry => !isWaitingLike(entry.status));
+    const alreadyVisible = preVisible.some(entry => entry.taskId === taskId);
     let evictedTaskId: string | null = null;
 
     // 点击背景任务时，以"切换前可见 4 卡"决定淘汰对象。
@@ -280,11 +293,23 @@ export class DockEntryCrudService {
     // 1. 旧 C 位稳定后推到第二张
     // 2. 主任务永不被退回备选区
     // 3. 动画窗口内不会临时出现第 5 张卡
-    if (preVisible.length >= PARKING_CONFIG.CONSOLE_STACK_VISIBLE_MAX) {
+    if (!alreadyVisible && preVisible.length >= PARKING_CONFIG.CONSOLE_STACK_VISIBLE_MAX) {
       evictedTaskId = findConsoleEvictionCandidate(preVisible, currentFocusId);
     }
 
     this.applyRadarInsertEntries(taskId, currentFocusId);
+    // Commit the eviction now. The pending signal only keeps the exit
+    // animation alive; a later callback must not be the source of truth.
+    if (evictedTaskId) {
+      this.ctx.entries.update(prev =>
+        patchEntryByTaskId(prev, evictedTaskId!, {
+          status: 'pending_start',
+          lane: 'backup',
+          zoneSource: 'auto',
+          relationReason: 'auto:evicted-from-console',
+        }),
+      );
+    }
     this.ctx.consoleVisibleOrderHint.set(
       buildConsoleVisibleOrderHint(preVisible, taskId, evictedTaskId),
     );
@@ -324,6 +349,7 @@ export class DockEntryCrudService {
           };
         }
         if (currentFocusId && entry.taskId === currentFocusId) {
+          if (isWaitingLike(entry.status)) return entry;
           return { ...entry, status: 'stalled' };
         }
         return entry;
@@ -341,21 +367,36 @@ export class DockEntryCrudService {
    */
   flushRadarEviction(taskId: string): void {
     this.radarEvictionTimeout.cancel();
+    const pending = this.ctx.pendingRadarEviction();
+    if (pending !== null && pending !== taskId) return;
     const entry = this.ctx.entries().find(e => e.taskId === taskId);
-    if (!entry) return;
+    if (!entry) {
+      this.ctx.pendingRadarEviction.set(null);
+      return;
+    }
     // 安全检查：只淘汰仍在 console 中且非 focusing/主任务的卡片
-    if (entry.status === 'focusing' || entry.isMain) return;
-    this.ctx.entries.update(prev =>
-      patchEntryByTaskId(prev, taskId, {
-        status: 'pending_start',
-        lane: 'backup',
-        zoneSource: 'auto',
-        relationReason: 'auto:evicted-from-console',
-      }),
-    );
+    if (entry.status !== 'focusing' && !entry.isMain && !isWaitingLike(entry.status)
+      && (entry.lane !== 'backup' || entry.status !== 'pending_start')) {
+      this.ctx.entries.update(prev =>
+        patchEntryByTaskId(prev, taskId, {
+          status: 'pending_start',
+          lane: 'backup',
+          zoneSource: 'auto',
+          relationReason: 'auto:evicted-from-console',
+        }),
+      );
+    }
     this.ctx.pendingRadarEviction.set(null);
     // 淘汰实际生效后触发雷达区返回入场动画
     this.ctx.lastRadarEvictedTaskId.set(taskId);
+  }
+
+  /** Cancel visual coordination after a failed, fully rolled-back switch. */
+  cancelRadarMutation(): void {
+    this.radarEvictionTimeout.cancel();
+    this.ctx.lastRadarInsertedTaskId.set(null);
+    this.ctx.lastRadarEvictedTaskId.set(null);
+    this.ctx.pendingRadarEviction.set(null);
   }
 
   overrideFirstMainTask(taskId: string): void {

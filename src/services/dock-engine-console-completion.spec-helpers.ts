@@ -1,10 +1,33 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 
-import type { DockSnapshot } from '../models/parking-dock';
+import type { DockEntry, DockSnapshot } from '../models/parking-dock';
 import { AuthService } from './auth.service';
 import type { DockEngineService } from './dock-engine.service';
 import type { DockEngineSpecContext } from './dock-engine.spec-context';
 import { DockTaskSyncService } from './dock-task-sync.service';
+import { DockSnapshotPersistenceService } from './dock-snapshot-persistence.service';
+
+function snapshotEntry(taskId: string, dockedOrder: number, overrides: Partial<DockEntry> = {}): DockEntry {
+  return {
+    taskId,
+    title: taskId,
+    sourceProjectId: 'project-1',
+    status: 'pending_start',
+    load: 'low',
+    expectedMinutes: 20,
+    waitMinutes: null,
+    waitStartedAt: null,
+    lane: 'combo-select',
+    zoneSource: 'manual',
+    isMain: false,
+    dockedOrder,
+    detail: '',
+    sourceKind: 'project-task',
+    systemSelected: false,
+    recommendedScore: null,
+    ...overrides,
+  };
+}
 
 async function flushDockCompletion(): Promise<void> {
   await Promise.resolve();
@@ -183,7 +206,276 @@ export function registerDockEngineConsoleCompletionSpecs(context: DockEngineSpec
     expect(service.pendingRadarEviction()).toBeNull();
   });
 
-  it('insertToConsoleFromRadar should protect a fourth-slot main task and evict the previous non-main card', async () => {
+  it('rapid radar inserts commit each eviction immediately and never leave two pending exits', async () => {
+    for (const id of ['A', 'B', 'C', 'D', 'E', 'F']) seedTask(id);
+    service.restoreSnapshot({
+      version: 7,
+      entries: [
+        snapshotEntry('A', 0, { status: 'focusing', isMain: true }),
+        snapshotEntry('B', 1, { status: 'stalled' }),
+        snapshotEntry('C', 2, { status: 'stalled' }),
+        snapshotEntry('D', 3, { status: 'stalled' }),
+        snapshotEntry('E', 4, { lane: 'backup' }),
+        snapshotEntry('F', 5, { lane: 'backup' }),
+      ],
+      focusMode: true,
+      isDockExpanded: true,
+      muteWaitTone: false,
+      session: {
+        firstDragIntervened: true,
+        focusBlurOn: true,
+        focusScrimOn: true,
+        mainTaskId: 'A',
+        comboSelectIds: ['B', 'C', 'D'],
+        backupIds: ['E', 'F'],
+      },
+      firstDragDone: true,
+      dailySlots: [],
+      suspendChainRootTaskId: null,
+      suspendRecommendationLocked: false,
+      pendingDecision: null,
+      dailyResetDate: '2026-03-12',
+      savedAt: new Date().toISOString(),
+    });
+
+    expect(service.insertToConsoleFromRadar('E')).toBe('D');
+    expect(service.entries().find(entry => entry.taskId === 'D')?.lane).toBe('backup');
+    expect(service.insertToConsoleFromRadar('F')).toBe('C');
+    expect(service.entries().find(entry => entry.taskId === 'C')?.lane).toBe('backup');
+    expect(service.pendingRadarEviction()).toBe('C');
+    expect(service.consoleVisibleEntries().map(entry => entry.taskId)).toEqual(['F', 'E', 'A', 'B']);
+  });
+
+  it('restoreRadarWait returns an early-started wait to the left and restores the previous card', async () => {
+    for (const id of ['A', 'B', 'C']) seedTask(id);
+    const waitStartedAt = new Date(Date.now() - 60_000).toISOString();
+    service.restoreSnapshot({
+      version: 7,
+      entries: [
+        snapshotEntry('A', 0, { status: 'suspended_waiting', waitMinutes: 30, waitStartedAt, isMain: true }),
+        snapshotEntry('B', 1, { status: 'focusing' }),
+        snapshotEntry('C', 2, { status: 'pending_start' }),
+      ],
+      focusMode: true,
+      isDockExpanded: true,
+      muteWaitTone: false,
+      session: {
+        firstDragIntervened: true,
+        focusBlurOn: true,
+        focusScrimOn: true,
+        mainTaskId: 'A',
+        comboSelectIds: ['B', 'C'],
+        backupIds: [],
+      },
+      firstDragDone: true,
+      dailySlots: [],
+      suspendChainRootTaskId: 'A',
+      suspendRecommendationLocked: true,
+      pendingDecision: null,
+      dailyResetDate: '2026-03-12',
+      savedAt: new Date().toISOString(),
+    });
+
+    await expect(service.switchToTask('A')).resolves.toBe(true);
+    expect(service.focusingEntry()?.taskId).toBe('A');
+    await expect(service.restoreRadarWait('A', { status: 'suspended_waiting', waitMinutes: 30, waitStartedAt }, 'B')).resolves.toBe(true);
+    expect(service.focusingEntry()?.taskId).toBe('B');
+    expect(service.entries().find(entry => entry.taskId === 'A')).toMatchObject({
+      status: 'suspended_waiting',
+      waitMinutes: 30,
+      waitStartedAt,
+    });
+    expect(service.consoleVisibleEntries().some(entry => entry.taskId === 'A')).toBe(false);
+    await expect(service.restoreRadarWait('A', { status: 'suspended_waiting', waitMinutes: 30, waitStartedAt }, 'B')).resolves.toBe(false);
+
+    await expect(service.switchToTask('A')).resolves.toBe(true);
+    const elapsedStart = new Date(Date.now() - 2 * 60 * 60_000).toISOString();
+    await expect(service.restoreRadarWait('A', { status: 'suspended_waiting', waitMinutes: 30, waitStartedAt: elapsedStart }, 'B')).resolves.toBe(true);
+    expect(service.entries().find(entry => entry.taskId === 'A')?.status).toBe('wait_finished');
+  });
+
+  it('restoreRadarWait rejects invalid wait data and a missing previous card without changing focus', async () => {
+    for (const id of ['A', 'B']) seedTask(id);
+    service.restoreSnapshot({
+      version: 7,
+      entries: [
+        snapshotEntry('A', 0, { status: 'focusing', isMain: true }),
+        snapshotEntry('B', 1, { status: 'stalled' }),
+      ],
+      focusMode: true,
+      isDockExpanded: true,
+      muteWaitTone: false,
+      session: {
+        firstDragIntervened: true,
+        focusBlurOn: true,
+        focusScrimOn: true,
+        mainTaskId: 'A',
+        comboSelectIds: ['B'],
+        backupIds: [],
+      },
+      firstDragDone: true,
+      dailySlots: [],
+      suspendChainRootTaskId: null,
+      suspendRecommendationLocked: false,
+      pendingDecision: null,
+      dailyResetDate: '2026-03-12',
+      savedAt: new Date().toISOString(),
+    });
+
+    await expect(service.restoreRadarWait('A', { status: 'suspended_waiting', waitMinutes: 30, waitStartedAt: 'not-a-date' }, 'B')).resolves.toBe(false);
+    await expect(service.restoreRadarWait('A', { status: 'suspended_waiting', waitMinutes: 0, waitStartedAt: new Date().toISOString() }, 'B')).resolves.toBe(false);
+    await expect(service.restoreRadarWait('A', { status: 'suspended_waiting', waitMinutes: 30, waitStartedAt: new Date().toISOString() }, 'missing')).resolves.toBe(false);
+    expect(service.focusingEntry()?.taskId).toBe('A');
+  });
+
+  it('rolls back a failed local switch only when no newer task mutation has happened', async () => {
+    for (const id of ['A', 'B']) seedTask(id);
+    service.restoreSnapshot({
+      version: 7,
+      entries: [
+        snapshotEntry('A', 0, { status: 'focusing', isMain: true }),
+        snapshotEntry('B', 1, { status: 'stalled' }),
+      ],
+      focusMode: true,
+      isDockExpanded: true,
+      muteWaitTone: false,
+      session: {
+        firstDragIntervened: true,
+        focusBlurOn: true,
+        focusScrimOn: true,
+        mainTaskId: 'A',
+        comboSelectIds: ['B'],
+        backupIds: [],
+      },
+      firstDragDone: true,
+      dailySlots: [],
+      suspendChainRootTaskId: null,
+      suspendRecommendationLocked: false,
+      pendingDecision: null,
+      dailyResetDate: '2026-03-12',
+      savedAt: new Date().toISOString(),
+    });
+    const persistence = context.testBed.inject(DockSnapshotPersistenceService);
+    vi.spyOn(persistence, 'persistImmediateSnapshot').mockResolvedValue(false);
+
+    await expect(service.switchToTask('B')).resolves.toBe(false);
+    expect(service.focusingEntry()?.taskId).toBe('A');
+    expect(service.entries().find(entry => entry.taskId === 'B')?.status).toBe('stalled');
+  });
+
+  it('does not let a late failed-switch rollback overwrite a newer task choice', async () => {
+    for (const id of ['A', 'B', 'C']) seedTask(id);
+    service.restoreSnapshot({
+      version: 7,
+      entries: [
+        snapshotEntry('A', 0, { status: 'focusing', isMain: true }),
+        snapshotEntry('B', 1, { status: 'stalled' }),
+        snapshotEntry('C', 2, { lane: 'backup' }),
+      ],
+      focusMode: true,
+      isDockExpanded: true,
+      muteWaitTone: false,
+      session: {
+        firstDragIntervened: true,
+        focusBlurOn: true,
+        focusScrimOn: true,
+        mainTaskId: 'A',
+        comboSelectIds: ['B'],
+        backupIds: ['C'],
+      },
+      firstDragDone: true,
+      dailySlots: [],
+      suspendChainRootTaskId: null,
+      suspendRecommendationLocked: false,
+      pendingDecision: null,
+      dailyResetDate: '2026-03-12',
+      savedAt: new Date().toISOString(),
+    });
+    const persistence = context.testBed.inject(DockSnapshotPersistenceService);
+    let finishPersist!: (value: boolean) => void;
+    vi.spyOn(persistence, 'persistImmediateSnapshot').mockImplementation(() => new Promise<boolean>(resolve => {
+      finishPersist = resolve;
+    }));
+
+    const slowSwitch = service.switchToTask('B');
+    expect(service.focusingEntry()?.taskId).toBe('B');
+    service.insertToConsoleFromRadar('C');
+    expect(service.focusingEntry()?.taskId).toBe('C');
+    finishPersist(false);
+    await expect(slowSwitch).resolves.toBe(false);
+    expect(service.focusingEntry()?.taskId).toBe('C');
+  });
+
+  it('rolls back a thrown local persistence failure without leaving the target focused', async () => {
+    for (const id of ['A', 'B']) seedTask(id);
+    service.restoreSnapshot({
+      version: 7,
+      entries: [
+        snapshotEntry('A', 0, { status: 'focusing', isMain: true }),
+        snapshotEntry('B', 1, { status: 'stalled' }),
+      ],
+      focusMode: true,
+      isDockExpanded: true,
+      muteWaitTone: false,
+      session: {
+        firstDragIntervened: true,
+        focusBlurOn: true,
+        focusScrimOn: true,
+        mainTaskId: 'A',
+        comboSelectIds: ['B'],
+        backupIds: [],
+      },
+      firstDragDone: true,
+      dailySlots: [],
+      suspendChainRootTaskId: null,
+      suspendRecommendationLocked: false,
+      pendingDecision: null,
+      dailyResetDate: '2026-03-12',
+      savedAt: new Date().toISOString(),
+    });
+    const persistence = context.testBed.inject(DockSnapshotPersistenceService);
+    vi.spyOn(persistence, 'persistImmediateSnapshot').mockRejectedValue(new Error('idb unavailable'));
+
+    await expect(service.switchToTask('B')).resolves.toBe(false);
+    expect(service.focusingEntry()?.taskId).toBe('A');
+  });
+
+  it('restores an early-started wait when there was no previous current task', async () => {
+    for (const id of ['A', 'B']) seedTask(id);
+    const waitStartedAt = new Date(Date.now() - 60_000).toISOString();
+    service.restoreSnapshot({
+      version: 7,
+      entries: [
+        snapshotEntry('A', 0, { status: 'suspended_waiting', waitMinutes: 30, waitStartedAt }),
+        snapshotEntry('B', 1, { status: 'pending_start', lane: 'backup' }),
+      ],
+      focusMode: true,
+      isDockExpanded: true,
+      muteWaitTone: false,
+      session: {
+        firstDragIntervened: true,
+        focusBlurOn: true,
+        focusScrimOn: true,
+        mainTaskId: null,
+        comboSelectIds: [],
+        backupIds: ['B'],
+      },
+      firstDragDone: true,
+      dailySlots: [],
+      suspendChainRootTaskId: 'A',
+      suspendRecommendationLocked: true,
+      pendingDecision: null,
+      dailyResetDate: '2026-03-12',
+      savedAt: new Date().toISOString(),
+    });
+
+    await expect(service.switchToTask('A')).resolves.toBe(true);
+    await expect(service.restoreRadarWait('A', { status: 'suspended_waiting', waitMinutes: 30, waitStartedAt }, null)).resolves.toBe(true);
+    expect(service.focusingEntry()).toBeNull();
+    expect(service.entries().find(entry => entry.taskId === 'A')?.status).toBe('suspended_waiting');
+  });
+
+  it('insertToConsoleFromRadar should keep a waiting main task on the left instead of consuming a console slot', async () => {
     seedTask('A');
     seedTask('B');
     seedTask('C');
@@ -201,17 +493,17 @@ export function registerDockEngineConsoleCompletionSpecs(context: DockEngineSpec
     service.setMainTask('C');
     service.setMainTask('D');
 
-    expect(service.consoleVisibleEntries().map(entry => entry.taskId)).toEqual(['D', 'C', 'B', 'A']);
+    expect(service.consoleVisibleEntries().map(entry => entry.taskId)).toEqual(['D', 'C', 'B']);
     expect(service.entries().find(entry => entry.taskId === 'A')?.isMain).toBe(true);
     expect(service.entries().find(entry => entry.taskId === 'A')?.status).toBe('suspended_waiting');
 
     const evictedTaskId = service.insertToConsoleFromRadar('E');
 
-    expect(evictedTaskId).toBe('B');
-    expect(service.pendingRadarEviction()).toBe('B');
-    expect(service.consoleVisibleEntries().map(entry => entry.taskId)).toEqual(['E', 'D', 'C', 'A']);
+    expect(evictedTaskId).toBeNull();
+    expect(service.pendingRadarEviction()).toBeNull();
+    expect(service.consoleVisibleEntries().map(entry => entry.taskId)).toEqual(['E', 'D', 'C', 'B']);
     expect(service.entries().find(entry => entry.taskId === 'A')?.isMain).toBe(true);
-    expect(service.consoleVisibleEntries().at(-1)?.taskId).toBe('A');
+    expect(service.consoleVisibleEntries().some(entry => entry.taskId === 'A')).toBe(false);
   });
 
   it('main completion should prefer stalled task before fresh recommendation', async () => {

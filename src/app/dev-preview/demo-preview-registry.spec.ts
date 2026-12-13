@@ -16,6 +16,11 @@ describe('direct development preview registry', () => {
     expect(resolveDemoPreviewScenario('focus', 'leader-collapse-before')).toBeDefined();
     expect(resolveDemoPreviewScenario('focus', 'leader-collapse-result')).toBeDefined();
   });
+  it('includes direct mobile Focus main, drawer and preview views', () => {
+    expect(resolveDemoPreviewScenario('dock', 'mobile-focus')).toBeDefined();
+    expect(resolveDemoPreviewScenario('dock', 'mobile-focus-open')).toBeDefined();
+    expect(resolveDemoPreviewScenario('dock', 'mobile-focus-preview')).toBeDefined();
+  });
   it('includes before and result views for interactive changes', () => {
     expect(resolveDemoPreviewScenario('dashboard', 'decision-pending')).toBeDefined();
     expect(resolveDemoPreviewScenario('dashboard', 'decision-ready')).toBeDefined();
@@ -23,5 +28,16 @@ describe('direct development preview registry', () => {
     expect(resolveDemoPreviewScenario('dock', 'created')).toBeDefined();
     expect(resolveDemoPreviewScenario('recovery', 'before')).toBeDefined();
     expect(resolveDemoPreviewScenario('recovery', 'restored')).toBeDefined();
+  });
+  it('includes before and result views for combined dock transitions and wait arrivals', () => {
+    for (const state of ['transition-full', 'transition-result', 'wait-arrivals', 'wait-resumed', 'suspend-result']) {
+      expect(resolveDemoPreviewScenario('desktop-dock', state)).toBeDefined();
+    }
+  });
+  it('describes dense docking as independent side paging', () => {
+    const dense = resolveDemoPreviewScenario('desktop-dock', 'radar-dense');
+    expect(dense?.steps).toContain('小箭头');
+    expect(dense?.steps).toContain('4 到 6');
+    expect(dense?.steps).not.toContain('更多');
   });
 });

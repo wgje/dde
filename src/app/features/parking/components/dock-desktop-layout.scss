@@ -1,0 +1,8 @@
+// Shared geometry keeps the reading surface, rails and wallpaper preview aligned.
+:host {
+  --dock-desktop-main-width: clamp(420px, 40vw, 580px);
+  --dock-desktop-main-height: clamp(350px, 42vh, 390px);
+  --dock-desktop-rail-width: clamp(156px, 14vw, 196px);
+  --dock-desktop-gap: clamp(24px, 3vw, 44px);
+  --dock-desktop-rail-offset: calc(var(--dock-desktop-main-width) / 2 + var(--dock-desktop-gap) + var(--dock-desktop-rail-width) / 2);
+}
