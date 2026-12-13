@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -84,7 +85,13 @@ describe('selected Widget hold release manifest', () => {
   });
 
   it('keeps the source commit explicit and production proof closed', () => {
-    expect(manifest.sourceGitSha).toBeNull();
+    expect(manifest.sourceGitSha).toMatch(/^[a-f0-9]{40}$/);
+    const sourceSha = manifest.sourceGitSha as string;
+    expect(execFileSync('git', ['cat-file', '-t', sourceSha], { cwd: root, encoding: 'utf8' }).trim()).toBe('commit');
+    for (const migration of manifest.migrations) {
+      const committed = execFileSync('git', ['show', `${sourceSha}:${migration.path}`], { cwd: root });
+      expect(createHash('sha256').update(committed).digest('hex').toUpperCase()).toBe(migration.sha256);
+    }
     expect(manifest.productionProof).toBe(false);
     expect(manifest.productionWrites).toBe(0);
     expect(manifest.execution).toEqual({

@@ -2,8 +2,8 @@
   "format": "NANOFLOW_SELECTED_RELEASE_V1",
   "releaseId": "20261213-widget-hold",
   "targetProjectRef": "fkhihclpghmmtbbywvoj",
-  "sourceGitSha": null,
-  "sourceGitShaPolicy": "Fill with the committed release SHA before the first selected apply; never use an uncommitted worktree as production source proof.",
+  "sourceGitSha": "8579b58ee444417b138c449d7b12371f845e56ac",
+  "sourceGitShaPolicy": "Committed source revision containing the exact migration and application bytes; later receipt-only commits must preserve this source binding.",
   "productionProof": false,
   "productionWrites": 0,
   "baseLedger": {
