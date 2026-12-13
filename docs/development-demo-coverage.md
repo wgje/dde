@@ -216,6 +216,14 @@ GitHub merge enforcement additionally requires an administrator to mark `demo-pr
 - `npm run quality:guard:demo-preview`: GREEN, 141 scenarios, 22 changed components, `baseline: working-tree` (staged/unstaged/untracked changes included).
 - `npx vitest run src/app/dev-preview src/tests/scripts/demo-preview-coverage.spec.ts`: 19 files / 159 tests passed, including 18 gate regression tests. Flow detail tests emitted Angular sanitization warnings; they did not fail.
 - `npm run typecheck`, scoped ESLint and `git diff --check`: passed (Git emitted a workflow line-ending normalization warning).
+
+### 2026-12-12 mobile Focus and desktop wall preview
+
+- New `dock/mobile-focus`, `dock/mobile-focus-open`, and `dock/mobile-focus-preview` scenarios mount the real `DockConsoleStackComponent` and `DockMobileDrawerComponent`; the preview state replaces the main card with the transparent wall preview and restores it after the drawer close transition.
+- Desktop `desktop-dock/main` and `desktop-dock/radar-preview` now render the quiet main card and left-wall candidate preview inside one full-width 660px stage.
+- `npm run quality:guard:demo-preview`: GREEN, 262 scenarios, 5 changed components, `baseline: working-tree`.
+- Focused preview suite: 6 files / 65 tests passed. Ego Lite checked desktop at 1440x900 and mobile at 390x844, including drawer geometry and wall-preview replacement.
+- Full `app-parking-dock` Focus chrome remains covered by its component regression suite, not an isolated full-workspace fixture; the existing exception remains explicit.
 - Workflow YAML parsed successfully; all four test shards depend on the preview job; test environment preparation precedes preview tests. The manual-dispatch `fullSHA~1` baseline has a passing regression test.
 - No remote CI run, production build, full-repository test run or browser/HMR re-verification was performed by this follow-up. No commit, push or release was made.
 

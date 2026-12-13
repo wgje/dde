@@ -94,7 +94,7 @@
       "test": "src/app/dev-preview/demo-desktop-dock-preview.component.spec.ts",
       "scenario": {
         "widget": "desktop-dock",
-        "state": "console"
+        "state": "main"
       }
     },
     "app-dock-radar-zone": {
@@ -343,10 +343,10 @@
       }
     },
     "app-dock-mobile-drawer": {
-      "test": "src/app/dev-preview/demo-dock-entry-preview.component.spec.ts",
+      "test": "src/app/dev-preview/demo-dock-focus-preview.component.spec.ts",
       "scenario": {
         "widget": "dock",
-        "state": "mobile-entry"
+        "state": "mobile-focus-open"
       }
     },
     "app-mobile-black-box-drawer": {

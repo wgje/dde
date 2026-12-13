@@ -535,7 +535,7 @@ describe('DockEngineService', () => {
     expect(mockTaskOps.updateTaskExpectedMinutes).not.toHaveBeenCalledWith('cross-task', 55);
   });
 
-  it('first suspend should keep recommendations highlighted without auto-promoting B', async () => {
+  it('first suspend should hand the next console card the focus without duplicating the waiting task', async () => {
     seedTask('A');
     seedTask('B');
     seedTask('C');
@@ -547,12 +547,10 @@ describe('DockEngineService', () => {
     service.switchToTask('A');
     service.suspendTask('A', 20);
 
-    expect(service.focusingEntry()).toBeNull();
-    expect(service.pendingDecision()).not.toBeNull();
-    const b = service.entries().find(entry => entry.taskId === 'B');
-    const c = service.entries().find(entry => entry.taskId === 'C');
-    expect(b?.systemSelected).toBe(true);
-    expect((b?.recommendedScore ?? 0) > (c?.recommendedScore ?? 0)).toBe(true);
+    expect(service.focusingEntry()?.taskId).toBe('B');
+    expect(service.pendingDecision()).toBeNull();
+    expect(service.entries().find(entry => entry.taskId === 'A')?.status).toBe('suspended_waiting');
+    expect(service.consoleVisibleEntries().some(entry => entry.taskId === 'A')).toBe(false);
   });
 
   it('rejects a scrim action bound to a replaced Focus session before persistence', async () => {
@@ -595,6 +593,30 @@ describe('DockEngineService', () => {
     expect(service.exportSnapshot().focusMode).toBe(false);
   });
 
+  it('exiting Focus demotes the active task to a resumable main task', async () => {
+    seedTask('A');
+    await service.dockTask('A', 'combo-select', { zoneSource: 'manual' });
+
+    await expect(service.toggleFocusMode()).resolves.toBe(true);
+    expect(service.focusMode()).toBe(true);
+    expect(service.focusingEntry()?.taskId).toBe('A');
+
+    await expect(service.toggleFocusMode()).resolves.toBe(true);
+
+    const entry = service.entries().find(item => item.taskId === 'A');
+    const snapshot = service.exportSnapshot();
+    expect(service.focusMode()).toBe(false);
+    expect(service.focusingEntry()).toBeNull();
+    expect(entry).toMatchObject({ status: 'pending_start', isMain: true });
+    expect(snapshot.focusMode).toBe(false);
+    expect(snapshot.focusSessionState).toBeNull();
+    expect(snapshot.entries.find(item => item.taskId === 'A')).toMatchObject({
+      status: 'pending_start',
+      isMain: true,
+    });
+    expect(snapshot.session.mainTaskId).toBe('A');
+  });
+
   it('first suspend should fall back to relaxed wait-fit recommendations when strict groups are empty', async () => {
     seedTask('A');
     seedTask('B');
@@ -629,7 +651,7 @@ describe('DockEngineService', () => {
     expect(pending).not.toBeNull();
   });
 
-  it('after B completes in mismatch scenario, enters C/D pending decision', async () => {
+  it('after B completes, the next visible console card takes over before recommendations', async () => {
     seedTask('A');
     seedTask('B');
     seedTask('C');
@@ -736,13 +758,9 @@ describe('DockEngineService', () => {
     await Promise.resolve();
     await Promise.resolve();
 
-    const pending = service.pendingDecision();
-    expect(pending).not.toBeNull();
-    const candidateIds = pending?.candidateGroups.flatMap(group => group.taskIds) ?? [];
-    expect(candidateIds).toContain('C');
-    expect(candidateIds).toContain('D');
-    expect(service.highlightedIds().has('C')).toBe(true);
-    expect(service.highlightedIds().has('D')).toBe(true);
+    expect(service.focusingEntry()?.taskId).toBe('D');
+    expect(service.pendingDecision()).toBeNull();
+    expect(service.consoleVisibleEntries().some(entry => entry.taskId === 'A')).toBe(false);
   });
 
   const registerExtendedSpecs = (): void => {

@@ -74,11 +74,12 @@ export function createFlipGhostState(
 /** 停泊坞卡片的源矩形（进入专注的起点 / 退出专注的终点） */
 function getDockSourceRect(el?: HTMLElement | null): DockFlipRect | null {
   const explicitMain = el ?? document.querySelector<HTMLElement>(
-    '[data-testid="dock-v3-item"].main-card',
+    '[data-testid="dock-v3-item"].main-card, .task-row.current[data-testid="dock-v3-mobile-task-row"]',
   );
   const target = explicitMain ?? document.querySelector<HTMLElement>('[data-testid="dock-v3-item"]');
   if (target) {
-    return toFlipRect(target.getBoundingClientRect());
+    const rect = normalizeFlipRect(toFlipRect(target.getBoundingClientRect()));
+    if (rect) return rect;
   }
   // 回退：停泊坞不可见时使用屏幕底部居中的虚拟矩形
   const width = PARKING_CONFIG.FLIP_FALLBACK_WIDTH;
@@ -111,13 +112,18 @@ function getConsoleTargetRect(dockExpanded: boolean, el?: HTMLElement | null): D
   if (card) {
     return toFlipRect(card.getBoundingClientRect());
   }
-  // 回退：根据舞台偏移计算预期位置
-  const cardWidth = PARKING_CONFIG.CONSOLE_CARD_WIDTH;
-  const cardHeight = PARKING_CONFIG.CONSOLE_CARD_HEIGHT;
-  const stageOffsetY = dockExpanded ? -80 : Math.round(window.innerHeight / 2 - 240);
+  return resolveFocusCardFallback(window.innerWidth, window.innerHeight, dockExpanded);
+}
+
+/** First frame before the console is mounted. Keep the ghost aligned to the task surface. */
+export function resolveFocusCardFallback(viewportWidth: number, viewportHeight: number, dockExpanded: boolean): DockFlipRect {
+  const mobile = viewportWidth < 768;
+  const cardWidth = mobile ? viewportWidth - 24 : viewportWidth >= 1150 ? 420 : PARKING_CONFIG.CONSOLE_CARD_WIDTH;
+  const cardHeight = mobile ? Math.max(212, viewportHeight - 136) : PARKING_CONFIG.CONSOLE_CARD_HEIGHT;
+  const stageOffsetY = dockExpanded && !mobile ? -80 : 0;
   return {
-    left: Math.round((window.innerWidth - cardWidth) / 2),
-    top: Math.round((window.innerHeight - cardHeight) / 2 + stageOffsetY),
+    left: Math.round((viewportWidth - cardWidth) / 2),
+    top: Math.round((viewportHeight - cardHeight) / 2 + stageOffsetY),
     width: cardWidth,
     height: cardHeight,
   };
