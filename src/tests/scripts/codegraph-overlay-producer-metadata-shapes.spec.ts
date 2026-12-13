@@ -6,6 +6,10 @@ import { describe, expect, it } from 'vitest';
 const require = createRequire(import.meta.url);
 const root = path.resolve(__dirname, '../../..');
 const graphSchema = require('../../../scripts/lib/codegraph-nanoflow-overlay-v1-schema-graph.cjs');
+const currentTypescript = require('../../../scripts/lib/codegraph-nanoflow-overlay-current-typescript.cjs');
+const predecessorTypescript = require('../../../scripts/lib/codegraph-nanoflow-overlay-v1-schema-typescript.cjs');
+const currentSchema = require('../../../scripts/lib/codegraph-overlay-current-schema.cjs');
+const overlayContract = require('../../../scripts/contracts/codegraph-nanoflow-overlay-v1.json');
 const source = fs.readFileSync(path.join(root, 'scripts/generate-codegraph-nanoflow-overlay.mjs'), 'utf8');
 const start = source.indexOf('const NODE_METADATA_ORDERS_BY_RELATION_AND_SHAPE =');
 const end = source.indexOf('const CALL_RECEIVER_SKIP_NAMES =', start);
@@ -70,5 +74,107 @@ describe('exact producer metadata shapes beyond the frozen predecessor', () => {
           .toEqual(order);
       }
     }
+  });
+  it('keeps Kotlin enum metadata on the registered order and rejects unregistered keys', () => {
+    const value = canonical({ platform: 'android', relation: 'android-kotlin-enum',
+      packageName: 'app.nanoflow.host', classKind: 'enum' }, 'enum');
+    expect(Object.keys(value)).toEqual(['platform', 'relation', 'packageName', 'classKind']);
+    expect(() => canonical({ platform: 'android', relation: 'android-kotlin-enum',
+      packageName: 'app.nanoflow.host', classKind: 'enum', annotationNames: ['Serializable'] }, 'enum'))
+      .toThrow('codegraph-overlay-node-metadata-order-ambiguous');
+  });
+  it('emits Kotlin enum annotations as decorates edges, not unregistered node keys', () => {
+    const start = source.indexOf('for (const kotlinEnum of overlay.android?.kotlinEnums');
+    const end = source.indexOf('for (const kotlinConstructor of overlay.android?.kotlinConstructors', start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const block = source.slice(start, end);
+    expect(block).not.toMatch(/annotationNames\s*:/);
+    expect(block).not.toMatch(/decorators\s*:/);
+    expect(source).toMatch(/addAndroidKotlinAnnotationEdges\(kotlinEnum, enumId/);
+  });
+});
+
+const PROPERTY_SOURCE = 'typescript.functions[].localDeclarations.types[].properties[]';
+const PROPERTY_TARGET = 'typescript.classes[].methods[].localDeclarations.types[].properties[]';
+
+function classMethodPropertyPrefix(key: string): string {
+  return [
+    '{', '  "typescript": {', '    "classes": [', '      {', '        "methods": [', '          {',
+    '            "localDeclarations": {', '              "types": [', '                {',
+    '                  "properties": [', '                    {', '                      ' + key,
+  ].join('\n');
+}
+
+describe('method-local type property rule parity', () => {
+  it('copies every function-local type property rule to class-method scope with identical keys and orders', () => {
+    const sourceRules = currentTypescript.objectRules.filter(([name]: [string, string[], string[][]]) =>
+      name === PROPERTY_SOURCE || name.startsWith(PROPERTY_SOURCE + '.'));
+    expect(sourceRules.length).toBeGreaterThan(0);
+    for (const [name, keys, orders] of sourceRules) {
+      const target = currentTypescript.objectRules.find(([candidate]: [string, string[], string[][]]) =>
+        candidate === PROPERTY_TARGET + name.slice(PROPERTY_SOURCE.length));
+      expect(target, name).toBeDefined();
+      expect(target[1]).toEqual(keys);
+      expect(target[2]).toEqual(orders);
+    }
+  });
+
+  it('copies nested array and scalar paths under the class-method type property rule', () => {
+    const sourceArrays = currentTypescript.arrayPaths.filter((name: string) => name.startsWith(PROPERTY_SOURCE + '.'));
+    expect(sourceArrays.length).toBeGreaterThan(0);
+    for (const name of sourceArrays) {
+      expect(currentTypescript.arrayPaths).toContain(PROPERTY_TARGET + name.slice(PROPERTY_SOURCE.length));
+    }
+    const targetScalars = new Set<string>(currentTypescript.scalarTypeGroups
+      .flatMap(([, paths]: [string[], string[]]) => paths));
+    const sourceScalars = [...targetScalars].filter(name => name.startsWith(PROPERTY_SOURCE + '.'));
+    expect(sourceScalars.length).toBeGreaterThan(0);
+    for (const name of sourceScalars) {
+      expect(targetScalars.has(PROPERTY_TARGET + name.slice(PROPERTY_SOURCE.length)), name).toBe(true);
+    }
+  });
+
+  it('leaves the frozen predecessor without the class-method property rule', () => {
+    expect(predecessorTypescript.objectRules.some(([name]: [string, string[], string[][]]) =>
+      name.startsWith(PROPERTY_TARGET))).toBe(false);
+    expect(predecessorTypescript.arrayPaths.some((name: string) => name.startsWith(PROPERTY_TARGET))).toBe(false);
+    expect(predecessorTypescript.scalarTypeGroups
+      .flatMap(([, paths]: [string[], string[]]) => paths)
+      .some((name: string) => name.startsWith(PROPERTY_TARGET))).toBe(false);
+    for (const [name, keys, orders] of currentTypescript.objectRules.filter(([candidate]: [string, string[], string[][]]) =>
+      candidate === PROPERTY_SOURCE)) {
+      expect(predecessorTypescript.objectRules.find(([candidate]: [string, string[], string[][]]) => candidate === name))
+        .toEqual([name, keys, orders]);
+    }
+  });
+
+  it('rejects an unknown class-method property key through the current validator seam', () => {
+    const options = { expectedProjectRoot: 'D:/fixture',
+      expectedSourcePolicyDigest: overlayContract.sourcePolicyDigest };
+    const canary = currentSchema.createCurrentOverlayValidator(options);
+    expect(() => canary.write(Buffer.from(classMethodPropertyPrefix('"canary": true'))))
+      .toThrowError(expect.objectContaining({ code: 'OVERLAY_SCHEMA_UNKNOWN_KEY', schemaPath: PROPERTY_TARGET }));
+    const accepted = currentSchema.createCurrentOverlayValidator(options);
+    expect(() => accepted.write(Buffer.from(classMethodPropertyPrefix('"name": "x"')))).not.toThrow();
+    const predecessor = require('../../../scripts/lib/codegraph-nanoflow-overlay-v1-schema.cjs')
+      .createOverlayV1Validator(options);
+    expect(() => predecessor.write(Buffer.from(classMethodPropertyPrefix('"canary": true'))))
+      .toThrowError(expect.objectContaining({ code: 'OVERLAY_SCHEMA_TYPE', schemaPath: PROPERTY_TARGET }));
+  });
+});
+
+describe('current Kotlin enum annotation descriptor', () => {
+  it('preserves exact annotation object rules and rejects unknown keys', () => {
+    const current = require('../../../scripts/lib/codegraph-nanoflow-overlay-current-supabase-android.cjs');
+    const predecessor = require('../../../scripts/lib/codegraph-nanoflow-overlay-v1-schema-supabase-android.cjs');
+    const sourcePath = 'android.kotlinClasses[].annotations[]';
+    const targetPath = 'android.kotlinEnums[].annotations[]';
+    const rule = predecessor.objectRules.find(([name]: [string]) => name === sourcePath);
+    expect(current.objectRules.find(([name]: [string]) => name === targetPath)).toEqual([targetPath, rule[1], rule[2]]);
+    expect(predecessor.objectRules.some(([name]: [string]) => name === targetPath)).toBe(false);
+    const validator = currentSchema.createCurrentOverlayValidator({ expectedProjectRoot: 'D:/fixture', expectedSourcePolicyDigest: overlayContract.sourcePolicyDigest });
+    expect(() => validator.write(Buffer.from(['{', '  "android": {', '    "kotlinEnums": [', '      {', '        "annotations": [', '          {', '            "canary": true'].join('\n'))))
+      .toThrowError(expect.objectContaining({ code: 'OVERLAY_SCHEMA_UNKNOWN_KEY', schemaPath: targetPath }));
   });
 });
