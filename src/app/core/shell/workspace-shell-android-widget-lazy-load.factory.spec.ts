@@ -15,6 +15,7 @@ import type { AndroidWidgetBootstrapCallbackResult } from '../../../services/wid
 import type {
   WorkspaceShellAndroidWidgetLazyLoadDelegate,
 } from './workspace-shell-android-widget-lazy-load-delegate.factory';
+import { WorkspaceShellAndroidWidgetLazyLoadController } from './workspace-shell-android-widget-lazy-load.controller';
 import type {
   WorkspaceShellAndroidWidgetLazyLoadHostOptions,
 } from './workspace-shell-android-widget-lazy-load-host.controller';
@@ -174,6 +175,86 @@ describe('createWorkspaceShellAndroidWidgetLazyLoadController', () => {
     expect(completeAndroidBootstrap).toHaveBeenCalledWith(BOOTSTRAP_REQUEST);
   });
 
+function createController(
+  overrides: Partial<WorkspaceShellAndroidWidgetLazyLoadFactoryOptions> = {},
+): WorkspaceShellAndroidWidgetLazyLoadController {
+  const preferences = createFactoryOptions(overrides);
+  return new WorkspaceShellAndroidWidgetLazyLoadController({
+    ...preferences,
+    consumeStartupEntryIntent: vi.fn(),
+  } as never);
+}
+  it('does not dispatch when the session is not initialized at complete()', async () => {
+    const completeAndroidBootstrap = vi.fn().mockResolvedValue({
+      ok: true,
+      value: {} as AndroidWidgetBootstrapCallbackResult,
+    });
+    const controller = createController({
+      isSessionInitialized: () => false,
+      completeAndroidBootstrap,
+    });
+
+    await controller.complete(BOOTSTRAP_REQUEST);
+    await flushMicrotasks();
+
+    expect(completeAndroidBootstrap).not.toHaveBeenCalled();
+  });
+
+  it('does not dispatch when the owner is empty at complete()', async () => {
+    const completeAndroidBootstrap = vi.fn().mockResolvedValue({
+      ok: true,
+      value: {} as AndroidWidgetBootstrapCallbackResult,
+    });
+    const controller = createController({
+      currentUserId: () => null,
+      completeAndroidBootstrap,
+    });
+
+    await controller.complete(BOOTSTRAP_REQUEST);
+    await flushMicrotasks();
+
+    expect(completeAndroidBootstrap).not.toHaveBeenCalled();
+  });
+
+  it('does not dispatch for the local mode owner at complete()', async () => {
+    const completeAndroidBootstrap = vi.fn().mockResolvedValue({
+      ok: true,
+      value: {} as AndroidWidgetBootstrapCallbackResult,
+    });
+    const controller = createController({
+      currentUserId: () => 'local-user',
+      completeAndroidBootstrap,
+    });
+
+    await controller.complete(BOOTSTRAP_REQUEST);
+    await flushMicrotasks();
+
+    expect(completeAndroidBootstrap).not.toHaveBeenCalled();
+  });
+
+  it('does not dispatch when the session drops between the entry gate and dispatch', async () => {
+    let sessionInitialized = true;
+    let checks = 0;
+    const completeAndroidBootstrap = vi.fn().mockResolvedValue({
+      ok: true,
+      value: {} as AndroidWidgetBootstrapCallbackResult,
+    });
+    const controller = createController({
+      // Flip the session only after the controller's first readiness check.
+      isSessionInitialized: () => {
+        checks += 1;
+        if (checks > 1) sessionInitialized = false;
+        return sessionInitialized;
+      },
+      completeAndroidBootstrap,
+    });
+
+    await controller.complete(BOOTSTRAP_REQUEST);
+    await flushMicrotasks();
+
+    expect(checks).toBeGreaterThan(1);
+    expect(completeAndroidBootstrap).not.toHaveBeenCalled();
+  });
   it('warns and releases the capture retry when consumed startup navigation resolves false', async () => {
     const navigationFailureMessage = 'Router did not confirm Android widget startup query cleanup navigation';
     const navigate = vi.fn().mockResolvedValue(false);

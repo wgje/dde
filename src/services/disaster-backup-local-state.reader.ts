@@ -8,6 +8,7 @@ import type {
   BackupPendingAttachmentUpload,
 } from '../../supabase/functions/_shared/backup-utils';
 import type { AttachmentUploadOutboxService } from './attachment-upload-outbox.service';
+import type { AttachmentCleanupOutboxService } from './attachment-cleanup-outbox.service';
 import { blobToBase64 } from './disaster-backup-blob.helpers';
 import {
   getAllFromStore,
@@ -31,6 +32,8 @@ import {
 } from './disaster-backup-local-state.helpers';
 import type { DataSafetyAuditPersistence } from './data-safety-audit-persistence';
 import { createOfflineCommandStore, type OfflineCommandStoreExport } from './sync/offline-command-store';
+import type { AttachmentRestoreHoldRegistryService } from './attachment-restore-hold-registry.service';
+import type { AttachmentRestoreHoldRegistrySnapshot } from './attachment-restore-hold-registry.types';
 import type { OfflineSyncCommandEnvelope } from './sync/offline-sync-command-envelope';
 import type { ConflictStorageService } from './conflict-storage.service';
 import type { ExternalSourceCacheService } from '../app/core/external-sources/external-source-cache.service';
@@ -86,6 +89,8 @@ export interface DisasterBackupLocalStateReaderDeps {
   conflictStorage: Pick<ConflictStorageService, 'getAllConflicts'>;
   externalSourceCache: Pick<ExternalSourceCacheService, 'loadPendingLinks'>;
   attachmentUploadOutbox: Pick<AttachmentUploadOutboxService, 'listPendingUploads'> | null;
+  attachmentCleanupOutbox?: Pick<AttachmentCleanupOutboxService, 'snapshotPendingCleanups'> | null;
+  attachmentRestoreHoldRegistry?: Pick<AttachmentRestoreHoldRegistryService, 'exportSnapshot'> | null;
   dataSafetyAuditPersistence: DataSafetyAuditPersistence;
   readSyncState?: () => {
     lastSyncTime: string | null;
@@ -107,8 +112,14 @@ interface DisasterBackupLocalStateParts {
   conflicts: BackupLocalState['conflicts'];
   externalSourcePendingLinks: BackupLocalState['externalSourcePendingLinks'];
   attachmentUploadOutbox: BackupPendingAttachmentUpload[];
+  attachmentCleanupOutbox: {
+    snapshot: boolean;
+    entries: NonNullable<BackupLocalState['attachmentCleanupOutbox']>;
+    metadata?: NonNullable<BackupLocalState['attachmentCleanupMetadata']>;
+  };
   projectCursorRead: DisasterBackupProjectCursorReadReceipt | null;
   offlineCommandStoreExport?: OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown>;
+  attachmentRestoreHoldRegistry?: AttachmentRestoreHoldRegistrySnapshot;
 }
 
 export interface DisasterBackupProjectCursorReadReceipt {
@@ -130,6 +141,7 @@ export class DisasterBackupLocalStateReader {
       ownerUserId,
       visibleProjectIds,
       snapshotOwnerUserId,
+      true,
     );
     return this.buildLocalState(
       ownerUserId,
@@ -157,6 +169,7 @@ export class DisasterBackupLocalStateReader {
     ownerUserId: string | null,
     visibleProjectIds: Set<string>,
     snapshotOwnerUserId: string | null,
+    includeAttachmentRestoreHoldRegistry = false,
   ): Promise<DisasterBackupLocalStateParts> {
     const [
       indexedSnapshot,
@@ -170,8 +183,10 @@ export class DisasterBackupLocalStateReader {
       conflicts,
       externalSourcePendingLinks,
       attachmentUploadOutbox,
+      attachmentCleanupOutbox,
       projectCursorRead,
       offlineCommandStoreExport,
+      attachmentRestoreHoldRegistry,
     ] = await Promise.all([
       this.readSnapshotFromIndexedDb(snapshotOwnerUserId),
       this.readDockSnapshot(snapshotOwnerUserId),
@@ -185,10 +200,14 @@ export class DisasterBackupLocalStateReader {
       this.deps.conflictStorage.getAllConflicts({ includeResolved: true }),
       this.deps.externalSourceCache.loadPendingLinks(),
       this.readAttachmentUploadOutbox(ownerUserId),
+      this.readAttachmentCleanupOutbox(ownerUserId),
       this.readProjectCursors(ownerUserId, visibleProjectIds),
       ownerUserId
         ? createOfflineCommandStore().exportOwner<OfflineSyncCommandEnvelope, unknown>(ownerUserId)
         : Promise.resolve<OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown> | undefined>(undefined),
+      includeAttachmentRestoreHoldRegistry
+        ? this.readAttachmentRestoreHoldRegistry(ownerUserId)
+        : Promise.resolve<AttachmentRestoreHoldRegistrySnapshot | undefined>(undefined),
     ]);
 
     const { deadLetters, focusConflictArchives, actionQueue } = deadLetterState;
@@ -206,8 +225,10 @@ export class DisasterBackupLocalStateReader {
       conflicts,
       externalSourcePendingLinks,
       attachmentUploadOutbox,
+      attachmentCleanupOutbox,
       projectCursorRead,
       offlineCommandStoreExport,
+      attachmentRestoreHoldRegistry,
     };
   }
 
@@ -238,6 +259,15 @@ export class DisasterBackupLocalStateReader {
       connectionTombstones: this.readConnectionTombstones(visibleProjectIds),
       externalSourcePendingLinks: parts.externalSourcePendingLinks,
       attachmentUploadOutbox: parts.attachmentUploadOutbox,
+      ...(parts.attachmentCleanupOutbox.snapshot
+        ? {
+            attachmentCleanupOutbox: parts.attachmentCleanupOutbox.entries,
+            attachmentCleanupMetadata: parts.attachmentCleanupOutbox.metadata,
+          }
+        : {}),
+      ...(parts.attachmentRestoreHoldRegistry
+        ? { attachmentRestoreHoldRegistry: parts.attachmentRestoreHoldRegistry }
+        : {}),
       dataSafety: buildDisasterBackupDataSafetySnapshot({
         ownerUserId,
         retryQueue: parts.retryQueue,
@@ -249,6 +279,21 @@ export class DisasterBackupLocalStateReader {
         offlineCommandStoreExport: parts.offlineCommandStoreExport,
       }),
     };
+  }
+
+  /**
+   * Export-only read. The reload checkpoint path must not open the registry DB so
+   * startup stays independent of attachment restore hold evidence.
+   */
+  private async readAttachmentRestoreHoldRegistry(
+    ownerUserId: string | null,
+  ): Promise<AttachmentRestoreHoldRegistrySnapshot | undefined> {
+    if (!this.deps.attachmentRestoreHoldRegistry || !ownerUserId) return undefined;
+    try {
+      return await this.deps.attachmentRestoreHoldRegistry.exportSnapshot(ownerUserId);
+    } catch (error) {
+      throw new Error('attachment restore hold registry export failed', { cause: error });
+    }
   }
 
   private async readProjectCursors(
@@ -307,6 +352,38 @@ export class DisasterBackupLocalStateReader {
       encoding: 'base64' as const,
       blobBase64: await blobToBase64(upload.blob),
     })));
+  }
+
+  private async readAttachmentCleanupOutbox(
+    ownerUserId: string | null,
+  ): Promise<{
+    snapshot: boolean;
+    entries: NonNullable<BackupLocalState['attachmentCleanupOutbox']>;
+    metadata?: NonNullable<BackupLocalState['attachmentCleanupMetadata']>;
+  }> {
+    if (!this.deps.attachmentCleanupOutbox || !ownerUserId) {
+      return { snapshot: false, entries: [] };
+    }
+    const snapshot = await this.deps.attachmentCleanupOutbox.snapshotPendingCleanups(ownerUserId);
+    const records = snapshot.records.map(record => ({
+      ...record,
+      source: 'cleanup-outbox' as const,
+    }));
+    // Owner restores carry only owner-proven records. Unverified legacy bytes stay
+    // on the device and in the separate device-original export; only their count
+    // remains here as evidence, so a restore cannot adopt foreign bytes.
+    return {
+      snapshot: true,
+      entries: records,
+      metadata: {
+        schemaVersion: snapshot.schemaVersion,
+        ownerUserId: snapshot.ownerUserId,
+        nextSequence: snapshot.nextSequence,
+        recordCount: snapshot.records.length,
+        legacyEvidenceCount: snapshot.legacyRecords.length,
+        readWindow: snapshot.readWindow,
+      },
+    };
   }
 
   private readTaskTombstones(visibleProjectIds: Set<string>): Record<string, unknown> {

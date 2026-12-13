@@ -247,6 +247,10 @@ describe('DemoPreviewSurfacesComponent memory isolation', () => {
     const fixture = render('settings', 'data');
     const fileRead = vi.spyOn(HTMLInputElement.prototype, 'click');
     const button = fixture.nativeElement.querySelector('[data-testid="settings-data-safety-restore"]') as HTMLButtonElement;
+    const deviceOriginal = fixture.nativeElement.querySelector('[data-testid="settings-device-local-original-export"]') as HTMLButtonElement;
+    expect(deviceOriginal).not.toBeNull();
+    expect(deviceOriginal.disabled).toBe(false);
+    expect(deviceOriginal.textContent).toContain('设备原件');
     button.click(); fixture.detectChanges(); TestBed.flushEffects(); fixture.detectChanges();
     expect(fixture.componentInstance.restoreStep()).toBe('preview');
     expect(fileRead).not.toHaveBeenCalled();

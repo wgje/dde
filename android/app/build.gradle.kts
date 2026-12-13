@@ -130,7 +130,10 @@ dependencies {
   // 让 FirebaseMessaging.getInstance().token 可在 suspend 函数里直接 await。
   implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.9.0")
   implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
+  implementation("com.squareup.okhttp3:okhttp:4.12.0")
   testImplementation(kotlin("test"))
+  testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+  testImplementation("com.squareup.okhttp3:okhttp-tls:4.12.0")
   testImplementation("androidx.test:core:1.6.1")
   testImplementation("androidx.work:work-testing:2.10.0")
   testImplementation("org.robolectric:robolectric:4.14.1")

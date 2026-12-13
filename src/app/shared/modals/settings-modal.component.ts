@@ -16,6 +16,8 @@ import { GateService } from '../../../services/gate.service';
 import { LocalBackupUIService } from './settings-modal/local-backup-ui.service';
 import { SiyuanSettingsUIService } from './settings-modal/siyuan-settings-ui.service';
 import { SettingsModalBackupComponent, SettingsBackupAction } from './settings-modal-backup.component';
+import { SettingsModalAttachmentHoldComponent } from './settings-modal-attachment-hold.component';
+import { AttachmentHoldUiService, type AttachmentHoldAction } from './settings-modal/attachment-hold-ui.service';
 import { SettingsModalSiyuanComponent, SettingsSiyuanAction } from './settings-modal-siyuan.component';
 import { SettingsModalTransferComponent, SettingsTransferAction } from './settings-modal-transfer.component';
 import { SettingsModalFocusComponent } from './settings-modal-focus.component';
@@ -30,8 +32,8 @@ import {
 @Component({
   selector: 'app-settings-modal',
   standalone: true,
-  imports: [CommonModule, FormsModule, SettingsModalAppearanceComponent, SettingsModalFocusComponent, SettingsModalRoutinesComponent, SettingsModalTransferComponent, SettingsModalSiyuanComponent, SettingsModalBackupComponent, SettingsModalQueueRestoreComponent],
-  providers: [LocalBackupUIService, SiyuanSettingsUIService],
+  imports: [CommonModule, FormsModule, SettingsModalAppearanceComponent, SettingsModalFocusComponent, SettingsModalRoutinesComponent, SettingsModalTransferComponent, SettingsModalSiyuanComponent, SettingsModalBackupComponent, SettingsModalAttachmentHoldComponent, SettingsModalQueueRestoreComponent],
+  providers: [LocalBackupUIService, SiyuanSettingsUIService, AttachmentHoldUiService],
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: './settings-modal.component.html',
 })
@@ -61,6 +63,7 @@ export class SettingsModalComponent {
   readonly attachmentImportService = inject(AttachmentImportService);
   readonly localBackupService = inject(LocalBackupService);
   readonly localBackupUI = inject(LocalBackupUIService);
+  readonly attachmentHoldUI = inject(AttachmentHoldUiService);
   readonly themeService = inject(ThemeService);
   readonly focusPreferenceService = inject(FocusPreferenceService);
   readonly gateService = inject(GateService);
@@ -266,6 +269,10 @@ export class SettingsModalComponent {
     } else {
       this.logger.error('SettingsModal', '文件输入元素未找到');
     }
+  }
+
+  async handleDeviceLocalOriginalExport(): Promise<void> {
+    await this.localBackupUI.handleDownloadDeviceLocalOriginal();
   }
 
   async handleDataSafetyPackageExport(): Promise<void> {
@@ -501,6 +508,13 @@ export class SettingsModalComponent {
   /**
    * 切换大门功能
    */
+  handleAttachmentHoldAction(action: AttachmentHoldAction): void {
+    if (action.kind === 'refresh') { void this.attachmentHoldUI.refresh(); return; }
+    if (action.kind === 'verify') { void this.attachmentHoldUI.verifyServerRelease(action.runId); return; }
+    if (action.kind === 'retry-abandoned') { void this.attachmentHoldUI.retryAbandoned(action.runId); return; }
+    void this.attachmentHoldUI.release(action.runId, action.mode);
+  }
+
   handleBackupSectionAction(action: SettingsBackupAction): void {
     switch (action) {
       case 'setup': void this.handleSetupLocalBackup(); break;
@@ -528,6 +542,7 @@ export class SettingsModalComponent {
       case 'export': void this.handleExport(); break;
       case 'import': this.triggerImportFileSelect(); break;
       case 'safety-export': void this.handleDataSafetyPackageExport(); break;
+      case 'device-local-original-export': void this.handleDeviceLocalOriginalExport(); break;
       case 'safety-restore': this.triggerDataSafetyRestoreFileSelect(); break;
       case 'attachment-export': void this.handleAttachmentExport(); break;
       case 'attachment-import': this.triggerAttachmentImportFileSelect(); break;

@@ -2,6 +2,7 @@ import type { LaunchRouteIntent } from '../models/launch-shell';
 import { resolveRouteIntent } from './route-intent';
 
 export type StartupEntrySource = 'shortcut' | 'widget' | 'twa';
+export type AndroidWidgetBootstrapPhase = 'owner-context' | 'register';
 export type StartupEntryIntentKind =
   | 'open-workspace'
   | 'open-focus-tools'
@@ -10,8 +11,27 @@ export type StartupEntryIntentKind =
   | 'mark-gate-complete';
 
 const UUID_LIKE_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const BOOTSTRAP_TICKET_PATTERN = /^v1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{22,8192}$/;
+const POSITIVE_ANDROID_INT_PATTERN = /^[1-9][0-9]{0,9}$/;
 const ANDROID_WIDGET_BOOTSTRAP_CALLBACK_SCHEME = 'nanoflow-widget:';
 const ANDROID_WIDGET_BOOTSTRAP_CALLBACK_HOST = 'bootstrap';
+const ANDROID_WIDGET_BOOTSTRAP_PARAMS = [
+  'widgetBootstrap',
+  'widgetBootstrapReturnUri',
+  'widgetInstallationId',
+  'widgetDeviceId',
+  'widgetDeviceSecret',
+  'widgetBootstrapTicket',
+  'widgetBootstrapTicketId',
+  'widgetClientVersion',
+  'widgetInstanceId',
+  'widgetHostInstanceId',
+  'widgetSizeBucket',
+  'widgetBootstrapNonce',
+  'widgetPendingPushToken',
+  'widgetBootstrapPhase',
+  'widgetOriginOwnerUserId',
+] as const;
 
 export interface StartupEntryIntent {
   entry: StartupEntrySource;
@@ -27,7 +47,7 @@ export interface AndroidWidgetBootstrapRequest {
   callbackUri: string;
   installationId: string;
   deviceId: string;
-  deviceSecret: string;
+  deviceSecret: string | null;
   clientVersion: string | null;
   instanceId: string;
   hostInstanceId: string;
@@ -35,6 +55,10 @@ export interface AndroidWidgetBootstrapRequest {
   bootstrapNonce: string;
   pendingPushToken: string | null;
   originOwnerUserId?: string;
+  bootstrapPhase?: AndroidWidgetBootstrapPhase;
+  /** Short-lived opaque ticket. Mutually exclusive with deviceSecret. */
+  bootstrapTicket?: string;
+  bootstrapTicketId?: string;
 }
 
 function buildAndroidWidgetBootstrapRequest(input: {
@@ -49,6 +73,9 @@ function buildAndroidWidgetBootstrapRequest(input: {
   bootstrapNonce: string | null;
   pendingPushToken: string | null;
   originOwnerUserId: string | null;
+  bootstrapPhase: AndroidWidgetBootstrapPhase | null;
+  bootstrapTicket: string | null;
+  bootstrapTicketId: string | null;
 }): AndroidWidgetBootstrapRequest | null {
   if (!isAndroidBootstrapCallbackUri(input.callbackUri)) {
     return null;
@@ -58,7 +85,33 @@ function buildAndroidWidgetBootstrapRequest(input: {
     return null;
   }
 
-  if (!isNonEmptyText(input.deviceSecret, 128) || !isNonEmptyText(input.hostInstanceId, 128) || !isNonEmptyText(input.sizeBucket, 32)) {
+  const ticketMode = input.bootstrapTicket !== null || input.bootstrapTicketId !== null;
+  if (!isNonEmptyText(input.hostInstanceId, 128) || !isNonEmptyText(input.sizeBucket, 32)) {
+    return null;
+  }
+
+  if (input.bootstrapPhase !== null && input.originOwnerUserId !== null && !isUuidLike(input.originOwnerUserId)) {
+    return null;
+  }
+  if (input.bootstrapPhase === 'register' && input.originOwnerUserId === null) {
+    return null;
+  }
+
+  if (ticketMode) {
+    // New clients never send the long-lived device secret or a raw push token.
+    if (input.deviceSecret !== null || input.pendingPushToken !== null) return null;
+    if (input.bootstrapPhase === null) return null;
+    if (!isCanonicalUuid(input.installationId)
+      || !isCanonicalUuid(input.deviceId)
+      || !isCanonicalUuid(input.instanceId)
+      || !isCanonicalUuid(input.bootstrapNonce)) return null;
+    if (!isNonEmptyText(input.bootstrapTicket, 8192) || input.bootstrapTicket !== input.bootstrapTicket.trim()) return null;
+    if (!BOOTSTRAP_TICKET_PATTERN.test(input.bootstrapTicket)) return null;
+    if (!isCanonicalUuid(input.bootstrapTicketId)) return null;
+    if (input.originOwnerUserId !== null && !isCanonicalUuid(input.originOwnerUserId)) return null;
+    if (!isPositiveAndroidInt(input.hostInstanceId)) return null;
+    if (!isNonEmptyText(input.clientVersion, 128)) return null;
+  } else if (!isNonEmptyText(input.deviceSecret, 128)) {
     return null;
   }
 
@@ -66,7 +119,7 @@ function buildAndroidWidgetBootstrapRequest(input: {
     callbackUri: input.callbackUri,
     installationId: input.installationId,
     deviceId: input.deviceId,
-    deviceSecret: input.deviceSecret.trim(),
+    deviceSecret: ticketMode ? null : input.deviceSecret!.trim(),
     clientVersion: isNonEmptyText(input.clientVersion, 256) ? input.clientVersion.trim() : null,
     instanceId: input.instanceId,
     hostInstanceId: input.hostInstanceId.trim(),
@@ -77,6 +130,11 @@ function buildAndroidWidgetBootstrapRequest(input: {
 
   if (isNonEmptyText(input.originOwnerUserId, 128)) {
     request.originOwnerUserId = input.originOwnerUserId.trim();
+  }
+  if (input.bootstrapPhase) request.bootstrapPhase = input.bootstrapPhase;
+  if (ticketMode) {
+    request.bootstrapTicket = input.bootstrapTicket!;
+    request.bootstrapTicketId = input.bootstrapTicketId!;
   }
 
   return request;
@@ -124,6 +182,33 @@ function isUuidLike(value: string | null): value is string {
   return typeof value === 'string' && UUID_LIKE_PATTERN.test(value);
 }
 
+function isCanonicalUuid(value: string | null): value is string {
+  return isUuidLike(value) && value === value.toLowerCase();
+}
+
+function isPositiveAndroidInt(value: string | null): value is string {
+  return typeof value === 'string'
+    && POSITIVE_ANDROID_INT_PATTERN.test(value)
+    && Number(value) <= 2_147_483_647;
+}
+
+function isAndroidWidgetBootstrapPhase(value: string | null): value is AndroidWidgetBootstrapPhase {
+  return value === 'owner-context' || value === 'register';
+}
+
+function readSingleParam(params: URLSearchParams, name: string): string | null | 'duplicate' {
+  const values = params.getAll(name);
+  if (values.length > 1) return 'duplicate';
+  return values[0] ?? null;
+}
+
+function readAndroidWidgetBootstrapParams(routeUrl: string | null): URLSearchParams | null {
+  const params = readStartupEntryParams(routeUrl);
+  if (!params) return null;
+  if (ANDROID_WIDGET_BOOTSTRAP_PARAMS.some(name => params.getAll(name).length > 1)) return null;
+  return params;
+}
+
 function isNonEmptyText(value: string | null, maxLength = 256): value is string {
   return typeof value === 'string' && value.trim().length > 0 && value.trim().length <= maxLength;
 }
@@ -144,6 +229,8 @@ function isAndroidBootstrapCallbackUri(value: string | null): value is string {
 }
 
 export function hasAndroidWidgetBootstrapFlag(routeUrl: string | null): boolean {
+  // Keep this presence check independent of duplicate validation: a malformed
+  // duplicate bootstrap envelope must be classified as corrupt, not ignored.
   const params = readStartupEntryParams(routeUrl);
   return params?.get('widgetBootstrap') === '1';
 }
@@ -215,11 +302,15 @@ export function resolveAndroidWidgetBootstrapRequest(routeUrl: string | null): A
     return null;
   }
 
-  const params = readStartupEntryParams(routeUrl);
+  const params = readAndroidWidgetBootstrapParams(routeUrl);
   if (!params || params.get('widgetBootstrap') !== '1') {
     return null;
   }
 
+  const rawPhase = readSingleParam(params, 'widgetBootstrapPhase');
+  if (rawPhase === 'duplicate' || (rawPhase !== null && !isAndroidWidgetBootstrapPhase(rawPhase))) {
+    return null;
+  }
   const callbackUri = params.get('widgetBootstrapReturnUri');
   const installationId = params.get('widgetInstallationId');
   const deviceId = params.get('widgetDeviceId');
@@ -230,6 +321,9 @@ export function resolveAndroidWidgetBootstrapRequest(routeUrl: string | null): A
   const sizeBucket = params.get('widgetSizeBucket');
   const bootstrapNonce = params.get('widgetBootstrapNonce');
   const pendingPushToken = params.get('widgetPendingPushToken');
+  const originOwnerUserId = params.get('widgetOriginOwnerUserId');
+  const bootstrapTicket = params.get('widgetBootstrapTicket');
+  const bootstrapTicketId = params.get('widgetBootstrapTicketId');
 
   return buildAndroidWidgetBootstrapRequest({
     callbackUri,
@@ -242,7 +336,10 @@ export function resolveAndroidWidgetBootstrapRequest(routeUrl: string | null): A
     sizeBucket,
     bootstrapNonce,
     pendingPushToken,
-    originOwnerUserId: null,
+    originOwnerUserId,
+    bootstrapPhase: rawPhase,
+    bootstrapTicket,
+    bootstrapTicketId,
   });
 }
 
@@ -252,6 +349,16 @@ export function normalizeAndroidWidgetBootstrapRequest(value: unknown): AndroidW
   }
 
   const record = value as Record<string, unknown>;
+  const rawPhase = typeof record.bootstrapPhase === 'string' ? record.bootstrapPhase : null;
+  const bootstrapPhase = isAndroidWidgetBootstrapPhase(rawPhase) ? rawPhase : null;
+  if (record.bootstrapPhase != null && !bootstrapPhase) return null;
+  const rawOriginOwnerUserId = record.originOwnerUserId;
+  if (rawOriginOwnerUserId != null
+    && (typeof rawOriginOwnerUserId !== 'string' || (bootstrapPhase !== null && !isUuidLike(rawOriginOwnerUserId)))) return null;
+  if (record.deviceSecret != null && typeof record.deviceSecret !== 'string') return null;
+  if (record.pendingPushToken != null && typeof record.pendingPushToken !== 'string') return null;
+  if (record.bootstrapTicket != null && typeof record.bootstrapTicket !== 'string') return null;
+  if (record.bootstrapTicketId != null && typeof record.bootstrapTicketId !== 'string') return null;
   return buildAndroidWidgetBootstrapRequest({
     callbackUri: typeof record.callbackUri === 'string' ? record.callbackUri : null,
     installationId: typeof record.installationId === 'string' ? record.installationId : null,
@@ -263,9 +370,10 @@ export function normalizeAndroidWidgetBootstrapRequest(value: unknown): AndroidW
     sizeBucket: typeof record.sizeBucket === 'string' ? record.sizeBucket : null,
     bootstrapNonce: typeof record.bootstrapNonce === 'string' ? record.bootstrapNonce : null,
     pendingPushToken: typeof record.pendingPushToken === 'string' ? record.pendingPushToken : null,
-    originOwnerUserId: typeof record.originOwnerUserId === 'string'
-      ? record.originOwnerUserId
-      : null,
+    originOwnerUserId: typeof rawOriginOwnerUserId === 'string' ? rawOriginOwnerUserId : null,
+    bootstrapPhase,
+    bootstrapTicket: typeof record.bootstrapTicket === 'string' ? record.bootstrapTicket : null,
+    bootstrapTicketId: typeof record.bootstrapTicketId === 'string' ? record.bootstrapTicketId : null,
   });
 }
 

@@ -17,6 +17,7 @@ import type { Task } from '../../../../models';
 import { ConflictStorageService } from '../../../../services/conflict-storage.service';
 import { BackupDataSafetyMetadataRestoreService } from '../../../../services/backup-data-safety-metadata-restore.service';
 import { DisasterBackupService } from '../../../../services/disaster-backup.service';
+import { AttachmentRestoreHoldService } from '../../../../services/attachment-restore-hold.service';
 import { LocalBackupUiRestoreStageService } from '../../../../services/local-backup-ui-restore-stage.service';
 import { LocalBackupUiRestoreTransactionService } from '../../../../services/local-backup-ui-restore-transaction.service';
 import type { BackupData } from '../../../../../supabase/functions/_shared/backup-utils';
@@ -97,6 +98,9 @@ describe('LocalBackupUIService queue restore', () => {
   const disasterBackupMock = {
     buildLocalBlob: vi.fn(),
   };
+  const attachmentRestoreHoldMock = {
+    acquireBatchedRun: vi.fn(async () => ({ kind: 'not-required' as const })),
+  };
 
   const preparedRestoreRun = vi.fn();
   const restoreTransactionMock = { prepare: vi.fn() };
@@ -160,6 +164,7 @@ describe('LocalBackupUIService queue restore', () => {
       verifyFinalReadBack: input.verifyFinalReadBack,
     }));
     restoreTransactionMock.prepare.mockImplementation(async () => ({
+      marker: () => ({ runId: '11111111-1111-4111-8111-111111111111' }),
       verifyOwnership: vi.fn().mockResolvedValue(true),
       run: async (operations: ReturnType<LocalBackupUiRestoreStageService['createOperations']>) => {
         const result = await preparedRestoreRun(operations);
@@ -199,6 +204,7 @@ describe('LocalBackupUIService queue restore', () => {
         { provide: ConflictStorageService, useValue: conflictStorageMock },
         { provide: BackupDataSafetyMetadataRestoreService, useValue: metadataRestoreMock },
         { provide: DisasterBackupService, useValue: disasterBackupMock },
+        { provide: AttachmentRestoreHoldService, useValue: attachmentRestoreHoldMock },
         { provide: LocalBackupUiRestoreTransactionService, useValue: restoreTransactionMock },
         { provide: LocalBackupUiRestoreStageService, useValue: restoreStageMock },
         { provide: LoggerService, useValue: { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() } },

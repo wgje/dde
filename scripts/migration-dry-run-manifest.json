@@ -259,6 +259,27 @@
       "reason": "Normalizes SQL NULL and JSONB literal null at task-structure pre/postimage comparison boundaries without relaxing object equality, revision fences, digests, replay, or ACLs.",
       "rollbackStrategy": "Rehearse the reviewed legacy function preimages, the JSONB-null RED fixture, and the exact forward patch on a task-owned synthetic Supabase sandbox. A pre-commit failure rolls back. After commit use a reviewed forward correction that preserves the helper and all operation receipts.",
       "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261213020000_widget_register_owner_history_generation.sql",
+      "category": "explicit-transaction",
+      "reason": "Owns BEGIN/COMMIT to merge production explicit-rotate sibling promotion with owner-scoped instance history; it must not be replaced by the frozen 081300/090100 bodies.",
+      "rollbackStrategy": "Rehearse the exact forward on the production function preimage and a fresh-init owner-history preimage in the task-owned synthetic sandbox. Preserve widget device/instance rows, function preimage, ACL and migration ledger. A failure before COMMIT rolls back; after COMMIT use a reviewed forward correction and never erase prior-owner history or sibling promotion.",
+      "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261213030000_widget_rotate_receipts.sql",
+      "category": "explicit-transaction",
+      "reason": "Adds owner-scoped idempotent rotate receipts after owner-history activation in one transaction.",
+      "rollbackStrategy": "Rehearse exact SQL on a task-owned synthetic Supabase clone and preserve function, ACL, device, instance and receipt preimages. A pre-commit error rolls back; after COMMIT correct forward without deleting history or reminting instance identities.",
+      "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261213050000_widget_bootstrap_tickets.sql",
+      "category": "explicit-transaction",
+      "reason": "Adds expiring single-use bootstrap tickets and fenced settlement after the owner-history and rotate protocol in one transaction.",
+      "rollbackStrategy": "Rehearse exact SQL on a task-owned synthetic Supabase clone and preserve function, ACL, device, instance and receipt preimages. A pre-commit error rolls back; after COMMIT correct forward without deleting history or reminting instance identities.",
+      "requiresDataSafetyExport": true
     }
   ]
 }

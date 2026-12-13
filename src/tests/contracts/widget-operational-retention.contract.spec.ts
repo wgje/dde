@@ -1,3 +1,4 @@
+import { stripReviewedMainAppendices } from './widget-register-atomic-init.spec-helpers';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -265,7 +266,7 @@ describe('Widget operational retention', () => {
 
   it('keeps fresh-init and migration replay converged at or after version 7.51.0', () => {
     expect(isSupabaseInitVersionAtLeast(CURRENT_SUPABASE_INIT_VERSION, '7.51.0')).toBe(true);
-    const initSource = read(initPath);
+    const initSource = stripReviewedMainAppendices(read(initPath));
     expect(initSource).toContain(`-- 版本: ${CURRENT_SUPABASE_INIT_VERSION}`);
 
     const migrationPath = findMigration();
@@ -444,7 +445,7 @@ describe('Widget operational retention', () => {
     ).toBe(true);
 
     const migration = normalize(read(retiredBlockedUntilIndexMigrationPath));
-    const initSource = read(initPath);
+    const initSource = stripReviewedMainAppendices(read(initPath));
     const init = normalize(initSource);
     const manifest = JSON.parse(read(manifestPath)) as {
       entries: Array<{

@@ -295,6 +295,15 @@ export const DEMO_PREVIEW_SCENARIOS: readonly DemoPreviewScenario[] = [
   {"widget":"startup-hint","state":"widget-callback-pending","title":"启动提示 · 小组件回跳待确认","steps":"真实启动提示覆盖层；点返回小组件或兼容模式回跳查看结果。打开链接不会执行真实跳转。"},
   {"widget":"startup-hint","state":"widget-callback-navigation-result","title":"启动提示 · 小组件回跳结果","steps":"展示已触发回跳的预览结果；不执行真实导航。"},
   {"widget":"startup-hint","state":"widget-callback-dismissed","title":"启动提示 · 暂时留在当前页面","steps":"展示暂时留在当前页面的结果；不执行真实导航。"},
+  {"widget":"attachment-hold","state":"review","title":"附件恢复保护 · 人工核对","steps":"真实保护面板与只读记录；点刷新只更新本页内存，不访问注册表或服务端。"},
+  {"widget":"attachment-hold","state":"release-available","title":"附件恢复保护 · 可释放","steps":"本地同步与附件上传均已结算时的释放入口；点击只显示预览结果，不发起真实释放。"},
+  {"widget":"attachment-hold","state":"busy","title":"附件恢复保护 · 处理中","steps":"释放请求进行中的状态；预览不发起任何请求。"},
+  {"widget":"attachment-hold","state":"released-result","title":"附件恢复保护 · 已释放","steps":"打开即显示已释放结果；不会执行释放。"},
+  {"widget":"attachment-hold","state":"unconfirmed-result","title":"附件恢复保护 · 结果未确认","steps":"打开即显示未确认并保留记录的结果；不会重试或写入。"},
+  {"widget":"attachment-hold","state":"verify-available","title":"附件恢复保护 · 可核对","steps":"释放结果未确认且保留原始摘要时的只读核对入口；点击只更新本页内存，不访问服务端。"},
+  {"widget":"attachment-hold","state":"verify-result","title":"附件恢复保护 · 核对完成","steps":"打开即显示已确认释放的结果；不会执行核对或释放。"},
+  {"widget":"attachment-hold","state":"retry-abandoned-available","title":"附件恢复保护 · 可重试放弃","steps":"核对确认同一放弃请求仍在保护中后显示的显式重试入口；点击只更新本页内存。"},
+  {"widget":"attachment-hold","state":"retry-abandoned-result","title":"附件恢复保护 · 重试放弃完成","steps":"打开即显示重试放弃完成的结果；不会发起请求或写入。"},
 ];
 
 export function resolveDemoPreviewScenario(widget: string, state: string): DemoPreviewScenario | undefined {

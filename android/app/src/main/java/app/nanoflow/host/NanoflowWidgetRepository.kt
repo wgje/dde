@@ -488,39 +488,25 @@ class NanoflowWidgetRepository(private val context: Context) {
 
   suspend fun buildBridgeContext(appWidgetId: Int): WidgetBridgeContext {
     val identity = store.ensureDeviceIdentity()
-    val instanceId = store.ensureInstanceId(appWidgetId)
-    val existingPendingBootstrap = store.readPendingBootstrap(appWidgetId)
+    val storedInstanceId = store.ensureInstanceId(appWidgetId)
     val pendingPushToken = store.readPendingPushToken()
-    val bootstrapNonce = if (
-      existingPendingBootstrap != null
-      && System.currentTimeMillis() - existingPendingBootstrap.issuedAtMs <= bootstrapTtlMs
-      && existingPendingBootstrap.requestedPushToken == pendingPushToken
-    ) {
-      NanoflowWidgetTelemetry.info(
-        "widget_bootstrap_nonce_reused",
-        mapOf(
-          "appWidgetId" to appWidgetId,
-          "instanceId" to NanoflowWidgetTelemetry.redactId(instanceId),
-        ),
-      )
-      existingPendingBootstrap.nonce
+    val ownerState = store.ownerBinding.prepare(appWidgetId, identity, pendingPushToken)
+    val pending = checkNotNull(ownerState.pending) { "Widget owner bootstrap attempt missing" }
+    // Context phase keeps the stored UUID so a legacy web that ignores the phase behaves exactly
+    // as before; the register phase carries the owner-selected UUID.
+    val instanceId = pending.instanceId ?: storedInstanceId
+    val bootstrapNonce = pending.nonce
+    val phase = if (pending.stage == NanoflowWidgetOwnerStage.OWNER_CONTEXT_PENDING) {
+      NanoflowBootstrapContract.PHASE_OWNER_CONTEXT
     } else {
-      store.issueBootstrapNonce(appWidgetId, pendingPushToken)
+      NanoflowBootstrapContract.PHASE_REGISTER
     }
     val sizeBucket = store.readSizeBucket(appWidgetId) ?: resolveSizeBucket(appWidgetId)
-    if (existingPendingBootstrap == null || bootstrapNonce != existingPendingBootstrap.nonce) {
-      NanoflowWidgetTelemetry.info(
-        "widget_bootstrap_nonce_issued",
-        mapOf(
-          "appWidgetId" to appWidgetId,
-          "instanceId" to NanoflowWidgetTelemetry.redactId(instanceId),
-          "installationId" to NanoflowWidgetTelemetry.redactId(identity.installationId),
-          "pendingPushToken" to !pendingPushToken.isNullOrBlank(),
-          "sizeBucket" to sizeBucket,
-        ),
-      )
-    }
-    return WidgetBridgeContext(
+    NanoflowWidgetTelemetry.info("widget_bootstrap_nonce_issued", mapOf(
+      "appWidgetId" to appWidgetId, "instanceId" to NanoflowWidgetTelemetry.redactId(instanceId),
+      "installationId" to NanoflowWidgetTelemetry.redactId(identity.installationId),
+      "pendingPushToken" to !pendingPushToken.isNullOrBlank(), "sizeBucket" to sizeBucket, "phase" to phase))
+    val captured = WidgetBridgeContext(
       installationId = identity.installationId,
       deviceId = identity.deviceId,
       deviceSecret = identity.deviceSecret,
@@ -530,7 +516,12 @@ class NanoflowWidgetRepository(private val context: Context) {
       bootstrapNonce = bootstrapNonce,
       sizeBucket = sizeBucket,
       pendingPushToken = pendingPushToken,
+      bootstrapPhase = phase,
+      originOwnerUserId = pending.ownerUserId,
     )
+    // Never expose the device secret in a URL: exchange it for a short-lived v3 ticket first.
+    return NanoflowWidgetBootstrapTickets.runtime.attach(captured) { store.ensureDeviceIdentity() == identity &&
+      store.readPendingBootstrap(appWidgetId)?.nonce == captured.bootstrapNonce && store.readSizeBucket(appWidgetId) == captured.sizeBucket }
   }
 
   suspend fun resolveDisplayedGateEntries(
@@ -542,6 +533,17 @@ class NanoflowWidgetRepository(private val context: Context) {
   }
 
   internal suspend fun consumeBootstrapUri(uri: Uri?): NanoflowWidgetBootstrapConsumption {
+    NanoflowBootstrapContract.parseOwnerContextPayload(uri)?.let { ownerPayload ->
+      val id = ownerPayload.hostInstanceId.toIntOrNull() ?: return NanoflowWidgetBootstrapConsumption.rejected()
+      if (!NanoflowWidgetReceiver.hasInstalledWidgets(context, id)) return NanoflowWidgetBootstrapConsumption.rejected()
+      val identity = store.ensureDeviceIdentity()
+      if (ownerPayload.installationId != identity.installationId || ownerPayload.deviceId != identity.deviceId) {
+        return NanoflowWidgetBootstrapConsumption.rejected()
+      }
+      return if (store.ownerBinding.select(ownerPayload,
+          NanoflowWidgetOwnerScope(identity.installationId, identity.deviceId, id.toString()))) NanoflowWidgetBootstrapConsumption.ownerSelected(id)
+      else NanoflowWidgetBootstrapConsumption.rejected()
+    }
     val payload = NanoflowBootstrapContract.parseBootstrapPayload(uri)
     if (payload == null) {
       NanoflowWidgetTelemetry.warn(

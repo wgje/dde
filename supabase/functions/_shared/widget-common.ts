@@ -840,15 +840,65 @@ export function isUuidLike(value: unknown): value is string {
     && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
 }
 
-function createOpaqueWidgetTokenSeed(): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(32));
-  return Array.from(bytes)
-    .map(byte => byte.toString(16).padStart(2, '0'))
-    .join('');
+export interface WidgetTokenBinding {
+  userId: string;
+  installationId: string;
+  platform: WidgetPlatform;
+  deviceId: string;
+  bindingGeneration: number;
+  deviceSecretHash: string;
 }
 
-export function buildWidgetToken(_payload: WidgetTokenPayload): string {
-  return base64UrlEncode(createOpaqueWidgetTokenSeed());
+export class WidgetTokenSigningUnavailableError extends Error {
+  constructor() {
+    super('Widget token signing key is unavailable');
+    this.name = 'WidgetTokenSigningUnavailableError';
+  }
+}
+
+const WIDGET_TOKEN_SIGNING_KEY_ENV = 'WIDGET_TOKEN_SIGNING_KEY';
+const WIDGET_TOKEN_SIGNING_KEY_HEX_PATTERN = /^[0-9a-f]{64}$/i;
+
+function readWidgetTokenSigningKey(): Uint8Array<ArrayBuffer> {
+  const raw = Deno.env.get(WIDGET_TOKEN_SIGNING_KEY_ENV) ?? '';
+  if (!WIDGET_TOKEN_SIGNING_KEY_HEX_PATTERN.test(raw)) {
+    throw new WidgetTokenSigningUnavailableError();
+  }
+
+  const bytes = new ArrayBuffer(32);
+  const view = new Uint8Array(bytes);
+  for (let index = 0; index < raw.length; index += 2) {
+    view[index / 2] = Number.parseInt(raw.slice(index, index + 2), 16);
+  }
+  return view;
+}
+
+export function hasWidgetTokenSigningKey(): boolean {
+  try {
+    readWidgetTokenSigningKey();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function buildWidgetToken(payload: WidgetTokenBinding): Promise<string> {
+  // Stable only within one binding identity. A lost register response must not
+  // invalidate an already delivered bearer. The server signing key is the only
+  // HMAC key; deviceSecretHash only binds the tuple to the current secret so a
+  // leaked secret cannot derive or forge the bearer offline.
+  const signingKey = readWidgetTokenSigningKey();
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw', signingKey, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'],
+  );
+  const identity = JSON.stringify([
+    'nanoflow/widget-bearer/v1', payload.userId, payload.deviceId,
+    payload.platform, payload.installationId, payload.bindingGeneration,
+    payload.deviceSecretHash,
+  ]);
+  const signature = await crypto.subtle.sign('HMAC', key, encoder.encode(identity));
+  return base64UrlEncode(String.fromCharCode(...new Uint8Array(signature)));
 }
 
 export function parseWidgetToken(token: string | null): WidgetTokenPayload | null {

@@ -57,6 +57,7 @@ const ANGULAR_INJECT_PROOF = { injectImported: 'inject', injectModule: '@angular
 const FACTORY_RPC_PROOFS = new Map([
   ['supabase/functions/virus-scan/index.ts', { ...SERVICE_ROLE_FACTORY, kind: 'factory', localFactory: 'createServiceRoleClient' }],
   ['supabase/functions/widget-register/index.ts', { imported: 'createServiceRoleClient', kind: 'factory', module: '../_shared/widget-common.ts' }],
+  ['supabase/functions/widget-bootstrap-ticket/index.ts', { imported: 'createServiceRoleClient', kind: 'factory', module: '../_shared/widget-common.ts' }],
   ['supabase/functions/widget-summary/index.ts', { imported: 'createServiceRoleClient', kind: 'factory', module: '../_shared/widget-common.ts' }],
   ['supabase/functions/widget-uninstall/index.ts', { imported: 'createServiceRoleClient', kind: 'factory', module: '../_shared/widget-common.ts' }],
   ['supabase/functions/widget-black-box-action/index.ts', { ...SERVICE_ROLE_FACTORY, kind: 'factory', localFactory: 'createServiceRoleClient' }],
@@ -656,6 +657,10 @@ function applyStaticRename(state, certainty, oldName, newName) {
 // Hash the entire statement, including its procedural language and dollar delimiters:
 // copying comments, variables or adding any SQL must retain the ordinary unknown path.
 const REVIEWED_DEFINITION_ONLY_DO_STATEMENT_SHA256 = new Set([
+  // Reviewed new appendices: index/constraint guards and read-only catalog checks.
+  'd025c01268544f1b5a70b4da92bdea224d6806b1b90fbadb142cb9af0fdc8076',
+  '82ca1225f0bbd9d9fdeccdb2bcf3abb1b1e0dc7dc3a869dfb326371133f66581',
+  'd63eda07a570693d33f568e062c1d635ef69f55048db49380b2f98ff03534abf',
   // 20261129120000: fresh-init private Black Box owner conflict implementation.
   '020fe37799fc452e0f560456019ba9d6920755f8d615899de64531060b3ab941',
   // 20261129130000: purge_tasks_v3 attachment path loop, preserving surrounding logic.
@@ -680,7 +685,7 @@ const REVIEWED_DEFINITION_ONLY_DO_STATEMENT_SHA256 = new Set([
   '6668ebe0b03f89c64d6c11f639e549ccb620069af284d8e45be232e29990c7f9',
   // 20261211051732: exact private hook setup; public declarations retain their signatures.
   'c8e91ca59d46c71aa2830caf5acaab31863475fe53ca0610210051cde1b32a12',
-  // 20261211030000: pinned connection argument replacement in the offline domain trigger.
+  // 20261211030000: pinned connection argument replacement plus helper/domain ACL guards in the offline domain trigger.
   'ee4a7f8d278a18a24472b1a9071d922a6a935b1853d667404f72112a4e77a355',
   // 20261212093854: exact preimage-gated JSONB-null patch of task-structure legacy bodies.
   '646c3bbaad544aa23054ba01fcdc5f9033642e085bcb026913a2eb213c5498de',

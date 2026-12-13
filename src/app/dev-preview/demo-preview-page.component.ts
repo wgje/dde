@@ -1,3 +1,4 @@
+import { DemoAttachmentHoldPreviewComponent } from './demo-attachment-hold-preview.component';
 import { DemoWorkspacePreviewComponent } from './demo-workspace-preview.component';
 import { DemoTextViewPreviewComponent } from './demo-text-view-preview.component';
 import { DemoSidebarPreviewComponent } from './demo-sidebar-preview.component';
@@ -30,7 +31,7 @@ import { resolveDemoPreviewScenario } from './demo-preview-registry';
 /** Deliberately does not inject workspace/auth/sync/persistence services. */
 @Component({
   selector: 'app-demo-preview-page', standalone: true,
-  imports: [DemoStartupHintOverlayPreviewComponent, DemoWorkspacePreviewComponent, DemoTextViewPreviewComponent, DemoSidebarPreviewComponent, DemoTextFiltersPreviewComponent, DemoTextLayoutPreviewComponent, DemoQueueRestorePreviewComponent, DemoTaskArchivePreviewComponent, DemoDockEntryPreviewComponent, DemoDockFocusPreviewComponent, DemoFlowPanelsPreviewComponent, DemoFeedbackPreviewComponent, DemoFocusShellPreviewComponent, DemoFlowControlsPreviewComponent, DemoTextListsPreviewComponent, DemoControlsPreviewComponent, DemoKnowledgePreviewComponent, DemoDesktopDockPreviewComponent, DemoTaskTreePreviewComponent, DemoBlackBoxPreviewComponent, DemoFlowPreviewComponent, DemoFocusDecisionPreviewComponent, DemoDashboardPreviewComponent, DemoDockPreviewComponent, DemoTaskPreviewComponent, DemoPreviewSurfacesComponent],
+  imports: [DemoAttachmentHoldPreviewComponent, DemoWorkspacePreviewComponent, DemoTextViewPreviewComponent, DemoSidebarPreviewComponent, DemoTextFiltersPreviewComponent, DemoTextLayoutPreviewComponent, DemoQueueRestorePreviewComponent, DemoTaskArchivePreviewComponent, DemoDockEntryPreviewComponent, DemoDockFocusPreviewComponent, DemoFlowPanelsPreviewComponent, DemoFeedbackPreviewComponent, DemoFocusShellPreviewComponent, DemoFlowControlsPreviewComponent, DemoTextListsPreviewComponent, DemoControlsPreviewComponent, DemoKnowledgePreviewComponent, DemoDesktopDockPreviewComponent, DemoTaskTreePreviewComponent, DemoBlackBoxPreviewComponent, DemoFlowPreviewComponent, DemoFocusDecisionPreviewComponent, DemoDashboardPreviewComponent, DemoDockPreviewComponent, DemoTaskPreviewComponent, DemoPreviewSurfacesComponent, DemoStartupHintOverlayPreviewComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <main data-testid="dev-preview-page" [attr.data-widget]="widget()">
@@ -40,6 +41,7 @@ import { resolveDemoPreviewScenario } from './demo-preview-registry';
         <p>这里的操作只保存在本页内存中。刷新后恢复样例，不影响你保存的演示数据。</p>
         @for (key of [example.widget + "/" + example.state]; track key) {
         @switch (widget()) {
+          @case ('attachment-hold') { <app-demo-attachment-hold-preview [state]="state()" /> }
           @case ('demo-workspace') { <app-demo-workspace-preview [state]="state()" /> }
           @case ('text-view') { <app-demo-text-view-preview [state]="state()" /> }
           @case ('task-archive') { <app-demo-task-archive-preview [previewState]="state()" /> }

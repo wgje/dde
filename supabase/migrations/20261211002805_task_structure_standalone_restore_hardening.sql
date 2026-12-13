@@ -1,8 +1,6 @@
 BEGIN;
 SET LOCAL lock_timeout = '5s';
 SET LOCAL statement_timeout = '60s';
--- Reassert the full task-only restore witness checks after the initial candidate
--- migration. This is idempotent and keeps the operation terminal/owner-bound.
 CREATE OR REPLACE FUNCTION public.sync_restore_task_only_v1(payload JSONB)
 RETURNS JSONB LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $function$
 DECLARE
@@ -81,5 +79,5 @@ END;
 $function$;
 REVOKE ALL ON FUNCTION public.sync_restore_task_only_v1(JSONB) FROM PUBLIC, anon, service_role;
 GRANT EXECUTE ON FUNCTION public.sync_restore_task_only_v1(JSONB) TO authenticated;
-NOTIFY pgrst, 'reload schema';
+NOTIFY pgrst,'reload schema';
 COMMIT;

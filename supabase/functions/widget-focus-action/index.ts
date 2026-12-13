@@ -43,6 +43,7 @@ interface RequestBody {
   taskId?: string;
   waitMinutes?: number;
   operationId?: string;
+  originBindingGeneration?: unknown;
 }
 
 interface FocusSessionUpdateRow {
@@ -212,7 +213,16 @@ async function handleRequest(req: Request): Promise<Response> {
 
   let body: RequestBody;
   try {
-    body = await readWidgetRequestJson<RequestBody>(req);
+    const parsedBody = await readWidgetRequestJson<unknown>(req);
+    if (typeof parsedBody !== 'object' || parsedBody === null || Array.isArray(parsedBody)) {
+      return errorResponse(
+        responseHeaders,
+        400,
+        'INVALID_BODY',
+        'Request body must be a JSON object',
+      );
+    }
+    body = parsedBody as RequestBody;
   } catch (error) {
     if (isWidgetRequestBodyTooLargeError(error)) {
       return errorResponse(responseHeaders, 413, 'REQUEST_BODY_TOO_LARGE', 'Request body too large');
@@ -253,6 +263,26 @@ async function handleRequest(req: Request): Promise<Response> {
   if (operationId && !isUuidLike(operationId)) {
     return errorResponse(responseHeaders, 400, 'INVALID_OPERATION_ID', 'operationId must be a UUID');
   }
+  const hasOriginBindingGeneration = Object.prototype.hasOwnProperty.call(
+    body,
+    'originBindingGeneration',
+  );
+  const requestedOriginBindingGeneration = body.originBindingGeneration;
+  if (
+    hasOriginBindingGeneration
+    && (
+      typeof requestedOriginBindingGeneration !== 'number'
+      || !Number.isSafeInteger(requestedOriginBindingGeneration)
+      || requestedOriginBindingGeneration < 1
+    )
+  ) {
+    return errorResponse(
+      responseHeaders,
+      400,
+      'INVALID_BINDING_GENERATION',
+      'originBindingGeneration must be a positive safe integer when provided',
+    );
+  }
 
   if (!hasServiceRoleConfig()) {
     return jsonResponse({ ok: false, ...serviceNotConfiguredPayload() }, responseHeaders, 503);
@@ -277,11 +307,27 @@ async function handleRequest(req: Request): Promise<Response> {
     return errorResponse(responseHeaders, 401, 'TOKEN_EXPIRED', 'Widget token has expired');
   }
 
+  // Legacy clients omit this field. Newer clients bind a new operation to the
+  // exact binding generation observed at origin; never substitute the current token.
+  if (
+    hasOriginBindingGeneration
+    && requestedOriginBindingGeneration !== device.binding_generation
+  ) {
+    return errorResponse(
+      responseHeaders,
+      409,
+      'BINDING_GENERATION_MISMATCH',
+      'Widget action originated from a stale binding generation',
+    );
+  }
+
   if (operationId) {
     const replayProbe = await client.rpc<WidgetFocusActionRpcResult>('apply_widget_focus_action', {
       p_user_id: device.user_id,
       p_device_id: device.id,
-      p_binding_generation: device.binding_generation,
+      p_binding_generation: hasOriginBindingGeneration
+        ? requestedOriginBindingGeneration
+        : device.binding_generation,
       p_operation_id: operationId,
       p_action: action,
       p_task_id: requestedTaskId ?? null,
@@ -358,7 +404,9 @@ async function handleRequest(req: Request): Promise<Response> {
     const rpcResult = await client.rpc<WidgetFocusActionRpcResult>('apply_widget_focus_action', {
       p_user_id: device.user_id,
       p_device_id: device.id,
-      p_binding_generation: device.binding_generation,
+      p_binding_generation: hasOriginBindingGeneration
+        ? requestedOriginBindingGeneration
+        : device.binding_generation,
       p_operation_id: operationId,
       p_action: action,
       p_task_id: requestedTaskId ?? null,

@@ -2,7 +2,7 @@ import { ChangeDetectionStrategy, Component, EventEmitter, Input, Output } from 
 import { CommonModule } from '@angular/common';
 import { SettingsHelpLabelComponent } from '../components/settings-help-label.component';
 import type { LocalBackupRestorePreview } from './settings-modal/local-backup-ui.service';
-export type SettingsTransferAction = 'auto-resolve' | 'export' | 'import' | 'safety-export' | 'safety-restore' | 'attachment-export' | 'attachment-import' | 'cancel-restore' | 'confirm-restore';
+export type SettingsTransferAction = 'auto-resolve' | 'export' | 'import' | 'safety-export' | 'device-local-original-export' | 'safety-restore' | 'attachment-export' | 'attachment-import' | 'cancel-restore' | 'confirm-restore';
 @Component({ selector: 'app-settings-modal-transfer', standalone: true, imports: [CommonModule, SettingsHelpLabelComponent], changeDetection: ChangeDetectionStrategy.OnPush, styleUrls: ['./settings-section-layout.css'], templateUrl: './settings-modal-transfer.component.html',
   styles: [`
     :host { display:block; min-width:0; container-type:inline-size; container-name:settings-transfer; }
@@ -28,6 +28,7 @@ export class SettingsModalTransferComponent {
   @Input() attachmentImporting = false;
   @Input() attachmentStatus = '';
   @Input() safetyExporting = false;
+  @Input() deviceLocalOriginalExporting = false;
   @Input() restoring = false;
   @Input() restoreStep: 'idle' | 'list' | 'loading' | 'preview' | 'restoring' | 'done' | 'error' = 'idle';
   @Input() restorePreview: LocalBackupRestorePreview | null = null;

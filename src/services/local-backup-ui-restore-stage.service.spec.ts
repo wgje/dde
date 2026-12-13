@@ -14,6 +14,16 @@ import type { QueuedAction } from './action-queue.types';
 import { ActionQueueStorageService } from './action-queue-storage.service';
 import { ConflictStorageService, type ConflictRecord } from './conflict-storage.service';
 import { BackupDataSafetyMetadataRestoreService } from './backup-data-safety-metadata-restore.service';
+import { IndexedDBService } from '../app/core/state/persistence';
+import { SyncStateService } from '../app/core/services/sync/sync-state.service';
+import { TombstoneService } from '../app/core/services/sync/tombstone.service';
+import { createOfflineCommandStore } from './sync/offline-command-store';
+import {
+  quarantineAttachmentCleanupEvidence,
+  readAttachmentCleanupQuarantineEnvelope,
+} from './attachment-cleanup-quarantine.helpers';
+import { captureLocalBackupUiRestorePreImage } from './local-backup-ui-restore-pre-image.service';
+import { readLocalStateRestoreSnapshot } from './data-safety-indexeddb-local-state';
 import type { OfflineCommandStoreExport } from './sync/offline-command-store';
 import { LocalBackupUiBlackBoxRestoreService } from './local-backup-ui-black-box-restore.service';
 import type { LocalBackupUiBlackBoxRestoreSnapshot } from './local-backup-ui-black-box-restore.types';
@@ -60,6 +70,33 @@ describe('createLocalBackupUiRestoreStageOperations', () => {
   afterEach(() => {
     TestBed.resetTestingModule();
     vi.unstubAllGlobals();
+  });
+
+  it('accepts cleanup evidence as inspect-only metadata for the strict restore stage', () => {
+    const service = makeStageService();
+    const backup = makeConflictBackup();
+    backup.localState = {
+      ...backup.localState,
+      attachmentCleanupOutbox: [{
+        source: 'cleanup-outbox',
+        ownerUserId: OWNER_USER_ID,
+        path: OWNER_USER_ID + '/project-1/task-1/file.png',
+        operationId: 'cleanup-operation-1',
+        createdAt: '2026-12-08T00:00:00.000Z',
+        updatedAt: '2026-12-08T00:01:00.000Z',
+        sequence: 6,
+        attemptCount: 2,
+        bucketName: 'evidence-bucket',
+      }],
+    };
+
+    expect(() => service.createOperations({
+      ownerUserId: OWNER_USER_ID,
+      data: {} as never,
+      backup,
+      existingProjects: [],
+      actionQueueRestore: makeActionQueueRestore(),
+    })).not.toThrow();
   });
 
   it('binds all seven stages to durable read-back and their exact rollback slots', async () => {
@@ -837,9 +874,168 @@ describe('createLocalBackupUiRestoreStageOperations', () => {
     }
   });
 
+  it('restores the cleanup-only quarantine pre-image after a real metadata-stage failure', async () => {
+    const ownerB = 'restore-owner-b';
+    const markerKey = `nanoflow.backup-metadata-restore-marker.${OWNER_USER_ID}`;
+    const db = await openNanoflowCacheDatabase();
+    TestBed.configureTestingModule({
+      providers: [
+        BackupDataSafetyMetadataRestoreService,
+        { provide: IndexedDBService, useValue: { initDatabase: async () => db } },
+        {
+          provide: SyncStateService,
+          useValue: { syncState: () => ({ lastSyncTime: null }), setLastSyncTime: vi.fn() },
+        },
+        { provide: TombstoneService, useValue: { reloadLocalTombstonesFromStorage: vi.fn() } },
+      ],
+    });
+    const realMetadata = TestBed.inject(BackupDataSafetyMetadataRestoreService);
+    const ownerStore = createOfflineCommandStore();
+    await quarantineAttachmentCleanupEvidence({
+      ownerUserId: ownerB,
+      sourceChecksum: 'sha256:' + 'd'.repeat(64),
+      entries: [],
+    }, ownerStore);
+    const ownerBPreImage = (await ownerStore.exportOwner(ownerB)).quarantine;
+
+    const preImage = await captureLocalBackupUiRestorePreImage({
+      ownerUserId: OWNER_USER_ID,
+      touchedProjectIds: [],
+      retryQueueRestoreItems: [],
+      captureOfflineCommandStore: true,
+    }, {
+      readCurrentProjects: () => [],
+      readLocalStateSnapshot: owner => readLocalStateRestoreSnapshot(owner),
+      readMetadata: (owner, projectIds, checkpoint, options) => (
+        realMetadata.readCurrent(owner, projectIds, checkpoint, options)
+      ),
+      readExternalLinks: async () => [],
+      readExternalPendingLinks: async () => [],
+      readAttachmentUploads: async () => [],
+      encodeBlob: () => Promise.resolve(''),
+    }, {
+      now: Date.now(),
+      maxItemAgeMs: SYNC_CONFIG.MAX_RETRY_ITEM_AGE,
+      maxRetries: Number.MAX_SAFE_INTEGER,
+    });
+
+    const cleanupEvidence = {
+      ownerUserId: OWNER_USER_ID,
+      metadata: {
+        schemaVersion: 1 as const,
+        ownerUserId: OWNER_USER_ID,
+        nextSequence: 6,
+        recordCount: 1,
+        legacyEvidenceCount: 0,
+        readWindow: {
+          startedAt: '2026-12-08T00:00:00.000Z',
+          finishedAt: '2026-12-08T00:01:00.000Z',
+        },
+      },
+      entries: [{
+        source: 'cleanup-outbox' as const,
+        ownerUserId: OWNER_USER_ID,
+        path: `${OWNER_USER_ID}/project-1/task-1/file.png`,
+        operationId: 'cleanup-operation-1',
+        createdAt: '2026-12-08T00:00:00.000Z',
+        updatedAt: '2026-12-08T00:01:00.000Z',
+        sequence: 1,
+        attemptCount: 0,
+        bucketName: 'attachments',
+      }, {
+        source: 'unverified-legacy' as const,
+        queryOwnerUserId: OWNER_USER_ID,
+        ownerUserId: null,
+        storageKey: 'legacy-cleanup-evidence',
+        raw: { path: 'unknown-original-owner/project-1/task-1/object.png' },
+      }],
+    };
+    const metadataRestore = {
+      readCurrent: realMetadata.readCurrent.bind(realMetadata),
+      replaceAtomically: realMetadata.replaceAtomically.bind(realMetadata),
+    } as Pick<BackupDataSafetyMetadataRestoreService, 'readCurrent' | 'replaceAtomically'>;
+    const service = makeStageService(undefined, undefined, undefined, undefined, undefined, undefined, undefined, metadataRestore);
+    const backup = makeConflictBackup();
+    backup.localState = {
+      dataSafety: {
+        schemaVersion: '1.0.0',
+        exportedAt: '2026-12-08T00:01:00.000Z',
+        ownerUserId: OWNER_USER_ID,
+        syncSnapshot: {
+          syncState: { lastSyncTime: null, pendingCount: 0 },
+          projectCursors: [],
+          queueCounts: { retryQueue: 0, actionQueue: 0, deadLetters: 0 },
+        },
+        replayLog: [],
+        replayPlan: {
+          idempotencyKey: 'cleanup-only-preimage',
+          ownerUserId: OWNER_USER_ID,
+          exportedAt: '2026-12-08T00:01:00.000Z',
+          steps: [],
+          summary: { replayable: 0, inspectOnly: 0, retryQueue: 0, actionQueue: 0, auditLog: 0 },
+        },
+        lastWriteExplain: null,
+      },
+      conflicts: backup.localState?.conflicts,
+      attachmentCleanupMetadata: cleanupEvidence.metadata,
+      attachmentCleanupOutbox: cleanupEvidence.entries,
+    };
+    const marker = makeStageMarker();
+    marker.preImage.metadata = preImage.metadata;
+    const operations = service.createOperations({
+      ownerUserId: OWNER_USER_ID,
+      data: {} as never,
+      backup,
+      existingProjects: [],
+      actionQueueRestore: makeActionQueueRestore(),
+    });
+    operations.decodePreImage(marker);
+
+    let faultInjected = false;
+    const baseContext = makeContext(marker);
+    const context = {
+      ...baseContext,
+      checkpoint: async () => {
+        await baseContext.checkpoint();
+        if (!faultInjected && (await ownerStore.exportOwner(OWNER_USER_ID)).quarantine.length > 0) {
+          faultInjected = true;
+          throw new Error('fault after quarantine write');
+        }
+      },
+    };
+
+    await expect(operations.apply('metadata', context)).rejects.toThrow('fault after quarantine write');
+    const quarantined = (await ownerStore.exportOwner(OWNER_USER_ID)).quarantine;
+    expect(quarantined).toHaveLength(1);
+    const envelope = readAttachmentCleanupQuarantineEnvelope(quarantined[0], OWNER_USER_ID);
+    expect(envelope?.entries).toEqual([expect.objectContaining({ source: 'cleanup-outbox' })]);
+    expect(JSON.stringify(envelope)).not.toContain('unknown-original-owner');
+    expect(localStorage.getItem(markerKey)).toBeNull();
+
+    await operations.rollback('metadata', context);
+
+    const ownerAfter = await ownerStore.exportOwner(OWNER_USER_ID);
+    const ownerBAfter = await ownerStore.exportOwner(ownerB);
+    expect(ownerAfter.quarantine).toEqual([]);
+    expect(ownerBAfter.quarantine).toEqual(ownerBPreImage);
+    expect(localStorage.getItem(markerKey)).toBeNull();
+    db.close();
+  });
   registerLocalBackupUiRestoreProjectLocalStateSpecs({ makeContext });
 });
 
+async function openNanoflowCacheDatabase(): Promise<IDBDatabase> {
+  return await new Promise((resolve, reject) => {
+    const request = indexedDB.open('nanoflow-store-cache', 1);
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains('sync_cursors')) {
+        request.result.createObjectStore('sync_cursors', { keyPath: 'key' });
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
 function makeEffect(
   stage: LocalBackupUiRestoreStage,
   calls: string[],

@@ -63,7 +63,9 @@ export function buildAndroidWidgetBootstrapCaptureKey(
   bootstrapRequest: AndroidWidgetBootstrapRequest,
   routeUrl: string | null,
 ): string {
-  return `${bootstrapRequest.installationId}:${bootstrapRequest.deviceId}:${bootstrapRequest.hostInstanceId}:${bootstrapRequest.bootstrapNonce}:${routeUrl}`;
+  const phase = bootstrapRequest.bootstrapPhase ? `:${bootstrapRequest.bootstrapPhase}` : '';
+  const ticket = bootstrapRequest.bootstrapTicketId ? `:ticket:${bootstrapRequest.bootstrapTicketId}` : '';
+  return `${bootstrapRequest.installationId}:${bootstrapRequest.deviceId}:${bootstrapRequest.hostInstanceId}:${bootstrapRequest.bootstrapNonce}${phase}${ticket}:${routeUrl}`;
 }
 
 export function resolveAndroidWidgetBootstrapTrust(input: AndroidWidgetBootstrapTrustInput): boolean {

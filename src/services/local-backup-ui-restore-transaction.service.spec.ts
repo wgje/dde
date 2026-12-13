@@ -75,6 +75,59 @@ describe('prepareLocalBackupUiRestoreTransaction', () => {
     await deleteDataSafetyRestoreMarkerJournalDatabaseForTests();
   });
 
+  it('persists attachment hold outcome before clearing the restore journal', async () => {
+    const order: string[] = [];
+    const markerStore = { current: null as unknown };
+    const dependencies = { ...makeDependencies(order, markerStore),
+      persistAttachmentHoldOutcome: vi.fn(async () => { order.push('hold.outcome'); }) };
+    const handle = await prepareLocalBackupUiRestoreTransaction({ ownerUserId: OWNER_USER_ID,
+      source: { kind: 'local-file', reference: 'backup.json', checksum: SOURCE_DIGEST },
+      touchedProjectIds: [], retryQueueRestoreItems: [], restoredActionQueueItems: [], blackBoxBackup: makeBackup([]),
+    }, dependencies);
+    order.length = 0;
+    expect((await handle.run(makeOperations())).status).toBe('completed');
+    expect(dependencies.persistAttachmentHoldOutcome).toHaveBeenCalledWith(
+      expect.objectContaining({ ownerUserId: OWNER_USER_ID, actionQueueRestoreIdentity: ACTION_QUEUE_IDENTITY }), 'completed');
+    expect(order.indexOf('hold.outcome')).toBeGreaterThan(-1);
+    expect(order.indexOf('hold.outcome')).toBeLessThan(order.indexOf('journal.clear'));
+  });
+
+  it('retains completed journal and avoids rollback when attachment hold outcome persistence fails', async () => {
+    const order: string[] = [];
+    const markerStore = { current: null as unknown };
+    const dependencies = { ...makeDependencies(order, markerStore),
+      persistAttachmentHoldOutcome: vi.fn(async () => { throw new Error('hold evidence storage unavailable'); }) };
+    const handle = await prepareLocalBackupUiRestoreTransaction({ ownerUserId: OWNER_USER_ID,
+      source: { kind: 'local-file', reference: 'backup.json', checksum: SOURCE_DIGEST },
+      touchedProjectIds: [], retryQueueRestoreItems: [], restoredActionQueueItems: [], blackBoxBackup: makeBackup([]),
+    }, dependencies);
+    const operations = makeOperations();
+    order.length = 0;
+    expect(await handle.run(operations)).toMatchObject({ status: 'blocked', dataState: 'completed' });
+    expect(markerStore.current).toMatchObject({ state: 'completed', phase: 'finalizing' });
+    expect(order).not.toContain('journal.clear');
+    expect(order).not.toContain('quiescence.release');
+    expect(operations.rollback).not.toHaveBeenCalled();
+  });
+
+  it('retains rolled-back finalization when its attachment evidence cannot be stored', async () => {
+    const order: string[] = [];
+    const markerStore = { current: null as unknown };
+    const dependencies = { ...makeDependencies(order, markerStore),
+      persistAttachmentHoldOutcome: vi.fn(async () => { throw new Error('hold evidence storage unavailable'); }) };
+    const handle = await prepareLocalBackupUiRestoreTransaction({ ownerUserId: OWNER_USER_ID,
+      source: { kind: 'local-file', reference: 'backup.json', checksum: SOURCE_DIGEST },
+      touchedProjectIds: [], retryQueueRestoreItems: [], restoredActionQueueItems: [], blackBoxBackup: makeBackup([]),
+    }, dependencies);
+    const operations = makeOperations();
+    vi.mocked(operations.apply).mockRejectedValueOnce(new Error('stage failed'));
+    order.length = 0;
+    expect(await handle.run(operations)).toMatchObject({ status: 'blocked', dataState: 'rolled-back' });
+    expect(markerStore.current).toMatchObject({ state: 'rolled-back', phase: 'finalizing' });
+    expect(order).not.toContain('journal.clear');
+    expect(order).not.toContain('quiescence.release');
+  });
+
   it('drains writers, captures the pre-image, and verifies the durable marker in order', async () => {
     const order: string[] = [];
     const markerStore = { current: null as unknown };
@@ -169,6 +222,8 @@ describe('prepareLocalBackupUiRestoreTransaction', () => {
       'queue-backup.read-state',
       'queue-backup.rollback',
       'queue-backup.read-provider',
+      'quiescence.verify',
+      'marker-heartbeat.verify',
       'marker-heartbeat.stop',
       'journal.clear',
       'journal.read',
@@ -193,13 +248,15 @@ describe('prepareLocalBackupUiRestoreTransaction', () => {
 
     await expect(handle.run(makeOperations())).resolves.toMatchObject({ status: 'completed' });
 
-    expect(order.slice(-10)).toEqual([
+    expect(order.slice(-12)).toEqual([
       'quiescence.finalize:completed',
       'marker-heartbeat.verify',
       'queue-backup.read-state',
       'queue-backup.finalize',
       'queue-backup.read-provider',
       'queue-backup.read-provider',
+      'quiescence.verify',
+      'marker-heartbeat.verify',
       'marker-heartbeat.stop',
       'journal.clear',
       'journal.read',
@@ -344,6 +401,8 @@ describe('prepareLocalBackupUiRestoreTransaction', () => {
       'queue-backup.prepare',
       'queue-backup.rollback',
       'queue-backup.read-provider',
+      'quiescence.verify',
+      'marker-heartbeat.verify',
       'marker-heartbeat.stop',
       'journal.clear',
       'quiescence.abort',

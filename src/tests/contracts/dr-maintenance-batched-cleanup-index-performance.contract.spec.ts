@@ -1,3 +1,4 @@
+import { stripReviewedMainAppendices } from './widget-register-atomic-init.spec-helpers';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -297,7 +298,7 @@ describe('DR maintenance bounded cleanup and index performance', () => {
     ).toBe(true);
 
     const migration = normalize(read(quarantineUserReasonUnusedIndexRetirementMigrationPath));
-    const initSource = read(initPath);
+    const initSource = stripReviewedMainAppendices(read(initPath));
     const init = normalize(initSource);
     const manifest = JSON.parse(read(manifestPath)) as {
       entries: Array<{

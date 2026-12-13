@@ -1,0 +1,162 @@
+{
+  "format": "NANOFLOW_PRODUCTION_RELEASE_RECEIPT_V1",
+  "releaseId": "20261213-widget-hold",
+  "capturedAtUtc": "2026-12-13T11:22:57.2425505Z",
+  "targetProjectRef": "fkhihclpghmmtbbywvoj",
+  "sourceGitSha": "8579b58ee444417b138c449d7b12371f845e56ac",
+  "reviewHeadGitSha": "b8b1cbe877a72b8abea75b5d8e149489953d8171",
+  "productionProof": false,
+  "productionWrites": {
+    "migrationApplications": 5,
+    "edgeDeployments": 5,
+    "webDeployments": 0,
+    "note": "Counts are actual release operations, not SQL row mutations. Pre-release manifest productionWrites=0 is a historical planning snapshot."
+  },
+  "migrations": [
+    {
+      "sourceVersion": "20261213010000",
+      "name": "attachment_restore_hold_release",
+      "sha256": "D4E0119981A2310A490BDF5B9793DDBB526BE5386FFEDCC27A9D44740E9F6EDF",
+      "serverLedgerVersion": "20261213105334",
+      "status": "APPLIED_READ_BACK"
+    },
+    {
+      "sourceVersion": "20261213020000",
+      "name": "widget_register_owner_history_generation",
+      "sha256": "35B6179A9C1A4D8D13E5046FECFDBF8CF54F4909608350B256688CEF38902458",
+      "serverLedgerVersion": "20261213105403",
+      "status": "APPLIED_READ_BACK"
+    },
+    {
+      "sourceVersion": "20261213030000",
+      "name": "widget_rotate_receipts",
+      "sha256": "3481011F15387F568C9FC67B09CB2C9CFDACD4BEE9C3123457782190C9C637A2",
+      "serverLedgerVersion": "20261213105436",
+      "status": "APPLIED_READ_BACK"
+    },
+    {
+      "sourceVersion": "20261213040000",
+      "name": "widget_summary_dock_completion_filter",
+      "sha256": "5B1F890859971B6893E59526BE9D03B4875B6AA5A442D9721720282688E4E30D",
+      "serverLedgerVersion": "20261213105504",
+      "status": "APPLIED_READ_BACK"
+    },
+    {
+      "sourceVersion": "20261213050000",
+      "name": "widget_bootstrap_tickets",
+      "sha256": "2BBAAA01D17C00F8D2018756C8110A920FB6D2974C4F43166D57D9E62561EC68",
+      "serverLedgerVersion": "20261213105529",
+      "status": "APPLIED_READ_BACK"
+    }
+  ],
+  "edgeFunctions": [
+    {
+      "slug": "widget-bootstrap-ticket",
+      "version": 1,
+      "fileCount": 5,
+      "allSourceBytesEqual": true,
+      "verifyJwt": false
+    },
+    {
+      "slug": "widget-register",
+      "version": 12,
+      "fileCount": 5,
+      "allSourceBytesEqual": true,
+      "verifyJwt": false
+    },
+    {
+      "slug": "widget-summary",
+      "version": 20,
+      "fileCount": 5,
+      "allSourceBytesEqual": true,
+      "verifyJwt": false
+    },
+    {
+      "slug": "widget-focus-action",
+      "version": 12,
+      "fileCount": 5,
+      "allSourceBytesEqual": true,
+      "verifyJwt": false
+    },
+    {
+      "slug": "widget-black-box-action",
+      "version": 12,
+      "fileCount": 2,
+      "allSourceBytesEqual": true,
+      "verifyJwt": false
+    }
+  ],
+  "databaseReadback": {
+    "migrationCount": 253,
+    "widgetInstanceCount": 34,
+    "widgetIdDigest": "73e88d66d088ca5c89bd98ab6eeb834a",
+    "baselineIdsPreserved": true
+  },
+  "authBoundarySmoke": {
+    "passed": 5,
+    "failed": 0,
+    "businessBindingProven": false
+  },
+  "android": {
+    "serial": "a472af56",
+    "user": 0,
+    "apkSha256": "FD3411D6039AFE0F85FB181580F8D50E1DB71C40878ECBA3433B7E4282E954B5",
+    "newAcceptanceAppWidgetId": 342,
+    "existingIdsPreserved": [
+      326,
+      327,
+      328,
+      329,
+      330,
+      331
+    ],
+    "helperVersionCode": 6,
+    "scrcpyVersion": "5.0.1",
+    "recording": "D:/Tools/artemis-local/widget342-toolchain-recording-20261213.mp4",
+    "binding": "NOT_RUN",
+    "actions": "NOT_RUN",
+    "offlineReplay": "NOT_RUN",
+    "unboundHorizontalResize": "OBSERVED: widget342 width expanded; screenshot and resize telemetry retained; bound layout and motion not proven",
+    "proObservation": "8150db5d-9070-41fa-ad24-7b8b02e4578a observed 2 unbound widgets; cancelled at 90s budget; no final PASS"
+  },
+  "web": {
+    "status": "NOT_DEPLOYED_THIS_RELEASE",
+    "observedCanonicalDeployment": "5d1559df-73de-455d-b74d-a8ac3f976a32",
+    "observedCanonicalSourceGitSha": "91569454d89ed84a29e5844671ffca8e59637324"
+  },
+  "remainingGates": [
+    "Remote CI rerun after deterministic snapshot test scheduling fix",
+    "Final PR merge and Web deployment",
+    "New widget342 authenticated ticket binding/callback/summary readback",
+    "Offline actions and bound resize acceptance",
+    "Physical phone and cross-device latency UNKNOWN"
+  ],
+  "rollback": {
+    "database": "Data-preserving forward correction only; no historical migration replay",
+    "edges": "Captured pre-images in evidenceDirectory",
+    "web": "Keep previous canonical deployment for rollback",
+    "data": "Do not clear browser, queues, existing widgets or instances"
+  },
+  "evidenceDirectory": "D:/Tools/artemis-local/selected-mcp-release-20261213/",
+  "securityAdvisorReadback": {
+    "status": "WARNINGS_RETAINED",
+    "authenticatedSecurityDefinerCount": 28,
+    "leakedPasswordProtection": "DISABLED",
+    "note": "Owner guards and fixed search_path observed on released hold read/release RPCs; advisor warning is not a blanket vulnerability proof or clean security assessment",
+    "remediationDocs": [
+      "https://supabase.com/docs/guides/database/database-linter?lint=0029_authenticated_security_definer_function_executable",
+      "https://supabase.com/docs/guides/auth/password-security#password-strength-and-leaked-password-protection"
+    ]
+  },
+  "ciTimeoutRepair": {
+    "scope": "test scheduling only; production timeout unchanged",
+    "originalFailure": "real WebCrypto completes after fake clock exhausted",
+    "red": "controlled 300ms digest delay + original helper failed with empty outcomes",
+    "green": "same delay + repaired helper passed",
+    "focusedMinimalSpecPassed": 52,
+    "focusedServicesSpecPassed": 52,
+    "typecheckExit": 0,
+    "evidence": "D:/Tools/artemis-local/offline-snapshot-ci-repair-20261213.md",
+    "remoteRerun": "PENDING"
+  }
+}

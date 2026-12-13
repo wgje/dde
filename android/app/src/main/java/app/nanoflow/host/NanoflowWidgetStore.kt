@@ -66,9 +66,6 @@ class NanoflowWidgetStore internal constructor(
   private val bootstrapHostKey = intPreferencesKey("binding.mirror.bootstrapHost")
   private val bootstrapInstanceKey = stringPreferencesKey("binding.mirror.bootstrapInstance")
   private val bootstrapNonceKey = stringPreferencesKey("binding.mirror.bootstrapNonce")
-  private val pendingBootstrapNoncePrefix = "instance.bootstrapNonce."
-  private val pendingBootstrapIssuedAtPrefix = "instance.bootstrapIssuedAt."
-  private val pendingBootstrapPushTokenPrefix = "instance.bootstrapPushToken."
   private val privacyModeKey = booleanPreferencesKey("settings.privacyMode")
 
   companion object {
@@ -78,6 +75,8 @@ class NanoflowWidgetStore internal constructor(
     private val pushTokenLock = Any()
     private val secureTransitionFence = NanoflowWidgetSecureTransitionFence()
   }
+
+  internal val ownerBinding by lazy { NanoflowWidgetOwnerBinding(context, bindingMutex) }
 
   private val securePreferences: SharedPreferences by lazy {
     securePreferencesOverride ?: run {
@@ -245,6 +244,7 @@ class NanoflowWidgetStore internal constructor(
         "Bootstrap instance or nonce was superseded"
       }
       migrateLegacySecureFields(snapshot)
+      val ownerCommit = ownerBinding.commitForPayload(payload, snapshot)
       authoritativeRefreshAttempts.invalidateWidgetBinding()
       processFence.replaceBinding(null)
       val commitId = UUID.randomUUID().toString()
@@ -287,6 +287,8 @@ class NanoflowWidgetStore internal constructor(
           "Bootstrap instance or nonce was superseded"
         }
         // Activation and its refresh marker share one transaction, so process death cannot lose it.
+        if (hostWidgetId != null && ownerCommit != null) prefs[ownerIdentityKey(hostWidgetId)] =
+          NanoflowWidgetOwnerIdentity.encode(ownerCommit)
         removePendingBootstrap(prefs, hostWidgetId)
         clearBootstrapCommit(prefs)
         writeBindingMirror(prefs, pending.copy(phase = NanoflowWidgetBindingMirrorPhase.ACTIVE))
@@ -370,6 +372,7 @@ class NanoflowWidgetStore internal constructor(
   }
 
   suspend fun readInstanceId(appWidgetId: Int): String? = context.widgetDataStore.data.first()[instanceIdKey(appWidgetId)]
+
 
   suspend fun persistSizeBucket(appWidgetId: Int, sizeBucket: String) =
     context.widgetDataStore.edit { it[sizeBucketKey(appWidgetId)] = sizeBucket }
@@ -623,9 +626,9 @@ class NanoflowWidgetStore internal constructor(
           val name = key.name
           name.startsWith("instance.")
             || name.startsWith("summary.")
-            || name.startsWith(pendingBootstrapNoncePrefix)
-            || name.startsWith(pendingBootstrapIssuedAtPrefix)
-            || name.startsWith(pendingBootstrapPushTokenPrefix)
+            || name.startsWith(PENDING_BOOTSTRAP_NONCE_PREFIX)
+            || name.startsWith(PENDING_BOOTSTRAP_ISSUED_AT_PREFIX)
+            || name.startsWith(PENDING_BOOTSTRAP_PUSH_TOKEN_PREFIX)
             || name.startsWith(PENDING_BOOTSTRAP_REFRESH_PREFIX)
         }
         keysToRemove.forEach { prefs.remove(it) }
@@ -728,9 +731,7 @@ class NanoflowWidgetStore internal constructor(
     }
   }
 
-  private fun pendingBootstrapNonceKey(id: Int) = "$pendingBootstrapNoncePrefix$id"
-  private fun pendingBootstrapIssuedAtKey(id: Int) = "$pendingBootstrapIssuedAtPrefix$id"
-  private fun pendingBootstrapPushTokenKey(id: Int) = "$pendingBootstrapPushTokenPrefix$id"
+
 
   private suspend fun migrateLegacySecureFields(snapshot: Preferences) {
     val secureSnapshot = secureTransitionFence.readIfTrusted { securePreferences.all } ?: return

@@ -25,6 +25,7 @@ internal sealed interface NanoflowWidgetBootstrapOutcome {
     override val fingerprint: String,
     val accepted: Boolean,
     val appWidgetId: Int?,
+    val ownerSelected: Boolean = false,
   ) : NanoflowWidgetBootstrapOutcome
 
   data class Failed(
@@ -39,6 +40,7 @@ internal data class NanoflowWidgetBootstrapConsumption(
   val accepted: Boolean,
   val appWidgetId: Int?,
   val bindingGeneration: Int?,
+  val ownerSelected: Boolean = false,
 ) {
   companion object {
     fun accepted(appWidgetId: Int, bindingGeneration: Int): NanoflowWidgetBootstrapConsumption =
@@ -53,6 +55,14 @@ internal data class NanoflowWidgetBootstrapConsumption(
         accepted = false,
         appWidgetId = null,
         bindingGeneration = null,
+      )
+
+    fun ownerSelected(appWidgetId: Int): NanoflowWidgetBootstrapConsumption =
+      NanoflowWidgetBootstrapConsumption(
+        accepted = false,
+        appWidgetId = appWidgetId,
+        bindingGeneration = null,
+        ownerSelected = true,
       )
   }
 }
@@ -268,6 +278,7 @@ internal class NanoflowWidgetBootstrapCoordinator<Request>(
           fingerprint = fingerprint,
           accepted = consumption.accepted,
           appWidgetId = consumption.appWidgetId,
+          ownerSelected = consumption.ownerSelected,
         )
         is Failed -> NanoflowWidgetBootstrapOutcome.Failed(
           generation = generation,

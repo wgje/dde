@@ -49,6 +49,7 @@ import {
   type LocalBackupUiRestoreQueueBackupPort,
   type LocalBackupUiRestoreTerminalState,
 } from './local-backup-ui-restore-writer-quiescence-tracker';
+import { AttachmentRestoreHoldTerminalService } from './attachment-restore-hold-terminal.service';
 import { QueueBackupService } from './queue-backup.service';
 import { createQueueBackupPersonalRestoreIdentity } from './queue-backup-personal-restore-transition.helpers';
 import {
@@ -94,6 +95,7 @@ export interface LocalBackupUiRestoreTransactionDependencies {
     input: Parameters<typeof createQueueBackupPersonalRestoreIdentity>[0],
   ): Promise<QueueBackupPersonalRestoreIdentityV2>;
   queueBackup: LocalBackupUiRestoreQueueBackupPort;
+  persistAttachmentHoldOutcome?(marker: LocalBackupUiRestoreMarker, outcome: LocalBackupUiRestoreFinalOutcome): Promise<void>;
 }
 
 export interface TakeoverExpiredLocalBackupUiRestoreTransactionDependencies {
@@ -107,6 +109,7 @@ export interface TakeoverExpiredLocalBackupUiRestoreTransactionDependencies {
     marker: LocalBackupUiRestoreMarker,
   ): LocalBackupUiRestoreMarkerHeartbeat;
   queueBackup: LocalBackupUiRestoreQueueBackupPort;
+  persistAttachmentHoldOutcome?(marker: LocalBackupUiRestoreMarker, outcome: LocalBackupUiRestoreFinalOutcome): Promise<void>;
 }
 
 @Injectable({ providedIn: 'root' })
@@ -114,6 +117,7 @@ export class LocalBackupUiRestoreTransactionService {
   private readonly preImage = inject(LocalBackupUiRestorePreImageService);
   private readonly blackBoxRestore = inject(LocalBackupUiBlackBoxRestoreService);
   private readonly queueBackup = inject(QueueBackupService);
+  private readonly holdTerminal = inject(AttachmentRestoreHoldTerminalService);
 
   prepare(
     input: PrepareLocalBackupUiRestoreTransactionInput,
@@ -130,6 +134,7 @@ export class LocalBackupUiRestoreTransactionService {
       createRestoreToken: createRestoreIdentityValue,
       createQueueBackupIdentity: createQueueBackupPersonalRestoreIdentity,
       queueBackup: this.queueBackup,
+      persistAttachmentHoldOutcome: (marker, outcome) => this.holdTerminal.record(marker, outcome),
     });
   }
 
@@ -144,6 +149,7 @@ export class LocalBackupUiRestoreTransactionService {
       ),
       startMarkerHeartbeat: startLocalBackupUiRestoreMarkerHeartbeat,
       queueBackup: this.queueBackup,
+      persistAttachmentHoldOutcome: (marker, outcome) => this.holdTerminal.record(marker, outcome),
     });
   }
 }
@@ -207,6 +213,7 @@ export async function prepareLocalBackupUiRestoreTransaction(
       dependencies.startMarkerHeartbeat,
       dependencies.queueBackup,
       input.restoredActionQueueItems.length,
+      dependencies.persistAttachmentHoldOutcome,
     );
     await quiescence.runMutation('action-queue', () => (
       prepareActionQueueRestore(input, preImage, queueIdentity, dependencies)
@@ -264,6 +271,7 @@ export async function takeoverExpiredLocalBackupUiRestoreTransaction(
     dependencies.startMarkerHeartbeat,
     dependencies.queueBackup,
     0,
+    dependencies.persistAttachmentHoldOutcome,
   );
 }
 
@@ -357,6 +365,7 @@ function createPreparedHandle(
   startMarkerHeartbeat: LocalBackupUiRestoreTransactionDependencies['startMarkerHeartbeat'],
   queueBackup: LocalBackupUiRestoreQueueBackupPort,
   restoredActionCount: number,
+  persistAttachmentHoldOutcome?: LocalBackupUiRestoreTransactionDependencies['persistAttachmentHoldOutcome'],
 ): PreparedLocalBackupUiRestoreTransaction {
   const state: PreparedRestoreHandleState = {
     closed: false,
@@ -364,7 +373,7 @@ function createPreparedHandle(
     markerHeartbeat: initialHeartbeat,
   };
   const verifyOwnership = (): Promise<boolean> => verifyPreparedOwnership(state, quiescence);
-  const terminalContext = { state, quiescence, journal, queueBackup, verifyOwnership };
+  const terminalContext = { state, quiescence, journal, queueBackup, verifyOwnership, persistAttachmentHoldOutcome };
   const abortBeforeMutation = (): Promise<void> => abortLocalBackupUiRestoreTerminal(terminalContext);
   const actionQueueRestore = createActionQueueParticipant(
     state,

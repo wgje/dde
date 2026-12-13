@@ -32,6 +32,7 @@ import {
 import { ExternalSourceLinkService } from '../app/core/external-sources/external-source-link.service';
 import { ExternalSourceCacheService } from '../app/core/external-sources/external-source-cache.service';
 import type { ExternalSourceLink } from '../app/core/external-sources/external-source.model';
+import { isConnectionIdentityVersion } from '../utils/connection-identity-version';
 import { supabaseErrorToError } from '../utils/supabase-error';
 import {
   isBrowserNetworkSuspendedError,
@@ -43,11 +44,23 @@ import {
 } from '../utils/supabase-pagination';
 import { DataSafetyAuditPersistence } from './data-safety-audit-persistence';
 import { AttachmentUploadOutboxService } from './attachment-upload-outbox.service';
+import { AttachmentCleanupOutboxService } from './attachment-cleanup-outbox.service';
+import { AttachmentRestoreHoldRegistryService } from './attachment-restore-hold-registry.service';
 import { DisasterBackupLocalStateReader } from './disaster-backup-local-state.reader';
+import { LocalStorageOfflineCommandStore } from './sync/offline-command-store';
 import { canonicalDurableSnapshotProjects, canonicalize, durableSnapshotCursorFingerprints, retryFingerprints, type DurableBackupWitness } from './local-reload-checkpoint.helpers';
 import { SyncStateService, type RetryQueueItem } from '../core-bridge';
 import { FOCUS_CONFIG } from '../config/focus.config';
 import { isValidBlackBoxId, isValidBlackBoxProjectId } from './black-box-sync-push-uuid-guard';
+import { offlineSnapshotWriteOrder } from './offline-snapshot-write-order.controller';
+import {
+  buildRawEvidenceRead,
+  buildRawLocalStorageOriginalEvidence,
+  readStrictOwnerEvidence,
+  type RawEvidenceCleanupEntry,
+  type RawEvidenceCleanupMetadata,
+  type RawEvidenceRead,
+} from './data-safety-export-evidence';
 
 /**
  * 允许被动态查询的备份表白名单
@@ -124,6 +137,18 @@ interface BackupRemoteUserState {
   routineCompletions: BackupRoutineCompletion[];
 }
 
+export class ExportConnectionIdentityVersionError extends Error {
+  readonly name = 'ExportConnectionIdentityVersionError';
+
+  constructor(
+    readonly projectId: string,
+    readonly connectionId: string,
+    readonly invalidValue: unknown,
+  ) {
+    super(`Connection ${connectionId} in project ${projectId} has invalid identityVersion: ${String(invalidValue)}`);
+  }
+}
+
 interface RemoteBackupReadState {
   deferred: boolean;
 }
@@ -156,12 +181,16 @@ export class DisasterBackupService {
   private readonly externalSourceLinks = inject(ExternalSourceLinkService);
   private readonly externalSourceCache = inject(ExternalSourceCacheService);
   private readonly attachmentUploadOutbox = inject(AttachmentUploadOutboxService, { optional: true });
+  private readonly attachmentCleanupOutbox = inject(AttachmentCleanupOutboxService, { optional: true });
+  private readonly attachmentRestoreHoldRegistry = inject(AttachmentRestoreHoldRegistryService, { optional: true });
   private readonly syncStateService = inject(SyncStateService, { optional: true });
   private readonly dataSafetyAuditPersistence = new DataSafetyAuditPersistence();
   private readonly localStateReader = new DisasterBackupLocalStateReader({
     conflictStorage: this.conflictStorage,
     externalSourceCache: this.externalSourceCache,
     attachmentUploadOutbox: this.attachmentUploadOutbox,
+    attachmentCleanupOutbox: this.attachmentCleanupOutbox,
+    attachmentRestoreHoldRegistry: this.attachmentRestoreHoldRegistry,
     dataSafetyAuditPersistence: this.dataSafetyAuditPersistence,
     readSyncState: this.syncStateService
       ? () => {
@@ -216,6 +245,113 @@ export class DisasterBackupService {
       coverage,
       calculateChecksum: json => calculateChecksum(json),
     });
+  }
+
+  /**
+   * Explicit device-local original export for a corrupt/future offline-command-store envelope.
+   * Known key only; never scans, falls back automatically, restores, or attributes an owner.
+   * Returns null when the key is absent or already a valid strict envelope.
+   */
+  async buildDeviceLocalOriginalBlob(expected: {
+    authFence: string | null;
+  }): Promise<{ blob: Blob; filename: string } | null> {
+    this.assertDeviceLocalOriginalFence(expected.authFence);
+    const inspection = new LocalStorageOfflineCommandStore({
+      storage: typeof localStorage === 'undefined' ? undefined : localStorage,
+    }).inspectLocalStorageEnvelope();
+    if (!inspection.present || inspection.state === 'valid') {
+      this.assertDeviceLocalOriginalFence(expected.authFence);
+      return null;
+    }
+    if (inspection.raw === null) {
+      this.assertDeviceLocalOriginalFence(expected.authFence);
+      return null;
+    }
+    if (inspection.state === 'absent') {
+      this.assertDeviceLocalOriginalFence(expected.authFence);
+      return null;
+    }
+    const evidence = await buildRawLocalStorageOriginalEvidence({
+      storageKey: inspection.storageKey,
+      raw: inspection.raw,
+      valueType: inspection.state,
+    });
+    this.assertDeviceLocalOriginalFence(expected.authFence);
+    return {
+      blob: new Blob([JSON.stringify(evidence, null, 2)], { type: 'application/json' }),
+      filename: `nanoflow-device-local-original-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.json`,
+    };
+  }
+
+  private assertDeviceLocalOriginalFence(expectedAuthFence: string | null): void {
+    const fence = this.auth.captureAuthIdentityFence?.() ?? null;
+    if (fence !== expectedAuthFence) {
+      throw new Error('Export auth fence changed during device-local original read');
+    }
+  }
+
+  /**
+   * Raw-evidence fallback: exact local bytes for owner-scoped manual export.
+   * Only called after a typed connection identityVersion export failure; never restorable.
+   */
+  async readRawExportEvidence(
+    projects: () => Project[],
+    expected: { ownerUserId: string; authFence: string | null },
+  ): Promise<RawEvidenceRead> {
+    this.assertRawExportOwner(expected);
+    const currentProjects = structuredClone(projects());
+    this.assertRawExportOwner(expected);
+    const projectIds = currentProjects.map(project => project.id);
+    const pendingWrites = offlineSnapshotWriteOrder.exportOwner(expected.ownerUserId);
+    const cleanupSnapshot = this.attachmentCleanupOutbox
+      ? await this.attachmentCleanupOutbox.snapshotPendingCleanups(expected.ownerUserId)
+      : null;
+    this.assertRawExportOwner(expected);
+    const cleanupEntries: RawEvidenceCleanupEntry[] = cleanupSnapshot
+      ? [
+          ...cleanupSnapshot.records.map(record => ({
+            ...record,
+            source: 'cleanup-outbox' as const,
+          })),
+          ...cleanupSnapshot.legacyRecords.map(entry => ({
+            ...(entry as { storageKey?: unknown; raw?: unknown }),
+            source: 'unverified-legacy' as const,
+            queryOwnerUserId: expected.ownerUserId,
+            ownerUserId: null,
+            storageKey: (entry as { storageKey?: unknown }).storageKey,
+            raw: (entry as { raw?: unknown }).raw,
+          })),
+        ]
+      : [];
+    const cleanupMetadata: RawEvidenceCleanupMetadata | undefined = cleanupSnapshot
+      ? {
+          schemaVersion: cleanupSnapshot.schemaVersion,
+          ownerUserId: cleanupSnapshot.ownerUserId,
+          nextSequence: cleanupSnapshot.nextSequence,
+          recordCount: cleanupSnapshot.records.length,
+          legacyEvidenceCount: cleanupSnapshot.legacyRecords.length,
+          readWindow: cleanupSnapshot.readWindow,
+        }
+      : undefined;
+    const localState = await readStrictOwnerEvidence({
+      ownerUserId: expected.ownerUserId,
+      projectIds,
+      pendingWrites,
+      cleanupEntries,
+      cleanupMetadata,
+    });
+    this.assertRawExportOwner(expected);
+    return buildRawEvidenceRead(currentProjects, expected.ownerUserId, localState);
+  }
+
+  private assertRawExportOwner(expected: { ownerUserId: string; authFence: string | null }): void {
+    if (this.resolveEffectiveUserId() !== expected.ownerUserId) {
+      throw new Error('Export owner changed during raw evidence read');
+    }
+    const fence = this.auth.captureAuthIdentityFence?.() ?? null;
+    if (fence !== expected.authFence) {
+      throw new Error('Export auth fence changed during raw evidence read');
+    }
   }
 
   /**
@@ -341,6 +477,12 @@ export class DisasterBackupService {
       updatedAt: task.updatedAt,
       completedAt: task.completedAt ?? null,
       deletedAt: task.deletedAt,
+      // Client-only restore evidence: deep-clone verbatim, never coerce or drop.
+      ...(task.deletedMeta !== undefined ? { deletedMeta: structuredClone(task.deletedMeta) } : {}),
+      ...(task.deletedConnections !== undefined
+        ? { deletedConnections: structuredClone(task.deletedConnections) }
+        : {}),
+      ...(task.structureToken !== undefined ? { structureToken: task.structureToken } : {}),
       externalSourceLinks: this.mapExternalSourceLinks(task.id),
     };
   }
@@ -368,6 +510,11 @@ export class DisasterBackupService {
   }
 
   private mapConnection(projectId: string, connection: Connection): BackupConnection {
+    const identityVersion = (connection as { identityVersion?: unknown }).identityVersion;
+    if (identityVersion !== undefined && !isConnectionIdentityVersion(identityVersion)) {
+      throw new ExportConnectionIdentityVersionError(projectId, connection.id, identityVersion);
+    }
+
     return {
       id: connection.id,
       projectId,
@@ -378,7 +525,7 @@ export class DisasterBackupService {
       createdAt: undefined,
       updatedAt: connection.updatedAt,
       deletedAt: connection.deletedAt,
-      ...(connection.identityVersion === undefined ? {} : { identityVersion: connection.identityVersion }),
+      ...(identityVersion === undefined ? {} : { identityVersion }),
       ...(connection.relationKind === undefined ? {} : { relationKind: connection.relationKind }),
     };
   }

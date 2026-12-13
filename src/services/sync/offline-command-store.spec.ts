@@ -1,4 +1,4 @@
-import { describe, expect, it, beforeEach } from 'vitest';
+import { describe, expect, it, beforeEach, vi } from 'vitest';
 import { IDBFactory } from 'fake-indexeddb';
 import {
   IndexedDbOfflineCommandStore,
@@ -189,6 +189,10 @@ describe('offline command stores', () => {
     const restored = new IndexedDbOfflineCommandStore({ indexedDb, dbName: 'ownerless-quarantine-restore-test' });
     await restored.restoreOwner(userExport);
     await expect(restored.exportOwner('user-1')).resolves.toMatchObject({ projections: [{ ownerUserId: 'user-1' }], commands: [{ ownerUserId: 'user-1' }], quarantine: [expect.objectContaining({ ownerUserId: null })] });
+    await restored.restoreOwner(userExport);
+    const repeated = await restored.exportOwner('user-1');
+    expect(repeated.quarantine).toHaveLength(1);
+    expect(repeated.quarantine[0]).toMatchObject({ ownerUserId: null, reason: 'unknown-command' });
   });
 
   it('writes an owner-scoped remote projection without creating a local command', async () => {
@@ -215,6 +219,43 @@ describe('offline command stores', () => {
     await expect(store.commitLocalChange({ ...write, projection: { ...write.projection, ownerUserId: 'user-2' } })).rejects.toThrow('owner mismatch');
     expect(values.get('nanoflow-offline-command-store:local-storage')).toBe(before);
     await expect(store.listCommands('user-1')).resolves.toHaveLength(1);
+  });
+
+  it('does not capture ambient Web Locks for an injected storage, but honors explicit locks', async () => {
+    const ambientRequest = vi.fn(async (
+      _name: string,
+      _options: { mode?: string },
+      callback: () => Promise<unknown>,
+    ) => callback());
+    const navigatorWithLocks = navigator as Navigator & { locks?: unknown };
+    const hadOwnLocks = Object.prototype.hasOwnProperty.call(navigatorWithLocks, 'locks');
+    const previousLocks = Object.getOwnPropertyDescriptor(navigatorWithLocks, 'locks');
+    Object.defineProperty(navigatorWithLocks, 'locks', { configurable: true, value: { request: ambientRequest } });
+    try {
+      const values = new Map<string, string>();
+      const storage = {
+        getItem: (key: string) => values.get(key) ?? null,
+        setItem: (key: string, value: string) => { values.set(key, value); },
+        removeItem: () => undefined, clear: () => undefined, key: () => null, length: 0,
+      } as unknown as Storage;
+      const injected = new LocalStorageOfflineCommandStore({ storage });
+      await injected.commitLocalChange(write);
+      expect(ambientRequest).not.toHaveBeenCalled();
+
+      const explicitRequest = vi.fn(async (
+        _name: string,
+        _options: { mode?: string },
+        callback: () => Promise<unknown>,
+      ) => callback());
+      const explicit = new LocalStorageOfflineCommandStore({
+        storage, locks: { request: explicitRequest } as unknown as LockManager,
+      });
+      await explicit.commitLocalChange(write);
+      expect(explicitRequest).toHaveBeenCalledTimes(1);
+    } finally {
+      if (hadOwnLocks && previousLocks) Object.defineProperty(navigatorWithLocks, 'locks', previousLocks);
+      else Reflect.deleteProperty(navigatorWithLocks, 'locks');
+    }
   });
 
   it('fences a stale projection preimage without writing command or audit in IndexedDB', async () => {
@@ -476,5 +517,24 @@ describe('offline command stores', () => {
     await store.commitLocalChange(write);
     await expect(store.listCommands('user-1')).resolves.toHaveLength(1);
     expect(JSON.parse(values.values().next().value ?? '{}').schemaVersion).toBe(1);
+  });
+
+  it('keeps ownerless quarantine idempotent across repeated LocalStorage restores', async () => {
+    const makeStorage = () => {
+      const values = new Map<string, string>();
+      return { values, storage: { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => { values.set(key, value); }, removeItem: () => undefined, clear: () => undefined, key: () => null, length: 0 } as unknown as Storage };
+    };
+    const sourceStorage = makeStorage();
+    const source = new LocalStorageOfflineCommandStore({ storage: sourceStorage.storage });
+    await source.commitLocalChange(write);
+    await source.quarantine({ ownerUserId: null, reason: 'unknown-command', raw: { command: 'future.v2' }, quarantinedAt: '2026-11-14T00:00:00.000Z' });
+    const payload = await source.exportOwner('user-1');
+
+    const target = new LocalStorageOfflineCommandStore({ storage: makeStorage().storage });
+    await target.restoreOwner(payload);
+    await target.restoreOwner(payload);
+    const restored = await target.exportOwner('user-1');
+    expect(restored.quarantine).toHaveLength(1);
+    expect(restored.quarantine[0]).toMatchObject({ ownerUserId: null, reason: 'unknown-command' });
   });
 });

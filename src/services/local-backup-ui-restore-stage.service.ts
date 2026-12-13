@@ -61,6 +61,12 @@ import {
   writeOwnerScopedLegacyRetryReviewItems,
 } from './legacy-retry-review-backup.helpers';
 import { restoreExactLegacyActionReviewForOwner } from './legacy-action-review-backup.helpers';
+import {
+  findAttachmentCleanupQuarantineTimestamp,
+  hasAttachmentCleanupEvidence,
+  quarantineAttachmentCleanupEvidence,
+  stripUnverifiedLegacyCleanupEntries,
+} from './attachment-cleanup-quarantine.helpers';
 import type {
   LocalBackupUiBlackBoxPersistedEntry,
   LocalBackupUiBlackBoxRestoreSnapshot,
@@ -329,7 +335,11 @@ export class LocalBackupUiRestoreStageService {
         context => this.readMetadata(
           input.ownerUserId,
           context,
-          input.backup.localState?.dataSafety?.offlineCommandStore !== undefined,
+          input.backup.localState?.dataSafety?.offlineCommandStore !== undefined
+            || hasAttachmentCleanupEvidence({
+              metadata: input.backup.localState?.attachmentCleanupMetadata,
+              entries: input.backup.localState?.attachmentCleanupOutbox,
+            }),
         ),
         (snapshot, context) => this.restoreMetadata(input.ownerUserId, snapshot, context),
       ),
@@ -845,6 +855,26 @@ export class LocalBackupUiRestoreStageService {
       preImage,
       context.checkpoint,
     );
+    await context.checkpoint();
+    if (hasAttachmentCleanupEvidence({
+      metadata: input.backup.localState?.attachmentCleanupMetadata,
+      entries: input.backup.localState?.attachmentCleanupOutbox,
+    })) {
+      await quarantineAttachmentCleanupEvidence({
+        sourceChecksum: context.marker().source.checksum,
+        ownerUserId: input.ownerUserId,
+        quarantinedAt: findAttachmentCleanupQuarantineTimestamp(
+          (preImage as { offlineCommandStoreExport?: { quarantine?: Parameters<typeof findAttachmentCleanupQuarantineTimestamp>[0] } })
+            .offlineCommandStoreExport?.quarantine ?? [],
+          input.ownerUserId,
+          context.marker().source.checksum,
+        ),
+        metadata: input.backup.localState?.attachmentCleanupMetadata,
+        entries: stripUnverifiedLegacyCleanupEntries(
+          input.backup.localState?.attachmentCleanupOutbox,
+        ),
+      });
+    }
     await context.checkpoint();
     return plan.counts;
   }

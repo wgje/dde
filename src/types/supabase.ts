@@ -201,6 +201,8 @@ export type Database = {
           created_at: string
           updated_at: string
           released_at: string | null
+          released_by: string | null
+          released_reason: string | null
         }
         Insert: {
           owner_id: string
@@ -210,6 +212,8 @@ export type Database = {
           created_at?: string
           updated_at?: string
           released_at?: string | null
+          released_by?: string | null
+          released_reason?: string | null
         }
         Update: {
           owner_id?: string
@@ -219,6 +223,8 @@ export type Database = {
           created_at?: string
           updated_at?: string
           released_at?: string | null
+          released_by?: string | null
+          released_reason?: string | null
         }
         Relationships: []
       }
@@ -2247,6 +2253,101 @@ export type Database = {
           },
         ]
       }
+      widget_bootstrap_receipts: {
+        Row: {
+          bootstrap_nonce: string
+          consumed_at: string
+          device_id: string
+          expires_at: string
+          host_instance_id: string
+          installation_id: string
+          instance_id: string
+          issued_at: string
+          phase: string
+          result: Json
+          ticket_digest: string
+          ticket_id: string
+          user_id: string
+        }
+        Insert: {
+          bootstrap_nonce: string
+          consumed_at?: string
+          device_id: string
+          expires_at: string
+          host_instance_id: string
+          installation_id: string
+          instance_id: string
+          issued_at: string
+          phase: string
+          result: Json
+          ticket_digest: string
+          ticket_id: string
+          user_id: string
+        }
+        Update: {
+          bootstrap_nonce?: string
+          consumed_at?: string
+          device_id?: string
+          expires_at?: string
+          host_instance_id?: string
+          installation_id?: string
+          instance_id?: string
+          issued_at?: string
+          phase?: string
+          result?: Json
+          ticket_digest?: string
+          ticket_id?: string
+          user_id?: string
+        }
+        Relationships: []
+      }
+      widget_rotate_receipts: {
+        Row: {
+          binding_expires_at: string
+          device_id: string
+          expected_generation: number
+          instance_id: string | null
+          operation_id: string
+          replaced_at: string
+          request_digest: string
+          resulting_generation: number
+          token_hash: string
+          user_id: string
+        }
+        Insert: {
+          binding_expires_at: string
+          device_id: string
+          expected_generation: number
+          instance_id?: string | null
+          operation_id: string
+          replaced_at?: string
+          request_digest: string
+          resulting_generation: number
+          token_hash: string
+          user_id: string
+        }
+        Update: {
+          binding_expires_at?: string
+          device_id?: string
+          expected_generation?: number
+          instance_id?: string | null
+          operation_id?: string
+          replaced_at?: string
+          request_digest?: string
+          resulting_generation?: number
+          token_hash?: string
+          user_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "widget_rotate_receipts_device_id_fkey"
+            columns: ["device_id"]
+            isOneToOne: false
+            referencedRelation: "widget_devices"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       widget_instances_legacy_retired: {
         Row: {
           binding_generation: number | null
@@ -2764,6 +2865,75 @@ export type Database = {
         }
         Returns: Json
       }
+      apply_widget_bootstrap_ticket_binding: {
+        Args: {
+          p_device_patch: Json
+          p_instance: Json
+          p_observed_device: Json
+          p_ticket: Json
+          p_user_id: string
+        }
+        Returns: Json
+      }
+      cleanup_widget_bootstrap_ticket_receipts: {
+        Args: {
+          p_limit?: number
+        }
+        Returns: number
+      }
+      inspect_widget_bootstrap_ticket: {
+        Args: {
+          p_ticket: Json
+          p_user_id: string
+        }
+        Returns: Json
+      }
+      redeem_widget_bootstrap_context: {
+        Args: {
+          p_ticket: Json
+          p_user_id: string
+        }
+        Returns: Json
+      }
+      widget_bootstrap_ticket_normalize: {
+        Args: {
+          p_ticket: Json
+          p_user_id: string
+        }
+        Returns: Json
+      }
+      widget_bootstrap_ticket_resolve_device: {
+        Args: {
+          p_device_id: string
+          p_installation_id: string
+          p_lock: boolean
+          p_secret_hash: string
+        }
+        Returns: Json
+      }
+      widget_bootstrap_ticket_uuid: {
+        Args: {
+          p_value: string
+        }
+        Returns: string
+      }
+      apply_widget_rotate_with_receipt: {
+        Args: {
+          p_binding_expires_at: string
+          p_device_patch: Json
+          p_expected_generation: number
+          p_instance: Json
+          p_observed_device: Json
+          p_operation_id: string
+          p_request_digest: string
+          p_user_id: string
+        }
+        Returns: Json
+      }
+      widget_bootstrap_ticket_assert_device_snapshot: {
+        Args: { p_ticket: Json; p_device: Json }
+        Returns: Json
+      }
       apply_widget_register_binding: {
         Args: {
           p_device_patch: Json
@@ -2793,6 +2963,10 @@ export type Database = {
       }
       acquire_attachment_restore_hold: {
         Args: { p_owner_id: string; p_restore_run_id: string; p_tasks: Json }
+        Returns: Json
+      }
+      release_attachment_restore_hold: {
+        Args: { p_owner_id: string; p_restore_run_id: string; p_expected_digest: string; p_mode: string }
         Returns: Json
       }
       read_attachment_restore_hold: {

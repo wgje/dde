@@ -161,6 +161,25 @@ describe('registered current metadata extension and frozen predecessor', () => {
       }
     }
   });
+  it('validates unresolved local variable type references as type-reference nodes', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'current-local-variable-type-')); paths.push(dir);
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'src/local.ts'),
+      'export function build() { const options: ts.CompilerOptions = {}; return options; }\n');
+    const generated = spawnSync(process.execPath, [path.join(root, 'scripts/generate-codegraph-nanoflow-overlay.mjs'),
+      '--root', dir, '--stdout', '--android-import-source', 'local', '--android-function-source', 'local'],
+    { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+    expect(generated.status, generated.stderr).toBe(0);
+    const value = JSON.parse(generated.stdout);
+    const reference = value.graph.nodes.find((node: { kind: string; name: string }) =>
+      node.kind === 'variable' && node.name === 'ts.CompilerOptions');
+    expect(reference?.metadata).toEqual({ relation: 'type-reference' });
+    const validator = current.createCurrentOverlayValidator({
+      expectedProjectRoot: dir.replaceAll('\\', '/'), expectedSourcePolicyDigest: contract.sourcePolicyDigest,
+    });
+    validator.write(Buffer.from(JSON.stringify(value, null, 2) + '\n'));
+    expect(validator.finish().schemaDigest).toBe(current.CURRENT_SCHEMA_DIGEST);
+  });
   it('uses one registered current capacity for publication and strict receipt at the exact byte limit', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'current-capacity-roundtrip-')); paths.push(dir);
     const bootstrap = require('../../../scripts/codegraph-worktree-bootstrap.cjs');

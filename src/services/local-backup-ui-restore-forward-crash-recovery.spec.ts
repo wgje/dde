@@ -1,3 +1,4 @@
+import { AttachmentRestoreHoldTerminalService } from './attachment-restore-hold-terminal.service';
 import { inject } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -357,6 +358,7 @@ function configureHarness(
     providers: [
       LocalBackupUiRestoreStageService,
       LocalBackupUiRestoreTransactionService,
+      { provide: AttachmentRestoreHoldTerminalService, useValue: { record: vi.fn(async () => undefined) } },
       LocalBackupUiRestoreStartupRecoveryService,
       ProjectOfflineSnapshotService,
       AttachmentUploadOutboxService,
