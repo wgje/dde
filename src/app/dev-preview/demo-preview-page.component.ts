@@ -21,6 +21,7 @@ import { DemoDashboardPreviewComponent } from './demo-dashboard-preview.componen
 import { DemoFlowPreviewComponent } from './demo-flow-preview.component';
 import { DemoDockPreviewComponent } from './demo-dock-preview.component';
 import { DemoDockEntryPreviewComponent } from './demo-dock-entry-preview.component';
+import { DemoDockFocusPreviewComponent } from './demo-dock-focus-preview.component';
 import { DemoTaskPreviewComponent } from './demo-task-preview.component';
 import { DemoPreviewSurfacesComponent } from './demo-preview-surfaces.component';
 import { resolveDemoPreviewScenario } from './demo-preview-registry';
@@ -28,10 +29,10 @@ import { resolveDemoPreviewScenario } from './demo-preview-registry';
 /** Deliberately does not inject workspace/auth/sync/persistence services. */
 @Component({
   selector: 'app-demo-preview-page', standalone: true,
-  imports: [DemoWorkspacePreviewComponent, DemoTextViewPreviewComponent, DemoSidebarPreviewComponent, DemoTextFiltersPreviewComponent, DemoTextLayoutPreviewComponent, DemoQueueRestorePreviewComponent, DemoTaskArchivePreviewComponent, DemoDockEntryPreviewComponent, DemoFlowPanelsPreviewComponent, DemoFeedbackPreviewComponent, DemoFocusShellPreviewComponent, DemoFlowControlsPreviewComponent, DemoTextListsPreviewComponent, DemoControlsPreviewComponent, DemoKnowledgePreviewComponent, DemoDesktopDockPreviewComponent, DemoTaskTreePreviewComponent, DemoBlackBoxPreviewComponent, DemoFlowPreviewComponent, DemoFocusDecisionPreviewComponent, DemoDashboardPreviewComponent, DemoDockPreviewComponent, DemoTaskPreviewComponent, DemoPreviewSurfacesComponent],
+  imports: [DemoWorkspacePreviewComponent, DemoTextViewPreviewComponent, DemoSidebarPreviewComponent, DemoTextFiltersPreviewComponent, DemoTextLayoutPreviewComponent, DemoQueueRestorePreviewComponent, DemoTaskArchivePreviewComponent, DemoDockEntryPreviewComponent, DemoDockFocusPreviewComponent, DemoFlowPanelsPreviewComponent, DemoFeedbackPreviewComponent, DemoFocusShellPreviewComponent, DemoFlowControlsPreviewComponent, DemoTextListsPreviewComponent, DemoControlsPreviewComponent, DemoKnowledgePreviewComponent, DemoDesktopDockPreviewComponent, DemoTaskTreePreviewComponent, DemoBlackBoxPreviewComponent, DemoFlowPreviewComponent, DemoFocusDecisionPreviewComponent, DemoDashboardPreviewComponent, DemoDockPreviewComponent, DemoTaskPreviewComponent, DemoPreviewSurfacesComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
-    <main data-testid="dev-preview-page">
+    <main data-testid="dev-preview-page" [attr.data-widget]="widget()">
       <header><span>改动预览 · 虚拟数据</span><a href="/&#63;workspace=demo#/projects">回到普通演示</a></header>
       @if (scenario(); as example) {
         <h1>{{ example.title }}</h1><p>{{ example.steps }}</p>
@@ -63,7 +64,7 @@ import { resolveDemoPreviewScenario } from './demo-preview-registry';
           @case ('black-box') { <app-demo-preview-surfaces [widget]="widget()" [state]="state()" /> }
           @case ('recovery') { <app-demo-preview-surfaces [widget]="widget()" [state]="state()" /> }
           @case ('task') { <app-demo-task-preview [state]="state()" /> }
-          @case ('dock') { @if (state() === 'mobile-entry' || state() === 'mobile-open') { <app-demo-dock-entry-preview [state]="state()" /> } @else { <app-demo-dock-preview [widget]="widget()" [state]="state()" /> } }
+          @case ('dock') { @if (state() === 'mobile-entry' || state() === 'mobile-open') { <app-demo-dock-entry-preview [state]="state()" /> } @else if (state().startsWith('mobile-focus')) { <app-demo-dock-focus-preview [state]="state()" /> } @else { <app-demo-dock-preview [widget]="widget()" [state]="state()" /> } }
           @case ('flow') { @if (state() === 'legend') { <app-demo-dock-preview widget="flow" state="legend" /> } @else { @defer (when widget() === 'flow') { <app-demo-flow-preview [state]="state()" /> } } }
 
         }
@@ -71,7 +72,7 @@ import { resolveDemoPreviewScenario } from './demo-preview-registry';
       } @else { <h1 data-testid="dev-preview-not-found">找不到这个示例</h1><p>请检查小部件和状态链接，没有进入真实工作区。</p> }
     </main>
   `,
-  styles: [`:host{display:block;height:100%;overflow:auto;background:var(--theme-bg,#fafaf9);color:var(--theme-text,#292524)}main{max-width:1100px;margin:auto;padding:32px}@media(max-width:599px){main{padding:16px}header{gap:12px}h1{font-size:20px}}header{display:flex;justify-content:space-between;gap:20px}h1{font-size:24px;margin:24px 0 12px}p{margin:12px 0;font-size:14px}a{color:#4f46e5}`],
+  styles: [`:host{display:block;height:100%;overflow:auto;background:var(--theme-bg,#fafaf9);color:var(--theme-text,#292524)}main{max-width:1100px;margin:auto;padding:32px}@media(max-width:599px){main{padding:16px}header{gap:12px}h1{font-size:20px}}header{display:flex;justify-content:space-between;gap:20px}h1{font-size:24px;margin:24px 0 12px}p{margin:12px 0;font-size:14px}a{color:#4f624e}main[data-widget="desktop-dock"]{width:100%;max-width:none;height:100%;min-height:100%;padding:0;background:#111814;color:#eef2e9}main[data-widget="desktop-dock"]>header,main[data-widget="desktop-dock"]>h1,main[data-widget="desktop-dock"]>p{display:none}`],
 })
 export class DemoPreviewPageComponent {
   readonly widget = input('');

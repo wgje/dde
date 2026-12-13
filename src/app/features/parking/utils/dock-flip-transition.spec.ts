@@ -3,10 +3,15 @@ import {
   normalizeFlipRect,
   toFlipRect,
   createFlipGhostState,
+  resolveFocusCardFallback,
 } from './dock-flip-transition';
 import type { DockFlipRect, DockFocusTransitionState } from '../../../../models/parking-dock';
 
 describe('dock-flip-transition', () => {
+  it('targets the spacious mobile card and centered desktop card before mounting', () => {
+    expect(resolveFocusCardFallback(390, 844, false)).toEqual({ left: 12, top: 68, width: 366, height: 708 });
+    expect(resolveFocusCardFallback(1440, 900, false)).toEqual({ left: 510, top: 230, width: 420, height: 440 });
+  });
   describe('normalizeFlipRect', () => {
     it('returns null for null input', () => {
       expect(normalizeFlipRect(null)).toBeNull();

@@ -85,6 +85,7 @@ describe('DemoPreviewSurfacesComponent memory isolation', () => {
     const resultBackdrop = result.nativeElement.querySelector('[data-testid="dock-v3-focus-backdrop"]') as HTMLElement;
     expect(resultScene.getAttribute('data-scrim')).toBe('off');
     expect(resultBackdrop.style.pointerEvents).toBe('none');
+    expect((result.nativeElement.querySelector('app-dock-focus-scene') as HTMLElement).classList.contains('quiet-presentation')).toBe(true);
     result.destroy();
   });
 

@@ -146,10 +146,10 @@ export function registerDockEngineFocusSessionSpecs(context: DockEngineSpecConte
     service.switchToTask('A');
 
     service.suspendTask('A', 30);
-    expect(service.lastRuleDecision()?.type).toBe('first_suspend_recommendation');
+    expect(service.lastRuleDecision()?.type).toBe('idle_promote');
 
-    expect(service.focusingEntry()).toBeNull();
-    expect(service.pendingDecision()).not.toBeNull();
+    expect(service.focusingEntry()?.taskId).toBe('B');
+    expect(service.pendingDecision()).toBeNull();
 
     service.suspendTask('B', 10);
     expect(service.lastRuleDecision()?.type).not.toBe('first_suspend_recommendation');

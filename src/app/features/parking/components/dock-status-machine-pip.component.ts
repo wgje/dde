@@ -54,6 +54,17 @@ interface PipTaskRow {
   imports: [NgClass],
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: './dock-status-machine-pip.component.html',
+  styles: [`
+    :host { color: #c7d0c5; }
+    :is(.text-slate-50, .text-slate-100, .text-slate-200) { color: #eef2e9 !important; }
+    :is(.text-slate-300, .text-slate-400, .text-slate-500, .text-slate-600) { color: #a8b5a9 !important; }
+    :is([class*="text-indigo-"], [class*="text-emerald-"]) { color: #c3d4b2 !important; }
+    [class*="text-amber-"] { color: #d0ae76 !important; }
+    :is([class*="border-slate-"], [class*="border-indigo-"]) { border-color: #354238 !important; }
+    :is([class*="bg-slate-"], [class*="bg-indigo-"]) { background-color: #1b2620 !important; }
+    [class*="bg-emerald-"] { background-color: color-mix(in srgb, #c3d4b2 12%, transparent) !important; }
+    [class*="bg-amber-"] { background-color: color-mix(in srgb, #d0ae76 12%, transparent) !important; }
+  `],
 })
 export class DockStatusMachinePipComponent {
   private readonly engine = inject(DockEngineService);

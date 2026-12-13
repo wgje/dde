@@ -528,6 +528,8 @@ export class DockEngineService {
       clearFirstMainSelectionWindow: () => this.clearFirstMainSelectionWindow(),
       startFirstMainSelectionWindow: (taskId: string) => this.startFirstMainSelectionWindow(taskId),
       persistDockSnapshotNow: (entries: DockEntry[]) => this.persistDockSnapshotNow(entries),
+      insertToConsoleFromRadar: (taskId: string) => this.insertToConsoleFromRadar(taskId),
+      cancelRadarMutation: () => this.entryCrud.cancelRadarMutation(),
     });
   }
 
@@ -760,6 +762,14 @@ export class DockEngineService {
 
   switchToTask(taskId: string): Promise<boolean> {
     return this.taskFlow.switchToTask(taskId);
+  }
+
+  restoreRadarWait(
+    taskId: string,
+    previousWait: { waitMinutes: number; waitStartedAt: string; status: 'suspended_waiting' | 'wait_finished' },
+    previousFocusId: string | null,
+  ): Promise<boolean> {
+    return this.taskFlow.restoreRadarWait(taskId, previousWait, previousFocusId);
   }
 
   choosePendingDecisionCandidate(taskId: string): Promise<boolean> {

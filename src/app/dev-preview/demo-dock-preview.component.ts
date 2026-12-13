@@ -50,7 +50,8 @@ export class DemoDockPreviewComponent {
   readonly hiddenCategories = signal<ReadonlySet<MinimapLegendCategory>>(new Set());
   private readonly taskId = crypto.randomUUID();
   readonly entries = computed<DockEntry[]>(() => this.created() || this.entryPreview() ? [{
-    taskId: this.taskId, title: this.resultTitle(), sourceProjectId: null, status: 'pending_start',
+    taskId: this.taskId, title: this.resultTitle(), sourceProjectId: null,
+    status: this.state() === 'mobile-open' || this.state() === 'mobile-expanded' ? 'focusing' : 'pending_start',
     load: this.load(), expectedMinutes: Number(this.minutes()) || null, waitMinutes: Number(this.wait()) || null,
     waitStartedAt: null, lane: this.lane(), zoneSource: 'manual', isMain: true, dockedOrder: 0,
     detail: this.detail(), sourceKind: 'dock-created', systemSelected: false, recommendedScore: null,

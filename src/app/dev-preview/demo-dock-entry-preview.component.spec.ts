@@ -31,6 +31,23 @@ describe('mobile dock transparent preview', () => {
     fixture.destroy();TestBed.resetTestingModule();
     const fresh=await render('mobile-entry');expect((fresh.debugElement.query(By.directive(DockMobileDrawerComponent)).componentInstance as DockMobileDrawerComponent).opened()).toBe(false);fresh.destroy();
   });
+  it('opens the drawer when the closed trigger is pulled upward',async()=>{
+    const fixture=await render('mobile-entry');
+    const drawer=fixture.debugElement.query(By.directive(DockMobileDrawerComponent)).componentInstance as DockMobileDrawerComponent;
+    const trigger=fixture.nativeElement.querySelector('[data-testid="dock-v3-mobile-drawer-trigger"]') as HTMLButtonElement;
+    const pointer=(type:string,clientY:number):Event=>{
+      const event=new Event(type,{bubbles:true,cancelable:true});
+      Object.defineProperties(event,{pointerId:{value:21},pointerType:{value:'touch'},button:{value:0},clientY:{value:clientY}});
+      return event;
+    };
+    trigger.dispatchEvent(pointer('pointerdown',700));
+    trigger.dispatchEvent(pointer('pointermove',674));
+    trigger.dispatchEvent(pointer('pointerup',668));
+    fixture.detectChanges();
+    expect(drawer.opened()).toBe(true);
+    expect(fixture.nativeElement.querySelector('[data-testid="dock-v3-mobile-task-drawer"]')).not.toBeNull();
+    fixture.destroy();
+  });
   it('shows a ready expanded result and explicit preview confirmation',async()=>{
     const fixture=await render('mobile-open');
     expect(fixture.nativeElement.querySelector('[data-testid="dock-v3-mobile-task-drawer"]')).not.toBeNull();
@@ -39,8 +56,11 @@ describe('mobile dock transparent preview', () => {
     const before=fixture.componentInstance.taskIds.current;
     expect(fixture.componentInstance.currentTaskId()).toBe(before);
     fixture.nativeElement.querySelector('[data-testid="dock-v3-mobile-preview-promote"]').click();fixture.detectChanges();
+    await new Promise(resolve=>setTimeout(resolve,20));fixture.detectChanges();
     expect(fixture.componentInstance.currentTaskId()).toBe(fixture.componentInstance.taskIds.candidate);
     expect(fixture.componentInstance.entries().filter(entry=>entry.status==='focusing')).toHaveLength(1);
+    expect(fixture.nativeElement.querySelector('.sheet-closing')).not.toBeNull();
+    await new Promise(resolve=>setTimeout(resolve,260));fixture.detectChanges();
     expect(fixture.nativeElement.querySelector('[data-testid="dock-v3-mobile-task-drawer"]')).toBeNull();fixture.destroy();
   });
   it('separates a press from a drag and keeps the expanded result directly reviewable',async()=>{
@@ -63,5 +83,18 @@ describe('mobile dock transparent preview', () => {
     handle.dispatchEvent(pointer('pointerup',20));fixture.detectChanges();
     expect(drawer.sheetDragging()).toBe(false);expect(drawer.sheetExpanded()).toBe(true);
     expect(fixture.nativeElement.querySelector('.sheet-expanded')).not.toBeNull();fixture.destroy();
+  });
+  it('can regrab the sheet while its close transition is running',async()=>{
+    const fixture=await render('mobile-open');
+    const drawer=fixture.debugElement.query(By.directive(DockMobileDrawerComponent)).componentInstance as DockMobileDrawerComponent;
+    const close=fixture.nativeElement.querySelector('[data-testid="dock-v3-mobile-drawer-close"]') as HTMLButtonElement;
+    close.click();fixture.detectChanges();
+    expect(drawer.closing()).toBe(true);
+    const handle=fixture.nativeElement.querySelector('[data-testid="dock-v3-mobile-drawer-handle"]') as HTMLButtonElement;
+    const down=new Event('pointerdown',{bubbles:true,cancelable:true});
+    Object.defineProperties(down,{pointerId:{value:31},pointerType:{value:'touch'},button:{value:0},clientY:{value:300}});
+    handle.dispatchEvent(down);fixture.detectChanges();
+    expect(drawer.closing()).toBe(false);expect(drawer.opened()).toBe(true);expect(drawer.present()).toBe(true);
+    fixture.destroy();
   });
 });
