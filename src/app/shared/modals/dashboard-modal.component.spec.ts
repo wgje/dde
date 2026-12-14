@@ -19,6 +19,8 @@ import type { DeadLetterItem } from '../../../services/action-queue.types';
 import type { Task } from '../../../models';
 import type { ConflictRecord } from '../../../services/conflict-storage.helpers';
 import { captureConflictFingerprint } from '../../../services/project-operation-conflict-fingerprint';
+import { toConflictEvidenceSources } from '../../../services/conflict-evidence-export';
+import { captureRemoteTombstonePreimage } from '../../../services/remote-tombstone-preimage.helpers';
 
 function createConflictRecord(remoteSnapshotFresh = false): ConflictRecord {
   const now = '2026-03-30T00:00:00.000Z';
@@ -50,6 +52,26 @@ function createConflictRecord(remoteSnapshotFresh = false): ConflictRecord {
     remoteVersion: 3,
     reason: 'version_mismatch',
     acknowledged: false,
+  };
+}
+
+function createTombstoneConflictRecord(): ConflictRecord {
+  const record = createConflictRecord(false);
+  const local = createTask('task-tombstone', '本地待保留任务', '2026-03-30T00:05:00.000Z');
+  const tombstone: Task = {
+    ...local, title: '', content: '', updatedAt: '2026-03-30T00:10:00.000Z', deletedAt: '2026-03-30T00:10:00.000Z',
+  };
+  return {
+    ...record,
+    remoteProject: undefined,
+    localProject: { ...record.localProject, tasks: [local] },
+    operationConflicts: [{
+      actionType: 'task:update', entityType: 'task', entityId: local.id, projectId: record.projectId,
+      operationId: 'op-tombstone', localEntity: local, remoteEntity: tombstone,
+      code: 'TASK_REMOTE_TOMBSTONE_NEWER', message: '云端已永久删除', conflictedAt: record.conflictedAt,
+      reason: 'remote-tombstone',
+      details: { remoteTombstone: { task_id: local.id, deleted_at: tombstone.deletedAt } },
+    }],
   };
 }
 
@@ -190,7 +212,10 @@ describe('DashboardModalComponent conflict resolution', () => {
     info: vi.fn(),
   };
 
-  const projectStateMock = { getProjectsWithCurrentData: vi.fn((): Array<{ id: string }> => []) };
+  const projectStateMock = {
+    getProjectsWithCurrentData: vi.fn((): Array<{ id: string }> => []),
+    getProjectWithCurrentData: vi.fn((): unknown => undefined),
+  };
   const disasterBackupMock = {
     buildLocalBlob: vi.fn().mockResolvedValue({ blob: new Blob(['{}']), deferredCloudUserState: false }),
     readRawExportEvidence: vi.fn(),
@@ -218,6 +243,8 @@ describe('DashboardModalComponent conflict resolution', () => {
     projectOpsMock.resolveConflictWithPlan.mockResolvedValue(true);
     projectOpsMock.readConflictResolutionFailure.mockReset();
     projectOpsMock.readConflictResolutionFailure.mockReturnValue(null);
+    projectStateMock.getProjectWithCurrentData.mockReset();
+    projectStateMock.getProjectWithCurrentData.mockReturnValue(undefined);
     projectOpsMock.doesConflictFailureMatchStoredConflict.mockReset();
     projectOpsMock.doesConflictFailureMatchStoredConflict.mockReturnValue(true);
 
@@ -370,6 +397,35 @@ describe('DashboardModalComponent conflict resolution', () => {
     expect(item.operationConflictSummaries[0]).toHaveProperty('snapshotNote');
   });
 
+  it('prefers validated current Store evidence over the stale attempted queue payload', async () => {
+    const current = createTask('task-1', 'Current Store version', '2026-03-30T00:08:00.000Z');
+    const attempted = createTask('task-1', 'Attempted queue payload', '2026-03-30T00:04:00.000Z');
+    const remote = createTask('task-1', 'Remote version', '2026-03-30T00:10:00.000Z');
+    const record = {
+      ...createConflictRecord(false),
+      localProject: { ...createConflictRecord(false).localProject, tasks: [current] },
+      operationConflicts: [{
+        actionType: 'task:update' as const, entityType: 'task' as const, entityId: 'task-1',
+        projectId: 'proj-1', operationId: 'op-current-evidence', localEntity: attempted,
+        remoteEntity: remote, message: 'Version conflict', conflictedAt: '2026-03-30T00:11:00.000Z',
+        reason: 'remote-newer' as const,
+        details: {
+          currentLocalEntity: current, currentStoreNewer: true, localSnapshotSource: 'current-store',
+        },
+      }],
+    };
+    conflictStorageMock.getAllConflicts.mockResolvedValueOnce([record]);
+
+    await component.loadConflicts();
+
+    const conflict = component.conflictItems()[0];
+    expect(conflict.localTasks).toEqual([current]);
+    expect(conflict.operationConflictSummaries[0]).toMatchObject({
+      localSummary: 'Current Store version',
+      attemptedLocalSummary: 'Attempted queue payload',
+    });
+  });
+
   it('loadConflicts 应把 task 操作级冲突证据映射到任务差异数据源', async () => {
     const localTask = createTask('task-1', '本地标题', '2026-03-30T00:05:00.000Z');
     const remoteTask = createTask('task-1', '云端标题', '2026-03-30T00:10:00.000Z');
@@ -401,6 +457,120 @@ describe('DashboardModalComponent conflict resolution', () => {
     expect(conflict.remoteTaskCount).toBe(0);
     expect(conflict.autoReport).toBeUndefined();
     expect(component.canApplySuggestedResolution(conflict)).toBe(false);
+  });
+
+  it('maps remote tombstone evidence without promoting stale cloud content or offering local overwrite', async () => {
+    const record = createTombstoneConflictRecord();
+    conflictStorageMock.getAllConflicts.mockResolvedValueOnce([record]);
+
+    await component.loadConflicts();
+
+    const conflict = component.conflictItems()[0];
+    expect(conflict.remoteTombstoneTaskIds).toEqual(['task-tombstone']);
+    expect(conflict.remoteTombstoneTaskTitles).toEqual(['本地待保留任务']);
+    expect(conflict.reasonLabel).toBe('云端已删除');
+    expect(conflict.remoteSnapshotFresh).toBe(false);
+    expect(conflict.remoteTasks).toEqual([]);
+    expect(conflict.autoReport).toBeUndefined();
+    expect(component.taskChoiceCount(conflict)).toBe(0);
+    expect(component.canApplySelectiveResolution(conflict)).toBe(false);
+  });
+
+  it('requires export before a narrow tombstone settlement and never falls back to whole-project remote overwrite', async () => {
+    const record = createTombstoneConflictRecord();
+    const preimage = captureRemoteTombstonePreimage(record.localProject, ['task-tombstone']);
+    const capability = vi.fn().mockResolvedValue(true);
+    Object.assign(projectOpsMock, { resolveRemoteTombstoneConflict: capability });
+    conflictStorageMock.getAllConflicts.mockResolvedValue([record]);
+    conflictStorageMock.getConflict.mockResolvedValue(record);
+    projectStateMock.getProjectWithCurrentData.mockReturnValue(record.localProject);
+    await component.loadConflicts();
+    const conflict = component.conflictItems()[0];
+
+    await component.acceptRemoteTombstone(conflict);
+    expect(capability).not.toHaveBeenCalled();
+    expect(projectOpsMock.resolveConflict).not.toHaveBeenCalled();
+    expect(toastMock.warning).toHaveBeenCalledWith(
+      '请先导出当前原件', '冲突证据已变化，需重新导出后才能确认云端删除。',
+    );
+
+    const changedEvidence = {
+      ...conflict,
+      sourceFingerprint: { ...conflict.sourceFingerprint!, localVersion: 999 },
+    };
+    component.exportedTombstoneConflicts.set(new Map([[
+      conflict.conflictKey,
+      { sourceKey: component.tombstoneExportPermitKey(changedEvidence)!, taskIds: ['task-tombstone'], preimageDigest: preimage.digest, indexedDbFingerprint: null, fallbackFingerprint: null },
+    ]]));
+    expect(component.canAcceptRemoteTombstone(conflict)).toBe(false);
+
+    component.exportedTombstoneConflicts.set(new Map([[
+      conflict.conflictKey,
+      { sourceKey: component.tombstoneExportPermitKey(conflict)!, taskIds: ['task-tombstone'], preimageDigest: preimage.digest, indexedDbFingerprint: 'export-fp', fallbackFingerprint: null },
+    ]]));
+    expect(component.canAcceptRemoteTombstone(conflict)).toBe(true);
+
+    const changedTargetProject = structuredClone(record.localProject);
+    changedTargetProject.tasks[0].title = 'Changed after export';
+    projectStateMock.getProjectWithCurrentData.mockReturnValue(changedTargetProject);
+    expect(component.canAcceptRemoteTombstone(conflict)).toBe(false);
+
+    const changedConnectionProject = structuredClone(record.localProject);
+    changedConnectionProject.connections = [{
+      id: 'connection-after-export', source: 'task-tombstone', target: 'other-task',
+      title: 'Changed after export', description: '', updatedAt: '2026-03-30T00:12:00.000Z',
+    }];
+    projectStateMock.getProjectWithCurrentData.mockReturnValue(changedConnectionProject);
+    expect(component.canAcceptRemoteTombstone(conflict)).toBe(false);
+    projectStateMock.getProjectWithCurrentData.mockReturnValue(record.localProject);
+
+    const verifyExport = vi.spyOn(component, 'verifyTombstoneExportReceipt').mockResolvedValue(true);
+    await component.acceptRemoteTombstone(conflict);
+
+    expect(capability).toHaveBeenCalledWith({
+      projectId: conflict.projectId,
+      taskIds: ['task-tombstone'],
+      ownerUserId: 'user-1',
+      conflictFingerprint: conflict.sourceFingerprint,
+      targetPreimageDigest: preimage.digest,
+    });
+    expect(projectOpsMock.resolveConflict).not.toHaveBeenCalled();
+    expect(verifyExport).toHaveBeenCalledWith(conflict);
+    verifyExport.mockRestore();
+    delete (projectOpsMock as { resolveRemoteTombstoneConflict?: unknown }).resolveRemoteTombstoneConflict;
+  });
+
+  it('invalidates a tombstone export receipt when the raw evidence changes', async () => {
+    const record = createTombstoneConflictRecord();
+    const preimage = captureRemoteTombstonePreimage(record.localProject, ['task-tombstone']);
+    conflictStorageMock.getAllConflicts.mockResolvedValueOnce([record]);
+    projectStateMock.getProjectWithCurrentData.mockReturnValue(record.localProject);
+    await component.loadConflicts();
+    const conflict = component.conflictItems()[0];
+    const exportedSources = toConflictEvidenceSources({ indexedDb: record, fallback: null });
+    component.exportedTombstoneConflicts.set(new Map([[
+      conflict.conflictKey,
+      {
+        sourceKey: component.tombstoneExportPermitKey(conflict)!,
+        taskIds: ['task-tombstone'],
+        preimageDigest: preimage.digest,
+        indexedDbFingerprint: exportedSources.indexedDb?.fullFingerprint ?? null,
+        fallbackFingerprint: exportedSources.fallback?.fullFingerprint ?? null,
+      },
+    ]]));
+    const changed = {
+      ...record,
+      operationConflicts: [{
+        ...record.operationConflicts![0],
+        localEntity: { ...record.operationConflicts![0].localEntity as Task, title: 'Changed after export' },
+      }],
+    };
+    Object.assign(conflictStorageMock, {
+      readConflictEvidenceForExport: vi.fn().mockResolvedValue({ status: 'captured', indexedDb: changed, fallback: null }),
+    });
+
+    await expect(component.verifyTombstoneExportReceipt(conflict)).resolves.toBe(false);
+    delete (conflictStorageMock as { readConflictEvidenceForExport?: unknown }).readConflictEvidenceForExport;
   });
 
   it('loadConflicts 应把 connection 操作级冲突证据映射为可见摘要', async () => {
@@ -652,6 +822,8 @@ describe('DashboardModalComponent conflict resolution', () => {
     const record = createConflictRecord(true);
     conflictStorageMock.getAllConflicts.mockResolvedValue([record]);
     projectOpsMock.readConflictResolutionFailure.mockReturnValue(null);
+    projectStateMock.getProjectWithCurrentData.mockReset();
+    projectStateMock.getProjectWithCurrentData.mockReturnValue(undefined);
 
     await component.loadConflicts();
 

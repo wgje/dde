@@ -345,3 +345,12 @@ Conflict resolution persists both snapshots before applying a decision. A stale 
 Conflict surfaces inherit the shared theme CSS variables and use the existing `data-color-mode` contract. They do not maintain an independent light/dark palette or font stack. Development previews cover dark content and both light/dark empty states.
 
 Conflict action text uses the shared strong-text token; filled primary actions darken the theme color to preserve text contrast across the supported light and dark themes.
+
+
+## Tombstone conflict decisions and evidence (2026-12-14 candidate)
+
+A permanent remote task tombstone is a deletion decision, not an editable empty task. The original task ID cannot be recreated through ordinary local overwrite, selective merge or project replay. Local choices must fail before submitting an impossible same-ID write and retain their conflict evidence. Accepting a fresh cloud snapshot remains an explicit project-wide decision; exporting evidence does not authorize a cloud write or mark a pending item as synced.
+
+Conflict capture preserves both the attempted queue payload and the current local task when the store has advanced. The recovery projection retains the newer current local task; the attempted payload and remote evidence remain separately inspectable. Mobile sidebars display one compact summary and route detailed review to the Dashboard queue; the tools, account and bottom actions have independent layout space.
+
+Narrow tombstone acceptance requires an exported canonical preimage of current target tasks, incident connections and affected children. The digest is checked again under the local writer and before durable settlement. Current authoritative facts are persisted with the previous conflict snapshot retained before removal. Exact queued target operations must reach durable evidence retirement; unrelated pending operations remain replayable. Missing local targets are explicit idempotent preimages, never guessed remote emptiness.

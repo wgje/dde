@@ -746,6 +746,13 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
         new Error(`project conflict local handoff ${outcome}`),
         mutationContext.actionType, mutationContext.projectId,
       )),
+      blocked: () => {
+        // A permanent remote tombstone cannot be replayed with the same local ID.
+        // Retire this queue action without clearing the conflict evidence; the user
+        // must choose cloud deletion or export the local version.
+        this.actionQueue.markActionResolvedWithoutRemote(action.id);
+        return true;
+      },
     });
   }
 

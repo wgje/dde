@@ -471,13 +471,13 @@ describe('DemoDashboardPreviewComponent', () => {
     expect(fixture.nativeElement.textContent).toContain('云端保存的更新内容');
     expect(fixture.nativeElement.textContent).not.toContain('历史操作时的云端记录');
     const historyButton = Array.from(fixture.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>)
-      .find(item => item.textContent?.includes('展开历史操作证据'));
+      .find(item => item.textContent?.includes('展开原始操作证据'));
     expect(historyButton).toBeTruthy();
     historyButton!.click();
     await fixture.whenStable(); fixture.detectChanges();
     expect(fixture.nativeElement.textContent).toContain('历史操作时的云端记录');
     expect(fixture.nativeElement.textContent).toContain('不是本轮最新快照');
-    expect(fixture.nativeElement.textContent).toContain('收起历史操作证据');
+    expect(fixture.nativeElement.textContent).toContain('收起原始操作证据');
     expect(fixture.componentInstance.memory.conflictCount()).toBe(1);
     const network = vi.spyOn(globalThis, 'fetch');
     const storageWrite = vi.spyOn(Storage.prototype, 'setItem');
@@ -489,6 +489,32 @@ describe('DemoDashboardPreviewComponent', () => {
     expect(fixture.componentInstance.memory.conflictCount()).toBe(1);
     expect(network).not.toHaveBeenCalled(); expect(storageWrite).not.toHaveBeenCalled();
     network.mockRestore(); storageWrite.mockRestore();
+  });
+
+  it('renders a remote tombstone as cloud deletion with export-before-confirm and no impossible local overwrite', async () => {
+    const fixture = await render('conflicts-tombstone');
+    const element = fixture.nativeElement as HTMLElement;
+
+    expect(element.querySelector('[data-testid="conflict-remote-tombstone"]')).toBeTruthy();
+    expect(element.textContent).toContain('云端已删除');
+    expect(element.textContent).toContain('待保留的本地任务');
+    expect(element.textContent).toContain('1 个任务');
+    expect(element.textContent).toContain('有差异');
+    expect(element.querySelector('[data-testid="conflict-tombstone-export"]')).toBeTruthy();
+    const accept = element.querySelector('[data-testid="conflict-tombstone-accept"]') as HTMLButtonElement;
+    expect(accept).toBeTruthy();
+    expect(accept.disabled).toBe(true);
+    expect(element.querySelector('[data-testid="conflict-project-local"]')).toBeNull();
+    expect(element.querySelector('[data-testid="conflict-project-merge"]')).toBeNull();
+    expect(element.querySelector('app-conflict-task-diff')).toBeNull();
+  });
+
+  it('keeps the remote tombstone surface on the project dark theme', async () => {
+    const fixture = await render('conflicts-tombstone-dark');
+    const element = fixture.nativeElement as HTMLElement;
+    expect(element.querySelector('[data-color-mode="dark"]')).toBeTruthy();
+    expect(element.querySelector('[data-testid="conflict-remote-tombstone"]')).toBeTruthy();
+    expect(element.querySelector('[data-testid="conflict-tombstone-accept"]')).toBeTruthy();
   });
 
   it('does not generate recommendations from historical evidence without a fresh remote snapshot', async () => {
@@ -512,6 +538,15 @@ describe('DemoDashboardPreviewComponent', () => {
     expect(action).not.toHaveBeenCalled(); action.mockRestore();
   });
   afterEach(() => TestBed.resetTestingModule());
+
+  it('opens the queue tab for queue-dark and keeps the compact action bar visible', async () => {
+    const fixture = await render('queue-dark');
+    const element = fixture.nativeElement as HTMLElement;
+    expect(element.querySelector('[data-color-mode="dark"]')).toBeTruthy();
+    expect(element.querySelector('[data-testid="queue-counters"]')).toBeTruthy();
+    expect(element.querySelector('.queue-action-bar')).toBeTruthy();
+    expect(element.querySelector('[data-testid="queue-count-mismatch"]')).toBeTruthy();
+  });
 
   it('mounts the real dashboard status tab with local-only normal state', async () => {
     const fixture = await render('status');

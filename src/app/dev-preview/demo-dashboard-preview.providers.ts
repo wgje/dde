@@ -83,7 +83,7 @@ export class DemoDashboardMemoryService {
     const strictBlocked = state === 'conflicts-strict-v1-blocked';
     this.conflict = strictBlocked || ['decision-pending', 'decision-ready', 'conflicts', 'conflicts-design', 'conflicts-preview-unconfirmed', 'conflicts-unavailable', 'conflicts-stale-snapshot', 'resolution', 'resolution-stale'].includes(state)
       ? (strictBlocked ? createStrictV1ConflictFixture() : createConflictFixture())
-      : null;
+      : state === 'conflicts-tombstone' ? createRemoteTombstoneConflictFixture() : null;
     if (state === 'conflicts-design' && this.conflict) this.conflict = createDesignConflictFixture(this.conflict);
     if (state === 'conflicts-preview-unconfirmed') {
       this.message.set('预览结果：云端未执行同步，冲突仍保留。');
@@ -233,6 +233,10 @@ export class DemoDashboardMemoryService {
     // fixture intact so a UI preview can never claim a real conflict was settled.
     return false;
   }
+  async resolveRemoteTombstoneConflict(_input: { projectId: string; taskIds: readonly string[] }): Promise<boolean> {
+    // Narrow capability exists, but the preview has no authoritative settlement.
+    return false;
+  }
   async resumeConflictResolution(_projectId: string): Promise<boolean> {
     return false;
   }
@@ -274,6 +278,9 @@ export class DemoDashboardMemoryService {
   }
   downloadEscapeExport(): void { this.message.set('此演示不下载用户数据。'); }
   getProjectsWithCurrentData() { return this.conflict?.localProject ? [this.conflict.localProject] : []; }
+  getProjectWithCurrentData(projectId: string) {
+    return this.conflict?.projectId === projectId ? this.conflict.localProject : undefined;
+  }
   async buildLocalBlob(): Promise<{ blob: Blob; deferredCloudUserState: boolean }> {
     const failure = demoStrictExportFailure(this.exportMode);
     if (failure) throw failure;
@@ -346,6 +353,45 @@ function createConflictFixture(): ConflictRecord {
       operationId: crypto.randomUUID(), localEntity: { ...local }, remoteEntity: { ...historicalRemote }, code: 'TASK_REMOTE_NEWER',
       message: '云端任务比本次提交的本地基线更新', conflictedAt: now, reason: 'remote-newer',
     })),
+  };
+}
+
+function createRemoteTombstoneConflictFixture(): ConflictRecord {
+  const projectId = crypto.randomUUID();
+  const ownerUserId = crypto.randomUUID();
+  const now = new Date().toISOString();
+  const localTime = new Date(Date.now() - 120_000).toISOString();
+  const localTask: Task = {
+    id: crypto.randomUUID(), title: '待保留的本地任务', content: '云端已删除，本地副本仍需可导出。',
+    stage: 0, parentId: null, order: 0, rank: 0, status: 'active', x: 0, y: 0,
+    displayId: '7', createdDate: localTime, updatedAt: localTime,
+  };
+  const tombstone: Task = {
+    ...localTask, title: '', content: '', deletedAt: now, updatedAt: now,
+  };
+  return {
+    projectId,
+    ownerUserId,
+    localProject: {
+      id: projectId, name: '云端删除冲突', description: '', createdDate: localTime,
+      updatedAt: localTime, version: 41, tasks: [localTask], connections: [],
+    },
+    remoteSnapshotFresh: false,
+    conflictedAt: now,
+    localVersion: 41,
+    reason: 'version_mismatch',
+    acknowledged: false,
+    operationConflicts: [{
+      actionType: 'task:update', entityType: 'task', entityId: localTask.id, projectId,
+      operationId: crypto.randomUUID(), localEntity: localTask, remoteEntity: tombstone,
+      code: 'TASK_REMOTE_TOMBSTONE_NEWER',
+      message: 'task_tombstones 已永久删除该任务，原 ID 不能复活',
+      details: {
+        remoteTombstone: { task_id: localTask.id, project_id: projectId, deleted_at: now, deleted_by: ownerUserId },
+        localUpdatedAt: localTime, remoteUpdatedAt: now, evidenceKind: 'remote-tombstone',
+      },
+      conflictedAt: now, reason: 'remote-tombstone',
+    }],
   };
 }
 

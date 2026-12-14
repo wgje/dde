@@ -443,10 +443,11 @@ export async function runActivatedProjectHandoff<T>(input: {
   leaseSignal?: AbortSignal;
   action?: QueuedAction;
   ownerUserId?: string;
-  execute: (signal: AbortSignal) => Promise<{ status: string; confirmedProject?: Project } | null>;
+  execute: (signal: AbortSignal) => Promise<{ status: string; confirmedProject?: Project; reason?: string } | null>;
   settle: (additionalFence: () => boolean, confirmedProject?: Project) => Promise<ProjectConflictRetrySettlementResult>;
   complete: () => T | Promise<T>;
   defer: (outcome: string) => T;
+  blocked?: () => T | Promise<T>;
 }): Promise<T> {
   const signal = input.leaseSignal;
   let outcome = 'missing-lease';
@@ -462,6 +463,9 @@ export async function runActivatedProjectHandoff<T>(input: {
         ? canonicalTerminal ? { status: 'applied' } : null
         : await input.execute(signal);
       outcome = result?.status ?? 'unavailable';
+      if (result?.status === 'review-required' && result.reason === 'remote-tombstone') {
+        return input.blocked ? await input.blocked() : input.defer(outcome);
+      }
       if (result?.status === 'applied') {
         const settled = await input.settle(() => !signal.aborted, result.confirmedProject);
         if (settled === 'complete') return input.complete();

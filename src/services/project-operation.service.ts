@@ -22,7 +22,7 @@ import { LayoutService } from './layout.service';
 import { ToastService } from './toast.service';
 import { WriteGuardService } from './write-guard.service';
 import { AuthService } from './auth.service';
-import type { ConflictResolutionFailureView } from './project-operation-conflict.types';
+import type { ConflictResolutionFailureView, RemoteTombstoneResolutionRequest } from './project-operation-conflict.types';
 import type { ConflictRecord } from './conflict-storage.service';
 import { ProjectOperationConflictService } from './project-operation-conflict.service';
 import { Project } from '../models';
@@ -695,6 +695,10 @@ export class ProjectOperationService {
 
   async resumeConflictResolution(projectId: string): Promise<boolean> {
     return this.projectConflict.resumeConflictResolution(projectId);
+  }
+
+  async resolveRemoteTombstoneConflict(input: RemoteTombstoneResolutionRequest): Promise<boolean> {
+    return this.projectConflict.resolveRemoteTombstoneConflict(input);
   }
 
   async resolveConflictWithPlan(

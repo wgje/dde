@@ -1,3 +1,4 @@
+import { captureRemoteTombstonePreimage } from './remote-tombstone-preimage.helpers';
 import { Injectable, inject } from '@angular/core';
 import { ProjectStateService } from './project-state.service';
 import { SyncCoordinatorService } from './sync-coordinator.service';
@@ -5,10 +6,11 @@ import {
   ProjectDataService,
   RetryQueueService,
   TaskSyncOperationsService,
+  TombstoneService,
 } from '../core-bridge';
 import { UserSessionService } from './user-session.service';
 import { ActionQueueService } from './action-queue.service';
-import { ConflictStorageService, type ConflictRecord } from './conflict-storage.service';
+import { ConflictStorageService, createProjectConflictRecordFingerprint, type ConflictRecord } from './conflict-storage.service';
 import { AuthService } from './auth.service';
 import { UndoService } from './undo.service';
 import { ToastService } from './toast.service';
@@ -44,9 +46,9 @@ import {
 } from './project-operation-conflict-pending-task-deletes';
 import { isProjectMutationForProject } from './project-operation-conflict-queue.helpers';
 import { type ConflictResolutionPlan } from './conflict-resolution.types';
-import { isFailure, type OperationError } from '../utils/result';
+import { ErrorCodes, failure, isFailure, success, type OperationError, type Result } from '../utils/result';
 import { AUTH_CONFIG } from '../config/auth.config';
-import { EnqueueParams, TaskDeleteBaseUpdatedAtMap } from './action-queue.types';
+import { EnqueueParams, type QueuedAction, TaskDeleteBaseUpdatedAtMap } from './action-queue.types';
 import { replayPendingTaskDeletes as replayPendingTaskDeletesForConflict } from './project-operation-conflict-pending-task-delete-replay';
 import type {
   ConflictResolutionContext,
@@ -54,6 +56,7 @@ import type {
   ProjectConflictFingerprint,
   ProjectConflictSnapshot,
   ProjectSessionContext,
+  RemoteTombstoneResolutionRequest,
   ResolveConflictInternalOptions,
   ResolvedConflictSaveContext,
 } from './project-operation-conflict.types';
@@ -68,6 +71,7 @@ export class ProjectOperationConflictService {
   private readonly syncCoordinator = inject(SyncCoordinatorService);
   private readonly projectData = inject(ProjectDataService);
   private readonly taskSyncOps = inject(TaskSyncOperationsService);
+  private readonly tombstoneService = inject(TombstoneService, { optional: true });
   private readonly userSession = inject(UserSessionService);
   private readonly actionQueue = inject(ActionQueueService);
   private readonly conflictStorage = inject(ConflictStorageService);
@@ -87,6 +91,7 @@ export class ProjectOperationConflictService {
     sessionGeneration: () => this.userSession.getCurrentSessionGeneration(),
     authFence: () => this.auth.captureAuthIdentityFence(),
   });
+  private readonly activeTombstoneResolutions = new Set<string>();
   private readonly resumeStoredConflictHandoff = createStoredConflictHandoffResume({
     isSessionCurrent: context => this.isProjectSessionContextCurrent(context, 'resumeStoredConflictHandoff', 'stored-conflict'),
     getActionQueue: () => this.actionQueue,
@@ -147,16 +152,29 @@ export class ProjectOperationConflictService {
     error: OperationError,
   ): void {
     const details = error.details;
-    if (details?.['failureKind'] !== 'strict-connection-merge-blocked') return;
+    const failureKind = details?.['failureKind'];
+    if (failureKind !== 'strict-connection-merge-blocked'
+      && failureKind !== 'remote-tombstone-blocked'
+      && failureKind !== 'remote-tombstone-verification-failed') return;
+    const taskIds = Array.isArray(details?.['taskIds'])
+      ? details['taskIds'].filter((taskId): taskId is string => typeof taskId === 'string' && taskId.length > 0)
+      : undefined;
+    const action = details?.['action'];
     this.conflictFailures.record({
       projectId: options.projectId,
-      action: details['action'] === 'plan' ? 'plan' : 'merge',
+      action: action === 'plan' || action === 'local' || action === 'remote' ? action : 'merge',
+      code: details?.['uiCode'] === 'TASK_REMOTE_TOMBSTONE_BLOCKED'
+        ? 'TASK_REMOTE_TOMBSTONE_BLOCKED' : 'CONNECTION_MERGE_BLOCKED',
+      failureKind,
+      actions: failureKind === 'remote-tombstone-blocked' || failureKind === 'remote-tombstone-verification-failed'
+        ? ['use-remote', 'export-conflict-evidence'] : undefined,
+      taskIds,
       ownerUserId: context.sessionContext.ownerUserId ?? AUTH_CONFIG.LOCAL_MODE_USER_ID,
       sessionGeneration: context.sessionContext.sessionGeneration,
       authFence: context.sessionContext.authFence,
       conflictRecord: context.conflictRecord,
       message: error.message,
-      issues: Array.isArray(details['issues']) ? details['issues'] as Array<Record<string, unknown>> : [],
+      issues: Array.isArray(details?.['issues']) ? details['issues'] as Array<Record<string, unknown>> : [],
       createdAt: new Date().toISOString(),
     });
   }
@@ -293,6 +311,217 @@ export class ProjectOperationConflictService {
       runResolution: async () => { throw new Error('Resume must not create a replacement decision'); },
     });
   }
+  /**
+   * Narrow remote-tombstone acknowledgment.
+   *
+   * The caller must have exported the exact conflict first and supplies the
+   * fingerprint it verified. This method never replaces the project with a
+   * whole remote snapshot and never remaps IDs. It removes only the named
+   * tombstoned tasks and their incident connections from the authoritative
+   * current local project, then uses the existing durable conflict handoff so
+   * unrelated pending work remains replayable.
+   */
+  async resolveRemoteTombstoneConflict(input: RemoteTombstoneResolutionRequest): Promise<boolean> {
+    const projectId = input.projectId?.trim();
+    const taskIds = [...new Set(input.taskIds ?? [])].filter(id => typeof id === 'string' && id.length > 0).sort();
+    const owner = this.auth.currentUserId();
+    if (!projectId || !owner || !input.conflictFingerprint || !input.targetPreimageDigest
+      || !taskIds.length || (input.ownerUserId !== undefined && input.ownerUserId !== owner)
+      || this.activeTombstoneResolutions.has(projectId)) return false;
+    const session: ProjectSessionContext = {
+      ...createProjectSessionContext(owner, this.userSession.getCurrentSessionGeneration()),
+      authFence: this.auth.captureAuthIdentityFence(),
+    };
+    const current = () => this.isProjectSessionContextCurrent(session, 'remoteTombstone', projectId);
+    const preimageMatches = () => {
+      const project = this.projectState.getProjectWithCurrentData(projectId);
+      try {
+        return !!project && captureRemoteTombstonePreimage(project, taskIds).digest === input.targetPreimageDigest;
+      } catch { return false; }
+    };
+    this.activeTombstoneResolutions.add(projectId);
+    try {
+      let stored = await this.conflictStorage.getConflict(projectId);
+      if (!current() || !stored || !doesStoredConflictMatchFingerprint(stored, input.conflictFingerprint)) return false;
+      const evidencedIds = new Set((stored.operationConflicts ?? []).filter(op => op.entityType === 'task'
+        && (op.reason === 'remote-tombstone' || op.code === 'TASK_REMOTE_TOMBSTONE_NEWER')).map(op => op.entityId));
+      if (!taskIds.every(id => evidencedIds.has(id)) || !preimageMatches()) return false;
+      this.tombstoneService?.invalidateCache(projectId);
+      const tombstones = await this.taskSyncOps.getTombstoneIdsWithStatus(projectId);
+      if (!current() || !tombstones.fromRemote || tombstones.localCacheOnly
+        || !taskIds.every(id => tombstones.ids.has(id)) || !preimageMatches()) return false;
+      const reread = await this.conflictStorage.getConflict(projectId);
+      if (!current() || !reread || !doesStoredConflictMatchFingerprint(reread, input.conflictFingerprint)) return false;
+      stored = reread;
+      if (stored.localHandoff) {
+        if (!(await this.supersedeRemoteTombstoneHandoff(projectId, owner, stored, session))) return false;
+        stored = await this.conflictStorage.getConflict(projectId);
+        if (!current() || !stored || stored.localHandoff || !preimageMatches()) return false;
+      }
+      // Persist the latest authoritative local facts BEFORE removing or retiring anything.
+      const project = this.projectState.getProjectWithCurrentData(projectId);
+      if (!project || !preimageMatches()) return false;
+      const record: ConflictRecord = {
+        ...stored, ownerUserId: owner, localProject: structuredClone(project),
+        historicalConflictSnapshots: [...(stored.historicalConflictSnapshots ?? []), {
+          localProject: structuredClone(stored.localProject), remoteProject: stored.remoteProject,
+          conflictedAt: stored.conflictedAt, localVersion: stored.localVersion,
+          remoteVersion: stored.remoteVersion, remoteSnapshotFresh: false,
+        }],
+      };
+      if (!(await this.conflictStorage.saveConflict(record)) || !current() || !preimageMatches()) return false;
+      stored = await this.conflictStorage.getConflict(projectId);
+      if (!current() || !stored || stored.localHandoff || !preimageMatches()) return false;
+      const fingerprint = captureConflictFingerprint(stored, null, owner);
+      const removed = new Set(taskIds);
+      const incident = new Set(project.connections.filter(c => removed.has(c.source) || removed.has(c.target)).map(c => c.id));
+      const isTargetAction = (action: QueuedAction) =>
+        (action.entityType === 'task' && removed.has(action.entityId))
+        || (action.entityType === 'connection' && incident.has(action.entityId));
+      for (const action of this.actionQueue.getPendingActionsForProject(projectId).filter(isTargetAction)) {
+        if (!current() || !preimageMatches()) return false;
+        const retired = await this.actionQueue.moveToDeadLetterDurablyForOwner(owner, action,
+          '已显式接受云端永久删除；保留原操作证据', () => current() && preimageMatches());
+        if (retired !== 'dead-letter' || !current() || !preimageMatches()) return false;
+      }
+      if (this.actionQueue.getPendingActionsForProject(projectId).some(isTargetAction)) return false;
+      let projectAtDecision = '';
+      return await this.resolveConflictInternal({
+        projectId, preservePendingTaskDeletes: true, requiresRemoteProject: true,
+        forceFreshRemote: true, finalizeAsRemote: false, backgroundPersist: false,
+        beforePersist: () => {
+          const latest = this.projectState.getProjectWithCurrentData(projectId);
+          return current() && preimageMatches() && !!latest && JSON.stringify(latest) === projectAtDecision
+            && !this.actionQueue.getPendingActionsForProject(projectId).some(isTargetAction);
+        },
+        runResolution: async (_local, remote) => {
+          const latestStored = await this.conflictStorage.getConflict(projectId);
+          const latest = this.projectState.getProjectWithCurrentData(projectId);
+          if (!current() || !remote || !latest || !latestStored || latestStored.localHandoff
+            || !doesStoredConflictMatchFingerprint(latestStored, fingerprint) || !preimageMatches()) {
+            return this.remoteTombstoneFailure(projectId, taskIds, '本地内容或冲突已变化，请重新导出并核对。');
+          }
+          projectAtDecision = JSON.stringify(latest);
+          return success(this.removeRemoteTombstoneTasksAndIncidentConnections(latest, remote, removed));
+        },
+      });
+    } finally {
+      this.activeTombstoneResolutions.delete(projectId);
+    }
+  }
+
+  private remoteTombstoneFailure(
+    projectId: string,
+    taskIds: string[],
+    message: string,
+  ): Result<Project, OperationError> {
+    return failure(ErrorCodes.SYNC_CONFLICT, message, {
+      failureKind: 'remote-tombstone-verification-failed',
+      uiCode: 'TASK_REMOTE_TOMBSTONE_BLOCKED',
+      projectId,
+      taskIds,
+      originalEvidenceRetained: true,
+      requiredDecision: 'retry-after-refresh-or-export',
+    });
+  }
+
+  private async supersedeRemoteTombstoneHandoff(
+    projectId: string,
+    ownerUserId: string,
+    stored: ConflictRecord,
+    sessionContext: ProjectSessionContext,
+  ): Promise<boolean> {
+    const handoff = stored.localHandoff;
+    if (!handoff) return true;
+    const isCurrent = (): boolean =>
+      this.isProjectSessionContextCurrent(sessionContext, 'remoteTombstone:supersede', projectId);
+    if (!isCurrent()) return false;
+    const released = await this.conflictStorage.supersedeStaleProjectConflictLocalHandoff({
+      ownerUserId,
+      projectId,
+      actionId: handoff.actionId,
+      operationId: handoff.operationId,
+      payloadDigest: handoff.payloadDigest,
+      conflictFingerprint: handoff.conflictFingerprint,
+      reservationId: handoff.reservationId ?? '',
+      decisionGeneration: crypto.randomUUID(),
+      supersededAt: new Date().toISOString(),
+      reason: 'remote-tombstone-accepted',
+      expectedStoredConflictFingerprint: createProjectConflictRecordFingerprint(stored),
+    });
+    if (!isCurrent() || released.status !== 'committed') return false;
+
+    try {
+      const pending = this.actionQueue.getPendingActionsForProject(projectId);
+      const action = pending.find(item =>
+        item.id === handoff.actionId
+        && item.operationId === handoff.operationId
+        && (item.localHandoff?.state === 'required'
+          || item.localHandoff?.reservationId === handoff.reservationId));
+      if (!action?.localHandoff) return true;
+      let terminalAction = action;
+      if (action.localHandoff.state !== 'complete') {
+        const transitioned = await this.actionQueue.transitionLocalHandoffStrictlyForOwner({
+          ownerUserId,
+          projectId,
+          actionId: handoff.actionId,
+          operationId: handoff.operationId,
+          payloadDigest: handoff.payloadDigest,
+          conflictFingerprint: handoff.conflictFingerprint,
+          reservationId: handoff.reservationId ?? '',
+          expectedState: action.localHandoff.state,
+          nextState: 'complete',
+          transitionedAt: new Date().toISOString(),
+          staleRejectionReason: 'remote-tombstone-accepted',
+        });
+        if (transitioned.status !== 'committed' || !transitioned.action) return false;
+        terminalAction = transitioned.action;
+      }
+      const retired = await this.actionQueue.moveToDeadLetterDurablyForOwner(
+        ownerUserId,
+        terminalAction,
+        '冲突决策因云端永久删除被精确替换',
+        isCurrent,
+      );
+      if (retired !== 'dead-letter') return false;
+    } catch (error) {
+      this.logger.warn('旧冲突 handoff 已被替换，但旧动作归档需要恢复', {
+        projectId,
+        actionId: handoff.actionId,
+        error,
+      });
+      return false;
+    }
+    return isCurrent();
+  }
+
+  private removeRemoteTombstoneTasksAndIncidentConnections(
+    project: Project,
+    remoteProject: Project,
+    taskIds: ReadonlySet<string>,
+  ): Project {
+    const byId = new Map(project.tasks.map(item => [item.id, item]));
+    return {
+      ...project,
+      tasks: (project.tasks ?? []).filter(task => !taskIds.has(task.id)).map(task => {
+        if (!task.parentId || !taskIds.has(task.parentId)) return task;
+        const visited = new Set<string>([task.id]);
+        let parentId: string | null = task.parentId;
+        while (parentId && taskIds.has(parentId) && visited.size <= 100) {
+          if (visited.has(parentId)) { parentId = null; break; }
+          visited.add(parentId);
+          parentId = byId.get(parentId)?.parentId ?? null;
+        }
+        return { ...task, parentId: parentId && !taskIds.has(parentId) ? parentId : null };
+      }),
+      connections: (project.connections ?? []).filter(connection =>
+        !taskIds.has(connection.source) && !taskIds.has(connection.target)),
+      version: Math.max(project.version ?? 0, remoteProject.version ?? 0) + 1,
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+
   async resolveConflictWithPlan(
     projectId: string,
     plan: ConflictResolutionPlan,
@@ -382,7 +611,8 @@ export class ProjectOperationConflictService {
         pendingTaskDeleteIds, pendingTaskDeleteBaseUpdatedAtMap, storedConflict, conflictData)
       : undefined;
     const remoteProject = await this.resolveConflictRemoteProject(
-      options, sessionContext, conflictData, storedConflict?.decisionGeneration !== undefined,
+      options, sessionContext, conflictData,
+      storedConflict?.decisionGeneration !== undefined || options.forceFreshRemote === true,
     );
     if (remoteProject === null) return null;
 
@@ -512,6 +742,7 @@ export class ProjectOperationConflictService {
     resolvedProject: Project,
     continuation: LocalBackupUiRestoreWriterContinuation,
   ): Promise<boolean> {
+    if (options.beforePersist && !options.beforePersist()) return false;
     if (options.finalizeAsRemote) {
       const owner = context.sessionContext.ownerUserId ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
       const selection = createRemoteProjectSelection(owner, context.conflictRecord, resolvedProject, context.localProject, context.remoteOriginalConflict);
@@ -546,6 +777,7 @@ export class ProjectOperationConflictService {
     }
 
     const saveContext = this.toResolvedConflictSaveContext(context, resolvedProject, userId);
+    saveContext.resolutionGuard = options.beforePersist;
     return this.persistResolvedConflictDurably(saveContext, options.backgroundPersist, continuation);
   }
 
@@ -628,6 +860,7 @@ export class ProjectOperationConflictService {
         taskDeleteBaseUpdatedAtMap: context.pendingTaskDeleteBaseUpdatedAtMap ?? {},
         background,
       }, async (input, additionalFence) => {
+        if (context.resolutionGuard && !context.resolutionGuard()) return 'retry';
         const settled = await this.settleProjectConflictHandoff(input, additionalFence, continuation);
         const remaining = settled === 'complete'
           ? await this.conflictStorage.getConflict(context.projectId, { requireCompleteRead: true }).catch(() => undefined) : undefined;

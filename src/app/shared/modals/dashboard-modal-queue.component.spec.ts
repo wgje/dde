@@ -318,6 +318,17 @@ describe('DashboardModalComponent real queue template', () => {
     }
   });
 
+  it('renders the queue action as a compact theme surface instead of the old orange summary card', async () => {
+    retryItems = [retryItem('retry-1')];
+    render();
+    await fixture.whenStable(); fixture.detectChanges();
+    const bar = fixture.nativeElement.querySelector('.queue-action-bar') as HTMLElement;
+    expect(bar).toBeTruthy();
+    expect(bar.classList.contains('bg-amber-50')).toBe(false);
+    expect(bar.textContent).toContain('操作 0 · 重试 1');
+    expect(fixture.nativeElement.querySelector('.queue-action-button')).toBeTruthy();
+  });
+
   it('surfaces a retry-queue/sync-state count mismatch instead of treating it as synced', async () => {
     retryItems = [retryItem('retry-1')];
     render();

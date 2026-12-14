@@ -159,9 +159,11 @@ export class DemoFeedbackMemory {
   async keepParked(): Promise<boolean> { return true; }
   getEvictionToken(): object { return {}; }
 }
+export const DEMO_FEEDBACK_PROVIDERS = [DemoFeedbackMemory,...[ActionQueueService,SyncStateService,SyncCoordinatorService,ProjectStateService,AuthService,ConflictStorageService,RetryQueueService,ToastService,LoggerService,UiStateService,PwaInstallPromptService,ParkingService,SimpleReminderService,GateService,DisasterBackupService,AppLifecycleReloadCoordinator].map(provide=>({provide,useExisting:DemoFeedbackMemory}))];
+
 @Component({selector:'app-demo-feedback-preview',standalone:true,changeDetection:ChangeDetectionStrategy.OnPush,
  imports:[SyncStatusComponent,ToastContainerComponent,PwaInstallPromptBannerComponent,ParkingNoticeComponent],
- providers:[DemoFeedbackMemory,...[ActionQueueService,SyncStateService,SyncCoordinatorService,ProjectStateService,AuthService,ConflictStorageService,RetryQueueService,ToastService,LoggerService,UiStateService,PwaInstallPromptService,ParkingService,SimpleReminderService,GateService,DisasterBackupService,AppLifecycleReloadCoordinator].map(provide=>({provide,useExisting:DemoFeedbackMemory}))],
+ providers:DEMO_FEEDBACK_PROVIDERS,
  template:`<section class="feedback" data-testid="demo-feedback-preview">
  @switch(state()){@case('sync'){<app-sync-status />}@case('sync-failures'){<app-sync-status />}@case('sync-cleared'){<app-sync-status />}@case('sync-restored'){<app-sync-status [embedded]="true" />}@case('sync-expired'){<app-sync-status [embedded]="true" />}@case('sync-paused'){<app-sync-status [embedded]="true" />}@case('sync-upgrade-required'){<app-sync-status [embedded]="true" />}@case('sync-frozen'){<app-sync-status [embedded]="true" />}@case('sync-review-embedded'){<app-sync-status [embedded]="true" />}@case('mobile-sync-review'){<div style="width:390px;max-width:100%"><app-sync-status [embedded]="true" [sidebarSummary]="true" /></div>}@case('sync-review'){<app-sync-status />}@case('sync-exported'){<app-sync-status />}@case('sync-compact'){<app-sync-status [compact]="true" />}
  @case('pwa'){<app-pwa-install-prompt-banner top="24px" />}@case('parking-reminder'){<app-parking-notice />}@case('parking-eviction'){<app-parking-notice />}
