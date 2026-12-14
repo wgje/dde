@@ -93,10 +93,11 @@ describe('recovery evidence static entry contract', () => {
   });
 });
 describe('recovery evidence response headers', () => {
-  it('denies framing for the exact recovery path in Cloudflare _headers', () => {
+  it('keeps normalized recovery URLs uncached and denies framing with one global policy', () => {
     const headers = read('public/_headers');
-    expect(headers).toContain('/recovery-evidence.html');
-    expect(headers).toMatch(/\/recovery-evidence\.html\n  X-Frame-Options: DENY/);
-    expect(headers).toMatch(/\/recovery-evidence\.html\n  X-Frame-Options: DENY\n  Cache-Control: no-store/);
+    expect(headers).toMatch(/\/recovery-evidence\.html\n  Cache-Control: no-store/);
+    expect(headers).toMatch(/\/recovery-evidence\n  Cache-Control: no-store/);
+    expect(headers).toMatch(/\/\*\n(?:.*\n)*  X-Frame-Options: DENY/);
+    expect(headers).not.toContain('X-Frame-Options: SAMEORIGIN');
   });
 });
