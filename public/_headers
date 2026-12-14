@@ -2,16 +2,16 @@
 ## 详见 docs/cloudflare-migration-plan.md §4.4
 ## 注意：行首必须为 / 前缀的 path pattern；缩进规则属性两个空格
 
+# 独立只读恢复证据入口：禁止被嵌入，禁止缓存
+/recovery-evidence.html
+  X-Frame-Options: DENY
+  Cache-Control: no-store
+
 /*
   X-Content-Type-Options: nosniff
   X-Frame-Options: SAMEORIGIN
   Referrer-Policy: strict-origin-when-cross-origin
   ! Link
-
-# 独立只读恢复证据入口：禁止被嵌入，禁止缓存
-/recovery-evidence.html
-  X-Frame-Options: DENY
-  Cache-Control: no-store
 
 # Freshness 关键路径：必须 no-store，禁止边缘/浏览器缓存
 /
