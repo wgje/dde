@@ -32,3 +32,5 @@ export function buildStartupWorkerBypassUrl(href: string): string | null {
   parsed.url.searchParams.set(STARTUP_RECOVERY_PARAM, STARTUP_RECOVERY_VALUE);
   return parsed.url.href;
 }
+
+export { consumeWidgetBootstrapWorkerBypass } from './widget-bootstrap-worker-bypass';

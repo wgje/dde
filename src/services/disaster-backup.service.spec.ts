@@ -34,6 +34,7 @@ import { ConflictStorageService } from './conflict-storage.service';
 import { SupabaseClientService } from './supabase-client.service';
 import { ExternalSourceLinkService } from '../app/core/external-sources/external-source-link.service';
 import { ExternalSourceCacheService } from '../app/core/external-sources/external-source-cache.service';
+import { AttachmentUploadOutboxService } from './attachment-upload-outbox.service';
 import type { ExternalSourceLink } from '../app/core/external-sources/external-source.model';
 import { resetBrowserNetworkSuspensionTrackingForTests } from '../utils/browser-network-suspension';
 import { AUTH_CONFIG } from '../config/auth.config';
@@ -59,6 +60,16 @@ import {
 const DISASTER_BACKUP_TEST_TIMEOUT_MS = 10000;
 const DISASTER_BACKUP_TEST_HOOK_TIMEOUT_MS = 15000;
 const BLACK_BOX_ID = '11111111-1111-4111-8111-111111111111';
+
+function strictEmptyAttachmentOutboxProvider() {
+  return {
+    provide: AttachmentUploadOutboxService,
+    useValue: {
+      snapshotPendingUploadsForExport: vi.fn().mockResolvedValue({ records: [], legacyEvidence: [] }),
+      listPendingUploads: vi.fn().mockResolvedValue([]),
+    },
+  };
+}
 
 vi.setConfig({
   testTimeout: DISASTER_BACKUP_TEST_TIMEOUT_MS,
@@ -114,6 +125,7 @@ function createLocalBackupService(
       activeLinksForTask: vi.fn(activeLinksForTask),
     } },
     { provide: ExternalSourceCacheService, useValue: { loadPendingLinks: vi.fn().mockResolvedValue([]) } },
+    strictEmptyAttachmentOutboxProvider(),
   ] }).get(DisasterBackupService);
 }
 
@@ -140,6 +152,7 @@ function createRemoteBackupService(
     { provide: SupabaseClientService, useValue: { isConfigured: true, client: vi.fn(() => client) } },
     { provide: ExternalSourceLinkService, useValue: { ensureLoaded: vi.fn().mockResolvedValue(undefined), activeLinksForTask: vi.fn(() => []) } },
     { provide: ExternalSourceCacheService, useValue: { loadPendingLinks: vi.fn().mockResolvedValue([]) } },
+    strictEmptyAttachmentOutboxProvider(),
   ] }).get(DisasterBackupService);
 }
 
@@ -275,6 +288,7 @@ describe('DisasterBackupService', () => {
         { provide: SupabaseClientService, useValue: { isConfigured: true, client: vi.fn(() => client) } },
         { provide: ExternalSourceLinkService, useValue: { ensureLoaded: vi.fn().mockResolvedValue(undefined), activeLinksForTask: vi.fn(() => []) } },
         { provide: ExternalSourceCacheService, useValue: { loadPendingLinks: vi.fn().mockResolvedValue([]) } },
+        strictEmptyAttachmentOutboxProvider(),
       ],
     });
 
@@ -329,6 +343,7 @@ describe('DisasterBackupService', () => {
         { provide: SupabaseClientService, useValue: { isConfigured: true, client: vi.fn(() => client) } },
         { provide: ExternalSourceLinkService, useValue: { ensureLoaded: vi.fn().mockResolvedValue(undefined), activeLinksForTask: vi.fn(() => []) } },
         { provide: ExternalSourceCacheService, useValue: { loadPendingLinks: vi.fn().mockResolvedValue([]) } },
+        strictEmptyAttachmentOutboxProvider(),
       ],
     });
 
@@ -377,6 +392,7 @@ describe('DisasterBackupService', () => {
         { provide: SupabaseClientService, useValue: { isConfigured: false, client: vi.fn(() => null) } },
         { provide: ExternalSourceLinkService, useValue: { ensureLoaded: vi.fn().mockResolvedValue(undefined), activeLinksForTask: vi.fn(() => []) } },
         { provide: ExternalSourceCacheService, useValue: { loadPendingLinks: vi.fn().mockResolvedValue([]) } },
+        strictEmptyAttachmentOutboxProvider(),
       ],
     });
 
@@ -1081,6 +1097,7 @@ describe('DisasterBackupService', () => {
         { provide: SupabaseClientService, useValue: { isConfigured: false, client: vi.fn(() => null) } },
         { provide: ExternalSourceLinkService, useValue: { ensureLoaded: vi.fn(), activeLinksForTask: vi.fn(() => []) } },
         { provide: ExternalSourceCacheService, useValue: { loadPendingLinks: vi.fn().mockResolvedValue([]) } },
+        strictEmptyAttachmentOutboxProvider(),
       ],
     });
     const digest = vi.spyOn(globalThis.crypto.subtle, 'digest');
@@ -1119,6 +1136,7 @@ describe('DisasterBackupService', () => {
         { provide: SupabaseClientService, useValue: { isConfigured: true, client: vi.fn(() => client) } },
         { provide: ExternalSourceLinkService, useValue: { ensureLoaded: vi.fn().mockResolvedValue(undefined), activeLinksForTask: vi.fn(() => []) } },
         { provide: ExternalSourceCacheService, useValue: { loadPendingLinks: vi.fn().mockResolvedValue([]) } },
+        strictEmptyAttachmentOutboxProvider(),
       ],
     });
 
@@ -1209,6 +1227,7 @@ describe('DisasterBackupService', () => {
         { provide: SupabaseClientService, useValue: { isConfigured: false, client: vi.fn() } },
         { provide: ExternalSourceLinkService, useValue: { ensureLoaded: vi.fn().mockResolvedValue(undefined), activeLinksForTask: vi.fn(() => []) } },
         { provide: ExternalSourceCacheService, useValue: { loadPendingLinks: vi.fn().mockResolvedValue([]) } },
+        strictEmptyAttachmentOutboxProvider(),
       ],
     });
 

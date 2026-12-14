@@ -64,13 +64,30 @@ function expectEvidenceFailure(
   );
 }
 
+function isOwnedTempRoot(root: string): boolean {
+  const tempDir = path.resolve(os.tmpdir());
+  const resolved = path.resolve(root);
+  return resolved.startsWith(`${tempDir}${path.sep}`)
+    && path.basename(resolved).startsWith('nanoflow-artifact-trend-');
+}
+
 describe('check-artifact-trends', () => {
-  afterEach(() => {
-    while (tempRoots.length > 0) {
-      const root = tempRoots.pop();
-      if (root) fs.rmSync(root, { recursive: true, force: true });
+  afterEach(async () => {
+    const roots = tempRoots.splice(0);
+    for (const root of roots) {
+      if (!isOwnedTempRoot(root)) continue;
+      try {
+        await fs.promises.rm(root, {
+          recursive: true,
+          force: true,
+          maxRetries: 3,
+          retryDelay: 25,
+        });
+      } catch {
+        // Cleanup is best effort; never widen or delete outside the owned temp root.
+      }
     }
-  });
+  }, 5_000);
 
   it('fails fast when a byte-sized deploy artifact metric grows by more than 30 percent', () => {
     const root = tempRoot();

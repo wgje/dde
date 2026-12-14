@@ -619,7 +619,7 @@ describe('RetryQueueService', () => {
     );
   });
 
-  it('persistNow 写入 IndexedDB 合并已有项时应按 owner/type/entity 去重，避免同一实体重复重放', async () => {
+  it('persistNow 对同 entity 不同 queue identity 应 fail closed，并保留当前内存与旧存储证据', async () => {
     saveToStorageSpy.mockRestore();
     const task = createTask('retry-idb-duplicate-entity');
     const staleStoredItem: RetryQueueItem = {
@@ -677,19 +677,14 @@ describe('RetryQueueService', () => {
     getAllRequest.onsuccess?.();
     transaction.oncomplete?.();
 
-    await expect(persisted).resolves.toBe(true);
-    const matchingItems = Array.from(persistedItems.values()).filter(item => item.data.id === task.id);
-    expect(matchingItems).toEqual([
-      expect.objectContaining({
-        id: currentItem?.id,
-        operation: 'upsert',
-        projectId: 'p-idb-duplicate-new',
-        operationId: currentItem?.operationId,
-      }),
+    await expect(persisted).rejects.toThrow(/storage identity conflict/);
+    expect(service.getItems()).toEqual([
+      expect.objectContaining({ id: currentItem?.id, operationId: currentItem?.operationId }),
     ]);
+    expect(Array.from(persistedItems.values())).toEqual([staleStoredItem]);
   });
 
-  it('persistNow 写入 IndexedDB 合并同实体项时应优先当前内存队列，避免旧存储项覆盖最新本地操作', async () => {
+  it('persistNow 不得让旧存储 winner 覆盖不同 queue identity 的当前操作', async () => {
     saveToStorageSpy.mockRestore();
     const task = createTask('retry-idb-current-wins-over-stored-created-at');
     const staleStoredItem: RetryQueueItem = {
@@ -747,19 +742,14 @@ describe('RetryQueueService', () => {
     getAllRequest.onsuccess?.();
     transaction.oncomplete?.();
 
-    await expect(persisted).resolves.toBe(true);
-    const matchingItems = Array.from(persistedItems.values()).filter(item => item.data.id === task.id);
-    expect(matchingItems).toEqual([
-      expect.objectContaining({
-        id: currentItem?.id,
-        operation: 'upsert',
-        projectId: 'p-idb-current-wins-new',
-        operationId: currentItem?.operationId,
-      }),
+    await expect(persisted).rejects.toThrow(/storage identity conflict/);
+    expect(service.getItems()).toEqual([
+      expect.objectContaining({ id: currentItem?.id, operationId: currentItem?.operationId }),
     ]);
+    expect(Array.from(persistedItems.values())).toEqual([staleStoredItem]);
   });
 
-  it('旧实例延后 persistNow 不应覆盖 IndexedDB 中同实体的更新业务快照', async () => {
+  it('旧实例延后 persistNow 遇到同 entity 不同 queue identity 时应 fail closed 并保留两份证据', async () => {
     saveToStorageSpy.mockRestore();
     const staleTask = {
       ...createTask('retry-idb-stale-writer'),
@@ -817,7 +807,7 @@ describe('RetryQueueService', () => {
     getAllRequest.onsuccess?.();
     transaction.oncomplete?.();
 
-    await expect(persisted).resolves.toBe(true);
+    await expect(persisted).rejects.toThrow(/storage identity conflict/);
     const matchingItems = Array.from(persistedItems.values())
       .filter(item => item.data.id === staleTask.id);
     expect(matchingItems).toHaveLength(1);
@@ -825,7 +815,9 @@ describe('RetryQueueService', () => {
       id: storedNewerItem.id,
       data: expect.objectContaining({ title: 'Stored newer task' }),
     }));
-    expect(matchingItems[0]?.operationId).not.toBe(staleCurrentItem.operationId);
+    expect(service.getItems()).toEqual([
+      expect.objectContaining({ id: staleCurrentItem.id, operationId: staleCurrentItem.operationId }),
+    ]);
   });
 
   registerRetryQueueBackupRestoreSpecs(getBackupRestoreSpecContext);

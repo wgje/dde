@@ -139,4 +139,44 @@ class NanoflowWidgetOwnerContractTest {
       ),
     )
   }
+
+  @Test fun `bootstrap launch uses the web origin owner parameter and bypasses the shell worker`() {
+    val context = WidgetBridgeContext(
+      installationId = installation,
+      deviceId = device,
+      deviceSecret = "secret",
+      clientVersion = "1",
+      instanceId = instance,
+      hostInstanceId = "42",
+      bootstrapNonce = nonce,
+      sizeBucket = "medium",
+      pendingPushToken = null,
+      bootstrapPhase = NanoflowBootstrapContract.PHASE_REGISTER,
+      originOwnerUserId = owner,
+      bootstrapTicket = "v1." + "A".repeat(16) + "." + "B".repeat(22),
+      bootstrapTicketId = "00000000-0000-4000-8000-000000000099",
+    )
+    val launchUri = NanoflowBootstrapContract.buildLaunchUri(
+      NanoFlowEntrySource.TWA,
+      NanoFlowLaunchIntent.OPEN_WORKSPACE,
+      context,
+    )
+
+    assertTrue("ngsw-bypass" in launchUri.queryParameterNames)
+    val fragment = assertNotNull(launchUri.encodedFragment)
+    assertTrue(fragment.contains("widgetOriginOwnerUserId=$owner"))
+    assertFalse(fragment.contains("widgetOwnerUserId=$owner"))
+    assertFalse(fragment.contains("ngsw-bypass"))
+  }
+
+  @Test fun `ordinary workspace launch does not bypass the service worker`() {
+    val launchUri = NanoflowBootstrapContract.buildLaunchUri(
+      NanoFlowEntrySource.TWA,
+      NanoFlowLaunchIntent.OPEN_WORKSPACE,
+      bridgeContext = null,
+    )
+
+    assertFalse("ngsw-bypass" in launchUri.queryParameterNames)
+  }
+
 }

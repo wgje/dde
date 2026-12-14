@@ -26,12 +26,29 @@ const DEVICE_TOKEN_HASH = 'c'.repeat(64);
 type Handler = (request: Request) => Promise<Response>;
 type Row = Record<string, unknown>;
 type RpcCall = { name: string; args: Row | undefined };
+type RpcResult = { data: unknown; error: { message: string } | null };
 type FakeOptions = {
   devices?: Row[];
-  inspect?: { data: unknown; error: { message: string } | null };
-  context?: { data: unknown; error: { message: string } | null };
-  apply?: { data: unknown; error: { message: string } | null };
+  inspect?: RpcResult;
+  context?: RpcResult;
+  apply?: RpcResult;
+  rateLimit?: (scopeType: string, args: Row | undefined) => RpcResult | Promise<RpcResult>;
+  onDeviceLookup?: () => void;
+  deviceLookupGate?: Promise<void>;
 };
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(next => { resolve = next; });
+  return { promise, resolve };
+}
+
+function rateLimitResult(allowed: boolean, retryAfterSeconds = 0): RpcResult {
+  return {
+    data: { allowed, retry_after_seconds: retryAfterSeconds, remaining_calls: allowed ? 9 : 0 },
+    error: null,
+  };
+}
 
 function readSource(relativePath: string): string {
   return fs.readFileSync(path.join(process.cwd(), relativePath), 'utf8');
@@ -96,6 +113,10 @@ function createFake(options: FakeOptions = {}) {
         return api;
       },
       maybeSingle: async () => {
+        if (table === 'widget_devices') {
+          options.onDeviceLookup?.();
+          await options.deviceLookupGate;
+        }
         const row = (tables[table] ?? []).find(candidate => (
           filters.every(([key, value]) => candidate[key] === value)
         ));
@@ -114,7 +135,8 @@ function createFake(options: FakeOptions = {}) {
   const rpc = vi.fn(async (name: string, args?: Row) => {
     calls.push({ name, args });
     if (name === 'consume_widget_rate_limit') {
-      return { data: { allowed: true, retry_after_seconds: 0, remaining_calls: 9 }, error: null };
+      const scopeType = String(args?.['p_scope_type'] ?? '');
+      return options.rateLimit?.(scopeType, args) ?? rateLimitResult(true);
     }
     if (name === 'inspect_widget_bootstrap_ticket') {
       return options.inspect ?? { data: { ok: true, consumed: false }, error: null };
@@ -474,6 +496,93 @@ describe('widget-bootstrap-ticket Edge contract', () => {
     const bad = await handler(request(issueBody({ deviceSecret: 'wrong-widget-secret-value' })));
     expect(bad.status).toBe(409);
     expect((await bad.json() as Row)['code']).toBe('WIDGET_DEVICE_IDENTITY_CONFLICT');
+  });
+
+  it('rejects an IP rate limit before touching device quota or lookup', async () => {
+    let lookupCalls = 0;
+    const fake = createFake({
+      rateLimit: scopeType => rateLimitResult(scopeType !== 'ip', scopeType === 'ip' ? 17 : 0),
+      onDeviceLookup: () => { lookupCalls += 1; },
+    });
+    const response = await loadHandler(fake)(request(issueBody()));
+    expect(response.status).toBe(429);
+    expect((await response.json() as Row)['code']).toBe('RATE_LIMITED');
+    const scopes = fake.calls
+      .filter(call => call.name === 'consume_widget_rate_limit')
+      .map(call => call.args?.['p_scope_type']);
+    expect(scopes).toEqual(['ip']);
+    expect(lookupCalls).toBe(0);
+  });
+
+  it('starts device lookup while the device rate limiter is still pending', async () => {
+    const deviceRate = deferred<RpcResult>();
+    let lookupStarted = false;
+    const fake = createFake({
+      rateLimit: scopeType => scopeType === 'device'
+        ? deviceRate.promise
+        : rateLimitResult(true),
+      onDeviceLookup: () => { lookupStarted = true; },
+    });
+    const responsePromise = loadHandler(fake)(request(issueBody()));
+    await vi.waitFor(() => expect(lookupStarted).toBe(true));
+    deviceRate.resolve(rateLimitResult(true));
+    const response = await responsePromise;
+    expect(response.status).toBe(200);
+    expect((await response.json() as Row)['ok']).toBe(true);
+  });
+
+  it('prioritizes device rate rejection over a concurrent lookup conflict', async () => {
+    let lookupCalls = 0;
+    const fake = createFake({
+      devices: [
+        { ...knownDevice(), installation_id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' },
+        { ...knownDevice(), id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' },
+      ],
+      rateLimit: scopeType => rateLimitResult(scopeType !== 'device', scopeType === 'device' ? 23 : 0),
+      onDeviceLookup: () => { lookupCalls += 1; },
+    });
+    const response = await loadHandler(fake)(request(issueBody()));
+    expect(response.status).toBe(429);
+    expect((await response.json() as Row)['code']).toBe('RATE_LIMITED');
+    expect(lookupCalls).toBe(2);
+  });
+
+  it('returns device rate rejection without waiting for a stalled lookup', async () => {
+    const lookupGate = deferred<void>();
+    const fake = createFake({
+      rateLimit: scopeType => rateLimitResult(scopeType !== 'device', 23),
+      deviceLookupGate: lookupGate.promise,
+    });
+    try {
+      const response = await Promise.race([
+        loadHandler(fake)(request(issueBody())),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('rate response blocked by lookup')), 250)),
+      ]);
+      expect(response.status).toBe(429);
+      expect((await response.json() as Row)['code']).toBe('RATE_LIMITED');
+    } finally {
+      lookupGate.resolve();
+    }
+  });
+
+  it('contains a lookup conflict without an unhandled rejection', async () => {
+    const unhandled = vi.fn();
+    process.on('unhandledRejection', unhandled);
+    try {
+      const fake = createFake({
+        devices: [
+          { ...knownDevice(), installation_id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' },
+          { ...knownDevice(), id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' },
+        ],
+      });
+      const response = await loadHandler(fake)(request(issueBody()));
+      expect(response.status).toBe(409);
+      expect((await response.json() as Row)['code']).toBe('WIDGET_DEVICE_IDENTITY_CONFLICT');
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(unhandled).not.toHaveBeenCalled();
+    } finally {
+      process.off('unhandledRejection', unhandled);
+    }
   });
 
   it('rejects an installation/device namespace conflict before ticket issuance', async () => {

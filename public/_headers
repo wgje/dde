@@ -8,6 +8,11 @@
   Referrer-Policy: strict-origin-when-cross-origin
   ! Link
 
+# 独立只读恢复证据入口：禁止被嵌入，禁止缓存
+/recovery-evidence.html
+  X-Frame-Options: DENY
+  Cache-Control: no-store
+
 # Freshness 关键路径：必须 no-store，禁止边缘/浏览器缓存
 /
   Cache-Control: no-store, no-cache, must-revalidate

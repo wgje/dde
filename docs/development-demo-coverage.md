@@ -249,3 +249,11 @@ the real SIGNED_IN-before-signIn-result race and stale-owner safety.
 - Batch deletion modal keyboard/close result: `flow-controls/batch-delete` and `flow-controls/batch-delete-result` use a real modal with a memory-only dismissal result; direct result does not perform a deletion.
 
 - Text association selection: `task-tree/connections` mounts two same-target rows. `task-tree/connections-located` opens directly on the memory-only result.
+## 2026-12-14 独立只读恢复证据入口（非 Angular）
+
+- 入口：`/recovery-evidence.html?ngsw-bypass`。它是不经过 `index.html`、`main.ts`、Angular Workspace、AuthService、RetryQueueService、SimpleSyncService 或 Service Worker 注册的独立静态页。
+- 预览：`/recovery-evidence.html?preview=fixture&state=before` 与 `/recovery-evidence.html?preview=fixture&state=result`。两个状态都使用真实 DOM renderer 与纯合成数据；零 auth、零 fetch、零 storage 读取、零 raw reader 调用；result 只展示，不下载。
+- 例外原因：该入口必须保持非 Angular 才能证明“不加载业务 bootstrap”。它无法挂到 `/#/dev-preview/` 的真实组件 fixture 中；standalone fixture 就是真实 DOM 入口的合成数据状态。
+- 验收范围：入口合约、zero business storage writes、no SW registration、no replay、foreign owner isolation、auth timeout、显式下载和 Blob URL cleanup 均由 `src/recovery-evidence/*.spec.ts` 与 `src/tests/recovery-evidence-entry-contract.spec.ts` 覆盖。
+- 边界：raw evidence 是 `restorable:false`、`selection:'none'` 的 inspect-only 文件；不选 winner、不合并两侧、不写回队列。partial/覆盖不完整会显式标注，不能当作完整恢复包。
+- CSP/适配：viewport 允许用户缩放；CSP 的 `style-src 'unsafe-inline'` 仅服务于入口自身注入的样式，没有内联脚本。

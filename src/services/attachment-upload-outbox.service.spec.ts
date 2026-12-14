@@ -1,5 +1,5 @@
 import { Injector } from '@angular/core';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AttachmentUploadOutboxService } from './attachment-upload-outbox.service';
 import { LocalBackupUiRestoreWriterQuiescenceService } from './local-backup-ui-restore-writer-quiescence.service';
 import { LocalBackupUiRestoreWriterPausedError } from './local-backup-ui-restore-writer-quiescence-tracker';
@@ -24,6 +24,30 @@ function findFirstByteMismatch(left: Uint8Array, right: Uint8Array): number {
     }
   }
   return left.byteLength === right.byteLength ? -1 : limit;
+}
+
+function fallbackKey(ownerUserId: string, blobKey: string, operationId: string): string {
+  const storageKey = `v2:${JSON.stringify([ownerUserId, blobKey, operationId])}`;
+  return `nanoflow.attachment-upload-outbox.v2.${encodeURIComponent(storageKey)}`;
+}
+
+function putRawOutboxRecord(storageKey: string, record: unknown): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open('nanoflow-attachment-upload-outbox');
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains('pending-uploads')) {
+        request.result.createObjectStore('pending-uploads');
+      }
+    };
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      const db = request.result;
+      const transaction = db.transaction('pending-uploads', 'readwrite');
+      transaction.objectStore('pending-uploads').put(record, storageKey);
+      transaction.oncomplete = () => { db.close(); resolve(); };
+      transaction.onerror = () => { db.close(); reject(transaction.error); };
+    };
+  });
 }
 
 describe('AttachmentUploadOutboxService', () => {
@@ -120,6 +144,128 @@ describe('AttachmentUploadOutboxService', () => {
 
     await expect(listForOwner.call(service, 'owner-b')).resolves.toEqual([]);
     expect(localStorage.getItem('nanoflow.attachment-upload-outbox.legacy-blob')).toBeNull();
+  });
+
+  it('default list treats an IndexedDB enumeration failure as empty', async () => {
+    const getAllKeys = vi.spyOn(IDBObjectStore.prototype, 'getAllKeys').mockImplementation(() => {
+      throw new Error('idb enumeration failed');
+    });
+    try {
+      await expect(service.listPendingUploads(ownerUserId)).resolves.toEqual([]);
+    } finally {
+      getAllKeys.mockRestore();
+    }
+  });
+
+  it('strict export snapshot fails closed on ownerless evidence without cleanup', async () => {
+    const storageKey = 'nanoflow.attachment-upload-outbox.legacy-strict';
+    const raw = {
+      attachmentId: 'legacy-strict-attachment',
+      blobKey: 'legacy-strict',
+      fileName: 'legacy.txt',
+      mimeType: 'text/plain',
+      size: 6,
+      createdAt: '2026-06-15T00:00:00.000Z',
+      blobBase64: 'bGVnYWN5',
+    };
+    localStorage.setItem(storageKey, JSON.stringify(raw));
+
+    await expect(service.snapshotPendingUploadsForExport(ownerUserId)).rejects.toMatchObject({
+      code: 'ownerless-record',
+    });
+    expect(localStorage.getItem(storageKey)).toBe(JSON.stringify(raw));
+  });
+
+  it('strict export snapshot fails on IndexedDB enumeration failure', async () => {
+    const getAllKeys = vi.spyOn(IDBObjectStore.prototype, 'getAllKeys').mockImplementation(() => {
+      throw new Error('idb enumeration failed');
+    });
+    try {
+      await expect(service.snapshotPendingUploadsForExport(ownerUserId)).rejects.toMatchObject({
+        code: 'indexeddb-read-failed',
+      });
+    } finally {
+      getAllKeys.mockRestore();
+    }
+  });
+
+  it('keeps malformed IndexedDB evidence and a valid localStorage record for the same key', async () => {
+    const blobKey = 'dual-source-broken-idb';
+    const operationId = 'attachment:create:dual-source-broken-idb';
+    const storageKey = `v2:${JSON.stringify([ownerUserId, blobKey, operationId])}`;
+    const fallbackStorageKey = fallbackKey(ownerUserId, blobKey, operationId);
+    const base = {
+      ownerUserId,
+      operationId,
+      attachmentId: 'dual-source-broken-idb',
+      blobKey,
+      fileName: 'dual.txt',
+      mimeType: 'text/plain',
+      size: 3,
+      createdAt: '2026-06-15T00:00:00.000Z',
+    };
+    await putRawOutboxRecord(storageKey, { ...base, blobBytes: 'not-an-array-buffer' });
+    localStorage.setItem(fallbackStorageKey, JSON.stringify({ ...base, blobBase64: 'bHM=' }));
+
+    const snapshot = await service.snapshotPendingUploadsForExport(ownerUserId);
+
+    expect(snapshot.records).toHaveLength(1);
+    expect(snapshot.legacyEvidence).toEqual([
+      expect.objectContaining({ storage: 'IndexedDB', storageKey, ownerUserId: null }),
+    ]);
+    expect(localStorage.getItem(fallbackStorageKey)).not.toBeNull();
+  });
+
+  it('fails closed when IndexedDB and localStorage payloads diverge for the same key', async () => {
+    const blobKey = 'dual-source-divergent';
+    const operationId = 'attachment:create:dual-source-divergent';
+    const base = {
+      ownerUserId,
+      operationId,
+      attachmentId: 'dual-source-divergent',
+      blobKey,
+      fileName: 'divergent.txt',
+      mimeType: 'text/plain',
+      size: 3,
+      createdAt: '2026-06-15T00:00:00.000Z',
+    };
+    await service.savePendingUpload({
+      ...base,
+      blob: new Blob(['idb'], { type: 'text/plain' }),
+    });
+    const fallbackStorageKey = fallbackKey(ownerUserId, blobKey, operationId);
+    localStorage.setItem(fallbackStorageKey, JSON.stringify({ ...base, blobBase64: 'bHM=' }));
+
+    await expect(service.snapshotPendingUploadsForExport(ownerUserId)).rejects.toMatchObject({
+      code: 'dual-source-divergence',
+    });
+    expect(localStorage.getItem(fallbackStorageKey)).not.toBeNull();
+  });
+
+  it('keeps parse-invalid local evidence out of the owner package and fails closed', async () => {
+    const storageKey = 'nanoflow.attachment-upload-outbox.v2.parse-invalid';
+    const raw = '{not-json';
+    localStorage.setItem(storageKey, raw);
+
+    await expect(service.snapshotPendingUploadsForExport(ownerUserId)).rejects.toMatchObject({
+      code: 'unattributed-record',
+    });
+    expect(localStorage.getItem(storageKey)).toBe(raw);
+  });
+
+  it('strict export snapshot fails on localStorage read failure', async () => {
+    const storageKey = 'nanoflow.attachment-upload-outbox.legacy-localstorage-failure';
+    localStorage.setItem(storageKey, JSON.stringify({ attachmentId: 'legacy-localstorage-failure' }));
+    const getItem = vi.spyOn(localStorage, 'getItem').mockImplementation(() => {
+      throw new Error('localStorage read failed');
+    });
+    try {
+      await expect(service.snapshotPendingUploadsForExport(ownerUserId)).rejects.toMatchObject({
+        code: 'localstorage-read-failed',
+      });
+    } finally {
+      getItem.mockRestore();
+    }
   });
 
   it('keeps legacy attachment data untouched while capturing a restore pre-image', async () => {

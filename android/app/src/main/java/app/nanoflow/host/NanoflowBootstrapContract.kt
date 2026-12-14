@@ -86,6 +86,8 @@ object NanoflowBootstrapContract {
   const val PARAM_BOOTSTRAP_NONCE = "widgetBootstrapNonce"
   const val PARAM_BOOTSTRAP_PHASE = "widgetBootstrapPhase"
   const val PARAM_OWNER_USER_ID = "widgetOwnerUserId"
+  const val PARAM_ORIGIN_OWNER_USER_ID = "widgetOriginOwnerUserId"
+  const val PARAM_SERVICE_WORKER_BYPASS = "ngsw-bypass"
   const val PARAM_BOOTSTRAP_TICKET = "widgetBootstrapTicket"
   const val PARAM_BOOTSTRAP_TICKET_ID = "widgetBootstrapTicketId"
   const val PARAM_SIZE_BUCKET = "widgetSizeBucket"
@@ -132,7 +134,7 @@ object NanoflowBootstrapContract {
         params[PARAM_BOOTSTRAP_PHASE] = bridgeContext.bootstrapPhase
       }
       if (!bridgeContext.originOwnerUserId.isNullOrBlank()) {
-        params[PARAM_OWNER_USER_ID] = bridgeContext.originOwnerUserId
+        params[PARAM_ORIGIN_OWNER_USER_ID] = bridgeContext.originOwnerUserId
       }
     }
 
@@ -140,9 +142,14 @@ object NanoflowBootstrapContract {
       "$key=${Uri.encode(value)}"
     }
 
-    return Uri.parse(BuildConfig.NANOFLOW_WEB_ORIGIN)
+    val builder = Uri.parse(BuildConfig.NANOFLOW_WEB_ORIGIN)
       .buildUpon()
       .appendQueryParameter(PARAM_TOP_LEVEL_CACHE_BUST, System.currentTimeMillis().toString())
+    if (bridgeContext != null) {
+      // Only ticket bootstrap bypasses the shell worker. Ordinary offline launches keep their cache path.
+      builder.appendQueryParameter(PARAM_SERVICE_WORKER_BYPASS, "")
+    }
+    return builder
       .encodedFragment("${resolveHashRoutePath(routeUrl)}?$query")
       .build()
   }

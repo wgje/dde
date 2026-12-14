@@ -8,24 +8,38 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.*
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.Connection
+import okhttp3.EventListener
+import okhttp3.Handshake
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.ResponseBody
 import okio.Buffer
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.ConnectException
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 private const val TICKET_PATH = "/functions/v1/widget-bootstrap-ticket"
-private const val TOTAL_TIMEOUT_MS = 1_800L
-private const val CONNECT_TIMEOUT_MS = 750L
-private const val IO_TIMEOUT_MS = 750L
+private const val TOTAL_TIMEOUT_MS = 12_000L
+// Keep the transport deadline below the outer coroutine budget so its reason wins before `deadline`.
+private const val TRANSPORT_TIMEOUT_MS = 11_000L
+private const val CONNECT_TIMEOUT_MS = 2_000L
+private const val READ_TIMEOUT_MS = 8_000L
+private const val WRITE_TIMEOUT_MS = 1_000L
 private const val MAX_REQUEST_BYTES = 16_384
 private const val MAX_RESPONSE_BYTES = 16_384
 private const val MAX_CACHE_ENTRIES = 64
@@ -35,26 +49,112 @@ private const val TICKET_TTL_MS = 300_000L
 private const val MAX_SERVER_CLOCK_SKEW_MS = 15_000L
 private const val JSON_CONTENT_TYPE = "application/json; charset=utf-8"
 
+/**
+ * Stable, body-free failure reasons. They are safe to log: no response body, secret or user data.
+ */
+internal const val TICKET_REASON_UNAVAILABLE = "unavailable"
+internal const val TICKET_REASON_DEADLINE = "deadline"
+internal const val TICKET_REASON_STALE = "stale"
+internal const val TICKET_REASON_ENDPOINT = "endpoint"
+internal const val TICKET_REASON_REQUEST_TOO_LARGE = "request-too-large"
+internal const val TICKET_REASON_RESPONSE_TOO_LARGE = "response-too-large"
+internal const val TICKET_REASON_RESPONSE_SHAPE = "response-shape"
+internal const val TICKET_REASON_RESPONSE_PROTOCOL = "response-protocol"
+internal const val TICKET_REASON_RESPONSE_IDENTITY = "response-identity"
+internal const val TICKET_REASON_RESPONSE_EXPIRY = "response-expiry"
+internal const val TICKET_REASON_RESPONSE_TICKET = "response-ticket"
+internal const val TICKET_REASON_DNS = "dns"
+internal const val TICKET_REASON_TLS = "tls"
+internal const val TICKET_REASON_CONNECT = "connect"
+internal const val TICKET_REASON_READ = "read"
+internal const val TICKET_REASON_TIMEOUT = "timeout"
+internal const val TICKET_REASON_TRANSPORT = "transport"
+
 private data class ScopeKey(val installationId: String, val deviceId: String, val hostInstanceId: String)
 
-/** No raw transport/error body is exposed to telemetry or UI. */
-internal class NanoflowWidgetBootstrapTicketUnavailable : IllegalStateException("Widget bootstrap ticket unavailable")
+/** No raw transport/error body is exposed to telemetry or UI; only a stable reason is carried. */
+internal class NanoflowWidgetBootstrapTicketUnavailable(
+  internal val reason: String = TICKET_REASON_UNAVAILABLE,
+) : IllegalStateException("Widget bootstrap ticket unavailable: $reason")
+
+/** Maps a non-2xx status to a body-free reason; the response body is never read or logged. */
+internal fun ticketHttpStatusReason(status: Int): String = "http-$status"
+
+/** Classifies transport failures without exposing messages that may contain host or proxy details. */
+internal fun classifyTicketTransportFailure(error: IOException): String = when {
+  error is UnknownHostException -> TICKET_REASON_DNS
+  error is SSLException -> TICKET_REASON_TLS
+  error is SocketTimeoutException ->
+    if (error.message?.contains("connect", ignoreCase = true) == true) TICKET_REASON_CONNECT
+    else TICKET_REASON_READ
+  error is ConnectException -> TICKET_REASON_CONNECT
+  error is InterruptedIOException ->
+    if (error.message?.contains("connect", ignoreCase = true) == true) TICKET_REASON_CONNECT
+    else TICKET_REASON_TIMEOUT
+  else -> TICKET_REASON_TRANSPORT
+}
+
+/** Emits only fixed, body-free transport stage names with monotonic elapsed time and protocol. */
+internal fun emitTicketTransportStage(stage: String, elapsedMs: Long, protocol: String?) {
+  val fields = buildMap<String, Any> {
+    put("stage", stage)
+    put("elapsedMs", elapsedMs.coerceAtLeast(0L))
+    protocol?.takeIf { it.isNotBlank() }?.let { put("protocol", it.lowercase()) }
+  }
+  NanoflowWidgetTelemetry.info(event = "widget_ticket_transport_stage", fields = fields)
+}
+
+/** One listener per call; never reads or records URL, address, headers, body or credentials. */
+private class TicketTransportStageListener(
+  private val reportStage: (String, Long, String?) -> Unit,
+) : EventListener() {
+  private var startedAtNanos: Long? = null
+
+  private fun report(stage: String, protocol: Protocol? = null) {
+    val startedAt = startedAtNanos ?: return
+    val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt).coerceAtLeast(0L)
+    runCatching { reportStage(stage, elapsedMs, protocol?.toString()?.lowercase()) }
+  }
+
+  override fun callStart(call: Call) {
+    startedAtNanos = System.nanoTime()
+    runCatching { reportStage("callStart", 0L, null) }
+  }
+
+  override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) = report("connectStart")
+  override fun secureConnectStart(call: Call) = report("secureConnectStart")
+  override fun secureConnectEnd(call: Call, handshake: Handshake?) = report("secureConnectEnd")
+  override fun connectionAcquired(call: Call, connection: Connection) = report("connectionAcquired", connection.protocol())
+  override fun requestHeadersEnd(call: Call, request: Request) = report("requestHeadersEnd")
+  override fun responseHeadersStart(call: Call) = report("responseHeadersStart")
+  override fun responseHeadersEnd(call: Call, response: Response) = report("responseHeadersEnd", response.protocol)
+  override fun responseBodyStart(call: Call) = report("responseBodyStart")
+  override fun responseBodyEnd(call: Call, byteCount: Long) = report("responseBodyEnd")
+  override fun callEnd(call: Call) = report("callEnd")
+  override fun callFailed(call: Call, ioe: IOException) = report("callFailed")
+}
 
 /** One transport policy for production and tests; tests may only add a trusted TLS socket factory. */
-internal fun newTicketHttpClientBuilder(): OkHttpClient.Builder = OkHttpClient.Builder()
-  .callTimeout(TOTAL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+internal fun newTicketHttpClientBuilder(
+  reportStage: (String, Long, String?) -> Unit = ::emitTicketTransportStage,
+): OkHttpClient.Builder = OkHttpClient.Builder()
+  .callTimeout(TRANSPORT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
   .connectTimeout(CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-  .readTimeout(IO_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-  .writeTimeout(IO_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+  .readTimeout(READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+  .writeTimeout(WRITE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
   .retryOnConnectionFailure(false)
   .followRedirects(false)
   .followSslRedirects(false)
+  .eventListenerFactory(object : EventListener.Factory {
+    override fun create(call: Call): EventListener = TicketTransportStageListener(reportStage)
+  })
 
 /** Only explicit widget bootstrap uses HTTPS; normal launcher/offline Text paths never call this. */
 internal class NanoflowWidgetBootstrapTickets(
   private val now: () -> Long = System::currentTimeMillis,
   private val endpoint: String = defaultTicketEndpoint(),
   private val client: OkHttpClient = sharedTicketHttpClient,
+  private val totalTimeoutMs: Long = TOTAL_TIMEOUT_MS,
   private val send: suspend (String) -> String = { body -> postTicketRequest(body, endpoint, client) },
 ) {
   private data class Cached(val scope: WidgetBridgeContext, val id: String, val opaque: String, val expiresAt: Long)
@@ -69,12 +169,12 @@ internal class NanoflowWidgetBootstrapTickets(
   private val gateLock = Any()
 
   suspend fun attach(scope: WidgetBridgeContext, isCurrent: suspend () -> Boolean): WidgetBridgeContext =
-    withTimeoutOrNull(TOTAL_TIMEOUT_MS) { attachWithinDeadline(scope, isCurrent) }
-      ?: throw NanoflowWidgetBootstrapTicketUnavailable()
+    withTimeoutOrNull(totalTimeoutMs) { attachWithinDeadline(scope, isCurrent) }
+      ?: throw NanoflowWidgetBootstrapTicketUnavailable(TICKET_REASON_DEADLINE)
 
   private suspend fun attachWithinDeadline(scope: WidgetBridgeContext, isCurrent: suspend () -> Boolean): WidgetBridgeContext =
     withHostGate(scope) {
-      if (!isCurrent()) throw NanoflowWidgetBootstrapTicketUnavailable()
+      if (!isCurrent()) throw NanoflowWidgetBootstrapTicketUnavailable(TICKET_REASON_STALE)
       val key = scope.key()
       val cached = synchronized(cacheLock) {
         cache[key]?.takeIf { it.scope == scope && it.expiresAt > now() + RENEWAL_MARGIN_MS }
@@ -85,10 +185,12 @@ internal class NanoflowWidgetBootstrapTickets(
         validateResponse(response, scope, id)
       } catch (cancelled: CancellationException) {
         throw cancelled
+      } catch (unavailable: NanoflowWidgetBootstrapTicketUnavailable) {
+        throw unavailable
       } catch (_: Exception) {
-        throw NanoflowWidgetBootstrapTicketUnavailable()
+        throw NanoflowWidgetBootstrapTicketUnavailable(TICKET_REASON_RESPONSE_SHAPE)
       }
-      if (!isCurrent()) throw NanoflowWidgetBootstrapTicketUnavailable()
+      if (!isCurrent()) throw NanoflowWidgetBootstrapTicketUnavailable(TICKET_REASON_STALE)
       synchronized(cacheLock) {
         val at = now()
         cache.entries.removeAll { it.value.expiresAt <= at }
@@ -119,16 +221,25 @@ internal class NanoflowWidgetBootstrapTickets(
 
   private fun validateResponse(row: JsonObject, scope: WidgetBridgeContext, id: String): Cached {
     fun field(name: String) = row[name]?.jsonPrimitive?.contentOrNull
-    val opaque = field("ticket") ?: throw NanoflowWidgetBootstrapTicketUnavailable()
-    val expiry = row["expiresAtMs"]?.jsonPrimitive?.longOrNull ?: throw NanoflowWidgetBootstrapTicketUnavailable()
+    val opaque = field("ticket") ?: throw NanoflowWidgetBootstrapTicketUnavailable(TICKET_REASON_RESPONSE_TICKET)
+    val expiry = row["expiresAtMs"]?.jsonPrimitive?.longOrNull
+      ?: throw NanoflowWidgetBootstrapTicketUnavailable(TICKET_REASON_RESPONSE_EXPIRY)
     val at = now()
-    if (row["ok"]?.jsonPrimitive?.booleanOrNull != true || row["protocolVersion"]?.jsonPrimitive?.intOrNull != PROTOCOL_VERSION ||
-      field("ticketId") != id || field("phase") != scope.bootstrapPhase || field("deviceId") != scope.deviceId ||
+    if (row["ok"]?.jsonPrimitive?.booleanOrNull != true ||
+      row["protocolVersion"]?.jsonPrimitive?.intOrNull != PROTOCOL_VERSION) {
+      throw NanoflowWidgetBootstrapTicketUnavailable(TICKET_REASON_RESPONSE_PROTOCOL)
+    }
+    if (field("ticketId") != id || field("phase") != scope.bootstrapPhase || field("deviceId") != scope.deviceId ||
       field("installationId") != scope.installationId || field("hostInstanceId") != scope.hostInstanceId ||
       field("bootstrapNonce") != scope.bootstrapNonce || field("instanceId") != scope.instanceId ||
-      field("originOwnerUserId") != scope.originOwnerUserId || expiry <= at + RENEWAL_MARGIN_MS ||
-      expiry > at + TICKET_TTL_MS + MAX_SERVER_CLOCK_SKEW_MS || !ticketShape.matches(opaque)) {
-      throw NanoflowWidgetBootstrapTicketUnavailable()
+      field("originOwnerUserId") != scope.originOwnerUserId) {
+      throw NanoflowWidgetBootstrapTicketUnavailable(TICKET_REASON_RESPONSE_IDENTITY)
+    }
+    if (expiry <= at + RENEWAL_MARGIN_MS || expiry > at + TICKET_TTL_MS + MAX_SERVER_CLOCK_SKEW_MS) {
+      throw NanoflowWidgetBootstrapTicketUnavailable(TICKET_REASON_RESPONSE_EXPIRY)
+    }
+    if (!ticketShape.matches(opaque)) {
+      throw NanoflowWidgetBootstrapTicketUnavailable(TICKET_REASON_RESPONSE_TICKET)
     }
     // Server enforces exact TTL; tolerate small device clock skew without extending local reuse.
     return Cached(scope, id, opaque, minOf(expiry, at + TICKET_TTL_MS))
@@ -158,11 +269,14 @@ private fun defaultTicketEndpoint(): String =
 /** Pinned origin, no redirects, bounded request/response and call/connect/read/write waits. Never sends a user token. */
 private suspend fun postTicketRequest(body: String, endpoint: String, client: OkHttpClient): String {
   val bytes = body.toByteArray(Charsets.UTF_8)
-  if (bytes.size > MAX_REQUEST_BYTES) throw NanoflowWidgetBootstrapTicketUnavailable()
-  val target = endpoint.toHttpUrlOrNull() ?: throw NanoflowWidgetBootstrapTicketUnavailable()
+  if (bytes.size > MAX_REQUEST_BYTES) {
+    throw NanoflowWidgetBootstrapTicketUnavailable(TICKET_REASON_REQUEST_TOO_LARGE)
+  }
+  val target = endpoint.toHttpUrlOrNull()
+    ?: throw NanoflowWidgetBootstrapTicketUnavailable(TICKET_REASON_ENDPOINT)
   if (!target.isHttps || target.username.isNotEmpty() || target.password.isNotEmpty() ||
     target.query != null || target.fragment != null || target.encodedPath != TICKET_PATH) {
-    throw NanoflowWidgetBootstrapTicketUnavailable()
+    throw NanoflowWidgetBootstrapTicketUnavailable(TICKET_REASON_ENDPOINT)
   }
   val request = Request.Builder()
     .url(target)
@@ -176,25 +290,31 @@ private suspend fun Call.awaitTicketResponse(): String = suspendCancellableCorou
   continuation.invokeOnCancellation { cancel() }
   enqueue(object : Callback {
     override fun onFailure(call: Call, error: IOException) {
-      continuation.failTicket()
+      continuation.failTicket(classifyTicketTransportFailure(error))
     }
 
     override fun onResponse(call: Call, response: Response) {
       response.use { received ->
         if (!continuation.isActive) return@use
         if (!received.isSuccessful) {
-          continuation.failTicket()
+          continuation.failTicket(ticketHttpStatusReason(received.code))
           return@use
         }
         val body = received.body
         if (body == null) {
-          continuation.failTicket()
+          continuation.failTicket(TICKET_REASON_RESPONSE_SHAPE)
           return@use
         }
         val text = try {
           body.readBoundedUtf8()
+        } catch (unavailable: NanoflowWidgetBootstrapTicketUnavailable) {
+          continuation.failTicket(unavailable.reason)
+          return@use
+        } catch (transport: IOException) {
+          continuation.failTicket(classifyTicketTransportFailure(transport))
+          return@use
         } catch (_: Exception) {
-          continuation.failTicket()
+          continuation.failTicket(TICKET_REASON_RESPONSE_SHAPE)
           return@use
         }
         continuation.succeedTicket(text)
@@ -204,7 +324,9 @@ private suspend fun Call.awaitTicketResponse(): String = suspendCancellableCorou
 }
 
 private fun ResponseBody.readBoundedUtf8(): String {
-  if (contentLength() > MAX_RESPONSE_BYTES) throw NanoflowWidgetBootstrapTicketUnavailable()
+  if (contentLength() > MAX_RESPONSE_BYTES) {
+    throw NanoflowWidgetBootstrapTicketUnavailable(TICKET_REASON_RESPONSE_TOO_LARGE)
+  }
   val source = source()
   val buffer = Buffer()
   var total = 0L
@@ -213,13 +335,15 @@ private fun ResponseBody.readBoundedUtf8(): String {
     val read = source.read(buffer, minOf(8_192L, remaining))
     if (read == -1L) break
     total += read
-    if (total > MAX_RESPONSE_BYTES) throw NanoflowWidgetBootstrapTicketUnavailable()
+    if (total > MAX_RESPONSE_BYTES) {
+      throw NanoflowWidgetBootstrapTicketUnavailable(TICKET_REASON_RESPONSE_TOO_LARGE)
+    }
   }
   return buffer.readUtf8()
 }
 
-private fun CancellableContinuation<String>.failTicket() {
-  if (isActive) resumeWithException(NanoflowWidgetBootstrapTicketUnavailable())
+private fun CancellableContinuation<String>.failTicket(reason: String) {
+  if (isActive) resumeWithException(NanoflowWidgetBootstrapTicketUnavailable(reason))
 }
 
 private fun CancellableContinuation<String>.succeedTicket(value: String) {

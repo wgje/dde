@@ -7,6 +7,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
+import android.widget.Toast
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
@@ -147,18 +148,32 @@ class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
 
     widgetLaunchCoordinator().start(
       prepare = {
-        val launchUri = NanoflowWidgetRepository(applicationContext).buildLaunchUri(
-          appWidgetId = request.appWidgetId,
-          preferredEntrySource = request.entrySource,
-          launchIntent = request.launchIntent,
-          requestedTaskIndex = request.taskIndex,
-          requestedTaskId = request.taskId,
-          gateEntryId = request.gateEntryId,
-        )
-        PreparedLaunch(request = request, uri = launchUri)
+        PreparedLaunch(request = request, uri = buildWidgetLaunchUri(applicationContext, request))
       },
       onCommit = ::commitPreparedLaunch,
-      onError = { error -> logLaunchPreparationFailed(request, error) },
+      onError = { error -> handleLaunchPreparationFailure(request, error) },
+    )
+  }
+
+  private suspend fun buildWidgetLaunchUri(context: Context, request: LaunchRequest): Uri {
+    widgetLaunchUriBuilderForTest?.let { builder ->
+      return builder(
+        context,
+        request.appWidgetId,
+        request.entrySource,
+        request.launchIntent,
+        request.taskIndex,
+        request.taskId,
+        request.gateEntryId,
+      )
+    }
+    return NanoflowWidgetRepository(context).buildLaunchUri(
+      appWidgetId = request.appWidgetId,
+      preferredEntrySource = request.entrySource,
+      launchIntent = request.launchIntent,
+      requestedTaskIndex = request.taskIndex,
+      requestedTaskId = request.taskId,
+      gateEntryId = request.gateEntryId,
     )
   }
 
@@ -256,6 +271,15 @@ class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
     )
   }
 
+  private fun handleLaunchPreparationFailure(request: LaunchRequest, error: Throwable) {
+    logLaunchPreparationFailed(request, error)
+    releaseSplashHold("launch-preparation-failed")
+    // A missing ticket must not leave an empty trampoline or pretend binding succeeded.
+    if (!isFinishing) {
+      Toast.makeText(this, R.string.nanoflow_widget_bootstrap_failed_toast, Toast.LENGTH_LONG).show()
+      finish()
+    }
+  }
   private fun logLaunchPreparationFailed(request: LaunchRequest, error: Throwable) {
     NanoflowWidgetTelemetry.warn(
       event = "widget_twa_launch_prepare_failed",
@@ -264,6 +288,7 @@ class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
         "entrySource" to request.entrySource,
         "launchIntent" to request.launchIntent,
         "errorType" to error.javaClass.simpleName,
+        "reason" to (error as? NanoflowWidgetBootstrapTicketUnavailable)?.reason,
       ),
     )
   }
@@ -338,6 +363,20 @@ class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
     private const val EXTRA_LAUNCH_INTENT = "extra.LAUNCH_INTENT"
     private const val EXTRA_ENTRY_SOURCE = "extra.ENTRY_SOURCE"
     private const val EXTRA_GATE_ENTRY_ID = "extra.GATE_ENTRY_ID"
+
+    internal var widgetLaunchUriBuilderForTest: (suspend (
+      Context,
+      Int,
+      NanoFlowEntrySource,
+      NanoFlowLaunchIntent,
+      Int,
+      String?,
+      String?,
+    ) -> Uri)? = null
+
+    internal fun resetLaunchTestState() {
+      widgetLaunchUriBuilderForTest = null
+    }
 
     fun intentForWidget(
       context: Context,

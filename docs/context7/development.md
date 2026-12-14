@@ -2,9 +2,10 @@
 title: Development and Verification
 status: canonical
 audience: ai-agent, maintainer
-last_verified: 2026-06-09
+last_verified: 2026-12-14
 source_paths:
   - package.json
+  - scripts/build-recovery-evidence-entry.cjs
   - scripts/run-test-matrix.cjs
   - vitest.config.mts
   - playwright.config.ts
@@ -34,7 +35,7 @@ Run local app:
 npm start
 ```
 
-`npm start` runs `npm run config` first, then starts Angular through `scripts/run-ng.cjs`.
+`npm start` runs `npm run config`, generates the standalone read-only recovery-evidence entry, then starts Angular through `scripts/run-ng.cjs`.
 
 ## Build Commands
 
@@ -44,7 +45,7 @@ npm run build:dev
 npm run build:strict
 ```
 
-Production build performs additional launch artifact work:
+Production build generates the standalone read-only recovery-evidence entry from `src/recovery-evidence` before Angular compilation, then performs additional launch artifact work:
 
 - generate launch HTML
 - inject modulepreload

@@ -2,7 +2,7 @@
 title: Sync and Offline Behavior
 status: canonical
 audience: ai-agent, maintainer, operator
-last_verified: 2026-06-09
+last_verified: 2026-12-14
 source_paths:
   - src/config/sync.config.ts
   - src/app/core/services/sync/
@@ -326,3 +326,14 @@ Manual release persists its CAS intent before RPC, fences reads and writes by ow
 Restore transaction finalization persists the attachment hold outcome after verified queue settlement and before deleting the restore journal or reopening writers. Startup takeover uses the stable action-queue restore identity plus the source kind/checksum to locate the original live hold; takeover run IDs are not treated as original hold IDs. Missing legacy records do not create authority. Ambiguous, malformed or mismatched evidence blocks finalization and retains the journal. A completion-evidence storage error preserves completed data for forward finalization rather than rolling the restored project back. Manual release success requires both the server receipt and a matching durable terminal receipt; identity changes redact returned server/record data.
 
 Manual verification reads the server run without resending release. A verified-holding abandoned run may be explicitly retried only after a fresh server read matches the original run, digest and object count; the local registry CAS returns it to `abandon-pending`, and a different mode or uncertain record is never re-armed. Only an original digest/mode/count matched terminal receipt with durable release intent may settle local review through revision CAS. Missing/stale/holding/identity-changed evidence never becomes release success, and a missing original digest is never adopted automatically.
+
+
+## Recovery export and RetryQueue source divergence (2026-12-14 candidate)
+
+Full recovery export reads owner-scoped RetryQueue IndexedDB and localStorage sources. The runtime keeps one current operation per entity; different queue or operation identities across persistence sources are not two actions to replay. Strict export must reject ambiguous identities and payloads rather than choose a timestamp winner. It must preserve both stored sources. This rejection does not mean the browser may clear the queue or bypass pending-write navigation protection.
+
+An explicit inspect-only evidence export is separate from the complete recovery package. It records both owner-scoped source projections, read coverage, `restorable:false`, and `selection:none`; it never merges them back into the live queue. Unattributed and foreign-owner material must not be included as current-owner data. Whole localStorage envelopes are not proven owned merely because their item array is owned. A partial read must be reported as incomplete, and an evidence download must not be described as full recovery. Raw bytes that cannot be safely attributed remain in the original local storage.
+
+Attachment upload export uses `snapshotPendingUploadsForExport` rather than the runtime tolerant list/cleanup path. It does not delete malformed records or turn IndexedDB errors into an empty outbox. Owner-proven malformed records are inspect-only evidence; unowned bytes and divergent valid sources fail closed. Reload checkpoints retain their separate compatibility contract.
+
+`saveToStorageSync()` is a synchronous beforeunload fallback and must attach the existing unresolved-IDB proof. An IDB success is not proof that a historical localStorage source can be discarded. Storage supersession requires evidence of the durable predecessor; equal entity or queue IDs alone do not prove that a different operation is safe to replace. Candidate storage fixes require regression coverage for normal refresh, concurrent writers, delayed commits, fallback recovery, and strict export. See `docs/android-widget-artemis-acceptance.md` for current device evidence; these contracts do not claim the candidate is deployed or the existing device divergence is resolved.

@@ -6,13 +6,14 @@
 
 > 本节晚于下列历史记录；旧段落的失败现场保留，不回写成通过。
 
-- 设备与工具：`a472af56`、Android 16、user 0；直接 `mobile_diagnose` 5/5 必需检查通过，helper 1.2.0/code6/protocol2 已安装、启用、可达；scrcpy 5.0.1 与 FFmpeg 可用；无进行中的 ARTEMIS 任务。
+- 设备与工具：`a472af56`、Android 16、user 0；直接 `mobile_diagnose` 5/5 必需检查通过，helper 1.2.0/code6/protocol2 已安装、启用、可达；scrcpy 5.0.1（`D:\Tools\artemis-scrcpy-5.0.1\scrcpy-win64-v5.0.1\scrcpy.exe`）与 FFmpeg 可用；无进行中的 ARTEMIS 任务。当前环境完整，无需重新安装或重新授权。
 - 历史阻断：`scrcpy` 缺失与 `INSTALL_FAILED_USER_RESTRICTED` 均为 **HISTORICAL/RESOLVED**，依据为本轮实机诊断、`scrcpy --version` 和主空间安装成功；旧段落只作历史证据。
 - 候选 APK：`app.nanoflow.twa 0.1.2 / code 3`，SHA-256 `FD3411D6039AFE0F85FB181580F8D50E1DB71C40878ECBA3433B7E4282E954B5`；已安装到 user 0，设备拉取的 `base.apk` 哈希与构建产物一致。
 - 生产 SQL：5 条选定迁移经 Supabase MCP 逐条执行成功；读回 ledger 253 行，max `20261213105529`；既有 34 个小组件实例 ID 摘要 `73e88d66…` 未变；历史 `released` 行数为 0。回执：`D:\Tools\artemis-local\selected-mcp-release-20261213\`。
 - 生产 Edge：5 个函数已部署并读回 source parity（`allEqual=true`）与鉴权 smoke（`allPassed=true`，无效请求返回 400/401，不是 503）。版本：bootstrap-ticket 1、register 12、summary 20、focus-action 12、black-box-action 12。
-- 实际创建：本轮通过 Launcher 新建 `appWidgetId=342`，系统 `dumpsys appwidget` 读回 user 0 / `app.nanoflow.twa`，既有 326–331 均保留。截图：`D:/Tools/artemis-local/widget342-created-20261213.png`；scrcpy 实际录制得到 `widget342-toolchain-recording-20261213.mp4`（H.264，1920×1280，23.954 秒）。这段静态录屏证明录制链可用，不能证明拖拽丝滑。
-- 未完成：本次修复 Web 尚未部署；新组件342的真实绑定、动作、离线补传、缩放/旋转与摘要读回仍为 **NOT_RUN**。一台平板不能证明手机布局或跨设备时延，两项保持 `UNKNOWN`。
+- 实际创建：本轮通过 Launcher 新建 `appWidgetId=342`，系统 `dumpsys appwidget` 读回 user 0 / `app.nanoflow.twa`，既有 326–331 均保留。横向拉宽已成功、内容未裁切；纵向短尺寸尝试的截图无明显变化，不能记为通过。截图：`D:/Tools/artemis-local/widget342-created-20261213.png`；scrcpy 实际录制得到 `widget342-toolchain-recording-20261213.mp4`（H.264，1920×1280，69 帧，23.954 秒）。静态录屏证明录制链可用，不能证明拖拽/回弹丝滑。
+- Web：production workflow run `49108691225` 成功；Cloudflare deployment `c16e512d-9d48-4250-9315-d7d5cc8d0a4b`，source `2568618b61e1172ba63959220bba47d024c3b00f`；实际读回 `https://nanoflow.pages.dev/version.json` 为同一 gitSha，buildTime `2026-12-13T12:34:48.806Z`，ngswHash `99fde4bc19d1fcc260fedb177b62261f62158bc289d2951e363a87e8d6756808`。
+- 未完成：新组件342两次尝试（nonce issued `12:48:01Z`、`13:03:08Z`）分别在约 1.6 秒和 1 秒后返回 `NanoflowWidgetBootstrapTicketUnavailable`，随后落到普通工作区；票据 issue/redeem、owner/nonce、原子回执、摘要 HTTP 200 和桌面内容均未读回，绑定记为 **FAILED/NOT_PASS**。动作、离线补传、纵向缩放、旋转、字体放大和摘要读回仍为 **NOT_RUN**。一台平板不能证明手机布局或跨设备时延，两项保持 `UNKNOWN`。
 
 ### 本轮执行路径（只新建一个实例）
 
@@ -221,7 +222,7 @@ adb -s <serial> shell dumpsys appwidget
 - 定向覆盖安装使用 `adb -P 5038 -s a472af56 install -r --user 0`，原包已留作回退。候选和原包签名一致，设备读回候选 SHA-256 为 `562e56d8c97ef7417dcf5274ee4e04239086e0865104dc07a61ace17328288d3`，版本 `0.1.2 / code 3`。Android 单元测试 23 套、165 项全部通过。Android 同一包名在各用户空间共享 APK，本次实操与截图只来自 user 0。
 - 候选安装后，user 0 既有实例 `326`、`327` 仍在，主屏显示两个 Gate 摘要。ARTEMIS 辅助组件 v1.2.0 截图和层级探测通过。Pro 轨迹 `2ee08a8d-03cd-46f6-a18f-854c1bfb7bf0` 已取消，现场只显示 Gate 卡片，Focus / Dock 任务正文点按待独立复验。
 - 网络恢复后再次读回 user 0 和实例 `326`、`327`。辅助组件截图和层级探测通过，桌面两个实例均显示 Gate。Pro 轨迹 `0122a9b5-3afa-4bbc-9c8b-193e1cc84eff` 已生成计划，但操作模型请求在 180 秒超时，未录得执行步骤。通过 ADB 和辅助组件取得的只读结果单独计入，Focus / Dock 正文点按与候选业务动作继续标记为未验收。
-- 候选新建绑定、缩放、动作补传和第二设备仍待验证。开发宿主安装不代表 Web 或 Supabase 候选已部署。
+- 候选新建绑定、缩放、动作补传和第二设备仍待验证。此处只记录宿主安装；本轮生产 Web 与 Supabase 候选的部署事实见 CURRENT，不能由宿主安装推导。
 
 ### 候选宿主的创建与首次绑定复验
 
@@ -352,7 +353,7 @@ ARTEMIS Pro 轨迹 `7f00fd4c-3454-46e4-ad3d-0540e69fad00` 识别了组件，但�
 - ARTEMIS 重新诊断 5/5 必需检查通过；helper v1.2.0 已安装、启用、协议可用，FFmpeg 与 scrcpy 可用。Pro 只读轨迹 `fb15da85-fef8-4146-ac23-01ed8a20ae68` 完成，6 项检查通过、0 失败、0 无结论。当前为 Android user 0；截图、层级可读，桌面可见的五个正式小组件均显示“Widget 尚未连接”。工具通过不代表绑定通过。
 - 严格端点候选覆盖安装返回 `Success`，设备拉回 APK SHA-256 为 `C9F6199CD994BFC5EDEF9A791D2FD695E9BF5FFD087C4B50800669E7460A3E09`，与构建件一致。已核验 BuildConfig 的 Supabase 项目及网页源。回退包保存于本机 `D:/Tools/artemis-local/widget-security-C9F6199C/rollback-base.apk`；不卸载、不清数据。
 - 用不同 UID 的 `app.nanoflow.widgetlab` 发送伪造刷新广播，系统投递记录明确为 `Permission Denial ... requires android.permission.BIND_APPWIDGET`。`am broadcast` 的 result=0 本身不能证明是否投递。正常宿主按钮仍须单独实测。
-- 已定位未连接的一个实因：线上 Web 注册后无用户手势回跳被 Chrome 拦截，TWA 分支又未提供手动入口。候选统一等待用户点击，并保留被拦截后的兼容重试卡片；网页修复尚待发布与真实 callback/摘要刷新验收。不得通过清数据或复制控制台中的 token 绕过回跳。
+- 已定位未连接的一个实因：线上 Web 注册后无用户手势回跳被 Chrome 拦截，TWA 分支又未提供手动入口。候选统一等待用户点击，并保留被拦截后的兼容重试卡片；网页修复已由 production workflow 部署（deployment `c16e512d-9d48-4250-9315-d7d5cc8d0a4b`，source `2568618b61e1172ba63959220bba47d024c3b00f`），但真实 callback、票据兑换和摘要刷新仍未通过，不能把部署成功等同于绑定通过。不得通过清数据或复制控制台中的 token 绕过回跳。
 - 预览入口：`http://localhost:3000/#/dev-preview/startup-hint/widget-callback-pending`；结果态 `http://localhost:3000/#/dev-preview/startup-hint/widget-callback-navigation-result`。预览不发送凭据、不操作设备，不替代实机。
 
 历史安装限制与缺少录屏工具均已解决；一台平板不能证明手机适配和跨设备时延，仍保留 UNKNOWN。
@@ -374,7 +375,7 @@ ARTEMIS Pro 轨迹 `7f00fd4c-3454-46e4-ad3d-0540e69fad00` 识别了组件，但�
 - `scrcpy 5.0.1` 与 FFmpeg 已就绪，拖拽、阻尼、回弹和首次刷新可以录屏；录屏只证明动效，不证明业务写入。
 - 手机/平板适配：平板固定 user 0，用本轮新实例在默认 `2x2`、横向拉伸、纵向拉伸、旋转、系统字体放大下各观察一次；每次读回 `appWidgetId` 与尺寸，确认无裁切、重叠、空白和不可点区域。手机布局必须在真实手机或等价最小宽度环境单独验收。
 - 2026-12-13 隔离预览 Pro 任务 `a87b7fea-af8d-48e7-a00f-1733462f2b2a` 的边界：`status=completed`、`test_summary` 报 10 passed，但权威 `elapsed_seconds=746.5`，超过任务自定的 8 分钟预算，因此“端到端 8 分钟预算”应记为 **FAIL**，不能按 `notes/output.md` 的 PASS 复述。`output.md` 的“4 次交互”未计入 Step 2 的等待和 ADB 启动，只能按 step ledger 解释，不能当作操作次数上限证明。界面观察（目标 URL 打开、`返回小组件` 反馈、`暂时留在当前页面` 生效）可作为隔离预览 UI 链证据；录屏由框架托管 330.9 秒，但设备端没有本次新增 mp4，未取得本地文件路径，录屏产物路径记为 `UNKNOWN`。该任务不构成真实小组件绑定或业务验收。
-- 当前边界：新 APK（SHA-256 `FD3411D6039AFE0F85FB181580F8D50E1DB71C40878ECBA3433B7E4282E954B5`）已安装到 user 0，但真实创建、绑定、动作、离线、账号切换与远端读回仍为 `NOT_RUN`。一台平板不能证明手机布局与跨设备延迟，这两项保持 `UNKNOWN`。本地回放、隔离预览和工具就绪都不等于生产部署或业务通过。
+- 当前边界：新 APK（SHA-256 `FD3411D6039AFE0F85FB181580F8D50E1DB71C40878ECBA3433B7E4282E954B5`）已安装到 user 0；实例 342 已创建，但两次绑定均以 `NanoflowWidgetBootstrapTicketUnavailable` 失败，动作、离线、账号切换与远端读回仍未通过。一台平板不能证明手机布局与跨设备延迟，这两项保持 `UNKNOWN`。本地回放、隔离预览和工具就绪都不等于生产部署或业务通过。
 
 ### 2026-12-13 Root evidence reconciliation
 
@@ -382,3 +383,37 @@ ARTEMIS Pro 轨迹 `7f00fd4c-3454-46e4-ad3d-0540e69fad00` 识别了组件，但�
 - Recording is retained at `D:/Tools/artemis-local/traces/web_1797142587_a87b7fea_PASS_2026-12-13T14-16-31/`: `recording.mp4` (6.639 s) and `recording_001.mp4` (727.557 s), total 734.196 s, H.264 3048x2032. The earlier temporary log path was renamed. The 330.9 s video analysis covered only a subset; it is not the full recording duration. Root extracted and visually checked the return-result and dismiss-result frames. This does not prove uninterrupted motion or drag smoothness. The 746.5 s task budget failure remains.
 - A fresh isolated MCP stdio process verified the step-less session ledger (117 events / 14 tool events) without fabricating steps. Synthetic secret-bearing events were redacted in MCP output; focused regression 3 passed. The connected pre-existing MCP host has not been reloaded, so fresh-process verification and current-host availability remain distinct.
 - Integrated PostgreSQL replay: init SHA-256 `72109f47eac786f12413a7ddde03264365f261601509c1010cbbb98231985adc`; ticket migration `2bbaaa01d17c00f8d2018756c8110a920fb6d2974c4f43166d57d9e62561ec68`. Fresh init, six main-function equivalence checks, 10 behavior suites, one supplemental suite, all five migrations replayed twice, and 20 catalog assertions passed. Original sandbox fingerprint matched after restore; task container stopped with data retained. Evidence: `D:/Tools/artemis-local/widget-protocol-init-20261213/run-fenced-final.log` and `receipt-swap.json`. These are local SQL results, not production deployment proof.
+
+
+### 2026-12-14 当前续验：环境已就绪，绑定与恢复包仍受阻
+
+- Fresh `mobile_diagnose` 返回 required 5/5 ready；user 0 已解锁，helper 1.2.0/code 6 已安装、启用且可达；scrcpy 5.0.1 与 FFmpeg 均就绪。历史 `INSTALL_FAILED_USER_RESTRICTED` 和缺少录屏工具已解决，不要求用户重复授权。
+- 先前安装 APK `381A8406DC5AA7096A24ACBF4ADE8EEE674D1FDDAF0059FDE61FC6DED3EEE457` 的实例 342：短期票据完整签发实际约 5.373 秒，随后触发 TWA launch。这里只证明 issue 和启动调用；尚无 redeem、owner 回调、register receipt 或 summary 通过证据。
+- 重新点击旧页面相关导航曾出现 Chrome 离页保护，已选择取消。缺少 redeem 不能单独证明新页面已接收 ticket。旧 Service Worker 是待验证假设，未取得运行页面 bundle hash 前不记为确定根因。
+- 协议审查确认 Android register 启动参数与 Web 输入名不一致。候选改为 `widgetOriginOwnerUserId`，回调继续使用 `widgetOwnerUserId`；仅带 ticket 的 bootstrap 在顶层 query 加 `ngsw-bypass`，普通 workspace 保留原离线缓存路径。Android 七组 85 项测试通过、APK 构建通过；SHA-256 `51D910FF357A4D8309FA3C1CBE68A89B27C63D319603E18B4C5BD8FE9B46812F` 已以 install-r 覆盖安装到 user 0，未卸载或清数据。尚未将候选安装等同于绑定成功。
+- ARTEMIS Pro `f54f7f83-c9e6-4ae9-a6f5-b8600e17e152` 只点一次「导出恢复包」。按钮先显示「正在生成恢复包…」后复位，ARTEMIS 视频识别曾误报附件失败；root 提取原始 recording_001.mp4 第 47 秒并目视核实真实提示「完整恢复包导出失败 / 本地材料仍保留，请重试。」，系统 Downloads 未见新文件。导出结果为 **FAIL**；自动检查 10 passed 只验证任务约束和取证动作，不能作为导出 PASS。stderr 有 Pydantic 序列化 warning，无 Python traceback；notes 与 trace 已检查。
+- 「沉积之门」、两项待核对、未同步 Focus 快照、现有组件均保留。未点击已读、完成、解决冲突、刷新或离开确认。下一步先核对 buildLocalBlob 的实际异常并确保可恢复，再继续正式 TWA 的 redeem → 回调 → register → summary；不绕过数据保护。
+- Edge device quota 与只读 lookup 并发优化的 22 项真实 handler 回归已由 root 独立复跑通过；当前为本地候选，尚未部署，因此未声称生产时延改善。手机布局、跨设备时延仍为 UNKNOWN。
+
+- 取证更正：原始提示裁图 `D:/Tools/artemis-local/android-ticket-reason/export-toast-crop47.png`。ARTEMIS 报告中的“附件打包失败”没有画面支持，不能用其推断根因或旧 bundle；导出失败本身和无新下载文件仍成立。
+
+- Root 只读回放 Chrome 现有 console（Runtime.enable / Log.enable，无 Runtime.evaluate、无 storage/cookie 读取）按固定字符串分类，确认一条 FullRecoveryDownload 错误包含 `RetryQueue export divergence`。原始日志、ID 与行内容未输出/落盘；本任务 ADB forward 已清理。这将导出失败定位至队列合并冲突，尚不能判断应采用哪份原始记录；继续保全两份证据。
+
+### 2026-12-14 续验：主空间与录屏工具独立复核
+
+- 直接 ARTEMIS 诊断再次 `ready`、必需检查 5/5；ADB 读回当前 user `0`，主空间包管理器读回 `com.artemis.helper`。辅助组件 code 6 / 1.2.0 / protocol 2 installed、enabled、reachable。历史安装限制已解决，无需用户再次操作权限。
+- `scrcpy --version` 读回 5.0.1；使用独立 ADB 5038、指定设备 `a472af56`、`--no-window --no-control --no-audio --time-limit=3` 完成无交互录制。FFprobe 读回 H.264、3048×2032、2.586311 秒、267304 bytes；文件 `D:/Tools/artemis-local/android-ticket-reason/toolchain-readonly-smoke-20261214.mp4`，SHA-256 `BC2814E71EF5BAC90B3C68F2AA8779D5D5F63763C4FBCDDDDCFE8921BB45E9DF`。这证明真机录屏及解析可用，尚不能证明拖拽/回弹自然或跨设备延迟。
+- Root 独立聚焦验证 4 文件 / 62 项通过：启动链接解析、一次性 widget Service Worker bypass 清理、恢复下载清理、票据限流。附件 strict export 与 RetryQueue 原始证据出口仍在修复，未将单测通过记作真实恢复包或绑定通过。
+- 新增隔离的真实 Gate 预览：`http://127.0.0.1:4317/#/dev-preview/focus-shell/gate-raw-evidence-before` 与 `http://127.0.0.1:4317/#/dev-preview/focus-shell/gate-raw-evidence-result`。前者点击“导出原始证据”只调用内存桩；后者直接显示结果，不自动导出。Ego Lite 已观察真实组件并完成按钮点击，样例内容保留；读回按钮高度均 44px、文字 nowrap，恢复区按 column 分组，未访问真实数据。Ego 截图数次受页面 pending navigation 超时影响，最终布局只凭 DOM/样式读回及组件测试验证，未将旧裁图当最终截图。
+- Root 独立恢复兼容验证：`local-backup-ui-restore-stage.service.spec.ts` 25 项通过；备份 local-state/browser-storage/blob/payload helpers 29 项通过。不存在的 owner scope/restore spec 路径没有执行（只有 spec-helpers），不计入通过文件数。
+### 2026-12-14 稳定候选复核（尚未发布）
+
+- 三项 RetryQueue 持久化阻断已收口并由第二位审查者按最终 SHA-256 `97A208EE5397FEB81636C6ED5BB803E6728936D7EA591BE036CA97ED3B5F4C03` 复核：同 operation 的不同业务 payload 在 live/recovery 均 fail closed；LS mirror 必须匹配完整 predecessor key 集合；无法安全 fallback 时明确返回失败、保留内存与原 IDB/LS/proof。只允许安全 retry metadata 差异，不据时间戳猜选业务内容。
+- Root 独立运行三个 storage spec：190/190 通过；Focus archive strict-reader 测试装配修正后 Root 独立运行 60/60 通过。首次广覆盖矩阵保留为历史 RED：805 个文件通过、1 个文件失败；8050 项通过、13 项失败、67 项跳过。13 项失败均来自上述 fixture 缺少严格附件快照接口，不能把局部重跑当作整套矩阵已绿。
+- Root 完整 Android `:app:testDebugUnitTest`：42 个测试文件、360 项通过、0 失败、0 错误、0 跳过；log `D:/Tools/artemis-local/android-ticket-reason/android-final-tests-20261214.log`。真机诊断再次 5/5，helper installed/enabled/reachable、FFmpeg/scrcpy ready。
+- 实机仍停在“沉积之门”，两项待核对与云端较新 Focus 快照提示仍保留；没有点击已读、完成或立即同步。候选尚未发布，实际恢复文件落盘、ticket redeem/register/callback/summary、离线动作仍为待验。
+- 发布范围拆分：生产主分支 `2568618b` 上缺少独立 CodeGraph schema 修复，新干净 root setup 实际因 `android-kotlin-enum` metadata order ambiguous 失败。7 个 tooling 文件独立审查，不静默混入本轮 runtime 提交；不得复制旧 `.codegraph` 绕过门禁。
+
+- 最终矩阵复跑仍为历史 RED：853 个文件通过、1 个文件失败；8641 项通过、1 项失败、67 项跳过。唯一失败为另一处 offline snapshot export fixture 未实现严格附件快照接口，正在按相同契约修正，尚不把矩阵记为绿色。Mirror 最后查找也改成 Map，整体 O(n+m)，语义不变。
+
+- 最终本地矩阵：1279 个文件通过，13902 项通过、69 项跳过、0 失败；最终发布 root contracts 157 文件/1544 项、focused 287 项、Android 360 项通过，tsc 通过。Tooling PR #121 独立合并为 2fe7d04f；runtime PR #122 当前 CI HOLD：NaN 隔离读回用例实际 fail-closed，但错误类别断言与 Linux 路径不一致，正在核对，未 merge 或上线。

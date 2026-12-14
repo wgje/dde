@@ -107,3 +107,8 @@ supabase/.temp/
 
 # Local quota monitor snapshots and AI analysis exports
 .quota-monitor/
+
+# Generated read-only recovery evidence entry
+/public/recovery-evidence.html
+/public/assets/recovery-evidence-v1.js
+/public/assets/recovery-evidence-v1.js.map

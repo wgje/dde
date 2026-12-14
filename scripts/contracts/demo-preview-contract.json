@@ -28,6 +28,7 @@
     "filters"
   ],
   "exceptions": {
+    "recovery-evidence-entry": "Non-Angular early recovery entry. Standalone fixture at recovery-evidence.html?preview=fixture mounts the real DOM entry with synthetic statuses and performs zero auth, storage, reader, or network access.",
     "app-flow-view": "Full GoJS workspace orchestrator remains in the ordinary Demo. This change only wires the real toolbar navigation TemplateRef into the real detail drawer; flow/detail-parked-mobile and flow-controls/toolbar-mobile fixtures cover those actual children, boundary anchoring and callbacks, not full canvas integration.",
     "app-project-shell": "ordinary Demo structural shell",
     "app-parking-dock": "ordinary Demo structural shell",

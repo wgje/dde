@@ -111,7 +111,16 @@ export async function exportArchiveDisasterJson(ownerUserId = 'user-1') {
   const reader = new DisasterBackupLocalStateReader({
     conflictStorage: { getAllConflicts: async () => [] },
     externalSourceCache: { loadPendingLinks: async () => [] },
-    attachmentUploadOutbox: null, dataSafetyAuditPersistence: new DataSafetyAuditPersistence(),
+    attachmentUploadOutbox: {
+      snapshotPendingUploadsForExport: async () => ({
+        records: [],
+        legacyEvidence: [],
+        readWindow: {
+          startedAt: '1970-01-01T00:00:00.000Z',
+          finishedAt: '1970-01-01T00:00:00.000Z',
+        },
+      }),
+    }, dataSafetyAuditPersistence: new DataSafetyAuditPersistence(),
   });
   const payload = await createLocalDisasterBackupPayload({
     payloadBase: { projects: [], tasks: [], connections: [] }, userPreferences: [], blackBoxEntries: [],

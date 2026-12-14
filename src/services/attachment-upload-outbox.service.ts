@@ -50,6 +50,41 @@ export type PendingAttachmentUploadReadbackResult =
   | { status: 'found'; record: PendingAttachmentUploadRecord }
   | { status: 'missing' | 'mismatch' | 'storage-failed' };
 
+export type AttachmentUploadOutboxSnapshotErrorCode =
+  | 'owner-required'
+  | 'strict-read-unavailable'
+  | 'ownerless-record'
+  | 'unattributed-record'
+  | 'dual-source-divergence'
+  | 'indexeddb-read-failed'
+  | 'localstorage-read-failed';
+
+export class AttachmentUploadOutboxSnapshotError extends Error {
+  readonly name = 'AttachmentUploadOutboxSnapshotError';
+
+  constructor(
+    readonly code: AttachmentUploadOutboxSnapshotErrorCode,
+    readonly cause?: unknown,
+  ) {
+    super(`Attachment upload outbox ${code}`);
+  }
+}
+
+export interface PendingAttachmentUploadLegacyEvidence {
+  source: 'unverified-legacy';
+  storage: 'IndexedDB' | 'localStorage';
+  queryOwnerUserId: string;
+  ownerUserId: null;
+  storageKey: string;
+  raw: unknown;
+}
+
+export interface PendingAttachmentUploadExportSnapshot {
+  records: PendingAttachmentUploadRecord[];
+  legacyEvidence: PendingAttachmentUploadLegacyEvidence[];
+  readWindow: { startedAt: string; finishedAt: string };
+}
+
 interface StoredPendingAttachmentUploadRecord extends PendingAttachmentUploadIdentity {
   attachmentId: string;
   fileName: string;
@@ -219,6 +254,105 @@ export class AttachmentUploadOutboxService {
 
     if (options.restoreSnapshot) return read(false);
     return trackLocalBackupUiRestoreWriterPromise(ownerUserId, 'attachment-outbox', () => read(true));
+  }
+
+  /**
+   * Strict, non-mutating export read. Unlike the runtime list path, this method
+   * never cleans malformed records and fails closed when either backing store
+   * cannot be read in full.
+   */
+  async snapshotPendingUploadsForExport(ownerUserId: string): Promise<PendingAttachmentUploadExportSnapshot> {
+    if (!this.isNonEmptyString(ownerUserId)) {
+      throw new AttachmentUploadOutboxSnapshotError('owner-required');
+    }
+
+    const startedAt = new Date().toISOString();
+    const recordsByKey = new Map<string, StoredPendingAttachmentUploadRecord>();
+    const legacyBySourceKey = new Map<string, PendingAttachmentUploadLegacyEvidence>();
+    const addLegacy = (storage: 'IndexedDB' | 'localStorage', storageKey: string, raw: unknown): void => {
+      legacyBySourceKey.set(`${storage}:${storageKey}`, {
+        source: 'unverified-legacy',
+        storage,
+        queryOwnerUserId: ownerUserId,
+        ownerUserId: null,
+        storageKey,
+        raw,
+      });
+    };
+
+    for (const [storedKey, candidate] of await this.loadStoredEntriesForExport()) {
+      const storageKey = String(storedKey);
+      const owner = this.classifyCandidateOwner(candidate, ownerUserId);
+      if (owner === 'unowned' || owner === 'invalid') {
+        throw new AttachmentUploadOutboxSnapshotError('ownerless-record');
+      }
+      if (owner === 'foreign') continue;
+      if (owner === 'owner'
+        && this.isOwnerScopedStoredRecord(candidate)
+        && candidate.ownerUserId === ownerUserId
+        && storageKey === this.getStorageKey(candidate)) {
+        recordsByKey.set(this.getStorageKey(candidate), candidate);
+        continue;
+      }
+      addLegacy('IndexedDB', storageKey, this.serializeLegacyRaw(candidate));
+    }
+
+    for (const storageKey of this.listFallbackKeysForExport()) {
+      let rawText: string | null;
+      try {
+        rawText = localStorage.getItem(storageKey);
+      } catch (error) {
+        throw new AttachmentUploadOutboxSnapshotError('localstorage-read-failed', error);
+      }
+      if (rawText === null) continue;
+
+      let candidate: unknown;
+      try {
+        candidate = JSON.parse(rawText) as unknown;
+      } catch {
+        // The key suffix is not owner proof. A parse failure can belong to any owner,
+        // so it must stay local and must not enter the current owner's package.
+        throw new AttachmentUploadOutboxSnapshotError('unattributed-record');
+      }
+
+      const owner = this.classifyCandidateOwner(candidate, ownerUserId);
+      if (owner === 'unowned' || owner === 'invalid') {
+        throw new AttachmentUploadOutboxSnapshotError('ownerless-record');
+      }
+      if (owner === 'foreign') continue;
+      if (owner === 'owner'
+        && this.isOwnerScopedFallbackRecord(candidate)
+        && candidate.ownerUserId === ownerUserId
+        && storageKey === this.getFallbackKey(candidate)) {
+        try {
+          const storedFallback = this.hydrateFallbackRecord(candidate);
+          const identityKey = this.getStorageKey(candidate);
+          const storedPrimary = recordsByKey.get(identityKey);
+          if (storedPrimary && !this.storedRecordsEqual(storedPrimary, storedFallback)) {
+            throw new AttachmentUploadOutboxSnapshotError('dual-source-divergence');
+          }
+          if (!storedPrimary) recordsByKey.set(identityKey, storedFallback);
+          continue;
+        } catch (error) {
+          if (error instanceof AttachmentUploadOutboxSnapshotError) throw error;
+          // Keep invalid bytes in the explicit legacy evidence list.
+        }
+      }
+      addLegacy('localStorage', storageKey, candidate);
+    }
+
+    return {
+      records: [...recordsByKey.values()]
+        .map(record => this.hydratePendingUploadRecord(record))
+        .sort((left, right) =>
+          left.createdAt.localeCompare(right.createdAt)
+          || left.blobKey.localeCompare(right.blobKey)
+          || left.operationId.localeCompare(right.operationId)),
+      legacyEvidence: [...legacyBySourceKey.values()].sort((left, right) =>
+        left.storage.localeCompare(right.storage)
+        || left.storageKey.localeCompare(right.storageKey)),
+      readWindow: { startedAt, finishedAt: new Date().toISOString() },
+    };
   }
 
   async removePendingUpload(
@@ -414,6 +548,57 @@ export class AttachmentUploadOutboxService {
     } catch {
       return { status: 'storage-failed' };
     }
+  }
+
+  private async loadStoredEntriesForExport(): Promise<Array<[IDBValidKey, unknown]>> {
+    try {
+      return await entries<IDBValidKey, unknown>(attachmentUploadStore);
+    } catch (error) {
+      throw new AttachmentUploadOutboxSnapshotError('indexeddb-read-failed', error);
+    }
+  }
+
+  private classifyCandidateOwner(
+    candidate: unknown,
+    expectedOwnerUserId: string,
+  ): 'owner' | 'unowned' | 'foreign' | 'invalid' {
+    if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return 'unowned';
+    if (!Object.prototype.hasOwnProperty.call(candidate, 'ownerUserId')) return 'unowned';
+    const ownerUserId = (candidate as { ownerUserId?: unknown }).ownerUserId;
+    if (ownerUserId === undefined || ownerUserId === null) return 'unowned';
+    if (!this.isNonEmptyString(ownerUserId)) return 'invalid';
+    return ownerUserId === expectedOwnerUserId ? 'owner' : 'foreign';
+  }
+
+  private listFallbackKeysForExport(): string[] {
+    if (typeof localStorage === 'undefined') {
+      throw new AttachmentUploadOutboxSnapshotError('localstorage-read-failed');
+    }
+    try {
+      const keys: string[] = [];
+      const length = localStorage.length;
+      for (let index = 0; index < length; index += 1) {
+        const key = localStorage.key(index);
+        if (key?.startsWith(LEGACY_FALLBACK_KEY_PREFIX)) keys.push(key);
+      }
+      return keys;
+    } catch (error) {
+      throw new AttachmentUploadOutboxSnapshotError('localstorage-read-failed', error);
+    }
+  }
+
+  private serializeLegacyRaw(value: unknown): unknown {
+    if (typeof ArrayBuffer !== 'undefined' && value instanceof ArrayBuffer) {
+      return { encoding: 'base64', base64: this.arrayBufferToBase64(value) };
+    }
+    if (Array.isArray(value)) return value.map(item => this.serializeLegacyRaw(item));
+    if (value && typeof value === 'object') {
+      return Object.fromEntries(
+        Object.entries(value as Record<string, unknown>)
+          .map(([key, nested]) => [key, this.serializeLegacyRaw(nested)]),
+      );
+    }
+    return value;
   }
 
   private async loadStoredEntries(): Promise<Array<[IDBValidKey, unknown]>> {

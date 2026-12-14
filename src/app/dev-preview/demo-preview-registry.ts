@@ -280,6 +280,8 @@ export const DEMO_PREVIEW_SCENARIOS: readonly DemoPreviewScenario[] = [
   {"widget":"dashboard","state":"dismiss-failed","title":"仪表盘 · dismiss-failed","steps":"只操作虚拟同步队列，不发送网络请求。"},
   {"widget":"focus-shell","state":"gate-recovery-export-before","title":"专注入口 · 沉积之门恢复包导出","steps":"真实 Focus 外壳；点击导出只调用内存桩，不产生文件、不改动沉积项。"},
   {"widget":"focus-shell","state":"gate-recovery-export-result","title":"专注入口 · 恢复包导出结果","steps":"直接打开即结果态；不自动导出、不产生文件。"},
+  {"widget":"focus-shell","state":"gate-raw-evidence-before","title":"专注入口 · 分歧队列证据导出","steps":"完整恢复受阻后显示的独立证据入口；点击只计数，不下载、不改队列。"},
+  {"widget":"focus-shell","state":"gate-raw-evidence-result","title":"专注入口 · 原始证据结果","steps":"直接展示仅供检查的结果；打开不执行导出。"},
   {"widget":"flow-controls","state":"link-action-edit-result","title":"Flow 控件 · 关联编辑","steps":"直接查看编辑状态，打开链接不提交变更。"},
   {"widget":"flow-controls","state":"connection-edit-unclassified","title":"Flow 控件 · 未分类关联","steps":"打开旧关联，点击依赖或引用进行分类。"},
   {"widget":"flow-controls","state":"connection-edit-reclassified","title":"Flow 控件 · 关联类型结果","steps":"直接查看显式分类结果，打开链接不提交变更。"},
