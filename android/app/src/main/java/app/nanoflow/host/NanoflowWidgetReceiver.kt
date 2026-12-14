@@ -459,7 +459,9 @@ class NanoflowWidgetReceiver : AppWidgetProvider() {
       } else {
         repository.buildAuthoritativeRenderModel(appWidgetId, authoritativeTicket) ?: return false
       }
-      val views = NanoflowWidgetRenderer.render(context, appWidgetId, model)
+      val showReplayDiagnostics = runCatching { NanoflowWidgetReplayStore(context).hasCurrentOwnerDiagnostics() }.getOrDefault(false)
+      runCatching { NanoflowWidgetReplayEvidenceShareExporter.cleanupStale(context) }
+      val views = NanoflowWidgetRenderer.render(context, appWidgetId, model, showReplayDiagnostics)
       // 【2026-04-24 根因修复】跨 layout 切换（focus ↔ gate）时 partiallyUpdateAppWidget
       // 无法改 layoutRes，旧结构（如 focus 布局右下角的 refresh_list）会保留 pendingIntent，
       // 吞掉用户点击。对比签名决定：签名变化必须 full update。

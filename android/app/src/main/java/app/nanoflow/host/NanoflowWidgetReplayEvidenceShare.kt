@@ -6,7 +6,10 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -36,7 +39,7 @@ internal data class NanoflowWidgetReplayEvidenceShareEvent(
   val kind: String,
   val appWidgetId: Int,
   val appWidgetInstanceId: String? = null,
-  val lastError: String? = null,
+  val lastErrorCode: String? = null,
   val createdAtMs: Long,
   val updatedAtMs: Long,
 )
@@ -58,6 +61,7 @@ internal object NanoflowWidgetReplayEvidenceShareExporter {
     encodeDefaults = true
     prettyPrint = false
   }
+  private val maintenanceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
   /** Test seam: production reads the binding through [NanoflowWidgetStore]. */
   internal var bindingReaderForTest: (suspend (Context) -> StoredWidgetBinding?)? = null
@@ -106,7 +110,7 @@ internal object NanoflowWidgetReplayEvidenceShareExporter {
             kind = it.kind,
             appWidgetId = it.appWidgetId,
             appWidgetInstanceId = it.appWidgetInstanceId,
-            lastError = it.lastError,
+            lastErrorCode = sanitizeLastErrorCode(it.lastError),
             createdAtMs = it.createdAtMs,
             updatedAtMs = it.updatedAtMs,
           )
@@ -147,8 +151,8 @@ internal object NanoflowWidgetReplayEvidenceShareExporter {
     val files = runCatching { directory.listFiles() }.getOrNull() ?: return
     for (file in files) {
       if (!file.isFile) continue
-      // AtomicFile keeps a sibling .bak only after a failed write; expire it with its target.
-      val name = file.name.removeSuffix(".bak")
+      // AtomicFile keeps .bak/.new siblings after a failed/interrupted write; expire them together.
+      val name = file.name.removeSuffix(".bak").removeSuffix(".new")
       if (!name.endsWith(".json")) continue
       if (!uuidPattern.matches(name.removeSuffix(".json"))) continue
       if (nowMs - file.lastModified() <= TTL_MS) continue
@@ -157,8 +161,38 @@ internal object NanoflowWidgetReplayEvidenceShareExporter {
   }
 
   internal fun discard(file: File) {
-    runCatching { file.delete() }
+    for (suffix in listOf("", ".bak", ".new")) {
+      runCatching { File(file.path + suffix).delete() }
+    }
   }
+
+  /** Proactive TTL cleanup for app start / widget refresh; never blocks the caller thread. */
+  suspend fun cleanupStale(context: Context) {
+    withContext(Dispatchers.IO) {
+      val directory = File(context.applicationContext.cacheDir, DIRECTORY_NAME)
+      if (directory.isDirectory) cleanupStaleFiles(directory)
+    }
+  }
+
+  /** App-start cleanup. File maintenance must not delay the launch trampoline. */
+  internal fun cleanupStaleAsync(context: Context) {
+    val appContext = context.applicationContext
+    maintenanceScope.launch { cleanupStale(appContext) }
+  }
+
+  /**
+   * Stable allowlist code for diagnostics. Raw server/exception text never leaves the device.
+   */
+  internal fun sanitizeLastErrorCode(raw: String?): String? {
+    val value = raw?.trim().orEmpty()
+    if (value.isEmpty()) return null
+    if (value == "owner or binding generation changed before replay") return NANOFLOW_WIDGET_REPLAY_RETIRED_OWNER
+    if (value == "needs-review") return "needs-review"
+    val http = httpStatusPattern.matchEntire(value)?.groupValues?.getOrNull(1)
+    return if (http != null) "http-$http" else "unclassified"
+  }
+
+  private val httpStatusPattern = Regex("^(?:http[-_ ]?)?([1-5][0-9]{2})$", RegexOption.IGNORE_CASE)
 
   private fun writeAtomic(target: File, text: String) {
     val atomicFile = AtomicFile(target)

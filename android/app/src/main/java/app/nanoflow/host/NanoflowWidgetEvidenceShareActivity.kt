@@ -67,6 +67,7 @@ class NanoflowWidgetEvidenceShareActivity : ComponentActivity() {
           "widget_replay_evidence_share_failed",
           mapOf("reason" to (error.message ?: error::class.java.simpleName)),
         )
+        NanoflowWidgetReplayEvidenceShareExporter.discard(prepared.file)
       } finally {
         finish()
       }

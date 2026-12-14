@@ -148,6 +148,21 @@
                 android:layout_height="11dp"
                 android:importantForAccessibility="no"
                 android:src="@drawable/nano_widget_icon_lock" />
+
+            <TextView
+                android:layout_width="4dp"
+                android:layout_height="1dp" />
+
+            <ImageView
+                android:id="@+id/nano_widget_replay_diagnostic"
+                android:layout_width="14dp"
+                android:layout_height="14dp"
+                android:clickable="true"
+                android:focusable="true"
+                android:importantForAccessibility="yes"
+                android:contentDescription="@string/nanoflow_widget_evidence_share_action"
+                android:src="@drawable/nano_widget_icon_overflow"
+                android:visibility="gone" />
         </LinearLayout>
 
         <TextView

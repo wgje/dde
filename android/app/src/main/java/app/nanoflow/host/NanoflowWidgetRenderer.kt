@@ -18,7 +18,12 @@ import app.nanoflow.host.R
  */
 object NanoflowWidgetRenderer {
 
-  fun render(context: Context, appWidgetId: Int, model: WidgetRenderModel): RemoteViews {
+  fun render(
+    context: Context,
+    appWidgetId: Int,
+    model: WidgetRenderModel,
+    showReplayDiagnostics: Boolean = false,
+  ): RemoteViews {
     if (shouldUseStaticStatusLayout(model)) {
       return renderCompact(context, appWidgetId, model)
     }
@@ -26,7 +31,7 @@ object NanoflowWidgetRenderer {
     // 2026-04-22 蓝图 UI：LARGE / MEDIUM 共用 large layout（focus 或 gate 二选一），
     // 仅 SMALL 继续使用 compact 单行样式。这保证 2×4 倒下长方体与海报 1:1 还原。
     return when (model.sizeTier) {
-      WidgetSizeTier.LARGE, WidgetSizeTier.MEDIUM -> renderLarge(context, appWidgetId, model)
+      WidgetSizeTier.LARGE, WidgetSizeTier.MEDIUM -> renderLarge(context, appWidgetId, model, showReplayDiagnostics)
       else -> renderCompact(context, appWidgetId, model)
     }
   }
@@ -86,7 +91,7 @@ object NanoflowWidgetRenderer {
   @Suppress("unused")
   private fun renderMedium(context: Context, appWidgetId: Int, model: WidgetRenderModel): RemoteViews {
     // 保留函数签名以兼容旧路径；当前所有 MEDIUM/LARGE 都走 renderLarge。
-    return renderLarge(context, appWidgetId, model)
+    return renderLarge(context, appWidgetId, model, showReplayDiagnostics = false)
   }
 
   private fun shouldUseStaticStatusLayout(model: WidgetRenderModel): Boolean {
@@ -95,7 +100,12 @@ object NanoflowWidgetRenderer {
     return model.showSetup || model.showAuthRequired || model.showUntrusted
   }
 
-  private fun renderLarge(context: Context, appWidgetId: Int, model: WidgetRenderModel): RemoteViews {
+  private fun renderLarge(
+    context: Context,
+    appWidgetId: Int,
+    model: WidgetRenderModel,
+    showReplayDiagnostics: Boolean,
+  ): RemoteViews {
     val useGateLayout = model.isGateMode || model.showSetup || model.showAuthRequired || model.showUntrusted
     val layoutRes = if (useGateLayout) R.layout.nano_widget_large_gate else R.layout.nano_widget_large
     val views = RemoteViews(context.packageName, layoutRes)
@@ -133,6 +143,7 @@ object NanoflowWidgetRenderer {
       renderFocusWaitPresetList(context, views, appWidgetId, model)
     }
 
+    renderReplayDiagnosticAction(context, views, appWidgetId, showReplayDiagnostics)
     return views
   }
 
@@ -356,6 +367,26 @@ object NanoflowWidgetRenderer {
       R.id.nano_widget_focus_wait_presets_list,
       if (model.focusWaitMenuOpen) View.VISIBLE else View.GONE,
     )
+  }
+
+  /**
+   * 低频诊断入口：只在当前 owner/generation 仍有 needs-review / retired-owner 证据时显示。
+   * 入口放在头部溢出位（focus 与 gate 同一位置），不新增常驻文案。
+   */
+  private fun renderReplayDiagnosticAction(
+    context: Context,
+    views: RemoteViews,
+    appWidgetId: Int,
+    show: Boolean,
+  ) {
+    val id = R.id.nano_widget_replay_diagnostic
+    if (!show) {
+      views.setViewVisibility(id, View.GONE)
+      return
+    }
+    views.setViewVisibility(id, View.VISIBLE)
+    views.setContentDescription(id, context.getString(R.string.nanoflow_widget_evidence_share_action))
+    views.setOnClickPendingIntent(id, NanoflowWidgetEvidenceShareActivity.pendingIntent(context, appWidgetId))
   }
 
   // --- 专注模式底栏：「备选区：N 个任务  ›」 ---

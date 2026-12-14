@@ -203,6 +203,128 @@ class NanoflowWidgetReplayEvidenceShareTest {
   }
 
   @Test
+  fun `debug synthetic fixture seeds and clears without network`() = runBlocking {
+    context.widgetDataStore.edit { it.clear() }
+    val secure = context.getSharedPreferences("synthetic-fixture-test", Context.MODE_PRIVATE)
+    secure.edit().clear().commit()
+    try {
+      assertTrue(NanoflowWidgetSyntheticFixture.seed(context, secure))
+      val store = NanoflowWidgetStore(context, secure)
+      assertEquals(NanoflowWidgetSyntheticFixture.OWNER_DEVICE_ID, store.readBinding()?.deviceId)
+      assertEquals(NanoflowWidgetSyntheticFixture.BINDING_GENERATION, store.readBinding()?.bindingGeneration)
+
+      val prepared = assertNotNull(
+        NanoflowWidgetReplayEvidenceShareExporter.prepareForOwner(context, store.readBinding()),
+      )
+      val text = prepared.file.readText()
+      assertTrue(text.contains(NanoflowWidgetSyntheticFixture.OPERATION_ID))
+      assertFalse(text.contains(NanoflowWidgetSyntheticFixture.WIDGET_TOKEN))
+      assertTrue(prepared.file.delete())
+
+      NanoflowWidgetSyntheticFixture.clear(context, secure)
+      assertNull(NanoflowWidgetStore(context, secure).readBinding())
+    } finally {
+      context.widgetDataStore.edit { it.clear() }
+      secure.edit().clear().commit()
+    }
+  }
+  @Test
+  fun `diagnostic overflow is visible only when requested in focus and gate layouts`() {
+    for (gate in listOf(false, true)) {
+      val model = renderModel(gate)
+      val hidden = NanoflowWidgetRenderer.render(context, 7, model, showReplayDiagnostics = false)
+        .apply(context, android.widget.FrameLayout(context))
+      val hiddenChip = assertNotNull(hidden.findViewById<android.view.View>(R.id.nano_widget_replay_diagnostic))
+      assertEquals(android.view.View.GONE, hiddenChip.visibility)
+
+      val shown = NanoflowWidgetRenderer.render(context, 7, model, showReplayDiagnostics = true)
+        .apply(context, android.widget.FrameLayout(context))
+      val chip = assertNotNull(shown.findViewById<android.view.View>(R.id.nano_widget_replay_diagnostic))
+      assertEquals(android.view.View.VISIBLE, chip.visibility)
+      assertEquals(context.getString(R.string.nanoflow_widget_evidence_share_action), chip.contentDescription)
+      assertTrue(chip.hasOnClickListeners())
+    }
+  }
+
+  @Test
+  fun `last error export uses stable allowlist codes only`() {
+    assertNull(NanoflowWidgetReplayEvidenceShareExporter.sanitizeLastErrorCode(null))
+    assertEquals(
+      NANOFLOW_WIDGET_REPLAY_RETIRED_OWNER,
+      NanoflowWidgetReplayEvidenceShareExporter.sanitizeLastErrorCode(
+        "owner or binding generation changed before replay",
+      ),
+    )
+    assertEquals(
+      "http-429",
+      NanoflowWidgetReplayEvidenceShareExporter.sanitizeLastErrorCode("HTTP 429"),
+    )
+    assertEquals(
+      "unclassified",
+      NanoflowWidgetReplayEvidenceShareExporter.sanitizeLastErrorCode(
+        "token=abc123 https://example.test/fail",
+      ),
+    )
+  }
+
+  @Test
+  fun `abort cleanup removes json bak and new siblings`() {
+    val directory = File(context.cacheDir, "abort-" + UUID.randomUUID())
+    assertTrue(directory.mkdirs())
+    val base = File(directory, UUID.randomUUID().toString() + ".json")
+    listOf("", ".bak", ".new").forEach { suffix -> File(base.path + suffix).writeText("x") }
+    NanoflowWidgetReplayEvidenceShareExporter.discard(base)
+    assertFalse(base.exists())
+    assertFalse(File(base.path + ".bak").exists())
+    assertFalse(File(base.path + ".new").exists())
+    assertTrue(directory.deleteRecursively())
+  }
+
+  @Test
+  fun `proactive cleanup removes expired evidence on refresh path`() = runBlocking {
+    val directory = File(context.cacheDir, NanoflowWidgetReplayEvidenceShareExporter.DIRECTORY_NAME)
+    directory.mkdirs()
+    val stale = File(directory, UUID.randomUUID().toString() + ".json").apply {
+      writeText("stale")
+      setLastModified(System.currentTimeMillis() - NanoflowWidgetReplayEvidenceShareExporter.TTL_MS - 1)
+    }
+    NanoflowWidgetReplayEvidenceShareExporter.cleanupStale(context)
+    assertFalse(stale.exists())
+  }
+
+  private fun renderModel(gate: Boolean): WidgetRenderModel = WidgetRenderModel(
+    modeLabel = if (gate) "大门" else "专注",
+    statusBadge = null,
+    title = if (gate) "待处理" else "当前任务",
+    supportingLine = null,
+    metricsLine = null,
+    statusLine = "刚刚",
+    primaryActionLabel = "打开",
+    primaryAction = WidgetPrimaryAction.OPEN_WORKSPACE,
+    tone = if (gate) WidgetVisualTone.GATE else WidgetVisualTone.FOCUS,
+    dockCount = 0,
+    blackBoxCount = if (gate) 1 else 0,
+    showStatCards = false,
+    isGateMode = gate,
+    showGatePager = false,
+    gatePageIndicator = null,
+    canPageBackward = false,
+    canPageForward = false,
+    compact = false,
+    sizeTier = WidgetSizeTier.LARGE,
+    showSetup = false,
+    showAuthRequired = false,
+    showUntrusted = false,
+    displayedGateEntryId = if (gate) "entry-1" else null,
+    displayedGateEntryIsActionable = gate,
+    contentCards = if (gate) {
+      listOf(WidgetContentCard(title = "待处理"))
+    } else {
+      listOf(WidgetContentCard(title = "当前任务"))
+    },
+  )
+
+  @Test
   fun `diagnostics gate only opens for the current owner generation`() = runBlocking {
     context.widgetDataStore.edit { it.clear() }
     try {
