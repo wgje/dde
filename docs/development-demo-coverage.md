@@ -12,7 +12,7 @@ All links use `/#/dev-preview/<widget>/<state>`. Names below are exact registry 
 | knowledge | bound, preview, unbound | actual knowledge chip, binding form and standalone content popover with virtual text/children |
 | task | active, completed, archived, sidecar, sidecar-summary, sidecar-expanded, parking-only, parking-planning, combined-expanded, combined-parked, combined-mobile, combined-mobile-parked, combined-save-result, combined-attention-result, siyuan | actual task card/editor, independent parking planning and task-attention groups, bound virtual knowledge block |
 | filters | top, top-search, top-selected, top-empty, top-mobile, stage, stage-selected, root, root-selected, mobile, mobile-scope, mobile-selected, mobile-stage, mobile-stage-selected, mobile-root, mobile-root-selected | actual searchable Text header and inline stage/root controls; combined 390×844 mobile fixture, 48 virtual roots, local-only selection and fresh instances |
-| sidebar | default, tablet, mobile, expired, mobile-exception-stack, long-name | real workspace sidebar with virtual projects; exception stack combines mobile, expired identity, configuration help, lazy tool fallbacks and deferred sync placeholder |
+| sidebar | default, tablet, mobile, expired, mobile-exception-stack, mobile-sync-review, mobile-sync-review-dark, long-name | real workspace sidebar with virtual projects; exception stack combines mobile, expired identity, configuration help, lazy tool fallbacks and deferred sync placeholder |
 | task-tree | expanded, collapsed, mobile, connections, connections-incoming, connections-both, connections-collapsed | actual stage card and incoming/outgoing task connection controls |
 | desktop-dock | console, main, backup, waiting, planner, planner-complete, low-load, no-detail, wait-presets, radar-preview, radar-panorama, radar-overflow, radar-groups | actual console stack, radar and planner quick-edit panel |
 | dock | create, created, mobile-entry, mobile-open | inline task form, transparent collapsed mobile entry, and directly mounted result drawer; real component fixture tested in demo-dock-preview.component.spec.ts |
@@ -25,13 +25,13 @@ All links use `/#/dev-preview/<widget>/<state>`. Names below are exact registry 
 | settings | appearance, light, dark, system, focus, focus-off, routines, routines-completed, all | actual appearance/focus/routines sections |
 | settings | data, data-preview, data-done, safety-preview, safety-done, attachment, attachment-done, siyuan-relay, siyuan-direct, siyuan-cache, backup-setup, backup-resume, backup-enabled, backup-list, backup-preview, backup-done | actual transfer, SiYuan and backup sections with virtual import/restore/directory data; no real permissions/files/network |
 | recovery | before, structure-before, restored | actual trash dialog, operation preview and virtual restoration result |
-| dashboard | status, queue | actual dashboard normal local status and pending-queue/retry result |
+| dashboard | status, queue | actual dashboard normal local status and pending-queue/retry result; review/review-archived and conflicts-tombstone light/dark fixtures cover retained evidence and explicit cloud deletion |
 
 | flow-controls | batch-toolbar, batch-toolbar-mobile, batch-delete, cascade-assign, delete-confirm, link-type, link-action, link-action-parent, link-delete-hint, connection-preview, connection-edit, connection-parent, toolbar, toolbar-mobile, toolbar-link | actual ready Flow menus, dialogs, toolbar and editable connection |
 | flow-panels | palette, palette-unassigned, palette-blackbox, palette-history, right-panel | actual Palette and project panel with explicitly scoped inbox data |
 | text-lists | unassigned, unassigned-mobile, unassigned-edit, unfinished, unfinished-mobile, mobile-todo, mobile-todo-collapsed, delete-single, delete-children | actual normal Text helper lists, drawer and delete controls |
 | focus-shell | trigger, gate-overlay, gate-recovery-export-before, gate-recovery-export-result, gate-complete | real entry button, full gate overlay, and memory-only recovery export before/result |
-| feedback | sync, sync-compact, sync-upgrade-required, toast-success, toast-info, update-ready, update-applied, pwa, parking-reminder, parking-eviction | real ready sync/toast/install/parking/version-update feedback |
+| feedback | sync, sync-compact, mobile-sync-review, sync-upgrade-required, toast-success, toast-info, update-ready, update-applied, pwa, parking-reminder, parking-eviction | real ready sync/toast/install/parking/version-update feedback |
 ## What “covered” means here
 
 - **Fixture leaf**: a registered example mounts the real component or its actual extracted UI leaf. This proves source reuse, not every combination.

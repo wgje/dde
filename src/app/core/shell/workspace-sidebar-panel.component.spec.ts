@@ -142,6 +142,29 @@ describe('WorkspaceSidebarPanelComponent', () => {
     fixture.destroy();
   });
 
+  it('keeps the mobile sync summary outside the scroll support stack', () => {
+    const { fixture, raw } = createFixture();
+    raw.state.isMobile.set(true);
+    raw.state.isSidebarOpen.set(true);
+    fixture.detectChanges();
+
+    const host = fixture.nativeElement as HTMLElement;
+    const summary = host.querySelector('[data-testid="sidebar-sync-summary"]') as HTMLElement | null;
+    const support = host.querySelector('[data-testid="sidebar-support-stack"]') as HTMLElement | null;
+    const settings = host.querySelector('[data-testid="workspace-settings-button"]') as HTMLElement | null;
+    const account = host.querySelector('[data-testid="sidebar-account-row"]') as HTMLElement | null;
+
+    expect(summary).not.toBeNull();
+    expect(support).not.toBeNull();
+    expect(summary?.closest('[data-testid="sidebar-support-stack"]')).toBeNull();
+    expect(summary?.classList.contains('shrink-0')).toBe(true);
+    expect(summary?.querySelector('.h-11')).not.toBeNull();
+    expect(account?.closest('[data-testid="sidebar-support-stack"]')).toBeNull();
+    expect(support?.textContent).not.toContain('同步状态');
+    expect(settings?.closest('[data-testid="sidebar-support-stack"]')).toBeNull();
+    fixture.destroy();
+  });
+
   it('shows loading then a clickable retry after mobile visibility load fails, without an automatic loop', async () => {
     const { fixture, raw } = createFixture();
     raw.state.isMobile.set(true);

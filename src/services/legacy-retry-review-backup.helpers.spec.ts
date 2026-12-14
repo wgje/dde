@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
   collectLegacyRetryReviewQueueIdentityOverlapErrors,
+  extractLegacyRetryReviewFromPackage,
+  mergeLegacyRetryReviewArchiveMarks,
+  parseLegacyRetryReviewArchiveStorageValue,
+  serializeLegacyRetryReviewArchiveMarks,
   mergeLegacyRetryReviewItems,
   parseLegacyRetryReviewItems,
   parseLegacyRetryReviewStorageValue,
@@ -193,5 +197,61 @@ describe('legacy RetryQueue review backup helpers', () => {
 
     expect(parseLegacyRetryReviewStorageValue(JSON.stringify([review]), 'user-1'))
       .toMatchObject([{ item: { id: 'retry-stored', operationId: 'operation-stored' } }]);
+  });
+});
+
+describe('legacy retry review archive overlay', () => {
+  const digest = (char: string) => `sha256:${char.repeat(64)}`;
+  const mark = (char: string, operationId = `operation-${char}`) => ({
+    evidenceDigest: digest(char),
+    operationId,
+    id: `retry-${char}`,
+    reason: 'terminal outcome requires review',
+    quarantinedAt: '2026-06-16T00:00:00.000Z',
+    archivedAt: '2026-06-17T00:00:00.000Z',
+    exportToken: `export-token-${char}`,
+    exportedAt: '2026-06-17T00:00:00.000Z',
+  });
+
+  it('round-trips owner archive marks and rejects malformed storage', () => {
+    const ownerMark = mark('a');
+    const serialized = serializeLegacyRetryReviewArchiveMarks([ownerMark]);
+    expect(parseLegacyRetryReviewArchiveStorageValue(serialized, 'user-1')).toEqual([ownerMark]);
+    expect(parseLegacyRetryReviewArchiveStorageValue(null, 'user-1')).toEqual([]);
+
+    expect(() => parseLegacyRetryReviewArchiveStorageValue('{bad', 'user-1')).toThrow();
+    expect(() => parseLegacyRetryReviewArchiveStorageValue(JSON.stringify({
+      schemaVersion: 1, marks: [{ ...ownerMark, evidenceDigest: 'sha256:xyz' }],
+    }), 'user-1')).toThrow();
+  });
+
+  it('merges archive marks by digest without dropping either side', () => {
+    const first = mark('a');
+    const second = mark('b');
+    const merged = mergeLegacyRetryReviewArchiveMarks([first], [second, first]);
+    expect(merged.overflow).toBe(false);
+    expect(merged.marks).toEqual([first, second]);
+  });
+
+  it('reports overflow instead of silently trimming an oversized archive overlay', () => {
+    const uniqueMark = (index: number) => ({
+      ...mark('a'),
+      evidenceDigest: `sha256:${index.toString(16).padStart(64, '0')}`,
+      operationId: `op-${index}`,
+      id: `retry-${index}`,
+    });
+    const existing = Array.from({ length: 500 }, (_, index) => uniqueMark(index));
+    const merged = mergeLegacyRetryReviewArchiveMarks(existing, [uniqueMark(500)]);
+    expect(merged.overflow).toBe(true);
+    expect(merged.marks).toHaveLength(500);
+  });
+
+  it('extracts the legacy review array from a recovery package string or object', () => {
+    const review = makeReviewItem('retry-package', 'operation-package');
+    const pkg = { localState: { legacyRetryReview: [review] } };
+    expect(extractLegacyRetryReviewFromPackage(JSON.stringify(pkg))).toEqual([review]);
+    expect(extractLegacyRetryReviewFromPackage(pkg)).toEqual([review]);
+    expect(extractLegacyRetryReviewFromPackage({ localState: {} })).toBeNull();
+    expect(extractLegacyRetryReviewFromPackage('{bad')).toBeNull();
   });
 });

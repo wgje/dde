@@ -210,8 +210,8 @@ export function getSelectableConflictTaskIds(localTasks: Task[], remoteTasks: Ta
     .choice-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 0 12px 12px; }
     .choice-button { min-height: 46px; padding: 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--ink); font-size: 14px; font-weight: 600; transition: background .15s ease, border-color .15s ease; }
     .choice-button:hover { background: var(--surface-2); }
-    .local-choice.is-selected { border-color: color-mix(in srgb, var(--local) 72%, var(--line)); background: var(--local-soft); color: var(--local); }
-    .remote-choice.is-selected { border-color: color-mix(in srgb, var(--remote) 72%, var(--line)); background: var(--remote-soft); color: var(--remote); }
+    .local-choice.is-selected { border-color: color-mix(in srgb, var(--local) 72%, var(--line)); background: var(--local-soft); color: var(--theme-text-dark, var(--ink)); }
+    .remote-choice.is-selected { border-color: color-mix(in srgb, var(--remote) 72%, var(--line)); background: var(--remote-soft); color: var(--theme-text-dark, var(--ink)); }
     .choice-button:disabled { cursor: not-allowed; opacity: .55; }
     .task-details { display: grid; gap: 12px; border-top: 1px solid var(--line); background: color-mix(in srgb, var(--surface-2) 58%, var(--surface)); padding: 12px 14px 14px; }
     .recommendation-line { margin: 0; color: var(--muted); font-size: 14px; }
@@ -229,8 +229,7 @@ export function getSelectableConflictTaskIds(localTasks: Task[], remoteTasks: Ta
     .conflict-footer { flex: none; border-top: 1px solid var(--line); background: var(--surface); padding: 12px 16px calc(12px + env(safe-area-inset-bottom)); }
     .selection-summary { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 9px; color: var(--muted); font-size: 14px; }
     .selection-summary strong { color: var(--ink); font-weight: 650; }
-    .apply-button { width: 100%; min-height: 48px; border: 0; border-radius: 8px; background: var(--accent); color: #fff; font-size: 15px; font-weight: 650; }
-    :host-context([data-color-mode="dark"]) .apply-button { color: #111827; }
+    .apply-button { width: 100%; min-height: 48px; border: 0; border-radius: 8px; background: color-mix(in srgb, var(--accent) 55%, #000); color: #fff; font-size: 15px; font-weight: 650; }
     .apply-button:disabled { cursor: not-allowed; background: color-mix(in srgb, var(--muted) 30%, var(--surface)); color: var(--muted); }
   `],
   template: `

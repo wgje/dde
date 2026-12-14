@@ -81,11 +81,17 @@ import {
   type ProjectLocalStateRestoreSnapshot,
 } from './data-safety-indexeddb-local-state-snapshot.helpers';
 import {
+  isLegacyRetryReviewArchiveMark,
+  mergeLegacyRetryReviewArchiveMarks,
   mergeLegacyRetryReviewItems,
+  ownerScopedLegacyRetryReviewArchiveStorageKey,
   ownerScopedLegacyRetryReviewStorageKey,
+  parseLegacyRetryReviewArchiveStorageValue,
   parseLegacyRetryReviewStorageValue,
   readOwnerScopedLegacyRetryReviewStorageValue,
+  restoreOwnerScopedLegacyRetryReviewArchiveStorageValue,
   restoreOwnerScopedLegacyRetryReviewStorageValue,
+  serializeLegacyRetryReviewArchiveMarks,
   writeOwnerScopedLegacyRetryReviewItems,
 } from './legacy-retry-review-backup.helpers';
 import {
@@ -129,6 +135,7 @@ export interface LocalStateRestoreSnapshot extends ProjectLocalStateRestoreSnaps
   retryQueueLocalStorageValue: string | null;
   retryQueueRestoreItems?: UnknownRecord[];
   legacyRetryReviewLocalStorageValue?: string | null;
+  legacyRetryReviewArchiveLocalStorageValue?: string | null;
   legacyActionReviewLocalStorageValue?: LegacyActionReviewOwnerEnvelope;
   actionQueueBackupRecord: QueueBackupRecord | null;
   actionQueueLocalStorageValue: string | null;
@@ -197,6 +204,30 @@ export async function restoreLocalState(
     }
   }
   assertLocalStateRestoreContinuation([], canContinue);
+  if (pkg.localState.legacyRetryReviewArchive !== undefined) {
+    const incomingMarks = pkg.localState.legacyRetryReviewArchive;
+    if (!incomingMarks.every(isLegacyRetryReviewArchiveMark)) {
+      throw new Error('legacy retry review archive restore payload is invalid');
+    }
+    const archiveKey = ownerScopedLegacyRetryReviewArchiveStorageKey(pkg.ownerUserId);
+    const currentMarks = parseLegacyRetryReviewArchiveStorageValue(
+      readLocalStorageValue(archiveKey),
+      pkg.ownerUserId,
+    );
+    const mergedMarks = mergeLegacyRetryReviewArchiveMarks(currentMarks, incomingMarks);
+    if (mergedMarks.overflow) {
+      throw new Error('legacy retry review archive restore exceeds capacity');
+    }
+    localStorage.setItem(archiveKey, serializeLegacyRetryReviewArchiveMarks(mergedMarks.marks));
+    const archivedActual = parseLegacyRetryReviewArchiveStorageValue(
+      readLocalStorageValue(archiveKey),
+      pkg.ownerUserId,
+    );
+    if (JSON.stringify(archivedActual) !== JSON.stringify(mergedMarks.marks)) {
+      throw new Error('legacy retry review archive restore read-back failed');
+    }
+  }
+  assertLocalStateRestoreContinuation([], canContinue);
   await restoreActionQueue(pkg.ownerUserId, actions);
   assertLocalStateRestoreContinuation([], canContinue);
   if (pkg.localState.focusConflictArchives !== undefined || archive !== null) {
@@ -250,12 +281,17 @@ export async function readLocalStateRestoreSnapshot(
   const legacyActionReviewLocalStorageValue = captureLegacyActionReviewForOwner(ownerUserId);
   const legacyRetryReviewLocalStorageValue = readLocalStorageValue(legacyReviewStorageKey);
   parseLegacyRetryReviewStorageValue(legacyRetryReviewLocalStorageValue, ownerUserId);
+  const legacyRetryReviewArchiveLocalStorageValue = readLocalStorageValue(
+    ownerScopedLegacyRetryReviewArchiveStorageKey(ownerUserId),
+  );
+  parseLegacyRetryReviewArchiveStorageValue(legacyRetryReviewArchiveLocalStorageValue, ownerUserId);
 
   return {
     retryQueueIndexedDbItems,
     retryQueueLocalStorageValue: readLocalStorageValue(RETRY_QUEUE_LOCAL_STORAGE_KEY),
     retryQueueRestoreItems,
     legacyRetryReviewLocalStorageValue,
+    legacyRetryReviewArchiveLocalStorageValue,
     legacyActionReviewLocalStorageValue,
     actionQueueBackupRecord,
     actionQueueLocalStorageValue: readLocalStorageValue(`${LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY}.${ownerUserId}`),
@@ -290,6 +326,12 @@ export async function restoreLocalStateSnapshot(
     restoreOwnerScopedLegacyRetryReviewStorageValue(
       ownerUserId,
       snapshot.legacyRetryReviewLocalStorageValue,
+    );
+  });
+  await attemptLocalStateRollback(errors, 'legacyRetryReviewArchive localStorage', () => {
+    restoreOwnerScopedLegacyRetryReviewArchiveStorageValue(
+      ownerUserId,
+      snapshot.legacyRetryReviewArchiveLocalStorageValue,
     );
   });
   assertLocalStateRestoreContinuation(errors, canContinue);
@@ -704,6 +746,7 @@ function normalizeMarkerQueueRestoreSnapshot(
   | 'retryQueueLocalStorageValue'
   | 'retryQueueRestoreItems'
   | 'legacyRetryReviewLocalStorageValue'
+  | 'legacyRetryReviewArchiveLocalStorageValue'
   | 'legacyActionReviewLocalStorageValue'
   | 'actionQueueBackupRecord'
   | 'actionQueueLocalStorageValue'
@@ -715,6 +758,7 @@ function normalizeMarkerQueueRestoreSnapshot(
   const retryQueueRestoreItems = value['retryQueueRestoreItems'];
   const legacyActionReviewLocalStorageValue = value['legacyActionReviewLocalStorageValue'];
   const legacyRetryReviewLocalStorageValue = value['legacyRetryReviewLocalStorageValue'];
+  const legacyRetryReviewArchiveLocalStorageValue = value['legacyRetryReviewArchiveLocalStorageValue'];
   const actionQueueBackupRecord = normalizeMarkerQueueBackupRecord(
     value['actionQueueBackupRecord'],
     ownerUserId,
@@ -736,6 +780,8 @@ function normalizeMarkerQueueRestoreSnapshot(
       && !isLegacyActionReviewOwnerEnvelope(legacyActionReviewLocalStorageValue, ownerUserId))
     || (legacyRetryReviewLocalStorageValue !== undefined
       && !isNullableString(legacyRetryReviewLocalStorageValue))
+    || (legacyRetryReviewArchiveLocalStorageValue !== undefined
+      && !isNullableString(legacyRetryReviewArchiveLocalStorageValue))
     || (value['actionQueueBackupRecord'] !== null && !actionQueueBackupRecord)
     || !isNullableString(value['actionQueueLocalStorageValue'])
     || (value['deadLetterBackupRecord'] !== null && !deadLetterBackupRecord)
@@ -752,6 +798,15 @@ function normalizeMarkerQueueRestoreSnapshot(
     }
   }
   if (!legacyRetryReviewStorageValid) return null;
+  let legacyRetryReviewArchiveStorageValid = true;
+  if (legacyRetryReviewArchiveLocalStorageValue !== undefined) {
+    try {
+      parseLegacyRetryReviewArchiveStorageValue(legacyRetryReviewArchiveLocalStorageValue, ownerUserId);
+    } catch {
+      legacyRetryReviewArchiveStorageValid = false;
+    }
+  }
+  if (!legacyRetryReviewArchiveStorageValid) return null;
   return {
     retryQueueIndexedDbItems: retryQueueIndexedDbItems === null
       ? null
@@ -763,6 +818,9 @@ function normalizeMarkerQueueRestoreSnapshot(
     ...(legacyRetryReviewLocalStorageValue === undefined
       ? {}
       : { legacyRetryReviewLocalStorageValue }),
+    ...(legacyRetryReviewArchiveLocalStorageValue === undefined
+      ? {}
+      : { legacyRetryReviewArchiveLocalStorageValue }),
     ...(legacyActionReviewLocalStorageValue === undefined
       ? {}
       : { legacyActionReviewLocalStorageValue }),

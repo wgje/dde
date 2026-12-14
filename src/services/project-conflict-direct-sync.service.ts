@@ -59,7 +59,7 @@ export type ProjectConflictDirectSyncResult =
   | { status: 'fence-pending' }
   | { status: 'conflict'; result: SyncRpcResult }
   | { status: 'partial'; skippedIds: string[] }
-  | { status: 'review-required' };
+  | { status: 'review-required'; reason?: 'remote-tombstone' | 'stale-decision' };
 
 export interface ProjectConflictDurableSyncRequest {
   resolvedProject: Project;
@@ -74,7 +74,7 @@ export interface ProjectConflictDurableSyncRequest {
 }
 
 export type ProjectConflictDurableSyncResult =
-  | { status: 'complete' | 'queued' | 'deferred' | 'stale' | 'storage-failed' | 'contended' | 'review-required' };
+  | { status: 'complete' | 'queued' | 'deferred' | 'stale' | 'storage-failed' | 'contended' | 'review-required'; reason?: 'remote-tombstone' };
 
 type SettleProjectConflictHandoff = (
   input: ProjectConflictRetrySettlementInput,
@@ -222,6 +222,9 @@ export class ProjectConflictDirectSyncService {
         return { status: 'deferred' };
       }
       if (!this.isFenceCurrent(input, lease)) return { status: 'stale' };
+      if (result.status === 'conflict' && isRemoteTombstoneConflictResult(result.result)) {
+        return { status: 'review-required', reason: 'remote-tombstone' };
+      }
       if (result.status === 'conflict' && isStaleConflictResult(result.result)) {
         const superseded = await this.supersedeStaleDecision(
           input,
@@ -463,10 +466,13 @@ export class ProjectConflictDirectSyncService {
   ): Promise<ProjectConflictDirectSyncResult> {
     const handoff = input.action.localHandoff;
     if (handoff?.state === 'complete' && typeof handoff.staleRejectedAt === 'string'
-      && handoff.staleRejectedAt.length > 0) return { status: 'review-required' };
+      && handoff.staleRejectedAt.length > 0) return { status: 'review-required', reason: 'stale-decision' };
     const request = this.createActivatedHandoffRequest(input);
     if (!request) return { status: 'aborted' };
     const result = await this.execute(request);
+    if (result.status === 'conflict' && isRemoteTombstoneConflictResult(result.result)) {
+      return { status: 'review-required', reason: 'remote-tombstone' };
+    }
     if (result.status !== 'conflict' || !isStaleConflictResult(result.result)) return result;
     const prepared = this.preparedFromActivatedAction(input, request);
     const superseded = prepared
@@ -662,6 +668,11 @@ function isAppliedRpcStatus(result: SyncRpcResult): boolean {
 
 function isApplied(result: SyncRpcResult): boolean {
   return isAppliedRpcStatus(result) && result.stalePayload !== true;
+}
+
+function isRemoteTombstoneConflictResult(result: SyncRpcResult): boolean {
+  return (result.status === 'remote-newer' && result.reason === 'remote-tombstone')
+    || result.status === 'tombstoned';
 }
 
 function isStaleConflictResult(result: SyncRpcResult): boolean {

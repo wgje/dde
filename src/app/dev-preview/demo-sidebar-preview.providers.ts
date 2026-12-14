@@ -14,6 +14,7 @@ interface SidebarPreviewProject {
 @Injectable()
 export class DemoSidebarPreviewMemory {
   readonly result = signal('');
+  readonly mountSyncStatus = signal(false);
   readonly isMobile = signal(false);
   readonly isSidebarOpen = signal(true);
   readonly sidebarWidth = signal(280);
@@ -48,7 +49,7 @@ export class DemoSidebarPreviewMemory {
       focusChrome: this.focusChrome,
       focusPrefs: { isBlackBoxEnabled: signal(true) },
       // Keep the real deferred placeholder: no sync/auth providers are instantiated.
-      focusSyncControllers: { mountState: { shouldMountDeferredSyncStatus: signal(false) } },
+      focusSyncControllers: { mountState: { shouldMountDeferredSyncStatus: this.mountSyncStatus } },
       projectCoord: {
         renamingProjectId: this.renamingProjectId,
         renameProjectName: this.renameProjectName,
@@ -104,6 +105,7 @@ export class DemoSidebarPreviewMemory {
         onSearchTaskClick: this.noAction,
         openConfigHelpModal: () => this.announce('配置帮助入口（演示）'),
         openDashboardAtConflicts: () => this.announce('同步详情入口（演示）'),
+        openDashboardAtQueue: () => this.announce('待核对队列入口（演示），未写云端'),
         openLoginModal: () => this.announce('登录入口（演示），没有请求认证'),
         openSettings: () => this.announce('设置入口（演示）'),
         openTrashModal: () => this.announce('回收站入口（演示）'),
@@ -133,9 +135,11 @@ export class DemoSidebarPreviewMemory {
   reset(state: string): void {
     this.isReadOnlyFollower.set(state === 'follower-recovery');
     this.sharedFocusPhase.set(state === 'follower-recovery' ? 'focused' : 'idle');
+    const isReview = state.startsWith('mobile-sync-review');
+    this.mountSyncStatus.set(isReview);
     const isExceptionStack = state === 'mobile-exception-stack';
     const isExpired = state === 'expired' || isExceptionStack;
-    this.isMobile.set(state === 'mobile' || isExceptionStack);
+    this.isMobile.set(state === 'mobile' || isExceptionStack || isReview);
     this.sidebarWidth.set(this.isMobile() ? 240 : 280);
     this.isSidebarOpen.set(true);
     this.result.set('');

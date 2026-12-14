@@ -24,8 +24,11 @@ import {
 } from './disaster-backup-browser-storage.helpers';
 import { buildDisasterBackupDataSafetySnapshot } from './disaster-backup-data-safety.helpers';
 import {
+  parseLegacyRetryReviewArchiveStorageValue,
   parseLegacyRetryReviewStorageValue,
+  ownerScopedLegacyRetryReviewArchiveStorageKey,
   ownerScopedLegacyRetryReviewStorageKey,
+  type LegacyRetryReviewArchiveMark,
 } from './legacy-retry-review-backup.helpers';
 import { captureLegacyActionReviewForOwner } from './legacy-action-review-backup.helpers';
 import {
@@ -118,6 +121,7 @@ interface DisasterBackupLocalStateParts {
   parkedTaskCache: BackupLocalState['parkedTaskCache'];
   retryQueue: unknown[];
   legacyRetryReview: unknown[];
+  legacyRetryReviewArchive: LegacyRetryReviewArchiveMark[];
   legacyActionReview: BackupLocalState['legacyActionReview'];
   actionQueue: unknown;
   deadLetters: unknown[];
@@ -196,6 +200,7 @@ export class DisasterBackupLocalStateReader {
       parkedTaskCache,
       retryQueue,
       legacyRetryReview,
+      legacyRetryReviewArchive,
       legacyActionReview,
       deadLetterState,
       conflicts,
@@ -212,6 +217,7 @@ export class DisasterBackupLocalStateReader {
       this.readParkedTaskCache(ownerUserId, visibleProjectIds),
       this.readRetryQueue(ownerUserId),
       this.readLegacyRetryReview(ownerUserId),
+      this.readLegacyRetryReviewArchive(ownerUserId),
       this.readLegacyActionReview(ownerUserId),
       ownerUserId ? readFocusArchiveDeadLetterExportSnapshot(ownerUserId)
         : Promise.resolve({ deadLetters: [], focusConflictArchives: null, actionQueue: null }),
@@ -236,6 +242,7 @@ export class DisasterBackupLocalStateReader {
       parkedTaskCache,
       retryQueue,
       legacyRetryReview,
+      legacyRetryReviewArchive,
       legacyActionReview,
       actionQueue,
       deadLetters,
@@ -268,6 +275,7 @@ export class DisasterBackupLocalStateReader {
       parkedTaskCache: parts.parkedTaskCache,
       retryQueue: parts.retryQueue,
       legacyRetryReview: parts.legacyRetryReview,
+      legacyRetryReviewArchive: parts.legacyRetryReviewArchive,
       legacyActionReview: parts.legacyActionReview,
       actionQueue: parts.actionQueue,
       deadLetters: parts.deadLetters,
@@ -613,6 +621,20 @@ export class DisasterBackupLocalStateReader {
     return applyRetryQueueUnknownOutcomeFences(items, ownerUserId);
   }
 
+  private readLegacyRetryReviewArchive(ownerUserId: string | null): LegacyRetryReviewArchiveMark[] {
+    if (!ownerUserId || typeof localStorage === 'undefined') {
+      return [];
+    }
+
+    const key = ownerScopedLegacyRetryReviewArchiveStorageKey(ownerUserId);
+    let raw: string | null;
+    try {
+      raw = localStorage.getItem(key);
+    } catch (error) {
+      throw new Error(`Legacy Retry Review archive read failed for ${key}: ${formatError(error)}`);
+    }
+    return parseLegacyRetryReviewArchiveStorageValue(raw, ownerUserId);
+  }
   private readLegacyActionReview(ownerUserId: string | null): unknown {
     if (!ownerUserId || typeof localStorage === 'undefined') return undefined;
     return captureLegacyActionReviewForOwner(ownerUserId);

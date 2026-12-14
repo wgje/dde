@@ -749,6 +749,42 @@ export function registerProjectOperationConflictResolutionSpecs(
         '冲突解决结果未能写入离线同步队列，请释放浏览器存储空间后重试',
       );
     });
+    it('records a structured remote-tombstone failure with exact task IDs', async () => {
+      const projectId = 'proj-remote-tombstone-failure';
+      const localProject = createProject({ id: projectId, name: 'Local Tombstone' });
+      const remoteProject = createProject({ id: projectId, name: 'Remote Tombstone', version: 3 });
+      mockConflictStorage.getConflict.mockResolvedValue({
+        projectId, localProject, remoteProject, remoteSnapshotFresh: true,
+        conflictedAt: '2026-03-30T00:00:00.000Z', localVersion: 2, remoteVersion: 3,
+      });
+      mockSyncCoordinator.conflictData.mockReturnValue({
+        projectId, local: localProject, remote: remoteProject, conflictedAt: '2026-03-30T00:00:00.000Z',
+      });
+      mockSyncCoordinator.resolveConflict.mockResolvedValueOnce({
+        ok: false,
+        error: {
+          code: 'SYNC_CONFLICT', message: '云端任务已永久删除', details: {
+            failureKind: 'remote-tombstone-blocked', uiCode: 'TASK_REMOTE_TOMBSTONE_BLOCKED',
+            action: 'local', taskIds: ['task-tombstone-1'], originalEvidenceRetained: true,
+            requiredDecision: 'choose-cloud-deletion-or-export-local',
+            actions: ['use-remote', 'export-conflict-evidence'],
+          },
+        },
+      });
+
+      const resolved = await service.resolveConflict(projectId, 'local');
+
+      expect(resolved).toBe(false);
+      expect(service.readConflictResolutionFailure(projectId)).toMatchObject({
+        code: 'TASK_REMOTE_TOMBSTONE_BLOCKED',
+        failureKind: 'remote-tombstone-blocked',
+        action: 'local',
+        taskIds: ['task-tombstone-1'],
+        actions: ['use-remote', 'export-conflict-evidence'],
+        originalEvidenceRetained: true,
+      });
+    });
+
     it('resolveConflict review-required keeps the conflict available for a fresh explicit choice', async () => {
       const projectId = 'proj-review-required';
       const currentProject = createProject({ id: projectId, name: 'Local Choice', pendingSync: true });

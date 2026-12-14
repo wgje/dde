@@ -35,6 +35,52 @@ import type { DeadLetterItem, QueuedAction } from '../../../services/action-queu
   imports: [CommonModule],
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: './sync-status.component.html',
+  styles: [`
+    .sidebar-summary {
+      display: flex;
+      width: 100%;
+      height: 2.75rem;
+      min-width: 0;
+      align-items: center;
+      gap: 0.625rem;
+      padding: 0 0.75rem;
+      border: 1px solid var(--theme-border);
+      border-radius: 0.5rem;
+      background: color-mix(in srgb, var(--theme-card-bg) 72%, var(--theme-bg));
+      color: var(--theme-text-dark);
+      text-align: left;
+      transition: background-color 150ms ease, border-color 150ms ease;
+    }
+    .sidebar-summary:hover {
+      background: color-mix(in srgb, var(--theme-card-bg) 58%, var(--theme-bg));
+      border-color: color-mix(in srgb, var(--theme-border) 62%, var(--theme-text));
+    }
+    .sidebar-summary-label {
+      min-width: 0;
+      flex: 1;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: 0.875rem;
+      line-height: 1.25rem;
+      font-weight: 600;
+    }
+    .sidebar-summary-chevron {
+      width: 1rem;
+      height: 1rem;
+      flex-shrink: 0;
+      color: color-mix(in srgb, var(--theme-text) 72%, transparent);
+    }
+    .sidebar-summary-dot {
+      width: 0.625rem;
+      height: 0.625rem;
+      flex-shrink: 0;
+      border-radius: 9999px;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .sidebar-summary { transition: none; }
+    }
+  `],
 })
 export class SyncStatusComponent {
   /**
@@ -87,6 +133,8 @@ export class SyncStatusComponent {
   compact = input(false);
   // 输入属性 - 是否使用嵌入模式（直接显示在侧边栏中）
   embedded = input(false);
+  /** 手机侧栏只保留一行摘要；详细诊断进入队列中心。 */
+  sidebarSummary = input(false);
   
   // 输出事件 - 打开冲突解决中心
   readonly openConflictCenterEvent = output<void>({ alias: 'openConflictCenter' });
@@ -420,6 +468,27 @@ export class SyncStatusComponent {
     return '数据已保存到云端';
   });
   
+  /** 手机侧栏摘要：只显示一个主状态，避免诊断内容挤占项目列表。 */
+  readonly sidebarSummaryText = computed(() => {
+    if (this.isLoadingRemote()) return '后台同步中';
+    if (this.isSyncing()) return '同步中';
+    if (this.queueFrozen()) return '队列已暂停';
+    if (this.conflictCount() > 0) return `${this.conflictCount()} 个冲突待处理`;
+    if (this.legacyReviewCount() > 0) return `${this.legacyReviewCount()} 项待核对`;
+    if (this.deadLetterCount() > 0) return `${this.deadLetterCount()} 项同步失败`;
+    if (this.visibleSyncError()) return '同步错误';
+    if (!this.isQueueStorageReady()) return '本地队列待确认';
+    if (this.isBackgroundRetrying()) return '后台同步中';
+    if (this.pendingCount() > 0) return `${this.pendingCount()} 项待同步`;
+    if (!this.isOnline()) return '离线，本地可用';
+    if (this.isUpgradeRequired()) return '需要更新应用';
+    if (this.sessionExpired()) return '登录已过期';
+    if (this.isCloudSyncPaused()) return '云同步暂停';
+    if (this.offlineMode()) return '连接中断，本地可用';
+    if (!this.isLoggedIn()) return '数据保存在本地';
+    return '已保存到云端';
+  });
+
   /**
    * 切换展开状态
    */
@@ -535,18 +604,28 @@ export class SyncStatusComponent {
     // Keep recovery entries visible when durable removal is not confirmed.
   }
   
-  /**
-   * 打开冲突解决中心
-   * 发出事件让父组件处理（可能是打开模态框或导航到冲突页面）
-   */
+  /** 打开队列处理中心。 */
   openQueueCenter(): void {
     this.isExpanded.set(false);
     this.openQueueCenterEvent.emit();
   }
 
+  /**
+   * 打开冲突解决中心
+   * 发出事件让父组件处理（可能是打开模态框或导航到冲突页面）
+   */
   openConflictCenter() {
     this.isExpanded.set(false);
     this.openConflictCenterEvent.emit();
+  }
+
+  /** 手机摘要只打开一个真实处理入口：冲突优先，其余进入队列中心。 */
+  openSidebarSummaryCenter(): void {
+    if (this.conflictCount() > 0) {
+      this.openConflictCenter();
+      return;
+    }
+    this.openQueueCenter();
   }
   
   /**

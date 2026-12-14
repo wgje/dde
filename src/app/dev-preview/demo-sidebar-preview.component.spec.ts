@@ -1,6 +1,7 @@
-import { TestBed } from '@angular/core/testing';
+import { DeferBlockBehavior, TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { SyncStatusComponent } from '../shared/components/sync-status.component';
 import { WorkspaceSidebarPanelComponent } from '../core/shell/workspace-sidebar-panel.component';
 import { DemoSidebarPreviewComponent } from './demo-sidebar-preview.component';
 
@@ -9,7 +10,10 @@ async function render(state: string) {
     ɵcmp: { inputs: Record<string, unknown> };
   }).ɵcmp;
   definition.inputs = { ...definition.inputs, template: ['template', 1, null] };
-  await TestBed.configureTestingModule({ imports: [DemoSidebarPreviewComponent] }).compileComponents();
+  await TestBed.configureTestingModule({ imports: [DemoSidebarPreviewComponent], deferBlockBehavior: DeferBlockBehavior.Playthrough }).compileComponents();
+  const syncDefinition = (SyncStatusComponent as unknown as { ɵcmp: { inputs: Record<string, unknown>; outputs: Record<string, string> } }).ɵcmp;
+  syncDefinition.inputs = { ...syncDefinition.inputs, embedded: ['embedded', 1, null], sidebarSummary: ['sidebarSummary', 1, null] };
+  syncDefinition.outputs = { ...syncDefinition.outputs, openQueueCenter: 'openQueueCenterEvent', openConflictCenter: 'openConflictCenterEvent' };
   const view = TestBed.createComponent(DemoSidebarPreviewComponent);
   view.componentRef.setInput('state', state);
   view.detectChanges();
@@ -34,7 +38,9 @@ describe('real sidebar preview', () => {
       expect(view.nativeElement.querySelector('[data-testid="login-btn"]') !== null).toBe(
         state !== 'expired' && state !== 'mobile-exception-stack',
       );
-      expect(view.nativeElement.textContent).toContain('检查状态');
+      expect(view.nativeElement.textContent).toContain(
+        state === 'mobile' || state === 'mobile-exception-stack' ? '同步状态' : '检查状态',
+      );
       expect(view.componentInstance.memory.sessionExpired()).toBe(state === 'expired' || state === 'mobile-exception-stack');
       expect(view.componentInstance.memory.isMobile()).toBe(state === 'mobile' || state === 'mobile-exception-stack');
       expect(view.nativeElement.querySelector('[data-testid="project-selector-backdrop"]') !== null).toBe(state === 'mobile' || state === 'mobile-exception-stack');
@@ -129,6 +135,23 @@ describe('real sidebar preview', () => {
       expect(view.nativeElement.querySelector('[data-testid="login-btn"]')).toBeNull();
       expect(view.nativeElement.querySelector('[data-testid="focus-tool-fallback"]')?.textContent).toContain('专注模式');
       expect(view.nativeElement.querySelector('[data-testid="recorder-tool-fallback"]')?.textContent).toContain('录音速记');
+    } finally { view.destroy(); }
+  });
+
+  it.each(['mobile-sync-review', 'mobile-sync-review-dark'])('mounts real compact sync inside the sidebar for %s', async state => {
+    const view = await render(state);
+    try {
+      const sync = view.nativeElement.querySelector('[data-testid="sync-status-sidebar-summary"]') as HTMLButtonElement;
+      expect(sync).not.toBeNull();
+      expect(sync.textContent).toContain('3 项待核对');
+      expect(sync.closest('[data-testid="sidebar-sync-summary"]')).not.toBeNull();
+      expect(sync.closest('[data-testid="sidebar-support-stack"]')).toBeNull();
+      expect(view.nativeElement.querySelector('[data-testid="workspace-settings-button"]')).not.toBeNull();
+      expect(view.nativeElement.querySelector('[aria-label="打开回收站"]')).not.toBeNull();
+      expect(view.nativeElement.querySelector('[data-testid="sidebar-desktop-sync"]')).toBeNull();
+      sync.click(); view.detectChanges();
+      expect(view.componentInstance.memory.result()).toContain('待核对队列入口');
+      expect(view.componentInstance.feedback.legacyReviewCount()).toBe(3);
     } finally { view.destroy(); }
   });
 

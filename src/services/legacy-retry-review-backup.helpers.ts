@@ -285,6 +285,20 @@ export function writeOwnerScopedLegacyRetryReviewItems(
   localStorage.setItem(key, JSON.stringify(validated));
 }
 
+export function restoreOwnerScopedLegacyRetryReviewArchiveStorageValue(
+  ownerUserId: string,
+  value: string | null | undefined,
+): void {
+  if (value === undefined) return;
+  if (value !== null) parseLegacyRetryReviewArchiveStorageValue(value, ownerUserId);
+  if (typeof localStorage === 'undefined') {
+    if (value === null) return;
+    throw new Error('legacy retry review archive localStorage is unavailable');
+  }
+  const key = ownerScopedLegacyRetryReviewArchiveStorageKey(ownerUserId);
+  if (value === null) localStorage.removeItem(key);
+  else localStorage.setItem(key, value);
+}
 export function restoreOwnerScopedLegacyRetryReviewStorageValue(
   ownerUserId: string,
   value: string | null | undefined,
@@ -310,4 +324,124 @@ function nonEmptyString(value: unknown): string | null {
 
 function formatError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+// ==================== 归档标记（非破坏性 overlay） ====================
+//
+// 归档不改写活动隔离记录本身（原始字节永久保留），只追加“已归档”标记。
+// 计数与核对列表按 evidenceDigest 排除精确匹配的标记；多标签页追加的
+// 新证据因此永远不会被归档写入覆盖。
+
+export const LEGACY_RETRY_REVIEW_ARCHIVE_STORAGE_KEY_PREFIX = 'nanoflow.retry-queue.legacy-review-archive.';
+export const LEGACY_RETRY_REVIEW_EXPORT_STORAGE_KEY_PREFIX = 'nanoflow.retry-queue.legacy-review-export.';
+const LEGACY_RETRY_REVIEW_DIGEST_PATTERN = /^sha256:[a-f0-9]{64}$/;
+const LEGACY_RETRY_REVIEW_ARCHIVE_SCHEMA_VERSION = 1;
+const LEGACY_RETRY_REVIEW_ARCHIVE_MAX_MARKS = 500;
+
+export interface LegacyRetryReviewArchiveMark {
+  evidenceDigest: string;
+  operationId: string;
+  id: string;
+  reason: string;
+  quarantinedAt: string;
+  archivedAt: string;
+  exportToken: string;
+  exportedAt: string;
+}
+
+export function ownerScopedLegacyRetryReviewArchiveStorageKey(ownerUserId: string): string {
+  return `${LEGACY_RETRY_REVIEW_ARCHIVE_STORAGE_KEY_PREFIX}${ownerUserId}`;
+}
+
+export function ownerScopedLegacyRetryReviewExportStorageKey(ownerUserId: string): string {
+  return `${LEGACY_RETRY_REVIEW_EXPORT_STORAGE_KEY_PREFIX}${ownerUserId}`;
+}
+
+export function isLegacyRetryReviewArchiveMark(value: unknown): value is LegacyRetryReviewArchiveMark {
+  if (!isPlainRecord(value)) return false;
+  return typeof value['evidenceDigest'] === 'string'
+    && LEGACY_RETRY_REVIEW_DIGEST_PATTERN.test(value['evidenceDigest'])
+    && typeof value['operationId'] === 'string' && value['operationId'].length > 0
+    && typeof value['id'] === 'string' && value['id'].length > 0
+    && typeof value['reason'] === 'string'
+    && typeof value['quarantinedAt'] === 'string'
+    && typeof value['archivedAt'] === 'string'
+    && typeof value['exportToken'] === 'string' && value['exportToken'].length > 0
+    && typeof value['exportedAt'] === 'string';
+}
+
+/**
+ * 严格解析 owner 归档标记存储。null/缺失 → []；任何格式错误 → throw（fail-closed，
+ * 避免导出时静默遗漏证据）。
+ */
+export function parseLegacyRetryReviewArchiveStorageValue(
+  raw: string | null,
+  ownerUserId: string,
+): LegacyRetryReviewArchiveMark[] {
+  if (raw === null || raw === '') return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error(`legacy retry review archive is not JSON for ${ownerUserId}`);
+  }
+  if (!isPlainRecord(parsed)
+    || parsed['schemaVersion'] !== LEGACY_RETRY_REVIEW_ARCHIVE_SCHEMA_VERSION
+    || !Array.isArray(parsed['marks'])) {
+    throw new Error(`legacy retry review archive envelope is invalid for ${ownerUserId}`);
+  }
+  const marks = parsed['marks'];
+  if (!marks.every(isLegacyRetryReviewArchiveMark)) {
+    throw new Error(`legacy retry review archive contains invalid marks for ${ownerUserId}`);
+  }
+  return marks as LegacyRetryReviewArchiveMark[];
+}
+
+export function serializeLegacyRetryReviewArchiveMarks(
+  marks: readonly LegacyRetryReviewArchiveMark[],
+): string {
+  return JSON.stringify({
+    schemaVersion: LEGACY_RETRY_REVIEW_ARCHIVE_SCHEMA_VERSION,
+    marks,
+  });
+}
+
+/** 合并标记（按 evidenceDigest 去重）；超出容量时保留最新，拒绝静默丢弃。 */
+export function mergeLegacyRetryReviewArchiveMarks(
+  current: readonly LegacyRetryReviewArchiveMark[],
+  incoming: readonly LegacyRetryReviewArchiveMark[],
+): { marks: LegacyRetryReviewArchiveMark[]; overflow: boolean } {
+  const byDigest = new Map<string, LegacyRetryReviewArchiveMark>();
+  for (const mark of current) byDigest.set(mark.evidenceDigest, mark);
+  for (const mark of incoming) {
+    if (!byDigest.has(mark.evidenceDigest)) byDigest.set(mark.evidenceDigest, mark);
+  }
+  const merged = [...byDigest.values()];
+  const overflow = merged.length > LEGACY_RETRY_REVIEW_ARCHIVE_MAX_MARKS;
+  return {
+    marks: overflow ? merged.slice(merged.length - LEGACY_RETRY_REVIEW_ARCHIVE_MAX_MARKS) : merged,
+    overflow,
+  };
+}
+
+/** 从完整恢复包（JSON 文本或对象）提取 `localState.legacyRetryReview`。 */
+export function extractLegacyRetryReviewFromPackage(value: unknown): unknown[] | null {
+  let parsed: unknown = value;
+  if (typeof value === 'string') {
+    try {
+      parsed = JSON.parse(value);
+    } catch {
+      parsed = undefined;
+    }
+    if (parsed === undefined) return null;
+  }
+  if (!isPlainRecord(parsed)) return null;
+  const localState = parsed['localState'];
+  if (!isPlainRecord(localState)) return null;
+  const review = localState['legacyRetryReview'];
+  return Array.isArray(review) ? review : null;
+}
+
+function isPlainRecord(value: unknown): value is UnknownRecord {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
 }

@@ -4,7 +4,7 @@ import type { FocusConflictArchiveRecord } from './focus-conflict-archive.helper
 import type { SyncRpcResult, SyncRpcStatus, TaskWriteIntent } from './sync-rpc-client.service';
 import { buildStoreRestoreOperations } from './data-safety-package-restore-plan.helpers';
 import { validateDataSafetyPackageContents } from './data-safety-package-validation.helpers';
-import type { LegacyRetryReviewBackupItem } from './legacy-retry-review-backup.helpers';
+import type { LegacyRetryReviewArchiveMark, LegacyRetryReviewBackupItem } from './legacy-retry-review-backup.helpers';
 import type { LegacyActionReviewOwnerEnvelope } from './legacy-action-review-backup.helpers';
 import type { BackupPendingOfflineSnapshotWrite } from '../../supabase/functions/_shared/backup-utils';
 import type { DataSafetyPendingSnapshotJournal } from './data-safety-pending-snapshot.helpers';
@@ -74,6 +74,8 @@ export interface DataSafetyLocalStateSnapshot {
   localMutationRecovery?: DataSafetyLocalMutationRecovery;
   retryQueue: DataSafetyRetryQueueItem[];
   legacyRetryReview?: LegacyRetryReviewBackupItem[];
+  /** Non-destructive archive marks (digest overlay); original review bytes stay in legacyRetryReview. */
+  legacyRetryReviewArchive?: LegacyRetryReviewArchiveMark[];
   /** Legacy ActionQueue evidence remains raw/inspect-only and never replays as a queue action. */
   legacyActionReview?: LegacyActionReviewOwnerEnvelope;
   actionQueue: DataSafetyQueuedAction[];
@@ -373,6 +375,8 @@ export function buildDataSafetyExportPackage(input: BuildDataSafetyExportPackage
   const localState: DataSafetyLocalStateSnapshot = {
     ...input.localState,
     legacyRetryReview: input.localState.legacyRetryReview ?? [],
+    ...(input.localState.legacyRetryReviewArchive === undefined
+      ? {} : { legacyRetryReviewArchive: input.localState.legacyRetryReviewArchive }),
     ...(input.localState.legacyActionReview === undefined ? {} : { legacyActionReview: input.localState.legacyActionReview }),
   };
   const replaySource = {
