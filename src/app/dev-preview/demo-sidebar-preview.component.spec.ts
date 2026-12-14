@@ -34,7 +34,9 @@ describe('real sidebar preview', () => {
       expect(view.nativeElement.querySelector('[data-testid="login-btn"]') !== null).toBe(
         state !== 'expired' && state !== 'mobile-exception-stack',
       );
-      expect(view.nativeElement.textContent).toContain('检查状态');
+      expect(view.nativeElement.textContent).toContain(
+        state === 'mobile' || state === 'mobile-exception-stack' ? '同步状态' : '检查状态',
+      );
       expect(view.componentInstance.memory.sessionExpired()).toBe(state === 'expired' || state === 'mobile-exception-stack');
       expect(view.componentInstance.memory.isMobile()).toBe(state === 'mobile' || state === 'mobile-exception-stack');
       expect(view.nativeElement.querySelector('[data-testid="project-selector-backdrop"]') !== null).toBe(state === 'mobile' || state === 'mobile-exception-stack');

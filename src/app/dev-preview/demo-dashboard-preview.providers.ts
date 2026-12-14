@@ -12,8 +12,16 @@ import { ProjectStore } from '../core/state/stores';
 import { ProjectStateService } from '../../services/project-state.service';
 import { DisasterBackupService } from '../../services/disaster-backup.service';
 import { UserSessionService } from '../../services/user-session.service';
-import type { DeadLetterItem } from '../../services/action-queue.types';
+import type { DeadLetterItem, QueuedAction } from '../../services/action-queue.types';
 import type { Connection, Task } from '../../models';
+import type {
+  LegacyRetryReviewArchiveRecord,
+  LegacyRetryReviewEntry,
+  LegacyRetryReviewExportSnapshot,
+  LegacyRetryReviewExportToken,
+  LegacyReviewArchiveResult,
+  RetryQueueItem,
+} from '../core/services/sync/retry-queue.types';
 import {
   DEMO_EXPORT_FENCE, DEMO_EXPORT_OWNER, demoMemoryRecoveryBlob, demoRawEvidenceRead, demoRawExportMode,
   demoRawExportResultMessage, demoStrictExportFailure, isDemoRawExportResultState, type DemoRawExportMode,
@@ -35,7 +43,12 @@ export class DemoDashboardMemoryService {
   private conflict: ConflictRecord | null = null;
   private strictFailure: ReturnType<typeof createStrictV1MergeFailure> | null = null;
   private conflictReadUnavailable = false;
-  readonly syncState = signal({ isOnline: true, isSyncing: false, syncError: null, backgroundSyncNotice: null, cloudSyncPausedReason: null, offlineMode: false });
+  readonly syncState = signal({ isOnline: true, isSyncing: false, syncError: null, backgroundSyncNotice: null, cloudSyncPausedReason: null, offlineMode: false, pendingCount: 0 });
+  readonly pendingActions = signal<QueuedAction[]>([]);
+  private readonly retryItems = signal<RetryQueueItem[]>([]);
+  private readonly reviewEntries = signal<LegacyRetryReviewEntry[]>([]);
+  private readonly reviewArchive = signal<LegacyRetryReviewArchiveRecord[]>([]);
+  private reviewExport: LegacyRetryReviewExportToken | null = null;
   readonly conflictData = () => {
     const record = this.conflict;
     if (!record?.remoteProject) return null;
@@ -51,8 +64,19 @@ export class DemoDashboardMemoryService {
     };
   };
 
+  private seedQueueDiagnostics(state: string): void {
+    const reviewState = state === 'review' || state === 'review-archived';
+    this.queueSize.set(state === 'queue' || reviewState ? 2 : 0);
+    this.pendingActions.set(state === 'queue' || reviewState ? createActionQueueFixture() : []);
+    this.retryItems.set(state === 'queue' || reviewState ? createRetryQueueFixture() : []);
+    this.reviewEntries.set(state === 'review' ? createLegacyReviewFixture() : []);
+    this.reviewArchive.set(state === 'review-archived' ? createLegacyReviewArchiveFixture() : []);
+    this.reviewExport = null;
+    this.syncState.update(value => ({ ...value, pendingCount: reviewState ? 1 : 0 }));
+  }
+
   reset(state: string): void {
-    this.queueSize.set(state === 'queue' ? 2 : 0);
+    this.seedQueueDiagnostics(state);
     this.message.set('');
     this.rejectDismiss = state === 'dismiss-failed';
     this.conflictReadUnavailable = state === 'conflicts-unavailable';
@@ -89,20 +113,97 @@ export class DemoDashboardMemoryService {
     this.conflictCount.set(this.conflict ? 1 : 0);
     this.currentUserId.set(this.conflict?.ownerUserId ?? null);
     this.exportMode = demoRawExportMode(state);
-    if (state.startsWith('safety-export')) {
-      const focusConflict = createFocusConflictFixture();
-      this.deadLetterQueue.set([focusConflict]);
-      this.deadLetterSize.set(1);
-      this.currentUserId.set(DEMO_EXPORT_OWNER);
-      const seeded = demoRawExportResultMessage(state);
-      if (seeded && isDemoRawExportResultState(state)) this.message.set(seeded);
-    }
+    this.seedSafetyExport(state);
+  }
+
+  private seedSafetyExport(state: string): void {
+    if (!state.startsWith('safety-export')) return;
+    const focusConflict = createFocusConflictFixture();
+    this.deadLetterQueue.set([focusConflict]);
+    this.deadLetterSize.set(1);
+    this.currentUserId.set(DEMO_EXPORT_OWNER);
+    const seeded = demoRawExportResultMessage(state);
+    if (seeded && isDemoRawExportResultState(state)) this.message.set(seeded);
   }
   get resolutionData() {
     const record = this.conflict;
     return record?.remoteProject ? { ...record, remoteProject: record.remoteProject } : null;
   }
-  async processQueue(): Promise<void> { this.queueSize.set(0); }
+  async processQueue(): Promise<void> {
+    this.queueSize.set(0);
+    this.pendingActions.set([]);
+    this.retryItems.set([]);
+    this.syncState.update(value => ({ ...value, pendingCount: 0 }));
+  }
+  getItems(): RetryQueueItem[] { return structuredClone(this.retryItems()); }
+  async getLegacyReviewEntries(): Promise<LegacyRetryReviewEntry[]> {
+    return structuredClone(this.reviewEntries());
+  }
+  getLegacyReviewExportState(): LegacyRetryReviewExportToken | null {
+    return this.reviewExport ? structuredClone(this.reviewExport) : null;
+  }
+  captureLegacyReviewExportSnapshot(): LegacyRetryReviewExportSnapshot | null {
+    if (!this.reviewEntries().length) return null;
+    return { ownerUserId: DEMO_EXPORT_OWNER, capturedAt: new Date().toISOString(),
+      records: this.reviewEntries().map(({ evidenceDigest: _evidenceDigest, ...record }) => structuredClone(record)) };
+  }
+  async markLegacyReviewExported(input: {
+    snapshot: LegacyRetryReviewExportSnapshot;
+    packageJson: string | Record<string, unknown>;
+  }): Promise<LegacyRetryReviewExportToken | null> {
+    if (!input?.snapshot || input.snapshot.ownerUserId !== DEMO_EXPORT_OWNER) return null;
+    const packageText = typeof input.packageJson === 'string'
+      ? input.packageJson : JSON.stringify(input.packageJson);
+    let parsed: unknown = null;
+    try {
+      parsed = JSON.parse(packageText);
+    } catch {
+      // fail-closed：预览包不是 JSON 时不登记导出许可，与生产契约一致。
+      // eslint-disable-next-line no-restricted-syntax
+      return null;
+    }
+    const packageRecords = (parsed as { localState?: { legacyRetryReview?: unknown } })?.localState?.legacyRetryReview;
+    const operationIds = new Set<string>(
+      Array.isArray(packageRecords)
+        ? packageRecords.map(record => (record as { item?: { operationId?: unknown } })?.item?.operationId)
+          .filter((value): value is string => typeof value === 'string')
+        : [],
+    );
+    const present = this.reviewEntries().filter(entry => operationIds.has(entry.item.operationId));
+    if (present.length === 0) return null;
+    this.reviewExport = {
+      token: crypto.randomUUID(),
+      ownerUserId: DEMO_EXPORT_OWNER,
+      exportedAt: new Date().toISOString(),
+      itemCount: present.length,
+      digests: present.map(entry => entry.evidenceDigest),
+    };
+    return structuredClone(this.reviewExport);
+  }
+  async archiveLegacyReviewItem(operationId: string, evidenceDigest: string): Promise<LegacyReviewArchiveResult> {
+    const entry = this.reviewEntries().find(item => item.item.operationId === operationId);
+    if (!entry) return { archived: false, reason: 'not-found', operationId };
+    if (!this.reviewExport?.digests.includes(evidenceDigest)) {
+      return { archived: false, reason: 'not-exported', operationId };
+    }
+    const archivedAt = new Date().toISOString();
+    this.reviewEntries.update(list => list.filter(item => item !== entry));
+    this.reviewArchive.update(list => [...list, {
+      archivedAt,
+      exportToken: this.reviewExport!.token,
+      exportedAt: this.reviewExport!.exportedAt,
+      evidenceDigest,
+      operationId: entry.item.operationId,
+      id: entry.item.id,
+      reason: entry.reason,
+      quarantinedAt: entry.quarantinedAt,
+      record: structuredClone(entry),
+    }]);
+    return { archived: true, reason: 'archived', operationId, archivedAt };
+  }
+  getLegacyReviewArchive(): LegacyRetryReviewArchiveRecord[] {
+    return structuredClone(this.reviewArchive());
+  }
   restoreConflictReadAccess(): void { this.conflictReadUnavailable = false; }
   async getAllConflicts(): Promise<ConflictRecord[]> { return !this.conflictReadUnavailable && this.conflict ? [structuredClone(this.conflict)] : []; }
 /** Strict v1 conflict: two v1 connections share endpoints but not IDs; preview only, no real storage/network. */
@@ -177,7 +278,15 @@ export class DemoDashboardMemoryService {
     const failure = demoStrictExportFailure(this.exportMode);
     if (failure) throw failure;
     this.message.set('此演示只生成内存恢复包，不写入真实数据。');
-    return demoMemoryRecoveryBlob();
+    const base = demoMemoryRecoveryBlob();
+    if (this.reviewEntries().length === 0) return base;
+    const legacyRetryReview = this.reviewEntries().map(({ evidenceDigest: _evidenceDigest, ...record }) => record);
+    const packageJson = JSON.stringify({
+      preview: true,
+      note: 'development preview memory fixture; no user data',
+      localState: { legacyRetryReview },
+    });
+    return { blob: new Blob([packageJson], { type: 'application/json' }), deferredCloudUserState: base.deferredCloudUserState };
   }
   async readRawExportEvidence(_projects: () => unknown, context: { ownerUserId: string; authFence: string | null }) {
     if (this.exportMode === 'evidence-failure') throw new Error('演示：原始证据读取失败');
@@ -309,6 +418,77 @@ function createStrictV1MergeFailure(record: ConflictRecord) {
     actions: ['retry-remote', 'use-local', 'use-remote', 'export-conflict-evidence'] as const,
   };
 }
+function demoTask(id: string, title: string, content: string, now: string): Task {
+  return { id, title, content, stage: null, parentId: null, order: 0, rank: 0,
+    status: 'active', x: 0, y: 0, displayId: '1', createdDate: now, updatedAt: now };
+}
+
+function demoTimestamp(): string { return new Date().toISOString(); }
+
+function demoDigest(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return `sha256:${[...bytes].map(value => value.toString(16).padStart(2, '0')).join('')}`;
+}
+
+function createActionQueueFixture(): QueuedAction[] {
+  const projectId = crypto.randomUUID();
+  const now = demoTimestamp();
+  return [
+    { id: crypto.randomUUID(), operationId: crypto.randomUUID(), type: 'update', entityType: 'task',
+      entityId: crypto.randomUUID(), payload: { task: demoTask(crypto.randomUUID(), '保留的本地任务 A', '本地内容 A', now),
+        projectId, timestamp: Date.now(), retryCount: 0, syncState: 'pending_sync' } as QueuedAction['payload'],
+      timestamp: Date.now(), retryCount: 2, syncState: 'retry_scheduled', lastError: '网络请求超时，远端结果未知', errorType: 'timeout' },
+    { id: crypto.randomUUID(), operationId: crypto.randomUUID(), type: 'update', entityType: 'task',
+      entityId: crypto.randomUUID(), payload: { task: demoTask(crypto.randomUUID(), '保留的本地任务 B', '本地内容 B', now),
+        projectId, timestamp: Date.now(), retryCount: 0, syncState: 'pending_sync' } as QueuedAction['payload'],
+      timestamp: Date.now(), retryCount: 0, syncState: 'pending_sync' },
+  ];
+}
+
+function createRetryQueueFixture(): RetryQueueItem[] {
+  const now = demoTimestamp();
+  return [{ id: crypto.randomUUID(), type: 'task', operation: 'upsert',
+    data: demoTask(crypto.randomUUID(), '重试队列中的任务', '重试队列中的本地内容', now),
+    projectId: crypto.randomUUID(), retryCount: 1, createdAt: Date.now(),
+    sourceUserId: DEMO_EXPORT_OWNER, operationId: crypto.randomUUID(),
+    lastFailure: { errorType: 'unknown', message: '远端结果未知，等待对账', recordedAt: Date.now(), remoteOutcome: 'unknown' } }];
+}
+
+function createLegacyReviewFixture(): LegacyRetryReviewEntry[] {
+  const projectId = crypto.randomUUID();
+  const now = demoTimestamp();
+  const make = (reason: string, title: string): LegacyRetryReviewEntry => ({
+    ownerUserId: DEMO_EXPORT_OWNER,
+    reason,
+    quarantinedAt: now,
+    item: {
+      id: crypto.randomUUID(), type: 'task', operation: 'upsert',
+      data: demoTask(crypto.randomUUID(), title, `${title}的本地内容`, now),
+      projectId, retryCount: 3, createdAt: Date.now(), sourceUserId: DEMO_EXPORT_OWNER,
+      operationId: crypto.randomUUID(),
+      lastFailure: { errorType: 'unknown', message: '旧版队列项未自动重放', recordedAt: Date.now(), remoteOutcome: 'unknown' },
+    },
+    evidenceDigest: demoDigest(),
+  });
+  return [make('旧版队列项缺少写入意图', '保留的本地任务 A'), make('跨账号归属未知', '保留的本地任务 B')];
+}
+
+function createLegacyReviewArchiveFixture(): LegacyRetryReviewArchiveRecord[] {
+  const [entry] = createLegacyReviewFixture();
+  const now = demoTimestamp();
+  return [{
+    archivedAt: now,
+    exportToken: crypto.randomUUID(),
+    exportedAt: now,
+    evidenceDigest: entry.evidenceDigest,
+    operationId: entry.item.operationId,
+    id: entry.item.id,
+    reason: entry.reason,
+    quarantinedAt: entry.quarantinedAt,
+    record: entry,
+  }];
+}
+
 export const DEMO_DASHBOARD_PROVIDERS: Provider[] = [
   DemoDashboardMemoryService,
   ...[ActionQueueService, SyncStateService, RetryQueueService, AuthService,

@@ -26,6 +26,14 @@ import {
   type ConflictFingerprint,
 } from '../../../services/project-operation-conflict-fingerprint';
 import type { Connection, Project, Task } from '../../../models';
+import type {
+  LegacyRetryReviewArchiveRecord,
+  LegacyRetryReviewEntry,
+  LegacyRetryReviewExportSnapshot,
+  LegacyRetryReviewExportToken,
+  LegacyReviewArchiveResult,
+  RetryQueueItem,
+} from '../../core/services/sync/retry-queue.types';
 import { ConflictTaskDiffComponent, getSelectableConflictTaskIds, TaskResolutionMap } from '../components/conflict-task-diff.component';
 import { ProjectStore } from '../../core/state/stores';
 import { ProjectStateService } from '../../../services/project-state.service';
@@ -34,6 +42,12 @@ import { DisasterBackupService } from '../../../services/disaster-backup.service
 
 type TabKey = 'status' | 'conflicts' | 'queue';
 type ConflictAction = 'local' | 'remote' | 'merge' | 'plan' | 'resume';
+type LegacyReviewUiResultKind = 'archived' | 'blocked' | 'error';
+interface LegacyReviewUiResult {
+  kind: LegacyReviewUiResultKind;
+  message: string;
+  operationId?: string;
+}
 type OperationConflict = NonNullable<ConflictRecord['operationConflicts']>[number];
 
 interface OperationConflictSummary {
@@ -328,6 +342,29 @@ export class DashboardModalComponent implements OnInit {
   readonly pendingCount = this.actionQueue.queueSize;
   readonly deadLetterCount = this.actionQueue.deadLetterSize;
   readonly deadLetters = this.actionQueue.deadLetterQueue;
+  /** ActionQueue 待处理动作：只读展示，用于解释“待同步”数字的来源。 */
+  readonly pendingActions = this.actionQueue.pendingActions;
+  /** RetryQueue 当前条目快照；读取时刷新，不伪造实时性。 */
+  readonly retryQueueItems = signal<RetryQueueItem[]>([]);
+  /** SyncState 记录的待同步数，与两个队列实际长度分开显示。 */
+  readonly syncStatePendingCount = computed(() => this.syncService.syncState().pendingCount ?? 0);
+  readonly queueCountMismatch = computed(
+    () => this.syncStatePendingCount() !== this.retryQueueItems().length,
+  );
+  /** 旧版/跨账号隔离证据：只核对与归档，不自动重放，也不代表云端同步成功。 */
+  readonly legacyReviewEntries = signal<LegacyRetryReviewEntry[]>([]);
+  readonly legacyReviewArchive = signal<LegacyRetryReviewArchiveRecord[]>([]);
+  readonly legacyReviewExportState = signal<LegacyRetryReviewExportToken | null>(null);
+  readonly legacyReviewLoading = signal(false);
+  readonly legacyReviewReadError = signal<string | null>(null);
+  readonly legacyReviewBusyOperationId = signal<string | null>(null);
+  readonly legacyReviewResult = signal<LegacyReviewUiResult | null>(null);
+  readonly showLegacyReviewArchive = signal(false);
+  readonly legacyReviewCount = computed(() => this.legacyReviewEntries().length);
+  readonly queueBadgeCount = computed(() =>
+    this.pendingCount() + this.retryQueueItems().length + this.legacyReviewCount() + this.deadLetterCount());
+  private readonly legacyReviewExportedDigests = signal<ReadonlySet<string>>(new Set());
+  private legacyReviewLoadGeneration = 0;
   readonly hasPreservedRemoteFocusConflict = computed(() =>
     this.deadLetters().some(item => this.isPreservedRemoteFocusConflict(item))
   );
@@ -382,9 +419,15 @@ export class DashboardModalComponent implements OnInit {
     try {
       await this.retryQueue.processQueue(undefined, true);
       await this.actionQueue.processQueue();
-      const pending = this.pendingCount() + (this.syncService.syncState().pendingCount ?? 0);
-      if (this.deadLetterCount() > 0 || pending > 0 || this.hasIssues()) {
-        this.toastService.warning('同步仍需核对', `本地数据仍保留：${this.deadLetterCount()} 个失败操作，${pending} 个待处理写入。请先导出完整队列备份；本次不确认全部同步成功。`);
+      this.retryQueueItems.set(this.readRetryQueueItems());
+      const actionPending = this.pendingCount();
+      const retryPending = this.retryQueueItems().length;
+      const recordedPending = this.syncService.syncState().pendingCount ?? 0;
+      if (this.deadLetterCount() > 0 || actionPending > 0 || retryPending > 0 || recordedPending > 0 || this.hasIssues()) {
+        this.toastService.warning(
+          '同步仍需核对',
+          `本地数据仍保留：操作队列 ${actionPending} 项，重试队列 ${retryPending} 项（同步状态记录 ${recordedPending} 项），失败操作 ${this.deadLetterCount()} 个。请先导出完整恢复包；本次不确认全部同步成功。`,
+        );
       } else {
         this.toastService.warning('同步检查已结束', '当前未显示待处理操作；这不确认历史写入全部成功，请核对关键数据。');
       }
@@ -424,6 +467,7 @@ export class DashboardModalComponent implements OnInit {
     this.isExportingSafetyPackage.set(true);
     try {
       const projects = this.projectState.getProjectsWithCurrentData();
+      const legacyExportSnapshot = this.captureLegacyExportSnapshot();
       const result = await adaptDataSafetyExport({
         strict: () => this.disasterBackup.buildLocalBlob(projects, {
           autoBackupEnabled: false,
@@ -443,10 +487,13 @@ export class DashboardModalComponent implements OnInit {
         return;
       }
 
+      // 先序列化实际写出的包，再交给浏览器下载；导出许可只登记包内真实包含的证据。
+      const packageJson = await this.readBlobText(result.value.blob);
       this.downloadBlob(
         result.value.blob,
         `nanoflow-full-recovery-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.json`,
       );
+      await this.registerLegacyReviewExport(legacyExportSnapshot, packageJson);
       if (result.deferredCloudUserState) {
         this.toastService.warning('完整恢复包已导出', '云端用户状态本次未完整读取，包内 coverage 会标明该限制。');
       } else {
@@ -458,6 +505,16 @@ export class DashboardModalComponent implements OnInit {
     } finally {
       this.isExportingSafetyPackage.set(false);
     }
+  }
+
+  private async readBlobText(blob: Blob): Promise<string> {
+    if (typeof blob.text === 'function') return blob.text();
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result ?? ''));
+      reader.onerror = () => reject(reader.error);
+      reader.readAsText(blob);
+    });
   }
 
   private downloadBlob(blob: Blob, filename: string): void {
@@ -548,6 +605,7 @@ export class DashboardModalComponent implements OnInit {
       this.activeTab.set(requested);
     }
     this.loadConflicts();
+    void this.loadQueueDiagnostics();
   }
 
   /**
@@ -558,6 +616,215 @@ export class DashboardModalComponent implements OnInit {
     this.activeTab.set(tab);
     if (tab === 'conflicts') {
       void this.loadConflicts();
+    }
+    if (tab === 'queue') {
+      void this.loadQueueDiagnostics({ preserveExportedDigests: this.legacyReviewExportState() !== null });
+    }
+  }
+
+  /**
+   * 队列诊断：两个队列分别显示实际条目，旧版隔离证据单独列出。
+   * 归档只是“证据已核对并留存”，绝不在 UI 上表述为云端同步成功。
+   */
+  async loadQueueDiagnostics(options: { preserveExportedDigests?: boolean } = {}): Promise<void> {
+    const generation = ++this.legacyReviewLoadGeneration;
+    const owner = this.authService.currentUserId();
+    this.retryQueueItems.set(this.readRetryQueueItems());
+    this.legacyReviewLoading.set(true);
+    this.legacyReviewReadError.set(null);
+    try {
+      if (typeof this.retryQueue.getLegacyReviewEntries !== 'function') {
+        this.legacyReviewEntries.set([]);
+        this.legacyReviewExportState.set(null);
+        this.legacyReviewArchive.set([]);
+        this.legacyReviewExportedDigests.set(new Set());
+        return;
+      }
+      const entries = await this.retryQueue.getLegacyReviewEntries();
+      if (generation !== this.legacyReviewLoadGeneration || owner !== this.authService.currentUserId()) return;
+      const list = Array.isArray(entries) ? entries : [];
+      this.legacyReviewEntries.set(list);
+      const exported = typeof this.retryQueue.getLegacyReviewExportState === 'function'
+        ? this.retryQueue.getLegacyReviewExportState()
+        : null;
+      this.legacyReviewExportState.set(exported);
+      this.legacyReviewArchive.set(this.readLegacyReviewArchive());
+      if (options.preserveExportedDigests) {
+        const current = this.legacyReviewExportedDigests();
+        this.legacyReviewExportedDigests.set(new Set(
+          [...current].filter(digest => !!exported?.digests.includes(digest)
+            && list.some(entry => entry.evidenceDigest === digest)),
+        ));
+      } else {
+        this.legacyReviewExportedDigests.set(new Set(
+          list.map(entry => entry.evidenceDigest)
+            .filter((digest): digest is string => !!digest && !!exported?.digests.includes(digest)),
+        ));
+      }
+    } catch (error) {
+      if (generation !== this.legacyReviewLoadGeneration) return;
+      this.logger.warn('待核对证据读取失败', error);
+      this.legacyReviewReadError.set('待核对证据读取失败；记录仍保存在本地，没有被清除。');
+    } finally {
+      if (generation === this.legacyReviewLoadGeneration) this.legacyReviewLoading.set(false);
+    }
+  }
+
+  private readRetryQueueItems(): RetryQueueItem[] {
+    try {
+      return typeof this.retryQueue.getItems === 'function' ? this.retryQueue.getItems() : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private readLegacyReviewArchive(): LegacyRetryReviewArchiveRecord[] {
+    try {
+      return typeof this.retryQueue.getLegacyReviewArchive === 'function'
+        ? this.retryQueue.getLegacyReviewArchive()
+        : [];
+    } catch {
+      return [];
+    }
+  }
+
+  canArchiveLegacyEntry(entry: LegacyRetryReviewEntry): boolean {
+    return !!entry.evidenceDigest && this.legacyReviewExportedDigests().has(entry.evidenceDigest);
+  }
+
+  async archiveLegacyReviewEntry(entry: LegacyRetryReviewEntry): Promise<void> {
+    if (!this.canArchiveLegacyEntry(entry) || this.legacyReviewBusyOperationId()) {
+      this.legacyReviewResult.set({
+        kind: 'blocked',
+        message: '归档前必须先导出完整恢复包，且导出后证据未变化。本次没有移除任何记录。',
+        operationId: entry.item.operationId,
+      });
+      return;
+    }
+    const operationId = entry.item.operationId;
+    this.legacyReviewBusyOperationId.set(operationId);
+    this.legacyReviewResult.set(null);
+    try {
+      const result = await this.retryQueue.archiveLegacyReviewItem(operationId, entry.evidenceDigest);
+      if (result.archived) {
+        this.legacyReviewResult.set({
+          kind: 'archived',
+          message: '已归档为核对证据；这不代表该操作已同步到云端。',
+          operationId,
+        });
+        this.legacyReviewEntries.update(list =>
+          list.filter(item => item.item.operationId !== operationId));
+        this.legacyReviewArchive.set(this.readLegacyReviewArchive());
+        this.legacyReviewExportedDigests.update(current => {
+          const next = new Set(current);
+          next.delete(entry.evidenceDigest);
+          return next;
+        });
+        const exported = this.legacyReviewExportState();
+        if (exported) this.legacyReviewExportState.set({ ...exported });
+      } else {
+        this.legacyReviewResult.set({
+          kind: 'blocked',
+          message: this.describeArchiveFailure(result.reason),
+          operationId,
+        });
+        await this.loadQueueDiagnostics({ preserveExportedDigests: true });
+      }
+    } catch (error) {
+      this.logger.warn('归档待核对证据失败', error);
+      this.legacyReviewResult.set({
+        kind: 'error',
+        message: '归档未完成；原始证据仍保留，请重试或先导出。',
+        operationId,
+      });
+    } finally {
+      this.legacyReviewBusyOperationId.set(null);
+    }
+  }
+
+  private describeArchiveFailure(reason: LegacyReviewArchiveResult['reason']): string {
+    switch (reason) {
+      case 'not-exported': return '尚未完成有效导出，记录未归档。';
+      case 'evidence-changed': return '证据在导出后发生变化，请重新导出后再归档。';
+      case 'owner-changed': return '账号已切换，记录未归档。';
+      case 'owner-mismatch': return '记录归属与当前账号不一致，未归档。';
+      case 'storage-unavailable': return '本地存储不可用，记录未归档。';
+      case 'archive-corrupt': return '归档日志不可读，未覆盖也未删除记录。';
+      case 'archive-capacity': return '归档空间不足，记录仍保留。';
+      case 'archive-write-failed': return '归档写入未确认，记录仍保留。';
+      case 'review-write-failed': return '移除记录未确认，原始证据仍保留。';
+      case 'not-found': return '记录已不存在或已被其他标签页处理；请刷新核对。';
+      default: return '归档未完成，记录仍保留。';
+    }
+  }
+
+  shortDigest(digest: string): string {
+    if (!digest) return '无指纹';
+    const value = digest.startsWith('sha256:') ? digest.slice(7) : digest;
+    return `${value.slice(0, 8)}…${value.slice(-4)}`;
+  }
+
+  describeLegacyPayload(entry: LegacyRetryReviewEntry): string {
+    try {
+      const payload = {
+        item: entry.item.data,
+        lastFailure: entry.item.lastFailure,
+        writeIntent: entry.item.writeIntent,
+        taskIdsToDelete: entry.item.taskIdsToDelete,
+        retainedVersions: entry.retainedVersions?.map(version => ({
+          reason: version.reason,
+          quarantinedAt: version.quarantinedAt,
+          item: version.item.data,
+        })),
+      };
+      const text = JSON.stringify(payload, null, 2);
+      return text.length > 4000 ? `${text.slice(0, 4000)}\n…（已截断）` : text;
+    } catch {
+      return '无法序列化原始内容';
+    }
+  }
+
+  /** 必须在构建恢复包 blob 之前捕获；返回 null 时本次导出不登记归档许可。 */
+  private captureLegacyExportSnapshot(): LegacyRetryReviewExportSnapshot | null {
+    try {
+      return typeof this.retryQueue.captureLegacyReviewExportSnapshot === 'function'
+        ? this.retryQueue.captureLegacyReviewExportSnapshot()
+        : null;
+    } catch {
+      // fail-closed：无法捕获导出快照时，本次导出不登记归档许可，记录保持不可归档。
+      // eslint-disable-next-line no-restricted-syntax
+      return null;
+    }
+  }
+
+  private async registerLegacyReviewExport(
+    snapshot: LegacyRetryReviewExportSnapshot | null,
+    packageJson: string,
+  ): Promise<void> {
+    if (!snapshot || snapshot.records.length === 0) {
+      this.legacyReviewExportState.set(
+        typeof this.retryQueue.getLegacyReviewExportState === 'function'
+          ? this.retryQueue.getLegacyReviewExportState()
+          : null,
+      );
+      return;
+    }
+    if (typeof this.retryQueue.markLegacyReviewExported !== 'function') return;
+    const token = await this.retryQueue.markLegacyReviewExported({ snapshot, packageJson });
+    this.legacyReviewExportState.set(token);
+    if (!token) {
+      this.legacyReviewExportedDigests.set(new Set());
+      this.toastService.warning('导出许可未登记', '恢复包未包含全部待核对证据；记录仍保留，请重新导出。');
+      return;
+    }
+    // 许可中的 digest 来自实际包内容；只允许它们对应的当前条目归档。
+    this.legacyReviewExportedDigests.set(new Set(
+      this.legacyReviewEntries()
+        .map(entry => entry.evidenceDigest)
+        .filter((digest): digest is string => !!digest && token.digests.includes(digest)),
+    ));
+    if (token.itemCount < snapshot.records.length) {
+      this.toastService.warning('导出期间证据发生变化', '新增或变化的记录仍需重新导出后才能归档。');
     }
   }
 

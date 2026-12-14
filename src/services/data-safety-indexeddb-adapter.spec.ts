@@ -523,6 +523,29 @@ describe('data-safety IndexedDB adapter', () => {
       quarantinedAt: '2026-06-16T00:00:00.000Z',
       ownerUserId: 'user-2',
     };
+    const archiveMarkBase = {
+      operationId: 'operation-review-existing',
+      id: 'retry-review-existing',
+      reason: 'existing terminal outcome',
+      quarantinedAt: '2026-06-15T23:58:00.000Z',
+      archivedAt: '2026-06-16T00:30:00.000Z',
+      exportToken: 'export-token-existing',
+      exportedAt: '2026-06-16T00:20:00.000Z',
+    };
+    const existingArchiveMark = { ...archiveMarkBase, evidenceDigest: `sha256:${'1'.repeat(64)}` };
+    const incomingArchiveMark = {
+      ...archiveMarkBase,
+      evidenceDigest: `sha256:${'2'.repeat(64)}`,
+      exportToken: 'export-token-backup',
+      id: 'retry-review-backup',
+      operationId: 'operation-review-backup',
+    };
+    const foreignArchiveMark = {
+      ...archiveMarkBase,
+      evidenceDigest: `sha256:${'3'.repeat(64)}`,
+      exportToken: 'export-token-foreign',
+      id: 'retry-review-foreign',
+    };
     localStorage.setItem(
       'nanoflow.retry-queue.legacy-review.user-1',
       JSON.stringify([existingReviewItem]),
@@ -531,6 +554,12 @@ describe('data-safety IndexedDB adapter', () => {
       'nanoflow.retry-queue.legacy-review.user-2',
       JSON.stringify([foreignReviewItem]),
     );
+    localStorage.setItem('nanoflow.retry-queue.legacy-review-archive.user-1', JSON.stringify({
+      schemaVersion: 1, marks: [existingArchiveMark],
+    }));
+    localStorage.setItem('nanoflow.retry-queue.legacy-review-archive.user-2', JSON.stringify({
+      schemaVersion: 1, marks: [foreignArchiveMark],
+    }));
     const replayEntry: DataSafetyReplayEntry = {
       operationId: 'op-retry-1',
       entityType: 'task',
@@ -572,6 +601,7 @@ describe('data-safety IndexedDB adapter', () => {
       localState: {
         retryQueue: [retryQueueItem],
         legacyRetryReview: [incomingReviewItem],
+        legacyRetryReviewArchive: [incomingArchiveMark],
         actionQueue: [actionQueueItem],
         deadLetters: [deadLetterItem],
         conflicts: [],
@@ -606,6 +636,10 @@ describe('data-safety IndexedDB adapter', () => {
       .toEqual([existingReviewItem, incomingReviewItem]);
     expect(JSON.parse(localStorage.getItem('nanoflow.retry-queue.legacy-review.user-2') ?? '[]'))
       .toEqual([foreignReviewItem]);
+    expect(JSON.parse(localStorage.getItem('nanoflow.retry-queue.legacy-review-archive.user-1') ?? '{}'))
+      .toMatchObject({ schemaVersion: 1, marks: [existingArchiveMark, incomingArchiveMark] });
+    expect(JSON.parse(localStorage.getItem('nanoflow.retry-queue.legacy-review-archive.user-2') ?? '{}'))
+      .toMatchObject({ schemaVersion: 1, marks: [foreignArchiveMark] });
     expect(JSON.parse(localStorage.getItem('nanoflow.action-queue.user-1') ?? '[]')).toEqual([actionQueueItem]);
     queueBackupDb = await openQueueBackupDatabase();
     await expect(getStoreValue(queueBackupDb, 'queue-backup', 'queue-backup:user-1')).resolves.toMatchObject({

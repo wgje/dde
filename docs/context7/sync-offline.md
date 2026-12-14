@@ -343,3 +343,5 @@ Attachment upload export uses `snapshotPendingUploadsForExport` rather than the 
 Conflict resolution persists both snapshots before applying a decision. A stale remote acknowledgement retires the old handoff without treating it as success; the next explicit choice loads a fresh remote baseline and uses a new decision identity. Existing structural write fences still defer the whole project write. Endpoint identity conflicts require an explicit local or remote choice. Conflict exports retain source fingerprints, field differences and retired handoff identity. Structured merge failures are session-scoped; retained snapshots survive reload, but the transient failure view does not.
 
 Conflict surfaces inherit the shared theme CSS variables and use the existing `data-color-mode` contract. They do not maintain an independent light/dark palette or font stack. Development previews cover dark content and both light/dark empty states.
+
+Conflict action text uses the shared strong-text token; filled primary actions darken the theme color to preserve text contrast across the supported light and dark themes.

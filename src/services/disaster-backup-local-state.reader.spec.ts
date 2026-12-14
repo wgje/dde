@@ -1040,6 +1040,40 @@ describe('DisasterBackupLocalStateReader', () => {
       .not.toContain('operation-review-owner');
   });
 
+  it('exports archived legacy review marks from only the captured owner bucket', async () => {
+    const ownerMark = {
+      evidenceDigest: `sha256:${'a'.repeat(64)}`,
+      operationId: 'operation-review-owner',
+      id: 'retry-review-owner',
+      reason: 'terminal outcome requires review',
+      quarantinedAt: '2026-06-16T00:00:00.000Z',
+      archivedAt: '2026-06-17T00:00:00.000Z',
+      exportToken: 'export-token-owner',
+      exportedAt: '2026-06-17T00:00:00.000Z',
+    };
+    const foreignMark = { ...ownerMark, evidenceDigest: `sha256:${'b'.repeat(64)}`, exportToken: 'export-token-foreign' };
+    localStorage.setItem('nanoflow.retry-queue.legacy-review-archive.user-1', JSON.stringify({
+      schemaVersion: 1, marks: [ownerMark],
+    }));
+    localStorage.setItem('nanoflow.retry-queue.legacy-review-archive.user-2', JSON.stringify({
+      schemaVersion: 1, marks: [foreignMark],
+    }));
+
+    const localState = await createReader().readLocalState('user-1', new Set(['project-1']));
+
+    expect(localState.legacyRetryReviewArchive).toEqual([ownerMark]);
+  });
+
+  it('fails the local-state export instead of omitting malformed owner archive marks', async () => {
+    localStorage.setItem('nanoflow.retry-queue.legacy-review-archive.user-1', JSON.stringify({
+      schemaVersion: 1,
+      marks: [{ evidenceDigest: 'not-a-digest' }],
+    }));
+
+    await expect(createReader().readLocalState('user-1', new Set(['project-1'])))
+      .rejects.toThrow(/Legacy Retry Review archive read failed|archive/i);
+  });
+
   it('exports only the current owner raw and reports unknown/foreign evidence without payloads', async () => {
     const rawOwner = JSON.stringify([{
       action: { id: 'legacy-owner', operationId: 'legacy-owner-operation', type: 'update', entityType: 'task', entityId: 'task-1', payload: { task: { id: 'task-1', content: 'owner raw' } }, timestamp: 1, retryCount: 0 },

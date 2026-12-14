@@ -76,6 +76,20 @@
     }
   </div>
 } @else if (embedded()) {
+  @if (sidebarSummary()) {
+    <button
+      type="button"
+      data-testid="sync-status-sidebar-summary"
+      (click)="openSidebarSummaryCenter(); $event.stopPropagation()"
+      class="sidebar-summary"
+      [attr.aria-label]="sidebarSummaryText() + '，查看同步详情'">
+      <span class="sidebar-summary-dot" [ngClass]="statusDotClass()" [class.animate-pulse]="isSyncing() || pendingCount() > 0"></span>
+      <span class="sidebar-summary-label">{{ sidebarSummaryText() }}</span>
+      <svg class="sidebar-summary-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+        <path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7"/>
+      </svg>
+    </button>
+  } @else {
   <div class="w-full overflow-hidden rounded-xl border border-stone-200 bg-stone-50/70 dark:border-stone-700 dark:bg-stone-800/60">
     <div class="flex min-w-0 items-center gap-2.5 px-3 py-3">
       <div data-testid="sync-status-indicator" class="h-2.5 w-2.5 flex-shrink-0 rounded-full"
@@ -289,6 +303,7 @@
       </div>
     }
   </div>
+  }
 } @else {
   <ng-container *ngTemplateOutlet="fullPanel"></ng-container>
 }

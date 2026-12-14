@@ -7,6 +7,8 @@ import type {
 import type { Task, Project, Connection, BlackBoxEntry } from '../../../../models';
 
 export type { TaskDeleteBaseUpdatedAtMap } from '../../../../services/action-queue.types';
+import type { LegacyRetryReviewArchiveMark } from '../../../../services/legacy-retry-review-backup.helpers';
+export type { LegacyRetryReviewArchiveMark } from '../../../../services/legacy-retry-review-backup.helpers';
 
 export interface RetryTaskDeleteData {
   id: string;
@@ -128,6 +130,55 @@ export interface LegacyRetryReviewItem {
   reason: string;
   quarantinedAt: string;
   ownerUserId: string;
+  /** 同一队列信封内保留的后续证据；导出/恢复/归档必须整体处理。 */
+  retainedVersions?: LegacyRetryReviewItem[];
+}
+
+/** 可操作视图：在原始隔离记录上附带内容指纹（不持久化）。 */
+export interface LegacyRetryReviewEntry extends LegacyRetryReviewItem {
+  /** 整个信封（含 retainedVersions）的规范化 SHA-256 指纹。 */
+  evidenceDigest: string;
+}
+
+/** 完整恢复包导出成功后登记的归档许可。 */
+export interface LegacyRetryReviewExportToken {
+  token: string;
+  ownerUserId: string;
+  exportedAt: string;
+  itemCount: number;
+  digests: string[];
+}
+
+export type LegacyReviewArchiveReason =
+  | 'archived'
+  | 'not-found'
+  | 'evidence-changed'
+  | 'not-exported'
+  | 'owner-mismatch'
+  | 'owner-changed'
+  | 'storage-unavailable'
+  | 'archive-corrupt'
+  | 'archive-capacity'
+  | 'archive-write-failed'
+  | 'review-write-failed';
+
+export interface LegacyReviewArchiveResult {
+  archived: boolean;
+  reason: LegacyReviewArchiveReason;
+  operationId: string;
+  archivedAt?: string;
+}
+
+/** 导出前快照：必须在构建恢复包 blob 之前捕获。 */
+export interface LegacyRetryReviewExportSnapshot {
+  ownerUserId: string;
+  capturedAt: string;
+  records: LegacyRetryReviewItem[];
+}
+
+/** 归档视图：overlay 标记 + 仍在原始存储中的完整记录字节。 */
+export interface LegacyRetryReviewArchiveRecord extends LegacyRetryReviewArchiveMark {
+  record: LegacyRetryReviewItem;
 }
 
 /**

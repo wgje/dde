@@ -516,7 +516,7 @@ describe('DemoDashboardPreviewComponent', () => {
   it('mounts the real dashboard status tab with local-only normal state', async () => {
     const fixture = await render('status');
     expect(fixture.debugElement.query(By.directive(DashboardModalComponent))).toBeTruthy();
-    expect(fixture.nativeElement.textContent).toContain('系统仪表盘');
+    expect(fixture.nativeElement.textContent).toContain('同步');
     expect(fixture.nativeElement.textContent).toContain('数据保存在本地');
     expect(fixture.componentInstance.memory.currentUserId()).toBeNull();
   });
@@ -588,6 +588,61 @@ describe('DemoDashboardPreviewComponent', () => {
     expect(fixture.componentInstance.memory.deadLetterSize()).toBe(1);
     expect(network).not.toHaveBeenCalled();expect(writes).not.toHaveBeenCalled();
     network.mockRestore();writes.mockRestore();
+  });
+
+  it('mounts legacy review evidence with separate queue counters and real payload text', async () => {
+    const fixture = await render('review');
+    const element = fixture.nativeElement as HTMLElement;
+    expect(fixture.debugElement.query(By.directive(DashboardModalComponent)).componentInstance.activeTab()).toBe('queue');
+    expect(element.querySelectorAll('[data-testid=legacy-review-item]')).toHaveLength(2);
+    expect(element.querySelector('[data-testid=legacy-review-count]')?.textContent).toContain('2');
+    expect(element.querySelector('[data-testid=action-queue-count]')?.textContent).toContain('2');
+    expect(element.querySelector('[data-testid=retry-queue-count]')?.textContent).toContain('1');
+    expect(element.querySelector('[data-testid=sync-state-count]')?.textContent).toContain('1');
+    expect(element.textContent).toContain('旧版队列项缺少写入意图');
+    const details = element.querySelector('[data-testid=queue-details]') as HTMLDetailsElement;
+    details.open = true; fixture.detectChanges();
+    expect(element.querySelector('[data-testid=action-queue-details]')).toBeTruthy();
+    expect(element.querySelector('[data-testid=retry-queue-details]')).toBeTruthy();
+    fixture.destroy();
+  });
+
+  it('archives only after exporting the package and labels it as evidence acknowledgement', async () => {
+    const createObjectURL = vi.fn(() => 'blob:preview');
+    vi.stubGlobal('URL', { createObjectURL, revokeObjectURL: vi.fn() });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    try {
+      const fixture = await render('review');
+      const element = fixture.nativeElement as HTMLElement;
+      const archiveBefore = element.querySelector('[data-testid=legacy-review-archive]') as HTMLButtonElement;
+      expect(archiveBefore.disabled).toBe(true);
+      (element.querySelector('[data-testid=legacy-review-export]') as HTMLButtonElement).click();
+      await fixture.whenStable(); await settleExport(); fixture.detectChanges();
+      const archive = element.querySelector('[data-testid=legacy-review-archive]') as HTMLButtonElement;
+      expect(archive.disabled).toBe(false);
+      archive.click();
+      await fixture.whenStable(); fixture.detectChanges();
+      expect(element.textContent).toContain('不代表该操作已同步到云端');
+      expect(element.querySelectorAll('[data-testid=legacy-review-item]')).toHaveLength(1);
+      expect(element.textContent).toContain('已归档证据 1');
+      fixture.destroy();
+    } finally {
+      click.mockRestore(); vi.unstubAllGlobals();
+    }
+  });
+
+  it('shows archived evidence without pretending the queue synced', async () => {
+    const fixture = await render('review-archived');
+    const element = fixture.nativeElement as HTMLElement;
+    expect(element.textContent).toContain('没有待核对证据');
+    expect(element.textContent).toContain('已归档证据 1');
+    expect(element.textContent).not.toContain('操作已同步');
+    (Array.from(element.querySelectorAll('button')) as HTMLButtonElement[])
+      .find(button => button.textContent?.includes('已归档证据'))!.click();
+    fixture.detectChanges();
+    expect(element.querySelector('[data-testid=legacy-review-archive]')).toBeTruthy();
+    expect(element.textContent).toContain('旧版队列项缺少写入意图');
+    fixture.destroy();
   });
 
 });

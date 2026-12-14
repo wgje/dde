@@ -196,6 +196,7 @@ describe('TaskSyncOperationsService', () => {
       getUpsertPayload: () => upsertPayload,
       loadDataSafetyAudit: ownerUserId => new DataSafetyAuditPersistence().load(ownerUserId),
       createSyncRpcResult,
+      mockClient,
       mockSyncRpcClient,
       mockRetryQueue,
       mockSyncState,
@@ -306,6 +307,7 @@ describe('TaskSyncOperationsService', () => {
     localStorage.clear();
     resetBrowserNetworkSuspensionTrackingForTests();
     setVisibilityState('visible');
+    mockClient.from.mockReset();
     mockClient.from.mockImplementation(defaultMockClientFrom);
     mockSyncRpcClient.isFeatureEnabled.mockReturnValue(false);
     mockSyncRpcClient.isClientRejected.mockReturnValue(false);

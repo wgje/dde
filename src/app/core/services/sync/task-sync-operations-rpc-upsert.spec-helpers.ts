@@ -3,6 +3,7 @@ import { expect, it, vi, type Mock } from 'vitest';
 import type { Task } from '../../../../models';
 import type { SyncRpcResult } from '../../../../services/sync-rpc-client.service';
 import { isRetryDeferredError } from '../../../../utils/retry-deferred-error';
+import { resolveRemoteVersionConflictEvidence } from '../../../../services/action-queue-operation-conflict.helpers';
 import { registerTaskSyncOperationsRpcUpsertCasSpecs } from './task-sync-operations-rpc-upsert-cas.spec-helpers';
 import type { TaskSyncOperationsService } from './task-sync-operations.service';
 
@@ -36,6 +37,7 @@ export interface TaskSyncOperationsRpcUpsertSpecContext {
     } | null;
   };
   createSyncRpcResult(overrides?: Partial<SyncRpcResult>): SyncRpcResult;
+  mockClient: { from: MockFn };
   mockSyncRpcClient: {
     isFeatureEnabled: MockFn;
     isClientRejected: MockFn;
@@ -802,6 +804,100 @@ export function registerTaskSyncOperationsRpcUpsertSpecs(
     expect(mockSyncState.setSyncError).not.toHaveBeenCalled();
   });
 
+  it('queue-only remote tombstone becomes a durable task conflict and never upserts', async () => {
+    const { service, mockClient, mockRetryQueue, mockSyncRpcClient, mockSyncState } = getContext();
+    const task = createTask({
+      id: 'task-replay-remote-tombstone',
+      content: 'local content must remain inspectable',
+      updatedAt: '2026-12-13T10:00:00.000Z',
+    });
+    const tombstone = {
+      task_id: task.id,
+      project_id: 'project-1',
+      deleted_at: '2026-12-14T02:00:00.123456Z',
+      deleted_by: 'user-1',
+    };
+    mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
+    setTaskTombstoneReadResult(mockClient, { data: tombstone, error: null });
+    const input = createTaskReplayInput(task);
+
+    const result = await service.pushTaskFromActionQueue(input);
+
+    expect(result.outcome).toBe('conflict');
+    if (result.outcome !== 'conflict') return;
+    const evidence = resolveRemoteVersionConflictEvidence(result.error, ['TASK_REMOTE_TOMBSTONE_NEWER']);
+    expect(evidence).toMatchObject({
+      code: 'TASK_REMOTE_TOMBSTONE_NEWER',
+      reason: 'remote-tombstone',
+      operationId: input.actionOperationId,
+    });
+    expect(evidence?.details).toMatchObject({
+      taskId: task.id,
+      projectId: 'project-1',
+      remoteUpdatedAt: tombstone.deleted_at,
+      reason: 'remote-tombstone',
+      operationId: input.actionOperationId,
+      localUpdatedAt: task.updatedAt,
+      localEntity: expect.objectContaining({ id: task.id, content: 'local content must remain inspectable' }),
+      remoteEntity: expect.objectContaining({ id: task.id, deletedAt: tombstone.deleted_at }),
+      remoteTombstone: tombstone,
+    });
+    expect(mockSyncRpcClient.upsertTask).not.toHaveBeenCalled();
+    expect(mockRetryQueue.commitTaskReplay).not.toHaveBeenCalled();
+    expect(mockSyncState.setSyncError).not.toHaveBeenCalled();
+  });
+
+  it('queue-only tombstone read unknown fails closed into the existing durable handoff path', async () => {
+    const { service, mockClient, mockRetryQueue, mockSyncRpcClient } = getContext();
+    const task = createTask({ id: 'task-replay-tombstone-read-unknown' });
+    mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
+    mockRetryQueue.commitTaskReplay.mockResolvedValueOnce({ status: 'committed' });
+    setTaskTombstoneReadResult(mockClient, {
+      data: null,
+      error: { code: '503', message: 'Service Unavailable' },
+    });
+
+    await expect(service.pushTaskFromActionQueue(createTaskReplayInput(task)))
+      .resolves.toEqual({ outcome: 'handoff' });
+
+    expect(mockSyncRpcClient.upsertTask).not.toHaveBeenCalled();
+    expect(mockRetryQueue.commitTaskReplay).toHaveBeenCalledOnce();
+  });
+
+  it('queue-only tombstone observation after owner fence loss is stale and publishes nothing', async () => {
+    const { service, mockClient, mockRetryQueue, mockSyncRpcClient } = getContext();
+    const task = createTask({ id: 'task-replay-tombstone-fence-lost' });
+    const tombstone = {
+      task_id: task.id,
+      project_id: 'project-1',
+      deleted_at: '2026-12-14T02:00:00.123456Z',
+      deleted_by: 'user-1',
+    };
+    let current = true;
+    let resolveRead!: (result: TaskTombstoneReadResult) => void;
+    const pendingRead = new Promise<TaskTombstoneReadResult>(resolve => { resolveRead = resolve; });
+    mockClient.from.mockImplementationOnce((table: string) => {
+      expect(table).toBe('task_tombstones');
+      return {
+        select: vi.fn(() => ({
+          eq: vi.fn(() => ({ maybeSingle: vi.fn(() => pendingRead) })),
+        })),
+      };
+    });
+    mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
+    const pending = service.pushTaskFromActionQueue({
+      ...createTaskReplayInput(task),
+      isFenceCurrent: () => current,
+    });
+
+    current = false;
+    resolveRead({ data: tombstone, error: null });
+
+    await expect(pending).resolves.toEqual({ outcome: 'stale' });
+    expect(mockSyncRpcClient.upsertTask).not.toHaveBeenCalled();
+    expect(mockRetryQueue.commitTaskReplay).not.toHaveBeenCalled();
+  });
+
   registerTaskSyncOperationsRpcUpsertCasSpecs(getContext);
 }
 
@@ -816,4 +912,23 @@ function createTaskReplayInput(task: Task) {
     leaseSignal: new AbortController().signal,
     isFenceCurrent: () => true,
   };
+}
+
+type TaskTombstoneReadResult = {
+  data: { task_id: string; project_id: string; deleted_at: string; deleted_by: string | null } | null;
+  error: unknown;
+};
+
+function setTaskTombstoneReadResult(
+  mockClient: { from: MockFn },
+  result: TaskTombstoneReadResult,
+): void {
+  mockClient.from.mockImplementationOnce((table: string) => {
+    expect(table).toBe('task_tombstones');
+    return {
+      select: vi.fn(() => ({
+        eq: vi.fn(() => ({ maybeSingle: vi.fn(async () => result) })),
+      })),
+    };
+  });
 }

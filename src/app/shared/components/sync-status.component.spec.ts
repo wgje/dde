@@ -50,6 +50,13 @@ type MutableSyncStatusComponent = {
   clearPendingTimers: () => void;
 };
 
+type MutableEmbeddedSyncStatusComponent = {
+  embedded: ReturnType<typeof signal<boolean>>;
+  sidebarSummary: ReturnType<typeof signal<boolean>>;
+  openQueueCenterEvent: SyncStatusComponent['openQueueCenterEvent'];
+  openConflictCenterEvent: SyncStatusComponent['openConflictCenterEvent'];
+};
+
 describe('SyncStatusComponent', () => {
   let fixture: ComponentFixture<SyncStatusComponent>;
   const pendingActions = signal<QueuedAction[]>([]);
@@ -633,6 +640,49 @@ describe('SyncStatusComponent', () => {
     const button=fixture.nativeElement.querySelector('[data-testid=sync-status-review-legacy]');
     expect(button).toBeTruthy();button.click();expect(opened).toHaveBeenCalledOnce();
     expect(TestBed.inject(RetryQueueService).processQueue).not.toHaveBeenCalled();
+  });
+
+  it('mobile sidebar summary is one bounded row and opens the legacy review center', () => {
+    const embedded = TestBed.createComponent(SyncStatusComponent);
+    const component = embedded.componentInstance as unknown as MutableEmbeddedSyncStatusComponent;
+    component.embedded = signal(true);
+    component.sidebarSummary = signal(true);
+    legacyReviewCount.set(2);
+    embedded.detectChanges();
+
+    const summary = embedded.nativeElement.querySelector('[data-testid=sync-status-sidebar-summary]') as HTMLButtonElement;
+    expect(summary).not.toBeNull();
+    expect(summary.classList.contains('sidebar-summary')).toBe(true);
+    expect(summary.textContent).toContain('2 项待核对');
+    expect(embedded.nativeElement.querySelector('[data-testid=sync-status-export-safety-package-legacy-review]')).toBeNull();
+
+    const opened = vi.fn();
+    component.openQueueCenterEvent.subscribe(opened);
+    summary.click();
+    expect(opened).toHaveBeenCalledOnce();
+    embedded.destroy();
+  });
+
+  it('mobile sidebar summary gives unresolved conflicts priority over review records', () => {
+    const embedded = TestBed.createComponent(SyncStatusComponent);
+    const component = embedded.componentInstance as unknown as MutableEmbeddedSyncStatusComponent;
+    component.embedded = signal(true);
+    component.sidebarSummary = signal(true);
+    legacyReviewCount.set(2);
+    conflictCount.set(1);
+    embedded.detectChanges();
+
+    const summary = embedded.nativeElement.querySelector('[data-testid=sync-status-sidebar-summary]') as HTMLButtonElement;
+    expect(summary.textContent).toContain('1 个冲突待处理');
+
+    const opened = vi.fn();
+    const queued = vi.fn();
+    component.openConflictCenterEvent.subscribe(opened);
+    component.openQueueCenterEvent.subscribe(queued);
+    summary.click();
+    expect(opened).toHaveBeenCalledOnce();
+    expect(queued).not.toHaveBeenCalled();
+    embedded.destroy();
   });
 
   it('full status panel exposes a working conflict resolution action', () => {

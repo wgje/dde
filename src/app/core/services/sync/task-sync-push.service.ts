@@ -2,6 +2,7 @@ import { Injectable } from '@angular/core';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { REQUEST_THROTTLE_CONFIG } from '../../../../config';
 import type { Task } from '../../../../models';
+import type { TaskTombstoneRow } from '../../../../models/supabase-auxiliary-types';
 import { nowISO } from '../../../../utils/date';
 import { isPermanentFailureError, PermanentFailureError } from '../../../../utils/permanent-failure-error';
 import { createRetryDeferredError, isRetryDeferredError } from '../../../../utils/retry-deferred-error';
@@ -15,6 +16,7 @@ import { supabaseErrorToError, type EnhancedError } from '../../../../utils/supa
 import { TaskSyncOperationsBase } from './task-sync-operations-base.service';
 import type {
   TaskActionQueueReplayInput,
+  TaskActionQueueReplayFence,
   TaskActionQueueReplayResult,
   TaskPushExecutionOutcome,
   TaskPushRequest,
@@ -145,10 +147,15 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
         operationId: fence.actionOperationId,
         replayFence: fence,
       };
-      if (await this.isTaskRemoteTombstoned(client, request, fence.leaseSignal)) {
-        return fence.isCurrent() ? { outcome: 'deferred' } : { outcome: 'stale' };
-      }
+      const observedTombstone = await this.readTaskRemoteTombstone(
+        client,
+        request,
+        fence.leaseSignal,
+      );
       if (!fence.isCurrent()) return { outcome: 'stale' };
+      if (observedTombstone) {
+        return this.createRemoteTombstoneReplayConflict(fence, observedTombstone);
+      }
 
       const requestVersion = captureSyncResponseVersion(fence.durableTask);
       const result = await this.syncRpcClient!.upsertTask({
@@ -410,18 +417,7 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
     request: TaskPushRequest,
     signal?: AbortSignal,
   ): Promise<boolean> {
-    const { data: tombstone, error: tombstoneError } = await this.applyOptionalAbortSignal(
-      client
-        .from('task_tombstones')
-        .select('task_id')
-        .eq('task_id', request.task.id),
-      signal,
-    ).maybeSingle();
-
-    if (tombstoneError) {
-      throw supabaseErrorToError(tombstoneError);
-    }
-
+    const tombstone = await this.readTaskRemoteTombstone(client, request, signal);
     if (!tombstone) {
       return false;
     }
@@ -431,6 +427,76 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
       projectId: request.projectId,
     });
     return true;
+  }
+
+  private async readTaskRemoteTombstone(
+    client: SupabaseClient,
+    request: TaskPushRequest,
+    signal?: AbortSignal,
+  ): Promise<TaskTombstoneRow | null> {
+    const { data: tombstone, error: tombstoneError } = await this.applyOptionalAbortSignal(
+      client
+        .from('task_tombstones')
+        .select('task_id, project_id, deleted_at, deleted_by')
+        .eq('task_id', request.task.id),
+      signal,
+    ).maybeSingle();
+
+    if (tombstoneError) {
+      throw supabaseErrorToError(tombstoneError);
+    }
+    return (tombstone as TaskTombstoneRow | null) ?? null;
+  }
+
+  private createRemoteTombstoneReplayConflict(
+    fence: TaskActionQueueReplayFence,
+    tombstone: TaskTombstoneRow,
+  ): TaskActionQueueReplayResult {
+    const remoteUpdatedAt = tombstone.deleted_at;
+    const conflict = this.createRemoteNewerConflictError(
+      fence.durableTask.id,
+      fence.projectId,
+      remoteUpdatedAt,
+      'remote-tombstone',
+      {
+        operationId: fence.actionOperationId,
+        localUpdatedAt: fence.durableTask.updatedAt ?? null,
+        rpcReason: 'remote_tombstone_guard',
+      },
+    );
+    conflict.message = '云端任务已删除，本地写入未应用';
+    const details = (conflict as unknown as { details: Record<string, unknown> }).details;
+    details.localEntity = fence.durableTask;
+    details.remoteEntity = this.buildRemoteTombstoneTask(tombstone);
+    details.remoteTombstone = { ...tombstone };
+    details.remoteEvidenceKind = 'tombstone';
+    this.logger.info('queue-only task replay observed remote tombstone', {
+      taskId: fence.durableTask.id,
+      projectId: fence.projectId,
+      operationId: fence.actionOperationId,
+      remoteDeletedAt: remoteUpdatedAt,
+      remoteDeletedBy: tombstone.deleted_by,
+    });
+    return { outcome: 'conflict', error: conflict };
+  }
+
+  private buildRemoteTombstoneTask(tombstone: TaskTombstoneRow): Task {
+    return {
+      id: tombstone.task_id,
+      title: '',
+      content: '',
+      stage: null,
+      parentId: null,
+      order: 0,
+      rank: 0,
+      status: 'active',
+      x: 0,
+      y: 0,
+      createdDate: tombstone.deleted_at,
+      updatedAt: tombstone.deleted_at,
+      displayId: '',
+      deletedAt: tombstone.deleted_at,
+    };
   }
 
   private async executeTaskPushAttempt(

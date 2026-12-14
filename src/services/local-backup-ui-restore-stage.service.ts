@@ -55,9 +55,15 @@ import { LocalBackupUiBlackBoxRestoreService } from './local-backup-ui-black-box
 import { createLocalBackupUiRestoreJournal } from './local-backup-ui-restore-journal';
 import {
   collectLegacyRetryReviewQueueIdentityOverlapErrors,
+  isLegacyRetryReviewArchiveMark,
+  mergeLegacyRetryReviewArchiveMarks,
   mergeLegacyRetryReviewItems,
+  ownerScopedLegacyRetryReviewArchiveStorageKey,
+  parseLegacyRetryReviewArchiveStorageValue,
   parseLegacyRetryReviewItems,
+  restoreOwnerScopedLegacyRetryReviewArchiveStorageValue,
   restoreOwnerScopedLegacyRetryReviewStorageValue,
+  serializeLegacyRetryReviewArchiveMarks,
   writeOwnerScopedLegacyRetryReviewItems,
 } from './legacy-retry-review-backup.helpers';
 import { restoreExactLegacyActionReviewForOwner } from './legacy-action-review-backup.helpers';
@@ -681,10 +687,42 @@ export class LocalBackupUiRestoreStageService {
         writeOwnerScopedLegacyRetryReviewItems(ownerUserId, targetLegacyReviewItems);
         await context.checkpoint();
       }
+      await this.mergeLegacyReviewArchiveFromBackup(
+        input.backup.localState?.legacyRetryReviewArchive,
+        ownerUserId,
+        context,
+      );
       return restoredCount;
     });
   }
 
+  private async mergeLegacyReviewArchiveFromBackup(
+    incomingArchiveMarks: unknown,
+    ownerUserId: string,
+    context: LocalBackupUiRestoreStageOperationContext,
+  ): Promise<void> {
+    if (incomingArchiveMarks === undefined) return;
+    if (!Array.isArray(incomingArchiveMarks) || !incomingArchiveMarks.every(isLegacyRetryReviewArchiveMark)) {
+      throw new Error('Invalid backup legacy review archive marks');
+    }
+    const archiveKey = ownerScopedLegacyRetryReviewArchiveStorageKey(ownerUserId);
+    const currentMarks = parseLegacyRetryReviewArchiveStorageValue(
+      readRawLocalStorageValue(archiveKey),
+      ownerUserId,
+    );
+    const mergedMarks = mergeLegacyRetryReviewArchiveMarks(currentMarks, incomingArchiveMarks);
+    if (mergedMarks.overflow) throw new Error('Backup legacy review archive exceeds capacity');
+    localStorage.setItem(archiveKey, serializeLegacyRetryReviewArchiveMarks(mergedMarks.marks));
+    await context.checkpoint();
+    const archivedActual = parseLegacyRetryReviewArchiveStorageValue(
+      readRawLocalStorageValue(archiveKey),
+      ownerUserId,
+    );
+    if (JSON.stringify(archivedActual) !== JSON.stringify(mergedMarks.marks)) {
+      throw new Error('backup legacy retry review archive restore read-back failed');
+    }
+    await context.checkpoint();
+  }
   private async readRetryQueue(
     ownerUserId: string,
     preImage: LocalBackupUiRestoreRetryQueuePreImage,
@@ -705,6 +743,9 @@ export class LocalBackupUiRestoreStageService {
       ...(preImage.legacyReviewLocalStorageValue === undefined
         ? {}
         : { legacyReviewLocalStorageValue: snapshot.legacyRetryReviewLocalStorageValue ?? null }),
+      ...(preImage.legacyReviewArchiveLocalStorageValue === undefined
+        ? {}
+        : { legacyReviewArchiveLocalStorageValue: snapshot.legacyRetryReviewArchiveLocalStorageValue ?? null }),
       ...(preImage.legacyActionReview === undefined
         ? {}
         : { legacyActionReview: snapshot.legacyActionReviewLocalStorageValue }),
@@ -733,6 +774,14 @@ export class LocalBackupUiRestoreStageService {
         restoreOwnerScopedLegacyRetryReviewStorageValue(
           ownerUserId,
           snapshot.legacyReviewLocalStorageValue,
+        );
+        await context.checkpoint();
+      }
+      if (snapshot.legacyReviewArchiveLocalStorageValue !== undefined) {
+        await context.checkpoint();
+        restoreOwnerScopedLegacyRetryReviewArchiveStorageValue(
+          ownerUserId,
+          snapshot.legacyReviewArchiveLocalStorageValue,
         );
         await context.checkpoint();
       }
@@ -1112,4 +1161,8 @@ function disableForwardStageApplies(
     ...effects[stage],
     apply: () => forbidStartupRecoveryForwardApply(stage),
   }])) as unknown as Record<LocalBackupUiRestoreStage, LocalBackupUiRestoreStageEffect>;
+}
+function readRawLocalStorageValue(key: string): string | null {
+  if (typeof localStorage === 'undefined') return null;
+  return localStorage.getItem(key);
 }

@@ -15,6 +15,14 @@ import { ConflictAutoResolverService } from '../../../services/conflict-auto-res
 import { ProjectStore } from '../../core/state/stores';
 import { ProjectStateService } from '../../../services/project-state.service';
 import { DisasterBackupService } from '../../../services/disaster-backup.service';
+import { UserSessionService } from '../../../services/user-session.service';
+import type {
+  LegacyRetryReviewArchiveRecord,
+  LegacyRetryReviewEntry,
+  LegacyRetryReviewExportSnapshot,
+  LegacyRetryReviewExportToken,
+  RetryQueueItem,
+} from '../../core/services/sync/retry-queue.types';
 
 const retainedMessage = '远端专注会话已更新，本地变更已保留等待处理';
 function failedItem(id: string, retained = false): DeadLetterItem {
@@ -29,19 +37,90 @@ function failedItem(id: string, retained = false): DeadLetterItem {
   };
 }
 
+function reviewEntry(operationId: string, title: string): LegacyRetryReviewEntry {
+  const now = new Date().toISOString();
+  return {
+    ownerUserId: 'owner-1',
+    reason: '旧版队列项缺少写入意图',
+    quarantinedAt: now,
+    item: {
+      id: `item-${operationId}`,
+      type: 'task',
+      operation: 'upsert',
+      data: { id: `task-${operationId}`, title, content: '本地内容', stage: null, parentId: null,
+        order: 0, rank: 0, status: 'active', x: 0, y: 0, displayId: '1', createdDate: now } as never,
+      projectId: 'project-1', retryCount: 1, createdAt: Date.now(),
+      sourceUserId: 'owner-1', operationId,
+    },
+    evidenceDigest: `sha256:${operationId.replace(/[^a-f0-9]/gi, '').padEnd(64, '0').slice(0, 64)}`,
+  };
+}
+
+function retryItem(id: string): RetryQueueItem {
+  const now = new Date().toISOString();
+  return {
+    id, type: 'task', operation: 'upsert',
+    data: { id: `task-${id}`, title: '重试任务', content: '本地内容', stage: null, parentId: null,
+      order: 0, rank: 0, status: 'active', x: 0, y: 0, displayId: '1', createdDate: now } as never,
+    projectId: 'project-1', retryCount: 1, createdAt: Date.now(),
+    sourceUserId: 'owner-1', operationId: `operation-${id}`,
+    lastFailure: { errorType: 'unknown', message: '远端结果未知', recordedAt: Date.now(), remoteOutcome: 'unknown' },
+  };
+}
+
+async function settleExport(): Promise<void> {
+  for (let index = 0; index < 12; index += 1) await Promise.resolve();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  for (let index = 0; index < 12; index += 1) await Promise.resolve();
+}
+
 describe('DashboardModalComponent real queue template', () => {
   let fixture: ComponentFixture<DashboardModalComponent>;
   const deadLetters = signal<DeadLetterItem[]>([]);
   const queue = {
     queueSize: signal(0), deadLetterSize: computed(() => deadLetters().length),
-    deadLetterQueue: deadLetters, isProcessing: signal(false),
+    deadLetterQueue: deadLetters, isProcessing: signal(false), pendingActions: signal([]),
     processQueue: vi.fn().mockResolvedValue(undefined), retryDeadLetter: vi.fn(),
     dismissDeadLetter: vi.fn(), clearDeadLetterQueue: vi.fn(), downloadEscapeExport: vi.fn(),
   };
   const toast = { success: vi.fn(), warning: vi.fn(), error: vi.fn() };
   const projectStateMock = { getProjectsWithCurrentData: vi.fn(() => []) };
   const disasterBackupMock = { buildLocalBlob: vi.fn().mockResolvedValue({ blob: new Blob(['{}']), deferredCloudUserState: false }) };
-  const retry = { processQueue: vi.fn().mockResolvedValue(undefined) };
+  let reviewEntries: LegacyRetryReviewEntry[] = [];
+  let reviewArchive: LegacyRetryReviewArchiveRecord[] = [];
+  let reviewExport: LegacyRetryReviewExportToken | null = null;
+  let retryItems: RetryQueueItem[] = [];
+  const retry = {
+    processQueue: vi.fn().mockResolvedValue(undefined),
+    getItems: vi.fn(() => structuredClone(retryItems)),
+    getLegacyReviewEntries: vi.fn(async () => structuredClone(reviewEntries)),
+    getLegacyReviewExportState: vi.fn(() => reviewExport ? structuredClone(reviewExport) : null),
+    captureLegacyReviewExportSnapshot: vi.fn((): LegacyRetryReviewExportSnapshot | null =>
+      reviewEntries.length ? { ownerUserId: 'owner-1', capturedAt: new Date().toISOString(),
+        records: reviewEntries.map(({ evidenceDigest: _digest, ...record }) => structuredClone(record)) } : null),
+    markLegacyReviewExported: vi.fn(async (input: { snapshot: LegacyRetryReviewExportSnapshot; packageJson: string }) => {
+      const parsed = JSON.parse(input.packageJson) as { localState?: { legacyRetryReview?: Array<{ item?: { operationId?: string } }> } };
+      const ids = new Set((parsed.localState?.legacyRetryReview ?? []).map(record => record.item?.operationId));
+      const included = reviewEntries.filter(entry => ids.has(entry.item.operationId));
+      if (!included.length) return null;
+      reviewExport = { token: 'export-token', ownerUserId: 'owner-1', exportedAt: new Date().toISOString(),
+        itemCount: included.length, digests: included.map(entry => entry.evidenceDigest) };
+      return structuredClone(reviewExport);
+    }),
+    archiveLegacyReviewItem: vi.fn(async (operationId: string, evidenceDigest: string) => {
+      const entry = reviewEntries.find(item => item.item.operationId === operationId);
+      if (!entry || !reviewExport?.digests.includes(evidenceDigest)) {
+        return { archived: false, reason: 'not-exported' as const, operationId };
+      }
+      const archivedAt = new Date().toISOString();
+      reviewEntries = reviewEntries.filter(item => item !== entry);
+      reviewArchive = [...reviewArchive, { archivedAt, exportToken: reviewExport.token,
+        exportedAt: reviewExport.exportedAt, evidenceDigest, operationId: entry.item.operationId,
+        id: entry.item.id, reason: entry.reason, quarantinedAt: entry.quarantinedAt, record: entry }];
+      return { archived: true as const, reason: 'archived' as const, operationId, archivedAt };
+    }),
+    getLegacyReviewArchive: vi.fn(() => structuredClone(reviewArchive)),
+  };
   const buttons = () => Array.from(fixture.nativeElement.querySelectorAll('button')) as HTMLButtonElement[];
   const button = (text: string) => {
     const result = buttons().find(item => item.textContent?.trim() === text);
@@ -59,12 +138,17 @@ describe('DashboardModalComponent real queue template', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
     deadLetters.set([failedItem('normal-1')]);
+    reviewEntries = [];
+    reviewArchive = [];
+    reviewExport = null;
+    retryItems = [];
     await TestBed.configureTestingModule({
       imports: [DashboardModalComponent], providers: [
         { provide: ActionQueueService, useValue: queue },
-        { provide: SyncStateService, useValue: { syncState: signal({ isOnline: true, isSyncing: false, syncError: null, backgroundSyncNotice: null, cloudSyncPausedReason: null, offlineMode: false }) } },
+        { provide: SyncStateService, useValue: { syncState: signal({ isOnline: true, isSyncing: false, syncError: null, backgroundSyncNotice: null, cloudSyncPausedReason: null, offlineMode: false, pendingCount: 0 }) } },
         { provide: RetryQueueService, useValue: retry },
-        { provide: AuthService, useValue: { currentUserId: signal('owner-1') } },
+        { provide: AuthService, useValue: { currentUserId: signal('owner-1'),
+          captureAuthIdentityFence: () => 'test-fence', isSessionContextCurrent: () => true } },
         { provide: ConflictStorageService, useValue: { conflictCount: signal(0), hasUnresolvedConflicts: signal(false), getAllConflicts: vi.fn().mockResolvedValue([]) } },
         { provide: ProjectOperationService, useValue: {} },
         { provide: ToastService, useValue: toast },
@@ -73,6 +157,7 @@ describe('DashboardModalComponent real queue template', () => {
         { provide: ProjectStore, useValue: {} },
         { provide: ProjectStateService, useValue: projectStateMock },
         { provide: DisasterBackupService, useValue: disasterBackupMock },
+        { provide: UserSessionService, useValue: { getCurrentSessionGeneration: () => 1 } },
       ],
     }).compileComponents();
   });
@@ -163,5 +248,81 @@ describe('DashboardModalComponent real queue template', () => {
     expect(queue.processQueue).not.toHaveBeenCalled(); expect(retry.processQueue).not.toHaveBeenCalled();
     expect(queue.retryDeadLetter).not.toHaveBeenCalled(); expect(queue.dismissDeadLetter).not.toHaveBeenCalled();
     expect(queue.clearDeadLetterQueue).not.toHaveBeenCalled();
+  });
+
+  it('renders legacy review evidence with type, reason and operation id, not only a count', async () => {
+    reviewEntries = [reviewEntry('op-1', '保留任务 A'), reviewEntry('op-2', '保留任务 B')];
+    retryItems = [retryItem('retry-1')];
+    render();
+    await fixture.whenStable(); fixture.detectChanges();
+    const text = fixture.nativeElement.textContent;
+    expect(text).toContain('待核对证据');
+    expect(text).toContain('task · upsert');
+    expect(text).toContain('旧版队列项缺少写入意图');
+    expect(text).toContain('op-1');
+    expect(text).toContain('操作队列');
+    expect(text).toContain('重试队列');
+    expect(fixture.nativeElement.querySelector('[data-testid=legacy-review-count]')?.textContent).toContain('2');
+    expect(button('需先导出恢复包').disabled).toBe(true);
+  });
+
+  it('archive acknowledges exported evidence and never claims cloud sync', async () => {
+    const createObjectURL = vi.fn(() => 'blob:test');
+    vi.stubGlobal('URL', { createObjectURL, revokeObjectURL: vi.fn() });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    try {
+      reviewEntries = [reviewEntry('op-1', '保留任务 A')];
+      const digest = reviewEntries[0].evidenceDigest;
+      disasterBackupMock.buildLocalBlob.mockResolvedValueOnce({
+        blob: new Blob([JSON.stringify({ localState: { legacyRetryReview: reviewEntries.map(({ evidenceDigest: _digest, ...record }) => record) } })]),
+        deferredCloudUserState: false,
+      });
+      render();
+      await fixture.whenStable(); fixture.detectChanges();
+      (fixture.nativeElement.querySelector('[data-testid=legacy-review-export]') as HTMLButtonElement).click();
+      await fixture.whenStable(); await settleExport(); fixture.detectChanges();
+      expect(retry.captureLegacyReviewExportSnapshot).toHaveBeenCalledOnce();
+      expect(retry.markLegacyReviewExported).toHaveBeenCalledOnce();
+      expect(retry.markLegacyReviewExported.mock.calls[0][0].packageJson).toContain('legacyRetryReview');
+      expect(retry.markLegacyReviewExported.mock.calls[0][0].packageJson).toContain('op-1');
+      const archive = fixture.nativeElement.querySelector('[data-testid=legacy-review-archive]') as HTMLButtonElement;
+      expect(archive.disabled).toBe(false);
+      archive.click();
+      await fixture.whenStable(); fixture.detectChanges();
+      expect(retry.archiveLegacyReviewItem).toHaveBeenCalledWith('op-1', digest);
+      expect(fixture.nativeElement.textContent).toContain('不代表该操作已同步到云端');
+      expect(fixture.nativeElement.querySelectorAll('[data-testid=legacy-review-item]')).toHaveLength(0);
+    } finally {
+      click.mockRestore(); vi.unstubAllGlobals();
+    }
+  });
+
+  it('keeps archive disabled when the exported package lacks the evidence', async () => {
+    const createObjectURL = vi.fn(() => 'blob:test');
+    vi.stubGlobal('URL', { createObjectURL, revokeObjectURL: vi.fn() });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    try {
+      reviewEntries = [reviewEntry('op-1', '保留任务 A')];
+      disasterBackupMock.buildLocalBlob.mockResolvedValueOnce({
+        blob: new Blob(['{}']), deferredCloudUserState: false,
+      });
+      render();
+      await fixture.whenStable(); fixture.detectChanges();
+      (fixture.nativeElement.querySelector('[data-testid=legacy-review-export]') as HTMLButtonElement).click();
+      await fixture.whenStable(); await settleExport(); fixture.detectChanges();
+      expect(toast.warning).toHaveBeenCalledWith('导出许可未登记', expect.any(String));
+      const archive = fixture.nativeElement.querySelector('[data-testid=legacy-review-archive]') as HTMLButtonElement;
+      expect(archive.disabled).toBe(true);
+    } finally {
+      click.mockRestore(); vi.unstubAllGlobals();
+    }
+  });
+
+  it('surfaces a retry-queue/sync-state count mismatch instead of treating it as synced', async () => {
+    retryItems = [retryItem('retry-1')];
+    render();
+    await fixture.whenStable(); fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('[data-testid=queue-count-mismatch]')).toBeTruthy();
+    expect(fixture.nativeElement.textContent).not.toContain('操作已同步');
   });
 });
