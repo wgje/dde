@@ -240,26 +240,21 @@ function pendingConnectionGroups(
   changeDetection: ChangeDetectionStrategy.OnPush,
   styles: [`
     :host {
-      --paper: #f7f5f1;
-      --surface: #fffdfa;
-      --ink: #292524;
-      --line: #ded8d0;
-      --accent: #5753b8;
+      --paper: var(--theme-bg, #F9F8F6);
+      --surface: var(--theme-card-bg, #FFFFFF);
+      --ink: var(--theme-text-dark, #292524);
+      --muted: var(--theme-text, #57534e);
+      --line: var(--theme-border, #e7e5e4);
+      --accent: var(--theme-primary, #4f46e5);
       color: var(--ink);
-    }
-    :host-context(.dark) {
-      --paper: #191716;
-      --surface: #24211f;
-      --ink: #f5f2ed;
-      --line: #443e39;
-      --accent: #b6b0ff;
+      font-family: inherit;
     }
     .conflict-modal-shell { width: min(calc(100vw - 2rem), 420px); border: 1px solid var(--line); background: var(--surface); color: var(--ink); }
     .conflict-modal-head { border-color: var(--line); background: var(--surface); padding: 16px 18px 12px; }
     .conflict-modal-title { font-size: 20px; font-weight: 650; line-height: 1.3; }
     .conflict-modal-body { background: var(--paper); }
     .conflict-modal-accent { background: var(--accent); color: #fff; }
-    :host-context(.dark) .conflict-modal-accent { color: #191716; }
+    :host-context([data-color-mode="dark"]) .conflict-modal-accent { color: #111827; }
   `],
   template: `
     <div

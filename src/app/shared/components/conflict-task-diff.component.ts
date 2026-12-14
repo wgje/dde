@@ -145,40 +145,25 @@ export function getSelectableConflictTaskIds(localTasks: Task[], remoteTasks: Ta
   changeDetection: ChangeDetectionStrategy.OnPush,
   styles: [`
     :host {
-      --paper: #f7f5f1;
-      --surface: #fffdfa;
-      --surface-2: #f1eee8;
-      --ink: #292524;
-      --muted: #716a63;
-      --line: #ded8d0;
-      --line-strong: #c8c0b6;
-      --local: #4668b8;
-      --local-soft: #edf2ff;
-      --remote: #137b74;
-      --remote-soft: #e9f6f3;
-      --accent: #5753b8;
-      --focus: #6b63d9;
+      --paper: var(--theme-bg, #F9F8F6);
+      --surface: var(--theme-card-bg, #FFFFFF);
+      --surface-2: color-mix(in srgb, var(--theme-bg, #F9F8F6) 70%, var(--theme-card-bg, #FFFFFF));
+      --ink: var(--theme-text-dark, #292524);
+      --muted: var(--theme-text, #57534e);
+      --line: var(--theme-border, #e7e5e4);
+      --line-strong: color-mix(in srgb, var(--theme-border, #e7e5e4) 72%, var(--theme-text, #57534e));
+      --local: var(--theme-primary, #4f46e5);
+      --local-soft: var(--theme-primary-light, #eef2ff);
+      --remote: var(--theme-accent, #0d9488);
+      --remote-soft: color-mix(in srgb, var(--theme-accent, #0d9488) 12%, var(--theme-card-bg, #FFFFFF));
+      --accent: var(--theme-primary, #4f46e5);
+      --focus: var(--theme-primary, #4f46e5);
       display: flex;
       min-height: 0;
       flex: 1 1 auto;
       color: var(--ink);
-      font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
-      line-height: 1.55;
-    }
-    :host-context(.dark) {
-      --paper: #191716;
-      --surface: #24211f;
-      --surface-2: #302b28;
-      --ink: #f5f2ed;
-      --muted: #b6aea6;
-      --line: #443e39;
-      --line-strong: #5c544e;
-      --local: #9bb8ff;
-      --local-soft: #24314a;
-      --remote: #8ed8cf;
-      --remote-soft: #203b39;
-      --accent: #b6b0ff;
-      --focus: #c4bfff;
+      font-family: inherit;
+      line-height: 1.5;
     }
     *, *::before, *::after { box-sizing: border-box; }
     button, summary { font: inherit; }
@@ -197,7 +182,7 @@ export function getSelectableConflictTaskIds(localTasks: Task[], remoteTasks: Ta
       min-height: 44px;
       padding: 0 16px;
       border: 1px solid var(--line);
-      border-radius: 999px;
+      border-radius: 8px;
       background: var(--surface);
       color: var(--muted);
       font-size: 14px;
@@ -215,7 +200,7 @@ export function getSelectableConflictTaskIds(localTasks: Task[], remoteTasks: Ta
     .tasks-head span { color: var(--muted); font-size: 14px; }
     .task-scroll { min-height: 0; flex: 1; overflow-y: auto; overscroll-behavior: contain; padding-right: 2px; }
     .task-list { display: grid; gap: 10px; }
-    .task-card { overflow: hidden; border: 1px solid var(--line); border-radius: 15px; background: var(--surface); }
+    .task-card { overflow: hidden; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
     .task-head { display: flex; align-items: flex-start; gap: 8px; padding: 13px 12px 10px 15px; }
     .task-copy { min-width: 0; flex: 1; }
     .task-title { margin: 0; color: var(--ink); font-size: 16px; font-weight: 650; line-height: 1.4; overflow-wrap: anywhere; }
@@ -223,10 +208,10 @@ export function getSelectableConflictTaskIds(localTasks: Task[], remoteTasks: Ta
     .expand-button { flex: none; min-width: 44px; height: 44px; padding: 0; border: 0; border-radius: 10px; background: transparent; color: var(--muted); font-size: 18px; line-height: 1; }
     .expand-button:hover { background: var(--surface-2); color: var(--ink); }
     .choice-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 0 12px 12px; }
-    .choice-button { min-height: 46px; padding: 8px; border: 1px solid var(--line-strong); border-radius: 11px; background: var(--surface); color: var(--ink); font-size: 14px; font-weight: 600; transition: background .15s ease, border-color .15s ease; }
+    .choice-button { min-height: 46px; padding: 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--ink); font-size: 14px; font-weight: 600; transition: background .15s ease, border-color .15s ease; }
     .choice-button:hover { background: var(--surface-2); }
-    .local-choice.is-selected { border-color: var(--local); background: var(--local-soft); color: var(--local); box-shadow: inset 0 0 0 1px var(--local); }
-    .remote-choice.is-selected { border-color: var(--remote); background: var(--remote-soft); color: var(--remote); box-shadow: inset 0 0 0 1px var(--remote); }
+    .local-choice.is-selected { border-color: color-mix(in srgb, var(--local) 72%, var(--line)); background: var(--local-soft); color: var(--local); }
+    .remote-choice.is-selected { border-color: color-mix(in srgb, var(--remote) 72%, var(--line)); background: var(--remote-soft); color: var(--remote); }
     .choice-button:disabled { cursor: not-allowed; opacity: .55; }
     .task-details { display: grid; gap: 12px; border-top: 1px solid var(--line); background: color-mix(in srgb, var(--surface-2) 58%, var(--surface)); padding: 12px 14px 14px; }
     .recommendation-line { margin: 0; color: var(--muted); font-size: 14px; }
@@ -244,8 +229,8 @@ export function getSelectableConflictTaskIds(localTasks: Task[], remoteTasks: Ta
     .conflict-footer { flex: none; border-top: 1px solid var(--line); background: var(--surface); padding: 12px 16px calc(12px + env(safe-area-inset-bottom)); }
     .selection-summary { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 9px; color: var(--muted); font-size: 14px; }
     .selection-summary strong { color: var(--ink); font-weight: 650; }
-    .apply-button { width: 100%; min-height: 48px; border: 0; border-radius: 12px; background: var(--accent); color: #fff; font-size: 15px; font-weight: 650; }
-    :host-context(.dark) .apply-button { color: #191716; }
+    .apply-button { width: 100%; min-height: 48px; border: 0; border-radius: 8px; background: var(--accent); color: #fff; font-size: 15px; font-weight: 650; }
+    :host-context([data-color-mode="dark"]) .apply-button { color: #111827; }
     .apply-button:disabled { cursor: not-allowed; background: color-mix(in srgb, var(--muted) 30%, var(--surface)); color: var(--muted); }
   `],
   template: `

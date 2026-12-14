@@ -1,23 +1,24 @@
+/* Reuse the application palette so every color mode and theme stays continuous. */
+.dashboard-panel {
+  --paper:var(--theme-bg,#F9F8F6); --surface:var(--theme-card-bg,#fff);
+  --surface-2:var(--theme-sidebar-bg,#F9F8F6); --ink:var(--theme-text-dark,#292524);
+  --muted:var(--theme-text,#57534e); --line:var(--theme-border,#e7e5e4);
+  --line-strong:var(--theme-border,#e7e5e4); --accent:var(--theme-primary,#4f46e5);
+  background:var(--surface); color:var(--ink); font-family:inherit;
+}
 .conflict-design {
-  --paper:#f7f5f1; --surface:#fffdfa; --surface-2:#f1eee8; --ink:#292524;
-  --muted:#716a63; --line:#ded8d0; --line-strong:#c8c0b6; --accent:#5753b8;
-  background:var(--surface); color:var(--ink); font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;
-  font-size:15px; line-height:1.55; height:min(760px,100dvh); max-height:100dvh;
-  max-width:420px; border:1px solid var(--line-strong); border-radius:24px;
+  font-size:14px; line-height:1.5; height:min(760px,100dvh); max-height:100dvh;
+  max-width:420px; border:1px solid var(--line); border-radius:16px;
 }
-:host-context(.dark) .conflict-design {
-  --paper:#191716; --surface:#24211f; --surface-2:#302b28; --ink:#f5f2ed;
-  --muted:#b6aea6; --line:#443e39; --line-strong:#5c544e; --accent:#b6b0ff;
-}
-.conflict-app-head { flex:none; padding:16px 18px 12px; background:var(--surface); }
+.conflict-app-head { flex:none; padding:12px 16px; background:var(--surface); }
 .conflict-app-title-row { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; }
 .conflict-eyebrow { margin:0 0 3px; color:var(--muted); font-size:14px; overflow-wrap:anywhere; }
-.conflict-app-title { margin:0; font-size:20px; font-weight:700; line-height:1.3; letter-spacing:-.02em; }
+.conflict-app-title { margin:0; font-size:16px; font-weight:600; line-height:1.3; letter-spacing:-.02em; }
 .conflict-icon-button { flex:none; display:grid; place-items:center; min-width:44px; height:44px; border:0; border-radius:10px; color:var(--muted); background:transparent; font-size:26px; line-height:1; }
 .conflict-icon-button:hover { background:var(--surface-2); }
 .conflict-summary-line { margin:9px 0 0; font-size:14px; color:var(--muted); }
 .conflict-summary-line b { color:var(--ink); font-weight:600; }
-.conflict-design .dashboard-tabs { flex:none; margin-top:13px; padding:0 18px; gap:2px; border-color:var(--line); background:var(--surface); }
+.conflict-design .dashboard-tabs { flex:none; margin-top:0; padding:0 18px; gap:2px; border-color:var(--line); background:var(--surface); }
 .conflict-design .dashboard-tabs button { flex:1; border:0; border-bottom:3px solid transparent; border-radius:8px 8px 0 0; padding:8px 4px 7px; min-height:44px; color:var(--muted); font-size:14px; }
 .conflict-design .dashboard-tabs button[data-tab="conflicts"] { order:0; border-bottom-color:var(--accent); font-weight:600; color:var(--ink); }
 .conflict-design .dashboard-tabs button[data-tab="queue"] { order:1; }
@@ -36,18 +37,23 @@
 .conflict-utility > summary::-webkit-details-marker { display:none; }
 .conflict-utility > summary::after { content:'＋'; color:var(--muted); font-size:18px; }
 .conflict-utility[open] > summary::after { content:'−'; }
-.conflict-utility button { min-height:44px; background:var(--surface); color:var(--ink); border:1px solid var(--line); border-radius:11px; font-size:14px; box-shadow:none; }
+.conflict-utility button { min-height:44px; background:var(--surface); color:var(--ink); border:1px solid var(--line); border-radius:8px; font-size:14px; box-shadow:none; }
 .conflict-utility [data-testid="conflict-project-local"], .conflict-utility [data-testid="conflict-project-remote"] { color:#a34b3f; }
 .conflict-fixed-footer { flex:none; padding:12px 16px calc(12px + env(safe-area-inset-bottom)); border-top:1px solid var(--line); background:var(--surface); }
 .conflict-selection-summary { display:flex; align-items:center; gap:5px; margin-bottom:9px; font-size:14px; color:var(--muted); }
 .conflict-selection-summary strong { color:var(--ink); font-weight:650; }
-.conflict-apply { width:100%; min-height:48px; padding:10px 14px; border:0; border-radius:12px; background:var(--accent); color:white; font-family:inherit; font-size:15px; font-weight:650; line-height:1.55; }
+.conflict-apply { width:100%; min-height:48px; padding:10px 14px; border:0; border-radius:8px; background:var(--accent); color:var(--theme-card-bg,#fff); font-family:inherit; font-size:15px; font-weight:650; line-height:1.55; }
 .conflict-apply:disabled { background:color-mix(in srgb,var(--muted) 30%,var(--surface)); color:var(--muted); cursor:not-allowed; }
-:host-context(.dark) .conflict-apply:not(:disabled) { color:#24211f; }
 .conflict-design button:focus-visible, .conflict-design summary:focus-visible { outline:3px solid color-mix(in srgb,var(--accent) 44%,transparent); outline-offset:2px; }
 @media(max-width:639px) { .conflict-design { height:100dvh; max-width:none; border:0; border-radius:0; } }
 
-.conflict-design .dashboard-main { scrollbar-width:auto; }
-.conflict-design .dashboard-main::-webkit-scrollbar { width:15px; }
-.conflict-design .dashboard-main::-webkit-scrollbar-track { background:var(--paper); }
-.conflict-design .dashboard-main::-webkit-scrollbar-thumb { background:#8b8b8b; border:3px solid var(--paper); border-radius:10px; }
+
+.conflict-design .dashboard-main { scrollbar-width:thin; scrollbar-color:var(--line) transparent; }
+.conflict-design .dashboard-tabs button { border-radius:0; }
+.conflict-empty { padding:48px 16px; text-align:center; color:var(--muted); }
+.conflict-empty-icon { width:36px; height:36px; margin:0 auto 12px; color:var(--theme-accent,#0d9488); }
+.conflict-empty-title { margin:0; color:var(--ink); font-size:14px; font-weight:500; }
+.conflict-empty-note { margin:8px 0 0; color:var(--muted); font-size:13px; line-height:1.6; }
+.conflict-empty-queue { margin-top:16px; min-height:44px; padding:8px 14px; border:1px solid var(--line); border-radius:8px; background:var(--surface); color:var(--accent); font:inherit; }
+
+:host-context([data-color-mode="dark"]) .conflict-apply:not(:disabled) { color:#111827; }
