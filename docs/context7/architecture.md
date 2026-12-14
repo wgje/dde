@@ -2,7 +2,7 @@
 title: NanoFlow Architecture
 status: canonical
 audience: ai-agent, maintainer
-last_verified: 2026-11-10
+last_verified: 2026-12-14
 source_paths:
   - src/app/core/state/stores.ts
   - src/app/core/state/store-persistence.service.ts
@@ -137,6 +137,13 @@ Development previews mount real Flow, Focus, Gate and capture leaves with compon
 
 Flow palette previews may receive an explicit local Black Box projection. The production palette still reads the normal focus store when no projection is supplied; the optional projection prevents a preview from reading account-wide state.
 
+## Android widget owner-context instance identity (2026-12-14)
+
+Owner-context bootstrap carries the Android widget's locally stored instance UUID for its device and host slot. For an existing owner, the authenticated server may legally return that same UUID after validating the device proof, installation, user, and host binding. The Web client therefore treats an equal response UUID as a valid historical identity hint, not as a nonce echo; non-UUID or out-of-scope values still fail closed.
+
+This equality does not authorize a binding. The owner-context phase has no widget token: the owner subject, bootstrap nonce, ticket identity, device/installation/host scope, and post-invoke session fence must all match. Binding authority is granted only by the final register callback after the pending owner/instance pair is committed. Android selects or confirms the owner UUID from its own persisted identity state and rejects cross-owner conflicts.
+
+Regression coverage lives in `widget-owner-context-bootstrap.spec.ts` and `widget-bootstrap-ticket.spec.ts`, including same-owner historical instance reuse on both legacy and ticket paths.
 ## External widget navigation authority (2026-12-13)
 
 The exported widget provider requires `android.permission.BIND_APPWIDGET`. System lifecycle callbacks and app-created PendingIntents retain their authority; an arbitrary app broadcast cannot borrow the stored widget credential. A shell command may itself hold this permission, so security verification uses a different unprivileged application UID and the system broadcast delivery record.
