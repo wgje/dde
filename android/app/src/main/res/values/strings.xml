@@ -90,6 +90,7 @@
     <string name="nanoflow_widget_focus_main_fixed_toast">该任务已在第 1 位</string>
     <string name="nanoflow_widget_focus_promoted_toast">已移到第 1 位</string>
     <string name="nanoflow_widget_focus_promote_failed_toast">网络繁忙，请稍后重试</string>
+    <string name="nanoflow_widget_focus_replay_capacity_toast">操作记录已满，请打开应用检查</string>
     <string name="nanoflow_widget_focus_complete_toast">已完成当前 C 位</string>
     <string name="nanoflow_widget_focus_wait_toast">已移到 C 位队尾</string>
     <string name="nanoflow_widget_focus_wait_menu_label">选择等待</string>

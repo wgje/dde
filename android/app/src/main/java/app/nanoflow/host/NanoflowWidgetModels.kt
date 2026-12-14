@@ -306,9 +306,14 @@ internal fun stripSensitiveWidgetSummary(summary: WidgetSummaryResponse) = summa
 internal fun pendingFocusMutationActionKey(id: Int) = stringPreferencesKey("instance.$id.pendingFocusMutationAction")
 internal fun pendingFocusMutationIssuedAtKey(id: Int) = longPreferencesKey("instance.$id.pendingFocusMutationIssuedAtMs")
 
+internal enum class NanoflowWidgetFocusReplayDisposition { CONFIRMED, RETRY, REJECTED }
+
 internal sealed interface NanoflowWidgetFocusMutationDelivery {
-  data object NoPublication : NanoflowWidgetFocusMutationDelivery
-  data class ToastOnly(val messageRes: Int) : NanoflowWidgetFocusMutationDelivery
+  data class NoPublication(val remoteConfirmed: Boolean = false) : NanoflowWidgetFocusMutationDelivery
+  data class ToastOnly(
+    val messageRes: Int,
+    val disposition: NanoflowWidgetFocusReplayDisposition = NanoflowWidgetFocusReplayDisposition.REJECTED,
+  ) : NanoflowWidgetFocusMutationDelivery
 
   data class Refresh(
     val messageRes: Int,

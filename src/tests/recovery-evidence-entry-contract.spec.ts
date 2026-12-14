@@ -20,8 +20,10 @@ describe('recovery evidence static entry contract', () => {
     const html = read('src/recovery-evidence/recovery-evidence.html');
 
     expect(html).toContain('__NANOFLOW_SUPABASE_CONNECT_SRC__');
-    expect(html).toContain('/assets/auth-canonical-storage-bootstrap-v1.js');
-    expect(html).toContain('/assets/recovery-evidence-v1.js');
+    expect(html).toContain('__NANOFLOW_RECOVERY_AUTH_BOOTSTRAP_SCRIPT_URL__');
+    expect(html).toContain('__NANOFLOW_RECOVERY_EVIDENCE_SCRIPT_URL__');
+    expect(html).not.toContain('/assets/auth-canonical-storage-bootstrap-v1.js');
+    expect(html).not.toContain('/assets/recovery-evidence-v1.js');
     expect(html).toContain("script-src 'self'");
     expect(html).toContain('width=device-width, initial-scale=1');
     expect(html).not.toContain('user-scalable=no');
@@ -69,15 +71,24 @@ describe('recovery evidence static entry contract', () => {
 
     const buildScript = read('scripts/build-recovery-evidence-entry.cjs');
     expect(buildScript).toContain('esbuild.buildSync');
-    expect(buildScript).toContain('recovery-evidence-v1.js');
+    expect(buildScript).toContain("createHash('sha256')");
+    expect(buildScript).toContain('recovery-evidence-${fingerprint}.js');
+    expect(buildScript).toContain('auth-canonical-storage-bootstrap-${authBootstrapFingerprint}.js');
+    expect(buildScript).toContain('/recovery-assets/');
     expect(buildScript).toContain('recovery-evidence.html');
     expect(buildScript).toContain('__NANOFLOW_SUPABASE_CONNECT_SRC__');
+    expect(buildScript).toContain('__NANOFLOW_RECOVERY_EVIDENCE_SCRIPT_URL__');
+    expect(buildScript).toContain('__NANOFLOW_RECOVERY_AUTH_BOOTSTRAP_SCRIPT_URL__');
+    expect(buildScript).not.toContain('recovery-evidence-v1.js');
   });
 
   it('keeps generated artifacts out of the source tree', () => {
     const gitignore = read('.gitignore');
     expect(gitignore).toContain('/public/recovery-evidence.html');
-    expect(gitignore).toContain('/public/assets/recovery-evidence-v1.js');
+    expect(gitignore).toContain('/public/assets/recovery-evidence-*.js');
+    expect(gitignore).toContain('/public/assets/recovery-evidence-*.js.map');
+    expect(gitignore).toContain('/public/recovery-assets/*');
+    expect(gitignore).not.toContain('/public/assets/recovery-evidence-v1.js');
   });
 
   it('documents the stand-alone preview and explicit exception', () => {
@@ -97,6 +108,8 @@ describe('recovery evidence response headers', () => {
     const headers = read('public/_headers');
     expect(headers).toMatch(/\/recovery-evidence\.html\n  Cache-Control: no-store/);
     expect(headers).toMatch(/\/recovery-evidence\n  Cache-Control: no-store/);
+    expect(headers).toMatch(/\/recovery-assets\/\*\.js\n  Cache-Control: public, max-age=31536000, immutable/);
+    expect(headers).not.toMatch(/\/assets\/recovery-evidence/);
     expect(headers).toMatch(/\/\*\n(?:.*\n)*  X-Frame-Options: DENY/);
     expect(headers).not.toContain('X-Frame-Options: SAMEORIGIN');
   });

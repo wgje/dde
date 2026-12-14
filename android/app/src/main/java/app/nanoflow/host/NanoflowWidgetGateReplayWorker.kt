@@ -110,7 +110,7 @@ class NanoflowWidgetGateReplayWorker(context: Context, params: WorkerParameters)
   override suspend fun doWork(): Result {
     val eventId = inputData.getString(EVENT_ID) ?: return Result.failure()
     return try {
-      if (NanoflowWidgetDurableReplayCoordinator.recoverGateAction(applicationContext, eventId)) Result.retry()
+      if (NanoflowWidgetDurableReplayCoordinator.recoverGateEvent(applicationContext, eventId)) Result.retry()
       else Result.success()
     } catch (error: CancellationException) {
       throw error
@@ -128,18 +128,52 @@ class NanoflowWidgetGateReplayWorker(context: Context, params: WorkerParameters)
     internal suspend fun reschedulePending(context: Context) {
       val store = NanoflowWidgetStore(context)
       val binding = store.readBinding() ?: return
-      val scheduled = store.readDurableReplayEvents().filter {
-        it.kind == "gate-action" && it.appWidgetInstanceId != null && it.status in activeGateReplayStates &&
-          it.ownerDeviceId == binding.deviceId && it.bindingGeneration == binding.bindingGeneration &&
-          widgetGateAction(it.gateAction) != null && !it.entryId.isNullOrBlank()
+      val events = store.readDurableReplayEvents()
+      // Legacy navigation events without an instance id cannot be safely replayed after a
+      // widget incarnation change. Retire them with explicit evidence instead of parking them.
+      val legacyNavigation = events.filter { event ->
+        event.kind == "gate-navigation" && event.appWidgetInstanceId.isNullOrBlank() &&
+          event.status in activeGateReplayStates &&
+          event.ownerDeviceId == binding.deviceId && event.bindingGeneration == binding.bindingGeneration
       }
-      for (event in scheduled) schedule(context, event.eventId).await()
+      for (event in legacyNavigation) {
+        val claimed = store.takeoverDurableReplayEvents(binding.deviceId, binding.bindingGeneration, event.eventId)
+          .singleOrNull()
+          ?.let { store.claimDurableReplayEvent(it) }
+        if (claimed != null) {
+          store.updateDurableReplayEvent(
+            claimed.eventId,
+            "rejected",
+            "legacy gate-navigation missing instance id; retired without replay",
+          )
+          NanoflowWidgetTelemetry.warn(
+            "widget_gate_navigation_legacy_retired",
+            mapOf("appWidgetId" to event.appWidgetId),
+          )
+        }
+      }
+      val scheduled = events.filter { event ->
+        event.appWidgetInstanceId != null && event.status in activeGateReplayStates &&
+          event.ownerDeviceId == binding.deviceId && event.bindingGeneration == binding.bindingGeneration &&
+          when (event.kind) {
+            "gate-action" -> widgetGateAction(event.gateAction) != null && !event.entryId.isNullOrBlank()
+            "gate-navigation" -> true
+            else -> false
+          }
+      }
+      for (event in scheduled) {
+        schedule(context, event.eventId, requiresNetwork = event.kind == "gate-action").await()
+      }
     }
 
-    internal fun schedule(context: Context, eventId: String): Operation {
+    internal fun schedule(context: Context, eventId: String, requiresNetwork: Boolean = true): Operation {
       val request = OneTimeWorkRequestBuilder<NanoflowWidgetGateReplayWorker>()
         .setInputData(workDataOf(EVENT_ID to eventId))
-        .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+        .setConstraints(
+          Constraints.Builder()
+            .setRequiredNetworkType(if (requiresNetwork) NetworkType.CONNECTED else NetworkType.NOT_REQUIRED)
+            .build(),
+        )
         .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, TimeUnit.SECONDS)
         .build()
       return WorkManager.getInstance(context).enqueueUniqueWork("nanoflow-gate-$eventId", ExistingWorkPolicy.KEEP, request)

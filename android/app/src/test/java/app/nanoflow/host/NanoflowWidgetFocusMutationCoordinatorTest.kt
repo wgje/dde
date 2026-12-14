@@ -442,4 +442,34 @@ class NanoflowWidgetFocusMutationCoordinatorTest {
       reportFailure = reportFailure,
     )
   }
+
+  @Test
+  fun `no publication is confirmed only when the remote receipt exists`() {
+    assertEquals(
+      NanoflowWidgetFocusReplayDisposition.RETRY,
+      NanoflowWidgetFocusMutationDelivery.NoPublication().toReplayDisposition(),
+    )
+    assertEquals(
+      NanoflowWidgetFocusReplayDisposition.CONFIRMED,
+      NanoflowWidgetFocusMutationDelivery.NoPublication(remoteConfirmed = true).toReplayDisposition(),
+    )
+    assertEquals(
+      NanoflowWidgetFocusReplayDisposition.CONFIRMED,
+      NanoflowWidgetFocusMutationDelivery.ToastOnly(1, NanoflowWidgetFocusReplayDisposition.CONFIRMED)
+        .toReplayDisposition(),
+    )
+    assertEquals(
+      NanoflowWidgetFocusReplayDisposition.REJECTED,
+      NanoflowWidgetFocusMutationDelivery.ToastOnly(1).toReplayDisposition(),
+    )
+    assertEquals(
+      NanoflowWidgetFocusReplayDisposition.RETRY,
+      NanoflowWidgetFocusMutationDelivery.Refresh(1, "focus-remote-retry").toReplayDisposition(),
+    )
+    assertEquals(
+      NanoflowWidgetFocusReplayDisposition.CONFIRMED,
+      NanoflowWidgetFocusMutationDelivery.Refresh(1, "focus-remote-confirmed").toReplayDisposition(),
+    )
+  }
+
 }

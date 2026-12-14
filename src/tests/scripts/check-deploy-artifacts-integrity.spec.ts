@@ -11,6 +11,7 @@ const guardSource = path.join(repoRoot, 'scripts', 'ci', 'check-deploy-artifacts
 const generatorSource = path.join(repoRoot, 'scripts', 'generate-artifact-manifest.cjs');
 const statsEvidenceSource = path.join(repoRoot, 'scripts', 'lib', 'artifact-stats-evidence.cjs');
 const publicationSource = path.join(repoRoot, 'scripts', 'lib', 'artifact-output-publication.cjs');
+const recoveryArtifactsSource = path.join(repoRoot, 'scripts', 'lib', 'recovery-evidence-artifacts.cjs');
 const tempRoots: string[] = [];
 const fingerprint = Array.from({ length: 32 }, () => 'AA').join(':');
 const require = createRequire(import.meta.url);
@@ -62,11 +63,14 @@ function createFixture(): { root: string; dist: string; manifest: string } {
   }
   fs.copyFileSync(statsEvidenceSource, path.join(root, 'scripts', 'lib', 'artifact-stats-evidence.cjs'));
   fs.copyFileSync(publicationSource, path.join(root, 'scripts', 'lib', 'artifact-output-publication.cjs'));
+  fs.copyFileSync(recoveryArtifactsSource, path.join(root, 'scripts', 'lib', 'recovery-evidence-artifacts.cjs'));
   write(path.join(root, 'ngsw-config.json'), '{}\n');
   const index = '<main>A</main>\n';
   const launch = '<main>Launch</main>\n';
   const main = 'console.log("main");\n';
   write(path.join(dist, '_headers'), [
+    '/recovery-evidence.html', '  Cache-Control: no-store',
+    '/recovery-assets/*.js', '  Cache-Control: public, max-age=31536000, immutable',
     '/*', '  ! Link', '/', '  Cache-Control: no-store', '/index.html',
     '  Cache-Control: no-store', '/launch.html', '  Cache-Control: no-store',
     '/ngsw.json', '  Cache-Control: no-store', '/version.json',
@@ -109,6 +113,16 @@ function createFixture(): { root: string; dist: string; manifest: string } {
     },
   }]);
   write(path.join(dist, 'assets', 'nested.txt'), 'nested evidence\n');
+  const recoveryScript = 'console.log("recovery evidence");\n';
+  const authScript = 'console.log("auth bootstrap");\n';
+  const recoveryScriptPath = `/recovery-assets/recovery-evidence-${sha('sha256', recoveryScript).slice(0, 16)}.js`;
+  const authScriptPath = `/recovery-assets/auth-canonical-storage-bootstrap-${sha('sha256', authScript).slice(0, 16)}.js`;
+  write(path.join(dist, recoveryScriptPath.slice(1)), recoveryScript);
+  write(path.join(dist, authScriptPath.slice(1)), authScript);
+  write(
+    path.join(dist, 'recovery-evidence.html'),
+    `<script src="${recoveryScriptPath}"></script><script src="${authScriptPath}"></script>\n`,
+  );
   const generated = run(root, 'scripts/generate-artifact-manifest.cjs');
   if (generated.status !== 0) throw new Error(generated.stderr || generated.stdout);
   return { root, dist, manifest };

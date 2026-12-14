@@ -174,7 +174,7 @@ class NanoflowWidgetRefreshWorkerContractTest {
     val postPersistence = blockAfter(focusCoordinator, "private fun runPostPersistence")
     assertTrue(postPersistence.contains("delivery !is NanoflowWidgetFocusMutationDelivery.Refresh"))
     val delivery = blockAfter(focusCoordinator, "private fun deliverCurrent")
-    assertTrue(delivery.contains("NanoflowWidgetFocusMutationDelivery.NoPublication -> Unit"))
+    assertTrue(delivery.contains("is NanoflowWidgetFocusMutationDelivery.NoPublication -> Unit"))
   }
 
   @Test

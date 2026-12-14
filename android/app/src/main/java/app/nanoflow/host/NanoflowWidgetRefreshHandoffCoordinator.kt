@@ -149,7 +149,7 @@ internal enum class NanoflowWidgetRefreshOutcome { SUCCESS, RETRY }
 
 internal class NanoflowWidgetRefreshOrchestrator(
   private val refresh: () -> Flow<NanoflowWidgetAuthoritativeRefreshTicket>,
-  private val render: suspend (NanoflowWidgetAuthoritativeRefreshTicket) -> Unit,
+  private val render: suspend (NanoflowWidgetAuthoritativeRefreshTicket) -> Boolean,
   private val ensureToken: suspend () -> Unit,
   private val reportFailure: (String, Throwable) -> Unit,
 ) {
@@ -158,7 +158,7 @@ internal class NanoflowWidgetRefreshOrchestrator(
     try {
       refresh().collect { ticket ->
         try {
-          render(ticket)
+          if (!render(ticket)) retry = true
         } catch (error: Throwable) {
           error.rethrowCancellation()
           retry = true

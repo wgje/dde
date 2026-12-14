@@ -71,6 +71,9 @@ object NanoflowWidgetGateActionHandler {
   suspend fun handleWithDurableReplay(context: Context, appWidgetId: Int, intent: Intent) =
     NanoflowWidgetDurableReplayCoordinator.submitGateAction(context, appWidgetId, intent)
 
+  /** Test seam: receiver/worker must not use it in production; null means the real transport. */
+  internal var remoteActionForTest: (suspend (NanoflowWidgetReplayEvent) -> WidgetGateDelivery)? = null
+
   internal suspend fun handle(context: Context, appWidgetId: Int, intent: Intent, event: NanoflowWidgetReplayEvent): WidgetGateDelivery {
     val appContext = context.applicationContext
     val gateAction = intent.getStringExtra(NanoflowWidgetActionFactory.EXTRA_GATE_ACTION)
@@ -209,7 +212,7 @@ object NanoflowWidgetGateActionHandler {
     val repository = NanoflowWidgetRepository(appContext)
 
     val delivery = runCatching {
-      repository.markBlackBoxEntry(
+      remoteActionForTest?.invoke(event) ?: repository.markBlackBoxEntry(
         appWidgetId,
         entryId,
         entryAction,
@@ -288,6 +291,10 @@ object NanoflowWidgetGateActionHandler {
     NanoflowWidgetRefreshWorker.enqueue(appContext, reason = "gate-action-${entryAction.wireValue}-rejected")
     return WidgetGateDelivery.REJECTED
   }
+
+  /** Local-only receiver presentation helper; callers must not perform network I/O. */
+  internal suspend fun renderOptimistic(context: Context, repository: NanoflowWidgetRepository, appWidgetId: Int, snapshot: WidgetBlackBoxOptimisticSnapshot) =
+    renderCurrentWidget(context, repository, appWidgetId, snapshot.source.ticket)
 
   private suspend fun renderCurrentWidget(
     context: Context,
