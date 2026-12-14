@@ -184,7 +184,7 @@
     "remoteRerun": "SUCCESS: PR checks and production workflow 49108691225"
   },
   "followup20261214": {
-    "status": "LOCAL_CANDIDATE_HOLD",
+    "status": "PR122_CI_HOLD",
     "published": false,
     "storageReview": "THREE_BLOCKERS_RESOLVED",
     "storageSha256": "97A208EE5397FEB81636C6ED5BB803E6728936D7EA591BE036CA97ED3B5F4C03",
@@ -212,6 +212,27 @@
       "warnings": 19,
       "errors": 0,
       "files": 30
+    },
+    "finalLocalMatrix": {
+      "testsPassed": 13902,
+      "filesFailed": 0,
+      "log": "D:/Tools/artemis-local/android-ticket-reason/runtime-clean-matrix-final-20261214.log",
+      "filesPassed": 1279,
+      "testsFailed": 0,
+      "status": "PASS",
+      "testsSkipped": 69
+    },
+    "toolingPrerequisite": {
+      "mergedSha": "2fe7d04f727b9a5afc9a69e066496fef6846ca89",
+      "pullRequest": 121,
+      "checks": "3_SUCCESS"
+    },
+    "runtimePullRequest": {
+      "failedTest": "attachment-cleanup-quarantine-owner-validation.spec.ts",
+      "number": 122,
+      "head": "be460d893065caa2aa95e3de6ab46abd60016cf0",
+      "status": "CI_FAILURE_INVESTIGATING",
+      "reason": "NaN readback fail-closed assertion expected collision but received read-back verification failed"
     }
   }
 }

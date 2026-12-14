@@ -415,3 +415,5 @@ ARTEMIS Pro 轨迹 `7f00fd4c-3454-46e4-ad3d-0540e69fad00` 识别了组件，但�
 - 发布范围拆分：生产主分支 `2568618b` 上缺少独立 CodeGraph schema 修复，新干净 root setup 实际因 `android-kotlin-enum` metadata order ambiguous 失败。7 个 tooling 文件独立审查，不静默混入本轮 runtime 提交；不得复制旧 `.codegraph` 绕过门禁。
 
 - 最终矩阵复跑仍为历史 RED：853 个文件通过、1 个文件失败；8641 项通过、1 项失败、67 项跳过。唯一失败为另一处 offline snapshot export fixture 未实现严格附件快照接口，正在按相同契约修正，尚不把矩阵记为绿色。Mirror 最后查找也改成 Map，整体 O(n+m)，语义不变。
+
+- 最终本地矩阵：1279 个文件通过，13902 项通过、69 项跳过、0 失败；最终发布 root contracts 157 文件/1544 项、focused 287 项、Android 360 项通过，tsc 通过。Tooling PR #121 独立合并为 2fe7d04f；runtime PR #122 当前 CI HOLD：NaN 隔离读回用例实际 fail-closed，但错误类别断言与 Linux 路径不一致，正在核对，未 merge 或上线。

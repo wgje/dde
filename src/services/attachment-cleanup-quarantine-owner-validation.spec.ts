@@ -193,6 +193,7 @@ describe('cleanup quarantine keeps physical keys collision-safe', () => {
 describe('cleanup quarantine verifies atomic-store readback without JSON collapse', () => {
   it('rejects an adapter that claims success after collapsing raw NaN to null', async () => {
     const value = { ...source(), metadata: undefined,
+      quarantinedAt: '2026-12-08T00:00:00Z',
       entries: [{ ...legacy('owner-a'), raw: { value: Number.NaN } }],
     };
     const original = structuredClone(value);
