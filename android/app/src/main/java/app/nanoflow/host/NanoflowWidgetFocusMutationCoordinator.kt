@@ -221,7 +221,7 @@ internal class NanoflowWidgetFocusMutationCoordinator<Result>(
 }
 
 internal object NanoflowWidgetFocusMutationProcessCoordinator {
-  private val noPublication = NanoflowWidgetFocusMutationDelivery.NoPublication
+  private val noPublication = NanoflowWidgetFocusMutationDelivery.NoPublication()
   private val coordinator = NanoflowWidgetFocusMutationCoordinator<NanoflowWidgetFocusMutationDelivery>(
     reportFailure = { error ->
       NanoflowWidgetTelemetry.warn(
@@ -251,7 +251,7 @@ internal object NanoflowWidgetFocusMutationProcessCoordinator {
     targetIndex: Int? = null,
     event: NanoflowWidgetReplayEvent,
     finish: () -> Unit,
-    onResult: (Boolean) -> Unit,
+    onResult: (NanoflowWidgetFocusReplayDisposition) -> Unit,
   ) {
     val appContext = context.applicationContext
     coordinator.submit(
@@ -270,7 +270,7 @@ internal object NanoflowWidgetFocusMutationProcessCoordinator {
         )
       },
       afterPersist = { delivery ->
-        onResult(delivery !is NanoflowWidgetFocusMutationDelivery.Refresh || !delivery.reason.endsWith("-retry"))
+        onResult(delivery.toReplayDisposition())
         runPostPersistence(appContext, appWidgetId, delivery)
       },
       deliver = { delivery -> deliverCurrent(appContext, appWidgetId, delivery) },
@@ -300,7 +300,7 @@ internal object NanoflowWidgetFocusMutationProcessCoordinator {
     if (focusAction == NanoflowWidgetActionFactory.FOCUS_ACTION_WAIT) {
       NanoflowWidgetStore(context).persistFocusWaitMenuOpen(appWidgetId, true)
       renderCurrentWidget(context, repository, appWidgetId, generation, partialUpdate = true)
-      return NanoflowWidgetFocusMutationDelivery.ToastOnly(R.string.nanoflow_widget_focus_wait_menu_toast)
+      return NanoflowWidgetFocusMutationDelivery.ToastOnly(R.string.nanoflow_widget_focus_wait_menu_toast, NanoflowWidgetFocusReplayDisposition.CONFIRMED)
     }
 
     if (focusAction == "promote-secondary") {
@@ -613,7 +613,7 @@ internal object NanoflowWidgetFocusMutationProcessCoordinator {
     delivery: NanoflowWidgetFocusMutationDelivery,
   ) {
     when (delivery) {
-      NanoflowWidgetFocusMutationDelivery.NoPublication -> Unit
+      is NanoflowWidgetFocusMutationDelivery.NoPublication -> Unit
       is NanoflowWidgetFocusMutationDelivery.ToastOnly -> showToast(context, delivery.messageRes)
       is NanoflowWidgetFocusMutationDelivery.Refresh -> showToast(context, delivery.messageRes)
       is NanoflowWidgetFocusMutationDelivery.OpenApp -> {
