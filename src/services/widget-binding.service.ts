@@ -666,11 +666,9 @@ export class WidgetBindingService {
         || instanceId !== instanceId.toLowerCase())) {
       return null;
     }
-    // The request instance is the pending-nonce placeholder for owner-context.
-    // It must never be echoed back as a historical owner mapping.
-    if (instanceId === request.instanceId) {
-      return null;
-    }
+    // The authenticated owner-context response may legally return the local UUID
+    // already stored for this owner/device/host tuple. Binding authority remains
+    // with the verified owner, bootstrap nonce, and final register callback.
     return {
       protocolVersion: 2,
       ownerUserId: expectedOwnerUserId,
@@ -1005,9 +1003,6 @@ export class WidgetBindingService {
       && (typeof instanceId !== 'string'
         || !WIDGET_UUID_PATTERN.test(instanceId)
         || instanceId !== instanceId.toLowerCase())) {
-      return null;
-    }
-    if (instanceId === request.instanceId) {
       return null;
     }
     return {

@@ -188,6 +188,20 @@ describe('two-phase Android widget owner bootstrap', () => {
     expect(params.get('widgetToken')).toBeNull();
   });
 
+  it('accepts the authenticated owner context returning the same prior instance id', async () => {
+    const { service, invoke } = buildService({ contextInstanceId: INSTANCE_A });
+    const result = await service.completeAndroidBootstrap({
+      ...baseRequest,
+      bootstrapPhase: 'owner-context',
+      originOwnerUserId: OWNER_A,
+    });
+    expect(invoke).toHaveBeenCalledTimes(1);
+    if (!result.ok) throw new Error('expected same-instance owner context success');
+    if (result.value.bootstrapPhase !== 'owner-context') throw new Error('expected owner context callback');
+    expect(result.value.instanceId).toBe(INSTANCE_A);
+    expect(new URL(result.value.callbackUrl).searchParams.get('widgetInstanceId')).toBe(INSTANCE_A);
+  });
+
   it('omits the historical instance id when the owner has no saved mapping', async () => {
     const { service } = buildService({ contextInstanceId: null });
     const result = await service.completeAndroidBootstrap({
