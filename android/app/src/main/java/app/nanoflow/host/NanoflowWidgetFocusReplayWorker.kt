@@ -16,15 +16,22 @@ import kotlinx.coroutines.CancellationException
 
 internal const val MAX_WIDGET_FOCUS_REPLAY_ATTEMPTS = 8
 
-/** Network-constrained recovery for Focus actions persisted while the network was unavailable. */
+/** Network-constrained, owner/generation-scoped recovery for Focus actions. */
 class NanoflowWidgetFocusReplayWorker(
   context: Context,
   params: WorkerParameters,
 ) : CoroutineWorker(context, params) {
   override suspend fun doWork(): Result {
-    val eventId = inputData.getString(EVENT_ID) ?: return Result.failure()
+    val ownerDeviceId = inputData.getString(OWNER_DEVICE_ID) ?: return Result.failure()
+    val bindingGeneration = inputData.getInt(BINDING_GENERATION_KEY, 0)
+    if (bindingGeneration < 1) return Result.failure()
     return try {
-      if (NanoflowWidgetDurableReplayCoordinator.recoverFocusAction(applicationContext, eventId)) {
+      if (NanoflowWidgetDurableReplayCoordinator.recoverFocusBatch(
+          applicationContext,
+          ownerDeviceId,
+          bindingGeneration,
+        )
+      ) {
         Result.retry()
       } else {
         Result.success()
@@ -42,7 +49,8 @@ class NanoflowWidgetFocusReplayWorker(
   }
 
   companion object {
-    private const val EVENT_ID = "eventId"
+    private const val OWNER_DEVICE_ID = "ownerDeviceId"
+    private const val BINDING_GENERATION_KEY = "bindingGeneration"
     internal const val UNIQUE_WORK_PREFIX = "nanoflow-focus-"
 
     /** Renew only current-owner Focus work after process death or a missed enqueue. */
@@ -52,25 +60,34 @@ class NanoflowWidgetFocusReplayWorker(
       val store = storeFactoryForTest?.invoke(context.applicationContext)
         ?: NanoflowWidgetStore(context.applicationContext)
       val binding = store.readBinding() ?: return
-      val pending = store.readDurableReplayEvents().filter { event ->
+      val hasPending = store.readDurableReplayEvents().any { event ->
         event.kind == "focus-action" &&
           event.status in ACTIVE_FOCUS_REPLAY_STATES &&
           event.ownerDeviceId == binding.deviceId &&
           event.bindingGeneration == binding.bindingGeneration &&
-          isNetworkReplayableFocusAction(event.focusAction, event.taskId)
+          event.appWidgetInstanceId?.isNotBlank() == true &&
+          isNetworkReplayableFocusAction(event.focusAction, event.taskId, event.targetIndex)
       }
-      pending.forEach { event -> schedule(context.applicationContext, event.eventId) }
+      if (hasPending) schedule(context.applicationContext, binding.deviceId, binding.bindingGeneration)
     }
 
-    internal fun schedule(context: Context, eventId: String): Operation {
+    internal fun schedule(context: Context, ownerDeviceId: String, bindingGeneration: Int): Operation {
       val request = OneTimeWorkRequestBuilder<NanoflowWidgetFocusReplayWorker>()
-        .setInputData(workDataOf(EVENT_ID to eventId))
+        .setInputData(
+          workDataOf(
+            OWNER_DEVICE_ID to ownerDeviceId,
+            BINDING_GENERATION_KEY to bindingGeneration,
+          ),
+        )
         .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
         .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, TimeUnit.SECONDS)
         .build()
       return WorkManager.getInstance(context.applicationContext)
-        .enqueueUniqueWork("$UNIQUE_WORK_PREFIX$eventId", ExistingWorkPolicy.KEEP, request)
+        .enqueueUniqueWork(uniqueWorkName(ownerDeviceId, bindingGeneration), ExistingWorkPolicy.KEEP, request)
     }
+
+    internal fun uniqueWorkName(ownerDeviceId: String, bindingGeneration: Int): String =
+      "$UNIQUE_WORK_PREFIX$ownerDeviceId-$bindingGeneration"
   }
 }
 

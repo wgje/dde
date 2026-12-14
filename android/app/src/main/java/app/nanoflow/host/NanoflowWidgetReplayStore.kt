@@ -12,10 +12,15 @@ import kotlinx.serialization.json.Json
 import java.util.UUID
 
 private val durableReplayEventsKey = stringPreferencesKey("replay.durableEvents")
+private val durableReplayArchiveKey = stringPreferencesKey("replay.durableArchive")
 
 internal object NanoflowWidgetReplayRuntime {
   val id: String = UUID.randomUUID().toString()
 }
+
+internal class NanoflowWidgetReplayCapacityExceededException : IllegalStateException(
+  "Widget replay queue is full; pending actions were preserved",
+)
 
 internal data class NanoflowWidgetGateNavigationCommit(
   val pageIndex: Int,
@@ -29,21 +34,35 @@ internal class NanoflowWidgetReplayStore(
   private val json = Json { ignoreUnknownKeys = true; explicitNulls = false }
 
   suspend fun read(): List<NanoflowWidgetReplayEvent> = mutex.withLock {
-    readLocked(context.widgetDataStore.data.first())
+    val snapshot = context.widgetDataStore.data.first()
+    // Reads include archived terminal evidence for inspection; takeover only uses the live journal.
+    readLocked(snapshot) + readArchiveLocked(snapshot)
+  }
+
+  /** Inspectable, bounded archive for permanent needs-review evidence. */
+  suspend fun readArchive(): List<NanoflowWidgetReplayEvent> = mutex.withLock {
+    readArchiveLocked(context.widgetDataStore.data.first())
   }
 
   suspend fun persist(event: NanoflowWidgetReplayEvent) = mutex.withLock {
     var rejected = false
     context.widgetDataStore.edit { prefs ->
       val current = readLocked(prefs)
-      if (current.any { it.eventId == event.eventId }) return@edit
-      if (isReplayable(event.status) && current.count { needsRetention(it.status) } >= MAX_PENDING_EVENTS) {
+      if (current.any { it.eventId == event.eventId } || readArchiveLocked(prefs).any { it.eventId == event.eventId }) {
+        return@edit
+      }
+      compactNeedsReview(prefs, current)
+      val available = readLocked(prefs)
+      if (available.any { it.eventId == event.eventId }) return@edit
+      // Permanent needs-review evidence must not consume slots needed for new user actions.
+      val activeEvents = available.count { isReplayable(it.status) }
+      if (isReplayable(event.status) && activeEvents >= MAX_PENDING_EVENTS) {
         rejected = true
         return@edit
       }
-      write(prefs, retainEvents(current + event))
+      write(prefs, retainEvents(available + event))
     }
-    check(!rejected) { "Widget replay queue is full; unresolved events were preserved" }
+    if (rejected) throw NanoflowWidgetReplayCapacityExceededException()
   }
 
   suspend fun claim(event: NanoflowWidgetReplayEvent, runtimeId: String): NanoflowWidgetReplayEvent? = mutex.withLock {
@@ -171,10 +190,31 @@ internal class NanoflowWidgetReplayStore(
     return events.filter { needsRetention(it.status) || it.eventId in terminalHistoryIds }
   }
 
+  private fun compactNeedsReview(prefs: androidx.datastore.preferences.core.MutablePreferences, current: List<NanoflowWidgetReplayEvent>) {
+    val needsReview = current.filter { it.status == "needs-review" }
+    if (needsReview.isEmpty()) return
+    val archive = readArchiveLocked(prefs)
+    val room = (MAX_ARCHIVED_EVENTS - archive.size).coerceAtLeast(0)
+    if (room == 0) return
+    val moved = needsReview.take(room)
+    val movedIds = moved.mapTo(HashSet()) { it.eventId }
+    write(prefs, retainEvents(current.filterNot { it.eventId in movedIds }))
+    prefs[durableReplayArchiveKey] = json.encodeToString(
+      ListSerializer(NanoflowWidgetReplayEvent.serializer()),
+      (archive + moved).takeLast(MAX_ARCHIVED_EVENTS),
+    )
+  }
+
   private fun readLocked(snapshot: Preferences): List<NanoflowWidgetReplayEvent> =
-    snapshot[durableReplayEventsKey]?.let { raw ->
-      runCatching { json.decodeFromString(ListSerializer(NanoflowWidgetReplayEvent.serializer()), raw) }
-        .getOrElse { throw IllegalStateException("Widget durable replay journal cannot be decoded", it) }
+    decode(snapshot[durableReplayEventsKey], "Widget durable replay journal cannot be decoded")
+
+  private fun readArchiveLocked(snapshot: Preferences): List<NanoflowWidgetReplayEvent> =
+    decode(snapshot[durableReplayArchiveKey], "Widget durable replay archive cannot be decoded")
+
+  private fun decode(raw: String?, errorMessage: String): List<NanoflowWidgetReplayEvent> =
+    raw?.let {
+      runCatching { json.decodeFromString(ListSerializer(NanoflowWidgetReplayEvent.serializer()), it) }
+        .getOrElse { error -> throw IllegalStateException(errorMessage, error) }
     } ?: emptyList()
 
   private fun write(prefs: androidx.datastore.preferences.core.MutablePreferences, events: List<NanoflowWidgetReplayEvent>) {
@@ -183,6 +223,7 @@ internal class NanoflowWidgetReplayStore(
 
   private companion object {
     const val MAX_PENDING_EVENTS = 64
+    const val MAX_ARCHIVED_EVENTS = 256
     const val MAX_TERMINAL_HISTORY = 64
   }
 }
