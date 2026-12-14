@@ -4,12 +4,14 @@
 
 # 独立只读恢复证据入口：禁止被嵌入，禁止缓存
 /recovery-evidence.html
-  X-Frame-Options: DENY
+  Cache-Control: no-store
+
+/recovery-evidence
   Cache-Control: no-store
 
 /*
   X-Content-Type-Options: nosniff
-  X-Frame-Options: SAMEORIGIN
+  X-Frame-Options: DENY
   Referrer-Policy: strict-origin-when-cross-origin
   ! Link
 
