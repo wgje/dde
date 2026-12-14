@@ -112,3 +112,4 @@ supabase/.temp/
 /public/recovery-evidence.html
 /public/assets/recovery-evidence-*.js
 /public/assets/recovery-evidence-*.js.map
+/public/recovery-assets/*

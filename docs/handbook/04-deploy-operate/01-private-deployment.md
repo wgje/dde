@@ -183,9 +183,9 @@ npm run docs:validate
 
 ## 只读恢复证据入口（2026-12-14）
 
-`npm run build` 和 `npm start` 会在读取环境配置后生成 `public/recovery-evidence.html` 与内容指纹命名的 `public/assets/recovery-evidence-<hash>.js`。入口 HTML 使用 `no-store`，每次引用精确的指纹脚本，避免浏览器继续执行旧版静态入口。上线后可在同一浏览器打开 `/recovery-evidence.html?ngsw-bypass`，只读检查 RetryQueue 的 IndexedDB 与 localStorage 两处持久化面。
+`npm run build` 和 `npm start` 会在读取环境配置后生成 `public/recovery-evidence.html` 与内容指纹命名的 `public/recovery-assets/recovery-evidence-<hash>.js`，并把恢复页使用的 auth canonical bootstrap 复制为 `public/recovery-assets/auth-canonical-storage-bootstrap-<hash>.js`。入口 HTML 使用 `no-store`，每次引用精确的指纹脚本，避免浏览器继续执行旧版静态入口。上线后可在同一浏览器打开 `/recovery-evidence.html?ngsw-bypass`，只读检查 RetryQueue 的 IndexedDB 与 localStorage 两处持久化面。
 
-该页面不加载 `index.html`、`main.ts`、Angular 工作区，不启动 Service Worker，也不重放队列。`public/_headers` 对这个精确路径发送 `X-Frame-Options: DENY` 和 `Cache-Control: no-store`。它用现有已存会话执行一次 `/auth/v1/user` 校验，然后调用只读 raw evidence reader；导出件是 `restorable:false` 的检查材料，不是恢复包。
+恢复页只使用专用 `/recovery-assets/` 指纹文件；旧指纹文件只是本地构建残留，不作为跨部署保留承诺，已执行的旧页面不会被重写，跨发布后的延迟请求也不保证仍可取得旧文件。该页面不加载 `index.html`、`main.ts`、Angular 工作区，不启动 Service Worker，也不重放队列。`public/_headers` 对这个精确路径发送 `X-Frame-Options: DENY` 和 `Cache-Control: no-store`。它用现有已存会话执行一次 `/auth/v1/user` 校验，然后调用只读 raw evidence reader；导出件是 `restorable:false` 的检查材料，不是恢复包。
 
 预览用 `?preview=fixture&state=before` 或 `?preview=fixture&state=result`，只使用合成数据，不读取真实会话或队列。不要把导出件当作完整恢复包，也不要据此清空或合并任一侧队列。
 ## 下一步

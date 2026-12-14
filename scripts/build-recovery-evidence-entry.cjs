@@ -8,6 +8,7 @@ const esbuild = require('esbuild');
 
 const CONNECT_PLACEHOLDER = "connect-src 'self' __NANOFLOW_SUPABASE_CONNECT_SRC__";
 const RECOVERY_EVIDENCE_SCRIPT_PLACEHOLDER = '__NANOFLOW_RECOVERY_EVIDENCE_SCRIPT_URL__';
+const RECOVERY_AUTH_BOOTSTRAP_SCRIPT_PLACEHOLDER = '__NANOFLOW_RECOVERY_AUTH_BOOTSTRAP_SCRIPT_URL__';
 
 function resolveSupabaseConnectSource(environmentPath) {
   try {
@@ -44,8 +45,9 @@ function buildRecoveryEvidence(options = {}) {
   const templatePath = path.join(projectRoot, 'src', 'recovery-evidence', 'recovery-evidence.html');
   const environmentPath = path.join(projectRoot, 'src', 'environments', 'environment.ts');
   const publicDir = options.publicDir ? path.resolve(options.publicDir) : path.join(projectRoot, 'public');
-  const assetsDir = path.join(publicDir, 'assets');
+  const recoveryAssetsDir = path.join(publicDir, 'recovery-assets');
   const htmlOutfile = path.join(publicDir, 'recovery-evidence.html');
+  const authBootstrapSource = path.join(publicDir, 'assets', 'auth-canonical-storage-bootstrap-v1.js');
   const template = fs.readFileSync(templatePath, 'utf8');
 
   if (!template.includes(CONNECT_PLACEHOLDER)) {
@@ -54,10 +56,15 @@ function buildRecoveryEvidence(options = {}) {
   if (template.split(RECOVERY_EVIDENCE_SCRIPT_PLACEHOLDER).length !== 2) {
     throw new Error(`Recovery evidence template must contain exactly one ${RECOVERY_EVIDENCE_SCRIPT_PLACEHOLDER}`);
   }
+  if (template.split(RECOVERY_AUTH_BOOTSTRAP_SCRIPT_PLACEHOLDER).length !== 2) {
+    throw new Error(
+      `Recovery evidence template must contain exactly one ${RECOVERY_AUTH_BOOTSTRAP_SCRIPT_PLACEHOLDER}`,
+    );
+  }
 
   const bundled = esbuild.buildSync({
     entryPoints: [entryPoint],
-    outfile: path.join(assetsDir, 'recovery-evidence.js'),
+    outfile: path.join(recoveryAssetsDir, 'recovery-evidence.js'),
     bundle: true,
     format: 'esm',
     platform: 'browser',
@@ -78,30 +85,46 @@ function buildRecoveryEvidence(options = {}) {
   const jsBytes = Buffer.from(bundled.outputFiles[0].contents);
   const fingerprint = contentFingerprint(jsBytes);
   const jsFilename = `recovery-evidence-${fingerprint}.js`;
-  const scriptUrl = `/assets/${jsFilename}`;
-  const jsOutfile = path.join(assetsDir, jsFilename);
+  const scriptUrl = `/recovery-assets/${jsFilename}`;
+  const jsOutfile = path.join(recoveryAssetsDir, jsFilename);
+  const authBootstrapBytes = fs.readFileSync(authBootstrapSource);
+  const authBootstrapFingerprint = contentFingerprint(authBootstrapBytes);
+  const authBootstrapFilename = `auth-canonical-storage-bootstrap-${authBootstrapFingerprint}.js`;
+  const authBootstrapScriptUrl = `/recovery-assets/${authBootstrapFilename}`;
+  const authBootstrapOutfile = path.join(recoveryAssetsDir, authBootstrapFilename);
   const connectSource = resolveSupabaseConnectSource(environmentPath);
   const cspConnect = connectSource ? `'self' ${connectSource}` : "'self'";
   const html = template
     .replace(CONNECT_PLACEHOLDER, `connect-src ${cspConnect}`)
-    .replace(RECOVERY_EVIDENCE_SCRIPT_PLACEHOLDER, scriptUrl);
+    .replace(RECOVERY_EVIDENCE_SCRIPT_PLACEHOLDER, scriptUrl)
+    .replace(RECOVERY_AUTH_BOOTSTRAP_SCRIPT_PLACEHOLDER, authBootstrapScriptUrl);
 
-  fs.mkdirSync(assetsDir, { recursive: true });
-  // Do not remove older fingerprint files: an already-open page may still request its original asset.
+  fs.mkdirSync(recoveryAssetsDir, { recursive: true });
+  // Old files are local residue only; clean-build/release closure must contain the current refs.
   fs.writeFileSync(jsOutfile, jsBytes);
+  fs.writeFileSync(authBootstrapOutfile, authBootstrapBytes);
   fs.writeFileSync(htmlOutfile, html, 'utf8');
 
-  return { htmlOutfile, jsOutfile, scriptUrl, fingerprint };
+  return {
+    htmlOutfile,
+    jsOutfile,
+    scriptUrl,
+    fingerprint,
+    authBootstrapOutfile,
+    authBootstrapScriptUrl,
+    authBootstrapFingerprint,
+  };
 }
 
 if (require.main === module) {
   const result = buildRecoveryEvidence();
   const projectRoot = path.resolve(__dirname, '..');
-  console.log(`[recovery-evidence] html=${path.relative(projectRoot, result.htmlOutfile)} js=${path.relative(projectRoot, result.jsOutfile)} fingerprint=${result.fingerprint}`);
+  console.log(`[recovery-evidence] html=${path.relative(projectRoot, result.htmlOutfile)} js=${path.relative(projectRoot, result.jsOutfile)} fingerprint=${result.fingerprint} auth=${path.relative(projectRoot, result.authBootstrapOutfile)} authFingerprint=${result.authBootstrapFingerprint}`);
 }
 
 module.exports = {
   CONNECT_PLACEHOLDER,
   RECOVERY_EVIDENCE_SCRIPT_PLACEHOLDER,
+  RECOVERY_AUTH_BOOTSTRAP_SCRIPT_PLACEHOLDER,
   buildRecoveryEvidence,
 };
