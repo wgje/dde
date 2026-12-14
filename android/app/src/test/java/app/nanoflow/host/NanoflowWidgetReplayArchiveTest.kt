@@ -142,6 +142,7 @@ class NanoflowWidgetReplayArchiveTest {
     segment.writeBytes(corruptBytes)
 
     assertFailsWith<NanoflowWidgetReplayArchiveCorruptException> { archive.readAll() }
+    Unit
     val preserved = quarantineFiles().first { it.name.contains("segment-00000001.json") }
     assertTrue(preserved.readBytes().contentEquals(corruptBytes))
 
@@ -203,6 +204,103 @@ class NanoflowWidgetReplayArchiveTest {
     assertEquals(24, archive.readAll().map { it.eventId }.distinct().size)
   }
 
+  @Test
+  fun `strict readAll still fails closed on a corrupt segment`() = runBlocking {
+    archive.appendAll((0 until 300).map { event(it, owner = "owner-a", generation = 2) })
+    File(archiveRoot(), "segment-00000002.json").writeText("""{"bad":true}""")
+
+    assertFailsWith<NanoflowWidgetReplayArchiveCorruptException> { archive.readAll() }
+    Unit
+  }
+
+  @Test
+  fun `snapshot pages report corrupt segment while keeping healthy events`() = runBlocking {
+    archive.appendAll((0 until 300).map { event(it, owner = "owner-a", generation = 2) })
+    File(archiveRoot(), "segment-00000002.json").writeText("""{"bad":true}""")
+
+    val events = mutableListOf<NanoflowWidgetReplayEvent>()
+    val pages = mutableListOf<NanoflowWidgetReplayArchiveSnapshotPage>()
+    val summary = archive.readPagesSnapshot("owner-a", 2, 100) { page ->
+      events += page.events
+      pages += page
+      true
+    }
+
+    assertEquals(256, events.size)
+    assertEquals("corrupt", summary.state)
+    assertEquals(listOf("segment-00000002.json"), summary.corruptSegments.map { it.name })
+    assertNotNull(summary.corruptSegments.single().quarantinedRelativePath)
+    assertTrue(pages.flatMap { it.corruptSegments }.any { it.name == "segment-00000002.json" })
+    assertEquals(256, archive.readAll().size)
+  }
+
+  @Test
+  fun `snapshot cursor resumes without duplicates`() = runBlocking {
+    archive.appendAll((0 until 300).map { event(it, owner = "owner-a", generation = 2) })
+
+    val first = mutableListOf<NanoflowWidgetReplayEvent>()
+    var nextCursor: String? = null
+    archive.readPagesSnapshot("owner-a", 2, 100) { page ->
+      first += page.events
+      nextCursor = page.nextCursor
+      false
+    }
+    assertEquals(100, first.size)
+    val cursor = assertNotNull(nextCursor)
+
+    val rest = mutableListOf<NanoflowWidgetReplayEvent>()
+    archive.readPagesSnapshot("owner-a", 2, 100, cursor) { page ->
+      rest += page.events
+      true
+    }
+    assertEquals(300, (first + rest).map { it.eventId }.distinct().size)
+  }
+
+  @Test
+  fun `summary is current after append and rebuilds after deletion`() = runBlocking {
+    archive.appendAll(
+      listOf(
+        event(1, owner = "owner-a", generation = 2, status = "needs-review"),
+        event(2, owner = "owner-a", generation = 2, status = "retired-owner"),
+        event(3, owner = "owner-b", generation = 2, status = "needs-review"),
+      ),
+    )
+
+    val current = archive.readSummary()
+    assertEquals("current", current.state)
+    assertTrue(current.hasEvidenceFor("owner-a", 2))
+    assertTrue(!current.hasEvidenceFor("owner-a", 3))
+    assertEquals(1, current.owners[nanoflowWidgetEvidenceOwnerKey("owner-a", 2)]?.needsReview)
+    assertEquals(1, current.owners[nanoflowWidgetEvidenceOwnerKey("owner-a", 2)]?.retiredOwner)
+
+    assertTrue(File(archiveRoot(), "summary.json").delete())
+    assertEquals("missing", archive.readSummary().state)
+    val rebuilt = archive.rebuildSummary()
+    assertEquals("current", rebuilt.state)
+    assertTrue(rebuilt.hasEvidenceFor("owner-b", 2))
+  }
+
+  @Test
+  fun `summary becomes stale when its generation token does not match`() = runBlocking {
+    archive.appendAll(listOf(event(1, owner = "owner-a", generation = 2)))
+    File(archiveRoot(), "generation.txt").writeText("outdated")
+
+    assertEquals("stale", archive.readSummary().state)
+    assertEquals("current", archive.rebuildSummary().state)
+  }
+
+  @Test
+  fun `snapshot loads the index once for all pages`() = runBlocking {
+    archive.appendAll((0 until 300).map { event(it, owner = "owner-a", generation = 2) })
+    var loads = 0
+    archive.indexLoadObserverForTest = { loads += 1 }
+    try {
+      archive.readPagesSnapshot("owner-a", 2, 50) { true }
+    } finally {
+      archive.indexLoadObserverForTest = null
+    }
+    assertEquals(1, loads)
+  }
   private fun archiveRoot() = File(context.noBackupFilesDir, "widget-replay-archive/v1")
 
   private fun indexFile() = File(archiveRoot(), "index.json")
