@@ -187,6 +187,8 @@ npm run docs:validate
 
 恢复页只使用专用 `/recovery-assets/` 指纹文件；旧指纹文件只是本地构建残留，不作为跨部署保留承诺，已执行的旧页面不会被重写，跨发布后的延迟请求也不保证仍可取得旧文件。该页面不加载 `index.html`、`main.ts`、Angular 工作区，不启动 Service Worker，也不重放队列。`public/_headers` 对这个精确路径发送 `X-Frame-Options: DENY` 和 `Cache-Control: no-store`。它用现有已存会话执行一次 `/auth/v1/user` 校验，然后调用只读 raw evidence reader；导出件是 `restorable:false` 的检查材料，不是恢复包。
 
+检查材料可以为本账号无法投影的记录提供字段路径、类型、次数与截断原因，不包含该字段的值。单条记录超出节点、深度或路径上限时仍保留在原存储中，导出标为不完整；不会静默丢字段后冒充可恢复。其他账号或归属未知的记录只计数，不遍历其载荷。`ownerItemCount` 是成功投影数，`unsupportedItemCount` 是本账号未能投影的记录数。独立恢复标签页的 sessionStorage 检查只代表该标签页，不能推断其他业务标签页的状态。
+
 预览用 `?preview=fixture&state=before` 或 `?preview=fixture&state=result`，只使用合成数据，不读取真实会话或队列。不要把导出件当作完整恢复包，也不要据此清空或合并任一侧队列。
 ## 下一步
 

@@ -133,3 +133,29 @@ The isolated `startup-hint/gate-callback-layer-before` and result fixture mount 
 After the exact durable witness and post-release identity/input fences pass, both manual and automatic deployment reloads arm the existing one-shot BeforeUnloadManager suppression immediately before navigation. Synchronous navigation failure clears that suppression. Rejected checkpoints never arm it; the normal unload guard remains active. The suppression uses the existing short TTL and does not clear pending sync state or certify cloud settlement.
 
 Raw queue inspect v2 preserves localStorage and sessionStorage unknown-outcome fence projections separately from both queue sources. Unresolved and unreadable fence failures keep the complete-package path closed but expose the existing inspect export through fixed error codes. Inspection never chooses a winner, restores data, replays an operation or removes a fence. Coverage distinguishes read failure, divergence and orphan evidence; account identity is checked before and after reading. Historical schema1 packages remain inspectable without claiming fence coverage.
+
+## Owner-scoped unsupported queue shape inspection (2026-12-15)
+
+The inspect-only schema2 reader can add `unsupportedShape` (field path, value type,
+count, and explicit truncation) for rows whose `sourceUserId` proves the current
+owner. It never normalizes unsupported values, modifies a queue, chooses a source,
+or makes a package restorable. `ownerItemCount` counts successfully projected
+rows; `unsupportedItemCount` now counts only this owner's rows that could not be
+projected. Foreign and unknown-owner rows are counted separately before payload
+traversal, with no payload paths or identities emitted.
+
+The owner-row validator and diagnostic collector share one iterative scan, capped
+at 5000 visited nodes, depth 100, 50 reasons and 1024 characters per path. A budget
+exhaustion keeps the row out of `items` and marks the reason/truncation. Shared
+references are distinguished from ancestor cycles and refused as ordinary JSON
+projections, preventing exponential JSON expansion. The raw IndexedDB records
+remain untouched; this is partial inspection, not a lossless structured-clone
+export or a queue repair. Limits apply per row; initial storage reads and total
+package size are not claimed to be globally bounded by this change.
+
+Fence coverage from a separate recovery tab describes that tab's sessionStorage.
+It cannot certify the state of another business tab's session fence. Downloaded
+inspection files can be pulled from Android Download with ADB; that does not grant
+access to Chrome's private profile or establish that a complete recovery package
+can already be restored. External library configuration is unchanged; Context7
+is not needed for this local traversal and inspection contract.

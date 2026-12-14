@@ -90,6 +90,39 @@ type RawRetryQueueOpenResult =
   | { state: 'missing' }
   | { state: 'error' };
 
+export type RetryQueueRawUnsupportedValueType =
+  | 'undefined'
+  | 'date'
+  | 'map'
+  | 'set'
+  | 'arraybuffer'
+  | 'typedarray'
+  | 'blob'
+  | 'file'
+  | 'nan'
+  | 'infinity'
+  | 'bigint'
+  | 'symbol'
+  | 'function'
+  | 'class-instance'
+  | 'cycle'
+  | 'shared-reference'
+  | 'depth-limit'
+  | 'nodes-limit'
+  | 'path-length';
+
+export interface RetryQueueRawUnsupportedReason {
+  path: string;
+  type: RetryQueueRawUnsupportedValueType;
+  count: number;
+}
+
+export interface RetryQueueRawUnsupportedShape {
+  reasons: RetryQueueRawUnsupportedReason[];
+  truncated: boolean;
+  truncatedBy: 'paths' | 'nodes' | 'depth' | 'path-length' | null;
+}
+
 export interface RetryQueueRawSourceEvidence {
   source: 'indexedDB' | 'localStorage';
   readStatus: 'parsed' | 'partial' | 'missing' | 'malformed' | 'read-error' | 'store-missing';
@@ -101,6 +134,8 @@ export interface RetryQueueRawSourceEvidence {
   unknownOwnerItemCount: number;
   unsupportedItemCount: number;
   rawTextIncluded: false;
+  /** Owner-scoped shape diagnostic for unsupported rows; never contains values or identities. */
+  unsupportedShape?: RetryQueueRawUnsupportedShape;
 }
 
 export type RetryQueueRawFenceReadStatus = 'parsed' | 'missing' | 'malformed' | 'read-error';
@@ -427,6 +462,211 @@ function readQueueItems(value: unknown): Record<string, unknown>[] | null {
   return value['items'].every(isRecord) ? value['items'] as Record<string, unknown>[] : null;
 }
 
+const MAX_UNSUPPORTED_REASONS = 50;
+const MAX_UNSUPPORTED_NODES = 5_000;
+const MAX_UNSUPPORTED_DEPTH = 100;
+const MAX_UNSUPPORTED_PATH_LENGTH = 1_024;
+
+interface UnsupportedScanResult {
+  safe: boolean;
+  shape: RetryQueueRawUnsupportedShape;
+}
+
+interface UnsupportedShapeAccumulator {
+  reasons: Map<string, RetryQueueRawUnsupportedReason>;
+  truncatedBy: RetryQueueRawUnsupportedShape['truncatedBy'];
+}
+
+function emptyUnsupportedShape(): RetryQueueRawUnsupportedShape {
+  return { reasons: [], truncated: false, truncatedBy: null };
+}
+
+function createUnsupportedShapeAccumulator(): UnsupportedShapeAccumulator {
+  return { reasons: new Map(), truncatedBy: null };
+}
+
+function addUnsupportedShape(
+  accumulator: UnsupportedShapeAccumulator,
+  shape: RetryQueueRawUnsupportedShape,
+): void {
+  if (shape.truncatedBy && accumulator.truncatedBy === null) accumulator.truncatedBy = shape.truncatedBy;
+  for (const reason of shape.reasons) {
+    const key = `${reason.path}\u0000${reason.type}`;
+    const existing = accumulator.reasons.get(key);
+    if (existing) {
+      existing.count += reason.count;
+      continue;
+    }
+    if (accumulator.reasons.size >= MAX_UNSUPPORTED_REASONS) {
+      accumulator.truncatedBy ??= 'paths';
+      continue;
+    }
+    accumulator.reasons.set(key, { ...reason });
+  }
+}
+
+function finishUnsupportedShape(
+  accumulator: UnsupportedShapeAccumulator,
+): RetryQueueRawUnsupportedShape {
+  return {
+    reasons: Array.from(accumulator.reasons.values()).sort((left, right) =>
+      left.path.localeCompare(right.path) || left.type.localeCompare(right.type)),
+    truncated: accumulator.truncatedBy !== null,
+    truncatedBy: accumulator.truncatedBy,
+  };
+}
+
+/**
+ * One owner-scoped, bounded pass. Cursor/generator frames keep the pending stack
+ * bounded by depth instead of pushing every wide-array element or object key.
+ */
+function scanOwnerRow(row: Record<string, unknown>): UnsupportedScanResult {
+  const reasons = new Map<string, RetryQueueRawUnsupportedReason>();
+  let truncatedBy: RetryQueueRawUnsupportedShape['truncatedBy'] = null;
+  let safe = true;
+  let nodes = 1;
+  const active = new WeakSet<object>();
+  const visited = new WeakSet<object>();
+  const stack: Array<{
+    value: Record<string, unknown> | unknown[];
+    path: string;
+    depth: number;
+    iterator: Generator<[string, unknown]>;
+  }> = [];
+
+  const record = (path: string, type: RetryQueueRawUnsupportedValueType): void => {
+    safe = false;
+    const budgetType = type === 'nodes-limit' || type === 'path-length' || type === 'depth-limit';
+    const safePath = path.length > MAX_UNSUPPORTED_PATH_LENGTH
+      ? path.slice(0, MAX_UNSUPPORTED_PATH_LENGTH)
+      : path;
+    const key = `${safePath}\u0000${type}`;
+    const existing = reasons.get(key);
+    if (existing) {
+      existing.count += 1;
+      return;
+    }
+    if (reasons.size >= MAX_UNSUPPORTED_REASONS) {
+      if (!budgetType) {
+        truncatedBy ??= 'paths';
+        return;
+      }
+      // Keep the hard reason cap: budget markers replace the oldest ordinary reason.
+      const oldestKey = reasons.keys().next().value;
+      if (oldestKey !== undefined) reasons.delete(oldestKey);
+      truncatedBy ??= 'paths';
+    }
+    reasons.set(key, { path: safePath, type, count: 1 });
+    if (type === 'nodes-limit') truncatedBy = 'nodes';
+    else if (type === 'path-length') truncatedBy = 'path-length';
+    else if (type === 'depth-limit') truncatedBy = 'depth';
+  };
+
+  active.add(row);
+  visited.add(row);
+  stack.push({ value: row, path: '$', depth: 0, iterator: childEntries(row) });
+
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1];
+    const next = frame.iterator.next();
+    if (next.done) {
+      active.delete(frame.value);
+      stack.pop();
+      continue;
+    }
+    const [key, child] = next.value;
+    const childPath = Array.isArray(frame.value) ? `${frame.path}[${key}]` : `${frame.path}.${key}`;
+    if (nodes >= MAX_UNSUPPORTED_NODES) {
+      record(frame.path, 'nodes-limit');
+      truncatedBy ??= 'nodes';
+      break;
+    }
+    nodes += 1;
+    if (frame.depth + 1 > MAX_UNSUPPORTED_DEPTH) {
+      record(childPath, 'depth-limit');
+      truncatedBy ??= 'depth';
+      continue;
+    }
+    if (childPath.length > MAX_UNSUPPORTED_PATH_LENGTH) {
+      record(childPath, 'path-length');
+      truncatedBy ??= 'path-length';
+      continue;
+    }
+    const unsupportedType = classifyUnsupportedValue(child);
+    if (unsupportedType) {
+      record(childPath, unsupportedType);
+      continue;
+    }
+    if (child === null || typeof child !== 'object') continue;
+    const childObject = child as Record<string, unknown> | unknown[];
+    if (active.has(childObject)) {
+      record(childPath, 'cycle');
+      continue;
+    }
+    if (visited.has(childObject)) {
+      record(childPath, 'shared-reference');
+      continue;
+    }
+    active.add(childObject);
+    visited.add(childObject);
+    stack.push({
+      value: childObject,
+      path: childPath,
+      depth: frame.depth + 1,
+      iterator: childEntries(childObject),
+    });
+  }
+
+  return {
+    safe,
+    shape: {
+      reasons: Array.from(reasons.values()).sort((left, right) =>
+        left.path.localeCompare(right.path) || left.type.localeCompare(right.type)),
+      truncated: truncatedBy !== null,
+      truncatedBy,
+    },
+  };
+}
+
+function* childEntries(
+  value: Record<string, unknown> | unknown[],
+): Generator<[string, unknown]> {
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index += 1) {
+      yield [String(index), value[index]];
+    }
+    return;
+  }
+  for (const key in value) {
+    if (Object.prototype.hasOwnProperty.call(value, key)) {
+      yield [key, value[key]];
+    }
+  }
+}
+
+function classifyUnsupportedValue(value: unknown): RetryQueueRawUnsupportedValueType | null {
+  if (value === undefined) return 'undefined';
+  if (typeof value === 'number') {
+    if (Number.isNaN(value)) return 'nan';
+    return Number.isFinite(value) ? null : 'infinity';
+  }
+  if (typeof value === 'bigint') return 'bigint';
+  if (typeof value === 'symbol') return 'symbol';
+  if (typeof value === 'function') return 'function';
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return null;
+  if (value instanceof Date) return 'date';
+  if (value instanceof Map) return 'map';
+  if (value instanceof Set) return 'set';
+  if (value instanceof ArrayBuffer) return 'arraybuffer';
+  if (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer) return 'arraybuffer';
+  if (ArrayBuffer.isView(value)) return 'typedarray';
+  if (typeof File !== 'undefined' && value instanceof File) return 'file';
+  if (typeof Blob !== 'undefined' && value instanceof Blob) return 'blob';
+  if (Array.isArray(value)) return null;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null ? null : 'class-instance';
+}
+
 function classifySource(
   source: 'indexedDB' | 'localStorage',
   rows: unknown[],
@@ -436,19 +676,24 @@ function classifySource(
   let foreignItemCount = 0;
   let unknownOwnerItemCount = 0;
   let unsupportedItemCount = 0;
+  const shapeAccumulator = createUnsupportedShapeAccumulator();
   for (const row of rows) {
     if (!isRecord(row)) {
       unknownOwnerItemCount += 1;
       continue;
     }
-    if (!isJsonSafe(row)) {
-      unsupportedItemCount += 1;
-      continue;
-    }
     const itemOwner = row['sourceUserId'];
     if (itemOwner === ownerUserId) {
+      const scan = scanOwnerRow(row);
+      if (!scan.safe) {
+        unsupportedItemCount += 1;
+        addUnsupportedShape(shapeAccumulator, scan.shape);
+        continue;
+      }
       ownerItems.push(structuredClone(row));
-    } else if (typeof itemOwner === 'string' && itemOwner.length > 0) {
+      continue;
+    }
+    if (typeof itemOwner === 'string' && itemOwner.length > 0) {
       foreignItemCount += 1;
     } else {
       unknownOwnerItemCount += 1;
@@ -469,6 +714,7 @@ function classifySource(
     unknownOwnerItemCount,
     unsupportedItemCount,
     rawTextIncluded: false,
+    unsupportedShape: finishUnsupportedShape(shapeAccumulator),
   };
 }
 
@@ -487,6 +733,7 @@ function emptySource(
     unknownOwnerItemCount: 0,
     unsupportedItemCount: 0,
     rawTextIncluded: false,
+    unsupportedShape: emptyUnsupportedShape(),
   };
 }
 
@@ -498,47 +745,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
-const MAX_JSON_SAFE_DEPTH = 100;
 const EVIDENCE_IO_TIMEOUT_MS = 10_000;
-
-function isJsonSafe(value: unknown): boolean {
-  const stack: Array<{ value: unknown; depth: number; exiting?: boolean }> = [{ value, depth: 0 }];
-  const active = new WeakSet<object>();
-  while (stack.length > 0) {
-    const entry = stack.pop()!;
-    if (entry.exiting) {
-      active.delete(entry.value as object);
-      continue;
-    }
-    const current = entry.value;
-    if (current === null || typeof current === 'string' || typeof current === 'boolean') continue;
-    if (typeof current === 'number') {
-      if (!Number.isFinite(current)) return false;
-      continue;
-    }
-    if (entry.depth > MAX_JSON_SAFE_DEPTH) return false;
-    if (Array.isArray(current)) {
-      if (active.has(current)) return false;
-      active.add(current);
-      stack.push({ value: current, depth: entry.depth, exiting: true });
-      for (let index = current.length - 1; index >= 0; index -= 1) {
-        stack.push({ value: current[index], depth: entry.depth + 1 });
-      }
-      continue;
-    }
-    if (!isRecord(current)) return false;
-    const prototype = Object.getPrototypeOf(current);
-    if (prototype !== Object.prototype && prototype !== null) return false;
-    if (active.has(current)) return false;
-    active.add(current);
-    stack.push({ value: current, depth: entry.depth, exiting: true });
-    const keys = Object.keys(current);
-    for (let index = keys.length - 1; index >= 0; index -= 1) {
-      stack.push({ value: current[keys[index]], depth: entry.depth + 1 });
-    }
-  }
-  return true;
-}
 
 async function openRetryQueueDatabase(): Promise<RawRetryQueueOpenResult> {
   if (typeof indexedDB === 'undefined') return { state: 'error' };
