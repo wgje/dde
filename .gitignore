@@ -110,5 +110,5 @@ supabase/.temp/
 
 # Generated read-only recovery evidence entry
 /public/recovery-evidence.html
-/public/assets/recovery-evidence-v1.js
-/public/assets/recovery-evidence-v1.js.map
+/public/assets/recovery-evidence-*.js
+/public/assets/recovery-evidence-*.js.map

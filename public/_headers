@@ -62,6 +62,10 @@
 /.well-known/assetlinks.json
   Cache-Control: public, max-age=300, must-revalidate
 
+# 恢复证据脚本：内容指纹命名，可 immutable 缓存；入口 HTML 仍为 no-store
+/assets/recovery-evidence-*.js
+  Cache-Control: public, max-age=31536000, immutable
+
 # 入口 hashed bundles：immutable（hash 命名）
 /main*.js
   Cache-Control: public, max-age=31536000, immutable

@@ -183,7 +183,7 @@ npm run docs:validate
 
 ## 只读恢复证据入口（2026-12-14）
 
-`npm run build` 和 `npm start` 会在读取环境配置后生成 `public/recovery-evidence.html` 与 `public/assets/recovery-evidence-v1.js`。上线后可在同一浏览器打开 `/recovery-evidence.html?ngsw-bypass`，只读检查 RetryQueue 的 IndexedDB 与 localStorage 两处持久化面。
+`npm run build` 和 `npm start` 会在读取环境配置后生成 `public/recovery-evidence.html` 与内容指纹命名的 `public/assets/recovery-evidence-<hash>.js`。入口 HTML 使用 `no-store`，每次引用精确的指纹脚本，避免浏览器继续执行旧版静态入口。上线后可在同一浏览器打开 `/recovery-evidence.html?ngsw-bypass`，只读检查 RetryQueue 的 IndexedDB 与 localStorage 两处持久化面。
 
 该页面不加载 `index.html`、`main.ts`、Angular 工作区，不启动 Service Worker，也不重放队列。`public/_headers` 对这个精确路径发送 `X-Frame-Options: DENY` 和 `Cache-Control: no-store`。它用现有已存会话执行一次 `/auth/v1/user` 校验，然后调用只读 raw evidence reader；导出件是 `restorable:false` 的检查材料，不是恢复包。
 
