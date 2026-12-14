@@ -284,8 +284,8 @@
     {
       "path": "supabase/migrations/20261214090000_widget_receipt_retention.sql",
       "category": "explicit-transaction",
-      "reason": "Schedules the existing bootstrap receipt cleanup and adds bounded, owner-only rotate receipt cleanup with an exact retention index in one transaction.",
-      "rollbackStrategy": "Capture cron job definitions, rotate receipt row counts and the exact index definition before apply. Rehearse idempotent scheduling and bounded deletion on a task-owned synthetic Supabase clone. A pre-commit error rolls back. After commit correct forward by unscheduling only these two named jobs and preserving all unexpired receipts.",
+      "reason": "Schedules the existing bootstrap receipt cleanup at an otherwise-unused maintenance minute and adds bounded, owner-only rotate receipt cleanup with fail-closed RLS/ACL preconditions and an exact retention index in one transaction.",
+      "rollbackStrategy": "Before apply, capture the two named cron rows, their database/user/schedule/command/active state, both receipt-table RLS/ACL snapshots, rotate row counts and binding_expires_at bounds, the exact retention index definition, the rotate cleanup function definition/owner/ACL, the bootstrap cleanup function definition/owner/ACL, and ledger presence; export receipt metadata or data only under the existing data-safety approval. Rehearse idempotent scheduling and bounded deletion on a task-owned synthetic Supabase clone. A pre-commit error rolls back. After commit, supported rollback only unschedules the two named jobs in current_database(); it deliberately retains the rotate function, retention index, table data, and unexpired receipts. It does not remove history or restore rows already deleted by cleanup. A true prestate schema removal or restoration of a same-named pre-existing job requires a separately approved forward repair using the captured snapshot.",
       "requiresDataSafetyExport": true
     }
   ]

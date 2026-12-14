@@ -23,6 +23,10 @@ describe('widget receipt retention contract', () => {
     expect(source).toContain("username = 'postgres'");
     expect(source).toContain('database = pg_catalog.current_database()');
     expect(source).toContain('WIDGET_RECEIPT_RETENTION_CRON_UNAVAILABLE');
+    expect(source).toContain('WIDGET_RECEIPT_RETENTION_TABLE_AUTHORITY_DRIFT');
+    expect(source).toContain("35 3 * * *");
+    expect(source).toContain('relrowsecurity');
+    expect(source).toContain('relforcerowsecurity');
     expect(source).toContain('WHERE database = pg_catalog.current_database()');
     expect(source).toContain('WIDGET_RECEIPT_RETENTION_POST_CRON_DRIFT');
   });
@@ -36,6 +40,8 @@ describe('widget receipt retention contract', () => {
     expect(behavior).toContain('locked receipt was deleted');
     expect(behavior).toContain('wrong cron owner/database accepted');
     expect(behavior).toContain('bootstrap cleanup historical ACL drift');
+    expect(behavior).toContain('receipt table RLS/ACL authority drift');
+    expect(behavior).toContain("35 3 * * *");
     expect(behavior).toContain('exact 30-day boundary must be eligible');
   });
 

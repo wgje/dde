@@ -14,12 +14,61 @@ DECLARE
   v_bootstrap_cleanup OID := pg_catalog.to_regprocedure('public.cleanup_widget_bootstrap_ticket_receipts(integer)');
   v_rotate_table OID := pg_catalog.to_regclass('public.widget_rotate_receipts');
   v_index_count INTEGER := 0;
+  v_secure_table_count INTEGER := 0;
 BEGIN
   IF v_bootstrap_table IS NULL OR v_bootstrap_cleanup IS NULL THEN
     RAISE EXCEPTION 'WIDGET_RECEIPT_RETENTION_BOOTSTRAP_PREREQUISITE_MISSING' USING ERRCODE = 'P0001';
   END IF;
   IF v_rotate_table IS NULL THEN
     RAISE EXCEPTION 'WIDGET_RECEIPT_RETENTION_ROTATE_PREREQUISITE_MISSING' USING ERRCODE = 'P0001';
+  END IF;
+
+  -- Both receipt tables are internal state. Fail closed if RLS/FORCE RLS,
+  -- owner control, or the no-client-role ACL shape has drifted before we add
+  -- the cleanup function and scheduler.
+  SELECT count(*) INTO v_secure_table_count
+  FROM pg_catalog.pg_class AS table_class
+  JOIN pg_catalog.pg_roles AS owner_role ON owner_role.oid = table_class.relowner
+  WHERE table_class.oid IN (v_bootstrap_table, v_rotate_table)
+    AND table_class.relkind = 'r'
+    AND table_class.relpersistence = 'p'
+    AND owner_role.rolname = 'postgres'
+    AND table_class.relrowsecurity
+    AND table_class.relforcerowsecurity
+    AND NOT EXISTS (
+      SELECT 1
+      FROM pg_catalog.aclexplode(
+        COALESCE(table_class.relacl, pg_catalog.acldefault('r', table_class.relowner))
+      ) AS acl
+      WHERE acl.grantee <> table_class.relowner AND acl.grantee <> 0
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_policies AS policies
+      WHERE policies.schemaname = 'public' AND policies.tablename = table_class.relname
+    )
+    AND NOT has_table_privilege('anon', table_class.oid, 'SELECT')
+    AND NOT has_table_privilege('anon', table_class.oid, 'INSERT')
+    AND NOT has_table_privilege('anon', table_class.oid, 'UPDATE')
+    AND NOT has_table_privilege('anon', table_class.oid, 'DELETE')
+    AND NOT has_table_privilege('anon', table_class.oid, 'TRUNCATE')
+    AND NOT has_table_privilege('anon', table_class.oid, 'REFERENCES')
+    AND NOT has_table_privilege('anon', table_class.oid, 'TRIGGER')
+    AND NOT has_table_privilege('authenticated', table_class.oid, 'SELECT')
+    AND NOT has_table_privilege('authenticated', table_class.oid, 'INSERT')
+    AND NOT has_table_privilege('authenticated', table_class.oid, 'UPDATE')
+    AND NOT has_table_privilege('authenticated', table_class.oid, 'DELETE')
+    AND NOT has_table_privilege('authenticated', table_class.oid, 'TRUNCATE')
+    AND NOT has_table_privilege('authenticated', table_class.oid, 'REFERENCES')
+    AND NOT has_table_privilege('authenticated', table_class.oid, 'TRIGGER')
+    AND NOT has_table_privilege('service_role', table_class.oid, 'SELECT')
+    AND NOT has_table_privilege('service_role', table_class.oid, 'INSERT')
+    AND NOT has_table_privilege('service_role', table_class.oid, 'UPDATE')
+    AND NOT has_table_privilege('service_role', table_class.oid, 'DELETE')
+    AND NOT has_table_privilege('service_role', table_class.oid, 'TRUNCATE')
+    AND NOT has_table_privilege('service_role', table_class.oid, 'REFERENCES')
+    AND NOT has_table_privilege('service_role', table_class.oid, 'TRIGGER');
+  IF v_secure_table_count <> 2 THEN
+    RAISE EXCEPTION 'WIDGET_RECEIPT_RETENTION_TABLE_AUTHORITY_DRIFT' USING ERRCODE = 'P0001';
   END IF;
 
   SELECT count(*) INTO v_index_count
@@ -140,7 +189,7 @@ BEGIN
 
   PERFORM cron.schedule(
     'nanoflow-cleanup-widget-bootstrap-receipts',
-    '20 3 * * *',
+    '35 3 * * *',
     $job$SELECT public.cleanup_widget_bootstrap_ticket_receipts();$job$
   );
   PERFORM cron.schedule(
@@ -153,12 +202,54 @@ $widget_receipt_retention_cron$;
 
 DO $widget_receipt_retention_postcondition$
 DECLARE
+  v_bootstrap_table OID := pg_catalog.to_regclass('public.widget_bootstrap_receipts');
+  v_rotate_table OID := pg_catalog.to_regclass('public.widget_rotate_receipts');
   v_rotate_cleanup OID := pg_catalog.to_regprocedure('public.cleanup_widget_rotate_receipts(interval,integer)');
+  v_secure_table_count INTEGER := 0;
   v_index_count INTEGER := 0;
   v_job_count INTEGER := 0;
 BEGIN
-  SELECT count(*) INTO v_index_count
-  FROM pg_catalog.pg_class AS index_class
+  SELECT count(*) INTO v_secure_table_count
+  FROM pg_catalog.pg_class AS table_class
+  JOIN pg_catalog.pg_roles AS owner_role ON owner_role.oid = table_class.relowner
+  WHERE table_class.oid IN (v_bootstrap_table, v_rotate_table)
+    AND table_class.relkind = 'r'
+    AND table_class.relpersistence = 'p'
+    AND owner_role.rolname = 'postgres'
+    AND table_class.relrowsecurity
+    AND table_class.relforcerowsecurity
+    AND NOT EXISTS (
+      SELECT 1
+      FROM pg_catalog.aclexplode(
+        COALESCE(table_class.relacl, pg_catalog.acldefault('r', table_class.relowner))
+      ) AS acl
+      WHERE acl.grantee <> table_class.relowner AND acl.grantee <> 0
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_policies AS policies
+      WHERE policies.schemaname = 'public' AND policies.tablename = table_class.relname
+    )
+    AND NOT has_table_privilege('anon', table_class.oid, 'SELECT')
+    AND NOT has_table_privilege('anon', table_class.oid, 'INSERT')
+    AND NOT has_table_privilege('authenticated', table_class.oid, 'SELECT')
+    AND NOT has_table_privilege('authenticated', table_class.oid, 'INSERT')
+    AND NOT has_table_privilege('authenticated', table_class.oid, 'UPDATE')
+    AND NOT has_table_privilege('authenticated', table_class.oid, 'DELETE')
+    AND NOT has_table_privilege('authenticated', table_class.oid, 'TRUNCATE')
+    AND NOT has_table_privilege('authenticated', table_class.oid, 'REFERENCES')
+    AND NOT has_table_privilege('authenticated', table_class.oid, 'TRIGGER')
+    AND NOT has_table_privilege('service_role', table_class.oid, 'SELECT')
+    AND NOT has_table_privilege('service_role', table_class.oid, 'INSERT')
+    AND NOT has_table_privilege('service_role', table_class.oid, 'UPDATE')
+    AND NOT has_table_privilege('service_role', table_class.oid, 'DELETE')
+    AND NOT has_table_privilege('service_role', table_class.oid, 'TRUNCATE')
+    AND NOT has_table_privilege('service_role', table_class.oid, 'REFERENCES')
+    AND NOT has_table_privilege('service_role', table_class.oid, 'TRIGGER');
+  IF v_secure_table_count <> 2 THEN
+    RAISE EXCEPTION 'WIDGET_RECEIPT_RETENTION_TABLE_AUTHORITY_DRIFT' USING ERRCODE = 'P0001';
+  END IF;
+
+  SELECT count(*) INTO v_index_count FROM pg_catalog.pg_class AS index_class
   JOIN pg_catalog.pg_index AS index_meta ON index_meta.indexrelid = index_class.oid
   WHERE index_meta.indrelid = pg_catalog.to_regclass('public.widget_rotate_receipts')
     AND index_class.relkind = 'i';
@@ -214,7 +305,7 @@ BEGIN
       OR NOT EXISTS (
         SELECT 1 FROM cron.job
         WHERE jobname = 'nanoflow-cleanup-widget-bootstrap-receipts'
-          AND schedule = '20 3 * * *' AND active
+          AND schedule = '35 3 * * *' AND active
           AND username = 'postgres' AND database = pg_catalog.current_database()
           AND command = 'SELECT public.cleanup_widget_bootstrap_ticket_receipts();'
       )

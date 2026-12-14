@@ -6,7 +6,7 @@ const reviewed = {
   rotate: ['20261213030000_widget_rotate_receipts.sql', '2be7ea3f3fe2d0d018f7156d8f5d1390243ce62c501ee085fcbb0cffd20df31a'],
   summary: ['20261213040000_widget_summary_dock_completion_filter.sql', '5b1f890859971b6893e59526be9d03b4875b6aa5a442d9721720282688e4e30d'],
   ticket: ['20261213050000_widget_bootstrap_tickets.sql', '2bbaaa01d17c00f8d2018756c8110a920fb6d2974c4f43166d57d9e62561ec68'],
-  retention: ['20261214090000_widget_receipt_retention.sql', 'd3c9f2d58e3a82343ebe9483eb9bc99bea8e69a14a1d731256f09ef896585a81'],
+  retention: ['20261214090000_widget_receipt_retention.sql', '0f08875587a7c932201dae02285706a8f5d0eb150ec26be89e0b43d6501f0738'],
 } as const;
 function block(key: keyof typeof reviewed): string {
   const [name, hash] = reviewed[key];

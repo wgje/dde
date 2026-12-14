@@ -28,11 +28,36 @@ DECLARE
   v_rotate_cleanup OID := to_regprocedure('public.cleanup_widget_rotate_receipts(interval,integer)');
   v_index OID := to_regclass('public.idx_widget_rotate_receipts_retention');
   v_job_count INTEGER := 0;
+  v_secure_table_count INTEGER := 0;
 BEGIN
   IF v_bootstrap_cleanup IS NULL OR v_rotate_cleanup IS NULL OR v_index IS NULL THEN
     RAISE EXCEPTION 'Widget receipt retention objects are missing';
   END IF;
-  IF NOT EXISTS (
+  SELECT count(*) INTO v_secure_table_count
+  FROM pg_class c
+  JOIN pg_roles owner_role ON owner_role.oid = c.relowner
+  WHERE c.oid IN ('public.widget_bootstrap_receipts'::regclass, 'public.widget_rotate_receipts'::regclass)
+    AND c.relkind = 'r' AND c.relpersistence = 'p'
+    AND owner_role.rolname = 'postgres'
+    AND c.relrowsecurity AND c.relforcerowsecurity
+    AND NOT EXISTS (
+      SELECT 1 FROM pg_catalog.aclexplode(COALESCE(c.relacl, pg_catalog.acldefault('r', c.relowner))) acl
+      WHERE acl.grantee <> c.relowner AND acl.grantee <> 0
+    )
+    AND NOT EXISTS (SELECT 1 FROM pg_policies p WHERE p.schemaname = 'public' AND p.tablename = c.relname)
+    AND NOT has_table_privilege('anon', c.oid, 'SELECT')
+    AND NOT has_table_privilege('anon', c.oid, 'INSERT')
+    AND NOT has_table_privilege('anon', c.oid, 'UPDATE')
+    AND NOT has_table_privilege('anon', c.oid, 'DELETE')
+    AND NOT has_table_privilege('authenticated', c.oid, 'SELECT')
+    AND NOT has_table_privilege('authenticated', c.oid, 'INSERT')
+    AND NOT has_table_privilege('authenticated', c.oid, 'UPDATE')
+    AND NOT has_table_privilege('authenticated', c.oid, 'DELETE')
+    AND NOT has_table_privilege('service_role', c.oid, 'SELECT')
+    AND NOT has_table_privilege('service_role', c.oid, 'INSERT');
+  IF v_secure_table_count <> 2 THEN
+    RAISE EXCEPTION 'receipt table RLS/ACL authority drift';
+  END IF;  IF NOT EXISTS (
     SELECT 1 FROM pg_proc p
     WHERE p.oid = v_rotate_cleanup
       AND p.proowner = 'postgres'::regrole
@@ -63,7 +88,7 @@ BEGIN
       OR NOT EXISTS (
         SELECT 1 FROM cron.job
         WHERE jobname = 'nanoflow-cleanup-widget-bootstrap-receipts'
-          AND schedule = '20 3 * * *' AND active
+          AND schedule = '35 3 * * *' AND active
           AND username = 'postgres' AND database = current_database()
           AND command = 'SELECT public.cleanup_widget_bootstrap_ticket_receipts();'
       )

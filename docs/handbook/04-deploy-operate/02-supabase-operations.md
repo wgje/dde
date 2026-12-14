@@ -657,3 +657,77 @@ Widget bootstrap 和 rotate 回执都是有界的运维数据，不是业务记�
 两个任务分别名为 `nanoflow-cleanup-widget-bootstrap-receipts` 和 `nanoflow-cleanup-widget-rotate-receipts`，必须由 `postgres` 所有并绑定当前数据库。rotate 清理函数不向 `anon`、`authenticated` 或 `service_role` 授予 `EXECUTE`；既有 bootstrap 清理函数保留历史上已审查的 `service_role` 执行权，不能把两者混成同一权限策略。应用迁移后读回任务、函数权限和最近运行结果；未读回前标记为 `UNVERIFIED`，不能把任务表存在当作清理已运行。若目标没有 `cron.job`，迁移会以 `WIDGET_RECEIPT_RETENTION_CRON_UNAVAILABLE` 失败并保持未应用，不会静默跳过调度。
 
 回滚只停用这两个精确任务，保留未过期回执；不要批量删除回执历史。迁移和任务的生产应用状态需按目标项目单独记录。
+
+#### 上线前 prestate 捕获
+
+在获得生产迁移授权后、执行 apply 前，用只读查询保存以下快照；不要导出 receipt 内容到聊天或仓库：
+
+```sql
+SELECT jsonb_pretty(jsonb_build_object(
+  'capturedAt', clock_timestamp(),
+  'ledger', (SELECT coalesce(jsonb_agg(to_jsonb(r)), '[]'::jsonb)
+             FROM (SELECT version, name FROM supabase_migrations.schema_migrations
+                   WHERE version IN ('20261213050000', '20261214090000')) r),
+  'cron', (SELECT coalesce(jsonb_agg(to_jsonb(j)), '[]'::jsonb)
+           FROM (SELECT jobid, jobname, schedule, command, username, database, active
+                 FROM cron.job
+                 WHERE database = current_database()
+                   AND jobname IN ('nanoflow-cleanup-widget-bootstrap-receipts',
+                                   'nanoflow-cleanup-widget-rotate-receipts')) j),
+  'tables', (SELECT coalesce(jsonb_agg(jsonb_build_object(
+               'table', c.relname, 'owner', pg_get_userbyid(c.relowner),
+               'rls', c.relrowsecurity, 'forceRls', c.relforcerowsecurity,
+               'acl', c.relacl,
+               'policyCount', (SELECT count(*) FROM pg_policies p
+                               WHERE p.schemaname = 'public' AND p.tablename = c.relname))), '[]'::jsonb)
+             FROM pg_class c
+             WHERE c.oid IN ('public.widget_bootstrap_receipts'::regclass,
+                             'public.widget_rotate_receipts'::regclass)),
+  'rotate', (SELECT jsonb_build_object('rows', count(*),
+               'minBindingExpiresAt', min(binding_expires_at),
+               'maxBindingExpiresAt', max(binding_expires_at))
+             FROM public.widget_rotate_receipts),
+  'rotateIndex', (SELECT jsonb_build_object('definition', pg_get_indexdef(i.indexrelid),
+                    'valid', i.indisvalid, 'ready', i.indisready)
+                   FROM pg_index i
+                   WHERE i.indexrelid = to_regclass('public.idx_widget_rotate_receipts_retention')),
+  'rotateCleanup', (SELECT jsonb_build_object('definition', pg_get_functiondef(p.oid),
+                     'owner', pg_get_userbyid(p.proowner), 'securityDefiner', p.prosecdef,
+                     'config', p.proconfig, 'acl', p.proacl)
+                     FROM pg_proc p
+                     WHERE p.oid = to_regprocedure('public.cleanup_widget_rotate_receipts(interval,integer)')),
+  'bootstrapCleanup', (SELECT jsonb_build_object('definition', pg_get_functiondef(p.oid),
+                        'owner', pg_get_userbyid(p.proowner), 'securityDefiner', p.prosecdef,
+                        'config', p.proconfig, 'acl', p.proacl)
+                        FROM pg_proc p
+                        WHERE p.oid = to_regprocedure('public.cleanup_widget_bootstrap_ticket_receipts(integer)'))
+));
+```
+
+该查询只读取结构、ACL、cron 与计数；如果数据安全流程要求导出回执行，必须走现有导出/审批边界，不能直接打印 token、hash 或业务内容。
+
+#### 回滚
+
+本迁移没有把所有 schema 回退到 apply 前的自动 down migration。支持的 post-commit 回滚只停用两个精确任务：
+
+```sql
+DO $$
+DECLARE
+  v_job RECORD;
+BEGIN
+  IF to_regclass('cron.job') IS NULL THEN
+    RAISE EXCEPTION 'WIDGET_RECEIPT_RETENTION_CRON_UNAVAILABLE';
+  END IF;
+  FOR v_job IN
+    SELECT jobid FROM cron.job
+    WHERE database = current_database()
+      AND jobname IN ('nanoflow-cleanup-widget-bootstrap-receipts',
+                      'nanoflow-cleanup-widget-rotate-receipts')
+  LOOP
+    PERFORM cron.unschedule(v_job.jobid);
+  END LOOP;
+END
+$$;
+```
+
+回滚保留 cleanup function、retention index、表数据、未过期回执；不承诺恢复已经被 cleanup 删除的过期回执。若确实需要删除 function/index 或恢复 apply 前同名任务，只能基于上面的 prestate 快照另行审批执行 forward repair，不能把“停用 cron”冒充 schema 回退。
