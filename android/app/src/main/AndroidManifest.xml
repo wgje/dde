@@ -112,6 +112,19 @@
             android:noHistory="true"
             android:taskAffinity=""
             android:theme="@style/Theme.NanoFlow.WidgetAction" />
+        <!--
+            低频诊断分享：只读当前 binding 的 owner/generation 证据，写单次 cache 文件后
+            通过 FileProvider 交给系统分享面板。不接受外部 intent 数据；非导出。
+        -->
+        <activity
+            android:name="app.nanoflow.host.NanoflowWidgetEvidenceShareActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:finishOnTaskLaunch="true"
+            android:launchMode="singleTop"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.NanoFlow.WidgetAction" />
 
         <!--
             安全边界：本 receiver 同时承接系统 AppWidget 生命周期广播，以及 App 自己创建的

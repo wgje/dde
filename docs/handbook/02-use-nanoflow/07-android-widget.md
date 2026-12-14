@@ -17,6 +17,9 @@ source_paths:
   - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetRepository.kt
   - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetActionActivity.kt
   - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetActionService.kt
+  - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetReplayEvidenceShare.kt
+  - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetEvidenceShareActivity.kt
+  - android/app/src/main/res/xml/nanoflow_twa_filepaths.xml
   - docs/android-widget-host-scaffold.md
   - src/services/widget-binding.service.ts
   - src/app/core/shell/workspace-shell-android-widget-bootstrap-completion.controller.ts
@@ -37,6 +40,7 @@ NanoFlow 当前只保留 Android 手机端小组件路径。它适合在桌面�
 - [解绑重绑和账号切换](#解绑重绑和账号切换)
 - [实机验收清单](#实机验收清单)
 - [隐私和本地缓存](#隐私和本地缓存)
+- [导出诊断](#导出诊断)
 - [仅运维支持需要处理的边界](#仅运维支持需要处理的边界)
 - [下一步](#下一步)
 
@@ -191,6 +195,14 @@ NanoFlow 当前只保留 Android 手机端小组件路径。它适合在桌面�
 - widget 遥测日志会对 instanceId、taskId、entryId 一类标识做脱敏显示，而不是原样输出。
 
 对共享桌面、会议投屏或容易被旁人看到的手机，用户可以这样验证隐私模式是否生效：刷新后，小组件应更偏向显示计数、状态和简化标题，而不是完整任务正文或 Black Box 文本。
+### 导出诊断
+
+当小组件因为当前账号还有待核对动作（`needs-review`）或旧绑定代际（`retired-owner`）而保留无法自动结算的证据时，刷新按钮旁会出现低频「导出诊断」动作；没有这类证据时不会显示。
+
+- 只导出当前绑定账号与代际的证据摘要：操作编号、状态、组件/实例标识、错误和时间。
+- 不包含小组件 token、设备密钥或推送凭据，也不会自动上传；点按后只打开系统分享面板，由你选择接收方。
+- 文件写入应用缓存目录，超过 24 小时会在下次导出时清理；切换账号或重新绑定后不会分享旧账号内容。
+- 应用私有的支持日志文件与这个用户导出是两回事；需要发给支持时，优先使用「导出诊断」。
 
 ## 失败动作的本地证据
 

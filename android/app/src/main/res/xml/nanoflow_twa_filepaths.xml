@@ -3,4 +3,7 @@
     <files-path
         name="twa_splash"
         path="twa_splash/" />
+    <cache-path
+        name="widget_evidence"
+        path="widget_evidence/" />
 </paths>

@@ -60,6 +60,30 @@ internal class NanoflowWidgetReplayStore(
     )
   }
 
+  /**
+   * Cheap gate for the low-frequency "share diagnostics" widget action.
+   * Only the current binding's owner/generation evidence can surface the action.
+   */
+  internal suspend fun hasCurrentOwnerDiagnostics(): Boolean =
+    hasDiagnosticsForOwner(NanoflowWidgetStore(context).readBinding())
+
+  internal suspend fun hasDiagnosticsForOwner(binding: StoredWidgetBinding?): Boolean {
+    if (binding == null) return false
+    if (readLive().any { isCurrentEvidence(it, binding) }) return true
+    var cursor: String? = null
+    do {
+      val page = readArchivePage(binding.deviceId, binding.bindingGeneration, cursor, DIAGNOSTIC_PAGE_SIZE)
+      if (page.events.any { isCurrentEvidence(it, binding) }) return true
+      cursor = page.nextCursor
+    } while (cursor != null)
+    return false
+  }
+
+  private fun isCurrentEvidence(event: NanoflowWidgetReplayEvent, binding: StoredWidgetBinding): Boolean =
+    event.ownerDeviceId == binding.deviceId &&
+      event.bindingGeneration == binding.bindingGeneration &&
+      NanoflowWidgetReplayEvidenceShareExporter.isShareRelevant(event.status)
+
   suspend fun readArchive(): List<NanoflowWidgetReplayEvent> {
     ensureLegacyArchiveMigrated()
     return archiveStore.readAll()
@@ -327,6 +351,7 @@ internal class NanoflowWidgetReplayStore(
   private companion object {
     const val MAX_PENDING_EVENTS = 64
     const val MAX_TERMINAL_HISTORY = 64
+    const val DIAGNOSTIC_PAGE_SIZE = 100
   }
 }
 

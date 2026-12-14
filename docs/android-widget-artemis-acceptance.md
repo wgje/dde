@@ -411,6 +411,14 @@ ARTEMIS Pro 轨迹 `7f00fd4c-3454-46e4-ad3d-0540e69fad00` 识别了组件，但�
 - 三项 RetryQueue 持久化阻断已收口并由第二位审查者按最终 SHA-256 `97A208EE5397FEB81636C6ED5BB803E6728936D7EA591BE036CA97ED3B5F4C03` 复核：同 operation 的不同业务 payload 在 live/recovery 均 fail closed；LS mirror 必须匹配完整 predecessor key 集合；无法安全 fallback 时明确返回失败、保留内存与原 IDB/LS/proof。只允许安全 retry metadata 差异，不据时间戳猜选业务内容。
 - Root 独立运行三个 storage spec：190/190 通过；Focus archive strict-reader 测试装配修正后 Root 独立运行 60/60 通过。首次广覆盖矩阵保留为历史 RED：805 个文件通过、1 个文件失败；8050 项通过、13 项失败、67 项跳过。13 项失败均来自上述 fixture 缺少严格附件快照接口，不能把局部重跑当作整套矩阵已绿。
 - Root 完整 Android `:app:testDebugUnitTest`：42 个测试文件、360 项通过、0 失败、0 错误、0 跳过；log `D:/Tools/artemis-local/android-ticket-reason/android-final-tests-20261214.log`。真机诊断再次 5/5，helper installed/enabled/reachable、FFmpeg/scrcpy ready。
+### 2026-12-14 小组件诊断证据的分享导出
+
+- 触发条件：只有当前 binding 的 owner/generation 仍有 `needs-review` 或 `retired-owner` 记录时，小组件 tab 列表末位才出现低频「导出诊断」动作；没有证据时不显示。
+- 路径：`NanoflowWidgetActionActivity` 之外新增非导出 `NanoflowWidgetEvidenceShareActivity`；`NanoflowWidgetActionFactory` 用显式 Activity `PendingIntent` 直接启动，不经广播、不接受外部参数。
+- 文件：`cacheDir/widget_evidence/<UUID>.json`，`AtomicFile` 写入；只含 owner/generation、operationId、状态、widget/instance、lastError 和时间，不含 widget token、device secret 或推送凭据。FileProvider 只新增精确 `cache-path widget_evidence/`。
+- 边界：分享面板启动后文件保留给接收方异步读取，由 24h TTL 在下次导出时清理；切号或 generation 变化会在启动分享前中止并删除本次文件。无网络请求、无自动分享。
+- 与 support-only 导出的区别：`filesDir/nanoflow-widget-replay-evidence.json` 仍是 app-private 支持文件，不是用户导出闭环；本次只补用户可分享的诊断路径。
+- 验证：`NanoflowWidgetReplayEvidenceShareTest` 7 项通过（owner/gen 过滤、无证据跳过、binding 变化失效、TTL 只清 UUID 文件、Activity 非导出与精确 cache path、只读单 URI 分享、当前 owner 门槛）；相关 widget 回归另组通过。真实分享面板接收端与真机文件读回仍属实机验收项，单测不能替代。
 - 实机仍停在“沉积之门”，两项待核对与云端较新 Focus 快照提示仍保留；没有点击已读、完成或立即同步。候选尚未发布，实际恢复文件落盘、ticket redeem/register/callback/summary、离线动作仍为待验。
 - 发布范围拆分：生产主分支 `2568618b` 上缺少独立 CodeGraph schema 修复，新干净 root setup 实际因 `android-kotlin-enum` metadata order ambiguous 失败。7 个 tooling 文件独立审查，不静默混入本轮 runtime 提交；不得复制旧 `.codegraph` 绕过门禁。
 

@@ -38,6 +38,9 @@
     <string name="nanoflow_widget_open_gate">进入大门</string>
     <string name="nanoflow_widget_open_task">打开当前任务</string>
     <string name="nanoflow_widget_refresh">刷新</string>
+    <string name="nanoflow_widget_evidence_share_action">导出诊断</string>
+    <string name="nanoflow_widget_evidence_share_subject">NanoFlow 小组件诊断</string>
+    <string name="nanoflow_widget_evidence_share_chooser">分享诊断</string>
     <string name="nanoflow_widget_previous_entry">上条</string>
     <string name="nanoflow_widget_next_entry">下条</string>
     <string name="nanoflow_widget_page_indicator">%1$d / %2$d</string>
