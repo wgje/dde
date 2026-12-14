@@ -650,3 +650,10 @@ RLS/FORCE与表权限。不要为了消除顾问提示给表新增访问权，�
 不要对新项目重新执行归档文件，也不要把目录中不存在索引当成数据或 ACL 等价证明。
 迁移门禁从 98 条未匹配来源降到 90 条，仍未通过，继续保持 `PRODUCTION_GATE_HOLD`。
 批次回执见 `docs/audits/2026-12-13-retired-index-archive-readback.json`。
+### Widget receipt retention（2026-12-14）
+
+Widget bootstrap 和 rotate 回执都是有界的运维数据，不是业务记录。`20261214090000_widget_receipt_retention.sql` 为已有 bootstrap 清理函数安装每日任务，并为 rotate 回执增加清理函数、保留索引和每日任务：绑定过期后保留 30 天，每次最多处理指定批次，并用 `SKIP LOCKED` 避免阻塞正在使用的行。
+
+两个任务分别名为 `nanoflow-cleanup-widget-bootstrap-receipts` 和 `nanoflow-cleanup-widget-rotate-receipts`，必须由 `postgres` 所有并绑定当前数据库。rotate 清理函数不向 `anon`、`authenticated` 或 `service_role` 授予 `EXECUTE`；既有 bootstrap 清理函数保留历史上已审查的 `service_role` 执行权，不能把两者混成同一权限策略。应用迁移后读回任务、函数权限和最近运行结果；未读回前标记为 `UNVERIFIED`，不能把任务表存在当作清理已运行。若目标没有 `cron.job`，迁移会以 `WIDGET_RECEIPT_RETENTION_CRON_UNAVAILABLE` 失败并保持未应用，不会静默跳过调度。
+
+回滚只停用这两个精确任务，保留未过期回执；不要批量删除回执历史。迁移和任务的生产应用状态需按目标项目单独记录。

@@ -3066,6 +3066,10 @@ export type Database = {
         Args: { p_batch_size?: number; p_retention?: string }
         Returns: Json
       }
+      cleanup_widget_rotate_receipts: {
+        Args: { p_batch_size?: number; p_retention?: string }
+        Returns: number
+      }
       complete_attachment_cleanup_job: {
         Args: { p_bucket: string; p_claim_token: string; p_object_path: string }
         Returns: boolean

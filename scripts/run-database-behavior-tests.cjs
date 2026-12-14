@@ -54,6 +54,7 @@ const BEHAVIOR_TEST_FILES = Object.freeze([
   'widget-bootstrap-tickets.test.sql',
   'widget-focus-receipt-generation.sql',
   'widget-notify-bounded-devices.sql',
+  'widget-receipt-retention.sql',
   'widget-register-atomic-generation.sql',
   'widget-register-owner-history-generation.sql',
   'widget-rollout-compatibility.test.sql',

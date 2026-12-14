@@ -270,7 +270,7 @@
     {
       "path": "supabase/migrations/20261213030000_widget_rotate_receipts.sql",
       "category": "explicit-transaction",
-      "reason": "Adds owner-scoped idempotent rotate receipts after owner-history activation in one transaction.",
+      "reason": "Adds owner-scoped idempotent rotate receipts after owner-history activation in one transaction and only permits the exact later retention index during replay.",
       "rollbackStrategy": "Rehearse exact SQL on a task-owned synthetic Supabase clone and preserve function, ACL, device, instance and receipt preimages. A pre-commit error rolls back; after COMMIT correct forward without deleting history or reminting instance identities.",
       "requiresDataSafetyExport": true
     },
@@ -279,6 +279,13 @@
       "category": "explicit-transaction",
       "reason": "Adds expiring single-use bootstrap tickets and fenced settlement after the owner-history and rotate protocol in one transaction.",
       "rollbackStrategy": "Rehearse exact SQL on a task-owned synthetic Supabase clone and preserve function, ACL, device, instance and receipt preimages. A pre-commit error rolls back; after COMMIT correct forward without deleting history or reminting instance identities.",
+      "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261214090000_widget_receipt_retention.sql",
+      "category": "explicit-transaction",
+      "reason": "Schedules the existing bootstrap receipt cleanup and adds bounded, owner-only rotate receipt cleanup with an exact retention index in one transaction.",
+      "rollbackStrategy": "Capture cron job definitions, rotate receipt row counts and the exact index definition before apply. Rehearse idempotent scheduling and bounded deletion on a task-owned synthetic Supabase clone. A pre-commit error rolls back. After commit correct forward by unscheduling only these two named jobs and preserving all unexpired receipts.",
       "requiresDataSafetyExport": true
     }
   ]
