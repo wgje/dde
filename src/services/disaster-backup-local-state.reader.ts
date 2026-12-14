@@ -45,7 +45,12 @@ import type { AttachmentRestoreHoldRegistrySnapshot } from './attachment-restore
 import type { OfflineSyncCommandEnvelope } from './sync/offline-sync-command-envelope';
 import type { ConflictStorageService } from './conflict-storage.service';
 import type { ExternalSourceCacheService } from '../app/core/external-sources/external-source-cache.service';
-import { RETRY_QUEUE_EXPORT_DIVERGENCE_CODE } from './retry-queue-raw-evidence';
+import {
+  RETRY_QUEUE_EXPORT_DIVERGENCE_CODE,
+  RETRY_QUEUE_FENCE_UNREADABLE_CODE,
+  RETRY_QUEUE_FENCE_UNRESOLVED_CODE,
+  createRetryQueueRawInspectError,
+} from './retry-queue-raw-evidence';
 
 const DOCK_SNAPSHOT_IDB_DB_NAME = 'keyval-store';
 const DOCK_SNAPSHOT_IDB_STORE_NAME = 'keyval';
@@ -723,7 +728,7 @@ function applyRetryQueueUnknownOutcomeFences(
   for (const fence of fences) {
     const item = exportItems.find(candidate => matchesRetryQueueUnknownOutcomeBackupFence(candidate, fence));
     if (!item) {
-      throw new Error('RetryQueue pending unknown-outcome fence has no matching owner-scoped backup item');
+      throw createRetryQueueRawInspectError(RETRY_QUEUE_FENCE_UNRESOLVED_CODE);
     }
     item['lastFailure'] = { ...fence.lastFailure };
   }
@@ -742,28 +747,28 @@ function readRetryQueueUnknownOutcomeBackupFences(
       storage = storageKind === 'local'
         ? globalThis.localStorage
         : globalThis.sessionStorage;
-    } catch (error) {
-      throw new Error(`RetryQueue pending unknown-outcome ${storageKind}Storage access failed: ${formatError(error)}`);
+    } catch {
+      throw createRetryQueueRawInspectError(RETRY_QUEUE_FENCE_UNREADABLE_CODE);
     }
     if (typeof storage === 'undefined') continue;
 
     let raw: string | null;
     try {
       raw = storage.getItem(key);
-    } catch (error) {
-      throw new Error(`RetryQueue pending unknown-outcome ${storageKind}Storage read failed: ${formatError(error)}`);
+    } catch {
+      throw createRetryQueueRawInspectError(RETRY_QUEUE_FENCE_UNREADABLE_CODE);
     }
     if (raw === null) continue;
 
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw) as unknown;
-    } catch (error) {
-      throw new Error(`RetryQueue pending unknown-outcome ${storageKind}Storage has invalid JSON: ${formatError(error)}`);
+    } catch {
+      throw createRetryQueueRawInspectError(RETRY_QUEUE_FENCE_UNREADABLE_CODE);
     }
     if (!isRetryQueueUnknownOutcomeBackupFence(parsed)
       || parsed.ownerUserId !== ownerUserId) {
-      throw new Error(`RetryQueue pending unknown-outcome ${storageKind}Storage has an invalid fence`);
+      throw createRetryQueueRawInspectError(RETRY_QUEUE_FENCE_UNREADABLE_CODE);
     }
 
     const identity = JSON.stringify([parsed.queueItemId, parsed.operationId]);

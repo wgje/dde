@@ -6,6 +6,7 @@ import { AppLifecycleReloadCoordinator } from './app-lifecycle-reload.coordinato
 import { LoggerService } from './logger.service';
 import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
 import { ToastService } from './toast.service';
+import { BeforeUnloadManagerService } from './before-unload-manager.service';
 import { SyncCoordinatorService } from './sync-coordinator.service';
 import { ProjectStateService } from './project-state.service';
 import { DisasterBackupService } from './disaster-backup.service';
@@ -36,6 +37,10 @@ describe('AppLifecycleReloadCoordinator', () => {
   };
   let toast: {
     warning: ReturnType<typeof vi.fn>;
+  };
+  let beforeUnload: {
+    suppressNextConfirmation: ReturnType<typeof vi.fn>;
+    clearSuppressedConfirmation: ReturnType<typeof vi.fn>;
   };
   let online: boolean;
   let swUpdate: {
@@ -80,6 +85,10 @@ describe('AppLifecycleReloadCoordinator', () => {
     toast = {
       warning: vi.fn(),
     };
+    beforeUnload = {
+      suppressNextConfirmation: vi.fn(),
+      clearSuppressedConfirmation: vi.fn(),
+    };
     swUpdate = { isEnabled: false, activateUpdate: vi.fn().mockResolvedValue(undefined) };
     const witness = () => ({
       ownerUserId: 'user-1', ownerFence: '1:user-1:', localChangeVersion: 1, inputEpoch: 0,
@@ -120,6 +129,7 @@ describe('AppLifecycleReloadCoordinator', () => {
         },
         { provide: SentryLazyLoaderService, useValue: sentry },
         { provide: ToastService, useValue: toast },
+        { provide: BeforeUnloadManagerService, useValue: beforeUnload },
         { provide: SyncCoordinatorService, useValue: syncCoordinator },
         { provide: ProjectStateService, useValue: projectState },
         { provide: DisasterBackupService, useValue: disasterBackup },
@@ -228,6 +238,62 @@ describe('AppLifecycleReloadCoordinator', () => {
       expect(reloadViaForceClearCacheMock).not.toHaveBeenCalled();
       expect(localStorage.getItem('pwa-update-synthetic-pending')).toBe('preserved');
     } finally { localStorage.removeItem('pwa-update-synthetic-pending'); }
+  });
+
+  it('arms exactly one unload-confirmation skip after the verified witness passes', async () => {
+    const reload = vi.fn();
+    Object.assign(coordinator, { reloadVersionPage: reload });
+
+    await coordinator.triggerVersionReload(vi.fn(), vi.fn());
+
+    expect(beforeUnload.suppressNextConfirmation).toHaveBeenCalledOnce();
+    expect(beforeUnload.clearSuppressedConfirmation).not.toHaveBeenCalled();
+    expect(reload).toHaveBeenCalledOnce();
+    expect(beforeUnload.suppressNextConfirmation.mock.invocationCallOrder[0])
+      .toBeLessThan(reload.mock.invocationCallOrder[0]);
+  });
+
+  it('never arms the unload-confirmation skip when the witness is not current', async () => {
+    syncCoordinator.isReloadWitnessStillCurrentAfterBarrierRelease.mockReturnValueOnce(false);
+    const reload = vi.fn();
+    const resetVersionPrompt = vi.fn();
+    Object.assign(coordinator, { reloadVersionPage: reload });
+
+    await coordinator.triggerVersionReload(vi.fn(), resetVersionPrompt);
+
+    expect(beforeUnload.suppressNextConfirmation).not.toHaveBeenCalled();
+    expect(beforeUnload.clearSuppressedConfirmation).not.toHaveBeenCalled();
+    expect(reload).not.toHaveBeenCalled();
+    expect(resetVersionPrompt).toHaveBeenCalledOnce();
+  });
+
+  it('clears the armed unload skip when navigation throws', async () => {
+    const navigationError = new Error('navigation blocked');
+    const reload = vi.fn(() => {
+      throw navigationError;
+    });
+    const resetVersionPrompt = vi.fn();
+    Object.assign(coordinator, { reloadVersionPage: reload });
+
+    await coordinator.triggerVersionReload(vi.fn(), resetVersionPrompt);
+
+    expect(beforeUnload.suppressNextConfirmation).toHaveBeenCalledOnce();
+    expect(beforeUnload.clearSuppressedConfirmation).toHaveBeenCalledOnce();
+    expect(resetVersionPrompt).toHaveBeenCalledOnce();
+    expect(toast.warning).toHaveBeenCalledWith(
+      '更新已暂缓',
+      '页面更新失败，本地数据已保留，请重试',
+      { duration: 3000 },
+    );
+  });
+
+  it('applies the same one-shot unload skip to the automatic reload', async () => {
+    scheduleAutoReload();
+    await vi.advanceTimersByTimeAsync(1500);
+
+    expect(beforeUnload.suppressNextConfirmation).toHaveBeenCalledOnce();
+    expect(beforeUnload.clearSuppressedConfirmation).not.toHaveBeenCalled();
+    expect(autoReloadPage).toHaveBeenCalledOnce();
   });
 
   it('keeps the update reachable when the cloud is paused at upgrade-required but the exact local witness matches', async () => {

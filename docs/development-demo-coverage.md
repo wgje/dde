@@ -265,7 +265,11 @@ the real SIGNED_IN-before-signIn-result race and stale-owner safety.
 ## 2026-12-15 Gate callback layering
 
 - `startup-hint/gate-callback-layer-before` and `startup-hint/gate-callback-layer-result` mount the real Gate overlay together with the real startup hint overlay.
-- Callback overlay is `z-[10010]`: above Gate `9999` and Gate completion `10000`; Toast remains `9999` and is intentionally not raised.
+- Callback overlay is `z-[10010]`: above Gate `9999` and Gate completion `10000`; Toast uses `10005` so its actions remain above Gate and completion, while the callback remains above Toast.
 - The preview result banner uses a dev-only layer above Gate and `pointer-events:none`; it is positioned away from the return button.
 - The fixture uses memory-only Gate providers and memory-only callback actions; it does not read storage, write files, call the network, or perform an external jump.
 - Root can verify the real callback button with browser `elementFromPoint`; the focused spec also checks the real Gate and callback overlay, the `z-[10010]` class, and the in-memory result.
+
+## 2026-12-15 Gate update action hit coverage
+
+The startup-hint/gate-toast-update-before and startup-hint/gate-toast-update-result scenarios mount the real Toast before the real Gate, matching production order. The before action only writes an in-memory result; direct result entry performs no action. Root Ego reproduced HEADER interception at the original Toast layer 9999 and BUTTON hit at 10005; a real click produced the isolated result. The fixture does not call reload, auth, queue or cloud services.

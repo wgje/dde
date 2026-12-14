@@ -1,3 +1,10 @@
+import {
+  pendingUnknownOutcomeFenceKey,
+  readRetryQueuePendingUnknownOutcomeFences,
+  type RetryQueueLastFailure,
+  type RetryQueuePendingUnknownOutcomeFence,
+} from '../utils/retry-queue-pending-unknown-outcome-fence';
+
 const RETRY_QUEUE_DB_NAME = 'nanoflow-retry-queue';
 const RETRY_QUEUE_STORE_NAME = 'offline_mutation_queue';
 const RETRY_QUEUE_STORAGE_KEY = 'nanoflow.retry-queue';
@@ -13,6 +20,69 @@ export function isRetryQueueExportDivergenceError(
 ): value is RetryQueueExportDivergenceError {
   return value instanceof Error
     && (value as { code?: unknown }).code === RETRY_QUEUE_EXPORT_DIVERGENCE_CODE;
+}
+
+export const RETRY_QUEUE_FENCE_UNRESOLVED_CODE = 'RETRY_QUEUE_FENCE_UNRESOLVED' as const;
+export const RETRY_QUEUE_FENCE_UNREADABLE_CODE = 'RETRY_QUEUE_FENCE_UNREADABLE' as const;
+
+export type RetryQueueRawInspectReason =
+  | 'retry-queue-export-divergence'
+  | 'retry-queue-fence-unresolved'
+  | 'retry-queue-fence-unreadable';
+
+export type RetryQueueRawInspectErrorCode =
+  | typeof RETRY_QUEUE_EXPORT_DIVERGENCE_CODE
+  | typeof RETRY_QUEUE_FENCE_UNRESOLVED_CODE
+  | typeof RETRY_QUEUE_FENCE_UNREADABLE_CODE;
+
+export interface RetryQueueRawInspectError extends Error {
+  readonly code: RetryQueueRawInspectErrorCode;
+  readonly reason: RetryQueueRawInspectReason;
+}
+
+const RAW_INSPECT_ERROR_MESSAGES: Record<RetryQueueRawInspectErrorCode, string> = {
+  [RETRY_QUEUE_EXPORT_DIVERGENCE_CODE]: 'RetryQueue export divergence between persisted sources',
+  [RETRY_QUEUE_FENCE_UNRESOLVED_CODE]: 'RetryQueue pending unknown-outcome fence has no matching owner-scoped backup item',
+  [RETRY_QUEUE_FENCE_UNREADABLE_CODE]: 'RetryQueue pending unknown-outcome fence evidence is unreadable',
+};
+
+const RAW_INSPECT_REASONS: Record<RetryQueueRawInspectErrorCode, RetryQueueRawInspectReason> = {
+  [RETRY_QUEUE_EXPORT_DIVERGENCE_CODE]: 'retry-queue-export-divergence',
+  [RETRY_QUEUE_FENCE_UNRESOLVED_CODE]: 'retry-queue-fence-unresolved',
+  [RETRY_QUEUE_FENCE_UNREADABLE_CODE]: 'retry-queue-fence-unreadable',
+};
+
+/** Stable classification for the raw inspect entry; messages never carry source payloads. */
+export function createRetryQueueRawInspectError(
+  code: typeof RETRY_QUEUE_FENCE_UNRESOLVED_CODE | typeof RETRY_QUEUE_FENCE_UNREADABLE_CODE,
+): RetryQueueRawInspectError {
+  const error = new Error(RAW_INSPECT_ERROR_MESSAGES[code]) as Error & {
+    code: RetryQueueRawInspectErrorCode;
+    reason: RetryQueueRawInspectReason;
+  };
+  error.name = 'RetryQueueRawInspectError';
+  error.code = code;
+  error.reason = RAW_INSPECT_REASONS[code];
+  return error;
+}
+
+export function isRetryQueueRawInspectError(value: unknown): value is RetryQueueRawInspectError {
+  if (!(value instanceof Error)) return false;
+  const code = (value as { code?: unknown }).code;
+  return code === RETRY_QUEUE_EXPORT_DIVERGENCE_CODE
+    || code === RETRY_QUEUE_FENCE_UNRESOLVED_CODE
+    || code === RETRY_QUEUE_FENCE_UNREADABLE_CODE;
+}
+
+export function retryQueueRawInspectReasonOf(value: unknown): RetryQueueRawInspectReason | null {
+  if (!isRetryQueueRawInspectError(value)) return null;
+  const explicit = (value as { reason?: unknown }).reason;
+  if (explicit === 'retry-queue-export-divergence'
+    || explicit === 'retry-queue-fence-unresolved'
+    || explicit === 'retry-queue-fence-unreadable') {
+    return explicit;
+  }
+  return RAW_INSPECT_REASONS[value.code];
 }
 
 type RawRetryQueueOpenResult =
@@ -33,22 +103,89 @@ export interface RetryQueueRawSourceEvidence {
   rawTextIncluded: false;
 }
 
+export type RetryQueueRawFenceReadStatus = 'parsed' | 'missing' | 'malformed' | 'read-error';
+
+export interface RetryQueueRawFenceProjection {
+  queueItemId: string;
+  entityType: string;
+  operation: string;
+  entityId: string;
+  sourceUserId: string | null;
+  operationId: string;
+  lastFailure: RetryQueueLastFailure;
+  createdAt: number;
+}
+
+export interface RetryQueueRawFenceEvidence {
+  source: 'localStorage' | 'sessionStorage';
+  readStatus: RetryQueueRawFenceReadStatus;
+  ownerStatus: 'owner-proven' | 'unverified';
+  fence: RetryQueueRawFenceProjection | null;
+  rawTextIncluded: false;
+}
+
+export interface RetryQueueRawFenceDivergence {
+  state: 'none' | 'identity' | 'recordedAt' | 'lastFailure';
+  localRecordedAt: number | null;
+  sessionRecordedAt: number | null;
+}
+
+export interface RetryQueueRawFenceCoverage {
+  bothStoragesRead: boolean;
+  ownerScoped: boolean;
+  present: boolean;
+  orphanStatus: 'matched' | 'orphan' | 'unverified';
+  divergence: RetryQueueRawFenceDivergence;
+  state: 'clear' | 'present' | 'divergent' | 'orphan' | 'unreadable';
+  foreignFenceCount: number;
+}
+
+export interface RetryQueueRawFenceSection {
+  localStorage: RetryQueueRawFenceEvidence;
+  sessionStorage: RetryQueueRawFenceEvidence;
+  coverage: RetryQueueRawFenceCoverage;
+}
+
 export interface RetryQueueRawEvidencePackage {
-  schemaVersion: 1;
+  /** v2 adds owner-scoped unknown-outcome fence evidence; v1 remains readable. */
+  schemaVersion: 1 | 2;
   exportKind: 'retry-queue-raw-evidence';
   restorable: false;
   selection: 'none';
   ownerUserId: string;
   exportedAt: string;
-  reason: 'retry-queue-export-divergence';
+  reason: RetryQueueRawInspectReason;
   sources: {
     indexedDB: RetryQueueRawSourceEvidence;
     localStorage: RetryQueueRawSourceEvidence;
   };
+  /** Omitted only by legacy v1 packages. */
+  fences?: RetryQueueRawFenceSection;
   coverage: {
     ownerScoped: boolean;
     bothSourcesRead: boolean;
   };
+}
+
+/**
+ * Shared completeness predicate for the raw inspect entry and the full-recovery caller.
+ * v2 requires fence evidence to be readable and owner-scoped; divergent/orphan fences are
+ * known states, not incompleteness. v1 keeps the legacy queue-source-only semantics.
+ */
+export function isRetryQueueRawEvidenceIncomplete(
+  evidence: RetryQueueRawEvidencePackage,
+): boolean {
+  const queueSourcesIncomplete = !evidence.coverage.ownerScoped
+    || !evidence.coverage.bothSourcesRead
+    || Object.values(evidence.sources).some(source =>
+      source.readStatus !== 'parsed' || source.ownerStatus !== 'owner-proven');
+  if (evidence.schemaVersion < 2) return queueSourcesIncomplete;
+  if (!evidence.fences) return true;
+  const fenceCoverage = evidence.fences.coverage;
+  return queueSourcesIncomplete
+    || fenceCoverage.state === 'unreadable'
+    || !fenceCoverage.bothStoragesRead
+    || !fenceCoverage.ownerScoped;
 }
 
 /**
@@ -58,6 +195,7 @@ export interface RetryQueueRawEvidencePackage {
 export async function readRetryQueueRawEvidence(options: {
   ownerUserId: string;
   exportedAt?: string;
+  reason?: RetryQueueRawInspectReason;
 }): Promise<RetryQueueRawEvidencePackage> {
   const ownerUserId = options.ownerUserId.trim();
   if (!ownerUserId) {
@@ -69,14 +207,15 @@ export async function readRetryQueueRawEvidence(options: {
     readLocalStorageSource(ownerUserId),
   ]);
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     exportKind: 'retry-queue-raw-evidence',
     restorable: false,
     selection: 'none',
     ownerUserId,
     exportedAt: options.exportedAt ?? new Date().toISOString(),
-    reason: 'retry-queue-export-divergence',
+    reason: options.reason ?? 'retry-queue-export-divergence',
     sources: { indexedDB, localStorage: localStorageEvidence },
+    fences: readFenceEvidence(ownerUserId, indexedDB, localStorageEvidence),
     coverage: {
       ownerScoped: isOwnerScoped(indexedDB) && isOwnerScoped(localStorageEvidence),
       bothSourcesRead: indexedDB.readStatus === 'parsed' && localStorageEvidence.readStatus === 'parsed',
@@ -124,6 +263,160 @@ async function readLocalStorageSource(ownerUserId: string): Promise<RetryQueueRa
   const items = readQueueItems(parsed);
   if (!items) return emptySource('localStorage', 'malformed');
   return classifySource('localStorage', items, ownerUserId);
+}
+
+function readFenceEvidence(
+  ownerUserId: string,
+  indexedDB: RetryQueueRawSourceEvidence,
+  localStorageEvidence: RetryQueueRawSourceEvidence,
+): RetryQueueRawFenceSection {
+  const snapshot = readRetryQueuePendingUnknownOutcomeFences();
+  const ownerKey = pendingUnknownOutcomeFenceKey(ownerUserId);
+  const localRecord = snapshot.records.find(record =>
+    record.storageKind === 'local' && record.fence.ownerUserId === ownerUserId) ?? null;
+  const sessionRecord = snapshot.records.find(record =>
+    record.storageKind === 'session' && record.fence.ownerUserId === ownerUserId) ?? null;
+  const localUnreadable = !isFenceStorageAvailable('local') || snapshot.malformedKeys.includes('local:*');
+  const sessionUnreadable = !isFenceStorageAvailable('session') || snapshot.malformedKeys.includes('session:*');
+  const localMalformed = snapshot.malformedKeys.includes(`local:${ownerKey}`);
+  const sessionMalformed = snapshot.malformedKeys.includes(`session:${ownerKey}`);
+  const localEvidence = fenceEvidence('localStorage', localRecord?.fence ?? null, localUnreadable, localMalformed);
+  const sessionEvidence = fenceEvidence('sessionStorage', sessionRecord?.fence ?? null, sessionUnreadable, sessionMalformed);
+  const foreignFenceCount = snapshot.records.filter(record => record.fence.ownerUserId !== ownerUserId).length;
+  const foreignMalformed = snapshot.malformedKeys.some(key =>
+    !key.endsWith(`:${ownerKey}`) && !key.endsWith(':*'));
+  const divergence = resolveFenceDivergence(localEvidence.fence, sessionEvidence.fence);
+  const present = localEvidence.fence !== null || sessionEvidence.fence !== null;
+  const queueViewComplete = [indexedDB, localStorageEvidence].every(source =>
+    (source.readStatus === 'parsed' || source.readStatus === 'missing') && isOwnerScoped(source));
+  const orphanStatus = !present
+    ? 'unverified'
+    : !queueViewComplete
+      ? 'unverified'
+      : everyFenceHasQueueItem(localEvidence.fence, sessionEvidence.fence, indexedDB, localStorageEvidence)
+        ? 'matched'
+        : 'orphan';
+  const unreadable = localEvidence.readStatus === 'read-error'
+    || sessionEvidence.readStatus === 'read-error'
+    || localEvidence.readStatus === 'malformed'
+    || sessionEvidence.readStatus === 'malformed';
+  return {
+    localStorage: localEvidence,
+    sessionStorage: sessionEvidence,
+    coverage: {
+      bothStoragesRead: localEvidence.readStatus !== 'read-error' && sessionEvidence.readStatus !== 'read-error',
+      ownerScoped: foreignFenceCount === 0 && !foreignMalformed
+        && localEvidence.readStatus !== 'read-error' && localEvidence.readStatus !== 'malformed'
+        && sessionEvidence.readStatus !== 'read-error' && sessionEvidence.readStatus !== 'malformed',
+      present,
+      orphanStatus,
+      divergence,
+      state: unreadable
+        ? 'unreadable'
+        : orphanStatus === 'orphan'
+          ? 'orphan'
+          : divergence.state !== 'none'
+            ? 'divergent'
+            : present
+              ? 'present'
+              : 'clear',
+      foreignFenceCount,
+    },
+  };
+}
+
+function fenceEvidence(
+  source: 'localStorage' | 'sessionStorage',
+  fence: RetryQueuePendingUnknownOutcomeFence | null,
+  unreadable: boolean,
+  malformed: boolean,
+): RetryQueueRawFenceEvidence {
+  if (unreadable) {
+    return { source, readStatus: 'read-error', ownerStatus: 'unverified', fence: null, rawTextIncluded: false };
+  }
+  if (malformed) {
+    return { source, readStatus: 'malformed', ownerStatus: 'unverified', fence: null, rawTextIncluded: false };
+  }
+  if (!fence) {
+    return { source, readStatus: 'missing', ownerStatus: 'unverified', fence: null, rawTextIncluded: false };
+  }
+  return {
+    source,
+    readStatus: 'parsed',
+    ownerStatus: 'owner-proven',
+    fence: projectFence(fence),
+    rawTextIncluded: false,
+  };
+}
+
+function projectFence(fence: RetryQueuePendingUnknownOutcomeFence): RetryQueueRawFenceProjection {
+  return {
+    queueItemId: fence.queueItemId,
+    entityType: fence.entityType,
+    operation: fence.operation,
+    entityId: fence.entityId,
+    sourceUserId: fence.sourceUserId,
+    operationId: fence.operationId,
+    lastFailure: { ...fence.lastFailure },
+    createdAt: fence.createdAt,
+  };
+}
+
+function resolveFenceDivergence(
+  local: RetryQueueRawFenceProjection | null,
+  session: RetryQueueRawFenceProjection | null,
+): RetryQueueRawFenceDivergence {
+  const localRecordedAt = local?.lastFailure.recordedAt ?? null;
+  const sessionRecordedAt = session?.lastFailure.recordedAt ?? null;
+  if (!local || !session) return { state: 'none', localRecordedAt, sessionRecordedAt };
+  if (local.queueItemId !== session.queueItemId || local.operationId !== session.operationId) {
+    return { state: 'identity', localRecordedAt, sessionRecordedAt };
+  }
+  if (localRecordedAt !== sessionRecordedAt) {
+    return { state: 'recordedAt', localRecordedAt, sessionRecordedAt };
+  }
+  if (local.lastFailure.errorType !== session.lastFailure.errorType
+    || local.lastFailure.message !== session.lastFailure.message
+    || local.lastFailure.remoteOutcome !== session.lastFailure.remoteOutcome) {
+    return { state: 'lastFailure', localRecordedAt, sessionRecordedAt };
+  }
+  return { state: 'none', localRecordedAt, sessionRecordedAt };
+}
+
+function everyFenceHasQueueItem(
+  localFence: RetryQueueRawFenceProjection | null,
+  sessionFence: RetryQueueRawFenceProjection | null,
+  indexedDB: RetryQueueRawSourceEvidence,
+  localStorageEvidence: RetryQueueRawSourceEvidence,
+): boolean {
+  const fences = [localFence, sessionFence].filter(
+    (fence): fence is RetryQueueRawFenceProjection => fence !== null,
+  );
+  if (fences.length === 0) return false;
+  const queueItems = [...indexedDB.items, ...localStorageEvidence.items];
+  return fences.every(fence => queueItems.some(item => fenceMatchesQueueItem(fence, item)));
+}
+
+function fenceMatchesQueueItem(
+  fence: RetryQueueRawFenceProjection,
+  item: Record<string, unknown>,
+): boolean {
+  const data = item['data'];
+  return item['id'] === fence.queueItemId
+    && item['type'] === fence.entityType
+    && item['operation'] === fence.operation
+    && isRecord(data)
+    && data['id'] === fence.entityId
+    && (item['sourceUserId'] ?? null) === fence.sourceUserId
+    && item['operationId'] === fence.operationId;
+}
+
+function isFenceStorageAvailable(kind: 'local' | 'session'): boolean {
+  try {
+    return kind === 'local' ? !!globalThis.localStorage : !!globalThis.sessionStorage;
+  } catch {
+    return false;
+  }
 }
 
 function readQueueItems(value: unknown): Record<string, unknown>[] | null {

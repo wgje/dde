@@ -5,8 +5,11 @@ import { LoggerService } from './logger.service';
 import { ProjectStateService } from './project-state.service';
 import { ToastService } from './toast.service';
 import {
-  isRetryQueueExportDivergenceError,
+  isRetryQueueRawEvidenceIncomplete,
+  isRetryQueueRawInspectError,
   readRetryQueueRawEvidence,
+  retryQueueRawInspectReasonOf,
+  type RetryQueueRawInspectReason,
 } from './retry-queue-raw-evidence';
 
 const OBJECT_URL_REVOKE_DELAY_MS = 1_000;
@@ -36,7 +39,11 @@ export class FullRecoveryDownloadService {
   private readonly projectState = inject(ProjectStateService);
   private readonly toast = inject(ToastService);
   readonly exporting = signal(false);
-  private readonly rawEvidenceState = signal<{ ownerUserId: string; fence: string | null } | null>(null);
+  private readonly rawEvidenceState = signal<{
+    ownerUserId: string;
+    fence: string | null;
+    reason: RetryQueueRawInspectReason;
+  } | null>(null);
   readonly rawEvidenceAvailable = computed(() => {
     const state = this.rawEvidenceState();
     const ownerUserId = this.auth.currentUserId();
@@ -87,9 +94,10 @@ export class FullRecoveryDownloadService {
       }
     } catch (error) {
       const ownerUserId = this.auth.currentUserId();
+      const reason = isRetryQueueRawInspectError(error) ? retryQueueRawInspectReasonOf(error) : null;
       this.rawEvidenceState.set(
-        isRetryQueueExportDivergenceError(error) && ownerUserId
-          ? { ownerUserId, fence: capturedFence }
+        reason && ownerUserId
+          ? { ownerUserId, fence: capturedFence, reason }
           : null,
       );
       // Never log the thrown error: backup/export errors can contain payload or URL data.
@@ -111,7 +119,8 @@ export class FullRecoveryDownloadService {
     const stage = 'raw-evidence';
     let errorCategory: 'availability' | 'owner' | 'read' | 'download' = 'availability';
     try {
-      if (!this.rawEvidenceAvailable()) {
+      const rawState = this.rawEvidenceState();
+      if (!this.rawEvidenceAvailable() || !rawState) {
         throw new Error('RetryQueue raw evidence is not available');
       }
       errorCategory = 'owner';
@@ -122,15 +131,14 @@ export class FullRecoveryDownloadService {
       }
 
       errorCategory = 'read';
-      const evidence = await readRetryQueueRawEvidence({ ownerUserId });
+      const evidence = await readRetryQueueRawEvidence({ ownerUserId, reason: rawState.reason });
       if (this.auth.captureAuthIdentityFence() !== fence || this.auth.currentUserId() !== ownerUserId) {
         errorCategory = 'owner';
         throw new Error('RetryQueue raw evidence owner changed');
       }
 
       errorCategory = 'download';
-      const incomplete = Object.values(evidence.sources).some(source =>
-        source.readStatus !== 'parsed' || source.ownerStatus !== 'owner-proven');
+      const incomplete = isRetryQueueRawEvidenceIncomplete(evidence);
       const blob = new Blob([JSON.stringify(evidence, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       this.dispatchDownload(url, 'nanoflow-retry-queue-raw-evidence');

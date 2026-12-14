@@ -169,4 +169,37 @@ describe('DemoStartupHintOverlayPreviewComponent', () => {
     expect(fixture.componentInstance.callbackCalls()).toBe(0);
     expect(host.querySelector('[data-testid="startup-hint-preview-result"]')?.textContent).toContain('已触发返回小组件');
   });
+
+  it('Gate + real toast fixture keeps the update action above the Gate and wired to memory', async () => {
+    const fixture = await create('gate-toast-update-before');
+    const host = fixture.nativeElement as HTMLElement;
+    const gate = host.querySelector('[data-testid="gate-overlay"]') as HTMLElement | null;
+    const stack = host.querySelector('[data-testid="toast-stack"]') as HTMLElement | null;
+
+    expect(gate).not.toBeNull();
+    expect(stack).not.toBeNull();
+    expect(gate!.className).toContain('gate-overlay');
+    // The Gate is fixed inset-0 at z-9999; the toast must outrank it and stay clickable.
+    expect(stack!.className).toContain('z-[10005]');
+    expect(host.querySelector('[data-testid="android-widget-callback-overlay"]')).toBeNull();
+    // Production mounts the toast before the Gate, so DOM order alone would let the Gate win.
+    // jsdom has no layout engine, so real hit-testing of this pair stays a browser check.
+    expect(host.innerHTML.indexOf('toast-stack')).toBeLessThan(host.innerHTML.indexOf('gate-overlay'));
+
+    button(fixture, '立即刷新').click();
+    fixture.detectChanges();
+
+    expect(fixture.componentInstance.result()).toContain('已点击立即刷新');
+    expect(host.querySelector('[data-testid="toast-stack"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="gate-overlay"]')).not.toBeNull();
+  });
+
+  it('Gate + toast result fixture mounts with the preset result and no navigation', async () => {
+    const fixture = await create('gate-toast-update-result');
+    const host = fixture.nativeElement as HTMLElement;
+
+    expect(host.querySelector('[data-testid="gate-overlay"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="toast-stack"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="startup-hint-preview-result"]')?.textContent).toContain('已点击立即刷新');
+  });
 });

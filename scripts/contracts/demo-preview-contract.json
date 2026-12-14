@@ -43,6 +43,13 @@
     "app-dock-status-machine-pip": "Native document-picture-in-picture host requires user gesture/browser capability; status/* covers in-page HUD, not native PiP."
   },
   "selectorFixtureHints": {
+    "app-toast-container": {
+      "test": "src/app/dev-preview/demo-startup-hint-overlay-preview.component.spec.ts",
+      "scenario": {
+        "widget": "startup-hint",
+        "state": "gate-toast-update-before"
+      }
+    },
     "app-workspace-startup-hint-overlays": {
       "test": "src/app/dev-preview/demo-startup-hint-overlay-preview.component.spec.ts",
       "scenario": {
@@ -295,13 +302,7 @@
         "state": "sync"
       }
     },
-    "app-toast-container": {
-      "test": "src/app/dev-preview/demo-feedback-preview.component.spec.ts",
-      "scenario": {
-        "widget": "feedback",
-        "state": "toast-success"
-      }
-    },
+
     "app-trash-modal": {
       "test": "src/app/dev-preview/demo-preview-surfaces.component.spec.ts",
       "scenario": {

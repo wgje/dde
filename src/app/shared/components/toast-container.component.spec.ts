@@ -9,6 +9,7 @@
  * - 防止用户连点重入。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { ToastContainerComponent } from './toast-container.component';
 import { ToastService, type ToastMessage } from '../../../services/toast.service';
@@ -53,6 +54,32 @@ describe('ToastContainerComponent.handleAction', () => {
   afterEach(() => {
     TestBed.resetTestingModule();
     vi.useRealTimers();
+  });
+
+  it('stacks the toast above the full-screen Gate so its action stays clickable', () => {
+    const messages = signal<ToastMessage[]>([makeMessage({ label: '立即刷新', onClick: vi.fn() })]);
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({
+      providers: [
+        {
+          provide: ToastService,
+          useValue: { messages: messages.asReadonly(), hasMessages: () => messages().length > 0, dismiss: vi.fn() },
+        },
+        { provide: UiStateService, useValue: { isMobile: () => false } },
+      ],
+    });
+    const fixture = TestBed.createComponent(ToastContainerComponent);
+    fixture.detectChanges();
+    const host = fixture.nativeElement as HTMLElement;
+    const stack = host.querySelector('[data-testid="toast-stack"]') as HTMLElement | null;
+    expect(stack).not.toBeNull();
+    // Gate overlay is fixed inset-0 at z-9999 and renders later in the shell DOM; the toast must outrank it.
+    expect(stack!.className).toContain('z-[10005]');
+    expect(stack!.className).toContain('pointer-events-none');
+    const card = stack!.querySelector('[role="alert"]') as HTMLElement | null;
+    expect(card).not.toBeNull();
+    expect(card!.className).toContain('pointer-events-auto');
+    expect(Array.from(card!.querySelectorAll('button')).some(button => button.textContent?.includes('立即刷新'))).toBe(true);
   });
 
   it('marks toast as pending while async onClick is in flight', async () => {

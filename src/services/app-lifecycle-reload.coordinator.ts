@@ -4,6 +4,7 @@ import { withLifecycleTimeout } from './app-lifecycle-timing.helpers';
 import { LoggerService } from './logger.service';
 import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
 import { ToastService } from './toast.service';
+import { BeforeUnloadManagerService } from './before-unload-manager.service';
 import { SyncCoordinatorService } from './sync-coordinator.service';
 import { verifyReloadCheckpoint, type ReloadCapturedWitness } from './local-reload-checkpoint.helpers';
 import { ProjectStateService } from './project-state.service';
@@ -23,6 +24,7 @@ export class AppLifecycleReloadCoordinator {
   private readonly logger = inject(LoggerService).category('LifecycleOrchestrator');
   private readonly sentryLazyLoader = inject(SentryLazyLoaderService);
   private readonly toast = inject(ToastService);
+  private readonly beforeUnloadManager = inject(BeforeUnloadManagerService);
   private readonly syncCoordinator = inject(SyncCoordinatorService, { optional: true });
   private readonly injector = inject(Injector);
 
@@ -96,7 +98,7 @@ export class AppLifecycleReloadCoordinator {
       }
       // Normal deployment upgrades must preserve NGSW's ready assets, offline
       // caches and the user's durable queues. Cache repair is a separate path.
-      this.reloadVersionPage();
+      this.reloadVerifiedVersionPage();
     } catch (err) {
       defer('navigation-failed', '页面更新失败，本地数据已保留，请重试', err);
       resetVersionPrompt();
@@ -179,6 +181,20 @@ export class AppLifecycleReloadCoordinator {
     window.location.reload();
   }
 
+  /**
+   * Verified upgrade navigation: every witness/owner fence has passed, so exactly one unload
+   * confirmation may be skipped. A failed navigation must not leave the skip armed.
+   */
+  private reloadVerifiedVersionPage(): void {
+    this.beforeUnloadManager.suppressNextConfirmation();
+    try {
+      this.reloadVersionPage();
+    } catch (error) {
+      this.beforeUnloadManager.clearSuppressedConfirmation();
+      throw error;
+    }
+  }
+
   maybeScheduleAutoReload(
     reason: AppResumeReason,
     error: unknown,
@@ -246,7 +262,7 @@ export class AppLifecycleReloadCoordinator {
         return;
       }
       this.autoReloadQuotaReserved = false;
-      this.reloadVersionPage();
+      this.reloadVerifiedVersionPage();
     } catch (error) {
       if (barrier) {
         try { await barrier.release(); } catch (releaseError) {

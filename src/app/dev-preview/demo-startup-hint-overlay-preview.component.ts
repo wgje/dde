@@ -5,6 +5,7 @@ import {
   Input,
   OnChanges,
   SimpleChanges,
+  inject,
   signal,
 } from '@angular/core';
 
@@ -15,7 +16,9 @@ import { GateService } from '../../services/gate.service';
 import { StrataService } from '../../services/strata.service';
 import { SpeechToTextService } from '../../services/speech-to-text.service';
 import { BlackBoxService } from '../../services/black-box.service';
-import { ToastService } from '../../services/toast.service';
+import { ToastService, type ToastMessage } from '../../services/toast.service';
+
+import { ToastContainerComponent } from '../shared/components/toast-container.component';
 import { LoggerService } from '../../services/logger.service';
 import { FullRecoveryDownloadService } from '../../services/full-recovery-download.service';
 
@@ -24,7 +27,9 @@ type StartupHintPreviewState =
   | 'widget-callback-navigation-result'
   | 'widget-callback-dismissed'
   | 'gate-callback-layer-before'
-  | 'gate-callback-layer-result';
+  | 'gate-callback-layer-result'
+  | 'gate-toast-update-before'
+  | 'gate-toast-update-result';
 
 @Injectable()
 class StartupHintGateMemory {
@@ -68,6 +73,35 @@ class StartupHintRecoveryExportStub {
   }
 }
 
+@Injectable()
+class StartupHintToastMemory {
+  private readonly messageList = signal<ToastMessage[]>([]);
+  readonly messages = this.messageList.asReadonly();
+  readonly hasMessages = (): boolean => this.messageList().length > 0;
+  /** Keep the fixture card mounted after the action so the result state stays inspectable. */
+  readonly dismiss = (): void => {};
+  readonly success = (): void => {};
+  readonly error = (): void => {};
+  readonly warning = (): void => {};
+  readonly info = (): void => {};
+
+  reset(onAction: (() => void) | null): void {
+    if (!onAction) {
+      this.messageList.set([]);
+      return;
+    }
+    this.messageList.set([{
+      id: 'gate-toast-update-fixture',
+      type: 'info',
+      title: '发现新版本',
+      message: '软件有更新可用，点击刷新获取最新功能',
+      duration: 0,
+      createdAt: Date.now(),
+      action: { label: '立即刷新', pendingLabel: '正在刷新…', onClick: onAction },
+    }]);
+  }
+}
+
 /**
  * 真实启动提示覆盖层的隔离预览。
  *
@@ -76,10 +110,11 @@ class StartupHintRecoveryExportStub {
 @Component({
   selector: 'app-demo-startup-hint-overlay-preview',
   standalone: true,
-  imports: [WorkspaceStartupHintOverlaysComponent, GateOverlayComponent],
+  imports: [WorkspaceStartupHintOverlaysComponent, GateOverlayComponent, ToastContainerComponent],
   providers: [
     StartupHintGateMemory,
     StartupHintRecoveryExportStub,
+    StartupHintToastMemory,
     { provide: GateService, useExisting: StartupHintGateMemory },
     { provide: FullRecoveryDownloadService, useExisting: StartupHintRecoveryExportStub },
     { provide: StrataService, useValue: { layers: () => [{ date: '2026-11-26' }, { date: '2026-11-25' }] } },
@@ -93,7 +128,8 @@ class StartupHintRecoveryExportStub {
       }),
     },
     { provide: BlackBoxService, useValue: { createDurably: async () => ({ ok: true }) } },
-    { provide: ToastService, useValue: { success: () => {}, error: () => {} } },
+    { provide: ToastService, useExisting: StartupHintToastMemory },
+
     { provide: LoggerService, useValue: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} } },
   ],
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -104,6 +140,7 @@ class StartupHintRecoveryExportStub {
         <p data-testid="startup-hint-preview-result" role="status" class="preview-result">{{ result() }}</p>
       }
     </section>
+    <app-toast-container />
     @if (showGate()) {
       <app-gate-overlay [lockBodyScroll]="false" />
     }
@@ -122,6 +159,8 @@ class StartupHintRecoveryExportStub {
 })
 export class DemoStartupHintOverlayPreviewComponent implements OnChanges {
   @Input() state: StartupHintPreviewState | string = 'widget-callback-pending';
+
+  private readonly toastMemory = inject(StartupHintToastMemory);
 
   readonly pending = signal(false);
   readonly result = signal('');
@@ -158,21 +197,37 @@ export class DemoStartupHintOverlayPreviewComponent implements OnChanges {
 
   private reset(): void {
     const gateLayerState = this.isGateLayerState();
+    const toastUpdateState = this.isToastUpdateState();
     this.showGate.set(gateLayerState);
     this.pending.set(
-      gateLayerState ||
-      this.state === 'widget-callback-pending' ||
-      this.state === 'widget-callback-navigation-result',
+      !toastUpdateState &&
+      (gateLayerState ||
+        this.state === 'widget-callback-pending' ||
+        this.state === 'widget-callback-navigation-result'),
+    );
+    this.toastMemory.reset(
+      toastUpdateState
+        ? () => this.result.set('已点击立即刷新（预览不刷新页面）。Gate 与更新提示仍保留。')
+        : null,
     );
     this.result.set(this.initialResult());
     this.callbackCalls.set(0);
   }
 
   private isGateLayerState(): boolean {
-    return this.state === 'gate-callback-layer-before' || this.state === 'gate-callback-layer-result';
+    return this.state === 'gate-callback-layer-before'
+      || this.state === 'gate-callback-layer-result'
+      || this.isToastUpdateState();
+  }
+
+  private isToastUpdateState(): boolean {
+    return this.state === 'gate-toast-update-before' || this.state === 'gate-toast-update-result';
   }
 
   private initialResult(): string {
+    if (this.state === 'gate-toast-update-result') {
+      return '已点击立即刷新（预览不刷新页面）。Gate 与更新提示仍保留。';
+    }
     if (this.state === 'widget-callback-navigation-result' || this.state === 'gate-callback-layer-result') {
       return '已触发返回小组件。若系统未离开，可继续重试或使用兼容模式回跳；预览不会执行跳转。';
     }

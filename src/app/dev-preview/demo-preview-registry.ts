@@ -315,6 +315,8 @@ export const DEMO_PREVIEW_SCENARIOS: readonly DemoPreviewScenario[] = [
   {"widget":"startup-hint","state":"widget-callback-dismissed","title":"启动提示 · 暂时留在当前页面","steps":"展示暂时留在当前页面的结果；不执行真实导航。"},
   {"widget":"startup-hint","state":"gate-callback-layer-before","title":"启动提示 · Gate 上方回跳命中","steps":"真实 Gate 与真实回跳卡片叠加；返回按钮只更新内存结果，不执行外部导航。"},
   {"widget":"startup-hint","state":"gate-callback-layer-result","title":"启动提示 · Gate 回跳结果","steps":"直接打开结果态；不会自动回跳。"},
+  {"widget":"startup-hint","state":"gate-toast-update-before","title":"启动提示 · Gate 上立即刷新可点","steps":"真实 Gate 与真实 Toast 更新提示叠加；点立即刷新只更新内存结果，不刷新或导航。"},
+  {"widget":"startup-hint","state":"gate-toast-update-result","title":"启动提示 · Gate 更新点击结果","steps":"直接打开结果态；不会自动刷新或导航。"},
   {"widget":"attachment-hold","state":"review","title":"附件恢复保护 · 人工核对","steps":"真实保护面板与只读记录；点刷新只更新本页内存，不访问注册表或服务端。"},
   {"widget":"attachment-hold","state":"release-available","title":"附件恢复保护 · 可释放","steps":"本地同步与附件上传均已结算时的释放入口；点击只显示预览结果，不发起真实释放。"},
   {"widget":"attachment-hold","state":"busy","title":"附件恢复保护 · 处理中","steps":"释放请求进行中的状态；预览不发起任何请求。"},
