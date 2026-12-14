@@ -789,4 +789,20 @@ class NanoflowWidgetDurableReplayTest {
     assertTrue(exported.delete())
   }
 
+
+  @Test
+  fun `async continuation enqueue failure maps to retry`() = runBlocking {
+    val context = RuntimeEnvironment.getApplication()
+    NanoflowWidgetFocusReplayWorker.continuationEnqueuerForTest = { _, _, _ ->
+      error("synthetic async enqueue failure")
+    }
+    try {
+      assertFalse(
+        NanoflowWidgetFocusReplayWorker.enqueueContinuation(context, "device-async-failure", 1),
+      )
+    } finally {
+      NanoflowWidgetFocusReplayWorker.continuationEnqueuerForTest = null
+    }
+  }
+
 }

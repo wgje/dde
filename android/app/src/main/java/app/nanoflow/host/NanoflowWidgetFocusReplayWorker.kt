@@ -9,6 +9,7 @@ import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.Operation
 import androidx.work.WorkManager
+import androidx.work.await
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import java.util.concurrent.TimeUnit
@@ -35,14 +36,12 @@ class NanoflowWidgetFocusReplayWorker(
       when {
         outcome.retryRequired -> Result.retry()
         outcome.remaining -> {
-          try {
-            scheduleContinuation(applicationContext, ownerDeviceId, bindingGeneration)
+          if (enqueueContinuation(applicationContext, ownerDeviceId, bindingGeneration)) {
             Result.success()
-          } catch (error: Exception) {
+          } else {
             NanoflowWidgetTelemetry.warn(
               "widget_focus_replay_continuation_failed",
-              mapOf("attempt" to runAttemptCount, "errorType" to error.javaClass.simpleName),
-              error,
+              mapOf("attempt" to runAttemptCount),
             )
             Result.retry()
           }
@@ -68,6 +67,22 @@ class NanoflowWidgetFocusReplayWorker(
 
     /** Renew only current-owner Focus work after process death or a missed enqueue. */
     internal var storeFactoryForTest: ((Context) -> NanoflowWidgetStore)? = null
+    internal var continuationEnqueuerForTest: (suspend (Context, String, Int) -> Unit)? = null
+
+    /** Await enqueue persistence so an async WorkManager rejection becomes retry, not lost work. */
+    internal suspend fun enqueueContinuation(
+      context: Context,
+      ownerDeviceId: String,
+      bindingGeneration: Int,
+    ): Boolean = try {
+      continuationEnqueuerForTest?.invoke(context, ownerDeviceId, bindingGeneration)
+        ?: scheduleContinuation(context, ownerDeviceId, bindingGeneration).await()
+      true
+    } catch (error: CancellationException) {
+      throw error
+    } catch (_: Exception) {
+      false
+    }
 
     internal suspend fun reschedulePending(context: Context) {
       val store = storeFactoryForTest?.invoke(context.applicationContext)
@@ -82,7 +97,7 @@ class NanoflowWidgetFocusReplayWorker(
           event.appWidgetInstanceId?.isNotBlank() == true &&
           isNetworkReplayableFocusAction(event.focusAction, event.taskId, event.targetIndex)
       }
-      if (hasPending) schedule(context.applicationContext, binding.deviceId, binding.bindingGeneration)
+      if (hasPending) schedule(context.applicationContext, binding.deviceId, binding.bindingGeneration).await()
     }
 
     internal fun schedule(context: Context, ownerDeviceId: String, bindingGeneration: Int): Operation =

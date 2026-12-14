@@ -150,13 +150,15 @@ internal object NanoflowWidgetDurableReplayCoordinator {
         store.persistDurableReplayEvent(event)
         scheduleFocusReplayIfNeeded(appContext, event)
         if (!replayMutex.tryLock()) {
-          runCatching {
+          try {
             NanoflowWidgetFocusReplayWorker.scheduleContinuation(
               appContext,
               event.ownerDeviceId,
               event.bindingGeneration,
-            )
-          }.onFailure(::reportFailure)
+            ).await()
+          } catch (error: Throwable) {
+            reportFailure(error)
+          }
           finishOnce()
           return@launch
         }
@@ -600,17 +602,17 @@ internal object NanoflowWidgetDurableReplayCoordinator {
     if (binding.deviceId != ownerDeviceId || binding.bindingGeneration != bindingGeneration) return
     if (!hasActiveFocusEvents(store, ownerDeviceId, bindingGeneration)) return
     runCatching {
-      NanoflowWidgetFocusReplayWorker.scheduleContinuation(context, ownerDeviceId, bindingGeneration)
+      NanoflowWidgetFocusReplayWorker.scheduleContinuation(context, ownerDeviceId, bindingGeneration).await()
     }.onFailure(::reportFailure)
   }
 
-  private fun scheduleFocusReplayIfNeeded(context: Context, event: NanoflowWidgetReplayEvent) {
+  private suspend fun scheduleFocusReplayIfNeeded(context: Context, event: NanoflowWidgetReplayEvent) {
     if (event.ownerDeviceId == "unbound" || event.bindingGeneration < 1 ||
       event.appWidgetInstanceId.isNullOrBlank() ||
       !isNetworkReplayableFocusAction(event.focusAction, event.taskId, event.targetIndex)
     ) return
     runCatching {
-      NanoflowWidgetFocusReplayWorker.schedule(context, event.ownerDeviceId, event.bindingGeneration)
+      NanoflowWidgetFocusReplayWorker.schedule(context, event.ownerDeviceId, event.bindingGeneration).await()
     }.onFailure(::reportFailure)
   }
 
