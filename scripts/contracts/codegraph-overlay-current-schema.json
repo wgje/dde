@@ -143,12 +143,12 @@
     "separator": "NUL"
   },
   "descriptorDigests": {
-    "typescript": "0d8433643d7722a691480886d188d3a8dd7a3574c7fee83ee50528eee02f67ef",
+    "typescript": "018991b689b16da5f64d420d12b8a4a1883c03f7f63bce669263e4b86915e1c2",
     "angular-support": "a68c9feed371bb4d107b7e458559431df0197a013e0434350f63285b38027bbc",
-    "supabase-android": "501b2631181899b8d5e98dab75b347a94bbcd7fcea2cbf4cafd685a51576db3f",
+    "supabase-android": "657cd0d5e2bfc09f18d782d26803499d63651eeecf168ecc7e713ce4bb91d1c4",
     "graph": "60cfb89561db54bf4f95ef2b70438db92bf7005e5e4d5e30cfd55c60baa65c9c"
   },
-  "descriptorManifestDigest": "50a9f63a9b1049dd6d8e1706f5de6d15e830a8cd2904e741d4b636a23458ce0a",
+  "descriptorManifestDigest": "ae32e5b2767e738da7d47c1c60558db5df7a59a11285f5e6d4be707a376f8ed9",
   "authority": {
     "generator": {
       "sourcePath": "scripts/generate-codegraph-nanoflow-overlay.mjs",
@@ -400,5 +400,5 @@
   },
   "extensionId": "nanoflow-current-metadata/2",
   "predecessorSchemaDigest": "0cf35177cabc7261e0d8aa7040d083acc4c5c5c03a3c966a19982d35192a9e22",
-  "schemaDigest": "10de5b7e89f344a19ef5df869765128aa254e641b2e4b4fac5c9eeef9bf17c58"
+  "schemaDigest": "ea33354aa1cc122b7537a37122509cad6cb15c39409f8a370108cc0bc5b1a935"
 }

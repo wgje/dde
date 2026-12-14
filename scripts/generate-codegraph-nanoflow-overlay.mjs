@@ -264,6 +264,12 @@ function canonicalNodeMetadata(metadata, kind) {
   if (!order) throw new Error(`codegraph-overlay-node-metadata-order-ambiguous:${relation}:${sortedShape}`);
   return Object.fromEntries(order.map(key => [key, canonicalizeMetadataValue(metadata[key])]));
 }
+function registeredNodeMetadataShape(relation, metadata) {
+  const shape = JSON.stringify(Object.keys(stripNullValues(metadata)).sort());
+  if (NODE_METADATA_ORDERS_BY_RELATION_AND_SHAPE.has(`${relation}\0${shape}`)) return true;
+  return (NODE_METADATA_ORDERS_BY_SHAPE.get(shape) ?? []).length === 1;
+}
+
 const CALL_RECEIVER_SKIP_NAMES = new Set(['self', 'this', 'cls', 'super']);
 
 const args = parseArgs(process.argv.slice(2));
@@ -7192,13 +7198,11 @@ function buildNativeGraph(overlay) {
       startLine: kotlinEnum.startLine,
       endLine: kotlinEnum.endLine,
       signature: `enum class ${kotlinEnum.name}`,
-      decorators: androidKotlinAnnotationNames(kotlinEnum),
       metadata: {
         platform: 'android',
         relation: 'android-kotlin-enum',
         packageName: kotlinEnum.packageName,
         classKind: kotlinEnum.classKind,
-        annotationNames: androidKotlinAnnotationNames(kotlinEnum),
       },
     });
     for (const member of kotlinEnum.members ?? []) {
@@ -7246,6 +7250,23 @@ function buildNativeGraph(overlay) {
   }
 
   for (const kotlinProperty of overlay.android?.kotlinProperties ?? []) {
+    const kotlinPropertyMetadata = {
+      platform: 'android',
+      relation: 'android-kotlin-property',
+      packageName: kotlinProperty.packageName,
+      ownerName: kotlinProperty.ownerName,
+      ownerQualifiedName: kotlinProperty.ownerQualifiedName,
+      isConst: kotlinProperty.isConst,
+      isMutable: kotlinProperty.isMutable,
+      isOverride: kotlinProperty.isOverride,
+      constructorParameter: kotlinProperty.constructorParameter,
+      typeName: kotlinProperty.typeName,
+    };
+    const kotlinPropertyAnnotationNames = androidKotlinAnnotationNames(kotlinProperty);
+    if (kotlinPropertyAnnotationNames && registeredNodeMetadataShape('android-kotlin-property',
+      { ...kotlinPropertyMetadata, annotationNames: kotlinPropertyAnnotationNames })) {
+      kotlinPropertyMetadata.annotationNames = kotlinPropertyAnnotationNames;
+    }
     addNode('property', kotlinProperty.name, kotlinProperty.file, {
       id: graphNodeId('property', kotlinProperty.file, kotlinProperty.qualifiedName ?? kotlinProperty.name),
       qualifiedName: kotlinProperty.qualifiedName ?? kotlinProperty.name,
@@ -7254,22 +7275,10 @@ function buildNativeGraph(overlay) {
       startLine: kotlinProperty.startLine,
       endLine: kotlinProperty.endLine,
       signature: kotlinProperty.signature,
-      decorators: androidKotlinAnnotationNames(kotlinProperty),
+      decorators: kotlinPropertyAnnotationNames,
       visibility: kotlinProperty.visibility,
       isStatic: kotlinProperty.isStatic,
-      metadata: {
-        platform: 'android',
-        relation: 'android-kotlin-property',
-        packageName: kotlinProperty.packageName,
-        ownerName: kotlinProperty.ownerName,
-        ownerQualifiedName: kotlinProperty.ownerQualifiedName,
-        isConst: kotlinProperty.isConst,
-        isMutable: kotlinProperty.isMutable,
-        isOverride: kotlinProperty.isOverride,
-        constructorParameter: kotlinProperty.constructorParameter,
-        typeName: kotlinProperty.typeName,
-        annotationNames: androidKotlinAnnotationNames(kotlinProperty),
-      },
+      metadata: kotlinPropertyMetadata,
     });
   }
 
