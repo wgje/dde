@@ -25,6 +25,27 @@ async function settleExport(): Promise<void> {
 }
 
 describe('DemoDashboardPreviewComponent', () => {
+  it.each(['conflicts-dark', 'conflicts-empty-dark', 'conflicts-empty-light'])(
+    'mounts the themed real conflict surface in %s', async state => {
+      const fixture = await render(state);
+      const element = fixture.nativeElement as HTMLElement;
+      expect(element.querySelector('.dashboard-preview')?.getAttribute('data-color-mode'))
+        .toBe(state.endsWith('-dark') ? 'dark' : 'light');
+      expect(element.querySelector('.conflict-app-title')?.textContent).toBe('同步冲突');
+      if (state.startsWith('conflicts-empty')) {
+        expect(element.querySelector('[data-testid="conflict-empty"]')).toBeTruthy();
+        const queue = element.querySelector('.conflict-empty-queue') as HTMLButtonElement;
+        expect(queue.textContent).toContain('38');
+        queue.click(); fixture.detectChanges();
+        expect(element.querySelector('[data-testid="conflict-empty"]')).toBeNull();
+        expect(fixture.debugElement.query(By.directive(DashboardModalComponent)).componentInstance.activeTab()).toBe('queue');
+      } else {
+        expect(element.querySelector('app-conflict-task-diff')).toBeTruthy();
+      }
+      fixture.destroy();
+    },
+  );
+
   it.each([
     'safety-export-safe', 'safety-export-identity', 'safety-export-failure', 'safety-export-evidence-failure',
     'safety-export-identity-result', 'safety-export-failure-result', 'safety-export-evidence-failure-result',
@@ -286,7 +307,7 @@ describe('DemoDashboardPreviewComponent', () => {
     storage.mockRestore();
   });
 
-  it('mounts the visual-reference layout with two tasks and one fixed application footer', async () => {
+  it('keeps two task choices and one application footer within the project surface', async () => {
     const fixture = await render('conflicts-design');
     const element = fixture.nativeElement as HTMLElement;
     expect(element.querySelector('.conflict-app-title')?.textContent).toBe('同步冲突');

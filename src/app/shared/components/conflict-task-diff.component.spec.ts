@@ -217,11 +217,12 @@ describe('ConflictTaskDiffComponent', () => {
     expect(fixture.nativeElement.textContent).not.toContain('批量选择');
 
     const css = Array.from(document.querySelectorAll('style')).map(style => style.textContent || '').join('\n');
-    expect(css).toContain('--accent: #5753b8');
-    expect(css).toContain('border-radius: 15px');
+    expect(css).toContain('--accent: var(--theme-primary');
+    expect(css).toContain('font-family: inherit');
+    expect(css).toContain('border-radius: 12px');
     expect(css).toContain('min-height: 46px');
     expect(css).toContain('min-height: 48px');
-    expect(css).toContain('border-radius: 11px');
+    expect(css).toContain('border-radius: 8px');
 
     expect(fixture.componentInstance.showFilters()).toBe(true);
     expect(fixture.componentInstance.showFooter()).toBe(true);

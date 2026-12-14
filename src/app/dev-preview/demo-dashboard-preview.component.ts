@@ -10,7 +10,7 @@ import { DEMO_DASHBOARD_PROVIDERS, DemoDashboardMemoryService } from './demo-das
   imports: [DashboardModalComponent, ConflictModalComponent],
   providers: DEMO_DASHBOARD_PROVIDERS,
   template: `
-    <section class="dashboard-preview" data-testid="demo-dashboard-preview" [attr.data-preview-state]="state()" [class.design-parity]="state() === 'conflicts-design'">
+    <section class="dashboard-preview" data-testid="demo-dashboard-preview" [attr.data-preview-state]="state()" [attr.data-color-mode]="previewColorMode()">
       @if (state() === 'resolution' || state() === 'resolution-stale') {
         <app-conflict-modal [conflictData]="memory.resolutionData"
           (resolveLocal)="resolveFixture()" (resolveRemote)="resolveFixture()"
@@ -24,22 +24,29 @@ import { DEMO_DASHBOARD_PROVIDERS, DemoDashboardMemoryService } from './demo-das
   `,
   styles: [`
     :host { display:block; min-width:0; }
-    .dashboard-preview { position:relative; transform:translateZ(0); height:calc(100dvh - 215px); min-height:420px; max-height:720px; overflow:hidden; border-radius:16px; }
+    /* An explicit light fixture must override an outer dark preview shell. */
+    .dashboard-preview[data-color-mode="light"] {
+      --theme-bg:#F9F8F6; --theme-sidebar-bg:#F9F8F6; --theme-card-bg:#fff;
+      --theme-text:#57534e; --theme-text-dark:#292524; --theme-border:#e7e5e4;
+      --theme-primary:#4f46e5; --theme-primary-light:#eef2ff; --theme-accent:#0d9488;
+    }
+    .dashboard-preview { position:relative; transform:translateZ(0); height:calc(100dvh - 215px); min-height:420px; background:var(--theme-bg); max-height:720px; overflow:hidden; border-radius:16px; }
     .dashboard-preview ::ng-deep app-dashboard-modal > .fixed { position:absolute; inset:0; height:100%; padding:0; }
     .dashboard-preview ::ng-deep app-dashboard-modal > .fixed > div { width:100%; height:100%; max-height:100%; border-radius:16px; box-shadow:none; }
-    .dashboard-preview.design-parity { height:760px; min-height:760px; max-height:none; max-width:420px; border-radius:24px; margin-inline:auto; }
-    .design-parity ::ng-deep app-dashboard-modal > .fixed > div { border-radius:24px; }
-    @media(max-width:639px) { .dashboard-preview.design-parity { height:720px; min-height:720px; border-radius:0; width:calc(100% + 32px); max-width:none; margin-left:-16px; margin-right:-16px; } .design-parity ::ng-deep app-dashboard-modal > .fixed > div { border-radius:0; } }
     p { margin-top:8px; font-size:12px; color:var(--theme-text,#292524); }
   `],
 })
 export class DemoDashboardPreviewComponent implements AfterViewInit {
   readonly state = signal('status');
+  readonly previewColorMode = signal<string | null>(null);
   readonly memory = inject(DemoDashboardMemoryService);
   @ViewChild(DashboardModalComponent) private dashboard?: DashboardModalComponent;
   @Input({ alias: 'state' }) set stateInput(value: string) {
     this.state.set(value);
-    this.memory.reset(value);
+    this.previewColorMode.set(value.endsWith('-dark') ? 'dark' : value.endsWith('-light') ? 'light' : null);
+    const baseState = value.replace(/-(dark|light)$/, '');
+    this.memory.reset(baseState === 'conflicts-empty' ? 'status' : baseState);
+    if (baseState === 'conflicts-empty') this.memory.queueSize.set(38);
     this.applyFixtureTab();
   }
   async resolveFixture(): Promise<void> {
@@ -57,7 +64,7 @@ export class DemoDashboardPreviewComponent implements AfterViewInit {
     const value = this.state();
     const tab = value.startsWith('safety-export') || value === 'queue' || value.startsWith('failures') || value === 'dismissed' || value === 'dismiss-failed'
       ? 'queue'
-      : ['decision-pending', 'decision-ready', 'conflicts', 'conflicts-design', 'conflicts-preview-unconfirmed', 'conflicts-unavailable', 'conflicts-stale-snapshot', 'conflicts-strict-v1-blocked', 'resolved'].includes(value) ? 'conflicts' : 'status';
+      : ['decision-pending', 'decision-ready', 'conflicts', 'conflicts-design', 'conflicts-preview-unconfirmed', 'conflicts-unavailable', 'conflicts-stale-snapshot', 'conflicts-strict-v1-blocked', 'resolved'].includes(value) || value.startsWith('conflicts-') ? 'conflicts' : 'status';
     if (!this.dashboard) return;
     this.dashboard.setActiveTab(tab);
     if (tab === 'queue' && value !== 'queue') this.dashboard.showDeadLetters.set(true);
