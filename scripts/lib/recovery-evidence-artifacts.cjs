@@ -38,6 +38,69 @@ function readHeaderBlock(text, pattern) {
   return { seen, headers };
 }
 
+function readHeaderRules(text) {
+  const rules = [];
+  let current = null;
+  for (const rawLine of text.split(/\r?\n/)) {
+    if (!rawLine.trim() || rawLine.trimStart().startsWith('#')) continue;
+    if (/^\S/.test(rawLine) && rawLine.startsWith('/')) {
+      current = { pattern: rawLine.trim(), headers: new Map() };
+      rules.push(current);
+      continue;
+    }
+    if (!current) continue;
+    const line = rawLine.trim();
+    const colon = line.indexOf(':');
+    if (colon <= 0) continue;
+    const name = line.slice(0, colon).trim().toLowerCase();
+    const value = line.slice(colon + 1).trim();
+    const values = current.headers.get(name) || [];
+    values.push(value);
+    current.headers.set(name, values);
+  }
+  return rules;
+}
+
+function wildcardPatternMatches(pattern, requestPath) {
+  const escaped = pattern
+    .split('*')
+    .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('.*');
+  return new RegExp(`^${escaped}$`).test(requestPath);
+}
+
+function normalizeCacheControl(value) {
+  return value.split(',').map((part) => part.trim().toLowerCase()).filter(Boolean);
+}
+
+function validateRecoveryCacheHeaders(headersText, requestPaths) {
+  const rules = readHeaderRules(headersText || '');
+  const expected = new Set(['public', 'max-age=31536000', 'immutable']);
+  const errors = [];
+  for (const requestPath of requestPaths) {
+    const values = [];
+    for (const rule of rules) {
+      if (!wildcardPatternMatches(rule.pattern, requestPath)) continue;
+      for (const value of rule.headers.get('cache-control') || []) values.push(value);
+    }
+    if (values.length === 0) {
+      errors.push('recovery-assets-header-missing');
+      continue;
+    }
+    if (values.length !== 1) {
+      errors.push(`recovery-assets-header-conflict:${requestPath}`);
+      continue;
+    }
+    const directives = normalizeCacheControl(values[0]);
+    if (directives.length !== expected.size || new Set(directives).size !== expected.size ||
+      directives.some((directive) => !expected.has(directive))
+    ) {
+      errors.push('recovery-assets-header-invalid');
+    }
+  }
+  return { ok: errors.length === 0, errors };
+}
+
 function validateRecoveryEvidenceArtifacts({ headersText, recoveryHtml, files }) {
   const errors = [];
   const refs = readScriptSources(recoveryHtml || '');
@@ -73,12 +136,7 @@ function validateRecoveryEvidenceArtifacts({ headersText, recoveryHtml, files })
     if (!files.has(scriptUrl)) errors.push(`recovery-assets-missing:${scriptUrl}`);
   }
 
-  const header = readHeaderBlock(headersText || '', '/recovery-assets/*.js');
-  if (!header.seen) errors.push('recovery-assets-header-missing');
-  const cacheControl = header.headers['cache-control'] || '';
-  if (!/immutable/i.test(cacheControl) || !/max-age=31536000/i.test(cacheControl) || /no-store/i.test(cacheControl)) {
-    errors.push('recovery-assets-header-invalid');
-  }
+  errors.push(...validateRecoveryCacheHeaders(headersText, [...expected]).errors);
   if (String(headersText || '').includes('/assets/recovery-evidence-')) {
     errors.push('recovery-assets-overlaps-assets-rule');
   }
@@ -93,5 +151,8 @@ module.exports = {
   digest16,
   readScriptSources,
   readHeaderBlock,
+  readHeaderRules,
+  wildcardPatternMatches,
+  validateRecoveryCacheHeaders,
   validateRecoveryEvidenceArtifacts,
 };

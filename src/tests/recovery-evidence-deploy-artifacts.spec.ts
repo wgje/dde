@@ -75,6 +75,31 @@ describe('recovery evidence deploy artifact fence', () => {
     );
   });
 
+  it('rejects any matching wildcard that adds a second cache-control policy', () => {
+    const input = fixture();
+    input.headersText += '\n/*\n  Cache-Control: no-store\n';
+    const errors = validateRecoveryEvidenceArtifacts(input).errors;
+    expect(errors).toContain(`recovery-assets-header-conflict:${input.recoveryUrl}`);
+    expect(errors).toContain(`recovery-assets-header-conflict:${input.authUrl}`);
+  });
+
+  it('rejects a broader recovery wildcard and duplicate cache-control lines', () => {
+    const input = fixture();
+    input.headersText += '\n/recovery-*\n  Cache-Control: public, max-age=86400, must-revalidate\n';
+    expect(validateRecoveryEvidenceArtifacts(input).errors).toContain(
+      `recovery-assets-header-conflict:${input.recoveryUrl}`,
+    );
+
+    const duplicate = fixture();
+    duplicate.headersText = duplicate.headersText.replace(
+      '/recovery-assets/*.js\n  Cache-Control: public, max-age=31536000, immutable',
+      '/recovery-assets/*.js\n  Cache-Control: public, max-age=31536000, immutable\n  Cache-Control: public, max-age=31536000, immutable',
+    );
+    expect(validateRecoveryEvidenceArtifacts(duplicate).errors).toContain(
+      `recovery-assets-header-conflict:${duplicate.recoveryUrl}`,
+    );
+  });
+
   it('rejects stable recovery script references and conflicting cache headers', () => {
     const input = fixture();
     input.recoveryHtml = input.recoveryHtml.replace(input.authUrl, '/assets/auth-canonical-storage-bootstrap-v1.js');
