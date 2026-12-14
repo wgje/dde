@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import androidx.work.await
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -14,10 +15,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal object NanoflowWidgetDurableReplayCoordinator {
+  private const val FOCUS_REPLAY_CONFIRMATION_TIMEOUT_MS = 60_000L
   private val replayMutex = Mutex()
   private val replayScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
@@ -86,6 +89,7 @@ internal object NanoflowWidgetDurableReplayCoordinator {
             updatedAtMs = now,
           )
           store.persistDurableReplayEvent(event)
+          scheduleFocusReplayIfNeeded(appContext, event)
           replayPendingLocked(appContext, store, event.ownerDeviceId, event.bindingGeneration, event.eventId, finish)
         }
       } catch (error: CancellationException) {
@@ -113,6 +117,7 @@ internal object NanoflowWidgetDurableReplayCoordinator {
             bindingGeneration = binding?.bindingGeneration ?: 0, createdAtMs = now, updatedAtMs = now,
           )
           store.persistDurableReplayEvent(event)
+          scheduleFocusReplayIfNeeded(appContext, event)
           replayPendingLocked(appContext, store, event.ownerDeviceId, event.bindingGeneration, event.eventId, finish)
         }
       } catch (error: Throwable) { reportFailure(error); runCatching(finish) }
@@ -249,6 +254,81 @@ internal object NanoflowWidgetDurableReplayCoordinator {
     return delivery == WidgetGateDelivery.RETRY
   }
 
+  internal suspend fun recoverFocusAction(context: Context, eventId: String): Boolean {
+    val appContext = context.applicationContext
+    val store = NanoflowWidgetStore(appContext)
+    val claimed = replayMutex.withLock {
+      val binding = store.readBinding() ?: return@withLock null
+      val event = store.takeoverDurableReplayEvents(binding.deviceId, binding.bindingGeneration, eventId)
+        .singleOrNull() ?: return@withLock null
+      if (event.kind == "focus-action") store.claimDurableReplayEvent(event) else null
+    } ?: return false
+    return replayFocusActionAndSettle(appContext, store, claimed)
+  }
+
+  private suspend fun replayFocusActionAndSettle(
+    context: Context,
+    store: NanoflowWidgetStore,
+    claimed: NanoflowWidgetReplayEvent,
+  ): Boolean {
+    val binding = store.readBinding()
+    if (claimed.ownerDeviceId == "unbound" || claimed.bindingGeneration < 1 ||
+      binding?.deviceId != claimed.ownerDeviceId || binding.bindingGeneration != claimed.bindingGeneration
+    ) {
+      store.updateDurableReplayEvent(claimed.eventId, "rejected", "focus binding changed before replay")
+      return false
+    }
+    if (!isValidFocusReplayAction(claimed.focusAction)) {
+      store.updateDurableReplayEvent(claimed.eventId, "rejected", "focus action identity is incomplete")
+      return false
+    }
+    val confirmed = submitFocusActionAndAwait(
+      context = context,
+      appWidgetId = claimed.appWidgetId,
+      focusAction = claimed.focusAction,
+      taskId = claimed.taskId,
+      waitMinutes = claimed.waitMinutes ?: 1,
+      targetIndex = claimed.targetIndex ?: 0,
+      event = claimed,
+    )
+    val retry = !confirmed && claimed.attemptCount < MAX_WIDGET_FOCUS_REPLAY_ATTEMPTS
+    val status = when {
+      confirmed -> "finished"
+      retry -> "failed"
+      else -> "needs-review"
+    }
+    val error = when {
+      confirmed -> null
+      retry -> "focus action awaits delivery"
+      else -> "focus replay retry budget exhausted without a receipt"
+    }
+    store.updateDurableReplayEvent(claimed.eventId, status, error)
+    return retry
+  }
+
+  private suspend fun submitFocusActionAndAwait(
+    context: Context,
+    appWidgetId: Int,
+    focusAction: String?,
+    taskId: String?,
+    waitMinutes: Int,
+    targetIndex: Int?,
+    event: NanoflowWidgetReplayEvent,
+  ): Boolean = withTimeoutOrNull(FOCUS_REPLAY_CONFIRMATION_TIMEOUT_MS) {
+    val result = CompletableDeferred<Boolean>()
+    NanoflowWidgetFocusMutationProcessCoordinator.submitFocusActionInternal(
+      context = context,
+      appWidgetId = appWidgetId,
+      focusAction = focusAction,
+      taskId = taskId,
+      waitMinutes = waitMinutes,
+      targetIndex = targetIndex,
+      event = event,
+      finish = { result.complete(false) },
+    ) { confirmed -> result.complete(confirmed) }
+    result.await()
+  } ?: false
+
   private suspend fun settleGateDelivery(
     store: NanoflowWidgetStore,
     event: NanoflowWidgetReplayEvent,
@@ -276,7 +356,10 @@ internal object NanoflowWidgetDurableReplayCoordinator {
     event: NanoflowWidgetReplayEvent,
     finish: () -> Unit,
   ) {
-    val claimed = store.claimDurableReplayEvent(event) ?: return
+    val claimed = store.claimDurableReplayEvent(event) ?: run {
+      runCatching(finish)
+      return
+    }
     val binding = store.readBinding()
     if (claimed.ownerDeviceId == "unbound" || claimed.bindingGeneration < 1 ||
       binding?.deviceId != claimed.ownerDeviceId || binding.bindingGeneration != claimed.bindingGeneration
@@ -311,6 +394,10 @@ internal object NanoflowWidgetDurableReplayCoordinator {
           if (confirmed) "finished" else "failed",
           if (confirmed) null else "focus action was not confirmed",
         )
+        if (!confirmed && isNetworkReplayableFocusAction(claimed.focusAction, claimed.taskId)) {
+          runCatching { NanoflowWidgetFocusReplayWorker.schedule(context, claimed.eventId) }
+            .onFailure(::reportFailure)
+        }
       }
     }
   }
@@ -327,6 +414,14 @@ internal object NanoflowWidgetDurableReplayCoordinator {
     }.getOrNull()?.takeIf { it.isNotBlank() }
     ?: store.readGateSelectedEntryId(appWidgetId)?.takeIf { it.isNotBlank() }
 
+  private fun scheduleFocusReplayIfNeeded(context: Context, event: NanoflowWidgetReplayEvent) {
+    if (event.ownerDeviceId == "unbound" || event.bindingGeneration < 1 ||
+      !isNetworkReplayableFocusAction(event.focusAction, event.taskId)
+    ) return
+    runCatching { NanoflowWidgetFocusReplayWorker.schedule(context, event.eventId) }
+      .onFailure(::reportFailure)
+  }
+
   private fun reportFailure(error: Throwable) {
     NanoflowWidgetTelemetry.warn(
       event = "widget_durable_replay_failed",
@@ -335,3 +430,16 @@ internal object NanoflowWidgetDurableReplayCoordinator {
     )
   }
 }
+
+internal fun isNetworkReplayableFocusAction(focusAction: String?, taskId: String?): Boolean =
+  !taskId.isNullOrBlank() && (
+    focusAction == NanoflowWidgetActionFactory.FOCUS_ACTION_COMPLETE ||
+      focusAction == NanoflowWidgetActionFactory.FOCUS_ACTION_WAIT_PRESET ||
+      focusAction == "promote-secondary"
+    )
+
+private fun isValidFocusReplayAction(focusAction: String?): Boolean =
+  focusAction == NanoflowWidgetActionFactory.FOCUS_ACTION_COMPLETE ||
+    focusAction == NanoflowWidgetActionFactory.FOCUS_ACTION_WAIT_PRESET ||
+    focusAction == NanoflowWidgetActionFactory.FOCUS_ACTION_WAIT ||
+    focusAction == "promote-secondary"

@@ -3,12 +3,19 @@ package app.nanoflow.host
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.work.Configuration
+import androidx.work.NetworkType
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
+import androidx.work.testing.SynchronousExecutor
+import androidx.work.testing.WorkManagerTestInitHelper
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import java.util.concurrent.TimeUnit
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
@@ -282,6 +289,107 @@ class NanoflowWidgetDurableReplayTest {
     assertTrue(replayStore.takeover("device-b", 4, "runtime-b").isEmpty())
     assertTrue(replayStore.takeover("device-a", 5, "runtime-a").isEmpty())
     assertEquals("pending", replayStore.read().first { it.eventId == event.eventId }.status)
+  }
+
+  @Test
+  fun `focus replay work is network constrained and duplicate enqueue keeps one item`() {
+    val context = RuntimeEnvironment.getApplication()
+    val configuration = Configuration.Builder()
+      .setExecutor { }
+      .setTaskExecutor(SynchronousExecutor())
+      .build()
+    WorkManagerTestInitHelper.initializeTestWorkManager(context, configuration)
+    try {
+      val eventId = "focus-network-replay"
+      repeat(2) {
+        NanoflowWidgetFocusReplayWorker.schedule(context, eventId).result.get(5, TimeUnit.SECONDS)
+      }
+      val work = WorkManager.getInstance(context)
+        .getWorkInfosForUniqueWork("${NanoflowWidgetFocusReplayWorker.UNIQUE_WORK_PREFIX}$eventId")
+        .get(5, TimeUnit.SECONDS)
+        .single()
+      assertEquals(NetworkType.CONNECTED, work.constraints.requiredNetworkType)
+      assertTrue(work.state == WorkInfo.State.ENQUEUED || work.state == WorkInfo.State.RUNNING)
+    } finally {
+      WorkManagerTestInitHelper.closeWorkDatabase()
+    }
+  }
+
+  @Test
+  fun `failed focus replay is re-enqueued only for the current owner and binding generation`() = runBlocking {
+    val context = RuntimeEnvironment.getApplication()
+    val configuration = Configuration.Builder()
+      .setExecutor { }
+      .setTaskExecutor(SynchronousExecutor())
+      .build()
+    WorkManagerTestInitHelper.initializeTestWorkManager(context, configuration)
+    try {
+      withBoundStore("device-focus-reschedule", 21, 14_021) { storeContext, store, _, appWidgetId ->
+        NanoflowWidgetFocusReplayWorker.storeFactoryForTest = { store }
+        val current = focusActionEvent(
+          eventId = "focus-current-owner",
+          operationId = "operation-current-owner",
+          appWidgetId = appWidgetId,
+          focusAction = NanoflowWidgetActionFactory.FOCUS_ACTION_COMPLETE,
+          taskId = "task-current",
+          waitMinutes = 1,
+          ownerDeviceId = "device-focus-reschedule",
+          bindingGeneration = 21,
+        ).copy(status = "failed")
+        val stale = current.copy(
+          eventId = "focus-stale-generation",
+          operationId = "operation-stale-generation",
+          bindingGeneration = 20,
+          status = "failed",
+        )
+        val replayStore = NanoflowWidgetReplayStore(storeContext)
+        replayStore.persist(current)
+        replayStore.persist(stale)
+
+        NanoflowWidgetFocusReplayWorker.reschedulePending(storeContext)
+
+        val currentWork = WorkManager.getInstance(context)
+          .getWorkInfosForUniqueWork("${NanoflowWidgetFocusReplayWorker.UNIQUE_WORK_PREFIX}${current.eventId}")
+          .get(5, TimeUnit.SECONDS)
+        val staleWork = WorkManager.getInstance(context)
+          .getWorkInfosForUniqueWork("${NanoflowWidgetFocusReplayWorker.UNIQUE_WORK_PREFIX}${stale.eventId}")
+          .get(5, TimeUnit.SECONDS)
+        assertEquals(1, currentWork.size)
+        assertTrue(currentWork.single().state == WorkInfo.State.ENQUEUED || currentWork.single().state == WorkInfo.State.RUNNING)
+        assertTrue(staleWork.isEmpty())
+        NanoflowWidgetFocusReplayWorker.storeFactoryForTest = null
+      }
+    } finally {
+      NanoflowWidgetFocusReplayWorker.storeFactoryForTest = null
+      WorkManagerTestInitHelper.closeWorkDatabase()
+    }
+  }
+
+  @Test
+  fun `focus replay takeover preserves operation identity and refuses foreign or stale bindings`() = runBlocking {
+    val replayStore = NanoflowWidgetReplayStore(RuntimeEnvironment.getApplication())
+    val event = focusActionEvent(
+      eventId = "focus-identity-isolated",
+      operationId = "operation-focus-isolated",
+      appWidgetId = 14_022,
+      focusAction = NanoflowWidgetActionFactory.FOCUS_ACTION_WAIT_PRESET,
+      taskId = "task-focus-isolated",
+      waitMinutes = 10,
+      ownerDeviceId = "device-focus-isolated",
+      bindingGeneration = 7,
+    )
+    replayStore.persist(event)
+
+    assertTrue(replayStore.takeover("device-other", 7, "runtime-focus").isEmpty())
+    assertTrue(replayStore.takeover("device-focus-isolated", 6, "runtime-focus").isEmpty())
+    val recovered = replayStore.takeover("device-focus-isolated", 7, "runtime-focus").single()
+    assertEquals(event.operationId, recovered.operationId)
+    assertEquals(event.taskId, recovered.taskId)
+    assertEquals(event.waitMinutes, recovered.waitMinutes)
+    val claimed = replayStore.claim(recovered, "runtime-focus")!!
+    assertNull(replayStore.claim(claimed, "runtime-focus"))
+    replayStore.update(claimed.eventId, "finished", runtimeId = "runtime-focus")
+    assertTrue(replayStore.takeover("device-focus-isolated", 7, "runtime-focus").isEmpty())
   }
 
   private suspend fun withBoundStore(

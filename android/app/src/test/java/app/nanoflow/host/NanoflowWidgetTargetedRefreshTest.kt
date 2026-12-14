@@ -85,6 +85,88 @@ class NanoflowWidgetTargetedRefreshTest {
   }
 
   @Test
+  fun `old generation success cannot clear a newer pending marker`() {
+    val marker = NanoflowWidgetPendingBootstrapRefresh(330, bindingGeneration = 8, requestedAtMs = 1L)
+    val staleWorkId = UUID.randomUUID()
+
+    val decision = decidePendingBootstrapRefreshRecovery(
+      marker = marker,
+      expectedWorkId = staleWorkId,
+      evidence = listOf(
+        NanoflowWidgetTargetedWorkEvidence(
+          id = staleWorkId,
+          state = WorkInfo.State.SUCCEEDED,
+          appWidgetId = 330,
+          bindingGeneration = 7,
+        ),
+      ),
+    )
+
+    assertEquals(PendingBootstrapRefreshRecovery.EnqueueReplacement, decision)
+  }
+
+  @Test
+  fun `exact targeted work success clears the current generation marker`() {
+    val marker = NanoflowWidgetPendingBootstrapRefresh(330, bindingGeneration = 8, requestedAtMs = 1L)
+    val workId = UUID.randomUUID()
+
+    val decision = decidePendingBootstrapRefreshRecovery(
+      marker = marker,
+      expectedWorkId = workId,
+      evidence = listOf(
+        NanoflowWidgetTargetedWorkEvidence(
+          id = workId,
+          state = WorkInfo.State.SUCCEEDED,
+          appWidgetId = 330,
+          bindingGeneration = 8,
+        ),
+      ),
+    )
+
+    assertEquals(PendingBootstrapRefreshRecovery.ClearMarker, decision)
+  }
+
+  @Test
+  fun `current generation success remains completion evidence after exclusion cleanup`() {
+    val marker = NanoflowWidgetPendingBootstrapRefresh(330, bindingGeneration = 8, requestedAtMs = 1L)
+
+    val decision = decidePendingBootstrapRefreshRecovery(
+      marker = marker,
+      expectedWorkId = null,
+      evidence = listOf(
+        NanoflowWidgetTargetedWorkEvidence(
+          id = UUID.randomUUID(),
+          state = WorkInfo.State.SUCCEEDED,
+          appWidgetId = 330,
+          bindingGeneration = 8,
+        ),
+      ),
+    )
+
+    assertEquals(PendingBootstrapRefreshRecovery.ClearMarker, decision)
+  }
+
+  @Test
+  fun `active stale generation cannot suppress replacement for the current marker`() {
+    val marker = NanoflowWidgetPendingBootstrapRefresh(330, bindingGeneration = 8, requestedAtMs = 1L)
+
+    val decision = decidePendingBootstrapRefreshRecovery(
+      marker = marker,
+      expectedWorkId = null,
+      evidence = listOf(
+        NanoflowWidgetTargetedWorkEvidence(
+          id = UUID.randomUUID(),
+          state = WorkInfo.State.RUNNING,
+          appWidgetId = 330,
+          bindingGeneration = 7,
+        ),
+      ),
+    )
+
+    assertEquals(PendingBootstrapRefreshRecovery.EnqueueReplacement, decision)
+  }
+
+  @Test
   fun `removed or invalid widget ids are skipped instead of retried`() {
     assertNull(NanoflowWidgetTargetedRefresh.resolveTargetAppWidgetId(329, intArrayOf(326, 327, 328)))
     assertNull(NanoflowWidgetTargetedRefresh.resolveTargetAppWidgetId(329, IntArray(0)))
@@ -134,8 +216,8 @@ class NanoflowWidgetTargetedRefreshTest {
 
   @Test
   fun `same widget rebound twice keeps one newest exclusion`() {
-    NanoflowWidgetTargetedRefresh.enqueueAcceptedBootstrapRefresh(context, 330)
-    NanoflowWidgetTargetedRefresh.enqueueAcceptedBootstrapRefresh(context, 330)
+    NanoflowWidgetTargetedRefresh.enqueueAcceptedBootstrapRefresh(context, 330, bindingGeneration = 8)
+    NanoflowWidgetTargetedRefresh.enqueueAcceptedBootstrapRefresh(context, 330, bindingGeneration = 8)
 
     val snapshot = NanoflowWidgetBootstrapExclusions(context).snapshot()
     assertEquals(1, snapshot.entries.size)
@@ -143,7 +225,10 @@ class NanoflowWidgetTargetedRefreshTest {
     assertEquals(330, entry.appWidgetId)
 
     val manager = WorkManager.getInstance(context)
-    val newestState = manager.getWorkInfoById(entry.targetedWorkId).get(5, TimeUnit.SECONDS)?.state
+    val newest = requireNotNull(manager.getWorkInfoById(entry.targetedWorkId).get(5, TimeUnit.SECONDS))
+    val newestState = newest.state
+    assertTrue(newest.tags.contains("${NanoflowWidgetTargetedRefresh.TARGET_WORK_TAG_PREFIX}330"))
+    assertTrue(newest.tags.contains("${NanoflowWidgetTargetedRefresh.GENERATION_TAG_PREFIX}8"))
     assertTrue(
       NanoflowWidgetTargetedRefresh.shouldHonorBootstrapExclusion(newestState),
       "the newest appended run must stay provable, was $newestState",
