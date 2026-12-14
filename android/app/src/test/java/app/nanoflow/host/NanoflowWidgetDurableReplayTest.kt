@@ -29,6 +29,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.robolectric.RuntimeEnvironment
+import org.junit.Before
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
@@ -42,6 +43,11 @@ import kotlin.test.assertTrue
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class NanoflowWidgetDurableReplayTest {
+  @Before
+  fun clearReplayArchiveFiles() {
+    NanoflowWidgetReplayArchiveStore(RuntimeEnvironment.getApplication()).clearForTest()
+  }
+
   @Test
   fun `focus hint survives worker retry and event id replay is idempotent after store recreation`() = runBlocking {
     withBoundStore("device-durable-replay", 18, 14_014) { context, firstStore, securePreferences, appWidgetId ->
