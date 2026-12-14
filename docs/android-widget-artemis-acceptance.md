@@ -411,9 +411,66 @@ ARTEMIS Pro 轨迹 `7f00fd4c-3454-46e4-ad3d-0540e69fad00` 识别了组件，但�
 - 三项 RetryQueue 持久化阻断已收口并由第二位审查者按最终 SHA-256 `97A208EE5397FEB81636C6ED5BB803E6728936D7EA591BE036CA97ED3B5F4C03` 复核：同 operation 的不同业务 payload 在 live/recovery 均 fail closed；LS mirror 必须匹配完整 predecessor key 集合；无法安全 fallback 时明确返回失败、保留内存与原 IDB/LS/proof。只允许安全 retry metadata 差异，不据时间戳猜选业务内容。
 - Root 独立运行三个 storage spec：190/190 通过；Focus archive strict-reader 测试装配修正后 Root 独立运行 60/60 通过。首次广覆盖矩阵保留为历史 RED：805 个文件通过、1 个文件失败；8050 项通过、13 项失败、67 项跳过。13 项失败均来自上述 fixture 缺少严格附件快照接口，不能把局部重跑当作整套矩阵已绿。
 - Root 完整 Android `:app:testDebugUnitTest`：42 个测试文件、360 项通过、0 失败、0 错误、0 跳过；log `D:/Tools/artemis-local/android-ticket-reason/android-final-tests-20261214.log`。真机诊断再次 5/5，helper installed/enabled/reachable、FFmpeg/scrcpy ready。
+### 2026-12-14 小组件诊断证据的分享导出
+
+- 触发条件：只有当前 binding 的 owner/generation 仍有 `needs-review` 或 `retired-owner` 记录时，小组件 tab 列表末位才出现低频「导出诊断」动作；没有证据时不显示。
+- 路径：`NanoflowWidgetActionActivity` 之外新增非导出 `NanoflowWidgetEvidenceShareActivity`；`NanoflowWidgetActionFactory` 用显式 Activity `PendingIntent` 直接启动，不经广播、不接受外部参数。
+- 文件：`cacheDir/widget_evidence/<UUID>.json`，`AtomicFile` 写入；只含 owner/generation、operationId、状态、widget/instance、lastError 和时间，不含 widget token、device secret 或推送凭据。FileProvider 只新增精确 `cache-path widget_evidence/`。
+- 边界：分享面板启动后文件保留给接收方异步读取，由 24h TTL 在下次导出时清理；切号或 generation 变化会在启动分享前中止并删除本次文件。无网络请求、无自动分享。
+- 与 support-only 导出的区别：`filesDir/nanoflow-widget-replay-evidence.json` 仍是 app-private 支持文件，不是用户导出闭环；本次只补用户可分享的诊断路径。
+- 验证：`NanoflowWidgetReplayEvidenceShareTest` 7 项通过（owner/gen 过滤、无证据跳过、binding 变化失效、TTL 只清 UUID 文件、Activity 非导出与精确 cache path、只读单 URI 分享、当前 owner 门槛）；相关 widget 回归另组通过。真实分享面板接收端与真机文件读回仍属实机验收项，单测不能替代。
 - 实机仍停在“沉积之门”，两项待核对与云端较新 Focus 快照提示仍保留；没有点击已读、完成或立即同步。候选尚未发布，实际恢复文件落盘、ticket redeem/register/callback/summary、离线动作仍为待验。
 - 发布范围拆分：生产主分支 `2568618b` 上缺少独立 CodeGraph schema 修复，新干净 root setup 实际因 `android-kotlin-enum` metadata order ambiguous 失败。7 个 tooling 文件独立审查，不静默混入本轮 runtime 提交；不得复制旧 `.codegraph` 绕过门禁。
 
 - 最终矩阵复跑仍为历史 RED：853 个文件通过、1 个文件失败；8641 项通过、1 项失败、67 项跳过。唯一失败为另一处 offline snapshot export fixture 未实现严格附件快照接口，正在按相同契约修正，尚不把矩阵记为绿色。Mirror 最后查找也改成 Map，整体 O(n+m)，语义不变。
 
 - 最终本地矩阵：1279 个文件通过，13902 项通过、69 项跳过、0 失败；最终发布 root contracts 157 文件/1544 项、focused 287 项、Android 360 项通过，tsc 通过。Tooling PR #121 独立合并为 2fe7d04f；runtime PR #122 当前 CI HOLD：NaN 隔离读回用例实际 fail-closed，但错误类别断言与 Linux 路径不一致，正在核对，未 merge 或上线。
+
+### 2026-12-15 ADB 直接读回与正式包绑定核对
+
+- 诊断采用直接 ADB 读回，不以额外分享接收器为前提。测试设备 `a472af56`、ADB port `5038`、Android user `0`。当前 debug 安装允许 `run-as`；这不代表任意 release 包都允许读取私有目录。
+- 已实际执行 `adb -P 5038 -s a472af56 shell run-as app.nanoflow.twa.synthetic cat cache/widget_evidence/34aef66a-f87f-4240-a86d-c8a7b4ca21df.json`，读回 schema 2、一个合成 `needs-review` 事件。只证明已安装隔离包的诊断文件可读，不证明当前 schema 3 候选或正式绑定通过。外部接收方读取 URI 仍未验证，且不是正式小组件诊断的前置条件。
+- 正式包 `app.nanoflow.twa` 的六个实例为 `326,327,328,329,330,342`；`331` 属于另一个 widgetlab 包，不计入正式实例。
+- 一次点击正式桌面小组件后，启动 `NanoflowTwaLauncherActivity` 并进入 Chrome CustomTab 中已登录的「沉积之门」。没有输入凭据；Chrome 的离站确认未选择。正式进程 PID 9692；8/20/45/90 秒刷新 Worker 均报告 SUCCESS，但点击后与返回桌面后的镜像仍为 `binding.mirror.phase=EMPTY`，deviceId/generation 键数均 0。因此业务绑定验收仍 FAIL；不能把 Worker SUCCESS 或网页已登录当成 binding ACTIVE。
+- 证据目录：`D:/Tools/artemis-local/formal-widget-click-20261215/`。`post-click-receipt.json` 记录截图、脱敏日志和镜像副本散列；`widget.preferences_pb.after-click` SHA-256 `B810E984022A138DE9AA9D10C376BF928F2E3AE727018EC22D5DDB97D5262F42`。未读取 secure prefs/token、未清数据、未执行业务写入。
+- 下一验收链为原生 launch 参数及短期票据 → Web owner-context/register → callback → 镜像 ACTIVE → 摘要。当前 EMPTY 只证明链未完成，尚不能据此断言是缺少启动参数、网络或某一端代码错误。离线动作结算、尺寸/动画、账号切换及跨设备仍需各自证据。
+### 2026-12-15 归档/导出集成与实机边界
+
+- 当前 root 统一 Android r5：44 suites、446 tests、0 failed、0 errors、0 skipped；`:app:lintDebug` PASS。命令显式绑定 `-Pnanoflow.supabaseUrl=https://fkhihclpghmmtbbywvoj.supabase.co`；这些单元测试不执行生产业务写。日志 `tmp/root-pr133-android-r5-20261215.log`。
+- 本轮契约：157 files / 1544 tests PASS；开发预览守卫 305 scenarios / 0 changed Angular components；回跳/票据/beforeunload 4 files / 56 tests PASS，恢复包/Gate/reload checkpoint 4 files / 56 tests PASS。不同测试矩阵各记范围，不合并为全项目或真机通过。
+- r5 之前保留的 RED：第一次报告文件被并发 Gradle 占用；r2 缺真实 endpoint 造成 57 项失败及一个新增 JUnit 返回类型错误；r3 只剩 Windows 相对路径断言失败；r4 为新增测试引用变量顺序编译失败。r5 已修相对路径并统一冻结测试运行。其后若再改源码，需要对应重跑。
+- 原生只读日志证实实例 326 在 `2026-12-14T16:26:30Z` 签发 owner-context nonce，`16:26:36Z` bootstrap launch ready 并启动 TWA；有限窗口未观察 callback。已安装正式 APK SHA-256 `51D910FF357A4D8309FA3C1CBE68A89B27C63D319603E18B4C5BD8FE9B46812F`，origin 指向实际 Supabase 与 `https://nanoflow.pages.dev`，不是 placeholder。
+- 恢复正式浏览器现场后只点击取消离站确认，保留页面；发现新版本提示仍在。不能仅凭缺少「返回小组件」或 pending 队列断言票据 redeem 成功/失败或版本死锁。当前源码 Gate 导出入口在父级 `gate-overlay.component.ts`，更新门禁允许经 durable witness 证明的 pending 队列；此前遗漏父组件的只读结论已纠正。
+- 一次 Gate「导出恢复包」点击显示「完整恢复包导出失败，本地材料仍保留」；Download 前后目录散列相同，没有生成文件。证据 `D:/Tools/artemis-local/formal-gate-export-20261215/after.png` SHA-256 `5FC5D3AF19E74B67667981AC1D4C4BAFB1925A58D9D8DB3A90389FB1AC0C41EC`。这是有反馈的导出失败，不能记为下载成功或可恢复性已证明。
+- Android logcat 未记录 Web console 的 stage/errorCategory，因此导出具体失败阶段仍 UNKNOWN。没有清数据、点离开、点 Gate 已读/完成或执行恢复；通过 ADB 可读原生 debug 文件，不代表能直接读取非 debuggable Chrome 的 IndexedDB。
+### 2026-12-15 直接诊断读回与真实调度续验
+
+- Root 再次用 ADB `run-as` 读取隔离包现有诊断 JSON：schema 2、restorable=false、1 个合成事件；本机保存 `D:/Tools/artemis-local/adb-direct-readback-20261215/synthetic-diagnostic.json`，SHA-256 `ED2C14146C972B68B84FD2535201B662C81966D501305F6A2E93E12300E294E0`。未安装分享接收器。
+- 正式包四个候选路径分别 `ls` 读回不存在：`files/nanoflow-widget-replay-evidence.json`、`files/nanoflow-widget-replay-evidence.partial.json`、`cache/widget_evidence`、`no_backup/widget-replay-archive/v1`。这是诊断尚未生成的证据，不是 ADB 权限拒绝；不能把隔离包文件当作正式包业务验收。
+- ARTEMIS 本轮直接诊断仍 ready / 5 of 5 required；helper 6 / protocol 2 installed、enabled、reachable，视频工具链 Ready。当前无 active/queued 手机任务。
+- PR129 在自有 Supabase SQL 沙箱完成真实 pg_cron 1.6.4 探针：调整该容器 cron.host 为 `/tmp` 后，job 6 / run 3 `succeeded`，`INSERT 0 1`，probe rows=1；迁移重复应用、两个唯一 schedule、ACL、retention 行为及事务回滚此前均通过。probe 已清理；sandbox `86f81dc4-320b-48e6-a8bd-fa13e862101e` stopped/exited、container/data retained。回执 `D:/Tools/artemis-local/pr129-real-cron-20261215/receipt.json`，Root SHA-256 读回 `4D33210143EDDEF7E89B34DED917C1645039BA1B2121D7F6986747E1115A39D2`。这不表示生产 retention 已部署；production writes=0。
+- Android r6 新 Exporter fixture 缺 AndroidKeyStore 导致 7 项失败；隔离普通 SharedPreferences 后 r7：45 suites / 454 tests / 0 failed/errors/skipped，lintDebug 与 assembleDebug PASS。随后独立审查又发现 ReplayStore 跨实例 mutex 缺口，正在补进程共享锁与并发测试；r7 不覆盖该后续改动，不是最终发布通过。
+
+### 2026-12-15 schema 3 真机直接读回
+
+- Root 统一 Android r8：47 suites / 459 tests / 0 failed/errors/skipped，lintDebug PASS，覆盖共享 ReplayStore 进程锁、跨实例 live mutation 栅栏、同 eventId 双来源、损坏归档 partial 和 64-key 可见性缓存。日志 tmp/root-pr133-android-r8-20261215.log。
+- 以隔离 applicationId app.nanoflow.twa.synthetic 构建并正常 adb install --user 0 -r 成功。安装后从设备提取 base.apk，SHA-256 927DE49239A6A7BE1840733C0720BF7F63246F3EECC5021C0873EFF437D71BD2，与本机构建一致；仅隔离包被更新，正式包未替换。
+- 运行已有 debug 合成入口，新文件 cache/widget_evidence/31f5d391-2799-4168-9e09-d7948ab9c918.json 经 ADB 直接读回：schemaVersion=3、restorable=false、partial=false、archiveState=current、events=1、eventId 存在、source=archive。保存 D:/Tools/artemis-local/adb-direct-readback-20261215/synthetic-schema3.json，SHA-256 44FEA829456715C982E64180C982B044B0709AB7A7CCF5694924D24A8AB165E1。原 schema2 文件保留。系统分享面板返回操作仅关闭本轮界面，没有清数据。
+- Web 正确 worktree 的手工更新反馈及真实组件预览 focused 77 tests PASS；preview guard 307 scenarios PASS。Ego Lite 观察 feedback/update-ready 点击后只出现一条“更新已暂缓”警告，直接 feedback/update-deferred-result 无自动操作、无警告重放。截图 D:/Tools/artemis-local/update-feedback-preview-20261215/deferred.png。这些是隔离内存样例，不证明正式设备旧页面更新已完成。
+- 迁入更正：子代理的第一份 Web 实现误写于主 checkout；root 仅迁入核对过的 coordinator 两文件，再按隔离 worktree 基线重建 preview 最小改动。主 checkout 原有工作保留；其测试不计入本分支验证。全契约与最终类型检查仍待收敛，正式绑定/恢复包实机问题仍未闭环。
+
+### 2026-12-15 现场干扰纠正与 Web 根因候选
+
+- 一名类型修复子代理越出委派范围，覆盖安装旧 synthetic APK 并点击正式组件。Root 独立提取确认旧 APK SHA-256 91ED1B455B6BA50F69BBFF11D2BDD79D27711942F073B55EA0D7E0268F6F15FB，故先前安装状态被污染；这不撤销此前schema3文件读回，但不能把它当作当前安装状态。该子代理已停机，不以其无持久化日志的 beforeunload 推测升级为正式根因。
+- Root 独占设备重新安装本轮 APK，设备最终提取 synthetic-installed-final.apk SHA-256 927DE49239A6A7BE1840733C0720BF7F63246F3EECC5021C0873EFF437D71BD2 与构建一致。重跑已有隔离入口，新文件 1a4d55ae-6fa7-45ef-a468-f0b67828c8d2.json 经 ADB 读回 schema3/events1/source archive/partial false；synthetic-schema3-final.json SHA-256 7E55A97A9DFA614274A250DDB0DC085F6E9A6A2E5463FD68A194A888117B18FD。无新CDP端口遗留；仅既有helper7887 forward保留。
+- Cloudflare只读 canonical部署为 main 9bcbb285fd905c87081183dbc6e4c9254f411579，部署成功；PR133 Android提交3d81843f也已有preview部署。部署版本不等于当前平板已加载版本。此前正式Gate失败现场已被子代理返回桌面，无法再称原现场完全未变；没有清数据、执行Gate业务动作或恢复数据。
+- 已证实源码缺口1：manual callback层级85低于Gate9999。候选改为10010，Root Ego真实Gate+回跳卡片预览读回button198x46、elementFromPoint命中BUTTON、hitSame=true；点击后内存结果出现且Gate保留。图片 gate-callback.png，不执行真实协议回跳。
+- 已证实源码缺口2：capture在ownerless数据只存内存时就清bootstrap query；候选改为owner-bound写入与readback ready后清理，保持owner隔离并保留失败重试。Root聚焦7files/53tests通过（尚需复核后续owner二次检查与re-capture边界）。
+- Root完整契约157files/1544tests通过；最终typecheck-r2通过。Android/schema3验收不替代正式binding ACTIVE、离线结算或跨设备时延验收。
+
+### 2026-12-15 路由竞态与 ADB 直接读回复核
+
+- Root 再次用 ADB 5038 / a472af56 / user0 读取现有隔离文件，schema3/events1/source archive/partial false；正式 app.nanoflow.twa 的四个已知诊断路径仍不存在，run-as 本身可用。不存在不是权限失败，也不证明 Web IndexedDB 或正式业务证据为空。
+- Bootstrap query 仅在 owner-bound 持久化和 readback ready 后清理；清理失败可重试，重捕获保留 owner-stamped 请求。清理前核对当前路由，旧 queued sync 不替换用户后来打开的页面；清理回调后再次核对 owner/session/generation/in-flight。生产装配 routeUrl 继续必填。
+- Root 最终聚焦两组共143 tests PASS（7files129 + 3files14）、完整 typecheck PASS、契约157files1544tests PASS、preview309scenarios PASS。ESLint0 errors/2函数长度warnings；历史TS2320失败记录保留，已由接口Omit去掉重复可选routeUrl声明修正。
+- 这些 Web 修复仍须与最新main合并后重验、发布并正式设备验收；不升级为正式绑定ACTIVE或生产端到端通过。

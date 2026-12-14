@@ -83,8 +83,10 @@ export class DemoFeedbackMemory {
     if (state === 'update-ready') this.messages.set([{
       id: crypto.randomUUID(), type: 'info', title: '🚀 发现新版本', message: '软件有更新可用，点击刷新获取最新功能',
       duration: 0, createdAt: Date.now(), action: { label: '立即刷新', pendingLabel: '正在刷新…',
-        onClick: async () => { this.result.set('新版本已应用'); this.messages.set([]); } },
+        onClick: async () => { this.setUpdateDeferred(); } },
     }]);
+    if (state === 'update-deferred') this.setUpdateDeferred();
+    if (state === 'update-deferred-result') this.result.set('更新已暂缓：本地改动与待同步队列已保留');
     if (state === 'update-applied') this.result.set('新版本已应用');
     if (state === 'parking-reminder') this.activeNotice.set({
       id: crypto.randomUUID(), type: 'reminder', projectId: crypto.randomUUID(), taskId: crypto.randomUUID(),
@@ -95,6 +97,15 @@ export class DemoFeedbackMemory {
       id: crypto.randomUUID(), type: 'eviction', taskId: crypto.randomUUID(), taskTitle: '虚拟停泊任务',
       evictionTokenId: crypto.randomUUID(), minVisibleMs: 0, fallbackTimeoutMs: 3600000,
       actions: [{ key: 'undo-eviction', label: '撤回' }, { key: 'keep-parked', label: '关闭' }],
+    }]);
+  }
+
+  private setUpdateDeferred(): void {
+    this.result.set('更新已暂缓：本地改动与待同步队列已保留');
+    this.messages.set([{
+      id: crypto.randomUUID(), type: 'warning', title: '更新已暂缓',
+      message: '本地改动尚未完成安全验证，请保存后再更新',
+      duration: 0, createdAt: Date.now(),
     }]);
   }
 

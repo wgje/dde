@@ -41,6 +41,9 @@ type AndroidWidgetOptions = Omit<
   | 'pendingBootstrap'
   | 'pendingCallback'
   | 'resolveConsumedStartupEntryNavigation'
+  // `routeUrl` stays a single required declaration from StartupEntryIntentOptions; the optional
+  // controller copy is omitted here (TS2320) and still reaches the controller via `...options`.
+  | 'routeUrl'
 >;
 
 type MobileRootNavigationOptions = Omit<

@@ -17,6 +17,9 @@ source_paths:
   - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetRepository.kt
   - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetActionActivity.kt
   - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetActionService.kt
+  - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetReplayEvidenceShare.kt
+  - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetEvidenceShareActivity.kt
+  - android/app/src/main/res/xml/nanoflow_twa_filepaths.xml
   - docs/android-widget-host-scaffold.md
   - src/services/widget-binding.service.ts
   - src/app/core/shell/workspace-shell-android-widget-bootstrap-completion.controller.ts
@@ -37,6 +40,7 @@ NanoFlow 当前只保留 Android 手机端小组件路径。它适合在桌面�
 - [解绑重绑和账号切换](#解绑重绑和账号切换)
 - [实机验收清单](#实机验收清单)
 - [隐私和本地缓存](#隐私和本地缓存)
+- [导出诊断](#导出诊断)
 - [仅运维支持需要处理的边界](#仅运维支持需要处理的边界)
 - [下一步](#下一步)
 
@@ -191,11 +195,25 @@ NanoFlow 当前只保留 Android 手机端小组件路径。它适合在桌面�
 - widget 遥测日志会对 instanceId、taskId、entryId 一类标识做脱敏显示，而不是原样输出。
 
 对共享桌面、会议投屏或容易被旁人看到的手机，用户可以这样验证隐私模式是否生效：刷新后，小组件应更偏向显示计数、状态和简化标题，而不是完整任务正文或 Black Box 文本。
+### 导出诊断
+
+当小组件因为当前账号还有待核对动作（`needs-review`）或旧绑定代际（`retired-owner`）而保留无法自动结算的证据时，右上角会出现低频「导出诊断」图标；没有这类证据时不会显示。
+
+- 只导出当前绑定账号与代际的证据摘要：操作编号、状态、组件/实例标识、错误和时间。
+- 历史证据按当前账号与代际分页流式导出，不会一次加载整段归档；同一 operation 的不同事件按 eventId 和 source 保留。
+- 导出 JSON 按页写入，不再维护全量事件去重集合；归档索引仍会一次载入，因此总内存仍随索引规模增长。
+- 归档段损坏时仍导出健康事件或 corruption-only 摘要，并在文件中标记 partial；界面会提示部分证据可能缺失。
+- 不包含小组件 token、设备密钥或推送凭据，也不会自动上传；点按后只打开系统分享面板，由你选择接收方。
+- 图标保持低视觉权重，但实际点击区域至少 44dp；紧凑尺寸和首次绑定状态页也提供同一入口。证据出现或消失会触发组件结构更新，不需要重新放置组件。
+- 文件写入应用缓存目录，超过 24 小时会在应用启动或小组件刷新时清理；切换账号或重新绑定后不会分享旧账号内容。
+- 应用私有的支持日志文件与这个用户导出是两回事；需要发给支持时，优先使用「导出诊断」。
 
 ## 失败动作的本地证据
 
 小组件动作如果在当前绑定代际内无法确认，会作为诊断证据保留在应用私有目录，不会自动重放，也不会挤占新的待同步动作。热队列只保留可重放动作和最近历史；长期证据供支持人员排查时读取，属于本地证据，不是云备份。清理应用数据会同时失去这些本地证据。
 ## 仅运维支持需要处理的边界
+
+开发包诊断读取：仅 debug 构建可通过 `adb shell run-as app.nanoflow.twa.synthetic cat cache/widget_evidence/<uuid>.json` 读取该调试包自己的精确证据文件；`run-as` 只适用于 debuggable 包且路径限定在 app cache。不要提供或执行用户凭据、token、正式包或其他应用目录的通用读取命令。
 
 下面这些属于支持或运维边界，不建议普通用户自行操作：
 
@@ -206,6 +224,7 @@ NanoFlow 当前只保留 Android 手机端小组件路径。它适合在桌面�
 | 批量吊销绑定 | Web 侧 `WidgetBindingService` 有 revoke-all 清理路径，适合账号切换或支持排障，不是日常用户操作 |
 | live push 能力 | 宿主端已经有 FCM 相关代码和退化路径，但“线上 dirty push 一定已打通”需要单独验服务端和构建配置 |
 | 系统级后台限制 | MIUI / HyperOS 一类 ROM 的自启动、后台冻结和省电策略属于系统层行为，应用无法直接替用户修改 |
+| 离线合成分享验收 | 仅 debug 构建的隔离包（`app.nanoflow.twa.synthetic`）可注入合成 owner/证据并打开分享面板；不写远端、不碰真实账号，验收后立即卸载 |
 
 ## 下一步
 
@@ -230,3 +249,9 @@ NanoFlow 当前只保留 Android 手机端小组件路径。它适合在桌面�
 5. 分别做横向拉伸、纵向拉伸、旋转和字体放大，用录屏观察阻尼、回弹、裁切和可点区域。
 
 截图只能证明布局，录屏只能证明动效；callback、摘要、离线结算和绑定状态必须有数据读回。当前创建、绑定、callback、摘要、离线动作和 resize 录屏尚未全部通过，仍不能把任何一项单独标记为“已绑定通过”。测试结束后恢复网络、旋转和字体设置，只删除本轮新建的组件，保留原有组件和本地证据。
+
+### 初始化参数与回跳的安全时序
+
+从桌面小组件进入时，启动参数会先保留在当前页面，直到当前账号已就绪，并且绑定请求已经写入本地存储、读回内容与当前请求一致。登录未完成、账号切换、存储不可用或读回不一致时不会清掉唯一的启动参数，页面重新加载后可以再次尝试。
+
+确认写入后才会清理启动参数；清理期间如果路由已经改变，旧的清理任务会放弃导航，不覆盖用户当前页面。小组件回跳卡片显示在 Gate 之上，返回按钮只负责发起宿主回跳，不会替用户完成 Gate 条目。

@@ -38,9 +38,12 @@ internal data class NanoflowWidgetGateNavigationCommit(
 internal class NanoflowWidgetReplayStore(
   private val context: Context,
 ) {
-  private val mutex = Mutex()
+  // Shared by every ReplayStore instance in this Android process. All live/archive
+  // operations acquire this lock before the ArchiveStore process lock.
+  private val mutex: Mutex get() = PROCESS_MUTEX
   private val archiveStore = NanoflowWidgetReplayArchiveStore(context)
   private val json = Json { ignoreUnknownKeys = true; explicitNulls = false }
+  // Intentionally per-instance: every new instance rechecks legacy migration under PROCESS_MUTEX.
   @Volatile private var legacyArchiveChecked = false
 
   suspend fun read(): List<NanoflowWidgetReplayEvent> = mutex.withLock {
@@ -49,20 +52,47 @@ internal class NanoflowWidgetReplayStore(
     mergeEvidence(live, archiveStore.readAll())
   }
 
-  /** Inspectable archive for permanent needs-review evidence. */
+  /**
+   * Inspectable live/archive projection. The two sources stay separate: a crash-window duplicate
+   * carrying the same eventId is reported on both sides, matching the paged export projection,
+   * while [read] keeps its merged business view.
+   */
   suspend fun readEvidenceSnapshot(): NanoflowWidgetReplayEvidenceSnapshot = mutex.withLock {
     ensureLegacyArchiveMigratedLocked()
-    val live = readLocked(context.widgetDataStore.data.first())
-    val liveIds = live.mapTo(HashSet()) { it.eventId }
     NanoflowWidgetReplayEvidenceSnapshot(
-      live = live,
-      archive = archiveStore.readAll().filterNot { it.eventId in liveIds },
+      live = readLocked(context.widgetDataStore.data.first()),
+      archive = archiveStore.readAll(),
     )
   }
 
-  suspend fun readArchive(): List<NanoflowWidgetReplayEvent> {
-    ensureLegacyArchiveMigrated()
-    return archiveStore.readAll()
+  /** Prepare legacy archive bytes without scanning archive pages. */
+  internal suspend fun ensureLegacyArchiveReady() = mutex.withLock {
+    ensureLegacyArchiveMigratedLocked()
+  }
+
+  /**
+   * One live-journal read plus one archive snapshot traversal under the same replay-store fence.
+   * Every replay-store path (live journal and this store's archive reads/writes) is excluded while
+   * the page consumer runs, so a page stream is consistent with one replay-store state.
+   * Writing to NanoflowWidgetReplayArchiveStore directly bypasses this fence; the share and
+   * exporter paths do not, and they are the only snapshot consumers.
+   */
+  internal suspend fun readEvidencePagesSnapshot(
+    ownerDeviceId: String?,
+    bindingGeneration: Int?,
+    pageSize: Int,
+    consumeLive: (NanoflowWidgetReplayEvent) -> Unit,
+    consumePage: suspend (NanoflowWidgetReplayArchiveSnapshotPage) -> Boolean,
+  ): NanoflowWidgetReplayArchiveSummary = mutex.withLock {
+    ensureLegacyArchiveMigratedLocked()
+    readLocked(context.widgetDataStore.data.first())
+      .sortedWith(compareBy({ it.createdAtMs }, { it.eventId }))
+      .forEach(consumeLive)
+    archiveStore.readPagesSnapshot(ownerDeviceId, bindingGeneration, pageSize, null, consumePage)
+  }
+  suspend fun readArchive(): List<NanoflowWidgetReplayEvent> = mutex.withLock {
+    ensureLegacyArchiveMigratedLocked()
+    archiveStore.readAll()
   }
 
   /** Paged archive read; archived events are never replayed. */
@@ -71,9 +101,9 @@ internal class NanoflowWidgetReplayStore(
     bindingGeneration: Int?,
     cursor: String? = null,
     limit: Int = 100,
-  ): NanoflowWidgetReplayArchivePage {
-    ensureLegacyArchiveMigrated()
-    return archiveStore.readPage(ownerDeviceId, bindingGeneration, cursor, limit)
+  ): NanoflowWidgetReplayArchivePage = mutex.withLock {
+    ensureLegacyArchiveMigratedLocked()
+    archiveStore.readPage(ownerDeviceId, bindingGeneration, cursor, limit)
   }
 
   /** Live journal only; archived evidence is intentionally excluded from replay scheduling. */
@@ -327,6 +357,7 @@ internal class NanoflowWidgetReplayStore(
   private companion object {
     const val MAX_PENDING_EVENTS = 64
     const val MAX_TERMINAL_HISTORY = 64
+    val PROCESS_MUTEX = Mutex()
   }
 }
 

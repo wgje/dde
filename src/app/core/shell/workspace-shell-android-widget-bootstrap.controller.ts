@@ -26,23 +26,27 @@ export interface WorkspaceShellAndroidWidgetBootstrapControllerOptions {
   isSessionInitialized: () => boolean;
   navigateToCallback: (callback: AndroidWidgetBootstrapCallbackResult) => void;
   readRuntimePlatform: () => Pick<RuntimePlatformSnapshot, 'isAndroid' | 'isTwa'>;
+  /** Live route source; when present, stale queued syncs never run query cleanup navigation. */
+  routeUrl?: () => string | null;
   warn: (message: string, context?: unknown) => void;
   warningToast: (title: string, message: string) => void;
   completionController?: Pick<
     WorkspaceShellAndroidWidgetBootstrapCompletionController,
     'complete' | 'isInFlight'
   >;
-  captureController?: Pick<
-    WorkspaceShellAndroidWidgetBootstrapCaptureController,
-    'captureFromRoute' | 'clearCompletedBootstrapState'
-  >;
+  captureController?: WorkspaceShellAndroidWidgetBootstrapCaptureSurface;
 }
 
+type WorkspaceShellAndroidWidgetBootstrapCaptureSurface = Pick<
+  WorkspaceShellAndroidWidgetBootstrapCaptureController,
+  'captureFromRoute' | 'clearCompletedBootstrapState'
+> & {
+  consumeCapturedStartupEntryIntent?: (currentRouteUrl?: string | null) => void;
+  isCapturedRouteCurrent?: (currentRouteUrl: string | null) => boolean;
+};
+
 export class WorkspaceShellAndroidWidgetBootstrapController {
-  private readonly captureController: Pick<
-    WorkspaceShellAndroidWidgetBootstrapCaptureController,
-    'captureFromRoute' | 'clearCompletedBootstrapState'
-  >;
+  private readonly captureController: WorkspaceShellAndroidWidgetBootstrapCaptureSurface;
   private readonly completionController: Pick<
     WorkspaceShellAndroidWidgetBootstrapCompletionController,
     'complete' | 'isInFlight'
@@ -78,6 +82,17 @@ export class WorkspaceShellAndroidWidgetBootstrapController {
 
   captureFromRoute(routeUrl: string | null): boolean {
     return this.captureController.captureFromRoute(routeUrl);
+  }
+
+  consumeCapturedStartupEntryIntent(): void {
+    this.captureController.consumeCapturedStartupEntryIntent?.(this.options.routeUrl?.());
+  }
+
+  /** Fail-open when no route source is wired: custom capture surfaces keep the previous behaviour. */
+  isCapturedRouteCurrent(): boolean {
+    const currentRouteUrl = this.options.routeUrl?.();
+    if (currentRouteUrl === undefined) return true;
+    return this.captureController.isCapturedRouteCurrent?.(currentRouteUrl) ?? true;
   }
 
   complete(bootstrapRequest: AndroidWidgetBootstrapRequest): Promise<void> {

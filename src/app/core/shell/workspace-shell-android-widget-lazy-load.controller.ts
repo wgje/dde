@@ -41,6 +41,8 @@ export interface WorkspaceShellAndroidWidgetLazyLoadControllerOptions {
   getWindow: () => WorkspaceShellAndroidWidgetLazyLoadWindow | undefined;
   getDocument: () => Document | object | undefined;
   readRuntimePlatform: () => Pick<RuntimePlatformSnapshot, 'isAndroid' | 'isTwa'>;
+  /** Live route source; guards deferred startup-query cleanup against stale queued syncs. */
+  routeUrl?: () => string | null;
   warningToast: (title: string, message: string) => void;
 }
 
@@ -88,6 +90,7 @@ export class WorkspaceShellAndroidWidgetLazyLoadController {
         if (this.canPublishCompletion()) this.manualCallback.navigate(callback);
       },
       readRuntimePlatform: this.options.readRuntimePlatform,
+      routeUrl: this.options.routeUrl,
       warn: (message, context) => {
         if (this.canPublishCompletion()) this.options.logger.warn(message, context);
       },
@@ -105,6 +108,8 @@ export class WorkspaceShellAndroidWidgetLazyLoadController {
         this.storage.preparePendingBootstrap(request, ownerUserId, isCurrent),
       completeAndroidWidgetBootstrap: (bootstrapRequest, generation) =>
         this.complete(bootstrapRequest, generation),
+      isCapturedRouteCurrent: () => this.bootstrap.isCapturedRouteCurrent(),
+      onBootstrapDurablyPersisted: () => this.bootstrap.consumeCapturedStartupEntryIntent(),
     });
   }
 

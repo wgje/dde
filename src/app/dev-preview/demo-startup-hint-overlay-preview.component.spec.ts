@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { DemoStartupHintOverlayPreviewComponent } from './demo-startup-hint-overlay-preview.component';
 import { DemoPreviewPageComponent } from './demo-preview-page.component';
 import { WorkspaceStartupHintOverlaysComponent } from '../core/shell/workspace-startup-hint-overlays.component';
+import { GateOverlayComponent } from '../features/focus/components/gate/gate-overlay.component';
 
 describe('DemoStartupHintOverlayPreviewComponent', () => {
   afterEach(() => TestBed.resetTestingModule());
@@ -14,6 +15,10 @@ describe('DemoStartupHintOverlayPreviewComponent', () => {
       ɵcmp: { inputs: Record<string, unknown> };
     }).ɵcmp;
     overlayDefinition.inputs = { ...overlayDefinition.inputs, template: ['template', 1, null] };
+    const gateDefinition = (GateOverlayComponent as unknown as {
+      ɵcmp: { inputs: Record<string, unknown> };
+    }).ɵcmp;
+    gateDefinition.inputs = { ...gateDefinition.inputs, lockBodyScroll: ['lockBodyScroll', 0, null] };
     const previewDefinition = (DemoStartupHintOverlayPreviewComponent as unknown as {
       ɵcmp: { inputs: Record<string, unknown> };
     }).ɵcmp;
@@ -103,12 +108,13 @@ describe('DemoStartupHintOverlayPreviewComponent', () => {
     await TestBed.configureTestingModule({ imports: [DemoPreviewPageComponent] }).compileComponents();
     const page = TestBed.createComponent(DemoPreviewPageComponent);
     page.componentRef.setInput('widget', 'startup-hint');
-    page.componentRef.setInput('state', 'widget-callback-pending');
+    page.componentRef.setInput('state', 'gate-callback-layer-before');
     page.detectChanges();
 
     expect(page.nativeElement.querySelector('app-demo-startup-hint-overlay-preview')).not.toBeNull();
     expect(page.nativeElement.querySelector('app-workspace-startup-hint-overlays')).not.toBeNull();
     expect(page.nativeElement.querySelector('[data-testid="android-widget-callback-overlay"]')).not.toBeNull();
+    expect(page.nativeElement.querySelector('[data-testid="gate-overlay"]')).not.toBeNull();
   });
 
   it('切换回待确认状态会重置预览', async () => {
@@ -125,5 +131,42 @@ describe('DemoStartupHintOverlayPreviewComponent', () => {
     expect(fixture.componentInstance.pending()).toBe(true);
     expect(fixture.componentInstance.callbackCalls()).toBe(0);
     expect((fixture.nativeElement as HTMLElement).querySelector('[data-testid="android-widget-callback-overlay"]')).not.toBeNull();
+  });
+
+  it('Gate + callback fixture renders real callback above Gate (layering only; real hit-test is browser-verified)', async () => {
+    const fixture = await create('gate-callback-layer-before');
+    const host = fixture.nativeElement as HTMLElement;
+    const gate = host.querySelector('[data-testid="gate-overlay"]') as HTMLElement | null;
+    const overlay = host.querySelector('[data-testid="android-widget-callback-overlay"]') as HTMLElement | null;
+
+    expect(gate).not.toBeNull();
+    expect(overlay).not.toBeNull();
+    expect(overlay!.className).toContain('z-[10010]');
+
+    // jsdom has no layout engine: elementFromPoint below is a best-effort probe that is
+    // skipped when the bounding rect is zero. Passing here proves z-index order and the
+    // click handler only; real hit-testing of the overlay must be verified in a browser.
+    const primary = button(fixture, '返回小组件');
+    const rect = primary.getBoundingClientRect();
+    if (typeof document.elementFromPoint === 'function' && rect.width > 0 && rect.height > 0) {
+      const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      expect(hit === primary || primary.contains(hit as Node)).toBe(true);
+    }
+
+    primary.click();
+    fixture.detectChanges();
+    expect(fixture.componentInstance.callbackCalls()).toBe(1);
+    expect(fixture.componentInstance.pending()).toBe(true);
+    expect(host.querySelector('[data-testid="startup-hint-preview-result"]')?.textContent).toContain('已触发返回小组件');
+  });
+
+  it('Gate + callback result fixture mounts without invoking callback', async () => {
+    const fixture = await create('gate-callback-layer-result');
+    const host = fixture.nativeElement as HTMLElement;
+
+    expect(host.querySelector('[data-testid="gate-overlay"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="android-widget-callback-overlay"]')).not.toBeNull();
+    expect(fixture.componentInstance.callbackCalls()).toBe(0);
+    expect(host.querySelector('[data-testid="startup-hint-preview-result"]')?.textContent).toContain('已触发返回小组件');
   });
 });
