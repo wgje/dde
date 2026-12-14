@@ -71,16 +71,25 @@ foreground check, but an existing visible action is not duplicated. Checks retai
 startup/visible-only/cooldown/single-flight guards and are bounded at 30 seconds;
 late check completion cannot republish state after timeout or teardown.
 
-Manual deployment updates bound `activateUpdate()` at 10 seconds and immediately
-navigate by normal reload, including activation failure/timeout fallback. They do
-not invoke force-clear, delete CacheStorage, unregister service workers, clear
-localStorage or modify IndexedDB/pending sync payloads. Automatic runtime repair
-is a distinct, unchanged recovery path. This does not force reload during editing.
+Manual deployment updates capture an owner-fenced durable checkpoint under the writer
+barrier, release the barrier and recheck the exact witness immediately before normal
+reload. The current coordinator does not separately activate the Service Worker. It
+does not invoke force-clear, delete CacheStorage, unregister service workers, clear
+localStorage or modify pending sync payloads. Automatic runtime repair is a distinct
+path. This does not force reload during editing.
+
+A manual attempt that is offline, lacks a durable witness, detects changed input,
+fails the checkpoint/barrier release, or cannot navigate reports one short
+“更新已暂缓” notification. Multiple failures within the same attempt do not stack
+notifications. Manual diagnostic logs contain a fixed reason and `Error|non-error`
+category, never the thrown payload, message, stack or arbitrary error name. These
+notifications explain a refused update; they do not weaken the checkpoint fence. Automatic
+reload diagnostics use the same fixed error category and omit raw error payloads.
 
 Primary sources verified with Context7: [Angular communications](https://angular.dev/ecosystem/service-workers/communications)
 and [SwUpdate API](https://angular.dev/api/service-worker/SwUpdate). Angular warns
 against activation without an immediate reload because lazy chunks may change.
-The candidate keeps activation adjacent to reload and preserves ready cached assets.
+The current coordinator uses normal navigation after proof, preserving ready cached assets.
 
 Current production readback and local RED/GREEN evidence are recorded in
 [the scoped update-delivery audit](../audits/2026-12-05-pwa-update-delivery.md).
@@ -108,3 +117,15 @@ Local regression evidence and preview limits are in the
 [first-submit audit](../audits/2026-12-05-login-first-submit.md). No SDK behavior or
 version/configuration changed; external documentation lookup is not needed for
 this local ordering fix.
+
+## Android widget callback continuity (2026-12-15 candidate)
+
+A captured bootstrap keeps its startup query until the exact current owner has been attached,
+stored and read back successfully. Ownerless captures remain memory-only; storage failure,
+session-not-ready and stale-owner results must not consume the only reload-safe route source.
+Once the owner-bound request is durable, query cleanup may run; cleanup failure remains
+retryable. Completion still observes the current attempt and owner fences.
+
+The manual callback overlay, including its lazy-load error fallback, is above Gate and its
+completion surface. It does not acknowledge/complete Gate entries or dismiss the user workflow.
+The isolated `startup-hint/gate-callback-layer-before` and result fixture mount both real components.

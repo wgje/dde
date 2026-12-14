@@ -36,6 +36,7 @@
     "app-error-recovery-modal": "out-of-scope exceptional recovery",
     "app-workspace-login-required-overlay": "out-of-scope authentication",
     "app-workspace-bootstrap-failure": "out-of-scope bootstrap failure",
+    "app-workspace-shell": "Structural workspace shell host (app-workspace-shell) composes routing, auth/session, sidebar, dock, Flow/Text and global overlays. No dev-preview fixture mounts it; a mapped hint fails the reachability gate (\"target selector is not rendered by its mapped preview fixture\"), so this is not a coverage claim. This change only re-layers the android-widget callback fallback overlay. The real leaf overlays stay covered by app-workspace-startup-hint-overlays -> startup-hint/widget-callback-pending and startup-hint/gate-callback-layer-before (demo-startup-hint-overlay-preview.component.spec.ts), browser-verified at Gate 9999 / callback 10010.",
     "app-migration-modal": "out-of-scope migration",
     "app-storage-escape-modal": "out-of-scope storage recovery",
     "app-settings-modal": "Workspace settings orchestrator: its queue-only production section is mounted by settings-queue/preview and settings-queue/restored; owner/file/session integration is exercised by local-backup-ui-queue-escape.integration.spec.ts. The full auth/backup/SiYuan modal shell stays outside isolated normal fixtures.",

@@ -257,3 +257,15 @@ the real SIGNED_IN-before-signIn-result race and stale-owner safety.
 - 验收范围：入口合约、zero business storage writes、no SW registration、no replay、foreign owner isolation、auth timeout、显式下载和 Blob URL cleanup 均由 `src/recovery-evidence/*.spec.ts` 与 `src/tests/recovery-evidence-entry-contract.spec.ts` 覆盖。
 - 边界：raw evidence 是 `restorable:false`、`selection:'none'` 的 inspect-only 文件；不选 winner、不合并两侧、不写回队列。partial/覆盖不完整会显式标注，不能当作完整恢复包。
 - CSP/适配：viewport 允许用户缩放；CSP 的 `style-src 'unsafe-inline'` 仅服务于入口自身注入的样式，没有内联脚本。
+
+## 2026-12-15 手工更新暂缓反馈
+
+`feedback/update-ready` 的真实 Toast 按钮只调用内存暂缓样例；`feedback/update-deferred` 展示真实警告 Toast；`feedback/update-deferred-result` 直接展示结果，不会自动执行更新。用例映射在 `demo-feedback-preview.component.spec.ts`，不接触 SW、缓存、真实队列或云端。
+
+## 2026-12-15 Gate callback layering
+
+- `startup-hint/gate-callback-layer-before` and `startup-hint/gate-callback-layer-result` mount the real Gate overlay together with the real startup hint overlay.
+- Callback overlay is `z-[10010]`: above Gate `9999` and Gate completion `10000`; Toast remains `9999` and is intentionally not raised.
+- The preview result banner uses a dev-only layer above Gate and `pointer-events:none`; it is positioned away from the return button.
+- The fixture uses memory-only Gate providers and memory-only callback actions; it does not read storage, write files, call the network, or perform an external jump.
+- Root can verify the real callback button with browser `elementFromPoint`; the focused spec also checks the real Gate and callback overlay, the `z-[10010]` class, and the in-memory result.

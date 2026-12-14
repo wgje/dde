@@ -79,7 +79,8 @@ describe('WorkspaceShellAndroidWidgetLazyLoadController', () => {
     expect(deferredStartupEntryIntent()).toEqual(STARTUP_ENTRY_INTENT);
     expect(window.sessionStorage.getItem('nanoflow.android-widget-bootstrap')).toBeNull();
     expect(window.sessionStorage.getItem('nanoflow.android-widget-startup-intent')).toBeNull();
-    expect(consumeStartupEntryIntent).toHaveBeenCalledTimes(1);
+    // The startup query survives until the settled owner capture is persisted and read back.
+    expect(consumeStartupEntryIntent).not.toHaveBeenCalled();
 
     controller.syncProcessing();
     expect(completeAndroidBootstrap).not.toHaveBeenCalled();
@@ -89,6 +90,7 @@ describe('WorkspaceShellAndroidWidgetLazyLoadController', () => {
     controller.syncProcessing();
     controller.syncProcessing();
 
+    expect(consumeStartupEntryIntent).toHaveBeenCalledTimes(1);
     expect(completeAndroidBootstrap).toHaveBeenCalledTimes(1);
     expect(completeAndroidBootstrap).toHaveBeenCalledWith({
       ...VALID_BOOTSTRAP_REQUEST,
@@ -221,5 +223,39 @@ describe('WorkspaceShellAndroidWidgetLazyLoadController teardown fencing', () =>
     controller.syncProcessing();
     expect(completeAndroidBootstrap).not.toHaveBeenCalled();
     expect(assign).not.toHaveBeenCalled();
+  });
+
+  it('skips startup query cleanup when the live route already left the captured route', async () => {
+    const pendingBootstrap = signal<AndroidWidgetBootstrapRequest | null>(null);
+    const pendingCallback = signal<AndroidWidgetBootstrapCallbackResult | null>(null);
+    const deferredStartupEntryIntent = signal<StartupEntryIntent | null>(null);
+    const consumeStartupEntryIntent = vi.fn();
+    const completeAndroidBootstrap = vi.fn().mockResolvedValue({
+      ok: false,
+      error: { code: 'expected-test-stop', message: 'stop after accepted preparation' },
+    });
+    const controller = new WorkspaceShellAndroidWidgetLazyLoadController({
+      getStorage: () => window.sessionStorage,
+      pendingBootstrap,
+      pendingCallback,
+      deferredStartupEntryIntent,
+      currentUserId: () => 'user-a',
+      isSessionInitialized: () => true,
+      completeAndroidBootstrap,
+      consumeStartupEntryIntent,
+      beforeUnloadManager: { suppressNextConfirmation: vi.fn() },
+      logger: { warn: vi.fn() },
+      getWindow: () => undefined,
+      getDocument: () => undefined,
+      readRuntimePlatform: () => ({ isAndroid: true, isTwa: false }),
+      routeUrl: () => '/projects/other',
+      warningToast: vi.fn(),
+    });
+
+    expect(controller.captureFromRoute(VALID_BOOTSTRAP_ROUTE)).toBe(true);
+    controller.syncProcessing();
+
+    expect(consumeStartupEntryIntent).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(completeAndroidBootstrap).toHaveBeenCalledTimes(1));
   });
 });

@@ -151,12 +151,26 @@ describe('AppLifecycleReloadCoordinator', () => {
     online = false;
     swUpdate.isEnabled = true;
     const resetVersionPrompt = vi.fn();
+    localStorage.setItem('pwa-update-synthetic-pending', 'preserved');
+    try {
+      await coordinator.triggerVersionReload(vi.fn(), resetVersionPrompt);
 
-    await coordinator.triggerVersionReload(vi.fn(), resetVersionPrompt);
-
-    expect(swUpdate.activateUpdate).not.toHaveBeenCalled();
-    expect(reloadViaForceClearCacheMock).not.toHaveBeenCalled();
-    expect(resetVersionPrompt).toHaveBeenCalledOnce();
+      expect(swUpdate.activateUpdate).not.toHaveBeenCalled();
+      expect(reloadViaForceClearCacheMock).not.toHaveBeenCalled();
+      expect(resetVersionPrompt).toHaveBeenCalledOnce();
+      expect(toast.warning).toHaveBeenCalledWith(
+        '更新已暂缓',
+        '当前处于离线状态，本地改动与待同步队列已保留',
+        { duration: 3000 },
+      );
+      expect(loggerCategory.warn).toHaveBeenCalledWith(
+        'triggerVersionReload offline-before-barrier',
+        { reason: 'offline-before-barrier', errorType: 'non-error' },
+      );
+      expect(localStorage.getItem('pwa-update-synthetic-pending')).toBe('preserved');
+    } finally {
+      localStorage.removeItem('pwa-update-synthetic-pending');
+    }
   });
 
 
@@ -354,18 +368,129 @@ describe('AppLifecycleReloadCoordinator', () => {
     expect(toast.warning).toHaveBeenCalledOnce();
   });
 
-  it('fails closed when the witness capture throws', async () => {
+  it('fails closed with feedback when the witness capture throws', async () => {
     swUpdate.isEnabled = true;
     syncCoordinator.captureReloadWitness.mockRejectedValueOnce(new Error('witness unavailable'));
     const resetVersionPrompt = vi.fn();
     const reload = vi.fn();
     Object.assign(coordinator, { reloadVersionPage: reload });
+    localStorage.setItem('pwa-update-synthetic-pending', 'preserved');
+    try {
+      await coordinator.triggerVersionReload(vi.fn(), resetVersionPrompt);
 
-    await coordinator.triggerVersionReload(vi.fn(), resetVersionPrompt);
+      expect(swUpdate.activateUpdate).not.toHaveBeenCalled();
+      expect(reload).not.toHaveBeenCalled();
+      expect(resetVersionPrompt).toHaveBeenCalledOnce();
+      expect(toast.warning).toHaveBeenCalledWith(
+        '更新已暂缓',
+        '本地改动尚未完成安全验证，请保存后再更新',
+        { duration: 3000 },
+      );
+      expect(loggerCategory.warn).toHaveBeenCalledWith(
+        'triggerVersionReload checkpoint-failed',
+        { reason: 'checkpoint-failed', errorType: 'Error' },
+      );
+      expect(localStorage.getItem('pwa-update-synthetic-pending')).toBe('preserved');
+    } finally {
+      localStorage.removeItem('pwa-update-synthetic-pending');
+    }
+  });
 
-    expect(swUpdate.activateUpdate).not.toHaveBeenCalled();
+  it('defers with feedback when the second offline check trips after witness capture', async () => {
+    swUpdate.isEnabled = true;
+    syncCoordinator.beginReloadCheckpointBarrier.mockImplementationOnce(async () => {
+      online = false;
+      return { ownerUserId: 'user-1', ownerFence: '1:user-1:', release: reloadBarrierRelease };
+    });
+    const resetVersionPrompt = vi.fn();
+    const reload = vi.fn();
+    Object.assign(coordinator, { reloadVersionPage: reload });
+    localStorage.setItem('pwa-update-synthetic-pending', 'preserved');
+    try {
+      await coordinator.triggerVersionReload(vi.fn(), resetVersionPrompt);
+
+      expect(reload).not.toHaveBeenCalled();
+      expect(resetVersionPrompt).toHaveBeenCalledOnce();
+      expect(toast.warning).toHaveBeenCalledWith(
+        '更新已暂缓',
+        '当前处于离线状态，本地改动与待同步队列已保留',
+        { duration: 3000 },
+      );
+      expect(loggerCategory.warn).toHaveBeenCalledWith(
+        'triggerVersionReload offline-after-witness',
+        { reason: 'offline-after-witness', errorType: 'non-error' },
+      );
+      expect(localStorage.getItem('pwa-update-synthetic-pending')).toBe('preserved');
+    } finally {
+      localStorage.removeItem('pwa-update-synthetic-pending');
+    }
+  });
+
+  it('defers with feedback when barrier release fails', async () => {
+    swUpdate.isEnabled = true;
+    reloadBarrierRelease.mockRejectedValueOnce(new Error('release failed'));
+    const resetVersionPrompt = vi.fn();
+    const reload = vi.fn();
+    Object.assign(coordinator, { reloadVersionPage: reload });
+    localStorage.setItem('pwa-update-synthetic-pending', 'preserved');
+    try {
+      await coordinator.triggerVersionReload(vi.fn(), resetVersionPrompt);
+
+      expect(reload).not.toHaveBeenCalled();
+      expect(resetVersionPrompt).toHaveBeenCalledOnce();
+      expect(toast.warning).toHaveBeenCalledWith(
+        '更新已暂缓',
+        '本地改动尚未完成安全验证，请保存后再更新',
+        { duration: 3000 },
+      );
+      expect(loggerCategory.warn).toHaveBeenCalledWith(
+        'triggerVersionReload barrier-release-failed',
+        { reason: 'barrier-release-failed', errorType: 'Error' },
+      );
+      expect(localStorage.getItem('pwa-update-synthetic-pending')).toBe('preserved');
+    } finally {
+      localStorage.removeItem('pwa-update-synthetic-pending');
+    }
+  });
+
+  it('defers with feedback when navigation fails', async () => {
+    swUpdate.isEnabled = true;
+    const resetVersionPrompt = vi.fn();
+    const reload = vi.fn(() => { throw new Error('navigation blocked'); });
+    Object.assign(coordinator, { reloadVersionPage: reload });
+    localStorage.setItem('pwa-update-synthetic-pending', 'preserved');
+    try {
+      await coordinator.triggerVersionReload(vi.fn(), resetVersionPrompt);
+
+      expect(reload).toHaveBeenCalledOnce();
+      expect(resetVersionPrompt).toHaveBeenCalledOnce();
+      expect(toast.warning).toHaveBeenCalledWith(
+        '更新已暂缓',
+        '页面更新失败，本地数据已保留，请重试',
+        { duration: 3000 },
+      );
+      expect(loggerCategory.warn).toHaveBeenCalledWith(
+        'triggerVersionReload navigation-failed',
+        { reason: 'navigation-failed', errorType: 'Error' },
+      );
+      expect(localStorage.getItem('pwa-update-synthetic-pending')).toBe('preserved');
+    } finally {
+      localStorage.removeItem('pwa-update-synthetic-pending');
+    }
+  });
+  it('reports one deferral when checkpoint and barrier release both fail without leaking payload', async () => {
+    const sensitive = Object.assign(new Error('private queue payload sentinel'), { name: 'private-name-sentinel' });
+    syncCoordinator.captureReloadWitness.mockRejectedValueOnce(sensitive);
+    reloadBarrierRelease.mockRejectedValueOnce(sensitive);
+    const reload = vi.fn();
+    Object.assign(coordinator, { reloadVersionPage: reload });
+    await coordinator.triggerVersionReload(vi.fn(), vi.fn());
     expect(reload).not.toHaveBeenCalled();
-    expect(resetVersionPrompt).toHaveBeenCalledOnce();
+    expect(toast.warning).toHaveBeenCalledOnce();
+    expect(JSON.stringify(loggerCategory.warn.mock.calls)).not.toContain('sentinel');
+    expect(loggerCategory.warn).toHaveBeenCalledWith('triggerVersionReload checkpoint-failed', {
+      reason: 'checkpoint-failed', errorType: 'Error',
+    });
   });
 
   it('does not let diagnostic failures block the version reload or retry callback', async () => {
@@ -499,10 +624,26 @@ describe('AppLifecycleReloadCoordinator', () => {
     expect(sentry.captureMessage).toHaveBeenCalledOnce();
   });
 
-  it('contains failures thrown by the scheduled auto reload callback', async () => {
-    const reloadError = new Error('reload failed');
+  it('reports the scheduled auto reload with a stable error category only', () => {
+    scheduleAutoReload('visibility-quick', 'private resume payload sentinel');
+
+    expect(sentry.captureMessage).toHaveBeenCalledOnce();
+    expect(sentry.captureMessage).toHaveBeenCalledWith(
+      'Lifecycle auto reload scheduled',
+      expect.objectContaining({
+        extra: {
+          errorType: 'Error',
+          consecutiveFailures: APP_LIFECYCLE_CONFIG.AUTO_RELOAD_FAILURE_THRESHOLD,
+        },
+      }),
+    );
+    expect(JSON.stringify(sentry.captureMessage.mock.calls)).not.toContain('sentinel');
+    coordinator.resetSessionRuntime();
+  });
+
+  it('contains failures thrown by the scheduled auto reload callback without logging the raw error', async () => {
     autoReloadPage.mockImplementationOnce(() => {
-      throw reloadError;
+      throw new Error('private auto reload payload sentinel');
     });
 
     scheduleAutoReload();
@@ -512,8 +653,9 @@ describe('AppLifecycleReloadCoordinator', () => {
     expect(autoReloadPage).toHaveBeenCalledOnce();
     expect(loggerCategory.warn).toHaveBeenCalledWith(
       'Lifecycle auto reload failed',
-      reloadError,
+      { errorType: 'Error' },
     );
+    expect(JSON.stringify(loggerCategory.warn.mock.calls)).not.toContain('sentinel');
   });
 
   it('allows auto reload to be rescheduled when the scheduled reload callback fails', async () => {

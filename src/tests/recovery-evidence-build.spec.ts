@@ -115,7 +115,7 @@ describe('recovery evidence fingerprinted build', () => {
     expect(fs.existsSync(first.jsOutfile)).toBe(true);
 
     const recoveryAssetsDir = path.join(root, 'public', 'recovery-assets');
-    const files = new Map(
+    const files = new Map<string, Buffer>(
       fs.readdirSync(recoveryAssetsDir)
         .map((name) => [`/recovery-assets/${name}`, fs.readFileSync(path.join(recoveryAssetsDir, name))] as const),
     );

@@ -87,7 +87,7 @@ function createController(
 }
 
 describe('WorkspaceShellAndroidWidgetBootstrapCaptureController', () => {
-  it('captures trusted routes and persists the pending bootstrap request', () => {
+  it('captures trusted routes and defers the startup query until persistence is confirmed', () => {
     const {
       consumeStartupEntryIntent,
       controller,
@@ -103,10 +103,53 @@ describe('WorkspaceShellAndroidWidgetBootstrapCaptureController', () => {
     expect(deferredStartupEntryIntent()).toEqual(STARTUP_ENTRY_INTENT);
     expect(persistPendingBootstrap).toHaveBeenCalledWith(VALID_BOOTSTRAP_REQUEST);
     expect(persistDeferredStartupEntryIntent).toHaveBeenCalledWith(STARTUP_ENTRY_INTENT);
+    expect(consumeStartupEntryIntent).not.toHaveBeenCalled();
+
+    controller.consumeCapturedStartupEntryIntent();
+    controller.consumeCapturedStartupEntryIntent();
     expect(consumeStartupEntryIntent).toHaveBeenCalledTimes(1);
   });
 
-  it('contains pending bootstrap persistence failures and still consumes the startup query', () => {
+  it('lets a reload before owner-bound persistence capture the same route again', () => {
+    const first = createController();
+    expect(first.controller.captureFromRoute(VALID_BOOTSTRAP_ROUTE)).toBe(true);
+    expect(first.consumeStartupEntryIntent).not.toHaveBeenCalled();
+
+    const second = createController();
+    expect(second.controller.captureFromRoute(VALID_BOOTSTRAP_ROUTE)).toBe(true);
+    expect(second.pendingBootstrap()).toEqual(VALID_BOOTSTRAP_REQUEST);
+    expect(second.consumeStartupEntryIntent).not.toHaveBeenCalled();
+  });
+
+  it('reports a capture as stale once the live route changes', () => {
+    const { controller } = createController();
+
+    expect(controller.captureFromRoute(VALID_BOOTSTRAP_ROUTE)).toBe(true);
+    expect(controller.isCapturedRouteCurrent(VALID_BOOTSTRAP_ROUTE)).toBe(true);
+    expect(controller.isCapturedRouteCurrent('/projects/other')).toBe(false);
+  });
+
+  it('consumes exactly once while the live route still matches the capture', () => {
+    const { consumeStartupEntryIntent, controller } = createController();
+
+    expect(controller.captureFromRoute(VALID_BOOTSTRAP_ROUTE)).toBe(true);
+    controller.consumeCapturedStartupEntryIntent(VALID_BOOTSTRAP_ROUTE);
+    controller.consumeCapturedStartupEntryIntent(VALID_BOOTSTRAP_ROUTE);
+
+    expect(consumeStartupEntryIntent).toHaveBeenCalledTimes(1);
+  });
+
+  it('drops a stale consume without navigating and releases the capture key', () => {
+    const { consumeStartupEntryIntent, controller } = createController();
+
+    expect(controller.captureFromRoute(VALID_BOOTSTRAP_ROUTE)).toBe(true);
+    controller.consumeCapturedStartupEntryIntent('/projects/other');
+
+    expect(consumeStartupEntryIntent).not.toHaveBeenCalled();
+    expect(controller.isCapturedRouteCurrent(VALID_BOOTSTRAP_ROUTE)).toBe(false);
+  });
+
+  it('retains the startup query when pending bootstrap persistence fails', () => {
     const persistError = new Error('storage unavailable');
     const persistPendingBootstrap = vi.fn(() => {
       throw persistError;
@@ -126,14 +169,14 @@ describe('WorkspaceShellAndroidWidgetBootstrapCaptureController', () => {
     expect(deferredStartupEntryIntent()).toEqual(STARTUP_ENTRY_INTENT);
     expect(persistPendingBootstrap).toHaveBeenCalledWith(VALID_BOOTSTRAP_REQUEST);
     expect(persistDeferredStartupEntryIntent).toHaveBeenCalledWith(STARTUP_ENTRY_INTENT);
-    expect(consumeStartupEntryIntent).toHaveBeenCalledTimes(1);
+    expect(consumeStartupEntryIntent).not.toHaveBeenCalled();
     expect(warn).toHaveBeenCalledWith('Android widget bootstrap pending state persistence failed', {
-      error: persistError,
+      errorType: 'Error',
       hostInstanceId: '42',
     });
   });
 
-  it('contains deferred startup intent persistence failures and still consumes the startup query', () => {
+  it('retains the startup query when deferred startup intent persistence fails', () => {
     const persistError = new Error('startup intent storage unavailable');
     const persistDeferredStartupEntryIntent = vi.fn(() => {
       throw persistError;
@@ -153,25 +196,51 @@ describe('WorkspaceShellAndroidWidgetBootstrapCaptureController', () => {
     expect(deferredStartupEntryIntent()).toEqual(STARTUP_ENTRY_INTENT);
     expect(persistPendingBootstrap).toHaveBeenCalledWith(VALID_BOOTSTRAP_REQUEST);
     expect(persistDeferredStartupEntryIntent).toHaveBeenCalledWith(STARTUP_ENTRY_INTENT);
-    expect(consumeStartupEntryIntent).toHaveBeenCalledTimes(1);
+    expect(consumeStartupEntryIntent).not.toHaveBeenCalled();
     expect(warn).toHaveBeenCalledWith('Android widget bootstrap startup intent persistence failed', {
-      error: persistError,
+      errorType: 'Error',
       startupEntryIntent: STARTUP_ENTRY_INTENT,
     });
   });
 
-  it('allows the same bootstrap route to retry cleanup after cleanup navigation fails', () => {
+  it('releases the capture key for retry when query cleanup navigation fails', () => {
     const consumeStartupEntryIntent = vi.fn((onCleanupFailed?: () => void) => {
       onCleanupFailed?.();
     });
-    const { controller } = createController({ consumeStartupEntryIntent });
+    const { controller, setPendingBootstrap } = createController({ consumeStartupEntryIntent });
 
     expect(controller.captureFromRoute(VALID_BOOTSTRAP_ROUTE)).toBe(true);
-    expect(controller.captureFromRoute(VALID_BOOTSTRAP_ROUTE)).toBe(true);
+    expect(consumeStartupEntryIntent).not.toHaveBeenCalled();
 
+    controller.consumeCapturedStartupEntryIntent();
+    expect(consumeStartupEntryIntent).toHaveBeenCalledTimes(1);
+
+    // The failed cleanup released the capture key, so the same route registers again.
+    setPendingBootstrap.mockClear();
+    expect(controller.captureFromRoute(VALID_BOOTSTRAP_ROUTE)).toBe(true);
+    expect(setPendingBootstrap).toHaveBeenCalledWith(VALID_BOOTSTRAP_REQUEST);
+
+    controller.consumeCapturedStartupEntryIntent();
     expect(consumeStartupEntryIntent).toHaveBeenCalledTimes(2);
   });
 
+  it('keeps an owner-stamped pending capture when the query is re-captured', () => {
+    const consumeStartupEntryIntent = vi.fn((onCleanupFailed?: () => void) => {
+      onCleanupFailed?.();
+    });
+    const { controller, pendingBootstrap, setPendingBootstrap } = createController({ consumeStartupEntryIntent });
+
+    expect(controller.captureFromRoute(VALID_BOOTSTRAP_ROUTE)).toBe(true);
+    const stamped = { ...VALID_BOOTSTRAP_REQUEST, originOwnerUserId: 'user-a' };
+    setPendingBootstrap(stamped);
+    setPendingBootstrap.mockClear();
+
+    controller.consumeCapturedStartupEntryIntent();
+    expect(controller.captureFromRoute(VALID_BOOTSTRAP_ROUTE)).toBe(true);
+
+    expect(setPendingBootstrap).not.toHaveBeenCalled();
+    expect(pendingBootstrap()).toEqual(stamped);
+  });
   it('contains startup query cleanup entry failures and keeps cleanup retryable', () => {
     const cleanupError = new Error('startup cleanup unavailable');
     const consumeStartupEntryIntent = vi.fn(() => {
@@ -180,12 +249,16 @@ describe('WorkspaceShellAndroidWidgetBootstrapCaptureController', () => {
     const { controller, warn } = createController({ consumeStartupEntryIntent });
 
     expect(() => controller.captureFromRoute(VALID_BOOTSTRAP_ROUTE)).not.toThrow();
+    expect(() => controller.consumeCapturedStartupEntryIntent()).not.toThrow();
+
+    // Cleanup failure released the capture key, so a reload-style re-capture retries cleanup.
     expect(() => controller.captureFromRoute(VALID_BOOTSTRAP_ROUTE)).not.toThrow();
+    expect(() => controller.consumeCapturedStartupEntryIntent()).not.toThrow();
 
     expect(consumeStartupEntryIntent).toHaveBeenCalledTimes(2);
     expect(warn).toHaveBeenCalledWith(
       'Android widget bootstrap startup query cleanup failed',
-      cleanupError,
+      { errorType: 'Error' },
     );
   });
 
@@ -297,7 +370,7 @@ describe('WorkspaceShellAndroidWidgetBootstrapCaptureController', () => {
     expect(setPendingBootstrap).toHaveBeenCalledWith(null);
     expect(persistPendingBootstrap).toHaveBeenCalledWith(null);
     expect(warn).toHaveBeenCalledWith('Android widget bootstrap pending state persistence failed', {
-      error: persistError,
+      errorType: 'Error',
       hostInstanceId: null,
     });
   });

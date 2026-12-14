@@ -1,6 +1,7 @@
 import {
   ChangeDetectionStrategy,
   Component,
+  Injectable,
   Input,
   OnChanges,
   SimpleChanges,
@@ -9,11 +10,63 @@ import {
 
 import { WorkspaceStartupHintOverlaysComponent } from '../core/shell/workspace-startup-hint-overlays.component';
 import type { WorkspaceShellTemplateSurface } from '../core/shell/workspace-shell-template-surface.factory';
+import { GateOverlayComponent } from '../features/focus/components/gate/gate-overlay.component';
+import { GateService } from '../../services/gate.service';
+import { StrataService } from '../../services/strata.service';
+import { SpeechToTextService } from '../../services/speech-to-text.service';
+import { BlackBoxService } from '../../services/black-box.service';
+import { ToastService } from '../../services/toast.service';
+import { LoggerService } from '../../services/logger.service';
+import { FullRecoveryDownloadService } from '../../services/full-recovery-download.service';
 
 type StartupHintPreviewState =
   | 'widget-callback-pending'
   | 'widget-callback-navigation-result'
-  | 'widget-callback-dismissed';
+  | 'widget-callback-dismissed'
+  | 'gate-callback-layer-before'
+  | 'gate-callback-layer-result';
+
+@Injectable()
+class StartupHintGateMemory {
+  readonly active = signal(true);
+  readonly completed = signal(false);
+  readonly message = signal('');
+  readonly progress = signal({ current: 1, total: 3 });
+  readonly cardAnimation = signal('idle');
+  readonly impactTick = signal(0);
+  readonly currentEntry = signal({
+    id: 'gate-callback-layer-fixture',
+    content: '把昨天留下的想法整理成今天的一步。',
+    createdAt: '2026-11-27T08:00:00.000Z',
+  });
+  readonly isActive = this.active;
+  readonly showCompletionMessage = this.completed;
+  markAsRead = () => this.message.set('虚拟想法已标记已读');
+  markAsCompleted = () => {
+    this.active.set(false);
+    this.completed.set(true);
+    this.message.set('虚拟想法已完成');
+  };
+  notifyAnimationStarted = () => {};
+  onEnteringComplete = () => {};
+  onHeaveReadComplete = () => {};
+  onHeavyDropComplete = () => {};
+  onSettlingComplete = () => {};
+}
+
+@Injectable()
+class StartupHintRecoveryExportStub {
+  readonly exporting = signal(false);
+  readonly rawEvidenceAvailable = signal(false);
+  async exportRawEvidence(): Promise<void> {
+    await Promise.resolve();
+  }
+  async export(): Promise<void> {
+    this.exporting.set(true);
+    await Promise.resolve();
+    this.exporting.set(false);
+  }
+}
 
 /**
  * 真实启动提示覆盖层的隔离预览。
@@ -23,7 +76,26 @@ type StartupHintPreviewState =
 @Component({
   selector: 'app-demo-startup-hint-overlay-preview',
   standalone: true,
-  imports: [WorkspaceStartupHintOverlaysComponent],
+  imports: [WorkspaceStartupHintOverlaysComponent, GateOverlayComponent],
+  providers: [
+    StartupHintGateMemory,
+    StartupHintRecoveryExportStub,
+    { provide: GateService, useExisting: StartupHintGateMemory },
+    { provide: FullRecoveryDownloadService, useExisting: StartupHintRecoveryExportStub },
+    { provide: StrataService, useValue: { layers: () => [{ date: '2026-11-26' }, { date: '2026-11-25' }] } },
+    {
+      provide: SpeechToTextService,
+      useFactory: () => ({
+        isRecording: signal(false),
+        isTranscribing: signal(false),
+        isSupported: () => false,
+        cancelRecording: () => {},
+      }),
+    },
+    { provide: BlackBoxService, useValue: { createDurably: async () => ({ ok: true }) } },
+    { provide: ToastService, useValue: { success: () => {}, error: () => {} } },
+    { provide: LoggerService, useValue: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} } },
+  ],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <section data-testid="startup-hint-preview" class="preview-shell">
@@ -32,11 +104,14 @@ type StartupHintPreviewState =
         <p data-testid="startup-hint-preview-result" role="status" class="preview-result">{{ result() }}</p>
       }
     </section>
+    @if (showGate()) {
+      <app-gate-overlay [lockBodyScroll]="false" />
+    }
     <app-workspace-startup-hint-overlays [template]="surface" />
   `,
   styles: [`
     .preview-shell {
-      position: fixed; top: 8px; left: 50%; z-index: 90;
+      position: fixed; top: 8px; left: 50%; z-index: 10020;
       display: grid; gap: 8px; width: min(92vw, 520px);
       transform: translateX(-50%); pointer-events: none;
     }
@@ -51,6 +126,7 @@ export class DemoStartupHintOverlayPreviewComponent implements OnChanges {
   readonly pending = signal(false);
   readonly result = signal('');
   readonly callbackCalls = signal(0);
+  readonly showGate = signal(false);
   private readonly blockingStartupHintOverlayVisible = signal(false);
   private readonly compactStartupHintBannerVisible = signal(false);
 
@@ -81,15 +157,23 @@ export class DemoStartupHintOverlayPreviewComponent implements OnChanges {
   }
 
   private reset(): void {
+    const gateLayerState = this.isGateLayerState();
+    this.showGate.set(gateLayerState);
     this.pending.set(
-      this.state === 'widget-callback-pending' || this.state === 'widget-callback-navigation-result',
+      gateLayerState ||
+      this.state === 'widget-callback-pending' ||
+      this.state === 'widget-callback-navigation-result',
     );
     this.result.set(this.initialResult());
     this.callbackCalls.set(0);
   }
 
+  private isGateLayerState(): boolean {
+    return this.state === 'gate-callback-layer-before' || this.state === 'gate-callback-layer-result';
+  }
+
   private initialResult(): string {
-    if (this.state === 'widget-callback-navigation-result') {
+    if (this.state === 'widget-callback-navigation-result' || this.state === 'gate-callback-layer-result') {
       return '已触发返回小组件。若系统未离开，可继续重试或使用兼容模式回跳；预览不会执行跳转。';
     }
     if (this.state === 'widget-callback-dismissed') {

@@ -44,6 +44,10 @@ export interface WorkspaceShellAndroidWidgetBootstrapProcessingControllerOptions
     bootstrapRequest: AndroidWidgetBootstrapRequest,
     generation: number,
   ) => Promise<void> | void;
+  /** Best-effort startup query cleanup; runs only after owner-bound persistence is read back. */
+  onBootstrapDurablyPersisted?: () => void;
+  /** False when the live route no longer matches the captured route (stale queued sync). */
+  isCapturedRouteCurrent?: () => boolean;
 }
 
 export class WorkspaceShellAndroidWidgetBootstrapProcessingController {
@@ -76,6 +80,11 @@ export class WorkspaceShellAndroidWidgetBootstrapProcessingController {
       );
       if (preparation.kind !== 'ready' || !isCurrent()) return;
 
+      // A queued sync can settle after the user already left the captured route; its cleanup
+      // navigation must not replace the live route.
+      if (this.options.isCapturedRouteCurrent?.() !== false) this.notifyDurablyPersisted();
+      // The synchronous cleanup callback may navigate or switch the owner; re-check before publishing.
+      if (!isCurrent()) return;
       const completion = this.options.completeAndroidWidgetBootstrap(
         preparation.request,
         generation,
@@ -85,6 +94,14 @@ export class WorkspaceShellAndroidWidgetBootstrapProcessingController {
       }
     } catch {
       // Keep this self-running effect retryable; the bootstrap controller owns user-facing failure handling.
+    }
+  }
+
+  private notifyDurablyPersisted(): void {
+    try {
+      this.options.onBootstrapDurablyPersisted?.();
+    } catch {
+      // Cleanup is best-effort: the capture is already durable, so completion must still run.
     }
   }
 }
