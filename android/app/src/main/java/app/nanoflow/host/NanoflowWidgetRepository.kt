@@ -31,7 +31,6 @@ import kotlin.concurrent.write
 
 internal fun selectedTaskIndexKey(id: Int) = intPreferencesKey("instance.$id.selectedTaskIndex")
 internal fun focusWaitMenuOpenKey(id: Int) = booleanPreferencesKey("instance.$id.focusWaitMenuOpen")
-
 internal data class WidgetFocusOptimisticSnapshot(
   val source: NanoflowWidgetOptimisticSummarySnapshot,
   val selectedTaskIndex: Int,
@@ -95,10 +94,10 @@ internal data class NanoflowWidgetAuthoritativeRefreshTicket(
   internal val bindingSerial: Long,
   private val registry: NanoflowWidgetAuthoritativeRefreshAttemptRegistryCore,
 ) {
+  var completionQuality = NanoflowWidgetTargetSettlementQuality.DEGRADED // fallback/cache only
   fun isCurrent(): Boolean = registry.isCurrent(this)
   fun commitIfCurrent(block: () -> Unit): Boolean = registry.commitIfCurrent(this, block)
 }
-
 internal open class NanoflowWidgetAuthoritativeRefreshAttemptRegistryCore {
   private class WidgetState(var attempt: Long = 0L)
   private val bindingFence = ReentrantReadWriteLock(true)
@@ -1369,6 +1368,7 @@ class NanoflowWidgetRepository(private val context: Context) {
     }
     val shouldClearBackoff = backoffSeconds == null && reconciledSummary.code !in transientContextPreservingCodes
     val shouldRepairPushToken = reconciledSummary.degradedReasons.contains(pushTokenRepairDegradedReason)
+    attempt.ticket.completionQuality = NanoflowWidgetTargetedRefresh.targetSettlementQuality(reconciledSummary)
     val committedTicket = store.commitAuthoritativeRefresh(
       attempt.ticket,
       NanoflowWidgetAuthoritativeRefreshCommit(

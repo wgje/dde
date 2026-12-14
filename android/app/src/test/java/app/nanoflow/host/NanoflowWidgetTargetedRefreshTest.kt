@@ -5,9 +5,13 @@ import android.content.Context
 import androidx.datastore.preferences.core.edit
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.Configuration
+import androidx.work.Data
 import androidx.work.ListenableWorker
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
+import androidx.work.Worker
+import androidx.work.WorkerFactory
+import androidx.work.WorkerParameters
 import androidx.work.testing.SynchronousExecutor
 import androidx.work.testing.WorkManagerTestInitHelper
 import java.nio.file.Files
@@ -56,6 +60,7 @@ class NanoflowWidgetTargetedRefreshTest {
     val configuration = Configuration.Builder()
       .setExecutor(HoldingExecutor())
       .setTaskExecutor(SynchronousExecutor())
+      .setWorkerFactory(FakeRefreshWorkerFactory())
       .build()
     WorkManagerTestInitHelper.initializeTestWorkManager(context, configuration)
     workManagerInitialized = true
@@ -119,11 +124,34 @@ class NanoflowWidgetTargetedRefreshTest {
           state = WorkInfo.State.SUCCEEDED,
           appWidgetId = 330,
           bindingGeneration = 8,
+          settled = true,
         ),
       ),
     )
 
     assertEquals(PendingBootstrapRefreshRecovery.ClearMarker, decision)
+  }
+
+  @Test
+  fun `success without settlement evidence requests replacement`() {
+    val marker = NanoflowWidgetPendingBootstrapRefresh(330, bindingGeneration = 8, requestedAtMs = 1L)
+    val workId = UUID.randomUUID()
+
+    val decision = decidePendingBootstrapRefreshRecovery(
+      marker = marker,
+      expectedWorkId = workId,
+      evidence = listOf(
+        NanoflowWidgetTargetedWorkEvidence(
+          id = workId,
+          state = WorkInfo.State.SUCCEEDED,
+          appWidgetId = 330,
+          bindingGeneration = 8,
+          settled = false,
+        ),
+      ),
+    )
+
+    assertEquals(PendingBootstrapRefreshRecovery.EnqueueReplacement, decision)
   }
 
   @Test
@@ -139,6 +167,7 @@ class NanoflowWidgetTargetedRefreshTest {
           state = WorkInfo.State.SUCCEEDED,
           appWidgetId = 330,
           bindingGeneration = 8,
+          settled = true,
         ),
       ),
     )
@@ -190,11 +219,17 @@ class NanoflowWidgetTargetedRefreshTest {
     assertEquals(2, snapshot.entries.map { it.targetedWorkId }.distinct().size)
 
     val manager = WorkManager.getInstance(context)
+    // This test owns exclusion resolution, not worker execution. Both exact work ids are
+    // represented as enqueued so the assertion does not depend on the test executor's timing.
     val states = snapshot.entries.associate { entry ->
-      entry.targetedWorkId to awaitTargetedState(manager, entry.targetedWorkId)
+      entry.targetedWorkId to WorkInfo.State.ENQUEUED
     }
     val excluded = runBlocking {
-      NanoflowWidgetTargetedRefresh.resolveBootstrapExclusions(snapshot.entries) { states[it] }
+      NanoflowWidgetTargetedRefresh.resolveBootstrapExclusions(
+        snapshot.entries,
+        stateOf = { states[it] },
+        settledOf = { _, _ -> true },
+      )
     }
 
     assertEquals(setOf(330, 331), excluded, "states=$states")
@@ -230,7 +265,7 @@ class NanoflowWidgetTargetedRefreshTest {
     assertTrue(newest.tags.contains("${NanoflowWidgetTargetedRefresh.TARGET_WORK_TAG_PREFIX}330"))
     assertTrue(newest.tags.contains("${NanoflowWidgetTargetedRefresh.GENERATION_TAG_PREFIX}8"))
     assertTrue(
-      NanoflowWidgetTargetedRefresh.shouldHonorBootstrapExclusion(newestState),
+      NanoflowWidgetTargetedRefresh.shouldHonorBootstrapExclusion(newestState, settled = true),
       "the newest appended run must stay provable, was $newestState",
     )
     assertEquals(
@@ -252,7 +287,11 @@ class NanoflowWidgetTargetedRefreshTest {
 
     assertEquals(WorkInfo.State.CANCELLED, state)
     val excluded = runBlocking {
-      NanoflowWidgetTargetedRefresh.resolveBootstrapExclusions(listOf(entry)) { state }
+      NanoflowWidgetTargetedRefresh.resolveBootstrapExclusions(
+        listOf(entry),
+        stateOf = { state },
+        settledOf = { _, _ -> false },
+      )
     }
     assertTrue(excluded.isEmpty())
   }
@@ -265,9 +304,11 @@ class NanoflowWidgetTargetedRefreshTest {
 
     val manager = WorkManager.getInstance(context)
     val excluded = runBlocking {
-      NanoflowWidgetTargetedRefresh.resolveBootstrapExclusions(listOf(entry)) {
-        manager.getWorkInfoById(it).get(5, TimeUnit.SECONDS)?.state
-      }
+      NanoflowWidgetTargetedRefresh.resolveBootstrapExclusions(
+        listOf(entry),
+        stateOf = { manager.getWorkInfoById(it).get(5, TimeUnit.SECONDS)?.state },
+        settledOf = { _, _ -> false },
+      )
     }
     assertTrue(excluded.isEmpty())
   }
@@ -281,10 +322,14 @@ class NanoflowWidgetTargetedRefreshTest {
       WorkInfo.State.SUCCEEDED,
     ).forEach { state ->
       assertTrue(
-        NanoflowWidgetTargetedRefresh.shouldHonorBootstrapExclusion(state),
+        NanoflowWidgetTargetedRefresh.shouldHonorBootstrapExclusion(state, settled = true),
         "$state must keep the exclusion",
       )
     }
+    assertFalse(
+      NanoflowWidgetTargetedRefresh.shouldHonorBootstrapExclusion(WorkInfo.State.SUCCEEDED, settled = false),
+      "a successful WorkInfo without durable settlement must fall back to a global refresh",
+    )
     listOf(WorkInfo.State.FAILED, WorkInfo.State.CANCELLED).forEach { state ->
       assertFalse(
         NanoflowWidgetTargetedRefresh.shouldHonorBootstrapExclusion(state),
@@ -292,6 +337,67 @@ class NanoflowWidgetTargetedRefreshTest {
       )
     }
     assertFalse(NanoflowWidgetTargetedRefresh.shouldHonorBootstrapExclusion(null))
+  }
+
+  @Test
+  fun `settlement quality distinguishes authoritative and degraded fallback`() {
+    assertEquals(
+      NanoflowWidgetTargetSettlementQuality.AUTHORITATIVE,
+      NanoflowWidgetTargetedRefresh.targetSettlementQuality(
+        WidgetSummaryResponse(sourceState = "cloud-confirmed", trustState = "verified"),
+      ),
+    )
+    assertEquals(
+      NanoflowWidgetTargetSettlementQuality.DEGRADED,
+      NanoflowWidgetTargetedRefresh.targetSettlementQuality(
+        WidgetSummaryResponse(sourceState = "cache-only", trustState = "provisional"),
+      ),
+    )
+    assertEquals(
+      NanoflowWidgetTargetSettlementQuality.DEGRADED,
+      NanoflowWidgetTargetedRefresh.targetSettlementQuality(null),
+    )
+  }
+
+  @Test
+  fun `degraded settlement cannot clear the pending bootstrap marker`() = runBlocking {
+    val secure = context.getSharedPreferences("targeted-refresh-settlement", Context.MODE_PRIVATE)
+    secure.edit().clear().commit()
+    val store = NanoflowWidgetStore(context, secure)
+    try {
+      store.seedWidgetBinding(
+        WidgetBootstrapPayload(
+          widgetToken = "settlement-token",
+          installationId = "settlement-installation",
+          deviceId = "settlement-device",
+          supabaseUrl = testWidgetSupabaseUrl(),
+          bindingGeneration = 8,
+          expiresAt = "2035-01-01T00:00:00Z",
+          bootstrapNonce = "settlement-nonce",
+          instanceId = "settlement-instance",
+          hostInstanceId = "330",
+        ),
+        acceptedPushToken = null,
+      )
+      val workId = UUID.randomUUID()
+      val settlementStore = NanoflowWidgetTargetSettlementStore(context)
+      settlementStore.record(330, 8, workId, NanoflowWidgetTargetSettlementQuality.DEGRADED)
+      val inputData = Data.Builder()
+        .putInt(NanoflowWidgetTargetedRefresh.TARGET_APP_WIDGET_ID_KEY, 330)
+        .putInt(NanoflowWidgetTargetedRefresh.PENDING_REFRESH_GENERATION_KEY, 8)
+        .putString(NanoflowWidgetTargetedRefresh.TARGET_WORK_ID_KEY, workId.toString())
+        .build()
+
+      clearCompletedPendingBootstrapRefresh(context, inputData)
+      assertEquals(1, NanoflowWidgetPendingBootstrapRefreshStore(context).readAll().size)
+
+      settlementStore.record(330, 8, workId, NanoflowWidgetTargetSettlementQuality.AUTHORITATIVE)
+      clearCompletedPendingBootstrapRefresh(context, inputData)
+      assertTrue(NanoflowWidgetPendingBootstrapRefreshStore(context).readAll().isEmpty())
+    } finally {
+      store.clearBindingState()
+      secure.edit().clear().commit()
+    }
   }
 
   @Test
@@ -389,13 +495,30 @@ class NanoflowWidgetTargetedRefreshTest {
   ): WorkInfo.State? {
     val deadline = System.currentTimeMillis() + 2_000L
     var state = manager.getWorkInfoById(targetedWorkId).get(5, TimeUnit.SECONDS)?.state
-    while (!NanoflowWidgetTargetedRefresh.shouldHonorBootstrapExclusion(state) &&
+    while (!NanoflowWidgetTargetedRefresh.shouldHonorBootstrapExclusion(state, settled = true) &&
       System.currentTimeMillis() < deadline
     ) {
       Thread.sleep(25L)
       state = manager.getWorkInfoById(targetedWorkId).get(5, TimeUnit.SECONDS)?.state
     }
     return state
+  }
+
+  private class FakeRefreshWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
+    override fun doWork(): Result = Result.success()
+  }
+
+  private class FakeRefreshWorkerFactory : WorkerFactory() {
+    override fun createWorker(
+      appContext: Context,
+      workerClassName: String,
+      workerParameters: WorkerParameters,
+    ): ListenableWorker? =
+      if (workerClassName == NanoflowWidgetRefreshWorker::class.java.name) {
+        FakeRefreshWorker(appContext, workerParameters)
+      } else {
+        null
+      }
   }
 
   private class HoldingExecutor : Executor {

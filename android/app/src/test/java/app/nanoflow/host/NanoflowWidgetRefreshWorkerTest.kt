@@ -402,6 +402,7 @@ class NanoflowWidgetRefreshWorkerTest {
       render = { ticket ->
         events += "mutation-${ticket.appWidgetId}"
         ticket.commitIfCurrent { events += "apply-${ticket.appWidgetId}" }
+        true
       },
       ensureToken = { events += "token-maintenance" },
       reportFailure = { stage, _ -> events += "report-$stage" },
@@ -452,7 +453,7 @@ class NanoflowWidgetRefreshWorkerTest {
         events += "refresh"
         throw CancellationException("replaced")
       },
-      render = { events += "render" },
+      render = { events += "render"; true },
       ensureToken = { events += "token" },
       reportFailure = { stage, _ -> events += "report-$stage" },
     )
@@ -478,7 +479,7 @@ class NanoflowWidgetRefreshWorkerTest {
     val tokenEvents = mutableListOf<String>()
     val cancellingToken = NanoflowWidgetRefreshOrchestrator(
       refresh = { tokenEvents += "refresh"; flowOf(ticket) },
-      render = { tokenEvents += "render" },
+      render = { tokenEvents += "render"; true },
       ensureToken = { tokenEvents += "token"; throw CancellationException("token") },
       reportFailure = { stage, _ -> tokenEvents += "report-$stage" },
     )
@@ -491,7 +492,7 @@ class NanoflowWidgetRefreshWorkerTest {
     val events = mutableListOf<String>()
     val failedToken = NanoflowWidgetRefreshOrchestrator(
       refresh = { events += "refresh"; emptyFlow() },
-      render = { events += "render" },
+      render = { events += "render"; true },
       ensureToken = { events += "token"; error("fcm token unavailable") },
       reportFailure = { stage, _ -> events += "report-$stage" },
     )
@@ -505,13 +506,29 @@ class NanoflowWidgetRefreshWorkerTest {
     val events = mutableListOf<String>()
     val failedToken = NanoflowWidgetRefreshOrchestrator(
       refresh = { events += "refresh"; emptyFlow() },
-      render = { events += "render" },
+      render = { events += "render"; true },
       ensureToken = { events += "token"; error("fcm token unavailable") },
       reportFailure = { stage, _ -> events += "report-$stage"; error("telemetry") },
     )
 
     assertEquals(NanoflowWidgetRefreshOutcome.RETRY, failedToken.run())
     assertEquals(listOf("refresh", "token", "report-token"), events)
+  }
+
+  @Test
+  fun `unsettled render returns retry and keeps the target marker`() = runBlocking {
+    val registry = NanoflowWidgetAuthoritativeRefreshAttemptRegistry()
+    val ticket = registry.issue(null, bindingEpoch = 3, appWidgetId = 42)
+    val events = mutableListOf<String>()
+    val orchestrator = NanoflowWidgetRefreshOrchestrator(
+      refresh = { events += "refresh"; flowOf(ticket) },
+      render = { events += "render"; false },
+      ensureToken = { events += "token" },
+      reportFailure = { stage, _ -> events += "report-$stage" },
+    )
+
+    assertEquals(NanoflowWidgetRefreshOutcome.RETRY, orchestrator.run())
+    assertEquals(listOf("refresh", "render", "token"), events)
   }
 
   @Test
@@ -528,7 +545,7 @@ class NanoflowWidgetRefreshWorkerTest {
           error("second fetch failed")
         }
       },
-      render = { ticket -> events += "render-${ticket.appWidgetId}" },
+      render = { ticket -> events += "render-${ticket.appWidgetId}"; true },
       ensureToken = { events += "token" },
       reportFailure = { stage, _ -> events += "report-$stage" },
     )
@@ -542,7 +559,7 @@ class NanoflowWidgetRefreshWorkerTest {
     val events = mutableListOf<String>()
     val failedRefresh = NanoflowWidgetRefreshOrchestrator(
       refresh = { events += "refresh"; error("offline") },
-      render = { events += "render" },
+      render = { events += "render"; true },
       ensureToken = { events += "token" },
       reportFailure = { stage, _ -> events += "report-$stage"; error("telemetry") },
     )

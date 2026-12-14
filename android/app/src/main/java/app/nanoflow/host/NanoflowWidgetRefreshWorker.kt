@@ -191,16 +191,15 @@ class NanoflowWidgetRefreshWorker(
           appWidgetId = ticket.appWidgetId,
           partialUpdate = true,
           authoritativeTicket = ticket,
-          afterApply = {
-            NanoflowWidgetReceiver.notifyActionListsDataChanged(appWidgetManager, ticket.appWidgetId)
-          },
+          afterApply = { NanoflowWidgetReceiver.notifyActionListsDataChanged(appWidgetManager, ticket.appWidgetId) },
         )
-        if (applied) ticket.commitIfCurrent {
-          NanoflowWidgetTelemetry.info(
-            "widget_refresh_succeeded",
-            mapOf("reason" to reason, "appWidgetId" to ticket.appWidgetId),
-          )
+        if (applied) {
+          NanoflowWidgetTargetedRefresh.recordTargetSettlement(applicationContext, inputData, ticket)
+          ticket.commitIfCurrent {
+            NanoflowWidgetTelemetry.info("widget_refresh_succeeded", mapOf("reason" to reason, "appWidgetId" to ticket.appWidgetId))
+          }
         }
+        applied
       },
       ensureToken = { ensureFcmTokenPersisted(applicationContext) },
       reportFailure = { stage, error ->
