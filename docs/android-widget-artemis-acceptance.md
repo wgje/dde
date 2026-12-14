@@ -502,3 +502,31 @@ ARTEMIS Pro 轨迹 `7f00fd4c-3454-46e4-ad3d-0540e69fad00` 识别了组件，但�
 - v2 仍为 IndexedDB unsupported2、localStorage owner1。当前恢复标签页 fence 双存储可读、local/session 均 missing，coverage.state=clear。sessionStorage 是标签页作用域，该结果只描述恢复页上下文，不能证明旧业务标签页没有 fence；旧标签页未被刷新、关闭或覆盖。
 
 - Root 再以设备端 sha256sum 核对上述两个 Download 文件，均与本地 SHA256 一致。P1 后续候选只增加 owner-scoped path/type/count 诊断和有界扫描；本地 focused3files56tests、contracts157files1544tests、typecheck、静态恢复页构建均通过；ESLint0errors/4长度或复杂度warnings。未改变队列原记录和写入协议，设备上两条记录的具体类型仍待候选部署后读取。
+
+
+### 2026-12-15 P1 发布及续验边界
+
+- PR137 的59项raw/entry/full-recovery聚焦测试、typecheck与三项CI通过；合并main53cc3ee15b73ab4b386c223bb8b4697d7f8bf800。Cloudflare production126f013e-4da3-48b9-91ea-8df4ddfa5bc8全部stage success、API commit一致。本地分支7e065f22与main文件树相同；工作区无未提交业务改动。
+- 正常入队的六个顶层optional undefined路径有显式normalizedOptionalUndefinedPaths说明；数组/任意data路径仍unsupported。此修复是源码可达问题，不能据此认定平板原有2条unsupported就是这六种字段。续验静态恢复页当次返回已存会话失效，未再次导出、未续期或改登录状态。
+- 主空间桌面6个正式卡片仍显示Widget尚未连接。单次329导航出现Chrome离站确认，Root取消；未点击已读/完成或清站点数据。新原生owner状态为OWNER_CONTEXT_PENDING、无activeOwner，binding mirror仍EMPTY。只读数据库当前bootstrap_receipts=0、rotate_receipts=0；5个未撤销且未过期设备不能证明当前平板绑定通过。
+- Pro944c32ee观察完成（7检查通过、stderr未生成），但报告把账号控件/旧云端文案判定为AUTHENTICATED、把Launcher挂载判定为业务绑定的语义过强。Root撤回这两个外推：当前服务器会话UNKNOWN，系统AppWidget已挂载不等于Native owner/business ACTIVE。原页面任务内容保持不变；已检查trace、notes/output.md。
+- 旧CustomTab Intent仅为历史页面地址，取消beforeunload后仍显示该地址，不能据此断言新Native launch缺ticket；后续按启动尝试和回调回执分段定位。最近日志没有观察到NanoFlow事件也不能证明没有调用。
+
+- Pro1141eef3进一步确认账号设置节点clickable但bounds=[0,1992][685,1992]（zero height），被旧Gate模态层挡住，不具备可验证触摸区；只取消一次离站确认，账号按钮未盲点。该观察notes已保存、trace已核对，任务在无后续动作但迟迟未退出后由Root停止为cancelled；stderr未生成。不可把内部milestone勾选当完整业务验收。
+- 当前只读数据库完整性：missing/cross-project/self parent、live task under deleted project、missing/cross-project/deleted connection endpoint、live connection under deleted project、null task content、public table RLS disabled均0；bounded祖先遍历cycle0、depth>100为0、maxdepth7。仅为当次快照约束检查，未执行任何生产数据库写入，也不证明每条写入并发路径全部正确。
+
+### 2026-12-15 ADB 直接读取复核
+
+- 用户询问是否可直接通过 ADB 读取诊断文件；Root 已直接枚举主空间 Download 并再次 pull 最新已有 v2 JSON。设备 a472af56 在线；设备 sha256sum 与本机 Get-FileHash 均为 CA3D37F2CAC94D229F50F8AEEEF2AA008293246526360141CCBEFFA5CD811B23，5667 bytes。复核副本 D:/Tools/artemis-local/adb-direct-readback-20261215/formal-retry-raw-v2-adb-verified-20261215.json。没有新导出文件。
+- 旧 v2 仍只表明 IDB unsupported2、localStorage owner1；未包含可确定两条 IDB 原记录字段类型的 path/type 证据。设备原记录类型 UNKNOWN，不据源码可出现类型推断设备根因。恢复页 sessionStorage missing 不能外推旧业务标签页 fence。
+- Root 实测 run-as com.android.chrome 返回 package not debuggable；run-as app.nanoflow.twa 成功。ADB 可读共享导出和可调试原生包自身诊断，但该路径不能直接读取稳定版 Chrome 私有 IndexedDB。未 root、未复制浏览器 profile、未清任何数据。
+- ARTEMIS required5/5 ready，helper6/protocol2已启用，FFmpeg/scrcpy ready，active/queued0。当前 logcat 有界2500行未匹配4类既有 widget launch 事件；这是未观察到，不能推出调用次数为0。
+- typed malformed-item 补丁初版 focused101、typecheck、ESLint0errors/9warnings通过；独立审查发现 non-record 行仍普通Error的遗漏，正在补齐。其他 JSON-shape/owner-first 建议仍需真实失败用例核实，本轮不把静态建议视为设备根因，也不改变存储或猜测归一化原数据。
+### 2026-12-15 新诊断直接读回：嵌套缺省字段已定位
+
+- Pro c4906471 在普通 Chrome 新tab正常启动同origin应用，旧TWA保留。新tab仍呈现Gate且无可见登录入口；不能从缓存页面推出认证成功。该任务观察结束后迟迟未终止，Root于约223秒停止为cancelled；trace及notes已读，stderr未生成。notes把Gate判为“普通业务卡片、未挡入口”的结论不成立，Root不采纳；只采纳新tab存在、Gate仍在、未见登录入口等观察。
+- Root切回已打开的静态恢复tab，仅刷新该静态页一次，认证读回“已确认”；随后点击“导出原始证据”一次，生成Download/nanoflow-retry-queue-raw-evidence-2026-12-14T21-43-53.json。ADB直接pull为D:/Tools/artemis-local/adb-direct-readback-20261215/formal-retry-raw-v3-shape-20261215.json，11770 bytes，设备/PC SHA256均8D60E4E87EB9FD2D9BDF1804B529123FB163EEFCC63223FB5C54CC7298C76D93。v3仅表示本轮文件序号，内部schema仍2。此结果说明静态页当次owner校验成功，不能替代Native业务ACTIVE或完整同步通过。
+- 新文件：IDB item2/owner1/unsupported1、localStorage item1/owner1/unsupported0；ownerScoped=true、bothSourcesRead=false，restorable=false、selection=none。unsupportedShape为13处undefined且未截断：$.data.deletedAt，以及$.data.tasks[0..2]各自deletedAt/dueDate/parkingMeta/priority。顶层lastFailure/projectId/taskDeleteBaseUpdatedAtMap/writeIntent已列入normalizedOptionalUndefinedPaths。设备原记录类型从UNKNOWN推进为上述13处精确缺省字段证据；不涉及猜测Date/cycle/BigInt。
+- 下一补丁只审查已知可选对象字段的JSON缺省投影与显式路径标注，不修改原IDB，不放开数组undefined或任意未知字段，不把诊断包变成可恢复包。
+- 精确白名单候选已完成：frame kind按实际对象层级传递，project.data仅deletedAt、project.data.tasks元素对象及task.data仅deletedAt/dueDate/parkingMeta/priority允许JSON缺省；不解析path字符串授权，数组元素本身undefined仍unsupported。normalizedOptionalUndefinedPaths仍string[]，原队列未写回。focused3files108tests、typecheck、ESLint0errors/11复杂度或长度warnings通过；contracts首轮被context7文档联动门禁阻断，文档补齐中，候选尚未发布。
+- 独立审查实际fixture确认两个后续缺口（不是本机13字段的直接根因）：完整包对cycle/BigInt仍产生未分类TypeError，raw出口不可达；明确foreign malformed行在owner过滤前校验，会阻断本owner完整包。临时fixture9tests通过并已删除；后续修复应保留既有JSON契约，unknown owner继续fail-closed，不能静默丢弃证据。本轮尚未修复D3/D4，禁止宣称全链闭环。

@@ -49,7 +49,9 @@ import {
   RETRY_QUEUE_EXPORT_DIVERGENCE_CODE,
   RETRY_QUEUE_FENCE_UNREADABLE_CODE,
   RETRY_QUEUE_FENCE_UNRESOLVED_CODE,
+  RETRY_QUEUE_ITEM_INVALID_CODE,
   createRetryQueueRawInspectError,
+  type RetryQueueRawInspectField,
 } from './retry-queue-raw-evidence';
 
 const DOCK_SNAPSHOT_IDB_DB_NAME = 'keyval-store';
@@ -712,7 +714,7 @@ function parseRetryQueueLocalStorageItems(raw: string | null): UnknownRecord[] {
     throw new Error('RetryQueue localStorage has invalid shape');
   }
   if (items.some(item => !isUnknownRecord(item))) {
-    throw new Error('RetryQueue localStorage contains invalid item(s)');
+    throw createRetryQueueRawInspectError(RETRY_QUEUE_ITEM_INVALID_CODE, 'item');
   }
   return items as UnknownRecord[];
 }
@@ -862,7 +864,7 @@ function appendRetryQueueExportItems(
 ): void {
   for (const item of items) {
     if (!isUnknownRecord(item)) {
-      throw new Error(`RetryQueue ${source} contains invalid item(s)`);
+      throw createRetryQueueRawInspectError(RETRY_QUEUE_ITEM_INVALID_CODE, 'item');
     }
     const identity = readRetryQueueExportIdentity(item, source);
     const idMatch = byId.get(identity.id);
@@ -894,25 +896,33 @@ function appendRetryQueueExportItems(
   }
 }
 
+/**
+ * Malformed legacy rows are classified with a typed code and field name only.
+ * The invalid value itself never enters the message, so a complete-package
+ * failure can reach the raw-inspect exit without logging queue payloads.
+ */
 function readRetryQueueExportIdentity(
   item: UnknownRecord,
-  source: RetryQueueExportSource,
+  _source: RetryQueueExportSource,
 ): RetryQueueExportIdentity {
-  const id = requireRetryQueueString(item, 'id', source);
-  const operationId = requireRetryQueueString(item, 'operationId', source);
-  const ownerUserId = requireRetryQueueString(item, 'sourceUserId', source);
-  const type = requireRetryQueueString(item, 'type', source);
-  requireRetryQueueString(item, 'operation', source);
+  const id = requireRetryQueueString(item, 'id');
+  const operationId = requireRetryQueueString(item, 'operationId');
+  const ownerUserId = requireRetryQueueString(item, 'sourceUserId');
+  const type = requireRetryQueueString(item, 'type');
+  requireRetryQueueString(item, 'operation');
   const data = item['data'];
   if (!isUnknownRecord(data)) {
-    throw new Error(`RetryQueue ${source} item ${id} has invalid data`);
+    throw createRetryQueueRawInspectError(RETRY_QUEUE_ITEM_INVALID_CODE, 'data');
   }
-  const entityId = requireRetryQueueString(data, 'id', source, `item ${id} data`);
+  const entityId = nonEmptyString(data['id']);
+  if (!entityId) {
+    throw createRetryQueueRawInspectError(RETRY_QUEUE_ITEM_INVALID_CODE, 'data');
+  }
   if (!Number.isInteger(item['retryCount']) || (item['retryCount'] as number) < 0) {
-    throw new Error(`RetryQueue ${source} item ${id} has invalid retryCount`);
+    throw createRetryQueueRawInspectError(RETRY_QUEUE_ITEM_INVALID_CODE, 'retryCount');
   }
   if (typeof item['createdAt'] !== 'number' || !Number.isFinite(item['createdAt'])) {
-    throw new Error(`RetryQueue ${source} item ${id} has invalid createdAt`);
+    throw createRetryQueueRawInspectError(RETRY_QUEUE_ITEM_INVALID_CODE, 'createdAt');
   }
   return {
     id,
@@ -924,13 +934,11 @@ function readRetryQueueExportIdentity(
 
 function requireRetryQueueString(
   item: UnknownRecord,
-  field: string,
-  source: RetryQueueExportSource,
-  label = 'item',
+  field: Extract<RetryQueueRawInspectField, 'id' | 'operationId' | 'sourceUserId' | 'type' | 'operation'>,
 ): string {
   const value = nonEmptyString(item[field]);
   if (!value) {
-    throw new Error(`RetryQueue ${source} ${label} requires non-empty ${field}`);
+    throw createRetryQueueRawInspectError(RETRY_QUEUE_ITEM_INVALID_CODE, field);
   }
   return value;
 }

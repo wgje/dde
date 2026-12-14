@@ -10,6 +10,9 @@ import {
   RETRY_QUEUE_EXPORT_DIVERGENCE_CODE,
   RETRY_QUEUE_FENCE_UNREADABLE_CODE,
   RETRY_QUEUE_FENCE_UNRESOLVED_CODE,
+  RETRY_QUEUE_ITEM_INVALID_CODE,
+  isRetryQueueRawInspectError,
+  retryQueueRawInspectReasonOf,
 } from './retry-queue-raw-evidence';
 import { seedStore } from './disaster-backup.service.spec-helpers';
 import { createOfflineCommandStore } from './sync/offline-command-store';
@@ -1154,4 +1157,73 @@ describe('DisasterBackupLocalStateReader', () => {
     expect(serialized).not.toContain('foreign raw');
     expect(serialized).not.toContain('user-2');
   });
+
+  it('classifies malformed legacy RetryQueue rows as typed raw-inspect errors without payload detail', async () => {
+    localStorage.setItem('nanoflow.retry-queue', JSON.stringify([
+      {
+        id: 'retry-bad-row',
+        operationId: 'operation-retry-bad',
+        sourceUserId: 'user-1',
+        type: 'task',
+        operation: 'upsert',
+        data: { id: 'task-bad-row', content: 'kept out of the message' },
+        projectId: 'project-1',
+        retryCount: 0,
+        createdAt: 'not-a-number',
+      },
+    ]));
+
+    const error = await createReader()
+      .readLocalState('user-1', new Set(['project-1']))
+      .then(() => null, (rejected: unknown) => rejected);
+
+    expect(isRetryQueueRawInspectError(error)).toBe(true);
+    expect((error as { code?: string }).code).toBe(RETRY_QUEUE_ITEM_INVALID_CODE);
+    expect(retryQueueRawInspectReasonOf(error)).toBe('retry-queue-item-invalid');
+    expect((error as { field?: string }).field).toBe('createdAt');
+    expect((error as Error).message).toBe('RetryQueue item is not restorable: createdAt');
+    expect((error as Error).message).not.toContain('retry-bad-row');
+    expect((error as Error).message).not.toContain('not-a-number');
+  });
+
+
+  it('classifies a non-record IndexedDB RetryQueue row as a typed raw-inspect error', async () => {
+    await seedStore(
+      'nanoflow-retry-queue',
+      2,
+      db => {
+        if (db.objectStoreNames.contains('offline_mutation_queue')) {
+          db.deleteObjectStore('offline_mutation_queue');
+        }
+        db.createObjectStore('offline_mutation_queue');
+      },
+      db => new Promise<void>((resolve, reject) => {
+        const tx = db.transaction('offline_mutation_queue', 'readwrite');
+        tx.objectStore('offline_mutation_queue').put(42, 'non-record-key');
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      }),
+    );
+
+    const error = await createReader()
+      .readLocalState('user-1', new Set(['project-1']))
+      .then(() => null, (rejected: unknown) => rejected);
+
+    expect(isRetryQueueRawInspectError(error)).toBe(true);
+    expect((error as { code?: string }).code).toBe(RETRY_QUEUE_ITEM_INVALID_CODE);
+    expect((error as { field?: string }).field).toBe('item');
+    expect((error as Error).message).toBe('RetryQueue item is not restorable: item');
+  });
+
+  it('classifies a non-record localStorage RetryQueue row as a typed raw-inspect error', async () => {
+    localStorage.setItem('nanoflow.retry-queue', JSON.stringify([42]));
+
+    const error = await createReader()
+      .readLocalState('user-1', new Set(['project-1']))
+      .then(() => null, (rejected: unknown) => rejected);
+
+    expect(isRetryQueueRawInspectError(error)).toBe(true);
+    expect((error as { field?: string }).field).toBe('item');
+  });
+
 });
