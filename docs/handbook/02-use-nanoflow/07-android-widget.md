@@ -2,7 +2,7 @@
 title: Android 小组件
 status: canonical
 audience: user, operator
-last_verified: 2026-11-01
+last_verified: 2026-12-14
 category: use-nanoflow
 source_paths:
   - README.md
@@ -11,6 +11,8 @@ source_paths:
   - android/app/src/main/res/values/strings.xml
   - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetReceiver.kt
   - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetRefreshWorker.kt
+  - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetFocusReplayWorker.kt
+  - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetDurableReplayCoordinator.kt
   - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetGateReplayWorker.kt
   - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetRepository.kt
   - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetActionActivity.kt
@@ -107,6 +109,12 @@ NanoFlow 当前只保留 Android 手机端小组件路径。它适合在桌面�
 已绑定的小组件可以在断网时处理缓存中的 Gate 条目。点一次「已读」或「完成」后，桌面会先更新该条目。网络恢复后，Android 会在后台重试原操作，无需重新点按。桌面变化早于云端确认，其他设备会在同步后看到结果。
 
 如果系统暂停后台任务，恢复网络后同步可能需要一些时间。若提示「操作未同步，请打开应用检查」，先打开 NanoFlow 核对当前账号和条目状态，再决定是否操作。
+
+### Focus 离线操作
+
+断网时点按 Focus 的「完成」、预设等待或副任务切换，桌面会先持久化这次操作并按本地状态反馈。网络恢复后，小组件会在后台自动补传原操作，不需要重新点按；每次补传沿用同一个操作标识，服务端确认不会因为重试产生第二次业务效果。
+
+补传只对原账号和原绑定 generation 生效。切换账号、解绑或重新绑定后，旧账号留下的 Focus 操作不会提交到新账号。若系统长期冻结后台任务或服务端连续拒绝，操作会保留为待核对状态，打开 NanoFlow 检查后再决定下一步；不要通过反复点按来猜测是否成功。
 
 ## 点按后会去哪里
 
