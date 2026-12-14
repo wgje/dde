@@ -84,7 +84,7 @@ function ddlParamTypes(sql: string, name: string): string[] {
 }
 
 describe('selected Widget hold release manifest', () => {
-  it('binds exactly the five reviewed source files in order', () => {
+  it('binds exactly the five reviewed source files in order at the historical source commit', () => {
     expect(manifest.format).toBe('NANOFLOW_SELECTED_RELEASE_V1');
     expect(manifest.releaseId).toBe('20261213-widget-hold');
     expect(manifest.targetProjectRef).toBe('fkhihclpghmmtbbywvoj');
@@ -93,11 +93,13 @@ describe('selected Widget hold release manifest', () => {
     expect(manifest.migrations.map(item => item.order)).toEqual([1, 2, 3, 4, 5]);
     expect(new Set(manifest.migrations.map(item => item.path)).size).toBe(5);
     expect(new Set(manifest.migrations.map(item => item.name)).size).toBe(5);
+    const sourceSha = manifest.sourceGitSha as string;
     for (const migration of manifest.migrations) {
       expect(migration.path).toBe(`supabase/migrations/${migration.version}_${migration.name}.sql`);
       expect(migration.sha256).toMatch(/^[A-F0-9]{64}$/);
-      expect(sha256(migration.path)).toBe(migration.sha256.toLowerCase());
-      const classification = guard.classifyMigration(readFileSync(path.join(root, migration.path), 'utf8'));
+      const historical = execFileSync('git', ['show', `${sourceSha}:${migration.path}`], { cwd: root });
+      expect(createHash('sha256').update(historical).digest('hex')).toBe(migration.sha256.toLowerCase());
+      const classification = guard.classifyMigration(historical.toString('utf8'));
       expect(classification.category).toBe(migration.transaction === 'explicit' ? 'explicit-transaction' : 'transaction-safe');
     }
   });
@@ -133,11 +135,12 @@ describe('selected Widget hold release manifest', () => {
     expect(ledger.canonicalRowsSha256).toBe(manifest.baseLedger.canonicalRowsSha256);
   });
 
-  it('declares only the five current migrations as pending without aliasing history', () => {
-    expect(aliases.pendingLocalMigrations).toHaveLength(5);
-    expect(aliases.pendingLocalMigrations?.map(item => ({ version: item.version, name: item.name }))).toEqual(
-      manifest.migrations.map(item => ({ version: item.version, name: item.name })),
-    );
+  it('declares the five release migrations plus the retention follow-up as pending without aliasing history', () => {
+    const expectedPending = [
+      ...manifest.migrations.map(item => ({ version: item.version, name: item.name })),
+      { version: '20261214090000', name: 'widget_receipt_retention' },
+    ];
+    expect(aliases.pendingLocalMigrations?.map(item => ({ version: item.version, name: item.name }))).toEqual(expectedPending);
     for (const pending of aliases.pendingLocalMigrations ?? []) expect(pending.reason.trim().length).toBeGreaterThan(0);
     expect(aliases.aliases).toHaveLength(79);
     expect(aliases.productionOnly).toHaveLength(1);

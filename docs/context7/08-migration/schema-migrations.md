@@ -2,7 +2,7 @@
 title: Schema Migrations
 status: canonical
 audience: ai-agent, maintainer, operator
-last_verified: 2026-12-13
+last_verified: 2026-12-14
 source_paths:
   - supabase/migrations/
   - src/models/
@@ -190,3 +190,16 @@ The migration gate moved from 98 to 90 unmatched sources and remains
 data/ACL equivalence or production proof. Do not re-run archived files on a new project.
 
 Evidence: [retired-index archive receipt](../../audits/2026-12-13-retired-index-archive-readback.json).
+## 2026-12-14 widget receipt retention
+
+`20261214090000_widget_receipt_retention.sql` installs the missing bootstrap receipt cron schedule and adds a bounded rotate receipt cleanup. Rotate receipts become eligible only after `binding_expires_at` plus a 30-day post-binding grace period; each invocation deletes at most the requested batch with `FOR UPDATE SKIP LOCKED`. The rotate cleanup function is postgres-owned, uses an empty search path, and has no `EXECUTE` grant for `anon`, `authenticated`, or `service_role`; the pre-existing bootstrap cleanup keeps its historical `service_role` grant, which is separately pinned by the behavior fixture.
+
+The migration adds the exact `(binding_expires_at, device_id, operation_id)` retention index. The prior rotate migration accepts either its original two indexes or those two plus this exact third index during replay; any other extra index still fails closed. Both named cron rows must be active, owned by `postgres`, and bound to `current_database()`.
+
+The migration fails closed with `WIDGET_RECEIPT_RETENTION_CRON_UNAVAILABLE` when `cron.job` is absent; it never reports a silent successful skip. Unschedule is scoped to the current database. Synthetic Supabase behavior covers the inclusive 30-day boundary, multi-batch deletion, invalid arguments, wrong cron owner/database, bootstrap historical ACL preservation, a `dblink`-held row proving `SKIP LOCKED`, repeated migration application, and exact index replay. This is synthetic and repository-source evidence only. The migration and cron jobs have not been applied to production by this change.
+
+### Retention prestate and rollback boundary
+
+Both `public.widget_bootstrap_receipts` and `public.widget_rotate_receipts` must be postgres-owned relational tables with RLS and FORCE RLS enabled, no policies, and no `anon`, `authenticated`, or `service_role` table privileges; the migration aborts with `WIDGET_RECEIPT_RETENTION_TABLE_AUTHORITY_DRIFT` otherwise. The bootstrap job is scheduled at `03:35` to avoid the existing `03:20` maintenance task; rotate remains at `03:25`.
+
+Before apply, capture the two named cron rows, both receipt-table RLS/ACL snapshots, rotate row counts and `binding_expires_at` bounds, the exact retention index definition, both cleanup function definitions/owners/ACLs, and ledger presence. The supported post-commit rollback only unschedules the two exact job names in `current_database()`; it retains the rotate function, index, table data, and unexpired receipts. It does not restore rows already removed by cleanup. A same-named pre-existing job and any exact schema prestate restoration require a separately approved forward repair based on the captured snapshot. See the operator handbook for the capture and unschedule SQL.

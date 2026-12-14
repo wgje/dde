@@ -3,9 +3,10 @@ import { createHash } from 'node:crypto';
 const reviewed = {
   owner: ['20261213020000_widget_register_owner_history_generation.sql', '35b6179a9c1a4d8d13e5046fecfdbf8cf54f4909608350b256688cef38902458'],
   release: ['20261213010000_attachment_restore_hold_release.sql', 'd4e0119981a2310a490bdf5b9793ddbb526be5386ffedcc27a9d44740e9f6edf'],
-  rotate: ['20261213030000_widget_rotate_receipts.sql', '3481011f15387f568c9fc67b09cb2c9cfdacd4bee9c3123457782190c9c637a2'],
+  rotate: ['20261213030000_widget_rotate_receipts.sql', '2be7ea3f3fe2d0d018f7156d8f5d1390243ce62c501ee085fcbb0cffd20df31a'],
   summary: ['20261213040000_widget_summary_dock_completion_filter.sql', '5b1f890859971b6893e59526be9d03b4875b6aa5a442d9721720282688e4e30d'],
   ticket: ['20261213050000_widget_bootstrap_tickets.sql', '2bbaaa01d17c00f8d2018756c8110a920fb6d2974c4f43166d57d9e62561ec68'],
+  retention: ['20261214090000_widget_receipt_retention.sql', '0f08875587a7c932201dae02285706a8f5d0eb150ec26be89e0b43d6501f0738'],
 } as const;
 function block(key: keyof typeof reviewed): string {
   const [name, hash] = reviewed[key];
@@ -17,9 +18,9 @@ export const reviewedOwnerHistoryGenerationFinalBlock = (): string => block('own
 export const reviewedAttachmentReleaseFinalBlock = (): string => block('release');
 
 export function stripReviewedMainAppendices(init: string): string {
-  const suffix = reviewedOwnerHistoryGenerationFinalBlock() + '\n\n' + reviewedAttachmentReleaseFinalBlock() + '\n\n' + block('rotate') + '\n\n' + block('summary') + '\n\n' + block('ticket') + '\n';
+  const suffix = reviewedOwnerHistoryGenerationFinalBlock() + '\n\n' + reviewedAttachmentReleaseFinalBlock() + '\n\n' + block('rotate') + '\n\n' + block('summary') + '\n\n' + block('ticket') + '\n\n' + block('retention') + '\n';
   if (!init.endsWith(suffix)) throw new Error('Unexpected reviewed main appendix bytes/order');
-  for (const marker of ['-- BEGIN 20261213020000_widget_register_owner_history_generation.sql\n', '-- BEGIN 20261213010000_attachment_restore_hold_release.sql\n', '-- BEGIN 20261213030000_widget_rotate_receipts.sql\n', '-- BEGIN 20261213040000_widget_summary_dock_completion_filter.sql\n', '-- BEGIN 20261213050000_widget_bootstrap_tickets.sql\n']) {
+  for (const marker of ['-- BEGIN 20261213020000_widget_register_owner_history_generation.sql\n', '-- BEGIN 20261213010000_attachment_restore_hold_release.sql\n', '-- BEGIN 20261213030000_widget_rotate_receipts.sql\n', '-- BEGIN 20261213040000_widget_summary_dock_completion_filter.sql\n', '-- BEGIN 20261213050000_widget_bootstrap_tickets.sql\n', '-- BEGIN 20261214090000_widget_receipt_retention.sql\n']) {
     if (init.split(marker).length !== 2) throw new Error('Duplicate reviewed main appendix');
   }
   let prefix = init.slice(0, -suffix.length);

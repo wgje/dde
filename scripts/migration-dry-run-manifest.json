@@ -270,7 +270,7 @@
     {
       "path": "supabase/migrations/20261213030000_widget_rotate_receipts.sql",
       "category": "explicit-transaction",
-      "reason": "Adds owner-scoped idempotent rotate receipts after owner-history activation in one transaction.",
+      "reason": "Adds owner-scoped idempotent rotate receipts after owner-history activation in one transaction and only permits the exact later retention index during replay.",
       "rollbackStrategy": "Rehearse exact SQL on a task-owned synthetic Supabase clone and preserve function, ACL, device, instance and receipt preimages. A pre-commit error rolls back; after COMMIT correct forward without deleting history or reminting instance identities.",
       "requiresDataSafetyExport": true
     },
@@ -279,6 +279,13 @@
       "category": "explicit-transaction",
       "reason": "Adds expiring single-use bootstrap tickets and fenced settlement after the owner-history and rotate protocol in one transaction.",
       "rollbackStrategy": "Rehearse exact SQL on a task-owned synthetic Supabase clone and preserve function, ACL, device, instance and receipt preimages. A pre-commit error rolls back; after COMMIT correct forward without deleting history or reminting instance identities.",
+      "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261214090000_widget_receipt_retention.sql",
+      "category": "explicit-transaction",
+      "reason": "Schedules the existing bootstrap receipt cleanup at an otherwise-unused maintenance minute and adds bounded, owner-only rotate receipt cleanup with fail-closed RLS/ACL preconditions and an exact retention index in one transaction.",
+      "rollbackStrategy": "Before apply, capture the two named cron rows, their database/user/schedule/command/active state, both receipt-table RLS/ACL snapshots, rotate row counts and binding_expires_at bounds, the exact retention index definition, the rotate cleanup function definition/owner/ACL, the bootstrap cleanup function definition/owner/ACL, and ledger presence; export receipt metadata or data only under the existing data-safety approval. Rehearse idempotent scheduling and bounded deletion on a task-owned synthetic Supabase clone. A pre-commit error rolls back. After commit, supported rollback only unschedules the two named jobs in current_database(); it deliberately retains the rotate function, retention index, table data, and unexpired receipts. It does not remove history or restore rows already deleted by cleanup. A true prestate schema removal or restoration of a same-named pre-existing job requires a separately approved forward repair using the captured snapshot.",
       "requiresDataSafetyExport": true
     }
   ]

@@ -188,7 +188,7 @@ BEGIN
     FROM pg_catalog.pg_class AS index_class
     JOIN pg_catalog.pg_index AS index_meta ON index_meta.indexrelid = index_class.oid
     WHERE index_meta.indrelid = v_table_oid AND index_class.relkind = 'i';
-    IF v_index_count <> 2
+    IF v_index_count NOT IN (2, 3)
       OR NOT EXISTS (
         SELECT 1 FROM pg_catalog.pg_index AS index_meta
         JOIN pg_catalog.pg_class AS index_class ON index_class.oid = index_meta.indexrelid
@@ -210,6 +210,30 @@ BEGIN
             JOIN pg_catalog.pg_attribute AS attribute_row
               ON attribute_row.attrelid = index_meta.indrelid AND attribute_row.attnum = key_row.attnum
           ) = ARRAY['device_id', 'user_id']::TEXT[]
+      )
+      OR (
+        v_index_count = 3 AND NOT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_index AS index_meta
+          JOIN pg_catalog.pg_class AS index_class ON index_class.oid = index_meta.indexrelid
+          JOIN pg_catalog.pg_class AS table_class ON table_class.oid = index_meta.indrelid
+          JOIN pg_catalog.pg_am AS access_method ON access_method.oid = index_class.relam
+          WHERE index_meta.indrelid = v_table_oid
+            AND index_class.relname = 'idx_widget_rotate_receipts_retention'
+            AND index_meta.indisunique = FALSE AND index_meta.indisvalid AND index_meta.indisready
+            AND index_meta.indislive AND index_meta.indisprimary = FALSE AND index_meta.indimmediate
+            AND index_meta.indpred IS NULL AND index_meta.indexprs IS NULL
+            AND index_meta.indnkeyatts = 3 AND index_meta.indnatts = 3
+            AND access_method.amname = 'btree'
+            AND pg_catalog.pg_get_userbyid(index_class.relowner) = pg_catalog.pg_get_userbyid(table_class.relowner)
+            AND pg_catalog.pg_get_indexdef(index_meta.indexrelid) =
+                'CREATE INDEX idx_widget_rotate_receipts_retention ON public.widget_rotate_receipts USING btree (binding_expires_at, device_id, operation_id)'
+            AND (
+              SELECT pg_catalog.array_agg(attribute_row.attname::TEXT ORDER BY key_row.ord)
+              FROM pg_catalog.unnest(index_meta.indkey) WITH ORDINALITY AS key_row(attnum, ord)
+              JOIN pg_catalog.pg_attribute AS attribute_row
+                ON attribute_row.attrelid = index_meta.indrelid AND attribute_row.attnum = key_row.attnum
+            ) = ARRAY['binding_expires_at', 'device_id', 'operation_id']::TEXT[]
+        )
       )
     THEN
       RAISE EXCEPTION 'WIDGET_ROTATE_RECEIPTS_INDEX_DRIFT' USING ERRCODE = 'P0001';
@@ -666,7 +690,7 @@ BEGIN
   SELECT count(*) INTO v_index_count FROM pg_catalog.pg_class AS index_class
   JOIN pg_catalog.pg_index AS index_meta ON index_meta.indexrelid = index_class.oid
   WHERE index_meta.indrelid = v_table_oid AND index_class.relkind = 'i';
-  IF v_index_count <> 2 OR NOT EXISTS (
+  IF v_index_count NOT IN (2, 3) OR NOT EXISTS (
     SELECT 1 FROM pg_catalog.pg_index AS index_meta
     JOIN pg_catalog.pg_class AS index_class ON index_class.oid = index_meta.indexrelid
     JOIN pg_catalog.pg_class AS table_class ON table_class.oid = index_meta.indrelid
@@ -685,6 +709,30 @@ BEGIN
         JOIN pg_catalog.pg_attribute AS attribute_row
           ON attribute_row.attrelid = index_meta.indrelid AND attribute_row.attnum = key_row.attnum
       ) = ARRAY['device_id', 'user_id']::TEXT[]
+  )
+  OR (
+    v_index_count = 3 AND NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_index AS index_meta
+      JOIN pg_catalog.pg_class AS index_class ON index_class.oid = index_meta.indexrelid
+      JOIN pg_catalog.pg_class AS table_class ON table_class.oid = index_meta.indrelid
+      JOIN pg_catalog.pg_am AS access_method ON access_method.oid = index_class.relam
+      WHERE index_meta.indrelid = v_table_oid
+        AND index_class.relname = 'idx_widget_rotate_receipts_retention'
+        AND index_meta.indisunique = FALSE AND index_meta.indisvalid AND index_meta.indisready
+        AND index_meta.indislive AND index_meta.indisprimary = FALSE AND index_meta.indimmediate
+        AND index_meta.indpred IS NULL AND index_meta.indexprs IS NULL
+        AND index_meta.indnkeyatts = 3 AND index_meta.indnatts = 3
+        AND access_method.amname = 'btree'
+        AND pg_catalog.pg_get_userbyid(index_class.relowner) = pg_catalog.pg_get_userbyid(table_class.relowner)
+        AND pg_catalog.pg_get_indexdef(index_meta.indexrelid) =
+            'CREATE INDEX idx_widget_rotate_receipts_retention ON public.widget_rotate_receipts USING btree (binding_expires_at, device_id, operation_id)'
+        AND (
+          SELECT pg_catalog.array_agg(attribute_row.attname::TEXT ORDER BY key_row.ord)
+          FROM pg_catalog.unnest(index_meta.indkey) WITH ORDINALITY AS key_row(attnum, ord)
+          JOIN pg_catalog.pg_attribute AS attribute_row
+            ON attribute_row.attrelid = index_meta.indrelid AND attribute_row.attnum = key_row.attnum
+        ) = ARRAY['binding_expires_at', 'device_id', 'operation_id']::TEXT[]
+    )
   ) THEN
     RAISE EXCEPTION 'WIDGET_ROTATE_RECEIPTS_POST_INDEX_DRIFT' USING ERRCODE = 'P0001';
   END IF;
