@@ -142,7 +142,11 @@ owner. It never normalizes unsupported values, modifies a queue, chooses a sourc
 or makes a package restorable. `ownerItemCount` counts successfully projected
 rows; `unsupportedItemCount` now counts only this owner's rows that could not be
 projected. Foreign and unknown-owner rows are counted separately before payload
-traversal, with no payload paths or identities emitted.
+traversal, with no payload paths or identities emitted. The normal queue contract's
+known top-level optional fields may be own `undefined` values; those paths are
+listed in `normalizedOptionalUndefinedPaths` because JSON download omits them.
+Undefined values anywhere else, including task payloads and arrays, remain
+unsupported so the raw inspection cannot silently change JSON meaning.
 
 The owner-row validator and diagnostic collector share one iterative scan, capped
 at 5000 visited nodes, depth 100, 50 reasons and 1024 characters per path. A budget

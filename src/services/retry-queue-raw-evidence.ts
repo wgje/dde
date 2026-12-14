@@ -136,6 +136,8 @@ export interface RetryQueueRawSourceEvidence {
   rawTextIncluded: false;
   /** Owner-scoped shape diagnostic for unsupported rows; never contains values or identities. */
   unsupportedShape?: RetryQueueRawUnsupportedShape;
+  /** Paths where the normal queue contract stores optional own `undefined` fields. */
+  normalizedOptionalUndefinedPaths?: string[];
 }
 
 export type RetryQueueRawFenceReadStatus = 'parsed' | 'missing' | 'malformed' | 'read-error';
@@ -470,6 +472,7 @@ const MAX_UNSUPPORTED_PATH_LENGTH = 1_024;
 interface UnsupportedScanResult {
   safe: boolean;
   shape: RetryQueueRawUnsupportedShape;
+  normalizedOptionalUndefinedPaths: string[];
 }
 
 interface UnsupportedShapeAccumulator {
@@ -524,6 +527,7 @@ function scanOwnerRow(row: Record<string, unknown>): UnsupportedScanResult {
   const reasons = new Map<string, RetryQueueRawUnsupportedReason>();
   let truncatedBy: RetryQueueRawUnsupportedShape['truncatedBy'] = null;
   let safe = true;
+  const normalizedOptionalUndefinedPaths = new Set<string>();
   let nodes = 1;
   const active = new WeakSet<object>();
   const visited = new WeakSet<object>();
@@ -592,6 +596,10 @@ function scanOwnerRow(row: Record<string, unknown>): UnsupportedScanResult {
       truncatedBy ??= 'path-length';
       continue;
     }
+    if (child === undefined && isOptionalQueueFieldPath(childPath)) {
+      normalizedOptionalUndefinedPaths.add(childPath);
+      continue;
+    }
     const unsupportedType = classifyUnsupportedValue(child);
     if (unsupportedType) {
       record(childPath, unsupportedType);
@@ -625,6 +633,7 @@ function scanOwnerRow(row: Record<string, unknown>): UnsupportedScanResult {
       truncated: truncatedBy !== null,
       truncatedBy,
     },
+    normalizedOptionalUndefinedPaths: Array.from(normalizedOptionalUndefinedPaths).sort(),
   };
 }
 
@@ -642,6 +651,15 @@ function* childEntries(
       yield [key, value[key]];
     }
   }
+}
+
+function isOptionalQueueFieldPath(path: string): boolean {
+  return path === '$.projectId'
+    || path === '$.taskIdsToDelete'
+    || path === '$.taskDeleteBaseUpdatedAtMap'
+    || path === '$.writeIntent'
+    || path === '$.lastFailure'
+    || path === '$.actionQueueSupersessions';
 }
 
 function classifyUnsupportedValue(value: unknown): RetryQueueRawUnsupportedValueType | null {
@@ -677,6 +695,7 @@ function classifySource(
   let unknownOwnerItemCount = 0;
   let unsupportedItemCount = 0;
   const shapeAccumulator = createUnsupportedShapeAccumulator();
+  const normalizedOptionalUndefinedPaths = new Set<string>();
   for (const row of rows) {
     if (!isRecord(row)) {
       unknownOwnerItemCount += 1;
@@ -685,6 +704,9 @@ function classifySource(
     const itemOwner = row['sourceUserId'];
     if (itemOwner === ownerUserId) {
       const scan = scanOwnerRow(row);
+      for (const path of scan.normalizedOptionalUndefinedPaths) {
+        normalizedOptionalUndefinedPaths.add(path);
+      }
       if (!scan.safe) {
         unsupportedItemCount += 1;
         addUnsupportedShape(shapeAccumulator, scan.shape);
@@ -715,6 +737,7 @@ function classifySource(
     unsupportedItemCount,
     rawTextIncluded: false,
     unsupportedShape: finishUnsupportedShape(shapeAccumulator),
+    normalizedOptionalUndefinedPaths: Array.from(normalizedOptionalUndefinedPaths).sort(),
   };
 }
 
@@ -734,6 +757,7 @@ function emptySource(
     unsupportedItemCount: 0,
     rawTextIncluded: false,
     unsupportedShape: emptyUnsupportedShape(),
+    normalizedOptionalUndefinedPaths: [],
   };
 }
 

@@ -149,6 +149,64 @@ describe('RetryQueueRawEvidence', () => {
     expect(serialized).not.toContain('foreignSecret');
     expect(serialized).not.toContain('must-not-leak');
   });
+  it('treats optional undefined fields as JSON-compatible absence', async () => {
+    const row = item('undefined-optional', 'abababab-abab-4aba-8aba-abababababab') as Record<string, unknown>;
+    row.projectId = undefined;
+    row.writeIntent = undefined;
+    row.lastFailure = undefined;
+    await seedIndexedDb([row as unknown as ReturnType<typeof item>]);
+    const before = await readIndexedDbItems();
+
+    const evidence = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+
+    expect(await readIndexedDbItems()).toEqual(before);
+    expect(evidence.sources.indexedDB.unsupportedItemCount).toBe(0);
+    expect(evidence.sources.indexedDB.ownerItemCount).toBe(1);
+    expect(evidence.sources.indexedDB.items[0]).toMatchObject({
+      projectId: undefined,
+      writeIntent: undefined,
+      lastFailure: undefined,
+    });
+    expect(evidence.sources.indexedDB.unsupportedShape?.reasons).toEqual([]);
+    expect(evidence.sources.indexedDB.normalizedOptionalUndefinedPaths).toEqual([
+      '$.lastFailure', '$.projectId', '$.writeIntent',
+    ]);
+    const downloaded = JSON.parse(JSON.stringify(evidence));
+    expect(downloaded.sources.indexedDB.normalizedOptionalUndefinedPaths).toEqual([
+      '$.lastFailure', '$.projectId', '$.writeIntent',
+    ]);
+    expect(downloaded.sources.indexedDB.items[0]).not.toHaveProperty('projectId');
+  });
+
+  it('still reports undefined inside task payloads', async () => {
+    const row = item('undefined-payload', 'acacacac-acac-4aca-8aca-acacacacacac');
+    const data = row.data as Record<string, unknown>;
+    data.updatedAt = undefined;
+    await seedIndexedDb([row as unknown as ReturnType<typeof item>]);
+
+    const evidence = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+
+    expect(evidence.sources.indexedDB.unsupportedItemCount).toBe(1);
+    expect(evidence.sources.indexedDB.unsupportedShape?.reasons).toEqual(expect.arrayContaining([
+      { path: '$.data.updatedAt', type: 'undefined', count: 1 },
+    ]));
+  });
+
+  it('rejects undefined inside arrays instead of changing it to null', async () => {
+    const row = item('undefined-array', 'adadadad-adad-4ada-8ada-adadadadadad');
+    const data = row.data as Record<string, unknown>;
+    data.tags = [undefined, 'x'];
+    await seedIndexedDb([row as unknown as ReturnType<typeof item>]);
+
+    const evidence = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+
+    expect(evidence.sources.indexedDB.unsupportedItemCount).toBe(1);
+    expect(evidence.sources.indexedDB.items).toEqual([]);
+    expect(evidence.sources.indexedDB.unsupportedShape?.reasons).toEqual(expect.arrayContaining([
+      { path: '$.data.tags[0]', type: 'undefined', count: 1 },
+    ]));
+  });
+
   it('reports owner-scoped unsupported paths by type without values', async () => {
     const row = item('shape-1', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa');
     const data = row.data as Record<string, unknown>;
@@ -165,8 +223,10 @@ describe('RetryQueueRawEvidence', () => {
     expect(evidence.sources.indexedDB.unsupportedItemCount).toBe(1);
     expect(evidence.sources.indexedDB.items).toEqual([]);
     expect(shape?.reasons).toEqual(expect.arrayContaining([
-      { path: '$.data.updatedAt', type: 'undefined', count: 1 },
       { path: '$.data.createdAtDate', type: 'date', count: 1 },
+    ]));
+    expect(shape?.reasons).toEqual(expect.arrayContaining([
+      { path: '$.data.updatedAt', type: 'undefined', count: 1 },
     ]));
     expect(shape?.truncated).toBe(false);
     expect(JSON.stringify(evidence)).not.toContain('2026-01-01');
@@ -256,7 +316,7 @@ describe('RetryQueueRawEvidence', () => {
   it('caps owner unsupported paths and marks truncation', async () => {
     const row = item('many-1', 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee');
     const data = row.data as Record<string, unknown>;
-    for (let index = 0; index < 60; index += 1) data[`field${index}`] = undefined;
+    for (let index = 0; index < 60; index += 1) data[`field${index}`] = new Date('2026-01-01T00:00:00.000Z');
     await seedIndexedDb([row as unknown as ReturnType<typeof item>]);
 
     const evidence = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
