@@ -1,3 +1,6 @@
+import 'fake-indexeddb/auto';
+import { IDBFactory } from 'fake-indexeddb';
+
 import { Injector, signal } from '@angular/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AuthService } from './auth.service';
@@ -6,10 +9,14 @@ import { FullRecoveryDownloadService } from './full-recovery-download.service';
 import { LoggerService } from './logger.service';
 import { ProjectStateService } from './project-state.service';
 import { ToastService } from './toast.service';
+import { DisasterBackupLocalStateReader } from './disaster-backup-local-state.reader';
+import { DataSafetyAuditPersistence } from './data-safety-audit-persistence';
 import {
   RETRY_QUEUE_EXPORT_DIVERGENCE_CODE,
   RETRY_QUEUE_FENCE_UNREADABLE_CODE,
   RETRY_QUEUE_FENCE_UNRESOLVED_CODE,
+  RETRY_QUEUE_ITEM_INVALID_CODE,
+  createRetryQueueRawInspectError,
   readRetryQueueRawEvidence,
 } from './retry-queue-raw-evidence';
 
@@ -147,6 +154,7 @@ describe('FullRecoveryDownloadService', () => {
   });
 
   afterEach(() => {
+    vi.unstubAllGlobals();
     clickSpy.mockRestore();
     vi.clearAllTimers();
     vi.useRealTimers();
@@ -182,6 +190,35 @@ describe('FullRecoveryDownloadService', () => {
 
     await service.export();
     expect(service.rawEvidenceAvailable()).toBe(false);
+  });
+
+  it('offers the raw inspect exit when the complete package hits a malformed RetryQueue item', async () => {
+    backup.buildLocalBlob.mockRejectedValueOnce(
+      createRetryQueueRawInspectError(RETRY_QUEUE_ITEM_INVALID_CODE, 'createdAt'),
+    );
+
+    await expect(service.export()).rejects.toMatchObject({ code: RETRY_QUEUE_ITEM_INVALID_CODE });
+    expect(service.rawEvidenceAvailable()).toBe(true);
+
+    rawEvidenceRead.mockResolvedValueOnce(rawEvidenceFixture());
+    await service.exportRawEvidence();
+
+    expect(rawEvidenceRead).toHaveBeenCalledWith({
+      ownerUserId: 'user-1',
+      reason: 'retry-queue-item-invalid',
+    });
+  });
+
+  it('offers the raw inspect exit for a non-record RetryQueue row', async () => {
+    backup.buildLocalBlob.mockRejectedValueOnce(
+      createRetryQueueRawInspectError(RETRY_QUEUE_ITEM_INVALID_CODE, 'item'),
+    );
+
+    await expect(service.export()).rejects.toMatchObject({
+      code: RETRY_QUEUE_ITEM_INVALID_CODE,
+      field: 'item',
+    });
+    expect(service.rawEvidenceAvailable()).toBe(true);
   });
 
   it.each([
@@ -442,4 +479,101 @@ describe('FullRecoveryDownloadService', () => {
     expect(revokeObjectUrl).toHaveBeenCalledWith('blob:recovery');
     expect(JSON.stringify(loggerCategory.warn.mock.calls)).not.toContain('secret');
   });
+const RETRY_QUEUE_DB_NAME = 'nanoflow-retry-queue';
+const RETRY_QUEUE_STORE_NAME = 'offline_mutation_queue';
+
+async function seedMalformedRetryQueueRow(): Promise<void> {
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open(RETRY_QUEUE_DB_NAME, 1);
+    request.onupgradeneeded = () => {
+      request.result.createObjectStore(RETRY_QUEUE_STORE_NAME, { keyPath: 'id' });
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(RETRY_QUEUE_STORE_NAME, 'readwrite');
+      tx.objectStore(RETRY_QUEUE_STORE_NAME).put({
+        id: 'retry-bad-created-at',
+        operationId: 'operation-bad-created-at',
+        sourceUserId: 'user-1',
+        type: 'task',
+        operation: 'upsert',
+        data: { id: 'task-bad-created-at' },
+        projectId: 'project-1',
+        retryCount: 0,
+        createdAt: 'not-a-number',
+      });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
+async function readRetryQueueRows(): Promise<unknown[]> {
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open(RETRY_QUEUE_DB_NAME, 1);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  try {
+    return await new Promise<unknown[]>((resolve, reject) => {
+      const tx = db.transaction(RETRY_QUEUE_STORE_NAME, 'readonly');
+      const request = tx.objectStore(RETRY_QUEUE_STORE_NAME).getAll();
+      request.onsuccess = () => resolve(request.result as unknown[]);
+      request.onerror = () => reject(request.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
+function createRealReader(): DisasterBackupLocalStateReader {
+  return new DisasterBackupLocalStateReader({
+    conflictStorage: { getAllConflicts: vi.fn().mockResolvedValue([]) },
+    externalSourceCache: { loadPendingLinks: vi.fn().mockResolvedValue([]) },
+    attachmentUploadOutbox: {
+      snapshotPendingUploadsForExport: vi.fn().mockResolvedValue({ records: [], legacyEvidence: [] }),
+    },
+    dataSafetyAuditPersistence: new DataSafetyAuditPersistence(),
+  });
+}
+
+  it('surfaces the raw inspect exit from a real reader rejection over a malformed IDB row', async () => {
+    // Real timers: fake-indexeddb schedules through timers, and this spec's beforeEach fakes them.
+    vi.useRealTimers();
+    // Own a private IDB factory so a shared factory's pending deleteDatabase cannot block open().
+    vi.stubGlobal('indexedDB', new IDBFactory());
+    localStorage.clear();
+    sessionStorage.clear();
+    await seedMalformedRetryQueueRow();
+    const before = await readRetryQueueRows();
+
+    service = createService();
+    const reader = createRealReader();
+    backup.buildLocalBlob.mockImplementationOnce(async () => {
+      await reader.readLocalState('user-1', new Set(['project-1']));
+      return { blob: new Blob(['{}'], { type: 'application/json' }), deferredCloudUserState: false };
+    });
+
+    await expect(service.export()).rejects.toMatchObject({
+      code: RETRY_QUEUE_ITEM_INVALID_CODE,
+      field: 'createdAt',
+      reason: 'retry-queue-item-invalid',
+    });
+    expect(service.rawEvidenceAvailable()).toBe(true);
+
+    rawEvidenceRead.mockResolvedValueOnce(rawEvidenceFixture());
+    await service.exportRawEvidence();
+    expect(rawEvidenceRead).toHaveBeenCalledWith({
+      ownerUserId: 'user-1',
+      reason: 'retry-queue-item-invalid',
+    });
+
+    expect(await readRetryQueueRows()).toEqual(before);
+  }, 15_000);
+
 });

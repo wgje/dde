@@ -138,15 +138,24 @@ Raw queue inspect v2 preserves localStorage and sessionStorage unknown-outcome f
 
 The inspect-only schema2 reader can add `unsupportedShape` (field path, value type,
 count, and explicit truncation) for rows whose `sourceUserId` proves the current
-owner. It never normalizes unsupported values, modifies a queue, chooses a source,
-or makes a package restorable. `ownerItemCount` counts successfully projected
-rows; `unsupportedItemCount` now counts only this owner's rows that could not be
-projected. Foreign and unknown-owner rows are counted separately before payload
-traversal, with no payload paths or identities emitted. The normal queue contract's
-known top-level optional fields may be own `undefined` values; those paths are
-listed in `normalizedOptionalUndefinedPaths` because JSON download omits them.
-Undefined values anywhere else, including task payloads and arrays, remain
-unsupported so the raw inspection cannot silently change JSON meaning.
+owner. It never writes back to IndexedDB/localStorage, chooses a source, or makes a
+package restorable; `restorable` stays false and `selection` stays none.
+`ownerItemCount` counts successfully projected rows; `unsupportedItemCount` now
+counts only this owner's rows that could not be projected. Foreign and
+unknown-owner rows are counted separately before payload traversal, with no
+payload paths or identities emitted.
+
+Known optional **object** fields may be own `undefined` values. At the queue-row
+level the normal contract allows `projectId`, `taskIdsToDelete`,
+`taskDeleteBaseUpdatedAtMap`, `writeIntent`, `lastFailure` and
+`actionQueueSupersessions`. Project/task payloads additionally allow `deletedAt`,
+`dueDate`, `parkingMeta` and `priority` (task data and project task items);
+project data allows `deletedAt`. JSON download omits these object keys, so the raw
+reader records their exact paths in `normalizedOptionalUndefinedPaths`; the
+original IndexedDB/localStorage values are not rewritten. Undefined values at
+unknown paths, arbitrary payload keys and **array elements** remain unsupported:
+an undefined array element serializes to `null`, so it cannot be treated as an
+omitted object key.
 
 The owner-row validator and diagnostic collector share one iterative scan, capped
 at 5000 visited nodes, depth 100, 50 reasons and 1024 characters per path. A budget
@@ -163,3 +172,42 @@ inspection files can be pulled from Android Download with ADB; that does not gra
 access to Chrome's private profile or establish that a complete recovery package
 can already be restored. External library configuration is unchanged; Context7
 is not needed for this local traversal and inspection contract.
+
+
+### Malformed-item typed raw exit (2026-12-15)
+
+When the complete-package reader encounters a malformed RetryQueue row, it throws
+the typed `RETRY_QUEUE_ITEM_INVALID` (`retry-queue-item-invalid`) with only a field
+name — one of `id`, `operationId`, `sourceUserId`, `type`, `operation`, `data`,
+`retryCount`, `createdAt`, `item` — and no invalid value or payload in the message.
+`full-recovery-download` recognizes the typed error and exposes the existing
+raw-inspect exit instead of a generic failure. This is an inspection exit, not a
+restore path: raw evidence remains `restorable:false`, `selection:'none'`, never
+writes back, never replays, and never chooses a source.
+
+### Current evidence and unresolved boundaries (2026-12-15)
+
+- Device evidence (structure only, no payload):
+  `D:/Tools/artemis-local/adb-direct-readback-20261215/formal-retry-raw-v3-shape-20261215.json`,
+  11770 bytes, SHA-256
+  `8D60E4E87EB9FD2D9BDF1804B529123FB163EEFCC63223FB5C54CC7298C76D93`.
+  It reports IndexedDB item2/owner1/unsupported1, localStorage
+  item1/owner1/unsupported0, `ownerScoped=true`, `bothSourcesRead=false`,
+  `restorable=false`, `selection=none`, and 13 unsupported optional-undefined
+  paths: `$.data.deletedAt` plus `$.data.tasks[0..2]` ×
+  `deletedAt`/`dueDate`/`parkingMeta`/`priority`. The file is a v3 sequence; its
+  internal schema is still 2. It proves those 13 optional-undefined paths, not the
+  full type of the two original IndexedDB rows; Date/cycle/BigInt are not inferred
+  from this file.
+- D3 (cycle/BigInt) remains unresolved: the raw scanner classifies cycle/BigInt as
+  unsupported, but the complete-package path can still produce an untyped
+  `TypeError` for those values, so the typed raw-inspect exit is not proven
+  reachable for them. Do not claim full closure.
+- D4 (owner pre-check) remains unresolved: the full-package reader validates
+  malformed/foreign rows before the owner filter, so a malformed foreign row can
+  block the current owner's complete package; unknown-owner rows remain
+  fail-closed. The raw reader's owner-first traversal does not prove the full
+  package's owner pre-check is fixed.
+- The 5000-node / 100-depth / 50-reason / 1024-path caps are per owner row;
+  initial storage reads and total package size are not globally bounded. No
+  credentials or business payload are included in this note.

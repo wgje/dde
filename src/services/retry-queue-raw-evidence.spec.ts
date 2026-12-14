@@ -5,6 +5,7 @@ import {
   RETRY_QUEUE_EXPORT_DIVERGENCE_CODE,
   RETRY_QUEUE_FENCE_UNREADABLE_CODE,
   RETRY_QUEUE_FENCE_UNRESOLVED_CODE,
+  RETRY_QUEUE_ITEM_INVALID_CODE,
   createRetryQueueRawInspectError,
   isRetryQueueExportDivergenceError,
   isRetryQueueRawEvidenceIncomplete,
@@ -652,4 +653,119 @@ describe('RetryQueueRawEvidence', () => {
     expect(serialized).not.toContain('user-2');
     expect(serialized).not.toContain(foreign.operationId);
   });
+
+  it('classifies an invalid row with a stable code, reason and field only', () => {
+    const error = createRetryQueueRawInspectError(RETRY_QUEUE_ITEM_INVALID_CODE, 'retryCount');
+
+    expect(isRetryQueueRawInspectError(error)).toBe(true);
+    expect(error.code).toBe(RETRY_QUEUE_ITEM_INVALID_CODE);
+    expect(error.reason).toBe('retry-queue-item-invalid');
+    expect(error.field).toBe('retryCount');
+    expect(error.message).toBe('RetryQueue item is not restorable: retryCount');
+  });
+
+
+  it('whitelists exact project nested optional undefined fields structurally and keeps the row', async () => {
+    const row = item('project-nested-undefined', 'abababab-abab-4aba-8aba-abababababab') as Record<string, unknown>;
+    row.type = 'project';
+    const task = (id: string) => ({
+      id,
+      deletedAt: undefined,
+      dueDate: undefined,
+      parkingMeta: undefined,
+      priority: undefined,
+    });
+    row.data = {
+      id: 'project-nested-undefined',
+      deletedAt: undefined,
+      tasks: [task('task-a'), task('task-b'), task('task-c')],
+    };
+    const before = structuredClone(row);
+    await seedIndexedDb([row as unknown as ReturnType<typeof item>]);
+
+    const evidence = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+
+    const expectedPaths = ['$.data.deletedAt'];
+    for (let index = 0; index < 3; index += 1) {
+      expectedPaths.push(
+        `$.data.tasks[${index}].deletedAt`,
+        `$.data.tasks[${index}].dueDate`,
+        `$.data.tasks[${index}].parkingMeta`,
+        `$.data.tasks[${index}].priority`,
+      );
+    }
+    expect(expectedPaths).toHaveLength(13);
+    expect(evidence.sources.indexedDB.unsupportedItemCount).toBe(0);
+    expect(evidence.sources.indexedDB.ownerItemCount).toBe(1);
+    expect(evidence.sources.indexedDB.items).toHaveLength(1);
+    expect(evidence.sources.indexedDB.unsupportedShape?.reasons).toEqual([]);
+    expect(evidence.sources.indexedDB.normalizedOptionalUndefinedPaths).toEqual(expectedPaths);
+    const data = (row as { data: { tasks: Array<Record<string, unknown>> } }).data;
+    expect(data.tasks[0]).toHaveProperty('priority', undefined);
+    expect(row).toEqual(before);
+  });
+
+  it('keeps array-element undefined, forged keys, wrong type and unknown payload keys unsupported', async () => {
+    const arrayUndefined = item('array-undefined', 'acacacac-acac-4aca-8aca-acacacacacac') as Record<string, unknown>;
+    arrayUndefined.type = 'project';
+    arrayUndefined.data = {
+      id: 'project-array',
+      deletedAt: undefined,
+      tasks: [undefined, { id: 'task-x', priority: undefined }],
+    };
+    const priorityArray = item('priority-array', 'adadadad-adad-4ada-8ada-adadadadadad') as Record<string, unknown>;
+    (priorityArray.data as Record<string, unknown>).priority = [undefined];
+    const forged = item('forged-key', 'aeaeaeae-aeae-4aea-8aea-aeaeaeaeaeae') as Record<string, unknown>;
+    forged['data.tasks[0].priority'] = undefined;
+    const wrongType = item('wrong-type', 'afafafaf-afaf-4afa-8afa-afafafafafaf') as Record<string, unknown>;
+    wrongType.type = 'connection';
+    wrongType.data = { id: 'connection-1', deletedAt: undefined };
+    const unknownKey = item('unknown-key', 'agagagag-agag-4aga-8aga-agagagagagag') as Record<string, unknown>;
+    (unknownKey.data as Record<string, unknown>).updatedAt = undefined;
+
+    await seedIndexedDb([
+      arrayUndefined,
+      priorityArray,
+      forged,
+      wrongType,
+      unknownKey,
+    ] as unknown as ReturnType<typeof item>[]);
+
+    const evidence = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+    const reasons = evidence.sources.indexedDB.unsupportedShape?.reasons ?? [];
+    const reasonKeys = reasons.map(reason => `${reason.path}:${reason.type}`);
+
+    expect(evidence.sources.indexedDB.unsupportedItemCount).toBe(5);
+    expect(evidence.sources.indexedDB.items).toHaveLength(0);
+    expect(reasonKeys).toEqual(expect.arrayContaining([
+      '$.data.tasks[0]:undefined',
+      '$.data.priority[0]:undefined',
+      '$.data.tasks[0].priority:undefined',
+      '$.data.deletedAt:undefined',
+      '$.data.updatedAt:undefined',
+    ]));
+  });
+
+  it('keeps Date, cycle and bigint unsupported at whitelisted paths', async () => {
+    const dateRow = item('date-row', 'ahahahah-ahah-4aha-8aha-ahahahahahah') as Record<string, unknown>;
+    (dateRow.data as Record<string, unknown>).deletedAt = new Date(0);
+    const bigintRow = item('bigint-row', 'aiaiaiai-aiai-4aia-8aia-aiaiaiaiaiai') as Record<string, unknown>;
+    (bigintRow.data as Record<string, unknown>).dueDate = BigInt(1);
+    const cycleRow = item('cycle-row', 'ajajajaj-ajaj-4aja-8aja-ajajajajajaj') as Record<string, unknown>;
+    const cycleData = cycleRow.data as Record<string, unknown>;
+    cycleData.self = cycleData;
+
+    await seedIndexedDb([
+      dateRow,
+      bigintRow,
+      cycleRow,
+    ] as unknown as ReturnType<typeof item>[]);
+
+    const evidence = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+    const reasonTypes = (evidence.sources.indexedDB.unsupportedShape?.reasons ?? []).map(reason => reason.type);
+
+    expect(evidence.sources.indexedDB.unsupportedItemCount).toBe(3);
+    expect(reasonTypes).toEqual(expect.arrayContaining(['date', 'bigint', 'cycle']));
+  });
+
 });

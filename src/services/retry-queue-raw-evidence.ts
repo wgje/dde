@@ -24,45 +24,71 @@ export function isRetryQueueExportDivergenceError(
 
 export const RETRY_QUEUE_FENCE_UNRESOLVED_CODE = 'RETRY_QUEUE_FENCE_UNRESOLVED' as const;
 export const RETRY_QUEUE_FENCE_UNREADABLE_CODE = 'RETRY_QUEUE_FENCE_UNREADABLE' as const;
+export const RETRY_QUEUE_ITEM_INVALID_CODE = 'RETRY_QUEUE_ITEM_INVALID' as const;
 
 export type RetryQueueRawInspectReason =
   | 'retry-queue-export-divergence'
   | 'retry-queue-fence-unresolved'
-  | 'retry-queue-fence-unreadable';
+  | 'retry-queue-fence-unreadable'
+  | 'retry-queue-item-invalid';
+
+/** Field name only; the invalid value itself is never attached or logged. */
+export type RetryQueueRawInspectField =
+  | 'id'
+  | 'operationId'
+  | 'sourceUserId'
+  | 'type'
+  | 'operation'
+  | 'data'
+  | 'retryCount'
+  | 'createdAt'
+  | 'item';
 
 export type RetryQueueRawInspectErrorCode =
   | typeof RETRY_QUEUE_EXPORT_DIVERGENCE_CODE
   | typeof RETRY_QUEUE_FENCE_UNRESOLVED_CODE
-  | typeof RETRY_QUEUE_FENCE_UNREADABLE_CODE;
+  | typeof RETRY_QUEUE_FENCE_UNREADABLE_CODE
+  | typeof RETRY_QUEUE_ITEM_INVALID_CODE;
 
 export interface RetryQueueRawInspectError extends Error {
   readonly code: RetryQueueRawInspectErrorCode;
   readonly reason: RetryQueueRawInspectReason;
+  readonly field?: RetryQueueRawInspectField;
 }
 
 const RAW_INSPECT_ERROR_MESSAGES: Record<RetryQueueRawInspectErrorCode, string> = {
   [RETRY_QUEUE_EXPORT_DIVERGENCE_CODE]: 'RetryQueue export divergence between persisted sources',
   [RETRY_QUEUE_FENCE_UNRESOLVED_CODE]: 'RetryQueue pending unknown-outcome fence has no matching owner-scoped backup item',
   [RETRY_QUEUE_FENCE_UNREADABLE_CODE]: 'RetryQueue pending unknown-outcome fence evidence is unreadable',
+  [RETRY_QUEUE_ITEM_INVALID_CODE]: 'RetryQueue item is not restorable',
 };
 
 const RAW_INSPECT_REASONS: Record<RetryQueueRawInspectErrorCode, RetryQueueRawInspectReason> = {
   [RETRY_QUEUE_EXPORT_DIVERGENCE_CODE]: 'retry-queue-export-divergence',
   [RETRY_QUEUE_FENCE_UNRESOLVED_CODE]: 'retry-queue-fence-unresolved',
   [RETRY_QUEUE_FENCE_UNREADABLE_CODE]: 'retry-queue-fence-unreadable',
+  [RETRY_QUEUE_ITEM_INVALID_CODE]: 'retry-queue-item-invalid',
 };
 
 /** Stable classification for the raw inspect entry; messages never carry source payloads. */
 export function createRetryQueueRawInspectError(
-  code: typeof RETRY_QUEUE_FENCE_UNRESOLVED_CODE | typeof RETRY_QUEUE_FENCE_UNREADABLE_CODE,
+  code: typeof RETRY_QUEUE_FENCE_UNRESOLVED_CODE
+    | typeof RETRY_QUEUE_FENCE_UNREADABLE_CODE
+    | typeof RETRY_QUEUE_ITEM_INVALID_CODE,
+  field?: RetryQueueRawInspectField,
 ): RetryQueueRawInspectError {
-  const error = new Error(RAW_INSPECT_ERROR_MESSAGES[code]) as Error & {
+  const message = field === undefined
+    ? RAW_INSPECT_ERROR_MESSAGES[code]
+    : `${RAW_INSPECT_ERROR_MESSAGES[code]}: ${field}`;
+  const error = new Error(message) as Error & {
     code: RetryQueueRawInspectErrorCode;
     reason: RetryQueueRawInspectReason;
+    field?: RetryQueueRawInspectField;
   };
   error.name = 'RetryQueueRawInspectError';
   error.code = code;
   error.reason = RAW_INSPECT_REASONS[code];
+  if (field !== undefined) error.field = field;
   return error;
 }
 
@@ -71,7 +97,8 @@ export function isRetryQueueRawInspectError(value: unknown): value is RetryQueue
   const code = (value as { code?: unknown }).code;
   return code === RETRY_QUEUE_EXPORT_DIVERGENCE_CODE
     || code === RETRY_QUEUE_FENCE_UNRESOLVED_CODE
-    || code === RETRY_QUEUE_FENCE_UNREADABLE_CODE;
+    || code === RETRY_QUEUE_FENCE_UNREADABLE_CODE
+    || code === RETRY_QUEUE_ITEM_INVALID_CODE;
 }
 
 export function retryQueueRawInspectReasonOf(value: unknown): RetryQueueRawInspectReason | null {
@@ -79,7 +106,8 @@ export function retryQueueRawInspectReasonOf(value: unknown): RetryQueueRawInspe
   const explicit = (value as { reason?: unknown }).reason;
   if (explicit === 'retry-queue-export-divergence'
     || explicit === 'retry-queue-fence-unresolved'
-    || explicit === 'retry-queue-fence-unreadable') {
+    || explicit === 'retry-queue-fence-unreadable'
+    || explicit === 'retry-queue-item-invalid') {
     return explicit;
   }
   return RAW_INSPECT_REASONS[value.code];
@@ -528,6 +556,7 @@ function scanOwnerRow(row: Record<string, unknown>): UnsupportedScanResult {
   let truncatedBy: RetryQueueRawUnsupportedShape['truncatedBy'] = null;
   let safe = true;
   const normalizedOptionalUndefinedPaths = new Set<string>();
+  const rowType = typeof row['type'] === 'string' ? row['type'] : null;
   let nodes = 1;
   const active = new WeakSet<object>();
   const visited = new WeakSet<object>();
@@ -535,6 +564,7 @@ function scanOwnerRow(row: Record<string, unknown>): UnsupportedScanResult {
     value: Record<string, unknown> | unknown[];
     path: string;
     depth: number;
+    kind: QueueScanFrameKind;
     iterator: Generator<[string, unknown]>;
   }> = [];
 
@@ -568,7 +598,7 @@ function scanOwnerRow(row: Record<string, unknown>): UnsupportedScanResult {
 
   active.add(row);
   visited.add(row);
-  stack.push({ value: row, path: '$', depth: 0, iterator: childEntries(row) });
+  stack.push({ value: row, path: '$', depth: 0, kind: 'row', iterator: childEntries(row) });
 
   while (stack.length > 0) {
     const frame = stack[stack.length - 1];
@@ -596,7 +626,7 @@ function scanOwnerRow(row: Record<string, unknown>): UnsupportedScanResult {
       truncatedBy ??= 'path-length';
       continue;
     }
-    if (child === undefined && isOptionalQueueFieldPath(childPath)) {
+    if (child === undefined && isWhitelistedOptionalUndefined(frame, key, rowType)) {
       normalizedOptionalUndefinedPaths.add(childPath);
       continue;
     }
@@ -617,10 +647,19 @@ function scanOwnerRow(row: Record<string, unknown>): UnsupportedScanResult {
     }
     active.add(childObject);
     visited.add(childObject);
+    const childKind: QueueScanFrameKind =
+      frame.kind === 'row' && key === 'data' && !Array.isArray(childObject)
+        ? 'data'
+        : frame.kind === 'data' && key === 'tasks' && Array.isArray(childObject)
+          ? 'tasks'
+          : frame.kind === 'tasks' && !Array.isArray(childObject)
+            ? 'tasksItem'
+            : 'other';
     stack.push({
       value: childObject,
       path: childPath,
       depth: frame.depth + 1,
+      kind: childKind,
       iterator: childEntries(childObject),
     });
   }
@@ -653,13 +692,42 @@ function* childEntries(
   }
 }
 
-function isOptionalQueueFieldPath(path: string): boolean {
-  return path === '$.projectId'
-    || path === '$.taskIdsToDelete'
-    || path === '$.taskDeleteBaseUpdatedAtMap'
-    || path === '$.writeIntent'
-    || path === '$.lastFailure'
-    || path === '$.actionQueueSupersessions';
+type QueueScanFrameKind = 'row' | 'data' | 'tasks' | 'tasksItem' | 'other';
+
+const TOP_LEVEL_OPTIONAL_QUEUE_FIELDS = new Set([
+  'projectId',
+  'taskIdsToDelete',
+  'taskDeleteBaseUpdatedAtMap',
+  'writeIntent',
+  'lastFailure',
+  'actionQueueSupersessions',
+]);
+
+/** Project task rows and task rows share these four optional payload fields. */
+const TASK_PAYLOAD_OPTIONAL_FIELDS = new Set([
+  'deletedAt',
+  'dueDate',
+  'parkingMeta',
+  'priority',
+]);
+
+/**
+ * Structural whitelist for an own property whose value is undefined.
+ * Matching uses the frame kind and the own key, never a parsed path string, so a forged key such as
+ * "data.tasks[0].priority" cannot impersonate the nested position. Arrays never qualify: an
+ * undefined array element serializes to null, which is not the same as dropping an object key.
+ */
+function isWhitelistedOptionalUndefined(
+  frame: { kind: QueueScanFrameKind; value: Record<string, unknown> | unknown[] },
+  key: string,
+  rowType: string | null,
+): boolean {
+  if (frame.kind === 'row') return TOP_LEVEL_OPTIONAL_QUEUE_FIELDS.has(key);
+  if (Array.isArray(frame.value)) return false;
+  if (rowType === 'task' && frame.kind === 'data') return TASK_PAYLOAD_OPTIONAL_FIELDS.has(key);
+  if (rowType !== 'project') return false;
+  if (frame.kind === 'data') return key === 'deletedAt';
+  return frame.kind === 'tasksItem' && TASK_PAYLOAD_OPTIONAL_FIELDS.has(key);
 }
 
 function classifyUnsupportedValue(value: unknown): RetryQueueRawUnsupportedValueType | null {
