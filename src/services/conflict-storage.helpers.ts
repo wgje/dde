@@ -10,6 +10,7 @@ import type {
   ProjectConflictLocalHandoff,
   TaskDeleteBaseUpdatedAtMap,
 } from './action-queue.types';
+import type { ConflictFieldEvidence } from './conflict-resolution.types';
 
 export type OperationConflictEntityType = 'task' | 'connection';
 
@@ -41,6 +42,7 @@ export interface DeferredConflictSnapshot {
   pendingTaskDeleteIds?: string[];
   pendingTaskDeleteBaseUpdatedAtMap?: TaskDeleteBaseUpdatedAtMap;
   conflictedFields?: string[];
+  fieldConflicts?: ConflictFieldEvidence[];
   conflictedAt: string;
   localProject: Project;
   remoteProject?: Project;
@@ -70,6 +72,8 @@ export interface ConflictRecord {
   reason: 'version_mismatch' | 'concurrent_edit' | 'network_recovery' | 'status_conflict' | 'field_conflict';
   /** 冲突的字段列表（用于展示差异） */
   conflictedFields?: string[];
+  /** Bounded field-level evidence captured from the exact local/remote pair. */
+  fieldConflicts?: ConflictFieldEvidence[];
   /** 冲突前已确认的待删除任务，解决冲突后仍需继续回放 */
   pendingTaskDeleteIds?: string[];
   /** pendingTaskDeleteIds 对应的 task.updatedAt CAS 基线 */
@@ -89,6 +93,8 @@ export interface ConflictRecord {
   retiredLocalHandoffs?: Array<ProjectConflictLocalHandoffIdentity & { reservationId: string }>;
   /** 已解决项目重放前必须完成的本地交接证据。 */
   localHandoff?: ProjectConflictLocalHandoff;
+  /** Forces a new decision identity after a remote-baseline rejection. */
+  decisionGeneration?: string;
   /** 是否已读/已处理 */
   acknowledged?: boolean;
 }
@@ -125,6 +131,14 @@ export interface AdvanceProjectConflictLocalHandoffInput
   expectedState: 'reserved' | 'effects-applied';
   nextState: 'effects-applied' | 'complete';
   transitionedAt: string;
+}
+
+/** Terminal remote-baseline rejection: keep the old decision as evidence and allow a new one. */
+export interface SupersedeStaleProjectConflictLocalHandoffInput
+  extends VerifyProjectConflictLocalHandoffInput {
+  decisionGeneration: string;
+  supersededAt: string;
+  reason: string;
 }
 
 export type ProjectConflictLocalHandoffReservationResult =
@@ -241,6 +255,7 @@ function mergePendingHandoffSave(
     remoteVersion: existingRecord.remoteVersion,
     reason: existingRecord.reason,
     conflictedFields: existingRecord.conflictedFields,
+    fieldConflicts: existingRecord.fieldConflicts ?? incomingRecord.fieldConflicts,
     pendingTaskDeleteIds: existingRecord.pendingTaskDeleteIds,
     pendingTaskDeleteBaseUpdatedAtMap: existingRecord.pendingTaskDeleteBaseUpdatedAtMap,
     operationConflicts: existingRecord.operationConflicts,
@@ -281,7 +296,10 @@ function mergeUnboundConflictSave(
       existingRecord.historicalOperationConflicts, incomingRecord.historicalOperationConflicts,
     ),
     ...merged,
-    conflictedFields: incomingRecord.conflictedFields ?? existingRecord.conflictedFields,
+    conflictedFields: incomingRecord.conflictedFields?.length
+      ? incomingRecord.conflictedFields
+      : existingRecord.conflictedFields,
+    fieldConflicts: incomingRecord.fieldConflicts ?? existingRecord.fieldConflicts,
     pendingTaskDeleteIds: incomingRecord.pendingTaskDeleteIds ?? existingRecord.pendingTaskDeleteIds,
     pendingTaskDeleteBaseUpdatedAtMap: incomingRecord.pendingTaskDeleteBaseUpdatedAtMap
       ?? existingRecord.pendingTaskDeleteBaseUpdatedAtMap,
@@ -386,6 +404,7 @@ export function createProjectConflictRecordFingerprint(record: ConflictRecord): 
     localVersion: record.localVersion,
     remoteVersion: record.remoteVersion ?? null,
     reason: record.reason,
+    decisionGeneration: record.decisionGeneration ?? null,
     conflictedFields: [...(record.conflictedFields ?? [])].sort(),
     pendingTaskDeleteIds: [...(record.pendingTaskDeleteIds ?? [])].sort(),
     pendingTaskDeleteBaseUpdatedAtMap: Object.fromEntries(
@@ -589,6 +608,69 @@ export function advanceStoredConflictLocalHandoff(
   );
 }
 
+/**
+ * A stale remote acknowledgement is terminal for this decision identity, not a
+ * successful resolution. Retain the old action receipt and conflict evidence,
+ * release the handoff, and advance the decision generation so the next explicit
+ * user choice creates a new operation id against the freshly loaded remote.
+ */
+export function supersedeStaleStoredConflictLocalHandoff(
+  db: IDBDatabase,
+  storeName: string,
+  input: SupersedeStaleProjectConflictLocalHandoffInput,
+): Promise<ProjectConflictLocalHandoffMutationResult> {
+  return mutateStoredConflictLocalHandoff<ProjectConflictLocalHandoffMutationResult>(
+    db, storeName, input,
+    record => releaseStaleHandoff(record, input),
+    { status: 'storage-failed' },
+  );
+}
+
+function releaseStaleHandoff(
+  record: StoredConflictRecord | undefined,
+  input: SupersedeStaleProjectConflictLocalHandoffInput,
+): StoredConflictMutation<ProjectConflictLocalHandoffMutationResult> {
+  if (!record) return { result: { status: 'missing' } };
+  if (!input.decisionGeneration || !input.reason) {
+    return { result: { status: 'identity-mismatch' } };
+  }
+  const handoff = record.localHandoff;
+  if (!handoff) {
+    const retired = record.retiredLocalHandoffs?.some(receipt =>
+      isSameLocalHandoffIdentity(receipt, input) && receipt.reservationId === input.reservationId);
+    return { result: { status: retired ? 'committed' : 'identity-mismatch' } };
+  }
+  if (!isSameLocalHandoffIdentity(handoff, input)) return { result: { status: 'identity-mismatch' } };
+  if (handoff.state !== 'required' && handoff.reservationId !== input.reservationId) {
+    return { result: { status: 'contended' } };
+  }
+  if (input.expectedStoredConflictFingerprint !== undefined
+    && createProjectConflictRecordFingerprint(projectArchiveJsonValue(record)) !== input.expectedStoredConflictFingerprint) {
+    return { result: { status: 'identity-mismatch' } };
+  }
+  if (handoff.state === 'complete') return { result: { status: 'state-mismatch' } };
+  const { localHandoff: _released, ...released } = record;
+  return {
+    record: {
+      ...released,
+      acknowledged: false,
+      remoteSnapshotFresh: false,
+      decisionGeneration: input.decisionGeneration,
+      retiredLocalHandoffs: [
+        ...(record.retiredLocalHandoffs ?? []).filter(receipt => !(
+          isSameLocalHandoffIdentity(receipt, input) && receipt.reservationId === input.reservationId
+        )),
+        {
+          ownerUserId: input.ownerUserId, projectId: input.projectId,
+          actionId: input.actionId, operationId: input.operationId,
+          payloadDigest: input.payloadDigest, conflictFingerprint: input.conflictFingerprint,
+          reservationId: input.reservationId,
+        },
+      ],
+    },
+    result: { status: 'committed' },
+  };
+}
 export function deleteCompletedStoredConflictLocalHandoff(
   db: IDBDatabase,
   storeName: string,

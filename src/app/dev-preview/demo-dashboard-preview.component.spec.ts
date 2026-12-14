@@ -17,8 +17,85 @@ async function render(state: string) {
   return fixture;
 }
 
+/** Angular's whenStable does not track the export promise chain; drain it explicitly. */
+async function settleExport(): Promise<void> {
+  for (let index = 0; index < 12; index += 1) await Promise.resolve();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  for (let index = 0; index < 12; index += 1) await Promise.resolve();
+}
+
 describe('DemoDashboardPreviewComponent', () => {
-  it.each(['decision-pending', 'decision-ready'])('shows only the real resume action for %s without replacing the decision', async state => {
+  it.each([
+    'safety-export-safe', 'safety-export-identity', 'safety-export-failure', 'safety-export-evidence-failure',
+    'safety-export-identity-result', 'safety-export-failure-result', 'safety-export-evidence-failure-result',
+  ])(
+    'mounts the real export panel in %s without creating a download on page load', async state => {
+      const createObjectURL = vi.fn(() => 'blob:preview');
+      vi.stubGlobal('URL', { createObjectURL, revokeObjectURL: vi.fn() });
+      const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+      const network = vi.spyOn(globalThis, 'fetch');
+      const storage = vi.spyOn(Storage.prototype, 'setItem');
+      try {
+        const fixture = await render(state);
+        expect(fixture.nativeElement.querySelector('[data-testid="demo-dashboard-preview"]')).toBeTruthy();
+        expect(fixture.componentInstance.memory.deadLetterSize()).toBe(1);
+        // Opening a result link must never perform the export.
+        expect(click).not.toHaveBeenCalled();
+        expect(createObjectURL).not.toHaveBeenCalled();
+        expect(network).not.toHaveBeenCalled();
+        expect(storage).not.toHaveBeenCalled();
+        fixture.destroy();
+      } finally { vi.unstubAllGlobals(); }
+    });
+
+  it.each([
+    ['safety-export-identity-result', '原始证据已导出；不可直接恢复'],
+    ['safety-export-failure-result', '完整恢复包导出失败'],
+    ['safety-export-evidence-failure-result', '完整恢复包导出失败'],
+  ] as const)('%s renders the outcome on open and performs no export', async (state, expected) => {
+    const createObjectURL = vi.fn(() => 'blob:preview');
+    vi.stubGlobal('URL', { createObjectURL, revokeObjectURL: vi.fn() });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    const open = vi.spyOn(indexedDB, 'open');
+    const network = vi.spyOn(globalThis, 'fetch');
+    const storage = vi.spyOn(Storage.prototype, 'setItem');
+    try {
+      const fixture = await render(state);
+      expect(fixture.componentInstance.memory.message()).toContain(expected);
+      expect(fixture.nativeElement.textContent).toContain(expected);
+      expect(createObjectURL).not.toHaveBeenCalled();
+      expect(click).not.toHaveBeenCalled();
+      expect(open).not.toHaveBeenCalled();
+      expect(network).not.toHaveBeenCalled();
+      expect(storage).not.toHaveBeenCalled();
+      fixture.destroy();
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it.each([
+    ['safety-export-safe', 1, '完整恢复包已导出'],
+    ['safety-export-identity', 1, '原始证据已导出；不可直接恢复'],
+    ['safety-export-failure', 0, '完整恢复包导出失败'],
+    ['safety-export-evidence-failure', 0, '完整恢复包导出失败'],
+  ] as const)('%s runs the real export button and reports %s', async (state, downloads, expected) => {
+    const createObjectURL = vi.fn(() => 'blob:preview');
+    vi.stubGlobal('URL', { createObjectURL, revokeObjectURL: vi.fn() });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    try {
+      const fixture = await render(state);
+      const button = Array.from(fixture.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>)
+        .find(item => item.textContent?.includes('完整恢复包'));
+      expect(button, 'real export button').toBeTruthy();
+      button!.click();
+      await settleExport(); fixture.detectChanges();
+      expect(click).toHaveBeenCalledTimes(downloads);
+      expect(fixture.componentInstance.memory.message()).toContain(expected);
+      if (downloads === 0) expect(fixture.componentInstance.memory.message()).not.toContain('已导出');
+      fixture.destroy();
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it.each(['decision-pending', 'decision-ready'])('keeps the stored decision when preview cannot perform remote settlement for %s', async state => {
     const network = vi.spyOn(globalThis, 'fetch'); const storage = vi.spyOn(Storage.prototype, 'setItem');
     const fixture = await render(state);
     try {
@@ -31,19 +108,214 @@ describe('DemoDashboardPreviewComponent', () => {
       expect(resume).toBeTruthy(); resume!.click();
       await vi.waitFor(() => {
         fixture.detectChanges();
-        expect(fixture.componentInstance.memory.message()).toContain(state === 'decision-pending' ? '原决策尚未完成' : '原决策已完成');
+        expect(fixture.componentInstance.memory.message()).toContain('原决策尚未完成');
       });
       await fixture.whenStable(); fixture.detectChanges();
-      if (state === 'decision-pending') {
-        expect(fixture.componentInstance.memory.conflictCount()).toBe(1);
-        expect(await fixture.componentInstance.memory.getAllConflicts()).toEqual(before);
-        expect(fixture.nativeElement.textContent).toContain('原决策尚未完成');
-      } else {
-        expect(fixture.componentInstance.memory.conflictCount()).toBe(0);
-        expect(fixture.nativeElement.textContent).toContain('原决策已完成');
-      }
+      expect(fixture.componentInstance.memory.conflictCount()).toBe(1);
+      expect(await fixture.componentInstance.memory.getAllConflicts()).toEqual(before);
+      expect(fixture.nativeElement.textContent).toContain('原决策尚未完成');
       expect(network).not.toHaveBeenCalled(); expect(storage).not.toHaveBeenCalled();
     } finally { network.mockRestore(); storage.mockRestore(); }
+  });
+
+  it('mounts the strict-v1 blocked state immediately without merging, downloading or writing storage', async () => {
+    const network = vi.spyOn(globalThis, 'fetch');
+    const storageSet = vi.spyOn(Storage.prototype, 'setItem');
+    const storageRemove = vi.spyOn(Storage.prototype, 'removeItem');
+    const createObjectUrl = vi.spyOn(URL, 'createObjectURL');
+    const fixture = await render('conflicts-strict-v1-blocked');
+    try {
+      const blocked = fixture.nativeElement.querySelector('[data-testid="conflict-merge-blocked"]') as HTMLElement;
+      expect(blocked).toBeTruthy();
+      expect(blocked.textContent).toContain('无法安全合并连接');
+      expect(fixture.nativeElement.textContent).not.toContain('解决冲突时发生意外错误');
+      expect(fixture.nativeElement.textContent).not.toContain('冲突已处理');
+
+      const endpoint = fixture.nativeElement.querySelector('[data-testid="conflict-merge-blocked-endpoint"]') as HTMLElement;
+      expect(endpoint).toBeTruthy();
+      const codes = Array.from(endpoint.querySelectorAll('code') as NodeListOf<HTMLElement>)
+        .map(node => node.textContent?.trim() ?? '');
+      expect(codes.filter(Boolean).length).toBeGreaterThanOrEqual(2);
+
+      // 首屏即三个可达决策 + 导出，且都不需要先执行合并
+      expect(fixture.nativeElement.querySelector('[data-testid="conflict-merge-blocked-local"]')).toBeTruthy();
+      expect(fixture.nativeElement.querySelector('[data-testid="conflict-merge-blocked-remote"]')).toBeTruthy();
+      expect(fixture.nativeElement.querySelector('[data-testid="conflict-merge-blocked-export"]')).toBeTruthy();
+      expect(fixture.nativeElement.querySelector('[data-testid="conflict-merge-blocked-retry"]')).toBeTruthy();
+      expect(fixture.componentInstance.memory.conflictCount()).toBe(1);
+
+      expect(network).not.toHaveBeenCalled();
+      expect(storageSet).not.toHaveBeenCalled();
+      expect(storageRemove).not.toHaveBeenCalled();
+      expect(createObjectUrl).not.toHaveBeenCalled();
+
+      // Blocked is the default state on open: exactly one of each reachable action,
+      // no duplicated entry points and no invalid suggestion/selection entrances.
+      for (const id of ['retry', 'local', 'remote', 'export']) {
+        expect(fixture.nativeElement.querySelectorAll(`[data-testid="conflict-merge-blocked-${id}"]`).length).toBe(1);
+      }
+      const allButtons = Array.from(fixture.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>)
+        .filter(button => !blocked.contains(button));
+      expect(allButtons.some(button => ("应用系统建议" + '|' + "逐任务选择").split('|').some(text => (button.textContent ?? '').includes(text)))).toBe(false);
+      expect(fixture.nativeElement.querySelector('[data-testid="conflict-project-choices"]')).toBeNull();
+      expect(blocked.textContent).not.toContain("智能诊断");
+      expect(blocked.textContent).not.toContain("合并保留两边");
+
+      // UUIDs live inside a collapsed technical detail, not on the default surface.
+      const technical = blocked.querySelector('[data-testid="conflict-merge-blocked-technical"]') as HTMLDetailsElement;
+      expect(technical).toBeTruthy();
+      expect(technical.open).toBe(false);
+      expect(codes.every(code => (technical.textContent ?? '').includes(code))).toBe(true);
+
+      // Touch targets and 2x2 layout classes are present while desktop stays compact.
+      const actions = blocked.querySelector('.grid.grid-cols-2') as HTMLElement;
+      expect(actions).toBeTruthy();
+      for (const id of ['retry', 'local', 'remote', 'export']) {
+        const button = blocked.querySelector(`[data-testid="conflict-merge-blocked-${id}"]`) as HTMLButtonElement;
+        expect(button.classList.contains('min-h-11')).toBe(true);
+        expect(button.classList.contains('md:min-h-0')).toBe(false);
+      }
+
+      // The reachable local action really works (still readable diff, no recommendation UI).
+      expect(fixture.nativeElement.querySelector('app-conflict-task-diff')).toBeTruthy();
+      const localButton = blocked.querySelector('[data-testid="conflict-merge-blocked-local"]') as HTMLButtonElement;
+      expect(localButton.disabled).toBe(false);
+      expect(createObjectUrl).not.toHaveBeenCalled();
+    } finally {
+      network.mockRestore(); storageSet.mockRestore(); storageRemove.mockRestore(); createObjectUrl.mockRestore();
+      fixture.destroy();
+    }
+  });
+
+
+  it('clicking export in the real blocked preview downloads an artifact with no authFence leak', async () => {
+    let downloaded: Blob | null = null;
+    vi.stubGlobal('URL', {
+      createObjectURL: vi.fn((blob: Blob) => { downloaded = blob; return 'blob:evidence'; }),
+      revokeObjectURL: vi.fn(),
+    });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    const fixture = await render('conflicts-strict-v1-blocked');
+    try {
+      const button = fixture.nativeElement.querySelector('[data-testid="conflict-merge-blocked-export"]') as HTMLButtonElement;
+      expect(button).toBeTruthy();
+      button.click();
+      await vi.waitFor(() => {
+        fixture.detectChanges();
+        expect(click).toHaveBeenCalledTimes(1);
+      }, { timeout: 20000, interval: 25 });
+
+      expect(click).toHaveBeenCalledTimes(1);
+      expect(fixture.componentInstance.memory.message()).toContain('\u5DF2\u5BFC\u51FA');
+      expect(downloaded).not.toBeNull();
+      const artifact = JSON.parse(await (downloaded as unknown as Blob).text()) as Record<string, unknown>;
+      const text = JSON.stringify(artifact);
+      expect(artifact['exportKind']).toBe('conflict-original-evidence');
+      expect(artifact['restorable']).toBe(false);
+      // The memory-only raw fence never enters the artifact (its digest is allowed).
+      const mergeFailure = artifact['mergeFailure'] as Record<string, unknown>;
+      expect(mergeFailure).not.toHaveProperty('authFence');
+      expect(mergeFailure).not.toHaveProperty('sessionGeneration');
+      expect(text).not.toContain('"authFence":');
+      expect(text).not.toContain('nanoflow-demo-fence');
+      // Real sources are present in the signed body and agree with the summary.
+      const summary = artifact['conflict'] as { projectId: string };
+      const sources = artifact['sources'] as { indexedDb?: { record?: { projectId?: string } } };
+      expect(sources.indexedDb?.record?.projectId).toBe(summary.projectId);
+      expect((artifact['integrity'] as { canonicalSha256?: string }).canonicalSha256).toMatch(/^sha256:[0-9a-f]{64}$/);
+      // New exports must declare the locale-independent algorithm, not v1.
+      const integrity = artifact['integrity'] as { canonicalization?: string; canonicalByteLength?: number };
+      expect(integrity.canonicalization).toBe('json-stable-key-sort-v1-utf16');
+      expect(integrity.canonicalization).not.toBe('json-stable-key-sort-v1');
+      expect(integrity.canonicalByteLength).toBeGreaterThan(0);
+    } finally {
+      click.mockRestore();
+      vi.unstubAllGlobals();
+      fixture.destroy();
+    }
+  });
+
+  it('keeps dashboard header actions at the 44px touch target and exposes the queue entry', async () => {
+    const fixture = await render('conflicts');
+    const close = fixture.nativeElement.querySelector('[data-testid="dashboard-close"]') as HTMLButtonElement;
+    const resync = fixture.nativeElement.querySelector('[data-testid="dashboard-resync"]') as HTMLButtonElement;
+    expect(fixture.nativeElement.textContent).toContain('同步冲突');
+    expect(close.classList.contains('conflict-icon-button')).toBe(true);
+    expect(close.getAttribute('aria-label')).toBe('关闭');
+    expect(resync.classList.contains('min-h-11')).toBe(true);
+    expect(fixture.nativeElement.textContent).toContain('队列');
+  });
+
+  it('mounts an explicit unconfirmed result with the conflict intact and no writes', async () => {
+    const network = vi.spyOn(globalThis, 'fetch');
+    const storage = vi.spyOn(Storage.prototype, 'setItem');
+    const fixture = await render('conflicts-preview-unconfirmed');
+    expect(fixture.debugElement.query(By.directive(DashboardModalComponent))).toBeTruthy();
+    expect(fixture.componentInstance.memory.message()).toContain('云端未执行同步');
+    expect(fixture.componentInstance.memory.conflictCount()).toBe(1);
+    expect(await fixture.componentInstance.memory.getAllConflicts()).toHaveLength(1);
+    expect(network).not.toHaveBeenCalled();
+    expect(storage).not.toHaveBeenCalled();
+    network.mockRestore(); storage.mockRestore();
+  });
+
+  it('keeps the conflict after a selective choice because preview has no remote settlement', async () => {
+    const fixture = await render('conflicts');
+    const network = vi.spyOn(globalThis, 'fetch');
+    const storage = vi.spyOn(Storage.prototype, 'setItem');
+    const taskDiff = fixture.debugElement.query(By.directive(ConflictTaskDiffComponent));
+    expect(taskDiff).toBeTruthy();
+    expect(fixture.nativeElement.querySelector('[data-testid="conflict-toggle-selective"]')).toBeNull();
+    expect((fixture.nativeElement.querySelector('[data-testid="conflict-apply-selective"]') as HTMLButtonElement).disabled).toBe(true);
+    const remoteChoice = fixture.nativeElement.querySelector('[data-testid^="conflict-task-resolution-"][data-testid$="-remote"]') as HTMLButtonElement;
+    expect(remoteChoice).toBeTruthy();
+    remoteChoice.click();
+    fixture.detectChanges();
+    const apply = fixture.nativeElement.querySelector('[data-testid="conflict-apply-selective"]') as HTMLButtonElement;
+    expect(apply).toBeTruthy();
+    expect(apply.disabled).toBe(false);
+    apply.click();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(fixture.componentInstance.memory.conflictCount()).toBe(1);
+    });
+    expect(await fixture.componentInstance.memory.getAllConflicts()).toHaveLength(1);
+    expect(network).not.toHaveBeenCalled();
+    expect(storage).not.toHaveBeenCalled();
+    network.mockRestore();
+    storage.mockRestore();
+  });
+
+  it('mounts the visual-reference layout with two tasks and one fixed application footer', async () => {
+    const fixture = await render('conflicts-design');
+    const element = fixture.nativeElement as HTMLElement;
+    expect(element.querySelector('.conflict-app-title')?.textContent).toBe('同步冲突');
+    expect(element.querySelector('.conflict-eyebrow')?.textContent).toBe('Alpha Protocol');
+    expect(element.querySelectorAll('[data-testid^="conflict-task-resolution-"]')).toHaveLength(4);
+    expect(element.querySelectorAll('[data-testid="conflict-apply-selective"]')).toHaveLength(1);
+    expect(element.querySelector('footer.conflict-fixed-footer')).toBeTruthy();
+    expect(element.querySelector('[aria-label="筛选任务"]')).toBeNull();
+    const apply = element.querySelector('[data-testid="conflict-apply-selective"]') as HTMLButtonElement;
+    const remote = element.querySelectorAll<HTMLButtonElement>('[data-testid^="conflict-task-resolution-"][data-testid$="-remote"]');
+    expect(apply.disabled).toBe(true);
+    remote[0].click(); fixture.detectChanges(); expect(apply.disabled).toBe(true);
+    remote[1].click(); fixture.detectChanges(); expect(apply.disabled).toBe(false);
+    apply.click();
+    await vi.waitFor(() => { fixture.detectChanges(); expect(fixture.componentInstance.memory.conflictCount()).toBe(1); });
+  });
+
+  it('puts task choices before optional evidence and keeps the audit collapsed', async () => {
+    const fixture = await render('conflicts');
+    const element = fixture.nativeElement as HTMLElement;
+    const diff = element.querySelector('app-conflict-task-diff')!;
+    const basis = element.querySelector('[data-testid="conflict-processing-basis"]') as HTMLDetailsElement;
+    expect(diff).toBeTruthy();
+    expect(basis.open).toBe(false);
+    expect(diff.compareDocumentPosition(basis) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(basis.querySelector('[data-testid="conflict-operation-evidence"]')).toBeTruthy();
+    expect(basis.querySelector('[data-testid="conflict-field-evidence"]')).toBeTruthy();
+    expect(element.textContent).not.toContain('逐项选择已开启');
+    expect(element.textContent).not.toContain('建议说明');
   });
 
   it('keeps project-wide overwrite choices collapsed instead of presenting five competing actions', async () => {
@@ -55,25 +327,22 @@ describe('DemoDashboardPreviewComponent', () => {
     expect(details.textContent).toContain('合并保留两边');
   });
 
-  it('keeps a real conflict button busy until durable settlement returns, then removes the resolved card', async () => {
+  it('does not clear a conflict from a project-wide choice without authoritative settlement', async () => {
     const fixture = await render('conflicts');
-    let finish!: () => void;
-    fixture.componentInstance.memory.holdResolutionUntil(new Promise<void>(resolve => { finish = resolve; }));
+    const before = await fixture.componentInstance.memory.getAllConflicts();
     const network = vi.spyOn(globalThis, 'fetch'); const storage = vi.spyOn(Storage.prototype, 'setItem');
     const button = Array.from(fixture.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>)
-      .find(item => item.textContent?.trim() === '\u672c\u5730\u8986\u76d6\u4e91\u7aef')!;
+      .find(item => item.textContent?.trim() === '本地覆盖云端')!;
     expect(button).toBeTruthy(); button.click();
     await vi.waitFor(() => {
-      fixture.detectChanges(); expect(button.disabled).toBe(true);
+      fixture.detectChanges();
       expect(fixture.componentInstance.memory.conflictCount()).toBe(1);
-    });
-    finish(); await fixture.whenStable(); fixture.detectChanges();
-    expect(fixture.componentInstance.memory.conflictCount()).toBe(0);
+      });
+    expect(await fixture.componentInstance.memory.getAllConflicts()).toEqual(before);
     expect(network).not.toHaveBeenCalled(); expect(storage).not.toHaveBeenCalled();
     network.mockRestore(); storage.mockRestore();
   });
-
-  it.each(['resolution', 'resolution-stale'])('mounts the real conflict modal immediately in %s without cloud or storage writes', async state => {
+  it.each(['resolution', 'resolution-stale'])('keeps conflict modal actions unconfirmed in preview for %s', async state => {
     const network = vi.spyOn(globalThis, 'fetch');
     const storage = vi.spyOn(Storage.prototype, 'setItem');
     try {
@@ -91,7 +360,9 @@ describe('DemoDashboardPreviewComponent', () => {
       expect(storage).not.toHaveBeenCalled();
       await fixture.componentInstance.resolveFixture();
       fixture.detectChanges(); await fixture.whenStable(); fixture.detectChanges();
-      expect(fixture.componentInstance.memory.conflictCount()).toBe(0);
+      expect(fixture.componentInstance.memory.conflictCount()).toBe(1);
+      expect(fixture.componentInstance.state()).toBe(state);
+      expect(fixture.componentInstance.memory.message()).toContain('预览未执行云端同步');
       expect(network).not.toHaveBeenCalled();
       expect(storage).not.toHaveBeenCalled();
     } finally { network.mockRestore(); storage.mockRestore(); }
@@ -106,10 +377,10 @@ describe('DemoDashboardPreviewComponent', () => {
     // Vitest JIT does not run Angular's signal input/output compiler transform.
     originalInputs = diffDefinition.inputs; originalOutputs = diffDefinition.outputs;
     diffDefinition.inputs = { ...originalInputs };
-    for (const name of ['localTasks', 'remoteTasks', 'selectable', 'recommendations']) {
+    for (const name of ['localTasks', 'remoteTasks', 'selectable', 'recommendations', 'conflictKey', 'applyEnabled', 'pendingSelectionCount', 'additionalChoiceCount', 'additionalSelectedCount', 'showFilters', 'showFooter']) {
       diffDefinition.inputs[name] = [name, 1, null];
     }
-    diffDefinition.outputs = { ...originalOutputs, selectionChange: 'selectionChange' };
+    diffDefinition.outputs = { ...originalOutputs, selectionChange: 'selectionChange', applySelection: 'applySelection' };
   });
   afterEach(() => {
     TestBed.resetTestingModule();
@@ -152,7 +423,7 @@ describe('DemoDashboardPreviewComponent', () => {
     expect(next.componentInstance.memory.conflictCount()).toBe(1);
   });
 
-  it('mounts actionable conflict provenance immediately and resolves only the memory fixture', async () => {
+  it('shows actionable conflict provenance and retains it when preview cannot settle remotely', async () => {
     const fixture = await render('conflicts');
     expect(fixture.debugElement.query(By.directive(DashboardModalComponent))).toBeTruthy();
     expect(fixture.componentInstance.memory.conflictCount()).toBe(1);
@@ -162,11 +433,19 @@ describe('DemoDashboardPreviewComponent', () => {
     expect(diff.componentInstance.remoteTasks()).toHaveLength(1);
     expect(fixture.nativeElement.textContent).toContain('1 个对象');
     expect(fixture.nativeElement.textContent).toContain('5 条记录');
+    const fieldEvidence = fixture.nativeElement.querySelector('[data-testid=conflict-field-evidence]') as HTMLDetailsElement;
+    expect(fieldEvidence).toBeTruthy();
+    expect(fieldEvidence.open).toBe(false);
+    expect(fixture.nativeElement.textContent).toContain('字段来源');
+    expect(fixture.nativeElement.textContent).toContain('待确认的本地编辑');
+    expect(fixture.nativeElement.textContent).toContain('云端保存的更新内容');
+    expect(fixture.nativeElement.textContent).toContain('共同基线不可用');
+    expect(fixture.nativeElement.textContent).not.toContain('operationId');
     const evidence = fixture.nativeElement.querySelector('[data-testid=conflict-operation-evidence]') as HTMLDetailsElement;
     expect(evidence).toBeTruthy(); expect(evidence.open).toBe(false);
     expect(fixture.nativeElement.textContent).not.toContain('操作语义：');
     evidence.open = true;
-    expect(fixture.nativeElement.textContent).toContain('项任务');
+    expect(fixture.nativeElement.textContent).toContain('条记录');
     expect(fixture.nativeElement.textContent).toContain('最新云端：');
     expect(fixture.nativeElement.textContent).toContain('云端保存的更新内容');
     expect(fixture.nativeElement.textContent).not.toContain('历史操作时的云端记录');
@@ -186,7 +465,7 @@ describe('DemoDashboardPreviewComponent', () => {
     expect(button).toBeTruthy();
     button!.click();
     await fixture.whenStable(); fixture.detectChanges();
-    expect(fixture.componentInstance.memory.conflictCount()).toBe(0);
+    expect(fixture.componentInstance.memory.conflictCount()).toBe(1);
     expect(network).not.toHaveBeenCalled(); expect(storageWrite).not.toHaveBeenCalled();
     network.mockRestore(); storageWrite.mockRestore();
   });
@@ -233,7 +512,9 @@ describe('DemoDashboardPreviewComponent', () => {
     await fixture.whenStable();
     fixture.detectChanges();
     expect(fixture.componentInstance.memory.queueSize()).toBe(0);
-    expect(fixture.nativeElement.textContent).toContain('所有操作已同步完成');
+    expect(fixture.nativeElement.textContent).toContain('当前没有待处理操作');
+    expect(fixture.nativeElement.textContent).not.toContain('所有操作已同步完成');
+    expect(fixture.nativeElement.textContent).toContain('这不代表历史写入均已收到云端确认。');
     expect(storageWrite).not.toHaveBeenCalled();
     expect(network).not.toHaveBeenCalled();
     storageWrite.mockRestore(); network.mockRestore();
@@ -259,12 +540,12 @@ describe('DemoDashboardPreviewComponent', () => {
     expect(button).toBeTruthy(); button!.click(); await fixture.whenStable(); fixture.detectChanges();
     expect(dismiss).toHaveBeenCalledWith(selected.action.id,selected);
     expect(fixture.componentInstance.memory.deadLetterSize()).toBe(0);
-    expect(fixture.nativeElement.textContent).toContain('队列为空');
+    expect(fixture.nativeElement.textContent).toContain('当前没有待处理操作');
   });
   it('renders a direct result state without performing any dismissal', async () => {
     const fixture = await render('dismissed');
     expect(fixture.componentInstance.memory.deadLetterSize()).toBe(0);
-    expect(fixture.nativeElement.textContent).toContain('队列为空');
+    expect(fixture.nativeElement.textContent).toContain('当前没有待处理操作');
   });
   it('retains the real failed row when dismissal is not saved', async () => {
     const fixture = await render('dismiss-failed');

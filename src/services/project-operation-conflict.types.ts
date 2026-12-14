@@ -3,6 +3,29 @@ import type { Result, OperationError } from '../utils/result';
 import type { TaskDeleteBaseUpdatedAtMap } from './action-queue.types';
 import type { ConflictRecord, OperationConflictRecord } from './conflict-storage.helpers';
 
+/**
+ * 结构化合并失败读模型：仅用于本轮 UI 传输，绝不写入 `ConflictRecord`。
+ * owner/fence/session/全量指纹共同绑定，任一项漂移即视为过期。
+ */
+export interface ConflictResolutionFailureView {
+  schemaVersion: 1;
+  code: 'CONNECTION_MERGE_BLOCKED';
+  failureKind: 'strict-connection-merge-blocked';
+  projectId: string;
+  action: 'merge' | 'plan';
+  ownerUserId: string;
+  sessionGeneration: number;
+  /** 仅内存保存，用于读取时比对；不随导出或 UI 输出。 */
+  authFence?: string;
+  /** 覆盖记录全部可枚举字段的指纹，不只是旧 conflict fingerprint。 */
+  conflictFullFingerprint: string;
+  createdAt: string;
+  message: string;
+  issues: Array<Record<string, unknown>>;
+  originalEvidenceRetained: true;
+  actions: ReadonlyArray<'retry-remote' | 'use-local' | 'use-remote' | 'export-conflict-evidence'>;
+}
+
 export type ProjectSessionContext = {
   ownerUserId: string | null;
   sessionGeneration: number;

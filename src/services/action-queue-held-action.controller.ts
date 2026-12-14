@@ -55,6 +55,8 @@ export interface LocalHandoffTransitionInput extends LocalHandoffIdentity {
   expectedState: ProjectConflictLocalHandoffState;
   nextState: ProjectConflictLocalHandoffState;
   transitionedAt: string;
+  /** Present only for a terminal remote-baseline rejection requiring a new decision. */
+  staleRejectionReason?: string;
 }
 
 export type LocalHandoffQueueMutationResult =
@@ -231,7 +233,13 @@ export class ActionQueueHeldActionController {
           : input.nextState === 'effects-applied'
             ? { effectsAppliedAt: input.transitionedAt }
             : input.nextState === 'complete'
-              ? { completedAt: input.transitionedAt }
+              ? {
+                  completedAt: input.transitionedAt,
+                  ...(input.staleRejectionReason === undefined ? {} : {
+                    staleRejectedAt: input.transitionedAt,
+                    staleRejectionReason: input.staleRejectionReason,
+                  }),
+                }
               : {};
         const updatedAction: QueuedAction = {
           ...action,
@@ -382,6 +390,9 @@ function matchesLocalHandoffBaseIdentity(
 }
 
 function isSupportedLocalHandoffTransition(input: LocalHandoffTransitionInput): boolean {
+  if (input.nextState === 'complete' && input.staleRejectionReason !== undefined) {
+    return input.expectedState !== 'complete';
+  }
   return (input.expectedState === 'required' && input.nextState === 'reserved')
     || (input.expectedState === 'reserved' && input.nextState === 'effects-applied')
     || (input.expectedState === 'effects-applied' && input.nextState === 'complete');

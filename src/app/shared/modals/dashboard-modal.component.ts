@@ -5,19 +5,28 @@ import type { DeadLetterItem } from '../../../services/action-queue.types';
 import { SyncStateService } from '../../core/services/sync/sync-state.service';
 import { RetryQueueService } from '../../core/services/sync/retry-queue.service';
 import { AuthService } from '../../../services/auth.service';
+import { adaptDataSafetyExport } from '../../../services/data-safety-export-evidence';
+import { serializeRawEvidence } from '../../../services/data-safety-evidence-json';
 import { ConflictStorageService, ConflictRecord } from '../../../services/conflict-storage.service';
 import { ProjectOperationService } from '../../../services/project-operation.service';
+import type { ConflictResolutionFailureView } from '../../../services/project-operation-conflict.types';
+import { UserSessionService } from '../../../services/user-session.service';
+import {
+  buildConflictEvidenceExport,
+  sha256Hex,
+  toConflictEvidenceSources,
+} from '../../../services/conflict-evidence-export';
 import { ToastService } from '../../../services/toast.service';
 import { SyncCoordinatorService } from '../../../services/sync-coordinator.service';
 import { ConflictAutoResolverService, AutoResolutionReport } from '../../../services/conflict-auto-resolver.service';
-import { type ConflictResolutionPlan, type TaskResolutionChoice } from '../../../services/conflict-resolution.types';
+import { type ConnectionResolutionChoice, type ConflictFieldEvidence, type ConflictResolutionPlan, type TaskResolutionChoice } from '../../../services/conflict-resolution.types';
 import {
   captureConflictFingerprint,
   doesStoredConflictMatchFingerprint,
   type ConflictFingerprint,
 } from '../../../services/project-operation-conflict-fingerprint';
-import type { Connection, Task } from '../../../models';
-import { ConflictTaskDiffComponent, TaskResolutionMap } from '../components/conflict-task-diff.component';
+import type { Connection, Project, Task } from '../../../models';
+import { ConflictTaskDiffComponent, getSelectableConflictTaskIds, TaskResolutionMap } from '../components/conflict-task-diff.component';
 import { ProjectStore } from '../../core/state/stores';
 import { ProjectStateService } from '../../../services/project-state.service';
 import { LoggerService } from '../../../services/logger.service';
@@ -43,8 +52,173 @@ interface OperationConflictSummary {
   snapshotNote: string;
 }
 
+interface ConnectionConflictCandidate {
+  side: 'local' | 'remote';
+  id: string;
+  source: string;
+  target: string;
+  relationKind: string;
+  identityVersion: string;
+}
+
+interface ConnectionConflictGroup {
+  key: string;
+  label: string;
+  reason: string;
+  candidates: ConnectionConflictCandidate[];
+}
+
+function connectionIdentityVersion(connection: Connection): 1 | 2 | 'unknown' {
+  if (connection.identityVersion === 1 || connection.identityVersion === 2) return connection.identityVersion;
+  if (connection.identityVersion === undefined || connection.identityVersion === null) return 1;
+  return 'unknown';
+}
+
+function connectionRelationKind(connection: Connection): string {
+  const version = connectionIdentityVersion(connection);
+  return version === 2 ? '独立关系' : version === 1 ? '端点唯一' : '未知关系';
+}
+
+function connectionEvidenceLabel(connection: Connection): string {
+  const endpoints = `${connection.source || '?'} -> ${connection.target || '?'}`;
+  const version = connectionIdentityVersion(connection);
+  return `#${connection.id} · ${connectionRelationKind(connection)} · v${version} · ${endpoints}`
+    + (connection.title ? ` · ${connection.title}` : '');
+}
+
+function projectConnections(project: Project | undefined): Project['connections'] {
+  return Array.isArray(project?.connections) ? project.connections : [];
+}
+
+function connectionCandidate(connection: Connection, side: 'local' | 'remote'): ConnectionConflictCandidate {
+  return {
+    side,
+    id: connection.id,
+    source: connection.source,
+    target: connection.target,
+    relationKind: connectionRelationKind(connection),
+    identityVersion: String(connectionIdentityVersion(connection)),
+  };
+}
+
+function addConnectionConflictGroup(
+  groups: Map<string, ConnectionConflictGroup>,
+  group: ConnectionConflictGroup,
+): void {
+  const existing = groups.get(group.key);
+  if (!existing) {
+    groups.set(group.key, group);
+    return;
+  }
+  const seen = new Set(existing.candidates.map(candidate => `${candidate.side}:${candidate.id}:${candidate.source}:${candidate.target}`));
+  for (const candidate of group.candidates) {
+    const key = `${candidate.side}:${candidate.id}:${candidate.source}:${candidate.target}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    existing.candidates.push(candidate);
+  }
+}
+
+function collectIdConflictGroups(
+  local: Project['connections'],
+  remote: Project['connections'],
+): Map<string, ConnectionConflictGroup> {
+  const groups = new Map<string, ConnectionConflictGroup>();
+  const localById = new Map<string, Connection[]>();
+  const remoteById = new Map<string, Connection[]>();
+  for (const connection of local) localById.set(connection.id, [...(localById.get(connection.id) ?? []), connection]);
+  for (const connection of remote) remoteById.set(connection.id, [...(remoteById.get(connection.id) ?? []), connection]);
+
+  for (const [id, localCopies] of localById) {
+    const remoteCopies = remoteById.get(id);
+    if (!remoteCopies) continue;
+    for (const localCopy of localCopies) {
+      for (const remoteCopy of remoteCopies) {
+        const payloadDiffers = localCopy.source !== remoteCopy.source || localCopy.target !== remoteCopy.target;
+        const versionDiffers = connectionIdentityVersion(localCopy) !== connectionIdentityVersion(remoteCopy);
+        if (!payloadDiffers && !versionDiffers) continue;
+        // Tombstone wins over active identity edits; do not offer a side that would resurrect it.
+        if (localCopy.deletedAt || remoteCopy.deletedAt) continue;
+        addConnectionConflictGroup(groups, {
+          key: `id:${id}`,
+          label: `关系 ID ${id}`,
+          reason: payloadDiffers ? '端点不同' : '身份版本不同',
+          candidates: [connectionCandidate(localCopy, 'local'), connectionCandidate(remoteCopy, 'remote')],
+        });
+      }
+    }
+  }
+  return groups;
+}
+
+function collectEndpointConflictGroups(
+  local: Project['connections'],
+  remote: Project['connections'],
+): Map<string, ConnectionConflictGroup> {
+  const groups = new Map<string, ConnectionConflictGroup>();
+  const buckets = new Map<string, { source: string; target: string; candidates: ConnectionConflictCandidate[] }>();
+  for (const [side, connections] of [['local', local], ['remote', remote]] as const) {
+    for (const connection of connections) {
+      if (connection.deletedAt || connectionIdentityVersion(connection) !== 1) continue;
+      const key = JSON.stringify([connection.source, connection.target]);
+      const bucket = buckets.get(key) ?? { source: connection.source, target: connection.target, candidates: [] };
+      bucket.candidates.push(connectionCandidate(connection, side));
+      buckets.set(key, bucket);
+    }
+  }
+  for (const [key, bucket] of buckets) {
+    if (new Set(bucket.candidates.map(candidate => candidate.id)).size < 2) continue;
+    addConnectionConflictGroup(groups, {
+      key: `endpoint:${key}`,
+      label: `${bucket.source} → ${bucket.target}`,
+      reason: '旧版端点身份冲突',
+      candidates: bucket.candidates,
+    });
+  }
+  return groups;
+}
+
+function buildConnectionConflictGroups(
+  local: Project['connections'],
+  remote: Project['connections'],
+): ConnectionConflictGroup[] {
+  const groups = new Map<string, ConnectionConflictGroup>();
+  for (const group of [
+    ...collectIdConflictGroups(local, remote).values(),
+    ...collectEndpointConflictGroups(local, remote).values(),
+  ]) addConnectionConflictGroup(groups, group);
+  return [...groups.values()].sort((left, right) => left.label.localeCompare(right.label));
+}
+
+function buildConnectionChoices(
+  groups: readonly ConnectionConflictGroup[],
+  selections: ReadonlyMap<string, ConnectionResolutionChoice> | undefined,
+): Record<string, ConnectionResolutionChoice> {
+  const choices: Record<string, ConnectionResolutionChoice> = {};
+  for (const group of groups) {
+    const side = selections?.get(group.key);
+    if (!side) continue;
+    const candidates = group.candidates.filter(candidate => candidate.side === side);
+    if (candidates.length !== 1) continue;
+    choices[candidates[0].id] = side;
+  }
+  return choices;
+}
+
+function pendingConnectionGroups(
+  groups: readonly ConnectionConflictGroup[],
+  selections: ReadonlyMap<string, ConnectionResolutionChoice> | undefined,
+): number {
+  return groups.filter(group => {
+    const side = selections?.get(group.key);
+    return !side || group.candidates.filter(candidate => candidate.side === side).length !== 1;
+  }).length;
+}
+
 interface ConflictItem {
   projectId: string; projectName: string; reason: string; reasonLabel: string;
+  /** 稳定冲突身份；用于清空子组件的旧逐项选择。 */
+  conflictKey: string;
   conflictedAt: string; localTaskCount: number; remoteTaskCount: number;
   /** 本地任务原始数组（供 ConflictTaskDiff 组件使用） */
   localTasks: Task[];
@@ -53,6 +227,12 @@ interface ConflictItem {
   /** 操作级冲突证据摘要，用于展示 task/connection 级不可自动合并的写入 */
   operationConflictSummaries: OperationConflictSummary[];
   operationConflictEntityCount: number;
+  /** 持久化的字段级 local/remote 证据；旧记录没有时为空。 */
+  fieldConflicts: ConflictFieldEvidence[];
+  /** 连接身份冲突及可显式选择的本地/云端候选。 */
+  connectionConflictGroups?: ConnectionConflictGroup[];
+  /** 用户按连接冲突组选择保留侧。 */
+  connectionResolutions?: Map<string, ConnectionResolutionChoice>;
   isResolving: boolean;
   hasStoredDecision?: boolean;
   /** 自动解决报告 */
@@ -67,6 +247,8 @@ interface ConflictItem {
   selectiveMode?: boolean;
   /** 当前正在执行的冲突处理动作 */
   activeResolution?: ConflictAction | null;
+  /** 严格连接合并被阻止时的结构化失败；volatile，绝不来自持久化记录 */
+  mergeFailure?: ConflictResolutionFailureView | null;
   /**
    * 2026-05-15 新增：本地已不再持有的项目（被删除/未同步过来）。
    * 用于显示"项目已删除"标签和"丢弃此冲突记录"按钮，避免状态机永久卡住。
@@ -81,6 +263,7 @@ interface ConflictItem {
   imports: [CommonModule, ConflictTaskDiffComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: './dashboard-modal.component.html',
+  styleUrl: './dashboard-modal.component.css',
 })
 export class DashboardModalComponent implements OnInit {
   private actionQueue = inject(ActionQueueService);
@@ -96,6 +279,7 @@ export class DashboardModalComponent implements OnInit {
   private readonly projectState = inject(ProjectStateService);
   private readonly disasterBackup = inject(DisasterBackupService);
   private readonly logger = inject(LoggerService).category('DashboardModal');
+  private readonly userSession = inject(UserSessionService);
   readonly isExportingSafetyPackage = signal(false);
 
   @Output() close = new EventEmitter<void>();
@@ -106,6 +290,29 @@ export class DashboardModalComponent implements OnInit {
    * 用于侧边栏冲突计数入口直达 conflicts Tab。
    */
   readonly initialTab = input<TabKey | undefined>(undefined);
+  readonly selectableTaskCount = computed(() => this.conflictItems().reduce(
+    (total, item) => total + this.taskChoiceCount(item), 0,
+  ));
+
+  taskChoiceCount(conflict: ConflictItem): number {
+    return getSelectableConflictTaskIds(conflict.localTasks, conflict.remoteTasks).length;
+  }
+
+  selectedTaskCount(conflict: ConflictItem): number {
+    return getSelectableConflictTaskIds(conflict.localTasks, conflict.remoteTasks)
+      .filter(id => conflict.taskResolutions?.has(id)).length;
+  }
+
+  conflictChoiceCount(conflict: ConflictItem): number {
+    return this.taskChoiceCount(conflict) + (conflict.connectionConflictGroups?.length ?? 0);
+  }
+
+  selectedConflictChoiceCount(conflict: ConflictItem): number {
+    const selectedConnections = (conflict.connectionConflictGroups?.length ?? 0)
+      - this.getPendingConnectionSelections(conflict);
+    return this.selectedTaskCount(conflict) + Math.max(0, selectedConnections);
+  }
+
 
   readonly isLoggedIn = computed(() => !!this.authService.currentUserId());
 
@@ -175,11 +382,9 @@ export class DashboardModalComponent implements OnInit {
     try {
       await this.retryQueue.processQueue(undefined, true);
       await this.actionQueue.processQueue();
-      const reviewCount = this.retryQueue.legacyReviewCount?.() ?? 0;
-      const unknownReview = this.retryQueue.hasUnknownOwnerLegacyReview?.() ?? false;
       const pending = this.pendingCount() + (this.syncService.syncState().pendingCount ?? 0);
-      if (this.deadLetterCount() > 0 || reviewCount > 0 || unknownReview || pending > 0 || this.hasIssues()) {
-        this.toastService.warning('同步仍需核对', `本地数据仍保留：${this.deadLetterCount()} 个失败操作，${reviewCount} 个待核对记录${unknownReview ? '；另有未归属材料（未自动认领）' : ''}。请先导出完整队列备份；本次不确认全部同步成功。`);
+      if (this.deadLetterCount() > 0 || pending > 0 || this.hasIssues()) {
+        this.toastService.warning('同步仍需核对', `本地数据仍保留：${this.deadLetterCount()} 个失败操作，${pending} 个待处理写入。请先导出完整队列备份；本次不确认全部同步成功。`);
       } else {
         this.toastService.warning('同步检查已结束', '当前未显示待处理操作；这不确认历史写入全部成功，请核对关键数据。');
       }
@@ -219,22 +424,30 @@ export class DashboardModalComponent implements OnInit {
     this.isExportingSafetyPackage.set(true);
     try {
       const projects = this.projectState.getProjectsWithCurrentData();
-      const { blob, deferredCloudUserState } = await this.disasterBackup.buildLocalBlob(projects, {
-        autoBackupEnabled: false,
-        autoBackupIntervalMs: 0,
+      const result = await adaptDataSafetyExport({
+        strict: () => this.disasterBackup.buildLocalBlob(projects, {
+          autoBackupEnabled: false,
+          autoBackupIntervalMs: 0,
+        }).then(value => ({ value, deferredCloudUserState: value.deferredCloudUserState })),
+        readEvidence: (_error, context) => this.disasterBackup.readRawExportEvidence(() => this.projectState.getProjectsWithCurrentData(), context),
+        ownerUserId: () => this.authService.currentUserId(),
+        authFence: () => this.authService.captureAuthIdentityFence(),
       });
-      const url = URL.createObjectURL(blob);
-      try {
-        const anchor = document.createElement('a');
-        anchor.href = url;
-        anchor.download = `nanoflow-full-recovery-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.json`;
-        document.body.appendChild(anchor);
-        anchor.click();
-        document.body.removeChild(anchor);
-      } finally {
-        URL.revokeObjectURL(url);
+
+      if (result.kind === 'raw-evidence') {
+        this.downloadBlob(
+          new Blob([serializeRawEvidence(result.evidence).text], { type: 'application/json' }),
+          `nanoflow-export-evidence-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.json`,
+        );
+        this.toastService.warning('原始证据已导出；不可直接恢复', '连接 identityVersion 无法校验，已保留原始项目、任务、连接与本地队列证据。');
+        return;
       }
-      if (deferredCloudUserState) {
+
+      this.downloadBlob(
+        result.value.blob,
+        `nanoflow-full-recovery-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.json`,
+      );
+      if (result.deferredCloudUserState) {
         this.toastService.warning('完整恢复包已导出', '云端用户状态本次未完整读取，包内 coverage 会标明该限制。');
       } else {
         this.toastService.success('完整恢复包已导出', '待核对记录、冲突证据与本地恢复材料已包含。');
@@ -247,6 +460,20 @@ export class DashboardModalComponent implements OnInit {
     }
   }
 
+  private downloadBlob(blob: Blob, filename: string): void {
+    const url = URL.createObjectURL(blob);
+    try {
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
   clearAllDeadLetters(): void {
     if (this.hasPreservedRemoteFocusConflict()) return;
     this.actionQueue.clearDeadLetterQueue();
@@ -255,16 +482,38 @@ export class DashboardModalComponent implements OnInit {
 
   async resyncProject(): Promise<void> {
     if (this.isResyncing()) return;
+    if (!this.isOnline()) {
+      this.toastService.warning('当前离线', '本地更改已保存；联网后会自动同步。');
+      return;
+    }
     this.isResyncing.set(true);
     try {
       const result = await this.syncCoordinator.resyncActiveProject();
-      if (result.success) {
-        result.conflictDetected
-          ? this.toastService.warning('同步完成', result.message, { duration: 5000 })
-          : this.toastService.success('同步完成', result.message);
-      } else {
-        this.toastService.error('同步失败', result.message);
+      await this.loadConflicts();
+      if (result.queued) {
+        this.toastService.warning('本地更改已排队', result.message);
+        return;
       }
+      if (!result.success) {
+        this.toastService.error('同步失败', result.message);
+        return;
+      }
+
+      const pending = this.pendingCount() + this.deadLetterCount();
+      if (!this.conflictReadVerified || result.conflictDetected || this.conflictItems().length > 0 || this.conflictCount() > 0) {
+        this.toastService.warning('云端状态已刷新', result.message, { duration: 5000 });
+        return;
+      }
+      if (pending > 0) {
+        this.toastService.warning(
+          '云端状态已刷新，本地仍有待处理操作',
+          `${pending} 个本地操作待同步。请先导出恢复包再继续核对。`,
+          { duration: 6000 },
+        );
+        return;
+      }
+
+      this.toastService.success('同步完成', result.message);
     } catch {
       this.toastService.error('同步错误', '重新同步时发生意外错误');
     } finally {
@@ -313,20 +562,33 @@ export class DashboardModalComponent implements OnInit {
   }
 
   private readonly activeResolutions = new Map<string, ConflictAction>();
+  private readonly exportingEvidence = new Set<string>();
   private conflictLoadGeneration = 0;
+  private conflictReadVerified = false;
 
   async loadConflicts(): Promise<void> {
     const generation = ++this.conflictLoadGeneration;
     const owner = this.authService.currentUserId();
-    const conflicts = await this.conflictStorage.getAllConflicts();
+    this.conflictReadVerified = false;
+    let conflicts: ConflictRecord[];
+    try {
+      conflicts = await this.conflictStorage.getAllConflicts({ requireCompleteRead: true });
+    } catch (error) {
+      this.logger.warn('冲突读取失败，保留当前界面与决策', error);
+      this.toastService.warning('暂时无法核实冲突状态', '本地记录仍保留，请稍后重试。');
+      return;
+    }
     if (generation !== this.conflictLoadGeneration || owner !== this.authService.currentUserId()) return;
+    this.conflictReadVerified = true;
     const previous = new Map(this.conflictItems().map(item => [item.projectId, item]));
     const items: ConflictItem[] = conflicts.map(record => {
       const item = this.mapConflictToItem(record);
       const prior = previous.get(record.projectId);
+      item.mergeFailure = this.resolveMergeFailure(record);
       if (!item.hasStoredDecision && prior?.sourceFingerprint
         && doesStoredConflictMatchFingerprint(record, prior.sourceFingerprint)) {
         item.taskResolutions = prior.taskResolutions;
+        item.connectionResolutions = prior.connectionResolutions;
         item.selectiveMode = prior.selectiveMode;
       }
       return item;
@@ -339,6 +601,16 @@ export class DashboardModalComponent implements OnInit {
     }
   }
 
+  /**
+   * 读取结构化失败并绑定到 exact stored conflict：owner/fence/session/全量指纹
+   * 任一漂移都不会显示到当前条目上。
+   */
+  private resolveMergeFailure(record: ConflictRecord): ConflictResolutionFailureView | null {
+    const failure = this.projectOps.readConflictResolutionFailure(record.projectId);
+    if (!failure) return null;
+    return this.projectOps.doesConflictFailureMatchStoredConflict(failure, record) ? failure : null;
+  }
+
   private mapConflictToItem(record: ConflictRecord): ConflictItem {
     const localTasks = this.mergeTaskOperationConflictEvidence(
       Array.isArray(record.localProject?.tasks) ? record.localProject.tasks : [],
@@ -346,8 +618,25 @@ export class DashboardModalComponent implements OnInit {
       'local',
     );
     const remoteSnapshot = Array.isArray(record.remoteProject?.tasks) ? record.remoteProject.tasks : [];
-    const remoteSnapshotFresh = record.remoteSnapshotFresh === true && !!record.remoteProject;
+    const activeConflict = this.syncCoordinator.conflictData();
+    const activeConflictMatchesRecord = !!activeConflict
+      && activeConflict.projectId === record.projectId
+      && activeConflict.conflictedAt === record.conflictedAt;
+    // Restored active conflicts explicitly demote the captured remote snapshot to stale.
+    // The persisted record may still carry the capture-time fresh flag, so the active
+    // conflict is authoritative only when it is the exact same conflict round.
+    // Active conflict state may only demote a persisted fresh snapshot; it must
+    // never promote a superseded persisted `false` back to fresh.
+    const remoteSnapshotFresh = record.remoteSnapshotFresh === true
+      && (!activeConflictMatchesRecord || activeConflict.remoteSnapshotFresh === true)
+      && !!record.remoteProject;
     const remoteTasks = remoteSnapshotFresh ? remoteSnapshot : [];
+    const connectionConflictGroups = remoteSnapshotFresh
+      ? buildConnectionConflictGroups(
+        projectConnections(record.localProject),
+        projectConnections(record.remoteProject),
+      )
+      : [];
 
     // Historical operation evidence is auditable context, not a current remote baseline.
     const autoReport = remoteSnapshotFresh
@@ -361,6 +650,7 @@ export class DashboardModalComponent implements OnInit {
     return {
       projectId: record.projectId,
       projectName: record.localProject?.name || record.remoteProject?.name || '未知项目',
+      conflictKey: `${record.projectId}:${record.conflictedAt}:${remoteSnapshotFresh ? 'fresh' : 'stale'}`,
       reason: record.reason,
       reasonLabel: record.operationConflicts?.length ? '操作写入冲突' : this.getReasonLabel(record.reason),
       conflictedAt: record.conflictedAt,
@@ -368,16 +658,23 @@ export class DashboardModalComponent implements OnInit {
       remoteTaskCount: remoteTasks.length,
       localTasks,
       remoteTasks,
-      operationConflictSummaries: this.mapOperationConflictSummaries(record),
+      operationConflictSummaries: this.mapOperationConflictSummaries(
+        remoteSnapshotFresh === (record.remoteSnapshotFresh === true)
+          ? record
+          : { ...record, remoteSnapshotFresh },
+      ),
       operationConflictEntityCount: new Set((record.operationConflicts ?? [])
         .map(conflict => `${conflict.entityType}:${conflict.entityId}`)).size,
+      fieldConflicts: Array.isArray(record.fieldConflicts) ? record.fieldConflicts : [],
+      connectionConflictGroups,
+      connectionResolutions: new Map(),
       isResolving: this.activeResolutions.has(record.projectId),
       activeResolution: this.activeResolutions.get(record.projectId) ?? null,
       hasStoredDecision: !!record.localHandoff,
       autoReport,
       remoteSnapshotFresh,
       sourceFingerprint: captureConflictFingerprint(record, null, this.authService.currentUserId()),
-      selectiveMode: false,
+      selectiveMode: true,
       isOrphan,
     };
   }
@@ -492,9 +789,7 @@ export class DashboardModalComponent implements OnInit {
     }
 
     if (entityType === 'connection') {
-      const connection = entity as Connection;
-      const endpoints = `${connection.source || '?'} -> ${connection.target || '?'}`;
-      return connection.title ? `${endpoints} · ${connection.title}` : endpoints;
+      return connectionEvidenceLabel(entity as Connection);
     }
 
     const task = entity as Task;
@@ -508,7 +803,7 @@ export class DashboardModalComponent implements OnInit {
   async discardOrphanConflict(projectId: string): Promise<void> {
     if (this.activeResolutions.has(projectId)) return;
     try {
-      const stored = await this.conflictStorage.getConflict(projectId);
+      const stored = await this.conflictStorage.getConflict(projectId, { requireCompleteRead: true });
       if (stored?.localHandoff) { await this.loadConflicts(); return; }
       const ok = await this.conflictStorage.deleteConflict(projectId);
       if (ok) {
@@ -554,13 +849,52 @@ export class DashboardModalComponent implements OnInit {
     );
   }
 
+  /** 切换某个连接冲突组的保留侧。 */
+  selectConnectionCandidate(projectId: string, groupKey: string, side: ConnectionResolutionChoice): void {
+    this.conflictItems.update(items =>
+      items.map(item => {
+        if (item.projectId !== projectId || item.hasStoredDecision || item.isResolving) return item;
+        const next = new Map(item.connectionResolutions ?? []);
+        if (next.get(groupKey) === side) next.delete(groupKey);
+        else next.set(groupKey, side);
+        return { ...item, connectionResolutions: next };
+      })
+    );
+  }
+
+  connectionSelection(conflict: ConflictItem, groupKey: string): ConnectionResolutionChoice | undefined {
+    return conflict.connectionResolutions?.get(groupKey);
+  }
+
   /**
    * 应用系统自动解决建议
    * 将 auto/suggest 的推荐直接应用，manual 的保留用户已有选择
    */
-  async applyAutoResolution(conflict: ConflictItem): Promise<void> {
+  async applySelectiveResolution(conflict: ConflictItem): Promise<void> {
+    if (!conflict.selectiveMode || conflict.hasStoredDecision || conflict.isResolving) return;
+    if (!conflict.remoteSnapshotFresh) {
+      this.toastService.warning('无法应用逐项选择', '当前云端快照不是本轮最新结果，请先重新同步。');
+      return;
+    }
+    if (this.getPendingConflictSelections(conflict) > 0) {
+      this.toastService.warning('还有未确认的冲突', `请先确认剩余 ${this.getPendingConflictSelections(conflict)} 项。`);
+      return;
+    }
+    if ((conflict.taskResolutions?.size ?? 0) + (conflict.connectionResolutions?.size ?? 0) === 0) {
+      this.toastService.warning('尚未选择', '请先为差异任务选择保留本地或云端。');
+      return;
+    }
+    await this.applyConflictPlan(conflict, 'selective');
+  }
+
+  private async applyAutoResolutionPlan(conflict: ConflictItem): Promise<void> {
+    await this.applyConflictPlan(conflict, 'auto');
+  }
+
+  private async applyConflictPlan(conflict: ConflictItem, mode: 'auto' | 'selective'): Promise<void> {
     if (this.activeResolutions.has(conflict.projectId)) return;
-    if (!conflict.autoReport) return;
+    const hasTaskSelections = (conflict.taskResolutions?.size ?? 0) > 0;
+    if (!conflict.autoReport && !(conflict.connectionConflictGroups?.length) && !(mode === 'selective' && hasTaskSelections)) return;
     if (conflict.hasStoredDecision || !conflict.remoteSnapshotFresh) {
       this.toastService.warning('建议暂不可直接应用', '当前云端快照不是本轮最新结果，请先重新同步或逐项确认后再处理');
       return;
@@ -574,17 +908,22 @@ export class DashboardModalComponent implements OnInit {
       const resolved = await this.projectOps.resolveConflictWithPlan(conflict.projectId, plan, { backgroundPersist: false });
       await this.loadConflicts();
 
-      if (!resolved || this.conflictItems().some(item => item.projectId === conflict.projectId)) {
+      if (this.showStructuredFailureIfAny(conflict.projectId)) return;
+      if (!resolved || !this.conflictReadVerified || this.conflictItems().some(item => item.projectId === conflict.projectId)) {
         this.toastService.warning('冲突仍待处理', '云端尚未确认解决结果；本地冲突和操作证据已保留。');
         return;
       }
 
-      this.toastService.success('冲突已处理', '结果已确认并归档');
+      this.toastService.success('冲突已处理', mode === 'selective' ? '逐项选择已确认并归档' : '结果已确认并归档');
     } catch {
-      this.toastService.error('错误', '应用系统建议时发生意外错误');
+      this.toastService.error('错误', '应用逐项选择时发生意外错误');
     } finally {
       this.setResolving(conflict.projectId, false);
     }
+  }
+
+  async applyAutoResolution(conflict: ConflictItem): Promise<void> {
+    await this.applyAutoResolutionPlan(conflict);
   }
 
   private async ensureAutoResolutionConflictIsCurrent(conflict: ConflictItem): Promise<boolean> {
@@ -631,7 +970,8 @@ export class DashboardModalComponent implements OnInit {
       if (action === 'resume') { await this.loadConflicts(); return; }
       const resolved = await this.projectOps.resolveConflict(projectId, action, { backgroundPersist: false });
       await this.loadConflicts();
-      if (!resolved || this.conflictItems().some(item => item.projectId === projectId)) {
+      if (this.showStructuredFailureIfAny(projectId)) return;
+      if (!resolved || !this.conflictReadVerified || this.conflictItems().some(item => item.projectId === projectId)) {
         this.toastService.warning('冲突仍待处理', '尚未完成；原选择和操作证据已保留。');
         return;
       }
@@ -647,10 +987,120 @@ export class DashboardModalComponent implements OnInit {
     this.setResolving(projectId, true, 'resume');
     const completed = await this.projectOps.resumeConflictResolution(projectId);
     await this.loadConflicts();
-    if (completed && !this.conflictItems().some(item => item.projectId === projectId)) {
+    if (completed && this.conflictReadVerified && !this.conflictItems().some(item => item.projectId === projectId)) {
       this.toastService.success('原决策已完成', '结果已确认并归档');
     } else {
       this.toastService.warning('原决策尚未完成', '已保留原选择；本次未提交新选择。');
+    }
+  }
+
+  /** 有结构化失败时展示对应状态块并返回 true，避免落入通用 catch 文案。 */
+  private showStructuredFailureIfAny(projectId: string): boolean {
+    return this.conflictItems().some(item =>
+      item.projectId === projectId && !!item.mergeFailure);
+  }
+
+  getMergeFailureCandidates(failure: ConflictResolutionFailureView): Array<{ endpoint: string; ids: string[] }> {
+    const groups = new Map<string, string[]>();
+    for (const issue of failure.issues) {
+      if (issue['code'] !== 'connection-endpoint-identity-conflict') continue;
+      const endpoint = `${String(issue['source'])} → ${String(issue['target'])}`;
+      const ids = Array.isArray(issue['candidateIds']) ? issue['candidateIds'].map(String) : [];
+      groups.set(endpoint, ids);
+    }
+    return [...groups].map(([endpoint, ids]) => ({ endpoint, ids }));
+  }
+
+  /**
+   * 只读导出冲突原件：先绑定 owner/fence/session 与全量指纹，导出后再核对同一 token；
+   * 任一步漂移即放弃下载，冲突始终保留。
+   */
+  async exportConflictEvidence(projectId: string): Promise<void> {
+    if (this.activeResolutions.has(projectId) || this.exportingEvidence.has(projectId)) return;
+    this.exportingEvidence.add(projectId);
+    try {
+      const ownerUserId = this.authService.currentUserId();
+      if (!ownerUserId) {
+        this.toastService.error('未导出', '当前没有可绑定的账号；冲突仍保留。');
+        return;
+      }
+      let authFence: string;
+      try {
+        authFence = this.authService.captureAuthIdentityFence();
+      } catch {
+        this.toastService.error('未导出', '账号身份无法确认；冲突仍保留。');
+        return;
+      }
+      const sessionGeneration = this.userSession.getCurrentSessionGeneration();
+      const isCurrent = (): boolean => this.authService.currentUserId() === ownerUserId
+        && this.authService.captureAuthIdentityFence() === authFence
+        && this.userSession.getCurrentSessionGeneration() === sessionGeneration;
+
+      if (!isCurrent()) {
+        this.toastService.error('未导出', '冲突已变化；冲突仍保留。');
+        return;
+      }
+
+      const firstRead = await this.conflictStorage.readConflictEvidenceForExport(projectId, {
+        ownerUserId, authFence,
+      });
+      if (firstRead.status === 'fallback-ambiguous') {
+        this.toastService.error('未导出', '存在多份同账号冲突原件，无法完整导出；原件未改动，冲突仍保留。');
+        return;
+      }
+      if (firstRead.status !== 'captured') {
+        this.toastService.error('未导出', '无法读取冲突原件；冲突仍保留。');
+        return;
+      }
+      const sources = toConflictEvidenceSources(firstRead);
+      const failure = this.conflictItems().find(item => item.projectId === projectId)?.mergeFailure ?? null;
+      const exportPackage = await buildConflictEvidenceExport({
+        projectId,
+        ownerUserId,
+        authFenceDigest: await sha256Hex(authFence),
+        sessionGeneration,
+        exportedAt: new Date().toISOString(),
+        sources,
+        mergeFailure: failure,
+      });
+
+      const secondRead = await this.conflictStorage.readConflictEvidenceForExport(projectId, {
+        ownerUserId, authFence,
+      });
+      if (secondRead.status === 'fallback-ambiguous') {
+        this.toastService.error('未导出', '存在多份同账号冲突原件，无法完整导出；原件未改动，冲突仍保留。');
+        return;
+      }
+      if (secondRead.status !== 'captured' || !isCurrent()) {
+        this.toastService.error('未导出', '导出期间冲突或账号发生变化；冲突仍保留。');
+        return;
+      }
+      const secondSources = toConflictEvidenceSources(secondRead);
+      if (secondSources.indexedDb?.fullFingerprint !== sources.indexedDb?.fullFingerprint
+        || secondSources.fallback?.fullFingerprint !== sources.fallback?.fullFingerprint) {
+        this.toastService.error('未导出', '导出期间冲突原件发生变化；冲突仍保留。');
+        return;
+      }
+
+      this.downloadJson(exportPackage, `nanoflow-conflict-evidence-${projectId}.json`);
+      this.toastService.success('冲突原件已导出', '导出不可直接恢复；冲突仍保留。');
+    } catch {
+      this.toastService.error('未导出', '导出失败；冲突仍保留。');
+    } finally {
+      this.exportingEvidence.delete(projectId);
+    }
+  }
+
+  private downloadJson(value: unknown, filename: string): void {
+    const blob = new Blob([JSON.stringify(value, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    try {
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = filename;
+      anchor.click();
+    } finally {
+      URL.revokeObjectURL(url);
     }
   }
 
@@ -683,36 +1133,40 @@ export class DashboardModalComponent implements OnInit {
       return false;
     }
 
-    return !!conflict.autoReport
-      && conflict.autoReport.recommendations.length > 0
-      && this.getPendingManualSelections(conflict) === 0;
+    const hasTaskChoices = (!!conflict.autoReport && conflict.autoReport.recommendations.length > 0)
+      || (conflict.taskResolutions?.size ?? 0) > 0;
+    const hasConnectionChoices = (conflict.connectionConflictGroups?.length ?? 0) > 0;
+    return (hasTaskChoices || hasConnectionChoices)
+      && this.getPendingManualSelections(conflict) === 0
+      && this.getPendingConnectionSelections(conflict) === 0;
   }
 
   getSuggestedResolutionLabel(conflict: ConflictItem): string {
-    const userSelectionCount = conflict.taskResolutions?.size ?? 0;
+    const userSelectionCount = (conflict.taskResolutions?.size ?? 0)
+      + (conflict.connectionResolutions?.size ?? 0);
     return userSelectionCount > 0 ? `应用系统建议与 ${userSelectionCount} 项选择` : '应用系统建议';
   }
 
   getSuggestedResolutionSummary(conflict: ConflictItem): string {
-    if (!conflict.autoReport) {
-      return '';
-    }
-
     if (conflict.hasStoredDecision || !conflict.remoteSnapshotFresh) {
       return '当前展示的云端快照不是本轮冲突中的最新结果，系统建议仅供参考；请先重新同步或逐项确认。';
     }
 
     const manualPending = this.getPendingManualSelections(conflict);
-    const userSelectionCount = conflict.taskResolutions?.size ?? 0;
-    if (manualPending > 0) {
-      return `系统已完成 ${conflict.autoReport.autoCount + conflict.autoReport.suggestCount} 项判断，仍有 ${manualPending} 项高风险冲突需要您确认。`;
+    const connectionPending = this.getPendingConnectionSelections(conflict);
+    const userSelectionCount = (conflict.taskResolutions?.size ?? 0)
+      + (conflict.connectionResolutions?.size ?? 0);
+    if (manualPending > 0 || connectionPending > 0) {
+      return `仍有 ${manualPending + connectionPending} 项高风险冲突需要您确认。`;
     }
 
     if (userSelectionCount > 0) {
-      return `将优先采用您的 ${userSelectionCount} 项明确选择，其余 ${Math.max(conflict.autoReport.recommendations.length - userSelectionCount, 0)} 项按系统建议处理。`;
+      return `将优先采用您的 ${userSelectionCount} 项明确选择，其余项目按现有方案处理。`;
     }
 
-    return '系统已完成逐任务判断，应用后会按任务分别保留本地或云端版本。';
+    return conflict.autoReport?.recommendations.length
+      ? '系统已完成逐任务判断，应用后会按任务分别保留本地或云端版本。'
+      : '连接冲突需要明确选择本地或云端后应用。';
   }
 
   private getPendingManualSelections(conflict: ConflictItem): number {
@@ -723,6 +1177,35 @@ export class DashboardModalComponent implements OnInit {
 
     const selections = conflict.taskResolutions ?? new Map<string, 'local' | 'remote'>();
     return report.recommendations.filter(rec => rec.confidence === 'manual' && !selections.has(rec.taskId)).length;
+  }
+
+  private getPendingConnectionSelections(conflict: ConflictItem): number {
+    return pendingConnectionGroups(
+      conflict.connectionConflictGroups ?? [],
+      conflict.connectionResolutions,
+    );
+  }
+
+  getPendingConflictSelections(conflict: ConflictItem): number {
+    const choices = conflict.taskResolutions ?? new Map<string, 'local' | 'remote'>();
+    const pendingTasks = getSelectableConflictTaskIds(conflict.localTasks, conflict.remoteTasks)
+      .filter(id => !choices.has(id)).length;
+    return pendingTasks + this.getPendingConnectionSelections(conflict);
+  }
+
+  getSelectiveSelectionSummary(conflict: ConflictItem): string {
+    const selected = (conflict.taskResolutions?.size ?? 0) + (conflict.connectionResolutions?.size ?? 0);
+    const pending = this.getPendingConflictSelections(conflict);
+    return selected > 0 ? `已选 ${selected} 项${pending > 0 ? ` · 待确认 ${pending} 项` : ''}` : '尚未选择';
+  }
+
+  canApplySelectiveResolution(conflict: ConflictItem): boolean {
+    return !!conflict.selectiveMode
+      && !conflict.hasStoredDecision
+      && !conflict.isResolving
+      && conflict.remoteSnapshotFresh
+      && this.getPendingConflictSelections(conflict) === 0
+      && ((conflict.taskResolutions?.size ?? 0) + (conflict.connectionResolutions?.size ?? 0) > 0);
   }
 
   private buildResolutionPlan(conflict: ConflictItem): ConflictResolutionPlan {
@@ -739,9 +1222,19 @@ export class DashboardModalComponent implements OnInit {
       taskChoices[recommendation.taskId] = recommendation.recommendation === 'remote' ? 'remote' : 'local';
     }
 
+    // 逐项选择可能包含没有系统推荐的差异任务；不能因为不在 recommendations 里就丢掉用户选择。
+    for (const [taskId, choice] of selections) {
+      taskChoices[taskId] = choice;
+    }
+
+    const connectionChoices = buildConnectionChoices(
+      conflict.connectionConflictGroups ?? [],
+      conflict.connectionResolutions,
+    );
     return {
       taskChoices,
-      appliedBy: selections.size === 0 ? 'system' : 'mixed',
+      connectionChoices,
+      appliedBy: selections.size === 0 && !(conflict.connectionResolutions?.size) ? 'system' : 'mixed',
     };
   }
 

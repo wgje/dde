@@ -21,7 +21,7 @@ import { SimpleSyncService, RetryQueueService, SyncStateService, ProjectDataServ
 import { ActionQueueService } from './action-queue.service';
 import { ActionQueueProcessorsService } from './action-queue-processors.service';
 import { DeltaSyncCoordinatorService } from './delta-sync-coordinator.service';
-import { ProjectSyncOperationsService } from './project-sync-operations.service';
+import { ProjectSyncOperationsService, type ProjectResyncResult } from './project-sync-operations.service';
 import { type ConflictResolutionPlan } from './conflict-resolution.types';
 import { AuthService } from './auth.service';
 import { AUTH_CONFIG } from '../config/auth.config';
@@ -604,11 +604,7 @@ export class SyncCoordinatorService {
    * 
    * @returns 同步结果
    */
-  async resyncActiveProject(): Promise<{
-    success: boolean;
-    message: string;
-    conflictDetected?: boolean;
-  }> {
+  async resyncActiveProject(): Promise<ProjectResyncResult> {
     // Sprint 9 技术债务修复：委托给 ProjectSyncOperationsService
     return this.projectSyncOps.resyncActiveProject(
       (projectId) => this.getTaskTombstones(projectId)
@@ -801,7 +797,13 @@ export class SyncCoordinatorService {
     cloudProjects: Project[],
     offlineProjects: Project[],
     userId: string
-  ): Promise<{ projects: Project[]; syncedCount: number; conflictProjects: Project[] }> {
+  ): Promise<{
+    projects: Project[];
+    syncedCount: number;
+    conflictProjects: Project[];
+    queuedCount?: number;
+    conflictEvidenceFailedCount?: number;
+  }> {
     // Sprint 9 技术债务修复：委托给 ProjectSyncOperationsService
     const result = await this.projectSyncOps.mergeOfflineDataOnReconnect(
       cloudProjects,

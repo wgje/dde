@@ -22,6 +22,7 @@ import {
 import { SyncRpcClientService, type SyncRpcResult } from './sync-rpc-client.service';
 import { SyncWriterLeaseService, type LeaseHandle } from './sync-writer-lease.service';
 import { UserSessionService } from './user-session.service';
+import { LoggerService } from './logger.service';
 import { createDerivedSyncOperationId } from '../utils/sync-operation-id';
 import { isWholeProjectWriteFenced, resolveStructuralQueueWriteGate } from './structural-queue-write-gate';
 import {
@@ -57,7 +58,8 @@ export type ProjectConflictDirectSyncResult =
   | { status: 'aborted' }
   | { status: 'fence-pending' }
   | { status: 'conflict'; result: SyncRpcResult }
-  | { status: 'partial'; skippedIds: string[] };
+  | { status: 'partial'; skippedIds: string[] }
+  | { status: 'review-required' };
 
 export interface ProjectConflictDurableSyncRequest {
   resolvedProject: Project;
@@ -72,7 +74,7 @@ export interface ProjectConflictDurableSyncRequest {
 }
 
 export type ProjectConflictDurableSyncResult =
-  | { status: 'complete' | 'queued' | 'deferred' | 'stale' | 'storage-failed' | 'contended' };
+  | { status: 'complete' | 'queued' | 'deferred' | 'stale' | 'storage-failed' | 'contended' | 'review-required' };
 
 type SettleProjectConflictHandoff = (
   input: ProjectConflictRetrySettlementInput,
@@ -95,6 +97,8 @@ export class ProjectConflictDirectSyncService {
   private readonly conflictStorage = inject(ConflictStorageService);
   private readonly userSession = inject(UserSessionService);
   private readonly writerLease = inject(SyncWriterLeaseService);
+  private readonly logger = inject(LoggerService, { optional: true })?.category('ProjectConflictDirectSync')
+    ?? { warn: (_message: string, _context?: unknown): void => undefined };
 
   async executeDurably(
     input: ProjectConflictDurableSyncRequest,
@@ -218,6 +222,15 @@ export class ProjectConflictDirectSyncService {
         return { status: 'deferred' };
       }
       if (!this.isFenceCurrent(input, lease)) return { status: 'stale' };
+      if (result.status === 'conflict' && isStaleConflictResult(result.result)) {
+        const superseded = await this.supersedeStaleDecision(
+          input,
+          result.result.reason ?? 'stale_payload',
+          () => this.isFenceCurrent(input, lease),
+        );
+        if (!this.isFenceCurrent(input, lease)) return { status: 'stale' };
+        return { status: superseded ? 'review-required' : 'deferred' };
+      }
       if (result.status !== 'applied') {
         processActivatedAction = await this.prepareAndActivateHandoff(input, lease);
         if (!this.isFenceCurrent(input, lease)) return { status: 'stale' };
@@ -244,6 +257,127 @@ export class ProjectConflictDirectSyncService {
     }
   }
 
+  private async supersedeStaleDecision(
+    input: PreparedDurableHandoff,
+    reason: string,
+    isCurrent: () => boolean = () => this.isFenceCurrent(input),
+  ): Promise<boolean> {
+    if (!isCurrent()) return false;
+    const stored = await this.conflictStorage.getConflict(input.projectId).catch(() => null);
+    if (!isCurrent() || !stored?.localHandoff) return false;
+    const handoff = stored.localHandoff;
+    if (handoff.ownerUserId !== input.ownerUserId
+      || handoff.projectId !== input.projectId
+      || handoff.actionId !== input.actionId
+      || handoff.operationId !== input.operationId
+      || handoff.payloadDigest !== input.payloadDigest
+      || handoff.conflictFingerprint !== input.conflictFingerprint
+      || (handoff.state !== 'required' && handoff.reservationId !== input.reservationId)) return false;
+    const decisionGeneration = createDerivedSyncOperationId(
+      input.operationId,
+      `stale-decision:${reason}:${handoff.conflictFingerprint}`,
+    );
+    const released = await this.conflictStorage.supersedeStaleProjectConflictLocalHandoff?.({
+      ownerUserId: input.ownerUserId,
+      projectId: input.projectId,
+      actionId: input.actionId,
+      operationId: input.operationId,
+      payloadDigest: input.payloadDigest,
+      conflictFingerprint: input.conflictFingerprint,
+      reservationId: input.reservationId,
+      decisionGeneration,
+      supersededAt: new Date().toISOString(),
+      reason,
+    });
+    if (!isCurrent() || released?.status !== 'committed') return false;
+    try {
+      await this.archiveSupersededAction(input, reason, isCurrent);
+    } catch (error) {
+      // The new decision is already safe to create; retaining the old action is
+      // preferable to turning a committed supersession into a false failure.
+      this.logger.warn('远端基线拒绝后，旧冲突动作归档异常', {
+        projectId: input.projectId, actionId: input.actionId, reason, error,
+      });
+    }
+    return true;
+  }
+
+  private async archiveSupersededAction(
+    input: PreparedDurableHandoff,
+    reason: string,
+    isCurrent: () => boolean,
+  ): Promise<void> {
+    const getPending = this.actionQueue.getPendingActionsForProject;
+    if (typeof getPending !== 'function') return;
+    const action = getPending.call(this.actionQueue, input.projectId).find(item =>
+      item.id === input.actionId
+      && item.operationId === input.operationId
+      && (item.localHandoff?.state === 'required'
+        || item.localHandoff?.reservationId === input.reservationId)
+    );
+    if (!action?.localHandoff || !isCurrent()) return;
+    let terminalAction = action;
+    if (action.localHandoff.state !== 'complete') {
+      const transitioned = await this.actionQueue.transitionLocalHandoffStrictlyForOwner({
+        ownerUserId: input.ownerUserId,
+        projectId: input.projectId,
+        actionId: input.actionId,
+        operationId: input.operationId,
+        payloadDigest: input.payloadDigest,
+        conflictFingerprint: input.conflictFingerprint,
+        reservationId: input.reservationId,
+        expectedState: action.localHandoff.state,
+        nextState: 'complete',
+        transitionedAt: new Date().toISOString(),
+        staleRejectionReason: reason,
+      });
+      if (transitioned.status !== 'committed' || !transitioned.action) {
+        this.logger.warn('远端基线拒绝后，旧冲突动作未能标记为终止', {
+          projectId: input.projectId, actionId: input.actionId, reason,
+        });
+        return;
+      }
+      terminalAction = transitioned.action;
+    }
+    if (!isCurrent()) return;
+    const archived = await this.actionQueue.moveToDeadLetterDurablyForOwner(
+      input.ownerUserId,
+      terminalAction,
+      `冲突决策因远端基线更新被替换：${reason}`,
+      isCurrent,
+    );
+    if (archived !== 'dead-letter') {
+      this.logger.warn('远端基线拒绝后，旧冲突动作未能移入隔离区', {
+        projectId: input.projectId, actionId: input.actionId, reason, archived,
+      });
+    }
+  }
+
+  private preparedFromActivatedAction(
+    input: ProjectConflictActivatedHandoffRequest,
+    request: ProjectConflictDirectSyncRequest,
+  ): PreparedDurableHandoff | null {
+    const payload = input.action.payload as ProjectPayload;
+    const handoff = input.action.localHandoff;
+    const conflictRecord = payload.conflictHandoff?.conflictRecord;
+    if (!handoff || !conflictRecord || !handoff.reservationId) return null;
+    return {
+      ownerUserId: input.ownerUserId,
+      sessionGeneration: input.sessionGeneration,
+      authFence: input.authFence,
+      projectId: request.resolvedProject.id,
+      actionId: input.action.id,
+      operationId: input.action.operationId,
+      payloadDigest: handoff.payloadDigest,
+      conflictFingerprint: handoff.conflictFingerprint,
+      reservationId: handoff.reservationId,
+      conflictRecord,
+      resolvedProject: request.resolvedProject,
+      remoteProject: request.remoteProject,
+      taskIdsToDelete: request.taskIdsToDelete,
+      taskDeleteBaseUpdatedAtMap: request.taskDeleteBaseUpdatedAtMap,
+    };
+  }
   private async deferPreparedHandoff(
     input: PreparedDurableHandoff,
   ): Promise<ProjectConflictDurableSyncResult> {
@@ -327,8 +461,22 @@ export class ProjectConflictDirectSyncService {
   async executeActivatedHandoff(
     input: ProjectConflictActivatedHandoffRequest,
   ): Promise<ProjectConflictDirectSyncResult> {
+    const handoff = input.action.localHandoff;
+    if (handoff?.state === 'complete' && typeof handoff.staleRejectedAt === 'string'
+      && handoff.staleRejectedAt.length > 0) return { status: 'review-required' };
     const request = this.createActivatedHandoffRequest(input);
-    return request ? this.execute(request) : { status: 'aborted' };
+    if (!request) return { status: 'aborted' };
+    const result = await this.execute(request);
+    if (result.status !== 'conflict' || !isStaleConflictResult(result.result)) return result;
+    const prepared = this.preparedFromActivatedAction(input, request);
+    const superseded = prepared
+      ? await this.supersedeStaleDecision(
+        prepared,
+        result.result.reason ?? 'stale_payload',
+        () => this.isFenceCurrent(prepared),
+      )
+      : false;
+    return superseded ? { status: 'review-required' } : result;
   }
 
   private createActivatedHandoffRequest(
@@ -453,33 +601,54 @@ export class ProjectConflictDirectSyncService {
     return isWholeProjectWriteFenced(gate) ? { status: 'fence-pending' } : null;
   }
   private async confirmConvergedDecision(
-    input: ProjectConflictDirectSyncRequest, result: SyncRpcResult,
-    entityType: 'project' | 'task' | 'connection', entityId: string,
+    input: ProjectConflictDirectSyncRequest,
+    result: SyncRpcResult,
+    entityType: 'project' | 'task' | 'connection',
+    entityId: string,
   ): Promise<ProjectConflictDirectSyncResult> {
+    // Older write RPCs may acknowledge a stale no-op as `applied` while retaining
+    // the remote row. That is not evidence that the conflict decision reached the
+    // cloud. Normalize it through the same fresh-read proof used for explicit
+    // stale rejections, and never let it continue child routes as success.
+    const conflictResult = this.normalizeStaleAppliedResult(result);
     // A rejected idempotent operation will replay that rejection forever. Do
     // not re-stamp or replace its payload. Only an independently read complete
     // matching graph proves that the selected outcome is already in the cloud.
-    if (result.status !== 'remote-newer' || ![
-      'stale_project_payload', 'stale_task_payload', 'stale_connection_payload',
-    ].includes(result.reason ?? '') || !this.projectData) return { status: 'conflict', result };
-    const rejectedAt = Date.parse(result.remoteUpdatedAt ?? '');
-    if (!Number.isFinite(rejectedAt)) return { status: 'conflict', result };
+    if (conflictResult.status !== 'remote-newer' || ![
+      'stale_payload', 'stale_project_payload', 'stale_task_payload', 'stale_connection_payload',
+    ].includes(conflictResult.reason ?? '') || !this.projectData) {
+      return { status: 'conflict', result: conflictResult };
+    }
+    const rejectedAt = Date.parse(conflictResult.remoteUpdatedAt ?? '');
+    if (!Number.isFinite(rejectedAt)) return { status: 'conflict', result: conflictResult };
     let remote: Project | null;
     try {
       remote = await this.projectData.loadFullProjectOptimized(input.resolvedProject.id, input.ownerUserId);
-    } catch { return { status: 'conflict', result }; }
+    } catch { return { status: 'conflict', result: conflictResult }; }
     if (!this.isDirectSyncFenceCurrent(input)) return { status: 'aborted' };
     const observedEntity = entityType === 'project' ? remote
       : entityType === 'task' ? remote?.tasks.find(item => item.id === entityId)
         : remote?.connections.find(item => item.id === entityId);
     const observedAt = Date.parse(observedEntity?.updatedAt ?? '');
-    if (!Number.isFinite(observedAt) || observedAt < rejectedAt) return { status: 'conflict', result };
-    if (!remote) return { status: 'conflict', result };
+    if (!Number.isFinite(observedAt) || observedAt < rejectedAt) {
+      return { status: 'conflict', result: conflictResult };
+    }
+    if (!remote) return { status: 'conflict', result: conflictResult };
     const matches = this.syncRpcClient.matchesProjectWriteState(
       input.resolvedProject, remote, input.ownerUserId, input.taskIdsToDelete,
     );
-    if (!matches) return { status: 'conflict', result };
+    if (!matches) return { status: 'conflict', result: conflictResult };
     return { status: 'applied', confirmedProject: structuredClone(remote) };
+  }
+
+  private normalizeStaleAppliedResult(result: SyncRpcResult): SyncRpcResult {
+    if (result.stalePayload !== true || !isAppliedRpcStatus(result)) return result;
+    return {
+      ...result,
+      status: 'remote-newer',
+      reason: result.reason ?? 'stale_payload',
+      remoteUpdatedAt: result.remoteUpdatedAt ?? result.serverUpdatedAt,
+    };
   }
 
   private isDirectSyncFenceCurrent(input: ProjectConflictDirectSyncRequest): boolean {
@@ -487,8 +656,18 @@ export class ProjectConflictDirectSyncService {
   }
 }
 
-function isApplied(result: SyncRpcResult): boolean {
+function isAppliedRpcStatus(result: SyncRpcResult): boolean {
   return result.status === 'applied' || result.status === 'idempotent-replay';
+}
+
+function isApplied(result: SyncRpcResult): boolean {
+  return isAppliedRpcStatus(result) && result.stalePayload !== true;
+}
+
+function isStaleConflictResult(result: SyncRpcResult): boolean {
+  return result.stalePayload === true || [
+    'stale_payload', 'stale_project_payload', 'stale_task_payload', 'stale_connection_payload',
+  ].includes(result.reason ?? '');
 }
 
 function byId<T extends { id: string }>(a: T, b: T): number {

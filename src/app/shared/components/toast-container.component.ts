@@ -17,17 +17,14 @@ import { UiStateService } from '../../../services/ui-state.service';
     @if (toast.hasMessages()) {
       <!-- 右上角显示，移动端紧凑宽度 -->
       <div 
-        class="fixed top-4 right-4 z-[9999] flex flex-col gap-2 pointer-events-none"
-        [ngClass]="{
-          'max-w-[280px]': uiState.isMobile(),
-          'max-w-sm': !uiState.isMobile()
-        }">
+        data-testid="toast-stack"
+        class="fixed right-4 top-[max(1rem,env(safe-area-inset-top))] z-[9999] flex max-h-[calc(100dvh-2rem)] w-80 max-w-[calc(100vw-2rem)] flex-col gap-2 overflow-y-auto overscroll-contain pointer-events-none">
         @for (message of toast.messages(); track message.id) {
           <div 
             class="pointer-events-auto animate-toast-in rounded-lg shadow-lg border backdrop-blur-sm flex items-start transition-all duration-300"
             [attr.data-testid]="message.type === 'error' ? 'error-toast' : null"
             [ngClass]="{
-              'p-3 gap-2 text-xs': uiState.isMobile(),
+              'p-3 gap-2 text-sm': uiState.isMobile(),
               'p-4 gap-3': !uiState.isMobile(),
               'bg-emerald-50 dark:bg-emerald-950 border-emerald-200 dark:border-emerald-800': message.type === 'success',
               'bg-red-50 dark:bg-red-950 border-red-200 dark:border-red-800': message.type === 'error',
@@ -91,12 +88,10 @@ import { UiStateService } from '../../../services/ui-state.service';
             </div>
             
             <!-- Content -->
-            <div class="flex-1 min-w-0">
+            <div class="flex-1 min-w-0 break-words">
               <p 
-                class="font-medium"
+                class="font-medium text-sm"
                 [ngClass]="{
-                  'text-xs': uiState.isMobile(),
-                  'text-sm': !uiState.isMobile(),
                   'text-emerald-800 dark:text-emerald-200': message.type === 'success',
                   'text-red-800 dark:text-red-200': message.type === 'error',
                   'text-amber-800 dark:text-amber-200': message.type === 'warning',
@@ -106,10 +101,8 @@ import { UiStateService } from '../../../services/ui-state.service';
               </p>
               @if (message.message) {
                 <p 
-                  class="mt-1"
+                  class="mt-1 text-sm leading-5"
                   [ngClass]="{
-                    'text-[10px]': uiState.isMobile(),
-                    'text-xs': !uiState.isMobile(),
                     'text-emerald-600 dark:text-emerald-300': message.type === 'success',
                     'text-red-600 dark:text-red-300': message.type === 'error',
                     'text-amber-600 dark:text-amber-300': message.type === 'warning',
@@ -122,10 +115,8 @@ import { UiStateService } from '../../../services/ui-state.service';
                 <button
                   (click)="handleAction(message)"
                   [disabled]="isActionPending(message.id)"
-                  class="mt-2 font-medium rounded-md transition-colors disabled:opacity-60 disabled:cursor-wait"
+                  class="mt-2 min-h-11 rounded-md px-3 py-2 text-sm font-medium transition-colors disabled:cursor-wait disabled:opacity-60"
                   [ngClass]="{
-                    'text-[10px] px-2 py-0.5': uiState.isMobile(),
-                    'text-xs px-3 py-1': !uiState.isMobile(),
                     'bg-emerald-100 dark:bg-emerald-900 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-200 dark:hover:bg-emerald-800': message.type === 'success',
                     'bg-red-100 dark:bg-red-900 text-red-700 dark:text-red-300 hover:bg-red-200 dark:hover:bg-red-800': message.type === 'error',
                     'bg-amber-100 dark:bg-amber-900 text-amber-700 dark:text-amber-300 hover:bg-amber-200 dark:hover:bg-amber-800': message.type === 'warning',
@@ -139,7 +130,7 @@ import { UiStateService } from '../../../services/ui-state.service';
             <!-- Close Button -->
             <button 
               (click)="toast.dismiss(message.id)"
-              class="flex-shrink-0 rounded-full transition-colors"
+              class="flex min-h-11 min-w-11 flex-shrink-0 items-center justify-center rounded-full transition-colors"
               [ngClass]="{
                 'p-0.5': uiState.isMobile(),
                 'p-1': !uiState.isMobile(),

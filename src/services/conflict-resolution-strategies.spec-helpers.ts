@@ -359,5 +359,168 @@ export function registerConflictResolutionStrategySpecs(
         }
       });
     });
+
+    describe('连接身份计划', () => {
+      it('v1 端点冲突可按计划保留本地记录并丢弃未选候选', async () => {
+        const localProject = createTestProject({
+          id: 'proj-1',
+          connections: [{
+            id: 'conn-local', source: 'task-a', target: 'task-b',
+            title: '本地连接', identityVersion: 1,
+            localOnlyEvidence: { keep: true },
+          } as never],
+        });
+        const remoteProject = createTestProject({
+          id: 'proj-1',
+          connections: [{
+            id: 'conn-remote', source: 'task-a', target: 'task-b',
+            title: '云端连接', identityVersion: 1,
+          }],
+        });
+
+        const result = await service.resolveConflictWithPlan(
+          'proj-1',
+          {
+            taskChoices: {},
+            connectionChoices: { 'conn-local': 'local' },
+            appliedBy: 'user',
+          },
+          localProject,
+          remoteProject,
+        );
+
+        expect(result.ok).toBe(true);
+        if (result.ok) {
+          expect(result.value.connections).toEqual([
+            expect.objectContaining({
+              id: 'conn-local', title: '本地连接', identityVersion: 1,
+              localOnlyEvidence: { keep: true },
+            }),
+          ]);
+          expect(result.value.connections.some(connection => connection.id === 'conn-remote')).toBe(false);
+        }
+      });
+
+      it('缺少连接侧选择时保持 strict fail-closed，并保留双边原件', async () => {
+        const localProject = createTestProject({
+          id: 'proj-1',
+          connections: [{ id: 'conn-local', source: 'task-a', target: 'task-b', identityVersion: 1 }],
+        });
+        const remoteProject = createTestProject({
+          id: 'proj-1',
+          connections: [{ id: 'conn-remote', source: 'task-a', target: 'task-b', identityVersion: 1 }],
+        });
+
+        const result = await service.resolveConflictWithPlan(
+          'proj-1',
+          { taskChoices: {}, appliedBy: 'system' },
+          localProject,
+          remoteProject,
+        );
+
+        expect(result.ok).toBe(false);
+        if (!result.ok) {
+          expect(result.error).toMatchObject({
+            code: 'SYNC_CONFLICT',
+            details: {
+              failureKind: 'strict-connection-merge-blocked',
+              originalEvidenceRetained: true,
+            },
+          });
+        }
+      });
+
+      it('选择不存在的连接侧时返回 invalid plan，而不是静默删除记录', async () => {
+        const localProject = createTestProject({
+          id: 'proj-1',
+          connections: [{ id: 'conn-local', source: 'task-a', target: 'task-b', identityVersion: 1 }],
+        });
+        const remoteProject = createTestProject({
+          id: 'proj-1',
+          connections: [{ id: 'conn-remote', source: 'task-a', target: 'task-b', identityVersion: 1 }],
+        });
+
+        const result = await service.resolveConflictWithPlan(
+          'proj-1',
+          {
+            taskChoices: {},
+            connectionChoices: { 'conn-remote': 'local' },
+            appliedBy: 'user',
+          },
+          localProject,
+          remoteProject,
+        );
+
+        expect(result.ok).toBe(false);
+        if (!result.ok) {
+          expect(result.error.details).toMatchObject({
+            failureKind: 'invalid-connection-resolution-plan',
+            originalEvidenceRetained: true,
+          });
+        }
+      });
+
+      it('活跃侧不能按计划覆盖另一侧同 ID tombstone', async () => {
+        const localProject = createTestProject({
+          id: 'proj-1',
+          connections: [{ id: 'conn-1', source: 'task-a', target: 'task-b', title: '本地活跃', identityVersion: 2 }],
+        });
+        const remoteProject = createTestProject({
+          id: 'proj-1',
+          connections: [{
+            id: 'conn-1', source: 'task-a', target: 'task-b', title: '云端删除',
+            identityVersion: 2, deletedAt: '2026-03-30T00:10:00.000Z',
+          }],
+        });
+
+        const result = await service.resolveConflictWithPlan(
+          'proj-1',
+          {
+            taskChoices: {},
+            connectionChoices: { 'conn-1': 'local' },
+            appliedBy: 'user',
+          },
+          localProject,
+          remoteProject,
+        );
+
+        expect(result.ok).toBe(false);
+        if (!result.ok) {
+          expect(result.error.details).toMatchObject({
+            failureKind: 'invalid-connection-resolution-plan',
+            originalEvidenceRetained: true,
+          });
+        }
+      });
+
+      it('同 ID 的端点冲突可按计划保留云端记录', async () => {
+        const localProject = createTestProject({
+          id: 'proj-1',
+          connections: [{ id: 'conn-1', source: 'task-a', target: 'task-b', title: '本地', identityVersion: 2 }],
+        });
+        const remoteProject = createTestProject({
+          id: 'proj-1',
+          connections: [{ id: 'conn-1', source: 'task-a', target: 'task-c', title: '云端', identityVersion: 2 }],
+        });
+
+        const result = await service.resolveConflictWithPlan(
+          'proj-1',
+          {
+            taskChoices: {},
+            connectionChoices: { 'conn-1': 'remote' },
+            appliedBy: 'user',
+          },
+          localProject,
+          remoteProject,
+        );
+
+        expect(result.ok).toBe(true);
+        if (result.ok) {
+          expect(result.value.connections).toEqual([
+            expect.objectContaining({ id: 'conn-1', source: 'task-a', target: 'task-c', title: '云端', identityVersion: 2 }),
+          ]);
+        }
+      });
+    });
   });
 }

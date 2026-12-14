@@ -522,6 +522,11 @@ describe('DisasterBackupService', () => {
         localVersion: 2, conflictedAt: '2026-12-03T00:01:00.000Z' }],
       historicalConflictSnapshots: [{ localProject: { ...localProject, name: 'Earlier retained edit' },
         localVersion: 1, conflictedAt: '2026-12-03T00:00:30.000Z' }],
+      decisionGeneration: 'decision-after-stale-receipt',
+      remoteProject: { ...localProject, name: 'Remote retained version' },
+      fieldConflicts: [{ entityType: 'project', entityId: localProject.id, field: 'name',
+        localValue: 'Local retained version', remoteValue: 'Remote retained version',
+        localTruncated: false, remoteTruncated: false }],
       retiredLocalHandoffs: [{ ownerUserId: 'user-1', projectId: localProject.id,
         actionId: 'retired-action', operationId: 'retired-operation', payloadDigest: 'payload',
         conflictFingerprint: 'fingerprint', reservationId: 'reservation' }],
@@ -533,6 +538,11 @@ describe('DisasterBackupService', () => {
     expect(JSON.stringify(exported)).toContain('Late unsent edit');
     expect(JSON.stringify(exported)).toContain('Earlier retained edit');
     expect(JSON.stringify(exported)).toContain('retired-operation');
+    expect(JSON.stringify(exported)).toContain('decision-after-stale-receipt');
+    expect(JSON.stringify(exported)).toContain('Remote retained version');
+    expect(exported.localState?.conflicts?.[0]).toEqual(expect.objectContaining({
+      fieldConflicts: conflict.fieldConflicts, decisionGeneration: conflict.decisionGeneration,
+    }));
   });
 
   it('buildLocalBlob preserves ActionQueue replay identity and dead letters', async () => {

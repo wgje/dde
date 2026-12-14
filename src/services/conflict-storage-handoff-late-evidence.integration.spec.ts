@@ -68,6 +68,47 @@ describe('durable handoff with late evidence (real IndexedDB)', () => {
     // New local snapshots are evidence too, even if no entity-level error exists.
     expect(JSON.stringify(stored)).toContain('Later local edit');
   });
+  it('supersedes a stale decision without losing evidence and allows a new operation identity', async () => {
+    const { original, identity } = await beginDecision();
+    const reservation = { ...identity, reservationId: 'stale-reservation', reservedAt: timestamp };
+    expect(await service.reserveProjectConflictLocalHandoff(reservation))
+      .toEqual({ status: 'committed', reservationId: 'stale-reservation' });
+    const previousFingerprint = createProjectConflictRecordFingerprint(
+      (await service.getConflict(projectId))!,
+    );
+
+    expect(await service.supersedeStaleProjectConflictLocalHandoff({
+      ...reservation,
+      decisionGeneration: 'decision-generation-2',
+      supersededAt: '2026-12-03T00:01:00.000Z',
+      reason: 'stale_project_payload',
+    })).toEqual({ status: 'committed' });
+
+    const released = await service.getConflict(projectId);
+    expect(released?.localHandoff).toBeUndefined();
+    expect(released?.decisionGeneration).toBe('decision-generation-2');
+    expect(released?.localProject.name).toBe(original.localProject.name);
+    expect(released?.retiredLocalHandoffs).toContainEqual(expect.objectContaining({
+      actionId: identity.actionId,
+      operationId: identity.operationId,
+      reservationId: reservation.reservationId,
+    }));
+    const nextFingerprint = createProjectConflictRecordFingerprint(released!);
+    expect(nextFingerprint).not.toBe(previousFingerprint);
+
+    const nextIdentity = {
+      ...identity,
+      operationId: 'new-decision-operation',
+      payloadDigest: 'new-decision-payload',
+      conflictFingerprint: nextFingerprint,
+    };
+    expect(await service.persistProjectConflictLocalHandoffRequirement({
+      ...nextIdentity,
+      conflictRecord: released!,
+    })).toEqual({ status: 'committed' });
+    expect((await service.getConflict(projectId))?.localHandoff?.operationId)
+      .toBe('new-decision-operation');
+  });
   it('does not erase late evidence when the older decision completes', async () => {
     const { identity } = await beginDecision();
     const reservation = { ...identity, reservationId: 'reservation', reservedAt: timestamp };

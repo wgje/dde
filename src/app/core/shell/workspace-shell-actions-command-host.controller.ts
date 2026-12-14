@@ -42,6 +42,7 @@ export interface WorkspaceShellActionsHostDelegate {
   openConfigHelpModal(): Promise<void>;
   openDashboard(): Promise<void>;
   openDashboardAtConflicts(): Promise<void>;
+  openDashboardAtQueue(): Promise<void>;
   openDashboardFromSettings(): Promise<void>;
   openErrorRecoveryModal(error: WorkspaceShellErrorRecoveryModalInput): Promise<void>;
   openLoginModal(): Promise<void>;
@@ -87,6 +88,7 @@ const WORKSPACE_SHELL_ACTION_METHOD_NAMES = [
   'openConfigHelpModal',
   'openDashboard',
   'openDashboardAtConflicts',
+  'openDashboardAtQueue',
   'openDashboardFromSettings',
   'openErrorRecoveryModal',
   'openLoginModal',

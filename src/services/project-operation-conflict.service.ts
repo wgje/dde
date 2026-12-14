@@ -44,18 +44,20 @@ import {
 } from './project-operation-conflict-pending-task-deletes';
 import { isProjectMutationForProject } from './project-operation-conflict-queue.helpers';
 import { type ConflictResolutionPlan } from './conflict-resolution.types';
-import { isFailure } from '../utils/result';
+import { isFailure, type OperationError } from '../utils/result';
 import { AUTH_CONFIG } from '../config/auth.config';
 import { EnqueueParams, TaskDeleteBaseUpdatedAtMap } from './action-queue.types';
 import { replayPendingTaskDeletes as replayPendingTaskDeletesForConflict } from './project-operation-conflict-pending-task-delete-replay';
 import type {
   ConflictResolutionContext,
+  ConflictResolutionFailureView,
   ProjectConflictFingerprint,
   ProjectConflictSnapshot,
   ProjectSessionContext,
   ResolveConflictInternalOptions,
   ResolvedConflictSaveContext,
 } from './project-operation-conflict.types';
+import { ConflictResolutionFailureRegistry } from './conflict-resolution-failure-registry';
 type RemoteAwareConflictContext = ConflictResolutionContext & { remoteOriginalConflict?: ConflictRecord };
 type PendingTaskDeleteHandoffResult = { ok: boolean; actionId?: string };
 @Injectable({ providedIn: 'root' })
@@ -76,6 +78,15 @@ export class ProjectOperationConflictService {
   private readonly conflictCapture = inject(ProjectConflictCaptureService);
   private readonly auth = inject(AuthService);
   private readonly directConflictSync = inject(ProjectConflictDirectSyncService);
+  /**
+   * 结构化合并失败的 volatile 注册表（按 owner+project，绑定 fence/session/全量指纹）。
+   * 从不写入 ConflictRecord，也不跨 owner 复用。
+   */
+  private readonly conflictFailures = new ConflictResolutionFailureRegistry({
+    currentOwnerUserId: () => this.userSession.currentUserId() ?? AUTH_CONFIG.LOCAL_MODE_USER_ID,
+    sessionGeneration: () => this.userSession.getCurrentSessionGeneration(),
+    authFence: () => this.auth.captureAuthIdentityFence(),
+  });
   private readonly resumeStoredConflictHandoff = createStoredConflictHandoffResume({
     isSessionCurrent: context => this.isProjectSessionContextCurrent(context, 'resumeStoredConflictHandoff', 'stored-conflict'),
     getActionQueue: () => this.actionQueue,
@@ -130,6 +141,39 @@ export class ProjectOperationConflictService {
     });
     return false;
   }
+  private recordConflictFailure(
+    options: ResolveConflictInternalOptions,
+    context: RemoteAwareConflictContext,
+    error: OperationError,
+  ): void {
+    const details = error.details;
+    if (details?.['failureKind'] !== 'strict-connection-merge-blocked') return;
+    this.conflictFailures.record({
+      projectId: options.projectId,
+      action: details['action'] === 'plan' ? 'plan' : 'merge',
+      ownerUserId: context.sessionContext.ownerUserId ?? AUTH_CONFIG.LOCAL_MODE_USER_ID,
+      sessionGeneration: context.sessionContext.sessionGeneration,
+      authFence: context.sessionContext.authFence,
+      conflictRecord: context.conflictRecord,
+      message: error.message,
+      issues: Array.isArray(details['issues']) ? details['issues'] as Array<Record<string, unknown>> : [],
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  getConflictResolutionFailure(projectId: string): ConflictResolutionFailureView | null {
+    return this.conflictFailures.read(projectId);
+  }
+
+  /** 存储记录推进/被替换后，全量指纹不一致即视为过期。 */
+  doesFailureMatchStoredConflict(
+    failure: ConflictResolutionFailureView,
+    storedConflict: ConflictRecord | null,
+  ): boolean {
+    return this.conflictFailures.matchesStoredConflict(failure, storedConflict);
+  }
+
+
   private async settleStaleProjectCrudFailure(
     context: ProjectSessionContext,
     action: EnqueueParams,
@@ -273,6 +317,8 @@ export class ProjectOperationConflictService {
       ),
       authFence: this.auth.captureAuthIdentityFence(),
     };
+    // 新一轮解决尝试开始即作废旧失败；owner/fence/session 绑定由写入时重新捕获决定。
+    this.conflictFailures.clear(options.projectId);
     const initialStoredConflict = await this.conflictStorage.getConflict(options.projectId);
     if (!this.isProjectSessionContextCurrent(sessionContext, 'resolveConflict:resume', options.projectId)) return false;
     if (initialStoredConflict?.localHandoff) {
@@ -305,7 +351,9 @@ export class ProjectOperationConflictService {
     }
     const resolvedProject = await this.resolveAndApplyConflictProject(options, context);
     if (!resolvedProject) return false;
-    return this.finalizeResolvedConflict(options, context, resolvedProject);
+    const committed = await this.finalizeResolvedConflict(options, context, resolvedProject);
+    if (committed) this.conflictFailures.clear(options.projectId, context.sessionContext.ownerUserId);
+    return committed;
   }
 
   private async loadConflictResolutionContext(
@@ -333,7 +381,9 @@ export class ProjectOperationConflictService {
       ? this.buildConflictRecord(projectId, sessionContext.ownerUserId, localProject, conflictData?.remote,
         pendingTaskDeleteIds, pendingTaskDeleteBaseUpdatedAtMap, storedConflict, conflictData)
       : undefined;
-    const remoteProject = await this.resolveConflictRemoteProject(options, sessionContext, conflictData);
+    const remoteProject = await this.resolveConflictRemoteProject(
+      options, sessionContext, conflictData, storedConflict?.decisionGeneration !== undefined,
+    );
     if (remoteProject === null) return null;
 
     const latestStoredConflict = await this.conflictStorage.getConflict(projectId);
@@ -385,25 +435,31 @@ export class ProjectOperationConflictService {
     options: ResolveConflictInternalOptions,
     sessionContext: ProjectSessionContext,
     conflictData: ProjectConflictSnapshot,
+    forceFreshRemote = false,
   ): Promise<Project | undefined | null> {
     const { projectId } = options;
     // 只有本轮 active 冲突携带的 remote 才能作为 baseUpdatedAt。持久化记录里的
     // remoteSnapshotFresh 只说明“捕获当时抓过远端”，重启后云端可能已变化，
     // 直接复用会让 remote/merge 基于过期版本，必须重新拉取。
     const activeRemote = conflictData?.remote as Project | undefined;
-    const remoteProject = conflictData?.remoteSnapshotFresh === false ? undefined : activeRemote;
+    // A superseded decision keeps the active signal for evidence/clear fencing,
+    // but its old remote cannot be reused as the next decision baseline.
+    const remoteProject = forceFreshRemote || conflictData?.remoteSnapshotFresh === false
+      ? undefined : activeRemote;
     // Local choices also need the newest observed baseline when online. A
     // missing snapshot must not silently skip the pull and reuse an old write.
     // Keep local/offline decisions available if the pull itself is unavailable.
     const cloudOwner = sessionContext.ownerUserId
       && sessionContext.ownerUserId !== AUTH_CONFIG.LOCAL_MODE_USER_ID;
-    if (remoteProject || (!options.requiresRemoteProject && !cloudOwner)) return remoteProject;
+    if (!forceFreshRemote && (remoteProject || (!options.requiresRemoteProject && !cloudOwner))) {
+      return remoteProject;
+    }
 
     const loadedRemoteProject = await this.conflictCapture.loadRemoteProjectForResolution(projectId, sessionContext);
     if (!this.isProjectSessionContextCurrent(sessionContext, 'resolveConflict:load-remote-project', projectId)) {
       return null;
     }
-    if (!loadedRemoteProject && !options.requiresRemoteProject) return undefined;
+    if (!loadedRemoteProject && !options.requiresRemoteProject && !forceFreshRemote) return undefined;
     if (!loadedRemoteProject) {
       this.toastService.error('冲突解决失败', '远端版本暂不可用，请稍后重试，或先保留本地版本');
       return null;
@@ -421,6 +477,7 @@ export class ProjectOperationConflictService {
     }
 
     if (isFailure(result)) {
+      this.recordConflictFailure(options, context, result.error);
       this.toastService.error('冲突解决失败', result.error.message);
       return null;
     }
@@ -507,6 +564,17 @@ export class ProjectOperationConflictService {
         && activeIsUnchanged(),
       getCurrentProjects: () => this.projectState.getProjectsWithCurrentData(),
       hasPendingProjectActions: () => this.actionQueue.getPendingActionsForProject(selection.projectId).length > 0,
+      supersedePendingProjectActions: () => {
+        try {
+          this.discardStaleProjectMutations(selection.projectId, selection.ownerUserId);
+          const hasPendingAction = this.actionQueue.getPendingActionsForProject(selection.projectId).length > 0;
+          const hasPendingRetry = typeof this.retryQueue.hasProjectRetryForOwner === 'function'
+            && this.retryQueue.hasProjectRetryForOwner(selection.projectId, selection.ownerUserId);
+          return !hasPendingAction && !hasPendingRetry;
+        } catch {
+          return false;
+        }
+      },
       getConflict: () => this.conflictStorage.getConflict(selection.projectId),
       persistRequirement: input => this.conflictStorage.persistProjectConflictLocalHandoffRequirement(input),
       reserve: input => this.conflictStorage.reserveProjectConflictLocalHandoff(input),
@@ -562,7 +630,7 @@ export class ProjectOperationConflictService {
       }, async (input, additionalFence) => {
         const settled = await this.settleProjectConflictHandoff(input, additionalFence, continuation);
         const remaining = settled === 'complete'
-          ? await this.conflictStorage.getConflict(context.projectId).catch(() => undefined) : undefined;
+          ? await this.conflictStorage.getConflict(context.projectId, { requireCompleteRead: true }).catch(() => undefined) : undefined;
         if (settled === 'complete' && remaining === null && additionalFence()
           && this.isProjectSessionContextCurrent(sessionContext, 'resolveConflict:after-settlement', context.projectId)
           && doesActiveConflictMatchSnapshot(this.syncCoordinator.conflictData(), context.activeConflict)) {
@@ -578,7 +646,7 @@ export class ProjectOperationConflictService {
       // controller already retired the exact stored record before 'complete'.
       // Clear only this captured active conflict, never a replacement conflict.
       if (result.status !== 'complete') return false;
-      const remaining = await this.conflictStorage.getConflict(context.projectId).catch(() => undefined);
+      const remaining = await this.conflictStorage.getConflict(context.projectId, { requireCompleteRead: true }).catch(() => undefined);
       if (remaining !== null || !this.isProjectSessionContextCurrent(
         sessionContext, 'resolveConflict:after-retirement-readback', context.projectId)) return false;
       if (doesActiveConflictMatchSnapshot(this.syncCoordinator.conflictData(), context.activeConflict)) {
@@ -600,6 +668,8 @@ export class ProjectOperationConflictService {
       this.toastService.warning('冲突决策待恢复', '已有决策已保留，本次新选择未提交。请重试恢复，无需清理存储。');
     } else if (status === 'storage-failed') {
       this.toastService.error('本地保存失败', '冲突解决结果未能写入离线同步队列，请释放浏览器存储空间后重试');
+    } else if (status === 'review-required') {
+      this.toastService.warning('远端已更新，请重新选择', '本次选择未覆盖并发更新；旧决策和双方数据已保留，请基于最新云端内容重新确认。');
     }
   }
 

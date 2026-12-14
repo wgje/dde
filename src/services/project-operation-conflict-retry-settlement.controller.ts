@@ -433,6 +433,12 @@ export function createActionQueueProjectConflictHandoffSettlement(
   };
 }
 
+function isSupersededTerminalHandoff(action: QueuedAction | undefined): boolean {
+  const handoff = action?.localHandoff;
+  return handoff?.state === 'complete'
+    && typeof handoff.staleRejectedAt === 'string'
+    && handoff.staleRejectedAt.length > 0;
+}
 export async function runActivatedProjectHandoff<T>(input: {
   leaseSignal?: AbortSignal;
   action?: QueuedAction;
@@ -444,6 +450,7 @@ export async function runActivatedProjectHandoff<T>(input: {
 }): Promise<T> {
   const signal = input.leaseSignal;
   let outcome = 'missing-lease';
+  if (isSupersededTerminalHandoff(input.action)) return input.defer('superseded-terminal');
   if (signal && !signal.aborted) {
     try {
       const terminal = input.action?.localHandoff?.state === 'complete';
@@ -608,12 +615,14 @@ export class ActionQueueProjectConflictHandoffRecoveryController {
       reservationId,
     };
     if (action.syncState === 'pending_sync') {
+      if (isSupersededTerminalHandoff(action)) return 'blocked';
       if (handoff.state === 'required' || handoff.reservationId !== reservationId) return 'blocked';
       if (handoff.state === 'complete') return isCurrent() ? 'process' : 'stale';
       const verification = await this.verifyCanonicalConflictReservation(identity, isCurrent);
       return verification === 'verified' ? 'process' : verification;
     }
     if (action.syncState !== 'held') return 'blocked';
+    if (isSupersededTerminalHandoff(action)) return 'blocked';
     try {
       if (handoff.state === 'required') {
         if (handoff.reservationId !== undefined) return 'blocked';

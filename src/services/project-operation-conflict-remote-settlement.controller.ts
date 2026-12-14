@@ -81,6 +81,8 @@ export interface RemoteProjectSettlementDeps {
   isCurrent: () => boolean;
   getCurrentProjects: () => Project[];
   hasPendingProjectActions: () => boolean;
+  /** Supersede project mutations after the remote choice is durably reserved. */
+  supersedePendingProjectActions: () => boolean;
   getConflict: () => Promise<ConflictRecord | null>;
   persistRequirement: (input: PersistProjectConflictLocalHandoffRequirementInput) => Promise<ProjectConflictLocalHandoffMutationResult>;
   reserve: (input: ReserveProjectConflictLocalHandoffInput) => Promise<ProjectConflictLocalHandoffReservationResult>;
@@ -104,7 +106,11 @@ export async function settleRemoteProjectSelection(
       || signature(current) === signature(chosen);
   };
   let allowedProjectViews: Set<string> | null = null;
-  const isCurrent = (): boolean => deps.isCurrent() && currentProjectMatches() && !deps.hasPendingProjectActions()
+  // A pending project mutation is allowed until the remote choice has been
+  // durably reserved. Only then may that explicit choice supersede it.
+  let requirePendingActionsClear = false;
+  const isCurrent = (): boolean => deps.isCurrent() && currentProjectMatches()
+    && (!requirePendingActionsClear || !deps.hasPendingProjectActions())
     && (!allowedProjectViews || allowedProjectViews.has(signature(deps.getCurrentProjects())));
   try {
     if (!isCurrent()) return false;
@@ -123,6 +129,11 @@ export async function settleRemoteProjectSelection(
     if (!isCurrent() || !stored || !sameSelection(stored, identity)) return false;
     if (stored.localHandoff?.state !== 'complete'
       && ((await deps.verify(bound)).status !== 'committed' || !isCurrent())) return false;
+    if (deps.hasPendingProjectActions()) {
+      if (!deps.supersedePendingProjectActions()) return false;
+      requirePendingActionsClear = true;
+      if (!isCurrent()) return false;
+    }
     const projects = deps.getCurrentProjects();
     const nextProjects = projects.some(project => project.id === input.projectId)
       ? projects.map(project => project.id === input.projectId ? chosen : project)
