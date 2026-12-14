@@ -819,6 +819,14 @@ class NanoflowWidgetDurableReplayTest {
       NanoflowWidgetDurableReplayCoordinator.storeFactoryForTest = { store }
       val lockHeld = CompletableDeferred<Unit>()
       val release = CompletableDeferred<Unit>()
+      var optimisticCalls = 0
+      var remoteCalls = 0
+      NanoflowWidgetDurableReplayCoordinator.gateOptimisticPresentationHookForTest = { optimisticCalls += 1 }
+      NanoflowWidgetDurableReplayCoordinator.gateEnqueueForTest = { _, _, _ -> }
+      NanoflowWidgetGateActionHandler.remoteActionForTest = {
+        remoteCalls += 1
+        WidgetGateDelivery.CONFIRMED
+      }
       val holder = launch(Dispatchers.Default) {
         NanoflowWidgetDurableReplayCoordinator.withReplayMutexForTest {
           lockHeld.complete(Unit)
@@ -837,6 +845,8 @@ class NanoflowWidgetDurableReplayTest {
         withTimeout(4_000) {
           NanoflowWidgetDurableReplayCoordinator.submitGateAction(context, appWidgetId, intent)
         }
+        assertEquals(1, optimisticCalls)
+        assertEquals(0, remoteCalls)
         assertTrue(
           store.readDurableReplayEvents().any {
             it.kind == "gate-action" && it.entryId == "entry-$appWidgetId" && it.status == "pending"
@@ -845,6 +855,9 @@ class NanoflowWidgetDurableReplayTest {
       } finally {
         release.complete(Unit)
         holder.join()
+        NanoflowWidgetGateActionHandler.remoteActionForTest = null
+        NanoflowWidgetDurableReplayCoordinator.gateEnqueueForTest = null
+        NanoflowWidgetDurableReplayCoordinator.gateOptimisticPresentationHookForTest = null
         NanoflowWidgetDurableReplayCoordinator.storeFactoryForTest = null
       }
     }
@@ -948,6 +961,140 @@ class NanoflowWidgetDurableReplayTest {
     } finally {
       NanoflowWidgetFocusReplayWorker.batchRunnerForTest = null
       NanoflowWidgetFocusReplayWorker.continuationEnqueuerForTest = null
+    }
+  }
+
+  @Test
+  fun `gate receiver returns while a worker remote action is blocked`() = runBlocking {
+    withBoundStore("device-gate-slow", 55, 14_055) { context, store, _, appWidgetId ->
+      NanoflowWidgetDurableReplayCoordinator.storeFactoryForTest = { store }
+      NanoflowWidgetDurableReplayCoordinator.gateEnqueueForTest = { _, _, _ -> }
+      val remoteStarted = CompletableDeferred<Unit>()
+      val releaseRemote = CompletableDeferred<WidgetGateDelivery>()
+      var remoteCalls = 0
+      NanoflowWidgetGateActionHandler.remoteActionForTest = { _ ->
+        remoteCalls += 1
+        remoteStarted.complete(Unit)
+        releaseRemote.await()
+      }
+      val instanceId = requireNotNull(store.readInstanceId(appWidgetId))
+      val workerEvent = NanoflowWidgetReplayEvent(
+        eventId = "worker-slow",
+        operationId = "operation-worker-slow",
+        kind = "gate-action",
+        appWidgetId = appWidgetId,
+        gateAction = NanoflowWidgetActionFactory.GATE_ACTION_READ,
+        entryId = "entry-slow",
+        appWidgetInstanceId = instanceId,
+        ownerDeviceId = "device-gate-slow",
+        bindingGeneration = 55,
+        createdAtMs = 1,
+        updatedAtMs = 1,
+      )
+      val workerIntent = Intent(context, NanoflowWidgetReceiver::class.java).apply {
+        putExtra(NanoflowWidgetActionFactory.EXTRA_GATE_ACTION, NanoflowWidgetActionFactory.GATE_ACTION_READ)
+        putExtra(NanoflowWidgetReceiver.EXTRA_GATE_ENTRY_ID, "entry-slow")
+      }
+      val worker = launch(Dispatchers.Default) {
+        NanoflowWidgetGateActionHandler.handle(context, appWidgetId, workerIntent, workerEvent)
+      }
+      try {
+        withTimeout(2_000) { remoteStarted.await() }
+        val fastIntent = Intent(context, NanoflowWidgetReceiver::class.java).apply {
+          action = NanoflowWidgetReceiver.ACTION_CLICK_ITEM
+          putExtra(NanoflowWidgetReceiver.EXTRA_APP_WIDGET_ID, appWidgetId)
+          putExtra(NanoflowWidgetReceiver.EXTRA_ITEM_TYPE, NanoflowWidgetActionFactory.ITEM_TYPE_GATE_ACTION)
+          putExtra(NanoflowWidgetActionFactory.EXTRA_GATE_ACTION, NanoflowWidgetActionFactory.GATE_ACTION_READ)
+          putExtra(NanoflowWidgetReceiver.EXTRA_GATE_ENTRY_ID, "entry-fast")
+        }
+        withTimeout(2_000) {
+          NanoflowWidgetDurableReplayCoordinator.submitGateAction(context, appWidgetId, fastIntent)
+        }
+        assertTrue(store.readDurableReplayEvents().any { it.entryId == "entry-fast" })
+        assertEquals(1, remoteCalls)
+      } finally {
+        releaseRemote.complete(WidgetGateDelivery.RETRY)
+        worker.join()
+        NanoflowWidgetGateActionHandler.remoteActionForTest = null
+        NanoflowWidgetDurableReplayCoordinator.gateEnqueueForTest = null
+        NanoflowWidgetDurableReplayCoordinator.storeFactoryForTest = null
+      }
+    }
+  }
+
+  @Test
+  fun `gate journal read failure retries instead of reporting success`() = runBlocking {
+    val context: Context = RuntimeEnvironment.getApplication()
+    NanoflowWidgetDurableReplayCoordinator.storeFactoryForTest = null
+    context.widgetDataStore.edit { it[stringPreferencesKey("replay.durableEvents")] = "{not-json" }
+    try {
+      assertTrue(NanoflowWidgetDurableReplayCoordinator.recoverGateEvent(context, "missing"))
+    } finally {
+      context.widgetDataStore.edit { it.clear() }
+    }
+  }
+
+  @Test
+  fun `legacy gate navigation without instance id retires with evidence`() = runBlocking {
+    withBoundStore("device-gate-legacy", 56, 14_056) { context, store, _, appWidgetId ->
+      NanoflowWidgetDurableReplayCoordinator.storeFactoryForTest = { store }
+      val event = NanoflowWidgetReplayEvent(
+        eventId = "legacy-nav",
+        operationId = "operation-legacy-nav",
+        kind = "gate-navigation",
+        appWidgetId = appWidgetId,
+        delta = 1,
+        appWidgetInstanceId = null,
+        ownerDeviceId = "device-gate-legacy",
+        bindingGeneration = 56,
+        createdAtMs = 1,
+        updatedAtMs = 1,
+      )
+      store.persistDurableReplayEvent(event)
+      try {
+        assertFalse(NanoflowWidgetDurableReplayCoordinator.recoverGateNavigation(context, event.eventId))
+        val stored = store.readDurableReplayEvents().single { it.eventId == event.eventId }
+        assertEquals("rejected", stored.status)
+        assertTrue(stored.lastError.orEmpty().contains("legacy gate-navigation missing instance id"))
+      } finally {
+        NanoflowWidgetDurableReplayCoordinator.storeFactoryForTest = null
+      }
+    }
+  }
+
+  @Test
+  fun `gate enqueue survives receiver cancellation within its short bound`() = runBlocking {
+    withBoundStore("device-gate-cancel", 57, 14_057) { context, store, _, appWidgetId ->
+      NanoflowWidgetDurableReplayCoordinator.storeFactoryForTest = { store }
+      val enqueueEntered = CompletableDeferred<Unit>()
+      val releaseEnqueue = CompletableDeferred<Unit>()
+      val enqueueFinished = CompletableDeferred<Unit>()
+      NanoflowWidgetDurableReplayCoordinator.gateEnqueueForTest = { _, _, _ ->
+        enqueueEntered.complete(Unit)
+        releaseEnqueue.await()
+        enqueueFinished.complete(Unit)
+      }
+      val intent = Intent(context, NanoflowWidgetReceiver::class.java).apply {
+        action = NanoflowWidgetReceiver.ACTION_CLICK_ITEM
+        putExtra(NanoflowWidgetReceiver.EXTRA_APP_WIDGET_ID, appWidgetId)
+        putExtra(NanoflowWidgetReceiver.EXTRA_ITEM_TYPE, NanoflowWidgetActionFactory.ITEM_TYPE_GATE_ACTION)
+        putExtra(NanoflowWidgetActionFactory.EXTRA_GATE_ACTION, NanoflowWidgetActionFactory.GATE_ACTION_READ)
+        putExtra(NanoflowWidgetReceiver.EXTRA_GATE_ENTRY_ID, "entry-cancel")
+      }
+      val job = launch(Dispatchers.Default) {
+        NanoflowWidgetDurableReplayCoordinator.submitGateAction(context, appWidgetId, intent)
+      }
+      try {
+        withTimeout(2_000) { enqueueEntered.await() }
+        job.cancel()
+        releaseEnqueue.complete(Unit)
+        job.join()
+        assertTrue(enqueueFinished.isCompleted)
+        assertTrue(store.readDurableReplayEvents().any { it.entryId == "entry-cancel" })
+      } finally {
+        NanoflowWidgetDurableReplayCoordinator.gateEnqueueForTest = null
+        NanoflowWidgetDurableReplayCoordinator.storeFactoryForTest = null
+      }
     }
   }
 

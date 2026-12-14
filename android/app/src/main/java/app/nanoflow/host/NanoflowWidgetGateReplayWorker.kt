@@ -128,7 +128,31 @@ class NanoflowWidgetGateReplayWorker(context: Context, params: WorkerParameters)
     internal suspend fun reschedulePending(context: Context) {
       val store = NanoflowWidgetStore(context)
       val binding = store.readBinding() ?: return
-      val scheduled = store.readDurableReplayEvents().filter { event ->
+      val events = store.readDurableReplayEvents()
+      // Legacy navigation events without an instance id cannot be safely replayed after a
+      // widget incarnation change. Retire them with explicit evidence instead of parking them.
+      val legacyNavigation = events.filter { event ->
+        event.kind == "gate-navigation" && event.appWidgetInstanceId.isNullOrBlank() &&
+          event.status in activeGateReplayStates &&
+          event.ownerDeviceId == binding.deviceId && event.bindingGeneration == binding.bindingGeneration
+      }
+      for (event in legacyNavigation) {
+        val claimed = store.takeoverDurableReplayEvents(binding.deviceId, binding.bindingGeneration, event.eventId)
+          .singleOrNull()
+          ?.let { store.claimDurableReplayEvent(it) }
+        if (claimed != null) {
+          store.updateDurableReplayEvent(
+            claimed.eventId,
+            "rejected",
+            "legacy gate-navigation missing instance id; retired without replay",
+          )
+          NanoflowWidgetTelemetry.warn(
+            "widget_gate_navigation_legacy_retired",
+            mapOf("appWidgetId" to event.appWidgetId),
+          )
+        }
+      }
+      val scheduled = events.filter { event ->
         event.appWidgetInstanceId != null && event.status in activeGateReplayStates &&
           event.ownerDeviceId == binding.deviceId && event.bindingGeneration == binding.bindingGeneration &&
           when (event.kind) {

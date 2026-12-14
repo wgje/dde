@@ -40,6 +40,8 @@ internal object NanoflowWidgetDurableReplayCoordinator {
   private val replayMutex = Mutex()
   private val focusReplayMutex = Mutex()
   internal var storeFactoryForTest: ((Context) -> NanoflowWidgetStore)? = null
+  internal var gateEnqueueForTest: (suspend (Context, String, Boolean) -> Unit)? = null
+  internal var gateOptimisticPresentationHookForTest: (() -> Unit)? = null
   private val replayScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
   suspend fun submitGateAction(context: Context, appWidgetId: Int, intent: Intent) {
@@ -63,18 +65,15 @@ internal object NanoflowWidgetDurableReplayCoordinator {
       updatedAtMs = now,
     )
     store.persistDurableReplayEvent(event)
+    // Receiver path is local-only: apply the cached optimistic patch before returning.
+    // The broadcast goAsync limit is ~10s even with goAsync; no network call may run here.
+    runCatching {
+      presentGateOptimisticOnly(appContext, appWidgetId, event)
+    }.onFailure(::reportFailure)
     if (event.appWidgetInstanceId != null && entryId != null && binding != null &&
       widgetGateAction(gateAction) != null
     ) {
       scheduleGateReplay(appContext, event.eventId, requiresNetwork = true)
-    }
-    // Never wait for a focus batch to release the replay lock. The durable event and the
-    // network-constrained worker already own replay; this tap only attempts the fast path.
-    if (!replayMutex.tryLock()) return
-    try {
-      replayGateAction(appContext, store, event)
-    } finally {
-      replayMutex.unlock()
     }
   }
 
@@ -304,9 +303,18 @@ internal object NanoflowWidgetDurableReplayCoordinator {
   internal suspend fun recoverGateEvent(context: Context, eventId: String): Boolean {
     val appContext = context.applicationContext
     val store = storeFactoryForTest?.invoke(appContext) ?: NanoflowWidgetStore(appContext)
-    val kind = runCatching {
+    val kind = try {
       store.readDurableReplayEvents().singleOrNull { it.eventId == eventId }?.kind
-    }.getOrNull()
+    } catch (error: CancellationException) {
+      throw error
+    } catch (error: Throwable) {
+      NanoflowWidgetTelemetry.warn(
+        "widget_gate_replay_journal_unreadable",
+        mapOf("errorType" to error.javaClass.simpleName),
+        error,
+      )
+      return true
+    }
     return when (kind) {
       "gate-action" -> recoverGateAction(appContext, eventId)
       "gate-navigation" -> recoverGateNavigation(appContext, eventId)
@@ -368,6 +376,19 @@ internal object NanoflowWidgetDurableReplayCoordinator {
       val event = store.takeoverDurableReplayEvents(candidate.ownerDeviceId, candidate.bindingGeneration, eventId)
         .singleOrNull() ?: return false
       if (event.kind != "gate-navigation") return false
+      if (event.appWidgetInstanceId.isNullOrBlank()) {
+        val claimed = store.claimDurableReplayEvent(event) ?: return false
+        store.updateDurableReplayEvent(
+          claimed.eventId,
+          "rejected",
+          "legacy gate-navigation missing instance id; retired without replay",
+        )
+        NanoflowWidgetTelemetry.warn(
+          "widget_gate_navigation_legacy_retired",
+          mapOf("appWidgetId" to event.appWidgetId),
+        )
+        return false
+      }
       NanoflowWidgetGateNavigationProcessCoordinator.replayEvent(appContext, event, store)
       val status = store.readDurableReplayEvents().singleOrNull { it.eventId == eventId }?.status
       return status == "pending" || status == "processing" || status == "failed"
@@ -743,17 +764,45 @@ internal object NanoflowWidgetDurableReplayCoordinator {
     }.onFailure(::reportFailure)
   }
 
+  /**
+   * Receiver-side local presentation only. It applies the cached optimistic patch and renders;
+   * it never performs network I/O and never takes the replay mutex.
+   */
+  private suspend fun presentGateOptimisticOnly(context: Context, appWidgetId: Int, event: NanoflowWidgetReplayEvent) {
+    gateOptimisticPresentationHookForTest?.invoke()
+    val entryAction = widgetGateAction(event.gateAction) ?: return
+    val entryId = event.entryId?.takeIf { it.isNotBlank() } ?: return
+    val repository = NanoflowWidgetRepository(context)
+    val result = runCatching {
+      repository.applyOptimisticBlackBoxAction(appWidgetId, entryId, entryAction, event)
+    }.onFailure(::reportFailure).getOrDefault(WidgetOptimisticResult.CurrentNoSnapshot)
+    when (result) {
+      is WidgetOptimisticResult.Committed ->
+        NanoflowWidgetGateActionHandler.renderOptimistic(context, repository, appWidgetId, result.snapshot)
+      WidgetOptimisticResult.CurrentNoSnapshot -> Unit
+      WidgetOptimisticResult.RejectedStale -> Unit
+    }
+  }
+
   internal suspend fun <T> withReplayMutexForTest(block: suspend () -> T): T = replayMutex.withLock { block() }
 
   private suspend fun scheduleGateReplay(context: Context, eventId: String, requiresNetwork: Boolean) {
-    try {
-      withTimeoutOrNull(GATE_REPLAY_ENQUEUE_TIMEOUT_MS) {
-        NanoflowWidgetGateReplayWorker.schedule(context, eventId, requiresNetwork = requiresNetwork).await()
-      } ?: reportFailure(IllegalStateException("widget gate replay enqueue timed out"))
-    } catch (error: CancellationException) {
-      throw error
-    } catch (error: Throwable) {
-      reportFailure(error)
+    // Keep the enqueue attempt alive across receiver cancellation, but bound the wait. If the
+    // WorkManager write is late or lost, the durable event is recovered by reschedulePending.
+    val enqueued = withContext(NonCancellable) {
+      runCatching {
+        withTimeoutOrNull(GATE_REPLAY_ENQUEUE_TIMEOUT_MS) {
+          gateEnqueueForTest?.invoke(context, eventId, requiresNetwork)
+            ?: NanoflowWidgetGateReplayWorker.schedule(context, eventId, requiresNetwork = requiresNetwork).await()
+          true
+        } ?: false
+      }.getOrElse { error ->
+        reportFailure(error)
+        false
+      }
+    }
+    if (!enqueued) {
+      reportFailure(IllegalStateException("widget gate replay enqueue not confirmed; periodic reschedule will recover"))
     }
   }
 
