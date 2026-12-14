@@ -9,10 +9,10 @@ import type { ConflictRecord, OperationConflictRecord } from './conflict-storage
  */
 export interface ConflictResolutionFailureView {
   schemaVersion: 1;
-  code: 'CONNECTION_MERGE_BLOCKED';
-  failureKind: 'strict-connection-merge-blocked';
+  code: 'CONNECTION_MERGE_BLOCKED' | 'TASK_REMOTE_TOMBSTONE_BLOCKED';
+  failureKind: 'strict-connection-merge-blocked' | 'remote-tombstone-blocked' | 'remote-tombstone-verification-failed';
   projectId: string;
-  action: 'merge' | 'plan';
+  action: 'merge' | 'plan' | 'local' | 'remote';
   ownerUserId: string;
   sessionGeneration: number;
   /** 仅内存保存，用于读取时比对；不随导出或 UI 输出。 */
@@ -22,6 +22,7 @@ export interface ConflictResolutionFailureView {
   createdAt: string;
   message: string;
   issues: Array<Record<string, unknown>>;
+  taskIds?: string[];
   originalEvidenceRetained: true;
   actions: ReadonlyArray<'retry-remote' | 'use-local' | 'use-remote' | 'export-conflict-evidence'>;
 }
@@ -65,6 +66,10 @@ export interface ResolveConflictInternalOptions {
   requiresRemoteProject: boolean;
   finalizeAsRemote: boolean;
   backgroundPersist: boolean;
+  /** Force a new owner-scoped remote read before a conflict decision. */
+  forceFreshRemote?: boolean;
+  /** Revalidate authoritative local facts after acquiring the local writer. */
+  beforePersist?: () => boolean;
   /** Resume an existing durable decision only; never create a new choice. */
   resumeOnly?: boolean;
   filterPendingTaskDeletes?: (taskIds: string[]) => string[];
@@ -72,6 +77,7 @@ export interface ResolveConflictInternalOptions {
 }
 
 export interface ResolvedConflictSaveContext {
+  resolutionGuard?: () => boolean;
   projectId: string;
   userId: string;
   resolvedProject: Project;
@@ -94,4 +100,22 @@ export interface ConflictResolutionContext {
   activeConflict: ProjectConflictSnapshot;
   conflictFingerprint?: ProjectConflictFingerprint;
   conflictRecord: ConflictRecord;
+}
+/**
+ * Narrow remote-tombstone settlement contract. The service may only remove the
+ * named task IDs after verifying the exact conflict fingerprint; it must never
+ * substitute a whole-project remote overwrite or remap the task IDs.
+ *
+ * Resolution returns true only after the exact conflict is durably retired and
+ * the local projection is committed. A false/throw path must preserve original
+ * evidence; durable handoff/queue retirement may already have occurred before a
+ * later remote or preimage validation fails.
+ */
+export interface RemoteTombstoneResolutionRequest {
+  projectId: string;
+  taskIds: readonly string[];
+  ownerUserId?: string;
+  conflictFingerprint: ProjectConflictFingerprint;
+  /** Canonical digest of target tasks, incident connections, and direct children. */
+  targetPreimageDigest: string;
 }

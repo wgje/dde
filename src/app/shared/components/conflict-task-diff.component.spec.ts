@@ -1,4 +1,6 @@
 import { signal } from '@angular/core';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { TestBed } from '@angular/core/testing';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ConflictTaskDiffComponent, getSelectableConflictTaskIds } from './conflict-task-diff.component';
@@ -24,6 +26,75 @@ function createTask(overrides: Partial<Task> = {}): Task {
   };
 }
 
+type Rgb = readonly [number, number, number];
+type ThemeName = 'default' | 'ocean' | 'forest' | 'sunset' | 'lavender';
+type ThemeMode = 'light' | 'dark';
+
+const CONTRAST_MIN = 4.5;
+const THEME_NAMES: readonly ThemeName[] = ['default', 'ocean', 'forest', 'sunset', 'lavender'];
+const readRepoFile = (path: string): string => readFileSync(resolve(process.cwd(), path), 'utf8');
+const escapeSelector = (selector: string): string => selector.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+
+function ruleDeclarations(source: string, selector: string): string {
+  const pattern = new RegExp(`(?:^|\\n)\\s*${escapeSelector(selector)}\\s*\\{([^{}]*)\\}`, 'gu');
+  const matches = [...source.matchAll(pattern)];
+  if (matches.length === 0) throw new Error(`Missing CSS rule: ${selector}`);
+  return matches.map(match => match[1]).join('\n');
+}
+
+function ruleVariables(source: string, selector: string): Record<string, string> {
+  const variables: Record<string, string> = {};
+  for (const match of ruleDeclarations(source, selector).matchAll(/(--[\w-]+)\s*:\s*([^;]+);/gu)) {
+    variables[match[1]] = match[2].trim();
+  }
+  return variables;
+}
+
+function themeVariables(styles: string, mode: ThemeMode, theme: ThemeName): Record<string, string> {
+  const baseSelector = mode === 'dark' ? '[data-color-mode="dark"]' : ':root';
+  const themeSelector = theme === 'default'
+    ? baseSelector
+    : mode === 'dark'
+      ? `[data-color-mode="dark"][data-theme="${theme}"]`
+      : `[data-theme="${theme}"]`;
+  return {
+    ...ruleVariables(styles, baseSelector),
+    ...ruleVariables(styles, themeSelector),
+  };
+}
+
+function parseHexColor(value: string): Rgb {
+  const hex = value.trim().replace(/^#/u, '');
+  const expanded = hex.length === 3 ? [...hex].map(char => char + char).join('') : hex;
+  if (!/^[0-9a-f]{6}$/iu.test(expanded)) throw new Error(`Expected a hex color, received: ${value}`);
+  return [
+    Number.parseInt(expanded.slice(0, 2), 16),
+    Number.parseInt(expanded.slice(2, 4), 16),
+    Number.parseInt(expanded.slice(4, 6), 16),
+  ];
+}
+
+function mixColor(first: Rgb, second: Rgb, firstWeight: number): Rgb {
+  return [
+    Math.round(first[0] * firstWeight + second[0] * (1 - firstWeight)),
+    Math.round(first[1] * firstWeight + second[1] * (1 - firstWeight)),
+    Math.round(first[2] * firstWeight + second[2] * (1 - firstWeight)),
+  ];
+}
+
+function relativeLuminance(color: Rgb): number {
+  const channels = color.map(channel => {
+    const normalized = channel / 255;
+    return normalized <= 0.03928 ? normalized / 12.92 : ((normalized + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+}
+
+function contrastRatio(first: Rgb, second: Rgb): number {
+  const lighter = Math.max(relativeLuminance(first), relativeLuminance(second));
+  const darker = Math.min(relativeLuminance(first), relativeLuminance(second));
+  return (lighter + 0.05) / (darker + 0.05);
+}
 describe('ConflictTaskDiffComponent', () => {
   afterEach(() => TestBed.resetTestingModule());
 
@@ -228,6 +299,74 @@ describe('ConflictTaskDiffComponent', () => {
     expect(fixture.componentInstance.showFooter()).toBe(true);
   });
 
+  it('keeps themed action and selected labels readable across five themes in both color modes', () => {
+    const globalStyles = readRepoFile('src/styles.css');
+    const taskStyles = readRepoFile('src/app/shared/components/conflict-task-diff.component.ts');
+    const modalStyles = readRepoFile('src/app/shared/modals/conflict-modal.component.ts');
+    const dashboardStyles = readRepoFile('src/app/shared/modals/dashboard-modal.component.css');
+    const actionRules = [
+      ruleDeclarations(taskStyles, '.apply-button'),
+      ruleDeclarations(modalStyles, '.conflict-modal-accent'),
+      ruleDeclarations(dashboardStyles, '.conflict-apply'),
+    ];
+    const actionMixWeights = actionRules.map(rule => {
+      const match = /color-mix\(in srgb,\s*var\(--accent\)\s+(\d+)%,\s*#000\)/u.exec(rule);
+      expect(match, `Missing action color-mix declaration in: ${rule}`).not.toBeNull();
+      return Number(match![1]) / 100;
+    });
+    expect(actionMixWeights).toEqual([0.55, 0.55, 0.55]);
+    for (const rule of actionRules) expect(rule).toMatch(/color:\s*#fff/iu);
+
+    const hostVariables = ruleVariables(taskStyles, ':host');
+    expect(hostVariables['--local-soft']).toContain('var(--theme-primary-light');
+    expect(hostVariables['--remote-soft']).toContain('var(--theme-accent');
+    expect(hostVariables['--remote-soft']).toContain('var(--theme-card-bg');
+    const remoteMixWeight = Number(/(\d+)%/u.exec(hostVariables['--remote-soft'] ?? '')?.[1]) / 100;
+    expect(remoteMixWeight).toBe(0.12);
+    for (const selector of ['.local-choice.is-selected', '.remote-choice.is-selected']) {
+      expect(ruleDeclarations(taskStyles, selector)).toMatch(/color:\s*var\(--theme-text-dark,\s*var\(--ink\)\)/u);
+    }
+
+    const dangerRule = ruleDeclarations(
+      dashboardStyles,
+      '.conflict-utility [data-testid="conflict-project-local"], .conflict-utility [data-testid="conflict-project-remote"]',
+    );
+    expect(dangerRule).toMatch(/color:\s*var\(--danger-text/iu);
+    const lightDanger = ruleVariables(dashboardStyles, '.dashboard-panel')['--danger-text'];
+    const darkDanger = ruleVariables(
+      dashboardStyles,
+      ':host-context([data-color-mode="dark"]) .dashboard-panel',
+    )['--danger-text'];
+    expect(lightDanger).toBeTruthy();
+    expect(darkDanger).toBeTruthy();
+
+    const failures: Array<Record<string, string | number>> = [];
+    for (const mode of ['light', 'dark'] as const) {
+      for (const theme of THEME_NAMES) {
+        const variables = themeVariables(globalStyles, mode, theme);
+        const primary = variables['--theme-primary'];
+        const primaryLight = variables['--theme-primary-light'];
+        const accent = variables['--theme-accent'];
+        const card = variables['--theme-card-bg'];
+        const textDark = variables['--theme-text-dark'];
+        expect(primary && primaryLight && accent && card && textDark, `${mode}/${theme} theme tokens`).toBeTruthy();
+
+        const actionBackground = mixColor(parseHexColor(primary), parseHexColor('#000'), actionMixWeights[0]);
+        const remoteBackground = mixColor(parseHexColor(accent), parseHexColor(card), remoteMixWeight);
+        const dangerText = parseHexColor(mode === 'dark' ? darkDanger : lightDanger);
+        const measurements = {
+          action: contrastRatio(actionBackground, parseHexColor('#fff')),
+          localSelected: contrastRatio(parseHexColor(textDark), parseHexColor(primaryLight)),
+          remoteSelected: contrastRatio(parseHexColor(textDark), remoteBackground),
+          dangerText: contrastRatio(dangerText, parseHexColor(card)),
+        };
+        for (const [surface, ratio] of Object.entries(measurements)) {
+          if (ratio < CONTRAST_MIN) failures.push({ mode, theme, surface, ratio: Number(ratio.toFixed(2)) });
+        }
+      }
+    }
+    expect(failures).toEqual([]);
+  });
   it('结构相同的 parkingMeta 不应被误判为差异', async () => {
     await TestBed.configureTestingModule({ imports: [ConflictTaskDiffComponent] }).compileComponents();
     const fixture = TestBed.createComponent(ConflictTaskDiffComponent);

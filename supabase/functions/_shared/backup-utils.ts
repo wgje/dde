@@ -303,6 +303,8 @@ export interface BackupLocalState {
   retryQueue?: unknown[];
   /** Owner-scoped RetryQueue items quarantined for manual review, never replay. */
   legacyRetryReview?: unknown[];
+  /** Owner-scoped non-destructive archive marks for legacy review evidence (digest overlay). */
+  legacyRetryReviewArchive?: unknown[];
   /** Raw-bytes/key/owner receipt for legacy ActionQueue review evidence; inspect-only. */
   legacyActionReview?: unknown;
   actionQueue?: unknown;

@@ -267,6 +267,66 @@ export function registerActionQueueProcessorsTaskReplayFenceSpecs(): void {
       expect(mockActionQueueService.markActionResolvedWithoutRemote).not.toHaveBeenCalled();
       expect(mockToastService.warning).not.toHaveBeenCalled();
     });
+
+    it('keeps the newer current Store task while persisting the exact attempted payload', async () => {
+      const action = createTaskAction('evidence-two-versions');
+      const attemptedTask = action.payload.task;
+      const currentTask: Task = {
+        ...attemptedTask,
+        title: 'Current Store newer task',
+        content: 'current store newer content',
+        updatedAt: '2026-08-03T02:00:00.000Z',
+      };
+      const remoteTask: Task = {
+        ...attemptedTask,
+        title: 'Remote newer task',
+        content: 'remote newer content',
+        updatedAt: '2026-08-03T03:00:00.000Z',
+      };
+      mockProjectStateService.getProjectWithCurrentData.mockReturnValue({
+        id: 'project-1',
+        name: 'Project One',
+        description: '',
+        createdDate: '2026-08-03T00:00:00.000Z',
+        updatedAt: currentTask.updatedAt!,
+        version: 7,
+        tasks: [currentTask],
+        connections: [],
+      });
+      mockPushTaskFromActionQueue.mockResolvedValueOnce({
+        outcome: 'conflict',
+        error: createRemoteNewerError(attemptedTask.id, remoteTask),
+      });
+
+      expect(await getProcessor('task:update')(action, createProcessorContext())).toBe(true);
+
+      expect(mockConflictStorageService.saveConflict).toHaveBeenCalledOnce();
+      const saved = mockConflictStorageService.saveConflict.mock.calls[0][0] as {
+        ownerUserId?: string;
+        localProject: { tasks: Task[] };
+        operationConflicts?: Array<{
+          localEntity?: Task;
+          remoteEntity?: Task;
+          details?: Record<string, unknown>;
+        }>;
+      };
+      // Owner fence unchanged; localProject keeps the newer Store version.
+      expect(saved.ownerUserId).toBe('test-user');
+      expect(saved.localProject.tasks).toEqual([currentTask]);
+      const evidence = saved.operationConflicts?.[0];
+      // Attempted payload and newer Store version are both preserved and distinct.
+      expect(evidence?.localEntity).toEqual(attemptedTask);
+      expect(evidence?.remoteEntity).toEqual(remoteTask);
+      expect(evidence?.details).toMatchObject({
+        attemptedEntity: attemptedTask,
+        currentLocalEntity: currentTask,
+        currentStoreNewer: true,
+        localSnapshotSource: 'current-store',
+      });
+      expect(evidence?.details?.['attemptedEntity']).not.toEqual(evidence?.details?.['currentLocalEntity']);
+      expect(mockActionQueueService.markActionResolvedWithoutRemote).toHaveBeenCalledWith(action.id);
+      expect(mockActionQueueService.markActionSyncedRemotely).not.toHaveBeenCalled();
+    });
   });
 
   describe('RetryQueue task replay commit', () => {
@@ -515,11 +575,15 @@ function createTask(suffix: string): Task {
   };
 }
 
-function createRemoteNewerError(taskId: string): Error {
+function createRemoteNewerError(taskId: string, remoteEntity?: Task): Error {
   return Object.assign(new Error('remote newer'), {
     name: 'VersionConflictError',
     code: 'TASK_REMOTE_NEWER',
-    details: { taskId, remoteUpdatedAt: '2026-08-03T01:00:00.000Z' },
+    details: {
+      taskId,
+      remoteUpdatedAt: '2026-08-03T01:00:00.000Z',
+      ...(remoteEntity ? { remoteEntity } : {}),
+    },
   });
 }
 

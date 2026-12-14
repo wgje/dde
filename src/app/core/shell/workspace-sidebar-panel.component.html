@@ -378,25 +378,29 @@
     }
   </div>
 
-  <!-- 同步状态 -->
-  <div class="px-3 py-1" [ngClass]="{'px-2': template().state.isMobile()}">
+  </div>
+
+  <!-- 桌面同步状态独立于工具滚动栈；手机只保留一行摘要。 -->
+  @if (!template().state.isMobile()) {
+  <div data-testid="sidebar-desktop-sync" class="shrink-0 max-h-[min(30dvh,240px)] overflow-y-auto overscroll-contain px-3 py-1">
     @defer (when template().state.focusSyncControllers.mountState.shouldMountDeferredSyncStatus()) {
       <app-sync-status data-testid="sync-status" [embedded]="true" (openConflictCenter)="template().interaction.actions.openDashboardAtConflicts()" (openQueueCenter)="template().interaction.actions.openDashboardAtQueue()"></app-sync-status>
     } @placeholder {
-      <div class="h-7 rounded-md bg-stone-100/60 dark:bg-stone-700/40 flex items-center gap-2 px-2">
-        <div class="w-2 h-2 rounded-full bg-stone-300 dark:bg-stone-500 animate-pulse"></div>
-        <span class="text-[11px] leading-4 text-stone-500 dark:text-stone-400">检查状态...</span>
+      <div class="flex h-7 items-center gap-2 rounded-md px-2" style="background: color-mix(in srgb, var(--theme-card-bg) 46%, var(--theme-bg)); color: var(--theme-text);">
+        <div class="h-2 w-2 animate-pulse rounded-full" style="background: color-mix(in srgb, var(--theme-text) 38%, transparent);"></div>
+        <span class="text-sm">检查状态...</span>
       </div>
     } @error {
       <!-- 同步状态组件加载失败，显示离线占位 -->
-      <div class="h-7 rounded-md bg-amber-50/60 dark:bg-amber-900/20 flex items-center gap-2 px-2">
-        <div class="w-2 h-2 rounded-full bg-amber-400 dark:bg-amber-500"></div>
-        <span class="text-[11px] leading-4 text-amber-600 dark:text-amber-400">状态不可用</span>
+      <div class="flex h-7 items-center gap-2 rounded-md px-2" style="background: color-mix(in srgb, var(--theme-card-bg) 46%, var(--theme-bg)); color: var(--theme-text-dark);">
+        <div class="h-2 w-2 rounded-full bg-amber-500"></div>
+        <span class="text-sm">状态不可用</span>
       </div>
     }
   </div>
+  }
 
-  <!-- 访客/用户动作随异常信息一起滚动；底部主操作单独固定。 -->
+  <div data-testid="sidebar-account-row" class="shrink-0 px-2 py-1">
     <!-- 登录/用户状态 -->
     @if (template().state.currentUserId()) {
       <button data-testid="user-menu" (click)="template().interaction.actions.openSettings()" class="w-full py-2 px-2.5 rounded-lg text-xs font-medium transition-all flex items-center gap-2 text-stone-600 dark:text-stone-300 hover:bg-stone-100/80 dark:hover:bg-stone-700/40" [attr.aria-label]="template().state.sessionExpired() ? '会话已过期，账号信息保留' : '账号设置'">
@@ -424,6 +428,24 @@
     }
 
   </div>
+
+  @if (template().state.isMobile()) {
+    <div data-testid="sidebar-sync-summary" class="shrink-0 px-2 py-1">
+      @defer (when template().state.focusSyncControllers.mountState.shouldMountDeferredSyncStatus()) {
+        <app-sync-status data-testid="sync-status" [embedded]="true" [sidebarSummary]="true" (openConflictCenter)="template().interaction.actions.openDashboardAtConflicts()" (openQueueCenter)="template().interaction.actions.openDashboardAtQueue()"></app-sync-status>
+      } @placeholder {
+        <div class="flex h-11 items-center gap-2.5 rounded-lg border px-3" style="border-color: var(--theme-border); background: color-mix(in srgb, var(--theme-card-bg) 58%, var(--theme-bg)); color: var(--theme-text);">
+          <div class="h-2.5 w-2.5 flex-shrink-0 animate-pulse rounded-full" style="background: color-mix(in srgb, var(--theme-text) 38%, transparent);"></div>
+          <span class="min-w-0 flex-1 truncate text-sm font-medium">同步状态</span>
+        </div>
+      } @error {
+        <div class="flex h-11 items-center gap-2.5 rounded-lg border px-3" style="border-color: var(--theme-border); background: color-mix(in srgb, var(--theme-card-bg) 58%, var(--theme-bg)); color: var(--theme-text-dark);">
+          <div class="h-2.5 w-2.5 flex-shrink-0 rounded-full bg-amber-400 dark:bg-amber-500"></div>
+          <span class="min-w-0 flex-1 truncate text-sm font-medium">状态不可用</span>
+        </div>
+      }
+    </div>
+  }
 
   <!-- 设置与回收站保持固定可达 -->
   <div class="shrink-0 px-3 pb-3 pt-1 space-y-1" [ngClass]="{'px-2 pb-2': template().state.isMobile()}">

@@ -222,3 +222,7 @@ Markdown 的可读性不是信任背书。一个看起来像项目链接的文�
 ## 2026-12-07 备份中的 ActionQueue 遗留证据
 
 数据安全包的 `localState.legacyActionReview` 只保存与包 owner 绑定的原始 review/归档证据；unknown/global 材料只通过独立的 `legacyActionReviewDeviceRecovery` 做设备级排查，不能混入账号数据包。校验必须同时满足 owner、键类型、原始字节和 absence receipt；恢复只合并保留的同 ID 版本，不自动重放旧动作。导出或恢复时不要手工剥离该字段，也不要把它转换成当前待同步队列。
+
+## 旧版 RetryQueue 核对证据
+
+完整恢复包会携带同账号旧版重试记录及归档标记（`legacyRetryReviewArchive`）。归档标记只表示原件已导出并经核对，不表示云端执行成功；原始字节和各保留版本继续留存。恢复按证据指纹合并标记，不自动重放旧动作。不要删除这部分数据或将归档当作清空同步失败。

@@ -121,7 +121,7 @@ export class ConflictResolutionService {
 
     switch (strategy) {
       case 'local':
-        return success(this.resolveWithLocalVersion(localProject, remoteProject));
+        return await this.resolveWithLocalVersionGuarded(projectId, localProject, remoteProject);
 
       case 'remote':
         return this.resolveWithRemoteVersion(remoteProject);
@@ -131,8 +131,61 @@ export class ConflictResolutionService {
 
       default:
         this.logger.warn('[LWW] 未知策略，默认使用本地', { strategy });
-        return success(this.resolveWithLocalVersion(localProject, remoteProject));
+        return await this.resolveWithLocalVersionGuarded(projectId, localProject, remoteProject);
     }
+  }
+
+  private async resolveWithLocalVersionGuarded(
+    projectId: string,
+    localProject: Project,
+    remoteProject?: Project,
+  ): Promise<Result<Project, OperationError>> {
+    const tombstones = await this.taskSyncOps.getTombstoneIdsWithStatus(projectId);
+    const taskIds = this.localTombstonedTaskIds(localProject, tombstones.ids);
+    if (taskIds.length > 0) return this.remoteTombstoneFailure(projectId, 'local', taskIds);
+    return success(this.resolveWithLocalVersion(localProject, remoteProject));
+  }
+
+  private localTombstonedTaskIds(
+    project: Project | undefined,
+    tombstoneIds: ReadonlySet<string>,
+  ): string[] {
+    return [...new Set((project?.tasks ?? [])
+      .map(task => task.id)
+      .filter(id => tombstoneIds.has(id)))]
+      .sort();
+  }
+
+  private planBlockedTombstoneIds(
+    localProject: Project,
+    tombstoneIds: ReadonlySet<string>,
+    plan: ConflictResolutionPlan,
+  ): string[] {
+    const localTaskIds = new Set(localProject.tasks.map(task => task.id));
+    return [...new Set([...tombstoneIds]
+      .filter(id => localTaskIds.has(id) && plan.taskChoices?.[id] !== 'remote'))]
+      .sort();
+  }
+
+  private remoteTombstoneFailure(
+    projectId: string,
+    action: 'local' | 'merge' | 'plan',
+    taskIds: string[],
+  ): Result<Project, OperationError> {
+    return failure(
+      ErrorCodes.SYNC_CONFLICT,
+      '云端任务已永久删除，不能以原 ID 保留本地版本。请选择云端删除，或先导出本地版本。',
+      {
+        failureKind: 'remote-tombstone-blocked',
+        uiCode: 'TASK_REMOTE_TOMBSTONE_BLOCKED',
+        projectId,
+        action,
+        taskIds,
+        originalEvidenceRetained: true,
+        requiredDecision: 'choose-cloud-deletion-or-export-local',
+        actions: ['use-remote', 'export-conflict-evidence'],
+      },
+    );
   }
 
   private resolveWithLocalVersion(
@@ -167,6 +220,13 @@ export class ConflictResolutionService {
     }
 
     const tombstoneResult = await this.taskSyncOps.getTombstoneIdsWithStatus(projectId);
+    const tombstoneTaskIds = [...new Set([
+      ...this.localTombstonedTaskIds(localProject, tombstoneResult.ids),
+      ...this.localTombstonedTaskIds(remoteProject, tombstoneResult.ids),
+    ])].sort();
+    if (tombstoneTaskIds.length > 0) {
+      return this.remoteTombstoneFailure(projectId, 'merge', tombstoneTaskIds);
+    }
     try {
       const mergeResult = this.smartMerge(
         localProject,
@@ -244,6 +304,8 @@ export class ConflictResolutionService {
     }
 
     const tombstoneResult = await this.taskSyncOps.getTombstoneIdsWithStatus(projectId);
+    const blockedTaskIds = this.planBlockedTombstoneIds(localProject, tombstoneResult.ids, plan);
+    if (blockedTaskIds.length > 0) return this.remoteTombstoneFailure(projectId, 'plan', blockedTaskIds);
     let mergeResult: MergeResult;
     try {
       mergeResult = this.mergeWithResolutionPlan(
@@ -288,6 +350,13 @@ export class ConflictResolutionService {
     remoteProject?: Project
   ): Promise<Result<Project, OperationError>> {
     this.logger.info('[KeepBoth] 保留两者', { projectId });
+
+    const tombstones = await this.taskSyncOps.getTombstoneIdsWithStatus(projectId);
+    const taskIds = [...new Set([
+      ...this.localTombstonedTaskIds(localProject, tombstones.ids),
+      ...this.localTombstonedTaskIds(remoteProject, tombstones.ids),
+    ])].sort();
+    if (taskIds.length > 0) return this.remoteTombstoneFailure(projectId, 'merge', taskIds);
     
     if (!remoteProject) {
       // 没有远程版本，直接使用本地
@@ -460,6 +529,10 @@ export class ConflictResolutionService {
     }
 
     this.mergeSharedSmartTask(localTask, remoteTask, projectId, state);
+  }
+
+  private hasPermanentTombstone(taskId: string, tombstones: TaskTombstones): boolean {
+    return 'ids' in tombstones ? tombstones.ids.has(taskId) : tombstones.has(taskId);
   }
 
   private skipTombstoneTask(
@@ -825,11 +898,17 @@ export class ConflictResolutionService {
     state: TaskMergeState,
   ): void {
     state.processedIds.add(localTask.id);
+    const choice = taskChoices[localTask.id];
+
+    // An explicit remote choice must exclude a permanent tombstone even when
+    // the local row was edited after the tombstone. The same ID is not
+    // restorable; never let a newer local timestamp turn this into a silent
+    // local retention path.
+    if (choice === 'remote' && this.hasPermanentTombstone(localTask.id, tombstoneIds)) return;
 
     if (this.skipTombstoneTask(localTask, tombstoneIds, state)) return;
 
     const remoteTask = remoteTaskMap.get(localTask.id);
-    const choice = taskChoices[localTask.id];
     if (!remoteTask && choice === 'remote') return;
     if (this.keepConservativePlannedTask(localTask, remoteTask, tombstoneIds, tombstoneQueryFailed, state)) return;
     if (this.keepSoftDeletedLocalTask(localTask, remoteTask, state, 'selectiveMerge')) return;

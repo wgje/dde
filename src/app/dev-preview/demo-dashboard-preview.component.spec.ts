@@ -471,13 +471,13 @@ describe('DemoDashboardPreviewComponent', () => {
     expect(fixture.nativeElement.textContent).toContain('云端保存的更新内容');
     expect(fixture.nativeElement.textContent).not.toContain('历史操作时的云端记录');
     const historyButton = Array.from(fixture.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>)
-      .find(item => item.textContent?.includes('展开历史操作证据'));
+      .find(item => item.textContent?.includes('展开原始操作证据'));
     expect(historyButton).toBeTruthy();
     historyButton!.click();
     await fixture.whenStable(); fixture.detectChanges();
     expect(fixture.nativeElement.textContent).toContain('历史操作时的云端记录');
     expect(fixture.nativeElement.textContent).toContain('不是本轮最新快照');
-    expect(fixture.nativeElement.textContent).toContain('收起历史操作证据');
+    expect(fixture.nativeElement.textContent).toContain('收起原始操作证据');
     expect(fixture.componentInstance.memory.conflictCount()).toBe(1);
     const network = vi.spyOn(globalThis, 'fetch');
     const storageWrite = vi.spyOn(Storage.prototype, 'setItem');
@@ -489,6 +489,32 @@ describe('DemoDashboardPreviewComponent', () => {
     expect(fixture.componentInstance.memory.conflictCount()).toBe(1);
     expect(network).not.toHaveBeenCalled(); expect(storageWrite).not.toHaveBeenCalled();
     network.mockRestore(); storageWrite.mockRestore();
+  });
+
+  it('renders a remote tombstone as cloud deletion with export-before-confirm and no impossible local overwrite', async () => {
+    const fixture = await render('conflicts-tombstone');
+    const element = fixture.nativeElement as HTMLElement;
+
+    expect(element.querySelector('[data-testid="conflict-remote-tombstone"]')).toBeTruthy();
+    expect(element.textContent).toContain('云端已删除');
+    expect(element.textContent).toContain('待保留的本地任务');
+    expect(element.textContent).toContain('1 个任务');
+    expect(element.textContent).toContain('有差异');
+    expect(element.querySelector('[data-testid="conflict-tombstone-export"]')).toBeTruthy();
+    const accept = element.querySelector('[data-testid="conflict-tombstone-accept"]') as HTMLButtonElement;
+    expect(accept).toBeTruthy();
+    expect(accept.disabled).toBe(true);
+    expect(element.querySelector('[data-testid="conflict-project-local"]')).toBeNull();
+    expect(element.querySelector('[data-testid="conflict-project-merge"]')).toBeNull();
+    expect(element.querySelector('app-conflict-task-diff')).toBeNull();
+  });
+
+  it('keeps the remote tombstone surface on the project dark theme', async () => {
+    const fixture = await render('conflicts-tombstone-dark');
+    const element = fixture.nativeElement as HTMLElement;
+    expect(element.querySelector('[data-color-mode="dark"]')).toBeTruthy();
+    expect(element.querySelector('[data-testid="conflict-remote-tombstone"]')).toBeTruthy();
+    expect(element.querySelector('[data-testid="conflict-tombstone-accept"]')).toBeTruthy();
   });
 
   it('does not generate recommendations from historical evidence without a fresh remote snapshot', async () => {
@@ -513,10 +539,19 @@ describe('DemoDashboardPreviewComponent', () => {
   });
   afterEach(() => TestBed.resetTestingModule());
 
+  it('opens the queue tab for queue-dark and keeps the compact action bar visible', async () => {
+    const fixture = await render('queue-dark');
+    const element = fixture.nativeElement as HTMLElement;
+    expect(element.querySelector('[data-color-mode="dark"]')).toBeTruthy();
+    expect(element.querySelector('[data-testid="queue-counters"]')).toBeTruthy();
+    expect(element.querySelector('.queue-action-bar')).toBeTruthy();
+    expect(element.querySelector('[data-testid="queue-count-mismatch"]')).toBeTruthy();
+  });
+
   it('mounts the real dashboard status tab with local-only normal state', async () => {
     const fixture = await render('status');
     expect(fixture.debugElement.query(By.directive(DashboardModalComponent))).toBeTruthy();
-    expect(fixture.nativeElement.textContent).toContain('系统仪表盘');
+    expect(fixture.nativeElement.textContent).toContain('同步');
     expect(fixture.nativeElement.textContent).toContain('数据保存在本地');
     expect(fixture.componentInstance.memory.currentUserId()).toBeNull();
   });
@@ -588,6 +623,61 @@ describe('DemoDashboardPreviewComponent', () => {
     expect(fixture.componentInstance.memory.deadLetterSize()).toBe(1);
     expect(network).not.toHaveBeenCalled();expect(writes).not.toHaveBeenCalled();
     network.mockRestore();writes.mockRestore();
+  });
+
+  it('mounts legacy review evidence with separate queue counters and real payload text', async () => {
+    const fixture = await render('review');
+    const element = fixture.nativeElement as HTMLElement;
+    expect(fixture.debugElement.query(By.directive(DashboardModalComponent)).componentInstance.activeTab()).toBe('queue');
+    expect(element.querySelectorAll('[data-testid=legacy-review-item]')).toHaveLength(2);
+    expect(element.querySelector('[data-testid=legacy-review-count]')?.textContent).toContain('2');
+    expect(element.querySelector('[data-testid=action-queue-count]')?.textContent).toContain('2');
+    expect(element.querySelector('[data-testid=retry-queue-count]')?.textContent).toContain('1');
+    expect(element.querySelector('[data-testid=sync-state-count]')?.textContent).toContain('1');
+    expect(element.textContent).toContain('旧版队列项缺少写入意图');
+    const details = element.querySelector('[data-testid=queue-details]') as HTMLDetailsElement;
+    details.open = true; fixture.detectChanges();
+    expect(element.querySelector('[data-testid=action-queue-details]')).toBeTruthy();
+    expect(element.querySelector('[data-testid=retry-queue-details]')).toBeTruthy();
+    fixture.destroy();
+  });
+
+  it('archives only after exporting the package and labels it as evidence acknowledgement', async () => {
+    const createObjectURL = vi.fn(() => 'blob:preview');
+    vi.stubGlobal('URL', { createObjectURL, revokeObjectURL: vi.fn() });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    try {
+      const fixture = await render('review');
+      const element = fixture.nativeElement as HTMLElement;
+      const archiveBefore = element.querySelector('[data-testid=legacy-review-archive]') as HTMLButtonElement;
+      expect(archiveBefore.disabled).toBe(true);
+      (element.querySelector('[data-testid=legacy-review-export]') as HTMLButtonElement).click();
+      await fixture.whenStable(); await settleExport(); fixture.detectChanges();
+      const archive = element.querySelector('[data-testid=legacy-review-archive]') as HTMLButtonElement;
+      expect(archive.disabled).toBe(false);
+      archive.click();
+      await fixture.whenStable(); fixture.detectChanges();
+      expect(element.textContent).toContain('不代表该操作已同步到云端');
+      expect(element.querySelectorAll('[data-testid=legacy-review-item]')).toHaveLength(1);
+      expect(element.textContent).toContain('已归档证据 1');
+      fixture.destroy();
+    } finally {
+      click.mockRestore(); vi.unstubAllGlobals();
+    }
+  });
+
+  it('shows archived evidence without pretending the queue synced', async () => {
+    const fixture = await render('review-archived');
+    const element = fixture.nativeElement as HTMLElement;
+    expect(element.textContent).toContain('没有待核对证据');
+    expect(element.textContent).toContain('已归档证据 1');
+    expect(element.textContent).not.toContain('操作已同步');
+    (Array.from(element.querySelectorAll('button')) as HTMLButtonElement[])
+      .find(button => button.textContent?.includes('已归档证据'))!.click();
+    fixture.detectChanges();
+    expect(element.querySelector('[data-testid=legacy-review-archive]')).toBeTruthy();
+    expect(element.textContent).toContain('旧版队列项缺少写入意图');
+    fixture.destroy();
   });
 
 });

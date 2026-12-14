@@ -213,6 +213,22 @@ describe('ProjectConflictDirectSyncService', () => {
       expect(rpc.upsertConnection).not.toHaveBeenCalled();
     });
 
+  it('stops the graph with a conflict when the task RPC reports a remote tombstone', async () => {
+    rpc.upsertTask.mockResolvedValueOnce({
+      status: 'remote-newer', reason: 'remote-tombstone',
+      remoteUpdatedAt: '2026-12-14T00:01:00.000Z', raw: {},
+    });
+
+    const result = await service.execute(request(new AbortController().signal));
+
+    expect(result).toEqual({
+      status: 'conflict',
+      result: expect.objectContaining({ status: 'remote-newer', reason: 'remote-tombstone' }),
+    });
+    expect(rpc.deleteTasks).not.toHaveBeenCalled();
+    expect(rpc.upsertConnection).not.toHaveBeenCalled();
+  });
+
   it('does not treat an applied stale no-op as a completed conflict decision', async () => {
     rpc.upsertProject.mockResolvedValueOnce({
       status: 'applied',
@@ -326,6 +342,20 @@ describe('ProjectConflictDirectSyncService', () => {
       project: input.action.payload.project,
       abortSignal: controller.signal,
     }));
+  });
+
+  it('returns review-required for an activated handoff rejected by a remote tombstone', async () => {
+    const input = activatedReplayRequest(new AbortController().signal);
+    rpc.upsertTask.mockResolvedValueOnce({
+      status: 'remote-newer', reason: 'remote-tombstone',
+      remoteUpdatedAt: '2026-12-14T00:01:00.000Z', raw: {},
+    });
+
+    await expect(service.executeActivatedHandoff(input))
+      .resolves.toEqual({ status: 'review-required', reason: 'remote-tombstone' });
+
+    expect(rpc.deleteTasks).not.toHaveBeenCalled();
+    expect(rpc.upsertConnection).not.toHaveBeenCalled();
   });
 
   it('snapshots canonical activated payload and CAS inputs before the first awaited route', async () => {
@@ -696,6 +726,20 @@ describe('ProjectConflictDirectSyncService durable handoff', () => {
     expect(actionQueue.activateLocalHandoffStrictlyForOwner).not.toHaveBeenCalled();
     expect(actionQueue.moveToDeadLetterDurablyForOwner).not.toHaveBeenCalled();
   });
+  it('does not activate or settle a remote-tombstone durable handoff', async () => {
+    rpc.upsertTask.mockResolvedValueOnce({
+      status: 'remote-newer', reason: 'remote-tombstone',
+      remoteUpdatedAt: '2026-12-14T00:01:00.000Z', raw: {},
+    });
+
+    await expect(service.executeDurably(durableRequestWithRoutes(), settlement))
+      .resolves.toEqual({ status: 'review-required', reason: 'remote-tombstone' });
+
+    expect(settlement).not.toHaveBeenCalled();
+    expect(actionQueue.activateLocalHandoffStrictlyForOwner).not.toHaveBeenCalled();
+    expect(actionQueue.moveToDeadLetterDurablyForOwner).not.toHaveBeenCalled();
+  });
+
   it('does not supersede a durable handoff for a non-stale RPC conflict', async () => {
     rpc.upsertProject.mockResolvedValueOnce({
       status: 'unauthorized',

@@ -10,75 +10,54 @@
           </div>
           <button type="button" data-testid="dashboard-close" aria-label="关闭" (click)="close.emit()" class="conflict-icon-button"><svg width="18" height="18" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path stroke-linecap="round" d="M6 6l12 12M6 18L18 6"/></svg></button>
         </div>
-        @if (conflictItems().length > 0) { <p class="conflict-summary-line"><b>{{ selectableTaskCount() }} 个任务</b>有差异</p> }
+        @if (conflictItems().length > 0) { <p class="conflict-summary-line"><b>{{ conflictTaskDifferenceCount() }} 个任务</b>有差异</p> }
       </header>
     } @else {
-    <!-- 标题栏 -->
-    <div class="flex items-center justify-between gap-2 border-b border-slate-200 bg-slate-50/50 px-3 py-2.5 dark:border-slate-700 dark:bg-slate-800/50 sm:px-4 sm:py-3">
-      <div class="flex min-w-0 items-center gap-2.5">
-        <div class="w-8 h-8 rounded-lg bg-indigo-500 flex items-center justify-center shadow-sm">
-          <svg class="w-4.5 h-4.5 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-            <path stroke-linecap="round" stroke-linejoin="round" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z" />
-          </svg>
+      <header class="dashboard-header">
+        <h2 class="dashboard-title">同步</h2>
+        <div class="dashboard-header-actions">
+          <button
+            (click)="resyncProject()"
+            [disabled]="isResyncing() || !isOnline()"
+            [title]="!isOnline() ? '离线时更改保存在本地，联网后自动同步' : '刷新云端状态；不会自动替你选择冲突版本'"
+            data-testid="dashboard-resync"
+            class="dashboard-refresh">
+            @if (isResyncing()) {
+              <svg class="h-3 w-3 animate-spin" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
+            } @else {
+              <svg class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
+            }
+            <span>{{ isResyncing() ? '同步中' : !isOnline() ? '离线' : '重试同步' }}</span>
+          </button>
+          <button data-testid="dashboard-close" aria-label="关闭" (click)="close.emit()" class="dashboard-close">
+            <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/></svg>
+          </button>
         </div>
-        <div>
-          <h2 class="truncate text-lg font-bold text-slate-800 dark:text-slate-100">系统仪表盘</h2>
-        </div>
-      </div>
-      <div class="flex items-center gap-2">
-        <button
-          (click)="resyncProject()"
-          [disabled]="isResyncing() || !isOnline()"
-          [title]="!isOnline() ? '离线时更改保存在本地，联网后自动同步' : '刷新云端状态；不会自动替你选择冲突版本'"
-          data-testid="dashboard-resync"
-          class="flex min-h-11 items-center gap-1.5 whitespace-nowrap rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-sm font-medium text-indigo-600 transition-colors hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-700 dark:bg-indigo-900/40 dark:text-indigo-300 dark:hover:bg-indigo-800/40">
-          @if (isResyncing()) {
-            <svg class="h-3 w-3 animate-spin" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
-          } @else {
-            <svg class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
-          }
-          {{ isResyncing() ? '同步中' : !isOnline() ? '离线' : '重试同步' }}
-        </button>
-        <button data-testid="dashboard-close" (click)="close.emit()" class="flex h-11 w-11 items-center justify-center rounded-lg hover:bg-slate-200/60 dark:hover:bg-slate-700/60 text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 transition-colors">
-          <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/></svg>
-        </button>
-      </div>
-    </div>
-
+      </header>
     }
-    <!-- Tab 导航栏 -->
-    <div class="dashboard-tabs flex overflow-x-auto border-b border-slate-200 bg-slate-50/30 px-2 custom-scrollbar dark:border-slate-700 dark:bg-slate-800/30 sm:px-4">
-      <!-- 状态 -->
-      <button data-tab="status" (click)="activeTab.set('status')"
-        class="relative flex min-h-11 flex-1 items-center justify-center gap-1.5 whitespace-nowrap px-3 py-2.5 text-sm font-medium transition-colors sm:flex-none"
-        [ngClass]="{ 'text-indigo-600 dark:text-indigo-400': activeTab() === 'status', 'text-stone-500 dark:text-stone-400 hover:text-stone-700 dark:hover:text-stone-300': activeTab() !== 'status' }">
-        <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2"/></svg>
-        状态
-        @if (activeTab() === 'status') { <span class="absolute bottom-0 left-2 right-2 h-0.5 bg-indigo-500 dark:bg-indigo-400 rounded-full"></span> }
+
+    <nav class="dashboard-tabs" aria-label="同步视图">
+      <button type="button" data-tab="conflicts" class="dashboard-tab"
+        [attr.aria-current]="activeTab() === 'conflicts' ? 'page' : null"
+        (click)="setActiveTab('conflicts')">
+        <svg class="dashboard-tab-icon" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/></svg>
+        <span>冲突</span>
+        @if (conflictCount() > 0) { <b class="dashboard-tab-count">{{ conflictCount() }}</b> }
       </button>
-      <!-- 冲突 -->
-      <button data-tab="conflicts" (click)="activeTab.set('conflicts')"
-        class="relative flex min-h-11 flex-1 items-center justify-center gap-1.5 whitespace-nowrap px-3 py-2.5 text-sm font-medium transition-colors sm:flex-none"
-        [ngClass]="{ 'text-indigo-600 dark:text-indigo-400': activeTab() === 'conflicts', 'text-stone-500 dark:text-stone-400 hover:text-stone-700 dark:hover:text-stone-300': activeTab() !== 'conflicts' }">
-        <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/></svg>
-        冲突
-        @if (conflictCount() > 0) {
-          <span class="px-1.5 py-0.5 rounded-full text-sm font-bold bg-red-100 dark:bg-red-900/50 text-red-600 dark:text-red-400">{{ conflictCount() }}</span>
-        }
-        @if (activeTab() === 'conflicts') { <span class="absolute bottom-0 left-2 right-2 h-0.5 bg-indigo-500 dark:bg-indigo-400 rounded-full"></span> }
+      <button type="button" data-tab="queue" class="dashboard-tab"
+        [attr.aria-current]="activeTab() === 'queue' ? 'page' : null"
+        (click)="setActiveTab('queue')">
+        <svg class="dashboard-tab-icon" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
+        <span>队列</span>
+        @if (queueBadgeCount() > 0) { <b class="dashboard-tab-count">{{ queueBadgeCount() }}</b> }
       </button>
-      <!-- 队列 -->
-      <button data-tab="queue" (click)="activeTab.set('queue')"
-        class="relative flex min-h-11 flex-1 items-center justify-center gap-1.5 whitespace-nowrap px-3 py-2.5 text-sm font-medium transition-colors sm:flex-none"
-        [ngClass]="{ 'text-indigo-600 dark:text-indigo-400': activeTab() === 'queue', 'text-stone-500 dark:text-stone-400 hover:text-stone-700 dark:hover:text-stone-300': activeTab() !== 'queue' }">
-        <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
-        队列
-        @if (pendingCount() > 0 || deadLetterCount() > 0) {
-          <span class="px-1.5 py-0.5 rounded-full text-sm font-bold bg-amber-100 dark:bg-amber-900/50 text-amber-600 dark:text-amber-400">{{ pendingCount() + deadLetterCount() }}</span>
-        }
-        @if (activeTab() === 'queue') { <span class="absolute bottom-0 left-2 right-2 h-0.5 bg-indigo-500 dark:bg-indigo-400 rounded-full"></span> }
+      <button type="button" data-tab="status" class="dashboard-tab"
+        [attr.aria-current]="activeTab() === 'status' ? 'page' : null"
+        (click)="setActiveTab('status')">
+        <svg class="dashboard-tab-icon" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2"/></svg>
+        <span>状态</span>
       </button>
-    </div>
+    </nav>
 
     <!-- 内容区域 -->
     <div class="dashboard-main min-h-0 flex-1 space-y-3 overflow-y-auto p-3 custom-scrollbar sm:space-y-4 sm:p-4">
@@ -112,14 +91,14 @@
 
           <!-- 待处理操作（点击跳转队列 tab） -->
           <div class="p-3 rounded-xl border transition-all cursor-pointer"
-               (click)="pendingCount() > 0 ? activeTab.set('queue') : null"
-               [ngClass]="{ 'border-slate-200 dark:border-stone-700 bg-slate-50 dark:bg-stone-800': pendingCount() === 0, 'border-amber-200 dark:border-amber-700 bg-amber-50 dark:bg-amber-900/30 hover:border-amber-300': pendingCount() > 0 }">
+               (click)="queueBadgeCount() > 0 ? activeTab.set('queue') : null"
+               [ngClass]="{ 'border-slate-200 dark:border-stone-700 bg-slate-50 dark:bg-stone-800': queueBadgeCount() === 0, 'border-amber-200 dark:border-amber-700 bg-amber-50 dark:bg-amber-900/30 hover:border-amber-300': queueBadgeCount() > 0 }">
             <div class="flex items-center gap-2 mb-1.5">
               <svg class="w-3.5 h-3.5 text-slate-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
               <span class="text-sm font-bold text-slate-500 uppercase tracking-wider">待处理操作</span>
             </div>
             <div class="flex items-center justify-between">
-              <span class="text-xl font-bold" [class.text-slate-300]="pendingCount() === 0" [class.text-amber-600]="pendingCount() > 0">{{ pendingCount() }}</span>
+              <span class="text-xl font-bold" [class.text-slate-300]="queueBadgeCount() === 0" [class.text-amber-600]="queueBadgeCount() > 0">{{ pendingCount() }}</span>
               @if (pendingCount() > 0) {
                 <button (click)="$event.stopPropagation(); retryAll()" [disabled]="isProcessing()"
                   class="px-2 py-1 text-sm font-bold bg-amber-100 dark:bg-amber-800 hover:bg-amber-200 dark:hover:bg-amber-700 text-amber-700 dark:text-amber-200 rounded-lg transition-colors disabled:opacity-50 shadow-sm">
@@ -127,6 +106,7 @@
                 </button>
               }
             </div>
+            <p class="review-count-split" data-testid="status-queue-split">操作队列 {{ pendingCount() }} · 重试队列 {{ retryQueueItems().length }} · 待核对 {{ legacyReviewCount() }}</p>
           </div>
 
           <!-- 数据冲突（点击跳转冲突 tab） -->
@@ -223,13 +203,34 @@
                     </div>
                   }
 
-                  @if (!conflict.remoteSnapshotFresh && !conflict.hasStoredDecision) {
+                  @if (conflict.remoteTombstoneTaskIds.length > 0) {
+                    <section class="conflict-tombstone" data-testid="conflict-remote-tombstone">
+                      <div class="conflict-tombstone-copy">
+                        <p class="conflict-tombstone-title">云端已删除 {{ conflict.remoteTombstoneTaskTitles.join('、') }}</p>
+                        <p class="conflict-tombstone-note">本地副本保留为证据，不能按原 ID 恢复。先导出原件，再确认删除。</p>
+                      </div>
+                      <div class="conflict-tombstone-actions">
+                        <button type="button" class="conflict-tombstone-export" data-testid="conflict-tombstone-export"
+                          (click)="exportConflictEvidence(conflict.projectId)" [disabled]="conflict.isResolving"
+                          title="只导出冲突原件，不替代完整恢复包">
+                          导出原件
+                        </button>
+                        <button type="button" class="conflict-tombstone-accept" data-testid="conflict-tombstone-accept"
+                          (click)="acceptRemoteTombstone(conflict)" [disabled]="!canAcceptRemoteTombstone(conflict)"
+                          [title]="remoteTombstoneActionHint(conflict)">
+                          {{ conflict.isResolving && conflict.activeResolution === 'remote' ? '正在确认云端删除…' : '确认云端删除' }}
+                        </button>
+                      </div>
+                    </section>
+                  }
+
+                  @if (!conflict.remoteSnapshotFresh && !conflict.hasStoredDecision && conflict.remoteTombstoneTaskIds.length === 0) {
                     <div class="mb-3 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-2 text-sm text-amber-800 dark:border-amber-700 dark:bg-amber-900/30 dark:text-amber-200" data-testid="conflict-needs-fresh-remote">
                       云端版本已过期，请重试同步后再选择。原记录仍保留。
                     </div>
                   }
 
-                  @if (conflict.mergeFailure) {
+                  @if (conflict.mergeFailure?.failureKind === 'strict-connection-merge-blocked') {
                     <div class="mb-3 rounded-lg border border-red-300 bg-red-50 px-3 py-2.5 dark:border-red-700 dark:bg-red-900/30"
                       data-testid="conflict-merge-blocked">
                       <div class="mb-1 text-sm font-semibold text-red-700 dark:text-red-300">无法安全合并连接</div>
@@ -328,6 +329,7 @@
                     </div>
                   </details>
                 }
+                @if (conflict.remoteTombstoneTaskIds.length === 0) {
                 <!-- 字段级差异对比（含系统推荐） -->
                 <div class="conflict-task-section">
                   <h3 class="conflict-tasks-title">选择保留的版本</h3>
@@ -344,7 +346,8 @@
                     (selectionChange)="onTaskSelectionChange(conflict.projectId, $event)"
                     (applySelection)="applySelectiveResolution(conflict)" />
                 </div>
-                @if (!conflict.hasStoredDecision && !conflict.isOrphan && !conflict.mergeFailure) {
+                }
+                @if (!conflict.hasStoredDecision && !conflict.isOrphan && !conflict.mergeFailure && conflict.remoteTombstoneTaskIds.length === 0) {
                   <div class="conflict-alternatives"> <details class="conflict-utility" data-testid="conflict-project-choices">
                       <summary class="flex min-h-11 cursor-pointer items-center px-3 py-2 text-sm font-medium text-stone-600 dark:text-stone-300">其他处理方式</summary>
                       <div class="grid grid-cols-1 gap-2 px-3 pb-3 sm:grid-cols-3">
@@ -407,16 +410,22 @@
                             </div>
                           </div>
                           <p class="mt-1 break-words text-stone-500 dark:text-stone-400">{{ summary.snapshotNote }}</p>
-                          @if (summary.historicalRemoteSummary) {
+                          @if (summary.historicalRemoteSummary || summary.attemptedLocalSummary) {
                             <button type="button" (click)="toggleOperationEvidence(summary.id)"
                               class="mt-1 text-sm font-medium text-amber-700 underline-offset-2 hover:underline dark:text-amber-300"
                               [attr.aria-expanded]="expandedOperationEvidence().has(summary.id)">
-                              {{ expandedOperationEvidence().has(summary.id) ? '收起历史操作证据' : '展开历史操作证据' }}
+                              {{ expandedOperationEvidence().has(summary.id) ? '收起原始操作证据' : '展开原始操作证据' }}
                             </button>
                             @if (expandedOperationEvidence().has(summary.id)) {
                               <div class="mt-1 rounded border border-amber-200 bg-amber-100/60 p-1.5 dark:border-amber-700 dark:bg-amber-900/30">
-                                <p class="text-stone-600 dark:text-stone-300">该次失败写入时的原始远端记录（不是本轮最新快照）：</p>
-                                <p class="mt-1 break-words text-stone-700 dark:text-stone-200">{{ summary.historicalRemoteSummary }}</p>
+                                @if (summary.attemptedLocalSummary) {
+                                  <p class="text-stone-600 dark:text-stone-300">本次尝试写入的本地版本：</p>
+                                  <p class="mt-1 break-words text-stone-700 dark:text-stone-200">{{ summary.attemptedLocalSummary }}</p>
+                                }
+                                @if (summary.historicalRemoteSummary) {
+                                  <p class="text-stone-600 dark:text-stone-300">该次失败写入时的原始远端记录（不是本轮最新快照）：</p>
+                                  <p class="mt-1 break-words text-stone-700 dark:text-stone-200">{{ summary.historicalRemoteSummary }}</p>
+                                }
                               </div>
                             }
                           }
@@ -495,19 +504,68 @@
 
       <!-- ========== Tab: 操作队列 ========== -->
       @if (activeTab() === 'queue') {
-        <!-- 待处理操作 -->
-        @if (pendingCount() > 0) {
-          <div class="flex flex-col gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 dark:border-amber-800/50 dark:bg-amber-900/20 sm:flex-row sm:items-center sm:justify-between">
-            <div class="min-w-0">
-              <span class="text-sm font-semibold text-amber-700 dark:text-amber-300">{{ pendingCount() }} 个操作等待同步</span>
-
+        <!-- 三个计数分开显示：ActionQueue、RetryQueue、SyncState 记录值 -->
+        <div class="review-counts" data-testid="queue-counters">
+          <div class="review-count">
+            <span class="review-count-label">操作队列</span>
+            <strong class="review-count-value" data-testid="action-queue-count">{{ pendingCount() }}</strong>
+          </div>
+          <div class="review-count">
+            <span class="review-count-label">重试队列</span>
+            <strong class="review-count-value" data-testid="retry-queue-count">{{ retryQueueItems().length }}</strong>
+          </div>
+          <div class="review-count">
+            <span class="review-count-label">同步状态记录</span>
+            <strong class="review-count-value" data-testid="sync-state-count">{{ syncStatePendingCount() }}</strong>
+          </div>
+        </div>
+        @if (queueCountMismatch()) {
+          <p class="review-note" data-testid="queue-count-mismatch">
+            同步状态记录的待同步数与重试队列实际条目不一致；这不表示已同步，也不会清除任何记录。
+          </p>
+        }
+        <details class="review-details" data-testid="queue-details">
+          <summary class="review-details-summary">查看队列明细</summary>
+          @if (pendingActions().length > 0) {
+            <div class="review-detail-group" data-testid="action-queue-details">
+              <h4 class="review-detail-title">操作队列（{{ pendingActions().length }}）</h4>
+              @for (item of pendingActions(); track item.id) {
+                <div class="review-detail-row">
+                  <span class="review-detail-entity">{{ item.entityType }} · {{ item.type }}</span>
+                  <span class="review-detail-id">{{ item.entityId }}</span>
+                  <span class="review-detail-state">{{ item.syncState || '状态未知' }}</span>
+                  <span class="review-detail-error">{{ item.lastError || '无最近错误' }}</span>
+                </div>
+              }
             </div>
-            <button data-testid="dashboard-retry-all" (click)="retryAll()" [disabled]="isProcessing() || isRetrying()"
-              class="min-h-11 w-full rounded-lg bg-amber-500 px-3 py-2 text-sm font-bold text-white transition-colors hover:bg-amber-600 disabled:opacity-50 sm:w-auto">
+          }
+          @if (retryQueueItems().length > 0) {
+            <div class="review-detail-group" data-testid="retry-queue-details">
+              <h4 class="review-detail-title">重试队列（{{ retryQueueItems().length }}）</h4>
+              @for (item of retryQueueItems(); track item.id) {
+                <div class="review-detail-row">
+                  <span class="review-detail-entity">{{ item.type }} · {{ item.operation }}</span>
+                  <span class="review-detail-id">{{ item.projectId || item.id }}</span>
+                  <span class="review-detail-state">重试 {{ item.retryCount }} 次</span>
+                  <span class="review-detail-error">{{ item.lastFailure?.message || '无最近错误' }}</span>
+                </div>
+              }
+            </div>
+          }
+          @if (pendingActions().length === 0 && retryQueueItems().length === 0) {
+            <p class="review-note">当前两个队列都没有条目。</p>
+          }
+        </details>
+
+        <!-- 待处理操作 -->
+        @if (pendingCount() > 0 || retryQueueItems().length > 0) {
+          <div class="queue-action-bar">
+            <span class="queue-action-summary">操作 {{ pendingCount() }} · 重试 {{ retryQueueItems().length }}</span>
+            <button data-testid="dashboard-retry-all" class="queue-action-button" (click)="retryAll()" [disabled]="isProcessing() || isRetrying()">
               {{ isRetrying() || isProcessing() ? '同步中…' : '立即同步' }}
             </button>
           </div>
-        } @else if (deadLetterCount() === 0) {
+        } @else if (deadLetterCount() === 0 && retryQueueItems().length === 0 && legacyReviewCount() === 0) {
           <div class="py-12 text-center">
             <svg class="w-10 h-10 mx-auto mb-3 text-green-300 dark:text-green-700" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
             <p class="text-sm font-medium text-stone-500 dark:text-stone-400">当前没有待处理操作</p>
@@ -559,12 +617,90 @@
             </div>
           </div>
         }
+
+        <!-- 旧版/跨账号隔离证据：核对与归档，≠ 云端同步 -->
+        <section class="review-section" data-testid="legacy-review-section">
+          <header class="review-header review-head">
+            <h3 class="review-title">待核对证据</h3>
+            @if (legacyReviewCount() > 0) {
+              <span class="review-count-badge" data-testid="legacy-review-count">{{ legacyReviewCount() }}</span>
+            }
+          </header>
+          <p class="review-explain">这些记录被隔离保留，不会自动重放。归档只表示已核对并留存证据，不代表已同步到云端。</p>
+          @if (legacyReviewReadError()) {
+            <p class="review-error" role="alert">{{ legacyReviewReadError() }}</p>
+          }
+          @if (legacyReviewExportState(); as exported) {
+            <p class="review-note" data-testid="legacy-review-exported">
+              已导出 {{ exported.itemCount }} 条 · {{ formatDate(exported.exportedAt) }}；归档不会改变云端数据。
+            </p>
+          }
+          <div class="review-actions">
+            <button type="button" class="review-action review-export" data-testid="legacy-review-export"
+              (click)="exportSafetyPackage()" [disabled]="isExportingSafetyPackage()">
+              {{ isExportingSafetyPackage() ? '正在导出…' : '导出恢复包' }}
+            </button>
+          </div>
+          @if (legacyReviewResult(); as result) {
+            <p class="review-result" [attr.data-result]="result.kind" role="status" data-testid="legacy-review-result">{{ result.message }}</p>
+          }
+          @if (legacyReviewLoading()) {
+            <p class="review-note">正在读取待核对证据…</p>
+          } @else if (legacyReviewEntries().length === 0) {
+            <p class="review-note" data-testid="legacy-review-empty">没有待核对证据。</p>
+          } @else {
+            <div class="review-list">
+              @for (entry of legacyReviewEntries(); track entry.item.operationId) {
+                <article class="review-row review-item" data-testid="legacy-review-item">
+                  <div class="review-item-head">
+                    <span class="review-item-type">{{ entry.item.type }} · {{ entry.item.operation }}</span>
+                    <span class="review-item-time">{{ formatDate(entry.quarantinedAt) }}</span>
+                  </div>
+                  <dl class="review-meta">
+                    <div><dt>原因</dt><dd>{{ entry.reason || '未记录' }}</dd></div>
+                    <div><dt>项目</dt><dd>{{ entry.item.projectId || '未关联项目' }}</dd></div>
+                    <div><dt>操作</dt><dd>{{ entry.item.operationId }}</dd></div>
+                    <div><dt>指纹</dt><dd>{{ shortDigest(entry.evidenceDigest) }}</dd></div>
+                    <div><dt>保留</dt><dd>{{ 1 + (entry.retainedVersions?.length ?? 0) }} 个版本</dd></div>
+                  </dl>
+                  <details class="review-payload">
+                    <summary class="review-payload-summary">查看原始内容</summary>
+                    <pre class="review-payload-body">{{ describeLegacyPayload(entry) }}</pre>
+                  </details>
+                  <div class="review-actions">
+                    <button type="button" class="review-action review-archive" data-testid="legacy-review-archive"
+                      [disabled]="!canArchiveLegacyEntry(entry) || !!legacyReviewBusyOperationId()"
+                      (click)="archiveLegacyReviewEntry(entry)">
+                      {{ legacyReviewBusyOperationId() === entry.item.operationId ? '正在归档…' : canArchiveLegacyEntry(entry) ? '归档已核对证据' : '需先导出恢复包' }}
+                    </button>
+                  </div>
+                </article>
+              }
+            </div>
+          }
+          @if (legacyReviewArchive().length > 0) {
+            <button type="button" class="review-action review-archive-toggle" (click)="showLegacyReviewArchive.set(!showLegacyReviewArchive())">
+              {{ showLegacyReviewArchive() ? '收起已归档证据' : '已归档证据 ' + legacyReviewArchive().length }}
+            </button>
+            @if (showLegacyReviewArchive()) {
+              <div class="review-archive-list" data-testid="legacy-review-archive">
+                @for (record of legacyReviewArchive(); track record.archivedAt + record.record.item.operationId) {
+                  <div class="review-archive-row">
+                    <span>{{ record.record.item.type }} · {{ record.record.item.operation }}</span>
+                    <span>{{ formatDate(record.archivedAt) }}</span>
+                    <span>{{ record.record.reason }}</span>
+                  </div>
+                }
+              </div>
+            }
+          }
+        </section>
       }
 
     </div>
     @if (activeTab() === 'conflicts' && conflictItems().length === 1) {
       @let conflict = conflictItems()[0];
-      @if (!conflict.hasStoredDecision && !conflict.isOrphan && !conflict.mergeFailure) {
+      @if (!conflict.hasStoredDecision && !conflict.isOrphan && !conflict.mergeFailure && conflict.remoteTombstoneTaskIds.length === 0) {
         <footer class="conflict-fixed-footer" data-testid="conflict-selection-summary">
           <div class="conflict-selection-summary" aria-live="polite">已选择 <strong>{{ selectedConflictChoiceCount(conflict) }} / {{ conflictChoiceCount(conflict) }}</strong></div>
           <button type="button" data-testid="conflict-apply-selective" (click)="applySelectiveResolution(conflict)" [disabled]="!canApplySelectiveResolution(conflict)" class="conflict-apply">{{ conflict.isResolving ? '正在提交…' : '应用选择' }}</button>

@@ -16,7 +16,11 @@ export interface ConflictResolutionFailureRegistryDeps {
 
 export interface ConflictFailureInput {
   projectId: string;
-  action: 'merge' | 'plan';
+  action: 'merge' | 'plan' | 'local' | 'remote';
+  code?: ConflictResolutionFailureView['code'];
+  failureKind?: ConflictResolutionFailureView['failureKind'];
+  actions?: ConflictResolutionFailureView['actions'];
+  taskIds?: string[];
   ownerUserId: string;
   sessionGeneration: number;
   authFence: string | undefined;
@@ -38,8 +42,8 @@ export class ConflictResolutionFailureRegistry {
   record(input: ConflictFailureInput): void {
     this.failures.set(this.key(input.projectId, input.ownerUserId), {
       schemaVersion: 1,
-      code: 'CONNECTION_MERGE_BLOCKED',
-      failureKind: 'strict-connection-merge-blocked',
+      code: input.code ?? 'CONNECTION_MERGE_BLOCKED',
+      failureKind: input.failureKind ?? 'strict-connection-merge-blocked',
       projectId: input.projectId,
       action: input.action,
       ownerUserId: input.ownerUserId,
@@ -49,8 +53,9 @@ export class ConflictResolutionFailureRegistry {
       createdAt: input.createdAt,
       message: input.message,
       issues: input.issues,
+      taskIds: input.taskIds,
       originalEvidenceRetained: true,
-      actions: ['retry-remote', 'use-local', 'use-remote', 'export-conflict-evidence'],
+      actions: input.actions ?? ['retry-remote', 'use-local', 'use-remote', 'export-conflict-evidence'],
     });
   }
 

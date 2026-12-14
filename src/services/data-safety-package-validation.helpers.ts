@@ -3,6 +3,7 @@ import { getUnsafeTaskWriteFields } from '../utils/task-write-payload-integrity'
 import {
   collectLegacyRetryReviewQueueIdentityOverlapErrors,
   collectLegacyRetryReviewValidationErrors,
+  isLegacyRetryReviewArchiveMark,
 } from './legacy-retry-review-backup.helpers';
 import { assertLegacyActionReviewOwnerEnvelope } from './legacy-action-review-backup.helpers';
 import {
@@ -90,6 +91,12 @@ function validateDataSafetyLocalState(
       value['retryQueue'],
       value['legacyRetryReview'],
     ));
+  }
+  if (value['legacyRetryReviewArchive'] !== undefined) {
+    const marks = value['legacyRetryReviewArchive'];
+    if (!Array.isArray(marks) || !marks.every(isLegacyRetryReviewArchiveMark)) {
+      errors.push('localState.legacyRetryReviewArchive must contain valid archive marks');
+    }
   }
   validateDataSafetyLegacyActionReview(value['legacyActionReview'], errors, ownerUserId);
   validateDataSafetyActionQueue(value['actionQueue'], errors);

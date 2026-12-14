@@ -253,8 +253,7 @@ function pendingConnectionGroups(
     .conflict-modal-head { border-color: var(--line); background: var(--surface); padding: 16px 18px 12px; }
     .conflict-modal-title { font-size: 20px; font-weight: 650; line-height: 1.3; }
     .conflict-modal-body { background: var(--paper); }
-    .conflict-modal-accent { background: var(--accent); color: #fff; }
-    :host-context([data-color-mode="dark"]) .conflict-modal-accent { color: #111827; }
+    .conflict-modal-accent { background: color-mix(in srgb, var(--accent) 55%, #000); color: #fff; }
   `],
   template: `
     <div

@@ -70,7 +70,7 @@ export class DemoFeedbackMemory {
     this.queueFrozen.set(state === 'sync-frozen');
     this.queueFreezeReason.set(state === 'sync-frozen' ? 'durable-storage-unverified' : null);
     this.queueSize.set(state === 'sync-frozen' ? 2 : 0);
-    this.legacyReviewCount.set(['sync-review', 'sync-review-embedded', 'sync-exported'].includes(state) ? 3 : 0);
+    this.legacyReviewCount.set(['sync-review', 'sync-review-embedded', 'mobile-sync-review', 'sync-exported'].includes(state) ? 3 : 0);
     this.result.set(state === 'sync-exported' ? '完整恢复包已模拟：包含待核对与冲突；未读取真实数据或下载文件' : '');
     const failures: DeadLetterItem[] = state === 'sync-failures' ? [this.deadLetter()] : [];
     this.deadLetterQueue.set(failures);
@@ -159,11 +159,13 @@ export class DemoFeedbackMemory {
   async keepParked(): Promise<boolean> { return true; }
   getEvictionToken(): object { return {}; }
 }
+export const DEMO_FEEDBACK_PROVIDERS = [DemoFeedbackMemory,...[ActionQueueService,SyncStateService,SyncCoordinatorService,ProjectStateService,AuthService,ConflictStorageService,RetryQueueService,ToastService,LoggerService,UiStateService,PwaInstallPromptService,ParkingService,SimpleReminderService,GateService,DisasterBackupService,AppLifecycleReloadCoordinator].map(provide=>({provide,useExisting:DemoFeedbackMemory}))];
+
 @Component({selector:'app-demo-feedback-preview',standalone:true,changeDetection:ChangeDetectionStrategy.OnPush,
  imports:[SyncStatusComponent,ToastContainerComponent,PwaInstallPromptBannerComponent,ParkingNoticeComponent],
- providers:[DemoFeedbackMemory,...[ActionQueueService,SyncStateService,SyncCoordinatorService,ProjectStateService,AuthService,ConflictStorageService,RetryQueueService,ToastService,LoggerService,UiStateService,PwaInstallPromptService,ParkingService,SimpleReminderService,GateService,DisasterBackupService,AppLifecycleReloadCoordinator].map(provide=>({provide,useExisting:DemoFeedbackMemory}))],
+ providers:DEMO_FEEDBACK_PROVIDERS,
  template:`<section class="feedback" data-testid="demo-feedback-preview">
- @switch(state()){@case('sync'){<app-sync-status />}@case('sync-failures'){<app-sync-status />}@case('sync-cleared'){<app-sync-status />}@case('sync-restored'){<app-sync-status [embedded]="true" />}@case('sync-expired'){<app-sync-status [embedded]="true" />}@case('sync-paused'){<app-sync-status [embedded]="true" />}@case('sync-upgrade-required'){<app-sync-status [embedded]="true" />}@case('sync-frozen'){<app-sync-status [embedded]="true" />}@case('sync-review-embedded'){<app-sync-status [embedded]="true" />}@case('sync-review'){<app-sync-status />}@case('sync-exported'){<app-sync-status />}@case('sync-compact'){<app-sync-status [compact]="true" />}
+ @switch(state()){@case('sync'){<app-sync-status />}@case('sync-failures'){<app-sync-status />}@case('sync-cleared'){<app-sync-status />}@case('sync-restored'){<app-sync-status [embedded]="true" />}@case('sync-expired'){<app-sync-status [embedded]="true" />}@case('sync-paused'){<app-sync-status [embedded]="true" />}@case('sync-upgrade-required'){<app-sync-status [embedded]="true" />}@case('sync-frozen'){<app-sync-status [embedded]="true" />}@case('sync-review-embedded'){<app-sync-status [embedded]="true" />}@case('mobile-sync-review'){<div style="width:390px;max-width:100%"><app-sync-status [embedded]="true" [sidebarSummary]="true" /></div>}@case('sync-review'){<app-sync-status />}@case('sync-exported'){<app-sync-status />}@case('sync-compact'){<app-sync-status [compact]="true" />}
  @case('pwa'){<app-pwa-install-prompt-banner top="24px" />}@case('parking-reminder'){<app-parking-notice />}@case('parking-eviction'){<app-parking-notice />}
  @default{<app-toast-container />}}
  </section><p role="status">{{memory.result()}}</p>`,styles:[`:host{display:block;min-width:0}.feedback{position:relative;transform:translateZ(0);min-height:300px;padding:16px;border:1px solid #d6d3d1;border-radius:12px}p{font-size:12px;margin-top:10px}`]})

@@ -58,6 +58,7 @@ export interface LocalBackupUiRestoreRetryQueuePreImage {
   indexedDb: UnknownRecord[] | null;
   localStorage: string | null;
   legacyReviewLocalStorageValue?: string | null;
+  legacyReviewArchiveLocalStorageValue?: string | null;
   legacyActionReview?: LegacyActionReviewOwnerEnvelope;
   restoredItems: UnknownRecord[];
 }

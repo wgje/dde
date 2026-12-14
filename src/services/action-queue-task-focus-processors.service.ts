@@ -26,7 +26,10 @@ import {
   type TaskRetryItem,
   wasTaskDeleteTransferredToRetryQueue as wasTaskDeleteTransferredToRetryQueuePure,
 } from './action-queue-task-focus-processors.helpers';
-import { resolveRemoteVersionConflictEvidence } from './action-queue-operation-conflict.helpers';
+import {
+  resolveRemoteVersionConflictEvidence,
+  type RemoteVersionConflictEvidence,
+} from './action-queue-operation-conflict.helpers';
 import { buildActionQueuePayloadSignature } from './action-queue-identity.helpers';
 import {
   buildTaskStructureDeclarationFromReadback,
@@ -52,7 +55,7 @@ import {
 } from './action-queue.types';
 import { AuthService } from './auth.service';
 import { ConflictStorageService } from './conflict-storage.service';
-import type { OperationConflictActionType } from './conflict-storage.helpers';
+import type { OperationConflictActionType, OperationConflictRecord } from './conflict-storage.helpers';
 import { LoggerService } from './logger.service';
 import { ProjectStateService } from './project-state.service';
 import { ToastService } from './toast.service';
@@ -411,7 +414,11 @@ export class ActionQueueTaskFocusProcessorsService {
     }
 
     const conflictedAt = new Date().toISOString();
-    const localProject = this.buildTaskConflictProject(payload);
+    const currentProject = this.projectState.getProjectWithCurrentData(payload.projectId);
+    const currentLocalEntity = currentProject?.tasks?.find(task => task.id === payload.task.id) ?? null;
+    const attemptedPayloadIsNewer = !currentLocalEntity
+      || this.isAttemptedTaskNewer(payload.task, currentLocalEntity);
+    const localProject = this.buildTaskConflictProject(payload, currentProject);
     const saved = await saveConflictWithNotification({
       projectId: payload.projectId,
       ownerUserId: payload.sourceUserId ?? this.authService.currentUserId() ?? AUTH_CONFIG.LOCAL_MODE_USER_ID,
@@ -420,21 +427,15 @@ export class ActionQueueTaskFocusProcessorsService {
       localVersion: localProject.version ?? 0,
       reason: 'version_mismatch',
       acknowledged: false,
-      operationConflicts: [{
-        actionId: action.id,
-        actionType: actionType as OperationConflictActionType,
-        entityType: 'task',
-        entityId: payload.task.id,
-        projectId: payload.projectId,
-        operationId: action.operationId,
-        localEntity: payload.task,
-        remoteEntity: evidence.remoteEntity,
-        code: evidence.code,
-        message: evidence.message,
-        details: evidence.details,
+      operationConflicts: [this.buildTaskOperationConflict({
+        action,
+        payload,
+        actionType,
+        evidence,
         conflictedAt,
-        reason: evidence.reason,
-      }],
+        currentLocalEntity,
+        attemptedPayloadIsNewer,
+      })],
     }, this.conflictStorage, (title, message) => this.toast.warning(title, message), isCurrent).catch((saveError) => {
       this.logger.error(`${actionType} 冲突证据保存失败，保留 ActionQueue 项等待恢复`, {
         error: saveError,
@@ -447,8 +448,51 @@ export class ActionQueueTaskFocusProcessorsService {
     return saved;
   }
 
-  private buildTaskConflictProject(payload: TaskPayload): Project {
-    const currentProject = this.projectState.getProjectWithCurrentData(payload.projectId);
+  private buildTaskOperationConflict(input: {
+    action: QueuedAction;
+    payload: TaskPayload;
+    actionType: 'task:create' | 'task:update';
+    evidence: RemoteVersionConflictEvidence;
+    conflictedAt: string;
+    currentLocalEntity: Task | null;
+    attemptedPayloadIsNewer: boolean;
+  }): OperationConflictRecord {
+    const {
+      action, payload, actionType, evidence, conflictedAt,
+      currentLocalEntity, attemptedPayloadIsNewer,
+    } = input;
+    const currentStoreNewer = !!currentLocalEntity && !attemptedPayloadIsNewer;
+    return {
+      actionId: action.id,
+      actionType: actionType as OperationConflictActionType,
+      entityType: 'task',
+      entityId: payload.task.id,
+      projectId: payload.projectId,
+      operationId: action.operationId,
+      // 精确的尝试写入 payload；即使当前 Store 更新也原样保留。
+      localEntity: payload.task,
+      remoteEntity: evidence.remoteEntity,
+      code: evidence.code,
+      message: evidence.message,
+      details: {
+        ...this.asEvidenceDetails(evidence.details),
+        // 两个版本分开保存：尝试写入 + 更新的当前 Store 版本，供恢复/解释。
+        attemptedEntity: payload.task,
+        ...(currentStoreNewer && currentLocalEntity ? { currentLocalEntity } : {}),
+        currentStoreNewer,
+        localSnapshotSource: currentLocalEntity
+          ? (attemptedPayloadIsNewer ? 'attempted-payload' : 'current-store')
+          : 'attempted-payload',
+      },
+      conflictedAt,
+      reason: evidence.reason,
+    };
+  }
+
+  private buildTaskConflictProject(
+    payload: TaskPayload,
+    currentProject?: Project | null,
+  ): Project {
     if (currentProject) {
       return {
         ...currentProject,
@@ -470,13 +514,38 @@ export class ActionQueueTaskFocusProcessorsService {
     };
   }
 
-  private upsertTaskConflictSnapshot(tasks: Task[], localTask: Task): Task[] {
-    const existingIndex = tasks.findIndex(task => task.id === localTask.id);
+  private upsertTaskConflictSnapshot(tasks: Task[], attemptedTask: Task): Task[] {
+    const existingIndex = tasks.findIndex(task => task.id === attemptedTask.id);
     if (existingIndex < 0) {
-      return [...tasks, localTask];
+      return [...tasks, attemptedTask];
     }
 
-    return tasks.map(task => task.id === localTask.id ? localTask : task);
+    const currentTask = tasks[existingIndex];
+    // 当前 Store 更新（或时间无法证明 attempted 更新）时保留 Store 版本，
+    // 不用陈旧队列 payload 覆盖最新本地投影；attempted 版本仍在 operationConflicts 中。
+    if (!this.isAttemptedTaskNewer(attemptedTask, currentTask)) {
+      return tasks;
+    }
+
+    return tasks.map(task => task.id === attemptedTask.id ? attemptedTask : task);
+  }
+
+  /**
+   * 仅当 attempted.updatedAt 严格晚于当前 Store 版本时，才允许替换 localProject 中的任务。
+   * 时间缺失、相等或无法解析时保留当前 Store，避免证据保存造成本地投影回退。
+   */
+  private isAttemptedTaskNewer(attempted: Task, current: Task): boolean {
+    const attemptedAt = typeof attempted.updatedAt === 'string'
+      ? Date.parse(attempted.updatedAt) : Number.NaN;
+    const currentAt = typeof current.updatedAt === 'string'
+      ? Date.parse(current.updatedAt) : Number.NaN;
+    return Number.isFinite(attemptedAt) && Number.isFinite(currentAt) && attemptedAt > currentAt;
+  }
+
+  private asEvidenceDetails(value: unknown): Record<string, unknown> {
+    return value !== null && typeof value === 'object' && !Array.isArray(value)
+      ? value as Record<string, unknown>
+      : {};
   }
 
   private async processTaskDelete(
