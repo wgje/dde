@@ -53,6 +53,8 @@ internal data class NanoflowWidgetReplayEvidenceShareFile(
 internal object NanoflowWidgetReplayEvidenceShareExporter {
   internal const val DIRECTORY_NAME = "widget_evidence"
   internal const val TTL_MS: Long = 24L * 60L * 60L * 1000L
+  internal const val ARCHIVE_PAGE_SIZE = 100
+  internal const val MAX_EXPORT_EVENTS = 5_000
   private val uuidPattern = Regex(
     "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
   )
@@ -93,16 +95,41 @@ internal object NanoflowWidgetReplayEvidenceShareExporter {
     withContext(Dispatchers.IO) {
       if (binding == null) return@withContext null
       val appContext = context.applicationContext
-      val snapshot = NanoflowWidgetReplayStore(appContext).readEvidenceSnapshot()
-      val events = (snapshot.live + snapshot.archive)
-        .asSequence()
-        .filter {
-          it.ownerDeviceId == binding.deviceId &&
-            it.bindingGeneration == binding.bindingGeneration &&
-            isShareRelevant(it.status)
+      val store = NanoflowWidgetReplayStore(appContext)
+      val seenOperationIds = HashSet<String>()
+      val candidates = ArrayList<NanoflowWidgetReplayEvent>()
+      fun collect(events: Iterable<NanoflowWidgetReplayEvent>) {
+        for (event in events) {
+          if (event.ownerDeviceId != binding.deviceId) continue
+          if (event.bindingGeneration != binding.bindingGeneration) continue
+          if (!isShareRelevant(event.status)) continue
+          if (!seenOperationIds.add(event.operationId)) continue
+          candidates += event
         }
+      }
+
+      collect(store.readLive())
+      var cursor: String? = null
+      do {
+        val page = store.readArchivePage(
+          ownerDeviceId = binding.deviceId,
+          bindingGeneration = binding.bindingGeneration,
+          cursor = cursor,
+          limit = ARCHIVE_PAGE_SIZE,
+        )
+        collect(page.events)
+        if (candidates.size > MAX_EXPORT_EVENTS) {
+          throw IllegalStateException("Widget replay evidence export exceeds bounded event limit")
+        }
+        val nextCursor = page.nextCursor
+        if (nextCursor != null && nextCursor == cursor) {
+          throw IllegalStateException("Widget replay archive returned a non-advancing cursor")
+        }
+        cursor = nextCursor
+      } while (cursor != null)
+
+      val events = candidates
         .sortedWith(compareBy({ it.createdAtMs }, { it.operationId }))
-        .distinctBy { it.operationId }
         .map {
           NanoflowWidgetReplayEvidenceShareEvent(
             operationId = it.operationId,
@@ -115,7 +142,6 @@ internal object NanoflowWidgetReplayEvidenceShareExporter {
             updatedAtMs = it.updatedAtMs,
           )
         }
-        .toList()
       if (events.isEmpty()) return@withContext null
 
       val directory = File(appContext.cacheDir, DIRECTORY_NAME)

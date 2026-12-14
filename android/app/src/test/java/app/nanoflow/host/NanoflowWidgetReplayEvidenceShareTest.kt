@@ -80,6 +80,36 @@ class NanoflowWidgetReplayEvidenceShareTest {
   }
 
   @Test
+  fun `share export pages bounded archive and dedupes operation ids`() = runBlocking {
+    context.widgetDataStore.edit { it.clear() }
+    val archive = NanoflowWidgetReplayArchiveStore(context)
+    archive.clearForTest()
+    try {
+      val pageSize = NanoflowWidgetReplayEvidenceShareExporter.ARCHIVE_PAGE_SIZE
+      val events = (0 until pageSize + 7).map { index ->
+        event("bulk-$index", "owner-a", 2, "needs-review")
+      } + event("bulk-0", "owner-a", 2, "needs-review").copy(
+        eventId = "duplicate-event",
+        updatedAtMs = 3_000L,
+      )
+      archive.appendAll(events)
+      val prepared = assertNotNull(
+        NanoflowWidgetReplayEvidenceShareExporter.prepareForOwner(
+          context,
+          StoredWidgetBinding("widget-token", "owner-a", 2, "2030-01-01T00:00:00Z"),
+        ),
+      )
+      val text = prepared.file.readText()
+      assertTrue(text.contains("bulk-0"))
+      assertTrue(text.contains("bulk-$pageSize"))
+      assertEquals(1, Regex("\"operationId\":\"bulk-0\"").findAll(text).count())
+      assertTrue(prepared.file.delete())
+    } finally {
+      archive.clearForTest()
+      context.widgetDataStore.edit { it.clear() }
+    }
+  }
+  @Test
   fun `share export skips foreign or non-review evidence`() = runBlocking {
     context.widgetDataStore.edit { it.clear() }
     try {
