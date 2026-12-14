@@ -1,0 +1,879 @@
+{
+  "format": "NANOFLOW_MIGRATION_LEDGER_DRIFT_CLASSIFICATION_V1",
+  "capturedAtUtc": "2026-12-14 11:44:10.958084+00",
+  "projectRef": "fkhihclpghmmtbbywvoj",
+  "sourceGitSha": "8ac4f33cde794d522b07b630779ac3366c983284",
+  "historicalSnapshot": {
+    "path": "scripts/migration-ledger-snapshot.json",
+    "capturedAtUtc": "2026-12-12T11:04:42.154755Z",
+    "sourceGitSha": "e294de14efe7243a94bc432c18a6c8ba536e4393",
+    "rowCount": 248,
+    "maxVersion": "20261212093854"
+  },
+  "currentSnapshot": {
+    "path": "docs/audits/2026-12-14-production-ledger-253-readback.json",
+    "rowCount": 253,
+    "maxVersion": "20261213105529"
+  },
+  "historicalGuard": {
+    "historicalNow": "2026-12-12T11:05:30Z",
+    "exitCode": 1,
+    "errorCount": 90,
+    "counts": {
+      "no_same_name_target": 84,
+      "same_name_negative_control": 3,
+      "same_name_alias_proven": 1,
+      "same_name_alias_candidate_unproven": 2
+    }
+  },
+  "sixComparisons": [
+    {
+      "localVersion": "20260511021000",
+      "targetVersion": "20260512035145",
+      "targetName": "sync_rpc_server_timestamps_for_non_task_entities",
+      "control": true,
+      "localBytes": 25294,
+      "targetBytes": 24500,
+      "localMd5": "3b69c01ab271766df38bbcc885954418",
+      "targetMd5": "57874e0b556238b482192a6a70be35e8",
+      "localNormalizedSha256": "3364da0997b5eb31a5b98d037086a6e9deb16893db1b9bf63390d2817bdf7c8f",
+      "targetNormalizedSha256": "1344c474c5ba344e79ebd1a7a3f25f8d734f4908693a0e95619745f669d89428",
+      "normalizedSqlEqual": false,
+      "classification": "negative_control"
+    },
+    {
+      "localVersion": "20260512050000",
+      "targetVersion": "20260518153447",
+      "targetName": "batch_upsert_tasks_stale_write_protection",
+      "control": true,
+      "localBytes": 9024,
+      "targetBytes": 9041,
+      "localMd5": "c24d2f5cb36dbba08eecf1999fe33380",
+      "targetMd5": "67d954a901cfe8991bc22675f8131fb4",
+      "localNormalizedSha256": "66c2b829d077c1d463e6ca4f4dd434ccbd9b316e9442e3a07b22b061eadc6803",
+      "targetNormalizedSha256": "eb7e4676d8593c5f0bbafb4f893b29b436f93aa12d14413b3fee48e5d927f9d3",
+      "normalizedSqlEqual": false,
+      "classification": "negative_control"
+    },
+    {
+      "localVersion": "20260514011500",
+      "targetVersion": "20260513171252",
+      "targetName": "sync_protocol_probe_authenticated_select",
+      "control": false,
+      "localBytes": 246,
+      "targetBytes": 66,
+      "localMd5": "17677c460f46730acebbc42e9e27f104",
+      "targetMd5": "8fa3d1ff583e28e8c94058f24db4396e",
+      "localNormalizedSha256": "375d6c5c1408f0250d16d086cd88b2c3bf99a119e9dd684512a59e79ac075746",
+      "targetNormalizedSha256": "375d6c5c1408f0250d16d086cd88b2c3bf99a119e9dd684512a59e79ac075746",
+      "normalizedSqlEqual": true,
+      "classification": "alias_identity_proven"
+    },
+    {
+      "localVersion": "20260515100000",
+      "targetVersion": "20260518153620",
+      "targetName": "sync_rpc_stale_write_protection",
+      "control": true,
+      "localBytes": 39017,
+      "targetBytes": 38678,
+      "localMd5": "30e44f41d43cb794e850a1fa0a93aea9",
+      "targetMd5": "f7c30ea76189259d0795f2308b183850",
+      "localNormalizedSha256": "9cefec039affaf54cb4168a0837c7868bae2921c102ea2f82486d3e3c2f735cf",
+      "targetNormalizedSha256": "9455019ea6fd04b263ce9e0bd1951252b0f82a2f5427686726577eaaa1f38fa9",
+      "normalizedSqlEqual": false,
+      "classification": "negative_control"
+    },
+    {
+      "localVersion": "20260531120000",
+      "targetVersion": "20260531082249",
+      "targetName": "database_hardening_dr_controls",
+      "control": false,
+      "localBytes": 44957,
+      "targetBytes": 40710,
+      "localMd5": "da4bd89e253ec81befe31a28b1f609f0",
+      "targetMd5": "3ef9cc65a241163548e6153c35521903",
+      "localNormalizedSha256": "196d2af2d10ac85c068c3c1864b7360d35221ce9dcb963b80d712870643f0e07",
+      "targetNormalizedSha256": "63fd1208c6057a4ddc566a7187acff75a2a787a7b36b33cb8ccece9bb63222ac",
+      "normalizedSqlEqual": false,
+      "classification": "unproven_revision"
+    },
+    {
+      "localVersion": "20260531123000",
+      "targetVersion": "20260531082523",
+      "targetName": "advisor_followup_rls_and_function_exposure",
+      "control": false,
+      "localBytes": 3947,
+      "targetBytes": 3219,
+      "localMd5": "730d7ea7c6f5d390ca1cd057762888c9",
+      "targetMd5": "dcda9d6e0e0669a31d5cee0fb31e5ba7",
+      "localNormalizedSha256": "ca51636255e8f0340fc3d756027582ce7f0aa3b2ed5192cf262209bea0a8adf0",
+      "targetNormalizedSha256": "48ae01dcdf023e162ed43003f800e061ea4ce9887c745bdc41d0b4247ce58b6d",
+      "normalizedSqlEqual": false,
+      "classification": "unproven_revision"
+    }
+  ],
+  "rows": [
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260504152000",
+      "name": "external_source_links_lowercase_block_ids",
+      "path": "supabase/migrations/20260504152000_external_source_links_lowercase_block_ids.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260511021000",
+      "name": "sync_rpc_server_timestamps_for_non_task_entities",
+      "path": "supabase/migrations/20260511021000_sync_rpc_server_timestamps_for_non_task_entities.sql",
+      "targetVersion": "20260512035145",
+      "category": "same_name_negative_control",
+      "localBytes": 25294,
+      "targetBytes": 24500,
+      "localMd5": "3b69c01ab271766df38bbcc885954418",
+      "targetMd5": "57874e0b556238b482192a6a70be35e8",
+      "localNormalizedSha256": "3364da0997b5eb31a5b98d037086a6e9deb16893db1b9bf63390d2817bdf7c8f",
+      "targetNormalizedSha256": "1344c474c5ba344e79ebd1a7a3f25f8d734f4908693a0e95619745f669d89428",
+      "normalizedSqlEqual": false
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260512050000",
+      "name": "batch_upsert_tasks_stale_write_protection",
+      "path": "supabase/migrations/20260512050000_batch_upsert_tasks_stale_write_protection.sql",
+      "targetVersion": "20260518153447",
+      "category": "same_name_negative_control",
+      "localBytes": 9024,
+      "targetBytes": 9041,
+      "localMd5": "c24d2f5cb36dbba08eecf1999fe33380",
+      "targetMd5": "67d954a901cfe8991bc22675f8131fb4",
+      "localNormalizedSha256": "66c2b829d077c1d463e6ca4f4dd434ccbd9b316e9442e3a07b22b061eadc6803",
+      "targetNormalizedSha256": "eb7e4676d8593c5f0bbafb4f893b29b436f93aa12d14413b3fee48e5d927f9d3",
+      "normalizedSqlEqual": false
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260514011500",
+      "name": "sync_protocol_probe_authenticated_select",
+      "path": "supabase/migrations/20260514011500_sync_protocol_probe_authenticated_select.sql",
+      "targetVersion": "20260513171252",
+      "category": "same_name_alias_proven",
+      "localBytes": 246,
+      "targetBytes": 66,
+      "localMd5": "17677c460f46730acebbc42e9e27f104",
+      "targetMd5": "8fa3d1ff583e28e8c94058f24db4396e",
+      "localNormalizedSha256": "375d6c5c1408f0250d16d086cd88b2c3bf99a119e9dd684512a59e79ac075746",
+      "targetNormalizedSha256": "375d6c5c1408f0250d16d086cd88b2c3bf99a119e9dd684512a59e79ac075746",
+      "normalizedSqlEqual": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260515100000",
+      "name": "sync_rpc_stale_write_protection",
+      "path": "supabase/migrations/20260515100000_sync_rpc_stale_write_protection.sql",
+      "targetVersion": "20260518153620",
+      "category": "same_name_negative_control",
+      "localBytes": 39017,
+      "targetBytes": 38678,
+      "localMd5": "30e44f41d43cb794e850a1fa0a93aea9",
+      "targetMd5": "f7c30ea76189259d0795f2308b183850",
+      "localNormalizedSha256": "9cefec039affaf54cb4168a0837c7868bae2921c102ea2f82486d3e3c2f735cf",
+      "targetNormalizedSha256": "9455019ea6fd04b263ce9e0bd1951252b0f82a2f5427686726577eaaa1f38fa9",
+      "normalizedSqlEqual": false
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260531120000",
+      "name": "database_hardening_dr_controls",
+      "path": "supabase/migrations/20260531120000_database_hardening_dr_controls.sql",
+      "targetVersion": "20260531082249",
+      "category": "same_name_alias_candidate_unproven",
+      "localBytes": 44957,
+      "targetBytes": 40710,
+      "localMd5": "da4bd89e253ec81befe31a28b1f609f0",
+      "targetMd5": "3ef9cc65a241163548e6153c35521903",
+      "localNormalizedSha256": "196d2af2d10ac85c068c3c1864b7360d35221ce9dcb963b80d712870643f0e07",
+      "targetNormalizedSha256": "63fd1208c6057a4ddc566a7187acff75a2a787a7b36b33cb8ccece9bb63222ac",
+      "normalizedSqlEqual": false
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260531123000",
+      "name": "advisor_followup_rls_and_function_exposure",
+      "path": "supabase/migrations/20260531123000_advisor_followup_rls_and_function_exposure.sql",
+      "targetVersion": "20260531082523",
+      "category": "same_name_alias_candidate_unproven",
+      "localBytes": 3947,
+      "targetBytes": 3219,
+      "localMd5": "730d7ea7c6f5d390ca1cd057762888c9",
+      "targetMd5": "dcda9d6e0e0669a31d5cee0fb31e5ba7",
+      "localNormalizedSha256": "ca51636255e8f0340fc3d756027582ce7f0aa3b2ed5192cf262209bea0a8adf0",
+      "targetNormalizedSha256": "48ae01dcdf023e162ed43003f800e061ea4ce9887c745bdc41d0b4247ce58b6d",
+      "normalizedSqlEqual": false
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260609010000",
+      "name": "task_attachment_payload_sync",
+      "path": "supabase/migrations/20260609010000_task_attachment_payload_sync.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260609020100",
+      "name": "active_connections_view_permissions",
+      "path": "supabase/migrations/20260609020100_active_connections_view_permissions.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260613010000",
+      "name": "sync_delete_tasks_base_map_forward",
+      "path": "supabase/migrations/20260613010000_sync_delete_tasks_base_map_forward.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260615020000",
+      "name": "sync_upsert_user_preferences_rpc",
+      "path": "supabase/migrations/20260615020000_sync_upsert_user_preferences_rpc.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260615030000",
+      "name": "sync_upsert_focus_console_rpcs",
+      "path": "supabase/migrations/20260615030000_sync_upsert_focus_console_rpcs.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260628193000",
+      "name": "sync_rpc_payload_digest_replay_guard",
+      "path": "supabase/migrations/20260628193000_sync_rpc_payload_digest_replay_guard.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260629031500",
+      "name": "external_source_links_operation_id",
+      "path": "supabase/migrations/20260629031500_external_source_links_operation_id.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260714040000",
+      "name": "sync_delete_project_missing_baseline_guard",
+      "path": "supabase/migrations/20260714040000_sync_delete_project_missing_baseline_guard.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260714041000",
+      "name": "user_owned_auxiliary_rows_hardening",
+      "path": "supabase/migrations/20260714041000_user_owned_auxiliary_rows_hardening.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260715003338",
+      "name": "pin_current_user_id_search_path",
+      "path": "supabase/migrations/20260715003338_pin_current_user_id_search_path.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260715004350",
+      "name": "connection_tombstone_keyset_pagination",
+      "path": "supabase/migrations/20260715004350_connection_tombstone_keyset_pagination.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260715013000",
+      "name": "dashboard_stats_security_invoker",
+      "path": "supabase/migrations/20260715013000_dashboard_stats_security_invoker.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260715013500",
+      "name": "sync_watermarks_security_invoker",
+      "path": "supabase/migrations/20260715013500_sync_watermarks_security_invoker.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260715014000",
+      "name": "tombstone_probe_security_invoker",
+      "path": "supabase/migrations/20260715014000_tombstone_probe_security_invoker.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260715014500",
+      "name": "read_only_rpc_security_invoker",
+      "path": "supabase/migrations/20260715014500_read_only_rpc_security_invoker.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260715015000",
+      "name": "project_graph_rls_security_invoker",
+      "path": "supabase/migrations/20260715015000_project_graph_rls_security_invoker.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260715015500",
+      "name": "legacy_mutation_rpc_retirement",
+      "path": "supabase/migrations/20260715015500_legacy_mutation_rpc_retirement.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260715016500",
+      "name": "purge_tasks_v2_retirement",
+      "path": "supabase/migrations/20260715016500_purge_tasks_v2_retirement.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260715017000",
+      "name": "sync_upsert_task_explainability",
+      "path": "supabase/migrations/20260715017000_sync_upsert_task_explainability.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260715017100",
+      "name": "legacy_attachment_mutation_rpc_retirement",
+      "path": "supabase/migrations/20260715017100_legacy_attachment_mutation_rpc_retirement.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260715017200",
+      "name": "black_box_rls_initplan_optimization",
+      "path": "supabase/migrations/20260715017200_black_box_rls_initplan_optimization.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260715017300",
+      "name": "black_box_project_fk_index",
+      "path": "supabase/migrations/20260715017300_black_box_project_fk_index.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260715017400",
+      "name": "user_preferences_storage_rls_initplan",
+      "path": "supabase/migrations/20260715017400_user_preferences_storage_rls_initplan.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260715017500",
+      "name": "user_preferences_redundant_index_cleanup",
+      "path": "supabase/migrations/20260715017500_user_preferences_redundant_index_cleanup.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260715017600",
+      "name": "project_members_rls_owner_initplan",
+      "path": "supabase/migrations/20260715017600_project_members_rls_owner_initplan.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260715017700",
+      "name": "project_members_redundant_index_cleanup",
+      "path": "supabase/migrations/20260715017700_project_members_redundant_index_cleanup.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260715017800",
+      "name": "project_graph_rls_set_membership_initplan",
+      "path": "supabase/migrations/20260715017800_project_graph_rls_set_membership_initplan.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260715017900",
+      "name": "owner_scoped_rls_final_convergence",
+      "path": "supabase/migrations/20260715017900_owner_scoped_rls_final_convergence.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260715018000",
+      "name": "core_sync_table_privilege_convergence",
+      "path": "supabase/migrations/20260715018000_core_sync_table_privilege_convergence.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260715018100",
+      "name": "default_function_execute_privileges",
+      "path": "supabase/migrations/20260715018100_default_function_execute_privileges.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260715018300",
+      "name": "project_delta_redundant_index_cleanup",
+      "path": "supabase/migrations/20260715018300_project_delta_redundant_index_cleanup.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260715018500",
+      "name": "widget_active_lookup_index_cleanup",
+      "path": "supabase/migrations/20260715018500_widget_active_lookup_index_cleanup.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260715018700",
+      "name": "black_box_redundant_index_cleanup",
+      "path": "supabase/migrations/20260715018700_black_box_redundant_index_cleanup.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260715018800",
+      "name": "external_source_links_id_cursor_index",
+      "path": "supabase/migrations/20260715018800_external_source_links_id_cursor_index.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260715018900",
+      "name": "external_source_links_final_convergence",
+      "path": "supabase/migrations/20260715018900_external_source_links_final_convergence.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260715019000",
+      "name": "attachment_internal_table_privilege_convergence",
+      "path": "supabase/migrations/20260715019000_attachment_internal_table_privilege_convergence.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260715019100",
+      "name": "cleanup_logs_attachment_cursor_index",
+      "path": "supabase/migrations/20260715019100_cleanup_logs_attachment_cursor_index.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260715019200",
+      "name": "cleanup_logs_cursor_and_privilege_cleanup",
+      "path": "supabase/migrations/20260715019200_cleanup_logs_cursor_and_privilege_cleanup.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260715019300",
+      "name": "tasks_nonempty_attachments_scan_index",
+      "path": "supabase/migrations/20260715019300_tasks_nonempty_attachments_scan_index.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716000000",
+      "name": "tasks_attachments_containment_gin_index",
+      "path": "supabase/migrations/20260716000000_tasks_attachments_containment_gin_index.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716000100",
+      "name": "attachment_scans_due_claim_index",
+      "path": "supabase/migrations/20260716000100_attachment_scans_due_claim_index.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716000300",
+      "name": "personal_retention_batched_cleanup",
+      "path": "supabase/migrations/20260716000300_personal_retention_batched_cleanup.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716000400",
+      "name": "tasks_project_created_id_index",
+      "path": "supabase/migrations/20260716000400_tasks_project_created_id_index.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716000500",
+      "name": "tasks_project_load_index_cleanup",
+      "path": "supabase/migrations/20260716000500_tasks_project_load_index_cleanup.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716000600",
+      "name": "connection_tombstone_legacy_lookup_index",
+      "path": "supabase/migrations/20260716000600_connection_tombstone_legacy_lookup_index.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716000700",
+      "name": "projects_owner_id_active_index",
+      "path": "supabase/migrations/20260716000700_projects_owner_id_active_index.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716000800",
+      "name": "personal_backup_snapshot_rpc",
+      "path": "supabase/migrations/20260716000800_personal_backup_snapshot_rpc.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716000900",
+      "name": "function_execute_privilege_convergence",
+      "path": "supabase/migrations/20260716000900_function_execute_privilege_convergence.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716001000",
+      "name": "widget_notify_bounded_fanout_rpc",
+      "path": "supabase/migrations/20260716001000_widget_notify_bounded_fanout_rpc.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716001100",
+      "name": "foreign_key_index_coverage",
+      "path": "supabase/migrations/20260716001100_foreign_key_index_coverage.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716001200",
+      "name": "default_sequence_privileges",
+      "path": "supabase/migrations/20260716001200_default_sequence_privileges.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716001300",
+      "name": "sync_internal_table_force_rls",
+      "path": "supabase/migrations/20260716001300_sync_internal_table_force_rls.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716001400",
+      "name": "cron_job_run_details_batched_cleanup",
+      "path": "supabase/migrations/20260716001400_cron_job_run_details_batched_cleanup.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716001600",
+      "name": "dr_maintenance_batched_cleanup",
+      "path": "supabase/migrations/20260716001600_dr_maintenance_batched_cleanup.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716001700",
+      "name": "scheduled_log_scan_cleanup_batched",
+      "path": "supabase/migrations/20260716001700_scheduled_log_scan_cleanup_batched.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716001800",
+      "name": "soft_delete_cleanup_batched",
+      "path": "supabase/migrations/20260716001800_soft_delete_cleanup_batched.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716001900",
+      "name": "bounded_authenticated_rpc_inputs",
+      "path": "supabase/migrations/20260716001900_bounded_authenticated_rpc_inputs.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716002000",
+      "name": "legacy_project_list_rpc_retirement",
+      "path": "supabase/migrations/20260716002000_legacy_project_list_rpc_retirement.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716002100",
+      "name": "full_project_aggregate_rpc_retirement",
+      "path": "supabase/migrations/20260716002100_full_project_aggregate_rpc_retirement.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716002200",
+      "name": "legacy_offset_project_list_rpc_retirement",
+      "path": "supabase/migrations/20260716002200_legacy_offset_project_list_rpc_retirement.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716002300",
+      "name": "bounded_project_head_keyset_rpc",
+      "path": "supabase/migrations/20260716002300_bounded_project_head_keyset_rpc.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716002400",
+      "name": "legacy_user_projects_meta_rpc_retirement",
+      "path": "supabase/migrations/20260716002400_legacy_user_projects_meta_rpc_retirement.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716002500",
+      "name": "legacy_dashboard_stats_rpc_retirement",
+      "path": "supabase/migrations/20260716002500_legacy_dashboard_stats_rpc_retirement.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716002600",
+      "name": "legacy_service_role_mutation_rpc_retirement",
+      "path": "supabase/migrations/20260716002600_legacy_service_role_mutation_rpc_retirement.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716002700",
+      "name": "legacy_admin_tombstone_rpc_retirement",
+      "path": "supabase/migrations/20260716002700_legacy_admin_tombstone_rpc_retirement.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716002800",
+      "name": "internal_sync_helper_privilege_convergence",
+      "path": "supabase/migrations/20260716002800_internal_sync_helper_privilege_convergence.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716002900",
+      "name": "dr_maintenance_cron_convergence",
+      "path": "supabase/migrations/20260716002900_dr_maintenance_cron_convergence.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716003000",
+      "name": "core_retention_cron_convergence",
+      "path": "supabase/migrations/20260716003000_core_retention_cron_convergence.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716003100",
+      "name": "scheduled_maintenance_owner_only",
+      "path": "supabase/migrations/20260716003100_scheduled_maintenance_owner_only.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716015618",
+      "name": "redundant_index_convergence",
+      "path": "supabase/migrations/20260716015618_redundant_index_convergence.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716024708",
+      "name": "diagnostic_view_privilege_convergence",
+      "path": "supabase/migrations/20260716024708_diagnostic_view_privilege_convergence.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716031311",
+      "name": "black_box_status_not_null_convergence",
+      "path": "supabase/migrations/20260716031311_black_box_status_not_null_convergence.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716033440",
+      "name": "focus_session_state_required_insert_convergence",
+      "path": "supabase/migrations/20260716033440_focus_session_state_required_insert_convergence.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260716052000",
+      "name": "routine_tasks_keyset_index_convergence",
+      "path": "supabase/migrations/20260716052000_routine_tasks_keyset_index_convergence.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260718003000",
+      "name": "projects_owner_updated_id_keyset_convergence",
+      "path": "supabase/migrations/20260718003000_projects_owner_updated_id_keyset_convergence.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260718003200",
+      "name": "tasks_created_at_keyset_convergence",
+      "path": "supabase/migrations/20260718003200_tasks_created_at_keyset_convergence.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260726000000",
+      "name": "sync_rpc_replay_digest_stability",
+      "path": "supabase/migrations/20260726000000_sync_rpc_replay_digest_stability.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260728000000",
+      "name": "drop_personal_backup_snapshot_rpc",
+      "path": "supabase/migrations/20260728000000_drop_personal_backup_snapshot_rpc.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260728000200",
+      "name": "focus_sessions_started_at_required_insert_convergence",
+      "path": "supabase/migrations/20260728000200_focus_sessions_started_at_required_insert_convergence.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260728000300",
+      "name": "tasks_completed_at_unused_index_retirement",
+      "path": "supabase/migrations/20260728000300_tasks_completed_at_unused_index_retirement.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260729000000",
+      "name": "widget_black_box_action_idempotency",
+      "path": "supabase/migrations/20260729000000_widget_black_box_action_idempotency.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20260803000000",
+      "name": "external_source_links_update_owner_guard",
+      "path": "supabase/migrations/20260803000000_external_source_links_update_owner_guard.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    },
+    {
+      "code": "migration-ledger-unapplied-local-version",
+      "version": "20261125120000",
+      "name": "offline_command_quarantine_connection_delete",
+      "path": "supabase/migrations/20261125120000_offline_command_quarantine_connection_delete.sql",
+      "category": "no_same_name_target",
+      "requiresEffectReview": true
+    }
+  ]
+}

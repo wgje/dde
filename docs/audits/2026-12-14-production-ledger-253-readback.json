@@ -1,0 +1,1792 @@
+{
+  "format": "NANOFLOW_PRODUCTION_LEDGER_SNAPSHOT_V1",
+  "source": "supabase db query --linked -o json",
+  "capturedAtUtc": "2026-12-14 11:44:10.958084+00",
+  "projectRef": "fkhihclpghmmtbbywvoj",
+  "sourceGitSha": "8ac4f33cde794d522b07b630779ac3366c983284",
+  "expectedGitSha": "8ac4f33cde794d522b07b630779ac3366c983284",
+  "databaseName": "postgres",
+  "databaseUser": "postgres",
+  "rowCount": 253,
+  "minVersion": "20260126000000",
+  "maxVersion": "20261213105529",
+  "query": "SELECT version, name, cardinality(statements) AS statement_count, octet_length(array_to_string(statements, E'\\n')) AS statement_bytes, md5(array_to_string(statements, E'\\n')) AS statement_md5 FROM supabase_migrations.schema_migrations ORDER BY version",
+  "querySha256": "8f867a7625c0d18d840731b0bbacea914e67fb8839e1967469af899a855e70ea",
+  "canonicalRowsSha256": "B0D738A5EA8D45611CC502958EA318A8BFCE2121E0500BDCEA0CE908F9506870",
+  "readOnly": true,
+  "containsSecrets": false,
+  "containsBusinessPayload": false,
+  "rows": [
+    {
+      "name": "database_optimization",
+      "statement_bytes": 12710,
+      "statement_count": 71,
+      "statement_md5": "bd485ced1a3df481273b0f72defb2c73",
+      "version": "20260126000000"
+    },
+    {
+      "name": "remote_commit",
+      "statement_bytes": 84249,
+      "statement_count": 474,
+      "statement_md5": "1c070b9665492b7c6719bc336eaa5b7d",
+      "version": "20260126074130"
+    },
+    {
+      "name": "batch_load_optimization",
+      "statement_bytes": 3557,
+      "statement_count": 6,
+      "statement_md5": "4f1f205700dd4b7ab81c41412939e0fb",
+      "version": "20260126100000"
+    },
+    {
+      "name": "performance_rpc_functions",
+      "statement_bytes": 5375,
+      "statement_count": 12,
+      "statement_md5": "23499ad3be7b7c06a4aeda6b142736aa",
+      "version": "20260202000000"
+    },
+    {
+      "name": "resume_watermark_rpc",
+      "statement_bytes": 2981,
+      "statement_count": 8,
+      "statement_md5": "9c2aba8b90f0d569b9fac7c9cc6309f7",
+      "version": "20260214000000"
+    },
+    {
+      "name": "user_projects_watermark_rpc",
+      "statement_bytes": 4640,
+      "statement_count": 13,
+      "statement_md5": "6fb1904f2f1f2034878cdd625b30a5ad",
+      "version": "20260215000000"
+    },
+    {
+      "name": "recovery_probe_and_blackbox_watermark",
+      "statement_bytes": 3895,
+      "statement_count": 15,
+      "statement_md5": "f3f81179e997007fd205ba19d8ab18d3",
+      "version": "20260216000000"
+    },
+    {
+      "name": "add_user_preferences_extended_columns",
+      "statement_bytes": 1172,
+      "statement_count": 5,
+      "statement_md5": "089e71016227316d128d30905503c704",
+      "version": "20260217000000"
+    },
+    {
+      "name": "resume_composite_probe_rpc",
+      "statement_bytes": 4641,
+      "statement_count": 10,
+      "statement_md5": "4a00e1886db36b0b71bc7ea01314c4ee",
+      "version": "20260217100000"
+    },
+    {
+      "name": "manifest_watermark_performance_hardening",
+      "statement_bytes": 5910,
+      "statement_count": 14,
+      "statement_md5": "f0c55bd83b63fcd3b0a8d44f40f333b2",
+      "version": "20260218000000"
+    },
+    {
+      "name": "add_parking_meta",
+      "statement_bytes": 894,
+      "statement_count": 3,
+      "statement_md5": "f0d66e59bad151e307358ed8864a93a8",
+      "version": "20260222000000"
+    },
+    {
+      "name": "add_user_preferences_dock_snapshot",
+      "statement_bytes": 80,
+      "statement_count": 1,
+      "statement_md5": "9db717f5c04c20723f02bfc695818a63",
+      "version": "20260225000000"
+    },
+    {
+      "name": "add_task_planning_fields",
+      "statement_bytes": 1223,
+      "statement_count": 4,
+      "statement_md5": "6ee107e34591ce1d5da333f57f6262e8",
+      "version": "20260226000000"
+    },
+    {
+      "name": "focus_console_v3_tables",
+      "statement_bytes": 200,
+      "statement_count": 1,
+      "statement_md5": "34cdaa4ebf8a2d982504ec838558ed09",
+      "version": "20260228000000"
+    },
+    {
+      "name": "focus_console_cutover_indexes",
+      "statement_bytes": 200,
+      "statement_count": 1,
+      "statement_md5": "34cdaa4ebf8a2d982504ec838558ed09",
+      "version": "20260303000000"
+    },
+    {
+      "name": "comprehensive_security_hardening",
+      "statement_bytes": 255,
+      "statement_count": 1,
+      "statement_md5": "1b70e3b9f980c2f7fc7ac36c129d20b6",
+      "version": "20260315100000"
+    },
+    {
+      "name": "consolidated_focus_console_and_security",
+      "statement_bytes": 42841,
+      "statement_count": 196,
+      "statement_md5": "5cdcefa72a0f6522dc6dbcbe79da185c",
+      "version": "20260315200000"
+    },
+    {
+      "name": "full_optimization_audit_fixes",
+      "statement_bytes": 9832,
+      "statement_count": 51,
+      "statement_md5": "1debbb9f0d6f944595d744e91fb292db",
+      "version": "20260315210000"
+    },
+    {
+      "name": "advisor_driven_full_optimization",
+      "statement_bytes": 7803,
+      "statement_count": 45,
+      "statement_md5": "d5307e8e1d1b5c2244582e4963ae5a33",
+      "version": "20260315220000"
+    },
+    {
+      "name": "security_grant_tightening",
+      "statement_bytes": 3178,
+      "statement_count": 7,
+      "statement_md5": "9e90b1fa8833deeb5b4ccfb99777e43c",
+      "version": "20260317000000"
+    },
+    {
+      "name": "security_sync_and_rpc_unification",
+      "statement_bytes": 5632,
+      "statement_count": 1,
+      "statement_md5": "92ad05b620fce8822a8414e3f63cbf9d",
+      "version": "20260318073718"
+    },
+    {
+      "name": "advisor_security_followup_hardening",
+      "statement_bytes": 1440,
+      "statement_count": 1,
+      "statement_md5": "84fb30af3ee159d5ff8d8a107b83d66e",
+      "version": "20260318073814"
+    },
+    {
+      "name": "security_sync_and_rpc_unification",
+      "statement_bytes": 220,
+      "statement_count": 1,
+      "statement_md5": "fb96147cb71712ae6fcfaec64f80e060",
+      "version": "20260318120000"
+    },
+    {
+      "name": "mcp_advisor_full_remediation",
+      "statement_bytes": 9912,
+      "statement_count": 33,
+      "statement_md5": "24059afc8bbf6ca503b49817ce63e028",
+      "version": "20260318140000"
+    },
+    {
+      "name": "final_advisor_unindexed_fk_repair",
+      "statement_bytes": 4852,
+      "statement_count": 21,
+      "statement_md5": "02737f8a4c8e7fa37c365126275fdb7a",
+      "version": "20260318180000"
+    },
+    {
+      "name": "readd_backup_fk_covering_indexes",
+      "statement_bytes": 1048,
+      "statement_count": 4,
+      "statement_md5": "ec9a6486eda027d5a91c096ebdf3392d",
+      "version": "20260318193000"
+    },
+    {
+      "name": "personal_backend_slimdown",
+      "statement_bytes": 270,
+      "statement_count": 1,
+      "statement_md5": "71b054a302c91ee8703890911d450021",
+      "version": "20260319120000"
+    },
+    {
+      "name": "personal_backend_slimdown",
+      "statement_bytes": 10337,
+      "statement_count": 1,
+      "statement_md5": "c4ea7184361831a4354c4efe6df5b905",
+      "version": "20260319153259"
+    },
+    {
+      "name": "fix_owner_only_resume_rpcs",
+      "statement_bytes": 270,
+      "statement_count": 1,
+      "statement_md5": "5e1c7f70e757c7b8d29c365c27785719",
+      "version": "20260320030000"
+    },
+    {
+      "name": "refresh_get_full_project_data_schema_cache",
+      "statement_bytes": 359,
+      "statement_count": 1,
+      "statement_md5": "274df24cf857d6b6aa7387992c6bcd11",
+      "version": "20260322033002"
+    },
+    {
+      "name": "fix_get_full_project_data_for_personal_backend",
+      "statement_bytes": 2073,
+      "statement_count": 1,
+      "statement_md5": "0b4162f4bca2d9f679c504650de8fcc7",
+      "version": "20260322033256"
+    },
+    {
+      "name": "backup_metadata_payload_v2",
+      "statement_bytes": 1583,
+      "statement_count": 1,
+      "statement_md5": "d896e3fb3045330fe10e3725b42be4dd",
+      "version": "20260322090113"
+    },
+    {
+      "name": "remove_cloud_backup_infrastructure",
+      "statement_bytes": 2512,
+      "statement_count": 1,
+      "statement_md5": "d717030ed2046f89b4cfd24bd6b0d1d4",
+      "version": "20260322143921"
+    },
+    {
+      "name": "backup_metadata_payload_v2",
+      "statement_bytes": 270,
+      "statement_count": 1,
+      "statement_md5": "0d8b33a97251491e7d3022fae5f42d6f",
+      "version": "20260322170500"
+    },
+    {
+      "name": "free_tier_index_cleanup",
+      "statement_bytes": 270,
+      "statement_count": 1,
+      "statement_md5": "ea8bcb08ab59afcfa1d38fb2d782369a",
+      "version": "20260323120000"
+    },
+    {
+      "name": "batch_tombstone_rpc",
+      "statement_bytes": 270,
+      "statement_count": 1,
+      "statement_md5": "b7abfc538f79601b6d353d9610e8a649",
+      "version": "20260323150000"
+    },
+    {
+      "name": "owner_only_batch_upsert_tasks",
+      "statement_bytes": 270,
+      "statement_count": 1,
+      "statement_md5": "543aed37d49df282a0e59eda771a0ab6",
+      "version": "20260401100000"
+    },
+    {
+      "name": "20260401100000_owner_only_batch_upsert_tasks",
+      "statement_bytes": 12542,
+      "statement_count": 1,
+      "statement_md5": "6c783da0386fba96e1e556ce6fd7b66e",
+      "version": "20260403050835"
+    },
+    {
+      "name": "20260403110000_purge_connection_tombstone_hardening",
+      "statement_bytes": 8944,
+      "statement_count": 1,
+      "statement_md5": "db85c39f7690e05a895986195cb05997",
+      "version": "20260403050931"
+    },
+    {
+      "name": "20260403113000_cleanup_duplicate_owner_only_policies",
+      "statement_bytes": 1701,
+      "statement_count": 1,
+      "statement_md5": "24aa681fb6b026079ba3acd6f0642c53",
+      "version": "20260403051156"
+    },
+    {
+      "name": "purge_connection_tombstone_hardening",
+      "statement_bytes": 270,
+      "statement_count": 1,
+      "statement_md5": "8c29a2998ea78477319c9d8d289ea6de",
+      "version": "20260403110000"
+    },
+    {
+      "name": "cleanup_duplicate_owner_only_policies",
+      "statement_bytes": 270,
+      "statement_count": 1,
+      "statement_md5": "ec2209f32d6df4cd3e39d4c62e67ac70",
+      "version": "20260403113000"
+    },
+    {
+      "name": "20260404103000_projects_soft_delete_alignment",
+      "statement_bytes": 29788,
+      "statement_count": 1,
+      "statement_md5": "78fde6eb9983cc2058e91f75d8d379ee",
+      "version": "20260404062520"
+    },
+    {
+      "name": "projects_soft_delete_alignment",
+      "statement_bytes": 270,
+      "statement_count": 1,
+      "statement_md5": "f1bc00785b1978c17945cbef04bae3e1",
+      "version": "20260404103000"
+    },
+    {
+      "name": "project_soft_delete_rpc",
+      "statement_bytes": 1061,
+      "statement_count": 1,
+      "statement_md5": "47fb780fd951639939514ab16a0d55c4",
+      "version": "20260406070222"
+    },
+    {
+      "name": "project_soft_delete_rpc_harden_owner_mismatch",
+      "statement_bytes": 973,
+      "statement_count": 1,
+      "statement_md5": "96ba7c2dfcfc37e065bfc6a6cb533808",
+      "version": "20260406071509"
+    },
+    {
+      "name": "project_soft_delete_rpc",
+      "statement_bytes": 270,
+      "statement_count": 1,
+      "statement_md5": "3eb653a62d56d40d551002aa2ceb4c26",
+      "version": "20260406143000"
+    },
+    {
+      "name": "project_soft_delete_children_consistency",
+      "statement_bytes": 4718,
+      "statement_count": 1,
+      "statement_md5": "c034e8a4743f33f6b98e4b1c452c56c4",
+      "version": "20260408050338"
+    },
+    {
+      "name": "connection_endpoint_tombstone_hardening",
+      "statement_bytes": 1353,
+      "statement_count": 1,
+      "statement_md5": "3105b204491f877943179da2e6d700fa",
+      "version": "20260411084529"
+    },
+    {
+      "name": "connection_endpoint_tombstone_hardening",
+      "statement_bytes": 270,
+      "statement_count": 1,
+      "statement_md5": "6ea04c5df998c8a202c132239202b709",
+      "version": "20260411141000"
+    },
+    {
+      "name": "widget_backend_foundation",
+      "statement_bytes": 270,
+      "statement_count": 1,
+      "statement_md5": "5e0810653e4e95f4a8a913cdc3ad79d3",
+      "version": "20260412143000"
+    },
+    {
+      "name": "widget_backend_foundation",
+      "statement_bytes": 10847,
+      "statement_count": 1,
+      "statement_md5": "b6152e10fe4ed4c61e84a3a638e5a2cd",
+      "version": "20260413020054"
+    },
+    {
+      "name": "widget_notify_webhook_hmac",
+      "statement_bytes": 2379,
+      "statement_count": 1,
+      "statement_md5": "081ef928a3bf0671c8c3bbb759436590",
+      "version": "20260413020931"
+    },
+    {
+      "name": "widget_notify_webhook_hmac",
+      "statement_bytes": 270,
+      "statement_count": 1,
+      "statement_md5": "a5f4fb0004680a1d56697604b0c52ca6",
+      "version": "20260413102000"
+    },
+    {
+      "name": "widget_notify_hmac_replay_fix",
+      "statement_bytes": 1893,
+      "statement_count": 2,
+      "statement_md5": "e4aea47daac5689fd4f1442109b96c2d",
+      "version": "20260413113000"
+    },
+    {
+      "name": "widget_notify_secret_normalization",
+      "statement_bytes": 1939,
+      "statement_count": 2,
+      "statement_md5": "d005ee69e11d231e21c6660dad7da3c7",
+      "version": "20260413120000"
+    },
+    {
+      "name": "widget_notify_limits_backfill",
+      "statement_bytes": 1004,
+      "statement_count": 1,
+      "statement_md5": "142bf26518613ec996b988886e2541ca",
+      "version": "20260413121000"
+    },
+    {
+      "name": "fix_projects_rls_soft_delete",
+      "statement_bytes": 270,
+      "statement_count": 1,
+      "statement_md5": "909e256f3871f49792db4d98b85c9aac",
+      "version": "20260414000000"
+    },
+    {
+      "name": "drop_redundant_tasks_connections_permissive_policies",
+      "statement_bytes": 270,
+      "statement_count": 1,
+      "statement_md5": "c778568eea13875e6d1da6e1d83bccd4",
+      "version": "20260416000000"
+    },
+    {
+      "name": "add_covering_indexes_for_unindexed_foreign_keys",
+      "statement_bytes": 270,
+      "statement_count": 1,
+      "statement_md5": "2ccaf6e6f30c28b43fadc6be0c0d709b",
+      "version": "20260416000100"
+    },
+    {
+      "name": "pin_security_definer_search_path",
+      "statement_bytes": 270,
+      "statement_count": 1,
+      "statement_md5": "84c0d35b80e009ee3fc1a6dd8c791ce3",
+      "version": "20260416000200"
+    },
+    {
+      "name": "cleanup_logs_and_atomic_routine_completion",
+      "statement_bytes": 4119,
+      "statement_count": 24,
+      "statement_md5": "aa1f487a6ac32f6cea74bc0d136fd49b",
+      "version": "20260416094500"
+    },
+    {
+      "name": "widget_capabilities_rules_backfill",
+      "statement_bytes": 270,
+      "statement_count": 1,
+      "statement_md5": "45e807e2d6c9ca27000a7e18bb1bddf9",
+      "version": "20260416163000"
+    },
+    {
+      "name": "widget_token_hash_and_notify_scope",
+      "statement_bytes": 270,
+      "statement_count": 1,
+      "statement_md5": "8374cf9a194e6d7b52063a52e2331b3f",
+      "version": "20260418032000"
+    },
+    {
+      "name": "widget_platform_android_only",
+      "statement_bytes": 270,
+      "statement_count": 1,
+      "statement_md5": "90044f27aa96b0edde284ea4a2754b47",
+      "version": "20260420154000"
+    },
+    {
+      "name": "widget_notify_webhook_timeout_and_trim_payload",
+      "statement_bytes": 4823,
+      "statement_count": 1,
+      "statement_md5": "565ac763e1999b68e54cfbecfdb6f934",
+      "version": "20260421054140"
+    },
+    {
+      "name": "widget_notify_webhook_projects_payload_fix",
+      "statement_bytes": 3996,
+      "statement_count": 1,
+      "statement_md5": "e9bf73771d274c5fbbe5dc96538212cf",
+      "version": "20260421054223"
+    },
+    {
+      "name": "widget_notify_webhook_if_elsif_fix",
+      "statement_bytes": 4619,
+      "statement_count": 1,
+      "statement_md5": "4b263fbd35a78a8842408387c24aee4e",
+      "version": "20260421054415"
+    },
+    {
+      "name": "widget_summary_rpc",
+      "statement_bytes": 12252,
+      "statement_count": 8,
+      "statement_md5": "3c2a3f34fc6b229d47e4ec9f6c9b03f7",
+      "version": "20260422073000"
+    },
+    {
+      "name": "batch_tombstone_rpc_deleted_at",
+      "statement_bytes": 270,
+      "statement_count": 1,
+      "statement_md5": "f9037a0ba1f251d1036728ba7e7429bf",
+      "version": "20260423013500"
+    },
+    {
+      "name": "widget_summary_wave1_black_box_watermark",
+      "statement_bytes": 3499,
+      "statement_count": 1,
+      "statement_md5": "a0f75de73ea5e32bc4f13c0e0dcbc00e",
+      "version": "20260423041041"
+    },
+    {
+      "name": "widget_summary_wave1_unread_count",
+      "statement_bytes": 3894,
+      "statement_count": 1,
+      "statement_md5": "d5a984de1b563c032299411dff170a48",
+      "version": "20260423045825"
+    },
+    {
+      "name": "widget_summary_wave1_black_box_watermark",
+      "statement_bytes": 3493,
+      "statement_count": 4,
+      "statement_md5": "c313f7f14e72e71f786060f2cf1d83b7",
+      "version": "20260423153000"
+    },
+    {
+      "name": "user_preferences_backup_proof",
+      "statement_bytes": 815,
+      "statement_count": 1,
+      "statement_md5": "d613c04e953c61b6d8b1b84a6b3b8729",
+      "version": "20260423165810"
+    },
+    {
+      "name": "widget_summary_wave1_unread_count",
+      "statement_bytes": 3888,
+      "statement_count": 4,
+      "statement_md5": "e7c9299327f89475832b993c0bd3a4dd",
+      "version": "20260423170000"
+    },
+    {
+      "name": "trash_retention_tombstone_cleanup",
+      "statement_bytes": 270,
+      "statement_count": 1,
+      "statement_md5": "ed761b46be58922430563b0d9e8750b4",
+      "version": "20260423193000"
+    },
+    {
+      "name": "user_preferences_backup_proof",
+      "statement_bytes": 270,
+      "statement_count": 1,
+      "statement_md5": "4b2123469b54093d280e739815eb42e7",
+      "version": "20260423233000"
+    },
+    {
+      "name": "widget_gate_read_cooldown",
+      "statement_bytes": 4256,
+      "statement_count": 4,
+      "statement_md5": "4654aa40099c3175fc449501a7e42963",
+      "version": "20260424143000"
+    },
+    {
+      "name": "widget_gate_read_alignment",
+      "statement_bytes": 3963,
+      "statement_count": 4,
+      "statement_md5": "f7cef9bcc41c3c5d0442e7f6b075127b",
+      "version": "20260426110000"
+    },
+    {
+      "name": "reconcile_remote_migration_drift",
+      "statement_bytes": 7797,
+      "statement_count": 26,
+      "statement_md5": "4de37f6514148adb158b6f9807f8b563",
+      "version": "20260427163000"
+    },
+    {
+      "name": "security_hardening_compat",
+      "statement_bytes": 2039,
+      "statement_count": 25,
+      "statement_md5": "be9b2ba59c8106320f15865ac540f3f7",
+      "version": "20260427170000"
+    },
+    {
+      "name": "tasks_parking_meta_hot_index",
+      "statement_bytes": 199,
+      "statement_count": 1,
+      "statement_md5": "8540bb9a311c9bac17b0b9e9cd9597ee",
+      "version": "20260427171000"
+    },
+    {
+      "name": "external_source_links",
+      "statement_bytes": 3659,
+      "statement_count": 16,
+      "statement_md5": "59488b62a079edfbeacb62c662299341",
+      "version": "20260428043000"
+    },
+    {
+      "name": "external_source_links_tighter_rls",
+      "statement_bytes": 1208,
+      "statement_count": 4,
+      "statement_md5": "fc003ab3770dbca748da718891770857",
+      "version": "20260428060000"
+    },
+    {
+      "name": "add_task_completed_at",
+      "statement_bytes": 1881,
+      "statement_count": 9,
+      "statement_md5": "b37cb3948f81301b4392f153834560b2",
+      "version": "20260428083000"
+    },
+    {
+      "name": "sync_write_protection_rpcs",
+      "statement_bytes": 23910,
+      "statement_count": 24,
+      "statement_md5": "b26f3849e0c6212a89ce775acc18dfdd",
+      "version": "20260429080000"
+    },
+    {
+      "name": "sync_rpc_project_and_delete_coverage",
+      "statement_bytes": 17456,
+      "statement_count": 11,
+      "statement_md5": "4e447d24f1804958ae7a0f38e4967034",
+      "version": "20260430100000"
+    },
+    {
+      "name": "blackbox_content_loss_guard",
+      "statement_bytes": 1688,
+      "statement_count": 5,
+      "statement_md5": "5c93183e3f2522903309daaf0daf9454",
+      "version": "20260430114000"
+    },
+    {
+      "name": "widget_gate_read_cooldown_restore",
+      "statement_bytes": 4701,
+      "statement_count": 4,
+      "statement_md5": "d519571384b00c020b256f7d47f3717d",
+      "version": "20260501143000"
+    },
+    {
+      "name": "sync_rpc_lww_upsert_semantics",
+      "statement_bytes": 25966,
+      "statement_count": 1,
+      "statement_md5": "005ece698f7261b39d69d5717675da7a",
+      "version": "20260510023348"
+    },
+    {
+      "name": "sync_rpc_server_timestamps_for_non_task_entities",
+      "statement_bytes": 24500,
+      "statement_count": 1,
+      "statement_md5": "57874e0b556238b482192a6a70be35e8",
+      "version": "20260512035145"
+    },
+    {
+      "name": "fix_sync_rpc_non_task_apply_typos",
+      "statement_bytes": 13843,
+      "statement_count": 1,
+      "statement_md5": "461db4e51c19a1ddc4c3112bafd9e7c6",
+      "version": "20260512035416"
+    },
+    {
+      "name": "prevent_project_blackbox_resurrection",
+      "statement_bytes": 1074,
+      "statement_count": 1,
+      "statement_md5": "60c93d92e1e8d76785ec9a6c9c71c38f",
+      "version": "20260512035436"
+    },
+    {
+      "name": "sync_rpc_lww_restore",
+      "statement_bytes": 28480,
+      "statement_count": 1,
+      "statement_md5": "9c6cb7ca986308e016451914f2b49f35",
+      "version": "20260513141838"
+    },
+    {
+      "name": "sync_protocol_probe_authenticated_select",
+      "statement_bytes": 66,
+      "statement_count": 1,
+      "statement_md5": "8fa3d1ff583e28e8c94058f24db4396e",
+      "version": "20260513171252"
+    },
+    {
+      "name": "batch_upsert_tasks_stale_write_protection",
+      "statement_bytes": 9041,
+      "statement_count": 1,
+      "statement_md5": "67d954a901cfe8991bc22675f8131fb4",
+      "version": "20260518153447"
+    },
+    {
+      "name": "sync_rpc_stale_write_protection",
+      "statement_bytes": 38678,
+      "statement_count": 1,
+      "statement_md5": "f7c30ea76189259d0795f2308b183850",
+      "version": "20260518153620"
+    },
+    {
+      "name": "fix_sync_upsert_project_stale_guard_variables",
+      "statement_bytes": 7145,
+      "statement_count": 1,
+      "statement_md5": "6bd446622ae9dc5cab0cfcaaedc5dbed",
+      "version": "20260518153726"
+    },
+    {
+      "name": "external_source_links_stale_write_protection",
+      "statement_bytes": 1305,
+      "statement_count": 1,
+      "statement_md5": "a210b40e334a52116f05870f8c3790b7",
+      "version": "20260518163812"
+    },
+    {
+      "name": "sync_rpc_security_reconciliation",
+      "statement_bytes": 956,
+      "statement_count": 1,
+      "statement_md5": "1d10a24ba8dfa628eb514b7ffbca6e7b",
+      "version": "20260519033038"
+    },
+    {
+      "name": "widget_gate_read_cooldown_reassert",
+      "statement_bytes": 4739,
+      "statement_count": 4,
+      "statement_md5": "5513d769b98439ad9171ccd691a86077",
+      "version": "20260522141000"
+    },
+    {
+      "name": "optimize_parked_tasks_delta",
+      "statement_bytes": 374,
+      "statement_count": 1,
+      "statement_md5": "855a1576e8f6c216df4b9df87d8b3d54",
+      "version": "20260525045715"
+    },
+    {
+      "name": "batch_upsert_tasks_content_presence_guard",
+      "statement_bytes": 6431,
+      "statement_count": 5,
+      "statement_md5": "730905b122bea4790d05bd74916214f9",
+      "version": "20260527110000"
+    },
+    {
+      "name": "sync_upsert_task_missing_timestamp_guard",
+      "statement_bytes": 6019,
+      "statement_count": 1,
+      "statement_md5": "5baad245c87946d0daa4fcda95898908",
+      "version": "20260531064621"
+    },
+    {
+      "name": "task_change_audit_forensics",
+      "statement_bytes": 2966,
+      "statement_count": 1,
+      "statement_md5": "f8ebcc08014e9aa2b7e70a025390fd2a",
+      "version": "20260531065823"
+    },
+    {
+      "name": "database_hardening_dr_controls",
+      "statement_bytes": 40710,
+      "statement_count": 1,
+      "statement_md5": "3ef9cc65a241163548e6153c35521903",
+      "version": "20260531082249"
+    },
+    {
+      "name": "advisor_followup_rls_and_function_exposure",
+      "statement_bytes": 3219,
+      "statement_count": 1,
+      "statement_md5": "dcda9d6e0e0669a31d5cee0fb31e5ba7",
+      "version": "20260531082523"
+    },
+    {
+      "name": "advisor_followup_index_cleanup",
+      "statement_bytes": 79,
+      "statement_count": 1,
+      "statement_md5": "5b43fe63cab3698649878f794514d90b",
+      "version": "20260531082821"
+    },
+    {
+      "name": "quarantine_digest_and_audit_origin_hardening",
+      "statement_bytes": 5067,
+      "statement_count": 1,
+      "statement_md5": "673f37cbaef526aa227193259a17ad86",
+      "version": "20260531084259"
+    },
+    {
+      "name": "quarantine_missing_timestamp_capture",
+      "statement_bytes": 12100,
+      "statement_count": 1,
+      "statement_md5": "40dd9c573a9387d3bba0a22cf4cdc503",
+      "version": "20260531085402"
+    },
+    {
+      "name": "black_box_completed_at",
+      "statement_bytes": 9760,
+      "statement_count": 1,
+      "statement_md5": "d4bfe81aa23b15fafeafc28dde2b2d69",
+      "version": "20260603062922"
+    },
+    {
+      "name": "black_box_completed_at",
+      "statement_bytes": 8961,
+      "statement_count": 1,
+      "statement_md5": "9dc1d21b7a1fecbc619d4ad058571bcc",
+      "version": "20260603120000"
+    },
+    {
+      "name": "task_attention_meta",
+      "statement_bytes": 10649,
+      "statement_count": 2,
+      "statement_md5": "a7cdb7d70a8a72d0a05876bf2b40a231",
+      "version": "20260605062000"
+    },
+    {
+      "name": "security_sync_followup",
+      "statement_bytes": 227,
+      "statement_count": 3,
+      "statement_md5": "08049221f4ebee53584e8961ef939c65",
+      "version": "20260606050000"
+    },
+    {
+      "name": "security_upsert_task_stale_result",
+      "statement_bytes": 13418,
+      "statement_count": 1,
+      "statement_md5": "bfd9dc4412967e7c3489c09aec262542",
+      "version": "20260606051000"
+    },
+    {
+      "name": "security_transcription_quota_and_cleanup_hardening",
+      "statement_bytes": 2373,
+      "statement_count": 1,
+      "statement_md5": "969f71a75ee9502e2cc012e2f2fed972",
+      "version": "20260606052000"
+    },
+    {
+      "name": "attachment_scan_rescan_lifecycle_hardening",
+      "statement_bytes": 207,
+      "statement_count": 2,
+      "statement_md5": "dfd3855ba07315909066a25d6fb8a66c",
+      "version": "20260714033000"
+    },
+    {
+      "name": "restore_attachment_scan_prerequisites",
+      "statement_bytes": 9364,
+      "statement_count": 1,
+      "statement_md5": "8252aa79dd33bb3854c00242b3925e0a",
+      "version": "20261110040000"
+    },
+    {
+      "name": "sync_command_capability_probe",
+      "statement_bytes": 1502,
+      "statement_count": 1,
+      "statement_md5": "1cc2577cc3448e1ec3f8eb60e7194604",
+      "version": "20261114030125"
+    },
+    {
+      "name": "sync_offline_command_ingest_pull",
+      "statement_bytes": 10087,
+      "statement_count": 1,
+      "statement_md5": "0b227f997ff42f943d368e3be4f53bd4",
+      "version": "20261114030454"
+    },
+    {
+      "name": "sync_offline_command_field_lww_projection",
+      "statement_bytes": 6697,
+      "statement_count": 1,
+      "statement_md5": "2ee41f783e618adf8989a3104be7a789",
+      "version": "20261114030701"
+    },
+    {
+      "name": "sync_offline_command_domain_apply",
+      "statement_bytes": 5845,
+      "statement_count": 1,
+      "statement_md5": "2ff6cc58e1efef06a1cf503cec668cd4",
+      "version": "20261114030826"
+    },
+    {
+      "name": "sync_offline_command_projection_ambiguity_fix",
+      "statement_bytes": 3399,
+      "statement_count": 1,
+      "statement_md5": "de446b1c467e63e88739e03e57878c1d",
+      "version": "20261114032449"
+    },
+    {
+      "name": "sync_offline_command_domain_apply_ambiguity_fix",
+      "statement_bytes": 4721,
+      "statement_count": 1,
+      "statement_md5": "20d0d06974d8544d463c82af64c42cc9",
+      "version": "20261114032615"
+    },
+    {
+      "name": "sync_offline_command_domain_apply_nested_payload_fix",
+      "statement_bytes": 5145,
+      "statement_count": 1,
+      "statement_md5": "477a0886925b4f79ce80feb74c009375",
+      "version": "20261114033537"
+    },
+    {
+      "name": "sync_offline_command_domain_apply_ack",
+      "statement_bytes": 9754,
+      "statement_count": 1,
+      "statement_md5": "67355407fd53ce62890b93f823536167",
+      "version": "20261114094736"
+    },
+    {
+      "name": "sync_offline_command_exact_allowlist",
+      "statement_bytes": 8468,
+      "statement_count": 1,
+      "statement_md5": "cd17df1c814c21b6465bba06741e30b0",
+      "version": "20261114123814"
+    },
+    {
+      "name": "sync_offline_command_projection_index_cleanup",
+      "statement_bytes": 230,
+      "statement_count": 1,
+      "statement_md5": "d62408294a80b666352450fd9774ca36",
+      "version": "20261114153135"
+    },
+    {
+      "name": "sync_offline_command_final_domain_apply_fence",
+      "statement_bytes": 11420,
+      "statement_count": 1,
+      "statement_md5": "07711d0122e8153a0485fe545520b657",
+      "version": "20261115165939"
+    },
+    {
+      "name": "widget_focus_action_durable_receipt",
+      "statement_bytes": 17454,
+      "statement_count": 13,
+      "statement_md5": "9bd18238f78b4db3c03b5f4eb396d199",
+      "version": "20261121060000"
+    },
+    {
+      "name": "widget_focus_action_durable_receipt",
+      "statement_bytes": 13531,
+      "statement_count": 1,
+      "statement_md5": "e0c9978f1572be8233c4332e457a8720",
+      "version": "20261122053816"
+    },
+    {
+      "name": "widget_focus_action_durable_receipt_exact_repair",
+      "statement_bytes": 17478,
+      "statement_count": 1,
+      "statement_md5": "f66c57412ae3917731ecbf767bb327f1",
+      "version": "20261122053936"
+    },
+    {
+      "name": "non_destructive_security_definer_read_rpc_invoker",
+      "statement_bytes": 1195,
+      "statement_count": 1,
+      "statement_md5": "4090fa76d162c345485590cd7d06a480",
+      "version": "20261123024603"
+    },
+    {
+      "name": "restore_sync_increment_routine_completion",
+      "statement_bytes": 12224,
+      "statement_count": 1,
+      "statement_md5": "dff80e6d3da33214194e28088056abc8",
+      "version": "20261123115247"
+    },
+    {
+      "name": "project_delta_keyset_covering_indexes",
+      "statement_bytes": 2415,
+      "statement_count": 1,
+      "statement_md5": "ba12feb4a016b5137a4fc2e440997064",
+      "version": "20261124023512"
+    },
+    {
+      "name": "widget_active_lookup_indexes",
+      "statement_bytes": 336,
+      "statement_count": 1,
+      "statement_md5": "0bc041cea19b4d6334317d7043d82187",
+      "version": "20261124023525"
+    },
+    {
+      "name": "personal_retention_cleanup_indexes",
+      "statement_bytes": 410,
+      "statement_count": 1,
+      "statement_md5": "3a893432b45983e6e66aaba362d8e4a8",
+      "version": "20261124023536"
+    },
+    {
+      "name": "dr_maintenance_cleanup_indexes",
+      "statement_bytes": 329,
+      "statement_count": 1,
+      "statement_md5": "c6d7d787dc52995034210779e240ac18",
+      "version": "20261124023547"
+    },
+    {
+      "name": "non_destructive_read_rpc_invoker_batch_1",
+      "statement_bytes": 615,
+      "statement_count": 1,
+      "statement_md5": "196191950b8cfc65840a5ed36f679f20",
+      "version": "20261124030023"
+    },
+    {
+      "name": "legacy_mutation_rpc_authenticated_retirement_apply",
+      "statement_bytes": 1839,
+      "statement_count": 1,
+      "statement_md5": "c9946e00081223fd7a333ce0320984d1",
+      "version": "20261124030245"
+    },
+    {
+      "name": "legacy_admin_tombstone_rpc_authenticated_retirement_apply",
+      "statement_bytes": 695,
+      "statement_count": 1,
+      "statement_md5": "9feab690e12091e5d73250fffe91100f",
+      "version": "20261124030332"
+    },
+    {
+      "name": "legacy_service_role_mutation_helper_retirement_apply",
+      "statement_bytes": 540,
+      "statement_count": 1,
+      "statement_md5": "210550ae0ee31af11f450b3d8cab5991",
+      "version": "20261124030344"
+    },
+    {
+      "name": "legacy_full_project_aggregate_authenticated_retirement_apply",
+      "statement_bytes": 473,
+      "statement_count": 1,
+      "statement_md5": "b3587cb4dc1bebc4bef6e3605c3f2d5c",
+      "version": "20261124030357"
+    },
+    {
+      "name": "internal_project_delete_helper_retirement_apply",
+      "statement_bytes": 282,
+      "statement_count": 1,
+      "statement_md5": "047946fd96d62f90547cff4eed8ca779",
+      "version": "20261124030518"
+    },
+    {
+      "name": "concurrent_index_additions_transactional_backfill",
+      "statement_bytes": 1021,
+      "statement_count": 1,
+      "statement_md5": "1225b7b355330fed1b9ec375d3271973",
+      "version": "20261124030751"
+    },
+    {
+      "name": "legacy_index_redundancy_retirement_apply",
+      "statement_bytes": 623,
+      "statement_count": 1,
+      "statement_md5": "f673294d90adabcae4da988b9ec29bb2",
+      "version": "20261124030832"
+    },
+    {
+      "name": "restore_focus_sync_wrappers_and_active_view_acl",
+      "statement_bytes": 5562,
+      "statement_count": 1,
+      "statement_md5": "2610725b67c2ab33091c6baa044a109f",
+      "version": "20261124032457"
+    },
+    {
+      "name": "restore_focus_sync_business_guards",
+      "statement_bytes": 12610,
+      "statement_count": 1,
+      "statement_md5": "53466ba173c1843f87a17ae188eb5780",
+      "version": "20261124032617"
+    },
+    {
+      "name": "restore_user_preferences_sync_business_guard",
+      "statement_bytes": 7628,
+      "statement_count": 1,
+      "statement_md5": "47a7fadff20d538d404cc0a4f4676c2a",
+      "version": "20261124032726"
+    },
+    {
+      "name": "black_box_keyset_covering_index_transactional",
+      "statement_bytes": 356,
+      "statement_count": 1,
+      "statement_md5": "97a52f169234e8d30b4ac9e34de17127",
+      "version": "20261124033209"
+    },
+    {
+      "name": "external_source_link_operation_identity_convergence",
+      "statement_bytes": 2753,
+      "statement_count": 1,
+      "statement_md5": "6d62ea871811b82c6529fd1134f3586a",
+      "version": "20261124034105"
+    },
+    {
+      "name": "attachment_cleanup_outbox_convergence",
+      "statement_bytes": 7887,
+      "statement_count": 1,
+      "statement_md5": "39d467e9f3ab33e26adc4fe996f37cd3",
+      "version": "20261124034216"
+    },
+    {
+      "name": "widget_black_box_action_receipt_convergence",
+      "statement_bytes": 6203,
+      "statement_count": 1,
+      "statement_md5": "8c79633efb7b2dba08d04dfc155d3440",
+      "version": "20261124034228"
+    },
+    {
+      "name": "external_source_links_update_owner_guard_convergence",
+      "statement_bytes": 9,
+      "statement_count": 1,
+      "statement_md5": "ccb5b4481bced39454dca6d845601d54",
+      "version": "20261124034417"
+    },
+    {
+      "name": "external_source_links_operation_column_convergence",
+      "statement_bytes": 9,
+      "statement_count": 1,
+      "statement_md5": "ccb5b4481bced39454dca6d845601d54",
+      "version": "20261124034443"
+    },
+    {
+      "name": "widget_legacy_retired_primary_keys_convergence",
+      "statement_bytes": 903,
+      "statement_count": 1,
+      "statement_md5": "7e07bd2397a3d7d482867ee9081d564b",
+      "version": "20261124034615"
+    },
+    {
+      "name": "entity_uuid_defaults_and_user_preferences_identity_convergence",
+      "statement_bytes": 1119,
+      "statement_count": 1,
+      "statement_md5": "075d05c9ab7f2ad86e212d422c77e403",
+      "version": "20261124034742"
+    },
+    {
+      "name": "internal_auxiliary_table_acl_convergence",
+      "statement_bytes": 1552,
+      "statement_count": 1,
+      "statement_md5": "835f105354fe33ee443a4b8da1de56c1",
+      "version": "20261124035042"
+    },
+    {
+      "name": "attachment_internal_table_privilege_separation",
+      "statement_bytes": 9,
+      "statement_count": 1,
+      "statement_md5": "ccb5b4481bced39454dca6d845601d54",
+      "version": "20261124035145"
+    },
+    {
+      "name": "keyset_index_and_required_identity_convergence",
+      "statement_bytes": 1429,
+      "statement_count": 1,
+      "statement_md5": "a23d774d9ebf7515912fc1fd4da62b98",
+      "version": "20261124035323"
+    },
+    {
+      "name": "sync_delete_tasks_purge_rowtype_repair",
+      "statement_bytes": 983,
+      "statement_count": 1,
+      "statement_md5": "1d549fe773b9ab39ac8eb573ce7d78d8",
+      "version": "20261124035458"
+    },
+    {
+      "name": "widget_operational_retention_function_and_cron",
+      "statement_bytes": 3002,
+      "statement_count": 1,
+      "statement_md5": "da1cdba6ce69741284a732b95005b56e",
+      "version": "20261124035626"
+    },
+    {
+      "name": "routine_tasks_keyset_index_source_record",
+      "statement_bytes": 9,
+      "statement_count": 1,
+      "statement_md5": "ccb5b4481bced39454dca6d845601d54",
+      "version": "20261124035710"
+    },
+    {
+      "name": "tasks_created_at_keyset_source_record",
+      "statement_bytes": 9,
+      "statement_count": 1,
+      "statement_md5": "ccb5b4481bced39454dca6d845601d54",
+      "version": "20261124035723"
+    },
+    {
+      "name": "projects_owner_updated_id_keyset_source_record",
+      "statement_bytes": 9,
+      "statement_count": 1,
+      "statement_md5": "ccb5b4481bced39454dca6d845601d54",
+      "version": "20261124035733"
+    },
+    {
+      "name": "rls_helper_execute_privilege_convergence",
+      "statement_bytes": 403,
+      "statement_count": 1,
+      "statement_md5": "7df8dd876e133f693242f88fb45b897d",
+      "version": "20261124040010"
+    },
+    {
+      "name": "destructive_helper_service_role_contract_convergence",
+      "statement_bytes": 689,
+      "statement_count": 1,
+      "statement_md5": "d44870311753c2756523e582cff7f49c",
+      "version": "20261124040138"
+    },
+    {
+      "name": "sync_upsert_task_explainability_helper",
+      "statement_bytes": 5185,
+      "statement_count": 1,
+      "statement_md5": "f406b42c28fb56015d0bddf1fa94980b",
+      "version": "20261124040405"
+    },
+    {
+      "name": "sync_upsert_task_write_intent_guard_apply",
+      "statement_bytes": 4075,
+      "statement_count": 1,
+      "statement_md5": "085dc19a6a6adfd8c7830bc13dd99918",
+      "version": "20261124040517"
+    },
+    {
+      "name": "sync_upsert_task_acl_repair",
+      "statement_bytes": 322,
+      "statement_count": 1,
+      "statement_md5": "eac44b72aaa89ff6e38dff7d0f5c0967",
+      "version": "20261124040544"
+    },
+    {
+      "name": "sync_rpc_single_device_canary",
+      "statement_bytes": 4983,
+      "statement_count": 1,
+      "statement_md5": "5782ccd524c7ca01dc8ec933a557e0da",
+      "version": "20261124091012"
+    },
+    {
+      "name": "rollback_sync_rpc_canary_until_client_release",
+      "statement_bytes": 1561,
+      "statement_count": 1,
+      "statement_md5": "09e5890f43d3b007942d49b4cdc292e6",
+      "version": "20261124095737"
+    },
+    {
+      "name": "restore_project_head_keyset_rpc",
+      "statement_bytes": 3841,
+      "statement_count": 1,
+      "statement_md5": "c1a1adf0a699d87cae605c47670d726d",
+      "version": "20261127081154"
+    },
+    {
+      "name": "atomic_focus_routine_owner_upsert_20261128090000",
+      "statement_bytes": 5567,
+      "statement_count": 1,
+      "statement_md5": "c8f0e074536c369dfb42b9983f9751f0",
+      "version": "20261128153245"
+    },
+    {
+      "name": "offline_command_receipt_identity_20261128100000",
+      "statement_bytes": 12790,
+      "statement_count": 1,
+      "statement_md5": "a62ed3ccc9e079684c64857b833ec6b2",
+      "version": "20261128154611"
+    },
+    {
+      "name": "sync_upsert_connection_stale_fail_closed_20261128170000",
+      "statement_bytes": 2268,
+      "statement_count": 1,
+      "statement_md5": "33165601f1e54a0c9afd8e373c04ebf4",
+      "version": "20261128155847"
+    },
+    {
+      "name": "attachment_storage_generation_paths_20261129",
+      "statement_bytes": 5079,
+      "statement_count": 1,
+      "statement_md5": "6a763bd5fa3fd74a2c8a1ed9c7d11e2f",
+      "version": "20261128185509"
+    },
+    {
+      "name": "attachment_purge_extension_regex_fix_20261129",
+      "statement_bytes": 5074,
+      "statement_count": 1,
+      "statement_md5": "0d86f74ee46b0a99e35ef896ee8fa8b7",
+      "version": "20261128210231"
+    },
+    {
+      "name": "attachment_object_retirement_protocol",
+      "statement_bytes": 24383,
+      "statement_count": 37,
+      "statement_md5": "d2498fd29d2bda3a92678fe8ac31722a",
+      "version": "20261129130000"
+    },
+    {
+      "name": "sync_upsert_blackbox_entry_owner_conflict_fence",
+      "statement_bytes": 2465,
+      "statement_count": 1,
+      "statement_md5": "1f71c0575e0284eec88e96adaf9168bd",
+      "version": "20261130141823"
+    },
+    {
+      "name": "updated_at_trigger_deduplication",
+      "statement_bytes": 4495,
+      "statement_count": 1,
+      "statement_md5": "94bc0ad17e4fcb8be6c1c4d061e3a6cd",
+      "version": "20261130141902"
+    },
+    {
+      "name": "sync_upsert_blackbox_stale_noop",
+      "statement_bytes": 3048,
+      "statement_count": 1,
+      "statement_md5": "d43853b40c7997e0633be71663a8bce6",
+      "version": "20261130141957"
+    },
+    {
+      "name": "sync_upsert_project_stale_noop",
+      "statement_bytes": 5435,
+      "statement_count": 1,
+      "statement_md5": "e1e2965b52aa4d9811150dc3bdc215f9",
+      "version": "20261130142027"
+    },
+    {
+      "name": "widget_user_foreign_key_indexes",
+      "statement_bytes": 6886,
+      "statement_count": 1,
+      "statement_md5": "d5c3e7236dd68849e6f48be48314146e",
+      "version": "20261130142104"
+    },
+    {
+      "name": "revoke_direct_task_project_delete",
+      "statement_bytes": 608,
+      "statement_count": 1,
+      "statement_md5": "385a34847e04a74d627648f3c015dabf",
+      "version": "20261130142141"
+    },
+    {
+      "name": "sync_delete_tasks_require_baseline",
+      "statement_bytes": 8818,
+      "statement_count": 1,
+      "statement_md5": "610a3b29c241de447d59b38eb19348d5",
+      "version": "20261130142206"
+    },
+    {
+      "name": "core_table_authenticated_privilege_convergence",
+      "statement_bytes": 702,
+      "statement_count": 1,
+      "statement_md5": "eb4f42a33e5b3cfdefd355b7686db0ba",
+      "version": "20261130142250"
+    },
+    {
+      "name": "bounded_soft_delete_connections_cleanup",
+      "statement_bytes": 1913,
+      "statement_count": 1,
+      "statement_md5": "2029a43b4fecb0e364f94020c24767a8",
+      "version": "20261130143735"
+    },
+    {
+      "name": "sync_rpc_replay_digest_convergence",
+      "statement_bytes": 7958,
+      "statement_count": 1,
+      "statement_md5": "72c0a775dbdc68048bfe3af71f54dd57",
+      "version": "20261130160000"
+    },
+    {
+      "name": "bounded_cleanup_old_logs_convergence",
+      "statement_bytes": 1261,
+      "statement_count": 1,
+      "statement_md5": "e3a48ee774ca2eb2ca9622ba784bcfd5",
+      "version": "20261130161000"
+    },
+    {
+      "name": "schedule_cleanup_attachments",
+      "statement_bytes": 2093,
+      "statement_count": 1,
+      "statement_md5": "f2cbd3dece0a42bd7c16579c19a52a7d",
+      "version": "20261130162000"
+    },
+    {
+      "name": "retire_legacy_attachment_mutation_service_role",
+      "statement_bytes": 2125,
+      "statement_count": 1,
+      "statement_md5": "e933461ee84bbbaabc51857f75290a82",
+      "version": "20261130163000"
+    },
+    {
+      "name": "durable_explicit_purge_outbox",
+      "statement_bytes": 5749,
+      "statement_count": 1,
+      "statement_md5": "5d0926a86599a40cce39fe3d79ba061a",
+      "version": "20261130164000"
+    },
+    {
+      "name": "attachment_cleanup_dead_letter",
+      "statement_bytes": 1808,
+      "statement_count": 1,
+      "statement_md5": "7187093170ba12a7d5ed1709f2ee950b",
+      "version": "20261130165000"
+    },
+    {
+      "name": "project_owner_rls_deleted_at_convergence",
+      "statement_bytes": 731,
+      "statement_count": 1,
+      "statement_md5": "a78b34265c5c2e7c451729ea7aa6c369",
+      "version": "20261130166000"
+    },
+    {
+      "name": "project_scoped_graph_fk_convergence",
+      "statement_bytes": 1921,
+      "statement_count": 1,
+      "statement_md5": "4134b2e9af373d7dd1b0096f83ffff64",
+      "version": "20261130167000"
+    },
+    {
+      "name": "widget_black_box_receipt_retention",
+      "statement_bytes": 2090,
+      "statement_count": 1,
+      "statement_md5": "c3a1ca5e55016cb8384e3a08f6c17b93",
+      "version": "20261130168000"
+    },
+    {
+      "name": "graph_integrity_and_delete_baseline",
+      "statement_bytes": 19553,
+      "statement_count": 1,
+      "statement_md5": "c9cf1020c3741dd80153c91fc54ce37e",
+      "version": "20261201060503"
+    },
+    {
+      "name": "sync_replay_identity_convergence",
+      "statement_bytes": 13622,
+      "statement_count": 1,
+      "statement_md5": "91c0a625da2ca823ce51e2b318204303",
+      "version": "20261201060519"
+    },
+    {
+      "name": "offline_command_retryable_domain_apply",
+      "statement_bytes": 31321,
+      "statement_count": 1,
+      "statement_md5": "7c9306135d6f85406df31b4b5e84b3ab",
+      "version": "20261201060534"
+    },
+    {
+      "name": "attachment_cleanup_recovery",
+      "statement_bytes": 6197,
+      "statement_count": 1,
+      "statement_md5": "91cdc0c86844621d87c7c9f3a24a0f1e",
+      "version": "20261201060549"
+    },
+    {
+      "name": "graph_reference_lookup_indexes",
+      "statement_bytes": 2408,
+      "statement_count": 1,
+      "statement_md5": "d0abc404e35a9d0d5004a233a35699d8",
+      "version": "20261201060603"
+    },
+    {
+      "name": "scheduled_maintenance_acl_convergence",
+      "statement_bytes": 1764,
+      "statement_count": 1,
+      "statement_md5": "bb2efc3cb6cdb3b50799d7756b1dcfe3",
+      "version": "20261201060618"
+    },
+    {
+      "name": "task_mutation_semantic_convergence",
+      "statement_bytes": 25753,
+      "statement_count": 1,
+      "statement_md5": "026c0ebe18a8ce587deab34f105aa646",
+      "version": "20261201060633"
+    },
+    {
+      "name": "connection_tombstone_insert_guard",
+      "statement_bytes": 13657,
+      "statement_count": 1,
+      "statement_md5": "9030466d72f699aa6c57425b4aedda62",
+      "version": "20261201060649"
+    },
+    {
+      "name": "bounded_maintenance_convergence",
+      "statement_bytes": 8402,
+      "statement_count": 1,
+      "statement_md5": "8aef36fbd2b5cb812512c40444f56d9e",
+      "version": "20261201060706"
+    },
+    {
+      "name": "active_project_connection_guard",
+      "statement_bytes": 5314,
+      "statement_count": 1,
+      "statement_md5": "e3400dcc7794b1714c1669f2725b5a5d",
+      "version": "20261201060721"
+    },
+    {
+      "name": "widget_notify_bounded_devices_rpc",
+      "statement_bytes": 4841,
+      "statement_count": 1,
+      "statement_md5": "e4f5f26c35caffe9895b4d57e4b5520c",
+      "version": "20261201060736"
+    },
+    {
+      "name": "trigger_helper_acl_convergence",
+      "statement_bytes": 5276,
+      "statement_count": 1,
+      "statement_md5": "cd323f6f3c85bbc04b661cb5ddb0d8ae",
+      "version": "20261201060753"
+    },
+    {
+      "name": "task_active_project_guard",
+      "statement_bytes": 4440,
+      "statement_count": 1,
+      "statement_md5": "db7dc3e0708b4a5f4e8e6af5e621b9d2",
+      "version": "20261201060808"
+    },
+    {
+      "name": "read_surface_acl_convergence",
+      "statement_bytes": 9186,
+      "statement_count": 1,
+      "statement_md5": "de1c95430cf816877d433bf493a57b0b",
+      "version": "20261201060824"
+    },
+    {
+      "name": "task_content_type_guard",
+      "statement_bytes": 5177,
+      "statement_count": 1,
+      "statement_md5": "30e6d295ef78e79f80147b8caf198a83",
+      "version": "20261201060839"
+    },
+    {
+      "name": "exact_duplicate_index_retirement",
+      "statement_bytes": 3609,
+      "statement_count": 1,
+      "statement_md5": "c05377b0a581e1ceaf8f377cce7f8d10",
+      "version": "20261201060855"
+    },
+    {
+      "name": "vault_helper_owner_only",
+      "statement_bytes": 2084,
+      "statement_count": 1,
+      "statement_md5": "1c54061680c39f10e1954b90db66e55d",
+      "version": "20261201060911"
+    },
+    {
+      "name": "blackbox_owner_lifecycle_policy",
+      "statement_bytes": 7790,
+      "statement_count": 1,
+      "statement_md5": "059a7af358e15164389a81819bb3f414",
+      "version": "20261201060926"
+    },
+    {
+      "name": "internal_rpc_acl_retirement",
+      "statement_bytes": 7778,
+      "statement_count": 1,
+      "statement_md5": "36c53cd9f614f2743b2e3fa9622afb96",
+      "version": "20261201060941"
+    },
+    {
+      "name": "cleanup_dispatch_correlation",
+      "statement_bytes": 4461,
+      "statement_count": 1,
+      "statement_md5": "39f7b998281349c5dc18a8040131e32d",
+      "version": "20261201060956"
+    },
+    {
+      "name": "cas_soft_delete_convergence",
+      "statement_bytes": 2247,
+      "statement_count": 1,
+      "statement_md5": "e46113d0cbf8633515b49b64f107c03f",
+      "version": "20261201061013"
+    },
+    {
+      "name": "routine_completion_event_identity_guard",
+      "statement_bytes": 7397,
+      "statement_count": 1,
+      "statement_md5": "ee37450094271b2851ba69b631f73817",
+      "version": "20261205045825"
+    },
+    {
+      "name": "offline_task_delete_domain_receipts",
+      "statement_bytes": 6413,
+      "statement_count": 1,
+      "statement_md5": "efbbd55f393f3df3983e1082351fdbf5",
+      "version": "20261207012745"
+    },
+    {
+      "name": "task_delete_replay_boundary",
+      "statement_bytes": 11056,
+      "statement_count": 1,
+      "statement_md5": "ad901eb893e2893db013448db3d9057c",
+      "version": "20261207013010"
+    },
+    {
+      "name": "task_structure_revision",
+      "statement_bytes": 3962,
+      "statement_count": 1,
+      "statement_md5": "e7d9c976d12e1a0edae6679b4ed32ef2",
+      "version": "20261207013055"
+    },
+    {
+      "name": "connection_identity_version",
+      "statement_bytes": 25480,
+      "statement_count": 1,
+      "statement_md5": "0f89da77a391721b26ee7942419ca542",
+      "version": "20261207013447"
+    },
+    {
+      "name": "task_structure_keep_children_manifest",
+      "statement_bytes": 66618,
+      "statement_count": 1,
+      "statement_md5": "d91bd9b8038952790c6c82bb88dfb211",
+      "version": "20261207014340"
+    },
+    {
+      "name": "task_structure_manifest_policy_initplan",
+      "statement_bytes": 6041,
+      "statement_count": 1,
+      "statement_md5": "e2c8a8ea405d5b8567565d15ef8719e0",
+      "version": "20261207024738"
+    },
+    {
+      "name": "20261208101500_trigger_execute_privilege_hardening",
+      "statement_bytes": 3080,
+      "statement_count": 1,
+      "statement_md5": "d1cee063a60073407a1fbdb1b342c503",
+      "version": "20261209174344"
+    },
+    {
+      "name": "20261207211500_attachment_thumbnail_object_evidence",
+      "statement_bytes": 6076,
+      "statement_count": 1,
+      "statement_md5": "78ed51d2e90741af3ef4f2436bc04cef",
+      "version": "20261209175430"
+    },
+    {
+      "name": "20261208120000_task_rpc_timestamp_outcome",
+      "statement_bytes": 6642,
+      "statement_count": 1,
+      "statement_md5": "cae4ba93acb6078c9dea14d549763a82",
+      "version": "20261209180414"
+    },
+    {
+      "name": "attachment_restore_durable_holds",
+      "statement_bytes": 35725,
+      "statement_count": 1,
+      "statement_md5": "8a1e4130045d2a6fb35f792379d411e4",
+      "version": "20261209180644"
+    },
+    {
+      "name": "attachment_thumbnail_object_evidence_exact_source_repair",
+      "statement_bytes": 6065,
+      "statement_count": 1,
+      "statement_md5": "2ed1b230ebedcaa720f9fb182dcec707",
+      "version": "20261209181547"
+    },
+    {
+      "name": "command_domain_task_write_intent_exact_source_apply",
+      "statement_bytes": 17529,
+      "statement_count": 1,
+      "statement_md5": "6b91bb227759370f4187bcdbe138bff4",
+      "version": "20261209183649"
+    },
+    {
+      "name": "external_source_links_lowercase_constraint_repair_20261210",
+      "statement_bytes": 3415,
+      "statement_count": 1,
+      "statement_md5": "72bb29d93ebe427bc2523dac61e3d887",
+      "version": "20261210014438"
+    },
+    {
+      "name": "connection_identity_pre_request_acl",
+      "statement_bytes": 204,
+      "statement_count": 1,
+      "statement_md5": "3b1e044edc0286d4690fd10c631f0ba2",
+      "version": "20261210235056"
+    },
+    {
+      "name": "connection_relation_kind",
+      "statement_bytes": 5474,
+      "statement_count": 1,
+      "statement_md5": "d2ab7c4acc2984618023be53d8017c31",
+      "version": "20261211001935"
+    },
+    {
+      "name": "task_structure_standalone_restore",
+      "statement_bytes": 13620,
+      "statement_count": 1,
+      "statement_md5": "fd98d6464ce354c72ead52629278bbba",
+      "version": "20261211002339"
+    },
+    {
+      "name": "offline_connection_domain_payload",
+      "statement_bytes": 4645,
+      "statement_count": 1,
+      "statement_md5": "ba8e77f7ccc1cc0521b2573b8e99fbf9",
+      "version": "20261211002532"
+    },
+    {
+      "name": "task_structure_standalone_restore_hardening",
+      "statement_bytes": 10188,
+      "statement_count": 1,
+      "statement_md5": "70cf925025581576eedb696377e5cc08",
+      "version": "20261211002805"
+    },
+    {
+      "name": "task_structure_task_only_restore_policy_initplan",
+      "statement_bytes": 463,
+      "statement_count": 1,
+      "statement_md5": "7b0cf0fdd73af0dbb6c6d643b7c82afc",
+      "version": "20261211005524"
+    },
+    {
+      "name": "sync_command_projection_tombstone_order_and_first_write_lock",
+      "statement_bytes": 3742,
+      "statement_count": 1,
+      "statement_md5": "c283356d2f2157021393c1106839efed",
+      "version": "20261211023506"
+    },
+    {
+      "name": "connection_identity_pre_request_private_hook",
+      "statement_bytes": 4537,
+      "statement_count": 1,
+      "statement_md5": "6fcfa337bc5f24f8d5cdfea064cb5904",
+      "version": "20261211051732"
+    },
+    {
+      "name": "sync_command_projection_tombstone_client_parity",
+      "statement_bytes": 622,
+      "statement_count": 1,
+      "statement_md5": "d13259f2209476a573318bbcc5c2f8f8",
+      "version": "20261211164332"
+    },
+    {
+      "name": "sync_command_domain_tombstone_admission",
+      "statement_bytes": 25555,
+      "statement_count": 1,
+      "statement_md5": "ea0ebf076daa57c9ff1002cd5f91bd5f",
+      "version": "20261211170050"
+    },
+    {
+      "name": "offline_projection_restore_version_readback",
+      "statement_bytes": 889,
+      "statement_count": 1,
+      "statement_md5": "8afd86b07ee78ff046728e3599370d32",
+      "version": "20261211170454"
+    },
+    {
+      "name": "task_structure_lifecycle_claims",
+      "statement_bytes": 81328,
+      "statement_count": 1,
+      "statement_md5": "31d11a4be463281e6950aed7eae64863",
+      "version": "20261211171412"
+    },
+    {
+      "name": "claimed_task_upsert_update_path",
+      "statement_bytes": 12480,
+      "statement_count": 1,
+      "statement_md5": "c2a1353339372653835e8f8b1fca128e",
+      "version": "20261211175911"
+    },
+    {
+      "name": "widget_register_atomic_generation",
+      "statement_bytes": 19693,
+      "statement_count": 1,
+      "statement_md5": "32110a6525d0bf98f3750afd0560e77e",
+      "version": "20261211223403"
+    },
+    {
+      "name": "widget_uninstall_settlement",
+      "statement_bytes": 3070,
+      "statement_count": 1,
+      "statement_md5": "a3ede69152bc11f85e69138e93b21ae2",
+      "version": "20261211235341"
+    },
+    {
+      "name": "task_structure_parking_null_semantics",
+      "statement_bytes": 5551,
+      "statement_count": 1,
+      "statement_md5": "540f9549da17dbd5c88631eda72f3b06",
+      "version": "20261212093854"
+    },
+    {
+      "name": "attachment_restore_hold_release",
+      "statement_bytes": 34447,
+      "statement_count": 1,
+      "statement_md5": "cbe4bff1adfef591ba9dd44e0c7fc83d",
+      "version": "20261213105334"
+    },
+    {
+      "name": "widget_register_owner_history_generation",
+      "statement_bytes": 48450,
+      "statement_count": 1,
+      "statement_md5": "a4489584b309f1285bafcbe090885899",
+      "version": "20261213105403"
+    },
+    {
+      "name": "widget_rotate_receipts",
+      "statement_bytes": 39249,
+      "statement_count": 1,
+      "statement_md5": "de78aebcff5cd4631466be794d4a5c20",
+      "version": "20261213105436"
+    },
+    {
+      "name": "widget_summary_dock_completion_filter",
+      "statement_bytes": 9031,
+      "statement_count": 1,
+      "statement_md5": "8609c4a50b445f8bfc41aa9579aaf820",
+      "version": "20261213105504"
+    },
+    {
+      "name": "widget_bootstrap_tickets",
+      "statement_bytes": 63983,
+      "statement_count": 1,
+      "statement_md5": "6c4219c5a224b48ff81a061d0c2a17ac",
+      "version": "20261213105529"
+    }
+  ]
+}
