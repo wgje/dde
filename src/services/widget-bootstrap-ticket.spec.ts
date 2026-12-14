@@ -211,12 +211,15 @@ describe('one-time Android widget bootstrap ticket client', () => {
     }
   });
 
-  it('rejects an owner-context response that echoes the pending nonce as a historical instance', async () => {
+  it('accepts the authenticated owner context returning the same prior instance id', async () => {
     const { service } = buildService({
       ticketResponse: () => ({ data: contextResponse({ instanceId: INSTANCE_A }), error: null }),
     });
     const result = await service.completeAndroidBootstrap(contextRequest);
-    expect(result.ok).toBe(false);
+    if (!result.ok) throw new Error('expected same-instance owner context success');
+    if (result.value.bootstrapPhase !== 'owner-context') throw new Error('expected owner context callback');
+    expect(result.value.instanceId).toBe(INSTANCE_A);
+    expect(new URL(result.value.callbackUrl).searchParams.get('widgetInstanceId')).toBe(INSTANCE_A);
   });
 
   it('rejects a register response whose instance is outside the captured scope', async () => {
