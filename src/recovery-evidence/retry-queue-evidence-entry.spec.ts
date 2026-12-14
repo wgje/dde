@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   RetryQueueRawEvidencePackage,
+  RetryQueueRawFenceEvidence,
+  RetryQueueRawFenceSection,
   RetryQueueRawSourceEvidence,
 } from '../services/retry-queue-raw-evidence';
 import {
+  isEvidenceIncomplete,
   isRecoveryEvidencePreview,
   resolveRecoveryEvidencePreviewState,
   runRecoveryEvidenceEntry,
@@ -49,6 +52,27 @@ function evidence(overrides: Partial<RetryQueueRawEvidencePackage> = {}): RetryQ
   };
 }
 
+function fenceSource(source: 'localStorage' | 'sessionStorage'): RetryQueueRawFenceEvidence {
+  return { source, readStatus: 'missing', ownerStatus: 'unverified', fence: null, rawTextIncluded: false };
+}
+
+function v2Fences(overrides: Partial<RetryQueueRawFenceSection> = {}): RetryQueueRawFenceSection {
+  return {
+    localStorage: fenceSource('localStorage'),
+    sessionStorage: fenceSource('sessionStorage'),
+    coverage: {
+      bothStoragesRead: true,
+      ownerScoped: true,
+      present: false,
+      orphanStatus: 'unverified',
+      divergence: { state: 'none', localRecordedAt: null, sessionRecordedAt: null },
+      state: 'clear',
+      foreignFenceCount: 0,
+    },
+    ...overrides,
+  };
+}
+
 function deps(overrides: Partial<RecoveryEvidenceDeps> = {}): RecoveryEvidenceDeps {
   return {
     verifyOwner: vi.fn(async () => ({ ok: true as const, ownerUserId: OWNER_ID, expiresAt: null, isCurrent: () => true })),
@@ -66,6 +90,49 @@ function byTestId(testId: string): HTMLElement {
 
 beforeEach(() => {
   document.body.innerHTML = '<div id="recovery-evidence-root"></div>';
+});
+
+describe('isEvidenceIncomplete v2 fence coverage', () => {
+  it('keeps divergence/orphan as known states and only flags unreadable or foreign fences', () => {
+    const base = evidence({ schemaVersion: 2, fences: v2Fences() });
+    expect(isEvidenceIncomplete(evidence())).toBe(false);
+    expect(isEvidenceIncomplete(base)).toBe(false);
+
+    expect(isEvidenceIncomplete(evidence({
+      schemaVersion: 2,
+      fences: v2Fences({
+        coverage: {
+          ...v2Fences().coverage,
+          state: 'divergent',
+          divergence: { state: 'recordedAt', localRecordedAt: 10, sessionRecordedAt: 20 },
+        },
+      }),
+    }))).toBe(false);
+
+    expect(isEvidenceIncomplete(evidence({
+      schemaVersion: 2,
+      fences: v2Fences({
+        coverage: { ...v2Fences().coverage, state: 'orphan', orphanStatus: 'orphan' },
+      }),
+    }))).toBe(false);
+
+    expect(isEvidenceIncomplete(evidence({
+      schemaVersion: 2,
+      fences: v2Fences({
+        sessionStorage: { ...fenceSource('sessionStorage'), readStatus: 'read-error' },
+        coverage: { ...v2Fences().coverage, state: 'unreadable', bothStoragesRead: false },
+      }),
+    }))).toBe(true);
+
+    expect(isEvidenceIncomplete(evidence({
+      schemaVersion: 2,
+      fences: v2Fences({
+        coverage: { ...v2Fences().coverage, ownerScoped: false, foreignFenceCount: 1 },
+      }),
+    }))).toBe(true);
+
+    expect(isEvidenceIncomplete(evidence({ schemaVersion: 2, fences: undefined }))).toBe(true);
+  });
 });
 
 afterEach(() => {

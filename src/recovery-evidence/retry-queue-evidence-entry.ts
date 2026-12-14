@@ -1,5 +1,6 @@
 import { environment } from '../environments/environment';
 import {
+  isRetryQueueRawEvidenceIncomplete,
   readRetryQueueRawEvidence,
   type RetryQueueRawEvidencePackage,
   type RetryQueueRawSourceEvidence,
@@ -304,10 +305,7 @@ function sourceSummary(source: RetryQueueRawSourceEvidence): string {
 }
 
 export function isEvidenceIncomplete(evidence: RetryQueueRawEvidencePackage): boolean {
-  return !evidence.coverage.bothSourcesRead
-    || !evidence.coverage.ownerScoped
-    || Object.values(evidence.sources).some(source => source.readStatus !== 'parsed'
-      || source.ownerStatus !== 'owner-proven');
+  return isRetryQueueRawEvidenceIncomplete(evidence);
 }
 
 function coverageSummary(evidence: RetryQueueRawEvidencePackage): string {

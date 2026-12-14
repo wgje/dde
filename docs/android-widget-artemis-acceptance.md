@@ -474,3 +474,18 @@ ARTEMIS Pro 轨迹 `7f00fd4c-3454-46e4-ad3d-0540e69fad00` 识别了组件，但�
 - Bootstrap query 仅在 owner-bound 持久化和 readback ready 后清理；清理失败可重试，重捕获保留 owner-stamped 请求。清理前核对当前路由，旧 queued sync 不替换用户后来打开的页面；清理回调后再次核对 owner/session/generation/in-flight。生产装配 routeUrl 继续必填。
 - Root 最终聚焦两组共143 tests PASS（7files129 + 3files14）、完整 typecheck PASS、契约157files1544tests PASS、preview309scenarios PASS。ESLint0 errors/2函数长度warnings；历史TS2320失败记录保留，已由接口Omit去掉重复可选routeUrl声明修正。
 - 这些 Web 修复仍须与最新main合并后重验、发布并正式设备验收；不升级为正式绑定ACTIVE或生产端到端通过。
+### 2026-12-15 生产发布与 Native 版本差异更正
+
+- PR133 已合并到 main 227840dfc6a5fdd9463b87e3df6a62aeb61a6305；Cloudflare production 6a1fb865-4979-47a1-8353-bc94c55d8f51 deploy success，API读回commit一致。PR三个检查均success；不等于平板当前Chrome会话已升级。
+- 合并后Root：focused9files135tests、contracts157files1544tests、typecheck、preview317scenarios通过；Android47suites459tests与lintDebug通过。无参数首轮57初始化失败与PowerShell参数拆分失败均保留历史log，带引号公开项目URL参数后通过，无生产数据库写入。
+- 正式旧APK审计 installed-base.apk 不含ReplayArchiveStore/EvidenceExporter/EvidenceShare/VisibilityIndex类或诊断路径。故此前以正式路径缺席推断从未replay/无证据过强，撤回该推断；现象需与安装revision绑定。
+- Root构建正式applicationId app.nanoflow.twa并普通-r覆盖安装，未清数据。设备提取installed-current-pr133.apk SHA256 E43A2A91F6E97400E7FEDDECEE5A5672B6F74B62EF92478A23953322B879B704 与本地一致，安装后no_backup/widget-replay-archive/v1已出现。
+- Pro ed7f30db受控尝试：小组件1次点击后旧Chrome会话弹离站确认，callback/ACTIVE未达；已停止任务并检查trace及notes，stderr文件未生成。普通工作区旧页不冒充新绑定流程。
+- 后续候选：验证全部reload witness/fence后一次性抑制离站确认；任何失败仍保留拦截。数据双源divergence保持fail-closed，不能靠吞错或删除fence解除。
+### 2026-12-15 Gate 更新按钮命中与证据出口候选
+
+- Root Ego 真实 Gate+Toast 组合复现：原 Toast z9999 的按钮中心被 HEADER gate-header 命中；Toast z10005 时命中 BUTTON（80×44），点击后内存结果出现。before/result 均已观察；图片 D:/Tools/artemis-local/update-feedback-preview-20261215/gate-toast-update-result.png。不是正式平板已升级的证据。
+- 真机25e852b7旧页面仅点击立即刷新一次，38秒后无变化；没有离站弹窗。读取trace/notes后停止任务，stderr未生成。未重复点击或修改任务。
+- 候选修复保持完整包和更新fail-closed：孤儿/不可读fence提供稳定错误分类，显式原始证据出口分别导出local/session fence与两份队列；schema2仍restorable=false、selection=none，不选winner、不清理、不重放。两份fence不一致和孤儿保留为已知状态；读取失败明确coverage不完整。
+- 原fence实现原样移到utils，core保留兼容re-export；静态恢复页只使用纯读取依赖，不通过core-bridge加载业务服务。
+- Root focused evidence9files147tests及UI/reload4files81tests通过；typecheck通过；ESLint0errors/10warnings；preview319scenarios通过。默认生产single-writer+pressure使同owner多fence覆盖不可达，显式memory-only跨标签降级窗口保持已知限制，本轮不重构writer协议。

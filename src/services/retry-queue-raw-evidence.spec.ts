@@ -3,8 +3,14 @@ import { IDBFactory } from 'fake-indexeddb';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   RETRY_QUEUE_EXPORT_DIVERGENCE_CODE,
+  RETRY_QUEUE_FENCE_UNREADABLE_CODE,
+  RETRY_QUEUE_FENCE_UNRESOLVED_CODE,
+  createRetryQueueRawInspectError,
   isRetryQueueExportDivergenceError,
+  isRetryQueueRawEvidenceIncomplete,
+  isRetryQueueRawInspectError,
   readRetryQueueRawEvidence,
+  retryQueueRawInspectReasonOf,
 } from './retry-queue-raw-evidence';
 
 const DB_NAME = 'nanoflow-retry-queue';
@@ -22,6 +28,37 @@ function item(id: string, operationId: string, ownerUserId = 'user-1', content =
     projectId: 'project-1',
     retryCount: 0,
     createdAt: 1,
+  };
+}
+
+const FENCE_PREFIX = 'nanoflow.retry-queue.pending-unknown-outcome.';
+
+function fenceKey(ownerUserId: string): string {
+  return `${FENCE_PREFIX}${encodeURIComponent(ownerUserId)}`;
+}
+
+function fence(
+  queueItemId: string,
+  operationId: string,
+  overrides: Record<string, unknown> = {},
+) {
+  return {
+    schemaVersion: 1,
+    ownerUserId: 'user-1',
+    queueItemId,
+    entityType: 'task',
+    operation: 'upsert',
+    entityId: `task-${queueItemId}`,
+    sourceUserId: 'user-1',
+    operationId,
+    lastFailure: {
+      errorType: 'UnknownOutcome',
+      message: 'unknown',
+      remoteOutcome: 'unknown',
+      recordedAt: 10,
+    },
+    createdAt: 1,
+    ...overrides,
   };
 }
 
@@ -62,11 +99,13 @@ describe('RetryQueueRawEvidence', () => {
   beforeEach(() => {
     vi.stubGlobal('indexedDB', new IDBFactory());
     localStorage.clear();
+    sessionStorage.clear();
   });
 
   afterEach(() => {
     vi.unstubAllGlobals();
     localStorage.clear();
+    sessionStorage.clear();
   });
 
   it('preserves both source records without selecting a winner', async () => {
@@ -155,6 +194,89 @@ describe('RetryQueueRawEvidence', () => {
     expect(isRetryQueueExportDivergenceError({ code: RETRY_QUEUE_EXPORT_DIVERGENCE_CODE })).toBe(false);
   });
 
+  it('shares completeness semantics: v1 queue-only, v2 fence read coverage, known states stay complete', async () => {
+    await seedIndexedDb([item('complete-1', 'dddddddd-dddd-4ddd-8ddd-dddddddddddd')]);
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({
+      version: 1,
+      items: [item('complete-2', 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee')],
+      savedAt: 2,
+    }));
+
+    const v2 = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+    expect(v2.schemaVersion).toBe(2);
+    expect(isRetryQueueRawEvidenceIncomplete(v2)).toBe(false);
+
+    const legacy = { ...v2, schemaVersion: 1 as const, fences: undefined };
+    expect(isRetryQueueRawEvidenceIncomplete(legacy)).toBe(false);
+
+    const divergent = {
+      ...v2,
+      fences: {
+        ...v2.fences!,
+        coverage: {
+          ...v2.fences!.coverage,
+          state: 'divergent' as const,
+          divergence: { state: 'recordedAt' as const, localRecordedAt: 10, sessionRecordedAt: 20 },
+        },
+      },
+    };
+    expect(isRetryQueueRawEvidenceIncomplete(divergent)).toBe(false);
+
+    const orphan = {
+      ...v2,
+      fences: {
+        ...v2.fences!,
+        coverage: { ...v2.fences!.coverage, state: 'orphan' as const, orphanStatus: 'orphan' as const },
+      },
+    };
+    expect(isRetryQueueRawEvidenceIncomplete(orphan)).toBe(false);
+
+    const unreadable = {
+      ...v2,
+      fences: {
+        ...v2.fences!,
+        coverage: { ...v2.fences!.coverage, state: 'unreadable' as const, bothStoragesRead: false },
+      },
+    };
+    expect(isRetryQueueRawEvidenceIncomplete(unreadable)).toBe(true);
+
+    const foreign = {
+      ...v2,
+      fences: {
+        ...v2.fences!,
+        coverage: { ...v2.fences!.coverage, ownerScoped: false, foreignFenceCount: 1 },
+      },
+    };
+    expect(isRetryQueueRawEvidenceIncomplete(foreign)).toBe(true);
+
+    expect(isRetryQueueRawEvidenceIncomplete({ ...v2, fences: undefined })).toBe(true);
+  });
+
+  it('classifies fence failures with stable codes and reasons only', () => {
+    const unresolved = createRetryQueueRawInspectError(RETRY_QUEUE_FENCE_UNRESOLVED_CODE);
+    const unreadable = createRetryQueueRawInspectError(RETRY_QUEUE_FENCE_UNREADABLE_CODE);
+
+    expect(isRetryQueueRawInspectError(unresolved)).toBe(true);
+    expect(retryQueueRawInspectReasonOf(unresolved)).toBe('retry-queue-fence-unresolved');
+    expect(isRetryQueueRawInspectError(unreadable)).toBe(true);
+    expect(retryQueueRawInspectReasonOf(unreadable)).toBe('retry-queue-fence-unreadable');
+    expect(isRetryQueueExportDivergenceError(unresolved)).toBe(false);
+    expect(isRetryQueueRawInspectError(new Error('plain failure'))).toBe(false);
+    expect(retryQueueRawInspectReasonOf(new Error('plain failure'))).toBe(null);
+  });
+
+  it('echoes the requested inspect reason without changing restorable or selection', async () => {
+    const evidence = await readRetryQueueRawEvidence({
+      ownerUserId: 'user-1',
+      reason: 'retry-queue-fence-unresolved',
+    });
+
+    expect(evidence.schemaVersion).toBe(2);
+    expect(evidence.reason).toBe('retry-queue-fence-unresolved');
+    expect(evidence.restorable).toBe(false);
+    expect(evidence.selection).toBe('none');
+  });
+
   it('reports missing and malformed sources explicitly without writing or throwing', async () => {
     localStorage.setItem(STORAGE_KEY, '{broken-json');
 
@@ -167,5 +289,139 @@ describe('RetryQueueRawEvidence', () => {
     expect(evidence.sources.localStorage.readStatus).toBe('malformed');
     expect(evidence.sources.localStorage.items).toEqual([]);
     expect(localStorage.getItem(STORAGE_KEY)).toBe('{broken-json');
+  });
+
+  it('reports owner-scoped local and session fences with explicit coverage', async () => {
+    const queueItem = item('fence-1', '99999999-9999-4999-8999-999999999999');
+    await seedIndexedDb([queueItem]);
+    const localFence = fence('fence-1', queueItem.operationId);
+    localStorage.setItem(fenceKey('user-1'), JSON.stringify(localFence));
+    sessionStorage.setItem(fenceKey('user-1'), JSON.stringify(localFence));
+    const beforeLocal = localStorage.getItem(fenceKey('user-1'));
+    const beforeSession = sessionStorage.getItem(fenceKey('user-1'));
+
+    const evidence = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+
+    expect(evidence.schemaVersion).toBe(2);
+    expect(evidence.restorable).toBe(false);
+    expect(evidence.selection).toBe('none');
+    expect(evidence.fences?.localStorage.readStatus).toBe('parsed');
+    expect(evidence.fences?.localStorage.ownerStatus).toBe('owner-proven');
+    expect(evidence.fences?.localStorage.rawTextIncluded).toBe(false);
+    expect(evidence.fences?.sessionStorage.readStatus).toBe('parsed');
+    expect(evidence.fences?.coverage.state).toBe('present');
+    expect(evidence.fences?.coverage.orphanStatus).toBe('matched');
+    expect(evidence.fences?.coverage.bothStoragesRead).toBe(true);
+    expect(evidence.fences?.coverage.ownerScoped).toBe(true);
+    expect(localStorage.getItem(fenceKey('user-1'))).toBe(beforeLocal);
+    expect(sessionStorage.getItem(fenceKey('user-1'))).toBe(beforeSession);
+  });
+
+  it('keeps an orphan fence visible without dropping or selecting it', async () => {
+    localStorage.setItem(
+      fenceKey('user-1'),
+      JSON.stringify(fence('missing-1', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa')),
+    );
+
+    const evidence = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+
+    expect(evidence.fences?.coverage.state).toBe('orphan');
+    expect(evidence.fences?.coverage.orphanStatus).toBe('orphan');
+    expect(evidence.fences?.localStorage.fence?.queueItemId).toBe('missing-1');
+    expect(evidence.fences?.sessionStorage.readStatus).toBe('missing');
+  });
+
+  it('marks orphan unverified when an owner-proven queue source is only partial', async () => {
+    const valid = item('partial-valid', 'ffffffff-ffff-4fff-8fff-ffffffffffff');
+    const unsafe = item('partial-unsafe', 'abababab-abab-4bab-8bab-abababababab');
+    unsafe.data = { ...unsafe.data, bytes: new Uint8Array([1, 2]) } as unknown as typeof unsafe.data;
+    await seedIndexedDb([valid, unsafe]);
+    localStorage.setItem(
+      fenceKey('user-1'),
+      JSON.stringify(fence('partial-unsafe', unsafe.operationId)),
+    );
+
+    const evidence = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+
+    expect(evidence.sources.indexedDB.readStatus).toBe('partial');
+    expect(evidence.sources.indexedDB.ownerStatus).toBe('owner-proven');
+    expect(evidence.fences?.coverage.orphanStatus).toBe('unverified');
+    expect(evidence.fences?.coverage.state).toBe('present');
+  });
+
+  it('treats local match plus session identity mismatch as orphan for the unmatched fence', async () => {
+    const matched = item('match-1', '12121212-1212-4212-8212-121212121212');
+    await seedIndexedDb([matched]);
+    localStorage.setItem(
+      fenceKey('user-1'),
+      JSON.stringify(fence('match-1', matched.operationId)),
+    );
+    sessionStorage.setItem(
+      fenceKey('user-1'),
+      JSON.stringify(fence('orphan-2', '34343434-3434-4434-8434-343434343434')),
+    );
+
+    const evidence = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+
+    expect(evidence.fences?.coverage.divergence.state).toBe('identity');
+    expect(evidence.fences?.coverage.orphanStatus).toBe('orphan');
+    expect(evidence.fences?.coverage.state).toBe('orphan');
+  });
+
+  it('reports local/session fence divergence without replacing either copy', async () => {
+    const queueItem = item('div-1', 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb');
+    await seedIndexedDb([queueItem]);
+    localStorage.setItem(
+      fenceKey('user-1'),
+      JSON.stringify(fence('div-1', queueItem.operationId, {
+        lastFailure: {
+          errorType: 'UnknownOutcome', message: 'local-copy', remoteOutcome: 'unknown', recordedAt: 10,
+        },
+      })),
+    );
+    sessionStorage.setItem(
+      fenceKey('user-1'),
+      JSON.stringify(fence('div-1', queueItem.operationId, {
+        lastFailure: {
+          errorType: 'UnknownOutcome', message: 'session-copy', remoteOutcome: 'unknown', recordedAt: 20,
+        },
+      })),
+    );
+
+    const evidence = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+
+    expect(evidence.fences?.coverage.state).toBe('divergent');
+    expect(evidence.fences?.coverage.divergence.state).toBe('recordedAt');
+    expect(evidence.fences?.localStorage.fence?.lastFailure.recordedAt).toBe(10);
+    expect(evidence.fences?.sessionStorage.fence?.lastFailure.recordedAt).toBe(20);
+    expect(JSON.stringify(evidence)).not.toContain('winner');
+  });
+
+  it('marks unreadable fence storage without throwing', async () => {
+    vi.stubGlobal('sessionStorage', undefined);
+
+    const evidence = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+
+    expect(evidence.fences?.sessionStorage.readStatus).toBe('read-error');
+    expect(evidence.fences?.coverage.state).toBe('unreadable');
+    expect(evidence.restorable).toBe(false);
+    expect(evidence.selection).toBe('none');
+  });
+
+  it('does not project a fence stored for another owner', async () => {
+    const foreign = fence('foreign-1', 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', {
+      ownerUserId: 'user-2',
+      sourceUserId: 'user-2',
+    });
+    localStorage.setItem(fenceKey('user-2'), JSON.stringify(foreign));
+
+    const evidence = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+    const serialized = JSON.stringify(evidence);
+
+    expect(evidence.fences?.localStorage.readStatus).toBe('missing');
+    expect(evidence.fences?.coverage.foreignFenceCount).toBe(1);
+    expect(evidence.fences?.coverage.ownerScoped).toBe(false);
+    expect(serialized).not.toContain('user-2');
+    expect(serialized).not.toContain(foreign.operationId);
   });
 });

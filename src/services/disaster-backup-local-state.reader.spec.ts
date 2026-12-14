@@ -6,7 +6,11 @@ import { DataSafetyAuditPersistence } from './data-safety-audit-persistence';
 import { normalizeParkedTaskCacheRestoreSnapshot } from './data-safety-indexeddb-local-state';
 import { DisasterBackupLocalStateReader } from './disaster-backup-local-state.reader';
 import { DisasterBackupService } from './disaster-backup.service';
-import { RETRY_QUEUE_EXPORT_DIVERGENCE_CODE } from './retry-queue-raw-evidence';
+import {
+  RETRY_QUEUE_EXPORT_DIVERGENCE_CODE,
+  RETRY_QUEUE_FENCE_UNREADABLE_CODE,
+  RETRY_QUEUE_FENCE_UNRESOLVED_CODE,
+} from './retry-queue-raw-evidence';
 import { seedStore } from './disaster-backup.service.spec-helpers';
 import { createOfflineCommandStore } from './sync/offline-command-store';
 import { createOfflineSyncCommand } from './sync/offline-sync-command-envelope';
@@ -665,7 +669,10 @@ describe('DisasterBackupLocalStateReader', () => {
       localStorage.setItem(key, malformed);
 
       await expect(createReader().readLocalState('user-1', new Set(['project-1'])))
-        .rejects.toThrow(/pending unknown-outcome localStorage has invalid JSON/i);
+        .rejects.toMatchObject({
+          code: RETRY_QUEUE_FENCE_UNREADABLE_CODE,
+          reason: 'retry-queue-fence-unreadable',
+        });
       expect(localStorage.getItem(key)).toBe(malformed);
     });
 
@@ -678,7 +685,39 @@ describe('DisasterBackupLocalStateReader', () => {
       );
 
       await expect(createReader().readLocalState('user-1', new Set(['project-1'])))
-        .rejects.toThrow(/no matching owner-scoped backup item/i);
+        .rejects.toMatchObject({
+          code: RETRY_QUEUE_FENCE_UNRESOLVED_CODE,
+          reason: 'retry-queue-fence-unresolved',
+        });
+    });
+
+    it('classifies fence storage read failures without leaking the raw error message', async () => {
+      const fencePrefix = 'nanoflow.retry-queue.pending-unknown-outcome.';
+      const originalLocalGetItem = localStorage.getItem.bind(localStorage);
+      const originalSessionGetItem = sessionStorage.getItem.bind(sessionStorage);
+      const localSpy = vi.spyOn(localStorage, 'getItem').mockImplementation((key: string) => {
+        if (key.startsWith(fencePrefix)) throw new Error('raw storage detail');
+        return originalLocalGetItem(key);
+      });
+      const sessionSpy = vi.spyOn(sessionStorage, 'getItem').mockImplementation((key: string) => {
+        if (key.startsWith(fencePrefix)) throw new Error('raw storage detail');
+        return originalSessionGetItem(key);
+      });
+
+      try {
+        const error = await createReader()
+          .readLocalState('user-1', new Set(['project-1']))
+          .catch((caught: unknown) => caught);
+
+        expect(error).toMatchObject({
+          code: RETRY_QUEUE_FENCE_UNREADABLE_CODE,
+          reason: 'retry-queue-fence-unreadable',
+        });
+        expect(String((error as Error).message)).not.toContain('raw storage detail');
+      } finally {
+        localSpy.mockRestore();
+        sessionSpy.mockRestore();
+      }
     });
 
     it('exports the deterministic union of IndexedDB and fallback writes without duplicating the same item', async () => {

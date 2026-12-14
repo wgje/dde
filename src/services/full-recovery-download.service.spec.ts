@@ -8,6 +8,8 @@ import { ProjectStateService } from './project-state.service';
 import { ToastService } from './toast.service';
 import {
   RETRY_QUEUE_EXPORT_DIVERGENCE_CODE,
+  RETRY_QUEUE_FENCE_UNREADABLE_CODE,
+  RETRY_QUEUE_FENCE_UNRESOLVED_CODE,
   readRetryQueueRawEvidence,
 } from './retry-queue-raw-evidence';
 
@@ -182,6 +184,25 @@ describe('FullRecoveryDownloadService', () => {
     expect(service.rawEvidenceAvailable()).toBe(false);
   });
 
+  it.each([
+    { code: RETRY_QUEUE_FENCE_UNRESOLVED_CODE, reason: 'retry-queue-fence-unresolved' },
+    { code: RETRY_QUEUE_FENCE_UNREADABLE_CODE, reason: 'retry-queue-fence-unreadable' },
+  ] as const)('exposes raw evidence for fence failure $code with its reason', async ({ code, reason }) => {
+    backup.buildLocalBlob.mockRejectedValueOnce(Object.assign(
+      new Error('private fence detail'),
+      { code },
+    ));
+
+    await expect(service.export()).rejects.toThrow();
+    expect(service.rawEvidenceAvailable()).toBe(true);
+
+    rawEvidenceRead.mockResolvedValue(rawEvidenceFixture());
+    await service.exportRawEvidence();
+
+    expect(rawEvidenceRead).toHaveBeenCalledWith({ ownerUserId: 'user-1', reason });
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
   it('does not expose raw evidence for a message-only divergence or generic failure', async () => {
     backup.buildLocalBlob.mockRejectedValueOnce(new Error('RetryQueue export divergence'));
 
@@ -201,7 +222,10 @@ describe('FullRecoveryDownloadService', () => {
 
     await service.exportRawEvidence();
 
-    expect(rawEvidenceRead).toHaveBeenCalledWith({ ownerUserId: 'user-1' });
+    expect(rawEvidenceRead).toHaveBeenCalledWith({
+      ownerUserId: 'user-1',
+      reason: 'retry-queue-export-divergence',
+    });
     expect(createObjectUrl).toHaveBeenCalledOnce();
     expect(clickSpy).toHaveBeenCalledOnce();
     expect(toast.warning).toHaveBeenCalledWith('原始证据已导出', '仅供检查，不能直接恢复。');
@@ -239,6 +263,76 @@ describe('FullRecoveryDownloadService', () => {
       '仅供检查，不能直接恢复。',
     );
   });
+  it('labels v2 fence read failures incomplete while divergent fences stay known', async () => {
+    backup.buildLocalBlob.mockRejectedValueOnce(Object.assign(
+      new Error('typed divergence'),
+      { code: RETRY_QUEUE_EXPORT_DIVERGENCE_CODE },
+    ));
+    await expect(service.export()).rejects.toThrow();
+    toast.error.mockClear();
+    const fixture = rawEvidenceFixture();
+    const fenceSection = {
+      localStorage: {
+        source: 'localStorage',
+        readStatus: 'missing',
+        ownerStatus: 'unverified',
+        fence: null,
+        rawTextIncluded: false,
+      },
+      sessionStorage: {
+        source: 'sessionStorage',
+        readStatus: 'read-error',
+        ownerStatus: 'unverified',
+        fence: null,
+        rawTextIncluded: false,
+      },
+      coverage: {
+        bothStoragesRead: false,
+        ownerScoped: false,
+        present: false,
+        orphanStatus: 'unverified',
+        divergence: { state: 'none', localRecordedAt: null, sessionRecordedAt: null },
+        state: 'unreadable',
+        foreignFenceCount: 0,
+      },
+    };
+
+    rawEvidenceRead.mockResolvedValueOnce({ ...fixture, schemaVersion: 2, fences: fenceSection } as never);
+    await service.exportRawEvidence();
+    expect(toast.warning).toHaveBeenCalledWith(
+      '原始证据已导出（读取不完整）',
+      '仅供检查，不能直接恢复。',
+    );
+
+    toast.warning.mockClear();
+    backup.buildLocalBlob.mockRejectedValueOnce(Object.assign(
+      new Error('typed divergence'),
+      { code: RETRY_QUEUE_EXPORT_DIVERGENCE_CODE },
+    ));
+    await expect(service.export()).rejects.toThrow();
+    rawEvidenceRead.mockResolvedValueOnce({
+      ...fixture,
+      schemaVersion: 2,
+      fences: {
+        ...fenceSection,
+        sessionStorage: {
+          ...fenceSection.sessionStorage,
+          readStatus: 'parsed',
+          ownerStatus: 'owner-proven',
+        },
+        coverage: {
+          ...fenceSection.coverage,
+          bothStoragesRead: true,
+          ownerScoped: true,
+          state: 'divergent',
+          divergence: { state: 'recordedAt', localRecordedAt: 10, sessionRecordedAt: 20 },
+        },
+      },
+    } as never);
+    await service.exportRawEvidence();
+    expect(toast.warning).toHaveBeenCalledWith('原始证据已导出', '仅供检查，不能直接恢复。');
+  });
+
   it('rejects raw evidence export without an owner and does not read queue sources', async () => {
     currentUserId.set(null);
 
