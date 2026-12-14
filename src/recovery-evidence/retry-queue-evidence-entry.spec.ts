@@ -92,6 +92,7 @@ describe('runRecoveryEvidenceEntry', () => {
     expect(fake.readEvidence).not.toHaveBeenCalled();
     expect(fake.download).not.toHaveBeenCalled();
     expect((byTestId('recovery-evidence-export') as HTMLButtonElement).disabled).toBe(true);
+    expect(getComputedStyle(byTestId('recovery-evidence-preview-badge')).display).toBe('inline-block');
   });
 
   it('reads with the verified owner and downloads only on explicit click', async () => {
@@ -102,6 +103,8 @@ describe('runRecoveryEvidenceEntry', () => {
     expect(fake.readEvidence).toHaveBeenCalledWith(OWNER_ID);
     expect(fake.download).not.toHaveBeenCalled();
     expect(byTestId('recovery-evidence-auth').textContent).toContain('已确认');
+    expect((byTestId('recovery-evidence-preview-badge') as HTMLElement).hidden).toBe(true);
+    expect(getComputedStyle(byTestId('recovery-evidence-preview-badge')).display).toBe('none');
 
     const button = byTestId('recovery-evidence-export') as HTMLButtonElement;
     expect(button.disabled).toBe(false);
