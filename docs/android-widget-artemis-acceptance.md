@@ -489,3 +489,16 @@ ARTEMIS Pro 轨迹 `7f00fd4c-3454-46e4-ad3d-0540e69fad00` 识别了组件，但�
 - 候选修复保持完整包和更新fail-closed：孤儿/不可读fence提供稳定错误分类，显式原始证据出口分别导出local/session fence与两份队列；schema2仍restorable=false、selection=none，不选winner、不清理、不重放。两份fence不一致和孤儿保留为已知状态；读取失败明确coverage不完整。
 - 原fence实现原样移到utils，core保留兼容re-export；静态恢复页只使用纯读取依赖，不通过core-bridge加载业务服务。
 - Root focused evidence9files147tests及UI/reload4files81tests通过；typecheck通过；ESLint0errors/10warnings；preview319scenarios通过。默认生产single-writer+pressure使同owner多fence覆盖不可达，显式memory-only跨标签降级窗口保持已知限制，本轮不重构writer协议。
+
+### 2026-12-15 正式 Chrome 诊断经 ADB 读回
+
+- 主空间 user0、稳定版 Chrome 的独立恢复页已完成一次显式导出；只刷新静态恢复页，没有刷新旧业务工作区或清除浏览器数据。初次看到的会话失效提示是旧页面结果；静态页重读后认证已确认，不能据旧提示认定当前会话失效。
+- ADB 可直接拉取 /sdcard/Download/nanoflow-retry-queue-raw-evidence-2026-12-14T19-59-25.json。Root 本地副本 D:/Tools/artemis-local/adb-direct-readback-20261215/formal-retry-raw-v1-20261215.json，4967 bytes，SHA256 45F3E3881A3EB5E1BA8D2E816C630B6EC45F6160F890910F0B83969ED090840F；设备文件大小读回一致。
+- 该文件是正式 Chrome 的 schema1 检查材料，restorable=false、selection=none：IndexedDB 2 条均为 unsupported，localStorage 1 条已确认属于当前账号。未确认 IndexedDB 的具体字段类型，不能将源码中可能出现的 undefined/Date 当作该设备已证实根因。
+- ADB Download 拉取与应用可调试包的 run-as 诊断目录读取是两条不同路径；Chrome 私有 profile/IndexedDB 不可据此宣称已直接读取。文件含测试账号本地业务内容，仅本地保存；不在日志中打印实体载荷、账号 ID 或凭据。
+- PR136 三项 CI success，按既有上线授权合并 main 87af13245b78221fb93b1d488cd0c8545f3e164b。生产部署 9022869c-9c0b-401d-ba2e-f0df73175583 初次为 active，随后 Cloudflare API 读回所有阶段 success、commit 与 main 一致；仍不等于旧业务标签页或正式小组件已完成验收。
+
+- PR136 生产静态页复测：首次账号校验超时、未读队列；只对静态恢复页重试一次后认证已确认。再次显式导出并 ADB pull 得 formal-retry-raw-v2-fences-20261215.json，5667 bytes，SHA256 CA3D37F2CAC94D229F50F8AEEEF2AA008293246526360141CCBEFFA5CD811B23，schema2/restorable=false/selection=none。
+- v2 仍为 IndexedDB unsupported2、localStorage owner1。当前恢复标签页 fence 双存储可读、local/session 均 missing，coverage.state=clear。sessionStorage 是标签页作用域，该结果只描述恢复页上下文，不能证明旧业务标签页没有 fence；旧标签页未被刷新、关闭或覆盖。
+
+- Root 再以设备端 sha256sum 核对上述两个 Download 文件，均与本地 SHA256 一致。P1 后续候选只增加 owner-scoped path/type/count 诊断和有界扫描；本地 focused3files56tests、contracts157files1544tests、typecheck、静态恢复页构建均通过；ESLint0errors/4长度或复杂度warnings。未改变队列原记录和写入协议，设备上两条记录的具体类型仍待候选部署后读取。

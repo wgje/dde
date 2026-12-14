@@ -149,6 +149,234 @@ describe('RetryQueueRawEvidence', () => {
     expect(serialized).not.toContain('foreignSecret');
     expect(serialized).not.toContain('must-not-leak');
   });
+  it('treats optional undefined fields as JSON-compatible absence', async () => {
+    const row = item('undefined-optional', 'abababab-abab-4aba-8aba-abababababab') as Record<string, unknown>;
+    row.projectId = undefined;
+    row.writeIntent = undefined;
+    row.lastFailure = undefined;
+    await seedIndexedDb([row as unknown as ReturnType<typeof item>]);
+    const before = await readIndexedDbItems();
+
+    const evidence = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+
+    expect(await readIndexedDbItems()).toEqual(before);
+    expect(evidence.sources.indexedDB.unsupportedItemCount).toBe(0);
+    expect(evidence.sources.indexedDB.ownerItemCount).toBe(1);
+    expect(evidence.sources.indexedDB.items[0]).toMatchObject({
+      projectId: undefined,
+      writeIntent: undefined,
+      lastFailure: undefined,
+    });
+    expect(evidence.sources.indexedDB.unsupportedShape?.reasons).toEqual([]);
+    expect(evidence.sources.indexedDB.normalizedOptionalUndefinedPaths).toEqual([
+      '$.lastFailure', '$.projectId', '$.writeIntent',
+    ]);
+    const downloaded = JSON.parse(JSON.stringify(evidence));
+    expect(downloaded.sources.indexedDB.normalizedOptionalUndefinedPaths).toEqual([
+      '$.lastFailure', '$.projectId', '$.writeIntent',
+    ]);
+    expect(downloaded.sources.indexedDB.items[0]).not.toHaveProperty('projectId');
+  });
+
+  it('still reports undefined inside task payloads', async () => {
+    const row = item('undefined-payload', 'acacacac-acac-4aca-8aca-acacacacacac');
+    const data = row.data as Record<string, unknown>;
+    data.updatedAt = undefined;
+    await seedIndexedDb([row as unknown as ReturnType<typeof item>]);
+
+    const evidence = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+
+    expect(evidence.sources.indexedDB.unsupportedItemCount).toBe(1);
+    expect(evidence.sources.indexedDB.unsupportedShape?.reasons).toEqual(expect.arrayContaining([
+      { path: '$.data.updatedAt', type: 'undefined', count: 1 },
+    ]));
+  });
+
+  it('rejects undefined inside arrays instead of changing it to null', async () => {
+    const row = item('undefined-array', 'adadadad-adad-4ada-8ada-adadadadadad');
+    const data = row.data as Record<string, unknown>;
+    data.tags = [undefined, 'x'];
+    await seedIndexedDb([row as unknown as ReturnType<typeof item>]);
+
+    const evidence = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+
+    expect(evidence.sources.indexedDB.unsupportedItemCount).toBe(1);
+    expect(evidence.sources.indexedDB.items).toEqual([]);
+    expect(evidence.sources.indexedDB.unsupportedShape?.reasons).toEqual(expect.arrayContaining([
+      { path: '$.data.tags[0]', type: 'undefined', count: 1 },
+    ]));
+  });
+
+  it('reports owner-scoped unsupported paths by type without values', async () => {
+    const row = item('shape-1', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa');
+    const data = row.data as Record<string, unknown>;
+    data.updatedAt = undefined;
+    data.createdAtDate = new Date('2026-01-01T00:00:00.000Z');
+    data.secret = 'SENTINEL_VALUE';
+    await seedIndexedDb([row as unknown as ReturnType<typeof item>]);
+    const before = await readIndexedDbItems();
+
+    const evidence = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+    const shape = evidence.sources.indexedDB.unsupportedShape;
+
+    expect(await readIndexedDbItems()).toEqual(before);
+    expect(evidence.sources.indexedDB.unsupportedItemCount).toBe(1);
+    expect(evidence.sources.indexedDB.items).toEqual([]);
+    expect(shape?.reasons).toEqual(expect.arrayContaining([
+      { path: '$.data.createdAtDate', type: 'date', count: 1 },
+    ]));
+    expect(shape?.reasons).toEqual(expect.arrayContaining([
+      { path: '$.data.updatedAt', type: 'undefined', count: 1 },
+    ]));
+    expect(shape?.truncated).toBe(false);
+    expect(JSON.stringify(evidence)).not.toContain('2026-01-01');
+    expect(JSON.stringify(evidence)).not.toContain('SENTINEL_VALUE');
+  });
+
+  it('counts foreign rows without traversing them or emitting paths', async () => {
+    const foreign = item('foreign-shape', 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', 'user-2');
+    const data = foreign.data as Record<string, unknown>;
+    data.foreignOnlyField = undefined;
+    data.self = data;
+    await seedIndexedDb([foreign as unknown as ReturnType<typeof item>]);
+
+    const evidence = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+    const serialized = JSON.stringify(evidence);
+
+    expect(evidence.sources.indexedDB.foreignItemCount).toBe(1);
+    expect(evidence.sources.indexedDB.unsupportedItemCount).toBe(0);
+    expect(evidence.sources.indexedDB.unsupportedShape?.reasons).toEqual([]);
+    expect(serialized).not.toContain('foreignOnlyField');
+    expect(serialized).not.toContain(foreign.operationId);
+  });
+
+  it('counts unknown-owner rows without traversing them or emitting paths', async () => {
+    const unknown = item('unknown-shape', 'ffffffff-ffff-4fff-8fff-ffffffffffff');
+    delete (unknown as { sourceUserId?: string }).sourceUserId;
+    const data = unknown.data as Record<string, unknown>;
+    data.unknownField = undefined;
+    await seedIndexedDb([unknown as unknown as ReturnType<typeof item>]);
+
+    const evidence = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+
+    expect(evidence.sources.indexedDB.unknownOwnerItemCount).toBe(1);
+    expect(evidence.sources.indexedDB.unsupportedItemCount).toBe(0);
+    expect(evidence.sources.indexedDB.unsupportedShape?.reasons).toEqual([]);
+  });
+
+  it('fails closed on shared DAG references without calling them cycles', async () => {
+    const row = item('dag-1', 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbc');
+    const data = row.data as Record<string, unknown>;
+    const shared = { value: 'shared' };
+    data.left = shared;
+    data.right = shared;
+    await seedIndexedDb([row as unknown as ReturnType<typeof item>]);
+
+    const evidence = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+    const reasons = evidence.sources.indexedDB.unsupportedShape?.reasons ?? [];
+
+    expect(evidence.sources.indexedDB.unsupportedItemCount).toBe(1);
+    expect(reasons).toEqual(expect.arrayContaining([
+      { path: '$.data.right', type: 'shared-reference', count: 1 },
+    ]));
+    expect(reasons.some(reason => reason.type === 'cycle')).toBe(false);
+  });
+
+  it('classifies cycles with a path but no values', async () => {
+    const row = item('cycle-1', 'cccccccc-cccc-4ccc-8ccc-cccccccccccc');
+    const data = row.data as Record<string, unknown>;
+    data.self = data;
+    await seedIndexedDb([row as unknown as ReturnType<typeof item>]);
+
+    const evidence = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+
+    expect(evidence.sources.indexedDB.unsupportedShape?.reasons).toEqual(expect.arrayContaining([
+      { path: '$.data.self', type: 'cycle', count: 1 },
+    ]));
+  });
+
+  it('marks depth truncation instead of unbounded traversal', async () => {
+    const row = item('deep-1', 'dddddddd-dddd-4ddd-8ddd-dddddddddddd');
+    let cursor = row.data as Record<string, unknown>;
+    for (let index = 0; index < 110; index += 1) {
+      const next: Record<string, unknown> = {};
+      cursor.nested = next;
+      cursor = next;
+    }
+    await seedIndexedDb([row as unknown as ReturnType<typeof item>]);
+
+    const evidence = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+    const shape = evidence.sources.indexedDB.unsupportedShape;
+
+    expect(shape?.truncated).toBe(true);
+    expect(shape?.truncatedBy).toBe('depth');
+    expect(shape?.reasons.some(reason => reason.type === 'depth-limit')).toBe(true);
+  });
+
+  it('caps owner unsupported paths and marks truncation', async () => {
+    const row = item('many-1', 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee');
+    const data = row.data as Record<string, unknown>;
+    for (let index = 0; index < 60; index += 1) data[`field${index}`] = new Date('2026-01-01T00:00:00.000Z');
+    await seedIndexedDb([row as unknown as ReturnType<typeof item>]);
+
+    const evidence = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+    const shape = evidence.sources.indexedDB.unsupportedShape;
+
+    expect(shape?.reasons).toHaveLength(50);
+    expect(shape?.truncated).toBe(true);
+    expect(shape?.truncatedBy).toBe('paths');
+  });
+
+  it('marks a wide JSON-safe array over the node budget as unsupported', async () => {
+    const row = item('wide-array', '12121212-1212-4212-8212-121212121213');
+    const data = row.data as Record<string, unknown>;
+    data.wide = Array.from({ length: 6_000 }, (_, index) => index);
+    await seedIndexedDb([row as unknown as ReturnType<typeof item>]);
+
+    const evidence = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+    const shape = evidence.sources.indexedDB.unsupportedShape;
+
+    expect(evidence.sources.indexedDB.unsupportedItemCount).toBe(1);
+    expect(evidence.sources.indexedDB.items).toEqual([]);
+    expect(shape?.truncatedBy).toBe('nodes');
+    expect(shape?.reasons).toEqual(expect.arrayContaining([
+      { path: '$.data.wide', type: 'nodes-limit', count: 1 },
+    ]));
+  });
+
+  it('marks a wide JSON-safe object over the node budget as unsupported', async () => {
+    const row = item('wide-object', '12121212-1212-4212-8212-121212121214');
+    const data = row.data as Record<string, unknown>;
+    data.wide = Object.fromEntries(
+      Array.from({ length: 6_000 }, (_, index) => [`key${index}`, index]),
+    );
+    await seedIndexedDb([row as unknown as ReturnType<typeof item>]);
+
+    const evidence = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+    const shape = evidence.sources.indexedDB.unsupportedShape;
+
+    expect(evidence.sources.indexedDB.unsupportedItemCount).toBe(1);
+    expect(shape?.truncatedBy).toBe('nodes');
+    expect(shape?.reasons?.some(reason => reason.type === 'nodes-limit')).toBe(true);
+  });
+
+  it('rejects paths longer than the path budget with an explicit reason', async () => {
+    const row = item('long-path', '12121212-1212-4212-8212-121212121215');
+    const data = row.data as Record<string, unknown>;
+    data['k'.repeat(1_100)] = 1;
+    await seedIndexedDb([row as unknown as ReturnType<typeof item>]);
+
+    const evidence = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+    const shape = evidence.sources.indexedDB.unsupportedShape;
+
+    expect(evidence.sources.indexedDB.unsupportedItemCount).toBe(1);
+    expect(shape?.truncatedBy).toBe('path-length');
+    expect(shape?.reasons).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'path-length' }),
+    ]));
+    expect(shape?.reasons?.every(reason => reason.path.length <= 1_024)).toBe(true);
+  });
+
   it('keeps owner items but omits raw text when the source contains foreign owners', async () => {
     const ownerItem = item('idb-owner', '33333333-3333-4333-8333-333333333333');
     const foreignItem = item('idb-foreign', '44444444-4444-4444-8444-444444444444', 'user-2');
