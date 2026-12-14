@@ -5,6 +5,7 @@ import android.os.Build
 import android.view.View
 import android.widget.RemoteViews
 import app.nanoflow.host.R
+import kotlin.math.roundToInt
 
 /**
  * 使用原生 [RemoteViews] 渲染 widget。
@@ -25,14 +26,14 @@ object NanoflowWidgetRenderer {
     showReplayDiagnostics: Boolean = false,
   ): RemoteViews {
     if (shouldUseStaticStatusLayout(model)) {
-      return renderCompact(context, appWidgetId, model)
+      return renderCompact(context, appWidgetId, model, showReplayDiagnostics)
     }
 
     // 2026-04-22 蓝图 UI：LARGE / MEDIUM 共用 large layout（focus 或 gate 二选一），
     // 仅 SMALL 继续使用 compact 单行样式。这保证 2×4 倒下长方体与海报 1:1 还原。
     return when (model.sizeTier) {
       WidgetSizeTier.LARGE, WidgetSizeTier.MEDIUM -> renderLarge(context, appWidgetId, model, showReplayDiagnostics)
-      else -> renderCompact(context, appWidgetId, model)
+      else -> renderCompact(context, appWidgetId, model, showReplayDiagnostics)
     }
   }
 
@@ -52,22 +53,31 @@ object NanoflowWidgetRenderer {
    * 解决：layout 签名变化时强制 full update，让 launcher 用新 @xml/layout 重新 inflate
    * hostView，彻底清掉旧结构。
    */
-  fun resolveLayoutSignature(model: WidgetRenderModel): String {
+  fun resolveLayoutSignature(
+    model: WidgetRenderModel,
+    showReplayDiagnostics: Boolean = false,
+  ): String {
+    val diagnosticsTag = if (showReplayDiagnostics) "|diag" else ""
     if (shouldUseStaticStatusLayout(model)) {
-      return "compact-status"
+      return "compact-status$diagnosticsTag"
     }
 
     val tierTag = when (model.sizeTier) {
       WidgetSizeTier.LARGE, WidgetSizeTier.MEDIUM -> "large"
       else -> "compact"
     }
-    if (tierTag == "compact") return "compact"
+    if (tierTag == "compact") return "compact$diagnosticsTag"
     val useGateLayout = model.isGateMode || model.showSetup || model.showAuthRequired || model.showUntrusted
-    return if (useGateLayout) "large-gate" else "large-focus"
+    return if (useGateLayout) "large-gate$diagnosticsTag" else "large-focus$diagnosticsTag"
   }
 
   // --- 紧凑布局：SMALL / MEDIUM 共用，单一 click -> 打开 App ---
-  private fun renderCompact(context: Context, appWidgetId: Int, model: WidgetRenderModel): RemoteViews {
+  private fun renderCompact(
+    context: Context,
+    appWidgetId: Int,
+    model: WidgetRenderModel,
+    showReplayDiagnostics: Boolean,
+  ): RemoteViews {
     val views = RemoteViews(context.packageName, R.layout.nano_widget_compact)
     views.setInt(R.id.nano_widget_root, "setBackgroundResource", rootBackgroundFor(model))
     views.setTextViewText(R.id.nano_widget_mode_label, model.modeLabel)
@@ -83,6 +93,13 @@ object NanoflowWidgetRenderer {
     views.setOnClickPendingIntent(
       R.id.nano_widget_root,
       NanoflowWidgetReceiver.primaryActionPendingIntent(context, appWidgetId, model.primaryAction),
+    )
+    renderReplayDiagnosticAction(
+      context,
+      views,
+      appWidgetId,
+      showReplayDiagnostics,
+      headerId = null,
     )
     return views
   }
@@ -143,7 +160,13 @@ object NanoflowWidgetRenderer {
       renderFocusWaitPresetList(context, views, appWidgetId, model)
     }
 
-    renderReplayDiagnosticAction(context, views, appWidgetId, showReplayDiagnostics)
+    renderReplayDiagnosticAction(
+      context,
+      views,
+      appWidgetId,
+      showReplayDiagnostics,
+      headerId = R.id.nano_widget_header,
+    )
     return views
   }
 
@@ -378,8 +401,13 @@ object NanoflowWidgetRenderer {
     views: RemoteViews,
     appWidgetId: Int,
     show: Boolean,
+    headerId: Int?,
   ) {
     val id = R.id.nano_widget_replay_diagnostic
+    if (headerId != null) {
+      val endPadding = if (show) (44 * context.resources.displayMetrics.density).roundToInt() else 0
+      views.setViewPadding(headerId, 0, 0, endPadding, 0)
+    }
     if (!show) {
       views.setViewVisibility(id, View.GONE)
       return

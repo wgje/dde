@@ -16,6 +16,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -246,6 +247,55 @@ class NanoflowWidgetReplayEvidenceShareTest {
     }
   }
 
+  @Test
+  fun `diagnostic touch target is at least 44dp in large focus gate and compact layouts`() {
+    val models = listOf(
+      renderModel(false),
+      renderModel(true),
+      renderModel(false).copy(sizeTier = WidgetSizeTier.SMALL),
+      renderModel(false).copy(showSetup = true),
+    )
+    for (model in models) {
+      val root = NanoflowWidgetRenderer.render(context, 7, model, showReplayDiagnostics = true)
+        .apply(context, android.widget.FrameLayout(context))
+      val chip = assertNotNull(root.findViewById<android.view.View>(R.id.nano_widget_replay_diagnostic))
+      chip.measure(
+        android.view.View.MeasureSpec.makeMeasureSpec(0, android.view.View.MeasureSpec.UNSPECIFIED),
+        android.view.View.MeasureSpec.makeMeasureSpec(0, android.view.View.MeasureSpec.UNSPECIFIED),
+      )
+      val minimumTouchPx = 44 * context.resources.displayMetrics.density
+      assertTrue(
+        chip.layoutParams.width >= minimumTouchPx || chip.measuredWidth >= minimumTouchPx,
+        "diagnostic width params=${chip.layoutParams.width} measured=${chip.measuredWidth}",
+      )
+      assertTrue(
+        chip.layoutParams.height >= minimumTouchPx || chip.measuredHeight >= minimumTouchPx,
+        "diagnostic height params=${chip.layoutParams.height} measured=${chip.measuredHeight}",
+      )
+      assertEquals(android.view.View.VISIBLE, chip.visibility)
+      assertTrue(chip.hasOnClickListeners())
+    }
+  }
+
+  @Test
+  fun `diagnostic visibility participates in the full-update layout signature`() {
+    assertNotEquals(
+      NanoflowWidgetRenderer.resolveLayoutSignature(renderModel(false), false),
+      NanoflowWidgetRenderer.resolveLayoutSignature(renderModel(false), true),
+    )
+    assertNotEquals(
+      NanoflowWidgetRenderer.resolveLayoutSignature(renderModel(true), false),
+      NanoflowWidgetRenderer.resolveLayoutSignature(renderModel(true), true),
+    )
+    assertNotEquals(
+      NanoflowWidgetRenderer.resolveLayoutSignature(renderModel(false).copy(sizeTier = WidgetSizeTier.SMALL), false),
+      NanoflowWidgetRenderer.resolveLayoutSignature(renderModel(false).copy(sizeTier = WidgetSizeTier.SMALL), true),
+    )
+    assertNotEquals(
+      NanoflowWidgetRenderer.resolveLayoutSignature(renderModel(false).copy(showSetup = true), false),
+      NanoflowWidgetRenderer.resolveLayoutSignature(renderModel(false).copy(showSetup = true), true),
+    )
+  }
   @Test
   fun `last error export uses stable allowlist codes only`() {
     assertNull(NanoflowWidgetReplayEvidenceShareExporter.sanitizeLastErrorCode(null))

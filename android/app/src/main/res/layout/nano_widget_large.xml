@@ -64,6 +64,7 @@
 
         <!-- 头部：左侧 🎯 + 专注模式；右侧 C 位停泊坞 + icon -->
         <LinearLayout
+            android:id="@+id/nano_widget_header"
             android:layout_width="match_parent"
             android:layout_height="22dp"
             android:gravity="center_vertical"
@@ -129,20 +130,6 @@
                 android:importantForAccessibility="no"
                 android:src="@drawable/nano_widget_icon_dock" />
 
-            <TextView
-                android:layout_width="4dp"
-                android:layout_height="1dp" />
-
-            <ImageView
-                android:id="@+id/nano_widget_replay_diagnostic"
-                android:layout_width="18dp"
-                android:layout_height="18dp"
-                android:clickable="true"
-                android:focusable="true"
-                android:importantForAccessibility="yes"
-                android:contentDescription="@string/nanoflow_widget_evidence_share_action"
-                android:src="@drawable/nano_widget_icon_overflow"
-                android:visibility="gone" />
         </LinearLayout>
 
         <!-- 间距 -->
@@ -265,4 +252,26 @@
             android:layout_height="0dp"
             android:visibility="gone" />
     </LinearLayout>
+
+    <FrameLayout
+        android:id="@+id/nano_widget_replay_diagnostic"
+        android:layout_width="44dp"
+        android:layout_height="44dp"
+        android:layout_gravity="top|end"
+        android:clickable="true"
+        android:contentDescription="@string/nanoflow_widget_evidence_share_action"
+        android:focusable="true"
+        android:importantForAccessibility="yes"
+        android:visibility="gone">
+
+        <ImageView
+            android:id="@+id/nano_widget_replay_diagnostic_icon"
+            android:layout_width="18dp"
+            android:layout_height="18dp"
+            android:layout_gravity="top|end"
+            android:layout_marginTop="2dp"
+            android:layout_marginEnd="2dp"
+            android:importantForAccessibility="no"
+            android:src="@drawable/nano_widget_icon_overflow" />
+    </FrameLayout>
 </FrameLayout>

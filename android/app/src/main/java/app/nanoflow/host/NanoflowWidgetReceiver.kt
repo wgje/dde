@@ -466,7 +466,7 @@ class NanoflowWidgetReceiver : AppWidgetProvider() {
       // 无法改 layoutRes，旧结构（如 focus 布局右下角的 refresh_list）会保留 pendingIntent，
       // 吞掉用户点击。对比签名决定：签名变化必须 full update。
       val store = NanoflowWidgetStore(context)
-      val newSignature = NanoflowWidgetRenderer.resolveLayoutSignature(model)
+      val newSignature = NanoflowWidgetRenderer.resolveLayoutSignature(model, showReplayDiagnostics)
       val lastSignature = store.readLastAppliedLayoutSignature(appWidgetId)
       val effectivePartial =
         partialUpdate &&
