@@ -1254,8 +1254,8 @@ export class DashboardModalComponent implements OnInit {
     const preimageAfter = this.currentTombstonePreimage(conflict);
     if (!preimageAfter || preimageAfter.digest !== preimageBefore.digest) return false;
     const sources = toConflictEvidenceSources(read);
-    const matchesTaskIds = (record: ConflictRecord | null) => !!record
-      && this.sameTaskIds(this.getRemoteTombstoneTaskIds(record.operationConflicts), receipt.taskIds);
+    const matchesTaskIds = (record: ConflictRecord | null) => record === null
+      || this.sameTaskIds(this.getRemoteTombstoneTaskIds(record.operationConflicts), receipt.taskIds);
     return matchesTaskIds(sources.indexedDb?.record ?? null)
       && matchesTaskIds(sources.fallback?.record ?? null)
       && (sources.indexedDb?.fullFingerprint ?? null) === receipt.indexedDbFingerprint

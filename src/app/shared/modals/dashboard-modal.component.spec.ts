@@ -1,4 +1,5 @@
 import { Injector, computed, runInInjectionContext, signal } from '@angular/core';
+import { TestBed } from '@angular/core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { DashboardModalComponent } from './dashboard-modal.component';
 import { ActionQueueService } from '../../../services/action-queue.service';
@@ -538,6 +539,100 @@ describe('DashboardModalComponent conflict resolution', () => {
     expect(verifyExport).toHaveBeenCalledWith(conflict);
     verifyExport.mockRestore();
     delete (projectOpsMock as { resolveRemoteTombstoneConflict?: unknown }).resolveRemoteTombstoneConflict;
+  });
+
+  it('accepts after a real IDB-only export with the actual full-evidence receipt', async () => {
+    const record = createTombstoneConflictRecord();
+    const preimage = captureRemoteTombstonePreimage(record.localProject, ['task-tombstone']);
+    const capability = vi.fn().mockResolvedValue(true);
+    const evidenceRead = vi.fn().mockResolvedValue({ status: 'captured', indexedDb: record, fallback: null });
+    Object.assign(projectOpsMock, { resolveRemoteTombstoneConflict: capability });
+    Object.assign(conflictStorageMock, { readConflictEvidenceForExport: evidenceRead });
+    conflictStorageMock.getAllConflicts.mockResolvedValue([record]);
+    projectStateMock.getProjectWithCurrentData.mockReturnValue(record.localProject);
+    vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:evidence'), revokeObjectURL: vi.fn() });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    try {
+      await component.loadConflicts();
+      await component.exportConflictEvidence('proj-1');
+      const conflict = component.conflictItems()[0];
+      expect(component.hasCurrentTombstoneExport(conflict)).toBe(true);
+      await component.acceptRemoteTombstone(conflict);
+      expect(capability).toHaveBeenCalledWith(expect.objectContaining({
+        targetPreimageDigest: preimage.digest,
+      }));
+      expect(projectOpsMock.resolveConflict).not.toHaveBeenCalled();
+    } finally {
+      click.mockRestore();
+      vi.unstubAllGlobals();
+      delete (conflictStorageMock as { readConflictEvidenceForExport?: unknown }).readConflictEvidenceForExport;
+      delete (projectOpsMock as { resolveRemoteTombstoneConflict?: unknown }).resolveRemoteTombstoneConflict;
+    }
+  });
+
+  it('accepts after a real fallback-only export without requiring an absent IDB source', async () => {
+    const record = createTombstoneConflictRecord();
+    const preimage = captureRemoteTombstonePreimage(record.localProject, ['task-tombstone']);
+    const capability = vi.fn().mockResolvedValue(true);
+    const evidenceRead = vi.fn().mockResolvedValue({ status: 'captured', indexedDb: null, fallback: record });
+    Object.assign(projectOpsMock, { resolveRemoteTombstoneConflict: capability });
+    Object.assign(conflictStorageMock, { readConflictEvidenceForExport: evidenceRead });
+    conflictStorageMock.getAllConflicts.mockResolvedValue([record]);
+    projectStateMock.getProjectWithCurrentData.mockReturnValue(record.localProject);
+    vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:evidence'), revokeObjectURL: vi.fn() });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    try {
+      await component.loadConflicts();
+      await component.exportConflictEvidence('proj-1');
+      const conflict = component.conflictItems()[0];
+      expect(component.hasCurrentTombstoneExport(conflict)).toBe(true);
+      await component.acceptRemoteTombstone(conflict);
+      expect(capability).toHaveBeenCalledWith(expect.objectContaining({
+        targetPreimageDigest: preimage.digest,
+      }));
+      expect(projectOpsMock.resolveConflict).not.toHaveBeenCalled();
+    } finally {
+      click.mockRestore();
+      vi.unstubAllGlobals();
+      delete (conflictStorageMock as { readConflictEvidenceForExport?: unknown }).readConflictEvidenceForExport;
+      delete (projectOpsMock as { resolveRemoteTombstoneConflict?: unknown }).resolveRemoteTombstoneConflict;
+    }
+  });
+
+  it('rejects acceptance when either exported evidence source drifts after export', async () => {
+    const record = createTombstoneConflictRecord();
+    const fallbackRecord = { ...record, localVersion: record.localVersion + 1 };
+    const capability = vi.fn().mockResolvedValue(true);
+    const sameSources = { status: 'captured', indexedDb: record, fallback: fallbackRecord };
+    const evidenceRead = vi.fn()
+      .mockResolvedValueOnce(sameSources)
+      .mockResolvedValueOnce(sameSources)
+      .mockResolvedValueOnce({
+        status: 'captured', indexedDb: { ...record, localVersion: record.localVersion + 1 },
+        fallback: { ...fallbackRecord, localVersion: fallbackRecord.localVersion + 1 },
+      });
+    Object.assign(projectOpsMock, { resolveRemoteTombstoneConflict: capability });
+    Object.assign(conflictStorageMock, { readConflictEvidenceForExport: evidenceRead });
+    conflictStorageMock.getAllConflicts.mockResolvedValue([record]);
+    projectStateMock.getProjectWithCurrentData.mockReturnValue(record.localProject);
+    vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:evidence'), revokeObjectURL: vi.fn() });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    try {
+      await component.loadConflicts();
+      await component.exportConflictEvidence('proj-1');
+      const conflict = component.conflictItems()[0];
+      await component.acceptRemoteTombstone(conflict);
+      expect(capability).not.toHaveBeenCalled();
+      expect(projectOpsMock.resolveConflict).not.toHaveBeenCalled();
+      expect(toastMock.warning).toHaveBeenCalledWith(
+        '导出许可已失效', '原始冲突证据已变化；请重新导出后再确认云端删除。',
+      );
+    } finally {
+      click.mockRestore();
+      vi.unstubAllGlobals();
+      delete (conflictStorageMock as { readConflictEvidenceForExport?: unknown }).readConflictEvidenceForExport;
+      delete (projectOpsMock as { resolveRemoteTombstoneConflict?: unknown }).resolveRemoteTombstoneConflict;
+    }
   });
 
   it('invalidates a tombstone export receipt when the raw evidence changes', async () => {
@@ -1295,6 +1390,71 @@ describe('DashboardModalComponent conflict resolution', () => {
     refreshes.restore();
     vi.unstubAllGlobals();
     localStorage.clear();
+  });
+
+  it('exports and accepts from the actual template with one IDB evidence source', async () => {
+    const record = createTombstoneConflictRecord();
+    const preimage = captureRemoteTombstonePreimage(record.localProject, ['task-tombstone']);
+    const capability = vi.fn().mockResolvedValue(true);
+    Object.assign(projectOpsMock, { resolveRemoteTombstoneConflict: capability });
+    Object.assign(conflictStorageMock, {
+      readConflictEvidenceForExport: vi.fn().mockResolvedValue({ status: 'captured', indexedDb: record, fallback: null }),
+    });
+    conflictStorageMock.getAllConflicts.mockResolvedValue([record]);
+    projectStateMock.getProjectWithCurrentData.mockReturnValue(record.localProject);
+    vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:evidence'), revokeObjectURL: vi.fn() });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    try {
+      TestBed.configureTestingModule({
+        imports: [DashboardModalComponent],
+        providers: [
+          { provide: ActionQueueService, useValue: actionQueueMock },
+          { provide: SyncStateService, useValue: syncServiceMock },
+          { provide: RetryQueueService, useValue: retryQueueMock },
+          { provide: AuthService, useValue: authServiceMock },
+          { provide: ConflictStorageService, useValue: conflictStorageMock },
+          { provide: ProjectOperationService, useValue: projectOpsMock },
+          { provide: ToastService, useValue: toastMock },
+          { provide: SyncCoordinatorService, useValue: syncCoordinatorMock },
+          { provide: LoggerService, useValue: loggerMock },
+          { provide: ConflictAutoResolverService, useClass: ConflictAutoResolverService, deps: [LoggerService] },
+          { provide: ProjectStore, useValue: { getProject: vi.fn(() => record.localProject) } },
+          { provide: ProjectStateService, useValue: projectStateMock },
+          { provide: DisasterBackupService, useValue: disasterBackupMock },
+          { provide: UserSessionService, useValue: userSessionMock },
+        ],
+      });
+      const fixture = TestBed.createComponent(DashboardModalComponent);
+      fixture.detectChanges();
+      await fixture.whenStable();
+      fixture.detectChanges();
+      const exportButton = fixture.nativeElement.querySelector('[data-testid="conflict-tombstone-export"]') as HTMLButtonElement;
+      expect(exportButton).toBeTruthy();
+      exportButton.click();
+      await vi.waitFor(() => {
+        expect(fixture.componentInstance.exportedTombstoneConflicts().size).toBe(1);
+      });
+      fixture.detectChanges();
+      const acceptButton = fixture.nativeElement.querySelector('[data-testid="conflict-tombstone-accept"]') as HTMLButtonElement;
+      expect(acceptButton).toBeTruthy();
+      expect(acceptButton.disabled).toBe(false);
+      acceptButton.click();
+      await vi.waitFor(() => {
+        expect(capability).toHaveBeenCalled();
+      });
+      fixture.detectChanges();
+      expect(capability).toHaveBeenCalledWith(expect.objectContaining({
+        taskIds: ['task-tombstone'],
+        targetPreimageDigest: preimage.digest,
+      }));
+      expect(projectOpsMock.resolveConflict).not.toHaveBeenCalled();
+    } finally {
+      click.mockRestore();
+      vi.unstubAllGlobals();
+      delete (conflictStorageMock as { readConflictEvidenceForExport?: unknown }).readConflictEvidenceForExport;
+      delete (projectOpsMock as { resolveRemoteTombstoneConflict?: unknown }).resolveRemoteTombstoneConflict;
+      TestBed.resetTestingModule();
+    }
   });
 
   it('retryAll 应先重放 RetryQueue，再处理 ActionQueue', async () => {
