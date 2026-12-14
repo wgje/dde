@@ -5,7 +5,7 @@ import { createPostHandoffSwRegistrationStrategy } from './src/services/sw-regis
 import { pushStartupTrace } from './src/utils/startup-trace';
 import { ensureBrowserNetworkSuspensionTracking } from './src/utils/browser-network-suspension';
 import { applyStartupVersionAction, decideStartupVersionAction } from './src/utils/startup-version-policy';
-import { buildStartupWorkerBypassUrl, resolveStartupRecoveryDecision } from './src/utils/startup-recovery';
+import { buildStartupWorkerBypassUrl, consumeWidgetBootstrapWorkerBypass, resolveStartupRecoveryDecision } from './src/utils/startup-recovery';
 import { forceClearCacheImpl, type ForceClearCacheDeps } from './src/utils/force-clear-cache-impl';
 import { isGojsOverviewOriginRectNoise, extractErrorStack as extractAnyErrorStack } from './src/utils/gojs-overview-noise';
 
@@ -498,6 +498,8 @@ async function startApplication() {
     startTime: START_TIME,
     ...readStartupTraceLocationSummary(),
   });
+  // A widget ticket navigation needs one fresh shell load, not a permanent SW bypass.
+  consumeWidgetBootstrapWorkerBypass();
   
   // 添加启动超时保护（15秒）
   const startupTimeout = setTimeout(() => {

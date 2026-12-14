@@ -31,6 +31,7 @@ const ANDROID_WIDGET_BOOTSTRAP_PARAMS = [
   'widgetPendingPushToken',
   'widgetBootstrapPhase',
   'widgetOriginOwnerUserId',
+  'widgetOwnerUserId',
 ] as const;
 
 export interface StartupEntryIntent {
@@ -145,6 +146,19 @@ function readStartupEntryParams(routeUrl: string | null): URLSearchParams | null
     return null;
   }
 
+  // Android launches the app shell as `?ts=...#/projects?...` (and older links
+  // may use `#!/projects?...`). The route's real query is in the fragment, while
+  // the top-level query only carries cache-busting parameters.
+  const fragmentIndex = routeUrl.indexOf('#');
+  if (fragmentIndex >= 0) {
+    const fragment = routeUrl.slice(fragmentIndex + 1);
+    const fragmentQueryIndex = fragment.indexOf('?');
+    if (fragmentQueryIndex >= 0) {
+      const fragmentQuery = fragment.slice(fragmentQueryIndex + 1);
+      if (fragmentQuery) return new URLSearchParams(fragmentQuery);
+    }
+  }
+
   const queryIndex = routeUrl.indexOf('?');
   if (queryIndex < 0) {
     return null;
@@ -207,6 +221,14 @@ function readAndroidWidgetBootstrapParams(routeUrl: string | null): URLSearchPar
   if (!params) return null;
   if (ANDROID_WIDGET_BOOTSTRAP_PARAMS.some(name => params.getAll(name).length > 1)) return null;
   return params;
+}
+
+function readAndroidWidgetOriginOwnerUserId(params: URLSearchParams): string | null | 'invalid' {
+  const canonical = readSingleParam(params, 'widgetOriginOwnerUserId');
+  const legacy = readSingleParam(params, 'widgetOwnerUserId');
+  if (canonical === 'duplicate' || legacy === 'duplicate') return 'invalid';
+  if (canonical !== null && legacy !== null && canonical !== legacy) return 'invalid';
+  return canonical !== null ? canonical : legacy;
 }
 
 function isNonEmptyText(value: string | null, maxLength = 256): value is string {
@@ -321,7 +343,8 @@ export function resolveAndroidWidgetBootstrapRequest(routeUrl: string | null): A
   const sizeBucket = params.get('widgetSizeBucket');
   const bootstrapNonce = params.get('widgetBootstrapNonce');
   const pendingPushToken = params.get('widgetPendingPushToken');
-  const originOwnerUserId = params.get('widgetOriginOwnerUserId');
+  const originOwnerUserId = readAndroidWidgetOriginOwnerUserId(params);
+  if (originOwnerUserId === 'invalid') return null;
   const bootstrapTicket = params.get('widgetBootstrapTicket');
   const bootstrapTicketId = params.get('widgetBootstrapTicketId');
 

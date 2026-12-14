@@ -10,6 +10,19 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.*
+import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLHandshakeException
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import okhttp3.tls.HandshakeCertificates
+import okhttp3.tls.HeldCertificate
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
@@ -226,6 +239,208 @@ class NanoflowWidgetBootstrapTicketsTest {
     } finally {
       context.widgetDataStore.edit { it.clear() }
     }
+  }
+
+  @Test fun `ticket transport budgets cover measured cold issuance latency`() {
+    val client = newTicketHttpClientBuilder().build()
+    assertEquals(11_000, client.callTimeoutMillis)
+    assertEquals(2_000, client.connectTimeoutMillis)
+    assertEquals(8_000, client.readTimeoutMillis)
+    assertEquals(1_000, client.writeTimeoutMillis)
+  }
+  @Test fun `real TLS ticket response accepts a valid body`() = runBlocking {
+    val certificate = HeldCertificate.Builder().addSubjectAlternativeName("localhost").build()
+    val serverCertificates = HandshakeCertificates.Builder().heldCertificate(certificate).build()
+    val clientCertificates = HandshakeCertificates.Builder()
+      .addTrustedCertificate(certificate.certificate)
+      .build()
+    val server = MockWebServer()
+    server.useHttps(serverCertificates.sslSocketFactory(), false)
+    server.dispatcher = object : Dispatcher() {
+      override fun dispatch(request: RecordedRequest): MockResponse {
+        val body = request.body.readUtf8()
+        return MockResponse().setResponseCode(200).setBody(response(body))
+      }
+    }
+    server.start()
+    try {
+      val client = newTicketHttpClientBuilder()
+        .sslSocketFactory(clientCertificates.sslSocketFactory(), clientCertificates.trustManager)
+        .hostnameVerifier { _, _ -> true }
+        .build()
+      val issuer = NanoflowWidgetBootstrapTickets(
+        now = { at },
+        endpoint = server.url("/functions/v1/widget-bootstrap-ticket").toString(),
+        client = client,
+      )
+      assertEquals(opaque, issuer.attach(scope()) { true }.bootstrapTicket)
+    } finally {
+      server.shutdown()
+    }
+  }
+  @Test fun `real TLS transport reports bounded stage timings and protocol`() = runBlocking {
+    val certificate = HeldCertificate.Builder().addSubjectAlternativeName("localhost").build()
+    val serverCertificates = HandshakeCertificates.Builder().heldCertificate(certificate).build()
+    val clientCertificates = HandshakeCertificates.Builder()
+      .addTrustedCertificate(certificate.certificate)
+      .build()
+    val stages = mutableListOf<Triple<String, Long, String?>>()
+    val server = MockWebServer()
+    server.useHttps(serverCertificates.sslSocketFactory(), false)
+    server.dispatcher = object : Dispatcher() {
+      override fun dispatch(request: RecordedRequest): MockResponse {
+        return MockResponse().setResponseCode(200).setBody(response(request.body.readUtf8()))
+      }
+    }
+    server.start()
+    try {
+      val client = newTicketHttpClientBuilder { stage, elapsedMs, protocol ->
+        stages += Triple(stage, elapsedMs, protocol)
+      }
+        .sslSocketFactory(clientCertificates.sslSocketFactory(), clientCertificates.trustManager)
+        .hostnameVerifier { _, _ -> true }
+        .build()
+      val issuer = NanoflowWidgetBootstrapTickets(
+        now = { at },
+        endpoint = server.url("/functions/v1/widget-bootstrap-ticket").toString(),
+        client = client,
+      )
+      assertEquals(opaque, issuer.attach(scope()) { true }.bootstrapTicket)
+      withTimeout(1_000L) { while (stages.none { it.first == "callEnd" }) delay(5L) }
+
+      val expectedStages = setOf("callStart", "connectStart", "secureConnectStart", "secureConnectEnd",
+        "connectionAcquired", "requestHeadersEnd", "responseHeadersStart", "responseHeadersEnd",
+        "responseBodyStart", "responseBodyEnd", "callEnd")
+      val names = stages.map { it.first }
+      expectedStages.forEach { assertContains(names, it) }
+      assertTrue(stages.all { it.first in expectedStages })
+      assertTrue(stages.zipWithNext().all { (first, second) -> second.second >= first.second })
+      assertTrue(stages.any { it.first == "responseHeadersEnd" && !it.third.isNullOrBlank() })
+    } finally {
+      server.shutdown()
+    }
+  }
+  @Test fun `transport failures classify into stable body-free reasons`() {
+    assertEquals(TICKET_REASON_CONNECT, classifyTicketTransportFailure(InterruptedIOException("connect timed out")))
+    assertEquals(TICKET_REASON_CONNECT, classifyTicketTransportFailure(SocketTimeoutException("connect timed out")))
+    assertEquals(TICKET_REASON_CONNECT, classifyTicketTransportFailure(ConnectException("refused")))
+    assertEquals(TICKET_REASON_TIMEOUT, classifyTicketTransportFailure(InterruptedIOException("timeout")))
+    assertEquals(TICKET_REASON_READ, classifyTicketTransportFailure(SocketTimeoutException("read timed out")))
+    assertEquals(TICKET_REASON_DNS, classifyTicketTransportFailure(UnknownHostException("host")))
+    assertEquals(TICKET_REASON_TLS, classifyTicketTransportFailure(SSLHandshakeException("tls")))
+    assertEquals(TICKET_REASON_TRANSPORT, classifyTicketTransportFailure(IOException("boom")))
+    assertEquals("http-409", ticketHttpStatusReason(409))
+  }
+
+  @Test fun `real ticket response path maps status size and read timeout`() = runBlocking {
+    val certificate = HeldCertificate.Builder().addSubjectAlternativeName("localhost").build()
+    val serverCertificates = HandshakeCertificates.Builder().heldCertificate(certificate).build()
+    val clientCertificates = HandshakeCertificates.Builder()
+      .addTrustedCertificate(certificate.certificate)
+      .build()
+    val server = MockWebServer()
+    server.useHttps(serverCertificates.sslSocketFactory(), false)
+    server.start()
+    try {
+      val stages = mutableListOf<String>()
+      val client = newTicketHttpClientBuilder { stage, _, _ -> stages += stage }
+        .readTimeout(150, TimeUnit.MILLISECONDS)
+        .sslSocketFactory(clientCertificates.sslSocketFactory(), clientCertificates.trustManager)
+        .hostnameVerifier { _, _ -> true }
+        .build()
+      val endpoint = server.url("/functions/v1/widget-bootstrap-ticket").toString()
+      fun issuer() = NanoflowWidgetBootstrapTickets(now = { at }, endpoint = endpoint, client = client)
+
+      server.enqueue(MockResponse().setResponseCode(409).setBody("ignored"))
+      assertEquals("http-409", assertFailsWith<NanoflowWidgetBootstrapTicketUnavailable> {
+        issuer().attach(scope()) { true }
+      }.reason)
+
+      server.enqueue(MockResponse().setResponseCode(200).setBody("x".repeat(16_385)))
+      assertEquals(TICKET_REASON_RESPONSE_TOO_LARGE, assertFailsWith<NanoflowWidgetBootstrapTicketUnavailable> {
+        issuer().attach(scope()) { true }
+      }.reason)
+
+      server.enqueue(MockResponse().setResponseCode(200).setBody("{}").setBodyDelay(2, TimeUnit.SECONDS))
+      assertEquals(TICKET_REASON_READ, assertFailsWith<NanoflowWidgetBootstrapTicketUnavailable> {
+        issuer().attach(scope()) { true }
+      }.reason)
+      assertTrue(stages.contains("callFailed"))
+    } finally {
+      server.shutdown()
+    }
+  }
+
+  @Test fun `real TLS redirect is not followed and target server stays untouched`() = runBlocking {
+    val certificate = HeldCertificate.Builder().addSubjectAlternativeName("localhost").build()
+    val serverCertificates = HandshakeCertificates.Builder().heldCertificate(certificate).build()
+    val clientCertificates = HandshakeCertificates.Builder()
+      .addTrustedCertificate(certificate.certificate)
+      .build()
+    val redirectServer = MockWebServer()
+    val targetServer = MockWebServer()
+    redirectServer.useHttps(serverCertificates.sslSocketFactory(), false)
+    targetServer.useHttps(serverCertificates.sslSocketFactory(), false)
+    redirectServer.start()
+    targetServer.start()
+    try {
+      redirectServer.dispatcher = object : Dispatcher() {
+        override fun dispatch(request: RecordedRequest): MockResponse =
+          MockResponse()
+            .setResponseCode(302)
+            .addHeader("Location", targetServer.url("/functions/v1/widget-bootstrap-ticket").toString())
+      }
+      val client = newTicketHttpClientBuilder()
+        .sslSocketFactory(clientCertificates.sslSocketFactory(), clientCertificates.trustManager)
+        .hostnameVerifier { _, _ -> true }
+        .build()
+      val issuer = NanoflowWidgetBootstrapTickets(
+        now = { at },
+        endpoint = redirectServer.url("/functions/v1/widget-bootstrap-ticket").toString(),
+        client = client,
+      )
+
+      val reason = assertFailsWith<NanoflowWidgetBootstrapTicketUnavailable> {
+        issuer.attach(scope()) { true }
+      }.reason
+
+      assertEquals("http-302", reason)
+      assertEquals(1, redirectServer.requestCount)
+      assertEquals(0, targetServer.requestCount)
+    } finally {
+      redirectServer.shutdown()
+      targetServer.shutdown()
+    }
+  }
+  @Test fun `deadline and stale carry exact reasons`() = runBlocking {
+    val slow = NanoflowWidgetBootstrapTickets({ at }, totalTimeoutMs = 50L) { kotlinx.coroutines.delay(5_000L); "" }
+    assertEquals(TICKET_REASON_DEADLINE,
+      assertFailsWith<NanoflowWidgetBootstrapTicketUnavailable> { slow.attach(scope()) { true } }.reason)
+    val current = NanoflowWidgetBootstrapTickets({ at }) { response(it) }
+    assertEquals(TICKET_REASON_STALE,
+      assertFailsWith<NanoflowWidgetBootstrapTicketUnavailable> { current.attach(scope()) { false } }.reason)
+  }
+
+  private fun mutationCase(
+    mutate: (MutableMap<String, JsonElement>) -> Unit,
+    reason: String,
+  ): Pair<(MutableMap<String, JsonElement>) -> Unit, String> = mutate to reason
+  @Test fun `validation failures carry exact protocol identity expiry ticketing reasons`() = runBlocking {
+    val cases = listOf(
+      mutationCase({ it["protocolVersion"] = JsonPrimitive(2) }, TICKET_REASON_RESPONSE_PROTOCOL),
+      mutationCase({ it["ok"] = JsonPrimitive(false) }, TICKET_REASON_RESPONSE_PROTOCOL),
+      mutationCase({ it["deviceId"] = JsonPrimitive(uuid(99)) }, TICKET_REASON_RESPONSE_IDENTITY),
+      mutationCase({ it["expiresAtMs"] = JsonPrimitive(at) }, TICKET_REASON_RESPONSE_EXPIRY),
+      mutationCase({ it["ticket"] = JsonPrimitive("v1.bad.bad") }, TICKET_REASON_RESPONSE_TICKET),
+      mutationCase({ it.remove("expiresAtMs") }, TICKET_REASON_RESPONSE_EXPIRY),
+    )
+    for ((mutate, reason) in cases) {
+      val issuer = NanoflowWidgetBootstrapTickets({ at }) { body -> response(body, mutate) }
+      assertEquals(reason, assertFailsWith<NanoflowWidgetBootstrapTicketUnavailable> { issuer.attach(scope()) { true } }.reason)
+    }
+    val malformed = NanoflowWidgetBootstrapTickets({ at }) { "{" }
+    assertEquals(TICKET_REASON_RESPONSE_SHAPE,
+      assertFailsWith<NanoflowWidgetBootstrapTicketUnavailable> { malformed.attach(scope()) { true } }.reason)
   }
 
   @Test fun `ordinary workspace launch needs no ticket or network`() {

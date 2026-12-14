@@ -44,6 +44,8 @@ describe('GateOverlayComponent', () => {
   const recoveryExporting = signal(false);
   const mockRecoveryDownload = {
     exporting: recoveryExporting,
+    rawEvidenceAvailable: signal(false),
+    exportRawEvidence: vi.fn<() => Promise<void>>(),
     export: vi.fn<() => Promise<void>>(),
   };
 
@@ -54,6 +56,8 @@ describe('GateOverlayComponent', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
     recoveryExporting.set(false);
+    mockRecoveryDownload.rawEvidenceAvailable.set(false);
+    mockRecoveryDownload.exportRawEvidence.mockResolvedValue(undefined);
     mockRecoveryDownload.export.mockResolvedValue(undefined);
 
     layers.set([
@@ -91,6 +95,23 @@ describe('GateOverlayComponent', () => {
   afterEach(() => {
     fixture?.destroy();
     TestBed.resetTestingModule();
+  });
+
+  it('offers raw evidence only after divergence and never changes Gate state', async () => {
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('[data-testid="gate-raw-evidence-export"]')).toBeNull();
+    mockRecoveryDownload.rawEvidenceAvailable.set(true);
+    fixture.detectChanges();
+    const button = fixture.nativeElement.querySelector('[data-testid="gate-raw-evidence-export"]');
+    button.click();
+    await fixture.whenStable();
+    expect(mockRecoveryDownload.exportRawEvidence).toHaveBeenCalledTimes(1);
+    expect(mockRecoveryDownload.export).not.toHaveBeenCalled();
+    expect(mockGateService.markAsRead).not.toHaveBeenCalled();
+    expect(mockGateService.markAsCompleted).not.toHaveBeenCalled();
+    recoveryExporting.set(true);
+    fixture.detectChanges();
+    expect(button.disabled).toBe(true);
   });
 
   it('should render gate overlay with rubble chips and strata preview', () => {

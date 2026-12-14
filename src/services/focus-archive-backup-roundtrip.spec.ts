@@ -57,7 +57,16 @@ function reader() {
   return new DisasterBackupLocalStateReader({
     conflictStorage: { getAllConflicts: vi.fn().mockResolvedValue([]) },
     externalSourceCache: { loadPendingLinks: vi.fn().mockResolvedValue([]) },
-    attachmentUploadOutbox: null,
+    attachmentUploadOutbox: {
+      snapshotPendingUploadsForExport: async () => ({
+        records: [],
+        legacyEvidence: [],
+        readWindow: {
+          startedAt: '1970-01-01T00:00:00.000Z',
+          finishedAt: '1970-01-01T00:00:00.000Z',
+        },
+      }),
+    },
     dataSafetyAuditPersistence: new DataSafetyAuditPersistence(),
   });
 }

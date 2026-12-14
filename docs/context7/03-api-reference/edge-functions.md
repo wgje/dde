@@ -2,7 +2,7 @@
 title: Edge Functions API Reference
 status: canonical
 audience: ai-agent, maintainer, operator
-last_verified: 2026-11-10
+last_verified: 2026-12-14
 source_paths:
   - supabase/functions/
   - src/config/focus.config.ts
@@ -63,3 +63,10 @@ Configure the Edge Function secret with `supabase secrets set VIRUS_RESCAN_CRON_
 - Never return secrets.
 - Preserve CORS for browser calls.
 - Use structured errors.
+
+
+## Widget bootstrap ticket issue latency (2026-12-14 candidate)
+
+`widget-bootstrap-ticket` issues and redeems short-lived bootstrap tickets; ticket success alone does not prove widget registration or summary connectivity. Issue enforces the IP quota before device work, then overlaps device quota enforcement with read-only device lookup. The quota is awaited before using the handled lookup result: a denied quota returns promptly even when lookup stalls or rejects, and lookup rejection is consumed. The read-only lookup may still finish in the background; this is not cancellation of all downstream work. The candidate has focused handler regression coverage for IP denial, concurrent start, quota precedence, and stalled lookup. Deployment/source-parity and authenticated binding readback remain separate acceptance steps.
+
+The native ticket navigation adds a top-level `ngsw-bypass` only for widget bootstrap; Web startup removes that one-shot marker with `replaceState` while preserving history state, other query parameters and the ticket fragment. Ordinary offline workspace navigation and general startup recovery keep their existing worker policy. The bootstrap fragment's registration origin owner is `widgetOriginOwnerUserId`; callbacks retain their own `widgetOwnerUserId` field. Ambiguous aliases must fail closed.

@@ -7,6 +7,7 @@ import {
   type LocalBackupUiRestoreWriterHandle,
 } from '../../../../services/local-backup-ui-restore-writer-quiescence-tracker';
 import { minifyItem as minifyItemPure } from './retry-queue-fingerprint';
+import { canonicalizePersistedValue } from '../../../../services/action-queue-identity.helpers';
 import type {
   DbInitFinalize,
   PersistedRetryQueueItem,
@@ -23,11 +24,24 @@ type RetryQueueIdbFallbackEnvelopeSnapshot = {
   envelopeItemsDigest: string;
 };
 type RetryQueueIdbFallbackRecoveryPlan = { snapshot: RetryQueueIdbFallbackEnvelopeSnapshot; mergedItems: RetryQueueItem[]; idbDigest: string };
-type RetryQueueIdbSaveCapture = { persistedDigest?: string };
+type RetryQueueIdbSaveCapture = { persistedDigest?: string; committedItems?: RetryQueueItem[] };
 type RetryQueueIdbLoadResult = { clean: PersistedRetryQueueItem[]; dirtyKeys: string[] };
+
+export class RetryQueueStorageIdentityConflictError extends Error {
+  constructor(
+    readonly entityKey: string,
+    readonly queueIds: string[],
+    readonly operationIds: string[],
+  ) {
+    super('RetryQueue storage identity conflict');
+    this.name = 'RetryQueueStorageIdentityConflictError';
+  }
+}
 
 export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
   protected saveDebounceWriter: LocalBackupUiRestoreWriterHandle | null = null;
+  /** Last operation actually observed in durable storage for each queue id. */
+  private durableOperationByQueueId = new Map<string, string>();
   // ==================== IndexedDB 支持 ====================
 
   /**
@@ -140,12 +154,14 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     const recoveryPlan = this.buildIdbFallbackRecoveryPlan(items);
     const loadItems = recoveryPlan?.mergedItems ?? items;
     const { safeItems, removedCount, repairedOperationIdCount } = this.sanitizeLoadedItems(loadItems);
+    if (!recoveryPlan) this.assertNoRetryQueueIdentityDivergence(safeItems, []);
     if (!this.isStorageLoadTokenCurrent(loadToken)) {
       this.logStaleStorageLoad(loadToken, 'loadFromStorage:idb-sanitized');
       return true;
     }
 
     const duplicateRemovedCount = this.applyLoadedItems(safeItems);
+    this.rememberDurableOperations(this.getPersistedItems());
     this.logger.info('从 IndexedDB 加载队列', {
       count: loadItems.length,
       visibleCount: this.queue.length,
@@ -170,11 +186,13 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     }
 
     const { safeItems, removedCount, repairedOperationIdCount } = this.sanitizeLoadedItems(localStorageItems);
+    this.assertNoRetryQueueIdentityDivergence(safeItems, []);
     if (!this.isStorageLoadTokenCurrent(loadToken)) {
       this.logStaleStorageLoad(loadToken, 'loadFromStorage:localStorage-sanitized');
       return;
     }
 
+    this.durableOperationByQueueId.clear();
     const duplicateRemovedCount = this.applyLoadedItems(safeItems);
     this.finishLoadedQueueItems(removedCount + duplicateRemovedCount, repairedOperationIdCount);
     this.markOwnerStorageLoadSucceeded(loadToken);
@@ -350,10 +368,13 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
 
       if (db) {
         const fallbackSnapshot = this.readIdbFallbackEnvelopeSnapshot();
+        const previousDurableOperations = new Map(this.durableOperationByQueueId);
         const saveCapture: RetryQueueIdbSaveCapture = {};
         const success = await this.saveToIdb(db, saveCapture);
         if (success) {
           await this.settleSavedIdbFallback(db, fallbackSnapshot, saveCapture.persistedDigest);
+          this.rememberDurableOperations(saveCapture.committedItems ?? []);
+          this.refreshLocalStorageMirrorAfterIdbCommit(previousDurableOperations);
           if ((this.queuePressureReason() ?? '').startsWith('storage_')) {
             this.clearPressureMode();
           }
@@ -364,6 +385,10 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       // 降级到 localStorage
       return this.saveToLocalStorage({ unresolvedIdbFallback: true });
     } catch (e) {
+      if (e instanceof RetryQueueStorageIdentityConflictError) {
+        // A concurrent queue identity must not be resolved by the LS winner policy.
+        throw e;
+      }
       this.logger.warn('saveToStorage 失败，降级到 localStorage', e);
       try {
         return this.saveToLocalStorage({ unresolvedIdbFallback: true });
@@ -374,13 +399,59 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     }
   }
 
+  private refreshLocalStorageMirrorAfterIdbCommit(
+    previousDurableOperations: ReadonlyMap<string, string>,
+  ): void {
+    const envelope = this.readLocalStorageEnvelope({ logErrors: false });
+    // A proof that is still unresolved, or was replaced by a concurrent writer,
+    // is evidence and must not be overwritten by this IDB success path.
+    if (!envelope || envelope.idbFallbackProof !== undefined) return;
+    if (!this.localStorageMirrorMatchesObservedPredecessor(envelope, previousDurableOperations)) return;
+    // Only a mirror whose observed operations match the predecessor we loaded
+    // may be refreshed from the newly confirmed IDB state.
+    this.saveToLocalStorage({
+      allowExpectedSupersession: true,
+      allowCurrentDurableSupersession: true,
+    });
+  }
+
+  private localStorageMirrorMatchesObservedPredecessor(
+    envelope: RetryQueueLocalStorageEnvelope,
+    previousDurableOperations: ReadonlyMap<string, string>,
+  ): boolean {
+    const ownerUserId = this.getCurrentOwnerUserId();
+    const expectedKeys = new Set([...previousDurableOperations.keys()].filter(key =>
+      key.startsWith(`${ownerUserId}\u0000`),
+    ));
+    const actualItems = new Map<string, RetryQueueItem>();
+    for (const item of envelope.items) {
+      if (item.sourceUserId !== ownerUserId) continue;
+      const key = this.getQueueOperationKey(item as RetryQueueItem);
+      // Preserve the previous first-match behavior if malformed input repeats a key.
+      if (!actualItems.has(key)) actualItems.set(key, item as RetryQueueItem);
+    }
+    const actualKeys = new Set(actualItems.keys());
+    if (expectedKeys.size !== actualKeys.size) return false;
+    for (const expectedKey of expectedKeys) {
+      if (!actualKeys.has(expectedKey)) return false;
+    }
+    for (const [key, operationId] of previousDurableOperations) {
+      if (!key.startsWith(`${ownerUserId}\u0000`)) continue;
+      const actual = actualItems.get(key);
+      if (!actual || actual.operationId !== operationId) return false;
+    }
+    return true;
+  }
+
   /**
    * 同步保存（用于 beforeunload）
    */
   protected saveToStorageSync(): void {
     return runLocalBackupUiRestoreWriterContinuationSync(
       this.getCurrentOwnerUserId(), 'retry-queue', () => {
-        this.saveToLocalStorage();
+        // beforeunload cannot wait for IndexedDB. Mark this snapshot as an unresolved
+        // fallback so the next startup can recover it instead of treating it as stale.
+        this.saveToLocalStorage({ unresolvedIdbFallback: true });
       },
     );
   }
@@ -392,11 +463,12 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     db: IDBDatabase,
     capture: RetryQueueIdbSaveCapture = {},
   ): Promise<boolean> {
-    return new Promise((resolve) => {
+    return new Promise<boolean>((resolve, reject) => {
       try {
         const transaction = db.transaction(this.DB_CONFIG.storeName, 'readwrite');
         const store = transaction.objectStore(this.DB_CONFIG.storeName);
         let items = this.getPersistedItems();
+        let mergeError: unknown = null;
 
         transaction.oncomplete = () => {
           this.logger.debug('保存到 IndexedDB 成功', {
@@ -413,6 +485,10 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
         };
 
         transaction.onabort = () => {
+          if (mergeError instanceof RetryQueueStorageIdentityConflictError) {
+            reject(mergeError);
+            return;
+          }
           this.logger.error('保存到 IndexedDB 中止', transaction.error);
           resolve(false);
         };
@@ -420,16 +496,30 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
         const existingItemsRequest = store.getAll();
 
         existingItemsRequest.onsuccess = () => {
-          const existingItems = Array.isArray(existingItemsRequest.result)
-            ? existingItemsRequest.result as PersistedRetryQueueItem[]
-            : [];
-          items = this.mergeStoredRetryQueueItems(existingItems, items);
-          capture.persistedDigest = this.computeRetryQueueItemDigest(items);
+          try {
+            const existingItems = Array.isArray(existingItemsRequest.result)
+              ? existingItemsRequest.result as PersistedRetryQueueItem[]
+              : [];
+            items = this.mergeStoredRetryQueueItems(existingItems, items, { allowExpectedSupersession: true });
+            capture.committedItems = items.map(item => ({ ...item }));
+            capture.persistedDigest = this.computeRetryQueueItemDigest(items);
 
-          store.clear();
+            store.clear();
 
-          for (const item of items) {
-            store.put(this.minifyItem(item));
+            for (const item of items) {
+              store.put(this.minifyItem(item));
+            }
+          } catch (error) {
+            mergeError = error;
+            try {
+              transaction.abort();
+            } catch {
+              if (mergeError instanceof RetryQueueStorageIdentityConflictError) {
+                reject(mergeError);
+              } else {
+                resolve(false);
+              }
+            }
           }
         };
 
@@ -465,12 +555,20 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
    * 保存到 localStorage
    */
   protected saveToLocalStorage(
-    options: { unresolvedIdbFallback?: boolean } = {},
+    options: {
+      unresolvedIdbFallback?: boolean;
+      allowExpectedSupersession?: boolean;
+      allowCurrentDurableSupersession?: boolean;
+    } = {},
   ): boolean {
     if (typeof localStorage === 'undefined') return false;
 
     try {
-      const items = this.mergeLocalStorageItemsForFallback(this.getPersistedItems());
+      const items = this.mergeLocalStorageItemsForFallback(
+        this.getPersistedItems(),
+        options.allowExpectedSupersession === true,
+        options.allowCurrentDurableSupersession === true,
+      );
       const minifiedItems = items.map(item => this.minifyItem(item));
       const savedAt = Date.now();
       const existingProof = this.parseIdbFallbackProof(
@@ -505,6 +603,12 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       }
       return true;
     } catch (e) {
+      if (e instanceof RetryQueueStorageIdentityConflictError) {
+        this.logger.warn('RetryQueue localStorage merge detected a concurrent queue identity; keeping original evidence', {
+          code: 'retry-queue-storage-identity-conflict',
+        });
+        return false;
+      }
       if ((e as Error).name === 'QuotaExceededError') {
         this.enterPressureMode('storage_quota_exceeded');
         this.logger.error('localStorage 配额超限，拒绝淘汰历史写入', {
@@ -518,14 +622,172 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     }
   }
 
-  private mergeLocalStorageItemsForFallback(currentItems: RetryQueueItem[]): RetryQueueItem[] {
-    return this.mergeStoredRetryQueueItems(this.loadFromLocalStorage(), currentItems);
+  private mergeLocalStorageItemsForFallback(
+    currentItems: RetryQueueItem[],
+    allowExpectedSupersession = false,
+    allowCurrentDurableSupersession = false,
+  ): RetryQueueItem[] {
+    return this.mergeStoredRetryQueueItems(
+      this.loadFromLocalStorage(),
+      currentItems,
+      { allowExpectedSupersession, allowCurrentDurableSupersession },
+    );
+  }
+
+  private assertSameQueueOperationPrecondition(
+    storedItems: PersistedRetryQueueItem[],
+    currentItems: Array<PersistedRetryQueueItem | RetryQueueItem>,
+    allowExpectedSupersession: boolean,
+    allowCurrentDurableSupersession: boolean,
+  ): void {
+    const storedByQueueIdentity = new Map<string, PersistedRetryQueueItem>();
+    for (const stored of storedItems) {
+      storedByQueueIdentity.set(
+        this.getQueueOperationKey(stored as RetryQueueItem),
+        stored,
+      );
+    }
+    for (const current of currentItems) {
+      const currentOperationId = typeof current.operationId === 'string' ? current.operationId : '';
+      const stored = storedByQueueIdentity.get(
+        this.getQueueOperationKey(current as RetryQueueItem),
+      );
+      if (!stored || stored.operationId === currentOperationId) continue;
+      const expected = this.durableOperationByQueueId.get(this.getQueueOperationKey(current as RetryQueueItem));
+      if (allowCurrentDurableSupersession && expected === currentOperationId) continue;
+      if (!expected || expected !== stored.operationId) {
+        throw new RetryQueueStorageIdentityConflictError(
+          this.getRetryQueueItemStorageKey(current as RetryQueueItem),
+          [stored.id, current.id],
+          [stored.operationId ?? '', currentOperationId],
+        );
+      }
+      if (!allowExpectedSupersession && !allowCurrentDurableSupersession) {
+        throw new RetryQueueStorageIdentityConflictError(
+          this.getRetryQueueItemStorageKey(current as RetryQueueItem),
+          [stored.id, current.id],
+          [stored.operationId ?? '', currentOperationId],
+        );
+      }
+    }
+  }
+
+  private assertSameQueueOperationPayloadEquality(
+    storedItems: Array<PersistedRetryQueueItem | RetryQueueItem>,
+    currentItems: Array<PersistedRetryQueueItem | RetryQueueItem>,
+  ): void {
+    const storedByQueueIdentity = new Map<string, PersistedRetryQueueItem | RetryQueueItem>();
+    for (const stored of storedItems) {
+      storedByQueueIdentity.set(this.getQueueOperationKey(stored as RetryQueueItem), stored);
+    }
+    for (const current of currentItems) {
+      const stored = storedByQueueIdentity.get(this.getQueueOperationKey(current as RetryQueueItem));
+      if (!stored || stored.operationId !== current.operationId) continue;
+      const storedPayload = this.canonicalRetryQueuePayload(stored);
+      const currentPayload = this.canonicalRetryQueuePayload(current);
+      if (storedPayload === null || currentPayload === null || storedPayload !== currentPayload) {
+        throw new RetryQueueStorageIdentityConflictError(
+          this.getRetryQueueItemStorageKey(current as RetryQueueItem),
+          [stored.id, current.id],
+          [stored.operationId ?? '', current.operationId ?? ''],
+        );
+      }
+    }
+  }
+
+  private canonicalRetryQueuePayload(
+    item: PersistedRetryQueueItem | RetryQueueItem,
+  ): string | null {
+    let payload: string | null = null;
+    try {
+      const data = item.data && typeof item.data === 'object'
+        ? { ...(item.data as unknown as Record<string, unknown>) }
+        : item.data;
+      if (item.type === 'task' && data && typeof data === 'object') {
+        delete (data as Record<string, unknown>)['displayId'];
+      }
+      // createdAt/retryCount/lastFailure are queue lifecycle metadata, not the
+      // business payload. Keep operation/project/CAS fields in the comparison.
+      payload = canonicalizePersistedValue({
+        type: item.type,
+        operation: item.operation,
+        projectId: item.projectId ?? null,
+        data,
+        taskIdsToDelete: item.taskIdsToDelete ?? null,
+        taskDeleteBaseUpdatedAtMap: item.taskDeleteBaseUpdatedAtMap ?? null,
+        writeIntent: item.writeIntent ?? null,
+      });
+    } catch {
+      // A non-canonical payload is treated as unsafe by the caller; no fallback
+      // equality or winner is inferred here.
+    }
+    return payload;
+  }
+
+  private getQueueOperationKey(item: RetryQueueItem): string {
+    return [
+      this.resolveItemOwnerUserId(item),
+      item.id,
+      item.type,
+      item.data.id,
+    ].join('\u0000');
+  }
+
+  private rememberDurableOperations(items: RetryQueueItem[]): void {
+    const next = new Map<string, string>();
+    for (const item of items) {
+      if (typeof item.operationId === 'string' && item.operationId.length > 0) {
+        next.set(this.getQueueOperationKey(item), item.operationId);
+      }
+    }
+    this.durableOperationByQueueId = next;
+  }
+
+  private assertNoRetryQueueIdentityDivergence(
+    storedItems: PersistedRetryQueueItem[],
+    currentItems: Array<PersistedRetryQueueItem | RetryQueueItem>,
+    allowSameQueueIdSupersession = false,
+  ): void {
+    const byEntity = new Map<string, { ids: Set<string>; operationIds: Set<string> }>();
+    const append = (items: Array<PersistedRetryQueueItem | RetryQueueItem>): void => {
+      for (const item of items) {
+        if (!this.isMergeableStoredRetryQueueItem(item) || this.locallyRemovedRetryItemIds.has(item.id)) continue;
+        const key = this.getRetryQueueItemStorageKey(item as RetryQueueItem);
+        const group = byEntity.get(key) ?? { ids: new Set<string>(), operationIds: new Set<string>() };
+        group.ids.add(item.id);
+        if (typeof item.operationId === 'string' && item.operationId.length > 0) {
+          group.operationIds.add(item.operationId);
+        }
+        byEntity.set(key, group);
+      }
+    };
+    append(storedItems);
+    append(currentItems);
+
+    for (const [entityKey, group] of byEntity) {
+      if (group.ids.size <= 1) {
+        if (!allowSameQueueIdSupersession && group.operationIds.size > 1) {
+          throw new RetryQueueStorageIdentityConflictError(entityKey, [...group.ids], [...group.operationIds]);
+        }
+        continue;
+      }
+      throw new RetryQueueStorageIdentityConflictError(entityKey, [...group.ids], [...group.operationIds]);
+    }
   }
 
   private mergeStoredRetryQueueItems(
     storedItems: PersistedRetryQueueItem[],
     currentItems: RetryQueueItem[],
+    options: { allowExpectedSupersession?: boolean; allowCurrentDurableSupersession?: boolean } = {},
   ): RetryQueueItem[] {
+    this.assertNoRetryQueueIdentityDivergence(storedItems, currentItems, true);
+    this.assertSameQueueOperationPrecondition(
+      storedItems,
+      currentItems,
+      options.allowExpectedSupersession === true,
+      options.allowCurrentDurableSupersession === true,
+    );
+    this.assertSameQueueOperationPayloadEquality(storedItems, currentItems);
     const merged = new Map<string, RetryQueueItem>();
 
     for (const item of storedItems) {
@@ -590,6 +852,11 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     idbItems: PersistedRetryQueueItem[],
     fallbackItems: PersistedRetryQueueItem[],
   ): RetryQueueItem[] {
+    // Proof identifies the fallback bytes, not an operation predecessor. Do not
+    // let recovery silently choose a winner across divergent queue identities.
+    this.assertNoRetryQueueIdentityDivergence(idbItems, fallbackItems);
+    this.assertSameQueueOperationPrecondition(idbItems, fallbackItems, false, false);
+    this.assertSameQueueOperationPayloadEquality(idbItems, fallbackItems);
     const merged = new Map<string, RetryQueueItem>();
     const appendItems = (items: PersistedRetryQueueItem[]): void => {
       for (const item of items) {
@@ -771,6 +1038,12 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     const key = this.getRetryQueueItemStorageKey(item);
     const existing = merged.get(key);
     if (!existing) {
+      merged.set(key, item);
+      return;
+    }
+    if (existing.id === item.id && existing.operationId !== item.operationId) {
+      // Same queue identity is an explicit refresh/supersession. The incoming
+      // in-memory item is the current intent, regardless of an older data timestamp.
       merged.set(key, item);
       return;
     }

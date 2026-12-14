@@ -6,6 +6,7 @@ import { DataSafetyAuditPersistence } from './data-safety-audit-persistence';
 import { normalizeParkedTaskCacheRestoreSnapshot } from './data-safety-indexeddb-local-state';
 import { DisasterBackupLocalStateReader } from './disaster-backup-local-state.reader';
 import { DisasterBackupService } from './disaster-backup.service';
+import { RETRY_QUEUE_EXPORT_DIVERGENCE_CODE } from './retry-queue-raw-evidence';
 import { seedStore } from './disaster-backup.service.spec-helpers';
 import { createOfflineCommandStore } from './sync/offline-command-store';
 import { createOfflineSyncCommand } from './sync/offline-sync-command-envelope';
@@ -29,6 +30,12 @@ async function deleteDb(name: string): Promise<void> {
   });
 }
 
+function emptyAttachmentOutbox() {
+  return {
+    snapshotPendingUploadsForExport: vi.fn().mockResolvedValue({ records: [], legacyEvidence: [] }),
+  };
+}
+
 function createReader(overrides: Partial<ConstructorParameters<typeof DisasterBackupLocalStateReader>[0]> = {}) {
   return new DisasterBackupLocalStateReader({
     conflictStorage: {
@@ -41,7 +48,7 @@ function createReader(overrides: Partial<ConstructorParameters<typeof DisasterBa
         { id: 'pending-link-1', targetId: 'task-1' },
       ]),
     },
-    attachmentUploadOutbox: null,
+    attachmentUploadOutbox: emptyAttachmentOutbox(),
     dataSafetyAuditPersistence: new DataSafetyAuditPersistence(),
     ...overrides,
   });
@@ -793,7 +800,7 @@ describe('DisasterBackupLocalStateReader', () => {
 
       await expect(
         createReader().readLocalState('user-1', new Set(['project-1'])),
-      ).rejects.toThrow(/RetryQueue export divergence/);
+      ).rejects.toMatchObject({ code: RETRY_QUEUE_EXPORT_DIVERGENCE_CODE });
     });
 
     it('fails closed when the same owner entity has different queue and operation identities', async () => {
@@ -811,7 +818,7 @@ describe('DisasterBackupLocalStateReader', () => {
 
       await expect(
         createReader().readLocalState('user-1', new Set(['project-1'])),
-      ).rejects.toThrow(/RetryQueue export divergence/);
+      ).rejects.toMatchObject({ code: RETRY_QUEUE_EXPORT_DIVERGENCE_CODE });
     });
 
     it.each([
@@ -921,16 +928,18 @@ describe('DisasterBackupLocalStateReader', () => {
     const recovery = { operationId: 'op-1', payload: { attachment: {
       id: 'attachment-1', storageGeneration: '11111111-1111-4111-8111-111111111111',
     } } };
-    const reader = createReader({ attachmentUploadOutbox: { listPendingUploads: vi.fn().mockResolvedValue([{
-      ownerUserId: 'user-1', operationId: 'op-1', attachmentId: 'attachment-1', blobKey: 'attachment-1',
-      fileName: 'file.txt', mimeType: 'text/plain', size: 2, createdAt: '2026-06-18T00:00:00.000Z',
-      blob: new Blob(['NF']), recovery,
-    }]) } });
+    const reader = createReader({ attachmentUploadOutbox: {
+      snapshotPendingUploadsForExport: vi.fn().mockResolvedValue({ records: [{
+        ownerUserId: 'user-1', operationId: 'op-1', attachmentId: 'attachment-1', blobKey: 'attachment-1',
+        fileName: 'file.txt', mimeType: 'text/plain', size: 2, createdAt: '2026-06-18T00:00:00.000Z',
+        blob: new Blob(['NF']), recovery,
+      }], legacyEvidence: [] }),
+    } });
     expect((await reader.readLocalState('user-1', new Set(['project-1']))).attachmentUploadOutbox?.[0].recovery).toEqual(recovery);
   });
 
   it('serializes pending attachment upload blobs when an outbox is available', async () => {
-    const listPendingUploads = vi.fn().mockResolvedValue([{
+    const snapshotPendingUploadsForExport = vi.fn().mockResolvedValue({ records: [{
       ownerUserId: 'user-1',
       operationId: 'attachment:create:attachment-1',
       attachmentId: 'attachment-1',
@@ -940,16 +949,16 @@ describe('DisasterBackupLocalStateReader', () => {
       size: 2,
       createdAt: '2026-06-18T00:00:00.000Z',
       blob: new Blob([new Uint8Array([78, 70])], { type: 'text/plain' }),
-    }]);
+    }], legacyEvidence: [] });
     const reader = createReader({
       attachmentUploadOutbox: {
-        listPendingUploads,
+        snapshotPendingUploadsForExport,
       },
     });
 
     const localState = await reader.readLocalState('user-1', new Set(['project-1']));
 
-    expect(listPendingUploads).toHaveBeenCalledWith('user-1');
+    expect(snapshotPendingUploadsForExport).toHaveBeenCalledWith('user-1');
     expect(localState.attachmentUploadOutbox).toEqual([{
       ownerUserId: 'user-1',
       operationId: 'attachment:create:attachment-1',
@@ -964,26 +973,38 @@ describe('DisasterBackupLocalStateReader', () => {
     }]);
   });
 
-  it('does not export attachment uploads when no owner scope was captured', async () => {
-    const listPendingUploads = vi.fn().mockResolvedValue([{
-      ownerUserId: 'user-1',
-      operationId: 'attachment:create:attachment-1',
-      attachmentId: 'attachment-1',
-      blobKey: 'attachment-1',
-      fileName: 'offline.txt',
-      mimeType: 'text/plain',
-      size: 2,
-      createdAt: '2026-06-18T00:00:00.000Z',
-      blob: new Blob(['NF'], { type: 'text/plain' }),
-    }]);
+  it('fails closed when the attachment upload outbox dependency is missing', async () => {
+    await expect(createReader({ attachmentUploadOutbox: null }).readLocalState('user-1', new Set(['project-1'])))
+      .rejects.toThrow(/attachment upload outbox/i);
+  });
+
+  it('fails closed when the attachment upload outbox owner scope is missing', async () => {
+    await expect(createReader({ attachmentUploadOutbox: null }).readLocalState(null, new Set(['project-1'])))
+      .rejects.toThrow(/attachment upload outbox/i);
+  });
+
+  it('keeps the reload checkpoint path compatible when the attachment outbox is unavailable', async () => {
+    const checkpoint = await createReader({ attachmentUploadOutbox: null })
+      .readReloadCheckpointState('user-1', new Set(['project-1']));
+
+    expect(checkpoint.localState.attachmentUploadOutbox).toEqual([]);
+  });
+
+  it('uses the strict export snapshot rather than the tolerant list path', async () => {
+    const snapshotPendingUploadsForExport = vi.fn().mockResolvedValue({ records: [], legacyEvidence: [] });
     const reader = createReader({
-      attachmentUploadOutbox: { listPendingUploads },
+      attachmentUploadOutbox: { snapshotPendingUploadsForExport } as never,
     });
 
-    const localState = await reader.readLocalState(null, new Set(['project-1']));
+    const state = await reader.readLocalState('user-1', new Set(['project-1']));
 
-    expect(listPendingUploads).not.toHaveBeenCalled();
-    expect(localState.attachmentUploadOutbox).toEqual([]);
+    expect(snapshotPendingUploadsForExport).toHaveBeenCalledWith('user-1');
+    expect(state.attachmentUploadOutbox).toEqual([]);
+  });
+
+  it('fails closed rather than exporting attachment uploads without an owner scope', async () => {
+    await expect(createReader().readLocalState(null, new Set(['project-1'])))
+      .rejects.toThrow(/attachment upload outbox/i);
   });
 
   it('exports Legacy Retry Review from only the captured owner bucket', async () => {

@@ -21,7 +21,17 @@ describe('pending offline snapshot evidence export', () => {
     const reader = new DisasterBackupLocalStateReader({
       conflictStorage: { getAllConflicts: vi.fn(async () => []) },
       externalSourceCache: { loadPendingLinks: vi.fn(async () => []) },
-      attachmentUploadOutbox: null, dataSafetyAuditPersistence: new DataSafetyAuditPersistence(),
+      attachmentUploadOutbox: {
+        snapshotPendingUploadsForExport: async () => ({
+          records: [],
+          legacyEvidence: [],
+          readWindow: {
+            startedAt: '1970-01-01T00:00:00.000Z',
+            finishedAt: '1970-01-01T00:00:00.000Z',
+          },
+        }),
+      },
+      dataSafetyAuditPersistence: new DataSafetyAuditPersistence(),
     });
     const exported = await reader.readLocalState(owner, new Set());
     expect(exported.offlineSnapshot).toMatchObject({ indexedDb: null, pendingWrites: [expect.objectContaining({ ownerUserId: owner, payload, state: 'failed', reason: 'write-failed' }), expect.objectContaining({ ownerUserId: owner, payload: unrelatedPayload, state: 'pending', reason: null })] });

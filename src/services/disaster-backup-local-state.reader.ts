@@ -7,7 +7,12 @@ import type {
   BackupLocalState,
   BackupPendingAttachmentUpload,
 } from '../../supabase/functions/_shared/backup-utils';
-import type { AttachmentUploadOutboxService } from './attachment-upload-outbox.service';
+import {
+  AttachmentUploadOutboxSnapshotError,
+  type AttachmentUploadOutboxService,
+  type PendingAttachmentUploadExportSnapshot,
+  type PendingAttachmentUploadLegacyEvidence,
+} from './attachment-upload-outbox.service';
 import type { AttachmentCleanupOutboxService } from './attachment-cleanup-outbox.service';
 import { blobToBase64 } from './disaster-backup-blob.helpers';
 import {
@@ -37,6 +42,7 @@ import type { AttachmentRestoreHoldRegistrySnapshot } from './attachment-restore
 import type { OfflineSyncCommandEnvelope } from './sync/offline-sync-command-envelope';
 import type { ConflictStorageService } from './conflict-storage.service';
 import type { ExternalSourceCacheService } from '../app/core/external-sources/external-source-cache.service';
+import { RETRY_QUEUE_EXPORT_DIVERGENCE_CODE } from './retry-queue-raw-evidence';
 
 const DOCK_SNAPSHOT_IDB_DB_NAME = 'keyval-store';
 const DOCK_SNAPSHOT_IDB_STORE_NAME = 'keyval';
@@ -88,7 +94,10 @@ interface RetryQueueUnknownOutcomeBackupFence {
 export interface DisasterBackupLocalStateReaderDeps {
   conflictStorage: Pick<ConflictStorageService, 'getAllConflicts'>;
   externalSourceCache: Pick<ExternalSourceCacheService, 'loadPendingLinks'>;
-  attachmentUploadOutbox: Pick<AttachmentUploadOutboxService, 'listPendingUploads'> | null;
+  attachmentUploadOutbox: {
+    snapshotPendingUploadsForExport?: (ownerUserId: string) => Promise<PendingAttachmentUploadExportSnapshot>;
+    listPendingUploads?: AttachmentUploadOutboxService['listPendingUploads'];
+  } | null;
   attachmentCleanupOutbox?: Pick<AttachmentCleanupOutboxService, 'snapshotPendingCleanups'> | null;
   attachmentRestoreHoldRegistry?: Pick<AttachmentRestoreHoldRegistryService, 'exportSnapshot'> | null;
   dataSafetyAuditPersistence: DataSafetyAuditPersistence;
@@ -97,6 +106,10 @@ export interface DisasterBackupLocalStateReaderDeps {
     pendingCount: number;
   };
 }
+
+type DisasterBackupLocalStateWithAttachmentEvidence = BackupLocalState & {
+  attachmentUploadLegacyEvidence?: PendingAttachmentUploadLegacyEvidence[];
+};
 
 interface DisasterBackupLocalStateParts {
   indexedSnapshot: string | null;
@@ -111,7 +124,10 @@ interface DisasterBackupLocalStateParts {
   focusConflictArchives: BackupLocalState['focusConflictArchives'];
   conflicts: BackupLocalState['conflicts'];
   externalSourcePendingLinks: BackupLocalState['externalSourcePendingLinks'];
-  attachmentUploadOutbox: BackupPendingAttachmentUpload[];
+  attachmentUploadOutbox: {
+    records: BackupPendingAttachmentUpload[];
+    legacyEvidence: PendingAttachmentUploadLegacyEvidence[];
+  };
   attachmentCleanupOutbox: {
     snapshot: boolean;
     entries: NonNullable<BackupLocalState['attachmentCleanupOutbox']>;
@@ -142,6 +158,7 @@ export class DisasterBackupLocalStateReader {
       visibleProjectIds,
       snapshotOwnerUserId,
       true,
+      true,
     );
     return this.buildLocalState(
       ownerUserId,
@@ -170,6 +187,7 @@ export class DisasterBackupLocalStateReader {
     visibleProjectIds: Set<string>,
     snapshotOwnerUserId: string | null,
     includeAttachmentRestoreHoldRegistry = false,
+    strictAttachmentExport = false,
   ): Promise<DisasterBackupLocalStateParts> {
     const [
       indexedSnapshot,
@@ -199,7 +217,7 @@ export class DisasterBackupLocalStateReader {
         : Promise.resolve({ deadLetters: [], focusConflictArchives: null, actionQueue: null }),
       this.deps.conflictStorage.getAllConflicts({ includeResolved: true }),
       this.deps.externalSourceCache.loadPendingLinks(),
-      this.readAttachmentUploadOutbox(ownerUserId),
+      this.readAttachmentUploadOutbox(ownerUserId, strictAttachmentExport),
       this.readAttachmentCleanupOutbox(ownerUserId),
       this.readProjectCursors(ownerUserId, visibleProjectIds),
       ownerUserId
@@ -237,7 +255,7 @@ export class DisasterBackupLocalStateReader {
     visibleProjectIds: Set<string>,
     parts: DisasterBackupLocalStateParts,
     snapshotOwnerUserId: string | null,
-  ): BackupLocalState {
+  ): DisasterBackupLocalStateWithAttachmentEvidence {
     const pendingWrites = snapshotOwnerUserId ? offlineSnapshotWriteOrder.exportOwner(snapshotOwnerUserId) : [];
     return {
       offlineSnapshot: {
@@ -258,7 +276,10 @@ export class DisasterBackupLocalStateReader {
       taskTombstones: this.readTaskTombstones(visibleProjectIds),
       connectionTombstones: this.readConnectionTombstones(visibleProjectIds),
       externalSourcePendingLinks: parts.externalSourcePendingLinks,
-      attachmentUploadOutbox: parts.attachmentUploadOutbox,
+      attachmentUploadOutbox: parts.attachmentUploadOutbox.records,
+      ...(parts.attachmentUploadOutbox.legacyEvidence.length > 0
+        ? { attachmentUploadLegacyEvidence: parts.attachmentUploadOutbox.legacyEvidence }
+        : {}),
       ...(parts.attachmentCleanupOutbox.snapshot
         ? {
             attachmentCleanupOutbox: parts.attachmentCleanupOutbox.entries,
@@ -333,12 +354,37 @@ export class DisasterBackupLocalStateReader {
 
   private async readAttachmentUploadOutbox(
     ownerUserId: string | null,
-  ): Promise<BackupPendingAttachmentUpload[]> {
-    if (!this.deps.attachmentUploadOutbox || !ownerUserId) {
-      return [];
+    strictAttachmentExport: boolean,
+  ): Promise<{
+    records: BackupPendingAttachmentUpload[];
+    legacyEvidence: PendingAttachmentUploadLegacyEvidence[];
+  }> {
+    if (!strictAttachmentExport) {
+      if (!ownerUserId || !this.deps.attachmentUploadOutbox?.listPendingUploads) {
+        return { records: [], legacyEvidence: [] };
+      }
+      const pendingUploads = await this.deps.attachmentUploadOutbox.listPendingUploads(ownerUserId);
+      return { records: await this.toBackupAttachmentUploads(pendingUploads), legacyEvidence: [] };
     }
 
-    const pendingUploads = await this.deps.attachmentUploadOutbox.listPendingUploads(ownerUserId);
+    if (!ownerUserId) {
+      throw new AttachmentUploadOutboxSnapshotError('owner-required');
+    }
+    const outbox = this.deps.attachmentUploadOutbox;
+    if (!outbox?.snapshotPendingUploadsForExport) {
+      throw new AttachmentUploadOutboxSnapshotError('strict-read-unavailable');
+    }
+
+    const snapshot = await outbox.snapshotPendingUploadsForExport(ownerUserId);
+    return {
+      records: await this.toBackupAttachmentUploads(snapshot.records),
+      legacyEvidence: snapshot.legacyEvidence,
+    };
+  }
+
+  private async toBackupAttachmentUploads(
+    pendingUploads: Awaited<ReturnType<AttachmentUploadOutboxService['listPendingUploads']>>,
+  ): Promise<BackupPendingAttachmentUpload[]> {
     return Promise.all(pendingUploads.map(async (upload) => ({
       ownerUserId: upload.ownerUserId,
       operationId: upload.operationId,
@@ -939,15 +985,15 @@ function canonicalRetryQueueExportItem(item: UnknownRecord, omitRetryState = fal
 }
 
 function throwRetryQueueExportDivergence(
-  item: UnknownRecord,
-  existing: RetryQueueExportEntry,
-  source: RetryQueueExportSource,
+  _item: UnknownRecord,
+  _existing: RetryQueueExportEntry,
+  _source: RetryQueueExportSource,
 ): never {
-  const id = nonEmptyString(item['id']) ?? 'missing-id';
-  const operationId = nonEmptyString(item['operationId']) ?? 'missing-operationId';
-  throw new Error(
-    `RetryQueue export divergence for id ${id}, operationId ${operationId} between ${existing.source} and ${source}`,
-  );
+  const error = new Error('RetryQueue export divergence between persisted sources') as Error & {
+    code: typeof RETRY_QUEUE_EXPORT_DIVERGENCE_CODE;
+  };
+  error.code = RETRY_QUEUE_EXPORT_DIVERGENCE_CODE;
+  throw error;
 }
 
 function compareRetryQueueItems(left: UnknownRecord, right: UnknownRecord): number {

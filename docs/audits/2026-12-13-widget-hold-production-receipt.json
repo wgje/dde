@@ -9,7 +9,7 @@
   "productionWrites": {
     "migrationApplications": 5,
     "edgeDeployments": 5,
-    "webDeployments": 0,
+    "webDeployments": 1,
     "note": "Counts are actual release operations, not SQL row mutations. Pre-release manifest productionWrites=0 is a historical planning snapshot."
   },
   "migrations": [
@@ -100,7 +100,7 @@
   "android": {
     "serial": "a472af56",
     "user": 0,
-    "apkSha256": "FD3411D6039AFE0F85FB181580F8D50E1DB71C40878ECBA3433B7E4282E954B5",
+    "apkSha256": "51D910FF357A4D8309FA3C1CBE68A89B27C63D319603E18B4C5BD8FE9B46812F",
     "newAcceptanceAppWidgetId": 342,
     "existingIdsPreserved": [
       326,
@@ -113,22 +113,46 @@
     "helperVersionCode": 6,
     "scrcpyVersion": "5.0.1",
     "recording": "D:/Tools/artemis-local/widget342-toolchain-recording-20261213.mp4",
-    "binding": "NOT_RUN",
+    "binding": "PARTIAL: prior APK issued ticket in 5373ms and called TWA launch; redeem/callback/register/summary remain unproven; new protocol candidate installed user0 2026-12-14",
     "actions": "NOT_RUN",
     "offlineReplay": "NOT_RUN",
     "unboundHorizontalResize": "OBSERVED: widget342 width expanded; screenshot and resize telemetry retained; bound layout and motion not proven",
-    "proObservation": "8150db5d-9070-41fa-ad24-7b8b02e4578a observed 2 unbound widgets; cancelled at 90s budget; no final PASS"
+    "proObservation": "f54f7f83-c9e6-4ae9-a6f5-b8600e17e152 completed; export failed, constraints preserved; not binding PASS",
+    "candidateVerification": {
+      "androidTestsPassed": 360,
+      "androidTestsFailed": 0,
+      "apkBuild": "PASS",
+      "webParser": "26/26 PASS, independent root rerun",
+      "edgeHandlerTestsPassed": 23,
+      "candidatePublished": false,
+      "stableStorageTestsPassed": 190,
+      "focusArchiveRoundtripTestsPassed": 60
+    },
+    "recoveryExport": {
+      "traceId": "f54f7f83-c9e6-4ae9-a6f5-b8600e17e152",
+      "result": "FAIL",
+      "reason": "Root readonly console replay matched fixed RetryQueue export divergence; no raw logs, identifiers, queue rows or credentials output. Strict merge rejected conflicting evidence; exact identity/content unresolved.",
+      "taskConstraintChecksPassed": 10,
+      "pendingEvidencePreserved": true,
+      "rootVerifiedFrame": "D:/Tools/artemis-local/android-ticket-reason/export-toast-crop47.png"
+    }
   },
   "web": {
-    "status": "NOT_DEPLOYED_THIS_RELEASE",
-    "observedCanonicalDeployment": "5d1559df-73de-455d-b74d-a8ac3f976a32",
-    "observedCanonicalSourceGitSha": "91569454d89ed84a29e5844671ffca8e59637324"
+    "status": "DEPLOYED_READ_BACK",
+    "workflowRun": "49108691225",
+    "workflowUrl": "https://github.com/wgje/dde/actions/runs/49108691225",
+    "observedCanonicalDeployment": "c16e512d-9d48-4250-9315-d7d5cc8d0a4b",
+    "observedCanonicalSourceGitSha": "2568618b61e1172ba63959220bba47d024c3b00f",
+    "versionUrl": "https://nanoflow.pages.dev/version.json",
+    "buildTime": "2026-12-13T12:34:48.806Z",
+    "ngswHash": "99fde4bc19d1fcc260fedb177b62261f62158bc289d2951e363a87e8d6756808",
+    "previousCanonicalDeployment": "5d1559df-73de-455d-b74d-a8ac3f976a32"
   },
   "remainingGates": [
-    "Remote CI rerun after deterministic snapshot test scheduling fix",
-    "Final PR merge and Web deployment",
+    "Identify and repair observed full-recovery export failure before protected page navigation",
     "New widget342 authenticated ticket binding/callback/summary readback",
     "Offline actions and bound resize acceptance",
+    "Final Android repair tests, review, merge and release",
     "Physical phone and cross-device latency UNKNOWN"
   ],
   "rollback": {
@@ -157,6 +181,37 @@
     "focusedServicesSpecPassed": 52,
     "typecheckExit": 0,
     "evidence": "D:/Tools/artemis-local/offline-snapshot-ci-repair-20261213.md",
-    "remoteRerun": "PENDING"
+    "remoteRerun": "SUCCESS: PR checks and production workflow 49108691225"
+  },
+  "followup20261214": {
+    "status": "LOCAL_CANDIDATE_HOLD",
+    "published": false,
+    "storageReview": "THREE_BLOCKERS_RESOLVED",
+    "storageSha256": "97A208EE5397FEB81636C6ED5BB803E6728936D7EA591BE036CA97ED3B5F4C03",
+    "initialMatrix": {
+      "testsFailed": 13,
+      "filesFailed": 1,
+      "testsPassed": 8050,
+      "status": "HISTORICAL_RED_FIXTURE_REPAIRED_FOCUSED_60_PASS",
+      "filesPassed": 805,
+      "testsSkipped": 67
+    },
+    "toolchain": "READY_5_OF_5_HELPER_SCRCPY_FFMPEG",
+    "businessBinding": "NOT_PROVEN",
+    "productionProof": false,
+    "secondMatrix": {
+      "testsFailed": 1,
+      "testsPassed": 8641,
+      "status": "HISTORICAL_RED_FIXTURE_REPAIR_PENDING",
+      "filesFailed": 1,
+      "filesPassed": 853,
+      "testsSkipped": 67
+    },
+    "typecheck": "PASS",
+    "scopedEslint": {
+      "warnings": 19,
+      "errors": 0,
+      "files": 30
+    }
   }
 }

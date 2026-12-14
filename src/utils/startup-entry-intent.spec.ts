@@ -276,6 +276,11 @@ describe('Android widget bootstrap ticket envelope', () => {
     return `/projects?${params.toString()}`;
   }
 
+  function fullUrlRoute(hashPrefix: '#/' | '#!/'): string {
+    const route = ticketRoute();
+    return `https://nanoflow.pages.dev/?ts=cache-bust&ngsw-bypass=${hashPrefix}${route.slice(1)}`;
+  }
+
   it('parses a ticket request without any raw device secret or push token', () => {
     expect(resolveAndroidWidgetBootstrapRequest(ticketRoute())).toEqual({
       callbackUri: 'nanoflow-widget://bootstrap',
@@ -318,6 +323,43 @@ describe('Android widget bootstrap ticket envelope', () => {
     expect(resolveAndroidWidgetBootstrapRequest(ticketRoute({ widgetDeviceId: 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA' }))).toBeNull();
     expect(resolveAndroidWidgetBootstrapRequest(ticketRoute({ widgetBootstrapTicket: 'v1.bad.bad' }))).toBeNull();
     expect(resolveAndroidWidgetBootstrapRequest(`${ticketRoute()}&widgetBootstrapTicket=${encodeURIComponent(ticket)}`)).toBeNull();
+  });
+
+  it('reads bootstrap params from a full URL hash without treating top-level cache params as the route query', () => {
+    for (const hashPrefix of ['#/', '#!/'] as const) {
+      const route = fullUrlRoute(hashPrefix);
+      expect(resolveStartupEntryIntent(route)?.androidWidgetBootstrap).toBe(true);
+      expect(resolveAndroidWidgetBootstrapRequest(route)).toMatchObject({
+        installationId: '11111111-1111-4111-8111-111111111111',
+        bootstrapPhase: 'register',
+        originOwnerUserId: ownerId,
+        bootstrapTicket: ticket,
+      });
+    }
+  });
+
+  it('accepts the legacy widgetOwnerUserId input for register bootstrap', () => {
+    const request = resolveAndroidWidgetBootstrapRequest(ticketRoute({
+      widgetOriginOwnerUserId: null,
+      widgetOwnerUserId: ownerId,
+    }));
+
+    expect(request?.bootstrapPhase).toBe('register');
+    expect(request?.originOwnerUserId).toBe(ownerId);
+    expect(resolveAndroidWidgetBootstrapRequest(ticketRoute({
+      widgetOwnerUserId: ownerId,
+    }))?.originOwnerUserId).toBe(ownerId);
+  });
+
+  it('rejects conflicting canonical and legacy owner parameters', () => {
+    expect(resolveAndroidWidgetBootstrapRequest(ticketRoute({
+      widgetOwnerUserId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    }))).toBeNull();
+  });
+
+  it('rejects duplicate legacy owner parameters', () => {
+    const route = `${ticketRoute({ widgetOriginOwnerUserId: null })}&widgetOwnerUserId=${ownerId}&widgetOwnerUserId=${ownerId}`;
+    expect(resolveAndroidWidgetBootstrapRequest(route)).toBeNull();
   });
 
   it('normalizes the persisted ticket request without changing its identity', () => {

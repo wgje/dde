@@ -285,15 +285,22 @@ async function handleIssue(
     limits.registerIpPerMinute,
     limits.blockSeconds,
   );
-  await enforceRateLimit(
-    client,
-    'device',
-    await sha256Hex(`widget-bootstrap-ticket-device:${request.deviceId}`),
-    limits.registerUserPerMinute,
-    limits.blockSeconds,
+  // IP rejection must not consume device quota. After that boundary, overlap
+  // the existing device charge with read-only lookup, preserving error priority.
+  const deviceRateKey = await sha256Hex(`widget-bootstrap-ticket-device:${request.deviceId}`);
+  const deviceLimit = enforceRateLimit(
+    client, 'device', deviceRateKey, limits.registerUserPerMinute, limits.blockSeconds,
   );
-
-  const existing = await findDevice(client, request.deviceId, request.installationId);
+  // Attach both handlers immediately: a denied quota must not await a slow read,
+  // and a lookup rejection must remain handled even when quota returns first.
+  const deviceLookup = findDevice(client, request.deviceId, request.installationId).then(
+    value => ({ ok: true as const, value }),
+    error => ({ ok: false as const, error }),
+  );
+  await deviceLimit;
+  const lookup = await deviceLookup;
+  if (!lookup.ok) throw lookup.error;
+  const existing = lookup.value;
   const secretHash = await sha256Hex(request.deviceSecret);
   if (existing && existing.secret_hash !== secretHash) {
     throw new RequestError(409, 'WIDGET_DEVICE_IDENTITY_CONFLICT', 'Widget device identity conflict');

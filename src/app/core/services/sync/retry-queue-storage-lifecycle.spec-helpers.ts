@@ -381,7 +381,7 @@ export function registerRetryQueueStorageLifecycleSpecs(
     }
   });
 
-  it('IDB 写入失败后若仅 localStorage 持久化成功，重启遇到 stale IDB 时应恢复 fallback-only 条目并保留较新的 fallback winner', async () => {
+  it('fallback proof 遇到不同 queue identity 时应 fail closed，不按 winner 覆盖并保留 proof', async () => {
     const fallbackHarness = createRetryQueueServiceSpecHarness();
     const fallbackService = fallbackHarness.service;
     const fallbackTask = {
@@ -461,31 +461,20 @@ export function registerRetryQueueStorageLifecycleSpecs(
         return true;
       });
 
-      await getStorageLoadInternals(restartHarness.service).loadFromStorage();
+      await expect(
+        getStorageLoadInternals(restartHarness.service).loadFromStorage(),
+      ).rejects.toThrow(/storage identity conflict/);
 
-      const recoveredItems = restartHarness.service.getItems();
-      expect(recoveredItems).toHaveLength(2);
-
-      const recoveredWinner = recoveredItems.find(item => item.data.id === fallbackTask.id);
-      const recoveredFallbackOnly = recoveredItems.find(item => item.data.id === fallbackOnlyTask.id);
-      expect(recoveredWinner).toEqual(expect.objectContaining({
-        id: fallbackWinner!.id,
-        operationId: fallbackWinner!.operationId,
-        data: expect.objectContaining({
-          title: 'Fallback newer winner',
-          updatedAt: '2026-02-01T00:00:00.000Z',
-        }),
-      }));
-      expect(recoveredFallbackOnly).toEqual(expect.objectContaining({
-        id: fallbackOnlyItem!.id,
-        operationId: fallbackOnlyItem!.operationId,
-      }));
-      expect(restartSaveToIdbSpy).toHaveBeenCalledTimes(1);
+      const rejectedItems = restartHarness.service.getItems();
+      expect(rejectedItems).toHaveLength(0);
+      expect(restartSaveToIdbSpy).not.toHaveBeenCalled();
 
       const storedAfterRecovery = JSON.parse(localStorage.getItem('nanoflow.retry-queue') ?? '{}') as {
+        items?: unknown[];
         idbFallbackProof?: unknown;
       };
-      expect(storedAfterRecovery).not.toHaveProperty('idbFallbackProof');
+      expect(storedAfterRecovery.items).toHaveLength(2);
+      expect(storedAfterRecovery).toHaveProperty('idbFallbackProof');
     } finally {
       restartLoadFromIdbSpy?.mockRestore();
       restartSaveToIdbSpy?.mockRestore();

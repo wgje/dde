@@ -20,7 +20,8 @@ class FocusShellMemory {
 /** Memory-only exporter: counts clicks and toggles the public signal; no files, storage or network. */
 @Injectable()
 export class FocusShellRecoveryExportStub {
- readonly exporting=signal(false);calls=0;
+ readonly exporting=signal(false);readonly rawEvidenceAvailable=signal(false);calls=0;rawCalls=0;
+ async exportRawEvidence():Promise<void>{this.rawCalls+=1;await Promise.resolve();}
  async export():Promise<void>{this.calls+=1;this.exporting.set(true);await Promise.resolve();this.exporting.set(false);}
 }
 @Component({selector:'app-demo-focus-shell-preview',standalone:true,changeDetection:ChangeDetectionStrategy.OnPush,
@@ -40,6 +41,8 @@ export class DemoFocusShellPreviewComponent implements OnChanges{
  ngOnChanges():void{
   this.memory.active.set(this.state!=='gate-complete');
   this.memory.completed.set(this.state==='gate-complete');
+  this.recoveryExport.rawEvidenceAvailable.set(this.state==='gate-raw-evidence-before'||this.state==='gate-raw-evidence-result');
+  if(this.state==='gate-raw-evidence-result')this.memory.message.set('原始证据已导出（仅供检查，不能直接恢复）');
   if(this.state==='gate-recovery-export-result')this.memory.message.set('恢复包已导出（预览不写入文件）');
  }
  toggle():void{this.memory.message.set(this.memory.message() ? '已退出虚拟专注模式' : '已进入虚拟专注模式');}

@@ -1,14 +1,21 @@
 package app.nanoflow.host
 
+import android.content.Context
+import android.os.Looper
+import androidx.test.core.app.ApplicationProvider
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowToast
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -61,6 +68,64 @@ class NanoflowTwaLauncherActivityContractTest {
     assertTrue(launchIndex > telemetryIndex, "telemetry must describe the URL passed to launchTwa")
   }
 
+  @Test
+  fun `failed widget preparation finishes with retry toast and no unbound launch`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    NanoflowTwaLauncherActivity.widgetLaunchUriBuilderForTest = { _, _, _, _, _, _, _ ->
+      throw NanoflowWidgetBootstrapTicketUnavailable(TICKET_REASON_READ)
+    }
+    try {
+      val activity = Robolectric.buildActivity(
+        NanoflowTwaLauncherActivity::class.java,
+        NanoflowTwaLauncherActivity.intentForWidget(
+          context,
+          342,
+          NanoFlowLaunchIntent.OPEN_WORKSPACE,
+        ),
+      ).setup().get()
+
+      val deadlineNanos = System.nanoTime() + 3_000_000_000L
+      while (!activity.isFinishing && System.nanoTime() < deadlineNanos) {
+        shadowOf(Looper.getMainLooper()).idle()
+        Thread.sleep(10)
+      }
+      shadowOf(Looper.getMainLooper()).idle()
+
+      assertTrue(activity.isFinishing, "failed preparation must close the trampoline")
+      assertEquals(
+        context.getString(R.string.nanoflow_widget_bootstrap_failed_toast),
+        ShadowToast.getTextOfLatestToast(),
+      )
+      assertFailsWith<IllegalStateException> {
+        val getLaunchingUrl = NanoflowTwaLauncherActivity::class.java
+          .getDeclaredMethod("getLaunchingUrl")
+          .apply { isAccessible = true }
+        try {
+          getLaunchingUrl.invoke(activity)
+        } catch (error: java.lang.reflect.InvocationTargetException) {
+          throw error.targetException
+        }
+      }
+    } finally {
+      NanoflowTwaLauncherActivity.resetLaunchTestState()
+    }
+  }
+
+  @Test
+  fun `failed widget preparation releases splash and finishes without an unbound launch`() {
+    val dispatch = functionBody("private fun launchFromCurrentIntent")
+    assertTrue(dispatch.contains("handleLaunchPreparationFailure(request, error)"))
+    val failure = functionBody("private fun handleLaunchPreparationFailure")
+    assertTrue(failure.contains("logLaunchPreparationFailed(request, error)"))
+    assertTrue(failure.contains("releaseSplashHold(\"launch-preparation-failed\")"))
+    assertTrue(failure.contains("nanoflow_widget_bootstrap_failed_toast"))
+    assertTrue(failure.contains("finish()"))
+    assertFalse(failure.contains("launchImmediately"))
+    assertFalse(failure.contains("commitPreparedLaunch"))
+    val telemetry = functionBody("private fun logLaunchPreparationFailed")
+    assertTrue(telemetry.contains("NanoflowWidgetBootstrapTicketUnavailable)?.reason"))
+    assertFalse(telemetry.contains("error.message"))
+  }
   @Test
   fun `ordinary icon launch stays synchronous`() {
     val dispatchBody = functionBody("private fun launchFromCurrentIntent")

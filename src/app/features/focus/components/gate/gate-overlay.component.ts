@@ -58,6 +58,7 @@ import { GateActionsComponent } from './gate-actions.component';
         </main>
 
         <footer class="gate-footer">
+          <div class="gate-recovery-controls">
           <button
             type="button"
             class="gate-recovery-export"
@@ -67,6 +68,17 @@ import { GateActionsComponent } from './gate-actions.component';
             (click)="requestRecoveryExport()">
             {{ recoveryDownload.exporting() ? '正在生成恢复包…' : '导出恢复包' }}
           </button>
+          @if (recoveryDownload.rawEvidenceAvailable()) {
+            <button
+              type="button"
+              class="gate-recovery-export"
+              data-testid="gate-raw-evidence-export"
+              [disabled]="recoveryDownload.exporting()"
+              (click)="requestRawEvidenceExport()">
+              导出原始证据
+            </button>
+          }
+          </div>
           <app-gate-actions />
         </footer>
 
@@ -134,7 +146,9 @@ import { GateActionsComponent } from './gate-actions.component';
 
     .gate-recovery-export {
       display: block;
-      margin: 0 auto 0.75rem;
+      margin: 0;
+      min-height: 44px;
+      white-space: nowrap;
       padding: 0.45rem 0.9rem;
       border: 1px solid rgba(255, 255, 255, 0.24);
       border-radius: 999px;
@@ -213,7 +227,20 @@ import { GateActionsComponent } from './gate-actions.component';
     .gate-footer {
       margin-top: 0.35rem;
       display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 0.75rem;
+    }
+
+    .gate-recovery-controls {
+      display: flex;
+      flex-wrap: wrap;
       justify-content: center;
+      gap: 0.5rem;
+    }
+
+    .gate-footer > app-gate-actions {
+      width: 100%;
     }
 
     .strata-preview {
@@ -352,6 +379,10 @@ export class GateOverlayComponent implements OnDestroy {
   /** Export recovery evidence without acknowledging or completing any Gate entry. */
   requestRecoveryExport(): void {
     void this.recoveryDownload.export().catch(() => undefined);
+  }
+  /** Keep divergent queue sources inspectable without replaying either candidate. */
+  requestRawEvidenceExport(): void {
+    void this.recoveryDownload.exportRawEvidence().catch(() => undefined);
   }
   /** 大门关闭事件 */
   readonly closed = output<void>();
