@@ -211,6 +211,7 @@ class NanoflowWidgetRefreshWorker(
       },
     )
     return bootstrapSweep.settleOrRelease { orchestrator.run() }.also { result ->
+      NanoflowWidgetReplayEvidenceExporter.exportAfterWork(applicationContext)
       if (result == androidx.work.ListenableWorker.Result.success()) {
         clearCompletedPendingBootstrapRefresh(applicationContext, inputData)
       }

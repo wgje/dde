@@ -26,15 +26,28 @@ class NanoflowWidgetFocusReplayWorker(
     val bindingGeneration = inputData.getInt(BINDING_GENERATION_KEY, 0)
     if (bindingGeneration < 1) return Result.failure()
     return try {
-      if (NanoflowWidgetDurableReplayCoordinator.recoverFocusBatch(
-          applicationContext,
-          ownerDeviceId,
-          bindingGeneration,
-        )
-      ) {
-        Result.retry()
-      } else {
-        Result.success()
+      val outcome = NanoflowWidgetDurableReplayCoordinator.recoverFocusBatch(
+        applicationContext,
+        ownerDeviceId,
+        bindingGeneration,
+      )
+      NanoflowWidgetReplayEvidenceExporter.exportAfterWork(applicationContext)
+      when {
+        outcome.retryRequired -> Result.retry()
+        outcome.remaining -> {
+          try {
+            scheduleContinuation(applicationContext, ownerDeviceId, bindingGeneration)
+            Result.success()
+          } catch (error: Exception) {
+            NanoflowWidgetTelemetry.warn(
+              "widget_focus_replay_continuation_failed",
+              mapOf("attempt" to runAttemptCount, "errorType" to error.javaClass.simpleName),
+              error,
+            )
+            Result.retry()
+          }
+        }
+        else -> Result.success()
       }
     } catch (error: CancellationException) {
       throw error
@@ -60,6 +73,7 @@ class NanoflowWidgetFocusReplayWorker(
       val store = storeFactoryForTest?.invoke(context.applicationContext)
         ?: NanoflowWidgetStore(context.applicationContext)
       val binding = store.readBinding() ?: return
+      store.retireInactiveReplayEvents(binding.deviceId, binding.bindingGeneration)
       val hasPending = store.readDurableReplayEvents().any { event ->
         event.kind == "focus-action" &&
           event.status in ACTIVE_FOCUS_REPLAY_STATES &&
@@ -71,7 +85,19 @@ class NanoflowWidgetFocusReplayWorker(
       if (hasPending) schedule(context.applicationContext, binding.deviceId, binding.bindingGeneration)
     }
 
-    internal fun schedule(context: Context, ownerDeviceId: String, bindingGeneration: Int): Operation {
+    internal fun schedule(context: Context, ownerDeviceId: String, bindingGeneration: Int): Operation =
+      enqueue(context, ownerDeviceId, bindingGeneration, ExistingWorkPolicy.KEEP)
+
+    /** Appends one continuation to the current chain; KEEP would lose this wake while a worker is ending. */
+    internal fun scheduleContinuation(context: Context, ownerDeviceId: String, bindingGeneration: Int): Operation =
+      enqueue(context, ownerDeviceId, bindingGeneration, ExistingWorkPolicy.APPEND_OR_REPLACE)
+
+    private fun enqueue(
+      context: Context,
+      ownerDeviceId: String,
+      bindingGeneration: Int,
+      policy: ExistingWorkPolicy,
+    ): Operation {
       val request = OneTimeWorkRequestBuilder<NanoflowWidgetFocusReplayWorker>()
         .setInputData(
           workDataOf(
@@ -83,7 +109,7 @@ class NanoflowWidgetFocusReplayWorker(
         .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, TimeUnit.SECONDS)
         .build()
       return WorkManager.getInstance(context.applicationContext)
-        .enqueueUniqueWork(uniqueWorkName(ownerDeviceId, bindingGeneration), ExistingWorkPolicy.KEEP, request)
+        .enqueueUniqueWork(uniqueWorkName(ownerDeviceId, bindingGeneration), policy, request)
     }
 
     internal fun uniqueWorkName(ownerDeviceId: String, bindingGeneration: Int): String =

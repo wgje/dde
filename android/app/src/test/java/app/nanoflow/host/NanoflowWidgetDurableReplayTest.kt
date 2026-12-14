@@ -346,8 +346,8 @@ class NanoflowWidgetDurableReplayTest {
           status = "failed",
         )
         val replayStore = NanoflowWidgetReplayStore(storeContext)
-        replayStore.persist(current)
         replayStore.persist(stale)
+        replayStore.persist(current)
 
         NanoflowWidgetFocusReplayWorker.reschedulePending(storeContext)
 
@@ -625,4 +625,168 @@ class NanoflowWidgetDurableReplayTest {
       assertEquals(event.eventId, retried.eventId)
     }
   }
+
+  @Test
+  fun `focus replay batch budget stops by count or monotonic deadline`() {
+    assertTrue(focusReplayBatchCanContinue(0, 100L, 100L))
+    assertTrue(focusReplayBatchCanContinue(7, 100L, 100L + 24_999L))
+    assertFalse(focusReplayBatchCanContinue(8, 100L, 100L))
+    assertFalse(focusReplayBatchCanContinue(1, 100L, 100L + 25_000L))
+  }
+
+  @Test
+  fun `focus continuation appends to the active unique work chain`() {
+    val context = RuntimeEnvironment.getApplication()
+    val configuration = Configuration.Builder()
+      .setExecutor { }
+      .setTaskExecutor(SynchronousExecutor())
+      .build()
+    WorkManagerTestInitHelper.initializeTestWorkManager(context, configuration)
+    try {
+      val owner = "device-continuation"
+      val generation = 77
+      NanoflowWidgetFocusReplayWorker.schedule(context, owner, generation)
+      NanoflowWidgetFocusReplayWorker.scheduleContinuation(context, owner, generation)
+      val work = WorkManager.getInstance(context)
+        .getWorkInfosForUniqueWork(NanoflowWidgetFocusReplayWorker.uniqueWorkName(owner, generation))
+        .get(5, TimeUnit.SECONDS)
+      assertTrue(work.size >= 2, "APPEND_OR_REPLACE must leave a continuation behind the active worker")
+    } finally {
+      WorkManagerTestInitHelper.closeWorkDatabase()
+    }
+  }
+
+  @Test
+  fun `late old worker cannot retire current owner replay events`() = runBlocking {
+    withBoundStore("device-current-owner", 31, 14_031) { context, store, _, appWidgetId ->
+      val instanceId = requireNotNull(store.readInstanceId(appWidgetId))
+      val old = focusActionEvent(
+        eventId = "foreign-before-current",
+        operationId = "operation-foreign-before-current",
+        appWidgetId = appWidgetId,
+        focusAction = NanoflowWidgetActionFactory.FOCUS_ACTION_COMPLETE,
+        taskId = "task-foreign",
+        waitMinutes = 1,
+        ownerDeviceId = "device-old-owner",
+        bindingGeneration = 30,
+        appWidgetInstanceId = "old-instance",
+      )
+      val current = focusActionEvent(
+        eventId = "current-owner",
+        operationId = "operation-current-owner",
+        appWidgetId = appWidgetId,
+        focusAction = NanoflowWidgetActionFactory.FOCUS_ACTION_COMPLETE,
+        taskId = "task-current",
+        waitMinutes = 1,
+        ownerDeviceId = "device-current-owner",
+        bindingGeneration = 31,
+        appWidgetInstanceId = instanceId,
+      )
+      val replayStore = NanoflowWidgetReplayStore(context)
+      replayStore.persist(old)
+      replayStore.persist(current)
+
+      assertEquals(0, store.retireInactiveReplayEvents("device-old-owner", 30))
+      assertEquals("pending", replayStore.readLive().single { it.eventId == current.eventId }.status)
+      assertEquals(0, store.retireInactiveReplayEvents("device-current-owner", 31))
+      assertEquals("pending", replayStore.readLive().single { it.eventId == current.eventId }.status)
+    }
+  }
+
+  @Test
+  fun `foreign owner active events are retired before current capacity check`() = runBlocking {
+    val context: Context = RuntimeEnvironment.getApplication()
+    context.widgetDataStore.edit { it.clear() }
+    try {
+      val replayStore = NanoflowWidgetReplayStore(context)
+      repeat(64) { index ->
+        replayStore.persist(
+          focusActionEvent(
+            eventId = "foreign-capacity-$index",
+            operationId = "operation-foreign-capacity-$index",
+            appWidgetId = 15_000 + index,
+            focusAction = NanoflowWidgetActionFactory.FOCUS_ACTION_COMPLETE,
+            taskId = "task-foreign-capacity-$index",
+            waitMinutes = 1,
+            ownerDeviceId = "device-foreign-capacity",
+            bindingGeneration = 40,
+            appWidgetInstanceId = "foreign-instance-$index",
+          ),
+        )
+      }
+      val current = focusActionEvent(
+        eventId = "current-capacity",
+        operationId = "operation-current-capacity",
+        appWidgetId = 15_100,
+        focusAction = NanoflowWidgetActionFactory.FOCUS_ACTION_COMPLETE,
+        taskId = "task-current-capacity",
+        waitMinutes = 1,
+        ownerDeviceId = "device-current-capacity",
+        bindingGeneration = 41,
+        appWidgetInstanceId = "current-instance",
+      )
+      replayStore.persist(current)
+
+      assertEquals("pending", replayStore.readLive().single { it.eventId == current.eventId }.status)
+      val retired = replayStore.read().filter { it.status == NANOFLOW_WIDGET_REPLAY_RETIRED_OWNER }
+      assertEquals(64, retired.size)
+      assertTrue(replayStore.readArchive().size >= 64)
+    } finally {
+      context.widgetDataStore.edit { it.clear() }
+    }
+  }
+
+  @Test
+  fun `diagnostic export keeps owner groups and operation ids without credentials`() = runBlocking {
+    val context: Context = RuntimeEnvironment.getApplication()
+    val secure = context.getSharedPreferences("export-evidence", Context.MODE_PRIVATE)
+    secure.edit().clear().commit()
+    val exportStore = NanoflowWidgetStore(context, secure)
+    NanoflowWidgetReplayEvidenceExporter.storeFactoryForTest = { exportStore }
+    context.widgetDataStore.edit { it.clear() }
+    val file = try {
+      val replayStore = NanoflowWidgetReplayStore(context)
+      replayStore.persist(
+        focusActionEvent(
+          eventId = "export-old",
+          operationId = "operation-export-old",
+          appWidgetId = 15_200,
+          focusAction = NanoflowWidgetActionFactory.FOCUS_ACTION_COMPLETE,
+          taskId = "task-export-old",
+          waitMinutes = 1,
+          ownerDeviceId = "device-export-old",
+          bindingGeneration = 50,
+          appWidgetInstanceId = "export-old-instance",
+        ),
+      )
+      replayStore.persist(
+        focusActionEvent(
+          eventId = "export-review",
+          operationId = "operation-export-review",
+          appWidgetId = 15_201,
+          focusAction = NanoflowWidgetActionFactory.FOCUS_ACTION_COMPLETE,
+          taskId = "task-export-review",
+          waitMinutes = 1,
+          ownerDeviceId = "device-export-current",
+          bindingGeneration = 51,
+          appWidgetInstanceId = "export-current-instance",
+        ).copy(status = "needs-review"),
+      )
+      NanoflowWidgetReplayEvidenceExporter.exportIfNeeded(context)
+    } finally {
+      NanoflowWidgetReplayEvidenceExporter.storeFactoryForTest = null
+      context.widgetDataStore.edit { it.clear() }
+      secure.edit().clear().commit()
+    }
+    val exported = assertNotNull(file)
+    val text = exported.readText()
+    assertTrue(text.contains("ownerGroups"))
+    assertTrue(text.contains("operation-export-old"))
+    assertTrue(text.contains("operation-export-review"))
+    assertTrue(text.contains(NANOFLOW_WIDGET_REPLAY_RETIRED_OWNER))
+    assertFalse(text.contains("widget-token"))
+    assertFalse(text.contains("device-secret"))
+    assertTrue(exported.delete())
+  }
+
 }
