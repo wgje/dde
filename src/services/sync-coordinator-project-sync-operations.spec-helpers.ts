@@ -8,6 +8,7 @@ import type { Project, Task } from './sync-coordinator.service.spec-context';
 import { AuthService } from './auth.service';
 import { ChangeTrackerService } from './change-tracker.service';
 import { ConflictResolutionService } from './conflict-resolution.service';
+import { ConnectionMergeBlockedError } from '../utils/connection-merge-blocked-error';
 import { ConflictStorageService } from './conflict-storage.service';
 import { DeltaSyncCoordinatorService } from './delta-sync-coordinator.service';
 import { LayoutService } from './layout.service';
@@ -45,11 +46,13 @@ export function registerSyncCoordinatorProjectSyncOperationsSpecs(
     };
     const mockProjectSyncOpsAuthService = {
       currentUserId: vi.fn(),
+      captureAuthIdentityFence: vi.fn(() => 'auth-fence-1'),
     };
     const mockProjectSyncOpsChangeTracker = {
       clearProjectFieldLocks: vi.fn(),
     };
     const mockProjectSyncOpsLayoutService = {
+      validateAndFixTree: vi.fn((project: Project) => ({ project, issues: [] })),
       rebalance: vi.fn((project: Project) => project),
     };
     const mockProjectSyncOpsToastService = {
@@ -162,6 +165,111 @@ export function registerSyncCoordinatorProjectSyncOperationsSpecs(
       expect(mockProjectSyncOpsSyncService.saveProjectSmart).toHaveBeenCalledWith(currentProject, 'user-123');
     });
 
+    it('resyncActiveProject clean merge applies state only with the captured owner', async () => {
+      const localTask = createTestTask({ id: 'task-clean', title: 'Same', updatedAt: '2026-05-14T09:20:00.000Z' });
+      const localProject = createTestProject({
+        id: 'proj-clean-merge', version: 4, updatedAt: '2026-05-14T09:20:00.000Z', tasks: [localTask],
+      });
+      const remoteProject = { ...localProject, updatedAt: '2026-05-14T09:21:00.000Z' };
+
+      mockProjectSyncOpsProjectState.activeProjectId.mockReturnValue('proj-clean-merge');
+      mockProjectSyncOpsProjectState.activeProject.mockReturnValue(localProject);
+      mockProjectSyncOpsProjectState.getProjectWithCurrentData.mockReturnValue(localProject);
+      mockProjectSyncOpsSyncService.loadSingleProject.mockResolvedValueOnce(remoteProject);
+      mockProjectSyncOpsConflictService.smartMerge.mockReturnValueOnce({
+        project: remoteProject, issues: [], conflictCount: 0,
+      });
+
+      const result = await projectSyncOpsService.resyncActiveProject(async () => new Set<string>());
+
+      expect(result).toEqual({ success: true, message: '数据已是最新', conflictDetected: false });
+      expect(mockProjectSyncOpsProjectState.updateProjects).toHaveBeenCalledWith(expect.any(Function), 'user-123');
+      expect(mockProjectSyncOpsConflictStorage.saveConflict).not.toHaveBeenCalled();
+    });
+
+    it('resyncActiveProject remote-newer 冲突成功后保留本地活动态并持久化字段证据', async () => {
+      const localTask = createTestTask({
+        id: 'task-success-conflict',
+        title: '本地标题',
+        updatedAt: '2026-05-14T09:20:00.000Z',
+      });
+      const remoteTask = {
+        ...localTask,
+        title: '远端标题',
+        updatedAt: '2026-05-14T09:22:00.000Z',
+      };
+      const localProject = createTestProject({
+        id: 'proj-success-conflict',
+        version: 2,
+        updatedAt: '2026-05-14T09:20:00.000Z',
+        tasks: [localTask],
+      });
+      const remoteProject = {
+        ...localProject,
+        version: 3,
+        updatedAt: '2026-05-14T09:22:00.000Z',
+        tasks: [remoteTask],
+      };
+
+      mockProjectSyncOpsProjectState.activeProjectId.mockReturnValue('proj-success-conflict');
+      mockProjectSyncOpsProjectState.activeProject.mockReturnValue(localProject);
+      mockProjectSyncOpsProjectState.getProjectWithCurrentData.mockReturnValue(localProject);
+      mockProjectSyncOpsSyncService.loadSingleProject.mockResolvedValueOnce(remoteProject);
+      mockProjectSyncOpsConflictService.smartMerge.mockReturnValueOnce({
+        project: { ...remoteProject, tasks: [{ ...remoteTask, title: '不应写回' }] },
+        issues: ['title conflict'],
+        conflictCount: 1,
+      });
+      mockProjectSyncOpsConflictStorage.saveConflict.mockResolvedValueOnce(true);
+
+      const result = await projectSyncOpsService.resyncActiveProject(async () => new Set<string>());
+
+      expect(result).toEqual(expect.objectContaining({ success: true, conflictDetected: true }));
+      expect(result.message).toContain('等待你在冲突中心处理');
+      expect(mockProjectSyncOpsConflictStorage.saveConflict).toHaveBeenCalledWith(expect.objectContaining({
+        ownerUserId: 'user-123',
+        conflictedFields: ['title'],
+        fieldConflicts: expect.arrayContaining([expect.objectContaining({
+          entityId: 'task-success-conflict',
+          field: 'title',
+          localValue: '"本地标题"',
+          remoteValue: '"远端标题"',
+        })]),
+      }));
+      expect(mockProjectSyncOpsProjectState.updateProjects).not.toHaveBeenCalled();
+      expect(mockProjectSyncOpsChangeTracker.clearProjectFieldLocks).not.toHaveBeenCalled();
+    });
+
+    it('resyncActiveProject 在冲突保存期间切换账号时不写回活动态', async () => {
+      const localTask = createTestTask({ id: 'task-owner-swap', title: '本地' });
+      const remoteTask = { ...localTask, title: '远端' };
+      const localProject = createTestProject({ id: 'proj-owner-swap', version: 2, tasks: [localTask] });
+      const remoteProject = { ...localProject, version: 3, tasks: [remoteTask] };
+
+      mockProjectSyncOpsProjectState.activeProjectId.mockReturnValue('proj-owner-swap');
+      mockProjectSyncOpsProjectState.activeProject.mockReturnValue(localProject);
+      mockProjectSyncOpsProjectState.getProjectWithCurrentData.mockReturnValue(localProject);
+      mockProjectSyncOpsSyncService.loadSingleProject.mockResolvedValueOnce(remoteProject);
+      mockProjectSyncOpsConflictService.smartMerge.mockReturnValueOnce({
+        project: remoteProject,
+        issues: ['title conflict'],
+        conflictCount: 1,
+      });
+      mockProjectSyncOpsConflictStorage.saveConflict.mockImplementationOnce(async () => {
+        mockProjectSyncOpsAuthService.currentUserId.mockReturnValue('user-456');
+        return true;
+      });
+
+      const result = await projectSyncOpsService.resyncActiveProject(async () => new Set<string>());
+
+      expect(result).toEqual({
+        success: false,
+        message: '发现冲突，但冲突证据保存失败，本地数据已保留',
+        conflictDetected: true,
+      });
+      expect(mockProjectSyncOpsProjectState.updateProjects).not.toHaveBeenCalled();
+    });
+
     it('resyncActiveProject remote-newer 冲突保存失败时不得覆盖本地运行态', async () => {
       const localTask = createTestTask({
         id: 'task-conflict',
@@ -212,7 +320,9 @@ export function registerSyncCoordinatorProjectSyncOperationsSpecs(
         projectId: 'proj-conflict-save-failed',
         localProject,
         remoteProject,
-        conflictedFields: ['task title conflict'],
+        ownerUserId: 'user-123',
+        conflictedFields: ['title'],
+        fieldConflicts: expect.arrayContaining([expect.objectContaining({ entityId: 'task-conflict', field: 'title' })]),
       }));
       expect(mockProjectSyncOpsProjectState.updateProjects).not.toHaveBeenCalled();
       expect(mockProjectSyncOpsChangeTracker.clearProjectFieldLocks).not.toHaveBeenCalled();
@@ -267,7 +377,9 @@ export function registerSyncCoordinatorProjectSyncOperationsSpecs(
         projectId: 'proj-same-version-conflict',
         localProject,
         remoteProject,
-        conflictedFields: ['same version task title conflict'],
+        ownerUserId: 'user-123',
+        conflictedFields: ['title'],
+        fieldConflicts: expect.arrayContaining([expect.objectContaining({ entityId: 'task-same-version-conflict', field: 'title' })]),
       }));
       expect(mockProjectSyncOpsProjectState.updateProjects).not.toHaveBeenCalled();
       expect(mockProjectSyncOpsChangeTracker.clearProjectFieldLocks).not.toHaveBeenCalled();
@@ -312,7 +424,9 @@ export function registerSyncCoordinatorProjectSyncOperationsSpecs(
         projectId: 'proj-local-newer-conflict',
         localProject,
         remoteProject,
-        conflictedFields: [],
+        ownerUserId: 'user-123',
+        conflictedFields: ['title'],
+        fieldConflicts: expect.arrayContaining([expect.objectContaining({ entityId: 'task-local-newer-conflict', field: 'title' })]),
       }));
       expect(mockProjectSyncOpsProjectState.updateProjects).not.toHaveBeenCalled();
       expect(mockProjectSyncOpsChangeTracker.clearProjectFieldLocks).not.toHaveBeenCalled();
@@ -373,15 +487,147 @@ export function registerSyncCoordinatorProjectSyncOperationsSpecs(
         projectId: 'proj-offline-same-version-conflict-save-failed',
         localProject: offlineProject,
         remoteProject: cloudProject,
-        conflictedFields: ['same version cloud-newer task title conflict'],
+        ownerUserId: 'user-123',
+        conflictedFields: ['title'],
+        fieldConflicts: expect.arrayContaining([expect.objectContaining({ entityId: 'task-offline-same-version-conflict', field: 'title' })]),
       }));
       expect(mockProjectSyncOpsSyncService.saveProjectSmart).not.toHaveBeenCalled();
       expect(onConflict).toHaveBeenCalledWith(offlineProject, cloudProject);
       expect(result).toEqual({
-        projects: [cloudProject],
+        projects: [offlineProject],
         syncedCount: 0,
         conflictProjects: [offlineProject],
+        conflictEvidenceFailedCount: 1,
       });
     });
+
+  it('resyncActiveProject strict 连接异常时先保存双方证据再返回冲突', async () => {
+    const localProject = createTestProject({
+      id: 'proj-strict-resync', version: 4,
+      tasks: [createTestTask({ id: 'task-strict-resync' })],
+      connections: [{ id: 'conn-local', source: 'task-a', target: 'task-b', updatedAt: '2026-05-14T09:20:00.000Z' }],
+    });
+    const remoteProject = {
+      ...localProject,
+      updatedAt: '2026-05-14T09:21:00.000Z',
+      connections: [{ ...localProject.connections[0], id: 'conn-remote' }],
+    };
+    mockProjectSyncOpsProjectState.activeProjectId.mockReturnValue(localProject.id);
+    mockProjectSyncOpsProjectState.activeProject.mockReturnValue(localProject);
+    mockProjectSyncOpsProjectState.getProjectWithCurrentData.mockReturnValue(localProject);
+    mockProjectSyncOpsSyncService.loadSingleProject.mockResolvedValueOnce(remoteProject);
+    mockProjectSyncOpsConflictService.smartMerge.mockImplementationOnce(() => {
+      throw new ConnectionMergeBlockedError([{
+        code: 'connection-endpoint-identity-conflict', source: 'task-a', target: 'task-b',
+        candidateIds: ['conn-local', 'conn-remote'], message: 'connection endpoint identity conflict',
+      }]);
+    });
+    mockProjectSyncOpsConflictStorage.saveConflict.mockResolvedValueOnce(true);
+
+    const result = await projectSyncOpsService.resyncActiveProject(async () => new Set<string>());
+
+    expect(mockProjectSyncOpsConflictStorage.saveConflict).toHaveBeenCalledWith(expect.objectContaining({
+      projectId: localProject.id, localProject, remoteProject, ownerUserId: 'user-123',
+    }));
+    expect(result).toMatchObject({ success: true, conflictDetected: true });
+    expect(result.message).toContain('连接');
+    expect(mockProjectSyncOpsProjectState.updateProjects).not.toHaveBeenCalled();
+  });
+
+  it('offline strict 连接异常时先保存双方证据再进入冲突列表', async () => {
+    const offlineProject = createTestProject({
+      id: 'proj-strict-offline', version: 4,
+      updatedAt: '2026-05-14T09:20:00.000Z',
+      tasks: [createTestTask({ id: 'task-strict-offline' })],
+      connections: [{ id: 'conn-local', source: 'task-a', target: 'task-b', updatedAt: '2026-05-14T09:20:00.000Z' }],
+    });
+    const cloudProject = {
+      ...offlineProject,
+      updatedAt: '2026-05-14T09:21:00.000Z',
+      connections: [{ ...offlineProject.connections[0], id: 'conn-remote' }],
+    };
+    const onConflict = vi.fn().mockResolvedValue(true);
+    mockProjectSyncOpsDeltaCoordinator.hasProjectContentDifference.mockReturnValueOnce(true);
+    mockProjectSyncOpsConflictService.smartMerge.mockImplementationOnce(() => {
+      throw new ConnectionMergeBlockedError([{
+        code: 'connection-endpoint-identity-conflict', source: 'task-a', target: 'task-b',
+        candidateIds: ['conn-local', 'conn-remote'], message: 'connection endpoint identity conflict',
+      }]);
+    });
+    mockProjectSyncOpsConflictStorage.saveConflict.mockResolvedValueOnce(true);
+
+    const result = await projectSyncOpsService.mergeOfflineDataOnReconnect(
+      [cloudProject], [offlineProject], 'user-123', async () => new Set<string>(), onConflict,
+    );
+
+    expect(mockProjectSyncOpsConflictStorage.saveConflict).toHaveBeenCalledWith(expect.objectContaining({
+      projectId: offlineProject.id, localProject: offlineProject, remoteProject: cloudProject, ownerUserId: 'user-123',
+    }));
+    expect(onConflict).toHaveBeenCalledWith(offlineProject, cloudProject);
+    expect(result.conflictProjects).toEqual([offlineProject]);
+  });
+
+  it('offline 冲突回调完成前不返回，确保双方证据先落地', async () => {
+    const offlineProject = createTestProject({
+      id: 'proj-offline-await', version: 4,
+      updatedAt: '2026-05-14T09:20:00.000Z',
+      tasks: [createTestTask({ id: 'task-offline-await', title: 'local' })],
+    });
+    const cloudProject = {
+      ...offlineProject,
+      updatedAt: '2026-05-14T09:21:00.000Z',
+      tasks: [{ ...offlineProject.tasks[0], title: 'remote' }],
+    };
+    let resolvePublish!: (value: boolean) => void;
+    const publish = new Promise<boolean>(resolve => { resolvePublish = resolve; });
+    const onConflict = vi.fn(() => publish);
+    mockProjectSyncOpsDeltaCoordinator.hasProjectContentDifference.mockReturnValueOnce(true);
+    mockProjectSyncOpsConflictService.smartMerge.mockReturnValueOnce({
+      project: cloudProject, issues: ['title conflict'], conflictCount: 1,
+    });
+    mockProjectSyncOpsConflictStorage.saveConflict.mockResolvedValueOnce(true);
+
+    let settled = false;
+    const operation = projectSyncOpsService.mergeOfflineDataOnReconnect(
+      [cloudProject], [offlineProject], 'user-123', async () => new Set<string>(), onConflict,
+    ).then(result => { settled = true; return result; });
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(settled).toBe(false);
+    resolvePublish(true);
+    await expect(operation).resolves.toEqual(expect.objectContaining({
+      conflictProjects: [offlineProject],
+    }));
+  });
+
+  it('真实 durable queued 保存结果不冒充云端成功', async () => {
+    const localProject = createTestProject({ id: 'proj-queued-resync', version: 5 });
+    const remoteProject = { ...localProject, version: 4 };
+    mockProjectSyncOpsProjectState.activeProjectId.mockReturnValue(localProject.id);
+    mockProjectSyncOpsProjectState.activeProject.mockReturnValue(localProject);
+    mockProjectSyncOpsProjectState.getProjectWithCurrentData.mockReturnValue(localProject);
+    mockProjectSyncOpsSyncService.loadSingleProject.mockResolvedValueOnce(remoteProject);
+    mockProjectSyncOpsSyncService.saveProjectSmart.mockResolvedValueOnce({
+      success: false, retryEnqueued: ['project:proj-queued-resync'], failureReason: 'project save queued for durable replay',
+    });
+
+    const result = await projectSyncOpsService.resyncActiveProject(async () => new Set<string>());
+
+    expect(result).toMatchObject({ queued: true, message: expect.stringContaining('排队') });
+    expect(result.success).toBeUndefined();
+    expect(mockProjectSyncOpsConflictStorage.saveConflict).not.toHaveBeenCalled();
+  });
+
+  it('offline durable queued 项目保留在本地且不冒充已同步', async () => {
+    const offlineProject = createTestProject({ id: 'proj-offline-queued', version: 2 });
+    mockProjectSyncOpsSyncService.saveProjectSmart.mockResolvedValueOnce({
+      success: false, retryEnqueued: ['project:proj-offline-queued'], failureReason: 'project save queued for durable replay',
+    });
+
+    const result = await projectSyncOpsService.mergeOfflineDataOnReconnect(
+      [], [offlineProject], 'user-123', async () => new Set<string>(), vi.fn(),
+    );
+
+    expect(result).toMatchObject({ queuedCount: 1, syncedCount: 0, projects: [offlineProject] });
+  });
   });
 }

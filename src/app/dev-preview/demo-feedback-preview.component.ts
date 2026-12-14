@@ -77,7 +77,7 @@ export class DemoFeedbackMemory {
     this.deadLetterSize.set(failures.length);
     if (state.startsWith('toast')) this.messages.set([{
       id: crypto.randomUUID(), type: state === 'toast-info' ? 'info' : 'success',
-      title: '虚拟任务已保存', message: '这是一个可以关闭的真实提示。', duration: 0,
+      title: '任务已保存', message: '可以继续编辑。', duration: 0,
       createdAt: Date.now(), action: { label: '查看结果', onClick: () => this.result.set('已查看虚拟结果') },
     }]);
     if (state === 'update-ready') this.messages.set([{
@@ -118,6 +118,7 @@ export class DemoFeedbackMemory {
     this.result.set('完整恢复包已模拟：包含待核对与冲突；未读取真实数据或下载文件');
     throw new Error('development-preview-no-download');
   }
+  captureAuthIdentityFence(): string { return 'preview-feedback-fence'; }
   currentUserId(): string | null { return this.accountId(); }
   activeProjectId(): null { return null; }
   category(): DemoFeedbackMemory { return this; }

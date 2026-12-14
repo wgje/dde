@@ -86,11 +86,14 @@ export interface ProjectOperationServiceSpecContext {
     enqueueDurably: MockFn;
     enqueueForOwner: MockFn;
     discardActions: MockFn;
+    getPendingActionsForProject: MockFn;
+    invalidateProjectMutationView: MockFn;
     settleProjectDeleteSuccessForOwner: MockFn;
   };
   mockRetryQueue: {
     removeByProjectIdForOwner: MockFn;
     removeByProjectId: MockFn;
+    hasProjectRetryForOwner: MockFn;
   };
   mockConflictStorage: {
     getConflict: MockFn;
@@ -245,11 +248,14 @@ function createProjectOperationMocks(): ProjectOperationMocks {
       enqueueDurably: vi.fn().mockResolvedValue('queued-action-id'),
       enqueueForOwner: vi.fn().mockResolvedValue('queued-old-owner'),
       discardActions: vi.fn(),
+      getPendingActionsForProject: vi.fn(() => []),
+      invalidateProjectMutationView: vi.fn(),
       settleProjectDeleteSuccessForOwner: vi.fn().mockResolvedValue(1),
     },
     mockRetryQueue: {
       removeByProjectIdForOwner: vi.fn(),
       removeByProjectId: vi.fn(),
+      hasProjectRetryForOwner: vi.fn(() => false),
     },
     mockConflictStorage: {
       getConflict: vi.fn().mockResolvedValue(null),

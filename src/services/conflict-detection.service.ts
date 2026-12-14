@@ -2,8 +2,9 @@ import { Injectable, inject } from '@angular/core';
 import { LoggerService } from './logger.service';
 import { ChangeTrackerService } from './change-tracker.service';
 import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
-import { Task, Project, Connection } from '../models';
-import { mergeByLwwWithTombstone } from '../utils/lww-merge';
+import { Task, Project } from '../models';
+import { mergeConnections as mergeConnectionEntities } from '../utils/connection-merge';
+import { ConnectionMergeBlockedError } from '../utils/connection-merge-blocked-error';
 
 type TaskMergeResult = {
   mergedTask: Task;
@@ -43,18 +44,6 @@ export class ConflictDetectionService {
   private readonly loggerService = inject(LoggerService);
   private readonly logger = this.loggerService.category('ConflictDetection');
 
-  private getConnectionMergeKey(connection: Connection): string {
-    return connection.id || `${connection.source}->${connection.target}`;
-  }
-
-  private getConnectionFreshnessTimestamp(connection: Pick<Connection, 'updatedAt' | 'deletedAt'>): number {
-    const updatedAt = connection.updatedAt ? Date.parse(connection.updatedAt) : 0;
-    const deletedAt = connection.deletedAt ? Date.parse(connection.deletedAt) : 0;
-    const safeUpdatedAt = Number.isFinite(updatedAt) ? updatedAt : 0;
-    const safeDeletedAt = Number.isFinite(deletedAt) ? deletedAt : 0;
-    return Math.max(safeUpdatedAt, safeDeletedAt);
-  }
-
   private fieldEqual(a: unknown, b: unknown): boolean {
     if (Object.is(a, b)) return true;
     if (a == null && b == null) return true;
@@ -74,36 +63,6 @@ export class ConflictDetectionService {
 
   private isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
-  }
-
-  private mergeEqualFreshnessConnections(local: Connection, remote: Connection): Connection {
-    const pickPreferredText = (localValue?: string, remoteValue?: string, preferLonger = false): string | undefined => {
-      if (localValue && remoteValue) {
-        if (localValue === remoteValue) {
-          return localValue;
-        }
-
-        if (preferLonger) {
-          return remoteValue.length > localValue.length ? remoteValue : localValue;
-        }
-
-        return localValue;
-      }
-
-      return localValue ?? remoteValue;
-    };
-
-    return {
-      ...remote,
-      ...local,
-      id: local.id || remote.id,
-      source: local.source || remote.source,
-      target: local.target || remote.target,
-      title: pickPreferredText(local.title, remote.title),
-      description: pickPreferredText(local.description, remote.description, true),
-      deletedAt: local.deletedAt ?? remote.deletedAt,
-      updatedAt: local.updatedAt ?? remote.updatedAt,
-    };
   }
 
   // ========== 短 ID 生成 ==========
@@ -581,35 +540,12 @@ export class ConflictDetectionService {
     local: Project['connections'],
     remote: Project['connections']
   ): Project['connections'] {
-    const localMap = new Map(local.map(connection => [this.getConnectionMergeKey(connection), connection]));
-    const remoteMap = new Map(remote.map(connection => [this.getConnectionMergeKey(connection), connection]));
-    const mergedConnections: Connection[] = [];
-
-    for (const key of new Set([...localMap.keys(), ...remoteMap.keys()])) {
-      const localConnection = localMap.get(key);
-      const remoteConnection = remoteMap.get(key);
-
-      if (!localConnection || !remoteConnection) {
-        mergedConnections.push(localConnection ?? remoteConnection!);
-        continue;
-      }
-
-      const localFreshness = this.getConnectionFreshnessTimestamp(localConnection);
-      const remoteFreshness = this.getConnectionFreshnessTimestamp(remoteConnection);
-      const bothAlive = !localConnection.deletedAt && !remoteConnection.deletedAt;
-
-      if (bothAlive && localFreshness === remoteFreshness) {
-        mergedConnections.push(this.mergeEqualFreshnessConnections(localConnection, remoteConnection));
-        continue;
-      }
-
-      const [mergedConnection] = mergeByLwwWithTombstone([localConnection], [remoteConnection]);
-      if (mergedConnection) {
-        mergedConnections.push(mergedConnection);
-      }
+    const merged = mergeConnectionEntities({ local, remote });
+    if (merged.issues.length > 0) {
+      this.logger.error('连接合并发现身份冲突，拒绝合并', { issues: merged.issues });
+      throw new ConnectionMergeBlockedError(merged.issues);
     }
-
-    return mergedConnections;
+    return merged.connections;
   }
 
   // ========== 标签合并 ==========

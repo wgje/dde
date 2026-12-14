@@ -1,72 +1,87 @@
-<div class="fixed inset-0 bg-black/30 z-50 flex items-center justify-center backdrop-blur-sm animate-fade-in p-4" (click)="close.emit()">
-  <div class="bg-white dark:bg-stone-900 rounded-xl shadow-2xl w-full max-w-2xl max-h-[90vh] overflow-hidden animate-scale-in flex flex-col" (click)="$event.stopPropagation()">
+<div class="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-0 backdrop-blur-sm animate-fade-in sm:p-4" (click)="close.emit()">
+  <div [class.conflict-design]="activeTab() === 'conflicts'" class="dashboard-panel flex h-[100dvh] max-h-[100dvh] w-full max-w-2xl animate-scale-in flex-col overflow-hidden rounded-none bg-white shadow-2xl dark:bg-stone-900 sm:h-auto sm:max-h-[90vh] sm:rounded-xl" (click)="$event.stopPropagation()">
 
+    @if (activeTab() === 'conflicts') {
+      <header class="conflict-app-head">
+        <div class="conflict-app-title-row">
+          <div>
+            @if (conflictItems().length === 1) { <p class="conflict-eyebrow">{{ conflictItems()[0].projectName }}</p> }
+            <h2 class="conflict-app-title">同步冲突</h2>
+          </div>
+          <button type="button" data-testid="dashboard-close" aria-label="关闭" (click)="close.emit()" class="conflict-icon-button">×</button>
+        </div>
+        @if (conflictItems().length > 0) { <p class="conflict-summary-line"><b>{{ selectableTaskCount() }} 个任务</b>有差异</p> }
+      </header>
+    } @else {
     <!-- 标题栏 -->
-    <div class="px-4 py-3 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between bg-slate-50/50 dark:bg-slate-800/50">
-      <div class="flex items-center gap-2.5">
+    <div class="flex items-center justify-between gap-2 border-b border-slate-200 bg-slate-50/50 px-3 py-2.5 dark:border-slate-700 dark:bg-slate-800/50 sm:px-4 sm:py-3">
+      <div class="flex min-w-0 items-center gap-2.5">
         <div class="w-8 h-8 rounded-lg bg-indigo-500 flex items-center justify-center shadow-sm">
           <svg class="w-4.5 h-4.5 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
             <path stroke-linecap="round" stroke-linejoin="round" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z" />
           </svg>
         </div>
         <div>
-          <h2 class="text-sm font-bold text-slate-800 dark:text-slate-100">系统仪表盘</h2>
+          <h2 class="truncate text-lg font-bold text-slate-800 dark:text-slate-100">系统仪表盘</h2>
         </div>
       </div>
       <div class="flex items-center gap-2">
         <button
           (click)="resyncProject()"
-          [disabled]="isResyncing()"
-          class="px-2.5 py-1.5 text-[10px] font-medium bg-indigo-50 dark:bg-indigo-900/40 hover:bg-indigo-100 dark:hover:bg-indigo-800/40 text-indigo-600 dark:text-indigo-300 rounded-lg transition-colors disabled:opacity-50 flex items-center gap-1.5 border border-indigo-200 dark:border-indigo-700">
+          [disabled]="isResyncing() || !isOnline()"
+          [title]="!isOnline() ? '离线时更改保存在本地，联网后自动同步' : '刷新云端状态；不会自动替你选择冲突版本'"
+          data-testid="dashboard-resync"
+          class="flex min-h-11 items-center gap-1.5 whitespace-nowrap rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-sm font-medium text-indigo-600 transition-colors hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-700 dark:bg-indigo-900/40 dark:text-indigo-300 dark:hover:bg-indigo-800/40">
           @if (isResyncing()) {
-            <svg class="animate-spin h-3 w-3" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
+            <svg class="h-3 w-3 animate-spin" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
           } @else {
-            <svg class="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
+            <svg class="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
           }
-          {{ isResyncing() ? '同步中' : '同步' }}
+          {{ isResyncing() ? '同步中' : !isOnline() ? '离线' : '重试同步' }}
         </button>
-        <button (click)="close.emit()" class="w-7 h-7 flex items-center justify-center rounded-lg hover:bg-slate-200/60 dark:hover:bg-slate-700/60 text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 transition-colors">
+        <button data-testid="dashboard-close" (click)="close.emit()" class="flex h-11 w-11 items-center justify-center rounded-lg hover:bg-slate-200/60 dark:hover:bg-slate-700/60 text-slate-400 hover:text-slate-600 dark:hover:text-slate-300 transition-colors">
           <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/></svg>
         </button>
       </div>
     </div>
 
+    }
     <!-- Tab 导航栏 -->
-    <div class="flex border-b border-slate-200 dark:border-slate-700 bg-slate-50/30 dark:bg-slate-800/30 px-4">
+    <div class="dashboard-tabs flex overflow-x-auto border-b border-slate-200 bg-slate-50/30 px-2 custom-scrollbar dark:border-slate-700 dark:bg-slate-800/30 sm:px-4">
       <!-- 状态 -->
-      <button (click)="activeTab.set('status')"
-        class="relative px-3 py-2.5 text-xs font-medium transition-colors flex items-center gap-1.5"
+      <button data-tab="status" (click)="activeTab.set('status')"
+        class="relative flex min-h-11 flex-1 items-center justify-center gap-1.5 whitespace-nowrap px-3 py-2.5 text-sm font-medium transition-colors sm:flex-none"
         [ngClass]="{ 'text-indigo-600 dark:text-indigo-400': activeTab() === 'status', 'text-stone-500 dark:text-stone-400 hover:text-stone-700 dark:hover:text-stone-300': activeTab() !== 'status' }">
         <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2"/></svg>
         状态
         @if (activeTab() === 'status') { <span class="absolute bottom-0 left-2 right-2 h-0.5 bg-indigo-500 dark:bg-indigo-400 rounded-full"></span> }
       </button>
       <!-- 冲突 -->
-      <button (click)="activeTab.set('conflicts')"
-        class="relative px-3 py-2.5 text-xs font-medium transition-colors flex items-center gap-1.5"
+      <button data-tab="conflicts" (click)="activeTab.set('conflicts')"
+        class="relative flex min-h-11 flex-1 items-center justify-center gap-1.5 whitespace-nowrap px-3 py-2.5 text-sm font-medium transition-colors sm:flex-none"
         [ngClass]="{ 'text-indigo-600 dark:text-indigo-400': activeTab() === 'conflicts', 'text-stone-500 dark:text-stone-400 hover:text-stone-700 dark:hover:text-stone-300': activeTab() !== 'conflicts' }">
         <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/></svg>
         冲突
         @if (conflictCount() > 0) {
-          <span class="px-1.5 py-0.5 rounded-full text-[9px] font-bold bg-red-100 dark:bg-red-900/50 text-red-600 dark:text-red-400">{{ conflictCount() }}</span>
+          <span class="px-1.5 py-0.5 rounded-full text-sm font-bold bg-red-100 dark:bg-red-900/50 text-red-600 dark:text-red-400">{{ conflictCount() }}</span>
         }
         @if (activeTab() === 'conflicts') { <span class="absolute bottom-0 left-2 right-2 h-0.5 bg-indigo-500 dark:bg-indigo-400 rounded-full"></span> }
       </button>
       <!-- 队列 -->
-      <button (click)="activeTab.set('queue')"
-        class="relative px-3 py-2.5 text-xs font-medium transition-colors flex items-center gap-1.5"
+      <button data-tab="queue" (click)="activeTab.set('queue')"
+        class="relative flex min-h-11 flex-1 items-center justify-center gap-1.5 whitespace-nowrap px-3 py-2.5 text-sm font-medium transition-colors sm:flex-none"
         [ngClass]="{ 'text-indigo-600 dark:text-indigo-400': activeTab() === 'queue', 'text-stone-500 dark:text-stone-400 hover:text-stone-700 dark:hover:text-stone-300': activeTab() !== 'queue' }">
         <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
         队列
         @if (pendingCount() > 0 || deadLetterCount() > 0) {
-          <span class="px-1.5 py-0.5 rounded-full text-[9px] font-bold bg-amber-100 dark:bg-amber-900/50 text-amber-600 dark:text-amber-400">{{ pendingCount() + deadLetterCount() }}</span>
+          <span class="px-1.5 py-0.5 rounded-full text-sm font-bold bg-amber-100 dark:bg-amber-900/50 text-amber-600 dark:text-amber-400">{{ pendingCount() + deadLetterCount() }}</span>
         }
         @if (activeTab() === 'queue') { <span class="absolute bottom-0 left-2 right-2 h-0.5 bg-indigo-500 dark:bg-indigo-400 rounded-full"></span> }
       </button>
     </div>
 
     <!-- 内容区域 -->
-    <div class="flex-1 overflow-y-auto p-4 space-y-4 custom-scrollbar">
+    <div class="dashboard-main min-h-0 flex-1 space-y-3 overflow-y-auto p-3 custom-scrollbar sm:space-y-4 sm:p-4">
 
       <!-- ========== Tab: 状态概览 ========== -->
       @if (activeTab() === 'status') {
@@ -85,9 +100,9 @@
                    [class.bg-green-500]="isLoggedIn() && isOnline() && !offlineMode() && !hasIssues()"
                    [class.bg-amber-500]="!isOnline() || offlineMode() || !isLoggedIn()"
                    [class.bg-blue-500]="isSyncing()" [class.animate-pulse]="isSyncing()"></div>
-              <span class="text-[10px] font-bold text-slate-500 uppercase tracking-wider">同步状态</span>
+              <span class="text-sm font-bold text-slate-500 uppercase tracking-wider">同步状态</span>
             </div>
-            <div class="text-xs font-semibold"
+            <div class="text-sm font-semibold"
                  [class.text-green-700]="isLoggedIn() && isOnline() && !offlineMode() && !hasIssues()"
                  [class.text-amber-700]="!isOnline() || offlineMode() || !isLoggedIn()"
                  [class.text-blue-700]="isSyncing()">
@@ -101,13 +116,13 @@
                [ngClass]="{ 'border-slate-200 dark:border-stone-700 bg-slate-50 dark:bg-stone-800': pendingCount() === 0, 'border-amber-200 dark:border-amber-700 bg-amber-50 dark:bg-amber-900/30 hover:border-amber-300': pendingCount() > 0 }">
             <div class="flex items-center gap-2 mb-1.5">
               <svg class="w-3.5 h-3.5 text-slate-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
-              <span class="text-[10px] font-bold text-slate-500 uppercase tracking-wider">待处理操作</span>
+              <span class="text-sm font-bold text-slate-500 uppercase tracking-wider">待处理操作</span>
             </div>
             <div class="flex items-center justify-between">
               <span class="text-xl font-bold" [class.text-slate-300]="pendingCount() === 0" [class.text-amber-600]="pendingCount() > 0">{{ pendingCount() }}</span>
               @if (pendingCount() > 0) {
                 <button (click)="$event.stopPropagation(); retryAll()" [disabled]="isProcessing()"
-                  class="px-2 py-1 text-[10px] font-bold bg-amber-100 dark:bg-amber-800 hover:bg-amber-200 dark:hover:bg-amber-700 text-amber-700 dark:text-amber-200 rounded-lg transition-colors disabled:opacity-50 shadow-sm">
+                  class="px-2 py-1 text-sm font-bold bg-amber-100 dark:bg-amber-800 hover:bg-amber-200 dark:hover:bg-amber-700 text-amber-700 dark:text-amber-200 rounded-lg transition-colors disabled:opacity-50 shadow-sm">
                   {{ isProcessing() ? '同步中...' : '立即同步' }}
                 </button>
               }
@@ -120,11 +135,11 @@
                [ngClass]="{ 'border-slate-200 dark:border-stone-700 bg-slate-50 dark:bg-stone-800': conflictCount() === 0, 'border-red-200 dark:border-red-700 bg-red-50 dark:bg-red-900/30 hover:border-red-300': conflictCount() > 0 }">
             <div class="flex items-center gap-2 mb-1.5">
               <svg class="w-3.5 h-3.5 text-slate-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/></svg>
-              <span class="text-[10px] font-bold text-slate-500 uppercase tracking-wider">数据冲突</span>
+              <span class="text-sm font-bold text-slate-500 uppercase tracking-wider">数据冲突</span>
             </div>
             <div class="flex items-center justify-between">
               <span class="text-xl font-bold" [class.text-slate-300]="conflictCount() === 0" [class.text-red-600]="conflictCount() > 0">{{ conflictCount() }}</span>
-              @if (conflictCount() > 0) { <span class="text-[10px] text-red-500 font-medium">点击查看 →</span> }
+              @if (conflictCount() > 0) { <span class="text-sm text-red-500 font-medium">点击查看 →</span> }
             </div>
           </div>
         </div>
@@ -134,8 +149,8 @@
           <div class="p-3 bg-sky-50 dark:bg-sky-900/30 border border-sky-200 dark:border-sky-800/50 rounded-lg flex items-start gap-2">
             <svg class="w-4 h-4 text-sky-500 flex-shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
             <div>
-              <h3 class="text-xs font-semibold text-sky-800 dark:text-sky-200 mb-0.5">离线模式 · 数据安全</h3>
-              <p class="text-[11px] text-sky-700 dark:text-sky-300">您可以继续正常编辑，所有更改都安全地保存在本地。网络恢复后将自动同步到云端，无需手动操作。</p>
+              <h3 class="text-sm font-semibold text-sky-800 dark:text-sky-200 mb-0.5">离线模式 · 数据安全</h3>
+              <p class="text-sm text-sky-700 dark:text-sky-300">您可以继续正常编辑，所有更改都安全地保存在本地。网络恢复后将自动同步到云端，无需手动操作。</p>
             </div>
           </div>
         }
@@ -145,8 +160,8 @@
           <div class="p-3 bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-800/50 rounded-lg flex items-start gap-2">
             <svg class="w-4 h-4 text-red-500 flex-shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/></svg>
             <div>
-              <h3 class="text-xs font-semibold text-red-800 dark:text-red-200 mb-0.5">同步错误</h3>
-              <p class="text-[11px] text-red-700 dark:text-red-300">{{ syncError() }}</p>
+              <h3 class="text-sm font-semibold text-red-800 dark:text-red-200 mb-0.5">同步错误</h3>
+              <p class="text-sm text-red-700 dark:text-red-300">{{ syncError() }}</p>
             </div>
           </div>
         }
@@ -163,8 +178,8 @@
               <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/>
             </svg>
             <div>
-              <h3 class="text-xs font-semibold text-amber-800 dark:text-amber-200 mb-0.5">后台同步中</h3>
-              <p class="text-[11px] text-amber-700 dark:text-amber-300">{{ backgroundSyncNotice() }}</p>
+              <h3 class="text-sm font-semibold text-amber-800 dark:text-amber-200 mb-0.5">后台同步中</h3>
+              <p class="text-sm text-amber-700 dark:text-amber-300">{{ backgroundSyncNotice() }}</p>
             </div>
           </div>
         }
@@ -175,81 +190,90 @@
         @if (conflictCount() > 0) {
           <div class="space-y-4">
             @for (conflict of conflictItems(); track conflict.projectId) {
-              <div class="border border-stone-200 dark:border-stone-700 rounded-lg overflow-hidden bg-white dark:bg-stone-900">
+              <div class="conflict-project">
                 <!-- 冲突头部：项目名 + 原因 + 操作按钮 -->
-                <div class="p-3 bg-stone-50/80 dark:bg-stone-800/50 border-b border-stone-200 dark:border-stone-700">
-                  <div class="flex items-center justify-between gap-3 mb-2">
-                    <div class="flex items-center gap-2 min-w-0">
-                      <span class="text-sm font-semibold text-stone-800 dark:text-stone-100 truncate">{{ conflict.projectName }}</span>
-                      <span class="px-1.5 py-0.5 text-[9px] font-medium rounded flex-shrink-0"
-                            [ngClass]="{
-                              'bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300': conflict.reason === 'concurrent_edit',
-                              'bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-300': conflict.reason === 'network_recovery',
-                              'bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300': conflict.reason === 'version_mismatch',
-                              'bg-stone-100 text-stone-600 dark:bg-stone-700 dark:text-stone-300': conflict.reason !== 'concurrent_edit' && conflict.reason !== 'network_recovery' && conflict.reason !== 'version_mismatch'
-                            }">
-                        {{ conflict.reasonLabel }}
+                <div class="conflict-status-head">
+                  <div class="conflict-project-label flex min-w-0 flex-wrap items-center gap-1.5" [class.single-project]="conflictItems().length === 1">
+                    <span class="max-w-full break-words text-base font-semibold text-stone-800 dark:text-stone-100">{{ conflict.projectName }}</span>
+                    <span class="flex-shrink-0 text-sm"
+                          [ngClass]="{
+                            'text-amber-700 dark:text-amber-300': conflict.reason === 'concurrent_edit',
+                            'text-blue-700 dark:text-blue-300': conflict.reason === 'network_recovery',
+                            'text-red-700 dark:text-red-300': conflict.reason === 'version_mismatch',
+                            'text-stone-600 dark:text-stone-300': conflict.reason !== 'concurrent_edit' && conflict.reason !== 'network_recovery' && conflict.reason !== 'version_mismatch'
+                          }">
+                      {{ conflict.reasonLabel }}
+                    </span>
+                    @if (conflict.isOrphan && !conflict.hasStoredDecision) {
+                      <span class="flex-shrink-0 rounded bg-stone-200 px-1.5 py-0.5 text-sm font-medium text-stone-600 dark:bg-stone-700 dark:text-stone-300" title="本地已找不到该项目，正常的冲突解决路径不可用">
+                        项目已删除
                       </span>
-                      @if (conflict.isOrphan && !conflict.hasStoredDecision) {
-                        <span class="px-1.5 py-0.5 text-[9px] font-medium rounded bg-stone-200 text-stone-600 dark:bg-stone-700 dark:text-stone-300 flex-shrink-0" title="本地已找不到该项目，正常的冲突解决路径不可用">
-                          项目已删除
-                        </span>
-                      }
-                    </div>
-                    <div class="text-[10px] text-stone-400 dark:text-stone-500 whitespace-nowrap flex items-center gap-2">
-                      <span>本地 {{ conflict.localTaskCount }} 项任务</span>
-                      <span>·</span>
-                      <span>云端 {{ conflict.remoteTaskCount }} 项任务</span>
-                      <span>·</span>
-                      <span>{{ formatRelativeTime(conflict.conflictedAt) }}</span>
-                    </div>
+                    }
                   </div>
-
                   @if (conflict.isOrphan && !conflict.hasStoredDecision) {
                     <div class="mb-2 rounded-lg border border-stone-200 bg-stone-50 dark:border-stone-700 dark:bg-stone-800/50 p-2.5">
-                      <p class="text-[11px] text-stone-600 dark:text-stone-300 mb-2">
+                      <p class="text-sm text-stone-600 dark:text-stone-300 mb-2">
                         本地数据中已找不到该项目，正常的"本地覆盖/云端覆盖/合并"操作无法继续。如果您确认无需保留此冲突记录，可以将其从本地丢弃。
                       </p>
                       <button (click)="discardOrphanConflict(conflict.projectId)"
                         data-testid="discard-orphan-conflict-btn"
-                        class="px-3 py-1.5 text-[11px] font-medium bg-stone-600 hover:bg-stone-700 text-white rounded-lg transition-colors">
+                        class="px-3 py-1.5 text-sm font-medium bg-stone-600 hover:bg-stone-700 text-white rounded-lg transition-colors">
                         丢弃此冲突记录
                       </button>
                     </div>
                   }
 
                   @if (!conflict.remoteSnapshotFresh && !conflict.hasStoredDecision) {
-                    <div class="mb-3 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-2 text-[10px] text-amber-800 dark:border-amber-700 dark:bg-amber-900/30 dark:text-amber-200" data-testid="conflict-needs-fresh-remote">
-                      当前没有本轮新鲜云端快照。历史操作记录仅用于核对，不会生成系统建议；重新同步取得云端基线后再处理。
+                    <div class="mb-3 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-2 text-sm text-amber-800 dark:border-amber-700 dark:bg-amber-900/30 dark:text-amber-200" data-testid="conflict-needs-fresh-remote">
+                      云端版本已过期，请重试同步后再选择。原记录仍保留。
                     </div>
                   }
 
-                  <!-- 系统诊断摘要 -->
-                  @if (conflict.autoReport && !conflict.hasStoredDecision) {
-                    <div class="mb-3 p-2.5 bg-white dark:bg-stone-800 rounded-lg border border-stone-100 dark:border-stone-700">
-                      <div class="flex items-center gap-2 mb-1.5">
-                        <svg class="w-3.5 h-3.5 text-violet-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-                          <path stroke-linecap="round" stroke-linejoin="round" d="M9.663 17h4.673M12 3v1m6.364 1.636l-.707.707M21 12h-1M4 12H3m3.343-5.657l-.707-.707m2.828 9.9a5 5 0 117.072 0l-.548.547A3.374 3.374 0 0014 18.469V19a2 2 0 11-4 0v-.531c0-.895-.356-1.754-.988-2.386l-.548-.547z" />
-                        </svg>
-                        <span class="text-[11px] font-semibold text-stone-700 dark:text-stone-200">智能诊断</span>
-                        <span class="flex-1"></span>
-                        <div class="flex gap-1.5 text-[9px]">
-                          @if (conflict.autoReport.autoCount > 0) {
-                            <span class="px-1.5 py-0.5 bg-green-100 dark:bg-green-900/40 text-green-600 dark:text-green-400 rounded">{{ conflict.autoReport.autoCount }} 自动</span>
-                          }
-                          @if (conflict.autoReport.suggestCount > 0) {
-                            <span class="px-1.5 py-0.5 bg-sky-100 dark:bg-sky-900/40 text-sky-600 dark:text-sky-400 rounded">{{ conflict.autoReport.suggestCount }} 建议</span>
-                          }
-                          @if (conflict.autoReport.manualCount > 0) {
-                            <span class="px-1.5 py-0.5 bg-orange-100 dark:bg-orange-900/40 text-orange-600 dark:text-orange-400 rounded">{{ conflict.autoReport.manualCount }} 需确认</span>
-                          }
+                  @if (conflict.mergeFailure) {
+                    <div class="mb-3 rounded-lg border border-red-300 bg-red-50 px-3 py-2.5 dark:border-red-700 dark:bg-red-900/30"
+                      data-testid="conflict-merge-blocked">
+                      <div class="mb-1 text-sm font-semibold text-red-700 dark:text-red-300">无法安全合并连接</div>
+                      <p class="mb-2 text-sm leading-relaxed text-red-700/90 dark:text-red-200/90">
+                        两条旧版连接使用相同端点但 ID 不同，无法判断是否为同一关系；冲突与两边原件均已保留。
+                      </p>
+                      @for (candidate of getMergeFailureCandidates(conflict.mergeFailure); track candidate.endpoint) {
+                        <div class="mb-1 text-sm text-red-800 dark:text-red-200" data-testid="conflict-merge-blocked-endpoint">
+                          <span class="font-medium">{{ candidate.endpoint }}</span>
+                          <details class="mt-1" data-testid="conflict-merge-blocked-technical">
+                            <summary class="cursor-pointer text-sm text-red-700/80 dark:text-red-200/70">连接 ID 与诊断</summary>
+                            <div class="mt-1 space-y-0.5">
+                              @for (id of candidate.ids; track id) {
+                                <code class="block break-all rounded bg-red-100 px-1 py-0.5 font-mono text-[13px] dark:bg-red-950/60">{{ id }}</code>
+                              }
+                              <div>{{ conflict.mergeFailure.code }} · {{ conflict.mergeFailure.failureKind }}</div>
+                              <div class="break-all">{{ conflict.mergeFailure.conflictFullFingerprint }}</div>
+                            </div>
+                          </details>
                         </div>
+                      }
+                      <div class="mt-2 grid grid-cols-2 gap-2 md:flex md:flex-wrap">
+                        <button type="button" (click)="loadConflicts()" [disabled]="conflict.isResolving" data-testid="conflict-merge-blocked-retry"
+                          class="min-h-11 px-2.5 py-1.5 text-sm font-medium rounded-lg border border-stone-300 text-stone-700 hover:bg-stone-50 disabled:opacity-50 dark:border-stone-600 dark:text-stone-200 dark:hover:bg-stone-800">
+                          重试读取云端
+                        </button>
+                        <button type="button" (click)="resolveUseLocal(conflict.projectId)" [disabled]="conflict.isResolving" data-testid="conflict-merge-blocked-local"
+                          class="min-h-11 px-2.5 py-1.5 text-sm font-medium rounded-lg bg-indigo-500 text-white hover:bg-indigo-600 disabled:opacity-50">
+                          保留本地
+                        </button>
+                        <button type="button" (click)="resolveUseRemote(conflict.projectId)" [disabled]="conflict.isResolving" data-testid="conflict-merge-blocked-remote"
+                          class="min-h-11 px-2.5 py-1.5 text-sm font-medium rounded-lg bg-teal-500 text-white hover:bg-teal-600 disabled:opacity-50">
+                          保留云端
+                        </button>
+                        <button type="button" (click)="exportConflictEvidence(conflict.projectId)" [disabled]="conflict.isResolving" data-testid="conflict-merge-blocked-export"
+                          class="min-h-11 px-2.5 py-1.5 text-sm font-medium rounded-lg border border-stone-300 text-stone-700 hover:bg-stone-50 disabled:opacity-50 dark:border-stone-600 dark:text-stone-200 dark:hover:bg-stone-800">
+                          导出冲突原件
+                        </button>
                       </div>
                     </div>
                   }
 
                   @if (conflict.isResolving) {
-                    <div class="mb-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[10px] text-amber-700 dark:border-amber-700 dark:bg-amber-900/30 dark:text-amber-200">
+                    <div class="mb-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-sm text-amber-700 dark:border-amber-700 dark:bg-amber-900/30 dark:text-amber-200">
                       <div class="flex items-center gap-1.5 font-medium">
                         <svg class="h-3.5 w-3.5 animate-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                           <circle cx="12" cy="12" r="9" class="opacity-30" />
@@ -260,74 +284,117 @@
                     </div>
                   }
 
-                  <!-- 操作按钮 -->
+                  <!-- 已保存决定只能继续原选择 -->
                   @if (conflict.hasStoredDecision) {
                     <button type="button" (click)="resumeConflictResolution(conflict.projectId)" [disabled]="conflict.isResolving"
-                      class="min-h-12 rounded-lg bg-indigo-500 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-600 disabled:opacity-50">
+                      class="min-h-12 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-50">
                       {{ conflict.isResolving ? '正在继续原选择' : '继续完成原选择' }}
                     </button>
-                  } @else {
-                  <div class="flex flex-wrap gap-2">
-                    @if (canApplySuggestedResolution(conflict)) {
-                      <button (click)="applyAutoResolution(conflict)" [disabled]="conflict.isResolving"
-                        class="flex-1 min-w-[100px] px-3 py-2 text-xs font-medium bg-violet-500 hover:bg-violet-600 text-white rounded-lg transition-colors disabled:opacity-50 flex items-center justify-center gap-1.5">
-                        @if (conflict.isResolving && conflict.activeResolution === 'plan') {
-                          <svg class="animate-spin h-3 w-3" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
-                        } @else {
-                          <svg class="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M9.663 17h4.673M12 3v1m6.364 1.636l-.707.707M21 12h-1M4 12H3m3.343-5.657l-.707-.707m2.828 9.9a5 5 0 117.072 0l-.548.547A3.374 3.374 0 0014 18.469V19a2 2 0 11-4 0v-.531c0-.895-.356-1.754-.988-2.386l-.548-.547z" /></svg>
-                        }
-                        {{ conflict.isResolving && conflict.activeResolution === 'plan' ? '正在按系统建议处理' : getSuggestedResolutionLabel(conflict) }}
-                      </button>
-                    }
-                    <button (click)="toggleSelectiveMode(conflict.projectId)" [disabled]="conflict.isResolving"
-                      class="px-3 py-2 text-xs font-medium rounded-lg transition-colors disabled:opacity-50 flex items-center justify-center gap-1.5 border"
-                      [ngClass]="{
-                        'bg-violet-50 dark:bg-violet-900/30 border-violet-300 dark:border-violet-600 text-violet-700 dark:text-violet-300': conflict.selectiveMode,
-                        'bg-white dark:bg-stone-800 border-stone-200 dark:border-stone-600 text-stone-600 dark:text-stone-300 hover:bg-stone-50 dark:hover:bg-stone-700': !conflict.selectiveMode
-                      }">
-                      {{ conflict.selectiveMode ? '✓ 逐任务选择中' : '逐任务选择' }}
-                    </button>
-                    <details class="w-full rounded-lg border border-stone-200 dark:border-stone-700" data-testid="conflict-project-choices">
-                      <summary class="cursor-pointer px-3 py-2 text-xs font-medium text-stone-600 dark:text-stone-300">整项目处理</summary>
-                      <div class="flex flex-wrap gap-2 px-3 pb-3">
-                    <button (click)="resolveUseLocal(conflict.projectId)" [disabled]="conflict.isResolving"
-                      class="px-3 py-2 text-xs font-medium bg-indigo-500 hover:bg-indigo-600 text-white rounded-lg transition-colors disabled:opacity-50 flex items-center justify-center gap-1.5">
-                      @if (conflict.isResolving && conflict.activeResolution === 'local') {
-                        <svg class="animate-spin h-3 w-3" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
-                      }
-                      {{ conflict.isResolving && conflict.activeResolution === 'local' ? '正在本地覆盖云端' : '本地覆盖云端' }}
-                    </button>
-                    <button (click)="resolveUseRemote(conflict.projectId)" [disabled]="conflict.isResolving"
-                      class="px-3 py-2 text-xs font-medium bg-teal-500 hover:bg-teal-600 text-white rounded-lg transition-colors disabled:opacity-50 flex items-center justify-center gap-1.5">
-                      @if (conflict.isResolving && conflict.activeResolution === 'remote') {
-                        <svg class="animate-spin h-3 w-3" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
-                      }
-                      {{ conflict.isResolving && conflict.activeResolution === 'remote' ? '正在云端覆盖本地' : '云端覆盖本地' }}
-                    </button>
-                    <button (click)="resolveKeepBoth(conflict.projectId)" [disabled]="conflict.isResolving"
-                      class="px-3 py-2 text-xs font-medium bg-stone-500 hover:bg-stone-600 text-white rounded-lg transition-colors disabled:opacity-50 flex items-center justify-center gap-1.5">
-                      @if (conflict.isResolving && conflict.activeResolution === 'merge') {
-                        <svg class="animate-spin h-3 w-3" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
-                      }
-                      {{ conflict.isResolving && conflict.activeResolution === 'merge' ? '正在合并两边修改' : '合并保留两边' }}
-                    </button>
-                      </div>
-                    </details>
-                  </div>
                   }
                 </div>
+                @if ((conflict.connectionConflictGroups?.length ?? 0) > 0) {
+                  <details data-testid="conflict-connection-choices" class="border-b border-teal-200 bg-teal-50/60 px-3 py-2 dark:border-teal-800/50 dark:bg-teal-900/20" open>
+                    <summary class="mb-2 flex min-h-11 cursor-pointer items-center justify-between gap-2">
+                      <span class="text-sm font-semibold text-teal-800 dark:text-teal-200">连接身份冲突</span>
+                      <span class="text-sm text-teal-600 dark:text-teal-300">{{ conflict.connectionConflictGroups?.length }} 项</span>
+                    </summary>
+                    <div class="space-y-2">
+                      @for (group of conflict.connectionConflictGroups; track group.key) {
+                        <div class="rounded-md border border-teal-200/80 bg-white/60 px-2 py-1.5 dark:border-teal-800/60 dark:bg-stone-900/40">
+                          <div class="mb-1 flex flex-wrap items-center gap-1.5">
+                            <span class="font-medium text-stone-800 dark:text-stone-100">{{ group.label }}</span>
+                            <span class="rounded bg-teal-100 px-1 py-0.5 text-sm text-teal-700 dark:bg-teal-800/50 dark:text-teal-200">{{ group.reason }}</span>
+                          </div>
+                          <div class="grid gap-1 sm:grid-cols-2">
+                            @for (candidate of group.candidates; track candidate.side + ':' + candidate.id + ':' + $index) {
+                              <button type="button"
+                                (click)="selectConnectionCandidate(conflict.projectId, group.key, candidate.side)"
+                                [disabled]="conflict.isResolving"
+                                [attr.aria-pressed]="connectionSelection(conflict, group.key) === candidate.side"
+                                [ngClass]="{
+                                  'border-indigo-400 bg-indigo-50 text-indigo-700 dark:border-indigo-500 dark:bg-indigo-900/40 dark:text-indigo-200': connectionSelection(conflict, group.key) === candidate.side && candidate.side === 'local',
+                                  'border-teal-400 bg-teal-50 text-teal-700 dark:border-teal-500 dark:bg-teal-900/40 dark:text-teal-200': connectionSelection(conflict, group.key) === candidate.side && candidate.side === 'remote',
+                                  'border-stone-200 bg-white text-stone-600 dark:border-stone-600 dark:bg-stone-800 dark:text-stone-300': connectionSelection(conflict, group.key) !== candidate.side
+                                }"
+                                class="min-w-0 rounded-md border px-2 py-1.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60">
+                                <span class="block text-sm font-medium">{{ candidate.side === 'local' ? '保留本地' : '保留云端' }}</span>
+                                <span class="block break-all font-mono text-[13px] opacity-80">#{{ candidate.id }} · {{ candidate.relationKind }} · v{{ candidate.identityVersion }}</span>
+                                <span class="block break-all text-sm opacity-70">{{ candidate.source }} -> {{ candidate.target }}</span>
+                              </button>
+                            }
+                          </div>
+                        </div>
+                      }
+                    </div>
+                  </details>
+                }
+                <!-- 字段级差异对比（含系统推荐） -->
+                <div class="conflict-task-section">
+                  <h3 class="conflict-tasks-title">选择保留的版本</h3>
+                  <app-conflict-task-diff
+                    [localTasks]="conflict.localTasks"
+                    [remoteTasks]="conflict.remoteTasks"
+                    [conflictKey]="conflict.conflictKey"
+                    [showFilters]="false"
+                    [showFooter]="conflictItems().length !== 1"
+                    [selectable]="!!conflict.selectiveMode && !conflict.hasStoredDecision && !conflict.isResolving && !conflict.mergeFailure"
+                    [recommendations]="conflict.hasStoredDecision || conflict.mergeFailure ? [] : conflict.autoReport?.recommendations || []"
+                    [applyEnabled]="canApplySelectiveResolution(conflict)"
+                    [pendingSelectionCount]="getPendingConflictSelections(conflict)"
+                    (selectionChange)="onTaskSelectionChange(conflict.projectId, $event)"
+                    (applySelection)="applySelectiveResolution(conflict)" />
+                </div>
+                @if (!conflict.hasStoredDecision && !conflict.isOrphan && !conflict.mergeFailure) {
+                  <div class="conflict-alternatives"> <details class="conflict-utility" data-testid="conflict-project-choices">
+                      <summary class="flex min-h-11 cursor-pointer items-center px-3 py-2 text-sm font-medium text-stone-600 dark:text-stone-300">其他处理方式</summary>
+                      <div class="grid grid-cols-1 gap-2 px-3 pb-3 sm:grid-cols-3">
+                        <button type="button" data-testid="dashboard-resync" (click)="resyncProject()" [disabled]="isResyncing() || !isOnline()" class="min-h-11 rounded-lg border px-3 py-2 text-sm sm:col-span-3">{{ isResyncing() ? '正在读取…' : '重新读取云端' }}</button>
+                        @if (canApplySuggestedResolution(conflict)) {
+                          <button type="button" data-testid="conflict-apply-suggested" (click)="applyAutoResolution(conflict)" [disabled]="conflict.isResolving"
+                            class="min-h-11 rounded-lg border border-stone-300 px-3 py-2 text-sm text-stone-700 dark:border-stone-600 dark:text-stone-200 sm:col-span-3">
+                            {{ getSuggestedResolutionLabel(conflict) }}
+                          </button>
+                        }
+                        <button data-testid="conflict-project-local" (click)="resolveUseLocal(conflict.projectId)" [disabled]="conflict.isResolving"
+                          class="flex min-h-11 w-full items-center justify-center gap-1.5 rounded-lg bg-indigo-500 px-3 py-2 text-sm font-medium text-white transition-colors hover:bg-indigo-600 disabled:opacity-50">
+                          @if (conflict.isResolving && conflict.activeResolution === 'local') {
+                            <svg class="h-3 w-3 animate-spin" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
+                          }
+                          {{ conflict.isResolving && conflict.activeResolution === 'local' ? '正在本地覆盖云端' : '本地覆盖云端' }}
+                        </button>
+                        <button data-testid="conflict-project-remote" (click)="resolveUseRemote(conflict.projectId)" [disabled]="conflict.isResolving"
+                          class="flex min-h-11 w-full items-center justify-center gap-1.5 rounded-lg bg-teal-500 px-3 py-2 text-sm font-medium text-white transition-colors hover:bg-teal-600 disabled:opacity-50">
+                          @if (conflict.isResolving && conflict.activeResolution === 'remote') {
+                            <svg class="h-3 w-3 animate-spin" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
+                          }
+                          {{ conflict.isResolving && conflict.activeResolution === 'remote' ? '正在云端覆盖本地' : '云端覆盖本地' }}
+                        </button>
+                        <button data-testid="conflict-project-merge" (click)="resolveKeepBoth(conflict.projectId)"
+                          [disabled]="conflict.isResolving || (conflict.connectionConflictGroups?.length ?? 0) > 0"
+                          [title]="(conflict.connectionConflictGroups?.length ?? 0) > 0 ? '存在连接身份冲突，请先逐项选择连接保留侧' : '合并并保留两边修改'"
+                          class="flex min-h-11 w-full items-center justify-center gap-1.5 rounded-lg bg-stone-500 px-3 py-2 text-sm font-medium text-white transition-colors hover:bg-stone-600 disabled:opacity-50">
+                          @if (conflict.isResolving && conflict.activeResolution === 'merge') {
+                            <svg class="h-3 w-3 animate-spin" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
+                          }
+                          {{ conflict.isResolving && conflict.activeResolution === 'merge' ? '正在合并两边修改' : '合并保留两边' }}
+                        </button>
+                      </div>
+                    </details></div>
+                }
+                <details data-testid="conflict-processing-basis" class="conflict-utility">
+                  <summary class="flex min-h-11 cursor-pointer items-center text-sm font-medium text-stone-600 dark:text-stone-300">查看处理依据</summary>
                 @if (conflict.operationConflictSummaries.length > 0) {
                   <details data-testid="conflict-operation-evidence" class="border-b border-amber-100 bg-amber-50/60 px-3 py-2 dark:border-amber-800/50 dark:bg-amber-900/20">
-                    <summary class="mb-2 flex cursor-pointer items-center justify-between gap-2">
-                      <span class="text-[10px] font-semibold text-amber-800 dark:text-amber-200">操作记录</span>
-                      <span class="text-[9px] text-amber-600 dark:text-amber-300">{{ conflict.operationConflictEntityCount }} 个对象 · {{ conflict.operationConflictSummaries.length }} 条记录</span>
+                    <summary class="mb-2 flex min-h-11 cursor-pointer items-center justify-between gap-2">
+                      <span class="text-sm font-semibold text-amber-800 dark:text-amber-200">操作记录</span>
+                      <span class="text-sm text-amber-600 dark:text-amber-300">{{ conflict.operationConflictEntityCount }} 个对象 · {{ conflict.operationConflictSummaries.length }} 条记录</span>
                     </summary>
                     <div class="space-y-2">
                       @for (summary of conflict.operationConflictSummaries; track summary.id) {
-                        <div class="border-l-2 border-amber-300 pl-2 text-[10px] text-stone-600 dark:border-amber-600 dark:text-stone-300">
+                        <div class="border-l-2 border-amber-300 pl-2 text-sm text-stone-600 dark:border-amber-600 dark:text-stone-300">
                           <div class="mb-1 flex flex-wrap items-center gap-1.5">
                             <span class="font-medium text-stone-800 dark:text-stone-100">{{ summary.actionLabel }}</span>
-                            <span class="rounded bg-amber-100 px-1 py-0.5 text-[9px] text-amber-700 dark:bg-amber-800/50 dark:text-amber-200">{{ summary.reasonLabel }}</span>
+                            <span class="rounded bg-amber-100 px-1 py-0.5 text-sm text-amber-700 dark:bg-amber-800/50 dark:text-amber-200">{{ summary.reasonLabel }}</span>
                           </div>
                           <div class="grid gap-1 sm:grid-cols-2">
                             <div class="min-w-0">
@@ -342,7 +409,7 @@
                           <p class="mt-1 break-words text-stone-500 dark:text-stone-400">{{ summary.snapshotNote }}</p>
                           @if (summary.historicalRemoteSummary) {
                             <button type="button" (click)="toggleOperationEvidence(summary.id)"
-                              class="mt-1 text-[10px] font-medium text-amber-700 underline-offset-2 hover:underline dark:text-amber-300"
+                              class="mt-1 text-sm font-medium text-amber-700 underline-offset-2 hover:underline dark:text-amber-300"
                               [attr.aria-expanded]="expandedOperationEvidence().has(summary.id)">
                               {{ expandedOperationEvidence().has(summary.id) ? '收起历史操作证据' : '展开历史操作证据' }}
                             </button>
@@ -363,40 +430,64 @@
                     </div>
                   </details>
                 }
-                <!-- 字段级差异对比（含系统推荐） -->
-                <div class="p-3">
-                  <app-conflict-task-diff
-                    [localTasks]="conflict.localTasks"
-                    [remoteTasks]="conflict.remoteTasks"
-                    [selectable]="!!conflict.selectiveMode && !conflict.hasStoredDecision && !conflict.isResolving"
-                    [recommendations]="conflict.hasStoredDecision ? [] : conflict.autoReport?.recommendations || []"
-                    (selectionChange)="onTaskSelectionChange(conflict.projectId, $event)" />
-                </div>
+                @if (conflict.fieldConflicts.length > 0) {
+                  <details data-testid="conflict-field-evidence" class="border-b border-stone-200 bg-white px-3 py-2 dark:border-stone-700 dark:bg-stone-800/60">
+                    <summary class="mb-2 flex min-h-11 cursor-pointer items-center justify-between gap-2">
+                      <span class="text-sm font-semibold text-stone-700 dark:text-stone-200">字段来源</span>
+                      <span class="text-sm text-stone-500 dark:text-stone-400">{{ conflict.fieldConflicts.length }} 项不同</span>
+                    </summary>
+                    <div class="space-y-1.5">
+                      @for (evidence of conflict.fieldConflicts; track evidence.entityType + ':' + evidence.entityId + ':' + evidence.field) {
+                        <div data-testid="conflict-field-evidence-row" class="rounded-md border border-stone-200 bg-stone-50 px-2 py-1.5 text-sm dark:border-stone-600 dark:bg-stone-800">
+                          <div class="mb-1 flex flex-wrap items-center gap-x-2 gap-y-1">
+                            <span class="font-medium text-stone-700 dark:text-stone-200">{{ evidence.entityType }} · {{ evidence.field }}</span>
+                            <span class="break-all font-mono text-[13px] text-stone-400">{{ evidence.entityId }}</span>
+                            @if (evidence.valueTruncated) {
+                              <span class="rounded bg-amber-100 px-1 text-sm text-amber-700 dark:bg-amber-900/40 dark:text-amber-200">已截断</span>
+                            }
+                          </div>
+                          <div class="grid gap-1 md:grid-cols-2">
+                            <div class="min-w-0 rounded bg-indigo-50 px-1.5 py-1 dark:bg-indigo-900/30">
+                              <div class="text-sm text-indigo-600 dark:text-indigo-300">本地</div>
+                              <div class="whitespace-pre-wrap break-words text-stone-700 dark:text-stone-200">{{ evidence.localValue }}</div>
+                              <div class="mt-1 font-mono text-[13px] text-stone-500 dark:text-stone-400">{{ evidence.localUpdatedAt ? (evidence.localUpdatedAt | date:'yyyy-MM-dd HH:mm:ss') : '时间不可用' }}</div>
+                            </div>
+                            <div class="min-w-0 rounded bg-teal-50 px-1.5 py-1 dark:bg-teal-900/30">
+                              <div class="text-sm text-teal-600 dark:text-teal-300">云端</div>
+                              <div class="whitespace-pre-wrap break-words text-stone-700 dark:text-stone-200">{{ evidence.remoteValue }}</div>
+                              <div class="mt-1 font-mono text-[13px] text-stone-500 dark:text-stone-400">{{ evidence.remoteUpdatedAt ? (evidence.remoteUpdatedAt | date:'yyyy-MM-dd HH:mm:ss') : '时间不可用' }}</div>
+                            </div>
+                          </div>
+                          <div class="mt-1 text-sm text-stone-500 dark:text-stone-400">
+                            {{ evidence.baseEvidence === 'unavailable' ? '共同基线不可用' : '共同基线已有记录' }}
+                          </div>
+                        </div>
+                      }
+                    </div>
+                  </details>
+                }
+
+                  <button type="button" (click)="exportConflictEvidence(conflict.projectId)" class="mb-3 min-h-11 rounded-lg border border-stone-300 px-3 py-2 text-sm dark:border-stone-600">导出冲突原件</button>
+                </details>
               </div>
             } @empty {
               <div data-testid="conflict-details-unavailable" role="status"
                    class="rounded-lg border border-amber-200 bg-amber-50 p-3 dark:border-amber-800 dark:bg-amber-900/20">
                 <h3 class="text-sm font-semibold text-amber-900 dark:text-amber-200">冲突详情暂未读取</h3>
-                <p class="mt-1 text-xs text-amber-800 dark:text-amber-300">仍有待核对记录，但目前未能加载详情；这不表示冲突已解决。请重试读取，不要清除站点数据。</p>
+                <p class="mt-1 text-sm text-amber-800 dark:text-amber-300">仍有待核对记录，但目前未能加载详情；这不表示冲突已解决。请重试读取，不要清除站点数据。</p>
                 <button type="button" (click)="loadConflicts()"
-                        class="mt-3 min-h-12 rounded-lg border border-amber-400 px-3 py-2 text-xs font-medium text-amber-900 dark:text-amber-200">
+                        class="mt-3 min-h-12 rounded-lg border border-amber-400 px-3 py-2 text-sm font-medium text-amber-900 dark:text-amber-200">
                   重新读取冲突详情
                 </button>
               </div>
             }
-            <details class="text-[10px] text-stone-400 dark:text-stone-500 p-2 bg-stone-50 dark:bg-stone-800 rounded-lg space-y-1"><summary class="cursor-pointer">建议说明</summary>
-              <p>💡 <span class="font-medium">系统建议说明：</span></p>
-              <p><span class="px-1 py-0.5 bg-green-100 dark:bg-green-900/40 text-green-600 dark:text-green-400 rounded text-[9px]">自动</span> 系统可安全地自动处理（如仅布局变化）</p>
-              <p><span class="px-1 py-0.5 bg-sky-100 dark:bg-sky-900/40 text-sky-600 dark:text-sky-400 rounded text-[9px]">建议</span> 系统有推荐，建议您确认后应用</p>
-              <p><span class="px-1 py-0.5 bg-orange-100 dark:bg-orange-900/40 text-orange-600 dark:text-orange-400 rounded text-[9px]">需确认</span> 需要您手动选择保留哪个版本</p>
-              <p class="mt-1">您的手动选择始终拥有最高优先级，系统建议仅供参考。</p>
-            </details>
+
           </div>
         } @else {
           <div class="py-12 text-center">
             <svg class="w-10 h-10 mx-auto mb-3 text-green-300 dark:text-green-700" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
-            <p class="text-sm font-medium text-stone-500 dark:text-stone-400">没有数据冲突</p>
-            <p class="text-[10px] text-stone-400 dark:text-stone-500 mt-1">所有数据已同步一致</p>
+            <p class="text-sm font-medium text-stone-500 dark:text-stone-400">当前没有待处理冲突</p>
+            <p class="text-sm text-stone-400 dark:text-stone-500 mt-1">这不代表历史写入均已收到云端确认。</p>
           </div>
         }
       }
@@ -405,21 +496,21 @@
       @if (activeTab() === 'queue') {
         <!-- 待处理操作 -->
         @if (pendingCount() > 0) {
-          <div class="p-3 bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800/50 rounded-lg flex items-center justify-between">
-            <div>
-              <span class="text-xs font-semibold text-amber-700 dark:text-amber-300">{{ pendingCount() }} 个操作等待同步</span>
-              <p class="text-[10px] text-amber-600 dark:text-amber-400 mt-0.5">网络恢复后将自动同步</p>
+          <div class="flex flex-col gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 dark:border-amber-800/50 dark:bg-amber-900/20 sm:flex-row sm:items-center sm:justify-between">
+            <div class="min-w-0">
+              <span class="text-sm font-semibold text-amber-700 dark:text-amber-300">{{ pendingCount() }} 个操作等待同步</span>
+
             </div>
-            <button (click)="retryAll()" [disabled]="isProcessing()"
-              class="px-3 py-1.5 text-[10px] font-bold bg-amber-500 hover:bg-amber-600 text-white rounded-lg transition-colors disabled:opacity-50">
-              {{ isProcessing() ? '同步中...' : '立即同步' }}
+            <button data-testid="dashboard-retry-all" (click)="retryAll()" [disabled]="isProcessing() || isRetrying()"
+              class="min-h-11 w-full rounded-lg bg-amber-500 px-3 py-2 text-sm font-bold text-white transition-colors hover:bg-amber-600 disabled:opacity-50 sm:w-auto">
+              {{ isRetrying() || isProcessing() ? '同步中…' : '立即同步' }}
             </button>
           </div>
         } @else if (deadLetterCount() === 0) {
           <div class="py-12 text-center">
             <svg class="w-10 h-10 mx-auto mb-3 text-green-300 dark:text-green-700" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
-            <p class="text-sm font-medium text-stone-500 dark:text-stone-400">队列为空</p>
-            <p class="text-[10px] text-stone-400 dark:text-stone-500 mt-1">所有操作已同步完成</p>
+            <p class="text-sm font-medium text-stone-500 dark:text-stone-400">当前没有待处理操作</p>
+            <p class="text-sm text-stone-400 dark:text-stone-500 mt-1">这不代表历史写入均已收到云端确认。</p>
           </div>
         }
 
@@ -430,12 +521,12 @@
               <h3 class="text-sm font-semibold text-stone-700 dark:text-stone-200">失败的操作 ({{ deadLetterCount() }})</h3>
               <button (click)="clearAllDeadLetters()" [disabled]="hasPreservedRemoteFocusConflict()"
                 [title]="hasPreservedRemoteFocusConflict() ? '包含待核对的本地专注快照，请先导出；不能清空' : '清空失败记录'"
-                class="text-xs text-red-600 dark:text-red-400 hover:text-red-700 dark:hover:text-red-300 font-medium">
+                class="text-sm text-red-600 dark:text-red-400 hover:text-red-700 dark:hover:text-red-300 font-medium">
                 全部清空
               </button>
             </div>
             @if (hasPreservedRemoteFocusConflict()) {
-              <div class="p-3 rounded-lg border border-amber-200 bg-amber-50 text-xs text-amber-800 dark:border-amber-800 dark:bg-amber-900/20 dark:text-amber-200">
+              <div class="p-3 rounded-lg border border-amber-200 bg-amber-50 text-sm text-amber-800 dark:border-amber-800 dark:bg-amber-900/20 dark:text-amber-200">
                 <p>云端专注快照需要核对；本地快照已保留在失败操作中。请先导出完整恢复包，不要清除站点数据。</p>
                 <button (click)="exportSafetyPackage()" [disabled]="isExportingSafetyPackage()" class="mt-2 underline font-medium disabled:opacity-60">导出完整恢复包</button>
               </div>
@@ -445,20 +536,20 @@
                 <div class="p-3 bg-red-50 dark:bg-red-900/30 border border-red-100 dark:border-red-800/50 rounded-lg">
                   <div class="flex items-start justify-between gap-2 mb-2">
                     <div class="flex-1 min-w-0">
-                      <div class="text-xs font-medium text-red-800 dark:text-red-200 mb-1">{{ getActionLabel(item.action) }}</div>
-                      <div class="text-[10px] text-red-600 dark:text-red-300 break-all">{{ item.reason }}</div>
+                      <div class="text-sm font-medium text-red-800 dark:text-red-200 mb-1">{{ getActionLabel(item.action) }}</div>
+                      <div class="text-sm text-red-600 dark:text-red-300 break-all">{{ item.reason }}</div>
                     </div>
-                    <span class="text-[9px] text-red-400 dark:text-red-500 whitespace-nowrap">{{ formatDate(item.failedAt) }}</span>
+                    <span class="text-sm text-red-400 dark:text-red-500 whitespace-nowrap">{{ formatDate(item.failedAt) }}</span>
                   </div>
-                  <div class="flex gap-2">
+                  <div class="grid grid-cols-2 gap-2">
                     <button (click)="retryDeadLetter(item.action.id, item)" [disabled]="isPreservedRemoteFocusConflict(item)"
                       [title]="isPreservedRemoteFocusConflict(item) ? '本地快照已保留，请先导出核对' : '重试'"
-                      class="flex-1 px-2 py-1 text-[10px] font-medium bg-red-100 dark:bg-red-800/50 hover:bg-red-200 dark:hover:bg-red-700/50 text-red-700 dark:text-red-200 rounded transition-colors">
+                      class="min-h-11 rounded bg-red-100 px-2 py-1.5 text-sm font-medium text-red-700 transition-colors hover:bg-red-200 disabled:opacity-50 dark:bg-red-800/50 dark:text-red-200 dark:hover:bg-red-700/50">
                       重试
                     </button>
                     <button (click)="dismissDeadLetter(item.action.id, item)" [disabled]="isPreservedRemoteFocusConflict(item)"
                       [title]="isPreservedRemoteFocusConflict(item) ? '待核对的本地快照不能忽略' : '忽略'"
-                      class="flex-1 px-2 py-1 text-[10px] font-medium bg-stone-100 dark:bg-stone-700 hover:bg-stone-200 dark:hover:bg-stone-600 text-stone-600 dark:text-stone-300 rounded transition-colors">
+                      class="min-h-11 rounded bg-stone-100 px-2 py-1.5 text-sm font-medium text-stone-600 transition-colors hover:bg-stone-200 disabled:opacity-50 dark:bg-stone-700 dark:text-stone-300 dark:hover:bg-stone-600">
                       忽略
                     </button>
                   </div>
@@ -470,5 +561,14 @@
       }
 
     </div>
+    @if (activeTab() === 'conflicts' && conflictItems().length === 1) {
+      @let conflict = conflictItems()[0];
+      @if (!conflict.hasStoredDecision && !conflict.isOrphan && !conflict.mergeFailure) {
+        <footer class="conflict-fixed-footer" data-testid="conflict-selection-summary">
+          <div class="conflict-selection-summary" aria-live="polite">已选择 <strong>{{ selectedConflictChoiceCount(conflict) }} / {{ conflictChoiceCount(conflict) }}</strong></div>
+          <button type="button" data-testid="conflict-apply-selective" (click)="applySelectiveResolution(conflict)" [disabled]="!canApplySelectiveResolution(conflict)" class="conflict-apply">{{ conflict.isResolving ? '正在提交…' : '应用选择' }}</button>
+        </footer>
+      }
+    }
   </div>
 </div>

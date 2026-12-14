@@ -555,6 +555,13 @@
         "state": "review"
       },
       "entry": "src/app/dev-preview/demo-attachment-hold-preview.component.ts"
+    },
+    "app-conflict-task-diff": {
+      "test": "src/app/dev-preview/demo-dashboard-preview.component.spec.ts",
+      "scenario": {
+        "widget": "dashboard",
+        "state": "conflicts-design"
+      }
     }
   }
 }

@@ -749,6 +749,30 @@ export function registerProjectOperationConflictResolutionSpecs(
         '冲突解决结果未能写入离线同步队列，请释放浏览器存储空间后重试',
       );
     });
+    it('resolveConflict review-required keeps the conflict available for a fresh explicit choice', async () => {
+      const projectId = 'proj-review-required';
+      const currentProject = createProject({ id: projectId, name: 'Local Choice', pendingSync: true });
+      const resolvedProject = createProject({ id: projectId, name: 'Resolved Before Stale', version: 4, pendingSync: true });
+      mockConflictStorage.getConflict.mockResolvedValue({
+        projectId,
+        localProject: currentProject,
+        remoteProject: createProject({ id: projectId, name: 'Remote Choice', version: 3 }),
+      });
+      mockProjectState.getProjectWithCurrentData.mockReturnValue(currentProject);
+      mockSyncCoordinator.resolveConflict.mockResolvedValueOnce({ ok: true, value: resolvedProject });
+      mockUserSession.currentUserId.mockReturnValue('user-1');
+      mockProjectConflictDirectSync.executeDurably.mockResolvedValueOnce({ status: 'review-required' });
+
+      const resolved = await service.resolveConflict(projectId, 'local');
+
+      expect(resolved).toBe(false);
+      expect(mockConflictStorage.deleteConflict).not.toHaveBeenCalled();
+      expect(mockProjectState.updateProjects).not.toHaveBeenCalled();
+      expect(mockToast.warning).toHaveBeenCalledWith(
+        '远端已更新，请重新选择',
+        expect.stringContaining('基于最新云端内容重新确认'),
+      );
+    });
     it('resolveConflict direct deferred outcome does not terminal-settle local evidence', async () => {
       const currentProject = createProject({ id: 'proj-terminal-resolve', name: 'Local Conflict', pendingSync: true });
       const resolvedProject = createProject({ id: 'proj-terminal-resolve', name: 'Resolved Terminal', version: 4, pendingSync: true });

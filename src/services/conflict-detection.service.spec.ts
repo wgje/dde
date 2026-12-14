@@ -349,6 +349,53 @@ describe('ConflictDetectionService', () => {
       expect(result[0].deletedAt).toBe(earlier);
     });
 
+    it('should reject legacy v1 endpoint collisions with a typed, explainable error', () => {
+      const local: Connection[] = [
+        { id: 'rel-a', source: 'a', target: 'b', identityVersion: 1 },
+      ];
+      const remote: Connection[] = [
+        { id: 'rel-b', source: 'a', target: 'b', identityVersion: 1 },
+      ];
+
+      let thrown: unknown;
+      try { service.mergeConnections(local, remote); } catch (error) { thrown = error; }
+      expect(thrown).toMatchObject({ name: 'ConnectionMergeBlockedError', code: 'CONNECTION_MERGE_BLOCKED' });
+      expect((thrown as { issues?: unknown[] }).issues).toEqual([
+        expect.objectContaining({ code: 'connection-endpoint-identity-conflict', candidateIds: ['rel-a', 'rel-b'] }),
+      ]);
+      expect((thrown as Error).message).toContain('connection endpoint identity conflict');
+      expect(mockLoggerCategory.error).toHaveBeenCalledWith(
+        expect.stringContaining('连接合并发现身份冲突'),
+        expect.objectContaining({ issues: [expect.objectContaining({ candidateIds: ['rel-a', 'rel-b'] })] }),
+      );
+    });
+
+    it('should retain a distinct v2 relation that shares the same endpoints', () => {
+      const local: Connection[] = [
+        { id: 'rel-a', source: 'a', target: 'b', identityVersion: 2, updatedAt: '2026-12-07T04:00:00.123100+00:00' },
+      ];
+      const remote: Connection[] = [
+        { id: 'rel-b', source: 'a', target: 'b', identityVersion: 2, updatedAt: '2026-12-07T04:00:00.123900+00:00' },
+      ];
+
+      const result = service.mergeConnections(local, remote);
+
+      expect(result.map(item => item.id)).toEqual(['rel-a', 'rel-b']);
+    });
+
+    it('should compare sub-millisecond freshness for the same connection id', () => {
+      const local: Connection[] = [
+        { id: 'c1', source: 'a', target: 'b', title: 'stale', updatedAt: '2026-12-07T04:00:00.123100+00:00' },
+      ];
+      const remote: Connection[] = [
+        { id: 'c1', source: 'a', target: 'b', title: 'fresh', updatedAt: '2026-12-07T04:00:00.123900+00:00' },
+      ];
+
+      const result = service.mergeConnections(local, remote);
+
+      expect(result).toHaveLength(1);
+      expect(result[0].title).toBe('fresh');
+    });
     it('should merge descriptions when both sides are alive', () => {
       const local: Connection[] = [
         { id: 'c1', source: 'a', target: 'b', description: 'short' },

@@ -31,6 +31,35 @@ describe('conflict storage helpers', () => {
     expect(record.scopedId).toBe(`${LEGACY_UNKNOWN_OWNER_USER_ID}::proj-a`);
   });
 
+  it('merges field-level evidence without rewriting the frozen handoff fingerprint', () => {
+    const evidence = [{
+      entityType: 'task' as const, entityId: 'task-1', field: 'title',
+      localValue: '"Local"', remoteValue: '"Remote"',
+      localUpdatedAt: '2026-03-30T00:00:00.000Z', remoteUpdatedAt: '2026-03-31T00:00:00.000Z',
+      baseUpdatedAt: null, baseEvidence: 'unavailable' as const,
+      valueTruncated: false, source: 'project-sync' as const,
+    }];
+    const existing = createConflictRecord({ fieldConflicts: evidence });
+    const incoming = createConflictRecord({
+      fieldConflicts: [...evidence, {
+        ...evidence[0], entityId: 'task-2', localValue: '"Plan"', remoteValue: '"Plan B"',
+      }],
+    });
+
+    const fingerprint = createProjectConflictRecordFingerprint(existing);
+    const merged = mergeConflictRecords(existing, incoming);
+
+    expect(merged.fieldConflicts).toHaveLength(2);
+    expect(createProjectConflictRecordFingerprint(merged)).toBe(fingerprint);
+  });
+
+  it('does not let an empty follow-up capture erase known conflicted fields', () => {
+    const existing = createConflictRecord({ conflictedFields: ['title'] });
+    const incoming = createConflictRecord({ conflictedFields: [] });
+
+    expect(mergeConflictRecords(existing, incoming).conflictedFields).toEqual(['title']);
+  });
+
   it('keeps explicit owners in scoped record ids', () => {
     const record = toStoredConflictRecord(createConflictRecord({
       ownerUserId: 'user-b',

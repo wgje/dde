@@ -23,6 +23,7 @@ export {
   type ConflictRecord,
   type OperationConflictRecord,
   type AdvanceProjectConflictLocalHandoffInput,
+  type SupersedeStaleProjectConflictLocalHandoffInput,
   type ProjectConflictLocalHandoffMutationResult,
   type ProjectConflictLocalHandoffReservationResult,
   type PersistProjectConflictLocalHandoffRequirementInput,
@@ -36,6 +37,7 @@ import {
   CONFLICT_FALLBACK_KEY_PREFIX,
   LEGACY_UNKNOWN_OWNER_USER_ID,
   advanceStoredConflictLocalHandoff,
+  supersedeStaleStoredConflictLocalHandoff,
   deleteCompletedStoredConflictLocalHandoff,
   createProjectConflictRecordFingerprint,
   getConflictFallbackKey,
@@ -49,6 +51,7 @@ import {
   toStoredConflictRecord,
   type ConflictRecord,
   type AdvanceProjectConflictLocalHandoffInput,
+  type SupersedeStaleProjectConflictLocalHandoffInput,
   type ProjectConflictLocalHandoffMutationResult,
   type ProjectConflictLocalHandoffReservationResult,
   type PersistProjectConflictLocalHandoffRequirementInput,
@@ -89,6 +92,36 @@ interface ConflictDeleteOptions extends ConflictStorageMutationOptions {
   expectedRecord?: ConflictRecord;
 }
 
+
+/** 只读导出读取结果：绝不包含 promotion 或合并后的断言记录。 */
+export type ConflictEvidenceReadResult =
+  | { status: 'captured'; indexedDb: ConflictRecord | null; fallback: ConflictRecord | null }
+  | {
+    status: 'owner-changed' | 'fence-changed' | 'not-found' | 'db-missing' | 'storage-failed'
+      | 'fallback-ambiguous';
+  };
+
+/** Scoped and legacy fallbacks both hold this owner's data and cannot share one slot. */
+class ConflictEvidenceFallbackAmbiguityError extends Error {
+  constructor(readonly kind: 'scoped-owner-mismatch' | 'scoped-legacy-differ') {
+    super(kind);
+    this.name = 'ConflictEvidenceFallbackAmbiguityError';
+  }
+}
+
+/** IDB 库存在性：只有列举成功且缺失才算 absent；失败为 unknown。 */
+async function databasePresence(
+  factory: IDBFactory,
+  name: string,
+): Promise<'present' | 'absent' | 'unknown'> {
+  if (typeof factory?.databases !== 'function') return 'unknown';
+  try {
+    const databases = await factory.databases();
+    return databases.some(database => database.name === name) ? 'present' : 'absent';
+  } catch {
+    return 'unknown';
+  }
+}
 @Injectable({
   providedIn: 'root'
 })
@@ -385,6 +418,17 @@ export class ConflictStorageService {
     }
   }
 
+  async supersedeStaleProjectConflictLocalHandoff(
+    input: SupersedeStaleProjectConflictLocalHandoffInput,
+  ): Promise<ProjectConflictLocalHandoffMutationResult> {
+    return this.runConflictWriter(input.ownerUserId, async () => {
+      try {
+        return await supersedeStaleStoredConflictLocalHandoff(await this.getDb(), STORE_NAME, input);
+      } catch {
+        return { status: 'storage-failed' };
+      }
+    });
+  }
   async deleteCompletedProjectConflictLocalHandoff(
     input: VerifyProjectConflictLocalHandoffInput,
   ): Promise<ProjectConflictLocalHandoffMutationResult> {
@@ -407,6 +451,7 @@ export class ConflictStorageService {
       return { status: 'storage-failed' };
     }
   }
+
 
   private mergeConflictStorageSources(
     indexedRecord: ConflictRecord | null,
@@ -527,12 +572,14 @@ export class ConflictStorageService {
   /**
    * 获取指定项目的冲突数据
    */
-  async getConflict(projectId: string, options: { includeResolved?: boolean } = {}): Promise<ConflictRecord | null> {
+  async getConflict(projectId: string, options: { includeResolved?: boolean; requireCompleteRead?: boolean } = {}): Promise<ConflictRecord | null> {
     try {
       const db = await this.getDb();
 
       const indexedRecord = await new Promise<StoredConflictRecord | null>((resolve, reject) => {
         const transaction = db.transaction([STORE_NAME], 'readonly');
+        transaction.onabort = () => reject(transaction.error ?? new Error('Conflict read aborted'));
+        transaction.onerror = () => reject(transaction.error ?? new Error('Conflict read failed'));
         const store = transaction.objectStore(STORE_NAME);
 
         const request = store.get(this.getScopedId(projectId));
@@ -547,7 +594,9 @@ export class ConflictStorageService {
         };
       });
 
-      const fallbackRecord = this.fallbackLoadFromLocalStorage(projectId);
+      const fallbackRecord = options.requireCompleteRead
+        ? this.readRawFallbackConflictRecord(projectId, this.getCurrentOwnerUserId())
+        : this.fallbackLoadFromLocalStorage(projectId);
       const visibleIndexedRecord = this.isRecordVisible(indexedRecord) ? indexedRecord : null;
       let mergedRecord = this.mergeConflictStorageSources(visibleIndexedRecord, fallbackRecord);
 
@@ -562,6 +611,7 @@ export class ConflictStorageService {
       return mergedRecord?.acknowledged && !options.includeResolved ? null : mergedRecord;
     } catch (e) {
       this.logger.error('读取冲突数据时发生异常', e);
+      if (options.requireCompleteRead) throw e;
       // 降级：尝试从 localStorage 读取
       const fallback = this.fallbackLoadFromLocalStorage(projectId);
       return fallback?.acknowledged && !options.includeResolved ? null : fallback;
@@ -569,14 +619,145 @@ export class ConflictStorageService {
   }
 
   /**
+   * 只读导出：分别读取精确的 IDB 与 fallback 原件，绝不做 fallback promotion。
+   *
+   * - 数据库不存在时返回 `db-missing`，不打开（打开会创建库）。
+   * - 只使用 readonly 事务；不 put/delete/clear，不刷新计数。
+   * - 两侧都存在但内容不同时不合并，交给上层标记 storage-ambiguous 并保留两份。
+   */
+  async readConflictEvidenceForExport(
+    projectId: string,
+    expected: { ownerUserId: string; authFence: string },
+  ): Promise<ConflictEvidenceReadResult> {
+    const fenceCurrent = (): boolean => {
+      try {
+        return this.getCurrentOwnerUserId() === expected.ownerUserId
+          && this.authService.captureAuthIdentityFence() === expected.authFence;
+      } catch {
+        return false;
+      }
+    };
+    if (!fenceCurrent()) return { status: 'owner-changed' };
+
+    let indexedDb: ConflictRecord | null = null;
+    const presence = await databasePresence(indexedDB, DB_NAME);
+    if (presence === 'unknown') return { status: 'storage-failed' };
+    if (presence === 'present') {
+      const read = await this.readRawIndexedConflictRecord(projectId, expected.ownerUserId);
+      if (read.status !== 'captured') return read.status === 'db-missing'
+        ? { status: 'not-found' } : read;
+      indexedDb = read.record;
+    }
+    if (!fenceCurrent()) return { status: 'owner-changed' };
+
+    let fallback: ConflictRecord | null;
+    try {
+      fallback = this.readRawFallbackConflictRecord(projectId, expected.ownerUserId);
+    } catch (error) {
+      if (error instanceof ConflictEvidenceFallbackAmbiguityError) {
+        return { status: 'fallback-ambiguous' };
+      }
+      // Corrupt/blocked fallback must fail closed instead of aborting the export.
+      return { status: 'storage-failed' };
+    }
+    if (!fenceCurrent()) return { status: 'owner-changed' };
+    if (!indexedDb && !fallback) return { status: 'not-found' };
+    return { status: 'captured', indexedDb, fallback };
+  }
+
+  private readRawIndexedConflictRecord(
+    projectId: string,
+    ownerUserId: string,
+  ): Promise<{ status: 'captured'; record: ConflictRecord | null }
+    | { status: 'db-missing' | 'storage-failed' }> {
+    return new Promise(resolve => {
+      let request: IDBOpenDBRequest;
+      try {
+        request = indexedDB.open(DB_NAME, DB_VERSION);
+      } catch {
+        resolve({ status: 'storage-failed' });
+        return;
+      }
+      // 只读语义：即使库缺失，也不得借本次打开触发 upgrade/建库。
+      request.onupgradeneeded = () => {
+        try { request.transaction?.abort(); } catch { /* nothing to abort */ }
+        resolve({ status: 'db-missing' });
+      };
+      request.onerror = () => resolve({ status: 'storage-failed' });
+      request.onblocked = () => resolve({ status: 'storage-failed' });
+      request.onsuccess = () => {
+        const opened = request.result;
+        let settled = false;
+        const finish = (result: { status: 'captured'; record: ConflictRecord | null } | { status: 'storage-failed' }): void => {
+          if (settled) return;
+          settled = true;
+          try { opened.close(); } catch { /* close is best-effort for a readonly snapshot */ }
+          resolve(result);
+        };
+        try {
+          const transaction = opened.transaction([STORE_NAME], 'readonly');
+          const store = transaction.objectStore(STORE_NAME);
+          const getRequest = store.get(getScopedConflictId(projectId, ownerUserId));
+          transaction.onabort = () => finish({ status: 'storage-failed' });
+          transaction.onerror = () => finish({ status: 'storage-failed' });
+          getRequest.onerror = () => finish({ status: 'storage-failed' });
+          getRequest.onsuccess = () => {
+            const stored = (getRequest.result as StoredConflictRecord | null) ?? null;
+            finish({ status: 'captured', record: stored ?? null });
+          };
+        } catch {
+          finish({ status: 'storage-failed' });
+        }
+      };
+    });
+  }
+
+  /**
+   * Read-only fallback probe. Throws on unavailable storage or corrupt JSON so the
+   * caller can return `storage-failed` without deleting or rewriting the bytes.
+   *
+   * Scoped key first. The legacy unscoped key is only collected when the record
+   * itself names exactly the requested owner; ambiguous or foreign legacy data is
+   * left untouched and never rebound to the current owner.
+   */
+  private readRawFallbackConflictRecord(projectId: string, ownerUserId: string): ConflictRecord | null {
+    const storage = getConflictFallbackStorage();
+    const scopedRaw = storage.getItem(this.getFallbackKey(projectId, ownerUserId));
+    const legacyRaw = storage.getItem(`${CONFLICT_FALLBACK_KEY_PREFIX}${projectId}`);
+
+    const scoped = scopedRaw === null ? null : this.parseFallbackConflict(scopedRaw, ownerUserId);
+    if (scopedRaw !== null && scoped === null) {
+      // A key scoped to this owner must not hide a record that names another owner.
+      throw new ConflictEvidenceFallbackAmbiguityError('scoped-owner-mismatch');
+    }
+
+    // Foreign or ownerless legacy data is rejected (null), never rebound or deleted.
+    const legacy = legacyRaw === null ? null : this.parseFallbackConflict(legacyRaw, ownerUserId);
+    if (scoped && legacy
+      && createProjectConflictRecordFingerprint(scoped) !== createProjectConflictRecordFingerprint(legacy)) {
+      // Two owner-matching fallbacks cannot share the single fallback slot.
+      throw new ConflictEvidenceFallbackAmbiguityError('scoped-legacy-differ');
+    }
+    return scoped ?? legacy;
+  }
+
+  private parseFallbackConflict(raw: string, ownerUserId: string): ConflictRecord | null {
+    const parsed = JSON.parse(raw) as ConflictRecord;
+    // 只读 owner 校验；不调用 isRecordVisible（那里绑定“当前” owner）。
+    return resolveConflictOwnerUserId(parsed) === ownerUserId ? parsed : null;
+  }
+
+  /**
    * 获取所有待处理的冲突
    */
-  async getAllConflicts(options: { includeResolved?: boolean } = {}): Promise<ConflictRecord[]> {
+  async getAllConflicts(options: { includeResolved?: boolean; requireCompleteRead?: boolean } = {}): Promise<ConflictRecord[]> {
     try {
       const db = await this.getDb();
 
       const indexedRecords = await new Promise<StoredConflictRecord[]>((resolve, reject) => {
         const transaction = db.transaction([STORE_NAME], 'readonly');
+        transaction.onabort = () => reject(transaction.error ?? new Error('Conflict list read aborted'));
+        transaction.onerror = () => reject(transaction.error ?? new Error('Conflict list read failed'));
         const store = transaction.objectStore(STORE_NAME);
         const ownerIndex = store.index('ownerUserId');
         const request = ownerIndex.getAll(this.getCurrentOwnerUserId());
@@ -624,6 +805,7 @@ export class ConflictStorageService {
       return Array.from(mergedRecords.values()).filter(record => options.includeResolved || !record.acknowledged);
     } catch (e) {
       this.logger.error('读取所有冲突数据时发生异常', e);
+      if (options.requireCompleteRead) throw e;
       return this.getAllLocalStorageFallback().filter(record => options.includeResolved || !record.acknowledged);
     }
   }

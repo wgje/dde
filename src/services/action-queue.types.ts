@@ -63,6 +63,9 @@ export interface ProjectConflictLocalHandoff {
   reservedAt?: string;
   effectsAppliedAt?: string;
   completedAt?: string;
+  /** A terminal rejection after the remote baseline advanced; never a successful resolution. */
+  staleRejectedAt?: string;
+  staleRejectionReason?: string;
   removalAuthorization?: {
     kind: 'dead-letter';
     actionId: string;

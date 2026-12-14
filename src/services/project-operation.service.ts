@@ -22,6 +22,8 @@ import { LayoutService } from './layout.service';
 import { ToastService } from './toast.service';
 import { WriteGuardService } from './write-guard.service';
 import { AuthService } from './auth.service';
+import type { ConflictResolutionFailureView } from './project-operation-conflict.types';
+import type { ConflictRecord } from './conflict-storage.service';
 import { ProjectOperationConflictService } from './project-operation-conflict.service';
 import { Project } from '../models';
 import { type ConflictResolutionPlan } from './conflict-resolution.types';
@@ -701,5 +703,17 @@ export class ProjectOperationService {
     options: { backgroundPersist?: boolean } = {}
   ): Promise<boolean> {
     return this.projectConflict.resolveConflictWithPlan(projectId, plan, options);
+  }
+
+  /** 结构化合并失败只读视图（per-owner/project，绑定 fence/session/全量指纹）。 */
+  readConflictResolutionFailure(projectId: string): ConflictResolutionFailureView | null {
+    return this.projectConflict.getConflictResolutionFailure(projectId);
+  }
+
+  doesConflictFailureMatchStoredConflict(
+    failure: ConflictResolutionFailureView,
+    record: ConflictRecord,
+  ): boolean {
+    return this.projectConflict.doesFailureMatchStoredConflict(failure, record);
   }
 }

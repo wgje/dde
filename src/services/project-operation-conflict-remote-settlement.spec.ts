@@ -11,7 +11,7 @@ import {
   type ConflictRecord,
 } from './conflict-storage.helpers';
 import type { Project, Task } from '../models';
-import type { DeadLetterItem } from './action-queue.types';
+import type { DeadLetterItem, QueuedAction } from './action-queue.types';
 import { archiveResolvedProjectConflictsInDatabase, decodeFocusConflictArchiveRecord, type FocusConflictArchiveRecord } from './focus-conflict-archive.helpers';
 import type { ProjectConflictResolutionSettlementInput } from './project-conflict-resolution-settlement.helpers';
 import { createProjectConflictRecordFingerprint } from './conflict-storage.helpers';
@@ -106,6 +106,31 @@ describe('remote project choice durable local settlement', () => {
     expect(h.getProjects()[0].name).toBe(h.selected.name);
     expect(await h.read()).toMatchObject({ acknowledged: true });
     expect(h.mockSyncCoordinator.clearActiveConflict).not.toHaveBeenCalled();
+  });
+
+  it('supersedes pending project mutations after a durable remote choice is reserved', async () => {
+    const h = await harness();
+    let pending: QueuedAction[] = [{
+      id: 'pending-project-update',
+      operationId: crypto.randomUUID(),
+      entityType: 'project' as const,
+      type: 'update' as const,
+      entityId: projectId,
+      payload: { sourceUserId: owner, project: h.local },
+      timestamp: Date.now(),
+      retryCount: 0,
+      syncState: 'pending_sync' as const,
+    }];
+    h.queue.getPendingActionsForProject.mockImplementation(() => pending);
+    h.queue.discardActions.mockImplementation(() => {
+      pending = [];
+      return 1;
+    });
+
+    expect(await h.service.resolveConflict(projectId, 'remote')).toBe(true);
+    expect(h.queue.discardActions).toHaveBeenCalledOnce();
+    expect(h.getProjects()[0].name).toBe(h.selected.name);
+    expect(await h.read()).toMatchObject({ acknowledged: true });
   });
 
   it.each(['local', 'merge'] as const)('keeps the original dashboard evidence and separate fresh baseline for %s', async choice => {

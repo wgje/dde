@@ -74,6 +74,10 @@ export class WorkspaceShellModalActionsController {
     return this.options.modalCoord.openDashboard();
   }
 
+  openDashboardAtQueue(): Promise<void> {
+    return this.options.modalCoord.openDashboard({ initialTab: 'queue' });
+  }
+
   openDashboardAtConflicts(): Promise<void> {
     return this.options.modalCoord.openDashboard({ initialTab: 'conflicts' });
   }

@@ -9,6 +9,8 @@ import { RetryQueueService } from '../../core/services/sync/retry-queue.service'
 import { FocusConsoleSyncService } from '../../core/services/sync/focus-console-sync.service';
 import { ProjectStateService } from '../../../services/project-state.service';
 import { DisasterBackupService } from '../../../services/disaster-backup.service';
+import { adaptDataSafetyExport } from '../../../services/data-safety-export-evidence';
+import { serializeRawEvidence } from '../../../services/data-safety-evidence-json';
 import { ToastService } from '../../../services/toast.service';
 import { LoggerService } from '../../../services/logger.service';
 import { AppLifecycleReloadCoordinator } from '../../../services/app-lifecycle-reload.coordinator';
@@ -88,6 +90,7 @@ export class SyncStatusComponent {
   
   // 输出事件 - 打开冲突解决中心
   readonly openConflictCenterEvent = output<void>({ alias: 'openConflictCenter' });
+  readonly openQueueCenterEvent = output<void>({ alias: 'openQueueCenter' });
   
   /** 用户是否已登录 */
   readonly isLoggedIn = computed(() => !!this.authService.currentUserId());
@@ -430,7 +433,7 @@ export class SyncStatusComponent {
    * 【根因修复 2026-04-22】过去只触发 ActionQueue.processQueue，
    * 当待同步项实际全部落在 RetryQueue（batch-sync 失败转交）时，
    * "立即同步" 按钮对 RetryQueue 无效 → 用户看到 "同步中..." 旋转但数字不降。
-  * 这里并行触发 RetryQueue.processQueue；真正的 syncError 收口仍交给
+  * 这里顺序触发 RetryQueue 与 ActionQueue；真正的 syncError 收口仍交给
   * RetryQueue / ActionQueue 自身的恢复信号链路，避免空队列点击把旧错误误清掉。
    */
   async retryAll() {
@@ -450,7 +453,9 @@ export class SyncStatusComponent {
       await this.actionQueue.processQueue();
       const reviewCount = this.legacyReviewCount();
       const unknownReview = this.retryQueue.hasUnknownOwnerLegacyReview?.() ?? false;
-      if (this.deadLetterCount() > 0 || reviewCount > 0 || unknownReview || this.pendingCount() > 0 || this.visibleSyncError()) {
+      if (this.conflictCount() > 0) {
+        this.toastService.warning('同步仍需处理', `${this.conflictCount()} 个冲突尚未解决，请打开“处理冲突”确认保留的内容。`);
+      } else if (this.deadLetterCount() > 0 || reviewCount > 0 || unknownReview || this.pendingCount() > 0 || this.visibleSyncError()) {
         this.toastService.warning('同步仍需核对', `本地数据仍保留：${this.deadLetterCount()} 个失败操作，${reviewCount} 个待核对记录${unknownReview ? '；另有未归属材料（未自动认领）' : ''}。请先导出完整恢复包，不要清除站点数据。`);
       } else {
         this.toastService.warning('同步检查已结束', '当前未显示待处理操作；这不确认历史写入全部成功，请核对关键数据。');
@@ -534,6 +539,11 @@ export class SyncStatusComponent {
    * 打开冲突解决中心
    * 发出事件让父组件处理（可能是打开模态框或导航到冲突页面）
    */
+  openQueueCenter(): void {
+    this.isExpanded.set(false);
+    this.openQueueCenterEvent.emit();
+  }
+
   openConflictCenter() {
     this.isExpanded.set(false);
     this.openConflictCenterEvent.emit();
@@ -565,9 +575,11 @@ export class SyncStatusComponent {
     try {
       const result = await this.syncCoordinator.resyncActiveProject();
       
-      if (result.success) {
+      if (result.queued) {
+        this.toastService.warning('本地更改已排队', result.message);
+      } else if (result.success) {
         if (result.conflictDetected) {
-          this.toastService.warning('同步完成', result.message, { duration: 5000 });
+          this.toastService.warning('发现待处理冲突', result.message, { duration: 5000 });
         } else {
           this.toastService.success('同步完成', result.message);
         }
@@ -590,32 +602,53 @@ export class SyncStatusComponent {
     this.isExportingSafetyPackage.set(true);
     try {
       const projects = this.projectState.getProjectsWithCurrentData();
-      await this.disasterBackup.buildLocalBlob(projects, {
-        autoBackupEnabled: false,
-        autoBackupIntervalMs: 0,
-      }).then(({ blob, deferredCloudUserState }) => {
-        const url = URL.createObjectURL(blob);
-        try {
-          const anchor = document.createElement('a');
-          anchor.href = url;
-          anchor.download = `nanoflow-full-recovery-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.json`;
-          document.body.appendChild(anchor);
-          anchor.click();
-          document.body.removeChild(anchor);
-        } finally {
-          URL.revokeObjectURL(url);
-        }
-        if (deferredCloudUserState) {
-          this.toastService.warning('完整恢复包已导出', '云端用户状态本次未完整读取，包内 coverage 会标明该限制。');
-        } else {
-          this.toastService.success('完整恢复包已导出', '待核对记录、冲突证据与本地恢复材料已包含。');
-        }
+      const result = await adaptDataSafetyExport({
+        strict: () => this.disasterBackup.buildLocalBlob(projects, {
+          autoBackupEnabled: false,
+          autoBackupIntervalMs: 0,
+        }).then(value => ({ value, deferredCloudUserState: value.deferredCloudUserState })),
+        readEvidence: (_error, context) => this.disasterBackup.readRawExportEvidence(() => this.projectState.getProjectsWithCurrentData(), context),
+        ownerUserId: () => this.authService.currentUserId(),
+        authFence: () => this.authService.captureAuthIdentityFence(),
       });
+
+      if (result.kind === 'raw-evidence') {
+        this.downloadSafetyBlob(
+          new Blob([serializeRawEvidence(result.evidence).text], { type: 'application/json' }),
+          `nanoflow-export-evidence-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.json`,
+        );
+        this.toastService.warning('原始证据已导出；不可直接恢复', '连接 identityVersion 无法校验，已保留原始项目、任务、连接与本地队列证据。');
+        return;
+      }
+
+      this.downloadSafetyBlob(
+        result.value.blob,
+        `nanoflow-full-recovery-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.json`,
+      );
+      if (result.deferredCloudUserState) {
+        this.toastService.warning('完整恢复包已导出', '云端用户状态本次未完整读取，包内 coverage 会标明该限制。');
+      } else {
+        this.toastService.success('完整恢复包已导出', '待核对记录、冲突证据与本地恢复材料已包含。');
+      }
     } catch (error) {
       this.logger.warn('导出完整恢复包失败', String(error));
       this.toastService.error('完整恢复包导出失败', '本地队列与核对记录仍保留，请重试并检查浏览器存储。');
     } finally {
       this.isExportingSafetyPackage.set(false);
+    }
+  }
+
+  private downloadSafetyBlob(blob: Blob, filename: string): void {
+    const url = URL.createObjectURL(blob);
+    try {
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+    } finally {
+      URL.revokeObjectURL(url);
     }
   }
 
