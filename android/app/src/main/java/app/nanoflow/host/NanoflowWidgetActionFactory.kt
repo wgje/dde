@@ -302,8 +302,12 @@ class NanoflowWidgetActionFactory(
     items = runBlocking {
       val model = NanoflowWidgetRepository(context).buildRenderModel(appWidgetId)
       val replayDiagnostics = if (listKind == LIST_KIND_REFRESH && !model.isGateMode) {
-        runCatching { NanoflowWidgetReplayStore(context).hasCurrentOwnerDiagnostics() }
-          .getOrDefault(false)
+        runCatching {
+          NanoflowWidgetReplayEvidenceVisibilityIndex.read(
+            context,
+            NanoflowWidgetStore(context).readBinding(),
+          )
+        }.getOrDefault(false)
       } else {
         false
       }

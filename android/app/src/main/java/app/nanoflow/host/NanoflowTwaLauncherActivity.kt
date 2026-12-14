@@ -85,6 +85,9 @@ class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
     // 启动时补发“已写 outbox、入队前进程被杀”的卸载意图；IO 协程不阻塞 trampoline。
     NanoflowWidgetUninstallRecovery.wake(applicationContext)
     NanoflowWidgetReplayEvidenceShareExporter.cleanupStaleAsync(applicationContext)
+    NanoflowWidgetReplayEvidenceVisibilityIndex.refreshCurrentAsync(applicationContext) {
+      NanoflowWidgetRefreshWorker.enqueue(applicationContext, "evidence-visibility")
+    }
     // TWA Launcher 必须保持纯 trampoline：任何设置页引导都不能插在 launchTwa() 之前，
     // 否则普通桌面图标点击会先露出启动窗口再 finish，用户看到的就是白屏闪退。
     launchFromCurrentIntent()

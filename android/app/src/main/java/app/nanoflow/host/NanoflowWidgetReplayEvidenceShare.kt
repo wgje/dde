@@ -2,8 +2,10 @@ package app.nanoflow.host
 
 import android.content.Context
 import android.util.AtomicFile
+import android.util.JsonWriter
 import java.io.File
 import java.io.FileOutputStream
+import java.io.OutputStreamWriter
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -14,7 +16,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
 
 /**
  * User-facing share document for permanent needs-review / retired-owner evidence.
@@ -24,8 +25,13 @@ import kotlinx.serialization.json.Json
  */
 @Serializable
 internal data class NanoflowWidgetReplayEvidenceShareDocument(
-  val schemaVersion: Int = 2,
+  val schemaVersion: Int = 3,
   val restorable: Boolean = false,
+  val partial: Boolean = false,
+  val omittedArchiveSegments: Int = 0,
+  val archiveGeneration: String = "",
+  val archiveState: String = "unavailable",
+  val corruptSegments: List<NanoflowWidgetReplayEvidenceShareCorruptSegment> = emptyList(),
   val generatedAtMs: Long,
   val ownerDeviceId: String,
   val bindingGeneration: Int,
@@ -33,7 +39,15 @@ internal data class NanoflowWidgetReplayEvidenceShareDocument(
 )
 
 @Serializable
+internal data class NanoflowWidgetReplayEvidenceShareCorruptSegment(
+  val reason: String,
+  val byteLength: Long,
+  val sha256Hex: String? = null,
+)
+
+@Serializable
 internal data class NanoflowWidgetReplayEvidenceShareEvent(
+  val eventId: String,
   val operationId: String,
   val status: String,
   val kind: String,
@@ -48,21 +62,23 @@ internal data class NanoflowWidgetReplayEvidenceShareFile(
   val file: File,
   val ownerDeviceId: String,
   val bindingGeneration: Int,
+  val partial: Boolean = false,
+  val omittedArchiveSegments: Int = 0,
 )
+
+internal class NanoflowWidgetReplayEvidenceShareCorruptException(
+  message: String,
+  cause: Throwable? = null,
+) : IllegalStateException(message, cause)
 
 internal object NanoflowWidgetReplayEvidenceShareExporter {
   internal const val DIRECTORY_NAME = "widget_evidence"
   internal const val TTL_MS: Long = 24L * 60L * 60L * 1000L
   internal const val ARCHIVE_PAGE_SIZE = 100
-  internal const val MAX_EXPORT_EVENTS = 5_000
   private val uuidPattern = Regex(
     "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
   )
   private val exportMutex = Mutex()
-  private val json = Json {
-    encodeDefaults = true
-    prettyPrint = false
-  }
   private val maintenanceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
   /** Test seam: production reads the binding through [NanoflowWidgetStore]. */
@@ -96,82 +112,171 @@ internal object NanoflowWidgetReplayEvidenceShareExporter {
       if (binding == null) return@withContext null
       val appContext = context.applicationContext
       val store = NanoflowWidgetReplayStore(appContext)
-      val seenOperationIds = HashSet<String>()
-      val candidates = ArrayList<NanoflowWidgetReplayEvent>()
-      fun collect(events: Iterable<NanoflowWidgetReplayEvent>) {
-        for (event in events) {
-          if (event.ownerDeviceId != binding.deviceId) continue
-          if (event.bindingGeneration != binding.bindingGeneration) continue
-          if (!isShareRelevant(event.status)) continue
-          if (!seenOperationIds.add(event.operationId)) continue
-          candidates += event
-        }
-      }
-
-      collect(store.readLive())
-      var cursor: String? = null
-      do {
-        val page = store.readArchivePage(
-          ownerDeviceId = binding.deviceId,
-          bindingGeneration = binding.bindingGeneration,
-          cursor = cursor,
-          limit = ARCHIVE_PAGE_SIZE,
-        )
-        collect(page.events)
-        if (candidates.size > MAX_EXPORT_EVENTS) {
-          throw IllegalStateException("Widget replay evidence export exceeds bounded event limit")
-        }
-        val nextCursor = page.nextCursor
-        if (nextCursor != null && nextCursor == cursor) {
-          throw IllegalStateException("Widget replay archive returned a non-advancing cursor")
-        }
-        cursor = nextCursor
-      } while (cursor != null)
-
-      val events = candidates
-        .sortedWith(compareBy({ it.createdAtMs }, { it.operationId }))
-        .map {
-          NanoflowWidgetReplayEvidenceShareEvent(
-            operationId = it.operationId,
-            status = it.status,
-            kind = it.kind,
-            appWidgetId = it.appWidgetId,
-            appWidgetInstanceId = it.appWidgetInstanceId,
-            lastErrorCode = sanitizeLastErrorCode(it.lastError),
-            createdAtMs = it.createdAtMs,
-            updatedAtMs = it.updatedAtMs,
-          )
-        }
-      if (events.isEmpty()) return@withContext null
+      val archiveRoot = File(appContext.noBackupFilesDir, "widget-replay-archive/v1")
+      val quarantineHasData = File(archiveRoot, "quarantine").listFiles()?.any { it.isFile } == true
+      val archiveHasData = File(archiveRoot, "index.json").isFile ||
+        archiveRoot.listFiles()?.any { it.isFile && it.name.startsWith("segment-") } == true ||
+        quarantineHasData
+      val corruptSegments = LinkedHashMap<String, NanoflowWidgetReplayArchiveCorruptSegment>()
+      var archiveSummary: NanoflowWidgetReplayArchiveSummary? = null
+      var eventCount = 0
 
       val directory = File(appContext.cacheDir, DIRECTORY_NAME)
       if (!directory.exists() && !directory.mkdirs()) return@withContext null
       cleanupStaleFiles(directory, nowMs)
 
       val target = File(directory, "${UUID.randomUUID()}.json")
-      val document = NanoflowWidgetReplayEvidenceShareDocument(
-        generatedAtMs = nowMs,
-        ownerDeviceId = binding.deviceId,
-        bindingGeneration = binding.bindingGeneration,
-        events = events,
-      )
-      writeAtomic(target, json.encodeToString(NanoflowWidgetReplayEvidenceShareDocument.serializer(), document))
+      val atomicFile = AtomicFile(target)
+      var stream: FileOutputStream? = null
+      try {
+        stream = atomicFile.startWrite()
+        val writer = JsonWriter(OutputStreamWriter(stream, Charsets.UTF_8))
+        writer.beginObject()
+        writer.name("events").beginArray()
+        fun registerCorrupt(segments: Iterable<NanoflowWidgetReplayArchiveCorruptSegment>) {
+          segments.forEach { segment ->
+            val key = "${segment.reason}|${sanitizeSha256(segment.sha256Hex).orEmpty()}|${segment.byteLength}|${sanitizeSegmentName(segment.name)}"
+            corruptSegments.putIfAbsent(key, segment)
+          }
+        }
+        fun writeEvent(event: NanoflowWidgetReplayEvent, source: String) {
+          if (event.ownerDeviceId != binding.deviceId) return
+          if (event.bindingGeneration != binding.bindingGeneration) return
+          if (!isShareRelevant(event.status)) return
+          writer.beginObject()
+          writer.name("eventId").value(event.eventId)
+          writer.name("operationId").value(event.operationId)
+          writer.name("source").value(source)
+          writer.name("status").value(event.status)
+          writer.name("kind").value(event.kind)
+          writer.name("appWidgetId").value(event.appWidgetId.toLong())
+          if (event.appWidgetInstanceId == null) writer.name("appWidgetInstanceId").nullValue()
+          else writer.name("appWidgetInstanceId").value(event.appWidgetInstanceId)
+          val errorCode = sanitizeLastErrorCode(event.lastError)
+          if (errorCode == null) writer.name("lastErrorCode").nullValue()
+          else writer.name("lastErrorCode").value(errorCode)
+          writer.name("createdAtMs").value(event.createdAtMs)
+          writer.name("updatedAtMs").value(event.updatedAtMs)
+          writer.endObject()
+          eventCount += 1
+        }
+
+        try {
+          archiveSummary = store.readEvidencePagesSnapshot(
+            ownerDeviceId = binding.deviceId,
+            bindingGeneration = binding.bindingGeneration,
+            pageSize = ARCHIVE_PAGE_SIZE,
+            consumeLive = { writeEvent(it, "live") },
+          ) { page ->
+            registerCorrupt(page.corruptSegments)
+            page.events.forEach { writeEvent(it, "archive") }
+            true
+          }
+          archiveSummary.corruptSegments.forEach { registerCorrupt(listOf(it)) }
+        } catch (_: NanoflowWidgetReplayArchiveCorruptException) {
+          registerCorrupt(
+            listOf(
+              NanoflowWidgetReplayArchiveCorruptSegment(
+                name = "archive",
+                quarantinedRelativePath = null,
+                reason = "archive-read-failed",
+                byteLength = 0,
+                sha256Hex = null,
+              ),
+            ),
+          )
+        }
+
+        if (corruptSegments.isEmpty() && archiveHasData && archiveSummary?.state?.let { it != "current" } == true) {
+          registerCorrupt(
+            listOf(
+              NanoflowWidgetReplayArchiveCorruptSegment(
+                name = "archive-index",
+                quarantinedRelativePath = null,
+                reason = "archive-${sanitizeReason(archiveSummary?.state)}",
+                byteLength = 0,
+                sha256Hex = null,
+              ),
+            ),
+          )
+        }
+        if (corruptSegments.isEmpty() && quarantineHasData) {
+          registerCorrupt(
+            listOf(
+              NanoflowWidgetReplayArchiveCorruptSegment(
+                name = "legacy-quarantine",
+                quarantinedRelativePath = null,
+                reason = "legacy-quarantine",
+                byteLength = 0,
+                sha256Hex = null,
+              ),
+            ),
+          )
+        }
+        val partial = corruptSegments.isNotEmpty() || quarantineHasData ||
+          (archiveHasData && archiveSummary?.state?.let { it != "current" } == true)
+        writer.endArray()
+        writer.name("schemaVersion").value(3)
+        writer.name("restorable").value(false)
+        writer.name("partial").value(partial)
+        writer.name("omittedArchiveSegments").value(corruptSegments.size)
+        writer.name("archiveGeneration").value(archiveSummary?.generation.orEmpty())
+        writer.name("archiveState").value(archiveSummary?.state ?: "unavailable")
+        writer.name("corruptSegments").beginArray()
+        corruptSegments.values.forEach { segment ->
+          writer.beginObject()
+          writer.name("segmentName").value(sanitizeSegmentName(segment.name))
+          val relativePath = sanitizeRelativePath(segment.quarantinedRelativePath)
+          if (relativePath == null) writer.name("relativePath").nullValue()
+          else writer.name("relativePath").value(relativePath)
+          writer.name("reason").value(sanitizeReason(segment.reason))
+          writer.name("byteLength").value(segment.byteLength)
+          val sha256 = sanitizeSha256(segment.sha256Hex)
+          if (sha256 == null) writer.name("sha256Hex").nullValue()
+          else writer.name("sha256Hex").value(sha256)
+          writer.endObject()
+        }
+        writer.endArray()
+        writer.name("generatedAtMs").value(nowMs)
+        writer.name("ownerDeviceId").value(binding.deviceId)
+        writer.name("bindingGeneration").value(binding.bindingGeneration)
+        writer.endObject()
+        writer.flush()
+        atomicFile.finishWrite(stream)
+        stream = null
+      } catch (error: Throwable) {
+        stream?.let { runCatching { atomicFile.failWrite(it) } }
+        runCatching { target.delete() }
+        throw error
+      }
+
+      if (eventCount == 0 && corruptSegments.isEmpty()) {
+        discard(target)
+        NanoflowWidgetReplayEvidenceVisibilityIndex.set(appContext, binding, false)
+        return@withContext null
+      }
+      NanoflowWidgetReplayEvidenceVisibilityIndex.set(appContext, binding, true)
+      val partial = corruptSegments.isNotEmpty() || quarantineHasData ||
+        (archiveHasData && archiveSummary?.state?.let { it != "current" } == true)
       NanoflowWidgetTelemetry.info(
         "widget_replay_evidence_share_prepared",
         mapOf(
-          "eventCount" to events.size,
+          "eventCount" to eventCount,
           "ownerDeviceId" to binding.deviceId,
           "bindingGeneration" to binding.bindingGeneration,
+          "partial" to partial,
+          "omittedArchiveSegments" to corruptSegments.size,
         ),
       )
       NanoflowWidgetReplayEvidenceShareFile(
         file = target,
         ownerDeviceId = binding.deviceId,
         bindingGeneration = binding.bindingGeneration,
+        partial = partial,
+        omittedArchiveSegments = corruptSegments.size,
       )
     }
   }
-
   /** Deletes only UUID-named files in the exact evidence directory that exceed the TTL. */
   internal fun cleanupStaleFiles(directory: File, nowMs: Long = System.currentTimeMillis()) {
     val files = runCatching { directory.listFiles() }.getOrNull() ?: return
@@ -220,17 +325,35 @@ internal object NanoflowWidgetReplayEvidenceShareExporter {
 
   private val httpStatusPattern = Regex("^(?:http[-_ ]?)?([1-5][0-9]{2})$", RegexOption.IGNORE_CASE)
 
-  private fun writeAtomic(target: File, text: String) {
-    val atomicFile = AtomicFile(target)
-    var stream: FileOutputStream? = null
-    try {
-      stream = atomicFile.startWrite()
-      stream.write(text.toByteArray(Charsets.UTF_8))
-      atomicFile.finishWrite(stream)
-      stream = null
-    } catch (error: Throwable) {
-      stream?.let { runCatching { atomicFile.failWrite(it) } }
-      throw error
-    }
+  internal fun sanitizeSegmentName(raw: String?): String {
+    val basename = raw.orEmpty().substringAfterLast('/').substringAfterLast('\\')
+    if (basename.isBlank() || basename == "." || basename == "..") return "redacted"
+    val safe = basename.replace(Regex("[^A-Za-z0-9._-]"), "-").trim('-').take(128)
+    return safe.ifBlank { "redacted" }
   }
+
+  internal fun sanitizeRelativePath(raw: String?): String? {
+    val normalized = raw.orEmpty().trim().replace('\\', '/')
+    if (normalized.isBlank() || normalized.startsWith("/")) return null
+    if (normalized.contains('\u0000') || Regex("^[A-Za-z]:").containsMatchIn(normalized)) return null
+    val parts = normalized.split('/').filter { it.isNotEmpty() }
+    if (parts.isEmpty() || parts.any { it == "." || it == ".." }) return null
+    val safe = parts.joinToString("/")
+    return safe.takeIf { it.length <= 240 }
+  }
+
+  internal fun sanitizeReason(raw: String?): String {
+    val safe = raw.orEmpty().lowercase()
+      .replace(Regex("[^a-z0-9-]+"), "-")
+      .trim('-')
+      .take(80)
+    return safe.ifBlank { "corrupt" }
+  }
+
+  internal fun sanitizeSha256(raw: String?): String? {
+    val value = raw.orEmpty().trim().lowercase()
+    return value.takeIf { sha256Pattern.matches(it) }
+  }
+
+  private val sha256Pattern = Regex("^[0-9a-f]{64}$")
 }

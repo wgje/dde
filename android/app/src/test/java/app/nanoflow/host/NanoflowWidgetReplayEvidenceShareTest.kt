@@ -5,9 +5,14 @@ import android.content.Context
 import android.content.Intent
 import org.xmlpull.v1.XmlPullParser
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.Json
 import androidx.test.core.app.ApplicationProvider
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -45,6 +50,15 @@ class NanoflowWidgetReplayEvidenceShareTest {
     updatedAtMs = 2_000L,
   )
 
+  private suspend fun writeLiveEvents(events: List<NanoflowWidgetReplayEvent>) {
+    val raw = Json.encodeToString(
+      ListSerializer(NanoflowWidgetReplayEvent.serializer()),
+      events,
+    )
+    context.widgetDataStore.edit { prefs ->
+      prefs[stringPreferencesKey("replay.durableEvents")] = raw
+    }
+  }
   @Test
   fun `share export keeps only current owner review evidence`() = runBlocking {
     context.widgetDataStore.edit { it.clear() }
@@ -80,7 +94,7 @@ class NanoflowWidgetReplayEvidenceShareTest {
   }
 
   @Test
-  fun `share export pages bounded archive and dedupes operation ids`() = runBlocking {
+  fun `share export pages bounded archive and preserves same operation event ids`() = runBlocking {
     context.widgetDataStore.edit { it.clear() }
     val archive = NanoflowWidgetReplayArchiveStore(context)
     archive.clearForTest()
@@ -102,9 +116,168 @@ class NanoflowWidgetReplayEvidenceShareTest {
       val text = prepared.file.readText()
       assertTrue(text.contains("bulk-0"))
       assertTrue(text.contains("bulk-$pageSize"))
-      assertEquals(1, Regex("\"operationId\":\"bulk-0\"").findAll(text).count())
+      assertTrue(text.contains("\"eventId\":\"event-bulk-0\""))
+      assertTrue(text.contains("\"source\":\"archive\""))
+      assertEquals(2, Regex("\"operationId\":\"bulk-0\"").findAll(text).count())
       assertTrue(prepared.file.delete())
     } finally {
+      archive.clearForTest()
+      context.widgetDataStore.edit { it.clear() }
+    }
+  }
+  @Test
+  fun `same event id from live and archive keeps both sources and versions`() = runBlocking {
+    context.widgetDataStore.edit { it.clear() }
+    val archive = NanoflowWidgetReplayArchiveStore(context)
+    archive.clearForTest()
+    NanoflowWidgetReplayEvidenceVisibilityIndex.clearForTest(context)
+    try {
+      val live = event("same-operation", "owner-a", 2, "needs-review").copy(
+        eventId = "same-event",
+        updatedAtMs = 100L,
+      )
+      writeLiveEvents(listOf(live))
+      archive.appendAll(listOf(live.copy(updatedAtMs = 200L)))
+      val prepared = assertNotNull(
+        NanoflowWidgetReplayEvidenceShareExporter.prepareForOwner(
+          context,
+          StoredWidgetBinding("widget-token", "owner-a", 2, "2030-01-01T00:00:00Z"),
+        ),
+      )
+      val text = prepared.file.readText()
+      assertEquals(2, Regex("\"eventId\":\"same-event\"").findAll(text).count())
+      assertTrue(text.contains("\"source\":\"live\""))
+      assertTrue(text.contains("\"source\":\"archive\""))
+      assertTrue(text.contains("\"updatedAtMs\":100"))
+      assertTrue(text.contains("\"updatedAtMs\":200"))
+      assertTrue(prepared.file.delete())
+    } finally {
+      NanoflowWidgetReplayEvidenceVisibilityIndex.clearForTest(context)
+      archive.clearForTest()
+      context.widgetDataStore.edit { it.clear() }
+    }
+  }
+
+  @Test
+  fun `legacy corrupt archive remains reachable for partial export and visibility`() = runBlocking {
+    context.widgetDataStore.edit { it.clear() }
+    val archive = NanoflowWidgetReplayArchiveStore(context)
+    archive.clearForTest()
+    NanoflowWidgetReplayEvidenceVisibilityIndex.clearForTest(context)
+    try {
+      context.widgetDataStore.edit { prefs ->
+        prefs[stringPreferencesKey("replay.durableArchive")] = "{not-valid-json"
+      }
+      val binding = StoredWidgetBinding("widget-token", "owner-a", 2, "2030-01-01T00:00:00Z")
+      assertTrue(NanoflowWidgetReplayEvidenceVisibilityIndex.refresh(context, binding))
+      assertTrue(NanoflowWidgetReplayEvidenceVisibilityIndex.read(context, binding))
+      val prepared = assertNotNull(
+        NanoflowWidgetReplayEvidenceShareExporter.prepareForOwner(context, binding),
+      )
+      val text = prepared.file.readText()
+      assertTrue(prepared.partial)
+      assertTrue(text.contains("\"events\":[]"))
+      assertTrue(text.contains("\"partial\":true"))
+      assertTrue(text.contains("\"corruptSegments\":["))
+      assertTrue(prepared.file.delete())
+    } finally {
+      NanoflowWidgetReplayEvidenceVisibilityIndex.clearForTest(context)
+      archive.clearForTest()
+      context.widgetDataStore.edit { it.clear() }
+    }
+  }
+  @Test
+  fun `corruption only still produces a partial export file`() = runBlocking {
+    context.widgetDataStore.edit { it.clear() }
+    val archive = NanoflowWidgetReplayArchiveStore(context)
+    archive.clearForTest()
+    NanoflowWidgetReplayEvidenceVisibilityIndex.clearForTest(context)
+    try {
+      archive.appendAll(listOf(event("only-corrupt", "owner-a", 2, "needs-review")))
+      val archiveRoot = File(context.noBackupFilesDir, "widget-replay-archive/v1")
+      val segment = archiveRoot.listFiles()
+        ?.filter { it.isFile && it.name.startsWith("segment-") }
+        ?.minByOrNull { it.name }
+      assertNotNull(segment)
+      segment!!.writeText("{\"bad\":true}")
+      val prepared = assertNotNull(
+        NanoflowWidgetReplayEvidenceShareExporter.prepareForOwner(
+          context,
+          StoredWidgetBinding("widget-token", "owner-a", 2, "2030-01-01T00:00:00Z"),
+        ),
+      )
+      val text = prepared.file.readText()
+      assertTrue(prepared.partial)
+      assertTrue(prepared.omittedArchiveSegments >= 1)
+      assertTrue(text.contains("\"events\":[]"))
+      assertTrue(text.contains("\"partial\":true"))
+      assertTrue(text.contains("\"corruptSegments\":["))
+      assertFalse(text.contains(archiveRoot.absolutePath))
+      assertTrue(prepared.file.delete())
+    } finally {
+      NanoflowWidgetReplayEvidenceVisibilityIndex.clearForTest(context)
+      archive.clearForTest()
+      context.widgetDataStore.edit { it.clear() }
+    }
+  }
+
+  @Test
+  fun `more than five thousand live events are streamed without an export cap`() = runBlocking {
+    context.widgetDataStore.edit { it.clear() }
+    val archive = NanoflowWidgetReplayArchiveStore(context)
+    archive.clearForTest()
+    NanoflowWidgetReplayEvidenceVisibilityIndex.clearForTest(context)
+    try {
+      val events = (0 until 5_001).map { index ->
+        event("bulk-$index", "owner-a", 2, "needs-review").copy(eventId = "bulk-event-$index")
+      }
+      writeLiveEvents(events)
+      val prepared = assertNotNull(
+        NanoflowWidgetReplayEvidenceShareExporter.prepareForOwner(
+          context,
+          StoredWidgetBinding("widget-token", "owner-a", 2, "2030-01-01T00:00:00Z"),
+        ),
+      )
+      val text = prepared.file.readText()
+      assertTrue(Regex("\"eventId\":\"bulk-event-").findAll(text).count() >= 5_001)
+      assertFalse(prepared.partial)
+      assertTrue(prepared.file.delete())
+    } finally {
+      NanoflowWidgetReplayEvidenceVisibilityIndex.clearForTest(context)
+      archive.clearForTest()
+      context.widgetDataStore.edit { it.clear() }
+    }
+  }
+  @Test
+  fun `share export keeps healthy events and marks corrupt archive partial`() = runBlocking {
+    context.widgetDataStore.edit { it.clear() }
+    val archive = NanoflowWidgetReplayArchiveStore(context)
+    archive.clearForTest()
+    NanoflowWidgetReplayEvidenceVisibilityIndex.clearForTest(context)
+    try {
+      archive.appendAll(listOf(event("corrupt-first", "owner-a", 2, "needs-review")))
+      val archiveRoot = File(context.noBackupFilesDir, "widget-replay-archive/v1")
+      val corruptSegment = archiveRoot.listFiles()
+        ?.filter { it.isFile && it.name.startsWith("segment-") }
+        ?.minByOrNull { it.name }
+      assertNotNull(corruptSegment)
+      corruptSegment!!.writeText("{\"bad\":true}")
+      archive.appendAll(listOf(event("healthy-after-corrupt", "owner-a", 2, "needs-review")))
+
+      val prepared = assertNotNull(
+        NanoflowWidgetReplayEvidenceShareExporter.prepareForOwner(
+          context,
+          StoredWidgetBinding("widget-token", "owner-a", 2, "2030-01-01T00:00:00Z"),
+        ),
+      )
+      val text = prepared.file.readText()
+      assertTrue(prepared.partial)
+      assertEquals(1, prepared.omittedArchiveSegments)
+      assertTrue(text.contains("healthy-after-corrupt"))
+      assertTrue(text.contains("\"partial\":true"))
+      assertTrue(prepared.file.delete())
+    } finally {
+      NanoflowWidgetReplayEvidenceVisibilityIndex.clearForTest(context)
       archive.clearForTest()
       context.widgetDataStore.edit { it.clear() }
     }
@@ -327,6 +500,18 @@ class NanoflowWidgetReplayEvidenceShareTest {
     )
   }
   @Test
+  fun `segment metadata sanitizes paths hashes and reasons`() {
+    assertEquals("segment-1.json", NanoflowWidgetReplayEvidenceShareExporter.sanitizeSegmentName("/data/user/0/segment-1.json"))
+    assertEquals("redacted", NanoflowWidgetReplayEvidenceShareExporter.sanitizeSegmentName("../../"))
+    assertNull(NanoflowWidgetReplayEvidenceShareExporter.sanitizeRelativePath("/absolute/path"))
+    assertNull(NanoflowWidgetReplayEvidenceShareExporter.sanitizeRelativePath("quarantine/../secret"))
+    assertEquals("quarantine/segment-1.json.corrupt", NanoflowWidgetReplayEvidenceShareExporter.sanitizeRelativePath("quarantine\\segment-1.json.corrupt"))
+    assertEquals("bad-path", NanoflowWidgetReplayEvidenceShareExporter.sanitizeReason("bad path"))
+    assertEquals("corrupt", NanoflowWidgetReplayEvidenceShareExporter.sanitizeReason("!!!"))
+    assertNull(NanoflowWidgetReplayEvidenceShareExporter.sanitizeSha256("not-a-hash"))
+    assertEquals("a".repeat(64), NanoflowWidgetReplayEvidenceShareExporter.sanitizeSha256("A".repeat(64)))
+  }
+  @Test
   fun `last error export uses stable allowlist codes only`() {
     assertNull(NanoflowWidgetReplayEvidenceShareExporter.sanitizeLastErrorCode(null))
     assertEquals(
@@ -405,19 +590,29 @@ class NanoflowWidgetReplayEvidenceShareTest {
   )
 
   @Test
-  fun `diagnostics gate only opens for the current owner generation`() = runBlocking {
+  fun `visibility sidecar stays current-owner scoped without scanning on read`() = runBlocking {
     context.widgetDataStore.edit { it.clear() }
+    val archive = NanoflowWidgetReplayArchiveStore(context)
+    archive.clearForTest()
+    NanoflowWidgetReplayEvidenceVisibilityIndex.clearForTest(context)
     try {
       val binding = StoredWidgetBinding("widget-token", "owner-a", 2, "2030-01-01T00:00:00Z")
       val store = NanoflowWidgetReplayStore(context)
-      assertFalse(store.hasDiagnosticsForOwner(binding))
       store.persist(event("review", "owner-a", 2, "needs-review"))
-      assertTrue(store.hasDiagnosticsForOwner(binding))
-      assertFalse(store.hasDiagnosticsForOwner(binding.copy(bindingGeneration = 3)))
-      assertFalse(store.hasDiagnosticsForOwner(null))
+      assertFalse(NanoflowWidgetReplayEvidenceVisibilityIndex.read(context, binding))
+      assertTrue(NanoflowWidgetReplayEvidenceVisibilityIndex.refresh(context, binding))
+      assertTrue(NanoflowWidgetReplayEvidenceVisibilityIndex.read(context, binding))
+      assertFalse(NanoflowWidgetReplayEvidenceVisibilityIndex.read(context, binding.copy(bindingGeneration = 3)))
+      assertFalse(NanoflowWidgetReplayEvidenceVisibilityIndex.read(context, null))
       store.persist(event("retired", "owner-a", 2, NANOFLOW_WIDGET_REPLAY_RETIRED_OWNER))
-      assertTrue(store.hasDiagnosticsForOwner(binding))
+      NanoflowWidgetReplayEvidenceVisibilityIndex.clearForTest(context)
+      val latch = CountDownLatch(1)
+      NanoflowWidgetReplayEvidenceVisibilityIndex.refreshAsync(context, binding) { latch.countDown() }
+      assertTrue(latch.await(5, TimeUnit.SECONDS))
+      assertTrue(NanoflowWidgetReplayEvidenceVisibilityIndex.read(context, binding))
     } finally {
+      NanoflowWidgetReplayEvidenceVisibilityIndex.clearForTest(context)
+      archive.clearForTest()
       context.widgetDataStore.edit { it.clear() }
     }
   }

@@ -39,6 +39,8 @@
     <string name="nanoflow_widget_open_task">打开当前任务</string>
     <string name="nanoflow_widget_refresh">刷新</string>
     <string name="nanoflow_widget_evidence_share_action">导出诊断</string>
+    <string name="nanoflow_widget_evidence_share_partial">部分诊断证据可能缺失</string>
+    <string name="nanoflow_widget_evidence_share_failed">诊断导出失败，请稍后重试</string>
     <string name="nanoflow_widget_evidence_share_subject">NanoFlow 小组件诊断</string>
     <string name="nanoflow_widget_evidence_share_chooser">分享诊断</string>
     <string name="nanoflow_widget_previous_entry">上条</string>

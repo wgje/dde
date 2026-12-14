@@ -30,13 +30,34 @@ internal data class NanoflowWidgetReplayEvidenceExport(
   val ownerGroups: List<NanoflowWidgetReplayEvidenceOwnerGroup>,
 )
 
+/** Schema 2 partial support evidence. It is never a restore package. */
+@Serializable
+internal data class NanoflowWidgetReplayEvidencePartialExport(
+  val schemaVersion: Int = 2,
+  val restorable: Boolean = false,
+  val partial: Boolean = true,
+  val generatedAtMs: Long,
+  val activeOwnerDeviceId: String?,
+  val activeBindingGeneration: Int?,
+  val generation: String,
+  val archiveState: String,
+  val corruptSegments: List<NanoflowWidgetReplayArchiveCorruptSegment>,
+  val ownerGroups: List<NanoflowWidgetReplayEvidenceOwnerGroup>,
+)
+
 /**
  * App-private support diagnostic projection. It contains operation identities and owner fences
  * needed to explain retired or needs-review events, but no widget token or device secret.
  * It is not a user-facing export and is never uploaded or exposed through a web URL.
+ *
+ * Complete evidence is written to [FILE_NAME]. If any archive segment is corrupt or the
+ * archive snapshot is not current, [PARTIAL_FILE_NAME] is written instead and the previous
+ * complete support file is left untouched. The support JSON is materialized in memory; this
+ * diagnostics path is O(events) memory and is not used by replay or business writes.
  */
 internal object NanoflowWidgetReplayEvidenceExporter {
   internal const val FILE_NAME = "nanoflow-widget-replay-evidence.json"
+  internal const val PARTIAL_FILE_NAME = "nanoflow-widget-replay-evidence.partial.json"
   internal var storeFactoryForTest: ((Context) -> NanoflowWidgetStore)? = null
   private val exportMutex = Mutex()
   private val json = Json {
@@ -49,49 +70,94 @@ internal object NanoflowWidgetReplayEvidenceExporter {
       val appContext = context.applicationContext
       val store = NanoflowWidgetReplayStore(appContext)
       val binding = (storeFactoryForTest?.invoke(appContext) ?: NanoflowWidgetStore(appContext)).readBinding()
-      val snapshot = store.readEvidenceSnapshot()
-      val allEvents = snapshot.live + snapshot.archive
+
+      val live = ArrayList<NanoflowWidgetReplayEvent>()
+      val archive = ArrayList<NanoflowWidgetReplayEvent>()
+      val corruptSegments = LinkedHashMap<String, NanoflowWidgetReplayArchiveCorruptSegment>()
+      fun registerCorrupt(segments: Iterable<NanoflowWidgetReplayArchiveCorruptSegment>) {
+        segments.forEach { segment ->
+          val key = "${segment.name}|${segment.sha256Hex.orEmpty()}|${segment.byteLength}"
+          corruptSegments.putIfAbsent(key, segment)
+        }
+      }
+
+      val summary = store.readEvidencePagesSnapshot(
+        ownerDeviceId = null,
+        bindingGeneration = null,
+        pageSize = 100,
+        consumeLive = { live += it },
+      ) { page ->
+        archive += page.events
+        registerCorrupt(page.corruptSegments)
+        true
+      }
+      registerCorrupt(summary.corruptSegments)
+
+      val allEvents = live + archive
       val relevant = allEvents.any {
         it.status == "needs-review" || it.status == NANOFLOW_WIDGET_REPLAY_RETIRED_OWNER
       }
-      if (!relevant) return@withContext null
-      val groups = allEvents
-        .groupBy { it.ownerDeviceId to it.bindingGeneration }
-        .toSortedMap(compareBy({ it.first }, { it.second }))
-        .map { (owner, _) ->
-          NanoflowWidgetReplayEvidenceOwnerGroup(
-            ownerDeviceId = owner.first,
-            bindingGeneration = owner.second,
-            live = snapshot.live.filter { it.ownerDeviceId == owner.first && it.bindingGeneration == owner.second },
-            archive = snapshot.archive.filter { it.ownerDeviceId == owner.first && it.bindingGeneration == owner.second },
-          )
-        }
+      if (!relevant && corruptSegments.isEmpty()) return@withContext null
+
+      val liveByOwner = live.groupBy { it.ownerDeviceId to it.bindingGeneration }
+      val archiveByOwner = archive.groupBy { it.ownerDeviceId to it.bindingGeneration }
+      val ownerKeys = (liveByOwner.keys + archiveByOwner.keys)
+        .sortedWith(compareBy({ it.first }, { it.second }))
+      val groups = ownerKeys.map { owner ->
+        NanoflowWidgetReplayEvidenceOwnerGroup(
+          ownerDeviceId = owner.first,
+          bindingGeneration = owner.second,
+          live = liveByOwner[owner].orEmpty(),
+          archive = archiveByOwner[owner].orEmpty(),
+        )
+      }
+
+      val partial = corruptSegments.isNotEmpty() || summary.state != "current"
+      val target = File(
+        appContext.filesDir,
+        if (partial) PARTIAL_FILE_NAME else FILE_NAME,
+      )
+      if (partial) {
+        val payload = NanoflowWidgetReplayEvidencePartialExport(
+          generatedAtMs = System.currentTimeMillis(),
+          activeOwnerDeviceId = binding?.deviceId,
+          activeBindingGeneration = binding?.bindingGeneration,
+          generation = summary.generation,
+          archiveState = summary.state,
+          corruptSegments = corruptSegments.values.toList(),
+          ownerGroups = groups,
+        )
+        writeAtomic(target, json.encodeToString(NanoflowWidgetReplayEvidencePartialExport.serializer(), payload))
+        NanoflowWidgetTelemetry.info(
+          "widget_replay_evidence_exported_partial",
+          mapOf(
+            "file" to target.name,
+            "groupCount" to groups.size,
+            "liveCount" to live.size,
+            "archiveCount" to archive.size,
+            "corruptCount" to corruptSegments.size,
+            "archiveState" to summary.state,
+          ),
+        )
+        return@withContext target
+      }
+
       val payload = NanoflowWidgetReplayEvidenceExport(
         generatedAtMs = System.currentTimeMillis(),
         activeOwnerDeviceId = binding?.deviceId,
         activeBindingGeneration = binding?.bindingGeneration,
         ownerGroups = groups,
       )
-      val text = json.encodeToString(NanoflowWidgetReplayEvidenceExport.serializer(), payload)
-      val target = File(appContext.filesDir, FILE_NAME)
-      val atomicFile = AtomicFile(target)
-      var stream: FileOutputStream? = null
-      try {
-        stream = atomicFile.startWrite()
-        stream.write(text.toByteArray(Charsets.UTF_8))
-        atomicFile.finishWrite(stream)
-        stream = null
-      } catch (error: Throwable) {
-        stream?.let { runCatching { atomicFile.failWrite(it) } }
-        throw error
-      }
+      writeAtomic(target, json.encodeToString(NanoflowWidgetReplayEvidenceExport.serializer(), payload))
+      // A successful complete export supersedes an older partial support file.
+      runCatching { File(appContext.filesDir, PARTIAL_FILE_NAME).delete() }
       NanoflowWidgetTelemetry.info(
         "widget_replay_evidence_exported",
         mapOf(
           "file" to target.name,
           "groupCount" to groups.size,
-          "liveCount" to snapshot.live.size,
-          "archiveCount" to snapshot.archive.size,
+          "liveCount" to live.size,
+          "archiveCount" to archive.size,
           "retiredCount" to allEvents.count { it.status == NANOFLOW_WIDGET_REPLAY_RETIRED_OWNER },
           "needsReviewCount" to allEvents.count { it.status == "needs-review" },
         ),
@@ -107,6 +173,20 @@ internal object NanoflowWidgetReplayEvidenceExporter {
       throw error
     } catch (_: Throwable) {
       // Diagnostic export is best-effort and must not change the business result.
+    }
+  }
+
+  private fun writeAtomic(target: File, text: String) {
+    val atomicFile = AtomicFile(target)
+    var stream: FileOutputStream? = null
+    try {
+      stream = atomicFile.startWrite()
+      stream.write(text.toByteArray(Charsets.UTF_8))
+      atomicFile.finishWrite(stream)
+      stream = null
+    } catch (error: Throwable) {
+      stream?.let { runCatching { atomicFile.failWrite(it) } }
+      throw error
     }
   }
 }

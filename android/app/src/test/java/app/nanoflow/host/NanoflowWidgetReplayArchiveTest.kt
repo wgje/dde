@@ -5,6 +5,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.test.core.app.ApplicationProvider
 import java.io.File
+import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -175,7 +176,7 @@ class NanoflowWidgetReplayArchiveTest {
   }
 
   @Test
-  fun `crash window duplicate between live journal and archive is projected once`() = runBlocking {
+  fun `crash window duplicate keeps both evidence sources while the business read stays merged`() = runBlocking {
     val duplicate = event(9, owner = "owner-a", generation = 2)
     archive.appendAll(listOf(duplicate))
     val liveKey = stringPreferencesKey("replay.durableEvents")
@@ -184,8 +185,9 @@ class NanoflowWidgetReplayArchiveTest {
     }
 
     val snapshot = NanoflowWidgetReplayStore(context).readEvidenceSnapshot()
+    // Evidence projection keeps sources separate; only the business read path merges by eventId.
     assertEquals(listOf("event-9"), snapshot.live.map { it.eventId })
-    assertTrue(snapshot.archive.isEmpty())
+    assertEquals(listOf("event-9"), snapshot.archive.map { it.eventId })
     assertEquals(listOf("event-9"), NanoflowWidgetReplayStore(context).read().map { it.eventId })
   }
 
@@ -301,6 +303,308 @@ class NanoflowWidgetReplayArchiveTest {
     }
     assertEquals(1, loads)
   }
+  @Test
+  fun `quarantined evidence survives snapshot rebuild and rescan`() = runBlocking {
+    archive.appendAll(listOf(event(1, owner = "owner-a", generation = 2)))
+    val corruptBytes = """{"bad":true}""".toByteArray(Charsets.UTF_8)
+    File(archiveRoot(), "segment-00000001.json").writeBytes(corruptBytes)
+
+    val firstPages = mutableListOf<NanoflowWidgetReplayArchiveSnapshotPage>()
+    val first = archive.readPagesSnapshot("owner-a", 2, 100) { page ->
+      firstPages += page
+      true
+    }
+    assertEquals("corrupt", first.state)
+    assertEquals(listOf("segment-00000001.json"), first.corruptSegments.map { it.name })
+    val firstCorrupt = first.corruptSegments.single()
+    assertTrue(firstCorrupt.quarantinedRelativePath?.startsWith("quarantine/") == true)
+    assertTrue(firstCorrupt.quarantinedRelativePath?.contains('\\') == false)
+    val quarantined = quarantineFiles().single { it.name.contains("segment-00000001.json") }
+    assertTrue(quarantined.readBytes().contentEquals(corruptBytes))
+
+    val rebuilt = archive.rebuildSummary()
+    assertEquals("corrupt", rebuilt.state)
+    assertTrue(rebuilt.corruptSegments.any { it.name == "segment-00000001.json" })
+    assertNotNull(rebuilt.corruptSegments.single().quarantinedRelativePath)
+    val summary = archive.readSummary()
+    assertEquals("corrupt", summary.state)
+    assertTrue(summary.corruptSegments.any { it.name == "segment-00000001.json" })
+
+    val secondPages = mutableListOf<NanoflowWidgetReplayArchiveSnapshotPage>()
+    val second = archive.readPagesSnapshot("owner-a", 2, 100) { page ->
+      secondPages += page
+      true
+    }
+    assertEquals("corrupt", second.state)
+    assertTrue(secondPages.flatMap { it.corruptSegments }.any { it.name == "segment-00000001.json" })
+    assertTrue(firstPages.isNotEmpty())
+  }
+
+  @Test
+  fun `quarantine-only archive stays corrupt without index or segments`() = runBlocking {
+    val quarantineDir = File(archiveRoot(), "quarantine")
+    quarantineDir.mkdirs()
+    val bytes = byteArrayOf(1, 2, 3, 4)
+    File(quarantineDir, "segment-segment-00000009.json-123-abcdef12.corrupt").writeBytes(bytes)
+
+    assertEquals("stale", archive.readSummary().state)
+    val rebuilt = archive.rebuildSummary()
+    assertEquals("corrupt", rebuilt.state)
+    assertEquals(listOf("segment-00000009.json"), rebuilt.corruptSegments.map { it.name })
+    assertTrue(rebuilt.corruptSegments.single().sha256Hex != null)
+    assertNotNull(rebuilt.corruptSegments.single().quarantinedRelativePath)
+
+    val pages = mutableListOf<NanoflowWidgetReplayArchiveSnapshotPage>()
+    val snapshot = archive.readPagesSnapshot(null, null, 10) { page ->
+      pages += page
+      true
+    }
+    assertEquals("corrupt", snapshot.state)
+    assertTrue(pages.flatMap { it.corruptSegments }.any { it.name == "segment-00000009.json" })
+  }
+
+  @Test
+  fun `empty archive is not corrupt`() = runBlocking {
+    val rebuilt = archive.rebuildSummary()
+    assertEquals("current", rebuilt.state)
+    assertTrue(rebuilt.corruptSegments.isEmpty())
+
+    val pages = mutableListOf<NanoflowWidgetReplayArchiveSnapshotPage>()
+    val snapshot = archive.readPagesSnapshot(null, null, 10) { page ->
+      pages += page
+      true
+    }
+    assertEquals("current", snapshot.state)
+    assertTrue(pages.isEmpty())
+  }
+
+  @Test
+  fun `malicious quarantine names are ignored`() = runBlocking {
+    val quarantineDir = File(archiveRoot(), "quarantine")
+    quarantineDir.mkdirs()
+    File(quarantineDir, "segment-..-evil.corrupt").writeText("x")
+    File(quarantineDir, "segment-segment-00000001.json-123-zzzzzzzz.corrupt").writeText("x")
+    File(quarantineDir, "segment-segment-00000002.json-123-abcdef12.corrupt").mkdirs()
+
+    val rebuilt = archive.rebuildSummary()
+    assertEquals("current", rebuilt.state)
+    assertTrue(rebuilt.corruptSegments.isEmpty())
+  }
+
+  @Test
+  fun `duplicate quarantine copies count once`() = runBlocking {
+    val quarantineDir = File(archiveRoot(), "quarantine")
+    quarantineDir.mkdirs()
+    val bytes = byteArrayOf(9, 8, 7)
+    File(quarantineDir, "segment-segment-00000001.json-123-abcdef12.corrupt").writeBytes(bytes)
+    File(quarantineDir, "segment-segment-00000001.json-456-abcdef34.corrupt").writeBytes(bytes)
+
+    val rebuilt = archive.rebuildSummary()
+    assertEquals("corrupt", rebuilt.state)
+    assertEquals(1, rebuilt.corruptSegments.size)
+
+    val pages = mutableListOf<NanoflowWidgetReplayArchiveSnapshotPage>()
+    archive.readPagesSnapshot(null, null, 10) { page ->
+      pages += page
+      true
+    }
+    assertEquals(1, pages.flatMap { it.corruptSegments }.size)
+  }
+
+  @Test
+  fun `healthy archive summary and snapshot stay current`() = runBlocking {
+    archive.appendAll((0 until 300).map { event(it, owner = "owner-a", generation = 2) })
+
+    val rebuilt = archive.rebuildSummary()
+    assertEquals("current", rebuilt.state)
+    assertTrue(rebuilt.corruptSegments.isEmpty())
+    assertEquals(
+      300,
+      rebuilt.owners[nanoflowWidgetEvidenceOwnerKey("owner-a", 2)]?.needsReview,
+    )
+
+    val events = mutableListOf<NanoflowWidgetReplayEvent>()
+    val snapshot = archive.readPagesSnapshot("owner-a", 2, 100) { page ->
+      events += page.events
+      true
+    }
+    assertEquals("current", snapshot.state)
+    assertEquals(300, events.size)
+  }
+
+  @Test
+  fun `archive appends keep event ids unique across segments`() = runBlocking {
+    archive.appendAll((0 until 300).map { event(it, owner = "owner-a", generation = 2) })
+    assertEquals(0, archive.appendAll(listOf(event(0, owner = "owner-a", generation = 2))))
+
+    val index = journalJson.decodeFromString(
+      NanoflowWidgetReplayArchiveIndex.serializer(),
+      File(archiveRoot(), "index.json").readText(),
+    )
+    val ids = index.segments.flatMap { it.eventIds }
+    assertEquals(300, ids.size)
+    assertEquals(ids.size, ids.distinct().size)
+  }
+
+  @Test
+  fun `legacy and index quarantine entries are summarized without owner guessing`() = runBlocking {
+    val quarantineDir = File(archiveRoot(), "quarantine")
+    quarantineDir.mkdirs()
+    File(quarantineDir, "legacy-archive-123-abcdef12.corrupt.json")
+      .writeBytes("legacy".toByteArray(Charsets.UTF_8))
+    File(quarantineDir, "index-index.json-456-abcdef34.corrupt")
+      .writeBytes("index!".toByteArray(Charsets.UTF_8))
+
+    val rebuilt = archive.rebuildSummary()
+    assertEquals("corrupt", rebuilt.state)
+    val byName = rebuilt.corruptSegments.associateBy { it.name }
+    assertTrue(byName.containsKey("legacy-archive"))
+    assertTrue(byName.containsKey("index.json"))
+    val legacy = assertNotNull(byName["legacy-archive"])
+    assertEquals(6L, legacy.byteLength)
+    assertNotNull(legacy.sha256Hex)
+    assertTrue(legacy.reason.startsWith("quarantined-legacy"))
+    assertTrue(legacy.quarantinedRelativePath?.startsWith("quarantine/") == true)
+    assertTrue(legacy.quarantinedRelativePath?.contains('\\') == false)
+    val index = assertNotNull(byName["index.json"])
+    assertTrue(index.quarantinedRelativePath?.contains('\\') == false)
+    assertTrue(index.reason.startsWith("quarantined-index"))
+  }
+
+  @Test
+  fun `legacy quarantine invalidates summary and remains discoverable`() = runBlocking {
+    assertEquals("current", archive.rebuildSummary().state)
+
+    val legacyFile = archive.quarantineLegacy("raw-legacy", "legacy-archive")
+    assertEquals("stale", archive.readSummary().state)
+    assertEquals("raw-legacy", legacyFile.readText())
+
+    val rebuilt = archive.rebuildSummary()
+    assertEquals("corrupt", rebuilt.state)
+    assertTrue(rebuilt.corruptSegments.any { it.name == "legacy-archive" })
+  }
+
+  @Test
+  fun `quarantine digest streams large evidence without loading it whole`() = runBlocking {
+    val quarantineDir = File(archiveRoot(), "quarantine")
+    quarantineDir.mkdirs()
+    val file = File(quarantineDir, "segment-segment-00000005.json-123-abcdef12.corrupt")
+    val chunk = ByteArray(64 * 1024) { 7 }
+    file.outputStream().use { output ->
+      repeat(16) { output.write(chunk) }
+    }
+
+    val rebuilt = archive.rebuildSummary()
+    val entry = rebuilt.corruptSegments.single { it.name == "segment-00000005.json" }
+    assertEquals((16 * 64 * 1024).toLong(), entry.byteLength)
+    assertNotNull(entry.sha256Hex)
+    Unit
+  }
+
+  @Test
+  fun `partial quarantine copy keeps source and removes partial target`() = runBlocking {
+    archive.appendAll(listOf(event(1, owner = "owner-a", generation = 2)))
+    val source = File(archiveRoot(), "segment-00000001.json")
+    val bytes = """{"partial":"source"}""".toByteArray(Charsets.UTF_8)
+    source.writeBytes(bytes)
+    archive.quarantineRenameForTest = { _, _ -> false }
+    archive.quarantineCopyForTest = { input, target ->
+      target.writeBytes(input.readBytes().copyOf(1))
+      throw IOException("injected partial copy")
+    }
+    try {
+      assertFailsWith<NanoflowWidgetReplayArchiveCorruptException> { archive.readAll() }
+      Unit
+    } finally {
+      archive.quarantineRenameForTest = null
+      archive.quarantineCopyForTest = null
+    }
+
+    assertTrue(source.isFile)
+    assertTrue(source.readBytes().contentEquals(bytes))
+    assertTrue(quarantineFiles().isEmpty())
+  }
+
+  @Test
+  fun `verified quarantine copy fallback removes source only after full copy`() = runBlocking {
+    archive.appendAll(listOf(event(1, owner = "owner-a", generation = 2)))
+    val source = File(archiveRoot(), "segment-00000001.json")
+    val bytes = """{"verified":"copy"}""".toByteArray(Charsets.UTF_8)
+    source.writeBytes(bytes)
+    archive.quarantineRenameForTest = { _, _ -> false }
+    archive.quarantineCopyForTest = null
+    try {
+      assertFailsWith<NanoflowWidgetReplayArchiveCorruptException> { archive.readAll() }
+      Unit
+    } finally {
+      archive.quarantineRenameForTest = null
+    }
+
+    assertTrue(!source.exists())
+    val copied = quarantineFiles().single()
+    assertTrue(copied.readBytes().contentEquals(bytes))
+  }
+
+  @Test
+  fun `snapshot rebuilds index from healthy segments when one segment is corrupt`() = runBlocking {
+    archive.appendAll((0 until 300).map { event(it, owner = "owner-a", generation = 2) })
+    val corruptBytes = """{"rebuild":"bad"}""".toByteArray(Charsets.UTF_8)
+    File(archiveRoot(), "segment-00000001.json").writeBytes(corruptBytes)
+    File(archiveRoot(), "index.json").delete()
+
+    val events = mutableListOf<NanoflowWidgetReplayEvent>()
+    val summary = archive.readPagesSnapshot("owner-a", 2, 100) { page ->
+      events += page.events
+      true
+    }
+
+    assertEquals(44, events.size)
+    assertEquals("corrupt", summary.state)
+    assertTrue(summary.corruptSegments.any { it.name == "segment-00000001.json" })
+    assertTrue(quarantineFiles().any { it.readBytes().contentEquals(corruptBytes) })
+    val index = journalJson.decodeFromString(
+      NanoflowWidgetReplayArchiveIndex.serializer(),
+      File(archiveRoot(), "index.json").readText(),
+    )
+    assertEquals(listOf("segment-00000002.json"), index.segments.map { it.name })
+  }
+
+  @Test
+  fun `strict readAll stays fail closed when index is missing and a segment is corrupt`() = runBlocking {
+    archive.appendAll((0 until 300).map { event(it, owner = "owner-a", generation = 2) })
+    File(archiveRoot(), "segment-00000001.json").writeText("""{"rebuild":"bad"}""")
+    File(archiveRoot(), "index.json").delete()
+
+    assertFailsWith<NanoflowWidgetReplayArchiveCorruptException> { archive.readAll() }
+    Unit
+  }
+
+  @Test
+  fun `temp quarantine entries stay visible when promotion is impossible`() = runBlocking {
+    val root = archiveRoot()
+    root.mkdirs()
+    File(root, "index.json").writeText("""{"schemaVersion":1,"segments":[]}""")
+    File(root, "segment-00000003.json").writeText("[]")
+    File(root, "index.json.tmp-abcdef12").writeText("""{"schemaVersion":1,"segments":[]}""")
+    File(root, "segment-00000003.json.tmp-abcdef12").writeText("[]")
+
+    val rebuilt = archive.rebuildSummary()
+    assertEquals("corrupt", rebuilt.state)
+    val names = rebuilt.corruptSegments.map { it.name }.toSet()
+    assertTrue(names.contains("temp:index.json"))
+    assertTrue(names.contains("temp:segment-00000003.json"))
+    assertTrue(rebuilt.corruptSegments.all { it.quarantinedRelativePath?.contains('\\') == false })
+    assertEquals(2, quarantineFiles().count { it.name.startsWith("temp-") })
+
+    val pages = mutableListOf<NanoflowWidgetReplayArchiveSnapshotPage>()
+    val snapshot = archive.readPagesSnapshot(null, null, 10) { page ->
+      pages += page
+      true
+    }
+    assertEquals("corrupt", snapshot.state)
+    assertTrue(pages.flatMap { it.corruptSegments }.any { it.name == "temp:index.json" })
+  }
+
   private fun archiveRoot() = File(context.noBackupFilesDir, "widget-replay-archive/v1")
 
   private fun indexFile() = File(archiveRoot(), "index.json")

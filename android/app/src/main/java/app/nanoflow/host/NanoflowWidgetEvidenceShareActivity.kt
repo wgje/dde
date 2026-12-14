@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
@@ -41,11 +42,25 @@ class NanoflowWidgetEvidenceShareActivity : ComponentActivity() {
         NanoflowWidgetReplayEvidenceShareExporter.prepareCurrentOwner(applicationContext)
       } catch (error: CancellationException) {
         throw error
+
+      } catch (error: NanoflowWidgetReplayEvidenceShareCorruptException) {
+        NanoflowWidgetTelemetry.warn("widget_replay_evidence_share_corrupt")
+        Toast.makeText(
+          applicationContext,
+          R.string.nanoflow_widget_evidence_share_failed,
+          Toast.LENGTH_LONG,
+        ).show()
+        null
       } catch (error: Throwable) {
         NanoflowWidgetTelemetry.warn(
           "widget_replay_evidence_share_failed",
-          mapOf("reason" to (error.message ?: error::class.java.simpleName)),
+          mapOf("errorType" to error.javaClass.simpleName),
         )
+        Toast.makeText(
+          applicationContext,
+          R.string.nanoflow_widget_evidence_share_failed,
+          Toast.LENGTH_LONG,
+        ).show()
         null
       }
       val binding = try {
@@ -60,13 +75,27 @@ class NanoflowWidgetEvidenceShareActivity : ComponentActivity() {
         finish()
         return@launch
       }
+      if (prepared.partial) {
+        Toast.makeText(
+          applicationContext,
+          R.string.nanoflow_widget_evidence_share_partial,
+          Toast.LENGTH_LONG,
+        ).show()
+      }
       try {
         startShare(prepared)
+      } catch (error: CancellationException) {
+        throw error
       } catch (error: Throwable) {
         NanoflowWidgetTelemetry.warn(
           "widget_replay_evidence_share_failed",
-          mapOf("reason" to (error.message ?: error::class.java.simpleName)),
+          mapOf("errorType" to error.javaClass.simpleName),
         )
+        Toast.makeText(
+          applicationContext,
+          R.string.nanoflow_widget_evidence_share_failed,
+          Toast.LENGTH_LONG,
+        ).show()
         NanoflowWidgetReplayEvidenceShareExporter.discard(prepared.file)
       } finally {
         finish()

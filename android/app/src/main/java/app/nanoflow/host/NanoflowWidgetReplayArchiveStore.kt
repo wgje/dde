@@ -65,6 +65,7 @@ internal data class NanoflowWidgetReplayArchiveSummary(
   val generation: String = "",
   val owners: Map<String, NanoflowWidgetReplayArchiveOwnerSummary> = emptyMap(),
   val corruptSegments: List<NanoflowWidgetReplayArchiveCorruptSegment> = emptyList(),
+  val quarantineFingerprint: String = "",
   val state: String = "current",
 )
 
@@ -111,10 +112,17 @@ internal class NanoflowWidgetReplayArchiveStore(
   private val summaryFile = File(root, SUMMARY_FILE_NAME)
   private val summaryStaleFile = File(root, SUMMARY_STALE_FILE_NAME)
   private val generationFile = File(root, GENERATION_FILE_NAME)
+  private val quarantineFingerprintFile = File(root, QUARANTINE_FINGERPRINT_FILE_NAME)
   private val segmentPattern = Regex("^segment-([0-9]{8})\\.json$")
+  private val quarantineSegmentPattern = Regex("^segment-(segment-([0-9]{8})\\.json)-[0-9]+-[0-9a-fA-F]{8}\\.corrupt$")
+  private val quarantineIndexPattern = Regex("^index-(index\\.json)-[0-9]+-[0-9a-fA-F]{8}\\.corrupt$")
+  private val quarantineLegacyPattern = Regex("^legacy-archive-[0-9]+-[0-9a-fA-F]{8}\\.corrupt\\.json$")
+  private val quarantineTempPattern = Regex("^temp-(segment-([0-9]{8})\\.json|index\\.json)\\.tmp-[0-9a-fA-F]{8}-[0-9]+-[0-9a-fA-F]{8}\\.corrupt$")
 
   /** Test seam: proves a snapshot pass loads the index once, not once per page. */
   internal var indexLoadObserverForTest: (() -> Unit)? = null
+  internal var quarantineRenameForTest: ((File, File) -> Boolean)? = null
+  internal var quarantineCopyForTest: ((File, File) -> Unit)? = null
 
   suspend fun appendAll(events: List<NanoflowWidgetReplayEvent>): Int = mutex.withLock {
     withContext(Dispatchers.IO) { appendLocked(events) }
@@ -158,7 +166,7 @@ internal class NanoflowWidgetReplayArchiveStore(
     }
   }
 
-  /** O(owner/generation) sidecar read; never scans segments or rebuilds on this path. */
+  /** O(owner/generation + one fingerprint file); never lists quarantine files, scans segments or reads evidence bytes. */
   suspend fun readSummary(): NanoflowWidgetReplayArchiveSummary = mutex.withLock {
     withContext(Dispatchers.IO) { readSummaryLocked() }
   }
@@ -192,9 +200,11 @@ internal class NanoflowWidgetReplayArchiveStore(
 
     val previousGeneration = generationOf(index)
     val previousSummary = readSummaryFileLocked()
+    val quarantineFingerprint = computeQuarantineFingerprintLocked()
     val incrementalSummary = !summaryStaleFile.isFile &&
       previousSummary != null &&
-      previousSummary.generation == previousGeneration
+      previousSummary.generation == previousGeneration &&
+      previousSummary.quarantineFingerprint == quarantineFingerprint
     // The marker is written before any segment/index change. A crash from here on
     // leaves the sidecar explicitly stale instead of silently missing new evidence.
     runCatching { writeAtomicBytes(summaryStaleFile, byteArrayOf(1)) }
@@ -221,6 +231,7 @@ internal class NanoflowWidgetReplayArchiveStore(
         base.copy(
           generation = generationOf(newIndex),
           owners = owners,
+          quarantineFingerprint = quarantineFingerprint,
           state = if (base.corruptSegments.isEmpty()) "current" else "corrupt",
         ),
       )
@@ -237,14 +248,18 @@ internal class NanoflowWidgetReplayArchiveStore(
     fromCursor: String?,
     consume: suspend (NanoflowWidgetReplayArchiveSnapshotPage) -> Boolean,
   ): NanoflowWidgetReplayArchiveSummary {
-    val index = loadIndexLocked()
+    val index = loadIndexLocked(strictCorruption = false)
     val generation = generationOf(index)
     val pageLimit = pageSize.coerceIn(1, MAX_PAGE_SIZE)
     val owners = HashMap<String, NanoflowWidgetReplayArchiveOwnerSummary>()
-    val corruptSegments = ArrayList<NanoflowWidgetReplayArchiveCorruptSegment>()
+    val corruptSegments = LinkedHashMap<String, NanoflowWidgetReplayArchiveCorruptSegment>()
     var partialReason: String? = null
     var pageEvents = ArrayList<NanoflowWidgetReplayEvent>(pageLimit)
-    var pageCorrupt = ArrayList<NanoflowWidgetReplayArchiveCorruptSegment>()
+    var pageCorrupt = LinkedHashMap<String, NanoflowWidgetReplayArchiveCorruptSegment>()
+    quarantineInventoryLocked().forEach {
+      mergeCorrupt(corruptSegments, it)
+      mergeCorrupt(pageCorrupt, it)
+    }
     var stopped = false
 
     var segmentIndex = 0
@@ -272,12 +287,12 @@ internal class NanoflowWidgetReplayArchiveStore(
       val page = NanoflowWidgetReplayArchiveSnapshotPage(
         events = pageEvents,
         nextCursor = nextCursor,
-        corruptSegments = pageCorrupt,
+        corruptSegments = pageCorrupt.values.toList(),
         generation = generation,
         partialReason = partialReason,
       )
       pageEvents = ArrayList(pageLimit)
-      pageCorrupt = ArrayList()
+      pageCorrupt = LinkedHashMap()
       partialReason = null
       return consume(page)
     }
@@ -286,8 +301,8 @@ internal class NanoflowWidgetReplayArchiveStore(
       val segment = index.segments[segmentIndex]
       val snapshot = readSegmentSnapshotLocked(segment)
       snapshot.corrupt?.let {
-        corruptSegments += it
-        pageCorrupt += it
+        mergeCorrupt(corruptSegments, it)
+        mergeCorrupt(pageCorrupt, it)
       }
       val events = snapshot.events
       val begin = if (segmentIndex == startSegmentIndex) {
@@ -330,13 +345,15 @@ internal class NanoflowWidgetReplayArchiveStore(
     return NanoflowWidgetReplayArchiveSummary(
       generation = generation,
       owners = owners,
-      corruptSegments = corruptSegments,
+      corruptSegments = corruptSegments.values.toList(),
+      quarantineFingerprint = computeQuarantineFingerprintLocked(),
       state = state,
     )
   }
 
   private fun readSummaryLocked(): NanoflowWidgetReplayArchiveSummary {
     val stale = summaryStaleFile.isFile
+    val currentFingerprint = readQuarantineFingerprintLocked()
     val raw = runCatching { summaryFile.takeIf { it.isFile }?.readText() }.getOrNull()
     val decoded = raw?.let {
       runCatching {
@@ -345,9 +362,11 @@ internal class NanoflowWidgetReplayArchiveStore(
     }
     if (decoded == null) {
       return NanoflowWidgetReplayArchiveSummary(
+        quarantineFingerprint = currentFingerprint,
         state = when {
           stale -> "stale"
           raw != null -> "corrupt"
+          currentFingerprint.isNotEmpty() -> "stale"
           else -> "missing"
         },
       )
@@ -356,10 +375,12 @@ internal class NanoflowWidgetReplayArchiveStore(
       generationFile.takeIf { it.isFile }?.readText()?.trim()
     }.getOrNull()
     return decoded.copy(
+      quarantineFingerprint = currentFingerprint,
       state = when {
         stale -> "stale"
         currentGeneration == null -> "stale"
         currentGeneration != decoded.generation -> "stale"
+        decoded.quarantineFingerprint != currentFingerprint -> "stale"
         decoded.state == "current" || decoded.state == "corrupt" -> decoded.state
         else -> "corrupt"
       },
@@ -373,20 +394,145 @@ internal class NanoflowWidgetReplayArchiveStore(
     }.getOrNull()
   }
 
+  private data class QuarantinedEvidenceFile(
+    val file: File,
+    val name: String,
+    val kind: String,
+  )
+
+  private fun quarantinedEvidenceFilesLocked(): List<QuarantinedEvidenceFile> {
+    val canonicalRoot = runCatching { quarantineRoot.canonicalFile }.getOrNull() ?: return emptyList()
+    return quarantineRoot.listFiles()
+      ?.asSequence()
+      ?.filter { it.isFile }
+      ?.mapNotNull { file ->
+        val segmentMatch = quarantineSegmentPattern.matchEntire(file.name)
+        val indexMatch = quarantineIndexPattern.matchEntire(file.name)
+        val legacyMatch = quarantineLegacyPattern.matchEntire(file.name)
+        val tempMatch = quarantineTempPattern.matchEntire(file.name)
+        val entry = when {
+          segmentMatch != null -> {
+            val originalName = segmentMatch.groupValues[1]
+            if (!segmentPattern.matches(originalName)) return@mapNotNull null
+            QuarantinedEvidenceFile(file, originalName, "segment")
+          }
+          indexMatch != null -> QuarantinedEvidenceFile(file, "index.json", "index")
+          legacyMatch != null -> QuarantinedEvidenceFile(file, "legacy-archive", "legacy")
+          tempMatch != null -> {
+            val baseName = tempMatch.groupValues[1]
+            val kind = if (baseName.startsWith("segment-")) "temp-segment" else "temp-index"
+            QuarantinedEvidenceFile(file, "temp:$baseName", kind)
+          }
+          else -> return@mapNotNull null
+        }
+        val canonical = runCatching { file.canonicalFile }.getOrNull() ?: return@mapNotNull null
+        if (!canonical.toPath().startsWith(canonicalRoot.toPath())) return@mapNotNull null
+        entry
+      }
+      ?.sortedBy { it.file.name }
+      ?.toList()
+      .orEmpty()
+  }
+
+  /** O(quarantine files) stats only; never reads evidence bytes. */
+  private fun computeQuarantineFingerprintLocked(): String {
+    val files = quarantinedEvidenceFilesLocked()
+    if (files.isEmpty()) return ""
+    val material = files.joinToString("|") {
+      "${it.file.name}:${runCatching { it.file.length() }.getOrDefault(0L)}:${runCatching { it.file.lastModified() }.getOrDefault(0L)}"
+    }
+    return sha256(material.toByteArray(Charsets.UTF_8))
+  }
+
+  /**
+   * O(1) for readSummary: reads only the cached fingerprint file. If it is
+   * missing, a present quarantine directory is reported as unknown/stale
+   * without listing or hashing its contents.
+   */
+  private fun readQuarantineFingerprintLocked(): String {
+    val cached = runCatching {
+      quarantineFingerprintFile.takeIf { it.isFile }?.readText()?.trim()
+    }.getOrNull()
+    if (cached != null) return cached
+    return if (quarantineRoot.isDirectory) "present-unknown" else ""
+  }
+
+  /** Streaming SHA-256/length; safe for large quarantined evidence. */
+  private fun quarantineDigestLocked(file: File): Pair<Long, String?> = runCatching {
+    val digest = MessageDigest.getInstance("SHA-256")
+    var length = 0L
+    file.inputStream().use { input ->
+      val buffer = ByteArray(64 * 1024)
+      while (true) {
+        val read = input.read(buffer)
+        if (read < 0) break
+        if (read == 0) continue
+        digest.update(buffer, 0, read)
+        length += read
+      }
+    }
+    length to digest.digest().joinToString("") { "%02x".format(it) }
+  }.getOrElse {
+    runCatching { file.length() }.getOrDefault(0L) to null
+  }
+
+  private fun quarantineInventoryLocked(): List<NanoflowWidgetReplayArchiveCorruptSegment> {
+    val merged = LinkedHashMap<String, NanoflowWidgetReplayArchiveCorruptSegment>()
+    for (item in quarantinedEvidenceFilesLocked()) {
+      val (byteLength, sha256Hex) = quarantineDigestLocked(item.file)
+      mergeCorrupt(
+        merged,
+        NanoflowWidgetReplayArchiveCorruptSegment(
+          name = item.name,
+          byteLength = byteLength,
+          sha256Hex = sha256Hex,
+          reason = if (sha256Hex == null) {
+            "quarantined-${item.kind}-unreadable"
+          } else {
+            "quarantined-${item.kind}"
+          },
+          quarantinedRelativePath = runCatching { item.file.relativeTo(root).invariantSeparatorsPath }.getOrNull(),
+        ),
+      )
+    }
+    return merged.values.toList()
+  }
+
+  private fun invalidateQuarantineFingerprintLocked() {
+    runCatching { quarantineFingerprintFile.delete() }
+    runCatching { writeAtomicBytes(summaryStaleFile, byteArrayOf(1)) }
+  }
+
+  private fun mergeCorrupt(
+    target: MutableMap<String, NanoflowWidgetReplayArchiveCorruptSegment>,
+    entry: NanoflowWidgetReplayArchiveCorruptSegment,
+  ) {
+    val key = "${entry.name}|${entry.sha256Hex.orEmpty()}|${entry.byteLength}"
+    val previous = target[key]
+    if (previous == null ||
+      (previous.reason.startsWith("quarantined") && !entry.reason.startsWith("quarantined"))
+    ) {
+      target[key] = entry
+    }
+  }
+
   private fun rebuildSummaryLocked(): NanoflowWidgetReplayArchiveSummary {
-    val index = loadIndexLocked()
+    val index = loadIndexLocked(strictCorruption = false)
     val owners = HashMap<String, NanoflowWidgetReplayArchiveOwnerSummary>()
-    val corruptSegments = ArrayList<NanoflowWidgetReplayArchiveCorruptSegment>()
+    val corruptSegments = LinkedHashMap<String, NanoflowWidgetReplayArchiveCorruptSegment>()
+    quarantineInventoryLocked().forEach { mergeCorrupt(corruptSegments, it) }
     for (segment in index.segments) {
       val snapshot = readSegmentSnapshotLocked(segment)
-      snapshot.corrupt?.let { corruptSegments += it }
+      snapshot.corrupt?.let { mergeCorrupt(corruptSegments, it) }
       snapshot.events.forEach { accumulateOwner(owners, it) }
     }
+    val entries = corruptSegments.values.toList()
     val summary = NanoflowWidgetReplayArchiveSummary(
       generation = generationOf(index),
       owners = owners,
-      corruptSegments = corruptSegments,
-      state = if (corruptSegments.isEmpty()) "current" else "corrupt",
+      corruptSegments = entries,
+      quarantineFingerprint = computeQuarantineFingerprintLocked(),
+      state = if (entries.isEmpty()) "current" else "corrupt",
     )
     tryWriteSummaryLocked(summary)
     return summary
@@ -395,6 +541,7 @@ internal class NanoflowWidgetReplayArchiveStore(
   private fun tryWriteSummaryLocked(summary: NanoflowWidgetReplayArchiveSummary) {
     runCatching {
       writeAtomicBytes(generationFile, summary.generation.toByteArray(Charsets.UTF_8))
+      writeAtomicBytes(quarantineFingerprintFile, summary.quarantineFingerprint.toByteArray(Charsets.UTF_8))
       writeAtomicBytes(
         summaryFile,
         json.encodeToString(NanoflowWidgetReplayArchiveSummary.serializer(), summary)
@@ -486,6 +633,49 @@ internal class NanoflowWidgetReplayArchiveStore(
     return SnapshotSegment(events, null)
   }
 
+  private fun readSegmentFileSnapshotLocked(name: String): SnapshotSegment {
+    val file = File(root, name)
+    val bytes = runCatching { file.readBytes() }.getOrElse { error ->
+      val quarantined = quarantineFileLocked(file, "segment")
+      NanoflowWidgetTelemetry.warn(
+        "widget_replay_archive_segment_quarantined",
+        mapOf("segment" to name, "reason" to "read-failed"),
+        error,
+      )
+      return SnapshotSegment(
+        emptyList(),
+        corruptEntry(
+          name,
+          runCatching { file.length() }.getOrDefault(0L),
+          null,
+          "read-failed",
+          quarantined,
+        ),
+      )
+    }
+    val events = runCatching {
+      json.decodeFromString(eventsSerializer, String(bytes, Charsets.UTF_8))
+    }.getOrElse { error ->
+      val quarantined = quarantineFileLocked(file, "segment")
+      NanoflowWidgetTelemetry.warn(
+        "widget_replay_archive_segment_quarantined",
+        mapOf("segment" to name, "bytes" to bytes.size, "reason" to "decode-failed"),
+        error,
+      )
+      return SnapshotSegment(
+        emptyList(),
+        corruptEntry(
+          name,
+          bytes.size.toLong(),
+          sha256(bytes),
+          "decode-failed",
+          quarantined,
+        ),
+      )
+    }
+    return SnapshotSegment(events, null)
+  }
+
   private fun corruptEntry(
     name: String,
     byteLength: Long,
@@ -498,7 +688,7 @@ internal class NanoflowWidgetReplayArchiveStore(
     sha256Hex = sha256Hex,
     reason = reason,
     quarantinedRelativePath = quarantined
-      ?.let { runCatching { it.relativeTo(root).path }.getOrNull() },
+      ?.let { runCatching { it.relativeTo(root).invariantSeparatorsPath }.getOrNull() },
   )
 
   private data class ParsedCursor(
@@ -590,7 +780,7 @@ internal class NanoflowWidgetReplayArchiveStore(
     return NanoflowWidgetReplayArchivePage(result, if (hasMore) lastReturned else null)
   }
 
-  private fun loadIndexLocked(): NanoflowWidgetReplayArchiveIndex {
+  private fun loadIndexLocked(strictCorruption: Boolean = true): NanoflowWidgetReplayArchiveIndex {
     indexLoadObserverForTest?.invoke()
     recoverTempFilesLocked()
     val directoryNames = segmentFileNamesLocked()
@@ -607,7 +797,7 @@ internal class NanoflowWidgetReplayArchiveStore(
       // Preserve bytes from an unreadable index; segments remain the source of truth.
       runCatching { quarantineFileLocked(indexFile, "index") }
     }
-    val rebuilt = rebuildIndexLocked()
+    val rebuilt = rebuildIndexLocked(strictCorruption)
     writeIndexLocked(rebuilt)
     return rebuilt
   }
@@ -622,16 +812,36 @@ internal class NanoflowWidgetReplayArchiveStore(
     return index.segments.all { File(root, it.name).isFile }
   }
 
-  private fun rebuildIndexLocked(): NanoflowWidgetReplayArchiveIndex {
+  private fun rebuildIndexLocked(strictCorruption: Boolean): NanoflowWidgetReplayArchiveIndex {
     root.mkdirs()
     recoverTempFilesLocked()
     val files = segmentFileNamesLocked()
       .sorted()
       .map { File(root, it) }
-    val segments = files.map { file ->
-      val bytes = readSegmentBytesLocked(file.name)
-      val events = decodeSegmentLocked(file.name, bytes)
-      segmentFor(file.name, events)
+    val segments = ArrayList<NanoflowWidgetReplayArchiveSegment>(files.size)
+    for (file in files) {
+      if (strictCorruption) {
+        val bytes = readSegmentBytesLocked(file.name)
+        val events = decodeSegmentLocked(file.name, bytes)
+        segments += segmentFor(file.name, events)
+        continue
+      }
+      val snapshot = readSegmentFileSnapshotLocked(file.name)
+      if (snapshot.corrupt == null) {
+        segments += segmentFor(file.name, snapshot.events)
+      } else if (file.isFile) {
+        // Quarantine itself can fail. Keep a metadata-only entry so directory
+        // reconciliation does not loop, while snapshot traversal can retry and
+        // report the corrupt source instead of silently dropping it.
+        val bytes = runCatching { file.readBytes() }.getOrElse { ByteArray(0) }
+        segments += NanoflowWidgetReplayArchiveSegment(
+          name = file.name,
+          eventCount = 0,
+          eventIds = emptyList(),
+          byteLength = bytes.size.toLong(),
+          sha256 = sha256(bytes),
+        )
+      }
     }
     return NanoflowWidgetReplayArchiveIndex(segments = segments)
   }
@@ -742,14 +952,30 @@ internal class NanoflowWidgetReplayArchiveStore(
       quarantineRoot,
       "$label-${file.name}-${System.currentTimeMillis()}-${randomSuffix()}.corrupt",
     )
-    if (!file.renameTo(target)) {
-      runCatching { file.copyTo(target, overwrite = false) }
-      // Keep the source when the copy failed; the next rebuild will retry.
-      if (target.isFile) runCatching { file.delete() }
+    val renamed = quarantineRenameForTest?.invoke(file, target) ?: file.renameTo(target)
+    if (!renamed) {
+      // A rename failure falls back to copy, but a partial target must never
+      // justify deleting the only complete source bytes. Verify source stability
+      // and the full target digest before removing the source.
+      val sourceBefore = quarantineDigestLocked(file)
+      val copySucceeded = runCatching {
+        val injected = quarantineCopyForTest
+        if (injected != null) injected(file, target) else file.copyTo(target, overwrite = false)
+      }.isSuccess
+      val sourceAfter = quarantineDigestLocked(file)
+      val targetDigest = if (copySucceeded) quarantineDigestLocked(target) else null
+      val completeCopy = copySucceeded &&
+        sourceBefore.second != null &&
+        sourceBefore == sourceAfter &&
+        targetDigest == sourceBefore
+      if (completeCopy) {
+        runCatching { file.delete() }
+      } else {
+        // Drop an incomplete target; the source remains the authoritative bytes.
+        runCatching { target.delete() }
+      }
     }
-    if (label == "segment" || label == "index") {
-      runCatching { writeAtomicBytes(summaryStaleFile, byteArrayOf(1)) }
-    }
+    if (label == "segment" || label == "index" || label == "temp") invalidateQuarantineFingerprintLocked()
     return target.takeIf { it.isFile }
   }
 
@@ -760,6 +986,7 @@ internal class NanoflowWidgetReplayArchiveStore(
       "$label-${System.currentTimeMillis()}-${randomSuffix()}.corrupt.json",
     )
     writeAtomicBytes(target, bytes)
+    invalidateQuarantineFingerprintLocked()
     return target
   }
 
@@ -835,6 +1062,7 @@ internal class NanoflowWidgetReplayArchiveStore(
     const val SUMMARY_FILE_NAME = "summary.json"
     const val SUMMARY_STALE_FILE_NAME = "summary.stale"
     const val GENERATION_FILE_NAME = "generation.txt"
+    const val QUARANTINE_FINGERPRINT_FILE_NAME = "quarantine.fingerprint"
     const val QUARANTINE_DIRECTORY_NAME = "quarantine"
     const val SEGMENT_EVENT_LIMIT = 256
     const val MAX_PAGE_SIZE = 200
