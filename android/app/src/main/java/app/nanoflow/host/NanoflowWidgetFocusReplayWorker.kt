@@ -27,11 +27,12 @@ class NanoflowWidgetFocusReplayWorker(
     val bindingGeneration = inputData.getInt(BINDING_GENERATION_KEY, 0)
     if (bindingGeneration < 1) return Result.failure()
     return try {
-      val outcome = NanoflowWidgetDurableReplayCoordinator.recoverFocusBatch(
-        applicationContext,
-        ownerDeviceId,
-        bindingGeneration,
-      )
+      val outcome = batchRunnerForTest?.invoke(applicationContext, ownerDeviceId, bindingGeneration)
+        ?: NanoflowWidgetDurableReplayCoordinator.recoverFocusBatch(
+          applicationContext,
+          ownerDeviceId,
+          bindingGeneration,
+        )
       NanoflowWidgetReplayEvidenceExporter.exportAfterWork(applicationContext)
       when {
         outcome.retryRequired -> Result.retry()
@@ -68,6 +69,7 @@ class NanoflowWidgetFocusReplayWorker(
     /** Renew only current-owner Focus work after process death or a missed enqueue. */
     internal var storeFactoryForTest: ((Context) -> NanoflowWidgetStore)? = null
     internal var continuationEnqueuerForTest: (suspend (Context, String, Int) -> Unit)? = null
+    internal var batchRunnerForTest: (suspend (Context, String, Int) -> NanoflowWidgetFocusReplayBatchResult)? = null
 
     /** Await enqueue persistence so an async WorkManager rejection becomes retry, not lost work. */
     internal suspend fun enqueueContinuation(

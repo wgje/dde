@@ -1,12 +1,16 @@
 package app.nanoflow.host
 
 import android.content.Context
+import android.content.Intent
 import android.content.SharedPreferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.work.ListenableWorker
 import androidx.work.Configuration
 import androidx.work.NetworkType
 import androidx.work.WorkInfo
+import androidx.work.workDataOf
 import androidx.work.WorkManager
+import androidx.work.testing.TestListenableWorkerBuilder
 import androidx.work.testing.SynchronousExecutor
 import androidx.work.testing.WorkManagerTestInitHelper
 import androidx.datastore.preferences.core.edit
@@ -14,7 +18,11 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -801,6 +809,144 @@ class NanoflowWidgetDurableReplayTest {
         NanoflowWidgetFocusReplayWorker.enqueueContinuation(context, "device-async-failure", 1),
       )
     } finally {
+      NanoflowWidgetFocusReplayWorker.continuationEnqueuerForTest = null
+    }
+  }
+
+  @Test
+  fun `gate action finishes promptly while a focus batch holds the replay lock`() = runBlocking {
+    withBoundStore("device-gate-lock", 33, 14_033) { context, store, _, appWidgetId ->
+      NanoflowWidgetDurableReplayCoordinator.storeFactoryForTest = { store }
+      val lockHeld = CompletableDeferred<Unit>()
+      val release = CompletableDeferred<Unit>()
+      val holder = launch(Dispatchers.Default) {
+        NanoflowWidgetDurableReplayCoordinator.withReplayMutexForTest {
+          lockHeld.complete(Unit)
+          release.await()
+        }
+      }
+      try {
+        lockHeld.await()
+        val intent = Intent(context, NanoflowWidgetReceiver::class.java).apply {
+          action = NanoflowWidgetReceiver.ACTION_CLICK_ITEM
+          putExtra(NanoflowWidgetReceiver.EXTRA_APP_WIDGET_ID, appWidgetId)
+          putExtra(NanoflowWidgetReceiver.EXTRA_ITEM_TYPE, NanoflowWidgetActionFactory.ITEM_TYPE_GATE_ACTION)
+          putExtra(NanoflowWidgetActionFactory.EXTRA_GATE_ACTION, NanoflowWidgetActionFactory.GATE_ACTION_READ)
+          putExtra(NanoflowWidgetReceiver.EXTRA_GATE_ENTRY_ID, "entry-$appWidgetId")
+        }
+        withTimeout(4_000) {
+          NanoflowWidgetDurableReplayCoordinator.submitGateAction(context, appWidgetId, intent)
+        }
+        assertTrue(
+          store.readDurableReplayEvents().any {
+            it.kind == "gate-action" && it.entryId == "entry-$appWidgetId" && it.status == "pending"
+          },
+        )
+      } finally {
+        release.complete(Unit)
+        holder.join()
+        NanoflowWidgetDurableReplayCoordinator.storeFactoryForTest = null
+      }
+    }
+  }
+
+  @Test
+  fun `gate navigation finishes promptly while a focus batch holds the replay lock`() = runBlocking {
+    withBoundStore("device-nav-lock", 34, 14_034) { context, store, _, appWidgetId ->
+      NanoflowWidgetDurableReplayCoordinator.storeFactoryForTest = { store }
+      val lockHeld = CompletableDeferred<Unit>()
+      val release = CompletableDeferred<Unit>()
+      val finished = CompletableDeferred<Unit>()
+      val holder = launch(Dispatchers.Default) {
+        NanoflowWidgetDurableReplayCoordinator.withReplayMutexForTest {
+          lockHeld.complete(Unit)
+          release.await()
+        }
+      }
+      try {
+        lockHeld.await()
+        withTimeout(4_000) {
+          NanoflowWidgetDurableReplayCoordinator.submitGateNavigation(context, appWidgetId, 1) {
+            finished.complete(Unit)
+          }
+        }
+        assertTrue(finished.isCompleted)
+        assertTrue(store.readDurableReplayEvents().any { it.kind == "gate-navigation" })
+      } finally {
+        release.complete(Unit)
+        holder.join()
+        NanoflowWidgetDurableReplayCoordinator.storeFactoryForTest = null
+      }
+    }
+  }
+
+  @Test
+  fun `background focus batch rejects local-only wait without opening the menu`() = runBlocking {
+    withBoundStore("device-wait-local", 44, 14_044) { context, store, _, appWidgetId ->
+      NanoflowWidgetDurableReplayCoordinator.storeFactoryForTest = { store }
+      val instanceId = requireNotNull(store.readInstanceId(appWidgetId))
+      val wait = focusActionEvent(
+        eventId = "legacy-wait",
+        operationId = "operation-legacy-wait",
+        appWidgetId = appWidgetId,
+        focusAction = NanoflowWidgetActionFactory.FOCUS_ACTION_WAIT,
+        taskId = null,
+        waitMinutes = 1,
+        ownerDeviceId = "device-wait-local",
+        bindingGeneration = 44,
+        appWidgetInstanceId = instanceId,
+      )
+      store.persistDurableReplayEvent(wait)
+      var hookCalls = 0
+      NanoflowWidgetDurableReplayCoordinator.focusReplayHookForTest = { hookCalls += 1 }
+      try {
+        val result = NanoflowWidgetDurableReplayCoordinator.recoverFocusBatch(context, "device-wait-local", 44)
+        assertEquals(0, hookCalls)
+        assertEquals("rejected", store.readDurableReplayEvents().single { it.eventId == wait.eventId }.status)
+        assertFalse(result.remaining)
+      } finally {
+        NanoflowWidgetDurableReplayCoordinator.focusReplayHookForTest = null
+        NanoflowWidgetDurableReplayCoordinator.storeFactoryForTest = null
+      }
+    }
+  }
+
+  @Test
+  fun `focus continuation executes a second worker pass after remaining work`() = runBlocking {
+    val context = RuntimeEnvironment.getApplication()
+    var runs = 0
+    var continuationCalls = 0
+    NanoflowWidgetFocusReplayWorker.batchRunnerForTest = { _, _, _ ->
+      runs += 1
+      if (runs == 1) {
+        NanoflowWidgetFocusReplayBatchResult(retryRequired = false, remaining = true)
+      } else {
+        NanoflowWidgetFocusReplayBatchResult(retryRequired = false, remaining = false)
+      }
+    }
+    NanoflowWidgetFocusReplayWorker.continuationEnqueuerForTest = { _, _, _ ->
+      continuationCalls += 1
+    }
+    try {
+      val input = workDataOf(
+        "ownerDeviceId" to "device-continuation-exec",
+        "bindingGeneration" to 91,
+      )
+      val first = TestListenableWorkerBuilder<NanoflowWidgetFocusReplayWorker>(context)
+        .setInputData(input)
+        .build()
+      assertTrue(first.doWork() is ListenableWorker.Result.Success)
+      assertEquals(1, continuationCalls)
+
+      // The continuation is a real second worker pass, not a policy flag.
+      val second = TestListenableWorkerBuilder<NanoflowWidgetFocusReplayWorker>(context)
+        .setInputData(input)
+        .build()
+      assertTrue(second.doWork() is ListenableWorker.Result.Success)
+      assertEquals(2, runs)
+      assertEquals(1, continuationCalls)
+    } finally {
+      NanoflowWidgetFocusReplayWorker.batchRunnerForTest = null
       NanoflowWidgetFocusReplayWorker.continuationEnqueuerForTest = null
     }
   }
