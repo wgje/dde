@@ -92,6 +92,7 @@ body {
   font-size: 11px;
   letter-spacing: 0.06em;
 }
+.recovery-evidence__badge[hidden] { display: none; }
 .recovery-evidence__metrics {
   display: grid;
   gap: 0;
