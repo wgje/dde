@@ -370,4 +370,6 @@ Field-level contract: [contracts/legacy-retry-device-evidence.md](contracts/lega
 
 The retry runner captures the owner/session/epoch at the start of each queue slice and carries that immutable fence through the awaited remote operation, success or terminal settlement, and durable finalization. An owner change during replay, including an A to B to A ABA that restores the same item ID and fingerprint, invalidates the slice. The runner reports zero remote successes for that stale slice and does not remove or rewrite the new owner queue row.
 
+When the stale result is a failed remote attempt, the old owner hidden row remains isolated and its retry evidence may be durably incremented; this does not count as a remote success and never mutates a current-owner row.
+
 Restore stage identity for schema v4 includes the raw `legacyReviewArchiveLocalStorageValue` bytes. Decode validates the archive against the pre-image `ownerUserId` before apply; malformed envelopes and explicit foreign-owner claims fail closed. Apply and rollback read-back detect archive-only byte drift and preserve the original bytes.
