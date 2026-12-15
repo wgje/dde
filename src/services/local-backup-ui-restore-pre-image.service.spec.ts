@@ -167,10 +167,12 @@ describe('captureLocalBackupUiRestorePreImage', () => {
       localStorage: '[{"id":"action-1"}]',
     });
     expect(preImage.retryQueue).toEqual({
-      schemaVersion: 3,
+      schemaVersion: 4,
       indexedDb: [{ id: 'retry-1' }],
       localStorage: '{"version":1,"items":[]}',
       legacyReviewLocalStorageValue: null,
+      legacyReviewArchiveLocalStorageValue: null,
+      legacyReviewDeviceArchiveLocalStorageValue: null,
       restoredItems: [RETRY_QUEUE_RESTORE_ITEM],
     });
     expect(preImage.deadLetters).toEqual({
