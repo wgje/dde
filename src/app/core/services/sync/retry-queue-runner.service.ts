@@ -57,6 +57,10 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
     const session = this.ownerSessionsByRuntime.get(runtime) ?? this.captureOwnerSession();
     this.ownerSessionsByRuntime.set(runtime, session); return session;
   }
+  private preserveStaleFailureEvidence(runtime: RetryQueueSliceRuntime, item: RetryQueueItem): void {
+    const session = this.ownerSessionFor(runtime); if (this.isOwnerSessionCurrent(session) || this.getCurrentOwnerUserId() === session.ownerUserId || !this.hiddenQueueItems.includes(item)) return;
+    item.retryCount += 1; this.touchQueueState(); this.saveToStorage();
+  }
   private readonly unknownOutcomeFenceController = new RetryQueueUnknownOutcomeFenceController({
     getCurrentOwnerUserId: () => this.getCurrentOwnerUserId(),
     getQueue: () => this.queue,
@@ -281,16 +285,10 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
     return (await this.acquireSyncWriterLease()) ?? undefined;
   }
   protected notifyQueueSliceSyncStart(runtime: RetryQueueSliceRuntime): void {
-    if (runtime.hasNotifiedSyncStart) {
-      return;
-    }
-    runtime.hasNotifiedSyncStart = true;
-    this.lastDrainCompletedBySuccess = false;
-    try {
-      runtime.operationHandler.onProcessingStateChange(true, this.queue.length);
-    } catch (error) {
-      this.warn('onProcessingStateChange(true) 回调失败', error);
-    }
+    if (runtime.hasNotifiedSyncStart) return;
+    runtime.hasNotifiedSyncStart = true; this.lastDrainCompletedBySuccess = false;
+    try { runtime.operationHandler.onProcessingStateChange(true, this.queue.length); }
+    catch (error) { this.warn('onProcessingStateChange(true) 回调失败', error); }
   }
   protected async getValidQueueSliceItems(runtime: RetryQueueSliceRuntime): Promise<RetryQueueItem[]> {
     return await getValidRetryQueueSliceItems({
@@ -518,7 +516,7 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
         return 'break';
       }
     } catch (error) {
-      if (!this.isOwnerSessionCurrent(this.ownerSessionFor(runtime))) return 'break';
+      if (!this.isOwnerSessionCurrent(this.ownerSessionFor(runtime))) { this.preserveStaleFailureEvidence(runtime, item); return 'break'; }
       const errorResult = await this.handleRetryQueueItemError(runtime, item, error);
       if (errorResult === 'break' || errorResult === 'continue') {
         return errorResult;
@@ -564,7 +562,7 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
     deferredByBrowserSuspension: boolean,
     serverPressure = false,
   ): Promise<RetryQueueItemProcessResult> {
-    if (typeof this.ownerSessionFor === 'function' && !this.isOwnerSessionCurrent(this.ownerSessionFor(runtime))) { runtime.stoppedByBudget = true; return 'break'; }
+    if (typeof this.ownerSessionFor === 'function' && !this.isOwnerSessionCurrent(this.ownerSessionFor(runtime)) && !success) { runtime.stoppedByBudget = true; return 'break'; }
     const retryAttempt = classifyRetryAttempt({
       success,
       retryCount: item.retryCount,
@@ -646,10 +644,7 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
     }
     return result;
   }
-  protected async removeRetryItemsDurably(
-    itemIds: Set<string>,
-    persistNow?: () => Promise<boolean>,
-  ): Promise<boolean> {
+  protected async removeRetryItemsDurably(itemIds: Set<string>, persistNow?: () => Promise<boolean>): Promise<boolean> {
     return this.runnerFinalization.removeItemsDurably(itemIds, persistNow);
   }
   private recordCompletedRetryQueueOperation(item: RetryQueueItem): void {
@@ -672,7 +667,10 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
     const ownerSession = this.ownerSessionFor(runtime);
     const ownerCurrent = this.isOwnerSessionCurrent(ownerSession);
     if (!ownerCurrent) runtime.stoppedByBudget = true;
-    const processedItemRemoval = ownerCurrent ? await this.runnerFinalization.removeProcessedItems(runtime) : { persisted: false, durablyRemovedIds: new Set<string>(), settledRemoteSuccessCount: 0 };
+    const cleanupStaleOldOwnerSuccess = !ownerCurrent && this.getCurrentOwnerUserId() !== ownerSession.ownerUserId
+      && !runtime.hadTerminalRemoval && runtime.successfulReplayCount > 0 && runtime.processedIds.size === runtime.successfulReplayCount
+      && [...runtime.processedIds].every(id => ![...this.queue, ...this.hiddenQueueItems].some(row => row.id === id && this.resolveItemOwnerUserId(row) === this.getCurrentOwnerUserId()));
+    const processedItemRemoval = ownerCurrent || cleanupStaleOldOwnerSuccess ? await this.runnerFinalization.removeProcessedItems(runtime) : { persisted: false, durablyRemovedIds: new Set<string>(), settledRemoteSuccessCount: 0 };
     if (processedItemRemoval.persisted) {
       this.unknownOutcomeFenceController.clearProcessedFences(
         runtime,

@@ -148,4 +148,40 @@ describe('RetryQueueRunnerLayer owner-session ABA fencing', () => {
       );
     });
   });
+
+  it('preserves stale failure evidence on the old owner hidden row without changing a new owner row', async () => {
+    await withRunnerHarness(async harness => {
+      const { service, handler, authServiceMock, initDbSpy, saveToStorageSpy } = harness;
+      initDbSpy.mockResolvedValue(null);
+      saveToStorageSpy.mockImplementation(() => {
+        (service as unknown as { saveToLocalStorage(): void }).saveToLocalStorage();
+        return undefined as unknown as Promise<void>;
+      });
+      service.add('task', 'upsert', createTask('stale-owner-failure'), 'project-stale-owner', 'test-user', undefined, 'task_full_upsert');
+      harness.setOnline(true);
+      const staleItemId = service.getItems()[0]!.id;
+      let rejectPush!: (reason?: unknown) => void;
+      vi.spyOn(handler, 'pushTask').mockImplementationOnce(() => new Promise<boolean>((_resolve, reject) => {
+        rejectPush = reject;
+      }));
+      const processing = service.processQueueSlice({ maxItems: 1, maxDurationMs: 1000 });
+      await vi.waitFor(() => expect(handler.pushTask).toHaveBeenCalledOnce());
+
+      authServiceMock.currentUserId.mockReturnValue('other-user');
+      service.clearCurrentView();
+      service.add('task', 'upsert', createTask('new-owner-visible'), 'project-new-owner', 'other-user', undefined, 'task_full_upsert');
+      const newOwnerItem = service.getItems()[0]!;
+      rejectPush(new Error('network down'));
+      const result = await processing;
+
+      const hidden = (service as unknown as { hiddenQueueItems: RetryQueueItem[] }).hiddenQueueItems;
+      const persisted = JSON.parse(localStorage.getItem('nanoflow.retry-queue') ?? '{}') as { items?: RetryQueueItem[] };
+      expect(result.remoteSuccessCount).toBe(0);
+      expect(result.completed).toBe(false);
+      expect(hidden).toEqual([expect.objectContaining({ id: staleItemId, retryCount: 1 })]);
+      expect(persisted.items?.find(item => item.id === staleItemId)?.retryCount).toBe(1);
+      expect(service.getItems()).toEqual([expect.objectContaining({ id: newOwnerItem.id, retryCount: 0 })]);
+      expect(persisted.items?.find(item => item.id === newOwnerItem.id)?.retryCount).toBe(0);
+    });
+  });
 });
