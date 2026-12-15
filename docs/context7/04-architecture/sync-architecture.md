@@ -1,35 +1,12 @@
----
-title: Sync Architecture
-status: canonical
-audience: ai-agent, maintainer
-last_verified: 2026-12-15
-source_paths:
-  - src/app/core/services/sync/
-  - src/config/sync.config.ts
----
+[eval]:1
+process.stdout.write(require('node:fs').readFileSync(
+                                                     
+Expression expected
 
-# Sync Architecture
+SyntaxError: Unexpected end of input
+    at makeContextifyScript (node:internal/vm:194:14)
+    at compileScript (node:internal/process/execution:388:10)
+    at evalTypeScript (node:internal/process/execution:260:22)
+    at node:internal/main/eval_string:71:3
 
-NanoFlow sync is local-first and durability-first.
-
-```text
-local stores -> IndexedDB -> cloud push -> RetryQueue/isolation
-cloud pull -> mapper -> LWW merge -> stores -> IndexedDB
-```
-
-## Queue completion semantics
-
-A queue pass is not a cloud-sync acknowledgement. The retry runner reports the
-examined count, confirmed remote success count, remaining durable items, and a
-blocked reason. A pass may end because of offline state, a circuit gate,
-writer-lease contention, persistence uncertainty, unknown-outcome
-reconciliation, a suspended browser window, or an unavailable processor.
-Those states stay explainable and exportable; local queue items are retained
-until durable settlement.
-
-Key architecture pages:
-
-- [../sync-offline.md](../sync-offline.md)
-- [../contracts/sync-contract.md](../contracts/sync-contract.md)
-- [../adr/0002-offline-first-lww-sync.md](../adr/0002-offline-first-lww-sync.md)
-
+Node.js v24.11.1

@@ -1,81 +1,12 @@
-import type { BlackBoxEntry } from '../../../../models';
-import type {
-  RetryQueueItem,
-  RetryQueueItemProcessResult,
-  RetryQueueSliceRuntime,
-} from './retry-queue.types';
+[eval]:1
+process.stdout.write(require('node:fs').readFileSync(
+                                                     
+Expression expected
 
-export interface RetryQueueRunnerSuccessControllerOptions {
-  getRefreshedItemDuringProcessing: (item: RetryQueueItem) => RetryQueueItem | null;
-  wasItemRefreshedDuringProcessing: (item: RetryQueueItem) => boolean;
-  buildBlackBoxRetryDataFingerprint: (entry: BlackBoxEntry) => string;
-  recordCompletedOperation: (item: RetryQueueItem) => void;
-  recordCircuitSuccess: () => void;
-  removeItemsDurably: (itemIds: Set<string>) => Promise<boolean>;
-  debug: (message: string, data?: unknown) => void;
-}
+SyntaxError: Unexpected end of input
+    at makeContextifyScript (node:internal/vm:194:14)
+    at compileScript (node:internal/process/execution:388:10)
+    at evalTypeScript (node:internal/process/execution:260:22)
+    at node:internal/main/eval_string:71:3
 
-export class RetryQueueRunnerSuccessController {
-  constructor(private readonly options: RetryQueueRunnerSuccessControllerOptions) {}
-
-  async handleSuccessfulReplay(
-    runtime: RetryQueueSliceRuntime,
-    item: RetryQueueItem,
-  ): Promise<RetryQueueItemProcessResult> {
-    if (item.type === 'project') return await this.handleSuccessfulProjectReplay(runtime, item);
-
-    const refreshedItem = this.options.getRefreshedItemDuringProcessing(item);
-    if (refreshedItem) {
-      if (this.isSameBlackBoxReplay(item, refreshedItem)) {
-        this.recordSuccessfulItem(runtime, item);
-        return 'continue';
-      }
-      this.logRefreshedItem(item);
-      this.options.recordCircuitSuccess();
-      return 'continue';
-    }
-
-    this.recordSuccessfulItem(runtime, item);
-    return 'continue';
-  }
-
-  async handleSuccessfulProjectReplay(
-    runtime: RetryQueueSliceRuntime,
-    item: RetryQueueItem,
-  ): Promise<RetryQueueItemProcessResult> {
-    if (this.options.wasItemRefreshedDuringProcessing(item)) {
-      this.logRefreshedItem(item);
-      this.options.recordCircuitSuccess();
-      return 'continue';
-    }
-
-    this.options.recordCompletedOperation(item);
-    runtime.processedIds.add(item.id);
-    runtime.successfulReplayCount++;
-    this.options.recordCircuitSuccess();
-    return 'continue';
-  }
-
-  private isSameBlackBoxReplay(item: RetryQueueItem, refreshedItem: RetryQueueItem): boolean {
-    return item.type === 'blackbox'
-      && refreshedItem.type === 'blackbox'
-      && this.options.buildBlackBoxRetryDataFingerprint(refreshedItem.data as BlackBoxEntry)
-        === this.options.buildBlackBoxRetryDataFingerprint(item.data as BlackBoxEntry);
-  }
-
-  private recordSuccessfulItem(runtime: RetryQueueSliceRuntime, item: RetryQueueItem): void {
-    this.options.recordCompletedOperation(item);
-    runtime.successfulReplayCount++;
-    runtime.processedIds.add(item.id);
-    this.options.recordCircuitSuccess();
-  }
-
-  private logRefreshedItem(item: RetryQueueItem): void {
-    this.options.debug('重试项处理期间已刷新，保留最新快照等待下一轮回放', {
-      type: item.type,
-      queueItemId: item.id,
-      dataId: item.data.id,
-    });
-  }
-}
-
+Node.js v24.11.1

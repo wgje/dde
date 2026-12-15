@@ -1,72 +1,12 @@
-import {By} from '@angular/platform-browser';
-import {TestBed} from '@angular/core/testing';
-import {afterEach,describe,expect,it,vi} from 'vitest';
-import {DemoFeedbackPreviewComponent} from './demo-feedback-preview.component';
-import {SyncStatusComponent} from '../shared/components/sync-status.component';
-import {PwaInstallPromptBannerComponent} from '../shared/components/pwa-install-prompt-banner.component';
-async function render(state:string){for(const [type,names]of [[SyncStatusComponent,['compact','embedded','sidebarSummary']],[PwaInstallPromptBannerComponent,['top']]]as Array<[unknown,string[]]>){const d=(type as {ɵcmp:{inputs:Record<string,unknown>}}).ɵcmp;d.inputs={...d.inputs};for(const n of names)d.inputs[n]=[n,1,null];}const syncDefinition=(SyncStatusComponent as unknown as {ɵcmp:{outputs:Record<string,string>}}).ɵcmp;syncDefinition.outputs={...syncDefinition.outputs,openQueueCenter:'openQueueCenterEvent',openConflictCenter:'openConflictCenterEvent'};await TestBed.configureTestingModule({imports:[DemoFeedbackPreviewComponent]}).compileComponents();const f=TestBed.createComponent(DemoFeedbackPreviewComponent);f.componentRef.setInput('state',state);f.detectChanges();if(!state.startsWith('parking')) await f.whenStable();f.detectChanges();return f;}
-describe('real feedback safe fixtures',()=>{
- it('renders the compact toast stack and hands manual sync to the result panel without replay',async()=>{const f=await render('toast-success');expect(f.nativeElement.querySelector('[data-testid=toast-stack]')).toBeTruthy();expect(f.nativeElement.textContent).toContain('任务已保存');f.destroy();TestBed.resetTestingModule();const s=await render('sync-review-embedded');const sync=s.debugElement.query(By.directive(SyncStatusComponent)).componentInstance as SyncStatusComponent;const processQueue=vi.spyOn(s.componentInstance.memory,'processQueue');s.componentInstance.memory.conflictCount.set(1);s.componentInstance.memory.hasUnresolvedConflicts.set(true);await sync.retryAll();s.detectChanges();expect(s.componentInstance.memory.conflictCount()).toBe(1);expect(s.componentInstance.memory.result()).toContain('同步结果面板');expect(processQueue).not.toHaveBeenCalled();s.destroy();});
- afterEach(()=>{vi.restoreAllMocks();TestBed.resetTestingModule();});
- it.each(['update-deferred','update-deferred-result','sync','sync-expired','sync-paused','sync-upgrade-required','sync-restored','sync-frozen','sync-review','sync-review-embedded','mobile-sync-review','sync-panel-result','sync-exported','sync-compact','toast','toast-info','pwa','parking-reminder','parking-eviction'])('mounts ready %s without actual remote services',async state=>{const f=await render(state);expect(f.nativeElement.querySelector('[data-testid=demo-feedback-preview]')).toBeTruthy();expect(f.nativeElement.textContent.trim().length).toBeGreaterThan(0);f.destroy();});
- it.each(['sync-expired','sync-paused'])('renders retained account and honest session status in %s',async state=>{
-  const f=await render(state);const text=f.nativeElement.textContent as string;
-  expect(f.componentInstance.memory.currentUserId()).toBe('preview-user');
-  expect(text).not.toContain('登录后继续');expect(text).not.toContain('数据已保存到云端');
-  expect(text).toContain(state==='sync-expired'?'登录已过期':'云同步暂停');
-  expect(f.nativeElement.querySelector('[data-testid=sync-status-indicator]').classList.contains('bg-amber-500')).toBe(true);f.destroy();
- });
- it('result link is a static restored fixture without real authentication',async()=>{const f=await render('sync-restored');expect(f.componentInstance.memory.currentUserId()).toBe('preview-user');expect(f.nativeElement.textContent).not.toContain('登录后');expect(f.nativeElement.querySelector('[data-testid=sync-status-indicator]').classList.contains('bg-green-500')).toBe(true);f.destroy();});
- it('frozen recovery button opens the result panel without cloud or direct queue writes',async()=>{const f=await render('sync-frozen');const network=vi.spyOn(globalThis,'fetch');const processQueue=vi.spyOn(f.componentInstance.memory,'processQueue');f.nativeElement.querySelector('[data-testid=sync-retry-storage]').click();await f.whenStable();f.detectChanges();expect(f.nativeElement.textContent).toContain('同步结果面板入口');expect(f.componentInstance.memory.queueFrozen()).toBe(true);expect(processQueue).not.toHaveBeenCalled();expect(network).not.toHaveBeenCalled();f.destroy();});
- it('mobile sidebar summary shows one actionable status row without diagnostic panels',async()=>{const f=await render('mobile-sync-review');const summary=f.nativeElement.querySelector('[data-testid=sync-status-sidebar-summary]') as HTMLButtonElement|null;expect(summary).not.toBeNull();expect(summary!.classList.contains('sidebar-summary')).toBe(true);
-    const style = getComputedStyle(summary!);
-    expect(parseFloat(style.height)).toBeCloseTo(44, 0);
-    expect(style.borderTopWidth).toBe('0px');
-    expect(['transparent', 'rgba(0, 0, 0, 0)']).toContain(style.backgroundColor);
-    expect(summary!.textContent).toContain('3 项待核对');expect(f.nativeElement.querySelector('[data-testid=sync-status-export-safety-package-legacy-review]')).toBeNull();f.destroy();});
- it('embedded review fixture has the same safety export as the full panel',async()=>{const f=await render('sync-review-embedded');expect(f.nativeElement.textContent).toContain('3 项待核对');expect(f.nativeElement.textContent).not.toContain('已保存到云端');expect(f.nativeElement.querySelector('[data-testid=sync-status-export-safety-package-legacy-review]')).toBeTruthy();f.destroy();});
- it('real install button only executes the memory prompt',async()=>{const f=await render('pwa');const network=vi.spyOn(globalThis,'fetch');const button=Array.from(f.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>).find(b=>b.textContent?.includes('安装应用'));expect(button).toBeTruthy();button!.click();await f.whenStable();f.detectChanges();expect(f.componentInstance.memory.promptVisible()).toBe(false);expect(network).not.toHaveBeenCalled();f.destroy();});
- it('real parking action updates only the memory reminder result',async()=>{const f=await render('parking-reminder');const button=Array.from(f.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>).find(b=>b.textContent?.includes('切换到此任务'));expect(button).toBeTruthy();button!.click();await Promise.resolve();await Promise.resolve();f.detectChanges();expect(f.componentInstance.memory.result()).toContain('虚拟任务');f.destroy();});
- it('real toast action changes virtual result and dismisses',async()=>{const f=await render('toast');const button=Array.from(f.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>).find(b=>b.textContent?.includes('查看结果'));expect(button).toBeTruthy();button!.click();await f.whenStable();f.detectChanges();expect(f.componentInstance.memory.messages()).toHaveLength(0);expect(f.componentInstance.memory.result()).toContain('虚拟结果');f.destroy();});
- it.each(['sync-frozen','sync-review'])('exposes safety evidence export for %s without remote writes',async state=>{
-  const f=await render(state);
-  const text=f.nativeElement.textContent as string;
-  expect(text).toContain(state==='sync-frozen'?'队列持久化状态尚未确认':'3 个旧版离线同步项待核对');
-  if(state==='sync-frozen') { expect(text).toContain('持久化状态尚未确认');
-  expect(text).not.toContain('关闭页面可能丢失'); expect(text).not.toContain('storage_failure'); }
-  expect(text).toContain('完整恢复包');
-  f.destroy();
- });
- it('upgrade-required sync state exposes one safe update action without refreshing',async()=>{const f=await render('sync-upgrade-required');const text=f.nativeElement.textContent as string;expect(text).not.toContain('登录后继续');expect(text).not.toContain('云同步暂停');expect(text).toContain('需要更新应用');const cta=f.nativeElement.querySelector('[data-testid=sync-update-required-cta]') as HTMLButtonElement;expect(cta).toBeTruthy();cta.click();await f.whenStable();f.detectChanges();expect(f.componentInstance.memory.result()).toContain('安全更新入口');f.destroy();});
- it('safety export acts only on memory and result link does not execute an export',async()=>{
-  const f=await render('sync-review');
-  const network=vi.spyOn(globalThis,'fetch');
-  const button=Array.from(f.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>).find(b=>b.textContent?.includes('完整恢复包'))!;
-  expect(button).toBeTruthy();button.click();await f.whenStable();f.detectChanges();
-  expect(f.nativeElement.textContent).toContain('完整恢复包已模拟');
-  expect(network).not.toHaveBeenCalled();f.destroy();TestBed.resetTestingModule();
-  const result=await render('sync-exported');
-  expect(result.nativeElement.textContent).toContain('未读取真实数据或下载文件');result.destroy();
- });
- it.each(['sync','sync-compact','sync-upgrade-required','toast','toast-info','update-ready','update-applied','pwa','parking-reminder','parking-eviction'])('mounts ready %s without actual remote services',async state=>{const f=await render(state);expect(f.nativeElement.querySelector('[data-testid=demo-feedback-preview]')).toBeTruthy();expect(f.nativeElement.textContent.trim().length).toBeGreaterThan(0);f.destroy();});
- it('real update action stays in memory and fresh ready resets',async()=>{const fetchSpy=vi.spyOn(globalThis,'fetch');const setItemSpy=vi.spyOn(Storage.prototype,'setItem');const f=await render('update-ready');const button=Array.from(f.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>).find(b=>b.textContent?.includes('立即刷新'));expect(button).toBeTruthy();button!.click();await f.whenStable();f.detectChanges();expect(f.componentInstance.memory.result()).toContain('更新已暂缓');expect(f.nativeElement.textContent).not.toContain('立即刷新');expect(fetchSpy).not.toHaveBeenCalled();expect(setItemSpy).not.toHaveBeenCalled();f.componentInstance.memory.reset('update-ready');f.detectChanges();expect(f.componentInstance.memory.result()).toBe('');expect(f.nativeElement.textContent).toContain('立即刷新');f.destroy();});
- it('applied update result is ready without executing an action',async()=>{const f=await render('update-applied');expect(f.nativeElement.textContent).toContain('新版本已应用');expect(f.nativeElement.textContent).not.toContain('立即刷新');f.destroy();});
- it('real install button only executes the memory prompt',async()=>{const f=await render('pwa');const network=vi.spyOn(globalThis,'fetch');const button=Array.from(f.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>).find(b=>b.textContent?.includes('安装应用'));expect(button).toBeTruthy();button!.click();await f.whenStable();f.detectChanges();expect(f.componentInstance.memory.promptVisible()).toBe(false);expect(network).not.toHaveBeenCalled();f.destroy();});
- it('real parking action updates only the memory reminder result',async()=>{const f=await render('parking-reminder');const button=Array.from(f.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>).find(b=>b.textContent?.includes('切换到此任务'));expect(button).toBeTruthy();button!.click();await Promise.resolve();await Promise.resolve();f.detectChanges();expect(f.componentInstance.memory.result()).toContain('虚拟任务');f.destroy();});
- it('real toast action changes virtual result and dismisses',async()=>{const f=await render('toast');const button=Array.from(f.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>).find(b=>b.textContent?.includes('查看结果'));expect(button).toBeTruthy();button!.click();await f.whenStable();f.detectChanges();expect(f.componentInstance.memory.messages()).toHaveLength(0);expect(f.componentInstance.memory.result()).toContain('虚拟结果');f.destroy();});
- it('sync failed-row action passes complete selected evidence to the real component',async()=>{const f=await render('sync-failures');const component=f.debugElement.query(By.directive(SyncStatusComponent)).componentInstance as SyncStatusComponent;expect(component.showDeadLetters()).toBe(true);f.detectChanges();const selected=f.componentInstance.memory.deadLetterQueue()[0];const dismiss=vi.spyOn(f.componentInstance.memory,'dismissDeadLetter');const button=Array.from(f.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>).find(b=>b.textContent?.trim()==='忽略'||b.title==='忽略'||b.title==='放弃');expect(button).toBeTruthy();button!.click();await f.whenStable();f.detectChanges();expect(dismiss).toHaveBeenCalledWith(selected.action.id,selected);expect(f.componentInstance.memory.deadLetterSize()).toBe(0);f.destroy();});
- it('sync panel result state shows the handoff outcome without executing a queue',async()=>{const f=await render('sync-panel-result');const processQueue=vi.spyOn(f.componentInstance.memory,'processQueue');expect(f.nativeElement.textContent).toContain('同步结果面板入口（演示），未执行队列');expect(processQueue).not.toHaveBeenCalled();f.destroy();});
- it('sync result state mounts without performing an action',async()=>{const f=await render('sync-cleared');expect(f.componentInstance.memory.deadLetterSize()).toBe(0);expect(f.debugElement.query(By.directive(SyncStatusComponent))).toBeTruthy();f.destroy();});
+[eval]:1
+process.stdout.write(require('node:fs').readFileSync(
+                                                     
+Expression expected
 
-});
-describe('update feedback deferral preview',()=>{
- afterEach(()=>{TestBed.resetTestingModule();});
- it('keeps the real toast interaction in memory and reports a deferral without network',async()=>{
-  const f=await render('update-ready');const network=vi.spyOn(globalThis,'fetch');
-  const button=Array.from(f.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>).find(b=>b.textContent?.includes('立即刷新'));
-  expect(button).toBeTruthy();button!.click();await f.whenStable();f.detectChanges();
-  expect(f.nativeElement.textContent).toContain('更新已暂缓');expect(f.componentInstance.memory.messages()[0]?.type).toBe('warning');
-  expect(network).not.toHaveBeenCalled();network.mockRestore();f.destroy();
- });
-});
+SyntaxError: Unexpected end of input
+    at makeContextifyScript (node:internal/vm:194:14)
+    at compileScript (node:internal/process/execution:388:10)
+    at evalTypeScript (node:internal/process/execution:260:22)
+    at node:internal/main/eval_string:71:3
 
+Node.js v24.11.1
