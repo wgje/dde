@@ -52,6 +52,21 @@ assert_header_match() {
   fi
 }
 
+assert_header_exact() {
+  local path="$1" pattern="$2" conflict_pattern="$3" desc="$4"
+  local headers filtered
+  headers="$(fetch_headers "$path" || true)"
+  filtered="$(printf '%s\n' "$headers" | tr -d '\r')"
+  if grep -qiE "$pattern" <<< "$filtered" \
+    && ! grep -qiE "$conflict_pattern" <<< "$filtered"; then
+    pass "$path $desc"
+  else
+    fail "$path $desc - expected exact pattern: $pattern; conflicting pattern: $conflict_pattern"
+    echo "    --- headers ---"
+    printf '%s\n' "$filtered" | sed 's/^/    /'
+  fi
+}
+
 assert_header_absent() {
   local path="$1" pattern="$2" desc="$3"
   local headers
@@ -163,7 +178,7 @@ assert_status "/manifest.webmanifest" "200"
 assert_header_absent "/manifest.webmanifest" "Cache-Control: *.*immutable" "manifest is not immutable"
 
 assert_header_match "/" "X-Content-Type-Options: *nosniff" "has X-Content-Type-Options"
-assert_header_match "/" "X-Frame-Options: *SAMEORIGIN" "has X-Frame-Options"
+assert_header_exact "/" "^X-Frame-Options: *DENY *$" "^X-Frame-Options:.*SAMEORIGIN" "has exact X-Frame-Options DENY without SAMEORIGIN conflict"
 assert_header_match "/" "Referrer-Policy: *strict-origin-when-cross-origin" "has Referrer-Policy"
 
 # 负向：缺失静态资源不应被自定义 _redirects 包装成 HTML 200。

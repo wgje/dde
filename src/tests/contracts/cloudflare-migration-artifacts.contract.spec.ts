@@ -23,6 +23,50 @@ const extractWorkflowStep = (workflow: string, stepName: string): string => {
   return workflow.slice(start, nextStep < 0 ? undefined : nextStep);
 };
 
+interface HeaderExactAssertion {
+  path: string;
+  allowedPattern: string;
+  forbiddenPattern: string;
+  description: string;
+}
+
+const extractHeaderRuleValues = (
+  headersText: string,
+  rulePattern: string,
+  headerName: string,
+): string[] => {
+  const lines = headersText.replace(/\r\n/g, '\n').split('\n');
+  const start = lines.indexOf(rulePattern);
+  if (start < 0) return [];
+
+  const values: string[] = [];
+  for (let index = start + 1; index < lines.length; index++) {
+    const line = lines[index] ?? '';
+    if (!/^[ \t]/.test(line)) break;
+    const match = line.match(/^[ \t]+([^:]+):[ \t]*(.*?)[ \t]*$/);
+    if (match && match[1]?.toLowerCase() === headerName.toLowerCase()) {
+      values.push(match[2] ?? '');
+    }
+  }
+  return values;
+};
+
+const extractHeaderExactAssertion = (smoke: string): HeaderExactAssertion | null => {
+  const match = smoke.match(
+    /^\s*assert_header_exact\s+"([^"]+)"\s+"([^"]+)"\s+"([^"]+)"\s+"([^"]+)"\s*$/m,
+  );
+  if (!match) return null;
+  return {
+    path: match[1] ?? '',
+    allowedPattern: match[2] ?? '',
+    forbiddenPattern: match[3] ?? '',
+    description: match[4] ?? '',
+  };
+};
+
+const headerLineMatches = (pattern: string, lines: string[]): boolean =>
+  lines.some((line) => new RegExp(pattern, 'i').test(line));
+
 const readAllMigrations = (): string =>
   fs.readdirSync(path.join(root, 'supabase', 'migrations'))
     .filter((file) => file.endsWith('.sql'))
@@ -372,6 +416,33 @@ describe('Cloudflare migration artifact contracts', () => {
     expect(wildcardBlock).not.toMatch(/Cache-Control:/i);
     expect(guard).toContain('Cloudflare Pages serves the app shell at /');
     expect(guard).toContain('suppresses automatic Link/modulepreload headers');
+  });
+
+  it('keeps header smoke strictly aligned with the declared DENY framing policy', () => {
+    const headers = read('public/_headers');
+    const smoke = read('scripts/smoke/cloudflare-header-smoke.sh');
+    const declaredXFrameOptions = extractHeaderRuleValues(headers, '/*', 'X-Frame-Options')[0] ?? '';
+    const assertion = extractHeaderExactAssertion(smoke);
+
+    expect(declaredXFrameOptions).toBe('DENY');
+    expect(headers).not.toContain('SAMEORIGIN');
+    expect(assertion).not.toBeNull();
+    if (!assertion) return;
+
+    expect(assertion.path).toBe('/');
+    expect(assertion.description).toContain('X-Frame-Options');
+    expect(assertion.allowedPattern).toContain(declaredXFrameOptions);
+
+    const smokePasses = (lines: string[]): boolean =>
+      headerLineMatches(assertion.allowedPattern, lines)
+      && !headerLineMatches(assertion.forbiddenPattern, lines);
+
+    expect(smokePasses([`X-Frame-Options: ${declaredXFrameOptions}`])).toBe(true);
+    expect(smokePasses([])).toBe(false);
+    expect(smokePasses(['X-Frame-Options: DENY-extra'])).toBe(false);
+    expect(smokePasses(['X-Frame-Options: DENY, SAMEORIGIN'])).toBe(false);
+    expect(smokePasses(['X-Frame-Options: DENY', 'X-Frame-Options: SAMEORIGIN'])).toBe(false);
+    expect(smokePasses(['X-Frame-Options: sameorigin'])).toBe(false);
   });
 
   it('header smoke follows clean URL redirects and checks the final launch response', () => {
