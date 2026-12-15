@@ -1,12 +1,190 @@
-[eval]:1
-process.stdout.write(require('node:fs').readFileSync(
-                                                     
-Expression expected
+import type { DeadLetterItem } from '../../services/action-queue.types';
+import { ChangeDetectionStrategy, Component, Injectable, inject, Input, signal, computed, ViewChild, type AfterViewInit } from '@angular/core';
+import type { ParkingNotice } from '../../models';
 
-SyntaxError: Unexpected end of input
-    at makeContextifyScript (node:internal/vm:194:14)
-    at compileScript (node:internal/process/execution:388:10)
-    at evalTypeScript (node:internal/process/execution:260:22)
-    at node:internal/main/eval_string:71:3
+import { SyncStatusComponent } from '../shared/components/sync-status.component';
+import { ToastContainerComponent } from '../shared/components/toast-container.component';
+import { PwaInstallPromptBannerComponent } from '../shared/components/pwa-install-prompt-banner.component';
+import { ParkingNoticeComponent } from '../features/parking/parking-notice.component';
+import { ActionQueueService } from '../../services/action-queue.service';
+import { SyncStateService } from '../core/services/sync/sync-state.service';
+import { SyncCoordinatorService } from '../../services/sync-coordinator.service';
+import { ProjectStateService } from '../../services/project-state.service';
+import { AuthService } from '../../services/auth.service';
+import { ConflictStorageService } from '../../services/conflict-storage.service';
+import { RetryQueueService } from '../core/services/sync/retry-queue.service';
+import { ToastService, type ToastMessage } from '../../services/toast.service';
+import { LoggerService } from '../../services/logger.service';
+import { UiStateService } from '../../services/ui-state.service';
+import { PwaInstallPromptService } from '../../services/pwa-install-prompt.service';
+import { ParkingService } from '../../services/parking.service';
+import { SimpleReminderService } from '../../services/simple-reminder.service';
+import { DisasterBackupService } from '../../services/disaster-backup.service';
+import { GateService } from '../../services/gate.service';
+import { AppLifecycleReloadCoordinator } from '../../services/app-lifecycle-reload.coordinator';
+@Injectable()
+export class DemoFeedbackMemory {
+  readonly messages = signal<ToastMessage[]>([]);
+  readonly hasMessages = computed(() => this.messages().length > 0);
+  readonly isMobile = signal(false);
+  readonly result = signal('');
+  readonly promptVisible = signal(true);
+  readonly activeNotice = signal<ParkingNotice | null>(null);
+  readonly pendingNotices = signal<ParkingNotice[]>([]);
+  readonly isActive = signal(false);
+  readonly accountId = signal<string | null>(null);
+  readonly syncState = signal({
+    isOnline: true, isSyncing: false, syncError: null, backgroundSyncNotice: null,
+    cloudSyncPausedReason: null as 'no-session' | 'refresh-failed' | 'upgrade-required' | null,
+    sessionExpired: false, offlineMode: false, pendingCount: 0, lastSyncTime: null as string | null,
+  });
+  readonly pendingActions = signal<never[]>([]);
+  readonly queueSize = signal(0);
+  readonly deadLetterSize = signal(0);
+  readonly deadLetterQueue = signal<DeadLetterItem[]>([]);
+  readonly queueFrozen = signal(false);
+  readonly queueFreezeReason = signal<string | null>(null);
+  readonly legacyReviewCount = signal(0);
+  readonly conflictCount = signal(0);
+  readonly hasUnresolvedConflicts = signal(false);
+  readonly isProcessing = signal(false);
+  readonly isLoadingRemote = signal(false);
 
-Node.js v24.11.1
+  subscribeToOwnerStorageLoadStateChanges(listener: () => void): () => void { void listener; return () => {}; }
+  getCurrentOwnerStorageLoadState(): 'loaded' { return 'loaded'; }
+
+  reset(state: string): void {
+    const isExpired = state === 'sync-expired';
+    const isPaused = state === 'sync-paused';
+    const isUpgradeRequired = state === 'sync-upgrade-required';
+    this.messages.set([]);
+    this.activeNotice.set(null);
+    this.pendingNotices.set([]);
+    this.promptVisible.set(state === 'pwa');
+    this.accountId.set(isExpired || isPaused || isUpgradeRequired || state === 'sync-restored' ? 'preview-user' : null);
+    this.syncState.set({
+      isOnline: true, isSyncing: false, syncError: null, backgroundSyncNotice: null,
+      cloudSyncPausedReason: isUpgradeRequired ? 'upgrade-required' : isPaused ? 'no-session' : null, sessionExpired: isExpired,
+      offlineMode: false, pendingCount: 0, lastSyncTime: null,
+    });
+    this.queueFrozen.set(state === 'sync-frozen');
+    this.queueFreezeReason.set(state === 'sync-frozen' ? 'durable-storage-unverified' : null);
+    this.queueSize.set(state === 'sync-frozen' ? 2 : 0);
+    this.legacyReviewCount.set(['sync-review', 'sync-review-embedded', 'mobile-sync-review', 'sync-exported'].includes(state) ? 3 : 0);
+    this.result.set(state === 'sync-exported' ? '完整恢复包已模拟：包含待核对与冲突；未读取真实数据或下载文件' : state === 'sync-panel-result' ? '同步结果面板入口（演示），未执行队列' : '');
+    const failures: DeadLetterItem[] = state === 'sync-failures' ? [this.deadLetter()] : [];
+    this.deadLetterQueue.set(failures);
+    this.deadLetterSize.set(failures.length);
+    if (state.startsWith('toast')) this.messages.set([{
+      id: crypto.randomUUID(), type: state === 'toast-info' ? 'info' : 'success',
+      title: '任务已保存', message: '可以继续编辑。', duration: 0,
+      createdAt: Date.now(), action: { label: '查看结果', onClick: () => this.result.set('已查看虚拟结果') },
+    }]);
+    if (state === 'update-ready') this.messages.set([{
+      id: crypto.randomUUID(), type: 'info', title: '🚀 发现新版本', message: '软件有更新可用，点击刷新获取最新功能',
+      duration: 0, createdAt: Date.now(), action: { label: '立即刷新', pendingLabel: '正在刷新…',
+        onClick: async () => { this.setUpdateDeferred(); } },
+    }]);
+    if (state === 'update-deferred') this.setUpdateDeferred();
+    if (state === 'update-deferred-result') this.result.set('更新已暂缓：本地改动与待同步队列已保留');
+    if (state === 'update-applied') this.result.set('新版本已应用');
+    if (state === 'parking-reminder') this.activeNotice.set({
+      id: crypto.randomUUID(), type: 'reminder', projectId: crypto.randomUUID(), taskId: crypto.randomUUID(),
+      taskTitle: '该继续演示任务了', minVisibleMs: 0, fallbackTimeoutMs: 3600000,
+      actions: [{ key: 'start-work', label: '切换到此任务' }, { key: 'snooze-5m', label: '5 分钟后' }, { key: 'ignore', label: '忽略' }],
+    });
+    if (state === 'parking-eviction') this.pendingNotices.set([{
+      id: crypto.randomUUID(), type: 'eviction', taskId: crypto.randomUUID(), taskTitle: '虚拟停泊任务',
+      evictionTokenId: crypto.randomUUID(), minVisibleMs: 0, fallbackTimeoutMs: 3600000,
+      actions: [{ key: 'undo-eviction', label: '撤回' }, { key: 'keep-parked', label: '关闭' }],
+    }]);
+  }
+
+  showSyncPanelPreview(): void { this.result.set('同步结果面板入口（演示），未执行队列'); }
+  showConflictPanelPreview(): void { this.result.set('冲突面板入口（演示），未执行队列'); }
+  private setUpdateDeferred(): void {
+    this.result.set('更新已暂缓：本地改动与待同步队列已保留');
+    this.messages.set([{
+      id: crypto.randomUUID(), type: 'warning', title: '更新已暂缓',
+      message: '本地改动尚未完成安全验证，请保存后再更新',
+      duration: 0, createdAt: Date.now(),
+    }]);
+  }
+
+  private deadLetter(): DeadLetterItem {
+    const taskId = crypto.randomUUID();
+    const projectId = crypto.randomUUID();
+    return {
+      action: {
+        id: crypto.randomUUID(), operationId: crypto.randomUUID(), entityId: taskId, entityType: 'task', type: 'update',
+        payload: { task: { id: taskId, title: '保留的任务', content: '', stage: null, parentId: null,
+          order: 0, rank: 0, status: 'active', x: 0, y: 0, displayId: '1', createdDate: new Date().toISOString() }, projectId },
+        timestamp: Date.now(), retryCount: 0, syncState: 'dead_letter',
+      },
+      failedAt: new Date().toISOString(), reason: '演示保存失败',
+    };
+  }
+
+  getCapacityPercent(): number { return 0; }
+  getProjectsWithCurrentData(): never[] { return []; }
+  async buildLocalBlob(): Promise<never> {
+    this.result.set('完整恢复包已模拟：包含待核对与冲突；未读取真实数据或下载文件');
+    throw new Error('development-preview-no-download');
+  }
+  captureAuthIdentityFence(): string { return 'preview-feedback-fence'; }
+  currentUserId(): string | null { return this.accountId(); }
+  activeProjectId(): null { return null; }
+  category(): DemoFeedbackMemory { return this; }
+  error(): void {}
+  debug(): void {}
+  warn(): void {}
+  info(title: string, body = ''): void { this.result.set(`${title} ${body}`); }
+  success(title: string, body = ''): void { this.result.set(`${title} ${body}`); }
+  warning(title: string, body = ''): void { this.result.set(`${title} ${body}`); }
+  dismiss(id: string): void { this.messages.update(messages => messages.filter(message => message.id !== id)); }
+  canShowInstallPrompt(): boolean { return this.promptVisible(); }
+  canInstall(): boolean { return true; }
+  installHint(): string { return '安装虚拟演示应用（不会请求系统权限）'; }
+  initialize(): void {}
+  async promptInstall(): Promise<boolean> { this.result.set('已模拟安装，没有请求浏览器安装权限'); this.promptVisible.set(false); return true; }
+  dismissPrompt(): void { this.promptVisible.set(false); }
+  async retryFrozenStorage(): Promise<boolean> { this.result.set('虚拟存储仍待恢复，未发送同步请求'); return false; }
+  async processQueue(): Promise<void> { this.queueSize.set(0); }
+  async triggerVersionReload(_breadcrumb: unknown, reset: () => void): Promise<void> { this.result.set('已模拟安全更新入口：未激活新版本，未刷新页面'); reset(); }
+  async resyncActiveProject(): Promise<{ success: boolean; message: string }> { return { success: true, message: '虚拟同步完成' }; }
+  downloadEscapeExport(): void { this.result.set('不下载真实数据'); }
+  async retryDeadLetter(itemId: string): Promise<boolean> { this.clearDeadLetter(itemId); return true; }
+  dismissDeadLetter(itemId: string, _item?: DeadLetterItem): void { this.clearDeadLetter(itemId); }
+  clearDeadLetter(itemId: string): void {
+    this.deadLetterQueue.update(items => items.filter(item => item.action.id !== itemId));
+    this.deadLetterSize.set(this.deadLetterQueue().length);
+  }
+  clearDeadLetterQueue(): void { this.deadLetterQueue.set([]); this.deadLetterSize.set(0); }
+  async startWork(): Promise<boolean> { this.result.set('已切换虚拟任务'); return true; }
+  async snooze5m(): Promise<boolean> { this.result.set('虚拟提醒已延后'); return true; }
+  async snooze30m(): Promise<boolean> { return true; }
+  async snooze2h(): Promise<boolean> { return true; }
+  async cancelReminder(): Promise<boolean> { this.result.set('虚拟提醒已关闭'); return true; }
+  handleNoticeFadeout(): void {}
+  clearActiveNotice(): void { this.activeNotice.set(null); }
+  consumeNotice(): void { this.pendingNotices.set([]); }
+  async undoEviction(): Promise<boolean> { this.result.set('虚拟任务已撤回'); return true; }
+  async keepParked(): Promise<boolean> { return true; }
+  getEvictionToken(): object { return {}; }
+}
+export const DEMO_FEEDBACK_PROVIDERS = [DemoFeedbackMemory,...[ActionQueueService,SyncStateService,SyncCoordinatorService,ProjectStateService,AuthService,ConflictStorageService,RetryQueueService,ToastService,LoggerService,UiStateService,PwaInstallPromptService,ParkingService,SimpleReminderService,GateService,DisasterBackupService,AppLifecycleReloadCoordinator].map(provide=>({provide,useExisting:DemoFeedbackMemory}))];
+
+@Component({selector:'app-demo-feedback-preview',standalone:true,changeDetection:ChangeDetectionStrategy.OnPush,
+ imports:[SyncStatusComponent,ToastContainerComponent,PwaInstallPromptBannerComponent,ParkingNoticeComponent],
+ providers:DEMO_FEEDBACK_PROVIDERS,
+ template:`<section class="feedback" data-testid="demo-feedback-preview">
+ @switch(state()){@case('sync'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" />}@case('sync-failures'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" />}@case('sync-cleared'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" />}@case('sync-restored'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [embedded]="true" />}@case('sync-expired'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [embedded]="true" />}@case('sync-paused'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [embedded]="true" />}@case('sync-upgrade-required'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [embedded]="true" />}@case('sync-frozen'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [embedded]="true" />}@case('sync-review-embedded'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [embedded]="true" />}@case('mobile-sync-review'){<div style="width:390px;max-width:100%"><app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [embedded]="true" [sidebarSummary]="true" /></div>}@case('sync-review'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" />}@case('sync-panel-result'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [embedded]="true" />}@case('sync-exported'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" />}@case('sync-compact'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [compact]="true" />}
+ @case('pwa'){<app-pwa-install-prompt-banner top="24px" />}@case('parking-reminder'){<app-parking-notice />}@case('parking-eviction'){<app-parking-notice />}
+ @default{<app-toast-container />}}
+ </section><p role="status">{{memory.result()}}</p>`,styles:[`:host{display:block;min-width:0}.feedback{position:relative;transform:translateZ(0);min-height:300px;padding:16px;border:1px solid #d6d3d1;border-radius:12px}p{font-size:12px;margin-top:10px}`]})
+export class DemoFeedbackPreviewComponent implements AfterViewInit {
+ readonly state=signal('sync');readonly memory=inject(DemoFeedbackMemory);
+ @ViewChild(SyncStatusComponent) private syncStatus?:SyncStatusComponent;
+ @Input({alias:'state'})set stateInput(state:string){this.state.set(state);this.memory.reset(state);}
+ ngAfterViewInit():void {queueMicrotask(()=>{if(this.state()==='sync-failures')this.syncStatus?.showDeadLetters.set(true);});}
+}

@@ -1,12 +1,452 @@
-[eval]:1
-process.stdout.write(require('node:fs').readFileSync(
-                                                     
-Expression expected
+@if (compact() && !embedded()) {
+  <!-- 紧凑模式：仅显示状态指示器 -->
+  <div class="relative">
+    <button
+      type="button"
+      data-testid="sync-status-expand"
+      [attr.aria-expanded]="isExpanded()"
+      aria-label="查看同步状态"
+      (click)="toggleExpand()"
+      class="flex items-center gap-1.5 px-2 py-1 rounded-lg hover:bg-stone-100 dark:hover:bg-stone-700 transition-colors text-sm"
+      [ngClass]="{
+        'bg-stone-100 dark:bg-stone-700': isExpanded()
+      }">
+      <!-- 状态点 -->
+      <div class="w-2 h-2 rounded-full flex-shrink-0"
+           [ngClass]="statusDotClass()"
+           [class.animate-pulse]="isSyncing() || pendingCount() > 0">
+      </div>
 
-SyntaxError: Unexpected end of input
-    at makeContextifyScript (node:internal/vm:194:14)
-    at compileScript (node:internal/process/execution:388:10)
-    at evalTypeScript (node:internal/process/execution:260:22)
-    at node:internal/main/eval_string:71:3
+      <!-- 简短状态文字 -->
+      <span class="text-stone-500 dark:text-stone-400 hidden sm:inline">
+        @if (isLoadingRemote()) {
+          后台同步...
+        } @else if (isSyncing()) {
+          同步中...
+        } @else if (queueFrozen()) {
+          队列冻结
+        } @else if (legacyReviewCount() > 0) {
+          {{ legacyReviewCount() }} 项待核对
+        } @else if (deadLetterCount() > 0) {
+          {{ deadLetterCount() }} 失败
+        } @else if (visibleSyncError()) {
+          同步错误
+        } @else if (!isQueueStorageReady()) {
+          {{ queueStorageUnknownText }}
+        } @else if (isBackgroundRetrying()) {
+          @if (retryQueuePendingCount() > 0) {
+            后台同步({{ retryQueuePendingCount() }})...
+          } @else {
+            后台同步...
+          }
+        } @else if (conflictCount() > 0) {
+          <span class="text-red-600 dark:text-red-400">{{ conflictCount() }} 个冲突</span>
+        } @else if (pendingCount() > 0) {
+          {{ pendingCount() }} 待同步
+        } @else if (!isOnline()) {
+          离线
+        } @else if (isUpgradeRequired()) {
+          需要更新应用
+        } @else if (sessionExpired() || isCloudSyncPaused()) {
+          本地可用
+        } @else if (offlineMode()) {
+          连接中断
+        } @else if (!isLoggedIn()) {
+          本地
+        } @else {
+          已保存
+        }
+      </span>
 
-Node.js v24.11.1
+      <!-- 有问题时显示徽章 -->
+      @if (hasIssues() && !isExpanded()) {
+        <span class="absolute -top-1 -right-1 w-5 h-5 bg-red-500 text-white text-xs font-bold rounded-full flex items-center justify-center">
+          {{ totalIssues() }}
+        </span>
+      }
+    </button>
+
+    <!-- 展开的浮动面板 -->
+    @if (isExpanded()) {
+      <div class="absolute bottom-full left-0 mb-2 z-50 w-72">
+        <ng-container *ngTemplateOutlet="fullPanel"></ng-container>
+      </div>
+      <!-- 点击外部关闭 -->
+      <div class="fixed inset-0 z-40" (click)="isExpanded.set(false)"></div>
+    }
+  </div>
+} @else if (embedded()) {
+  @if (sidebarSummary()) {
+    <button
+      type="button"
+      data-testid="sync-status-sidebar-summary"
+      (click)="openSidebarSummaryCenter(); $event.stopPropagation()"
+      class="sidebar-summary"
+      [attr.aria-label]="sidebarSummaryText() + '，查看同步详情'">
+      <span class="sidebar-summary-dot" [ngClass]="statusDotClass()" [class.animate-pulse]="isSyncing() || pendingCount() > 0"></span>
+      <span class="sidebar-summary-label">{{ sidebarSummaryText() }}</span>
+      <svg class="sidebar-summary-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+        <path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7"/>
+      </svg>
+    </button>
+  } @else {
+  <div data-testid="sync-status-embedded-panel" class="sync-status-embedded-root w-full">
+    <div class="sync-status-embedded-summary flex min-w-0 items-center">
+      <div data-testid="sync-status-indicator" class="h-2.5 w-2.5 flex-shrink-0 rounded-full"
+           [attr.data-testid-offline]="!isOnline() || offlineMode() ? 'offline-indicator' : null"
+           [attr.data-testid-pending]="pendingCount() > 0 ? 'pending-sync-indicator' : null"
+           [attr.data-testid-busy]="isAnySyncing() || isResyncing() || isRetrying() || isProcessing() ? 'sync-busy-indicator' : null"
+           [attr.data-testid-last-sync]="syncStateService.syncState().lastSyncTime"
+           [attr.data-testid-success]="statusDotClass() === 'bg-green-500' ? 'sync-success-indicator' : null"
+           [ngClass]="statusDotClass()"
+           [class.animate-pulse]="isSyncing() || pendingCount() > 0">
+      </div>
+      <p class="min-w-0 flex-1 truncate text-sm font-medium text-stone-700 dark:text-stone-200">
+        @if (isLoadingRemote()) {
+          后台同步中
+        } @else if (isSyncing()) {
+          同步中
+        } @else if (queueFrozen()) {
+          队列已暂停
+        } @else if (legacyReviewCount() > 0) {
+          {{ legacyReviewCount() }} 项待核对
+        } @else if (deadLetterCount() > 0) {
+          {{ deadLetterCount() }} 项同步失败
+        } @else if (visibleSyncError()) {
+          同步错误
+        } @else if (!isQueueStorageReady()) {
+          {{ queueStorageUnknownText }}
+        } @else if (isBackgroundRetrying()) {
+          后台同步中
+        } @else if (conflictCount() > 0) {
+          {{ conflictCount() }} 个冲突待处理
+        } @else if (pendingCount() > 0) {
+          {{ pendingCount() }} 项待同步
+        } @else if (!isOnline()) {
+          离线，本地可用
+        } @else if (isUpgradeRequired()) {
+          需要更新应用
+        } @else if (sessionExpired() || isCloudSyncPaused()) {
+          {{ isLoggedIn() ? cloudSessionStatus() : '本地数据可用 · 登录后继续' }}
+        } @else if (offlineMode()) {
+          连接中断，本地可用
+        } @else if (!isLoggedIn()) {
+          数据保存在本地
+        } @else {
+          已保存到云端
+        }
+      </p>
+    </div>
+
+    <div data-testid="sync-status-actions" class="flex flex-wrap items-center gap-2 px-1 pb-1">
+      @if (conflictCount() > 0) {
+        <button
+          type="button"
+          data-testid="resolve-conflicts-btn"
+          (click)="openConflictCenter(); $event.stopPropagation()"
+          class="min-h-11 shrink-0 whitespace-nowrap rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-red-700 dark:bg-red-700 dark:hover:bg-red-600">
+          <span data-testid="open-conflict-center-btn">处理冲突</span>
+        </button>
+      } @else if (legacyReviewCount() === 0 && deadLetterCount() > 0) {
+        <button
+          type="button"
+          data-testid="sync-status-review-failures"
+          (click)="retryAll(); $event.stopPropagation()"
+          class="min-h-11 shrink-0 whitespace-nowrap rounded-lg bg-amber-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-amber-700">
+          查看失败项
+        </button>
+      } @else if (legacyReviewCount() === 0 && pendingCount() > 0) {
+        <button
+          type="button"
+          data-testid="sync-status-open-sync-panel"
+          (click)="retryAll(); $event.stopPropagation()"
+          class="min-h-11 shrink-0 whitespace-nowrap rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-indigo-700">
+          查看并同步
+        </button>
+      } @else if (queueFrozen()) {
+        <button data-testid="sync-retry-storage" type="button"
+          (click)="retryAll(); $event.stopPropagation()"
+          class="min-h-11 shrink-0 whitespace-nowrap rounded-lg bg-amber-600 px-4 py-2 text-sm font-medium text-white hover:bg-amber-700">
+          查看并恢复
+        </button>
+      } @else if (isUpgradeRequired()) {
+        <button type="button" data-testid="sync-update-required-cta"
+          (click)="applyUpdate(); $event.stopPropagation()" [disabled]="isApplyingUpdate()"
+          class="min-h-11 shrink-0 whitespace-nowrap rounded-lg bg-sky-600 px-4 py-2 text-sm font-medium text-white hover:bg-sky-700 disabled:opacity-50">
+          {{ isApplyingUpdate() ? '正在更新…' : '更新应用' }}
+        </button>
+      }
+
+      @if ((deadLetterCount() > 0 || isCriticalState() || queueFrozen()) && preservedRemoteFocusConflictCount() === 0) {
+        <button type="button" data-testid="sync-status-export-pending"
+          (click)="exportSafetyPackage(); $event.stopPropagation()" [disabled]="isExportingSafetyPackage()"
+          class="min-h-11 shrink-0 whitespace-nowrap rounded-lg bg-amber-100 px-3 py-2 text-sm font-medium text-amber-900 transition-colors hover:bg-amber-200 disabled:opacity-50 dark:bg-amber-900/50 dark:text-amber-100 dark:hover:bg-amber-900">
+          {{ isExportingSafetyPackage() ? '正在生成…' : '完整恢复包' }}
+        </button>
+      }
+
+      @if (isLoggedIn() && !sessionExpired() && !isCloudSyncPaused() && isOnline() && !offlineMode()) {
+        <button data-testid="sync-resync-project-btn"
+          (click)="resyncProject(); $event.stopPropagation()"
+          [disabled]="isResyncing() || isRetrying() || isProcessing()"
+          class="flex min-h-11 min-w-11 shrink-0 items-center justify-center whitespace-nowrap rounded-lg p-2 text-stone-500 transition-colors hover:bg-stone-100 hover:text-stone-700 disabled:opacity-50 dark:text-stone-400 dark:hover:bg-stone-700 dark:hover:text-stone-200"
+          aria-label="刷新当前项目同步状态" title="刷新当前项目同步状态">
+          <svg class="h-4 w-4" [class.animate-spin]="isResyncing()" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+          </svg>
+        </button>
+      }
+    </div>
+
+    @if (visibleSyncError()) {
+      <div class="mx-3 mb-3 rounded-lg bg-red-50 px-3 py-2 text-sm leading-5 text-red-700 dark:bg-red-900/20 dark:text-red-300">
+        {{ visibleSyncError() }}
+      </div>
+    }
+
+    @if (preservedRemoteFocusConflictCount() > 0) {
+      <div class="mx-3 mb-3 rounded-lg bg-amber-50 px-3 py-3 text-sm leading-5 text-amber-900 dark:bg-amber-900/20 dark:text-amber-200">
+        <p class="font-medium">云端已有较新专注快照</p>
+        <p class="mt-1">本地快照已保留。请先导出核对，不要清除站点数据。</p>
+        <div class="mt-2 flex flex-wrap gap-2">
+          <button data-testid="sync-status-export-focus-conflict"
+            (click)="exportSafetyPackage(); $event.stopPropagation()" [disabled]="isExportingSafetyPackage()"
+            class="min-h-11 rounded-lg bg-amber-600 px-3 py-2 text-sm font-medium text-white hover:bg-amber-700 disabled:opacity-50">
+            {{ isExportingSafetyPackage() ? '正在生成…' : '完整恢复包' }}
+          </button>
+          <button data-testid="sync-status-archive-focus-conflict" [disabled]="archivingFocusConflict() !== null"
+            (click)="archiveFirstRemoteFocusConflict(); $event.stopPropagation()"
+            class="min-h-11 rounded-lg bg-amber-100 px-3 py-2 text-sm font-medium text-amber-900 hover:bg-amber-200 disabled:opacity-50 dark:bg-amber-900/40 dark:text-amber-100">
+            {{ archivingFocusConflict() ? '正在核对…' : '核对并归档' }}
+          </button>
+        </div>
+      </div>
+    }
+
+    @if (isCriticalState()) {
+      <div class="mx-3 mb-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm leading-5 text-red-700 dark:border-red-800 dark:bg-red-900/20 dark:text-red-300">
+        @if (deadLetterCount() > preservedRemoteFocusConflictCount()) {
+          {{ deadLetterCount() - preservedRemoteFocusConflictCount() }} 个操作失败，请先导出完整恢复包核对
+        } @else {
+          {{ pendingCount() }} 个操作待同步，请连接网络
+        }
+      </div>
+    }
+
+    @if (deadLetterCount() > 0) {
+      <div class="mx-3 mb-3">
+        <button type="button" (click)="showDeadLetters.set(!showDeadLetters()); $event.stopPropagation()"
+          class="flex min-h-11 w-full items-center justify-between rounded-lg px-1 text-left text-sm font-medium text-red-700 dark:text-red-300">
+          <span>{{ deadLetterCount() }} 个失败操作</span>
+          <span class="text-[13px] font-normal text-stone-500 dark:text-stone-400">{{ showDeadLetters() ? '收起' : '查看' }}</span>
+        </button>
+        @if (showDeadLetters()) {
+          <div class="max-h-40 space-y-2 overflow-y-auto pt-1">
+            @for (item of deadLetters(); track item) {
+              <div class="flex items-center justify-between gap-2 rounded-lg bg-white px-2 py-1.5 dark:bg-stone-700">
+                <div class="min-w-0 flex-1">
+                  <p class="truncate text-sm text-stone-700 dark:text-stone-200">{{ getActionLabel(item.action) }}</p>
+                  @if (isPreservedRemoteFocusConflict(item)) {
+                    <p class="text-[13px] text-amber-700 dark:text-amber-300">云端较新；本地快照已保留</p>
+                  }
+                </div>
+                <div class="flex flex-shrink-0 gap-1">
+                  @if (!isPreservedRemoteFocusConflict(item)) {
+                    <button (click)="retryDeadLetter(item.action.id, item); $event.stopPropagation()"
+                      class="flex min-h-11 min-w-11 items-center justify-center rounded-lg text-amber-700 hover:bg-amber-50 dark:text-amber-300 dark:hover:bg-amber-900/30"
+                      aria-label="重试" title="重试">↻</button>
+                  }
+                  <button (click)="dismissDeadLetter(item.action.id, item); $event.stopPropagation()"
+                    [disabled]="isPreservedRemoteFocusConflict(item)"
+                    class="flex min-h-11 min-w-11 items-center justify-center rounded-lg text-stone-500 hover:bg-stone-100 disabled:opacity-40 dark:text-stone-300 dark:hover:bg-stone-600"
+                    [attr.aria-label]="isPreservedRemoteFocusConflict(item) ? '待核对的本地快照不能放弃' : '放弃'"
+                    [title]="isPreservedRemoteFocusConflict(item) ? '待核对的本地快照不能放弃' : '放弃'">✕</button>
+                </div>
+              </div>
+            }
+            @if (deadLetterCount() > 1) {
+              <button (click)="clearAllDeadLetters(); $event.stopPropagation()"
+                [disabled]="preservedRemoteFocusConflictCount() > 0"
+                class="min-h-11 w-full rounded-lg text-sm font-medium text-red-700 hover:bg-red-50 disabled:opacity-40 dark:text-red-300 dark:hover:bg-red-900/20">
+                清空全部
+              </button>
+            }
+          </div>
+        }
+      </div>
+    }
+
+    <ng-container *ngTemplateOutlet="legacyReviewPanel"></ng-container>
+
+    @if (queueFrozen()) {
+      <div class="mx-3 mb-3 rounded-lg bg-amber-50 px-3 py-2 text-sm leading-5 text-amber-800 dark:bg-amber-900/20 dark:text-amber-200">
+        <p class="font-medium">持久化状态尚未确认</p>`r`n        <p class="mt-1">{{ queueFreezeStatusText() }}</p>
+        @if (frozenQueueActionCount() > 0) {
+          <p class="mt-1">{{ frozenQueueActionCount() }} 个操作仍仅在当前队列中。</p>
+        }
+      </div>
+    }
+
+    @if (retryQueueUsagePercent() > 50) {
+      <div class="mx-3 mb-3 flex items-center justify-between text-[13px]"
+           [class.text-amber-600]="retryQueueUsagePercent() <= 85"
+           [class.text-red-600]="retryQueueUsagePercent() > 85">
+        <span>重试队列</span>
+        <span>{{ retryQueueUsagePercent() }}% 已用</span>
+      </div>
+    }
+
+    @if (lastSyncTimeText()) {
+      <div class="mx-3 mb-3 flex items-center justify-between text-[13px] text-stone-500 dark:text-stone-400">
+        <span>最后同步</span>
+        <span>{{ lastSyncTimeText() }}</span>
+      </div>
+    }
+  </div>
+  }
+} @else {
+  <ng-container *ngTemplateOutlet="fullPanel"></ng-container>
+}
+
+<ng-template #legacyReviewPanel>
+  @if (legacyReviewCount() > 0) {
+    <div data-testid="legacy-review-export" class="mx-3 mb-3 rounded-lg bg-amber-50 px-3 py-3 dark:bg-amber-900/20">
+      <p class="text-sm font-medium text-amber-900 dark:text-amber-200">{{ legacyReviewCount() }} 个旧版离线同步项待核对</p>
+      <p class="mt-1 text-sm leading-5 text-amber-800 dark:text-amber-300">不会自动重放。请先导出并逐项核对。</p>
+      <div class="mt-2 flex flex-wrap gap-2">
+        <button type="button" data-testid="sync-status-review-legacy"
+          (click)="openQueueCenter(); $event.stopPropagation()"
+          class="min-h-11 whitespace-nowrap rounded-lg bg-amber-600 px-4 py-2 text-sm font-medium text-white hover:bg-amber-700">
+          逐项核对
+        </button>
+        <button data-testid="sync-status-export-safety-package-legacy-review"
+          (click)="exportSafetyPackage(); $event.stopPropagation()" [disabled]="isExportingSafetyPackage()"
+          class="min-h-11 whitespace-nowrap rounded-lg bg-amber-100 px-3 py-2 text-sm font-medium text-amber-900 hover:bg-amber-200 disabled:opacity-50 dark:bg-amber-900/40 dark:text-amber-100">
+          {{ isExportingSafetyPackage() ? '正在生成…' : '导出完整恢复包' }}
+        </button>
+      </div>
+    </div>
+  }
+</ng-template>
+
+<ng-template #fullPanel>
+  <div class="overflow-hidden rounded-xl border border-stone-200 bg-white shadow-lg dark:border-stone-600 dark:bg-stone-800">
+    <div class="flex items-center justify-between gap-2 border-b border-stone-100 px-3 py-3 dark:border-stone-600">
+      <div class="flex items-center gap-2">
+        <div class="h-2.5 w-2.5 rounded-full" [ngClass]="statusDotClass()" [class.animate-pulse]="isSyncing()"></div>
+        <h3 class="text-sm font-semibold text-stone-700 dark:text-stone-200">同步状态</h3>
+      </div>
+      <span class="text-[13px] text-stone-500 dark:text-stone-400">
+        {{ sessionExpired() ? '会话过期' : isUpgradeRequired() ? '需要更新' : isCloudSyncPaused() ? '本地可用' : !isLoggedIn() ? '未登录' : isOnline() && !offlineMode() ? '在线' : offlineMode() ? '连接中断' : '离线' }}
+      </span>
+    </div>
+
+    <div class="space-y-3 p-3">
+      @if (!isQueueStorageReady()) {
+        <p class="text-sm leading-5 text-stone-600 dark:text-stone-300">{{ queueStorageUnknownText }}</p>
+      }
+
+      @if (conflictCount() > 0) {
+        <button type="button" data-testid="sync-status-full-conflicts"
+          (click)="openConflictCenter(); $event.stopPropagation()"
+          class="flex min-h-11 w-full items-center justify-between gap-2 rounded-lg bg-amber-50 px-3 py-2 text-left text-sm text-amber-900 dark:bg-amber-900/20 dark:text-amber-200">
+          <span>{{ conflictCount() }} 个冲突待处理</span><span class="shrink-0 whitespace-nowrap font-medium">处理冲突 →</span>
+        </button>
+      }
+
+      @if (visibleSyncError()) {
+        <p class="rounded-lg bg-red-50 px-3 py-2 text-sm leading-5 text-red-700 dark:bg-red-900/20 dark:text-red-300">{{ visibleSyncError() }}</p>
+      }
+
+      @if (pendingCount() > 0 || deadLetterCount() > 0) {
+        <div class="flex items-center justify-between gap-2">
+          <p class="text-sm text-stone-700 dark:text-stone-200">
+            @if (deadLetterCount() > 0) {
+              {{ deadLetterCount() }} 个失败操作
+            } @else {
+              {{ pendingCount() }} 项待同步
+            }
+          </p>
+          <button data-testid="sync-status-full-open-sync-panel" (click)="retryAll(); $event.stopPropagation()"
+            class="min-h-11 shrink-0 whitespace-nowrap rounded-lg bg-indigo-600 px-3 py-2 text-sm font-medium text-white hover:bg-indigo-700">
+            查看并同步
+          </button>
+        </div>
+      }
+
+      <ng-container *ngTemplateOutlet="legacyReviewPanel"></ng-container>
+
+      @if (isUpgradeRequired() && !embedded()) {
+        <button type="button" data-testid="sync-update-required-cta"
+          (click)="applyUpdate(); $event.stopPropagation()" [disabled]="isApplyingUpdate()"
+          class="min-h-11 w-full rounded-lg bg-sky-600 px-3 py-2 text-sm font-medium text-white hover:bg-sky-700 disabled:opacity-50">
+          {{ isApplyingUpdate() ? '正在更新…' : '更新应用' }}
+        </button>
+      }
+
+      @if (deadLetterCount() > 0) {
+        <div class="rounded-lg bg-red-50 px-3 py-2 dark:bg-red-900/20">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-sm font-medium text-red-700 dark:text-red-300">{{ deadLetterCount() }} 个失败操作</span>
+            <button (click)="showDeadLetters.set(!showDeadLetters()); $event.stopPropagation()"
+              class="min-h-11 px-2 text-sm text-red-700 hover:text-red-800 dark:text-red-300">
+              {{ showDeadLetters() ? '收起' : '详情' }}
+            </button>
+          </div>
+
+          @if (preservedRemoteFocusConflictCount() > 0) {
+            <p class="mt-1 text-sm leading-5 text-amber-800 dark:text-amber-200">云端已有较新专注快照；本地快照仍保留，请先导出核对，不要清除站点数据。</p>
+          }
+
+          <button data-testid="sync-status-export-full-panel" (click)="exportSafetyPackage(); $event.stopPropagation()"
+            [disabled]="isExportingSafetyPackage()"
+            class="mt-2 min-h-11 rounded-lg bg-amber-600 px-3 py-2 text-sm font-medium text-white hover:bg-amber-700 disabled:opacity-50">
+            {{ isExportingSafetyPackage() ? '正在生成…' : '完整恢复包' }}
+          </button>
+
+          @if (showDeadLetters()) {
+            <div class="mt-2 max-h-40 space-y-2 overflow-y-auto">
+              @for (item of deadLetters(); track item) {
+                <div class="flex items-center justify-between gap-2 rounded-lg bg-white px-2 py-1.5 dark:bg-stone-700">
+                  <div class="min-w-0 flex-1">
+                    <p class="truncate text-sm font-medium text-red-700 dark:text-red-300">{{ getActionLabel(item.action) }}</p>
+                    @if (isPreservedRemoteFocusConflict(item)) {
+                      <p class="text-[13px] text-amber-700 dark:text-amber-300">云端较新；本地快照已保留</p>
+                    }
+                  </div>
+                  <div class="flex flex-shrink-0 gap-1">
+                    <button (click)="retryDeadLetter(item.action.id, item); $event.stopPropagation()"
+                      class="flex min-h-11 min-w-11 items-center justify-center rounded-lg bg-amber-100 text-amber-700 hover:bg-amber-200 disabled:opacity-40 dark:bg-amber-900/50 dark:text-amber-300"
+                      [disabled]="isPreservedRemoteFocusConflict(item)"
+                      [attr.aria-label]="isPreservedRemoteFocusConflict(item) ? '云端较新，请先导出核对' : '重试'"
+                      [title]="isPreservedRemoteFocusConflict(item) ? '云端较新，请先导出核对' : '重试'">
+                      ↩
+                    </button>
+                    <button (click)="dismissDeadLetter(item.action.id, item); $event.stopPropagation()"
+                      class="flex min-h-11 min-w-11 items-center justify-center rounded-lg bg-stone-100 text-stone-600 hover:bg-stone-200 disabled:opacity-40 dark:bg-stone-600 dark:text-stone-200"
+                      [disabled]="isPreservedRemoteFocusConflict(item)"
+                      [attr.aria-label]="isPreservedRemoteFocusConflict(item) ? '待核对的本地快照不能放弃' : '放弃'"
+                      [title]="isPreservedRemoteFocusConflict(item) ? '待核对的本地快照不能放弃' : '放弃'">✕</button>
+                  </div>
+                </div>
+              }
+              @if (deadLetterCount() > 1) {
+                <button (click)="clearAllDeadLetters(); $event.stopPropagation()"
+                  [disabled]="preservedRemoteFocusConflictCount() > 0"
+                  class="min-h-11 w-full rounded-lg text-sm font-medium text-red-700 hover:bg-red-100 disabled:opacity-40 dark:text-red-300">
+                  清空全部
+                </button>
+              }
+            </div>
+          }
+        </div>
+      }
+    </div>
+
+    @if (!isOnline()) {
+      <p class="border-t border-sky-100 bg-sky-50 px-3 py-2 text-sm text-sky-700 dark:border-sky-800 dark:bg-sky-900/30 dark:text-sky-300">
+        离线，本地数据可用
+      </p>
+    }
+  </div>
+</ng-template>
