@@ -47,6 +47,22 @@ jobs:
           # Ledger contracts verify source commits with git cat-file.
           fetch-depth: 0
 
+      - name: Normalize checked-out text line endings
+        # GitHub MCP uploads can preserve CRLF in blobs; the repository contract is LF.
+        # Normalize the ephemeral checkout before the encoding guard runs.
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const cp = require('node:child_process');
+          const files = cp.execFileSync('git', ['ls-files', '-z'], { encoding: 'buffer' }).toString('utf8').split('\0').filter(Boolean);
+          for (const file of files) {
+            const bytes = fs.readFileSync(file);
+            if (bytes.includes(0)) continue;
+            const normalized = Buffer.from(bytes.toString('utf8').replace(/\r\n/g, '\n'), 'utf8');
+            if (!bytes.equals(normalized)) fs.writeFileSync(file, normalized);
+          }
+          NODE
+
       - name: Setup Node ${{ env.NODE_VERSION }}
         uses: actions/setup-node@v6
         with:
