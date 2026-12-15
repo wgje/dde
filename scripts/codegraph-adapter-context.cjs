@@ -33,8 +33,27 @@ const WRAPPER_TIMEOUT_HEADROOM_MAX_MS = 5_000;
 const TOOLING_TRIAGE_WRAPPER_TIMEOUT_RATIO = 0.75;
 const WARM_OVERLAY_ADAPTER_TIMEOUT_MS = 180_000;
 const WARM_OVERLAY_WRAPPER_TIMEOUT_MS = 175_000;
+const PREFLIGHT_PROCESS_START_TIMEOUT_MS = 5_000;
+const ANALYZE_LOG_TIMEOUT_MS = 10_000;
+const ADAPTER_TIMEOUT_EXPLICIT_ENV = 'NANOFLOW_CODEGRAPH_ADAPTER_TIMEOUT_EXPLICIT';
+const ADAPTER_DEADLINE_MONOTONIC_ENV = 'NANOFLOW_CODEGRAPH_ADAPTER_DEADLINE_MONOTONIC_MS';
 const TOOLING_QUALITY_FOCUSED_QUERY = 'codegraph adapter context wrapper log guard sourceOrdering sourceSelection';
 const TOOLING_ISSUE_REGISTRY_FOCUSED_QUERY = 'docs/codegraph-nanoflow-adaptation-issues.md codegraph nanoflow adaptation issues';
+
+function monotonicNowMs() {
+  const timeOrigin = Number(globalThis.performance?.timeOrigin);
+  const monotonicNow = Number(globalThis.performance?.now?.());
+  if (Number.isFinite(timeOrigin) && Number.isFinite(monotonicNow)) {
+    return timeOrigin + monotonicNow;
+  }
+  return Date.now();
+}
+
+function remainingBudgetMs(deadlineAtMonotonicMs, nowMs = monotonicNowMs()) {
+  const deadline = Number(deadlineAtMonotonicMs);
+  if (!Number.isFinite(deadline)) return null;
+  return Math.max(0, Math.floor(deadline - nowMs));
+}
 const TOOLING_TRIAGE_ANCHOR_SEGMENTS = new Set(['codegraph', 'nanoflow', 'mcp']);
 const KNOWN_OVERLAY_MCP_FAILURE_CLASSES = new Set([
   OVERLAY_STALE_SKIP_REFRESH_FAILURE_CLASS,
@@ -138,14 +157,29 @@ function readDaemonIdentity(root, environment = process.env) {
 function readProcessStartIdentity(pid, dependencies = {}) {
   const platform = dependencies.platform || process.platform;
   const spawnProcess = dependencies.spawnSync || spawnSync;
+  const nowMs = typeof dependencies.nowMs === 'function' ? dependencies.nowMs : monotonicNowMs;
   if (platform === 'win32') {
+    const remainingMs = remainingBudgetMs(dependencies.deadlineAtMonotonicMs, nowMs());
+    if (remainingMs !== null && remainingMs <= 0) {
+      return { ok: false, reason: 'process-start-budget-exhausted', timedOut: true };
+    }
+    const timeoutMs = remainingMs === null
+      ? PREFLIGHT_PROCESS_START_TIMEOUT_MS
+      : Math.max(1, Math.min(PREFLIGHT_PROCESS_START_TIMEOUT_MS, remainingMs));
     try {
       const result = spawnProcess(
         'powershell.exe',
         ['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${Number(pid)} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks`],
-        { encoding: 'utf8', windowsHide: true, timeout: 5_000 },
+        { encoding: 'utf8', windowsHide: true, timeout: timeoutMs },
       );
-      if (result.status !== 0) return { ok: false, reason: 'process-start-unavailable' };
+      if (result.error?.code === 'ETIMEDOUT' || result.status !== 0) {
+        const timedOut = result.error?.code === 'ETIMEDOUT';
+        return {
+          ok: false,
+          reason: timedOut ? 'process-start-timeout' : 'process-start-unavailable',
+          ...(timedOut ? { timedOut: true } : {}),
+        };
+      }
       const ticks = BigInt(String(result.stdout || '').trim());
       if (ticks <= 0n) return { ok: false, reason: 'process-start-invalid' };
       const epochOffsetTicks = 621355968000000000n;
@@ -154,8 +188,13 @@ function readProcessStartIdentity(pid, dependencies = {}) {
         return { ok: false, reason: 'process-start-invalid' };
       }
       return { ok: true, startedAtMs: Number(millisecondsFromEpoch), source: 'Get-Process.StartTime' };
-    } catch {
-      return { ok: false, reason: 'process-start-unavailable' };
+    } catch (error) {
+      const timedOut = error?.code === 'ETIMEDOUT';
+      return {
+        ok: false,
+        reason: timedOut ? 'process-start-timeout' : 'process-start-unavailable',
+        ...(timedOut ? { timedOut: true } : {}),
+      };
     }
   }
   if (platform === 'linux') {
@@ -209,7 +248,7 @@ function readActiveCodegraphWriterLock(root, dependencies = {}) {
   if (daemon.pid !== pid || !daemonStartMatches) {
     return { active: false, path: lockPath, pid, mode, reason: 'daemon-identity-mismatch', daemon, daemonStartDeltaMs };
   }
-  const processIdentity = readProcessStart(pid);
+  const processIdentity = readProcessStart(pid, dependencies);
   const processStartMatches = processIdentity.ok
     && Math.abs(processIdentity.startedAtMs - daemon.startedAt) <= 10_000;
   if (!processStartMatches) {
@@ -405,6 +444,7 @@ function parseArgs(argv) {
     printOverlay: false,
     requireOverlayMatch: false,
     timeoutMs: DEFAULT_TIMEOUT_MS,
+    timeoutMsExplicit: false,
   };
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -431,7 +471,10 @@ function parseArgs(argv) {
     else if (arg === '--include-overlay-json') parsed.includeOverlayJson = true;
     else if (arg === '--print-overlay') parsed.printOverlay = true;
     else if (arg === '--require-overlay-match') parsed.requireOverlayMatch = true;
-    else if (arg === '--timeout-ms') parsed.timeoutMs = parsePositiveInteger(next(), arg);
+    else if (arg === '--timeout-ms') {
+      parsed.timeoutMs = parsePositiveInteger(next(), arg);
+      parsed.timeoutMsExplicit = true;
+    }
     else if (arg === '--help' || arg === '-h') {
       printHelp();
       process.exit(0);
@@ -484,15 +527,19 @@ function printHelp() {
 
 function deriveWrapperRequestTimeoutMs(timeoutMs, options = {}) {
   const warmWorkerEnabled = options.workerEnabled === true;
-  const callerTimeoutMs = warmWorkerEnabled
+  const explicit = options.timeoutMsExplicit === true;
+  const callerTimeoutMs = warmWorkerEnabled && !explicit
     ? Math.max(timeoutMs, WARM_OVERLAY_ADAPTER_TIMEOUT_MS)
     : timeoutMs;
-  const headroomMs = Math.min(
+  const baseHeadroomMs = Math.min(
     WRAPPER_TIMEOUT_HEADROOM_MAX_MS,
     Math.max(WRAPPER_TIMEOUT_HEADROOM_MIN_MS, Math.floor(callerTimeoutMs * 0.1)),
   );
+  const headroomMs = explicit
+    ? Math.min(baseHeadroomMs, Math.max(1, Math.floor(callerTimeoutMs * 0.25)))
+    : baseHeadroomMs;
   const derived = Math.max(1, callerTimeoutMs - headroomMs);
-  if (warmWorkerEnabled) {
+  if (warmWorkerEnabled && !explicit) {
     return Math.max(derived, WARM_OVERLAY_WRAPPER_TIMEOUT_MS);
   }
   return shouldUseFastToolingTriageTimeout(options)
@@ -913,6 +960,10 @@ function createMcpClient(child, timeoutMs, options = {}) {
   let stderr = '';
   let terminalState = null;
   let observedExit = null;
+  const nowMs = typeof options.nowMs === 'function' ? options.nowMs : monotonicNowMs;
+  const deadlineAtMonotonicMs = Number.isFinite(options.deadlineAtMonotonicMs)
+    ? Number(options.deadlineAtMonotonicMs)
+    : null;
 
   child.stdout.on('data', chunk => {
     buffer += chunk.toString('utf8');
@@ -1001,6 +1052,16 @@ function createMcpClient(child, timeoutMs, options = {}) {
         reject(buildWrapperTerminalError(label, terminalState));
         return;
       }
+      const remainingMs = remainingBudgetMs(deadlineAtMonotonicMs, nowMs());
+      if (remainingMs !== null && remainingMs <= 0) {
+        reject(new Error(
+          `Timed out waiting for ${label}. Total budget deadline reached. logPath=${options.logPath ?? 'n/a'} stderrTail=${stderr}`,
+        ));
+        return;
+      }
+      const requestTimeoutMs = remainingMs === null
+        ? timeoutMs
+        : Math.max(1, Math.min(timeoutMs, remainingMs));
       let waiter;
       const cleanup = () => {
         clearTimeout(timer);
@@ -1011,8 +1072,11 @@ function createMcpClient(child, timeoutMs, options = {}) {
       };
       const timer = setTimeout(() => {
         cleanup();
-        reject(new Error(`Timed out waiting for ${label}. logPath=${options.logPath ?? 'n/a'} stderrTail=${stderr}`));
-      }, timeoutMs);
+        const budgetSuffix = remainingMs === null ? '' : ' Total budget deadline reached.';
+        reject(new Error(
+          `Timed out waiting for ${label}.${budgetSuffix} logPath=${options.logPath ?? 'n/a'} stderrTail=${stderr}`,
+        ));
+      }, requestTimeoutMs);
 
       waiter = {
         label,
@@ -1761,6 +1825,23 @@ async function requestContextPackWithRetries(client, nextId, options) {
   throw new Error('nanoflow_context_pack returned no response');
 }
 
+function createSkippedLogAnalysis(logPath, reason) {
+  return {
+    transportHealthy: null,
+    criticalTransportFailures: [],
+    overlayTimeouts: [],
+    currentWrapper: null,
+    currentContextWrapper: null,
+    currentContextSourceOrdering: null,
+    currentDiskContextWrapper: null,
+    currentDiskContextSourceOrdering: null,
+    activeWrappers: [],
+    logGuardSkipped: true,
+    logGuardSkippedReason: reason,
+    logPath,
+  };
+}
+
 function analyzeLog(root, logPath, options = {}) {
   const analyzerPath = path.join(root, 'scripts', 'analyze-codegraph-mcp-log.cjs');
   const analyzerArgs = [
@@ -1774,6 +1855,17 @@ function analyzeLog(root, logPath, options = {}) {
   if (!options.allowCriticalTransportFailure) {
     analyzerArgs.push('--fail-on-critical');
   }
+  const nowMs = typeof options.nowMs === 'function' ? options.nowMs : monotonicNowMs;
+  const remainingMs = remainingBudgetMs(options.deadlineAtMonotonicMs, nowMs());
+  if (remainingMs !== null && remainingMs <= 0) {
+    return createSkippedLogAnalysis(logPath, 'total-budget-exhausted');
+  }
+  const configuredTimeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+    ? Math.floor(options.timeoutMs)
+    : ANALYZE_LOG_TIMEOUT_MS;
+  const timeoutMs = remainingMs === null
+    ? configuredTimeoutMs
+    : Math.max(1, Math.min(configuredTimeoutMs, remainingMs));
   const result = spawnSync(
     process.execPath,
     analyzerArgs,
@@ -1781,9 +1873,14 @@ function analyzeLog(root, logPath, options = {}) {
       cwd: root,
       encoding: 'utf8',
       maxBuffer: 16 * 1024 * 1024,
+      timeout: timeoutMs,
     },
   );
 
+  if (remainingMs !== null
+    && (result.error?.code === 'ETIMEDOUT' || (result.status !== 0 && remainingBudgetMs(options.deadlineAtMonotonicMs, nowMs()) <= 0))) {
+    return createSkippedLogAnalysis(logPath, 'log-guard-budget-timeout');
+  }
   if (result.status !== 0) {
     throw new Error([
       `MCP log guard failed with status ${result.status}`,
@@ -1921,22 +2018,60 @@ function inspectExactRootWorktree(options = {}) {
 }
 
 async function main() {
+  const entryMonotonicMs = monotonicNowMs();
   const options = parseArgs(process.argv.slice(2));
+  const preflightBudgetMs = options.timeoutMsExplicit
+    ? options.timeoutMs
+    : Math.max(options.timeoutMs, WARM_OVERLAY_ADAPTER_TIMEOUT_MS);
+  const preflightDeadlineAtMonotonicMs = entryMonotonicMs + preflightBudgetMs;
   const invocation = resolveWrapperInvocation(options);
   // Never block a context request on dependency installation or graph building.
   // Provision a new root explicitly with codex:worktree:setup.
   const worktreeSetup = invocation.codegraphTarget === DEFAULT_CODEGRAPH_TARGET
     ? inspectExactRootWorktree({ root: options.root })
     : { status: 'not-applicable', error: null };
-  const adapterRuntime = resolveAdapterFallbackRuntime(options.root);
+  const adapterRuntime = resolveAdapterFallbackRuntime(options.root, {
+    deadlineAtMonotonicMs: preflightDeadlineAtMonotonicMs,
+  });
   const workerEnv = invocation.configEnv?.NANOFLOW_CODEGRAPH_OVERLAY_WORKER_ENABLED;
   const workerEnabled = workerEnv === '0'
     ? false
     : workerEnv === '1' || adapterRuntime.mode === 'shared-daemon-proxy';
-  const clientTimeoutMs = workerEnabled
-    ? Math.max(options.timeoutMs, WARM_OVERLAY_ADAPTER_TIMEOUT_MS)
-    : options.timeoutMs;
-  const wrapperRequestTimeoutMs = deriveWrapperRequestTimeoutMs(clientTimeoutMs, { ...options, workerEnabled });
+  const totalBudgetMs = options.timeoutMsExplicit
+    ? options.timeoutMs
+    : workerEnabled
+      ? Math.max(options.timeoutMs, WARM_OVERLAY_ADAPTER_TIMEOUT_MS)
+      : options.timeoutMs;
+  const totalDeadlineAtMonotonicMs = entryMonotonicMs + totalBudgetMs;
+  const remainingAfterPreflightMs = remainingBudgetMs(totalDeadlineAtMonotonicMs);
+  if (remainingAfterPreflightMs === null || remainingAfterPreflightMs <= 0) {
+    throw new Error(
+      `CodeGraph adapter total timeout budget ${totalBudgetMs}ms exhausted during preflight before wrapper start.`,
+    );
+  }
+  const wrapperRequestTimeoutMs = deriveWrapperRequestTimeoutMs(totalBudgetMs, {
+    ...options,
+    workerEnabled,
+  });
+  const wrapperResponseReserveMs = options.timeoutMsExplicit
+    ? Math.min(750, Math.max(250, Math.floor(totalBudgetMs * 0.2)))
+    : 0;
+  const wrapperDeadlineAtMonotonicMs = options.timeoutMsExplicit
+    ? totalDeadlineAtMonotonicMs - wrapperResponseReserveMs
+    : Math.min(totalDeadlineAtMonotonicMs, entryMonotonicMs + wrapperRequestTimeoutMs);
+  if (remainingBudgetMs(wrapperDeadlineAtMonotonicMs) <= 0) {
+    throw new Error(
+      `CodeGraph adapter total timeout budget ${totalBudgetMs}ms left no wrapper budget after preflight.`,
+    );
+  }
+  const shutdownOptionsForBudget = () => {
+    if (!options.timeoutMsExplicit) return {};
+    const remainingMs = remainingBudgetMs(totalDeadlineAtMonotonicMs) ?? 0;
+    return {
+      gracefulTimeoutMs: Math.min(1_500, Math.max(0, Math.floor(remainingMs * 0.6))),
+      forcedTimeoutMs: Math.min(500, Math.max(25, Math.floor(remainingMs * 0.2))),
+    };
+  };
   const explicitLogPath = process.env.NANOFLOW_CODEGRAPH_MCP_LOG
     ? path.resolve(process.env.NANOFLOW_CODEGRAPH_MCP_LOG)
     : null;
@@ -1968,12 +2103,19 @@ async function main() {
         NANOFLOW_CODEGRAPH_CONFIG_ALIGNMENT_MODE: 'adapter-fallback',
         NANOFLOW_CODEGRAPH_CONTEXT_PACK_TIMEOUT_MS: String(wrapperRequestTimeoutMs),
         NANOFLOW_CODEGRAPH_OVERLAY_QUERY_TIMEOUT_MS: String(wrapperRequestTimeoutMs),
+        ...(options.timeoutMsExplicit ? {
+          [ADAPTER_TIMEOUT_EXPLICIT_ENV]: '1',
+          [ADAPTER_DEADLINE_MONOTONIC_ENV]: String(wrapperDeadlineAtMonotonicMs),
+        } : {}),
       },
       windowsHide: true,
     },
   );
   const childCloseTracker = createChildCloseTracker(child);
-  const client = createMcpClient(child, clientTimeoutMs, { logPath });
+  const client = createMcpClient(child, totalBudgetMs, {
+    logPath,
+    deadlineAtMonotonicMs: totalDeadlineAtMonotonicMs,
+  });
   let nextRequestId = 1;
   const nextId = () => nextRequestId++;
 
@@ -2005,9 +2147,10 @@ async function main() {
     });
     const exactRootEvidence = verifyExactRootOverlayEvidence(logPath, options.root, wrapperEvidence);
 
-    await shutdownProcessTree(child, childCloseTracker);
+    await shutdownProcessTree(child, childCloseTracker, shutdownOptionsForBudget());
     const logAnalysis = analyzeLog(options.root, logPath, {
       allowCriticalTransportFailure: shouldPreserveContextAcrossCriticalLogFailure(overlayResult),
+      deadlineAtMonotonicMs: totalDeadlineAtMonotonicMs,
     });
     if (options.requireOverlayMatch && (!overlayResult.ok || overlayResult.resultCount < 1)) {
       const failureClass = overlayResult.failureClass ?? 'overlay-empty-result';
@@ -2076,6 +2219,8 @@ async function main() {
       configContractOverride: invocation.configContractOverride,
       configContractMismatches: invocation.configContractMismatches,
       timeoutMs: options.timeoutMs,
+      timeoutMsExplicit: options.timeoutMsExplicit,
+      totalBudgetMs,
       wrapperRequestTimeoutMs,
       toolingTriageFastTimeout: shouldUseFastToolingTriageTimeout(options),
       maxFiles: options.maxFiles,
@@ -2122,7 +2267,7 @@ async function main() {
       process.stdout.write(`${JSON.stringify(overlayOutput, null, 2)}\n`);
     }
   } finally {
-    await shutdownProcessTree(child, childCloseTracker);
+    await shutdownProcessTree(child, childCloseTracker, shutdownOptionsForBudget());
   }
 }
 
@@ -2136,6 +2281,8 @@ if (require.main === module) {
 module.exports = {
   createChildCloseTracker,
   requestOverlayProvenance,
+  deriveWrapperRequestTimeoutMs,
+  monotonicNowMs,
   resolveExactRootWrapperScript,
   resolveCodegraphArgs,
   verifyExactRootWrapperEvidence,

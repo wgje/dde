@@ -52,6 +52,11 @@ import {
 } from './retry-queue-runner-error.helpers';
 
 export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
+  private readonly ownerSessionsByRuntime = new WeakMap<RetryQueueSliceRuntime, { ownerUserId: string; epoch: number }>();
+  private ownerSessionFor(runtime: RetryQueueSliceRuntime): { ownerUserId: string; epoch: number } {
+    const session = this.ownerSessionsByRuntime.get(runtime) ?? this.captureOwnerSession();
+    this.ownerSessionsByRuntime.set(runtime, session); return session;
+  }
   private readonly unknownOutcomeFenceController = new RetryQueueUnknownOutcomeFenceController({
     getCurrentOwnerUserId: () => this.getCurrentOwnerUserId(),
     getQueue: () => this.queue,
@@ -272,11 +277,8 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
     }
   }
   protected async acquireQueueSliceLease(): Promise<LeaseHandle | null | undefined> {
-    if (!this.isSyncWriterLeaseRequired()) {
-      return null;
-    }
-    const leaseHandle = await this.acquireSyncWriterLease();
-    return leaseHandle ?? undefined;
+    if (!this.isSyncWriterLeaseRequired()) return null;
+    return (await this.acquireSyncWriterLease()) ?? undefined;
   }
   protected notifyQueueSliceSyncStart(runtime: RetryQueueSliceRuntime): void {
     if (runtime.hasNotifiedSyncStart) {
@@ -294,8 +296,9 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
     return await getValidRetryQueueSliceItems({
       runtime,
       maxItemAge: this.MAX_ITEM_AGE,
-      persistTerminalRetryEvidence: (item, reason) => this.persistTerminalRetryEvidence(item, reason),
+      persistTerminalRetryEvidence: (item, reason) => this.isOwnerSessionCurrent(this.ownerSessionFor(runtime)) ? this.persistTerminalRetryEvidence(item, reason) : Promise.resolve(false),
       removeExpiredItems: expiredIds => {
+        if (!this.isOwnerSessionCurrent(this.ownerSessionFor(runtime))) return;
         this.queue = this.queue.filter(item => !expiredIds.has(item.id));
         this.touchQueueState();
         this.saveToStorage();
@@ -304,14 +307,13 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
       },
     });
   }
-  protected shouldStopQueueSliceForBudget(runtime: RetryQueueSliceRuntime): boolean {
-    return shouldStopRetryQueueSliceForBudget(runtime);
-  }
+  protected shouldStopQueueSliceForBudget(runtime: RetryQueueSliceRuntime): boolean { return shouldStopRetryQueueSliceForBudget(runtime); }
   protected async processQueueSliceItems(runtime: RetryQueueSliceRuntime): Promise<void> {
+    if (!this.isOwnerSessionCurrent(this.ownerSessionFor(runtime))) return;
     const validItems = await this.getValidQueueSliceItems(runtime);
     const deferredProjectIds = new Set<string>();
     for (const item of validItems) {
-      if (this.shouldStopQueueSliceForLeaseLoss(runtime)) {
+      if (!this.isOwnerSessionCurrent(this.ownerSessionFor(runtime)) || this.shouldStopQueueSliceForLeaseLoss(runtime)) {
         break;
       }
       if (this.shouldStopQueueSliceForBudget(runtime)) {
@@ -339,9 +341,9 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
     runtime: RetryQueueSliceRuntime,
     item: RetryQueueItem,
   ): Promise<RetryQueueItemProcessResult | 'defer-entity' | 'defer-project'> {
-    // Captured before any await: every later quarantine/removal must still belong to
-    // this owner session and to the exact row preimages captured here.
-    const session = this.captureOwnerSession();
+    // The slice-start owner session and exact row preimages must still belong to
+    // every later quarantine/removal; never recapture after dispatch awaits.
+    const session = this.ownerSessionFor(runtime);
     const continuation = await this.supersessionContinuation.beforeReplay(item, runtime);
     if (continuation.outcome !== 'proceed') return continuation.outcome;
     let replayItem = continuation.item;
@@ -356,7 +358,7 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
     const recheck = await this.supersessionContinuation.afterReconcile(replayItem, pendingUnknownOutcome, runtime);
     if (recheck.outcome !== 'proceed') return recheck.outcome;
     replayItem = recheck.item;
-    if (!this.isQueueSliceSettlementCurrent(runtime, replayItem)) {
+    if (!this.isOwnerSessionCurrent(session) || !this.isQueueSliceSettlementCurrent(runtime, replayItem)) {
       if (this.unprovableQuarantine.shouldQuarantine(session, replayItem)) {
         return await this.unprovableQuarantine.quarantine(runtime, replayItem, session);
       }
@@ -509,13 +511,14 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
     let serverPressure = false;
     try {
       success = await pushRetryQueueItem(runtime.operationHandler, item);
-      if (!success && !this.isQueueSliceSettlementCurrent(runtime)) {
+      if (!success && (!this.isOwnerSessionCurrent(this.ownerSessionFor(runtime)) || !this.isQueueSliceSettlementCurrent(runtime))) {
         this.warn('owner/session 已切换，忽略旧 RetryQueue 切片的晚到失败结果并保留原 owner 条目', {
           queueItemId: item.id, type: item.type, dataId: item.data.id, sourceUserId: item.sourceUserId,
         });
         return 'break';
       }
     } catch (error) {
+      if (!this.isOwnerSessionCurrent(this.ownerSessionFor(runtime))) return 'break';
       const errorResult = await this.handleRetryQueueItemError(runtime, item, error);
       if (errorResult === 'break' || errorResult === 'continue') {
         return errorResult;
@@ -561,6 +564,7 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
     deferredByBrowserSuspension: boolean,
     serverPressure = false,
   ): Promise<RetryQueueItemProcessResult> {
+    if (typeof this.ownerSessionFor === 'function' && !this.isOwnerSessionCurrent(this.ownerSessionFor(runtime))) { runtime.stoppedByBudget = true; return 'break'; }
     const retryAttempt = classifyRetryAttempt({
       success,
       retryCount: item.retryCount,
@@ -613,7 +617,7 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
     runtime: RetryQueueSliceRuntime,
     item: RetryQueueItem,
   ): Promise<RetryQueueItemProcessResult> {
-    const session = this.captureOwnerSession();
+    const session = this.ownerSessionFor(runtime);
     // A success may not be settled against a row whose identity cannot be proven;
     // route it to the blocked-recovery exit instead of counting it as a remote success.
     if (this.unprovableQuarantine.shouldQuarantine(session, item)) {
@@ -621,7 +625,7 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
     }
     const countBefore = runtime.successfulReplayCount;
     const result = await this.runnerSuccess.handleSuccessfulReplay(runtime, item);
-    if (runtime.successfulReplayCount > countBefore) {
+    if (runtime.successfulReplayCount > countBefore && this.isOwnerSessionCurrent(session)) {
       this.runnerFinalization.recordRemoteSuccess(runtime, item.id);
     }
     return result;
@@ -631,13 +635,13 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
     runtime: RetryQueueSliceRuntime,
     item: RetryQueueItem,
   ): Promise<RetryQueueItemProcessResult> {
-    const session = this.captureOwnerSession();
+    const session = this.ownerSessionFor(runtime);
     if (this.unprovableQuarantine.shouldQuarantine(session, item)) {
       return await this.unprovableQuarantine.quarantine(runtime, item, session);
     }
     const countBefore = runtime.successfulReplayCount;
     const result = await this.runnerSuccess.handleSuccessfulProjectReplay(runtime, item);
-    if (runtime.successfulReplayCount > countBefore) {
+    if (runtime.successfulReplayCount > countBefore && this.isOwnerSessionCurrent(session)) {
       this.runnerFinalization.recordRemoteSuccess(runtime, item.id);
     }
     return result;
@@ -665,7 +669,10 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
       this.warn('重试次数超限，移除项目', { count: runtime.exceededCount });
       this.toast.error('部分数据同步失败，请检查网络连接');
     }
-    const processedItemRemoval = await this.runnerFinalization.removeProcessedItems(runtime);
+    const ownerSession = this.ownerSessionFor(runtime);
+    const ownerCurrent = this.isOwnerSessionCurrent(ownerSession);
+    if (!ownerCurrent) runtime.stoppedByBudget = true;
+    const processedItemRemoval = ownerCurrent ? await this.runnerFinalization.removeProcessedItems(runtime) : { persisted: false, durablyRemovedIds: new Set<string>(), settledRemoteSuccessCount: 0 };
     if (processedItemRemoval.persisted) {
       this.unknownOutcomeFenceController.clearProcessedFences(
         runtime,
@@ -681,7 +688,7 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
       runtime.successfulReplayCount > 0 &&
       !runtime.stoppedByBudget;
     this.lastDrainHadTerminalConflict = runtime.hadTerminalRemoval;
-    if (!processedItemRemoval.persisted) {
+    if (!processedItemRemoval.persisted && this.isOwnerSessionCurrent(ownerSession)) {
       this.saveToStorage();
     }
     this.checkCapacityWarning();
@@ -696,6 +703,7 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
     return this.runnerLifecycle.handleQueueSliceError(error, startedAt);
   }
   protected async finalizeQueueSlice(runtime: RetryQueueSliceRuntime): Promise<void> {
+    this.ownerSessionsByRuntime.delete(runtime);
     if (runtime.generation === this.queueViewGeneration) {
       this.isProcessingQueue = false;
     }
@@ -759,6 +767,7 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
    */
   async processQueueSlice(options: RetryQueueSliceOptions = {}): Promise<RetryQueueSliceResult> { return localBackupUiRestoreWriterQuiescence.runAsync(this.getCurrentOwnerUserId(), 'retry-queue', async () => {
     const startedAt = Date.now();
+    const ownerSession = this.captureOwnerSession();
     if (this.lifecycleClosed) {
       return createBlockedRetryQueueSliceResult({ startedAt, completed: true, reason: 'lifecycle-closed', queue: this.queue });
     }
@@ -774,6 +783,7 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
       if ('processed' in prepared) {
         return prepared;
       }
+      this.ownerSessionsByRuntime.set(prepared, ownerSession);
       await this.processQueueSliceItems(prepared);
       return await this.finishQueueSlice(prepared);
     } catch (error) {

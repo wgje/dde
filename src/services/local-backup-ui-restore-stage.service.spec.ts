@@ -40,6 +40,11 @@ import type {
   LocalBackupUiRestoreStageSnapshots,
 } from './local-backup-ui-restore-stage-snapshots';
 import {
+  ownerScopedLegacyRetryReviewArchiveStorageKey,
+  serializeLegacyRetryReviewArchiveMarks,
+  type LegacyRetryReviewArchiveMark,
+} from './legacy-retry-review-backup.helpers';
+import {
   LocalBackupUiRestoreStageService,
   createLocalBackupUiRestoreStageOperations,
   type LocalBackupUiRestoreStageEffect,
@@ -543,6 +548,69 @@ describe('createLocalBackupUiRestoreStageOperations', () => {
     } finally {
       localStorage.removeItem(ownerKey);
       localStorage.removeItem(foreignKey);
+      localStorage.removeItem('nanoflow.retry-queue');
+    }
+  });
+
+  it('detects v4 legacy archive-only drift in applied and rollback durable read-back', async () => {
+    const originalMark = makeLegacyReviewArchiveMark('a');
+    const currentMark = makeLegacyReviewArchiveMark('b');
+    const incomingMark = makeLegacyReviewArchiveMark('c');
+    const originalArchive = serializeLegacyRetryReviewArchiveMarks([originalMark]);
+    const currentArchive = serializeLegacyRetryReviewArchiveMarks([currentMark]);
+    const appliedArchive = serializeLegacyRetryReviewArchiveMarks([currentMark, incomingMark]);
+    const archiveKey = ownerScopedLegacyRetryReviewArchiveStorageKey(OWNER_USER_ID);
+    localStorage.setItem(archiveKey, currentArchive);
+    const service = makeStageService();
+    const marker = makeStageMarker();
+    marker.state = 'restoring';
+    marker.phase = 'retry-queue';
+    marker.preImage.retryQueue = {
+      schemaVersion: 4,
+      indexedDb: [],
+      localStorage: null,
+      legacyReviewLocalStorageValue: null,
+      legacyReviewArchiveLocalStorageValue: originalArchive,
+      legacyReviewDeviceArchiveLocalStorageValue: null,
+      restoredItems: [],
+    };
+    const operations = service.createOperations({
+      ownerUserId: OWNER_USER_ID,
+      data: {} as never,
+      backup: {
+        localState: {
+          retryQueue: [],
+          legacyRetryReviewArchive: [incomingMark],
+        },
+      } as never,
+      existingProjects: [],
+      actionQueueRestore: makeActionQueueRestore(),
+    });
+    operations.decodePreImage(marker);
+    const context = makeContext(marker);
+
+    try {
+      await operations.apply('retry-queue', context);
+      expect(localStorage.getItem(archiveKey)).toBe(appliedArchive);
+      await operations.verifyApplied('retry-queue', context);
+
+      const appliedBytesDrift = JSON.stringify(JSON.parse(appliedArchive) as unknown, null, 2);
+      localStorage.setItem(archiveKey, appliedBytesDrift);
+      await expect(operations.verifyApplied('retry-queue', context))
+        .rejects.toThrow(/durable read-back verification failed/);
+
+      localStorage.setItem(archiveKey, appliedArchive);
+      await operations.verifyApplied('retry-queue', context);
+      await operations.rollback('retry-queue', context);
+      expect(localStorage.getItem(archiveKey)).toBe(originalArchive);
+      await operations.verifyRolledBack('retry-queue', context);
+
+      const rolledBackBytesDrift = JSON.stringify(JSON.parse(originalArchive) as unknown, null, 2);
+      localStorage.setItem(archiveKey, rolledBackBytesDrift);
+      await expect(operations.verifyRolledBack('retry-queue', context))
+        .rejects.toThrow(/rollback read-back verification failed/);
+    } finally {
+      localStorage.removeItem(archiveKey);
       localStorage.removeItem('nanoflow.retry-queue');
     }
   });
@@ -1322,6 +1390,19 @@ function makeLegacyReviewItem(id: string, operationId: string, ownerUserId = OWN
     reason: 'terminal outcome requires review',
     quarantinedAt: '2026-06-16T00:00:00.000Z',
     ownerUserId,
+  };
+}
+
+function makeLegacyReviewArchiveMark(char: string): LegacyRetryReviewArchiveMark {
+  return {
+    evidenceDigest: `sha256:${char.repeat(64)}`,
+    operationId: `operation-review-${char}`,
+    id: `retry-review-${char}`,
+    reason: 'terminal outcome requires review',
+    quarantinedAt: '2026-06-16T00:00:00.000Z',
+    archivedAt: '2026-06-17T00:00:00.000Z',
+    exportToken: `export-token-${char}`,
+    exportedAt: '2026-06-17T00:00:00.000Z',
   };
 }
 

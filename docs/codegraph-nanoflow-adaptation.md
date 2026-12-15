@@ -1954,13 +1954,50 @@ turn, the fallback is adapter-first: run
 NanoFlow wrapper process and call `nanoflow_context_pack` plus
 `nanoflow_overlay_query`; for focused relations run
 `npm run codegraph:overlay:query -- --query "<symbol-or-relation>" --skip-refresh`.
-`codegraph:adapter:context` gives the fresh wrapper a smaller internal
-`NANOFLOW_CODEGRAPH_CONTEXT_PACK_TIMEOUT_MS` /
-`NANOFLOW_CODEGRAPH_OVERLAY_QUERY_TIMEOUT_MS` budget than the outer CLI request
-timeout. This guarantees base `codegraph_explore` hangs are surfaced as
-wrapper-owned `base-codegraph-timeout` diagnostics and `nanoflow.context.timeout`
-log entries before the adapter CLI itself times out. JSON output includes both
-`timeoutMs` and `wrapperRequestTimeoutMs` so operators can verify that separation.
+`codegraph:adapter:context` computes one entry-anchored monotonic caller
+deadline and derives a smaller wrapper budget
+(`NANOFLOW_CODEGRAPH_CONTEXT_PACK_TIMEOUT_MS` /
+`NANOFLOW_CODEGRAPH_OVERLAY_QUERY_TIMEOUT_MS`) before reserving response and
+shutdown headroom. This guarantees base `codegraph_explore` hangs are surfaced
+as wrapper-owned `base-codegraph-timeout` diagnostics and
+`nanoflow.context.timeout` log entries before the adapter CLI itself times out.
+JSON output includes `timeoutMs`, `timeoutMsExplicit`, `totalBudgetMs`, and
+`wrapperRequestTimeoutMs` so operators can verify the layers.
+
+#### Caller-owned timeout budget
+
+An explicit `--timeout-ms <n>` is the total adapter budget from process entry;
+worker-aware warm defaults must never enlarge it. Without an explicit budget,
+the indexed/shared-daemon path keeps its 180s cold/warm total budget (175s
+wrapper budget plus headroom), while a direct-session path keeps the 60s default.
+The explicit budget is passed through `NANOFLOW_CODEGRAPH_ADAPTER_TIMEOUT_EXPLICIT=1`
+and one absolute monotonic
+`NANOFLOW_CODEGRAPH_ADAPTER_DEADLINE_MONOTONIC_MS`; the wrapper uses that same
+remaining budget for context pack, overlay worker, timeout recovery grace, and
+each serialized MCP request. Startup worker prewarm is suppressed only for an
+explicit caller budget to avoid double-spending the deadline; on-demand worker
+execution remains enabled where supported.
+
+Every adapter MCP request (`initialize`, `tools/list`, each context retry, and
+standalone overlay provenance) computes its timer from the same absolute
+deadline instead of resetting a per-request budget. Controllable preflight
+`spawnSync` calls and the post-run MCP log analyzer are capped by the remaining
+budget; an exhausted analyzer budget degrades diagnostics instead of dropping
+already-usable base context. Shutdown targets only the adapter-owned wrapper
+process tree and never a shared daemon, other host wrappers, `.codegraph`
+database, or CURRENT receipt.
+
+If base context is usable and only standalone overlay provenance exhausts the
+remaining budget, the JSON result preserves `contextText` with partial/degraded
+outcome evidence (`ok=false`, `partial=true`, `contextUsable=true`, base
+available, overlay unavailable) instead of converting the whole response into
+an unrelated success or discarding base evidence.
+
+The budget is cooperatively enforced with bounded process cleanup and remains
+subject to OS scheduling and synchronous filesystem jitter; it is not a hard
+real-time guarantee. `codegraph:adapter:doctor --timeout-ms` remains a
+compatibility-accepted argument and is not part of this execution deadline
+contract.
 The adapter CLI also forwards `--max-files <n>` into `nanoflow_context_pack`
 so broad source-heavy queries can use the same native CodeGraph source-budget
 control instead of relying on terminal or agent output truncation. If the first
@@ -1981,7 +2018,7 @@ return `isError=true`, exact marker content, and
 that exact declared class, preserves it in direct and context diagnostics, and
 forces `summary.ok=false` if either path observes it. This does not change
 malformed, oversized, timeout, transport, or partial-native recovery precedence.
-When the adapter resolves a worker-enabled shared-daemon path, it extends its client/wrapper request budget to 180s (175s wrapper headroom) so a cold authenticated generation cannot be mislabeled `overlay-timeout` at the 60s CLI default. Explicit worker=0/direct-session fixtures retain their caller timeout and legacy behavior.
+When the adapter resolves a worker-enabled shared-daemon path without an explicit `--timeout-ms`, it keeps the 180s total budget (175s wrapper headroom) so a cold authenticated generation cannot be mislabeled `overlay-timeout` at the 60s CLI default. An explicit `--timeout-ms` remains authoritative across both adapter and wrapper budgets; explicit worker=0/direct-session fixtures retain their caller timeout and legacy behavior.
 For screenshot-level truncation or very wide queries, first
 retry `npm run codegraph:adapter:context -- --query "<same search>" --max-files 1 --json`;
 only then fall through to `codegraph:overlay:query --skip-refresh` or native

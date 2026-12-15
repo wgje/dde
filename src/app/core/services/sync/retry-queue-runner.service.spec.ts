@@ -1,7 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import type { RetryQueueItem } from './retry-queue.service';
+import { createRetryQueueServiceSpecHarness, resetRetryQueueServiceSpecEnvironment, type RetryQueueServiceSpecHarness } from './retry-queue-service.spec-fixture';
+import { createTask } from './retry-queue-test-data.spec-helpers';
 
 function readRetryQueueRunnerSource(): string {
   return readFileSync(
@@ -65,5 +68,84 @@ describe('RetryQueueRunnerLayer source boundaries', () => {
     );
     expect(warnMethod).toContain('this.logger.warn(message, data);');
     expect(warnMethod).toContain('catch {');
+  });
+});
+
+async function withRunnerHarness(run: (harness: RetryQueueServiceSpecHarness) => Promise<void>): Promise<void> {
+  const harness = createRetryQueueServiceSpecHarness();
+  try {
+    await run(harness);
+  } finally {
+    await harness.teardown();
+    resetRetryQueueServiceSpecEnvironment();
+  }
+}
+
+function reloadAfterOwnerAba(
+  harness: RetryQueueServiceSpecHarness,
+  rows: readonly RetryQueueItem[],
+): void {
+  const internals = harness.service as unknown as {
+    queue: RetryQueueItem[];
+    queueViewGeneration: number;
+    advanceOwnerSessionEpoch(): void;
+  };
+  harness.authServiceMock.currentUserId.mockReturnValue('owner-b');
+  internals.advanceOwnerSessionEpoch();
+  internals.queueViewGeneration += 1;
+  harness.authServiceMock.currentUserId.mockReturnValue('test-user');
+  internals.advanceOwnerSessionEpoch();
+  internals.queueViewGeneration += 1;
+  internals.queue = rows.map(row => structuredClone(row));
+}
+
+describe('RetryQueueRunnerLayer owner-session ABA fencing', () => {
+  it('does not settle or count a remote success when owner A->B->A reloads the same row during push', async () => {
+    await withRunnerHarness(async harness => {
+      const { service, handler } = harness;
+      service.add('task', 'upsert', createTask('aba-success-single'), 'project-aba', 'test-user', undefined, 'task_full_upsert');
+      harness.setOnline(true);
+      const initial = service.getItems();
+      expect(initial).toHaveLength(1);
+      vi.spyOn(handler, 'pushTask').mockImplementation(async () => {
+        reloadAfterOwnerAba(harness, initial);
+        return true;
+      });
+
+      const result = await service.processQueueSlice({ maxItems: 1, maxDurationMs: 1000 });
+
+      expect(result.remoteSuccessCount).toBe(0);
+      expect(result.remaining).toBe(1);
+      expect(result.completed).toBe(false);
+      expect(service.getItems().map(item => item.operationId)).toEqual([initial[0]!.operationId]);
+    });
+  });
+
+  it('keeps every reloaded row when owner A->B->A occurs during the second item of a multi-item slice', async () => {
+    await withRunnerHarness(async harness => {
+      const { service, handler } = harness;
+      for (const label of ['aba-success-first', 'aba-success-second']) {
+        service.add('task', 'upsert', createTask(label), 'project-aba-multi', 'test-user', undefined, 'task_full_upsert');
+      }
+      harness.setOnline(true);
+      const initial = service.getItems();
+      expect(initial).toHaveLength(2);
+      let pushCount = 0;
+      vi.spyOn(handler, 'pushTask').mockImplementation(async () => {
+        pushCount += 1;
+        if (pushCount === 2) reloadAfterOwnerAba(harness, initial);
+        return true;
+      });
+
+      const result = await service.processQueueSlice({ maxItems: 2, maxDurationMs: 1000 });
+
+      expect(pushCount).toBe(2);
+      expect(result.remoteSuccessCount).toBe(0);
+      expect(result.remaining).toBe(2);
+      expect(result.completed).toBe(false);
+      expect(service.getItems().map(item => item.operationId).sort()).toEqual(
+        initial.map(item => item.operationId).sort(),
+      );
+    });
   });
 });
