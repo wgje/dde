@@ -14,6 +14,7 @@ import { DisasterBackupService } from '../../services/disaster-backup.service';
 import { UserSessionService } from '../../services/user-session.service';
 import type { DeadLetterItem, QueuedAction } from '../../services/action-queue.types';
 import type { Connection, Task } from '../../models';
+import type { LegacyRetryReviewDeviceState } from '../../services/legacy-retry-review-backup.helpers';
 import type {
   LegacyRetryReviewArchiveRecord,
   LegacyRetryReviewEntry,
@@ -51,6 +52,7 @@ export class DemoDashboardMemoryService {
   private readonly retryItems = signal<RetryQueueItem[]>([]);
   private readonly reviewEntries = signal<LegacyRetryReviewEntry[]>([]);
   private readonly reviewArchive = signal<LegacyRetryReviewArchiveRecord[]>([]);
+  private readonly deviceReview = signal<LegacyRetryReviewDeviceState | null>(null);
   private reviewExport: LegacyRetryReviewExportToken | null = null;
   private legacyRecoveryMode: 'unknown' | 'settled' | 'replay-queued' = 'unknown';
   private legacyRecoveryMarkFails = false;
@@ -77,6 +79,14 @@ export class DemoDashboardMemoryService {
     this.retryItems.set(state === 'queue' || reviewState ? createRetryQueueFixture() : []);
     this.reviewEntries.set(state === 'review' || reviewRecoveryState ? createLegacyReviewFixture() : []);
     this.reviewArchive.set(state === 'review-archived' ? createLegacyReviewArchiveFixture() : []);
+    this.deviceReview.set(state.startsWith('legacy-device-') ? {
+      present: true,
+      recordCount: 1,
+      archivedEvidenceCount: 0,
+      exportable: true,
+      coverage: 'complete',
+      damaged: false,
+    } : null);
     this.reviewExport = null;
     this.legacyRecoveryMode = state === 'review-recover-settled'
       ? 'settled'
@@ -97,6 +107,7 @@ export class DemoDashboardMemoryService {
       this.syncState.update(value => ({ ...value, pendingCount: 1 }));
     }
     this.message.set('');
+    if (state === 'legacy-device-result') this.message.set('已导出');
     this.rejectDismiss = state === 'dismiss-failed';
     this.conflictReadUnavailable = state === 'conflicts-unavailable';
     const strictBlocked = state === 'conflicts-strict-v1-blocked';
@@ -158,6 +169,44 @@ export class DemoDashboardMemoryService {
     return { processed, failed: 0, movedToDeadLetter: 0, remoteSuccessCount: processed, settledRemoteSuccessCount: processed };
   }
   getItems(): RetryQueueItem[] { return structuredClone(this.retryItems()); }
+  getLegacyDeviceReviewState(): LegacyRetryReviewDeviceState | null {
+    const state = this.deviceReview();
+    return state ? structuredClone(state) : null;
+  }
+  exportLegacyDeviceReviewEvidence(): string | null {
+    const state = this.deviceReview();
+    if (!state?.present || !state.exportable) return null;
+    const rawValue = JSON.stringify([{
+      item: {
+        id: 'preview-legacy-device',
+        operationId: 'preview-legacy-device-operation',
+        sourceUserId: 'local-user',
+        type: 'task',
+        operation: 'upsert',
+        data: { id: 'preview-task', content: 'legacy-device-preview-sentinel' },
+        retryCount: 1,
+        createdAt: 1781539200000,
+      },
+      reason: 'legacy owner unknown',
+      quarantinedAt: '2026-06-16T00:00:00.000Z',
+      ownerUserId: '__legacy_unknown__',
+    }]);
+    return JSON.stringify({
+      schemaVersion: 1,
+      scope: 'inspect-only-device',
+      capturedAt: new Date().toISOString(),
+      coverage: state.coverage,
+      verifiedAbsent: false,
+      foreignEvidenceCount: 0,
+      snapshots: [{
+        storageKey: 'nanoflow.retry-queue.legacy-review.__legacy_unknown__',
+        ownerUserId: '__legacy_unknown__',
+        kind: 'review',
+        rawValue,
+        state: 'parsed',
+      }],
+    }, null, 2);
+  }
   async getLegacyReviewEntries(): Promise<LegacyRetryReviewEntry[]> {
     return structuredClone(this.reviewEntries());
   }

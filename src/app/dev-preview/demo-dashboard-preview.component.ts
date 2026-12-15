@@ -62,7 +62,7 @@ export class DemoDashboardPreviewComponent implements AfterViewInit {
   }
   private applyFixtureTab(): void {
     const value = this.state().replace(/-(dark|light)$/, '');
-    const tab = value.startsWith('safety-export') || value.startsWith('queue') || value === 'review' || value.startsWith('review-recover') || value === 'review-archived' || value.startsWith('failures') || value === 'dismissed' || value === 'dismiss-failed'
+    const tab = value.startsWith('safety-export') || value.startsWith('queue') || value.startsWith('legacy-device-') || value === 'review' || value.startsWith('review-recover') || value === 'review-archived' || value.startsWith('failures') || value === 'dismissed' || value === 'dismiss-failed'
       ? 'queue'
       : ['decision-pending', 'decision-ready', 'conflicts', 'conflicts-design', 'conflicts-preview-unconfirmed', 'conflicts-unavailable', 'conflicts-stale-snapshot', 'conflicts-strict-v1-blocked', 'resolved'].includes(value) || value.startsWith('conflicts-') ? 'conflicts' : 'status';
     if (!this.dashboard) return;

@@ -41,6 +41,7 @@ import { ProjectStore } from '../../core/state/stores';
 import { ProjectStateService } from '../../../services/project-state.service';
 import { LoggerService } from '../../../services/logger.service';
 import { DisasterBackupService } from '../../../services/disaster-backup.service';
+import type { LegacyRetryReviewDeviceState } from '../../../services/legacy-retry-review-backup.helpers';
 
 interface ManualSyncResult { title: string; message: string; requiresConflictReview?: boolean; }
 
@@ -403,6 +404,10 @@ export class DashboardModalComponent implements OnInit {
   readonly legacyReviewResult = signal<LegacyReviewUiResult | null>(null);
   readonly showLegacyReviewArchive = signal(false);
   readonly legacyReviewCount = computed(() => this.legacyReviewEntries().length);
+  /** Unknown-owner evidence stays device-local: existence plus inspect-only export, never owner review. */
+  readonly legacyDeviceReview = signal<LegacyRetryReviewDeviceState | null>(null);
+  readonly legacyDeviceReviewVisible = computed(() => this.legacyDeviceReview()?.present === true);
+  readonly isExportingLegacyDeviceReview = signal(false);
   readonly queueBadgeCount = computed(() =>
     this.pendingCount() + this.retryQueueItems().length + this.legacyReviewCount() + this.deadLetterCount());
   private readonly legacyReviewExportedDigests = signal<ReadonlySet<string>>(new Set());
@@ -619,6 +624,41 @@ export class DashboardModalComponent implements OnInit {
     }
   }
 
+  async exportLegacyDeviceReviewEvidence(): Promise<void> {
+    if (this.isExportingLegacyDeviceReview()) return;
+    const reviewState = this.readLegacyDeviceReviewState();
+    this.legacyDeviceReview.set(reviewState?.present ? reviewState : null);
+    if (!reviewState?.present) return;
+    if (!reviewState.exportable) {
+      this.toastService.error('导出失败', '本机旧记录仍保留。');
+      return;
+    }
+    if (typeof this.retryQueue.exportLegacyDeviceReviewEvidence !== 'function') {
+      this.toastService.error('导出失败', '本机旧记录仍保留。');
+      return;
+    }
+
+    this.isExportingLegacyDeviceReview.set(true);
+    try {
+      const evidenceJson = await this.retryQueue.exportLegacyDeviceReviewEvidence();
+      if (typeof evidenceJson !== 'string' || evidenceJson.trim().length === 0) {
+        this.toastService.error('导出失败', '本机旧记录仍保留。');
+        return;
+      }
+      const stamp = new Date().toISOString().slice(0, 19).replace(/:/g, '-');
+      this.downloadBlob(
+        new Blob([evidenceJson], { type: 'application/json' }),
+        `nanoflow-legacy-device-evidence-${stamp}.json`,
+      );
+      this.toastService.success('已导出');
+    } catch (error) {
+      this.logger.warn('导出本机旧记录失败', error);
+      this.toastService.error('导出失败', '本机旧记录仍保留。');
+    } finally {
+      this.isExportingLegacyDeviceReview.set(false);
+    }
+  }
+
   private async readBlobText(blob: Blob): Promise<string> {
     if (typeof blob.text === 'function') return blob.text();
     return new Promise((resolve, reject) => {
@@ -741,7 +781,9 @@ export class DashboardModalComponent implements OnInit {
   async loadQueueDiagnostics(options: { preserveExportedDigests?: boolean } = {}): Promise<void> {
     const generation = ++this.legacyReviewLoadGeneration;
     const owner = this.authService.currentUserId();
+    const legacyDeviceReview = this.readLegacyDeviceReviewState();
     this.retryQueueItems.set(this.readRetryQueueItems());
+    this.legacyDeviceReview.set(legacyDeviceReview?.present ? legacyDeviceReview : null);
     this.legacyReviewLoading.set(true);
     this.legacyReviewReadError.set(null);
     try {
@@ -780,6 +822,17 @@ export class DashboardModalComponent implements OnInit {
     } finally {
       if (generation === this.legacyReviewLoadGeneration) this.legacyReviewLoading.set(false);
     }
+  }
+
+  private readLegacyDeviceReviewState(): LegacyRetryReviewDeviceState | null {
+    if (typeof this.retryQueue.getLegacyDeviceReviewState !== 'function') return null;
+    let reviewState: LegacyRetryReviewDeviceState | null = null;
+    try {
+      reviewState = this.retryQueue.getLegacyDeviceReviewState();
+    } catch (error) {
+      this.logger.warn('读取本机旧记录状态失败', error);
+    }
+    return reviewState;
   }
 
   private readRetryQueueItems(): RetryQueueItem[] {

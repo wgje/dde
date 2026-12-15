@@ -445,3 +445,423 @@ export function extractLegacyRetryReviewFromPackage(value: unknown): unknown[] |
 function isPlainRecord(value: unknown): value is UnknownRecord {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
+// ==================== 设备级 inspect-only 证据（unknown owner） ====================
+//
+// 这些字节不属于任何登录账号：它们只存在于本设备的 unknown-owner quarantine。
+// 因此设备证据独立于 owner 包：可导出/可检查，但永不改归属、永不进入 replay，
+// 恢复时也只能追加到独立设备 archive，不能覆盖当前 quarantine。
+
+export const LEGACY_RETRY_REVIEW_DEVICE_OWNER_USER_ID = '__legacy_unknown__' as const;
+export const LEGACY_RETRY_REVIEW_DEVICE_SCOPE = 'inspect-only-device' as const;
+export const LEGACY_RETRY_REVIEW_DEVICE_ARCHIVE_STORAGE_KEY = 'nanoflow.retry-queue.legacy-review-device-archive';
+const LEGACY_RETRY_REVIEW_DEVICE_SCHEMA_VERSION = 1;
+const LEGACY_RETRY_REVIEW_DEVICE_ARCHIVE_SCHEMA_VERSION = 1;
+
+export interface LegacyRetryReviewDeviceSnapshot {
+  storageKey: string;
+  ownerUserId: typeof LEGACY_RETRY_REVIEW_DEVICE_OWNER_USER_ID;
+  kind: 'review';
+  rawValue: string;
+  state: 'parsed' | 'damaged';
+}
+
+export interface LegacyRetryReviewDeviceEnvelope {
+  schemaVersion: typeof LEGACY_RETRY_REVIEW_DEVICE_SCHEMA_VERSION;
+  scope: typeof LEGACY_RETRY_REVIEW_DEVICE_SCOPE;
+  capturedAt: string;
+  coverage: 'complete' | 'blocked';
+  verifiedAbsent: boolean;
+  foreignEvidenceCount: number;
+  snapshots: LegacyRetryReviewDeviceSnapshot[];
+}
+
+export interface LegacyRetryReviewDeviceArchiveEntry {
+  capturedAt: string;
+  reason: 'restore';
+  snapshots: LegacyRetryReviewDeviceSnapshot[];
+}
+
+export interface LegacyRetryReviewDeviceArchiveEnvelope {
+  schemaVersion: typeof LEGACY_RETRY_REVIEW_DEVICE_ARCHIVE_SCHEMA_VERSION;
+  scope: typeof LEGACY_RETRY_REVIEW_DEVICE_SCOPE;
+  updatedAt: string;
+  entries: LegacyRetryReviewDeviceArchiveEntry[];
+}
+
+export interface LegacyRetryReviewDeviceState {
+  present: boolean;
+  recordCount: number;
+  archivedEvidenceCount: number;
+  exportable: boolean;
+  coverage: 'complete' | 'blocked';
+  damaged: boolean;
+}
+
+type LegacyRetryReviewDeviceReadStorage = Pick<Storage, 'getItem'>;
+type LegacyRetryReviewDeviceWriteStorage = Pick<Storage, 'getItem' | 'setItem'> & Partial<Pick<Storage, 'removeItem'>>;
+
+function legacyRetryReviewDeviceQuarantineKey(): string {
+  return ownerScopedLegacyRetryReviewStorageKey(LEGACY_RETRY_REVIEW_DEVICE_OWNER_USER_ID);
+}
+
+function resolveLegacyRetryReviewDeviceStorage(
+  storage?: LegacyRetryReviewDeviceReadStorage,
+): LegacyRetryReviewDeviceReadStorage {
+  if (storage) return storage;
+  if (typeof localStorage === 'undefined') {
+    throw new Error('legacy retry review device storage is unavailable');
+  }
+  return localStorage;
+}
+
+/**
+ * Device evidence deliberately cannot use the owner-scoped parser: the reason a
+ * record is in __legacy_unknown__ is often that sourceUserId is missing or still
+ * the local-mode id. Structural validity is sufficient for inspect-only capture.
+ */
+function isParsableLegacyRetryReviewDeviceValue(rawValue: string): boolean {
+  try {
+    const parsed: unknown = JSON.parse(rawValue);
+    if (!Array.isArray(parsed)) return false;
+    const ids = new Set<string>();
+    const operationIds = new Set<string>();
+    for (const record of parsed) {
+      if (!isRecord(record) || record['ownerUserId'] !== LEGACY_RETRY_REVIEW_DEVICE_OWNER_USER_ID) return false;
+      if (!nonEmptyString(record['reason'])) return false;
+      const quarantinedAt = nonEmptyString(record['quarantinedAt']);
+      if (!quarantinedAt || Number.isNaN(Date.parse(quarantinedAt))) return false;
+      const item = record['item'];
+      if (!isRecord(item)) return false;
+      const id = nonEmptyString(item['id']);
+      const operationId = nonEmptyString(item['operationId']);
+      if (!id || !operationId) return false;
+      if (!nonEmptyString(item['type']) || !nonEmptyString(item['operation'])) return false;
+      const data = item['data'];
+      if (!isRecord(data) || !nonEmptyString(data['id'])) return false;
+      if (ids.has(id) || operationIds.has(operationId)) return false;
+      ids.add(id);
+      operationIds.add(operationId);
+      const versions = record['retainedVersions'];
+      if (versions !== undefined) {
+        if (!Array.isArray(versions)) return false;
+        for (const version of versions) {
+          if (!isRecord(version)
+            || version['ownerUserId'] !== LEGACY_RETRY_REVIEW_DEVICE_OWNER_USER_ID
+            || version['retainedVersions'] !== undefined) return false;
+          const versionItem = version['item'];
+          if (!isRecord(versionItem) || versionItem['id'] !== id
+            || !nonEmptyString(versionItem['operationId'])) return false;
+        }
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function legacyRetryReviewDeviceSnapshotState(rawValue: string): 'parsed' | 'damaged' {
+  return isParsableLegacyRetryReviewDeviceValue(rawValue) ? 'parsed' : 'damaged';
+}
+
+function assertLegacyRetryReviewDeviceSnapshots(
+  snapshots: unknown,
+  prefix: string,
+): asserts snapshots is LegacyRetryReviewDeviceSnapshot[] {
+  if (!Array.isArray(snapshots)) throw new Error(`${prefix} must be an array`);
+  const expectedKey = legacyRetryReviewDeviceQuarantineKey();
+  const seen = new Set<string>();
+  snapshots.forEach((candidate, index) => {
+    const label = `${prefix}[${index}]`;
+    if (!isRecord(candidate)) throw new Error(`${label} must be an object`);
+    if (candidate['storageKey'] !== expectedKey) {
+      throw new Error(`${label}.storageKey is not the canonical unknown-owner quarantine key`);
+    }
+    if (candidate['ownerUserId'] !== LEGACY_RETRY_REVIEW_DEVICE_OWNER_USER_ID) {
+      throw new Error(`${label}.ownerUserId must be ${LEGACY_RETRY_REVIEW_DEVICE_OWNER_USER_ID}`);
+    }
+    if (candidate['kind'] !== 'review') throw new Error(`${label}.kind must be review`);
+    if (typeof candidate['rawValue'] !== 'string') throw new Error(`${label}.rawValue must be a string`);
+    const state = candidate['state'];
+    if (state !== 'parsed' && state !== 'damaged') {
+      throw new Error(`${label}.state must be parsed or damaged`);
+    }
+    const identity = `${candidate['storageKey']}\u0000${candidate['rawValue']}`;
+    if (seen.has(identity)) throw new Error(`${label} duplicates retained bytes`);
+    seen.add(identity);
+    const parsedState = legacyRetryReviewDeviceSnapshotState(candidate['rawValue'] as string);
+    if (state === 'parsed' && parsedState !== 'parsed') {
+      throw new Error(`${label} is marked parsed but its bytes are not valid unknown-owner review evidence`);
+    }
+    if (state === 'damaged' && parsedState !== 'damaged') {
+      throw new Error(`${label} is marked damaged but its bytes are valid review evidence`);
+    }
+  });
+}
+
+export function assertLegacyRetryReviewDeviceEnvelope(
+  value: unknown,
+): asserts value is LegacyRetryReviewDeviceEnvelope {
+  if (!isRecord(value)) throw new Error('legacy retry review device envelope must be an object');
+  if (value['schemaVersion'] !== LEGACY_RETRY_REVIEW_DEVICE_SCHEMA_VERSION) {
+    throw new Error('legacy retry review device schemaVersion is unsupported');
+  }
+  if (value['scope'] !== LEGACY_RETRY_REVIEW_DEVICE_SCOPE) {
+    throw new Error('legacy retry review device scope must be inspect-only-device');
+  }
+  if (typeof value['capturedAt'] !== 'string' || Number.isNaN(Date.parse(value['capturedAt']))) {
+    throw new Error('legacy retry review device capturedAt must be a timestamp');
+  }
+  if (value['coverage'] !== 'complete' && value['coverage'] !== 'blocked') {
+    throw new Error('legacy retry review device coverage is invalid');
+  }
+  if (typeof value['verifiedAbsent'] !== 'boolean') {
+    throw new Error('legacy retry review device verifiedAbsent must be boolean');
+  }
+  if (!Number.isInteger(value['foreignEvidenceCount']) || (value['foreignEvidenceCount'] as number) < 0) {
+    throw new Error('legacy retry review device foreignEvidenceCount must be a non-negative integer');
+  }
+  if (value['foreignEvidenceCount'] !== 0) {
+    throw new Error('legacy retry review device envelope must not carry foreign evidence');
+  }
+  assertLegacyRetryReviewDeviceSnapshots(value['snapshots'], 'legacy retry review device snapshots');
+  if (value['verifiedAbsent'] !== ((value['snapshots'] as unknown[]).length === 0)) {
+    throw new Error('legacy retry review device verifiedAbsent is inconsistent');
+  }
+}
+
+function parseLegacyRetryReviewDeviceArchive(
+  raw: string | null,
+): LegacyRetryReviewDeviceArchiveEnvelope {
+  if (raw === null || raw === '') {
+    return {
+      schemaVersion: LEGACY_RETRY_REVIEW_DEVICE_ARCHIVE_SCHEMA_VERSION,
+      scope: LEGACY_RETRY_REVIEW_DEVICE_SCOPE,
+      updatedAt: new Date(0).toISOString(),
+      entries: [],
+    };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error('legacy retry review device archive is not JSON');
+  }
+  if (!isRecord(parsed)
+    || parsed['schemaVersion'] !== LEGACY_RETRY_REVIEW_DEVICE_ARCHIVE_SCHEMA_VERSION
+    || parsed['scope'] !== LEGACY_RETRY_REVIEW_DEVICE_SCOPE
+    || typeof parsed['updatedAt'] !== 'string' || Number.isNaN(Date.parse(parsed['updatedAt']))
+    || !Array.isArray(parsed['entries'])) {
+    throw new Error('legacy retry review device archive envelope is invalid');
+  }
+  const entries = parsed['entries'].map((entry, index): LegacyRetryReviewDeviceArchiveEntry => {
+    if (!isRecord(entry)
+      || entry['reason'] !== 'restore'
+      || typeof entry['capturedAt'] !== 'string' || Number.isNaN(Date.parse(entry['capturedAt']))) {
+      throw new Error(`legacy retry review device archive entry ${index} is invalid`);
+    }
+    assertLegacyRetryReviewDeviceSnapshots(
+      entry['snapshots'],
+      `legacy retry review device archive entries[${index}].snapshots`,
+    );
+    return {
+      capturedAt: entry['capturedAt'],
+      reason: 'restore',
+      snapshots: entry['snapshots'].map(snapshot => ({ ...snapshot })),
+    };
+  });
+  return {
+    schemaVersion: LEGACY_RETRY_REVIEW_DEVICE_ARCHIVE_SCHEMA_VERSION,
+    scope: LEGACY_RETRY_REVIEW_DEVICE_SCOPE,
+    updatedAt: parsed['updatedAt'],
+    entries,
+  };
+}
+
+function dedupeLegacyRetryReviewDeviceSnapshots(
+  snapshots: readonly LegacyRetryReviewDeviceSnapshot[],
+): LegacyRetryReviewDeviceSnapshot[] {
+  const seen = new Set<string>();
+  const deduped: LegacyRetryReviewDeviceSnapshot[] = [];
+  for (const snapshot of snapshots) {
+    const identity = `${snapshot.storageKey}\u0000${snapshot.rawValue}`;
+    if (seen.has(identity)) continue;
+    seen.add(identity);
+    deduped.push(snapshot);
+  }
+  return deduped;
+}
+
+function legacyRetryReviewDeviceSnapshotsDigest(
+  snapshots: readonly LegacyRetryReviewDeviceSnapshot[],
+): string {
+  return JSON.stringify(
+    snapshots
+      .map(snapshot => [snapshot.storageKey, snapshot.rawValue, snapshot.state])
+      .sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right))),
+  );
+}
+
+export function parseLegacyRetryReviewDeviceArchiveStorageValue(
+  raw: string | null,
+): LegacyRetryReviewDeviceArchiveEnvelope {
+  return parseLegacyRetryReviewDeviceArchive(raw);
+}
+
+export function captureLegacyRetryReviewDeviceRecovery(
+  storage: LegacyRetryReviewDeviceReadStorage = resolveLegacyRetryReviewDeviceStorage(),
+  now: Date = new Date(),
+): LegacyRetryReviewDeviceEnvelope {
+  const quarantineKey = legacyRetryReviewDeviceQuarantineKey();
+  const snapshots: LegacyRetryReviewDeviceSnapshot[] = [];
+  const activeRaw = storage.getItem(quarantineKey);
+  if (activeRaw !== null) {
+    snapshots.push({
+      storageKey: quarantineKey,
+      ownerUserId: LEGACY_RETRY_REVIEW_DEVICE_OWNER_USER_ID,
+      kind: 'review',
+      rawValue: activeRaw,
+      state: legacyRetryReviewDeviceSnapshotState(activeRaw),
+    });
+  }
+  let archiveEntries: LegacyRetryReviewDeviceArchiveEntry[] = [];
+  let archiveReadable = true;
+  try {
+    archiveEntries = parseLegacyRetryReviewDeviceArchive(
+      storage.getItem(LEGACY_RETRY_REVIEW_DEVICE_ARCHIVE_STORAGE_KEY),
+    ).entries;
+  } catch {
+    // A damaged or foreign-schema device archive must never block the escape
+    // export of the unknown-owner quarantine bytes that are still present.
+    archiveReadable = false;
+  }
+  for (const entry of archiveEntries) snapshots.push(...entry.snapshots);
+  const merged = dedupeLegacyRetryReviewDeviceSnapshots(snapshots);
+  return {
+    schemaVersion: LEGACY_RETRY_REVIEW_DEVICE_SCHEMA_VERSION,
+    scope: LEGACY_RETRY_REVIEW_DEVICE_SCOPE,
+    capturedAt: now.toISOString(),
+    coverage: archiveReadable ? 'complete' : 'blocked',
+    verifiedAbsent: merged.length === 0,
+    foreignEvidenceCount: 0,
+    snapshots: merged,
+  };
+}
+
+export function getLegacyRetryReviewDeviceState(
+  storage: LegacyRetryReviewDeviceReadStorage = resolveLegacyRetryReviewDeviceStorage(),
+): LegacyRetryReviewDeviceState {
+  const activeRaw = storage.getItem(legacyRetryReviewDeviceQuarantineKey());
+  const activeDamaged = activeRaw !== null && legacyRetryReviewDeviceSnapshotState(activeRaw) === 'damaged';
+  let activeRecordCount = 0;
+  if (activeRaw !== null) {
+    if (activeDamaged) {
+      activeRecordCount = 1;
+    } else {
+      try {
+        const parsed = JSON.parse(activeRaw) as unknown;
+        activeRecordCount = Array.isArray(parsed) ? parsed.length : 1;
+      } catch {
+        activeRecordCount = 1;
+      }
+    }
+  }
+  const envelope = captureLegacyRetryReviewDeviceRecovery(storage);
+  const archivedEvidenceCount = envelope.snapshots
+    .filter(snapshot => snapshot.rawValue !== activeRaw)
+    .length;
+  return {
+    present: activeRaw !== null || archivedEvidenceCount > 0,
+    recordCount: activeRecordCount + archivedEvidenceCount,
+    archivedEvidenceCount,
+    exportable: true,
+    coverage: envelope.coverage,
+    damaged: activeDamaged,
+  };
+}
+
+export function appendLegacyRetryReviewDeviceArchive(
+  envelope: LegacyRetryReviewDeviceEnvelope,
+  options: { storage?: LegacyRetryReviewDeviceWriteStorage; now?: Date } = {},
+): { appended: boolean; totalSnapshots: number } {
+  assertLegacyRetryReviewDeviceEnvelope(envelope);
+  const storage = options.storage ?? (typeof localStorage === 'undefined' ? null : localStorage);
+  if (!storage) throw new Error('legacy retry review device storage is unavailable');
+  const archive = parseLegacyRetryReviewDeviceArchive(
+    storage.getItem(LEGACY_RETRY_REVIEW_DEVICE_ARCHIVE_STORAGE_KEY),
+  );
+  const existingSnapshots = dedupeLegacyRetryReviewDeviceSnapshots(
+    archive.entries.flatMap(entry => entry.snapshots),
+  );
+  if (envelope.snapshots.length === 0) {
+    return { appended: false, totalSnapshots: existingSnapshots.length };
+  }
+  const incomingDigest = legacyRetryReviewDeviceSnapshotsDigest(envelope.snapshots);
+  const alreadyRetained = archive.entries.some(
+    entry => legacyRetryReviewDeviceSnapshotsDigest(entry.snapshots) === incomingDigest,
+  );
+  if (alreadyRetained) {
+    return { appended: false, totalSnapshots: existingSnapshots.length };
+  }
+  const entries: LegacyRetryReviewDeviceArchiveEntry[] = [
+    ...archive.entries,
+    {
+      capturedAt: envelope.capturedAt,
+      reason: 'restore',
+      snapshots: envelope.snapshots.map(snapshot => ({ ...snapshot })),
+    },
+  ];
+  storage.setItem(LEGACY_RETRY_REVIEW_DEVICE_ARCHIVE_STORAGE_KEY, JSON.stringify({
+    schemaVersion: LEGACY_RETRY_REVIEW_DEVICE_ARCHIVE_SCHEMA_VERSION,
+    scope: LEGACY_RETRY_REVIEW_DEVICE_SCOPE,
+    updatedAt: (options.now ?? new Date()).toISOString(),
+    entries,
+  }));
+  return {
+    appended: true,
+    totalSnapshots: dedupeLegacyRetryReviewDeviceSnapshots(
+      entries.flatMap(entry => entry.snapshots),
+    ).length,
+  };
+}
+
+export function restoreLegacyRetryReviewDeviceEvidence(
+  value: unknown,
+  options: { storage?: LegacyRetryReviewDeviceWriteStorage; now?: Date } = {},
+): { appended: boolean; totalSnapshots: number } {
+  if (value === undefined) {
+    const storage = options.storage ?? (typeof localStorage === 'undefined' ? null : localStorage);
+    if (!storage) return { appended: false, totalSnapshots: 0 };
+    const archive = parseLegacyRetryReviewDeviceArchive(
+      storage.getItem(LEGACY_RETRY_REVIEW_DEVICE_ARCHIVE_STORAGE_KEY),
+    );
+    return {
+      appended: false,
+      totalSnapshots: dedupeLegacyRetryReviewDeviceSnapshots(
+        archive.entries.flatMap(entry => entry.snapshots),
+      ).length,
+    };
+  }
+  assertLegacyRetryReviewDeviceEnvelope(value);
+  return appendLegacyRetryReviewDeviceArchive(value, options);
+}
+
+export function restoreLegacyRetryReviewDeviceArchiveStorageValue(
+  value: string | null | undefined,
+): void {
+  if (value === undefined) return;
+  if (value !== null) parseLegacyRetryReviewDeviceArchive(value);
+  if (typeof localStorage === 'undefined') {
+    if (value === null) return;
+    throw new Error('legacy retry review device archive localStorage is unavailable');
+  }
+  if (value === null) localStorage.removeItem(LEGACY_RETRY_REVIEW_DEVICE_ARCHIVE_STORAGE_KEY);
+  else localStorage.setItem(LEGACY_RETRY_REVIEW_DEVICE_ARCHIVE_STORAGE_KEY, value);
+}
+
+export function exportLegacyRetryReviewDeviceEvidenceJson(
+  storage: LegacyRetryReviewDeviceReadStorage = resolveLegacyRetryReviewDeviceStorage(),
+  now: Date = new Date(),
+): string {
+  return JSON.stringify(captureLegacyRetryReviewDeviceRecovery(storage, now), null, 2);
+}

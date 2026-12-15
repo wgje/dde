@@ -4,7 +4,11 @@ import type { FocusConflictArchiveRecord } from './focus-conflict-archive.helper
 import type { SyncRpcResult, SyncRpcStatus, TaskWriteIntent } from './sync-rpc-client.service';
 import { buildStoreRestoreOperations } from './data-safety-package-restore-plan.helpers';
 import { validateDataSafetyPackageContents } from './data-safety-package-validation.helpers';
-import type { LegacyRetryReviewArchiveMark, LegacyRetryReviewBackupItem } from './legacy-retry-review-backup.helpers';
+import type {
+  LegacyRetryReviewArchiveMark,
+  LegacyRetryReviewBackupItem,
+  LegacyRetryReviewDeviceEnvelope,
+} from './legacy-retry-review-backup.helpers';
 import type { LegacyActionReviewOwnerEnvelope } from './legacy-action-review-backup.helpers';
 import type { BackupPendingOfflineSnapshotWrite } from '../../supabase/functions/_shared/backup-utils';
 import type { DataSafetyPendingSnapshotJournal } from './data-safety-pending-snapshot.helpers';
@@ -76,6 +80,8 @@ export interface DataSafetyLocalStateSnapshot {
   legacyRetryReview?: LegacyRetryReviewBackupItem[];
   /** Non-destructive archive marks (digest overlay); original review bytes stay in legacyRetryReview. */
   legacyRetryReviewArchive?: LegacyRetryReviewArchiveMark[];
+  /** Device-only inspect-only unknown-owner review bytes; never owner-assigned or replayed. */
+  legacyRetryReviewDevice?: LegacyRetryReviewDeviceEnvelope;
   /** Legacy ActionQueue evidence remains raw/inspect-only and never replays as a queue action. */
   legacyActionReview?: LegacyActionReviewOwnerEnvelope;
   actionQueue: DataSafetyQueuedAction[];
@@ -239,6 +245,7 @@ export interface DataSafetyIntegritySnapshot {
     retryQueue: number;
     legacyRetryReview?: number;
     legacyActionReview?: number;
+    legacyRetryReviewDevice?: number;
     actionQueue: number;
     deadLetters: number;
     pendingSnapshots?: number;
@@ -535,6 +542,7 @@ function buildTableCounts(
 ): DataSafetyIntegritySnapshot['tableCounts'] {
   const legacyRetryReviewCount = (localState.legacyRetryReview ?? []).length;
   const legacyActionReviewCount = localState.legacyActionReview?.snapshots.length ?? 0;
+  const legacyRetryReviewDeviceCount = localState.legacyRetryReviewDevice?.snapshots.length ?? 0;
   const pendingSnapshotCount = (localState.offlineSnapshots?.pendingWrites ?? []).length;
   return {
     projects: localData.projects.length,
@@ -546,6 +554,7 @@ function buildTableCounts(
     deadLetters: localState.deadLetters.length,
     ...(legacyRetryReviewCount > 0 ? { legacyRetryReview: legacyRetryReviewCount } : {}),
     ...(legacyActionReviewCount > 0 ? { legacyActionReview: legacyActionReviewCount } : {}),
+    ...(legacyRetryReviewDeviceCount > 0 ? { legacyRetryReviewDevice: legacyRetryReviewDeviceCount } : {}),
     ...(pendingSnapshotCount > 0 ? { pendingSnapshots: pendingSnapshotCount } : {}),
   };
 }

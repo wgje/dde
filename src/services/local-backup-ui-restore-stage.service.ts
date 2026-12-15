@@ -61,6 +61,8 @@ import {
   ownerScopedLegacyRetryReviewArchiveStorageKey,
   parseLegacyRetryReviewArchiveStorageValue,
   parseLegacyRetryReviewItems,
+  restoreLegacyRetryReviewDeviceArchiveStorageValue,
+  restoreLegacyRetryReviewDeviceEvidence,
   restoreOwnerScopedLegacyRetryReviewArchiveStorageValue,
   restoreOwnerScopedLegacyRetryReviewStorageValue,
   serializeLegacyRetryReviewArchiveMarks,
@@ -692,6 +694,9 @@ export class LocalBackupUiRestoreStageService {
         ownerUserId,
         context,
       );
+      await context.checkpoint();
+      restoreLegacyRetryReviewDeviceEvidence(input.backup.localState?.legacyRetryReviewDevice);
+      await context.checkpoint();
       return restoredCount;
     });
   }
@@ -746,6 +751,9 @@ export class LocalBackupUiRestoreStageService {
       ...(preImage.legacyReviewArchiveLocalStorageValue === undefined
         ? {}
         : { legacyReviewArchiveLocalStorageValue: snapshot.legacyRetryReviewArchiveLocalStorageValue ?? null }),
+      ...(preImage.legacyReviewDeviceArchiveLocalStorageValue === undefined
+        ? {}
+        : { legacyReviewDeviceArchiveLocalStorageValue: snapshot.legacyRetryReviewDeviceArchiveLocalStorageValue ?? null }),
       ...(preImage.legacyActionReview === undefined
         ? {}
         : { legacyActionReview: snapshot.legacyActionReviewLocalStorageValue }),
@@ -782,6 +790,13 @@ export class LocalBackupUiRestoreStageService {
         restoreOwnerScopedLegacyRetryReviewArchiveStorageValue(
           ownerUserId,
           snapshot.legacyReviewArchiveLocalStorageValue,
+        );
+        await context.checkpoint();
+      }
+      if (snapshot.legacyReviewDeviceArchiveLocalStorageValue !== undefined) {
+        await context.checkpoint();
+        restoreLegacyRetryReviewDeviceArchiveStorageValue(
+          snapshot.legacyReviewDeviceArchiveLocalStorageValue,
         );
         await context.checkpoint();
       }

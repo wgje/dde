@@ -119,6 +119,12 @@
 .dashboard-panel .queue-action-summary { font-size:14px; font-weight:600; color:var(--ink); }
 .dashboard-panel .queue-action-button { min-height:44px; padding:8px 14px; border:0; border-radius:8px; background:var(--accent); color:#fff; font:inherit; font-size:14px; font-weight:600; }
 .dashboard-panel .queue-action-button:disabled { opacity:.55; cursor:not-allowed; }
+.dashboard-panel .legacy-device-row { display:flex; align-items:center; justify-content:space-between; gap:12px; min-height:48px; margin-bottom:12px; padding:4px 0; border-block:1px solid var(--line); color:var(--ink); font-size:14px; }
+.dashboard-panel .legacy-device-label { font-weight:500; }
+.dashboard-panel .legacy-device-export { min-height:44px; padding:8px 12px; border:1px solid var(--line); border-radius:8px; background:var(--surface); color:var(--ink); font:inherit; cursor:pointer; }
+.dashboard-panel .legacy-device-export:hover:not(:disabled) { border-color:var(--accent); color:var(--accent); }
+.dashboard-panel .legacy-device-export:disabled { opacity:.5; cursor:not-allowed; }
+.dashboard-panel .legacy-device-export:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
 .dashboard-panel .review-section { padding:16px; border:1px solid var(--line); border-radius:12px; background:var(--surface); color:var(--ink); }
 .dashboard-panel .review-header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; }
 .dashboard-panel .review-header h3 { margin:0; font-size:15px; font-weight:600; }

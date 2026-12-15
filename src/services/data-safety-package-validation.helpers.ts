@@ -1,6 +1,7 @@
 import { assertFocusConflictArchiveRecordShape } from './focus-conflict-archive.helpers';
 import { getUnsafeTaskWriteFields } from '../utils/task-write-payload-integrity';
 import {
+  assertLegacyRetryReviewDeviceEnvelope,
   collectLegacyRetryReviewQueueIdentityOverlapErrors,
   collectLegacyRetryReviewValidationErrors,
   isLegacyRetryReviewArchiveMark,
@@ -96,6 +97,13 @@ function validateDataSafetyLocalState(
     const marks = value['legacyRetryReviewArchive'];
     if (!Array.isArray(marks) || !marks.every(isLegacyRetryReviewArchiveMark)) {
       errors.push('localState.legacyRetryReviewArchive must contain valid archive marks');
+    }
+  }
+  if (value['legacyRetryReviewDevice'] !== undefined) {
+    try {
+      assertLegacyRetryReviewDeviceEnvelope(value['legacyRetryReviewDevice']);
+    } catch (error) {
+      errors.push(`localState.legacyRetryReviewDevice is invalid: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
   validateDataSafetyLegacyActionReview(value['legacyActionReview'], errors, ownerUserId);
@@ -280,6 +288,15 @@ function validateDataSafetyIntegrity(value: unknown, localState: unknown, errors
     } else if (reviewItems.length > 0
       && (!isRecord(tableCounts) || tableCounts['legacyRetryReview'] !== reviewItems.length)) {
       errors.push('integrity.tableCounts.legacyRetryReview must match localState.legacyRetryReview');
+    }
+  }
+
+  if (isRecord(localState) && localState['legacyRetryReviewDevice'] !== undefined) {
+    const tableCounts = value['tableCounts'];
+    const device = localState['legacyRetryReviewDevice'];
+    const count = isRecord(device) && Array.isArray(device['snapshots']) ? device['snapshots'].length : -1;
+    if (count < 0 || count > 0 && (!isRecord(tableCounts) || tableCounts['legacyRetryReviewDevice'] !== count)) {
+      errors.push('integrity.tableCounts.legacyRetryReviewDevice must match localState.legacyRetryReviewDevice');
     }
   }
 }

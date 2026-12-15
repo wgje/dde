@@ -5,7 +5,9 @@ import { AUTH_CONFIG } from '../../../../config/auth.config';
 import type { BlackBoxEntry } from '../../../../models';
 import { canonicalizePersistedValue } from '../../../../services/action-queue-identity.helpers';
 import {
+  exportLegacyRetryReviewDeviceEvidenceJson,
   extractLegacyRetryReviewFromPackage,
+  getLegacyRetryReviewDeviceState,
   mergeLegacyRetryReviewArchiveMarks,
   ownerScopedLegacyRetryReviewArchiveStorageKey,
   ownerScopedLegacyRetryReviewExportStorageKey,
@@ -13,6 +15,7 @@ import {
   parseLegacyRetryReviewItems,
   serializeLegacyRetryReviewArchiveMarks,
   type LegacyRetryReviewArchiveMark,
+  type LegacyRetryReviewDeviceState,
 } from '../../../../services/legacy-retry-review-backup.helpers';
 import { sha256HexSync } from '../../../../utils/sha256-sync';
 import { isValidUUID } from '../../../../utils/validation';
@@ -173,6 +176,27 @@ export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLaye
     }
     if (records === null) return null;
     return { ownerUserId, capturedAt: now.toISOString(), records };
+  }
+
+  /** Device-only inspect-only state: existence/count only, never raw payload. */
+  getLegacyDeviceReviewState(): LegacyRetryReviewDeviceState {
+    try {
+      return getLegacyRetryReviewDeviceState();
+    } catch {
+      return {
+        present: false,
+        recordCount: 0,
+        archivedEvidenceCount: 0,
+        exportable: false,
+        coverage: 'blocked',
+        damaged: false,
+      };
+    }
+  }
+
+  /** Explicit inspect-only device export; never authorizes owner archive or replay. */
+  exportLegacyDeviceReviewEvidence(): string {
+    return exportLegacyRetryReviewDeviceEvidenceJson();
   }
 
   /**

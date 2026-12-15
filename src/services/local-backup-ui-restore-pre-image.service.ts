@@ -206,10 +206,12 @@ function buildPreImageCandidate(
       localStorage: localState.actionQueueLocalStorageValue,
     },
     retryQueue: {
-      schemaVersion: 3,
+      schemaVersion: 4,
       indexedDb: localState.retryQueueIndexedDbItems,
       localStorage: localState.retryQueueLocalStorageValue,
       legacyReviewLocalStorageValue: localState.legacyRetryReviewLocalStorageValue ?? null,
+      legacyReviewArchiveLocalStorageValue: localState.legacyRetryReviewArchiveLocalStorageValue ?? null,
+      legacyReviewDeviceArchiveLocalStorageValue: localState.legacyRetryReviewDeviceArchiveLocalStorageValue ?? null,
       ...(localState.legacyActionReviewLocalStorageValue === undefined
         ? {}
         : { legacyActionReview: localState.legacyActionReviewLocalStorageValue }),
