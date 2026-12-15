@@ -133,16 +133,19 @@ describe('selected Widget hold release manifest', () => {
     expect(ledger.canonicalRowsSha256).toBe(manifest.baseLedger.canonicalRowsSha256);
   });
 
-  it('declares only the five current migrations as pending without aliasing history', () => {
-    expect(aliases.pendingLocalMigrations).toHaveLength(5);
-    expect(aliases.pendingLocalMigrations?.map(item => ({ version: item.version, name: item.name }))).toEqual(
-      manifest.migrations.map(item => ({ version: item.version, name: item.name })),
-    );
-    for (const pending of aliases.pendingLocalMigrations ?? []) expect(pending.reason.trim().length).toBeGreaterThan(0);
+  it('declares the selected hold migrations and the later unapplied local migration as pending without aliasing history', () => {
+    const pending = aliases.pendingLocalMigrations ?? [];
+    expect(pending).toHaveLength(6);
+    expect(pending.map(item => ({ version: item.version, name: item.name }))).toEqual([
+      ...manifest.migrations.map(item => ({ version: item.version, name: item.name })),
+      { version: '20261216010000', name: 'widget_summary_binding_finalize' },
+    ]);
+    for (const item of pending) expect(item.reason.trim().length).toBeGreaterThan(0);
     expect(aliases.aliases).toHaveLength(79);
     expect(aliases.productionOnly).toHaveLength(1);
     const aliasedPairs = new Set(aliases.aliases.flatMap(entry => entry.appliedAliases.map(alias => `${alias.version}:${alias.name}`)));
     for (const migration of manifest.migrations) expect(aliasedPairs.has(`${migration.version}:${migration.name}`)).toBe(false);
+    expect(aliasedPairs.has('20261216010000:widget_summary_binding_finalize')).toBe(false);
   });
 
   it('keeps the generic guard red only for the ninety historical unapplied sources', () => {

@@ -486,6 +486,474 @@ export function registerRetryQueueStorageLifecycleSpecs(
     }
   });
 
+  it('pending local removal must not report success before the fallback drops the item', async () => {
+    const harness = createRetryQueueServiceSpecHarness();
+    const service = harness.service;
+    await flushMicrotasks();
+    harness.initDbSpy.mockResolvedValue({} as IDBDatabase);
+    const internals = getStorageProofInternals(service);
+    const removals = service as unknown as {
+      removeRetryItemsDurably(ids: Set<string>): Promise<boolean>;
+    };
+    const saveToIdbSpy = vi.spyOn(internals, 'saveToIdb');
+    const loadFromIdbSpy = vi.spyOn(internals, 'loadFromIdb');
+    let tornDown = false;
+    try {
+      const kept = createTask('pending-removal-kept');
+      const removed = createTask('pending-removal-removed');
+      service.add('task', 'upsert', kept, 'p-pending-kept');
+      service.add('task', 'upsert', removed, 'p-pending-removed');
+      saveToIdbSpy.mockImplementation(async (_db: IDBDatabase, capture?: { persistedDigest?: string }) => {
+        const committed = service.getItems().map(item => ({ ...item }));
+        if (capture) {
+          (capture as { committedItems?: RetryQueueItem[] }).committedItems = committed;
+          capture.persistedDigest = internals.computeRetryQueueItemDigest(committed);
+        }
+        loadFromIdbSpy.mockResolvedValue(committed);
+        return true;
+      });
+      await expect(service.persistNow()).resolves.toBe(true);
+      localStorage.setItem('nanoflow.retry-queue', JSON.stringify({
+        version: 1,
+        items: service.getItems().map(item => internals.minifyItem(item)),
+        savedAt: 1,
+      }));
+      const removedItem = service.getItems().find(item => item.data.id === removed.id);
+      expect(removedItem).toBeTruthy();
+
+      saveToIdbSpy.mockResolvedValueOnce(false);
+      await expect(removals.removeRetryItemsDurably(new Set([removedItem!.id]))).resolves.toBe(false);
+      expect(readRetryQueueEnvelopeItemIds()).toEqual(expect.arrayContaining([kept.id, removed.id]));
+      expect(service.getItems().map(item => item.data.id)).toEqual(expect.arrayContaining([kept.id, removed.id]));
+
+      await expect(removals.removeRetryItemsDurably(new Set([removedItem!.id]))).resolves.toBe(true);
+      expect(readRetryQueueEnvelopeItemIds()).toEqual([kept.id]);
+
+      await harness.teardown();
+      tornDown = true;
+      const restarted = createRetryQueueServiceSpecHarness({ clearLocalStorage: false });
+      restarted.initDbSpy.mockResolvedValue(null);
+      restarted.loadFromStorageSpy.mockRestore();
+      try {
+        await (restarted.service as unknown as { loadFromStorage(): Promise<void> }).loadFromStorage();
+        expect(restarted.service.getItems().map(item => item.data.id)).toEqual([kept.id]);
+      } finally {
+        await restarted.teardown();
+      }
+    } finally {
+      saveToIdbSpy.mockRestore();
+      loadFromIdbSpy.mockRestore();
+      if (!tornDown) {
+        clearSaveDebounceTimer(service);
+        await harness.teardown();
+      }
+    }
+  });
+
+  it('keeps memory and the LS fallback consistent when a removal and a concurrent add both fail', async () => {
+    const harness = createRetryQueueServiceSpecHarness();
+    const service = harness.service;
+    await flushMicrotasks();
+    harness.initDbSpy.mockResolvedValue({} as IDBDatabase);
+    harness.saveToStorageSpy.mockRestore();
+    const internals = getStorageProofInternals(service);
+    const removals = service as unknown as {
+      removeRetryItemsDurably(ids: Set<string>): Promise<boolean>;
+    };
+    const saveToIdbSpy = vi.spyOn(internals, 'saveToIdb');
+    try {
+      const removedTask = createTask('concurrent-removal');
+      service.add('task', 'upsert', removedTask, 'p-concurrent');
+      saveToIdbSpy.mockImplementationOnce(async (_db: IDBDatabase, capture?: { persistedDigest?: string }) => {
+        const committed = service.getItems().map(item => ({ ...item }));
+        if (capture) {
+          (capture as { committedItems?: RetryQueueItem[] }).committedItems = committed;
+          capture.persistedDigest = internals.computeRetryQueueItemDigest(committed);
+        }
+        return true;
+      });
+      await expect(service.persistNow()).resolves.toBe(true);
+      const removedItem = service.getItems()[0];
+
+      let releaseFailure!: () => void;
+      const failureGate = new Promise<void>(resolve => {
+        releaseFailure = resolve;
+      });
+      let idbCalls = 0;
+      saveToIdbSpy.mockImplementation(async () => {
+        idbCalls += 1;
+        if (idbCalls === 1) await failureGate;
+        return false;
+      });
+
+      const removal = removals.removeRetryItemsDurably(new Set([removedItem.id]));
+      await flushMicrotasks();
+      const addedTask = createTask('concurrent-add');
+      const addition = service.addDurably('task', 'upsert', addedTask, 'p-concurrent');
+      releaseFailure();
+
+      await expect(removal).resolves.toBe(false);
+      const additionAccepted = await addition;
+      const memoryIds = service.getItems().map(item => item.data.id);
+      const localStorageIds = readRetryQueueEnvelopeItemIds();
+      expect(idbCalls).toBeGreaterThanOrEqual(2);
+      expect(memoryIds).toContain(removedItem.data.id);
+      expect(localStorageIds).toContain(removedItem.data.id);
+      if (additionAccepted) {
+        expect(memoryIds).toContain(addedTask.id);
+        expect(localStorageIds).toContain(addedTask.id);
+      } else {
+        expect(memoryIds).not.toContain(addedTask.id);
+        expect(localStorageIds).not.toContain(addedTask.id);
+      }
+    } finally {
+      saveToIdbSpy.mockRestore();
+      clearSaveDebounceTimer(service);
+      await harness.teardown();
+    }
+  });
+  type SupersessionReservation = NonNullable<RetryQueueItem['actionQueueSupersessions']>[number];
+  const reservationFor = (token: string, item: RetryQueueItem): SupersessionReservation => ({
+    token,
+    ownerUserId: 'test-user',
+    entityType: item.type,
+    entityId: item.data.id,
+    actionId: `task:${item.data.id}:action`,
+    actionOperationId: '00000000-0000-4000-8000-0000000000aa',
+    retryItems: [{ id: item.id, operationId: item.operationId }],
+  }) as SupersessionReservation;
+  it('keeps LS evidence when a pending removal persist throws', async () => {
+    const harness = createRetryQueueServiceSpecHarness();
+    const service = harness.service;
+    await flushMicrotasks();
+    harness.initDbSpy.mockResolvedValue({} as IDBDatabase);
+    const internals = getStorageProofInternals(service);
+    const removals = service as unknown as {
+      removeRetryItemsDurably(ids: Set<string>): Promise<boolean>;
+    };
+    const saveToIdbSpy = vi.spyOn(internals, 'saveToIdb');
+    try {
+      const kept = createTask('throw-removal-kept');
+      const removed = createTask('throw-removal-removed');
+      service.add('task', 'upsert', kept, 'p-throw');
+      service.add('task', 'upsert', removed, 'p-throw');
+      saveToIdbSpy.mockImplementationOnce(async (_db: IDBDatabase, capture?: { persistedDigest?: string }) => {
+        const committed = service.getItems().map(item => ({ ...item }));
+        if (capture) {
+          (capture as { committedItems?: RetryQueueItem[] }).committedItems = committed;
+          capture.persistedDigest = internals.computeRetryQueueItemDigest(committed);
+        }
+        return true;
+      });
+      await expect(service.persistNow()).resolves.toBe(true);
+      localStorage.setItem('nanoflow.retry-queue', JSON.stringify({
+        version: 1,
+        items: service.getItems().map(item => internals.minifyItem(item)),
+        savedAt: 1,
+      }));
+      const removedItem = service.getItems().find(item => item.data.id === removed.id);
+      expect(removedItem).toBeTruthy();
+
+      saveToIdbSpy.mockRejectedValueOnce(new Error('idb write failed'));
+      await expect(removals.removeRetryItemsDurably(new Set([removedItem!.id]))).resolves.toBe(false);
+      expect(readRetryQueueEnvelopeItemIds()).toEqual(expect.arrayContaining([kept.id, removed.id]));
+      expect(service.getItems().map(item => item.data.id)).toEqual(expect.arrayContaining([kept.id, removed.id]));
+    } finally {
+      saveToIdbSpy.mockRestore();
+      clearSaveDebounceTimer(service);
+      await harness.teardown();
+    }
+  });
+  it('fences a pending removal across an owner round trip without touching the LS mirror', async () => {
+    const harness = createRetryQueueServiceSpecHarness();
+    const service = harness.service;
+    await flushMicrotasks();
+    harness.initDbSpy.mockResolvedValue({} as IDBDatabase);
+    const internals = getStorageProofInternals(service);
+    const removals = service as unknown as {
+      removeRetryItemsDurably(ids: Set<string>): Promise<boolean>;
+    };
+    const saveToIdbSpy = vi.spyOn(internals, 'saveToIdb');
+    try {
+      const task = createTask('owner-round-trip');
+      service.add('task', 'upsert', task, 'p-owner-round-trip');
+      saveToIdbSpy.mockImplementationOnce(async (_db: IDBDatabase, capture?: { persistedDigest?: string }) => {
+        const committed = service.getItems().map(item => ({ ...item }));
+        if (capture) {
+          (capture as { committedItems?: RetryQueueItem[] }).committedItems = committed;
+          capture.persistedDigest = internals.computeRetryQueueItemDigest(committed);
+        }
+        return true;
+      });
+      await expect(service.persistNow()).resolves.toBe(true);
+      localStorage.setItem('nanoflow.retry-queue', JSON.stringify({
+        version: 1,
+        items: service.getItems().map(item => internals.minifyItem(item)),
+        savedAt: 1,
+      }));
+      const removedItem = service.getItems()[0];
+
+      let releaseFailure!: () => void;
+      const failureGate = new Promise<void>(resolve => {
+        releaseFailure = resolve;
+      });
+      saveToIdbSpy.mockImplementation(async () => {
+        await failureGate;
+        return false;
+      });
+      const removal = removals.removeRetryItemsDurably(new Set([removedItem.id]));
+      await flushMicrotasks();
+      const beforeRoundTrip = localStorage.getItem('nanoflow.retry-queue');
+      harness.authServiceMock.currentUserId.mockReturnValue('other-user');
+      service.clearCurrentView();
+      harness.authServiceMock.currentUserId.mockReturnValue('test-user');
+      service.clearCurrentView();
+      releaseFailure();
+
+      await expect(removal).resolves.toBe(false);
+      expect(localStorage.getItem('nanoflow.retry-queue')).toBe(beforeRoundTrip);
+    } finally {
+      saveToIdbSpy.mockRestore();
+      clearSaveDebounceTimer(service);
+      await harness.teardown();
+    }
+  });
+  it('resolves addDurably false and only rolls back its own entity when persistence throws', async () => {
+    const harness = createRetryQueueServiceSpecHarness();
+    const service = harness.service;
+    await flushMicrotasks();
+    const addDurably = (service as unknown as {
+      addDurably(
+        type: 'task', operation: 'upsert', data: ReturnType<typeof createTask>, projectId?: string,
+      ): Promise<boolean>;
+    }).addDurably.bind(service);
+    const persistSpy = vi.spyOn(service, 'persistNow');
+    try {
+      const existing = createTask('pre-existing-entity');
+      service.add('task', 'upsert', existing, 'p-throw-add');
+      const attempted = createTask('throw-add');
+      persistSpy.mockRejectedValueOnce(new Error('persist exploded'));
+
+      await expect(addDurably('task', 'upsert', attempted, 'p-throw-add')).resolves.toBe(false);
+      const ids = service.getItems().map(item => item.data.id);
+      expect(ids).toContain(existing.id);
+      expect(ids).not.toContain(attempted.id);
+      expect((service as unknown as { locallyRemovedRetryItemIds: Set<string> })
+        .locallyRemovedRetryItemIds.size).toBe(0);
+
+      // A rolled-back add must not block a later legitimate add of the same entity.
+      service.add('task', 'upsert', attempted, 'p-throw-add');
+      await expect(service.persistNow()).resolves.toBe(true);
+      expect(readRetryQueueEnvelopeItemIds()).toContain(attempted.id);
+    } finally {
+      persistSpy.mockRestore();
+      clearSaveDebounceTimer(service);
+      await harness.teardown();
+    }
+  });
+  it('does not remove a foreign hidden item that shares the rolled-back queue id', async () => {
+    const harness = createRetryQueueServiceSpecHarness();
+    const service = harness.service;
+    await flushMicrotasks();
+    const internals = service as unknown as {
+      addDurably(
+        type: 'task', operation: 'upsert', data: ReturnType<typeof createTask>, projectId?: string, sourceUserId?: string,
+      ): Promise<boolean>;
+      hiddenQueueItems: RetryQueueItem[];
+      queue: RetryQueueItem[];
+    };
+    const persistSpy = vi.spyOn(service, 'persistNow');
+    try {
+      const foreign = createTask('foreign-collision');
+      service.add('task', 'upsert', foreign, 'p-foreign', 'other-user');
+      const foreignItem = internals.hiddenQueueItems.find(item => item.data.id === foreign.id);
+      expect(foreignItem).toBeTruthy();
+
+      const attempted = createTask('local-attempt');
+      persistSpy.mockImplementationOnce(async () => {
+        const localItem = internals.queue.find(item => item.data.id === attempted.id);
+        expect(localItem).toBeTruthy();
+        // Malformed/imported data can repeat a queue id across owners.
+        foreignItem!.id = localItem!.id;
+        throw new Error('persist exploded');
+      });
+
+      await expect(internals.addDurably('task', 'upsert', attempted, 'p-local', 'test-user')).resolves.toBe(false);
+      expect(internals.hiddenQueueItems.some(item => item.data.id === foreign.id)).toBe(true);
+      expect(internals.queue.some(item => item.data.id === attempted.id)).toBe(false);
+    } finally {
+      persistSpy.mockRestore();
+      clearSaveDebounceTimer(service);
+      await harness.teardown();
+    }
+  });
+  it('does not overwrite a legacy LS mirror missing a nonempty actionQueueSupersessions', async () => {
+    const harness = createRetryQueueServiceSpecHarness();
+    const service = harness.service;
+    await flushMicrotasks();
+    harness.initDbSpy.mockResolvedValue({} as IDBDatabase);
+    const internals = getStorageProofInternals(service);
+    const saveToIdbSpy = vi.spyOn(internals, 'saveToIdb');
+    try {
+      const task = createTask('aqs-legacy-mirror');
+      service.add('task', 'upsert', task, 'p-aqs-legacy');
+      const item = service.getItems()[0];
+      item.actionQueueSupersessions = [reservationFor('r1', item)];
+      const legacy = { ...item } as Record<string, unknown>;
+      delete legacy.actionQueueSupersessions;
+      localStorage.setItem('nanoflow.retry-queue', JSON.stringify({
+        version: 1,
+        items: [legacy],
+        savedAt: 1,
+      }));
+      saveToIdbSpy.mockImplementation(async (_db: IDBDatabase, capture?: { persistedDigest?: string }) => {
+        if (capture) {
+          (capture as { committedItems?: RetryQueueItem[] }).committedItems = [item];
+          capture.persistedDigest = internals.computeRetryQueueItemDigest([item]);
+        }
+        return true;
+      });
+
+      await expect(service.persistNow()).resolves.toBe(true);
+      await expect(service.persistNow()).resolves.toBe(true);
+
+      const persisted = readRetryQueueEnvelope()?.items[0] as Record<string, unknown>;
+      expect(Object.prototype.hasOwnProperty.call(persisted, 'actionQueueSupersessions')).toBe(false);
+    } finally {
+      saveToIdbSpy.mockRestore();
+      clearSaveDebounceTimer(service);
+      await harness.teardown();
+    }
+  });
+
+  it('keeps an unknown LS AQS difference when a sync save has no observed predecessor', async () => {
+    const harness = createRetryQueueServiceSpecHarness();
+    const service = harness.service;
+    await flushMicrotasks();
+    harness.initDbSpy.mockResolvedValue({} as IDBDatabase);
+    const internals = getStorageProofInternals(service);
+    const saveToIdbSpy = vi.spyOn(internals, 'saveToIdb');
+    try {
+      const task = createTask('aqs-sync-mismatch');
+      service.add('task', 'upsert', task, 'p-aqs-sync');
+      const item = service.getItems()[0];
+      item.actionQueueSupersessions = [reservationFor('r1', item)];
+      saveToIdbSpy.mockImplementation(async (_db: IDBDatabase, capture?: { persistedDigest?: string }) => {
+        if (capture) {
+          (capture as { committedItems?: RetryQueueItem[] }).committedItems = [item];
+          capture.persistedDigest = internals.computeRetryQueueItemDigest([item]);
+        }
+        return true;
+      });
+      await expect(service.persistNow()).resolves.toBe(true);
+
+      const mirror = internals.minifyItem(item) as Record<string, unknown>;
+      delete mirror.actionQueueSupersessions;
+      localStorage.setItem('nanoflow.retry-queue', JSON.stringify({
+        version: 1,
+        items: [mirror],
+        savedAt: 1,
+      }));
+      (service as unknown as { saveToStorageSync(): void }).saveToStorageSync();
+
+      const persisted = readRetryQueueEnvelope()?.items[0] as Record<string, unknown>;
+      expect(Object.prototype.hasOwnProperty.call(persisted, 'actionQueueSupersessions')).toBe(false);
+    } finally {
+      saveToIdbSpy.mockRestore();
+      clearSaveDebounceTimer(service);
+      await harness.teardown();
+    }
+  });
+  it('mirrors a first reserve and the final settle only when the LS mirror is the observed predecessor', async () => {
+    const harness = createRetryQueueServiceSpecHarness();
+    const service = harness.service;
+    await flushMicrotasks();
+    harness.initDbSpy.mockResolvedValue({} as IDBDatabase);
+    const internals = getStorageProofInternals(service);
+    const supersessions = service as unknown as { locallyClearedSupersessionTokens: Set<string> };
+    const saveToIdbSpy = vi.spyOn(internals, 'saveToIdb');
+    try {
+      const task = createTask('aqs-controlled');
+      service.add('task', 'upsert', task, 'p-aqs-controlled');
+      const item = service.getItems()[0];
+      localStorage.setItem('nanoflow.retry-queue', JSON.stringify({
+        version: 1,
+        items: [internals.minifyItem(item)],
+        savedAt: 1,
+      }));
+      let lastCommitted: RetryQueueItem[] = [];
+      saveToIdbSpy.mockImplementation(async (_db: IDBDatabase, capture?: { persistedDigest?: string }) => {
+        lastCommitted = service.getItems().map(current => ({ ...current }));
+        if (capture) {
+          (capture as { committedItems?: RetryQueueItem[] }).committedItems = lastCommitted;
+          capture.persistedDigest = internals.computeRetryQueueItemDigest(lastCommitted);
+        }
+        return true;
+      });
+
+      await expect(service.persistNow()).resolves.toBe(true);
+      expect(readRetryQueueEnvelope()?.items[0]).not.toHaveProperty('actionQueueSupersessions');
+      expect(lastCommitted[0].actionQueueSupersessions).toBeUndefined();
+
+      item.actionQueueSupersessions = [reservationFor('r1', item)];
+      await expect(service.persistNow()).resolves.toBe(true);
+      expect((readRetryQueueEnvelope()?.items[0] as { actionQueueSupersessions?: Array<{ token: string }> })
+        .actionQueueSupersessions?.map(reservation => reservation.token)).toEqual(['r1']);
+      expect(lastCommitted[0].actionQueueSupersessions?.map(reservation => reservation.token)).toEqual(['r1']);
+
+      delete item.actionQueueSupersessions;
+      supersessions.locallyClearedSupersessionTokens.add('r1');
+      await expect(service.persistNow()).resolves.toBe(true);
+      expect(Object.prototype.hasOwnProperty.call(
+        readRetryQueueEnvelope()?.items[0],
+        'actionQueueSupersessions',
+      )).toBe(false);
+      expect(lastCommitted[0].actionQueueSupersessions).toBeUndefined();
+      supersessions.locallyClearedSupersessionTokens.delete('r1');
+    } finally {
+      saveToIdbSpy.mockRestore();
+      clearSaveDebounceTimer(service);
+      await harness.teardown();
+    }
+  });
+
+  it('keeps the LS mirror when the AQS change is neither a reserve nor a settle', async () => {
+    const harness = createRetryQueueServiceSpecHarness();
+    const service = harness.service;
+    await flushMicrotasks();
+    harness.initDbSpy.mockResolvedValue({} as IDBDatabase);
+    const internals = getStorageProofInternals(service);
+    const saveToIdbSpy = vi.spyOn(internals, 'saveToIdb');
+    try {
+      const task = createTask('aqs-rewrite');
+      service.add('task', 'upsert', task, 'p-aqs-rewrite');
+      const item = service.getItems()[0];
+      item.actionQueueSupersessions = [reservationFor('r1', item)];
+      localStorage.setItem('nanoflow.retry-queue', JSON.stringify({
+        version: 1,
+        items: [internals.minifyItem(item)],
+        savedAt: 1,
+      }));
+      saveToIdbSpy.mockImplementation(async (_db: IDBDatabase, capture?: { persistedDigest?: string }) => {
+        if (capture) {
+          (capture as { committedItems?: RetryQueueItem[] }).committedItems = [item];
+          capture.persistedDigest = internals.computeRetryQueueItemDigest([item]);
+        }
+        return true;
+      });
+
+      await expect(service.persistNow()).resolves.toBe(true);
+      item.actionQueueSupersessions = [reservationFor('r2', item)];
+      await expect(service.persistNow()).resolves.toBe(true);
+      expect((readRetryQueueEnvelope()?.items[0] as { actionQueueSupersessions?: Array<{ token: string }> })
+        .actionQueueSupersessions?.map(reservation => reservation.token)).toEqual(['r1']);
+    } finally {
+      saveToIdbSpy.mockRestore();
+      clearSaveDebounceTimer(service);
+      await harness.teardown();
+    }
+  });
+
   it('addDurably 回滚后应重新挂起已恢复队列的防抖持久化', async () => {
     const { service, saveToStorageSpy } = loadContext();
     saveToStorageSpy.mockRestore();

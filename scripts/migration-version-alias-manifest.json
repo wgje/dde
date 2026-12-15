@@ -1296,6 +1296,11 @@
       "version": "20261213050000",
       "name": "widget_bootstrap_tickets",
       "reason": "Adds expiring single-use bootstrap tickets with device snapshot fences after owner-history and rotate receipts."
+    },
+    {
+      "version": "20261216010000",
+      "name": "widget_summary_binding_finalize",
+      "reason": "Adds atomic widget-summary binding finalization under the device-to-instance lock order; remains an unapplied local migration pending a fresh target-bound release receipt."
     }
   ],
   "selectedDecember7ForwardDeployment": {

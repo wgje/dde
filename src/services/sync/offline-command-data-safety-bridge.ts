@@ -18,10 +18,6 @@ import {
   OfflineProjectionRecord,
   OfflineAuditRecord,
 } from './offline-command-store';
-import {
-  mergeLegacyRetryReviewItems,
-  type LegacyRetryReviewBackupItem,
-} from '../legacy-retry-review-backup.helpers';
 import type {
   OfflineSyncCommandEnvelope,
   OfflineSyncCommandStatus,
@@ -48,7 +44,7 @@ export function buildOfflineCommandDataSafetyPackage<TProjection = unknown>(
 ): DataSafetyExportPackage {
   assertStoreOwner(input.storeExport, input.ownerUserId);
   const localData = mergeProjectionData(input.localData, input.storeExport.projections, input.storeExport);
-  const localState = mergeLocalState(input.localState, input.storeExport);
+  const localState = mergeLocalState(input.localState);
   const replayLog = [
     ...(input.replayLog ?? []),
     ...buildCommandReplayEntries(input.storeExport.commands),
@@ -160,10 +156,12 @@ function mergeProjectionData<TProjection>(
   for (const projection of projections) {
     const bucket = byType.get(projection.entityType);
     if (!bucket) continue;
-    const entity = toEntityRecord(projection);
-    const index = bucket.findIndex(item => item.id === entity.id);
-    if (index >= 0) bucket[index] = entity;
-    else bucket.push(entity);
+    const index = bucket.findIndex(item => item.id === projection.entityId);
+    // A projection is field-LWW evidence, not a complete domain entity. Never
+    // synthesize an authoritative task/project/connection when no local row exists.
+    if (index < 0) continue;
+    const entity = toEntityRecord(projection, bucket[index]);
+    if (entity) bucket[index] = entity;
   }
 
   const existingMeta = isRecord(base.meta) ? base.meta : { legacyMeta: base.meta };
@@ -178,52 +176,58 @@ function mergeProjectionData<TProjection>(
 
 function toEntityRecord<TProjection>(
   projection: OfflineProjectionRecord<TProjection>,
-): DataSafetyEntityRecord {
-  const value: JsonRecord = isRecord(projection.value)
-    ? { ...projection.value }
-    : { value: projection.value as unknown };
-  return {
-    ...value,
-    id: typeof value.id === 'string' ? value.id : projection.entityId,
+  existing: DataSafetyEntityRecord,
+): DataSafetyEntityRecord | null {
+  const patch = parseProjectionEntityPatch(projection);
+  if (!patch) return null;
+  const record: JsonRecord = {
+    ...existing,
+    ...patch.fields,
+    id: projection.entityId,
     updatedAt: projection.updatedAt,
-    ...(projection.tombstone ? { deleted: true } : {}),
-  } as DataSafetyEntityRecord;
+  };
+  if (patch.tombstoned) record.deleted = true;
+  return record as DataSafetyEntityRecord;
 }
 
-function mergeLocalState<TProjection>(
+function parseProjectionEntityPatch<TProjection>(
+  projection: OfflineProjectionRecord<TProjection>,
+): { fields: JsonRecord; tombstoned: boolean } | null {
+  if (!isRecord(projection.value)) return null;
+  const value = projection.value;
+  const hasProjectionWrapper = Object.prototype.hasOwnProperty.call(value, 'fields')
+    || Object.prototype.hasOwnProperty.call(value, 'fieldVersions')
+    || Object.prototype.hasOwnProperty.call(value, 'restoreVersion');
+  if (!hasProjectionWrapper) {
+    return { fields: value, tombstoned: projection.tombstone === true };
+  }
+  if (!isRecord(value['fields']) || !isRecord(value['fieldVersions'])) return null;
+  return {
+    fields: value['fields'],
+    tombstoned: projection.tombstone === true
+      || (projection.tombstone === undefined
+        && value['tombstone'] !== undefined
+        && value['tombstone'] !== null),
+  };
+}
+
+function mergeLocalState(
   existing: Partial<DataSafetyLocalStateSnapshot> | undefined,
-  storeExport: OfflineCommandStoreExport<OfflineSyncCommandEnvelope, TProjection>,
 ): DataSafetyLocalStateSnapshot {
-  const terminalRejections = new Map(storeExport.commands
-    .filter(command => command.status === 'rejected')
-    .map(command => [command.operationId, command]));
-  const rejectedRetryEvidence: LegacyRetryReviewBackupItem[] = [];
-  const retryQueue = (existing?.retryQueue ?? []).filter(item => {
-    const rejected = terminalRejections.get(item.operationId);
-    const id = item.data['id'];
-    // A shared operation ID alone does not establish ownership or entity identity.
-    if (!rejected || item.sourceUserId !== rejected.ownerUserId || item.type !== rejected.entityType
-      || typeof id !== 'string' || id !== rejected.entityId) return true;
-    rejectedRetryEvidence.push({
-      item: { ...item, data: { ...item.data, id } },
-      reason: 'offline-command-rejected',
-      quarantinedAt: rejected.updatedAt,
-      ownerUserId: rejected.ownerUserId,
-    });
-    return false;
-  });
-  retryQueue.push(...storeExport.commands.filter(command => isReplayPending(command.status)).map(toRetryQueueItem));
+  // Offline commands are replayed only from the embedded command store. They
+  // must never be projected into the legacy RetryQueue/action-review formats:
+  // that would duplicate replay and route task.update/task.delete through the
+  // old generic entity handler.
+  const retryQueue = [...(existing?.retryQueue ?? [])];
   // Keep the legacy conflict restore contract strict: quarantine and the new
   // command-store evidence are carried in meta/replayLog, not masqueraded as
   // legacy ConflictRecord values.
   const conflicts = [...(existing?.conflicts ?? [])];
   return {
-    // Preserve additive recovery/evidence fields; overwrite only the explicitly projected queues.
+    // Preserve additive recovery/evidence fields and keep every legacy queue unchanged.
     ...existing,
     retryQueue,
-    legacyRetryReview: rejectedRetryEvidence.length === 0
-      ? existing?.legacyRetryReview ?? []
-      : mergeLegacyRetryReviewItems(existing?.legacyRetryReview ?? [], rejectedRetryEvidence, storeExport.ownerUserId),
+    legacyRetryReview: existing?.legacyRetryReview ?? [],
     actionQueue: existing?.actionQueue ?? [],
     deadLetters: existing?.deadLetters ?? [],
     conflicts,
@@ -233,33 +237,11 @@ function mergeLocalState<TProjection>(
   };
 }
 
-function isReplayPending(status: OfflineSyncCommandStatus): boolean {
-  return status === 'pending' || status === 'sent' || status === 'unknown';
-}
-
-function toRetryQueueItem(command: OfflineCommandRecord<OfflineSyncCommandEnvelope>) {
-  const payload: JsonRecord = {
-    ...command.command.normalizedResultPatch,
-    id: command.entityId,
-  };
-  return {
-    id: command.operationId,
-    operationId: command.operationId,
-    type: command.entityType,
-    operation: command.command.command,
-    data: payload,
-    retryCount: 0,
-    createdAt: parseTimestamp(command.createdAt),
-    sourceUserId: command.ownerUserId,
-    ...(command.command.projectId ? { projectId: command.command.projectId } : {}),
-  };
-}
-
 function buildCommandReplayEntries(
   commands: readonly OfflineCommandRecord<OfflineSyncCommandEnvelope>[],
 ): DataSafetyReplayEntry[] {
   return commands
-    .filter(command => !isReplayPending(command.status))
+    .filter(command => command.status === 'acked' || command.status === 'superseded')
     .map(command => {
       const envelope = command.command;
       const status = envelope.remoteResult?.decision ?? command.status;

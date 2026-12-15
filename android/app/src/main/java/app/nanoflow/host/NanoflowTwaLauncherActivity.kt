@@ -1,5 +1,6 @@
 package app.nanoflow.host
 
+import android.app.AlertDialog
 import android.appwidget.AppWidgetManager
 import android.content.ComponentName
 import android.content.Context
@@ -13,6 +14,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import com.google.androidbrowserhelper.trusted.LauncherActivity
 import com.google.androidbrowserhelper.trusted.TwaProviderPicker
 
@@ -278,11 +281,51 @@ class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
   private fun handleLaunchPreparationFailure(request: LaunchRequest, error: Throwable) {
     logLaunchPreparationFailed(request, error)
     releaseSplashHold("launch-preparation-failed")
+    if (error is NanoflowWidgetOwnerRecoveryRequiredException && !isFinishing) {
+      showOwnerRecoveryDialog(request)
+      return
+    }
     // A missing ticket must not leave an empty trampoline or pretend binding succeeded.
     if (!isFinishing) {
       Toast.makeText(this, R.string.nanoflow_widget_bootstrap_failed_toast, Toast.LENGTH_LONG).show()
       finish()
     }
+  }
+
+  private fun showOwnerRecoveryDialog(request: LaunchRequest) {
+    AlertDialog.Builder(this)
+      .setTitle(R.string.nanoflow_widget_recovery_confirm_title)
+      .setMessage(R.string.nanoflow_widget_recovery_confirm_message)
+      .setPositiveButton(R.string.nanoflow_widget_recovery_confirm_action) { _, _ ->
+        lifecycleScope.launch {
+          try {
+            NanoflowWidgetRepository(applicationContext).beginOwnerRecoveryRebind(request.appWidgetId)
+          } catch (cancelled: CancellationException) {
+            throw cancelled
+          } catch (rebindError: Throwable) {
+            if (isFinishing || isDestroyed) return@launch
+            NanoflowWidgetTelemetry.warn(
+              event = "widget_owner_recovery_rebind_failed",
+              fields = mapOf("appWidgetId" to request.appWidgetId),
+              error = rebindError,
+            )
+            Toast.makeText(
+              this@NanoflowTwaLauncherActivity,
+              R.string.nanoflow_widget_bootstrap_failed_toast,
+              Toast.LENGTH_LONG,
+            ).show()
+            finish()
+            return@launch
+          }
+          if (isFinishing || isDestroyed) return@launch
+          launchCoordinator?.retireGeneration()
+          resetLaunchCache()
+          launchFromCurrentIntent()
+        }
+      }
+      .setNegativeButton(R.string.nanoflow_widget_recovery_cancel_action) { _, _ -> finish() }
+      .setOnCancelListener { finish() }
+      .show()
   }
   private fun logLaunchPreparationFailed(request: LaunchRequest, error: Throwable) {
     NanoflowWidgetTelemetry.warn(

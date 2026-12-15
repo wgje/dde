@@ -480,7 +480,7 @@ export class WidgetBindingService {
         return failure(ErrorCodes.SYNC_AUTH_EXPIRED, 'Widget register 调用期间会话已变化，请重新登录后再绑定');
       }
 
-      const result = this.parseRegisterResponse(data);
+      const result = this.parseRegisterResponse(data, params);
       if (!result) {
         return failure(ErrorCodes.OPERATION_FAILED, 'Widget register 响应格式异常');
       }
@@ -626,21 +626,48 @@ export class WidgetBindingService {
       : undefined;
   }
 
-  private parseRegisterResponse(data: unknown): WidgetRegisterResult | null {
-    const response = data as Record<string, unknown> | null;
-    if (!response || typeof response.widgetToken !== 'string') {
+  private parseRegisterResponse(
+    data: unknown,
+    params: Parameters<WidgetBindingService['registerDevice']>[0],
+  ): WidgetRegisterResult | null {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
       return null;
     }
-
+    const response = data as Record<string, unknown>;
+    const expectedInstanceId = params.instance?.id ?? null;
+    if (
+      typeof response.deviceId !== 'string'
+      || response.deviceId.length === 0
+      || response.deviceId !== params.deviceId
+      || !Number.isSafeInteger(response.bindingGeneration)
+      || Number(response.bindingGeneration) < 1
+      || typeof response.expiresAt !== 'string'
+      || !Number.isFinite(Date.parse(response.expiresAt))
+      || typeof response.widgetToken !== 'string'
+      || response.widgetToken.trim().length === 0
+      || !this.isRegisterInstanceInScope(response.instance, expectedInstanceId)
+    ) {
+      return null;
+    }
     return {
-      deviceId: response.deviceId as string,
+      deviceId: params.deviceId,
       bindingGeneration: response.bindingGeneration as number,
-      expiresAt: response.expiresAt as string,
+      expiresAt: response.expiresAt,
       widgetToken: response.widgetToken,
-      instanceId: response.instance
-        ? (response.instance as { id: string }).id
-        : null,
+      instanceId: expectedInstanceId,
     };
+  }
+
+  private isRegisterInstanceInScope(instance: unknown, expectedInstanceId: string | null): boolean {
+    if (expectedInstanceId === null) {
+      return instance === null;
+    }
+    return instance !== null
+      && typeof instance === 'object'
+      && !Array.isArray(instance)
+      && typeof (instance as { id?: unknown }).id === 'string'
+      && WIDGET_UUID_PATTERN.test((instance as { id: string }).id)
+      && (instance as { id: string }).id === expectedInstanceId;
   }
 
   private parseOwnerContextResponse(

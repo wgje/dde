@@ -218,6 +218,7 @@ describe('DemoDashboardPreviewComponent', () => {
     const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
     const fixture = await render('conflicts-strict-v1-blocked');
     try {
+      const originalConflicts = structuredClone(await fixture.componentInstance.memory.getAllConflicts());
       const button = fixture.nativeElement.querySelector('[data-testid="conflict-merge-blocked-export"]') as HTMLButtonElement;
       expect(button).toBeTruthy();
       button.click();
@@ -249,6 +250,10 @@ describe('DemoDashboardPreviewComponent', () => {
       expect(integrity.canonicalization).toBe('json-stable-key-sort-v1-utf16');
       expect(integrity.canonicalization).not.toBe('json-stable-key-sort-v1');
       expect(integrity.canonicalByteLength).toBeGreaterThan(0);
+      // Exporting evidence is not conflict settlement: both sources remain inspectable.
+      expect(await fixture.componentInstance.memory.getAllConflicts()).toEqual(originalConflicts);
+      expect(fixture.componentInstance.memory.conflictCount()).toBe(1);
+      expect(fixture.nativeElement.querySelector('[data-testid="conflict-merge-blocked"]')).toBeTruthy();
     } finally {
       click.mockRestore();
       vi.unstubAllGlobals();

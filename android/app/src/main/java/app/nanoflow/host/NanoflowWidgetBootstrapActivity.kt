@@ -41,7 +41,7 @@ class NanoflowWidgetBootstrapActivity : Activity() {
       is NanoflowWidgetBootstrapOutcome.Completed -> {
         if (outcome.accepted) {
           handleAcceptedBootstrap()
-        } else if (outcome.ownerSelected && outcome.appWidgetId != null) {
+        } else if ((outcome.ownerSelected || outcome.ownerRecoveryRequired) && outcome.appWidgetId != null) {
           relaunchOwnerContinuation(outcome.appWidgetId)
         } else {
           showBootstrapToast(R.string.nanoflow_widget_bootstrap_failed_toast)
@@ -64,7 +64,8 @@ class NanoflowWidgetBootstrapActivity : Activity() {
   }
 
   private fun relaunchOwnerContinuation(appWidgetId: Int) {
-    // Owner selected: continue into the register phase with the new instance UUID.
+    // Owner selected or conflict recovery required: return to the launcher. The launcher shows
+    // explicit recovery confirmation before replacing the instance identity and continuing.
     startActivity(
       NanoflowTwaLauncherActivity.intentForWidget(
         applicationContext,

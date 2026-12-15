@@ -6,6 +6,7 @@ import { canonicalizePersistedValue } from '../../../../services/action-queue-id
 import {
   areStringArraysEqual as areStringArraysEqualPure,
   buildBlackBoxRetryDataFingerprint as buildBlackBoxRetryDataFingerprintPure,
+  buildMutationFingerprint as buildMutationFingerprintPure,
 } from './retry-queue-fingerprint';
 import {
   buildRefreshedRetryQueueDraft,
@@ -14,16 +15,8 @@ import {
 import {
   getRetryQueueItemsForSelection,
   hasProtectiveRetryQueueWriteForProject,
-  hasProjectRetryForOwner as hasProjectRetryForOwnerPure,
-  selectConnectionRetryRemovalForDeletedTasks,
-  selectProjectRetryItemIdsForOwner,
-  selectProjectRetryTaskIdsToDeleteForOwner,
-  selectRetryEntityRemoval,
-  selectRetryItemIdsByEntityId,
-  selectRetryItemIdsByProjectId,
-  selectRetryItemIdsByProjectIdForOwner,
 } from './retry-queue-item-selectors.helpers';
-import { RetryQueueBase } from './retry-queue-base.service';
+import { RetryQueueOwnerCleanupLayer } from './retry-queue-owner-cleanup.layer';
 import type {
   RefreshedRetryQueueItemDraft,
   LegacyReviewQueueRestoreResult,
@@ -38,7 +31,32 @@ import type {
   RetryableOperation,
 } from './retry-queue.types';
 
-export abstract class RetryQueueItemsLayer extends RetryQueueBase {
+export type RetryQueueClearFailureReason =
+  | 'persistence_failed'
+  | 'initial_storage_load_failed'
+  | 'owner_changed'
+  | 'owner_storage_load_unconfirmed';
+
+export class RetryQueueClearPersistenceError extends Error {
+  readonly code = 'RETRY_QUEUE_CLEAR_PERSISTENCE_FAILED';
+
+  constructor(
+    readonly ownerUserId: string,
+    readonly removedCount: number,
+    cause?: unknown,
+    readonly reason: RetryQueueClearFailureReason = 'persistence_failed',
+  ) {
+    super(
+      reason === 'persistence_failed'
+        ? 'RetryQueue.clear 持久化失败，当前 owner 的队列清理未提交'
+        : 'RetryQueue.clear 未能确认当前 owner 的持久化队列已清空，清理未提交',
+    );
+    this.name = 'RetryQueueClearPersistenceError';
+    if (cause !== undefined) this.cause = cause;
+  }
+}
+
+export abstract class RetryQueueItemsLayer extends RetryQueueOwnerCleanupLayer {
   // ==================== 公共 API ====================
 
   /**
@@ -109,61 +127,19 @@ export abstract class RetryQueueItemsLayer extends RetryQueueBase {
   }
 
   /**
-   * 移除队列中指定实体的待重试操作
+   * 清空当前 owner 的可执行队列，并保留其它 owner 与 blocked raw evidence。
    *
-   * 用于跨队列去重：当 ActionQueue 收到同一实体的新操作时，
-   * RetryQueue 中较旧的重试条目已过时，应移除以避免覆盖新数据
-   *
-   * @returns 是否成功移除
+   * 队列视图与持久化采用合并写入；清理前必须捕获当前 owner（含 hidden 视图）的
+   * 移除目标，再以完整行引用标记 owner-scoped removal，避免合并旧快照时复活条目。
+   * 返回的 Promise 在写后回读确认完成后 resolve；失败时回滚本次内存清理并以
+   * RetryQueueClearPersistenceError reject，避免调用方把未提交清理当作成功。
    */
-  removeByEntity(type: RetryableEntityType, entityId: string): boolean { return localBackupUiRestoreWriterQuiescence.runSync(this.getCurrentOwnerUserId(), 'retry-queue', () => {
-    const currentOwnerUserId = this.getCurrentOwnerUserId();
-    const index = this.queue.findIndex(item =>
-      item.type === type
-      && item.data.id === entityId
-      && this.resolveItemOwnerUserId(item) === currentOwnerUserId
-    );
-    if (index === -1) return false;
-
-    this.queue.splice(index, 1);
-    this.touchQueueState();
-    this.saveToStorage();
-    this.logger.debug('跨队列去重：移除 RetryQueue 中的旧条目', {
-      type,
-      entityId,
-      sourceUserId: currentOwnerUserId,
-    });
-    return true;
-  }); }
-
-  removeByEntityForOwner(type: RetryableEntityType, entityId: string, ownerUserId: string): boolean { return localBackupUiRestoreWriterQuiescence.runSync(ownerUserId, 'retry-queue', () => {
-    const itemIds = new Set(
-      getRetryQueueItemsForSelection(this.queue, this.hiddenQueueItems)
-        .filter(item => item.type === type
-          && item.data.id === entityId
-          && this.resolveItemOwnerUserId(item) === ownerUserId)
-        .map(item => item.id),
-    );
-    if (itemIds.size === 0) return false;
-
-    this.removeItemsFromAllViews(itemIds);
-    this.saveToStorage();
-    this.logger.debug('按捕获 owner 移除 RetryQueue 中的旧条目', { type, entityId, sourceUserId: ownerUserId });
-    return true;
-  }); }
-
-  /**
-   * 清空队列
-   */
-  clear(): void {
-    return localBackupUiRestoreWriterQuiescence.runSync(this.getCurrentOwnerUserId(), 'retry-queue', () => {
-      this.queue = [];
-      this.hiddenQueueItems = [];
-      this.touchQueueState();
-      this.clearPressureMode();
-      this.saveToStorage();
-      this.logger.info('重试队列已清空');
-    });
+  clear(): Promise<void> {
+    const ownerUserId = this.getCurrentOwnerUserId();
+    // Keep the restore-writer gate synchronous for callers while deferring the
+    // actual owner capture until the constructor load has settled.
+    return localBackupUiRestoreWriterQuiescence.runSync(ownerUserId, 'retry-queue', () =>
+      this.clearAfterInitialStorageLoad(ownerUserId));
   }
 
   /**
@@ -171,6 +147,7 @@ export abstract class RetryQueueItemsLayer extends RetryQueueBase {
    * 用于切账号时立即断开旧账号的可见重试项，再按新 owner 重新加载。
    */
   clearCurrentView(): void { return localBackupUiRestoreWriterQuiescence.runSync(this.getCurrentOwnerUserId(), 'retry-queue', () => {
+    this.advanceOwnerSessionEpoch();
     this.hiddenQueueItems = this.getPersistedItems();
     this.queue = [];
     this.touchQueueState();
@@ -237,32 +214,110 @@ export abstract class RetryQueueItemsLayer extends RetryQueueBase {
     taskDeleteBaseUpdatedAtMap?: TaskDeleteBaseUpdatedAtMap,
     operationId?: string,
     lastFailure?: RetryQueueLastFailure,
-  ): Promise<boolean> { return localBackupUiRestoreWriterQuiescence.runAsync(sourceUserId ?? this.getCurrentOwnerUserId(), 'retry-queue', async () => {
-    const previousVisibleQueue = [...this.queue];
-    const previousHiddenQueue = [...this.hiddenQueueItems];
-    const accepted = this.addInternal(type, operation, data, projectId, sourceUserId, taskIdsToDelete, writeIntent, taskDeleteBaseUpdatedAtMap, operationId, lastFailure, 'manual');
-    if (!accepted) {
-      return false;
-    }
+  ): Promise<boolean> {
+    const session = this.captureOwnerSession();
+    const scopedOwnerUserId = sourceUserId ?? session.ownerUserId;
+    return localBackupUiRestoreWriterQuiescence.runAsync(
+      sourceUserId ?? this.getCurrentOwnerUserId(),
+      'retry-queue',
+      async () => this.runQueueMutation(async () => {
+        if (!this.isOwnerSessionCurrent(session)) return false;
+        const before = this.captureEntityQueueItems(scopedOwnerUserId, type, data.id)
+          .map(item => ({ item: { ...item }, fingerprint: buildMutationFingerprintPure(item) }));
+        const accepted = this.addInternal(type, operation, data, projectId, sourceUserId, taskIdsToDelete, writeIntent, taskDeleteBaseUpdatedAtMap, operationId, lastFailure, 'manual');
+        if (!accepted) {
+          return false;
+        }
+        const after = new Map(this.captureEntityQueueItems(scopedOwnerUserId, type, data.id)
+          .map(item => [item.id, buildMutationFingerprintPure(item)] as const));
 
-    const persisted = await this.persistNow();
-    if (persisted) {
-      return true;
-    }
+        let persisted = false;
+        try {
+          persisted = await this.persistNow();
+        } catch (error) {
+          this.logger.warn('RetryQueue.addDurably: 持久化抛错，按本次实体回滚', {
+            type,
+            operation,
+            dataId: data.id,
+            sourceUserId,
+            error,
+          });
+        }
+        if (persisted) {
+          return this.isOwnerSessionCurrent(session);
+        }
+        if (!this.isOwnerSessionCurrent(session)) return false;
 
-    this.queue = previousVisibleQueue;
-    this.hiddenQueueItems = previousHiddenQueue;
-    this.touchQueueState();
-    this.saveToStorage();
-    this.checkCapacityWarning();
-    this.logger.warn('RetryQueue.addDurably: 持久化确认失败，已回滚内存队列', {
-      type,
-      operation,
-      dataId: data.id,
-      sourceUserId,
-    });
-    return false;
-  }); }
+        this.rollbackEntityAddition(scopedOwnerUserId, type, data.id, before, after);
+        this.touchQueueState();
+        this.saveToStorage();
+        this.checkCapacityWarning();
+        this.logger.warn('RetryQueue.addDurably: 持久化确认失败，已按本次实体回滚', {
+          type,
+          operation,
+          dataId: data.id,
+          sourceUserId,
+        });
+        return false;
+      }),
+    );
+  }
+
+  /** Queue items of one entity in the given owner scope, visible and hidden. */
+  private captureEntityQueueItems(
+    ownerUserId: string,
+    type: RetryableEntityType,
+    entityId: string,
+  ): RetryQueueItem[] {
+    return this.getPersistedItems().filter(item =>
+      item.type === type
+      && item.data.id === entityId
+      && this.resolveItemOwnerUserId(item) === ownerUserId);
+  }
+
+  /**
+   * Rolls back only this call's write. A queue id may be reused by a refresh, so the
+   * current fingerprint must equal the fingerprint this call wrote before anything is
+   * removed or restored; a concurrent write to the same entity is left untouched.
+   */
+  private rollbackEntityAddition(
+    ownerUserId: string,
+    type: RetryableEntityType,
+    entityId: string,
+    before: ReadonlyArray<{ item: RetryQueueItem; fingerprint: string | null }>,
+    after: ReadonlyMap<string, string | null>,
+  ): void {
+    // Apply by full identity, never by queue id alone: an imported/malformed backup
+    // may repeat a queue id across owners, and a rollback must not touch that item.
+    const identityKey = (item: RetryQueueItem): string =>
+      JSON.stringify([item.id, this.resolveItemOwnerUserId(item), item.type, item.data.id]);
+    const current = this.captureEntityQueueItems(ownerUserId, type, entityId);
+    const beforeById = new Map(before.map(entry => [entry.item.id, entry]));
+    const removableKeys = new Set<string>();
+    const restore = new Map<string, RetryQueueItem>();
+    for (const item of current) {
+      const writtenFingerprint = after.get(item.id);
+      const currentFingerprint = buildMutationFingerprintPure(item);
+      // Unknown or changed postimage: we cannot prove this call's write, keep it.
+      if (writtenFingerprint === undefined
+        || writtenFingerprint === null
+        || currentFingerprint === null
+        || currentFingerprint !== writtenFingerprint) continue;
+      const previous = beforeById.get(item.id);
+      if (!previous) removableKeys.add(identityKey(item));
+      else if (previous.fingerprint !== null) restore.set(identityKey(previous.item), previous.item);
+      // A null preimage cannot be proven either: neither delete nor restore it.
+    }
+    // A rollback is not a deletion intent: drop only this call's items so a later
+    // legitimate add or a concurrent durable copy is not trimmed by the merge.
+    this.queue = this.queue
+      .filter(item => !removableKeys.has(identityKey(item)))
+      .map(item => restore.get(identityKey(item)) ?? item);
+    this.hiddenQueueItems = this.hiddenQueueItems
+      .filter(item => !removableKeys.has(identityKey(item)))
+      .map(item => restore.get(identityKey(item)) ?? item);
+  }
+
 
   /**
    * Legacy-review-only recovery: preserve the original queue id, entity id and
@@ -484,8 +539,7 @@ export abstract class RetryQueueItemsLayer extends RetryQueueBase {
 
   protected appendNewQueueItem(request: RetryQueueAddRequest, target: RetryQueueAddTarget): void {
     const operationId = this.resolveOperationId(request);
-
-    target.targetQueue.push({
+    const newItem: RetryQueueItem = {
       id: crypto.randomUUID(),
       type: request.type,
       operation: request.operation,
@@ -499,7 +553,11 @@ export abstract class RetryQueueItemsLayer extends RetryQueueBase {
       taskDeleteBaseUpdatedAtMap: request.taskDeleteBaseUpdatedAtMap,
       writeIntent: request.writeIntent,
       lastFailure: request.lastFailure,
-    });
+    };
+    // An unprovable payload can still be retained in memory/IndexedDB, but it must
+    // never enter the executable view merely because it was enqueued directly.
+    if (this.isRetryQueueItemBlocked(newItem)) this.hiddenQueueItems.push(newItem);
+    else target.targetQueue.push(newItem);
     this.lastDrainCompletedBySuccess = false;
     this.touchQueueState();
     if (request.persistMode === 'debounced') {
@@ -581,6 +639,12 @@ export abstract class RetryQueueItemsLayer extends RetryQueueBase {
     persistMode: 'debounced' | 'manual',
   ): void {
     targetQueue[existingIndex] = item;
+    if (targetQueue === this.queue && this.isRetryQueueItemBlocked(item)) {
+      // A refresh that became unprovable must leave the executable view immediately,
+      // while preserving the exact row in the non-executable evidence view.
+      this.queue.splice(existingIndex, 1);
+      this.hiddenQueueItems.push(item);
+    }
     this.lastDrainCompletedBySuccess = false;
     this.touchQueueState();
     this.logger.debug('更新队列中的现有项', {
@@ -588,7 +652,7 @@ export abstract class RetryQueueItemsLayer extends RetryQueueBase {
       operation: item.operation,
       dataId: item.data.id,
       retryCount: existing.retryCount,
-      hidden: targetQueue === this.hiddenQueueItems,
+      hidden: targetQueue === this.hiddenQueueItems || this.isRetryQueueItemBlocked(item),
     });
     if (persistMode === 'debounced') {
       this.saveToStorage();
@@ -752,157 +816,152 @@ export abstract class RetryQueueItemsLayer extends RetryQueueBase {
     return typeof updatedAt !== 'string' || updatedAt.trim().length === 0;
   }
 
-  /**
-   * 移除所有匹配的项
-   */
-  removeByEntityId(entityId: string): void { return localBackupUiRestoreWriterQuiescence.runSync(this.getCurrentOwnerUserId(), 'retry-queue', () => {
-    const itemIds = selectRetryItemIdsByEntityId(
-      getRetryQueueItemsForSelection(this.queue, this.hiddenQueueItems),
-      entityId,
-    );
-
-    if (itemIds.size > 0) {
-      this.removeItemsFromAllViews(itemIds);
-      this.saveToStorage();
-    }
-  }); }
-
-  /** 移除指定项目相关的所有待重试项，用于冲突解决后的旧 mutation 收口 */
-  removeByProjectId(projectId: string): number { return localBackupUiRestoreWriterQuiescence.runSync(this.getCurrentOwnerUserId(), 'retry-queue', () => {
-    const itemIds = selectRetryItemIdsByProjectId(
-      getRetryQueueItemsForSelection(this.queue, this.hiddenQueueItems),
-      projectId,
-    );
-
-    const removedCount = itemIds.size;
-    if (removedCount > 0) {
-      this.removeItemsFromAllViews(itemIds);
-      this.saveToStorage();
-    }
-    return removedCount;
-  }); }
-
-  removeByProjectIdForOwner(projectId: string, sourceUserId?: string): number { return localBackupUiRestoreWriterQuiescence.runSync(sourceUserId ?? this.getCurrentOwnerUserId(), 'retry-queue', () => {
-    const itemIds = selectRetryItemIdsByProjectIdForOwner(
-      getRetryQueueItemsForSelection(this.queue, this.hiddenQueueItems),
-      projectId,
-      sourceUserId,
-    );
-
-    const removedCount = itemIds.size;
-    if (removedCount > 0) {
-      this.removeItemsFromAllViews(itemIds);
-      this.saveToStorage();
-    }
-    return removedCount;
-  }); }
-
-  removeByEntities(type: RetryableEntityType, entityIds: string[]): string[] { return localBackupUiRestoreWriterQuiescence.runSync(this.getCurrentOwnerUserId(), 'retry-queue', () => {
-    const selection = selectRetryEntityRemoval(
-      getRetryQueueItemsForSelection(this.queue, this.hiddenQueueItems),
-      type,
-      entityIds,
-    );
-
-    if (selection.itemIds.size > 0) {
-      this.removeItemsFromAllViews(selection.itemIds);
-      this.saveToStorage();
+  private async clearAfterInitialStorageLoad(ownerUserId: string): Promise<void> {
+    let initialLoadError: { error: unknown } | null = null;
+    try {
+      await this.waitForInitialStorageLoad();
+    } catch (error) {
+      initialLoadError = { error };
     }
 
-    return selection.removedEntityIds;
-  }); }
-
-  removeProjectRetriesForOwner(projectId: string, sourceUserId?: string): number { return localBackupUiRestoreWriterQuiescence.runSync(sourceUserId ?? this.getCurrentOwnerUserId(), 'retry-queue', () => {
-    const itemIds = selectProjectRetryItemIdsForOwner(
-      getRetryQueueItemsForSelection(this.queue, this.hiddenQueueItems),
-      projectId,
-      sourceUserId,
-    );
-
-    const removedCount = itemIds.size;
-    if (removedCount > 0) {
-      this.removeItemsFromAllViews(itemIds);
-      this.saveToStorage();
+    if (initialLoadError && !this.isOwnerStorageLoadConfirmed(ownerUserId)) {
+      if (this.getCurrentOwnerUserId() !== ownerUserId) {
+        return this.rejectClear(ownerUserId, 'owner_changed');
+      }
+      return this.rejectClear(ownerUserId, 'initial_storage_load_failed', initialLoadError.error);
     }
 
-    return removedCount;
-  }); }
+    return this.runQueueMutation(() =>
+      localBackupUiRestoreWriterQuiescence.runSync(ownerUserId, 'retry-queue', () => {
+        if (this.getCurrentOwnerUserId() !== ownerUserId) {
+          return this.rejectClear(ownerUserId, 'owner_changed');
+        }
+        if (!this.isOwnerStorageLoadConfirmed(ownerUserId)) {
+          return this.rejectClear(ownerUserId, 'owner_storage_load_unconfirmed');
+        }
 
-  hasProjectRetryForOwner(projectId: string, sourceUserId?: string): boolean {
-    return hasProjectRetryForOwnerPure(
-      getRetryQueueItemsForSelection(this.queue, this.hiddenQueueItems),
-      projectId,
-      sourceUserId,
+        const isRemovableOwnerRow = (item: RetryQueueItem): boolean =>
+          typeof item.sourceUserId === 'string'
+          && item.sourceUserId.length > 0
+          && item.sourceUserId === ownerUserId
+          && !this.isRetryQueueItemBlocked(item);
+        const visibleRows = this.queue.filter(isRemovableOwnerRow);
+        const hiddenRows = this.hiddenQueueItems.filter(isRemovableOwnerRow);
+        return this.clearCapturedOwnerRows(
+          ownerUserId,
+          visibleRows,
+          hiddenRows,
+          [...new Set([...visibleRows, ...hiddenRows])],
+        );
+      }),
     );
   }
 
-  getProjectRetryTaskIdsToDeleteForOwner(projectId: string, sourceUserId?: string): string[] | undefined {
-    return selectProjectRetryTaskIdsToDeleteForOwner(
-      getRetryQueueItemsForSelection(this.queue, this.hiddenQueueItems),
-      projectId,
-      sourceUserId,
-    );
+  private rejectClear(
+    ownerUserId: string,
+    reason: Exclude<RetryQueueClearFailureReason, 'persistence_failed'>,
+    cause?: unknown,
+  ): never {
+    const error = new RetryQueueClearPersistenceError(ownerUserId, 0, cause, reason);
+    this.logger.warn('RetryQueue.clear 拒绝提交未确认的清理', {
+      ownerUserId,
+      reason,
+      error,
+    });
+    throw error;
   }
 
-  removeConnectionsReferencingTasks(projectId: string, taskIds: string[]): string[] { return localBackupUiRestoreWriterQuiescence.runSync(this.getCurrentOwnerUserId(), 'retry-queue', () => {
-    const selection = selectConnectionRetryRemovalForDeletedTasks(
-      getRetryQueueItemsForSelection(this.queue, this.hiddenQueueItems),
-      projectId,
-      taskIds,
-    );
-
-    if (selection.itemIds.size > 0) {
-      this.removeItemsFromAllViews(selection.itemIds);
-      this.saveToStorage();
-    }
-
-    return selection.removedConnectionIds;
-  }); }
-
-  /**
-   * 清理过期和超过重试限制的项
-   */
-  cleanExpired(): number { return localBackupUiRestoreWriterQuiescence.runSync(this.getCurrentOwnerUserId(), 'retry-queue', () => {
-    const now = Date.now();
-    const originalLength = this.queue.length;
-    const originalHiddenLength = this.hiddenQueueItems.length;
-
-    const shouldKeep = (item: RetryQueueItem): boolean => {
-      const isExpired = now - item.createdAt > this.MAX_ITEM_AGE;
-      const isMaxRetried = item.retryCount >= this.MAX_RETRIES;
-
-      if (isExpired) {
-        this.logger.debug('清理过期项', {
-          type: item.type,
-          id: item.data.id,
-          ageHours: Math.floor((now - item.createdAt) / 1000 / 60 / 60)
-        });
-        return false;
-      }
-
-      if (isMaxRetried) {
-        this.logger.debug('清理超过重试限制的项', {
-          type: item.type,
-          id: item.data.id,
-          retryCount: item.retryCount
-        });
-        return false;
-      }
-
-      return true;
-    };
-
-    this.queue = this.queue.filter(shouldKeep);
-    // 同步清理隐藏队列（其它账号的过期条目），防止长期内存/存储泄漏
-    this.hiddenQueueItems = this.hiddenQueueItems.filter(shouldKeep);
-
-    const cleaned = (originalLength - this.queue.length) + (originalHiddenLength - this.hiddenQueueItems.length);
-    if (cleaned > 0) {
+  private clearCapturedOwnerRows(
+    ownerUserId: string,
+    visibleRows: readonly RetryQueueItem[],
+    hiddenRows: readonly RetryQueueItem[],
+    removedRows: readonly RetryQueueItem[],
+  ): Promise<void> {
+    const removedIds = new Set(removedRows.map(item => item.id));
+    const previousRemovalKeys = new Set(this.locallyRemovedRetryItemIds);
+    this.advanceOwnerSessionEpoch();
+    this.clearPressureMode();
+    if (removedRows.length === 0) {
       this.touchQueueState();
-      this.saveToStorage();
-      this.logger.info('清理队列', { cleaned, remaining: this.queue.length, hiddenRemaining: this.hiddenQueueItems.length });
+      this.logger.info('重试队列已清空');
+      return Promise.resolve();
     }
 
-    return cleaned;
-  }); }
+    this.removeRetryQueueRowsByReference(removedRows);
+    const addedRemovalKeys = new Set(
+      [...this.locallyRemovedRetryItemIds].filter(key => !previousRemovalKeys.has(key)),
+    );
+    const clearSession = this.captureOwnerSession();
+    const settleClear = (persisted: boolean, error?: unknown): Promise<void> => {
+      const failure = this.finishClearPersistence(
+        persisted, clearSession, ownerUserId, visibleRows, hiddenRows, removedRows.length, addedRemovalKeys, error,
+      );
+      return failure ? Promise.reject(failure) : Promise.resolve();
+    };
+    try {
+      return this.persistNow(removedIds).then(
+        persisted => settleClear(persisted),
+        error => settleClear(false, error),
+      );
+    } catch (error) {
+      return settleClear(false, error);
+    }
+  }
+
+  private finishClearPersistence(
+    persisted: boolean,
+    clearSession: { ownerUserId: string; epoch: number },
+    ownerUserId: string,
+    visibleRows: readonly RetryQueueItem[],
+    hiddenRows: readonly RetryQueueItem[],
+    removedCount: number,
+    addedRemovalKeys: ReadonlySet<string>,
+    error?: unknown,
+  ): RetryQueueClearPersistenceError | null {
+    this.discardLocallyRemovedKeys(addedRemovalKeys);
+    const ownerSessionCurrent = this.isOwnerSessionCurrent(clearSession);
+    if (!persisted) {
+      if (ownerSessionCurrent) {
+        this.restoreClearedQueueRows(visibleRows, hiddenRows);
+        this.touchQueueState();
+      }
+      this.logger.warn('RetryQueue.clear 持久化失败，拒绝本次清理', {
+        ownerUserId,
+        removedCount,
+        error,
+        restored: ownerSessionCurrent,
+      });
+      return new RetryQueueClearPersistenceError(ownerUserId, removedCount, error);
+    }
+    if (!ownerSessionCurrent) return null;
+    this.logger.info('重试队列已清空');
+    return null;
+  }
+
+  private discardLocallyRemovedKeys(keys: ReadonlySet<string>): void {
+    for (const key of keys) {
+      this.locallyRemovedRetryItemIds.delete(key);
+    }
+  }
+
+  private restoreClearedQueueRows(
+    visibleRows: readonly RetryQueueItem[],
+    hiddenRows: readonly RetryQueueItem[],
+  ): void {
+    const visible = new Set(this.queue);
+    for (const row of visibleRows) {
+      if (!visible.has(row)) {
+        this.queue.push(row);
+        visible.add(row);
+      }
+    }
+    const hidden = new Set(this.hiddenQueueItems);
+    for (const row of hiddenRows) {
+      if (!hidden.has(row)) {
+        this.hiddenQueueItems.push(row);
+        hidden.add(row);
+      }
+    }
+  }
+
 }

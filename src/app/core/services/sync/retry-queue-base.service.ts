@@ -10,13 +10,18 @@ import { SYNC_CONFIG } from '../../../../config';
 import { AUTH_CONFIG } from '../../../../config/auth.config';
 import { SentryLazyLoaderService } from '../../../../services/sentry-lazy-loader.service';
 import { createDerivedSyncOperationId, createSyncOperationId, isSyncOperationId } from '../../../../utils/sync-operation-id';
+import { isValidUUID } from '../../../../utils/validation';
 import {
   normalizeBackupRetryQueueItem,
   resolveRetryQueueBackupRestoreValidationNow,
   type RetryQueueValidatedRestorePolicy,
   validateRetryQueueBackupRestoreRequest,
 } from './retry-queue-backup-restore.helpers';
-import { buildRefreshFingerprint as buildRefreshFingerprintPure } from './retry-queue-fingerprint';
+import {
+  areStrictRefreshIdentitiesEqual,
+  buildMutationFingerprint,
+  isRetryQueuePayloadJsonProvable,
+} from './retry-queue-fingerprint';
 import {
   dedupeRetryQueueItemsByEntity,
   selectRetryQueueEntityWinner as selectRetryQueueEntityWinnerPure,
@@ -176,6 +181,8 @@ export abstract class RetryQueueBase {
   /** 队列内存态代次；本地新增/删除/切账号后用于作废晚到的存储加载结果 */
   protected queueStateGeneration = 0;
   private readonly ownerStorageLoadRecords = new Map<string, RetryQueueOwnerStorageLoadRecord>();
+  private initialStorageLoadSettlement: Promise<void> = Promise.resolve();
+  private initialStorageLoadFailure: { error: unknown } | null = null;
   protected lifecycleClosed = false;
   protected lastProcessTime = 0;
   /** 队列处理超时保护（120s）—— 副作用是释放 isProcessingQueue 死锁 */
@@ -203,7 +210,58 @@ export abstract class RetryQueueBase {
   readonly legacyReviewCount = signal(0);
   protected pressureEventCount = 0;
   protected legacyReviewWarningShown = false;
+  /** Queue ids already reported as owner/operation collisions (warn once per id). */
+  private readonly reportedQueueIdCollisions = new Set<string>();
+  /** Queue ids that must never be executed again until an explicit recovery. */
+  protected readonly blockedQueueItemIds = new Set<string>();
 
+  /**
+   * Owner-session identity for durable mutations. It advances only when the queue
+   * is actually cleared/reloaded/destroyed, so an owner A -> B -> A round trip still
+   * invalidates work captured before the round trip. Ordinary queue touches never
+   * advance it, so a legitimate concurrent save is not mistaken for a stale one.
+   */
+  private ownerSessionEpoch = 0;
+  /** Serializes durable queue mutations (snapshot -> persist -> rollback). */
+  private queueMutationTail: Promise<void> = Promise.resolve();
+
+  protected captureOwnerSession(): { ownerUserId: string; epoch: number } {
+    return { ownerUserId: this.getCurrentOwnerUserId(), epoch: this.ownerSessionEpoch };
+  }
+
+  protected isOwnerSessionCurrent(session: { ownerUserId: string; epoch: number }): boolean {
+    return !this.lifecycleClosed
+      && session.epoch === this.ownerSessionEpoch
+      && session.ownerUserId === this.getCurrentOwnerUserId();
+  }
+
+  protected advanceOwnerSessionEpoch(): void {
+    this.ownerSessionEpoch += 1;
+  }
+
+  protected runQueueMutation<T>(mutation: () => Promise<T>): Promise<T> {
+    const run = this.queueMutationTail.then(mutation, mutation);
+    this.queueMutationTail = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  /**
+   * Resolves true when the durable mutation tail settles within `timeoutMs`, false
+   * when the timer wins. The timer is always cleared; this never changes the tail.
+   */
+  protected whenQueueMutationsSettled(timeoutMs: number): Promise<boolean> {
+    return new Promise<boolean>(resolve => {
+      let settled = false;
+      const finish = (value: boolean): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      };
+      const timer = setTimeout(() => finish(false), Math.max(0, timeoutMs));
+      this.queueMutationTail.then(() => finish(true), () => finish(true));
+    });
+  }
   protected getCurrentOwnerUserId(): string {
     return this.authService.currentUserId() ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
   }
@@ -246,6 +304,13 @@ export abstract class RetryQueueBase {
     const hidden: RetryQueueItem[] = [];
 
     for (const item of items) {
+      // Blocked ids and rows without a source owner are unprovable evidence. They
+      // must never become executable: a failed quarantine keeps them in the
+      // non-executable view instead of letting the next drain replay them.
+      if (this.isRetryQueueItemBlocked(item) || !item.sourceUserId) {
+        hidden.push(item);
+        continue;
+      }
       if (this.resolveItemOwnerUserId(item) === currentOwnerUserId) {
         visible.push(item);
         continue;
@@ -257,20 +322,44 @@ export abstract class RetryQueueBase {
     return { visible, hidden };
   }
 
-  protected applyLoadedItems(items: RetryQueueItem[]): number {
+  protected applyLoadedItems(
+    items: RetryQueueItem[],
+    options: { countAsLocalMutation?: boolean } = {},
+  ): number {
+    // Blocked/unowned rows are evidence, not duplicate entities. Keeping them out of
+    // entity-winner dedupe prevents a load from collapsing one into another row.
+    const preservedRows: RetryQueueItem[] = [];
+    const dedupeCandidates: RetryQueueItem[] = [];
+    for (const item of items) {
+      if (this.isRetryQueueItemBlocked(item) || !item.sourceUserId) preservedRows.push(item);
+      else dedupeCandidates.push(item);
+    }
     const { items: dedupedItems, removedCount } = dedupeRetryQueueItemsByEntity(
-      items,
+      dedupeCandidates,
       item => this.getRetryQueueRestoreEntityKey(item),
       (currentWinner, incoming) => this.selectRetryQueueEntityWinner(currentWinner, incoming),
     );
-    const { visible, hidden } = this.partitionItemsForCurrentOwner(dedupedItems);
+    const { visible, hidden } = this.partitionItemsForCurrentOwner([...dedupedItems, ...preservedRows]);
     this.queue = visible;
     this.hiddenQueueItems = hidden;
-    this.touchQueueState();
+    this.blockQueueIdCollisionsInViews();
+    if (options.countAsLocalMutation !== false) this.touchQueueState();
     if (removedCount > 0) {
       this.logger.warn('RetryQueue 加载：已合并同实体重复项，避免重复重放', { removedCount });
     }
     return removedCount;
+  }
+
+  private blockQueueIdCollisionsInViews(): void {
+    const collisions = this.getQueueIdCollisions();
+    if (collisions.size === 0) return;
+    const allRows = [...this.queue, ...this.hiddenQueueItems];
+    for (const item of allRows) {
+      if (collisions.has(item.id)) this.blockQueueItemRowForExecution(item);
+    }
+    const { visible, hidden } = this.partitionItemsForCurrentOwner(allRows);
+    this.queue = visible;
+    this.hiddenQueueItems = hidden;
   }
 
   protected selectRetryQueueEntityWinner(
@@ -339,6 +428,31 @@ export abstract class RetryQueueBase {
     }
   }
 
+  /**
+   * Shares the constructor's first storage load with mutating entry points so
+   * clear() cannot observe a transient empty view before durable rows arrive.
+   */
+  protected trackInitialStorageLoad(promise: Promise<void>): void {
+    this.initialStorageLoadFailure = null;
+    this.initialStorageLoadSettlement = promise.then(
+      () => undefined,
+      error => { this.initialStorageLoadFailure = { error }; },
+    );
+  }
+
+  protected markInitialStorageLoadFailed(error: unknown): void {
+    if (!this.initialStorageLoadFailure) {
+      this.initialStorageLoadFailure = { error };
+    }
+  }
+
+  protected async waitForInitialStorageLoad(): Promise<void> {
+    await this.initialStorageLoadSettlement;
+    if (this.initialStorageLoadFailure) {
+      throw this.initialStorageLoadFailure.error;
+    }
+  }
+
   protected captureStorageLoadToken(): {
     ownerUserId: string;
     queueStateGeneration: number;
@@ -382,40 +496,86 @@ export abstract class RetryQueueBase {
     safeItems: RetryQueueItem[];
     removedCount: number;
     repairedOperationIdCount: number;
+    removedItemIds: Set<string>;
   } {
     const safeItems: RetryQueueItem[] = [];
+    const removedItemIds = new Set<string>();
     let removedCount = 0;
     let repairedOperationIdCount = 0;
 
     for (const item of items) {
-      const hasValidOperationId = isSyncOperationId(item.operationId);
+      if (this.shouldPreserveLoadedRowBlocked(item)) {
+        this.retainBlockedLoadedRow(item, safeItems);
+        continue;
+      }
+      const needsOperationIdRepair = !isSyncOperationId(item.operationId);
       const safeItem = this.ensureLoadedItemOperationId(item);
-      if (!hasValidOperationId) {
-        repairedOperationIdCount++;
+      if (buildMutationFingerprint(safeItem) === null) {
+        // The payload is JSON-provable, but another identity field (AQS/type/delete
+        // envelope) still cannot be proven; preserve the original raw row unchanged.
+        this.retainBlockedLoadedRow(item, safeItems);
+        continue;
       }
       if (!item.sourceUserId) {
-        if (this.shouldSilentlyDropUnownedLegacyRetryItem()) {
-          this.logger.info('本地/匿名模式下清理缺少来源元数据的 legacy 重试残留，跳过待确认提示', {
-            itemId: item.id,
-            type: item.type,
-            operation: item.operation,
-          });
-        } else {
-          this.quarantineLegacyRetryItem(safeItem, 'legacy 重试项缺少来源元数据，加载时已隔离');
-        }
+        const unownedOutcome = this.handleUnownedLoadedRow(item, safeItem, safeItems);
+        if (unownedOutcome === 'continue') continue;
         removedCount++;
+        removedItemIds.add(item.id);
         continue;
       }
 
+      if (needsOperationIdRepair) repairedOperationIdCount++;
       if (this.hasCompletedRetryQueueOperation(safeItem)) {
         removedCount++;
+        removedItemIds.add(item.id);
         continue;
       }
 
       safeItems.push(safeItem);
     }
 
-    return { safeItems, removedCount, repairedOperationIdCount };
+    return { safeItems, removedCount, repairedOperationIdCount, removedItemIds };
+  }
+
+  private handleUnownedLoadedRow(
+    item: PersistedRetryQueueItem,
+    safeItem: RetryQueueItem,
+    safeItems: RetryQueueItem[],
+  ): 'removed' | 'continue' {
+    if (this.shouldSilentlyDropUnownedLegacyRetryItem()) {
+      this.logger.info('本地/匿名模式下清理缺少来源元数据的 legacy 重试残留，跳过待确认提示', {
+        itemId: item.id,
+        type: item.type,
+        operation: item.operation,
+      });
+      return 'removed';
+    }
+    if (this.quarantineLegacyRetryItem(safeItem, 'legacy 重试项缺少来源元数据，加载时已隔离')) {
+      return 'removed';
+    }
+    // Unconfirmed quarantine: publish the raw persisted row into the non-executable
+    // view only. No load rewrite may overwrite source bytes that were not archived.
+    this.logger.warn('legacy 重试项隔离写入未确认，保留原始行并置于非执行视图', {
+      itemId: item.id,
+      type: item.type,
+      operation: item.operation,
+    });
+    safeItems.push(item as RetryQueueItem);
+    return 'continue';
+  }
+
+  private shouldPreserveLoadedRowBlocked(item: PersistedRetryQueueItem): boolean {
+    if (this.blockedQueueItemIds.has(this.getRetryQueueItemBlockKey(item as RetryQueueItem))) return true;
+    const entityId = item.data?.id;
+    if (typeof entityId !== 'string' || !isValidUUID(entityId)) return true;
+    return !isRetryQueuePayloadJsonProvable(item as RetryQueueItem);
+  }
+
+  private retainBlockedLoadedRow(item: PersistedRetryQueueItem, safeItems: RetryQueueItem[]): void {
+    // Unprovable/invalid/blocked evidence is never archived away or repaired into a
+    // rewrite; the predicate is row-derived so restart restores the same protection.
+    this.blockQueueItemRowForExecution(item);
+    safeItems.push(item as RetryQueueItem);
   }
 
   protected ensureLoadedItemOperationId(item: PersistedRetryQueueItem): RetryQueueItem {
@@ -443,11 +603,61 @@ export abstract class RetryQueueBase {
   }
 
   protected getPersistedItems(): RetryQueueItem[] {
-    const merged = new Map<string, RetryQueueItem>();
-    for (const item of [...this.hiddenQueueItems, ...this.queue]) {
-      merged.set(item.id, item);
+    const { rows, collisions, ownersByQueueId } = this.collectDistinctPersistedRows();
+    for (const queueId of collisions) {
+      if (this.reportedQueueIdCollisions.has(queueId)) continue;
+      // Several distinct rows reusing one id cannot all round-trip through the
+      // id-keyed store. Keep every row in memory and make id lookups ambiguous
+      // instead of letting the last view win silently.
+      this.reportedQueueIdCollisions.add(queueId);
+      this.logger.warn('RetryQueue 同一 queue id 对应多个 owner/operation，按不可证明处理并保留全部原始行', {
+        queueItemId: queueId,
+        owners: [...(ownersByQueueId.get(queueId) ?? [])],
+      });
     }
-    return Array.from(merged.values());
+    return rows;
+  }
+
+  /**
+   * Distinct persisted rows. Two references are the same row only when they are the
+   * same object, or when id + owner + operationId + mutation payload all match.
+   * A tuple-only identity would silently swallow a different payload under the same
+   * id; an unprovable payload (null fingerprint) is never considered a duplicate.
+   */
+  private collectDistinctPersistedRows(): {
+    rows: RetryQueueItem[];
+    collisions: Set<string>;
+    ownersByQueueId: Map<string, Set<string>>;
+  } {
+    const rows: RetryQueueItem[] = [];
+    const seenReferences = new Set<RetryQueueItem>();
+    const seenRowIdentities = new Set<string>();
+    const ownersByQueueId = new Map<string, Set<string>>();
+    const rowCountByQueueId = new Map<string, number>();
+    let anonymousRowSequence = 0;
+
+    for (const item of [...this.hiddenQueueItems, ...this.queue]) {
+      if (seenReferences.has(item)) continue;
+      seenReferences.add(item);
+      const ownerUserId = this.resolveItemOwnerUserId(item);
+      const payloadFingerprint = buildMutationFingerprint(item);
+      const rowIdentity = payloadFingerprint === null
+        ? `anonymous\u0000${anonymousRowSequence++}`
+        : [item.id, ownerUserId, item.operationId, payloadFingerprint].join('\u0000');
+      if (seenRowIdentities.has(rowIdentity)) continue;
+      seenRowIdentities.add(rowIdentity);
+      rows.push(item);
+      const owners = ownersByQueueId.get(item.id) ?? new Set<string>();
+      owners.add(ownerUserId);
+      ownersByQueueId.set(item.id, owners);
+      rowCountByQueueId.set(item.id, (rowCountByQueueId.get(item.id) ?? 0) + 1);
+    }
+
+    const collisions = new Set<string>();
+    for (const [queueId, rowCount] of rowCountByQueueId) {
+      if (rowCount > 1) collisions.add(queueId);
+    }
+    return { rows, collisions, ownersByQueueId };
   }
 
   protected hasCompletedRetryQueueOperation(item: RetryQueueItem): boolean {
@@ -560,32 +770,118 @@ export abstract class RetryQueueBase {
       return 0;
     }
 
-    const previousQueue = this.queue;
-    const previousHiddenQueueItems = this.hiddenQueueItems;
-    const previousDrainCompletedBySuccess = this.lastDrainCompletedBySuccess;
-    const mergeResult = this.mergeRestoredRetryQueueItems(this.getPersistedItems(), restoredItems);
-    if (mergeResult.restoredCount === 0) {
+    if (this.getCurrentOwnerUserId() !== ownerUserId) {
+      return 0;
+    }
+    const preflight = this.mergeRestoredRetryQueueItems(this.getPersistedItems(), restoredItems);
+    if (preflight.restoredCount === 0) {
       return 0;
     }
 
-    this.applyLoadedItems(mergeResult.items);
-    this.lastDrainCompletedBySuccess = false;
-    this.syncPendingCountToState();
+    // Advance before queueing: an addDurably() called after this restore must observe
+    // the new epoch and stay valid, while adds already in flight become stale. The
+    // caller session is captured after the advance so the slot checks remain current.
+    this.advanceOwnerSessionEpoch();
+    const callerSession = this.captureOwnerSession();
+    return this.runQueueMutation(async () => {
+      if (!this.isOwnerSessionCurrent(callerSession)
+        || this.getCurrentOwnerUserId() !== ownerUserId) {
+        return 0;
+      }
 
-    if (await this.saveToStorageImmediate()) {
-      return mergeResult.restoredCount;
-    }
+      const mergeResult = this.mergeRestoredRetryQueueItems(this.getPersistedItems(), restoredItems);
+      if (mergeResult.restoredCount === 0) {
+        return 0;
+      }
 
-    this.queue = previousQueue;
-    this.hiddenQueueItems = previousHiddenQueueItems;
-    this.lastDrainCompletedBySuccess = previousDrainCompletedBySuccess;
-    this.touchQueueState();
-    this.syncPendingCountToState();
-    this.logger.warn('RetryQueue 备份恢复持久化失败，已回滚内存队列', {
-      ownerUserId,
-      attemptedRestoreCount: mergeResult.restoredCount,
+      // Identity is owner + type + entity id: a queue id alone can collide across owners.
+      const identityKey = (item: RetryQueueItem): string =>
+        `${this.resolveItemOwnerUserId(item)}\u0000${item.type}\u0000${item.data.id}`;
+      const restoredKeys = new Set(restoredItems.map(identityKey));
+
+      // Immutable preimages for the restored identities only. structuredClone is
+      // required because refreshed drafts may reuse the previous data object.
+      const before = new Map<string, { item: RetryQueueItem; fingerprint: string | null; hidden: boolean }>();
+      const capturePreimage = (view: RetryQueueItem[], hidden: boolean): void => {
+        for (const item of view) {
+          const key = identityKey(item);
+          if (!restoredKeys.has(key) || before.has(key)) continue;
+          try {
+            before.set(key, { item: structuredClone(item), fingerprint: buildMutationFingerprint(item), hidden });
+          } catch {
+            before.set(key, { item, fingerprint: null, hidden });
+          }
+        }
+      };
+      capturePreimage(this.queue, false);
+      capturePreimage(this.hiddenQueueItems, true);
+
+      const previousDrainCompletedBySuccess = this.lastDrainCompletedBySuccess;
+      this.applyLoadedItems(mergeResult.items);
+      this.lastDrainCompletedBySuccess = false;
+      this.syncPendingCountToState();
+
+      const after = new Map<string, string | null>();
+      const ambiguousAfter = new Set<string>();
+      for (const item of [...this.queue, ...this.hiddenQueueItems]) {
+        const key = identityKey(item);
+        if (!restoredKeys.has(key)) continue;
+        // Duplicate records for one identity cannot prove which value this restore
+        // wrote; fail closed instead of letting the last record win.
+        if (after.has(key)) ambiguousAfter.add(key);
+        else after.set(key, buildMutationFingerprint(item));
+      }
+      for (const key of ambiguousAfter) after.set(key, null);
+
+      let saved = false;
+      try {
+        saved = await this.saveToStorageImmediate();
+      } catch {
+        saved = false;
+      }
+      if (saved) {
+        return this.isOwnerSessionCurrent(callerSession) ? mergeResult.restoredCount : 0;
+      }
+      if (!this.isOwnerSessionCurrent(callerSession)) {
+        // A new owner/session owns the queue now; replaying the old preimage would leak it.
+        return 0;
+      }
+
+      // Selective revert by full identity. No queue-id map (collides across owners)
+      // and no removeItemsFromAllViews (would leave a tombstone for a foreign id): a
+      // cancelled restore is not a user deletion.
+      const removedKeys = new Set<string>();
+      const reinsert: Array<{ item: RetryQueueItem; hidden: boolean }> = [];
+      const collectRevert = (item: RetryQueueItem): void => {
+        const key = identityKey(item);
+        const written = after.get(key) ?? null;
+        if (written === null || buildMutationFingerprint(item) !== written) return;
+        const previous = before.get(key);
+        // An unprovable preimage means neither removal nor reinsert is safe.
+        if (previous && previous.fingerprint === null) return;
+        removedKeys.add(key);
+        if (previous) {
+          reinsert.push({ item: previous.item, hidden: previous.hidden });
+        }
+      };
+      for (const item of this.queue) collectRevert(item);
+      for (const item of this.hiddenQueueItems) collectRevert(item);
+      if (removedKeys.size > 0) {
+        this.queue = this.queue.filter(item => !removedKeys.has(identityKey(item)));
+        this.hiddenQueueItems = this.hiddenQueueItems.filter(item => !removedKeys.has(identityKey(item)));
+      }
+      for (const entry of reinsert) {
+        (entry.hidden ? this.hiddenQueueItems : this.queue).push(entry.item);
+      }
+      this.lastDrainCompletedBySuccess = previousDrainCompletedBySuccess;
+      this.touchQueueState();
+      this.syncPendingCountToState();
+      this.logger.warn('RetryQueue 备份恢复持久化失败，已按 identity 回滚', {
+        ownerUserId,
+        attemptedRestoreCount: mergeResult.restoredCount,
+      });
+      return 0;
     });
-    return 0;
   }
 
   private extractRestorableBackupRetryQueueItems(
@@ -662,7 +958,10 @@ export abstract class RetryQueueBase {
   }
 
   private getRetryQueueRestoreIdentity(item: RetryQueueItem): string {
-    return item.operationId.length > 0 ? `operation:${item.operationId}` : `queue:${item.id}`;
+    // Owner + type scoping keeps a hidden/foreign item with the same operationId
+    // or queue id from colliding with this owner's restore identity.
+    const scope = `${this.resolveItemOwnerUserId(item)}\u0000${item.type}\u0000`;
+    return scope + (item.operationId.length > 0 ? `operation:${item.operationId}` : `queue:${item.id}`);
   }
 
   private getRetryQueueRestoreEntityKey(item: RetryQueueItem): string {
@@ -674,12 +973,111 @@ export abstract class RetryQueueBase {
   }
 
   protected findPersistedItemByQueueId(queueItemId: string): RetryQueueItem | undefined {
-    return this.getPersistedItems().find(item => item.id === queueItemId);
+    const matches = this.getPersistedItems().filter(item => item.id === queueItemId);
+    // An id reused by distinct rows cannot prove which preimage a caller means;
+    // returning undefined keeps every mutation/lookup path fail-closed.
+    return matches.length === 1 ? matches[0] : undefined;
   }
 
-  protected buildRefreshFingerprint(item: RetryQueueItem): string {
-    return buildRefreshFingerprintPure(item);
+  /**
+   * Queue ids reused by distinct rows. The store is keyed by id, so a write of such a
+   * view would silently overwrite one row; persistence callers must consult this and
+   * refuse the write instead of trusting the merged view.
+   */
+  protected getQueueIdCollisions(): ReadonlySet<string> {
+    return this.collectDistinctPersistedRows().collisions;
   }
+
+  /** Owner-scoped key: the same queue id under another owner is a different row. */
+  protected getRetryQueueItemBlockKey(item: Pick<RetryQueueItem, 'id' | 'sourceUserId'>): string {
+    const ownerUserId = item.sourceUserId ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
+    return `${ownerUserId}\u0000${item.id}`;
+  }
+
+  /**
+   * Explicit blocked-recovery exit: move every row of this owner + queue id into the
+   * non-executable view and remember the owner-scoped key. Other owners' rows that
+   * happen to reuse the id are never touched.
+   */
+  protected blockQueueItemFromExecution(item: RetryQueueItem): void {
+    const blockKey = this.getRetryQueueItemBlockKey(item);
+    this.blockedQueueItemIds.add(blockKey);
+    const affected = [...this.hiddenQueueItems, ...this.queue]
+      .filter(row => this.getRetryQueueItemBlockKey(row) === blockKey);
+    this.queue = this.queue.filter(row => this.getRetryQueueItemBlockKey(row) !== blockKey);
+    for (const row of affected) {
+      if (!this.hiddenQueueItems.includes(row)) this.hiddenQueueItems.push(row);
+    }
+    this.touchQueueState();
+  }
+
+  protected isRetryQueueItemBlocked(item: RetryQueueItem): boolean {
+    if (!item || typeof item !== 'object') return true;
+    if (this.blockedQueueItemIds.has(this.getRetryQueueItemBlockKey(item))) return true;
+    const entityId = item.data?.id;
+    if (typeof entityId !== 'string' || !isValidUUID(entityId)) return true;
+    // A payload a JSON mirror cannot prove can never be compared, archived or
+    // settled safely. Deriving this from the payload makes the block survive restart
+    // without treating a repairable missing operationId as an unprovable payload.
+    return !isRetryQueuePayloadJsonProvable(item);
+  }
+
+  /** Cleanup helpers must never delete evidence that cannot be proven or quarantined. */
+  protected excludeBlockedRetryQueueItems(items: readonly RetryQueueItem[]): RetryQueueItem[] {
+    return items.filter(item => !this.isRetryQueueItemBlocked(item));
+  }
+
+  /**
+   * Records a blocked row without touching queue state. Load-time extraction uses this
+   * because mutating the view would invalidate the storage load token that the same
+   * load is still validating.
+   */
+  protected blockQueueItemRowForExecution(item: Pick<RetryQueueItem, 'id' | 'sourceUserId'>): void {
+    this.blockedQueueItemIds.add(this.getRetryQueueItemBlockKey(item));
+  }
+
+  /**
+   * True only when this exact row is still present for the captured owner session and,
+   * when a strict preimage exists, still carries the same preimage. Null-fingerprint
+   * rows are proven by reference identity only.
+   */
+  protected isRetryQueueRowStillCurrent(
+    session: { ownerUserId: string; epoch: number },
+    entry: { item: RetryQueueItem; fingerprint: string | null },
+  ): boolean {
+    if (!this.isOwnerSessionCurrent(session)) return false;
+    if (this.resolveItemOwnerUserId(entry.item) !== session.ownerUserId) return false;
+    if (!this.queue.includes(entry.item) && !this.hiddenQueueItems.includes(entry.item)) return false;
+    if (entry.fingerprint === null) return true;
+    return buildMutationFingerprint(entry.item) === entry.fingerprint;
+  }
+
+  /** Removes exactly these row references; never a bare queue id. */
+  protected removeRetryQueueRowsByReference(rows: readonly RetryQueueItem[]): void {
+    if (rows.length === 0) return;
+    const remove = new Set(rows);
+    this.queue = this.queue.filter(row => !remove.has(row));
+    this.hiddenQueueItems = this.hiddenQueueItems.filter(row => !remove.has(row));
+    for (const row of rows) {
+      this.locallyRemovedRetryItemIds.add(this.getLocallyRemovedRetryItemKey(row));
+    }
+    this.touchQueueState();
+  }
+
+  protected getLocallyRemovedRetryItemKey(
+    item: Pick<RetryQueueItem, 'id' | 'sourceUserId'>,
+  ): string {
+    const ownerUserId = item.sourceUserId ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
+    return `${ownerUserId}\u0000${item.id}`;
+  }
+
+  protected isRetryQueueItemLocallyRemoved(
+    item: Pick<RetryQueueItem, 'id' | 'sourceUserId'>,
+  ): boolean {
+    return this.locallyRemovedRetryItemIds.has(item.id)
+      || this.locallyRemovedRetryItemIds.has(this.getLocallyRemovedRetryItemKey(item));
+  }
+
 
   protected wasItemRefreshedDuringProcessing(item: RetryQueueItem): boolean {
     const current = this.findPersistedItemByQueueId(item.id);
@@ -691,34 +1089,61 @@ export abstract class RetryQueueBase {
     // addInternal 会重写 createdAt，但极快的覆盖更新可能与旧项落在同一毫秒。
     // 因此改用仅含标量字段的刷新指纹，并额外纳入 updatedAt/deletedAt/taskIdsToDelete，
     // 既避免 loadFromStorage 浅复制误判，又能识别真实的新快照覆盖旧 in-flight 项。
-    return this.buildRefreshFingerprint(current) !== this.buildRefreshFingerprint(item);
+    return !this.isSameRetryQueueRefreshIdentity(current, item);
   }
 
   protected getRefreshedItemDuringProcessing(item: RetryQueueItem): RetryQueueItem | null {
     const current = this.findPersistedItemByQueueId(item.id);
-    if (!current || this.buildRefreshFingerprint(current) === this.buildRefreshFingerprint(item)) {
+    if (!current || this.isSameRetryQueueRefreshIdentity(current, item)) {
       return null;
     }
 
     return current;
   }
 
+  /**
+   * Strict identity only: an unprovable payload (null fingerprint) never equals
+   * anything, so no deletion or success settlement is inferred from it. Callers that
+   * must make progress use the explicit blocked-recovery exit instead.
+   */
+  private isSameRetryQueueRefreshIdentity(left: RetryQueueItem, right: RetryQueueItem): boolean {
+    return areStrictRefreshIdentitiesEqual(left, right);
+  }
+
   protected removeItemsFromAllViews(itemIds: Set<string>): void {
     if (itemIds.size === 0) {
       return;
     }
+    // The store is keyed by queue id. If a blocked row shares an id with a removable
+    // row, deleting by id would also erase the blocked evidence and mark that id as
+    // locally removed; leave both rows untouched and fail closed for this cleanup.
+    const protectedIds = new Set(
+      [...this.hiddenQueueItems, ...this.queue]
+        .filter(item => this.isRetryQueueItemBlocked(item)
+          && typeof item.data?.id === 'string'
+          && isValidUUID(item.data.id))
+        .map(item => item.id),
+    );
+    const removableIds = new Set([...itemIds].filter(itemId => !protectedIds.has(itemId)));
+    if (removableIds.size === 0) return;
 
-    for (const itemId of itemIds) {
+    for (const itemId of removableIds) {
       this.locallyRemovedRetryItemIds.add(itemId);
     }
-    this.queue = this.queue.filter(item => !itemIds.has(item.id));
-    this.hiddenQueueItems = this.hiddenQueueItems.filter(item => !itemIds.has(item.id));
+    this.queue = this.queue.filter(item => !removableIds.has(item.id));
+    this.hiddenQueueItems = this.hiddenQueueItems.filter(item => !removableIds.has(item.id));
     this.touchQueueState();
   }
 
-  protected clearLocallyRemovedRetryItemIds(itemIds: Set<string>): void {
+  protected clearLocallyRemovedRetryItemIds(itemIds: Set<string>, ownerUserId?: string): void {
     for (const itemId of itemIds) {
-      this.locallyRemovedRetryItemIds.delete(itemId);
+      if (ownerUserId === undefined) this.locallyRemovedRetryItemIds.delete(itemId);
+      const scopedKey = ownerUserId === undefined ? null : `${ownerUserId}\u0000${itemId}`;
+      for (const key of [...this.locallyRemovedRetryItemIds]) {
+        if (scopedKey !== null ? key === scopedKey : key.endsWith(`\u0000${itemId}`)) {
+          this.locallyRemovedRetryItemIds.delete(key);
+        }
+      }
     }
   }
 
@@ -728,7 +1153,7 @@ export abstract class RetryQueueBase {
   protected abstract saveToLocalStorage(): boolean;
   protected abstract initDb(): Promise<IDBDatabase | null>;
   protected abstract loadFromStorage(): Promise<void>;
-  abstract persistNow(): Promise<boolean>;
+  abstract persistNow(pendingRemovalIds?: ReadonlySet<string>): Promise<boolean>;
   abstract closeStorageConnections(): Promise<void>;
   abstract processQueue(maxItems?: number, manualTrigger?: boolean): Promise<RetryQueueSliceResult>;
   abstract processQueueSlice(options?: RetryQueueSliceOptions): Promise<RetryQueueSliceResult>;

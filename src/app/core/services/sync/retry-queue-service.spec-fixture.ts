@@ -20,6 +20,7 @@ import {
 
 export interface RetryQueueServiceSpecHarness {
   service: RetryQueueService;
+  storageInitializationPromise: Promise<void>;
   loggerCategory: {
     info: ReturnType<typeof vi.fn>;
     warn: ReturnType<typeof vi.fn>;
@@ -115,6 +116,7 @@ export function createRetryQueueServiceSpecHarness(
 
   return {
     service,
+    storageInitializationPromise,
     loggerCategory: mocks.loggerCategory,
     handler,
     authServiceMock: mocks.authServiceMock,

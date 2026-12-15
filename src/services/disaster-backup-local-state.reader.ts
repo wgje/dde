@@ -51,7 +51,11 @@ import {
   RETRY_QUEUE_FENCE_UNREADABLE_CODE,
   RETRY_QUEUE_FENCE_UNRESOLVED_CODE,
   RETRY_QUEUE_ITEM_INVALID_CODE,
+  assertRetryQueueRowFatalSafe,
+  RETRY_QUEUE_ROW_BUDGET,
   createRetryQueueRawInspectError,
+  createRetryQueueRowFatalError,
+  resolveRetryQueueRowOwner,
   type RetryQueueRawInspectField,
 } from './retry-queue-raw-evidence';
 
@@ -853,6 +857,7 @@ function mergeRetryQueueExportItems(
     byEntity,
     indexedDbItems,
     'IndexedDB',
+    ownerUserId,
   );
   appendRetryQueueExportItems(
     merged,
@@ -861,6 +866,7 @@ function mergeRetryQueueExportItems(
     byEntity,
     fallbackItems,
     'localStorage',
+    ownerUserId,
   );
 
   return merged
@@ -876,11 +882,21 @@ function appendRetryQueueExportItems(
   byEntity: Map<string, RetryQueueExportEntry>,
   items: unknown[],
   source: RetryQueueExportSource,
+  ownerUserId: string,
 ): void {
   for (const item of items) {
     if (!isUnknownRecord(item)) {
       throw createRetryQueueRawInspectError(RETRY_QUEUE_ITEM_INVALID_CODE, 'item');
     }
+    const ownerKind = resolveRetryQueueRowOwner(item['sourceUserId'], ownerUserId);
+    if (ownerKind === 'unknown') {
+      throw createRetryQueueRawInspectError(RETRY_QUEUE_ITEM_INVALID_CODE, 'sourceUserId');
+    }
+    // Owner-first: a foreign row is skipped before any payload scan; never rewrite the owner.
+    if (ownerKind === 'foreign') continue;
+    assertRetryQueueRowFatalSafe(item);
+    // A single-source row never reaches winner comparison, so apply the canonical budget here too.
+    canonicalRetryQueueExportItem(item);
     const identity = readRetryQueueExportIdentity(item, source);
     const idMatch = byId.get(identity.id);
     const operationIdMatch = byOperationId.get(identity.operationId);
@@ -1080,18 +1096,122 @@ function isUnknownRecord(value: unknown): value is UnknownRecord {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function stableStringify(value: unknown): string {
-  if (Array.isArray(value)) {
-    return `[${value.map(item => stableStringify(item)).join(',')}]`;
+/**
+ * Iterative canonical JSON for export winner selection.
+ *
+ * Output keeps the previous recursive contract (sorted object keys, undefined object keys dropped,
+ * array holes rendered as empty slots, JSON.stringify primitives) and adds:
+ * - Date uses Date.prototype.getTime/toISOString via .call (valid -> ISO string, invalid -> null);
+ *   own toJSON/toISOString overrides are never invoked.
+ * - Every emitted node, including repeated shared references, counts against the row scan budget.
+ *   Overrun throws the existing typed fatal verdict instead of expanding without bound.
+ */
+export function stableStringify(value: unknown): string {
+  type ValueFrame = { kind: 'value'; value: unknown; depth: number; pathLength: number };
+  type ArrayFrame = {
+    kind: 'array'; value: unknown[]; depth: number; pathLength: number; index: number; parts: string[];
+  };
+  type ObjectFrame = {
+    kind: 'object'; value: Record<string, unknown>; depth: number; pathLength: number; index: number;
+    keys: string[]; parts: string[]; pendingKey: string | null;
+  };
+  const stack: Array<ValueFrame | ArrayFrame | ObjectFrame> = [];
+  let nodes = 0;
+  let output = '';
+
+  const deliver = (text: string): void => {
+    const parent = stack[stack.length - 1];
+    if (!parent) {
+      output = text;
+      return;
+    }
+    if (parent.kind === 'array') {
+      parent.parts.push(text);
+      return;
+    }
+    if (parent.kind !== 'object') return;
+    const key = parent.pendingKey ?? '';
+    parent.pendingKey = null;
+    parent.parts.push(`${JSON.stringify(key)}:${text}`);
+  };
+
+  const enter = (frame: ValueFrame): void => {
+    nodes += 1;
+    if (nodes > RETRY_QUEUE_ROW_BUDGET.maxNodes) throw createRetryQueueRowFatalError('nodes-limit');
+    if (frame.depth > RETRY_QUEUE_ROW_BUDGET.maxDepth) throw createRetryQueueRowFatalError('depth-limit');
+    if (frame.pathLength > RETRY_QUEUE_ROW_BUDGET.maxPathLength) throw createRetryQueueRowFatalError('path-length');
+    const current = frame.value;
+    if (current instanceof Date) {
+      // Native prototype calls only: an own toJSON/toISOString override is never invoked.
+      const time = Date.prototype.getTime.call(current);
+      deliver(Number.isFinite(time) ? JSON.stringify(Date.prototype.toISOString.call(current)) : 'null');
+      return;
+    }
+    if (current === null || typeof current !== 'object') {
+      deliver(JSON.stringify(current) ?? 'undefined');
+      return;
+    }
+    if (Array.isArray(current)) {
+      if (current.length === 0) {
+        deliver('[]');
+        return;
+      }
+      stack.push({
+        kind: 'array', value: current, depth: frame.depth, pathLength: frame.pathLength, index: 0, parts: [],
+      });
+      return;
+    }
+    const record = current as Record<string, unknown>;
+    const keys = Object.keys(record).filter(key => record[key] !== undefined).sort();
+    if (keys.length === 0) {
+      deliver('{}');
+      return;
+    }
+    stack.push({
+      kind: 'object', value: record, depth: frame.depth, pathLength: frame.pathLength, index: 0, keys, parts: [], pendingKey: null,
+    });
+  };
+
+  stack.push({ kind: 'value', value, depth: 0, pathLength: 1 });
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1];
+    if (frame.kind === 'value') {
+      stack.pop();
+      enter(frame);
+      continue;
+    }
+    if (frame.kind === 'array') {
+      if (frame.index < frame.value.length) {
+        const index = frame.index;
+        frame.index += 1;
+        // JSON turns holes and explicit undefined elements into null; routing through a value
+        // frame keeps node/depth/path budget checks in one place.
+        const element = frame.value[index];
+        stack.push({
+          kind: 'value',
+          value: element === undefined ? null : element,
+          depth: frame.depth + 1,
+          pathLength: frame.pathLength + 2 + String(index).length,
+        });
+        continue;
+      }
+      stack.pop();
+      deliver(`[${frame.parts.join(',')}]`);
+      continue;
+    }
+    if (frame.index < frame.keys.length) {
+      const key = frame.keys[frame.index];
+      frame.index += 1;
+      frame.pendingKey = key;
+      stack.push({
+        kind: 'value', value: frame.value[key], depth: frame.depth + 1, pathLength: frame.pathLength + 1 + key.length,
+      });
+      continue;
+    }
+    stack.pop();
+    deliver(`{${frame.parts.join(',')}}`);
   }
-  if (isUnknownRecord(value)) {
-    return `{${Object.keys(value)
-      .filter(key => value[key] !== undefined)
-      .sort()
-      .map(key => `${JSON.stringify(key)}:${stableStringify(value[key])}`)
-      .join(',')}}`;
-  }
-  return JSON.stringify(value) ?? 'undefined';
+  return output;
 }
 
 function formatError(error: unknown): string {

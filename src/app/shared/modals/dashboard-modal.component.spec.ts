@@ -1504,12 +1504,69 @@ describe('DashboardModalComponent conflict resolution', () => {
   });
 
   it('manual retry never acknowledges isolated or failed operations as successful', async () => {
+    const deadLetter: DeadLetterItem = {
+      action: {
+        id: 'manual-retry-failed',
+        operationId: 'manual-retry-operation',
+        type: 'update',
+        entityType: 'project',
+        entityId: 'project-1',
+        payload: {} as never,
+        timestamp: 1,
+        retryCount: 1,
+      },
+      failedAt: '2026-12-15T00:00:00.000Z',
+      reason: 'network failure',
+    };
+    actionQueueMock.deadLetterQueue.set([deadLetter]);
     actionQueueMock.deadLetterSize.set(1);
     try {
       await component.retryAll();
       expect(toastMock.success).not.toHaveBeenCalled();
       expect(component.manualSyncResult()).not.toBeNull();
-    } finally { actionQueueMock.deadLetterSize.set(0); }
+    } finally {
+      actionQueueMock.deadLetterQueue.set([]);
+      actionQueueMock.deadLetterSize.set(0);
+    }
+  });
+
+  it('uses the shared actionable projection for preserved and ordinary dead letters', () => {
+    const deadLetter = (
+      id: string,
+      entityType: DeadLetterItem['action']['entityType'],
+      reason: string,
+      lastError?: string,
+    ): DeadLetterItem => ({
+      action: {
+        id,
+        operationId: `operation-${id}`,
+        type: 'update',
+        entityType,
+        entityId: `entity-${id}`,
+        payload: {} as never,
+        timestamp: 1,
+        retryCount: 1,
+        lastError,
+      },
+      failedAt: '2026-12-15T00:00:00.000Z',
+      reason,
+    });
+    const preserved = deadLetter('preserved', 'focus-session', 'remote-newer');
+    const ordinary = Array.from({ length: 7 }, (_, index) =>
+      deadLetter(`ordinary-${index}`, 'project', `failed ${index}`, `HTTP 403 ${index}`));
+    actionQueueMock.deadLetterQueue.set([preserved, ...ordinary]);
+    try {
+      expect(component.deadLetterCounts()).toEqual({
+        total: 8,
+        preservedRemoteFocusConflicts: 1,
+        actionableFailures: 7,
+      });
+      expect(component.hasPreservedRemoteFocusConflict()).toBe(true);
+      expect(component.isPreservedRemoteFocusConflict(preserved)).toBe(true);
+      expect(component.detailedStatus()).toBe('7 个操作失败');
+    } finally {
+      actionQueueMock.deadLetterQueue.set([]);
+    }
   });
 
   it('manual sync shows the actual gate inline rather than a generic export toast', async () => {

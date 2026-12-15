@@ -158,7 +158,7 @@ internal class NanoflowWidgetRefreshOrchestrator(
     try {
       refresh().collect { ticket ->
         try {
-          if (!render(ticket)) retry = true
+          if (!render(ticket) || ticket.retryRequired) retry = true
         } catch (error: Throwable) {
           error.rethrowCancellation()
           retry = true

@@ -6,6 +6,8 @@ import {
   RETRY_QUEUE_FENCE_UNREADABLE_CODE,
   RETRY_QUEUE_FENCE_UNRESOLVED_CODE,
   RETRY_QUEUE_ITEM_INVALID_CODE,
+  RETRY_QUEUE_ROW_FATAL_CODE,
+  assertRetryQueueRowFatalSafe,
   createRetryQueueRawInspectError,
   isRetryQueueExportDivergenceError,
   isRetryQueueRawEvidenceIncomplete,
@@ -766,6 +768,146 @@ describe('RetryQueueRawEvidence', () => {
 
     expect(evidence.sources.indexedDB.unsupportedItemCount).toBe(3);
     expect(reasonTypes).toEqual(expect.arrayContaining(['date', 'bigint', 'cycle']));
+  });
+
+
+  it('keeps the fatal verdict when diagnostics fill the cap before it', async () => {
+    const row = item('cap-fatal-last', 'akakakak-akak-4aka-8aka-akakakakakak') as Record<string, unknown>;
+    const data = row.data as Record<string, unknown>;
+    for (let index = 0; index < 50; index += 1) data['k' + index] = new Date(0);
+    data['z'] = BigInt(1);
+
+    let thrown: unknown = null;
+    try {
+      assertRetryQueueRowFatalSafe(row);
+    } catch (error) {
+      thrown = error;
+    }
+    expect((thrown as { code?: string }).code).toBe(RETRY_QUEUE_ROW_FATAL_CODE);
+    expect((thrown as { fatal?: string }).fatal).toBe('bigint');
+
+    await seedIndexedDb([row as unknown as ReturnType<typeof item>]);
+    const evidence = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+    const diagnostics = evidence.sources.indexedDB.unsupportedShape;
+    expect(diagnostics?.reasons.some(reason => reason.type === 'bigint')).toBe(false);
+    expect(diagnostics?.truncatedBy).toBe('paths');
+  });
+
+  it('keeps the fatal verdict when its diagnostic entry is evicted by a budget marker', async () => {
+    const row = item('cap-fatal-evicted', 'alalalal-alal-4ala-8ala-alalalalalalal') as Record<string, unknown>;
+    const data = row.data as Record<string, unknown>;
+    data['z'] = BigInt(1);
+    for (let index = 0; index < 50; index += 1) data['k' + index] = new Date(0);
+    let cursor: Record<string, unknown> = {};
+    const root = cursor;
+    for (let index = 0; index < 300; index += 1) {
+      const next: Record<string, unknown> = {};
+      cursor['n'] = next;
+      cursor = next;
+    }
+    data['deep'] = root;
+
+    let thrown: unknown = null;
+    try {
+      assertRetryQueueRowFatalSafe(row);
+    } catch (error) {
+      thrown = error;
+    }
+    expect((thrown as { fatal?: string }).fatal).toBe('bigint');
+
+    await seedIndexedDb([row as unknown as ReturnType<typeof item>]);
+    const evidence = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+    const diagnostics = evidence.sources.indexedDB.unsupportedShape;
+    expect(diagnostics?.reasons.some(reason => reason.type === 'bigint')).toBe(false);
+    expect(diagnostics?.reasons.some(reason => reason.type === 'depth-limit')).toBe(true);
+  });
+
+  it('classifies a cycle as a fatal row verdict without paths or values', () => {
+    const row = item('cycle-fatal', 'amamamam-amam-4ama-8ama-amamamamamam') as Record<string, unknown>;
+    const data = row.data as Record<string, unknown>;
+    data['self'] = data;
+
+    let thrown: unknown = null;
+    try {
+      assertRetryQueueRowFatalSafe(row);
+    } catch (error) {
+      thrown = error;
+    }
+    expect((thrown as { code?: string }).code).toBe(RETRY_QUEUE_ROW_FATAL_CODE);
+    expect((thrown as { fatal?: string }).fatal).toBe('cycle');
+    expect((thrown as { reason?: string }).reason).toBe('retry-queue-row-fatal');
+    expect((thrown as Error).message).toBe('RetryQueue row is not safely scannable: cycle');
+  });
+
+
+  it('counts blank owners as unknown and never scans blank or foreign payloads', async () => {
+    const blank = item('blank-owner', 'anananan-anan-4ana-8ana-anananananan') as Record<string, unknown>;
+    blank.sourceUserId = '   ';
+    (blank.data as Record<string, unknown>)['z'] = BigInt(1);
+    const foreign = item('foreign-bigint', 'aoaoaoao-aoao-4aoa-8aoa-aoaoaoaoaoao') as Record<string, unknown>;
+    foreign.sourceUserId = 'user-2';
+    (foreign.data as Record<string, unknown>)['z'] = BigInt(1);
+
+    await seedIndexedDb([blank, foreign] as unknown as ReturnType<typeof item>[]);
+    const evidence = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+
+    expect(evidence.sources.indexedDB.items).toHaveLength(0);
+    expect(evidence.sources.indexedDB.unknownOwnerItemCount).toBe(1);
+    expect(evidence.sources.indexedDB.foreignItemCount).toBe(1);
+    expect(evidence.sources.indexedDB.unsupportedItemCount).toBe(0);
+    expect(evidence.sources.indexedDB.ownerStatus).toBe('mixed');
+  });
+
+
+  it('keeps a NaN verdict after the diagnostics cap is full', async () => {
+    const row = item('cap-nan', 'atatatat-atat-4ata-8ata-atatatatatat') as Record<string, unknown>;
+    const data = row.data as Record<string, unknown>;
+    for (let index = 0; index < 50; index += 1) data['k' + index] = new Date(0);
+    data['z'] = Number.NaN;
+
+    let thrown: unknown = null;
+    try {
+      assertRetryQueueRowFatalSafe(row);
+    } catch (error) {
+      thrown = error;
+    }
+    expect((thrown as { fatal?: string }).fatal).toBe('nan');
+
+    await seedIndexedDb([row as unknown as ReturnType<typeof item>]);
+    const evidence = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+    const diagnostics = evidence.sources.indexedDB.unsupportedShape;
+    expect(diagnostics?.reasons.some(reason => reason.type === 'nan')).toBe(false);
+    expect(diagnostics?.truncatedBy).toBe('paths');
+  });
+
+  it('classifies every non-JSON-lossless value as fatal', () => {
+    const expectFatal = (row: Record<string, unknown>, fatal: string): void => {
+      let thrown: unknown = null;
+      try {
+        assertRetryQueueRowFatalSafe(row);
+      } catch (error) {
+        thrown = error;
+      }
+      expect((thrown as { fatal?: string }).fatal).toBe(fatal);
+    };
+    const build = (id: string, value: unknown): Record<string, unknown> => {
+      const row = item(id, 'auauauau-auau-4aua-8aua-auauauauauau') as Record<string, unknown>;
+      (row.data as Record<string, unknown>)['value'] = value;
+      return row;
+    };
+
+    expectFatal(build('fatal-nan', Number.NaN), 'nan');
+    expectFatal(build('fatal-infinity', Number.POSITIVE_INFINITY), 'infinity');
+    expectFatal(build('fatal-map', new Map([['k', 1]])), 'map');
+    expectFatal(build('fatal-set', new Set([1])), 'set');
+    expectFatal(build('fatal-typedarray', new Uint8Array([1])), 'typedarray');
+    const sparse = [1];
+    sparse.length = 2;
+    expectFatal(build('fatal-sparse', sparse), 'undefined');
+    expectFatal(build('fatal-array-undefined', [undefined]), 'undefined');
+    const undefinedKey = item('fatal-undefined-key', 'avavavav-avav-4ava-8ava-avavavavavav') as Record<string, unknown>;
+    (undefinedKey.data as Record<string, unknown>)['unknown'] = undefined;
+    expectFatal(undefinedKey, 'undefined');
   });
 
 });

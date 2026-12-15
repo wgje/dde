@@ -16,6 +16,7 @@ import { RECOVERABLE_SYNC_ERROR_MESSAGES } from '../../../config/sync.config';
 import { FocusConsoleSyncService } from '../../core/services/sync/focus-console-sync.service';
 import { DisasterBackupService, ExportConnectionIdentityVersionError } from '../../../services/disaster-backup.service';
 import { AppLifecycleReloadCoordinator } from '../../../services/app-lifecycle-reload.coordinator';
+import type { LegacyRetryReviewProjection } from '../../core/services/sync/retry-queue-legacy-review-projection';
 
 function createQueuedAction(entityType: QueuedAction['entityType']): QueuedAction {
   const now = Date.now();
@@ -82,6 +83,7 @@ describe('SyncStatusComponent', () => {
   const isLoadingRemote = signal(false);
   const activeProjectId = signal('project-1');
   const legacyReviewCount = signal(0);
+  const legacyReviewProjection = signal<LegacyRetryReviewProjection | null>(null);
   const ownerStorageLoadState = { value: 'loaded' as 'loading' | 'loaded' | 'unknown' };
   const ownerStorageListeners = new Set<() => void>();
 
@@ -154,6 +156,7 @@ describe('SyncStatusComponent', () => {
     isLoadingRemote.set(false);
     activeProjectId.set('project-1');
     legacyReviewCount.set(0);
+    legacyReviewProjection.set(null);
     archiveRemoteFocusConflict.mockReset();
     archiveRemoteFocusConflict.mockResolvedValue({ status: 'archived' });
     readFocusSessionById.mockReset();
@@ -192,6 +195,7 @@ describe('SyncStatusComponent', () => {
             }),
             getCapacityPercent: vi.fn().mockReturnValue(0),
             legacyReviewCount,
+            legacyReviewProjection,
           },
         },
         {
@@ -480,6 +484,23 @@ describe('SyncStatusComponent', () => {
     expect(fixture.componentInstance.hasIssues()).toBe(true);
   });
 
+  it('treats an unavailable legacy-review projection as an issue instead of clean zero', () => {
+    legacyReviewCount.set(0);
+    legacyReviewProjection.set({
+      status: 'unavailable',
+      entries: [],
+      count: null,
+      recordCount: null,
+      errors: ['localStorage read denied'],
+    });
+    fixture.detectChanges();
+
+    expect(fixture.componentInstance.legacyReviewProjectionHasError()).toBe(true);
+    expect(fixture.componentInstance.hasIssues()).toBe(true);
+    expect(fixture.componentInstance.detailedStatus()).toBe('同步错误');
+    expect(fixture.componentInstance.totalIssues()).toBe(1);
+  });
+
   it('比较并归档前精确读取远端 session，归档后从保留死信视图移除', async () => {
     const item = createDeadLetter('focus-session', 'FOCUS_CONSOLE_SAVE_FAILED | 远端专注会话已更新，本地变更已保留等待处理');
     deadLetters.set([item]);
@@ -574,6 +595,38 @@ describe('SyncStatusComponent', () => {
     expect(text).not.toContain('仅队列材料');
     expect(embeddedFixture.nativeElement.querySelector('button[title="重试"]')).not.toBeNull();
     expect(embeddedFixture.nativeElement.querySelector('[data-testid="sync-status-export-pending"]')).not.toBeNull();
+  });
+
+  it('uses one actionable count for 7 failures, 8 dead letters, and 1 reason-only preserved conflict', () => {
+    const embeddedFixture = TestBed.createComponent(SyncStatusComponent);
+    (embeddedFixture.componentInstance as unknown as { embedded: ReturnType<typeof signal<boolean>> }).embedded = signal(true);
+    const preserved = createDeadLetter('focus-session', 'FOCUS_CONSOLE_SAVE_FAILED');
+    preserved.reason = 'remote-newer';
+    delete preserved.action.lastError;
+    const ordinary = Array.from({ length: 7 }, (_, index) => {
+      const item = createDeadLetter('project', `network failed ${index}`);
+      item.action.id = `ordinary-action-${index}`;
+      item.action.operationId = `ordinary-operation-${index}`;
+      item.action.entityId = `ordinary-project-${index}`;
+      return item;
+    });
+    deadLetters.set([preserved, ...ordinary]);
+    legacyReviewCount.set(2);
+    embeddedFixture.componentInstance.showDeadLetters.set(true);
+    embeddedFixture.detectChanges();
+
+    const text = embeddedFixture.nativeElement.textContent as string;
+    expect(embeddedFixture.componentInstance.deadLetterCounts()).toEqual({
+      total: 8,
+      preservedRemoteFocusConflicts: 1,
+      actionableFailures: 7,
+    });
+    expect(text).toContain('7 个操作失败，请先导出完整恢复包核对');
+    expect(text).toContain('7 个失败操作');
+    expect(text).not.toContain('8 个失败操作');
+    expect(text).toContain('2 个旧版离线同步项待核对');
+    expect(text).toContain('云端较新；本地快照已保留');
+    embeddedFixture.destroy();
   });
 
   it('队列冻结时应显示具体存储失败原因，避免本地持久化风险被静默隐藏', () => {

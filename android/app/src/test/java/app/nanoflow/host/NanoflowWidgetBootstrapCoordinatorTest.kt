@@ -67,6 +67,11 @@ class NanoflowWidgetBootstrapCoordinatorTest {
     val rejected = outcomeFor(NanoflowWidgetBootstrapConsumption.rejected())
     assertFalse(rejected.accepted)
     assertEquals(null, rejected.appWidgetId)
+
+    val ownerRecovery = outcomeFor(NanoflowWidgetBootstrapConsumption.ownerRecovery(329))
+    assertFalse(ownerRecovery.accepted)
+    assertEquals(329, ownerRecovery.appWidgetId)
+    assertTrue(ownerRecovery.ownerRecoveryRequired)
   }
 
   @Test

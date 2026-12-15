@@ -19,15 +19,16 @@ const SERVER_TEST_TIMEOUT_MS = 10_000;
 
 function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
-    const probe = net.createServer();
-    probe.once('error', reject);
-    probe.listen(0, '127.0.0.1', () => {
-      const address = probe.address();
-      probe.close(error => {
-        if (error) reject(error);
-        else if (address && typeof address === 'object') resolve(address.port);
-        else reject(new Error('unable to resolve a free port'));
-      });
+    const server = net.createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', reject);
+      const address = server.address();
+      if (!address || typeof address === 'string') {
+        server.close(() => reject(new Error('unable to resolve loopback test port')));
+        return;
+      }
+      server.close(error => error ? reject(error) : resolve(address.port));
     });
   });
 }

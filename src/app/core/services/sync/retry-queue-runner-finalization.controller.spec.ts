@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import type { RetryQueueItem, RetryQueueSliceRuntime } from './retry-queue.types';
 import { RetryQueueRunnerFinalizationController } from './retry-queue-runner-finalization.controller';
+import { buildMutationFingerprint } from './retry-queue-fingerprint';
 
 function createItem(id: string, operationId = `operation-${id}`): RetryQueueItem {
   return {
@@ -17,6 +18,17 @@ function createItem(id: string, operationId = `operation-${id}`): RetryQueueItem
   };
 }
 
+function reservationFor(token: string, item: RetryQueueItem): NonNullable<RetryQueueItem['actionQueueSupersessions']>[number] {
+  return {
+    token,
+    ownerUserId: item.sourceUserId ?? 'user-1',
+    entityType: item.type as 'task' | 'project' | 'connection',
+    entityId: item.data.id,
+    actionId: 'action-1',
+    actionOperationId: 'action-operation-1',
+    retryItems: [{ id: item.id, operationId: item.operationId }],
+  };
+}
 function createRuntime(
   itemsSnapshot: RetryQueueItem[],
   processedIds: string[],
@@ -40,6 +52,9 @@ function createController(input: {
   visibleQueue?: RetryQueueItem[];
   hiddenQueue?: RetryQueueItem[];
   persistNow?: () => Promise<boolean>;
+  runQueueMutation?: <T>(mutation: () => Promise<T>) => Promise<T>;
+  captureOwnerSession?: () => unknown;
+  isOwnerSessionCurrent?: (session: unknown) => boolean;
 }) {
   let visibleQueue = input.visibleQueue ?? [];
   let hiddenQueue = input.hiddenQueue ?? [];
@@ -65,7 +80,7 @@ function createController(input: {
       setQueueViews,
       findPersistedItemByQueueId: itemId =>
         [...hiddenQueue, ...visibleQueue].find(item => item.id === itemId),
-      buildRefreshFingerprint: item => `${item.operationId}:${JSON.stringify(item.data)}`,
+      buildMutationFingerprint: item => buildMutationFingerprint(item),
       removeItemsFromAllViews,
       persistNow,
       clearLocallyRemovedRetryItemIds,
@@ -73,6 +88,9 @@ function createController(input: {
       checkCapacityWarning,
       debug,
       warn,
+      ...(input.runQueueMutation ? { runQueueMutation: input.runQueueMutation } : {}),
+      ...(input.captureOwnerSession ? { captureOwnerSession: input.captureOwnerSession } : {}),
+      ...(input.isOwnerSessionCurrent ? { isOwnerSessionCurrent: input.isOwnerSessionCurrent } : {}),
     }),
     get visibleQueue() {
       return visibleQueue;
@@ -114,7 +132,7 @@ describe('RetryQueueRunnerFinalizationController', () => {
     expect(context.removeItemsFromAllViews).not.toHaveBeenCalled();
     expect(context.persistNow).not.toHaveBeenCalled();
     expect(context.debug).toHaveBeenCalledWith(
-      '重试项终态结算后已刷新，保留最新快照等待下一轮处理',
+      '重试项终态结算后已刷新或无法证明身份，保留最新快照等待下一轮处理',
       {
         queueItemId: refreshedItem.id,
         type: refreshedItem.type,
@@ -268,6 +286,88 @@ describe('RetryQueueRunnerFinalizationController', () => {
     expect(context.visibleQueue).toEqual([processedItem, concurrentItem]);
   });
 
+  it('settles each recorded remote success once only after durable removal', async () => {
+    const item = createItem('remote-success-durable');
+    const context = createController({ visibleQueue: [item] });
+    const runtime = createRuntime([item], [item.id]);
+    context.controller.recordRemoteSuccess(runtime, item.id);
+    context.controller.recordRemoteSuccess(runtime, item.id);
+
+    const result = await context.controller.removeProcessedItems(runtime);
+
+    expect(result).toMatchObject({ persisted: true, settledRemoteSuccessCount: 1 });
+    expect(result.durablyRemovedIds).toEqual(new Set([item.id]));
+  });
+
+  it('does not count a remote success when durable removal is not acknowledged', async () => {
+    const item = createItem('remote-success-unacked');
+    const context = createController({ visibleQueue: [item], persistNow: async () => false });
+    const runtime = createRuntime([item], [item.id]);
+    context.controller.recordRemoteSuccess(runtime, item.id);
+
+    const result = await context.controller.removeProcessedItems(runtime);
+
+    expect(result).toMatchObject({ persisted: false, settledRemoteSuccessCount: 0 });
+    expect(context.visibleQueue).toEqual([item]);
+  });
+
+  it('rejects a queued remote-success removal after owner A->B->A epoch ABA', async () => {
+    const item = createItem('remote-success-aba');
+    const session = { ownerUserId: 'owner-a', epoch: 0 };
+    let current = true;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const context = createController({
+      visibleQueue: [item],
+      captureOwnerSession: () => session,
+      isOwnerSessionCurrent: () => current,
+      runQueueMutation: <T>(mutation: () => Promise<T>) => gate.then(mutation),
+    });
+    const runtime = createRuntime([item], [item.id]);
+    context.controller.recordRemoteSuccess(runtime, item.id);
+
+    const removal = context.controller.removeProcessedItems(runtime);
+    await Promise.resolve();
+    current = false;
+    release();
+
+    const result = await removal;
+
+    expect(result).toMatchObject({ persisted: false, settledRemoteSuccessCount: 0 });
+    expect(context.removeItemsFromAllViews).not.toHaveBeenCalled();
+    expect(context.clearLocallyRemovedRetryItemIds).not.toHaveBeenCalled();
+    expect(context.visibleQueue).toEqual([item]);
+  });
+
+  it('does not settle or clear a remote success when owner ABA occurs during persistence', async () => {
+    const item = createItem('remote-success-aba-persist');
+    const replacement = createItem(item.id, 'operation-new-owner');
+    const session = { ownerUserId: 'owner-a', epoch: 0 };
+    let current = true;
+    let resolvePersist!: (value: boolean) => void;
+    const pendingPersist = new Promise<boolean>(resolve => { resolvePersist = resolve; });
+    const context = createController({
+      visibleQueue: [item],
+      persistNow: () => pendingPersist,
+      captureOwnerSession: () => session,
+      isOwnerSessionCurrent: () => current,
+    });
+    const runtime = createRuntime([item], [item.id]);
+    context.controller.recordRemoteSuccess(runtime, item.id);
+
+    const removal = context.controller.removeProcessedItems(runtime);
+    await Promise.resolve();
+    current = false;
+    context.setVisibleQueue([replacement]);
+    resolvePersist(true);
+
+    const result = await removal;
+
+    expect(result).toMatchObject({ persisted: false, settledRemoteSuccessCount: 0 });
+    expect(context.clearLocallyRemovedRetryItemIds).not.toHaveBeenCalled();
+    expect(context.visibleQueue).toEqual([replacement]);
+  });
+
   it('preserves a concurrent refresh when removal persistence fails', async () => {
     const persistence = createDeferred<boolean>();
     const processedItem = createItem('refreshed-item', 'operation-old');
@@ -289,5 +389,36 @@ describe('RetryQueueRunnerFinalizationController', () => {
     expect(result.durablyRemovedIds.size).toBe(0);
     expect(result.settledRemoteSuccessCount).toBe(0);
     expect(context.visibleQueue).toEqual([refreshedItem]);
+  });
+
+  it('skips a queued removal whose AQS changed while waiting', async () => {
+    const item = createItem('item-aqs-slot');
+    item.actionQueueSupersessions = [reservationFor('r1', item)];
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    const context = createController({
+      visibleQueue: [item],
+      runQueueMutation: <T>(mutation: () => Promise<T>) => gate.then(mutation),
+    });
+    const removal = context.controller.removeItemsDurably(new Set([item.id]));
+    await Promise.resolve();
+    item.actionQueueSupersessions = [reservationFor('r1', item), reservationFor('r2', item)];
+    release();
+
+    await expect(removal).resolves.toBe(false);
+    expect(context.removeItemsFromAllViews).not.toHaveBeenCalled();
+  });
+
+  it('does not remove an item whose mutation fingerprint is unknown', async () => {
+    const item = createItem('item-malformed');
+    const cyclic: Record<string, unknown> = { id: item.id };
+    cyclic['self'] = cyclic;
+    item.data = cyclic as unknown as RetryQueueItem['data'];
+    const context = createController({ visibleQueue: [item] });
+
+    await expect(context.controller.removeItemsDurably(new Set([item.id]))).resolves.toBe(false);
+    expect(context.removeItemsFromAllViews).not.toHaveBeenCalled();
   });
 });

@@ -25,12 +25,14 @@ export function isRetryQueueExportDivergenceError(
 export const RETRY_QUEUE_FENCE_UNRESOLVED_CODE = 'RETRY_QUEUE_FENCE_UNRESOLVED' as const;
 export const RETRY_QUEUE_FENCE_UNREADABLE_CODE = 'RETRY_QUEUE_FENCE_UNREADABLE' as const;
 export const RETRY_QUEUE_ITEM_INVALID_CODE = 'RETRY_QUEUE_ITEM_INVALID' as const;
+export const RETRY_QUEUE_ROW_FATAL_CODE = 'RETRY_QUEUE_ROW_FATAL' as const;
 
 export type RetryQueueRawInspectReason =
   | 'retry-queue-export-divergence'
   | 'retry-queue-fence-unresolved'
   | 'retry-queue-fence-unreadable'
-  | 'retry-queue-item-invalid';
+  | 'retry-queue-item-invalid'
+  | 'retry-queue-row-fatal';
 
 /** Field name only; the invalid value itself is never attached or logged. */
 export type RetryQueueRawInspectField =
@@ -44,16 +46,22 @@ export type RetryQueueRawInspectField =
   | 'createdAt'
   | 'item';
 
+/** Fatal scan verdicts; any presence fails the row closed. Paths and values are never attached. */
+export type RetryQueueRowFatalReason =
+  Exclude<RetryQueueRawUnsupportedValueType, 'date' | 'shared-reference'>;
+
 export type RetryQueueRawInspectErrorCode =
   | typeof RETRY_QUEUE_EXPORT_DIVERGENCE_CODE
   | typeof RETRY_QUEUE_FENCE_UNRESOLVED_CODE
   | typeof RETRY_QUEUE_FENCE_UNREADABLE_CODE
-  | typeof RETRY_QUEUE_ITEM_INVALID_CODE;
+  | typeof RETRY_QUEUE_ITEM_INVALID_CODE
+  | typeof RETRY_QUEUE_ROW_FATAL_CODE;
 
 export interface RetryQueueRawInspectError extends Error {
   readonly code: RetryQueueRawInspectErrorCode;
   readonly reason: RetryQueueRawInspectReason;
   readonly field?: RetryQueueRawInspectField;
+  readonly fatal?: RetryQueueRowFatalReason;
 }
 
 const RAW_INSPECT_ERROR_MESSAGES: Record<RetryQueueRawInspectErrorCode, string> = {
@@ -61,6 +69,7 @@ const RAW_INSPECT_ERROR_MESSAGES: Record<RetryQueueRawInspectErrorCode, string> 
   [RETRY_QUEUE_FENCE_UNRESOLVED_CODE]: 'RetryQueue pending unknown-outcome fence has no matching owner-scoped backup item',
   [RETRY_QUEUE_FENCE_UNREADABLE_CODE]: 'RetryQueue pending unknown-outcome fence evidence is unreadable',
   [RETRY_QUEUE_ITEM_INVALID_CODE]: 'RetryQueue item is not restorable',
+  [RETRY_QUEUE_ROW_FATAL_CODE]: 'RetryQueue row is not safely scannable',
 };
 
 const RAW_INSPECT_REASONS: Record<RetryQueueRawInspectErrorCode, RetryQueueRawInspectReason> = {
@@ -68,6 +77,7 @@ const RAW_INSPECT_REASONS: Record<RetryQueueRawInspectErrorCode, RetryQueueRawIn
   [RETRY_QUEUE_FENCE_UNRESOLVED_CODE]: 'retry-queue-fence-unresolved',
   [RETRY_QUEUE_FENCE_UNREADABLE_CODE]: 'retry-queue-fence-unreadable',
   [RETRY_QUEUE_ITEM_INVALID_CODE]: 'retry-queue-item-invalid',
+  [RETRY_QUEUE_ROW_FATAL_CODE]: 'retry-queue-row-fatal',
 };
 
 /** Stable classification for the raw inspect entry; messages never carry source payloads. */
@@ -92,13 +102,30 @@ export function createRetryQueueRawInspectError(
   return error;
 }
 
+/** Typed fail-closed verdict for a row the bounded scanner cannot classify safely. */
+export function createRetryQueueRowFatalError(
+  fatal: RetryQueueRowFatalReason,
+): RetryQueueRawInspectError {
+  const error = new Error(`${RAW_INSPECT_ERROR_MESSAGES[RETRY_QUEUE_ROW_FATAL_CODE]}: ${fatal}`) as Error & {
+    code: RetryQueueRawInspectErrorCode;
+    reason: RetryQueueRawInspectReason;
+    fatal?: RetryQueueRowFatalReason;
+  };
+  error.name = 'RetryQueueRawInspectError';
+  error.code = RETRY_QUEUE_ROW_FATAL_CODE;
+  error.reason = RAW_INSPECT_REASONS[RETRY_QUEUE_ROW_FATAL_CODE];
+  error.fatal = fatal;
+  return error;
+}
+
 export function isRetryQueueRawInspectError(value: unknown): value is RetryQueueRawInspectError {
   if (!(value instanceof Error)) return false;
   const code = (value as { code?: unknown }).code;
   return code === RETRY_QUEUE_EXPORT_DIVERGENCE_CODE
     || code === RETRY_QUEUE_FENCE_UNRESOLVED_CODE
     || code === RETRY_QUEUE_FENCE_UNREADABLE_CODE
-    || code === RETRY_QUEUE_ITEM_INVALID_CODE;
+    || code === RETRY_QUEUE_ITEM_INVALID_CODE
+    || code === RETRY_QUEUE_ROW_FATAL_CODE;
 }
 
 export function retryQueueRawInspectReasonOf(value: unknown): RetryQueueRawInspectReason | null {
@@ -107,7 +134,8 @@ export function retryQueueRawInspectReasonOf(value: unknown): RetryQueueRawInspe
   if (explicit === 'retry-queue-export-divergence'
     || explicit === 'retry-queue-fence-unresolved'
     || explicit === 'retry-queue-fence-unreadable'
-    || explicit === 'retry-queue-item-invalid') {
+    || explicit === 'retry-queue-item-invalid'
+    || explicit === 'retry-queue-row-fatal') {
     return explicit;
   }
   return RAW_INSPECT_REASONS[value.code];
@@ -492,13 +520,29 @@ function readQueueItems(value: unknown): Record<string, unknown>[] | null {
   return value['items'].every(isRecord) ? value['items'] as Record<string, unknown>[] : null;
 }
 
+/**
+ * Every reason that JSON cannot represent losslessly is fatal. Date keeps its agreed ISO/null
+ * contract and shared references keep duplicate JSON semantics, so only those two are exempt.
+ */
+function isFatalRowScanReason(type: RetryQueueRawUnsupportedValueType): type is RetryQueueRowFatalReason {
+  return type !== 'date' && type !== 'shared-reference';
+}
+
+/** Shared row budget for the scanner and the iterative export canonical. */
+export const RETRY_QUEUE_ROW_BUDGET = Object.freeze({
+  maxNodes: 5_000,
+  maxDepth: 100,
+  maxPathLength: 1_024,
+} as const);
+
 const MAX_UNSUPPORTED_REASONS = 50;
-const MAX_UNSUPPORTED_NODES = 5_000;
-const MAX_UNSUPPORTED_DEPTH = 100;
-const MAX_UNSUPPORTED_PATH_LENGTH = 1_024;
+const MAX_UNSUPPORTED_NODES = RETRY_QUEUE_ROW_BUDGET.maxNodes;
+const MAX_UNSUPPORTED_DEPTH = RETRY_QUEUE_ROW_BUDGET.maxDepth;
+const MAX_UNSUPPORTED_PATH_LENGTH = RETRY_QUEUE_ROW_BUDGET.maxPathLength;
 
 interface UnsupportedScanResult {
   safe: boolean;
+  fatal: RetryQueueRowFatalReason | null;
   shape: RetryQueueRawUnsupportedShape;
   normalizedOptionalUndefinedPaths: string[];
 }
@@ -555,6 +599,7 @@ function scanOwnerRow(row: Record<string, unknown>): UnsupportedScanResult {
   const reasons = new Map<string, RetryQueueRawUnsupportedReason>();
   let truncatedBy: RetryQueueRawUnsupportedShape['truncatedBy'] = null;
   let safe = true;
+  let fatal: RetryQueueRowFatalReason | null = null;
   const normalizedOptionalUndefinedPaths = new Set<string>();
   const rowType = typeof row['type'] === 'string' ? row['type'] : null;
   let nodes = 1;
@@ -569,6 +614,8 @@ function scanOwnerRow(row: Record<string, unknown>): UnsupportedScanResult {
   }> = [];
 
   const record = (path: string, type: RetryQueueRawUnsupportedValueType): void => {
+    // Fatal verdict is accumulated before the capped diagnostics list; a 51st fatal still counts.
+    if (fatal === null && isFatalRowScanReason(type)) fatal = type;
     safe = false;
     const budgetType = type === 'nodes-limit' || type === 'path-length' || type === 'depth-limit';
     const safePath = path.length > MAX_UNSUPPORTED_PATH_LENGTH
@@ -666,6 +713,7 @@ function scanOwnerRow(row: Record<string, unknown>): UnsupportedScanResult {
 
   return {
     safe,
+    fatal,
     shape: {
       reasons: Array.from(reasons.values()).sort((left, right) =>
         left.path.localeCompare(right.path) || left.type.localeCompare(right.type)),
@@ -753,6 +801,18 @@ function classifyUnsupportedValue(value: unknown): RetryQueueRawUnsupportedValue
   return prototype === Object.prototype || prototype === null ? null : 'class-instance';
 }
 
+export type RetryQueueRowOwnerKind = 'owner' | 'foreign' | 'unknown';
+
+/**
+ * Shared owner tri-state for raw evidence and the complete reader.
+ * Trim only detects an empty owner; the owner value itself is never rewritten.
+ */
+export function resolveRetryQueueRowOwner(value: unknown, ownerUserId: string): RetryQueueRowOwnerKind {
+  if (typeof value !== 'string') return 'unknown';
+  if (value.trim().length === 0) return 'unknown';
+  return value === ownerUserId ? 'owner' : 'foreign';
+}
+
 function classifySource(
   source: 'indexedDB' | 'localStorage',
   rows: unknown[],
@@ -769,8 +829,8 @@ function classifySource(
       unknownOwnerItemCount += 1;
       continue;
     }
-    const itemOwner = row['sourceUserId'];
-    if (itemOwner === ownerUserId) {
+    const ownerKind = resolveRetryQueueRowOwner(row['sourceUserId'], ownerUserId);
+    if (ownerKind === 'owner') {
       const scan = scanOwnerRow(row);
       for (const path of scan.normalizedOptionalUndefinedPaths) {
         normalizedOptionalUndefinedPaths.add(path);
@@ -783,7 +843,7 @@ function classifySource(
       ownerItems.push(structuredClone(row));
       continue;
     }
-    if (typeof itemOwner === 'string' && itemOwner.length > 0) {
+    if (ownerKind === 'foreign') {
       foreignItemCount += 1;
     } else {
       unknownOwnerItemCount += 1;
@@ -918,4 +978,10 @@ function readAllFromStore(db: IDBDatabase): Promise<unknown[]> {
     request.onsuccess = () => { rows = Array.isArray(request.result) ? request.result : []; };
     request.onerror = () => finish(request.error);
   });
+}
+
+/** Fatal-scan reuse entry for the complete reader: one bounded pass, typed fail-closed. */
+export function assertRetryQueueRowFatalSafe(row: Record<string, unknown>): void {
+  const verdict = scanOwnerRow(row);
+  if (verdict.fatal !== null) throw createRetryQueueRowFatalError(verdict.fatal);
 }

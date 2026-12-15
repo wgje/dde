@@ -22,6 +22,9 @@ import { CommonModule } from '@angular/common';
 import { GateService } from '../../../../../services/gate.service';
 import { FullRecoveryDownloadService } from '../../../../../services/full-recovery-download.service';
 import { StrataService } from '../../../../../services/strata.service';
+import { AuthService } from '../../../../../services/auth.service';
+import { DynamicModalService } from '../../../../../services/dynamic-modal.service';
+import { ModalService } from '../../../../../services/modal.service';
 import { GateCardComponent } from './gate-card.component';
 import { GateActionsComponent } from './gate-actions.component';
 
@@ -59,6 +62,15 @@ import { GateActionsComponent } from './gate-actions.component';
 
         <footer class="gate-footer">
           <div class="gate-recovery-controls">
+          @if (showLoginEntry()) {
+            <button
+              type="button"
+              class="gate-recovery-export"
+              data-testid="gate-login-entry"
+              (click)="requestLogin()">
+              登录
+            </button>
+          }
           <button
             type="button"
             class="gate-recovery-export"
@@ -375,6 +387,18 @@ export class GateOverlayComponent implements OnDestroy {
   readonly gateService = inject(GateService);
   readonly recoveryDownload = inject(FullRecoveryDownloadService);
   private readonly strataService = inject(StrataService);
+  private readonly authService = inject(AuthService);
+  private readonly dynamicModal = inject(DynamicModalService);
+  private readonly modalService = inject(ModalService);
+
+  readonly showLoginEntry = computed(() =>
+    this.authService.sessionExpired() || !this.authService.currentUserId(),
+  );
+
+  /** Opens the existing login flow without touching Gate read/complete state. */
+  requestLogin(): void {
+    this.modalService.show('login');
+  }
 
   /** Export recovery evidence without acknowledging or completing any Gate entry. */
   requestRecoveryExport(): void {
@@ -430,6 +454,9 @@ export class GateOverlayComponent implements OnDestroy {
    */
   @HostListener('document:keydown', ['$event'])
   handleKeydown(event: KeyboardEvent): void {
+    if (event.defaultPrevented) return;
+    if (this.modalService.stackDepth() > 0) return;
+    if (this.dynamicModal.stackDepth() > 0) return;
     if (!this.gateService.isActive()) return;
 
     if (event.ctrlKey || event.metaKey || event.altKey) return;

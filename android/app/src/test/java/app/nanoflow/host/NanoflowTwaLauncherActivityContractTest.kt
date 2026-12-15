@@ -1,6 +1,7 @@
 package app.nanoflow.host
 
 import android.content.Context
+import android.content.DialogInterface
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import java.nio.file.Files
@@ -9,12 +10,14 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowAlertDialog
 import org.robolectric.shadows.ShadowToast
 
 @RunWith(RobolectricTestRunner::class)
@@ -106,6 +109,56 @@ class NanoflowTwaLauncherActivityContractTest {
           throw error.targetException
         }
       }
+    } finally {
+      NanoflowTwaLauncherActivity.resetLaunchTestState()
+    }
+  }
+
+  @Test
+  fun `owner recovery failure opens explicit rebind dialog without finishing`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val evidence = NanoflowWidgetOwnerRecoveryEvidence(
+      raw = "{corrupt",
+      sha256 = "0".repeat(64),
+      recordedAtMs = 1_000L,
+      scope = NanoflowWidgetOwnerScope(
+        installationId = "11111111-1111-4111-8111-111111111111",
+        deviceId = "22222222-2222-4222-8222-222222222222",
+        hostInstanceId = "342",
+      ),
+      reason = "owner-identity-decode",
+    )
+    NanoflowTwaLauncherActivity.widgetLaunchUriBuilderForTest = { _, _, _, _, _, _, _ ->
+      throw NanoflowWidgetOwnerRecoveryRequiredException(evidence)
+    }
+    try {
+      val activity = Robolectric.buildActivity(
+        NanoflowTwaLauncherActivity::class.java,
+        NanoflowTwaLauncherActivity.intentForWidget(
+          context,
+          342,
+          NanoFlowLaunchIntent.OPEN_WORKSPACE,
+        ),
+      ).setup().get()
+
+      val deadlineNanos = System.nanoTime() + 3_000_000_000L
+      while (ShadowAlertDialog.getLatestAlertDialog() == null && System.nanoTime() < deadlineNanos) {
+        shadowOf(Looper.getMainLooper()).idle()
+        Thread.sleep(10)
+      }
+      shadowOf(Looper.getMainLooper()).idle()
+
+      val dialog = assertNotNull(ShadowAlertDialog.getLatestAlertDialog())
+      assertTrue(dialog.isShowing)
+      assertFalse(activity.isFinishing)
+      assertEquals(
+        context.getString(R.string.nanoflow_widget_recovery_confirm_title),
+        shadowOf(dialog).getTitle()?.toString(),
+      )
+
+      dialog.getButton(DialogInterface.BUTTON_NEGATIVE).performClick()
+      shadowOf(Looper.getMainLooper()).idle()
+      assertTrue(activity.isFinishing)
     } finally {
       NanoflowTwaLauncherActivity.resetLaunchTestState()
     }

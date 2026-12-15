@@ -7,6 +7,8 @@
  * UI 配置
  */
 export const UI_CONFIG = {
+  /** 认证模态的层级：必须高于 Gate(9999) 与 Gate completion(10000) */
+  AUTH_MODAL_Z_INDEX: 10_050,
   /** 图表更新延迟（毫秒）- 给 Angular 变更检测时间 */
   DIAGRAM_UPDATE_DELAY: 50,
   /** 输入框聚焦延迟（毫秒） */

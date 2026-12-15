@@ -6,6 +6,7 @@
  */
 import { Injectable } from '@angular/core';
 import type { Connection, Task } from '../../../../models';
+import { TIMEOUT_CONFIG } from '../../../../config';
 import { localBackupUiRestoreWriterQuiescence } from '../../../../services/local-backup-ui-restore-writer-quiescence.service';
 import type { LeaseHandle } from '../../../../services/sync-writer-lease.service';
 import type { RetryQueueValidatedRestorePolicy } from './retry-queue-backup-restore.helpers';
@@ -15,10 +16,6 @@ import type {
   RetryQueueSupersessionItemIdentity,
   RetryQueueSupersessionReservation,
 } from '../../../../services/action-queue.types';
-import {
-  getRetryQueueItemsForSelection,
-  selectRetryItemIdsByProjectIdForOwner,
-} from './retry-queue-item-selectors.helpers';
 import { RetryQueueStorageLayer } from './retry-queue-storage.service';
 import type {
   PersistedRetryQueueItem,
@@ -32,6 +29,7 @@ import {
   type RetryQueueSupersessionReplayDecision,
 } from './retry-queue-action-queue-supersession.controller';
 import { buildConnectionReplayPayloadSignature } from './connection-sync-operations.helpers';
+import { RetryQueueProjectCleanupController } from './retry-queue-project-cleanup.controller';
 import { buildActionQueuePayloadSignature } from '../../../../services/action-queue-identity.helpers';
 
 interface RetryQueueSupersessionContext {
@@ -89,6 +87,7 @@ export type {
   RetryableEntityType,
   RetryableOperation,
 } from './retry-queue.types';
+export { RetryQueueClearPersistenceError } from './retry-queue-items.service';
 
 @Injectable({
   providedIn: 'root'
@@ -101,12 +100,35 @@ export class RetryQueueService extends RetryQueueStorageLayer {
     clearOrphanReservations: (item, tokens, signal) =>
       this.clearOrphanActionQueueSupersessions(item, tokens, signal),
   });
+  private readonly projectCleanup: RetryQueueProjectCleanupController;
 
   constructor() {
     super();
+    this.projectCleanup = new RetryQueueProjectCleanupController({
+      storeName: this.DB_CONFIG.storeName,
+      captureStorageLoadToken: () => this.captureStorageLoadToken(),
+      isStorageLoadTokenCurrent: token => this.isStorageLoadTokenCurrent(token),
+      isOwnerStorageLoadConfirmed: ownerUserId => this.isOwnerStorageLoadConfirmed(ownerUserId),
+      resolveItemOwnerUserId: item => this.resolveItemOwnerUserId(item),
+      initDb: () => this.initDb(),
+      getVisibleQueue: () => this.queue,
+      getHiddenQueue: () => this.hiddenQueueItems,
+      isRetryQueueItemBlocked: item => this.isRetryQueueItemBlocked(item),
+      readPersistedItems: db => this.readPersistedItems(db),
+      persistNow: () => this.persistNow(),
+      removeRetryItemsDurably: (itemIds, persistNow) =>
+        this.removeRetryItemsDurably(itemIds, persistNow),
+      saveToStorage: () => this.saveToStorage(),
+    });
 
-    // 初始化时加载队列
-    void this.initializeStorageLoad();
+    // 初始化时加载队列；共享给 clear() 的屏障，避免空视图抢先成功返回。
+    // 构造器不能留下未处理的异步拒绝。
+    const initialStorageLoad = this.initializeStorageLoad();
+    this.trackInitialStorageLoad(initialStorageLoad);
+    void initialStorageLoad.catch(error => {
+      this.markInitialStorageLoadFailed(error);
+      this.logger.warn('RetryQueue 初始化加载异步任务失败，已跳过本次启动加载', error);
+    });
     
     // 【P2-19 修复】恢复熔断器状态
     this.loadCircuitState();
@@ -121,6 +143,19 @@ export class RetryQueueService extends RetryQueueStorageLayer {
   }
 
   private async flushStorageOnDestroy(): Promise<void> {
+    const settled = await this.whenQueueMutationsSettled(TIMEOUT_CONFIG.QUICK);
+    if (!settled) {
+      // Destroy drain timed out: keep the already persisted evidence, skip a racy flush,
+      // then close connections. Closing IDB does not abort transactions already in flight.
+      this.logger.warn('RetryQueue 销毁等待队列变更超时，跳过本次持久化并保留已有证据');
+      try {
+        await this.closeStorageConnections();
+      } catch (error) {
+        this.logger.warn('RetryQueue 销毁关闭存储连接失败', error);
+      }
+      return;
+    }
+
     try {
       await this.persistNow();
     } catch (error) {
@@ -147,6 +182,7 @@ export class RetryQueueService extends RetryQueueStorageLayer {
 
       await this.loadFromStorage();
     } catch (error) {
+      this.markInitialStorageLoadFailed(error);
       this.logger.warn('RetryQueue 初始化加载失败，已跳过本次启动加载', error);
     }
     });
@@ -197,8 +233,8 @@ export class RetryQueueService extends RetryQueueStorageLayer {
     super.saveToStorage();
   }
 
-  protected override async saveToStorageImmediate(): Promise<boolean> {
-    return await super.saveToStorageImmediate();
+  protected override async saveToStorageImmediate(pendingRemovalIds?: ReadonlySet<string>): Promise<boolean> {
+    return await super.saveToStorageImmediate(pendingRemovalIds);
   }
 
   configureActionQueueSupersessionBridge(
@@ -272,6 +308,9 @@ export class RetryQueueService extends RetryQueueStorageLayer {
         const item = items.find(current => current.id === identity.id && current.operationId === identity.operationId);
         return item?.actionQueueSupersessions?.some(current => current.token === reservation.token) === true;
       }),
+      // IDs this mutation must confirm in IDB before any localStorage fallback write.
+      // They are affected reservations, not deletion intents.
+      new Set(reservation.retryItems.map(identity => identity.id)),
     );
   }
 
@@ -332,6 +371,7 @@ export class RetryQueueService extends RetryQueueStorageLayer {
         return tokens ? this.withoutReservations(item, tokens) : item;
       });
     }
+    const settledItemIds = new Set<string>([...exactItemIds, ...carriedTokensByItemId.keys()]);
     const persistSettlement = () => this.persistSupersessionState(
       ownerUserId,
       signal,
@@ -339,6 +379,7 @@ export class RetryQueueService extends RetryQueueStorageLayer {
         items,
         reservations,
       ),
+      settledItemIds,
     );
     const committed = exactItemIds.size > 0
       ? await this.removeRetryItemsDurably(exactItemIds, persistSettlement)
@@ -424,6 +465,7 @@ export class RetryQueueService extends RetryQueueStorageLayer {
         return persisted !== undefined && reservationTokens.every(token =>
           !persisted.actionQueueSupersessions?.some(current => current.token === token));
       },
+      new Set([item.id]),
     );
     for (const token of removedTokens) this.locallyClearedSupersessionTokens.delete(token);
     if (committed) return true;
@@ -444,11 +486,12 @@ export class RetryQueueService extends RetryQueueStorageLayer {
     ownerUserId: string,
     signal: AbortSignal,
     verify: (items: readonly PersistedRetryQueueItem[]) => boolean,
+    pendingRemovalIds?: ReadonlySet<string>,
   ): Promise<boolean> {
     const token = this.captureSupersessionContext(ownerUserId);
     if (!this.isSupersessionContextCurrent(token, ownerUserId, signal)) return false;
     try {
-      if (!await this.persistNow() || !this.isSupersessionContextCurrent(token, ownerUserId, signal)) {
+      if (!await this.persistNow(pendingRemovalIds) || !this.isSupersessionContextCurrent(token, ownerUserId, signal)) {
         return false;
       }
       const db = await this.initDb();
@@ -673,75 +716,7 @@ export class RetryQueueService extends RetryQueueStorageLayer {
     projectId: string,
     ownerUserId: string,
   ): Promise<boolean> {
-    return localBackupUiRestoreWriterQuiescence.runAsync(
-      ownerUserId,
-      'retry-queue',
-      async () => {
-        const readToken = this.captureStorageLoadToken();
-        if (!this.isProjectCleanupContextCurrent(readToken, ownerUserId)) {
-          return false;
-        }
-        const db = await this.initDb();
-        if (!db || !this.isProjectCleanupContextCurrent(readToken, ownerUserId)) {
-          return false;
-        }
-        const persistedItems = await this.readPersistedItems(db);
-        if (!persistedItems || !this.isProjectCleanupContextCurrent(readToken, ownerUserId)) {
-          return false;
-        }
-        const itemIds = selectRetryItemIdsByProjectIdForOwner(
-          getRetryQueueItemsForSelection(this.queue, this.hiddenQueueItems),
-          projectId,
-          ownerUserId,
-        );
-        for (const itemId of this.selectPersistedProjectCleanupItemIds(
-          persistedItems,
-          projectId,
-          ownerUserId,
-        )) {
-          itemIds.add(itemId);
-        }
-        if (itemIds.size === 0) {
-          return true;
-        }
-        const committed = await this.removeRetryItemsDurably(
-          itemIds,
-          () => this.persistProjectCleanup(projectId, ownerUserId),
-        );
-        if (!committed) {
-          this.saveToStorage();
-        }
-        return committed;
-      },
-    );
-  }
-
-  private async persistProjectCleanup(projectId: string, ownerUserId: string): Promise<boolean> {
-    const writeToken = this.captureStorageLoadToken();
-    if (!this.isProjectCleanupContextCurrent(writeToken, ownerUserId)) {
-      return false;
-    }
-    if (!await this.persistNow()) {
-      return false;
-    }
-    if (!this.isProjectCleanupContextCurrent(writeToken, ownerUserId)) {
-      return false;
-    }
-    const db = await this.initDb();
-    if (!db || !this.isProjectCleanupContextCurrent(writeToken, ownerUserId)) {
-      return false;
-    }
-    if (!this.isProjectCleanupContextCurrent(writeToken, ownerUserId)) {
-      return false;
-    }
-    const persistedItems = await this.readPersistedItems(db);
-    return persistedItems !== null
-      && this.isProjectCleanupContextCurrent(writeToken, ownerUserId)
-      && this.selectPersistedProjectCleanupItemIds(
-        persistedItems,
-        projectId,
-        ownerUserId,
-      ).size === 0;
+    return this.projectCleanup.removeByProjectIdDurablyForOwner(projectId, ownerUserId);
   }
 
   private readPersistedItems(db: IDBDatabase): Promise<PersistedRetryQueueItem[] | null> {
@@ -767,26 +742,6 @@ export class RetryQueueService extends RetryQueueStorageLayer {
         finish(null);
       }
     });
-  }
-
-  private selectPersistedProjectCleanupItemIds(
-    items: readonly PersistedRetryQueueItem[],
-    projectId: string,
-    ownerUserId: string,
-  ): Set<string> {
-    return new Set(items
-      .filter(item => item.sourceUserId === ownerUserId
-        && (item.projectId === projectId || (item.type === 'project' && item.data.id === projectId)))
-      .map(item => item.id));
-  }
-
-  private isProjectCleanupContextCurrent(
-    token: RetryQueueStorageLoadToken,
-    ownerUserId: string,
-  ): boolean {
-    return token.ownerUserId === ownerUserId
-      && this.isStorageLoadTokenCurrent(token)
-      && this.isOwnerStorageLoadConfirmed(ownerUserId);
   }
 
   override async restoreFromBackupItems(

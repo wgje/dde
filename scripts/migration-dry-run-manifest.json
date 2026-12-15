@@ -280,6 +280,13 @@
       "reason": "Adds expiring single-use bootstrap tickets and fenced settlement after the owner-history and rotate protocol in one transaction.",
       "rollbackStrategy": "Rehearse exact SQL on a task-owned synthetic Supabase clone and preserve function, ACL, device, instance and receipt preimages. A pre-commit error rolls back; after COMMIT correct forward without deleting history or reminting instance identities.",
       "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261216010000_widget_summary_binding_finalize.sql",
+      "category": "explicit-transaction",
+      "reason": "Owns BEGIN/COMMIT to make Widget summary binding authorization, expiry revalidation and the two device/instance touches atomic under the established device-to-instance lock order.",
+      "rollbackStrategy": "Rehearse the exact revoke, rotate, rebind, uninstall, lock-wait expiry and concurrent serialization cases on a task-owned synthetic Supabase clone. Capture device, instance, function and ACL preimages before apply. A pre-commit error rolls back; after commit use a reviewed forward correction that preserves device/instance history and receipts.",
+      "requiresDataSafetyExport": true
     }
   ]
 }

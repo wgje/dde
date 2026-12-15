@@ -97,7 +97,7 @@ describe('WorkspaceShellAndroidWidgetBootstrapController', () => {
     expect(completionController.complete).toHaveBeenCalledWith(BOOTSTRAP_REQUEST);
   });
 
-  it('wires successful completion through capture state settlement', async () => {
+  it('navigates after successful completion without clearing the durable request', async () => {
     const callback = createCallbackResult();
     const {
       completeAndroidBootstrap,
@@ -112,10 +112,28 @@ describe('WorkspaceShellAndroidWidgetBootstrapController', () => {
 
     await controller.complete(BOOTSTRAP_REQUEST);
 
-    expect(setDeferredStartupEntryIntent).toHaveBeenCalledWith(null);
-    expect(persistDeferredStartupEntryIntent).toHaveBeenCalledWith(null);
-    expect(setPendingBootstrap).toHaveBeenCalledWith(null);
-    expect(persistPendingBootstrap).toHaveBeenCalledWith(null);
+    expect(setDeferredStartupEntryIntent).not.toHaveBeenCalledWith(null);
+    expect(persistDeferredStartupEntryIntent).not.toHaveBeenCalledWith(null);
+    expect(setPendingBootstrap).not.toHaveBeenCalledWith(null);
+    expect(persistPendingBootstrap).not.toHaveBeenCalledWith(null);
     expect(navigateToCallback).toHaveBeenCalledWith(callback);
+  });
+
+  it('clears the durable request only on an explicit callback handoff settlement', () => {
+    const completionController = {
+      complete: vi.fn(),
+      isInFlight: vi.fn(),
+      clearAwaitingCallback: vi.fn(),
+    };
+    const captureController = {
+      captureFromRoute: vi.fn(),
+      clearCompletedBootstrapState: vi.fn(),
+    };
+    const { controller } = createController({ completionController, captureController });
+
+    controller.settleCallbackHandoff();
+
+    expect(completionController.clearAwaitingCallback).toHaveBeenCalledTimes(1);
+    expect(captureController.clearCompletedBootstrapState).toHaveBeenCalledTimes(1);
   });
 });

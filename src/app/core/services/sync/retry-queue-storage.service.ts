@@ -6,7 +6,11 @@ import {
   trackLocalBackupUiRestoreWriterPromise,
   type LocalBackupUiRestoreWriterHandle,
 } from '../../../../services/local-backup-ui-restore-writer-quiescence-tracker';
-import { minifyItem as minifyItemPure } from './retry-queue-fingerprint';
+import {
+  buildMutationFingerprint,
+  buildStructuredMutationFingerprint,
+  minifyItem as minifyItemPure,
+} from './retry-queue-fingerprint';
 import { canonicalizePersistedValue } from '../../../../services/action-queue-identity.helpers';
 import type {
   DbInitFinalize,
@@ -24,7 +28,7 @@ type RetryQueueIdbFallbackEnvelopeSnapshot = {
   envelopeItemsDigest: string;
 };
 type RetryQueueIdbFallbackRecoveryPlan = { snapshot: RetryQueueIdbFallbackEnvelopeSnapshot; mergedItems: RetryQueueItem[]; idbDigest: string };
-type RetryQueueIdbSaveCapture = { persistedDigest?: string; committedItems?: RetryQueueItem[] };
+type RetryQueueIdbSaveCapture = { persistedDigest?: string; committedItems?: RetryQueueItem[]; pendingRemovalIds?: ReadonlySet<string> };
 type RetryQueueIdbLoadResult = { clean: PersistedRetryQueueItem[]; dirtyKeys: string[] };
 
 export class RetryQueueStorageIdentityConflictError extends Error {
@@ -42,6 +46,11 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
   protected saveDebounceWriter: LocalBackupUiRestoreWriterHandle | null = null;
   /** Last operation actually observed in durable storage for each queue id. */
   private durableOperationByQueueId = new Map<string, string>();
+  private durablePayloadByQueueId = new Map<string, string | null>();
+  private unprovableDigestSequence = 0;
+  /** LS-only world: exact payload/operation preimage observed at the last mirror load/write. */
+  private lsObservedPreimageOperations = new Map<string, string>();
+  private lsObservedPreimagePayloads = new Map<string, string | null>();
   // ==================== IndexedDB 支持 ====================
 
   /**
@@ -123,6 +132,12 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
    * 从存储加载队列（优先 IndexedDB，降级 localStorage）
    */
   protected async loadFromStorage(): Promise<void> {
+    // A same-owner reload replaces the queue view; in-flight mutations must not
+    // restore or roll back into the newly loaded state.
+    this.advanceOwnerSessionEpoch();
+    // Preimage evidence is only valid for the load that observed it.
+    this.lsObservedPreimageOperations.clear();
+    this.lsObservedPreimagePayloads.clear();
     const loadToken = this.captureStorageLoadToken();
     this.markOwnerStorageLoadStarted(loadToken);
     try {
@@ -153,14 +168,14 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
 
     const recoveryPlan = this.buildIdbFallbackRecoveryPlan(items);
     const loadItems = recoveryPlan?.mergedItems ?? items;
-    const { safeItems, removedCount, repairedOperationIdCount } = this.sanitizeLoadedItems(loadItems);
+    const { safeItems, removedCount, repairedOperationIdCount, removedItemIds } = this.sanitizeLoadedItems(loadItems);
     if (!recoveryPlan) this.assertNoRetryQueueIdentityDivergence(safeItems, []);
     if (!this.isStorageLoadTokenCurrent(loadToken)) {
       this.logStaleStorageLoad(loadToken, 'loadFromStorage:idb-sanitized');
       return true;
     }
 
-    const duplicateRemovedCount = this.applyLoadedItems(safeItems);
+    const duplicateRemovedCount = this.applyLoadedItems(safeItems, { countAsLocalMutation: false });
     this.rememberDurableOperations(this.getPersistedItems());
     this.logger.info('从 IndexedDB 加载队列', {
       count: loadItems.length,
@@ -170,7 +185,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       repairedOperationIdCount,
       ownerUserId: this.getCurrentOwnerUserId(),
     });
-    this.finishLoadedQueueItems(removedCount + duplicateRemovedCount, repairedOperationIdCount);
+    this.finishLoadedQueueItems(removedCount + duplicateRemovedCount, repairedOperationIdCount, removedItemIds);
     this.markOwnerStorageLoadSucceeded(loadToken);
     if (recoveryPlan) {
       await this.settleRecoveredIdbFallback(db, recoveryPlan);
@@ -185,7 +200,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       return;
     }
 
-    const { safeItems, removedCount, repairedOperationIdCount } = this.sanitizeLoadedItems(localStorageItems);
+    const { safeItems, removedCount, repairedOperationIdCount, removedItemIds } = this.sanitizeLoadedItems(localStorageItems);
     this.assertNoRetryQueueIdentityDivergence(safeItems, []);
     if (!this.isStorageLoadTokenCurrent(loadToken)) {
       this.logStaleStorageLoad(loadToken, 'loadFromStorage:localStorage-sanitized');
@@ -193,16 +208,24 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     }
 
     this.durableOperationByQueueId.clear();
-    const duplicateRemovedCount = this.applyLoadedItems(safeItems);
-    this.finishLoadedQueueItems(removedCount + duplicateRemovedCount, repairedOperationIdCount);
+    this.durablePayloadByQueueId.clear();
+    const duplicateRemovedCount = this.applyLoadedItems(safeItems, { countAsLocalMutation: false });
+    this.rememberLocalStorageObservedPreimage(this.getPersistedItems());
+    this.finishLoadedQueueItems(removedCount + duplicateRemovedCount, repairedOperationIdCount, removedItemIds);
     this.markOwnerStorageLoadSucceeded(loadToken);
   }
 
-  protected finishLoadedQueueItems(removedCount: number, repairedOperationIdCount = 0): void {
+  protected finishLoadedQueueItems(
+    removedCount: number,
+    repairedOperationIdCount = 0,
+    removedItemIds: ReadonlySet<string> = new Set(),
+  ): void {
+    for (const itemId of removedItemIds) this.locallyRemovedRetryItemIds.add(itemId);
     if (removedCount > 0 || repairedOperationIdCount > 0) {
       this.saveToStorageSync();
       this.saveToStorage();
       void this.saveToStorageImmediate().then(success => {
+        if (success) this.clearLocallyRemovedRetryItemIds(new Set(removedItemIds));
         if (!success) {
           this.logger.warn('RetryQueue 加载修复后立即持久化失败，修复结果可能仅保留在内存中', {
             removedCount,
@@ -254,7 +277,6 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
             return;
           }
           if (!settle(loaded.clean)) return;
-          this.deleteDirtyIdbItems(db, loaded.dirtyKeys);
           this.logger.debug('从 IndexedDB 加载', { count: loaded.clean.length });
         };
       } catch (err) {
@@ -264,29 +286,9 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
   }
 
   private filterLoadedIdbItems(raw: PersistedRetryQueueItem[]): RetryQueueIdbLoadResult {
-    const clean: PersistedRetryQueueItem[] = [];
-    const dirtyKeys: string[] = [];
-    for (const item of raw) {
-      if (item.data?.id && !isValidUUID(item.data.id)) {
-        this.logger.warn('RetryQueue 加载：丢弃非法 ID 条目', { type: item.type, id: item.data.id });
-        dirtyKeys.push(item.id);
-      } else {
-        clean.push(item);
-      }
-    }
-    return { clean, dirtyKeys };
-  }
-  private deleteDirtyIdbItems(db: IDBDatabase, dirtyKeys: string[]): void {
-    if (dirtyKeys.length === 0) return;
-    this.logger.warn('RetryQueue 启动清理：从 IDB 删除脏条目', { keys: dirtyKeys });
-    this.logger.info('RetryQueue 加载：已过滤脏数据', { removed: dirtyKeys.length });
-    try {
-      const transaction = db.transaction(this.DB_CONFIG.storeName, 'readwrite');
-      const store = transaction.objectStore(this.DB_CONFIG.storeName);
-      for (const key of dirtyKeys) store.delete(key);
-    } catch (error) {
-      this.logger.error('RetryQueue：删除脏条目失败', error);
-    }
+    // Invalid IDs and unprovable payloads are evidence, not disposable rows. The
+    // sanitize/partition step marks them non-executable without deleting durable bytes.
+    return { clean: raw, dirtyKeys: [] };
   }
 
   /**
@@ -327,16 +329,16 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     this.saveDebounceWriter = writer;
   }
 
-  async persistNow(): Promise<boolean> {
+  async persistNow(pendingRemovalIds?: ReadonlySet<string>): Promise<boolean> {
     if (this.saveDebounceTimer !== null) {
       clearTimeout(this.saveDebounceTimer);
       this.saveDebounceTimer = null;
       const pendingWriter = this.saveDebounceWriter;
       this.saveDebounceWriter = null;
-      if (pendingWriter) return this.saveToStorageImmediateWithHandle(pendingWriter);
+      if (pendingWriter) return this.saveToStorageImmediateWithHandle(pendingWriter, pendingRemovalIds);
     }
 
-    return this.saveToStorageImmediate();
+    return this.saveToStorageImmediate(pendingRemovalIds);
   }
 
   /**
@@ -345,45 +347,64 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
    * 【P2-17 修复】添加 catch 处理，防止未捕获的 Promise rejection
    * 注意：调用方故意不 await，采用 fire-and-forget 模式以不阻塞主线程
    */
-  protected async saveToStorageImmediate(): Promise<boolean> {
+  protected saveToStorageImmediate(pendingRemovalIds?: ReadonlySet<string>): Promise<boolean> {
     return trackLocalBackupUiRestoreWriterPromise(
-      this.getCurrentOwnerUserId(), 'retry-queue', () => this.saveToStorageImmediateCore(),
+      this.getCurrentOwnerUserId(), 'retry-queue', () => this.saveToStorageImmediateCore(pendingRemovalIds),
       { continuation: true },
     );
   }
 
   private async saveToStorageImmediateWithHandle(
     writer: LocalBackupUiRestoreWriterHandle,
+    pendingRemovalIds?: ReadonlySet<string>,
   ): Promise<boolean> {
     try {
-      return await this.saveToStorageImmediate();
+      return await this.saveToStorageImmediate(pendingRemovalIds);
     } finally {
       writer.release();
     }
   }
 
-  private async saveToStorageImmediateCore(): Promise<boolean> {
+  private async saveToStorageImmediateCore(pendingRemovalIds?: ReadonlySet<string>): Promise<boolean> {
     try {
       const db = await this.initDb();
 
       if (db) {
         const fallbackSnapshot = this.readIdbFallbackEnvelopeSnapshot();
         const previousDurableOperations = new Map(this.durableOperationByQueueId);
-        const saveCapture: RetryQueueIdbSaveCapture = {};
+        const previousDurablePayloads = new Map(this.durablePayloadByQueueId);
+        const saveCapture: RetryQueueIdbSaveCapture = pendingRemovalIds && pendingRemovalIds.size > 0
+          ? { pendingRemovalIds }
+          : {};
         const success = await this.saveToIdb(db, saveCapture);
         if (success) {
+          if (!await this.verifyIdbRemovalReadback(db, saveCapture, pendingRemovalIds)) {
+            return false;
+          }
           await this.settleSavedIdbFallback(db, fallbackSnapshot, saveCapture.persistedDigest);
           this.rememberDurableOperations(saveCapture.committedItems ?? []);
-          this.refreshLocalStorageMirrorAfterIdbCommit(previousDurableOperations);
+          const mirrorSaved = this.refreshLocalStorageMirrorAfterIdbCommit(
+            previousDurableOperations,
+            previousDurablePayloads,
+            pendingRemovalIds,
+          );
+          if (pendingRemovalIds && pendingRemovalIds.size > 0
+            && (!mirrorSaved || !this.verifyLocalStorageRemovalReadback(pendingRemovalIds))) {
+            return false;
+          }
           if ((this.queuePressureReason() ?? '').startsWith('storage_')) {
             this.clearPressureMode();
           }
           return true;
         }
+        // IDB 存在但写入失败：localStorage 只是镜像，不能裁掉尚未在 IDB 删除的条目。
+        return this.saveToLocalStorage({
+          unresolvedIdbFallback: true, applyLocallyRemoved: false, pendingRemovalIds,
+        });
       }
 
-      // 降级到 localStorage
-      return this.saveToLocalStorage({ unresolvedIdbFallback: true });
+      // 没有 IndexedDB 时，localStorage 就是唯一存储：本地移除可以直接裁剪。
+      return this.saveToLocalStorage({ unresolvedIdbFallback: true, pendingRemovalIds });
     } catch (e) {
       if (e instanceof RetryQueueStorageIdentityConflictError) {
         // A concurrent queue identity must not be resolved by the LS winner policy.
@@ -391,7 +412,9 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       }
       this.logger.warn('saveToStorage 失败，降级到 localStorage', e);
       try {
-        return this.saveToLocalStorage({ unresolvedIdbFallback: true });
+        return this.saveToLocalStorage({
+        unresolvedIdbFallback: true, applyLocallyRemoved: false, pendingRemovalIds,
+      });
       } catch {
         // 完全静默：localStorage 也失败时只能丢弃
         return false;
@@ -401,23 +424,30 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
 
   private refreshLocalStorageMirrorAfterIdbCommit(
     previousDurableOperations: ReadonlyMap<string, string>,
-  ): void {
+    previousDurablePayloads: ReadonlyMap<string, string | null>,
+    pendingRemovalIds?: ReadonlySet<string>,
+  ): boolean {
     const envelope = this.readLocalStorageEnvelope({ logErrors: false });
     // A proof that is still unresolved, or was replaced by a concurrent writer,
     // is evidence and must not be overwritten by this IDB success path.
-    if (!envelope || envelope.idbFallbackProof !== undefined) return;
-    if (!this.localStorageMirrorMatchesObservedPredecessor(envelope, previousDurableOperations)) return;
+    if (!envelope || envelope.idbFallbackProof !== undefined) return true;
+    if (!this.localStorageMirrorMatchesObservedPredecessor(
+      envelope, previousDurableOperations, previousDurablePayloads,
+    )) return true;
     // Only a mirror whose observed operations match the predecessor we loaded
     // may be refreshed from the newly confirmed IDB state.
-    this.saveToLocalStorage({
+    return this.saveToLocalStorage({
       allowExpectedSupersession: true,
       allowCurrentDurableSupersession: true,
+      expectedPredecessorPayloads: previousDurablePayloads,
+      pendingRemovalIds,
     });
   }
 
   private localStorageMirrorMatchesObservedPredecessor(
     envelope: RetryQueueLocalStorageEnvelope,
     previousDurableOperations: ReadonlyMap<string, string>,
+    previousDurablePayloads: ReadonlyMap<string, string | null>,
   ): boolean {
     const ownerUserId = this.getCurrentOwnerUserId();
     const expectedKeys = new Set([...previousDurableOperations.keys()].filter(key =>
@@ -439,6 +469,8 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       if (!key.startsWith(`${ownerUserId}\u0000`)) continue;
       const actual = actualItems.get(key);
       if (!actual || actual.operationId !== operationId) return false;
+      if (!previousDurablePayloads.has(key)
+        || previousDurablePayloads.get(key) !== this.canonicalRetryQueuePayload(actual)) return false;
     }
     return true;
   }
@@ -451,7 +483,11 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       this.getCurrentOwnerUserId(), 'retry-queue', () => {
         // beforeunload cannot wait for IndexedDB. Mark this snapshot as an unresolved
         // fallback so the next startup can recover it instead of treating it as stale.
-        this.saveToLocalStorage({ unresolvedIdbFallback: true });
+        this.saveToLocalStorage({
+          unresolvedIdbFallback: true,
+          applyLocallyRemoved: false,
+          preserveExpiredMirrorRows: true,
+        });
       },
     );
   }
@@ -465,6 +501,17 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
   ): Promise<boolean> {
     return new Promise<boolean>((resolve, reject) => {
       try {
+        // The store is keyed by queue id: writing a view where one id carries two
+        // distinct rows would silently overwrite one of them. Refuse the whole write
+        // and leave the original durable bytes untouched.
+        const collisions = this.getQueueIdCollisions();
+        if (collisions.size > 0) {
+          this.logger.error('RetryQueue 同一 queue id 对应多个 owner/operation，拒绝写入 IndexedDB 以保留原始行', {
+            queueItemIds: [...collisions],
+          });
+          resolve(false);
+          return;
+        }
         const transaction = db.transaction(this.DB_CONFIG.storeName, 'readwrite');
         const store = transaction.objectStore(this.DB_CONFIG.storeName);
         let items = this.getPersistedItems();
@@ -500,7 +547,15 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
             const existingItems = Array.isArray(existingItemsRequest.result)
               ? existingItemsRequest.result as PersistedRetryQueueItem[]
               : [];
-            items = this.mergeStoredRetryQueueItems(existingItems, items, { allowExpectedSupersession: true });
+            items = this.mergeStoredRetryQueueItems(existingItems, items, {
+              allowExpectedSupersession: true,
+              expectedPredecessorPayloads: this.durablePayloadByQueueId,
+            });
+            if (!this.validateStorageQueueIds(items)) {
+              this.logger.error('RetryQueue 合并后 queue id 冲突，拒绝写入 IndexedDB 以保留原始行');
+              resolve(false);
+              return;
+            }
             capture.committedItems = items.map(item => ({ ...item }));
             capture.persistedDigest = this.computeRetryQueueItemDigest(items);
 
@@ -559,16 +614,52 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       unresolvedIdbFallback?: boolean;
       allowExpectedSupersession?: boolean;
       allowCurrentDurableSupersession?: boolean;
+      applyLocallyRemoved?: boolean;
+      expectedPredecessorPayloads?: ReadonlyMap<string, string | null>;
+      expectedPredecessorOperations?: ReadonlyMap<string, string>;
+      pendingRemovalIds?: ReadonlySet<string>;
+      /** Mirror writes default to raw rows; false would re-enable the age/quarantine filter. */
+      preserveExpiredMirrorRows?: boolean;
     } = {},
   ): boolean {
     if (typeof localStorage === 'undefined') return false;
+    // Same id-keyed store contract as IndexedDB: a colliding view is never written.
+    const collisions = this.getQueueIdCollisions();
+    if (collisions.size > 0) {
+      this.logger.error('RetryQueue 同一 queue id 对应多个 owner/operation，拒绝写入 localStorage 以保留原始行', {
+        queueItemIds: [...collisions],
+      });
+      return false;
+    }
+    // A fallback that keeps unconfirmed removals must not first write the new
+    // snapshot (which could add unrelated items). Leave the original LS evidence
+    // untouched and report failure for this removal call only.
+    if (options.applyLocallyRemoved === false && options.pendingRemovalIds !== undefined
+      && options.pendingRemovalIds.size > 0) {
+      return false;
+    }
 
     try {
+      const lsOnlyWorld = this.durablePayloadByQueueId.size === 0;
       const items = this.mergeLocalStorageItemsForFallback(
         this.getPersistedItems(),
-        options.allowExpectedSupersession === true,
+        options.allowExpectedSupersession === true || lsOnlyWorld,
         options.allowCurrentDurableSupersession === true,
+        options.applyLocallyRemoved !== false,
+        options.expectedPredecessorPayloads
+          ?? (lsOnlyWorld ? this.lsObservedPreimagePayloads : undefined),
+        options.preserveExpiredMirrorRows !== false,
+        options.expectedPredecessorOperations
+          ?? (lsOnlyWorld ? this.lsObservedPreimageOperations : undefined),
       );
+      const unprovableItem = items.find(item => buildMutationFingerprint(item as RetryQueueItem) === null);
+      if (unprovableItem || !this.validateStorageQueueIds(items)) {
+        this.enterPressureMode('storage_unprovable_payload');
+        this.logger.error('RetryQueue localStorage 写入会丢弃或覆盖原始证据，已拒绝覆盖', {
+          reason: unprovableItem ? 'unprovable-payload' : 'queue-id-collision',
+        });
+        return false;
+      }
       const minifiedItems = items.map(item => this.minifyItem(item));
       const savedAt = Date.now();
       const existingProof = this.parseIdbFallbackProof(
@@ -597,7 +688,31 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
         return false;
       }
 
+      const verifyRemovalReadback = options.pendingRemovalIds !== undefined
+        && options.pendingRemovalIds.size > 0;
+      const previousRaw = verifyRemovalReadback
+        ? localStorage.getItem(this.STORAGE_KEY)
+        : null;
       localStorage.setItem(this.STORAGE_KEY, json);
+      if (verifyRemovalReadback) {
+        const readback = this.readLocalStorageEnvelope({ logErrors: false });
+        const readbackDigest = readback
+          ? this.computeRetryQueueItemDigest(readback.items)
+          : null;
+        const expectedDigest = this.computeRetryQueueItemDigest(minifiedItems);
+        const retainedRemoval = readback !== null
+          && this.hasRetainedPendingOwnerRemoval(readback.items, options.pendingRemovalIds);
+        if (!readback || readbackDigest !== expectedDigest || retainedRemoval) {
+          this.restoreLocalStorageRawValue(previousRaw);
+          this.logger.error('RetryQueue localStorage 写后回读不一致，已恢复原镜像', {
+            expectedCount: minifiedItems.length,
+            readbackCount: readback?.items.length ?? 0,
+            retainedRemoval,
+          });
+          return false;
+        }
+      }
+      this.rememberLocalStorageObservedPreimage(items);
       if ((this.queuePressureReason() ?? '').startsWith('storage_')) {
         this.clearPressureMode();
       }
@@ -626,11 +741,25 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     currentItems: RetryQueueItem[],
     allowExpectedSupersession = false,
     allowCurrentDurableSupersession = false,
+    applyLocallyRemoved = true,
+    expectedPredecessorPayloads?: ReadonlyMap<string, string | null>,
+    preserveExpiredMirrorRows = false,
+    expectedPredecessorOperations?: ReadonlyMap<string, string>,
   ): RetryQueueItem[] {
+    // The unload path merges raw rows so evidence that cannot be archived
+    // synchronously is preserved; every other write keeps the load-path filter.
     return this.mergeStoredRetryQueueItems(
-      this.loadFromLocalStorage(),
+      preserveExpiredMirrorRows
+        ? this.loadLocalStorageRowsForMirrorMerge()
+        : this.loadFromLocalStorage(),
       currentItems,
-      { allowExpectedSupersession, allowCurrentDurableSupersession },
+      {
+        allowExpectedSupersession,
+        allowCurrentDurableSupersession,
+        applyLocallyRemoved,
+        expectedPredecessorPayloads,
+        expectedPredecessorOperations,
+      },
     );
   }
 
@@ -639,6 +768,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     currentItems: Array<PersistedRetryQueueItem | RetryQueueItem>,
     allowExpectedSupersession: boolean,
     allowCurrentDurableSupersession: boolean,
+    expectedPredecessorOperations?: ReadonlyMap<string, string>,
   ): void {
     const storedByQueueIdentity = new Map<string, PersistedRetryQueueItem>();
     for (const stored of storedItems) {
@@ -653,7 +783,8 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
         this.getQueueOperationKey(current as RetryQueueItem),
       );
       if (!stored || stored.operationId === currentOperationId) continue;
-      const expected = this.durableOperationByQueueId.get(this.getQueueOperationKey(current as RetryQueueItem));
+      const expected = (expectedPredecessorOperations ?? this.durableOperationByQueueId)
+        .get(this.getQueueOperationKey(current as RetryQueueItem));
       if (allowCurrentDurableSupersession && expected === currentOperationId) continue;
       if (!expected || expected !== stored.operationId) {
         throw new RetryQueueStorageIdentityConflictError(
@@ -675,28 +806,57 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
   private assertSameQueueOperationPayloadEquality(
     storedItems: Array<PersistedRetryQueueItem | RetryQueueItem>,
     currentItems: Array<PersistedRetryQueueItem | RetryQueueItem>,
+    expectedPredecessorPayloads?: ReadonlyMap<string, string | null>,
   ): void {
     const storedByQueueIdentity = new Map<string, PersistedRetryQueueItem | RetryQueueItem>();
     for (const stored of storedItems) {
       storedByQueueIdentity.set(this.getQueueOperationKey(stored as RetryQueueItem), stored);
     }
     for (const current of currentItems) {
-      const stored = storedByQueueIdentity.get(this.getQueueOperationKey(current as RetryQueueItem));
-      if (!stored || stored.operationId !== current.operationId) continue;
+      const queueKey = this.getQueueOperationKey(current as RetryQueueItem);
+      const stored = storedByQueueIdentity.get(queueKey);
+      if (!stored) continue;
       const storedPayload = this.canonicalRetryQueuePayload(stored);
       const currentPayload = this.canonicalRetryQueuePayload(current);
-      if (storedPayload === null || currentPayload === null || storedPayload !== currentPayload) {
-        throw new RetryQueueStorageIdentityConflictError(
-          this.getRetryQueueItemStorageKey(current as RetryQueueItem),
-          [stored.id, current.id],
-          [stored.operationId ?? '', current.operationId ?? ''],
-        );
+      const expectedPredecessor = expectedPredecessorPayloads?.get(queueKey);
+      // An observed preimage anchors the stored row itself: when this writer saw a
+      // payload for the queue identity, the on-disk row must still be that payload.
+      // A payload edited under the same operation id is drift, not a refresh.
+      if (expectedPredecessor !== undefined
+        && (storedPayload === null || storedPayload !== expectedPredecessor)) {
+        this.throwStorageIdentityConflict(stored, current);
       }
+      if (stored.operationId !== current.operationId) continue;
+      if (storedPayload === null || currentPayload === null) {
+        this.throwStorageIdentityConflict(stored, current);
+      }
+      if (storedPayload === currentPayload) continue;
+      // A same-operation payload rewrite is not a refresh; only an explicit
+      // action-queue reservation transition that still matches the observed
+      // predecessor may change it in place.
+      if (expectedPredecessor !== undefined
+        && storedPayload === expectedPredecessor
+        && this.isControlledActionQueueSupersessionTransition(stored, current)) {
+        continue;
+      }
+      this.throwStorageIdentityConflict(stored, current);
     }
+  }
+
+  private throwStorageIdentityConflict(
+    stored: PersistedRetryQueueItem | RetryQueueItem,
+    current: PersistedRetryQueueItem | RetryQueueItem,
+  ): never {
+    throw new RetryQueueStorageIdentityConflictError(
+      this.getRetryQueueItemStorageKey(current as RetryQueueItem),
+      [stored.id, current.id],
+      [stored.operationId ?? '', current.operationId ?? ''],
+    );
   }
 
   private canonicalRetryQueuePayload(
     item: PersistedRetryQueueItem | RetryQueueItem,
+    includeActionQueueSupersessions = true,
   ): string | null {
     let payload: string | null = null;
     try {
@@ -708,6 +868,12 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       }
       // createdAt/retryCount/lastFailure are queue lifecycle metadata, not the
       // business payload. Keep operation/project/CAS fields in the comparison.
+      // Presence is carried separately so a missing field can never collide with a
+      // malformed persisted value, and an explicit null stays different from both.
+      const actionQueueSupersessionsPresent = item.actionQueueSupersessions !== undefined;
+      const actionQueueSupersessions = Array.isArray(item.actionQueueSupersessions)
+        ? [...item.actionQueueSupersessions].sort((left, right) => left.token.localeCompare(right.token))
+        : item.actionQueueSupersessions ?? null;
       payload = canonicalizePersistedValue({
         type: item.type,
         operation: item.operation,
@@ -716,12 +882,65 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
         taskIdsToDelete: item.taskIdsToDelete ?? null,
         taskDeleteBaseUpdatedAtMap: item.taskDeleteBaseUpdatedAtMap ?? null,
         writeIntent: item.writeIntent ?? null,
+        ...(includeActionQueueSupersessions
+          ? { actionQueueSupersessionsPresent, actionQueueSupersessions }
+          : {}),
       });
     } catch {
       // A non-canonical payload is treated as unsafe by the caller; no fallback
       // equality or winner is inferred here.
     }
     return payload;
+  }
+
+  /**
+   * Authorizes only the two controlled shapes of an action-queue supersession change:
+   * a reserve appends tokens, a settle removes exact tokens. A first reserve may start
+   * from a missing field and the final settle removes it, but the directions stay
+   * explicit and strict: every surviving token must keep an identical reservation and
+   * the token count must move in the reserve/settle direction. A generic set
+   * difference, a token rewrite, or turning a legacy missing field into `[]` is never
+   * authorized, because that would guess away recorded evidence.
+   */
+  private isControlledActionQueueSupersessionTransition(
+    stored: PersistedRetryQueueItem | RetryQueueItem,
+    current: PersistedRetryQueueItem | RetryQueueItem,
+  ): boolean {
+    if (this.canonicalRetryQueuePayload(stored, false)
+      !== this.canonicalRetryQueuePayload(current, false)) return false;
+    const storedReservations = stored.actionQueueSupersessions;
+    const currentReservations = current.actionQueueSupersessions;
+    const storedTokens = this.indexSupersessionReservations(storedReservations);
+    const currentTokens = this.indexSupersessionReservations(currentReservations);
+    if (storedReservations === undefined) {
+      // First reserve: the observed mirror carried no reservation record at all.
+      return currentTokens !== null && currentTokens.size > 0;
+    }
+    if (storedTokens === null) return false;
+    if (currentReservations === undefined) {
+      // Final settle: every admitted reservation was released, so the field is gone.
+      return storedTokens.size > 0;
+    }
+    if (currentTokens === null) return false;
+    const storedTokensSurvive = [...storedTokens].every(([token, payload]) =>
+      currentTokens.get(token) === payload);
+    if (storedTokensSurvive && currentTokens.size > storedTokens.size) return true;
+    const currentTokensSurvive = [...currentTokens].every(([token, payload]) =>
+      storedTokens.get(token) === payload);
+    return currentTokensSurvive && currentTokens.size < storedTokens.size;
+  }
+
+  private indexSupersessionReservations(
+    reservations: RetryQueueItem['actionQueueSupersessions'],
+  ): Map<string, string> | null {
+    if (!Array.isArray(reservations)) return null;
+    const byToken = new Map<string, string>();
+    for (const reservation of reservations) {
+      if (typeof reservation?.token !== 'string' || reservation.token.length === 0) return null;
+      if (byToken.has(reservation.token)) return null;
+      byToken.set(reservation.token, canonicalizePersistedValue(reservation));
+    }
+    return byToken;
   }
 
   private getQueueOperationKey(item: RetryQueueItem): string {
@@ -741,17 +960,38 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       }
     }
     this.durableOperationByQueueId = next;
+    const payloads = new Map<string, string | null>();
+    for (const item of items) {
+      if (typeof item.operationId === 'string' && item.operationId.length > 0) {
+        payloads.set(this.getQueueOperationKey(item), this.canonicalRetryQueuePayload(item));
+      }
+    }
+    this.durablePayloadByQueueId = payloads;
+  }
+
+  private rememberLocalStorageObservedPreimage(items: RetryQueueItem[]): void {
+    const operations = new Map<string, string>();
+    const payloads = new Map<string, string | null>();
+    for (const item of items) {
+      const key = this.getQueueOperationKey(item);
+      operations.set(key, typeof item.operationId === 'string' ? item.operationId : '');
+      payloads.set(key, this.canonicalRetryQueuePayload(item));
+    }
+    this.lsObservedPreimageOperations = operations;
+    this.lsObservedPreimagePayloads = payloads;
   }
 
   private assertNoRetryQueueIdentityDivergence(
     storedItems: PersistedRetryQueueItem[],
     currentItems: Array<PersistedRetryQueueItem | RetryQueueItem>,
     allowSameQueueIdSupersession = false,
+    applyLocallyRemoved = true,
   ): void {
     const byEntity = new Map<string, { ids: Set<string>; operationIds: Set<string> }>();
     const append = (items: Array<PersistedRetryQueueItem | RetryQueueItem>): void => {
       for (const item of items) {
-        if (!this.isMergeableStoredRetryQueueItem(item) || this.locallyRemovedRetryItemIds.has(item.id)) continue;
+        if (!this.isMergeableStoredRetryQueueItem(item)
+          || (applyLocallyRemoved && this.isRetryQueueItemLocallyRemoved(item as RetryQueueItem))) continue;
         const key = this.getRetryQueueItemStorageKey(item as RetryQueueItem);
         const group = byEntity.get(key) ?? { ids: new Set<string>(), operationIds: new Set<string>() };
         group.ids.add(item.id);
@@ -778,34 +1018,41 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
   private mergeStoredRetryQueueItems(
     storedItems: PersistedRetryQueueItem[],
     currentItems: RetryQueueItem[],
-    options: { allowExpectedSupersession?: boolean; allowCurrentDurableSupersession?: boolean } = {},
+    options: {
+      allowExpectedSupersession?: boolean;
+      allowCurrentDurableSupersession?: boolean;
+      applyLocallyRemoved?: boolean;
+      expectedPredecessorPayloads?: ReadonlyMap<string, string | null>;
+      expectedPredecessorOperations?: ReadonlyMap<string, string>;
+    } = {},
   ): RetryQueueItem[] {
-    this.assertNoRetryQueueIdentityDivergence(storedItems, currentItems, true);
-    this.assertSameQueueOperationPrecondition(
+    const applyLocallyRemoved = options.applyLocallyRemoved !== false;
+    const merged = new Map<string, RetryQueueItem>();
+    const preservedRows = new Map<string, RetryQueueItem>();
+    const mergeableStored = this.collectMergeableStoredRows(
       storedItems,
-      currentItems,
+      preservedRows,
+      applyLocallyRemoved,
+    );
+    const mergeableCurrent = this.collectMergeableCurrentRows(currentItems, preservedRows);
+    this.assertNoRetryQueueIdentityDivergence(mergeableStored, mergeableCurrent, true, applyLocallyRemoved);
+    this.assertSameQueueOperationPrecondition(
+      mergeableStored, mergeableCurrent,
       options.allowExpectedSupersession === true,
       options.allowCurrentDurableSupersession === true,
+      options.expectedPredecessorOperations,
     );
-    this.assertSameQueueOperationPayloadEquality(storedItems, currentItems);
-    const merged = new Map<string, RetryQueueItem>();
-
-    for (const item of storedItems) {
-      if (!this.isMergeableStoredRetryQueueItem(item)) {
-        continue;
-      }
-      if (this.locallyRemovedRetryItemIds.has(item.id)) {
-        continue;
-      }
-      const safeItem = this.ensureLoadedItemOperationId(item);
-      this.mergeRetryQueueItemByEntityKey(merged, safeItem);
+    this.assertSameQueueOperationPayloadEquality(
+      mergeableStored, mergeableCurrent, options.expectedPredecessorPayloads,
+    );
+    for (const item of mergeableStored) {
+      this.mergeRetryQueueItemByEntityKey(merged, this.ensureLoadedItemOperationId(item));
     }
-
-    for (const item of currentItems) {
+    for (const item of mergeableCurrent) {
       this.mergeRetryQueueItemByEntityKey(merged, item, { preferExistingOnTie: true });
     }
-
-    return Array.from(merged.values()).sort((a, b) => a.createdAt - b.createdAt);
+    return [...Array.from(merged.values()), ...preservedRows.values()]
+      .sort((a, b) => (Number.isFinite(a?.createdAt) ? a.createdAt : 0) - (Number.isFinite(b?.createdAt) ? b.createdAt : 0));
   }
 
   private buildIdbFallbackRecoveryPlan(
@@ -860,7 +1107,8 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     const merged = new Map<string, RetryQueueItem>();
     const appendItems = (items: PersistedRetryQueueItem[]): void => {
       for (const item of items) {
-        if (!this.isMergeableStoredRetryQueueItem(item) || this.locallyRemovedRetryItemIds.has(item.id)) continue;
+        if (!this.isMergeableStoredRetryQueueItem(item)
+          || this.isRetryQueueItemLocallyRemoved(item as RetryQueueItem)) continue;
         this.mergeRetryQueueItemByEntityKey(merged, this.ensureLoadedItemOperationId(item));
       }
     };
@@ -886,22 +1134,56 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       : null;
   }
 
+  /**
+   * Raw mirror rows for mirror writes. Age filtering would drop evidence that cannot
+   * be archived synchronously (quota failure, blackbox async), so keep every
+   * structurally valid row and let the load path decide how to archive it.
+   */
+  private loadLocalStorageRowsForMirrorMerge(): PersistedRetryQueueItem[] {
+    const envelope = this.readLocalStorageEnvelope({ logErrors: false });
+    if (!envelope) return [];
+    // Keep raw rows (including ownerless/invalid-ID rows) so a mirror rewrite cannot
+    // silently erase evidence that the merge below cannot interpret.
+    return envelope.items;
+  }
+
   private extractLoadableLocalStorageItems(
     items: PersistedRetryQueueItem[],
   ): PersistedRetryQueueItem[] {
     const now = Date.now();
-    const loadableItems = items.filter(item => {
-      if (now - item.createdAt >= this.MAX_ITEM_AGE || item.retryCount >= this.MAX_RETRIES) {
-        void this.persistTerminalRetryEvidence(
-        this.ensureLoadedItemOperationId({ ...item, data: { ...item.data } }),
-          now - item.createdAt >= this.MAX_ITEM_AGE ? 'expired-on-load' : 'max-retries-on-load',
-        );
-        return false;
+    const loadableItems: PersistedRetryQueueItem[] = [];
+    let blockedEvidenceCount = 0;
+    for (const item of items) {
+      const expired = now - item.createdAt >= this.MAX_ITEM_AGE || item.retryCount >= this.MAX_RETRIES;
+      if (expired) {
+        const reason = now - item.createdAt >= this.MAX_ITEM_AGE ? 'expired-on-load' : 'max-retries-on-load';
+        const safeItem = this.ensureLoadedItemOperationId({ ...item, data: { ...item.data } });
+        // The row may only disappear once its evidence is confirmed on disk.
+        if (this.quarantineLegacyRetryItem(safeItem, reason, true)) continue;
+        // Only record the block here: moving rows would invalidate the in-flight load
+        // token. The partition step publishes it to the non-executable view.
+        this.blockQueueItemRowForExecution(item);
+        loadableItems.push(item);
+        blockedEvidenceCount++;
+        continue;
       }
-      if (item.data?.id && !isValidUUID(item.data.id)) { this.logger.warn('RetryQueue localStorage 加载：丢弃非法 ID', { type: item.type, id: item.data.id }); return false; }
-      return true;
+      if (item.data?.id && !isValidUUID(item.data.id)) {
+        this.logger.warn('RetryQueue localStorage 加载：非法实体 ID，保留为不可执行原始 evidence', {
+          type: item.type,
+          queueItemId: item.id,
+          entityId: item.data.id,
+        });
+        this.blockQueueItemRowForExecution(item);
+        loadableItems.push(item);
+        blockedEvidenceCount++;
+        continue;
+      }
+      loadableItems.push(item);
+    }
+    this.logger.info('从 localStorage 加载队列', {
+      count: loadableItems.length,
+      blockedEvidenceCount,
     });
-    this.logger.info('从 localStorage 加载队列', { count: loadableItems.length });
     return loadableItems;
   }
 
@@ -937,15 +1219,30 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
   private computeRetryQueueItemDigest(
     items: Array<PersistedRetryQueueItem | RetryQueueItem>,
   ): string {
-    const normalizedItems = items
-      .map(item => {
-        try {
-          return JSON.stringify(this.minifyItem(item as RetryQueueItem));
-        } catch {
-          return JSON.stringify(item);
+    this.unprovableDigestSequence += 1;
+    const normalizedItems: string[] = [];
+    for (const item of items) {
+      // A digest is used as a proof/readback equality check. JSON.stringify would
+      // flatten Map/Set/Date/cycle values to {}, making different payloads compare
+      // equal; return a unique non-matching proof instead of a false equality.
+      if (buildMutationFingerprint(item as RetryQueueItem) === null) {
+        // Structured-clone values (Map/Set/Date/cycles) are valid in IndexedDB even
+        // though JSON cannot mirror them. Use their structural identity for durable
+        // readback equality; unsupported values still get a unique fail-closed marker.
+        const structured = buildStructuredMutationFingerprint(item as RetryQueueItem);
+        if (structured === null) {
+          return `unprovable:${items.length}:${this.unprovableDigestSequence}`;
         }
-      })
-      .sort();
+        normalizedItems.push(structured);
+        continue;
+      }
+      try {
+        normalizedItems.push(JSON.stringify(this.minifyItem(item as RetryQueueItem)));
+      } catch {
+        return `unprovable:${items.length}:${this.unprovableDigestSequence}`;
+      }
+    }
+    normalizedItems.sort();
     let hash = 2166136261;
     for (const normalizedItem of normalizedItems) {
       for (let index = 0; index < normalizedItem.length; index += 1) {
@@ -992,6 +1289,11 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     durableItems: Array<PersistedRetryQueueItem | RetryQueueItem>,
   ): void {
     if (typeof localStorage === 'undefined') return;
+    if (!this.validateStorageQueueIds(durableItems as RetryQueueItem[])
+      || durableItems.some(item => buildMutationFingerprint(item as RetryQueueItem) === null)) {
+      this.logger.warn('RetryQueue fallback proof 清理会丢失不可证明载荷，保留原 proof 与镜像');
+      return;
+    }
     const envelope = this.readLocalStorageEnvelope({ logErrors: false });
     const currentProof = this.parseIdbFallbackProof(envelope?.idbFallbackProof);
     if (!envelope || !currentProof || !this.isSameIdbFallbackProof(currentProof, snapshot.proof)) return;
@@ -1019,6 +1321,152 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
   ): boolean {
     return left.version === right.version && left.ownerUserId === right.ownerUserId && left.savedAt === right.savedAt
       && left.itemCount === right.itemCount && left.snapshotDigest === right.snapshotDigest && left.recordedAt === right.recordedAt;
+  }
+
+  private collectMergeableStoredRows(
+    storedItems: PersistedRetryQueueItem[],
+    preservedRows: Map<string, RetryQueueItem>,
+    applyLocallyRemoved: boolean,
+  ): PersistedRetryQueueItem[] {
+    const mergeable: PersistedRetryQueueItem[] = [];
+    for (const item of storedItems) {
+      if (!item || typeof item !== 'object'
+        || !this.isMergeableStoredRetryQueueItem(item)
+        || buildMutationFingerprint(item as RetryQueueItem) === null) {
+        if (!(applyLocallyRemoved && item && typeof item === 'object'
+          && this.isRetryQueueItemLocallyRemoved(item as RetryQueueItem))) {
+          this.preserveRetainedRow(preservedRows, item as RetryQueueItem);
+        }
+        continue;
+      }
+      if (applyLocallyRemoved && this.isRetryQueueItemLocallyRemoved(item)) continue;
+      mergeable.push(item);
+    }
+    return mergeable;
+  }
+
+  private collectMergeableCurrentRows(
+    currentItems: RetryQueueItem[],
+    preservedRows: Map<string, RetryQueueItem>,
+  ): RetryQueueItem[] {
+    const mergeable: RetryQueueItem[] = [];
+    for (const item of currentItems) {
+      if (buildMutationFingerprint(item) === null) this.preserveRetainedRow(preservedRows, item);
+      else mergeable.push(item);
+    }
+    return mergeable;
+  }
+
+  private preserveRetainedRow(
+    preserved: Map<string, RetryQueueItem>,
+    item: RetryQueueItem,
+  ): void {
+    const structured = buildStructuredMutationFingerprint(item);
+    const queueId = item && typeof item === 'object' && typeof item.id === 'string' ? item.id : '';
+    const key = structured === null
+      ? `unstructured:${queueId}:${preserved.size}`
+      : [queueId, this.resolveItemOwnerUserId(item), item.operationId ?? '', structured].join('\u0000');
+    if (!preserved.has(key)) preserved.set(key, item);
+  }
+
+  private validateStorageQueueIds(items: readonly RetryQueueItem[]): boolean {
+    const ids = new Set<string>();
+    for (const item of items) {
+      if (!item || typeof item !== 'object' || typeof item.id !== 'string' || item.id.length === 0) return false;
+      if (ids.has(item.id)) return false;
+      ids.add(item.id);
+    }
+    return true;
+  }
+
+  private async verifyIdbRemovalReadback(
+    db: IDBDatabase,
+    capture: RetryQueueIdbSaveCapture,
+    pendingRemovalIds?: ReadonlySet<string>,
+  ): Promise<boolean> {
+    if (!pendingRemovalIds || pendingRemovalIds.size === 0) return true;
+    if (!capture.persistedDigest) {
+      this.logger.error('RetryQueue IDB 移除写入后缺少持久化摘要，无法完成回读确认', {
+        pendingRemovalCount: pendingRemovalIds.size,
+      });
+      return false;
+    }
+    const reloadedItems = await this.loadFromIdb(db);
+    if (reloadedItems === null) {
+      this.logger.error('RetryQueue IDB 移除写入后回读失败', {
+        pendingRemovalCount: pendingRemovalIds.size,
+      });
+      return false;
+    }
+    if (this.computeRetryQueueItemDigest(reloadedItems) !== capture.persistedDigest) {
+      this.logger.error('RetryQueue IDB 移除写入后回读摘要不一致', {
+        pendingRemovalCount: pendingRemovalIds.size,
+        readbackCount: reloadedItems.length,
+      });
+      return false;
+    }
+    if (this.hasRetainedPendingOwnerRemoval(reloadedItems, pendingRemovalIds)) {
+      this.logger.error('RetryQueue IDB 回读仍包含当前 owner 的待移除项', {
+        pendingRemovalCount: pendingRemovalIds.size,
+      });
+      return false;
+    }
+    return true;
+  }
+
+  private verifyLocalStorageRemovalReadback(
+    pendingRemovalIds?: ReadonlySet<string>,
+  ): boolean {
+    if (!pendingRemovalIds || pendingRemovalIds.size === 0 || typeof localStorage === 'undefined') {
+      return true;
+    }
+    const envelope = this.readLocalStorageEnvelope({ logErrors: false });
+    if (!envelope) return true;
+    if (!this.hasRetainedPendingOwnerRemoval(envelope.items, pendingRemovalIds)) return true;
+    this.logger.error('RetryQueue localStorage 写后回读仍包含当前 owner 的待移除项', {
+      pendingRemovalCount: pendingRemovalIds.size,
+      readbackCount: envelope.items.length,
+    });
+    return false;
+  }
+
+  private hasRetainedPendingOwnerRemoval(
+    items: ReadonlyArray<PersistedRetryQueueItem | RetryQueueItem>,
+    pendingRemovalIds?: ReadonlySet<string>,
+  ): boolean {
+    return items.some(item => this.isPendingOwnerRemovalItem(item, pendingRemovalIds));
+  }
+
+  private isPendingOwnerRemovalItem(
+    item: PersistedRetryQueueItem | RetryQueueItem,
+    pendingRemovalIds?: ReadonlySet<string>,
+  ): boolean {
+    if (!pendingRemovalIds || pendingRemovalIds.size === 0 || !pendingRemovalIds.has(item.id)) {
+      return false;
+    }
+    const candidate = item as RetryQueueItem;
+    if (typeof candidate.sourceUserId !== 'string'
+      || candidate.sourceUserId.length === 0
+      || candidate.sourceUserId !== this.getCurrentOwnerUserId()
+      || this.isRetryQueueItemBlocked(candidate)) {
+      return false;
+    }
+    // `pendingRemovalIds` is also used for affected-row write fences (for example
+    // supersession reservations). Only an item that this instance actually marked
+    // as locally removed is a deletion readback target.
+    return this.isRetryQueueItemLocallyRemoved(candidate);
+  }
+
+  private restoreLocalStorageRawValue(raw: string | null): void {
+    try {
+      if (raw === null) {
+        localStorage.removeItem(this.STORAGE_KEY);
+      } else {
+        localStorage.setItem(this.STORAGE_KEY, raw);
+      }
+    } catch (error) {
+      this.logger.error('RetryQueue localStorage 回读失败后恢复原镜像失败', error);
+    }
   }
 
   private isMergeableStoredRetryQueueItem(item: PersistedRetryQueueItem): boolean {

@@ -31,6 +31,9 @@ import kotlin.test.*
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class NanoflowWidgetBootstrapTicketsTest {
+  private fun NanoflowWidgetOwnerPreparation.requireReady(): NanoflowWidgetOwnerIdentityState =
+    (this as NanoflowWidgetOwnerPreparation.Ready).state
+
   private fun uuid(n: Int) = "%08x-1000-4000-8000-%012x".format(n, n)
   private val at = 1_800_000_000_000L
   private fun scope() = WidgetBridgeContext(uuid(1), uuid(2), "synthetic-native-secret", "test/3", uuid(3), "42",
@@ -201,7 +204,7 @@ class NanoflowWidgetBootstrapTicketsTest {
       val store = NanoflowWidgetStore(context, secure)
       store.ensureInstanceId(7)
       store.persistSizeBucket(7, "2x2")
-      val state = store.ownerBinding.prepare(7, store.ensureDeviceIdentity(), "   ")
+      val state = store.ownerBinding.prepare(7, store.ensureDeviceIdentity(), "   ").requireReady()
       assertNull(state.pending?.instanceId)
       assertNull(store.readPendingBootstrap(7)?.requestedPushToken)
     } finally {
@@ -218,13 +221,13 @@ class NanoflowWidgetBootstrapTicketsTest {
       val identity = store.ensureDeviceIdentity()
       store.ensureInstanceId(7)
       store.persistSizeBucket(7, "2x2")
-      val first = store.ownerBinding.prepare(7, identity, null)
+      val first = store.ownerBinding.prepare(7, identity, null).requireReady()
       val contextNonce = checkNotNull(first.pending).nonce
       assertTrue(store.ownerBinding.select(
         WidgetOwnerContextPayload(identity.installationId, identity.deviceId, "7", contextNonce, uuid(20), null),
         NanoflowWidgetOwnerScope(identity.installationId, identity.deviceId, "7"),
       ))
-      val register = store.ownerBinding.prepare(7, identity, null)
+      val register = store.ownerBinding.prepare(7, identity, null).requireReady()
       val registerPending = checkNotNull(register.pending)
       // Keep the owner JSON valid but break the independent nonce mirror.
       context.widgetDataStore.edit { prefs ->
@@ -232,7 +235,7 @@ class NanoflowWidgetBootstrapTicketsTest {
         prefs[androidx.datastore.preferences.core.longPreferencesKey("instance.bootstrapIssuedAt.7")] = registerPending.issuedAtMs
       }
       assertEquals(uuid(99), store.readPendingBootstrap(7)?.nonce)
-      val restarted = store.ownerBinding.prepare(7, identity, null)
+      val restarted = store.ownerBinding.prepare(7, identity, null).requireReady()
       val restartedPending = checkNotNull(restarted.pending)
       assertEquals(NanoflowWidgetOwnerStage.OWNER_CONTEXT_PENDING, restartedPending.stage)
       assertNotEquals(uuid(99), restartedPending.nonce)
@@ -241,6 +244,32 @@ class NanoflowWidgetBootstrapTicketsTest {
     }
   }
 
+  @Test fun `owner context adopts the server instance id for a returning owner`() = runBlocking {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    context.widgetDataStore.edit { it.clear() }
+    try {
+      val secure = context.getSharedPreferences("tickets-server-instance-${System.nanoTime()}", Context.MODE_PRIVATE)
+      val store = NanoflowWidgetStore(context, secure)
+      val identity = store.ensureDeviceIdentity()
+      store.ensureInstanceId(7)
+      store.persistSizeBucket(7, "2x2")
+      val contextState = store.ownerBinding.prepare(7, identity, null).requireReady()
+      val contextNonce = checkNotNull(contextState.pending).nonce
+      val serverInstance = uuid(303)
+
+      assertTrue(store.ownerBinding.select(
+        WidgetOwnerContextPayload(identity.installationId, identity.deviceId, "7", contextNonce, uuid(30), serverInstance),
+        NanoflowWidgetOwnerScope(identity.installationId, identity.deviceId, "7"),
+      ))
+
+      val registerState = store.ownerBinding.prepare(7, identity, null).requireReady()
+      val registerPending = checkNotNull(registerState.pending)
+      assertEquals(NanoflowWidgetOwnerStage.REGISTER_PENDING, registerPending.stage)
+      assertEquals(serverInstance, registerPending.instanceId)
+    } finally {
+      context.widgetDataStore.edit { it.clear() }
+    }
+  }
   @Test fun `ticket transport budgets cover measured cold issuance latency`() {
     val client = newTicketHttpClientBuilder().build()
     assertEquals(11_000, client.callTimeoutMillis)

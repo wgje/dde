@@ -391,6 +391,82 @@ describe('WidgetBindingService', () => {
     });
   });
 
+  it('rejects malformed widget register response fields before exposing token metadata', async () => {
+    const deviceId = '22222222-2222-4222-8222-222222222222';
+    const validResponse = {
+      deviceId,
+      bindingGeneration: 2,
+      expiresAt: '2026-04-20T00:00:00.000Z',
+      widgetToken: 'secret-widget-token',
+      instance: null,
+    };
+    const { instance: _instance, ...missingInstance } = validResponse;
+    const malformedResponses: unknown[] = [
+      null,
+      [],
+      { ...validResponse, deviceId: '33333333-3333-4333-8333-333333333333' },
+      { ...validResponse, deviceId: undefined },
+      { ...validResponse, bindingGeneration: '2' },
+      { ...validResponse, bindingGeneration: 0 },
+      { ...validResponse, bindingGeneration: 1.5 },
+      { ...validResponse, expiresAt: 'not-a-date' },
+      { ...validResponse, widgetToken: '' },
+      { ...validResponse, widgetToken: '   ' },
+      { ...validResponse, widgetToken: undefined },
+      missingInstance,
+    ];
+
+    for (const data of malformedResponses) {
+      const { service, invoke } = setup();
+      invoke.mockResolvedValueOnce({ data, error: null });
+
+      const result = await service.registerDevice({
+        deviceId,
+        installationId: '11111111-1111-4111-8111-111111111111',
+        deviceSecret: 'super-secret-device-key',
+        platform: 'android-widget',
+      });
+
+      expect(result.ok).toBe(false);
+      expect(JSON.stringify(result)).not.toContain('secret-widget-token');
+    }
+  });
+
+  it('rejects widget register response instances outside the requested scope', async () => {
+    const deviceId = '22222222-2222-4222-8222-222222222222';
+    const instanceId = '33333333-3333-4333-8333-333333333333';
+    const params = {
+      deviceId,
+      installationId: '11111111-1111-4111-8111-111111111111',
+      deviceSecret: 'super-secret-device-key',
+      platform: 'android-widget',
+      instance: { id: instanceId, hostInstanceId: '42', sizeBucket: '4x2' },
+    };
+    const validResponse = {
+      deviceId,
+      bindingGeneration: 2,
+      expiresAt: '2026-04-20T00:00:00.000Z',
+      widgetToken: 'secret-widget-token',
+      instance: { id: instanceId },
+    };
+    const cases: Array<{ params: typeof params | Omit<typeof params, 'instance'>; data: unknown }> = [
+      { params, data: { ...validResponse, instance: { id: 'not-a-uuid' } } },
+      { params, data: { ...validResponse, instance: { id: '55555555-5555-4555-8555-555555555555' } } },
+      { params, data: { ...validResponse, instance: {} } },
+      { params: { ...params, instance: undefined } as Omit<typeof params, 'instance'>, data: validResponse },
+    ];
+
+    for (const testCase of cases) {
+      const { service, invoke } = setup();
+      invoke.mockResolvedValueOnce({ data: testCase.data, error: null });
+
+      const result = await service.registerDevice(testCase.params);
+
+      expect(result.ok).toBe(false);
+      expect(JSON.stringify(result)).not.toContain('secret-widget-token');
+    }
+  });
+
   it('应构造 Android bootstrap 回调 URL 并保持 native host 所需字段', async () => {
     const { service } = setup();
     const registerDevice = vi.spyOn(service, 'registerDevice').mockResolvedValue(success({

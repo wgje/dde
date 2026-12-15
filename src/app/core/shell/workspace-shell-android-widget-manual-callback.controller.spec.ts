@@ -120,6 +120,57 @@ describe('WorkspaceShellAndroidWidgetManualCallbackController', () => {
     expect(logger.warn).toHaveBeenCalledWith('Android widget callback 改为等待用户显式回跳');
   });
 
+  it('直接回跳返回 true，Android 手势派发不触发清理通知', () => {
+    const directPending = signal<AndroidWidgetBootstrapCallbackResult | null>(null);
+    const directLocation = createLocation();
+    const direct = new WorkspaceShellAndroidWidgetManualCallbackController({
+      pendingCallback: directPending,
+      beforeUnloadManager: { suppressNextConfirmation: vi.fn() },
+      logger: { warn: vi.fn() },
+      getWindow: () => ({ location: directLocation }),
+      getDocument: () => undefined,
+      readRuntimePlatform: () => ({ isAndroid: false, isTwa: false }),
+    });
+    expect(direct.navigate(callback())).toBe(true);
+
+    const pendingCallback = signal<AndroidWidgetBootstrapCallbackResult | null>(null);
+    const location = createLocation();
+    const onDismiss = vi.fn();
+    const controller = new WorkspaceShellAndroidWidgetManualCallbackController({
+      pendingCallback,
+      beforeUnloadManager: { suppressNextConfirmation: vi.fn() },
+      logger: { warn: vi.fn() },
+      getWindow: () => ({ location }),
+      getDocument: () => ({}),
+      readRuntimePlatform: () => ({ isAndroid: true, isTwa: true }),
+      onDismiss,
+    });
+    expect(controller.navigate(callback())).toBe(false);
+    controller.continueManualCallback();
+    expect(location.assign).toHaveBeenCalledWith(callback().callbackUrl);
+    expect(pendingCallback()).toEqual(callback());
+    expect(onDismiss).not.toHaveBeenCalled();
+  });
+
+  it('显式 dismiss 通知 onDismiss 并清空 pending callback', () => {
+    const callbackResult = callback();
+    const pendingCallback = signal<AndroidWidgetBootstrapCallbackResult | null>(callbackResult);
+    const onDismiss = vi.fn();
+    const controller = new WorkspaceShellAndroidWidgetManualCallbackController({
+      pendingCallback,
+      beforeUnloadManager: { suppressNextConfirmation: vi.fn() },
+      logger: { warn: vi.fn() },
+      getWindow: () => ({ location: createLocation() }),
+      getDocument: () => ({}),
+      readRuntimePlatform: () => ({ isAndroid: true, isTwa: true }),
+      onDismiss,
+    });
+
+    controller.dismiss();
+
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    expect(pendingCallback()).toBeNull();
+  });
   it('Android 非 TWA 浏览器记录日志失败时仍应保留 pending callback', () => {
     const callbackResult = callback();
     const pendingCallback = signal<AndroidWidgetBootstrapCallbackResult | null>(null);

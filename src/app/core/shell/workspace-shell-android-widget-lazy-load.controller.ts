@@ -70,6 +70,7 @@ export class WorkspaceShellAndroidWidgetLazyLoadController {
       getWindow: this.options.getWindow,
       getDocument: this.options.getDocument,
       readRuntimePlatform: this.options.readRuntimePlatform,
+      onDismiss: () => this.bootstrap.settleCallbackHandoff(),
     });
 
     this.bootstrap = new WorkspaceShellAndroidWidgetBootstrapController({
@@ -86,9 +87,8 @@ export class WorkspaceShellAndroidWidgetLazyLoadController {
       completeAndroidBootstrap: request => this.completeCurrentBootstrap(request),
       currentUserId: this.options.currentUserId,
       isSessionInitialized: this.options.isSessionInitialized,
-      navigateToCallback: callback => {
-        if (this.canPublishCompletion()) this.manualCallback.navigate(callback);
-      },
+      navigateToCallback: callback =>
+        this.canPublishCompletion() ? this.manualCallback.navigate(callback) : false,
       readRuntimePlatform: this.options.readRuntimePlatform,
       routeUrl: this.options.routeUrl,
       warn: (message, context) => {
@@ -150,6 +150,7 @@ export class WorkspaceShellAndroidWidgetLazyLoadController {
       this.tornDown
       || !isWidgetBootstrapAttemptCurrent(generation)
       || this.bootstrap.isInFlight()
+      || this.bootstrap.isAwaitingCallback(bootstrapRequest)
       || !this.isBootstrapIdentityReady()
     ) {
       return Promise.resolve();

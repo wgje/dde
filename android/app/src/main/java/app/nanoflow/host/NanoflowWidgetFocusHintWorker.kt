@@ -223,6 +223,7 @@ internal object NanoflowWidgetFocusHintPreferences {
     prefs[projectable(id)] = state.projectable
     prefs[ambiguous(id)] = state.ambiguous
     prefs[issued(id)] = state.issuedAtMs
+    prefs.remove(focusWaitMenuOpenKey(id))
   }
 
   fun remove(prefs: MutablePreferences, id: Int) {
@@ -233,7 +234,7 @@ internal object NanoflowWidgetFocusHintPreferences {
   fun clearAll(prefs: MutablePreferences) {
     val names = listOf("pendingFocusActiveHint", "pendingFocusSessionHint", "pendingFocusRevisionMicros",
       "pendingFocusEventId", "pendingFocusDeviceId", "pendingFocusBindingGeneration",
-      "pendingFocusProjectable", "pendingFocusAmbiguous")
+      "pendingFocusProjectable", "pendingFocusAmbiguous", "focusWaitMenuOpen")
     prefs.asMap().keys.filter { key -> key.name.startsWith("instance.") && names.any(key.name::contains) }
       .forEach { prefs.remove(it) }
   }
@@ -323,7 +324,9 @@ class NanoflowWidgetFocusHintWorker(appContext: Context, params: WorkerParameter
   }
 
   companion object {
-    private const val UNIQUE_WORK_NAME = "nanoflow-widget-focus-hints"
+    private const val UNIQUE_WORK_NAME_PREFIX = "nanoflow-widget-focus-hints"
+
+    internal fun uniqueWorkName(revisionMicros: Long): String = "$UNIQUE_WORK_NAME_PREFIX-$revisionMicros"
 
     fun enqueueIfComplete(context: Context, values: Map<String, String>): Boolean {
       val hint = NanoflowWidgetFocusHintPayload.parse(values) ?: return false
@@ -331,7 +334,7 @@ class NanoflowWidgetFocusHintWorker(appContext: Context, params: WorkerParameter
         .setInputData(NanoflowWidgetFocusHintPayload.toData(hint))
         .build()
       WorkManager.getInstance(context.applicationContext)
-        .beginUniqueWork(UNIQUE_WORK_NAME, ExistingWorkPolicy.APPEND_OR_REPLACE, request)
+        .beginUniqueWork(uniqueWorkName(hint.revisionMicros), ExistingWorkPolicy.APPEND_OR_REPLACE, request)
         .enqueue()
       return true
     }

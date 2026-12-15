@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { DeferBlockBehavior, TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -104,16 +105,46 @@ describe('real sidebar preview', () => {
     } finally { view.destroy(); }
   });
 
-  it('shows exactly one re-login action for an expired identity', async () => {
+  it('opens the in-page login entry from the expired re-login action', async () => {
     const view = await render('expired');
     try {
       expect(view.nativeElement.querySelector('[data-testid="login-btn"]')).toBeNull();
       expect(view.nativeElement.querySelector('[data-testid="user-menu"]')).not.toBeNull();
+      expect(view.nativeElement.querySelector('[data-testid="login-modal"]')).toBeNull();
       const relogin = view.nativeElement.querySelector('[data-testid="session-expired-relogin-button"]') as HTMLButtonElement;
       expect(relogin).not.toBeNull();
       relogin.click(); view.detectChanges();
+      expect(view.componentInstance.memory.reloginRequested()).toBe(true);
+      expect(view.componentInstance.memory.loginModalOpen()).toBe(true);
+      expect(view.nativeElement.querySelector('[data-testid="login-modal"]')).not.toBeNull();
       expect(view.componentInstance.memory.result()).toContain('没有请求认证');
     } finally { view.destroy(); }
+  });
+
+  it('renders the re-login result state without authenticating', async () => {
+    const fetchSpy = typeof fetch === 'function' ? vi.spyOn(globalThis, 'fetch') : null;
+    const view = await render('relogin-result');
+    try {
+      const memory = view.componentInstance.memory;
+      expect(memory.sessionExpired()).toBe(true);
+      expect(memory.loginModalOpen()).toBe(true);
+      expect(view.nativeElement.querySelector('[data-testid="login-modal"]')).not.toBeNull();
+      expect(view.nativeElement.querySelector('[data-testid="session-expired-relogin-button"]')).not.toBeNull();
+      expect(memory.result()).toBe('');
+      expect(fetchSpy?.mock.calls.length ?? 0).toBe(0);
+    } finally { view.destroy(); }
+  });
+
+  it('wires the real login modal to memory only', () => {
+    const preview = readFileSync('src/app/dev-preview/demo-sidebar-preview.component.ts', 'utf8');
+    const modal = readFileSync('src/app/shared/modals/login-modal.component.ts', 'utf8');
+    expect(preview).toContain('LoginModalComponent');
+    for (const forbidden of ['AuthService', 'AppAuthCoordinator', 'SupabaseClient', 'HttpClient']) {
+      expect(preview).not.toContain(forbidden);
+    }
+    expect(modal.match(/inject[<(]/g)).toHaveLength(2);
+    expect(modal).toContain('inject<ElementRef<HTMLElement>>(ElementRef)');
+    expect(modal).toContain('inject(Injector)');
   });
 
   it('keeps the mobile exception stack scroll-bounded and primary actions outside it', async () => {

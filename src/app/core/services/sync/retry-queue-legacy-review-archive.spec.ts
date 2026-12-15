@@ -351,6 +351,53 @@ describe('legacy review export-guarded non-destructive archive', () => {
     expect(result).toMatchObject({ archived: false, reason: 'archive-corrupt' });
     expect(localStorage.getItem(archiveKey('test-user'))).toBe(rawArchive);
     expect(h.service.legacyReviewCount()).toBe(1);
+    expect(h.service.legacyReviewProjection()).toMatchObject({
+      status: 'degraded',
+      count: 1,
+    });
+    expect(h.service.legacyReviewProjection().errors.join(' ')).toContain('archive');
+  });
+
+  it('fails closed on malformed live records without zeroing the last confirmed count or altering raw bytes', async () => {
+    access().quarantineLegacyRetryItem(item('known-before-corruption'), 'legacy');
+    expect(h.service.legacyReviewCount()).toBe(1);
+    const malformedRaw = '[{"ownerUserId":"test-user","reason":"broken","quarantinedAt":"2026-12-15T00:00:00.000Z"}]';
+    localStorage.setItem(reviewKey('test-user'), malformedRaw);
+
+    h.service.refreshLegacyReviewCount();
+
+    expect(h.service.legacyReviewProjection()).toMatchObject({
+      status: 'malformed',
+      count: null,
+      recordCount: 1,
+    });
+    expect(h.service.legacyReviewCount()).toBe(1);
+    expect(localStorage.getItem(reviewKey('test-user'))).toBe(malformedRaw);
+    await expect(h.service.getLegacyReviewEntries()).rejects.toThrow('legacyRetryReview[0].item is required');
+  });
+
+  it('records unreadable review storage as unavailable without silently projecting zero', async () => {
+    access().quarantineLegacyRetryItem(item('known-before-read-error'), 'legacy');
+    expect(h.service.legacyReviewCount()).toBe(1);
+    const originalGetItem = localStorage.getItem.bind(localStorage);
+    localStorage.getItem = (key: string) => {
+      if (key === reviewKey('test-user')) throw new Error('storage access denied');
+      return originalGetItem(key);
+    };
+    try {
+      h.service.refreshLegacyReviewCount();
+
+      expect(h.service.legacyReviewProjection()).toMatchObject({
+        status: 'unavailable',
+        count: null,
+        recordCount: null,
+      });
+      expect(h.service.legacyReviewProjection().errors.join(' ')).toContain('storage access denied');
+      expect(h.service.legacyReviewCount()).toBe(1);
+      await expect(h.service.getLegacyReviewEntries()).rejects.toThrow('storage access denied');
+    } finally {
+      localStorage.getItem = originalGetItem;
+    }
   });
 
   async function digestOf(queueItemId: string): Promise<string> {

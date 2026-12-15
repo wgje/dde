@@ -22,6 +22,7 @@ import { QueueBackupService } from './queue-backup.service';
 import { ToastService } from './toast.service';
 import { createMockDestroyRef } from '../test-setup.mocks';
 import type { RetryQueueItem } from '../app/core/services/sync/retry-queue.types';
+import type { RetryQueueSupersessionReservation } from './action-queue.types';
 import { createRetryQueueServiceSpecHarness, resetRetryQueueServiceSpecEnvironment } from '../app/core/services/sync/retry-queue-service.spec-fixture';
 import { createOfflineCommandStore } from './sync/offline-command-store';
 import { OfflineSyncCommandCoordinator } from './sync/offline-sync-command-coordinator';
@@ -693,6 +694,50 @@ describe('DisasterBackupService', () => {
       resetRetryQueueServiceSpecEnvironment();
     }
   });
+  it('keeps an ActionQueue supersession reservation on the exported RetryQueue row', async () => {
+    const owner = 'user-1';
+    const itemId = '11111111-1111-4111-8111-111111111111';
+    const taskId = '22222222-2222-4222-8222-222222222222';
+    const operationId = '33333333-3333-4333-8333-333333333333';
+    const createdAt = Date.now() - 500;
+    const reservation: RetryQueueSupersessionReservation = {
+      token: 'reservation-token-1',
+      ownerUserId: owner,
+      entityType: 'task',
+      entityId: taskId,
+      actionId: '55555555-5555-4555-8555-555555555555',
+      actionOperationId: '44444444-4444-4444-8444-444444444444',
+      retryItems: [{ id: itemId, operationId }],
+    };
+    const reserved: RetryQueueItem = {
+      id: itemId,
+      type: 'task',
+      operation: 'upsert',
+      data: { id: taskId, content: 'reserved payload', updatedAt: '2026-12-12T00:00:00.000Z' } as RetryQueueItem['data'],
+      projectId: 'project-aqs',
+      retryCount: 0,
+      createdAt,
+      sourceUserId: owner,
+      operationId,
+      actionQueueSupersessions: [reservation],
+    };
+    localStorage.setItem('nanoflow.retry-queue', JSON.stringify({ version: 1, items: [reserved] }));
+
+    const { payload, blob } = await createLocalBackupService().buildLocalBlob([createProject()], {
+      autoBackupEnabled: false, autoBackupIntervalMs: 0,
+    });
+    const exported = payload.localState?.retryQueue as RetryQueueItem[];
+    expect(exported).toHaveLength(1);
+    expect(exported[0].operationId).toBe(operationId);
+    expect(exported[0].actionQueueSupersessions).toEqual([reservation]);
+
+    // Exportability: the serialized package keeps the same reservation instead of dropping the field.
+    const serialized = JSON.parse(await blob.text()) as BackupData;
+    expect(serialized.localState?.retryQueue).toEqual(exported);
+    expect((serialized.localState?.retryQueue as RetryQueueItem[])[0].actionQueueSupersessions)
+      .toEqual([reservation]);
+  });
+
   it('safety package retains review-only evidence without replaying or consuming it', async () => {
     const key = 'nanoflow.retry-queue.legacy-review.user-1';
     const review = [{

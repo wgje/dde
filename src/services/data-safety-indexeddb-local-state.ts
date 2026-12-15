@@ -1,4 +1,11 @@
-import { restoreLocalMutationRecoveryEvidence } from './local-mutation-data-safety-bridge';
+import {
+  captureLocalMutationRecoveryStoreSnapshot,
+  isLocalMutationRecoveryStoreSnapshotForOwner,
+  restoreLocalMutationRecoveryEvidence,
+  restoreLocalMutationRecoveryStoreSnapshot,
+  type DataSafetyLocalMutationRecovery,
+  type LocalMutationRecoveryStoreSnapshot,
+} from './local-mutation-data-safety-bridge';
 import { filterArchivedFocusActions } from './focus-conflict-archive-queue.helpers';
 /**
  * data-safety local-state 恢复内部实现（从 data-safety-indexeddb-adapter 下切）
@@ -134,6 +141,11 @@ export interface RestorableIndexedDbLocalData extends DataSafetyCurrentLocalData
   meta: UnknownRecord | null;
 }
 
+export interface LocalStateRestoreSnapshotOptions {
+  captureOfflineCommandStore?: boolean;
+  localMutationRecovery?: DataSafetyLocalMutationRecovery;
+}
+
 export interface LocalStateRestoreSnapshot extends ProjectLocalStateRestoreSnapshot {
   retryQueueIndexedDbItems: UnknownRecord[] | null;
   retryQueueLocalStorageValue: string | null;
@@ -153,6 +165,7 @@ export interface LocalStateRestoreSnapshot extends ProjectLocalStateRestoreSnaps
   conflictRestoreSnapshot?: DataSafetyConflictRestoreSnapshot;
   offlineSnapshotRestoreSnapshot?: DataSafetyOfflineSnapshotRestoreSnapshot;
   offlineCommandStoreExport?: OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown>;
+  localMutationRecoveryStoreSnapshot?: LocalMutationRecoveryStoreSnapshot;
 }
 
 export interface DataSafetyRestoreMarker {
@@ -265,21 +278,17 @@ export async function restoreLocalState(
 export async function readLocalStateRestoreSnapshot(
   ownerUserId: string,
   retryQueueItems: DataSafetyExportPackage['localState']['retryQueue'] = [],
-  options: { captureOfflineCommandStore?: boolean } = {},
+  options: LocalStateRestoreSnapshotOptions = {},
 ): Promise<LocalStateRestoreSnapshot> {
   const retryQueueRestoreItems = prepareRetryQueueRestoreItems(ownerUserId, retryQueueItems);
   const [
-    retryQueueIndexedDbItems,
-    queueSnapshot,
-    conflictRestoreSnapshot,
-    offlineSnapshotRestoreSnapshot,
-    projectLocalStateRestoreSnapshot,
+    retryQueueIndexedDbItems, queueSnapshot, conflictRestoreSnapshot,
+    offlineSnapshotRestoreSnapshot, projectLocalStateRestoreSnapshot,
+    localMutationRecoveryStoreSnapshot,
   ] = await Promise.all([
-    readRetryQueueIndexedDbItems(),
-    readFocusArchiveQueueRestoreSnapshot(ownerUserId),
-    readConflictRestoreSnapshot(ownerUserId),
-    readOfflineSnapshotRestoreSnapshot(ownerUserId),
-    readProjectLocalStateRestoreSnapshot(ownerUserId),
+    readRetryQueueIndexedDbItems(), readFocusArchiveQueueRestoreSnapshot(ownerUserId),
+    readConflictRestoreSnapshot(ownerUserId), readOfflineSnapshotRestoreSnapshot(ownerUserId),
+    readProjectLocalStateRestoreSnapshot(ownerUserId), captureLocalMutationRecoveryStoreSnapshot(ownerUserId, options.localMutationRecovery),
   ]);
   const { actionQueueBackupRecord, deadLetterBackupRecord, focusConflictArchiveRecord } = queueSnapshot;
   const offlineCommandStoreExport = options.captureOfflineCommandStore
@@ -317,6 +326,7 @@ export async function readLocalStateRestoreSnapshot(
     conflictRestoreSnapshot,
     offlineSnapshotRestoreSnapshot,
     ...(offlineCommandStoreExport ? { offlineCommandStoreExport } : {}),
+    localMutationRecoveryStoreSnapshot,
     ...projectLocalStateRestoreSnapshot,
   };
 }
@@ -329,6 +339,7 @@ export async function restoreLocalStateSnapshot(
   snapshot = structuredClone(snapshot);
   await decodeFocusConflictArchiveRecord(snapshot.focusConflictArchiveRecord, ownerUserId);
   const errors: string[] = [];
+  await restoreLocalMutationRecoveryStoreSnapshotForRollback(ownerUserId, snapshot.localMutationRecoveryStoreSnapshot, canContinue, errors);
   await restoreRetryQueueLocalStateSnapshot(ownerUserId, snapshot, canContinue, errors);
   await attemptLocalStateRollback(errors, 'legacyActionReview localStorage', () => {
     if (snapshot.legacyActionReviewLocalStorageValue) {
@@ -442,6 +453,21 @@ export async function restoreOfflineProjectRestoreSnapshot(
   await checkpoint();
   await restoreOfflineSnapshotRestoreSnapshot(ownerUserId, snapshot, witness);
   await checkpoint();
+}
+
+async function restoreLocalMutationRecoveryStoreSnapshotForRollback(
+  ownerUserId: string,
+  snapshot: LocalMutationRecoveryStoreSnapshot | undefined,
+  canContinue: () => boolean,
+  errors: string[],
+): Promise<void> {
+  if (!snapshot) return;
+  await attemptLocalStateRollback(errors, 'local mutation recovery evidence', async () => {
+    if (!canContinue()) throw new Error('restore ownership lost before local mutation recovery rollback');
+    await restoreLocalMutationRecoveryStoreSnapshot(ownerUserId, snapshot);
+    if (!canContinue()) throw new Error('restore ownership lost after local mutation recovery rollback');
+  });
+  assertLocalStateRestoreContinuation(errors, canContinue);
 }
 
 async function restoreRetryQueueLocalStateSnapshot(
@@ -743,9 +769,12 @@ function normalizeLocalStateRestoreSnapshot(
   const tombstoneSnapshot = normalizeMarkerTombstoneRestoreSnapshot(value);
   const extendedSnapshot = normalizeMarkerExtendedRestoreSnapshot(value, ownerUserId);
   const offlineCommandStoreExport = value['offlineCommandStoreExport'];
+  const localMutationRecoveryStoreSnapshot = value['localMutationRecoveryStoreSnapshot'];
   if (!queueSnapshot || !tombstoneSnapshot || !extendedSnapshot) return null;
   if (offlineCommandStoreExport !== undefined
     && !isOfflineCommandStoreExportForOwner(offlineCommandStoreExport, ownerUserId)) return null;
+  if (localMutationRecoveryStoreSnapshot !== undefined
+    && !isLocalMutationRecoveryStoreSnapshotForOwner(localMutationRecoveryStoreSnapshot, ownerUserId)) return null;
 
   return {
     ...queueSnapshot,
@@ -753,6 +782,16 @@ function normalizeLocalStateRestoreSnapshot(
     ...extendedSnapshot,
     ...(offlineCommandStoreExport === undefined ? {} : {
       offlineCommandStoreExport: offlineCommandStoreExport as OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown>,
+    }),
+    ...(localMutationRecoveryStoreSnapshot === undefined ? {} : {
+      localMutationRecoveryStoreSnapshot: {
+        schemaVersion: 1,
+        ownerUserId,
+        rows: [...localMutationRecoveryStoreSnapshot.rows],
+        ...(localMutationRecoveryStoreSnapshot.expectedWrites === undefined ? {} : {
+          expectedWrites: [...localMutationRecoveryStoreSnapshot.expectedWrites],
+        }),
+      },
     }),
   };
 }

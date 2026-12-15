@@ -16,6 +16,7 @@ import {
   RETRY_QUEUE_FENCE_UNREADABLE_CODE,
   RETRY_QUEUE_FENCE_UNRESOLVED_CODE,
   RETRY_QUEUE_ITEM_INVALID_CODE,
+  RETRY_QUEUE_ROW_FATAL_CODE,
   createRetryQueueRawInspectError,
   readRetryQueueRawEvidence,
 } from './retry-queue-raw-evidence';
@@ -573,6 +574,118 @@ function createRealReader(): DisasterBackupLocalStateReader {
       reason: 'retry-queue-item-invalid',
     });
 
+    expect(await readRetryQueueRows()).toEqual(before);
+  }, 15_000);
+
+
+  it('surfaces the raw inspect exit from a real reader fatal verdict over an IDB row', async () => {
+    vi.useRealTimers();
+    vi.stubGlobal('indexedDB', new IDBFactory());
+    localStorage.clear();
+    sessionStorage.clear();
+
+    const row = {
+      id: 'retry-fatal-bigint',
+      operationId: 'operation-fatal-bigint',
+      sourceUserId: 'user-1',
+      type: 'task',
+      operation: 'upsert',
+      data: { id: 'task-fatal-bigint', z: BigInt(1) },
+      projectId: 'project-1',
+      retryCount: 0,
+      createdAt: 1,
+    };
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open('nanoflow-retry-queue', 1);
+      request.onupgradeneeded = () => request.result.createObjectStore('offline_mutation_queue', { keyPath: 'id' });
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction('offline_mutation_queue', 'readwrite');
+      tx.objectStore('offline_mutation_queue').put(row);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+    const before = await readRetryQueueRows();
+
+    service = createService();
+    const reader = createRealReader();
+    backup.buildLocalBlob.mockImplementationOnce(async () => {
+      await reader.readLocalState('user-1', new Set(['project-1']));
+      return { blob: new Blob(['{}'], { type: 'application/json' }), deferredCloudUserState: false };
+    });
+
+    await expect(service.export()).rejects.toMatchObject({
+      code: RETRY_QUEUE_ROW_FATAL_CODE,
+      reason: 'retry-queue-row-fatal',
+      fatal: 'bigint',
+    });
+    expect(service.rawEvidenceAvailable()).toBe(true);
+
+    rawEvidenceRead.mockResolvedValueOnce(rawEvidenceFixture());
+    await service.exportRawEvidence();
+    expect(rawEvidenceRead).toHaveBeenCalledWith({
+      ownerUserId: 'user-1',
+      reason: 'retry-queue-row-fatal',
+    });
+    expect(await readRetryQueueRows()).toEqual(before);
+  }, 15_000);
+
+
+  it('surfaces the raw inspect exit from a real reader NaN verdict over an IDB row', async () => {
+    vi.useRealTimers();
+    vi.stubGlobal('indexedDB', new IDBFactory());
+    localStorage.clear();
+    sessionStorage.clear();
+
+    const row = {
+      id: 'retry-fatal-nan',
+      operationId: 'operation-fatal-nan',
+      sourceUserId: 'user-1',
+      type: 'task',
+      operation: 'upsert',
+      data: { id: 'task-fatal-nan', value: Number.NaN },
+      projectId: 'project-1',
+      retryCount: 0,
+      createdAt: 1,
+    };
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open('nanoflow-retry-queue', 1);
+      request.onupgradeneeded = () => request.result.createObjectStore('offline_mutation_queue', { keyPath: 'id' });
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction('offline_mutation_queue', 'readwrite');
+      tx.objectStore('offline_mutation_queue').put(row);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+    const before = await readRetryQueueRows();
+
+    service = createService();
+    const reader = createRealReader();
+    backup.buildLocalBlob.mockImplementationOnce(async () => {
+      await reader.readLocalState('user-1', new Set(['project-1']));
+      return { blob: new Blob(['{}'], { type: 'application/json' }), deferredCloudUserState: false };
+    });
+
+    await expect(service.export()).rejects.toMatchObject({
+      code: RETRY_QUEUE_ROW_FATAL_CODE,
+      reason: 'retry-queue-row-fatal',
+      fatal: 'nan',
+    });
+    expect(service.rawEvidenceAvailable()).toBe(true);
+
+    rawEvidenceRead.mockResolvedValueOnce(rawEvidenceFixture());
+    await service.exportRawEvidence();
+    expect(rawEvidenceRead).toHaveBeenCalledWith({
+      ownerUserId: 'user-1',
+      reason: 'retry-queue-row-fatal',
+    });
     expect(await readRetryQueueRows()).toEqual(before);
   }, 15_000);
 

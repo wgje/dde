@@ -1,6 +1,7 @@
 import { assertProjectConflictResolutionArchives, createProjectConflictResolutionArchive, projectConflictResolutionEvidence, selectProjectConflictResolutionSources, verifyProjectConflictResolutionArchive, type ProjectConflictResolutionArchive, type ProjectConflictResolutionSettlementInput } from './project-conflict-resolution-settlement.helpers';
 import type { FocusSessionRecord } from '../models/parking-dock';
 import type { DeadLetterItem, FocusSessionPayload } from './action-queue.types';
+import { isPreservedRemoteFocusConflict } from './action-queue-dead-letter-counts.helpers';
 import { canonicalizePersistedValue } from './action-queue-identity.helpers';
 import { filterArchivedFocusDeadLetters } from './focus-conflict-archive-queue.helpers';
 import { writeDeadLetterSnapshotTransaction } from './queue-backup-deadletter-write.helpers';
@@ -47,11 +48,7 @@ type Snapshot = { deadLetters?: DeadLetterRecord; archiveRecord?: FocusConflictA
 export function getFocusConflictArchiveRecordId(ownerUserId: string): string {
   return `focus-conflict-archive:${ownerUserId}`;
 }
-export function isPreservedRemoteFocusConflict(item: DeadLetterItem): boolean {
-  return item.action.entityType === 'focus-session'
-    && (item.reason === 'remote-newer'
-      || item.action.lastError?.includes('远端专注会话已更新，本地变更已保留等待处理') === true);
-}
+export { isPreservedRemoteFocusConflict } from './action-queue-dead-letter-counts.helpers';
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }

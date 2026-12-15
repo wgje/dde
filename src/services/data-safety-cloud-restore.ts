@@ -1,4 +1,5 @@
 import type { Connection, Project, Task } from '../models';
+import { createDerivedSyncOperationId } from '../utils/sync-operation-id';
 import {
   validateDataSafetyExportPackage,
   type DataSafetyEntityRecord,
@@ -314,7 +315,10 @@ function buildRestoreOperationId(
   entityType: DataSafetyEntityType,
   entityId: string,
 ): string {
-  return `${RESTORE_OPERATION_PREFIX}:${pkg.integrity.checksum.slice(0, 16)}:${entityType}:${entityId}`;
+  return createDerivedSyncOperationId(
+    pkg.integrity.checksum,
+    `${RESTORE_OPERATION_PREFIX}:${entityType}:${entityId}`,
+  );
 }
 
 function readLastSyncTime(pkg: DataSafetyExportPackage): string | null {

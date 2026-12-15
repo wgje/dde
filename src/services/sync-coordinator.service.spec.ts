@@ -97,6 +97,7 @@ const mockSyncService = {
   saveOfflineSnapshot: vi.fn(),
   saveOfflineSnapshotAndWait: vi.fn().mockResolvedValue(undefined),
   loadOfflineSnapshot: vi.fn().mockReturnValue(null),
+  clearOfflineSnapshot: vi.fn(),
   clearOfflineCache: vi.fn(),
   loadProjectListMetadataFromCloud: vi.fn().mockResolvedValue([]),
   loadProjectsFromCloud: vi.fn().mockResolvedValue([]),
@@ -204,7 +205,7 @@ const mockRetryQueueService = {
   removeByEntities: vi.fn().mockReturnValue([]),
   removeConnectionsReferencingTasks: vi.fn().mockReturnValue([]),
   pressureEvents: 0,
-  clear: vi.fn(),
+  clear: vi.fn().mockResolvedValue(undefined),
 };
 
 const mockQueueBackupService = {
@@ -631,6 +632,37 @@ describe('SyncCoordinatorService', () => {
     service.destroy();
 
     expect(mockRetryQueueService.clear).not.toHaveBeenCalled();
+  });
+
+  it('clearOfflineCache 等待 RetryQueue 清理完成后再归零待同步计数', async () => {
+    let resolveClear!: () => void;
+    mockRetryQueueService.clear.mockReturnValueOnce(new Promise<void>((resolve) => {
+      resolveClear = resolve;
+    }));
+    mockSyncStateService.update.mockClear();
+
+    const clearPromise = service.clearOfflineCache();
+
+    expect(mockRetryQueueService.clear).toHaveBeenCalledOnce();
+    expect(mockSyncService.clearOfflineSnapshot).not.toHaveBeenCalled();
+    expect(mockSyncStateService.update).not.toHaveBeenCalledWith({ pendingCount: 0 });
+
+    resolveClear();
+    await clearPromise;
+
+    expect(mockSyncService.clearOfflineSnapshot).toHaveBeenCalledWith(undefined);
+    expect(mockSyncStateService.update).toHaveBeenCalledWith({ pendingCount: 0 });
+  });
+
+  it('clearOfflineCache 在 RetryQueue 清理失败时拒绝且不归零待同步计数', async () => {
+    const failure = new Error('retry queue clear persistence failed');
+    mockRetryQueueService.clear.mockRejectedValueOnce(failure);
+    mockSyncStateService.update.mockClear();
+
+    await expect(service.clearOfflineCache()).rejects.toBe(failure);
+
+    expect(mockSyncService.clearOfflineSnapshot).not.toHaveBeenCalled();
+    expect(mockSyncStateService.update).not.toHaveBeenCalledWith({ pendingCount: 0 });
   });
 
   it('ActionQueue 已结算但 RetryQueue 仍有项目写入时应继续判定本地有待同步修改', () => {

@@ -1189,4 +1189,48 @@ describe('ActionQueue cross-queue supersession orchestration', () => {
     )).resolves.toBeNull();
     expect(persistQueueMutationStrictlyForOwner).not.toHaveBeenCalled();
   });
+  it('keeps the LS mirror missing and IDB unchanged when a reserve persist fails', async () => {
+    vi.stubGlobal('indexedDB', new IDBFactory());
+    const harness = await createLoadedRetryQueueHarness();
+    try {
+      const task = createTask('reserve-fallback');
+      task.id = ENTITY_ID;
+      harness.service.add(
+        'task', 'upsert', task, 'project-a', OWNER, undefined, 'task_full_upsert', undefined, RETRY_OPERATION_ID,
+      );
+      expect(await harness.service.persistNow()).toBe(true);
+      const item = harness.service.getItems()[0];
+      expect(item.actionQueueSupersessions).toBeUndefined();
+      localStorage.clear();
+
+      const saveToIdb = vi.spyOn(
+        harness.service as unknown as { saveToIdb: (db: IDBDatabase) => Promise<boolean> },
+        'saveToIdb',
+      ).mockResolvedValueOnce(false);
+      try {
+        await expect(harness.service.reserveActionQueueSupersession(
+          reservationForItem(item),
+          new AbortController().signal,
+        )).resolves.toBe(false);
+      } finally {
+        saveToIdb.mockRestore();
+      }
+
+      expect(localStorage.getItem('nanoflow.retry-queue')).toBeNull();
+      // The in-memory view keeps the attempted reservation for a later retry; only
+      // the durable evidence must stay untouched.
+      expect(harness.service.getItems()[0].actionQueueSupersessions).toBeDefined();
+    } finally {
+      await harness.teardown();
+    }
+
+    const restarted = await createLoadedRetryQueueHarness(false);
+    try {
+      expect(restarted.service.getItems()).toHaveLength(1);
+      expect(restarted.service.getItems()[0].actionQueueSupersessions).toBeUndefined();
+    } finally {
+      await restarted.teardown();
+      vi.unstubAllGlobals();
+    }
+  });
 });

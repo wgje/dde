@@ -7,6 +7,7 @@
 import { Injector, runInInjectionContext } from '@angular/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ModalLoaderService } from './modal-loader.service';
+import { UI_CONFIG } from '../../../config';
 import { LoggerService } from '../../../services/logger.service';
 import { ToastService } from '../../../services/toast.service';
 import { DynamicModalService } from '../../../services/dynamic-modal.service';
@@ -161,4 +162,13 @@ describe('ModalLoaderService stale-chunk handling', () => {
       .resolves.not.toBeNull();
     expect(dynamicModalOpen).toHaveBeenCalledTimes(1);
   });
+
+  it('opens the login modal above the Gate layer', async () => {
+    vi.spyOn(service, 'loadLoginModal').mockResolvedValue(class {} as never);
+    await service.openLoginModal();
+
+    const config = dynamicModalOpen.mock.calls[0]?.[1] as Record<string, unknown>;
+    expect(config['zIndex']).toBe(UI_CONFIG.AUTH_MODAL_Z_INDEX);
+  });
+
 });

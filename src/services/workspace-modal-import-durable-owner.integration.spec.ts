@@ -113,7 +113,12 @@ function createFileEvent(): Event {
   } as unknown as Event;
 }
 
-describe('workspace modal import durable owner integration', () => {
+// Angular TestBed needs a DOM (happy-dom lane). The node minimal lane has no
+// document, so this suite is explicitly classified as DOM-dependent instead of
+// failing on TestBed compilation.
+const supportsAngularTestBed = typeof document !== 'undefined';
+
+describe.skipIf(!supportsAngularTestBed)('workspace modal import durable owner integration', () => {
   let currentUserId = signal<string | null>('user-a');
   let sessionGeneration = 1;
   let queueBackup: QueueBackupService;
@@ -131,7 +136,8 @@ describe('workspace modal import durable owner integration', () => {
     generatePreview: ReturnType<typeof vi.fn>;
     executeImport: ReturnType<typeof vi.fn>;
   };
-  let alertSpy: ReturnType<typeof vi.spyOn>;
+  let alertSpy: ReturnType<typeof vi.spyOn> | undefined;
+  const originalAlertDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'alert');
 
   const userSession = {
     currentUserId: () => currentUserId(),
@@ -170,6 +176,15 @@ describe('workspace modal import durable owner integration', () => {
     currentUserId = signal<string | null>('user-a');
     sessionGeneration = 1;
     localStorage.clear();
+    // The node test lane has no window.alert; define a configurable stub so the spy
+    // works in both node and happy-dom environments.
+    if (typeof (globalThis as { alert?: unknown }).alert !== 'function') {
+      Object.defineProperty(globalThis, 'alert', {
+        configurable: true,
+        writable: true,
+        value: () => undefined,
+      });
+    }
     alertSpy = vi.spyOn(globalThis, 'alert').mockImplementation(() => undefined);
     await deleteQueueBackupDatabase();
 
@@ -269,7 +284,7 @@ describe('workspace modal import durable owner integration', () => {
         { provide: SiyuanPreviewService, useValue: {} },
         { provide: LocalBackupUIService, useValue: {
           setProjectsProvider: vi.fn(), handleDownloadDataSafetyPackage: vi.fn(), loadRestorePreviewFromFile: vi.fn(), confirmRestore: vi.fn(),
-          isExportingDataSafetyPackage: vi.fn(() => false), isRestoringFromBackup: vi.fn(() => false), restoreBackupFiles: vi.fn(() => []),
+          isExportingDataSafetyPackage: vi.fn(() => false), isExportingDeviceLocalOriginal: vi.fn(() => false), isRestoringFromBackup: vi.fn(() => false), restoreBackupFiles: vi.fn(() => []),
           restoreError: vi.fn(() => ''), restorePreview: vi.fn(() => null), restoreResultMsg: vi.fn(() => ''), restoreSelectedIndex: vi.fn(() => -1), restoreStep: vi.fn(() => 'idle'),
           queueEscapeEvidence: signal(null), queueEscapePreview: signal(null), downloadQueueEscapeEvidence: vi.fn(),
         } },
@@ -282,7 +297,7 @@ describe('workspace modal import durable owner integration', () => {
     })
       .overrideProvider(LocalBackupUIService, { useValue: {
         setProjectsProvider: vi.fn(), handleDownloadDataSafetyPackage: vi.fn(), loadRestorePreviewFromFile: vi.fn(), confirmRestore: vi.fn(),
-        isExportingDataSafetyPackage: vi.fn(() => false), isRestoringFromBackup: vi.fn(() => false), restoreBackupFiles: vi.fn(() => []),
+        isExportingDataSafetyPackage: vi.fn(() => false), isExportingDeviceLocalOriginal: vi.fn(() => false), isRestoringFromBackup: vi.fn(() => false), restoreBackupFiles: vi.fn(() => []),
         restoreError: vi.fn(() => ''), restorePreview: vi.fn(() => null), restoreResultMsg: vi.fn(() => ''), restoreSelectedIndex: vi.fn(() => -1), restoreStep: vi.fn(() => 'idle'),
         queueEscapeEvidence: signal(null), queueEscapePreview: signal(null), downloadQueueEscapeEvidence: vi.fn(),
       } })
@@ -306,7 +321,8 @@ describe('workspace modal import durable owner integration', () => {
     localStorage.removeItem(getOfflineSnapshotStorageKey('user-b'));
     await deleteQueueBackupDatabase();
     TestBed.resetTestingModule();
-    alertSpy.mockRestore();
+    alertSpy?.mockRestore();
+    if (!originalAlertDescriptor) delete (globalThis as { alert?: unknown }).alert;
   });
 
   it('rejects an A-origin callback after A to B and preserves B durable state', async () => {

@@ -836,3 +836,35 @@ describe('RetryQueueService', () => {
 
   registerRetryQueueCapacityAndSliceSpecs(getCapacityAndSliceSpecContext);
 });
+
+describe('RetryQueueService constructor background initialization', () => {
+  it('logs writer ownership loss instead of leaking an unhandled rejection', async () => {
+    let signalInitStarted!: () => void;
+    const initStarted = new Promise<void>(resolve => { signalInitStarted = resolve; });
+    let releaseInit!: () => void;
+    const initGate = new Promise<void>(resolve => { releaseInit = resolve; });
+    const failingHarness = createRetryQueueServiceSpecHarness({
+      initDb: async () => {
+        signalInitStarted();
+        await initGate;
+        return null;
+      },
+    });
+
+    await initStarted;
+    expect(readActiveLocalBackupUiRestoreWriters('test-user')).toHaveLength(1);
+    localStorage.clear();
+    releaseInit();
+
+    await vi.waitFor(() => {
+      const logged = failingHarness.loggerCategory.warn.mock.calls.some(([message, error]) => (
+        message === 'RetryQueue 初始化加载异步任务失败，已跳过本次启动加载'
+        && error instanceof Error
+        && error.message === 'local backup UI restore writer ownership lost'
+      ));
+      expect(logged).toBe(true);
+    }, { timeout: 1000, interval: 10 });
+
+    await failingHarness.teardown().catch(() => undefined);
+  });
+});

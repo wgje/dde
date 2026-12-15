@@ -6,7 +6,7 @@ import { DataSafetyAuditPersistence } from '../../../../services/data-safety-aud
 import { DisasterBackupLocalStateReader } from '../../../../services/disaster-backup-local-state.reader';
 import { createRetryQueueServiceSpecHarness, type RetryQueueServiceSpecHarness } from './retry-queue-service.spec-fixture';
 import { selectRetryQueueEntityWinner } from './retry-queue-item-selection';
-import { createTask } from './retry-queue-test-data.spec-helpers';
+import { createBlackBoxEntry, createProject, createTask } from './retry-queue-test-data.spec-helpers';
 import type { RetryQueueItem } from './retry-queue.types';
 
 const RETRY_QUEUE_DB = 'nanoflow-retry-queue';
@@ -179,9 +179,12 @@ describe('RetryQueue storage to strict export mirror', () => {
     const oldItem = createItem(
       task.id,
       OLD_OPERATION,
-      new Date(Date.now() - 60_000).toISOString(),
+      '2026-12-14T00:00:00.000Z',
       'old-queue-item',
     );
+    // updatedAt stays old for winner ordering, but createdAt must stay inside
+    // MAX_RETRY_ITEM_AGE so loadFromLocalStorage does not age-filter the evidence.
+    oldItem.createdAt = Date.now();
     const currentItem = createItem(task.id, CURRENT_OPERATION, '2020-01-01T00:00:00.000Z', 'current-queue-item');
     await seedRetryQueueDb([oldItem]);
     writeLocalMirror([oldItem]);
@@ -210,6 +213,282 @@ describe('RetryQueue storage to strict export mirror', () => {
     expect(readLocalMirror().items[0]?.operationId).toBe(oldItem.operationId);
   });
 
+  it('keeps an expired project mirror row when quota makes archival fail synchronously', async () => {
+    const project = createProject('expired-mirror-project');
+    const expiredItem: RetryQueueItem = {
+      id: 'expired-queue-item',
+      type: 'project',
+      operation: 'upsert',
+      data: project as RetryQueueItem['data'],
+      projectId: project.id,
+      retryCount: 0,
+      createdAt: Date.now() - 25 * 60 * 60 * 1000,
+      sourceUserId: OWNER,
+      operationId: OLD_OPERATION,
+      actionQueueSupersessions: [{
+        token: 'r1',
+        ownerUserId: OWNER,
+        entityType: 'project',
+        entityId: project.id,
+        actionId: 'action-1',
+        actionOperationId: 'action-op-1',
+        retryItems: [{ id: 'expired-queue-item', operationId: OLD_OPERATION }],
+      }],
+    };
+    writeLocalMirror([expiredItem]);
+
+    harness = createRetryQueueServiceSpecHarness({
+      clearLocalStorage: false,
+      initDb: openRetryQueueDb,
+      loadFromStorage: async () => undefined,
+    });
+    const archive = vi.spyOn(
+      harness.service as unknown as { persistTerminalRetryEvidence(item: RetryQueueItem, reason: string): Promise<boolean> },
+      'persistTerminalRetryEvidence',
+    ).mockResolvedValue(false);
+    const freshProject = createProject('fresh-mirror-project');
+    const freshItem: RetryQueueItem = {
+      id: 'fresh-queue-item',
+      type: 'project',
+      operation: 'upsert',
+      data: freshProject as RetryQueueItem['data'],
+      projectId: freshProject.id,
+      retryCount: 0,
+      createdAt: Date.now(),
+      sourceUserId: OWNER,
+      operationId: CURRENT_OPERATION,
+    };
+    setMemoryQueue(harness.service, [freshItem]);
+
+    (harness.service as unknown as { saveToStorageSync(): void }).saveToStorageSync();
+
+    expect(archive).not.toHaveBeenCalled();
+    const mirror = readLocalMirror();
+    expect(mirror.items).toEqual(expect.arrayContaining([expiredItem, freshItem]));
+  });
+
+  it('keeps an expired blackbox mirror row while archival is deferred and unconfirmed', async () => {
+    const entry = createBlackBoxEntry('expired-blackbox');
+    const expiredItem: RetryQueueItem = {
+      id: 'expired-blackbox-item',
+      type: 'blackbox',
+      operation: 'upsert',
+      data: entry as RetryQueueItem['data'],
+      projectId: 'project-1',
+      retryCount: 0,
+      createdAt: Date.now() - 25 * 60 * 60 * 1000,
+      sourceUserId: OWNER,
+      operationId: OLD_OPERATION,
+    };
+    writeLocalMirror([expiredItem]);
+
+    harness = createRetryQueueServiceSpecHarness({
+      clearLocalStorage: false,
+      initDb: openRetryQueueDb,
+      loadFromStorage: async () => undefined,
+    });
+    const archive = vi.spyOn(
+      harness.service as unknown as { persistTerminalRetryEvidence(item: RetryQueueItem, reason: string): Promise<boolean> },
+      'persistTerminalRetryEvidence',
+    ).mockReturnValue(new Promise<boolean>(() => undefined));
+    const freshProject = createProject('fresh-blackbox-project');
+    const freshItem: RetryQueueItem = {
+      id: 'fresh-blackbox-item',
+      type: 'project',
+      operation: 'upsert',
+      data: freshProject as RetryQueueItem['data'],
+      projectId: freshProject.id,
+      retryCount: 0,
+      createdAt: Date.now(),
+      sourceUserId: OWNER,
+      operationId: CURRENT_OPERATION,
+    };
+    setMemoryQueue(harness.service, [freshItem]);
+
+    (harness.service as unknown as { saveToStorageSync(): void }).saveToStorageSync();
+
+    expect(archive).not.toHaveBeenCalled();
+    const mirror = readLocalMirror();
+    expect(mirror.items).toEqual(expect.arrayContaining([expiredItem, freshItem]));
+  });
+  it('keeps an expired project mirror row on an ordinary immediate fallback when quota archival fails', async () => {
+    const project = createProject('ordinary-expired-project');
+    const expiredItem: RetryQueueItem = {
+      id: 'ordinary-expired-item',
+      type: 'project',
+      operation: 'upsert',
+      data: project as RetryQueueItem['data'],
+      projectId: project.id,
+      retryCount: 0,
+      createdAt: Date.now() - 25 * 60 * 60 * 1000,
+      sourceUserId: OWNER,
+      operationId: OLD_OPERATION,
+      actionQueueSupersessions: [{
+        token: 'r1', ownerUserId: OWNER, entityType: 'project', entityId: project.id,
+        actionId: 'action-1', actionOperationId: 'action-op-1',
+        retryItems: [{ id: 'ordinary-expired-item', operationId: OLD_OPERATION }],
+      }],
+    };
+    writeLocalMirror([expiredItem]);
+    harness = createRetryQueueServiceSpecHarness({
+      clearLocalStorage: false,
+      initDb: openRetryQueueDb,
+      loadFromStorage: async () => undefined,
+    });
+    const archive = vi.spyOn(
+      harness.service as unknown as { persistTerminalRetryEvidence(item: RetryQueueItem, reason: string): Promise<boolean> },
+      'persistTerminalRetryEvidence',
+    ).mockResolvedValue(false);
+    vi.spyOn(harness.service as unknown as { saveToIdb(db: IDBDatabase): Promise<boolean> }, 'saveToIdb')
+      .mockResolvedValue(false);
+    const freshProject = createProject('ordinary-fresh-project');
+    const freshItem: RetryQueueItem = {
+      id: 'ordinary-fresh-item', type: 'project', operation: 'upsert',
+      data: freshProject as RetryQueueItem['data'], projectId: freshProject.id,
+      retryCount: 0, createdAt: Date.now(), sourceUserId: OWNER, operationId: CURRENT_OPERATION,
+    };
+    setMemoryQueue(harness.service, [freshItem]);
+
+    await expect(harness.service.persistNow()).resolves.toBe(true);
+
+    expect(archive).not.toHaveBeenCalled();
+    expect(readLocalMirror().items).toEqual(expect.arrayContaining([expiredItem, freshItem]));
+  });
+
+  it('keeps an expired blackbox mirror row on an ordinary immediate fallback while archival is deferred', async () => {
+    const entry = createBlackBoxEntry('ordinary-expired-blackbox');
+    const expiredItem: RetryQueueItem = {
+      id: 'ordinary-expired-blackbox-item', type: 'blackbox', operation: 'upsert',
+      data: entry as RetryQueueItem['data'], projectId: 'project-1',
+      retryCount: 0, createdAt: Date.now() - 25 * 60 * 60 * 1000,
+      sourceUserId: OWNER, operationId: OLD_OPERATION,
+    };
+    writeLocalMirror([expiredItem]);
+    harness = createRetryQueueServiceSpecHarness({
+      clearLocalStorage: false,
+      initDb: openRetryQueueDb,
+      loadFromStorage: async () => undefined,
+    });
+    const archive = vi.spyOn(
+      harness.service as unknown as { persistTerminalRetryEvidence(item: RetryQueueItem, reason: string): Promise<boolean> },
+      'persistTerminalRetryEvidence',
+    ).mockReturnValue(new Promise<boolean>(() => undefined));
+    vi.spyOn(harness.service as unknown as { saveToIdb(db: IDBDatabase): Promise<boolean> }, 'saveToIdb')
+      .mockResolvedValue(false);
+    const freshProject = createProject('ordinary-fresh-blackbox-project');
+    const freshItem: RetryQueueItem = {
+      id: 'ordinary-fresh-blackbox-item', type: 'project', operation: 'upsert',
+      data: freshProject as RetryQueueItem['data'], projectId: freshProject.id,
+      retryCount: 0, createdAt: Date.now(), sourceUserId: OWNER, operationId: CURRENT_OPERATION,
+    };
+    setMemoryQueue(harness.service, [freshItem]);
+
+    await expect(harness.service.persistNow()).resolves.toBe(true);
+
+    expect(archive).not.toHaveBeenCalled();
+    expect(readLocalMirror().items).toEqual(expect.arrayContaining([expiredItem, freshItem]));
+  });
+  it('accepts a legitimate no-IDB refresh when the mirror equals the observed preimage', async () => {
+    const task = createTask('no-idb-refresh');
+    const oldItem = createItem(task.id, OLD_OPERATION, '2020-01-01T00:00:00.000Z', 'no-idb-refresh-item');
+    oldItem.createdAt = Date.now();
+    writeLocalMirror([oldItem]);
+    harness = createRetryQueueServiceSpecHarness({
+      clearLocalStorage: false,
+      initDb: async () => null,
+      useRealLoadFromStorage: true,
+    });
+    await vi.waitFor(() => expect(harness!.service.getItems()).toHaveLength(1));
+    const currentItem = createItem(task.id, CURRENT_OPERATION, new Date().toISOString(), 'no-idb-refresh-item');
+    setMemoryQueue(harness.service, [currentItem]);
+
+    await expect(harness.service.persistNow()).resolves.toBe(true);
+    expect(readLocalMirror().items[0]?.operationId).toBe(CURRENT_OPERATION);
+  });
+
+  it('rejects a no-IDB refresh when the mirror drifted away from the observed preimage', async () => {
+    const task = createTask('no-idb-drift');
+    const oldItem = createItem(task.id, OLD_OPERATION, '2020-01-01T00:00:00.000Z', 'no-idb-drift-item');
+    oldItem.createdAt = Date.now();
+    writeLocalMirror([oldItem]);
+    harness = createRetryQueueServiceSpecHarness({
+      clearLocalStorage: false,
+      initDb: async () => null,
+      useRealLoadFromStorage: true,
+    });
+    await vi.waitFor(() => expect(harness!.service.getItems()).toHaveLength(1));
+    const driftedItem = createItem(task.id, '33333333-3333-4333-8333-333333333333', '2026-12-15T00:00:00.000Z', 'no-idb-drift-item');
+    writeLocalMirror([driftedItem]);
+    const currentItem = createItem(task.id, CURRENT_OPERATION, new Date().toISOString(), 'no-idb-drift-item');
+    setMemoryQueue(harness.service, [currentItem]);
+
+    await expect(harness.service.persistNow()).resolves.toBe(false);
+    expect(readLocalMirror().items[0]?.operationId).toBe('33333333-3333-4333-8333-333333333333');
+  });
+  it('fails closed on same-operation payload drift in the localStorage-only world', async () => {
+    const task = createTask('no-idb-same-op-drift');
+    const oldItem = createItem(task.id, OLD_OPERATION, new Date().toISOString(), 'no-idb-same-op-queue');
+    writeLocalMirror([oldItem]);
+    harness = createRetryQueueServiceSpecHarness({
+      clearLocalStorage: false,
+      initDb: async () => null,
+      useRealLoadFromStorage: true,
+    });
+    await vi.waitFor(() => expect(harness!.service.getItems()).toHaveLength(1));
+    const driftedItem = createItem(task.id, OLD_OPERATION, new Date().toISOString(), 'no-idb-same-op-queue');
+    driftedItem.data = { ...driftedItem.data, content: 'divergent payload' } as RetryQueueItem['data'];
+    setMemoryQueue(harness.service, [driftedItem]);
+
+    await expect(harness.service.persistNow()).resolves.toBe(false);
+    expect(harness.loggerCategory.warn).toHaveBeenCalledWith(
+      'RetryQueue localStorage merge detected a concurrent queue identity; keeping original evidence',
+      expect.objectContaining({ code: 'retry-queue-storage-identity-conflict' }),
+    );
+    expect(readLocalMirror().items[0]).toEqual(oldItem);
+  });
+
+  it('does not reuse a mirror preimage observed before a later IDB load', async () => {
+    const task = createTask('stale-preimage');
+    const oldItem = createItem(task.id, OLD_OPERATION, new Date().toISOString(), 'stale-preimage-queue');
+    writeLocalMirror([oldItem]);
+    let dbAvailable = false;
+    harness = createRetryQueueServiceSpecHarness({
+      clearLocalStorage: false,
+      initDb: async () => (dbAvailable ? openRetryQueueDb() : null),
+      useRealLoadFromStorage: true,
+    });
+    await vi.waitFor(() => expect(harness!.service.getItems()).toHaveLength(1));
+
+    dbAvailable = true;
+    await (harness.service as unknown as { loadFromStorage(): Promise<void> }).loadFromStorage();
+    expect(harness.service.getItems()).toHaveLength(0);
+    writeLocalMirror([oldItem]);
+    setMemoryQueue(harness.service, [createItem(task.id, CURRENT_OPERATION, new Date().toISOString(), 'stale-preimage-queue')]);
+    vi.spyOn(harness.service as unknown as { saveToIdb(db: IDBDatabase): Promise<boolean> }, 'saveToIdb')
+      .mockResolvedValue(false);
+
+    await expect(harness.service.persistNow()).resolves.toBe(false);
+    expect(readLocalMirror().items[0]?.operationId).toBe(OLD_OPERATION);
+  });
+
+  it('rejects a stored row whose payload drifted while keeping the observed operation id', async () => {
+    const task = createTask('stored-payload-drift');
+    const oldItem = createItem(task.id, OLD_OPERATION, new Date().toISOString(), 'stored-payload-drift-queue');
+    writeLocalMirror([oldItem]);
+    harness = createRetryQueueServiceSpecHarness({
+      clearLocalStorage: false,
+      initDb: async () => null,
+      useRealLoadFromStorage: true,
+    });
+    await vi.waitFor(() => expect(harness!.service.getItems()).toHaveLength(1));
+    const mutatedMirrorItem = createItem(task.id, OLD_OPERATION, new Date().toISOString(), 'stored-payload-drift-queue');
+    mutatedMirrorItem.data = { ...mutatedMirrorItem.data, content: 'externally mutated payload' } as RetryQueueItem['data'];
+    writeLocalMirror([mutatedMirrorItem]);
+    setMemoryQueue(harness.service, [createItem(task.id, CURRENT_OPERATION, new Date().toISOString(), 'stored-payload-drift-queue')]);
+
+    await expect(harness.service.persistNow()).resolves.toBe(false);
+    expect(readLocalMirror().items[0]?.data).toEqual(expect.objectContaining({ content: 'externally mutated payload' }));
+  });
   it('does not treat same queue id alone as proof when this writer has no expected predecessor', async () => {
     const task = createTask('same-id-without-predecessor');
     const oldItem = createItem(task.id, OLD_OPERATION, '2026-12-14T00:00:00.000Z', 'same-queue-id');

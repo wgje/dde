@@ -449,7 +449,7 @@ class NanoflowWidgetReceiver : AppWidgetProvider() {
       appWidgetManager: AppWidgetManager,
       repository: NanoflowWidgetRepository,
       appWidgetId: Int,
-      partialUpdate: Boolean = false,
+      partialUpdate: Boolean = false, store: NanoflowWidgetStore = NanoflowWidgetStore(context),
       authoritativeTicket: NanoflowWidgetAuthoritativeRefreshTicket? = null,
       commitIfCurrent: ((() -> Unit) -> Boolean) = ::nanoflowWidgetCommitUnconditionally,
       afterApply: () -> Unit = ::nanoflowWidgetNoop,
@@ -459,7 +459,7 @@ class NanoflowWidgetReceiver : AppWidgetProvider() {
       } else {
         repository.buildAuthoritativeRenderModel(appWidgetId, authoritativeTicket) ?: return false
       }
-      val store = NanoflowWidgetStore(context); val diagnosticBinding = runCatching { store.readBinding() }.getOrNull()
+      val diagnosticBinding = runCatching { store.readBinding() }.getOrNull()
       val showReplayDiagnostics = NanoflowWidgetReplayEvidenceVisibilityIndex.read(context, diagnosticBinding)
       NanoflowWidgetReplayEvidenceVisibilityIndex.refreshAsync(context, diagnosticBinding) { NanoflowWidgetRefreshWorker.enqueue(context, "evidence-visibility") }
       runCatching { NanoflowWidgetReplayEvidenceShareExporter.cleanupStale(context) }

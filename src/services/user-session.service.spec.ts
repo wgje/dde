@@ -15,7 +15,8 @@ import { ProjectStateService } from './project-state.service';
 import { ChangeTrackerService } from './change-tracker.service';
 import { ActionQueueService } from './action-queue.service';
 import { ConflictStorageService } from './conflict-storage.service';
-import { RetryQueueService } from '../app/core/services/sync/retry-queue.service';
+import { RetryQueueService, type RetryQueueItem } from '../app/core/services/sync/retry-queue.service';
+import { createRetryQueueServiceSpecHarness } from '../app/core/services/sync/retry-queue-service.spec-fixture';
 import { AUTH_CONFIG } from '../config/auth.config';
 import { Project, Task } from '../models';
 import { markTaskContentMissingFromSource } from '../utils/task-content-guard';
@@ -71,7 +72,7 @@ const mockLoggerCategory = {
 
 type MockSyncCoordinatorCore = {
   teardownRealtimeSubscription: Mock<() => void>;
-  clearOfflineCache: Mock<() => void>;
+  clearOfflineCache: Mock<() => Promise<void>>;
   clearOfflineSnapshot: Mock<(ownerUserId?: string | null) => void>;
   loadOfflineSnapshot: Mock<(options?: { allowOwnerHint?: boolean }) => Project[] | null>;
   loadStartupOfflineSnapshot: Mock<(options?: {
@@ -280,7 +281,7 @@ describe('UserSessionService', () => {
 
     const syncCoordinatorCore: MockSyncCoordinatorCore = {
       teardownRealtimeSubscription: vi.fn(),
-      clearOfflineCache: vi.fn(),
+      clearOfflineCache: vi.fn().mockResolvedValue(undefined),
       clearOfflineSnapshot: vi.fn(),
       loadOfflineSnapshot: vi.fn(() => null),
       loadStartupOfflineSnapshot: vi.fn().mockResolvedValue({
@@ -509,8 +510,8 @@ describe('UserSessionService', () => {
 
   registerUserSessionSwitchActiveProjectSpecs(getUserSessionSpecContext);
   describe('clearLocalData', () => {
-    it('清除内存态数据', () => {
-      service.clearLocalData();
+    it('清除内存态数据', async () => {
+      await service.clearLocalData();
 
       expect(mockProjectState['clearData']).toHaveBeenCalled();
       expect(mockUndoService['clearHistory']).toHaveBeenCalled();
@@ -626,6 +627,100 @@ describe('UserSessionService', () => {
       expect(mockProjectState['clearData']).toHaveBeenCalled();
       expect(mockUndoService['clearHistory']).toHaveBeenCalled();
       expect(mockDockSnapshotPersistence['discardPendingPersist']).toHaveBeenCalled();
+    });
+
+    it('等待 RetryQueue.clear 完成后才关闭连接并删除 IndexedDB', async () => {
+      let resolveClear!: () => void;
+      let clearCompleted = false;
+      const retryClearSpy = mockRetryQueue['clear'] as ReturnType<typeof vi.fn>;
+      const retryCloseSpy = mockRetryQueue['closeStorageConnections'] as ReturnType<typeof vi.fn>;
+      retryClearSpy.mockImplementationOnce(() => new Promise<void>((resolve) => {
+        resolveClear = () => {
+          clearCompleted = true;
+          resolve();
+        };
+      }));
+      retryCloseSpy.mockImplementationOnce(async () => {
+        expect(clearCompleted).toBe(true);
+      });
+      const clearIndexedDBSpy = (service as unknown as {
+        clearIndexedDB: ReturnType<typeof vi.fn>;
+      }).clearIndexedDB;
+
+      const wipePromise = service.clearAllLocalData();
+      await vi.waitFor(() => expect(retryClearSpy).toHaveBeenCalledTimes(1));
+
+      expect(retryCloseSpy).not.toHaveBeenCalled();
+      expect(clearIndexedDBSpy).not.toHaveBeenCalledWith('nanoflow-retry-queue');
+
+      resolveClear();
+      await wipePromise;
+
+      expect(clearCompleted).toBe(true);
+      expect(retryCloseSpy).toHaveBeenCalledTimes(1);
+      expect(clearIndexedDBSpy).toHaveBeenCalledWith('nanoflow-retry-queue');
+    });
+
+    it('RetryQueue.clear 持久化失败时拒绝 full wipe，保留证据且不关闭或删除存储', async () => {
+      const retryHarness = createRetryQueueServiceSpecHarness({
+        clearLocalStorage: false,
+        useRealLoadFromStorage: true,
+      });
+      const retryService = retryHarness.service as unknown as {
+        queue: RetryQueueItem[];
+        locallyRemovedRetryItemIds: Set<string>;
+        persistNow: () => Promise<boolean>;
+      };
+      await retryHarness.storageInitializationPromise;
+      const row: RetryQueueItem = {
+        id: crypto.randomUUID(),
+        operationId: crypto.randomUUID(),
+        type: 'task',
+        operation: 'upsert',
+        writeIntent: 'task_full_upsert',
+        data: createTask({ id: crypto.randomUUID(), updatedAt: new Date().toISOString() }),
+        sourceUserId: 'test-user',
+        projectId: 'project-a',
+        retryCount: 0,
+        createdAt: Date.now(),
+      };
+      retryService.queue = [row];
+      vi.spyOn(retryService, 'persistNow').mockResolvedValueOnce(false);
+      const clearOfflineCacheSpy = mockSyncCoordinator['clearOfflineCache'] as ReturnType<typeof vi.fn>;
+      const retryCloseSpy = mockRetryQueue['closeStorageConnections'] as ReturnType<typeof vi.fn>;
+      const conflictCloseSpy = mockConflictStorage['closeStorageConnections'] as ReturnType<typeof vi.fn>;
+      const clearIndexedDBSpy = (service as unknown as {
+        clearIndexedDB: ReturnType<typeof vi.fn>;
+      }).clearIndexedDB;
+      const evidenceKey = 'nanoflow.offline-cache-v2.user-evidence';
+      const evidenceValue = '{"projects":[{"id":"evidence"}]}';
+      localStorage.setItem(evidenceKey, evidenceValue);
+      clearOfflineCacheSpy.mockImplementationOnce(() => retryHarness.service.clear());
+
+      try {
+        const caught = await service.clearAllLocalData().catch((error: unknown) => error);
+
+        expect(caught).toBeInstanceOf(Error);
+        expect(caught).toMatchObject({
+          name: 'RetryQueueClearPersistenceError',
+          code: 'RETRY_QUEUE_CLEAR_PERSISTENCE_FAILED',
+          ownerUserId: 'test-user',
+          removedCount: 1,
+        });
+        expect(clearOfflineCacheSpy).toHaveBeenCalledTimes(1);
+        expect(mockActionQueue['clearQueueForFullWipe']).not.toHaveBeenCalled();
+        expect(mockActionQueue['clearDeadLetterQueue']).not.toHaveBeenCalled();
+        expect(retryCloseSpy).not.toHaveBeenCalled();
+        expect(conflictCloseSpy).not.toHaveBeenCalled();
+        expect(clearIndexedDBSpy).not.toHaveBeenCalled();
+        expect(mockConflictStorage['clearAllFallbackStorage']).not.toHaveBeenCalled();
+        expect(mockLoggerCategory.info).not.toHaveBeenCalledWith('本地数据清理完成');
+        expect(localStorage.getItem(evidenceKey)).toBe(evidenceValue);
+        expect(retryService.queue.map(item => item.id)).toEqual([row.id]);
+        expect(retryService.locallyRemovedRetryItemIds.size).toBe(0);
+      } finally {
+        await retryHarness.teardown();
+      }
     });
 
     it('late Layer-1 cleanup preserves a newer canonical credential bundle', async () => {

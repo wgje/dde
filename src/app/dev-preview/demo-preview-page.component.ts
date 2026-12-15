@@ -6,7 +6,7 @@ import { DemoTextFiltersPreviewComponent } from './demo-text-filters-preview.com
 import { DemoTextLayoutPreviewComponent } from './demo-text-layout-preview.component';
 import { DemoQueueRestorePreviewComponent } from './demo-queue-restore-preview.component';
 import { DemoTaskArchivePreviewComponent } from './demo-task-archive-preview.component';
-import { ChangeDetectionStrategy, Component, afterNextRender, computed, input } from '@angular/core';
+import { ChangeDetectionStrategy, Component, afterNextRender, computed, inject, input } from '@angular/core';
 import { DemoDesktopDockPreviewComponent } from './demo-desktop-dock-preview.component';
 import { DemoTaskTreePreviewComponent } from './demo-task-tree-preview.component';
 import { DemoFlowControlsPreviewComponent } from './demo-flow-controls-preview.component';
@@ -27,6 +27,7 @@ import { DemoTaskPreviewComponent } from './demo-task-preview.component';
 import { DemoPreviewSurfacesComponent } from './demo-preview-surfaces.component';
 import { DemoStartupHintOverlayPreviewComponent } from './demo-startup-hint-overlay-preview.component';
 import { resolveDemoPreviewScenario } from './demo-preview-registry';
+import { BootStageService } from '../../services/boot-stage.service';
 
 /** Deliberately does not inject workspace/auth/sync/persistence services. */
 @Component({
@@ -82,7 +83,14 @@ export class DemoPreviewPageComponent {
   readonly widget = input('');
   readonly state = input('');
   readonly scenario = computed(() => resolveDemoPreviewScenario(this.widget(), this.state()));
+  private readonly bootStage = inject(BootStageService);
   constructor() {
-    afterNextRender(() => { document.getElementById('initial-loader')?.remove(); });
+    afterNextRender(() => {
+      document.getElementById('initial-loader')?.remove();
+      // The shared loader watchdog only dismisses on a boot-stage handoff/ready
+      // event; without it the dev-preview page is force-navigated after 25s.
+      this.bootStage.markWorkspaceHandoffReady();
+      this.bootStage.markApplicationReady();
+    });
   }
 }
