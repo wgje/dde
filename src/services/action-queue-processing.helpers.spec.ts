@@ -36,7 +36,6 @@ describe('action-queue-processing.helpers', () => {
     expect(getQueuedActionSkipDecision({
       action,
       currentPendingActions: [],
-      processQueueSnapshot: [action],
       failedCreateEntities: new Set(),
     })).toEqual({
       shouldSkip: true,
@@ -51,7 +50,6 @@ describe('action-queue-processing.helpers', () => {
     expect(getQueuedActionSkipDecision({
       action,
       currentPendingActions: [action],
-      processQueueSnapshot: [action],
       failedCreateEntities: new Set(['project:project-1']),
     })).toEqual({
       shouldSkip: true,
@@ -60,18 +58,31 @@ describe('action-queue-processing.helpers', () => {
     });
   });
 
-  it('同实体 create 仍在处理快照中时跳过非 create 操作', () => {
+  it('同实体 create 仍在当前 pending 队列时跳过非 create 操作', () => {
     const createAction = queuedAction({ id: 'create-project', type: 'create' });
     const updateAction = queuedAction({ id: 'update-project', type: 'update' });
 
     expect(getQueuedActionSkipDecision({
       action: updateAction,
-      currentPendingActions: [updateAction],
-      processQueueSnapshot: [createAction, updateAction],
+      currentPendingActions: [createAction, updateAction],
       failedCreateEntities: new Set(),
     })).toEqual({
       shouldSkip: true,
       reason: 'pending-create',
+      entityKey: 'project:project-1',
+    });
+  });
+
+  it('同实体 create 已从 pending 收口后不再阻塞后续操作', () => {
+    const updateAction = queuedAction({ id: 'update-project', type: 'update' });
+
+    expect(getQueuedActionSkipDecision({
+      action: updateAction,
+      currentPendingActions: [updateAction],
+      failedCreateEntities: new Set(),
+    })).toEqual({
+      shouldSkip: false,
+      reason: null,
       entityKey: 'project:project-1',
     });
   });
@@ -82,7 +93,6 @@ describe('action-queue-processing.helpers', () => {
     expect(getQueuedActionSkipDecision({
       action,
       currentPendingActions: [action],
-      processQueueSnapshot: [action],
       failedCreateEntities: new Set(['project:project-1']),
     })).toEqual({
       shouldSkip: false,
@@ -97,7 +107,6 @@ describe('action-queue-processing.helpers', () => {
     expect(getQueuedActionSkipDecision({
       action,
       currentPendingActions: [action],
-      processQueueSnapshot: [action],
       failedCreateEntities: new Set(),
     })).toEqual({
       shouldSkip: true,
@@ -106,3 +115,4 @@ describe('action-queue-processing.helpers', () => {
     });
   });
 });
+

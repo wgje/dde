@@ -4,10 +4,24 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import http from 'node:http';
+import net from 'node:net';
 
 const tokenKeys = ['CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_OAUTH_CLIENT_SECRET', 'SUPABASE_METRICS_SECRET', 'SUPABASE_SECRET_KEY', 'SUPABASE_ACCESS_TOKEN', 'SUPABASE_SERVICE_ROLE_KEY'];
 const processes: Array<{ child: ReturnType<typeof spawn>; tempRoot: string }> = [];
-const port = 46400 + Math.floor(Math.random() * 400);
+const SERVER_TEST_TIMEOUT_MS = 10_000;
+let port = 0;
+
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const address = probe.address();
+      const resolvedPort = typeof address === 'object' && address !== null ? address.port : 0;
+      probe.close(() => resolve(resolvedPort));
+    });
+  });
+}
 
 function get(pathname: string): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> {
   return new Promise((resolve, reject) => {
@@ -23,6 +37,7 @@ function get(pathname: string): Promise<{ status: number; headers: http.Incoming
 
 async function start(): Promise<void> {
   const tempRoot = mkdtempSync(join(tmpdir(), 'nanoflow-c249-quota-spec-'));
+  port = await freePort();
   const env: NodeJS.ProcessEnv = { ...process.env, QUOTA_MONITOR_DATA_DIR: tempRoot, QUOTA_MONITOR_PORT: String(port), QUOTA_MONITOR_AUTOCOLLECT: '0' };
   for (const key of tokenKeys) delete env[key];
   const child = spawn(process.execPath, ['scripts/quota-monitor.cjs'], { cwd: process.cwd(), env, stdio: 'ignore', windowsHide: true });
@@ -35,7 +50,7 @@ async function start(): Promise<void> {
 
 afterEach(() => {
   for (const { child, tempRoot } of processes.splice(0)) {
-    if (!child.killed) child.kill();
+    if (!child.killed && child.exitCode === null) child.kill();
     rmSync(tempRoot, { recursive: true, force: true });
   }
 });
@@ -52,5 +67,6 @@ describe('quota-monitor local safe read contract', () => {
     }
     expect((await get('/api/oauth-apps')).body).toMatch(/"cloudflare":false/);
     expect((await get('/api/oauth-apps')).body).toMatch(/"supabase":false/);
-  });
+  }, SERVER_TEST_TIMEOUT_MS);
 });
+

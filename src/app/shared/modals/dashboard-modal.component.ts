@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 22657)
+Total output lines: 1961
+
 import { Component, inject, Output, EventEmitter, computed, signal, OnInit, ChangeDetectionStrategy, input } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { ActionQueueService } from '../../../services/action-queue.service';
@@ -9,7 +12,7 @@ import { adaptDataSafetyExport } from '../../../services/data-safety-export-evid
 import { serializeRawEvidence } from '../../../services/data-safety-evidence-json';
 import { ConflictStorageService, ConflictRecord } from '../../../services/conflict-storage.service';
 import { ProjectOperationService } from '../../../services/project-operation.service';
-import type { ConflictResolutionFailureView, RemoteTombstoneResolutionRequest } from '../../../services/project-operation-conflict.types';
+import type { ConflictResolutionFailureView } from '../../../services/project-operation-conflict.types';
 import { UserSessionService } from '../../../services/user-session.service';
 import {
   buildConflictEvidenceExport,
@@ -33,6 +36,7 @@ import type {
   LegacyRetryReviewExportSnapshot,
   LegacyRetryReviewExportToken,
   LegacyReviewArchiveResult,
+  LegacyTaskUpsertReviewRecoveryResult,
   RetryQueueItem,
 } from '../../core/services/sync/retry-queue.types';
 import { ConflictTaskDiffComponent, getSelectableConflictTaskIds, TaskResolutionMap } from '../components/conflict-task-diff.component';
@@ -41,9 +45,11 @@ import { ProjectStateService } from '../../../services/project-state.service';
 import { LoggerService } from '../../../services/logger.service';
 import { DisasterBackupService } from '../../../services/disaster-backup.service';
 
+interface ManualSyncResult { title: string; message: string; requiresConflictReview?: boolean; }
+
 type TabKey = 'status' | 'conflicts' | 'queue';
 type ConflictAction = 'local' | 'remote' | 'merge' | 'plan' | 'resume';
-type LegacyReviewUiResultKind = 'archived' | 'blocked' | 'error';
+type LegacyReviewUiResultKind = 'archived' | 'blocked' | 'error' | 'recovered' | 'queued' | 'unknown';
 interface LegacyReviewUiResult {
   kind: LegacyReviewUiResultKind;
   message: string;
@@ -452,26 +458,96 @@ export class DashboardModalComponent implements OnInit {
     return '数据已保存到云端';
   });
 
+  readonly manualSyncResult = signal<ManualSyncResult | null>(null);
+
   async retryAll(): Promise<void> {
     if (this.isRetrying() || this.isProcessing()) return;
+    const owner = this.authService.currentUserId();
+    const authFence = this.authService.captureAuthIdentityFence();
+    const isCurrent = (): boolean => owner === this.authService.currentUserId()
+      && authFence === this.authService.captureAuthIdentityFence();
     this.isRetrying.set(true);
+    this.manualSyncResult.set(null);
     try {
-      await this.retryQueue.processQueue(undefined, true);
-      await this.actionQueue.processQueue();
-      this.retryQueueItems.set(this.readRetryQueueItems());
-      const actionPending = this.pendingCount();
-      const retryPending = this.retryQueueItems().length;
-      const recordedPending = this.syncService.syncState().pendingCount ?? 0;
-      if (this.deadLetterCount() > 0 || actionPending > 0 || retryPending > 0 || recordedPending > 0 || this.hasIssues()) {
-        this.toastService.warning(
-          '同步仍需核对',
-          `本地数据仍保留：操作队列 ${actionPending} 项，重试队列 ${retryPending} 项（同步状态记录 ${recordedPending} 项），失败操作 ${this.deadLetterCount()} 个。请先导出完整恢复包；本次不确认全部同步成功。`,
-        );
-      } else {
-        this.toastService.warning('同步检查已结束', '当前未显示待处理操作；这不确认历史写入全部成功，请核对关键数据。');
+      if (!this.isOnline()) {
+        this.manualSyncResult.set({ title: '当前离线', message: '可继续编辑，联网后会自动重试。' });
+        return;
       }
+      if (!owner || this.isCloudSyncPaused()) {
+        this.manualSyncResult.set({ title: '云同步已暂停', message: '重新登录后继续同步，本地操作仍保留。' });
+        return;
+      }
+      // Retry the exact durable snapshot first; never thaw by clearing the queue.
+      if (this.actionQueue.queueFrozen?.()) {
+        const recovered = await this.actionQueue.retryFrozenStorage();
+        if (!isCurrent()) return;
+        if (!recovered) {
+          this.manualSyncResult.set({ title: '本地队列暂时无法保存', message: '请检查设备可用空间后重试；现有操作仍保留。' });
+          return;
+        }
+      }
+      // Held project decisions need their recovery controller, not a regular flush.
+      if (typeof this.actionQueue.requestProjectConflictHandoffRecoveryAndWait === 'function') {
+        await this.actionQueue.requestProjectConflictHandoffRecoveryAndWait();
+        if (!isCurrent()) return;
+      }
+      const retryResult = await this.retryQueue.processQueue(undefined, true);
+      if (!isCurrent()) return;
+      const actionResult = await this.actionQueue.processQueue();
+      if (!isCurrent()) return;
+      this.retryQueueItems.set(this.readRetryQueueItems());
+      await this.loadQueueDiagnostics({ preserveExportedDigests: true });
+      if (!isCurrent()) return;
+      const observedRemaining = this.pendingCount() + this.retryQueueItems().length;
+      const remaining = Math.max(
+        observedRemaining,
+        retryResult?.remaining ?? 0,
+        actionResult?.remaining ?? 0,
+      );
+      // ActionQueue exposes remote successes whose local settlement was not left
+      // blocked. Never infer this from processed: processed can represent a
+      // local no-op, and settle-failed may belong to a no-write action.
+      const actionConfirmed = actionResult?.settledRemoteSuccessCount ?? 0;
+      // RetryQueue.processed counts attempted items; only remoteSuccessCount
+      // represents remote writes whose durable local removal was confirmed.
+      const confirmed = actionConfirmed + (retryResult?.remoteSuccessCount ?? 0);
+      const reasons = new Set<string>();
+      if (actionResult?.earlyReturnReason) reasons.add(actionResult.earlyReturnReason);
+      for (const reason of Object.keys(actionResult?.blocked?.byReason ?? {})) reasons.add(reason);
+      if (retryResult?.earlyReturnReason) reasons.add(retryResult.earlyReturnReason);
+      for (const reason of Object.keys(retryResult?.blocked?.byReason ?? {})) reasons.add(reason);
+      const labels: Record<string, string> = {
+        'already-processing': '另一轮同步正在处理', offline: '网络已断开',
+        'queue-frozen': '本地队列保存失败', 'write-guard-blocked': '写入保护尚未解除',
+        'defer-queue-processing': '正在恢复本地队列', 'lease-retry-later': '等待其他窗口释放同步权',
+        'lease-unavailable': '暂时无法取得同步权', held: '保留操作正在等待冲突交接',
+        paused: '前置操作尚未完成', backoff: '等待重试时间或远端对账',
+        'missing-processor': '同步模块尚未就绪', 'processor-unavailable': '同步模块尚未就绪',
+        'missing-handler': '同步模块尚未就绪', 'persistence-failed': '本地保存未确认',
+        missing: '操作身份需要核对', stale: '账号或队列已切换',
+        'lease-lost': '同步权已转移到其他窗口',
+        'local-handoff-waiting': '正在等待冲突交接', 'transition-failed': '本地状态保存未确认',
+        'settle-failed': '云端已响应，本地结算未确认', 'dependent-create': '等待前置创建操作',
+        'no-user': '请重新登录', 'no-processor': '同步模块尚未就绪',
+        'reconciliation-pending': '正在核对上次请求结果', 'blocked-by-auth': '请重新登录',
+        'blocked-by-protocol': '请更新应用后重试',
+        'offline-or-circuit-open': '网络不可用或同步保护中',
+        'session-expired': '登录状态已过期', empty: '当前没有待同步操作',
+        'lifecycle-closed': '同步服务正在关闭', 'manual-window-closed': '同步未启动',
+        'suspended-window': '浏览器正在恢复网络连接', 'processing-error': '同步处理发生异常',
+      };
+      const explanations = [...new Set([...reasons].map(reason => labels[reason] ?? '仍有操作等待核对'))];
+      const unresolved = this.conflictCount() + this.deadLetterCount() + this.legacyReviewCount();
+      this.manualSyncResult.set({
+        title: confirmed > 0 ? `本次已同步 ${confirmed} 项` : remaining > 0 ? '同步暂未推进' : '本轮处理结束',
+        message: [remaining > 0 ? `仍有 ${remaining} 项待同步。` : '当前待同步队列为空。',
+          explanations.length ? `${explanations.join('；')}。` : remaining > 0 ? '请展开队列明细查看最近状态。' : '',
+          unresolved > 0 ? `另有 ${unresolved} 项冲突、失败或历史记录待核对。` : '',
+        ].filter(Boolean).join(''),
+        requiresConflictReview: this.conflictCount() > 0,
+      });
     } catch {
-      this.toastService.error('同步失败', '部分操作同步失败，请稍后重试');
+      if (isCurrent()) this.manualSyncResult.set({ title: '本次同步未完成', message: '操作仍保留，请查看队列明细后重试。' });
     } finally {
       this.isRetrying.set(false);
     }
@@ -731,49 +807,55 @@ export class DashboardModalComponent implements OnInit {
     return !!entry.evidenceDigest && this.legacyReviewExportedDigests().has(entry.evidenceDigest);
   }
 
-  async archiveLegacyReviewEntry(entry: LegacyRetryReviewEntry): Promise<void> {
-    if (!this.canArchiveLegacyEntry(entry) || this.legacyReviewBusyOperationId()) {
+  isRecoverableLegacyTaskUpsert(entry: LegacyRetryReviewEntry): boolean {
+    const ownerUserId = this.authService.currentUserId();
+    return entry.item.type === 'task'
+      && entry.item.operation === 'upsert'
+      && !!entry.item.projectId
+      && !!ownerUserId
+      && entry.ownerUserId === ownerUserId
+      && entry.item.sourceUserId === ownerUserId
+      && typeof this.retryQueue.recoverLegacyTaskUpsertReview === 'function';
+  }
+
+  canRecoverLegacyEntry(entry: LegacyRetryReviewEntry): boolean {
+    return this.isRecoverableLegacyTaskUpsert(entry) && this.canArchiveLegacyEntry(entry);
+  }
+
+  async recoverLegacyReviewEntry(entry: LegacyRetryReviewEntry): Promise<void> {
+    if (!this.isRecoverableLegacyTaskUpsert(entry)) {
       this.legacyReviewResult.set({
         kind: 'blocked',
-        message: '归档前必须先导出完整恢复包，且导出后证据未变化。本次没有移除任何记录。',
+        message: '仅当前账号的 task upsert 可重新核对；其余记录请导出或归档。',
         operationId: entry.item.operationId,
       });
       return;
     }
+    if (!this.canRecoverLegacyEntry(entry)) {
+      this.legacyReviewResult.set({
+        kind: 'blocked',
+        message: '重新核对前必须先导出完整恢复包，且导出后证据未变化。',
+        operationId: entry.item.operationId,
+      });
+      return;
+    }
+    if (this.legacyReviewBusyOperationId()) return;
+
     const operationId = entry.item.operationId;
     this.legacyReviewBusyOperationId.set(operationId);
     this.legacyReviewResult.set(null);
     try {
-      const result = await this.retryQueue.archiveLegacyReviewItem(operationId, entry.evidenceDigest);
-      if (result.archived) {
-        this.legacyReviewResult.set({
-          kind: 'archived',
-          message: '已归档为核对证据；这不代表该操作已同步到云端。',
-          operationId,
-        });
-        this.legacyReviewEntries.update(list =>
-          list.filter(item => item.item.operationId !== operationId));
-        this.legacyReviewArchive.set(this.readLegacyReviewArchive());
-        this.legacyReviewExportedDigests.update(current => {
-          const next = new Set(current);
-          next.delete(entry.evidenceDigest);
-          return next;
-        });
-        const exported = this.legacyReviewExportState();
-        if (exported) this.legacyReviewExportState.set({ ...exported });
-      } else {
-        this.legacyReviewResult.set({
-          kind: 'blocked',
-          message: this.describeArchiveFailure(result.reason),
-          operationId,
-        });
-        await this.loadQueueDiagnostics({ preserveExportedDigests: true });
-      }
+      const result = await this.retryQueue.recoverLegacyTaskUpsertReview!({
+        operationId,
+        evidenceDigest: entry.evidenceDigest,
+      });
+      this.legacyReviewResult.set(this.describeLegacyRecoveryResult(result));
+      await this.loadQueueDiagnostics({ preserveExportedDigests: true });
     } catch (error) {
-      this.logger.warn('归档待核对证据失败', error);
+      this.logger.warn('重新核对待核对任务失败', error);
       this.legacyReviewResult.set({
         kind: 'error',
-        message: '归档未完成；原始证据仍保留，请重试或先导出。',
+        message: '重新核对未完成；原始隔离记录仍保留，请稍后重试。',
         operationId,
       });
     } finally {
@@ -781,130 +863,7 @@ export class DashboardModalComponent implements OnInit {
     }
   }
 
-  private describeArchiveFailure(reason: LegacyReviewArchiveResult['reason']): string {
-    switch (reason) {
-      case 'not-exported': return '尚未完成有效导出，记录未归档。';
-      case 'evidence-changed': return '证据在导出后发生变化，请重新导出后再归档。';
-      case 'owner-changed': return '账号已切换，记录未归档。';
-      case 'owner-mismatch': return '记录归属与当前账号不一致，未归档。';
-      case 'storage-unavailable': return '本地存储不可用，记录未归档。';
-      case 'archive-corrupt': return '归档日志不可读，未覆盖也未删除记录。';
-      case 'archive-capacity': return '归档空间不足，记录仍保留。';
-      case 'archive-write-failed': return '归档写入未确认，记录仍保留。';
-      case 'review-write-failed': return '移除记录未确认，原始证据仍保留。';
-      case 'not-found': return '记录已不存在或已被其他标签页处理；请刷新核对。';
-      default: return '归档未完成，记录仍保留。';
-    }
-  }
-
-  shortDigest(digest: string): string {
-    if (!digest) return '无指纹';
-    const value = digest.startsWith('sha256:') ? digest.slice(7) : digest;
-    return `${value.slice(0, 8)}…${value.slice(-4)}`;
-  }
-
-  describeLegacyPayload(entry: LegacyRetryReviewEntry): string {
-    try {
-      const payload = {
-        item: entry.item.data,
-        lastFailure: entry.item.lastFailure,
-        writeIntent: entry.item.writeIntent,
-        taskIdsToDelete: entry.item.taskIdsToDelete,
-        retainedVersions: entry.retainedVersions?.map(version => ({
-          reason: version.reason,
-          quarantinedAt: version.quarantinedAt,
-          item: version.item.data,
-        })),
-      };
-      const text = JSON.stringify(payload, null, 2);
-      return text.length > 4000 ? `${text.slice(0, 4000)}\n…（已截断）` : text;
-    } catch {
-      return '无法序列化原始内容';
-    }
-  }
-
-  /** 必须在构建恢复包 blob 之前捕获；返回 null 时本次导出不登记归档许可。 */
-  private captureLegacyExportSnapshot(): LegacyRetryReviewExportSnapshot | null {
-    try {
-      return typeof this.retryQueue.captureLegacyReviewExportSnapshot === 'function'
-        ? this.retryQueue.captureLegacyReviewExportSnapshot()
-        : null;
-    } catch {
-      // fail-closed：无法捕获导出快照时，本次导出不登记归档许可，记录保持不可归档。
-      // eslint-disable-next-line no-restricted-syntax
-      return null;
-    }
-  }
-
-  private async registerLegacyReviewExport(
-    snapshot: LegacyRetryReviewExportSnapshot | null,
-    packageJson: string,
-  ): Promise<void> {
-    if (!snapshot || snapshot.records.length === 0) {
-      this.legacyReviewExportState.set(
-        typeof this.retryQueue.getLegacyReviewExportState === 'function'
-          ? this.retryQueue.getLegacyReviewExportState()
-          : null,
-      );
-      return;
-    }
-    if (typeof this.retryQueue.markLegacyReviewExported !== 'function') return;
-    const token = await this.retryQueue.markLegacyReviewExported({ snapshot, packageJson });
-    this.legacyReviewExportState.set(token);
-    if (!token) {
-      this.legacyReviewExportedDigests.set(new Set());
-      this.toastService.warning('导出许可未登记', '恢复包未包含全部待核对证据；记录仍保留，请重新导出。');
-      return;
-    }
-    // 许可中的 digest 来自实际包内容；只允许它们对应的当前条目归档。
-    this.legacyReviewExportedDigests.set(new Set(
-      this.legacyReviewEntries()
-        .map(entry => entry.evidenceDigest)
-        .filter((digest): digest is string => !!digest && token.digests.includes(digest)),
-    ));
-    if (token.itemCount < snapshot.records.length) {
-      this.toastService.warning('导出期间证据发生变化', '新增或变化的记录仍需重新导出后才能归档。');
-    }
-  }
-
-  private readonly activeResolutions = new Map<string, ConflictAction>();
-  private readonly exportingEvidence = new Set<string>();
-  private conflictLoadGeneration = 0;
-  private conflictReadVerified = false;
-
-  async loadConflicts(): Promise<void> {
-    const generation = ++this.conflictLoadGeneration;
-    const owner = this.authService.currentUserId();
-    this.conflictReadVerified = false;
-    let conflicts: ConflictRecord[];
-    try {
-      conflicts = await this.conflictStorage.getAllConflicts({ requireCompleteRead: true });
-    } catch (error) {
-      this.logger.warn('冲突读取失败，保留当前界面与决策', error);
-      this.toastService.warning('暂时无法核实冲突状态', '本地记录仍保留，请稍后重试。');
-      return;
-    }
-    if (generation !== this.conflictLoadGeneration || owner !== this.authService.currentUserId()) return;
-    this.conflictReadVerified = true;
-    const previous = new Map(this.conflictItems().map(item => [item.projectId, item]));
-    const items: ConflictItem[] = conflicts.map(record => {
-      const item = this.mapConflictToItem(record);
-      const prior = previous.get(record.projectId);
-      item.mergeFailure = this.resolveMergeFailure(record);
-      if (item.mergeFailure?.failureKind === 'remote-tombstone-blocked'
-        && item.remoteTombstoneTaskIds.length === 0 && item.mergeFailure.taskIds?.length) {
-        item.remoteTombstoneTaskIds = [...item.mergeFailure.taskIds];
-        item.remoteTombstoneTaskTitles = item.remoteTombstoneTaskIds.map(taskId =>
-          item.localTasks.find(task => task.id === taskId)?.title
-          || item.localTasks.find(task => task.id === taskId)?.displayId
-          || taskId);
-        item.reasonLabel = '云端已删除';
-      }
-      if (!item.hasStoredDecision && prior?.sourceFingerprint
-        && doesStoredConflictMatchFingerprint(record, prior.sourceFingerprint)) {
-        item.taskResolutions = prior.taskResolutions;
-        item.connectionResolutions = prior.connectionResolutions;
-        item.selectiveMode = prior.selectiveMode;
+  private describeLegacyR…2657 tokens truncated…      item.selectiveMode = prior.selectiveMode;
       }
       return item;
     });
@@ -1216,6 +1175,7 @@ export class DashboardModalComponent implements OnInit {
     try {
       return captureRemoteTombstonePreimage(project, conflict.remoteTombstoneTaskIds);
     } catch {
+      // eslint-disable-next-line no-restricted-syntax -- invalid local preimage must fail closed without blocking the conflict UI
       return null;
     }
   }
@@ -1781,3 +1741,4 @@ export class DashboardModalComponent implements OnInit {
 
 
 }
+

@@ -90,7 +90,7 @@ export function registerRetryQueueCapacitySpecs(
     const { service, loggerCategory, setOnline, createTask } = getContext();
     (service as unknown as { maxQueueSize: number }).maxQueueSize = 1;
     setOnline(true);
-    const processQueueSpy = vi.spyOn(service, 'processQueue').mockResolvedValue(undefined);
+    const processQueueSpy = vi.spyOn(service, 'processQueue').mockResolvedValue({ processed: 0, remaining: 0, durationMs: 0, completed: true });
     expect(service.add('task', 'upsert', createTask('soft-limit-warn-1'), 'p-pressure')).toBe(true);
     loggerCategory.warn.mockImplementationOnce(() => {
       throw new Error('warn failed');
@@ -112,7 +112,7 @@ export function registerRetryQueueCapacitySpecs(
     const { service, loggerCategory, setOnline, createTask } = getContext();
     (service as unknown as { maxQueueSize: number }).maxQueueSize = 1;
     setOnline(true);
-    const processQueueSpy = vi.spyOn(service, 'processQueue').mockResolvedValue(undefined);
+    const processQueueSpy = vi.spyOn(service, 'processQueue').mockResolvedValue({ processed: 0, remaining: 0, durationMs: 0, completed: true });
     expect(service.add('task', 'upsert', createTask('pressure-warn-1'), 'p-pressure')).toBe(true);
     expect(service.add('task', 'upsert', createTask('pressure-warn-2'), 'p-pressure')).toBe(true);
     processQueueSpy.mockClear();
@@ -436,3 +436,4 @@ export function registerRetryQueueCapacitySpecs(
     expect(service.length).toBe(5);
   });
 }
+

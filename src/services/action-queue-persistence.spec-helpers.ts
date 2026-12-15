@@ -481,7 +481,15 @@ export function registerActionQueuePersistenceSpecs(context: ActionQueuePersiste
       setNetworkStatus(true);
       const result = await service().processQueue();
 
-      expect(result.processed).toBe(1);
+      expect(result).toMatchObject({
+        processed: 0,
+        failed: 0,
+        movedToDeadLetter: 0,
+        remaining: 1,
+      });
+      expect(result.blocked?.actions).toEqual([
+        expect.objectContaining({ actionId, reason: 'settle-failed' }),
+      ]);
       expect(processor).toHaveBeenCalledTimes(1);
       expect(service().pendingActions()).toEqual([
         expect.objectContaining({
@@ -582,3 +590,4 @@ export function registerActionQueuePersistenceSpecs(context: ActionQueuePersiste
     });
   });
 }
+

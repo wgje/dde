@@ -138,11 +138,28 @@ describe('real sidebar preview', () => {
     } finally { view.destroy(); }
   });
 
+  it('renders the deferred mobile sync placeholder as a flat toolbar row', async () => {
+    const view = await render('mobile');
+    try {
+      const placeholder = view.nativeElement.querySelector('[data-testid="sidebar-sync-summary-placeholder"]') as HTMLElement;
+      expect(placeholder).not.toBeNull();
+      expect(placeholder.textContent).toContain('同步状态');
+      expect(placeholder.closest('[data-testid="sidebar-sync-summary"]')).not.toBeNull();
+      const style = getComputedStyle(placeholder);
+      expect(parseFloat(style.height)).toBeCloseTo(44, 0);
+      expect(style.borderTopWidth).toBe('0px');
+      expect(['transparent', 'rgba(0, 0, 0, 0)']).toContain(style.backgroundColor);
+    } finally { view.destroy(); }
+  });
   it.each(['mobile-sync-review', 'mobile-sync-review-dark'])('mounts real compact sync inside the sidebar for %s', async state => {
     const view = await render(state);
     try {
       const sync = view.nativeElement.querySelector('[data-testid="sync-status-sidebar-summary"]') as HTMLButtonElement;
       expect(sync).not.toBeNull();
+      const style = getComputedStyle(sync);
+      expect(parseFloat(style.height)).toBeCloseTo(44, 0);
+      expect(style.borderTopWidth).toBe('0px');
+      expect(['transparent', 'rgba(0, 0, 0, 0)']).toContain(style.backgroundColor);
       expect(sync.textContent).toContain('3 项待核对');
       expect(sync.closest('[data-testid="sidebar-sync-summary"]')).not.toBeNull();
       expect(sync.closest('[data-testid="sidebar-support-stack"]')).toBeNull();
@@ -193,3 +210,4 @@ describe('real sidebar preview', () => {
     } finally { second.destroy(); }
   });
 });
+

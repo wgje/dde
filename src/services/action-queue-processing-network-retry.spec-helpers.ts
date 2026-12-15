@@ -324,7 +324,7 @@ export function registerActionQueueProcessingNetworkRetrySpecs(
       releaseRemoval();
       const result = await processingPromise;
 
-      expect(result).toEqual({ processed: 0, failed: 1, movedToDeadLetter: 0 });
+      expect(result).toMatchObject({ processed: 0, failed: 1, movedToDeadLetter: 0 });
       expect(localStorage.getItem('nanoflow.action-queue.test-user')).toContain(dependentAction.id);
       // The fence retired before the durable updater executed: preserve its recovery anchor.
       expect(localStorage.getItem('nanoflow.action-queue.test-user')).toContain(createActionId);
@@ -367,3 +367,4 @@ export function registerActionQueueProcessingNetworkRetrySpecs(
     });
   });
 }
+

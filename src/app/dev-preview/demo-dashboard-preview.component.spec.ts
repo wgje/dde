@@ -634,7 +634,7 @@ describe('DemoDashboardPreviewComponent', () => {
     expect(element.querySelector('[data-testid=action-queue-count]')?.textContent).toContain('2');
     expect(element.querySelector('[data-testid=retry-queue-count]')?.textContent).toContain('1');
     expect(element.querySelector('[data-testid=sync-state-count]')?.textContent).toContain('1');
-    expect(element.textContent).toContain('旧版队列项缺少写入意图');
+    expect(element.textContent).toContain('超过自动重试期限');
     const details = element.querySelector('[data-testid=queue-details]') as HTMLDetailsElement;
     details.open = true; fixture.detectChanges();
     expect(element.querySelector('[data-testid=action-queue-details]')).toBeTruthy();
@@ -666,6 +666,36 @@ describe('DemoDashboardPreviewComponent', () => {
     }
   });
 
+  it.each([
+    ['review-recover-unknown', '本次核对结果未知', 2],
+    ['review-recover-settled', '已核对为云端已存在', 1],
+    ['review-recover-replay', '已安全入队等待重试', 1],
+    ['review-recover-mark-failed', '原始隔离记录仍保留', 2],
+  ] as const)('%s runs the real recovery action with isolated state', async (state, expected, remaining) => {
+    const createObjectURL = vi.fn(() => 'blob:preview');
+    vi.stubGlobal('URL', { createObjectURL, revokeObjectURL: vi.fn() });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    try {
+      const fixture = await render(state);
+      const element = fixture.nativeElement as HTMLElement;
+      const recover = element.querySelector('[data-testid=legacy-review-recover]') as HTMLButtonElement;
+      expect(recover.disabled).toBe(true);
+      (element.querySelector('[data-testid=legacy-review-export]') as HTMLButtonElement).click();
+      await fixture.whenStable(); await settleExport(); fixture.detectChanges();
+      expect(recover.disabled).toBe(false);
+      recover.click();
+      await fixture.whenStable(); await settleExport(); fixture.detectChanges();
+      expect(element.textContent).toContain(expected);
+      expect(element.querySelectorAll('[data-testid=legacy-review-item]')).toHaveLength(remaining);
+      if (state === 'review-recover-mark-failed') {
+        expect(element.textContent).toContain('原始隔离记录仍保留');
+      }
+      fixture.destroy();
+    } finally {
+      click.mockRestore(); vi.unstubAllGlobals();
+    }
+  });
+
   it('shows archived evidence without pretending the queue synced', async () => {
     const fixture = await render('review-archived');
     const element = fixture.nativeElement as HTMLElement;
@@ -676,8 +706,9 @@ describe('DemoDashboardPreviewComponent', () => {
       .find(button => button.textContent?.includes('已归档证据'))!.click();
     fixture.detectChanges();
     expect(element.querySelector('[data-testid=legacy-review-archive]')).toBeTruthy();
-    expect(element.textContent).toContain('旧版队列项缺少写入意图');
+    expect(element.textContent).toContain('expired-on-load');
     fixture.destroy();
   });
 
 });
+

@@ -149,6 +149,7 @@ describe('RetryQueueRunnerLifecycleController', () => {
       durationMs: 50,
       processed: 0,
       remaining: 2,
+      earlyReturnReason: 'suspended-window',
     });
     expect(context.options.debug).toHaveBeenCalledTimes(1);
   });
@@ -164,6 +165,7 @@ describe('RetryQueueRunnerLifecycleController', () => {
       durationMs: 50,
       processed: 0,
       remaining: 2,
+      earlyReturnReason: 'processing-error',
     });
     expect(context.options.captureException).toHaveBeenCalledWith(error, {
       tags: { operation: 'retryQueue.processQueueSlice' },
@@ -182,3 +184,4 @@ describe('RetryQueueRunnerLifecycleController', () => {
     expect(context.options.warn).toHaveBeenCalledWith('sync writer lease 释放失败', error);
   });
 });
+

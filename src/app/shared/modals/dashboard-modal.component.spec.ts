@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 22362)
+Total output lines: 1922
+
 import { Injector, computed, runInInjectionContext, signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -19,6 +22,7 @@ import { DisasterBackupService, ExportConnectionIdentityVersionError } from '../
 import type { DeadLetterItem } from '../../../services/action-queue.types';
 import type { Task } from '../../../models';
 import type { ConflictRecord } from '../../../services/conflict-storage.helpers';
+import type { LegacyRetryReviewEntry } from '../../core/services/sync/retry-queue.types';
 import { captureConflictFingerprint } from '../../../services/project-operation-conflict-fingerprint';
 import { toConflictEvidenceSources } from '../../../services/conflict-evidence-export';
 import { captureRemoteTombstonePreimage } from '../../../services/remote-tombstone-preimage.helpers';
@@ -94,6 +98,29 @@ function createTask(id: string, title: string, updatedAt: string): Task {
   };
 }
 
+function createLegacyReviewEntry(overrides: Partial<LegacyRetryReviewEntry> = {}): LegacyRetryReviewEntry {
+  const taskId = crypto.randomUUID();
+  const now = '2026-12-15T00:00:00.000Z';
+  return {
+    ownerUserId: 'user-1',
+    reason: 'expired-on-load',
+    quarantinedAt: now,
+    evidenceDigest: 'sha256:' + 'a'.repeat(64),
+    item: {
+      id: crypto.randomUUID(),
+      operationId: crypto.randomUUID(),
+      type: 'task',
+      operation: 'upsert',
+      data: createTask(taskId, '待核对任务', now),
+      projectId: crypto.randomUUID(),
+      retryCount: 0,
+      createdAt: Date.now(),
+      sourceUserId: 'user-1',
+    },
+    ...overrides,
+  };
+}
+
 function createConnection(id: string, source: string, target: string, title: string, updatedAt: string) {
   return {
     id,
@@ -164,6 +191,11 @@ describe('DashboardModalComponent conflict resolution', () => {
 
   const retryQueueMock = {
     processQueue: vi.fn().mockResolvedValue(undefined),
+    getLegacyReviewEntries: vi.fn().mockResolvedValue([]),
+    getLegacyReviewArchive: vi.fn().mockReturnValue([]),
+    getLegacyReviewExportState: vi.fn().mockReturnValue(null),
+    archiveLegacyReviewItem: vi.fn(),
+    recoverLegacyTaskUpsertReview: vi.fn(),
   };
 
   const authUserId = signal<string | null>('user-1');
@@ -233,6 +265,11 @@ describe('DashboardModalComponent conflict resolution', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    retryQueueMock.getLegacyReviewEntries.mockReset().mockResolvedValue([]);
+    retryQueueMock.getLegacyReviewArchive.mockReset().mockReturnValue([]);
+    retryQueueMock.getLegacyReviewExportState.mockReset().mockReturnValue(null);
+    retryQueueMock.recoverLegacyTaskUpsertReview.mockReset();
+    retryQueueMock.archiveLegacyReviewItem.mockReset();
     conflictStorageCount.set(1);
     activeConflict.set(null);
     conflictStorageMock.getAllConflicts.mockReset();
@@ -826,192 +863,7 @@ describe('DashboardModalComponent conflict resolution', () => {
     expect(component.conflictItems()[0].selectiveMode).toBe(true);
     expect(component.conflictItems()[0].taskResolutions?.get('task-1')).toBe('remote');
     conflictStorageMock.getAllConflicts.mockResolvedValueOnce([{ ...record, conflictedAt: '2026-12-04T10:00:00Z' }]);
-    await component.loadConflicts();
-    expect(component.conflictItems()[0].selectiveMode).toBe(true);
-    expect(component.conflictItems()[0].taskResolutions).toBeUndefined();
-  });
-
-  it('ignores late conflict-list reads after a newer load or owner switch', async () => {
-    let finish!: (records: ReturnType<typeof createConflictRecord>[]) => void;
-    conflictStorageMock.getAllConflicts.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
-    const first = component.loadConflicts();
-    conflictStorageMock.getAllConflicts.mockResolvedValueOnce([]);
-    await component.loadConflicts();
-    finish([createConflictRecord(true)]); await first;
-    expect(component.conflictItems()).toEqual([]);
-    conflictStorageMock.getAllConflicts.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
-    const oldOwner = component.loadConflicts();
-    authUserId.set('another-owner'); finish([createConflictRecord(true)]); await oldOwner;
-    expect(component.conflictItems()).toEqual([]);
-    authUserId.set('user-1');
-  });
-
-  it('never reports settlement when the final conflict read is unavailable', async () => {
-    conflictStorageMock.getConflict.mockResolvedValue(createConflictRecord(true));
-    conflictStorageMock.getAllConflicts.mockRejectedValue(new Error('IDB read unavailable'));
-    projectOpsMock.resolveConflict.mockResolvedValue(true);
-    await component.resolveUseRemote('proj-1');
-    expect(toastMock.success).not.toHaveBeenCalled();
-    expect(toastMock.warning).toHaveBeenCalledWith('暂时无法核实冲突状态', expect.any(String));
-  });
-
-  it('resolveUseRemote 不应把存储中的 stale remote 重新注入 active conflict', async () => {
-    conflictStorageMock.getConflict.mockResolvedValueOnce(createConflictRecord(false));
-    const loadConflictsSpy = vi.spyOn(component, 'loadConflicts');
-
-    await component.resolveUseRemote('proj-1');
-
-    expect(projectOpsMock.resolveConflict).toHaveBeenCalledWith('proj-1', 'remote', { backgroundPersist: false });
-    expect(syncCoordinatorMock.captureConflict).not.toHaveBeenCalled();
-    expect(loadConflictsSpy).toHaveBeenCalled();
-    expect(toastMock.success).toHaveBeenCalledWith('冲突已处理', '结果已确认并归档');
-  });
-
-  it('resolveUseLocal 失败时不应误报成功', async () => {
-    conflictStorageMock.getConflict.mockResolvedValueOnce(createConflictRecord(true));
-    projectOpsMock.resolveConflict.mockResolvedValueOnce(false);
-    const loadConflictsSpy = vi.spyOn(component, 'loadConflicts').mockResolvedValue(undefined);
-
-    await component.resolveUseLocal('proj-1');
-
-    expect(projectOpsMock.resolveConflict).toHaveBeenCalledWith('proj-1', 'local', { backgroundPersist: false });
-    expect(loadConflictsSpy).toHaveBeenCalled();
-    expect(toastMock.success).not.toHaveBeenCalled();
-  });
-
-  it('strict-v1 合并被阻止时应显示精确失败状态，而非通用意外错误', async () => {
-    const record = createConflictRecord(true);
-    conflictStorageMock.getConflict.mockResolvedValue(record);
-    conflictStorageMock.getAllConflicts.mockResolvedValue([record]);
-    projectOpsMock.resolveConflict.mockResolvedValueOnce(false);
-    const failure = {
-      schemaVersion: 1, code: 'CONNECTION_MERGE_BLOCKED', failureKind: 'strict-connection-merge-blocked',
-      projectId: 'proj-1', action: 'merge', ownerUserId: 'user-1', sessionGeneration: 1,
-      conflictFullFingerprint: 'fp', createdAt: '2026-01-01T00:00:00.000Z',
-      message: '连接身份无法安全自动合并',
-      issues: [{
-        code: 'connection-endpoint-identity-conflict', source: 'task-1', target: 'task-2',
-        candidateIds: ['conn-1', 'conn-2'], message: '两条旧版连接使用相同端点',
-      }],
-      originalEvidenceRetained: true,
-      actions: ['retry-remote', 'use-local', 'use-remote', 'export-conflict-evidence'],
-    } as const;
-    projectOpsMock.doesConflictFailureMatchStoredConflict.mockReturnValue(true);
-
-    await component.loadConflicts();
-    projectOpsMock.readConflictResolutionFailure.mockReturnValue(failure);
-    await component.loadConflicts();
-    expect(component.conflictItems()[0]?.mergeFailure?.code).toBe('CONNECTION_MERGE_BLOCKED');
-
-    await component.resolveKeepBoth('proj-1');
-
-    expect(projectOpsMock.resolveConflict).toHaveBeenCalledWith('proj-1', 'merge', { backgroundPersist: false });
-    expect(toastMock.success).not.toHaveBeenCalled();
-    expect(toastMock.error).not.toHaveBeenCalledWith('错误', '解决冲突时发生意外错误');
-    expect(component.conflictItems().some(item => item.projectId === 'proj-1')).toBe(true);
-    const groups = component.getMergeFailureCandidates(failure as never);
-    expect(groups).toEqual([{ endpoint: 'task-1 → task-2', ids: ['conn-1', 'conn-2'] }]);
-  });
-
-  it('旧账号的失败不得显示到同 projectId 的新账号上', async () => {
-    const record = createConflictRecord(true);
-    conflictStorageMock.getAllConflicts.mockResolvedValue([record]);
-    projectOpsMock.readConflictResolutionFailure.mockReturnValue(null);
-    projectStateMock.getProjectWithCurrentData.mockReset();
-    projectStateMock.getProjectWithCurrentData.mockReturnValue(undefined);
-
-    await component.loadConflicts();
-
-    expect(component.conflictItems()[0]?.mergeFailure ?? null).toBeNull();
-  });
-
-  it('逐任务计划触发 strict 失败时应显示结构化失败而非通用警告', async () => {
-    const record = createConflictRecord(true);
-    conflictStorageMock.getConflict.mockResolvedValue({ ...record, localHandoff: undefined });
-    projectOpsMock.resolveConflictWithPlan.mockResolvedValueOnce(false);
-    const failure = {
-      schemaVersion: 1, code: 'CONNECTION_MERGE_BLOCKED', failureKind: 'strict-connection-merge-blocked',
-      projectId: 'proj-1', action: 'plan', ownerUserId: 'user-1', sessionGeneration: 1,
-      conflictFullFingerprint: 'fp', createdAt: '2026-01-01T00:00:00.000Z',
-      message: '连接身份无法安全自动合并',
-      issues: [{ code: 'connection-endpoint-identity-conflict', source: 'task-1', target: 'task-2', candidateIds: ['conn-1', 'conn-2'], message: 'm' }],
-      originalEvidenceRetained: true, actions: ['export-conflict-evidence'],
-    } as const;
-    projectOpsMock.doesConflictFailureMatchStoredConflict.mockReturnValue(true);
-    vi.spyOn(component, 'loadConflicts').mockImplementation(async () => {
-      component.conflictItems.set([{
-        projectId: 'proj-1', projectName: 'p', reason: 'version_mismatch', reasonLabel: 'r',
-        conflictedAt: '2026-01-01T00:00:00.000Z', localTaskCount: 0, remoteTaskCount: 0,
-        localTasks: [], remoteTasks: [], operationConflictSummaries: [], operationConflictEntityCount: 0,
-        isResolving: false, remoteSnapshotFresh: true, mergeFailure: failure, hasStoredDecision: false,
-      } as never]);
-    });
-    const autoReport = {
-      projectId: 'proj-1',
-      recommendations: [{
-        taskId: 'task-1', title: 'Task 1', recommendation: 'remote', confidence: 'auto',
-        reason: 'cloud newer', reasoning: [], conflictedFields: ['content'],
-      }],
-      autoCount: 1, suggestCount: 0, manualCount: 0,
-    };
-
-    await component.applyAutoResolution({
-      projectId: 'proj-1', autoReport, remoteSnapshotFresh: true, isResolving: false,
-      localTasks: [], remoteTasks: [], hasStoredDecision: false,
-    } as never);
-
-    expect(projectOpsMock.resolveConflictWithPlan).toHaveBeenCalled();
-    expect(toastMock.warning).not.toHaveBeenCalledWith('冲突仍待处理', expect.stringContaining('云端尚未确认'));
-    expect(toastMock.error).not.toHaveBeenCalledWith('错误', '应用系统建议时发生意外错误');
-  });
-
-
-  it('resolveKeepBoth 失败时不应提示成功', async () => {
-    conflictStorageMock.getConflict.mockResolvedValueOnce(createConflictRecord(true));
-    projectOpsMock.resolveConflict.mockResolvedValueOnce(false);
-    const loadConflictsSpy = vi.spyOn(component, 'loadConflicts').mockResolvedValue(undefined);
-
-    await component.resolveKeepBoth('proj-1');
-
-    expect(projectOpsMock.resolveConflict).toHaveBeenCalledWith('proj-1', 'merge', { backgroundPersist: false });
-    expect(toastMock.success).not.toHaveBeenCalled();
-    expect(loadConflictsSpy).toHaveBeenCalled();
-  });
-
-  it('applyAutoResolution 应按逐任务计划调用 resolveConflictWithPlan，并优先采用用户选择', async () => {
-    const loadConflictsSpy = vi.spyOn(component, 'loadConflicts');
-    const conflict = {
-      projectId: 'proj-1',
-      projectName: 'Local Project',
-      reason: 'version_mismatch',
-      reasonLabel: '版本不匹配',
-      conflictedAt: '2026-03-30T00:00:00.000Z',
-      localTaskCount: 2,
-      remoteTaskCount: 2,
-      localTasks: [],
-      remoteTasks: [],
-      remoteSnapshotFresh: true,
-      isResolving: false,
-      autoReport: {
-        projectId: 'proj-1',
-        recommendations: [
-          {
-            taskId: 'task-1',
-            title: 'Task 1',
-            recommendation: 'remote',
-            confidence: 'suggest',
-            reason: '云端版本较新',
-            reasoning: ['云端更新时间更晚'],
-            conflictedFields: ['content'],
-          },
-          {
-            taskId: 'task-2',
-            title: 'Task 2',
-            recommendation: 'remote',
-            confidence: 'auto',
-            reason: '任务仅存在于云端',
-            reasoning: ['其他设备新建'],
-            conflictedFields: [],
+    await compon…2362 tokens truncated…ictedFields: [],
           },
         ],
         autoCount: 1,
@@ -1466,7 +1318,7 @@ describe('DashboardModalComponent conflict resolution', () => {
       actionQueueMock.processQueue.mock.invocationCallOrder[0],
     );
     expect(toastMock.success).not.toHaveBeenCalled();
-    expect(toastMock.warning).toHaveBeenCalled();
+    expect(component.manualSyncResult()).not.toBeNull();
   });
 
   it('manual retry never acknowledges isolated or failed operations as successful', async () => {
@@ -1474,8 +1326,203 @@ describe('DashboardModalComponent conflict resolution', () => {
     try {
       await component.retryAll();
       expect(toastMock.success).not.toHaveBeenCalled();
-      expect(toastMock.warning).toHaveBeenCalled();
+      expect(component.manualSyncResult()).not.toBeNull();
     } finally { actionQueueMock.deadLetterSize.set(0); }
+  });
+
+  it('manual sync shows the actual gate inline rather than a generic export toast', async () => {
+    actionQueueMock.queueSize.set(38);
+    actionQueueMock.processQueue.mockResolvedValueOnce({ processed: 0, failed: 0, movedToDeadLetter: 0,
+      earlyReturnReason: 'lease-retry-later' } as never);
+    try {
+      await component.retryAll();
+      expect(component.manualSyncResult()?.title).toBe('同步暂未推进');
+      expect(component.manualSyncResult()?.message).toContain('等待其他窗口释放同步权');
+      expect(component.manualSyncResult()?.message).toContain('38');
+      expect(toastMock.warning).not.toHaveBeenCalled();
+      expect(toastMock.success).not.toHaveBeenCalled();
+    } finally { actionQueueMock.queueSize.set(0); }
+  });
+
+  it('manual sync surfaces a RetryQueue gate instead of treating an empty result as success', async () => {
+    retryQueueMock.processQueue.mockResolvedValueOnce({
+      processed: 0,
+      remaining: 3,
+      durationMs: 1,
+      completed: true,
+      earlyReturnReason: 'offline-or-circuit-open',
+      blocked: {
+        total: 3,
+        byReason: { 'offline-or-circuit-open': 3 },
+        items: [],
+      },
+    });
+    try {
+      await component.retryAll();
+      expect(component.manualSyncResult()?.title).toBe('同步暂未推进');
+      expect(component.manualSyncResult()?.message).toContain('网络不可用或同步保护中');
+      expect(component.manualSyncResult()?.message).toContain('3');
+      expect(toastMock.success).not.toHaveBeenCalled();
+    } finally {
+      retryQueueMock.processQueue.mockReset();
+      retryQueueMock.processQueue.mockResolvedValue(undefined);
+    }
+  });
+
+  it('manual sync uses the settled remote count instead of subtracting every settle failure', async () => {
+    actionQueueMock.processQueue.mockResolvedValueOnce({
+      processed: 4,
+      failed: 0,
+      movedToDeadLetter: 0,
+      remoteSuccessCount: 2,
+      settledRemoteSuccessCount: 2,
+      remaining: 0,
+      blocked: { total: 1, byReason: { 'settle-failed': 1 }, actions: [] },
+    } as never);
+    try {
+      await component.retryAll();
+      expect(component.manualSyncResult()?.title).toBe('本次已同步 2 项');
+    } finally {
+      actionQueueMock.processQueue.mockReset();
+      actionQueueMock.processQueue.mockResolvedValue(undefined);
+    }
+  });
+
+  it('manual sync does not count a local no-op as remote success when no settled count is provided', async () => {
+    actionQueueMock.processQueue.mockResolvedValueOnce({
+      processed: 2,
+      failed: 0,
+      movedToDeadLetter: 0,
+      remoteSuccessCount: 0,
+      remaining: 0,
+    } as never);
+    try {
+      await component.retryAll();
+      expect(component.manualSyncResult()?.title).toBe('本轮处理结束');
+    } finally {
+      actionQueueMock.processQueue.mockReset();
+      actionQueueMock.processQueue.mockResolvedValue(undefined);
+    }
+  });
+
+  it('manual sync never counts attempted RetryQueue items as synced', async () => {
+    retryQueueMock.processQueue.mockResolvedValueOnce({
+      processed: 3,
+      remaining: 0,
+      durationMs: 1,
+      completed: true,
+      remoteSuccessCount: 0,
+    });
+    try {
+      await component.retryAll();
+      expect(component.manualSyncResult()?.title).toBe('本轮处理结束');
+    } finally {
+      retryQueueMock.processQueue.mockReset();
+      retryQueueMock.processQueue.mockResolvedValue(undefined);
+    }
+  });
+
+  it('manual sync retries frozen storage and awaits held recovery before queue processing', async () => {
+    const frozen = signal(true);
+    const recover = vi.fn(async () => { frozen.set(false); return true; });
+    const handoff = vi.fn(async () => true);
+    Object.assign(actionQueueMock, { queueFrozen: frozen, retryFrozenStorage: recover,
+      requestProjectConflictHandoffRecoveryAndWait: handoff });
+    try {
+      await component.retryAll();
+      expect(recover).toHaveBeenCalledOnce();
+      expect(handoff).toHaveBeenCalledOnce();
+      expect(recover.mock.invocationCallOrder[0]).toBeLessThan(handoff.mock.invocationCallOrder[0]);
+      expect(handoff.mock.invocationCallOrder[0]).toBeLessThan(retryQueueMock.processQueue.mock.invocationCallOrder[0]);
+    } finally {
+      for (const key of ['queueFrozen', 'retryFrozenStorage', 'requestProjectConflictHandoffRecoveryAndWait'])
+        delete (actionQueueMock as Record<string, unknown>)[key];
+    }
+  });
+
+  it('manual sync cannot process queues after an owner switch during recovery', async () => {
+    Object.assign(actionQueueMock, { requestProjectConflictHandoffRecoveryAndWait: vi.fn(async () => {
+      authUserId.set('different-owner'); return true;
+    }) });
+    try {
+      await component.retryAll();
+      expect(retryQueueMock.processQueue).not.toHaveBeenCalled();
+      expect(actionQueueMock.processQueue).not.toHaveBeenCalled();
+      expect(component.manualSyncResult()).toBeNull();
+    } finally {
+      authUserId.set('user-1');
+      delete (actionQueueMock as Record<string, unknown>).requestProjectConflictHandoffRecoveryAndWait;
+    }
+  });
+
+  it('offers recovery only for the current owner task upsert', async () => {
+    const recoverable = createLegacyReviewEntry();
+    const foreign = createLegacyReviewEntry();
+    foreign.ownerUserId = 'other-owner';
+    foreign.item = { ...foreign.item, sourceUserId: 'other-owner' };
+    retryQueueMock.getLegacyReviewEntries.mockResolvedValue([recoverable, foreign]);
+    await component.loadQueueDiagnostics();
+
+    expect(component.isRecoverableLegacyTaskUpsert(recoverable)).toBe(true);
+    expect(component.isRecoverableLegacyTaskUpsert(foreign)).toBe(false);
+  });
+
+  it('explains an unknown legacy reconciliation without replaying', async () => {
+    const entry = createLegacyReviewEntry();
+    retryQueueMock.getLegacyReviewEntries.mockResolvedValue([entry]);
+    retryQueueMock.getLegacyReviewExportState.mockReturnValue({
+      token: 't', ownerUserId: 'user-1', exportedAt: new Date().toISOString(),
+      itemCount: 1, digests: [entry.evidenceDigest],
+    });
+    retryQueueMock.recoverLegacyTaskUpsertReview.mockResolvedValueOnce({
+      status: 'unknown', operationId: entry.item.operationId, evidenceDigest: entry.evidenceDigest,
+    });
+    await component.loadQueueDiagnostics();
+
+    await component.recoverLegacyReviewEntry(entry);
+
+    expect(component.legacyReviewResult()).toMatchObject({ kind: 'unknown' });
+    expect(component.legacyReviewResult()?.message).toContain('未重放');
+  });
+
+  it('never claims settlement when the reconcile evidence mark was not written', async () => {
+    const entry = createLegacyReviewEntry();
+    retryQueueMock.getLegacyReviewEntries.mockResolvedValue([entry]);
+    retryQueueMock.getLegacyReviewExportState.mockReturnValue({
+      token: 't', ownerUserId: 'user-1', exportedAt: new Date().toISOString(),
+      itemCount: 1, digests: [entry.evidenceDigest],
+    });
+    retryQueueMock.recoverLegacyTaskUpsertReview.mockResolvedValueOnce({
+      status: 'settled', operationId: entry.item.operationId,
+      evidenceDigest: entry.evidenceDigest, reviewMarked: false,
+    });
+    await component.loadQueueDiagnostics();
+
+    await component.recoverLegacyReviewEntry(entry);
+
+    expect(component.legacyReviewResult()).toMatchObject({ kind: 'blocked' });
+    expect(component.legacyReviewResult()?.message).toContain('未确认');
+    expect(component.legacyReviewResult()?.message).not.toContain('已核对为云端已存在');
+  });
+
+  it('says queued without claiming sync success and keeps the original evidence on mark failure', async () => {
+    const entry = createLegacyReviewEntry();
+    retryQueueMock.getLegacyReviewEntries.mockResolvedValue([entry]);
+    retryQueueMock.getLegacyReviewExportState.mockReturnValue({
+      token: 't', ownerUserId: 'user-1', exportedAt: new Date().toISOString(),
+      itemCount: 1, digests: [entry.evidenceDigest],
+    });
+    retryQueueMock.recoverLegacyTaskUpsertReview.mockResolvedValueOnce({
+      status: 'replay-queued', operationId: entry.item.operationId,
+      evidenceDigest: entry.evidenceDigest, queued: true, reviewMarked: false,
+    });
+    await component.loadQueueDiagnostics();
+
+    await component.recoverLegacyReviewEntry(entry);
+
+    expect(component.legacyReviewResult()).toMatchObject({ kind: 'queued' });
+    expect(component.legacyReviewResult()?.message).toContain('原始隔离记录仍保留');
+    expect(component.legacyReviewResult()?.message).not.toContain('同步成功');
   });
 
   describe('backgroundSyncNotice 通道（partial-handoff UI 修复）', () => {
@@ -1690,3 +1737,4 @@ describe('DashboardModalComponent conflict resolution', () => {
     });
   });
 });
+

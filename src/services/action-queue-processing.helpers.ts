@@ -142,7 +142,6 @@ export function getActionEntityKey(action: Pick<QueuedAction, 'entityType' | 'en
 export function getQueuedActionSkipDecision(input: {
   action: QueuedAction;
   currentPendingActions: readonly QueuedAction[];
-  processQueueSnapshot: readonly QueuedAction[];
   failedCreateEntities: ReadonlySet<string>;
 }): QueuedActionSkipDecision {
   const entityKey = getActionEntityKey(input.action);
@@ -163,7 +162,9 @@ export function getQueuedActionSkipDecision(input: {
     return { shouldSkip: false, reason: null, entityKey };
   }
 
-  const hasUnprocessedCreate = input.processQueueSnapshot.some(action =>
+  // Read the live pending queue, not the pass snapshot. A create that already
+  // settled and was removed must not keep every dependent update blocked.
+  const hasUnprocessedCreate = input.currentPendingActions.some(action =>
     action.entityType === input.action.entityType
     && action.entityId === input.action.entityId
     && action.type === 'create'
@@ -174,3 +175,4 @@ export function getQueuedActionSkipDecision(input: {
     ? { shouldSkip: true, reason: 'pending-create', entityKey }
     : { shouldSkip: false, reason: null, entityKey };
 }
+

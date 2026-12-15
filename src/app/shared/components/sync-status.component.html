@@ -90,8 +90,8 @@
       </svg>
     </button>
   } @else {
-  <div class="w-full overflow-hidden rounded-xl border border-stone-200 bg-stone-50/70 dark:border-stone-700 dark:bg-stone-800/60">
-    <div class="flex min-w-0 items-center gap-2.5 px-3 py-3">
+  <div data-testid="sync-status-embedded-panel" class="sync-status-embedded-root w-full">
+    <div class="sync-status-embedded-summary flex min-w-0 items-center">
       <div data-testid="sync-status-indicator" class="h-2.5 w-2.5 flex-shrink-0 rounded-full"
            [attr.data-testid-offline]="!isOnline() || offlineMode() ? 'offline-indicator' : null"
            [attr.data-testid-pending]="pendingCount() > 0 ? 'pending-sync-indicator' : null"
@@ -138,7 +138,7 @@
       </p>
     </div>
 
-    <div data-testid="sync-status-actions" class="flex flex-wrap items-center gap-2 px-3 pb-3">
+    <div data-testid="sync-status-actions" class="flex flex-wrap items-center gap-2 px-1 pb-1">
       @if (conflictCount() > 0) {
         <button
           type="button"
@@ -150,24 +150,24 @@
       } @else if (legacyReviewCount() === 0 && deadLetterCount() > 0) {
         <button
           type="button"
+          data-testid="sync-status-review-failures"
           (click)="retryAll(); $event.stopPropagation()"
-          [disabled]="isProcessing() || isRetrying() || isResyncing()"
-          class="min-h-11 shrink-0 whitespace-nowrap rounded-lg bg-amber-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-amber-700 disabled:cursor-not-allowed disabled:opacity-50">
-          {{ isProcessing() || isRetrying() ? '正在同步…' : '重试失败项' }}
+          class="min-h-11 shrink-0 whitespace-nowrap rounded-lg bg-amber-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-amber-700">
+          查看失败项
         </button>
       } @else if (legacyReviewCount() === 0 && pendingCount() > 0) {
         <button
           type="button"
+          data-testid="sync-status-open-sync-panel"
           (click)="retryAll(); $event.stopPropagation()"
-          [disabled]="isProcessing() || isRetrying() || isResyncing()"
-          class="min-h-11 shrink-0 whitespace-nowrap rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50">
-          {{ isProcessing() || isRetrying() ? '正在同步…' : '立即同步' }}
+          class="min-h-11 shrink-0 whitespace-nowrap rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-indigo-700">
+          查看并同步
         </button>
       } @else if (queueFrozen()) {
         <button data-testid="sync-retry-storage" type="button"
-          (click)="retryAll(); $event.stopPropagation()" [disabled]="isRetrying() || isProcessing()"
-          class="min-h-11 shrink-0 whitespace-nowrap rounded-lg bg-amber-600 px-4 py-2 text-sm font-medium text-white hover:bg-amber-700 disabled:cursor-not-allowed disabled:opacity-50">
-          {{ isRetrying() ? '正在重试…' : '重试存储' }}
+          (click)="retryAll(); $event.stopPropagation()"
+          class="min-h-11 shrink-0 whitespace-nowrap rounded-lg bg-amber-600 px-4 py-2 text-sm font-medium text-white hover:bg-amber-700">
+          查看并恢复
         </button>
       } @else if (isUpgradeRequired()) {
         <button type="button" data-testid="sync-update-required-cta"
@@ -367,9 +367,9 @@
               {{ pendingCount() }} 项待同步
             }
           </p>
-          <button (click)="retryAll(); $event.stopPropagation()" [disabled]="isProcessing() || isRetrying() || isResyncing()"
-            class="min-h-11 shrink-0 whitespace-nowrap rounded-lg bg-indigo-600 px-3 py-2 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-50">
-            {{ isProcessing() || isRetrying() ? '正在同步…' : '立即同步' }}
+          <button data-testid="sync-status-full-open-sync-panel" (click)="retryAll(); $event.stopPropagation()"
+            class="min-h-11 shrink-0 whitespace-nowrap rounded-lg bg-indigo-600 px-3 py-2 text-sm font-medium text-white hover:bg-indigo-700">
+            查看并同步
           </button>
         </div>
       }

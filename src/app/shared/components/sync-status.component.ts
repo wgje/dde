@@ -36,24 +36,39 @@ import type { DeadLetterItem, QueuedAction } from '../../../services/action-queu
   changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: './sync-status.component.html',
   styles: [`
+    .sync-status-embedded-root {
+      min-width: 0;
+      border: 0;
+      border-radius: 0;
+      background: transparent;
+    }
+    .sync-status-embedded-summary {
+      min-height: 2.75rem;
+      gap: 0.625rem;
+      padding: 0 0.5rem;
+    }
     .sidebar-summary {
       display: flex;
       width: 100%;
       height: 2.75rem;
       min-width: 0;
       align-items: center;
-      gap: 0.625rem;
-      padding: 0 0.75rem;
-      border: 1px solid var(--theme-border);
-      border-radius: 0.5rem;
-      background: color-mix(in srgb, var(--theme-card-bg) 72%, var(--theme-bg));
-      color: var(--theme-text-dark);
+      gap: 0.5rem;
+      padding: 0 0.5rem;
+      border: 0;
+      border-radius: 0.375rem;
+      background: transparent;
+      color: var(--theme-text);
       text-align: left;
-      transition: background-color 150ms ease, border-color 150ms ease;
+      transition: background-color 150ms ease, color 150ms ease;
     }
     .sidebar-summary:hover {
-      background: color-mix(in srgb, var(--theme-card-bg) 58%, var(--theme-bg));
-      border-color: color-mix(in srgb, var(--theme-border) 62%, var(--theme-text));
+      background: color-mix(in srgb, var(--theme-text) 7%, transparent);
+      color: var(--theme-text-dark);
+    }
+    .sidebar-summary:focus-visible {
+      outline: 2px solid color-mix(in srgb, var(--theme-accent) 72%, transparent);
+      outline-offset: 1px;
     }
     .sidebar-summary-label {
       min-width: 0;
@@ -66,10 +81,10 @@ import type { DeadLetterItem, QueuedAction } from '../../../services/action-queu
       font-weight: 600;
     }
     .sidebar-summary-chevron {
-      width: 1rem;
-      height: 1rem;
+      width: 0.875rem;
+      height: 0.875rem;
       flex-shrink: 0;
-      color: color-mix(in srgb, var(--theme-text) 72%, transparent);
+      color: color-mix(in srgb, var(--theme-text) 58%, transparent);
     }
     .sidebar-summary-dot {
       width: 0.625rem;
@@ -497,45 +512,16 @@ export class SyncStatusComponent {
   }
   
   /**
-   * 立即重试所有待处理操作
+   * 立即同步入口只负责开启唯一的同步结果面板。
    *
-   * 【根因修复 2026-04-22】过去只触发 ActionQueue.processQueue，
-   * 当待同步项实际全部落在 RetryQueue（batch-sync 失败转交）时，
-   * "立即同步" 按钮对 RetryQueue 无效 → 用户看到 "同步中..." 旋转但数字不降。
-  * 这里顺序触发 RetryQueue 与 ActionQueue；真正的 syncError 收口仍交给
-  * RetryQueue / ActionQueue 自身的恢复信号链路，避免空队列点击把旧错误误清掉。
+   * 队列执行、存储恢复、冲突交接和结果解释由 DashboardModal 统一承载：
+   * - 避免侧栏与仪表盘各自 processQueue 造成双重调用；
+   * - 避免用大块 toast 替代可操作的结果面板；
+   * - 现有 openQueueCenter output 已在真实侧栏绑定到 openDashboardAtQueue。
    */
-  async retryAll() {
-    // 防止重复点击
-    if (this.isRetrying() || this.isProcessing()) return;
-
-    this.isRetrying.set(true);
-    try {
-      if (this.queueFrozen()) {
-        await this.actionQueue.retryFrozenStorage();
-        if (this.queueFrozen()) {
-          this.toastService.warning('存储待恢复', '队列仍暂停，数据和既有冲突决策已保留。请先导出完整恢复包，不要清除站点数据。');
-          return;
-        }
-      }
-      await this.retryQueue.processQueue(undefined, true);
-      await this.actionQueue.processQueue();
-      const reviewCount = this.legacyReviewCount();
-      const unknownReview = this.retryQueue.hasUnknownOwnerLegacyReview?.() ?? false;
-      if (this.conflictCount() > 0) {
-        this.toastService.warning('同步仍需处理', `${this.conflictCount()} 个冲突尚未解决，请打开“处理冲突”确认保留的内容。`);
-      } else if (this.deadLetterCount() > 0 || reviewCount > 0 || unknownReview || this.pendingCount() > 0 || this.visibleSyncError()) {
-        this.toastService.warning('同步仍需核对', `本地数据仍保留：${this.deadLetterCount()} 个失败操作，${reviewCount} 个待核对记录${unknownReview ? '；另有未归属材料（未自动认领）' : ''}。请先导出完整恢复包，不要清除站点数据。`);
-      } else {
-        this.toastService.warning('同步检查已结束', '当前未显示待处理操作；这不确认历史写入全部成功，请核对关键数据。');
-      }
-    } catch {
-      this.toastService.error('同步未完成', '本地数据和失败记录仍保留，请检查同步状态并先导出备份。');
-    } finally {
-      this.isRetrying.set(false);
-    }
+  retryAll(): void {
+    this.openQueueCenter();
   }
-  
   /**
    * 重试单个死信
    */
@@ -775,3 +761,4 @@ export class SyncStatusComponent {
   }
   
 }
+

@@ -15,6 +15,9 @@ import {
   type LegacyRetryReviewArchiveMark,
 } from '../../../../services/legacy-retry-review-backup.helpers';
 import { sha256HexSync } from '../../../../utils/sha256-sync';
+import { isValidUUID } from '../../../../utils/validation';
+import { localBackupUiRestoreWriterQuiescence } from '../../../../services/local-backup-ui-restore-writer-quiescence.service';
+import type { LeaseHandle } from '../../../../services/sync-writer-lease.service';
 import {
   LEGACY_UNKNOWN_OWNER_USER_ID,
   type LegacyRetryReviewArchiveRecord,
@@ -23,6 +26,9 @@ import {
   type LegacyRetryReviewExportToken,
   type LegacyRetryReviewItem,
   type LegacyReviewArchiveResult,
+  type LegacyTaskUpsertReviewRecoveryInput,
+  type LegacyTaskUpsertReviewRecoveryResult,
+  type LegacyTaskUpsertReviewRecoveryStatus,
   type RetryQueueItem,
 } from './retry-queue.types';
 import { RetryQueueCapacityLayer } from './retry-queue-capacity.service';
@@ -254,6 +260,184 @@ export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLaye
     }
     return blobDigests.size === 0 ? null : blobDigests;
   }
+  /**
+   * 窄恢复入口：只处理当前 owner 的 legacy task upsert。
+   *
+   * 顺序固定为：owner/auth fence -> operationId+digest -> 已导出许可 ->
+   * writer lease -> 显式 handler 对账能力 -> settled 证据或原身份持久化入队。
+   * 原始隔离记录永不删除；入队成功只返回 replay-queued，不冒充 settled。
+   */
+  async recoverLegacyTaskUpsertReview(
+    input: LegacyTaskUpsertReviewRecoveryInput,
+  ): Promise<LegacyTaskUpsertReviewRecoveryResult> {
+    const operationId = typeof input?.operationId === 'string' ? input.operationId.trim() : '';
+    const evidenceDigest = typeof input?.evidenceDigest === 'string' ? input.evidenceDigest.trim() : '';
+    const failure = (
+      status: LegacyTaskUpsertReviewRecoveryStatus,
+      extra: Partial<LegacyTaskUpsertReviewRecoveryResult> = {},
+    ): LegacyTaskUpsertReviewRecoveryResult => ({
+      status,
+      operationId,
+      evidenceDigest,
+      ...extra,
+    });
+
+    if (!operationId || !evidenceDigest) return failure('evidence-changed');
+    if (typeof localStorage === 'undefined') return failure('storage-unavailable');
+
+    const ownerUserId = this.getCurrentOwnerUserId();
+    const authFence = this.captureLegacyReviewAuthFence();
+    const isCurrent = (): boolean => this.getCurrentOwnerUserId() === ownerUserId
+      && authFence.length > 0
+      && this.authService.captureAuthIdentityFence?.() === authFence;
+
+    const read = this.readOwnerLegacyReviewRecords(ownerUserId);
+    if (!read.ok) return failure('storage-unavailable');
+    const targetIndex = this.findLegacyReviewRecordIndex(read.records, operationId, evidenceDigest, ownerUserId);
+    if (typeof targetIndex !== 'number') return failure(targetIndex);
+    const record = read.records[targetIndex];
+    const item = record.item;
+    if (record.ownerUserId !== ownerUserId || item.sourceUserId !== ownerUserId) {
+      return failure('owner-mismatch');
+    }
+    if (item.type !== 'task' || item.operation !== 'upsert' || !item.projectId
+      || !isValidUUID(item.id) || !isValidUUID(item.data.id)) {
+      return failure('unsupported');
+    }
+
+    const registry = this.readLegacyReviewExportRegistry(ownerUserId);
+    if (!registry.ok) return failure('storage-unavailable');
+    const exportEntry = findLegacyReviewExportForDigest(registry.exports, evidenceDigest);
+    if (!exportEntry) return failure('not-exported');
+
+    const reconcile = this.operationHandler?.reconcileLegacyTaskUpsertReview;
+    if (!reconcile) return failure('handler-unavailable');
+
+    let lease: LeaseHandle | null = null;
+    if (this.isSyncWriterLeaseRequired()) {
+      lease = await this.acquireSyncWriterLease();
+      if (!lease || lease.mode === 'memory-only') {
+        if (lease) await lease.release().catch(() => undefined);
+        return failure('lease-unavailable');
+      }
+    }
+
+    try {
+      if (!isCurrent()) return failure('owner-changed');
+      let reconciled;
+      try {
+        reconciled = await reconcile({
+          item,
+          ownerUserId,
+          operationId: item.operationId,
+          evidenceDigest,
+        });
+      } catch (error) {
+        this.logger.warn('Legacy task upsert 核对能力执行失败，保留隔离证据', {
+          operationId,
+          evidenceDigest,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return failure('reconcile-failed');
+      }
+      if (!isCurrent()) return failure('owner-changed');
+
+      if (reconciled.status === 'unknown') {
+        return failure('unknown', { reason: reconciled.reason });
+      }
+      if (reconciled.status === 'settled') {
+        const reviewMarked = await this.markLegacyReviewRecovered(
+          ownerUserId,
+          operationId,
+          evidenceDigest,
+          exportEntry,
+          'reconciled-settled',
+          authFence,
+        );
+        return failure('settled', {
+          ownerUserId,
+          taskId: item.data.id,
+          reviewMarked,
+          reason: reconciled.reason,
+        });
+      }
+
+      const restored = await this.enqueueLegacyReviewItemDurably(item, ownerUserId);
+      if (restored !== 'queued' && restored !== 'already-present') {
+        return failure(restored === 'identity-conflict'
+          ? 'identity-conflict'
+          : restored === 'persistence-failed'
+            ? 'persistence-failed'
+            : restored === 'owner-changed'
+              ? 'owner-changed'
+              : 'storage-unavailable');
+      }
+      if (!isCurrent()) return failure('owner-changed', { queued: true });
+      const reviewMarked = await this.markLegacyReviewRecovered(
+        ownerUserId,
+        operationId,
+        evidenceDigest,
+        exportEntry,
+        'replay-queued',
+        authFence,
+      );
+      return failure('replay-queued', {
+        ownerUserId,
+        taskId: item.data.id,
+        queued: true,
+        reviewMarked,
+        reason: reconciled.reason,
+      });
+    } finally {
+      if (lease) await lease.release().catch(() => undefined);
+    }
+  }
+
+  private captureLegacyReviewAuthFence(): string {
+    try {
+      const capture = this.authService.captureAuthIdentityFence;
+      return typeof capture === 'function' ? capture.call(this.authService) : '';
+    } catch {
+      // Missing auth fence is not a usable owner proof; the caller fails closed.
+      return '';
+    }
+  }
+
+  private async markLegacyReviewRecovered(
+    ownerUserId: string,
+    operationId: string,
+    evidenceDigest: string,
+    exportEntry: LegacyReviewExportEntry,
+    reason: 'reconciled-settled' | 'replay-queued',
+    authFence: string,
+  ): Promise<boolean> {
+    return await localBackupUiRestoreWriterQuiescence.runAsync(ownerUserId, 'retry-queue', async () => {
+      if (this.getCurrentOwnerUserId() !== ownerUserId
+        || !authFence || this.captureLegacyReviewAuthFence() !== authFence) return false;
+      const read = this.readOwnerLegacyReviewRecords(ownerUserId);
+      if (!read.ok) return false;
+      const targetIndex = this.findLegacyReviewRecordIndex(
+        read.records,
+        operationId,
+        evidenceDigest,
+        ownerUserId,
+      );
+      if (typeof targetIndex !== 'number') return false;
+      const target = read.records[targetIndex];
+      if (target.ownerUserId !== ownerUserId
+        || target.item.sourceUserId !== ownerUserId
+        || this.computeLegacyReviewDigest(target) !== evidenceDigest) return false;
+      return this.commitLegacyReviewArchiveMark(
+        ownerUserId,
+        operationId,
+        evidenceDigest,
+        target,
+        exportEntry,
+        reason,
+      ).archived;
+    });
+  }
+
   /**
    * 归档一条“已导出且内容未变化”的活动隔离记录。
    *
@@ -642,6 +826,7 @@ export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLaye
     evidenceDigest: string,
     target: LegacyRetryReviewItem,
     exportEntry: LegacyReviewExportEntry,
+    markReason = target.reason,
   ): LegacyReviewArchiveResult {
     const marksRead = this.readLegacyReviewArchiveMarks(ownerUserId);
     if (!marksRead.ok) return archiveFailure('archive-corrupt', operationId);
@@ -659,7 +844,7 @@ export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLaye
         ? target.item.operationId
         : operationId,
       id: target.item.id,
-      reason: target.reason,
+      reason: markReason,
       quarantinedAt: target.quarantinedAt,
       archivedAt,
       exportToken: exportEntry.token,

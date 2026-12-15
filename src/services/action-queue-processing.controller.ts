@@ -14,6 +14,7 @@ import type { ToastService } from './toast.service';
 import type { WriteGuardService } from './write-guard.service';
 import type { CategoryLogger } from './logger.service';
 import type {
+  ActionQueueBlockReason,
   ActionQueueProcessResult,
   QueueProcessContext,
   QueueProcessor,
@@ -81,32 +82,32 @@ export class ActionQueueProcessingController {
       this.rerunRequested = true;
       this.debug('ActionQueue processQueue early return', { reason: 'already-processing' });
       pushStartupTrace('action_queue.processing_early_return', { reason: 'already-processing' });
-      return this.emptyResult();
+      return this.emptyResult('already-processing');
     }
 
     if (!this.deps.storage.isOnline) {
       this.debug('ActionQueue processQueue early return', { reason: 'offline' });
       pushStartupTrace('action_queue.processing_early_return', { reason: 'offline' });
-      return this.emptyResult();
+      return this.emptyResult('offline');
     }
 
     if (this.deps.isQueueFrozen()) {
       this.debug('ActionQueue processQueue early return', { reason: 'queue-frozen' });
       pushStartupTrace('action_queue.processing_early_return', { reason: 'queue-frozen' });
-      return this.emptyResult();
+      return this.emptyResult('queue-frozen');
     }
 
     if (this.deps.writeGuard && !this.deps.writeGuard.assertWritable('ActionQueue.processQueue')) {
       this.debug('ActionQueue processQueue early return', { reason: 'write-guard-blocked' });
       pushStartupTrace('action_queue.processing_early_return', { reason: 'write-guard-blocked' });
-      return this.emptyResult();
+      return this.emptyResult('write-guard-blocked');
     }
 
     if (this.deps.storage.shouldDeferQueueProcessing()) {
       this.deps.storage.requestQueueProcessing('processQueue');
       this.debug('ActionQueue processQueue early return', { reason: 'defer-queue-processing' });
       pushStartupTrace('action_queue.processing_early_return', { reason: 'defer-queue-processing' });
-      return this.emptyResult();
+      return this.emptyResult('defer-queue-processing');
     }
 
     const leaseIsRequired = this.deps.syncWriterLeaseGate.isRequired();
@@ -117,12 +118,12 @@ export class ActionQueueProcessingController {
       this.scheduleLeaseRetryIfNeeded();
       this.debug('ActionQueue processQueue early return', { reason: 'lease-retry-later' });
       pushStartupTrace('action_queue.processing_early_return', { reason: 'lease-retry-later' });
-      return this.emptyResult();
+      return this.emptyResult('lease-retry-later');
     }
     if (!leaseResult) {
       this.debug('ActionQueue processQueue early return', { reason: 'lease-unavailable' });
       pushStartupTrace('action_queue.processing_early_return', { reason: 'lease-unavailable' });
-      return this.emptyResult();
+      return this.emptyResult('lease-unavailable');
     }
     const syncWriterLeaseHandle = leaseIsRequired
       ? leaseResult
@@ -148,12 +149,7 @@ export class ActionQueueProcessingController {
     }
 
     if (this.consumeRerunRequest() && this.deps.storage.isOnline && !this.deps.isQueueFrozen()) {
-      const followupResult = await this.processQueue();
-      return {
-        processed: result.processed + followupResult.processed,
-        failed: result.failed + followupResult.failed,
-        movedToDeadLetter: result.movedToDeadLetter + followupResult.movedToDeadLetter,
-      };
+      return this.mergeProcessResults(result, await this.processQueue());
     }
 
     return result;
@@ -208,8 +204,72 @@ export class ActionQueueProcessingController {
     }
   }
 
-  private emptyResult(): ActionQueueProcessResult {
-    return { processed: 0, failed: 0, movedToDeadLetter: 0 };
+  private mergeProcessResults(
+    result: ActionQueueProcessResult,
+    followupResult: ActionQueueProcessResult,
+  ): ActionQueueProcessResult {
+    const remoteSuccessActionIds = this.mergeOutcomeActionIds(
+      result.remoteSuccessActionIds,
+      followupResult.remoteSuccessActionIds,
+    );
+    const settledRemoteSuccessActionIds = this.mergeOutcomeActionIds(
+      result.settledRemoteSuccessActionIds,
+      followupResult.settledRemoteSuccessActionIds,
+    );
+    const resolvedNoOpActionIds = this.mergeOutcomeActionIds(
+      result.resolvedNoOpActionIds,
+      followupResult.resolvedNoOpActionIds,
+    );
+    return {
+      processed: result.processed + followupResult.processed,
+      failed: result.failed + followupResult.failed,
+      movedToDeadLetter: result.movedToDeadLetter + followupResult.movedToDeadLetter,
+      earlyReturnReason: followupResult.earlyReturnReason,
+      // The follow-up pass owns the final blocked view. Reusing the first
+      // pass would report dependents that the rerun already settled.
+      blocked: followupResult.blocked,
+      remaining: followupResult.remaining,
+      remoteSuccessActionIds,
+      remoteSuccessCount: remoteSuccessActionIds?.length
+        ?? (result.remoteSuccessCount ?? 0) + (followupResult.remoteSuccessCount ?? 0),
+      resolvedNoOpActionIds,
+      resolvedNoOpCount: resolvedNoOpActionIds?.length
+        ?? (result.resolvedNoOpCount ?? 0) + (followupResult.resolvedNoOpCount ?? 0),
+      settledRemoteSuccessActionIds,
+      settledRemoteSuccessCount: settledRemoteSuccessActionIds?.length
+        ?? (result.settledRemoteSuccessCount ?? 0) + (followupResult.settledRemoteSuccessCount ?? 0),
+    };
+  }
+
+  private mergeOutcomeActionIds(
+    first: readonly string[] | undefined,
+    second: readonly string[] | undefined,
+  ): string[] | undefined {
+    if (first === undefined && second === undefined) return undefined;
+    return [...new Set([...(first ?? []), ...(second ?? [])])];
+  }
+
+  private emptyResult(reason?: ActionQueueBlockReason): ActionQueueProcessResult {
+    const pending = this.deps.pendingActions();
+    if (!reason) return { processed: 0, failed: 0, movedToDeadLetter: 0 };
+    return {
+      processed: 0,
+      failed: 0,
+      movedToDeadLetter: 0,
+      earlyReturnReason: reason,
+      remaining: pending.length,
+      blocked: pending.length === 0 ? undefined : {
+        total: pending.length,
+        byReason: { [reason]: pending.length },
+        actions: pending.map(action => ({
+          actionId: action.id,
+          reason,
+          entityType: action.entityType,
+          actionType: action.type,
+          syncState: action.syncState,
+        })),
+      },
+    };
   }
 
   private async acquireSyncWriterLease(): Promise<ActionQueueSyncWriterLeaseHandle | null> {
@@ -290,10 +350,13 @@ export class ActionQueueProcessingController {
         });
         break;
       }
-      if (this.shouldSkipQueuedAction(action, context)) {
+      const skip = this.shouldSkipQueuedAction(action, context);
+      if (skip.skip) {
+        if (skip.reason) this.recordBlocked(result, action, skip.reason, skip.detail);
         pushStartupTrace('action_queue.processing_action_skipped', {
           entityType: action.entityType,
           actionType: action.type,
+          reason: skip.reason,
         });
         continue;
       }
@@ -330,25 +393,45 @@ export class ActionQueueProcessingController {
     return true;
   }
 
-  private shouldSkipQueuedAction(action: QueuedAction, context: QueueProcessContext): boolean {
+  private shouldSkipQueuedAction(
+    action: QueuedAction,
+    context: QueueProcessContext,
+  ): { skip: boolean; reason?: ActionQueueBlockReason; detail?: string } {
     if (this.deps.storage.isAutomaticRetryProcessing && scheduleSyncReplayReconciliationRetry(
       action, context.processOwnerUserId, delay => this.deps.storage.scheduleRetry(delay),
-    )) return true;
+    )) return { skip: true, reason: 'backoff', detail: 'nextRetryAt' };
+    if (action.syncState === 'blocked_by_auth') {
+      return { skip: true, reason: 'blocked-by-auth' };
+    }
+    if (action.syncState === 'blocked_by_protocol') {
+      return { skip: true, reason: 'blocked-by-protocol' };
+    }
+    if (action.syncState === 'storage_frozen') {
+      return { skip: true, reason: 'persistence-failed', detail: 'storage-frozen' };
+    }
+
     const decision = getQueuedActionSkipDecision({
       action,
       currentPendingActions: this.deps.pendingActions(),
-      processQueueSnapshot: context.queue,
       failedCreateEntities: context.failedCreateEntities,
     });
-    if (!decision.shouldSkip) return false;
+    if (!decision.shouldSkip) return { skip: false };
 
     const logData = { actionId: action.id, type: action.type, entityKey: decision.entityKey };
-    if (decision.reason === 'failed-create') {
-      this.debug('跳过操作：依赖的 Create 尚未成功', logData);
-    } else if (decision.reason === 'pending-create') {
-      this.debug('跳过操作：队列中有未处理的 Create', logData);
+    switch (decision.reason) {
+      case 'held':
+        return { skip: true, reason: 'held', detail: 'sync-state-held' };
+      case 'failed-create':
+        this.debug('跳过操作：依赖的 Create 尚未成功', logData);
+        return { skip: true, reason: 'dependent-create', detail: 'failed-create' };
+      case 'pending-create':
+        this.debug('跳过操作：队列中有未处理的 Create', logData);
+        return { skip: true, reason: 'dependent-create', detail: 'pending-create' };
+      case 'missing-current-action':
+        return { skip: true };
+      default:
+        return { skip: true, reason: 'stale', detail: String(decision.reason) };
     }
-    return true;
   }
 
   private async handleMissingActionProcessor(
@@ -364,6 +447,7 @@ export class ActionQueueProcessingController {
         processorKey,
       });
       result.failed++;
+      this.recordBlocked(result, action, 'processor-unavailable', 'registration-pending');
       return false;
     }
 
@@ -378,6 +462,7 @@ export class ActionQueueProcessingController {
     }
 
     result.failed++;
+    this.recordBlocked(result, action, 'missing-processor', processorKey);
     return false;
   }
 
@@ -396,6 +481,12 @@ export class ActionQueueProcessingController {
       if (status === 'dead-letter') {
         result.movedToDeadLetter++;
         if (!stale) this.markCreateFailureIfNeeded(action, context, false);
+      } else if (status === 'persistence-failed') {
+        this.recordBlocked(result, action, 'persistence-failed', 'quarantine-persistence');
+      } else if (status === 'missing') {
+        this.recordBlocked(result, action, 'missing', 'quarantine-missing');
+      } else if (stale) {
+        this.recordBlocked(result, action, 'stale', 'quarantine-stale');
       }
       result.failed++;
       return stale || status === 'persistence-failed' || status === 'missing';
@@ -418,6 +509,7 @@ export class ActionQueueProcessingController {
         entityType: action.entityType,
         actionType: action.type,
       });
+      this.recordBlocked(result, action, 'local-handoff-waiting', 'writer-lease-required');
       return true;
     }
     const settledAction = this.deps.settleRetrySupersession
@@ -428,13 +520,17 @@ export class ActionQueueProcessingController {
         context.leaseSignal,
       )
       : action;
-    if (!settledAction) return true;
+    if (!settledAction) {
+      this.recordBlocked(result, action, 'stale', 'supersession-null');
+      return true;
+    }
     if (settledAction.localHandoff && (!context.leaseSignal
       || this.activeWriterLease?.handle?.mode === 'memory-only')) {
       pushStartupTrace('action_queue.processing_local_handoff', {
         entityType: action.entityType,
         actionType: action.type,
       });
+      this.recordBlocked(result, action, 'local-handoff-waiting', 'writer-lease-required');
       return true;
     }
     const syncingAction = this.isSelfSettledAttachmentReplay(settledAction) || settledAction.localHandoff
@@ -451,6 +547,7 @@ export class ActionQueueProcessingController {
         actionType: action.type,
         transitionReason: this.deps.getLastQueueTransitionReason(),
       });
+      this.recordBlocked(result, action, 'transition-failed', this.deps.getLastQueueTransitionReason() ?? 'unknown');
       return true;
     }
     const isCurrent = this.createProcessorFence(syncingAction, context);
@@ -459,6 +556,7 @@ export class ActionQueueProcessingController {
         entityType: action.entityType,
         actionType: action.type,
       });
+      this.recordBlocked(result, action, 'stale', 'processor-fence');
       return true;
     }
 
@@ -474,7 +572,7 @@ export class ActionQueueProcessingController {
         ? await processor(syncingAction, { leaseSignal: context.leaseSignal, isCurrent })
         : await processor(syncingAction);
       if (this.isFullFenceReplay(syncingAction) && !isCurrent()) {
-        return this.stopStaleFullFenceProcessing(context, result);
+        return this.stopStaleFullFenceProcessing(syncingAction, context, result);
       }
       pushStartupTrace('action_queue.processing_processor_resolved', {
         processorKey: syncingAction.entityType + ':' + syncingAction.type,
@@ -486,7 +584,7 @@ export class ActionQueueProcessingController {
         processorKey: syncingAction.entityType + ':' + syncingAction.type,
       });
       if (this.isFullFenceReplay(syncingAction) && !isCurrent()) {
-        return this.stopStaleFullFenceProcessing(context, result);
+        return this.stopStaleFullFenceProcessing(syncingAction, context, result);
       }
       return await this.handleProcessorException(syncingAction, error, context, result);
     } finally {
@@ -509,6 +607,7 @@ export class ActionQueueProcessingController {
 
     if (this.isStaleProcess(context.processGeneration)) {
       await this.settleStaleProcessorResult(action, success, retryError, context);
+      this.recordBlocked(result, action, 'stale', 'stale-process-settlement');
       success ? result.processed++ : result.failed++;
       pushStartupTrace('action_queue.processing_stale_settlement', {
         entityType: action.entityType,
@@ -522,7 +621,7 @@ export class ActionQueueProcessingController {
         actionId: action.id,
         success,
       });
-      success ? result.processed++ : result.failed++;
+      this.recordBlocked(result, action, 'lease-lost', 'settlement-lease-lost');
       pushStartupTrace('action_queue.processing_lease_lost_settlement', {
         entityType: action.entityType,
         actionType: action.type,
@@ -547,15 +646,16 @@ export class ActionQueueProcessingController {
             entityType: action.entityType,
             actionType: action.type,
           });
-          result.processed++;
+          this.recordBlocked(result, action, 'settle-failed', 'local-settlement-not-confirmed');
           return true;
         }
       }
+      this.deps.lifecycle.markActionSettledLocally(action.id);
       result.processed++;
       return false;
     }
 
-    if (this.isTaskQueueOnlyReplay(action, retryError)) return this.preserveTaskQueueOnlyReplay(context, result);
+    if (this.isTaskQueueOnlyReplay(action, retryError)) return this.preserveTaskQueueOnlyReplay(action, context, result);
     return await this.handleFailedProcessorResult(action, retryError, context, result);
   }
 
@@ -583,7 +683,7 @@ export class ActionQueueProcessingController {
         actionId: action.id,
         error: retryError,
       });
-      result.failed++;
+      this.recordBlocked(result, action, 'lease-lost', 'exception-lease-lost');
       pushStartupTrace('action_queue.processing_lease_lost_settlement', {
         entityType: action.entityType,
         actionType: action.type,
@@ -591,7 +691,7 @@ export class ActionQueueProcessingController {
       return true;
     }
 
-    if (this.isTaskQueueOnlyReplay(action, retryError)) return this.preserveTaskQueueOnlyReplay(context, result);
+    if (this.isTaskQueueOnlyReplay(action, retryError)) return this.preserveTaskQueueOnlyReplay(action, context, result);
     return await this.handleFailedProcessorResult(action, retryError, context, result);
   }
 
@@ -729,15 +829,25 @@ export class ActionQueueProcessingController {
       : details['reason'] === 'auth-pending' && details['entityId'] === taskId;
   }
 
-  private preserveTaskQueueOnlyReplay(context: QueueProcessContext, result: ActionQueueProcessResult): true {
+  private preserveTaskQueueOnlyReplay(
+    action: QueuedAction,
+    context: QueueProcessContext,
+    result: ActionQueueProcessResult,
+  ): true {
     this.suppressedSettledLifecycleTokens.add(context.processLifecycleToken);
     result.failed++;
+    this.recordBlocked(result, action, 'retry-scheduled', 'task-queue-only-replay');
     return true;
   }
 
-  private stopStaleFullFenceProcessing(context: QueueProcessContext, result: ActionQueueProcessResult): true {
+  private stopStaleFullFenceProcessing(
+    action: QueuedAction,
+    context: QueueProcessContext,
+    result: ActionQueueProcessResult,
+  ): true {
     this.suppressedSettledLifecycleTokens.add(context.processLifecycleToken);
     result.failed++;
+    this.recordBlocked(result, action, 'stale', 'full-fence-replay-stale');
     return true;
   }
 
@@ -804,7 +914,14 @@ export class ActionQueueProcessingController {
     if (retryResult === 'dead-letter') {
       result.movedToDeadLetter++;
       if (!settlementIsStale) this.markCreateFailureIfNeeded(action, context, true);
+    } else if (retryResult === 'persistence-failed') {
+      this.recordBlocked(result, action, 'persistence-failed', 'retry-settlement-persistence');
+    } else if (retryResult === 'missing') {
+      this.recordBlocked(result, action, 'missing', 'retry-settlement-missing');
+    } else if (retryResult === 'retry') {
+      this.recordBlocked(result, action, 'backoff', 'retry-scheduled');
     }
+    if (settlementIsStale) this.recordBlocked(result, action, 'stale', 'retry-settlement-stale');
     result.failed++;
     return settlementIsStale || retryResult === 'persistence-failed' || retryResult === 'missing';
   }
@@ -831,8 +948,42 @@ export class ActionQueueProcessingController {
     };
   }
 
+  private recordBlocked(
+    result: ActionQueueProcessResult,
+    action: QueuedAction,
+    reason: ActionQueueBlockReason,
+    detail?: string,
+  ): void {
+    const blocked = result.blocked ?? (result.blocked = { total: 0, byReason: {}, actions: [] });
+    if (blocked.actions.some(item => item.actionId === action.id)) return;
+    blocked.actions.push({
+      actionId: action.id,
+      reason,
+      detail,
+      entityType: action.entityType,
+      actionType: action.type,
+      syncState: action.syncState,
+    });
+    blocked.total = blocked.actions.length;
+    blocked.byReason[reason] = (blocked.byReason[reason] ?? 0) + 1;
+  }
+
   private finishQueueProcessing(context: QueueProcessContext, result: ActionQueueProcessResult): void {
-    const { remoteSuccessCount, resolvedNoOpCount } = this.deps.lifecycle.getActionOutcomeCounts(context.processLifecycleToken);
+    const remoteSuccessActionIds = [...this.deps.lifecycle.getRemoteSuccessActionIds(context.processLifecycleToken)];
+    const settledRemoteSuccessActionIds = [
+      ...this.deps.lifecycle.getSettledRemoteSuccessActionIds(context.processLifecycleToken),
+    ];
+    const resolvedNoOpActionIds = [...this.deps.lifecycle.getResolvedNoOpActionIds(context.processLifecycleToken)];
+    const remoteSuccessCount = remoteSuccessActionIds.length;
+    const settledRemoteSuccessCount = settledRemoteSuccessActionIds.length;
+    const resolvedNoOpCount = resolvedNoOpActionIds.length;
+    result.remaining = this.deps.pendingActions().length;
+    result.remoteSuccessActionIds = remoteSuccessActionIds;
+    result.remoteSuccessCount = remoteSuccessCount;
+    result.settledRemoteSuccessActionIds = settledRemoteSuccessActionIds;
+    result.resolvedNoOpCount = resolvedNoOpCount;
+    result.resolvedNoOpActionIds = resolvedNoOpActionIds;
+    result.settledRemoteSuccessCount = settledRemoteSuccessCount;
     const suppressSettled = this.suppressedSettledLifecycleTokens.delete(context.processLifecycleToken);
     try {
       this.deps.lifecycle.end(context.processLifecycleToken);
@@ -912,3 +1063,4 @@ export class ActionQueueProcessingController {
     }
   }
 }
+

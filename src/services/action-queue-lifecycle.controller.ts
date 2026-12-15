@@ -14,6 +14,7 @@ export class ActionQueueLifecycleController {
   private readonly settledListeners = new Set<() => void>();
   private activeTokens = new Set<number>();
   private remoteSuccessActionIdsByToken = new Map<number, Set<string>>();
+  private settledRemoteSuccessActionIdsByToken = new Map<number, Set<string>>();
   private resolvedNoOpActionIdsByToken = new Map<number, Set<string>>();
   private actionTokenById = new Map<string, number>();
   private nextToken = 0;
@@ -39,6 +40,7 @@ export class ActionQueueLifecycleController {
     const shouldNotifyStart = this.activeTokens.size === 0;
     this.activeTokens.add(token);
     this.remoteSuccessActionIdsByToken.set(token, new Set<string>());
+    this.settledRemoteSuccessActionIdsByToken.set(token, new Set<string>());
     this.resolvedNoOpActionIdsByToken.set(token, new Set<string>());
     if (shouldNotifyStart) {
       this.invokeLifecycleCallback(this.onStart);
@@ -106,6 +108,13 @@ export class ActionQueueLifecycleController {
     return true;
   }
 
+  markActionSettledLocally(actionId: string): boolean {
+    const token = this.actionTokenById.get(actionId);
+    if (token === undefined) return false;
+    this.settledRemoteSuccessActionIdsByToken.get(token)?.add(actionId);
+    return true;
+  }
+
   markActionResolvedWithoutRemote(actionId: string): boolean {
     const token = this.actionTokenById.get(actionId);
     if (token === undefined) return false;
@@ -120,8 +129,24 @@ export class ActionQueueLifecycleController {
     };
   }
 
+  getRemoteSuccessActionIds(token: number): ReadonlySet<string> {
+    return new Set(this.remoteSuccessActionIdsByToken.get(token) ?? []);
+  }
+
+  getSettledRemoteSuccessActionIds(token: number): ReadonlySet<string> {
+    const remoteIds = this.remoteSuccessActionIdsByToken.get(token);
+    const settledIds = this.settledRemoteSuccessActionIdsByToken.get(token);
+    if (!remoteIds || !settledIds) return new Set<string>();
+    return new Set([...settledIds].filter(actionId => remoteIds.has(actionId)));
+  }
+
+  getResolvedNoOpActionIds(token: number): ReadonlySet<string> {
+    return new Set(this.resolvedNoOpActionIdsByToken.get(token) ?? []);
+  }
+
   clearActionOutcomes(token: number): void {
     this.remoteSuccessActionIdsByToken.delete(token);
+    this.settledRemoteSuccessActionIdsByToken.delete(token);
     this.resolvedNoOpActionIdsByToken.delete(token);
     for (const [actionId, actionToken] of this.actionTokenById) {
       if (actionToken === token) {
@@ -138,3 +163,4 @@ export class ActionQueueLifecycleController {
     }
   }
 }
+

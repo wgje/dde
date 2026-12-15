@@ -50,10 +50,7 @@ export class RetryQueueRunnerSuccessController {
     }
 
     this.options.recordCompletedOperation(item);
-    if (!await this.options.removeItemsDurably(new Set([item.id]))) {
-      runtime.stoppedByBudget = true;
-      return 'break';
-    }
+    runtime.processedIds.add(item.id);
     runtime.successfulReplayCount++;
     this.options.recordCircuitSuccess();
     return 'continue';
@@ -81,3 +78,4 @@ export class RetryQueueRunnerSuccessController {
     });
   }
 }
+

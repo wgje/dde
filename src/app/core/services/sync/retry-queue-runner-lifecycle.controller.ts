@@ -1,14 +1,19 @@
 import type { LeaseHandle } from '../../../../services/sync-writer-lease.service';
 import { shouldRecoverStaleProcessingLock } from './retry-queue-processing';
 import { createRetryQueueSliceResult } from './retry-queue-runner-slice.helpers';
-import type { RetryQueueSliceOptions, RetryQueueSliceResult } from './retry-queue.types';
+import type {
+  RetryQueueBlockedSummary,
+  RetryQueueEarlyReturnReason,
+  RetryQueueSliceOptions,
+  RetryQueueSliceResult,
+} from './retry-queue.types';
 
 export interface RetryQueueRunnerLifecycleControllerOptions {
   isLifecycleClosed: () => boolean;
   isSessionExpired: () => boolean;
   isOnline: () => boolean;
   queueLength: () => number;
-  processQueue: () => Promise<void>;
+  processQueue: () => Promise<RetryQueueSliceResult>;
   currentTimer: () => ReturnType<typeof setInterval> | null;
   setTimer: (timer: ReturnType<typeof setInterval> | null) => void;
   isProcessing: () => boolean;
@@ -64,12 +69,17 @@ export class RetryQueueRunnerLifecycleController {
     startedAt: number,
     completed: boolean,
     processed = 0,
+    detail: {
+      earlyReturnReason?: RetryQueueEarlyReturnReason;
+      blocked?: RetryQueueBlockedSummary;
+    } = {},
   ): RetryQueueSliceResult {
     return createRetryQueueSliceResult({
       startedAt,
       completed,
       processed,
       remaining: this.options.queueLength(),
+      ...detail,
     });
   }
 
@@ -109,7 +119,9 @@ export class RetryQueueRunnerLifecycleController {
     this.options.debug('浏览器网络挂起窗口内暂停重试切片', {
       remainingCount: this.options.queueLength(),
     });
-    return this.createSliceResult(startedAt, false);
+    return this.createSliceResult(startedAt, false, 0, {
+      earlyReturnReason: 'suspended-window',
+    });
   }
 
   handleQueueSliceError(error: unknown, startedAt: number): RetryQueueSliceResult {
@@ -118,7 +130,9 @@ export class RetryQueueRunnerLifecycleController {
       tags: { operation: 'retryQueue.processQueueSlice' },
       extra: { queueSize: this.options.queueLength() },
     });
-    return this.createSliceResult(startedAt, false);
+    return this.createSliceResult(startedAt, false, 0, {
+      earlyReturnReason: 'processing-error',
+    });
   }
 
   async releaseQueueSliceLease(leaseHandle: Pick<LeaseHandle, 'release'>): Promise<void> {
@@ -146,3 +160,4 @@ export class RetryQueueRunnerLifecycleController {
     return true;
   }
 }
+

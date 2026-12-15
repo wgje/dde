@@ -1,10 +1,67 @@
 import type { ActionQueueProcessorResult } from './action-queue-processor-result.helpers';
 import type { QueuedAction } from './action-queue.types';
 
+export type ActionQueueBlockReason =
+  | 'already-processing'
+  | 'offline'
+  | 'queue-frozen'
+  | 'write-guard-blocked'
+  | 'defer-queue-processing'
+  | 'lease-retry-later'
+  | 'lease-unavailable'
+  | 'lease-lost'
+  | 'held'
+  | 'blocked-by-auth'
+  | 'blocked-by-protocol'
+  | 'backoff'
+  | 'retry-scheduled'
+  | 'dependent-create'
+  | 'processor-unavailable'
+  | 'missing-processor'
+  | 'persistence-failed'
+  | 'missing'
+  | 'stale'
+  | 'local-handoff-waiting'
+  | 'transition-failed'
+  | 'settle-failed';
+
+export interface ActionQueueBlockedAction {
+  actionId: string;
+  reason: ActionQueueBlockReason;
+  detail?: string;
+  entityType?: string;
+  actionType?: string;
+  syncState?: string;
+}
+
+export interface ActionQueueBlockedSummary {
+  total: number;
+  byReason: Partial<Record<ActionQueueBlockReason, number>>;
+  actions: ActionQueueBlockedAction[];
+}
+
 export type ActionQueueProcessResult = {
   processed: number;
   failed: number;
   movedToDeadLetter: number;
+  /** Present only when the pass returned before examining the queue. */
+  earlyReturnReason?: ActionQueueBlockReason;
+  /** Pending actions left by skips, deferrals, or unconfirmed settlement. */
+  blocked?: ActionQueueBlockedSummary;
+  /** pendingActions length after this pass. */
+  remaining?: number;
+  /** Remote writes confirmed during this pass; independent of local settlement. */
+  remoteSuccessCount?: number;
+  /** Unique action ids behind remoteSuccessCount. */
+  remoteSuccessActionIds?: string[];
+  /** Remote writes confirmed and not left blocked by local settlement. */
+  settledRemoteSuccessCount?: number;
+  /** Unique action ids behind settledRemoteSuccessCount. */
+  settledRemoteSuccessActionIds?: string[];
+  /** Actions acknowledged locally without a remote write. */
+  resolvedNoOpCount?: number;
+  /** Unique action ids behind resolvedNoOpCount. */
+  resolvedNoOpActionIds?: string[];
 };
 
 export type QueueProcessorContext = {
@@ -25,3 +82,4 @@ export type QueueProcessContext = {
   queue: QueuedAction[];
   failedCreateEntities: Set<string>;
 };
+

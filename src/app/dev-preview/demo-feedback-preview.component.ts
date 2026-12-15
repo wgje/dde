@@ -71,7 +71,7 @@ export class DemoFeedbackMemory {
     this.queueFreezeReason.set(state === 'sync-frozen' ? 'durable-storage-unverified' : null);
     this.queueSize.set(state === 'sync-frozen' ? 2 : 0);
     this.legacyReviewCount.set(['sync-review', 'sync-review-embedded', 'mobile-sync-review', 'sync-exported'].includes(state) ? 3 : 0);
-    this.result.set(state === 'sync-exported' ? '完整恢复包已模拟：包含待核对与冲突；未读取真实数据或下载文件' : '');
+    this.result.set(state === 'sync-exported' ? '完整恢复包已模拟：包含待核对与冲突；未读取真实数据或下载文件' : state === 'sync-panel-result' ? '同步结果面板入口（演示），未执行队列' : '');
     const failures: DeadLetterItem[] = state === 'sync-failures' ? [this.deadLetter()] : [];
     this.deadLetterQueue.set(failures);
     this.deadLetterSize.set(failures.length);
@@ -100,6 +100,8 @@ export class DemoFeedbackMemory {
     }]);
   }
 
+  showSyncPanelPreview(): void { this.result.set('同步结果面板入口（演示），未执行队列'); }
+  showConflictPanelPreview(): void { this.result.set('冲突面板入口（演示），未执行队列'); }
   private setUpdateDeferred(): void {
     this.result.set('更新已暂缓：本地改动与待同步队列已保留');
     this.messages.set([{
@@ -176,7 +178,7 @@ export const DEMO_FEEDBACK_PROVIDERS = [DemoFeedbackMemory,...[ActionQueueServic
  imports:[SyncStatusComponent,ToastContainerComponent,PwaInstallPromptBannerComponent,ParkingNoticeComponent],
  providers:DEMO_FEEDBACK_PROVIDERS,
  template:`<section class="feedback" data-testid="demo-feedback-preview">
- @switch(state()){@case('sync'){<app-sync-status />}@case('sync-failures'){<app-sync-status />}@case('sync-cleared'){<app-sync-status />}@case('sync-restored'){<app-sync-status [embedded]="true" />}@case('sync-expired'){<app-sync-status [embedded]="true" />}@case('sync-paused'){<app-sync-status [embedded]="true" />}@case('sync-upgrade-required'){<app-sync-status [embedded]="true" />}@case('sync-frozen'){<app-sync-status [embedded]="true" />}@case('sync-review-embedded'){<app-sync-status [embedded]="true" />}@case('mobile-sync-review'){<div style="width:390px;max-width:100%"><app-sync-status [embedded]="true" [sidebarSummary]="true" /></div>}@case('sync-review'){<app-sync-status />}@case('sync-exported'){<app-sync-status />}@case('sync-compact'){<app-sync-status [compact]="true" />}
+ @switch(state()){@case('sync'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" />}@case('sync-failures'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" />}@case('sync-cleared'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" />}@case('sync-restored'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [embedded]="true" />}@case('sync-expired'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [embedded]="true" />}@case('sync-paused'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [embedded]="true" />}@case('sync-upgrade-required'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [embedded]="true" />}@case('sync-frozen'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [embedded]="true" />}@case('sync-review-embedded'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [embedded]="true" />}@case('mobile-sync-review'){<div style="width:390px;max-width:100%"><app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [embedded]="true" [sidebarSummary]="true" /></div>}@case('sync-review'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" />}@case('sync-panel-result'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [embedded]="true" />}@case('sync-exported'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" />}@case('sync-compact'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [compact]="true" />}
  @case('pwa'){<app-pwa-install-prompt-banner top="24px" />}@case('parking-reminder'){<app-parking-notice />}@case('parking-eviction'){<app-parking-notice />}
  @default{<app-toast-container />}}
  </section><p role="status">{{memory.result()}}</p>`,styles:[`:host{display:block;min-width:0}.feedback{position:relative;transform:translateZ(0);min-height:300px;padding:16px;border:1px solid #d6d3d1;border-radius:12px}p{font-size:12px;margin-top:10px}`]})
@@ -186,3 +188,4 @@ export class DemoFeedbackPreviewComponent implements AfterViewInit {
  @Input({alias:'state'})set stateInput(state:string){this.state.set(state);this.memory.reset(state);}
  ngAfterViewInit():void {queueMicrotask(()=>{if(this.state()==='sync-failures')this.syncStatus?.showDeadLetters.set(true);});}
 }
+

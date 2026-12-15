@@ -44,6 +44,22 @@ export function registerRetryQueueReplayBehaviorSpecs(
     );
   });
 
+  it('project 成功重放必须进入 processedIds 并计入 durable remote success', async () => {
+    const { service, handler, authServiceMock, setOnline, createProject } = getContext();
+    const project = createProject('project-success-durable-count');
+    authServiceMock.currentUserId.mockReturnValue('owner-a');
+    service.add('project', 'upsert', project, undefined, 'owner-a');
+    setOnline(true);
+
+    const result = await service.processQueueSlice({ maxItems: 1, maxDurationMs: 1000 });
+
+    expect(handler.pushProject).toHaveBeenCalledOnce();
+    expect(result.processed).toBe(1);
+    expect(result.remoteSuccessCount).toBe(1);
+    expect(result.remaining).toBe(0);
+    expect(service.length).toBe(0);
+  });
+
   it('task replay handler 返回 false 时应保留队列项，避免 auth/tombstone 保护误删重试意图', async () => {
     const { service, handler, setOnline, createTask } = getContext();
     const task = createTask('task-auth-tombstone-replay-retained');
@@ -531,3 +547,4 @@ export function registerRetryQueueReplayBehaviorSpecs(
     );
   });
 }
+

@@ -29,6 +29,7 @@ export interface RetryQueueServiceSpecHarness {
   handler: RetryOperationHandler;
   authServiceMock: {
     currentUserId: ReturnType<typeof vi.fn>;
+    captureAuthIdentityFence: ReturnType<typeof vi.fn>;
     peekPersistedOwnerHint: ReturnType<typeof vi.fn>;
     peekPersistedSessionIdentity: ReturnType<typeof vi.fn>;
   };
@@ -238,6 +239,7 @@ function createRetryQueueServiceSpecMocks(): RetryQueueServiceSpecMocks {
   };
   const authServiceMock = {
     currentUserId: vi.fn((): string | null => 'test-user'),
+    captureAuthIdentityFence: vi.fn(() => 'test-auth-fence'),
     peekPersistedOwnerHint: vi.fn((): string | null => null),
     peekPersistedSessionIdentity: vi.fn((): {
       userId: string;
@@ -369,3 +371,4 @@ function createRetryQueueOperationHandler(
     onProcessingStateChange: vi.fn(),
   };
 }
+

@@ -184,7 +184,12 @@ describe('SyncStatusComponent', () => {
         {
           provide: RetryQueueService,
           useValue: {
-            processQueue: vi.fn().mockResolvedValue(undefined),
+            processQueue: vi.fn().mockResolvedValue({
+              processed: 0,
+              remaining: 0,
+              durationMs: 0,
+              completed: true,
+            }),
             getCapacityPercent: vi.fn().mockReturnValue(0),
             legacyReviewCount,
           },
@@ -611,27 +616,42 @@ describe('SyncStatusComponent', () => {
     view.destroy();
   });
 
-  it('frozen retry first verifies storage and does not start remote replay while still frozen', async () => {
+  it('manual sync opens the dashboard result panel without directly recovering storage', () => {
     queueFrozen.set(true);
-    await fixture.componentInstance.retryAll();
-    expect(actionQueueMock.retryFrozenStorage).toHaveBeenCalledOnce();
+    const opened = vi.fn();
+    fixture.componentInstance.openQueueCenterEvent.subscribe(opened);
+    fixture.componentInstance.retryAll();
+    expect(opened).toHaveBeenCalledOnce();
+    expect(actionQueueMock.retryFrozenStorage).not.toHaveBeenCalled();
     expect(actionQueueMock.processQueue).not.toHaveBeenCalled();
     expect(TestBed.inject(RetryQueueService).processQueue).not.toHaveBeenCalled();
-    expect(TestBed.inject(ToastService).warning).toHaveBeenCalledWith('存储待恢复', expect.any(String));
   });
 
-  it('retryAll 应先重放 RetryQueue，再处理 ActionQueue', async () => {
-    const retryQueue = TestBed.inject(RetryQueueService) as unknown as {
-      processQueue: ReturnType<typeof vi.fn>;
-    };
+  it('manual sync delegates queue execution exactly once to the dashboard', () => {
+    const opened = vi.fn();
+    fixture.componentInstance.openQueueCenterEvent.subscribe(opened);
+    fixture.componentInstance.retryAll();
+    expect(opened).toHaveBeenCalledOnce();
+    expect(actionQueueMock.processQueue).not.toHaveBeenCalled();
+    expect(TestBed.inject(RetryQueueService).processQueue).not.toHaveBeenCalled();
+  });
 
-    await fixture.componentInstance.retryAll();
+  it('embedded manual sync button opens the dashboard result panel once', () => {
+    (fixture.componentInstance as unknown as { embedded: ReturnType<typeof signal<boolean>> }).embedded = signal(true);
+    pendingActions.set([createQueuedAction('task')]);
+    fixture.detectChanges();
 
-    expect(actionQueueMock.processQueue).toHaveBeenCalledOnce();
-    expect(retryQueue.processQueue).toHaveBeenCalledWith(undefined, true);
-    expect(retryQueue.processQueue.mock.invocationCallOrder[0]).toBeLessThan(
-      actionQueueMock.processQueue.mock.invocationCallOrder[0],
-    );
+    const opened = vi.fn();
+    fixture.componentInstance.openQueueCenterEvent.subscribe(opened);
+    const button = fixture.nativeElement.querySelector('[data-testid=sync-status-open-sync-panel]') as HTMLButtonElement;
+    expect(button).not.toBeNull();
+    expect(button.textContent).toContain('查看并同步');
+    button.click();
+
+    expect(opened).toHaveBeenCalledOnce();
+    expect(actionQueueMock.processQueue).not.toHaveBeenCalled();
+    expect(TestBed.inject(RetryQueueService).processQueue).not.toHaveBeenCalled();
+    expect(TestBed.inject(ToastService).warning).not.toHaveBeenCalled();
   });
 
   it('legacy review opens the queue review center instead of retrying unrelated items', () => {
@@ -663,6 +683,22 @@ describe('SyncStatusComponent', () => {
     embedded.destroy();
   });
 
+  it('embedded sidebar status uses a flat row instead of a card', () => {
+    const embedded = TestBed.createComponent(SyncStatusComponent);
+    const component = embedded.componentInstance as unknown as MutableEmbeddedSyncStatusComponent;
+    component.embedded = signal(true);
+    embedded.detectChanges();
+
+    const panel = embedded.nativeElement.querySelector('[data-testid=sync-status-embedded-panel]') as HTMLElement;
+    const summary = panel?.querySelector('.sync-status-embedded-summary') as HTMLElement | null;
+    expect(panel).not.toBeNull();
+    expect(summary).not.toBeNull();
+    const panelStyle = getComputedStyle(panel);
+    expect(panelStyle.borderTopWidth).toBe('0px');
+    expect(['transparent', 'rgba(0, 0, 0, 0)']).toContain(panelStyle.backgroundColor);
+    expect(parseFloat(getComputedStyle(summary!).minHeight)).toBeCloseTo(44, 0);
+    embedded.destroy();
+  });
   it('mobile sidebar summary gives unresolved conflicts priority over review records', () => {
     const embedded = TestBed.createComponent(SyncStatusComponent);
     const component = embedded.componentInstance as unknown as MutableEmbeddedSyncStatusComponent;
@@ -703,12 +739,13 @@ describe('SyncStatusComponent', () => {
     expect(fixture.componentInstance.isExpanded()).toBe(true);
   });
 
-  it('manual sync keeps unresolved conflicts actionable after both queues finish', async () => {
+  it('manual review handoff never clears or toasts retained conflict evidence', () => {
     conflictCount.set(1);
-    await fixture.componentInstance.retryAll();
-    expect(TestBed.inject(ToastService).warning).toHaveBeenCalledWith(
-      '同步仍需处理', expect.stringContaining('1 个冲突'),
-    );
+    const opened = vi.fn();
+    fixture.componentInstance.openQueueCenterEvent.subscribe(opened);
+    fixture.componentInstance.retryAll();
+    expect(opened).toHaveBeenCalledOnce();
+    expect(TestBed.inject(ToastService).warning).not.toHaveBeenCalled();
   });
 
   it('resync reports durable queue acceptance without claiming cloud success or failure', async () => {
@@ -763,12 +800,15 @@ describe('SyncStatusComponent', () => {
     expect(native.querySelectorAll('button[data-testid="open-conflict-center-btn"]')).toHaveLength(0);
     expect(classNames).not.toMatch(/text-\[(9|10|11)px\]|text-xs/);
   });
-  it('manual sync reports retained failures and unknown-owner existence without deleting records', async () => {
+  it('manual sync leaves unknown-owner evidence untouched and delegates without a toast', () => {
     const review = TestBed.inject(RetryQueueService) as unknown as { hasUnknownOwnerLegacyReview: () => boolean };
     review.hasUnknownOwnerLegacyReview = () => true;
     const toast = TestBed.inject(ToastService);
-    await fixture.componentInstance.retryAll();
-    expect(toast.warning).toHaveBeenCalledWith('同步仍需核对', expect.stringContaining('未归属材料'));
+    const opened = vi.fn();
+    fixture.componentInstance.openQueueCenterEvent.subscribe(opened);
+    fixture.componentInstance.retryAll();
+    expect(opened).toHaveBeenCalledOnce();
+    expect(toast.warning).not.toHaveBeenCalled();
     expect(actionQueueMock.clearDeadLetterQueue).not.toHaveBeenCalled();
     expect(actionQueueMock.dismissDeadLetter).not.toHaveBeenCalled();
   });
@@ -998,3 +1038,4 @@ describe('SyncStatusComponent', () => {
     });
   });
 });
+

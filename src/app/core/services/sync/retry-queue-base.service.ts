@@ -730,7 +730,7 @@ export abstract class RetryQueueBase {
   protected abstract loadFromStorage(): Promise<void>;
   abstract persistNow(): Promise<boolean>;
   abstract closeStorageConnections(): Promise<void>;
-  abstract processQueue(maxItems?: number, manualTrigger?: boolean): Promise<void>;
+  abstract processQueue(maxItems?: number, manualTrigger?: boolean): Promise<RetryQueueSliceResult>;
   abstract processQueueSlice(options?: RetryQueueSliceOptions): Promise<RetryQueueSliceResult>;
   abstract checkCapacityWarning(): void;
   abstract getTypeBreakdown(): Record<string, number>;
@@ -755,3 +755,4 @@ export abstract class RetryQueueBase {
   abstract stopLoop(): void;
 
 }
+

@@ -112,6 +112,50 @@ export function registerRetryQueueCapacityAndSliceSpecs(
     expect(handler.onProcessingStateChange).toHaveBeenCalledWith(false, 0);
   });
 
+  it('离线 processQueue 返回阻塞原因和剩余队列而不是空洞成功', async () => {
+    const { service, handler, setOnline, createTask } = getContext();
+    service.add('task', 'upsert', createTask('offline-blocked-result'), 'p-offline-blocked');
+    setOnline(false);
+
+    const result = await service.processQueue();
+
+    expect(result).toMatchObject({
+      processed: 0,
+      remaining: 1,
+      completed: true,
+      earlyReturnReason: 'offline-or-circuit-open',
+    });
+    expect(result.blocked?.total).toBe(1);
+    expect(result.blocked?.byReason['offline-or-circuit-open']).toBe(1);
+    expect(result.blocked?.items[0]).toMatchObject({
+      entityType: 'task',
+      operation: 'upsert',
+      retryCount: 0,
+    });
+    expect(handler.pushTask).not.toHaveBeenCalled();
+  });
+
+  it('processQueue 把远端确认数与已检查项分开报告', async () => {
+    const { service, setOnline, createTask } = getContext();
+    service.add(
+      'task',
+      'upsert',
+      createTask('confirmed-result'),
+      'p-confirmed',
+      undefined,
+      undefined,
+      'task_full_upsert',
+    );
+    setOnline(true);
+
+    const result = await service.processQueue();
+
+    expect(result.processed).toBe(1);
+    expect(result.remoteSuccessCount).toBe(1);
+    expect(result.remaining).toBe(0);
+    expect(result.earlyReturnReason).toBeUndefined();
+  });
+
   it('processQueue 过期清扫应把非黑匣子项隔离保留而不是静默删除', async () => {
     // §5.6：24h 过期项停止自动回放（业务边界不变），但必须落 legacy-review
     // 终态证据；此前仅 blackbox 有 conflict 证据，task/project/connection 直接蒸发
@@ -174,7 +218,7 @@ export function registerRetryQueueCapacityAndSliceSpecs(
     const { service, loggerCategory, setOnline, createTask } = getContext();
     service.add('task', 'upsert', createTask('emergency-process-info-failure'), 'p-emergency');
     setOnline(true);
-    const processQueueSpy = vi.spyOn(service, 'processQueue').mockResolvedValue(undefined);
+    const processQueueSpy = vi.spyOn(service, 'processQueue').mockResolvedValue({ processed: 0, remaining: 0, durationMs: 0, completed: true });
     loggerCategory.info.mockImplementationOnce(() => {
       throw new Error('info failed');
     });
@@ -293,6 +337,7 @@ export function registerRetryQueueCapacityAndSliceSpecs(
     expect(handler.pushTask).toHaveBeenCalledOnce();
     expect(result.completed).toBe(false);
     expect(result.remaining).toBe(1);
+    expect(result.remoteSuccessCount).toBe(0);
     expect(service.getItems().map(item => item.id)).toEqual([expect.any(String)]);
     expect(service.getItems()[0]?.data.id).toBe(task.id);
   });
@@ -547,3 +592,4 @@ export function registerRetryQueueCapacityAndSliceSpecs(
   registerRetryQueueCapacitySpecs(getContext);
   registerRetryQueueSliceSpecs(getContext);
 }
+
