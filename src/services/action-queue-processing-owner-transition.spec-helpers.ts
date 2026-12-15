@@ -72,7 +72,7 @@ export function registerActionQueueProcessingOwnerTransitionSpecs({
     setNetworkStatus(true);
     const result = await service.processQueue();
     expect(mockSyncWriterLeaseService.requestLease).toHaveBeenCalledOnce();
-    expect(result).toEqual({ processed: processorCalls, failed: 0, movedToDeadLetter: 0 });
+    expect(result).toMatchObject({ processed: processorCalls, failed: 0, movedToDeadLetter: 0 });
     expect(processor).toHaveBeenCalledTimes(processorCalls);
     expect(service.queueSize()).toBe(processorCalls === 0 ? 1 : 0);
   });
@@ -100,7 +100,7 @@ export function registerActionQueueProcessingOwnerTransitionSpecs({
     service.enqueue(createTestProjectAction());
 
     setNetworkStatus(true);
-    await expect(service.processQueue()).resolves.toEqual({
+    await expect(service.processQueue()).resolves.toMatchObject({
       processed: 0,
       failed: 1,
       movedToDeadLetter: 0,
@@ -127,7 +127,7 @@ export function registerActionQueueProcessingOwnerTransitionSpecs({
     expect(service.validateProcessors([])).toEqual([]);
 
     setNetworkStatus(true);
-    await expect(service.processQueue()).resolves.toEqual({
+    await expect(service.processQueue()).resolves.toMatchObject({
       processed: 0,
       failed: 1,
       movedToDeadLetter: 0,
@@ -152,7 +152,7 @@ export function registerActionQueueProcessingOwnerTransitionSpecs({
     service.storage.saveQueueToStorage();
 
     setNetworkStatus(true);
-    await expect(service.processQueue()).resolves.toEqual({
+    await expect(service.processQueue()).resolves.toMatchObject({
       processed: 0,
       failed: 1,
       movedToDeadLetter: 0,
@@ -258,7 +258,7 @@ export function registerActionQueueProcessingOwnerTransitionSpecs({
       });
 
       rejectProcessing?.(new Error('network timeout'));
-      await expect(processingPromise).resolves.toEqual({
+      await expect(processingPromise).resolves.toMatchObject({
         processed: 0,
         failed: 1,
         movedToDeadLetter: 0,

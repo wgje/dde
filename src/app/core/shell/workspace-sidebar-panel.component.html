@@ -382,17 +382,17 @@
 
   <!-- 桌面同步状态独立于工具滚动栈；手机只保留一行摘要。 -->
   @if (!template().state.isMobile()) {
-  <div data-testid="sidebar-desktop-sync" class="shrink-0 max-h-[min(30dvh,240px)] overflow-y-auto overscroll-contain px-3 py-1">
+  <div data-testid="sidebar-desktop-sync" class="shrink-0 max-h-[min(30dvh,240px)] overflow-y-auto overscroll-contain px-2">
     @defer (when template().state.focusSyncControllers.mountState.shouldMountDeferredSyncStatus()) {
       <app-sync-status data-testid="sync-status" [embedded]="true" (openConflictCenter)="template().interaction.actions.openDashboardAtConflicts()" (openQueueCenter)="template().interaction.actions.openDashboardAtQueue()"></app-sync-status>
     } @placeholder {
-      <div class="flex h-7 items-center gap-2 rounded-md px-2" style="background: color-mix(in srgb, var(--theme-card-bg) 46%, var(--theme-bg)); color: var(--theme-text);">
+      <div class="flex h-11 items-center gap-2 px-2" style="height: 2.75rem; border: 0; background: transparent; color: var(--theme-text);">
         <div class="h-2 w-2 animate-pulse rounded-full" style="background: color-mix(in srgb, var(--theme-text) 38%, transparent);"></div>
         <span class="text-sm">检查状态...</span>
       </div>
     } @error {
       <!-- 同步状态组件加载失败，显示离线占位 -->
-      <div class="flex h-7 items-center gap-2 rounded-md px-2" style="background: color-mix(in srgb, var(--theme-card-bg) 46%, var(--theme-bg)); color: var(--theme-text-dark);">
+      <div class="flex h-11 items-center gap-2 px-2" style="height: 2.75rem; border: 0; background: transparent; color: var(--theme-text-dark);">
         <div class="h-2 w-2 rounded-full bg-amber-500"></div>
         <span class="text-sm">状态不可用</span>
       </div>
@@ -430,16 +430,16 @@
   </div>
 
   @if (template().state.isMobile()) {
-    <div data-testid="sidebar-sync-summary" class="shrink-0 px-2 py-1">
+    <div data-testid="sidebar-sync-summary" class="shrink-0 px-2">
       @defer (when template().state.focusSyncControllers.mountState.shouldMountDeferredSyncStatus()) {
         <app-sync-status data-testid="sync-status" [embedded]="true" [sidebarSummary]="true" (openConflictCenter)="template().interaction.actions.openDashboardAtConflicts()" (openQueueCenter)="template().interaction.actions.openDashboardAtQueue()"></app-sync-status>
       } @placeholder {
-        <div class="flex h-11 items-center gap-2.5 rounded-lg border px-3" style="border-color: var(--theme-border); background: color-mix(in srgb, var(--theme-card-bg) 58%, var(--theme-bg)); color: var(--theme-text);">
+        <div data-testid="sidebar-sync-summary-placeholder" class="flex h-11 items-center gap-2 px-2" style="height: 2.75rem; border: 0; background: transparent; color: var(--theme-text);">
           <div class="h-2.5 w-2.5 flex-shrink-0 animate-pulse rounded-full" style="background: color-mix(in srgb, var(--theme-text) 38%, transparent);"></div>
           <span class="min-w-0 flex-1 truncate text-sm font-medium">同步状态</span>
         </div>
       } @error {
-        <div class="flex h-11 items-center gap-2.5 rounded-lg border px-3" style="border-color: var(--theme-border); background: color-mix(in srgb, var(--theme-card-bg) 58%, var(--theme-bg)); color: var(--theme-text-dark);">
+        <div data-testid="sidebar-sync-summary-error" class="flex h-11 items-center gap-2 px-2" style="height: 2.75rem; border: 0; background: transparent; color: var(--theme-text-dark);">
           <div class="h-2.5 w-2.5 flex-shrink-0 rounded-full bg-amber-400 dark:bg-amber-500"></div>
           <span class="min-w-0 flex-1 truncate text-sm font-medium">状态不可用</span>
         </div>

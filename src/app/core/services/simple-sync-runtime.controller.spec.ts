@@ -351,6 +351,55 @@ describe('SimpleSyncRuntimeController', () => {
     expect(deps.retryQueueService.startLoop).toHaveBeenCalledTimes(1);
   });
 
+  it('exposes an explicit legacy task-upsert capability and rejects non-task identities', async () => {
+    const reconcileTaskPushUnknownOutcome = vi.fn().mockResolvedValue('settled' as const);
+    (deps as unknown as { reconcileTaskPushUnknownOutcome: typeof reconcileTaskPushUnknownOutcome })
+      .reconcileTaskPushUnknownOutcome = reconcileTaskPushUnknownOutcome;
+    controller.setupRetryQueueHandler();
+    const handler = vi.mocked(deps.retryQueueService.setOperationHandler).mock.calls[0]?.[0] as
+      | {
+          reconcileLegacyTaskUpsertReview?: (input: {
+            item: {
+              type: string;
+              operation: string;
+              projectId?: string;
+              sourceUserId?: string;
+              operationId: string;
+              data: { id: string };
+            };
+            ownerUserId: string;
+            operationId: string;
+            evidenceDigest: string;
+          }) => Promise<{ status: string; reason?: string }>;
+        }
+      | undefined;
+    const operationId = '00000000-0000-4000-8000-000000000404';
+    const taskItem = {
+      type: 'task',
+      operation: 'upsert',
+      projectId: 'project-1',
+      sourceUserId: 'user-1',
+      operationId,
+      data: { id: 'task-1' },
+    };
+
+    await expect(handler!.reconcileLegacyTaskUpsertReview!({
+      item: taskItem,
+      ownerUserId: 'user-1',
+      operationId,
+      evidenceDigest: 'sha256:test',
+    })).resolves.toEqual({ status: 'settled' });
+    expect(reconcileTaskPushUnknownOutcome).toHaveBeenCalledWith(taskItem.data, 'project-1');
+
+    await expect(handler!.reconcileLegacyTaskUpsertReview!({
+      item: { ...taskItem, type: 'connection' },
+      ownerUserId: 'user-1',
+      operationId,
+      evidenceDigest: 'sha256:test',
+    })).resolves.toMatchObject({ status: 'unknown' });
+    expect(reconcileTaskPushUnknownOutcome).toHaveBeenCalledTimes(1);
+  });
+
   it('connection retry handler should require sync RPC to preserve operationId idempotency', async () => {
     controller.setupRetryQueueHandler();
     const handler = vi.mocked(deps.retryQueueService.setOperationHandler).mock.calls[0]?.[0] as

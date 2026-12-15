@@ -61,69 +61,30 @@
 
     <!-- 内容区域 -->
     <div class="dashboard-main min-h-0 flex-1 space-y-3 overflow-y-auto p-3 custom-scrollbar sm:space-y-4 sm:p-4">
+      @if (manualSyncResult(); as result) {
+        <div class="manual-sync-result" role="status" aria-live="polite" data-testid="manual-sync-result">
+          <strong>{{ result.title }}</strong>
+          <p>{{ result.message }}</p>
+          @if (result.requiresConflictReview) { <button class="status-link" (click)="setActiveTab('conflicts')">查看冲突 →</button> }
+        </div>
+      }
+
 
       <!-- ========== Tab: 状态概览 ========== -->
       @if (activeTab() === 'status') {
-        <!-- 状态概览卡片 -->
-        <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
-          <!-- 同步状态 -->
-          <div class="p-3 rounded-xl border transition-all"
-               [class.border-green-200]="isLoggedIn() && isOnline() && !offlineMode() && !hasIssues()"
-               [class.bg-green-50]="isLoggedIn() && isOnline() && !offlineMode() && !hasIssues()"
-               [class.border-amber-200]="!isOnline() || offlineMode() || !isLoggedIn()"
-               [class.bg-amber-50]="!isOnline() || offlineMode() || !isLoggedIn()"
-               [class.border-blue-200]="isSyncing()"
-               [class.bg-blue-50]="isSyncing()">
-            <div class="flex items-center gap-2 mb-1.5">
-              <div class="w-2 h-2 rounded-full"
-                   [class.bg-green-500]="isLoggedIn() && isOnline() && !offlineMode() && !hasIssues()"
-                   [class.bg-amber-500]="!isOnline() || offlineMode() || !isLoggedIn()"
-                   [class.bg-blue-500]="isSyncing()" [class.animate-pulse]="isSyncing()"></div>
-              <span class="text-sm font-bold text-slate-500 uppercase tracking-wider">同步状态</span>
-            </div>
-            <div class="text-sm font-semibold"
-                 [class.text-green-700]="isLoggedIn() && isOnline() && !offlineMode() && !hasIssues()"
-                 [class.text-amber-700]="!isOnline() || offlineMode() || !isLoggedIn()"
-                 [class.text-blue-700]="isSyncing()">
-              {{ detailedStatus() }}
-            </div>
+        <section class="status-overview" aria-label="同步状态概览">
+          <div class="status-line"><span>同步状态</span><strong>{{ detailedStatus() }}</strong></div>
+          <div class="status-line">
+            <button class="status-link" (click)="setActiveTab('queue')">待同步 <strong>{{ pendingCount() + retryQueueItems().length }}</strong></button>
+            @if (pendingCount() > 0 || retryQueueItems().length > 0) {
+              <button class="queue-action-button" (click)="retryAll()" [disabled]="isProcessing() || isRetrying()">{{ isRetrying() || isProcessing() ? '同步中…' : '立即同步' }}</button>
+            }
           </div>
-
-          <!-- 待处理操作（点击跳转队列 tab） -->
-          <div class="p-3 rounded-xl border transition-all cursor-pointer"
-               (click)="queueBadgeCount() > 0 ? activeTab.set('queue') : null"
-               [ngClass]="{ 'border-slate-200 dark:border-stone-700 bg-slate-50 dark:bg-stone-800': queueBadgeCount() === 0, 'border-amber-200 dark:border-amber-700 bg-amber-50 dark:bg-amber-900/30 hover:border-amber-300': queueBadgeCount() > 0 }">
-            <div class="flex items-center gap-2 mb-1.5">
-              <svg class="w-3.5 h-3.5 text-slate-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
-              <span class="text-sm font-bold text-slate-500 uppercase tracking-wider">待处理操作</span>
-            </div>
-            <div class="flex items-center justify-between">
-              <span class="text-xl font-bold" [class.text-slate-300]="queueBadgeCount() === 0" [class.text-amber-600]="queueBadgeCount() > 0">{{ pendingCount() }}</span>
-              @if (pendingCount() > 0) {
-                <button (click)="$event.stopPropagation(); retryAll()" [disabled]="isProcessing()"
-                  class="px-2 py-1 text-sm font-bold bg-amber-100 dark:bg-amber-800 hover:bg-amber-200 dark:hover:bg-amber-700 text-amber-700 dark:text-amber-200 rounded-lg transition-colors disabled:opacity-50 shadow-sm">
-                  {{ isProcessing() ? '同步中...' : '立即同步' }}
-                </button>
-              }
-            </div>
-            <p class="review-count-split" data-testid="status-queue-split">操作队列 {{ pendingCount() }} · 重试队列 {{ retryQueueItems().length }} · 待核对 {{ legacyReviewCount() }}</p>
-          </div>
-
-          <!-- 数据冲突（点击跳转冲突 tab） -->
-          <div class="p-3 rounded-xl border transition-all cursor-pointer"
-               (click)="conflictCount() > 0 ? activeTab.set('conflicts') : null"
-               [ngClass]="{ 'border-slate-200 dark:border-stone-700 bg-slate-50 dark:bg-stone-800': conflictCount() === 0, 'border-red-200 dark:border-red-700 bg-red-50 dark:bg-red-900/30 hover:border-red-300': conflictCount() > 0 }">
-            <div class="flex items-center gap-2 mb-1.5">
-              <svg class="w-3.5 h-3.5 text-slate-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/></svg>
-              <span class="text-sm font-bold text-slate-500 uppercase tracking-wider">数据冲突</span>
-            </div>
-            <div class="flex items-center justify-between">
-              <span class="text-xl font-bold" [class.text-slate-300]="conflictCount() === 0" [class.text-red-600]="conflictCount() > 0">{{ conflictCount() }}</span>
-              @if (conflictCount() > 0) { <span class="text-sm text-red-500 font-medium">点击查看 →</span> }
-            </div>
-          </div>
-        </div>
-
+          <div class="status-line"><button class="status-link" (click)="setActiveTab('conflicts')">数据冲突 <strong>{{ conflictCount() }}</strong></button></div>
+          @if (legacyReviewCount() > 0) {
+            <div class="status-line"><button class="status-link" (click)="setActiveTab('queue')">历史待核对 <strong>{{ legacyReviewCount() }}</strong></button></div>
+          }
+        </section>
         <!-- 离线模式提示（安心感设计） -->
         @if (!isOnline()) {
           <div class="p-3 bg-sky-50 dark:bg-sky-900/30 border border-sky-200 dark:border-sky-800/50 rounded-lg flex items-start gap-2">
@@ -626,7 +587,7 @@
               <span class="review-count-badge" data-testid="legacy-review-count">{{ legacyReviewCount() }}</span>
             }
           </header>
-          <p class="review-explain">这些记录被隔离保留，不会自动重放。归档只表示已核对并留存证据，不代表已同步到云端。</p>
+          <p class="review-note">原始操作已保留。归档仅留存证据，不等于同步。</p>
           @if (legacyReviewReadError()) {
             <p class="review-error" role="alert">{{ legacyReviewReadError() }}</p>
           }
@@ -656,18 +617,26 @@
                     <span class="review-item-type">{{ entry.item.type }} · {{ entry.item.operation }}</span>
                     <span class="review-item-time">{{ formatDate(entry.quarantinedAt) }}</span>
                   </div>
-                  <dl class="review-meta">
-                    <div><dt>原因</dt><dd>{{ entry.reason || '未记录' }}</dd></div>
-                    <div><dt>项目</dt><dd>{{ entry.item.projectId || '未关联项目' }}</dd></div>
-                    <div><dt>操作</dt><dd>{{ entry.item.operationId }}</dd></div>
-                    <div><dt>指纹</dt><dd>{{ shortDigest(entry.evidenceDigest) }}</dd></div>
-                    <div><dt>保留</dt><dd>{{ 1 + (entry.retainedVersions?.length ?? 0) }} 个版本</dd></div>
-                  </dl>
+                  <p class="review-note">{{ entry.reason === 'expired-on-load' ? '超过自动重试期限，原操作已保留' : entry.reason === 'max-retries-on-load' ? '已达到自动重试上限，原操作已保留' : entry.reason || '需要核对写入来源' }}</p>
                   <details class="review-payload">
-                    <summary class="review-payload-summary">查看原始内容</summary>
+                    <summary class="review-payload-summary">原始内容与操作信息</summary>
+                    <dl class="review-meta">
+                      <div><dt>原因</dt><dd>{{ entry.reason || '未记录' }}</dd></div>
+                      <div><dt>项目</dt><dd>{{ entry.item.projectId || '未关联项目' }}</dd></div>
+                      <div><dt>操作</dt><dd>{{ entry.item.operationId }}</dd></div>
+                      <div><dt>指纹</dt><dd>{{ shortDigest(entry.evidenceDigest) }}</dd></div>
+                      <div><dt>保留</dt><dd>{{ 1 + (entry.retainedVersions?.length ?? 0) }} 个版本</dd></div>
+                    </dl>
                     <pre class="review-payload-body">{{ describeLegacyPayload(entry) }}</pre>
                   </details>
                   <div class="review-actions">
+                    @if (isRecoverableLegacyTaskUpsert(entry)) {
+                      <button type="button" class="review-action review-recover" data-testid="legacy-review-recover"
+                        [disabled]="!canRecoverLegacyEntry(entry) || !!legacyReviewBusyOperationId()"
+                        (click)="recoverLegacyReviewEntry(entry)">
+                        {{ legacyReviewBusyOperationId() === entry.item.operationId ? '正在核对…' : canRecoverLegacyEntry(entry) ? '重新核对' : '需先导出恢复包' }}
+                      </button>
+                    }
                     <button type="button" class="review-action review-archive" data-testid="legacy-review-archive"
                       [disabled]="!canArchiveLegacyEntry(entry) || !!legacyReviewBusyOperationId()"
                       (click)="archiveLegacyReviewEntry(entry)">

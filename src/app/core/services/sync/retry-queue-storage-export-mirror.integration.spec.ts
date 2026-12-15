@@ -173,8 +173,15 @@ function setMemoryQueue(service: RetryQueueServiceSpecHarness['service'], items:
 
 describe('RetryQueue storage to strict export mirror', () => {
   it('fails closed on a different queue identity and preserves memory plus original DB/LS evidence', async () => {
-    const task = createTask('concurrent-entity');
-    const oldItem = createItem(task.id, OLD_OPERATION, '2026-12-14T00:00:00.000Z', 'old-queue-item');
+    const task = createTask(crypto.randomUUID());
+    // Keep the persisted fixture loadable: production storage rejects non-UUID
+    // entity IDs and items older than MAX_ITEM_AGE before evaluating identity.
+    const oldItem = createItem(
+      task.id,
+      OLD_OPERATION,
+      new Date(Date.now() - 60_000).toISOString(),
+      'old-queue-item',
+    );
     const currentItem = createItem(task.id, CURRENT_OPERATION, '2020-01-01T00:00:00.000Z', 'current-queue-item');
     await seedRetryQueueDb([oldItem]);
     writeLocalMirror([oldItem]);

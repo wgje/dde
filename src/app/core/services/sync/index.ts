@@ -29,6 +29,13 @@ export type {
   RetryOperationHandler,
   TaskDeleteBaseUpdatedAtMap,
 } from './retry-queue.service';
+export type {
+  LegacyTaskUpsertReviewRecoveryInput,
+  LegacyTaskUpsertReviewRecoveryResult,
+  LegacyTaskUpsertReviewRecoveryStatus,
+  LegacyTaskUpsertReviewReconcileInput,
+  LegacyTaskUpsertReviewReconcileResult,
+} from './retry-queue.types';
 
 // 实时订阅与轮询 (Sprint 9)
 export { RealtimePollingService } from './realtime-polling.service';

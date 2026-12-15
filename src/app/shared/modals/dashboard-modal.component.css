@@ -129,3 +129,25 @@
 .dashboard-panel .review-action { min-height:44px; padding:8px 12px; border:1px solid var(--line); border-radius:8px; color:var(--ink); background:var(--surface); font:inherit; }
 .dashboard-panel .review-action:disabled { opacity:.5; cursor:not-allowed; }
 .dashboard-panel .review-action:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+
+/* Status and queues share the sidebar's quiet rows, without nested card surfaces. */
+.dashboard-panel .status-overview { display:grid; }
+.dashboard-panel .status-line { display:flex; align-items:center; justify-content:space-between; gap:16px; min-height:56px; padding:10px 0; border-bottom:1px solid var(--line); font-size:14px; }
+.dashboard-panel .status-line > strong { font-weight:500; text-align:right; }
+.dashboard-panel .status-link { display:inline-flex; align-items:center; gap:12px; min-height:44px; padding:0; border:0; background:transparent; color:var(--ink); font:inherit; text-align:left; cursor:pointer; }
+.dashboard-panel .status-link:hover { color:var(--accent); }
+.dashboard-panel .status-link:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
+.dashboard-panel .manual-sync-result { border-left:2px solid var(--accent); padding:4px 0 4px 12px; color:var(--ink); font-size:14px; }
+.dashboard-panel .manual-sync-result strong { font-weight:600; }
+.dashboard-panel .manual-sync-result p { margin:4px 0 0; line-height:1.6; color:var(--muted); overflow-wrap:anywhere; }
+.dashboard-panel .review-count, .dashboard-panel .review-details, .dashboard-panel .queue-action-bar, .dashboard-panel .review-section, .dashboard-panel .review-item { border:0; border-radius:0; background:transparent; box-shadow:none; }
+.dashboard-panel .review-count { padding:8px 0; }
+.dashboard-panel .review-count + .review-count { padding-left:12px; border-left:1px solid var(--line); }
+.dashboard-panel .review-details { border-block:1px solid var(--line); }
+.dashboard-panel .review-details-summary { padding-inline:0; }
+.dashboard-panel .queue-action-bar { padding:8px 0; }
+.dashboard-panel .review-section { padding:16px 0 0; border-top:1px solid var(--line); }
+.dashboard-panel .review-item { padding:12px 0; border-top:1px solid var(--line); }
+.dashboard-panel .review-item-head { border:0; padding-bottom:0; }
+.dashboard-panel .review-meta { gap:0 12px; }
+.dashboard-panel .review-count-value { font-size:20px; font-weight:500; }

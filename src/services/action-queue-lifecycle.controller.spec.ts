@@ -102,6 +102,24 @@ describe('ActionQueueLifecycleController', () => {
     });
   });
 
+  it('仅返回同时完成远端写入和本地结算的 action id', () => {
+    const lifecycle = new ActionQueueLifecycleController();
+    const token = lifecycle.begin();
+    lifecycle.trackAction(token, 'settled-action');
+    lifecycle.trackAction(token, 'remote-only-action');
+
+    expect(lifecycle.markActionSyncedRemotely('settled-action')).toBe(true);
+    expect(lifecycle.markActionSyncedRemotely('remote-only-action')).toBe(true);
+    expect(lifecycle.markActionSettledLocally('settled-action')).toBe(true);
+    expect(lifecycle.markActionSettledLocally('missing-action')).toBe(false);
+
+    expect([...lifecycle.getRemoteSuccessActionIds(token)]).toEqual([
+      'settled-action',
+      'remote-only-action',
+    ]);
+    expect([...lifecycle.getSettledRemoteSuccessActionIds(token)]).toEqual(['settled-action']);
+  });
+
   it('结束 action 和清理 token 后不再保留 action tracking 状态', () => {
     const lifecycle = new ActionQueueLifecycleController();
     const token = lifecycle.begin();

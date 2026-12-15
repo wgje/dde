@@ -103,9 +103,13 @@ describe('RetryQueueRunnerFinalizationController', () => {
     const refreshedItem = createItem('item-1', 'operation-new');
     const context = createController({ visibleQueue: [refreshedItem] });
     const runtime = createRuntime([snapshotItem], [snapshotItem.id]);
+    context.controller.recordRemoteSuccess(runtime, snapshotItem.id);
 
-    await expect(context.controller.removeProcessedItems(runtime)).resolves.toBe(true);
+    const result = await context.controller.removeProcessedItems(runtime);
 
+    expect(result.persisted).toBe(true);
+    expect(result.durablyRemovedIds.size).toBe(0);
+    expect(result.settledRemoteSuccessCount).toBe(0);
     expect(context.visibleQueue).toEqual([refreshedItem]);
     expect(context.removeItemsFromAllViews).not.toHaveBeenCalled();
     expect(context.persistNow).not.toHaveBeenCalled();
@@ -132,9 +136,14 @@ describe('RetryQueueRunnerFinalizationController', () => {
       [refreshedSnapshot, currentItem],
       [refreshedSnapshot.id, currentItem.id],
     );
+    context.controller.recordRemoteSuccess(runtime, refreshedSnapshot.id);
+    context.controller.recordRemoteSuccess(runtime, currentItem.id);
 
-    await expect(context.controller.removeProcessedItems(runtime)).resolves.toBe(true);
+    const result = await context.controller.removeProcessedItems(runtime);
 
+    expect(result.persisted).toBe(true);
+    expect(result.durablyRemovedIds).toEqual(new Set([currentItem.id]));
+    expect(result.settledRemoteSuccessCount).toBe(1);
     const removedIds = context.removeItemsFromAllViews.mock.calls[0]?.[0];
     expect(Array.from(removedIds ?? [])).toEqual([currentItem.id]);
     expect(context.visibleQueue).toEqual([refreshedCurrent]);
@@ -192,8 +201,10 @@ describe('RetryQueueRunnerFinalizationController', () => {
       [visibleItem.id, hiddenItem.id],
     );
 
-    await expect(context.controller.removeProcessedItems(runtime)).resolves.toBe(false);
+    const result = await context.controller.removeProcessedItems(runtime);
 
+    expect(result.persisted).toBe(false);
+    expect(result.durablyRemovedIds.size).toBe(0);
     const removedIds = context.removeItemsFromAllViews.mock.calls[0]?.[0];
     expect(context.visibleQueue).toEqual([visibleItem]);
     expect(context.hiddenQueue).toEqual([hiddenItem]);
@@ -217,8 +228,10 @@ describe('RetryQueueRunnerFinalizationController', () => {
     });
     const runtime = createRuntime([item], [item.id]);
 
-    await expect(context.controller.removeProcessedItems(runtime)).resolves.toBe(false);
+    const result = await context.controller.removeProcessedItems(runtime);
 
+    expect(result.persisted).toBe(false);
+    expect(result.durablyRemovedIds.size).toBe(0);
     expect(context.visibleQueue).toEqual([item]);
     expect(runtime.stoppedByBudget).toBe(true);
     expect(context.warn).toHaveBeenNthCalledWith(
@@ -248,7 +261,10 @@ describe('RetryQueueRunnerFinalizationController', () => {
     context.setVisibleQueue([concurrentItem]);
     persistence.resolve(false);
 
-    await expect(removal).resolves.toBe(false);
+    const result = await removal;
+
+    expect(result.persisted).toBe(false);
+    expect(result.durablyRemovedIds.size).toBe(0);
     expect(context.visibleQueue).toEqual([processedItem, concurrentItem]);
   });
 
@@ -267,7 +283,11 @@ describe('RetryQueueRunnerFinalizationController', () => {
     context.setVisibleQueue([refreshedItem]);
     persistence.resolve(false);
 
-    await expect(removal).resolves.toBe(false);
+    const result = await removal;
+
+    expect(result.persisted).toBe(false);
+    expect(result.durablyRemovedIds.size).toBe(0);
+    expect(result.settledRemoteSuccessCount).toBe(0);
     expect(context.visibleQueue).toEqual([refreshedItem]);
   });
 });

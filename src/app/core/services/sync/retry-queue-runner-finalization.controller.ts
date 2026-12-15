@@ -18,25 +18,55 @@ export interface RetryQueueRunnerFinalizationControllerOptions {
   warn: (message: string, data?: unknown) => void;
 }
 
+export interface RetryQueueProcessedItemRemovalResult {
+  persisted: boolean;
+  durablyRemovedIds: ReadonlySet<string>;
+  settledRemoteSuccessCount: number;
+}
+
 export class RetryQueueRunnerFinalizationController {
+  private readonly remoteSuccessItemIdsByRuntime = new WeakMap<RetryQueueSliceRuntime, Set<string>>();
+
   constructor(private readonly options: RetryQueueRunnerFinalizationControllerOptions) {}
 
-  async removeProcessedItems(runtime: RetryQueueSliceRuntime): Promise<boolean> {
+  recordRemoteSuccess(runtime: RetryQueueSliceRuntime, itemId: string): void {
+    const itemIds = this.remoteSuccessItemIdsByRuntime.get(runtime) ?? new Set<string>();
+    itemIds.add(itemId);
+    this.remoteSuccessItemIdsByRuntime.set(runtime, itemIds);
+  }
+
+  async removeProcessedItems(runtime: RetryQueueSliceRuntime): Promise<RetryQueueProcessedItemRemovalResult> {
     if (runtime.processedIds.size === 0) {
-      return false;
+      return this.createRemovalResult(runtime, false, new Set());
     }
 
     const removableIds = this.collectRemovableIds(runtime);
     if (removableIds.size === 0) {
-      return true;
+      return this.createRemovalResult(runtime, true, new Set());
     }
 
     if (await this.removeItemsDurably(removableIds)) {
-      return true;
+      return this.createRemovalResult(runtime, true, removableIds);
     }
 
     runtime.stoppedByBudget = true;
-    return false;
+    return this.createRemovalResult(runtime, false, new Set());
+  }
+
+  private createRemovalResult(
+    runtime: RetryQueueSliceRuntime,
+    persisted: boolean,
+    durablyRemovedIds: ReadonlySet<string>,
+  ): RetryQueueProcessedItemRemovalResult {
+    const remoteSuccessItemIds = this.remoteSuccessItemIdsByRuntime.get(runtime);
+    let settledRemoteSuccessCount = 0;
+    if (persisted && remoteSuccessItemIds) {
+      for (const itemId of remoteSuccessItemIds) {
+        if (durablyRemovedIds.has(itemId)) settledRemoteSuccessCount++;
+      }
+    }
+    this.remoteSuccessItemIdsByRuntime.delete(runtime);
+    return { persisted, durablyRemovedIds, settledRemoteSuccessCount };
   }
 
   async removeItemsDurably(

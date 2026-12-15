@@ -5,6 +5,7 @@ import type {
   TaskDeleteBaseUpdatedAtMap,
 } from '../../../../services/action-queue.types';
 import type { Task, Project, Connection, BlackBoxEntry } from '../../../../models';
+import type { RetryQueueBlockReason } from './retry-queue-processing';
 
 export type { TaskDeleteBaseUpdatedAtMap } from '../../../../services/action-queue.types';
 import type { LegacyRetryReviewArchiveMark } from '../../../../services/legacy-retry-review-backup.helpers';
@@ -181,6 +182,60 @@ export interface LegacyRetryReviewArchiveRecord extends LegacyRetryReviewArchive
   record: LegacyRetryReviewItem;
 }
 
+export interface LegacyTaskUpsertReviewReconcileInput {
+  item: RetryQueueItem;
+  ownerUserId: string;
+  operationId: string;
+  evidenceDigest: string;
+}
+
+export type LegacyTaskUpsertReviewReconcileResult =
+  | { status: 'settled'; reason?: string }
+  | { status: 'replay'; reason?: string }
+  | { status: 'unknown'; reason?: string };
+
+export interface LegacyTaskUpsertReviewRecoveryInput {
+  operationId: string;
+  evidenceDigest: string;
+}
+
+export type LegacyTaskUpsertReviewRecoveryStatus =
+  | 'settled'
+  | 'replay-queued'
+  | 'unknown'
+  | 'unsupported'
+  | 'not-found'
+  | 'evidence-changed'
+  | 'owner-mismatch'
+  | 'owner-changed'
+  | 'not-exported'
+  | 'lease-unavailable'
+  | 'persistence-failed'
+  | 'identity-conflict'
+  | 'already-queued'
+  | 'storage-unavailable'
+  | 'handler-unavailable'
+  | 'reconcile-failed';
+
+export type LegacyReviewQueueRestoreResult =
+  | 'queued'
+  | 'already-present'
+  | 'identity-conflict'
+  | 'persistence-failed'
+  | 'owner-changed'
+  | 'storage-unavailable';
+
+export interface LegacyTaskUpsertReviewRecoveryResult {
+  status: LegacyTaskUpsertReviewRecoveryStatus;
+  operationId: string;
+  evidenceDigest: string;
+  ownerUserId?: string;
+  taskId?: string;
+  queued?: boolean;
+  reviewMarked?: boolean;
+  reason?: string;
+}
+
 /**
  * 重试操作处理器接口
  * 由 SimpleSyncService 实现，提供实际的推送方法
@@ -216,6 +271,13 @@ export interface RetryOperationHandler {
    * 判定服务端是否已包含该队列项承载的写入。缺省实现视为 `replay`（保持旧行为）。
    */
   reconcileUnknownOutcome?(item: RetryQueueItem): Promise<RetryQueueUnknownOutcomeReconcileResult>;
+  /**
+   * 显式的 legacy task-upsert 核对能力。只有实现此方法的 handler 才能让隔离的
+   * task upsert 进入恢复 API；不得用 reconcileUnknownOutcome 的默认 replay 代替能力证明。
+   */
+  reconcileLegacyTaskUpsertReview?(
+    input: LegacyTaskUpsertReviewReconcileInput,
+  ): Promise<LegacyTaskUpsertReviewReconcileResult>;
   isSessionExpired(): boolean;
   isOnline(): boolean;
   onProcessingStateChange(processing: boolean, pendingCount: number): void;
@@ -234,11 +296,44 @@ export interface RetryQueueSliceOptions {
   _forcedRecovery?: boolean;
 }
 
+export type RetryQueueEarlyReturnReason =
+  | RetryQueueBlockReason
+  | 'lifecycle-closed'
+  | 'write-guard-blocked'
+  | 'manual-window-closed'
+  | 'persistence-failed'
+  | 'lease-retry-later'
+  | 'lease-unavailable'
+  | 'reconciliation-pending'
+  | 'suspended-window'
+  | 'processing-error';
+
+export interface RetryQueueBlockedItem {
+  itemId: string;
+  reason: RetryQueueEarlyReturnReason;
+  entityType: RetryableEntityType;
+  operation: RetryableOperation;
+  retryCount: number;
+  remoteOutcome?: RetryQueueRemoteOutcome;
+}
+
+export interface RetryQueueBlockedSummary {
+  total: number;
+  byReason: Partial<Record<RetryQueueEarlyReturnReason, number>>;
+  items: RetryQueueBlockedItem[];
+}
+
 export interface RetryQueueSliceResult {
   processed: number;
   remaining: number;
   durationMs: number;
   completed: boolean;
+  /** Present when this pass returned before consuming the queue. */
+  earlyReturnReason?: RetryQueueEarlyReturnReason;
+  /** Pending items left by this pass, grouped by blocker. */
+  blocked?: RetryQueueBlockedSummary;
+  /** Remote writes confirmed and durably settled locally during this pass. */
+  remoteSuccessCount?: number;
 }
 
 export interface NormalizedQueueSliceOperationIds {
