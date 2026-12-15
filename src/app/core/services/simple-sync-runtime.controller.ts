@@ -14,6 +14,8 @@ import type { TaskWriteIntent } from '../../../services/sync-rpc-client.service'
 import type {
   ConnectivityRecoveryService,
   RealtimePollingService,
+  LegacyTaskUpsertReviewReconcileInput,
+  LegacyTaskUpsertReviewReconcileResult,
   RetryOperationHandler,
   RetryQueueItem,
   RetryQueueService,
@@ -162,6 +164,7 @@ export class SimpleSyncRuntimeController {
       pushTask: (task, pid, sourceUserId, writeIntent, operationId) =>
         this.deps.pushTask(task, pid, false, true, sourceUserId, false, writeIntent, operationId),
       reconcileUnknownOutcome: (item) => this.reconcileUnknownOutcomeRetryItem(item),
+      reconcileLegacyTaskUpsertReview: input => this.reconcileLegacyTaskUpsertReview(input),
       deleteTask: (tid, pid, sourceUserId, fromRetryQueue, baseUpdatedAt, operationId) =>
         this.deps.deleteTask(tid, pid, sourceUserId, fromRetryQueue ?? true, baseUpdatedAt, operationId),
       pushProject: (project, sourceUserId, taskIdsToDelete, taskDeleteBaseUpdatedAtMap, operationId) =>
@@ -286,6 +289,32 @@ export class SimpleSyncRuntimeController {
       return 'replay';
     }
     return await this.deps.reconcileTaskPushUnknownOutcome(item.data as Task, item.projectId);
+  }
+
+  /**
+   * Explicit capability for legacy-review recovery. Do not route this through
+   * reconcileUnknownOutcome: a missing task capability must stay unknown instead
+   * of inheriting its optimistic replay fallback.
+   */
+  private async reconcileLegacyTaskUpsertReview(
+    input: LegacyTaskUpsertReviewReconcileInput,
+  ): Promise<LegacyTaskUpsertReviewReconcileResult> {
+    const item = input.item;
+    if (item.type !== 'task' || item.operation !== 'upsert' || !item.projectId
+      || input.operationId !== item.operationId || input.ownerUserId !== item.sourceUserId) {
+      return { status: 'unknown', reason: 'unsupported-identity' };
+    }
+    if (this.deps.syncState().sessionExpired) {
+      return { status: 'unknown', reason: 'session-expired' };
+    }
+    if (!this.deps.state().isOnline || this.deps.supabase.isOfflineMode()) {
+      return { status: 'unknown', reason: 'offline' };
+    }
+    const status = await this.deps.reconcileTaskPushUnknownOutcome(
+      item.data as Task,
+      item.projectId,
+    );
+    return { status };
   }
 
   private async handleProjectRetry(

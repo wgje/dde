@@ -2,6 +2,7 @@ import type { Task, Project, Connection, BlackBoxEntry } from '../../../../model
 import type { TaskWriteIntent } from '../../../../services/sync-rpc-client.service';
 import { localBackupUiRestoreWriterQuiescence } from '../../../../services/local-backup-ui-restore-writer-quiescence.service';
 import { isValidUUID } from '../../../../utils/validation';
+import { canonicalizePersistedValue } from '../../../../services/action-queue-identity.helpers';
 import {
   areStringArraysEqual as areStringArraysEqualPure,
   buildBlackBoxRetryDataFingerprint as buildBlackBoxRetryDataFingerprintPure,
@@ -25,6 +26,7 @@ import {
 import { RetryQueueBase } from './retry-queue-base.service';
 import type {
   RefreshedRetryQueueItemDraft,
+  LegacyReviewQueueRestoreResult,
   RetryQueueAddRequest,
   RetryQueueAddTarget,
   RetryQueueData,
@@ -261,6 +263,95 @@ export abstract class RetryQueueItemsLayer extends RetryQueueBase {
     });
     return false;
   }); }
+
+  /**
+   * Legacy-review-only recovery: preserve the original queue id, entity id and
+   * operationId while proving one durable write. This deliberately bypasses
+   * entity-level coalescing; any existing identity must be inspected by the caller.
+   */
+  protected async enqueueLegacyReviewItemDurably(
+    item: RetryQueueItem,
+    ownerUserId: string,
+  ): Promise<LegacyReviewQueueRestoreResult> {
+    return localBackupUiRestoreWriterQuiescence.runAsync(ownerUserId, 'retry-queue', async () => {
+      if (this.getCurrentOwnerUserId() !== ownerUserId) return 'owner-changed';
+
+      const allItems = [...this.queue, ...this.hiddenQueueItems];
+      const identity = this.buildLegacyReviewItemIdentity(item);
+      if (!identity) return 'identity-conflict';
+      const sameQueueId = allItems.find(candidate => candidate.id === item.id);
+      if (sameQueueId) {
+        return sameQueueId.operationId === item.operationId
+          && sameQueueId.data.id === item.data.id
+          && this.resolveItemOwnerUserId(sameQueueId) === ownerUserId
+          && this.buildLegacyReviewItemIdentity(sameQueueId) === identity
+          ? 'already-present'
+          : 'identity-conflict';
+      }
+
+      const sameOperation = allItems.filter(candidate =>
+        candidate.operationId === item.operationId
+        && candidate.data.id === item.data.id
+        && this.resolveItemOwnerUserId(candidate) === ownerUserId);
+      if (sameOperation.length > 0) {
+        return sameOperation.length === 1
+          && this.buildLegacyReviewItemIdentity(sameOperation[0]) === identity
+          ? 'already-present'
+          : 'identity-conflict';
+      }
+
+      const sameEntity = allItems.find(candidate =>
+        candidate.type === item.type
+        && candidate.data.id === item.data.id
+        && this.resolveItemOwnerUserId(candidate) === ownerUserId);
+      if (sameEntity) return 'identity-conflict';
+
+      const previousVisibleQueue = [...this.queue];
+      const previousHiddenQueue = [...this.hiddenQueueItems];
+      this.queue.push({
+        ...item,
+        sourceUserId: ownerUserId,
+        retryCount: 0,
+        createdAt: Date.now(),
+      });
+      this.touchQueueState();
+      if (await this.persistNow()) {
+        this.checkCapacityWarning();
+        return 'queued';
+      }
+
+      this.queue = previousVisibleQueue;
+      this.hiddenQueueItems = previousHiddenQueue;
+      this.touchQueueState();
+      this.saveToStorage();
+      this.checkCapacityWarning();
+      this.logger.warn('LegacyReview 恢复入队持久化未确认，已回滚内存队列', {
+        itemId: item.id,
+        operationId: item.operationId,
+        dataId: item.data.id,
+        ownerUserId,
+      });
+      return 'persistence-failed';
+    });
+  }
+
+  private buildLegacyReviewItemIdentity(item: RetryQueueItem): string {
+    try {
+      return canonicalizePersistedValue({
+        type: item.type,
+        operation: item.operation,
+        data: item.data,
+        projectId: item.projectId,
+        sourceUserId: item.sourceUserId,
+        operationId: item.operationId,
+        writeIntent: item.writeIntent,
+        taskIdsToDelete: item.taskIdsToDelete,
+        taskDeleteBaseUpdatedAtMap: item.taskDeleteBaseUpdatedAtMap,
+      });
+    } catch {
+      return '';
+    }
+  }
 
   protected addInternal(
     type: RetryableEntityType, operation: RetryableOperation, data: RetryQueueData,

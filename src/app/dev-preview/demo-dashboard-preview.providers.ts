@@ -20,6 +20,8 @@ import type {
   LegacyRetryReviewExportSnapshot,
   LegacyRetryReviewExportToken,
   LegacyReviewArchiveResult,
+  LegacyTaskUpsertReviewRecoveryInput,
+  LegacyTaskUpsertReviewRecoveryResult,
   RetryQueueItem,
 } from '../core/services/sync/retry-queue.types';
 import {
@@ -34,6 +36,7 @@ export class DemoDashboardMemoryService {
   readonly deadLetterSize = signal(0);
   readonly deadLetterQueue = signal<DeadLetterItem[]>([]);
   private rejectDismiss = false;
+  private queueBlocked = false;
   readonly isProcessing = signal(false);
   readonly currentUserId = signal<string | null>(null);
   private exportMode: DemoRawExportMode = 'safe';
@@ -49,6 +52,8 @@ export class DemoDashboardMemoryService {
   private readonly reviewEntries = signal<LegacyRetryReviewEntry[]>([]);
   private readonly reviewArchive = signal<LegacyRetryReviewArchiveRecord[]>([]);
   private reviewExport: LegacyRetryReviewExportToken | null = null;
+  private legacyRecoveryMode: 'unknown' | 'settled' | 'replay-queued' = 'unknown';
+  private legacyRecoveryMarkFails = false;
   readonly conflictData = () => {
     const record = this.conflict;
     if (!record?.remoteProject) return null;
@@ -65,18 +70,32 @@ export class DemoDashboardMemoryService {
   };
 
   private seedQueueDiagnostics(state: string): void {
-    const reviewState = state === 'review' || state === 'review-archived';
+    const reviewRecoveryState = state.startsWith('review-recover');
+    const reviewState = state === 'review' || state === 'review-archived' || reviewRecoveryState;
     this.queueSize.set(state === 'queue' || reviewState ? 2 : 0);
     this.pendingActions.set(state === 'queue' || reviewState ? createActionQueueFixture() : []);
     this.retryItems.set(state === 'queue' || reviewState ? createRetryQueueFixture() : []);
-    this.reviewEntries.set(state === 'review' ? createLegacyReviewFixture() : []);
+    this.reviewEntries.set(state === 'review' || reviewRecoveryState ? createLegacyReviewFixture() : []);
     this.reviewArchive.set(state === 'review-archived' ? createLegacyReviewArchiveFixture() : []);
     this.reviewExport = null;
+    this.legacyRecoveryMode = state === 'review-recover-settled'
+      ? 'settled'
+      : state === 'review-recover-replay' || state === 'review-recover-mark-failed'
+        ? 'replay-queued'
+        : 'unknown';
+    this.legacyRecoveryMarkFails = state === 'review-recover-mark-failed';
     this.syncState.update(value => ({ ...value, pendingCount: reviewState ? 1 : 0 }));
   }
 
   reset(state: string): void {
     this.seedQueueDiagnostics(state);
+    this.queueBlocked = state === 'queue-blocked' || state === 'queue-blocked-result';
+    if (state.startsWith('queue-blocked')) {
+      this.pendingActions.set(createActionQueueFixture());
+      this.queueSize.set(2);
+      this.retryItems.set(createRetryQueueFixture());
+      this.syncState.update(value => ({ ...value, pendingCount: 1 }));
+    }
     this.message.set('');
     this.rejectDismiss = state === 'dismiss-failed';
     this.conflictReadUnavailable = state === 'conflicts-unavailable';
@@ -111,7 +130,7 @@ export class DemoDashboardMemoryService {
     this.deadLetterQueue.set(failures);
     this.deadLetterSize.set(failures.length);
     this.conflictCount.set(this.conflict ? 1 : 0);
-    this.currentUserId.set(this.conflict?.ownerUserId ?? null);
+    this.currentUserId.set(this.conflict?.ownerUserId ?? (state.startsWith('queue') || state.startsWith('review') ? DEMO_EXPORT_OWNER : null));
     this.exportMode = demoRawExportMode(state);
     this.seedSafetyExport(state);
   }
@@ -129,11 +148,14 @@ export class DemoDashboardMemoryService {
     const record = this.conflict;
     return record?.remoteProject ? { ...record, remoteProject: record.remoteProject } : null;
   }
-  async processQueue(): Promise<void> {
+  async processQueue() {
+    if (this.queueBlocked) return { processed: 0, failed: 0, movedToDeadLetter: 0, earlyReturnReason: 'lease-retry-later' as const };
+    const processed = this.queueSize() + this.retryItems().length;
     this.queueSize.set(0);
     this.pendingActions.set([]);
     this.retryItems.set([]);
     this.syncState.update(value => ({ ...value, pendingCount: 0 }));
+    return { processed, failed: 0, movedToDeadLetter: 0, remoteSuccessCount: processed, settledRemoteSuccessCount: processed };
   }
   getItems(): RetryQueueItem[] { return structuredClone(this.retryItems()); }
   async getLegacyReviewEntries(): Promise<LegacyRetryReviewEntry[]> {
@@ -201,6 +223,83 @@ export class DemoDashboardMemoryService {
     }]);
     return { archived: true, reason: 'archived', operationId, archivedAt };
   }
+  async recoverLegacyTaskUpsertReview(
+    input: LegacyTaskUpsertReviewRecoveryInput,
+  ): Promise<LegacyTaskUpsertReviewRecoveryResult> {
+    const entry = this.reviewEntries().find(item => item.item.operationId === input.operationId);
+    const failure = (
+      status: LegacyTaskUpsertReviewRecoveryResult['status'],
+    ): LegacyTaskUpsertReviewRecoveryResult => ({
+      status,
+      operationId: input.operationId,
+      evidenceDigest: input.evidenceDigest,
+    });
+    if (!entry) return failure('not-found');
+    if (!this.reviewExport?.digests.includes(input.evidenceDigest)) return failure('not-exported');
+    if (entry.item.type !== 'task' || entry.item.operation !== 'upsert'
+      || entry.ownerUserId !== DEMO_EXPORT_OWNER || entry.item.sourceUserId !== DEMO_EXPORT_OWNER) {
+      return failure('unsupported');
+    }
+    if (this.legacyRecoveryMode === 'unknown') return failure('unknown');
+    if (this.legacyRecoveryMode === 'settled') {
+      if (this.legacyRecoveryMarkFails) {
+        return {
+          ...failure('settled'),
+          ownerUserId: DEMO_EXPORT_OWNER,
+          taskId: entry.item.data.id,
+          reviewMarked: false,
+        };
+      }
+      this.reviewEntries.update(list => list.filter(item => item !== entry));
+      this.reviewArchive.update(list => [...list, this.toRecoveryArchiveRecord(entry, 'reconciled-settled')]);
+      return {
+        ...failure('settled'),
+        ownerUserId: DEMO_EXPORT_OWNER,
+        taskId: entry.item.data.id,
+        reviewMarked: true,
+      };
+    }
+    if (!this.retryItems().some(item => item.operationId === entry.item.operationId)) {
+      this.retryItems.update(list => [...list, structuredClone(entry.item)]);
+    }
+    if (this.legacyRecoveryMarkFails) {
+      return {
+        ...failure('replay-queued'),
+        ownerUserId: DEMO_EXPORT_OWNER,
+        taskId: entry.item.data.id,
+        queued: true,
+        reviewMarked: false,
+      };
+    }
+    this.reviewEntries.update(list => list.filter(item => item !== entry));
+    this.reviewArchive.update(list => [...list, this.toRecoveryArchiveRecord(entry, 'replay-queued')]);
+    return {
+      ...failure('replay-queued'),
+      ownerUserId: DEMO_EXPORT_OWNER,
+      taskId: entry.item.data.id,
+      queued: true,
+      reviewMarked: true,
+    };
+  }
+
+  private toRecoveryArchiveRecord(
+    entry: LegacyRetryReviewEntry,
+    reason: 'reconciled-settled' | 'replay-queued',
+  ): LegacyRetryReviewArchiveRecord {
+    const now = new Date().toISOString();
+    return {
+      archivedAt: now,
+      exportToken: this.reviewExport!.token,
+      exportedAt: this.reviewExport!.exportedAt,
+      evidenceDigest: entry.evidenceDigest,
+      operationId: entry.item.operationId,
+      id: entry.item.id,
+      reason,
+      quarantinedAt: entry.quarantinedAt,
+      record: structuredClone(entry),
+    };
+  }
+
   getLegacyReviewArchive(): LegacyRetryReviewArchiveRecord[] {
     return structuredClone(this.reviewArchive());
   }
@@ -516,7 +615,10 @@ function createLegacyReviewFixture(): LegacyRetryReviewEntry[] {
     },
     evidenceDigest: demoDigest(),
   });
-  return [make('旧版队列项缺少写入意图', '保留的本地任务 A'), make('跨账号归属未知', '保留的本地任务 B')];
+  const crossOwner = make('legacy-owner-unknown', '保留的本地任务 B');
+  crossOwner.ownerUserId = 'other-owner';
+  crossOwner.item = { ...crossOwner.item, sourceUserId: 'other-owner' };
+  return [make('expired-on-load', '保留的本地任务 A'), crossOwner];
 }
 
 function createLegacyReviewArchiveFixture(): LegacyRetryReviewArchiveRecord[] {

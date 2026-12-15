@@ -62,11 +62,12 @@ export class DemoDashboardPreviewComponent implements AfterViewInit {
   }
   private applyFixtureTab(): void {
     const value = this.state().replace(/-(dark|light)$/, '');
-    const tab = value.startsWith('safety-export') || value === 'queue' || value === 'review' || value === 'review-archived' || value.startsWith('failures') || value === 'dismissed' || value === 'dismiss-failed'
+    const tab = value.startsWith('safety-export') || value.startsWith('queue') || value === 'review' || value.startsWith('review-recover') || value === 'review-archived' || value.startsWith('failures') || value === 'dismissed' || value === 'dismiss-failed'
       ? 'queue'
       : ['decision-pending', 'decision-ready', 'conflicts', 'conflicts-design', 'conflicts-preview-unconfirmed', 'conflicts-unavailable', 'conflicts-stale-snapshot', 'conflicts-strict-v1-blocked', 'resolved'].includes(value) || value.startsWith('conflicts-') ? 'conflicts' : 'status';
     if (!this.dashboard) return;
     this.dashboard.setActiveTab(tab);
+    if (value === 'queue-blocked-result') this.dashboard.manualSyncResult.set({ title: '同步暂未推进', message: '仍有 3 项待同步。等待其他窗口释放同步权。' });
     if (tab === 'queue' && value !== 'queue') this.dashboard.showDeadLetters.set(true);
   }
 }

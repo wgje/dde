@@ -155,7 +155,7 @@ describe('ActionQueueProcessingController trace boundary', () => {
 
     const result = await controller.processQueue();
 
-    expect(result).toEqual({ processed: 0, failed: 0, movedToDeadLetter: 0 });
+    expect(result).toMatchObject({ processed: 0, failed: 0, movedToDeadLetter: 0 });
     expect(traceCalls(traceSpy)).toContainEqual({
       event: 'action_queue.processing_invoked',
       data: undefined,
@@ -172,7 +172,7 @@ describe('ActionQueueProcessingController trace boundary', () => {
 
     const result = await controller.processQueue();
 
-    expect(result).toEqual({ processed: 1, failed: 0, movedToDeadLetter: 0 });
+    expect(result).toMatchObject({ processed: 1, failed: 0, movedToDeadLetter: 0 });
     expect(processor).toHaveBeenCalledTimes(1);
     expect(deps.settleSuccessfulAction).toHaveBeenCalledTimes(1);
     expect(traceCalls(traceSpy).map(entry => entry.event)).toEqual([
@@ -194,7 +194,7 @@ describe('ActionQueueProcessingController trace boundary', () => {
 
     const result = await controller.processQueue();
 
-    expect(result).toEqual({ processed: 0, failed: 1, movedToDeadLetter: 0 });
+    expect(result).toMatchObject({ processed: 0, failed: 1, movedToDeadLetter: 0 });
     expect(processor).not.toHaveBeenCalled();
     expect(traceCalls(traceSpy)).toContainEqual({
       event: 'action_queue.processing_missing_processor',
@@ -212,7 +212,7 @@ describe('ActionQueueProcessingController trace boundary', () => {
     await vi.waitFor(() => expect(durableMove).toHaveBeenCalledOnce());
     expect(deps.storage.moveToDeadLetter).not.toHaveBeenCalled();
     acknowledge('persistence-failed');
-    expect(await pending).toEqual({ processed: 0, failed: 1, movedToDeadLetter: 0 });
+    expect(await pending).toMatchObject({ processed: 0, failed: 1, movedToDeadLetter: 0 });
     expect(deps.pendingActions()).toEqual([action]);
   });
   it('stops the queue when missing-processor recovery cannot commit', async () => {
@@ -220,19 +220,19 @@ describe('ActionQueueProcessingController trace boundary', () => {
     const unknown = { ...action, id: crypto.randomUUID(), entityType: 'unknown' as never, timestamp: 0 };
     deps.pendingActions.set([unknown, action]);
     Object.assign(deps.storage, { moveToDeadLetterDurably: vi.fn(async () => 'persistence-failed') });
-    expect(await controller.processQueue()).toEqual({ processed: 0, failed: 1, movedToDeadLetter: 0 });
+    expect(await controller.processQueue()).toMatchObject({ processed: 0, failed: 1, movedToDeadLetter: 0 });
     expect(processor).not.toHaveBeenCalled();
   });
   it('does not claim a timed-out action moved if the recovery writer throws', async () => {
     const { controller, deps, action } = createHarness(); action.timestamp = 0; deps.pendingActions.set([action]);
     Object.assign(deps.storage, { moveToDeadLetterDurably: vi.fn(async () => { throw new Error('IDB unavailable'); }) });
-    expect(await controller.processQueue()).toEqual({ processed: 0, failed: 1, movedToDeadLetter: 0 });
+    expect(await controller.processQueue()).toMatchObject({ processed: 0, failed: 1, movedToDeadLetter: 0 });
     expect(deps.pendingActions()).toEqual([action]);
   });
   it('does not quarantine recovered old actions while processor registration is incomplete', async () => {
     const { controller, deps, action } = createHarness(); action.timestamp = 0; deps.pendingActions.set([action]);
     deps.isProcessorRegistrationReady = () => false;
-    expect(await controller.processQueue()).toEqual({ processed: 0, failed: 1, movedToDeadLetter: 0 });
+    expect(await controller.processQueue()).toMatchObject({ processed: 0, failed: 1, movedToDeadLetter: 0 });
     expect(deps.storage.moveToDeadLetterDurably).not.toHaveBeenCalled(); expect(deps.storage.moveToDeadLetter).not.toHaveBeenCalled();
   });
   it('keeps incomplete handoff evidence when the missing-processor path has only memory lease authority', async () => {
@@ -240,13 +240,13 @@ describe('ActionQueueProcessingController trace boundary', () => {
     action.timestamp = 0; action.localHandoff = { kind: 'resolved-project-conflict', state: 'reserved', ownerUserId: 'test-user',
       projectId: 'project-1', actionId: action.id, operationId: action.operationId, payloadDigest: 'preserve', conflictFingerprint: 'preserve' };
     deps.pendingActions.set([action]);
-    expect(await controller.processQueue()).toEqual({ processed: 0, failed: 1, movedToDeadLetter: 0 });
+    expect(await controller.processQueue()).toMatchObject({ processed: 0, failed: 1, movedToDeadLetter: 0 });
     expect(deps.storage.moveToDeadLetterDurably).not.toHaveBeenCalled();
   });
   it('counts a missing-processor action only after exact durable quarantine succeeds', async () => {
     const { controller, deps, action } = createHarness(); action.timestamp = 0; deps.pendingActions.set([action]);
     const durableMove = vi.fn(async () => 'dead-letter'); Object.assign(deps.storage, { moveToDeadLetterDurably: durableMove });
-    expect(await controller.processQueue()).toEqual({ processed: 0, failed: 1, movedToDeadLetter: 1 });
+    expect(await controller.processQueue()).toMatchObject({ processed: 0, failed: 1, movedToDeadLetter: 1 });
     expect(durableMove).toHaveBeenCalledWith(action, expect.stringContaining('无处理器'), expect.any(Function));
     expect(deps.storage.moveToDeadLetter).not.toHaveBeenCalled();
   });
@@ -256,7 +256,7 @@ describe('ActionQueueProcessingController trace boundary', () => {
 
     const result = await controller.processQueue();
 
-    expect(result).toEqual({ processed: 0, failed: 0, movedToDeadLetter: 0 });
+    expect(result).toMatchObject({ processed: 0, failed: 0, movedToDeadLetter: 0 });
     expect(processor).not.toHaveBeenCalled();
     expect(traceCalls(traceSpy)).toContainEqual({
       event: 'action_queue.processing_transition_null',
@@ -287,7 +287,7 @@ describe('ActionQueueProcessingController trace boundary', () => {
 
     const result = await controller.processQueue();
 
-    expect(result).toEqual({ processed: 0, failed: 0, movedToDeadLetter: 0 });
+    expect(result).toMatchObject({ processed: 0, failed: 0, movedToDeadLetter: 0 });
     expect(processor).not.toHaveBeenCalled();
     expect(traceCalls(traceSpy)).toContainEqual({
       event: 'action_queue.processing_transition_null',
@@ -301,7 +301,7 @@ describe('ActionQueueProcessingController trace boundary', () => {
 
     const result = await controller.processQueue();
 
-    expect(result).toEqual({ processed: 0, failed: 0, movedToDeadLetter: 0 });
+    expect(result).toMatchObject({ processed: 0, failed: 0, movedToDeadLetter: 0 });
     expect(processor).not.toHaveBeenCalled();
     expect(traceCalls(traceSpy)).toContainEqual({
       event: 'action_queue.processing_fence_stale',
@@ -316,7 +316,7 @@ describe('ActionQueueProcessingController trace boundary', () => {
 
     const result = await controller.processQueue();
 
-    expect(result).toEqual({ processed: 0, failed: 1, movedToDeadLetter: 0 });
+    expect(result).toMatchObject({ processed: 0, failed: 1, movedToDeadLetter: 0 });
     expect(processor).toHaveBeenCalledTimes(1);
     expect(traceCalls(traceSpy)).toContainEqual({
       event: 'action_queue.processing_processor_rejected',
@@ -328,13 +328,159 @@ describe('ActionQueueProcessingController trace boundary', () => {
     });
   });
 
-  it('records settle null when successful settlement is rejected', async () => {
+  it('processes a dependent update after the same-pass create settles and leaves pending', async () => {
+    const { controller, deps, action, processor } = createHarness({ withProcessor: true });
+    const createAction = createMockAction({ type: 'create', entityId: action.entityId });
+    const createProcessor = vi.fn(async () => true);
+    deps.processors.set('task:create', createProcessor);
+    deps.pendingActions.set([createAction, action]);
+    vi.mocked(deps.settleSuccessfulAction).mockImplementation(async (candidate: QueuedAction) => {
+      deps.pendingActions.update(queue => queue.filter(item => item.id !== candidate.id));
+      return true;
+    });
+
+    const result = await controller.processQueue();
+
+    expect(result).toMatchObject({ processed: 2, failed: 0, movedToDeadLetter: 0, remaining: 0 });
+    expect(createProcessor).toHaveBeenCalledTimes(1);
+    expect(processor).toHaveBeenCalledTimes(1);
+    expect(result.blocked).toBeUndefined();
+  });
+
+  it('merges rerun completion and remote counts instead of returning the first-pass summary', async () => {
+    const { controller, deps, action, processor } = createHarness({ withProcessor: true });
+    const followupAction = createMockAction({ entityId: 'task-2' });
+    deps.pendingActions.set([action]);
+    let queuedRerun = false;
+
+    processor.mockImplementation(async (candidate: QueuedAction) => {
+      deps.lifecycle.markActionSyncedRemotely(candidate.id);
+      if (!queuedRerun) {
+        queuedRerun = true;
+        deps.pendingActions.update(queue => [...queue, followupAction]);
+        const rerun = await controller.processQueue();
+        expect(rerun.earlyReturnReason).toBe('already-processing');
+      }
+      return true;
+    });
+    vi.mocked(deps.settleSuccessfulAction).mockImplementation(async (candidate: QueuedAction) => {
+      deps.pendingActions.update(queue => queue.filter(item => item.id !== candidate.id));
+      return true;
+    });
+
+    const result = await controller.processQueue();
+
+    expect(result).toMatchObject({
+      processed: 2,
+      failed: 0,
+      movedToDeadLetter: 0,
+      remaining: 0,
+      remoteSuccessCount: 2,
+      resolvedNoOpCount: 0,
+      settledRemoteSuccessCount: 2,
+    });
+    expect(result.earlyReturnReason).toBeUndefined();
+    expect(result.blocked).toBeUndefined();
+    expect(processor).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not count a remote success as settled when local settlement is rejected', async () => {
+    const { controller, deps, action, processor } = createHarness({ withProcessor: true, settleNull: true });
+    deps.pendingActions.set([action]);
+    processor.mockImplementation(async (candidate: QueuedAction) => {
+      deps.lifecycle.markActionSyncedRemotely(candidate.id);
+      return true;
+    });
+
+    const result = await controller.processQueue();
+
+    expect(result).toMatchObject({
+      processed: 0,
+      failed: 0,
+      movedToDeadLetter: 0,
+      remaining: 1,
+      remoteSuccessCount: 1,
+      settledRemoteSuccessCount: 0,
+    });
+    expect(result.blocked?.actions).toEqual([
+      expect.objectContaining({ actionId: action.id, reason: 'settle-failed' }),
+    ]);
+  });
+
+  it('keeps a settled remote success when another no-write action fails local settlement', async () => {
+    const { controller, deps, action, processor } = createHarness({ withProcessor: true });
+    const noWriteAction = createMockAction({ entityId: 'task-2' });
+    deps.pendingActions.set([action, noWriteAction]);
+    processor.mockImplementation(async (candidate: QueuedAction) => {
+      if (candidate.id === action.id) deps.lifecycle.markActionSyncedRemotely(candidate.id);
+      return true;
+    });
+    vi.mocked(deps.settleSuccessfulAction).mockImplementation(async (candidate: QueuedAction) => {
+      if (candidate.id !== action.id) return false;
+      deps.pendingActions.update(queue => queue.filter(item => item.id !== candidate.id));
+      return true;
+    });
+
+    const result = await controller.processQueue();
+
+    expect(result).toMatchObject({
+      remoteSuccessCount: 1,
+      settledRemoteSuccessCount: 1,
+      remaining: 1,
+    });
+    expect(result.blocked?.actions).toEqual([
+      expect.objectContaining({ actionId: noWriteAction.id, reason: 'settle-failed' }),
+    ]);
+  });
+
+  it('counts a replayed action once after its local settlement is confirmed', async () => {
+    const { controller, deps, action, processor } = createHarness({ withProcessor: true });
+    deps.pendingActions.set([action]);
+    let settleAttempts = 0;
+    let nestedRerunRequested = false;
+
+    processor.mockImplementation(async (candidate: QueuedAction) => {
+      deps.lifecycle.markActionSyncedRemotely(candidate.id);
+      if (!nestedRerunRequested) {
+        nestedRerunRequested = true;
+        const rerun = await controller.processQueue();
+        expect(rerun.earlyReturnReason).toBe('already-processing');
+      }
+      return true;
+    });
+    vi.mocked(deps.settleSuccessfulAction).mockImplementation(async (candidate: QueuedAction) => {
+      settleAttempts++;
+      if (settleAttempts === 1) return false;
+      deps.pendingActions.update(queue => queue.filter(item => item.id !== candidate.id));
+      return true;
+    });
+
+    const result = await controller.processQueue();
+
+    expect(result).toMatchObject({
+      processed: 1,
+      failed: 0,
+      movedToDeadLetter: 0,
+      remaining: 0,
+      remoteSuccessCount: 1,
+      settledRemoteSuccessCount: 1,
+    });
+    expect(result.remoteSuccessActionIds).toEqual([action.id]);
+    expect(result.settledRemoteSuccessActionIds).toEqual([action.id]);
+    expect(result.blocked).toBeUndefined();
+    expect(processor).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not count processed when successful settlement is rejected', async () => {
     const { controller, deps, action, processor } = createHarness({ withProcessor: true, settleNull: true });
     deps.pendingActions.set([action]);
 
     const result = await controller.processQueue();
 
-    expect(result).toEqual({ processed: 1, failed: 0, movedToDeadLetter: 0 });
+    expect(result).toMatchObject({ processed: 0, failed: 0, movedToDeadLetter: 0 });
+    expect(result.blocked?.actions).toEqual([
+      expect.objectContaining({ actionId: action.id, reason: 'settle-failed', detail: 'local-settlement-not-confirmed' }),
+    ]);
     expect(processor).toHaveBeenCalledTimes(1);
     expect(traceCalls(traceSpy)).toContainEqual({
       event: 'action_queue.processing_settle_null',
@@ -348,7 +494,10 @@ describe('ActionQueueProcessingController trace boundary', () => {
 
     const result = await controller.processQueue();
 
-    expect(result).toEqual({ processed: 0, failed: 0, movedToDeadLetter: 0 });
+    expect(result).toMatchObject({ processed: 0, failed: 0, movedToDeadLetter: 0 });
+    expect(result.blocked?.actions).toEqual([
+      expect.objectContaining({ actionId: action.id, reason: 'held', detail: 'sync-state-held' }),
+    ]);
     expect(processor).not.toHaveBeenCalled();
     expect(traceCalls(traceSpy)).toContainEqual({
       event: 'action_queue.processing_action_skipped',
@@ -362,7 +511,7 @@ describe('ActionQueueProcessingController trace boundary', () => {
 
     const result = await controller.processQueue();
 
-    expect(result).toEqual({ processed: 0, failed: 0, movedToDeadLetter: 0 });
+    expect(result).toMatchObject({ processed: 0, failed: 0, movedToDeadLetter: 0 });
     expect(processor).not.toHaveBeenCalled();
     expect(traceCalls(traceSpy)).toContainEqual({
       event: 'action_queue.processing_stale_stop',
@@ -392,7 +541,10 @@ describe('ActionQueueProcessingController trace boundary', () => {
 
     const result = await controller.processQueue();
 
-    expect(result).toEqual({ processed: 0, failed: 0, movedToDeadLetter: 0 });
+    expect(result).toMatchObject({ processed: 0, failed: 0, movedToDeadLetter: 0 });
+    expect(result.blocked?.actions).toEqual([
+      expect.objectContaining({ actionId: action.id, reason: 'local-handoff-waiting' }),
+    ]);
     expect(processor).not.toHaveBeenCalled();
     expect(traceCalls(traceSpy)).toContainEqual({
       event: 'action_queue.processing_local_handoff',

@@ -39,7 +39,9 @@ import { RetryQueueRunnerFinalizationController } from './retry-queue-runner-fin
 import { RetryQueueRunnerSuccessController } from './retry-queue-runner-success.controller';
 import { RetryQueueRunnerLifecycleController } from './retry-queue-runner-lifecycle.controller';
 import {
+  createBlockedRetryQueueSliceResult,
   createRetryQueueSliceCompletionSummary,
+  resolveRetryQueueEarlyGate,
   shouldStopRetryQueueSliceForBudget,
   waitForManualRetryQueueResumeWindow,
 } from './retry-queue-runner-slice.helpers';
@@ -116,13 +118,7 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
 
   startLoop(intervalMs: number): void { this.runnerLifecycle.startLoop(intervalMs); }
   stopLoop(): void { this.runnerLifecycle.stopLoop(); }
-  protected createSliceResult(startedAt: number, completed: boolean, processed = 0): RetryQueueSliceResult {
-    return this.runnerLifecycle.createSliceResult(startedAt, completed, processed);
-  }
-  protected async recoverStaleProcessingLock(
-    options: RetryQueueSliceOptions,
-    startedAt: number,
-  ): Promise<RetryQueueSliceResult | null> {
+  protected async recoverStaleProcessingLock(options: RetryQueueSliceOptions, startedAt: number): Promise<RetryQueueSliceResult | null> {
     return this.runnerLifecycle.recoverStaleProcessingLock(options, startedAt);
   }
   protected async prepareQueueSlice(
@@ -131,14 +127,14 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
     itemsSnapshot: RetryQueueItem[],
     wasProcessingQueue: boolean,
   ): Promise<RetryQueueSliceRuntime | RetryQueueSliceResult> {
-    if (this.writeGuard && !this.writeGuard.assertWritable('RetryQueue.processQueueSlice')) {
-      return this.createSliceResult(startedAt, true);
-    }
-    if (this.unknownOutcomeFenceController.shouldPauseSliceForStorageUnknownOutcome()) {
+    const writeBlocked = Boolean(this.writeGuard
+      && !this.writeGuard.assertWritable('RetryQueue.processQueueSlice'));
+    const unknownOutcomeStorageUncertain =
+      this.unknownOutcomeFenceController.shouldPauseSliceForStorageUnknownOutcome();
+    if (unknownOutcomeStorageUncertain) {
       this.logger.info('RetryQueue unknown-outcome 标记尚未获得持久化确认，停止本轮及后续重放', {
         queueSize: this.queue.length,
       });
-      return this.createSliceResult(startedAt, false);
     }
     const { maxItems, maxDurationMs } = normalizeRetryQueueSliceBudget(options);
     const processDecision = shouldProcessRetryQueue({
@@ -149,22 +145,19 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
       sessionExpired: this.operationHandler?.isSessionExpired() ?? false,
       circuitBreakerReady: this.checkCircuitBreaker(),
     });
-    if (!processDecision.allowed && processDecision.reason === 'offline-or-circuit-open') {
-      this.runnerLifecycle.releaseStaleProcessingLockIfNeeded();
-      return this.createSliceResult(startedAt, true);
-    }
-    const suspendedWindowResult = this.skipQueueSliceForSuspendedWindow(options, startedAt);
-    if (suspendedWindowResult) return suspendedWindowResult;
-    if (!processDecision.allowed) {
-      const staleLockRecovery = await this.recoverStaleProcessingLock(options, startedAt);
-      if (staleLockRecovery) return staleLockRecovery;
-      // 锁竞争（另一切片在途）必须按未完成上报，否则恢复续跑控制器会误判"队列已排空"而放弃排空
-      return this.createSliceResult(startedAt, processDecision.reason !== 'already-processing');
-    }
+    const earlyResult = await resolveRetryQueueEarlyGate({
+      startedAt,
+      queue: this.queue,
+      writeBlocked,
+      unknownOutcomeStorageUncertain,
+      processDecision,
+      suspendedWindowResult: this.runnerLifecycle.skipQueueSliceForSuspendedWindow(options, startedAt),
+      releaseStaleLock: () => this.runnerLifecycle.releaseStaleProcessingLockIfNeeded(),
+      recoverStaleLock: () => this.recoverStaleProcessingLock(options, startedAt),
+    });
+    if (earlyResult) return earlyResult;
     const operationHandler = this.operationHandler;
-    if (!operationHandler) {
-      return this.createSliceResult(startedAt, true);
-    }
+    if (!operationHandler) return createBlockedRetryQueueSliceResult({ startedAt, completed: true, reason: 'missing-handler', queue: this.queue });
     const runtime = await this.createPreparedQueueSliceRuntime(
       options,
       startedAt,
@@ -173,7 +166,7 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
       maxDurationMs,
       operationHandler,
     );
-    return runtime ?? this.createSliceResult(startedAt, false);
+    return runtime ?? createBlockedRetryQueueSliceResult({ startedAt, completed: false, reason: 'processing-error', queue: this.queue });
   }
   protected async createPreparedQueueSliceRuntime(
     options: RetryQueueSliceOptions,
@@ -185,21 +178,27 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
   ): Promise<RetryQueueSliceRuntime | RetryQueueSliceResult | null> {
     const normalized = this.normalizeQueueSliceOperationIds(itemsSnapshot);
     if (normalized.changed && !await this.persistNormalizedQueueSliceOperationIds()) {
-      return null;
+      return createBlockedRetryQueueSliceResult({
+        startedAt, completed: false, reason: 'persistence-failed', queue: this.queue,
+      });
     }
     const leaseHandle = await this.acquireQueueSliceLease();
     if (leaseHandle === undefined) {
-      return null;
+      return createBlockedRetryQueueSliceResult({
+        startedAt, completed: false, reason: 'lease-unavailable', queue: this.queue,
+      });
     }
     if (leaseHandle?.mode === 'memory-only') {
       await this.runnerLifecycle.releaseQueueSliceLease(leaseHandle);
-      return this.createSliceResult(startedAt, false);
+      return createBlockedRetryQueueSliceResult({
+        startedAt, completed: false, reason: 'lease-retry-later', queue: this.queue,
+      });
     }
     if (this.lifecycleClosed) {
-      if (leaseHandle) {
-        await this.runnerLifecycle.releaseQueueSliceLease(leaseHandle);
-      }
-      return null;
+      if (leaseHandle) await this.runnerLifecycle.releaseQueueSliceLease(leaseHandle);
+      return createBlockedRetryQueueSliceResult({
+        startedAt, completed: true, reason: 'lifecycle-closed', queue: this.queue,
+      });
     }
     return createRetryQueueSliceRuntime({
       options,
@@ -211,12 +210,6 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
       operationHandler,
       leaseHandle,
     });
-  }
-  private skipQueueSliceForSuspendedWindow(
-    options: RetryQueueSliceOptions,
-    startedAt: number,
-  ): RetryQueueSliceResult | null {
-    return this.runnerLifecycle.skipQueueSliceForSuspendedWindow(options, startedAt);
   }
   protected normalizeQueueSliceOperationIds(itemsSnapshot: RetryQueueItem[]): NormalizedQueueSliceOperationIds {
     let changed = false;
@@ -700,7 +693,12 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
       this.saveToStorage();
     }
     this.checkCapacityWarning();
-    return completion.result;
+    return {
+      ...completion.result,
+      // Remote replay can succeed while durable local settlement fails; only
+      // count it as "synced" after the processed-item removal is confirmed.
+      remoteSuccessCount: persistedProcessedRemoval ? runtime.successfulReplayCount : 0,
+    };
   }
   protected handleQueueSliceError(error: unknown, startedAt: number): RetryQueueSliceResult {
     return this.runnerLifecycle.handleQueueSliceError(error, startedAt);
@@ -742,13 +740,14 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
    * manualTrigger=true 标记用户主动触发（如 "立即同步"），会等待浏览器恢复保护期
    * 真正结束后再进入正常切片，避免把下层网络门禁整体放开。
    */
-  async processQueue(maxItems?: number, manualTrigger = false): Promise<void> {
+  async processQueue(maxItems?: number, manualTrigger = false): Promise<RetryQueueSliceResult> {
+    const startedAt = Date.now();
     if (this.lifecycleClosed) {
-      return;
+      return createBlockedRetryQueueSliceResult({ startedAt, completed: true, reason: 'lifecycle-closed', queue: this.queue });
     }
     // 【Cloudflare 迁移 §3 / §16.26】 export-only / read-only 部署禁止 flush 云端写入
     if (this.writeGuard && !this.writeGuard.assertWritable('RetryQueue.processQueue')) {
-      return;
+      return createBlockedRetryQueueSliceResult({ startedAt, completed: true, reason: 'write-guard-blocked', queue: this.queue });
     }
     if (manualTrigger) {
       const resumeWindowResult = await waitForManualRetryQueueResumeWindow({
@@ -756,10 +755,10 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
         isLifecycleClosed: () => this.lifecycleClosed,
       });
       if (resumeWindowResult === 'closed') {
-        return;
+        return createBlockedRetryQueueSliceResult({ startedAt, completed: true, reason: 'manual-window-closed', queue: this.queue });
       }
     }
-    await this.processQueueSlice({
+    return await this.processQueueSlice({
       maxItems: typeof maxItems === 'number' && maxItems > 0 ? maxItems : undefined,
     });
   }
@@ -769,7 +768,7 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
   async processQueueSlice(options: RetryQueueSliceOptions = {}): Promise<RetryQueueSliceResult> { return localBackupUiRestoreWriterQuiescence.runAsync(this.getCurrentOwnerUserId(), 'retry-queue', async () => {
     const startedAt = Date.now();
     if (this.lifecycleClosed) {
-      return this.createSliceResult(startedAt, true);
+      return createBlockedRetryQueueSliceResult({ startedAt, completed: true, reason: 'lifecycle-closed', queue: this.queue });
     }
     const wasProcessingQueue = this.isProcessingQueue;
     if (!wasProcessingQueue) {
