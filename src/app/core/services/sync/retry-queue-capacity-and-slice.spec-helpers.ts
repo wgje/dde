@@ -363,6 +363,75 @@ export function registerRetryQueueCapacityAndSliceSpecs(
     expect(service.getItems()).toEqual([]);
   });
 
+  it('remoteSuccessCount 只计远端成功且本地真正持久结算的精确条目', async () => {
+    const { service, handler, setOnline, createTask } = getContext();
+    const completionMarkerTask = createTask('remote-success-count-marker');
+    const refreshedTask = createTask('remote-success-count-refreshed');
+    const settledTask = createTask('remote-success-count-settled');
+
+    service.add(
+      'task',
+      'upsert',
+      completionMarkerTask,
+      'p-remote-success-count',
+      undefined,
+      undefined,
+      'task_full_upsert',
+    );
+    setOnline(true);
+    const persistSpy = vi.spyOn(service, 'persistNow').mockResolvedValueOnce(false);
+    await service.processQueueSlice({ maxItems: 1, maxDurationMs: 1000 });
+    persistSpy.mockRestore();
+
+    service.add(
+      'task',
+      'upsert',
+      refreshedTask,
+      'p-remote-success-count',
+      undefined,
+      undefined,
+      'task_full_upsert',
+    );
+    service.add(
+      'task',
+      'upsert',
+      settledTask,
+      'p-remote-success-count',
+      undefined,
+      undefined,
+      'task_full_upsert',
+    );
+    (handler.pushTask as MockFn).mockClear();
+    (handler.pushTask as MockFn).mockImplementation(async (task: Task) => {
+      if (task.id === settledTask.id) {
+        service.add(
+          'task',
+          'upsert',
+          { ...refreshedTask, title: `${refreshedTask.title} refreshed` },
+          'p-remote-success-count',
+          undefined,
+          undefined,
+          'task_full_upsert',
+        );
+      }
+      return true;
+    });
+
+    const result = await service.processQueueSlice({ maxItems: 3, maxDurationMs: 1000 });
+
+    expect(handler.pushTask).toHaveBeenCalledTimes(2);
+    expect(result.processed).toBe(3);
+    expect(result.remaining).toBe(1);
+    expect(result.remoteSuccessCount).toBe(1);
+    expect(service.getItems()).toEqual([
+      expect.objectContaining({
+        data: expect.objectContaining({
+          id: refreshedTask.id,
+          title: `${refreshedTask.title} refreshed`,
+        }),
+      }),
+    ]);
+  });
   it('成功重放项的持久化异常应回滚移除并保留在队列中等待后续回放', async () => {
     const { service, handler, setOnline, createTask } = getContext();
     const task = createTask('retry-success-persist-throw');

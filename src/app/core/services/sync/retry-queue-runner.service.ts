@@ -638,17 +638,17 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
         this.persistTerminalRetryEvidence(queueItem, terminalReason),
     });
   }
-  protected async handleSuccessfulQueueReplay(
-    runtime: RetryQueueSliceRuntime,
-    item: RetryQueueItem,
-  ): Promise<RetryQueueItemProcessResult> {
-    return await this.runnerSuccess.handleSuccessfulReplay(runtime, item);
+  protected async handleSuccessfulQueueReplay(runtime: RetryQueueSliceRuntime, item: RetryQueueItem): Promise<RetryQueueItemProcessResult> {
+    const countBefore = runtime.successfulReplayCount;
+    const result = await this.runnerSuccess.handleSuccessfulReplay(runtime, item);
+    if (runtime.successfulReplayCount > countBefore) this.runnerFinalization.recordRemoteSuccess(runtime, item.id);
+    return result;
   }
-  protected async handleSuccessfulProjectReplay(
-    runtime: RetryQueueSliceRuntime,
-    item: RetryQueueItem,
-  ): Promise<RetryQueueItemProcessResult> {
-    return await this.runnerSuccess.handleSuccessfulProjectReplay(runtime, item);
+  protected async handleSuccessfulProjectReplay(runtime: RetryQueueSliceRuntime, item: RetryQueueItem): Promise<RetryQueueItemProcessResult> {
+    const countBefore = runtime.successfulReplayCount;
+    const result = await this.runnerSuccess.handleSuccessfulProjectReplay(runtime, item);
+    if (runtime.successfulReplayCount > countBefore) this.runnerFinalization.recordRemoteSuccess(runtime, item.id);
+    return result;
   }
   protected async removeRetryItemsDurably(
     itemIds: Set<string>,
@@ -673,8 +673,8 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
       this.warn('重试次数超限，移除项目', { count: runtime.exceededCount });
       this.toast.error('部分数据同步失败，请检查网络连接');
     }
-    const persistedProcessedRemoval = await this.runnerFinalization.removeProcessedItems(runtime);
-    if (persistedProcessedRemoval) {
+    const processedItemRemoval = await this.runnerFinalization.removeProcessedItems(runtime);
+    if (processedItemRemoval.persisted) {
       this.unknownOutcomeFenceController.clearProcessedFences(
         runtime,
         itemId => this.findPersistedItemByQueueId(itemId) !== undefined,
@@ -689,15 +689,15 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
       runtime.successfulReplayCount > 0 &&
       !runtime.stoppedByBudget;
     this.lastDrainHadTerminalConflict = runtime.hadTerminalRemoval;
-    if (!persistedProcessedRemoval) {
+    if (!processedItemRemoval.persisted) {
       this.saveToStorage();
     }
     this.checkCapacityWarning();
     return {
       ...completion.result,
-      // Remote replay can succeed while durable local settlement fails; only
-      // count it as "synced" after the processed-item removal is confirmed.
-      remoteSuccessCount: persistedProcessedRemoval ? runtime.successfulReplayCount : 0,
+      // Count only exact items whose remote replay succeeded and whose local
+      // settlement removal was durably confirmed in this pass.
+      remoteSuccessCount: processedItemRemoval.settledRemoteSuccessCount,
     };
   }
   protected handleQueueSliceError(error: unknown, startedAt: number): RetryQueueSliceResult {
