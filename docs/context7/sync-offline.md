@@ -2,7 +2,7 @@
 title: Sync and Offline Behavior
 status: canonical
 audience: ai-agent, maintainer, operator
-last_verified: 2026-12-14
+last_verified: 2026-12-16
 source_paths:
   - src/config/sync.config.ts
   - src/app/core/services/sync/
@@ -354,3 +354,14 @@ A permanent remote task tombstone is a deletion decision, not an editable empty 
 Conflict capture preserves both the attempted queue payload and the current local task when the store has advanced. The recovery projection retains the newer current local task; the attempted payload and remote evidence remain separately inspectable. Mobile sidebars display one compact summary and route detailed review to the Dashboard queue; the tools, account and bottom actions have independent layout space.
 
 Narrow tombstone acceptance requires an exported canonical preimage of current target tasks, incident connections and affected children. The digest is checked again under the local writer and before durable settlement. Current authoritative facts are persisted with the previous conflict snapshot retained before removal. Exact queued target operations must reach durable evidence retirement; unrelated pending operations remain replayable. Missing local targets are explicit idempotent preimages, never guessed remote emptiness.
+
+## Unknown-owner RetryQueue device evidence (2026-12-16)
+
+Legacy review quarantine can hold bytes written by an owner the current account cannot claim. Those bytes stay under the sentinel owner `__legacy_unknown__` and are never attributed to the signed-in user. This change adds a device-only read path next to the existing owner-scoped review evidence.
+
+- `legacyRetryReviewDeviceRecovery` in the escape export and `localState.legacyRetryReviewDevice` in the complete package carry `{ schemaVersion: 1, scope: 'inspect-only-device', capturedAt, coverage, verifiedAbsent, foreignEvidenceCount, snapshots[] }`. Each snapshot keeps the verbatim `rawValue` plus `state: parsed | damaged`.
+- The device archive `nanoflow.retry-queue.legacy-review-device-archive` is append-only and idempotent by snapshot digest. Restore appends to that archive; it never rewrites the active quarantine key, assigns an owner, enqueues a pending action, or triggers sync.
+- A damaged or foreign-schema archive degrades `coverage` to `blocked` but must not suppress export of the bytes still present in the quarantine key.
+- Local restore stage snapshots move to `schemaVersion: 4`, which requires `legacyReviewDeviceArchiveLocalStorageValue` to be a nullable string and validates it with the archive parser. Invalid content maps to `invalidSlot('retryQueue')` instead of silently dropping device evidence. Schema versions 2 and 3 remain readable.
+
+Field-level contract: [contracts/legacy-retry-device-evidence.md](contracts/legacy-retry-device-evidence.md).

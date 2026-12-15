@@ -2,7 +2,7 @@
 title: Edge Functions
 status: canonical
 audience: operator
-last_verified: 2026-11-10
+last_verified: 2026-12-16
 category: deploy-operate
 source_paths:
   - package.json
@@ -549,6 +549,17 @@ widget 共用 `logWidgetEvent()`，日志前缀是：
 
 因此本运行册不提供该 slug 的部署、验收、回滚或事故步骤。若未来需要告警功能，应先定义真实入口、调用方、鉴权和配置合同，再另行实现与审查。
 
+## 备份包的可选设备证据字段（2026-12-16）
+
+云端备份的共享类型 `BackupLocalState` 增加可选字段 `legacyRetryReviewDevice`，用来原样透传客户端收集到的 unknown-owner 旧记录设备证据。
+
+运维边界：
+
+- Edge Function 只做透传：不按当前账号改写 owner，不并入 `legacyRetryReview`，也不据此排入重试。
+- 不带该字段的旧客户端仍然兼容；服务端不得因为缺少字段而拒绝请求。
+- 收到该字段时，其内容不是当前用户数据，不能出现在面向用户的查询结果里。
+
+字段形状与恢复语义见 `docs/context7/contracts/legacy-retry-device-evidence.md`。
 ## 下一步
 
 - Supabase 主体运维：[Supabase 运维](02-supabase-operations.md)。

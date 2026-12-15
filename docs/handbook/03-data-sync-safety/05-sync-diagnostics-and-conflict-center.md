@@ -2,7 +2,7 @@
 title: 同步诊断与冲突中心
 status: canonical
 audience: user, operator
-last_verified: 2026-12-15
+last_verified: 2026-12-16
 category: data-sync-safety
 source_paths:
   - src/app/shared/modals/dashboard-modal.component.ts
@@ -465,3 +465,17 @@ source_paths:
 手机侧栏只显示一行同步状态。点按待核对摘要进入队列页，详细记录、恢复包导出和归档放在队列页，不占用录音、专注、账号、设置或回收站的区域。
 
 完整恢复包若因队列原件不一致或未结算写入证据无法对应而失败，可以使用「导出原始证据」。原件分别保留两份队列与当前账号的本地、会话写入证据，并标明读取范围；它只用于核对，不能直接恢复，也不会自动重放、选边或清理记录。
+
+## 2026-12-16 RetryQueue 本机旧记录（只读导出）
+
+同步面板新增一行「本机旧记录」，只在设备上确实存在无法归属到当前账号的旧记录时出现。它对应旧版重试队列隔离区里 owner 为哨兵值 `__legacy_unknown__` 的原始字节，不是当前账号的待同步操作。
+
+- 点「导出」只生成一份设备证据文件（`scope: inspect-only-device`）：不改数据、不改账号、不产生待同步动作，也不触发同步。
+- 证据文件保留原始字节；解析不了的损坏内容同样保留，并标记为 `damaged`。
+- 恢复完整备份时，只要包里带有 `localState.legacyRetryReviewDevice`，这些快照只追加进本机设备归档 `nanoflow.retry-queue.legacy-review-device-archive`；当前隔离区、owner、队列与待同步计数都不动。
+- 设备归档自身损坏时，界面按“覆盖不完整”对待，但仍允许导出隔离区里还留着的原始字节——这与“导出失败”不是一回事。
+- 旧备份包没有这个字段仍然可以恢复；没有字段不等于设备上一定没有旧记录。
+
+这一行为空表示设备上没有这类记录，不需要任何清理。不要用清空队列、删除站点数据或重装应用来“处理”它。
+
+证据字段与不变量见 `docs/context7/contracts/legacy-retry-device-evidence.md`。

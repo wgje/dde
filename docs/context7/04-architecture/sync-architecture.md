@@ -2,7 +2,7 @@
 title: Sync Architecture
 status: canonical
 audience: ai-agent, maintainer
-last_verified: 2026-12-15
+last_verified: 2026-12-16
 source_paths:
   - src/app/core/services/sync/
   - src/config/sync.config.ts
@@ -31,4 +31,5 @@ Key architecture pages:
 
 - [../sync-offline.md](../sync-offline.md)
 - [../contracts/sync-contract.md](../contracts/sync-contract.md)
+- [../contracts/legacy-retry-device-evidence.md](../contracts/legacy-retry-device-evidence.md)
 - [../adr/0002-offline-first-lww-sync.md](../adr/0002-offline-first-lww-sync.md)

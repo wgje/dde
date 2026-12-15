@@ -86,7 +86,8 @@
     "contracts": [
       "docs/context7/contracts/sync-contract.md",
       "docs/context7/contracts/security-contract.md",
-      "docs/context7/contracts/ui-lifecycle-contract.md"
+      "docs/context7/contracts/ui-lifecycle-contract.md",
+      "docs/context7/contracts/legacy-retry-device-evidence.md"
     ],
     "runbooks": [
       "docs/context7/runbooks/sync-debugging.md",

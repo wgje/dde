@@ -2,7 +2,7 @@
 title: NanoFlow Context7 Documentation
 status: canonical
 audience: ai-agent, maintainer, operator
-last_verified: 2026-06-11
+last_verified: 2026-12-16
 source_paths:
   - context7.json
   - llms.txt
@@ -65,6 +65,7 @@ This directory is the canonical, machine-readable documentation corpus for NanoF
 | [contracts/sync-contract.md](contracts/sync-contract.md) | offline-first sync invariants, retry queue, tombstones, field selectors |
 | [contracts/security-contract.md](contracts/security-contract.md) | secrets, RLS, Edge Functions, uploads, sanitization |
 | [contracts/ui-lifecycle-contract.md](contracts/ui-lifecycle-contract.md) | mobile default, GoJS lifecycle, shell startup, Focus/Parking UI |
+| [contracts/legacy-retry-device-evidence.md](contracts/legacy-retry-device-evidence.md) | unknown-owner RetryQueue bytes, inspect-only device export, append-only device archive, stage schema v4 compatibility |
 
 ## Runbooks
 
