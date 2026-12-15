@@ -15,7 +15,10 @@ import type {
 } from './local-backup-ui-restore-types';
 import { createSyncOperationId, isSyncOperationId } from '../utils/sync-operation-id';
 import { isValidUUID } from '../utils/validation';
-import { parseLegacyRetryReviewStorageValue } from './legacy-retry-review-backup.helpers';
+import {
+  parseLegacyRetryReviewDeviceArchiveStorageValue,
+  parseLegacyRetryReviewStorageValue,
+} from './legacy-retry-review-backup.helpers';
 import {
   assertLegacyActionReviewOwnerEnvelope,
   type LegacyActionReviewOwnerEnvelope,
@@ -54,11 +57,12 @@ export interface LocalBackupUiRestoreActionQueuePreImage {
 }
 
 export interface LocalBackupUiRestoreRetryQueuePreImage {
-  schemaVersion: 2 | 3;
+  schemaVersion: 2 | 3 | 4;
   indexedDb: UnknownRecord[] | null;
   localStorage: string | null;
   legacyReviewLocalStorageValue?: string | null;
   legacyReviewArchiveLocalStorageValue?: string | null;
+  legacyReviewDeviceArchiveLocalStorageValue?: string | null;
   legacyActionReview?: LegacyActionReviewOwnerEnvelope;
   restoredItems: UnknownRecord[];
 }
@@ -235,6 +239,9 @@ function normalizeRetryQueueStageSnapshot(value: unknown): unknown {
     ...(snapshot['legacyReviewLocalStorageValue'] === undefined
       ? {}
       : { legacyReviewLocalStorageValue: snapshot['legacyReviewLocalStorageValue'] }),
+    ...(snapshot['legacyReviewDeviceArchiveLocalStorageValue'] === undefined
+      ? {}
+      : { legacyReviewDeviceArchiveLocalStorageValue: snapshot['legacyReviewDeviceArchiveLocalStorageValue'] }),
     ...(snapshot['legacyActionReview'] === undefined
       ? {}
       : { legacyActionReview: snapshot['legacyActionReview'] }),
@@ -368,15 +375,20 @@ function decodeRetryQueue(
   const restoredItems = record['restoredItems'];
   const schemaVersion = record['schemaVersion'];
   const legacyReviewLocalStorageValue = record['legacyReviewLocalStorageValue'];
+  const legacyReviewArchiveLocalStorageValue = record['legacyReviewArchiveLocalStorageValue'];
+  const legacyReviewDeviceArchiveLocalStorageValue = record['legacyReviewDeviceArchiveLocalStorageValue'];
   const legacyActionReview = record['legacyActionReview'];
   if (legacyActionReview !== undefined) {
     try { assertLegacyActionReviewOwnerEnvelope(legacyActionReview, ownerUserId); }
     catch { throw invalidSlot('retryQueue'); }
   }
-  if ((schemaVersion !== 2 && schemaVersion !== 3)
+  if ((schemaVersion !== 2 && schemaVersion !== 3 && schemaVersion !== 4)
     || !isNullableString(record['localStorage'])
     || (schemaVersion === 3 && !isNullableString(legacyReviewLocalStorageValue))
+    || (schemaVersion === 4 && !isNullableString(legacyReviewDeviceArchiveLocalStorageValue))
     || (legacyReviewLocalStorageValue !== undefined && !isNullableString(legacyReviewLocalStorageValue))
+    || (legacyReviewArchiveLocalStorageValue !== undefined && !isNullableString(legacyReviewArchiveLocalStorageValue))
+    || (legacyReviewDeviceArchiveLocalStorageValue !== undefined && !isNullableString(legacyReviewDeviceArchiveLocalStorageValue))
     || !Array.isArray(restoredItems)
     || !isValidRetryQueueRestoreItems(restoredItems, ownerUserId)
     || (indexedDb !== null && (!Array.isArray(indexedDb) || !indexedDb.every(isRecord)))) {
@@ -389,11 +401,22 @@ function decodeRetryQueue(
       throw invalidSlot('retryQueue');
     }
   }
+  if (legacyReviewDeviceArchiveLocalStorageValue !== undefined) {
+    try {
+      parseLegacyRetryReviewDeviceArchiveStorageValue(legacyReviewDeviceArchiveLocalStorageValue);
+    } catch {
+      throw invalidSlot('retryQueue');
+    }
+  }
   return {
     schemaVersion,
     indexedDb,
     localStorage: record['localStorage'],
     ...(legacyReviewLocalStorageValue === undefined ? {} : { legacyReviewLocalStorageValue }),
+    ...(legacyReviewArchiveLocalStorageValue === undefined ? {} : { legacyReviewArchiveLocalStorageValue }),
+    ...(legacyReviewDeviceArchiveLocalStorageValue === undefined
+      ? {}
+      : { legacyReviewDeviceArchiveLocalStorageValue }),
     ...(legacyActionReview === undefined ? {} : { legacyActionReview }),
     restoredItems: restoredItems.map(item => ({
       ...item,

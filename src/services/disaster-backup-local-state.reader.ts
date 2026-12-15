@@ -24,6 +24,7 @@ import {
 } from './disaster-backup-browser-storage.helpers';
 import { buildDisasterBackupDataSafetySnapshot } from './disaster-backup-data-safety.helpers';
 import {
+  captureLegacyRetryReviewDeviceRecovery,
   parseLegacyRetryReviewArchiveStorageValue,
   parseLegacyRetryReviewStorageValue,
   ownerScopedLegacyRetryReviewArchiveStorageKey,
@@ -129,6 +130,7 @@ interface DisasterBackupLocalStateParts {
   retryQueue: unknown[];
   legacyRetryReview: unknown[];
   legacyRetryReviewArchive: LegacyRetryReviewArchiveMark[];
+  legacyRetryReviewDevice: BackupLocalState['legacyRetryReviewDevice'];
   legacyActionReview: BackupLocalState['legacyActionReview'];
   actionQueue: unknown;
   deadLetters: unknown[];
@@ -208,6 +210,7 @@ export class DisasterBackupLocalStateReader {
       retryQueue,
       legacyRetryReview,
       legacyRetryReviewArchive,
+      legacyRetryReviewDevice,
       legacyActionReview,
       deadLetterState,
       conflicts,
@@ -225,6 +228,7 @@ export class DisasterBackupLocalStateReader {
       this.readRetryQueue(ownerUserId),
       this.readLegacyRetryReview(ownerUserId),
       this.readLegacyRetryReviewArchive(ownerUserId),
+      Promise.resolve(this.readLegacyRetryReviewDevice()),
       this.readLegacyActionReview(ownerUserId),
       ownerUserId ? readFocusArchiveDeadLetterExportSnapshot(ownerUserId)
         : Promise.resolve({ deadLetters: [], focusConflictArchives: null, actionQueue: null }),
@@ -250,6 +254,7 @@ export class DisasterBackupLocalStateReader {
       retryQueue,
       legacyRetryReview,
       legacyRetryReviewArchive,
+      legacyRetryReviewDevice,
       legacyActionReview,
       actionQueue,
       deadLetters,
@@ -283,6 +288,9 @@ export class DisasterBackupLocalStateReader {
       retryQueue: parts.retryQueue,
       legacyRetryReview: parts.legacyRetryReview,
       legacyRetryReviewArchive: parts.legacyRetryReviewArchive,
+      ...(parts.legacyRetryReviewDevice === undefined
+        ? {}
+        : { legacyRetryReviewDevice: parts.legacyRetryReviewDevice }),
       legacyActionReview: parts.legacyActionReview,
       actionQueue: parts.actionQueue,
       deadLetters: parts.deadLetters,
@@ -645,6 +653,13 @@ export class DisasterBackupLocalStateReader {
   private readLegacyActionReview(ownerUserId: string | null): unknown {
     if (!ownerUserId || typeof localStorage === 'undefined') return undefined;
     return captureLegacyActionReviewForOwner(ownerUserId);
+  }
+
+  /** Device evidence is independent of the signed-in owner and only exported when bytes exist. */
+  private readLegacyRetryReviewDevice(): BackupLocalState['legacyRetryReviewDevice'] {
+    if (typeof localStorage === 'undefined') return undefined;
+    const envelope = captureLegacyRetryReviewDeviceRecovery();
+    return envelope.snapshots.length > 0 ? envelope : undefined;
   }
 
   private readLegacyRetryReview(ownerUserId: string | null): unknown[] {

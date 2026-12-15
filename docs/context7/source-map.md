@@ -2,7 +2,7 @@
 title: Source Map
 status: canonical
 audience: ai-agent, maintainer
-last_verified: 2026-06-11
+last_verified: 2026-12-16
 source_paths:
   - src/
   - supabase/
@@ -24,6 +24,7 @@ This page routes common implementation questions to the canonical documentation 
 | How does Supabase sync work? | [sync-offline.md](sync-offline.md) | `src/app/core/services/sync/`, `src/services/sync-coordinator-project-refresh.service.ts` |
 | How are task rows mapped? | [data-model.md](data-model.md) | `src/app/core/services/sync/task-row.mapper.ts`, `src/models/core-types.ts` |
 | Which fields must task sync include? | [data-model.md](data-model.md), [sync-offline.md](sync-offline.md) | `src/config/sync.config.ts` |
+| How is unknown-owner RetryQueue evidence exported or restored? | [contracts/legacy-retry-device-evidence.md](contracts/legacy-retry-device-evidence.md) | `src/services/legacy-retry-review-backup.helpers.ts`, `src/app/core/services/sync/retry-queue-legacy-review.service.ts`, `supabase/functions/_shared/backup-utils.ts` |
 | How do task operations work? | [architecture.md](architecture.md) | `src/services/task-operation*.ts`, `src/services/task-*.ts` |
 | How does Flow view render? | [feature-workflows.md](feature-workflows.md) | `src/app/features/flow/`, `src/config/layout.config.ts` |
 | How is GoJS lifecycle constrained? | [agent-rules.md](agent-rules.md) | `src/app/features/flow/components/flow-view.component.ts`, `src/app/features/flow/services/` |

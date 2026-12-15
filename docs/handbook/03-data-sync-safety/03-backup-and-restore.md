@@ -2,7 +2,7 @@
 title: 备份与恢复
 status: canonical
 audience: user, operator
-last_verified: 2026-11-04
+last_verified: 2026-12-16
 category: data-sync-safety
 source_paths:
   - src/services/export.service.ts
@@ -488,6 +488,16 @@ ActionQueue 中可执行的 pending 项会在恢复前检查 `id` 和 UUID `oper
 
 导出保留关联原有 ID、端点、说明、删除状态和已知关系类型。旧关联的类型可以为空。原结构恢复需要匹配的删除凭证，且相关结构尚未被后续操作覆盖。离线恢复后，可在联网时确认这笔写入是否已从同步队列结算。
 
+## 本机旧记录（unknown-owner）在备份与恢复中的位置（2026-12-16）
+
+完整备份包多了一个可选字段 `localState.legacyRetryReviewDevice`，用来携带设备上无法归属到当前账号的旧重试队列记录。
+
+- 恢复时这些快照只追加进本机设备归档 `nanoflow.retry-queue.legacy-review-device-archive`，不会写回当前账号的待同步队列，也不会改变 owner。
+- 同一份证据重复恢复不会重复追加；已存在的历史条目不会被覆盖或清理。
+- 归档损坏时恢复仍完成可恢复的部分，并把覆盖状态标为不完整，原始字节继续留在设备上供导出。
+- 旧包没有这个字段照常恢复；没带字段不代表设备上没有旧记录。
+
+细节见 `docs/context7/contracts/legacy-retry-device-evidence.md`。
 ## 下一步
 
 - 理解多设备与冲突边界: [同步与冲突处理](02-sync-and-conflicts.md)

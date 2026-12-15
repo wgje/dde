@@ -25,6 +25,10 @@ import {
   type LegacyActionReviewOwnerEnvelope,
 } from './legacy-action-review-backup.helpers';
 import {
+  captureLegacyRetryReviewDeviceRecovery,
+  type LegacyRetryReviewDeviceEnvelope,
+} from './legacy-retry-review-backup.helpers';
+import {
   buildOfflineCommandDataSafetyPackage,
   extractOfflineCommandStoreExportForRestore,
   hasEmbeddedOfflineCommandStoreExport,
@@ -94,6 +98,7 @@ export interface IndexedDbDataSafetyExportOptions {
   app: DataSafetyAppSnapshot;
   retryQueue?: DataSafetyRetryQueueItem[];
   legacyRetryReview?: NonNullable<DataSafetyLocalStateSnapshot['legacyRetryReview']>;
+  legacyRetryReviewDevice?: LegacyRetryReviewDeviceEnvelope;
   /**
    * Owner-bound ActionQueue review envelope already captured by the caller. When omitted the
    * exporter captures it internally after all async IndexedDB reads, so export can never silently
@@ -271,9 +276,11 @@ function buildDataSafetyExportPackageFromRows(
     syncCursors,
     meta: rows.meta,
   };
+  const legacyRetryReviewDevice = options.legacyRetryReviewDevice ?? captureLegacyRetryReviewDeviceRecovery();
   const localState = {
     retryQueue: queues.retryQueue,
     legacyRetryReview: options.legacyRetryReview ?? [],
+    ...(legacyRetryReviewDevice.snapshots.length > 0 ? { legacyRetryReviewDevice } : {}),
     ...(options.legacyActionReview === undefined
       ? {}
       : { legacyActionReview: options.legacyActionReview }),

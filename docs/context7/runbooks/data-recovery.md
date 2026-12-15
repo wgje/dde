@@ -2,12 +2,13 @@
 title: Data Recovery Runbook
 status: canonical
 audience: ai-agent, maintainer, operator
-last_verified: 2026-06-09
+last_verified: 2026-12-16
 source_paths:
   - src/app/core/state/store-persistence.service.ts
   - src/services/disaster-backup*.ts
   - src/services/import*.ts
   - src/services/export*.ts
+  - src/services/legacy-retry-review-backup.helpers.ts
   - src/services/indexeddb-health*.ts
   - src/config/sync.config.ts
 ---
@@ -117,6 +118,23 @@ Checklist:
 5. verify task and connection counts
 6. save recovered project locally before cloud push
 
+## Unknown-owner RetryQueue Evidence
+
+When the RetryQueue quarantines records for an owner the current account cannot claim, the bytes stay on the device under the sentinel owner `__legacy_unknown__`. Do not delete them and do not relabel them as the signed-in user.
+
+Inspect-only path:
+
+1. Open the dashboard sync panel and look for the 本机旧记录 row (`legacy-device-review-row`). It appears only when evidence exists.
+2. Export it explicitly; the file is a device evidence package (`scope: inspect-only-device`), not a recovery package.
+3. When restoring a complete backup that carries `localState.legacyRetryReviewDevice`, the restore stage appends the snapshots to `nanoflow.retry-queue.legacy-review-device-archive` and leaves the active quarantine key, owner, queue and pending actions untouched.
+
+Boundaries:
+
+- A damaged or foreign-schema device archive reports `coverage: blocked` and must still export the raw bytes that remain.
+- `schemaVersion: 4` stage snapshots require `legacyReviewDeviceArchiveLocalStorageValue`; invalid content fails closed as `invalidSlot('retryQueue')`.
+- Packages without the field keep restoring; absence is not proof that the device held no evidence.
+
+Contract: [../contracts/legacy-retry-device-evidence.md](../contracts/legacy-retry-device-evidence.md).
 ## Recovery Verification
 
 Minimum:

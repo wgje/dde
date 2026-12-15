@@ -710,4 +710,105 @@ describe('DemoDashboardPreviewComponent', () => {
     fixture.destroy();
   });
 
+  it.each(['legacy-device-before', 'legacy-device-before-dark'])(
+    'mounts unknown-owner device evidence in %s without payload or owner actions',
+    async state => {
+      const fixture = await render(state);
+      const element = fixture.nativeElement as HTMLElement;
+      fixture.detectChanges();
+      const row = element.querySelector('[data-testid="legacy-device-review-row"]') as HTMLElement;
+      expect(row).toBeTruthy();
+      expect(row.textContent).toContain('本机旧记录');
+      expect(row.textContent).toContain('导出');
+      expect(row.querySelectorAll('button')).toHaveLength(1);
+      expect(element.textContent).not.toContain('legacy-device-preview-sentinel');
+      expect(element.querySelector('[data-testid="legacy-review-archive"]')).toBeNull();
+      expect(fixture.componentInstance.memory.currentUserId()).toBeNull();
+      expect(element.querySelector('.dashboard-preview')?.getAttribute('data-color-mode'))
+        .toBe(state.endsWith('-dark') ? 'dark' : null);
+      fixture.destroy();
+    },
+  );
+
+  it('hides the unknown-owner device row when the device reports no evidence', async () => {
+    const fixture = await render('queue');
+    fixture.detectChanges();
+    expect(fixture.componentInstance.memory.getLegacyDeviceReviewState()).toBeNull();
+    expect(fixture.nativeElement.querySelector('[data-testid="legacy-device-review-row"]')).toBeNull();
+    fixture.destroy();
+  });
+
+  it('exports unknown-owner device evidence without syncing or archiving it', async () => {
+    const createObjectURL = vi.fn((_blob: Blob) => 'blob:device-evidence');
+    vi.stubGlobal('URL', { createObjectURL, revokeObjectURL: vi.fn() });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    try {
+      const fixture = await render('legacy-device-before');
+      const element = fixture.nativeElement as HTMLElement;
+      fixture.detectChanges();
+      const exportSpy = vi.spyOn(fixture.componentInstance.memory, 'exportLegacyDeviceReviewEvidence');
+      const syncSpy = vi.spyOn(fixture.componentInstance.memory, 'processQueue');
+      const archiveSpy = vi.spyOn(fixture.componentInstance.memory, 'archiveLegacyReviewItem');
+      (element.querySelector('[data-testid="legacy-device-review-export"]') as HTMLButtonElement).click();
+      await fixture.whenStable(); await settleExport(); fixture.detectChanges();
+      expect(exportSpy).toHaveBeenCalledOnce();
+      expect(syncSpy).not.toHaveBeenCalled();
+      expect(archiveSpy).not.toHaveBeenCalled();
+      expect(createObjectURL).toHaveBeenCalledOnce();
+      expect(click).toHaveBeenCalledOnce();
+      expect(fixture.componentInstance.memory.message()).toBe('已导出');
+      const downloaded = createObjectURL.mock.calls[0]?.[0];
+      expect(downloaded).toBeInstanceOf(Blob);
+      expect(await downloaded.text()).toContain('legacy-device-preview-sentinel');
+      expect(element.querySelector('[data-testid="legacy-device-review-row"]')).toBeTruthy();
+      fixture.destroy();
+    } finally {
+      click.mockRestore(); vi.unstubAllGlobals();
+    }
+  });
+
+  it('does not report success when the device evidence download fails', async () => {
+    vi.stubGlobal('URL', {
+      createObjectURL: vi.fn(() => { throw new Error('download blocked'); }),
+      revokeObjectURL: vi.fn(),
+    });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    try {
+      const fixture = await render('legacy-device-before');
+      const element = fixture.nativeElement as HTMLElement;
+      fixture.detectChanges();
+      const exportSpy = vi.spyOn(fixture.componentInstance.memory, 'exportLegacyDeviceReviewEvidence');
+      (element.querySelector('[data-testid="legacy-device-review-export"]') as HTMLButtonElement).click();
+      await fixture.whenStable(); await settleExport(); fixture.detectChanges();
+      expect(exportSpy).toHaveBeenCalledOnce();
+      expect(click).not.toHaveBeenCalled();
+      expect(fixture.componentInstance.memory.message()).toContain('导出失败');
+      expect(fixture.componentInstance.memory.message()).not.toContain('已导出');
+      expect(element.querySelector('[data-testid="legacy-device-review-row"]')).toBeTruthy();
+      fixture.destroy();
+    } finally {
+      click.mockRestore(); vi.unstubAllGlobals();
+    }
+  });
+
+  it('renders the device export result link without executing an export', async () => {
+    const createObjectURL = vi.fn(() => 'blob:should-not-run');
+    vi.stubGlobal('URL', { createObjectURL, revokeObjectURL: vi.fn() });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    try {
+      const fixture = await render('legacy-device-result');
+      const element = fixture.nativeElement as HTMLElement;
+      fixture.detectChanges();
+      const exportSpy = vi.spyOn(fixture.componentInstance.memory, 'exportLegacyDeviceReviewEvidence');
+      expect(element.querySelector('[data-testid="legacy-device-review-row"]')).toBeTruthy();
+      expect(fixture.componentInstance.memory.message()).toBe('已导出');
+      expect(exportSpy).not.toHaveBeenCalled();
+      expect(createObjectURL).not.toHaveBeenCalled();
+      expect(click).not.toHaveBeenCalled();
+      fixture.destroy();
+    } finally {
+      click.mockRestore(); vi.unstubAllGlobals();
+    }
+  });
+
 });

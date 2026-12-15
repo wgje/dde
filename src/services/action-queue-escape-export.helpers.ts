@@ -11,6 +11,10 @@ import {
   type LegacyActionReviewDeviceEnvelope,
   type LegacyActionReviewOwnerEnvelope,
 } from './legacy-action-review-backup.helpers';
+import {
+  assertLegacyRetryReviewDeviceEnvelope,
+  type LegacyRetryReviewDeviceEnvelope,
+} from './legacy-retry-review-backup.helpers';
 
 export interface ActionQueueEscapeExportInput {
   pendingActions: readonly QueuedAction[];
@@ -27,6 +31,8 @@ export interface ActionQueueEscapeExportInput {
   legacyActionReview?: LegacyActionReviewOwnerEnvelope;
   /** Separate device-only recovery material; may contain unknown/global raw and must never become an account package. */
   legacyActionReviewDeviceRecovery?: LegacyActionReviewDeviceEnvelope;
+  /** Device-only unknown-owner RetryQueue bytes; inspect-only, never owner-assigned or replayed. */
+  legacyRetryReviewDeviceRecovery?: LegacyRetryReviewDeviceEnvelope;
   /** Owner-scoped durable conflict evidence retained for inspection. */
   conflicts?: readonly unknown[];
   recoveryCoverage?: 'queue-materials-and-evidence' | 'queue-materials-only';
@@ -55,6 +61,9 @@ export function buildActionQueueEscapeExportJson(input: ActionQueueEscapeExportI
     ...(input.legacyActionReviewDeviceRecovery === undefined
       ? {}
       : { legacyActionReviewDeviceRecovery: input.legacyActionReviewDeviceRecovery }),
+    ...(input.legacyRetryReviewDeviceRecovery === undefined
+      ? {}
+      : { legacyRetryReviewDeviceRecovery: input.legacyRetryReviewDeviceRecovery }),
     conflicts: input.conflicts ?? [],
     recoveryCoverage: input.recoveryCoverage ?? 'queue-materials-only',
     legacyActionReviewCoverage: input.legacyActionReviewCoverage ?? 'not-captured',
@@ -131,6 +140,9 @@ function readEscapeEvidence(source: unknown, ownerUserId: string): Record<string
   }
   if (evidence['legacyActionReviewDeviceRecovery'] !== undefined) {
     assertLegacyActionReviewDeviceEnvelope(evidence['legacyActionReviewDeviceRecovery']);
+  }
+  if (evidence['legacyRetryReviewDeviceRecovery'] !== undefined) {
+    assertLegacyRetryReviewDeviceEnvelope(evidence['legacyRetryReviewDeviceRecovery']);
   }
   if (evidence['legacyActionReviewCoverage'] !== undefined
     && evidence['legacyActionReviewCoverage'] !== 'captured'

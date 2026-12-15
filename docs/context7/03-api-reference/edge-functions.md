@@ -2,7 +2,7 @@
 title: Edge Functions API Reference
 status: canonical
 audience: ai-agent, maintainer, operator
-last_verified: 2026-12-14
+last_verified: 2026-12-16
 source_paths:
   - supabase/functions/
   - src/config/focus.config.ts
@@ -70,3 +70,13 @@ Configure the Edge Function secret with `supabase secrets set VIRUS_RESCAN_CRON_
 `widget-bootstrap-ticket` issues and redeems short-lived bootstrap tickets; ticket success alone does not prove widget registration or summary connectivity. Issue enforces the IP quota before device work, then overlaps device quota enforcement with read-only device lookup. The quota is awaited before using the handled lookup result: a denied quota returns promptly even when lookup stalls or rejects, and lookup rejection is consumed. The read-only lookup may still finish in the background; this is not cancellation of all downstream work. The candidate has focused handler regression coverage for IP denial, concurrent start, quota precedence, and stalled lookup. Deployment/source-parity and authenticated binding readback remain separate acceptance steps.
 
 The native ticket navigation adds a top-level `ngsw-bypass` only for widget bootstrap; Web startup removes that one-shot marker with `replaceState` while preserving history state, other query parameters and the ticket fragment. Ordinary offline workspace navigation and general startup recovery keep their existing worker policy. The bootstrap fragment's registration origin owner is `widgetOriginOwnerUserId`; callbacks retain their own `widgetOwnerUserId` field. Ambiguous aliases must fail closed.
+
+## Backup package optional device evidence field (2026-12-16)
+
+`supabase/functions/_shared/backup-utils.ts` declares `BackupLocalState.legacyRetryReviewDevice?: unknown`. The cloud backup path only transports the field:
+
+- it must not assign an owner, promote the value into `legacyRetryReview`, or enqueue a retry;
+- a package that omits the field stays valid, so older clients remain compatible;
+- received content is not current-user data and must not surface in user-facing query results.
+
+Client-side shape, validation and restore semantics: [../contracts/legacy-retry-device-evidence.md](../contracts/legacy-retry-device-evidence.md).

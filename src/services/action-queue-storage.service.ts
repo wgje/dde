@@ -22,7 +22,7 @@ import { NetworkAwarenessService } from './network-awareness.service';
 import { DeadLetterItem, OutboxSyncState, QueuedAction } from './action-queue.types';
 import { ActionQueueOwnerStorageService } from './action-queue-owner-storage.service';
 import { ConflictStorageService } from './conflict-storage.service';
-import { readOwnerScopedLegacyRetryReviewStorageValue,
+import { captureLegacyRetryReviewDeviceRecovery, readOwnerScopedLegacyRetryReviewStorageValue,
   parseLegacyRetryReviewStorageValue } from './legacy-retry-review-backup.helpers';
 import { preserveQueueBackupWithoutWrite, QueueBackupService, type QueueBackupStrictUpdateResult } from './queue-backup.service';
 import { canonicalizePersistedValue, hasExactActionIdentity } from './action-queue-identity.helpers';
@@ -1204,6 +1204,7 @@ export class ActionQueueStorageService {
     const ownerUserId = this.getCurrentOwnerUserId();
     const legacyActionReview = captureLegacyActionReviewForOwner(ownerUserId);
     const legacyActionReviewDeviceRecovery = captureLegacyActionReviewDeviceRecovery();
+    const legacyRetryReviewDeviceRecovery = captureLegacyRetryReviewDeviceRecovery();
     return buildActionQueueEscapeExportJson({
       pendingActions: this.ctx.pendingActions(),
       deadLetterQueue: this.deadLetterQueue(),
@@ -1212,6 +1213,9 @@ export class ActionQueueStorageService {
       ownerUserId,
       legacyActionReview,
       legacyActionReviewDeviceRecovery,
+      ...(legacyRetryReviewDeviceRecovery.snapshots.length > 0
+        ? { legacyRetryReviewDeviceRecovery }
+        : {}),
       legacyActionReviewCoverage: legacyActionReview.foreignEvidenceCount > 0
         || legacyActionReviewDeviceRecovery.foreignEvidenceCount > 0
         ? 'incomplete'
@@ -1233,6 +1237,10 @@ export class ActionQueueStorageService {
     try {
       const stored = readOwnerScopedLegacyRetryReviewStorageValue(ownerUserId);
       input.legacyRetryReview = parseLegacyRetryReviewStorageValue(stored, ownerUserId);
+      const legacyRetryReviewDeviceRecovery = captureLegacyRetryReviewDeviceRecovery();
+      if (legacyRetryReviewDeviceRecovery.snapshots.length > 0) {
+        input.legacyRetryReviewDeviceRecovery = legacyRetryReviewDeviceRecovery;
+      }
       if (this.conflictStorage) {
         input.conflicts = await this.conflictStorage.getAllConflicts();
         input.recoveryCoverage = 'queue-materials-and-evidence';

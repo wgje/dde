@@ -485,6 +485,16 @@
             同步状态记录的待同步数与重试队列实际条目不一致；这不表示已同步，也不会清除任何记录。
           </p>
         }
+        @if (legacyDeviceReviewVisible()) {
+          <div class="legacy-device-row" data-testid="legacy-device-review-row">
+            <span class="legacy-device-label">本机旧记录</span>
+            <button type="button" class="legacy-device-export" data-testid="legacy-device-review-export"
+              (click)="exportLegacyDeviceReviewEvidence()"
+              [disabled]="isExportingLegacyDeviceReview() || legacyDeviceReview()?.exportable === false">
+              {{ isExportingLegacyDeviceReview() ? '导出中…' : '导出' }}
+            </button>
+          </div>
+        }
         <details class="review-details" data-testid="queue-details">
           <summary class="review-details-summary">查看队列明细</summary>
           @if (pendingActions().length > 0) {
