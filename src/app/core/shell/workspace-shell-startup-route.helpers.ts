@@ -40,7 +40,7 @@ export function shouldNavigateRootStartupToTextProject(input: {
   }
 
   const routePath = input.routeUrl.split('?')[0] ?? input.routeUrl;
-  if (routePath !== '/projects') {
+  if (routePath !== '/' && routePath !== '/projects') {
     return false;
   }
 
