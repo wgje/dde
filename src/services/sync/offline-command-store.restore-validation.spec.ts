@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { IDBFactory } from 'fake-indexeddb';
 import {
+  getOfflineCommandStoreLocalStorageKey,
   IndexedDbOfflineCommandStore,
   LocalStorageOfflineCommandStore,
   type OfflineCommandStore,
@@ -131,6 +132,17 @@ async function snapshot(store: OfflineCommandStore, owner = OWNER): Promise<Test
   return await store.exportOwner<TestCommand, TestProjection>(owner);
 }
 
+it('fails closed on a malformed existing localStorage envelope without overwriting it', async () => {
+  const storage = createMemoryStorage();
+  const storageKey = getOfflineCommandStoreLocalStorageKey();
+  const malformed = '{"schemaVersion":1';
+  storage.setItem(storageKey, malformed);
+  const store = new LocalStorageOfflineCommandStore({ storage });
+
+  await expect(store.restoreOwner(validPayload())).rejects.toThrow(/local storage envelope/i);
+  expect(storage.getItem(storageKey)).toBe(malformed);
+});
+
 describe.each(STORE_KINDS)('%s restore validation', kind => {
   it('rejects malformed top-level payloads before writing', async () => {
     const store = createStore(kind);
@@ -138,10 +150,27 @@ describe.each(STORE_KINDS)('%s restore validation', kind => {
     const before = await snapshot(store);
 
     const missingCollection = { ...validPayload(), commands: null } as unknown as TestExport;
+    const whitespaceOwner = { ...validPayload(), ownerUserId: '   ' } as TestExport;
     await expect(store.restoreOwner(missingCollection))
+      .rejects.toThrow(/restore payload/i);
+    await expect(store.restoreOwner(whitespaceOwner))
       .rejects.toThrow(/restore payload/i);
     await expect(store.restoreOwner(null as unknown as TestExport))
       .rejects.toThrow(/restore payload/i);
+    expect(await snapshot(store)).toEqual(before);
+  });
+
+  it('preflights malformed payloads and physical owner conflicts without mutating stored state', async () => {
+    const store = createStore(kind);
+    await store.restoreOwner(validPayload());
+    const before = await snapshot(store);
+    const malformed = validPayload();
+    (malformed.commands[0] as { ownerUserId: string }).ownerUserId = FOREIGN_OWNER;
+
+    await expect(store.preflightRestoreOwner(malformed))
+      .rejects.toThrow(/restore record schema|owner mismatch/i);
+    await expect(store.preflightRestoreOwner(validPayload()))
+      .resolves.toBeUndefined();
     expect(await snapshot(store)).toEqual(before);
   });
 
@@ -202,7 +231,24 @@ describe.each(STORE_KINDS)('%s restore validation', kind => {
   });
 });
 
+it('does not create an IndexedDB database while preflighting an absent store', async () => {
+  const indexedDb = new IDBFactory();
+  const dbName = `restore-preflight-no-create-${crypto.randomUUID()}`;
+  const store = new IndexedDbOfflineCommandStore({ indexedDb, dbName });
+
+  await expect(store.preflightRestoreOwner(validPayload())).resolves.toBeUndefined();
+
+  const databases = await indexedDb.databases?.();
+  if (databases) expect(databases.some(database => database.name === dbName)).toBe(false);
+});
+
 const schemaCases: Array<[string, (payload: TestExport) => void]> = [
+  ['projection key whitespace', payload => {
+    payload.projections[0]!.key = '   ';
+  }],
+  ['projection owner whitespace', payload => {
+    payload.projections[0]!.ownerUserId = '   ';
+  }],
   ['projection schemaVersion', payload => {
     (payload.projections[0] as { schemaVersion: number }).schemaVersion = 2;
   }],

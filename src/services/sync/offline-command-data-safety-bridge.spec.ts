@@ -288,6 +288,44 @@ describe('offline-command-data-safety-bridge', () => {
     expect(extractOfflineCommandStoreExportForRestore(pkg)).toEqual(storeExport());
   });
 
+  it('rejects a malformed derived key before building an embedded command-store package', () => {
+    const malformed = storeExport();
+    malformed.projections[0]!.key = 'owner-1:projection:task:wrong-task';
+
+    expect(() => buildOfflineCommandDataSafetyPackage({
+      storeExport: malformed,
+      exportedAt: '2026-11-14T00:00:00.000Z',
+      ownerUserId: 'owner-1',
+      app: { appVersion: 'test', syncProtocolVersion: 1, deploymentEpoch: 1 },
+      syncSnapshot: {
+        syncState: { lastSyncTime: null, pendingCount: 0 },
+        projectCursors: [],
+        queueCounts: { retryQueue: 0, actionQueue: 0, deadLetters: 0 },
+      },
+    })).toThrow(/restore key mismatch/i);
+  });
+
+  it('rejects conflicting duplicate embedded rows during restore extraction', () => {
+    const pkg = buildOfflineCommandDataSafetyPackage({
+      storeExport: storeExport(),
+      exportedAt: '2026-11-14T00:00:00.000Z',
+      ownerUserId: 'owner-1',
+      app: { appVersion: 'test', syncProtocolVersion: 1, deploymentEpoch: 1 },
+      syncSnapshot: {
+        syncState: { lastSyncTime: null, pendingCount: 0 },
+        projectCursors: [],
+        queueCounts: { retryQueue: 0, actionQueue: 0, deadLetters: 0 },
+      },
+    });
+    const embedded = (pkg.localData.meta as { offlineCommandStore: OfflineCommandStoreExport }).offlineCommandStore;
+    embedded.commands.push({
+      ...embedded.commands[0]!,
+      command: { type: 'conflicting-duplicate' },
+    });
+
+    expect(extractOfflineCommandStoreExportForRestore(pkg)).toBeNull();
+  });
+
   it('exports full conflict evidence into conflicts, replay audit, and the restorable store payload', () => {
     const losingCommand = createOfflineSyncCommand({
       ownerUserId: 'owner-1', installationId: 'installation-1', deviceId: 'device-a',

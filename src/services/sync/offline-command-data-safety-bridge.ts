@@ -11,6 +11,7 @@ import {
 } from '../data-safety-package';
 import {
   createOfflineCommandStore,
+  validateOfflineCommandStoreRestorePayload,
   type OfflineCommandStore,
   type OfflineCommandRecord,
   OfflineCommandStoreExport,
@@ -42,14 +43,15 @@ export interface BuildOfflineCommandDataSafetyPackageInput<TProjection = unknown
 export function buildOfflineCommandDataSafetyPackage<TProjection = unknown>(
   input: BuildOfflineCommandDataSafetyPackageInput<TProjection>,
 ): DataSafetyExportPackage {
-  assertStoreOwner(input.storeExport, input.ownerUserId);
-  const localData = mergeProjectionData(input.localData, input.storeExport.projections, input.storeExport);
+  const storeExport = validateOfflineCommandStoreRestorePayload(input.storeExport, input.ownerUserId);
+  assertStoreOwner(storeExport, input.ownerUserId);
+  const localData = mergeProjectionData(input.localData, storeExport.projections, storeExport);
   const localState = mergeLocalState(input.localState);
   const replayLog = [
     ...(input.replayLog ?? []),
-    ...buildCommandReplayEntries(input.storeExport.commands),
-    ...buildAuditReplayEntries(input.storeExport.audits, input.storeExport.commands),
-    ...buildConflictReplayEntries(input.storeExport.conflictEvidence ?? []),
+    ...buildCommandReplayEntries(storeExport.commands),
+    ...buildAuditReplayEntries(storeExport.audits, storeExport.commands),
+    ...buildConflictReplayEntries(storeExport.conflictEvidence ?? []),
   ];
 
   return buildDataSafetyExportPackage({
@@ -80,15 +82,25 @@ export async function restoreOfflineCommandStoreFromPackage(
   pkg: DataSafetyExportPackage,
   store: OfflineCommandStore = createOfflineCommandStore(),
 ): Promise<boolean> {
+  const payload = await preflightOfflineCommandStoreFromPackage(pkg, store);
+  if (!payload) return false;
+  await store.restoreOwner(payload);
+  return true;
+}
+
+export async function preflightOfflineCommandStoreFromPackage(
+  pkg: DataSafetyExportPackage,
+  store: OfflineCommandStore = createOfflineCommandStore(),
+): Promise<OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown> | null> {
   const payload = extractOfflineCommandStoreExportForRestore(pkg);
   if (!payload) {
     if (hasEmbeddedOfflineCommandStoreExport(pkg)) {
       throw new Error('Embedded offline command store export is malformed or owner-mismatched');
     }
-    return false;
+    return null;
   }
-  await store.restoreOwner(payload);
-  return true;
+  await store.preflightRestoreOwner(payload);
+  return payload;
 }
 
 export function extractOfflineCommandStoreExportForRestore(
@@ -107,12 +119,17 @@ export function extractOfflineCommandStoreExportForRestore(
     || (value.conflictEvidence !== undefined && !Array.isArray(value.conflictEvidence))) {
     return null;
   }
-  return {
-    ...(value as unknown as OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown>),
-    ...(Array.isArray(value.conflictEvidence)
-      ? { conflictEvidence: value.conflictEvidence as OfflineConflictEvidenceRecord[] }
-      : {}),
-  };
+  let validated: OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown> | null = null;
+  try {
+    validated = validateOfflineCommandStoreRestorePayload(
+      value as unknown as OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown>,
+      pkg.ownerUserId,
+    );
+  } catch {
+    // The extraction API uses null to let the bridge report a fixed owner-safe failure.
+    validated = null;
+  }
+  return validated;
 }
 
 function assertStoreOwner<TProjection>(

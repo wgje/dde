@@ -32,6 +32,7 @@ import {
   buildOfflineCommandDataSafetyPackage,
   extractOfflineCommandStoreExportForRestore,
   hasEmbeddedOfflineCommandStoreExport,
+  preflightOfflineCommandStoreFromPackage,
   restoreOfflineCommandStoreFromPackage,
 } from './sync/offline-command-data-safety-bridge';
 import {
@@ -356,6 +357,7 @@ export async function restoreDataSafetyPackageToIndexedDb(
   const validationFailure = validateRestorePackage(pkg);
   if (validationFailure) return validationFailure;
   try {
+    await preflightOfflineCommandStoreFromPackage(pkg);
     await preflightFocusArchiveActionQueue(pkg.ownerUserId, pkg.localState.focusConflictArchives, pkg.localState.actionQueue);
   } catch (error) {
     const errors = [formatRestoreError(error)];

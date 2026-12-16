@@ -21,7 +21,14 @@ import {
 } from './data-safety-package';
 import { createDerivedSyncOperationId } from '../utils/sync-operation-id';
 import { createOfflineSyncCommand } from './sync/offline-sync-command-envelope';
-import { createOfflineCommandStore } from './sync/offline-command-store';
+import type { OfflineSyncCommandEnvelope } from './sync/offline-sync-command-envelope';
+import { buildOfflineCommandDataSafetyPackage } from './sync/offline-command-data-safety-bridge';
+import {
+  createOfflineCommandStore,
+  OFFLINE_COMMAND_STORE_DB_NAME,
+  OFFLINE_COMMAND_STORE_NAMES,
+  type OfflineCommandStoreExport,
+} from './sync/offline-command-store';
 import { OfflineSyncCommandCoordinator } from './sync/offline-sync-command-coordinator';
 import { registerDataSafetyMalformedRestoreSpecs } from './data-safety-indexeddb-adapter-malformed-restore.spec-helpers';
 import { registerDataSafetyRestoreRollbackSpecs } from './data-safety-indexeddb-adapter-restore-rollback.spec-helpers';
@@ -402,6 +409,102 @@ describe('data-safety IndexedDB adapter', () => {
       expect.objectContaining({ operationId: 'offline-op-user-2', ownerUserId: 'user-2' }),
     ]);
     expect(restoredOwner.commands.some(item => item.ownerUserId !== 'user-1')).toBe(false);
+  });
+
+  it('preflights malformed embedded command-store records before marker, IndexedDB, or local-state writes', async () => {
+    await putStoreValue(db, DB_CONFIG.stores.projects, project);
+    const pkg = await exportMinimalDataSafetyPackage(db);
+    const embedded = getEmbeddedCommandStoreExport(pkg);
+    embedded.projections.push({
+      key: 'user-1:projection:task:wrong-task',
+      ownerUserId: 'user-1',
+      entityType: 'task',
+      entityId: 'task-1',
+      value: { fields: { id: 'task-1' }, fieldVersions: {} },
+      version: 1,
+      updatedAt: '2026-06-16T00:00:00.000Z',
+      schemaVersion: 1,
+    });
+    const markerKey = `${DATA_SAFETY_RESTORE_MARKER_STORAGE_KEY_PREFIX}.user-1`;
+    localStorage.removeItem(markerKey);
+    const setItem = vi.spyOn(localStorage, 'setItem');
+    const transaction = vi.spyOn(db, 'transaction');
+
+    const result = await restoreDataSafetyPackageToIndexedDb(db, pkg);
+
+    expect(result.success).toBe(false);
+    expect(result.errors.join(' ')).toMatch(/offline command store/i);
+    expect(setItem).not.toHaveBeenCalled();
+    expect(transaction).not.toHaveBeenCalled();
+    expect(localStorage.getItem(markerKey)).toBeNull();
+    await expect(getAllStoreValues<Project>(db, DB_CONFIG.stores.projects)).resolves.toEqual([project]);
+  });
+
+  it('rejects a physical cross-owner command-store key collision before restore writes', async () => {
+    await putStoreValue(db, DB_CONFIG.stores.projects, project);
+    const basePkg = await exportMinimalDataSafetyPackage(db);
+    const embedded = getEmbeddedCommandStoreExport(basePkg);
+    const collisionCommand = createOfflineSyncCommand({
+      ownerUserId: 'user-1',
+      installationId: 'installation-1',
+      deviceId: 'device-1',
+      entityType: 'task',
+      entityId: 'task-1',
+      projectId: 'project-1',
+      command: 'task.update',
+      intent: { field: 'content' },
+      normalizedResultPatch: { id: 'task-1', projectId: 'project-1', content: 'collision' },
+      operationId: 'collision-op',
+      nowMs: Date.parse('2026-06-16T00:00:00.000Z'),
+    });
+    embedded.commands.push({
+      key: 'user-1:command:collision-op',
+      ownerUserId: 'user-1',
+      operationId: 'collision-op',
+      entityType: 'task',
+      entityId: 'task-1',
+      command: collisionCommand,
+      status: 'pending',
+      createdAt: '2026-06-16T00:00:00.000Z',
+      updatedAt: '2026-06-16T00:00:00.000Z',
+      schemaVersion: 1,
+    });
+    const pkg = buildOfflineCommandDataSafetyPackage({
+      storeExport: embedded,
+      exportedAt: basePkg.exportedAt,
+      ownerUserId: 'user-1',
+      app: basePkg.app,
+      localData: basePkg.localData,
+      localState: basePkg.localState,
+      syncSnapshot: basePkg.syncSnapshot,
+      replayLog: basePkg.replayLog,
+      lastWriteExplain: basePkg.lastWriteExplain,
+    });
+    await putRawOfflineCommandRecord({
+      key: 'user-1:command:collision-op',
+      ownerUserId: 'user-2',
+      operationId: 'foreign-operation',
+      entityType: 'task',
+      entityId: 'foreign-task',
+      command: { type: 'task.update' },
+      status: 'pending',
+      createdAt: '2026-06-16T00:00:00.000Z',
+      updatedAt: '2026-06-16T00:00:00.000Z',
+      schemaVersion: 1,
+    });
+    const markerKey = `${DATA_SAFETY_RESTORE_MARKER_STORAGE_KEY_PREFIX}.user-1`;
+    localStorage.removeItem(markerKey);
+    const setItem = vi.spyOn(localStorage, 'setItem');
+    const transaction = vi.spyOn(db, 'transaction');
+
+    const result = await restoreDataSafetyPackageToIndexedDb(db, pkg);
+
+    expect(result.success).toBe(false);
+    expect(result.errors.join(' ')).toMatch(/restore key conflict/i);
+    expect(setItem).not.toHaveBeenCalled();
+    expect(transaction).not.toHaveBeenCalled();
+    expect(localStorage.getItem(markerKey)).toBeNull();
+    await expect(getAllStoreValues<Project>(db, DB_CONFIG.stores.projects)).resolves.toEqual([project]);
   });
 
   it('skips malformed entity and cursor records during export', async () => {
@@ -1099,6 +1202,48 @@ describe('data-safety IndexedDB adapter', () => {
     expect(localStorage.getItem(`${DATA_SAFETY_RESTORE_MARKER_STORAGE_KEY_PREFIX}.user-1`)).toBeNull();
   });
 });
+
+async function exportMinimalDataSafetyPackage(db: IDBDatabase): Promise<DataSafetyExportPackage> {
+  await putStoreValue(db, DB_CONFIG.stores.meta, meta);
+  return await exportDataSafetyPackageFromIndexedDb(db, {
+    exportedAt: '2026-06-16T00:02:00.000Z',
+    ownerUserId: 'user-1',
+    app: { appVersion: '1.0.0', syncProtocolVersion: 1, deploymentEpoch: 0 },
+  });
+}
+
+function getEmbeddedCommandStoreExport(
+  pkg: DataSafetyExportPackage,
+): OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown> {
+  const metaRecord = pkg.localData.meta as { offlineCommandStore?: unknown } | null;
+  const embedded = metaRecord?.offlineCommandStore;
+  if (!embedded || typeof embedded !== 'object' || Array.isArray(embedded)) {
+    throw new Error('test package did not include an embedded offline command store');
+  }
+  return embedded as OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown>;
+}
+
+function putRawOfflineCommandRecord(record: Record<string, unknown>): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(OFFLINE_COMMAND_STORE_DB_NAME, 2);
+    request.onerror = () => reject(request.error);
+    request.onupgradeneeded = () => {
+      for (const storeName of Object.values(OFFLINE_COMMAND_STORE_NAMES)) {
+        if (!request.result.objectStoreNames.contains(storeName)) {
+          request.result.createObjectStore(storeName, { keyPath: 'key' });
+        }
+      }
+    };
+    request.onsuccess = () => {
+      const rawDb = request.result;
+      const tx = rawDb.transaction(OFFLINE_COMMAND_STORE_NAMES.commands, 'readwrite');
+      tx.objectStore(OFFLINE_COMMAND_STORE_NAMES.commands).put(record);
+      tx.oncomplete = () => { rawDb.close(); resolve(); };
+      tx.onerror = () => { rawDb.close(); reject(tx.error); };
+      tx.onabort = () => { rawDb.close(); reject(tx.error ?? new Error('raw command-store transaction aborted')); };
+    };
+  });
+}
 
 function makeLaunchSnapshotFixture(ownerUserId: string, savedAt: string): {
   v1: string;
