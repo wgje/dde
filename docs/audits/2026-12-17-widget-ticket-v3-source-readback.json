@@ -1,0 +1,53 @@
+{
+  "format": "NANOFLOW_EDGE_SOURCE_READBACK_V1",
+  "capturedAtUtc": "2026-12-16T21:24:49.233Z",
+  "targetProjectRef": "fkhihclpghmmtbbywvoj",
+  "slug": "widget-bootstrap-ticket",
+  "sourceTool": "DIRECT_MCP get_project_url/get_edge_function",
+  "status": "ACTIVE",
+  "verifyJwt": false,
+  "version": 3,
+  "ezbr": "37b86e6267fc0bb75a8634c61710054d782a0058f2a5e80dbb15099d86a729ec",
+  "revision": "2b9b876bb2d02795044e0c2e7ac2490be8d60f1e",
+  "files": [
+    {
+      "path": "supabase/functions/widget-bootstrap-ticket/index.ts",
+      "liveBytes": 29058,
+      "liveHash": "b679b560a73ce857c63a6430b707430ae020e05e44fcaf4fb2fabc8d2060dc72",
+      "gitBlobHash": "b679b560a73ce857c63a6430b707430ae020e05e44fcaf4fb2fabc8d2060dc72",
+      "exactGitBlob": true
+    },
+    {
+      "path": "supabase/functions/_shared/widget-common.ts",
+      "liveBytes": 31850,
+      "liveHash": "add2ba66badf4ab0af8fa876244993b6797021aa6597a38ed5ac96a048cce3a3",
+      "gitBlobHash": "add2ba66badf4ab0af8fa876244993b6797021aa6597a38ed5ac96a048cce3a3",
+      "exactGitBlob": true
+    },
+    {
+      "path": "supabase/functions/_shared/cors-headers.ts",
+      "liveBytes": 1199,
+      "liveHash": "6b1bfc003c5e457c5885af1ba01f884eb253b019ef1e50ce95d8ee7768a0327b",
+      "gitBlobHash": "6b1bfc003c5e457c5885af1ba01f884eb253b019ef1e50ce95d8ee7768a0327b",
+      "exactGitBlob": true
+    },
+    {
+      "path": "supabase/functions/_shared/widget-normalization.ts",
+      "liveBytes": 745,
+      "liveHash": "86db9729b95c06ddbb22ca838e169b0a0603fd1c88c71bf91ebacb7536db917d",
+      "gitBlobHash": "86db9729b95c06ddbb22ca838e169b0a0603fd1c88c71bf91ebacb7536db917d",
+      "exactGitBlob": true
+    },
+    {
+      "path": "supabase/functions/widget-bootstrap-ticket/bootstrap-ticket-codec.ts",
+      "liveBytes": 9614,
+      "liveHash": "9ce6cfa696c0f3d406e58f945a691c9b7ea361228b3c2f3b14ec059d44752c92",
+      "gitBlobHash": "9ce6cfa696c0f3d406e58f945a691c9b7ea361228b3c2f3b14ec059d44752c92",
+      "exactGitBlob": true
+    }
+  ],
+  "productionWrites": 0,
+  "authenticatedBusinessAcceptanceProven": false,
+  "historicalReceipt": "docs/audits/2026-12-16-widget-summary-binding-finalize-production-receipt.json",
+  "note": "Readback supplements historical v2 receipt without rewriting it. Exact Git blob parity is source evidence, not proof of deployment execution or authenticated workflow. Runtime bundle hash is reported by Supabase and is not a locally reproduced bundle hash."
+}
