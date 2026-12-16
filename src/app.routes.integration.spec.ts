@@ -1,4 +1,4 @@
-import { Component } from '@angular/core';
+import { Component, OnDestroy } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { Route, Router, RouterOutlet, Routes, provideRouter } from '@angular/router';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -12,7 +12,7 @@ vi.mock('./services/guards/project.guard', () => ({
 }));
 
 import {
-  projectExistsGuardLazy,
+  projectExistsGuardWhenPresentLazy,
   routes,
   unsavedChangesGuardLazy,
 } from './app.routes';
@@ -26,6 +26,7 @@ import {
 
 let workspaceShellInstances: WorkspaceShellStubComponent[] = [];
 let projectShellInstances: ProjectShellStubComponent[] = [];
+let projectShellDestroyCount = 0;
 
 @Component({
   selector: 'app-workspace-shell-stub',
@@ -44,9 +45,13 @@ class WorkspaceShellStubComponent {
   standalone: true,
   template: '<div data-testid="project-shell-stub"></div>',
 })
-class ProjectShellStubComponent {
+class ProjectShellStubComponent implements OnDestroy {
   constructor() {
     projectShellInstances.push(this);
+  }
+
+  ngOnDestroy(): void {
+    projectShellDestroyCount += 1;
   }
 }
 
@@ -107,19 +112,15 @@ let router: Router;
 
 async function createRouterFixture(): Promise<void> {
   const productionWorkspaceRoute = findWorkspaceRoute(routes);
-  const productionLandingRoute = productionWorkspaceRoute.children?.find(route =>
-    route.path === '' && route.pathMatch === 'full'
-  );
-  const productionDetailRoute = productionWorkspaceRoute.children?.find(route =>
-    route.path === ':projectId'
-  );
+  const productionProjectRoute = productionWorkspaceRoute.children?.[0];
 
   expect(productionWorkspaceRoute.component).toBe(WorkspaceShellComponent);
   expect(productionWorkspaceRoute.canActivate).toBeUndefined();
-  expect(productionLandingRoute?.component).toBe(ProjectShellComponent);
-  expect(productionLandingRoute?.canActivate).toBeUndefined();
-  expect(productionDetailRoute?.canActivate).toEqual([projectExistsGuardLazy]);
-  expect(productionDetailRoute?.canDeactivate).toEqual([unsavedChangesGuardLazy]);
+  expect(productionProjectRoute?.component).toBe(ProjectShellComponent);
+  expect(productionProjectRoute?.matcher).toBeTypeOf('function');
+  expect(productionProjectRoute?.loadComponent).toBeUndefined();
+  expect(productionProjectRoute?.canActivate).toEqual([projectExistsGuardWhenPresentLazy]);
+  expect(productionProjectRoute?.canDeactivate).toEqual([unsavedChangesGuardLazy]);
 
   const testRoutes = stubShellComponents(routes);
   const testWorkspaceRoute = findWorkspaceRoute(testRoutes);
@@ -153,6 +154,7 @@ async function settleUi(): Promise<void> {
 beforeEach(() => {
   workspaceShellInstances = [];
   projectShellInstances = [];
+  projectShellDestroyCount = 0;
   projectExistsGuardMock.mockReset();
   projectExistsGuardMock.mockResolvedValue(true);
   doubles = createTestDoubles();
@@ -190,6 +192,22 @@ describe('production workspace routes integration', () => {
     expect(stateSnapshot.url).toBe('/projects/p/text');
   });
 
+  it('keeps the same ProjectShell instance alive when the root opens a project text route', async () => {
+    await createRouterFixture();
+
+    await expect(router.navigateByUrl('/')).resolves.toBe(true);
+    await settleUi();
+    expect(projectShellInstances).toHaveLength(1);
+    const projectShell = projectShellInstances[0];
+    expect(projectShellDestroyCount).toBe(0);
+
+    await expect(router.navigateByUrl('/projects/p/text')).resolves.toBe(true);
+    await settleUi();
+
+    expect(router.url).toBe('/projects/p/text');
+    expect(projectShellInstances).toEqual([projectShell]);
+    expect(projectShellDestroyCount).toBe(0);
+  });
   it('preserves projectExistsGuardLazy on deep links and blocks missing projects', async () => {
     await createRouterFixture();
 

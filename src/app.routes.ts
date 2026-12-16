@@ -133,6 +133,10 @@ export const projectExistsGuardLazy: CanActivateFn = async (route, state) => {
     return false;
   }
 };
+export const projectExistsGuardWhenPresentLazy: CanActivateFn = (route, state) => {
+  if (!route.params['projectId']) return true;
+  return projectExistsGuardLazy(route, state);
+};
 
 export const unsavedChangesGuardLazy: CanDeactivateFn<unknown> = async (
   component,
@@ -178,18 +182,22 @@ export const unsavedChangesGuardLazy: CanDeactivateFn<unknown> = async (
  * 2. 避免「幽灵数据」问题 - 无需处理匿名数据到正式账户的迁移
  * 3. 保障数据安全 - 防止未授权访问和垃圾数据注入
  */
+const matchProjectShellPath: UrlMatcher = (segments) => {
+  const projectSegment = segments[0];
+  if (!projectSegment) {
+    return { consumed: [] };
+  }
+  return {
+    consumed: [projectSegment],
+    posParams: { projectId: projectSegment },
+  };
+};
+
 const workspaceShellChildren: Routes = [
-  // 项目列表首页（无选中项目）
+  // 根/列表与项目路径共用同一个 ProjectShell 路由身份；仅项目参数存在时运行项目守卫。
   {
-    path: '',
-    pathMatch: 'full',
-    component: ProjectShellComponent,
-  },
-  // 特定项目视图 - ProjectShellComponent 管理 text/flow 视图切换
-  // 使用父子路由避免 text/flow 切换时组件重建
-  {
-    path: ':projectId',
-    canActivate: [projectExistsGuardLazy],
+    matcher: matchProjectShellPath,
+    canActivate: [projectExistsGuardWhenPresentLazy],
     canDeactivate: [unsavedChangesGuardLazy],
     component: ProjectShellComponent,
     children: [
@@ -208,7 +216,6 @@ const workspaceShellChildren: Routes = [
     ],
   },
 ];
-
 const matchWorkspacePath: UrlMatcher = (segments) => {
   if (segments.length === 0) {
     return { consumed: [] };
