@@ -1825,17 +1825,129 @@ async function requestContextPackWithRetries(client, nextId, options) {
   throw new Error('nanoflow_context_pack returned no response');
 }
 
-function createSkippedLogAnalysis(logPath, reason) {
+function logEventActiveWorkCount(event) {
+  const queueLength = Number(event.childInputQueueLength ?? event.runtime?.childInputQueueLength ?? 0);
+  const reasons = event.childInputQueueReasons ?? event.runtime?.childInputQueueReasons;
+  const queueWork = queueLength <= 0
+    ? 0
+    : (!Array.isArray(reasons) || reasons.length < queueLength
+      ? queueLength
+      : reasons.slice(0, queueLength).filter(reason => !String(reason ?? '').startsWith('replay-')).length);
+  return Number(event.activeRequestCount ?? event.runtime?.activeRequestCount ?? 0)
+    + Number(event.pendingContextPackCount ?? event.runtime?.pendingContextPackCount ?? 0)
+    + Number(event.pendingToolsListCount ?? event.runtime?.pendingToolsListCount ?? 0)
+    + queueWork;
+}
+
+function isExpectedHostStdioExitEvent(event) {
+  return (event.failureClass === 'host-stdin-closed'
+      && event.expectedExit === true
+      && event.transportClosedBy === 'client-stdin')
+    || (event.failureClass === 'host-stdout-closed'
+      && event.expectedExit === true
+      && event.transportClosedBy === 'client-stdout')
+    || (event.failureClass === 'host-stderr-closed'
+      && event.expectedExit === true
+      && event.transportClosedBy === 'client-stderr');
+}
+
+function isCriticalTransportFailureEvent(event) {
+  if (event.event === 'child.exit') {
+    return event.currentChild !== false && logEventActiveWorkCount(event) > 0;
+  }
+  if (event.event === 'wrapper.exit' || String(event.event ?? '').startsWith('wrapper.shutdown.')) {
+    if (isExpectedHostStdioExitEvent(event)) return false;
+    if (event.failureClass === 'client-invalid-header') return true;
+    return logEventActiveWorkCount(event) > 0 || Number(event.activeRequestsAtShutdown ?? 0) > 0;
+  }
+  if (event.event === 'wrapper.fatal') return true;
+  return event.event === 'wrapper.runtime.diagnostic' && event.fatal === true;
+}
+
+function createEmptyActiveWrappersSummary() {
   return {
-    transportHealthy: null,
-    criticalTransportFailures: [],
-    overlayTimeouts: [],
+    total: 0,
+    matchingDisk: 0,
+    staleAgainstDisk: 0,
+    unknownDiskHash: 0,
+    distinctScriptSha256: 0,
+    distinctCodegraphTargets: 0,
+    codegraphTargets: {},
+    contextPackTimeoutMs: {},
+    staleWrapperAutoRecycle: {},
+    runtimeTopologyModes: {},
+    watcherOwnership: {},
+    directWatcherContentionRisk: 0,
+    sharedDaemonProxyCount: 0,
+    inProcessFallbackCount: 0,
+    inProcessFallbackWatcherCount: 0,
+    inProcessFallbackRuns: [],
+    inProcessFallbackWatcherRuns: [],
+    activeWindowMs: 30 * 60 * 1000,
+    detailLimit: 8,
+    latest: [],
+  };
+}
+
+function summarizeSkippedLogTransportHealth(logPath) {
+  let events;
+  try {
+    events = readWrapperLogEvents(logPath);
+  } catch {
+    return {
+      transportHealthy: null,
+      criticalTransportFailures: null,
+      overlayTimeouts: { count: 0, byDate: {} },
+      activeWrappers: createEmptyActiveWrappersSummary(),
+    };
+  }
+  const overlayTimeoutsByDate = {};
+  let overlayTimeoutsCount = 0;
+  let lastContextEvidenceIndex = -1;
+  for (let index = 0; index < events.length; index += 1) {
+    const event = events[index];
+    if (event.event === 'nanoflow.context.response' || event.event === 'nanoflow.context.timeout') {
+      lastContextEvidenceIndex = index;
+    }
+    if (event.event === 'overlay.query.timeout') {
+      overlayTimeoutsCount += 1;
+      const dateKey = typeof event.ts === 'string' ? event.ts.slice(0, 10) : '(unknown)';
+      overlayTimeoutsByDate[dateKey] = (overlayTimeoutsByDate[dateKey] ?? 0) + 1;
+    }
+  }
+  let criticalTransportFailures = 0;
+  for (let index = 0; index < events.length; index += 1) {
+    // A wrapper-reported context result/timeout proves the MCP transport was healthy at
+    // that point. Later shutdown artifacts caused by the adapter's own total-deadline
+    // cleanup must not retroactively turn that degraded delivery into a transport failure.
+    if (lastContextEvidenceIndex >= 0 && index > lastContextEvidenceIndex) continue;
+    if (isCriticalTransportFailureEvent(events[index])) criticalTransportFailures += 1;
+  }
+  const hasWrapperStart = events.some(event => event.event === 'wrapper.start');
+  const hasTransportActivity = events.some(event =>
+    event.event === 'nanoflow.context.response'
+    || event.event === 'nanoflow.context.timeout'
+    || event.event === 'wrapper.exit'
+    || event.event === 'wrapper.fatal'
+    || event.event === 'wrapper.runtime.diagnostic');
+  const evidenceKnown = hasWrapperStart && (hasTransportActivity || criticalTransportFailures > 0);
+  return {
+    transportHealthy: evidenceKnown ? criticalTransportFailures === 0 : null,
+    criticalTransportFailures: evidenceKnown ? criticalTransportFailures : null,
+    overlayTimeouts: { count: overlayTimeoutsCount, byDate: overlayTimeoutsByDate },
+    activeWrappers: createEmptyActiveWrappersSummary(),
+  };
+}
+
+function createSkippedLogAnalysis(logPath, reason) {
+  const health = summarizeSkippedLogTransportHealth(logPath);
+  return {
+    ...health,
     currentWrapper: null,
     currentContextWrapper: null,
     currentContextSourceOrdering: null,
     currentDiskContextWrapper: null,
     currentDiskContextSourceOrdering: null,
-    activeWrappers: [],
     logGuardSkipped: true,
     logGuardSkippedReason: reason,
     logPath,

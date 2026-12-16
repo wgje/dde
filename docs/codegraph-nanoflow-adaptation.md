@@ -1983,9 +1983,14 @@ standalone overlay provenance) computes its timer from the same absolute
 deadline instead of resetting a per-request budget. Controllable preflight
 `spawnSync` calls and the post-run MCP log analyzer are capped by the remaining
 budget; an exhausted analyzer budget degrades diagnostics instead of dropping
-already-usable base context. Shutdown targets only the adapter-owned wrapper
-process tree and never a shared daemon, other host wrappers, `.codegraph`
-database, or CURRENT receipt.
+already-usable base context. When the analyzer is skipped, the adapter derives
+the same typed transport fields from this run's wrapper log: once a wrapper
+`nanoflow.context.response` or `nanoflow.context.timeout` proves transport was
+healthy, later shutdown artifacts caused by the adapter's own total-deadline
+cleanup do not retroactively turn that degraded partial delivery into a
+transport failure. Shutdown targets only the adapter-owned wrapper process tree
+and never a shared daemon, other host wrappers, `.codegraph` database, or
+CURRENT receipt.
 
 If base context is usable and only standalone overlay provenance exhausts the
 remaining budget, the JSON result preserves `contextText` with partial/degraded
