@@ -59,7 +59,9 @@ class NanoflowWidgetReceiverFocusMutationContractTest {
     assertTrue(commitIndex >= 0, "widget apply must enter the atomic publication commit")
     assertTrue(partialApplyIndex > commitIndex)
     assertTrue(fullApplyIndex > commitIndex)
-    assertTrue(body.contains("commitIfCurrent = commitIfCurrent"))
+    assertTrue(body.contains("val ticketGuarded = commitIfCurrent != null && authoritativeTicket == null"))
+    assertTrue(body.contains("commitIfCurrent = publicationCommit"))
+    assertTrue(body.contains("localTicketGuarded = ticketGuarded"))
     assertFalse(body.contains("shouldApply"))
   }
 

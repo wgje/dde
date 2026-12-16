@@ -451,9 +451,11 @@ class NanoflowWidgetReceiver : AppWidgetProvider() {
       appWidgetId: Int,
       partialUpdate: Boolean = false, store: NanoflowWidgetStore = NanoflowWidgetStore(context),
       authoritativeTicket: NanoflowWidgetAuthoritativeRefreshTicket? = null,
-      commitIfCurrent: ((() -> Unit) -> Boolean) = ::nanoflowWidgetCommitUnconditionally,
+      commitIfCurrent: ((() -> Unit) -> Boolean)? = null,
       afterApply: () -> Unit = ::nanoflowWidgetNoop,
     ): Boolean {
+      val ticketGuarded = commitIfCurrent != null && authoritativeTicket == null
+      val publicationCommit = commitIfCurrent ?: ::nanoflowWidgetCommitUnconditionally
       val publicationAnchor = store.beginRenderPublication(appWidgetId)
       val model = if (authoritativeTicket == null) {
         repository.buildRenderModel(appWidgetId = appWidgetId)
@@ -472,17 +474,18 @@ class NanoflowWidgetReceiver : AppWidgetProvider() {
       val applied = store.commitRenderPublication(
         anchor = publicationAnchor,
         authoritativeTicket = authoritativeTicket,
-        commitIfCurrent = commitIfCurrent,
+        commitIfCurrent = publicationCommit,
         newSignature = newSignature,
         expectedLastSignature = lastSignature,
         allowPartialUpdate = allowPartialUpdate,
+        localTicketGuarded = ticketGuarded,
+        afterPublish = afterApply,
       ) { safePartialUpdate ->
         if (safePartialUpdate) {
           appWidgetManager.partiallyUpdateAppWidget(appWidgetId, views)
         } else {
           appWidgetManager.updateAppWidget(appWidgetId, views)
         }
-        afterApply()
       }
       if (!applied) return false
       if (partialUpdate && lastSignature != null && lastSignature != newSignature) {

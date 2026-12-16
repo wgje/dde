@@ -74,7 +74,10 @@ class NanoflowWidgetDurableReplayTest {
       val retry = NanoflowWidgetFocusHintOrchestrator(
         enumerateWidgetIds = { intArrayOf(appWidgetId) },
         persist = afterRestart::persistPendingFocusActiveHint,
-        render = { _, _ -> renderAttempts += 1 },
+        render = { _, _ ->
+          renderAttempts += 1
+          true
+        },
       ).run(event)
       assertEquals(NanoflowWidgetFocusHintOutcome.SUCCESS, retry)
       assertEquals(2, renderAttempts)

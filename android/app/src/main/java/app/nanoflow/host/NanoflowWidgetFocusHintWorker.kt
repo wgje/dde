@@ -245,7 +245,7 @@ internal enum class NanoflowWidgetFocusHintOutcome { SUCCESS, RETRY }
 internal class NanoflowWidgetFocusHintOrchestrator(
   private val enumerateWidgetIds: () -> IntArray,
   private val persist: suspend (Int, NanoflowWidgetFocusHint) -> NanoflowWidgetFocusHintDecision,
-  private val render: suspend (Int, NanoflowWidgetFocusHint) -> Unit,
+  private val render: suspend (Int, NanoflowWidgetFocusHint) -> Boolean,
   private val reportFailure: (String, Int, Throwable) -> Unit = { _, _, _ -> },
 ) {
   suspend fun run(hint: NanoflowWidgetFocusHint): NanoflowWidgetFocusHintOutcome {
@@ -264,7 +264,7 @@ internal class NanoflowWidgetFocusHintOrchestrator(
         decision != NanoflowWidgetFocusHintDecision.REPLAY
       ) continue
       try {
-        render(widgetId, hint)
+        if (!render(widgetId, hint)) retry = true
       } catch (error: Throwable) {
         error.rethrowCancellation()
         retry = true
@@ -298,7 +298,7 @@ class NanoflowWidgetFocusHintWorker(appContext: Context, params: WorkerParameter
       },
       persist = store::persistPendingFocusActiveHint,
       render = render@{ widgetId, _ ->
-        val ticket = store.issueFocusHintRenderTicket(widgetId) ?: return@render
+        val ticket = store.issueFocusHintRenderTicket(widgetId) ?: return@render false
         NanoflowWidgetReceiver.renderAndApplyWidget(
           context = context,
           appWidgetManager = manager,

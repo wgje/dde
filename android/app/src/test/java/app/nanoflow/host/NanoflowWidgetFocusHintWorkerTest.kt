@@ -452,6 +452,7 @@ class NanoflowWidgetFocusHintWorkerTest {
       render = { widgetId, _ ->
         events += "render-$widgetId"
         if (widgetId == 1) error("render failed")
+        true
       },
       reportFailure = { stage, widgetId, _ -> events += "report-$stage-$widgetId" },
     )
@@ -488,6 +489,7 @@ class NanoflowWidgetFocusHintWorkerTest {
       render = { _, _ ->
         renderAttempts += 1
         if (renderAttempts == 1) error("launcher apply interrupted")
+        true
       },
     )
 
@@ -495,6 +497,16 @@ class NanoflowWidgetFocusHintWorkerTest {
     assertEquals(NanoflowWidgetFocusHintOutcome.SUCCESS, orchestrator.run(hint()))
     assertEquals(2, persistenceAttempts)
     assertEquals(2, renderAttempts)
+  }
+
+  @Test
+  fun `rejected focus render requests retry`() = runBlocking {
+    val orchestrator = NanoflowWidgetFocusHintOrchestrator(
+      enumerateWidgetIds = { intArrayOf(42) },
+      persist = { _, _ -> NanoflowWidgetFocusHintDecision.APPLIED },
+      render = { _, _ -> false },
+    )
+    assertEquals(NanoflowWidgetFocusHintOutcome.RETRY, orchestrator.run(hint()))
   }
 
   @Test

@@ -3,9 +3,13 @@ package app.nanoflow.host
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.longPreferencesKey
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 internal fun widgetAuthoritativePublicationEpochKey(id: Int) =
   longPreferencesKey("summary.$id.authoritativePublicationEpoch")
@@ -53,6 +57,8 @@ internal suspend fun NanoflowWidgetStore.commitRenderPublication(
   newSignature: String,
   expectedLastSignature: String?,
   allowPartialUpdate: Boolean,
+  localTicketGuarded: Boolean = false,
+  afterPublish: (() -> Unit)? = null,
   publish: (Boolean) -> Unit,
 ): Boolean = NanoflowWidgetPublicationFence.withWidgetLock(anchor.appWidgetId) {
   NanoflowWidgetStore.bindingMutex.withLock {
@@ -66,7 +72,11 @@ internal suspend fun NanoflowWidgetStore.commitRenderPublication(
       snapshot[ownerIdentityKey(anchor.appWidgetId)] != anchor.ownerIdentity ||
       snapshot[ownerRecoveryStatusKey(anchor.appWidgetId)] != anchor.ownerRecoveryStatus ||
       authoritativeEpoch != anchor.authoritativeEpoch) return@withLock false
-    if (authoritativeTicket == null && renderEpoch != anchor.renderEpoch) return@withLock false
+    // Token-guarded local renders may overtake an earlier cache commit, but the
+    // authoritativeEpoch check above still rejects them after a newer authoritative publication.
+    if (authoritativeTicket == null && !localTicketGuarded && renderEpoch != anchor.renderEpoch) {
+      return@withLock false
+    }
     if (authoritativeTicket != null) {
       val owner = binding?.let { NanoflowWidgetBindingIdentity(it.deviceId, it.bindingGeneration) }
       val mirrorEpoch = mirror?.epoch ?: return@withLock false
@@ -84,22 +94,65 @@ internal suspend fun NanoflowWidgetStore.commitRenderPublication(
         lastSignature = currentLastSignature,
         newSignature = newSignature,
       )
-    var applied = false
-    val accepted = if (authoritativeTicket == null) {
-      applied = commitIfCurrent { publish(safePartialUpdate) }
-      true
-    } else {
-      authoritativeTicket.commitIfCurrent { applied = commitIfCurrent { publish(safePartialUpdate) } }
-    }
-    if (!accepted || !applied) return@withLock false
-    context.widgetDataStore.edit { prefs ->
-      prefs[lastAppliedLayoutSignatureKey(anchor.appWidgetId)] = newSignature
-      prefs[widgetRenderPublicationEpochKey(anchor.appWidgetId)] = renderEpoch + 1L
-      if (authoritativeTicket != null) {
-        prefs[widgetAuthoritativePublicationEpochKey(anchor.appWidgetId)] = authoritativeEpoch + 1L
+    val nextRenderEpoch = renderEpoch + 1L
+    val nextAuthoritativeEpoch = if (authoritativeTicket != null) authoritativeEpoch + 1L else authoritativeEpoch
+
+    currentCoroutineContext().ensureActive()
+    withContext(NonCancellable) {
+      // Publish the intent epoch before leaving for the launcher so deferred renders cannot
+      // overwrite this publication even if final signature persistence is interrupted.
+      context.widgetDataStore.edit { prefs ->
+        prefs[widgetRenderPublicationEpochKey(anchor.appWidgetId)] = nextRenderEpoch
+        prefs.remove(lastAppliedLayoutSignatureKey(anchor.appWidgetId))
+        if (authoritativeTicket != null) {
+          prefs[widgetAuthoritativePublicationEpochKey(anchor.appWidgetId)] = nextAuthoritativeEpoch
+        }
       }
+
+      var afterPublishFailure: Throwable? = null
+      val performPublish: (Boolean) -> Unit = { partial ->
+        publish(partial)
+        try {
+          afterPublish?.invoke()
+        } catch (error: Throwable) {
+          afterPublishFailure = error
+        }
+      }
+      var applied = false
+      val accepted = if (authoritativeTicket == null) {
+        applied = commitIfCurrent { performPublish(safePartialUpdate) }
+        true
+      } else {
+        authoritativeTicket.commitIfCurrent {
+          applied = commitIfCurrent { performPublish(safePartialUpdate) }
+        }
+      }
+
+      if (!accepted || !applied) {
+        context.widgetDataStore.edit { prefs ->
+          if (prefs[widgetRenderPublicationEpochKey(anchor.appWidgetId)] == nextRenderEpoch) {
+            prefs[widgetRenderPublicationEpochKey(anchor.appWidgetId)] = renderEpoch
+            val signatureKey = lastAppliedLayoutSignatureKey(anchor.appWidgetId)
+            currentLastSignature?.let { prefs[signatureKey] = it } ?: prefs.remove(signatureKey)
+          }
+          if (authoritativeTicket != null &&
+            prefs[widgetAuthoritativePublicationEpochKey(anchor.appWidgetId)] == nextAuthoritativeEpoch) {
+            prefs[widgetAuthoritativePublicationEpochKey(anchor.appWidgetId)] = authoritativeEpoch
+          }
+        }
+        return@withContext false
+      }
+
+      context.widgetDataStore.edit { prefs ->
+        prefs[lastAppliedLayoutSignatureKey(anchor.appWidgetId)] = newSignature
+        prefs[widgetRenderPublicationEpochKey(anchor.appWidgetId)] = nextRenderEpoch
+        if (authoritativeTicket != null) {
+          prefs[widgetAuthoritativePublicationEpochKey(anchor.appWidgetId)] = nextAuthoritativeEpoch
+        }
+      }
+      afterPublishFailure?.let { throw it }
+      true
     }
-    true
   }
 }
 
