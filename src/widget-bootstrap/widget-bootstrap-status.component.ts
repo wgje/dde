@@ -21,11 +21,23 @@ export type WidgetBootstrapStatusRole = 'status' | 'alert';
       [attr.aria-live]="role() === 'alert' ? 'assertive' : 'polite'"
       [hidden]="!visible()"
       class="widget-bootstrap-status">
-      {{ message() }}
+      <span>{{ message() }}</span>
+      @if (actionLabel()) {
+        <button
+          type="button"
+          data-testid="widget-bootstrap-open-login"
+          class="widget-bootstrap-open-login"
+          (click)="actionHandler()?.()">
+          {{ actionLabel() }}
+        </button>
+      }
     </div>
   `,
   styles: [`
     .widget-bootstrap-status {
+      display: grid;
+      justify-items: center;
+      gap: 12px;
       padding: 24px 16px;
       color: var(--theme-text, #57534e);
       font: inherit;
@@ -33,10 +45,24 @@ export type WidgetBootstrapStatusRole = 'status' | 'alert';
       text-align: center;
     }
     .widget-bootstrap-status[hidden] { display: none; }
+    .widget-bootstrap-open-login {
+      padding: 10px 16px;
+      border: 1px solid currentColor;
+      border-radius: 9999px;
+      background: transparent;
+      color: inherit;
+      cursor: pointer;
+      font: inherit;
+      font-weight: 600;
+      line-height: 1.4;
+    }
+    .widget-bootstrap-open-login:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
   `],
 })
 export class WidgetBootstrapStatusComponent {
   readonly message = input('');
   readonly role = input<WidgetBootstrapStatusRole>('status');
   readonly visible = input(true);
+  readonly actionLabel = input('');
+  readonly actionHandler = input<(() => void) | null>(null);
 }

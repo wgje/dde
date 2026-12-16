@@ -2,10 +2,13 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  consumeWorkspaceLoginHandoff,
   formatStartupErrorLog,
   isWidgetBootstrapEntryLocation,
+  requestWorkspaceLoginHandoff,
   resolveSensitiveStartupUrlLabel,
   WIDGET_BOOTSTRAP_URL_TELEMETRY_LABEL,
+  WORKSPACE_LOGIN_HANDOFF_STORAGE_KEY,
 } from './widget-bootstrap-entry-location';
 
 const TICKET_SENTINEL = 'ticket-sentinel-must-not-be-logged';
@@ -72,6 +75,39 @@ describe('widget bootstrap entry location', () => {
     expect(resolveSensitiveStartupUrlLabel('https://nanoflow.test/#/auth/callback', true))
       .toBe('[auth-callback]');
     expect(resolveSensitiveStartupUrlLabel('https://nanoflow.test/#/projects', false)).toBeNull();
+  });
+
+  it('queues and consumes the fixed one-time login handoff without touching pending widget data', () => {
+    const values = new Map<string, string>([
+      ['nanoflow.android-widget-bootstrap', '{"originOwnerUserId":"user-1"}'],
+      ['nanoflow.android-widget-startup-intent', '{"entry":"twa"}'],
+    ]);
+    const storage = {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => { values.set(key, String(value)); },
+      removeItem: (key: string) => { values.delete(key); },
+    } as Storage;
+
+    requestWorkspaceLoginHandoff(storage);
+    expect(values.get(WORKSPACE_LOGIN_HANDOFF_STORAGE_KEY)).toBe('1');
+    expect(values.get('nanoflow.android-widget-bootstrap')).toBe('{"originOwnerUserId":"user-1"}');
+    expect(values.get('nanoflow.android-widget-startup-intent')).toBe('{"entry":"twa"}');
+
+    expect(consumeWorkspaceLoginHandoff(storage)).toBe(true);
+    expect(values.has(WORKSPACE_LOGIN_HANDOFF_STORAGE_KEY)).toBe(false);
+    expect(consumeWorkspaceLoginHandoff(storage)).toBe(false);
+    expect(values.get('nanoflow.android-widget-bootstrap')).toBe('{"originOwnerUserId":"user-1"}');
+  });
+
+  it('contains storage failures for the login handoff without throwing', () => {
+    const storage = {
+      getItem: () => { throw new Error('storage blocked'); },
+      setItem: () => { throw new Error('storage blocked'); },
+      removeItem: () => { throw new Error('storage blocked'); },
+    } as unknown as Storage;
+
+    expect(() => requestWorkspaceLoginHandoff(storage)).not.toThrow();
+    expect(consumeWorkspaceLoginHandoff(storage)).toBe(false);
   });
 
   it('uses a fixed label and redacts both global error message and detail on sensitive startup routes', () => {

@@ -12,6 +12,7 @@ import {
   hasAndroidWidgetBootstrapFlag,
   resolveAndroidWidgetBootstrapRequest,
 } from '../utils/startup-entry-intent';
+import { requestWorkspaceLoginHandoff } from '../utils/widget-bootstrap-entry-location';
 import {
   createWidgetBootstrapRuntime,
   type WidgetBootstrapRuntime,
@@ -85,6 +86,18 @@ export async function startWidgetBootstrapEntry(
   status.setInput('visible', false);
   runtime.appRef.attachView(status.hostView);
   status.changeDetectorRef.detectChanges();
+  status.setInput('actionHandler', () => {
+    try {
+      requestWorkspaceLoginHandoff(windowRef.sessionStorage);
+    } catch {
+      // Navigation still reaches the normal workspace login surfaces when storage is blocked.
+    }
+    try {
+      openNanoFlowLogin(windowRef);
+    } catch {
+      runtime.warningMessage.set('无法打开 NanoFlow 登录，请稍后重试。');
+    }
+  });
 
   const overlayHost = documentRef.createElement('div');
   root.appendChild(overlayHost);
@@ -104,6 +117,7 @@ export async function startWidgetBootstrapEntry(
     status.setInput('message', nextStatus.message);
     status.setInput('role', nextStatus.role);
     status.setInput('visible', nextStatus.message.length > 0);
+    status.setInput('actionLabel', nextStatus.actionLabel);
     status.changeDetectorRef.detectChanges();
     overlay.changeDetectorRef.detectChanges();
   };
@@ -176,32 +190,47 @@ function createOverlaySurface(
   } as unknown as WorkspaceShellTemplateSurface;
 }
 
+const LOGIN_ACTION_LABEL = '打开 NanoFlow 登录';
+
 interface ResolvedWidgetBootstrapStatus {
   readonly message: string;
   readonly role: WidgetBootstrapStatusRole;
+  readonly actionLabel: string;
 }
 
 function resolveStatus(runtime: WidgetBootstrapRuntime): ResolvedWidgetBootstrapStatus {
-  if (runtime.pendingCallback()) return { message: '', role: 'status' };
+  if (runtime.pendingCallback()) return { message: '', role: 'status', actionLabel: '' };
   if (runtime.warningMessage()) {
-    return { message: runtime.warningMessage() ?? '', role: 'alert' };
+    return { message: runtime.warningMessage() ?? '', role: 'alert', actionLabel: '' };
   }
   if (runtime.session.sessionUnavailable()) {
-    return { message: '当前登录会话暂不可用；待同步操作未执行，请稍后重试。', role: 'alert' };
+    return {
+      message: '当前登录会话暂不可用；待同步操作未执行，请稍后重试。',
+      role: 'alert',
+      actionLabel: LOGIN_ACTION_LABEL,
+    };
   }
   if (!runtime.session.sessionInitialized()) {
-    return { message: '正在确认登录会话…', role: 'status' };
+    return { message: '正在确认登录会话…', role: 'status', actionLabel: '' };
   }
   if (!runtime.session.currentUserId()) {
     return {
       message: '当前没有已登录的 NanoFlow 会话，请先在 NanoFlow 登录后再从小组件重试。',
       role: 'alert',
+      actionLabel: LOGIN_ACTION_LABEL,
     };
   }
   if (runtime.pendingBootstrap()) {
-    return { message: '正在完成小组件初始化…', role: 'status' };
+    return { message: '正在完成小组件初始化…', role: 'status', actionLabel: '' };
   }
-  return { message: '没有待完成的组件初始化请求。', role: 'status' };
+  return { message: '没有待完成的组件初始化请求。', role: 'status', actionLabel: '' };
+}
+
+function openNanoFlowLogin(windowRef: Window): void {
+  const target = new URL('/', windowRef.location.href);
+  target.search = '';
+  target.hash = '';
+  windowRef.location.replace(target.href);
 }
 
 function createEntryRoot(documentRef: Document): HTMLElement {

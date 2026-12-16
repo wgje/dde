@@ -2,6 +2,31 @@ import { hasWidgetBootstrapFlag } from './startup-route-params';
 
 export const WIDGET_BOOTSTRAP_URL_TELEMETRY_LABEL = '[widget-bootstrap]';
 
+export const WORKSPACE_LOGIN_HANDOFF_STORAGE_KEY = 'nanoflow.workspace-login-handoff';
+const WORKSPACE_LOGIN_HANDOFF_VALUE = '1';
+
+/** Marks one explicit widget-entry login handoff for the same-origin workspace. */
+export function requestWorkspaceLoginHandoff(storage: Storage | null | undefined): void {
+  try {
+    storage?.setItem(WORKSPACE_LOGIN_HANDOFF_STORAGE_KEY, WORKSPACE_LOGIN_HANDOFF_VALUE);
+  } catch {
+    // Storage may be blocked; the normal workspace login surfaces remain available.
+  }
+}
+
+/** Consumes only the fixed one-time handoff marker and never touches widget bootstrap data. */
+export function consumeWorkspaceLoginHandoff(storage: Storage | null | undefined): boolean {
+  try {
+    if (!storage || storage.getItem(WORKSPACE_LOGIN_HANDOFF_STORAGE_KEY) !== WORKSPACE_LOGIN_HANDOFF_VALUE) {
+      return false;
+    }
+    storage.removeItem(WORKSPACE_LOGIN_HANDOFF_STORAGE_KEY);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The route must enter the minimal bootstrap island whenever the bootstrap flag
  * is present, even if the envelope is corrupt and request parsing later fails.

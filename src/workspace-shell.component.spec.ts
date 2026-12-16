@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { vi, describe, it, expect } from 'vitest';
 import { WorkspaceShellComponent } from './workspace-shell.component';
+import { WORKSPACE_LOGIN_HANDOFF_STORAGE_KEY } from './utils/widget-bootstrap-entry-location';
 import {
   createWorkspaceShellComponentLifecycleContext,
   initializeWorkspaceShellComponentConstructor,
@@ -99,6 +100,30 @@ describe('WorkspaceShellComponent lifecycle delegation', () => {
     WorkspaceShellComponent.prototype.ngOnInit.call(context);
 
     expect(shellLifecycle.ngOnInitStartup.initialize).toHaveBeenCalledTimes(1);
+  });
+
+  it('opens the existing login modal once for a queued widget login handoff', () => {
+    const values = new Map<string, string>([[WORKSPACE_LOGIN_HANDOFF_STORAGE_KEY, '1']]);
+    const sessionStorage = {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => { values.set(key, String(value)); },
+      removeItem: (key: string) => { values.delete(key); },
+      clear: () => values.clear(),
+      key: () => null,
+      get length() { return values.size; },
+    } as Storage;
+    const openLoginModal = vi.fn(async () => undefined);
+    const { context, shellLifecycle } = createWorkspaceShellComponentLifecycleContext({
+      documentRef: { defaultView: { sessionStorage } },
+      template: { interaction: { actions: { openLoginModal } } },
+    });
+
+    WorkspaceShellComponent.prototype.ngOnInit.call(context);
+    WorkspaceShellComponent.prototype.ngOnInit.call(context);
+
+    expect(shellLifecycle.ngOnInitStartup.initialize).toHaveBeenCalledTimes(2);
+    expect(openLoginModal).toHaveBeenCalledTimes(1);
+    expect(values.has(WORKSPACE_LOGIN_HANDOFF_STORAGE_KEY)).toBe(false);
   });
 
   it('ngAfterViewInit 应委托 after-view-init lifecycle controller', () => {
