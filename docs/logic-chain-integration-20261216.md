@@ -32,6 +32,14 @@ This is a local integration checkpoint, not a release receipt or a claim that ev
 
 Historical matrix failures and misassociated report copies remain documented in [the earlier evidence ledger](logic-chain-closure-20261215.md). None of the focused runs above is a source-bound, all-lane green matrix.
 
+## Final local matrix and CI follow-up
+
+- The separate final matrix at business source `e590abfd6b70b8f0bca94bdbb2a95f3e3405ffa4` exited 0 across four lanes and 64 segments: 1,591 unique files, 20,469 assertions passed, 0 failed, 70 skipped. This supersedes the earlier failed local matrix; it does not supersede production or physical business-chain gates. The matrix does not embed a Git SHA; the source binding uses the coordinator run record and subsequent doc-only commit diff.
+- Independent reconstruction from all 64 leaf reports agrees with every summary and reports no duplicate/missing files. Matrix SHA-256: `529B9575AF6CC42A497D710295285FFE868444F69E91B05EE037259BDC637384`; independent receipt `tmp/continuation-matrix-evidence-1216.json` SHA-256: `1FC61E41A21F304FD5BA69A97F11DC53DDCFD386AF0AE56D5A942956BE404120`. The old 20,386 / 19-leaf claims have been corrected in PR #142.
+- The first PR CI failed at the handbook coupling guard before its matrix. Commit `93a24a93` adds the missing migration and widget-summary release instructions; contracts pass 158 files / 1,549 tests. Its new CI remains pending at this checkpoint. No workflow or guard was relaxed.
+- Retry runner final coverage is 68/68, with retry service minimal-node 193/193. The additional regression preserves old-owner failure evidence without touching a new owner/session row.
+- A real adapter `--timeout-ms 1000` RED probe took 36,695ms: synchronous preflight validated the entire ~644 MB generation. The follow-up readiness probe checks the bounded control metadata/digests/file sizes and explicitly reports `verification=metadata-only`, `payloadValidated=false`; full payload/schema validation remains in doctor/gate. Frozen code passes 11 timeout and 84 CLI tests, typecheck and lint. Real 1s probe exits in 1,143.7ms including cleanup/jitter; 15s and 30s probes provide 22,559 bytes of usable base source in 14,628.3ms and 29,633.2ms. All still time out in the overlay (`partial=true`, `complete=false`); a strict <=1s wall bound and full overlay recovery are not proven. Report: `tmp/codegraph-adapter-preflight-fix-report-final-1216.txt`, SHA-256 `DA9CF73C2902F10D7CF83C59E37FD19D430827668DDEA511FECC4469C18C403D`.
+
 ## Android and remaining gates
 
 The pinned Android build passed 50 suites / 478 tests, lint and assembly. All 167 source/config hashes match the integrated tree. The debug APK was backed up, replaced in user0 without uninstall/clear, and device SHA256 matched `F5BBC85466A814ED5B454814D5B27BD175334A6CAAD30BE8EF6F554E4F1DCECA`. See [physical-device evidence](android-widget-artemis-acceptance.md).
@@ -40,7 +48,7 @@ Independent device readback confirms the preview overlay dismisses and simulated
 
 The real-time migration guard still reports `migration-ledger-snapshot-stale`; timestamps/maxAge were not altered. Supabase and Cloudflare tools are not exposed in the current session, so no production MCP mutation or deployment was performed. Current-SHA migration/deployment/readback/rollback and physical business-chain acceptance remain required.
 
-CodeGraph exact-root setup/doctor passed before candidate import. The adapter timeout repair is now implemented and its focused RED/GREEN, CLI, wrapper, docs/preflight, typecheck, encoding, syntax and diff checks are green. The repair has not yet been proven by a fresh exact-root MCP host session; local configuration is not evidence that a fresh MCP host is connected.
+CodeGraph exact-root setup/doctor passed before candidate import and was rechecked after integration. Fresh adapter/wrapper processes now return usable base source in the 15s/30s probes above; the overlay still times out. Existing Codex host sessions were not restarted, so those probes do not prove an already-connected host has reloaded the disk changes.
 
 ## Data-safety regressions closed — 2026-12-16
 

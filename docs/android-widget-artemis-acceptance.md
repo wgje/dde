@@ -2,7 +2,18 @@
 
 本指南用于 NanoFlow 测试机，不代替发布门禁。工具就绪、模型任务完成、小组件业务通过是三个不同结论。
 
-## 2026-12-15 当前候选与生产基线（CURRENT）
+## 2026-12-16 当前验收检查点（CURRENT）
+
+- 集成 PR：[#142](https://github.com/wgje/dde/pull/142)，仍为 Draft，未合并、未发布。业务源码测试绑定 `e590abfd6b70b8f0bca94bdbb2a95f3e3405ffa4`；随后 `c86d3b1d`、`93a24a93` 仅更新文档。四 lane、64 segment/leaf reports 全部 exit 0：1,591 个唯一测试文件，20,469 assertions passed / 0 failed / 70 skipped。旧记录中的失败仍是历史证据。独立核算回执 `tmp/continuation-matrix-evidence-1216.json` SHA-256 `1FC61E41A21F304FD5BA69A97F11DC53DDCFD386AF0AE56D5A942956BE404120`。
+- PR 旧 CI 在 `quality:guard:human-docs-coupled` 阻断，矩阵尚未开始；已补访客迁移及 widget-summary 原子收尾的手册，158 files / 1,549 contract tests 通过，提交 `93a24a93` 后新 CI 正在运行，不能沿用本地绿代替 CI 终态。
+- 主空间 `user 0`、设备 `a472af56`；ARTEMIS 必需检查 5/5 ready，helper v6/protocol2、scrcpy、FFmpeg 可用。新 APK 已覆盖安装且保留数据，不能由此推断 TWA 网页已更新。子代理 requested 为 DeepSeek 1214；effective runtime 未有权威字段，保持 UNVERIFIED。
+- 02:04Z 从 Gate 明确点击“导出原始证据”一次，生成当次文件并通过 ADB pull 保存在仓库外 `D:/Tools/nanoflow-closeout-backups/20261216-device-export/raw-evidence.json`：10,697 bytes，SHA-256 `81B7929D8C355C4B29C026865697AD8DF0D77C560DB98C036BBA427435AC3B56`。schema 2 / restorable=false / selection=none；reason=`retry-queue-export-divergence`；IndexedDB 2 owner-proven rows、localStorage 1 owner-proven row，foreign/unsupported 均 0，两源读取完整，fence coverage clear。此包仅供检查，不是完整可恢复备份；原始队列未改。
+- 当前完整恢复包仍失败；Native 日志仅证明 bootstrap nonce issued → launch ready → TWA launch started（`/projects`），未观察到后续回执，不能标 ACTIVE 或绑定通过。ARTEMIS 对取消按钮的动作标签缺乏可靠确认，已停止该轮；未选择强制离开、未清站点数据、未关闭全局 beforeunload 保护。
+- 当前源码的隔离预览通过 USB `adb reverse tcp:4317 tcp:4317` 在平板普通 Chrome 新标签打开，未替换旧正式 TWA。ARTEMIS Pro `22cf782b-3c0d-4475-8f3f-76c868e2b699` 完成：一次点击真实卡片“返回小组件”后显示内存结果，Gate 保持 1/3；root 目视核对截图。预览起始/结果链接分别为 `http://127.0.0.1:4317/#/dev-preview/startup-hint/gate-callback-layer-before`、`http://127.0.0.1:4317/#/dev-preview/startup-hint/gate-callback-layer-result`。这只证明叠层点击可达，不证明 Native 回调或绑定。
+- 该 Pro 轮录屏只有 44.028s，点击却在 T+01:53，不能采用其“视频覆盖点击”的自述。root 重新刷新同一内存夹具后，以同一 ADB shell 启动录屏、等待 1s、单击已核对坐标并等待录屏结束，避免模型推理间隔吃掉录屏窗口。新 `D:/Tools/artemis-local/gate-callback-preview-20261216/click-atomic.mp4` 为 H.264、3048×2032、6.693s/22 frames，SHA-256 `6FD3FFA420DADB98D0B0343541DF0F59C8D80E20511DF7BB4C2BC7047DB39EE5`；第 2 秒可见点击结果，原视频作为未覆盖记录保留。此静态反馈视频不用于证明拖拽/阻尼/回弹流畅度。
+- Supabase/Cloudflare 当前会话工具未暴露；新 RPC 的生产迁移、部署、HTTP 路由、认证摘要/动作、离线补传仍待验收。单台平板不能证明手机布局或跨设备延迟。保持 `PRODUCTION_GATE_HOLD / NO_RELEASE`。
+
+## 2026-12-15 候选与生产基线（HISTORICAL）
 
 - 当前候选（未部署）：boot readiness 在 `afterNextRender` 后发布 `markBoot`（当前页 `478855..`），真实 `index.html` 脚本以 fake-25s 对照测试绿；Ego 与平板 ADB 证据见文末“当前候选”小节。
 - 设备侧当前结论：email 输入后 modal 保持 >60s，取消一次可关闭，Gate 内容与 URL/tab 不变；注入文字错序使精确输入为 NOTPASS。不宣称生产登录或 Native ACTIVE。
