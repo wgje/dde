@@ -242,6 +242,8 @@ export class WorkspaceShellAndroidWidgetLazyLoadController {
       && left.sizeBucket === right.sizeBucket
       && left.bootstrapNonce === right.bootstrapNonce
       && left.pendingPushToken === right.pendingPushToken
+      && left.bootstrapTicket === right.bootstrapTicket
+      && left.bootstrapTicketId === right.bootstrapTicketId
       && left.originOwnerUserId === right.originOwnerUserId
       && left.bootstrapPhase === right.bootstrapPhase;
   }

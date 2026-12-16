@@ -161,6 +161,7 @@ Public Activity extras and public/deferred Web startup URLs are navigation input
 Widget credential requests require a valid hosted Supabase origin pinned in BuildConfig. A missing or placeholder pin rejects bootstrap before secure writes, even when a runtime URL names a syntactically valid project. Stored and archived uninstall origins must equal the pin. Rejection preserves binding, pending bootstrap and outbox evidence.
 
 Android browser and TWA bootstrap callback navigation waits for an explicit user gesture. Dispatch alone does not prove navigation succeeded: the in-memory callback stays available for retry or intent fallback until explicit dismissal or document teardown. It is not persisted as a token-bearing URL.
+Bootstrap request identity includes both the opaque ticket and ticket ID, even when the nonce is unchanged. A late completion from a prior ticket cannot publish its callback or prevent the renewed request from running; the gesture-wait deduplicator uses the same ticket boundary.
 Chrome reference checked through Context7 on 2026-12-13: https://developer.chrome.com/docs/android/intents states that Chrome does not launch external applications for Intent URIs initiated without a user gesture. The TWA callback uses a synchronous user action for both custom-scheme and intent fallback paths; timers are not a replacement for that gesture.
 
 ## Conflict center and compact sync surface (2026-12-17)
