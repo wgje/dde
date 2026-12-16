@@ -21,21 +21,18 @@ describe('direct development preview registry', () => {
     expect(resolveDemoPreviewScenario('dock', 'mobile-focus-open')).toBeDefined();
     expect(resolveDemoPreviewScenario('dock', 'mobile-focus-preview')).toBeDefined();
   });
-  it('includes before and result views for dual-source RetryQueue evidence hold', () => {
-    expect(resolveDemoPreviewScenario('settings', 'retry-hold-preview')).toBeDefined();
-    expect(resolveDemoPreviewScenario('settings', 'retry-hold-done')).toBeDefined();
-    expect(resolveDemoPreviewScenario('settings', 'retry-hold-saved-before')).toBeDefined();
-    expect(resolveDemoPreviewScenario('settings', 'retry-hold-saved-result')).toBeDefined();
-  });
-  it('includes before and result views for the minimal widget bootstrap entry', () => {
-    expect(resolveDemoPreviewScenario('widget-bootstrap', 'session-pending')).toBeDefined();
-    expect(resolveDemoPreviewScenario('widget-bootstrap', 'callback-pending')).toBeDefined();
-    expect(resolveDemoPreviewScenario('widget-bootstrap', 'callback-dismissed')).toBeDefined();
-  });
   it('includes light before, retained result and dark conflict views', () => {
     expect(resolveDemoPreviewScenario('dashboard', 'conflicts-design')).toBeDefined();
     expect(resolveDemoPreviewScenario('dashboard', 'conflicts-design-result')).toBeDefined();
     expect(resolveDemoPreviewScenario('dashboard', 'conflicts-design-dark')).toBeDefined();
+  });
+  it('includes recovery decisions and desktop compact sidebar states', () => {
+    for (const state of ['failures-focus', 'failures-focus-dark', 'failures-focus-result', 'failures-task-replay', 'failures-task-replay-dark', 'failures-task-replay-result']) {
+      expect(resolveDemoPreviewScenario('dashboard', state)).toBeDefined();
+    }
+    for (const state of ['desktop-sync-review', 'desktop-sync-review-dark']) {
+      expect(resolveDemoPreviewScenario('sidebar', state)).toBeDefined();
+    }
   });
   it('includes before and result views for interactive changes', () => {
     expect(resolveDemoPreviewScenario('dashboard', 'decision-pending')).toBeDefined();

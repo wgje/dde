@@ -85,7 +85,7 @@ export class FocusConflictRecoveryService {
     if (decision === 'apply-local'
       && this.hasDeterministicPendingAction(item, ownerUserId ?? '', pending)) {
       return this.resolveWithPendingLocalReplacement(
-        item, itemId, ownerUserId ?? '', isOwnerCurrent, pending,
+        item, itemId, ownerUserId ?? '', isOwnerCurrent,
       );
     }
     if (decision === 'apply-local') {
@@ -132,53 +132,72 @@ export class FocusConflictRecoveryService {
 
     const replacement = this.buildLocalReplacement(item, ownerUserId ?? '', remote.value);
     if (!replacement) return { status: 'invalid-evidence' };
-    const existingPending = this.findExactPendingReplacement(replacement, item, pending);
-    if (existingPending.status === 'conflict') return { status: 'pending-operation-exists' };
-    let replacementActionId = existingPending.status === 'ready' ? existingPending.action.id : '';
-    if (!replacementActionId) {
-      replacementActionId = await this.actionQueue.enqueueDurablyForOwner(ownerUserId ?? '', {
-        type: 'update',
-        entityType: 'focus-session',
-        entityId: sessionId,
-        payload: replacement.payload,
-        operationId: replacement.operationId,
-        priority: 'critical',
-      });
-      if (!replacementActionId) {
-        return { status: isOwnerCurrent() ? 'queue-storage-failed' : 'owner-stale' };
+    const releaseBarrier = this.actionQueue.storage.beginRecoveryProcessingBarrier(ownerUserId ?? '');
+    if (!releaseBarrier) {
+      return isOwnerCurrent() ? { status: 'queue-storage-failed' } : { status: 'owner-stale' };
+    }
+    let barrierReleased = false;
+    try {
+      if (!isOwnerCurrent()) return { status: 'owner-stale' };
+      const pendingNow = await this.actionQueue.storage.readPendingActionsForRecovery(ownerUserId ?? '');
+      if (!isOwnerCurrent()) return { status: 'owner-stale' };
+      if (!pendingNow) return { status: 'queue-storage-failed' };
+      const existingPending = this.findExactPendingReplacement(replacement, item, pendingNow);
+      if (existingPending.status === 'conflict') return { status: 'pending-operation-exists' };
+      if (existingPending.status === 'none' && pendingNow.some(action =>
+        action.entityType === 'focus-session' && action.entityId === sessionId)) {
+        return { status: 'pending-operation-exists' };
       }
-    }
-    if (!isOwnerCurrent()) return { status: 'owner-stale' };
-    const persistedPending = await this.actionQueue.storage.readPendingActionsForRecovery(ownerUserId ?? '');
-    if (!isOwnerCurrent()) return { status: 'owner-stale' };
-    if (!persistedPending) return { status: 'queue-storage-failed' };
-    const exactPending = persistedPending.filter(action =>
-      action.id === replacementActionId
-      && action.operationId === replacement.operationId
-      && action.entityType === 'focus-session'
-      && action.entityId === sessionId
-      && action.type === 'update'
-      && canonicalizePersistedValue(action.payload) === canonicalizePersistedValue(replacement.payload));
-    if (exactPending.length !== 1) return { status: 'queued-action-unverified' };
+      let replacementActionId = existingPending.status === 'ready' ? existingPending.action.id : '';
+      if (!replacementActionId) {
+        replacementActionId = await this.actionQueue.enqueueDurablyForOwner(ownerUserId ?? '', {
+          type: 'update',
+          entityType: 'focus-session',
+          entityId: sessionId,
+          payload: replacement.payload,
+          operationId: replacement.operationId,
+          priority: 'critical',
+        }, { deferProcessing: true });
+        if (!replacementActionId) {
+          return { status: isOwnerCurrent() ? 'queue-storage-failed' : 'owner-stale' };
+        }
+      }
+      if (!isOwnerCurrent()) return { status: 'owner-stale' };
+      const persistedPending = await this.actionQueue.storage.readPendingActionsForRecovery(ownerUserId ?? '');
+      if (!isOwnerCurrent()) return { status: 'owner-stale' };
+      if (!persistedPending) return { status: 'queue-storage-failed' };
+      const exactPending = persistedPending.filter(action =>
+        action.id === replacementActionId
+        && action.operationId === replacement.operationId
+        && action.entityType === 'focus-session'
+        && action.entityId === sessionId
+        && action.type === 'update'
+        && canonicalizePersistedValue(action.payload) === canonicalizePersistedValue(replacement.payload));
+      if (exactPending.length !== 1) return { status: 'queued-action-unverified' };
 
-    const result = await this.actionQueue.storage.archiveRemoteFocusConflict(itemId, {
-      record: remote.value,
-      readAt: new Date().toISOString(),
-    }, { observed: item, replacement });
-    if (!isOwnerCurrent()) return { status: 'owner-stale' };
-    if (result.status !== 'archived' && result.status !== 'already-archived') {
-      return result.status === 'rejected'
-        ? { status: result.reason }
-        : { status: result.status };
+      const result = await this.actionQueue.storage.archiveRemoteFocusConflict(itemId, {
+        record: remote.value,
+        readAt: new Date().toISOString(),
+      }, { observed: item, replacement });
+      if (!isOwnerCurrent()) return { status: 'owner-stale' };
+      if (result.status !== 'archived' && result.status !== 'already-archived') {
+        return result.status === 'rejected'
+          ? { status: result.reason }
+          : { status: result.status };
+      }
+      releaseBarrier();
+      barrierReleased = true;
+      this.actionQueue.storage.requestQueueProcessing('focus-conflict-local-recovery');
+      return {
+        status: 'resolved',
+        decision: 'apply-local-as-new-operation',
+        archive: result.archive,
+        deadLetters: result.deadLetters,
+        replacement: { actionId: replacementActionId, operationId: replacement.operationId },
+      };
+    } finally {
+      if (!barrierReleased) releaseBarrier();
     }
-    this.actionQueue.storage.requestQueueProcessing('focus-conflict-local-recovery');
-    return {
-      status: 'resolved',
-      decision: 'apply-local-as-new-operation',
-      archive: result.archive,
-      deadLetters: result.deadLetters,
-      replacement: { actionId: replacementActionId, operationId: replacement.operationId },
-    };
   }
 
   private async resolveWithPendingLocalReplacement(
@@ -186,51 +205,64 @@ export class FocusConflictRecoveryService {
     itemId: string,
     ownerUserId: string,
     isOwnerCurrent: () => boolean,
-    durablePending: readonly QueuedAction[],
   ): Promise<FocusConflictRecoveryResult> {
-    let remote: Awaited<ReturnType<FocusConsoleSyncService['readFocusSessionById']>>;
+    const releaseBarrier = this.actionQueue.storage.beginRecoveryProcessingBarrier(ownerUserId);
+    if (!releaseBarrier) {
+      return isOwnerCurrent() ? { status: 'queue-storage-failed' } : { status: 'owner-stale' };
+    }
+    let barrierReleased = false;
     try {
-      remote = await this.focusConsoleSync.readFocusSessionById(ownerUserId, item.action.entityId);
-    } catch {
-      return { status: isOwnerCurrent() ? 'remote-unavailable' : 'owner-stale' };
+      let remote: Awaited<ReturnType<FocusConsoleSyncService['readFocusSessionById']>>;
+      try {
+        remote = await this.focusConsoleSync.readFocusSessionById(ownerUserId, item.action.entityId);
+      } catch {
+        return { status: isOwnerCurrent() ? 'remote-unavailable' : 'owner-stale' };
+      }
+      if (!isOwnerCurrent()) return { status: 'owner-stale' };
+      if (!remote.ok) return { status: 'remote-unavailable' };
+      if (!remote.value) return { status: 'remote-missing' };
+      const durablePending = await this.actionQueue.storage.readPendingActionsForRecovery(ownerUserId);
+      if (!isOwnerCurrent()) return { status: 'owner-stale' };
+      if (!durablePending) return { status: 'queue-storage-failed' };
+      const pending = durablePending.filter(action =>
+        action.operationId === this.deterministicOperationId(item));
+      if (pending.length !== 1) return { status: 'pending-operation-exists' };
+      const action = pending[0];
+      if (action.entityType !== 'focus-session' || action.entityId !== item.action.entityId
+        || action.type !== 'update') return { status: 'pending-operation-exists' };
+      const replacement: FocusConflictLocalReplacement = {
+        kind: 'apply-local-as-new-operation',
+        operationId: action.operationId,
+        payload: structuredClone(action.payload as FocusSessionPayload),
+        createdAt: new Date(action.localCommittedAt ?? action.timestamp ?? Date.now()).toISOString(),
+      };
+      if (!isValidFocusConflictLocalReplacement(
+        ownerUserId, item, { record: remote.value, readAt: new Date().toISOString() }, replacement,
+      )) return { status: 'pending-operation-exists' };
+      if (!isOwnerCurrent()) return { status: 'owner-stale' };
+      const result = await this.actionQueue.storage.archiveRemoteFocusConflict(itemId, {
+        record: remote.value,
+        readAt: new Date().toISOString(),
+      }, { observed: item, replacement });
+      if (!isOwnerCurrent()) return { status: 'owner-stale' };
+      if (result.status !== 'archived' && result.status !== 'already-archived') {
+        return result.status === 'rejected'
+          ? { status: result.reason }
+          : { status: result.status };
+      }
+      releaseBarrier();
+      barrierReleased = true;
+      this.actionQueue.storage.requestQueueProcessing('focus-conflict-local-recovery');
+      return {
+        status: 'resolved',
+        decision: 'apply-local-as-new-operation',
+        archive: result.archive,
+        deadLetters: result.deadLetters,
+        replacement: { actionId: action.id, operationId: replacement.operationId },
+      };
+    } finally {
+      if (!barrierReleased) releaseBarrier();
     }
-    if (!isOwnerCurrent()) return { status: 'owner-stale' };
-    if (!remote.ok) return { status: 'remote-unavailable' };
-    if (!remote.value) return { status: 'remote-missing' };
-    const pending = durablePending.filter(action =>
-      action.operationId === this.deterministicOperationId(item));
-    if (pending.length !== 1) return { status: 'pending-operation-exists' };
-    const action = pending[0];
-    if (action.entityType !== 'focus-session' || action.entityId !== item.action.entityId
-      || action.type !== 'update') return { status: 'pending-operation-exists' };
-    const replacement: FocusConflictLocalReplacement = {
-      kind: 'apply-local-as-new-operation',
-      operationId: action.operationId,
-      payload: structuredClone(action.payload as FocusSessionPayload),
-      createdAt: new Date(action.localCommittedAt ?? action.timestamp ?? Date.now()).toISOString(),
-    };
-    if (!isValidFocusConflictLocalReplacement(
-      ownerUserId, item, { record: remote.value, readAt: new Date().toISOString() }, replacement,
-    )) return { status: 'pending-operation-exists' };
-    if (!isOwnerCurrent()) return { status: 'owner-stale' };
-    const result = await this.actionQueue.storage.archiveRemoteFocusConflict(itemId, {
-      record: remote.value,
-      readAt: new Date().toISOString(),
-    }, { observed: item, replacement });
-    if (!isOwnerCurrent()) return { status: 'owner-stale' };
-    if (result.status !== 'archived' && result.status !== 'already-archived') {
-      return result.status === 'rejected'
-        ? { status: result.reason }
-        : { status: result.status };
-    }
-    this.actionQueue.storage.requestQueueProcessing('focus-conflict-local-recovery');
-    return {
-      status: 'resolved',
-      decision: 'apply-local-as-new-operation',
-      archive: result.archive,
-      deadLetters: result.deadLetters,
-      replacement: { actionId: action.id, operationId: replacement.operationId },
-    };
   }
 
   private buildLocalReplacement(

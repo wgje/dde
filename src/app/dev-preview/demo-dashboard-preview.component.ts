@@ -69,6 +69,19 @@ export class DemoDashboardPreviewComponent implements AfterViewInit {
       : ['decision-pending', 'decision-ready', 'conflicts', 'conflicts-design', 'conflicts-preview-unconfirmed', 'conflicts-unavailable', 'conflicts-stale-snapshot', 'conflicts-strict-v1-blocked', 'resolved'].includes(value) || value.startsWith('conflicts-') ? 'conflicts' : 'status';
     if (!this.dashboard) return;
     this.dashboard.setActiveTab(tab);
+    if (value === 'failures-focus-result') {
+      this.dashboard.conflictRecoveryMessage.set({
+        kind: 'success',
+        text: '已保留原操作与云端证据，并采用远端专注快照；原始材料仍可导出。',
+      });
+    } else if (value === 'failures-task-replay-result') {
+      this.dashboard.conflictRecoveryMessage.set({
+        kind: 'success',
+        text: '已保留原 operation/payload，并归档候选后重新排入原操作；候选替换关系已记录。',
+      });
+    } else {
+      this.dashboard.conflictRecoveryMessage.set(null);
+    }
     if (value === 'queue-blocked-result') this.dashboard.manualSyncResult.set({ title: '同步暂未推进', message: '仍有 3 项待同步。等待其他窗口释放同步权。' });
     if (value === 'queue-retrying') {
       this.dashboard.isRetrying.set(true);

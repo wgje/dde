@@ -675,6 +675,118 @@ describe('DemoDashboardPreviewComponent', () => {
     expect(fixture.nativeElement.textContent).toContain('失败记录已保留');
   });
 
+  it.each([
+    ['failures-focus', null, 'focus-conflict-recovery'],
+    ['failures-focus-dark', 'dark', 'focus-conflict-recovery'],
+    ['failures-task-replay', null, 'task-replay-conflict-recovery'],
+    ['failures-task-replay-dark', 'dark', 'task-replay-conflict-recovery'],
+  ] as const)('mounts the flat real recovery surface for %s without automatic writes', async (state, mode, recoveryId) => {
+    const network = vi.spyOn(globalThis, 'fetch');
+    const writes = vi.spyOn(Storage.prototype, 'setItem');
+    const fixture = await render(state);
+    try {
+      const element = fixture.nativeElement as HTMLElement;
+      const main = element.querySelector('.dashboard-main') as HTMLElement;
+      expect(element.querySelector('.dashboard-preview')?.getAttribute('data-color-mode')).toBe(mode);
+      expect(main.querySelector(`[data-testid="${recoveryId}"]`)).toBeTruthy();
+      expect(main.querySelector('.bg-red-50, .bg-amber-50, .bg-red-100, .bg-amber-100')).toBeNull();
+      expect(main.querySelector('.overflow-y-auto')).toBeNull();
+      const recoveryButtons = Array.from(main.querySelectorAll<HTMLButtonElement>(`[data-testid="${recoveryId}"] button`));
+      expect(recoveryButtons.length).toBeGreaterThanOrEqual(1);
+      expect(recoveryButtons.every(button => button.classList.contains('conflict-button') && !button.classList.contains('min-h-11'))).toBe(true);
+      expect(network).not.toHaveBeenCalled();
+      expect(writes).not.toHaveBeenCalled();
+    } finally {
+      fixture.destroy();
+      network.mockRestore();
+      writes.mockRestore();
+    }
+  });
+
+  it.each([
+    ['failures-focus-result', '采用远端专注快照'],
+    ['failures-task-replay-result', '原 operation/payload'],
+  ] as const)('opens %s directly as a retained recovery result without executing actions', async (state, expected) => {
+    const network = vi.spyOn(globalThis, 'fetch');
+    const writes = vi.spyOn(Storage.prototype, 'setItem');
+    const fixture = await render(state);
+    try {
+      const element = fixture.nativeElement as HTMLElement;
+      expect(fixture.componentInstance.memory.deadLetterSize()).toBe(0);
+      expect(element.querySelector('[data-testid="dead-letter-section"]')).toBeNull();
+      expect(element.querySelector('[data-testid="focus-conflict-recovery"]')).toBeNull();
+      expect(element.querySelector('[data-testid="task-replay-conflict-recovery"]')).toBeNull();
+      expect(element.querySelector('[data-testid="conflict-recovery-message"]')?.textContent).toContain(expected);
+      expect(network).not.toHaveBeenCalled();
+      expect(writes).not.toHaveBeenCalled();
+    } finally {
+      fixture.destroy();
+      network.mockRestore();
+      writes.mockRestore();
+    }
+  });
+  it.each([
+    ['focus-keep-remote', '采用远端专注快照'],
+    ['focus-apply-local', '新的本地专注 operation'],
+  ] as const)('wires Focus recovery choice %s to the Dashboard result surface in memory', async (testId, resultText) => {
+    const network = vi.spyOn(globalThis, 'fetch');
+    const writes = vi.spyOn(Storage.prototype, 'setItem');
+    const fixture = await render('failures-focus');
+    try {
+      const element = fixture.nativeElement as HTMLElement;
+      expect(element.querySelector('[data-testid="focus-keep-remote"]')).toBeTruthy();
+      expect(element.querySelector('[data-testid="focus-apply-local"]')).toBeTruthy();
+      (element.querySelector(`[data-testid="${testId}"]`) as HTMLButtonElement).click();
+      await vi.waitFor(() => {
+        fixture.detectChanges();
+        expect(fixture.componentInstance.memory.deadLetterSize()).toBe(0);
+      });
+      fixture.detectChanges();
+      expect(element.querySelector('[data-testid="conflict-recovery-message"]')?.textContent).toContain(resultText);
+      expect(element.querySelector('[data-testid="focus-conflict-recovery"]')).toBeNull();
+      expect(network).not.toHaveBeenCalled();
+      expect(writes).not.toHaveBeenCalled();
+    } finally {
+      fixture.destroy();
+      network.mockRestore();
+      writes.mockRestore();
+    }
+  });
+
+  it.each([
+    ['task-replay-keep-retry', '保留现有 RetryQueue 候选'],
+    ['task-replay-use-action', '原 operation/payload'],
+  ] as const)('inspects Task replay evidence and wires decision %s through visible Dashboard controls', async (testId, resultText) => {
+    const network = vi.spyOn(globalThis, 'fetch');
+    const writes = vi.spyOn(Storage.prototype, 'setItem');
+    const fixture = await render('failures-task-replay');
+    try {
+      const element = fixture.nativeElement as HTMLElement;
+      expect(element.querySelector('[data-testid="task-replay-keep-retry"]')).toBeNull();
+      expect(element.querySelector('[data-testid="task-replay-use-action"]')).toBeNull();
+      (element.querySelector('[data-testid="task-replay-inspect"]') as HTMLButtonElement).click();
+      await vi.waitFor(() => {
+        fixture.detectChanges();
+        expect(element.querySelector('[data-testid="task-replay-keep-retry"]')).toBeTruthy();
+      });
+      expect(element.querySelector('[data-testid="task-replay-use-action"]')).toBeTruthy();
+      expect(element.querySelector('[data-testid="task-replay-candidates"]')?.textContent).toContain('重试候选任务');
+      expect(element.querySelector('[data-testid="task-replay-remote"]')?.textContent).toContain('云端任务');
+      (element.querySelector(`[data-testid="${testId}"]`) as HTMLButtonElement).click();
+      await vi.waitFor(() => {
+        fixture.detectChanges();
+        expect(fixture.componentInstance.memory.deadLetterSize()).toBe(0);
+      });
+      fixture.detectChanges();
+      expect(element.querySelector('[data-testid="conflict-recovery-message"]')?.textContent).toContain(resultText);
+      expect(network).not.toHaveBeenCalled();
+      expect(writes).not.toHaveBeenCalled();
+    } finally {
+      fixture.destroy();
+      network.mockRestore();
+      writes.mockRestore();
+    }
+  });
   it('fresh failed-record visits restore the virtual sample and never call durable storage or network',async()=>{
     const fixture=await render('failures');
     const network=vi.spyOn(globalThis,'fetch');const writes=vi.spyOn(Storage.prototype,'setItem');

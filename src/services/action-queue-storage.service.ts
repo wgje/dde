@@ -139,6 +139,7 @@ export class ActionQueueStorageService {
   readonly deadLetterSize = signal(0);
   private readonly activeDeadLetterRetries = new Set<string>();
   private readonly activeProjectConflictSettlements = new Set<string>();
+  private readonly recoveryProcessingBarriers = new Map<string, number>();
 
   // ========== 存储失败状态 ==========
   readonly storageFailure = signal(false);
@@ -356,6 +357,32 @@ export class ActionQueueStorageService {
 
   async loadQueueSnapshotForOwner(ownerUserId: string): Promise<QueuedAction[]> {
     return this.ownerStorage.loadQueueSnapshotForOwner(ownerUserId, this.ownerStorageRuntime());
+  }
+
+  /**
+   * Prevent ActionQueue workers from consuming a freshly persisted recovery replacement before
+   * the originating conflict archive is sealed. The barrier is owner-scoped and in-memory; callers
+   * must release it in a finally path and explicitly request processing afterwards.
+   */
+  beginRecoveryProcessingBarrier(ownerUserId: string): (() => void) | null {
+    if (!ownerUserId || this.getCurrentOwnerUserId() !== ownerUserId) return null;
+    let active = true;
+    this.recoveryProcessingBarriers.set(
+      ownerUserId,
+      (this.recoveryProcessingBarriers.get(ownerUserId) ?? 0) + 1,
+    );
+    return () => {
+      if (!active) return;
+      active = false;
+      const remaining = (this.recoveryProcessingBarriers.get(ownerUserId) ?? 1) - 1;
+      if (remaining > 0) this.recoveryProcessingBarriers.set(ownerUserId, remaining);
+      else this.recoveryProcessingBarriers.delete(ownerUserId);
+    };
+  }
+
+  isRecoveryProcessingDeferred(ownerUserId: string): boolean {
+    return ownerUserId === this.getCurrentOwnerUserId()
+      && (this.recoveryProcessingBarriers.get(ownerUserId) ?? 0) > 0;
   }
 
   async readPendingActionsForRecovery(ownerUserId: string): Promise<QueuedAction[] | null> {
@@ -1549,6 +1576,7 @@ export class ActionQueueStorageService {
     this.storageLifecycleGeneration += 1;
     this.deadLetterRemovalState = { pending: 0, acknowledged: new Set<string>() };
     this.retryingDeadLetterIdentities.clear();
+    this.recoveryProcessingBarriers.clear();
     this.restoreBarrier.reset();
     this.removeNetworkListeners();
     this.clearRetryTimer();

@@ -138,6 +138,11 @@
 .conflict-empty-title { margin:0; color:var(--ink); font-size:14px; font-weight:500; }
 .conflict-empty-note { margin:5px 0 0; color:var(--muted); font-size:13px; line-height:1.55; }
 .conflict-empty-queue { margin-top:12px; min-height:38px; padding:6px 12px; border:1px solid var(--line); border-radius:7px; background:var(--surface); color:var(--ink); font:inherit; font-size:13px; font-weight:500; cursor:pointer; }
+.dashboard-panel .dashboard-tabs button { min-height:40px; padding:7px 4px; border-bottom:2px solid transparent; color:var(--muted); font-size:13px; font-weight:400; }
+.dashboard-panel .dashboard-tabs button[aria-current="page"] { color:var(--ink); border-bottom-color:var(--accent); font-weight:500; }
+.dashboard-panel .dashboard-tabs button > span { font-size:13px; }
+.dashboard-panel .queue-action-button { min-height:var(--control-h); padding:6px 12px; border:0; border-radius:7px; background:color-mix(in srgb,var(--accent) 55%,#000); color:#fff; font:inherit; font-size:13px; font-weight:500; }
+.dashboard-panel .queue-action-button:disabled { opacity:.55; cursor:not-allowed; }
 :host-context([data-color-mode="dark"]) .dashboard-panel { --warning-text:#e0bf8c; --danger-text:#f0aaa3; }
 @media (max-width:420px) {
   .dashboard-panel.conflict-design { height:100dvh; max-width:none; border:0; border-radius:0; }

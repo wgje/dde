@@ -302,7 +302,8 @@ export class ActionQueueService {
   });
   private readonly durableEnqueueRuntime: ActionQueueDurableEnqueueRuntime = {
     getCurrentOwnerUserId: () => this.getCurrentOwnerUserId(),
-    enqueueCurrent: (action, autoProcess) => this.durableEnqueue.enqueueDurably(action, autoProcess),
+    enqueueCurrent: (action, removeRetrySourceOnSuccess, deferProcessing) =>
+      this.durableEnqueue.enqueueDurably(action, removeRetrySourceOnSuccess, deferProcessing),
     enqueueManyCurrent: actions => this.enqueueManyDurably(actions),
     enqueueForOwner: (ownerUserId, action) => this.enqueueDurablyForOwner(ownerUserId, action),
     warnIfQueueFrozen: action => this.warnIfQueueFrozen(action),
@@ -532,8 +533,12 @@ export class ActionQueueService {
     this.runtimeSideEffects.syncSentryContext();
   }
 
-  async enqueueDurablyForOwner(ownerUserId: string, action: EnqueueParams): Promise<string> { return this.runOwnerMutationAsync(ownerUserId, () =>
-    this.enqueueMutations.enqueueDurablyForOwner(ownerUserId, action, this.durableEnqueueRuntime)); }
+  async enqueueDurablyForOwner(
+    ownerUserId: string,
+    action: EnqueueParams,
+    options: { deferProcessing?: boolean } = {},
+  ): Promise<string> { return this.runOwnerMutationAsync(ownerUserId, () =>
+    this.enqueueMutations.enqueueDurablyForOwner(ownerUserId, action, this.durableEnqueueRuntime, options)); }
 
   enqueueHeldDurablyForOwner(
     ownerUserId: string,

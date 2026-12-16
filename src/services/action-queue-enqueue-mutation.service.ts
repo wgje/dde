@@ -31,7 +31,7 @@ export interface EnqueueMutationResult {
 
 export interface ActionQueueDurableEnqueueRuntime {
   getCurrentOwnerUserId: () => string;
-  enqueueCurrent: (action: EnqueueParams, autoProcess: boolean) => Promise<string>;
+  enqueueCurrent: (action: EnqueueParams, removeRetrySourceOnSuccess: boolean, deferProcessing?: boolean) => Promise<string>;
   enqueueManyCurrent: (actions: EnqueueParams[]) => Promise<string[]>;
   enqueueForOwner: (ownerUserId: string, action: EnqueueParams) => Promise<string>;
   warnIfQueueFrozen: (action: EnqueueParams) => void;
@@ -110,9 +110,10 @@ export class ActionQueueEnqueueMutationService {
     ownerUserId: string,
     action: EnqueueParams,
     runtime: ActionQueueDurableEnqueueRuntime,
+    options: { deferProcessing?: boolean } = {},
   ): Promise<string> {
     const resolvedActionId = ownerUserId === runtime.getCurrentOwnerUserId()
-      ? await runtime.enqueueCurrent(action, false)
+      ? await runtime.enqueueCurrent(action, false, options.deferProcessing === true)
       : await enqueueActionQueueForForeignOwner({
         ownerUserId,
         action,

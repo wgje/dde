@@ -16,6 +16,8 @@ import type {
   RetryQueueRawInspectReason,
 } from '../../services/retry-queue-raw-evidence';
 import { UserSessionService } from '../../services/user-session.service';
+import { FocusConflictRecoveryService } from '../../services/focus-conflict-recovery.service';
+import { TaskReplayIdentityConflictRecoveryService } from '../../services/task-replay-identity-conflict-recovery.service';
 import type { DeadLetterItem, QueuedAction } from '../../services/action-queue.types';
 import type { Connection, Task } from '../../models';
 import type { LegacyRetryReviewDeviceState } from '../../services/legacy-retry-review-backup.helpers';
@@ -135,15 +137,7 @@ export class DemoDashboardMemoryService {
         actionId: crypto.randomUUID(), operationId: crypto.randomUUID(),
         payloadDigest: 'isolated-preview-original-payload', conflictFingerprint: 'isolated-preview-original-conflict' };
     }
-    const taskId = crypto.randomUUID();
-    const projectId = crypto.randomUUID();
-    const failures: DeadLetterItem[] = state === 'failures' || this.rejectDismiss ? [{
-      action: { id: crypto.randomUUID(), operationId: crypto.randomUUID(), entityId: taskId,
-        entityType: 'task', type: 'update', payload: { task: { id: taskId, title: '保留的任务', content: '', stage: null, parentId: null,
-          order: 0, rank: 0, status: 'active', x: 0, y: 0, displayId: '1', createdDate: new Date().toISOString() },
-          projectId }, timestamp: Date.now(), retryCount: 0, syncState: 'dead_letter' },
-      failedAt: new Date().toISOString(), reason: '演示保存失败',
-    }] : [];
+    const failures = createFailureFixtures(state, this.rejectDismiss);
     this.deadLetterQueue.set(failures);
     this.deadLetterSize.set(failures.length);
     this.conflictCount.set(this.conflict ? 1 : 0);
@@ -164,6 +158,68 @@ export class DemoDashboardMemoryService {
   get resolutionData() {
     const record = this.conflict;
     return record?.remoteProject ? { ...record, remoteProject: record.remoteProject } : null;
+  }
+  async recoverRemoteFocusConflict(
+    itemId: string,
+    _observed: DeadLetterItem | undefined,
+    decision: 'keep-remote' | 'apply-local' = 'keep-remote',
+  ) {
+    const deadLetters = this.removeDeadLetter(itemId);
+    return {
+      status: 'resolved' as const,
+      decision: decision === 'apply-local' ? 'apply-local-as-new-operation' as const : 'keep-remote-preserve-local' as const,
+      archive: { archiveId: crypto.randomUUID() },
+      deadLetters,
+      ...(decision === 'apply-local'
+        ? { replacement: { actionId: crypto.randomUUID(), operationId: crypto.randomUUID() } }
+        : {}),
+    };
+  }
+
+  async inspectTaskReplayIdentityConflict(itemId: string, observed?: DeadLetterItem) {
+    const item = observed ?? this.deadLetterQueue().find(candidate => candidate.action.id === itemId);
+    if (!item) return { status: 'source-missing' as const };
+    const payload = item.action.payload as { task?: Task; projectId?: string };
+    const projectId = payload.projectId ?? crypto.randomUUID();
+    const task = payload.task ?? demoTask(item.action.entityId, '重试候选任务', '候选正文', demoTimestamp());
+    return {
+      status: 'ready' as const,
+      item,
+      retryCandidates: [{
+        id: crypto.randomUUID(), type: 'task' as const, operation: 'upsert' as const,
+        data: { ...task, id: item.action.entityId, title: '重试候选任务', content: '候选正文' },
+        projectId, retryCount: 1, createdAt: Date.now(),
+        sourceUserId: DEMO_EXPORT_OWNER, operationId: crypto.randomUUID(),
+      }],
+      remoteEvidence: {
+        ownerUserId: DEMO_EXPORT_OWNER, projectId, taskId: item.action.entityId,
+        readAt: new Date().toISOString(),
+        row: { id: item.action.entityId, title: '云端任务', content: '云端正文' },
+      },
+    };
+  }
+
+  async recoverTaskReplayIdentityConflict(
+    itemId: string,
+    _observed: DeadLetterItem | undefined,
+    decision: 'keep-retry-candidate-preserve-action' | 'use-action-payload-preserve-conflict',
+  ) {
+    const deadLetters = this.removeDeadLetter(itemId);
+    return {
+      status: 'resolved' as const,
+      decision,
+      archive: { archiveId: crypto.randomUUID() },
+      deadLetters,
+      requeued: decision === 'use-action-payload-preserve-conflict',
+      keptRetryCandidate: decision === 'keep-retry-candidate-preserve-action',
+    };
+  }
+
+  private removeDeadLetter(itemId: string): DeadLetterItem[] {
+    const deadLetters = this.deadLetterQueue().filter(item => item.action.id !== itemId);
+    this.deadLetterQueue.set(deadLetters);
+    this.deadLetterSize.set(deadLetters.length);
+    return deadLetters;
   }
   async processQueue() {
     if (this.queueBlocked) return { processed: 0, failed: 0, movedToDeadLetter: 0, earlyReturnReason: 'lease-retry-later' as const };
@@ -472,6 +528,40 @@ export class DemoDashboardMemoryService {
   info(title: string, body = ''): void { this.message.set(`${title} ${body}`.trim()); }
 }
 
+function createFailureFixtures(state: string, rejectDismiss: boolean): DeadLetterItem[] {
+  if (rejectDismiss || state === 'failures') return [createGenericFailureFixture()];
+  if (state === 'failures-focus') return [createFocusConflictFixture()];
+  if (state === 'failures-task-replay') return [createTaskReplayConflictFixture()];
+  return [];
+}
+
+function createGenericFailureFixture(): DeadLetterItem {
+  const taskId = crypto.randomUUID();
+  const projectId = crypto.randomUUID();
+  return {
+    action: { id: crypto.randomUUID(), operationId: crypto.randomUUID(), entityId: taskId,
+      entityType: 'task', type: 'update', payload: { task: { id: taskId, title: '保留的任务', content: '', stage: null, parentId: null,
+        order: 0, rank: 0, status: 'active', x: 0, y: 0, displayId: '1', createdDate: new Date().toISOString() },
+        projectId }, timestamp: Date.now(), retryCount: 0, syncState: 'dead_letter' },
+    failedAt: new Date().toISOString(), reason: '演示保存失败',
+  };
+}
+
+function createTaskReplayConflictFixture(): DeadLetterItem {
+  const taskId = crypto.randomUUID();
+  const projectId = crypto.randomUUID();
+  const now = new Date().toISOString();
+  return {
+    action: {
+      id: crypto.randomUUID(), operationId: crypto.randomUUID(), type: 'update',
+      entityType: 'task', entityId: taskId,
+      payload: { task: demoTask(taskId, '离线保存的任务', '本地正文仍保留', now), projectId, sourceUserId: DEMO_EXPORT_OWNER } as QueuedAction['payload'],
+      timestamp: Date.now(), retryCount: 1, syncState: 'dead_letter',
+      lastError: 'SYNC_TASK_REPLAY_IDENTITY_CONFLICT | 任务回放身份冲突，已保留原操作并隔离',
+    },
+    failedAt: now, reason: 'operation_id_payload_mismatch',
+  };
+}
 function createFocusConflictFixture(): DeadLetterItem {
   const entityId = crypto.randomUUID();
   const retained = '远端专注会话已更新，本地变更已保留等待处理';
@@ -706,6 +796,7 @@ export const DEMO_DASHBOARD_PROVIDERS: Provider[] = [
   DemoDashboardMemoryService,
   ...[ActionQueueService, SyncStateService, RetryQueueService, AuthService,
     ConflictStorageService, ProjectOperationService, SyncCoordinatorService,
-    ConflictAutoResolverService, ToastService, ProjectStore, ProjectStateService, DisasterBackupService, UserSessionService]
+    ConflictAutoResolverService, ToastService, ProjectStore, ProjectStateService, DisasterBackupService, UserSessionService,
+    FocusConflictRecoveryService, TaskReplayIdentityConflictRecoveryService]
     .map(provide => ({ provide, useExisting: DemoDashboardMemoryService })),
 ];

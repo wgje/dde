@@ -203,6 +203,29 @@ describe('real sidebar preview', () => {
     } finally { view.destroy(); }
   });
 
+  it.each(['desktop-sync-review', 'desktop-sync-review-dark'])(`keeps the desktop sidebar to one compact sync entry in %s`, async state => {
+    const view = await render(state);
+    try {
+      const element = view.nativeElement as HTMLElement;
+      const container = element.querySelector('[data-testid="sidebar-desktop-sync"]') as HTMLElement;
+      const summary = container.querySelector('[data-testid="sync-status-sidebar-summary"]') as HTMLButtonElement;
+      expect(element.querySelector('.sidebar-preview')?.getAttribute('data-color-mode')).toBe(state.endsWith('-dark') ? 'dark' : null);
+      expect(container).not.toBeNull();
+      expect(container.classList.contains('overflow-y-auto')).toBe(false);
+      expect(summary).not.toBeNull();
+      expect(summary.classList.contains('sidebar-summary')).toBe(true);
+      expect(parseFloat(getComputedStyle(summary).height)).toBeCloseTo(44, 0);
+      expect(summary.textContent).toContain('3 项待核对');
+      expect(container.querySelector('[data-testid="sync-status-embedded-panel"]')).toBeNull();
+      expect(container.querySelector('[data-testid="sync-status-export-safety-package-legacy-review"]')).toBeNull();
+      expect(container.querySelector('[data-testid="sync-status-export-focus-conflict"]')).toBeNull();
+      expect(container.querySelector('[data-testid="sync-status-archive-focus-conflict"]')).toBeNull();
+      summary.click(); view.detectChanges();
+      expect(view.componentInstance.memory.result()).toContain('待核对队列入口');
+    } finally {
+      view.destroy();
+    }
+  });
   it('describes mobile tool fallbacks as load actions and preserves click-to-load behavior', async () => {
     const view = await render('mobile-exception-stack');
     try {
