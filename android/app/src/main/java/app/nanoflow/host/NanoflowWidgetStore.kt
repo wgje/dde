@@ -69,7 +69,7 @@ class NanoflowWidgetStore internal constructor(
   private val privacyModeKey = booleanPreferencesKey("settings.privacyMode")
 
   companion object {
-    private val bindingMutex = Mutex()
+    internal val bindingMutex = Mutex()
     private val authoritativeRefreshAttempts = NanoflowWidgetAuthoritativeRefreshAttemptRegistry()
     private val processFence = NanoflowWidgetProcessCommitFence()
     private val pushTokenLock = Any()
@@ -158,15 +158,14 @@ class NanoflowWidgetStore internal constructor(
     ticket: NanoflowWidgetAuthoritativeRefreshTicket,
     commit: NanoflowWidgetAuthoritativeRefreshCommit,
     localMutation: MutablePreferences.() -> Unit = {},
-  ): NanoflowWidgetAuthoritativeRefreshTicket? {
-    return bindingMutex.withLock {
+  ): NanoflowWidgetAuthoritativeRefreshTicket? = NanoflowWidgetPublicationFence.withWidgetLock(ticket.appWidgetId) {
+    bindingMutex.withLock {
       val binding = recoverBindingMirrorLocked(context.widgetDataStore.data.first())
       val snapshot = context.widgetDataStore.data.first()
       val mirror = readBindingMirror(snapshot) ?: return@withLock null
       val owner = binding?.let { NanoflowWidgetBindingIdentity(it.deviceId, it.bindingGeneration) }
       if (ticket.owner == null) return@withLock null
       if (!ticket.isCurrent() || ticket.owner != owner || ticket.bindingEpoch != mirror.epoch) return@withLock null
-
       var renderTicket = ticket
       if (commit.clearBinding) {
         clearBindingStateLocked(clearPendingPushToken = false)
@@ -182,6 +181,7 @@ class NanoflowWidgetStore internal constructor(
         accepted = renderTicket.commitIfCurrent {
           clearExpectedAuthoritativeFocusState(prefs, ticket.appWidgetId, commit)
           authoritativeState.save(prefs, renderTicket, commit.summary)
+          prefs[widgetAuthoritativePublicationEpochKey(renderTicket.appWidgetId)] = (prefs[widgetAuthoritativePublicationEpochKey(renderTicket.appWidgetId)] ?: 0L) + 1L
           prefs.remove(focusWaitMenuOpenKey(ticket.appWidgetId))
           prefs.localMutation()
           when {
@@ -789,7 +789,7 @@ class NanoflowWidgetStore internal constructor(
     return StoredWidgetBinding(token, device, generation, expiresAt)
   }
 
-  private suspend fun recoverBindingMirrorLocked(snapshot: Preferences): StoredWidgetBinding? {
+  internal suspend fun recoverBindingMirrorLocked(snapshot: Preferences): StoredWidgetBinding? {
     if (!secureTransitionFence.canTrustBinding()) {
       processFence.replaceBinding(null)
       return null
@@ -832,7 +832,7 @@ class NanoflowWidgetStore internal constructor(
     prefs.remove(bootstrapNonceKey)
   }
 
-  private fun readBindingMirror(prefs: Preferences): NanoflowWidgetBindingMirror? {
+  internal fun readBindingMirror(prefs: Preferences): NanoflowWidgetBindingMirror? {
     val phaseName = prefs[bindingMirrorPhaseKey] ?: return null
     val phase = runCatching { NanoflowWidgetBindingMirrorPhase.valueOf(phaseName) }.getOrNull() ?: return null
     val target = prefs[bindingMirrorDeviceIdKey]?.let { device ->

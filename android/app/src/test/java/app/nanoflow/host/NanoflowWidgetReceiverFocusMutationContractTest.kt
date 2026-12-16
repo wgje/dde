@@ -52,13 +52,14 @@ class NanoflowWidgetReceiverFocusMutationContractTest {
   @Test
   fun `widget apply is committed through the coordinator generation lock`() {
     val body = functionBody("suspend fun renderAndApplyWidget")
-    val commitIndex = body.indexOf("commitIfCurrent {")
+    val commitIndex = body.indexOf("commitRenderPublication(")
     val partialApplyIndex = body.indexOf("appWidgetManager.partiallyUpdateAppWidget")
     val fullApplyIndex = body.indexOf("appWidgetManager.updateAppWidget")
 
-    assertTrue(commitIndex >= 0, "widget apply must enter the generation commit lock")
+    assertTrue(commitIndex >= 0, "widget apply must enter the atomic publication commit")
     assertTrue(partialApplyIndex > commitIndex)
     assertTrue(fullApplyIndex > commitIndex)
+    assertTrue(body.contains("commitIfCurrent = commitIfCurrent"))
     assertFalse(body.contains("shouldApply"))
   }
 

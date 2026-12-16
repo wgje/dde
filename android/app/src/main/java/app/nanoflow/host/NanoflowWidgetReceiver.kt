@@ -454,6 +454,7 @@ class NanoflowWidgetReceiver : AppWidgetProvider() {
       commitIfCurrent: ((() -> Unit) -> Boolean) = ::nanoflowWidgetCommitUnconditionally,
       afterApply: () -> Unit = ::nanoflowWidgetNoop,
     ): Boolean {
+      val publicationAnchor = store.beginRenderPublication(appWidgetId)
       val model = if (authoritativeTicket == null) {
         repository.buildRenderModel(appWidgetId = appWidgetId)
       } else {
@@ -464,26 +465,19 @@ class NanoflowWidgetReceiver : AppWidgetProvider() {
       NanoflowWidgetReplayEvidenceVisibilityIndex.refreshAsync(context, diagnosticBinding) { NanoflowWidgetRefreshWorker.enqueue(context, "evidence-visibility") }
       runCatching { NanoflowWidgetReplayEvidenceShareExporter.cleanupStale(context) }
       val views = NanoflowWidgetRenderer.render(context, appWidgetId, model, showReplayDiagnostics)
-      // 【2026-04-24 根因修复】跨 layout 切换（focus ↔ gate）时 partiallyUpdateAppWidget
-      // 无法改 layoutRes，旧结构（如 focus 布局右下角的 refresh_list）会保留 pendingIntent，
-      // 吞掉用户点击。对比签名决定：签名变化必须 full update。
       val newSignature = NanoflowWidgetRenderer.resolveLayoutSignature(model, showReplayDiagnostics)
       val lastSignature = store.readLastAppliedLayoutSignature(appWidgetId)
-      val effectivePartial =
-        partialUpdate &&
-          !shouldForceNanoflowWidgetFullUpdate(model) &&
-          lastSignature != null &&
-          lastSignature == newSignature
-      fun commitPublication(block: () -> Unit): Boolean {
-        val ticket = authoritativeTicket ?: return commitIfCurrent(block)
-        var generationAccepted = false
-        val ticketAccepted = ticket.commitIfCurrent {
-          generationAccepted = commitIfCurrent(block)
-        }
-        return ticketAccepted && generationAccepted
-      }
-      val applied = commitPublication {
-        if (effectivePartial) {
+      // Cross-layout switches must use full update so stale PendingIntents cannot survive.
+      val allowPartialUpdate = partialUpdate && !shouldForceNanoflowWidgetFullUpdate(model)
+      val applied = store.commitRenderPublication(
+        anchor = publicationAnchor,
+        authoritativeTicket = authoritativeTicket,
+        commitIfCurrent = commitIfCurrent,
+        newSignature = newSignature,
+        expectedLastSignature = lastSignature,
+        allowPartialUpdate = allowPartialUpdate,
+      ) { safePartialUpdate ->
+        if (safePartialUpdate) {
           appWidgetManager.partiallyUpdateAppWidget(appWidgetId, views)
         } else {
           appWidgetManager.updateAppWidget(appWidgetId, views)
@@ -491,21 +485,15 @@ class NanoflowWidgetReceiver : AppWidgetProvider() {
         afterApply()
       }
       if (!applied) return false
-      if (lastSignature != newSignature) {
-        if (!store.persistSignatureIfCurrent(authoritativeTicket, appWidgetId, newSignature)) return false
-        if (partialUpdate && lastSignature != null && !commitPublication {
-            NanoflowWidgetTelemetry.info(
-              "widget_layout_signature_changed_full_update",
-              mapOf(
-                "appWidgetId" to appWidgetId,
-                "from" to lastSignature,
-                "to" to newSignature,
-              ),
-            )
-          }
-        ) {
-          return false
-        }
+      if (partialUpdate && lastSignature != null && lastSignature != newSignature) {
+        NanoflowWidgetTelemetry.info(
+          "widget_layout_signature_changed_full_update",
+          mapOf(
+            "appWidgetId" to appWidgetId,
+            "from" to lastSignature,
+            "to" to newSignature,
+          ),
+        )
       }
       return true
     }

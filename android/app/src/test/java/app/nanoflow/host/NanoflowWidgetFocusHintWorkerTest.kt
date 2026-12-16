@@ -2,6 +2,7 @@ package app.nanoflow.host
 
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.datastore.preferences.core.edit
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.Configuration
 import androidx.work.WorkManager
@@ -230,6 +231,174 @@ class NanoflowWidgetFocusHintWorkerTest {
   }
 
   @Test
+  fun `same generation authoritative publish overtakes deferred cache and preserves layout signature`() = runBlocking {
+    val securePreferences = context.getSharedPreferences(
+      "nanoflow-focus-publication-order",
+      Context.MODE_PRIVATE,
+    )
+    val store = NanoflowWidgetStore(context, securePreferences)
+    context.widgetDataStore.edit { it.clear() }
+    securePreferences.edit().clear().commit()
+    try {
+      store.seedWidgetBinding(bindingPayload("device-a", 7, 42), acceptedPushToken = null)
+      seedAuthoritativeSummary(store, 42, "CACHE_X")
+      val cacheAnchor = store.beginRenderPublication(42)
+      val refresh = store.beginAuthoritativeRefresh(42)
+      val refreshTicket = assertNotNull(store.commitAuthoritativeRefresh(
+        refresh.ticket,
+        NanoflowWidgetAuthoritativeRefreshCommit(summary = WidgetSummaryResponse(code = "REFRESH_Y")),
+      ))
+      val refreshAnchor = store.beginRenderPublication(42)
+      val events = mutableListOf<String>()
+
+      assertTrue(store.commitRenderPublication(
+        anchor = refreshAnchor,
+        authoritativeTicket = refreshTicket,
+        commitIfCurrent = ::commitUnconditionally,
+        newSignature = "gate:large",
+        expectedLastSignature = null,
+        allowPartialUpdate = false,
+      ) { events += "refresh-y" })
+      assertFalse(store.commitRenderPublication(
+        anchor = cacheAnchor,
+        authoritativeTicket = null,
+        commitIfCurrent = ::commitUnconditionally,
+        newSignature = "focus:large",
+        expectedLastSignature = null,
+        allowPartialUpdate = false,
+      ) { events += "cache-x" })
+
+      assertEquals(listOf("refresh-y"), events)
+      assertEquals("gate:large", store.readLastAppliedLayoutSignature(42))
+      assertFalse(
+        shouldUsePartialWidgetUpdate(
+          partialUpdate = true,
+          forceFullUpdate = false,
+          lastSignature = store.readLastAppliedLayoutSignature(42),
+          newSignature = "focus:large",
+        ),
+      )
+      assertTrue(shouldUsePartialWidgetUpdate(true, false, "focus:large", "focus:large"))
+    } finally {
+      context.widgetDataStore.edit { it.clear() }
+      securePreferences.edit().clear().commit()
+    }
+  }
+
+  @Test
+  fun `owner rebind and newer publication reject delayed cache signature`() = runBlocking {
+    val securePreferences = context.getSharedPreferences(
+      "nanoflow-focus-publication-owner",
+      Context.MODE_PRIVATE,
+    )
+    val store = NanoflowWidgetStore(context, securePreferences)
+    context.widgetDataStore.edit { it.clear() }
+    securePreferences.edit().clear().commit()
+    try {
+      store.seedWidgetBinding(bindingPayload("device-a", 7, 43), acceptedPushToken = null)
+      seedAuthoritativeSummary(store, 43, "OLD_OWNER")
+      val staleOwnerAnchor = store.beginRenderPublication(43)
+      store.seedWidgetBinding(bindingPayload("device-b", 8, 43), acceptedPushToken = null)
+      var published = false
+
+      assertFalse(store.commitRenderPublication(
+        anchor = staleOwnerAnchor,
+        authoritativeTicket = null,
+        commitIfCurrent = ::commitUnconditionally,
+        newSignature = "focus:large",
+        expectedLastSignature = null,
+        allowPartialUpdate = false,
+      ) { published = true })
+      assertFalse(published)
+      assertNull(store.readLastAppliedLayoutSignature(43))
+
+      val currentAnchor = store.beginRenderPublication(43)
+      assertTrue(store.commitRenderPublication(
+        anchor = currentAnchor,
+        authoritativeTicket = null,
+        commitIfCurrent = ::commitUnconditionally,
+        newSignature = "gate:large",
+        expectedLastSignature = null,
+        allowPartialUpdate = false,
+      ) { published = true })
+      assertTrue(published)
+      assertEquals("gate:large", store.readLastAppliedLayoutSignature(43))
+
+      var lateCachePublished = false
+      assertFalse(store.commitRenderPublication(
+        anchor = staleOwnerAnchor,
+        authoritativeTicket = null,
+        commitIfCurrent = ::commitUnconditionally,
+        newSignature = "focus:large",
+        expectedLastSignature = "gate:large",
+        allowPartialUpdate = true,
+      ) { lateCachePublished = true })
+      assertFalse(lateCachePublished)
+      assertEquals("gate:large", store.readLastAppliedLayoutSignature(43))
+    } finally {
+      context.widgetDataStore.edit { it.clear() }
+      securePreferences.edit().clear().commit()
+    }
+  }
+
+  @Test
+  fun `authoritative publication forces full update when cache changes layout during build`() = runBlocking {
+    val securePreferences = context.getSharedPreferences(
+      "nanoflow-focus-publication-partial",
+      Context.MODE_PRIVATE,
+    )
+    val store = NanoflowWidgetStore(context, securePreferences)
+    context.widgetDataStore.edit { it.clear() }
+    securePreferences.edit().clear().commit()
+    try {
+      store.seedWidgetBinding(bindingPayload("device-a", 7, 44), acceptedPushToken = null)
+      seedAuthoritativeSummary(store, 44, "BEFORE")
+      val initialAnchor = store.beginRenderPublication(44)
+      assertTrue(store.commitRenderPublication(
+        anchor = initialAnchor,
+        authoritativeTicket = null,
+        commitIfCurrent = ::commitUnconditionally,
+        newSignature = "gate:large",
+        expectedLastSignature = null,
+        allowPartialUpdate = false,
+      ) {})
+      val refresh = store.beginAuthoritativeRefresh(44)
+      val refreshTicket = assertNotNull(store.commitAuthoritativeRefresh(
+        refresh.ticket,
+        NanoflowWidgetAuthoritativeRefreshCommit(summary = WidgetSummaryResponse(code = "AUTHORITATIVE")),
+      ))
+      val authoritativeAnchor = store.beginRenderPublication(44)
+      val cacheAnchor = store.beginRenderPublication(44)
+      var cachePartial: Boolean? = null
+      assertTrue(store.commitRenderPublication(
+        anchor = cacheAnchor,
+        authoritativeTicket = null,
+        commitIfCurrent = ::commitUnconditionally,
+        newSignature = "focus:large",
+        expectedLastSignature = "gate:large",
+        allowPartialUpdate = true,
+      ) { cachePartial = it })
+      assertEquals(false, cachePartial)
+      assertEquals("focus:large", store.readLastAppliedLayoutSignature(44))
+
+      var authoritativePartial: Boolean? = null
+      assertTrue(store.commitRenderPublication(
+        anchor = authoritativeAnchor,
+        authoritativeTicket = refreshTicket,
+        commitIfCurrent = ::commitUnconditionally,
+        newSignature = "gate:large",
+        expectedLastSignature = "gate:large",
+        allowPartialUpdate = true,
+      ) { authoritativePartial = it })
+      assertEquals(false, authoritativePartial, "stale expected signature must force a full update")
+      assertEquals("gate:large", store.readLastAppliedLayoutSignature(44))
+    } finally {
+      context.widgetDataStore.edit { it.clear() }
+      securePreferences.edit().clear().commit()
+    }
+  }
+
+  @Test
   fun `acknowledged push token dedupe lasts exactly twenty four hours`() {
     val day = 24 * 60 * 60 * 1000L
     assertFalse(NanoflowWidgetPushTokenDedupe.shouldPersist("token", "token", null, 0, day))
@@ -374,7 +543,7 @@ class NanoflowWidgetFocusHintWorkerTest {
     val migration = blockAfter(store, "private suspend fun migrateLegacySecureFields")
     assertTrue(migration.indexOf("canTrustBinding()") < migration.indexOf("val secureEditor"))
     assertTrue(migration.indexOf("commit") < migration.indexOf("retireLegacySecureFields(snapshot)"))
-    val recovery = blockAfter(store, "private suspend fun recoverBindingMirrorLocked")
+    val recovery = blockAfter(store, "internal suspend fun recoverBindingMirrorLocked")
     assertTrue(recovery.indexOf("canTrustBinding()") < recovery.indexOf("readSecureBinding()"))
     assertTrue(worker.contains("ExistingWorkPolicy.APPEND_OR_REPLACE"))
     assertTrue(worker.contains("commitIfCurrent = ticket::commitIfCurrent"))
@@ -383,6 +552,39 @@ class NanoflowWidgetFocusHintWorkerTest {
     val inputEnd = worker.indexOf("\n  }", inputStart)
     assertTrue(inputStart >= 0 && inputEnd > inputStart)
     assertFalse(worker.substring(inputStart, inputEnd).contains("processEpoch"))
+  }
+
+  private fun commitUnconditionally(block: () -> Unit): Boolean {
+    block()
+    return true
+  }
+
+  private fun bindingPayload(
+    deviceId: String,
+    generation: Int,
+    appWidgetId: Int,
+  ) = WidgetBootstrapPayload(
+    widgetToken = "widget-token-$deviceId",
+    installationId = "installation-$deviceId",
+    deviceId = deviceId,
+    supabaseUrl = testWidgetSupabaseUrl(),
+    bindingGeneration = generation,
+    expiresAt = "2035-01-01T00:00:00Z",
+    bootstrapNonce = "nonce-$deviceId",
+    instanceId = "instance-$deviceId",
+    hostInstanceId = appWidgetId.toString(),
+  )
+
+  private suspend fun seedAuthoritativeSummary(
+    store: NanoflowWidgetStore,
+    appWidgetId: Int,
+    code: String,
+  ) {
+    val start = store.beginAuthoritativeRefresh(appWidgetId)
+    assertNotNull(store.commitAuthoritativeRefresh(
+      start.ticket,
+      NanoflowWidgetAuthoritativeRefreshCommit(summary = WidgetSummaryResponse(code = code)),
+    ))
   }
 
   private fun payload(revision: String = "100", eventId: String = "event-a"): Map<String, String> {
