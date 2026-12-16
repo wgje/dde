@@ -528,8 +528,11 @@ describe('Widget backend foundation contract', () => {
     expect(registerFn).toContain('p_operation_id: operationId');
     expect(registerFn).toContain('p_request_digest: rotateRequestDigest');
     const bindingService = readText('src/services/widget-binding.service.ts');
-    expect(bindingService).toContain("action: 'register'");
+    const bootstrapProtocol = readText('src/widget-bootstrap/widget-bootstrap-protocol.client.ts');
+    expect(bindingService).toContain('return this.androidWidgetBootstrapProtocol().registerDevice(params);');
     expect(bindingService).not.toContain("action: 'rotate'");
+    expect(bootstrapProtocol).toContain("action: 'register'");
+    expect(bootstrapProtocol).not.toContain("action: 'rotate'");
   });
 
   it('preserves the deployed CORS headers used by Web widget registration', () => {
