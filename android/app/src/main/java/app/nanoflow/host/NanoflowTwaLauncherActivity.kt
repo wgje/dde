@@ -17,6 +17,8 @@ import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import com.google.androidbrowserhelper.trusted.LauncherActivity
+import com.google.androidbrowserhelper.trusted.SharedPreferencesTokenStore
+import com.google.androidbrowserhelper.trusted.TwaLauncher
 import com.google.androidbrowserhelper.trusted.TwaProviderPicker
 
 /**
@@ -37,6 +39,59 @@ internal fun selectSafeActivityLaunch(
     else -> requestedIntent
   }
   return SafeActivityLaunchSelection(launchIntent)
+}
+
+internal const val BOOTSTRAP_TWA_SESSION_ID: Int = 0x4E460001
+
+internal enum class TwaLaunchSessionPolicy(val telemetryValue: String) {
+  DEFAULT_WORKSPACE("default-workspace"),
+  ISOLATED_BOOTSTRAP("isolated-bootstrap"),
+}
+
+internal data class TwaLaunchPolicy(
+  val sessionPolicy: TwaLaunchSessionPolicy,
+  val sessionId: Int?,
+)
+
+internal fun resolveTwaLaunchPolicy(launchUri: Uri): TwaLaunchPolicy =
+  if (NanoflowBootstrapContract.isBootstrapLaunchUri(launchUri)) {
+    TwaLaunchPolicy(
+      sessionPolicy = TwaLaunchSessionPolicy.ISOLATED_BOOTSTRAP,
+      sessionId = BOOTSTRAP_TWA_SESSION_ID,
+    )
+  } else {
+    TwaLaunchPolicy(
+      sessionPolicy = TwaLaunchSessionPolicy.DEFAULT_WORKSPACE,
+      sessionId = null,
+    )
+  }
+
+internal fun buildTwaLaunchTelemetryFields(
+  launchUrl: Uri,
+  appWidgetId: Int?,
+  entrySource: NanoFlowEntrySource,
+  launchIntent: NanoFlowLaunchIntent,
+  providerPackage: String?,
+  providerLaunchMode: String,
+): Map<String, Any?> {
+  val summary = NanoflowBootstrapContract.summarizeLaunchUri(launchUrl)
+  val policy = resolveTwaLaunchPolicy(launchUrl)
+  return linkedMapOf(
+    "appWidgetId" to appWidgetId,
+    "entrySource" to entrySource,
+    "launchIntent" to launchIntent,
+    "launchPath" to summary.routePath,
+    "providerLaunchMode" to providerLaunchMode,
+    "providerPackage" to providerPackage,
+    "widgetLaunch" to (appWidgetId != null),
+    "twaSessionPolicy" to policy.sessionPolicy.telemetryValue,
+    "bootstrapSession" to (policy.sessionPolicy == TwaLaunchSessionPolicy.ISOLATED_BOOTSTRAP),
+    "bootstrapLaunch" to summary.isBootstrap,
+    "bootstrapTicketPresent" to summary.hasBootstrapTicket,
+    "cacheBustPresent" to summary.hasCacheBust,
+    "serviceWorkerBypassPresent" to summary.hasServiceWorkerBypass,
+    "bootstrapPhase" to summary.bootstrapPhase,
+  )
 }
 
 class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
@@ -138,6 +193,15 @@ class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
     return checkNotNull(cachedLaunchUri) {
       "TWA launch URL must be prepared before launchTwa()"
     }
+  }
+
+  override fun createTwaLauncher(): TwaLauncher {
+    val launchUri = cachedLaunchUri ?: return super.createTwaLauncher()
+    val policy = resolveTwaLaunchPolicy(launchUri)
+    val sessionId = policy.sessionId ?: return super.createTwaLauncher()
+    // ABH 2.5.0's default LauncherActivity session is 96375. Bootstrap uses one fixed
+    // distinct session so retries reuse a dedicated bootstrap TWA instead of the workspace TWA.
+    return TwaLauncher(this, null, sessionId, SharedPreferencesTokenStore(this))
   }
 
   private fun launchFromCurrentIntent() {
@@ -279,6 +343,8 @@ class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
   }
 
   private fun handleLaunchPreparationFailure(request: LaunchRequest, error: Throwable) {
+    // Ticket/bootstrap preparation failures terminate here. Never fall back to an ordinary
+    // workspace URL after a failed bridge context, because that could reuse a pending old TWA.
     logLaunchPreparationFailed(request, error)
     releaseSplashHold("launch-preparation-failed")
     if (error is NanoflowWidgetOwnerRecoveryRequiredException && !isFinishing) {
@@ -328,6 +394,11 @@ class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
       .show()
   }
   private fun logLaunchPreparationFailed(request: LaunchRequest, error: Throwable) {
+    val failureBoundary = when (error) {
+      is NanoflowWidgetBootstrapTicketUnavailable -> "bootstrap-ticket-unavailable"
+      is NanoflowWidgetOwnerRecoveryRequiredException -> "owner-recovery-required"
+      else -> "launch-preparation"
+    }
     NanoflowWidgetTelemetry.warn(
       event = "widget_twa_launch_prepare_failed",
       fields = mapOf(
@@ -335,6 +406,7 @@ class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
         "entrySource" to request.entrySource,
         "launchIntent" to request.launchIntent,
         "errorType" to error.javaClass.simpleName,
+        "failureBoundary" to failureBoundary,
         "reason" to (error as? NanoflowWidgetBootstrapTicketUnavailable)?.reason,
       ),
     )
@@ -346,14 +418,13 @@ class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
     providerPackage: String?,
     providerLaunchMode: String,
   ): Map<String, Any?> {
-    return mapOf(
-      "appWidgetId" to request.appWidgetId.takeUnless { it == AppWidgetManager.INVALID_APPWIDGET_ID },
-      "entrySource" to request.entrySource,
-      "launchIntent" to request.launchIntent,
-      "launchPath" to launchUrl.fragment?.substringBefore('?')?.ifBlank { null },
-      "providerLaunchMode" to providerLaunchMode,
-      "providerPackage" to providerPackage,
-      "widgetLaunch" to (request.appWidgetId != AppWidgetManager.INVALID_APPWIDGET_ID),
+    return buildTwaLaunchTelemetryFields(
+      launchUrl = launchUrl,
+      appWidgetId = request.appWidgetId.takeUnless { it == AppWidgetManager.INVALID_APPWIDGET_ID },
+      entrySource = request.entrySource,
+      launchIntent = request.launchIntent,
+      providerPackage = providerPackage,
+      providerLaunchMode = providerLaunchMode,
     )
   }
 

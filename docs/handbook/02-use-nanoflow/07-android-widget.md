@@ -15,6 +15,8 @@ source_paths:
   - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetDurableReplayCoordinator.kt
   - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetGateReplayWorker.kt
   - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetRepository.kt
+  - android/app/src/main/java/app/nanoflow/host/NanoflowTwaLauncherActivity.kt
+  - android/app/src/main/java/app/nanoflow/host/NanoflowBootstrapContract.kt
   - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetActionActivity.kt
   - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetActionService.kt
   - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetReplayEvidenceShare.kt
@@ -61,6 +63,10 @@ NanoFlow 当前只保留 Android 手机端小组件路径。它适合在桌面�
 1. 把 NanoFlow 小组件加到 Android 主屏。第一次显示 loading 或 setup 状态是正常的。
 2. 如果你看到 `Widget 尚未连接`、`请先打开 NanoFlow 完成初始化` 或 `打开 NanoFlow 后会自动完成绑定并刷新摘要`，点按组件或直接打开 NanoFlow。
 3. 宿主会把你带到 NanoFlow 的 Android/TWA 打开链路。Web 侧会在当前登录会话下完成 widget register，然后回跳到宿主的 `nanoflow-widget://bootstrap` 回调。
+
+取得有效初始化票据后，宿主使用与普通工作区分开的固定会话打开绑定页面，保留原工作页和待同步内容；重复初始化复用这个绑定会话，避免每次点击都创建新的会话。普通打开工作区仍沿用原来的复用方式。这项分流不等于绑定已完成，仍须等待回跳被接受和首轮摘要刷新。
+
+如果初始化仍弹出“离开此网站，可能不会保存更改”，先取消，保留当前页面并导出本地恢复材料；不要为绑定清空队列或清除浏览器数据。无法取得票据时，本轮准备会明确失败，不会退回普通工作区冒充初始化成功。验收须同时核对首次初始化和连续重试，不能只看启动画面。
 
 绑定完成期间如果登录会话发生变化，NanoFlow 会丢弃陈旧回调，不会把旧账号的结果写回当前会话；绑定失败会保留可重试状态，并提示重新打开 NanoFlow 小组件。
 

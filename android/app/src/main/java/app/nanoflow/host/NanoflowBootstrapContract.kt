@@ -42,6 +42,14 @@ data class WidgetBridgeContext(
   val bootstrapTicketId: String? = null,
 )
 
+internal data class WidgetLaunchUriSummary(
+  val isBootstrap: Boolean,
+  val hasBootstrapTicket: Boolean,
+  val hasCacheBust: Boolean,
+  val hasServiceWorkerBypass: Boolean,
+  val bootstrapPhase: String?,
+  val routePath: String?,
+)
 data class WidgetBootstrapPayload(
   val widgetToken: String,
   val installationId: String,
@@ -153,6 +161,38 @@ object NanoflowBootstrapContract {
       .encodedFragment("${resolveHashRoutePath(routeUrl)}?$query")
       .build()
   }
+
+  internal fun summarizeLaunchUri(uri: Uri): WidgetLaunchUriSummary {
+    val fragmentQuery = uri.encodedFragment
+      ?.substringAfter('?', missingDelimiterValue = "")
+      ?.takeIf { it.isNotBlank() }
+      ?.let { Uri.parse("https://bootstrap.invalid/?$it") }
+    val bootstrapParams = listOfNotNull(fragmentQuery, uri)
+      .firstOrNull { it.getQueryParameter(PARAM_WIDGET_BOOTSTRAP) == "1" }
+    val isBootstrap = bootstrapParams != null
+    val bootstrapPhase = when (bootstrapParams?.getQueryParameter(PARAM_BOOTSTRAP_PHASE)) {
+      PHASE_OWNER_CONTEXT -> PHASE_OWNER_CONTEXT
+      PHASE_REGISTER -> PHASE_REGISTER
+      else -> null
+    }
+    val routePath = uri.fragment
+      ?.substringBefore('?')
+      ?.substringBefore('#')
+      ?.takeIf { it.startsWith("/projects") }
+
+    return WidgetLaunchUriSummary(
+      isBootstrap = isBootstrap,
+      hasBootstrapTicket = bootstrapParams
+        ?.getQueryParameter(PARAM_BOOTSTRAP_TICKET)
+        ?.isNotBlank() == true,
+      hasCacheBust = uri.getQueryParameter(PARAM_TOP_LEVEL_CACHE_BUST)?.isNotBlank() == true,
+      hasServiceWorkerBypass = uri.queryParameterNames.contains(PARAM_SERVICE_WORKER_BYPASS),
+      bootstrapPhase = bootstrapPhase.takeIf { isBootstrap },
+      routePath = routePath,
+    )
+  }
+
+  internal fun isBootstrapLaunchUri(uri: Uri): Boolean = summarizeLaunchUri(uri).isBootstrap
 
   private fun resolveHashRoutePath(routeUrl: String?): String {
     val fragmentRoute = when {
