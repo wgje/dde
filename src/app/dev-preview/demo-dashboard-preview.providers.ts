@@ -74,9 +74,10 @@ export class DemoDashboardMemoryService {
   private seedQueueDiagnostics(state: string): void {
     const reviewRecoveryState = state.startsWith('review-recover');
     const reviewState = state === 'review' || state === 'review-archived' || reviewRecoveryState;
-    this.queueSize.set(state === 'queue' || reviewState ? 2 : 0);
-    this.pendingActions.set(state === 'queue' || reviewState ? createActionQueueFixture() : []);
-    this.retryItems.set(state === 'queue' || reviewState ? createRetryQueueFixture() : []);
+    const queueState = state === 'queue' || state === 'queue-retrying';
+    this.queueSize.set(queueState || reviewState ? 2 : 0);
+    this.pendingActions.set(queueState || reviewState ? createActionQueueFixture() : []);
+    this.retryItems.set(queueState || reviewState ? createRetryQueueFixture() : []);
     this.reviewEntries.set(state === 'review' || reviewRecoveryState ? createLegacyReviewFixture() : []);
     this.reviewArchive.set(state === 'review-archived' ? createLegacyReviewArchiveFixture() : []);
     this.deviceReview.set(state.startsWith('legacy-device-') ? {
@@ -94,7 +95,7 @@ export class DemoDashboardMemoryService {
         ? 'replay-queued'
         : 'unknown';
     this.legacyRecoveryMarkFails = state === 'review-recover-mark-failed';
-    this.syncState.update(value => ({ ...value, pendingCount: reviewState ? 1 : 0 }));
+    this.syncState.update(value => ({ ...value, pendingCount: reviewState || state === 'queue-retrying' ? 1 : 0 }));
   }
 
   reset(state: string): void {

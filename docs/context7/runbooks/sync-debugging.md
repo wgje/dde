@@ -16,6 +16,16 @@ Use this runbook when NanoFlow shows stale data, missing cloud changes, repeated
 
 ## First Principles
 
+### Manual sync that stays busy
+
+The dashboard labels the awaited stage: frozen local storage recovery, conflict handoff recovery, RetryQueue replay, ActionQueue replay, then diagnostic readback. A busy screenshot alone cannot distinguish a hung request from a large sequential batch. Preserve the queue and inspect the stage and individual last-result evidence before attributing the incident.
+
+Manual RetryQueue calls use a 10-item / 15-second slice budget, checked between operations; an explicit smaller item limit remains supported. This is not an in-flight network deadline. Automatic callers retain their existing scheduling policy. A slice ending with pending items is not remote confirmation, and archived review evidence is not a synced action. The real-component fixture `/#/dev-preview/dashboard/queue-retrying-dark` opens the waiting stage without running a replay; `queue-blocked` and `queue-blocked-result` cover a manual attempt and its explicit blocked outcome.
+
+An exact task queue-only replay that cannot complete its durable handoff must enter durable deferred settlement rather than returning a fake `retry-scheduled` result and stopping every later action. Preserve its action/operation/payload identity, retain retry count for a controlled deferral, and schedule backoff. Independent actions may continue; dependents of a deferred create remain paused. Failed local settlement still stops the pass. ActionQueue passes process at most 8 attempts / 15 seconds between operations and schedule a fenced continuation after releasing the lease; no processor is raced against a timer or allowed to keep writing after lease release. A retained first batch must not starve unseen later rows.
+
+The read-only `sync_check_protocol` probe aborts after 10 seconds and releases its shared promise. A late success cannot enable writes; transient failures retain the existing cooldown before a fresh probe. Write RPC deadlines remain unchanged: the task queue-only catch/handoff currently discards failure provenance, so a new shorter write deadline must not be introduced until durable unknown-outcome propagation and reconcile-before-replay are verified at that caller seam.
+
 Do not start by changing merge logic. Establish which layer is failing:
 
 1. local store state

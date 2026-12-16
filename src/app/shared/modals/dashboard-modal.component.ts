@@ -461,6 +461,7 @@ export class DashboardModalComponent implements OnInit {
   });
 
   readonly manualSyncResult = signal<ManualSyncResult | null>(null);
+  readonly manualSyncStage = signal<string | null>(null);
 
   async retryAll(): Promise<void> {
     if (this.isRetrying() || this.isProcessing()) return;
@@ -481,6 +482,7 @@ export class DashboardModalComponent implements OnInit {
       }
       // Retry the exact durable snapshot first; never thaw by clearing the queue.
       if (this.actionQueue.queueFrozen?.()) {
+        this.manualSyncStage.set('正在恢复本地队列…');
         const recovered = await this.actionQueue.retryFrozenStorage();
         if (!isCurrent()) return;
         if (!recovered) {
@@ -490,14 +492,18 @@ export class DashboardModalComponent implements OnInit {
       }
       // Held project decisions need their recovery controller, not a regular flush.
       if (typeof this.actionQueue.requestProjectConflictHandoffRecoveryAndWait === 'function') {
+        this.manualSyncStage.set('正在恢复冲突处理…');
         await this.actionQueue.requestProjectConflictHandoffRecoveryAndWait();
         if (!isCurrent()) return;
       }
+      this.manualSyncStage.set('正在重试未确认更改…');
       const retryResult = await this.retryQueue.processQueue(undefined, true);
       if (!isCurrent()) return;
+      this.manualSyncStage.set('正在提交本地更改…');
       const actionResult = await this.actionQueue.processQueue();
       if (!isCurrent()) return;
       this.retryQueueItems.set(this.readRetryQueueItems());
+      this.manualSyncStage.set('正在核对同步结果…');
       await this.loadQueueDiagnostics({ preserveExportedDigests: true });
       if (!isCurrent()) return;
       const observedRemaining = this.pendingCount() + this.retryQueueItems().length;
@@ -537,6 +543,7 @@ export class DashboardModalComponent implements OnInit {
         'session-expired': '登录状态已过期', empty: '当前没有待同步操作',
         'lifecycle-closed': '同步服务正在关闭', 'manual-window-closed': '同步未启动',
         'suspended-window': '浏览器正在恢复网络连接', 'processing-error': '同步处理发生异常',
+        'pass-budget': '本轮已分批处理，剩余操作在后台继续',
       };
       const explanations = [...new Set([...reasons].map(reason => labels[reason] ?? '仍有操作等待核对'))];
       const unresolved = this.conflictCount() + this.deadLetterCount() + this.legacyReviewCount();
@@ -551,6 +558,7 @@ export class DashboardModalComponent implements OnInit {
     } catch {
       if (isCurrent()) this.manualSyncResult.set({ title: '本次同步未完成', message: '操作仍保留，请查看队列明细后重试。' });
     } finally {
+      this.manualSyncStage.set(null);
       this.isRetrying.set(false);
     }
   }

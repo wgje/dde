@@ -68,6 +68,10 @@ export class DemoDashboardPreviewComponent implements AfterViewInit {
     if (!this.dashboard) return;
     this.dashboard.setActiveTab(tab);
     if (value === 'queue-blocked-result') this.dashboard.manualSyncResult.set({ title: '同步暂未推进', message: '仍有 3 项待同步。等待其他窗口释放同步权。' });
+    if (value === 'queue-retrying') {
+      this.dashboard.isRetrying.set(true);
+      this.dashboard.manualSyncStage.set('正在重试未确认更改…');
+    }
     if (tab === 'queue' && value !== 'queue') this.dashboard.showDeadLetters.set(true);
   }
 }

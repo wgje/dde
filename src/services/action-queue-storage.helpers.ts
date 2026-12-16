@@ -172,6 +172,10 @@ export function classifyQueueRetryError(error: string | QueueRetryError): QueueR
   if (isStructuredTerminalBusinessError(normalizedError)) {
     return 'business';
   }
+  if (normalizedError.details?.['deferred'] === true
+    && normalizedError.details?.['retryable'] === true) {
+    return 'deferred';
+  }
 
   if (
     isBrowserSuspensionErrorPure(normalizedError)

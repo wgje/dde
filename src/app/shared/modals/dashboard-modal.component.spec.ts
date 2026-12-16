@@ -1491,6 +1491,19 @@ describe('DashboardModalComponent conflict resolution', () => {
     }
   });
 
+  it('manual sync identifies its actual awaited stage and clears it on completion', async () => {
+    let finishRetry!: () => void;
+    retryQueueMock.processQueue.mockImplementationOnce(() => new Promise<void>(resolve => { finishRetry = resolve; }));
+    const flight = component.retryAll();
+    try {
+      expect(component.isRetrying()).toBe(true);
+      expect(component.manualSyncStage()).toBe('正在重试未确认更改…');
+      expect(actionQueueMock.processQueue).not.toHaveBeenCalled();
+    } finally { finishRetry(); await flight; }
+    expect(component.isRetrying()).toBe(false);
+    expect(component.manualSyncStage()).toBeNull();
+  });
+
   it('retryAll 应先重放 RetryQueue，再处理 ActionQueue', async () => {
     await component.retryAll();
 

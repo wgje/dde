@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
+import { TIMEOUT_CONFIG } from '../config';
 import type { Task, Connection, BlackBoxEntry, Project } from '../models';
 import {
   buildService,
@@ -11,8 +12,80 @@ import { registerSyncRpcClientMutationRpcSpecs } from './sync-rpc-client-mutatio
 
 const TEST_OPERATION_ID = '00000000-0000-4000-8000-000000000001';
 
+type DeferredRpcResponse = {
+  data: unknown;
+  error: { message: string } | null;
+};
+
+function createAbortableRpcBuilder(response: Promise<DeferredRpcResponse>) {
+  const abortSignals: AbortSignal[] = [];
+  const builder = {
+    abortSignal(signal: AbortSignal) {
+      abortSignals.push(signal);
+      return builder;
+    },
+    then(
+      resolve: (value: DeferredRpcResponse) => unknown,
+      reject: (reason: unknown) => unknown,
+    ) {
+      return response.then(resolve, reject);
+    },
+  };
+  return { builder, abortSignals };
+}
+
 describe('SyncRpcClientService', () => {
   installSyncRpcClientSpecEnv();
+
+  it('checkProtocol 超时后中止共享探测、释放等待，并忽略晚到的成功响应', async () => {
+    vi.useFakeTimers();
+    try {
+      const env = syncRpcEnv();
+      env.syncRpcEnabled = false;
+
+      let resolveLateProbe: ((value: DeferredRpcResponse) => void) | undefined;
+      const lateProbe = new Promise<DeferredRpcResponse>(resolve => {
+        resolveLateProbe = resolve;
+      });
+      const firstAttempt = createAbortableRpcBuilder(lateProbe);
+      const retryAttempt = createAbortableRpcBuilder(Promise.resolve({
+        data: { minProtocolVersion: 1 },
+        error: null,
+      }));
+      const rpc = vi.fn()
+        .mockReturnValueOnce(firstAttempt.builder)
+        .mockReturnValueOnce(retryAttempt.builder);
+      const service = buildService(rpc as never);
+
+      const first = service.checkProtocol();
+      const shared = service.checkProtocol();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(rpc).toHaveBeenCalledTimes(1);
+      expect(firstAttempt.abortSignals).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(TIMEOUT_CONFIG.STANDARD - 1);
+      expect(firstAttempt.abortSignals[0]?.aborted).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(2);
+      await expect(first).resolves.toBeNull();
+      await expect(shared).resolves.toBeNull();
+      expect(firstAttempt.abortSignals).toHaveLength(1);
+      expect(firstAttempt.abortSignals[0]?.aborted).toBe(true);
+
+      resolveLateProbe?.({ data: { minProtocolVersion: 1 }, error: null });
+      await Promise.resolve();
+      expect(service.isFeatureEnabled()).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(60_001);
+      await expect(service.checkProtocol()).resolves.toEqual({
+        minProtocolVersion: 1,
+        deploymentEpoch: 0,
+      });
+      expect(rpc).toHaveBeenCalledTimes(2);
+      expect(service.isFeatureEnabled()).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it('compares every persisted field rather than the UI task summary before confirming convergence', () => {
     const service = buildService(vi.fn());

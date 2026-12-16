@@ -30,6 +30,7 @@ import { SupabaseClientService } from './supabase-client.service';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { Database } from '../types/supabase';
 import { environment } from '../environments/environment';
+import { TIMEOUT_CONFIG } from '../config/timeout.config';
 import type { Task, Connection, BlackBoxEntry, Project, UserPreferences } from '../models';
 import type { FocusSessionRecord, RoutineCompletionMutation, RoutineTask } from '../models/parking-dock';
 import { assertSyncOperationId } from '../utils/sync-operation-id';
@@ -206,6 +207,46 @@ export interface ConnectionIdentityCapabilitySnapshot {
   floor: 1 | 2;
   v2WriteAllowed: boolean;
 }
+
+/** Protocol probes are read-only: bound the wait and abort the transport on the same deadline. */
+async function runAbortableProtocolProbe<T>(
+  timeoutMs: number,
+  execute: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  return await new Promise<T>((resolve, reject) => {
+    const controller = new AbortController();
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      const error = new Error(`sync_check_protocol timed out after ${timeoutMs}ms`);
+      error.name = 'TimeoutError';
+      controller.abort(error);
+      reject(error);
+    }, timeoutMs);
+    const settle = (complete: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      complete();
+    };
+    try {
+      Promise.resolve(execute(controller.signal)).then(
+        value => settle(() => resolve(value)),
+        error => settle(() => reject(error)),
+      );
+    } catch (error) {
+      settle(() => reject(error));
+    }
+  });
+}
+
+function throwIfProtocolProbeAborted(signal: AbortSignal): void {
+  if (!signal.aborted) return;
+  const reason: unknown = signal.reason;
+  throw reason instanceof Error ? reason : new Error('sync_check_protocol aborted', { cause: reason });
+}
+
 @Injectable({ providedIn: 'root' })
 export class SyncRpcClientService {
   private readonly logger = inject(LoggerService).category('SyncRpc');
@@ -236,6 +277,8 @@ export class SyncRpcClientService {
 
   /** 瞬时探测失败后的再探测冷却窗口（避免每次写入都探测一次）。 */
   private static readonly PROTOCOL_PROBE_RETRY_COOLDOWN_MS = 60_000;
+  /** 协议探测本地截止时间；早于全局 fetch 的最后防线。 */
+  private static readonly PROTOCOL_PROBE_TIMEOUT_MS = TIMEOUT_CONFIG.STANDARD;
 
   /** 上次拉到的服务端 protocol 信息（启动时探测一次）。 */
   private readonly serverProtocol = signal<SyncProtocolInfo | null>(null);
@@ -291,14 +334,31 @@ export class SyncRpcClientService {
     return error.code === 'PGRST202' || error.code === '42883';
   }
 
+  private async attemptProtocolProbe(signal: AbortSignal) {
+    const client = await this.supabase.clientAsync();
+    throwIfProtocolProbeAborted(signal);
+    if (client == null) return { kind: 'unavailable' as const };
+    const builder = client.rpc('sync_check_protocol' as never);
+    const abortable = builder as unknown as { abortSignal?: (attemptSignal: AbortSignal) => typeof builder };
+    if (typeof abortable.abortSignal !== 'function') {
+      throw new Error('sync_check_protocol RPC builder does not support abortSignal');
+    }
+    const response = await abortable.abortSignal(signal);
+    throwIfProtocolProbeAborted(signal);
+    return { kind: 'response' as const, response };
+  }
+
   private async checkProtocolInternal(): Promise<SyncProtocolInfo | null> {
     try {
-      const client = await this.supabase.clientAsync();
-      if (client == null) {
+      const attempt = await runAbortableProtocolProbe(
+        SyncRpcClientService.PROTOCOL_PROBE_TIMEOUT_MS,
+        signal => this.attemptProtocolProbe(signal),
+      );
+      if (attempt.kind === 'unavailable') {
         this.recordTransientProtocolProbeFailure('supabase client unavailable');
         return null;
       }
-      const { data, error } = await client.rpc('sync_check_protocol' as never);
+      const { data, error } = attempt.response;
       if (error) {
         if (this.isMissingRpcError(error)) {
           this.logger.warn(`sync_check_protocol_failed: ${error.message}`);
@@ -329,7 +389,7 @@ export class SyncRpcClientService {
       this.protocolProbeTransientFailureAtMs = null;
       return parsed;
     } catch (err) {
-      // 抛异常 = 网络/超时类瞬时失败，不缓存整个会话；冷却后允许重探。
+      // 抛异常 = 网络/超时/取消类瞬时失败，不缓存整个会话；冷却后允许重探。
       // 启动探测失败不应阻塞应用启动；返回 null 让调用方按未探测处理。
       this.recordTransientProtocolProbeFailure((err as Error)?.message ?? String(err));
       // eslint-disable-next-line no-restricted-syntax

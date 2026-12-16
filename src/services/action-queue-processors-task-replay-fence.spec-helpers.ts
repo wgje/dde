@@ -480,7 +480,7 @@ function exactTaskFailureCase(
     createFailure: ({ actionType, taskId, projectId }) =>
       buildTaskSyncRetryError(actionType, taskId, projectId),
     retryCount: 0,
-    syncState: 'syncing',
+    syncState: 'retry_scheduled',
   };
 }
 
@@ -490,7 +490,7 @@ function exactAuthFailureCase(label: string): TaskReplayProcessorFailureCase {
     source: 'thrown',
     createFailure: ({ actionType, taskId }) => buildAuthPendingRetryError(actionType, taskId),
     retryCount: 0,
-    syncState: 'syncing',
+    syncState: 'blocked_by_auth',
   };
 }
 
