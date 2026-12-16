@@ -566,6 +566,14 @@ ActionQueue 中可执行的 pending 项会在恢复前检查 `id` 和 UUID `oper
 
 自动 fallback 迁移以及单个冲突的显式解决/删除都会保留 localStorage 镜像而不物理删除；`getItem` 与 `removeItem` 无法跨上下文原子执行，删除可能误删随后写入的新值。自动迁移通过规范化完整 fingerprint/读回跳过无变化的重复写入；显式删除则写入带 `settledMirrorFingerprints` 的 acknowledged durable tombstone，IndexedDB 无法打开或提交时 fail-closed。与 settled fingerprint 匹配的旧镜像会被抑制且不会重复写，不匹配的新 raw 会重新打开为待处理冲突；完成中的 handoff 通过退役凭据保持同样边界。只有账号退出或整域清理路径会批量清除 fallback key。
 
+## 严格恢复遇到损坏记录或并发恢复时
+
+恢复前会完整检查本机主表和账号范围。坏行、不支持的物理表结构、无法确认的账号归属或未知数据库升级都会阻止替换，不会先丢掉异常记录再提示可以安全恢复。写入任务安排中途失败时，整笔主表事务会中止，保留原数据。
+
+恢复标记发生竞争时，诊断会区分本轮标记仍保留、另一轮标记原样保留、本轮已清理和状态无法确认。看到“UNKNOWN”应保留现场与导出材料，不能当成恢复成功；另一轮恢复的标记也不会被本轮失败清除。
+
+冲突解决后的原始镜像仍保留，确认记录使用固定长度摘要并兼容旧格式。容量不足时会停止结算，不能以清除证据来腾出空间。严格恢复包与用于核查的原始证据用途不同，原始证据不能直接当作可恢复工作状态导入。
+
 ## 候选状态（2026-12-15，未部署）
 
 storage 候选仍在补两个 root review 缺口，不能视为最终冻结或生产已通过。完整包对无法按 JSON 保真的值（NaN、Map、稀疏数组、超预算深度/共享结构）typed fail-closed 的开发实现已通过 root UI **115 绿**与 preview guard **322 scenarios 绿**；canonical 递归挂起（127 调用）仍是已知风险。生产仍为 PR138 commit `08427428`（Cloudflare 5 stages success），当前未部署。今日 ADB 只读 refetch 证据保存在 `D:/Tools/artemis-local/adb-direct-readback-20261215/formal-gate-raw-v5-adb-refetch-20261215.json`（10697 bytes，SHA256 `3C40F6E49F821E1D567327A81CF63225794690ED40E647823BC93BCA8A627F32`）；不记录 payload、实体 ID 或凭据。

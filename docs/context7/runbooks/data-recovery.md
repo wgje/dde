@@ -137,6 +137,26 @@ Boundaries:
 Contract: [../contracts/legacy-retry-device-evidence.md](../contracts/legacy-retry-device-evidence.md).
 ## Recovery Verification
 
+### Strict restore boundaries
+
+The IndexedDB adapter captures all five primary stores before replacing them.
+Malformed rows, unsupported key paths, unknown database upgrades and an
+unattributable owner block replacement; they are not filtered into a seemingly
+valid rollback image. Input and owner scope are detached before asynchronous
+preflight. A synchronous failure while scheduling clear/put aborts the whole
+transaction so other connections cannot observe a committed empty table.
+
+Marker acquisition failure must not remove another run's marker. Recovery
+diagnostics retain the acquisition/cleanup outcome and distinguish uncertainty
+from a successful rollback. Keep the original database and evidence exports
+when strict restore cannot establish its preconditions.
+
+Conflict settlement retains original fallback rows and records a versioned
+SHA-256 acknowledgement instead of repeating entire payloads in marker keys.
+Capacity exhaustion blocks settlement rather than deleting retained evidence.
+Older marker formats remain readable. Automatic promotion alone does not
+authorize removal of a concurrent fallback writer's data.
+
 Minimum:
 
 ```bash
