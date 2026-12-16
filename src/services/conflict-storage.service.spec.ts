@@ -724,10 +724,10 @@ describe('ConflictStorageService fallback isolation', () => {
     }));
   });
 
-  it('IDB 可用但仅 fallback 存在时 getConflict 应回退并迁移到主存', async () => {
+  it('IDB 可用但仅 fallback 存在时 getConflict 应回退并无损迁移到主存', async () => {
     const db = createFakeConflictDb();
     vi.spyOn(service as unknown as { getDb: () => Promise<IDBDatabase> }, 'getDb').mockResolvedValue(db);
-    localStorage.setItem('nanoflow.conflict.user-a.proj-fallback-only', JSON.stringify({
+    const fallbackRaw = JSON.stringify({
       projectId: 'proj-fallback-only',
       ownerUserId: 'user-a',
       localProject: { id: 'proj-fallback-only', name: 'Fallback', tasks: [], connections: [] },
@@ -735,7 +735,8 @@ describe('ConflictStorageService fallback isolation', () => {
       localVersion: 2,
       reason: 'version_mismatch',
       acknowledged: false,
-    }));
+    });
+    localStorage.setItem('nanoflow.conflict.user-a.proj-fallback-only', fallbackRaw);
 
     const conflict = await service.getConflict('proj-fallback-only');
 
@@ -743,17 +744,17 @@ describe('ConflictStorageService fallback isolation', () => {
       ownerUserId: 'user-a',
       localProject: expect.objectContaining({ name: 'Fallback' }),
     }));
-    expect(localStorage.getItem('nanoflow.conflict.user-a.proj-fallback-only')).toBeNull();
+    expect(localStorage.getItem('nanoflow.conflict.user-a.proj-fallback-only')).toBe(fallbackRaw);
     expect(await service.getConflict('proj-fallback-only')).toEqual(expect.objectContaining({
       ownerUserId: 'user-a',
       localProject: expect.objectContaining({ name: 'Fallback' }),
     }));
   });
 
-  it('IDB 可用时 getAllConflicts 应包含 fallback-only 记录并完成迁移', async () => {
+  it('IDB 可用时 getAllConflicts 应包含 fallback-only 记录并保留镜像', async () => {
     const db = createFakeConflictDb();
     vi.spyOn(service as unknown as { getDb: () => Promise<IDBDatabase> }, 'getDb').mockResolvedValue(db);
-    localStorage.setItem('nanoflow.conflict.user-a.proj-list-fallback', JSON.stringify({
+    const fallbackRaw = JSON.stringify({
       projectId: 'proj-list-fallback',
       ownerUserId: 'user-a',
       localProject: { id: 'proj-list-fallback', name: 'List Fallback', tasks: [], connections: [] },
@@ -761,7 +762,8 @@ describe('ConflictStorageService fallback isolation', () => {
       localVersion: 3,
       reason: 'version_mismatch',
       acknowledged: false,
-    }));
+    });
+    localStorage.setItem('nanoflow.conflict.user-a.proj-list-fallback', fallbackRaw);
 
     const conflicts = await service.getAllConflicts();
 
@@ -771,7 +773,7 @@ describe('ConflictStorageService fallback isolation', () => {
         ownerUserId: 'user-a',
       }),
     ]));
-    expect(localStorage.getItem('nanoflow.conflict.user-a.proj-list-fallback')).toBeNull();
+    expect(localStorage.getItem('nanoflow.conflict.user-a.proj-list-fallback')).toBe(fallbackRaw);
   });
 
   it('getAllConflicts 应合并 IndexedDB 与 fallback 中同项目的 operationConflicts', async () => {
@@ -814,10 +816,10 @@ describe('ConflictStorageService fallback isolation', () => {
     } as Parameters<ConflictStorageService['saveConflict']>[0]);
 
     await service.saveConflict(createRecord('op-indexed-list', '2026-06-26T01:00:00.000Z'));
-    localStorage.setItem(
-      'nanoflow.conflict.user-a.proj-list-source-merge',
-      JSON.stringify(createRecord('op-fallback-list', '2026-06-26T01:05:00.000Z')),
+    const fallbackRaw = JSON.stringify(
+      createRecord('op-fallback-list', '2026-06-26T01:05:00.000Z'),
     );
+    localStorage.setItem('nanoflow.conflict.user-a.proj-list-source-merge', fallbackRaw);
 
     const conflicts = await service.getAllConflicts();
     const conflict = conflicts.find(item => item.projectId === 'proj-list-source-merge') as {
@@ -828,7 +830,7 @@ describe('ConflictStorageService fallback isolation', () => {
       'op-indexed-list',
       'op-fallback-list',
     ]);
-    expect(localStorage.getItem('nanoflow.conflict.user-a.proj-list-source-merge')).toBeNull();
+    expect(localStorage.getItem('nanoflow.conflict.user-a.proj-list-source-merge')).toBe(fallbackRaw);
   });
 
   it('fallback-only deleteConflict 应只删除当前 owner 的记录', async () => {

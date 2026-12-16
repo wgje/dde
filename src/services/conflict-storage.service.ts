@@ -1,4 +1,5 @@
 import { assertConflictRecordCapacity, ConflictEvidenceCapacityError } from './conflict-storage-capacity.helpers';
+import { createConflictRecordFullFingerprint } from './conflict-evidence-export';
 import { mergeConflictStorageSources } from './conflict-storage-source-merge.helpers';
 /**
  * ConflictStorageService - 冲突数据持久化服务
@@ -120,10 +121,6 @@ class ConflictEvidenceFallbackAmbiguityError extends Error {
   }
 }
 
-interface ConflictFallbackPromotionPreimage {
-  raw: string;
-  record: ConflictRecord;
-}
 
 function isStoredConflictRecordForOwner(
   record: StoredConflictRecord | null | undefined,
@@ -565,6 +562,16 @@ export class ConflictStorageService {
     });
   }
 
+  private mergeStoredConflictCandidate(
+    current: StoredConflictRecord | null,
+    incoming: StoredConflictRecord,
+    ownerUserId: string,
+  ): StoredConflictRecord {
+    return toStoredConflictRecord(mergeConflictOperationEvidence(
+      mergeConflictRecords(current, incoming), current, incoming,
+    ), ownerUserId);
+  }
+
   private commitConflictRecord(
     db: IDBDatabase,
     scopedRecord: StoredConflictRecord,
@@ -581,9 +588,7 @@ export class ConflictStorageService {
       readRequest.onsuccess = () => {
         try {
           const current = readRequest.result as StoredConflictRecord | undefined;
-          const next = toStoredConflictRecord(mergeConflictOperationEvidence(
-            mergeConflictRecords(current, scopedRecord), current, scopedRecord,
-          ), ownerUserId);
+          const next = this.mergeStoredConflictCandidate(current ?? null, scopedRecord, ownerUserId);
           assertConflictRecordCapacity(next);
           const request = store.put(next);
           request.onsuccess = () => { requestCompleted = true; };
@@ -677,7 +682,7 @@ export class ConflictStorageService {
       if (mergedRecord && fallbackRecord) {
         await this.promoteFallbackRecordToIndexedDb(db, mergedRecord);
         // Promotion may have raced with settlement or a late fallback write.
-        // Project durable IDB state plus any fallback bytes whose CAS prevented clear.
+        // Project durable IDB state plus the retained fallback mirror.
         const ownerUserId = this.resolveLegacyConflictOwnerUserId(mergedRecord);
         mergedRecord = await this.projectPromotedConflictRecord(db, projectId, ownerUserId, mergedRecord);
       }
@@ -1258,23 +1263,17 @@ export class ConflictStorageService {
       // write between the caller's read and this task is promoted, not dropped.
       const preimage = this.readFallbackPromotionPreimage(record.projectId, ownerUserId);
       const candidate = preimage
-        ? this.mergeConflictStorageSources(record, preimage.record) ?? record
+        ? this.mergeConflictStorageSources(record, preimage) ?? record
         : record;
       const scopedRecord = toStoredConflictRecord(candidate, ownerUserId);
 
-      // A fallback read is only a candidate preimage. Use the same atomic merge
-      // as saves, and clear the mirror only after transaction.oncomplete.
-      if (!await this.commitConflictRecord(db, scopedRecord, ownerUserId)) return;
+      const current = await this.readStoredConflictRecord(db, record.projectId, ownerUserId);
+      if (current && this.isPromotionMaterialized(current, scopedRecord, ownerUserId)) return;
 
-      if (preimage) {
-        // Compare-and-clear: any byte change since the captured preimage is a
-        // late fallback write that IDB did not promote and must stay recoverable.
-        this.clearLocalStorageFallback(record.projectId, {
-          ownerUserId,
-          includeLegacyKey: ownerUserId === LEGACY_UNKNOWN_OWNER_USER_ID,
-          expectedRaw: preimage.raw,
-        });
-      }
+      // Use the same atomic merge as saves. Automatic reads deliberately retain the
+      // fallback mirror: without a shared cross-context lock, physical cleanup after
+      // this commit could delete a later fallback write. Explicit resolve/delete owns cleanup.
+      await this.commitConflictRecord(db, scopedRecord, ownerUserId);
     } catch (error) {
       this.logger.warn('迁移 fallback 冲突到 IndexedDB 失败', {
         projectId: record.projectId,
@@ -1282,6 +1281,17 @@ export class ConflictStorageService {
         error,
       });
     }
+  }
+
+  private isPromotionMaterialized(
+    current: StoredConflictRecord,
+    incoming: StoredConflictRecord,
+    ownerUserId: string,
+  ): boolean {
+    const normalizedCurrent = this.mergeStoredConflictCandidate(current, current, ownerUserId);
+    const next = this.mergeStoredConflictCandidate(current, incoming, ownerUserId);
+    return createConflictRecordFullFingerprint(normalizedCurrent)
+      === createConflictRecordFullFingerprint(next);
   }
 
   private readOwnerCheckedFallback(projectId: string, ownerUserId: string): ConflictRecord | null {
@@ -1292,13 +1302,12 @@ export class ConflictStorageService {
   private readFallbackPromotionPreimage(
     projectId: string,
     ownerUserId: string,
-  ): ConflictFallbackPromotionPreimage | null {
+  ): ConflictRecord | null {
     try {
       const raw = getConflictFallbackStorage().getItem(this.getFallbackKey(projectId, ownerUserId));
       if (raw === null) return null;
       const parsed = JSON.parse(raw) as ConflictRecord;
-      if (resolveConflictOwnerUserId(parsed) !== ownerUserId) return null;
-      return { raw, record: parsed };
+      return resolveConflictOwnerUserId(parsed) === ownerUserId ? parsed : null;
     } catch (error) {
       this.logger.debug('读取 fallback 迁移前像失败，保留原字节', { projectId, ownerUserId, error });
     }
@@ -1343,6 +1352,7 @@ export class ConflictStorageService {
     }
   }
 
+  /** Explicit cleanup only: expectedRaw is a stale-read guard, not a cross-context CAS. */
   private clearLocalStorageFallback(
     projectId: string,
     options?: { includeLegacyKey?: boolean; ownerUserId?: string; expectedRaw?: string | null }

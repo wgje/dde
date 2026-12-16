@@ -1665,6 +1665,9 @@ describe('DisasterBackupService', () => {
       acknowledged: false,
     });
     localStorage.setItem(orphanFallbackKey, orphanFallbackRaw);
+    const promoted = await conflictStorage.getConflict('project-1');
+    expect(promoted?.localProject.name).toBe('Inbox');
+    expect(localStorage.getItem(fallbackKey)).toBe(fallbackRaw);
     const getAllConflictsSpy = vi.spyOn(conflictStorage, 'getAllConflicts');
     const payload = await service.buildLocalPayload([createProject()], {
       autoBackupEnabled: true,
