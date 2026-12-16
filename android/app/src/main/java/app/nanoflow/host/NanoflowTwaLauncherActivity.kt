@@ -15,6 +15,7 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import com.google.androidbrowserhelper.trusted.LauncherActivity
 import com.google.androidbrowserhelper.trusted.SharedPreferencesTokenStore
@@ -65,6 +66,50 @@ internal fun resolveTwaLaunchPolicy(launchUri: Uri): TwaLaunchPolicy =
       sessionId = null,
     )
   }
+
+internal fun verifiedOwnerContextContinuationNonce(
+  ownerState: NanoflowWidgetOwnerIdentityState?,
+  pendingBootstrap: PendingBootstrapState?,
+  expectedNonce: String? = null,
+  nowMs: Long = System.currentTimeMillis(),
+): String? {
+  val pending = ownerState?.pending ?: return null
+  if (pending.stage != NanoflowWidgetOwnerStage.REGISTER_PENDING) return null
+  if (pending.ownerUserId == null || pending.instanceId == null) return null
+  val stored = pendingBootstrap ?: return null
+  if (stored.nonce != pending.nonce || stored.issuedAtMs != pending.issuedAtMs) return null
+  if (nowMs < pending.issuedAtMs || nowMs >= pending.expiresAtMs) return null
+  if (expectedNonce != null && expectedNonce != pending.nonce) return null
+  return pending.nonce
+}
+
+/** Reads the existing owner-attempt/nonce prefs; never creates a second continuation truth. */
+internal suspend fun resolveOwnerContextContinuationNonce(
+  context: Context,
+  appWidgetId: Int,
+  expectedNonce: String? = null,
+  nowMs: Long = System.currentTimeMillis(),
+): String? {
+  if (!NanoflowWidgetReceiver.hasInstalledWidgets(context, appWidgetId)) return null
+  val store = NanoflowWidgetStore(context)
+  val pendingBootstrap = store.readPendingBootstrap(appWidgetId) ?: return null
+  val identity = store.ensureDeviceIdentity()
+  val snapshot = context.widgetDataStore.data.first()
+  if (snapshot[ownerRecoveryStatusKey(appWidgetId)] == OWNER_RECOVERY_STATUS_REQUIRED) return null
+  val rawOwnerState = snapshot[ownerIdentityKey(appWidgetId)] ?: return null
+  val scope = NanoflowWidgetOwnerScope(
+    installationId = identity.installationId,
+    deviceId = identity.deviceId,
+    hostInstanceId = appWidgetId.toString(),
+  )
+  val ownerState = NanoflowWidgetOwnerIdentity.decode(rawOwnerState, scope) ?: return null
+  return verifiedOwnerContextContinuationNonce(
+    ownerState = ownerState,
+    pendingBootstrap = pendingBootstrap,
+    expectedNonce = expectedNonce,
+    nowMs = nowMs,
+  )
+}
 
 internal fun buildTwaLaunchTelemetryFields(
   launchUrl: Uri,
@@ -239,7 +284,32 @@ class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
         request.gateEntryId,
       )
     }
-    return NanoflowWidgetRepository(context).buildLaunchUri(
+    val repository = NanoflowWidgetRepository(context)
+    val expectedContinuationNonce = request.ownerContextContinuationNonce
+    val continuationNonce = resolveOwnerContextContinuationNonce(
+      context = context,
+      appWidgetId = request.appWidgetId,
+      expectedNonce = expectedContinuationNonce,
+    )
+    if (expectedContinuationNonce != null && continuationNonce != expectedContinuationNonce) {
+      throw IllegalStateException("Widget owner context continuation is no longer current")
+    }
+    if (continuationNonce != null) {
+      val bridgeContext = repository.buildBridgeContext(request.appWidgetId)
+      check(
+        bridgeContext.bootstrapPhase == NanoflowBootstrapContract.PHASE_REGISTER &&
+          bridgeContext.bootstrapNonce == continuationNonce,
+      ) { "Widget owner context continuation did not reuse its pending registration" }
+      val routeUrl = NanoflowWidgetStore(context).readSummary(request.appWidgetId)?.entryUrl
+      return NanoflowBootstrapContract.buildLaunchUri(
+        entrySource = NanoFlowEntrySource.TWA,
+        launchIntent = request.launchIntent,
+        bridgeContext = bridgeContext,
+        routeUrl = routeUrl,
+        gateEntryId = null,
+      )
+    }
+    return repository.buildLaunchUri(
       appWidgetId = request.appWidgetId,
       preferredEntrySource = request.entrySource,
       launchIntent = request.launchIntent,
@@ -446,6 +516,8 @@ class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
           ?: NanoFlowEntrySource.TWA,
         // Gate mutations are receiver-only; Activity extras must never carry an entry target.
         gateEntryId = null,
+        ownerContextContinuationNonce = intent?.getStringExtra(EXTRA_OWNER_CONTEXT_CONTINUATION_NONCE)
+          ?.takeIf { it.isNotBlank() },
       ).also { request ->
         cachedLaunchRequest = request
       }
@@ -468,6 +540,7 @@ class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
     val entrySource: NanoFlowEntrySource,
     val taskId: String? = null,
     val gateEntryId: String? = null,
+    val ownerContextContinuationNonce: String? = null,
   )
 
   private data class PreparedLaunch(
@@ -482,6 +555,7 @@ class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
     private const val EXTRA_LAUNCH_INTENT = "extra.LAUNCH_INTENT"
     private const val EXTRA_ENTRY_SOURCE = "extra.ENTRY_SOURCE"
     private const val EXTRA_GATE_ENTRY_ID = "extra.GATE_ENTRY_ID"
+    private const val EXTRA_OWNER_CONTEXT_CONTINUATION_NONCE = "extra.OWNER_CONTEXT_CONTINUATION_NONCE"
 
     internal var widgetLaunchUriBuilderForTest: (suspend (
       Context,
@@ -495,6 +569,17 @@ class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
 
     internal fun resetLaunchTestState() {
       widgetLaunchUriBuilderForTest = null
+    }
+
+    internal suspend fun intentForOwnerContextContinuation(
+      context: Context,
+      appWidgetId: Int,
+    ): Intent {
+      val nonce = resolveOwnerContextContinuationNonce(context, appWidgetId)
+        ?: error("Widget owner context continuation is not pending")
+      return intentForWidget(context, appWidgetId, NanoFlowLaunchIntent.OPEN_WORKSPACE).apply {
+        putExtra(EXTRA_OWNER_CONTEXT_CONTINUATION_NONCE, nonce)
+      }
     }
 
     fun intentForWidget(

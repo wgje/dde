@@ -2,6 +2,9 @@ package app.nanoflow.host
 
 import java.nio.file.Files
 import java.nio.file.Path
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.runBlocking
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -57,17 +60,29 @@ class NanoflowWidgetBootstrapActivityContractTest {
   }
 
   @Test
-  fun `accepted callback owns no repository network coroutine or timeout work`() {
+  fun `accepted callback owns no repository network or blocking work`() {
     val body = functionBody("private fun handleAcceptedBootstrap")
 
-    assertFalse(source.contains("NanoflowWidgetRepository"))
+    assertFalse(source.contains("runBlocking"))
+    assertFalse(body.contains("NanoflowWidgetRepository"))
     assertFalse(source.contains("refreshInstalledWidgets"))
     assertFalse(source.contains("refreshAllWidgets"))
-    assertFalse(source.contains("kotlinx.coroutines"))
     assertFalse(source.contains("BOOTSTRAP_INLINE_REFRESH_TIMEOUT_MS"))
     assertFalse(source.contains("10_000"))
     assertFalse(source.contains("nanoflow_widget_bootstrap_refresh_delayed_toast"))
+    assertTrue(body.contains("renderAcceptedBootstrapWidgetOnly("))
     assertTrue(body.contains("completeAcceptedBootstrap("))
+  }
+
+  @Test
+  fun `accepted bootstrap render seam is cache-only`() {
+    val body = functionBody("internal suspend fun renderAcceptedBootstrapWidgetOnly")
+
+    assertTrue(body.contains("NanoflowWidgetReceiver.renderAndApplyWidget("))
+    assertFalse(body.contains("refreshInstalledWidgets"))
+    assertFalse(body.contains("refreshAllWidgets"))
+    assertFalse(body.contains("consumeBootstrapUri"))
+    assertFalse(body.contains("runBlocking"))
   }
 
   @Test
@@ -78,10 +93,40 @@ class NanoflowWidgetBootstrapActivityContractTest {
   }
 
   @Test
-  fun `owner recovery outcome relaunches the widget flow for explicit confirmation`() {
+  fun `owner selected outcome stays unaccepted and carries the exact widget id`() = runBlocking {
+    val outcomes = Channel<NanoflowWidgetBootstrapOutcome>(Channel.UNLIMITED)
+    val coordinator = NanoflowWidgetBootstrapCoordinator<String>(
+      scope = this,
+      processingContext = EmptyCoroutineContext,
+      deliveryContext = EmptyCoroutineContext,
+      fingerprint = { it },
+      consume = { NanoflowWidgetBootstrapConsumption.ownerSelected(342) },
+    )
+    val owner = coordinator.attach { outcomes.trySend(it).getOrThrow() }
+    coordinator.submit(owner, "owner-context")
+
+    val outcome = outcomes.receive() as NanoflowWidgetBootstrapOutcome.Completed
+    assertFalse(outcome.accepted)
+    assertTrue(outcome.ownerSelected)
+    assertFalse(outcome.ownerRecoveryRequired)
+    assertEquals(342, outcome.appWidgetId)
+  }
+
+  @Test
+  fun `owner outcome resumes the durable continuation before explicit recovery`() {
     val body = functionBody("private fun handleBootstrapOutcome")
-    assertTrue(body.contains("outcome.ownerRecoveryRequired"))
+    assertTrue(body.contains("outcome.ownerSelected"))
     assertTrue(body.contains("relaunchOwnerContinuation(outcome.appWidgetId)"))
+    assertTrue(body.contains("outcome.ownerRecoveryRequired"))
+    assertTrue(body.contains("relaunchOwnerRecoveryContinuation(outcome.appWidgetId)"))
+
+    val continuation = functionBody("private fun relaunchOwnerContinuation")
+    assertTrue(continuation.contains("intentForOwnerContextContinuation("))
+    assertFalse(continuation.contains("intentForWidget("))
+
+    val recovery = functionBody("private fun relaunchOwnerRecoveryContinuation")
+    assertTrue(recovery.contains("intentForWidget("))
+    assertTrue(recovery.contains("NanoFlowLaunchIntent.OPEN_WORKSPACE"))
   }
 
   @Test
@@ -98,32 +143,37 @@ class NanoflowWidgetBootstrapActivityContractTest {
   }
 
   @Test
-  fun `accepted completion attempts scheduling home and finish in order`() {
-    assertTrue(source.contains("internal fun completeAcceptedBootstrap("))
-    val body = functionBody("internal fun completeAcceptedBootstrap")
+  fun `accepted completion renders then schedules home and finishes in order`() {
+    assertTrue(source.contains("internal suspend fun completeAcceptedBootstrap("))
+    val body = functionBody("internal suspend fun completeAcceptedBootstrap")
+    val renderIndex = body.indexOf("step = \"render-only\"")
     val periodicIndex = body.indexOf("step = \"periodic-refresh-sync\"")
     val homeIndex = body.indexOf("step = \"home-launch\"")
     val finallyIndex = body.indexOf("finally")
     val finishIndex = body.indexOf("finish()")
     val finishCatchIndex = body.indexOf("catch (error: Throwable)", finishIndex)
     val finishReportIndex = body.indexOf("runCatching { reportFailure(\"finish\", error) }", finishCatchIndex)
+    val cancelIndex = functionBody("override fun onDestroy").indexOf("bootstrapScope.cancel()")
 
-    assertTrue(periodicIndex >= 0, "periodic refresh synchronization must be attempted")
+    assertTrue(renderIndex >= 0, "the cache-only render seam must be attempted first")
+    assertTrue(periodicIndex > renderIndex, "periodic synchronization must follow render-only")
     assertTrue(homeIndex > periodicIndex, "HOME launch must follow periodic synchronization")
     assertTrue(finallyIndex > homeIndex, "finish must be owned by a final completion boundary")
     assertTrue(finishIndex > finallyIndex, "finish must run from finally")
     assertTrue(finishCatchIndex > finishIndex, "finish failure must be caught inside finally")
     assertTrue(finishReportIndex > finishCatchIndex, "finish failure reporting must not escape")
     assertTrue(body.windowed("finish()".length).count { it == "finish()" } == 1)
+    assertTrue(cancelIndex >= 0, "Activity destruction must cancel the async completion scope")
   }
 
   @Test
   fun `accepted completion isolates each step and failure reporting`() {
-    assertTrue(source.contains("private inline fun attemptBootstrapCompletionStep("))
-    val body = functionBody("private inline fun attemptBootstrapCompletionStep")
+    assertTrue(source.contains("private suspend inline fun attemptBootstrapCompletionStep("))
+    val body = functionBody("private suspend inline fun attemptBootstrapCompletionStep")
 
     assertTrue(body.contains("try"))
     assertTrue(body.contains("action()"))
+    assertTrue(body.contains("catch (cancelled: CancellationException)"))
     assertTrue(body.contains("catch (error: Throwable)"))
     assertTrue(body.contains("runCatching { reportFailure(step, error) }"))
   }
@@ -134,30 +184,38 @@ class NanoflowWidgetBootstrapActivityContractTest {
     var finishCount = 0
 
     val result = runCatching {
-      completeAcceptedBootstrap(
-        syncPeriodicRefresh = {
-          events += "periodic-refresh-sync"
-          error("periodic failed")
-        },
-        launchHome = {
-          events += "home-launch"
-          error("HOME failed")
-        },
-        finish = {
-          finishCount += 1
-          events += "finish"
-        },
-        reportFailure = { step, _ ->
-          events += "report-$step"
-          error("reporting failed")
-        },
-      )
+      runBlocking {
+        completeAcceptedBootstrap(
+          renderOnly = {
+            events += "render-only"
+            error("render failed")
+          },
+          syncPeriodicRefresh = {
+            events += "periodic-refresh-sync"
+            error("periodic failed")
+          },
+          launchHome = {
+            events += "home-launch"
+            error("HOME failed")
+          },
+          finish = {
+            finishCount += 1
+            events += "finish"
+          },
+          reportFailure = { step, _ ->
+            events += "report-$step"
+            error("reporting failed")
+          },
+        )
+      }
     }
 
     assertTrue(result.isSuccess)
     assertEquals(1, finishCount)
     assertEquals(
       listOf(
+        "render-only",
+        "report-render-only",
         "periodic-refresh-sync",
         "report-periodic-refresh-sync",
         "home-launch",
@@ -173,18 +231,21 @@ class NanoflowWidgetBootstrapActivityContractTest {
     val events = mutableListOf<String>()
 
     fun deliver(label: String) {
-      completeAcceptedBootstrap(
-        syncPeriodicRefresh = { events += "$label-periodic" },
-        launchHome = { events += "$label-home" },
-        finish = {
-          events += "$label-finish"
-          error("$label finish failed")
-        },
-        reportFailure = { step, _ ->
-          events += "$label-report-$step"
-          error("$label reporting failed")
-        },
-      )
+      runBlocking {
+        completeAcceptedBootstrap(
+          renderOnly = { events += "$label-render" },
+          syncPeriodicRefresh = { events += "$label-periodic" },
+          launchHome = { events += "$label-home" },
+          finish = {
+            events += "$label-finish"
+            error("$label finish failed")
+          },
+          reportFailure = { step, _ ->
+            events += "$label-report-$step"
+            error("$label reporting failed")
+          },
+        )
+      }
     }
 
     val first = runCatching { deliver("first") }
@@ -194,10 +255,12 @@ class NanoflowWidgetBootstrapActivityContractTest {
     assertTrue(second.isSuccess)
     assertEquals(
       listOf(
+        "first-render",
         "first-periodic",
         "first-home",
         "first-finish",
         "first-report-finish",
+        "second-render",
         "second-periodic",
         "second-home",
         "second-finish",
