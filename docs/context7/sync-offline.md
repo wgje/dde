@@ -399,3 +399,7 @@ Content identity and envelope integrity use separate digests. Import and read-ba
 
 Apply-local recovery holds an owner-scoped processing barrier while the replacement action is durably enqueued, read back, and the original conflict evidence is sealed. Queue processing resumes only after the archive seal; an online worker cannot consume the replacement before recovery verifies its identity. Failed read-back keeps the original dead letter and evidence exportable.
 恢复队列镜像合并会保留可选字段的省略形态，避免持久化读回把同一 operation 分成两条 canonical action。Focus 恢复在读回唯一替代 operation 后才封存原冲突。
+
+## Command-store recovery input and rollback boundary (2026-12-17 candidate)
+
+Metadata restore captures its backup and public replacement inputs before waiting for the metadata lock or asynchronous storage preflight. The IndexedDB adapter validates the current command-store rollback export against the fixed owner and physical database before creating a restore marker. Export-only malformed current evidence blocks replacement rather than being erased by a successful restore or stranded behind an unrestorable rollback marker. Raw evidence export remains available. Local regressions cover mutation during preflight, mutation before lock acquisition and invalid rollback evidence; these are candidate checks, not production workflow acceptance.

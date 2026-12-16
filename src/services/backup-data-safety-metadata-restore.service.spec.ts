@@ -428,6 +428,36 @@ describe('BackupDataSafetyMetadataRestoreService', () => {
     expect((await commandStore.exportOwner('user-2')).audits).toEqual([]);
   });
 
+  it('detaches metadata backup before asynchronous preflight accepts caller mutations', async () => {
+    const service = TestBed.inject(BackupDataSafetyMetadataRestoreService);
+    const backup = withOfflineCommandStore(createBackup(), {
+      schemaVersion: 1, ownerUserId: 'user-1', projections: [], commands: [],
+      audits: [], quarantine: [], conflictEvidence: [],
+    });
+    let release!: (value: IDBDatabaseInfo[]) => void;
+    const databases = vi.spyOn(indexedDB, 'databases').mockImplementationOnce(
+      () => new Promise(resolve => { release = resolve; }),
+    );
+    const pending = service.restore(backup, 'user-1');
+    await vi.waitFor(() => expect(databases).toHaveBeenCalled());
+    backup.localState!.taskTombstones = { 'project-1': { tampered: 99 } };
+    release([]);
+    await pending;
+    const tombstones = JSON.parse(localStorage.getItem('nanoflow.local-tombstones') ?? '{}');
+    expect(tombstones['project-1']).toMatchObject({ 'task-deleted': 20 });
+    expect(tombstones['project-1'].tampered).toBeUndefined();
+  });
+
+  it('detaches atomic replacement target before waiting for the metadata lock', async () => {
+    const service = TestBed.inject(BackupDataSafetyMetadataRestoreService);
+    const current = await service.readCurrent('user-1', new Set(['project-1']));
+    const target = { ...current, lastSyncTime: '2026-06-18T00:00:20.000Z' };
+    const pending = service.replaceAtomically('user-1', target, current);
+    target.lastSyncTime = '2026-06-18T00:00:50.000Z';
+    await pending;
+    expect(lastSyncTime).toBe('2026-06-18T00:00:20.000Z');
+  });
+
   it('preflights malformed embedded offline command store before creating a marker or writing local state', async () => {
     const service = TestBed.inject(BackupDataSafetyMetadataRestoreService);
     const backup = withOfflineCommandStore(createBackup(), {

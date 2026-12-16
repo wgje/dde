@@ -37,6 +37,7 @@ import {
 } from './sync/offline-command-data-safety-bridge';
 import {
   createOfflineCommandStore,
+  validateOfflineCommandStoreRestorePayload,
   type OfflineCommandStoreExport,
 } from './sync/offline-command-store';
 import type { OfflineSyncCommandEnvelope } from './sync/offline-sync-command-envelope';
@@ -393,7 +394,13 @@ async function executeDataSafetyRestore(
     return buildLocalStatePreflightFailure(plan, localStatePreflightErrors);
   }
 
-  const { rollbackSnapshot, localStateRollbackSnapshot } = await readRestoreRollbackSnapshots(db, pkg);
+  let snapshots: Awaited<ReturnType<typeof readRestoreRollbackSnapshots>>;
+  try {
+    snapshots = await readRestoreRollbackSnapshots(db, pkg);
+  } catch (error) {
+    return buildLocalStatePreflightFailure(plan, [formatRestoreError(error)]);
+  }
+  const { rollbackSnapshot, localStateRollbackSnapshot } = snapshots;
 
   let restoreMarker: DataSafetyRestoreMarker | null = null;
   let markerHeartbeat: DataSafetyRestoreMarkerHeartbeat | null = null;
@@ -473,6 +480,12 @@ async function readRestoreRollbackSnapshots(
       localMutationRecovery: pkg.localState.localMutationRecovery,
     },
   );
+  const commandStoreExport = localStateRollbackSnapshot.offlineCommandStoreExport;
+  if (commandStoreExport !== undefined) {
+    const payload = validateOfflineCommandStoreRestorePayload(commandStoreExport, pkg.ownerUserId);
+    await createOfflineCommandStore().preflightRestoreOwner(payload);
+    localStateRollbackSnapshot.offlineCommandStoreExport = payload;
+  }
   return { rollbackSnapshot, localStateRollbackSnapshot };
 }
 

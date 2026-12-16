@@ -489,6 +489,33 @@ describe('LocalBackupUIService', () => {
     expect(localStorage.getItem(sentinelKey)).toBe(originalBytes);
   });
 
+  it('keeps preview-owned backup isolated from caller mutations during confirmation', async () => {
+    const indexedDb = new IDBFactory();
+    vi.stubGlobal('indexedDB', indexedDb);
+    const backupData = createCommandStoreBackup({
+      schemaVersion: 1, ownerUserId: 'user-1', projections: [], commands: [],
+      audits: [], quarantine: [], conflictEvidence: [],
+    }, true);
+    await prepareRestorePreview(backupData, createExportDataForRestore());
+    let release!: (value: IDBDatabaseInfo[]) => void;
+    const databases = vi.spyOn(indexedDb, 'databases').mockImplementationOnce(
+      () => new Promise(resolve => { release = resolve; }),
+    );
+    const pending = TestBed.inject(LocalBackupUIService).confirmRestore([]);
+    await vi.waitFor(() => expect(databases).toHaveBeenCalled());
+    backupData.localState!.attachmentRestoreHoldRegistry = { ownerUserId: 'foreign-owner' };
+    release([]);
+    await pending;
+    expect(attachmentRestoreHoldRegistryMock.importEvidence).toHaveBeenCalledWith(
+      expect.objectContaining({ ownerUserId: 'user-1' }), 'user-1',
+    );
+    expect(restoreTransactionMock.prepare).toHaveBeenCalledWith(expect.objectContaining({
+      blackBoxBackup: expect.objectContaining({ localState: expect.objectContaining({
+        attachmentRestoreHoldRegistry: expect.objectContaining({ ownerUserId: 'user-1' }),
+      }) }),
+    }));
+  });
+
   it('rejects a physical cross-owner command-store collision before hold evidence or transaction preparation', async () => {
     const indexedDb = new IDBFactory();
     vi.stubGlobal('indexedDB', indexedDb);

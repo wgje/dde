@@ -437,6 +437,27 @@ describe('data-safety IndexedDB adapter', () => {
     expect(extractOfflineCommandStoreExportForRestore(pkg)).toBeNull();
   });
 
+  it('rejects an unrestorable command-store rollback snapshot before creating a marker', async () => {
+    await putStoreValue(db, DB_CONFIG.stores.projects, project);
+    const pkg = await exportMinimalDataSafetyPackage(db);
+    const rawRecord = {
+      key: 'user-1:command:corrupt-op', ownerUserId: 'user-1', operationId: 'corrupt-op',
+      entityType: 'task', entityId: 'task-1', command: { type: 'task.update' },
+      status: 'corrupt-status', createdAt: '2026-06-16T00:00:00.000Z',
+      updatedAt: '2026-06-16T00:00:00.000Z', schemaVersion: 1,
+    };
+    await putRawOfflineCommandRecord(rawRecord);
+    const transaction = vi.spyOn(db, 'transaction');
+    const result = await restoreDataSafetyPackageToIndexedDb(db, pkg);
+    expect(result.success).toBe(false);
+    expect(result.errors.join(' ')).toMatch(/offline command store.*schema mismatch/i);
+    expect(transaction.mock.calls.some(([, mode]) => mode === 'readwrite')).toBe(false);
+    expect(localStorage.getItem(DATA_SAFETY_RESTORE_MARKER_STORAGE_KEY_PREFIX + '.user-1')).toBeNull();
+    const exported = await createOfflineCommandStore().exportOwner('user-1');
+    expect(exported.commands).toEqual([rawRecord]);
+    await expect(getAllStoreValues<Project>(db, DB_CONFIG.stores.projects)).resolves.toEqual([project]);
+  });
+
   it('preflights malformed embedded command-store records before marker, IndexedDB, or local-state writes', async () => {
     await putStoreValue(db, DB_CONFIG.stores.projects, project);
     const pkg = await exportMinimalDataSafetyPackage(db);

@@ -109,6 +109,7 @@ export class BackupDataSafetyMetadataRestoreService implements DataSafetyMetadat
   private readonly offlineCommandStore = createOfflineCommandStore();
 
   async preview(backup: BackupData, ownerUserId: string): Promise<DataSafetyMetadataRestorePlan> {
+    backup = structuredClone(backup);
     return withBackupMetadataRestoreLock(() => this.previewUnlocked(backup, ownerUserId));
   }
 
@@ -125,6 +126,8 @@ export class BackupDataSafetyMetadataRestoreService implements DataSafetyMetadat
     backup: BackupData,
     ownerUserId: string,
   ): Promise<DataSafetyMetadataRestoreCounts> {
+    // Capture before entering the lock: both lock acquisition and preflight yield.
+    backup = structuredClone(backup);
     return withBackupMetadataRestoreLock(async () => {
       await this.preflightBackupOfflineCommandStore(backup, ownerUserId);
       return restoreDataSafetyMetadataFromBackup(
@@ -190,6 +193,8 @@ export class BackupDataSafetyMetadataRestoreService implements DataSafetyMetadat
     rollbackState: DataSafetyMetadataRestoreState,
     checkpoint: BackupMetadataRestoreCheckpoint = NOOP_RESTORE_CHECKPOINT,
   ): Promise<void> {
+    target = structuredClone(target);
+    rollbackState = structuredClone(rollbackState);
     return withBackupMetadataRestoreLock(() => (
       this.replaceAtomicallyUnlocked(ownerUserId, target, rollbackState, checkpoint)
     ));
