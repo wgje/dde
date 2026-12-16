@@ -179,12 +179,45 @@ describe('strict append-only dead-letter recovery transaction', () => {
       if ('destroy' in injector && typeof injector.destroy === 'function') injector.destroy();
     }
   });
-  it('does not compact duplicate existing failure evidence during an append', async () => {
+  it('preserves duplicate existing failure evidence while appending an unrelated recovery', async () => {
+    const { service, append } = fixture(); const owner = crypto.randomUUID(); const original = item(); const incoming = item();
+    const raw = [original, structuredClone(original)];
+    await overwrite({ id: service.getDeadLetterBackupRecordId(owner), ownerUserId: owner, deadLetters: raw, savedAt: 'raw-duplicate-evidence' });
+    expect(await append([incoming], owner)).toEqual([...raw, incoming]);
+    expect(await service.restoreDeadLetters(owner)).toEqual([...raw, incoming]);
+  });
+  it('fails closed when incoming evidence collides with duplicate existing recovery', async () => {
     const { service, append } = fixture(); const owner = crypto.randomUUID(); const original = item();
     const raw = [original, { ...original, reason: 'second failure evidence' }];
     expect(await service.backupDeadLetters(raw, owner)).toBe(true);
-    expect(await append([item()], owner)).toBeNull();
+    expect(await append([structuredClone(original)], owner)).toBeNull();
     expect(await service.restoreDeadLetters(owner)).toEqual(raw);
+  });
+  it('settles an unrelated terminal action when the durable dead-letter record already has duplicates', async () => {
+    const owner = crypto.randomUUID(); const original = item(); const pending = item().action; const freeze = vi.fn();
+    const raw = [original, structuredClone(original)];
+    const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const injector = Injector.create({ providers: [QueueBackupService, ActionQueueOwnerStorageService,
+      { provide: LoggerService, useValue: { category: () => logger } }, { provide: AuthService, useValue: { currentUserId: () => owner } },
+      { provide: ToastService, useValue: { info: vi.fn(), warning: vi.fn() } }] });
+    const backup = injector.get(QueueBackupService); const owners = injector.get(ActionQueueOwnerStorageService);
+    const runtime = { pendingActions: () => [], freezeQueueWrites: freeze, triggerStorageFailureEscapeMode: vi.fn() } as unknown as ActionQueueOwnerStorageRuntime;
+    const error = { message: 'identity mismatch', details: { reason: 'operation_id_payload_mismatch' } };
+    try {
+      expect(await backup.backupQueue([pending], owner)).toBe(true);
+      await overwrite({ id: backup.getDeadLetterBackupRecordId(owner), ownerUserId: owner, deadLetters: raw, savedAt: 'raw-duplicate-evidence' });
+      await expect(owners.settleFailedActionForOwner(owner, pending, error, runtime)).resolves.toBe('dead-letter');
+      expect(freeze).not.toHaveBeenCalled();
+      expect(await backup.restoreQueue(owner)).toEqual([]);
+      const recovery = await backup.restoreDeadLetters(owner);
+      expect(recovery).toHaveLength(3);
+      expect(recovery?.slice(0, 2)).toEqual(raw);
+      expect(recovery?.[2]?.action.operationId).toBe(pending.operationId);
+    } finally {
+      localStorage.removeItem(`${LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY}.${owner}`);
+      localStorage.removeItem(`${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.${owner}`);
+      if ('destroy' in injector && typeof injector.destroy === 'function') injector.destroy();
+    }
   });
   it('captures the original incoming bytes before asynchronous database opening', async () => {
     const { service, append } = fixture(); const owner = crypto.randomUUID(); const original = item();
