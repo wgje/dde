@@ -44,7 +44,8 @@ import { registerDisasterBackupLocalStateSpecs } from './disaster-backup-local-s
 import { registerDisasterBackupReconciliationIdbSpecs } from './disaster-backup-reconciliation-idb.spec-helpers';
 import { registerDisasterBackupOwnerScopeSpecs } from './disaster-backup-owner-scope.spec-helpers';
 import { registerDisasterBackupOwnerRestoreSpecs } from './disaster-backup-owner-restore.spec-helpers';
-import { createProjectConflictRecordFingerprint } from './conflict-storage.helpers';
+import { createProjectConflictRecordFingerprint, type ConflictRecord } from './conflict-storage.helpers';
+import { createLegacySettledConflictMirrorFingerprint } from './conflict-storage-source-merge.helpers';
 import { RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE } from './retry-queue-raw-evidence';
 import { RetryQueueService } from '../core-bridge';
 import {
@@ -1734,6 +1735,63 @@ describe('DisasterBackupService', () => {
     expect(afterDeleteEvidence).toEqual(expect.arrayContaining([
       expect.objectContaining({ projectId: 'project-1' }),
     ]));
+
+    const legacyMarker = createLegacySettledConflictMirrorFingerprint(
+      JSON.parse(fallbackRaw) as ConflictRecord,
+    );
+    const conflictDb = await (conflictStorage as unknown as {
+      getDb(): Promise<IDBDatabase>;
+    }).getDb();
+    await new Promise<void>((resolve, reject) => {
+      const transaction = conflictDb.transaction('conflicts', 'readwrite');
+      const store = transaction.objectStore('conflicts');
+      const request = store.get('user-1::project-1');
+      request.onsuccess = () => {
+        const tombstone = request.result as Record<string, unknown> | null;
+        if (!tombstone) {
+          reject(new Error('expected a settled tombstone before legacy compatibility check'));
+          transaction.abort();
+          return;
+        }
+        store.put({ ...tombstone, settledMirrorFingerprints: [legacyMarker] });
+      };
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error ?? new Error('legacy tombstone write failed'));
+      transaction.onabort = () => reject(transaction.error ?? new Error('legacy tombstone write aborted'));
+    });
+
+    const afterLegacyPayload = await service.buildLocalPayload([createProject()], {
+      autoBackupEnabled: true,
+      autoBackupIntervalMs: 900000,
+    });
+    expect(afterLegacyPayload.localState?.conflicts).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        projectId: 'project-1',
+        acknowledged: true,
+        settledMirrorFingerprints: [legacyMarker],
+      }),
+    ]));
+    const afterLegacyEvidence = (afterLegacyPayload.localState as {
+      conflictStorageEvidence?: Array<{
+        projectId: string;
+        indexedDb: Record<string, unknown> | null;
+        fallback: Record<string, unknown> | null;
+      }>;
+    } | undefined)?.conflictStorageEvidence;
+    expect(afterLegacyEvidence).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        projectId: 'project-1',
+        indexedDb: expect.objectContaining({
+          acknowledged: true,
+          settledMirrorFingerprints: [legacyMarker],
+        }),
+        fallback: expect.objectContaining({
+          acknowledged: false,
+          localProject: expect.objectContaining({ name: 'Fallback Mirror' }),
+        }),
+      }),
+    ]));
+    expect(localStorage.getItem(fallbackKey)).toBe(fallbackRaw);
   });
 
   registerDisasterBackupLocalStateSpecs({

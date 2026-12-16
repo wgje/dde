@@ -1,3 +1,4 @@
+import { sha256HexSync } from '../utils/sha256-sync';
 import { createConflictRecordFullFingerprint } from './conflict-evidence-export';
 import {
   mergeConflictOperationEvidence,
@@ -7,23 +8,50 @@ import {
   type ConflictRecord,
 } from './conflict-storage.helpers';
 
-/** Fingerprint of a source mirror normalized for an explicitly settled tombstone. */
-export function createSettledConflictMirrorFingerprint(record: ConflictRecord): string {
+const SETTLED_CONFLICT_MIRROR_FINGERPRINT_PREFIX = 'conflict-mirror-v1:sha256:';
+
+function normalizeSettledConflictMirrorRecord(record: ConflictRecord): ConflictRecord {
   const normalized = JSON.parse(JSON.stringify(record)) as Record<string, unknown>;
   delete normalized['scopedId'];
   delete normalized['settledMirrorFingerprints'];
   normalized['ownerUserId'] = resolveConflictOwnerUserId(record);
   normalized['acknowledged'] = true;
   normalized['remoteSnapshotFresh'] = record.remoteSnapshotFresh === true;
-  return createConflictRecordFullFingerprint(normalized as unknown as ConflictRecord);
+  return normalized as unknown as ConflictRecord;
+}
+
+/** Full canonical JSON used by tombstones created before versioned digest markers. */
+export function createLegacySettledConflictMirrorFingerprint(record: ConflictRecord): string {
+  return createConflictRecordFullFingerprint(normalizeSettledConflictMirrorRecord(record));
+}
+
+function createSettledConflictMirrorFingerprintPair(
+  record: ConflictRecord,
+): { current: string; legacy: string } {
+  const legacy = createLegacySettledConflictMirrorFingerprint(record);
+  return {
+    current: `${SETTLED_CONFLICT_MIRROR_FINGERPRINT_PREFIX}${sha256HexSync(legacy)}`,
+    legacy,
+  };
+}
+
+/** Fixed-size versioned fingerprint of a source mirror normalized for a settled tombstone. */
+export function createSettledConflictMirrorFingerprint(record: ConflictRecord): string {
+  return createSettledConflictMirrorFingerprintPair(record).current;
 }
 
 function settledMirrorMatches(settledRecord: ConflictRecord, candidate: ConflictRecord): boolean {
   try {
-    const candidateFingerprint = createSettledConflictMirrorFingerprint(candidate);
-    return (Array.isArray(settledRecord.settledMirrorFingerprints)
-        && settledRecord.settledMirrorFingerprints.includes(candidateFingerprint))
-      || createSettledConflictMirrorFingerprint(settledRecord) === candidateFingerprint;
+    const candidateFingerprints = createSettledConflictMirrorFingerprintPair(candidate);
+    const recordedFingerprints = settledRecord.settledMirrorFingerprints;
+    if (Array.isArray(recordedFingerprints)
+      && (recordedFingerprints.includes(candidateFingerprints.current)
+        || recordedFingerprints.includes(candidateFingerprints.legacy))) {
+      return true;
+    }
+    const settledFingerprints = createSettledConflictMirrorFingerprintPair(settledRecord);
+    return settledFingerprints.current === candidateFingerprints.current
+      || settledFingerprints.legacy === candidateFingerprints.legacy;
   } catch {
     return false;
   }

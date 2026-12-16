@@ -7,8 +7,9 @@ import { AuthService } from './auth.service';
 import { LoggerService } from './logger.service';
 import {
   ConflictStorageService, createProjectConflictRecordFingerprint,
-  type ConflictRecord, type OperationConflictRecord,
+  toStoredConflictRecord, type ConflictRecord, type OperationConflictRecord,
 } from './conflict-storage.service';
+import { createLegacySettledConflictMirrorFingerprint } from './conflict-storage-source-merge.helpers';
 
 const owner = 'late-evidence-test-owner';
 const projectId = 'late-evidence-test-project';
@@ -36,7 +37,10 @@ describe('durable handoff with late evidence (real IndexedDB)', () => {
     localStorage.clear();
     const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
     injector = Injector.create({ providers: [ConflictStorageService,
-      { provide: AuthService, useValue: { currentUserId: () => owner } },
+      { provide: AuthService, useValue: {
+        currentUserId: () => owner,
+        captureAuthIdentityFence: () => 'late-evidence-fence',
+      } },
       { provide: LoggerService, useValue: { category: () => logger } },
     ] });
     service = injector.get(ConflictStorageService);
@@ -55,6 +59,27 @@ describe('durable handoff with late evidence (real IndexedDB)', () => {
     expect(await service.persistProjectConflictLocalHandoffRequirement({ ...identity,
       conflictRecord: original })).toEqual({ status: 'committed' });
     return { original, identity };
+  }
+  async function readRawStoredConflict(): Promise<ConflictRecord | null> {
+    const db = await (service as unknown as { getDb(): Promise<IDBDatabase> }).getDb();
+    return new Promise<ConflictRecord | null>((resolve, reject) => {
+      const transaction = db.transaction('conflicts', 'readonly');
+      const request = transaction.objectStore('conflicts').get(`${owner}::${projectId}`);
+      request.onsuccess = () => resolve((request.result as ConflictRecord | null) ?? null);
+      request.onerror = () => reject(request.error);
+      transaction.onerror = () => reject(transaction.error);
+      transaction.onabort = () => reject(transaction.error);
+    });
+  }
+  async function writeRawStoredConflict(record: ConflictRecord): Promise<void> {
+    const db = await (service as unknown as { getDb(): Promise<IDBDatabase> }).getDb();
+    await new Promise<void>((resolve, reject) => {
+      const transaction = db.transaction('conflicts', 'readwrite');
+      transaction.objectStore('conflicts').put(toStoredConflictRecord(record, owner));
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error);
+      transaction.onabort = () => reject(transaction.error);
+    });
   }
   it('can recover the original durable decision after a later saveConflict', async () => {
     const { original, identity } = await beginDecision();
@@ -427,6 +452,100 @@ describe('durable handoff with late evidence (real IndexedDB)', () => {
     const current = (await service.getConflict(projectId))!;
     expect(current.deferredConflictSnapshots).toHaveLength(1);
     expect(current.deferredConflictSnapshots?.[0].conflictedAt).toBe('2026-12-03T00:01:20.000Z');
+  });
+  it('writes fixed-size settled markers without copying a near-capacity project body', async () => {
+    const skeleton = conflict('');
+    const skeletonBytes = new TextEncoder().encode(JSON.stringify(skeleton)).byteLength;
+    const targetBytes = MAX_CONFLICT_RECORD_BYTES - 2048;
+    const large = {
+      ...skeleton,
+      localProject: {
+        ...skeleton.localProject,
+        name: 'L'.repeat(targetBytes - skeletonBytes),
+      },
+    };
+    expect(new TextEncoder().encode(JSON.stringify(large)).byteLength).toBe(targetBytes);
+    expect(await service.saveConflict(large)).toBe(true);
+    expect(await service.deleteConflict(projectId, owner)).toBe(true);
+
+    const settled = await service.getConflict(projectId, { includeResolved: true });
+    const markers = settled?.settledMirrorFingerprints ?? [];
+    expect(settled?.acknowledged).toBe(true);
+    expect(markers.length).toBeGreaterThan(0);
+    for (const marker of markers) {
+      expect(marker).toMatch(/^conflict-mirror-v1:sha256:[0-9a-f]{64}$/);
+      expect(marker).not.toContain('L'.repeat(64));
+    }
+  });
+  it('adds distinct fixed-size markers for multiple conflict source generations', async () => {
+    const first = conflict('A'.repeat(256 * 1024));
+    const second = {
+      ...conflict('B'.repeat(256 * 1024)),
+      localVersion: 2,
+      conflictedAt: '2026-12-03T00:05:00.000Z',
+    };
+    expect(await service.saveConflict(first)).toBe(true);
+    const fallbackKey = `nanoflow.conflict.${owner}.${projectId}`;
+    const fallbackRaw = JSON.stringify(second);
+    localStorage.setItem(fallbackKey, fallbackRaw);
+
+    expect(await service.deleteConflict(projectId, owner)).toBe(true);
+    const settled = await service.getConflict(projectId, { includeResolved: true });
+    const markers = settled?.settledMirrorFingerprints ?? [];
+    expect(markers.length).toBeGreaterThanOrEqual(2);
+    expect(new Set(markers).size).toBe(markers.length);
+    expect(JSON.stringify(markers).length).toBeLessThan(1024);
+    expect(JSON.stringify(markers)).not.toContain('A'.repeat(64));
+    expect(JSON.stringify(markers)).not.toContain('B'.repeat(64));
+    expect(localStorage.getItem(fallbackKey)).toBe(fallbackRaw);
+  });
+  it('preserves legacy canonical markers and fallback bytes while suppressing identical mirrors', async () => {
+    const original = conflict('Legacy settled evidence');
+    const legacyMarker = createLegacySettledConflictMirrorFingerprint(original);
+    await writeRawStoredConflict({
+      ...original,
+      acknowledged: true,
+      settledMirrorFingerprints: [legacyMarker],
+    });
+    const fallbackKey = `nanoflow.conflict.${owner}.${projectId}`;
+    const fallbackRaw = JSON.stringify({ ...original, acknowledged: false });
+    localStorage.setItem(fallbackKey, fallbackRaw);
+    const target = service as unknown as {
+      commitConflictRecord(
+        db: IDBDatabase,
+        scopedRecord: ConflictRecord & { scopedId: string },
+        ownerUserId: string,
+      ): Promise<boolean>;
+    };
+    const commitSpy = vi.spyOn(target, 'commitConflictRecord');
+
+    try {
+      expect(await service.getConflict(projectId)).toBeNull();
+      expect(await service.getAllConflicts()).toEqual([]);
+      const resolved = await service.getConflict(projectId, { includeResolved: true });
+      expect(resolved?.acknowledged).toBe(true);
+      expect(resolved?.settledMirrorFingerprints).toEqual([legacyMarker]);
+      expect(localStorage.getItem(fallbackKey)).toBe(fallbackRaw);
+
+      const exported = await service.readConflictEvidenceForExport(projectId, {
+        ownerUserId: owner,
+        authFence: 'late-evidence-fence',
+      });
+      expect(exported.status).toBe('captured');
+      if (exported.status !== 'captured') throw new Error('expected captured conflict evidence');
+      expect(exported.indexedDb?.settledMirrorFingerprints).toEqual([legacyMarker]);
+      expect(exported.fallback).toEqual(JSON.parse(fallbackRaw));
+      expect(commitSpy).not.toHaveBeenCalled();
+
+      expect(await service.deleteConflict(projectId, owner)).toBe(true);
+      const rewritten = await readRawStoredConflict();
+      expect(rewritten?.settledMirrorFingerprints).toContain(legacyMarker);
+      expect(rewritten?.settledMirrorFingerprints?.some(marker =>
+        /^conflict-mirror-v1:sha256:[0-9a-f]{64}$/.test(marker))).toBe(true);
+      expect(localStorage.getItem(fallbackKey)).toBe(fallbackRaw);
+    } finally {
+      commitSpy.mockRestore();
+    }
   });
   it('exports acknowledged retirement evidence and reopens genuinely new conflicts', async () => {
     const { identity } = await beginDecision();

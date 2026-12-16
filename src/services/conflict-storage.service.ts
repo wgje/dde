@@ -1105,6 +1105,7 @@ export class ConflictStorageService {
               ownerUserId: ownerUserIdForTombstone,
               sources: [record, fallbackRecord],
             });
+            assertConflictRecordCapacity(tombstone);
             const putRequest = store.put(tombstone);
             putRequest.onsuccess = () => { outcome = true; };
             putRequest.onerror = () => finish(false);
