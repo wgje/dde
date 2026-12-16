@@ -403,6 +403,29 @@ describe('Cloudflare migration artifact contracts', () => {
     expect(pkg.scripts['build:strict:clean']).toContain('node scripts/run-ng.cjs build --stats-json');
   });
 
+  it('keeps widget-bootstrap Angular specs in the deploy gate without widening minimal lanes', () => {
+    const pkg = JSON.parse(read('package.json')) as { scripts: Record<string, string> };
+    const deployWorkflow = read('.github/workflows/deploy-cloudflare-pages.yml');
+    const testJobStep = extractWorkflowStep(deployWorkflow, 'Run contracts and local matrix');
+
+    expect(pkg.scripts['test:widget-bootstrap']).toBe(
+      'vitest run --config vitest.config.mts src/widget-bootstrap'
+    );
+    expect(pkg.scripts['test:run:deploy']).toBe(
+      'npm run test:contracts && npm run test:widget-bootstrap && node scripts/run-test-matrix.cjs --mode=local --max-procs=auto --lane=lane_node_minimal,lane_browser_minimal --quarantine=scripts/test-quarantine.json --lpt --exclude-codegraph'
+    );
+    expect(pkg.scripts['test:run']).not.toContain('test:widget-bootstrap');
+    expect(testJobStep).toContain('run: npm run test:run:deploy');
+
+    for (const spec of [
+      'widget-bootstrap-entry.spec.ts',
+      'widget-bootstrap-protocol.client.spec.ts',
+      'widget-bootstrap-runtime.spec.ts',
+    ]) {
+      expect(fs.existsSync(path.join(root, 'src/widget-bootstrap', spec))).toBe(true);
+    }
+  });
+
   it('runs the canonical origin gate before resource hints and cleans stale SW caches once', () => {
     const indexHtml = read('index.html');
     const gateIndex = indexHtml.indexOf('id="canonical-origin-gate"');
