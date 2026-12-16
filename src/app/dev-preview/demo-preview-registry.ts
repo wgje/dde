@@ -319,6 +319,8 @@ export const DEMO_PREVIEW_SCENARIOS: readonly DemoPreviewScenario[] = [
   {"widget":"dashboard","state":"conflicts-dark","title":"冲突中心 · 暗色","steps":"实际组件跟随项目暗色主题，选择后应用保留未确认冲突。"},
   {"widget":"dashboard","state":"conflicts-empty-dark","title":"冲突中心 · 暗色空态","steps":"无冲突但仍有待同步队列，不执行同步。"},
   {"widget":"dashboard","state":"conflicts-empty-light","title":"冲突中心 · 浅色空态","steps":"无冲突但仍有待同步队列，不执行同步。"},
+  {"widget":"dashboard","state":"conflicts-aligned","title":"同步冲突 · 内容已一致","steps":"真实组件；任务内容一致但保留历史操作证据，确认仅作用于内存桩。"},
+  {"widget":"dashboard","state":"conflicts-aligned-result","title":"同步冲突 · 一致确认结果","steps":"直接打开结果态；未执行云端同步，原冲突与操作证据仍保留。"},
   {"widget":"dashboard","state":"conflicts-design","title":"同步冲突 · 浅色","steps":"真实组件；浅色项目主题，两项虚拟任务，仅操作内存选择。"},
   {"widget":"dashboard","state":"conflicts-design-result","title":"同步冲突 · 结果","steps":"真实组件结果态；云端未执行同步，冲突仍保留，不自动点击或写入。"},
   {"widget":"dashboard","state":"conflicts-design-dark","title":"同步冲突 · 暗色","steps":"真实组件跟随暗色项目主题，两项虚拟任务，仅操作内存选择。"},

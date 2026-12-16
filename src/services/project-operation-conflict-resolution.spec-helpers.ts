@@ -22,6 +22,7 @@ export function registerProjectOperationConflictResolutionSpecs(
   let mockProjectState: ProjectOperationConflictResolutionSpecContext['mockProjectState'];
   let mockSyncCoordinator: ProjectOperationConflictResolutionSpecContext['mockSyncCoordinator'];
   let mockUserSession: ProjectOperationConflictResolutionSpecContext['mockUserSession'];
+  let mockAuth: ProjectOperationConflictResolutionSpecContext['mockAuth'];
   let mockConflictStorage: ProjectOperationConflictResolutionSpecContext['mockConflictStorage'];
   let mockProjectConflictDirectSync: ProjectOperationConflictResolutionSpecContext['mockProjectConflictDirectSync'];
   let mockActionQueue: ProjectOperationConflictResolutionSpecContext['mockActionQueue'];
@@ -35,6 +36,7 @@ export function registerProjectOperationConflictResolutionSpecs(
     mockProjectState = context.mockProjectState;
     mockSyncCoordinator = context.mockSyncCoordinator;
     mockUserSession = context.mockUserSession;
+    mockAuth = context.mockAuth;
     mockConflictStorage = context.mockConflictStorage;
     mockProjectConflictDirectSync = context.mockProjectConflictDirectSync;
     mockActionQueue = context.mockActionQueue;
@@ -488,6 +490,153 @@ export function registerProjectOperationConflictResolutionSpecs(
       expect(await durable.read()).toMatchObject({ acknowledged: true });
       expect((await durable.read())?.localHandoff).toBeUndefined();
     });
+    it('0 差异冲突在重新读取云端并证明内容一致后，通过耐久远端选择归档且保留操作证据', async () => {
+      const projectId = 'proj-confirm-aligned';
+      const now = '2026-03-30T00:00:00.000Z';
+      const localTask: Task = {
+        id: 'task-aligned', title: '已完成对齐', content: '本地与云端一致的内容',
+        stage: 1, parentId: null, order: 0, rank: 0, status: 'active', x: 0, y: 0,
+        createdDate: now, updatedAt: now, displayId: '1',
+      };
+      const remoteTask: Task = {
+        ...localTask, updatedAt: '2026-03-30T00:10:00.000Z', structureRevision: '7',
+      };
+      const attemptedLocal: Task = { ...localTask, content: '更早的失败尝试' };
+      const localProject = createProject({
+        id: projectId, name: 'Aligned Project', version: 2, updatedAt: now, tasks: [localTask],
+      });
+      const remoteProject = createProject({
+        id: projectId, name: 'Aligned Project', version: 5,
+        updatedAt: '2026-03-30T00:10:00.000Z', tasks: [remoteTask],
+      });
+      const initial = {
+        projectId, ownerUserId: 'user-1', localProject, remoteProject,
+        remoteSnapshotFresh: false, conflictedAt: now, localVersion: 2, remoteVersion: 5,
+        reason: 'version_mismatch' as const, acknowledged: false,
+        operationConflicts: [{
+          actionId: 'action-aligned', actionType: 'task:update' as const,
+          entityType: 'task' as const, entityId: localTask.id, projectId,
+          operationId: 'operation-aligned', localEntity: attemptedLocal, remoteEntity: remoteTask,
+          message: '远端任务更新较新', conflictedAt: now, reason: 'remote-newer' as const,
+          details: {
+            currentStoreNewer: true, localSnapshotSource: 'current-store',
+            currentLocalEntity: localTask,
+          },
+        }],
+      };
+      mockUserSession.currentUserId.mockReturnValue('user-1');
+      mockUserSession.getCurrentSessionGeneration.mockReturnValue(1);
+      mockUserSession.isSessionContextCurrent.mockReturnValue(true);
+      mockAuth.currentUserId.mockReturnValue('user-1');
+      mockAuth.captureAuthIdentityFence.mockReturnValue('auth-fence-user-1');
+      mockProjectState.getProjectWithCurrentData.mockReturnValue(localProject);
+      mockProjectState.getProject.mockReturnValue(localProject);
+      mockProjectState.getProjectsWithCurrentData.mockReturnValue([localProject]);
+      mockSyncCoordinator.conflictData.mockReturnValue(null);
+      mockSyncCoordinator.loadSingleProjectFromCloud.mockResolvedValueOnce(remoteProject);
+      const durable = await installRemoteSettlementStorage(
+        { mockConflictStorage, mockActionQueue }, initial,
+      );
+
+      const resolved = await service.confirmAlignedConflict(projectId, {
+        expectedResolutionFingerprint: captureConflictResolutionFingerprint(initial, 'user-1'),
+      });
+
+      expect(resolved).toBe(true);
+      expect(mockSyncCoordinator.loadSingleProjectFromCloud).toHaveBeenCalledWith(projectId);
+      expect(mockSyncCoordinator.resolveConflict).not.toHaveBeenCalled();
+      expect(mockProjectConflictDirectSync.executeDurably).not.toHaveBeenCalled();
+      expect(await durable.read()).toMatchObject({
+        acknowledged: true,
+        historicalOperationConflicts: [expect.objectContaining({ operationId: 'operation-aligned' })],
+      });
+      expect((await durable.read())?.localHandoff).toBeUndefined();
+    });
+
+    it('最新云端项目信息或任务仍有实质差异时拒绝一致归档并保留原冲突', async () => {
+      const projectId = 'proj-confirm-aligned-reject';
+      const now = '2026-03-30T00:00:00.000Z';
+      const localTask: Task = {
+        id: 'task-different', title: '本地任务', content: '本地内容', stage: 1, parentId: null,
+        order: 0, rank: 0, status: 'active', x: 0, y: 0, createdDate: now, updatedAt: now, displayId: '1',
+      };
+      const localProject = createProject({ id: projectId, name: 'Project', version: 2, tasks: [localTask] });
+      const staleRemote = createProject({ id: projectId, name: 'Project', version: 3, tasks: [localTask] });
+      const changedRemote = createProject({
+        id: projectId, name: 'Project', version: 4,
+        tasks: [{ ...localTask, content: '点击前云端已变化', updatedAt: '2026-03-30T00:20:00.000Z' }],
+      });
+      const initial = {
+        projectId, ownerUserId: 'user-1', localProject, remoteProject: staleRemote,
+        remoteSnapshotFresh: true, conflictedAt: now, localVersion: 2, remoteVersion: 3,
+        reason: 'version_mismatch' as const, acknowledged: false,
+      };
+      mockUserSession.currentUserId.mockReturnValue('user-1');
+      mockUserSession.getCurrentSessionGeneration.mockReturnValue(1);
+      mockUserSession.isSessionContextCurrent.mockReturnValue(true);
+      mockAuth.currentUserId.mockReturnValue('user-1');
+      mockAuth.captureAuthIdentityFence.mockReturnValue('auth-fence-user-1');
+      mockProjectState.getProjectWithCurrentData.mockReturnValue(localProject);
+      mockProjectState.getProject.mockReturnValue(localProject);
+      mockProjectState.getProjectsWithCurrentData.mockReturnValue([localProject]);
+      mockSyncCoordinator.conflictData.mockReturnValue({
+        projectId, local: localProject, remote: staleRemote,
+        remoteSnapshotFresh: true, conflictedAt: now,
+      });
+      mockSyncCoordinator.loadSingleProjectFromCloud.mockResolvedValueOnce(changedRemote);
+      const durable = await installRemoteSettlementStorage(
+        { mockConflictStorage, mockActionQueue }, initial,
+      );
+
+      const resolved = await service.confirmAlignedConflict(projectId, {
+        expectedResolutionFingerprint: captureConflictResolutionFingerprint(initial, 'user-1'),
+      });
+
+      expect(resolved).toBe(false);
+      expect(mockSyncCoordinator.loadSingleProjectFromCloud).toHaveBeenCalledWith(projectId);
+      expect(mockProjectConflictDirectSync.executeDurably).not.toHaveBeenCalled();
+      expect(await durable.read()).toMatchObject({ acknowledged: false });
+      expect((await durable.read())?.localHandoff).toBeUndefined();
+    });
+
+    it.each(['action', 'retry'] as const)(
+      '仍存在待同步项目 %s 时拒绝一致归档，保留原冲突和队列', async pendingKind => {
+        const projectId = `proj-confirm-aligned-pending-${pendingKind}`;
+        const now = '2026-03-30T00:00:00.000Z';
+        const localProject = createProject({ id: projectId, name: 'Aligned', version: 2 });
+        const remoteProject = createProject({ id: projectId, name: 'Aligned', version: 4 });
+        const initial = {
+          projectId, ownerUserId: 'user-1', localProject, remoteProject,
+          remoteSnapshotFresh: false, conflictedAt: now, localVersion: 2, remoteVersion: 4,
+          reason: 'version_mismatch' as const, acknowledged: false,
+        };
+        mockUserSession.currentUserId.mockReturnValue('user-1');
+        mockUserSession.getCurrentSessionGeneration.mockReturnValue(1);
+        mockUserSession.isSessionContextCurrent.mockReturnValue(true);
+        mockAuth.currentUserId.mockReturnValue('user-1');
+        mockAuth.captureAuthIdentityFence.mockReturnValue('auth-fence-user-1');
+        mockProjectState.getProjectWithCurrentData.mockReturnValue(localProject);
+        mockProjectState.getProject.mockReturnValue(localProject);
+        mockProjectState.getProjectsWithCurrentData.mockReturnValue([localProject]);
+        mockSyncCoordinator.conflictData.mockReturnValue(null);
+        mockSyncCoordinator.loadSingleProjectFromCloud.mockResolvedValueOnce(remoteProject);
+        const durable = await installRemoteSettlementStorage(
+          { mockConflictStorage, mockActionQueue }, initial,
+        );
+        if (pendingKind === 'action') {
+          mockActionQueue.getPendingActionsForProject.mockReturnValue([{ id: 'pending-action' }]);
+        } else {
+          mockRetryQueue.hasProjectRetryForOwner.mockReturnValue(true);
+        }
+
+        const resolved = await service.confirmAlignedConflict(projectId);
+
+        expect(resolved).toBe(false);
+        expect(mockProjectConflictDirectSync.executeDurably).not.toHaveBeenCalled();
+        expect(await durable.read()).toMatchObject({ acknowledged: false });
+        expect((await durable.read())?.localHandoff).toBeUndefined();
+    });
+
     it('cleanup 前若冲突已被更新版本替换，不应删除新的 stored 或 active conflict', async () => {
       const localProject = createProject({ id: 'proj-remote-refresh-guard', name: 'Local Reload Guard' });
       const refreshedRemote = createProject({ id: 'proj-remote-refresh-guard', name: 'Remote Reloaded Guard', version: 5 });

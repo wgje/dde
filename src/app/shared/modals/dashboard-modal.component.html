@@ -733,7 +733,12 @@
     </div>
     @if (activeTab() === 'conflicts' && conflictItems().length === 1) {
       @let conflict = conflictItems()[0];
-      @if (!conflict.hasStoredDecision && !conflict.isOrphan && !conflict.mergeFailure && conflict.remoteTombstoneTaskIds.length === 0) {
+      @if (canConfirmAlignedResolution(conflict)) {
+        <footer class="conflict-fixed-footer" data-testid="conflict-aligned-summary">
+          <div class="conflict-selection-summary" aria-live="polite">本地与云端内容一致</div>
+          <button type="button" data-testid="conflict-confirm-aligned" (click)="confirmAlignedResolution(conflict)" [disabled]="conflict.isResolving" class="conflict-apply">{{ conflict.isResolving ? '正在确认一致…' : '确认一致并归档' }}</button>
+        </footer>
+      } @else if (!conflict.hasStoredDecision && !conflict.isOrphan && !conflict.mergeFailure && conflict.remoteTombstoneTaskIds.length === 0) {
         <footer class="conflict-fixed-footer" data-testid="conflict-selection-summary">
           <div class="conflict-selection-summary" aria-live="polite">已选择 <strong>{{ selectedConflictChoiceCount(conflict) }} / {{ conflictChoiceCount(conflict) }}</strong></div>
           <button type="button" data-testid="conflict-apply-selective" (click)="applySelectiveResolution(conflict)" [disabled]="!canApplySelectiveResolution(conflict)" class="conflict-apply">{{ conflict.isResolving ? '正在提交…' : '应用选择' }}</button>

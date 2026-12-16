@@ -219,8 +219,13 @@ describe('DashboardModalComponent conflict resolution', () => {
   const projectOpsMock = {
     resolveConflict: vi.fn().mockResolvedValue(true),
     resolveConflictWithPlan: vi.fn().mockResolvedValue(true),
+    confirmAlignedConflict: vi.fn().mockResolvedValue(true),
     readConflictResolutionFailure: vi.fn((): unknown => null),
     doesConflictFailureMatchStoredConflict: vi.fn(() => true),
+  };
+
+  const projectStoreMock = {
+    getProject: vi.fn((): ReturnType<typeof createConflictRecord>['localProject'] | undefined => undefined),
   };
 
   const userSessionMock = {
@@ -290,6 +295,10 @@ describe('DashboardModalComponent conflict resolution', () => {
     projectOpsMock.resolveConflict.mockResolvedValue(true);
     projectOpsMock.resolveConflictWithPlan.mockReset();
     projectOpsMock.resolveConflictWithPlan.mockResolvedValue(true);
+    projectOpsMock.confirmAlignedConflict.mockReset();
+    projectOpsMock.confirmAlignedConflict.mockResolvedValue(true);
+    projectStoreMock.getProject.mockReset();
+    projectStoreMock.getProject.mockReturnValue(undefined);
     projectOpsMock.readConflictResolutionFailure.mockReset();
     projectOpsMock.readConflictResolutionFailure.mockReturnValue(null);
     projectStateMock.getProjectWithCurrentData.mockReset();
@@ -313,7 +322,7 @@ describe('DashboardModalComponent conflict resolution', () => {
         { provide: SyncCoordinatorService, useValue: syncCoordinatorMock },
         { provide: LoggerService, useValue: loggerMock },
         { provide: ConflictAutoResolverService, useClass: ConflictAutoResolverService, deps: [LoggerService] },
-        { provide: ProjectStore, useValue: { getProject: vi.fn(() => undefined) } },
+        { provide: ProjectStore, useValue: projectStoreMock },
         { provide: ProjectStateService, useValue: projectStateMock },
         { provide: DisasterBackupService, useValue: disasterBackupMock },
         { provide: UserSessionService, useValue: userSessionMock },
@@ -479,6 +488,123 @@ describe('DashboardModalComponent conflict resolution', () => {
       localSummary: 'Current Store version',
       attemptedLocalSummary: 'Attempted queue payload',
     });
+  });
+
+  it('在仅同步元数据和历史操作证据不同时，为 0 差异冲突提供显式一致确认', async () => {
+    const base = createConflictRecord(true);
+    const projectId = 'proj-aligned';
+    const localTask = {
+      ...createTask('task-1', '已对齐任务', '2026-03-30T00:05:00.000Z'),
+      content: '本地与远端一致的内容',
+    };
+    const remoteTask = {
+      ...localTask,
+      updatedAt: '2026-03-30T00:10:00.000Z',
+      structureRevision: '7',
+    };
+    const attemptedLocal = { ...localTask, content: '更早的尝试写入内容' };
+    const localProject = {
+      ...base.localProject,
+      id: projectId,
+      name: 'Aligned Project',
+      tasks: [localTask],
+      version: 2,
+    };
+    const remoteProject = {
+      ...base.remoteProject!,
+      id: projectId,
+      name: 'Aligned Project',
+      tasks: [remoteTask],
+      version: 3,
+      updatedAt: '2026-03-30T00:10:00.000Z',
+    };
+    const record: ConflictRecord = {
+      ...base,
+      projectId,
+      localProject,
+      remoteProject,
+      remoteSnapshotFresh: true,
+      operationConflicts: [{
+        actionId: 'action-aligned',
+        actionType: 'task:update',
+        entityType: 'task',
+        entityId: localTask.id,
+        projectId,
+        operationId: 'operation-aligned',
+        localEntity: attemptedLocal,
+        remoteEntity: remoteTask,
+        message: '远端任务更新较新',
+        details: {
+          currentStoreNewer: true,
+          localSnapshotSource: 'current-store',
+          currentLocalEntity: localTask,
+        },
+        conflictedAt: base.conflictedAt,
+        reason: 'remote-newer',
+      }],
+    };
+    conflictStorageMock.getAllConflicts
+      .mockResolvedValueOnce([record])
+      .mockResolvedValueOnce([]);
+    projectStoreMock.getProject.mockReturnValue(localProject);
+
+    await component.loadConflicts();
+
+    const conflict = component.conflictItems()[0];
+    expect(conflict.alignedProjectContent).toBe(true);
+    expect(component.taskDifferenceCount(conflict)).toBe(0);
+    expect(component.canConfirmAlignedResolution(conflict)).toBe(true);
+    expect(component.canApplySelectiveResolution(conflict)).toBe(false);
+
+    await component.confirmAlignedResolution(conflict);
+
+    expect(projectOpsMock.confirmAlignedConflict).toHaveBeenCalledWith(projectId, {
+      expectedResolutionFingerprint: conflict.resolutionFingerprint,
+    });
+    expect(toastMock.success).toHaveBeenCalledWith(
+      '已确认一致并归档',
+      '原冲突与操作证据仍可导出。',
+    );
+  });
+
+  it('项目元数据不同时即使任务 0 差异也不得走一致确认捷径', async () => {
+    const base = createConflictRecord(true);
+    const task = createTask('task-1', '相同任务', '2026-03-30T00:05:00.000Z');
+    const projectId = 'proj-metadata-diff';
+    const localProject = { ...base.localProject, id: projectId, name: 'Local Project', tasks: [task] };
+    const remoteProject = { ...base.remoteProject!, id: projectId, name: 'Remote Project', tasks: [task] };
+    conflictStorageMock.getAllConflicts.mockResolvedValueOnce([{
+      ...base, projectId, localProject, remoteProject, remoteSnapshotFresh: true,
+    }]);
+    projectStoreMock.getProject.mockReturnValue(localProject);
+
+    await component.loadConflicts();
+
+    const conflict = component.conflictItems()[0];
+    expect(component.taskDifferenceCount(conflict)).toBe(0);
+    expect(conflict.alignedProjectContent).toBe(false);
+    expect(component.canConfirmAlignedResolution(conflict)).toBe(false);
+  });
+
+  it('仍有待删除意图时不得把 0 差异冲突按其一致归档', async () => {
+    const base = createConflictRecord(true);
+    const task = createTask('task-1', '相同任务', '2026-03-30T00:05:00.000Z');
+    const projectId = 'proj-pending-delete';
+    const localProject = { ...base.localProject, id: projectId, name: 'Aligned', tasks: [task] };
+    const remoteProject = { ...base.remoteProject!, id: projectId, name: 'Aligned', tasks: [task] };
+    conflictStorageMock.getAllConflicts.mockResolvedValueOnce([{
+      ...base, projectId, localProject, remoteProject, remoteSnapshotFresh: true,
+      pendingTaskDeleteIds: [task.id],
+    }]);
+    projectStoreMock.getProject.mockReturnValue(localProject);
+
+    await component.loadConflicts();
+
+    const conflict = component.conflictItems()[0];
+    expect(component.taskDifferenceCount(conflict)).toBe(0);
+    expect(conflict.alignedProjectContent).toBe(false);
+    expect(conflict.hasPendingTaskDeletes).toBe(true);
+    expect(component.canConfirmAlignedResolution(conflict)).toBe(false);
   });
 
   it('loadConflicts 应把 task 操作级冲突证据映射到任务差异数据源', async () => {

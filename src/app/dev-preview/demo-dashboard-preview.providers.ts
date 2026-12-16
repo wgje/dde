@@ -119,10 +119,12 @@ export class DemoDashboardMemoryService {
     this.rejectDismiss = state === 'dismiss-failed';
     this.conflictReadUnavailable = state === 'conflicts-unavailable';
     const strictBlocked = state === 'conflicts-strict-v1-blocked';
-    this.conflict = strictBlocked || ['decision-pending', 'decision-ready', 'conflicts', 'conflicts-design', 'conflicts-design-result', 'conflicts-preview-unconfirmed', 'conflicts-unavailable', 'conflicts-stale-snapshot', 'resolution', 'resolution-stale'].includes(state)
+    this.conflict = strictBlocked || state.startsWith('conflicts-aligned')
+      || ['decision-pending', 'decision-ready', 'conflicts', 'conflicts-design', 'conflicts-design-result', 'conflicts-preview-unconfirmed', 'conflicts-unavailable', 'conflicts-stale-snapshot', 'resolution', 'resolution-stale'].includes(state)
       ? (strictBlocked ? createStrictV1ConflictFixture() : createConflictFixture())
       : state === 'conflicts-tombstone' ? createRemoteTombstoneConflictFixture() : null;
     if (state.startsWith('conflicts-design') && this.conflict) this.conflict = createDesignConflictFixture(this.conflict);
+    if (state.startsWith('conflicts-aligned') && this.conflict) this.conflict = createAlignedConflictFixture(this.conflict);
     if (state === 'conflicts-preview-unconfirmed') {
       this.message.set('预览结果：云端未执行同步，冲突仍保留。');
     }
@@ -443,6 +445,10 @@ export class DemoDashboardMemoryService {
     // fixture intact so a UI preview can never claim a real conflict was settled.
     return false;
   }
+  async confirmAlignedConflict(_projectId: string): Promise<boolean> {
+    // Parity confirmation is also memory-only and never claims remote settlement.
+    return false;
+  }
   async resolveRemoteTombstoneConflict(_input: { projectId: string; taskIds: readonly string[] }): Promise<boolean> {
     // Narrow capability exists, but the preview has no authoritative settlement.
     return false;
@@ -660,6 +666,27 @@ function createDesignConflictFixture(record: ConflictRecord): ConflictRecord {
       { ...second, content: '完成同步恢复并补充回归验证。' },
     ] },
     fieldConflicts: [], operationConflicts: [],
+  };
+}
+
+function createAlignedConflictFixture(record: ConflictRecord): ConflictRecord {
+  const now = new Date().toISOString();
+  const local: Task = {
+    ...record.localProject.tasks[0], title: '真实账号同步验收 1217', content: '本地与云端内容已经一致',
+  };
+  const remote: Task = { ...local, updatedAt: now, structureRevision: '7' };
+  const attemptedLocal: Task = { ...local, title: '更早的失败写入任务', content: '更早的失败写入内容' };
+  const localProject = { ...record.localProject, name: '同步对账示例', description: '', tasks: [local], connections: [] };
+  const nextVersion = (localProject.version ?? 0) + 3;
+  return {
+    ...record, localProject,
+    remoteProject: { ...record.remoteProject!, name: localProject.name, description: '', version: nextVersion, updatedAt: now, tasks: [remote], connections: [] },
+    remoteSnapshotFresh: true, conflictedAt: now, localVersion: localProject.version ?? 0, remoteVersion: nextVersion,
+    operationConflicts: [{ actionId: 'preview-aligned-action', actionType: 'task:update', entityType: 'task', entityId: local.id,
+      projectId: record.projectId, operationId: 'preview-aligned-operation', localEntity: attemptedLocal, remoteEntity: remote,
+      code: 'TASK_REMOTE_NEWER', message: '远端任务更新较新；双方内容现已一致', conflictedAt: now, reason: 'remote-newer',
+      details: { currentStoreNewer: true, localSnapshotSource: 'current-store', currentLocalEntity: local } }],
+    fieldConflicts: [], conflictedFields: [],
   };
 }
 
