@@ -48,10 +48,10 @@ import {
   verifyImportChecksum,
 } from './import-checksum.helpers';
 import {
-  IMPORT_DATA_VERSION_LIMITS,
   validateImportDataStructure,
   validateImportVersion,
 } from './import-data-validation.helpers';
+import { IMPORT_DATA_VERSION_LIMITS } from './import-version.constants';
 
 // ============================================
 // 导入配置

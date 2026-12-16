@@ -19,7 +19,7 @@ import {
   RETRY_QUEUE_REMOVAL_FENCE_STORAGE_KEY,
   RETRY_QUEUE_REMOVAL_FENCE_STORAGE_KEY_PREFIX,
   type RetryQueuePersistedRemovalFenceRecord,
-} from '../core-bridge';
+} from '../utils/retry-queue-removal-fence';
 
 export { resolveRetryQueueRowOwner, type RetryQueueRowOwnerKind };
 
