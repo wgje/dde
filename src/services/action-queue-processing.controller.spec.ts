@@ -27,6 +27,7 @@ interface HarnessOptions {
   processing?: boolean;
   writeGuardBlocked?: boolean;
   deferQueueProcessing?: boolean;
+  recoveryBarrier?: boolean;
   leaseRequired?: boolean;
   leaseUnavailable?: boolean;
   leaseMemoryOnly?: boolean;
@@ -73,6 +74,7 @@ function createHarness(options: HarnessOptions = {}): {
     storage: {
       isOnline: options.online ?? true,
       shouldDeferQueueProcessing: () => options.deferQueueProcessing ?? false,
+      isRecoveryProcessingDeferred: () => options.recoveryBarrier ?? false,
       requestQueueProcessing: vi.fn(),
       handleRetryDurably: vi.fn(async () => 'retry'),
       moveToDeadLetter: vi.fn(),
@@ -163,6 +165,7 @@ describe('ActionQueueProcessingController trace boundary', () => {
     ['queue-frozen', { queueFrozen: true }],
     ['write-guard-blocked', { writeGuardBlocked: true }],
     ['defer-queue-processing', { deferQueueProcessing: true }],
+    ['recovery-barrier', { recoveryBarrier: true }],
     ['lease-retry-later', { leaseRequired: true, leaseUnavailable: true }],
     ['lease-unavailable', { leaseRequired: false, leaseUnavailable: true }],
   ] as const)('records processing_early_return for %s', async (reason, options) => {
@@ -179,6 +182,24 @@ describe('ActionQueueProcessingController trace boundary', () => {
       event: 'action_queue.processing_early_return',
       data: { reason },
     });
+  });
+
+  it('re-checks the recovery barrier after lease acquisition and releases the lease without consuming', async () => {
+    const harness = createHarness({ withProcessor: true });
+    harness.deps.pendingActions.set([harness.action]);
+    const deferred = vi.spyOn(harness.deps.storage, 'isRecoveryProcessingDeferred')
+      .mockReturnValueOnce(false)
+      .mockReturnValue(true);
+
+    const result = await harness.controller.processQueue();
+
+    expect(result).toMatchObject({
+      processed: 0, failed: 0, movedToDeadLetter: 0, earlyReturnReason: 'recovery-barrier',
+    });
+    expect(harness.releaseLease).toHaveBeenCalledOnce();
+    expect(harness.processor).not.toHaveBeenCalled();
+    expect(harness.deps.pendingActions()).toEqual([harness.action]);
+    expect(deferred).toHaveBeenCalledTimes(2);
   });
 
   it('records processing_begun, processor reach and final success counts', async () => {

@@ -495,6 +495,7 @@ describe('DisasterBackupService', () => {
   });
 
   it('retains frozen queue replay evidence when a storage retry remains blocked', async () => {
+    // Companion coverage for owner scoped queue persistence used by recovery barriers.
     resetActionQueueServiceMocks();
     const destroyRef = createMockDestroyRef();
     const injector = createActionQueueServiceTestInjector(signal<string | null>('user-1'), destroyRef.destroyRef);

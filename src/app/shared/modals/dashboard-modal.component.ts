@@ -542,7 +542,8 @@ export class DashboardModalComponent implements OnInit {
       const labels: Record<string, string> = {
         'already-processing': '另一轮同步正在处理', offline: '网络已断开',
         'queue-frozen': '本地队列保存失败', 'write-guard-blocked': '写入保护尚未解除',
-        'defer-queue-processing': '正在恢复本地队列', 'lease-retry-later': '等待其他窗口释放同步权',
+        'defer-queue-processing': '正在恢复本地队列', 'recovery-barrier': '正在完成冲突恢复',
+        'lease-retry-later': '等待其他窗口释放同步权',
         'lease-unavailable': '暂时无法取得同步权', held: '保留操作正在等待冲突交接',
         paused: '前置操作尚未完成', backoff: '等待重试时间或远端对账',
         'missing-processor': '同步模块尚未就绪', 'processor-unavailable': '同步模块尚未就绪',

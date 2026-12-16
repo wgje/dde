@@ -43,7 +43,11 @@ export interface ActionQueueDurableEnqueueControllerOptions {
 export class ActionQueueDurableEnqueueController {
   constructor(private readonly options: ActionQueueDurableEnqueueControllerOptions) {}
 
-  async enqueueDurably(action: EnqueueParams, removeRetrySourceOnSuccess: boolean): Promise<string> {
+  async enqueueDurably(
+    action: EnqueueParams,
+    removeRetrySourceOnSuccess: boolean,
+    deferProcessing = false,
+  ): Promise<string> {
     const ownerUserId = this.options.getCurrentOwnerUserId();
     this.options.warnIfQueueFrozen(action);
 
@@ -86,6 +90,7 @@ export class ActionQueueDurableEnqueueController {
       queuedAction,
       mutation,
       removeRetrySourceOnSuccess && !persistedAction?.retryQueueSupersessions?.length,
+      deferProcessing,
     );
 
     return mutation.resolvedActionId;
@@ -126,6 +131,7 @@ export class ActionQueueDurableEnqueueController {
     queuedAction: QueuedAction,
     mutation: EnqueueMutationResult,
     removeRetrySourceOnSuccess: boolean,
+    deferProcessing: boolean,
   ): void {
     this.options.runEnqueueSideEffects({
       action,
@@ -134,7 +140,7 @@ export class ActionQueueDurableEnqueueController {
       removeRetrySourceOnSuccess,
     });
 
-    if (this.options.isOnline()) {
+    if (!deferProcessing && this.options.isOnline()) {
       this.options.scheduleProcessQueue();
     }
   }

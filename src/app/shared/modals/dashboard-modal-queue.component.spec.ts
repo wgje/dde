@@ -187,13 +187,15 @@ describe('DashboardModalComponent real queue template', () => {
     expect(fixture.nativeElement.textContent).not.toContain('NaN');
   });
 
-  it('retained Focus shows explanation and disables destructive/retry controls', () => {
+  it('retained Focus exposes explicit recovery choices instead of destructive generic controls', () => {
     deadLetters.set([failedItem('focus-1', true)]); render();
-    expect(fixture.nativeElement.textContent).toContain('本地快照已保留');
-    expect(button('重试').disabled).toBe(true);
-    expect(button('忽略').disabled).toBe(true);
+    expect(fixture.nativeElement.textContent).toContain('应用本地会新建 operation');
+    expect(fixture.nativeElement.querySelector('[data-testid="focus-keep-remote"]')).toBeTruthy();
+    expect(fixture.nativeElement.querySelector('[data-testid="focus-apply-local"]')).toBeTruthy();
+    expect(fixture.nativeElement.querySelector('[data-testid="dead-letter-retry"]')).toBeNull();
+    expect(fixture.nativeElement.querySelector('[data-testid="dead-letter-dismiss"]')).toBeNull();
     expect(button('全部清空').disabled).toBe(true);
-    button('重试').click(); button('忽略').click(); button('全部清空').click();
+    button('全部清空').click();
     expect(queue.retryDeadLetter).not.toHaveBeenCalled();
     expect(queue.dismissDeadLetter).not.toHaveBeenCalled();
     expect(queue.clearDeadLetterQueue).not.toHaveBeenCalled();
@@ -213,9 +215,10 @@ describe('DashboardModalComponent real queue template', () => {
   it('mixed queue protects retained Focus from clear-all but ordinary per-item actions remain usable', () => {
     deadLetters.set([failedItem('focus-1', true), failedItem('normal-1')]); render();
     expect(button('全部清空').disabled).toBe(true);
-    const retries = buttons().filter(item => item.textContent?.trim() === '重试');
-    const ignores = buttons().filter(item => item.textContent?.trim() === '忽略');
-    retries[1].click(); ignores[1].click();
+    expect(fixture.nativeElement.querySelectorAll('[data-testid="focus-keep-remote"]')).toHaveLength(1);
+    expect(fixture.nativeElement.querySelectorAll('[data-testid="dead-letter-retry"]')).toHaveLength(1);
+    expect(fixture.nativeElement.querySelectorAll('[data-testid="dead-letter-dismiss"]')).toHaveLength(1);
+    button('重试').click(); button('忽略').click();
     expect(queue.retryDeadLetter).toHaveBeenCalledWith('normal-1', deadLetters().find(item => item.action.id === 'normal-1'));
     expect(queue.dismissDeadLetter).toHaveBeenCalledWith('normal-1', deadLetters().find(item => item.action.id === 'normal-1'));
     fixture.componentInstance.clearAllDeadLetters(); expect(queue.clearDeadLetterQueue).not.toHaveBeenCalled();
@@ -326,7 +329,9 @@ describe('DashboardModalComponent real queue template', () => {
     expect(bar).toBeTruthy();
     expect(bar.classList.contains('bg-amber-50')).toBe(false);
     expect(bar.textContent).toContain('操作 0 · 重试 1');
-    expect(fixture.nativeElement.querySelector('.queue-action-button')).toBeTruthy();
+    const action = fixture.nativeElement.querySelector('.queue-action-button') as HTMLButtonElement;
+    expect(action).toBeTruthy();
+    expect(parseFloat(getComputedStyle(action).minHeight)).toBeCloseTo(36, 0);
   });
 
   it('surfaces a retry-queue/sync-state count mismatch instead of treating it as synced', async () => {

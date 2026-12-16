@@ -3,6 +3,7 @@ import type { QueuedAction } from './action-queue.types';
 
 export type ActionQueueBlockReason =
   | 'already-processing'
+  | 'recovery-barrier'
   | 'offline'
   | 'queue-frozen'
   | 'write-guard-blocked'

@@ -99,6 +99,11 @@ export class ActionQueueProcessingController {
     const manualTrigger = options.trigger === 'manual' || pendingManualMatches;
     if (!pendingManualMatches) this.pendingManualView = null;
     pushStartupTrace('action_queue.processing_invoked');
+    if (this.deps.storage.isRecoveryProcessingDeferred(ownerUserId)) {
+      this.debug('ActionQueue processQueue early return', { reason: 'recovery-barrier' });
+      pushStartupTrace('action_queue.processing_early_return', { reason: 'recovery-barrier' });
+      return this.emptyResult('recovery-barrier');
+    }
     if (this.deps.isProcessing() || this.leaseAcquisitionInFlight) {
       if (manualTrigger) this.pendingManualView = { ownerUserId, generation };
       this.rerunRequested = true;
@@ -150,6 +155,12 @@ export class ActionQueueProcessingController {
     const syncWriterLeaseHandle = leaseIsRequired
       ? leaseResult
       : { ...leaseResult, mode: 'memory-only' as const };
+    if (this.deps.storage.isRecoveryProcessingDeferred(ownerUserId)) {
+      await this.releaseSyncWriterLease(syncWriterLeaseHandle);
+      this.debug('ActionQueue processQueue early return', { reason: 'recovery-barrier' });
+      pushStartupTrace('action_queue.processing_early_return', { reason: 'recovery-barrier' });
+      return this.emptyResult('recovery-barrier');
+    }
     const pendingManualAfterLease = this.pendingManualView?.ownerUserId === ownerUserId
       && this.pendingManualView.generation === generation;
 

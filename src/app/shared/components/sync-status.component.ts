@@ -76,9 +76,9 @@ import type { DeadLetterItem, QueuedAction } from '../../../services/action-queu
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
-      font-size: 0.875rem;
-      line-height: 1.25rem;
-      font-weight: 600;
+      font-size: 0.8125rem;
+      line-height: 1.125rem;
+      font-weight: 500;
     }
     .sidebar-summary-chevron {
       width: 0.875rem;

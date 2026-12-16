@@ -23,7 +23,11 @@ describe('real feedback safe fixtures',()=>{
     expect(parseFloat(style.height)).toBeCloseTo(44, 0);
     expect(style.borderTopWidth).toBe('0px');
     expect(['transparent', 'rgba(0, 0, 0, 0)']).toContain(style.backgroundColor);
-    expect(summary!.textContent).toContain('3 项待核对');expect(f.nativeElement.querySelector('[data-testid=sync-status-export-safety-package-legacy-review]')).toBeNull();f.destroy();});
+    expect(summary!.textContent).toContain('3 项待核对');
+    const label = summary!.querySelector('.sidebar-summary-label') as HTMLElement;
+    expect(parseFloat(getComputedStyle(label).fontSize)).toBeCloseTo(13, 0);
+    expect(getComputedStyle(label).fontWeight).toBe('500');
+    expect(f.nativeElement.querySelector('[data-testid=sync-status-export-safety-package-legacy-review]')).toBeNull();f.destroy();});
  it('embedded review fixture has the same safety export as the full panel',async()=>{const f=await render('sync-review-embedded');expect(f.nativeElement.textContent).toContain('3 项待核对');expect(f.nativeElement.textContent).not.toContain('已保存到云端');expect(f.nativeElement.querySelector('[data-testid=sync-status-export-safety-package-legacy-review]')).toBeTruthy();f.destroy();});
  it('real install button only executes the memory prompt',async()=>{const f=await render('pwa');const network=vi.spyOn(globalThis,'fetch');const button=Array.from(f.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>).find(b=>b.textContent?.includes('安装应用'));expect(button).toBeTruthy();button!.click();await f.whenStable();f.detectChanges();expect(f.componentInstance.memory.promptVisible()).toBe(false);expect(network).not.toHaveBeenCalled();f.destroy();});
  it('real parking action updates only the memory reminder result',async()=>{const f=await render('parking-reminder');const button=Array.from(f.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>).find(b=>b.textContent?.includes('切换到此任务'));expect(button).toBeTruthy();button!.click();await Promise.resolve();await Promise.resolve();f.detectChanges();expect(f.componentInstance.memory.result()).toContain('虚拟任务');f.destroy();});
