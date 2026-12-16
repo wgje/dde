@@ -159,9 +159,9 @@ export async function prepareLocalBackupUiRestoreTransaction(
   input: PrepareLocalBackupUiRestoreTransactionInput,
   dependencies: LocalBackupUiRestoreTransactionDependencies,
 ): Promise<PreparedLocalBackupUiRestoreTransaction> {
+  // Validate and journal the same detached input even while storage inspection awaits.
+  input = structuredClone(input);
   await preflightOfflineCommandStoreFromBackup(input.blackBoxBackup, input.ownerUserId);
-  input = { ...input, blackBoxBackup: structuredClone(input.blackBoxBackup),
-    restoredActionQueueItems: structuredClone([...input.restoredActionQueueItems]) };
   const archives = await preflightFocusArchiveActionQueue(input.ownerUserId,
     input.blackBoxBackup?.localState?.focusConflictArchives, input.restoredActionQueueItems);
   input = { ...input, restoredActionQueueItems: filterArchivedFocusActions(input.restoredActionQueueItems, archives) };

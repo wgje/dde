@@ -214,6 +214,38 @@ describe('prepareLocalBackupUiRestoreTransaction', () => {
     }));
   });
 
+  it('freezes the restore payload before asynchronous storage preflight', async () => {
+    const dependencies = makeDependencies([], { current: null });
+    const original = { schemaVersion: 1, ownerUserId: OWNER_USER_ID,
+      projections: [], commands: [], audits: [], quarantine: [], conflictEvidence: [] };
+    const backup = withOfflineCommandStore(makeBackup([]), original);
+    let resolveDatabases!: (databases: IDBDatabaseInfo[]) => void;
+    const enumeration = vi.spyOn(indexedDB, 'databases').mockImplementationOnce(() => (
+      new Promise(resolve => { resolveDatabases = resolve; })
+    ));
+    const pending = prepareLocalBackupUiRestoreTransaction({ ownerUserId: OWNER_USER_ID,
+      source: { kind: 'local-file', reference: 'backup.json', checksum: SOURCE_DIGEST },
+      touchedProjectIds: [], retryQueueRestoreItems: [], restoredActionQueueItems: [],
+      blackBoxBackup: backup, captureOfflineCommandStore: true,
+    }, dependencies);
+    Object.assign(original, { ownerUserId: 'changed-after-validation' });
+    resolveDatabases([]);
+    const handle = await pending;
+    try {
+      expect(dependencies.prepareBlackBox).toHaveBeenCalledWith(expect.objectContaining({
+        backup: expect.objectContaining({ localState: expect.objectContaining({
+          dataSafety: expect.objectContaining({ offlineCommandStore: expect.objectContaining({
+            ownerUserId: OWNER_USER_ID,
+          }) }),
+        }) }),
+      }));
+      expect(original.ownerUserId).toBe('changed-after-validation');
+    } finally {
+      enumeration.mockRestore();
+      await handle.abortBeforeMutation();
+    }
+  });
+
   it('preflights a malformed embedded command store before quiescence or journal writes', async () => {
     const order: string[] = [];
     const markerStore = { current: null as unknown };
