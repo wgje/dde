@@ -41,7 +41,7 @@ internal fun selectSafeActivityLaunch(
   return SafeActivityLaunchSelection(launchIntent)
 }
 
-internal const val BOOTSTRAP_TWA_SESSION_ID: Int = 0x4E460001
+internal const val BOOTSTRAP_TWA_SESSION_ID: Int = 0x4E460002
 
 internal enum class TwaLaunchSessionPolicy(val telemetryValue: String) {
   DEFAULT_WORKSPACE("default-workspace"),
@@ -199,8 +199,9 @@ class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
     val launchUri = cachedLaunchUri ?: return super.createTwaLauncher()
     val policy = resolveTwaLaunchPolicy(launchUri)
     val sessionId = policy.sessionId ?: return super.createTwaLauncher()
-    // ABH 2.5.0's default LauncherActivity session is 96375. Bootstrap uses one fixed
-    // distinct session so retries reuse a dedicated bootstrap TWA instead of the workspace TWA.
+    // ABH 2.5.0's default LauncherActivity session is 96375. B2 uses a fixed bootstrap-only
+    // session so retries reuse the minimal bootstrap island without reopening a B1 bootstrap
+    // tab that already loaded the full workspace, and without touching the workspace TWA.
     return TwaLauncher(this, null, sessionId, SharedPreferencesTokenStore(this))
   }
 

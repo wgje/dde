@@ -5,7 +5,7 @@
 ## 2026-12-16 当前验收检查点（CURRENT）
 
 - 集成 PR：[#142](https://github.com/wgje/dde/pull/142)，仍为 Draft，未合并、未发布。业务源码测试绑定 `e590abfd6b70b8f0bca94bdbb2a95f3e3405ffa4`；随后 `c86d3b1d`、`93a24a93` 仅更新文档。四 lane、64 segment/leaf reports 全部 exit 0：1,591 个唯一测试文件，20,469 assertions passed / 0 failed / 70 skipped。旧记录中的失败仍是历史证据。独立核算回执 `tmp/continuation-matrix-evidence-1216.json` SHA-256 `1FC61E41A21F304FD5BA69A97F11DC53DDCFD386AF0AE56D5A942956BE404120`。
-- PR 旧 CI 在 `quality:guard:human-docs-coupled` 阻断，矩阵尚未开始；已补访客迁移及 widget-summary 原子收尾的手册，158 files / 1,549 contract tests 通过，提交 `93a24a93` 后新 CI 正在运行，不能沿用本地绿代替 CI 终态。
+- PR 旧 CI 在 `quality:guard:human-docs-coupled` 阻断，矩阵尚未开始；已补访客迁移及 widget-summary 原子收尾的手册，158 files / 1,549 contract tests 通过。后续远端 head `696669c7` 的三项检查已通过（Actions run `49704981408`、Pages preview）；当前 `ca6709c4` 已推送，Actions run `49709294109` 的两项检查及 Pages preview 也已读回为 success，不覆盖尚未提交的 B2/hold 改动。
 - 主空间 `user 0`、设备 `a472af56`；ARTEMIS 必需检查 5/5 ready，helper v6/protocol2、scrcpy、FFmpeg 可用。新 APK 已覆盖安装且保留数据，不能由此推断 TWA 网页已更新。子代理 requested 为 DeepSeek 1214；effective runtime 未有权威字段，保持 UNVERIFIED。
 - 02:04Z 从 Gate 明确点击“导出原始证据”一次，生成当次文件并通过 ADB pull 保存在仓库外 `D:/Tools/nanoflow-closeout-backups/20261216-device-export/raw-evidence.json`：10,697 bytes，SHA-256 `81B7929D8C355C4B29C026865697AD8DF0D77C560DB98C036BBA427435AC3B56`。schema 2 / restorable=false / selection=none；reason=`retry-queue-export-divergence`；IndexedDB 2 owner-proven rows、localStorage 1 owner-proven row，foreign/unsupported 均 0，两源读取完整，fence coverage clear。此包仅供检查，不是完整可恢复备份；原始队列未改。
 - 当前完整恢复包仍失败；Native 日志仅证明 bootstrap nonce issued → launch ready → TWA launch started（`/projects`），未观察到后续回执，不能标 ACTIVE 或绑定通过。ARTEMIS 对取消按钮的动作标签缺乏可靠确认，已停止该轮；未选择强制离开、未清站点数据、未关闭全局 beforeunload 保护。
@@ -16,6 +16,17 @@
 - B1 视频：`repeat.mp4` SHA-256 `8DF1CF2F15E45F2A02E08D939FABC94DEB3B596C255BB7DF036BF8100E9BFE1F`，`owner-return.mp4` SHA-256 `8D2650C4B62EE38A8EF2DF481D6552F88BC0AE09700295B150B6610125E93F3D`，均在上述目录；只证明本轮观察，不证明所有固定会话重试、tab生命周期、旧页状态恢复或网络永久稳定。仍须完成 register 回调、ACTIVE、摘要和离线动作验收。
 - **B1 后续重复启动为 RED**：safe transport telemetry APK `F4CB22595C5BD155C14F6B52479EDE5D2801FB3FF7BCD15E0B22D0AE860F7B5A` 保留数据覆盖安装并拉回同 hash。再次点击326，owner-context ticket HTTP200、5,064ms 后，固定 bootstrap 会话的旧完整工作区触发离站确认。截图 `D:/Tools/artemis-local/bootstrap-isolated-session-20261216/repeat-beforeunload-red.jpg` 可辨认“取消/离开”；root 点击取消，保留旧页。首次可达不代表可重复安全，B1 不能单独放行；正在评估不挂载编辑器/队列/Guard 的最小初始化入口。新遥测仅包含阶段、随机 attemptId、phase、HTTP状态/字节数及固定异常类别，不记录消息、URL或凭据。
 - Supabase/Cloudflare 当前会话工具未暴露；新 RPC 的生产迁移、部署、HTTP 路由、认证摘要/动作、离线补传仍待验收。单台平板不能证明手机布局或跨设备延迟。保持 `PRODUCTION_GATE_HOLD / NO_RELEASE`。
+
+### 本轮工具和隔离预览复核
+
+- B2 与启动性能候选：独立 root 读回 `tmp/startup-perf-b2-20261216/after-source-bindings.json` 对应构建，`node scripts/perf-startup-guard.cjs` 通过：main 19.8KB、10 static imports、initial static 273.5KB、workspace chunk 103.4KB、modulepreload 8、no-JIT。此前 B2 为347.4KB/12 imports的 RED 原产物保存在同目录 `before-*`；没有提高预算或跳过门禁。此为 dirty/local 构建，不能单凭 artifact gitSha 绑定全部源码或视为生产部署。
+
+- ARTEMIS 重新诊断为 required 5/5 ready，device probe 截图及 76 项层级读取通过；helper v6/protocol2 与 scrcpy/FFmpeg 可用，无 active/queued 模型任务。这次不启用自动修复、不改设备或代理配置，不把配置凭据存在当成新模型请求已通过认证。
+- exact-root adapter 本轮两次查询返回 `complete:true / partial:false`，基础源码和 overlay 均 available；doctor 报 fresh、active leases 0。首次命令中反斜杠路径经 npm shell 转义导致 wrapper 路径错误，已用正斜杠命令纠正；未改配置、未启动额外 server。
+- Ego Lite TaskSpace8 的真实 settings 组件隔离预览：刷新后回到待核对状态；在 390×844 viewport 读回 document scrollWidth=390，新增四个按钮高均为44px；单击“保留到待核对区”得到内存结果，明确未写回待同步队列。起始链接 `http://127.0.0.1:4317/#/dev-preview/settings/retry-hold-preview`，结果链接 `http://127.0.0.1:4317/#/dev-preview/settings/retry-hold-done`。只验证隔离交互与尺寸，不证明真实文件/IDB持久恢复或手机实机布局。
+- 两次 Ego screenshot 均遇到 `Page.captureScreenshot` pending-navigation timeout，没有截图可签收；随后 DOM 交互及尺寸读回成功。TaskSpace已关闭，用户原标签未动。此失败保留，不能把不存在的截图写成视觉通过。
+- Ego TaskSpace10 对新增已保存入口复核：起始 `http://127.0.0.1:4317/#/dev-preview/settings/retry-hold-saved-before`，点“已保存”后2条、加载更多后4条，选中“核对并导出”显示明确虚拟结果；DOM未出现队列差异字段。390×844时scrollWidth390，列表所有按钮44px高；reload回到关闭列表的样例基线。结果链接 `http://127.0.0.1:4317/#/dev-preview/settings/retry-hold-saved-result`。另在 `widget-bootstrap/callback-pending` 点“暂时留在当前页面”显示内存结果。TaskSpace10已关闭。这些是隔离组件交互，不是实际文件/IDB或Native验收；持久化刷新可达另由store/service回归证明。
+- B2与hold最终只读独立审查PASS。Root复跑B2相关12files/120tests通过（固定安全controller日志小补之前），作者小补14files/145tests与typecheck通过，reviewer小补28tests通过；hold reviewer独立174/174通过。后续统一构建绑定最终源码，不能把早先stats冒充最新runtime。
 
 ## 2026-12-15 候选与生产基线（HISTORICAL）
 

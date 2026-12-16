@@ -25,7 +25,8 @@
     "settings-queue",
     "sidebar",
     "text-layout",
-    "filters"
+    "filters",
+    "widget-bootstrap"
   ],
   "exceptions": {
     "recovery-evidence-entry": "Non-Angular early recovery entry. Standalone fixture at recovery-evidence.html?preview=fixture mounts the real DOM entry with synthetic statuses and performs zero auth, storage, reader, or network access.",
@@ -54,6 +55,13 @@
       "scenario": {
         "widget": "startup-hint",
         "state": "widget-callback-pending"
+      }
+    },
+    "app-widget-bootstrap-status": {
+      "test": "src/app/dev-preview/demo-widget-bootstrap-preview.component.spec.ts",
+      "scenario": {
+        "widget": "widget-bootstrap",
+        "state": "session-pending"
       }
     },
     "app-text-view": {

@@ -147,6 +147,16 @@ The settings restore is an owner-scoped transaction across local persistence lay
 
 Terminal finalization verifies the QueueBackup result digest against a durable queue snapshot, then updates and reads back the current owner's local queue mirror while the restore journal and quiescence evidence remain. If this fails, the completed/finalizing marker is retained so startup recovery can retry after matching owner, journal, queue, and quiescence evidence expires. After finalization, the settings flow reloads ActionQueue and compares in-memory pending and dead-letter queues with durable read-back before reporting success; unknown or mismatched recovery evidence fails closed and remains available for diagnosis.
 
+## Owner-private dual-source evidence hold (2026-12-16 candidate)
+
+The dual-source hold bundle preserves the current owner's IndexedDB and localStorage queue rows separately. It is not a complete project recovery package, a live-queue reconciliation, or replay authorization. Foreign and unattributed payloads remain untouched at their original source; the bundle includes only exclusion counts and read coverage for them. Source read errors and size/count limits must fail closed rather than masquerade as an empty queue.
+
+The lossless tagged codec preserves original operation IDs and supersession proofs, rejects accessors and noncanonical encodings, and bounds bytes before parsing. `contentDigest` identifies canonical owner-private content and coverage; `bundleDigest` additionally binds client and capture metadata. An immutable owner/auth-session/epoch fence is checked after awaited work and immediately before the isolated store write. Stored records must pass full decode and digest checks before idempotent reuse or re-export. A fence lost after commit is reported as persisted-but-unconfirmed, never ordinary success.
+
+Import first previews both sources and then persists only to the held evidence store. It does not replace live queue rows, select a timestamp winner, clear a runtime fence, or enqueue an action. The settings result and original-bundle download must keep this limited scope explicit. Complete recovery export remains blocked while live-source identity or payload divergence is unresolved.
+
+Held records remain reachable after closing the panel or reloading: an owner-indexed key cursor lists bounded pages of content digests without reading bundle values or maintaining a duplicate metadata store. A selected digest must pass a fresh owner-fenced full read, decode and integrity check before download. Account changes retire old list/download runs. A write timeout stops late request callbacks and attempts transaction abort; confirmed non-write/abort is distinct from an unconfirmed commit. An uncertain outcome must remain visible and can be reconciled through the saved-record entry or idempotent re-import.
+
 ## Sync Change Checklist
 
 Before merging sync changes:

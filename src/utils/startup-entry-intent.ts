@@ -1,5 +1,6 @@
 import type { LaunchRouteIntent } from '../models/launch-shell';
 import { resolveRouteIntent } from './route-intent';
+import { hasWidgetBootstrapFlag, readStartupEntryParams } from './startup-route-params';
 
 export type StartupEntrySource = 'shortcut' | 'widget' | 'twa';
 export type AndroidWidgetBootstrapPhase = 'owner-context' | 'register';
@@ -141,33 +142,6 @@ function buildAndroidWidgetBootstrapRequest(input: {
   return request;
 }
 
-function readStartupEntryParams(routeUrl: string | null): URLSearchParams | null {
-  if (!routeUrl) {
-    return null;
-  }
-
-  // Android launches the app shell as `?ts=...#/projects?...` (and older links
-  // may use `#!/projects?...`). The route's real query is in the fragment, while
-  // the top-level query only carries cache-busting parameters.
-  const fragmentIndex = routeUrl.indexOf('#');
-  if (fragmentIndex >= 0) {
-    const fragment = routeUrl.slice(fragmentIndex + 1);
-    const fragmentQueryIndex = fragment.indexOf('?');
-    if (fragmentQueryIndex >= 0) {
-      const fragmentQuery = fragment.slice(fragmentQueryIndex + 1);
-      if (fragmentQuery) return new URLSearchParams(fragmentQuery);
-    }
-  }
-
-  const queryIndex = routeUrl.indexOf('?');
-  if (queryIndex < 0) {
-    return null;
-  }
-
-  const query = routeUrl.slice(queryIndex + 1).split('#', 1)[0] ?? '';
-  return query ? new URLSearchParams(query) : null;
-}
-
 function isStartupEntrySource(value: string | null): value is StartupEntrySource {
   return value === 'shortcut' || value === 'widget' || value === 'twa';
 }
@@ -251,10 +225,7 @@ function isAndroidBootstrapCallbackUri(value: string | null): value is string {
 }
 
 export function hasAndroidWidgetBootstrapFlag(routeUrl: string | null): boolean {
-  // Keep this presence check independent of duplicate validation: a malformed
-  // duplicate bootstrap envelope must be classified as corrupt, not ignored.
-  const params = readStartupEntryParams(routeUrl);
-  return params?.get('widgetBootstrap') === '1';
+  return hasWidgetBootstrapFlag(routeUrl);
 }
 
 export function resolveStartupEntryIntent(routeUrl: string | null): StartupEntryIntent | null {

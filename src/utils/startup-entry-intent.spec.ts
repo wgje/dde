@@ -214,6 +214,21 @@ describe('hasAndroidWidgetBootstrapFlag', () => {
   it('should detect Android widget bootstrap markers', () => {
     expect(hasAndroidWidgetBootstrapFlag('/projects?entry=twa&widgetBootstrap=1')).toBe(true);
     expect(hasAndroidWidgetBootstrapFlag('/projects?entry=twa')).toBe(false);
+    expect(hasAndroidWidgetBootstrapFlag(
+      '/projects?entry=twa&widgetBootstrap=1&widgetBootstrap=0',
+    )).toBe(true);
+    expect(hasAndroidWidgetBootstrapFlag(
+      '/projects?entry=twa&widgetBootstrap=0&widgetBootstrap=1',
+    )).toBe(true);
+    expect(hasAndroidWidgetBootstrapFlag(
+      '/projects?entry=twa&widgetBootstrap=0&widgetBootstrap=0',
+    )).toBe(false);
+    expect(hasAndroidWidgetBootstrapFlag(
+      'https://nanoflow.test/?entry=twa&widgetBootstrap=1#/projects?entry=twa&widgetBootstrap=0',
+    )).toBe(false);
+    expect(hasAndroidWidgetBootstrapFlag(
+      'https://nanoflow.test/?entry=twa&widgetBootstrap=1#/projects',
+    )).toBe(true);
   });
 });
 
@@ -316,6 +331,8 @@ describe('Android widget bootstrap ticket envelope', () => {
   });
 
   it('rejects incomplete, malformed, and duplicate ticket fields', () => {
+    expect(resolveAndroidWidgetBootstrapRequest(`${ticketRoute()}&widgetBootstrap=0`)).toBeNull();
+    expect(resolveAndroidWidgetBootstrapRequest(`${ticketRoute()}&widgetBootstrap=1`)).toBeNull();
     expect(resolveAndroidWidgetBootstrapRequest(ticketRoute({ widgetBootstrapTicketId: null }))).toBeNull();
     expect(resolveAndroidWidgetBootstrapRequest(ticketRoute({ widgetBootstrapTicket: null }))).toBeNull();
     expect(resolveAndroidWidgetBootstrapRequest(ticketRoute({ widgetBootstrapPhase: null }))).toBeNull();

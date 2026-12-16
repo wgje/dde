@@ -34,3 +34,4 @@ export function buildStartupWorkerBypassUrl(href: string): string | null {
 }
 
 export { consumeWidgetBootstrapWorkerBypass } from './widget-bootstrap-worker-bypass';
+export * from './widget-bootstrap-entry-location';

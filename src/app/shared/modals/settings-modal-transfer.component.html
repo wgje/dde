@@ -129,6 +129,154 @@
             }
           </div>
 
+          <!-- 双源队列证据保全：恢复只进入隔离待核对区 -->
+          <div class="settings-transfer-row px-3 py-2.5 grid grid-cols-[minmax(0,1fr)_196px] items-center gap-x-3 gap-y-1.5 hover:bg-slate-50 dark:hover:bg-stone-700 transition-colors">
+            <div class="min-w-0">
+              <app-settings-help-label class="text-xs font-semibold text-slate-700 dark:text-stone-200" label="双源队列证据" help="仅保留本账号在两个来源中的队列条目；恢复只进入隔离待核对区。" />
+              @if (retryHoldNotice && retryHoldStep === 'idle') {
+                <div data-testid="settings-retry-hold-notice" role="status" class="text-[11px] leading-4 text-emerald-700 dark:text-emerald-300">{{ retryHoldNotice }}</div>
+              }
+              <button
+                type="button"
+                data-testid="settings-retry-hold-saved-toggle"
+                (click)="action.emit('retry-hold-saved-toggle')"
+                [disabled]="retryHoldBusy || retryHoldStep === 'loading' || retryHoldStep === 'restoring'"
+                [attr.aria-expanded]="retryHoldSaved?.open ?? false"
+                class="mt-0.5 inline-flex min-h-11 min-w-11 items-center gap-1 text-[11px] font-semibold text-sky-700 dark:text-sky-300 disabled:opacity-50">
+                <svg class="w-3 h-3 transition-transform" [class.rotate-180]="retryHoldSaved?.open" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" /></svg>
+                <span>已保存</span>
+              </button>
+            </div>
+            <div class="settings-transfer-actions">
+              <button
+                type="button"
+                data-testid="settings-retry-hold-export"
+                (click)="action.emit('retry-hold-export')"
+                [disabled]="retryHoldBusy || retryHoldStep !== 'idle'"
+                class="min-h-11 min-w-11 px-2 py-2 bg-white dark:bg-stone-700 border border-sky-200 dark:border-sky-800 rounded-md text-[11px] font-bold text-sky-700 dark:text-sky-300 hover:bg-sky-50 dark:hover:bg-sky-950/30 transition-all disabled:opacity-50 flex items-center gap-1 shadow-sm">
+                @if (retryHoldExporting) {
+                  <div class="w-2.5 h-2.5 border-2 border-sky-500 border-t-transparent rounded-full animate-spin"></div>
+                } @else {
+                  <svg class="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" /></svg>
+                }
+                <span>导出证据包</span>
+              </button>
+              <button
+                type="button"
+                data-testid="settings-retry-hold-import"
+                (click)="action.emit('retry-hold-import')"
+                [disabled]="retryHoldBusy || retryHoldStep !== 'idle'"
+                class="min-h-11 min-w-11 px-2 py-2 bg-white dark:bg-stone-700 border border-sky-200 dark:border-sky-800 rounded-md text-[11px] font-bold text-sky-700 dark:text-sky-300 hover:bg-sky-50 dark:hover:bg-sky-950/30 transition-all disabled:opacity-50 flex items-center gap-1 shadow-sm">
+                @if (retryHoldStep === 'loading') {
+                  <div class="w-2.5 h-2.5 border-2 border-sky-500 border-t-transparent rounded-full animate-spin"></div>
+                } @else {
+                  <svg class="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" /></svg>
+                }
+                <span>导入待核对包</span>
+              </button>
+            </div>
+
+            @if (retryHoldStep !== 'idle') {
+              <div class="col-span-full w-full border-t border-sky-100 dark:border-sky-900 pt-2 space-y-1" data-testid="settings-retry-hold-panel">
+                @if (retryHoldStep === 'loading' || retryHoldStep === 'restoring') {
+                  <div class="flex items-center justify-center gap-2 py-2 text-[11px] text-sky-700 dark:text-sky-300">
+                    <div class="w-3 h-3 border-2 border-sky-500 border-t-transparent rounded-full animate-spin"></div>
+                    <span>{{ retryHoldStep === 'loading' ? '读取证据包…' : '写入隔离区…' }}</span>
+                  </div>
+                }
+                @if (retryHoldStep === 'preview' && retryHoldPreview; as preview) {
+                  <div data-testid="settings-retry-hold-summary" class="text-[11px] leading-4 text-sky-800 dark:text-sky-300">
+                    {{ preview.bothSourcesCaptured ? '两个来源均已读取' : '读取不全' }} · 待核对差异 {{ preview.sharedChangedTopLevelKeys.length + preview.indexedDbOnlyQueueIdCount + preview.localStorageOnlyQueueIdCount }} 项
+                  </div>
+                  @if (preview.sharedChangedTopLevelKeys.length > 0) {
+                    <div data-testid="settings-retry-hold-changed" class="text-[11px] leading-4 text-amber-800 dark:text-amber-300">字段差异：{{ preview.sharedChangedTopLevelKeys.join('、') }}</div>
+                  }
+                  @if (preview.quarantinedForeignItemCount > 0 || preview.quarantinedUnknownOwnerItemCount > 0) {
+                    <div data-testid="settings-retry-hold-quarantine" class="text-[11px] leading-4 text-amber-800 dark:text-amber-300">未纳入：外账号 {{ preview.quarantinedForeignItemCount }} · 未知归属 {{ preview.quarantinedUnknownOwnerItemCount }}</div>
+                  }
+                  <details class="text-[11px] leading-4 text-slate-600 dark:text-stone-300">
+                    <summary class="flex min-h-11 cursor-pointer items-center">核对明细</summary>
+                    <div class="pb-1">
+                      IDB {{ preview.indexedDbItemCount }} · LS {{ preview.localStorageItemCount }} · 共同 {{ preview.sharedQueueIdCount }} · 同操作 {{ preview.sharedSameOperationIdCount }} · 仅 IDB {{ preview.indexedDbOnlyQueueIdCount }} · 仅 LS {{ preview.localStorageOnlyQueueIdCount }}
+                    </div>
+                  </details>
+                  <div class="flex gap-2">
+                    <button type="button" data-testid="settings-retry-hold-cancel" (click)="action.emit('retry-hold-cancel')" class="flex-1 min-h-11 min-w-11 py-2 border border-sky-200 dark:border-sky-800 rounded text-[11px] font-bold text-sky-700 dark:text-sky-300">取消</button>
+                    <button type="button" data-testid="settings-retry-hold-confirm" (click)="action.emit('retry-hold-confirm')" class="flex-1 min-h-11 min-w-11 py-2 bg-sky-600 text-white rounded text-[11px] font-bold hover:bg-sky-700">保留到待核对区</button>
+                  </div>
+                }
+                @if (retryHoldStep === 'done') {
+                  <div data-testid="settings-retry-hold-result" role="status" class="text-[11px] leading-4 text-green-600 dark:text-green-400">{{ retryHoldResult }}</div>
+                  <div class="flex gap-2">
+                    <button type="button" data-testid="settings-retry-hold-reexport" (click)="action.emit('retry-hold-reexport')" class="flex-1 min-h-11 min-w-11 py-2 border border-sky-200 dark:border-sky-800 rounded text-[11px] font-bold text-sky-700 dark:text-sky-300">下载原件</button>
+                    <button type="button" data-testid="settings-retry-hold-close" (click)="action.emit('retry-hold-cancel')" class="flex-1 min-h-11 min-w-11 py-2 bg-slate-700 text-white rounded text-[11px] font-bold">关闭</button>
+                  </div>
+                }
+                @if (retryHoldStep === 'error') {
+                  <div data-testid="settings-retry-hold-error" role="alert" class="text-[11px] leading-4 text-red-600 dark:text-red-400">{{ retryHoldError }}</div>
+                  <button type="button" data-testid="settings-retry-hold-close" (click)="action.emit('retry-hold-cancel')" class="min-h-11 min-w-11 py-2 px-3 border border-slate-200 dark:border-stone-600 rounded text-[11px] font-bold text-slate-600 dark:text-stone-300">关闭</button>
+                }
+              </div>
+            }
+
+            @if (retryHoldSaved; as saved) {
+              @if (saved.open) {
+                <div class="col-span-full w-full border-t border-sky-100 dark:border-sky-900 pt-2 space-y-2" data-testid="settings-retry-hold-saved-panel">
+                  <div class="flex items-center justify-between gap-2">
+                    <div class="text-[11px] leading-4 font-semibold text-sky-800 dark:text-sky-300">已保存记录</div>
+                    <button
+                      type="button"
+                      data-testid="settings-retry-hold-saved-close"
+                      (click)="action.emit('retry-hold-saved-close')"
+                      [disabled]="saved.exportingContentDigest !== null"
+                      class="min-h-11 min-w-11 px-2 py-1 border border-slate-200 dark:border-stone-600 rounded text-[11px] font-bold text-slate-600 dark:text-stone-300 disabled:opacity-50">关闭</button>
+                  </div>
+                  @if (saved.loading) {
+                    <div data-testid="settings-retry-hold-saved-loading" class="flex items-center justify-center gap-2 py-2 text-[11px] text-sky-700 dark:text-sky-300">
+                      <div class="w-3 h-3 border-2 border-sky-500 border-t-transparent rounded-full animate-spin"></div>
+                      <span>读取已保存记录…</span>
+                    </div>
+                  }
+                  @if (saved.error) {
+                    <div data-testid="settings-retry-hold-saved-error" role="alert" class="text-[11px] leading-4 text-red-600 dark:text-red-400">{{ saved.error }}</div>
+                  }
+                  @if (saved.notice) {
+                    <div data-testid="settings-retry-hold-saved-notice" role="status" class="text-[11px] leading-4 text-emerald-700 dark:text-emerald-300">{{ saved.notice }}</div>
+                  }
+                  @if (!saved.loading && saved.items.length === 0 && !saved.error) {
+                    <div data-testid="settings-retry-hold-saved-empty" class="py-1 text-[11px] text-slate-500 dark:text-stone-400">当前账号暂无已保存记录</div>
+                  }
+                  @for (item of saved.items; track item) {
+                    <article data-testid="settings-retry-hold-saved-item" class="rounded-md border border-sky-100 dark:border-sky-900/70 px-2.5 py-2 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                      <code class="text-[11px] font-semibold text-slate-700 dark:text-stone-200">{{ formatRetryHoldDigest(item) }}</code>
+                      <button
+                        type="button"
+                        data-testid="settings-retry-hold-saved-export"
+                        (click)="retryHoldSavedExport.emit(item)"
+                        [disabled]="saved.loading || saved.exportingContentDigest !== null"
+                        class="w-full sm:w-auto min-h-11 min-w-11 px-3 py-2 bg-white dark:bg-stone-700 border border-sky-200 dark:border-sky-800 rounded-md text-[11px] font-bold text-sky-700 dark:text-sky-300 hover:bg-sky-50 dark:hover:bg-sky-950/30 transition-all disabled:opacity-50 flex items-center justify-center gap-1 shadow-sm">
+                        @if (saved.exportingContentDigest === item) {
+                          <div class="w-2.5 h-2.5 border-2 border-sky-500 border-t-transparent rounded-full animate-spin"></div>
+                          <span>核对中…</span>
+                        } @else {
+                          <svg class="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 3v12m0 0l-4-4m4 4l4-4M5 21h14" /></svg>
+                          <span>核对并导出</span>
+                        }
+                      </button>
+                    </article>
+                  }
+                  @if (saved.nextCursor) {
+                    <button
+                      type="button"
+                      data-testid="settings-retry-hold-saved-load-more"
+                      (click)="action.emit('retry-hold-saved-load-more')"
+                      [disabled]="saved.loading || saved.exportingContentDigest !== null"
+                      class="min-h-11 min-w-11 px-3 py-2 border border-sky-200 dark:border-sky-800 rounded-md text-[11px] font-bold text-sky-700 dark:text-sky-300 disabled:opacity-50">加载更多</button>
+                  }
+                </div>
+              }
+            }
+          </div>
           <!-- 附件导出导入 -->
           <div class="settings-transfer-row px-3 py-2.5 grid grid-cols-[minmax(0,1fr)_196px] items-center gap-x-3 gap-y-1.5 hover:bg-slate-50 dark:hover:bg-stone-700 transition-colors">
             <div class="min-w-0">

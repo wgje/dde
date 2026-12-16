@@ -327,7 +327,9 @@ class NanoflowTwaLauncherActivityContractTest {
 
     val plan = resolveTwaLaunchPolicy(launchUri)
     assertEquals(TwaLaunchSessionPolicy.ISOLATED_BOOTSTRAP, plan.sessionPolicy)
+    assertEquals(0x4E460002, BOOTSTRAP_TWA_SESSION_ID)
     assertNotEquals(96375, BOOTSTRAP_TWA_SESSION_ID)
+    assertNotEquals(0x4E460001, BOOTSTRAP_TWA_SESSION_ID, "B2 must not reuse the B1 bootstrap session")
     assertEquals(BOOTSTRAP_TWA_SESSION_ID, plan.sessionId)
 
     val createTwaLauncher = functionBody("override fun createTwaLauncher")
@@ -346,9 +348,8 @@ class NanoflowTwaLauncherActivityContractTest {
     )
     assertNotEquals(firstLaunch, nextAttempt)
 
-    // Fixed reuse bounds Chrome tab creation. It also means a second click can reopen a
-    // bootstrap tab that already loaded the full workspace; real-device pending-guard
-    // acceptance remains mandatory and may require B2 or a bounded close strategy.
+    // Fixed reuse bounds Chrome tab creation. B2 uses a distinct session id so retries
+    // reuse the minimal bootstrap island instead of a B1 tab that loaded the full workspace.
     listOf(firstLaunch, sameAttemptRetry, nextAttempt).forEach { uri ->
       val plan = resolveTwaLaunchPolicy(uri)
       assertEquals(TwaLaunchSessionPolicy.ISOLATED_BOOTSTRAP, plan.sessionPolicy)
