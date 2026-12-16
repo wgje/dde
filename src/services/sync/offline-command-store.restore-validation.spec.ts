@@ -4,6 +4,9 @@ import {
   getOfflineCommandStoreLocalStorageKey,
   IndexedDbOfflineCommandStore,
   LocalStorageOfflineCommandStore,
+  OFFLINE_COMMAND_STORE_DB_VERSION,
+  OFFLINE_COMMAND_STORE_NAMES,
+  validateOfflineCommandStoreRestorePayload,
   type OfflineCommandStore,
   type OfflineCommandStoreExport,
 } from './offline-command-store';
@@ -128,6 +131,17 @@ function foreignPayload(): TestExport {
   return payload;
 }
 
+function validPayloadWithTwoCommands(): TestExport {
+  const payload = validPayload();
+  payload.commands.push({
+    ...payload.commands[0]!,
+    key: `${OWNER}:command:op-2`,
+    operationId: 'op-2',
+    entityId: 'task-2',
+  });
+  return payload;
+}
+
 async function snapshot(store: OfflineCommandStore, owner = OWNER): Promise<TestExport> {
   return await store.exportOwner<TestCommand, TestProjection>(owner);
 }
@@ -141,6 +155,19 @@ it('fails closed on a malformed existing localStorage envelope without overwriti
 
   await expect(store.restoreOwner(validPayload())).rejects.toThrow(/local storage envelope/i);
   expect(storage.getItem(storageKey)).toBe(malformed);
+});
+
+it('validates restore payloads into a detached, expected-owner-bound snapshot', () => {
+  const original = validPayload();
+  const validated = validateOfflineCommandStoreRestorePayload(original, OWNER);
+
+  original.commands[0]!.ownerUserId = FOREIGN_OWNER;
+  original.commands[0]!.key = `${FOREIGN_OWNER}:command:op-1`;
+
+  expect(validated).toEqual(validPayload());
+  expect(validated.commands[0]).not.toBe(original.commands[0]);
+  expect(() => validateOfflineCommandStoreRestorePayload(foreignPayload(), OWNER))
+    .toThrow(/restore owner mismatch/i);
 });
 
 describe.each(STORE_KINDS)('%s restore validation', kind => {
@@ -172,6 +199,19 @@ describe.each(STORE_KINDS)('%s restore validation', kind => {
     await expect(store.preflightRestoreOwner(validPayload()))
       .resolves.toBeUndefined();
     expect(await snapshot(store)).toEqual(before);
+  });
+
+  it('rejects an explicit expected-owner mismatch before preflight or restore writes', async () => {
+    const store = createStore(kind);
+    const before = await snapshot(store);
+
+    await expect(store.preflightRestoreOwner(foreignPayload(), OWNER))
+      .rejects.toThrow(/restore owner mismatch/i);
+    await expect(store.restoreOwner(foreignPayload(), OWNER))
+      .rejects.toThrow(/restore owner mismatch/i);
+
+    expect(await snapshot(store)).toEqual(before);
+    expect((await snapshot(store, FOREIGN_OWNER)).commands).toEqual([]);
   });
 
   it('deduplicates exact duplicate rows and never writes duplicate storage keys', async () => {
@@ -323,11 +363,119 @@ it('fails closed without creating missing stores in an existing current-version 
   rawDb.close();
 });
 
+it('keeps preflight validation fixed while the payload mutates during database enumeration', async () => {
+  const indexedDb = new IDBFactory();
+  const dbName = `restore-preflight-mutation-${crypto.randomUUID()}`;
+  const store = new IndexedDbOfflineCommandStore({ indexedDb, dbName });
+  await store.init();
+  const rawDb = await openRawIndexedDb(indexedDb, dbName, OFFLINE_COMMAND_STORE_DB_VERSION);
+  await new Promise<void>((resolve, reject) => {
+    const transaction = rawDb.transaction(OFFLINE_COMMAND_STORE_NAMES.commands, 'readwrite');
+    transaction.objectStore(OFFLINE_COMMAND_STORE_NAMES.commands).put({
+      ...validPayload().commands[0]!,
+      ownerUserId: FOREIGN_OWNER,
+      operationId: 'foreign-op',
+    });
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => reject(transaction.error);
+  });
+  rawDb.close();
+  const payload = validPayload();
+  let resolveDatabases!: (databases: IDBDatabaseInfo[]) => void;
+  const enumeration = vi.spyOn(indexedDb, 'databases').mockImplementationOnce(() => (
+    new Promise(resolve => { resolveDatabases = resolve; })
+  ));
+
+  try {
+    const pending = store.preflightRestoreOwner(payload, OWNER);
+    payload.commands[0]!.ownerUserId = FOREIGN_OWNER;
+    payload.commands[0]!.key = `${FOREIGN_OWNER}:command:op-1`;
+    resolveDatabases([{ name: dbName, version: OFFLINE_COMMAND_STORE_DB_VERSION }]);
+
+    await expect(pending).rejects.toThrow(/restore key conflict/i);
+  } finally {
+    enumeration.mockRestore();
+  }
+});
+
+it('keeps restore validation fixed while the IndexedDB open await is in flight', async () => {
+  const indexedDb = new IDBFactory();
+  const dbName = `restore-open-mutation-${crypto.randomUUID()}`;
+  const store = new IndexedDbOfflineCommandStore({ indexedDb, dbName });
+  const payload = validPayload();
+
+  const pending = store.restoreOwner(payload, OWNER);
+  payload.ownerUserId = FOREIGN_OWNER;
+  payload.commands[0]!.ownerUserId = FOREIGN_OWNER;
+  payload.commands[0]!.key = `${FOREIGN_OWNER}:command:op-1`;
+
+  await expect(pending).resolves.toBeUndefined();
+  expect(await snapshot(store, OWNER)).toEqual(validPayload());
+  expect((await snapshot(store, FOREIGN_OWNER)).commands).toEqual([]);
+});
+
+it.each<[string, IDBObjectStoreParameters, RegExp]>([
+  ['wrong keyPath', { keyPath: 'ownerUserId' }, /physical schema/i],
+  ['unexpected autoIncrement', { keyPath: 'key', autoIncrement: true }, /physical schema/i],
+])(
+  'rejects %s before two command rows can collapse or be written',
+  async (_label, commandsSchema, errorPattern) => {
+    const indexedDb = new IDBFactory();
+    const dbName = `restore-physical-schema-${crypto.randomUUID()}`;
+    await seedRawDatabaseWithStores(indexedDb, dbName, commandsSchema);
+    const store = new IndexedDbOfflineCommandStore({ indexedDb, dbName });
+    const payload = validPayloadWithTwoCommands();
+
+    await expect(store.preflightRestoreOwner(payload, OWNER)).rejects.toThrow(errorPattern);
+    await expect(store.restoreOwner(payload, OWNER)).rejects.toThrow(errorPattern);
+
+    const rawDb = await openRawIndexedDb(indexedDb, dbName, OFFLINE_COMMAND_STORE_DB_VERSION);
+    const transaction = rawDb.transaction(OFFLINE_COMMAND_STORE_NAMES.commands, 'readonly');
+    const storeMetadata = transaction.objectStore(OFFLINE_COMMAND_STORE_NAMES.commands);
+    const schema = { keyPath: storeMetadata.keyPath, autoIncrement: storeMetadata.autoIncrement };
+    const count = await new Promise<number>((resolve, reject) => {
+      const request = storeMetadata.count();
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    rawDb.close();
+
+    expect(schema).toEqual({
+      keyPath: commandsSchema.keyPath,
+      autoIncrement: commandsSchema.autoIncrement === true,
+    });
+    expect(count).toBe(0);
+  },
+);
+
 function openRawIndexedDb(indexedDb: IDBFactory, dbName: string, version: number): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const request = indexedDb.open(dbName, version);
     request.onupgradeneeded = () => undefined;
     request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+async function seedRawDatabaseWithStores(
+  indexedDb: IDBFactory,
+  dbName: string,
+  commandsSchema: IDBObjectStoreParameters,
+): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const request = indexedDb.open(dbName, OFFLINE_COMMAND_STORE_DB_VERSION);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      for (const storeName of Object.values(OFFLINE_COMMAND_STORE_NAMES)) {
+        db.createObjectStore(storeName, storeName === OFFLINE_COMMAND_STORE_NAMES.commands
+          ? commandsSchema
+          : { keyPath: 'key' });
+      }
+    };
+    request.onsuccess = () => {
+      request.result.close();
+      resolve();
+    };
     request.onerror = () => reject(request.error);
   });
 }

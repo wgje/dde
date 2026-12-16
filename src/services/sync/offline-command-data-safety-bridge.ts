@@ -84,7 +84,8 @@ export async function restoreOfflineCommandStoreFromPackage(
 ): Promise<boolean> {
   const payload = await preflightOfflineCommandStoreFromPackage(pkg, store);
   if (!payload) return false;
-  await store.restoreOwner(payload);
+  const fixedOwnerUserId = payload.ownerUserId;
+  await store.restoreOwner(payload, fixedOwnerUserId);
   return true;
 }
 
@@ -99,7 +100,8 @@ export async function preflightOfflineCommandStoreFromPackage(
     }
     return null;
   }
-  await store.preflightRestoreOwner(payload);
+  const fixedOwnerUserId = payload.ownerUserId;
+  await store.preflightRestoreOwner(payload, fixedOwnerUserId);
   return payload;
 }
 
@@ -122,18 +124,19 @@ export async function preflightOfflineCommandStoreFromBackup(
 ): Promise<void> {
   const payload = extractOfflineCommandStoreExportFromBackup(backup, ownerUserId);
   if (!payload) return;
-  await store.preflightRestoreOwner(payload);
+  await store.preflightRestoreOwner(payload, payload.ownerUserId);
 }
 
 export function extractOfflineCommandStoreExportForRestore(
   pkg: DataSafetyExportPackage,
 ): OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown> | null {
+  const expectedOwnerUserId = pkg?.ownerUserId;
   const localData = pkg?.localData;
   if (!isRecord(localData)) return null;
   const meta = isRecord(localData.meta) ? localData.meta : null;
   const value = meta?.[OFFLINE_COMMAND_STORE_META_KEY];
   if (!isRecord(value) || value.schemaVersion !== 1) return null;
-  if (value.ownerUserId !== pkg.ownerUserId) return null;
+  if (value.ownerUserId !== expectedOwnerUserId) return null;
   if (!Array.isArray(value.projections)
     || !Array.isArray(value.commands)
     || !Array.isArray(value.audits)
@@ -145,7 +148,7 @@ export function extractOfflineCommandStoreExportForRestore(
   try {
     validated = validateOfflineCommandStoreRestorePayload(
       value as unknown as OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown>,
-      pkg.ownerUserId,
+      expectedOwnerUserId,
     );
   } catch {
     // The extraction API uses null to let the bridge report a fixed owner-safe failure.

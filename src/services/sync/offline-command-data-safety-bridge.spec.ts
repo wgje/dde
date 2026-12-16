@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { IDBFactory } from 'fake-indexeddb';
 import { createOfflineSyncCommand } from './offline-sync-command-envelope';
 import {
@@ -286,6 +286,64 @@ describe('offline-command-data-safety-bridge', () => {
     });
 
     expect(extractOfflineCommandStoreExportForRestore(pkg)).toEqual(storeExport());
+  });
+
+  it('extracts a detached restore snapshot for the bound owner', () => {
+    const pkg = buildOfflineCommandDataSafetyPackage({
+      storeExport: storeExport(),
+      exportedAt: '2026-11-14T00:00:00.000Z',
+      ownerUserId: 'owner-1',
+      app: { appVersion: 'test', syncProtocolVersion: 1, deploymentEpoch: 1 },
+      syncSnapshot: { syncState: { lastSyncTime: null, pendingCount: 0 }, projectCursors: [], queueCounts: { retryQueue: 0, actionQueue: 0, deadLetters: 0 } },
+    });
+    const embedded = (pkg.localData.meta as { offlineCommandStore: OfflineCommandStoreExport }).offlineCommandStore;
+    const extracted = extractOfflineCommandStoreExportForRestore(pkg);
+
+    embedded.commands[0]!.ownerUserId = 'owner-2';
+    embedded.commands[0]!.key = 'owner-2:command:operation-1';
+
+    expect(extracted?.ownerUserId).toBe('owner-1');
+    expect(extracted?.commands[0]).toMatchObject({
+      ownerUserId: 'owner-1',
+      key: 'owner-1:command:operation-1',
+    });
+  });
+
+  it('keeps the package snapshot detached while storage preflight awaits', async () => {
+    const pkg = buildOfflineCommandDataSafetyPackage({
+      storeExport: storeExport(),
+      exportedAt: '2026-11-14T00:00:00.000Z',
+      ownerUserId: 'owner-1',
+      app: { appVersion: 'test', syncProtocolVersion: 1, deploymentEpoch: 1 },
+      syncSnapshot: { syncState: { lastSyncTime: null, pendingCount: 0 }, projectCursors: [], queueCounts: { retryQueue: 0, actionQueue: 0, deadLetters: 0 } },
+    });
+    const embedded = (pkg.localData.meta as { offlineCommandStore: OfflineCommandStoreExport }).offlineCommandStore;
+    const indexedDb = new IDBFactory();
+    const target = new IndexedDbOfflineCommandStore({
+      indexedDb,
+      dbName: `bridge-restore-preflight-mutation-${crypto.randomUUID()}`,
+    });
+    let resolveDatabases!: (databases: IDBDatabaseInfo[]) => void;
+    const enumeration = vi.spyOn(indexedDb, 'databases').mockImplementationOnce(() => (
+      new Promise(resolve => { resolveDatabases = resolve; })
+    ));
+
+    const pending = restoreOfflineCommandStoreFromPackage(pkg, target);
+    embedded.commands[0]!.ownerUserId = 'owner-2';
+    embedded.commands[0]!.key = 'owner-2:command:operation-1';
+    resolveDatabases([]);
+
+    try {
+      await expect(pending).resolves.toBe(true);
+    } finally {
+      enumeration.mockRestore();
+    }
+    const restored = await target.exportOwner('owner-1');
+    expect(restored.commands).toEqual([expect.objectContaining({
+      ownerUserId: 'owner-1',
+      key: 'owner-1:command:operation-1',
+    })]);
+    expect((await target.exportOwner('owner-2')).commands).toEqual([]);
   });
 
   it('retains malformed embedded rows as raw escape evidence while rejecting restore extraction', () => {
