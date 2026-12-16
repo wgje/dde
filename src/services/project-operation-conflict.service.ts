@@ -35,6 +35,7 @@ import {
 import {
   canSettleStaleProjectLocally,
   createProjectSessionContext,
+  isConflictProjectContentAligned,
   mergeResolvedProjectState,
   normalizeProjectForConflictComparison,
   pickTaskDeleteBaseUpdatedAtMap,
@@ -310,6 +311,36 @@ export class ProjectOperationConflictService {
       projectId, preservePendingTaskDeletes: true, requiresRemoteProject: false,
       finalizeAsRemote: false, backgroundPersist: false, resumeOnly: true,
       runResolution: async () => { throw new Error('Resume must not create a replacement decision'); },
+    });
+  }
+  /**
+   * Settle a zero-content-difference conflict after proving parity against a
+   * fresh cloud read. This intentionally reuses the durable remote-selection
+   * handoff so the original conflict, operation attempts and export evidence
+   * stay intact instead of merely deleting the IndexedDB record.
+   */
+  async confirmAlignedConflict(
+    projectId: string,
+    options: { expectedResolutionFingerprint?: ResolveConflictInternalOptions['expectedResolutionFingerprint'] } = {},
+  ): Promise<boolean> {
+    return this.resolveConflictInternal({
+      projectId,
+      preservePendingTaskDeletes: true,
+      requiresRemoteProject: true,
+      finalizeAsRemote: true,
+      backgroundPersist: false,
+      forceFreshRemote: true,
+      expectedResolutionFingerprint: options.expectedResolutionFingerprint,
+      requireAlignedProject: true,
+      beforePersist: () => {
+        const ownerUserId = this.auth.currentUserId();
+        return this.actionQueue.getPendingActionsForProject(projectId).length === 0
+          && (!ownerUserId || typeof this.retryQueue.hasProjectRetryForOwner !== 'function'
+            || !this.retryQueue.hasProjectRetryForOwner(projectId, ownerUserId));
+      },
+      runResolution: async (_localProject, remoteProject) => remoteProject
+        ? success(remoteProject)
+        : failure(ErrorCodes.DATA_NOT_FOUND, '远程项目数据不存在'),
     });
   }
   /**
@@ -718,6 +749,30 @@ export class ProjectOperationConflictService {
     options: ResolveConflictInternalOptions,
     context: RemoteAwareConflictContext,
   ): Promise<Project | null> {
+    if (options.requireAlignedProject) {
+      const pendingActions = this.actionQueue.getPendingActionsForProject(context.projectId);
+      const pendingRetry = !!context.sessionContext.ownerUserId
+        && typeof this.retryQueue.hasProjectRetryForOwner === 'function'
+        && this.retryQueue.hasProjectRetryForOwner(
+          context.projectId, context.sessionContext.ownerUserId,
+        );
+      const remoteProject = context.remoteProject;
+      const aligned = !!remoteProject
+        && context.pendingTaskDeleteIds.length === 0
+        && pendingActions.length === 0
+        && !pendingRetry
+        && isConflictProjectContentAligned(context.localProject, remoteProject);
+      if (!aligned) {
+        this.logger.warn('拒绝归档未证明一致的冲突', {
+          projectId: context.projectId,
+          pendingActionCount: pendingActions.length,
+          pendingRetry,
+          pendingTaskDeleteCount: context.pendingTaskDeleteIds.length,
+        });
+        return null;
+      }
+      return remoteProject;
+    }
     const result = await options.runResolution(context.localProject, context.remoteProject);
     if (!this.isProjectSessionContextCurrent(context.sessionContext, 'resolveConflict:resolve', context.projectId)) {
       return null;

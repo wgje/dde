@@ -43,12 +43,16 @@ export class DemoDashboardPreviewComponent implements AfterViewInit {
   @ViewChild(DashboardModalComponent) private dashboard?: DashboardModalComponent;
   @Input({ alias: 'state' }) set stateInput(value: string) {
     this.state.set(value);
-    const explicitLight = value === 'conflicts-design' || value === 'conflicts-design-result' || value.endsWith('-light');
+    const explicitLight = value === 'conflicts-design' || value === 'conflicts-design-result'
+      || value === 'conflicts-aligned' || value === 'conflicts-aligned-result' || value.endsWith('-light');
     this.previewColorMode.set(value.endsWith('-dark') ? 'dark' : explicitLight ? 'light' : null);
     const baseState = value.replace(/-(dark|light)$/, '');
     this.memory.reset(baseState === 'conflicts-empty' ? 'status' : baseState);
     if (baseState === 'conflicts-empty') this.memory.queueSize.set(38);
     if (baseState === 'conflicts-design-result') this.memory.message.set('预览结果：云端未执行同步，冲突仍保留。');
+    if (baseState === 'conflicts-aligned-result') {
+      this.memory.message.set('预览结果：未执行云端同步；原冲突与操作证据仍保留。');
+    }
     this.applyFixtureTab();
   }
   async resolveFixture(): Promise<void> {

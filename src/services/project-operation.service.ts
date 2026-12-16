@@ -698,6 +698,13 @@ export class ProjectOperationService {
     return this.projectConflict.resumeConflictResolution(projectId);
   }
 
+  async confirmAlignedConflict(
+    projectId: string,
+    options: { expectedResolutionFingerprint?: ConflictResolutionFingerprint } = {},
+  ): Promise<boolean> {
+    return this.projectConflict.confirmAlignedConflict(projectId, options);
+  }
+
   async resolveRemoteTombstoneConflict(input: RemoteTombstoneResolutionRequest): Promise<boolean> {
     return this.projectConflict.resolveRemoteTombstoneConflict(input);
   }

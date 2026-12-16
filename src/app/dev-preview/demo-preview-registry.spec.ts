@@ -25,6 +25,8 @@ describe('direct development preview registry', () => {
     expect(resolveDemoPreviewScenario('dashboard', 'conflicts-design')).toBeDefined();
     expect(resolveDemoPreviewScenario('dashboard', 'conflicts-design-result')).toBeDefined();
     expect(resolveDemoPreviewScenario('dashboard', 'conflicts-design-dark')).toBeDefined();
+    expect(resolveDemoPreviewScenario('dashboard', 'conflicts-aligned')).toBeDefined();
+    expect(resolveDemoPreviewScenario('dashboard', 'conflicts-aligned-result')).toBeDefined();
   });
   it('includes recovery decisions and desktop compact sidebar states', () => {
     for (const state of ['failures-focus', 'failures-focus-dark', 'failures-focus-result', 'failures-task-replay', 'failures-task-replay-dark', 'failures-task-replay-result']) {

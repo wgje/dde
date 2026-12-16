@@ -46,6 +46,7 @@ import {
   type ConflictResolutionFingerprint,
 } from '../../../services/project-operation-conflict-fingerprint';
 import type { Connection, Project, Task } from '../../../models';
+import { isConflictProjectContentAligned } from '../../../services/project-operation-conflict-project-state';
 import type {
   LegacyRetryReviewArchiveRecord,
   LegacyRetryReviewEntry,
@@ -66,7 +67,7 @@ import type { LegacyRetryReviewProjection } from '../../core/services/sync/retry
 interface ManualSyncResult { title: string; message: string; requiresConflictReview?: boolean; }
 
 type TabKey = 'status' | 'conflicts' | 'queue';
-type ConflictAction = 'local' | 'remote' | 'merge' | 'plan' | 'resume';
+type ConflictAction = 'local' | 'remote' | 'merge' | 'plan' | 'resume' | 'aligned';
 type LegacyReviewUiResultKind = 'archived' | 'blocked' | 'error' | 'recovered' | 'queued' | 'unknown';
 interface LegacyReviewUiResult {
   kind: LegacyReviewUiResultKind;
@@ -301,6 +302,10 @@ interface ConflictItem {
   autoReport?: AutoResolutionReport;
   /** 当前云端快照是否为本轮冲突中新鲜抓取的版本 */
   remoteSnapshotFresh: boolean;
+  /** 双方项目信息、任务与连接是否仅在同步元数据上不同。 */
+  alignedProjectContent: boolean;
+  /** 冲突仍携带未完成的待删除任务意图，不能按“内容一致”归档。 */
+  hasPendingTaskDeletes: boolean;
   /** 当前 UI 条目对应的持久化冲突指纹，防止旧建议应用到新冲突 */
   sourceFingerprint?: ConflictFingerprint;
   /** 仅用于计划选择与刷新连续性的决策依据指纹；durable CAS 仍使用 sourceFingerprint。 */
@@ -1460,6 +1465,12 @@ export class DashboardModalComponent implements OnInit {
         projectConnections(record.remoteProject),
       )
       : [];
+    const alignedProjectContent = remoteSnapshotFresh && !!record.remoteProject
+      && !(record.pendingTaskDeleteIds?.length)
+      && isConflictProjectContentAligned(
+        { ...record.localProject, tasks: localTasks },
+        { ...record.remoteProject, tasks: remoteTasks },
+      );
 
     // Historical operation evidence is auditable context, not a current remote baseline.
     const autoReport = remoteSnapshotFresh && (resolutionLocalTasks.length > 0 || resolutionRemoteTasks.length > 0)
@@ -1504,6 +1515,8 @@ export class DashboardModalComponent implements OnInit {
       hasStoredDecision: !!record.localHandoff,
       autoReport,
       remoteSnapshotFresh,
+      alignedProjectContent,
+      hasPendingTaskDeletes: (record.pendingTaskDeleteIds?.length ?? 0) > 0,
       sourceFingerprint: captureConflictFingerprint(record, null, this.authService.currentUserId()),
       resolutionFingerprint,
       selectiveMode: true,
@@ -1939,6 +1952,31 @@ export class DashboardModalComponent implements OnInit {
     await this.applyAutoResolutionPlan(conflict);
   }
 
+  /** Settle an exact zero-difference conflict by re-reading cloud parity and retaining its evidence. */
+  async confirmAlignedResolution(conflict: ConflictItem): Promise<void> {
+    if (!this.canConfirmAlignedResolution(conflict) || this.activeResolutions.has(conflict.projectId)) return;
+    this.setResolving(conflict.projectId, true, 'aligned');
+    try {
+      const resolved = await this.projectOps.confirmAlignedConflict(conflict.projectId, {
+        expectedResolutionFingerprint: conflict.resolutionFingerprint,
+      });
+      await this.loadConflicts();
+      if (!resolved || !this.conflictReadVerified
+        || this.conflictItems().some(item => item.projectId === conflict.projectId)) {
+        this.toastService.warning(
+          '尚不能确认一致',
+          '最新云端或本地内容已变化；原冲突、操作记录与双方快照均已保留，请重新核对。',
+        );
+        return;
+      }
+      this.toastService.success('已确认一致并归档', '原冲突与操作证据仍可导出。');
+    } catch {
+      this.toastService.error('确认一致失败', '原冲突与操作证据已保留，请稍后重试。');
+    } finally {
+      this.setResolving(conflict.projectId, false);
+    }
+  }
+
   private storedConflictMatchesItemDecision(
     record: ConflictRecord | null,
     item: ConflictItem,
@@ -1981,7 +2019,7 @@ export class DashboardModalComponent implements OnInit {
     return this.runConflictAction(projectId, strategy);
   }
 
-  private async runConflictAction(projectId: string, action: Exclude<ConflictAction, 'plan'>): Promise<void> {
+  private async runConflictAction(projectId: string, action: Exclude<ConflictAction, 'plan' | 'aligned'>): Promise<void> {
     if (this.activeResolutions.has(projectId)) return;
     this.setResolving(projectId, true, action);
     try {
@@ -2178,6 +2216,8 @@ export class DashboardModalComponent implements OnInit {
         return '正在合并两边修改…';
       case 'plan':
         return '正在按系统建议逐任务处理…';
+      case 'aligned':
+        return '正在复核云端一致性并归档…';
       default:
         return '正在处理冲突…';
     }
@@ -2253,6 +2293,19 @@ export class DashboardModalComponent implements OnInit {
     const selected = (conflict.taskResolutions?.size ?? 0) + (conflict.connectionResolutions?.size ?? 0);
     const pending = this.getPendingConflictSelections(conflict);
     return selected > 0 ? `已选 ${selected} 项${pending > 0 ? ` · 待确认 ${pending} 项` : ''}` : '尚未选择';
+  }
+
+  canConfirmAlignedResolution(conflict: ConflictItem): boolean {
+    return conflict.alignedProjectContent
+      && conflict.remoteSnapshotFresh
+      && !conflict.hasPendingTaskDeletes
+      && !conflict.hasStoredDecision
+      && !conflict.isResolving
+      && !conflict.isOrphan
+      && !conflict.mergeFailure
+      && conflict.remoteTombstoneTaskIds.length === 0
+      && this.taskChoiceCount(conflict) === 0
+      && (conflict.connectionConflictGroups?.length ?? 0) === 0;
   }
 
   canApplySelectiveResolution(conflict: ConflictItem): boolean {

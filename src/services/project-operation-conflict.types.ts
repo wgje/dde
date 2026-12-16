@@ -75,6 +75,8 @@ export interface ResolveConflictInternalOptions {
   resumeOnly?: boolean;
   /** Exact decision basis observed by the caller before a selective plan is applied. */
   expectedResolutionFingerprint?: ConflictResolutionFingerprint;
+  /** Re-read the cloud baseline and settle only when substantive content is identical. */
+  requireAlignedProject?: boolean;
   filterPendingTaskDeletes?: (taskIds: string[]) => string[];
   runResolution: (localProject: Project, remoteProject: Project | undefined) => Promise<Result<Project, OperationError>>;
 }

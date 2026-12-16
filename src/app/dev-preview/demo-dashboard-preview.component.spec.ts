@@ -370,6 +370,58 @@ describe('DemoDashboardPreviewComponent', () => {
       }
     },
   );
+  it('mounts the zero-difference aligned conflict with one evidence-retaining confirmation action', async () => {
+    const network = vi.spyOn(globalThis, 'fetch');
+    const storage = vi.spyOn(Storage.prototype, 'setItem');
+    const fixture = await render('conflicts-aligned');
+    try {
+      const element = fixture.nativeElement as HTMLElement;
+      expect(element.querySelector('.conflict-design')).toBeTruthy();
+      expect(element.querySelector('[data-testid="conflict-aligned-summary"]')).toBeTruthy();
+      expect(element.querySelector('[data-testid="conflict-apply-selective"]')).toBeNull();
+      const confirm = element.querySelector('[data-testid="conflict-confirm-aligned"]') as HTMLButtonElement;
+      expect(confirm).toBeTruthy();
+      expect(confirm.disabled).toBe(false);
+      expect(element.textContent).toContain('本地与云端内容一致');
+      const dashboard = fixture.debugElement.query(By.directive(DashboardModalComponent)).componentInstance as DashboardModalComponent;
+      expect(dashboard.conflictItems()[0].operationConflictSummaries[0].attemptedLocalSummary)
+        .toContain('更早的失败写入任务');
+      confirm.click();
+      await vi.waitFor(() => {
+        fixture.detectChanges();
+        expect(fixture.componentInstance.memory.message()).toContain('尚不能确认一致');
+      });
+      expect(fixture.componentInstance.memory.conflictCount()).toBe(1);
+      expect(await fixture.componentInstance.memory.getAllConflicts()).toHaveLength(1);
+      expect(network).not.toHaveBeenCalled();
+      expect(storage).not.toHaveBeenCalled();
+    } finally {
+      fixture.destroy();
+      network.mockRestore();
+      storage.mockRestore();
+    }
+  });
+
+  it('opens the aligned-conflict result link without executing the confirmation action', async () => {
+    const network = vi.spyOn(globalThis, 'fetch');
+    const storage = vi.spyOn(Storage.prototype, 'setItem');
+    const fixture = await render('conflicts-aligned-result');
+    try {
+      const element = fixture.nativeElement as HTMLElement;
+      expect(element.querySelector('[data-testid="conflict-aligned-summary"]')).toBeTruthy();
+      expect(element.querySelector('[data-testid="conflict-confirm-aligned"]')).toBeTruthy();
+      expect(fixture.componentInstance.memory.message()).toContain('原冲突与操作证据仍保留');
+      expect(fixture.componentInstance.memory.conflictCount()).toBe(1);
+      expect(await fixture.componentInstance.memory.getAllConflicts()).toHaveLength(1);
+      expect(network).not.toHaveBeenCalled();
+      expect(storage).not.toHaveBeenCalled();
+    } finally {
+      fixture.destroy();
+      network.mockRestore();
+      storage.mockRestore();
+    }
+  });
+
   it('keeps two task choices and one application footer within the project surface', async () => {
     const fixture = await render('conflicts-design');
     const element = fixture.nativeElement as HTMLElement;
