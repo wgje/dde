@@ -3,6 +3,8 @@ import { TestBed } from '@angular/core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { DashboardModalComponent } from './dashboard-modal.component';
 import { ActionQueueService } from '../../../services/action-queue.service';
+import { FocusConflictRecoveryService } from '../../../services/focus-conflict-recovery.service';
+import { TaskReplayIdentityConflictRecoveryService } from '../../../services/task-replay-identity-conflict-recovery.service';
 import { SyncStateService } from '../../core/services/sync/sync-state.service';
 import { RetryQueueService } from '../../core/services/sync/retry-queue.service';
 import { AuthService } from '../../../services/auth.service';
@@ -251,6 +253,12 @@ describe('DashboardModalComponent conflict resolution', () => {
     readRawExportEvidence: vi.fn(),
   };
 
+  const focusConflictRecoveryMock = { recoverRemoteFocusConflict: vi.fn() };
+  const taskReplayConflictRecoveryMock = {
+    inspectTaskReplayIdentityConflict: vi.fn(),
+    recoverTaskReplayIdentityConflict: vi.fn(),
+  };
+
   const loggerMock = {
     category: () => ({
       info: vi.fn(),
@@ -282,6 +290,9 @@ describe('DashboardModalComponent conflict resolution', () => {
     projectStateMock.getProjectWithCurrentData.mockReturnValue(undefined);
     projectOpsMock.doesConflictFailureMatchStoredConflict.mockReset();
     projectOpsMock.doesConflictFailureMatchStoredConflict.mockReturnValue(true);
+    focusConflictRecoveryMock.recoverRemoteFocusConflict.mockReset();
+    taskReplayConflictRecoveryMock.inspectTaskReplayIdentityConflict.mockReset();
+    taskReplayConflictRecoveryMock.recoverTaskReplayIdentityConflict.mockReset();
 
     const injector = Injector.create({
       providers: [
@@ -299,6 +310,8 @@ describe('DashboardModalComponent conflict resolution', () => {
         { provide: ProjectStateService, useValue: projectStateMock },
         { provide: DisasterBackupService, useValue: disasterBackupMock },
         { provide: UserSessionService, useValue: userSessionMock },
+        { provide: FocusConflictRecoveryService, useValue: focusConflictRecoveryMock },
+        { provide: TaskReplayIdentityConflictRecoveryService, useValue: taskReplayConflictRecoveryMock },
       ],
     });
 
@@ -790,7 +803,13 @@ describe('DashboardModalComponent conflict resolution', () => {
       expect.objectContaining({
         connectionChoices: { 'conn-local': 'local' },
       }),
-      { backgroundPersist: false },
+      expect.objectContaining({
+        backgroundPersist: false,
+        expectedResolutionFingerprint: expect.objectContaining({
+          schemaVersion: 1,
+          projectId: 'proj-1',
+        }),
+      }),
     );
   });
 
@@ -851,7 +870,7 @@ describe('DashboardModalComponent conflict resolution', () => {
     expect(toastMock.warning).toHaveBeenCalledWith('原决策尚未完成', expect.any(String));
   });
 
-  it('preserves task choices only while the same persisted conflict is reloaded', async () => {
+  it('preserves task choices across timestamp-only recapture and clears them when the decision basis changes', async () => {
     const record = createConflictRecord(true);
     conflictStorageMock.getAllConflicts.mockResolvedValue([record]);
     await component.loadConflicts();
@@ -860,6 +879,19 @@ describe('DashboardModalComponent conflict resolution', () => {
     expect(component.conflictItems()[0].selectiveMode).toBe(true);
     expect(component.conflictItems()[0].taskResolutions?.get('task-1')).toBe('remote');
     conflictStorageMock.getAllConflicts.mockResolvedValueOnce([{ ...record, conflictedAt: '2026-12-04T10:00:00Z' }]);
+    await component.loadConflicts();
+    expect(component.conflictItems()[0].selectiveMode).toBe(true);
+    expect(component.conflictItems()[0].taskResolutions?.get('task-1')).toBe('remote');
+    conflictStorageMock.getAllConflicts.mockResolvedValueOnce([{
+      ...record,
+      conflictedAt: '2026-12-04T10:01:00Z',
+      remoteVersion: (record.remoteVersion ?? 0) + 1,
+      remoteProject: {
+        ...record.remoteProject!,
+        version: (record.remoteProject?.version ?? 0) + 1,
+        tasks: [createTask('task-1', '远端新内容', '2026-03-30T00:20:00.000Z')],
+      },
+    }]);
     await component.loadConflicts();
     expect(component.conflictItems()[0].selectiveMode).toBe(true);
     expect(component.conflictItems()[0].taskResolutions).toBeUndefined();
@@ -1069,7 +1101,7 @@ describe('DashboardModalComponent conflict resolution', () => {
         }),
         appliedBy: 'mixed',
       }),
-      { backgroundPersist: false },
+      expect.objectContaining({ backgroundPersist: false }),
     );
     expect(projectOpsMock.resolveConflict).not.toHaveBeenCalled();
     expect(loadConflictsSpy).toHaveBeenCalled();
@@ -1194,6 +1226,77 @@ describe('DashboardModalComponent conflict resolution', () => {
       '冲突已更新',
       '冲突数据已变化，已刷新列表，请基于最新状态重新应用系统建议',
     );
+  });
+
+  it('保留逐项选择并在后台同义重捕获后继续应用，而不是重置为 0/3', async () => {
+    const base = createConflictRecord(true);
+    const localTasks = [
+      createTask('task-1', '本地一', '2026-03-30T00:05:00.000Z'),
+      createTask('task-2', '本地二', '2026-03-30T00:05:00.000Z'),
+      createTask('task-3', '本地三', '2026-03-30T00:05:00.000Z'),
+    ];
+    const remoteTasks = [
+      createTask('task-1', '云端一', '2026-03-30T00:10:00.000Z'),
+      createTask('task-2', '云端二', '2026-03-30T00:10:00.000Z'),
+      createTask('task-3', '云端三', '2026-03-30T00:10:00.000Z'),
+    ];
+    const baseOperationConflict = {
+      actionId: 'action-task-1',
+      actionType: 'task:update' as const,
+      entityType: 'task' as const,
+      entityId: 'task-1',
+      projectId: 'proj-1',
+      operationId: 'attempt-1',
+      localEntity: localTasks[0],
+      remoteEntity: remoteTasks[0],
+      code: 'TASK_REMOTE_NEWER',
+      message: '远端任务更新较新',
+      details: { taskId: 'task-1', projectId: 'proj-1', reason: 'remote-newer' },
+      conflictedAt: '2026-03-30T00:00:00.000Z',
+      reason: 'remote-newer' as const,
+    };
+    const originalRecord: ConflictRecord = {
+      ...base,
+      localProject: { ...base.localProject, tasks: localTasks },
+      remoteProject: { ...base.remoteProject!, tasks: remoteTasks },
+      operationConflicts: [baseOperationConflict],
+    };
+    const recapturedRecord: ConflictRecord = {
+      ...originalRecord,
+      localProject: {
+        ...originalRecord.localProject,
+        tasks: [localTasks[2], localTasks[0], localTasks[1]],
+      },
+      conflictedAt: '2026-03-30T00:00:08.000Z',
+      operationConflicts: [{
+        ...baseOperationConflict,
+        actionId: 'action-task-1-retry',
+        operationId: 'attempt-2',
+        conflictedAt: '2026-03-30T00:00:08.000Z',
+      }],
+    };
+    conflictStorageMock.getAllConflicts
+      .mockResolvedValueOnce([originalRecord])
+      .mockResolvedValue([recapturedRecord]);
+    conflictStorageMock.getConflict.mockResolvedValue(recapturedRecord);
+    projectOpsMock.resolveConflictWithPlan.mockResolvedValueOnce(false);
+
+    await component.loadConflicts();
+    component.onTaskSelectionChange('proj-1', new Map([
+      ['task-1', 'local'], ['task-2', 'remote'], ['task-3', 'local'],
+    ]));
+    const selectedConflict = component.conflictItems()[0];
+    expect(component.selectedConflictChoiceCount(selectedConflict)).toBe(3);
+
+    await component.applySelectiveResolution(selectedConflict);
+
+    expect(toastMock.warning).not.toHaveBeenCalledWith(
+      '冲突已更新',
+      '冲突数据已变化，已刷新列表，请基于最新状态重新应用系统建议',
+    );
+    expect(projectOpsMock.resolveConflictWithPlan).toHaveBeenCalledOnce();
+    expect(component.conflictItems()[0].taskResolutions?.size).toBe(3);
+    expect(component.conflictItems()[0].conflictKey).toBe(selectedConflict.conflictKey);
   });
 
   it('exports via the read-only evidence read without a promoting getConflict', async () => {
@@ -1789,6 +1892,97 @@ describe('DashboardModalComponent conflict resolution', () => {
     expect(toastMock.success).not.toHaveBeenCalled();
   });
 
+
+  it('wires Focus conflict recovery to explicit remote and new-local-operation paths', async () => {
+    const item = {
+      action: {
+        id: 'focus-conflict-action', operationId: 'focus-conflict-operation', type: 'update',
+        entityType: 'focus-session', entityId: 'focus-session-1',
+        payload: { record: { id: 'focus-session-1' }, sourceUserId: 'user-1' },
+        timestamp: 1, retryCount: 1, syncState: 'dead_letter',
+        lastError: 'FOCUS_CONSOLE_SAVE_FAILED | 远端专注会话已更新，本地变更已保留等待处理',
+      },
+      failedAt: '2026-12-16T00:00:00.000Z', reason: 'remote-newer',
+    } as unknown as DeadLetterItem;
+    actionQueueMock.deadLetterQueue.set([item]);
+    component.conflictRecoveryMessage.set(null);
+    focusConflictRecoveryMock.recoverRemoteFocusConflict
+      .mockResolvedValueOnce({
+        status: 'resolved', decision: 'apply-local-as-new-operation',
+        archive: { archiveId: 'archive-1', decision: 'apply-local-as-new-operation' },
+        deadLetters: [], replacement: { actionId: 'new-action', operationId: 'new-operation' },
+      })
+      .mockResolvedValueOnce({ status: 'remote-unavailable' });
+
+    await component.resolveFocusConflict(item, 'apply-local');
+    expect(focusConflictRecoveryMock.recoverRemoteFocusConflict).toHaveBeenCalledWith(
+      item.action.id, item, 'apply-local',
+    );
+    expect(component.conflictRecoveryMessage()?.text).toContain('新的本地专注 operation');
+    expect(component.hasExplicitConflictRecovery()).toBe(true);
+
+    await component.resolveFocusConflict(item, 'keep-remote');
+    expect(component.conflictRecoveryMessage()?.text).toContain('无法读取同账号云端证据');
+    expect(actionQueueMock.retryDeadLetter).not.toHaveBeenCalled();
+    expect(actionQueueMock.dismissDeadLetter).not.toHaveBeenCalled();
+    actionQueueMock.deadLetterQueue.set([]);
+  });
+
+  it('requires task replay evidence inspection before exposing the two recovery choices', async () => {
+    const candidateData = createTask('task-replay-1', '候选任务', '2026-12-16T00:01:00.000Z');
+    const item: DeadLetterItem = {
+      action: {
+        id: 'task-replay-action', operationId: 'task-replay-operation', type: 'update',
+        entityType: 'task', entityId: candidateData.id,
+        payload: {
+          task: createTask(candidateData.id, '原任务', '2026-12-16T00:01:00.000Z'),
+          projectId: 'project-1', sourceUserId: 'user-1', writeIntent: 'task_full_upsert',
+        },
+        timestamp: 1, retryCount: 1, syncState: 'dead_letter',
+        lastError: 'SYNC_TASK_REPLAY_IDENTITY_CONFLICT | 任务回放身份冲突，已保留原操作并隔离',
+      },
+      failedAt: '2026-12-16T00:02:00.000Z', reason: 'business',
+    };
+    const inspection = {
+      status: 'ready' as const,
+      item,
+      retryCandidates: [{
+        id: 'retry-1', type: 'task' as const, operation: 'upsert' as const,
+        data: candidateData, projectId: 'project-1', retryCount: 1, createdAt: 1,
+        sourceUserId: 'user-1', operationId: 'retry-operation-1',
+      }],
+      remoteEvidence: {
+        ownerUserId: 'user-1', projectId: 'project-1', taskId: candidateData.id,
+        readAt: '2026-12-16T00:03:00.000Z',
+        row: { id: candidateData.id, project_id: 'project-1', title: '云端任务', content: '云端正文' },
+      },
+    };
+    actionQueueMock.deadLetterQueue.set([item]);
+    component.taskConflictInspection.set(null);
+    component.conflictRecoveryMessage.set(null);
+    taskReplayConflictRecoveryMock.inspectTaskReplayIdentityConflict.mockResolvedValueOnce(inspection);
+    taskReplayConflictRecoveryMock.recoverTaskReplayIdentityConflict.mockResolvedValueOnce({
+      status: 'resolved', decision: 'use-action-payload-preserve-conflict',
+      archive: { archiveId: 'archive-2' }, deadLetters: [], requeued: true, keptRetryCandidate: false,
+    });
+
+    await component.resolveTaskReplayConflict(item, 'use-action-payload-preserve-conflict');
+    expect(taskReplayConflictRecoveryMock.inspectTaskReplayIdentityConflict).toHaveBeenCalledWith(
+      item.action.id, item,
+    );
+    expect(taskReplayConflictRecoveryMock.recoverTaskReplayIdentityConflict).not.toHaveBeenCalled();
+    expect(component.taskInspectionFor(item)?.status).toBe('ready');
+    expect(component.taskCandidatePreview(inspection)).toContain('候选任务');
+    expect(component.taskRemotePreview(inspection)).toContain('云端任务');
+
+    await component.resolveTaskReplayConflict(item, 'use-action-payload-preserve-conflict');
+    expect(taskReplayConflictRecoveryMock.recoverTaskReplayIdentityConflict).toHaveBeenCalledWith(
+      item.action.id, item, 'use-action-payload-preserve-conflict',
+    );
+    expect(component.conflictRecoveryMessage()?.text).toContain('原 operation/payload');
+    expect(actionQueueMock.dismissDeadLetter).not.toHaveBeenCalled();
+    actionQueueMock.deadLetterQueue.set([]);
+  });
 
   describe('raw evidence fallback', () => {
     const rawEvidence = {

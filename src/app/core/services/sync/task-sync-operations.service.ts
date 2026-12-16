@@ -16,6 +16,7 @@ import type {
 import { TaskSyncPositionService } from './task-sync-position.service';
 import { TaskSyncPushService } from './task-sync-push.service';
 import { TaskSyncQueryService } from './task-sync-query.service';
+import type { TaskReplayRemoteEvidenceReadResult } from '../../../../services/queue-conflict-recovery.helpers';
 
 export type { TaskPurgeResult, TombstoneQueryResult } from './task-sync-operations.types';
 
@@ -55,6 +56,14 @@ export class TaskSyncOperationsService {
     input: TaskActionQueueReplayInput,
   ): Promise<TaskActionQueueReplayResult> {
     return await this.pushOps.pushTaskFromActionQueue(input);
+  }
+
+  async readTaskReplayRemoteEvidence(
+    task: Task,
+    projectId: string,
+    ownerUserId: string,
+  ): Promise<TaskReplayRemoteEvidenceReadResult> {
+    return await this.pushOps.readTaskReplayRemoteEvidence(task, projectId, ownerUserId);
   }
 
   /** unknown-outcome（timeout/abort）任务写入的重放前对账（委托 TaskSyncPushService）。 */

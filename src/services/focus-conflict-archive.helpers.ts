@@ -4,10 +4,26 @@ import type { DeadLetterItem, FocusSessionPayload } from './action-queue.types';
 import { canonicalizePersistedValue } from './action-queue-identity.helpers';
 import { filterArchivedFocusDeadLetters } from './focus-conflict-archive-queue.helpers';
 import { writeDeadLetterSnapshotTransaction } from './queue-backup-deadletter-write.helpers';
+import { isSyncOperationId } from '../utils/sync-operation-id';
+import {
+  assertTaskReplayIdentityConflictArchives,
+  createTaskReplayIdentityConflictArchive,
+  isPreservedRemoteFocusConflict,
+  verifyTaskReplayIdentityConflictArchive,
+  type TaskReplayIdentityConflictArchive,
+  type TaskReplayIdentityConflictArchiveInput,
+} from './queue-conflict-recovery.helpers';
+export { isPreservedRemoteFocusConflict } from './queue-conflict-recovery.helpers';
 
 export interface FocusConflictRemoteEvidence {
   record: FocusSessionRecord;
   readAt: string;
+}
+export interface FocusConflictLocalReplacement {
+  kind: 'apply-local-as-new-operation';
+  operationId: string;
+  payload: FocusSessionPayload;
+  createdAt: string;
 }
 export interface FocusConflictArchive {
   archiveId: string;
@@ -17,10 +33,12 @@ export interface FocusConflictArchive {
   itemDigest: string;
   /** Absent only on legacy schema-1 archives created before remote evidence was covered. */
   remoteEvidenceDigest?: string;
-  decision: 'keep-remote-preserve-local';
+  decision: 'keep-remote-preserve-local' | 'apply-local-as-new-operation';
   archivedAt: string;
   item: DeadLetterItem;
   remoteEvidence: FocusConflictRemoteEvidence;
+  replacement?: FocusConflictLocalReplacement;
+  replacementDigest?: string;
 }
 export interface FocusConflictArchiveRecord {
   id: string;
@@ -30,6 +48,8 @@ export interface FocusConflictArchiveRecord {
   archives: FocusConflictArchive[];
   /** Independent project decisions share the existing atomic archive/export envelope. */
   projectResolutions?: ProjectConflictResolutionArchive[];
+  /** Task replay identity decisions retain both the original action and every conflicting retry candidate. */
+  taskReplayIdentityConflicts?: TaskReplayIdentityConflictArchive[];
 }
 interface DeadLetterRecord {
   id: string;
@@ -40,17 +60,31 @@ interface DeadLetterRecord {
 export type FocusConflictArchiveResult =
   | { status: 'archived' | 'already-archived'; archive: FocusConflictArchive; deadLetters: DeadLetterItem[] }
   | { status: 'owner-stale' | 'storage-failed' }
-  | { status: 'rejected'; reason: 'invalid-evidence' | 'source-missing' | 'identity-conflict' };
+  | { status: 'rejected'; reason: 'invalid-evidence' | 'source-missing' | 'identity-conflict' | 'replacement-missing' };
+export type TaskReplayIdentityConflictArchiveResult =
+  | {
+    status: 'archived' | 'already-archived';
+    archive: TaskReplayIdentityConflictArchive;
+    deadLetters: DeadLetterItem[];
+    sourceRemoved: boolean;
+  }
+  | { status: 'owner-stale' | 'storage-failed' }
+  | {
+    status: 'rejected';
+    reason:
+      | 'invalid-source'
+      | 'invalid-evidence'
+      | 'invalid-attempt-evidence'
+      | 'missing-conflict-evidence'
+      | 'invalid-supersession-token'
+      | 'source-missing'
+      | 'identity-conflict';
+  };
 type StoreOptions = { storeName: string; ownerUserId: string; deadLetterId: string; archiveRecordId: string };
 type Snapshot = { deadLetters?: DeadLetterRecord; archiveRecord?: FocusConflictArchiveRecord };
 
 export function getFocusConflictArchiveRecordId(ownerUserId: string): string {
   return `focus-conflict-archive:${ownerUserId}`;
-}
-export function isPreservedRemoteFocusConflict(item: DeadLetterItem): boolean {
-  return item.action.entityType === 'focus-session'
-    && (item.reason === 'remote-newer'
-      || item.action.lastError?.includes('远端专注会话已更新，本地变更已保留等待处理') === true);
 }
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
@@ -112,6 +146,40 @@ async function digest(value: unknown): Promise<string> {
   const hash = await crypto.subtle.digest('SHA-256', bytes);
   return `sha256:${Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('')}`;
 }
+export function isValidFocusConflictLocalReplacement(
+  owner: string,
+  item: DeadLetterItem,
+  remote: FocusConflictRemoteEvidence,
+  replacement: FocusConflictLocalReplacement,
+): boolean {
+  if (!isRecord(replacement)
+    || replacement.kind !== 'apply-local-as-new-operation'
+    || !isSyncOperationId(replacement.operationId)
+    || replacement.operationId === item.action.operationId
+    || !timestamp(replacement.createdAt)) return false;
+  const originalPayload = item.action.payload as unknown as FocusSessionPayload;
+  const payload = replacement.payload;
+  if (!isRecord(payload) || payload.sourceUserId !== owner
+    || !validSession(payload.record, owner, item.action.entityId)) return false;
+  const originalSnapshot = originalPayload.record.snapshot;
+  const replacementSnapshot = payload.record.snapshot;
+  const { savedAt: _savedAt, ...replacementSnapshotFields } = replacementSnapshot;
+  const { savedAt: _originalSavedAt, ...originalSnapshotFields } = originalSnapshot;
+  const replacementTime = Date.parse(replacementSnapshot.savedAt);
+  const remoteTime = Math.max(
+    Date.parse(remote.record.snapshot.savedAt),
+    Date.parse(remote.record.updatedAt),
+  );
+  if (canonicalizePersistedValue(replacementSnapshotFields) !== canonicalizePersistedValue(originalSnapshotFields)
+    || payload.record.startedAt !== originalPayload.record.startedAt
+    || payload.record.updatedAt !== replacementSnapshot.savedAt
+    || replacementTime <= Date.parse(originalPayload.record.snapshot.savedAt)
+    || replacementTime < remoteTime) return false;
+  return replacementSnapshot.focusMode
+    ? payload.record.endedAt === null
+    : payload.record.endedAt === payload.record.updatedAt;
+}
+
 function validEvidence(owner: string, item: DeadLetterItem, evidence: FocusConflictRemoteEvidence): boolean {
   if (!owner || !isRecord(item) || !isRecord(item.action) || !isPreservedRemoteFocusConflict(item)
     || !item.action.id || !item.action.operationId || item.action.type !== 'update'
@@ -142,16 +210,23 @@ export function assertFocusConflictArchiveRecordShape(
     || value['ownerUserId'] !== ownerUserId || value['kind'] !== 'focus-conflict-archive'
     || value['schemaVersion'] !== 1 || !Array.isArray(value['archives'])) throw new Error('Invalid Focus archive');
   assertProjectConflictResolutionArchives(value['projectResolutions'], ownerUserId);
+  assertTaskReplayIdentityConflictArchives(value['taskReplayIdentityConflicts'], ownerUserId);
   const identities = new Set<string>(); const ids = new Set<string>();
   for (const candidate of value['archives']) {
     if (!isRecord(candidate) || !isRecord(candidate['item']) || !isRecord(candidate['remoteEvidence'])) throw new Error('Invalid Focus archive entry');
     const entry = candidate as unknown as FocusConflictArchive;
-    if (entry.ownerUserId !== ownerUserId || entry.decision !== 'keep-remote-preserve-local'
+    const keepRemote = entry.decision === 'keep-remote-preserve-local';
+    const applyLocal = entry.decision === 'apply-local-as-new-operation';
+    if (entry.ownerUserId !== ownerUserId || (!keepRemote && !applyLocal)
       || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(entry.archiveId)
       || !timestamp(entry.archivedAt) || !validEvidence(ownerUserId, entry.item, entry.remoteEvidence)
       || entry.identityKey !== identityKey(ownerUserId, entry.item)
       || !/^sha256:[a-f0-9]{64}$/.test(entry.actionDigest) || !/^sha256:[a-f0-9]{64}$/.test(entry.itemDigest)
       || (entry.remoteEvidenceDigest !== undefined && !/^sha256:[a-f0-9]{64}$/.test(entry.remoteEvidenceDigest))
+      || (keepRemote && (entry.replacement !== undefined || entry.replacementDigest !== undefined))
+      || (applyLocal && (!entry.replacement
+        || !isValidFocusConflictLocalReplacement(ownerUserId, entry.item, entry.remoteEvidence, entry.replacement)
+        || !/^sha256:[a-f0-9]{64}$/.test(entry.replacementDigest ?? '')))
       || identities.has(entry.identityKey) || ids.has(entry.archiveId)) {
       throw new Error('Focus archive identity mismatch');
     }
@@ -169,12 +244,20 @@ export async function decodeFocusConflictArchiveRecord(
     const remoteEvidenceDigest = entry.remoteEvidenceDigest === undefined
       ? null
       : await digest(entry.remoteEvidence);
+    const replacementDigest = entry.replacement === undefined ? null : await digest(entry.replacement);
     if (entry.actionDigest !== await digest(actionIdentity(entry.item)) || entry.itemDigest !== await digest(entry.item)
-      || (remoteEvidenceDigest !== null && entry.remoteEvidenceDigest !== remoteEvidenceDigest)) {
+      || (remoteEvidenceDigest !== null && entry.remoteEvidenceDigest !== remoteEvidenceDigest)
+      || (entry.decision === 'apply-local-as-new-operation'
+        && (replacementDigest === null || entry.replacementDigest !== replacementDigest))
+      || (entry.decision === 'keep-remote-preserve-local'
+        && (replacementDigest !== null || entry.replacementDigest !== undefined))) {
       throw new Error('Focus archive digest mismatch');
     }
   }
   for (const entry of value.projectResolutions ?? []) await verifyProjectConflictResolutionArchive(entry);
+  for (const entry of value.taskReplayIdentityConflicts ?? []) {
+    await verifyTaskReplayIdentityConflictArchive(entry);
+  }
   return structuredClone(value);
 }
 
@@ -226,16 +309,27 @@ function compareAndWrite(
 export async function archiveFocusConflictInDatabase(
   db: IDBDatabase, options: StoreOptions, original: DeadLetterItem,
   remoteEvidence: FocusConflictRemoteEvidence, isCurrent: () => boolean,
+  replacement?: FocusConflictLocalReplacement,
 ): Promise<FocusConflictArchiveResult> {
   try {
     const item = structuredClone(original); const remote = structuredClone(remoteEvidence);
-    if (!validEvidence(options.ownerUserId, item, remote)) return { status: 'rejected', reason: 'invalid-evidence' };
+    const replacementCopy = replacement === undefined ? undefined : structuredClone(replacement);
+    if (!validEvidence(options.ownerUserId, item, remote)
+      || (replacementCopy !== undefined
+        && !isValidFocusConflictLocalReplacement(options.ownerUserId, item, remote, replacementCopy))) {
+      return { status: 'rejected', reason: 'invalid-evidence' };
+    }
     if (!isCurrent()) return { status: 'owner-stale' };
+    const replacementDigest = replacementCopy === undefined ? undefined : await digest(replacementCopy);
     const entry: FocusConflictArchive = {
       archiveId: crypto.randomUUID(), ownerUserId: options.ownerUserId, identityKey: identityKey(options.ownerUserId, item),
       actionDigest: await digest(actionIdentity(item)), itemDigest: await digest(item),
       remoteEvidenceDigest: await digest(remote),
-      decision: 'keep-remote-preserve-local', archivedAt: new Date().toISOString(), item, remoteEvidence: remote,
+      decision: replacementCopy
+        ? 'apply-local-as-new-operation'
+        : 'keep-remote-preserve-local',
+      archivedAt: new Date().toISOString(), item, remoteEvidence: remote,
+      ...(replacementCopy ? { replacement: replacementCopy, replacementDigest } : {}),
     };
     for (let attempt = 0; attempt < 4; attempt += 1) {
       if (!isCurrent()) return { status: 'owner-stale' };
@@ -243,8 +337,10 @@ export async function archiveFocusConflictInDatabase(
       const existing = snapshot.archiveRecord?.archives.find(value => value.identityKey === entry.identityKey);
       if (existing) {
         const existingEvidenceDigest = existing.remoteEvidenceDigest ?? await digest(existing.remoteEvidence);
-        return existing.actionDigest === entry.actionDigest && existing.itemDigest === entry.itemDigest
+        return existing.decision === entry.decision
+          && existing.actionDigest === entry.actionDigest && existing.itemDigest === entry.itemDigest
           && existingEvidenceDigest === entry.remoteEvidenceDigest
+          && existing.replacementDigest === entry.replacementDigest
           ? { status: 'already-archived', archive: existing, deadLetters: withoutArchived(snapshot.deadLetters?.deadLetters ?? [], snapshot.archiveRecord) }
           : { status: 'rejected', reason: 'identity-conflict' };
       }
@@ -270,6 +366,123 @@ export async function archiveFocusConflictInDatabase(
   } catch { /* A failed transaction/readback must retain the caller's source. */ }
   return { status: 'storage-failed' };
 }
+export async function archiveTaskReplayIdentityConflictInDatabase(
+  db: IDBDatabase,
+  options: StoreOptions,
+  original: DeadLetterItem,
+  input: Omit<TaskReplayIdentityConflictArchiveInput, 'ownerUserId' | 'item'>,
+  removeSource: boolean,
+  isCurrent: () => boolean,
+): Promise<TaskReplayIdentityConflictArchiveResult> {
+  try {
+    if (!isCurrent()) return { status: 'owner-stale' };
+    const item = structuredClone(original);
+    const created = await createTaskReplayIdentityConflictArchive({
+      ...input,
+      ownerUserId: options.ownerUserId,
+      item,
+    });
+    if (created.status === 'rejected') return created;
+    const entry = created.archive;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      if (!isCurrent()) return { status: 'owner-stale' };
+      const snapshot = await readSnapshot(db, options);
+      const current = snapshot.deadLetters?.deadLetters ?? [];
+      const existing = snapshot.archiveRecord?.taskReplayIdentityConflicts
+        ?.find(value => value.resolutionKey === entry.resolutionKey);
+      if (existing) {
+        if (existing.evidenceKey !== entry.evidenceKey || existing.decision !== entry.decision) {
+          return { status: 'rejected', reason: 'identity-conflict' };
+        }
+        const sourcePresent = current.some(value => signature(value) === signature(item));
+        if (!removeSource || !sourcePresent) {
+          return {
+            status: 'already-archived',
+            archive: existing,
+            deadLetters: current,
+            sourceRemoved: !sourcePresent,
+          };
+        }
+        const deadLetters = current.filter(value => signature(value) !== signature(item));
+        const nextDeadLetters: DeadLetterRecord = {
+          ...snapshot.deadLetters,
+          id: options.deadLetterId,
+          ownerUserId: options.ownerUserId,
+          deadLetters,
+          savedAt: new Date().toISOString(),
+        };
+        const committed = await compareAndWrite(
+          db, options, snapshot, nextDeadLetters, snapshot.archiveRecord, isCurrent,
+        );
+        if (committed === 'retry') continue;
+        if (committed !== 'committed') return { status: committed };
+        const readback = await readSnapshot(db, options);
+        if ((readback.deadLetters?.deadLetters ?? []).some(value => signature(value) === signature(item))) {
+          return { status: 'storage-failed' };
+        }
+        return {
+          status: 'already-archived',
+          archive: readback.archiveRecord?.taskReplayIdentityConflicts
+            ?.find(value => value.archiveId === existing.archiveId) ?? existing,
+          deadLetters: readback.deadLetters?.deadLetters ?? [],
+          sourceRemoved: true,
+        };
+      }
+      if (current.filter(value => value.action?.id === item.action.id
+        && value.action.operationId === item.action.operationId).length !== 1
+        || !current.some(value => signature(value) === signature(item))) {
+        return { status: 'rejected', reason: 'source-missing' };
+      }
+      const nextArchive: FocusConflictArchiveRecord = {
+        ...snapshot.archiveRecord,
+        id: options.archiveRecordId,
+        kind: 'focus-conflict-archive',
+        schemaVersion: 1,
+        ownerUserId: options.ownerUserId,
+        archives: snapshot.archiveRecord?.archives ?? [],
+        taskReplayIdentityConflicts: [
+          ...(snapshot.archiveRecord?.taskReplayIdentityConflicts ?? []),
+          entry,
+        ],
+      };
+      const deadLetters = removeSource
+        ? current.filter(value => signature(value) !== signature(item))
+        : current;
+      const nextDeadLetters: DeadLetterRecord = {
+        ...snapshot.deadLetters,
+        id: options.deadLetterId,
+        ownerUserId: options.ownerUserId,
+        deadLetters,
+        savedAt: new Date().toISOString(),
+      };
+      const committed = await compareAndWrite(db, options, snapshot, nextDeadLetters, nextArchive, isCurrent);
+      if (committed === 'retry') continue;
+      if (committed !== 'committed') return { status: committed };
+      const readback = await readSnapshot(db, options);
+      const archived = readback.archiveRecord?.taskReplayIdentityConflicts
+        ?.find(value => value.archiveId === entry.archiveId);
+      if (!archived || canonicalizePersistedValue(archived) !== canonicalizePersistedValue(entry)
+        || (removeSource && readback.deadLetters?.deadLetters.some(value => signature(value) === signature(item)))) {
+        return { status: 'storage-failed' };
+      }
+      return {
+        status: 'archived',
+        archive: archived,
+        deadLetters: readback.deadLetters?.deadLetters ?? [],
+        sourceRemoved: removeSource,
+      };
+    }
+  } catch { /* A failed transaction/readback must retain the caller's source. */ }
+  return { status: 'storage-failed' };
+}
+
+export async function readTaskReplayIdentityConflictArchivesInDatabase(
+  db: IDBDatabase,
+  options: StoreOptions,
+): Promise<TaskReplayIdentityConflictArchive[]> {
+  return (await readSnapshot(db, options)).archiveRecord?.taskReplayIdentityConflicts ?? [];
+}
+
 export async function readFocusConflictArchivesInDatabase(db: IDBDatabase, options: StoreOptions): Promise<FocusConflictArchive[]> {
   return (await readSnapshot(db, options)).archiveRecord?.archives ?? [];
 }

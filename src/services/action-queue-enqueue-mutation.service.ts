@@ -11,7 +11,7 @@ import {
   QueuedAction,
 } from './action-queue.types';
 import { createSyncOperationId } from '../utils/sync-operation-id';
-import { extractPendingTaskConflictEvidenceMarkerSuffix } from './action-queue-task-conflict-evidence.helpers';
+import { extractTaskConflictEvidenceMarkerSuffix } from './action-queue-task-conflict-evidence.helpers';
 import {
   persistBulkDurableEnqueueMutation,
   runBulkDurableEnqueue,
@@ -322,7 +322,7 @@ export class ActionQueueEnqueueMutationService {
       existing.retryCount === 0 &&
       existing.syncState !== 'syncing' &&
       existing.syncState !== 'held' &&
-      extractPendingTaskConflictEvidenceMarkerSuffix(existing.lastError) === undefined
+      extractTaskConflictEvidenceMarkerSuffix(existing.lastError) === undefined
     );
   }
 

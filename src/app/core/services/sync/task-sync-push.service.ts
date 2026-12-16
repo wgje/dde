@@ -6,6 +6,7 @@ import type { TaskTombstoneRow } from '../../../../models/supabase-auxiliary-typ
 import { nowISO } from '../../../../utils/date';
 import { isPermanentFailureError, PermanentFailureError } from '../../../../utils/permanent-failure-error';
 import { createRetryDeferredError, isRetryDeferredError } from '../../../../utils/retry-deferred-error';
+import { isBrowserNetworkSuspendedWindow } from '../../../../utils/browser-network-suspension';
 import { supabaseErrorToError, type EnhancedError } from '../../../../utils/supabase-error';
 import { TaskSyncOperationsBase } from './task-sync-operations-base.service';
 import type {
@@ -16,6 +17,7 @@ import type {
   TaskPushRequest,
 } from './task-sync-operations.types';
 import type { TaskWriteIntent } from '../../../../services/sync-rpc-client.service';
+import type { TaskReplayRemoteEvidenceReadResult } from '../../../../services/queue-conflict-recovery.helpers';
 import type { RetryQueueUnknownOutcomeReconcileResult } from './retry-queue.types';
 import { TaskSyncPushFailureController } from './task-sync-push-failure.controller';
 import { captureSyncResponseVersion } from './sync-response-version-guard';
@@ -106,6 +108,49 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
       }
 
       return await this.retryTaskPushAfterAuthError(client, request, enhanced);
+    }
+  }
+
+  async readTaskReplayRemoteEvidence(
+    task: Task,
+    projectId: string,
+    ownerUserId: string,
+  ): Promise<TaskReplayRemoteEvidenceReadResult> {
+    if (!task?.id || !projectId || !ownerUserId) {
+      return { status: 'unavailable', reason: 'invalid-identity' };
+    }
+    if (isBrowserNetworkSuspendedWindow()) {
+      return { status: 'unavailable', reason: 'browser-suspended' };
+    }
+    const client = this.getSupabaseClient();
+    if (!client) return { status: 'unavailable', reason: 'client-unavailable' };
+    let sessionUserId: string | undefined;
+    try {
+      const { data: { session } } = await client.auth.getSession();
+      sessionUserId = session?.user?.id;
+    } catch {
+      return { status: 'unavailable', reason: 'session-unavailable' };
+    }
+    if (sessionUserId !== ownerUserId) {
+      return { status: 'unavailable', reason: 'owner-mismatch' };
+    }
+    try {
+      const { remoteRow } = await loadRemoteTaskWriteSnapshot(client, task, projectId);
+      if (remoteRow && (remoteRow['id'] !== task.id || remoteRow['project_id'] !== projectId)) {
+        return { status: 'unavailable', reason: 'remote-identity-mismatch' };
+      }
+      return {
+        status: 'ready',
+        evidence: {
+          ownerUserId,
+          projectId,
+          taskId: task.id,
+          readAt: new Date().toISOString(),
+          row: remoteRow ? structuredClone(remoteRow) : null,
+        },
+      };
+    } catch {
+      return { status: 'unavailable', reason: 'read-failed' };
     }
   }
 
