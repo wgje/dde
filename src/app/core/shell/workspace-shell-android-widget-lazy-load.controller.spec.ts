@@ -43,6 +43,57 @@ afterEach(() => {
 });
 
 describe('WorkspaceShellAndroidWidgetLazyLoadController', () => {
+  it.each(['bootstrapTicket', 'bootstrapTicketId'] as const)(
+    'does not publish an old callback or stall a renewed %s with the same nonce', async field => {
+      const owner = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+      const request: AndroidWidgetBootstrapRequest = {
+        ...VALID_BOOTSTRAP_REQUEST, deviceSecret: null, clientVersion: '1.0',
+        originOwnerUserId: owner, bootstrapPhase: 'register',
+        bootstrapTicket: 'v1.abcdefghijklmnop.abcdefghijklmnopqrstuv',
+        bootstrapTicketId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      };
+      const renewed = { ...request, [field]: field === 'bootstrapTicket'
+        ? 'v1.ponmlkjihgfedcba.abcdefghijklmnopqrstuv'
+        : 'cccccccc-cccc-4ccc-8ccc-cccccccccccc' };
+      const pendingBootstrap = signal<AndroidWidgetBootstrapRequest | null>(request);
+      const pendingCallback = signal<AndroidWidgetBootstrapCallbackResult | null>(null);
+      let resolveFirst!: (value: unknown) => void;
+      let resolveSecond!: (value: unknown) => void;
+      const completeAndroidBootstrap = vi.fn()
+        .mockReturnValueOnce(new Promise(resolve => { resolveFirst = resolve; }))
+        .mockReturnValueOnce(new Promise(resolve => { resolveSecond = resolve; }));
+      const assign = vi.fn();
+      const controller = new WorkspaceShellAndroidWidgetLazyLoadController({
+        getStorage: () => window.sessionStorage, pendingBootstrap, pendingCallback,
+        deferredStartupEntryIntent: signal<StartupEntryIntent | null>(null),
+        currentUserId: () => owner, isSessionInitialized: () => true, completeAndroidBootstrap,
+        consumeStartupEntryIntent: vi.fn(),
+        beforeUnloadManager: { suppressNextConfirmation: vi.fn() }, logger: { warn: vi.fn() },
+        getWindow: () => ({ location: { assign, replace: vi.fn() } }),
+        getDocument: () => ({}), readRuntimePlatform: () => ({ isAndroid: true, isTwa: true }),
+        warningToast: vi.fn(),
+      });
+      const first = controller.complete(request);
+      pendingBootstrap.set(renewed);
+      resolveFirst({ ok: true, value: {
+        callbackUrl: 'nanoflow-widget://bootstrap?old=1', callbackIntentUrl: 'intent://bootstrap',
+        deviceId: request.deviceId, instanceId: request.instanceId, bindingGeneration: 1,
+        expiresAt: '2099-01-01T00:00:00.000Z', widgetToken: 'old-token',
+      } });
+      try {
+        await first;
+        expect(pendingCallback()).toBeNull();
+        expect(assign).not.toHaveBeenCalled();
+        expect(pendingBootstrap()).toEqual(renewed);
+        expect(completeAndroidBootstrap).toHaveBeenCalledTimes(2);
+        expect(completeAndroidBootstrap).toHaveBeenLastCalledWith(renewed);
+      } finally {
+        controller.teardown();
+        resolveSecond?.({ ok: false, error: { code: 'test-stop', message: 'stop' } });
+      }
+    },
+  );
+
   it('keeps pre-auth capture local, then stamps and completes the settled owner exactly once', async () => {
     const pendingBootstrap = signal<AndroidWidgetBootstrapRequest | null>(null);
     const pendingCallback = signal<AndroidWidgetBootstrapCallbackResult | null>(null);
