@@ -237,6 +237,17 @@ describe('DashboardModalComponent real queue template', () => {
     expect(queue.clearDeadLetterQueue).not.toHaveBeenCalled();
   });
 
+  it('keeps the archive-aware queue evidence export reachable when full recovery is blocked', () => {
+    deadLetters.set([failedItem('focus-1', true)]);
+    queue.queueFrozen.set(true); render();
+    const original = deadLetters();
+    button('导出队列证据').click();
+    expect(queue.downloadEscapeExport).toHaveBeenCalledOnce();
+    expect(queue.clearDeadLetterQueue).not.toHaveBeenCalled();
+    expect(deadLetters()).toBe(original);
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
   it('rechecks frozen storage without sending operations or claiming cloud success', async () => {
     queue.queueFrozen.set(true); queue.queueFreezeReason.set('backup_failed');
     queue.retryFrozenStorage.mockImplementation(async () => { queue.queueFrozen.set(false); return true; });

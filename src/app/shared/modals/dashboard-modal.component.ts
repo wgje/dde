@@ -501,11 +501,12 @@ export class DashboardModalComponent implements OnInit {
   readonly isCloudSyncPaused = computed(() => this.cloudSyncPausedReason() !== null);
   readonly offlineMode = computed(() => this.syncService.syncState().offlineMode);
   readonly hasIssues = computed(() =>
-    this.deadLetterCount() > 0 || this.pendingCount() > 0 || !!this.syncError() || this.isCloudSyncPaused() || this.offlineMode() || this.conflictCount() > 0
+    this.queueFrozen() || this.deadLetterCount() > 0 || this.pendingCount() > 0 || !!this.syncError() || this.isCloudSyncPaused() || this.offlineMode() || this.conflictCount() > 0
   );
 
   readonly detailedStatus = computed(() => {
     if (this.isSyncing()) return '正在同步数据...';
+    if (this.queueFrozen()) return '本地队列暂缓写入';
     if (this.actionableDeadLetterFailureCount() > 0) {
       return `${this.actionableDeadLetterFailureCount()} 个操作失败`;
     }
@@ -546,6 +547,10 @@ export class DashboardModalComponent implements OnInit {
     } finally {
       this.checkingLocalStorage.set(false);
     }
+  }
+
+  exportQueueEvidence(): void {
+    this.actionQueue.downloadEscapeExport();
   }
 
   async retryAll(): Promise<void> {
