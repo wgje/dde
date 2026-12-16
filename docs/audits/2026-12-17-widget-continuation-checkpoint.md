@@ -21,14 +21,30 @@ This checkpoint separates published frontend, local candidate tests and physical
 
 Same-nonce requests with a changed opaque ticket or ticket ID previously published the obsolete callback and stalled the renewed request. Two deferred-completion regressions failed on that symptom before the fix. Ticket identity is now compared at publication, follow-up scheduling and gesture-wait deduplication. Focused controller coverage passed 38 tests. No schema, live queue, auth.users, browser state or business data was changed by this Web fix.
 
-PR #149 head `171aa9be183df87f74ccadd2e9e7b2a43a481481` passed three checks after the startup handbook omission was corrected, then merged as `497300891c7defb8c631674bdcb3df5f482ab567`. Production dispatch `49911238547` is queued/running; this is not a deployment-success receipt.
+PR #149 head `171aa9be183df87f74ccadd2e9e7b2a43a481481` passed three checks after the startup handbook omission was corrected, then merged as `497300891c7defb8c631674bdcb3df5f482ab567`. Production dispatch `49911238547` passed tests, actual deployment, edge health and header smoke. Direct Cloudflare readback confirmed canonical production deployment `12f10a5c-8632-4b5c-b7b3-83b83f0ad7b8` at that commit; public `/version.json` matched it. Git production auto-deploy remains disabled. This establishes frontend publication, not authenticated widget/business acceptance.
 
 ## Integrated native candidate
 
 Candidate source `8d1fe910a120c70d1c45f7c814a07d96b767632b` includes persisted owner-continuation checks and cache-only repaint guarded against owner/binding changes. Full native validation: 52 suites, 494 tests, zero failures/errors/skips; assembleDebug and lintDebug passed. Background WorkManager finalizer stack traces remain in the raw build log, so this does not claim warning-free runtime. APK SHA-256 `8f40e733ede7bfbc5447b3cf644eb1ff6fcc47cf04064230b887f64407ae4bd0`; not yet installed or accepted on-device at this checkpoint.
 
+Independent review then found a same-generation authoritative/cache render ordering and late signature-write gap. The 494-test result predates its repair and must not be used to release an unresolved candidate. The Android worker is implementing that follow-up.
+
 Direct Supabase project and deployed-function reads confirmed ticket v3 ACTIVE and five source files byte-identical to candidate Git blobs. The separate [source readback](2026-12-17-widget-ticket-v3-source-readback.json) supplements the historical v2 receipt without rewriting it; source parity is not authenticated business acceptance.
 
+## Backup and tooling integration
+
+Read-only owner-wide conflict export, fallback evidence retention, and command-store restore preflight were integrated. Nineteen suites / 591 tests passed, followed by a detached-input RED-to-GREEN regression: mutation during asynchronous preflight must not enter the journaled payload. Four related suites / 79 tests and typecheck passed after freezing input before the first await. Cross-tab fallback cleanup is under additional review.
+
+ARTEMIS trace `0041af93-8109-4cfc-88a9-457c248885b3` reached the Android widget picker but failed on an operator LLM call timeout after 180 seconds; it did not establish component creation or binding. Its chunk-capsule memory path separately used a hardcoded Google default and repeatedly failed for missing Gemini credentials. The local tool patch routes implicit capsule defaults through the configured summarizer role, preserving explicit overrides and fail-closed route errors; 96 focused tool tests passed. Patch SHA-256 `af3727bfb7bb574d0c37876253f67e5d98c67ebd6a2234a06b7f164a8dcf2984`. New Pro task `3ea90a9e-40dd-441e-a641-d3a66dd2e08d` is running from the retained picker. Tool tests are not live business proof or a guarantee against upstream timeout/429.
+
 ## Remaining acceptance
+
+### Resumed current-state evidence
+
+- Creation trace `3ea90a9e-40dd-441e-a641-d3a66dd2e08d` completed with eight checks passed and created official widget instance 343 (host com.miui.home, user 0); existing instances were retained. Creation is distinct from binding. Its capsule path had no observed errors, but two planner-validation attempts still selected an unconfigured Google model.
+- The unified ARTEMIS configuration expander omitted the two optional judge roles. A separate local patch now applies an explicit default and node overrides to planner_validation and validator_pixel_safety_net while retaining factory defaults when neither is configured. Regression: five failures / one pass before, six passes after. Capsule plus judge tests: ten passed; the local launcher route test passed. The broader configuration suite retained seven Google-credential setup failures (36 passed), so it is not an all-green tool-suite claim.
+- Fresh process configuration reads resolve both judges and their fallbacks to custom DeepSeek 1214. Read-only Pro trace `c160196c-115b-4e6b-b8bd-270ed8b25742` completed with three checks passed, zero failures/inconclusive/unchecked; session usage records all 15 calls as custom:ccs-p0573b3/deepseek-v4.1-flash-1214. Its stdout contains no observed Google credential error; no stderr file was generated. There were no UI actions or business writes. The widget still displayed “Widget 尚未连接”. This short observation does not cover the pixel judge action path or long-session capsule execution.
+- CC-Switch read-only configuration confirms provider ID 0573b322-52c1-4bec-b768-8ec68655b5bb, name 永久, configured model deepseek-v4.1-flash-1214. Worker effective runtime settings remain UNVERIFIED without authoritative per-turn settings; this readback does not replace them.
+- Integrated conflict follow-up `953ff860` retains automatic-promotion fallback mirrors and skips unchanged durable writes. Three integration suites / 103 tests passed. Explicit settlement cleanup still requires its separate concurrent-writer fix; it must not be treated as closed merely because automatic promotion is safe.
 
 Android continuation, cache-only repaint, authenticated summary, durable offline replay, resize/animation and cross-device latency need their own current-build evidence. Conflict fallback/backup and command-store preflight findings remain separate implementation tasks. This checkpoint does not claim full production proof.
