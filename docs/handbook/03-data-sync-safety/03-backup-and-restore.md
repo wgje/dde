@@ -562,7 +562,7 @@ ActionQueue 中可执行的 pending 项会在恢复前检查 `id` 和 UUID `oper
 
 本地增强备份读取冲突副本时不会走会触发 fallback 自动迁移的普通列表读取，而是按当前账号与会话 fence 一次枚举该账号的全部冲突副本，不按当前可见项目裁剪，因此孤立项目的冲突证据也会保留。`localState.conflicts` 保留合并视图，`localState.conflictStorageEvidence` 分别保留 IndexedDB 与 localStorage 原件，两边不能互相覆盖；孤立项目的冲突也不会被静默省略，严格恢复仍会校验项目范围。账号或会话变化、归属冲突、fallback 歧义或任一来源读取失败时，备份应失败并保留原存储，不能生成看似完整但缺少证据的文件。
 
-自动 fallback 迁移在合并写入或确认 IndexedDB 已包含同一证据后，会保留 localStorage 镜像而不物理删除；`getItem` 与 `removeItem` 无法跨上下文原子执行，自动清理可能删掉随后写入的新值。应用通过规范化完整 fingerprint/读回跳过无变化的重复写入，迟到的 fallback 写入始终保留。相同载荷的旧未确认镜像不会重新打开已确认/已退役记录，真正的新待处理冲突仍可恢复；只有明确的解决或删除操作才执行受控清理。
+自动 fallback 迁移以及单个冲突的显式解决/删除都会保留 localStorage 镜像而不物理删除；`getItem` 与 `removeItem` 无法跨上下文原子执行，删除可能误删随后写入的新值。自动迁移通过规范化完整 fingerprint/读回跳过无变化的重复写入；显式删除则写入带 `settledMirrorFingerprints` 的 acknowledged durable tombstone，IndexedDB 无法打开或提交时 fail-closed。与 settled fingerprint 匹配的旧镜像会被抑制且不会重复写，不匹配的新 raw 会重新打开为待处理冲突；完成中的 handoff 通过退役凭据保持同样边界。只有账号退出或整域清理路径会批量清除 fallback key。
 
 ## 候选状态（2026-12-15，未部署）
 

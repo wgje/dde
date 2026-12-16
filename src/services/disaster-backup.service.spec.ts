@@ -1710,6 +1710,30 @@ describe('DisasterBackupService', () => {
         fallback: expect.objectContaining({ localProject: expect.objectContaining({ name: 'Fallback Mirror' }) }),
       }),
     ]);
+
+    const currentProjectConflict = await conflictStorage.getConflict('project-1');
+    expect(currentProjectConflict).not.toBeNull();
+    expect(await conflictStorage.deleteConflict('project-1', 'user-1', {
+      expectedRecord: currentProjectConflict!,
+    })).toBe(true);
+    expect(localStorage.getItem(fallbackKey)).toBe(fallbackRaw);
+    const afterDeletePayload = await service.buildLocalPayload([createProject()], {
+      autoBackupEnabled: true,
+      autoBackupIntervalMs: 900000,
+    });
+    expect(afterDeletePayload.localState?.conflicts).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        projectId: 'project-1',
+        acknowledged: true,
+        settledMirrorFingerprints: expect.any(Array),
+      }),
+    ]));
+    const afterDeleteEvidence = (afterDeletePayload.localState as {
+      conflictStorageEvidence?: Array<{ projectId: string }>;
+    } | undefined)?.conflictStorageEvidence;
+    expect(afterDeleteEvidence).toEqual(expect.arrayContaining([
+      expect.objectContaining({ projectId: 'project-1' }),
+    ]));
   });
 
   registerDisasterBackupLocalStateSpecs({

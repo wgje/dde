@@ -1,10 +1,33 @@
+import { createConflictRecordFullFingerprint } from './conflict-evidence-export';
 import {
-  createProjectConflictRecordFingerprint,
   mergeConflictOperationEvidence,
   mergeConflictRecords,
+  resolveConflictOwnerUserId,
   selectPreferredConflictRecord,
   type ConflictRecord,
 } from './conflict-storage.helpers';
+
+/** Fingerprint of a source mirror normalized for an explicitly settled tombstone. */
+export function createSettledConflictMirrorFingerprint(record: ConflictRecord): string {
+  const normalized = JSON.parse(JSON.stringify(record)) as Record<string, unknown>;
+  delete normalized['scopedId'];
+  delete normalized['settledMirrorFingerprints'];
+  normalized['ownerUserId'] = resolveConflictOwnerUserId(record);
+  normalized['acknowledged'] = true;
+  normalized['remoteSnapshotFresh'] = record.remoteSnapshotFresh === true;
+  return createConflictRecordFullFingerprint(normalized as unknown as ConflictRecord);
+}
+
+function settledMirrorMatches(settledRecord: ConflictRecord, candidate: ConflictRecord): boolean {
+  try {
+    const candidateFingerprint = createSettledConflictMirrorFingerprint(candidate);
+    return (Array.isArray(settledRecord.settledMirrorFingerprints)
+        && settledRecord.settledMirrorFingerprints.includes(candidateFingerprint))
+      || createSettledConflictMirrorFingerprint(settledRecord) === candidateFingerprint;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * IndexedDB 与 localStorage fallback 是同一冲突的两个观测面。
@@ -20,19 +43,27 @@ export function mergeConflictStorageSources(
     : fallbackRecord?.acknowledged === true ? fallbackRecord : null;
   const unsettledRecord = settledRecord === indexedRecord ? fallbackRecord
     : settledRecord === fallbackRecord ? indexedRecord : null;
-  // An acknowledged durable record must not be reopened by an identical unacknowledged mirror.
-  if (settledRecord && unsettledRecord && unsettledRecord.acknowledged !== true
-    && createProjectConflictRecordFingerprint(settledRecord)
-      === createProjectConflictRecordFingerprint(unsettledRecord)) {
-    return mergeConflictOperationEvidence(
-      mergeConflictRecords(settledRecord, {
-        ...unsettledRecord,
-        acknowledged: true,
-        localHandoff: undefined,
-      }),
-      settledRecord,
-      unsettledRecord,
-    );
+  if (settledRecord && unsettledRecord && unsettledRecord.acknowledged !== true) {
+    if (settledMirrorMatches(settledRecord, unsettledRecord)) {
+      return mergeConflictOperationEvidence(
+        mergeConflictRecords(settledRecord, {
+          ...unsettledRecord,
+          acknowledged: true,
+          localHandoff: undefined,
+        }),
+        settledRecord,
+        unsettledRecord,
+      );
+    }
+    if (settledRecord === indexedRecord) {
+      // A changed fallback is new evidence, not a stale copy: let it reopen even if
+      // its timestamp/version would otherwise sort below the settled tombstone.
+      return mergeConflictOperationEvidence(
+        mergeConflictRecords(settledRecord, unsettledRecord),
+        settledRecord,
+        unsettledRecord,
+      );
+    }
   }
   const preferredRecord = selectPreferredConflictRecord(indexedRecord, fallbackRecord);
   if (!indexedRecord || !fallbackRecord || !preferredRecord) {

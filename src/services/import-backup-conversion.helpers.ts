@@ -17,7 +17,7 @@ import {
   mergeRestoredDeadLetters,
 } from './action-queue-owner-dead-letter-restore.helpers';
 import type { ConflictRecord } from './conflict-storage.service';
-import type { OperationConflictRecord } from './conflict-storage.helpers';
+import { isRestorableSettledMirrorFingerprints, type OperationConflictRecord } from './conflict-storage.helpers';
 import type {
   ExportAttachment,
   ExportConnection,
@@ -678,6 +678,14 @@ export function isRestorableConflictRecord(
     && isRestorableDeferredConflictSnapshots(record.deferredConflictSnapshots, record.projectId)
     && isRestorableDeferredConflictSnapshots(record.historicalConflictSnapshots, record.projectId)
     && isRestorableOperationConflicts(record.historicalOperationConflicts, record.projectId)
+    && isRestorableConflictOptionalEvidence(record, ownerUserId);
+}
+
+function isRestorableConflictOptionalEvidence(
+  record: Partial<ConflictRecord>,
+  ownerUserId: string,
+): boolean {
+  return isRestorableSettledMirrorFingerprints(record.settledMirrorFingerprints)
     && (record.retiredLocalHandoffs === undefined || (Array.isArray(record.retiredLocalHandoffs)
       && record.retiredLocalHandoffs.every(receipt => receipt && typeof receipt === 'object'
         && receipt.ownerUserId === ownerUserId && receipt.projectId === record.projectId

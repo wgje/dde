@@ -33,6 +33,7 @@ describe('durable handoff with late evidence (real IndexedDB)', () => {
   let injector: Injector;
   beforeEach(() => {
     vi.stubGlobal('indexedDB', new IDBFactory());
+    localStorage.clear();
     const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
     injector = Injector.create({ providers: [ConflictStorageService,
       { provide: AuthService, useValue: { currentUserId: () => owner } },
@@ -659,31 +660,147 @@ describe('durable handoff with late evidence (real IndexedDB)', () => {
       originalRemoveItem(fallbackKey);
     }
   });
-  it('preserves an independent legacy fallback during guarded explicit cleanup', () => {
-    const scopedKey = `nanoflow.conflict.${owner}.${projectId}`;
-    const legacyKey = `nanoflow.conflict.${projectId}`;
-    const scopedRaw = JSON.stringify(conflict('Scoped preimage'));
-    const legacyRaw = JSON.stringify(conflict('Late legacy evidence'));
-    localStorage.setItem(scopedKey, scopedRaw);
-    localStorage.setItem(legacyKey, legacyRaw);
-    const target = service as unknown as {
-      clearLocalStorageFallback(
-        projectId: string,
-        options: { ownerUserId: string; includeLegacyKey: boolean; expectedRaw: string },
-      ): boolean;
+
+  it('preserves new fallback evidence across explicit delete validation and reopens it once', async () => {
+    vi.spyOn(service as unknown as { refreshConflictCount(): Promise<void> }, 'refreshConflictCount')
+      .mockResolvedValue();
+    const oldRecord: ConflictRecord = {
+      ...conflict('Authorized old conflict'), localVersion: 1, conflictedAt: timestamp,
     };
+    expect(await service.saveConflict(oldRecord)).toBe(true);
+    const fallbackKey = `nanoflow.conflict.${owner}.${projectId}`;
+    const staleRaw = JSON.stringify(oldRecord);
+    const lateRecord: ConflictRecord = {
+      ...conflict('Concurrent delete evidence'),
+      localVersion: 2,
+      conflictedAt: '2026-12-03T00:04:00.000Z',
+      acknowledged: false,
+    };
+    const lateRaw = JSON.stringify(lateRecord);
+    localStorage.setItem(fallbackKey, lateRaw);
+    const originalGetItem = localStorage.getItem.bind(localStorage);
+    const originalRemoveItem = localStorage.removeItem.bind(localStorage);
+    let fallbackRemoveAttempts = 0;
+    const getItemSpy = vi.spyOn(localStorage, 'getItem').mockImplementation(key => (
+      key === fallbackKey ? staleRaw : originalGetItem(key)
+    ));
+    const removeItemSpy = vi.spyOn(localStorage, 'removeItem').mockImplementation(key => {
+      if (key === fallbackKey) fallbackRemoveAttempts += 1;
+      originalRemoveItem(key);
+    });
+    const target = service as unknown as {
+      commitConflictRecord(
+        db: IDBDatabase,
+        scopedRecord: ConflictRecord & { scopedId: string },
+        ownerUserId: string,
+      ): Promise<boolean>;
+    };
+    let commitSpy: ReturnType<typeof vi.spyOn> | null = null;
 
     try {
-      expect(target.clearLocalStorageFallback(projectId, {
-        ownerUserId: owner,
-        includeLegacyKey: true,
-        expectedRaw: scopedRaw,
-      })).toBe(true);
-      expect(localStorage.getItem(scopedKey)).toBeNull();
-      expect(localStorage.getItem(legacyKey)).toBe(legacyRaw);
+      expect(await service.deleteConflict(projectId, owner, { expectedRecord: oldRecord })).toBe(true);
+      expect(fallbackRemoveAttempts).toBe(0);
+      expect(originalGetItem(fallbackKey)).toBe(lateRaw);
+      getItemSpy.mockRestore();
+      removeItemSpy.mockRestore();
+
+      commitSpy = vi.spyOn(target, 'commitConflictRecord');
+      const visible = await service.getConflict(projectId);
+      expect(visible?.acknowledged).toBe(false);
+      expect(visible?.localProject.name).toBe('Concurrent delete evidence');
+      expect(localStorage.getItem(fallbackKey)).toBe(lateRaw);
+      expect(commitSpy).toHaveBeenCalledTimes(1);
+
+      commitSpy.mockClear();
+      const repeated = await service.getConflict(projectId);
+      expect(repeated?.localProject.name).toBe('Concurrent delete evidence');
+      expect(commitSpy).not.toHaveBeenCalled();
+      expect(localStorage.getItem(fallbackKey)).toBe(lateRaw);
     } finally {
-      localStorage.removeItem(scopedKey);
-      localStorage.removeItem(legacyKey);
+      getItemSpy.mockRestore();
+      removeItemSpy.mockRestore();
+      commitSpy?.mockRestore();
+      originalRemoveItem(fallbackKey);
+    }
+  });
+  it('preserves a fallback write arriving during explicit acknowledgement and reopens it once', async () => {
+    vi.spyOn(service as unknown as { refreshConflictCount(): Promise<void> }, 'refreshConflictCount')
+      .mockResolvedValue();
+    const { identity } = await beginDecision();
+    const reservation = { ...identity, reservationId: 'ack-interleave', reservedAt: timestamp };
+    expect(await service.reserveProjectConflictLocalHandoff(reservation)).toEqual({
+      status: 'committed', reservationId: reservation.reservationId,
+    });
+    for (const [expectedState, nextState] of [
+      ['reserved', 'effects-applied'], ['effects-applied', 'complete'],
+    ] as const) {
+      expect(await service.advanceProjectConflictLocalHandoff({
+        ...reservation, expectedState, nextState, transitionedAt: timestamp,
+      })).toEqual({ status: 'committed' });
+    }
+    const staleMirror = (await service.getConflict(projectId))!;
+    const fallbackKey = `nanoflow.conflict.${owner}.${projectId}`;
+    localStorage.setItem(fallbackKey, JSON.stringify(staleMirror));
+    const lateRaw = JSON.stringify({
+      ...conflict('Concurrent acknowledgement evidence'),
+      localVersion: 2,
+      conflictedAt: '2026-12-03T00:06:00.000Z',
+      acknowledged: false,
+    });
+    const originalGetItem = localStorage.getItem.bind(localStorage);
+    const originalRemoveItem = localStorage.removeItem.bind(localStorage);
+    let fallbackRemoveAttempts = 0;
+    const removeItemSpy = vi.spyOn(localStorage, 'removeItem').mockImplementation(key => {
+      if (key === fallbackKey) fallbackRemoveAttempts += 1;
+      originalRemoveItem(key);
+    });
+    const target = service as unknown as {
+      deleteCompletedProjectConflictLocalHandoffUntracked(
+        input: Parameters<ConflictStorageService['deleteCompletedProjectConflictLocalHandoff']>[0],
+      ): Promise<{ status: string }>;
+      commitConflictRecord(
+        db: IDBDatabase,
+        scopedRecord: ConflictRecord & { scopedId: string },
+        ownerUserId: string,
+      ): Promise<boolean>;
+    };
+    const complete = target.deleteCompletedProjectConflictLocalHandoffUntracked.bind(target);
+    const completeSpy = vi.spyOn(target, 'deleteCompletedProjectConflictLocalHandoffUntracked')
+      .mockImplementationOnce(async input => {
+        const result = await complete(input);
+        localStorage.setItem(fallbackKey, lateRaw);
+        return result;
+      });
+    let commitSpy: ReturnType<typeof vi.spyOn> | null = null;
+
+    try {
+      expect(await service.deleteCompletedProjectConflictLocalHandoff({
+        ...identity, reservationId: reservation.reservationId,
+      })).toEqual({ status: 'committed' });
+      expect(fallbackRemoveAttempts).toBe(0);
+      expect(originalGetItem(fallbackKey)).toBe(lateRaw);
+      removeItemSpy.mockRestore();
+      completeSpy.mockRestore();
+
+      commitSpy = vi.spyOn(target, 'commitConflictRecord');
+      const visible = await service.getConflict(projectId);
+      expect(visible?.acknowledged).toBe(false);
+      expect(visible?.localHandoff).toBeUndefined();
+      expect(visible?.retiredLocalHandoffs).toContainEqual(expect.objectContaining(identity));
+      expect(visible?.localProject.name).toBe('Concurrent acknowledgement evidence');
+      expect(localStorage.getItem(fallbackKey)).toBe(lateRaw);
+      expect(commitSpy).toHaveBeenCalledTimes(1);
+
+      commitSpy.mockClear();
+      const repeated = await service.getConflict(projectId);
+      expect(repeated?.localProject.name).toBe('Concurrent acknowledgement evidence');
+      expect(commitSpy).not.toHaveBeenCalled();
+      expect(localStorage.getItem(fallbackKey)).toBe(lateRaw);
+    } finally {
+      removeItemSpy.mockRestore();
+      completeSpy.mockRestore();
+      commitSpy?.mockRestore();
+      originalRemoveItem(fallbackKey);
     }
   });
 });

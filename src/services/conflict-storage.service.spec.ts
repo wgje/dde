@@ -102,35 +102,6 @@ function createAbortAfterPutConflictDb(initialRecords: Record<string, unknown>[]
   } as unknown as IDBDatabase;
 }
 
-function createAbortAfterDeleteConflictDb(initialRecords: Record<string, unknown>[]): IDBDatabase {
-  const records = new Map<string, Record<string, unknown>>(
-    initialRecords.map(record => [record.scopedId as string, { ...record }]),
-  );
-
-  return {
-    transaction: () => {
-      const transaction: Partial<IDBTransaction> = {};
-      const store = {
-        get: (scopedId: string) => createIdbRequest(() => records.get(scopedId)),
-        delete: (_scopedId: string) => {
-          const request: Partial<IDBRequest<undefined>> = {};
-          queueMicrotask(() => {
-            (request as { result: undefined }).result = undefined;
-            request.onsuccess?.call(request as IDBRequest<undefined>, { target: request } as Event);
-            queueMicrotask(() => {
-              transaction.onabort?.call(transaction as IDBTransaction, { target: transaction } as Event);
-            });
-          });
-          return request as IDBRequest<undefined>;
-        },
-      };
-
-      transaction.objectStore = () => store as unknown as IDBObjectStore;
-      return transaction;
-    },
-  } as unknown as IDBDatabase;
-}
-
 describe('ConflictStorageService fallback isolation', () => {
   let service: ConflictStorageService;
   let currentUserId = 'user-a';
@@ -607,7 +578,7 @@ describe('ConflictStorageService fallback isolation', () => {
     ]);
   });
 
-  it('IndexedDB 主存 deleteConflict 显式指定 owner 时应删除目标 bucket', async () => {
+  it('IndexedDB 主存 deleteConflict 应写入 settled tombstone 并保留 fallback 镜像', async () => {
     const db = createFakeConflictDb();
     vi.spyOn(service as unknown as { getDb: () => Promise<IDBDatabase> }, 'getDb').mockResolvedValue(db);
 
@@ -629,7 +600,7 @@ describe('ConflictStorageService fallback isolation', () => {
       reason: 'version_mismatch',
       acknowledged: false,
     });
-    localStorage.setItem('nanoflow.conflict.user-a.proj-explicit-idb', JSON.stringify({
+    const fallbackRaw = JSON.stringify({
       projectId: 'proj-explicit-idb',
       ownerUserId: 'user-a',
       localProject: { id: 'proj-explicit-idb', name: 'Owner A', tasks: [], connections: [] },
@@ -637,18 +608,49 @@ describe('ConflictStorageService fallback isolation', () => {
       localVersion: 1,
       reason: 'version_mismatch',
       acknowledged: false,
-    }));
+    });
+    localStorage.setItem('nanoflow.conflict.user-a.proj-explicit-idb', fallbackRaw);
 
     currentUserId = 'user-b';
     const deleted = await service.deleteConflict('proj-explicit-idb', 'user-a');
 
     expect(deleted).toBe(true);
-    expect(localStorage.getItem('nanoflow.conflict.user-a.proj-explicit-idb')).toBeNull();
+    expect(localStorage.getItem('nanoflow.conflict.user-a.proj-explicit-idb')).toBe(fallbackRaw);
     currentUserId = 'user-a';
     expect(await service.getConflict('proj-explicit-idb')).toBeNull();
+    const settled = await service.getConflict('proj-explicit-idb', { includeResolved: true });
+    expect(settled?.acknowledged).toBe(true);
+    expect(settled?.settledMirrorFingerprints?.length ?? 0).toBeGreaterThan(0);
   });
 
-  it('deleteConflict 应等待 IndexedDB 事务提交，删除请求成功后 abort 仍返回 false 且保留 fallback', async () => {
+  it('IndexedDB 无记录时 deleteConflict 应从 fallback 写 settled tombstone 并保留镜像', async () => {
+    const db = createFakeConflictDb();
+    vi.spyOn(service as unknown as { getDb: () => Promise<IDBDatabase> }, 'getDb').mockResolvedValue(db);
+    const fallbackRecord: ConflictRecord = {
+      projectId: 'proj-fallback-tombstone',
+      ownerUserId: 'user-a',
+      localProject: {
+        id: 'proj-fallback-tombstone', name: 'Fallback Tombstone', description: '',
+        createdDate: '2026-03-30T00:00:00.000Z', updatedAt: '2026-03-30T00:00:00.000Z',
+        version: 1, tasks: [], connections: [],
+      },
+      conflictedAt: '2026-03-30T00:00:00.000Z',
+      localVersion: 1,
+      reason: 'version_mismatch',
+      acknowledged: false,
+    };
+    const fallbackRaw = JSON.stringify(fallbackRecord);
+    localStorage.setItem('nanoflow.conflict.user-a.proj-fallback-tombstone', fallbackRaw);
+
+    expect(await service.deleteConflict('proj-fallback-tombstone')).toBe(true);
+
+    expect(localStorage.getItem('nanoflow.conflict.user-a.proj-fallback-tombstone')).toBe(fallbackRaw);
+    expect(await service.getConflict('proj-fallback-tombstone')).toBeNull();
+    const settled = await service.getConflict('proj-fallback-tombstone', { includeResolved: true });
+    expect(settled?.acknowledged).toBe(true);
+    expect(settled?.settledMirrorFingerprints?.length ?? 0).toBeGreaterThan(0);
+  });
+  it('deleteConflict 应等待 IndexedDB tombstone 事务提交，put 成功后 abort 仍返回 false 且保留 fallback', async () => {
     const record: ConflictRecord = {
       projectId: 'proj-delete-abort',
       ownerUserId: 'user-a',
@@ -659,11 +661,9 @@ describe('ConflictStorageService fallback isolation', () => {
       acknowledged: false,
     };
     vi.spyOn(service as unknown as { getDb: () => Promise<IDBDatabase> }, 'getDb')
-      .mockResolvedValue(createAbortAfterDeleteConflictDb([{ ...toStoredConflictRecord(record, 'user-a') }]));
-    localStorage.setItem(
-      'nanoflow.conflict.user-a.proj-delete-abort',
-      JSON.stringify(record),
-    );
+      .mockResolvedValue(createAbortAfterPutConflictDb([{ ...toStoredConflictRecord(record, 'user-a') }]));
+    const fallbackRaw = JSON.stringify(record);
+    localStorage.setItem('nanoflow.conflict.user-a.proj-delete-abort', fallbackRaw);
     const refreshSpy = vi.spyOn(service, 'refreshConflictCount');
 
     const deleted = await service.deleteConflict(
@@ -673,7 +673,7 @@ describe('ConflictStorageService fallback isolation', () => {
     );
 
     expect(deleted).toBe(false);
-    expect(localStorage.getItem('nanoflow.conflict.user-a.proj-delete-abort')).not.toBeNull();
+    expect(localStorage.getItem('nanoflow.conflict.user-a.proj-delete-abort')).toBe(fallbackRaw);
     expect(refreshSpy).not.toHaveBeenCalled();
   });
 
@@ -833,8 +833,8 @@ describe('ConflictStorageService fallback isolation', () => {
     expect(localStorage.getItem('nanoflow.conflict.user-a.proj-list-source-merge')).toBe(fallbackRaw);
   });
 
-  it('fallback-only deleteConflict 应只删除当前 owner 的记录', async () => {
-    localStorage.setItem('nanoflow.conflict.user-a.proj-shared', JSON.stringify({
+  it('IDB 不可用时 fallback-only deleteConflict 应 fail-closed 并保留当前 owner 记录', async () => {
+    const ownerARaw = JSON.stringify({
       projectId: 'proj-shared',
       ownerUserId: 'user-a',
       localProject: { id: 'proj-shared', name: 'A', tasks: [], connections: [] },
@@ -842,8 +842,8 @@ describe('ConflictStorageService fallback isolation', () => {
       localVersion: 1,
       reason: 'version_mismatch',
       acknowledged: false,
-    }));
-    localStorage.setItem('nanoflow.conflict.user-b.proj-shared', JSON.stringify({
+    });
+    const otherOwnerRaw = JSON.stringify({
       projectId: 'proj-shared',
       ownerUserId: 'user-b',
       localProject: { id: 'proj-shared', name: 'B', tasks: [], connections: [] },
@@ -851,19 +851,21 @@ describe('ConflictStorageService fallback isolation', () => {
       localVersion: 1,
       reason: 'version_mismatch',
       acknowledged: false,
-    }));
+    });
+    localStorage.setItem('nanoflow.conflict.user-a.proj-shared', ownerARaw);
+    localStorage.setItem('nanoflow.conflict.user-b.proj-shared', otherOwnerRaw);
     vi.spyOn(service as unknown as { getDb: () => Promise<IDBDatabase> }, 'getDb').mockRejectedValue(new Error('idb unavailable'));
 
     const deleted = await service.deleteConflict('proj-shared');
 
-    expect(deleted).toBe(true);
-    expect(localStorage.getItem('nanoflow.conflict.user-a.proj-shared')).toBeNull();
-    expect(localStorage.getItem('nanoflow.conflict.user-b.proj-shared')).not.toBeNull();
+    expect(deleted).toBe(false);
+    expect(localStorage.getItem('nanoflow.conflict.user-a.proj-shared')).toBe(ownerARaw);
+    expect(localStorage.getItem('nanoflow.conflict.user-b.proj-shared')).toBe(otherOwnerRaw);
   });
 
-  it('fallback-only deleteConflict 显式指定 owner 时应删除对应 bucket', async () => {
+  it('IDB 不可用时显式 owner deleteConflict 应 fail-closed 并保留 bucket', async () => {
     currentUserId = 'user-b';
-    localStorage.setItem('nanoflow.conflict.user-a.proj-explicit', JSON.stringify({
+    const fallbackRaw = JSON.stringify({
       projectId: 'proj-explicit',
       ownerUserId: 'user-a',
       localProject: { id: 'proj-explicit', name: 'A', tasks: [], connections: [] },
@@ -871,17 +873,18 @@ describe('ConflictStorageService fallback isolation', () => {
       localVersion: 1,
       reason: 'version_mismatch',
       acknowledged: false,
-    }));
+    });
+    localStorage.setItem('nanoflow.conflict.user-a.proj-explicit', fallbackRaw);
     vi.spyOn(service as unknown as { getDb: () => Promise<IDBDatabase> }, 'getDb').mockRejectedValue(new Error('idb unavailable'));
 
     const deleted = await service.deleteConflict('proj-explicit', 'user-a');
 
-    expect(deleted).toBe(true);
-    expect(localStorage.getItem('nanoflow.conflict.user-a.proj-explicit')).toBeNull();
+    expect(deleted).toBe(false);
+    expect(localStorage.getItem('nanoflow.conflict.user-a.proj-explicit')).toBe(fallbackRaw);
   });
 
-  it('实名用户删除自己的 fallback 冲突时不应删除 local-user legacy key', async () => {
-    localStorage.setItem('nanoflow.conflict.user-a.proj-shared', JSON.stringify({
+  it('IDB 不可用时实名用户删除 fallback 应保留自身和 local-user legacy key', async () => {
+    const ownerRaw = JSON.stringify({
       projectId: 'proj-shared',
       ownerUserId: 'user-a',
       localProject: { id: 'proj-shared', name: 'A', tasks: [], connections: [] },
@@ -889,22 +892,24 @@ describe('ConflictStorageService fallback isolation', () => {
       localVersion: 1,
       reason: 'version_mismatch',
       acknowledged: false,
-    }));
-    localStorage.setItem('nanoflow.conflict.proj-shared', JSON.stringify({
+    });
+    const legacyRaw = JSON.stringify({
       projectId: 'proj-shared',
       localProject: { id: 'proj-shared', name: 'Guest', tasks: [], connections: [] },
       conflictedAt: '2026-03-30T00:00:00.000Z',
       localVersion: 1,
       reason: 'version_mismatch',
       acknowledged: false,
-    }));
+    });
+    localStorage.setItem('nanoflow.conflict.user-a.proj-shared', ownerRaw);
+    localStorage.setItem('nanoflow.conflict.proj-shared', legacyRaw);
     vi.spyOn(service as unknown as { getDb: () => Promise<IDBDatabase> }, 'getDb').mockRejectedValue(new Error('idb unavailable'));
 
     const deleted = await service.deleteConflict('proj-shared');
 
-    expect(deleted).toBe(true);
-    expect(localStorage.getItem('nanoflow.conflict.user-a.proj-shared')).toBeNull();
-    expect(localStorage.getItem('nanoflow.conflict.proj-shared')).not.toBeNull();
+    expect(deleted).toBe(false);
+    expect(localStorage.getItem('nanoflow.conflict.user-a.proj-shared')).toBe(ownerRaw);
+    expect(localStorage.getItem('nanoflow.conflict.proj-shared')).toBe(legacyRaw);
   });
 
   it('IDB 主存删除 local-user 记录时不应误删 unknown-owner legacy key', async () => {
@@ -945,7 +950,7 @@ describe('ConflictStorageService fallback isolation', () => {
     expect(localStorage.getItem('nanoflow.conflict.proj-local-main')).not.toBeNull();
   });
 
-  it('显式删除 unknown-owner 记录时应清理 legacy key', async () => {
+  it('显式 deleteConflict unknown-owner 应写 settled tombstone 并保留 legacy key', async () => {
     const db = createFakeConflictDb();
     vi.spyOn(service as unknown as { getDb: () => Promise<IDBDatabase> }, 'getDb').mockResolvedValue(db);
 
@@ -967,19 +972,25 @@ describe('ConflictStorageService fallback isolation', () => {
       reason: 'version_mismatch',
       acknowledged: false,
     });
-    localStorage.setItem('nanoflow.conflict.proj-unknown-owner', JSON.stringify({
+    const legacyRaw = JSON.stringify({
       projectId: 'proj-unknown-owner',
       localProject: { id: 'proj-unknown-owner', name: 'Unknown Owner', tasks: [], connections: [] },
       conflictedAt: '2026-03-30T00:00:00.000Z',
       localVersion: 1,
       reason: 'version_mismatch',
       acknowledged: false,
-    }));
+    });
+    localStorage.setItem('nanoflow.conflict.proj-unknown-owner', legacyRaw);
 
     const deleted = await service.deleteConflict('proj-unknown-owner', '__legacy_unknown__');
 
     expect(deleted).toBe(true);
-    expect(localStorage.getItem('nanoflow.conflict.proj-unknown-owner')).toBeNull();
+    expect(localStorage.getItem('nanoflow.conflict.proj-unknown-owner')).toBe(legacyRaw);
+    currentUserId = '__legacy_unknown__';
+    expect(await service.getConflict('proj-unknown-owner')).toBeNull();
+    const settled = await service.getConflict('proj-unknown-owner', { includeResolved: true });
+    expect(settled?.acknowledged).toBe(true);
+    expect(settled?.settledMirrorFingerprints?.length ?? 0).toBeGreaterThan(0);
   });
 
   it('local-user 会话不应读取 owner 缺失的 legacy fallback 冲突', async () => {
