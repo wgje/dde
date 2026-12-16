@@ -201,7 +201,7 @@ export function buildFocusConflictSupersededAttemptReason(item: DeadLetterItem):
     sourceOperationId: item.action.operationId,
     sourceEntityId: item.action.entityId,
   }));
-  return `旧版 Focus 恢复尝试已保留为证据，未确认其已应用 ${FOCUS_CONFLICT_SUPERSEDED_ATTEMPT_MARKER}${binding}`;
+  return `同内容专注尝试已保留为证据，未确认其已应用 ${FOCUS_CONFLICT_SUPERSEDED_ATTEMPT_MARKER}${binding}`;
 }
 
 function hasSupersededAttemptBinding(original: DeadLetterItem, reason: unknown): boolean {
@@ -253,6 +253,25 @@ export function isLegacyFocusConflictRecoveryAction(
     && hasReplacementPayloadShape(owner, item, action.payload);
 }
 
+/** Explicit recovery may supersede only attempts with exactly the same business fact. */
+export function isEquivalentFocusConflictRecoveryAction(
+  owner: string, item: DeadLetterItem, action: QueuedAction,
+): boolean {
+  if (action.entityType !== 'focus-session' || action.type !== 'update'
+    || action.entityId !== item.action.entityId || action.id === item.action.id
+    || action.operationId === item.action.operationId
+    || !isSyncOperationId(action.id) || !isSyncOperationId(action.operationId)
+    || !hasReplacementPayloadShape(owner, item, action.payload)) return false;
+  const businessFact = (payload: FocusSessionPayload) => {
+    const { record, ...payloadFields } = payload;
+    const { updatedAt: _updatedAt, endedAt: _endedAt, snapshot, ...recordFields } = record;
+    const { savedAt: _savedAt, ...snapshotFields } = snapshot;
+    return { payloadFields, recordFields, snapshotFields };
+  };
+  return canonicalizePersistedValue(businessFact(action.payload as FocusSessionPayload))
+    === canonicalizePersistedValue(businessFact(item.action.payload as FocusSessionPayload));
+}
+
 export function isPayloadBoundFocusConflictRecoveryAction(
   owner: string,
   item: DeadLetterItem,
@@ -276,7 +295,8 @@ export function isFocusConflictSupersededAttemptDeadLetter(
     || candidate.action.entityId !== original.action.entityId
     || candidate.action.id === original.action.id
     || !(isLegacyFocusConflictRecoveryAction(owner, original, candidate.action)
-      || isPayloadBoundFocusConflictRecoveryAction(owner, original, candidate.action))) {
+      || isPayloadBoundFocusConflictRecoveryAction(owner, original, candidate.action)
+      || isEquivalentFocusConflictRecoveryAction(owner, original, candidate.action))) {
     return false;
   }
   if (hasSupersededAttemptBinding(original, candidate.reason)) return true;

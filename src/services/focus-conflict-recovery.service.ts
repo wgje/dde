@@ -11,6 +11,7 @@ import {
   buildFocusConflictSupersededAttemptReason,
   isFocusConflictSupersededAttemptDeadLetter,
   isLegacyFocusConflictRecoveryAction,
+  isEquivalentFocusConflictRecoveryAction,
   isPayloadBoundFocusConflictRecoveryAction,
   isRecoverableFocusConflict,
   isValidFocusConflictLocalReplacement,
@@ -50,7 +51,7 @@ export type FocusConflictRecoveryResult =
 type PendingRecoveryClassification =
   | { kind: 'none' }
   | { kind: 'payload-bound'; action: QueuedAction }
-  | { kind: 'legacy'; action: QueuedAction }
+  | { kind: 'equivalent'; actions: QueuedAction[] }
   | { kind: 'blocked'; actions: QueuedAction[] };
 
 type VerifiedRemoteEvidence =
@@ -109,7 +110,7 @@ export class FocusConflictRecoveryService {
 
     // A pending recovery attempt may be consumed while the remote read is in flight.
     // Hold the cross-tab writer lease before that read whenever a candidate already exists.
-    if (initial.kind === 'legacy' || initial.kind === 'payload-bound') {
+    if (initial.kind === 'equivalent' || initial.kind === 'payload-bound') {
       const result = await this.runOwnedRecoveryTransaction(owner, isOwnerCurrent, async isCurrent => {
         const remote = await this.readRemoteEvidence(owner, item.action.entityId, isCurrent);
         if (!remote.ok) return remote.result;
@@ -196,10 +197,12 @@ export class FocusConflictRecoveryService {
 
     if (decision === 'keep-remote') {
       if (classification.kind === 'payload-bound') return { status: 'pending-operation-exists' };
-      if (classification.kind === 'legacy') {
-        const preserved = await this.preserveLegacyAttempt(item, classification.action, isCurrent);
-        if (preserved.status !== 'preserved') return preserved.result;
-        superseded.push(preserved.deadLetter);
+      if (classification.kind === 'equivalent') {
+        for (const action of classification.actions) {
+          const preserved = await this.preserveLegacyAttempt(item, action, isCurrent);
+          if (preserved.status !== 'preserved') return preserved.result;
+          superseded.push(preserved.deadLetter);
+        }
       }
       return this.archiveKeepRemote(item, itemId, remote, superseded, isCurrent);
     }
@@ -216,11 +219,13 @@ export class FocusConflictRecoveryService {
     }
 
     let minimumTimestamp = 0;
-    if (classification.kind === 'legacy') {
-      const preserved = await this.preserveLegacyAttempt(item, classification.action, isCurrent);
-      if (preserved.status !== 'preserved') return preserved.result;
-      superseded.push(preserved.deadLetter);
-      minimumTimestamp = this.payloadRecency(classification.action.payload);
+    if (classification.kind === 'equivalent') {
+      for (const action of classification.actions) {
+        const preserved = await this.preserveLegacyAttempt(item, action, isCurrent);
+        if (preserved.status !== 'preserved') return preserved.result;
+        superseded.push(preserved.deadLetter);
+        minimumTimestamp = Math.max(minimumTimestamp, this.payloadRecency(action.payload));
+      }
     }
 
     const replacement = this.buildLocalReplacement(item, ownerUserId, remote, minimumTimestamp);
@@ -443,13 +448,13 @@ export class FocusConflictRecoveryService {
     const sessionActions = pending.filter(action =>
       action.entityType === 'focus-session' && action.entityId === item.action.entityId);
     if (sessionActions.length === 0) return { kind: 'none' };
-    if (sessionActions.length !== 1) return { kind: 'blocked', actions: sessionActions };
     const action = sessionActions[0];
-    if (isPayloadBoundFocusConflictRecoveryAction(ownerUserId, item, action)) {
+    if (sessionActions.length === 1 && isPayloadBoundFocusConflictRecoveryAction(ownerUserId, item, action)) {
       return { kind: 'payload-bound', action };
     }
-    if (isLegacyFocusConflictRecoveryAction(ownerUserId, item, action)) {
-      return { kind: 'legacy', action };
+    if (sessionActions.every(candidate => isLegacyFocusConflictRecoveryAction(ownerUserId, item, candidate)
+      || isEquivalentFocusConflictRecoveryAction(ownerUserId, item, candidate))) {
+      return { kind: 'equivalent', actions: sessionActions };
     }
     return { kind: 'blocked', actions: sessionActions };
   }
