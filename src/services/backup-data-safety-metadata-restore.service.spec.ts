@@ -448,6 +448,19 @@ describe('BackupDataSafetyMetadataRestoreService', () => {
     expect(tombstones['project-1'].tampered).toBeUndefined();
   });
 
+  it('captures read scope and command-store option before its first checkpoint', async () => {
+    const service = TestBed.inject(BackupDataSafetyMetadataRestoreService);
+    const projectIds = new Set(['project-1']);
+    const options = { captureOfflineCommandStore: false };
+    const pending = service.readCurrent('user-1', projectIds, async () => {
+      projectIds.clear();
+      options.captureOfflineCommandStore = true;
+    }, options);
+    const current = await pending;
+    expect(current.projectCursors).toHaveLength(1);
+    expect(current.offlineCommandStoreExport).toBeUndefined();
+  });
+
   it('detaches atomic replacement target before waiting for the metadata lock', async () => {
     const service = TestBed.inject(BackupDataSafetyMetadataRestoreService);
     const current = await service.readCurrent('user-1', new Set(['project-1']));

@@ -8,7 +8,6 @@ import {
   buildRestorePlan,
   validateDataSafetyExportPackage,
   type DataSafetyAppSnapshot,
-  type DataSafetyCurrentLocalData,
   type DataSafetyDeadLetterItem,
   type DataSafetyExportPackage,
   type DataSafetyLastWriteExplain,
@@ -387,7 +386,13 @@ async function executeDataSafetyRestore(
   db: IDBDatabase,
   pkg: DataSafetyExportPackage,
 ): Promise<IndexedDbDataSafetyRestoreResult> {
-  const current = await readCurrentLocalData(db);
+  let current: RestorableIndexedDbLocalData;
+  try {
+    current = await readRestorableCurrentLocalData(db);
+  } catch (error) {
+    const errors = [formatRestoreError(error)];
+    return { success: false, plan: emptyRestorePlan(errors), errors };
+  }
   const plan = buildRestorePlan(pkg, current);
   const localStatePreflightErrors = await collectLocalStatePreflightErrors(pkg);
   if (localStatePreflightErrors.length > 0) {
@@ -717,29 +722,45 @@ function emptyRestorePlan(errors: string[]): DataSafetyRestorePlan {
   };
 }
 
-async function readCurrentLocalData(db: IDBDatabase): Promise<DataSafetyCurrentLocalData> {
-  const [projects, tasks, connections, syncCursors] = await Promise.all([
-    getAllFromStore<UnknownRecord>(db, DB_CONFIG.stores.projects),
-    getAllFromStore<UnknownRecord>(db, DB_CONFIG.stores.tasks),
-    getAllFromStore<UnknownRecord>(db, DB_CONFIG.stores.connections),
-    getAllFromStore<UnknownRecord>(db, DB_CONFIG.stores.syncCursors),
-  ]);
-
-  return {
-    projects: projects.filter(isEntityRecord),
-    tasks: tasks.filter(isEntityRecord),
-    connections: connections.filter(isEntityRecord),
-    syncCursors: syncCursors.filter(isSyncCursorRecord),
-  };
-}
-
 async function readRestorableCurrentLocalData(db: IDBDatabase): Promise<RestorableIndexedDbLocalData> {
-  const [current, meta] = await Promise.all([
-    readCurrentLocalData(db),
-    getFromStore<UnknownRecord>(db, DB_CONFIG.stores.meta, 'meta'),
-  ]);
-
-  return { ...current, meta };
+  const transaction = db.transaction([...DATA_SAFETY_STORE_NAMES], 'readonly');
+  const completion = waitForTransaction(transaction);
+  try {
+    const stores = DATA_SAFETY_STORE_NAMES.map(name => transaction.objectStore(name));
+    for (const store of stores) {
+      const expectedKey = store.name === DB_CONFIG.stores.meta || store.name === DB_CONFIG.stores.syncCursors
+        ? 'key' : 'id';
+      if (store.keyPath !== expectedKey || store.autoIncrement) {
+        throw new Error('current primary schema cannot safely restore: ' + store.name);
+      }
+    }
+    const [projects, tasks, connections, metaRows, syncCursors] = await Promise.all(
+      stores.map(store => new Promise<UnknownRecord[]>((resolve, reject) => {
+        const request = store.getAll();
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      })),
+    );
+    await completion;
+    for (const rows of [projects, tasks, connections]) {
+      if (rows.some(row => !isUnknownRecord(row) || !isEntityRecord(row))) {
+        throw new Error('current primary entity evidence cannot safely restore');
+      }
+    }
+    if (syncCursors.some(row => !isUnknownRecord(row) || !isSyncCursorRecord(row))) {
+      throw new Error('current primary cursor evidence cannot safely restore');
+    }
+    if (metaRows.length > 1 || metaRows.some(row => !isUnknownRecord(row) || row['key'] !== 'meta')) {
+      throw new Error('current primary metadata evidence cannot safely restore');
+    }
+    return { projects: projects.filter(isEntityRecord), tasks: tasks.filter(isEntityRecord),
+      connections: connections.filter(isEntityRecord), syncCursors: syncCursors.filter(isSyncCursorRecord),
+      meta: metaRows[0] ?? null };
+  } catch (error) {
+    try { transaction.abort(); } catch { /* Read-only transaction may already have completed. */ }
+    await completion.catch(() => undefined);
+    throw error;
+  }
 }
 
 async function restorePackageToDatabase(

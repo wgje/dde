@@ -151,8 +151,10 @@ export class BackupDataSafetyMetadataRestoreService implements DataSafetyMetadat
     checkpoint: BackupMetadataRestoreCheckpoint = NOOP_RESTORE_CHECKPOINT,
     options: { captureOfflineCommandStore?: boolean } = {},
   ): Promise<DataSafetyMetadataRestoreState> {
+    const projectIds = new Set(visibleProjectIds);
+    const captureOfflineCommandStore = options.captureOfflineCommandStore === true;
     return withBackupMetadataRestoreLock(() => (
-      this.readCurrentUnlocked(ownerUserId, visibleProjectIds, checkpoint, options.captureOfflineCommandStore ?? false)
+      this.readCurrentUnlocked(ownerUserId, projectIds, checkpoint, captureOfflineCommandStore)
     ));
   }
 

@@ -627,11 +627,24 @@ export async function writeDataSafetyRestoreMarker(
     primaryStoreSnapshot,
     localStateSnapshot,
   };
-  await journal.create(marker);
-  if (!await journal.owns(marker)) {
-    throw new Error('data-safety restore marker ownership lost during acquisition');
+  try {
+    await journal.create(marker);
+    if (!await journal.owns(marker)) {
+      throw new Error('data-safety restore marker ownership lost during acquisition');
+    }
+    return marker;
+  } catch (error) {
+    // Creation can commit before a later ownership read fails. No entities have
+    // changed yet; remove only this run's marker, never another run's evidence.
+    try {
+      if (!await journal.clear(marker) && await journal.read() !== null) {
+        throw new Error('restore marker acquisition cleanup was not confirmed; retained for recovery');
+      }
+    } catch (cleanupError) {
+      throw new AggregateError([error, cleanupError], 'restore marker acquisition failed; cleanup incomplete');
+    }
+    throw error;
   }
-  return marker;
 }
 
 export async function readDataSafetyRestoreMarker(

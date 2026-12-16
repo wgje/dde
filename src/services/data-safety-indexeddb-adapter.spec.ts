@@ -437,6 +437,26 @@ describe('data-safety IndexedDB adapter', () => {
     expect(extractOfflineCommandStoreExportForRestore(pkg)).toBeNull();
   });
 
+  it.each([
+    [DB_CONFIG.stores.projects, { id: '', raw: 'invalid project' }],
+    [DB_CONFIG.stores.tasks, { id: '', raw: 'invalid task' }],
+    [DB_CONFIG.stores.connections, { id: '', raw: 'invalid connection' }],
+    [DB_CONFIG.stores.syncCursors, { key: '', raw: 'invalid cursor' }],
+    [DB_CONFIG.stores.meta, { key: 'unknown-meta', raw: 'unrepresented metadata' }],
+  ])('preserves unrepresented current primary rows in %s before any replacement', async (storeName, raw) => {
+    await putStoreValue(db, DB_CONFIG.stores.projects, project);
+    const pkg = await exportMinimalDataSafetyPackage(db);
+    await putStoreValue(db, storeName, raw);
+    const before = await getAllStoreValues(db, storeName);
+    const transaction = vi.spyOn(db, 'transaction');
+    const result = await restoreDataSafetyPackageToIndexedDb(db, pkg);
+    expect(result.success).toBe(false);
+    expect(result.errors.join(' ')).toMatch(/current primary.*cannot safely restore/i);
+    expect(transaction.mock.calls.some(([, mode]) => mode === 'readwrite')).toBe(false);
+    expect(localStorage.getItem(DATA_SAFETY_RESTORE_MARKER_STORAGE_KEY_PREFIX + '.user-1')).toBeNull();
+    expect(await getAllStoreValues(db, storeName)).toEqual(before);
+  });
+
   it('rejects an unrestorable command-store rollback snapshot before creating a marker', async () => {
     await putStoreValue(db, DB_CONFIG.stores.projects, project);
     const pkg = await exportMinimalDataSafetyPackage(db);
