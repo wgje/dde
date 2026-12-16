@@ -276,12 +276,23 @@ node scripts/supabase-cli.cjs secrets set CLEANUP_ATTACHMENTS_SECRET=...
 - `BINDING_MISMATCH`
 - `TOKEN_EXPIRED`
 - `INSTANCE_BINDING_MISMATCH`
+- `SUMMARY_TOUCH_FAILED`
 - `RATE_LIMITED`
 - `push-token-missing`
 - `summary-version-regressed`
 - `dock-count-drift`
 
 如果 `trustState !== verified`，函数还会记 `widget_untrusted_render` 事件。这个比“前端看起来似乎还能用”更值得信。
+
+#### 绑定收尾的原子化（2026-12-16）
+
+`widget-summary` 在返回摘要前必须先确认设备与实例绑定仍然有效。发布调用 `finalize_widget_summary_binding` 的函数版本时，先应用 `supabase/migrations/20261216010000_widget_summary_binding_finalize.sql`；该迁移创建仅 `service_role` 可执行的 RPC，并在同一事务内按 device → instance 锁序重新核对 owner、平台、安装标识、token/secret hash、binding generation、撤销状态与过期时间，然后同时更新两行，或在任一侧不匹配时不产生部分写入。
+
+部署后的验收应区分：
+
+- `401 BINDING_MISMATCH`：设备绑定已在请求期间被撤销、轮换、过期或发生其他变化；让 widget 重新注册，不要手改 `binding_generation`、`token_hash` 或 `secret_hash`。
+- `401 INSTANCE_BINDING_MISMATCH`：目标实例已卸载或与当前设备/宿主实例绑定不一致；先核对重新注册与卸载回执，不要通过改库强行恢复。
+- `503 SUMMARY_TOUCH_FAILED`：原子 RPC 未执行成功或返回无效状态；先确认上述 migration 已应用、函数版本与数据库 RPC 匹配，再重试刷新。
 
 ### `widget-notify`
 
