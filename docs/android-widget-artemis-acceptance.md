@@ -631,7 +631,7 @@ ARTEMIS Pro 轨迹 `7f00fd4c-3454-46e4-ad3d-0540e69fad00` 识别了组件，但�
 
 ### 2026-12-16 SQL 独立复审与发布门禁
 
-- 对 `finalize_widget_summary_binding` 的 migration/init/Edge/types 链做了只读独立复审：未发现 Important ACL、device→instance 锁序、锁后 expiry 重检或 mismatch 部分写缺陷。历史 PG41 报告（SHA-256 `D21C2C6D523A4A69494F4AD89FB7564A61E8E1A38482264DEE1232A86890ACA1`）与独立并发审计（SHA-256 `28CECFD77BA54EF479EE9DA0F2AF18995D8F19C90B9F928EFFD9A44AF35FE8BC`）只作为绑定当前精确 SQL/init/test 工件哈希的真实 PG 历史证据，不等同于当前本地业务提交 `d2651474abb66eb20b3c06c89bb76f854d927256` 已部署或已上线。
+- 对 `finalize_widget_summary_binding` 的 migration/init/Edge/types 链做了只读独立复审：未发现 Important ACL、device→instance 锁序、锁后 expiry 重检或 mismatch 部分写缺陷。历史 PG41 报告（SHA-256 `D21C2C6D523A4A69494F4AD89FB7564A61E8E1A38482264DEE1232A86890ACA1`）与独立并发审计（SHA-256 `28CECFD77BA54EF479EE9DA0F2AF18995D8F19C90B9F928EFFD9A44AF35FE8BC`）只作为绑定当前精确 SQL/init/test 工件哈希的真实 PG 历史证据，不等同于最终本地候选 HEAD `e590abfd6b70b8f0bca94bdbb2a95f3e3405ffa4` 已部署或已上线。
 - **当前发布门禁仍为 UNVERIFIED：**当前迁移与 init 函数块没有 `NOTIFY pgrst, 'reload schema'`，仓库内也没有足以证明部署入口会自动刷新 PostgREST schema cache 的 DDL/reload 证据；因此 fresh PG 函数存在、4 spec / 96 tests、2 spec / 185 tests 与 56 sites / 54 names 覆盖均不能证明已部署 HTTP RPC 可达。目标绑定部署后必须读回 PostgREST schema cache，并执行受控 authenticated Edge/HTTP smoke，确认不会返回 `PGRST202`/404；若平台未自动刷新，使用平台认可的重载机制。该门禁不改变 Native ACTIVE 仍未达成的真机阻断，也不得据此宣称生产已上线。
 
 ### 2026-12-16 changed-VPN single-widget binding attempt
