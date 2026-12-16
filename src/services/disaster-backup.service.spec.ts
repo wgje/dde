@@ -49,6 +49,12 @@ import { readFocusArchiveDeadLetterExportSnapshot } from './focus-conflict-archi
 import type { FocusConflictArchiveRecord } from './focus-conflict-archive.helpers';
 import type { BackupData } from '../../supabase/functions/_shared/backup-utils';
 import { canonicalProjects, canonicalize } from './local-reload-checkpoint.helpers';
+import {
+  TASK_CONFLICT_EVIDENCE_MARKER,
+  TASK_CONFLICT_EVIDENCE_PENDING_CODE,
+  buildTaskReplayIdentityConflictError,
+} from './action-queue-task-conflict-evidence.helpers';
+import { buildDeadLetterRetryAction } from './action-queue-storage-dead-letter-transition.helpers';
 
 import {
   createBackupTableClient,
@@ -831,6 +837,119 @@ describe('DisasterBackupService', () => {
       },
     });
     expect(exported?.[0].action.payload).toEqual(focusAction.payload);
+  });
+
+  it('exports and restores blocked task retry identity with exact pending-conflict raw evidence', async () => {
+    resetActionQueueServiceMocks();
+    const project = createProject();
+    const taskId = 'task-conflict-evidence-export';
+    const rawMarkerSuffix = `${TASK_CONFLICT_EVIDENCE_MARKER}%7B%22version%22%3A1%7D%0Alegacy-label%20%7C%20raw`;
+    const original: QueuedAction = {
+      id: crypto.randomUUID(),
+      operationId: crypto.randomUUID(),
+      type: 'update',
+      entityType: 'task',
+      entityId: taskId,
+      payload: {
+        task: {
+          id: taskId,
+          title: 'Pending conflict export task',
+          content: 'offline content must roundtrip byte-for-byte',
+          stage: 1,
+          parentId: null,
+          order: 0,
+          rank: 1,
+          status: 'active',
+          x: 0,
+          y: 0,
+          displayId: '1',
+          createdDate: '2026-12-16T00:00:00.000Z',
+        },
+        projectId: project.id,
+        sourceUserId: 'user-1',
+        writeIntent: 'task_full_upsert',
+      },
+      timestamp: 1,
+      localCommittedAt: 1,
+      retryCount: 0,
+      syncState: 'syncing',
+      priority: 'normal',
+      lastError: `${TASK_CONFLICT_EVIDENCE_PENDING_CODE} | pending ${rawMarkerSuffix}`,
+    };
+    const queueKey = `${LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY}.user-1`;
+    const deadLetterKey = `${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.user-1`;
+    const destroyRef = createMockDestroyRef();
+    const exportInjector = createActionQueueServiceTestInjector(
+      signal<string | null>('user-1'),
+      destroyRef.destroyRef,
+    );
+    const queue = runInInjectionContext(exportInjector, () => exportInjector.get(ActionQueueService));
+    let exportedDeadLetters: DeadLetterItem[] = [];
+    try {
+      localStorage.setItem(queueKey, JSON.stringify([original]));
+      await queue.reloadFromStorageForCurrentOwner();
+      const queued = queue.pendingActions()[0];
+      expect(queued).toBeDefined();
+      const blocked = buildTaskReplayIdentityConflictError({
+        actionId: queued.id,
+        operationId: queued.operationId,
+        actionType: 'task:update',
+        taskId,
+        projectId: project.id,
+        sourceUserId: 'user-1',
+        writeIntent: 'task_full_upsert',
+        conflictKind: 'duplicate-retry-candidates',
+      });
+
+      expect(await queue.storage.handleRetryDurably(queued, blocked)).toBe('dead-letter');
+      const liveDeadLetters = JSON.parse(JSON.stringify(queue.deadLetterQueue())) as DeadLetterItem[];
+      expect(liveDeadLetters).toHaveLength(1);
+      expect(liveDeadLetters[0].action.id).toBe(original.id);
+      expect(liveDeadLetters[0].action.operationId).toBe(original.operationId);
+      expect(liveDeadLetters[0].action.payload).toEqual(original.payload);
+      expect(liveDeadLetters[0].action.lastError?.endsWith(rawMarkerSuffix)).toBe(true);
+
+      const payload = await createLocalBackupService().buildLocalPayload([project], {
+        autoBackupEnabled: false,
+        autoBackupIntervalMs: 900000,
+      });
+      const exported = JSON.parse(JSON.stringify(payload)) as BackupData;
+      exportedDeadLetters = exported.localState?.deadLetters as DeadLetterItem[];
+      expect(exportedDeadLetters).toEqual(liveDeadLetters);
+      expect(exportedDeadLetters[0].action.operationId).toBe(original.operationId);
+      expect(exportedDeadLetters[0].action.lastError?.endsWith(rawMarkerSuffix)).toBe(true);
+
+      const retried = buildDeadLetterRetryAction(exportedDeadLetters[0].action, () => crypto.randomUUID());
+      expect(retried.operationId).toBe(original.operationId);
+      expect(retried.lastError).toBe(rawMarkerSuffix);
+    } finally {
+      queue.reset();
+      destroyRef.destroy();
+      resetActionQueueServiceMocks();
+      localStorage.removeItem(queueKey);
+      localStorage.removeItem(deadLetterKey);
+    }
+
+    const restoreDestroyRef = createMockDestroyRef();
+    const restoreInjector = createActionQueueServiceTestInjector(
+      signal<string | null>('user-1'),
+      restoreDestroyRef.destroyRef,
+    );
+    const restoredQueue = runInInjectionContext(restoreInjector, () => restoreInjector.get(ActionQueueService));
+    try {
+      await restoredQueue.reloadFromStorageForCurrentOwner();
+      const restoredCount = restoredQueue.storage.restoreDeadLettersFromBackupItems(exportedDeadLetters, 'user-1');
+      expect(restoredCount).toBe(1);
+      expect(JSON.parse(JSON.stringify(restoredQueue.deadLetterQueue()))).toEqual(exportedDeadLetters);
+      expect(restoredQueue.deadLetterQueue()[0].action.operationId).toBe(original.operationId);
+      expect(restoredQueue.deadLetterQueue()[0].action.lastError?.endsWith(rawMarkerSuffix)).toBe(true);
+    } finally {
+      restoredQueue.reset();
+      restoreDestroyRef.destroy();
+      resetActionQueueServiceMocks();
+      localStorage.removeItem(queueKey);
+      localStorage.removeItem(deadLetterKey);
+    }
   });
 
   it('keeps blocked owner dead-letter restore exportable with its operation identity', async () => {

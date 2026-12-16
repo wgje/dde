@@ -1,11 +1,17 @@
-import { scheduleSyncReplayReconciliationRetry } from '../utils/sync-replay-reconciliation-error';
+import {
+  getSyncReplayReconciliationRetryDelay,
+  scheduleSyncReplayReconciliationRetry,
+} from '../utils/sync-replay-reconciliation-error';
 import type { WritableSignal } from '@angular/core';
 import { QUEUE_CONFIG } from '../config';
 import { pushStartupTrace } from '../utils/startup-trace';
 import { hasExactActionIdentity, type ActionQueueTransitionReason } from './action-queue-durable-removal.controller';
 import { getActionEntityKey, getQueuedActionSkipDecision } from './action-queue-processing.helpers';
 import type { ActionQueueLifecycleController } from './action-queue-lifecycle.controller';
+import { createFailedActionSettlement } from './action-queue-owner-storage-failed-settlement.helpers';
 import { getProcessorRetryError, toActionQueueRetryError, type ActionQueueProcessorResult } from './action-queue-processor-result.helpers';
+import { resolveDeferredRetryDelay } from './action-queue-retry-serialization';
+import { resolveQueueRetryDelay } from './action-queue-storage.helpers';
 import type { ActionQueueStorageService, QueueRetryError } from './action-queue-storage.service';
 import type { ActionQueueSyncWriterLeaseService, ActionQueueSyncWriterLeaseHandle } from './action-queue-sync-writer-lease.service';
 import type { QueueStalePolicy, ActionQueueViewStateService } from './action-queue-view-state.service';
@@ -78,12 +84,23 @@ export class ActionQueueProcessingController {
   private continuationOwnerUserId: string | null = null;
   private continuationQueueGeneration: number | null = null;
   private readonly continuationExcludedActionIds = new Set<string>();
+  private retryDueOwnerUserId: string | null = null;
+  private retryDueQueueGeneration: number | null = null;
+  private readonly retryDueAtByActionId = new Map<string, number>();
+  private pendingManualView: { ownerUserId: string; generation: number } | null = null;
 
   constructor(private readonly deps: ActionQueueProcessingControllerDeps) {}
 
-  async processQueue(): Promise<ActionQueueProcessResult> {
+  async processQueue(options: { trigger?: 'automatic' | 'manual' } = {}): Promise<ActionQueueProcessResult> {
+    const ownerUserId = this.deps.getCurrentOwnerUserId();
+    const generation = this.deps.queueViewState.currentQueueViewGeneration;
+    const pendingManualMatches = this.pendingManualView?.ownerUserId === ownerUserId
+      && this.pendingManualView.generation === generation;
+    const manualTrigger = options.trigger === 'manual' || pendingManualMatches;
+    if (!pendingManualMatches) this.pendingManualView = null;
     pushStartupTrace('action_queue.processing_invoked');
     if (this.deps.isProcessing() || this.leaseAcquisitionInFlight) {
+      if (manualTrigger) this.pendingManualView = { ownerUserId, generation };
       this.rerunRequested = true;
       this.debug('ActionQueue processQueue early return', { reason: 'already-processing' });
       pushStartupTrace('action_queue.processing_early_return', { reason: 'already-processing' });
@@ -136,7 +153,8 @@ export class ActionQueueProcessingController {
 
     let context: QueueProcessContext;
     try {
-      context = this.beginQueueProcessing(syncWriterLeaseHandle);
+      this.pendingManualView = null;
+      context = this.beginQueueProcessing(syncWriterLeaseHandle, manualTrigger);
     } catch (error) {
       await this.releaseSyncWriterLease(syncWriterLeaseHandle);
       this.activeWriterLease = null;
@@ -163,7 +181,10 @@ export class ActionQueueProcessingController {
     }
 
     const rerunRequested = this.consumeRerunRequest();
-    this.scheduleContinuationIfNeeded(context, result, rerunRequested);
+    const continuationScheduled = this.scheduleContinuationIfNeeded(context, result, rerunRequested);
+    if (!continuationScheduled) {
+      this.scheduleEarliestRetryIfNeeded(context.processOwnerUserId, context.processGeneration);
+    }
     return result;
   }
 
@@ -284,18 +305,21 @@ export class ActionQueueProcessingController {
     context: QueueProcessContext,
     result: ActionQueueProcessResult,
     rerunRequested: boolean,
-  ): void {
+  ): boolean {
     const passLimited = result.passStopReason !== undefined;
+    const manualRequested = this.pendingManualView?.ownerUserId === context.processOwnerUserId
+      && this.pendingManualView.generation === context.processGeneration;
+    if (manualRequested) this.clearContinuationState();
     if (!passLimited && !rerunRequested) {
       this.clearContinuationState();
-      return;
+      return false;
     }
     if (!this.canScheduleContinuation(context)) {
       this.clearContinuationState();
-      return;
+      return false;
     }
 
-    if (passLimited) {
+    if (passLimited && !manualRequested) {
       for (const actionId of context.examinedActionIds) {
         this.continuationExcludedActionIds.add(actionId);
       }
@@ -306,7 +330,7 @@ export class ActionQueueProcessingController {
     );
     if (pending.length === 0 || !hasUnexaminedAction) {
       this.clearContinuationState();
-      return;
+      return false;
     }
 
     this.continuationOwnerUserId = context.processOwnerUserId;
@@ -323,19 +347,102 @@ export class ActionQueueProcessingController {
         remaining: pending.length,
         attempted: context.attemptedActionCount,
       });
+      return true;
     } catch (error) {
       this.clearContinuationState();
       this.warn('ActionQueue continuation schedule failed; pending rows retained', error);
+      return false;
     }
   }
 
+  private scheduleEarliestRetryIfNeeded(processOwnerUserId: string, processGeneration: number): void {
+    if (!this.canScheduleForView(processOwnerUserId, processGeneration)) return;
+
+    const pending = this.deps.pendingActions();
+    const pendingIds = new Set(pending.map(action => action.id));
+    for (const actionId of this.retryDueAtByActionId.keys()) {
+      if (!pendingIds.has(actionId)) this.retryDueAtByActionId.delete(actionId);
+    }
+
+    const now = Date.now();
+    let earliestDueAt: number | null = null;
+    let retainedRetryCount = 0;
+    for (const action of pending) {
+      const existingDueAt = this.retryDueAtByActionId.get(action.id);
+      if (existingDueAt !== undefined && action.syncState !== 'retry_scheduled') {
+        this.retryDueAtByActionId.delete(action.id);
+        continue;
+      }
+      if (action.syncState !== 'retry_scheduled') continue;
+      retainedRetryCount += 1;
+      let dueAt = this.retryDueAtByActionId.get(action.id);
+      if (dueAt === undefined) {
+        const fallbackDueAt = this.deriveFallbackRetryDueAt(
+          action,
+          processOwnerUserId,
+          now,
+        );
+        if (fallbackDueAt === null) continue;
+        dueAt = fallbackDueAt;
+        this.retryDueAtByActionId.set(action.id, dueAt);
+      }
+      earliestDueAt = earliestDueAt === null ? dueAt : Math.min(earliestDueAt, dueAt);
+    }
+
+    if (earliestDueAt === null) return;
+    const remainingDelay = earliestDueAt - now;
+    const delay = remainingDelay > 0 ? remainingDelay : QUEUE_CONFIG.RETRY_BASE_DELAY;
+    try {
+      this.deps.storage.scheduleRetry(delay, 'retry-timer');
+      pushStartupTrace('action_queue.processing_retry_rearmed', {
+        delay,
+        earliestDueAt,
+        retainedRetryCount,
+      });
+    } catch (error) {
+      this.warn('ActionQueue retry rearm failed; retry evidence retained', error);
+    }
+  }
+
+  private deriveFallbackRetryDueAt(
+    action: QueuedAction,
+    ownerUserId: string,
+    now: number,
+  ): number | null {
+    if (action.syncState !== 'retry_scheduled') return null;
+    // Only the existing owner/operation-bound durable reconciliation deadline
+    // can be restored. Other cold rows use their established processing path;
+    // do not invent a shorter delay from lossy lastError strings.
+    const delay = getSyncReplayReconciliationRetryDelay(action, ownerUserId, now);
+    return delay > 0 ? now + delay : null;
+  }
+
+  private recordRetryDue(
+    action: QueuedAction,
+    retryError: QueueRetryError,
+    context: QueueProcessContext,
+  ): void {
+    const settlement = createFailedActionSettlement(action, retryError);
+    if (settlement.syncState !== 'retry_scheduled') return;
+    const delay = settlement.errorType === 'deferred'
+      ? resolveDeferredRetryDelay(retryError)
+      : resolveQueueRetryDelay(settlement.errorType, action.retryCount);
+    this.retryDueOwnerUserId = context.processOwnerUserId;
+    this.retryDueQueueGeneration = context.processGeneration;
+    this.retryDueAtByActionId.set(action.id, Date.now() + Math.max(0, delay));
+  }
+
   private canScheduleContinuation(context: QueueProcessContext): boolean {
+    return this.canScheduleForView(context.processOwnerUserId, context.processGeneration);
+  }
+
+  private canScheduleForView(processOwnerUserId: string, processGeneration: number): boolean {
     try {
       return this.deps.storage.isOnline
         && !this.deps.isQueueFrozen()
-        && this.deps.getCurrentOwnerUserId() === context.processOwnerUserId
-        && this.deps.queueViewState.currentQueueViewGeneration === context.processGeneration
-        && !this.deps.queueViewState.isStaleProcess(context.processGeneration);
+        && this.deps.getCurrentOwnerUserId() === processOwnerUserId
+        && this.deps.queueViewState.currentQueueViewGeneration === processGeneration
+        && !this.deps.queueViewState.isStaleProcess(processGeneration);
     } catch (error) {
       this.warn('ActionQueue continuation fence check failed', error);
       return false;
@@ -358,11 +465,19 @@ export class ActionQueueProcessingController {
 
   private beginQueueProcessing(
     syncWriterLeaseHandle: ActionQueueSyncWriterLeaseHandle | null,
+    manualTrigger: boolean,
   ): QueueProcessContext {
     const queueSnapshot = [...this.deps.pendingActions()];
     const processGeneration = this.deps.queueViewState.currentQueueViewGeneration;
     const processOwnerUserId = this.deps.getCurrentOwnerUserId();
+    if (this.retryDueOwnerUserId !== processOwnerUserId
+      || this.retryDueQueueGeneration !== processGeneration) {
+      this.retryDueOwnerUserId = processOwnerUserId;
+      this.retryDueQueueGeneration = processGeneration;
+      this.retryDueAtByActionId.clear();
+    }
     const leaseSignal = syncWriterLeaseHandle?.signal;
+    if (manualTrigger) this.clearContinuationState();
     const continuationMatches = this.continuationOwnerUserId === processOwnerUserId
       && this.continuationQueueGeneration === processGeneration;
     const actionsToProcess = continuationMatches
@@ -414,6 +529,7 @@ export class ActionQueueProcessingController {
       processGeneration,
       processOwnerUserId,
       processLifecycleToken,
+      manualTrigger,
       leaseSignal,
       queue: queueSnapshot,
       actionsToProcess,
@@ -494,7 +610,14 @@ export class ActionQueueProcessingController {
     action: QueuedAction,
     context: QueueProcessContext,
   ): { skip: boolean; reason?: ActionQueueBlockReason; detail?: string } {
-    if (this.deps.storage.isAutomaticRetryProcessing && scheduleSyncReplayReconciliationRetry(
+    if (!context.manualTrigger && action.syncState === 'retry_scheduled') {
+      const dueAt = this.retryDueAtByActionId.get(action.id);
+      if (dueAt !== undefined) {
+        if (dueAt > Date.now()) return { skip: true, reason: 'backoff', detail: 'nextRetryAt' };
+        this.retryDueAtByActionId.delete(action.id);
+      }
+    }
+    if (!context.manualTrigger && this.deps.storage.isAutomaticRetryProcessing && scheduleSyncReplayReconciliationRetry(
       action, context.processOwnerUserId, delay => this.deps.storage.scheduleRetry(delay),
     )) return { skip: true, reason: 'backoff', detail: 'nextRetryAt' };
     if (action.syncState === 'blocked_by_auth') {
@@ -748,6 +871,17 @@ export class ActionQueueProcessingController {
         }
       }
       this.deps.lifecycle.markActionSettledLocally(action.id);
+      if (action.type === 'create') {
+        const dependents = this.deps.pendingActions().filter(candidate =>
+          candidate.type !== 'create' && candidate.entityType === action.entityType
+          && candidate.entityId === action.entityId,
+        );
+        for (const dependent of dependents) {
+          this.continuationExcludedActionIds.delete(dependent.id);
+          context.examinedActionIds.delete(dependent.id);
+        }
+        if (dependents.length > 0) this.rerunRequested = true;
+      }
       result.processed++;
       return false;
     }
@@ -923,7 +1057,8 @@ export class ActionQueueProcessingController {
     const payload = action.payload as TaskPayload;
     const details = retryError.details;
     const taskId = payload.task?.id;
-    if (!details || typeof taskId !== 'string'
+    if (!details || typeof taskId !== 'string' || action.entityId !== taskId
+      || (details['operationId'] !== undefined && details['operationId'] !== action.operationId)
       || details['actionType'] !== `task:${action.type}` || details['taskId'] !== taskId) return false;
     return retryError.code === 'SYNC_TASK_WRITE_FAILED'
       ? details['reason'] === 'task-sync-failed' && details['projectId'] === payload.projectId
@@ -1042,6 +1177,7 @@ export class ActionQueueProcessingController {
       this.recordBlocked(result, action, 'missing', 'retry-settlement-missing');
     } else if (retryResult === 'retry') {
       this.recordBlocked(result, action, 'backoff', 'retry-scheduled');
+      if (!settlementIsStale) this.recordRetryDue(action, retryError, context);
       if (pauseDependentsOnRetry) {
         this.markCreateFailureIfNeeded(action, context, true);
       }

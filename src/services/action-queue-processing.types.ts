@@ -90,6 +90,8 @@ export type QueueProcessContext = {
   processGeneration: number;
   processOwnerUserId: string;
   processLifecycleToken: number;
+  /** An explicit user sync may bypass an in-memory retry deadline, but never replay safety checks. */
+  manualTrigger: boolean;
   leaseSignal?: AbortSignal;
   queue: QueuedAction[];
   actionsToProcess: QueuedAction[];

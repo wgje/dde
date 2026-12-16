@@ -8,6 +8,7 @@ import {
   isBrowserNetworkSuspendedWindow,
 } from '../utils/browser-network-suspension';
 import { pushStartupTrace } from '../utils/startup-trace';
+import { QUEUE_CONFIG } from '../config';
 
 export interface ActionQueueSchedulerRuntime {
   isOnline: () => boolean;
@@ -30,6 +31,7 @@ export class ActionQueueSchedulerService {
   private queueProcessingActive = false;
   private queueProcessingPendingReason: string | null = null;
   private lifecycleGeneration = 0;
+  private leaseUnavailableAttempts = 0;
 
   setupNetworkListeners(runtime: ActionQueueSchedulerRuntime): void {
     if (typeof window === 'undefined') return;
@@ -69,6 +71,7 @@ export class ActionQueueSchedulerService {
 
   removeNetworkListeners(): void {
     this.lifecycleGeneration += 1;
+    this.leaseUnavailableAttempts = 0;
     this.queueProcessingActive = false;
     this.queueProcessingPendingReason = null;
     this.clearRetryTimer();
@@ -102,11 +105,8 @@ export class ActionQueueSchedulerService {
 
     this.queueProcessingActive = true;
     const requestGeneration = this.lifecycleGeneration;
-    try {
-      runtime.clearRetryTimer();
-    } catch (error) {
-      this.warn('队列处理前清理重试定时器失败，继续处理队列', { reason, error });
-    }
+    // A new request may stop at a lease/storage guard. Keep the existing future
+    // wakeup; a fired timer clears itself, and the controller owns row backoff.
     pushStartupTrace('action_queue.scheduler_process_invoked', { reason });
     void this.runQueueProcessing(reason, runtime)
       .catch((error: unknown) => {
@@ -153,6 +153,15 @@ export class ActionQueueSchedulerService {
       return Promise.resolve(result)
         .then(resultValue => {
           this.debug('ActionQueue scheduler runtime processQueue resolved', { reason, decision: 'accepted' });
+          const earlyReturnReason = (resultValue as { earlyReturnReason?: unknown } | null)?.earlyReturnReason;
+          if (earlyReturnReason === 'lease-unavailable' && runtime.isOnline()) {
+            this.leaseUnavailableAttempts += 1;
+            if (this.leaseUnavailableAttempts <= 3) {
+              runtime.scheduleRetry(QUEUE_CONFIG.RETRY_BASE_DELAY * 2 ** (this.leaseUnavailableAttempts - 1));
+            }
+          } else {
+            this.leaseUnavailableAttempts = 0;
+          }
           return resultValue;
         })
         .catch((error: unknown) => {

@@ -229,7 +229,7 @@ describe('ActionQueueSchedulerService', () => {
     service.requestQueueProcessing('online', runtime);
     await Promise.resolve();
 
-    expect(runtime.clearRetryTimer).toHaveBeenCalledOnce();
+    expect(runtime.clearRetryTimer).not.toHaveBeenCalled();
     expect(runtime.scheduleRetry).toHaveBeenCalledWith(0);
     expect(logger.debug).toHaveBeenCalledWith(
       'ActionQueue scheduler runtime processQueue rejected',
@@ -376,7 +376,7 @@ describe('ActionQueueSchedulerService', () => {
     expect(() => service.requestQueueProcessing('online', runtime)).not.toThrow();
     await flushMicrotasks();
 
-    expect(runtime.clearRetryTimer).toHaveBeenCalledOnce();
+    expect(runtime.clearRetryTimer).not.toHaveBeenCalled();
     expect(runtime.scheduleRetry).toHaveBeenCalledWith(0);
     expect(logger.warn).toHaveBeenCalledWith(
       '队列处理触发失败，保留重试调度',
@@ -389,7 +389,7 @@ describe('ActionQueueSchedulerService', () => {
     expect(processQueue).toHaveBeenCalledTimes(2);
   });
 
-  it('keeps queue processing recoverable when retry timer cleanup fails before processing starts', async () => {
+  it('preserves a retry wakeup without making queue processing depend on timer cleanup', async () => {
     const cleanupError = new Error('retry timer cleanup failed');
     const flushMicrotasks = async () => {
       for (let i = 0; i < 4; i += 1) {
@@ -408,15 +408,77 @@ describe('ActionQueueSchedulerService', () => {
     await flushMicrotasks();
 
     expect(processQueue).toHaveBeenCalledTimes(1);
-    expect(logger.warn).toHaveBeenCalledWith(
-      '队列处理前清理重试定时器失败，继续处理队列',
-      expect.objectContaining({ reason: 'online', error: cleanupError }),
-    );
+    expect(clearRetryTimer).not.toHaveBeenCalled();
 
     service.requestQueueProcessing('visibilitychange', runtime);
     await flushMicrotasks();
 
     expect(processQueue).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['lease-unavailable', 'queue-frozen', 'write-guard-blocked'])(
+    'retains the future wakeup when a newer request returns %s', async earlyReturnReason => {
+      vi.useFakeTimers();
+      const processQueue = vi.fn().mockResolvedValue({ earlyReturnReason });
+      const runtime = createRuntime({ processQueue, clearRetryTimer: () => service.clearRetryTimer() });
+      service.scheduleRetry(1000, () => service.requestQueueProcessing('retry-timer', runtime));
+      service.requestQueueProcessing('local-mutation-committed', runtime);
+      await vi.advanceTimersByTimeAsync(999);
+      expect(processQueue).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(processQueue).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  it('rearms a consumed timer when its coalesced followup cannot acquire the lease', async () => {
+    vi.useFakeTimers();
+    let finishFirst!: () => void;
+    const processQueue = vi.fn()
+      .mockImplementationOnce(() => new Promise<void>(resolve => { finishFirst = resolve; }))
+      .mockResolvedValueOnce({ earlyReturnReason: 'lease-unavailable' })
+      .mockResolvedValue(undefined);
+    let runtime!: ActionQueueSchedulerRuntime;
+    runtime = createRuntime({
+      processQueue,
+      scheduleRetry: delay => service.scheduleRetry(delay, () => service.requestQueueProcessing('retry-timer', runtime)),
+      clearRetryTimer: () => service.clearRetryTimer(),
+    });
+    service.scheduleRetry(1000, () => service.requestQueueProcessing('retry-timer', runtime));
+    service.requestQueueProcessing('local-mutation-committed', runtime);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(processQueue).toHaveBeenCalledTimes(1);
+    finishFirst();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(processQueue).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(999);
+    expect(processQueue).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(processQueue).toHaveBeenCalledTimes(3);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('bounds persistent unavailable lease retries and backs off between attempts', async () => {
+    vi.useFakeTimers();
+    const processQueue = vi.fn().mockResolvedValue({ earlyReturnReason: 'lease-unavailable' });
+    const delays: number[] = [];
+    let runtime!: ActionQueueSchedulerRuntime;
+    runtime = createRuntime({ processQueue, scheduleRetry: delay => {
+      delays.push(delay);
+      service.scheduleRetry(delay, () => service.requestQueueProcessing('retry-timer', runtime));
+    } });
+    service.requestQueueProcessing('online', runtime);
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.advanceTimersByTimeAsync(2000);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(delays).toEqual([1000, 2000, 4000]);
+    expect(processQueue).toHaveBeenCalledTimes(4);
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(600000);
+    expect(processQueue).toHaveBeenCalledTimes(4);
   });
 
   it('keeps queue processing recoverable when cleanup warning logging also fails', async () => {

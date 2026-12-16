@@ -1504,10 +1504,11 @@ describe('DashboardModalComponent conflict resolution', () => {
     expect(component.manualSyncStage()).toBeNull();
   });
 
-  it('retryAll 应先重放 RetryQueue，再处理 ActionQueue', async () => {
+  it('retryAll 应先重放 RetryQueue，并把 ActionQueue 标记为手动触发', async () => {
     await component.retryAll();
 
     expect(actionQueueMock.processQueue).toHaveBeenCalledOnce();
+    expect(actionQueueMock.processQueue).toHaveBeenCalledWith({ trigger: 'manual' });
     expect(retryQueueMock.processQueue).toHaveBeenCalledWith(undefined, true);
     expect(retryQueueMock.processQueue.mock.invocationCallOrder[0]).toBeLessThan(
       actionQueueMock.processQueue.mock.invocationCallOrder[0],

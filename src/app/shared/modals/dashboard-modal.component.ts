@@ -500,7 +500,7 @@ export class DashboardModalComponent implements OnInit {
       const retryResult = await this.retryQueue.processQueue(undefined, true);
       if (!isCurrent()) return;
       this.manualSyncStage.set('正在提交本地更改…');
-      const actionResult = await this.actionQueue.processQueue();
+      const actionResult = await this.actionQueue.processQueue({ trigger: 'manual' });
       if (!isCurrent()) return;
       this.retryQueueItems.set(this.readRetryQueueItems());
       this.manualSyncStage.set('正在核对同步结果…');

@@ -172,7 +172,14 @@ export function classifyQueueRetryError(error: string | QueueRetryError): QueueR
   if (isStructuredTerminalBusinessError(normalizedError)) {
     return 'business';
   }
-  if (normalizedError.details?.['deferred'] === true
+  if (normalizedError.code === 'SYNC_TASK_WRITE_FAILED'
+    && normalizedError.details?.['reason'] === 'task-sync-failed'
+    && ['task:create', 'task:update'].includes(String(normalizedError.details?.['actionType']))
+    && typeof normalizedError.details?.['taskId'] === 'string'
+    && normalizedError.details['taskId'].length > 0
+    && typeof normalizedError.details?.['projectId'] === 'string'
+    && normalizedError.details['projectId'].length > 0
+    && normalizedError.details?.['deferred'] === true
     && normalizedError.details?.['retryable'] === true) {
     return 'deferred';
   }

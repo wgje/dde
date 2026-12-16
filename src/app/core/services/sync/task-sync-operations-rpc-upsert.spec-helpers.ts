@@ -37,7 +37,14 @@ export interface TaskSyncOperationsRpcUpsertSpecContext {
     } | null;
   };
   createSyncRpcResult(overrides?: Partial<SyncRpcResult>): SyncRpcResult;
-  mockClient: { from: MockFn };
+  mockClient: {
+    from: MockFn;
+    auth: { getSession: MockFn };
+  };
+  mockSupabaseClient: {
+    isConfigured: boolean;
+    client: MockFn;
+  };
   mockSyncRpcClient: {
     isFeatureEnabled: MockFn;
     isClientRejected: MockFn;
@@ -672,19 +679,226 @@ export function registerTaskSyncOperationsRpcUpsertSpecs(
     expect(mockRetryQueue.commitTaskReplay).not.toHaveBeenCalled();
   });
 
-  it('queue-only replay keeps durable handoff when capability probe fails', async () => {
+  it('queue-only replay fails closed when capability probe and remote reconciliation cannot authorize replay', async () => {
     const { service, mockRetryQueue, mockSyncRpcClient } = getContext();
     const task = createTask({ id: 'task-replay-probe-failed' });
     mockSyncRpcClient.isFeatureEnabled.mockReturnValue(false);
     mockSyncRpcClient.checkProtocol.mockResolvedValueOnce(null);
+    const input = createTaskReplayInput(task);
+
+    await expect(service.pushTaskFromActionQueue(input))
+      .resolves.toEqual({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
+
+    expect(mockSyncRpcClient.checkProtocol).toHaveBeenCalledTimes(1);
+    expect(mockSyncRpcClient.upsertTask).not.toHaveBeenCalled();
+    expect(mockRetryQueue.commitTaskReplay).not.toHaveBeenCalled();
+  });
+
+  it('queue-only replay settles a committed write from the remote snapshot even when capability probe fails', async () => {
+    const { service, mockClient, mockRetryQueue, mockSyncRpcClient } = getContext();
+    const task = createTask({ id: 'task-replay-probe-failed-committed' });
+    mockSyncRpcClient.isFeatureEnabled.mockReturnValue(false);
+    mockSyncRpcClient.checkProtocol.mockResolvedValueOnce(null);
+    setTaskActionQueueSnapshotResults(mockClient, [
+      { data: createMatchingTaskWriteSnapshot(task), error: null },
+    ]);
+
+    await expect(service.pushTaskFromActionQueue(createTaskReplayInput(task)))
+      .resolves.toEqual({ outcome: 'applied' });
+
+    expect(mockSyncRpcClient.upsertTask).not.toHaveBeenCalled();
+    expect(mockRetryQueue.commitTaskReplay).not.toHaveBeenCalled();
+  });
+
+  it('queue-only replay reconciles a response-lost commit before any second upsert', async () => {
+    const { service, mockClient, mockRetryQueue, mockSyncRpcClient } = getContext();
+    const task = createTask({
+      id: 'task-replay-response-lost',
+      updatedAt: '2026-12-15T00:00:00.000Z',
+    });
+    mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
+    setTaskActionQueueSnapshotResults(mockClient, [
+      { data: null, error: null },
+      { data: null, error: { code: '503', message: 'reconcile unavailable' } },
+      { data: createMatchingTaskWriteSnapshot(task), error: null },
+    ]);
+    mockSyncRpcClient.upsertTask.mockRejectedValueOnce(new Error('socket closed after dispatch'));
+    const input = createTaskReplayInput(task);
+
+    await expect(service.pushTaskFromActionQueue(input))
+      .resolves.toEqual({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
+    await expect(service.pushTaskFromActionQueue(input)).resolves.toEqual({ outcome: 'applied' });
+
+    expect(mockSyncRpcClient.upsertTask).toHaveBeenCalledTimes(1);
+    expect(mockRetryQueue.commitTaskReplay).not.toHaveBeenCalled();
+  });
+
+  it('queue-only replay settles immediately when post-dispatch reconciliation finds the committed write', async () => {
+    const { service, mockClient, mockRetryQueue, mockSyncRpcClient } = getContext();
+    const task = createTask({ id: 'task-replay-response-lost-settled' });
+    mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
+    setTaskActionQueueSnapshotResults(mockClient, [
+      { data: null, error: null },
+      { data: createMatchingTaskWriteSnapshot(task), error: null },
+    ]);
+    mockSyncRpcClient.upsertTask.mockRejectedValueOnce(new Error('response lost after commit'));
+
+    await expect(service.pushTaskFromActionQueue(createTaskReplayInput(task)))
+      .resolves.toEqual({ outcome: 'applied' });
+
+    expect(mockSyncRpcClient.upsertTask).toHaveBeenCalledTimes(1);
+    expect(mockRetryQueue.commitTaskReplay).not.toHaveBeenCalled();
+  });
+
+  it('queue-only response-lost unknown keeps ActionQueue when the Supabase client disappears before retry', async () => {
+    const {
+      service, mockClient, mockRetryQueue, mockSupabaseClient, mockSyncRpcClient,
+    } = getContext();
+    const task = createTask({ id: 'task-replay-unknown-then-no-client' });
+    mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
+    setTaskActionQueueSnapshotResults(mockClient, [
+      { data: null, error: null },
+      { data: null, error: { code: '503', message: 'reconcile unavailable' } },
+    ]);
+    mockSyncRpcClient.upsertTask.mockRejectedValueOnce(new Error('response lost after dispatch'));
+    const input = createTaskReplayInput(task);
+
+    await expect(service.pushTaskFromActionQueue(input))
+      .resolves.toEqual({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
+    mockSupabaseClient.client.mockImplementationOnce(() => {
+      throw new Error('Supabase client unavailable');
+    });
+    await expect(service.pushTaskFromActionQueue(input))
+      .resolves.toEqual({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
+
+    expect(mockSyncRpcClient.upsertTask).toHaveBeenCalledTimes(1);
+    expect(mockRetryQueue.commitTaskReplay).not.toHaveBeenCalled();
+  });
+
+  it('queue-only response-lost unknown keeps ActionQueue when the session owner changes before retry', async () => {
+    const { service, mockClient, mockRetryQueue, mockSyncRpcClient } = getContext();
+    const task = createTask({ id: 'task-replay-unknown-then-owner-change' });
+    mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
+    setTaskActionQueueSnapshotResults(mockClient, [
+      { data: null, error: null },
+      { data: null, error: { code: '503', message: 'reconcile unavailable' } },
+    ]);
+    mockSyncRpcClient.upsertTask.mockRejectedValueOnce(new Error('response lost after dispatch'));
+    const input = createTaskReplayInput(task);
+
+    await expect(service.pushTaskFromActionQueue(input))
+      .resolves.toEqual({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
+    mockClient.auth.getSession.mockResolvedValueOnce({
+      data: { session: { user: { id: 'other-user' } } },
+    });
+    await expect(service.pushTaskFromActionQueue(input))
+      .resolves.toEqual({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
+
+    expect(mockSyncRpcClient.upsertTask).toHaveBeenCalledTimes(1);
+    expect(mockRetryQueue.commitTaskReplay).not.toHaveBeenCalled();
+  });
+
+  it('queue-only session read failure stays in ActionQueue without blind handoff', async () => {
+    const { service, mockClient, mockRetryQueue, mockSyncRpcClient } = getContext();
+    const task = createTask({ id: 'task-replay-session-read-failed' });
+    mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
+    mockClient.auth.getSession.mockRejectedValueOnce(new Error('session unavailable'));
+
+    await expect(service.pushTaskFromActionQueue(createTaskReplayInput(task)))
+      .resolves.toEqual({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
+
+    expect(mockSyncRpcClient.upsertTask).not.toHaveBeenCalled();
+    expect(mockRetryQueue.commitTaskReplay).not.toHaveBeenCalled();
+  });
+
+  it('queue-only reconciliation-pending receipt must reconcile again before handoff', async () => {
+    const {
+      service, createSyncRpcResult, mockClient, mockRetryQueue, mockSyncRpcClient,
+    } = getContext();
+    const task = createTask({ id: 'task-replay-reconciliation-pending' });
+    const input = createTaskReplayInput(task);
+    mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
+    setTaskActionQueueSnapshotResults(mockClient, [
+      { data: null, error: null },
+      { data: null, error: { code: '503', message: 'post-dispatch reconcile unavailable' } },
+    ]);
+    mockSyncRpcClient.upsertTask.mockResolvedValueOnce(createSyncRpcResult({
+      status: 'reconciliation-pending',
+      reason: 'operation_in_progress',
+      entityId: task.id,
+      operationId: input.actionOperationId,
+      raw: { task_id: task.id },
+    }));
+
+    await expect(service.pushTaskFromActionQueue(input))
+      .resolves.toEqual({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
+
+    expect(mockSyncRpcClient.upsertTask).toHaveBeenCalledTimes(1);
+    expect(mockRetryQueue.commitTaskReplay).not.toHaveBeenCalled();
+  });
+
+  it('queue-only accepted-shadow receipt settles when post-dispatch reconciliation proves the write', async () => {
+    const {
+      service, createSyncRpcResult, mockClient, mockRetryQueue, mockSyncRpcClient,
+    } = getContext();
+    const task = createTask({ id: 'task-replay-accepted-shadow' });
+    const input = createTaskReplayInput(task);
+    mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
+    setTaskActionQueueSnapshotResults(mockClient, [
+      { data: null, error: null },
+      { data: createMatchingTaskWriteSnapshot(task), error: null },
+    ]);
+    mockSyncRpcClient.upsertTask.mockResolvedValueOnce(createSyncRpcResult({
+      status: 'accepted-shadow',
+      entityId: task.id,
+      operationId: input.actionOperationId,
+      raw: { task_id: task.id },
+    }));
+
+    await expect(service.pushTaskFromActionQueue(input)).resolves.toEqual({ outcome: 'applied' });
+
+    expect(mockSyncRpcClient.upsertTask).toHaveBeenCalledTimes(1);
+    expect(mockRetryQueue.commitTaskReplay).not.toHaveBeenCalled();
+  });
+
+  it('queue-only replay hands off only after authoritative reconciliation authorizes replay with the same operationId', async () => {
+    const { service, mockClient, mockRetryQueue, mockSyncRpcClient } = getContext();
+    const task = createTask({ id: 'task-replay-reconcile-replay' });
+    mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
+    setTaskActionQueueSnapshotResults(mockClient, [
+      { data: null, error: null },
+      {
+        data: { ...createMatchingTaskWriteSnapshot(task), title: 'another writer payload' },
+        error: null,
+      },
+    ]);
+    mockSyncRpcClient.upsertTask.mockRejectedValueOnce(new Error('socket closed after dispatch'));
     mockRetryQueue.commitTaskReplay.mockResolvedValueOnce({ status: 'committed' });
     const input = createTaskReplayInput(task);
 
     await expect(service.pushTaskFromActionQueue(input)).resolves.toEqual({ outcome: 'handoff' });
 
-    expect(mockSyncRpcClient.checkProtocol).toHaveBeenCalledTimes(1);
+    expect(mockSyncRpcClient.upsertTask).toHaveBeenCalledTimes(1);
+    expect(mockRetryQueue.commitTaskReplay).toHaveBeenCalledWith(expect.objectContaining({
+      actionId: input.actionId,
+      actionOperationId: input.actionOperationId,
+      task,
+    }));
+  });
+
+  it('queue-only replay fails closed when the preflight remote snapshot cannot be read', async () => {
+    const { service, mockClient, mockRetryQueue, mockSyncRpcClient } = getContext();
+    const task = createTask({ id: 'task-replay-preflight-unknown' });
+    mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
+    setTaskActionQueueSnapshotResults(mockClient, [
+      { data: null, error: { code: '503', message: 'Service Unavailable' } },
+    ]);
+
+    await expect(service.pushTaskFromActionQueue(createTaskReplayInput(task)))
+      .resolves.toEqual({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
+
     expect(mockSyncRpcClient.upsertTask).not.toHaveBeenCalled();
-    expect(mockRetryQueue.commitTaskReplay).toHaveBeenCalledOnce();
+    expect(mockRetryQueue.commitTaskReplay).not.toHaveBeenCalled();
   });
 
   it.each(
@@ -699,13 +913,19 @@ export function registerTaskSyncOperationsRpcUpsertSpecs(
     const task = createTask({ id: `task-replay-wrong-${entityField}` });
     const input = createTaskReplayInput(task);
     mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
-    mockRetryQueue.commitTaskReplay.mockResolvedValueOnce({ status: 'rejected' });
+    mockRetryQueue.commitTaskReplay.mockResolvedValueOnce({
+      status: 'blocked',
+      reason: 'retry-identity-mismatch',
+    });
     mockSyncRpcClient.upsertTask.mockResolvedValueOnce(createSyncRpcResult({
       status, entityId: task.id, operationId: input.actionOperationId,
       raw: { [entityField]: task.id },
     }));
 
-    await expect(service.pushTaskFromActionQueue(input)).resolves.toEqual({ outcome: 'deferred' });
+    await expect(service.pushTaskFromActionQueue(input)).resolves.toEqual({
+      outcome: 'blocked',
+      reason: 'retry-identity-mismatch',
+    });
     expect(mockRetryQueue.commitTaskReplay).toHaveBeenCalledOnce();
   });
 
@@ -734,10 +954,13 @@ export function registerTaskSyncOperationsRpcUpsertSpecs(
       status: 'applied', entityId: task.id, operationId: 'different-operation',
       raw: { task_id: task.id },
     }));
-    mockRetryQueue.commitTaskReplay.mockResolvedValueOnce({ status: 'rejected' });
+    mockRetryQueue.commitTaskReplay.mockResolvedValueOnce({
+      status: 'blocked',
+      reason: 'retry-identity-mismatch',
+    });
 
     await expect(service.pushTaskFromActionQueue(createTaskReplayInput(task)))
-      .resolves.toEqual({ outcome: 'deferred' });
+      .resolves.toEqual({ outcome: 'blocked', reason: 'retry-identity-mismatch' });
 
     expect(mockRetryQueue.commitTaskReplay).toHaveBeenCalledTimes(1);
     expect(mockRetryQueue.recordCircuitSuccess).not.toHaveBeenCalled();
@@ -752,10 +975,13 @@ export function registerTaskSyncOperationsRpcUpsertSpecs(
       status: 'remote-newer', entityId: task.id, operationId: 'different-operation',
       raw: { task_id: task.id },
     }));
-    mockRetryQueue.commitTaskReplay.mockResolvedValueOnce({ status: 'rejected' });
+    mockRetryQueue.commitTaskReplay.mockResolvedValueOnce({
+      status: 'blocked',
+      reason: 'retry-identity-mismatch',
+    });
 
     await expect(service.pushTaskFromActionQueue(createTaskReplayInput(task)))
-      .resolves.toEqual({ outcome: 'deferred' });
+      .resolves.toEqual({ outcome: 'blocked', reason: 'retry-identity-mismatch' });
     expect(mockRetryQueue.commitTaskReplay).toHaveBeenCalledTimes(1);
   });
 
@@ -847,21 +1073,20 @@ export function registerTaskSyncOperationsRpcUpsertSpecs(
     expect(mockSyncState.setSyncError).not.toHaveBeenCalled();
   });
 
-  it('queue-only tombstone read unknown fails closed into the existing durable handoff path', async () => {
+  it('queue-only tombstone read failure fails closed without dispatch or blind handoff', async () => {
     const { service, mockClient, mockRetryQueue, mockSyncRpcClient } = getContext();
     const task = createTask({ id: 'task-replay-tombstone-read-unknown' });
     mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
-    mockRetryQueue.commitTaskReplay.mockResolvedValueOnce({ status: 'committed' });
     setTaskTombstoneReadResult(mockClient, {
       data: null,
       error: { code: '503', message: 'Service Unavailable' },
     });
 
     await expect(service.pushTaskFromActionQueue(createTaskReplayInput(task)))
-      .resolves.toEqual({ outcome: 'handoff' });
+      .resolves.toEqual({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
 
     expect(mockSyncRpcClient.upsertTask).not.toHaveBeenCalled();
-    expect(mockRetryQueue.commitTaskReplay).toHaveBeenCalledOnce();
+    expect(mockRetryQueue.commitTaskReplay).not.toHaveBeenCalled();
   });
 
   it('queue-only tombstone observation after owner fence loss is stale and publishes nothing', async () => {
@@ -918,6 +1143,73 @@ type TaskTombstoneReadResult = {
   data: { task_id: string; project_id: string; deleted_at: string; deleted_by: string | null } | null;
   error: unknown;
 };
+
+type TaskWriteSnapshotReadResult = {
+  data: Record<string, unknown> | null;
+  error: unknown;
+};
+
+function setTaskActionQueueSnapshotResults(
+  mockClient: { from: MockFn },
+  results: readonly TaskWriteSnapshotReadResult[],
+  tombstoneResult: TaskTombstoneReadResult = { data: null, error: null },
+): void {
+  let index = 0;
+  mockClient.from.mockImplementation((table: string) => {
+    if (table === 'task_tombstones') {
+      return {
+        select: vi.fn(() => ({
+          eq: vi.fn(() => ({ maybeSingle: vi.fn(async () => tombstoneResult) })),
+        })),
+      };
+    }
+    if (table === 'tasks') {
+      return {
+        select: vi.fn(() => ({
+          eq: vi.fn(() => ({
+            eq: vi.fn(() => ({
+              maybeSingle: vi.fn(async () => {
+                const result = results[Math.min(index, results.length - 1)];
+                index++;
+                return result ?? { data: null, error: null };
+              }),
+            })),
+          })),
+        })),
+      };
+    }
+    throw new Error(`Unexpected table: ${table}`);
+  });
+}
+
+function createMatchingTaskWriteSnapshot(task: Task): Record<string, unknown> {
+  return {
+    id: task.id,
+    project_id: 'project-1',
+    title: task.title,
+    content: task.content,
+    stage: task.stage,
+    parent_id: task.parentId,
+    order: task.order,
+    rank: task.rank,
+    status: task.status,
+    x: task.x,
+    y: task.y,
+    short_id: task.shortId,
+    priority: task.priority ?? null,
+    due_date: task.dueDate ?? null,
+    expected_minutes: task.expected_minutes ?? null,
+    cognitive_load: task.cognitive_load ?? null,
+    wait_minutes: task.wait_minutes ?? null,
+    tags: task.tags ?? [],
+    completed_at: task.completedAt ?? null,
+    deleted_at: task.deletedAt || null,
+    attachments: task.attachments ?? [],
+    parking_meta: task.parkingMeta ?? null,
+    attention_meta: task.attentionMeta ?? null,
+    updated_at: task.updatedAt,
+  };
+}
 
 function setTaskTombstoneReadResult(
   mockClient: { from: MockFn },

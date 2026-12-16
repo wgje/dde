@@ -1,7 +1,11 @@
 import { signal } from '@angular/core';
+import { TestBed } from '@angular/core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ActionQueueLifecycleController } from './action-queue-lifecycle.controller';
+import { ActionQueueSchedulerService, type ActionQueueSchedulerRuntime } from './action-queue-scheduler.service';
+import { LoggerService } from './logger.service';
+import { resetBrowserNetworkSuspensionTrackingForTests } from '../utils/browser-network-suspension';
 import {
   ActionQueueProcessingController,
   type ActionQueueProcessingControllerDeps,
@@ -9,7 +13,8 @@ import {
 import type { ActionQueueTransitionReason } from './action-queue-durable-removal.controller';
 import type { ActionQueueProcessResult, QueueProcessor } from './action-queue-processing.types';
 import { buildDeferredActionQueueRetry } from './action-queue-processor-result.helpers';
-import { buildTaskSyncRetryError } from './action-queue-retry-errors';
+import { buildAuthPendingRetryError, buildTaskSyncRetryError } from './action-queue-retry-errors';
+import { createFailedActionSettlement } from './action-queue-owner-storage-failed-settlement.helpers';
 import { classifyQueueRetryError, type QueueRetryError } from './action-queue-storage.service';
 import { createMockAction } from './action-queue-storage.spec-helpers';
 import type { QueuedAction } from './action-queue.types';
@@ -846,12 +851,17 @@ describe('ActionQueueProcessingController trace boundary', () => {
     });
     expect(classifyQueueRetryError(handled[0].error)).toBe('deferred');
     expect(deps.storage.pauseDependentActions).toHaveBeenCalledWith('task', 'task-create', actions);
-    expect(vi.mocked(deps.storage.scheduleRetry).mock.calls).toEqual([
+    const scheduleCalls = vi.mocked(deps.storage.scheduleRetry).mock.calls;
+    expect(scheduleCalls.slice(0, 4)).toEqual([
       [0, 'retry-timer'],
       [0, 'retry-timer'],
       [0, 'retry-timer'],
       [0, 'retry-timer'],
     ]);
+    expect(scheduleCalls).toHaveLength(5);
+    expect(scheduleCalls[4]?.[1]).toBe('retry-timer');
+    expect(scheduleCalls[4]?.[0]).toBeGreaterThan(0);
+    expect(scheduleCalls[4]?.[0]).toBeLessThanOrEqual(1_000);
     expect(deps.pendingActions()).toEqual([
       expect.objectContaining({
         id: createAction.id,
@@ -888,6 +898,369 @@ describe('ActionQueueProcessingController trace boundary', () => {
     expect(handled[0]).toBe(mismatchedFailure);
     expect(handled[0].details).not.toHaveProperty('deferred');
     expect(classifyQueueRetryError(handled[0])).not.toBe('deferred');
+  });
+
+
+  it('rearms the exact deferred retry deadline after a budget continuation cohort and a later normal pass', async () => {
+    vi.useFakeTimers();
+    const startedAt = new Date('2026-12-16T00:00:00.000Z');
+    vi.setSystemTime(startedAt);
+    resetBrowserNetworkSuspensionTrackingForTests();
+    TestBed.configureTestingModule({
+      providers: [
+        ActionQueueSchedulerService,
+        {
+          provide: LoggerService,
+          useValue: {
+            category: () => ({ debug: vi.fn(), warn: vi.fn(), info: vi.fn(), error: vi.fn() }),
+          },
+        },
+      ],
+    });
+    const scheduler = TestBed.inject(ActionQueueSchedulerService);
+    const { controller, deps, processor } = createHarness({ withProcessor: true });
+    let runtime!: ActionQueueSchedulerRuntime;
+    const deferredAction = createMockAction({ entityId: 'task-deferred',
+      payload: { task: { id: 'task-deferred' } as any, projectId: 'proj-1' } });
+    const independentActions = Array.from({ length: 9 }, (_, index) => {
+      const taskId = `task-${index + 2}`;
+      return createMockAction({
+        entityId: taskId,
+        payload: { task: { id: taskId, title: `Independent ${index + 1}` } as any, projectId: 'proj-1' },
+      });
+    });
+    const deferredPayload = deferredAction.payload as { task: { id: string }; projectId: string };
+    const failure = buildTaskSyncRetryError(
+      'task:update', deferredPayload.task.id, deferredPayload.projectId,
+    );
+    let deferredAttempts = 0;
+    const settledPasses: Array<{ processed: number; failed: number; remaining: number }> = [];
+    const scheduleRetry = vi.fn((delay: number, reason = 'retry-timer') => {
+      scheduler.scheduleRetry(delay, () => scheduler.requestQueueProcessing(reason, runtime));
+    });
+    runtime = {
+      isOnline: () => deps.storage.isOnline,
+      setOnline: () => undefined,
+      processQueue: () => controller.processQueue(),
+      scheduleRetry: (delay, reason) => scheduleRetry(delay, reason),
+      clearRetryTimer: () => scheduler.clearRetryTimer(),
+    };
+    vi.mocked(deps.storage.scheduleRetry).mockImplementation(scheduleRetry);
+    vi.mocked(deps.storage.requestQueueProcessing).mockImplementation(reason => {
+      scheduler.requestQueueProcessing(reason, runtime);
+    });
+    deps.lifecycle.setCallbacks(vi.fn(), vi.fn(), vi.fn(summary => {
+      settledPasses.push(summary);
+    }));
+    deps.pendingActions.set([deferredAction, ...independentActions]);
+    processor.mockImplementation(async candidate => {
+      if (candidate.id !== deferredAction.id) return true;
+      deferredAttempts += 1;
+      return deferredAttempts === 1 ? buildDeferredActionQueueRetry(failure) : true;
+    });
+    vi.mocked(deps.storage.handleRetryDurably).mockImplementation(async (candidate, error) => {
+      expect(candidate.id).toBe(deferredAction.id);
+      expect(error).toMatchObject({
+        details: expect.objectContaining({ deferred: true, retryable: true, resumeDelayMs: 1_000 }),
+      });
+      deps.pendingActions.update(queue => queue.map(item => item.id === candidate.id
+        ? {
+          ...item,
+          retryCount: 0,
+          errorType: 'deferred',
+          syncState: 'retry_scheduled',
+          lastError: 'SYNC_TASK_WRITE_FAILED | task:update 未完成，且未发现 RetryQueue 接管项',
+        }
+        : item));
+      scheduleRetry(1_000, 'retry-timer');
+      return 'retry';
+    });
+    vi.mocked(deps.settleSuccessfulAction).mockImplementation(async candidate => {
+      deps.pendingActions.update(queue => queue.filter(item => item.id !== candidate.id));
+      return true;
+    });
+    const flushSettledPasses = async (expected: number): Promise<void> => {
+      for (let attempt = 0; attempt < 20 && settledPasses.length < expected; attempt++) {
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      expect(settledPasses.length).toBeGreaterThanOrEqual(expected);
+    };
+
+    try {
+      scheduler.requestQueueProcessing('initial-pass', runtime);
+      await flushSettledPasses(2);
+
+      expect(settledPasses).toHaveLength(2);
+      expect(deps.pendingActions()).toEqual([expect.objectContaining({
+        id: deferredAction.id,
+        retryCount: 0,
+        errorType: 'deferred',
+        syncState: 'retry_scheduled',
+      })]);
+      expect(deferredAttempts).toBe(1);
+      expect(vi.getTimerCount()).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(500);
+      const insertedAction = createMockAction({
+        entityId: 'task-inserted',
+        payload: { task: { id: 'task-inserted', title: 'Inserted' } as any, projectId: 'proj-1' },
+      });
+      deps.pendingActions.update(queue => [...queue, insertedAction]);
+      scheduler.requestQueueProcessing('local-mutation-committed', runtime);
+      await flushSettledPasses(3);
+
+      expect(deferredAttempts).toBe(1);
+      expect(deps.pendingActions()).toEqual([expect.objectContaining({ id: deferredAction.id })]);
+      expect(vi.getTimerCount()).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(499);
+      expect(deferredAttempts).toBe(1);
+      expect(vi.getTimerCount()).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(1);
+      await flushSettledPasses(4);
+
+      expect(deferredAttempts).toBe(2);
+      expect(deps.pendingActions()).toEqual([]);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(settledPasses).toEqual([
+        expect.objectContaining({ processed: 7, failed: 1, remaining: 3 }),
+        expect.objectContaining({ processed: 2, failed: 0, remaining: 1 }),
+        expect.objectContaining({ processed: 1, failed: 0, remaining: 1 }),
+        expect.objectContaining({ processed: 1, failed: 0, remaining: 0 }),
+      ]);
+    } finally {
+      scheduler.removeNetworkListeners();
+      vi.clearAllTimers();
+      vi.useRealTimers();
+      resetBrowserNetworkSuspensionTrackingForTests();
+      TestBed.resetTestingModule();
+    }
+  });
+
+
+  it('wakes an earlier dependent update after its deferred create finally settles', async () => {
+    vi.useFakeTimers();
+    const { controller, deps, processor } = createHarness({ withProcessor: true });
+    const create = createMockAction({ type: 'create', entityId: 'dependent-task',
+      payload: { task: { id: 'dependent-task' } as any, projectId: 'proj-1' } });
+    const update = createMockAction({ entityId: create.entityId, payload: create.payload });
+    deps.processors.set('task:create', processor as QueueProcessor);
+    deps.pendingActions.set([update, create]);
+    processor.mockResolvedValueOnce(buildDeferredActionQueueRetry(
+      buildTaskSyncRetryError('task:create', create.entityId, 'proj-1'),
+    )).mockResolvedValue(true);
+    vi.mocked(deps.storage.handleRetryDurably).mockImplementation(async candidate => {
+      deps.pendingActions.update(rows => rows.map(row => row.id === candidate.id
+        ? { ...row, syncState: 'retry_scheduled', errorType: 'deferred' } : row));
+      return 'retry';
+    });
+    vi.mocked(deps.settleSuccessfulAction).mockImplementation(async candidate => {
+      deps.pendingActions.update(rows => rows.filter(row => row.id !== candidate.id));
+      return true;
+    });
+    try {
+      await controller.processQueue();
+      expect(processedIds(processor)).toEqual([create.id]);
+      await vi.advanceTimersByTimeAsync(1000);
+      const retry = await controller.processQueue();
+      expect(retry.continuationScheduled).toBe(true);
+      expect(deps.storage.requestQueueProcessing).toHaveBeenCalledWith('action-queue-rerun');
+      await controller.processQueue();
+      expect(processedIds(processor)).toEqual([create.id, create.id, update.id]);
+      expect(deps.pendingActions()).toEqual([]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each([
+    ['create', 'automatic'], ['create', 'manual'],
+    ['update', 'automatic'], ['update', 'manual'],
+  ] as const)('resumes auth-pending task %s after authentication recovers via %s sync', async (type, trigger) => {
+    vi.useFakeTimers();
+    const { controller, deps, action: original, processor } = createHarness({ withProcessor: true });
+    const action = { ...original, type };
+    deps.processors.set(`task:${type}`, processor as QueueProcessor);
+    deps.pendingActions.set([action]);
+    processor.mockResolvedValueOnce(buildDeferredActionQueueRetry(
+      buildAuthPendingRetryError(`task:${type}`, action.entityId),
+    )).mockResolvedValueOnce(true);
+    vi.mocked(deps.storage.handleRetryDurably).mockImplementation(async (candidate, error) => {
+      const settlement = createFailedActionSettlement(candidate, error);
+      deps.pendingActions.set([{ ...candidate, syncState: settlement.syncState, errorType: settlement.errorType }]);
+      return 'retry';
+    });
+    vi.mocked(deps.settleSuccessfulAction).mockImplementation(async () => { deps.pendingActions.set([]); return true; });
+    try {
+      await controller.processQueue();
+      expect(deps.pendingActions()).toEqual([expect.objectContaining({
+        id: action.id, operationId: action.operationId, payload: action.payload, retryCount: action.retryCount,
+        syncState: 'retry_scheduled', errorType: 'deferred',
+      })]);
+      await vi.advanceTimersByTimeAsync(trigger === 'automatic' ? 1000 : 0);
+      await controller.processQueue({ trigger });
+      expect(processor).toHaveBeenCalledTimes(2);
+      expect(deps.pendingActions()).toEqual([]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('retains manual intent requested during an automatic pass for the next fenced pass', async () => {
+    const { controller, deps, action, processor } = createHarness({ withProcessor: true });
+    let finish!: () => void;
+    const gate = new Promise<void>(resolve => { finish = resolve; });
+    deps.pendingActions.set([action]);
+    processor.mockImplementationOnce(async () => { await gate; return buildDeferredActionQueueRetry({
+      code: 'SYNC_REPLAY_RECONCILIATION_PENDING', message: 'receipt needs reconciliation',
+      details: { reason: 'sync-replay-reconciliation-pending', deferred: true, retryable: true },
+    }); }).mockResolvedValueOnce(true);
+    vi.mocked(deps.storage.handleRetryDurably).mockImplementation(async candidate => {
+      deps.pendingActions.set([{ ...candidate, errorType: 'deferred', syncState: 'retry_scheduled' }]);
+      return 'retry';
+    });
+    vi.mocked(deps.settleSuccessfulAction).mockImplementation(async () => { deps.pendingActions.set([]); return true; });
+    const automatic = controller.processQueue();
+    await vi.waitFor(() => expect(processor).toHaveBeenCalledTimes(1));
+    const manual = await controller.processQueue({ trigger: 'manual' });
+    expect(manual.earlyReturnReason).toBe('already-processing');
+    finish();
+    await automatic;
+    await controller.processQueue();
+    expect(processor).toHaveBeenCalledTimes(2);
+    expect(deps.pendingActions()).toEqual([]);
+  });
+
+  it('lets explicit manual sync inspect a retained operation before its automatic deadline', async () => {
+    const { controller, deps, action, processor } = createHarness({ withProcessor: true });
+    const error = {
+      code: 'SYNC_REPLAY_RECONCILIATION_PENDING', message: 'receipt needs reconciliation',
+      details: { reason: 'sync-replay-reconciliation-pending', deferred: true, retryable: true },
+    };
+    deps.pendingActions.set([action]);
+    processor.mockResolvedValueOnce(buildDeferredActionQueueRetry(error)).mockResolvedValueOnce(true);
+    vi.mocked(deps.storage.handleRetryDurably).mockImplementation(async candidate => {
+      deps.pendingActions.set([{ ...candidate, errorType: 'deferred', syncState: 'retry_scheduled' }]);
+      return 'retry';
+    });
+    vi.mocked(deps.settleSuccessfulAction).mockImplementation(async () => {
+      deps.pendingActions.set([]);
+      return true;
+    });
+    await controller.processQueue();
+    expect(deps.storage.scheduleRetry).toHaveBeenLastCalledWith(expect.any(Number), 'retry-timer');
+    const automatic = await controller.processQueue();
+    expect(automatic.blocked?.byReason.backoff).toBe(1);
+    expect(processor).toHaveBeenCalledTimes(1);
+    await controller.processQueue({ trigger: 'manual' });
+    expect(processor).toHaveBeenCalledTimes(2);
+    expect(processor.mock.calls[1]?.[0]).toMatchObject({ id: action.id, operationId: action.operationId, payload: action.payload });
+    expect(deps.pendingActions()).toEqual([]);
+  });
+
+  it.each(['held', 'blocked_by_auth', 'blocked_by_protocol', 'storage_frozen'] as const)(
+    'does not let manual sync bypass %s safety state', async syncState => {
+      const { controller, deps, action, processor } = createHarness({ withProcessor: true });
+      deps.pendingActions.set([{ ...action, syncState }]);
+      await controller.processQueue({ trigger: 'manual' });
+      expect(processor).not.toHaveBeenCalled();
+      expect(deps.pendingActions()).toEqual([expect.objectContaining({ id: action.id, syncState })]);
+    },
+  );
+
+  it('preserves independent retry deadlines and retries only the due operation', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-16T00:00:00Z'));
+    const { controller, deps, action, processor } = createHarness({ withProcessor: true });
+    const later = createMockAction({ entityId: 'later-task' });
+    deps.pendingActions.set([action, later]);
+    processor.mockImplementation(async candidate => buildDeferredActionQueueRetry({
+      code: '429', message: 'rate limited',
+      details: { reason: 'rate-limit', retryAfterMs: candidate.id === action.id ? 2000 : 5000 },
+    }));
+    vi.mocked(deps.storage.handleRetryDurably).mockImplementation(async candidate => {
+      deps.pendingActions.update(rows => rows.map(row => row.id === candidate.id
+        ? { ...row, errorType: 'deferred', syncState: 'retry_scheduled' } : row));
+      return 'retry';
+    });
+    vi.mocked(deps.settleSuccessfulAction).mockImplementation(async candidate => {
+      deps.pendingActions.update(rows => rows.filter(row => row.id !== candidate.id));
+      return true;
+    });
+    try {
+      await controller.processQueue();
+      expect(deps.storage.scheduleRetry).toHaveBeenLastCalledWith(2000, 'retry-timer');
+      await vi.advanceTimersByTimeAsync(1999);
+      await controller.processQueue();
+      expect(processor).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1);
+      processor.mockResolvedValue(true);
+      await controller.processQueue();
+      expect(processor).toHaveBeenCalledTimes(3);
+      expect(processor.mock.calls[2]?.[0].id).toBe(action.id);
+      expect(deps.storage.scheduleRetry).toHaveBeenLastCalledWith(3000, 'retry-timer');
+      expect(deps.pendingActions()).toEqual([expect.objectContaining({ id: later.id })]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each([
+    ['owner switch', 'other-user', 1],
+    ['queue generation change', 'test-user', 2],
+  ] as const)('does not leak a tracked deferred retry deadline across %s', async (_label, nextOwner, nextGeneration) => {
+    const { controller, deps, action, processor } = createHarness({ withProcessor: true });
+    let owner = 'test-user';
+    const ownerSpy = vi.spyOn(deps, 'getCurrentOwnerUserId').mockImplementation(() => owner);
+    const payload = action.payload as { task: { id: string }; projectId: string };
+    const failure = buildTaskSyncRetryError('task:update', payload.task.id, payload.projectId);
+    deps.pendingActions.set([action]);
+    processor
+      .mockResolvedValueOnce(buildDeferredActionQueueRetry(failure))
+      .mockResolvedValueOnce(true);
+    vi.mocked(deps.storage.handleRetryDurably).mockImplementation(async candidate => {
+      deps.pendingActions.update(queue => queue.map(item => item.id === candidate.id
+        ? {
+          ...item,
+          retryCount: 0,
+          errorType: 'deferred',
+          syncState: 'retry_scheduled',
+          lastError: 'SYNC_TASK_WRITE_FAILED | task:update 未完成，且未发现 RetryQueue 接管项',
+        }
+        : item));
+      return 'retry';
+    });
+    vi.mocked(deps.settleSuccessfulAction).mockImplementation(async candidate => {
+      deps.pendingActions.update(queue => queue.filter(item => item.id !== candidate.id));
+      return true;
+    });
+
+    try {
+      const firstPass = await controller.processQueue();
+      expect(firstPass).toMatchObject({ failed: 1, remaining: 1 });
+      expect(deps.storage.scheduleRetry).toHaveBeenCalledTimes(1);
+
+      owner = nextOwner;
+      (deps.queueViewState as unknown as { currentQueueViewGeneration: number })
+        .currentQueueViewGeneration = nextGeneration;
+      const switchedAction: QueuedAction = {
+        ...action,
+        entityId: 'task-switched',
+        payload: {
+          task: { id: 'task-switched', title: 'Switched' } as any,
+          projectId: 'proj-1',
+        },
+        syncState: 'retry_scheduled',
+        errorType: 'deferred',
+        retryCount: 0,
+      };
+      deps.pendingActions.set([switchedAction]);
+
+      const secondPass = await controller.processQueue();
+
+      expect(secondPass).toMatchObject({ processed: 1, failed: 0, remaining: 0 });
+      expect(processor).toHaveBeenCalledTimes(2);
+      expect(processor.mock.calls[1]?.[0]).toMatchObject({ id: switchedAction.id, entityId: 'task-switched' });
+      expect(deps.pendingActions()).toEqual([]);
+      expect(deps.storage.scheduleRetry).toHaveBeenCalledTimes(1);
+    } finally {
+      ownerSpy.mockRestore();
+    }
   });
 
 });
