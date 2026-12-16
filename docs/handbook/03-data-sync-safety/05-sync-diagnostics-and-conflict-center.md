@@ -511,3 +511,4 @@ source_paths:
 - 持久化键前缀为 `nanoflow.retry-queue.removal-fences.v1.`；每键保存带 `schemaVersion` 的单条记录。旧版单键 `nanoflow.retry-queue.removal-fences.v1` 只读兼容，不重写。严格导出仅在显式导出流程中按 owner 扫描逐键 journal，保留原始 `storageKey`、`raw`、owner 与 source；恢复必须先逐条验证键↔记录↔owner，再直接 write-once 持久保留，不进入重试队列，也不能盲合并或清除 foreign fence。
 - 容量快照按 unique `(owner, queue id, digest)` 观察，2,048 只是显式快照/告警阈值；跨过阈值不会拒绝删除、不会进入容量压力，也不构成终身封顶。pending 与 settled 都不做 TTL/LRU/自动 GC。真实存储配额失败仍走既有 pressure fail-closed 路径并保留原队列；不要通过手删键、清站点数据或改 owner 绕过。
 - 这些行为由本地公共测试覆盖，尚未完成目标环境部署与实机验收，不能把本地绿灯当作生产证明。
+同步中心以扁平行展示失败操作，Focus 与任务回放冲突必须逐项核对；侧栏只显示状态入口，恢复结果和证据仍可导出。
