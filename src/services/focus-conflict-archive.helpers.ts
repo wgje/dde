@@ -2,7 +2,7 @@ import { assertProjectConflictResolutionArchives, createProjectConflictResolutio
 import type { FocusSessionRecord } from '../models/parking-dock';
 import type { DeadLetterItem, FocusSessionPayload, QueuedAction } from './action-queue.types';
 import { FOCUS_CONFLICT_SUPERSEDED_ATTEMPT_MARKER, isFocusReplayIdentityConflictDeadLetter, isPreservedRemoteFocusConflict, readFocusReplayIdentityConflictDeadLetterEvidence } from './action-queue-dead-letter-counts.helpers';
-import { canonicalizePersistedValue } from './action-queue-identity.helpers';
+import { CANONICAL_VALUE_BUDGET, canonicalizePersistedValue, canonicalizeValueWithBudget } from './action-queue-identity.helpers';
 import { filterArchivedFocusDeadLetters } from './focus-conflict-archive-queue.helpers';
 import { writeDeadLetterSnapshotTransaction } from './queue-backup-deadletter-write.helpers';
 import { createDerivedSyncOperationId, isSyncOperationId } from '../utils/sync-operation-id';
@@ -220,6 +220,121 @@ function hasSupersededAttemptBinding(original: DeadLetterItem, reason: unknown):
   }
 }
 
+const FOCUS_RECOVERY_COMPARISON_MAX_DEPTH = 100;
+const FOCUS_RECOVERY_COMPARISON_BUDGET = Object.freeze({
+  maxDepth: FOCUS_RECOVERY_COMPARISON_MAX_DEPTH,
+  maxNodes: CANONICAL_VALUE_BUDGET.maxNodes,
+  maxBytes: CANONICAL_VALUE_BUDGET.maxBytes,
+});
+
+type FocusComparisonFrame =
+  | { kind: 'value'; value: unknown; depth: number; label: string }
+  | { kind: 'leave'; reference: object }
+  | { kind: 'array'; array: readonly unknown[]; index: number; depth: number }
+  | { kind: 'record'; record: object; keys: readonly string[]; index: number; depth: number };
+
+function isPlainFocusComparisonObject(value: object): boolean {
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === null || Object.getPrototypeOf(prototype) === null;
+}
+
+function isCanonicalArrayIndex(key: string, length: number): boolean {
+  if (!/^(0|[1-9]\d*)$/.test(key)) return false;
+  const index = Number(key);
+  return Number.isSafeInteger(index) && index < length;
+}
+
+function isSupportedFocusComparisonArray(array: readonly unknown[]): boolean {
+  if (array.length > FOCUS_RECOVERY_COMPARISON_BUDGET.maxNodes) return false;
+  for (const name of Object.getOwnPropertyNames(array)) {
+    if (name === 'length') continue;
+    if (!isCanonicalArrayIndex(name, array.length)) return false;
+  }
+  return true;
+}
+
+function queueFocusComparisonContainer(
+  frames: FocusComparisonFrame[],
+  active: Set<object>,
+  candidate: object,
+  depth: number,
+): boolean {
+  if (active.has(candidate) || Object.getOwnPropertySymbols(candidate).length > 0) return false;
+  active.add(candidate);
+  frames.push({ kind: 'leave', reference: candidate });
+  if (Array.isArray(candidate)) {
+    if (!isSupportedFocusComparisonArray(candidate)) return false;
+    if (candidate.length > 0) frames.push({ kind: 'array', array: candidate, index: 0, depth });
+    return true;
+  }
+  if (!isPlainFocusComparisonObject(candidate)) return false;
+  const keys = Object.keys(candidate).sort();
+  if (keys.length > 0) frames.push({ kind: 'record', record: candidate, keys, index: 0, depth });
+  return true;
+}
+
+function focusComparisonValueKind(value: unknown): 'supported' | 'container' | 'invalid' {
+  if (value === null || typeof value === 'boolean' || typeof value === 'string') return 'supported';
+  if (typeof value === 'number') return Number.isFinite(value) ? 'supported' : 'invalid';
+  return typeof value === 'object' ? 'container' : 'invalid';
+}
+
+function validateFocusRecoveryComparisonValue(value: unknown): boolean {
+  const frames: FocusComparisonFrame[] = [{ kind: 'value', value, depth: 0, label: '$' }];
+  const active = new Set<object>();
+  let nodes = 0;
+  while (frames.length > 0) {
+    const frame = frames.pop() as FocusComparisonFrame;
+    if (frame.kind === 'leave') {
+      active.delete(frame.reference);
+      continue;
+    }
+    if (frame.kind === 'record' || frame.kind === 'array') {
+      const end = frame.kind === 'record' ? frame.keys.length : frame.array.length;
+      if (frame.index >= end) continue;
+      const key = frame.kind === 'record' ? frame.keys[frame.index] as string : String(frame.index);
+      const source = frame.kind === 'record' ? frame.record : frame.array;
+      frames.push({ ...frame, index: frame.index + 1 });
+      const descriptor = Object.getOwnPropertyDescriptor(source, key);
+      if (!descriptor || !('value' in descriptor)) return false;
+      if (descriptor.value === undefined) {
+        if (frame.kind === 'array') return false;
+        continue;
+      }
+      frames.push({ kind: 'value', value: descriptor.value, depth: frame.depth + 1, label: key });
+      continue;
+    }
+
+    nodes += 1;
+    if (nodes > FOCUS_RECOVERY_COMPARISON_BUDGET.maxNodes || frame.depth > FOCUS_RECOVERY_COMPARISON_MAX_DEPTH) {
+      return false;
+    }
+    const candidate = frame.value;
+    const candidateKind = focusComparisonValueKind(candidate);
+    if (candidateKind === 'supported') continue;
+    if (candidateKind === 'invalid'
+      || !queueFocusComparisonContainer(frames, active, candidate as object, frame.depth)) return false;
+  }
+  return true;
+}
+
+/**
+ * Wire-oriented Focus comparison signature. This is intentionally separate from the exact
+ * persisted canonicalizer: object properties carrying explicit `undefined` are treated as
+ * omitted wire fields, while arrays remain positional and reject undefined elements, holes,
+ * extra properties, cycles, non-finite numbers and non-plain objects.
+ */
+export function focusRecoveryComparisonSignature(value: unknown): string | null {
+  try {
+    return validateFocusRecoveryComparisonValue(value)
+      ? canonicalizeValueWithBudget(value, 'json', FOCUS_RECOVERY_COMPARISON_BUDGET)
+      : null;
+  } catch {
+    // eslint-disable-next-line no-restricted-syntax -- unsupported comparison values fail closed to null; evidence is never modified.
+    return null;
+  }
+}
+
 function hasReplacementPayloadShape(
   owner: string,
   item: DeadLetterItem,
@@ -233,7 +348,11 @@ function hasReplacementPayloadShape(
   const replacementSnapshot = payload.record.snapshot;
   const { savedAt: _savedAt, ...replacementSnapshotFields } = replacementSnapshot;
   const { savedAt: _originalSavedAt, ...originalSnapshotFields } = originalSnapshot;
-  return canonicalizePersistedValue(replacementSnapshotFields) === canonicalizePersistedValue(originalSnapshotFields)
+  const replacementSnapshotSignature = focusRecoveryComparisonSignature(replacementSnapshotFields);
+  const originalSnapshotSignature = focusRecoveryComparisonSignature(originalSnapshotFields);
+  return replacementSnapshotSignature !== null
+    && originalSnapshotSignature !== null
+    && replacementSnapshotSignature === originalSnapshotSignature
     && payload.record.startedAt === originalPayload.record.startedAt
     && payload.record.updatedAt === replacementSnapshot.savedAt
     && (replacementSnapshot.focusMode
@@ -268,8 +387,13 @@ export function isEquivalentFocusConflictRecoveryAction(
     const { savedAt: _savedAt, ...snapshotFields } = snapshot;
     return { payloadFields, recordFields, snapshotFields };
   };
-  return canonicalizePersistedValue(businessFact(action.payload as FocusSessionPayload))
-    === canonicalizePersistedValue(businessFact(item.action.payload as FocusSessionPayload));
+  const actionSignature = focusRecoveryComparisonSignature(
+    businessFact(action.payload as FocusSessionPayload),
+  );
+  const itemSignature = focusRecoveryComparisonSignature(
+    businessFact(item.action.payload as FocusSessionPayload),
+  );
+  return actionSignature !== null && itemSignature !== null && actionSignature === itemSignature;
 }
 
 export function isPayloadBoundFocusConflictRecoveryAction(

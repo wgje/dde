@@ -13,6 +13,7 @@ import { ActionQueueViewStateService } from './action-queue-view-state.service';
 import { AuthService } from './auth.service';
 import { ClockSyncService } from './clock-sync.service';
 import { FocusConflictRecoveryService } from './focus-conflict-recovery.service';
+import { normalizeDockSnapshotEntry } from './dock-snapshot-entry-normalization.helpers';
 import { LocalMutationStartupRecoveryService } from './local-mutation-startup-recovery.service';
 import { QueueBackupService } from './queue-backup.service';
 import { UserSessionService } from './user-session.service';
@@ -128,6 +129,9 @@ describe('FocusConflictRecoveryService durable storage integration', () => {
     await h.service.reloadFromStorageForCurrentOwner();
     const item = focusConflictItem('user-1', 'legacy-orphan');
     item.action.id = crypto.randomUUID(); item.action.operationId = crypto.randomUUID();
+    (item.action.payload as FocusSessionPayload).record.snapshot.entries = [JSON.parse(JSON.stringify(
+      normalizeDockSnapshotEntry({ raw: { taskId: 'task-1', title: 'Original fact' }, muteWaitTone: false }),
+    ))];
     const duplicates = [structuredClone(item), structuredClone(item)];
     h.service.storage.deadLetterQueue.set(duplicates); h.service.storage.deadLetterSize.set(2);
     localStorage.setItem(`${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.user-1`, JSON.stringify(duplicates));
@@ -152,9 +156,18 @@ describe('FocusConflictRecoveryService durable storage integration', () => {
     await h.backup.backupQueue([legacy, concurrent], 'user-1');
     localStorage.setItem(`${LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY}.user-1`, JSON.stringify([legacy, concurrent]));
     await h.service.reloadFromStorageForCurrentOwner();
+    const memory = structuredClone(h.service.pendingActions());
+    const memoryPayload = memory[1].payload as FocusSessionPayload;
+    memoryPayload.record.snapshot.entries[0].manualOrder = undefined;
+    memoryPayload.record.snapshot.entries[0].inlineArchiveStatus = undefined;
+    memory[1].retryQueueSupersessions = undefined;
+    h.service.pendingActions.set(memory);
+    expect(await h.service.storage.readPendingActionsForRecovery('user-1')).toHaveLength(2);
+    const move = vi.spyOn(h.service, 'moveToDeadLetterDurably');
     h.focusSync.readFocusSessionById.mockResolvedValue({ ok: true, value: focusRemoteEvidence(item).record });
     const result = await h.recovery.recoverRemoteFocusConflict(item.action.id, item, decision);
     expect(result).toMatchObject({ status: 'resolved' });
+    expect(move).toHaveBeenCalledTimes(2);
     expect(h.service.deadLetterQueue()).toEqual([]);
     expect(await h.backup.restoreDeadLetters('user-1')).toEqual([]);
     const exported = JSON.parse(JSON.stringify(await readFocusConflictArchiveBackupRecord('user-1')));
@@ -176,6 +189,34 @@ describe('FocusConflictRecoveryService durable storage integration', () => {
     await applyFocusConflictArchiveBackup('user-1', exported, [...duplicates, exported.supersededAttempts[0].item], async () => undefined);
     expect(await readFocusConflictArchiveBackupRecord('user-1')).toEqual(exported);
     expect(await h.backup.restoreDeadLetters('user-1')).toEqual([]);
+  });
+
+  it.each(['business', 'operation', 'action-id', 'reservation', 'memory-only'] as const)('retains every source before writes when a memory %s variant disagrees with durable identity', async difference => {
+    const h = createHarness(); await h.service.reloadFromStorageForCurrentOwner();
+    const item = focusConflictItem('user-1', `memory-${difference}`);
+    item.action.id = crypto.randomUUID(); item.action.operationId = crypto.randomUUID();
+    h.service.storage.deadLetterQueue.set([item]); h.service.storage.deadLetterSize.set(1);
+    await h.backup.backupDeadLetters([item], 'user-1');
+    await h.service.enqueueDurablyForOwner('user-1', { type: 'update', entityType: 'focus-session',
+      entityId: item.action.entityId, operationId: crypto.randomUUID(),
+      payload: structuredClone(item.action.payload as FocusSessionPayload) }, { deferProcessing: true });
+    const durable = structuredClone(await h.backup.restoreQueue('user-1'));
+    const memory = structuredClone(h.service.pendingActions());
+    if (difference === 'business') (memory[0].payload as FocusSessionPayload).record.startedAt = '2025-12-31T00:00:00.000Z';
+    else if (difference === 'operation') memory[0].operationId = crypto.randomUUID();
+    else if (difference === 'action-id') memory[0].id = crypto.randomUUID();
+    else if (difference === 'memory-only') memory.push({ ...structuredClone(memory[0]), id: crypto.randomUUID(), operationId: crypto.randomUUID() });
+    else memory[0].retryQueueSupersessions = [{ reservationId: 'different' } as never];
+    h.service.pendingActions.set(memory);
+    const move = vi.spyOn(h.service, 'moveToDeadLetterDurably');
+    const enqueue = vi.spyOn(h.service, 'enqueueDurablyForOwner');
+    expect(await h.recovery.recoverRemoteFocusConflict(item.action.id, item, 'apply-local'))
+      .toMatchObject({ status: 'queue-storage-failed', stage: 'pending-read-failed' });
+    expect(move).not.toHaveBeenCalled(); expect(enqueue).not.toHaveBeenCalled();
+    expect(await h.backup.restoreQueue('user-1')).toEqual(durable);
+    expect(h.service.pendingActions()).toEqual(memory);
+    expect(await h.backup.restoreDeadLetters('user-1')).toEqual([item]);
+    expect(await h.backup.restoreFocusConflictArchives('user-1')).toEqual([]);
   });
 
   it('preserves conflicting facts when a concurrent snapshot has changed business content', async () => {
@@ -217,7 +258,7 @@ describe('FocusConflictRecoveryService durable storage integration', () => {
     const controller = new AbortController(); controller.abort();
     const release = vi.fn(async () => undefined);
     mockSyncWriterLeaseService.requestLease.mockResolvedValue({ tabId: 'revoked', lockName: 'global-test-owner',
-      mode: 'idb-lease', signal: controller.signal, release });
+      mode: 'idb-lease', signal: controller.signal, release } as never);
     const write = vi.fn(async () => true);
     expect(await h.service.runWithRecoveryWriterLease('user-1', write)).toEqual({ status: 'lease-unavailable' });
     expect(release).toHaveBeenCalledOnce();

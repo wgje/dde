@@ -30,6 +30,7 @@ import { saveLocalQueueMirrorForOwner } from './action-queue-owner-storage-queue
 import { isPreservedRemoteFocusConflict } from './action-queue-dead-letter-counts.helpers';
 import {
   isRecoverableFocusConflict,
+  focusRecoveryComparisonSignature,
   type FocusConflictRemoteEvidence,
   type FocusConflictArchiveResult,
   type FocusConflictArchiveRecord,
@@ -389,8 +390,25 @@ export class ActionQueueStorageService {
   async readPendingActionsForRecovery(ownerUserId: string): Promise<QueuedAction[] | null> {
     try {
       const persisted = await this.loadQueueSnapshotForOwner(ownerUserId);
-      const merged = [...persisted, ...(ownerUserId === this.getCurrentOwnerUserId()
-        ? this.ctx.pendingActions() : [])];
+      const memory = ownerUserId === this.getCurrentOwnerUserId() ? this.ctx.pendingActions() : [];
+      const durableFocus = persisted.filter(action => action.entityType === 'focus-session');
+      // Recovery must move each durable operation exactly once. An in-memory Dock projection
+      // includes optional undefined properties which JSON mirrors omit; those are observations
+      // of the same row, not additional move targets. Keep the durable representation unchanged.
+      if (new Set(durableFocus.map(action => action.id)).size !== durableFocus.length
+        || new Set(durableFocus.map(action => action.operationId)).size !== durableFocus.length) return null;
+      const memoryOnly: QueuedAction[] = [];
+      for (const action of memory) {
+        if (action.entityType !== 'focus-session') { memoryOnly.push(action); continue; }
+        const matches = durableFocus.filter(candidate => candidate.id === action.id
+          || candidate.operationId === action.operationId);
+        if (matches.length !== 1) return null;
+        const durable = matches[0];
+        const signature = focusRecoveryComparisonSignature(action);
+        if (signature === null || durable.id !== action.id || durable.operationId !== action.operationId
+          || signature !== focusRecoveryComparisonSignature(durable)) return null;
+      }
+      const merged = [...persisted, ...memoryOnly];
       return [...new Map(merged.map(action => [canonicalizePersistedValue(action), action])).values()];
     } catch {
       // eslint-disable-next-line no-restricted-syntax -- This recovery reader represents an unavailable durable pending queue as null; callers retain evidence.

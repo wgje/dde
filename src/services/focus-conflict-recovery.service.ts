@@ -448,6 +448,12 @@ export class FocusConflictRecoveryService {
     const sessionActions = pending.filter(action =>
       action.entityType === 'focus-session' && action.entityId === item.action.entityId);
     if (sessionActions.length === 0) return { kind: 'none' };
+    // Never partially preserve ambiguous identities. The recovery reader coalesces only
+    // wire-equivalent observations of one durable row before this mutation preflight.
+    if (new Set(sessionActions.map(candidate => candidate.id)).size !== sessionActions.length
+      || new Set(sessionActions.map(candidate => candidate.operationId)).size !== sessionActions.length) {
+      return { kind: 'blocked', actions: sessionActions };
+    }
     const action = sessionActions[0];
     if (sessionActions.length === 1 && isPayloadBoundFocusConflictRecoveryAction(ownerUserId, item, action)) {
       return { kind: 'payload-bound', action };

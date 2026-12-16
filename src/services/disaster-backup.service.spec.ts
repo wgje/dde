@@ -960,7 +960,23 @@ describe('DisasterBackupService', () => {
     attempt.action.operationId = legacyFocusConflictReplacementOperationId(original.action.operationId);
     attempt.reason = buildFocusConflictSupersededAttemptReason(original);
     try {
-      await source.backup.backupDeadLetters([original, attempt], owner);
+      await source.backup.backupDeadLetters([original, structuredClone(original)], owner);
+      const fixtureDb = await new Promise<IDBDatabase>((resolve, reject) => {
+        const request = indexedDB.open('nanoflow-queue-backup', 1);
+        request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error);
+      });
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const tx = fixtureDb.transaction('queue-backup', 'readwrite');
+          tx.objectStore('queue-backup').put({ id: source.backup.getDeadLetterBackupRecordId(owner),
+            ownerUserId: owner, deadLetters: [original, structuredClone(original)], savedAt: 'legacy-raw' });
+          tx.oncomplete = () => resolve(); tx.onabort = tx.onerror = () => reject(tx.error);
+        });
+      } finally { fixtureDb.close(); }
+      // Existing duplicate originals must not block preservation of an unrelated attempt.
+      expect(await source.backup.appendDeadLettersStrictly([attempt], owner)).toHaveLength(3);
+      expect((await source.backup.restoreDeadLetters(owner))?.slice(0, 2))
+        .toEqual([original, structuredClone(original)]);
       expect(await source.backup.archiveFocusConflict(owner, original, focusRemoteEvidence(original),
         () => true, undefined, [attempt])).toMatchObject({ status: 'archived' });
       const { blob } = await createLocalBackupService().buildLocalBlob([createProject()], {
