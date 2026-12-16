@@ -35,6 +35,8 @@ type FakeOptions = {
   rateLimit?: (scopeType: string, args: Row | undefined) => RpcResult | Promise<RpcResult>;
   onDeviceLookup?: () => void;
   deviceLookupGate?: Promise<void>;
+  onAppConfigLookup?: () => void;
+  appConfigLookupGate?: Promise<void>;
 };
 
 function deferred<T>() {
@@ -113,6 +115,10 @@ function createFake(options: FakeOptions = {}) {
         return api;
       },
       maybeSingle: async () => {
+        if (table === 'app_config') {
+          options.onAppConfigLookup?.();
+          await options.appConfigLookupGate;
+        }
         if (table === 'widget_devices') {
           options.onDeviceLookup?.();
           await options.deviceLookupGate;
@@ -205,6 +211,7 @@ function loadCodec(): Record<string, unknown> {
 function loadHandler(
   fake: ReturnType<typeof createFake>,
   signingKey: string | null = SIGNING_KEY,
+  logs?: string[],
 ): Handler {
   const common = loadCommon(fake, signingKey);
   const codec = loadCodec();
@@ -230,10 +237,21 @@ function loadHandler(
     dependency,
     {},
     webcrypto,
-    { log: () => undefined, warn: () => undefined, error: () => undefined },
+    {
+      log: (...parts: unknown[]) => logs?.push(parts.map(String).join(' ')),
+      warn: (...parts: unknown[]) => logs?.push(parts.map(String).join(' ')),
+      error: (...parts: unknown[]) => logs?.push(parts.map(String).join(' ')),
+    },
   );
   if (!handler) throw new Error('fixture: handler was not registered');
   return handler;
+}
+
+function issueTimingEntries(logs: string[]): Row[] {
+  const prefix = '[WidgetTelemetry] widget_ticket_issue_timing ';
+  return logs
+    .filter(line => line.startsWith(prefix))
+    .map(line => JSON.parse(line.slice(prefix.length)) as Row);
 }
 
 function issueBody(overrides: Row = {}): Row {
@@ -486,6 +504,96 @@ describe('widget-bootstrap-ticket Edge contract', () => {
     expect(fake.calls.filter(call => call.name === 'apply_widget_bootstrap_ticket_binding')).toHaveLength(0);
     expect(fake.calls.filter(call => call.name === 'inspect_widget_bootstrap_ticket')).toHaveLength(0);
     expect(fake.tables.widget_devices).toHaveLength(0);
+  });
+
+  it('records bounded phase-only issue timing without identifiers or ticket material', async () => {
+    const logs: string[] = [];
+    const fake = createFake({
+      rateLimit: async scopeType => {
+        if (scopeType === 'ip') await new Promise(resolve => setTimeout(resolve, 25));
+        return rateLimitResult(true);
+      },
+    });
+    const response = await loadHandler(fake, SIGNING_KEY, logs)(request(issueBody()));
+    expect(response.status).toBe(200);
+
+    const entries = issueTimingEntries(logs);
+    expect(entries).toHaveLength(1);
+    const entry = entries[0] ?? {};
+    expect(entry).toMatchObject({ surface: 'edge', phase: 'owner-context', outcome: 'issued' });
+    expect(Object.keys(entry).sort()).toEqual(['outcome', 'phase', 'stages', 'surface', 'totalMs']);
+    const stages = entry['stages'] as Row;
+    expect(Object.keys(stages).sort()).toEqual([
+      'deviceLookupMs', 'deviceRateLimitMs', 'ipRateLimitMs', 'limitsMs', 'sealMs',
+    ]);
+    for (const value of Object.values(stages)) {
+      expect(typeof value).toBe('number');
+      expect(value as number).toBeGreaterThanOrEqual(0);
+      expect(value as number).toBeLessThanOrEqual(600_000);
+    }
+    expect(stages['ipRateLimitMs'] as number).toBeGreaterThanOrEqual(15);
+    expect(entry['totalMs'] as number).toBeGreaterThanOrEqual(stages['ipRateLimitMs'] as number);
+
+    const serialized = JSON.stringify(entry);
+    for (const forbidden of [DEVICE_ID, INSTALLATION_ID, CONTEXT_TICKET_ID, NONCE_ID, OWNER_A, SECRET, 'v1.']) {
+      expect(serialized).not.toContain(forbidden);
+    }
+    expect(serialized).not.toContain('ticketId');
+    expect(serialized).not.toContain('deviceSecret');
+  });
+
+  it('records rate-limited issue timing without measuring skipped downstream stages', async () => {
+    const logs: string[] = [];
+    const fake = createFake({
+      rateLimit: scopeType => rateLimitResult(scopeType !== 'ip', 17),
+    });
+    const response = await loadHandler(fake, SIGNING_KEY, logs)(request(issueBody()));
+    expect(response.status).toBe(429);
+
+    const entries = issueTimingEntries(logs);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({ phase: 'owner-context', outcome: 'rate-limited' });
+    const stages = entries[0]?.['stages'] as Row;
+    expect(typeof stages['limitsMs']).toBe('number');
+    expect(typeof stages['ipRateLimitMs']).toBe('number');
+    expect(stages['deviceRateLimitMs']).toBeNull();
+    expect(stages['deviceLookupMs']).toBeNull();
+    expect(stages['sealMs']).toBeNull();
+  });
+
+  it('coalesces only concurrent limits reads and never reuses a completed snapshot', async () => {
+    const gate = deferred<void>();
+    let appConfigLookups = 0;
+    const ipLimits: number[] = [];
+    const fake = createFake({
+      onAppConfigLookup: () => { appConfigLookups += 1; },
+      appConfigLookupGate: gate.promise,
+      rateLimit: (scopeType, args) => {
+        if (scopeType === 'ip') ipLimits.push(Number(args?.['p_max_calls']));
+        return rateLimitResult(true);
+      },
+    });
+    const handler = loadHandler(fake);
+    const first = handler(request(issueBody()));
+    await vi.waitFor(() => expect(appConfigLookups).toBe(1));
+    const second = handler(request(issueBody({
+      ticketId: '56565656-5656-4656-8656-565656565656',
+    })));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    gate.resolve();
+    const responses = await Promise.all([first, second]);
+    expect(responses.map(response => response.status)).toEqual([200, 200]);
+    expect(appConfigLookups).toBe(1);
+
+    const limitsRow = fake.tables.app_config.find(row => row['key'] === 'widget_limits');
+    const limitsValue = limitsRow?.['value'] as Row;
+    limitsValue['registerIpPerMinute'] = 3;
+    const refreshed = await handler(request(issueBody({
+      ticketId: '57575757-5757-4757-8757-575757575757',
+    })));
+    expect(refreshed.status).toBe(200);
+    expect(appConfigLookups).toBe(2);
+    expect(ipLimits).toEqual([20, 20, 3]);
   });
 
   it('issues a ticket for a known matching device and rejects a secret mismatch', async () => {

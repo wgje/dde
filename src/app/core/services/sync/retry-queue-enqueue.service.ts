@@ -190,9 +190,9 @@ export class RetryQueueEnqueueService {
     });
   }
 
-  clearRetryQueue(): void {
+  async clearRetryQueue(): Promise<void> {
     const count = this.retryQueueService.length;
-    this.retryQueueService.clear();
+    await this.retryQueueService.clear();
     this.syncStateService.update({ pendingCount: 0 });
     this.logger.info(`已清理 ${count} 个重试项`);
     this.toast.info(`已清理 ${count} 个待同步项`);

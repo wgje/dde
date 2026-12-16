@@ -3,13 +3,26 @@ import { CommonModule } from '@angular/common';
 import { ActionQueueService } from '../../../services/action-queue.service';
 import { FocusConflictRecoveryService } from '../../../services/focus-conflict-recovery.service';
 import { TaskReplayIdentityConflictRecoveryService, type TaskReplayIdentityConflictInspection } from '../../../services/task-replay-identity-conflict-recovery.service';
-import { isPreservedRemoteFocusConflict as isPreservedFocusConflict, isTaskReplayIdentityConflictDeadLetter, requiresExplicitConflictRecovery as requiresConflictRecovery } from '../../../services/queue-conflict-recovery.helpers';
 import type { DeadLetterItem, TaskPayload } from '../../../services/action-queue.types';
+import {
+  isPreservedRemoteFocusConflict as isPreservedRemoteFocusConflictPure,
+  projectActionQueueDeadLetterCounts,
+} from '../../../services/action-queue-dead-letter-counts.helpers';
+import {
+  isTaskReplayIdentityConflictDeadLetter,
+  requiresExplicitConflictRecovery as requiresConflictRecovery,
+} from '../../../services/queue-conflict-recovery.helpers';
 import { SyncStateService } from '../../core/services/sync/sync-state.service';
 import { RetryQueueService } from '../../core/services/sync/retry-queue.service';
 import { AuthService } from '../../../services/auth.service';
+import { isBackupPreferenceEvidenceIncompleteError } from '../../../services/disaster-backup-preference-evidence';
 import { adaptDataSafetyExport } from '../../../services/data-safety-export-evidence';
 import { serializeRawEvidence } from '../../../services/data-safety-evidence-json';
+import {
+  isRetryQueueRawEvidenceIncomplete,
+  isRetryQueueRawInspectError,
+  retryQueueRawInspectReasonOf,
+} from '../../../services/retry-queue-raw-evidence';
 import { ConflictStorageService, ConflictRecord } from '../../../services/conflict-storage.service';
 import { ProjectOperationService } from '../../../services/project-operation.service';
 import type { ConflictResolutionFailureView } from '../../../services/project-operation-conflict.types';
@@ -48,6 +61,7 @@ import { ProjectStateService } from '../../../services/project-state.service';
 import { LoggerService } from '../../../services/logger.service';
 import { DisasterBackupService } from '../../../services/disaster-backup.service';
 import type { LegacyRetryReviewDeviceState } from '../../../services/legacy-retry-review-backup.helpers';
+import type { LegacyRetryReviewProjection } from '../../core/services/sync/retry-queue-legacy-review-projection';
 
 interface ManualSyncResult { title: string; message: string; requiresConflictReview?: boolean; }
 
@@ -392,8 +406,12 @@ export class DashboardModalComponent implements OnInit {
   /** Tombstone 删除会移除本地副本；仅在导出与确认时都匹配同一原始证据才有效。 */
   readonly exportedTombstoneConflicts = signal<ReadonlyMap<string, TombstoneExportReceipt>>(new Map());
   readonly pendingCount = this.actionQueue.queueSize;
-  readonly deadLetterCount = this.actionQueue.deadLetterSize;
   readonly deadLetters = this.actionQueue.deadLetterQueue;
+  readonly deadLetterCounts = computed(() => projectActionQueueDeadLetterCounts(this.deadLetters()));
+  readonly deadLetterCount = computed(() => this.deadLetterCounts().total);
+  readonly actionableDeadLetterFailureCount = computed(
+    () => this.deadLetterCounts().actionableFailures,
+  );
   /** ActionQueue 待处理动作：只读展示，用于解释“待同步”数字的来源。 */
   readonly pendingActions = this.actionQueue.pendingActions;
   /** RetryQueue 当前条目快照；读取时刷新，不伪造实时性。 */
@@ -412,7 +430,10 @@ export class DashboardModalComponent implements OnInit {
   readonly legacyReviewBusyOperationId = signal<string | null>(null);
   readonly legacyReviewResult = signal<LegacyReviewUiResult | null>(null);
   readonly showLegacyReviewArchive = signal(false);
-  readonly legacyReviewCount = computed(() => this.legacyReviewEntries().length);
+  readonly legacyReviewCount = computed(() => {
+    const projection = this.readLegacyReviewProjection();
+    return projection?.count ?? this.legacyReviewEntries().length;
+  });
   /** Unknown-owner evidence stays device-local: existence plus inspect-only export, never owner review. */
   readonly legacyDeviceReview = signal<LegacyRetryReviewDeviceState | null>(null);
   readonly legacyDeviceReviewVisible = computed(() => this.legacyDeviceReview()?.present === true);
@@ -421,8 +442,8 @@ export class DashboardModalComponent implements OnInit {
     this.pendingCount() + this.retryQueueItems().length + this.legacyReviewCount() + this.deadLetterCount());
   private readonly legacyReviewExportedDigests = signal<ReadonlySet<string>>(new Set());
   private legacyReviewLoadGeneration = 0;
-  readonly hasPreservedRemoteFocusConflict = computed(() =>
-    this.deadLetters().some(item => this.isPreservedRemoteFocusConflict(item))
+  readonly hasPreservedRemoteFocusConflict = computed(
+    () => this.deadLetterCounts().preservedRemoteFocusConflicts > 0,
   );
   readonly hasExplicitConflictRecovery = computed(() =>
     this.deadLetters().some(item => requiresConflictRecovery(item))
@@ -430,6 +451,13 @@ export class DashboardModalComponent implements OnInit {
   readonly conflictRecoveryBusyId = signal<string | null>(null);
   readonly conflictRecoveryMessage = signal<{ kind: 'success' | 'warning' | 'error'; text: string } | null>(null);
   readonly taskConflictInspection = signal<TaskReplayIdentityConflictInspection | null>(null);
+
+  private readLegacyReviewProjection(): LegacyRetryReviewProjection | null {
+    const reader = (this.retryQueue as {
+      legacyReviewProjection?: () => LegacyRetryReviewProjection;
+    }).legacyReviewProjection;
+    return typeof reader === 'function' ? reader.call(this.retryQueue) : null;
+  }
 
   /**
    * 队列是否正在处理（原型方法）
@@ -461,7 +489,10 @@ export class DashboardModalComponent implements OnInit {
 
   readonly detailedStatus = computed(() => {
     if (this.isSyncing()) return '正在同步数据...';
-    if (this.deadLetterCount() > 0) return `${this.deadLetterCount()} 个操作失败`;
+    if (this.actionableDeadLetterFailureCount() > 0) {
+      return `${this.actionableDeadLetterFailureCount()} 个操作失败`;
+    }
+    if (this.deadLetterCount() > 0) return '同步错误';
     if (this.pendingCount() > 0) return `${this.pendingCount()} 个操作待同步`;
     if (!this.isOnline()) return '离线模式 - 数据保存在本地';
     if (this.isCloudSyncPaused()) {
@@ -580,7 +611,7 @@ export class DashboardModalComponent implements OnInit {
 
   /** 与侧栏保留快照判定一致；这里也守卫方法，不能只依赖 disabled 按钮。 */
   isPreservedRemoteFocusConflict(item: DeadLetterItem): boolean {
-    return isPreservedFocusConflict(item);
+    return isPreservedRemoteFocusConflictPure(item);
   }
 
   isTaskReplayIdentityConflict(item: DeadLetterItem): boolean {
@@ -784,17 +815,25 @@ export class DashboardModalComponent implements OnInit {
   async exportSafetyPackage(): Promise<void> {
     if (this.isExportingSafetyPackage()) return;
     this.isExportingSafetyPackage.set(true);
+    let ownerUserId: string | null = null;
+    let authFence: string | null = null;
     try {
       const projects = this.projectState.getProjectsWithCurrentData();
       const legacyExportSnapshot = this.captureLegacyExportSnapshot();
+      ownerUserId = this.authService.currentUserId();
+      authFence = this.authService.captureAuthIdentityFence();
       const result = await adaptDataSafetyExport({
         strict: () => this.disasterBackup.buildLocalBlob(projects, {
           autoBackupEnabled: false,
           autoBackupIntervalMs: 0,
+          requireRestorableMemoryCoverage: true,
         }).then(value => ({ value, deferredCloudUserState: value.deferredCloudUserState })),
         readEvidence: (_error, context) => this.disasterBackup.readRawExportEvidence(() => this.projectState.getProjectsWithCurrentData(), context),
         ownerUserId: () => this.authService.currentUserId(),
         authFence: () => this.authService.captureAuthIdentityFence(),
+        initialOwnerUserId: ownerUserId,
+        initialAuthFence: authFence,
+        isRawEvidenceError: isBackupPreferenceEvidenceIncompleteError,
       });
 
       if (result.kind === 'raw-evidence') {
@@ -802,7 +841,7 @@ export class DashboardModalComponent implements OnInit {
           new Blob([serializeRawEvidence(result.evidence).text], { type: 'application/json' }),
           `nanoflow-export-evidence-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.json`,
         );
-        this.toastService.warning('原始证据已导出；不可直接恢复', '连接 identityVersion 无法校验，已保留原始项目、任务、连接与本地队列证据。');
+        this.toastService.warning('原始证据已导出；不可直接恢复', '仅供检查，不能直接恢复。');
         return;
       }
 
@@ -819,6 +858,27 @@ export class DashboardModalComponent implements OnInit {
         this.toastService.success('完整恢复包已导出', '待核对记录、冲突证据与本地恢复材料已包含。');
       }
     } catch (error) {
+      const reason = isRetryQueueRawInspectError(error) ? retryQueueRawInspectReasonOf(error) : null;
+      if (ownerUserId && reason) {
+        try {
+          const evidence = await this.disasterBackup.readRetryQueueRawEvidenceForFailure(
+            { ownerUserId, authFence },
+            reason,
+          );
+          this.downloadBlob(
+            new Blob([JSON.stringify(evidence, null, 2)], { type: 'application/json' }),
+            `nanoflow-retry-queue-raw-evidence-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.json`,
+          );
+          const incomplete = isRetryQueueRawEvidenceIncomplete(evidence);
+          this.toastService.warning(
+            incomplete ? '原始证据已导出（读取不完整）' : '原始证据已导出',
+            '仅供检查，不能直接恢复。',
+          );
+          return;
+        } catch {
+          // Fall through to the original export failure; never claim success after a failed read.
+        }
+      }
       this.logger.warn('导出完整恢复包失败', String(error));
       this.toastService.error('完整恢复包导出失败', '本地队列与核对记录仍保留，请重试并检查浏览器存储。');
     } finally {
@@ -886,7 +946,7 @@ export class DashboardModalComponent implements OnInit {
   }
 
   clearAllDeadLetters(): void {
-    if (this.hasPreservedRemoteFocusConflict()) return;
+    if (this.hasExplicitConflictRecovery()) return;
     this.actionQueue.clearDeadLetterQueue();
     // Durable removal is asynchronous; the queue view confirms its result.
   }
@@ -1000,6 +1060,10 @@ export class DashboardModalComponent implements OnInit {
       if (generation !== this.legacyReviewLoadGeneration || owner !== this.authService.currentUserId()) return;
       const list = Array.isArray(entries) ? entries : [];
       this.legacyReviewEntries.set(list);
+      const projection = this.readLegacyReviewProjection();
+      if (projection && projection.errors.length > 0) {
+        this.legacyReviewReadError.set('待核对证据读取失败；记录仍保存在本地，没有被清除。');
+      }
       const exported = typeof this.retryQueue.getLegacyReviewExportState === 'function'
         ? this.retryQueue.getLegacyReviewExportState()
         : null;

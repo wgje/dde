@@ -172,6 +172,8 @@ export class SettingsModalComponent {
   private readonly fileInputRef = viewChild<ElementRef<HTMLInputElement>>('fileInput');
   /** 个人数据安全包恢复文件输入 */
   private readonly dataSafetyRestoreInputRef = viewChild<ElementRef<HTMLInputElement>>('dataSafetyRestoreInput');
+  /** 双源队列证据包导入文件输入 */
+  private readonly retryQueueHoldInputRef = viewChild<ElementRef<HTMLInputElement>>('retryQueueHoldInput');
   /** 附件 ZIP 导入文件输入 */
   private readonly attachmentZipInputRef = viewChild<ElementRef<HTMLInputElement>>('attachmentZipInput');
   
@@ -294,6 +296,35 @@ export class SettingsModalComponent {
     if (!file) return;
     input.value = '';
     await this.localBackupUI.loadRestorePreviewFromFile(file, this.projects());
+  }
+
+  async handleRetryQueueHoldExport(): Promise<void> {
+    await this.localBackupUI.handleExportRetryQueueHoldBundle();
+  }
+
+  async handleRetryQueueHoldReexport(): Promise<void> {
+    await this.localBackupUI.handleDownloadRetryQueueHoldBundle();
+  }
+
+  async handleRetryQueueHoldSavedExport(contentDigest: string): Promise<void> {
+    await this.localBackupUI.exportSavedRetryQueueHoldRecord(contentDigest);
+  }
+
+  triggerRetryQueueHoldFileSelect(): void {
+    const inputRef = this.retryQueueHoldInputRef();
+    if (inputRef?.nativeElement) {
+      inputRef.nativeElement.click();
+    } else {
+      this.logger.error('SettingsModal', '双源队列证据输入元素未找到');
+    }
+  }
+
+  async handleRetryQueueHoldFileSelected(event: Event): Promise<void> {
+    const input = event.target as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+    input.value = '';
+    await this.localBackupUI.loadRetryQueueHoldPreviewFromFile(file);
   }
 
   /**
@@ -548,6 +579,14 @@ export class SettingsModalComponent {
       case 'attachment-import': this.triggerAttachmentImportFileSelect(); break;
       case 'cancel-restore': this.cancelRestore(); break;
       case 'confirm-restore': void this.confirmRestore(); break;
+      case 'retry-hold-export': void this.handleRetryQueueHoldExport(); break;
+      case 'retry-hold-import': this.triggerRetryQueueHoldFileSelect(); break;
+      case 'retry-hold-confirm': void this.localBackupUI.confirmRetryQueueHoldRestore(); break;
+      case 'retry-hold-cancel': this.localBackupUI.cancelRetryQueueHold(); break;
+      case 'retry-hold-reexport': void this.handleRetryQueueHoldReexport(); break;
+      case 'retry-hold-saved-toggle': void this.localBackupUI.toggleRetryQueueHoldSavedList(); break;
+      case 'retry-hold-saved-load-more': void this.localBackupUI.loadMoreRetryQueueHoldSaved(); break;
+      case 'retry-hold-saved-close': this.localBackupUI.closeRetryQueueHoldSavedList(); break;
     }
   }
   toggleGateEnabled(): void {

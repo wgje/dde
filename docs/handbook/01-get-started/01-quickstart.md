@@ -109,3 +109,9 @@ npm start -- --port 3000
 ## 开发工作区与组件预览
 
 `npm start` 默认进入隔离的开发演示。需要原有工作区时使用 `http://localhost:<实际端口>/?workspace=real#/projects`；不要把演示地址当作生产账号。独立示例使用 `/#/dev-preview/<widget>/<state>`，页面内存数据每次打开重建。“所有界面示例”只打开目录，不把全部示例加载进工作区。
+
+## 托管预览的写入保护
+
+构建目标为 `preview` 或 `preview-*` 时，环境准备和构建默认启用只读保护；打开预览不代表可以把本地修改同步到云端。缺省配置为 `NG_APP_ORIGIN_GATE_MODE=read-only`、`NG_APP_READ_ONLY_PREVIEW=true`，非法配置会在生成环境文件前报错。需要验证登录或小组件绑定时，还应核对预览连接的 Supabase 项目和允许访问的域名；使用 `dryrun.invalid` 的演练构建不能完成真实绑定。
+
+受控演练可以显式使用 `NG_APP_ORIGIN_GATE_MODE=off`，但必须同时显式设置 `NG_APP_READ_ONLY_PREVIEW=true`。不要通过关闭写入保护排查连接问题。本地默认构建与正式构建保留原有配置行为。

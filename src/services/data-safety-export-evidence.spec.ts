@@ -179,6 +179,31 @@ describe('adaptDataSafetyExport', () => {
     expect(error.message).toBe('IndexedDB read failed');
   });
 
+  it('routes an explicitly classified strict failure into the raw-evidence package', async () => {
+    const classified = Object.assign(new Error('preference evidence incomplete'), { code: 'PREFERENCE_INCOMPLETE' });
+    const readEvidence = vi.fn(async () => buildRawEvidenceRead([project()], 'user-1', emptyLocalState({
+      userPreferences: { schemaVersion: 1, fields: { colorMode: { raw: '  "dark"  ' } } },
+    })));
+    const result = await adaptDataSafetyExport({
+      strict: async () => { throw classified; },
+      readEvidence,
+      ownerUserId: () => 'user-1',
+      authFence: () => 'fence-1',
+      isRawEvidenceError: error => (error as { code?: unknown }).code === 'PREFERENCE_INCOMPLETE',
+    });
+
+    expect(readEvidence).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({
+      kind: 'raw-evidence',
+      evidence: {
+        exportKind: 'raw-evidence',
+        restorable: false,
+        reason: 'preference evidence incomplete',
+        localState: { userPreferences: { fields: { colorMode: { raw: '  "dark"  ' } } } },
+      },
+    });
+  });
+
   it('builds a non-restorable raw package preserving the typed invalid value', async () => {
     const invalidValue = { nested: ['bad', 3] };
     const result = await adaptDataSafetyExport({

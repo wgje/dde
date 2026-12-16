@@ -4,6 +4,9 @@ const dotenv = require('dotenv');
 const {
   resolveSupabaseBrowserCredentials,
 } = require('./lib/supabase-browser-key-safety.cjs');
+const {
+  resolveCloudflareOriginGateEnv,
+} = require('./lib/cloudflare-origin-gate-env.cjs');
 
 function escapeString(value) {
   return String(value).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
@@ -87,10 +90,6 @@ function ensureEnvFiles() {
     : supabaseReceipt.keySource === 'local' ? localEnv.NG_APP_SUPABASE_ANON_KEY : undefined)
     || 'YOUR_SUPABASE_ANON_KEY';
 
-  if (!fs.existsSync(envDir)) {
-    fs.mkdirSync(envDir, { recursive: true });
-  }
-
   const sentryDsn = process.env.NG_APP_SENTRY_DSN || process.env.SENTRY_DSN || localEnv.NG_APP_SENTRY_DSN || localEnv.SENTRY_DSN || '';
   const gojsLicenseKey = process.env.NG_APP_GOJS_LICENSE_KEY || localEnv.NG_APP_GOJS_LICENSE_KEY || '';
   const devAutoLoginEmail = process.env.NG_APP_DEV_AUTO_LOGIN_EMAIL || localEnv.NG_APP_DEV_AUTO_LOGIN_EMAIL;
@@ -98,12 +97,20 @@ function ensureEnvFiles() {
   const devAutoLogin = devAutoLoginEmail && devAutoLoginPassword
     ? { email: devAutoLoginEmail, password: devAutoLoginPassword }
     : null;
-  // Cloudflare 迁移注入（§16.7）— 默认值与生产 production fallback 一致
+  // Cloudflare 迁移注入（§16.7）— preview 默认 fail-closed；local/production 保留既有回退语义。
   const sentryEnvironment = process.env.NG_APP_SENTRY_ENVIRONMENT || localEnv.NG_APP_SENTRY_ENVIRONMENT || '';
   const canonicalOrigin = process.env.NG_APP_CANONICAL_ORIGIN || localEnv.NG_APP_CANONICAL_ORIGIN || '';
-  const originGateMode = process.env.NG_APP_ORIGIN_GATE_MODE || localEnv.NG_APP_ORIGIN_GATE_MODE || 'off';
-  const readOnlyPreview = ['1', 'true', 'yes', 'on'].includes(String(process.env.NG_APP_READ_ONLY_PREVIEW || localEnv.NG_APP_READ_ONLY_PREVIEW || '').toLowerCase());
   const deploymentTarget = process.env.NG_APP_DEPLOYMENT_TARGET || localEnv.NG_APP_DEPLOYMENT_TARGET || 'local';
+  const {
+    originGateMode,
+    readOnlyPreview,
+  } = resolveCloudflareOriginGateEnv({
+    deploymentTarget,
+    originGateMode: process.env.NG_APP_ORIGIN_GATE_MODE || localEnv.NG_APP_ORIGIN_GATE_MODE,
+    readOnlyPreview: process.env.NG_APP_READ_ONLY_PREVIEW || localEnv.NG_APP_READ_ONLY_PREVIEW,
+    normalizeNonPreviewMode: false,
+    nonPreviewReadOnlyParser: 'raw',
+  });
   const supabaseProjectAlias = process.env.NG_APP_SUPABASE_PROJECT_ALIAS || localEnv.NG_APP_SUPABASE_PROJECT_ALIAS || 'local';
   const sentryRelease = process.env.NG_APP_SENTRY_RELEASE || localEnv.NG_APP_SENTRY_RELEASE || '';
   const syncRpcEnabled = parseBooleanEnv(process.env.NG_APP_SYNC_RPC_ENABLED || localEnv.NG_APP_SYNC_RPC_ENABLED, false);
@@ -111,6 +118,10 @@ function ensureEnvFiles() {
   const syncProtocolVersion = parseNumberEnv(process.env.NG_APP_SYNC_PROTOCOL_VERSION || localEnv.NG_APP_SYNC_PROTOCOL_VERSION, 1);
   const deploymentEpoch = parseNumberEnv(process.env.NG_APP_DEPLOYMENT_EPOCH || localEnv.NG_APP_DEPLOYMENT_EPOCH, 0);
   const logs = [];
+
+  if (!fs.existsSync(envDir)) {
+    fs.mkdirSync(envDir, { recursive: true });
+  }
 
   writeIfMissing(
     devPath,

@@ -1,25 +1,38 @@
 package app.nanoflow.host
 
 import android.content.Context
+import android.content.DialogInterface
+import android.content.Intent
+import android.net.Uri
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
+import com.google.androidbrowserhelper.trusted.LauncherActivity
+import com.google.androidbrowserhelper.trusted.TwaLauncher
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowAlertDialog
+import org.robolectric.shadows.ShadowLog
 import org.robolectric.shadows.ShadowToast
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class NanoflowTwaLauncherActivityContractTest {
+  private val syntheticBootstrapTicket = "v1.AAAAAAAAAAAAAAAA.BBBBBBBBBBBBBBBBBBBBBBBB"
+  private val syntheticBootstrapNonce = "44444444-4444-4444-8444-444444444444"
   private val source: String by lazy {
     val candidates = listOf(
       Path.of("src/main/java/app/nanoflow/host/NanoflowTwaLauncherActivity.kt"),
@@ -70,6 +83,7 @@ class NanoflowTwaLauncherActivityContractTest {
 
   @Test
   fun `failed widget preparation finishes with retry toast and no unbound launch`() {
+    ShadowLog.clear()
     val context = ApplicationProvider.getApplicationContext<Context>()
     NanoflowTwaLauncherActivity.widgetLaunchUriBuilderForTest = { _, _, _, _, _, _, _ ->
       throw NanoflowWidgetBootstrapTicketUnavailable(TICKET_REASON_READ)
@@ -106,6 +120,79 @@ class NanoflowTwaLauncherActivityContractTest {
           throw error.targetException
         }
       }
+      val logs = ShadowLog.getLogsForTag("NanoFlowWidget")
+      val prepareFailed = assertNotNull(
+        logs.lastOrNull { it.msg.contains("\"event\":\"widget_twa_launch_prepare_failed\"") },
+        "ticket failure must emit an explicit preparation failure event",
+      )
+      assertTrue(prepareFailed.msg.contains("\"errorType\":\"NanoflowWidgetBootstrapTicketUnavailable\""))
+      assertTrue(prepareFailed.msg.contains("\"failureBoundary\":\"bootstrap-ticket-unavailable\""))
+      assertTrue(prepareFailed.msg.contains("\"reason\":\"$TICKET_REASON_READ\""))
+      assertTrue(
+        logs.none { it.msg.contains("\"event\":\"widget_twa_launch_started\"") },
+        "ticket failure must not fall through to a plain workspace TWA launch",
+      )
+    } finally {
+      NanoflowTwaLauncherActivity.resetLaunchTestState()
+    }
+  }
+
+  @Test
+  fun `owner recovery failure opens explicit rebind dialog without finishing`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    ShadowLog.clear()
+    val evidence = NanoflowWidgetOwnerRecoveryEvidence(
+      raw = "{corrupt",
+      sha256 = "0".repeat(64),
+      recordedAtMs = 1_000L,
+      scope = NanoflowWidgetOwnerScope(
+        installationId = "11111111-1111-4111-8111-111111111111",
+        deviceId = "22222222-2222-4222-8222-222222222222",
+        hostInstanceId = "342",
+      ),
+      reason = "owner-identity-decode",
+    )
+    NanoflowTwaLauncherActivity.widgetLaunchUriBuilderForTest = { _, _, _, _, _, _, _ ->
+      throw NanoflowWidgetOwnerRecoveryRequiredException(evidence)
+    }
+    try {
+      val activity = Robolectric.buildActivity(
+        NanoflowTwaLauncherActivity::class.java,
+        NanoflowTwaLauncherActivity.intentForWidget(
+          context,
+          342,
+          NanoFlowLaunchIntent.OPEN_WORKSPACE,
+        ),
+      ).setup().get()
+
+      val deadlineNanos = System.nanoTime() + 3_000_000_000L
+      while (ShadowAlertDialog.getLatestAlertDialog() == null && System.nanoTime() < deadlineNanos) {
+        shadowOf(Looper.getMainLooper()).idle()
+        Thread.sleep(10)
+      }
+      shadowOf(Looper.getMainLooper()).idle()
+
+      val dialog = assertNotNull(ShadowAlertDialog.getLatestAlertDialog())
+      assertTrue(dialog.isShowing)
+      assertFalse(activity.isFinishing)
+      assertEquals(
+        context.getString(R.string.nanoflow_widget_recovery_confirm_title),
+        shadowOf(dialog).getTitle()?.toString(),
+      )
+
+      dialog.getButton(DialogInterface.BUTTON_NEGATIVE).performClick()
+      shadowOf(Looper.getMainLooper()).idle()
+      assertTrue(activity.isFinishing)
+      val ownerLogs = ShadowLog.getLogsForTag("NanoFlowWidget")
+      val ownerFailure = assertNotNull(
+        ownerLogs.lastOrNull { it.msg.contains("\"event\":\"widget_twa_launch_prepare_failed\"") },
+        "owner recovery failure must emit an explicit preparation failure event",
+      )
+      assertTrue(ownerFailure.msg.contains("\"failureBoundary\":\"owner-recovery-required\""))
+      assertTrue(
+        ownerLogs.none { it.msg.contains("\"event\":\"widget_twa_launch_started\"") },
+        "owner recovery failure must not start a bootstrap TWA launch",
+      )
     } finally {
       NanoflowTwaLauncherActivity.resetLaunchTestState()
     }
@@ -203,6 +290,291 @@ class NanoflowTwaLauncherActivityContractTest {
     assertTrue(retireIndex >= 0, "onNewIntent must retire the previous generation")
     assertTrue(launchIndex > retireIndex, "the previous generation must retire before relaunch")
   }
+
+  @Test
+  fun `ordinary workspace launch retains the default ABH TWA session`() {
+    val ordinaryUri = NanoflowBootstrapContract.buildLaunchUri(
+      entrySource = NanoFlowEntrySource.TWA,
+      launchIntent = NanoFlowLaunchIntent.OPEN_WORKSPACE,
+      bridgeContext = null,
+    )
+    val plan = resolveTwaLaunchPolicy(ordinaryUri)
+    assertEquals(TwaLaunchSessionPolicy.DEFAULT_WORKSPACE, plan.sessionPolicy)
+    assertEquals(null, plan.sessionId)
+
+    val telemetry = telemetryFieldsFor(ordinaryUri)
+    assertEquals("default-workspace", telemetry["twaSessionPolicy"])
+    assertEquals(false, telemetry["bootstrapSession"])
+    assertEquals(false, telemetry["bootstrapLaunch"])
+    assertEquals(false, telemetry["bootstrapTicketPresent"])
+
+    val createTwaLauncher = functionBody("override fun createTwaLauncher")
+    assertTrue(createTwaLauncher.contains("super.createTwaLauncher()"))
+    assertTrue(createTwaLauncher.contains("resolveTwaLaunchPolicy"))
+    assertTrue(createTwaLauncher.contains("policy.sessionId ?: return super.createTwaLauncher()"))
+  }
+
+  @Test
+  fun `bootstrap launch uses a fixed isolated TWA session distinct from the ABH default`() {
+    val launchUri = bootstrapLaunchUri()
+    val summary = NanoflowBootstrapContract.summarizeLaunchUri(launchUri)
+    assertTrue(summary.isBootstrap)
+    assertTrue(summary.hasBootstrapTicket)
+    assertTrue(summary.hasCacheBust)
+    assertTrue(summary.hasServiceWorkerBypass)
+    assertEquals(NanoflowBootstrapContract.PHASE_OWNER_CONTEXT, summary.bootstrapPhase)
+    assertEquals("/projects", summary.routePath)
+
+    val plan = resolveTwaLaunchPolicy(launchUri)
+    assertEquals(TwaLaunchSessionPolicy.ISOLATED_BOOTSTRAP, plan.sessionPolicy)
+    assertEquals(0x4E460002, BOOTSTRAP_TWA_SESSION_ID)
+    assertNotEquals(96375, BOOTSTRAP_TWA_SESSION_ID)
+    assertNotEquals(0x4E460001, BOOTSTRAP_TWA_SESSION_ID, "B2 must not reuse the B1 bootstrap session")
+    assertEquals(BOOTSTRAP_TWA_SESSION_ID, plan.sessionId)
+
+    val createTwaLauncher = functionBody("override fun createTwaLauncher")
+    assertTrue(createTwaLauncher.contains("TwaLauncher(this, null, sessionId"))
+    assertTrue(createTwaLauncher.contains("SharedPreferencesTokenStore(this)"))
+    assertTrue(source.contains("internal const val BOOTSTRAP_TWA_SESSION_ID"))
+  }
+
+  @Test
+  fun `bootstrap retry reuses the fixed isolated session without random allocation`() {
+    val firstLaunch = bootstrapLaunchUri()
+    val sameAttemptRetry = bootstrapLaunchUri()
+    val nextAttempt = bootstrapLaunchUri(
+      ticketId = "77777777-7777-4777-8777-777777777777",
+      nonce = "88888888-8888-4888-8888-888888888888",
+    )
+    assertNotEquals(firstLaunch, nextAttempt)
+
+    // Fixed reuse bounds Chrome tab creation. B2 uses a distinct session id so retries
+    // reuse the minimal bootstrap island instead of a B1 tab that loaded the full workspace.
+    listOf(firstLaunch, sameAttemptRetry, nextAttempt).forEach { uri ->
+      val plan = resolveTwaLaunchPolicy(uri)
+      assertEquals(TwaLaunchSessionPolicy.ISOLATED_BOOTSTRAP, plan.sessionPolicy)
+      assertEquals(BOOTSTRAP_TWA_SESSION_ID, plan.sessionId)
+    }
+
+    val createTwaLauncher = functionBody("override fun createTwaLauncher")
+    val policy = functionBody("internal fun resolveTwaLaunchPolicy")
+    assertTrue(createTwaLauncher.contains("resolveTwaLaunchPolicy(launchUri)"))
+    assertTrue(policy.contains("BOOTSTRAP_TWA_SESSION_ID"))
+    listOf("Random", "UUID", "nanoTime", "currentTimeMillis").forEach { forbidden ->
+      assertFalse(createTwaLauncher.contains(forbidden), "createTwaLauncher must not allocate a random session id")
+      assertFalse(policy.contains(forbidden), "retry policy must reuse one fixed bootstrap session id")
+    }
+  }
+
+  @Test
+  fun `lifecycle evaluates bootstrap session only after prepared URL and does not reuse cached launcher`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val bootstrapIntent = NanoflowTwaLauncherActivity.intentForWidget(
+      context,
+      342,
+      NanoFlowLaunchIntent.OPEN_WORKSPACE,
+    )
+    val ordinaryIntent = NanoflowTwaLauncherActivity.intentForWidget(
+      context,
+      343,
+      NanoFlowLaunchIntent.OPEN_WORKSPACE,
+    )
+    val bootstrapUri = bootstrapLaunchUri()
+    val ordinaryUri = NanoflowBootstrapContract.buildLaunchUri(
+      entrySource = NanoFlowEntrySource.TWA,
+      launchIntent = NanoFlowLaunchIntent.OPEN_WORKSPACE,
+      bridgeContext = null,
+    )
+    val preparationGate = CountDownLatch(1)
+    NanoflowTwaLauncherActivity.widgetLaunchUriBuilderForTest = { _, appWidgetId, _, _, _, _, _ ->
+      if (appWidgetId == 342) {
+        assertTrue(preparationGate.await(3, TimeUnit.SECONDS), "bootstrap preparation gate timed out")
+        bootstrapUri
+      } else {
+        ordinaryUri
+      }
+    }
+    try {
+      val controller = Robolectric.buildActivity(
+        NanoflowTwaLauncherActivity::class.java,
+        bootstrapIntent,
+      ).setup()
+      val activity = controller.get()
+
+      // super.onCreate() must not construct a default launcher while preparation is still pending.
+      assertTrue(readTwaLauncher(activity) == null)
+      assertTrue(readCachedLaunchUri(activity) == null)
+
+      preparationGate.countDown()
+      val bootstrapLauncher = awaitTwaLauncher(activity, previous = null, expectedSessionId = BOOTSTRAP_TWA_SESSION_ID)
+      assertNotEquals(96375, sessionIdOf(bootstrapLauncher))
+
+      // onNewIntent must evaluate the new prepared URL rather than retaining the prior launcher.
+      deliverNewIntent(activity, ordinaryIntent)
+      val workspaceLauncher = awaitTwaLauncher(
+        activity,
+        previous = bootstrapLauncher,
+        expectedSessionId = 96375,
+      )
+      assertNotEquals(workspaceLauncher, bootstrapLauncher)
+
+      deliverNewIntent(activity, bootstrapIntent)
+      val secondBootstrapLauncher = awaitTwaLauncher(
+        activity,
+        previous = workspaceLauncher,
+        expectedSessionId = BOOTSTRAP_TWA_SESSION_ID,
+      )
+      assertNotEquals(secondBootstrapLauncher, workspaceLauncher)
+
+      deliverNewIntent(activity, bootstrapIntent)
+      val retryLauncher = awaitTwaLauncher(
+        activity,
+        previous = secondBootstrapLauncher,
+        expectedSessionId = BOOTSTRAP_TWA_SESSION_ID,
+      )
+      assertEquals(BOOTSTRAP_TWA_SESSION_ID, sessionIdOf(retryLauncher))
+      controller.destroy()
+    } finally {
+      NanoflowTwaLauncherActivity.resetLaunchTestState()
+    }
+  }
+
+  @Test
+  fun `launcher telemetry records session policy and URL classifications without URL or ticket values`() {
+    val launchUri = bootstrapLaunchUri()
+    val telemetry = telemetryFieldsFor(launchUri)
+    assertEquals("isolated-bootstrap", telemetry["twaSessionPolicy"])
+    assertEquals(true, telemetry["bootstrapSession"])
+    assertEquals(true, telemetry["bootstrapLaunch"])
+    assertEquals(true, telemetry["bootstrapTicketPresent"])
+    assertEquals(true, telemetry["cacheBustPresent"])
+    assertEquals(true, telemetry["serviceWorkerBypassPresent"])
+    assertEquals(NanoflowBootstrapContract.PHASE_OWNER_CONTEXT, telemetry["bootstrapPhase"])
+    assertEquals("/projects", telemetry["launchPath"])
+
+    val serialized = telemetry.toString()
+    listOf(
+      syntheticBootstrapTicket,
+      syntheticBootstrapNonce,
+      "55555555-5555-4555-8555-555555555555",
+      "66666666-6666-4666-8666-666666666666",
+      "synthetic-device-secret",
+      "synthetic-push-token",
+      launchUri.toString(),
+      "widgetBootstrapTicket",
+      "widgetBootstrapNonce",
+      "widgetBootstrapReturnUri",
+      "ngsw-bypass",
+      "ts=",
+      "https://",
+    ).forEach { forbidden ->
+      assertFalse(serialized.contains(forbidden), "telemetry must not serialize URL or credential material: $forbidden")
+    }
+
+    val wired = functionBody("private fun buildLaunchTelemetryFields")
+    assertTrue(wired.contains("buildTwaLaunchTelemetryFields("))
+    val body = functionBody("internal fun buildTwaLaunchTelemetryFields")
+    listOf(
+      "twaSessionPolicy",
+      "bootstrapSession",
+      "bootstrapLaunch",
+      "bootstrapTicketPresent",
+      "cacheBustPresent",
+      "serviceWorkerBypassPresent",
+      "bootstrapPhase",
+    ).forEach { field ->
+      assertTrue(body.contains("\"$field\""), "telemetry must expose safe classification field $field")
+    }
+    listOf(
+      "launchUrl.toString",
+      "launchUrl.encodedQuery",
+      "launchUrl.fragment",
+      "widgetBootstrapTicket",
+      "widgetBootstrapNonce",
+      "widgetBootstrapReturnUri",
+    ).forEach { forbidden ->
+      assertFalse(body.contains(forbidden), "telemetry must not serialize URL or credential material: $forbidden")
+    }
+  }
+
+  private fun deliverNewIntent(activity: NanoflowTwaLauncherActivity, intent: Intent) {
+    val method = NanoflowTwaLauncherActivity::class.java.getDeclaredMethod(
+      "onNewIntent",
+      Intent::class.java,
+    )
+    method.isAccessible = true
+    method.invoke(activity, intent)
+  }
+  private fun readCachedLaunchUri(activity: NanoflowTwaLauncherActivity): Uri? {
+    val field = NanoflowTwaLauncherActivity::class.java.getDeclaredField("cachedLaunchUri")
+    field.isAccessible = true
+    return field.get(activity) as Uri?
+  }
+
+  // Pinned ABH 2.5.0 keeps the last launcher in this field; the lifecycle test verifies the actual constructed session id.
+  private fun readTwaLauncher(activity: NanoflowTwaLauncherActivity): TwaLauncher? {
+    val field = LauncherActivity::class.java.getDeclaredField("mTwaLauncher")
+    field.isAccessible = true
+    return field.get(activity) as TwaLauncher?
+  }
+
+  private fun awaitTwaLauncher(
+    activity: NanoflowTwaLauncherActivity,
+    previous: TwaLauncher?,
+    expectedSessionId: Int,
+  ): TwaLauncher {
+    val deadlineNanos = System.nanoTime() + 3_000_000_000L
+    while (System.nanoTime() < deadlineNanos) {
+      shadowOf(Looper.getMainLooper()).idle()
+      val current = readTwaLauncher(activity)
+      if (current != null && current !== previous && sessionIdOf(current) == expectedSessionId) {
+        return current
+      }
+      Thread.sleep(10)
+    }
+    val currentSessionId = readTwaLauncher(activity)?.let(::sessionIdOf)
+    error("Timed out waiting for TWA launcher session $expectedSessionId (current=$currentSessionId)")
+  }
+
+  private fun sessionIdOf(launcher: TwaLauncher): Int {
+    val field = TwaLauncher::class.java.getDeclaredField("mSessionId")
+    field.isAccessible = true
+    return field.getInt(launcher)
+  }
+  private fun bootstrapLaunchUri(
+    ticketId: String = "55555555-5555-4555-8555-555555555555",
+    nonce: String = syntheticBootstrapNonce,
+  ): Uri = NanoflowBootstrapContract.buildLaunchUri(
+    entrySource = NanoFlowEntrySource.WIDGET,
+    launchIntent = NanoFlowLaunchIntent.OPEN_WORKSPACE,
+    bridgeContext = WidgetBridgeContext(
+      installationId = "11111111-1111-4111-8111-111111111111",
+      deviceId = "22222222-2222-4222-8222-222222222222",
+      deviceSecret = "synthetic-device-secret",
+      clientVersion = "android-widget/test",
+      instanceId = "33333333-3333-4333-8333-333333333333",
+      hostInstanceId = "342",
+      bootstrapNonce = nonce,
+      sizeBucket = "2x2",
+      pendingPushToken = "synthetic-push-token",
+      bootstrapPhase = NanoflowBootstrapContract.PHASE_OWNER_CONTEXT,
+      originOwnerUserId = "66666666-6666-4666-8666-666666666666",
+      bootstrapTicket = syntheticBootstrapTicket,
+      bootstrapTicketId = ticketId,
+    ),
+    routeUrl = null,
+    gateEntryId = null,
+  )
+
+  private fun telemetryFieldsFor(launchUri: Uri): Map<String, Any?> =
+    buildTwaLaunchTelemetryFields(
+      launchUrl = launchUri,
+      appWidgetId = 342,
+      entrySource = NanoFlowEntrySource.WIDGET,
+      launchIntent = NanoFlowLaunchIntent.OPEN_WORKSPACE,
+      providerPackage = "com.android.chrome",
+      providerLaunchMode = "trusted-web-activity",
+    )
 
   private fun functionBody(signature: String): String {
     val signatureIndex = source.indexOf(signature)

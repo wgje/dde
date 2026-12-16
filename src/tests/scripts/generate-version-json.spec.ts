@@ -411,9 +411,11 @@ describe('generate-version-json git provenance', () => {
     const fixture = makeFixture();
     const validateScript = path.join(fixture.root, 'scripts', 'validate-env.cjs');
     const validateLib = path.join(fixture.root, 'scripts', 'lib', 'supabase-browser-key-safety.cjs');
+    const validateResolver = path.join(fixture.root, 'scripts', 'lib', 'cloudflare-origin-gate-env.cjs');
     fs.mkdirSync(path.dirname(validateLib), { recursive: true });
     fs.copyFileSync(path.join(repoRoot, 'scripts', 'validate-env.cjs'), validateScript);
     fs.copyFileSync(path.join(repoRoot, 'scripts', 'lib', 'supabase-browser-key-safety.cjs'), validateLib);
+    fs.copyFileSync(path.join(repoRoot, 'scripts', 'lib', 'cloudflare-origin-gate-env.cjs'), validateResolver);
     const result = spawnSync(process.execPath, [
       validateScript,
       '--production',

@@ -1,4 +1,4 @@
-import { resolveStartupEntryIntent } from './startup-entry-intent';
+import { isTrustedAndroidWidgetBootstrapRoute } from './startup-route-params';
 
 const WORKER_BYPASS_PARAM = 'ngsw-bypass';
 
@@ -32,8 +32,7 @@ export function consumeWidgetBootstrapWorkerBypass(
     if (!location || !history || !location.href) return false;
     const url = new URL(location.href);
     if (!url.searchParams.has(WORKER_BYPASS_PARAM)) return false;
-    const intent = resolveStartupEntryIntent(location.href);
-    if (intent?.androidWidgetBootstrap !== true) return false;
+    if (!isTrustedAndroidWidgetBootstrapRoute(location.href)) return false;
     url.searchParams.delete(WORKER_BYPASS_PARAM);
     history.replaceState(history.state, '', url.href);
     return true;

@@ -3,6 +3,9 @@ import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { GateService } from '../../../../../services/gate.service';
+import { AuthService } from '../../../../../services/auth.service';
+import { DynamicModalService } from '../../../../../services/dynamic-modal.service';
+import { ModalService } from '../../../../../services/modal.service';
 import { FullRecoveryDownloadService } from '../../../../../services/full-recovery-download.service';
 import { StrataService } from '../../../../../services/strata.service';
 import { StrataLayer } from '../../../../../models/focus';
@@ -53,6 +56,14 @@ describe('GateOverlayComponent', () => {
     layers,
   };
 
+  const sessionExpired = signal(false);
+  const currentUserId = signal<string | null>('user-1');
+  const mockAuthService = { sessionExpired, currentUserId };
+  const stackDepth = signal(0);
+  const mockDynamicModal = { stackDepth };
+  const modalServiceDepth = signal(0);
+  const mockModalService = { show: vi.fn(), stackDepth: modalServiceDepth };
+
   beforeEach(async () => {
     vi.clearAllMocks();
     recoveryExporting.set(false);
@@ -70,6 +81,10 @@ describe('GateOverlayComponent', () => {
     progress.set({ current: 1, total: 3 });
     showCompletion.set(false);
     isActive.set(true);
+    sessionExpired.set(false);
+    currentUserId.set('user-1');
+    stackDepth.set(0);
+    modalServiceDepth.set(0);
 
     await TestBed.configureTestingModule({
       imports: [GateOverlayComponent],
@@ -77,6 +92,9 @@ describe('GateOverlayComponent', () => {
         { provide: GateService, useValue: mockGateService },
         { provide: StrataService, useValue: mockStrataService },
         { provide: FullRecoveryDownloadService, useValue: mockRecoveryDownload },
+        { provide: AuthService, useValue: mockAuthService },
+        { provide: DynamicModalService, useValue: mockDynamicModal },
+        { provide: ModalService, useValue: mockModalService },
       ],
     })
       .overrideComponent(GateOverlayComponent, {
@@ -143,4 +161,54 @@ describe('GateOverlayComponent', () => {
 
     expect(fixture.nativeElement.textContent).toContain('沉积完成');
   });
+
+  it('shows the login entry only when the session is missing or expired', () => {
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('[data-testid="gate-login-entry"]')).toBeNull();
+
+    sessionExpired.set(true);
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('[data-testid="gate-login-entry"]')).not.toBeNull();
+
+    sessionExpired.set(false);
+    currentUserId.set(null);
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('[data-testid="gate-login-entry"]')).not.toBeNull();
+  });
+
+  it('opens the existing login flow without touching gate state', () => {
+    sessionExpired.set(true);
+    fixture.detectChanges();
+    (fixture.nativeElement.querySelector('[data-testid="gate-login-entry"]') as HTMLButtonElement).click();
+
+    expect(mockModalService.show).toHaveBeenCalledWith('login');
+    expect(mockGateService.markAsRead).not.toHaveBeenCalled();
+    expect(mockGateService.markAsCompleted).not.toHaveBeenCalled();
+  });
+
+  it('blocks Gate shortcuts while any modal is open or the event is already handled', () => {
+    const component = fixture.componentInstance;
+    const keyEvent = (defaultPrevented = false) => ({
+      key: '1',
+      target: document.body,
+      defaultPrevented,
+      preventDefault: vi.fn(),
+    }) as unknown as KeyboardEvent;
+    stackDepth.set(1);
+    component.handleKeydown(keyEvent());
+    expect(mockGateService.markAsRead).not.toHaveBeenCalled();
+
+    stackDepth.set(0);
+    modalServiceDepth.set(1);
+    component.handleKeydown(keyEvent());
+    expect(mockGateService.markAsRead).not.toHaveBeenCalled();
+
+    modalServiceDepth.set(0);
+    component.handleKeydown(keyEvent(true));
+    expect(mockGateService.markAsRead).not.toHaveBeenCalled();
+
+    component.handleKeydown(keyEvent());
+    expect(mockGateService.markAsRead).toHaveBeenCalledTimes(1);
+  });
+
 });

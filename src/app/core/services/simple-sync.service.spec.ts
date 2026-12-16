@@ -231,6 +231,7 @@ describe('SimpleSyncService', () => {
     
     mockToast = {
       error: vi.fn(),
+      info: vi.fn(),
       success: vi.fn(),
       warning: vi.fn()
     };
@@ -779,6 +780,77 @@ describe('SimpleSyncService', () => {
       undefined,
       operationId,
     );
+  });
+
+  it('clearOfflineCache 等待 RetryQueue.clear 完成后才归零待同步计数', async () => {
+    let resolveClear!: () => void;
+    mockRetryQueueService.clear.mockImplementationOnce(() => new Promise<void>((resolve) => {
+      resolveClear = resolve;
+    }));
+    (service as unknown as { syncStateService: SyncStateService }).syncStateService.update({ pendingCount: 2 });
+
+    const clearPromise = service.clearOfflineCache();
+
+    expect(mockProjectData.clearOfflineSnapshot).not.toHaveBeenCalled();
+    expect(mockRetryQueueService.clear).toHaveBeenCalledTimes(1);
+    expect(service.syncState().pendingCount).toBe(2);
+
+    resolveClear();
+    await clearPromise;
+
+    expect(mockProjectData.clearOfflineSnapshot).toHaveBeenCalledTimes(1);
+    expect(service.syncState().pendingCount).toBe(0);
+    expect(mockLoggerCategory.info).toHaveBeenCalledWith('离线缓存已清除');
+  });
+
+  it('clearRetryQueue 等待 RetryQueue.clear 完成后才更新状态与提示', async () => {
+    let resolveClear!: () => void;
+    mockRetryQueueService.queue = [{ id: 'retry-1' } as RetryQueueItem];
+    mockRetryQueueService.clear.mockImplementationOnce(() => new Promise<void>((resolve) => {
+      resolveClear = () => {
+        mockRetryQueueService.queue = [];
+        resolve();
+      };
+    }));
+    (service as unknown as { syncStateService: SyncStateService }).syncStateService.update({ pendingCount: 1 });
+
+    const clearPromise = service.clearRetryQueue();
+
+    expect(mockRetryQueueService.clear).toHaveBeenCalledTimes(1);
+    expect(service.syncState().pendingCount).toBe(1);
+    expect(mockToast.info).not.toHaveBeenCalled();
+
+    resolveClear();
+    await clearPromise;
+
+    expect(service.syncState().pendingCount).toBe(0);
+    expect(mockLoggerCategory.info).toHaveBeenCalledWith('已清理 1 个重试项');
+    expect(mockToast.info).toHaveBeenCalledWith('已清理 1 个待同步项');
+  });
+
+  it('clearOfflineCache 在 RetryQueue.clear 失败时拒绝且不报告成功', async () => {
+    const failure = new Error('retry queue clear persistence failed');
+    mockRetryQueueService.clear.mockRejectedValueOnce(failure);
+    (service as unknown as { syncStateService: SyncStateService }).syncStateService.update({ pendingCount: 2 });
+
+    await expect(service.clearOfflineCache()).rejects.toBe(failure);
+
+    expect(mockProjectData.clearOfflineSnapshot).not.toHaveBeenCalled();
+    expect(service.syncState().pendingCount).toBe(2);
+    expect(mockLoggerCategory.info).not.toHaveBeenCalledWith('离线缓存已清除');
+  });
+
+  it('clearRetryQueue 在 RetryQueue.clear 失败时拒绝且不更新状态或提示', async () => {
+    const failure = new Error('retry queue clear persistence failed');
+    mockRetryQueueService.queue = [{ id: 'retry-1' } as RetryQueueItem];
+    mockRetryQueueService.clear.mockRejectedValueOnce(failure);
+    (service as unknown as { syncStateService: SyncStateService }).syncStateService.update({ pendingCount: 1 });
+
+    await expect(service.clearRetryQueue()).rejects.toBe(failure);
+
+    expect(service.syncState().pendingCount).toBe(1);
+    expect(mockLoggerCategory.info).not.toHaveBeenCalledWith(expect.stringContaining('已清理'));
+    expect(mockToast.info).not.toHaveBeenCalled();
   });
 
   registerSimpleSyncSuiteSpecs({

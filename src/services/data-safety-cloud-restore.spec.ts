@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Connection, Project, Task } from '../models';
+import { createDerivedSyncOperationId, isSyncOperationId } from '../utils/sync-operation-id';
 import {
   buildDataSafetyExportPackage,
   type DataSafetyExportPackage,
@@ -126,6 +127,17 @@ function makePackageWithTasks(tasks: DataSafetyExportPackage['localData']['tasks
   });
 }
 
+function expectedRestoreOperationId(
+  pkg: DataSafetyExportPackage,
+  entityType: 'project' | 'task' | 'connection',
+  entityId: string,
+): string {
+  return createDerivedSyncOperationId(
+    pkg.integrity.checksum,
+    `data-safety-restore:${entityType}:${entityId}`,
+  );
+}
+
 function createAdapter(results: SyncRpcResult[] = []): DataSafetyCloudRestoreRpcAdapter & { calls: RpcCall[] } {
   const calls: RpcCall[] = [];
   let index = 0;
@@ -174,7 +186,6 @@ describe('data safety cloud restore', () => {
 
     const result = await restoreDataSafetyPackageToCloud(pkg, adapter, { ownerUserId: 'user-1' });
 
-    const hash = pkg.integrity.checksum.slice(0, 16);
     expect(result.success).toBe(true);
     expect(result.dryRun).toBe(true);
     expect(adapter.calls).toEqual([]);
@@ -184,10 +195,11 @@ describe('data safety cloud restore', () => {
       'connection:connection-1',
     ]);
     expect(result.plan.steps.map(step => step.operationId)).toEqual([
-      `data-safety-restore:${hash}:project:project-1`,
-      `data-safety-restore:${hash}:task:task-1`,
-      `data-safety-restore:${hash}:connection:connection-1`,
+      expectedRestoreOperationId(pkg, 'project', 'project-1'),
+      expectedRestoreOperationId(pkg, 'task', 'task-1'),
+      expectedRestoreOperationId(pkg, 'connection', 'connection-1'),
     ]);
+    expect(result.plan.steps.every(step => isSyncOperationId(step.operationId))).toBe(true);
     expect(result.plan.summary).toMatchObject({
       total: 3,
       planned: 3,
@@ -195,6 +207,27 @@ describe('data safety cloud restore', () => {
       blocked: 0,
       failed: 0,
     });
+  });
+
+  it('derives stable UUID operation ids scoped by package checksum and entity identity', async () => {
+    const pkg = makePackage();
+    const first = await restoreDataSafetyPackageToCloud(pkg, createAdapter(), { ownerUserId: 'user-1' });
+    const retry = await restoreDataSafetyPackageToCloud(pkg, createAdapter(), { ownerUserId: 'user-1' });
+    const changedPackage = makePackageWithTasks(
+      pkg.localData.tasks.map(task => ({ ...task, content: 'changed content' })),
+    );
+    const changed = await restoreDataSafetyPackageToCloud(
+      changedPackage,
+      createAdapter(),
+      { ownerUserId: 'user-1' },
+    );
+    const operationIds = first.plan.steps.map(step => step.operationId);
+
+    expect(operationIds.every(isSyncOperationId)).toBe(true);
+    expect(retry.plan.steps.map(step => step.operationId)).toEqual(operationIds);
+    expect(new Set(operationIds).size).toBe(operationIds.length);
+    expect(changedPackage.integrity.checksum).not.toBe(pkg.integrity.checksum);
+    expect(changed.plan.steps[0].operationId).not.toBe(operationIds[0]);
   });
 
   it('rejects invalid packages before any cloud RPC', async () => {
@@ -249,20 +282,19 @@ describe('data safety cloud restore', () => {
       dryRun: false,
     });
 
-    const hash = pkg.integrity.checksum.slice(0, 16);
     expect(result.success).toBe(true);
     expect(result.dryRun).toBe(false);
     expect(adapter.calls).toEqual([
       {
         method: 'upsertProject',
-        operationId: `data-safety-restore:${hash}:project:project-1`,
+        operationId: expectedRestoreOperationId(pkg, 'project', 'project-1'),
         id: 'project-1',
         ownerId: 'user-1',
         baseUpdatedAt: '2026-06-16T00:00:00.000Z',
       },
       {
         method: 'upsertTask',
-        operationId: `data-safety-restore:${hash}:task:task-1`,
+        operationId: expectedRestoreOperationId(pkg, 'task', 'task-1'),
         id: 'task-1',
         projectId: 'project-1',
         content: 'keep content',
@@ -270,7 +302,7 @@ describe('data safety cloud restore', () => {
       },
       {
         method: 'upsertConnection',
-        operationId: `data-safety-restore:${hash}:connection:connection-1`,
+        operationId: expectedRestoreOperationId(pkg, 'connection', 'connection-1'),
         id: 'connection-1',
         projectId: 'project-1',
         baseUpdatedAt: '2026-06-16T00:02:00.000Z',

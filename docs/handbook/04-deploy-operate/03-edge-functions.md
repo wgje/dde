@@ -276,12 +276,23 @@ node scripts/supabase-cli.cjs secrets set CLEANUP_ATTACHMENTS_SECRET=...
 - `BINDING_MISMATCH`
 - `TOKEN_EXPIRED`
 - `INSTANCE_BINDING_MISMATCH`
+- `SUMMARY_TOUCH_FAILED`
 - `RATE_LIMITED`
 - `push-token-missing`
 - `summary-version-regressed`
 - `dock-count-drift`
 
 如果 `trustState !== verified`，函数还会记 `widget_untrusted_render` 事件。这个比“前端看起来似乎还能用”更值得信。
+
+#### 绑定收尾的原子化（2026-12-16）
+
+`widget-summary` 在返回摘要前必须先确认设备与实例绑定仍然有效。发布调用 `finalize_widget_summary_binding` 的函数版本时，先应用 `supabase/migrations/20261216010000_widget_summary_binding_finalize.sql`；该迁移创建仅 `service_role` 可执行的 RPC，并在同一事务内按 device → instance 锁序重新核对 owner、平台、安装标识、token/secret hash、binding generation、撤销状态与过期时间，然后同时更新两行，或在任一侧不匹配时不产生部分写入。
+
+部署后的验收应区分：
+
+- `401 BINDING_MISMATCH`：设备绑定已在请求期间被撤销、轮换、过期或发生其他变化；让 widget 重新注册，不要手改 `binding_generation`、`token_hash` 或 `secret_hash`。
+- `401 INSTANCE_BINDING_MISMATCH`：目标实例已卸载或与当前设备/宿主实例绑定不一致；先核对重新注册与卸载回执，不要通过改库强行恢复。
+- `503 SUMMARY_TOUCH_FAILED`：原子 RPC 未执行成功或返回无效状态；先确认上述 migration 已应用、函数版本与数据库 RPC 匹配，再重试刷新。
 
 ### `widget-notify`
 
@@ -560,6 +571,11 @@ widget 共用 `logWidgetEvent()`，日志前缀是：
 - 收到该字段时，其内容不是当前用户数据，不能出现在面向用户的查询结果里。
 
 字段形状与恢复语义见 `docs/context7/contracts/legacy-retry-device-evidence.md`。
+
+备份共享类型同时接受可选的 `retryQueueMemoryEvidence` 和 `retryQueueCoverage`。前者只保留当前账号可证明归属的内存原始证据，后者记录磁盘与内存读取的覆盖情况；未知或读取失败不能解释为队列为空。
+
+这两个字段不改变 Edge 的执行行为，不需要新增数据库列或环境变量。恢复与重放仍只读取经过校验的 `retryQueue`，不得把内存证据合并进可执行队列。完整恢复材料缺少必要证据时会受阻，应先下载原始证据包核对，不能靠清空浏览器数据或重新提交请求绕过。旧备份没有这两个字段时，不能宣称其覆盖了内存中的待处理操作。
+
 ## 下一步
 
 - Supabase 主体运维：[Supabase 运维](02-supabase-operations.md)。

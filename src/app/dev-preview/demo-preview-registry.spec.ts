@@ -21,11 +21,23 @@ describe('direct development preview registry', () => {
     expect(resolveDemoPreviewScenario('dock', 'mobile-focus-open')).toBeDefined();
     expect(resolveDemoPreviewScenario('dock', 'mobile-focus-preview')).toBeDefined();
   });
+  it('includes before and result views for dual-source RetryQueue evidence hold', () => {
+    expect(resolveDemoPreviewScenario('settings', 'retry-hold-preview')).toBeDefined();
+    expect(resolveDemoPreviewScenario('settings', 'retry-hold-done')).toBeDefined();
+    expect(resolveDemoPreviewScenario('settings', 'retry-hold-saved-before')).toBeDefined();
+    expect(resolveDemoPreviewScenario('settings', 'retry-hold-saved-result')).toBeDefined();
+  });
+  it('includes before and result views for the minimal widget bootstrap entry', () => {
+    expect(resolveDemoPreviewScenario('widget-bootstrap', 'session-pending')).toBeDefined();
+    expect(resolveDemoPreviewScenario('widget-bootstrap', 'callback-pending')).toBeDefined();
+    expect(resolveDemoPreviewScenario('widget-bootstrap', 'callback-dismissed')).toBeDefined();
+  });
   it('includes light before, retained result and dark conflict views', () => {
     expect(resolveDemoPreviewScenario('dashboard', 'conflicts-design')).toBeDefined();
     expect(resolveDemoPreviewScenario('dashboard', 'conflicts-design-result')).toBeDefined();
     expect(resolveDemoPreviewScenario('dashboard', 'conflicts-design-dark')).toBeDefined();
-  });  it('includes before and result views for interactive changes', () => {
+  });
+  it('includes before and result views for interactive changes', () => {
     expect(resolveDemoPreviewScenario('dashboard', 'decision-pending')).toBeDefined();
     expect(resolveDemoPreviewScenario('dashboard', 'decision-ready')).toBeDefined();
     expect(resolveDemoPreviewScenario('dock', 'create')).toBeDefined();

@@ -62,7 +62,8 @@ describe('DemoDashboardPreviewComponent', () => {
 
   it.each([
     'safety-export-safe', 'safety-export-identity', 'safety-export-failure', 'safety-export-evidence-failure',
-    'safety-export-identity-result', 'safety-export-failure-result', 'safety-export-evidence-failure-result',
+    'safety-export-retry-inspect', 'safety-export-identity-result', 'safety-export-failure-result',
+    'safety-export-evidence-failure-result', 'safety-export-retry-inspect-result',
   ])(
     'mounts the real export panel in %s without creating a download on page load', async state => {
       const createObjectURL = vi.fn(() => 'blob:preview');
@@ -87,6 +88,7 @@ describe('DemoDashboardPreviewComponent', () => {
     ['safety-export-identity-result', '原始证据已导出；不可直接恢复'],
     ['safety-export-failure-result', '完整恢复包导出失败'],
     ['safety-export-evidence-failure-result', '完整恢复包导出失败'],
+    ['safety-export-retry-inspect-result', '原始证据已导出（读取不完整）'],
   ] as const)('%s renders the outcome on open and performs no export', async (state, expected) => {
     const createObjectURL = vi.fn(() => 'blob:preview');
     vi.stubGlobal('URL', { createObjectURL, revokeObjectURL: vi.fn() });
@@ -110,10 +112,11 @@ describe('DemoDashboardPreviewComponent', () => {
   it.each([
     ['safety-export-safe', 1, '完整恢复包已导出'],
     ['safety-export-identity', 1, '原始证据已导出；不可直接恢复'],
+    ['safety-export-retry-inspect', 1, '原始证据已导出（读取不完整）'],
     ['safety-export-failure', 0, '完整恢复包导出失败'],
     ['safety-export-evidence-failure', 0, '完整恢复包导出失败'],
   ] as const)('%s runs the real export button and reports %s', async (state, downloads, expected) => {
-    const createObjectURL = vi.fn(() => 'blob:preview');
+    const createObjectURL = vi.fn((_blob: Blob) => 'blob:preview');
     vi.stubGlobal('URL', { createObjectURL, revokeObjectURL: vi.fn() });
     const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
     try {
@@ -125,6 +128,10 @@ describe('DemoDashboardPreviewComponent', () => {
       await settleExport(); fixture.detectChanges();
       expect(click).toHaveBeenCalledTimes(downloads);
       expect(fixture.componentInstance.memory.message()).toContain(expected);
+      if (state === 'safety-export-retry-inspect') {
+        const downloaded = createObjectURL.mock.calls[0]?.[0] as Blob;
+        expect(await downloaded.text()).toContain('"restorable": false');
+      }
       if (downloads === 0) expect(fixture.componentInstance.memory.message()).not.toContain('已导出');
       fixture.destroy();
     } finally { vi.unstubAllGlobals(); }
@@ -232,6 +239,7 @@ describe('DemoDashboardPreviewComponent', () => {
     const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
     const fixture = await render('conflicts-strict-v1-blocked');
     try {
+      const originalConflicts = structuredClone(await fixture.componentInstance.memory.getAllConflicts());
       const button = fixture.nativeElement.querySelector('[data-testid="conflict-merge-blocked-export"]') as HTMLButtonElement;
       expect(button).toBeTruthy();
       button.click();
@@ -263,6 +271,10 @@ describe('DemoDashboardPreviewComponent', () => {
       expect(integrity.canonicalization).toBe('json-stable-key-sort-v1-utf16');
       expect(integrity.canonicalization).not.toBe('json-stable-key-sort-v1');
       expect(integrity.canonicalByteLength).toBeGreaterThan(0);
+      // Exporting evidence is not conflict settlement: both sources remain inspectable.
+      expect(await fixture.componentInstance.memory.getAllConflicts()).toEqual(originalConflicts);
+      expect(fixture.componentInstance.memory.conflictCount()).toBe(1);
+      expect(fixture.nativeElement.querySelector('[data-testid="conflict-merge-blocked"]')).toBeTruthy();
     } finally {
       click.mockRestore();
       vi.unstubAllGlobals();

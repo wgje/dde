@@ -1,9 +1,9 @@
-import { inject } from '@angular/core';
+import { inject, signal } from '@angular/core';
 import { ConflictStorageService } from '../../../../services/conflict-storage.service';
 import { capturePermanentRetryConflict } from './retry-queue-conflict-capture';
 import { AUTH_CONFIG } from '../../../../config/auth.config';
 import type { BlackBoxEntry } from '../../../../models';
-import { canonicalizePersistedValue } from '../../../../services/action-queue-identity.helpers';
+import { buildMutationFingerprint, buildStrictJsonMirrorSignature } from './retry-queue-fingerprint';
 import {
   exportLegacyRetryReviewDeviceEvidenceJson,
   extractLegacyRetryReviewFromPackage,
@@ -35,8 +35,19 @@ import {
   type RetryQueueItem,
 } from './retry-queue.types';
 import { RetryQueueCapacityLayer } from './retry-queue-capacity.service';
+import {
+  createEmptyLegacyRetryReviewProjection,
+  projectLegacyRetryReview,
+  type LegacyRetryReviewArchiveRead,
+  type LegacyRetryReviewProjection,
+  type LegacyRetryReviewStorageRead,
+} from './retry-queue-legacy-review-projection';
 
 export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLayer {
+  readonly legacyReviewProjection = signal<LegacyRetryReviewProjection>(
+    createEmptyLegacyRetryReviewProjection(),
+  );
+  private legacyReviewProjectionOwnerUserId: string | null = null;
   private readonly conflictStorage = inject(ConflictStorageService, { optional: true });
   private readonly conflictCenterCaptured = new WeakSet<RetryQueueItem>();
 
@@ -82,30 +93,30 @@ export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLaye
   }
 
   refreshLegacyReviewCount(): void {
-    const ownerUserId = this.getCurrentOwnerUserId();
-    if (typeof localStorage === 'undefined') {
-      this.legacyReviewCount.set(0);
-      return;
-    }
+    this.applyLegacyReviewProjection(this.getCurrentOwnerUserId());
+  }
 
-    const read = this.readOwnerLegacyReviewRecords(ownerUserId);
-    if (!read.ok) {
-      this.legacyReviewCount.set(0);
-      return;
-    }
+  /** Return the same count/list projection used by the status signal. */
+  getLegacyReviewProjection(): LegacyRetryReviewProjection {
+    return this.applyLegacyReviewProjection(this.getCurrentOwnerUserId());
+  }
 
-    const archived = this.readLegacyReviewArchivedDigests(ownerUserId);
-    let active = 0;
-    for (const record of read.records) {
-      if (!record || typeof record !== 'object' || !record.item) {
-        active += 1;
-        continue;
-      }
-      const digest = this.computeLegacyReviewDigest(record);
-      if (digest && archived.has(digest)) continue;
-      active += 1;
+  private applyLegacyReviewProjection(ownerUserId: string): LegacyRetryReviewProjection {
+    const projection = projectLegacyRetryReview({
+      ownerUserId,
+      recordsRead: this.readOwnerLegacyReviewStorage(ownerUserId),
+      archiveRead: this.readLegacyReviewArchivedDigests(ownerUserId),
+      computeEvidenceDigest: record => this.computeLegacyReviewDigest(record),
+    });
+    if (projection.count !== null) {
+      this.legacyReviewCount.set(projection.count);
+    } else if (this.legacyReviewProjectionOwnerUserId !== ownerUserId) {
+      // Do not carry another owner's last confirmed count across an owner switch.
+      this.legacyReviewCount.set(0);
     }
-    this.legacyReviewCount.set(active);
+    this.legacyReviewProjectionOwnerUserId = ownerUserId;
+    this.legacyReviewProjection.set(projection);
+    return projection;
   }
   getLegacyReviewItems(): LegacyRetryReviewItem[] {
     if (typeof localStorage === 'undefined') {
@@ -131,19 +142,12 @@ export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLaye
    */
   async getLegacyReviewEntries(): Promise<LegacyRetryReviewEntry[]> {
     const ownerUserId = this.getCurrentOwnerUserId();
-    const read = this.readOwnerLegacyReviewRecords(ownerUserId);
-    if (!read.ok) return [];
-
-    const archived = this.readLegacyReviewArchivedDigests(ownerUserId);
-    const entries: LegacyRetryReviewEntry[] = [];
-    for (const record of read.records) {
-      if (!record || typeof record !== 'object' || !record.item) continue;
-      const evidenceDigest = this.computeLegacyReviewDigest(record);
-      if (this.getCurrentOwnerUserId() !== ownerUserId) return [];
-      if (evidenceDigest && archived.has(evidenceDigest)) continue;
-      entries.push({ ...record, evidenceDigest });
+    const projection = this.applyLegacyReviewProjection(ownerUserId);
+    if (this.getCurrentOwnerUserId() !== ownerUserId) return [];
+    if (projection.status === 'malformed' || projection.status === 'unavailable') {
+      throw new Error(projection.errors[0] ?? `legacy retry review projection ${projection.status}`);
     }
-    return entries;
+    return projection.entries;
   }
 
   /** 最近一次登记成功、尚未被裁剪的导出许可。 */
@@ -673,21 +677,16 @@ export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLaye
     return this.quarantineLegacyRetryItem(item, reason, !this.conflictCenterCaptured.has(item));
   }
 
-  private legacyReviewEvidenceFingerprint(item: RetryQueueItem): string {
-    const { retryCount: _retryCount, ...evidence } = item;
-    const keys = new Set<string>();
-    const pending: unknown[] = [evidence];
-    const visited = new WeakSet<object>();
-    while (pending.length > 0) {
-      const value = pending.pop();
-      if (value && typeof value === 'object' && !visited.has(value)) {
-        visited.add(value);
-        for (const [key, entry] of Object.entries(value)) { keys.add(key); pending.push(entry); }
-      }
-    }
-    return JSON.stringify(evidence, [...keys].sort());
-  }
+
   protected quarantineLegacyRetryItem(item: RetryQueueItem, reason: string, notify = true): boolean {
+    const expectedFingerprint = buildMutationFingerprint(item);
+    if (expectedFingerprint === null) {
+      this.logger.warn('保存 legacy retry 隔离记录失败：载荷无法通过无损 JSON 镜像校验', {
+        itemId: item.id,
+        reason,
+      });
+      return false;
+    }
     const ownerUserId = this.resolveLegacyReviewOwnerUserId(item);
     const record: LegacyRetryReviewItem = {
       item: { ...item },
@@ -712,8 +711,12 @@ export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLaye
       const previous = records.find(entry => entry.item.id === item.id);
       if (previous) {
         const versions = [previous, ...(previous.retainedVersions ?? [])];
-        const fingerprint = this.legacyReviewEvidenceFingerprint(item);
-        if (versions.some(version => this.legacyReviewEvidenceFingerprint(version.item) === fingerprint && version.reason === reason)) {
+        const strictFingerprint = buildMutationFingerprint(item);
+        // A payload the strict serializer cannot prove is never treated as identical:
+        // keep it as a retained version instead of silently swallowing it.
+        if (strictFingerprint !== null
+          && versions.some(version => version.reason === reason
+            && buildMutationFingerprint(version.item) === strictFingerprint)) {
           this.refreshLegacyReviewCount();
           const currentOwner = this.getCurrentOwnerUserId();
           if (this.isCloudBackedUserId(currentOwner)) this.repairBlackBoxConflictForLegacyItem(item, currentOwner);
@@ -725,12 +728,39 @@ export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLaye
       } else {
         records.push(record);
       }
-      localStorage.setItem(key, JSON.stringify(records));
-      this.refreshLegacyReviewCount();
+      const serialized = JSON.stringify(records);
+      const roundTrip: unknown = JSON.parse(serialized);
+      // Never overwrite quarantine bytes with a lossy JSON projection (for example
+      // a Map/Set/Date payload becoming {}); the caller will keep the source row.
+      if (!this.hasMatchingLegacyReviewRecord(roundTrip, item, reason)) {
+        this.logger.warn('保存 legacy retry 隔离记录失败：JSON 往返后证据指纹不一致', {
+          itemId: item.id,
+          reason,
+        });
+        return false;
+      }
+      localStorage.setItem(key, serialized);
     } catch (error) {
       this.logger.warn('保存 legacy retry 隔离记录失败', { error, itemId: item.id, reason });
       return false;
     }
+
+    // setItem not throwing is not proof the record survived (quota eviction, another
+    // tab overwriting, storage shims). Only a readback of the exact evidence may
+    // authorize the caller to drop the active queue row.
+    if (!this.isLegacyReviewQuarantinePersisted(key, item, reason)) {
+      this.logger.warn('保存 legacy retry 隔离记录后读回不一致，保留原始行等待重试', {
+        itemId: item.id,
+        type: item.type,
+        operation: item.operation,
+        ownerUserId,
+        reason,
+      });
+      // Reflect what storage really holds instead of an optimistically incremented count.
+      this.refreshLegacyReviewCount();
+      return false;
+    }
+    this.refreshLegacyReviewCount();
 
     const currentOwnerUserId = this.getCurrentOwnerUserId();
     if (this.isCloudBackedUserId(currentOwnerUserId)) {
@@ -753,9 +783,72 @@ export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLaye
     return true;
   }
 
+  /**
+   * Readback proof for a quarantine write: the exact record for this queue id,
+   * reason and evidence fingerprint must be readable from the same owner key.
+   * Unprovable stored versions (throwing serializer) simply do not count as proof;
+   * they never turn a failed readback into a success.
+   */
+  private isLegacyReviewQuarantinePersisted(
+    key: string,
+    item: RetryQueueItem,
+    reason: string,
+  ): boolean {
+    let raw: string | null;
+    try {
+      raw = localStorage.getItem(key);
+    } catch {
+      return false;
+    }
+    if (raw === null) return false;
+    try {
+      return this.hasMatchingLegacyReviewRecord(JSON.parse(raw) as unknown, item, reason);
+    } catch {
+      return false;
+    }
+  }
+
+  private hasMatchingLegacyReviewRecord(
+    parsed: unknown,
+    item: RetryQueueItem,
+    reason: string,
+  ): boolean {
+    if (!Array.isArray(parsed)) return false;
+    // Strict mutation identity is required: an unprovable payload (null) can never
+    // be confirmed by readback, so the caller keeps the original row.
+    const expected = buildMutationFingerprint(item);
+    if (expected === null) return false;
+    const matches = (candidate: unknown): boolean => {
+      if (!candidate || typeof candidate !== 'object' || !('item' in candidate)) return false;
+      const version = candidate as LegacyRetryReviewItem;
+      if (version.reason !== reason || !version.item || version.item.id !== item.id) return false;
+      return buildMutationFingerprint(version.item) === expected;
+    };
+    return parsed.some(candidate => {
+      if (matches(candidate)) return true;
+      if (!candidate || typeof candidate !== 'object') return false;
+      const retained = (candidate as { retainedVersions?: unknown }).retainedVersions;
+      return Array.isArray(retained) && retained.some(matches);
+    });
+  }
+
   // ==================== 导出许可 / 归档标记存储 ====================
 
   private static readonly LEGACY_REVIEW_EXPORT_LIMIT = 8;
+
+  private readOwnerLegacyReviewStorage(ownerUserId: string): LegacyRetryReviewStorageRead {
+    if (typeof localStorage === 'undefined') {
+      return { ok: false, error: 'localStorage is unavailable' };
+    }
+    try {
+      return { ok: true, raw: localStorage.getItem(this.getLegacyReviewStorageKey(ownerUserId)) };
+    } catch (error) {
+      return {
+        ok: false,
+        error: `legacy retry review storage read failed: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+  }
 
   /** 严格读取当前 owner 的活动隔离记录；任何解析失败都返回 ok:false（fail-closed）。 */
   private readOwnerLegacyReviewRecords(
@@ -781,23 +874,31 @@ export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLaye
 
   private readLegacyReviewArchiveMarks(
     ownerUserId: string,
-  ): { ok: true; marks: LegacyRetryReviewArchiveMark[] } | { ok: false } {
+  ): { ok: true; marks: LegacyRetryReviewArchiveMark[] } | { ok: false; error: string } {
     let raw: string | null;
     try {
       raw = localStorage.getItem(ownerScopedLegacyRetryReviewArchiveStorageKey(ownerUserId));
-    } catch {
-      return { ok: false };
+    } catch (error) {
+      return {
+        ok: false,
+        error: `legacy retry review archive read failed: ${error instanceof Error ? error.message : String(error)}`,
+      };
     }
     try {
       return { ok: true, marks: parseLegacyRetryReviewArchiveStorageValue(raw, ownerUserId) };
-    } catch {
-      return { ok: false };
+    } catch (error) {
+      return {
+        ok: false,
+        error: `legacy retry review archive is invalid: ${error instanceof Error ? error.message : String(error)}`,
+      };
     }
   }
 
-  private readLegacyReviewArchivedDigests(ownerUserId: string): Set<string> {
+  private readLegacyReviewArchivedDigests(ownerUserId: string): LegacyRetryReviewArchiveRead {
     const marks = this.readLegacyReviewArchiveMarks(ownerUserId);
-    return new Set(marks.ok ? marks.marks.map(mark => mark.evidenceDigest) : []);
+    return marks.ok
+      ? { ok: true, digests: new Set(marks.marks.map(mark => mark.evidenceDigest)) }
+      : { ok: false, error: marks.error };
   }
 
   private readLegacyReviewExportRegistry(
@@ -910,8 +1011,12 @@ export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLaye
   /** 同步 SHA-256；无 await 窗口，避免摘要与写入之间被其他标签页改写。 */
   private computeLegacyReviewDigest(record: LegacyRetryReviewItem): string {
     try {
-      const canonical = canonicalizePersistedValue(this.legacyReviewEvidenceSnapshot(record));
-      return `sha256:${sha256HexSync(canonical)}`;
+      // Only a value that survives a JSON round-trip unchanged may be digested:
+      // Map/Set/Date/non-finite/class instances would otherwise collapse to a shared
+      // canonical form and let an unproven archive mark hide (and later delete) source
+      // bytes. Unprovable records return '' so every caller treats them as active.
+      const strict = buildStrictJsonMirrorSignature(this.legacyReviewEvidenceSnapshot(record));
+      return strict === null ? '' : `sha256:${sha256HexSync(strict)}`;
     } catch {
       return '';
     }

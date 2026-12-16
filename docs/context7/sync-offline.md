@@ -374,3 +374,17 @@ Legacy review quarantine can hold bytes written by an owner the current account 
 - Local restore stage snapshots move to `schemaVersion: 4`, which requires `legacyReviewDeviceArchiveLocalStorageValue` to be a nullable string and validates it with the archive parser. Invalid content maps to `invalidSlot('retryQueue')` instead of silently dropping device evidence. Schema versions 2 and 3 remain readable.
 
 Field-level contract: [contracts/legacy-retry-device-evidence.md](contracts/legacy-retry-device-evidence.md).
+
+## Replay owner-session and v4 archive fences (2026-12-16)
+
+The retry runner captures the owner/session/epoch at the start of each queue slice and carries that immutable fence through the awaited remote operation, success or terminal settlement, and durable finalization. An owner change during replay, including an A to B to A ABA that restores the same item ID and fingerprint, invalidates the slice. The runner reports zero remote successes for that stale slice and does not remove or rewrite the new owner queue row.
+
+When the stale result is a failed remote attempt, the old owner hidden row remains isolated and its retry evidence may be durably incremented; this does not count as a remote success and never mutates a current-owner row.
+
+Restore stage identity for schema v4 includes the raw `legacyReviewArchiveLocalStorageValue` bytes. Decode validates the archive against the pre-image `ownerUserId` before apply; malformed envelopes and explicit foreign-owner claims fail closed. Apply and rollback read-back detect archive-only byte drift and preserve the original bytes.
+
+## Owner-private dual-source hold (2026-12-16 candidate)
+
+Settings exposes a separate evidence flow for RetryQueue source divergence: export the current owner's two source projections, preview an imported bundle, retain it in an isolated held store, and download the validated original bundle again. The tagged codec retains operation identity and supersession evidence without choosing a source. Foreign/unknown rows are counted but their payloads remain only in the original storage. Missing storage, failed reads, and incomplete coverage are distinct outcomes.
+
+Content identity and envelope integrity use separate digests. Import and read-back validate both, while an owner/auth-session/epoch fence prevents stale account work from being accepted as the current owner's result. Held import never mutates or replays the live queue. This evidence round trip therefore does not resolve live-source divergence or make a previously blocked complete recovery package exportable. See [the sync contract](contracts/sync-contract.md#owner-private-dual-source-evidence-hold-2026-12-16-candidate) for the write and integrity boundaries.

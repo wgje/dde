@@ -150,9 +150,7 @@ function readValidEnvelope(
   record: OfflineCommandRecord<unknown>,
   ownerUserId: string,
 ): OfflineSyncCommandEnvelope | null {
-  if (!record || record.ownerUserId !== ownerUserId || record.operationId.length === 0
-    || record.entityType.length === 0 || record.entityId.length === 0
-    || record.key !== (ownerUserId + ":command:" + record.operationId)) return null;
+  if (!hasValidEnvelopeIdentity(record, ownerUserId)) return null;
   let serialized: string | null = null;
   try {
     const candidate = JSON.stringify(record.command);
@@ -175,6 +173,20 @@ function readValidEnvelope(
     && statusMatches
     ? parsed.value
     : null;
+}
+
+function hasValidEnvelopeIdentity(
+  record: OfflineCommandRecord<unknown>,
+  ownerUserId: string,
+): boolean {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) return false;
+  const requiredStrings = ['ownerUserId', 'operationId', 'entityType', 'entityId', 'key'] as const;
+  if (!requiredStrings.every(field => {
+    const value = record[field];
+    return typeof value === 'string' && value.length > 0;
+  })) return false;
+  return record.ownerUserId === ownerUserId
+    && record.key === `${ownerUserId}:command:${record.operationId}`;
 }
 
 function isActiveStatus(status: OfflineCommandStoreCommandStatus): boolean {

@@ -374,15 +374,19 @@ export class ConflictResolutionService {
     // 合并 connections（Tombstone Wins 策略，确保删除状态不被逆转）
     const localConnections = Array.isArray(localProject.connections) ? localProject.connections : [];
     const remoteConnections = Array.isArray(remoteProject.connections) ? remoteProject.connections : [];
-    const resolvedProject = this.buildKeepBothProject(
-      localProject,
-      remoteProject,
-      mergedTasks,
-      localConnections,
-      remoteConnections,
-    );
+    try {
+      const resolvedProject = this.buildKeepBothProject(
+        localProject,
+        remoteProject,
+        mergedTasks,
+        localConnections,
+        remoteConnections,
+      );
 
-    return success(this.prepareResolutionWrite(resolvedProject, remoteProject, true));
+      return success(this.prepareResolutionWrite(resolvedProject, remoteProject, true));
+    } catch (error) {
+      return this.toStructuredMergeFailure(error, projectId, 'merge');
+    }
   }
 
   private buildKeepBothProject(

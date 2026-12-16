@@ -58,6 +58,7 @@ const BEHAVIOR_TEST_FILES = Object.freeze([
   'widget-register-owner-history-generation.sql',
   'widget-rollout-compatibility.test.sql',
   'widget-rotate-receipts.sql',
+  'widget-summary-binding-finalize.sql',
   'widget-summary-completed-dock.sql',
   'widget-uninstall-settlement.sql',
 ]);

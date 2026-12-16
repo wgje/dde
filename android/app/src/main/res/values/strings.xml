@@ -108,4 +108,11 @@
 主任务</string>
     <string name="nanoflow_widget_tab_secondary">%1$d
 副任务%2$d</string>
+  <string name="nanoflow_widget_recovery_title">绑定需要恢复</string>
+  <string name="nanoflow_widget_recovery_detail">旧绑定证据已保留，点按后确认重新绑定。</string>
+  <string name="nanoflow_widget_recovery_status">需要重新绑定</string>
+  <string name="nanoflow_widget_recovery_confirm_title">重新绑定小组件</string>
+  <string name="nanoflow_widget_recovery_confirm_message">检测到旧绑定状态无法解析。旧证据会保留；确认后用当前账号重新选择实例。</string>
+  <string name="nanoflow_widget_recovery_confirm_action">重新绑定</string>
+  <string name="nanoflow_widget_recovery_cancel_action">取消</string>
 </resources>

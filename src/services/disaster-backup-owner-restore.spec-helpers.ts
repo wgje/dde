@@ -9,11 +9,8 @@ import { AuthService } from './auth.service';
 import { BlackBoxService } from './black-box.service';
 import { ConflictStorageService } from './conflict-storage.service';
 import { DisasterBackupService } from './disaster-backup.service';
-import { FocusPreferenceService } from './focus-preference.service';
 import { LoggerService } from './logger.service';
-import { PreferenceService } from './preference.service';
 import { SupabaseClientService } from './supabase-client.service';
-import { ThemeService } from './theme.service';
 import { UiStateService } from './ui-state.service';
 import type { QueuedAction } from './action-queue.types';
 
@@ -292,11 +289,24 @@ export function registerDisasterBackupOwnerRestoreSpecs(
       },
     );
 
+    const focusPreferences = {
+      gateEnabled: true,
+      strataEnabled: true,
+      blackBoxEnabled: true,
+      maxSnoozePerDay: 3,
+      routineResetHourLocal: 6,
+      restReminderHighLoadMinutes: 120,
+      restReminderLowLoadMinutes: 20,
+    };
     const tableData: Record<string, unknown[]> = {
       user_preferences: [
         {
           id: 'pref-1',
           user_id: 'user-1',
+          theme: 'forest',
+          color_mode: 'dark',
+          auto_resolve_conflicts: false,
+          focus_preferences: focusPreferences,
           created_at: '2026-03-01T00:00:00.000Z',
           updated_at: '2026-03-02T00:00:00.000Z',
         },
@@ -345,15 +355,6 @@ export function registerDisasterBackupOwnerRestoreSpecs(
 
     const { client } = createBackupTableClient(tableData);
 
-    const focusPreferences = {
-      gateEnabled: true,
-      strataEnabled: true,
-      blackBoxEnabled: true,
-      maxSnoozePerDay: 3,
-      routineResetHourLocal: 6,
-      restReminderHighLoadMinutes: 120,
-      restReminderLowLoadMinutes: 20,
-    };
     const conflictStorage = {
       getAllConflicts: vi.fn().mockResolvedValue([
         {
@@ -375,10 +376,7 @@ export function registerDisasterBackupOwnerRestoreSpecs(
         { provide: DisasterBackupService, useClass: DisasterBackupService },
         { provide: LoggerService, useValue: { category: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }) } },
         { provide: AuthService, useValue: { currentUserId: vi.fn(() => 'user-1') } },
-        { provide: ThemeService, useValue: { theme: signal('forest'), colorMode: signal('dark') } },
         { provide: UiStateService, useValue: { layoutDirection: signal('rtl'), floatingWindowPref: signal('fixed') } },
-        { provide: PreferenceService, useValue: { autoResolveConflicts: signal(false) } },
-        { provide: FocusPreferenceService, useValue: { preferences: signal(focusPreferences), getPreferences: vi.fn(() => focusPreferences) } },
         {
           provide: BlackBoxService,
           useValue: {

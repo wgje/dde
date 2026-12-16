@@ -72,6 +72,16 @@ export { FocusConsoleSyncService } from './app/core/services/sync/focus-console-
 // TombstoneService — 被 delta-sync-coordinator 使用
 export { TombstoneService } from './app/core/services/sync/tombstone.service';
 
+// RetryQueue removal-fence journal pure contract — 被 retry-queue-raw-evidence 使用
+export {
+  buildRetryQueueRemovalFenceStorageKey,
+  getRetryQueueRemovalFenceStorageKeyPrefix,
+  parseRetryQueueRemovalFenceStorageEntry,
+  RETRY_QUEUE_REMOVAL_FENCE_STORAGE_KEY,
+  RETRY_QUEUE_REMOVAL_FENCE_STORAGE_KEY_PREFIX,
+} from './app/core/services/sync/retry-queue-fingerprint';
+export type { RetryQueuePersistedRemovalFenceRecord } from './app/core/services/sync/retry-queue-fingerprint';
+
 // IndexedDB — 被 indexeddb-health 使用
 export { IndexedDBService, DB_CONFIG } from './app/core/state/persistence/indexeddb.service';
 

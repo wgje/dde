@@ -19,6 +19,9 @@ import { BlackBoxService } from '../../services/black-box.service';
 import { ToastService, type ToastMessage } from '../../services/toast.service';
 
 import { ToastContainerComponent } from '../shared/components/toast-container.component';
+import { AuthService } from '../../services/auth.service';
+import { ModalService } from '../../services/modal.service';
+import { DynamicModalService } from '../../services/dynamic-modal.service';
 import { LoggerService } from '../../services/logger.service';
 import { FullRecoveryDownloadService } from '../../services/full-recovery-download.service';
 
@@ -102,6 +105,28 @@ class StartupHintToastMemory {
   }
 }
 
+@Injectable()
+class StartupHintAuthMemory {
+  readonly isPreviewAuthStub = true;
+  readonly sessionExpired = signal(false);
+  /** Legacy callback/toast fixtures are authenticated; only auth-specific previews use a missing owner. */
+  readonly currentUserId = signal<string | null>('preview-owner');
+}
+
+@Injectable()
+class StartupHintModalMemory {
+  readonly isPreviewModalStub = true;
+  shows = 0;
+  show = (): void => { this.shows += 1; };
+  stackDepth = (): number => 0;
+}
+
+@Injectable()
+class StartupHintDynamicModalMemory {
+  readonly isPreviewDynamicStub = true;
+  stackDepth = (): number => 0;
+}
+
 /**
  * 真实启动提示覆盖层的隔离预览。
  *
@@ -115,6 +140,9 @@ class StartupHintToastMemory {
     StartupHintGateMemory,
     StartupHintRecoveryExportStub,
     StartupHintToastMemory,
+    StartupHintAuthMemory,
+    StartupHintModalMemory,
+    StartupHintDynamicModalMemory,
     { provide: GateService, useExisting: StartupHintGateMemory },
     { provide: FullRecoveryDownloadService, useExisting: StartupHintRecoveryExportStub },
     { provide: StrataService, useValue: { layers: () => [{ date: '2026-11-26' }, { date: '2026-11-25' }] } },
@@ -129,6 +157,9 @@ class StartupHintToastMemory {
     },
     { provide: BlackBoxService, useValue: { createDurably: async () => ({ ok: true }) } },
     { provide: ToastService, useExisting: StartupHintToastMemory },
+    { provide: AuthService, useExisting: StartupHintAuthMemory },
+    { provide: ModalService, useExisting: StartupHintModalMemory },
+    { provide: DynamicModalService, useExisting: StartupHintDynamicModalMemory },
 
     { provide: LoggerService, useValue: { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} } },
   ],

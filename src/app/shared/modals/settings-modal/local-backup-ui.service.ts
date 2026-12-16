@@ -51,6 +51,26 @@ import type {
   LocalBackupUiRestoreMarker,
   LocalBackupUiRestoreSource,
 } from '../../../../services/local-backup-ui-restore-types';
+import {
+  assertOwnerFence,
+  captureRetryQueueDualSourceHoldBundle,
+  createRetryQueueDualSourceHoldOwnerFence,
+  decodeRetryQueueDualSourceHoldBundle,
+  RetryQueueDualSourceHoldError,
+  RETRY_QUEUE_DUAL_SOURCE_HOLD_BUNDLE_MAX_TEXT_BYTES,
+  serializeRetryQueueDualSourceHoldBundle,
+  type RetryQueueDualSourceHoldBundle,
+  type RetryQueueDualSourceHoldOwnerFence,
+  type RetryQueueDualSourceHoldSummary,
+} from '../../../../services/retry-queue-dual-source-hold-bundle';
+import {
+  listRetryQueueDualSourceHoldDigests,
+  readRetryQueueDualSourceHoldRecord,
+  restoreRetryQueueDualSourceHoldBundle,
+  RETRY_QUEUE_DUAL_SOURCE_HOLD_LIST_DEFAULT_LIMIT,
+  serializeRetryQueueDualSourceHoldRecordForExport,
+} from '../../../../services/retry-queue-dual-source-hold-store';
+import { RetryQueueDualSourceRawSnapshotError } from '../../../../services/data-safety-indexeddb-retry-queue-local-state';
 
 export interface LocalBackupRestorePreview {
   projects: number;
@@ -84,6 +104,63 @@ interface PendingRestoreContext extends RestoreRunContext {
   data: ExportData;
   rawBackupData: BackupData;
   source: LocalBackupUiRestoreSource;
+}
+
+export interface RetryQueueHoldSavedListState {
+  open: boolean;
+  items: string[];
+  nextCursor: string | null;
+  loading: boolean;
+  exportingContentDigest: string | null;
+  error: string;
+  notice: string;
+}
+
+interface RetryQueueHoldSavedListInternalState extends RetryQueueHoldSavedListState {
+  ownerUserId: string;
+  authIdentityFence: string;
+}
+
+function emptyRetryQueueHoldSavedListState(): RetryQueueHoldSavedListState {
+  return { open: false, items: [], nextCursor: null, loading: false, exportingContentDigest: null, error: '', notice: '' };
+}
+
+function emptyRetryQueueHoldSavedListInternalState(
+  ownerUserId = '',
+  authIdentityFence = '',
+): RetryQueueHoldSavedListInternalState {
+  return { ...emptyRetryQueueHoldSavedListState(), ownerUserId, authIdentityFence };
+}
+
+function publicRetryQueueHoldSavedListState(
+  state: RetryQueueHoldSavedListInternalState,
+): RetryQueueHoldSavedListState {
+  return {
+    open: state.open,
+    items: state.items,
+    nextCursor: state.nextCursor,
+    loading: state.loading,
+    exportingContentDigest: state.exportingContentDigest,
+    error: state.error,
+    notice: state.notice,
+  };
+}
+
+interface PendingRetryQueueHoldContext {
+  bundle: RetryQueueDualSourceHoldBundle | null;
+  summary: RetryQueueDualSourceHoldSummary | null;
+  generation: number;
+  ownerUserId: string;
+  authIdentityFence: string;
+  savedContentDigest: string | null;
+}
+
+type RetryQueueHoldOperationKind = 'export' | 'load' | 'restore' | 'reexport' | 'saved-list' | 'saved-export';
+interface RetryQueueHoldOperation {
+  readonly kind: RetryQueueHoldOperationKind;
+  readonly generation: number;
+  readonly ownerUserId: string;
+  readonly authIdentityFence: string;
 }
 
 interface AttachmentHoldOutcome {
@@ -132,6 +209,33 @@ export class LocalBackupUIService {
   readonly isRestoringFromBackup = signal(false);
   readonly isExportingDataSafetyPackage = signal(false);
   readonly isExportingDeviceLocalOriginal = signal(false);
+  readonly isExportingRetryQueueHold = signal(false);
+  readonly retryQueueHoldStep = signal<'idle' | 'loading' | 'preview' | 'restoring' | 'done' | 'error'>('idle');
+  readonly retryQueueHoldPreview = signal<RetryQueueDualSourceHoldSummary | null>(null);
+  readonly retryQueueHoldNotice = signal('');
+  readonly retryQueueHoldResult = signal('');
+  readonly retryQueueHoldError = signal('');
+  private readonly retryQueueHoldSavedState = signal<RetryQueueHoldSavedListInternalState>(
+    emptyRetryQueueHoldSavedListInternalState(),
+  );
+  readonly retryQueueHoldSaved = computed<RetryQueueHoldSavedListState>(() => {
+    const state = this.retryQueueHoldSavedState();
+    if (!state.open
+      || (state.ownerUserId === this.resolveRestoreOwnerUserId()
+        && state.authIdentityFence === this.authService.captureAuthIdentityFence())) {
+      return publicRetryQueueHoldSavedListState(state);
+    }
+    return {
+      ...emptyRetryQueueHoldSavedListState(),
+      open: true,
+      error: '账号或会话已变化；已清空旧账号列表，未导出任何内容。',
+    };
+  });
+  readonly isRetryQueueHoldBusy = computed(() => this.isExportingRetryQueueHold()
+    || this.retryQueueHoldStep() === 'loading'
+    || this.retryQueueHoldStep() === 'restoring'
+    || this.retryQueueHoldSavedState().loading
+    || this.retryQueueHoldSavedState().exportingContentDigest !== null);
   readonly attachmentRestoreHoldStatus = signal<'idle' | 'acquiring' | 'held' | 'unknown'>('idle');
   readonly restoreOrigin = signal<'directory' | 'file'>('directory');
   readonly queueEscapePreview = signal<QueueEscapePreview | null>(null);
@@ -145,6 +249,9 @@ export class LocalBackupUIService {
   private restoreGeneration = 0;
   private dataSafetyExportGeneration = 0;
   private deviceLocalOriginalExportGeneration = 0;
+  private retryQueueHoldGeneration = 0;
+  private retryQueueHoldOperation: RetryQueueHoldOperation | null = null;
+  private pendingRetryQueueHold: PendingRetryQueueHoldContext | null = null;
   private pendingRestoreContext: PendingRestoreContext | null = null;
   private confirmRestorePromise: Promise<void> | null = null;
 
@@ -532,6 +639,497 @@ export class LocalBackupUIService {
     const evidence = this.queueEscapeEvidence();
     if (!evidence || evidence.ownerUserId !== this.resolveRestoreOwnerUserId()) return;
     this.downloadDataSafetyBlob(new Blob([evidence.sourceJson], { type: 'application/json' }), evidence.filename);
+  }
+
+  async handleExportRetryQueueHoldBundle(): Promise<void> {
+    if (this.isRetryQueueHoldBusy()
+      || this.retryQueueHoldOperation !== null
+      || this.retryQueueHoldStep() !== 'idle') return;
+    if (!confirm('证据包会保留本账号在两源中的队列内容，可能包含敏感字段；仅用于本地核对。是否导出？')) return;
+    const generation = ++this.retryQueueHoldGeneration;
+    const operation = this.beginRetryQueueHoldOperation(
+      'export',
+      generation,
+      this.resolveRestoreOwnerUserId(),
+      this.authService.captureAuthIdentityFence(),
+    );
+    const fence = this.createRetryQueueHoldOwnerFence(operation);
+    this.retryQueueHoldError.set('');
+    this.retryQueueHoldNotice.set('');
+    this.isExportingRetryQueueHold.set(true);
+    try {
+      const bundle = await captureRetryQueueDualSourceHoldBundle(fence);
+      if (!this.isRetryQueueHoldOperationCurrent(operation)) {
+        this.abandonRetryQueueHoldOperation(operation, new RetryQueueDualSourceHoldError('owner-fence-changed'));
+        return;
+      }
+      this.downloadDataSafetyBlob(
+        new Blob([serializeRetryQueueDualSourceHoldBundle(bundle)], { type: 'application/json' }),
+        `nanoflow-retry-queue-dual-source-hold-${createLocalBackupTimestamp()}.json`,
+      );
+      this.retryQueueHoldNotice.set('本账号证据包已导出。');
+    } catch (error) {
+      if (this.ownsRetryQueueHoldOperation(operation)) {
+        this.retryQueueHoldError.set(this.retryQueueHoldErrorMessage(error));
+        this.retryQueueHoldStep.set('error');
+      }
+    } finally {
+      this.releaseRetryQueueHoldOperation(operation);
+    }
+  }
+
+  async loadRetryQueueHoldPreviewFromFile(file: File): Promise<void> {
+    if (this.isRetryQueueHoldBusy() || this.retryQueueHoldOperation !== null) return;
+    const generation = ++this.retryQueueHoldGeneration;
+    const operation = this.beginRetryQueueHoldOperation(
+      'load',
+      generation,
+      this.resolveRestoreOwnerUserId(),
+      this.authService.captureAuthIdentityFence(),
+    );
+    const fence = this.createRetryQueueHoldOwnerFence(operation);
+    this.pendingRetryQueueHold = null;
+    this.retryQueueHoldPreview.set(null);
+    this.retryQueueHoldNotice.set('');
+    this.retryQueueHoldResult.set('');
+    this.retryQueueHoldError.set('');
+    this.retryQueueHoldStep.set('loading');
+    try {
+      await assertOwnerFence(fence);
+      const rawText = await readBoundedRetryQueueHoldFile(file);
+      if (!this.isRetryQueueHoldOperationCurrent(operation)) {
+        this.abandonRetryQueueHoldOperation(operation, new RetryQueueDualSourceHoldError('owner-fence-changed'));
+        return;
+      }
+      const decoded = await decodeRetryQueueDualSourceHoldBundle(rawText);
+      await assertOwnerFence(fence);
+      if (!this.isRetryQueueHoldOperationCurrent(operation)) {
+        this.abandonRetryQueueHoldOperation(operation, new RetryQueueDualSourceHoldError('owner-fence-changed'));
+        return;
+      }
+      if (decoded.bundle.ownerUserId !== operation.ownerUserId) {
+        throw new RetryQueueDualSourceHoldError('owner-mismatch');
+      }
+      this.pendingRetryQueueHold = {
+        bundle: decoded.bundle,
+        summary: decoded.summary,
+        generation: operation.generation,
+        ownerUserId: operation.ownerUserId,
+        authIdentityFence: operation.authIdentityFence,
+        savedContentDigest: null,
+      };
+      this.retryQueueHoldPreview.set(decoded.summary);
+      this.retryQueueHoldStep.set('preview');
+    } catch (error) {
+      if (this.ownsRetryQueueHoldOperation(operation)) {
+        this.pendingRetryQueueHold = null;
+        this.retryQueueHoldPreview.set(null);
+        this.retryQueueHoldError.set(this.retryQueueHoldErrorMessage(error));
+        this.retryQueueHoldStep.set('error');
+      }
+    } finally {
+      if (this.ownsRetryQueueHoldOperation(operation)) {
+        this.releaseRetryQueueHoldOperation(operation);
+        if (this.retryQueueHoldStep() === 'loading') {
+          this.pendingRetryQueueHold = null;
+          this.retryQueueHoldPreview.set(null);
+          this.retryQueueHoldError.set('证据包处理失败；未写回待同步队列。');
+          this.retryQueueHoldStep.set('error');
+        }
+      }
+    }
+  }
+
+  async confirmRetryQueueHoldRestore(): Promise<void> {
+    const pending = this.pendingRetryQueueHold;
+    const bundle = pending?.bundle ?? null;
+    if (!pending || !bundle || this.retryQueueHoldStep() !== 'preview' || this.retryQueueHoldOperation !== null) return;
+    const operation = this.beginRetryQueueHoldOperation(
+      'restore',
+      pending.generation,
+      pending.ownerUserId,
+      pending.authIdentityFence,
+    );
+    const fence = this.createRetryQueueHoldOwnerFence(operation);
+    this.retryQueueHoldError.set('');
+    this.retryQueueHoldStep.set('restoring');
+    try {
+      const result = await restoreRetryQueueDualSourceHoldBundle(bundle, fence);
+      if (!this.ownsRetryQueueHoldOperation(operation) || this.pendingRetryQueueHold !== pending) return;
+      if (!this.isRetryQueueHoldOperationCurrent(operation)) {
+        this.abandonRetryQueueHoldOperation(operation, new RetryQueueDualSourceHoldError('owner-fence-changed-after-commit'));
+        return;
+      }
+      pending.savedContentDigest = result.record.contentDigest;
+      pending.bundle = null;
+      pending.summary = null;
+      this.retryQueueHoldResult.set(result.metadataRetained
+        ? '隔离区已有相同证据内容，保留首次元数据；未写回待同步队列。'
+        : result.status === 'idempotent'
+          ? '证据已在隔离待核对区；未写回待同步队列。'
+          : '已保留到隔离待核对区；未写回待同步队列。');
+      this.retryQueueHoldStep.set('done');
+    } catch (error) {
+      if (this.ownsRetryQueueHoldOperation(operation) && this.pendingRetryQueueHold === pending) {
+        this.retryQueueHoldError.set(this.retryQueueHoldErrorMessage(error));
+        this.retryQueueHoldStep.set('error');
+      }
+    } finally {
+      this.releaseRetryQueueHoldOperation(operation);
+    }
+  }
+
+  async handleDownloadRetryQueueHoldBundle(): Promise<void> {
+    const pending = this.pendingRetryQueueHold;
+    const contentDigest = pending?.savedContentDigest ?? null;
+    if (!pending || !contentDigest || this.retryQueueHoldOperation !== null) return;
+    const operation = this.beginRetryQueueHoldOperation(
+      'reexport',
+      pending.generation,
+      pending.ownerUserId,
+      pending.authIdentityFence,
+    );
+    const fence = this.createRetryQueueHoldOwnerFence(operation);
+    try {
+      await assertOwnerFence(fence);
+      if (!this.isRetryQueueHoldOperationCurrent(operation)) {
+        this.abandonRetryQueueHoldOperation(operation, new RetryQueueDualSourceHoldError('owner-fence-changed'));
+        return;
+      }
+      const record = await readRetryQueueDualSourceHoldRecord(contentDigest, fence);
+      if (!record) throw new RetryQueueDualSourceHoldError('hold-store-conflict');
+      if (!this.isRetryQueueHoldOperationCurrent(operation)) {
+        this.abandonRetryQueueHoldOperation(operation, new RetryQueueDualSourceHoldError('owner-fence-changed'));
+        return;
+      }
+      const exported = await serializeRetryQueueDualSourceHoldRecordForExport(record);
+      await assertOwnerFence(fence);
+      if (!this.isRetryQueueHoldOperationCurrent(operation)) {
+        this.abandonRetryQueueHoldOperation(operation, new RetryQueueDualSourceHoldError('owner-fence-changed'));
+        return;
+      }
+      this.downloadDataSafetyBlob(
+        new Blob([exported], { type: 'application/json' }),
+        `nanoflow-retry-queue-dual-source-hold-${createLocalBackupTimestamp()}.json`,
+      );
+      this.retryQueueHoldResult.set('原件已重新导出；未写回待同步队列。');
+    } catch (error) {
+      if (this.ownsRetryQueueHoldOperation(operation) && this.pendingRetryQueueHold === pending) {
+        this.retryQueueHoldError.set(this.retryQueueHoldErrorMessage(error));
+        this.retryQueueHoldStep.set('error');
+      }
+    } finally {
+      this.releaseRetryQueueHoldOperation(operation);
+    }
+  }
+
+  async toggleRetryQueueHoldSavedList(): Promise<void> {
+    const saved = this.retryQueueHoldSaved();
+    const internal = this.retryQueueHoldSavedState();
+    const identityChanged = internal.open
+      && (internal.ownerUserId !== this.resolveRestoreOwnerUserId()
+        || internal.authIdentityFence !== this.authService.captureAuthIdentityFence());
+    if (saved.open) {
+      this.closeRetryQueueHoldSavedList();
+      if (!identityChanged) return;
+    }
+    if (this.retryQueueHoldOperation !== null
+      || this.retryQueueHoldStep() === 'loading'
+      || this.retryQueueHoldStep() === 'restoring') return;
+    await this.loadRetryQueueHoldSavedPage(null, false);
+  }
+
+  async loadMoreRetryQueueHoldSaved(): Promise<void> {
+    const saved = this.retryQueueHoldSaved();
+    if (!saved.open
+      || !saved.nextCursor
+      || saved.loading
+      || saved.exportingContentDigest !== null
+      || this.retryQueueHoldOperation !== null) return;
+    await this.loadRetryQueueHoldSavedPage(saved.nextCursor, true);
+  }
+
+  closeRetryQueueHoldSavedList(): void {
+    if (this.retryQueueHoldOperation?.kind === 'saved-export') return;
+    if (this.retryQueueHoldOperation?.kind === 'saved-list') {
+      this.retryQueueHoldOperation = null;
+    }
+    this.retryQueueHoldSavedState.set(emptyRetryQueueHoldSavedListInternalState());
+  }
+
+  async exportSavedRetryQueueHoldRecord(contentDigest: string): Promise<void> {
+    if (typeof contentDigest !== 'string'
+      || !/^sha256:[a-f0-9]{64}$/.test(contentDigest)
+      || this.retryQueueHoldOperation !== null) return;
+    const operation = this.beginRetryQueueHoldOperation(
+      'saved-export',
+      this.retryQueueHoldGeneration,
+      this.resolveRestoreOwnerUserId(),
+      this.authService.captureAuthIdentityFence(),
+    );
+    const fence = this.createRetryQueueHoldOwnerFence(operation);
+    this.updateRetryQueueHoldSaved({
+      exportingContentDigest: contentDigest,
+      error: '',
+      notice: '',
+    });
+    try {
+      const record = await readRetryQueueDualSourceHoldRecord(contentDigest, fence);
+      if (!record) throw new RetryQueueDualSourceHoldError('hold-store-conflict');
+      if (!this.isRetryQueueHoldOperationCurrent(operation)) {
+        this.abandonSavedRetryQueueHoldList(operation, new RetryQueueDualSourceHoldError('owner-fence-changed'));
+        return;
+      }
+      const exported = await serializeRetryQueueDualSourceHoldRecordForExport(record);
+      await assertOwnerFence(fence);
+      if (!this.isRetryQueueHoldOperationCurrent(operation)) {
+        this.abandonSavedRetryQueueHoldList(operation, new RetryQueueDualSourceHoldError('owner-fence-changed'));
+        return;
+      }
+      this.downloadDataSafetyBlob(
+        new Blob([exported], { type: 'application/json' }),
+        `nanoflow-retry-queue-dual-source-hold-${createLocalBackupTimestamp()}.json`,
+      );
+      this.updateRetryQueueHoldSaved({
+        exportingContentDigest: null,
+        notice: '已核对并导出原包；未写回待同步队列。',
+      });
+    } catch (error) {
+      if (this.ownsRetryQueueHoldOperation(operation)) {
+        const message = this.retryQueueHoldSavedErrorMessage(error);
+        if (this.isRetryQueueHoldOwnerLoss(error)) {
+          this.resetRetryQueueHoldSavedForOwnerLoss(message);
+        } else {
+          this.updateRetryQueueHoldSaved({
+            exportingContentDigest: null,
+            error: message,
+          });
+        }
+      }
+    } finally {
+      this.releaseRetryQueueHoldOperation(operation);
+    }
+  }
+
+  private async loadRetryQueueHoldSavedPage(
+    cursor: string | null,
+    append: boolean,
+  ): Promise<void> {
+    if (this.retryQueueHoldOperation !== null) return;
+    const operation = this.beginRetryQueueHoldOperation(
+      'saved-list',
+      this.retryQueueHoldGeneration,
+      this.resolveRestoreOwnerUserId(),
+      this.authService.captureAuthIdentityFence(),
+    );
+    const fence = this.createRetryQueueHoldOwnerFence(operation);
+    if (append) {
+      this.updateRetryQueueHoldSaved({ loading: true, error: '', notice: '' });
+    } else {
+      this.retryQueueHoldSavedState.set({
+        ...emptyRetryQueueHoldSavedListState(),
+        open: true,
+        loading: true,
+        ownerUserId: operation.ownerUserId,
+        authIdentityFence: operation.authIdentityFence,
+      });
+    }
+    try {
+      const page = await listRetryQueueDualSourceHoldDigests(fence, {
+        limit: RETRY_QUEUE_DUAL_SOURCE_HOLD_LIST_DEFAULT_LIMIT,
+        cursor,
+      });
+      if (!this.isRetryQueueHoldOperationCurrent(operation)) {
+        this.abandonSavedRetryQueueHoldList(operation, new RetryQueueDualSourceHoldError('owner-fence-changed'));
+        return;
+      }
+      const current = this.retryQueueHoldSavedState();
+      this.updateRetryQueueHoldSaved({
+        items: append ? [...current.items, ...page.digests] : page.digests,
+        nextCursor: page.nextCursor,
+        loading: false,
+      });
+    } catch (error) {
+      if (this.ownsRetryQueueHoldOperation(operation)) {
+        const message = this.retryQueueHoldSavedErrorMessage(error);
+        if (this.isRetryQueueHoldOwnerLoss(error)) {
+          this.resetRetryQueueHoldSavedForOwnerLoss(message);
+        } else {
+          this.updateRetryQueueHoldSaved({ loading: false, error: message });
+        }
+      }
+    } finally {
+      this.releaseRetryQueueHoldOperation(operation);
+    }
+  }
+
+  private updateRetryQueueHoldSaved(patch: Partial<RetryQueueHoldSavedListState>): void {
+    this.retryQueueHoldSavedState.update(state => ({ ...state, ...patch }));
+  }
+
+  private abandonSavedRetryQueueHoldList(
+    operation: RetryQueueHoldOperation,
+    error: RetryQueueDualSourceHoldError,
+  ): void {
+    if (!this.ownsRetryQueueHoldOperation(operation)) return;
+    const message = this.retryQueueHoldSavedErrorMessage(error);
+    if (this.isRetryQueueHoldOwnerLoss(error)) {
+      this.resetRetryQueueHoldSavedForOwnerLoss(message);
+      return;
+    }
+    this.updateRetryQueueHoldSaved({
+      loading: false,
+      exportingContentDigest: null,
+      error: message,
+    });
+  }
+
+  private isRetryQueueHoldOwnerLoss(error: unknown): boolean {
+    return error instanceof RetryQueueDualSourceHoldError
+      && (error.code === 'owner-fence-changed' || error.code === 'owner-mismatch');
+  }
+
+  private resetRetryQueueHoldSavedForOwnerLoss(message: string): void {
+    this.retryQueueHoldSavedState.set({
+      ...emptyRetryQueueHoldSavedListState(),
+      open: true,
+      error: message,
+      ownerUserId: this.resolveRestoreOwnerUserId(),
+      authIdentityFence: this.authService.captureAuthIdentityFence(),
+    });
+  }
+
+  private retryQueueHoldSavedErrorMessage(error: unknown): string {
+    if (error instanceof RetryQueueDualSourceHoldError) {
+      switch (error.code) {
+        case 'owner-fence-changed':
+        case 'owner-mismatch':
+          return '账号或会话已变化；已清空旧账号列表，未导出任何内容。';
+        case 'digest-mismatch':
+          return '已保存原件摘要校验失败；未导出任何内容。';
+        case 'invalid-bundle':
+        case 'non-canonical-bundle':
+          return '已保存原件结构校验失败；未导出任何内容。';
+        case 'bundle-too-large':
+        case 'source-too-large':
+        case 'decode-budget-exceeded':
+          return '已保存原件超过安全读取上限；未导出任何内容。';
+        case 'hold-store-unavailable':
+          return '已保存记录暂不可读取；未导出任何内容。';
+        case 'hold-store-conflict':
+          return '已保存记录损坏、缺失或发生变化；未导出任何内容。';
+        case 'hold-store-commit-unknown':
+          return '已保存记录状态未能确认；未导出任何内容。';
+        default:
+          return '读取已保存记录失败；未导出任何内容。';
+      }
+    }
+    return '读取已保存记录失败；未导出任何内容。';
+  }
+  cancelRetryQueueHold(): void {
+    if (this.retryQueueHoldStep() === 'restoring'
+      || this.retryQueueHoldOperation?.kind === 'restore') return;
+    this.retryQueueHoldGeneration += 1;
+    this.retryQueueHoldOperation = null;
+    this.isExportingRetryQueueHold.set(false);
+    this.pendingRetryQueueHold = null;
+    this.retryQueueHoldStep.set('idle');
+    this.retryQueueHoldPreview.set(null);
+    this.retryQueueHoldNotice.set('');
+    this.retryQueueHoldResult.set('');
+    this.retryQueueHoldError.set('');
+    this.retryQueueHoldSavedState.set(emptyRetryQueueHoldSavedListInternalState());
+  }
+
+  private beginRetryQueueHoldOperation(
+    kind: RetryQueueHoldOperationKind,
+    generation: number,
+    ownerUserId: string,
+    authIdentityFence: string,
+  ): RetryQueueHoldOperation {
+    const operation = Object.freeze({ kind, generation, ownerUserId, authIdentityFence });
+    this.retryQueueHoldOperation = operation;
+    return operation;
+  }
+
+  private ownsRetryQueueHoldOperation(operation: RetryQueueHoldOperation): boolean {
+    return this.retryQueueHoldOperation === operation;
+  }
+
+  private isRetryQueueHoldOperationCurrent(operation: RetryQueueHoldOperation): boolean {
+    return this.ownsRetryQueueHoldOperation(operation)
+      && operation.generation === this.retryQueueHoldGeneration
+      && operation.ownerUserId === this.resolveRestoreOwnerUserId()
+      && operation.authIdentityFence === this.authService.captureAuthIdentityFence();
+  }
+
+  private releaseRetryQueueHoldOperation(operation: RetryQueueHoldOperation): void {
+    if (!this.ownsRetryQueueHoldOperation(operation)) return;
+    this.retryQueueHoldOperation = null;
+    if (operation.kind === 'export') this.isExportingRetryQueueHold.set(false);
+  }
+
+  private abandonRetryQueueHoldOperation(
+    operation: RetryQueueHoldOperation,
+    error: RetryQueueDualSourceHoldError,
+  ): void {
+    if (!this.ownsRetryQueueHoldOperation(operation)) return;
+    this.releaseRetryQueueHoldOperation(operation);
+    this.pendingRetryQueueHold = null;
+    this.retryQueueHoldPreview.set(null);
+    this.retryQueueHoldError.set(this.retryQueueHoldErrorMessage(error));
+    this.retryQueueHoldStep.set('error');
+  }
+
+  private createRetryQueueHoldOwnerFence(
+    operation: RetryQueueHoldOperation,
+  ): RetryQueueDualSourceHoldOwnerFence {
+    const epoch = Math.max(1, operation.generation);
+    return createRetryQueueDualSourceHoldOwnerFence({
+      ownerUserId: operation.ownerUserId,
+      authIdentityFence: operation.authIdentityFence,
+      epoch,
+      verify: captured => this.isRetryQueueHoldOperationCurrent(operation)
+        && captured.ownerUserId === operation.ownerUserId
+        && captured.authIdentityFence === operation.authIdentityFence
+        && captured.epoch === epoch,
+    });
+  }
+  private retryQueueHoldErrorMessage(error: unknown): string {
+    if (error instanceof RetryQueueDualSourceRawSnapshotError) {
+      return '证据源读取失败或结构异常；未生成或写入证据包。';
+    }
+    if (!(error instanceof RetryQueueDualSourceHoldError)) {
+      return '证据包处理失败；未写回待同步队列。';
+    }
+    switch (error.code) {
+      case 'owner-fence-changed-after-commit':
+        return '证据已写入原账号隔离待核对区，但账号或会话已变化；未写回待同步队列。';
+      case 'owner-fence-changed':
+        return '账号或会话已变化；证据不会重绑到新账号，未写回待同步队列。';
+      case 'owner-mismatch':
+        return '证据包属于其他账号；未重绑账号。';
+      case 'digest-mismatch':
+        return '证据包摘要校验失败；未写入隔离区或待同步队列。';
+      case 'invalid-bundle':
+      case 'non-canonical-bundle':
+        return '证据包结构校验失败；未写入隔离区或待同步队列。';
+      case 'local-storage-unparseable':
+        return 'localStorage 原文无法解析；未生成或写入完整证据包。';
+      case 'snapshot-incomplete':
+        return '证据源读取不完整；未生成或写入完整证据包。';
+      case 'bundle-too-large':
+      case 'source-too-large':
+      case 'decode-budget-exceeded':
+        return '证据包超过安全读取上限；未写入隔离区或待同步队列。';
+      case 'hold-store-unavailable':
+      case 'hold-store-conflict':
+        return '隔离待核对区暂不可用或存在冲突；未写回待同步队列。';
+      case 'hold-store-commit-unknown':
+        return '隔离区写入结果未知；原证据仍保留，未写回待同步队列。请打开已保存列表核对。';
+      default:
+        return '证据包校验未通过；未写入隔离区或待同步队列。';
+    }
   }
 
   /** 取消/关闭恢复面板 */
@@ -1231,6 +1829,21 @@ export class LocalBackupUIService {
       // 权限已授予，启动自动备份
       this.localBackupService.startAutoBackup(projectsProvider, LOCAL_BACKUP_CONFIG.DEFAULT_INTERVAL_MS);
     }
+  }
+}
+
+async function readBoundedRetryQueueHoldFile(file: File): Promise<string> {
+  if (file.size > RETRY_QUEUE_DUAL_SOURCE_HOLD_BUNDLE_MAX_TEXT_BYTES) {
+    throw new RetryQueueDualSourceHoldError('bundle-too-large');
+  }
+  const bytes = await file.arrayBuffer();
+  if (bytes.byteLength > RETRY_QUEUE_DUAL_SOURCE_HOLD_BUNDLE_MAX_TEXT_BYTES) {
+    throw new RetryQueueDualSourceHoldError('bundle-too-large');
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    throw new RetryQueueDualSourceHoldError('invalid-bundle');
   }
 }
 

@@ -134,6 +134,9 @@ motion, and retain task nodes during reversal. Summary headers share 44px height
 
 ## Workspace chain review additions
 
+- `main.ts`, `src/utils/widget-bootstrap-entry-location.ts` and `src/widget-bootstrap/`: pre-workspace minimal Android bootstrap entry, session bridge, shared protocol client and callback surface. See runtime dependency-isolation and session-race specs; physical repeat-launch/read-back remains separate.
+- `src/services/retry-queue-dual-source-hold-bundle.ts` and `retry-queue-dual-source-hold-store.ts`: owner-private dual-source evidence codec, isolated persistence and validated re-export. Settings transfer supplies explicit preview/confirm; this is held evidence, not live-queue reconciliation or complete working-state recovery.
+
 - `src/utils/demo-workspace-origin.ts` and `src/services/demo-workspace.service.ts`: development-only UUID-origin routing and non-destructive reset; origin source is not a cloud account.
 - `src/utils/demo-fixture-manifest.ts`, `src/services/user-session-layer-5.service.ts`, `src/services/black-box.service.ts`, `src/services/dock-engine.service.ts`: durable seeding receipts, account exclusion and async owner checks.
 - `src/app/dev-preview/demo-workspace-preview.component.ts`: real Demo controls on isolated memory providers, default/result links; full current registry retained.

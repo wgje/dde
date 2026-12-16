@@ -193,8 +193,10 @@ export interface DataSafetyExportAdapterOptions<T> {
   readEvidence: (error: unknown, context: { ownerUserId: string; authFence: string | null }) => Promise<RawEvidenceRead>;
   ownerUserId: () => string | null;
   authFence: () => string | null;
-  initialOwnerUserId?: string;
+  initialOwnerUserId?: string | null;
   initialAuthFence?: string | null;
+  /** Additional fail-closed strict-export verdicts that may expose inspect-only raw evidence. */
+  isRawEvidenceError?: (error: unknown) => boolean;
 }
 
 export type DataSafetyExportResult<T> =
@@ -249,7 +251,9 @@ function assertOwnerFence(
 export async function adaptDataSafetyExport<T>(
   options: DataSafetyExportAdapterOptions<T>,
 ): Promise<DataSafetyExportResult<T>> {
-  const capturedOwner = options.initialOwnerUserId ?? options.ownerUserId();
+  const capturedOwner = options.initialOwnerUserId !== undefined
+    ? options.initialOwnerUserId
+    : options.ownerUserId();
   const capturedFence = options.initialAuthFence !== undefined ? options.initialAuthFence : options.authFence();
   if (capturedOwner) assertOwnerFence(capturedOwner, capturedFence, options);
 
@@ -263,9 +267,10 @@ export async function adaptDataSafetyExport<T>(
       deferredCloudUserState: strict.deferredCloudUserState ?? false,
     };
   } catch (error) {
-    if (!isConnectionIdentityExportError(error)) {
+    if (!isConnectionIdentityExportError(error) && !options.isRawEvidenceError?.(error)) {
       throw error;
     }
+    const rawEvidenceReason = error instanceof Error ? error.message : 'Raw evidence export required';
     // Raw evidence is owner-scoped: it may never be produced without a proven owner.
     if (!capturedOwner) {
       throw new Error('Export owner is unavailable');
@@ -281,7 +286,7 @@ export async function adaptDataSafetyExport<T>(
       evidence: buildRawEvidencePackage({
         exportedAt: new Date().toISOString(),
         ownerUserId: capturedOwner,
-        reason: error.message,
+        reason: rawEvidenceReason,
         source: evidenceRead.source,
         localState: evidenceRead.localState,
       }),

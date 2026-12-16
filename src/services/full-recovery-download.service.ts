@@ -1,13 +1,14 @@
 import { computed, Injectable, inject, signal } from '@angular/core';
 import { AuthService } from './auth.service';
 import { DisasterBackupService } from './disaster-backup.service';
+import { isBackupPreferenceEvidenceIncompleteError } from './disaster-backup-preference-evidence';
+import { buildRawEvidencePackage } from './data-safety-export-evidence';
 import { LoggerService } from './logger.service';
 import { ProjectStateService } from './project-state.service';
 import { ToastService } from './toast.service';
 import {
   isRetryQueueRawEvidenceIncomplete,
   isRetryQueueRawInspectError,
-  readRetryQueueRawEvidence,
   retryQueueRawInspectReasonOf,
   type RetryQueueRawInspectReason,
 } from './retry-queue-raw-evidence';
@@ -21,6 +22,19 @@ type FullRecoveryExportErrorCategory =
   | 'auth-fence'
   | 'url'
   | 'download';
+
+type FullRecoveryRawEvidenceState =
+  | {
+      kind: 'retry-queue';
+      ownerUserId: string;
+      fence: string | null;
+      reason: RetryQueueRawInspectReason;
+    }
+  | {
+      kind: 'raw-export';
+      ownerUserId: string;
+      fence: string | null;
+    };
 
 function buildDownloadFilename(prefix: string): string {
   return `${prefix}-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.json`;
@@ -39,11 +53,7 @@ export class FullRecoveryDownloadService {
   private readonly projectState = inject(ProjectStateService);
   private readonly toast = inject(ToastService);
   readonly exporting = signal(false);
-  private readonly rawEvidenceState = signal<{
-    ownerUserId: string;
-    fence: string | null;
-    reason: RetryQueueRawInspectReason;
-  } | null>(null);
+  private readonly rawEvidenceState = signal<FullRecoveryRawEvidenceState | null>(null);
   readonly rawEvidenceAvailable = computed(() => {
     const state = this.rawEvidenceState();
     const ownerUserId = this.auth.currentUserId();
@@ -72,6 +82,7 @@ export class FullRecoveryDownloadService {
       const { blob, deferredCloudUserState } = await this.backup.buildLocalBlob(projects, {
         autoBackupEnabled: false,
         autoBackupIntervalMs: 0,
+        requireRestorableMemoryCoverage: true,
       });
 
       errorCategory = 'auth-fence';
@@ -96,9 +107,13 @@ export class FullRecoveryDownloadService {
       const ownerUserId = this.auth.currentUserId();
       const reason = isRetryQueueRawInspectError(error) ? retryQueueRawInspectReasonOf(error) : null;
       this.rawEvidenceState.set(
-        reason && ownerUserId
-          ? { ownerUserId, fence: capturedFence, reason }
-          : null,
+        !ownerUserId
+          ? null
+          : isBackupPreferenceEvidenceIncompleteError(error)
+            ? { kind: 'raw-export', ownerUserId, fence: capturedFence }
+            : reason
+              ? { kind: 'retry-queue', ownerUserId, fence: capturedFence, reason }
+              : null,
       );
       // Never log the thrown error: backup/export errors can contain payload or URL data.
       this.logger.warn('完整恢复包导出失败', { stage, errorCategory });
@@ -131,14 +146,34 @@ export class FullRecoveryDownloadService {
       }
 
       errorCategory = 'read';
-      const evidence = await readRetryQueueRawEvidence({ ownerUserId, reason: rawState.reason });
+      let evidence: unknown;
+      let incomplete = true;
+      if (rawState.kind === 'retry-queue') {
+        const queueEvidence = await this.backup.readRetryQueueRawEvidenceForFailure(
+          { ownerUserId, authFence: fence },
+          rawState.reason,
+        );
+        evidence = queueEvidence;
+        incomplete = isRetryQueueRawEvidenceIncomplete(queueEvidence);
+      } else {
+        const raw = await this.backup.readRawExportEvidence(
+          () => this.projectState.getProjectsWithCurrentData(),
+          { ownerUserId, authFence: fence },
+        );
+        evidence = buildRawEvidencePackage({
+          exportedAt: new Date().toISOString(),
+          ownerUserId,
+          reason: 'preference-evidence-incomplete',
+          source: raw.source,
+          localState: raw.localState,
+        });
+      }
       if (this.auth.captureAuthIdentityFence() !== fence || this.auth.currentUserId() !== ownerUserId) {
         errorCategory = 'owner';
-        throw new Error('RetryQueue raw evidence owner changed');
+        throw new Error('Raw evidence owner changed');
       }
 
       errorCategory = 'download';
-      const incomplete = isRetryQueueRawEvidenceIncomplete(evidence);
       const blob = new Blob([JSON.stringify(evidence, null, 2)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       this.dispatchDownload(url, 'nanoflow-retry-queue-raw-evidence');
@@ -150,7 +185,7 @@ export class FullRecoveryDownloadService {
     } catch (error) {
       // Never log the thrown error: queue evidence can contain payload data.
       this.logger.warn('RetryQueue 原始证据导出失败', { stage, errorCategory });
-      this.toast.error('原始证据导出失败', '本地队列证据仍保留，请重试。');
+      this.toast.error('原始证据导出失败', '原始材料仍保留，请重试。');
       throw error;
     } finally {
       this.exporting.set(false);

@@ -23,6 +23,7 @@ const helpers = vm.runInNewContext(ts.transpileModule(functions + '\n({emptyOver
 { contract: () => contract, GENERATED_AT: '2026-08-03T00:00:00.000Z' });
 const paths: string[] = [];
 afterEach(() => { for (const p of paths.splice(0)) fs.rmSync(p, { recursive: true, force: true }); });
+const priorCurrentDigest = '10de5b7e89f344a19ef5df869765128aa254e641b2e4b4fac5c9eeef9bf17c58';
 const cases = [
   { relation: 'migration-index', table: 'public.tasks', columns: ['id'], method: 'btree',
     unique: true, concurrently: true, predicate: 'deleted_at is null' },
@@ -216,6 +217,38 @@ describe('registered current metadata extension and frozen predecessor', () => {
     expect(read.overlay).toEqual(value);
     expect(read.manifest.totalBytes).toBe(measured);
   });
+  it('publishes and reads the historical current digest from only REQUIRED_RUNTIME_CLOSURE', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'current-legacy-closure-')); paths.push(dir);
+    const bootstrap = require('../../../scripts/codegraph-worktree-bootstrap.cjs');
+    const required = [
+      'scripts/contracts/codegraph-overlay-current-legacy-schema.json',
+      'scripts/contracts/codegraph-overlay-current-legacy-generation.json',
+      'scripts/lib/codegraph-nanoflow-overlay-current-legacy-graph.cjs',
+      'scripts/lib/codegraph-nanoflow-overlay-current-legacy-supabase-android.cjs',
+      'scripts/lib/codegraph-nanoflow-overlay-current-legacy-typescript.cjs',
+    ];
+    expect(bootstrap.REQUIRED_RUNTIME_CLOSURE).toEqual(expect.arrayContaining(required));
+    const closure = bootstrap.REQUIRED_RUNTIME_CLOSURE.filter((file: string) =>
+      file.startsWith('scripts/lib/') || file.startsWith('scripts/contracts/'));
+    for (const file of closure) {
+      const target = path.join(dir, file); fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.copyFileSync(path.join(root, file), target);
+    }
+    const localPublisher = require(path.join(dir, 'scripts/lib/codegraph-overlay-generation-publisher.cjs'));
+    const localReader = require(path.join(dir, 'scripts/lib/codegraph-overlay-current-receipt.cjs'));
+    const digest = crypto.createHash('sha256').update('fixture').digest('hex');
+    const lease = { barrier: { state: 'HELD', owner: 'test', fence: 1, heldEpoch: 0 },
+      resource: { state: 'ACTIVE', kind: 'build', resourceId: 'codegraph-overlay-generation', owner: 'test', fence: 1, heldEpoch: 0 } };
+    const result = localPublisher.createOverlayGenerationPublisher({ readLeaseEvidence: () => lease,
+      transactionId: () => 'tx-' + 'c'.repeat(32) }).publish({ projectRoot: dir, overlay: overlay(cases[0], dir),
+      publishedAt: '2026-08-03T00:00:00.000Z', configDigest: digest, setupDigest: digest,
+      sourceManifestDigest: digest, toolchainDigest: digest, overlaySchemaDigest: priorCurrentDigest });
+    expect(result.current.overlaySchemaDigest).toBe(priorCurrentDigest);
+    const read = localReader.readOverlayCurrentReceipt(dir);
+    expect(read, JSON.stringify(read)).toMatchObject({ ok: true });
+    expect(read.current.overlaySchemaDigest).toBe(priorCurrentDigest);
+    expect(read.overlay.graph.nodes[0].metadata).toEqual(cases[0]);
+  });
   it('keeps prior metadata-v1 generations registered at their immutable digest', () => {
     const prior = current.selectOverlaySchemaProfile('3d75354f72feb599c53bb3a0b01ba3684d0556028e811f5f4746b60ded15aeb6');
     expect(prior.schema.OVERLAY_V1_SCHEMA_DIGEST).toBe('3d75354f72feb599c53bb3a0b01ba3684d0556028e811f5f4746b60ded15aeb6');
@@ -225,7 +258,6 @@ describe('registered current metadata extension and frozen predecessor', () => {
     expect(() => current.selectOverlaySchemaProfile('f'.repeat(64))).toThrow('unregistered');
     expect(predecessor.OVERLAY_V1_SCHEMA_DIGEST).toBe('0cf35177cabc7261e0d8aa7040d083acc4c5c5c03a3c966a19982d35192a9e22');
   });
-  const priorCurrentDigest = '10de5b7e89f344a19ef5df869765128aa254e641b2e4b4fac5c9eeef9bf17c58';
   const roundTrips = [
     ...cases.map(metadata => ({ metadata, schemaDigest: current.CURRENT_SCHEMA_DIGEST })),
     { metadata: cases[0], schemaDigest: priorCurrentDigest },

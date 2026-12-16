@@ -27,8 +27,12 @@
           队列冻结
         } @else if (legacyReviewCount() > 0) {
           {{ legacyReviewCount() }} 项待核对
+        } @else if (legacyReviewProjectionHasError()) {
+          同步错误
+        } @else if (actionableDeadLetterFailureCount() > 0) {
+          {{ actionableDeadLetterFailureCount() }} 失败
         } @else if (deadLetterCount() > 0) {
-          {{ deadLetterCount() }} 失败
+          同步错误
         } @else if (visibleSyncError()) {
           同步错误
         } @else if (!isQueueStorageReady()) {
@@ -110,8 +114,12 @@
           队列已暂停
         } @else if (legacyReviewCount() > 0) {
           {{ legacyReviewCount() }} 项待核对
+        } @else if (legacyReviewProjectionHasError()) {
+          同步错误
+        } @else if (actionableDeadLetterFailureCount() > 0) {
+          {{ actionableDeadLetterFailureCount() }} 项同步失败
         } @else if (deadLetterCount() > 0) {
-          {{ deadLetterCount() }} 项同步失败
+          同步错误
         } @else if (visibleSyncError()) {
           同步错误
         } @else if (!isQueueStorageReady()) {
@@ -147,7 +155,7 @@
           class="min-h-11 shrink-0 whitespace-nowrap rounded-lg bg-red-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-red-700 dark:bg-red-700 dark:hover:bg-red-600">
           <span data-testid="open-conflict-center-btn">处理冲突</span>
         </button>
-      } @else if (legacyReviewCount() === 0 && deadLetterCount() > 0) {
+      } @else if (legacyReviewCount() === 0 && actionableDeadLetterFailureCount() > 0) {
         <button
           type="button"
           data-testid="sync-status-review-failures"
@@ -225,8 +233,8 @@
 
     @if (isCriticalState()) {
       <div class="mx-3 mb-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm leading-5 text-red-700 dark:border-red-800 dark:bg-red-900/20 dark:text-red-300">
-        @if (deadLetterCount() > preservedRemoteFocusConflictCount()) {
-          {{ deadLetterCount() - preservedRemoteFocusConflictCount() }} 个操作失败，请先导出完整恢复包核对
+        @if (actionableDeadLetterFailureCount() > 0) {
+          {{ actionableDeadLetterFailureCount() }} 个操作失败，请先导出完整恢复包核对
         } @else {
           {{ pendingCount() }} 个操作待同步，请连接网络
         }
@@ -237,7 +245,7 @@
       <div class="mx-3 mb-3">
         <button type="button" (click)="showDeadLetters.set(!showDeadLetters()); $event.stopPropagation()"
           class="flex min-h-11 w-full items-center justify-between rounded-lg px-1 text-left text-sm font-medium text-red-700 dark:text-red-300">
-          <span>{{ deadLetterCount() }} 个失败操作</span>
+          <span>{{ actionableDeadLetterFailureCount() }} 个失败操作</span>
           <span class="text-[13px] font-normal text-stone-500 dark:text-stone-400">{{ showDeadLetters() ? '收起' : '查看' }}</span>
         </button>
         @if (showDeadLetters()) {
@@ -358,11 +366,11 @@
         <p class="rounded-lg bg-red-50 px-3 py-2 text-sm leading-5 text-red-700 dark:bg-red-900/20 dark:text-red-300">{{ visibleSyncError() }}</p>
       }
 
-      @if (pendingCount() > 0 || deadLetterCount() > 0) {
+      @if (pendingCount() > 0 || actionableDeadLetterFailureCount() > 0) {
         <div class="flex items-center justify-between gap-2">
           <p class="text-sm text-stone-700 dark:text-stone-200">
-            @if (deadLetterCount() > 0) {
-              {{ deadLetterCount() }} 个失败操作
+            @if (actionableDeadLetterFailureCount() > 0) {
+              {{ actionableDeadLetterFailureCount() }} 个失败操作
             } @else {
               {{ pendingCount() }} 项待同步
             }
@@ -387,7 +395,7 @@
       @if (deadLetterCount() > 0) {
         <div class="rounded-lg bg-red-50 px-3 py-2 dark:bg-red-900/20">
           <div class="flex items-center justify-between gap-2">
-            <span class="text-sm font-medium text-red-700 dark:text-red-300">{{ deadLetterCount() }} 个失败操作</span>
+            <span class="text-sm font-medium text-red-700 dark:text-red-300">{{ actionableDeadLetterFailureCount() }} 个失败操作</span>
             <button (click)="showDeadLetters.set(!showDeadLetters()); $event.stopPropagation()"
               class="min-h-11 px-2 text-sm text-red-700 hover:text-red-800 dark:text-red-300">
               {{ showDeadLetters() ? '收起' : '详情' }}

@@ -15,6 +15,8 @@ source_paths:
   - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetDurableReplayCoordinator.kt
   - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetGateReplayWorker.kt
   - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetRepository.kt
+  - android/app/src/main/java/app/nanoflow/host/NanoflowTwaLauncherActivity.kt
+  - android/app/src/main/java/app/nanoflow/host/NanoflowBootstrapContract.kt
   - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetActionActivity.kt
   - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetActionService.kt
   - android/app/src/main/java/app/nanoflow/host/NanoflowWidgetReplayEvidenceShare.kt
@@ -62,7 +64,21 @@ NanoFlow 当前只保留 Android 手机端小组件路径。它适合在桌面�
 2. 如果你看到 `Widget 尚未连接`、`请先打开 NanoFlow 完成初始化` 或 `打开 NanoFlow 后会自动完成绑定并刷新摘要`，点按组件或直接打开 NanoFlow。
 3. 宿主会把你带到 NanoFlow 的 Android/TWA 打开链路。Web 侧会在当前登录会话下完成 widget register，然后回跳到宿主的 `nanoflow-widget://bootstrap` 回调。
 
+取得有效初始化票据后，宿主使用与普通工作区分开的固定会话打开绑定页面，保留原工作页和待同步内容；重复初始化复用这个绑定会话，避免每次点击都创建新的会话。普通打开工作区仍沿用原来的复用方式。这项分流不等于绑定已完成，仍须等待回跳被接受和首轮摘要刷新。
+
+如果初始化仍弹出“离开此网站，可能不会保存更改”，先取消，保留当前页面并导出本地恢复材料；不要为绑定清空队列或清除浏览器数据。无法取得票据时，本轮准备会明确失败，不会退回普通工作区冒充初始化成功。验收须同时核对首次初始化和连续重试，不能只看启动画面。
+
 绑定完成期间如果登录会话发生变化，NanoFlow 会丢弃陈旧回调，不会把旧账号的结果写回当前会话；绑定失败会保留可重试状态，并提示重新打开 NanoFlow 小组件。
+
+### 绑定链路里会发生什么
+
+1. **创建**：系统给新组件一个 `appWidgetId`，宿主先为本实例生成一次性 nonce，并等待当前账号就绪。
+2. **owner-context**：Web 用已登录账号向服务端确认这个 host 属于谁。服务端如果已有该账号在这个 host 上的实例，会返回原 instance id；客户端不会另造一个新 UUID。
+3. **手势返回**：Chrome 不允许脚本在没有用户手势时打开 `nanoflow-widget://`。页面会显示「完成 Android 小组件初始化」卡片，点「返回小组件」或「兼容模式回跳」才算完成这一步。
+4. **register**：宿主带着最终 nonce 再次打开应用，Web 完成 register 并拿到短期 widget token，随后回调宿主提交绑定。
+5. **ACTIVE 与刷新**：绑定提交成功后宿主才排第一次定向刷新；摘要可能晚于「已连接」状态出现。
+
+短期 ticket 的有效期是 5 分钟。超过有效期、切换账号或 host/instance scope 不一致时，这次回跳会被拒绝并回到 setup；需要回桌面重新点组件发起新一轮绑定。
 
 用户可以这样确认绑定已经完成：
 
@@ -182,8 +198,17 @@ NanoFlow 当前只保留 Android 手机端小组件路径。它适合在桌面�
 | 离线 | 断网后查看缓存并执行一次合成动作，再恢复网络 | 缓存可读；待同步可查；恢复后只产生一次业务效果 |
 | 适配 | 在默认尺寸、横向拉伸、纵向拉伸、旋转、字体放大下各观察一次 | 无裁切、重叠、空白或不可点区域；内容随尺寸重排 |
 | 账号隔离 | 用两个测试账号按 A→B→A 切换 | B 期间不显示 A 摘要；旧请求不提交给 B；回到 A 能恢复或明确重绑 |
+| 手势返回 | 在回跳卡片出现后点「返回小组件」，再观察宿主回调 | 派发后请求没有被提前清掉；刷新后卡片仍能重新出现 |
+| 刷新恢复 | 回跳卡片出现后刷新页面（票据仍在 5 分钟内） | 卡片重新出现；服务端重兑返回同一结果，没有产生第二次业务效果 |
+| 日志证据 | 一次点击后同时收集 Android 遥测、Edge 计时与 Web 警告 | 能按时间对上本次 launch、callback phase/received/accepted/rejected(reason)、票据阶段耗时和服务端 receipt；日志不要求也不应输出原始 nonce、ticket 或 token |
 
 只有一台设备时，“手机实机布局”和“跨设备延迟”不能由平板结果代替，应记为未验证。测试结束后恢复网络、旋转和字体设置，只删除本轮新建的组件。
+
+本轮回跳请求保留与重兑续接只有单元测试覆盖，**尚未在物理手机上完成实机验收**；上面的手势返回、刷新恢复和日志证据仍需按测试机流程逐项读回。
+
+Android 侧可核对的遥测事件包括 `widget_bootstrap_nonce_issued`、`widget_twa_launch_started`、`widget_twa_launch_prepare_failed`、`widget_bootstrap_callback_received`、`widget_bootstrap_callback_rejected`（带固定 `reason`）、`widget_bootstrap_callback_accepted` 和 `widget_refresh_succeeded`。回调事件带固定 `phase`（`owner-context`、`register`、`legacy` 或 `unknown`）；owner-context 也明确记录 received/accepted/rejected，不再只靠下一阶段推断。`widget_refresh_succeeded` 只表示本轮渲染已提交，同时记录 `bindingState`（如 `unbound`、`expired`、`recovery-required`、`bound`）和受限格式的 `summaryCode`；它不能单独作为绑定 ACTIVE 证据。
+
+Edge 票据 issue 记录 `widget_ticket_issue_timing`，只包含阶段、结果、受限毫秒耗时（limits、IP/device 限额、device lookup、seal、总耗时），不输出设备/实例/用户 ID、ticket 值或 token。limits 只合并同一时刻正在进行的读取，不缓存已完成配置，避免配置回退后短暂放宽限额。Web 侧对应警告包括「改为等待用户显式回跳」「回跳失败，保留请求等待重试」和「bootstrap 失败」。服务端应能用该次请求对应的 `widget_bootstrap_receipts` 行确认 owner-context 是否真正重兑；没有 receipt 时不能把问题归到 finalize。
 
 ## 隐私和本地缓存
 
@@ -255,3 +280,18 @@ NanoFlow 当前只保留 Android 手机端小组件路径。它适合在桌面�
 从桌面小组件进入时，启动参数会先保留在当前页面，直到当前账号已就绪，并且绑定请求已经写入本地存储、读回内容与当前请求一致。登录未完成、账号切换、存储不可用或读回不一致时不会清掉唯一的启动参数，页面重新加载后可以再次尝试。
 
 确认写入后才会清理启动参数；清理期间如果路由已经改变，旧的清理任务会放弃导航，不覆盖用户当前页面。小组件回跳卡片显示在 Gate 之上，返回按钮只负责发起宿主回跳，不会替用户完成 Gate 条目。
+
+HTTP 成功只代表服务端已经返回可验证的回跳结果，不代表 Chrome 已经离开页面。此时页面会保留这份 owner 绑定的待回跳请求，并继续显示回跳卡片，直到用户点「返回小组件」「兼容模式回跳」或「暂时留在当前页面」。
+
+- 点按前后刷新页面：都会重新校验当前账号、请求 scope 和 5 分钟 ticket；一致且服务端仍能幂等重兑时，回跳卡片会再次出现。
+- ticket 过期、账号变化或 scope 不一致：回跳请求被拒绝并回到 setup，需要重新点桌面组件。
+- 点「暂时留在当前页面」：显式清理这次待回跳请求，之后要重新点组件。
+- 点按返回不会清掉请求：无论 location.assign 是否抛错，页面都不假设已经送达；请求会保留到显式「暂时留在当前页面」、ticket 过期或账号失配，或下一次可信 phase 捕获替换。
+
+### 票据请求的诊断读回
+
+后续候选会在普通工作区启动前分流小组件初始化，仅打开会话确认与回跳界面。新的固定初始化会话与普通工作区、旧初始化会话分开；旧页及其未保存保护继续保留。该入口仍须通过重复启动、注册回调与实例状态的实机核验，不能仅凭页面打开判为绑定成功。
+
+支持人员可按一次请求的 `attemptId` 关联 `widget_ticket_transport_stage`，同时核对 `phase`（确认账号或注册）、HTTP 状态、响应字节数和失败前的最后阶段。`attemptId` 是本机临时诊断编号，不会成为请求参数。日志不记录请求地址、正文、响应内容、凭据或异常原文。
+
+请求已发送但未收到响应头时，应保留现场，区分网络等待与宿主回跳；HTTP 200 也不能单独证明回调已送达。仍须看到 `widget_bootstrap_callback_accepted` 和当前实例状态读回，才能把绑定步骤记为通过。此诊断增强不改变请求超时或重试策略。

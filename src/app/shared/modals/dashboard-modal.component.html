@@ -538,7 +538,7 @@
         @if (deadLetterCount() > 0) {
           <div class="space-y-3">
             <div class="flex items-center justify-between">
-              <h3 class="text-sm font-semibold text-stone-700 dark:text-stone-200">失败的操作 ({{ deadLetterCount() }})</h3>
+              <h3 class="text-sm font-semibold text-stone-700 dark:text-stone-200">失败的操作 ({{ actionableDeadLetterFailureCount() }})</h3>
               <button (click)="clearAllDeadLetters()" [disabled]="hasExplicitConflictRecovery()"
                 [title]="hasExplicitConflictRecovery() ? '包含待核对的冲突证据，请先导出并逐项处理；不能清空' : '清空失败记录'"
                 class="text-sm text-red-600 dark:text-red-400 hover:text-red-700 dark:hover:text-red-300 font-medium">

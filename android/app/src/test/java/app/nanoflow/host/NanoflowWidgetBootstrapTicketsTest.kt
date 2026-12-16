@@ -10,11 +10,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.*
+import java.io.EOFException
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.ConnectException
+import java.net.ProtocolException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLHandshakeException
 import okhttp3.mockwebserver.Dispatcher
@@ -26,16 +29,62 @@ import okhttp3.tls.HeldCertificate
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLog
 import kotlin.test.*
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class NanoflowWidgetBootstrapTicketsTest {
+  private fun NanoflowWidgetOwnerPreparation.requireReady(): NanoflowWidgetOwnerIdentityState =
+    (this as NanoflowWidgetOwnerPreparation.Ready).state
+
   private fun uuid(n: Int) = "%08x-1000-4000-8000-%012x".format(n, n)
   private val at = 1_800_000_000_000L
   private fun scope() = WidgetBridgeContext(uuid(1), uuid(2), "synthetic-native-secret", "test/3", uuid(3), "42",
     uuid(4), "2x2", "synthetic-push", "owner-context", null)
   private val opaque = "v1." + "a".repeat(16) + "." + "b".repeat(48)
+  private fun transportStageEvents(): List<JsonObject> =
+    ShadowLog.getLogsForTag("NanoFlowWidget").mapNotNull { log ->
+      runCatching { Json.parseToJsonElement(log.msg).jsonObject }
+        .getOrNull()
+        ?.takeIf { it["event"]?.jsonPrimitive?.contentOrNull == "widget_ticket_transport_stage" }
+    }
+
+  private fun requireSingleAttemptId(events: List<JsonObject>): String {
+    val attemptIds = events.mapNotNull { it["attemptId"]?.jsonPrimitive?.contentOrNull }.distinct()
+    assertEquals(1, attemptIds.size, "transport events must carry one random attempt UUID")
+    val attemptId = attemptIds.single()
+    UUID.fromString(attemptId)
+    return attemptId
+  }
+
+  private suspend fun awaitTransportCallEnd(attemptId: String, timeoutMs: Long = 1_000L) {
+    withTimeout(timeoutMs) {
+      while (transportStageEvents().none {
+          it["attemptId"]?.jsonPrimitive?.contentOrNull == attemptId
+            && it["stage"]?.jsonPrimitive?.contentOrNull == "callEnd"
+        }) {
+        delay(5L)
+      }
+    }
+  }
+  private fun assertSafeTransportTelemetry(events: List<JsonObject>) {
+    val serialized = events.joinToString("\n")
+    listOf(
+      "synthetic-native-secret",
+      "synthetic-push",
+      uuid(1),
+      uuid(2),
+      uuid(3),
+      uuid(4),
+      "https://",
+      "/functions/v1/",
+      "widgetBootstrapTicket",
+      "requestBody",
+    ).forEach { forbidden ->
+      assertFalse(serialized.contains(forbidden), "transport telemetry leaked forbidden material: $forbidden")
+    }
+  }
   private fun response(body: String, transform: (MutableMap<String, JsonElement>) -> Unit = {}): String {
     val request = Json.parseToJsonElement(body).jsonObject
     val row = request.filterKeys { it in setOf("ticketId", "phase", "deviceId", "installationId", "hostInstanceId",
@@ -201,7 +250,7 @@ class NanoflowWidgetBootstrapTicketsTest {
       val store = NanoflowWidgetStore(context, secure)
       store.ensureInstanceId(7)
       store.persistSizeBucket(7, "2x2")
-      val state = store.ownerBinding.prepare(7, store.ensureDeviceIdentity(), "   ")
+      val state = store.ownerBinding.prepare(7, store.ensureDeviceIdentity(), "   ").requireReady()
       assertNull(state.pending?.instanceId)
       assertNull(store.readPendingBootstrap(7)?.requestedPushToken)
     } finally {
@@ -218,13 +267,13 @@ class NanoflowWidgetBootstrapTicketsTest {
       val identity = store.ensureDeviceIdentity()
       store.ensureInstanceId(7)
       store.persistSizeBucket(7, "2x2")
-      val first = store.ownerBinding.prepare(7, identity, null)
+      val first = store.ownerBinding.prepare(7, identity, null).requireReady()
       val contextNonce = checkNotNull(first.pending).nonce
       assertTrue(store.ownerBinding.select(
         WidgetOwnerContextPayload(identity.installationId, identity.deviceId, "7", contextNonce, uuid(20), null),
         NanoflowWidgetOwnerScope(identity.installationId, identity.deviceId, "7"),
       ))
-      val register = store.ownerBinding.prepare(7, identity, null)
+      val register = store.ownerBinding.prepare(7, identity, null).requireReady()
       val registerPending = checkNotNull(register.pending)
       // Keep the owner JSON valid but break the independent nonce mirror.
       context.widgetDataStore.edit { prefs ->
@@ -232,7 +281,7 @@ class NanoflowWidgetBootstrapTicketsTest {
         prefs[androidx.datastore.preferences.core.longPreferencesKey("instance.bootstrapIssuedAt.7")] = registerPending.issuedAtMs
       }
       assertEquals(uuid(99), store.readPendingBootstrap(7)?.nonce)
-      val restarted = store.ownerBinding.prepare(7, identity, null)
+      val restarted = store.ownerBinding.prepare(7, identity, null).requireReady()
       val restartedPending = checkNotNull(restarted.pending)
       assertEquals(NanoflowWidgetOwnerStage.OWNER_CONTEXT_PENDING, restartedPending.stage)
       assertNotEquals(uuid(99), restartedPending.nonce)
@@ -241,12 +290,97 @@ class NanoflowWidgetBootstrapTicketsTest {
     }
   }
 
-  @Test fun `ticket transport budgets cover measured cold issuance latency`() {
-    val client = newTicketHttpClientBuilder().build()
-    assertEquals(11_000, client.callTimeoutMillis)
-    assertEquals(2_000, client.connectTimeoutMillis)
-    assertEquals(8_000, client.readTimeoutMillis)
-    assertEquals(1_000, client.writeTimeoutMillis)
+  @Test fun `owner context adopts the server instance id for a returning owner`() = runBlocking {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    context.widgetDataStore.edit { it.clear() }
+    try {
+      val secure = context.getSharedPreferences("tickets-server-instance-${System.nanoTime()}", Context.MODE_PRIVATE)
+      val store = NanoflowWidgetStore(context, secure)
+      val identity = store.ensureDeviceIdentity()
+      store.ensureInstanceId(7)
+      store.persistSizeBucket(7, "2x2")
+      val contextState = store.ownerBinding.prepare(7, identity, null).requireReady()
+      val contextNonce = checkNotNull(contextState.pending).nonce
+      val serverInstance = uuid(303)
+
+      assertTrue(store.ownerBinding.select(
+        WidgetOwnerContextPayload(identity.installationId, identity.deviceId, "7", contextNonce, uuid(30), serverInstance),
+        NanoflowWidgetOwnerScope(identity.installationId, identity.deviceId, "7"),
+      ))
+
+      val registerState = store.ownerBinding.prepare(7, identity, null).requireReady()
+      val registerPending = checkNotNull(registerState.pending)
+      assertEquals(NanoflowWidgetOwnerStage.REGISTER_PENDING, registerPending.stage)
+      assertEquals(serverInstance, registerPending.instanceId)
+    } finally {
+      context.widgetDataStore.edit { it.clear() }
+    }
+  }
+  @Test fun `real HTTP delay matrix maps a budget to response success or read timeout`() = runBlocking {
+    val certificate = HeldCertificate.Builder().addSubjectAlternativeName("localhost").build()
+    val serverCertificates = HandshakeCertificates.Builder().heldCertificate(certificate).build()
+    val clientCertificates = HandshakeCertificates.Builder()
+      .addTrustedCertificate(certificate.certificate)
+      .build()
+    val server = MockWebServer()
+    server.useHttps(serverCertificates.sslSocketFactory(), false)
+    val headersDelayMs = java.util.concurrent.atomic.AtomicLong(100L)
+    server.dispatcher = object : Dispatcher() {
+      override fun dispatch(request: RecordedRequest): MockResponse {
+        val body = request.body.readUtf8()
+        return MockResponse()
+          .setResponseCode(200)
+          .setHeadersDelay(headersDelayMs.get(), TimeUnit.MILLISECONDS)
+          .setBody(response(body))
+      }
+    }
+    server.start()
+    try {
+      val budget = defaultTicketTransportBudget.copy(
+        connectTimeoutMs = 300,
+        writeTimeoutMs = 300,
+        readTimeoutMs = 220,
+        callTimeoutMs = 800,
+        totalTimeoutMs = 1_000,
+      )
+      val client = newTicketHttpClientBuilder(budget = budget)
+        .sslSocketFactory(clientCertificates.sslSocketFactory(), clientCertificates.trustManager)
+        .hostnameVerifier { _, _ -> true }
+        .build()
+      val endpoint = server.url("/functions/v1/widget-bootstrap-ticket").toString()
+      val successScope = scope()
+
+      ShadowLog.clear()
+      val issued = NanoflowWidgetBootstrapTickets(
+        now = { at }, endpoint = endpoint, client = client, send = null,
+      ).attach(successScope) { true }
+      assertEquals(opaque, issued.bootstrapTicket)
+      val successEvents = transportStageEvents()
+      val headers = assertNotNull(successEvents.firstOrNull {
+        it["stage"]?.jsonPrimitive?.contentOrNull == "responseHeadersStart"
+      })
+      assertTrue(assertNotNull(headers["elapsedMs"]?.jsonPrimitive?.longOrNull) >= 80L)
+      assertFalse(successEvents.any { it["stage"]?.jsonPrimitive?.contentOrNull == "callFailed" })
+
+      headersDelayMs.set(350L)
+      val timeoutScope = scope().copy(bootstrapNonce = uuid(13))
+
+      ShadowLog.clear()
+      assertEquals(TICKET_REASON_READ, assertFailsWith<NanoflowWidgetBootstrapTicketUnavailable> {
+        NanoflowWidgetBootstrapTickets(
+          now = { at }, endpoint = endpoint, client = client, send = null,
+        ).attach(timeoutScope) { true }
+      }.reason)
+      val timeoutEvents = transportStageEvents()
+      val failed = assertNotNull(timeoutEvents.lastOrNull {
+        it["stage"]?.jsonPrimitive?.contentOrNull == "callFailed"
+      })
+      assertEquals("requestHeadersEnd", failed["lastStage"]?.jsonPrimitive?.contentOrNull)
+      assertFalse(timeoutEvents.any { it["stage"]?.jsonPrimitive?.contentOrNull == "responseHeadersStart" })
+      assertEquals("owner-context", failed["phase"]?.jsonPrimitive?.contentOrNull)
+    } finally {
+      server.shutdown()
+    }
   }
   @Test fun `real TLS ticket response accepts a valid body`() = runBlocking {
     val certificate = HeldCertificate.Builder().addSubjectAlternativeName("localhost").build()
@@ -273,7 +407,34 @@ class NanoflowWidgetBootstrapTicketsTest {
         endpoint = server.url("/functions/v1/widget-bootstrap-ticket").toString(),
         client = client,
       )
+
+      ShadowLog.clear()
       assertEquals(opaque, issuer.attach(scope()) { true }.bootstrapTicket)
+      val firstEvents = transportStageEvents()
+      val firstAttemptId = requireSingleAttemptId(firstEvents)
+      assertTrue(firstEvents.all { it["phase"]?.jsonPrimitive?.contentOrNull == "owner-context" })
+      val headers = assertNotNull(firstEvents.firstOrNull {
+        it["stage"]?.jsonPrimitive?.contentOrNull == "responseHeadersEnd"
+      })
+      assertEquals(200, headers["httpStatus"]?.jsonPrimitive?.intOrNull)
+      val bodyEnd = assertNotNull(firstEvents.firstOrNull {
+        it["stage"]?.jsonPrimitive?.contentOrNull == "responseBodyEnd"
+      })
+      assertTrue(assertNotNull(bodyEnd["bodyBytes"]?.jsonPrimitive?.longOrNull) > 0L)
+      assertSafeTransportTelemetry(firstEvents)
+      awaitTransportCallEnd(firstAttemptId)
+
+      ShadowLog.clear()
+      assertEquals(
+        opaque,
+        issuer.attach(scope().copy(bootstrapNonce = uuid(5), bootstrapPhase = "register")) { true }.bootstrapTicket,
+      )
+      val secondEvents = transportStageEvents()
+      assertTrue(secondEvents.all { it["phase"]?.jsonPrimitive?.contentOrNull == "register" })
+      val secondAttemptId = requireSingleAttemptId(secondEvents)
+      assertNotEquals(firstAttemptId, secondAttemptId)
+      awaitTransportCallEnd(secondAttemptId)
+      assertSafeTransportTelemetry(secondEvents)
     } finally {
       server.shutdown()
     }
@@ -330,6 +491,43 @@ class NanoflowWidgetBootstrapTicketsTest {
     assertEquals(TICKET_REASON_TLS, classifyTicketTransportFailure(SSLHandshakeException("tls")))
     assertEquals(TICKET_REASON_TRANSPORT, classifyTicketTransportFailure(IOException("boom")))
     assertEquals("http-409", ticketHttpStatusReason(409))
+
+    assertEquals(
+      TicketTransportExceptionCategory.CONNECT_TIMEOUT,
+      classifyTicketTransportExceptionCategory(InterruptedIOException("connect timed out")),
+    )
+    assertEquals(
+      TicketTransportExceptionCategory.SOCKET_TIMEOUT,
+      classifyTicketTransportExceptionCategory(SocketTimeoutException("read timed out")),
+    )
+    assertEquals(
+      TicketTransportExceptionCategory.CONNECT_REFUSED,
+      classifyTicketTransportExceptionCategory(ConnectException("refused")),
+    )
+    assertEquals(
+      TicketTransportExceptionCategory.INTERRUPTED_IO,
+      classifyTicketTransportExceptionCategory(InterruptedIOException("timeout")),
+    )
+    assertEquals(
+      TicketTransportExceptionCategory.UNKNOWN_HOST,
+      classifyTicketTransportExceptionCategory(UnknownHostException("host")),
+    )
+    assertEquals(
+      TicketTransportExceptionCategory.TLS,
+      classifyTicketTransportExceptionCategory(SSLHandshakeException("tls")),
+    )
+    assertEquals(
+      TicketTransportExceptionCategory.EOF,
+      classifyTicketTransportExceptionCategory(EOFException("eof")),
+    )
+    assertEquals(
+      TicketTransportExceptionCategory.PROTOCOL,
+      classifyTicketTransportExceptionCategory(ProtocolException("protocol")),
+    )
+    assertEquals(
+      TicketTransportExceptionCategory.IO_OTHER,
+      classifyTicketTransportExceptionCategory(IOException("boom")),
+    )
   }
 
   @Test fun `real ticket response path maps status size and read timeout`() = runBlocking {
@@ -361,11 +559,52 @@ class NanoflowWidgetBootstrapTicketsTest {
         issuer().attach(scope()) { true }
       }.reason)
 
+      ShadowLog.clear()
       server.enqueue(MockResponse().setResponseCode(200).setBody("{}").setBodyDelay(2, TimeUnit.SECONDS))
       assertEquals(TICKET_REASON_READ, assertFailsWith<NanoflowWidgetBootstrapTicketUnavailable> {
         issuer().attach(scope()) { true }
       }.reason)
       assertTrue(stages.contains("callFailed"))
+      val allTimeoutEvents = transportStageEvents()
+      val failed = assertNotNull(allTimeoutEvents.lastOrNull {
+        it["stage"]?.jsonPrimitive?.contentOrNull == "callFailed"
+      })
+      val failedAttemptId = assertNotNull(failed["attemptId"]?.jsonPrimitive?.contentOrNull)
+      UUID.fromString(failedAttemptId)
+      val timeoutEvents = allTimeoutEvents.filter {
+        it["attemptId"]?.jsonPrimitive?.contentOrNull == failedAttemptId
+      }
+      assertTrue(timeoutEvents.size >= 2, "a failed call must have correlated stage events")
+      assertEquals(TICKET_REASON_READ, failed["failureReason"]?.jsonPrimitive?.contentOrNull)
+      assertEquals("socket-timeout", failed["exceptionCategory"]?.jsonPrimitive?.contentOrNull)
+      assertTrue(failed["lastStage"]?.jsonPrimitive?.contentOrNull in setOf("responseHeadersEnd", "responseBodyStart"))
+      assertEquals(200, failed["httpStatus"]?.jsonPrimitive?.intOrNull)
+      assertEquals("owner-context", failed["phase"]?.jsonPrimitive?.contentOrNull)
+      assertSafeTransportTelemetry(timeoutEvents)
+
+      stages.clear()
+      ShadowLog.clear()
+      server.enqueue(MockResponse().setResponseCode(200).setBody("{}").setHeadersDelay(2, TimeUnit.SECONDS))
+      assertEquals(TICKET_REASON_READ, assertFailsWith<NanoflowWidgetBootstrapTicketUnavailable> {
+        issuer().attach(scope()) { true }
+      }.reason)
+      val headerEvents = transportStageEvents()
+      val headerFailure = assertNotNull(headerEvents.lastOrNull {
+        it["stage"]?.jsonPrimitive?.contentOrNull == "callFailed"
+      })
+      val headerAttemptId = assertNotNull(headerFailure["attemptId"]?.jsonPrimitive?.contentOrNull)
+      UUID.fromString(headerAttemptId)
+      val headerAttemptEvents = headerEvents.filter {
+        it["attemptId"]?.jsonPrimitive?.contentOrNull == headerAttemptId
+      }
+      assertEquals("requestHeadersEnd", headerFailure["lastStage"]?.jsonPrimitive?.contentOrNull)
+      assertNull(headerFailure["httpStatus"]?.jsonPrimitive?.intOrNull)
+      assertEquals("socket-timeout", headerFailure["exceptionCategory"]?.jsonPrimitive?.contentOrNull)
+      assertEquals("owner-context", headerFailure["phase"]?.jsonPrimitive?.contentOrNull)
+      assertFalse(headerAttemptEvents.any {
+        it["stage"]?.jsonPrimitive?.contentOrNull == "responseHeadersStart"
+      })
+      assertSafeTransportTelemetry(headerAttemptEvents)
     } finally {
       server.shutdown()
     }

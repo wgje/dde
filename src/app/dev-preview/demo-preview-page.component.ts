@@ -6,7 +6,7 @@ import { DemoTextFiltersPreviewComponent } from './demo-text-filters-preview.com
 import { DemoTextLayoutPreviewComponent } from './demo-text-layout-preview.component';
 import { DemoQueueRestorePreviewComponent } from './demo-queue-restore-preview.component';
 import { DemoTaskArchivePreviewComponent } from './demo-task-archive-preview.component';
-import { ChangeDetectionStrategy, Component, afterNextRender, computed, input } from '@angular/core';
+import { ChangeDetectionStrategy, Component, afterNextRender, computed, inject, input } from '@angular/core';
 import { DemoDesktopDockPreviewComponent } from './demo-desktop-dock-preview.component';
 import { DemoTaskTreePreviewComponent } from './demo-task-tree-preview.component';
 import { DemoFlowControlsPreviewComponent } from './demo-flow-controls-preview.component';
@@ -26,12 +26,14 @@ import { DemoDockFocusPreviewComponent } from './demo-dock-focus-preview.compone
 import { DemoTaskPreviewComponent } from './demo-task-preview.component';
 import { DemoPreviewSurfacesComponent } from './demo-preview-surfaces.component';
 import { DemoStartupHintOverlayPreviewComponent } from './demo-startup-hint-overlay-preview.component';
+import { DemoWidgetBootstrapPreviewComponent } from './demo-widget-bootstrap-preview.component';
 import { resolveDemoPreviewScenario } from './demo-preview-registry';
+import { BootStageService } from '../../services/boot-stage.service';
 
 /** Deliberately does not inject workspace/auth/sync/persistence services. */
 @Component({
   selector: 'app-demo-preview-page', standalone: true,
-  imports: [DemoAttachmentHoldPreviewComponent, DemoWorkspacePreviewComponent, DemoTextViewPreviewComponent, DemoSidebarPreviewComponent, DemoTextFiltersPreviewComponent, DemoTextLayoutPreviewComponent, DemoQueueRestorePreviewComponent, DemoTaskArchivePreviewComponent, DemoDockEntryPreviewComponent, DemoDockFocusPreviewComponent, DemoFlowPanelsPreviewComponent, DemoFeedbackPreviewComponent, DemoFocusShellPreviewComponent, DemoFlowControlsPreviewComponent, DemoTextListsPreviewComponent, DemoControlsPreviewComponent, DemoKnowledgePreviewComponent, DemoDesktopDockPreviewComponent, DemoTaskTreePreviewComponent, DemoBlackBoxPreviewComponent, DemoFlowPreviewComponent, DemoFocusDecisionPreviewComponent, DemoDashboardPreviewComponent, DemoDockPreviewComponent, DemoTaskPreviewComponent, DemoPreviewSurfacesComponent, DemoStartupHintOverlayPreviewComponent],
+  imports: [DemoAttachmentHoldPreviewComponent, DemoWorkspacePreviewComponent, DemoTextViewPreviewComponent, DemoSidebarPreviewComponent, DemoTextFiltersPreviewComponent, DemoTextLayoutPreviewComponent, DemoQueueRestorePreviewComponent, DemoTaskArchivePreviewComponent, DemoDockEntryPreviewComponent, DemoDockFocusPreviewComponent, DemoFlowPanelsPreviewComponent, DemoFeedbackPreviewComponent, DemoFocusShellPreviewComponent, DemoFlowControlsPreviewComponent, DemoTextListsPreviewComponent, DemoControlsPreviewComponent, DemoKnowledgePreviewComponent, DemoDesktopDockPreviewComponent, DemoTaskTreePreviewComponent, DemoBlackBoxPreviewComponent, DemoFlowPreviewComponent, DemoFocusDecisionPreviewComponent, DemoDashboardPreviewComponent, DemoDockPreviewComponent, DemoTaskPreviewComponent, DemoPreviewSurfacesComponent, DemoStartupHintOverlayPreviewComponent, DemoWidgetBootstrapPreviewComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <main data-testid="dev-preview-page" [attr.data-widget]="widget()">
@@ -54,6 +56,7 @@ import { resolveDemoPreviewScenario } from './demo-preview-registry';
           @case ('text-lists') { <app-demo-text-lists-preview [state]="state()" /> }
           @case ('feedback') { <app-demo-feedback-preview [state]="state()" /> }
           @case ('startup-hint') { <app-demo-startup-hint-overlay-preview [state]="state()" /> }
+          @case ('widget-bootstrap') { <app-demo-widget-bootstrap-preview [state]="state()" /> }
                   @case ('focus-shell') { <app-demo-focus-shell-preview [state]="state()" /> }
                   @case ('flow-panels') { <app-demo-flow-panels-preview [state]="state()" /> }
                   @case ('controls') { <app-demo-controls-preview [state]="state()" /> }
@@ -82,7 +85,14 @@ export class DemoPreviewPageComponent {
   readonly widget = input('');
   readonly state = input('');
   readonly scenario = computed(() => resolveDemoPreviewScenario(this.widget(), this.state()));
+  private readonly bootStage = inject(BootStageService);
   constructor() {
-    afterNextRender(() => { document.getElementById('initial-loader')?.remove(); });
+    afterNextRender(() => {
+      document.getElementById('initial-loader')?.remove();
+      // The shared loader watchdog only dismisses on a boot-stage handoff/ready
+      // event; without it the dev-preview page is force-navigated after 25s.
+      this.bootStage.markWorkspaceHandoffReady();
+      this.bootStage.markApplicationReady();
+    });
   }
 }

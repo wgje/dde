@@ -1,6 +1,7 @@
 import { assertProjectConflictResolutionArchives, createProjectConflictResolutionArchive, projectConflictResolutionEvidence, selectProjectConflictResolutionSources, verifyProjectConflictResolutionArchive, type ProjectConflictResolutionArchive, type ProjectConflictResolutionSettlementInput } from './project-conflict-resolution-settlement.helpers';
 import type { FocusSessionRecord } from '../models/parking-dock';
 import type { DeadLetterItem, FocusSessionPayload } from './action-queue.types';
+import { isPreservedRemoteFocusConflict } from './action-queue-dead-letter-counts.helpers';
 import { canonicalizePersistedValue } from './action-queue-identity.helpers';
 import { filterArchivedFocusDeadLetters } from './focus-conflict-archive-queue.helpers';
 import { writeDeadLetterSnapshotTransaction } from './queue-backup-deadletter-write.helpers';
@@ -8,12 +9,11 @@ import { isSyncOperationId } from '../utils/sync-operation-id';
 import {
   assertTaskReplayIdentityConflictArchives,
   createTaskReplayIdentityConflictArchive,
-  isPreservedRemoteFocusConflict,
   verifyTaskReplayIdentityConflictArchive,
   type TaskReplayIdentityConflictArchive,
   type TaskReplayIdentityConflictArchiveInput,
 } from './queue-conflict-recovery.helpers';
-export { isPreservedRemoteFocusConflict } from './queue-conflict-recovery.helpers';
+export { isPreservedRemoteFocusConflict } from './action-queue-dead-letter-counts.helpers';
 
 export interface FocusConflictRemoteEvidence {
   record: FocusSessionRecord;

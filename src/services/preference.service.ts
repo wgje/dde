@@ -24,16 +24,7 @@ import { AUTH_CONFIG } from '../config/auth.config';
 import { PendingPreferenceOutboxService } from './pending-preference-outbox.service';
 import { createSyncOperationId } from '../utils/sync-operation-id';
 import { UserPreferencesBaselineStore } from './user-preferences-baseline.store';
-
-/** 本地存储键前缀 */
-const PREFERENCE_KEY_PREFIX = 'nanoflow.preference';
-
-/** 生成用户特定的存储键 */
-function getUserPreferenceKey(userId: string | null, key: string): string {
-  // 未登录时使用 'anonymous' 前缀
-  const userPart = userId || 'anonymous';
-  return `${PREFERENCE_KEY_PREFIX}.${userPart}.${key}`;
-}
+import { getUserPreferenceStorageKey as getUserPreferenceKey } from './preference-storage-keys';
 
 @Injectable({
   providedIn: 'root'

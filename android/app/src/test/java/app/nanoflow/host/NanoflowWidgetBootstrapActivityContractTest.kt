@@ -78,6 +78,13 @@ class NanoflowWidgetBootstrapActivityContractTest {
   }
 
   @Test
+  fun `owner recovery outcome relaunches the widget flow for explicit confirmation`() {
+    val body = functionBody("private fun handleBootstrapOutcome")
+    assertTrue(body.contains("outcome.ownerRecoveryRequired"))
+    assertTrue(body.contains("relaunchOwnerContinuation(outcome.appWidgetId)"))
+  }
+
+  @Test
   fun `accepted binding schedules its first refresh from durable consumption`() {
     val consumeIndex = coordinatorSource.indexOf("repository.consumeBootstrapUri(uri)")
     val acceptedIndex = coordinatorSource.indexOf("if (consumption.accepted)")

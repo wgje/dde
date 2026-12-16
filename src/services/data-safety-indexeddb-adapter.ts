@@ -314,8 +314,9 @@ function buildDataSafetyExportPackageFromRows(
       ? offlineCommandStoreExport.commands
       : [];
     const pendingOfflineCommands = commands.filter(command => isPendingOfflineCommand(command.status)).length;
+    // Legacy queue counters must mirror the arrays restored into localState.
+    // Pending offline commands remain in their embedded lossless store.
     syncSnapshot.syncState.pendingCount += pendingOfflineCommands;
-    syncSnapshot.queueCounts.retryQueue += pendingOfflineCommands;
     return buildOfflineCommandDataSafetyPackage({
       storeExport: offlineCommandStoreExport,
       exportedAt: options.exportedAt,
@@ -465,7 +466,10 @@ async function readRestoreRollbackSnapshots(
   const localStateRollbackSnapshot = await readLocalStateRestoreSnapshot(
     pkg.ownerUserId,
     pkg.localState.retryQueue,
-    { captureOfflineCommandStore: hasEmbeddedOfflineCommandStoreExport(pkg) },
+    {
+      captureOfflineCommandStore: hasEmbeddedOfflineCommandStoreExport(pkg),
+      localMutationRecovery: pkg.localState.localMutationRecovery,
+    },
   );
   return { rollbackSnapshot, localStateRollbackSnapshot };
 }

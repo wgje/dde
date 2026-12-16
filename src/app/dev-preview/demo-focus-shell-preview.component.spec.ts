@@ -4,6 +4,7 @@ import { afterEach,describe,expect,it,vi } from 'vitest';
 import { DemoFocusShellPreviewComponent } from './demo-focus-shell-preview.component';
 import { GateOverlayComponent } from '../features/focus/components/gate/gate-overlay.component';
 import { FocusSessionTriggerComponent } from '../features/focus/components/focus-session-trigger.component';
+import { LoginModalComponent } from '../shared/modals/login-modal.component';
 describe('safe actual Focus shell previews',()=>{
  afterEach(()=>{TestBed.resetTestingModule();vi.restoreAllMocks();});
  async function render(state:string){const def=(GateOverlayComponent as unknown as {ɵcmp:{inputs:Record<string,unknown>}}).ɵcmp;def.inputs={...def.inputs,lockBodyScroll:['lockBodyScroll',0,null]};const previewDef=(DemoFocusShellPreviewComponent as unknown as {ɵcmp:{inputs:Record<string,unknown>;declaredInputs:Record<string,unknown>}}).ɵcmp;previewDef.declaredInputs={...previewDef.declaredInputs,state:'state'};previewDef.inputs={...previewDef.inputs,state:['state',0,null]};await TestBed.configureTestingModule({imports:[DemoFocusShellPreviewComponent]}).compileComponents();const view=TestBed.createComponent(DemoFocusShellPreviewComponent);view.componentRef.setInput('state',state);view.detectChanges();await view.whenStable();view.detectChanges();return view;}
@@ -31,4 +32,99 @@ describe('safe actual Focus shell previews',()=>{
    }finally{view.destroy();TestBed.resetTestingModule();}
   }
  });
+
+ it('real Gate export buttons expose bounded feedback without mutating the entry',async()=>{
+  const write=vi.spyOn(Storage.prototype,'setItem');
+  const network=vi.spyOn(globalThis,'fetch');
+  const download=vi.spyOn(HTMLAnchorElement.prototype,'click').mockImplementation(()=>undefined);
+  const createObjectURL=typeof URL.createObjectURL==='function'?vi.spyOn(URL,'createObjectURL'):null;
+  const scenarios=[
+   {state:'gate-recovery-export-before',selector:'[data-testid="gate-recovery-export"]',expected:'恢复包已导出（预览不写入文件）'},
+   {state:'gate-raw-evidence-before',selector:'[data-testid="gate-raw-evidence-export"]',expected:'原始证据已导出（仅供检查，不能直接恢复）'},
+  ] as const;
+  for(const scenario of scenarios){
+   const view=await render(scenario.state);
+   try{
+    const stub=view.componentInstance.recoveryExport;
+    const entry=view.componentInstance.memory.currentEntry();
+    const status=view.nativeElement.querySelector('[role="status"]') as HTMLElement|null;
+    const button=view.nativeElement.querySelector(scenario.selector) as HTMLButtonElement|null;
+    expect(status).not.toBeNull();
+    expect(button).not.toBeNull();
+    expect(status!.hidden).toBe(true);
+    expect(status!.closest('.focus-shell-preview')).toBeNull();
+    expect(getComputedStyle(status!).position).toBe('fixed');
+    button!.click();
+    expect(stub.exporting()).toBe(true);
+    view.detectChanges();
+    expect(button!.disabled).toBe(true);
+    await view.whenStable();
+    view.detectChanges();
+    expect(stub.exporting()).toBe(false);
+    expect(button!.disabled).toBe(false);
+    expect(status!.hidden).toBe(false);
+    expect(status!.textContent?.trim()).toBe(scenario.expected);
+    expect(view.componentInstance.memory.currentEntry()).toEqual(entry);
+    expect(view.nativeElement.textContent).toContain(entry.content);
+   }finally{view.destroy();TestBed.resetTestingModule();}
+  }
+  expect(write).not.toHaveBeenCalled();
+  expect(network).not.toHaveBeenCalled();
+  expect(download).not.toHaveBeenCalled();
+  expect(createObjectURL?.mock.calls.length??0).toBe(0);
+ });
+
+ it('auth modal before state shows the expired login entry and opens a real modal',async()=>{
+  const view=await render('gate-auth-modal-before');
+  try{
+   expect(view.nativeElement.querySelector('[data-testid="gate-overlay"]')).not.toBeNull();
+   const entry=view.nativeElement.querySelector('[data-testid="gate-login-entry"]') as HTMLButtonElement|null;
+   expect(entry).not.toBeNull();
+   expect(view.debugElement.query(By.directive(LoginModalComponent))).toBeNull();
+   entry!.click(); view.detectChanges(); await view.whenStable(); view.detectChanges();
+   expect(view.debugElement.query(By.directive(LoginModalComponent))).not.toBeNull();
+   expect(view.componentInstance.memory.openLoginCalls).toBe(1);
+   expect(view.componentInstance.memory.currentEntry().content).toContain('把昨天留下的想法');
+  }finally{view.destroy();}
+ });
+ it('auth modal result state mounts the modal directly without logging in',async()=>{
+  const view=await render('gate-auth-modal-result');
+  try{
+   expect(view.nativeElement.querySelector('[data-testid="gate-overlay"]')).not.toBeNull();
+   expect(view.debugElement.query(By.directive(LoginModalComponent))).not.toBeNull();
+   expect(view.componentInstance.memory.openLoginCalls).toBe(0);
+   expect(view.componentInstance.memory.loginEvents()).toBe('');
+   const modal=view.nativeElement.querySelector('[data-testid="login-modal"]') as HTMLElement;
+   expect(modal).not.toBeNull();
+   expect(modal.closest('.focus-shell-preview')).toBeNull();
+   const layer=view.nativeElement.querySelector('.focus-shell-auth-layer') as HTMLElement;
+   expect(layer.parentElement).toBe(view.nativeElement);
+   expect(layer.contains(view.nativeElement.querySelector('.focus-shell-preview')!)).toBe(false);
+  }finally{view.destroy();}
+ });
+ it('modal input and cancel leave the gate item and gate state intact',async()=>{
+  const view=await render('gate-auth-modal-before');
+  try{
+   const entry=view.nativeElement.querySelector('[data-testid="gate-login-entry"]') as HTMLButtonElement;
+   expect(entry).not.toBeNull();
+   entry.click(); view.detectChanges(); await view.whenStable(); view.detectChanges();
+   expect(view.nativeElement.querySelector('[data-testid="login-modal"]')).not.toBeNull();
+   const before=view.componentInstance.memory.currentEntry();
+   const email=view.nativeElement.querySelector('input') as HTMLInputElement|null;
+   expect(email).not.toBeNull();
+   email!.value='preview@example.test';
+   email!.dispatchEvent(new Event('input',{bubbles:true}));
+   view.detectChanges();
+   expect(view.nativeElement.querySelector('[data-testid="gate-overlay"]')).not.toBeNull();
+   expect(view.componentInstance.memory.currentEntry()).toEqual(before);
+   const cancel=[...view.nativeElement.querySelectorAll('button')].find(button=>button.textContent?.trim()==='取消') as HTMLButtonElement|undefined;
+   expect(cancel).toBeTruthy();
+   cancel!.click(); view.detectChanges();
+   expect(view.nativeElement.querySelector('[data-testid="login-modal"]')).toBeNull();
+   expect(view.nativeElement.querySelector('[data-testid="gate-overlay"]')).not.toBeNull();
+   expect(view.componentInstance.memory.currentEntry()).toEqual(before);
+   expect(view.componentInstance.memory.loginEvents()).toBe('');
+  }finally{view.destroy();}
+ });
+
 });

@@ -2957,6 +2957,22 @@ export type Database = {
         }
         Returns: Json
       }
+      finalize_widget_summary_binding: {
+        Args: {
+          p_binding_generation: number
+          p_capabilities: Json
+          p_device_id: string
+          p_host_instance_id: string
+          p_installation_id: string
+          p_instance_id: string
+          p_platform: string
+          p_require_null_token_hash: boolean
+          p_secret_hash: string
+          p_token_hash: string
+          p_user_id: string
+        }
+        Returns: Json
+      }
       archive_old_task_change_audit: {
         Args: { p_retention?: string }
         Returns: number

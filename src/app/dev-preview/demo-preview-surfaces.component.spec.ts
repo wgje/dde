@@ -224,7 +224,7 @@ describe('DemoPreviewSurfacesComponent memory isolation', () => {
         }
       }
     }
-    expect(fixture.nativeElement.querySelectorAll('.settings-transfer-actions')).toHaveLength(3);
+    expect(fixture.nativeElement.querySelectorAll('.settings-transfer-actions')).toHaveLength(4);
     expect(fixture.nativeElement.querySelector('.settings-routines-add-row')).not.toBeNull();
     expect(read).not.toHaveBeenCalled();
     expect(write).not.toHaveBeenCalled();
@@ -255,6 +255,86 @@ describe('DemoPreviewSurfacesComponent memory isolation', () => {
     expect(fixture.componentInstance.restoreStep()).toBe('preview');
     expect(fileRead).not.toHaveBeenCalled();
     fileRead.mockRestore();
+  });
+  it('walks the real dual-source evidence hold preview without file or storage access', () => {
+    const fixture = render('settings', 'retry-hold-preview');
+    const fileRead = vi.spyOn(HTMLInputElement.prototype, 'click');
+    const summary = fixture.nativeElement.querySelector('[data-testid="settings-retry-hold-summary"]') as HTMLElement;
+    const changed = fixture.nativeElement.querySelector('[data-testid="settings-retry-hold-changed"]') as HTMLElement;
+    const details = fixture.nativeElement.querySelector('details') as HTMLElement;
+    const exportButton = fixture.nativeElement.querySelector('[data-testid="settings-retry-hold-export"]') as HTMLButtonElement;
+    expect(summary.textContent).toContain('两个来源均已读取');
+    expect(summary.textContent).toContain('待核对差异 2 项');
+    expect(details.textContent).toContain('IDB 2');
+    expect(details.textContent).toContain('共同 1');
+    expect(details.textContent).toContain('同操作 1');
+    expect(changed.textContent).toContain('actionQueueSupersessions');
+    expect(exportButton.classList.contains('min-h-11')).toBe(true);
+    expect(exportButton.classList.contains('min-w-11')).toBe(true);
+    (fixture.nativeElement.querySelector('[data-testid="settings-retry-hold-import"]') as HTMLButtonElement).click();
+    fixture.detectChanges();
+    expect(fileRead).not.toHaveBeenCalled();
+    expect(fixture.componentInstance.retryHoldStep()).toBe('preview');
+    (fixture.nativeElement.querySelector('[data-testid="settings-retry-hold-confirm"]') as HTMLButtonElement).click();
+    fixture.detectChanges();
+    const result = fixture.nativeElement.querySelector('[data-testid="settings-retry-hold-result"]') as HTMLElement;
+    expect(result.textContent).toContain('未写回待同步队列');
+    expect(fixture.nativeElement.querySelector('[data-testid="settings-retry-hold-reexport"]')).not.toBeNull();
+    fileRead.mockRestore();
+    fixture.destroy();
+  });
+  it('shows the dual-source hold result directly without performing restore', () => {
+    const fixture = render('settings', 'retry-hold-done');
+    const result = fixture.nativeElement.querySelector('[data-testid="settings-retry-hold-result"]') as HTMLElement;
+    expect(result.textContent).toContain('未写回待同步队列');
+    expect(fixture.componentInstance.retryHoldStep()).toBe('done');
+    expect(fixture.nativeElement.querySelector('[data-testid="settings-retry-hold-confirm"]')).toBeNull();
+    fixture.destroy();
+  });
+  it('walks the saved dual-source hold list from the collapsed entry to checked export', () => {
+    const fixture = render('settings', 'retry-hold-saved-before');
+    const fileRead = vi.spyOn(HTMLInputElement.prototype, 'click');
+    const toggle = fixture.nativeElement.querySelector('[data-testid="settings-retry-hold-saved-toggle"]') as HTMLButtonElement;
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(toggle.classList.contains('min-h-11')).toBe(true);
+    expect(toggle.classList.contains('min-w-11')).toBe(true);
+    expect(fixture.nativeElement.querySelector('[data-testid="settings-retry-hold-saved-panel"]')).toBeNull();
+
+    toggle.click(); fixture.detectChanges(); TestBed.flushEffects(); fixture.detectChanges();
+    const panel = fixture.nativeElement.querySelector('[data-testid="settings-retry-hold-saved-panel"]') as HTMLElement;
+    expect(panel).not.toBeNull();
+    expect(panel.querySelectorAll('[data-testid="settings-retry-hold-saved-item"]')).toHaveLength(2);
+    expect(panel.textContent).toContain(`sha256:${'1'.repeat(12)}…`);
+    expect(panel.textContent).not.toContain('IDB ');
+    expect(panel.textContent).not.toContain('差异');
+
+    (panel.querySelector('[data-testid="settings-retry-hold-saved-export"]') as HTMLButtonElement).click();
+    fixture.detectChanges();
+    expect(panel.querySelector('[data-testid="settings-retry-hold-saved-notice"]')?.textContent).toContain('已核对并导出原包（虚拟）');
+    (panel.querySelector('[data-testid="settings-retry-hold-saved-load-more"]') as HTMLButtonElement).click();
+    fixture.detectChanges();
+    expect(panel.querySelectorAll('[data-testid="settings-retry-hold-saved-item"]')).toHaveLength(4);
+    expect(panel.querySelector('[data-testid="settings-retry-hold-saved-load-more"]')).toBeNull();
+    (panel.querySelector('[data-testid="settings-retry-hold-saved-close"]') as HTMLButtonElement).click();
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('[data-testid="settings-retry-hold-saved-panel"]')).toBeNull();
+    expect(fileRead).not.toHaveBeenCalled();
+    fileRead.mockRestore();
+    fixture.destroy();
+  });
+  it('shows the saved dual-source hold list directly without performing export', () => {
+    const fixture = render('settings', 'retry-hold-saved-result');
+    const panel = fixture.nativeElement.querySelector('[data-testid="settings-retry-hold-saved-panel"]') as HTMLElement;
+    expect(panel).not.toBeNull();
+    expect(panel.querySelectorAll('[data-testid="settings-retry-hold-saved-item"]')).toHaveLength(2);
+    expect(panel.querySelector('[data-testid="settings-retry-hold-saved-notice"]')).toBeNull();
+    expect(fixture.componentInstance.retryHoldSaved()).toMatchObject({
+      open: true,
+      items: [expect.stringContaining('sha256:'), expect.stringContaining('sha256:')],
+      nextCursor: expect.stringContaining('sha256:'),
+      notice: '',
+    });
+    fixture.destroy();
   });
   it('walks the real backup section using virtual list and restore state', () => {
     const fixture = render('settings', 'backup-list');

@@ -717,6 +717,19 @@ describe('LocalBackupUIService', () => {
           createdAt: Date.parse('2026-07-27T00:00:00.000Z'),
           sourceUserId: 'user-1',
         }],
+        retryQueueMemoryEvidence: {
+          source: 'memory',
+          restorable: false,
+          selection: 'none',
+          encoding: 'lossless-tagged-json-v1',
+          rawJson: '[["object",[["id",["string","memory-only-must-not-execute"]]]]]',
+        },
+        retryQueueCoverage: {
+          schemaVersion: 1,
+          ownerUserId: 'user-1',
+          retryQueueContainsMemoryRows: false,
+          memory: { restorable: false, mergedIntoRestorableQueue: false },
+        },
         attachmentUploadOutbox: [{
           ownerUserId: 'user-1',
           operationId: 'attachment:create:attachment-1',
@@ -756,6 +769,13 @@ describe('LocalBackupUIService', () => {
     expect(restoreTransactionMock.prepare).toHaveBeenCalledWith(expect.objectContaining({
       retryQueueRestoreItems: backupData.localState?.retryQueue,
     }));
+    const prepareInput = restoreTransactionMock.prepare.mock.calls.at(-1)?.[0] as {
+      retryQueueRestoreItems?: Array<{ id?: string }>;
+    };
+    expect(prepareInput.retryQueueRestoreItems?.map(item => item.id)).toEqual([
+      '33333333-3333-4333-8333-333333333333',
+    ]);
+    expect(JSON.stringify(prepareInput.retryQueueRestoreItems)).not.toContain('memory-only-must-not-execute');
     expect(importServiceMock.executeImport).not.toHaveBeenCalled();
     expect(attachmentUploadOutboxMock.savePendingUpload).not.toHaveBeenCalled();
     expect(service.restoreResultMsg()).toBe('恢复成功！已导入 1 个项目，已恢复 1 个待上传附件');

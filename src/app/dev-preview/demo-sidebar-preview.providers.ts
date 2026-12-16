@@ -32,6 +32,8 @@ export class DemoSidebarPreviewMemory {
   readonly renameProjectName = signal('');
   readonly isEditingDescription = signal(false);
   readonly sessionExpired = signal(false);
+  readonly loginModalOpen = signal(false);
+  readonly reloginRequested = signal(false);
   readonly currentUserId = signal<string | null>(null);
   readonly offlineMode = signal(false);
   readonly configurationError = signal<string | null>(null);
@@ -42,6 +44,8 @@ export class DemoSidebarPreviewMemory {
   private draftDescription = '';
   private readonly noAction = (): void => {};
   private readonly announce = (label: string): void => { this.result.set(label); };
+  readonly closeLoginModal = (): void => { this.loginModalOpen.set(false); };
+  readonly notePreviewOnlyAuth = (): void => { this.announce('预览中不执行认证'); };
 
   readonly surface = {
     state: {
@@ -106,10 +110,16 @@ export class DemoSidebarPreviewMemory {
         openConfigHelpModal: () => this.announce('配置帮助入口（演示）'),
         openDashboardAtConflicts: () => this.announce('同步详情入口（演示）'),
         openDashboardAtQueue: () => this.announce('待核对队列入口（演示），未写云端'),
-        openLoginModal: () => this.announce('登录入口（演示），没有请求认证'),
+        openLoginModal: () => {
+          this.loginModalOpen.set(true);
+          this.announce('登录入口已在本页打开；没有请求认证');
+        },
         openSettings: () => this.announce('设置入口（演示）'),
         openTrashModal: () => this.announce('回收站入口（演示）'),
-        startRelogin: () => this.announce('重新登录入口（演示），没有请求认证'),
+        startRelogin: () => {
+          this.reloginRequested.set(true);
+          this.announce('已进入重新登录状态（演示），没有请求认证');
+        },
       },
       sidebarResize: { isResizingAny: signal(false), startSidebarResize: this.noAction },
       touchGestures: {
@@ -138,7 +148,7 @@ export class DemoSidebarPreviewMemory {
     const isReview = state.startsWith('mobile-sync-review');
     this.mountSyncStatus.set(isReview);
     const isExceptionStack = state === 'mobile-exception-stack';
-    const isExpired = state === 'expired' || isExceptionStack;
+    const isExpired = state === 'expired' || isExceptionStack || state === 'relogin-result';
     this.isMobile.set(state === 'mobile' || isExceptionStack || isReview);
     this.sidebarWidth.set(this.isMobile() ? 240 : 280);
     this.isSidebarOpen.set(true);
@@ -148,6 +158,8 @@ export class DemoSidebarPreviewMemory {
     this.renamingProjectId.set(null);
     this.isEditingDescription.set(false);
     this.sessionExpired.set(isExpired);
+    this.loginModalOpen.set(state === 'relogin-result');
+    this.reloginRequested.set(false);
     this.currentUserId.set(isExpired ? 'preview-expired-user' : null);
     this.offlineMode.set(isExceptionStack);
     this.configurationError.set(isExceptionStack ? '演示配置不可用（不访问网络）' : null);

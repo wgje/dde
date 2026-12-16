@@ -4,17 +4,336 @@ import type { QueuedAction, QueueBackupPersonalRestoreCommand, QueueBackupPerson
 const SHA256_PATTERN = /^sha256:[a-f0-9]{64}$/;
 
 function isSha256Digest(value: unknown): value is string { return typeof value === 'string' && SHA256_PATTERN.test(value); }
-function canonicalizeJson(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(item => canonicalizeJson(item));
-  if (!value || typeof value !== 'object') return value;
-  const record = value as Record<string, unknown>;
-  return Object.keys(record).sort().reduce<Record<string, unknown>>((result, key) => {
-    if (record[key] !== undefined) result[key] = canonicalizeJson(record[key]);
-    return result;
-  }, {});
+export type CanonicalValueMode = 'json' | 'persisted';
+
+export interface CanonicalValueBudget {
+  readonly maxDepth: number;
+  readonly maxNodes: number;
+  readonly maxBytes: number;
 }
 
-export function buildActionQueuePayloadSignature(value: unknown): string { return JSON.stringify(canonicalizeJson(value)) ?? 'undefined'; }
+/**
+ * Hard bounds shared by both canonicalizers. The byte ceiling reuses the same 64 MiB
+ * payload ceiling the offline-snapshot/export path already accepts, so a legitimate large
+ * project is not rejected by identity work. Depth still fits a maximum-depth task tree
+ * (2 x FLOATING_TREE_CONFIG.MAX_SUBTREE_DEPTH = 200 nested object/array levels plus the
+ * action payload envelope). The node ceiling is sized for multi-thousand-task payloads.
+ */
+export const CANONICAL_VALUE_BUDGET: CanonicalValueBudget = Object.freeze({
+  maxDepth: 256,
+  maxNodes: 5_000_000,
+  maxBytes: 64 * 1024 * 1024,
+});
+
+export type CanonicalValueRejection =
+  | 'depth-budget'
+  | 'node-budget'
+  | 'byte-budget'
+  | 'non-finite-number'
+  | 'unsupported-type'
+  | 'unsupported-object'
+  | 'sparse-array'
+  | 'accessor'
+  | 'symbol-key'
+  | 'cyclic';
+
+/**
+ * Fail-closed identity rejection. Extends TypeError so every caller that already treats a
+ * type failure as "cannot prove identity" keeps that behaviour, while the detail fields
+ * keep the original payload diagnosable (the value itself is never mutated).
+ */
+export class CanonicalValueError extends TypeError {
+  constructor(
+    readonly mode: CanonicalValueMode,
+    readonly rejection: CanonicalValueRejection,
+    readonly detail: Readonly<{
+      depth?: number;
+      label?: string;
+      nodes?: number;
+      bytes?: number;
+      valueType?: string;
+    }> = {},
+  ) {
+    super(`Canonical ${mode} value rejected (${rejection})`
+      + `${detail.depth === undefined ? '' : ` at depth ${detail.depth}`}`
+      + `${detail.label === undefined ? '' : ` under ${detail.label}`}`
+      + `${detail.valueType === undefined ? '' : ` for ${detail.valueType}`}`);
+    this.name = 'CanonicalValueError';
+  }
+}
+
+function rejectSymbolKeys(
+  candidate: object,
+  mode: CanonicalValueMode,
+  depth: number,
+  label: string,
+): void {
+  if (Object.getOwnPropertySymbols(candidate).length > 0) {
+    throw new CanonicalValueError(mode, 'symbol-key', { depth, label });
+  }
+}
+
+function readDataProperty(
+  record: object,
+  key: string,
+  mode: CanonicalValueMode,
+  depth: number,
+): unknown {
+  const descriptor = Object.getOwnPropertyDescriptor(record, key);
+  if (!descriptor || !('value' in descriptor)) {
+    throw new CanonicalValueError(mode, 'accessor', { depth, label: key });
+  }
+  return descriptor.value;
+}
+
+/**
+ * A plain record's prototype chain is at most one level deep: a null prototype, this
+ * realm's Object.prototype, or another realm's Object.prototype. Class instances, Map,
+ * Set, typed arrays and boxed primitives sit deeper and must not be flattened to {}.
+ */
+function isPlainRecordObject(candidate: object): boolean {
+  const prototype = Object.getPrototypeOf(candidate);
+  return prototype === null || Object.getPrototypeOf(prototype) === null;
+}
+
+function utf8ByteLength(text: string): number {
+  let bytes = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && index + 1 < text.length) {
+      const next = text.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        index += 1;
+        continue;
+      }
+      bytes += 3;
+    } else bytes += 3;
+  }
+  return bytes;
+}
+
+const MAX_ARRAY_INDEX = 4_294_967_294;
+
+/** Canonical array-index key per the JS own-key order: no leading zeros, <= 2^32 - 2. */
+function toArrayIndex(key: string): number | null {
+  if (key.length === 0 || key.length > 10) return null;
+  const first = key.charCodeAt(0);
+  if (first < 0x30 || first > 0x39) return null;
+  if (key.length > 1 && first === 0x30) return null;
+  let value = 0;
+  for (let index = 0; index < key.length; index += 1) {
+    const digit = key.charCodeAt(index) - 0x30;
+    if (digit < 0 || digit > 9) return null;
+    value = value * 10 + digit;
+  }
+  return value <= MAX_ARRAY_INDEX ? value : null;
+}
+
+/**
+ * The legacy JSON canonicalizer rebuilt a plain object from lexicographic keys, and
+ * JSON.stringify then enumerated integer-index keys first in numeric order. Reproduce
+ * that exact order here; every other key keeps the legacy lexicographic order. Persisted
+ * mode never had this split and keeps one lexicographic order.
+ */
+function orderedJsonRecordKeys(record: object): string[] {
+  const indexKeys: Array<{ key: string; index: number }> = [];
+  const otherKeys: string[] = [];
+  for (const key of Object.keys(record)) {
+    const index = toArrayIndex(key);
+    if (index === null) otherKeys.push(key);
+    else indexKeys.push({ key, index });
+  }
+  indexKeys.sort((left, right) => left.index - right.index);
+  otherKeys.sort();
+  return [...indexKeys.map(entry => entry.key), ...otherKeys];
+}
+
+type CanonicalFrame =
+  | { readonly kind: 'value'; readonly value: unknown; readonly depth: number; readonly label: string }
+  | { readonly kind: 'text'; readonly text: string }
+  | { readonly kind: 'leave'; readonly reference: object }
+  | { readonly kind: 'array'; readonly array: readonly unknown[]; readonly index: number; readonly depth: number }
+  | {
+      readonly kind: 'record';
+      readonly record: object;
+      readonly keys: readonly string[];
+      readonly index: number;
+      readonly depth: number;
+      readonly wrote: boolean;
+    };
+
+/**
+ * Iterative, budgeted canonical encoder. It never recurses on the value tree: the frame
+ * stack only grows with nesting depth, so a hostile deep payload fails on the explicit
+ * depth budget instead of exhausting the call stack, and a wide payload never allocates
+ * one frame per element.
+ */
+export function canonicalizeValueWithBudget(
+  value: unknown,
+  mode: CanonicalValueMode,
+  budget: CanonicalValueBudget,
+): string {
+  const persisted = mode === 'persisted';
+  const frames: CanonicalFrame[] = [{ kind: 'value', value, depth: 0, label: '$' }];
+  const active = new Set<object>();
+  const parts: string[] = [];
+  let bytes = 0;
+  let nodes = 0;
+  const append = (text: string, depth?: number, label?: string): void => {
+    bytes += utf8ByteLength(text);
+    if (bytes > budget.maxBytes) {
+      throw new CanonicalValueError(mode, 'byte-budget', { bytes, depth, label });
+    }
+    parts.push(text);
+  };
+  while (frames.length > 0) {
+    const frame = frames.pop() as CanonicalFrame;
+    if (frame.kind === 'text') {
+      append(frame.text);
+      continue;
+    }
+    if (frame.kind === 'leave') {
+      active.delete(frame.reference);
+      continue;
+    }
+    if (frame.kind === 'array') {
+      const { array, index, depth } = frame;
+      if (index > 0) append(',', depth, String(index));
+      const descriptor = Object.getOwnPropertyDescriptor(array, String(index));
+      if (!descriptor) throw new CanonicalValueError(mode, 'sparse-array', { depth, label: String(index) });
+      if (!('value' in descriptor)) throw new CanonicalValueError(mode, 'accessor', { depth, label: String(index) });
+      const nextIndex = index + 1;
+      if (nextIndex < array.length) frames.push({ kind: 'array', array, index: nextIndex, depth });
+      if (!persisted && descriptor.value === undefined) {
+        append('null', depth, String(index));
+      } else {
+        frames.push({ kind: 'value', value: descriptor.value, depth: depth + 1, label: String(index) });
+      }
+      continue;
+    }
+    if (frame.kind === 'record') {
+      const { record, keys, depth } = frame;
+      let index = frame.index;
+      let key = '';
+      let propertyValue: unknown;
+      while (index < keys.length) {
+        key = keys[index] as string;
+        propertyValue = readDataProperty(record, key, mode, depth);
+        if (!persisted && propertyValue === undefined) {
+          index += 1;
+          continue;
+        }
+        break;
+      }
+      if (index >= keys.length) continue;
+      if (frame.wrote) append(',', depth, key);
+      append(`${JSON.stringify(key)}:`, depth, key);
+      const nextIndex = index + 1;
+      if (nextIndex < keys.length) {
+        frames.push({ kind: 'record', record, keys, index: nextIndex, depth, wrote: true });
+      }
+      frames.push({ kind: 'value', value: propertyValue, depth: depth + 1, label: key });
+      continue;
+    }
+
+    nodes += 1;
+    if (nodes > budget.maxNodes) {
+      throw new CanonicalValueError(mode, 'node-budget', { nodes, depth: frame.depth, label: frame.label });
+    }
+    const depth = frame.depth;
+    if (depth > budget.maxDepth) {
+      throw new CanonicalValueError(mode, 'depth-budget', { depth, label: frame.label });
+    }
+    const candidate = frame.value;
+    if (candidate === null) {
+      append('null', depth, frame.label);
+      continue;
+    }
+    if (candidate === undefined) {
+      if (persisted || depth === 0) {
+        append('undefined', depth, frame.label);
+        continue;
+      }
+      throw new CanonicalValueError(mode, 'unsupported-type', { depth, label: frame.label, valueType: 'undefined' });
+    }
+    const valueType = typeof candidate;
+    if (valueType === 'boolean') {
+      append(persisted ? `boolean:${candidate}` : String(candidate), depth, frame.label);
+      continue;
+    }
+    if (valueType === 'number') {
+      const numberValue = candidate as number;
+      if (!Number.isFinite(numberValue)) {
+        throw new CanonicalValueError(mode, 'non-finite-number', { depth, label: frame.label });
+      }
+      append(persisted
+        ? `number:${Object.is(numberValue, -0) ? '-0' : numberValue}`
+        : Object.is(numberValue, -0) ? '0' : String(numberValue), depth, frame.label);
+      continue;
+    }
+    if (valueType === 'string') {
+      const text = candidate as string;
+      // A raw character cannot encode to fewer bytes than itself, so this rejects an
+      // oversized string before JSON.stringify allocates its escaped copy.
+      if (text.length + 2 > budget.maxBytes - bytes) {
+        throw new CanonicalValueError(mode, 'byte-budget', { bytes: bytes + text.length + 2, depth, label: frame.label });
+      }
+      const encoded = JSON.stringify(text);
+      append(persisted ? `string:${encoded}` : encoded, depth, frame.label);
+      continue;
+    }
+    if (valueType !== 'object') {
+      throw new CanonicalValueError(mode, 'unsupported-type', { depth, label: frame.label, valueType });
+    }
+    const reference = candidate as object;
+    if (active.has(reference)) {
+      throw new CanonicalValueError(mode, 'cyclic', { depth, label: frame.label });
+    }
+    active.add(reference);
+    try {
+      rejectSymbolKeys(reference, mode, depth, frame.label);
+      if (Array.isArray(reference)) {
+        append(persisted ? 'array:[' : '[', depth, frame.label);
+        frames.push({ kind: 'leave', reference });
+        frames.push({ kind: 'text', text: ']' });
+        if (reference.length > 0) frames.push({ kind: 'array', array: reference, index: 0, depth });
+        continue;
+      }
+      if (reference instanceof Date) {
+        if (!persisted) {
+          throw new CanonicalValueError(mode, 'unsupported-object', { depth, label: frame.label, valueType: 'Date' });
+        }
+        append(`date:${reference.toISOString()}`, depth, frame.label);
+        active.delete(reference);
+        continue;
+      }
+      if (!isPlainRecordObject(reference)) {
+        throw new CanonicalValueError(mode, 'unsupported-object', {
+          depth, label: frame.label, valueType: 'non-plain-object',
+        });
+      }
+      const keys = persisted ? Object.keys(reference).sort() : orderedJsonRecordKeys(reference);
+      append(persisted ? 'object:{' : '{', depth, frame.label);
+      frames.push({ kind: 'leave', reference });
+      frames.push({ kind: 'text', text: '}' });
+      if (keys.length > 0) {
+        frames.push({ kind: 'record', record: reference, keys, index: 0, depth, wrote: false });
+      }
+      continue;
+    } catch (error) {
+      active.delete(reference);
+      throw error;
+    }
+  }
+  return parts.join('');
+}
+
+export function buildActionQueuePayloadSignature(value: unknown): string {
+  return canonicalizeValueWithBudget(value, 'json', CANONICAL_VALUE_BUDGET);
+}
 export const buildAttachmentReplayPayloadSignature = buildActionQueuePayloadSignature;
 
 export function hasExactActionIdentity(left: QueuedAction, right: QueuedAction): boolean {
@@ -27,35 +346,8 @@ export function hasExactActionIdentity(left: QueuedAction, right: QueuedAction):
 }
 
 export function canonicalizePersistedValue(value: unknown): string {
-  const active = new Set<object>();
-  const visit = (candidate: unknown): string => {
-    if (candidate === null) return 'null';
-    if (candidate === undefined) return 'undefined';
-    if (typeof candidate === 'string') return `string:${JSON.stringify(candidate)}`;
-    if (typeof candidate === 'boolean') return candidate ? 'boolean:true' : 'boolean:false';
-    if (typeof candidate === 'number') {
-      if (!Number.isFinite(candidate)) throw new TypeError('Non-finite persisted number');
-      return `number:${Object.is(candidate, -0) ? '-0' : candidate}`;
-    }
-    if (typeof candidate !== 'object') throw new TypeError('Unsupported persisted value');
-    if (active.has(candidate)) throw new TypeError('Cyclic persisted value');
-    active.add(candidate);
-    let result: string;
-    if (Array.isArray(candidate)) {
-      result = `array:[${candidate.map(item => visit(item)).join(',')}]`;
-    } else if (candidate instanceof Date) {
-      result = `date:${candidate.toISOString()}`;
-    } else {
-      const record = candidate as Record<string, unknown>;
-      result = `object:{${Object.keys(record).sort()
-        .map(key => `${JSON.stringify(key)}:${visit(record[key])}`).join(',')}}`;
-    }
-    active.delete(candidate);
-    return result;
-  };
-  return visit(value);
+  return canonicalizeValueWithBudget(value, 'persisted', CANONICAL_VALUE_BUDGET);
 }
-
 export function haveExactPersistedActions(left: QueuedAction[], right: QueuedAction[]): boolean { return canonicalizePersistedValue(left) === canonicalizePersistedValue(right); }
 export async function digestPersistedActions(actions: QueuedAction[]): Promise<string> {
   const subtle = globalThis.crypto?.subtle;

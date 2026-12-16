@@ -48,10 +48,28 @@ export interface BackupTableCounts {
   routineCompletions: number;
 }
 
+export type BackupPreferenceEvidenceField =
+  | 'theme'
+  | 'colorMode'
+  | 'autoResolveConflicts'
+  | 'focusPreferences';
+
+export type BackupPreferenceEvidenceReadStatus = 'present' | 'missing' | 'invalid' | 'unreadable';
+
+export interface BackupPreferenceEvidenceCoverage {
+  status: 'complete' | 'partial';
+  local: Record<BackupPreferenceEvidenceField, BackupPreferenceEvidenceReadStatus>;
+  remoteFallbackFields: BackupPreferenceEvidenceField[];
+  invalidFields: BackupPreferenceEvidenceField[];
+  unreadableFields: BackupPreferenceEvidenceField[];
+}
+
 export interface BackupCoverage {
   includesProjectData: boolean;
   includesCloudUserState: boolean;
   includesLocalState: boolean;
+  /** Evidence status for the user-preferences row; partial never claims confirmed local values. */
+  userPreferences?: BackupPreferenceEvidenceCoverage;
 }
 
 export interface BackupProject {
@@ -301,6 +319,19 @@ export interface BackupLocalState {
   };
   /** Owner-scoped RetryQueue items carry pending unknown-outcome state in lastFailure. */
   retryQueue?: unknown[];
+  /**
+   * Non-restorable RetryQueue memory evidence sidecar. Kept structural at the Edge
+   * boundary; restore paths must continue to read only `retryQueue` and never merge
+   * these raw memory rows into executable queue state.
+   */
+  retryQueueMemoryEvidence?: unknown;
+  /** Explicit coverage for disk RetryQueue reads and the independent memory sidecar. */
+  retryQueueCoverage?: unknown;
+  /**
+   * Owner-proven per-key removal fence journal bytes kept as inspect evidence.
+   * Restore must preserve/append these fences and never merge them into `retryQueue`.
+   */
+  retryQueueRemovalFenceJournal?: unknown;
   /** Owner-scoped RetryQueue items quarantined for manual review, never replay. */
   legacyRetryReview?: unknown[];
   /** Owner-scoped non-destructive archive marks for legacy review evidence (digest overlay). */

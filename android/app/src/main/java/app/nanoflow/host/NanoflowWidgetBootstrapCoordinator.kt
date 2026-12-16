@@ -26,6 +26,7 @@ internal sealed interface NanoflowWidgetBootstrapOutcome {
     val accepted: Boolean,
     val appWidgetId: Int?,
     val ownerSelected: Boolean = false,
+    val ownerRecoveryRequired: Boolean = false,
   ) : NanoflowWidgetBootstrapOutcome
 
   data class Failed(
@@ -41,6 +42,7 @@ internal data class NanoflowWidgetBootstrapConsumption(
   val appWidgetId: Int?,
   val bindingGeneration: Int?,
   val ownerSelected: Boolean = false,
+  val ownerRecoveryRequired: Boolean = false,
 ) {
   companion object {
     fun accepted(appWidgetId: Int, bindingGeneration: Int): NanoflowWidgetBootstrapConsumption =
@@ -63,6 +65,14 @@ internal data class NanoflowWidgetBootstrapConsumption(
         appWidgetId = appWidgetId,
         bindingGeneration = null,
         ownerSelected = true,
+      )
+
+    fun ownerRecovery(appWidgetId: Int): NanoflowWidgetBootstrapConsumption =
+      NanoflowWidgetBootstrapConsumption(
+        accepted = false,
+        appWidgetId = appWidgetId,
+        bindingGeneration = null,
+        ownerRecoveryRequired = true,
       )
   }
 }
@@ -279,6 +289,7 @@ internal class NanoflowWidgetBootstrapCoordinator<Request>(
           accepted = consumption.accepted,
           appWidgetId = consumption.appWidgetId,
           ownerSelected = consumption.ownerSelected,
+          ownerRecoveryRequired = consumption.ownerRecoveryRequired,
         )
         is Failed -> NanoflowWidgetBootstrapOutcome.Failed(
           generation = generation,

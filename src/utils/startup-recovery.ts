@@ -33,3 +33,4 @@ export function buildStartupWorkerBypassUrl(href: string): string | null {
   return parsed.url.href;
 }
 
+export * from './widget-bootstrap-entry-location';
