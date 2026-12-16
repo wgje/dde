@@ -21,6 +21,14 @@ This checkpoint separates published frontend, local candidate tests and physical
 
 Same-nonce requests with a changed opaque ticket or ticket ID previously published the obsolete callback and stalled the renewed request. Two deferred-completion regressions failed on that symptom before the fix. Ticket identity is now compared at publication, follow-up scheduling and gesture-wait deduplication. Focused controller coverage passed 38 tests. No schema, live queue, auth.users, browser state or business data was changed by this Web fix.
 
+PR #149 head `171aa9be183df87f74ccadd2e9e7b2a43a481481` passed three checks after the startup handbook omission was corrected, then merged as `497300891c7defb8c631674bdcb3df5f482ab567`. Production dispatch `49911238547` is queued/running; this is not a deployment-success receipt.
+
+## Integrated native candidate
+
+Candidate source `8d1fe910a120c70d1c45f7c814a07d96b767632b` includes persisted owner-continuation checks and cache-only repaint guarded against owner/binding changes. Full native validation: 52 suites, 494 tests, zero failures/errors/skips; assembleDebug and lintDebug passed. Background WorkManager finalizer stack traces remain in the raw build log, so this does not claim warning-free runtime. APK SHA-256 `8f40e733ede7bfbc5447b3cf644eb1ff6fcc47cf04064230b887f64407ae4bd0`; not yet installed or accepted on-device at this checkpoint.
+
+Direct Supabase project and deployed-function reads confirmed ticket v3 ACTIVE and five source files byte-identical to candidate Git blobs. The separate [source readback](2026-12-17-widget-ticket-v3-source-readback.json) supplements the historical v2 receipt without rewriting it; source parity is not authenticated business acceptance.
+
 ## Remaining acceptance
 
 Android continuation, cache-only repaint, authenticated summary, durable offline replay, resize/animation and cross-device latency need their own current-build evidence. Conflict fallback/backup and command-store preflight findings remain separate implementation tasks. This checkpoint does not claim full production proof.
