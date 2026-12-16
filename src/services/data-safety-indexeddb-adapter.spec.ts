@@ -22,7 +22,10 @@ import {
 import { createDerivedSyncOperationId } from '../utils/sync-operation-id';
 import { createOfflineSyncCommand } from './sync/offline-sync-command-envelope';
 import type { OfflineSyncCommandEnvelope } from './sync/offline-sync-command-envelope';
-import { buildOfflineCommandDataSafetyPackage } from './sync/offline-command-data-safety-bridge';
+import {
+  buildOfflineCommandDataSafetyPackage,
+  extractOfflineCommandStoreExportForRestore,
+} from './sync/offline-command-data-safety-bridge';
 import {
   createOfflineCommandStore,
   OFFLINE_COMMAND_STORE_DB_NAME,
@@ -409,6 +412,29 @@ describe('data-safety IndexedDB adapter', () => {
       expect.objectContaining({ operationId: 'offline-op-user-2', ownerUserId: 'user-2' }),
     ]);
     expect(restoredOwner.commands.some(item => item.ownerUserId !== 'user-1')).toBe(false);
+  });
+
+  it('exports malformed command-store evidence verbatim while restore extraction rejects it', async () => {
+    const rawRecord = {
+      key: 'user-1:command:corrupt-op',
+      ownerUserId: 'user-1',
+      operationId: 'corrupt-op',
+      entityType: 'task',
+      entityId: 'task-1',
+      command: { type: 'task.update' },
+      status: 'corrupt-status',
+      createdAt: '2026-06-16T00:00:00.000Z',
+      updatedAt: '2026-06-16T00:00:00.000Z',
+      schemaVersion: 1,
+    };
+    await putRawOfflineCommandRecord(rawRecord);
+
+    const pkg = await exportMinimalDataSafetyPackage(db);
+    const embedded = getEmbeddedCommandStoreExport(pkg);
+
+    expect(embedded.commands).toEqual([rawRecord]);
+    expect(JSON.stringify(embedded.commands[0])).toBe(JSON.stringify(rawRecord));
+    expect(extractOfflineCommandStoreExportForRestore(pkg)).toBeNull();
   });
 
   it('preflights malformed embedded command-store records before marker, IndexedDB, or local-state writes', async () => {

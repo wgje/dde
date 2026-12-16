@@ -4,11 +4,9 @@ import { Injectable, inject } from '@angular/core';
 
 import { SYNC_CONFIG } from '../config';
 import {
-  createOfflineCommandStore,
-  validateOfflineCommandStoreRestorePayload,
-  type OfflineCommandStoreExport,
-} from './sync/offline-command-store';
-import type { OfflineSyncCommandEnvelope } from './sync/offline-sync-command-envelope';
+  extractOfflineCommandStoreExportFromBackup,
+  preflightOfflineCommandStoreFromBackup,
+} from './sync/offline-command-data-safety-bridge';
 import { SnapshotDurableAuthority } from './offline-snapshot-durable-authority';
 import type { Project } from '../models';
 import type { BackupData } from '../../supabase/functions/_shared/backup-utils';
@@ -227,7 +225,7 @@ export class LocalBackupUiRestoreStageService {
     input = { ...input, backup: structuredClone(input.backup) };
     preflightAttachmentUploadOutboxFromBackup(input.backup, input.ownerUserId);
     preflightLegacyRetryReviewFromBackup(input.backup, input.ownerUserId);
-    getEmbeddedOfflineCommandStoreExport(input.backup, input.ownerUserId);
+    extractOfflineCommandStoreExportFromBackup(input.backup, input.ownerUserId);
     decodeRetryQueueRemovalFenceJournalForRestore(
       input.backup.localState?.retryQueueRemovalFenceJournal,
       input.ownerUserId,
@@ -1045,7 +1043,7 @@ export function createLocalBackupUiRestoreStageOperations(
     if (!input.ownerUserId) return;
     await preflightFocusArchiveActionQueue(input.ownerUserId,
       input.backup?.localState?.focusConflictArchives, input.backup?.localState?.actionQueue);
-    await preflightEmbeddedOfflineCommandStore(input.backup, input.ownerUserId);
+    await preflightOfflineCommandStoreFromBackup(input.backup, input.ownerUserId);
     await decodeFocusConflictArchiveRecord(snapshots?.deadLetters?.focusConflictArchives, input.ownerUserId);
   })();
   const requireSnapshots = (): LocalBackupUiRestoreStageSnapshots => {
@@ -1219,25 +1217,4 @@ function disableForwardStageApplies(
 function readRawLocalStorageValue(key: string): string | null {
   if (typeof localStorage === 'undefined') return null;
   return localStorage.getItem(key);
-}
-
-function getEmbeddedOfflineCommandStoreExport(
-  backup: BackupData,
-  ownerUserId: string,
-): OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown> | undefined {
-  const raw = backup?.localState?.dataSafety?.offlineCommandStore;
-  if (raw === undefined) return undefined;
-  return validateOfflineCommandStoreRestorePayload(
-    raw as OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown>,
-    ownerUserId,
-  );
-}
-
-async function preflightEmbeddedOfflineCommandStore(
-  backup: BackupData,
-  ownerUserId: string,
-): Promise<void> {
-  const payload = getEmbeddedOfflineCommandStoreExport(backup, ownerUserId);
-  if (payload === undefined) return;
-  await createOfflineCommandStore().preflightRestoreOwner(payload);
 }

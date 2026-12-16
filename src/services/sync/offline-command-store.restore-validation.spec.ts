@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { IDBFactory } from 'fake-indexeddb';
 import {
   getOfflineCommandStoreLocalStorageKey,
@@ -235,12 +235,102 @@ it('does not create an IndexedDB database while preflighting an absent store', a
   const indexedDb = new IDBFactory();
   const dbName = `restore-preflight-no-create-${crypto.randomUUID()}`;
   const store = new IndexedDbOfflineCommandStore({ indexedDb, dbName });
+  const open = vi.spyOn(indexedDb, 'open');
 
   await expect(store.preflightRestoreOwner(validPayload())).resolves.toBeUndefined();
 
+  expect(open).not.toHaveBeenCalled();
   const databases = await indexedDb.databases?.();
   if (databases) expect(databases.some(database => database.name === dbName)).toBe(false);
 });
+
+it('fails closed without opening when IndexedDB database enumeration is unavailable', async () => {
+  const open = vi.fn();
+  const indexedDb = { open, databases: undefined } as unknown as IDBFactory;
+  const store = new IndexedDbOfflineCommandStore({
+    indexedDb,
+    dbName: `restore-preflight-no-enumeration-${crypto.randomUUID()}`,
+  });
+
+  await expect(store.preflightRestoreOwner(validPayload()))
+    .rejects.toThrow(/enumeration|databases|preflight/i);
+  expect(open).not.toHaveBeenCalled();
+});
+
+it('fails closed without opening when IndexedDB database enumeration rejects', async () => {
+  const open = vi.fn();
+  const indexedDb = {
+    open,
+    databases: vi.fn(async () => { throw new Error('database enumeration denied'); }),
+  } as unknown as IDBFactory;
+  const store = new IndexedDbOfflineCommandStore({
+    indexedDb,
+    dbName: `restore-preflight-enumeration-error-${crypto.randomUUID()}`,
+  });
+
+  await expect(store.preflightRestoreOwner(validPayload()))
+    .rejects.toThrow(/enumeration failed/i);
+  expect(open).not.toHaveBeenCalled();
+});
+
+it('fails closed without upgrading an older IndexedDB version during preflight', async () => {
+  const indexedDb = new IDBFactory();
+  const dbName = `restore-preflight-old-version-${crypto.randomUUID()}`;
+  const seeded = await openRawIndexedDb(indexedDb, dbName, 1);
+  seeded.close();
+  const store = new IndexedDbOfflineCommandStore({ indexedDb, dbName, dbVersion: 2 });
+
+  await expect(store.preflightRestoreOwner(validPayload()))
+    .rejects.toThrow(/version|upgrade|preflight/i);
+
+  const databases = await indexedDb.databases?.();
+  expect(databases?.find(database => database.name === dbName)?.version).toBe(1);
+  const rawDb = await openRawIndexedDb(indexedDb, dbName, 1);
+  expect(rawDb.objectStoreNames.length).toBe(0);
+  rawDb.close();
+});
+
+it('aborts an unexpected IndexedDB upgrade during preflight without creating the database', async () => {
+  const realIndexedDb = new IDBFactory();
+  const dbName = `restore-preflight-race-create-${crypto.randomUUID()}`;
+  const open = vi.fn((name: string, version?: number) => realIndexedDb.open(name, version));
+  const indexedDb = {
+    open,
+    databases: vi.fn(async () => [{ name: dbName, version: 2 }]),
+  } as unknown as IDBFactory;
+  const store = new IndexedDbOfflineCommandStore({ indexedDb, dbName, dbVersion: 2 });
+
+  await expect(store.preflightRestoreOwner(validPayload()))
+    .rejects.toThrow(/refused database upgrade/i);
+
+  expect(open).toHaveBeenCalledWith(dbName, 2);
+  const databases = await realIndexedDb.databases?.();
+  expect(databases?.some(database => database.name === dbName)).toBe(false);
+});
+
+it('fails closed without creating missing stores in an existing current-version database', async () => {
+  const indexedDb = new IDBFactory();
+  const dbName = `restore-preflight-missing-stores-${crypto.randomUUID()}`;
+  const seeded = await openRawIndexedDb(indexedDb, dbName, 2);
+  seeded.close();
+  const store = new IndexedDbOfflineCommandStore({ indexedDb, dbName, dbVersion: 2 });
+
+  await expect(store.preflightRestoreOwner(validPayload()))
+    .rejects.toThrow(/missing required stores/i);
+
+  const rawDb = await openRawIndexedDb(indexedDb, dbName, 2);
+  expect(rawDb.objectStoreNames.length).toBe(0);
+  rawDb.close();
+});
+
+function openRawIndexedDb(indexedDb: IDBFactory, dbName: string, version: number): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const request = indexedDb.open(dbName, version);
+    request.onupgradeneeded = () => undefined;
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
 
 const schemaCases: Array<[string, (payload: TestExport) => void]> = [
   ['projection key whitespace', payload => {

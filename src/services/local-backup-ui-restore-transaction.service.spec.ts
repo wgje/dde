@@ -33,6 +33,10 @@ import {
 } from './local-backup-ui-restore-transaction.service';
 import { makeBackup } from './local-backup-ui-black-box-restore.spec-helpers';
 import type { QueueBackupRestoreProviderResult } from './queue-backup-restore-provider.helpers';
+import {
+  OFFLINE_COMMAND_STORE_DB_NAME,
+  OFFLINE_COMMAND_STORE_NAMES,
+} from './sync/offline-command-store';
 
 const OWNER_USER_ID = 'restore-owner';
 const RUN_ID = '11111111-1111-4111-8111-111111111111';
@@ -66,6 +70,7 @@ describe('prepareLocalBackupUiRestoreTransaction', () => {
   beforeEach(async () => {
     localStorage.clear();
     await deleteDataSafetyRestoreMarkerJournalDatabaseForTests();
+    await deleteOfflineCommandStoreDatabaseForTests();
   });
 
   afterEach(async () => {
@@ -73,6 +78,7 @@ describe('prepareLocalBackupUiRestoreTransaction', () => {
     vi.useRealTimers();
     localStorage.clear();
     await deleteDataSafetyRestoreMarkerJournalDatabaseForTests();
+    await deleteOfflineCommandStoreDatabaseForTests();
   });
 
   it('persists attachment hold outcome before clearing the restore journal', async () => {
@@ -185,7 +191,15 @@ describe('prepareLocalBackupUiRestoreTransaction', () => {
     const dependencies = makeDependencies(order, markerStore);
     const backup = makeBackup([]) as BackupData & { localState: { dataSafety: { offlineCommandStore: unknown } } };
     backup.localState = { ...(backup.localState ?? {}), dataSafety: {
-      ...(backup.localState?.dataSafety ?? {}), offlineCommandStore: { schemaVersion: 1, ownerUserId: OWNER_USER_ID },
+      ...(backup.localState?.dataSafety ?? {}), offlineCommandStore: {
+        schemaVersion: 1,
+        ownerUserId: OWNER_USER_ID,
+        projections: [],
+        commands: [],
+        audits: [],
+        quarantine: [],
+        conflictEvidence: [],
+      },
     } };
 
     await prepareLocalBackupUiRestoreTransaction({
@@ -198,6 +212,106 @@ describe('prepareLocalBackupUiRestoreTransaction', () => {
     expect(dependencies.capturePreImage).toHaveBeenCalledWith(expect.objectContaining({
       captureOfflineCommandStore: true,
     }));
+  });
+
+  it('preflights a malformed embedded command store before quiescence or journal writes', async () => {
+    const order: string[] = [];
+    const markerStore = { current: null as unknown };
+    const dependencies = makeDependencies(order, markerStore);
+    const backup = withOfflineCommandStore(makeBackup([]), {
+      schemaVersion: 1,
+      ownerUserId: OWNER_USER_ID,
+      projections: [{
+        key: `${OWNER_USER_ID}:projection:task:wrong-task`,
+        ownerUserId: OWNER_USER_ID,
+        entityType: 'task',
+        entityId: 'task-1',
+        value: { fields: { id: 'task-1' }, fieldVersions: {} },
+        version: 1,
+        updatedAt: '2026-07-27T00:00:00.000Z',
+        schemaVersion: 1,
+      }],
+      commands: [],
+      audits: [],
+      quarantine: [],
+      conflictEvidence: [],
+    });
+    const sentinelKey = getLocalBackupUiRestoreSentinelStorageKey(OWNER_USER_ID);
+    const originalBytes = '{"preserve":"malformed-command-store-test"}';
+    localStorage.setItem(sentinelKey, originalBytes);
+    const setItem = vi.spyOn(localStorage, 'setItem');
+
+    await expect(prepareLocalBackupUiRestoreTransaction({
+      ownerUserId: OWNER_USER_ID,
+      source: { kind: 'local-file', reference: 'backup.json', checksum: SOURCE_DIGEST },
+      touchedProjectIds: [],
+      retryQueueRestoreItems: [],
+      restoredActionQueueItems: [],
+      blackBoxBackup: backup,
+      captureOfflineCommandStore: true,
+    }, dependencies)).rejects.toThrow(/restore key mismatch/i);
+
+    expect(order).toEqual([]);
+    expect(markerStore.current).toBeNull();
+    expect(setItem).not.toHaveBeenCalled();
+    expect(localStorage.getItem(sentinelKey)).toBe(originalBytes);
+  });
+
+  it('rejects a physical cross-owner command-store collision before quiescence or journal writes', async () => {
+    const order: string[] = [];
+    const markerStore = { current: null as unknown };
+    const dependencies = makeDependencies(order, markerStore);
+    const backup = withOfflineCommandStore(makeBackup([]), {
+      schemaVersion: 1,
+      ownerUserId: OWNER_USER_ID,
+      projections: [],
+      commands: [{
+        key: `${OWNER_USER_ID}:command:collision-op`,
+        ownerUserId: OWNER_USER_ID,
+        operationId: 'collision-op',
+        entityType: 'task',
+        entityId: 'task-1',
+        command: { type: 'task.update' },
+        status: 'pending',
+        createdAt: '2026-07-27T00:00:00.000Z',
+        updatedAt: '2026-07-27T00:00:00.000Z',
+        schemaVersion: 1,
+      }],
+      audits: [],
+      quarantine: [],
+      conflictEvidence: [],
+    });
+    await putRawOfflineCommandRecord({
+      key: `${OWNER_USER_ID}:command:collision-op`,
+      ownerUserId: 'other-owner',
+      operationId: 'foreign-operation',
+      entityType: 'task',
+      entityId: 'foreign-task',
+      command: { type: 'task.update' },
+      status: 'pending',
+      createdAt: '2026-07-27T00:00:00.000Z',
+      updatedAt: '2026-07-27T00:00:00.000Z',
+      schemaVersion: 1,
+    });
+    const sentinelKey = getLocalBackupUiRestoreSentinelStorageKey(OWNER_USER_ID);
+    const originalBytes = '{"preserve":"cross-owner-collision-test"}';
+    localStorage.setItem(sentinelKey, originalBytes);
+    const setItem = vi.spyOn(localStorage, 'setItem');
+
+    await expect(prepareLocalBackupUiRestoreTransaction({
+      ownerUserId: OWNER_USER_ID,
+      source: { kind: 'local-file', reference: 'backup.json', checksum: SOURCE_DIGEST },
+      touchedProjectIds: [],
+      retryQueueRestoreItems: [],
+      restoredActionQueueItems: [],
+      blackBoxBackup: backup,
+      captureOfflineCommandStore: true,
+    }, dependencies)).rejects.toThrow(/restore key conflict/i);
+
+    expect(order).toEqual([]);
+    expect(markerStore.current).toBeNull();
+    expect(setItem).not.toHaveBeenCalled();
+    expect(localStorage.getItem(sentinelKey)).toBe(originalBytes);
   });
 
   it('clears the restore marker before reopening writers on an owned no-mutation abort', async () => {
@@ -909,6 +1023,52 @@ function makeRollbackOnlyOperations(): LocalBackupUiRestoreStageOperations {
     rollback: vi.fn(async () => undefined),
     verifyRolledBack: vi.fn(async () => undefined),
   };
+}
+
+function withOfflineCommandStore(backup: BackupData, offlineCommandStore: unknown): BackupData {
+  const localState = (backup.localState ?? {}) as Record<string, unknown>;
+  return {
+    ...backup,
+    localState: {
+      ...localState,
+      dataSafety: {
+        ...((localState['dataSafety'] as Record<string, unknown> | undefined) ?? {}),
+        offlineCommandStore,
+      },
+    },
+  } as unknown as BackupData;
+}
+
+function putRawOfflineCommandRecord(record: Record<string, unknown>): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(OFFLINE_COMMAND_STORE_DB_NAME, 2);
+    request.onerror = () => reject(request.error);
+    request.onupgradeneeded = () => {
+      for (const storeName of Object.values(OFFLINE_COMMAND_STORE_NAMES)) {
+        if (!request.result.objectStoreNames.contains(storeName)) {
+          request.result.createObjectStore(storeName, { keyPath: 'key' });
+        }
+      }
+    };
+    request.onsuccess = () => {
+      const rawDb = request.result;
+      const tx = rawDb.transaction(OFFLINE_COMMAND_STORE_NAMES.commands, 'readwrite');
+      tx.objectStore(OFFLINE_COMMAND_STORE_NAMES.commands).put(record);
+      tx.oncomplete = () => { rawDb.close(); resolve(); };
+      tx.onerror = () => { rawDb.close(); reject(tx.error); };
+      tx.onabort = () => { rawDb.close(); reject(tx.error ?? new Error('raw command-store transaction aborted')); };
+    };
+  });
+}
+
+async function deleteOfflineCommandStoreDatabaseForTests(): Promise<void> {
+  if (typeof indexedDB === 'undefined') return;
+  await new Promise<void>((resolve, reject) => {
+    const request = indexedDB.deleteDatabase(OFFLINE_COMMAND_STORE_DB_NAME);
+    request.onsuccess = () => resolve();
+    request.onerror = () => reject(request.error ?? new Error('command-store test database delete failed'));
+    request.onblocked = () => reject(new Error('command-store test database delete blocked'));
+  });
 }
 
 function makeStartupRecoveryMarker(

@@ -288,11 +288,11 @@ describe('offline-command-data-safety-bridge', () => {
     expect(extractOfflineCommandStoreExportForRestore(pkg)).toEqual(storeExport());
   });
 
-  it('rejects a malformed derived key before building an embedded command-store package', () => {
+  it('retains malformed embedded rows as raw escape evidence while rejecting restore extraction', () => {
     const malformed = storeExport();
     malformed.projections[0]!.key = 'owner-1:projection:task:wrong-task';
 
-    expect(() => buildOfflineCommandDataSafetyPackage({
+    const pkg = buildOfflineCommandDataSafetyPackage({
       storeExport: malformed,
       exportedAt: '2026-11-14T00:00:00.000Z',
       ownerUserId: 'owner-1',
@@ -302,7 +302,12 @@ describe('offline-command-data-safety-bridge', () => {
         projectCursors: [],
         queueCounts: { retryQueue: 0, actionQueue: 0, deadLetters: 0 },
       },
-    })).toThrow(/restore key mismatch/i);
+    });
+    const embedded = (pkg.localData.meta as { offlineCommandStore: OfflineCommandStoreExport }).offlineCommandStore;
+
+    expect(embedded).toEqual(malformed);
+    expect(validateDataSafetyExportPackage(pkg)).toMatchObject({ valid: true, errors: [] });
+    expect(extractOfflineCommandStoreExportForRestore(pkg)).toBeNull();
   });
 
   it('rejects conflicting duplicate embedded rows during restore extraction', () => {

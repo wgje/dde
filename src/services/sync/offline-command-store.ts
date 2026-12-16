@@ -863,26 +863,106 @@ export class IndexedDbOfflineCommandStore implements OfflineCommandStore {
     payload: OfflineCommandStoreExport<TCommand, TProjection>,
   ): Promise<void> {
     const validated = validateRestorePayload(payload);
-    if (typeof this.indexedDb?.databases === 'function') {
-      const databases = await this.indexedDb.databases();
-      if (!databases.some(database => database.name === this.dbName)) return;
+    const db = await this.openReadOnlyForRestorePreflight();
+    if (!db) return;
+    try {
+      const storeNames = Object.values(OFFLINE_COMMAND_STORE_NAMES);
+      const transaction = db.transaction(storeNames, 'readonly');
+      const stores = storeNames.map(name => transaction.objectStore(name));
+      const [projections, commands, audits, quarantine, conflictEvidence] = await Promise.all([
+        readAll<OfflineProjectionRecord<TProjection>>(stores[0]),
+        readAll<OfflineCommandRecord<TCommand>>(stores[1]),
+        readAll<OfflineAuditRecord>(stores[2]),
+        readAll<OfflineQuarantineRecord>(stores[3]),
+        readAll<OfflineConflictEvidenceRecord>(stores[4]),
+      ]);
+      await transactionToPromise(transaction);
+      assertNoStoredRestoreKeyConflicts(
+        { projections, commands, audits, quarantine, conflictEvidence },
+        validated,
+      );
+    } finally {
+      db.close();
     }
-    const db = await this.open();
-    const storeNames = Object.values(OFFLINE_COMMAND_STORE_NAMES);
-    const transaction = db.transaction(storeNames, 'readonly');
-    const stores = storeNames.map(name => transaction.objectStore(name));
-    const [projections, commands, audits, quarantine, conflictEvidence] = await Promise.all([
-      readAll<OfflineProjectionRecord<TProjection>>(stores[0]),
-      readAll<OfflineCommandRecord<TCommand>>(stores[1]),
-      readAll<OfflineAuditRecord>(stores[2]),
-      readAll<OfflineQuarantineRecord>(stores[3]),
-      readAll<OfflineConflictEvidenceRecord>(stores[4]),
-    ]);
-    await transactionToPromise(transaction);
-    assertNoStoredRestoreKeyConflicts(
-      { projections, commands, audits, quarantine, conflictEvidence },
-      validated,
-    );
+  }
+
+  private async openReadOnlyForRestorePreflight(): Promise<IDBDatabase | null> {
+    if (!this.indexedDb || typeof this.indexedDb.databases !== 'function') {
+      throw new Error('Offline command store restore preflight requires IndexedDB database enumeration');
+    }
+    const indexedDb = this.indexedDb;
+    let databases: IDBDatabaseInfo[];
+    try {
+      databases = await indexedDb.databases();
+    } catch (error) {
+      throw new Error('Offline command store restore preflight database enumeration failed', { cause: error });
+    }
+    if (!Array.isArray(databases)) {
+      throw new Error('Offline command store restore preflight database enumeration failed');
+    }
+    const existing = databases.find(database => database.name === this.dbName);
+    if (!existing) return null;
+    const version = existing.version;
+    if (typeof version !== 'number' || !Number.isSafeInteger(version)
+      || version < 1 || version < this.dbVersion) {
+      throw new Error(
+        `Offline command store restore preflight requires database version >= ${this.dbVersion}; upgrade would be required`,
+      );
+    }
+    return await new Promise<IDBDatabase>((resolve, reject) => {
+      let settled = false;
+      const fail = (error: Error): void => {
+        if (settled) return;
+        settled = true;
+        reject(error);
+      };
+      let request: IDBOpenDBRequest;
+      try {
+        request = indexedDb.open(this.dbName, version);
+      } catch (error) {
+        fail(new Error('Offline command store restore preflight open failed', { cause: error }));
+        return;
+      }
+      request.onupgradeneeded = () => {
+        const transaction = request.transaction;
+        if (!transaction) {
+          fail(new Error('Offline command store restore preflight refused database upgrade without abortable transaction'));
+          return;
+        }
+        try {
+          transaction.abort();
+          fail(new Error('Offline command store restore preflight refused database upgrade'));
+        } catch (error) {
+          fail(new Error(
+            'Offline command store restore preflight refused database upgrade',
+            { cause: error },
+          ));
+        }
+      };
+      request.onsuccess = () => {
+        const db = request.result;
+        if (settled) {
+          db.close();
+          return;
+        }
+        const missingStores = Object.values(OFFLINE_COMMAND_STORE_NAMES)
+          .filter(storeName => !db.objectStoreNames.contains(storeName));
+        if (missingStores.length > 0) {
+          db.close();
+          fail(new Error(
+            `Offline command store restore preflight missing required stores: ${missingStores.join(', ')}`,
+          ));
+          return;
+        }
+        settled = true;
+        resolve(db);
+      };
+      request.onerror = () => fail(new Error(
+        'Offline command store restore preflight open failed',
+        { cause: request.error },
+      ));
+      request.onblocked = () => fail(new Error('Offline command store restore preflight open blocked'));
+    });
   }
 
 

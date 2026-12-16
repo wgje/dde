@@ -4,6 +4,7 @@ import { filterArchivedFocusActions } from './focus-conflict-archive-queue.helpe
 import { Injectable, inject } from '@angular/core';
 
 import type { BackupData } from '../../supabase/functions/_shared/backup-utils';
+import { preflightOfflineCommandStoreFromBackup } from './sync/offline-command-data-safety-bridge';
 import type {
   QueuedAction,
   QueueBackupPersonalRestoreIdentityV2,
@@ -158,6 +159,7 @@ export async function prepareLocalBackupUiRestoreTransaction(
   input: PrepareLocalBackupUiRestoreTransactionInput,
   dependencies: LocalBackupUiRestoreTransactionDependencies,
 ): Promise<PreparedLocalBackupUiRestoreTransaction> {
+  await preflightOfflineCommandStoreFromBackup(input.blackBoxBackup, input.ownerUserId);
   input = { ...input, blackBoxBackup: structuredClone(input.blackBoxBackup),
     restoredActionQueueItems: structuredClone([...input.restoredActionQueueItems]) };
   const archives = await preflightFocusArchiveActionQueue(input.ownerUserId,

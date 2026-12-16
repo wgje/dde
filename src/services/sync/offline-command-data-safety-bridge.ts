@@ -9,6 +9,7 @@ import {
   type DataSafetySyncSnapshot,
   type DataSafetyAppSnapshot,
 } from '../data-safety-package';
+import type { BackupData } from '../../../supabase/functions/_shared/backup-utils';
 import {
   createOfflineCommandStore,
   validateOfflineCommandStoreRestorePayload,
@@ -43,15 +44,14 @@ export interface BuildOfflineCommandDataSafetyPackageInput<TProjection = unknown
 export function buildOfflineCommandDataSafetyPackage<TProjection = unknown>(
   input: BuildOfflineCommandDataSafetyPackageInput<TProjection>,
 ): DataSafetyExportPackage {
-  const storeExport = validateOfflineCommandStoreRestorePayload(input.storeExport, input.ownerUserId);
-  assertStoreOwner(storeExport, input.ownerUserId);
-  const localData = mergeProjectionData(input.localData, storeExport.projections, storeExport);
+  assertStoreOwner(input.storeExport, input.ownerUserId);
+  const localData = mergeProjectionData(input.localData, input.storeExport.projections, input.storeExport);
   const localState = mergeLocalState(input.localState);
   const replayLog = [
     ...(input.replayLog ?? []),
-    ...buildCommandReplayEntries(storeExport.commands),
-    ...buildAuditReplayEntries(storeExport.audits, storeExport.commands),
-    ...buildConflictReplayEntries(storeExport.conflictEvidence ?? []),
+    ...buildCommandReplayEntries(input.storeExport.commands),
+    ...buildAuditReplayEntries(input.storeExport.audits, input.storeExport.commands),
+    ...buildConflictReplayEntries(input.storeExport.conflictEvidence ?? []),
   ];
 
   return buildDataSafetyExportPackage({
@@ -101,6 +101,28 @@ export async function preflightOfflineCommandStoreFromPackage(
   }
   await store.preflightRestoreOwner(payload);
   return payload;
+}
+
+export function extractOfflineCommandStoreExportFromBackup(
+  backup: BackupData | null | undefined,
+  ownerUserId: string,
+): OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown> | undefined {
+  const raw = backup?.localState?.dataSafety?.offlineCommandStore;
+  if (raw === undefined) return undefined;
+  return validateOfflineCommandStoreRestorePayload(
+    raw as OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown>,
+    ownerUserId,
+  );
+}
+
+export async function preflightOfflineCommandStoreFromBackup(
+  backup: BackupData | null | undefined,
+  ownerUserId: string,
+  store: OfflineCommandStore = createOfflineCommandStore(),
+): Promise<void> {
+  const payload = extractOfflineCommandStoreExportFromBackup(backup, ownerUserId);
+  if (!payload) return;
+  await store.preflightRestoreOwner(payload);
 }
 
 export function extractOfflineCommandStoreExportForRestore(
