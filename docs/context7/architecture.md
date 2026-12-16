@@ -162,3 +162,7 @@ Widget credential requests require a valid hosted Supabase origin pinned in Buil
 
 Android browser and TWA bootstrap callback navigation waits for an explicit user gesture. Dispatch alone does not prove navigation succeeded: the in-memory callback stays available for retry or intent fallback until explicit dismissal or document teardown. It is not persisted as a token-bearing URL.
 Chrome reference checked through Context7 on 2026-12-13: https://developer.chrome.com/docs/android/intents states that Chrome does not launch external applications for Intent URIs initiated without a user gesture. The TWA callback uses a synchronous user action for both custom-scheme and intent fallback paths; timers are not a replacement for that gesture.
+
+## Conflict center and compact sync surface (2026-12-17)
+
+The conflict center owns recovery decisions and evidence export. Sidebar sync status is a compact entry point only; it does not render recovery controls. Focus/task replay actions remain available in the center across light, dark, desktop, and mobile layouts.
