@@ -8,7 +8,8 @@ import { FocusConflictRecoveryService } from './focus-conflict-recovery.service'
 import { LoggerService } from './logger.service';
 import type { DeadLetterItem, FocusSessionPayload, QueuedAction } from './action-queue.types';
 import { focusConflictItem, focusRemoteEvidence } from './queue-backup-focus-conflict-archive.spec-helpers';
-import { createDerivedSyncOperationId } from '../utils/sync-operation-id';
+import { payloadBoundFocusConflictReplacementOperationId } from './focus-conflict-archive.helpers';
+import { buildFocusReplayIdentityConflictErrorMessage, createFocusReplayIdentityConflictEvidence } from './focus-replay-identity-conflict.helpers';
 
 describe('FocusConflictRecoveryService', () => {
   const owner = signal<string | null>('user-1');
@@ -61,6 +62,11 @@ describe('FocusConflictRecoveryService', () => {
       deadLetterQueue: deadLetters,
       pendingActions: pending,
       enqueueDurablyForOwner: mockEnqueue,
+      runWithRecoveryWriterLease: async <T>(_owner: string, operation: (scope: { isCurrent(): boolean }) => Promise<T>) => {
+        const fence = authFence;
+        const value = await operation({ isCurrent: () => _owner === owner() && authFence === fence });
+        return { status: 'completed' as const, value };
+      },
       storage: {
         archiveRemoteFocusConflict: mockArchive,
         requestQueueProcessing: mockRequestProcessing,
@@ -102,6 +108,39 @@ describe('FocusConflictRecoveryService', () => {
     service = runInInjectionContext(injector, () => injector.get(FocusConflictRecoveryService));
   });
 
+  function setIdentityConflict(overrides: Record<string, unknown> = {}) {
+    const evidence = createFocusReplayIdentityConflictEvidence({
+      operationId: item.action.operationId, entityId: item.action.entityId,
+      rpcStatus: 'unauthorized', rpcReason: 'operation_id_payload_mismatch',
+      payloadDigest: 'a'.repeat(64), existingPayloadDigest: 'b'.repeat(64),
+    });
+    item.reason = buildFocusReplayIdentityConflictErrorMessage({ ...evidence, ...overrides });
+    item.action.lastError = item.reason;
+    deadLetters.set([item]);
+  }
+
+  it('recovers a typed identity conflict only through a fresh explicit operation', async () => {
+    setIdentityConflict();
+    mockFocusSync.readFocusSessionById.mockResolvedValue({ ok: true, value: focusRemoteEvidence(item).record });
+    mockArchive.mockResolvedValue({ status: 'archived', archive: { item }, deadLetters: [] });
+    expect(await service.recoverRemoteFocusConflict(item.action.id, item, 'apply-local')).toMatchObject({ status: 'resolved' });
+    expect(pending()[0].operationId).not.toBe(item.action.operationId);
+    expect(pending()[0].payload).not.toEqual(item.action.payload);
+    expect(mockArchive.mock.calls[0][2].observed).toEqual(item);
+  });
+
+  it.each([
+    { operationId: 'other-operation' }, { entityId: 'other-entity' },
+    { rpcStatus: 'applied' }, { existingPayloadDigest: 'a'.repeat(64) },
+    { payloadDigest: 'malformed' }, { serverOperationId: 'other-operation' },
+  ])('retains unbound identity evidence without enqueue or archive: %j', async override => {
+    setIdentityConflict(override);
+    expect(await service.recoverRemoteFocusConflict(item.action.id, item, 'apply-local')).toEqual({ status: 'invalid-evidence' });
+    expect(mockEnqueue).not.toHaveBeenCalled();
+    expect(mockArchive).not.toHaveBeenCalled();
+    expect(deadLetters()).toEqual([item]);
+  });
+
   it('archives the exact local operation and remote snapshot when the user keeps remote state', async () => {
     const remote = focusRemoteEvidence(item);
     mockFocusSync.readFocusSessionById.mockResolvedValue({ ok: true, value: remote.record });
@@ -124,7 +163,7 @@ describe('FocusConflictRecoveryService', () => {
     expect(mockArchive).toHaveBeenCalledWith(
       item.action.id,
       expect.objectContaining({ record: remote.record, readAt: expect.any(String) }),
-      { observed: item },
+      expect.objectContaining({ observed: item, isCurrent: expect.any(Function) }),
     );
     expect(mockEnqueue).not.toHaveBeenCalled();
   });
@@ -243,7 +282,7 @@ describe('FocusConflictRecoveryService', () => {
     ]);
   });
 
-  it('bars processing while resuming an already pending deterministic replacement', async () => {
+  it('bars processing while resuming the exact payload-bound replacement', async () => {
     const remote = focusRemoteEvidence(item);
     mockFocusSync.readFocusSessionById.mockResolvedValue({ ok: true, value: remote.record });
     const originalPayload = item.action.payload as FocusSessionPayload;
@@ -251,13 +290,12 @@ describe('FocusConflictRecoveryService', () => {
     record.updatedAt = '2026-01-01T00:02:00.001Z';
     record.snapshot.savedAt = record.updatedAt;
     record.endedAt = null;
-    const operationId = createDerivedSyncOperationId(
-      item.action.operationId, 'focus-conflict-local-recovery',
-    );
+    const payload = { ...structuredClone(originalPayload), record };
+    const operationId = payloadBoundFocusConflictReplacementOperationId(item, payload);
     pending.set([{
       id: 'action-focus-pending', operationId,
       type: 'update', entityType: 'focus-session', entityId: item.action.entityId,
-      payload: { ...structuredClone(originalPayload), record },
+      payload,
       timestamp: 1767225600000, localCommittedAt: 1767225600000,
       syncState: 'pending_sync', retryCount: 0,
     } as QueuedAction]);

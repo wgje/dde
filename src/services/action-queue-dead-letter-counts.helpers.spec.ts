@@ -1,10 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import type { DeadLetterItem } from './action-queue.types';
 import {
+  isFocusReplayIdentityConflictDeadLetter,
   isPreservedRemoteFocusConflict,
   isTaskReplayIdentityConflictDeadLetter,
   projectActionQueueDeadLetterCounts,
+  readFocusReplayIdentityConflictDeadLetterEvidence,
 } from './action-queue-dead-letter-counts.helpers';
+import {
+  FOCUS_REPLAY_IDENTITY_CONFLICT_MARKER,
+  buildFocusReplayIdentityConflictErrorMessage,
+  createFocusReplayIdentityConflictEvidence,
+} from './focus-replay-identity-conflict.helpers';
+import { requiresExplicitConflictRecovery } from './queue-conflict-recovery.helpers';
 
 const MARKER = '远端专注会话已更新，本地变更已保留等待处理';
 
@@ -79,6 +87,37 @@ describe('ActionQueue dead-letter count projection', () => {
       preservedRemoteFocusConflicts: 1,
       actionableFailures: 7,
     });
+  });
+
+  it('recognizes Focus replay identity drift and recovers its durable digest evidence', () => {
+    const evidence = createFocusReplayIdentityConflictEvidence({
+      operationId: '11111111-1111-4111-8111-111111111111',
+      serverOperationId: '11111111-1111-4111-8111-111111111111',
+      entityId: '22222222-2222-4222-8222-222222222222',
+      rpcStatus: 'unauthorized',
+      rpcReason: 'operation_id_payload_mismatch',
+      payloadDigest: '1111111111111111111111111111111111111111111111111111111111111111',
+      existingPayloadDigest: '2222222222222222222222222222222222222222222222222222222222222222',
+      baseUpdatedAt: '2026-02-03T04:05:06.789Z',
+    });
+    const message = buildFocusReplayIdentityConflictErrorMessage(evidence);
+    const item = deadLetter(
+      'focus-replay-mismatch',
+      'focus-session',
+      `业务错误: FOCUS_CONSOLE_SAVE_FAILED | ${message}`,
+      `FOCUS_CONSOLE_SAVE_FAILED | ${message}`,
+    );
+
+    expect(isFocusReplayIdentityConflictDeadLetter(item)).toBe(true);
+    expect(isPreservedRemoteFocusConflict(item)).toBe(false);
+    expect(requiresExplicitConflictRecovery(item)).toBe(true);
+    expect(item.action.lastError).toContain(FOCUS_REPLAY_IDENTITY_CONFLICT_MARKER);
+    expect(readFocusReplayIdentityConflictDeadLetterEvidence(item)).toEqual({
+      status: 'valid', evidence,
+    });
+    expect(isFocusReplayIdentityConflictDeadLetter(
+      deadLetter('task-mismatch', 'task', 'operation_id_payload_mismatch'),
+    )).toBe(false);
   });
 
   it('does not reclassify non-focus actions or ordinary focus failures as preserved conflicts', () => {
