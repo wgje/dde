@@ -457,6 +457,28 @@ describe('data-safety IndexedDB adapter', () => {
     expect(await getAllStoreValues(db, storeName)).toEqual(before);
   });
 
+  it('aborts primary replacement on a synchronous put failure before observers see cleared data', async () => {
+    await putStoreValue(db, DB_CONFIG.stores.projects, project);
+    await putStoreValue(db, DB_CONFIG.stores.tasks, task);
+    const pkg = await exportMinimalDataSafetyPackage(db);
+    pkg.localData.tasks = [{ ...task, id: 'new-task' }];
+    const validPkg = buildDataSafetyExportPackage(pkg);
+    let observed: Promise<unknown[]> | undefined;
+    const originalPut = IDBObjectStore.prototype.put;
+    vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, value, key) {
+      if (this.name === DB_CONFIG.stores.tasks && value?.id === 'new-task' && !observed) {
+        observed = getAllStoreValues(db, DB_CONFIG.stores.tasks);
+        throw new Error('forced synchronous primary put failure');
+      }
+      return key === undefined ? originalPut.call(this, value) : originalPut.call(this, value, key);
+    });
+    const result = await restoreDataSafetyPackageToIndexedDb(db, validPkg);
+    expect(result.success).toBe(false);
+    expect(observed).toBeDefined();
+    expect(await observed).toEqual([task]);
+    expect(await getAllStoreValues(db, DB_CONFIG.stores.tasks)).toEqual([task]);
+  });
+
   it('rejects an unrestorable command-store rollback snapshot before creating a marker', async () => {
     await putStoreValue(db, DB_CONFIG.stores.projects, project);
     const pkg = await exportMinimalDataSafetyPackage(db);

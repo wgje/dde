@@ -778,27 +778,34 @@ async function restoreLocalDataToDatabase(
   localData: RestorableIndexedDbLocalData,
 ): Promise<void> {
   const tx = db.transaction([...DATA_SAFETY_STORE_NAMES], 'readwrite');
+  const completion = waitForTransaction(tx);
+  void completion.catch(() => undefined);
   const projectStore = tx.objectStore(DB_CONFIG.stores.projects);
   const taskStore = tx.objectStore(DB_CONFIG.stores.tasks);
   const connectionStore = tx.objectStore(DB_CONFIG.stores.connections);
   const metaStore = tx.objectStore(DB_CONFIG.stores.meta);
   const cursorStore = tx.objectStore(DB_CONFIG.stores.syncCursors);
 
-  projectStore.clear();
-  taskStore.clear();
-  connectionStore.clear();
-  metaStore.clear();
-  cursorStore.clear();
+  try {
+    projectStore.clear();
+    taskStore.clear();
+    connectionStore.clear();
+    metaStore.clear();
+    cursorStore.clear();
 
-  localData.projects.forEach(project => projectStore.put(project));
-  localData.tasks.forEach(task => taskStore.put(task));
-  localData.connections.forEach(connection => connectionStore.put(connection));
-  localData.syncCursors.forEach(cursor => cursorStore.put(cursor));
-  if (localData.meta && typeof localData.meta === 'object') {
-    metaStore.put({ ...(localData.meta as UnknownRecord), key: 'meta' });
+    localData.projects.forEach(project => projectStore.put(project));
+    localData.tasks.forEach(task => taskStore.put(task));
+    localData.connections.forEach(connection => connectionStore.put(connection));
+    localData.syncCursors.forEach(cursor => cursorStore.put(cursor));
+    if (localData.meta && typeof localData.meta === 'object') {
+      metaStore.put({ ...(localData.meta as UnknownRecord), key: 'meta' });
+    }
+    await completion;
+  } catch (error) {
+    try { tx.abort(); } catch { /* An asynchronous failure may already have aborted it. */ }
+    await completion.catch(() => undefined);
+    throw error;
   }
-
-  await waitForTransaction(tx);
 }
 
 function readLastSyncTime(meta: UnknownRecord | null): string | null {
