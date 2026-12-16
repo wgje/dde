@@ -32,6 +32,11 @@ describe('direct development preview registry', () => {
     expect(resolveDemoPreviewScenario('widget-bootstrap', 'callback-pending')).toBeDefined();
     expect(resolveDemoPreviewScenario('widget-bootstrap', 'callback-dismissed')).toBeDefined();
   });
+  it('includes light before, retained result and dark conflict views', () => {
+    expect(resolveDemoPreviewScenario('dashboard', 'conflicts-design')).toBeDefined();
+    expect(resolveDemoPreviewScenario('dashboard', 'conflicts-design-result')).toBeDefined();
+    expect(resolveDemoPreviewScenario('dashboard', 'conflicts-design-dark')).toBeDefined();
+  });
   it('includes before and result views for interactive changes', () => {
     expect(resolveDemoPreviewScenario('dashboard', 'decision-pending')).toBeDefined();
     expect(resolveDemoPreviewScenario('dashboard', 'decision-ready')).toBeDefined();

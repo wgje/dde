@@ -689,6 +689,54 @@ describe('DisasterBackupService', () => {
     }));
   });
 
+  it('buildLocalBlob preserves task replay identity candidate evidence inside the dead letter', async () => {
+    const taskId = '77777777-7777-4777-8777-777777777771';
+    const candidate = {
+      id: 'retry-candidate-backup', type: 'task', operation: 'upsert',
+      operationId: '00000000-0000-4000-8000-000000000911',
+      projectId: 'project-1', sourceUserId: 'user-1', retryCount: 2, createdAt: 1,
+      writeIntent: 'task_full_upsert',
+      data: {
+        id: taskId, displayId: 'T-1', title: 'Retry candidate', content: 'candidate body retained',
+        stage: 0, parentId: null, order: 0, rank: 1, status: 'active' as const, x: 0, y: 0,
+        createdDate: '2026-12-16T00:00:00.000Z', updatedAt: '2026-12-16T00:01:00.000Z',
+        deletedAt: null,
+      },
+    };
+    const error = buildTaskReplayIdentityConflictError({
+      actionId: '88888888-8888-4888-8888-888888888881',
+      operationId: '00000000-0000-4000-8000-000000000912',
+      taskId, projectId: 'project-1', sourceUserId: 'user-1', actionType: 'task:update',
+      conflictKind: 'retry-identity-mismatch', retryCandidates: [candidate],
+      capturedAt: '2026-12-16T00:02:00.000Z',
+    });
+    const deadLetter: DeadLetterItem = {
+      action: {
+        id: '88888888-8888-4888-8888-888888888881',
+        operationId: '00000000-0000-4000-8000-000000000912',
+        type: 'update', entityType: 'task', entityId: taskId,
+        payload: {
+          task: { ...candidate.data, title: 'Failed action', content: 'failed action body retained' },
+          projectId: 'project-1', sourceUserId: 'user-1', writeIntent: 'task_full_upsert',
+        },
+        timestamp: 1, retryCount: 2, syncState: 'dead_letter', errorType: 'business',
+        lastError: `${error.code} | ${error.message}`,
+      },
+      failedAt: '2026-12-16T00:03:00.000Z', reason: 'business',
+    };
+    localStorage.setItem(`${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.user-1`, JSON.stringify([deadLetter]));
+
+    const { payload, blob } = await createLocalBackupService().buildLocalBlob([createProject()], {
+      autoBackupEnabled: false, autoBackupIntervalMs: 900000,
+    });
+    const text = await blob.text();
+    const decoded = decodeURIComponent(text);
+    expect(text).toContain('__NANOFLOW_TASK_REPLAY_IDENTITY_EVIDENCE_V1__:');
+    expect(decoded).toContain('candidate body retained');
+    expect(text).toContain('retry-candidate-backup');
+    expect(payload.localState?.deadLetters).toEqual([deadLetter]);
+  });
+
   it('buildLocalBlob preserves ActionQueue replay identity and dead letters', async () => {
     const actionQueue: QueuedAction[] = [{
       id: '88888888-8888-4888-8888-888888888888',

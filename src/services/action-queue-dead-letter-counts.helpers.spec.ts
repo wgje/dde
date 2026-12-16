@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { DeadLetterItem } from './action-queue.types';
 import {
   isPreservedRemoteFocusConflict,
+  isTaskReplayIdentityConflictDeadLetter,
   projectActionQueueDeadLetterCounts,
 } from './action-queue-dead-letter-counts.helpers';
 
@@ -59,6 +60,24 @@ describe('ActionQueue dead-letter count projection', () => {
       total: 1,
       preservedRemoteFocusConflicts: 1,
       actionableFailures: 0,
+    });
+  });
+
+  it('excludes Focus and Task replay conflicts from shared actionable failures', () => {
+    const items = [
+      deadLetter('focus-reason-only', 'focus-session', 'remote-newer'),
+      deadLetter('task-reason', 'task', 'operation_id_payload_mismatch'),
+      deadLetter('task-code', 'task', 'business', 'SYNC_TASK_REPLAY_IDENTITY_CONFLICT | isolated'),
+      deadLetter('task-message', 'task', 'business', '任务回放身份冲突，已保留原操作并隔离'),
+      ...Array.from({ length: 7 }, (_, index) =>
+        deadLetter(`ordinary-${index}`, 'task', `permission denied ${index}`, `HTTP 403 ${index}`)),
+    ];
+
+    expect(items.slice(1, 4).every(isTaskReplayIdentityConflictDeadLetter)).toBe(true);
+    expect(projectActionQueueDeadLetterCounts(items)).toEqual({
+      total: 11,
+      preservedRemoteFocusConflicts: 1,
+      actionableFailures: 7,
     });
   });
 

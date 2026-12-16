@@ -1,11 +1,17 @@
-import { Component, inject, Output, EventEmitter, computed, signal, OnInit, ChangeDetectionStrategy, input } from '@angular/core';
+import { Component, inject, Injector, Output, EventEmitter, computed, signal, OnInit, ChangeDetectionStrategy, input } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { ActionQueueService } from '../../../services/action-queue.service';
-import type { DeadLetterItem } from '../../../services/action-queue.types';
+import { FocusConflictRecoveryService } from '../../../services/focus-conflict-recovery.service';
+import { TaskReplayIdentityConflictRecoveryService, type TaskReplayIdentityConflictInspection } from '../../../services/task-replay-identity-conflict-recovery.service';
+import type { DeadLetterItem, TaskPayload } from '../../../services/action-queue.types';
 import {
   isPreservedRemoteFocusConflict as isPreservedRemoteFocusConflictPure,
   projectActionQueueDeadLetterCounts,
 } from '../../../services/action-queue-dead-letter-counts.helpers';
+import {
+  isTaskReplayIdentityConflictDeadLetter,
+  requiresExplicitConflictRecovery as requiresConflictRecovery,
+} from '../../../services/queue-conflict-recovery.helpers';
 import { SyncStateService } from '../../core/services/sync/sync-state.service';
 import { RetryQueueService } from '../../core/services/sync/retry-queue.service';
 import { AuthService } from '../../../services/auth.service';
@@ -33,8 +39,11 @@ import { ConflictAutoResolverService, AutoResolutionReport } from '../../../serv
 import { type ConnectionResolutionChoice, type ConflictFieldEvidence, type ConflictResolutionPlan, type TaskResolutionChoice } from '../../../services/conflict-resolution.types';
 import {
   captureConflictFingerprint,
+  captureConflictResolutionFingerprint,
   doesStoredConflictMatchFingerprint,
+  doesStoredConflictMatchResolutionFingerprint,
   type ConflictFingerprint,
+  type ConflictResolutionFingerprint,
 } from '../../../services/project-operation-conflict-fingerprint';
 import type { Connection, Project, Task } from '../../../models';
 import type {
@@ -294,6 +303,8 @@ interface ConflictItem {
   remoteSnapshotFresh: boolean;
   /** 当前 UI 条目对应的持久化冲突指纹，防止旧建议应用到新冲突 */
   sourceFingerprint?: ConflictFingerprint;
+  /** 仅用于计划选择与刷新连续性的决策依据指纹；durable CAS 仍使用 sourceFingerprint。 */
+  resolutionFingerprint?: ConflictResolutionFingerprint;
   /** 用户逐任务选择结果 */
   taskResolutions?: TaskResolutionMap;
   /** 是否启用了逐任务选择模式 */
@@ -333,6 +344,7 @@ export class DashboardModalComponent implements OnInit {
   private readonly disasterBackup = inject(DisasterBackupService);
   private readonly logger = inject(LoggerService).category('DashboardModal');
   private readonly userSession = inject(UserSessionService);
+  private readonly injector = inject(Injector);
   readonly isExportingSafetyPackage = signal(false);
 
   @Output() close = new EventEmitter<void>();
@@ -433,6 +445,12 @@ export class DashboardModalComponent implements OnInit {
   readonly hasPreservedRemoteFocusConflict = computed(
     () => this.deadLetterCounts().preservedRemoteFocusConflicts > 0,
   );
+  readonly hasExplicitConflictRecovery = computed(() =>
+    this.deadLetters().some(item => requiresConflictRecovery(item))
+  );
+  readonly conflictRecoveryBusyId = signal<string | null>(null);
+  readonly conflictRecoveryMessage = signal<{ kind: 'success' | 'warning' | 'error'; text: string } | null>(null);
+  readonly taskConflictInspection = signal<TaskReplayIdentityConflictInspection | null>(null);
 
   private readLegacyReviewProjection(): LegacyRetryReviewProjection | null {
     const reader = (this.retryQueue as {
@@ -596,9 +614,17 @@ export class DashboardModalComponent implements OnInit {
     return isPreservedRemoteFocusConflictPure(item);
   }
 
+  isTaskReplayIdentityConflict(item: DeadLetterItem): boolean {
+    return isTaskReplayIdentityConflictDeadLetter(item);
+  }
+
+  requiresExplicitConflictRecovery(item: DeadLetterItem): boolean {
+    return requiresConflictRecovery(item);
+  }
+
   async retryDeadLetter(itemId: string, observed?: DeadLetterItem): Promise<void> {
     const item = this.deadLetters().find(candidate => candidate.action.id === itemId);
-    if (!item || this.isPreservedRemoteFocusConflict(item)) return;
+    if (!item || requiresConflictRecovery(item)) return;
     try {
       if (!await this.actionQueue.retryDeadLetter(itemId, observed ?? item)) {
         this.toastService.warning('未能重试', '失败记录已保留');
@@ -610,8 +636,180 @@ export class DashboardModalComponent implements OnInit {
 
   dismissDeadLetter(itemId: string, observed?: DeadLetterItem): void {
     const item = this.deadLetters().find(candidate => candidate.action.id === itemId);
-    if (!item || this.isPreservedRemoteFocusConflict(item)) return;
+    if (!item || requiresConflictRecovery(item)) return;
     this.actionQueue.dismissDeadLetter(itemId, observed ?? item);
+  }
+
+  async resolveFocusConflict(
+    item: DeadLetterItem,
+    decision: 'keep-remote' | 'apply-local',
+  ): Promise<void> {
+    if (this.conflictRecoveryBusyId() !== null) return;
+    this.conflictRecoveryBusyId.set(item.action.id);
+    this.conflictRecoveryMessage.set(null);
+    try {
+      const recovery = this.injector.get(FocusConflictRecoveryService);
+      const result = await recovery.recoverRemoteFocusConflict(item.action.id, item, decision);
+      if (result.status === 'resolved') {
+        const appliedLocal = result.decision === 'apply-local-as-new-operation';
+        this.conflictRecoveryMessage.set({
+          kind: 'success',
+          text: appliedLocal
+            ? '已保留原操作与云端证据，并创建新的本地专注 operation；正在同步。'
+            : '已保留原操作与云端证据，并采用远端专注快照；原始材料仍可导出。',
+        });
+        this.taskConflictInspection.set(null);
+        await this.loadQueueDiagnostics({ preserveExportedDigests: true });
+      } else {
+        this.conflictRecoveryMessage.set({
+          kind: 'error',
+          text: this.describeConflictRecoveryFailure(result.status),
+        });
+      }
+    } catch (error) {
+      this.logger.warn('Focus 冲突恢复失败', String(error));
+      this.conflictRecoveryMessage.set({ kind: 'error', text: '恢复未完成，原始操作和双方证据仍保留。' });
+    } finally {
+      this.conflictRecoveryBusyId.set(null);
+    }
+  }
+
+  async inspectTaskReplayConflict(item: DeadLetterItem): Promise<void> {
+    if (this.conflictRecoveryBusyId() !== null) return;
+    this.conflictRecoveryBusyId.set(item.action.id);
+    this.conflictRecoveryMessage.set(null);
+    try {
+      const recovery = this.injector.get(TaskReplayIdentityConflictRecoveryService);
+      const result = await recovery.inspectTaskReplayIdentityConflict(item.action.id, item);
+      if (result.status === 'ready') {
+        this.taskConflictInspection.set(result);
+        this.conflictRecoveryMessage.set({
+          kind: 'warning',
+          text: '已读取原操作、候选载荷和云端任务；确认后再选择保留哪一侧。',
+        });
+      } else {
+        this.taskConflictInspection.set(null);
+        this.conflictRecoveryMessage.set({
+          kind: 'error',
+          text: this.describeConflictRecoveryFailure(result.status),
+        });
+      }
+    } catch (error) {
+      this.logger.warn('Task 回放身份冲突核对失败', String(error));
+      this.taskConflictInspection.set(null);
+      this.conflictRecoveryMessage.set({ kind: 'error', text: '核对未完成，原始操作与候选证据仍保留。' });
+    } finally {
+      this.conflictRecoveryBusyId.set(null);
+    }
+  }
+
+  async resolveTaskReplayConflict(
+    item: DeadLetterItem,
+    decision: 'keep-retry-candidate-preserve-action' | 'use-action-payload-preserve-conflict',
+  ): Promise<void> {
+    if (this.conflictRecoveryBusyId() !== null) return;
+    const inspected = this.taskConflictInspection();
+    if (!inspected || inspected.status !== 'ready'
+      || inspected.item.action.id !== item.action.id) {
+      await this.inspectTaskReplayConflict(item);
+      return;
+    }
+    this.conflictRecoveryBusyId.set(item.action.id);
+    this.conflictRecoveryMessage.set(null);
+    try {
+      const recovery = this.injector.get(TaskReplayIdentityConflictRecoveryService);
+      const result = await recovery.recoverTaskReplayIdentityConflict(item.action.id, item, decision);
+      if (result.status === 'resolved') {
+        this.conflictRecoveryMessage.set({
+          kind: 'success',
+          text: result.keptRetryCandidate
+            ? '已保留现有 RetryQueue 候选并归档失效操作；候选载荷、原操作与云端证据均可导出。'
+            : result.requeued
+              ? '已保留原 operation/payload，并归档候选后重新排入原操作；候选替换关系已记录。'
+              : '冲突证据已留存，恢复状态已更新。',
+        });
+        this.taskConflictInspection.set(null);
+        await this.loadQueueDiagnostics({ preserveExportedDigests: true });
+      } else {
+        this.conflictRecoveryMessage.set({
+          kind: 'error',
+          text: this.describeConflictRecoveryFailure(result.status),
+        });
+      }
+    } catch (error) {
+      this.logger.warn('Task 回放身份冲突恢复失败', String(error));
+      this.conflictRecoveryMessage.set({ kind: 'error', text: '恢复未完成，原始操作和候选证据仍保留。' });
+    } finally {
+      this.conflictRecoveryBusyId.set(null);
+    }
+  }
+
+  taskInspectionFor(item: DeadLetterItem): TaskReplayIdentityConflictInspection | null {
+    const inspection = this.taskConflictInspection();
+    return inspection?.status === 'ready' && inspection.item.action.id === item.action.id
+      ? inspection
+      : null;
+  }
+
+  taskActionTitle(item: DeadLetterItem): string {
+    return this.taskPayloadFor(item)?.task.title ?? '任务操作';
+  }
+
+  taskActionContentPreview(item: DeadLetterItem): string {
+    const content = this.taskPayloadFor(item)?.task.content ?? '';
+    return content.length > 120 ? `${content.slice(0, 120)}…` : content;
+  }
+
+  taskCandidatePreview(inspection: TaskReplayIdentityConflictInspection): string {
+    if (inspection.status !== 'ready') return '';
+    return inspection.retryCandidates.map(candidate => {
+      const data = candidate.data as { title?: unknown; content?: unknown };
+      const title = typeof data.title === 'string' ? data.title : candidate.id;
+      const content = typeof data.content === 'string' ? data.content : '';
+      const preview = content.length > 48 ? `${content.slice(0, 48)}…` : content;
+      return `${title}${preview ? `：${preview}` : ''}`;
+    }).join('；');
+  }
+
+  taskRemotePreview(inspection: TaskReplayIdentityConflictInspection): string {
+    if (inspection.status !== 'ready') return '';
+    const row = inspection.remoteEvidence.row;
+    if (!row) return '云端当前没有该任务行';
+    const title = typeof row['title'] === 'string' ? row['title'] : '无标题';
+    const content = typeof row['content'] === 'string' ? row['content'] : '';
+    const preview = content.length > 60 ? `${content.slice(0, 60)}…` : content;
+    return `${title}${preview ? `：${preview}` : ''}`;
+  }
+
+  private taskPayloadFor(item: DeadLetterItem): TaskPayload | null {
+    if (item.action.entityType !== 'task') return null;
+    const payload = item.action.payload as Partial<TaskPayload>;
+    return payload?.task ? payload as TaskPayload : null;
+  }
+
+  private describeConflictRecoveryFailure(status: string): string {
+    const labels: Record<string, string> = {
+      'owner-stale': '账号或队列已切换，恢复未应用，原证据仍保留。',
+      'source-missing': '原失败操作已变化或不在当前队列中，未修改任何记录。',
+      'ambiguous': '同一操作身份存在多个不同副本，已停止自动处理。',
+      'storage-unavailable': '本地队列存储暂不可读，原证据仍保留。',
+      'remote-unavailable': '无法读取同账号云端证据，未修改本地操作。',
+      'remote-missing': '云端未找到对应记录，未自动采用本地或删除原操作。',
+      'pending-operation-exists': '同一对象已有其他待处理操作，未合并或覆盖。',
+      'queued-action-unverified': '新建操作未通过耐久读回，原冲突仍未归档。',
+      'queue-storage-failed': '新操作无法耐久保存，原冲突仍保留。',
+      'retry-queue-unavailable': '无法读取现有 RetryQueue，原证据仍保留。',
+      'ambiguous-retry-candidates': '现有重试候选不止一个，需先逐项核对，未自动覆盖。',
+      'retry-candidate-missing': '现有重试候选已不存在，未重放旧载荷。',
+      'supersession-unsupported': '候选与原操作使用同一 operationId，不能安全替换；原证据仍保留。',
+      'retry-queue-reservation-failed': '候选载荷已变化或无法加锁，未替换任何队列项。',
+      'dead-letter-requeue-failed': '原操作未能耐久重新排队，失败记录和归档证据仍保留。',
+      'invalid-evidence': '证据结构或时间关系无法通过校验，未修改任何记录。',
+      'identity-conflict': '同一操作已有不同恢复决定，未覆盖已有记录。',
+      'replacement-missing': '新的本地 operation 尚未耐久确认，未归档原冲突。',
+      'storage-failed': '本地归档写入未确认，原操作与双方证据仍保留。',
+    };
+    return labels[status] ?? '恢复未完成，原始操作与双方证据仍保留。';
   }
 
   async exportSafetyPackage(): Promise<void> {
@@ -748,7 +946,7 @@ export class DashboardModalComponent implements OnInit {
   }
 
   clearAllDeadLetters(): void {
-    if (this.hasPreservedRemoteFocusConflict()) return;
+    if (this.hasExplicitConflictRecovery()) return;
     this.actionQueue.clearDeadLetterQueue();
     // Durable removal is asynchronous; the queue view confirms its result.
   }
@@ -1197,8 +1395,8 @@ export class DashboardModalComponent implements OnInit {
           || taskId);
         item.reasonLabel = '云端已删除';
       }
-      if (!item.hasStoredDecision && prior?.sourceFingerprint
-        && doesStoredConflictMatchFingerprint(record, prior.sourceFingerprint)) {
+      if (!item.hasStoredDecision && prior
+        && this.storedConflictMatchesItemDecision(record, prior)) {
         item.taskResolutions = prior.taskResolutions;
         item.connectionResolutions = prior.connectionResolutions;
         item.selectiveMode = prior.selectiveMode;
@@ -1270,11 +1468,14 @@ export class DashboardModalComponent implements OnInit {
     // 判断是否为"孤立"冲突：项目本地已被删除/未同步过来
     const localProject = this.projectStore.getProject(record.projectId);
     const isOrphan = !localProject;
+    const resolutionFingerprint = captureConflictResolutionFingerprint(
+      record, this.authService.currentUserId(),
+    );
 
     return {
       projectId: record.projectId,
       projectName: record.localProject?.name || record.remoteProject?.name || '未知项目',
-      conflictKey: `${record.projectId}:${record.conflictedAt}:${remoteSnapshotFresh ? 'fresh' : 'stale'}`,
+      conflictKey: `${record.projectId}:${resolutionFingerprint.decisionBasis}:${remoteSnapshotFresh ? 'fresh' : 'stale'}`,
       reason: record.reason,
       reasonLabel: remoteTombstoneTaskIds.length > 0
         ? '云端已删除'
@@ -1303,6 +1504,7 @@ export class DashboardModalComponent implements OnInit {
       autoReport,
       remoteSnapshotFresh,
       sourceFingerprint: captureConflictFingerprint(record, null, this.authService.currentUserId()),
+      resolutionFingerprint,
       selectiveMode: true,
       isOrphan,
     };
@@ -1708,7 +1910,14 @@ export class DashboardModalComponent implements OnInit {
       const stored = await this.conflictStorage.getConflict(conflict.projectId);
       if (stored?.localHandoff) { await this.continueStoredDecision(conflict.projectId); return; }
       const plan = this.buildResolutionPlan(conflict);
-      const resolved = await this.projectOps.resolveConflictWithPlan(conflict.projectId, plan, { backgroundPersist: false });
+      const resolved = await this.projectOps.resolveConflictWithPlan(
+        conflict.projectId,
+        plan,
+        {
+          backgroundPersist: false,
+          expectedResolutionFingerprint: conflict.resolutionFingerprint,
+        },
+      );
       await this.loadConflicts();
 
       if (this.showStructuredFailureIfAny(conflict.projectId)) return;
@@ -1729,17 +1938,25 @@ export class DashboardModalComponent implements OnInit {
     await this.applyAutoResolutionPlan(conflict);
   }
 
+  private storedConflictMatchesItemDecision(
+    record: ConflictRecord | null,
+    item: ConflictItem,
+  ): boolean {
+    if (item.resolutionFingerprint) {
+      return doesStoredConflictMatchResolutionFingerprint(record, item.resolutionFingerprint);
+    }
+    return !!item.sourceFingerprint
+      && doesStoredConflictMatchFingerprint(record, item.sourceFingerprint);
+  }
+
   private async ensureAutoResolutionConflictIsCurrent(conflict: ConflictItem): Promise<boolean> {
-    if (!conflict.sourceFingerprint) {
+    if (!conflict.sourceFingerprint && !conflict.resolutionFingerprint) {
       return true;
     }
 
     const latestConflict = await this.conflictStorage.getConflict(conflict.projectId);
-    if (
-      !latestConflict
-      || latestConflict.remoteSnapshotFresh !== true
-      || !doesStoredConflictMatchFingerprint(latestConflict, conflict.sourceFingerprint)
-    ) {
+    const sameDecisionBasis = this.storedConflictMatchesItemDecision(latestConflict, conflict);
+    if (!latestConflict || latestConflict.remoteSnapshotFresh !== true || !sameDecisionBasis) {
       await this.loadConflicts();
       this.toastService.warning(
         '冲突已更新',

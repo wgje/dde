@@ -57,13 +57,17 @@ describe('real feedback safe fixtures',()=>{
  it('real toast action changes virtual result and dismisses',async()=>{const f=await render('toast');const button=Array.from(f.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>).find(b=>b.textContent?.includes('查看结果'));expect(button).toBeTruthy();button!.click();await f.whenStable();f.detectChanges();expect(f.componentInstance.memory.messages()).toHaveLength(0);expect(f.componentInstance.memory.result()).toContain('虚拟结果');f.destroy();});
  it('sync failed-row action passes complete selected evidence to the real component',async()=>{const f=await render('sync-failures');const component=f.debugElement.query(By.directive(SyncStatusComponent)).componentInstance as SyncStatusComponent;expect(component.showDeadLetters()).toBe(true);f.detectChanges();const selected=f.componentInstance.memory.deadLetterQueue()[0];const dismiss=vi.spyOn(f.componentInstance.memory,'dismissDeadLetter');const button=Array.from(f.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>).find(b=>b.textContent?.trim()==='忽略'||b.title==='忽略'||b.title==='放弃');expect(button).toBeTruthy();button!.click();await f.whenStable();f.detectChanges();expect(dismiss).toHaveBeenCalledWith(selected.action.id,selected);expect(f.componentInstance.memory.deadLetterSize()).toBe(0);f.destroy();});
  it('sync panel result state shows the handoff outcome without executing a queue',async()=>{const f=await render('sync-panel-result');const processQueue=vi.spyOn(f.componentInstance.memory,'processQueue');expect(f.nativeElement.textContent).toContain('同步结果面板入口（演示），未执行队列');expect(processQueue).not.toHaveBeenCalled();f.destroy();});
- it('ready sync-failures fixture separates 7 actionable failures from 1 preserved focus conflict and 2 legacy reviews',async()=>{
-  const f=await render('sync-failures');const sync=f.debugElement.query(By.directive(SyncStatusComponent)).componentInstance as SyncStatusComponent;const memory=f.componentInstance.memory;const base=memory.deadLetterQueue()[0];
+ it('ready sync-failures fixture excludes focus and task replay conflicts from 7 actionable failures',async()=>{
+  const f=await render('sync-failures');
+  const sync=f.debugElement.query(By.directive(SyncStatusComponent)).componentInstance as SyncStatusComponent;
+  const memory=f.componentInstance.memory;const base=memory.deadLetterQueue()[0];
   const preserved: DeadLetterItem={...base,reason:'remote-newer',action:{...base.action,entityType:'focus-session',lastError:undefined}};
+  const taskReplay: DeadLetterItem={...base,reason:'operation_id_payload_mismatch',action:{...base.action,entityType:'task',id:'preview-task-replay',operationId:'preview-task-replay-operation',entityId:'preview-task-replay-entity',lastError:'SYNC_TASK_REPLAY_IDENTITY_CONFLICT | isolated'}};
   const ordinary: DeadLetterItem[]=Array.from({length:7},(_,i): DeadLetterItem=>({...base,action:{...base.action,id:`preview-ordinary-${i}`,operationId:`preview-operation-${i}`,entityId:`preview-entity-${i}`}}));
-  memory.deadLetterQueue.set([preserved,...ordinary]);memory.deadLetterSize.set(8);sync.showDeadLetters.set(true);f.detectChanges();
+  memory.deadLetterQueue.set([preserved,taskReplay,...ordinary]);memory.deadLetterSize.set(9);sync.showDeadLetters.set(true);f.detectChanges();
   const text=f.nativeElement.textContent as string;
-  expect(sync.deadLetterCounts()).toEqual({total:8,preservedRemoteFocusConflicts:1,actionableFailures:7});
+  expect(sync.deadLetterCounts()).toEqual({total:9,preservedRemoteFocusConflicts:1,actionableFailures:7});
+  expect(sync.preservedRemoteFocusConflictCount()).toBe(1);
   expect(sync.detailedStatus()).toBe('7 个操作失败');expect(text).toContain('7 个失败操作');expect(text).not.toContain('8 个失败操作');
   memory.legacyReviewCount.set(2);f.detectChanges();expect(f.nativeElement.textContent).toContain('2 个旧版离线同步项待核对');f.destroy();
  });

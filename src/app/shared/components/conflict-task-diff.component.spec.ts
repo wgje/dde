@@ -257,7 +257,7 @@ describe('ConflictTaskDiffComponent', () => {
     expect(fixture.nativeElement.querySelector('[data-testid=conflict-selection-summary]').textContent).toContain('2');
   });
 
-  it('matches the phone task cards and exposes filter/footer visibility inputs', async () => {
+  it('uses compact flat task rows and exposes filter/footer visibility inputs', async () => {
     await TestBed.configureTestingModule({ imports: [ConflictTaskDiffComponent] }).compileComponents();
     const fixture = TestBed.createComponent(ConflictTaskDiffComponent);
     Object.assign(fixture.componentInstance, {
@@ -282,6 +282,7 @@ describe('ConflictTaskDiffComponent', () => {
     expect(choice).not.toBeNull();
     expect(apply).not.toBeNull();
     expect((fixture.nativeElement.querySelector('.task-title') as HTMLElement).textContent).toContain('阶段 1：环境搭建');
+    expect(fixture.nativeElement.querySelector('.expand-button .expand-icon')).not.toBeNull();
     expect(fixture.nativeElement.querySelector('.filter-rail')).not.toBeNull();
     expect(fixture.nativeElement.querySelector('[data-testid="conflict-selection-summary"]')).not.toBeNull();
     expect(fixture.nativeElement.querySelector('.sticky')).toBeNull();
@@ -290,15 +291,42 @@ describe('ConflictTaskDiffComponent', () => {
     const css = Array.from(document.querySelectorAll('style')).map(style => style.textContent || '').join('\n');
     expect(css).toContain('--accent: var(--theme-primary');
     expect(css).toContain('font-family: inherit');
-    expect(css).toContain('border-radius: 12px');
-    expect(css).toContain('min-height: 46px');
-    expect(css).toContain('min-height: 48px');
-    expect(css).toContain('border-radius: 8px');
+    expect(css).toContain('--control-h: 36px');
+    expect(css).toContain('overflow: visible');
+    expect(css).toContain('border-radius: 0');
+    expect(css).toContain('min-height: var(--control-h)');
+    expect(css).toContain('min-height: 40px');
+    expect(css).not.toContain('min-height: 46px');
+    expect(css).not.toContain('min-height: 48px');
 
     expect(fixture.componentInstance.showFilters()).toBe(true);
     expect(fixture.componentInstance.showFooter()).toBe(true);
   });
 
+  it('keeps the conflict surface flat, low-chroma and single-scroll at phone width', () => {
+    const dashboardStyles = readRepoFile('src/app/shared/modals/dashboard-modal.component.css');
+    const dashboardTemplate = readRepoFile('src/app/shared/modals/dashboard-modal.component.html');
+    const taskStyles = readRepoFile('src/app/shared/components/conflict-task-diff.component.ts');
+    const conflictStart = dashboardTemplate.indexOf('<!-- ========== Tab: 冲突解决 ========== -->');
+    const queueStart = dashboardTemplate.indexOf('<!-- ========== Tab: 操作队列 ========== -->');
+    expect(conflictStart).toBeGreaterThanOrEqual(0);
+    expect(queueStart).toBeGreaterThan(conflictStart);
+    const conflictTemplate = dashboardTemplate.slice(conflictStart, queueStart);
+    expect(conflictTemplate).not.toMatch(/\b(?:bg|border|text)-(?:amber|red|teal|indigo)-/u);
+    expect(conflictTemplate).toContain('conflict-action-grid--four');
+    expect(conflictTemplate).toContain('class="conflict-notice conflict-notice--warning"');
+    expect(dashboardStyles).toContain('--control-h:36px');
+    expect(dashboardStyles).toContain('max-width:420px');
+    expect(dashboardStyles).toContain('@media (max-width:420px)');
+    expect(dashboardStyles).toContain('border-left-color:var(--warning-text)');
+    expect(dashboardStyles).not.toMatch(/\.conflict-design[^{]*\{[^}]*background:(?:amber|red|orange)/iu);
+    expect(taskStyles).toContain('--control-h: 36px');
+    expect(taskStyles).toContain('.task-scroll { overflow: visible; }');
+    expect(taskStyles).not.toContain('overflow-y: auto');
+    expect(taskStyles).not.toContain('overflow-x: auto');
+    expect(taskStyles).toContain('border-radius: 0;');
+    expect(taskStyles).toContain('font-weight: 500;');
+  });
   it('keeps themed action and selected labels readable across five themes in both color modes', () => {
     const globalStyles = readRepoFile('src/styles.css');
     const taskStyles = readRepoFile('src/app/shared/components/conflict-task-diff.component.ts');

@@ -331,6 +331,7 @@ export class ActionQueueTaskFocusProcessorsService {
         sourceUserId: payload.sourceUserId,
         writeIntent: payload.writeIntent,
         conflictKind: result.reason,
+        retryCandidates: result.retryCandidates ?? [],
       }));
     }
     if (result.outcome === 'deferred'
