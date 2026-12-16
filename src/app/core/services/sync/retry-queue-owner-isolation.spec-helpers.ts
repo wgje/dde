@@ -275,30 +275,44 @@ export function registerRetryQueueOwnerIsolationSpecs(
       expect(service.legacyReviewCount()).toBe(0);
     });
 
-    it('clear 应清空包含 hidden items 在内的全量重试数据', () => {
-      (service as unknown as { queue: RetryQueueItem[] }).queue = [
-        createRetryQueueItem({
-          type: 'task',
-          operation: 'upsert',
-          data: createTask('t-visible-clear-all'),
-          projectId: 'p-visible',
-          sourceUserId: 'test-user',
-        }),
-      ];
+    it('clear 应清空当前 owner 的可见与 hidden 项，但保留其它 owner 的 hidden 项', async () => {
+      loadFromStorageSpy.mockRestore();
+      initDbSpy.mockResolvedValue(null);
+      await (service as unknown as { loadFromStorage(): Promise<void> }).loadFromStorage();
+      const visibleCurrent = createRetryQueueItem({
+        type: 'task',
+        operation: 'upsert',
+        data: createTask('t-visible-clear-owner'),
+        projectId: 'p-visible',
+        sourceUserId: 'test-user',
+      });
+      const hiddenCurrent = createRetryQueueItem({
+        type: 'task',
+        operation: 'upsert',
+        data: createTask('t-hidden-clear-owner'),
+        projectId: 'p-hidden-current',
+        sourceUserId: 'test-user',
+      });
+      const hiddenForeign = createRetryQueueItem({
+        type: 'task',
+        operation: 'upsert',
+        data: createTask('t-hidden-clear-foreign'),
+        projectId: 'p-hidden-foreign',
+        sourceUserId: 'other-user',
+      });
+      (service as unknown as { queue: RetryQueueItem[] }).queue = [visibleCurrent];
       (service as unknown as { hiddenQueueItems: RetryQueueItem[] }).hiddenQueueItems = [
-        createRetryQueueItem({
-          type: 'task',
-          operation: 'upsert',
-          data: createTask('t-hidden-clear-all'),
-          projectId: 'p-hidden',
-          sourceUserId: 'other-user',
-        }),
+        hiddenCurrent,
+        hiddenForeign,
       ];
 
-      service.clear();
+      await service.clear();
 
       expect(service.getItems()).toEqual([]);
-      expect((service as unknown as { hiddenQueueItems: RetryQueueItem[] }).hiddenQueueItems).toEqual([]);
+      expect((service as unknown as { hiddenQueueItems: RetryQueueItem[] }).hiddenQueueItems)
+        .toEqual([hiddenForeign]);
+      expect((service as unknown as { locallyRemovedRetryItemIds: Set<string> })
+        .locallyRemovedRetryItemIds.size).toBe(0);
     });
 
     it('云端账号加载阶段应立即隔离缺少来源元数据的 legacy 重试项', async () => {

@@ -42,6 +42,14 @@ data class WidgetBridgeContext(
   val bootstrapTicketId: String? = null,
 )
 
+internal data class WidgetLaunchUriSummary(
+  val isBootstrap: Boolean,
+  val hasBootstrapTicket: Boolean,
+  val hasCacheBust: Boolean,
+  val hasServiceWorkerBypass: Boolean,
+  val bootstrapPhase: String?,
+  val routePath: String?,
+)
 data class WidgetBootstrapPayload(
   val widgetToken: String,
   val installationId: String,
@@ -65,6 +73,9 @@ internal data class WidgetOwnerContextPayload(
   val ownerUserId: String,
   val instanceId: String?,
 )
+
+internal const val CALLBACK_TELEMETRY_PHASE_LEGACY = "legacy"
+internal const val CALLBACK_TELEMETRY_PHASE_UNKNOWN = "unknown"
 
 object NanoflowBootstrapContract {
   const val PHASE_OWNER_CONTEXT = "owner-context"
@@ -154,6 +165,38 @@ object NanoflowBootstrapContract {
       .build()
   }
 
+  internal fun summarizeLaunchUri(uri: Uri): WidgetLaunchUriSummary {
+    val fragmentQuery = uri.encodedFragment
+      ?.substringAfter('?', missingDelimiterValue = "")
+      ?.takeIf { it.isNotBlank() }
+      ?.let { Uri.parse("https://bootstrap.invalid/?$it") }
+    val bootstrapParams = listOfNotNull(fragmentQuery, uri)
+      .firstOrNull { it.getQueryParameter(PARAM_WIDGET_BOOTSTRAP) == "1" }
+    val isBootstrap = bootstrapParams != null
+    val bootstrapPhase = when (bootstrapParams?.getQueryParameter(PARAM_BOOTSTRAP_PHASE)) {
+      PHASE_OWNER_CONTEXT -> PHASE_OWNER_CONTEXT
+      PHASE_REGISTER -> PHASE_REGISTER
+      else -> null
+    }
+    val routePath = uri.fragment
+      ?.substringBefore('?')
+      ?.substringBefore('#')
+      ?.takeIf { it.startsWith("/projects") }
+
+    return WidgetLaunchUriSummary(
+      isBootstrap = isBootstrap,
+      hasBootstrapTicket = bootstrapParams
+        ?.getQueryParameter(PARAM_BOOTSTRAP_TICKET)
+        ?.isNotBlank() == true,
+      hasCacheBust = uri.getQueryParameter(PARAM_TOP_LEVEL_CACHE_BUST)?.isNotBlank() == true,
+      hasServiceWorkerBypass = uri.queryParameterNames.contains(PARAM_SERVICE_WORKER_BYPASS),
+      bootstrapPhase = bootstrapPhase.takeIf { isBootstrap },
+      routePath = routePath,
+    )
+  }
+
+  internal fun isBootstrapLaunchUri(uri: Uri): Boolean = summarizeLaunchUri(uri).isBootstrap
+
   private fun resolveHashRoutePath(routeUrl: String?): String {
     val fragmentRoute = when {
       routeUrl.isNullOrBlank() -> DEFAULT_HASH_ROUTE
@@ -172,6 +215,24 @@ object NanoflowBootstrapContract {
       .scheme(CALLBACK_SCHEME)
       .authority(CALLBACK_HOST)
       .build()
+  }
+
+  /** Fixed phase label for telemetry; never returns raw URI or query values. */
+  internal fun callbackTelemetryPhase(uri: Uri?): String {
+    if (uri == null || uri.scheme != CALLBACK_SCHEME || uri.host != CALLBACK_HOST) {
+      return CALLBACK_TELEMETRY_PHASE_UNKNOWN
+    }
+    val params = if (!uri.encodedFragment.isNullOrBlank()) {
+      Uri.parse("https://bootstrap.invalid/?${uri.encodedFragment}")
+    } else {
+      uri
+    }
+    return when (params.getQueryParameter(PARAM_BOOTSTRAP_PHASE)) {
+      PHASE_OWNER_CONTEXT -> PHASE_OWNER_CONTEXT
+      PHASE_REGISTER -> PHASE_REGISTER
+      null -> CALLBACK_TELEMETRY_PHASE_LEGACY
+      else -> CALLBACK_TELEMETRY_PHASE_UNKNOWN
+    }
   }
 
   fun parseBootstrapPayload(uri: Uri?): WidgetBootstrapPayload? {

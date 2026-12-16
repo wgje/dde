@@ -16,15 +16,18 @@ interface WorkspaceShellAndroidWidgetManualCallbackOptions {
   getWindow: () => WorkspaceShellAndroidWidgetManualCallbackWindow | undefined;
   getDocument: () => Document | object | undefined;
   readRuntimePlatform: () => Pick<RuntimePlatformSnapshot, 'isAndroid' | 'isTwa'>;
+  /** Called when the user explicitly dismisses the pending callback. */
+  onDismiss?: () => void;
 }
 
 /** Coordinates Android widget callback navigation that may require a user gesture. */
 export class WorkspaceShellAndroidWidgetManualCallbackController {
   constructor(private readonly options: WorkspaceShellAndroidWidgetManualCallbackOptions) {}
 
-  navigate(callback: AndroidWidgetBootstrapCallbackResult): void {
+  /** Returns true only when a direct navigation call was issued without throwing. */
+  navigate(callback: AndroidWidgetBootstrapCallbackResult): boolean {
     const windowRef = this.options.getWindow();
-    if (!windowRef) return;
+    if (!windowRef) return false;
 
     const runtimePlatform = this.options.readRuntimePlatform();
     // Chrome blocks external-scheme navigations without a user gesture. A TWA is
@@ -35,15 +38,15 @@ export class WorkspaceShellAndroidWidgetManualCallbackController {
     if (!requiresManualCallback) {
       try {
         windowRef.location.assign(callback.callbackUrl);
+        return true;
       } catch (error) {
         this.safeWarn('Android widget callback 直接回跳失败，等待用户显式回跳', { error });
-        this.options.pendingCallback.set(callback);
       }
-      return;
+    } else {
+      this.safeWarn('Android widget callback 改为等待用户显式回跳');
     }
-
-    this.safeWarn('Android widget callback 改为等待用户显式回跳');
     this.options.pendingCallback.set(callback);
+    return false;
   }
 
   continueManualCallback(): void {
@@ -57,6 +60,7 @@ export class WorkspaceShellAndroidWidgetManualCallbackController {
   dismiss(): void {
     this.clearSuppressedConfirmationSafely();
     this.options.pendingCallback.set(null);
+    this.safeNotify(this.options.onDismiss);
   }
 
   private navigateWithUserGesture(
@@ -88,10 +92,18 @@ export class WorkspaceShellAndroidWidgetManualCallbackController {
       return;
     }
 
-    // A dispatched navigation can still be silently blocked (external scheme
-    // without a trusted gesture), so keep the pending callback for retry or the
-    // intent fallback. Only an explicit dismiss or an actual document teardown
-    // clears it.
+    // A dispatch is not proof of delivery: Chrome may still silently block the
+    // external scheme. The caller keeps the owner-bound durable request until an
+    // explicit dismiss or a trusted next phase replaces it.
+  }
+
+  private safeNotify(callback: (() => void) | undefined): void {
+    if (!callback) return;
+    try {
+      callback();
+    } catch (error) {
+      this.safeWarn('Android widget callback 生命周期回调失败', { error });
+    }
   }
 
   private clearSuppressedConfirmationSafely(): void {

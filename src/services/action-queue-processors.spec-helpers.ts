@@ -429,14 +429,14 @@ export function registerActionQueueProjectDeleteDurabilitySpecs(): void {
     }
   });
 
-  it('post-commit cleanup read rejects a new exact semantic match', async () => {
+  it('project cleanup rejects a new exact semantic match that appears before the delete commits', async () => {
     const harness = await createFallbackLoadedRetryQueueHarness();
     const initial = createProjectDeleteRetryItem(
-      'retry-initial', 'project-semantic-readback', 'test-user',
+      'retry-initial', '10101010-1010-4010-8010-101010101010', 'test-user',
       '33333333-3333-4333-8333-333333333333',
     );
     const concurrent = createProjectDeleteRetryItem(
-      'retry-concurrent', 'project-semantic-readback', 'test-user',
+      'retry-concurrent', '10101010-1010-4010-8010-101010101010', 'test-user',
       '44444444-4444-4444-8444-444444444444',
     );
     harness.initDbSpy.mockClear().mockResolvedValue(createRetryQueueReadDb([
@@ -446,14 +446,383 @@ export function registerActionQueueProjectDeleteDurabilitySpecs(): void {
     const persistNowSpy = vi.spyOn(harness.service, 'persistNow').mockResolvedValue(true);
     try {
       await expect(harness.service.removeByProjectIdDurablyForOwner(
-        'project-semantic-readback',
+        '10101010-1010-4010-8010-101010101010',
         'test-user',
       )).resolves.toBe(false);
+      // The in-transaction readback found a project row this cleanup never claimed. The
+      // store transaction aborts, so no queue write or acknowledgement may happen.
+      expect(harness.initDbSpy).toHaveBeenCalledOnce();
+      expect(persistNowSpy).not.toHaveBeenCalled();
+    } finally {
+      await destroyRetryQueueHarness(harness);
+    }
+  });
+
+  it('project cleanup deletes a verified persisted-only preimage inside the store transaction', async () => {
+    const harness = await createFallbackLoadedRetryQueueHarness();
+    const projectId = '20202020-2020-4020-8020-202020202020';
+    const initial = createProjectDeleteRetryItem(
+      'retry-persisted-only', projectId, 'test-user',
+      '55555555-5555-4555-8555-555555555555',
+    );
+    const store = createMutableRetryQueueDb([initial]);
+    harness.initDbSpy.mockClear().mockResolvedValue(store.db);
+    const persistNowSpy = vi.spyOn(harness.service, 'persistNow').mockResolvedValue(true);
+    try {
+      await expect(harness.service.removeByProjectIdDurablyForOwner(
+        projectId,
+        'test-user',
+      )).resolves.toBe(true);
+      expect(store.deletedIds).toEqual([initial.id]);
+      expect(store.rows.size).toBe(0);
       expect(persistNowSpy).toHaveBeenCalledOnce();
     } finally {
       await destroyRetryQueueHarness(harness);
     }
   });
+
+  it('project cleanup aborts the store transaction when a concurrent match joins the project', async () => {
+    const harness = await createFallbackLoadedRetryQueueHarness();
+    const projectId = '30303030-3030-4030-8030-303030303030';
+    const initial = createProjectDeleteRetryItem(
+      'retry-persisted-initial', projectId, 'test-user',
+      '66666666-6666-4666-8666-666666666666',
+    );
+    const concurrent = createProjectDeleteRetryItem(
+      'retry-persisted-concurrent', projectId, 'test-user',
+      '77777777-7777-4777-8777-777777777777',
+    );
+    const store = createMutableRetryQueueDb([initial]);
+    store.onGetAll = call => {
+      if (call === 2) store.rows.set(concurrent.id, concurrent);
+    };
+    harness.initDbSpy.mockClear().mockResolvedValue(store.db);
+    const persistNowSpy = vi.spyOn(harness.service, 'persistNow').mockResolvedValue(true);
+    try {
+      await expect(harness.service.removeByProjectIdDurablyForOwner(
+        projectId,
+        'test-user',
+      )).resolves.toBe(false);
+      expect(store.deletedIds).toEqual([]);
+      expect([...store.rows.keys()].sort()).toEqual([initial.id, concurrent.id].sort());
+      expect(persistNowSpy).not.toHaveBeenCalled();
+    } finally {
+      await destroyRetryQueueHarness(harness);
+    }
+  });
+
+  it('project cleanup rejects a new exact semantic match found by the post-commit readback', async () => {
+    const harness = await createFallbackLoadedRetryQueueHarness();
+    const projectId = '40404040-4040-4040-8040-404040404040';
+    const initial = createProjectDeleteRetryItem(
+      'retry-readback-initial', projectId, 'test-user',
+      '88888888-8888-4888-8888-888888888888',
+    );
+    const concurrent = createProjectDeleteRetryItem(
+      'retry-readback-concurrent', projectId, 'test-user',
+      '99999999-9999-4999-8999-999999999999',
+    );
+    const store = createMutableRetryQueueDb([initial]);
+    store.onGetAll = call => {
+      if (call === 3) store.rows.set(concurrent.id, concurrent);
+    };
+    harness.initDbSpy.mockClear().mockResolvedValue(store.db);
+    const persistNowSpy = vi.spyOn(harness.service, 'persistNow').mockResolvedValue(true);
+    try {
+      await expect(harness.service.removeByProjectIdDurablyForOwner(
+        projectId,
+        'test-user',
+      )).resolves.toBe(false);
+      expect(store.deletedIds).toEqual([initial.id]);
+      expect(store.rows.has(concurrent.id)).toBe(true);
+      expect(persistNowSpy).toHaveBeenCalledOnce();
+    } finally {
+      await destroyRetryQueueHarness(harness);
+    }
+  });
+
+  it('project cleanup defers when a persisted-only preimage cannot be proven', async () => {
+    const harness = await createFallbackLoadedRetryQueueHarness();
+    const projectId = '50505050-5050-4050-8050-505050505050';
+    const unprovable = {
+      ...createProjectDeleteRetryItem(
+        'retry-persisted-unprovable', projectId, 'test-user',
+        'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      ),
+      actionQueueSupersessions: [{ token: 'unproven-reservation' }],
+    } as unknown as RetryQueueItem;
+    const store = createMutableRetryQueueDb([unprovable]);
+    harness.initDbSpy.mockClear().mockResolvedValue(store.db);
+    const persistNowSpy = vi.spyOn(harness.service, 'persistNow').mockResolvedValue(true);
+    try {
+      await expect(harness.service.removeByProjectIdDurablyForOwner(
+        projectId,
+        'test-user',
+      )).resolves.toBe(false);
+      expect(store.deletedIds).toEqual([]);
+      expect(store.rows.has(unprovable.id)).toBe(true);
+      expect(persistNowSpy).not.toHaveBeenCalled();
+    } finally {
+      await destroyRetryQueueHarness(harness);
+    }
+  });
+
+  it('project cleanup removes memory and persisted-only rows in one acknowledged pass', async () => {
+    const harness = await createFallbackLoadedRetryQueueHarness();
+    const projectId = '60606060-6060-4060-8060-606060606060';
+    const memoryOperationId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const memoryItem = createProjectDeleteRetryItem(
+      'retry-mixed-memory', projectId, 'test-user', memoryOperationId,
+    );
+    seedMemoryQueueItem(harness, memoryItem);
+    const persisted = createProjectDeleteRetryItem(
+      'retry-mixed-persisted', projectId, 'test-user',
+      'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+    );
+    const store = createMutableRetryQueueDb([persisted]);
+    harness.initDbSpy.mockClear().mockResolvedValue(store.db);
+    const persistNowSpy = vi.spyOn(harness.service, 'persistNow').mockResolvedValue(true);
+    try {
+      await expect(harness.service.removeByProjectIdDurablyForOwner(
+        projectId,
+        'test-user',
+      )).resolves.toBe(true);
+      expect(store.deletedIds).toEqual([persisted.id]);
+      expect(store.rows.size).toBe(0);
+      expect(harness.service.findItemForOwner('project', projectId, 'test-user')).toBeUndefined();
+      // One write removes the memory row and feeds the post-commit readback.
+      expect(persistNowSpy).toHaveBeenCalledOnce();
+    } finally {
+      await destroyRetryQueueHarness(harness);
+    }
+  });
+
+  it('project cleanup withholds acknowledgement when the memory removal cannot persist', async () => {
+    const harness = await createFallbackLoadedRetryQueueHarness();
+    const projectId = '70707070-7070-4070-8070-707070707070';
+    const memoryOperationId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    const memoryItem = createProjectDeleteRetryItem(
+      'retry-mixed-rollback-memory', projectId, 'test-user', memoryOperationId,
+    );
+    seedMemoryQueueItem(harness, memoryItem);
+    const persisted = createProjectDeleteRetryItem(
+      'retry-mixed-rollback-persisted', projectId, 'test-user',
+      'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+    );
+    const store = createMutableRetryQueueDb([persisted]);
+    harness.initDbSpy.mockClear().mockResolvedValue(store.db);
+    const persistNowSpy = vi.spyOn(harness.service, 'persistNow').mockResolvedValue(false);
+    try {
+      await expect(harness.service.removeByProjectIdDurablyForOwner(
+        projectId,
+        'test-user',
+      )).resolves.toBe(false);
+      // The verified persisted-only preimage is deleted, but the unpersisted memory
+      // removal is rolled back and the caller must not acknowledge the cleanup.
+      expect(store.deletedIds).toEqual([persisted.id]);
+      expect(harness.service.findItemForOwner('project', projectId, 'test-user'))
+        .toEqual(expect.objectContaining({ operationId: memoryOperationId }));
+      expect(persistNowSpy).toHaveBeenCalledOnce();
+    } finally {
+      await destroyRetryQueueHarness(harness);
+    }
+  });
+
+  it('project cleanup aborts with zero deletions when a delete request errors', async () => {
+    const harness = await createFallbackLoadedRetryQueueHarness();
+    const projectId = '80808080-8080-4080-8080-808080808080';
+    const persisted = createProjectDeleteRetryItem(
+      'retry-delete-request-error', projectId, 'test-user',
+      'ffffffff-ffff-4fff-8fff-ffffffffffff',
+    );
+    const store = createMutableRetryQueueDb([persisted], { failDeleteRequest: true });
+    harness.initDbSpy.mockClear().mockResolvedValue(store.db);
+    const persistNowSpy = vi.spyOn(harness.service, 'persistNow').mockResolvedValue(true);
+    try {
+      await expect(harness.service.removeByProjectIdDurablyForOwner(
+        projectId,
+        'test-user',
+      )).resolves.toBe(false);
+      expect(store.deletedIds).toEqual([]);
+      expect(store.rows.has(persisted.id)).toBe(true);
+      expect(persistNowSpy).not.toHaveBeenCalled();
+    } finally {
+      await destroyRetryQueueHarness(harness);
+    }
+  });
+
+  it('project cleanup aborts with zero deletions when the store rejects a delete', async () => {
+    const harness = await createFallbackLoadedRetryQueueHarness();
+    const projectId = '90909090-9090-4090-8090-909090909090';
+    const persisted = createProjectDeleteRetryItem(
+      'retry-delete-throws', projectId, 'test-user',
+      '11111111-2222-4333-8444-555555555555',
+    );
+    const store = createMutableRetryQueueDb([persisted], { throwOnDelete: true });
+    harness.initDbSpy.mockClear().mockResolvedValue(store.db);
+    const persistNowSpy = vi.spyOn(harness.service, 'persistNow').mockResolvedValue(true);
+    try {
+      await expect(harness.service.removeByProjectIdDurablyForOwner(
+        projectId,
+        'test-user',
+      )).resolves.toBe(false);
+      expect(store.deletedIds).toEqual([]);
+      expect(store.rows.has(persisted.id)).toBe(true);
+      expect(persistNowSpy).not.toHaveBeenCalled();
+    } finally {
+      await destroyRetryQueueHarness(harness);
+    }
+  });
+
+  it('project cleanup reports failure, not a commit, when the snapshot is unreadable and abort is unavailable', async () => {
+    const harness = await createFallbackLoadedRetryQueueHarness();
+    const projectId = 'a0a0a0a0-a0a0-40a0-80a0-a0a0a0a0a0a0';
+    const persisted = createProjectDeleteRetryItem(
+      'retry-unreadable-snapshot', projectId, 'test-user',
+      '66666666-7777-4888-8999-aaaaaaaaaaaa',
+    );
+    const store = createMutableRetryQueueDb(
+      [persisted],
+      { omitAbort: true, corruptGetAllCall: 2 },
+    );
+    harness.initDbSpy.mockClear().mockResolvedValue(store.db);
+    const persistNowSpy = vi.spyOn(harness.service, 'persistNow').mockResolvedValue(true);
+    try {
+      await expect(harness.service.removeByProjectIdDurablyForOwner(
+        projectId,
+        'test-user',
+      )).resolves.toBe(false);
+      // Without the explicit abort verdict, transaction.oncomplete would report
+      // 'committed' after an unreadable preimage and the caller would then write.
+      expect(store.deletedIds).toEqual([]);
+      expect(store.rows.has(persisted.id)).toBe(true);
+      expect(persistNowSpy).not.toHaveBeenCalled();
+    } finally {
+      await destroyRetryQueueHarness(harness);
+    }
+  });
+
+  it('project cleanup defers when a target id carries duplicate or cross-owner rows', async () => {
+    const projectId = 'b0b0b0b0-b0b0-40b0-80b0-b0b0b0b0b0b0';
+    const initial = createProjectDeleteRetryItem(
+      'retry-duplicate-evidence', projectId, 'test-user',
+      '12345678-1234-4234-8234-123456789abc',
+    );
+    const cases: Array<[string, RetryQueueItem]> = [
+      ['identical duplicate', { ...initial }],
+      ['cross-owner duplicate', { ...initial, sourceUserId: 'other-user' }],
+    ];
+    for (const [label, duplicate] of cases) {
+      const harness = await createFallbackLoadedRetryQueueHarness();
+      harness.initDbSpy.mockClear().mockResolvedValue(createRetryQueueReadDb([
+        { items: [initial, duplicate] },
+      ]));
+      const persistNowSpy = vi.spyOn(harness.service, 'persistNow').mockResolvedValue(true);
+      try {
+        await expect(harness.service.removeByProjectIdDurablyForOwner(
+          projectId,
+          'test-user',
+        ), label).resolves.toBe(false);
+        // One read proves the duplicate id; no transaction may delete by that key.
+        expect(harness.initDbSpy, label).toHaveBeenCalledOnce();
+        expect(persistNowSpy, label).not.toHaveBeenCalled();
+      } finally {
+        await destroyRetryQueueHarness(harness);
+      }
+    }
+  });
+}
+
+interface MutableRetryQueueStore {
+  db: IDBDatabase;
+  rows: Map<string, RetryQueueItem>;
+  deletedIds: string[];
+  onGetAll?: (call: number) => void;
+}
+
+interface MutableRetryQueueStoreOptions {
+  /** Queue a request-level error for every delete instead of committing it. */
+  failDeleteRequest?: boolean;
+  /** Throw synchronously from store.delete, like a DataError. */
+  throwOnDelete?: boolean;
+  /** Simulate a transaction object without abort(), as non-indexedDB shims may do. */
+  omitAbort?: boolean;
+  /** Return a non-array from getAll() for the given 1-based transaction call. */
+  corruptGetAllCall?: number;
+}
+
+/** Minimal store with real readwrite semantics: deletes apply only when the transaction completes. */
+function createMutableRetryQueueDb(
+  initialRows: RetryQueueItem[],
+  options: MutableRetryQueueStoreOptions = {},
+): MutableRetryQueueStore {
+  const rows = new Map(initialRows.map(row => [row.id, row] as const));
+  const deletedIds: string[] = [];
+  const handle = { rows, deletedIds } as MutableRetryQueueStore;
+  let getAllCalls = 0;
+  handle.db = {
+    transaction: () => {
+      getAllCalls += 1;
+      const callNumber = getAllCalls;
+      handle.onGetAll?.(callNumber);
+      let aborted = false;
+      const pendingDeletes: string[] = [];
+      const transaction: {
+        oncomplete: null | (() => void);
+        onerror: null | (() => void);
+        onabort: null | (() => void);
+        abort?: () => void;
+        objectStore: () => unknown;
+      } = {
+        oncomplete: null,
+        onerror: null,
+        onabort: null,
+        objectStore: () => ({
+          getAll: () => {
+            const snapshot = options.corruptGetAllCall === callNumber
+              ? undefined
+              : [...rows.values()];
+            const request = {
+              result: snapshot,
+              onsuccess: null as null | (() => void),
+              onerror: null as null | (() => void),
+            };
+            queueMicrotask(() => {
+              request.onsuccess?.();
+              if (aborted) return;
+              // Commit one microtask later so a delete-request error queued by
+              // store.delete is observed before the transaction completes.
+              queueMicrotask(() => {
+                if (aborted) return;
+                for (const itemId of pendingDeletes) {
+                  if (rows.delete(itemId)) deletedIds.push(itemId);
+                }
+                transaction.oncomplete?.();
+              });
+            });
+            return request;
+          },
+          delete: (itemId: string) => {
+            if (options.throwOnDelete) throw new Error('simulated store delete failure');
+            pendingDeletes.push(itemId);
+            const deleteRequest = { onerror: null as null | (() => void) };
+            if (options.failDeleteRequest) {
+              queueMicrotask(() => deleteRequest.onerror?.());
+            }
+            return deleteRequest;
+          },
+        }),
+      };
+      if (!options.omitAbort) {
+        transaction.abort = () => {
+          aborted = true;
+          queueMicrotask(() => transaction.onabort?.());
+        };
+      }
+      return transaction;
+    },
+  } as unknown as IDBDatabase;
+  return handle;
 }
 
 type RetryQueueReadStep = { items: RetryQueueItem[] };
@@ -523,6 +892,21 @@ function createProjectDeleteRetryItem(
     sourceUserId,
     operationId,
   };
+}
+
+/**
+ * Seeds an in-memory-only queue row. The fallback harness refuses new durable enqueues
+ * by design, so the mixed memory + persisted-only scenario writes the memory view directly.
+ */
+function seedMemoryQueueItem(
+  harness: RetryQueueServiceSpecHarness,
+  item: RetryQueueItem,
+): void {
+  const internals = harness.service as unknown as {
+    queue: RetryQueueItem[];
+    hiddenQueueItems: RetryQueueItem[];
+  };
+  internals.queue.push(item);
 }
 
 function createProjectDeleteAction(

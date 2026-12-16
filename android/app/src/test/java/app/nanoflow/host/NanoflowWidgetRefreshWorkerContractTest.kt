@@ -232,6 +232,10 @@ class NanoflowWidgetRefreshWorkerContractTest {
     assertTrue(render.contains("commitIfCurrent"))
     assertTrue(render.contains("widget_refresh_succeeded"))
     assertTrue(render.contains("appWidgetId"))
+    assertTrue(render.contains("readRefreshTelemetryState"))
+    assertTrue(render.contains("\"bindingState\" to telemetryState.bindingState"))
+    assertTrue(render.contains("\"summaryCode\" to telemetryState.summaryCode"))
+    assertFalse(render.contains("\"bindingState\" to \"active\""))
   }
 
   @Test

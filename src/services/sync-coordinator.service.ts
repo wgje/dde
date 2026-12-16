@@ -464,9 +464,9 @@ export class SyncCoordinatorService {
     this.projectData.clearOfflineSnapshot(ownerUserId);
   }
 
-  clearOfflineCache(ownerUserId?: string | null): void {
+  async clearOfflineCache(ownerUserId?: string | null): Promise<void> {
+    await this.retryQueue.clear();
     this.projectData.clearOfflineSnapshot(ownerUserId);
-    this.retryQueue.clear();
     this.syncStateService.update({ pendingCount: 0 });
   }
 

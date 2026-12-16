@@ -52,6 +52,42 @@ describe('consumeWidgetBootstrapWorkerBypass', () => {
     expect(new URL(value.location.href).hash).toBe('#!/projects?entry=twa&widgetBootstrap=1&ticket=keep');
   });
 
+  it('requires the exact entry=twa bootstrap route before consuming bypass', () => {
+    const missingEntry = harness('https://nanoflow.pages.dev/?ngsw-bypass#/projects?widgetBootstrap=1');
+    const wrongEntry = harness('https://nanoflow.pages.dev/?ngsw-bypass#/projects?entry=widget&widgetBootstrap=1');
+    const missingEntryHref = missingEntry.location.href;
+    const wrongEntryHref = wrongEntry.location.href;
+
+    expect(consumeWidgetBootstrapWorkerBypass(missingEntry.location, missingEntry.history)).toBe(false);
+    expect(consumeWidgetBootstrapWorkerBypass(wrongEntry.location, wrongEntry.history)).toBe(false);
+    expect(missingEntry.location.href).toBe(missingEntryHref);
+    expect(wrongEntry.location.href).toBe(wrongEntryHref);
+    expect(missingEntry.history.calls).toHaveLength(0);
+    expect(wrongEntry.history.calls).toHaveLength(0);
+  });
+
+  it('uses fragment query before top-level query and falls back when fragment has no query', () => {
+    const fragmentWins = harness('https://nanoflow.pages.dev/?entry=twa&widgetBootstrap=1&ngsw-bypass#/projects?entry=twa&widgetBootstrap=0');
+    expect(consumeWidgetBootstrapWorkerBypass(fragmentWins.location, fragmentWins.history)).toBe(false);
+    expect(fragmentWins.history.calls).toHaveLength(0);
+
+    const topLevelFallback = harness('https://nanoflow.pages.dev/?entry=twa&widgetBootstrap=1&ngsw-bypass#/projects');
+    expect(consumeWidgetBootstrapWorkerBypass(topLevelFallback.location, topLevelFallback.history)).toBe(true);
+    expect(new URL(topLevelFallback.location.href).searchParams.has('ngsw-bypass')).toBe(false);
+  });
+
+  it('preserves legacy duplicate-flag first-value parity without treating bypass as trust', () => {
+    const flagFirst = harness('https://nanoflow.pages.dev/?ngsw-bypass#/projects?entry=twa&widgetBootstrap=1&widgetBootstrap=0');
+    expect(consumeWidgetBootstrapWorkerBypass(flagFirst.location, flagFirst.history)).toBe(true);
+    expect(flagFirst.history.calls).toHaveLength(1);
+
+    const zeroFirst = harness('https://nanoflow.pages.dev/?ngsw-bypass#/projects?entry=twa&widgetBootstrap=0&widgetBootstrap=1');
+    const originalHref = zeroFirst.location.href;
+    expect(consumeWidgetBootstrapWorkerBypass(zeroFirst.location, zeroFirst.history)).toBe(false);
+    expect(zeroFirst.location.href).toBe(originalHref);
+    expect(zeroFirst.history.calls).toHaveLength(0);
+  });
+
   it('does not touch ordinary URLs or non-widget startup recovery', () => {
     const ordinary = harness('https://nanoflow.pages.dev/?ngsw-bypass#/projects');
     const recovery = harness('https://nanoflow.pages.dev/?ngsw-bypass&nanoflow-startup-recovery=bypass-worker-v1#/projects');

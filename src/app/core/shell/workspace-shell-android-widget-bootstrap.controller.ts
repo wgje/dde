@@ -24,7 +24,7 @@ export interface WorkspaceShellAndroidWidgetBootstrapControllerOptions {
   ) => Promise<WorkspaceShellAndroidWidgetBootstrapCompleteResult>;
   currentUserId: () => string | null;
   isSessionInitialized: () => boolean;
-  navigateToCallback: (callback: AndroidWidgetBootstrapCallbackResult) => void;
+  navigateToCallback: (callback: AndroidWidgetBootstrapCallbackResult) => boolean | void;
   readRuntimePlatform: () => Pick<RuntimePlatformSnapshot, 'isAndroid' | 'isTwa'>;
   /** Live route source; when present, stale queued syncs never run query cleanup navigation. */
   routeUrl?: () => string | null;
@@ -33,7 +33,10 @@ export interface WorkspaceShellAndroidWidgetBootstrapControllerOptions {
   completionController?: Pick<
     WorkspaceShellAndroidWidgetBootstrapCompletionController,
     'complete' | 'isInFlight'
-  >;
+  > & Partial<Pick<
+    WorkspaceShellAndroidWidgetBootstrapCompletionController,
+    'isAwaitingCallback' | 'clearAwaitingCallback'
+  >>;
   captureController?: WorkspaceShellAndroidWidgetBootstrapCaptureSurface;
 }
 
@@ -50,7 +53,10 @@ export class WorkspaceShellAndroidWidgetBootstrapController {
   private readonly completionController: Pick<
     WorkspaceShellAndroidWidgetBootstrapCompletionController,
     'complete' | 'isInFlight'
-  >;
+  > & Partial<Pick<
+    WorkspaceShellAndroidWidgetBootstrapCompletionController,
+    'isAwaitingCallback' | 'clearAwaitingCallback'
+  >>;
 
   constructor(private readonly options: WorkspaceShellAndroidWidgetBootstrapControllerOptions) {
     this.captureController = options.captureController
@@ -78,6 +84,17 @@ export class WorkspaceShellAndroidWidgetBootstrapController {
 
   isInFlight(): boolean {
     return this.completionController.isInFlight();
+  }
+
+  /** True while a verified callback is waiting for its Android user gesture. */
+  isAwaitingCallback(bootstrapRequest: AndroidWidgetBootstrapRequest): boolean {
+    return this.completionController.isAwaitingCallback?.(bootstrapRequest) === true;
+  }
+
+  /** The user explicitly dismissed the pending callback: release the durable request. */
+  settleCallbackHandoff(): void {
+    this.completionController.clearAwaitingCallback?.();
+    this.captureController.clearCompletedBootstrapState();
   }
 
   captureFromRoute(routeUrl: string | null): boolean {

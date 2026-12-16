@@ -6,20 +6,22 @@ const reviewed = {
   rotate: ['20261213030000_widget_rotate_receipts.sql', '3481011f15387f568c9fc67b09cb2c9cfdacd4bee9c3123457782190c9c637a2'],
   summary: ['20261213040000_widget_summary_dock_completion_filter.sql', '5b1f890859971b6893e59526be9d03b4875b6aa5a442d9721720282688e4e30d'],
   ticket: ['20261213050000_widget_bootstrap_tickets.sql', '2bbaaa01d17c00f8d2018756c8110a920fb6d2974c4f43166d57d9e62561ec68'],
+  finalize: ['20261216010000_widget_summary_binding_finalize.sql', '40b7a77e81713de5b1d58f1a781182af50f8a3eaa8cbe6f1081de817b7fdf607'],
 } as const;
-function block(key: keyof typeof reviewed): string {
+function block(key: keyof typeof reviewed, trimTrailingNewline = false): string {
   const [name, hash] = reviewed[key];
   const source = fs.readFileSync('supabase/migrations/' + name, 'utf8');
   if (createHash('sha256').update(source).digest('hex') !== hash) throw new Error('Reviewed migration hash drift: ' + name);
-  return '-- BEGIN ' + name + '\n' + source + '\n-- END ' + name;
+  const body = trimTrailingNewline ? source.replace(/\n$/, '') : source;
+  return '-- BEGIN ' + name + '\n' + body + '\n-- END ' + name;
 }
 export const reviewedOwnerHistoryGenerationFinalBlock = (): string => block('owner');
 export const reviewedAttachmentReleaseFinalBlock = (): string => block('release');
 
 export function stripReviewedMainAppendices(init: string): string {
-  const suffix = reviewedOwnerHistoryGenerationFinalBlock() + '\n\n' + reviewedAttachmentReleaseFinalBlock() + '\n\n' + block('rotate') + '\n\n' + block('summary') + '\n\n' + block('ticket') + '\n';
+  const suffix = reviewedOwnerHistoryGenerationFinalBlock() + '\n\n' + reviewedAttachmentReleaseFinalBlock() + '\n\n' + block('rotate') + '\n\n' + block('summary') + '\n\n' + block('ticket') + '\n\n' + block('finalize', true) + '\n';
   if (!init.endsWith(suffix)) throw new Error('Unexpected reviewed main appendix bytes/order');
-  for (const marker of ['-- BEGIN 20261213020000_widget_register_owner_history_generation.sql\n', '-- BEGIN 20261213010000_attachment_restore_hold_release.sql\n', '-- BEGIN 20261213030000_widget_rotate_receipts.sql\n', '-- BEGIN 20261213040000_widget_summary_dock_completion_filter.sql\n', '-- BEGIN 20261213050000_widget_bootstrap_tickets.sql\n']) {
+  for (const marker of ['-- BEGIN 20261213020000_widget_register_owner_history_generation.sql\n', '-- BEGIN 20261213010000_attachment_restore_hold_release.sql\n', '-- BEGIN 20261213030000_widget_rotate_receipts.sql\n', '-- BEGIN 20261213040000_widget_summary_dock_completion_filter.sql\n', '-- BEGIN 20261213050000_widget_bootstrap_tickets.sql\n', '-- BEGIN 20261216010000_widget_summary_binding_finalize.sql\n']) {
     if (init.split(marker).length !== 2) throw new Error('Duplicate reviewed main appendix');
   }
   let prefix = init.slice(0, -suffix.length);

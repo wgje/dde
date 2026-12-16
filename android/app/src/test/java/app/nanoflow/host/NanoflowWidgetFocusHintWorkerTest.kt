@@ -239,7 +239,7 @@ class NanoflowWidgetFocusHintWorkerTest {
   }
 
   @Test
-  fun `real WorkManager APPEND_OR_REPLACE chain retains rapid exact payloads`() {
+  fun `real WorkManager revision-scoped APPEND_OR_REPLACE chains retain rapid exact payloads`() {
     val workerExecutor = HoldingExecutor()
     val configuration = Configuration.Builder()
       .setExecutor(workerExecutor)
@@ -251,11 +251,22 @@ class NanoflowWidgetFocusHintWorkerTest {
     assertTrue(NanoflowWidgetFocusHintWorker.enqueueIfComplete(context, payload("100", "event-a")))
     assertTrue(NanoflowWidgetFocusHintWorker.enqueueIfComplete(context, payload("101", "event-b")))
 
-    val infos = WorkManager.getInstance(context)
-      .getWorkInfosForUniqueWork("nanoflow-widget-focus-hints")
+    val workManager = WorkManager.getInstance(context)
+    val infos = workManager
+      .getWorkInfosByTag(NanoflowWidgetFocusHintWorker::class.java.name)
       .get(5, TimeUnit.SECONDS)
     assertEquals(2, infos.size)
     assertEquals(2, infos.map { it.id }.distinct().size)
+    assertEquals(
+      1,
+      workManager.getWorkInfosForUniqueWork(NanoflowWidgetFocusHintWorker.uniqueWorkName(100))
+        .get(5, TimeUnit.SECONDS).size,
+    )
+    assertEquals(
+      1,
+      workManager.getWorkInfosForUniqueWork(NanoflowWidgetFocusHintWorker.uniqueWorkName(101))
+        .get(5, TimeUnit.SECONDS).size,
+    )
     assertTrue(workerExecutor.commands.isNotEmpty())
   }
 

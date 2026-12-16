@@ -744,13 +744,23 @@ describe('tooling security contracts', () => {
     expect(source).toContain('var SUPABASE_ANON_KEY = ${htmlScriptStringLiteral(finalKey)};');
   });
 
-  it('set-env must validate origin gate mode before emitting the runtime config union', () => {
-    const source = readText('scripts/set-env.cjs');
+  it('routes build env entries through the shared preview-safe origin gate resolver', () => {
+    const setEnv = readText('scripts/set-env.cjs');
+    const ensureEnv = readText('scripts/ensure-env-files.cjs');
+    const validateEnv = readText('scripts/validate-env.cjs');
+    const resolver = readText('scripts/lib/cloudflare-origin-gate-env.cjs');
 
-    expect(source).toContain('function normalizeOriginGateMode(value)');
-    expect(source).toContain("'off', 'redirect', 'read-only', 'export-only'");
-    expect(source).toContain('const originGateMode = normalizeOriginGateMode(');
-    expect(source).not.toContain("const originGateMode = (process.env.NG_APP_ORIGIN_GATE_MODE");
-    expect(source).not.toContain("originGateMode || 'off'");
+    for (const source of [setEnv, ensureEnv, validateEnv]) {
+      expect(source).toContain('resolveCloudflareOriginGateEnv({');
+      expect(source).toContain("require('./lib/cloudflare-origin-gate-env.cjs')");
+    }
+    expect(resolver).toContain('function normalizeOriginGateMode(value)');
+    expect(resolver).toContain("'off', 'redirect', 'read-only', 'export-only'");
+    expect(resolver).toContain("normalized === 'preview' || normalized.startsWith('preview-')");
+    expect(resolver).toContain("resolvedOriginGateMode === 'off'");
+    expect(resolver).toContain('RESTRICTIVE_PREVIEW_MODES.has(resolvedOriginGateMode)');
+    expect(setEnv).not.toContain("const originGateMode = (process.env.NG_APP_ORIGIN_GATE_MODE");
+    expect(setEnv).not.toContain("originGateMode || 'off'");
+    expect(setEnv).not.toContain("originGateMode: process.env.NG_APP_ORIGIN_GATE_MODE || localEnv.NG_APP_ORIGIN_GATE_MODE || 'off'");
   });
 });

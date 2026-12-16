@@ -82,6 +82,134 @@ describe('real DataSafety export of prepared mutation evidence', () => {
     expect(result.success).toBe(false); expect(result.errors.some(error => error.includes('local mutation recovery'))).toBe(true);
     expect(await getAllStoreValues(queueDb, QUEUE_BACKUP_STORE_NAME)).toEqual(before);
   });
+  it('restores the exact inspect-only evidence set when a later package restore step fails', async () => {
+    await preparedJournal();
+    const firstRecovery = (await exported()).localState.localMutationRecovery!;
+    const bridge = await import('./local-mutation-data-safety-bridge');
+    await bridge.restoreLocalMutationRecoveryEvidence(owner, firstRecovery);
+
+    await preparedJournal();
+    const pkg = await exported();
+    await putStoreValue(queueDb, QUEUE_BACKUP_STORE_NAME, {
+      id: `__local-mutation-inspect:${encodeURIComponent(owner)}:corrupt-row`,
+      kind: 'local-mutation-inspect',
+      schemaVersion: 99,
+      ownerUserId: owner,
+      evidence: { originalPayload: 'retain corrupt row bytes' },
+    });
+    const before = await getAllStoreValues<Record<string, unknown>>(queueDb, QUEUE_BACKUP_STORE_NAME);
+    expect(before.filter(row => row['kind'] === 'local-mutation-inspect')).toHaveLength(2);
+
+    const originalSetItem = localStorage.setItem.bind(localStorage);
+    const setItemSpy = vi.spyOn(localStorage, 'setItem').mockImplementation(function (
+      this: typeof localStorage,
+      key: string,
+      value: string,
+    ) {
+      if (key === `nanoflow.data-safety-audit.${owner}`) {
+        throw new Error('simulated post-import restore failure');
+      }
+      return originalSetItem(key, value);
+    });
+    const result = await restoreDataSafetyPackageToIndexedDb(db, pkg);
+    setItemSpy.mockRestore();
+
+    expect(result.success).toBe(false);
+    const after = await getAllStoreValues<Record<string, unknown>>(queueDb, QUEUE_BACKUP_STORE_NAME);
+    expect(after.filter(row => row['kind'] === 'local-mutation-inspect')).toEqual(
+      before.filter(row => row['kind'] === 'local-mutation-inspect'),
+    );
+  });
+
+  it('retains the rollback row cut and expected writes through the durable restore marker round-trip', async () => {
+    await preparedJournal();
+    const recovery = (await exported()).localState.localMutationRecovery!;
+    const localState = await import('./data-safety-indexeddb-local-state');
+    const snapshot = await localState.readLocalStateRestoreSnapshot(owner, [], { localMutationRecovery: recovery });
+    expect(snapshot.localMutationRecoveryStoreSnapshot?.rows).toEqual([]);
+    expect(snapshot.localMutationRecoveryStoreSnapshot?.expectedWrites).toHaveLength(1);
+    const marker = await localState.writeDataSafetyRestoreMarker(
+      owner,
+      { projects: [], tasks: [], connections: [], syncCursors: [], meta: null },
+      snapshot,
+    );
+    try {
+      const restored = await localState.readDataSafetyRestoreMarker(owner);
+      expect(restored?.localStateSnapshot.localMutationRecoveryStoreSnapshot).toEqual(
+        snapshot.localMutationRecoveryStoreSnapshot,
+      );
+    } finally {
+      await localState.clearDataSafetyRestoreMarker(marker);
+    }
+  });
+
+  it('preserves concurrent valid inspect evidence while rolling back only the expected write set', async () => {
+    const bridge = await import('./local-mutation-data-safety-bridge');
+    await preparedJournal();
+    const recoveryA = (await exported()).localState.localMutationRecovery!;
+    await bridge.restoreLocalMutationRecoveryEvidence(owner, recoveryA);
+
+    await preparedJournal();
+    const recoveryB = (await exported()).localState.localMutationRecovery!;
+    const snapshot = await bridge.captureLocalMutationRecoveryStoreSnapshot(owner, recoveryB);
+    const snapshotIds = (snapshot.rows as Array<{ id: string }>).map(row => row.id);
+    const expectedIds = (snapshot.expectedWrites as Array<{ id: string }>).map(row => row.id);
+    expect(snapshotIds).toHaveLength(1);
+    expect(expectedIds).toHaveLength(1);
+    await bridge.restoreLocalMutationRecoveryEvidence(owner, recoveryB);
+
+    await preparedJournal();
+    const recoveryC = (await exported()).localState.localMutationRecovery!;
+    await bridge.restoreLocalMutationRecoveryEvidence(owner, recoveryC);
+    const beforeRollback = (await getAllStoreValues<Record<string, unknown>>(queueDb, QUEUE_BACKUP_STORE_NAME))
+      .filter(row => row['kind'] === 'local-mutation-inspect');
+    const concurrentRows = beforeRollback.filter(row => (
+      !snapshotIds.includes(row['id'] as string) && !expectedIds.includes(row['id'] as string)
+    ));
+    expect(concurrentRows).toHaveLength(1);
+
+    await bridge.restoreLocalMutationRecoveryStoreSnapshot(owner, snapshot);
+    const afterRollback = (await getAllStoreValues<Record<string, unknown>>(queueDb, QUEUE_BACKUP_STORE_NAME))
+      .filter(row => row['kind'] === 'local-mutation-inspect');
+    const expectedPreserved = beforeRollback
+      .filter(row => snapshotIds.includes(row['id'] as string) || concurrentRows.some(concurrent => concurrent['id'] === row['id']))
+      .sort((left, right) => String(left['id']).localeCompare(String(right['id'])));
+    expect(afterRollback.sort((left, right) => String(left['id']).localeCompare(String(right['id']))))
+      .toEqual(expectedPreserved);
+  });
+
+  it('fails closed without deleting evidence when an expected restore row was rebound before rollback', async () => {
+    const bridge = await import('./local-mutation-data-safety-bridge');
+    await preparedJournal();
+    const recovery = (await exported()).localState.localMutationRecovery!;
+    const snapshot = await bridge.captureLocalMutationRecoveryStoreSnapshot(owner, recovery);
+    const expectedRow = (snapshot.expectedWrites as Array<Record<string, unknown>>)[0]!;
+    const expectedId = expectedRow['id'] as string;
+    await bridge.restoreLocalMutationRecoveryEvidence(owner, recovery);
+
+    const reboundRow = {
+      ...expectedRow,
+      evidence: { originalPayload: 'concurrent rebound bytes' },
+    };
+    await putStoreValue(queueDb, QUEUE_BACKUP_STORE_NAME, reboundRow);
+    const externalRow = {
+      id: `__local-mutation-inspect:${encodeURIComponent(owner)}:external-row`,
+      kind: 'local-mutation-inspect',
+      schemaVersion: 1,
+      ownerUserId: owner,
+      evidence: { originalPayload: 'preserve concurrent bytes' },
+    };
+    await putStoreValue(queueDb, QUEUE_BACKUP_STORE_NAME, externalRow);
+
+    await expect(bridge.restoreLocalMutationRecoveryStoreSnapshot(owner, snapshot))
+      .rejects.toThrow(/changed during rollback/);
+    const rows = (await getAllStoreValues<Record<string, unknown>>(queueDb, QUEUE_BACKUP_STORE_NAME))
+      .filter(row => row['kind'] === 'local-mutation-inspect');
+    expect(rows).toHaveLength(2);
+    expect(rows.find(row => row['id'] === expectedId)).toEqual(reboundRow);
+    expect(rows.find(row => row['id'] === externalRow.id)).toEqual(externalRow);
+  });
+
   it('rolls back the entire inspect-only import on real transaction abort', async () => {
     await preparedJournal(); const recovery = (await exported()).localState.localMutationRecovery!;
     const bridge = await import('./local-mutation-data-safety-bridge'); const originalPut = FakeObjectStore.prototype.put;

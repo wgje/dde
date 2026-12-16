@@ -139,6 +139,14 @@ Flow palette previews may receive an explicit local Black Box projection. The pr
 
 ## Android widget owner-context instance identity (2026-12-14)
 
+### Minimal bootstrap entry candidate (2026-12-16)
+
+Before the ordinary application starts, the bootstrap flag and the minimal-entry route select a separate composition root under `src/widget-bootstrap/`. Malformed bootstrap envelopes stay in this entry for rejection instead of falling through to the workspace. The island reads the existing official Supabase session, reuses the owner/ticket/nonce protocol and explicit callback surface, and does not construct the ordinary workspace, AuthService, business stores, queues, router or unsaved-change Guard. Auth subscription precedes the session read; later auth events fence out a stale read result, and business processing is scheduled outside the auth callback stack.
+
+Android uses a new fixed bootstrap session `0x4E460002`, distinct from the ordinary `96375` session and the previous B1 bootstrap session. This preserves old pages while preventing the new entry from reusing a B1 workspace with pending-write protection. The minimal route remains after request consumption so reload cannot initialize the workspace inadvertently. Neither this architecture nor focused tests prove Native callback acceptance, ACTIVE binding or production deployment; those need separate read-back and repeat-launch acceptance.
+
+The bootstrap island enables fixed diagnostic categories and safe failure text in the shared protocol client; raw transport errors and response-derived messages must not flow through the callback controller into logs or status text. Main likewise emits a fixed startup label for sensitive URLs. Router providers load in the ordinary startup import phase. A shared lightweight parameter reader serves entry classification, worker bypass and full request parsing without pulling route intent into the initial static closure. The one-shot bypass predicate retains its separate compatibility semantics and never authorizes a bootstrap request.
+
 Owner-context bootstrap carries the Android widget's locally stored instance UUID for its device and host slot. For an existing owner, the authenticated server may legally return that same UUID after validating the device proof, installation, user, and host binding. The Web client therefore treats an equal response UUID as a valid historical identity hint, not as a nonce echo; non-UUID or out-of-scope values still fail closed.
 
 This equality does not authorize a binding. The owner-context phase has no widget token: the owner subject, bootstrap nonce, ticket identity, device/installation/host scope, and post-invoke session fence must all match. Binding authority is granted only by the final register callback after the pending owner/instance pair is committed. Android selects or confirms the owner UUID from its own persisted identity state and rejects cross-owner conflicts.

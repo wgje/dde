@@ -18,6 +18,11 @@ import { LoggerService } from '../../../services/logger.service';
 import { ProjectStore } from '../../core/state/stores';
 import { ProjectStateService } from '../../../services/project-state.service';
 import { DisasterBackupService, ExportConnectionIdentityVersionError } from '../../../services/disaster-backup.service';
+import { createBackupPreferenceEvidenceIncompleteError } from '../../../services/disaster-backup-preference-evidence';
+import {
+  RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE,
+  createRetryQueueRawInspectError,
+} from '../../../services/retry-queue-raw-evidence';
 import type { DeadLetterItem } from '../../../services/action-queue.types';
 import type { Task } from '../../../models';
 import type { ConflictRecord } from '../../../services/conflict-storage.helpers';
@@ -251,6 +256,7 @@ describe('DashboardModalComponent conflict resolution', () => {
   const disasterBackupMock = {
     buildLocalBlob: vi.fn().mockResolvedValue({ blob: new Blob(['{}']), deferredCloudUserState: false }),
     readRawExportEvidence: vi.fn(),
+    readRetryQueueRawEvidenceForFailure: vi.fn(),
   };
 
   const focusConflictRecoveryMock = { recoverRemoteFocusConflict: vi.fn() };
@@ -290,6 +296,7 @@ describe('DashboardModalComponent conflict resolution', () => {
     projectStateMock.getProjectWithCurrentData.mockReturnValue(undefined);
     projectOpsMock.doesConflictFailureMatchStoredConflict.mockReset();
     projectOpsMock.doesConflictFailureMatchStoredConflict.mockReturnValue(true);
+    disasterBackupMock.readRetryQueueRawEvidenceForFailure.mockReset();
     focusConflictRecoveryMock.recoverRemoteFocusConflict.mockReset();
     taskReplayConflictRecoveryMock.inspectTaskReplayIdentityConflict.mockReset();
     taskReplayConflictRecoveryMock.recoverTaskReplayIdentityConflict.mockReset();
@@ -1621,12 +1628,75 @@ describe('DashboardModalComponent conflict resolution', () => {
   });
 
   it('manual retry never acknowledges isolated or failed operations as successful', async () => {
+    const deadLetter: DeadLetterItem = {
+      action: {
+        id: 'manual-retry-failed',
+        operationId: 'manual-retry-operation',
+        type: 'update',
+        entityType: 'project',
+        entityId: 'project-1',
+        payload: {} as never,
+        timestamp: 1,
+        retryCount: 1,
+      },
+      failedAt: '2026-12-15T00:00:00.000Z',
+      reason: 'network failure',
+    };
+    actionQueueMock.deadLetterQueue.set([deadLetter]);
     actionQueueMock.deadLetterSize.set(1);
     try {
       await component.retryAll();
       expect(toastMock.success).not.toHaveBeenCalled();
       expect(component.manualSyncResult()).not.toBeNull();
-    } finally { actionQueueMock.deadLetterSize.set(0); }
+    } finally {
+      actionQueueMock.deadLetterQueue.set([]);
+      actionQueueMock.deadLetterSize.set(0);
+    }
+  });
+
+  it('uses the shared actionable projection across preserved, task replay and ordinary dead letters', () => {
+    const deadLetter = (
+      id: string,
+      entityType: DeadLetterItem['action']['entityType'],
+      reason: string,
+      lastError?: string,
+    ): DeadLetterItem => ({
+      action: {
+        id,
+        operationId: `operation-${id}`,
+        type: 'update',
+        entityType,
+        entityId: `entity-${id}`,
+        payload: {} as never,
+        timestamp: 1,
+        retryCount: 1,
+        lastError,
+      },
+      failedAt: '2026-12-15T00:00:00.000Z',
+      reason,
+    });
+    const preserved = deadLetter('preserved', 'focus-session', 'remote-newer');
+    const taskReplay = deadLetter('task-replay', 'task', 'operation_id_payload_mismatch');
+    const ordinary = Array.from({ length: 7 }, (_, index) =>
+      deadLetter(`ordinary-${index}`, 'project', `failed ${index}`, `HTTP 403 ${index}`));
+    actionQueueMock.deadLetterQueue.set([preserved, taskReplay, ...ordinary]);
+    try {
+      expect(component.deadLetterCounts()).toEqual({
+        total: 9,
+        preservedRemoteFocusConflicts: 1,
+        actionableFailures: 7,
+      });
+      expect(component.hasPreservedRemoteFocusConflict()).toBe(true);
+      expect(component.hasExplicitConflictRecovery()).toBe(true);
+      expect(component.isPreservedRemoteFocusConflict(preserved)).toBe(true);
+      expect(component.isTaskReplayIdentityConflict(taskReplay)).toBe(true);
+      expect(component.actionableDeadLetterFailureCount()).toBe(7);
+      expect(component.detailedStatus()).toBe('7 个操作失败');
+      component.clearAllDeadLetters();
+      expect(actionQueueMock.clearDeadLetterQueue).not.toHaveBeenCalled();
+    } finally {
+      actionQueueMock.deadLetterQueue.set([]);
+    }
   });
 
   it('manual sync shows the actual gate inline rather than a generic export toast', async () => {
@@ -2007,6 +2077,26 @@ describe('DashboardModalComponent conflict resolution', () => {
         },
       },
     };
+    const retryQueueRawEvidence = {
+      schemaVersion: 2 as const,
+      exportKind: 'retry-queue-raw-evidence' as const,
+      restorable: false as const,
+      selection: 'none' as const,
+      ownerUserId: 'user-1',
+      exportedAt: '2026-12-16T00:00:00.000Z',
+      reason: 'retry-queue-memory-evidence-unavailable' as const,
+      sources: {
+        indexedDB: { readStatus: 'parsed' as const, ownerStatus: 'owner-proven' as const },
+        localStorage: { readStatus: 'parsed' as const, ownerStatus: 'owner-proven' as const },
+        memory: { readStatus: 'unavailable' as const, ownerStatus: 'unverified' as const },
+      },
+      fences: { coverage: { state: 'unavailable' as const, bothStoragesRead: true, ownerScoped: true } },
+      coverage: {
+        ownerScoped: true,
+        bothSourcesRead: true,
+        memory: { status: 'unavailable' as const, complete: false, ownerScoped: false },
+      },
+    };
 
     beforeEach(() => {
       vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:raw'), revokeObjectURL: vi.fn() });
@@ -2037,6 +2127,99 @@ describe('DashboardModalComponent conflict resolution', () => {
       );
       expect(toastMock.success).not.toHaveBeenCalled();
       click.mockRestore();
+    });
+
+    it('downloads non-restorable raw material when preference coverage fails strict recovery', async () => {
+      const downloaded: { blob: Blob | null } = { blob: null };
+      vi.stubGlobal('URL', {
+        createObjectURL: vi.fn((blob: Blob) => { downloaded.blob = blob; return 'blob:preference-raw'; }),
+        revokeObjectURL: vi.fn(),
+      });
+      const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+      projectStateMock.getProjectsWithCurrentData.mockReturnValue([{ id: 'project-1' }]);
+      disasterBackupMock.buildLocalBlob.mockRejectedValueOnce(createBackupPreferenceEvidenceIncompleteError());
+      disasterBackupMock.readRawExportEvidence.mockResolvedValueOnce({
+        ...rawEvidence,
+        localState: {
+          ...rawEvidence.localState,
+          userPreferences: {
+            schemaVersion: 1,
+            source: 'browser-local-preferences',
+            ownerUserId: 'user-1',
+            capturedAt: '2026-12-16T00:00:00.000Z',
+            fields: {},
+          },
+        },
+      });
+
+      await component.exportSafetyPackage();
+
+      expect(disasterBackupMock.readRawExportEvidence).toHaveBeenCalledWith(
+        expect.any(Function),
+        { ownerUserId: 'user-1', authFence: 'fence-1' },
+      );
+      expect(disasterBackupMock.readRetryQueueRawEvidenceForFailure).not.toHaveBeenCalled();
+      expect(click).toHaveBeenCalledOnce();
+      expect(downloaded.blob).not.toBeNull();
+      expect(await (downloaded.blob as Blob).text()).toContain('"userPreferences"');
+      expect(toastMock.warning).toHaveBeenCalledWith(
+        '原始证据已导出；不可直接恢复',
+        '仅供检查，不能直接恢复。',
+      );
+      expect(toastMock.success).not.toHaveBeenCalled();
+      click.mockRestore();
+    });
+
+    it('downloads inspect-only RetryQueue evidence when strict memory coverage fails', async () => {
+      const downloaded: { blob: Blob | null } = { blob: null };
+      vi.stubGlobal('URL', {
+        createObjectURL: vi.fn((blob: Blob) => {
+          downloaded.blob = blob;
+          return 'blob:retry-queue-raw';
+        }),
+        revokeObjectURL: vi.fn(),
+      });
+      const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+      projectStateMock.getProjectsWithCurrentData.mockReturnValue([{ id: 'project-1' }]);
+      disasterBackupMock.buildLocalBlob.mockRejectedValueOnce(createRetryQueueRawInspectError(
+        RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE,
+      ));
+      disasterBackupMock.readRetryQueueRawEvidenceForFailure.mockResolvedValueOnce(retryQueueRawEvidence);
+
+      await component.exportSafetyPackage();
+
+      expect(disasterBackupMock.buildLocalBlob).toHaveBeenCalledWith([{ id: 'project-1' }], expect.objectContaining({
+        requireRestorableMemoryCoverage: true,
+      }));
+      expect(disasterBackupMock.readRetryQueueRawEvidenceForFailure).toHaveBeenCalledWith(
+        { ownerUserId: 'user-1', authFence: 'fence-1' },
+        'retry-queue-memory-evidence-unavailable',
+      );
+      expect(disasterBackupMock.readRawExportEvidence).not.toHaveBeenCalled();
+      expect(click).toHaveBeenCalledOnce();
+      expect(downloaded.blob).not.toBeNull();
+      const parsed = JSON.parse(await (downloaded.blob as Blob).text());
+      expect(parsed.exportKind).toBe('retry-queue-raw-evidence');
+      expect(parsed.restorable).toBe(false);
+      expect(toastMock.warning).toHaveBeenCalledWith(
+        '原始证据已导出（读取不完整）',
+        '仅供检查，不能直接恢复。',
+      );
+      expect(toastMock.success).not.toHaveBeenCalled();
+    });
+
+    it('does not claim success when RetryQueue raw evidence reading fails', async () => {
+      const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+      disasterBackupMock.buildLocalBlob.mockRejectedValueOnce(createRetryQueueRawInspectError(
+        RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE,
+      ));
+      disasterBackupMock.readRetryQueueRawEvidenceForFailure.mockRejectedValueOnce(new Error('raw read failed'));
+
+      await component.exportSafetyPackage();
+
+      expect(click).not.toHaveBeenCalled();
+      expect(toastMock.warning).not.toHaveBeenCalled();
+      expect(toastMock.error).toHaveBeenCalled();
     });
 
     it('does not export a captured project projection after same-owner clearData during strict export', async () => {

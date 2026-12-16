@@ -227,6 +227,34 @@ export function registerConflictResolutionStrategySpecs(
         }
       });
 
+      it('保留两者遇到连接身份冲突时返回结构化失败并保全两端', async () => {
+        const tasks = ['task-a', 'task-b', 'task-c'].map(id => createTestTask({ id }));
+        const localProject = createTestProject({
+          id: 'proj-1', tasks,
+          connections: [{ id: 'conn-1', source: 'task-a', target: 'task-b', identityVersion: 2 }],
+        });
+        const remoteProject = createTestProject({
+          id: 'proj-1', tasks,
+          connections: [{ id: 'conn-1', source: 'task-a', target: 'task-c', identityVersion: 2 }],
+        });
+        const before = structuredClone({ localProject, remoteProject });
+
+        await expect(service.resolveKeepBoth('proj-1', localProject, remoteProject)).resolves.toMatchObject({
+          ok: false,
+          error: {
+            code: 'SYNC_CONFLICT',
+            details: {
+              failureKind: 'strict-connection-merge-blocked',
+              projectId: 'proj-1', action: 'merge', originalEvidenceRetained: true,
+              requiredDecision: 'local-remote-or-export',
+            },
+          },
+        });
+        expect({ localProject, remoteProject }).toEqual(before);
+        expect(mockSyncService.update).not.toHaveBeenCalled();
+        expect(mockToastService.success).not.toHaveBeenCalled();
+      });
+
       it('durable 尚未完成时逐任务方案不得提前清除冲突', async () => {
         const localProject = createTestProject({ id: 'proj-1', version: 5 });
         const remoteProject = createTestProject({ id: 'proj-1', version: 7 });

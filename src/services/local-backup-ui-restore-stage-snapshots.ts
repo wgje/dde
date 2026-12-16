@@ -16,6 +16,7 @@ import type {
 import { createSyncOperationId, isSyncOperationId } from '../utils/sync-operation-id';
 import { isValidUUID } from '../utils/validation';
 import {
+  parseLegacyRetryReviewArchiveStorageValue,
   parseLegacyRetryReviewDeviceArchiveStorageValue,
   parseLegacyRetryReviewStorageValue,
 } from './legacy-retry-review-backup.helpers';
@@ -239,6 +240,9 @@ function normalizeRetryQueueStageSnapshot(value: unknown): unknown {
     ...(snapshot['legacyReviewLocalStorageValue'] === undefined
       ? {}
       : { legacyReviewLocalStorageValue: snapshot['legacyReviewLocalStorageValue'] }),
+    ...(snapshot['legacyReviewArchiveLocalStorageValue'] === undefined
+      ? {}
+      : { legacyReviewArchiveLocalStorageValue: snapshot['legacyReviewArchiveLocalStorageValue'] }),
     ...(snapshot['legacyReviewDeviceArchiveLocalStorageValue'] === undefined
       ? {}
       : { legacyReviewDeviceArchiveLocalStorageValue: snapshot['legacyReviewDeviceArchiveLocalStorageValue'] }),
@@ -397,6 +401,17 @@ function decodeRetryQueue(
   if (legacyReviewLocalStorageValue !== undefined) {
     try {
       parseLegacyRetryReviewStorageValue(legacyReviewLocalStorageValue, ownerUserId);
+    } catch {
+      throw invalidSlot('retryQueue');
+    }
+  }
+  if (legacyReviewArchiveLocalStorageValue !== undefined) {
+    try {
+      parseLegacyRetryReviewArchiveStorageValue(
+        legacyReviewArchiveLocalStorageValue,
+        ownerUserId,
+      );
+      assertLegacyReviewArchiveOwnerClaims(legacyReviewArchiveLocalStorageValue, ownerUserId);
     } catch {
       throw invalidSlot('retryQueue');
     }
@@ -756,6 +771,25 @@ function isNullableString(value: unknown): value is string | null {
 
 function sameStrings(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+function assertLegacyReviewArchiveOwnerClaims(raw: string | null, ownerUserId: string): void {
+  if (raw === null || raw === '') return;
+  const parsed: unknown = JSON.parse(raw);
+  if (!isRecord(parsed)) return;
+  // Canonical archives are owner-scoped by storage key; reject any explicit foreign owner claim.
+  if (Object.prototype.hasOwnProperty.call(parsed, 'ownerUserId')
+    && parsed['ownerUserId'] !== ownerUserId) {
+    throw new Error('legacy retry review archive owner mismatch');
+  }
+  if (!Array.isArray(parsed['marks'])) return;
+  for (const mark of parsed['marks']) {
+    if (isRecord(mark)
+      && Object.prototype.hasOwnProperty.call(mark, 'ownerUserId')
+      && mark['ownerUserId'] !== ownerUserId) {
+      throw new Error('legacy retry review archive mark owner mismatch');
+    }
+  }
 }
 
 function invalidSlot(slot: string): Error {

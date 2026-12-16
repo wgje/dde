@@ -17,6 +17,7 @@ import { ActionQueueStorageService } from './action-queue-storage.service';
 import { ConflictStorageService } from './conflict-storage.service';
 import { blobToBase64 } from './disaster-backup-blob.helpers';
 import {
+  assertRetryQueueRestoreRemovalSafe,
   restoreAttachmentUploadOutboxFromBackup,
   restoreAttachmentUploadOutboxItems,
   preflightAttachmentUploadOutboxFromBackup,
@@ -40,6 +41,7 @@ import {
 import { readConflictRestoreSnapshot } from './data-safety-conflict-restore.helpers';
 import { BackupDataSafetyMetadataRestoreService } from './backup-data-safety-metadata-restore.service';
 import { buildDataSafetyMetadataRestorePlan } from './import-backup-data-safety-metadata.helpers';
+import { decodeRetryQueueRemovalFenceJournalForRestore } from './retry-queue-raw-evidence';
 import type {
   LocalBackupUiRestoreFinalOutcome,
   LocalBackupUiRestoreStageOperationContext,
@@ -219,6 +221,10 @@ export class LocalBackupUiRestoreStageService {
     input = { ...input, backup: structuredClone(input.backup) };
     preflightAttachmentUploadOutboxFromBackup(input.backup, input.ownerUserId);
     preflightLegacyRetryReviewFromBackup(input.backup, input.ownerUserId);
+    decodeRetryQueueRemovalFenceJournalForRestore(
+      input.backup.localState?.retryQueueRemovalFenceJournal,
+      input.ownerUserId,
+    );
     decodeConflictsFromBackup(input.backup, input.ownerUserId);
     return createLocalBackupUiRestoreStageOperations(input, {
       decodePreImage: marker => this.decodeStageSnapshots(marker),
@@ -665,6 +671,31 @@ export class LocalBackupUiRestoreStageService {
           maxItemAgeMs: SYNC_CONFIG.MAX_RETRY_ITEM_AGE,
           maxRetries: this.retryQueue.MAX_RETRIES,
         },
+      );
+      const removalFenceJournal = decodeRetryQueueRemovalFenceJournalForRestore(
+        input.backup.localState?.retryQueueRemovalFenceJournal,
+        ownerUserId,
+      );
+      if (removalFenceJournal !== null) {
+        const restoreJournal = this.retryQueue.restorePersistedRetryQueueRemovalFenceJournal;
+        if (typeof restoreJournal !== 'function') {
+          throw new Error('检测到移除围栏，当前恢复入口无法保留围栏，已停止恢复待重试队列。');
+        }
+        await context.checkpoint();
+        const restoredJournal = restoreJournal.call(
+          this.retryQueue,
+          removalFenceJournal.map(entry => ({ storageKey: entry.storageKey, raw: entry.raw })),
+          ownerUserId,
+        );
+        if (restoredJournal.restored + restoredJournal.alreadyPresent !== removalFenceJournal.length) {
+          throw new Error('移除围栏证据未能完整保留，已停止恢复待重试队列。');
+        }
+        await context.checkpoint();
+      }
+      await assertRetryQueueRestoreRemovalSafe(
+        currentlyRestorableItems,
+        ownerUserId,
+        this.retryQueue,
       );
       const restoredCount = await this.retryQueue.restoreFromBackupItems(currentlyRestorableItems, ownerUserId, {
         validationNow,

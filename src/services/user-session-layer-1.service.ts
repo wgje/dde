@@ -455,7 +455,7 @@ export abstract class UserSessionLayer1 extends UserSessionBase {
 
 
   /** 清空本地数据（内存状态），完整登出用 clearAllLocalData() */
-  clearLocalData(): void {
+  clearLocalData(): Promise<void> {
     this.invalidateSessionRequestGeneration('clearLocalData');
     this.sessionRuntimeReset.resetAll('clear-local-data');
     this.projectState.clearData();
@@ -463,11 +463,12 @@ export abstract class UserSessionLayer1 extends UserSessionBase {
     this.undoService.clearHistory();
     this.changeTracker.clearAllChanges();
     resetFocusState({ cleanupTodayDateInterval: true });
-    this.syncCoordinator.clearOfflineCache();
+    const clearOfflineCachePromise = this.syncCoordinator.clearOfflineCache();
     this.syncCoordinator.clearActiveConflict();
     this.clearStartupProjectCatalogState();
     // 清理项目补水缓存，避免旧会话状态污染后续会话
     this.resetProjectHydrationCache();
+    return clearOfflineCachePromise;
   }
 
 
@@ -486,10 +487,10 @@ export abstract class UserSessionLayer1 extends UserSessionBase {
 
 
   protected async clearFullWipeMemoryAndQueueState(): Promise<void> {
-    this.clearLocalData();
+    await this.clearLocalData();
     this.actionQueue.clearQueueForFullWipe();
     this.actionQueue.clearDeadLetterQueue();
-    this.retryQueue.clear();
+    await this.retryQueue.clear();
     await this.retryQueue.closeStorageConnections();
     await this.conflictStorage.closeStorageConnections();
   }

@@ -280,6 +280,77 @@ async function loadWidgetDeviceById(
   return (data as WidgetDeviceRow | null) ?? null;
 }
 
+interface WidgetBindingTouchResult {
+  matched: boolean;
+  errorMessage: string | null;
+}
+
+type WidgetBindingFinalizeResult =
+  | { status: 'matched'; errorMessage: null }
+  | { status: 'device_mismatch' | 'instance_mismatch'; errorMessage: null }
+  | { status: 'error'; errorMessage: string };
+
+async function touchWidgetDeviceBinding(
+  client: ReturnType<typeof createServiceRoleClient>,
+  input: {
+    device: WidgetDeviceRow;
+    tokenHash: string;
+    parsedToken: ReturnType<typeof parseWidgetToken>;
+    platform: WidgetPlatform;
+    capabilities: unknown;
+    nowIso: string;
+  },
+): Promise<WidgetBindingTouchResult> {
+  // Active-lookup contract forbids expires_at query predicates; re-check the snapshot at touch time.
+  const expiresAtMs = Date.parse(input.device.expires_at);
+  // The disabled-response path has no summary data to release, so a device-only touch is sufficient.
+  const nowMs = Date.parse(input.nowIso);
+  if (!Number.isFinite(expiresAtMs) || !Number.isFinite(nowMs) || expiresAtMs <= nowMs) {
+    return { matched: false, errorMessage: null };
+  }
+  let query = client
+    .from('widget_devices')
+    .update({
+      last_seen_at: input.nowIso,
+      updated_at: input.nowIso,
+      capabilities: input.capabilities,
+    })
+    .eq('id', input.device.id)
+    .eq('user_id', input.device.user_id)
+    .eq('platform', input.platform)
+    .eq('installation_id', input.device.installation_id)
+    .eq('secret_hash', input.device.secret_hash)
+    .eq('binding_generation', input.device.binding_generation)
+    .is('revoked_at', null);
+  query = input.parsedToken
+    ? query.is('token_hash', null)
+    : query.eq('token_hash', input.tokenHash);
+  const { data, error } = await query.select('id').maybeSingle();
+  return {
+    matched: !error && Boolean(data),
+    errorMessage: error?.message ?? null,
+  };
+}
+
+function interpretWidgetBindingFinalizeResult(
+  data: unknown,
+  errorMessage: string | null,
+): WidgetBindingFinalizeResult {
+  if (errorMessage) {
+    return { status: 'error', errorMessage };
+  }
+
+  const row = (Array.isArray(data) ? data[0] : data) as { status?: unknown } | null;
+  const status = row?.status;
+  if (status === 'matched' || status === 'device_mismatch' || status === 'instance_mismatch') {
+    return { status, errorMessage: null };
+  }
+  return {
+    status: 'error',
+    errorMessage: 'finalize_widget_summary_binding returned an invalid status',
+  };
+}
+
 function isUuidLike(value: string | null | undefined): value is string {
   return typeof value === 'string' && UUID_LIKE_PATTERN.test(value);
 }
@@ -962,6 +1033,36 @@ function summaryResponse(
   return jsonResponse(buildSummaryEnvelope(overrides), responseHeaders, status);
 }
 
+function summaryBindingMismatchResponse(
+  responseHeaders: Record<string, string>,
+  capabilities: ReturnType<typeof toPublicWidgetCapabilities>,
+  scope: 'device' | 'instance',
+): Response {
+  const device = scope === 'device';
+  return summaryResponse(responseHeaders, 401, {
+    error: device ? 'Widget binding changed during summary request' : 'Widget instance changed during summary request',
+    code: device ? 'BINDING_MISMATCH' : 'INSTANCE_BINDING_MISMATCH',
+    trustState: 'auth-required' as WidgetTrustState,
+    degradedReasons: [device ? 'binding-changed' : 'instance-binding-changed'],
+    capabilities,
+    warnings: ['open-app-to-finish-setup'],
+  });
+}
+
+function summaryTouchFailedResponse(
+  responseHeaders: Record<string, string>,
+  capabilities: ReturnType<typeof toPublicWidgetCapabilities>,
+): Response {
+  return summaryResponse(responseHeaders, 503, {
+    error: 'Failed to finalize widget summary request',
+    code: 'SUMMARY_TOUCH_FAILED',
+    trustState: 'provisional' as WidgetTrustState,
+    degradedReasons: ['summary-touch-failed'],
+    capabilities,
+    warnings: ['open-app-to-finish-setup'],
+  });
+}
+
 Deno.serve(async (req: Request) => {
   const origin = req.headers.get('Origin');
   const corsHeaders = getCorsHeaders(origin, 'POST, OPTIONS');
@@ -1293,20 +1394,25 @@ Deno.serve(async (req: Request) => {
   const shouldRepairPushToken = capabilityDecision.pushAllowed && clientSupportsPush && pushTokenMissing;
   const publicCapabilities = toPublicWidgetCapabilities(capabilityDecision);
   if (!capabilityDecision.widgetEnabled || !capabilityDecision.refreshAllowed) {
-    const { error: disabledTouchError } = await client
-      .from('widget_devices')
-      .update({
-        last_seen_at: nowIso,
-        updated_at: nowIso,
-        capabilities: nextDeviceCapabilities,
-      })
-      .eq('id', device.id);
+    const disabledTouchNowIso = new Date().toISOString();
+    const disabledTouch = await touchWidgetDeviceBinding(client, {
+      device,
+      tokenHash,
+      parsedToken,
+      platform: body.platform,
+      capabilities: nextDeviceCapabilities,
+      nowIso: disabledTouchNowIso,
+    });
 
-    if (disabledTouchError) {
+    if (disabledTouch.errorMessage) {
       console.warn('[WidgetSummary] failed to persist disabled client context', {
         deviceId: redactId(device.id),
-        message: disabledTouchError.message,
+        message: disabledTouch.errorMessage,
       });
+    }
+
+    if (!disabledTouch.errorMessage && !disabledTouch.matched) {
+      return summaryBindingMismatchResponse(responseHeaders, publicCapabilities, 'device');
     }
 
     logWidgetEvent('widget_killswitch_applied', {
@@ -1762,28 +1868,41 @@ Deno.serve(async (req: Request) => {
     ],
   });
 
-  const { error: touchError } = await client
-    .from('widget_devices')
-    .update({ last_seen_at: nowIso, updated_at: nowIso, capabilities: nextDeviceCapabilities })
-    .eq('id', device.id);
+  // A single RPC locks and revalidates both rows before any touch so device-only
+  // revokes cannot slip between separate device and instance CAS transactions.
+  const { data: finalizeData, error: finalizeError } = await client.rpc('finalize_widget_summary_binding', {
+    p_device_id: device.id,
+    p_user_id: device.user_id,
+    p_platform: body.platform,
+    p_installation_id: device.installation_id,
+    p_secret_hash: device.secret_hash,
+    p_token_hash: parsedToken ? null : tokenHash,
+    p_require_null_token_hash: Boolean(parsedToken),
+    p_binding_generation: device.binding_generation,
+    p_capabilities: nextDeviceCapabilities,
+    p_instance_id: instance.id,
+    p_host_instance_id: body.hostInstanceId,
+  });
+  const bindingFinalize = interpretWidgetBindingFinalizeResult(
+    finalizeData,
+    finalizeError?.message ?? null,
+  );
 
-  if (touchError) {
-    console.warn('[WidgetSummary] failed to update last_seen_at', {
+  if (bindingFinalize.status === 'error') {
+    console.warn('[WidgetSummary] failed to finalize binding touch', {
       deviceId: redactId(device.id),
-      message: touchError.message,
+      instanceId: redactId(instance.id),
+      message: bindingFinalize.errorMessage,
     });
+    return summaryTouchFailedResponse(responseHeaders, publicCapabilities);
   }
 
-  const { error: touchInstanceError } = await client
-    .from('widget_instances')
-    .update({ last_seen_at: nowIso, updated_at: nowIso })
-    .eq('id', instance.id);
-
-  if (touchInstanceError) {
-    console.warn('[WidgetSummary] failed to update instance last_seen_at', {
-      instanceId: redactId(instance.id),
-      message: touchInstanceError.message,
-    });
+  if (bindingFinalize.status !== 'matched') {
+    return summaryBindingMismatchResponse(
+      responseHeaders,
+      publicCapabilities,
+      bindingFinalize.status === 'device_mismatch' ? 'device' : 'instance',
+    );
   }
 
   logWidgetEvent('widget_summary_fetch_success', {

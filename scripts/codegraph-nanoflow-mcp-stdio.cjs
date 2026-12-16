@@ -5,6 +5,7 @@ const { spawn } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const { performance } = require('node:perf_hooks');
 let OverlayQueryWorkerPool = null;
 try {
   ({ OverlayQueryWorkerPool } = require('./lib/codegraph-overlay-worker-pool.cjs'));
@@ -81,6 +82,8 @@ const WRAPPER_START_OBSERVED_ENV_KEYS = [...new Set([
   'NANOFLOW_CODEGRAPH_STALE_WRAPPER_RECYCLE_GRACE_MS',
   'NANOFLOW_CODEGRAPH_STALE_WRAPPER_AUTO_RECYCLE',
   'NANOFLOW_CODEGRAPH_CONFIG_ALIGNMENT_MODE',
+  'NANOFLOW_CODEGRAPH_ADAPTER_TIMEOUT_EXPLICIT',
+  'NANOFLOW_CODEGRAPH_ADAPTER_DEADLINE_MONOTONIC_MS',
   'npm_config_cache',
 ])];
 const WRAPPER_CODEX_CONFIG_NEXT_EVIDENCE = [
@@ -135,25 +138,43 @@ const SHARED_DAEMON_OVERLAY_WORKER_DEFAULT = OVERLAY_QUERY_WORKER_ENV === undefi
 const OVERLAY_QUERY_WORKER_ENABLED = OverlayQueryWorkerPool !== null
   && (OVERLAY_QUERY_WORKER_ENV === '1'
     || (OVERLAY_QUERY_WORKER_ENV !== '0' && SHARED_DAEMON_OVERLAY_WORKER_DEFAULT));
+const ADAPTER_TIMEOUT_EXPLICIT = process.env.NANOFLOW_CODEGRAPH_ADAPTER_TIMEOUT_EXPLICIT === '1';
+const ADAPTER_DEADLINE_MONOTONIC_MS = parsePositiveNumberEnv(
+  process.env.NANOFLOW_CODEGRAPH_ADAPTER_DEADLINE_MONOTONIC_MS,
+);
+const CALLER_DEADLINE_ACTIVE = ADAPTER_TIMEOUT_EXPLICIT && ADAPTER_DEADLINE_MONOTONIC_MS !== null;
 const OVERLAY_QUERY_WORKER_PREWARM_ENABLED =
   OVERLAY_QUERY_WORKER_ENABLED
+  && !ADAPTER_TIMEOUT_EXPLICIT
   && process.env.NANOFLOW_CODEGRAPH_OVERLAY_PREWARM !== '0';
 // A cold authenticated overlay generation routinely takes ~50-75s on
-// Windows. When the worker path is enabled, keep the legacy 30s contract as
-// the configured minimum but never let the first warm query time out before
-// readiness/query completion. Explicit worker=0 retains the old direct-session
-// timing behavior.
+// Windows. Direct host wrappers keep the legacy warm floor; adapter calls with
+// an explicit caller budget own the deadline and must never be enlarged.
 const CONTEXT_PACK_TIMEOUT_MS = parsePositiveIntegerEnv(
   'NANOFLOW_CODEGRAPH_CONTEXT_PACK_TIMEOUT_MS',
   30_000,
 );
 const WARM_OVERLAY_INTERNAL_TIMEOUT_MS = 180_000;
-const OVERLAY_QUERY_TIMEOUT_MS_EFFECTIVE = OVERLAY_QUERY_WORKER_ENABLED
+const OVERLAY_QUERY_TIMEOUT_MS_EFFECTIVE = OVERLAY_QUERY_WORKER_ENABLED && !ADAPTER_TIMEOUT_EXPLICIT
   ? Math.max(OVERLAY_QUERY_TIMEOUT_MS, WARM_OVERLAY_INTERNAL_TIMEOUT_MS)
   : OVERLAY_QUERY_TIMEOUT_MS;
-const CONTEXT_PACK_TIMEOUT_MS_EFFECTIVE = OVERLAY_QUERY_WORKER_ENABLED
+const CONTEXT_PACK_TIMEOUT_MS_EFFECTIVE = OVERLAY_QUERY_WORKER_ENABLED && !ADAPTER_TIMEOUT_EXPLICIT
   ? Math.max(CONTEXT_PACK_TIMEOUT_MS, WARM_OVERLAY_INTERNAL_TIMEOUT_MS)
   : CONTEXT_PACK_TIMEOUT_MS;
+
+function monotonicNowMs() {
+  const timeOrigin = Number(performance.timeOrigin);
+  const monotonicNow = Number(performance.now());
+  return Number.isFinite(timeOrigin) && Number.isFinite(monotonicNow)
+    ? timeOrigin + monotonicNow
+    : Date.now();
+}
+
+function adapterCallerDeadlineRemainingMs(fallbackMs) {
+  const fallback = Math.max(1, Math.floor(Number(fallbackMs) || 1));
+  if (!CALLER_DEADLINE_ACTIVE) return fallback;
+  return Math.max(1, Math.min(fallback, Math.floor(ADAPTER_DEADLINE_MONOTONIC_MS - monotonicNowMs())));
+}
 const CONTEXT_PACK_TIMEOUT_OVERLAY_GRACE_MS = parsePositiveIntegerEnv(
   'NANOFLOW_CODEGRAPH_CONTEXT_PACK_OVERLAY_GRACE_MS',
   750,
@@ -3476,14 +3497,15 @@ function forwardNanoFlowContextPackRequestUnchecked(message, requestTrace) {
   const internalId = nextInternalRequestId;
   nextInternalRequestId -= 1;
   const startedAtMs = Date.now();
-  const deadlineMs = startedAtMs + CONTEXT_PACK_TIMEOUT_MS_EFFECTIVE;
+  const contextTimeoutMs = adapterCallerDeadlineRemainingMs(CONTEXT_PACK_TIMEOUT_MS_EFFECTIVE);
+  const deadlineMs = startedAtMs + contextTimeoutMs;
   const contextId = `${diagnostics.runId}:context-${Math.abs(internalId)}`;
   const baseQuery = contextPackExploreQueryFor(query);
   const baseQueryFocused = baseQuery !== query;
   const baseMaxFiles = baseQueryFocused && maxFilesWasDefaulted ? 1 : maxFiles;
   const timeoutTimer = setTimeout(() => {
     handleNanoFlowContextPackTimeout(internalId);
-  }, CONTEXT_PACK_TIMEOUT_MS_EFFECTIVE);
+  }, contextTimeoutMs);
   timeoutTimer.unref?.();
   pendingContextPacks.set(String(internalId), {
     originalId: message.id,
@@ -3498,6 +3520,7 @@ function forwardNanoFlowContextPackRequestUnchecked(message, requestTrace) {
     requestTrace,
     startedAtMs,
     deadlineMs,
+    timeoutMs: contextTimeoutMs,
     timeoutTimer,
   });
 
@@ -3514,7 +3537,11 @@ function forwardNanoFlowContextPackRequestUnchecked(message, requestTrace) {
     overlayLimit,
     startedAtMs,
     deadlineMs,
-    timeoutMs: CONTEXT_PACK_TIMEOUT_MS_EFFECTIVE,
+    timeoutMs: contextTimeoutMs,
+    adapterTimeoutExplicit: ADAPTER_TIMEOUT_EXPLICIT,
+    adapterDeadlineRemainingMs: CALLER_DEADLINE_ACTIVE
+      ? Math.max(0, Math.floor(ADAPTER_DEADLINE_MONOTONIC_MS - monotonicNowMs()))
+      : null,
   });
   const forwarded = writeToCodegraphStdin(`${JSON.stringify({
     jsonrpc: '2.0',
@@ -3631,7 +3658,9 @@ function startPendingContextPackOverlay(internalId) {
   const overlayStartedAtMs = Date.now();
   const baseElapsedMs = overlayStartedAtMs - pending.startedAtMs;
   const deadlineRemainingMs = Math.max(1, pending.deadlineMs - overlayStartedAtMs);
-  const overlayTimeoutMs = Math.max(deadlineRemainingMs, OVERLAY_QUERY_TIMEOUT_MS_EFFECTIVE);
+  const overlayTimeoutMs = CALLER_DEADLINE_ACTIVE
+    ? Math.max(1, Math.min(deadlineRemainingMs, adapterCallerDeadlineRemainingMs(OVERLAY_QUERY_TIMEOUT_MS_EFFECTIVE)))
+    : Math.max(deadlineRemainingMs, OVERLAY_QUERY_TIMEOUT_MS_EFFECTIVE);
   const overlayQuery = contextPackOverlayQueryFor(pending.query);
   diagnostics.log('nanoflow.context.overlay.start', {
     originalId: pending.originalId,
@@ -3680,8 +3709,10 @@ function buildContextPackQueryPlan(pending, extra = {}) {
     maxFilesWasDefaulted: pending.maxFilesWasDefaulted,
     baseMaxFiles: pending.baseMaxFiles,
     overlayLimit: pending.overlayLimit,
-    contextTimeoutMs: CONTEXT_PACK_TIMEOUT_MS_EFFECTIVE,
-    overlayTimeoutMs: pending.overlayTimeoutMs ?? OVERLAY_QUERY_TIMEOUT_MS_EFFECTIVE,
+    contextTimeoutMs: pending.timeoutMs ?? CONTEXT_PACK_TIMEOUT_MS_EFFECTIVE,
+    overlayTimeoutMs: pending.overlayTimeoutMs ?? (CALLER_DEADLINE_ACTIVE
+      ? adapterCallerDeadlineRemainingMs(OVERLAY_QUERY_TIMEOUT_MS_EFFECTIVE)
+      : OVERLAY_QUERY_TIMEOUT_MS_EFFECTIVE),
     overlayDeadlineRemainingMs: Number.isFinite(pending.overlayDeadlineMs)
       ? Math.max(0, pending.overlayDeadlineMs - Date.now())
       : null,
@@ -3700,12 +3731,15 @@ async function resolvePendingContextPackOverlay(internalId, pending) {
 async function resolvePendingContextPackOverlayForTimeout(internalId, pending) {
   const overlayPromise = resolvePendingContextPackOverlay(internalId, pending);
   const overlayDeadlineWaitMs = (pending.overlayDeadlineMs ?? pending.deadlineMs) - Date.now();
-  const overlayRecoveryTimeoutMs = Math.max(
+  const requestedRecoveryTimeoutMs = Math.max(
     1,
     overlayDeadlineWaitMs > 0
       ? overlayDeadlineWaitMs + CONTEXT_PACK_TIMEOUT_OVERLAY_GRACE_MS
       : CONTEXT_PACK_TIMEOUT_OVERLAY_GRACE_MS,
   );
+  const overlayRecoveryTimeoutMs = CALLER_DEADLINE_ACTIVE
+    ? adapterCallerDeadlineRemainingMs(requestedRecoveryTimeoutMs)
+    : requestedRecoveryTimeoutMs;
   const timeoutSentinel = Symbol('context-pack-overlay-timeout');
   let timer = null;
   try {
@@ -4059,7 +4093,7 @@ async function handleNanoFlowContextPackTimeoutResponse(internalId, pending) {
     baseCodegraph: {
       isError: true,
       text: '',
-      rawError: `NanoFlow context pack timed out waiting for base CodeGraph after ${CONTEXT_PACK_TIMEOUT_MS_EFFECTIVE}ms.`,
+      rawError: `NanoFlow context pack timed out waiting for base CodeGraph after ${pending.timeoutMs ?? CONTEXT_PACK_TIMEOUT_MS_EFFECTIVE}ms.`,
     },
     nanoFlowOverlay: {
       isError: !overlaySucceeded,
@@ -4387,9 +4421,10 @@ function runNanoFlowOverlayQuery(query, limit, options = {}) {
   const queryId = `${diagnostics.runId}:overlay-${nextOverlayQueryId++}`;
   const startedAtMs = Date.now();
   const overlayFile = getOverlayFileDiagnostics(projectRoot);
-  const timeoutMs = Number.isInteger(options.timeoutMs) && options.timeoutMs > 0
+  const configuredTimeoutMs = Number.isInteger(options.timeoutMs) && options.timeoutMs > 0
     ? options.timeoutMs
     : OVERLAY_QUERY_TIMEOUT_MS_EFFECTIVE;
+  const timeoutMs = adapterCallerDeadlineRemainingMs(configuredTimeoutMs);
   const outputMode = options.nativeJson
     ? WRAPPER_OUTPUT_MODES.nativeJson
     : (options.nativeMarkdown
@@ -10827,6 +10862,11 @@ function errorToStack(error) {
 function parsePositiveIntegerEnv(name, fallback) {
   const value = Number.parseInt(process.env[name] ?? '', 10);
   return Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function parsePositiveNumberEnv(raw) {
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 ? value : null;
 }
 
 function hashFileSha256(filePath) {

@@ -182,6 +182,7 @@ class NanoflowWidgetStore internal constructor(
         accepted = renderTicket.commitIfCurrent {
           clearExpectedAuthoritativeFocusState(prefs, ticket.appWidgetId, commit)
           authoritativeState.save(prefs, renderTicket, commit.summary)
+          prefs.remove(focusWaitMenuOpenKey(ticket.appWidgetId))
           prefs.localMutation()
           when {
             commit.backoffSeconds != null -> authoritativeState.persistBackoff(prefs, renderTicket, commit.backoffSeconds)
@@ -287,8 +288,7 @@ class NanoflowWidgetStore internal constructor(
           "Bootstrap instance or nonce was superseded"
         }
         // Activation and its refresh marker share one transaction, so process death cannot lose it.
-        if (hostWidgetId != null && ownerCommit != null) prefs[ownerIdentityKey(hostWidgetId)] =
-          NanoflowWidgetOwnerIdentity.encode(ownerCommit)
+        commitOwnerIdentityForBootstrap(prefs, hostWidgetId, ownerCommit)
         removePendingBootstrap(prefs, hostWidgetId)
         clearBootstrapCommit(prefs)
         writeBindingMirror(prefs, pending.copy(phase = NanoflowWidgetBindingMirrorPhase.ACTIVE))

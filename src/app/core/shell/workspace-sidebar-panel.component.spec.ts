@@ -243,7 +243,7 @@ describe('WorkspaceSidebarPanelComponent', () => {
     expect(raw.interaction.actions.selectProject).toHaveBeenCalledWith('p-1');
   });
 
-  it('会话过期时展示重新登录入口', () => {
+  it('会话过期时的重新登录打开登录入口', () => {
     const { fixture, raw } = createFixture();
     raw.state.sessionExpired.set(true);
     fixture.detectChanges();
@@ -251,6 +251,23 @@ describe('WorkspaceSidebarPanelComponent', () => {
 
     expect(host.textContent).toContain('登录已过期');
     expect(host.querySelector('[title="在线"]')).toBeNull();
+    const relogin = host.querySelector(
+      '[data-testid="session-expired-relogin-button"]',
+    ) as HTMLButtonElement;
+    expect(relogin).not.toBeNull();
+
+    relogin.click();
+
+    expect(raw.interaction.actions.startRelogin).toHaveBeenCalledTimes(1);
+    expect(raw.interaction.actions.openLoginModal).toHaveBeenCalledTimes(1);
+    const startOrder = (raw.interaction.actions.startRelogin as unknown as {
+      mock: { invocationCallOrder: number[] };
+    }).mock.invocationCallOrder[0];
+    const openOrder = (raw.interaction.actions.openLoginModal as unknown as {
+      mock: { invocationCallOrder: number[] };
+    }).mock.invocationCallOrder[0];
+    expect(startOrder).toBeLessThan(openOrder);
+    expect(host.textContent).toContain('登录已过期');
   });
 
   it('移动端背景遮罩点击后收起侧栏', () => {

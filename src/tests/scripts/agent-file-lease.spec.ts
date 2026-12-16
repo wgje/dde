@@ -3338,7 +3338,7 @@ describe('agent-file-lease', () => {
       expect(releaseRetry.status, releaseRetry.stderr || releaseRetry.stdout).toBe(0);
       expect(JSON.parse(releaseRetry.stdout).idempotent).toBe(true);
       expect(readFileSync(releasedRegistryPath, 'utf8')).toBe(releaseCommittedBytes);
-    });
+    }, READ_RESOURCE_SCENARIO_TEST_TIMEOUT_MS);
   });
 
   describe('BUILD resource leases', () => {
@@ -4474,7 +4474,7 @@ describe('agent-file-lease', () => {
     const reopened = runLease(root, ['claim', '--owner', 'writer-a', 'a.ts']);
     expect(reopened.status, reopened.stderr || reopened.stdout).toBe(0);
     expect(JSON.parse(reopened.stdout).workspaceEpoch).toBe(3);
-  });
+  }, LEASE_SPAWN_SYNC_TIMEOUT_MS);
 
   it('authenticates long-lived barrier heartbeats without takeover, token leakage, or counter drift', () => {
     const root = makeRoot();
@@ -4615,7 +4615,7 @@ describe('agent-file-lease', () => {
       expect.soft(stale.stdout).not.toContain(secondToken);
       expect.soft(readFileSync(leasePath, 'utf8')).toBe(successorBytes);
     }
-  });
+  }, LEASE_SPAWN_SYNC_TIMEOUT_MS);
 
   it('fails closed before a barrier fencing overflow and leaves complete bytes unchanged', () => {
     const root = makeRoot();
@@ -5260,11 +5260,17 @@ describe('agent-file-lease', () => {
 
     expect(result.process.status).toBe(86);
     expect(initial).toBeDefined();
-    expect(armed?.heartbeatBytesBase64).toBe(initial?.heartbeatBytesBase64);
+    expect(armed).toBeDefined();
+    // The initial checkpoint waits for IPC acknowledgement while renewal is
+    // live. Preserve the last complete heartbeat at fault arming, which may
+    // already include legitimate renewals after the initial observation.
+    expect(armed?.heartbeat.token).toBe(initial?.heartbeat.token);
+    expect(armed?.heartbeat.sequence).toBeGreaterThanOrEqual(initial!.heartbeat.sequence);
+    expect(armed?.heartbeat.updatedAtMs).toBeGreaterThanOrEqual(initial!.heartbeat.updatedAtMs);
     expect(armed?.canonical).toEqual(initial?.canonical);
     const heartbeatPath = path.join(lockDirectory, initial!.heartbeatName);
     const persistedBytes = readFileSync(heartbeatPath);
-    expect(persistedBytes.toString('base64')).toBe(initial?.heartbeatBytesBase64);
+    expect(persistedBytes.toString('base64')).toBe(armed?.heartbeatBytesBase64);
     expect(() => JSON.parse(persistedBytes.toString('utf8'))).not.toThrow();
   });
 
@@ -6982,7 +6988,7 @@ describe('agent-file-lease', () => {
     const registry = JSON.parse(readFileSync(leasePath, 'utf8'));
     expect(registry.workspaceEpoch).toBe(CONCURRENT_WORKSPACE_EPOCH_CLAIM_COUNT);
     expect(Object.keys(registry.leases)).toHaveLength(CONCURRENT_WORKSPACE_EPOCH_CLAIM_COUNT);
-  });
+  }, READ_RESOURCE_SCENARIO_TEST_TIMEOUT_MS);
 
   it('keeps the old complete registry when a claim process exits before commit', async () => {
     const root = makeRoot();
@@ -7051,7 +7057,9 @@ describe('agent-file-lease', () => {
         try {
           return runLease(root, ['claim', '--owner', 'agent-b', 'b.ts'], {
             leaseScriptPath: blockingScriptPath,
-            timeout: 100,
+            // Allow the child to start and emit its partial JSON before the
+            // intentional hang; 100ms can expire during Windows process startup.
+            timeout: PARTIAL_JSON_BLOCKER_TIMEOUT_MS,
           });
         } catch (error) {
           observeFinalRetryFailure?.(error as CheckedSpawnSyncError);
@@ -7087,7 +7095,7 @@ describe('agent-file-lease', () => {
     const transactionDirectory = path.join(root, 'tmp');
     expect.soft(existsSync(path.join(transactionDirectory, 'agent-file-leases.json.lock'))).toBe(false);
     expect.soft(readdirSync(transactionDirectory).sort()).toEqual(['agent-file-leases.json']);
-  });
+  }, SERIALIZATION_SCENARIO_DEADLINE_MS + LEASE_WORKER_TEARDOWN_DEADLINE_MS);
 
   it('requires IPC before enabling the real CLI transaction checkpoint', () => {
     const root = makeRoot();

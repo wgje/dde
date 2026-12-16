@@ -1,0 +1,316 @@
+{
+  "format": "NANOFLOW_SELECTED_RELEASE_V1",
+  "releaseId": "20261216-widget-summary-binding-finalize",
+  "targetProjectRef": "fkhihclpghmmtbbywvoj",
+  "sourceGitSha": "d2651474abb66eb20b3c06c89bb76f854d927256",
+  "reviewHeadGitSha": "78e9166894746619ed4548502533dd470af6bb8d",
+  "sourceGitShaPolicy": "Committed source revision containing the exact reviewed migration; later receipt or ledger-refresh commits must preserve this source binding.",
+  "productionProof": false,
+  "productionWrites": 0,
+  "baseLedger": {
+    "path": "scripts/migration-ledger-snapshot.json",
+    "snapshotFileSha256": "4C8F18BFA5ACDBB5C672D09292ED28DD38C7433A29F08A643B9862700788B71A",
+    "rowCount": 253,
+    "maxVersion": "20261213105529",
+    "canonicalRowsSha256": "BB58C7F64E2B2BD12DF7234FF5D987EF7960C66C8F55BA06D51EEE11A46D2788",
+    "ledgerContentMd5": "e6faeb4e757d2b54bf3c0fe52a7220d8",
+    "capturedAtUtc": "2026-12-16T10:12:12.571219+00:00",
+    "sourceGitSha": "78e9166894746619ed4548502533dd470af6bb8d"
+  },
+  "execution": {
+    "method": "selected-mcp-apply",
+    "broadDbPushAllowed": false,
+    "migrationRepairAllowed": false,
+    "requireFreshLedgerBeforeEachApply": true,
+    "requireReceiptAfterEachApply": true,
+    "recordReturnedIdentity": false,
+    "applyMigrationReturnsLedgerIdentity": false,
+    "applyMigrationObservedSuccessPayload": "{\"success\":true}",
+    "recordPostApplyLedgerIdentityByReadback": true,
+    "identityPolicy": "apply_migration accepts name/query but no version and has been observed returning only {\"success\":true}. Never equate the source filename version 20261216010000 with the server-assigned schema_migrations.version. Read the exact version back by migration name and verified statement digest after apply."
+  },
+  "migrations": [
+    {
+      "order": 1,
+      "version": "20261216010000",
+      "name": "widget_summary_binding_finalize",
+      "path": "supabase/migrations/20261216010000_widget_summary_binding_finalize.sql",
+      "sha256": "40B7A77E81713DE5B1D58F1A781182AF50F8A3EAA8CBE6F1081DE817B7FDF607",
+      "bytes": 4435,
+      "transaction": "explicit",
+      "category": "widget-summary-binding-finalize",
+      "versionBasis": "source filename version; not the server-assigned ledger version"
+    }
+  ],
+  "frozenArtifacts": {
+    "initSupabase": {
+      "path": "scripts/init-supabase.sql",
+      "sha256": "14CD519D76EEED2D66C0A7415D8953BD76D501312EC86CBFA2FD5CE28CEF701A",
+      "bytes": 1492629
+    },
+    "officialSqlTest": {
+      "path": "supabase/tests/database/widget-summary-binding-finalize.sql",
+      "sha256": "AF0DA2CE3AE5910699008CDE9E61084FEFBE685211D5F8CFE149F4F9654CB67D",
+      "bytes": 6871
+    },
+    "edgeWidgetSummary": {
+      "path": "supabase/functions/widget-summary/index.ts",
+      "sha256": "ADA942477C464FEA2432F5A12F1E15B203EDC787C775491D16B41216DAE30555"
+    },
+    "edgeWidgetBootstrapTicket": {
+      "path": "supabase/functions/widget-bootstrap-ticket/index.ts",
+      "sha256": "700253780B613D4CBCF2E96FD93B13947DB68DAE6E2E3238D7129D516596F9C8"
+    }
+  },
+  "preImage": {
+    "method": "read-only target-bound SQL immediately before apply",
+    "productionWrites": 0,
+    "assertionIds": [
+      "ledger-baseline",
+      "finalize-ledger-name-absent",
+      "finalize-rpc-absent",
+      "widget-device-identities",
+      "widget-instance-identities",
+      "pgrst-ddl-watch-ready"
+    ]
+  },
+  "preAssertions": [
+    {
+      "id": "ledger-baseline",
+      "query": "select count(*) as row_count, max(version) as max_version from supabase_migrations.schema_migrations",
+      "expect": {
+        "rowCount": 253,
+        "maxVersion": "20261213105529"
+      }
+    },
+    {
+      "id": "finalize-ledger-name-absent",
+      "query": "select count(*) from supabase_migrations.schema_migrations where name = 'widget_summary_binding_finalize'",
+      "expect": 0
+    },
+    {
+      "id": "finalize-rpc-absent",
+      "query": "select to_regprocedure('public.finalize_widget_summary_binding(uuid,uuid,text,text,text,text,boolean,integer,jsonb,uuid,text)') is null",
+      "expect": true
+    },
+    {
+      "id": "widget-device-identities",
+      "query": "select count(*) as rows, md5(coalesce(string_agg(id::text,',' order by id),'')) as id_digest from public.widget_devices",
+      "expect": "capture-and-compare-after"
+    },
+    {
+      "id": "widget-instance-identities",
+      "query": "select count(*) as rows, md5(coalesce(string_agg(id::text,',' order by id),'')) as id_digest from public.widget_instances",
+      "expect": "capture-and-compare-after"
+    },
+    {
+      "id": "pgrst-ddl-watch-ready",
+      "query": "select count(*) = 2 from pg_catalog.pg_event_trigger where evtname in ('pgrst_ddl_watch','pgrst_drop_watch') and evtenabled = 'O'",
+      "expect": true
+    }
+  ],
+  "postAssertions": [
+    {
+      "id": "ledger-added-one",
+      "query": "select count(*) from supabase_migrations.schema_migrations where name = 'widget_summary_binding_finalize' and version > '20261213105529' and cardinality(statements) = 1 and encode(sha256(convert_to(array_to_string(statements,E'\\n'),'UTF8')),'hex') = '40b7a77e81713de5b1d58f1a781182af50f8a3eaa8cbe6f1081de817b7fdf607'",
+      "expect": 1,
+      "note": "The server assigns version at apply time. Match by name, post-baseline version, statement cardinality and exact joined-LF source digest; then record the returned version from this readback."
+    },
+    {
+      "id": "finalize-rpc-present",
+      "query": "select to_regprocedure('public.finalize_widget_summary_binding(uuid,uuid,text,text,text,text,boolean,integer,jsonb,uuid,text)') is not null",
+      "expect": true
+    },
+    {
+      "id": "finalize-rpc-authority",
+      "query": "select p.prosecdef and p.proowner = 'postgres'::regrole and p.proconfig = array['search_path=\"\"']::text[] and pg_catalog.has_function_privilege('service_role', p.oid, 'EXECUTE') and not pg_catalog.has_function_privilege('anon', p.oid, 'EXECUTE') and not pg_catalog.has_function_privilege('authenticated', p.oid, 'EXECUTE') and not exists (select 1 from pg_catalog.aclexplode(coalesce(p.proacl, pg_catalog.acldefault('f', p.proowner))) as acl where acl.grantee not in (p.proowner, 'service_role'::regrole) or acl.grantee = 0) from pg_catalog.pg_proc p where p.oid = 'public.finalize_widget_summary_binding(uuid,uuid,text,text,text,text,boolean,integer,jsonb,uuid,text)'::regprocedure",
+      "expect": true
+    },
+    {
+      "id": "widget-device-identities-preserved",
+      "query": "select count(*) as rows, md5(coalesce(string_agg(id::text,',' order by id),'')) as id_digest from public.widget_devices",
+      "expect": "must-equal-pre-capture"
+    },
+    {
+      "id": "widget-instance-identities-preserved",
+      "query": "select count(*) as rows, md5(coalesce(string_agg(id::text,',' order by id),'')) as id_digest from public.widget_instances",
+      "expect": "must-equal-pre-capture"
+    },
+    {
+      "id": "pgrst-ddl-watch-still-enabled",
+      "query": "select count(*) = 2 from pg_catalog.pg_event_trigger where evtname in ('pgrst_ddl_watch','pgrst_drop_watch') and evtenabled = 'O'",
+      "expect": true
+    }
+  ],
+  "schemaCacheAcceptance": {
+    "sourceMigrationNotifyAdded": false,
+    "reason": "The current target has extensions.pgrst_ddl_watch and extensions.pgrst_drop_watch enabled. Supabase migrations use those event triggers to execute NOTIFY pgrst, 'reload schema' after CREATE/ALTER FUNCTION and COMMENT in the public schema. Preserve the frozen migration/init hashes instead of inserting a redundant NOTIFY line.",
+    "officialGuidance": "https://supabase.com/kb/troubleshooting/refresh-postgrest-schema",
+    "postApplySteps": [
+      "Wait for transaction commit and a bounded retry window; do not insert or edit schema_migrations manually.",
+      "Read back the exact server-assigned ledger identity by migration name and statement digest; do not assume the source filename version 20261216010000.",
+      "Read the PostgREST OpenAPI document or perform a service-role-only no-row RPC probe with all 11 named arguments set to null; absence of the RPC is PGRST202/404, while a cache-resolved call returns status device_mismatch and writes no rows.",
+      "If PGRST202 persists after the bounded wait, execute one controlled SQL statement NOTIFY pgrst, 'reload schema'; in the authorized database session and repeat the read-only probe.",
+      "Deploy widget-summary only after the schema-cache probe succeeds; retain the prior v20 version for rollback."
+    ]
+  },
+  "edge": {
+    "deployAfterSql": true,
+    "functions": [
+      {
+        "slug": "widget-summary",
+        "verifyJwt": false,
+        "source": "supabase/functions/widget-summary",
+        "deployedBeforeVersion": 20
+      }
+    ],
+    "companionAfterSql": [
+      {
+        "slug": "widget-bootstrap-ticket",
+        "verifyJwt": false,
+        "source": "supabase/functions/widget-bootstrap-ticket",
+        "deployedBeforeVersion": 1,
+        "independentOfNewRpc": true
+      }
+    ],
+    "rollback": "Restore widget-summary to the captured prior version (currently v20). Do not remove the additive SQL function while the new Edge revision is active.",
+    "deploymentOrder": [
+      "capture preimages and current Edge versions (widget-summary v20; widget-bootstrap-ticket v1)",
+      "apply 20261216010000_widget_summary_binding_finalize.sql via selected MCP apply_migration using its migration name",
+      "read back the server-assigned ledger identity by migration name and exact statement digest",
+      "update ledger snapshot and local source alias with the exact server version; remove finalize from pendingLocalMigrations",
+      "verify RPC presence/ACL, preserved widget identity digests, and PostgREST schema-cache visibility; use controlled NOTIFY only on observed PGRST202",
+      "deploy widget-summary and verify ACTIVE version/hash and a no-write/auth-boundary smoke",
+      "deploy independent widget-bootstrap-ticket companion and verify ACTIVE version/hash",
+      "run read-only authenticated widget acceptance and record exact server ledger version in the production receipt"
+    ]
+  },
+  "localEvidence": {
+    "databaseBehaviorRunner": {
+      "path": "C:/Users/MI/.codex/tools/run-db-behavior-verification-20261216/run-database-behavior-tests-20261215T170344Z-e8897af1.json",
+      "sha256": "D21C2C6D523A4A69494F4AD89FB7564A61E8E1A38482264DEE1232A86890ACA1",
+      "sourceHead": "084274288a33acb743c8a90fde3f9301bb763c56",
+      "initSha256": "14cd519d76eeed2d66c0a7415d8953bd76d501312ec86cbfa2fd5ce28cef701a",
+      "expectedInitSha256": "14cd519d76eeed2d66c0a7415d8953bd76d501312ec86cbfa2fd5ce28cef701a",
+      "status": "GREEN",
+      "summary": {
+        "total": 41,
+        "passed": 41,
+        "failed": 0,
+        "timedOut": 0,
+        "aborted": 0
+      },
+      "targetTestSha256": "af0da2ce3ae5910699008cde9e61084fefbe685211d5f8cfe149f4f9654cb67d",
+      "sandboxId": "93cf5657-de1a-4215-a1c0-ca0b46c71d2b",
+      "containerId": "be6fd2db89408e7a355b05f926012bac0d48aed83a19573d7e8abf7eb86d5cd2"
+    },
+    "twoSessionAudit": {
+      "path": "C:/Users/MI/.codex/tools/widget-summary-binding-finalize-audit-20261216/report.json",
+      "sha256": "28CECFD77BA54EF479EE9DA0F2AF18995D8F19C90B9F928EFFD9A44AF35FE8BC",
+      "status": "GREEN",
+      "verify": "OK",
+      "migrationSha256": "40b7a77e81713de5b1d58f1a781182af50f8a3eaa8cbe6f1081de817b7fdf607",
+      "testSha256": "af0da2ce3ae5910699008cde9e61084fefbe685211d5f8cfe149f4f9654cb67d",
+      "scenarios": [
+        "revoke",
+        "rotate",
+        "rebind",
+        "uninstall",
+        "expiry-after-lock-wait",
+        "finalizer-first-then-uninstall"
+      ],
+      "cleanup": "CLEANUP_REMAINING|0",
+      "sandboxId": "93cf5657-de1a-4215-a1c0-ca0b46c71d2b",
+      "containerId": "be6fd2db89408e7a355b05f926012bac0d48aed83a19573d7e8abf7eb86d5cd2"
+    },
+    "sourceBinding": {
+      "currentMigrationShaMatches": true,
+      "currentTestShaMatches": true,
+      "currentInitShaMatches": true,
+      "currentMigrationCommittedInSourceGitSha": true,
+      "historicalRunnerSourceHead": "084274288a33acb743c8a90fde3f9301bb763c56",
+      "currentReviewHead": "78e9166894746619ed4548502533dd470af6bb8d"
+    }
+  },
+  "historicalRedEvidence": {
+    "command": "npm run quality:guard:migration-dry-run",
+    "log": "tmp/integration-migration-release-gate-r1.log",
+    "sha256": "C2E8DF3E88E609D4B34CAF91C607C2E45190C4714D34F502DD1AAF3B34DDB9AE",
+    "finding": "migration-ledger-snapshot-stale",
+    "resolution": "Refreshed scripts/migration-ledger-snapshot.json from a direct live 253-row readback without falsifying capturedAt or marking the new migration applied."
+  },
+  "rollback": [
+    {
+      "scope": "sql",
+      "policy": "Any failure before COMMIT rolls back. After COMMIT use a reviewed forward correction that preserves widget device/instance identities and generation history. If the new Edge revision has not yet called the function, remove the additive function only through a separately reviewed post-commit rollback SQL and verify no dependent caller remains.",
+      "preCommitAction": "ROLLBACK on any error, timeout, ACL/catalog assertion mismatch, or unexpected widget identity digest."
+    },
+    {
+      "scope": "edge",
+      "policy": "Restore the previously captured widget-summary deployment (currently v20) and verify status, bundle hash, and a safe invalid-body/auth smoke. Keep the additive SQL function until rollback is complete."
+    },
+    {
+      "scope": "schema-cache",
+      "policy": "NOTIFY pgrst, 'reload schema' changes only PostgREST cache state, not rows or migration history. Re-run the no-row RPC probe after restoration if needed."
+    }
+  ],
+  "gates": {
+    "genericMigrationGuard": {
+      "command": "npm run quality:guard:migration-dry-run",
+      "exitCodeNonZeroExpected": true,
+      "allowedErrorPrefix": "migration-ledger-unapplied-local-version:",
+      "allowedHistoricalUnappliedErrors": 90,
+      "declaredPendingLocalMigrations": 1,
+      "unexpectedCurrentErrors": 0,
+      "unexplainedProductionRows": 0,
+      "staleSnapshot": false,
+      "freshnessOverrideAllowed": false,
+      "selectedMechanism": "Only the exact pair declared in pendingLocalMigrations (20261216010000:widget_summary_binding_finalize) is exempted from unapplied-local-version errors. The 90 historical sources remain RED and must not be hidden or bypassed with --now."
+    },
+    "requiredGreenLocalCommands": [
+      "npm run quality:guard:encoding",
+      "npm run test:prepare-env && npx vitest run --config vitest.config.mts src/tests/contracts/migration-selected-release-manifest.contract.spec.ts src/tests/contracts/migration-widget-summary-binding-release-manifest.contract.spec.ts src/tests/contracts/widget-backend.contract.spec.ts",
+      "npx eslint src/tests/contracts/migration-selected-release-manifest.contract.spec.ts src/tests/contracts/migration-widget-summary-binding-release-manifest.contract.spec.ts"
+    ]
+  },
+  "postApplyIdentityAndAlias": {
+    "applyMigrationObservedResponse": {
+      "content": [
+        {
+          "type": "text",
+          "text": "{\"success\":true}"
+        }
+      ],
+      "returnsLedgerVersion": false,
+      "evidence": [
+        "D:/Tools/artemis-local/selected-mcp-release-20261213/apply-1-attachment_restore_hold_release.json",
+        "D:/Tools/artemis-local/selected-mcp-release-20261213/post-apply-ledger-1.json",
+        "D:/Tools/artemis-local/selected-mcp-release-20261213/apply-5-widget_bootstrap_tickets.json",
+        "D:/Tools/artemis-local/selected-mcp-release-20261213/post-apply-ledger-5.json"
+      ],
+      "note": "On 2026-12-13, apply_migration returned only success while the immediately following name-based execute_sql readback returned server versions 20261213105334..20261213105529. Record identity from that readback, never from the source filename."
+    },
+    "readbackQuery": "select version, name, cardinality(statements) as statement_count, md5(statements::text) as statement_md5, encode(sha256(convert_to(array_to_string(statements,E'\\n'),'UTF8')),'hex') as joined_lf_sha256, encode(sha256(convert_to(statements::text,'UTF8')),'hex') as statements_pg_array_sha256 from supabase_migrations.schema_migrations where name = 'widget_summary_binding_finalize' order by version",
+    "readbackExpectation": {
+      "rowCount": 1,
+      "name": "widget_summary_binding_finalize",
+      "versionPattern": "^[0-9]{14}$",
+      "versionGreaterThan": "20261213105529",
+      "statementCount": 1,
+      "joinedLfSha256": "40b7a77e81713de5b1d58f1a781182af50f8a3eaa8cbe6f1081de817b7fdf607"
+    },
+    "recordAfterReadback": {
+      "exactIdentityFields": [
+        "version",
+        "name",
+        "statement_count",
+        "statement_md5",
+        "joined_lf_sha256",
+        "statements_pg_array_sha256"
+      ],
+      "snapshotUpdate": "Append the exact readback row and digests to scripts/migration-ledger-snapshot.json and recompute rowCount, canonicalRowsSha256, ledgerContentMd5 and capturedAtUtc from a fresh live readback. Keep the pre-apply 253-row snapshot as previousSnapshot.",
+      "aliasUpdate": "Add a local source alias from 20261216010000:widget_summary_binding_finalize to the exact server-assigned version and name with sourceApplied=false, then remove finalize from pendingLocalMigrations. Never add a source-version ledger row or rewrite schema_migrations.",
+      "sourceVersionMustNotBeAssumedAsServerVersion": "20261216010000"
+    }
+  }
+}

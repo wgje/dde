@@ -69,6 +69,67 @@ describe('legacy review evidence preservation', () => {
     } finally { localStorage.setItem = original; }
   });
 
+  it('refuses a digest for evidence a JSON mirror would silently rewrite', () => {
+    const accessDigest = () => h.service as unknown as {
+      computeLegacyReviewDigest(record: LegacyRetryReviewItem): string;
+    };
+    const record = (data: unknown): LegacyRetryReviewItem => ({
+      item: {
+        id: 'evidence-map',
+        operationId: crypto.randomUUID(),
+        type: 'task',
+        operation: 'upsert',
+        data: data as RetryQueueItem['data'],
+        sourceUserId: 'test-user',
+        projectId: 'project-a',
+        retryCount: 0,
+        createdAt: 1,
+      },
+      reason: 'legacy',
+      quarantinedAt: '2026-12-15T00:00:00.000Z',
+      ownerUserId: 'test-user',
+    });
+
+    expect(accessDigest().computeLegacyReviewDigest(record({ id: 't1', title: 'plain' }))).toMatch(/^sha256:/);
+    // Map/Set/Date payloads collapse to "{}" in JSON: no digest may authorize archive.
+    expect(accessDigest().computeLegacyReviewDigest(record({ id: 't1', meta: new Map([['a', 1]]) }))).toBe('');
+    expect(accessDigest().computeLegacyReviewDigest(record({ id: 't1', meta: new Set(['a']) }))).toBe('');
+    expect(accessDigest().computeLegacyReviewDigest(record({ id: 't1', createdAt: new Date(0) }))).toBe('');
+  });
+
+  it('silent storage loss after the write is not reported as a successful quarantine', () => {
+    const a = item('silent-loss');
+    const key = 'nanoflow.retry-queue.legacy-review.test-user';
+    const originalSet = localStorage.setItem.bind(localStorage);
+    // The write is accepted by the API but never lands: quota eviction or a storage
+    // shim that drops the value must not authorize dropping the active queue row.
+    localStorage.setItem = () => undefined;
+    try {
+      expect(access().quarantineLegacyRetryItem(a, 'legacy')).toBe(false);
+      expect(localStorage.getItem(key)).toBeNull();
+    } finally {
+      localStorage.setItem = originalSet;
+    }
+  });
+
+  it('a readback that cannot see the written evidence keeps the quarantine unconfirmed', () => {
+    const a = item('overwritten');
+    const originalGet = localStorage.getItem.bind(localStorage);
+    const originalSet = localStorage.setItem.bind(localStorage);
+    let overwritten = false;
+    localStorage.setItem = (key: string, value: string) => {
+      originalSet(key, value);
+      overwritten = true;
+    };
+    localStorage.getItem = (key: string) => (overwritten ? JSON.stringify([]) : originalGet(key));
+    try {
+      expect(access().quarantineLegacyRetryItem(a, 'legacy')).toBe(false);
+    } finally {
+      localStorage.setItem = originalSet;
+      localStorage.getItem = originalGet;
+    }
+  });
+
   it('identical evidence retries Black Box local conflict repair after the first repair failed', async () => {
     const a = item('blackbox-repair');
     a.type = 'blackbox';

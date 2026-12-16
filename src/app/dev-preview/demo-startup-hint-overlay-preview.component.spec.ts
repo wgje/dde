@@ -5,6 +5,9 @@ import { DemoStartupHintOverlayPreviewComponent } from './demo-startup-hint-over
 import { DemoPreviewPageComponent } from './demo-preview-page.component';
 import { WorkspaceStartupHintOverlaysComponent } from '../core/shell/workspace-startup-hint-overlays.component';
 import { GateOverlayComponent } from '../features/focus/components/gate/gate-overlay.component';
+import { AuthService } from '../../services/auth.service';
+import { ModalService } from '../../services/modal.service';
+import { DynamicModalService } from '../../services/dynamic-modal.service';
 
 describe('DemoStartupHintOverlayPreviewComponent', () => {
   afterEach(() => TestBed.resetTestingModule());
@@ -202,4 +205,23 @@ describe('DemoStartupHintOverlayPreviewComponent', () => {
     expect(host.querySelector('[data-testid="toast-stack"]')).not.toBeNull();
     expect(host.querySelector('[data-testid="startup-hint-preview-result"]')?.textContent).toContain('已点击立即刷新');
   });
+
+  it.each(['gate-callback-layer-before', 'gate-callback-layer-result', 'gate-toast-update-before', 'gate-toast-update-result'])(
+    'keeps Gate fixture %s on memory auth providers with a single login entry',
+    async state => {
+      const fixture = await create(state);
+      const host = fixture.nativeElement as HTMLElement;
+      const auth = fixture.debugElement.injector.get(AuthService) as { isPreviewAuthStub?: boolean };
+      const modal = fixture.debugElement.injector.get(ModalService) as { isPreviewModalStub?: boolean };
+      const dynamicModal = fixture.debugElement.injector.get(DynamicModalService) as { isPreviewDynamicStub?: boolean };
+
+      expect(auth.isPreviewAuthStub).toBe(true);
+      expect(modal.isPreviewModalStub).toBe(true);
+      expect(dynamicModal.isPreviewDynamicStub).toBe(true);
+      expect(host.querySelector('[data-testid="gate-overlay"]')).not.toBeNull();
+      expect(host.querySelectorAll('[data-testid="gate-login-entry"]').length).toBe(0);
+      expect((modal as { shows?: number }).shows ?? 0).toBe(0);
+    },
+  );
+
 });

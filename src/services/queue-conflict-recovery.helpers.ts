@@ -3,12 +3,19 @@ import type { DeadLetterItem, RetryQueueSupersessionReservation, TaskPayload } f
 import { canonicalizePersistedValue, buildActionQueuePayloadSignature } from './action-queue-identity.helpers';
 import {
   readTaskReplayIdentityConflictEvidence,
-  TASK_REPLAY_IDENTITY_CONFLICT_CODE,
   type TaskReplayIdentityConflictAttemptEvidence,
 } from './action-queue-task-conflict-evidence.helpers';
 import { isSyncOperationId } from '../utils/sync-operation-id';
+import {
+  isPreservedRemoteFocusConflict,
+  isTaskReplayIdentityConflictDeadLetter,
+} from './action-queue-dead-letter-counts.helpers';
 
 export { type TaskReplayIdentityConflictAttemptEvidence } from './action-queue-task-conflict-evidence.helpers';
+export {
+  isPreservedRemoteFocusConflict,
+  isTaskReplayIdentityConflictDeadLetter,
+} from './action-queue-dead-letter-counts.helpers';
 
 export type TaskReplayIdentityConflictDecision =
   | 'keep-retry-candidate-preserve-action'
@@ -91,23 +98,6 @@ function nonEmptyString(value: unknown): value is string {
 
 function validTimestamp(value: unknown): value is string {
   return typeof value === 'string' && Number.isFinite(Date.parse(value));
-}
-
-export function isPreservedRemoteFocusConflict(item: DeadLetterItem): boolean {
-  return item.action.entityType === 'focus-session'
-    && (item.reason === 'remote-newer'
-      || item.action.lastError?.includes('远端专注会话已更新，本地变更已保留等待处理') === true);
-}
-
-export function isTaskReplayIdentityConflictDeadLetter(item: DeadLetterItem): boolean {
-  if (item.action.entityType !== 'task'
-    || (item.action.type !== 'create' && item.action.type !== 'update')) return false;
-  const reason = typeof item.reason === 'string' ? item.reason : '';
-  const lastError = typeof item.action.lastError === 'string' ? item.action.lastError : '';
-  return reason === 'operation_id_payload_mismatch'
-    || reason.includes(TASK_REPLAY_IDENTITY_CONFLICT_CODE)
-    || lastError.includes(TASK_REPLAY_IDENTITY_CONFLICT_CODE)
-    || lastError.includes('任务回放身份冲突');
 }
 
 export function requiresExplicitConflictRecovery(item: DeadLetterItem): boolean {
@@ -472,4 +462,3 @@ export function taskReplayCandidatePayloadSignature(
     writeIntent: candidate['writeIntent'] as TaskPayload['writeIntent'],
   });
 }
-

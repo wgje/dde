@@ -374,3 +374,307 @@ function stableStringify(value: unknown): string {
 function formatRestoreError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
+
+export const RETRY_QUEUE_DUAL_SOURCE_RAW_SNAPSHOT_SCHEMA_VERSION = 1 as const;
+export const RETRY_QUEUE_DUAL_SOURCE_RAW_LIMITS = Object.freeze({
+  maxSourceBytes: 4 * 1024 * 1024,
+  maxItemsPerSource: 2_000,
+} as const);
+const RETRY_QUEUE_DUAL_SOURCE_SNAPSHOT_IO_TIMEOUT_MS = 10_000;
+
+export type RetryQueueDualSourceRawSourceStatus = 'captured' | 'missing' | 'unavailable' | 'too-large';
+export type RetryQueueDualSourceRawSnapshotErrorCode =
+  | 'indexeddb-discovery-failed'
+  | 'indexeddb-open-failed'
+  | 'indexeddb-store-missing'
+  | 'indexeddb-count-invalid'
+  | 'indexeddb-rows-invalid'
+  | 'indexeddb-read-failed'
+  | 'local-storage-read-failed';
+
+export class RetryQueueDualSourceRawSnapshotError extends Error {
+  constructor(readonly code: RetryQueueDualSourceRawSnapshotErrorCode) {
+    super(`RetryQueue dual-source raw snapshot rejected: ${code}`);
+    this.name = 'RetryQueueDualSourceRawSnapshotError';
+  }
+}
+
+export interface RetryQueueDualSourceRawSnapshot {
+  schemaVersion: typeof RETRY_QUEUE_DUAL_SOURCE_RAW_SNAPSHOT_SCHEMA_VERSION;
+  indexedDb: {
+    status: RetryQueueDualSourceRawSourceStatus;
+    rows: unknown[];
+  };
+  localStorage: {
+    status: RetryQueueDualSourceRawSourceStatus;
+    rawValue: string | null;
+  };
+}
+
+/**
+ * Read-only, owner-independent capture of both RetryQueue persistence surfaces.
+ * It never creates or upgrades the live RetryQueue database and never merges sources.
+ */
+export async function readRetryQueueDualSourceRawSnapshot(): Promise<RetryQueueDualSourceRawSnapshot> {
+  const [indexedDb, localStorageSnapshot] = await Promise.all([
+    readRetryQueueDualSourceIndexedDbSnapshot(),
+    readRetryQueueDualSourceLocalStorageSnapshot(),
+  ]);
+  return {
+    schemaVersion: RETRY_QUEUE_DUAL_SOURCE_RAW_SNAPSHOT_SCHEMA_VERSION,
+    indexedDb,
+    localStorage: localStorageSnapshot,
+  };
+}
+
+export function boundedRetryQueueDualSourceUtf8ByteLength(
+  value: string,
+  maxBytes: number,
+): number | null {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) return null;
+  let bytes = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        index += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+    if (bytes > maxBytes) return null;
+  }
+  return bytes;
+}
+
+async function readRetryQueueDualSourceIndexedDbSnapshot(): Promise<
+  RetryQueueDualSourceRawSnapshot['indexedDb']
+> {
+  if (typeof indexedDB === 'undefined') return { status: 'unavailable', rows: [] };
+  const opened = await openExistingRetryQueueSnapshotDatabase();
+  if (opened.state === 'missing') return { status: 'missing', rows: [] };
+
+  const db = opened.db;
+  try {
+    if (!db.objectStoreNames.contains(RETRY_QUEUE_STORE_NAME)) {
+      throw new RetryQueueDualSourceRawSnapshotError('indexeddb-store-missing');
+    }
+    return await readRetryQueueSnapshotRows(db);
+  } catch (error) {
+    if (error instanceof RetryQueueDualSourceRawSnapshotError) throw error;
+    throw new RetryQueueDualSourceRawSnapshotError('indexeddb-read-failed');
+  } finally {
+    db.close();
+  }
+}
+
+function readRetryQueueDualSourceLocalStorageSnapshot(): RetryQueueDualSourceRawSnapshot['localStorage'] {
+  if (typeof localStorage === 'undefined') return { status: 'unavailable', rawValue: null };
+  let rawValue: string | null;
+  try {
+    rawValue = localStorage.getItem(RETRY_QUEUE_LOCAL_STORAGE_KEY);
+  } catch {
+    throw new RetryQueueDualSourceRawSnapshotError('local-storage-read-failed');
+  }
+  if (rawValue === null) return { status: 'missing', rawValue: null };
+  if (boundedRetryQueueDualSourceUtf8ByteLength(
+    rawValue,
+    RETRY_QUEUE_DUAL_SOURCE_RAW_LIMITS.maxSourceBytes,
+  ) === null) {
+    return { status: 'too-large', rawValue: null };
+  }
+  return { status: 'captured', rawValue };
+}
+
+type SnapshotDatabaseOpenResult = { state: 'opened'; db: IDBDatabase } | { state: 'missing' };
+
+async function openExistingRetryQueueSnapshotDatabase(): Promise<SnapshotDatabaseOpenResult> {
+  const databases = (indexedDB as IDBFactory & {
+    databases?: () => Promise<Array<{ name?: string }>>;
+  }).databases;
+  if (typeof databases === 'function') {
+    let names: Array<{ name?: string }> | null;
+    try {
+      names = await withSnapshotTimeout(databases.call(indexedDB));
+    } catch {
+      throw new RetryQueueDualSourceRawSnapshotError('indexeddb-discovery-failed');
+    }
+    if (names === null) throw new RetryQueueDualSourceRawSnapshotError('indexeddb-discovery-failed');
+    if (!names.some(database => database.name === RETRY_QUEUE_DB_NAME)) return { state: 'missing' };
+  }
+  return openRetryQueueSnapshotWithoutCreate();
+}
+
+function openRetryQueueSnapshotWithoutCreate(): Promise<SnapshotDatabaseOpenResult> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let intentionalAbort = false;
+    const finish = (result: SnapshotDatabaseOpenResult | null, error?: unknown): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (result) resolve(result);
+      else reject(error instanceof Error
+        ? error
+        : new RetryQueueDualSourceRawSnapshotError('indexeddb-open-failed'));
+    };
+    const timer = setTimeout(
+      () => finish(null, new RetryQueueDualSourceRawSnapshotError('indexeddb-open-failed')),
+      RETRY_QUEUE_DUAL_SOURCE_SNAPSHOT_IO_TIMEOUT_MS,
+    );
+    let request: IDBOpenDBRequest;
+    try {
+      request = indexedDB.open(RETRY_QUEUE_DB_NAME);
+    } catch {
+      finish(null, new RetryQueueDualSourceRawSnapshotError('indexeddb-open-failed'));
+      return;
+    }
+    request.onupgradeneeded = () => {
+      intentionalAbort = true;
+      try {
+        request.transaction?.abort();
+      } catch {
+        intentionalAbort = false;
+      }
+    };
+    request.onsuccess = () => {
+      if (settled) {
+        request.result.close();
+        return;
+      }
+      finish({ state: 'opened', db: request.result });
+    };
+    request.onerror = () => {
+      if (intentionalAbort && request.error?.name === 'AbortError') {
+        finish({ state: 'missing' });
+        return;
+      }
+      finish(null, new RetryQueueDualSourceRawSnapshotError('indexeddb-open-failed'));
+    };
+    request.onblocked = () => finish(null, new RetryQueueDualSourceRawSnapshotError('indexeddb-open-failed'));
+  });
+}
+
+function readRetryQueueSnapshotRows(
+  db: IDBDatabase,
+): Promise<RetryQueueDualSourceRawSnapshot['indexedDb']> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let rows: unknown[] = [];
+    let tooLarge = false;
+    let transaction: IDBTransaction | null = null;
+    const settle = (
+      result: RetryQueueDualSourceRawSnapshot['indexedDb'] | null,
+      error?: unknown,
+    ): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      if (result) resolve(result);
+      else reject(error instanceof Error
+        ? error
+        : new RetryQueueDualSourceRawSnapshotError('indexeddb-read-failed'));
+    };
+    const fail = (code: RetryQueueDualSourceRawSnapshotErrorCode): void => {
+      settle(null, new RetryQueueDualSourceRawSnapshotError(code));
+      if (transaction) {
+        try { transaction.abort(); } catch { /* already aborted */ }
+      }
+    };
+    const failSynchronously = (code: RetryQueueDualSourceRawSnapshotErrorCode): void => {
+      const error = new RetryQueueDualSourceRawSnapshotError(code);
+      setTimeout(() => settle(null, error), 0);
+      if (transaction) {
+        try { transaction.abort(); } catch { /* already aborted */ }
+      }
+    };
+    const timeout = setTimeout(
+      () => fail('indexeddb-read-failed'),
+      RETRY_QUEUE_DUAL_SOURCE_SNAPSHOT_IO_TIMEOUT_MS,
+    );
+    try {
+      transaction = db.transaction(RETRY_QUEUE_STORE_NAME, 'readonly');
+    } catch {
+      failSynchronously('indexeddb-read-failed');
+      return;
+    }
+    let store: IDBObjectStore;
+    try {
+      store = transaction.objectStore(RETRY_QUEUE_STORE_NAME);
+    } catch {
+      failSynchronously('indexeddb-read-failed');
+      return;
+    }
+    let countRequest: IDBRequest<number>;
+    try {
+      countRequest = store.count();
+    } catch {
+      failSynchronously('indexeddb-read-failed');
+      return;
+    }
+    if (!countRequest || typeof countRequest !== 'object') {
+      fail('indexeddb-read-failed');
+      return;
+    }
+    countRequest.onerror = () => fail('indexeddb-read-failed');
+    countRequest.onsuccess = () => {
+      const count = countRequest.result;
+      if (!Number.isSafeInteger(count) || count < 0) {
+        fail('indexeddb-count-invalid');
+        return;
+      }
+      if (count > RETRY_QUEUE_DUAL_SOURCE_RAW_LIMITS.maxItemsPerSource) {
+        tooLarge = true;
+        return;
+      }
+      let readRequest: IDBRequest<unknown[]>;
+      try {
+        readRequest = store.getAll();
+      } catch {
+        fail('indexeddb-read-failed');
+        return;
+      }
+      if (!readRequest || typeof readRequest !== 'object') {
+        fail('indexeddb-read-failed');
+        return;
+      }
+      readRequest.onerror = () => fail('indexeddb-read-failed');
+      readRequest.onsuccess = () => {
+        if (!Array.isArray(readRequest.result)) {
+          fail('indexeddb-rows-invalid');
+          return;
+        }
+        rows = readRequest.result;
+      };
+    };
+    transaction.oncomplete = () => settle({
+      status: tooLarge ? 'too-large' : 'captured',
+      rows: tooLarge ? [] : rows,
+    });
+    transaction.onabort = transaction.onerror = () => fail('indexeddb-read-failed');
+  });
+}
+function withSnapshotTimeout<T>(promise: Promise<T>): Promise<T | null> {
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = (value: T | null): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(
+      () => finish(null),
+      RETRY_QUEUE_DUAL_SOURCE_SNAPSHOT_IO_TIMEOUT_MS,
+    );
+    promise.then(value => finish(value), () => finish(null));
+  });
+}

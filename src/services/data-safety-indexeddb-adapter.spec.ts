@@ -22,6 +22,7 @@ import {
 import { createDerivedSyncOperationId } from '../utils/sync-operation-id';
 import { createOfflineSyncCommand } from './sync/offline-sync-command-envelope';
 import { createOfflineCommandStore } from './sync/offline-command-store';
+import { OfflineSyncCommandCoordinator } from './sync/offline-sync-command-coordinator';
 import { registerDataSafetyMalformedRestoreSpecs } from './data-safety-indexeddb-adapter-malformed-restore.spec-helpers';
 import { registerDataSafetyRestoreRollbackSpecs } from './data-safety-indexeddb-adapter-restore-rollback.spec-helpers';
 import { registerDataSafetyRestoreMarkerRaceSpecs } from './data-safety-indexeddb-adapter-marker-race.spec-helpers';
@@ -326,41 +327,27 @@ describe('data-safety IndexedDB adapter', () => {
       operationId: 'offline-op-user-2',
       nowMs: Date.parse('2026-06-16T00:01:00.000Z'),
     });
-    const writeCommand = async (ownerUserId: string, envelope: typeof command): Promise<void> => {
-      await store.commitLocalChange({
-        ownerUserId,
-        projection: {
-          ownerUserId,
-          entityType: 'task',
-          entityId: envelope.entityId,
-          value: envelope.normalizedResultPatch,
-          version: 1,
-          updatedAt: envelope.createdAtIso,
-        },
-        command: {
-          ownerUserId,
-          operationId: envelope.operationId,
-          entityType: 'task',
-          entityId: envelope.entityId,
-          command: envelope,
-          status: 'pending',
-          createdAt: envelope.createdAtIso,
-          updatedAt: envelope.createdAtIso,
-        },
-        audit: {
-          ownerUserId,
-          operationId: envelope.operationId,
-          entityType: 'task',
-          entityId: envelope.entityId,
-          operation: envelope.command,
-          localTimestamp: envelope.createdAtIso,
-          queueResult: 'pending',
-        },
-      });
-    };
-    await writeCommand('user-1', command);
-    await writeCommand('user-2', foreignCommand);
     await putStoreValue(db, DB_CONFIG.stores.projects, project);
+    await putStoreValue(db, DB_CONFIG.stores.tasks, {
+      ...task,
+      id: 'task-offline',
+      title: 'Authoritative task title',
+      content: 'authoritative baseline',
+      updatedAt: '2026-06-15T00:00:00.000Z',
+    });
+    const coordinator = new OfflineSyncCommandCoordinator({ store });
+    const writeCommand = async (envelope: typeof command): Promise<void> => {
+      const result = await coordinator.commitEnvelope(
+        envelope,
+        envelope.normalizedResultPatch,
+        undefined,
+        envelope.createdAtIso,
+      );
+      expect(result.reconcile.applied).toBe(true);
+      expect(result.command).toEqual(envelope);
+    };
+    await writeCommand(command);
+    await writeCommand(foreignCommand);
 
     const pkg = await exportDataSafetyPackageFromIndexedDb(db, {
       exportedAt: '2026-06-16T00:02:00.000Z',
@@ -370,18 +357,36 @@ describe('data-safety IndexedDB adapter', () => {
     const exportedStore = (pkg.localData.meta as Record<string, unknown> | null)?.['offlineCommandStore'] as {
       ownerUserId: string;
       commands: Array<{ operationId: string; ownerUserId: string }>;
-      projections: Array<{ entityId: string; ownerUserId: string }>;
+      projections: Array<{ entityId: string; ownerUserId: string; value?: unknown }>;
       audits: Array<{ operationId: string; ownerUserId: string }>;
     };
     expect(exportedStore).toMatchObject({
       ownerUserId: 'user-1',
       commands: [{ operationId: 'offline-op-user-1', ownerUserId: 'user-1' }],
-      projections: [{ entityId: 'task-offline', ownerUserId: 'user-1' }],
+      projections: [{
+        entityId: 'task-offline',
+        ownerUserId: 'user-1',
+        value: {
+          fields: expect.objectContaining({ content: 'offline edit' }),
+          fieldVersions: expect.objectContaining({ content: expect.any(Object) }),
+        },
+      }],
       audits: [{ operationId: 'offline-op-user-1', ownerUserId: 'user-1' }],
     });
-    expect(pkg.localData.tasks).toEqual([expect.objectContaining({ id: 'task-offline', content: 'offline edit' })]);
-    expect(pkg.localState.retryQueue).toEqual([expect.objectContaining({ operationId: 'offline-op-user-1', sourceUserId: 'user-1' })]);
-    expect(pkg.replayPlan.summary.retryQueue).toBe(1);
+    expect(pkg.localData.tasks).toEqual([
+      expect.objectContaining({
+        id: 'task-offline',
+        projectId: 'project-1',
+        title: 'Authoritative task title',
+        content: 'offline edit',
+        updatedAt: command.createdAtIso,
+      }),
+    ]);
+    expect(pkg.localState.retryQueue).toEqual([]);
+    expect(pkg.syncSnapshot.syncState.pendingCount).toBe(1);
+    expect(pkg.syncSnapshot.queueCounts.retryQueue).toBe(pkg.localState.retryQueue.length);
+    expect(pkg.syncSnapshot.queueCounts.retryQueue).toBe(0);
+    expect(pkg.replayPlan.summary.retryQueue).toBe(0);
 
     const restore = await restoreDataSafetyPackageToIndexedDb(db, pkg);
     expect(restore.success).toBe(true);

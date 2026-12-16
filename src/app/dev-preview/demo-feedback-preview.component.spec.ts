@@ -1,3 +1,4 @@
+import type {DeadLetterItem} from '../../services/action-queue.types';
 import {By} from '@angular/platform-browser';
 import {TestBed} from '@angular/core/testing';
 import {afterEach,describe,expect,it,vi} from 'vitest';
@@ -60,7 +61,32 @@ describe('real feedback safe fixtures',()=>{
  it('real toast action changes virtual result and dismisses',async()=>{const f=await render('toast');const button=Array.from(f.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>).find(b=>b.textContent?.includes('查看结果'));expect(button).toBeTruthy();button!.click();await f.whenStable();f.detectChanges();expect(f.componentInstance.memory.messages()).toHaveLength(0);expect(f.componentInstance.memory.result()).toContain('虚拟结果');f.destroy();});
  it('sync failed-row action passes complete selected evidence to the real component',async()=>{const f=await render('sync-failures');const component=f.debugElement.query(By.directive(SyncStatusComponent)).componentInstance as SyncStatusComponent;expect(component.showDeadLetters()).toBe(true);f.detectChanges();const selected=f.componentInstance.memory.deadLetterQueue()[0];const dismiss=vi.spyOn(f.componentInstance.memory,'dismissDeadLetter');const button=Array.from(f.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>).find(b=>b.textContent?.trim()==='忽略'||b.title==='忽略'||b.title==='放弃');expect(button).toBeTruthy();button!.click();await f.whenStable();f.detectChanges();expect(dismiss).toHaveBeenCalledWith(selected.action.id,selected);expect(f.componentInstance.memory.deadLetterSize()).toBe(0);f.destroy();});
  it('sync panel result state shows the handoff outcome without executing a queue',async()=>{const f=await render('sync-panel-result');const processQueue=vi.spyOn(f.componentInstance.memory,'processQueue');expect(f.nativeElement.textContent).toContain('同步结果面板入口（演示），未执行队列');expect(processQueue).not.toHaveBeenCalled();f.destroy();});
+ it('ready sync-failures fixture excludes focus and task replay conflicts from 7 actionable failures',async()=>{
+  const f=await render('sync-failures');
+  const sync=f.debugElement.query(By.directive(SyncStatusComponent)).componentInstance as SyncStatusComponent;
+  const memory=f.componentInstance.memory;const base=memory.deadLetterQueue()[0];
+  const preserved: DeadLetterItem={...base,reason:'remote-newer',action:{...base.action,entityType:'focus-session',lastError:undefined}};
+  const taskReplay: DeadLetterItem={...base,reason:'operation_id_payload_mismatch',action:{...base.action,entityType:'task',id:'preview-task-replay',operationId:'preview-task-replay-operation',entityId:'preview-task-replay-entity',lastError:'SYNC_TASK_REPLAY_IDENTITY_CONFLICT | isolated'}};
+  const ordinary: DeadLetterItem[]=Array.from({length:7},(_,i): DeadLetterItem=>({...base,action:{...base.action,id:`preview-ordinary-${i}`,operationId:`preview-operation-${i}`,entityId:`preview-entity-${i}`}}));
+  memory.deadLetterQueue.set([preserved,taskReplay,...ordinary]);memory.deadLetterSize.set(9);sync.showDeadLetters.set(true);f.detectChanges();
+  const text=f.nativeElement.textContent as string;
+  expect(sync.deadLetterCounts()).toEqual({total:9,preservedRemoteFocusConflicts:1,actionableFailures:7});
+  expect(sync.preservedRemoteFocusConflictCount()).toBe(1);
+  expect(sync.detailedStatus()).toBe('7 个操作失败');expect(text).toContain('7 个失败操作');expect(text).not.toContain('8 个失败操作');
+  memory.legacyReviewCount.set(2);f.detectChanges();expect(f.nativeElement.textContent).toContain('2 个旧版离线同步项待核对');f.destroy();
+ });
  it('sync result state mounts without performing an action',async()=>{const f=await render('sync-cleared');expect(f.componentInstance.memory.deadLetterSize()).toBe(0);expect(f.debugElement.query(By.directive(SyncStatusComponent))).toBeTruthy();f.destroy();});
+ it('retry-queue inspect before/result fixtures export only on click and never on result open',async()=>{
+  const createObjectURL=vi.fn((_blob:Blob)=>'blob:retry-raw');const click=vi.spyOn(HTMLAnchorElement.prototype,'click').mockImplementation(()=>undefined);const network=vi.spyOn(globalThis,'fetch');vi.stubGlobal('URL',{createObjectURL,revokeObjectURL:vi.fn()});
+  try{
+   const before=await render('sync-raw-inspect');expect(before.componentInstance.memory.deadLetterSize()).toBe(1);expect(before.componentInstance.memory.result()).toBe('');expect(createObjectURL).not.toHaveBeenCalled();expect(click).not.toHaveBeenCalled();
+   const button=Array.from(before.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>).find(item=>item.textContent?.includes('完整恢复包'));expect(button).toBeTruthy();button!.click();await before.whenStable();await Promise.resolve();before.detectChanges();
+   expect(click).toHaveBeenCalledOnce();expect(createObjectURL).toHaveBeenCalledOnce();expect(before.componentInstance.memory.result()).toContain('原始证据已导出（读取不完整）');expect(before.componentInstance.memory.result()).toContain('仅供检查，不能直接恢复');
+   const downloaded=createObjectURL.mock.calls[0]?.[0] as Blob;expect(await downloaded.text()).toContain('"restorable": false');expect(network).not.toHaveBeenCalled();before.destroy();
+   createObjectURL.mockClear();click.mockClear();TestBed.resetTestingModule();
+   const result=await render('sync-raw-inspect-result');expect(result.componentInstance.memory.result()).toContain('原始证据已导出（读取不完整）');expect(result.nativeElement.textContent).toContain('仅供检查，不能直接恢复');expect(createObjectURL).not.toHaveBeenCalled();expect(click).not.toHaveBeenCalled();expect(network).not.toHaveBeenCalled();result.destroy();
+  }finally{click.mockRestore();vi.unstubAllGlobals();}
+ });
 
 });
 describe('update feedback deferral preview',()=>{

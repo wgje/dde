@@ -86,6 +86,7 @@ internal class NanoflowWidgetAuthoritativeStatePreferences(
     NanoflowWidgetFocusHintPreferences.remove(prefs, id)
     prefs.remove(pendingFocusMutationActionKey(id))
     prefs.remove(pendingFocusMutationIssuedAtKey(id))
+    prefs.remove(ownerRecoveryStatusKey(id))
     prefs.remove(stringPreferencesKey("instance.bootstrapNonce.$id"))
     prefs.remove(longPreferencesKey("instance.bootstrapIssuedAt.$id"))
     prefs.remove(stringPreferencesKey("instance.bootstrapPushToken.$id"))
@@ -194,10 +195,9 @@ class NanoflowWidgetRefreshWorker(
           afterApply = { NanoflowWidgetReceiver.notifyActionListsDataChanged(appWidgetManager, ticket.appWidgetId) },
         )
         if (applied) {
+          val telemetryState = try { repository.readRefreshTelemetryState(ticket.appWidgetId) } catch (cancelled: CancellationException) { throw cancelled } catch (_: Throwable) { NanoflowWidgetRefreshTelemetryState("unknown", "UNKNOWN") }
           NanoflowWidgetTargetedRefresh.recordTargetSettlement(applicationContext, inputData, ticket)
-          ticket.commitIfCurrent {
-            NanoflowWidgetTelemetry.info("widget_refresh_succeeded", mapOf("reason" to reason, "appWidgetId" to ticket.appWidgetId))
-          }
+          ticket.commitIfCurrent { NanoflowWidgetTelemetry.info(if (ticket.retryRequired) "widget_refresh_retry_required" else "widget_refresh_succeeded", mapOf("reason" to reason, "appWidgetId" to ticket.appWidgetId, "bindingState" to telemetryState.bindingState, "summaryCode" to telemetryState.summaryCode)) }
         }
         applied
       },

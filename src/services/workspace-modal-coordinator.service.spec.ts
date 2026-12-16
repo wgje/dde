@@ -1,8 +1,9 @@
 /**
  * WorkspaceModalCoordinatorService 单元测试
  */
-import { Injector, runInInjectionContext } from '@angular/core';
+import { Injector, runInInjectionContext, signal } from '@angular/core';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { UI_CONFIG } from '../config';
 import { WorkspaceModalCoordinatorService } from './workspace-modal-coordinator.service';
 import { ToastService } from './toast.service';
 import { GlobalErrorHandler } from './global-error-handler.service';
@@ -104,9 +105,10 @@ const mockProjectOps = {
   resolveConflictWithPlan: vi.fn().mockResolvedValue(true),
 };
 const mockSyncCoordinator = { clearActiveConflict: vi.fn() };
+const mockAuthError = signal<string | null>(null);
 const mockAuthCoord = {
   sessionEmail: vi.fn(() => ''),
-  authError: vi.fn(() => null),
+  authError: mockAuthError,
   isAuthLoading: vi.fn(() => false),
   resetPasswordSent: vi.fn(() => false),
   isReloginMode: { set: vi.fn() },
@@ -118,6 +120,7 @@ describe('WorkspaceModalCoordinatorService', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mockAuthError.set(null);
     setInputSpy = vi.fn();
     lastModalConfig = undefined;
     mockProjectOps.resolveConflict.mockResolvedValue(true);
@@ -278,8 +281,22 @@ describe('WorkspaceModalCoordinatorService', () => {
     expect(config['inputs']).toHaveProperty('resetPasswordSent');
     expect(config['closeOnBackdropClick']).toBe(false);
     expect(config['closeOnEscape']).toBe(false);
+    expect(config['zIndex']).toBe(UI_CONFIG.AUTH_MODAL_Z_INDEX);
   });
 
+  it('clears stale auth error only when opening a fresh login modal', async () => {
+    mockAuthError.set('用户名或密码错误');
+    await service.openLoginModal();
+
+    expect(mockAuthCoord.isReloginMode.set).not.toHaveBeenCalled();
+    const openCall = mockDynamicModal.open.mock.calls[0] as unknown[];
+    const config = openCall[1] as { inputs: { authError?: unknown } };
+    expect(config.inputs.authError).toBeNull();
+
+    // Only the open path clears; the raw signal stays writable afterwards.
+    mockAuthError.set('该邮箱已被注册');
+    expect(mockAuthError()).toBe('该邮箱已被注册');
+  });
   it('should not open login modal twice while an existing login modal is active', async () => {
     await service.openLoginModal();
     await service.openLoginModal();

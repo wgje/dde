@@ -97,12 +97,14 @@ internal object NanoflowWidgetTwaSessionRefresh {
     repository: NanoflowWidgetRepository,
     reason: String,
     appWidgetId: Int,
+    store: NanoflowWidgetStore = NanoflowWidgetStore(context.applicationContext),
   ): NanoflowWidgetAuthoritativeRefreshTicket? {
     if (!isBurstReason(reason)) return repository.refreshWidget(appWidgetId)
     val sessionStartedAtMs = inputData.getLong(TWA_SESSION_STARTED_AT_KEY, 0L)
     val scheduledDirtyEpoch = inputData.getLong(TWA_SESSION_DIRTY_EPOCH_KEY, Long.MIN_VALUE)
     val currentDirtyEpoch = currentDirtyEpoch(context)
-    val store = NanoflowWidgetStore(context.applicationContext)
+    // A stale cloud summary must never suppress the explicit recovery surface.
+    if (store.ownerRecoveryRequired(appWidgetId)) return repository.refreshWidget(appWidgetId)
     val summaryUpdatedAtMs = store.readSummaryUpdatedAt(appWidgetId)
     val summary = store.readSummary(appWidgetId)
     if (store.readSummaryUpdatedAt(appWidgetId) != summaryUpdatedAtMs) {

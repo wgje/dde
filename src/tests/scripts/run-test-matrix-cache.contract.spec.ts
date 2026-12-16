@@ -221,4 +221,71 @@ describe('run-test-matrix runtime helper import closure', () => {
     expect(matrix.classifyAllFiles(['entry.spec.ts'], {}, root).get('entry.spec.ts')).toBe('lane_testbed_component');
     expect(matrix.classifyAllFiles(['entry.spec.ts'], { 'entry.spec.ts': 'lane_browser_minimal' }, root).get('entry.spec.ts')).toBe('lane_browser_minimal');
   });
+
+  it('routes widget bootstrap specs with transitive createApplication use to the Angular service lane', () => {
+    const files = [
+      'src/widget-bootstrap/widget-bootstrap-entry.spec.ts',
+      'src/widget-bootstrap/widget-bootstrap-protocol.client.spec.ts',
+      'src/widget-bootstrap/widget-bootstrap-runtime.spec.ts',
+    ];
+    const lanes = matrix.classifyAllFiles(files, {}, process.cwd());
+
+    for (const file of files) {
+      expect(lanes.get(file), file).toBe('lane_testbed_service');
+    }
+  });
+
+  it('traces createApplication and bootstrapApplication runtime use across local imports and cycles', () => {
+    const root = fixture({
+      'entry.spec.ts': "import { boot } from './bridge'; boot();",
+      'bridge.ts': "export { boot } from './helpers';",
+      'helpers.ts': "import './bridge'; import * as browser from '@angular/platform-browser'; export function boot() { return browser.createApplication({}); }",
+      'aliased.spec.ts': "import { createApplication as createAngularApplication } from '@angular/platform-browser'; createAngularApplication({});",
+      'bootstrap.spec.ts': "import { bootstrapApplication } from '@angular/platform-browser'; bootstrapApplication(null as never);",
+      'passed.spec.ts': "import { createApplication } from '@angular/platform-browser'; initialize(createApplication);",
+      'reexport.spec.ts': "import { createApplication } from './angular-bridge'; createApplication({});",
+      'angular-bridge.ts': "export { createApplication } from '@angular/platform-browser';",
+      'binding-reexport.spec.ts': "import { createApplication } from './binding-bridge'; createApplication({});",
+      'binding-bridge.ts': "import { createApplication } from '@angular/platform-browser'; export { createApplication };",
+    });
+    const files = [
+      'entry.spec.ts',
+      'aliased.spec.ts',
+      'bootstrap.spec.ts',
+      'passed.spec.ts',
+      'reexport.spec.ts',
+      'binding-reexport.spec.ts',
+    ];
+    const lanes = matrix.classifyAllFiles(files, {}, root);
+
+    for (const file of files) {
+      expect(lanes.get(file), file).toBe('lane_testbed_service');
+    }
+  });
+
+  it('does not classify type-only, string, comment, or unrelated local createApplication names as Angular bootstrap', () => {
+    const root = fixture({
+      'type-only.spec.ts': "import type { createApplication } from '@angular/platform-browser'; type Bootstrap = typeof createApplication;",
+      'decoy.spec.ts': "// import { createApplication } from '@angular/platform-browser';\nconst text = \"createApplication({})\";\nfunction createApplication() { return {}; }\ncreateApplication();\nconst platform = { createApplication() { return {}; } }; platform.createApplication();",
+      'local.spec.ts': "import { createApplication } from './local'; createApplication();",
+      'local.ts': "export function createApplication() { return {}; }",
+    });
+    const files = ['type-only.spec.ts', 'decoy.spec.ts', 'local.spec.ts'];
+    const lanes = matrix.classifyAllFiles(files, {}, root);
+
+    for (const file of files) {
+      expect(lanes.get(file), file).toBe('lane_node_minimal');
+    }
+  });
+
+  it('keeps createApplication specs under component paths in the Angular component lane', () => {
+    const root = fixture({
+      'src/app/features/demo/components/bootstrap.spec.ts': "import { createApplication } from '@angular/platform-browser'; createApplication({});",
+    });
+    expect(matrix.classifyAllFiles(
+      ['src/app/features/demo/components/bootstrap.spec.ts'],
+      {},
+      root,
+    ).get('src/app/features/demo/components/bootstrap.spec.ts')).toBe('lane_testbed_component');
+  });
 });

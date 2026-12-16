@@ -2,7 +2,51 @@
 
 本指南用于 NanoFlow 测试机，不代替发布门禁。工具就绪、模型任务完成、小组件业务通过是三个不同结论。
 
-## 2026-12-13 当前状态（CURRENT）
+## 2026-12-16 当前验收检查点（CURRENT）
+
+- 重启后重新实测：Cloudflare 身份查询、Supabase SQL 和 CodeGraph 直接调用成功；ARTEMIS 5/5 ready，主空间 helper v6/protocol2、截图/层级、scrcpy/FFmpeg 正常。Pro 只读观察 `26ee0c54-f1e1-413d-8938-f635bd78bc54` 已终态完成，7 passed / 0 failed / 0 inconclusive。trace 曾错误推断层级无文字，复核后更正为 60+ 带文字节点；当前仍是旧初始化卡片，未点击回跳，不能据此认定业务绑定通过。`stderr.log` 未生成，已检查 stdout 与 notes。
+- Android 安全阶段观测版已在主空间保数据覆盖安装成功，拉回包与候选 SHA256 同为 `1054285DFA656B2F55EA88FFE2F502506BCA4DC18852839BA2900BE73F40E42F`，路径 `D:/Tools/artemis-local/apk-backups/20261216-observability-readback/installed.apk`。BuildConfig 已核对 canonical Web origin 与目标 Supabase 项目。此更新不代表网页已发布或新绑定已通过。
+- 最新状态优先于下面按时间保留的历史记录：直接 MCP 已完成 finalizer 迁移（实际版本 `20261216104035`）、widget-summary v21 与 bootstrap-ticket v2 发布及 10/10 源码读回；RPC HTTP cache 探针、canonical CORS 与缺凭据拒绝 smoke 通过。数据库设备/实例数量和 ID 摘要未变；这不等于绑定业务验收。前端工作区修复尚未发布，全量测试仍待最终冻结后通过。
+- 最新单次回跳 trace `64a23464-28b1-4dff-9e21-54aeae864ecd` 已结束。root 核对 step1 截图，物理点击 `[1263,1115]` 落在绿色「返回小组件」上；报告的归一化 `[559,549]` 为不一致元数据，不采用。点击后出现「Widget 连接未完成」，卡片保留，未观察到回桌面。任务标为 completed 不能当成功。它的 15 秒逐次检查时间也不自洽，不能据此给出精确延迟。原生定时刷新日志另记录 326/327/328/329/330/342 成功，不能代替新绑定通过。
+- 随后 root 拉回已安装 APK，确认当时仍为旧包 `F4CB22595C5BD155C14F6B52479EDE5D2801FB3FF7BCD15E0B22D0AE860F7B5A`，保存在 `D:/Tools/artemis-local/apk-backups/20261216-current-readback/installed.apk`。候选 `BCC4760006E6D12EB86CF94B460D30F5D045B51EF1E3C8695028A8998A34512C` 已用 `adb install --user 0 -r` 成功覆盖且拉回 `after.apk` 同 hash；未卸载/清数据。BuildConfig 的 Web origin 和 Supabase URL 分别匹配 canonical 与已确认项目。正式网页仍缺候选的轻量初始化入口，新的完整绑定须绑定匹配 Web 版本和新初始化上下文后再验收。
+- 集成 PR：[#142](https://github.com/wgje/dde/pull/142)，仍为 Draft，未合并、未发布。业务源码测试绑定 `e590abfd6b70b8f0bca94bdbb2a95f3e3405ffa4`；随后 `c86d3b1d`、`93a24a93` 仅更新文档。四 lane、64 segment/leaf reports 全部 exit 0：1,591 个唯一测试文件，20,469 assertions passed / 0 failed / 70 skipped。旧记录中的失败仍是历史证据。独立核算回执 `tmp/continuation-matrix-evidence-1216.json` SHA-256 `1FC61E41A21F304FD5BA69A97F11DC53DDCFD386AF0AE56D5A942956BE404120`。
+- PR 旧 CI 在 `quality:guard:human-docs-coupled` 阻断，矩阵尚未开始；已补访客迁移及 widget-summary 原子收尾的手册，158 files / 1,549 contract tests 通过。后续远端 head `696669c7` 的三项检查已通过（Actions run `49704981408`、Pages preview）；当前 `ca6709c4` 已推送，Actions run `49709294109` 的两项检查及 Pages preview 也已读回为 success，不覆盖尚未提交的 B2/hold 改动。
+- 主空间 `user 0`、设备 `a472af56`；ARTEMIS 必需检查 5/5 ready，helper v6/protocol2、scrcpy、FFmpeg 可用。新 APK 已覆盖安装且保留数据，不能由此推断 TWA 网页已更新。子代理 requested 为 DeepSeek 1214；effective runtime 未有权威字段，保持 UNVERIFIED。
+- 02:04Z 从 Gate 明确点击“导出原始证据”一次，生成当次文件并通过 ADB pull 保存在仓库外 `D:/Tools/nanoflow-closeout-backups/20261216-device-export/raw-evidence.json`：10,697 bytes，SHA-256 `81B7929D8C355C4B29C026865697AD8DF0D77C560DB98C036BBA427435AC3B56`。schema 2 / restorable=false / selection=none；reason=`retry-queue-export-divergence`；IndexedDB 2 owner-proven rows、localStorage 1 owner-proven row，foreign/unsupported 均 0，两源读取完整，fence coverage clear。此包仅供检查，不是完整可恢复备份；原始队列未改。
+- 当前完整恢复包仍失败；Native 日志仅证明 bootstrap nonce issued → launch ready → TWA launch started（`/projects`），未观察到后续回执，不能标 ACTIVE 或绑定通过。ARTEMIS 对取消按钮的动作标签缺乏可靠确认，已停止该轮；未选择强制离开、未清站点数据、未关闭全局 beforeunload 保护。
+- 当前源码的隔离预览通过 USB `adb reverse tcp:4317 tcp:4317` 在平板普通 Chrome 新标签打开，未替换旧正式 TWA。ARTEMIS Pro `22cf782b-3c0d-4475-8f3f-76c868e2b699` 完成：一次点击真实卡片“返回小组件”后显示内存结果，Gate 保持 1/3；root 目视核对截图。预览起始/结果链接分别为 `http://127.0.0.1:4317/#/dev-preview/startup-hint/gate-callback-layer-before`、`http://127.0.0.1:4317/#/dev-preview/startup-hint/gate-callback-layer-result`。这只证明叠层点击可达，不证明 Native 回调或绑定。
+- 该 Pro 轮录屏只有 44.028s，点击却在 T+01:53，不能采用其“视频覆盖点击”的自述。root 重新刷新同一内存夹具后，以同一 ADB shell 启动录屏、等待 1s、单击已核对坐标并等待录屏结束，避免模型推理间隔吃掉录屏窗口。新 `D:/Tools/artemis-local/gate-callback-preview-20261216/click-atomic.mp4` 为 H.264、3048×2032、6.693s/22 frames，SHA-256 `6FD3FFA420DADB98D0B0343541DF0F59C8D80E20511DF7BB4C2BC7047DB39EE5`；第 2 秒可见点击结果，原视频作为未覆盖记录保留。此静态反馈视频不用于证明拖拽/阻尼/回弹流畅度。
+- B1 Android 候选：仅初始化使用固定隔离 TWA session `0x4E460001`，普通工作区保持 ABH 2.5.0 默认 `96375`，不改 Web Guard/队列/服务端。50 suites / 483 tests、lint、assembly 通过；生命周期测试实际覆盖延迟 URL 准备、`onNewIntent` workspace↔bootstrap 和固定 session 重试。APK `4DB059530D7B8A71406CE1D4C1DD4895E623E5B4FFE44EC3B8FA04BEA7B92BDE` 已在 user0 覆盖安装并拉回同 hash；旧包保存在 `D:/Tools/artemis-local/apk-backups/20261216-isolated-session/before.apk`，原数据保留。
+- B1 真机两次上左组件326启动未观察到离站确认，第二轮观察窗口出现真实回跳卡片，Gate 保持1/1、2项待核对。点击一次“返回小组件”后，Native 发出 `phase=register` 新 nonce，说明 owner-context 回跳已推进到原生端；随后注册票据读取失败：`bootstrap-ticket-unavailable / read`。该请求复用 h2，`connectionAcquired=1ms`、`requestHeadersEnd=1ms` 后 `callFailed=8004ms`，未观察到响应头，不能误报 HTTP/JSON/schema 错误或绑定 ACTIVE。原生日志脱敏回执 `D:/Tools/artemis-local/bootstrap-isolated-session-20261216/telemetry-safe.json` SHA-256 `CECCE1AD5212678C2C8CB6C5812BCD0345FDCEA208ECEA8E2EFA1448958EEDAC`。
+- B1 视频：`repeat.mp4` SHA-256 `8DF1CF2F15E45F2A02E08D939FABC94DEB3B596C255BB7DF036BF8100E9BFE1F`，`owner-return.mp4` SHA-256 `8D2650C4B62EE38A8EF2DF481D6552F88BC0AE09700295B150B6610125E93F3D`，均在上述目录；只证明本轮观察，不证明所有固定会话重试、tab生命周期、旧页状态恢复或网络永久稳定。仍须完成 register 回调、ACTIVE、摘要和离线动作验收。
+- **B1 后续重复启动为 RED**：safe transport telemetry APK `F4CB22595C5BD155C14F6B52479EDE5D2801FB3FF7BCD15E0B22D0AE860F7B5A` 保留数据覆盖安装并拉回同 hash。再次点击326，owner-context ticket HTTP200、5,064ms 后，固定 bootstrap 会话的旧完整工作区触发离站确认。截图 `D:/Tools/artemis-local/bootstrap-isolated-session-20261216/repeat-beforeunload-red.jpg` 可辨认“取消/离开”；root 点击取消，保留旧页。首次可达不代表可重复安全，B1 不能单独放行；正在评估不挂载编辑器/队列/Guard 的最小初始化入口。新遥测仅包含阶段、随机 attemptId、phase、HTTP状态/字节数及固定异常类别，不记录消息、URL或凭据。
+- Supabase/Cloudflare 当前会话工具未暴露；新 RPC 的生产迁移、部署、HTTP 路由、认证摘要/动作、离线补传仍待验收。单台平板不能证明手机布局或跨设备延迟。保持 `PRODUCTION_GATE_HOLD / NO_RELEASE`。
+
+### 本轮工具和隔离预览复核
+
+- B2 与启动性能候选：独立 root 读回 `tmp/startup-perf-b2-20261216/after-source-bindings.json` 对应构建，`node scripts/perf-startup-guard.cjs` 通过：main 19.8KB、10 static imports、initial static 273.5KB、workspace chunk 103.4KB、modulepreload 8、no-JIT。此前 B2 为347.4KB/12 imports的 RED 原产物保存在同目录 `before-*`；没有提高预算或跳过门禁。此为 dirty/local 构建，不能单凭 artifact gitSha 绑定全部源码或视为生产部署。
+
+- ARTEMIS 重新诊断为 required 5/5 ready，device probe 截图及 76 项层级读取通过；helper v6/protocol2 与 scrcpy/FFmpeg 可用，无 active/queued 模型任务。这次不启用自动修复、不改设备或代理配置，不把配置凭据存在当成新模型请求已通过认证。
+- exact-root adapter 本轮两次查询返回 `complete:true / partial:false`，基础源码和 overlay 均 available；doctor 报 fresh、active leases 0。首次命令中反斜杠路径经 npm shell 转义导致 wrapper 路径错误，已用正斜杠命令纠正；未改配置、未启动额外 server。
+- Ego Lite TaskSpace8 的真实 settings 组件隔离预览：刷新后回到待核对状态；在 390×844 viewport 读回 document scrollWidth=390，新增四个按钮高均为44px；单击“保留到待核对区”得到内存结果，明确未写回待同步队列。起始链接 `http://127.0.0.1:4317/#/dev-preview/settings/retry-hold-preview`，结果链接 `http://127.0.0.1:4317/#/dev-preview/settings/retry-hold-done`。只验证隔离交互与尺寸，不证明真实文件/IDB持久恢复或手机实机布局。
+- 两次 Ego screenshot 均遇到 `Page.captureScreenshot` pending-navigation timeout，没有截图可签收；随后 DOM 交互及尺寸读回成功。TaskSpace已关闭，用户原标签未动。此失败保留，不能把不存在的截图写成视觉通过。
+- Ego TaskSpace10 对新增已保存入口复核：起始 `http://127.0.0.1:4317/#/dev-preview/settings/retry-hold-saved-before`，点“已保存”后2条、加载更多后4条，选中“核对并导出”显示明确虚拟结果；DOM未出现队列差异字段。390×844时scrollWidth390，列表所有按钮44px高；reload回到关闭列表的样例基线。结果链接 `http://127.0.0.1:4317/#/dev-preview/settings/retry-hold-saved-result`。另在 `widget-bootstrap/callback-pending` 点“暂时留在当前页面”显示内存结果。TaskSpace10已关闭。这些是隔离组件交互，不是实际文件/IDB或Native验收；持久化刷新可达另由store/service回归证明。
+- B2与hold最终只读独立审查PASS。Root复跑B2相关12files/120tests通过（固定安全controller日志小补之前），作者小补14files/145tests与typecheck通过，reviewer小补28tests通过；hold reviewer独立174/174通过。后续统一构建绑定最终源码，不能把早先stats冒充最新runtime。
+
+## 2026-12-15 候选与生产基线（HISTORICAL）
+
+- 当前候选（未部署）：boot readiness 在 `afterNextRender` 后发布 `markBoot`（当前页 `478855..`），真实 `index.html` 脚本以 fake-25s 对照测试绿；Ego 与平板 ADB 证据见文末“当前候选”小节。
+- 设备侧当前结论：email 输入后 modal 保持 >60s，取消一次可关闭，Gate 内容与 URL/tab 不变；注入文字错序使精确输入为 NOTPASS。不宣称生产登录或 Native ACTIVE。
+- 收敛状态：testdeploy 重试 5094 files / 0 violations / exit0；contracts r5 157 files / 1544 exit0；矩阵 r2 exit1（browser 209 files 全 10 segments 通过；node 1086 仅前 4 segments 执行；shared 04 两失败导致 42 segments 依赖 skip），不得称全矩阵通过。typecheck r8 2GB OOM exit134 保留；r9 4GB exit0，但执行中 storage 切版，不能作最终候选结论，freeze 后重跑。
+- 未决风险：storage identity fixture 由固定日期>24h 改为 createdAt 后 integration 8 绿；新发现 `beforeunload` 年龄过滤未确认，存在归档证据真实丢失风险，pr133 本批根修；storage 的 RED 操作 `git checkout` 覆盖未提交改动，root 已存 47 dirty 到 `tmp/root-candidate-safety-20261215`（设备/用户数据未动），正从 06:37 TEMP + session diff 重建，重建 bytes 非原字节、不得标原 hash 相同；node 待 freeze 重跑。auth 最终不调用 `startRelogin`，只 `authCoord.authError.set(null)` 避免普通登录切 relogin，37 绿。
+- 生产读回（DIRECT_MCP）：production `d6e3cde3` 对应 main `08427428`、5 stages success；候选未部署。
+- PR138 三项 CI 全部 success，合并 main `084274288a33acb743c8a90fde3f9301bb763c56`；Cloudflare production `d6e3cde3-4675-412b-9862-ec35e4a385d7` 五阶段 success，API source commit 一致。该发布完成不表示小组件业务已通过。
+- 静态恢复页首次刷新显示会话失效；保留旧 TWA，在普通 Chrome 新 tab 正常启动同源应用，再刷新静态页后 owner 校验成功。只确认此次续期结果，具体生产 refresh 调用点未归因。
+- 静态页导出 `nanoflow-retry-queue-raw-evidence-2026-12-14T22-12-43.json`，ADB pull 为 `D:/Tools/artemis-local/adb-direct-readback-20261215/formal-retry-raw-v4-production-20261215.json`，17197 bytes，设备与 PC SHA256 均 `A2A2FE638FBDCD6F6CDE6D28808D76AB6B772F2960918487D9ABECE5223CC59A`。当次 IDB2/owner2/unsupported0、LS2/owner2/unsupported0，bothSourcesRead=true；两侧 ID 集合、operationId 集合及完整投影相等。13 个嵌套 optional undefined 路径均显式归一；原 v3 已投影的记录仍可找到。诊断 schema2/restorable=false/selection=none。
+- 随后在新普通 tab 点击 Gate 的“导出恢复包”一次，未生成完整恢复包，原始证据入口变为可达。点击“导出原始证据”一次生成 `nanoflow-retry-queue-raw-evidence-2026-12-14T22-15-06.json`，ADB pull 为 `D:/Tools/artemis-local/adb-direct-readback-20261215/formal-gate-raw-v5-20261215.json`，10697 bytes，设备与 PC SHA256 均 `3C40F6E49F821E1D567327A81CF63225794690ED40E647823BC93BCA8A627F32`。reason=retry-queue-export-divergence；IDB2/owner2、LS1/owner1，unsupported 均0。v4 的相等只描述当时快照，不代表并发标签页间持续稳定；LS 变化的具体写入点仍待归因，不猜测删除或选边覆盖。
+- ARTEMIS 本轮仍 required5/5 ready，helper6/protocol2 安装启用可达，FFmpeg/scrcpy ready。Native ACTIVE、完整恢复包成功、离线结算与跨设备时延仍未通过；D3/D4 bounded reader 与 owner-first 候选 140 项聚焦测试通过，尚未发布。每条 owner 行（包括单源行）先做有界扫描与 canonical 预算预检；NaN/Map/稀疏数组等无法保真的值走 typed 原始证据出口，不静默改写。独立审查和存储镜像修复尚在收敛。
+
+## 2026-12-13 验收基线（HISTORICAL）
 
 > 本节晚于下列历史记录；旧段落的失败现场保留，不回写成通过。
 
@@ -120,6 +164,23 @@ adb -s <serial> shell dumpsys appwidget
 4. 将输出保存到本轮回执，并记录候选 APK SHA-256、源码 revision、Web 部署版本、Supabase 目标和迁移回执。版本或目标不一致就停止，不能以“能安装”替代候选对齐。
 5. 专用机配置允许 `ARTEMIS_HELPER_AUTO_INSTALL=true` 与 `ARTEMIS_KEEP_DEVICE_AWAKE=true`。保持唤醒会写设备全局设置，测试结束必须写回第 3 步保存的原值并重新读取核对。读不到原值就记录 `UNKNOWN`，不要猜值。
 6. 先运行 `mobile_diagnose(attempt_fix=false, device_serial="a472af56")`。确认辅助组件已启用、可达，并记录版本。如诊断显示空闲设备的辅助组件缺失、禁用或过期，运行 `mobile_diagnose(attempt_fix=true, device_serial="a472af56")` 后读回。需要确认截图与层级时加 `probe_device=true`。设备若已被占用，先等前一个操作任务结束。
+
+### 诊断文件优先通过 ADB 读回
+
+共享下载目录中的应用导出可直接拉取。先在应用里使用既有的恢复包或原始证据导出入口，记录本次实际生成的文件名，再执行：
+
+```powershell
+# 替换为本轮实际文件名与本机证据目录，不使用通配符批量复制。
+adb -P 5038 -s a472af56 shell sha256sum /sdcard/Download/<本轮文件名>.json
+adb -P 5038 -s a472af56 pull /sdcard/Download/<本轮文件名>.json D:/Tools/artemis-local/<本轮证据目录>/
+Get-FileHash D:/Tools/artemis-local/<本轮证据目录>/<本轮文件名>.json -Algorithm SHA256
+```
+
+设备与本机 SHA-256 必须一致。文件可能含测试账号数据，只保存在本机证据目录；报告只记录结构、数量、版本与哈希，不打印业务载荷。
+
+可调试的原生宿主还可以通过 `adb ... shell run-as app.nanoflow.twa ls cache/widget_evidence` 查找自身诊断文件；先确认文件存在，再按精确路径读回。目录不存在表示尚未生成，不是权限失败，也不能据此判断 Web 队列为空。不要把二进制 DataStore 经 PowerShell 文本重定向保存，应使用保留原始字节的客户端管道。
+
+稳定版 Chrome 的私有 profile/IndexedDB 不能通过普通 `run-as` 读取。此时使用“应用导出 → Download → ADB pull”链条；不清浏览器数据、不复制私有 profile、不通过 root 绕过隔离。原始证据的 `restorable=false`、`selection=none` 与完整恢复包的成功结论分别记录。
 
 ### 1. 从 Launcher 创建小组件
 
@@ -530,3 +591,123 @@ ARTEMIS Pro 轨迹 `7f00fd4c-3454-46e4-ad3d-0540e69fad00` 识别了组件，但�
 - 下一补丁只审查已知可选对象字段的JSON缺省投影与显式路径标注，不修改原IDB，不放开数组undefined或任意未知字段，不把诊断包变成可恢复包。
 - 精确白名单候选已完成：frame kind按实际对象层级传递，project.data仅deletedAt、project.data.tasks元素对象及task.data仅deletedAt/dueDate/parkingMeta/priority允许JSON缺省；不解析path字符串授权，数组元素本身undefined仍unsupported。normalizedOptionalUndefinedPaths仍string[]，原队列未写回。focused3files108tests、typecheck、ESLint0errors/11复杂度或长度warnings通过；contracts首轮被context7文档联动门禁阻断，文档补齐中，候选尚未发布。
 - 独立审查实际fixture确认两个后续缺口（不是本机13字段的直接根因）：完整包对cycle/BigInt仍产生未分类TypeError，raw出口不可达；明确foreign malformed行在owner过滤前校验，会阻断本owner完整包。临时fixture9tests通过并已删除；后续修复应保留既有JSON契约，unknown owner继续fail-closed，不能静默丢弃证据。本轮尚未修复D3/D4，禁止宣称全链闭环。
+
+### 2026-12-15 当前批次文档收尾（候选，未部署）
+
+- 今日 ADB 只读 refetch：`D:/Tools/artemis-local/adb-direct-readback-20261215/formal-gate-raw-v5-adb-refetch-20261215.json`，10697 bytes，SHA256 `3C40F6E49F821E1D567327A81CF63225794690ED40E647823BC93BCA8A627F32`。主空间 user0；`cache/widget_evidence` 不存在属于非权限路径缺失，不是 permission 拒绝。文件仅本地保存，本文档不记录 payload、实体 ID 或凭据。
+- 生产仍是 PR138 commit `08427428`，Cloudflare fresh read 5 stages success；当前工作树/分支**未部署**。开发证据不等于生产发布、旧业务标签页或正式小组件验收。
+- 本批次开发证据（root 最终统计）：contracts **157 files / 1544 tests 绿**（`tmp/root-contracts-final-r4`）；focused **10 files / 469 tests 绿**，含完整 quiescence **34**；root UI **8 files / 120 绿**（fixture freeze 后）；tsc 绿；ESLint **0 errors / 23 warnings**。tscr6 exit0、typecheck r7 exit0（session 75296）；preview guard final r4 ok=true、322 scenarios、changedComponentCount=2；5633 preview boot lint exit0；此前 115/116/322 为中间历史值。Gate auth 链（含 result 直接 mount modal，非取消态）与 startup 旧 fixture 无无效登录入口均含在该批次；sidebar 48 测试绿。
+- 未决边界：storage 修复已 focused **240 绿**、typecheck 绿并冻结，但**未部署**，且未经 root 全量 focused 与设备复测；canonical 递归挂起（127 调用）仍为已知风险；单设备延迟 **UNKNOWN**；Native **ACTIVE 未证**。
+
+### 2026-12-15 实机登录续验与 Native 数据仓（候选，未部署）
+
+- ARTEMIS 实机 trace `ad8c35dd-0a4b-4ca6-add2-1c496bc95114` 终态为 **cancelled**：只观察到 Gate 的 before 态与登录 modal 同时可见；点击 email 后 modal 消失，原因未归因（可能为 Vite/HMR 重载），因此输入、取消与 result 三步均未完成，stderr 未生成。设备端登录链路仍**未验收**：不记为通过，也不据单次消失判定为缺陷。
+- Native 数据仓只读 refetch：`D:/Tools/artemis-local/adb-direct-readback-20261215/native-widget-preferences-adb-refetch-20261215.pb`，4985 bytes，SHA256 `9821C199EBC11EE28DD601ECFA686B0C0AFE5FF28232B5F3344CB2E41744AF9F`，`phase=EMPTY`。数据仓存在但相位为空，Native **ACTIVE 仍未证**。
+- Native 证据缓存目录 `cache/widget_evidence` 不存在：属于非权限路径缺失，不是权限拒绝；不得据此推断设备拒绝写入或系统限制。
+- v5 双源差异精确化：IndexedDB 2 行、localStorage 1 行。唯一匹配的一行在 LS 侧缺少非空 `actionQueueSupersessions`（AQS）；另一条 IDB 行在 LS 侧**没有任何对应记录**，不是“只缺字段”。具体写入方仍未归因；两份均保留，不做归一化，也不选边覆盖。
+- 生产仍为 PR138/main `08427428`；本批文档与候选代码**均未提交、未上线**。
+
+### 2026-12-15 storage 只读复核与 reserve 修复（候选，未部署）
+
+- reserve/fallback 缺陷（源码级复核，尚无设备复现证据）：当 IndexedDB 存在不含 AQS（`actionQueueSupersessions`）的旧队列项、localStorage 又缺失该项时，IDB 写失败后的 fallback 会先向 LS 写入带 AQS 的版本，verify 返回 false，重载后形成双源冲突。
+- 修复已 RED→GREEN 并冻结：`saveToLocalStorage` 要求受影响 ID 先在 IDB 确认（该集合表示“必须在 IDB 确认”的 affected IDs，不是删除意图），未确认时直接返回 false 且不改写原 LS 证据；`retry-queue.service.ts` 传入该受影响 ID 集合（31986 bytes / `3F9B731B42286C236422B181BEDB88CB509D1E6ECBCB1C81D7D8773630F56CBD`）。storage focused **240 绿**、typecheck 绿；仍未部署，待 root 全量 focused 与设备复测。
+
+### 2026-12-15 实机登录第 5 步复测（候选，未部署）
+
+- watch/HMR/live-reload 关闭后复测 trace `7c2068fc…`：step5 点击 email 后 root hierarchy 只剩 Gate、无 modal，未改 URL、27 tabs；input/cancel/result 同样未完成。notes 仍未完成/pending，root forced stop 后为 **cancelled**，stderr 未生成；原因未归因，本次未把失败归因于工具坐标。
+- 候选修复：仅把 fixture 的 login wrapper 移出 transform/overflow 区块并补回归（由 formal 执行）。pointer 事件命中问题目前只是假说，未经验证，不作为根因或生产结论；待 root 重测。
+
+### 2026-12-15 当前候选：boot readiness 与登录模态（未部署）
+
+- Boot 修复：`markBoot` 在 `afterNextRender` 之后发布（当前页 `478855..`）。真实 `index.html` 脚本在 vm 中以 fake 25s 对照：ready 不跳转、未 ready 跳转，测试绿。
+- root Ego 34（`performance.timeOrigin 1797294239040.2`）：19.6s 出现 modal/input（preview@example.invalid）；84.7s 同 origin、modal 仍在、text 相同且 bootready；此后取消一次，modal=false、Gate=true，timeOrigin 不变。
+- 平板 root 直接 ADB（`-d0`）：登录 tap `(1387,1369)` → modal；email tap `(1515,901)` + synthetic input 后 modal 保持 >60s。注入文字错序（如 `previewexam@ple.invalid`），精确输入为 **NOTPASS**；focus/text presence 稳定。取消 tap `(1308,1215)` 一次 → modal 消失，Gate 1/3 内容相同，URL 不变、tab 27，无业务动作。当前临时截图会被覆盖，本文档不引用该路径。
+- 计数：UI **8 files / 120 绿**；tscr6 exit0、typecheck r7 exit0（session 75296）；preview guard final r4 ok=true、322 scenarios、changedComponentCount=2；5633 preview boot lint exit0；contracts 1544、focused 469 不变；root-scoped lint 0 errors / 23 warnings。
+- ADB 本轮复核：设备在线；raw v5 10697 bytes，设备与电脑 SHA256 完全一致 `3C40F6…F32`；`run-as app` 可读 `files/datastore/nanoflow_widget.preferences_pb`（4985 bytes）；`cache/widget_evidence` 不存在；Chrome `run-as` 明确 `package not debuggable`。仅记录聚合诊断与边界，不含私密 payload。
+- exact-root doctor：exit0、ok=true、pendingHostRestart=false、0 active leases（证据来自 root 本轮会话）。
+- 不宣称生产登录或 Native ACTIVE；候选未部署，最终真机验收待 root。
+
+### 2026-12-15 restore fence 只读复核（冻结快照）
+
+- 时序结论（只读证明）：restore 开始前已注册的 writer 会被 `drainWriters` 等待其完成后才执行变更；哨兵存在期间新发起的 `addDurably` 以 `LocalBackupUiRestoreWriterPausedError` 拒绝，不返回 `false`。因此“restore 使在途 add 返回 false 且静默丢失”不成立，已从本文档撤回。
+- 显式 `false` 只出现在 owner/epoch 变更路径（账号切换、`clearCurrentView`）：调用方把它呈现为同步错误（“同步队列已满，暂未写入重试队列”）或操作 `success:false` 并记录 warn，不是静默丢弃。
+- P1 由“先 advance 再入队 + 预合并 accepted>0”覆盖，`keeps an addDurably queued right after restore valid` 用例通过；P2 identity 收敛为 owner+type+operation/queue；P3 由 owner 切换、ABA、排队 restore 三个用例与 workspace-shell `reloadFromStorageForCurrentOwner` 链路覆盖。null-preimage 分支保留为防御（merge 只新增）。
+- 冻结快照：base `AD87480557C174C6B0EBFE89D849EAB2C97698CB7E55163DBCBBACB67E24C5E4`，restore spec `6779C661188BB91E6EC61BC4362C68BF0FB3E5904031B5C9D3EAB01A6A02A8E5`，8/8 绿。
+
+### 2026-12-15 收敛状态（CURRENT，未部署）
+
+- testdeploy：首次 audit 命中 `git-visible-file-race`；重试 **5094 files / 0 violations / exit0**；contracts **r5 157 files / 1544 exit0**。
+- 矩阵 **r2 exit1**：browser **209 files 全 10 segments 通过**；node **1086 files 仅前 4 segments 执行**；shared 04 两失败导致 **42 segments 依赖 skip**。不能称全矩阵通过。
+- 两失败处理：runner 消息 805 > 800，已压缩至 800，boundary **3/3 green**；storage identity fixture 原为固定日期 >24h，期待不变，改 `createdAt` 后 integration **8 green**。进一步发现 `beforeunload` 年龄过滤未确认，存在归档证据真实丢失风险，pr133 worker 本批根修；storage 的 RED 操作 `git checkout` 覆盖未提交改动，root 已存 47 dirty 到 `tmp/root-candidate-safety-20261215`（设备/用户数据未动），正从 06:37 TEMP + session diff 重建，重建 bytes 非原字节、不得标原 hash 相同；node 待 freeze 重跑。
+- auth 最终不调用 `startRelogin`，只 `authCoord.authError.set(null)` 避免普通登录切 relogin；**37 绿**。
+- typecheck **r8 2GB heap OOM exit134 保留**；r9 4GB **exit0**，但执行中 storage 切版，不能作最终候选结论，freeze 后重跑。
+- Cloudflare DIRECT_MCP 读回仍为 production `d6e3cde3` / main `08427428` / 5 stages success；候选未部署。
+
+### 2026-12-16 最新安卓构建与主空间安装（候选）
+
+本节更新安卓构建和安装状态；上方标为 CURRENT 的 12 月 15 日段落属于历史快照。生产部署、业务绑定 ACTIVE、离线动作和跨设备延迟仍需分别验证。
+
+- ARTEMIS 本轮直接诊断：required 5/5、主空间 user0、helper v6 / protocol2 installed+enabled+reachable；截图和层级 probe 通过，FFmpeg/scrcpy ready。环境就绪不等于模型业务任务已验收。
+- 首次构建漏传 hosted Supabase pin，478 tests 中 65 failed；保留 `tmp/android-final-source-1216.log`，未调整测试或源码绕过校验。补齐项目参数后，`tmp/android-final-source-pinned-1216.log` exit0：50 suites / 478 tests / 0 failures / 0 errors / 0 skipped，lintDebug、assembleDebug 通过。
+- 构建参数：`-Pnanoflow.supabaseUrl=https://fkhihclpghmmtbbywvoj.supabase.co`、`-Pnanoflow.webOrigin=https://nanoflow.pages.dev`。完整 source hashes、50 份 XML hashes 和构建回执见 `tmp/android-final-source-pinned-1216-receipt.json`；这份回执绑定 dirty source，不能冒称 committed release。
+- 旧 APK 备份：`D:/Tools/artemis-local/apk-backups/20261216/installed-before-closure.apk`，SHA256 `E43A2A91F6E97400E7FEDDECEE5A5672B6F74B62EF92478A23953322B879B704`。新包 app.nanoflow.twa、versionCode 3 / 0.1.2，签名与旧包相同。
+- `adb install --user 0 -r` 返回 Success；设备端已安装 base.apk 的 SHA256 与构建产物一致：`F5BBC85466A814ED5B454814D5B27BD175334A6CAAD30BE8EF6F554E4F1DCECA`。未卸载、未清应用或浏览器数据、未移除既有小组件。
+- GitHub MCP 本轮读回 main 已是 `cfc1c6677169fe506bc8b725c939dddb43acd2d6`；上方旧 main/部署证据不能作为当前 source parity。当前会话工具列表未提供 Supabase/Cloudflare 工具，不能声称本轮完成生产读写或上线。
+- Pro `f394d325-9ddc-4889-afa3-8c714bcd4aee` 在已有隔离预览点「暂时留在当前页面」一次；Root 后续直接层级和截图读回：覆盖层标题、回跳按钮已消失，同一 URL 和虚拟数据标识保留，显示「已暂时留在当前页面。」。本项关闭交互通过，未执行真实回跳。截图 `D:/Tools/artemis-local/traces/f394d325-9ddc-4889-afa3-8c714bcd4aee/root-dismiss-readback.jpg`，SHA256 `827357C91FC6CBB91C2C19FB64AC41DF1927899F3D65C55CD2C317685BF27ED8`。
+- 该 Pro 在检查点完成后未按 2 分钟预算及时退出，147s status 仍 running，Root stop 后为 cancelled；stderr.log 未生成，notes/acceptance_log.md 与 trace 已检查。notes 把点击 T+57s 写成总验收时长，而 trace 的观察步骤开始于 86.6s；不采纳其 57s 总耗时及整任务 PASS，只采纳 Root 独立确认的关闭结果。
+- Pro `3c1cf37f-c04e-4adf-b1cc-7b94ede68599` 完成 8 个检查、0 fail，但 `status.json` 的真实起止时间相差 **242.4s**，超过 3 分钟任务墙钟预算，因此不采纳“预算通过”或整个 Pro 任务 PASS。`notes/output.md` 以 T+00:36 基线起算得到约 109s，错误地把任务开始后的 T+36 当作任务起点；该报告及 trace 已检查但 `stderr.log` 未生成。预算超限保留为 RED/例外。证据：`D:/Tools/artemis-local/traces/3c1cf37f-c04e-4adf-b1cc-7b94ede68599/notes/output.md`（SHA256 `FB17366BE000C4F6971AF248A43DA29D667B0C9890A2EFADD0C09A43954DAFCA`）。
+- 只采纳 Root 独立截图读回的 fixture 交互：对『导出原始证据』只点击一次后，底部完整反馈『原始证据已导出（仅供检查，不能直接恢复）』与 SEDIMENT GATE、1/3 和原内容同屏可见，Gate 内容保持不变。截图 `D:/Tools/artemis-local/traces/3c1cf37f-c04e-4adf-b1cc-7b94ede68599/root-raw-feedback-readback.jpg`（SHA256 `EAF82C55D8F3FB58D1C37B8E7273806C33F9A9FDF24EF753977DF06A7D9638A2`）。无可见提示不能单独证明未联网或未写存储；该边界依据 fixture focused 测试，不据此宣称生产登录、真实下载、Widget ACTIVE 或上线。
+- Pro `419a3abf-31e0-4a2c-a250-ad32ec6775a1` 仅执行一次系统 Home；Root 直接 hierarchy/notes 确认当前桌面第 1 页可见 **5 个 NanoFlow 小组件卡片**，均显示「Widget 尚未连接」「打开 NanoFlow 后会自动完成绑定并刷新摘要」且无可见按钮。这里只能说明当前页可见 5 个，不能推断设备总共只有 5 个；未滑页、未点卡片、未改布局。宿主 watchdog 约 126s 时 stop，终态为 cancelled；`notes/desktop_widget_observation.md` SHA256 `12767A2FC5B683DEB6EA19C311161DB8FF65C36C6DB3A16A2313140F2E3751C2`，`status.json` SHA256 `5A2E28D2BB12D6E524CCF3A3D350D8DAC86BC4468AB05B73F8B8E2A7AD809B95`，`stderr.log` 未生成。
+- **当前真实阻断：** 系统桌面挂载/渲染可见，但业务 Native 绑定仍为 **未连接/未绑定**，Native ACTIVE **未达成**。不得以 APK 安装成功、478 个 Android 单测或上述 fixture focused 测试覆盖该阻断，也不得从 Chrome 登录态、dev-preview 或原始证据导出推断 native 绑定。
+
+### 2026-12-16 SQL 独立复审与发布门禁
+
+- 对 `finalize_widget_summary_binding` 的 migration/init/Edge/types 链做了只读独立复审：未发现 Important ACL、device→instance 锁序、锁后 expiry 重检或 mismatch 部分写缺陷。历史 PG41 报告（SHA-256 `D21C2C6D523A4A69494F4AD89FB7564A61E8E1A38482264DEE1232A86890ACA1`）与独立并发审计（SHA-256 `28CECFD77BA54EF479EE9DA0F2AF18995D8F19C90B9F928EFFD9A44AF35FE8BC`）只作为绑定当前精确 SQL/init/test 工件哈希的真实 PG 历史证据，不等同于最终本地候选 HEAD `e590abfd6b70b8f0bca94bdbb2a95f3e3405ffa4` 已部署或已上线。
+- **当前发布门禁仍为 UNVERIFIED：**当前迁移与 init 函数块没有 `NOTIFY pgrst, 'reload schema'`，仓库内也没有足以证明部署入口会自动刷新 PostgREST schema cache 的 DDL/reload 证据；因此 fresh PG 函数存在、4 spec / 96 tests、2 spec / 185 tests 与 56 sites / 54 names 覆盖均不能证明已部署 HTTP RPC 可达。目标绑定部署后必须读回 PostgREST schema cache，并执行受控 authenticated Edge/HTTP smoke，确认不会返回 `PGRST202`/404；若平台未自动刷新，使用平台认可的重载机制。该门禁不改变 Native ACTIVE 仍未达成的真机阻断，也不得据此宣称生产已上线。
+
+### 2026-12-16 changed-VPN single-widget binding attempt
+
+- ARTEMIS diagnostic: 5/5 required checks ready; ADB device `a472af56` / Android 16 authorized and idle; helper v6 enabled/reachable; screenshot and UI hierarchy probe passed. Device status showed VPN on, but this is only device UI evidence, not proof that every app endpoint was routed through the proxy.
+- Pro task `a813c4d7-7697-4871-a791-3a5c8d6bf65e` tapped only the existing upper-left widget once. It opened NanoFlow to `沉积之门 / SEDIMENT GATE`; the task observed an unexpected browser “离开此网站？系统可能不会保存您所做的更改” confirmation while leaving, and did not tap either confirmation button, clear data, add widgets, or mutate a business task. Root stopped the task and read back the launcher: the same five first-page widgets remained, all still `Widget 尚未连接`. Screenshot `D:/Tools/artemis/live_screenshot_a472af56.jpg`, SHA-256 `E4A60E4FCD401D0A16ABD53EA49AF7F67F76E3986FE43E54F7624CC598726DB7`.
+- **Outcome:** binding/native ACTIVE and live summary were not reached. The single click and current VPN indicator do not prove successful account/device binding or backend reachability. The visible unload confirmation indicates pending local/sync work; preserve that state and diagnose its owner/session source before attempting another navigation.
+
+### 2026-12-16 Candidate c502f103: current verification boundary
+
+- Integrated branch `codex/logic-chain-integration-20261216`, PR #142, candidate `c502f10351617e4089db6e959df3df683ffdae9b`. The minimal bootstrap entry and owner-private evidence hold are implemented in this candidate; older entries describing them as pending are historical. The candidate has not been accepted as a production release.
+- Fresh ARTEMIS diagnosis returned required 5/5 ready: device `a472af56`, Android 16, helper v6 / protocol2 installed, enabled and reachable; FFmpeg and scrcpy ready; active/queued tasks both empty. This diagnosis did not run an autonomous model task or revalidate endpoint routing after the VPN change.
+- Remote run `49719207811` failed contracts: 156 files passed / 2 failed; 1546 tests passed / 3 failed. All three assertions still searched `widget-binding.service.ts` for protocol code extracted into the shared client. Their delegation and security assertions must be retained when updating source locations. `Build, Validate, Deploy` was skipped. A successful Cloudflare Pages check does not make these checks green.
+- Root local full-contract run: 154 files passed / 4 failed; 1544 tests passed / 5 failed. The additional two failures were a security fixture test timeout and cleanup hook timeout. Both security files subsequently passed unchanged, 63/63 tests; no timeout threshold was raised. Preserve the failed full run alongside the focused result.
+- Exact Pages preview `https://d1129f74.nanoflow.pages.dev` serves candidate `c502f103`, but its actual JavaScript contains `supabaseUrl=https://dryrun.invalid`, a synthetic public key, `originGateMode=off` and `readOnlyPreview=false`. It cannot provide authenticated binding evidence. Edge OPTIONS for this preview returns a different allowed origin, whereas canonical `https://nanoflow.pages.dev` is allowed. A controlled preview needs correctly scoped Pages environment values and an explicit Edge CORS allowlist before login/native binding testing.
+- Supabase and Cloudflare MCP tools are absent from the current callable tool registry. No platform environment changes, migration, Edge deployment or production business writes were performed during this verification. Native ACTIVE, actual summary/offline actions, full working-state restore and cross-device latency remain unverified; evidence hold round-trip is not live queue reconciliation.
+- Follow-up source-location correction retained both service delegation checks and the old negative callback/hash and rotate checks, while checking protocol details in the shared client. Focused contracts passed 38/38; the full root contract rerun passed 158/158 files and 1549/1549 tests without changing timeout thresholds. The previous remote RED remains historical evidence; a new remote run is still required.
+
+### 2026-12-16 Network and preview artifact readback, 78e91668
+
+- GitHub PR #142 head `78e9166894746619ed4548502533dd470af6bb8d` has three successful checks: Test Without Deploy Secrets, Build/Validate/Deploy and Cloudflare Pages. This head does not include the subsequent uncommitted RetryQueue deletion fixes.
+- Fresh ARTEMIS diagnosis again passed all five required checks and the screenshot/hierarchy probe. Helper v6 / protocol2 is installed, enabled and reachable; FFmpeg and scrcpy are ready. These observations supersede earlier environment-installation blockers, without implying a completed business workflow.
+- ADB `curl` from tablet `a472af56` fetched the branch preview `version.json` successfully and read back the same full SHA. Android connectivity reports the Clash VPN as connected and validated. This proves current tablet reachability to that preview endpoint; it does not prove every application endpoint uses the same route.
+- Public branch preview `https://codex-logic-chain-integratio.nanoflow.pages.dev` has matching version, manifest and JavaScript hashes. Deployed `/chunk-SO4ENZE5.js` is 509 bytes, SHA256 `18fc09e37212450a51f726a1b5cbab4702e4244b948a4f11f52373e9468bb8cc`, and contains `originGateMode:"read-only",readOnlyPreview:!0`. The application WriteGuard therefore has a read-only static baseline; browser runtime behavior has not been observed in this check. The separate inline canonical-origin marker is not a substitute for the application guard.
+- This session still exposes no callable Supabase or Cloudflare business MCP tools. Correctly scoped preview credentials/CORS, Native ACTIVE, live summary/offline actions and production SQL/HTTP acceptance remain incomplete. No installation, browser-data clearing, queue reconciliation or production business writes were performed by this readback.
+
+### 2026-12-16 MCP transport and startup recovery
+
+- Remote startup failures were reproduced with inherited proxy port 7897, which has no listener. Scoped user NO_PROXY for mcp.cloudflare.com,mcp.supabase.com restored Cloudflare and Supabase discovery without changing the model provider or Windows system proxy. Backups/readbacks are under D:/Tools/artemis-local/codex-mcp-network-1216/.
+- Context7 separately had an ownerless state.lock.guard left by a dead process. The empty guard and dead candidate were quarantined with original state and backup bytes preserved; tool discovery fell from over 30 seconds to approximately one second. New guard publication writes and syncs owner metadata before atomic publication. Proven-dead recovery retains an owner-specific fence against delayed reclaimers; live/unknown ownership and legacy empty guards fail closed.
+- The local Context7 launcher validates inherited loopback proxy availability and falls back to the active Windows proxy when that endpoint is unreachable. The four-slot key pool remains intact. Launcher tests passed 16/16; actual-root guard/runtime/MCP tests passed 99/99 across three files.
+- An isolated fresh Desktop app-server (0.178.0-alpha.5) connected Cloudflare/Supabase/Context7 with 7/28/3 tools. Cloudflare whoami, Supabase get_project_url and Context7 documentation calls passed; the project URL matched configuration. These are read-only connectivity results, not production application acceptance.
+- The original Desktop host was not restarted. Its current conversation catalog still lacks these namespaces; refreshed-host exposure remains a separate check. No production business data, deployment or queue reconciliation was changed by this recovery.
+
+### 2026-12-16 Desktop restart: current-session MCP verification
+
+- After the user restarted Desktop, this conversation exposes Cloudflare/Supabase/Context7 with 7/28/3 tools. Direct calls in the resumed session passed: Cloudflare `whoami`, Supabase `get_project_url` (the configured project), Context7 `resolve-library-id` followed by `query-docs`. The Context7 pool reports keyed/healthy. This supersedes the earlier current-registry-unrefreshed blocker; it is no longer only an isolated fresh-process result.
+- Direct ARTEMIS diagnosis on tablet `a472af56` passed all five required checks and the screenshot/hierarchy probe. Helper v6/protocol2 is installed, enabled and reachable; FFmpeg and scrcpy are ready. No repair action, installation or business interaction was performed by this check.
+- Cloudflare project readback identifies canonical production deployment `7d2bf1a5-d8c6-4c6c-94af-08f9194b9fdc`, main commit `6aa8135ddac342b2a97f64f35ed91b9cdc5a7142`, with deploy status success. It does not contain the uncommitted candidate changes. API stage history retains queued active and initialization/build idle for this ad-hoc deployment, so this readback does not establish that every stage succeeded.
+- RetryQueue removal/export fixes and independent reviews remain in progress. Production application, native binding/summary/offline actions and cross-device latency are not established by tool connectivity; release remains HOLD. No migration, deployment, queue reconciliation or production business write was performed by these checks.
+- Pro observation `e5296ca9-b8d4-4b22-83df-5410d143ca1d` reached completed with model HTTP 200 responses, user0, installed host 0.1.2/code3 and six system widget instances. Its notes report the existing Android initialization return dialog and an update prompt; it performed no click/navigation. The final checker timed out after 180 seconds: 0 passed, 0 failed, 5 inconclusive. The output heading says SUCCESS, but the machine ledger and run outcome do not establish acceptance. Root inspected notes, stderr and the check ledger; binding ACTIVE remains UNKNOWN.
+
+### 2026-12-16 Selected migration and resumed validation
+
+- Supabase direct MCP applied `widget_summary_binding_finalize`; its actual ledger identity is `20261216104035`, with source SQL SHA256 `40B7A77E81713DE5B1D58F1A781182AF50F8A3EAA8CBE6F1081DE817B7FDF607`. Post-apply readback reports 254 ledger rows. Widget device/instance ID counts and digests are unchanged. Earlier zero-write statements above describe their own observation windows; they no longer describe the current overall state.
+- The new RPC retains SECURITY DEFINER, an empty search_path and execution restricted to postgres/service_role. HTTP schema-cache visibility, the two consuming Edge deployments and native ACTIVE/summary/offline acceptance are separate remaining gates.
+- Resumed direct Cloudflare identity and Supabase migration reads succeed. ARTEMIS again reports required 5/5 ready, helper v6/protocol2, working screenshot/hierarchy and scrcpy/FFmpeg. No device mutation was performed by this diagnostic.
+- Full deploy test run r8 exited 1: its failing segment reports 6 failed / 612 passed. Focused reproduction of those six scenarios reports 2 failed / 4 passed, with other tests skipped by the name filter. Both results are preserved; neither is a final source-frozen green gate.

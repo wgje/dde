@@ -11,7 +11,8 @@ export interface WorkspaceShellAndroidWidgetBootstrapCompletionControllerOptions
   ) => Promise<WorkspaceShellAndroidWidgetBootstrapCompleteResult>;
   currentUserId: () => string | null;
   isSessionInitialized: () => boolean;
-  navigateToCallback: (callback: AndroidWidgetBootstrapCallbackResult) => void;
+  /** True when the callback navigation was dispatched; false when it still waits for a user gesture. */
+  navigateToCallback: (callback: AndroidWidgetBootstrapCallbackResult) => boolean | void;
   settleBootstrapState: () => void;
   warn: (message: string, context?: unknown) => void;
   warningToast: (title: string, message: string) => void;
@@ -19,6 +20,7 @@ export interface WorkspaceShellAndroidWidgetBootstrapCompletionControllerOptions
 
 export class WorkspaceShellAndroidWidgetBootstrapCompletionController {
   private inFlight = false;
+  private awaitingRequest: AndroidWidgetBootstrapRequest | null = null;
 
   constructor(
     private readonly options: WorkspaceShellAndroidWidgetBootstrapCompletionControllerOptions,
@@ -55,8 +57,9 @@ export class WorkspaceShellAndroidWidgetBootstrapCompletionController {
         return;
       }
 
-      this.options.settleBootstrapState();
       if (!result.ok) {
+        this.awaitingRequest = null;
+        this.options.settleBootstrapState();
         this.safeWarn('Android widget bootstrap 失败', {
           code: result.error.code,
           message: result.error.message,
@@ -66,12 +69,51 @@ export class WorkspaceShellAndroidWidgetBootstrapCompletionController {
         return;
       }
 
-      this.options.navigateToCallback(result.value);
+      // Keep the owner-bound durable request across the callback handoff. A dispatched
+      // location assignment can still be silently blocked by Chrome, so only an explicit
+      // dismiss, expiry/owner mismatch, or trusted next-phase capture may clear it. A page
+      // reload then resumes through the idempotent server re-redeem.
+      this.awaitingRequest = bootstrapRequest;
+      this.dispatchCallback(bootstrapRequest, result.value);
     } finally {
       this.inFlight = false;
     }
   }
 
+  private dispatchCallback(
+    bootstrapRequest: AndroidWidgetBootstrapRequest,
+    callback: AndroidWidgetBootstrapCallbackResult,
+  ): void {
+    try {
+      this.options.navigateToCallback(callback);
+    } catch (error) {
+      this.safeWarn('Android widget callback 回跳失败，保留请求等待重试', {
+        error,
+        hostInstanceId: bootstrapRequest.hostInstanceId,
+      });
+    }
+  }
+  isAwaitingCallback(bootstrapRequest: AndroidWidgetBootstrapRequest): boolean {
+    return this.awaitingRequest !== null && this.sameRequest(this.awaitingRequest, bootstrapRequest);
+  }
+
+  clearAwaitingCallback(): void {
+    this.awaitingRequest = null;
+  }
+
+  private sameRequest(
+    left: AndroidWidgetBootstrapRequest,
+    right: AndroidWidgetBootstrapRequest,
+  ): boolean {
+    return left.callbackUri === right.callbackUri
+      && left.installationId === right.installationId
+      && left.deviceId === right.deviceId
+      && left.bootstrapNonce === right.bootstrapNonce
+      && left.hostInstanceId === right.hostInstanceId
+      && left.bootstrapTicketId === right.bootstrapTicketId
+      && left.bootstrapPhase === right.bootstrapPhase
+      && left.originOwnerUserId === right.originOwnerUserId;
+  }
   private isCompletionScopeCurrent(
     completionUserId: string | null,
     sessionInitializedAtStart: boolean,

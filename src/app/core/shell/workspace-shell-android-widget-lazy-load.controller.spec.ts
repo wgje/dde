@@ -101,6 +101,125 @@ describe('WorkspaceShellAndroidWidgetLazyLoadController', () => {
     expect(completeAndroidBootstrap).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps the durable request and does not re-complete while the callback waits for a gesture', async () => {
+    const pendingBootstrap = signal<AndroidWidgetBootstrapRequest | null>(null);
+    const pendingCallback = signal<AndroidWidgetBootstrapCallbackResult | null>(null);
+    const deferredStartupEntryIntent = signal<StartupEntryIntent | null>(null);
+    const currentUserId = signal<string | null>('user-a');
+    const sessionInitialized = signal(true);
+    const assign = vi.fn();
+    const callback: AndroidWidgetBootstrapCallbackResult = {
+      callbackIntentUrl: 'intent://bootstrap',
+      callbackUrl: 'nanoflow-widget://bootstrap?ok=1',
+      deviceId: VALID_BOOTSTRAP_REQUEST.deviceId,
+      bindingGeneration: 1,
+      expiresAt: '2026-08-01T00:00:00.000Z',
+      instanceId: VALID_BOOTSTRAP_REQUEST.instanceId,
+      widgetToken: 'widget-token',
+    };
+    const completeAndroidBootstrap = vi.fn().mockResolvedValue({ ok: true, value: callback });
+    const controller = new WorkspaceShellAndroidWidgetLazyLoadController({
+      getStorage: () => window.sessionStorage,
+      pendingBootstrap,
+      pendingCallback,
+      deferredStartupEntryIntent,
+      currentUserId,
+      isSessionInitialized: sessionInitialized,
+      completeAndroidBootstrap,
+      consumeStartupEntryIntent: vi.fn(),
+      beforeUnloadManager: { suppressNextConfirmation: vi.fn() },
+      logger: { warn: vi.fn() },
+      getWindow: () => ({ location: { assign, replace: vi.fn() } }),
+      getDocument: () => ({}),
+      readRuntimePlatform: () => ({ isAndroid: true, isTwa: true }),
+      warningToast: vi.fn(),
+    });
+
+    expect(controller.captureFromRoute(VALID_BOOTSTRAP_ROUTE)).toBe(true);
+    controller.syncProcessing();
+    await vi.waitFor(() => expect(completeAndroidBootstrap).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(pendingCallback()).toEqual(callback));
+    expect(assign).not.toHaveBeenCalled();
+    expect(pendingBootstrap()).toEqual({ ...VALID_BOOTSTRAP_REQUEST, originOwnerUserId: 'user-a' });
+    expect(window.sessionStorage.getItem('nanoflow.android-widget-bootstrap')).not.toBeNull();
+
+    controller.syncProcessing();
+    expect(completeAndroidBootstrap).toHaveBeenCalledTimes(1);
+
+    controller.dismissManualCallback();
+    expect(pendingCallback()).toBeNull();
+    expect(pendingBootstrap()).toBeNull();
+    expect(window.sessionStorage.getItem('nanoflow.android-widget-bootstrap')).toBeNull();
+  });
+
+  it('keeps the durable request after a no-throw dispatch and resumes after a reload', async () => {
+    const pendingBootstrap = signal<AndroidWidgetBootstrapRequest | null>(null);
+    const pendingCallback = signal<AndroidWidgetBootstrapCallbackResult | null>(null);
+    const deferredStartupEntryIntent = signal<StartupEntryIntent | null>(null);
+    const assign = vi.fn();
+    const callback: AndroidWidgetBootstrapCallbackResult = {
+      callbackIntentUrl: 'intent://bootstrap',
+      callbackUrl: 'nanoflow-widget://bootstrap?ok=1',
+      deviceId: VALID_BOOTSTRAP_REQUEST.deviceId,
+      bindingGeneration: 1,
+      expiresAt: '2026-08-01T00:00:00.000Z',
+      instanceId: VALID_BOOTSTRAP_REQUEST.instanceId,
+      widgetToken: 'widget-token',
+    };
+    const controller = new WorkspaceShellAndroidWidgetLazyLoadController({
+      getStorage: () => window.sessionStorage,
+      pendingBootstrap,
+      pendingCallback,
+      deferredStartupEntryIntent,
+      currentUserId: () => 'user-a',
+      isSessionInitialized: () => true,
+      completeAndroidBootstrap: vi.fn().mockResolvedValue({ ok: true, value: callback }),
+      consumeStartupEntryIntent: vi.fn(),
+      beforeUnloadManager: { suppressNextConfirmation: vi.fn() },
+      logger: { warn: vi.fn() },
+      getWindow: () => ({ location: { assign, replace: vi.fn() } }),
+      getDocument: () => ({}),
+      readRuntimePlatform: () => ({ isAndroid: true, isTwa: true }),
+      warningToast: vi.fn(),
+    });
+
+    expect(controller.captureFromRoute(VALID_BOOTSTRAP_ROUTE)).toBe(true);
+    controller.syncProcessing();
+    await vi.waitFor(() => expect(pendingCallback()).not.toBeNull());
+    controller.continueManualCallback();
+
+    expect(assign).toHaveBeenCalledWith(callback.callbackUrl);
+    expect(pendingBootstrap()).not.toBeNull();
+    expect(window.sessionStorage.getItem('nanoflow.android-widget-bootstrap')).not.toBeNull();
+    controller.teardown();
+
+    const reloadedPending = signal<AndroidWidgetBootstrapRequest | null>(null);
+    const reloadedCallback = signal<AndroidWidgetBootstrapCallbackResult | null>(null);
+    const reloadedIntent = signal<StartupEntryIntent | null>(null);
+    const reloadedComplete = vi.fn().mockResolvedValue({ ok: true, value: callback });
+    const reloaded = new WorkspaceShellAndroidWidgetLazyLoadController({
+      getStorage: () => window.sessionStorage,
+      pendingBootstrap: reloadedPending,
+      pendingCallback: reloadedCallback,
+      deferredStartupEntryIntent: reloadedIntent,
+      currentUserId: () => 'user-a',
+      isSessionInitialized: () => true,
+      completeAndroidBootstrap: reloadedComplete,
+      consumeStartupEntryIntent: vi.fn(),
+      beforeUnloadManager: { suppressNextConfirmation: vi.fn() },
+      logger: { warn: vi.fn() },
+      getWindow: () => ({ location: { assign: vi.fn(), replace: vi.fn() } }),
+      getDocument: () => ({}),
+      readRuntimePlatform: () => ({ isAndroid: true, isTwa: true }),
+      warningToast: vi.fn(),
+    });
+    reloaded.restoreAll();
+    reloaded.syncProcessing();
+
+    await vi.waitFor(() => expect(reloadedComplete).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(reloadedCallback()).toEqual(callback));
+    expect(reloadedPending()).not.toBeNull();
+  });
   it('keeps newest A state when generation changes after the inner completion check', async () => {
     const request = { ...VALID_BOOTSTRAP_REQUEST, originOwnerUserId: 'user-a' };
     const newestNonce = '55555555-5555-4555-8555-555555555555';

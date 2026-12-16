@@ -1,24 +1,33 @@
 import { ChangeDetectionStrategy, Component, inject, Input } from '@angular/core';
 import { WorkspaceSidebarPanelComponent } from '../core/shell/workspace-sidebar-panel.component';
+import { LoginModalComponent } from '../shared/modals/login-modal.component';
 import { DEMO_FEEDBACK_PROVIDERS, DemoFeedbackMemory } from './demo-feedback-preview.component';
 import { DemoSidebarPreviewMemory } from './demo-sidebar-preview.providers';
 
 /** A contained real sidebar. All callbacks are local to this fixture instance. */
 @Component({
   selector: 'app-demo-sidebar-preview', standalone: true,
-  imports: [WorkspaceSidebarPanelComponent], providers: [DemoSidebarPreviewMemory, ...DEMO_FEEDBACK_PROVIDERS],
+  imports: [WorkspaceSidebarPanelComponent, LoginModalComponent], providers: [DemoSidebarPreviewMemory, ...DEMO_FEEDBACK_PROVIDERS],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <section class="sidebar-preview" [class.mobile-preview]="memory.isMobile()" [class.dark]="state.endsWith('-dark')" [attr.data-color-mode]="state.endsWith('-dark') ? 'dark' : null"
       [class.tablet-preview]="state === 'tablet'" data-testid="demo-sidebar-preview" aria-label="项目导航预览">
       <app-workspace-sidebar-panel [template]="memory.surface" />
+      @if (memory.loginModalOpen()) {
+        <app-login-modal
+          (close)="memory.closeLoginModal()"
+          (login)="memory.notePreviewOnlyAuth()"
+          (signup)="memory.notePreviewOnlyAuth()"
+          (resetPassword)="memory.notePreviewOnlyAuth()"
+          (localMode)="memory.notePreviewOnlyAuth()" />
+      }
       <div class="preview-content">
         @if (!memory.isSidebarOpen()) {
           <button type="button" (click)="memory.isSidebarOpen.set(true)">打开项目导航</button>
         }
       </div>
     </section>
-    <p class="preview-note">只使用本页虚拟数据；工具入口不请求麦克风或登录。</p>
+    <p class="preview-note">只使用本页虚拟数据；不请求麦克风，也不提交认证。</p>
     <p role="status" data-testid="sidebar-preview-result">{{ memory.result() }}</p>
   `,
   styles: [`

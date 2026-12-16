@@ -1,9 +1,9 @@
 {
   "format": "SUPABASE_SCHEMA_MIGRATIONS_V1",
   "source": "mcp__supabase.execute_sql",
-  "capturedAtUtc": "2026-12-12T11:04:42.154755Z",
+  "capturedAtUtc": "2026-12-16T10:41:44.972018+00:00",
   "projectRef": "fkhihclpghmmtbbywvoj",
-  "sourceGitSha": "e294de14efe7243a94bc432c18a6c8ba536e4393",
+  "sourceGitSha": "78e9166894746619ed4548502533dd470af6bb8d",
   "query": "Read-only MCP schema_migrations count and statement fingerprints after the 20261212093854 task-structure parking NULL migration.",
   "rows": [
     {
@@ -997,21 +997,45 @@
     {
       "version": "20261212093854",
       "name": "task_structure_parking_null_semantics"
+    },
+    {
+      "version": "20261213105334",
+      "name": "attachment_restore_hold_release"
+    },
+    {
+      "version": "20261213105403",
+      "name": "widget_register_owner_history_generation"
+    },
+    {
+      "version": "20261213105436",
+      "name": "widget_rotate_receipts"
+    },
+    {
+      "version": "20261213105504",
+      "name": "widget_summary_dock_completion_filter"
+    },
+    {
+      "version": "20261213105529",
+      "name": "widget_bootstrap_tickets"
+    },
+    {
+      "version": "20261216104035",
+      "name": "widget_summary_binding_finalize"
     }
   ],
-  "rowCount": 248,
-  "canonicalRowsSha256": "75DE40B0974439A1C305F5D925B67D4A8D23EF78AA97F2B45A1FFA2D4BABFC19",
-  "expectedGitSha": "e294de14efe7243a94bc432c18a6c8ba536e4393",
+  "rowCount": 254,
+  "canonicalRowsSha256": "4816675C1B5A535658B5B4771F71E9C339C827981E605DC8061C2398C2163742",
+  "expectedGitSha": "78e9166894746619ed4548502533dd470af6bb8d",
   "maxAgeSeconds": 86400,
   "sourceEvidence": {
     "tool": "mcp__supabase.execute_sql",
-    "queryId": "direct-mcp-ledger-readback-task-structure-parking-null-20261212",
-    "query": "Read-only MCP schema_migrations count, ordered PostgreSQL statement-array MD5, per-statement SHA-256, and target-row byte attestation.",
-    "resultRowCount": 248,
-    "captureMethod": "Read back the 248-row production ledger after the target migration; matched the source statement byte-for-byte and recomputed the canonical rows digest locally.",
-    "ledgerContentMd5": "bb407013ed185e46488e69a6eedec383",
-    "prefixLedgerContentMd5": "1fd936ea67c9441e8ba57f7555baf6b2",
-    "readbackReceipt": "docs/audits/2026-12-12-production-ledger-task-parking-null-readback.json",
+    "queryId": "direct-mcp-ledger-readback-widget-summary-binding-applied-20261216",
+    "query": "Read-only mcp__supabase.execute_sql ledger count, ordered rows, full ledger content MD5, and finalize-row statement digests after root apply.",
+    "resultRowCount": 254,
+    "captureMethod": "Direct read-only MCP readback observed 254 production ledger rows after root applied widget_summary_binding_finalize. The 253-row prefix ledgerContentMd5 matched the pre-apply snapshot exactly; the server-assigned row 20261216104035 matched name, one joined-LF source digest 40b7..., and unchanged widget identity digests. Canonical rows digest was recomputed locally.",
+    "ledgerContentMd5": "f9759cbd09f29a95d18ea007f22d8ce8",
+    "prefixLedgerContentMd5": "e6faeb4e757d2b54bf3c0fe52a7220d8",
+    "readbackReceipt": "docs/audits/2026-12-16-widget-summary-binding-finalize-production-receipt.json",
     "productionWrites": 0,
     "catalogCapturedAtUtc": "2026-12-01T06:10:18.625241+00:00",
     "catalogFileSha256": "58983ba3c9282fdeccfaff8ae7532183fae17ec991078c1bfa96b4859a6e69de",
@@ -1554,22 +1578,93 @@
     "preForwardFixture": "src/tests/fixtures/20261201-ledger-before-forward-plan.json",
     "preForwardFixtureSha256": "149c9a693310f4a657f4ad3dc05335e7be5896112615e1663215f5f967b9bf67",
     "forwardEvidence": "docs/audits/2026-12-01-production-db-chain-receipt.json",
-    "refreshPreviousCaptureAtUtc": "2026-12-01T06:13:14.736254Z",
-    "refreshEvidencePath": "docs/audits/2026-12-12-production-ledger-task-parking-null-readback.json",
+    "refreshPreviousCaptureAtUtc": "2026-12-16T10:12:12.571219+00:00",
+    "refreshEvidencePath": "docs/audits/2026-12-16-widget-summary-binding-finalize-production-receipt.json",
     "queryIdKind": "local capture label, not a server-supplied request ID",
     "baselineRows": 225,
     "baselineContentMd5": "06af86065aee8b3abafae01a236ede9c",
     "selectedReceipt": "docs/audits/2026-12-07-selected-production-receipt.json",
     "policyInitplanReceipt": "docs/audits/2026-12-07-policy-initplan-production-receipt.json",
     "previousSnapshot": {
+      "sourceGitSha": "78e9166894746619ed4548502533dd470af6bb8d",
+      "capturedAtUtc": "2026-12-16T10:12:12.571219+00:00",
+      "rowCount": 253,
+      "canonicalRowsSha256": "BB58C7F64E2B2BD12DF7234FF5D987EF7960C66C8F55BA06D51EEE11A46D2788",
+      "ledgerContentMd5": "e6faeb4e757d2b54bf3c0fe52a7220d8"
+    },
+    "sourceFileState": "UNCOMMITTED_WORKTREE_REFRESH_OVER_COMMITTED_HEAD",
+    "sourceCommittedInGitSha": false,
+    "sourceGitShaRole": "Post-apply readback baseline; exact migration bytes were committed in d2651474abb66eb20b3c06c89bb76f854d927256, while this receipt/snapshot refresh remains an uncommitted local review artifact.",
+    "resultBoundaryId": "f6d3f9b4-507f-45e8-946e-81a472ecb80e",
+    "prefixRowCount": 253,
+    "observedAppliedRows": [
+      {
+        "version": "20261213105334",
+        "name": "attachment_restore_hold_release"
+      },
+      {
+        "version": "20261213105403",
+        "name": "widget_register_owner_history_generation"
+      },
+      {
+        "version": "20261213105436",
+        "name": "widget_rotate_receipts"
+      },
+      {
+        "version": "20261213105504",
+        "name": "widget_summary_dock_completion_filter"
+      },
+      {
+        "version": "20261213105529",
+        "name": "widget_bootstrap_tickets"
+      }
+    ],
+    "priorRefreshSnapshot": {
       "sourceGitSha": "d1dd17d457d76015e4c01481a321aa31fd99ff61",
       "capturedAtUtc": "2026-12-07T02:47:57.722538+00:00",
       "rowCount": 225,
       "canonicalRowsSha256": "DCF7FAB1DA11A94220C4D5D6547C4FF89EF910E3494F4FDAF3423D5435303272"
     },
-    "sourceFileState": "UNCOMMITTED_WORKTREE",
-    "sourceCommittedInGitSha": false,
-    "sourceGitShaRole": "ledger capture baseline; exact migration bytes were matched from the uncommitted working tree"
+    "executionReceipt": {
+      "path": "docs/audits/2026-12-16-widget-summary-binding-finalize-production-receipt.json",
+      "sha256": "0b4e11adedb51e247c5578c55748833d20ef3e8081b8577c8cee91b39139a37c",
+      "generatedAtUtc": "2026-12-16T10:46:12.233Z",
+      "updatedAtUtc": "2026-12-16T11:00:35.524Z"
+    },
+    "observedMigrationApplication": {
+      "sourceVersion": "20261216010000",
+      "serverLedgerVersion": "20261216104035",
+      "serverLedgerName": "widget_summary_binding_finalize",
+      "sourceSha256": "40b7a77e81713de5b1d58f1a781182af50f8a3eaa8cbe6f1081de817b7fdf607",
+      "applyMigrationReturnedIdentity": false,
+      "identityRecordedFromReadback": true,
+      "postgrestSchemaCacheProbe": "PASS_HTTP_200_DEVICE_MISMATCH"
+    },
+    "snapshotHistory": [
+      {
+        "stage": "2026-12-07 direct-MCP refresh",
+        "sourceGitSha": "d1dd17d457d76015e4c01481a321aa31fd99ff61",
+        "capturedAtUtc": "2026-12-07T02:47:57.722538+00:00",
+        "rowCount": 225,
+        "canonicalRowsSha256": "DCF7FAB1DA11A94220C4D5D6547C4FF89EF910E3494F4FDAF3423D5435303272"
+      },
+      {
+        "stage": "2026-12-12 task-parking refresh",
+        "sourceGitSha": "e294de14efe7243a94bc432c18a6c8ba536e4393",
+        "capturedAtUtc": "2026-12-12T11:04:42.154755Z",
+        "rowCount": 248,
+        "canonicalRowsSha256": "75DE40B0974439A1C305F5D925B67D4A8D23EF78AA97F2B45A1FFA2D4BABFC19",
+        "ledgerContentMd5": "bb407013ed185e46488e69a6eedec383"
+      },
+      {
+        "stage": "2026-12-16 pre-finalize-apply widget-hold readback",
+        "sourceGitSha": "78e9166894746619ed4548502533dd470af6bb8d",
+        "capturedAtUtc": "2026-12-16T10:12:12.571219+00:00",
+        "rowCount": 253,
+        "canonicalRowsSha256": "BB58C7F64E2B2BD12DF7234FF5D987EF7960C66C8F55BA06D51EEE11A46D2788",
+        "ledgerContentMd5": "e6faeb4e757d2b54bf3c0fe52a7220d8"
+      }
+    ]
   },
   "statementDigests": [
     {
@@ -5490,6 +5585,73 @@
       "statement_sha256s": [
         "15058d7ceac945ade77de231b5ec4dab69214439ec81458e09d96ec48062590b"
       ]
+    },
+    {
+      "version": "20261213105334",
+      "name": "attachment_restore_hold_release",
+      "statement_md5": "3b18bb69ace7b214d46463e30b5052f8",
+      "statement_count": 1,
+      "joined_lf_sha256": "d4e0119981a2310a490bdf5b9793ddbb526be5386ffedcc27a9d44740e9f6edf",
+      "statement_sha256s": [
+        "d4e0119981a2310a490bdf5b9793ddbb526be5386ffedcc27a9d44740e9f6edf"
+      ],
+      "statements_pg_array_sha256": "9bf2a32701ff2967cb4cf251253facc0883b46fb1822371fc52257b4d2e4944a"
+    },
+    {
+      "version": "20261213105403",
+      "name": "widget_register_owner_history_generation",
+      "statement_md5": "a753d0da97404feea5ff88d305a5947b",
+      "statement_count": 1,
+      "joined_lf_sha256": "35b6179a9c1a4d8d13e5046fecfdbf8cf54f4909608350b256688cef38902458",
+      "statement_sha256s": [
+        "35b6179a9c1a4d8d13e5046fecfdbf8cf54f4909608350b256688cef38902458"
+      ],
+      "statements_pg_array_sha256": "e6116f11ffc1552197f6b873bf0e1ce31e44e1413f1af0fb643c2ca8410c76ff"
+    },
+    {
+      "version": "20261213105436",
+      "name": "widget_rotate_receipts",
+      "statement_md5": "498cf961201bf1cc29a86387e147438f",
+      "statement_count": 1,
+      "joined_lf_sha256": "3481011f15387f568c9fc67b09cb2c9cfdacd4bee9c3123457782190c9c637a2",
+      "statement_sha256s": [
+        "3481011f15387f568c9fc67b09cb2c9cfdacd4bee9c3123457782190c9c637a2"
+      ],
+      "statements_pg_array_sha256": "2d8b584c2eced86709ac238aeac836d6fdb686040bd8c8607069ca6fcd7aeadf"
+    },
+    {
+      "version": "20261213105504",
+      "name": "widget_summary_dock_completion_filter",
+      "statement_md5": "42ac312d24ea92f4968576e8982fe54f",
+      "statement_count": 1,
+      "joined_lf_sha256": "5b1f890859971b6893e59526be9d03b4875b6aa5a442d9721720282688e4e30d",
+      "statement_sha256s": [
+        "5b1f890859971b6893e59526be9d03b4875b6aa5a442d9721720282688e4e30d"
+      ],
+      "statements_pg_array_sha256": "b1f872cc1daabf7c51cbecf19899098db9c33534a836c302aa19c176bb7e8cfe"
+    },
+    {
+      "version": "20261213105529",
+      "name": "widget_bootstrap_tickets",
+      "statement_md5": "2fb4d52155f7424e3b76b56031b1c7de",
+      "statement_count": 1,
+      "joined_lf_sha256": "2bbaaa01d17c00f8d2018756c8110a920fb6d2974c4f43166d57d9e62561ec68",
+      "statement_sha256s": [
+        "2bbaaa01d17c00f8d2018756c8110a920fb6d2974c4f43166d57d9e62561ec68"
+      ],
+      "statements_pg_array_sha256": "44c8bacac996fa60da167d5e0787a5feec8632b893f9a81bea117658420c057c"
+    },
+    {
+      "version": "20261216104035",
+      "name": "widget_summary_binding_finalize",
+      "statement_md5": "8c30eda00e2bb0e5f6f349b1d5de568a",
+      "statement_count": 1,
+      "joined_lf_md5": "e18563931d25fecfe660bd8de9e2a04f",
+      "joined_lf_sha256": "40b7a77e81713de5b1d58f1a781182af50f8a3eaa8cbe6f1081de817b7fdf607",
+      "statement_sha256s": [
+        "40b7a77e81713de5b1d58f1a781182af50f8a3eaa8cbe6f1081de817b7fdf607"
+      ],
+      "statements_pg_array_sha256": "6f3515e967235a0dc32aff2add927b685262f6c31f91b280433e891a775340a9"
     }
   ]
 }

@@ -3,6 +3,7 @@ import { expect, it, vi } from 'vitest';
 import type { Task } from '../../../../models';
 import type { RetryOperationHandler, RetryQueueItem, RetryQueueService } from './retry-queue.service';
 import { asTimeoutHandle } from './retry-queue-indexeddb.spec-helpers';
+import { TIMEOUT_CONFIG } from '../../../../config';
 
 type MockFn = ReturnType<typeof vi.fn>;
 type SpyInstance = ReturnType<typeof vi.spyOn>;
@@ -370,5 +371,85 @@ export function registerRetryQueueServiceLifecycleSpecs(
       '忽略过期的重试队列加载结果',
       expect.objectContaining({ stage: 'loadFromStorage:init-db' }),
     );
+  });
+
+  it('flushStorageOnDestroy 真实等待 in-flight mutation tail 后再 flush', async () => {
+    const { service } = getContext();
+    const persistNow = vi.spyOn(service as unknown as { persistNow: () => Promise<void> }, 'persistNow').mockResolvedValue(undefined);
+    const close = vi.spyOn(service, 'closeStorageConnections').mockResolvedValue(undefined);
+    let releaseMutation!: () => void;
+    const gate = new Promise<void>(resolve => { releaseMutation = resolve; });
+    const mutation = (service as unknown as { runQueueMutation: <T>(mutation: () => Promise<T>) => Promise<T> })
+      .runQueueMutation(async () => { await gate; });
+    const flush = (service as unknown as { flushStorageOnDestroy: () => Promise<void> }).flushStorageOnDestroy();
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(persistNow).not.toHaveBeenCalled();
+
+    releaseMutation();
+    await mutation;
+    await flush;
+
+    expect(persistNow).toHaveBeenCalledTimes(1);
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it('whenQueueMutationsSettled 在 tail 结算后清除 timer', async () => {
+    const { service } = getContext();
+    vi.useFakeTimers();
+    try {
+      let releaseMutation!: () => void;
+      const gate = new Promise<void>(resolve => { releaseMutation = resolve; });
+      const mutation = (service as unknown as { runQueueMutation: <T>(mutation: () => Promise<T>) => Promise<T> })
+        .runQueueMutation(async () => { await gate; });
+      const settled = (service as unknown as { whenQueueMutationsSettled: (ms: number) => Promise<boolean> })
+        .whenQueueMutationsSettled(TIMEOUT_CONFIG.QUICK);
+
+      expect(vi.getTimerCount()).toBe(1);
+      releaseMutation();
+      await mutation;
+      expect(await settled).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('flushStorageOnDestroy 真实超时跳过 flush、告警并关闭连接', async () => {
+    const { service, loggerCategory } = getContext();
+    loggerCategory.warn.mockClear();
+    vi.useFakeTimers();
+    try {
+      const persistNow = vi.spyOn(service as unknown as { persistNow: () => Promise<void> }, 'persistNow').mockResolvedValue(undefined);
+      const close = vi.spyOn(service, 'closeStorageConnections').mockResolvedValue(undefined);
+      let releaseMutation!: () => void;
+      const never = new Promise<void>(resolve => { releaseMutation = resolve; });
+      const mutation = (service as unknown as { runQueueMutation: <T>(mutation: () => Promise<T>) => Promise<T> })
+        .runQueueMutation(async () => { await never; });
+      const flush = (service as unknown as { flushStorageOnDestroy: () => Promise<void> }).flushStorageOnDestroy();
+
+      await vi.advanceTimersByTimeAsync(TIMEOUT_CONFIG.QUICK);
+      await flush;
+
+      expect(persistNow).not.toHaveBeenCalled();
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(loggerCategory.warn).toHaveBeenCalledWith(expect.stringContaining('超时'));
+      releaseMutation();
+      await mutation;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('flushStorageOnDestroy 无待处理 mutation 时正常 flush', async () => {
+    const { service } = getContext();
+    const persistNow = vi.spyOn(service as unknown as { persistNow: () => Promise<void> }, 'persistNow').mockResolvedValue(undefined);
+    const close = vi.spyOn(service, 'closeStorageConnections').mockResolvedValue(undefined);
+
+    await (service as unknown as { flushStorageOnDestroy: () => Promise<void> }).flushStorageOnDestroy();
+
+    expect(persistNow).toHaveBeenCalledTimes(1);
+    expect(close).toHaveBeenCalledTimes(1);
   });
 }

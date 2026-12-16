@@ -42,6 +42,68 @@ const ISSUE_KEYS = new Set([
 const REDEEM_KEYS = new Set(['action', 'ticketId', 'ticket']);
 const HEX64 = /^[0-9a-f]{64}$/;
 const RPC_CODE = /^[A-Z][A-Z0-9_]{2,95}$/;
+const ISSUE_TIMING_MAX_MS = 600_000;
+
+type TicketIssueTimingStages = {
+  limitsMs: number | null;
+  ipRateLimitMs: number | null;
+  deviceRateLimitMs: number | null;
+  deviceLookupMs: number | null;
+  sealMs: number | null;
+};
+
+let widgetLimitsInFlight: ReturnType<typeof loadWidgetLimits> | null = null;
+
+/**
+ * Coalesce only in-flight reads. Completed reads are intentionally not reused: a stale higher
+ * rate limit after config rollback would weaken enforcement for the cache TTL.
+ */
+function loadWidgetLimitsShared(client: Client): ReturnType<typeof loadWidgetLimits> {
+  if (widgetLimitsInFlight !== null) return widgetLimitsInFlight;
+  const pending = loadWidgetLimits(client);
+  widgetLimitsInFlight = pending;
+  const clear = () => {
+    if (widgetLimitsInFlight === pending) widgetLimitsInFlight = null;
+  };
+  void pending.then(clear, clear);
+  return pending;
+}
+
+function boundedElapsedMs(startedAt: number): number {
+  const elapsed = performance.now() - startedAt;
+  if (!Number.isFinite(elapsed) || elapsed <= 0) return 0;
+  return Math.min(ISSUE_TIMING_MAX_MS, Math.round(elapsed));
+}
+
+function classifyIssueTimingOutcome(error: unknown): string {
+  if (!(error instanceof RequestError)) return 'failed';
+  if (error.status === 429) return 'rate-limited';
+  if (error.status === 409) return 'conflict';
+  if (error.status === 503) return 'unavailable';
+  return error.status >= 500 ? 'failed' : 'rejected';
+}
+
+function emitIssueTiming(
+  phase: BootstrapTicketPhase,
+  outcome: string,
+  startedAt: number,
+  stages: TicketIssueTimingStages,
+): void {
+  const payload = {
+    surface: 'edge',
+    phase,
+    outcome,
+    totalMs: boundedElapsedMs(startedAt),
+    stages: {
+      limitsMs: stages.limitsMs,
+      ipRateLimitMs: stages.ipRateLimitMs,
+      deviceRateLimitMs: stages.deviceRateLimitMs,
+      deviceLookupMs: stages.deviceLookupMs,
+      sealMs: stages.sealMs,
+    },
+  };
+  console.log(`[WidgetTelemetry] widget_ticket_issue_timing ${JSON.stringify(payload)}`);
+}
 
 type Client = ReturnType<typeof createServiceRoleClient>;
 type DeviceRow = {
@@ -276,72 +338,107 @@ async function handleIssue(
   request: IssueRequest,
   headers: Record<string, string>,
 ): Promise<Response> {
-  const signingKey = requireSigningKey();
-  const limits = await loadWidgetLimits(client);
-  await enforceRateLimit(
-    client,
-    'ip',
-    await sha256Hex(`widget-bootstrap-ticket-ip:${getClientIp(req)}`),
-    limits.registerIpPerMinute,
-    limits.blockSeconds,
-  );
-  // IP rejection must not consume device quota. After that boundary, overlap
-  // the existing device charge with read-only lookup, preserving error priority.
-  const deviceRateKey = await sha256Hex(`widget-bootstrap-ticket-device:${request.deviceId}`);
-  const deviceLimit = enforceRateLimit(
-    client, 'device', deviceRateKey, limits.registerUserPerMinute, limits.blockSeconds,
-  );
-  // Attach both handlers immediately: a denied quota must not await a slow read,
-  // and a lookup rejection must remain handled even when quota returns first.
-  const deviceLookup = findDevice(client, request.deviceId, request.installationId).then(
-    value => ({ ok: true as const, value }),
-    error => ({ ok: false as const, error }),
-  );
-  await deviceLimit;
-  const lookup = await deviceLookup;
-  if (!lookup.ok) throw lookup.error;
-  const existing = lookup.value;
-  const secretHash = await sha256Hex(request.deviceSecret);
-  if (existing && existing.secret_hash !== secretHash) {
-    throw new RequestError(409, 'WIDGET_DEVICE_IDENTITY_CONFLICT', 'Widget device identity conflict');
-  }
-
-  const nowMs = Date.now();
-  const payload: BootstrapTicketPayload = {
-    v: 1,
-    ticketId: request.ticketId,
-    phase: request.phase,
-    deviceId: request.deviceId,
-    installationId: request.installationId,
-    hostInstanceId: request.hostInstanceId,
-    bootstrapNonce: request.bootstrapNonce,
-    instanceId: request.instanceId,
-    sizeBucket: request.sizeBucket,
-    clientVersion: request.clientVersion,
-    pendingPushToken: request.pendingPushToken,
-    originOwnerUserId: request.originOwnerUserId,
-    secretHash,
-    deviceOwnerUserId: existing?.user_id ?? null,
-    deviceBindingGeneration: existing?.binding_generation ?? null,
-    deviceTokenHash: existing?.token_hash ?? null,
-    issuedAtMs: nowMs,
-    expiresAtMs: nowMs + BOOTSTRAP_TICKET_LIMITS.ttlMs,
+  const startedAt = performance.now();
+  const stages: TicketIssueTimingStages = {
+    limitsMs: null,
+    ipRateLimitMs: null,
+    deviceRateLimitMs: null,
+    deviceLookupMs: null,
+    sealMs: null,
   };
-  const ticket = await sealBootstrapTicket(payload, signingKey, nowMs);
-  return jsonResponse({
-    ok: true,
-    protocolVersion: 3,
-    ticketId: request.ticketId,
-    ticket,
-    phase: request.phase,
-    deviceId: request.deviceId,
-    installationId: request.installationId,
-    hostInstanceId: request.hostInstanceId,
-    bootstrapNonce: request.bootstrapNonce,
-    instanceId: request.instanceId,
-    originOwnerUserId: request.originOwnerUserId,
-    expiresAtMs: payload.expiresAtMs,
-  }, headers, 200);
+  let outcome = 'failed';
+  try {
+    const signingKey = requireSigningKey();
+    const limitsStartedAt = performance.now();
+    const limits = await loadWidgetLimitsShared(client);
+    stages.limitsMs = boundedElapsedMs(limitsStartedAt);
+
+    const ipLimitStartedAt = performance.now();
+    try {
+      await enforceRateLimit(
+        client,
+        'ip',
+        await sha256Hex(`widget-bootstrap-ticket-ip:${getClientIp(req)}`),
+        limits.registerIpPerMinute,
+        limits.blockSeconds,
+      );
+    } finally {
+      stages.ipRateLimitMs = boundedElapsedMs(ipLimitStartedAt);
+    }
+
+    // IP rejection must not consume device quota. After that boundary, overlap the
+    // existing device charge with read-only lookup, preserving error priority.
+    const deviceRateKey = await sha256Hex(`widget-bootstrap-ticket-device:${request.deviceId}`);
+    const deviceLimitStartedAt = performance.now();
+    const deviceLimit = enforceRateLimit(
+      client, 'device', deviceRateKey, limits.registerUserPerMinute, limits.blockSeconds,
+    );
+    // Attach both handlers immediately: a denied quota must not await a slow read,
+    // and a lookup rejection must remain handled even when quota returns first.
+    const deviceLookupStartedAt = performance.now();
+    const deviceLookup = findDevice(client, request.deviceId, request.installationId).then(
+      value => ({ ok: true as const, value, elapsedMs: boundedElapsedMs(deviceLookupStartedAt) }),
+      error => ({ ok: false as const, error, elapsedMs: boundedElapsedMs(deviceLookupStartedAt) }),
+    );
+    try {
+      await deviceLimit;
+    } finally {
+      stages.deviceRateLimitMs = boundedElapsedMs(deviceLimitStartedAt);
+    }
+    const lookup = await deviceLookup;
+    stages.deviceLookupMs = lookup.elapsedMs;
+    if (!lookup.ok) throw lookup.error;
+    const existing = lookup.value;
+    const secretHash = await sha256Hex(request.deviceSecret);
+    if (existing && existing.secret_hash !== secretHash) {
+      throw new RequestError(409, 'WIDGET_DEVICE_IDENTITY_CONFLICT', 'Widget device identity conflict');
+    }
+
+    const nowMs = Date.now();
+    const payload: BootstrapTicketPayload = {
+      v: 1,
+      ticketId: request.ticketId,
+      phase: request.phase,
+      deviceId: request.deviceId,
+      installationId: request.installationId,
+      hostInstanceId: request.hostInstanceId,
+      bootstrapNonce: request.bootstrapNonce,
+      instanceId: request.instanceId,
+      sizeBucket: request.sizeBucket,
+      clientVersion: request.clientVersion,
+      pendingPushToken: request.pendingPushToken,
+      originOwnerUserId: request.originOwnerUserId,
+      secretHash,
+      deviceOwnerUserId: existing?.user_id ?? null,
+      deviceBindingGeneration: existing?.binding_generation ?? null,
+      deviceTokenHash: existing?.token_hash ?? null,
+      issuedAtMs: nowMs,
+      expiresAtMs: nowMs + BOOTSTRAP_TICKET_LIMITS.ttlMs,
+    };
+    const sealStartedAt = performance.now();
+    const ticket = await sealBootstrapTicket(payload, signingKey, nowMs);
+    stages.sealMs = boundedElapsedMs(sealStartedAt);
+    outcome = 'issued';
+    return jsonResponse({
+      ok: true,
+      protocolVersion: 3,
+      ticketId: request.ticketId,
+      ticket,
+      phase: request.phase,
+      deviceId: request.deviceId,
+      installationId: request.installationId,
+      hostInstanceId: request.hostInstanceId,
+      bootstrapNonce: request.bootstrapNonce,
+      instanceId: request.instanceId,
+      originOwnerUserId: request.originOwnerUserId,
+      expiresAtMs: payload.expiresAtMs,
+    }, headers, 200);
+  } catch (error) {
+    outcome = classifyIssueTimingOutcome(error);
+    throw error;
+  } finally {
+    emitIssueTiming(request.phase, outcome, startedAt, stages);
+  }
 }
 
 function readRpcFailure(value: unknown): RpcFailure | null {
@@ -575,7 +672,7 @@ async function handleRedeem(
   const signingKey = requireSigningKey();
   // Construct privileged RPC authority in this lexical flow, once and only after JWT verification.
   const client = createServiceRoleClient();
-  const limits = await loadWidgetLimits(client);
+  const limits = await loadWidgetLimitsShared(client);
   await enforceRateLimit(
     client,
     'ip',

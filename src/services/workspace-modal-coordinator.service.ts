@@ -9,6 +9,7 @@
  * bindings continue to work unchanged.
  */
 import { Injectable, inject, signal } from '@angular/core';
+import { UI_CONFIG } from '../config';
 import { Router } from '@angular/router';
 import { ToastService } from './toast.service';
 import { GlobalErrorHandler } from './global-error-handler.service';
@@ -262,6 +263,9 @@ export class WorkspaceModalCoordinatorService {
     this.setModalLoading('login', true);
     try {
       const component = await this.modalLoader.loadLoginModal();
+      // Clear only the stale error: an ordinary login must not flip relogin mode
+      // (shouldShowSettingsAuthForm) or touch the settings password/email state.
+      this.authCoord.authError.set(null);
       this._loginModalRef = this.dynamicModal.open(component, {
         inputs: {
           authError: this.authCoord.authError(),
@@ -278,6 +282,7 @@ export class WorkspaceModalCoordinatorService {
           resetPassword: (email: unknown) => this._callbacks.handleResetPasswordFromModal?.(email as string),
           localMode: () => this._callbacks.handleLocalModeFromModal?.()
         },
+        zIndex: UI_CONFIG.AUTH_MODAL_Z_INDEX,
         closeOnBackdropClick: false,
         closeOnEscape: false
       });

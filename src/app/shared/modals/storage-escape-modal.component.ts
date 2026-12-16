@@ -1,6 +1,7 @@
 import { Component, EventEmitter, Input, Output, signal, computed, ChangeDetectionStrategy } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { QueuedAction, DeadLetterItem } from '../../../services/action-queue.service';
+import { projectActionQueueDeadLetterCounts } from '../../../services/action-queue-dead-letter-counts.helpers';
 
 /**
  * 复制成功 toast 的显示时长（毫秒）。
@@ -183,8 +184,10 @@ export class StorageEscapeModalComponent {
   /** 待处理操作数量 */
   readonly pendingCount = computed(() => this.data?.queue?.length ?? 0);
   
-  /** 死信队列数量 */
-  readonly deadLetterCount = computed(() => this.data?.deadLetter?.length ?? 0);
+  /** 死信队列数量（共享 ActionQueue 计数投影） */
+  readonly deadLetterCount = computed(
+    () => projectActionQueueDeadLetterCounts(this.data?.deadLetter ?? []).total,
+  );
   
   /** 格式化的 JSON 数据 */
   readonly formattedJsonData = computed(() => {
