@@ -70,6 +70,18 @@ function createController(
 }
 
 describe('WorkspaceShellAndroidWidgetBootstrapCompletionController', () => {
+  it('does not reuse a gesture wait after the opaque ticket changes', async () => {
+    const { controller, completeAndroidBootstrap } = createController();
+    const request = { ...BOOTSTRAP_REQUEST, deviceSecret: null,
+      bootstrapTicket: 'v1.abcdefghijklmnop.abcdefghijklmnopqrstuv',
+      bootstrapTicketId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' };
+    completeAndroidBootstrap.mockResolvedValue({ ok: true, value: createCallbackResult() });
+    await controller.complete(request);
+    expect(controller.isAwaitingCallback({ ...request })).toBe(true);
+    expect(controller.isAwaitingCallback({ ...request,
+      bootstrapTicket: 'v1.ponmlkjihgfedcba.abcdefghijklmnopqrstuv' })).toBe(false);
+  });
+
   it('navigates after successful completion and keeps the request for a possible reload', async () => {
 
     const callback = createCallbackResult();
