@@ -770,6 +770,7 @@ describe('DemoDashboardPreviewComponent', () => {
   it.each([
     ['failures-focus', null, 'focus-conflict-recovery'],
     ['failures-focus-dark', 'dark', 'focus-conflict-recovery'],
+    ['failures-focus-identity', null, 'focus-conflict-recovery'],
     ['failures-task-replay', null, 'task-replay-conflict-recovery'],
     ['failures-task-replay-dark', 'dark', 'task-replay-conflict-recovery'],
   ] as const)('mounts the flat real recovery surface for %s without automatic writes', async (state, mode, recoveryId) => {

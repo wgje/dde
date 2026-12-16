@@ -16,9 +16,14 @@ import { FocusConflictRecoveryService } from './focus-conflict-recovery.service'
 import { LocalMutationStartupRecoveryService } from './local-mutation-startup-recovery.service';
 import { QueueBackupService } from './queue-backup.service';
 import { UserSessionService } from './user-session.service';
+import { legacyFocusConflictReplacementOperationId, payloadBoundFocusConflictReplacementOperationId } from './focus-conflict-archive.helpers';
+import { applyFocusConflictArchiveBackup, readFocusConflictArchiveBackupRecord } from './focus-conflict-archive-backup.helpers';
+import { filterArchivedFocusActions } from './focus-conflict-archive-queue.helpers';
+import type { FocusSessionPayload } from './action-queue.types';
 import {
   createActionQueueServiceTestInjector,
   resetActionQueueServiceMocks,
+  mockSyncWriterLeaseService,
 } from './action-queue-service-test-harness.spec-helpers';
 import {
   focusConflictItem,
@@ -116,5 +121,82 @@ describe('FocusConflictRecoveryService durable storage integration', () => {
     expect(harness.service.storage.deadLetterQueue()).toEqual([]);
     expect(await harness.backup.restoreDeadLetters('user-1')).toEqual([]);
     expect(await harness.backup.restoreFocusConflictArchives('user-1')).toHaveLength(1);
+  });
+
+  it.each(['apply-local', 'keep-remote'] as const)('preserves a legacy orphan and identical source copies before explicit %s, including export/restore', async decision => {
+    const h = createHarness();
+    await h.service.reloadFromStorageForCurrentOwner();
+    const item = focusConflictItem('user-1', 'legacy-orphan');
+    item.action.id = crypto.randomUUID(); item.action.operationId = crypto.randomUUID();
+    const duplicates = [structuredClone(item), structuredClone(item)];
+    h.service.storage.deadLetterQueue.set(duplicates); h.service.storage.deadLetterSize.set(2);
+    localStorage.setItem(`${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.user-1`, JSON.stringify(duplicates));
+    await h.backup.backupDeadLetters(duplicates, 'user-1');
+    const payload = structuredClone(item.action.payload as FocusSessionPayload);
+    payload.record.updatedAt = '2026-01-01T00:03:00.000Z';
+    payload.record.snapshot.savedAt = payload.record.updatedAt;
+    payload.record.endedAt = payload.record.snapshot.focusMode ? null : payload.record.updatedAt;
+    const legacyOperationId = legacyFocusConflictReplacementOperationId(item.action.operationId);
+    const legacyActionId = await h.service.enqueueDurablyForOwner('user-1', {
+      type: 'update', entityType: 'focus-session', entityId: item.action.entityId,
+      payload, operationId: legacyOperationId, priority: 'critical',
+    }, { deferProcessing: true });
+    expect(legacyActionId).toBeTruthy();
+    const legacy = structuredClone(h.service.pendingActions()[0]);
+    h.focusSync.readFocusSessionById.mockResolvedValue({ ok: true, value: focusRemoteEvidence(item).record });
+    const result = await h.recovery.recoverRemoteFocusConflict(item.action.id, item, decision);
+    expect(result).toMatchObject({ status: 'resolved' });
+    expect(h.service.deadLetterQueue()).toEqual([]);
+    expect(await h.backup.restoreDeadLetters('user-1')).toEqual([]);
+    const exported = JSON.parse(JSON.stringify(await readFocusConflictArchiveBackupRecord('user-1')));
+    expect(exported.archives).toHaveLength(1);
+    expect(exported.supersededAttempts).toHaveLength(1);
+    expect(exported.supersededAttempts[0].item.action.payload).toEqual(legacy.payload);
+    expect(exported.supersededAttempts[0].item.action.operationId).toBe(legacyOperationId);
+    expect(exported.supersededAttempts[0].item.reason).toContain('未确认其已应用');
+    expect(filterArchivedFocusActions([legacy], exported)).toEqual([]);
+    if (decision === 'apply-local') {
+      const next = h.service.pendingActions();
+      expect(next).toHaveLength(1);
+      expect(next[0].operationId).not.toBe(legacyOperationId);
+      expect(next[0].operationId).toBe(payloadBoundFocusConflictReplacementOperationId(item, next[0].payload as FocusSessionPayload));
+      expect(Date.parse((next[0].payload as FocusSessionPayload).record.updatedAt)).toBeGreaterThan(Date.parse(payload.record.updatedAt));
+    } else expect(h.service.pendingActions()).toEqual([]);
+    await applyFocusConflictArchiveBackup('user-1', exported, [...duplicates, exported.supersededAttempts[0].item], async () => undefined);
+    expect(await readFocusConflictArchiveBackupRecord('user-1')).toEqual(exported);
+    expect(await h.backup.restoreDeadLetters('user-1')).toEqual([]);
+  });
+
+  it('keeps a cross-tab lease until archive readback and nested enqueue borrows it', async () => {
+    let held = false;
+    mockSyncWriterLeaseService.requestLease.mockImplementation(async () => {
+      if (held) return null as never;
+      held = true;
+      return { tabId: 'shared-test-tab', lockName: 'global-test-owner', mode: 'idb-lease' as const,
+        signal: new AbortController().signal, release: vi.fn(async () => { held = false; }) };
+    });
+    const a = createHarness(); const b = createHarness();
+    await a.service.reloadFromStorageForCurrentOwner(); await b.service.reloadFromStorageForCurrentOwner();
+    const item = focusConflictItem('user-1', 'two-tabs');
+    a.service.storage.deadLetterQueue.set([item]); a.service.storage.deadLetterSize.set(1);
+    localStorage.setItem(`${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.user-1`, JSON.stringify([item]));
+    await a.backup.backupDeadLetters([item], 'user-1');
+    a.focusSync.readFocusSessionById.mockResolvedValue({ ok: true, value: focusRemoteEvidence(item).record });
+    const schedule = vi.spyOn(a.service.storage, 'requestQueueProcessing').mockImplementation(() => {
+      expect(held).toBe(false);
+    });
+    const original = a.backup.archiveFocusConflict.bind(a.backup);
+    const before = mockSyncWriterLeaseService.requestLease.mock.calls.length;
+    vi.spyOn(a.backup, 'archiveFocusConflict').mockImplementation(async (...args) => {
+      expect(held).toBe(true);
+      const competing = await b.service.runWithRecoveryWriterLease('user-1', async () => 'must-not-enter');
+      expect(competing).toEqual({ status: 'lease-unavailable' });
+      return original(...args);
+    });
+    expect(await a.recovery.recoverRemoteFocusConflict(item.action.id, item, 'apply-local')).toMatchObject({ status: 'resolved' });
+    expect(held).toBe(false);
+    expect(schedule).toHaveBeenCalledWith('focus-conflict-local-recovery');
+    // One recovery acquisition plus the refused competing tab; enqueue never re-acquires.
+    expect(mockSyncWriterLeaseService.requestLease.mock.calls.length - before).toBe(2);
   });
 });

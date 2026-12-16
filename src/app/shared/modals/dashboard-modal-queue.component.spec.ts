@@ -237,6 +237,18 @@ describe('DashboardModalComponent real queue template', () => {
     expect(queue.clearDeadLetterQueue).not.toHaveBeenCalled();
   });
 
+  it('routes Focus payload mismatch to explicit recovery and hides technical detail by default', () => {
+    const item = failedItem('focus-mismatch', true);
+    deadLetters.set([{ ...item, reason: 'operation_id_payload_mismatch',
+      action: { ...item.action, lastError: 'operation_id_payload_mismatch' } }]);
+    render();
+    expect(fixture.nativeElement.textContent).toContain('先前操作与当前载荷不同');
+    expect(fixture.nativeElement.querySelector('[data-testid="focus-apply-local"]')).toBeTruthy();
+    expect(fixture.nativeElement.querySelector('[data-testid="dead-letter-dismiss"]')).toBeNull();
+    expect(fixture.nativeElement.querySelector('[data-testid="dead-letter-section"] h3')?.textContent).toContain('冲突待核对 (1)');
+    expect(button('全部清空').disabled).toBe(true);
+  });
+
   it('keeps the archive-aware queue evidence export reachable when full recovery is blocked', () => {
     deadLetters.set([failedItem('focus-1', true)]);
     queue.queueFrozen.set(true); render();

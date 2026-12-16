@@ -1,6 +1,6 @@
 import { isResolvedProjectConflictSource, type ProjectConflictResolutionArchive } from './project-conflict-resolution-settlement.helpers';
 import { projectArchiveJsonValue } from './project-conflict-archive-json.helpers';
-import type { QueuedAction } from './action-queue.types';
+import type { DeadLetterItem, QueuedAction } from './action-queue.types';
 import type { FocusConflictArchiveRecord } from './focus-conflict-archive.helpers';
 import { canonicalizePersistedValue } from './action-queue-identity.helpers';
 import { getQueuedActionOperationIdentity } from './action-queue-outbox-normalization.helpers';
@@ -22,18 +22,23 @@ function material(action: Row, json = false): string {
 
 /** Match stable operation identity and business material, independent of retry/sync-state normalization. */
 export function filterArchivedFocusActions<T>(items: readonly T[], archive: FocusConflictArchiveRecord | null): T[] {
-  if (!archive || (!archive.archives.length && !archive.projectResolutions?.length)) return [...items];
+  if (!archive || (!archive.archives.length && !archive.projectResolutions?.length
+    && !archive.supersededAttempts?.length)) return [...items];
   const archived = new Map<string, { signature: string; operation: string | null; project?: ProjectConflictResolutionArchive }>();
-  for (const entry of [...archive.archives, ...(archive.projectResolutions ?? [])]) {
-    const action = entry.item.action as unknown as Row;
-    const project = entry.decision === 'superseded-by-user-conflict-resolution' ? entry : undefined;
+  const addArchived = (source: DeadLetterItem, project?: ProjectConflictResolutionArchive): void => {
+    const action = source.action as unknown as Row;
     for (const alias of aliases(action)) {
       const signature = material(action, !!project);
       if (archived.has(alias) && (archived.get(alias)?.signature !== signature
         || archived.get(alias)?.operation !== getQueuedActionOperationIdentity(action['operationId']))) throw new Error('Focus archive action identity conflict');
       archived.set(alias, { signature, operation: getQueuedActionOperationIdentity(action['operationId']), project });
     }
+  };
+  for (const entry of archive.archives) addArchived(entry.item);
+  for (const entry of archive.projectResolutions ?? []) {
+    addArchived(entry.item, entry.decision === 'superseded-by-user-conflict-resolution' ? entry : undefined);
   }
+  for (const attempt of archive.supersededAttempts ?? []) addArchived(attempt.item);
   return items.filter(item => {
     const action = row(item);
     if (!action) return true;

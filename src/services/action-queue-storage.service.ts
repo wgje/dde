@@ -28,12 +28,13 @@ import { preserveQueueBackupWithoutWrite, QueueBackupService, type QueueBackupSt
 import { canonicalizePersistedValue, hasExactActionIdentity } from './action-queue-identity.helpers';
 import { saveLocalQueueMirrorForOwner } from './action-queue-owner-storage-queue-persistence';
 import { isPreservedRemoteFocusConflict } from './action-queue-dead-letter-counts.helpers';
-import type {
-  FocusConflictRemoteEvidence,
-  FocusConflictArchiveResult,
-  FocusConflictArchiveRecord,
-  FocusConflictLocalReplacement,
-  TaskReplayIdentityConflictArchiveResult,
+import {
+  isRecoverableFocusConflict,
+  type FocusConflictRemoteEvidence,
+  type FocusConflictArchiveResult,
+  type FocusConflictArchiveRecord,
+  type FocusConflictLocalReplacement,
+  type TaskReplayIdentityConflictArchiveResult,
 } from './focus-conflict-archive.helpers';
 import {
   buildTaskReplaySupersessionReservation,
@@ -995,20 +996,28 @@ export class ActionQueueStorageService {
   async archiveRemoteFocusConflict(
     itemId: string,
     evidence: FocusConflictRemoteEvidence,
-    options: { replacement?: FocusConflictLocalReplacement; observed?: DeadLetterItem } = {},
+    options: {
+      replacement?: FocusConflictLocalReplacement;
+      observed?: DeadLetterItem;
+      supersededAttempts?: DeadLetterItem[];
+      isCurrent?: () => boolean;
+    } = {},
   ): Promise<FocusConflictArchiveResult> {
     const ownerUserId = this.getCurrentOwnerUserId();
-    let matches = this.deadLetterQueue().filter(candidate => candidate.action.id === itemId
+    const localMatches = this.deadLetterQueue().filter(candidate => candidate.action.id === itemId
       && (!options.observed
         || getDeadLetterRecoveryDigest(ownerUserId, candidate)
           === getDeadLetterRecoveryDigest(ownerUserId, options.observed)));
-    if (matches.length === 0) {
+    const uniqueLocalMatches = [...new Map(localMatches.map(candidate =>
+      [canonicalizePersistedValue(candidate), candidate])).values()];
+    if (uniqueLocalMatches.length > 1) return { status: 'rejected', reason: 'identity-conflict' };
+    let item = uniqueLocalMatches[0];
+    if (!item) {
       const durable = await this.readDeadLetterForRecovery(itemId, options.observed);
       if (durable.status === 'ambiguous') return { status: 'rejected', reason: 'identity-conflict' };
-      if (durable.status === 'ready') matches = [durable.item];
+      if (durable.status === 'ready') item = durable.item;
     }
-    const item = matches.length === 1 ? matches[0] : undefined;
-    if (!item || !this.isPreservedRemoteFocusConflict(item)) return { status: 'rejected', reason: 'source-missing' };
+    if (!item || !isRecoverableFocusConflict(item)) return { status: 'rejected', reason: 'source-missing' };
     if (options.replacement) {
       const replacement = options.replacement;
       const pending = this.ctx.pendingActions().filter(action =>
@@ -1019,18 +1028,27 @@ export class ActionQueueStorageService {
         && canonicalizePersistedValue(action.payload) === canonicalizePersistedValue(replacement.payload));
       if (pending.length !== 1) return { status: 'rejected', reason: 'replacement-missing' };
     }
+    const supersededAttempts = [...new Map((options.supersededAttempts ?? [])
+      .map(candidate => [canonicalizePersistedValue(candidate), candidate])).values()];
+    const resolvedSignatures = new Set([
+      canonicalizePersistedValue(item),
+      ...supersededAttempts.map(canonicalizePersistedValue),
+    ]);
     const fence = this.captureCurrentOwnerStorageFence();
-    const isCurrent = (): boolean => !!fence?.() && ownerUserId === this.getCurrentOwnerUserId();
+    const providedFence = options.isCurrent;
+    const isCurrent = (): boolean => !!fence?.()
+      && ownerUserId === this.getCurrentOwnerUserId()
+      && (providedFence ? providedFence() : true);
     if (!isCurrent()) return { status: 'owner-stale' };
     const writer = beginLocalBackupUiRestoreWriter(ownerUserId, 'action-queue', { heartbeat: false });
     try {
       const result = await this.queueBackup.archiveFocusConflict(
-        ownerUserId, item, evidence, isCurrent, options.replacement,
+        ownerUserId, item, evidence, isCurrent, options.replacement, supersededAttempts,
       );
       if (result.status !== 'archived' && result.status !== 'already-archived') return result;
       if (!isCurrent()) return { status: 'owner-stale' };
-      const source = canonicalizePersistedValue(result.archive.item);
-      const retained = this.deadLetterQueue().filter(candidate => canonicalizePersistedValue(candidate) !== source);
+      const retained = this.deadLetterQueue().filter(candidate =>
+        !resolvedSignatures.has(canonicalizePersistedValue(candidate)));
       const signatures = new Set(retained.map(canonicalizePersistedValue));
       for (const candidate of result.deadLetters) {
         const signature = canonicalizePersistedValue(candidate);
@@ -1041,7 +1059,8 @@ export class ActionQueueStorageService {
         const raw = localStorage.getItem(key);
         const mirror: unknown = raw === null ? [] : JSON.parse(raw);
         if (!Array.isArray(mirror)) return { status: 'storage-failed' };
-        const mirrorRetained = mirror.filter(candidate => canonicalizePersistedValue(candidate) !== source);
+        const mirrorRetained = mirror.filter(candidate =>
+          !resolvedSignatures.has(canonicalizePersistedValue(candidate)));
         const mirrorSignatures = new Set(mirrorRetained.map(canonicalizePersistedValue));
         for (const candidate of retained) {
           if (!mirrorSignatures.has(canonicalizePersistedValue(candidate))) mirrorRetained.push(candidate);

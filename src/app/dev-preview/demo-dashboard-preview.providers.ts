@@ -549,6 +549,11 @@ export class DemoDashboardMemoryService {
 function createFailureFixtures(state: string, rejectDismiss: boolean): DeadLetterItem[] {
   if (rejectDismiss || state === 'failures') return [createGenericFailureFixture()];
   if (state === 'failures-focus') return [createFocusConflictFixture()];
+  if (state === 'failures-focus-identity') {
+    const item = createFocusConflictFixture();
+    const reason = 'operation_id_payload_mismatch';
+    return [{ ...item, reason, action: { ...item.action, lastError: reason } }];
+  }
   if (state === 'failures-task-replay') return [createTaskReplayConflictFixture()];
   return [];
 }

@@ -285,6 +285,7 @@ Ego real-browser development preview acceptance passed: clicking the Gate login 
 ## 2026-12-17 Sync diagnostics merge guards
 
 The real Dashboard queue center now has `dashboard/queue-storage`, `queue-storage-dark`, `queue-storage-failed` and `queue-storage-result` fixtures. The before links initially show storage protection and the local recheck action; clicking only changes fixture memory and leaves pending actions intact. The direct result link performs no recheck or cloud write and explicitly distinguishes local writability from cloud confirmation. `demo-dashboard-preview.component.spec.ts` verifies initial mounting, failure retention, interaction, reset and direct result entry. Focus recovery rows reuse the existing `failures-focus*` fixtures; original errors remain in collapsed diagnostics.
+`dashboard/failures-focus-identity` initially mounts the real explicit Focus recovery actions for an operation/payload mismatch, without treating the isolated evidence as an ordinary retryable failure. No cloud call or durable write runs on entry.
 
 - `dashboard/failures-*` and the queue spec keep the actionable failed-operation heading separate from `deadLetterCount`: preserved remote Focus and task-replay identity conflicts remain visible for recovery but are excluded from the actionable failure count.
 - `sidebar/desktop-sync-review` and `desktop-sync-review-dark` mount the real compact sync entry; the sidebar preview provider must set `mountSyncStatus` for both mobile and desktop review states while applying mobile layout only to `mobile-sync-review*`.

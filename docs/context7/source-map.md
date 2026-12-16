@@ -151,6 +151,9 @@ motion, and retain task nodes during reversal. Summary headers share 44px height
 - `resolveLocalDockFocusChromePhase` projects shared Focus state for both project content and sidebar chrome. A read-only follower keeps those surfaces visible and interactive. `ParkingDockComponent` makes the display console inert and pointer-transparent for followers and during session transitions. The takeover control stays available. The `desktop-dock/follower-overlay-before` and `desktop-dock/follower-overlay` previews exercise pointer hit testing.
 ## Sync diagnostics and recovery UI (2026-12-17)
 
+- `focus-conflict-recovery.service.ts` holds an owner/auth/storage-fenced cross-tab writer lease through enqueue/readback/archive. New replacement IDs bind source and exact payload; legacy attempts are preserved as unacknowledged evidence before explicit continuation.
+- `focus-replay-identity-conflict.helpers.ts` retains typed RPC mismatch provenance; `focus-conflict-archive*.helpers.ts` validates identity binding and includes superseded attempts in archive export/restore and replay filtering. Storage integration tests exercise real IndexedDB, duplicate sources, both decisions and competing tabs.
+
 - `DashboardModalComponent.recheckLocalStorage`: owner/auth-fenced local storage recheck without dispatching queued operations; `queue-storage*` real-component previews cover ready, dark, failed and direct result states.
 
 - `src/app/shared/modals/dashboard-modal.component.{ts,html,css}`: `actionableDeadLetterFailureCount` drives the failed-operation heading while `deadLetterCount` remains the evidence-list gate; preserved Focus and task-replay conflicts stay visible for explicit recovery without inflating actionable failures.

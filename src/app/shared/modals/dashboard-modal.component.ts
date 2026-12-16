@@ -6,10 +6,12 @@ import { TaskReplayIdentityConflictRecoveryService, type TaskReplayIdentityConfl
 import type { DeadLetterItem, TaskPayload } from '../../../services/action-queue.types';
 import {
   isPreservedRemoteFocusConflict as isPreservedRemoteFocusConflictPure,
+  isSupersededFocusRecoveryAttempt,
   projectActionQueueDeadLetterCounts,
 } from '../../../services/action-queue-dead-letter-counts.helpers';
 import {
   isTaskReplayIdentityConflictDeadLetter,
+  isFocusReplayIdentityConflictDeadLetter,
   requiresExplicitConflictRecovery as requiresConflictRecovery,
 } from '../../../services/queue-conflict-recovery.helpers';
 import { SyncStateService } from '../../core/services/sync/sync-state.service';
@@ -659,6 +661,14 @@ export class DashboardModalComponent implements OnInit {
     return isPreservedRemoteFocusConflictPure(item);
   }
 
+  isFocusReplayIdentityConflict(item: DeadLetterItem): boolean {
+    return isFocusReplayIdentityConflictDeadLetter(item);
+  }
+
+  isSupersededFocusAttempt(item: DeadLetterItem): boolean {
+    return isSupersededFocusRecoveryAttempt(item);
+  }
+
   isTaskReplayIdentityConflict(item: DeadLetterItem): boolean {
     return isTaskReplayIdentityConflictDeadLetter(item);
   }
@@ -1045,6 +1055,8 @@ export class DashboardModalComponent implements OnInit {
   }
 
   deadLetterSummary(item: DeadLetterItem): string {
+    if (this.isSupersededFocusAttempt(item)) return '旧恢复尝试已保留，请继续处理原冲突。';
+    if (this.isFocusReplayIdentityConflict(item)) return '先前操作与当前载荷不同，请选择保留版本。';
     if (this.isPreservedRemoteFocusConflict(item)) return '云端已有更新，请选择保留版本。';
     if (this.isTaskReplayIdentityConflict(item)) return '操作身份需要核对，原始内容已保留。';
     return item.reason;

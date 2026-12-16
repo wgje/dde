@@ -592,7 +592,7 @@
                     </div>
                     <span class="conflict-time">{{ formatDate(item.failedAt) }}</span>
                   </div>
-                  @if (isPreservedRemoteFocusConflict(item)) {
+                  @if (isPreservedRemoteFocusConflict(item) || isFocusReplayIdentityConflict(item)) {
                     <div class="queue-recovery-detail space-y-2" data-testid="focus-conflict-recovery">
                       <div class="conflict-choice-pair">
                         <button type="button" data-testid="focus-keep-remote"
@@ -609,6 +609,8 @@
                         </button>
                       </div>
                     </div>
+                  } @else if (isSupersededFocusAttempt(item)) {
+                    <span class="conflict-meta-copy">等待原冲突完成归档</span>
                   } @else if (isTaskReplayIdentityConflict(item)) {
                     <div class="queue-recovery-detail space-y-2" data-testid="task-replay-conflict-recovery">
                       <div class="min-w-0">

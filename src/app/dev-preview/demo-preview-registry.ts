@@ -314,6 +314,7 @@ export const DEMO_PREVIEW_SCENARIOS: readonly DemoPreviewScenario[] = [
   {"widget":"dashboard","state":"queue-storage-failed","title":"同步中心 · 存储仍待确认","steps":"重新检查失败后保留队列与原始操作，不声称同步成功。"},
   {"widget":"dashboard","state":"queue-storage-result","title":"同步中心 · 本地存储复查结果","steps":"直接展示本地可写结果，仍有待同步操作；打开不执行复查或云端写入。"},
   {"widget":"dashboard","state":"failures-focus-dark","title":"仪表盘 · Focus 冲突恢复暗色","steps":"真实 Dashboard 队列页跟随暗色主题；恢复选择仅作用于内存桩。"},
+  {"widget":"dashboard","state":"failures-focus-identity","title":"同步中心 · 专注操作身份待核对","steps":"旧尝试与当前载荷不同，原操作保持隔离；显式选择仅影响本例内存。"},
   {"widget":"dashboard","state":"failures-focus-result","title":"仪表盘 · Focus 恢复结果","steps":"直接打开结果态；采用远端快照后保留证据，不自动执行恢复或写入。"},
   {"widget":"dashboard","state":"failures-task-replay","title":"仪表盘 · 任务回放冲突核对","steps":"真实 Dashboard 队列页；先核对双方证据，再选择保留重试候选或继续原操作；仅使用内存样例。"},
   {"widget":"dashboard","state":"failures-task-replay-dark","title":"仪表盘 · 任务回放冲突核对暗色","steps":"真实 Dashboard 队列页跟随暗色主题；核对与决策仅作用于内存样例。"},
