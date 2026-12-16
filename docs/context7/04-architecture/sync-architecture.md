@@ -27,6 +27,19 @@ reconciliation, a suspended browser window, or an unavailable processor.
 Those states stay explainable and exportable; local queue items are retained
 until durable settlement.
 
+Conflict recovery is an explicit branch of this pipeline. A retained Focus
+session is resolved only after same-owner remote evidence is read; keeping the
+remote snapshot archives the local operation, while applying local creates a
+new operation with a fresh LWW timestamp. Task replay identity conflicts retain
+the failed action, candidate payloads, and remote task evidence. Recovery is
+fail-closed for owner changes, ambiguous candidates, or payload drift.
+
+Dashboard conflict decisions use a decision-basis fingerprint for stable UI
+selection across equivalent re-captures, then use the full durable fingerprint
+for the final compare-and-set write. Attempt timestamps and retry identifiers
+alone do not clear a selection; entity, freshness, deletion-baseline, or remote
+evidence changes require a new choice.
+
 Key architecture pages:
 
 - [../sync-offline.md](../sync-offline.md)

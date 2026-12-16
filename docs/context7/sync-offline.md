@@ -30,6 +30,15 @@ user action -> local stores -> UI update -> IndexedDB save -> debounced cloud pu
 
 Core rule: user data is never intentionally discarded to make cloud state look clean.
 
+## Retained conflict recovery
+
+The dead-letter dashboard exposes explicit recovery for remote-newer Focus
+snapshots and task replay identity mismatches. Generic retry, dismiss, and
+clear operations cannot remove these records. Recovery archives the original
+operation and both evidence sides before creating a replacement or preserving
+a unique retry candidate. Queue completion and archive completion never imply
+remote confirmation.
+
 ## Local Persistence
 
 `StorePersistenceService` writes project snapshots to IndexedDB:
