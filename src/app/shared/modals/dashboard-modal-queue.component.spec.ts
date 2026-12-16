@@ -37,6 +37,24 @@ function failedItem(id: string, retained = false): DeadLetterItem {
   };
 }
 
+function taskReplayFailedItem(id: string): DeadLetterItem {
+  const taskId = `task-${id}`;
+  const now = new Date().toISOString();
+  return {
+    action: {
+      id, operationId: `operation-${id}`, type: 'update', entityType: 'task', entityId: taskId,
+      payload: {
+        task: { id: taskId, title: '回放冲突任务', content: '原正文', stage: null, parentId: null,
+          order: 0, rank: 0, status: 'active', x: 0, y: 0, displayId: '1', createdDate: now },
+        projectId: 'project-1', sourceUserId: 'owner-1',
+      } as unknown as DeadLetterItem['action']['payload'],
+      timestamp: Date.now(), retryCount: 1, syncState: 'dead_letter',
+      lastError: 'SYNC_TASK_REPLAY_IDENTITY_CONFLICT | 任务回放身份冲突，已保留原操作并隔离',
+    },
+    failedAt: now, reason: 'operation_id_payload_mismatch',
+  };
+}
+
 function reviewEntry(operationId: string, title: string): LegacyRetryReviewEntry {
   const now = new Date().toISOString();
   return {
@@ -179,6 +197,15 @@ describe('DashboardModalComponent real queue template', () => {
     render(); button('全部清空').click();
     expect(queue.clearDeadLetterQueue).toHaveBeenCalledOnce();
     expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it('counts only actionable failures in the dead-letter heading while retaining conflict evidence', () => {
+    const ordinary = Array.from({ length: 7 }, (_, index) => failedItem(`ordinary-${index}`));
+    deadLetters.set([failedItem('focus-1', true), taskReplayFailedItem('task-replay-1'), ...ordinary]);
+    render();
+    const section = fixture.nativeElement.querySelector('[data-testid="dead-letter-section"]') as HTMLElement;
+    expect(section.querySelector('h3')?.textContent?.trim()).toBe('失败的操作 (7)');
+    expect(deadLetters()).toHaveLength(9);
   });
 
   it.each(['', 'invalid-date'])('invalid date %j is explicit unknown, never NaN or fabricated now', value => {

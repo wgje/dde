@@ -165,6 +165,6 @@ Chrome reference checked through Context7 on 2026-12-13: https://developer.chrom
 
 ## Conflict center and compact sync surface (2026-12-17)
 
-The conflict center owns recovery decisions and evidence export. Sidebar sync status is a compact entry point only; it does not render recovery controls. Focus/task replay actions remain available in the center across light, dark, desktop, and mobile layouts.
+The conflict center owns recovery decisions and evidence export. Sidebar sync status is a compact entry point only; it does not render recovery controls. Focus/task replay actions remain available in the center across light, dark, desktop, and mobile layouts. Dead-letter headings report actionable ordinary failures only; preserved remote Focus and task-replay identity conflicts remain visible for explicit recovery but are excluded from that actionable count.
 ActionQueue restore merge preserves omitted optional fields so durable recovery readback deduplicates mirrored operations before conflict archival.
 Conflict center aligned-content settlement re-reads remote state, compares substantive project/task/connection content, checks owner queues, then archives via durable handoff while preserving historical evidence.
