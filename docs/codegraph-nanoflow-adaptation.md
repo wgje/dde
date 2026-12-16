@@ -2003,6 +2003,18 @@ subject to OS scheduling and synchronous filesystem jitter; it is not a hard
 real-time guarantee. `codegraph:adapter:doctor --timeout-ms` remains a
 compatibility-accepted argument and is not part of this execution deadline
 contract.
+
+Exact-root worktree readiness in the context adapter is a bounded control-metadata
+check. It validates the setup marker, CURRENT/manifest/receipt relationships and
+digests, generation bounds, file sizes/counts, and the small skeleton hash. It
+reports `verification="metadata-only"` and `payloadValidated=false`; `READY` here
+means setup is prepared, not that large overlay payloads have been revalidated.
+Doctor/gate keep full payload/schema validation. This avoids synchronously
+validating a large generation before the adapter can enforce its caller deadline.
+Real probes on the 2026-12-16 integration tree return usable base source at 15s/30s
+but still time out in a cold overlay read; partial base delivery is not complete
+MCP/overlay recovery.
+
 The adapter CLI also forwards `--max-files <n>` into `nanoflow_context_pack`
 so broad source-heavy queries can use the same native CodeGraph source-budget
 control instead of relying on terminal or agent output truncation. If the first
