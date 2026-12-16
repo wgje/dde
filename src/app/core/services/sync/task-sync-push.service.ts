@@ -6,12 +6,6 @@ import type { TaskTombstoneRow } from '../../../../models/supabase-auxiliary-typ
 import { nowISO } from '../../../../utils/date';
 import { isPermanentFailureError, PermanentFailureError } from '../../../../utils/permanent-failure-error';
 import { createRetryDeferredError, isRetryDeferredError } from '../../../../utils/retry-deferred-error';
-import {
-  getCompatibleTaskSelectFields,
-  getCompatibleTaskWriteRow,
-  markTaskCompletedAtColumnUnavailable,
-} from '../../../../utils/task-schema-compat';
-import { getUnsafeTaskWriteFields } from '../../../../utils/task-write-payload-integrity';
 import { supabaseErrorToError, type EnhancedError } from '../../../../utils/supabase-error';
 import { TaskSyncOperationsBase } from './task-sync-operations-base.service';
 import type {
@@ -20,12 +14,16 @@ import type {
   TaskActionQueueReplayResult,
   TaskPushExecutionOutcome,
   TaskPushRequest,
-  TaskWriteRow,
 } from './task-sync-operations.types';
 import type { TaskWriteIntent } from '../../../../services/sync-rpc-client.service';
 import type { RetryQueueUnknownOutcomeReconcileResult } from './retry-queue.types';
 import { TaskSyncPushFailureController } from './task-sync-push-failure.controller';
 import { captureSyncResponseVersion } from './sync-response-version-guard';
+import {
+  assertTaskWritePayloadSafe,
+  doesRemoteTaskMatchExpectedWrite,
+  loadRemoteTaskWriteSnapshot,
+} from './task-sync-push-write-snapshot.helpers';
 
 type TaskPushEntryGuardResult =
   | { status: 'blocked'; result: boolean }
@@ -73,7 +71,7 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
     writeIntent?: TaskWriteIntent,
     operationId?: string,
   ): Promise<boolean> {
-    this.assertTaskWritePayloadSafe(task, projectId);
+    assertTaskWritePayloadSafe(task, projectId);
 
     const request: TaskPushRequest = {
       task,
@@ -114,50 +112,77 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
   async pushTaskFromActionQueue(
     input: TaskActionQueueReplayInput,
   ): Promise<TaskActionQueueReplayResult> {
-    this.assertTaskWritePayloadSafe(input.task, input.projectId);
+    assertTaskWritePayloadSafe(input.task, input.projectId);
     const fence = this.createTaskReplayFence(input);
     if (!fence.isCurrent()) return { outcome: 'stale' };
 
     let client: SupabaseClient | null = null;
+    let clientError: unknown;
     try {
       client = this.supabase.isConfigured ? this.supabase.client() : null;
-    } catch {
+    } catch (error) {
       client = null;
+      clientError = error;
     }
     if (!fence.isCurrent()) return { outcome: 'stale' };
-    if (client) {
-      await this.primeTaskSyncRpcCapability();
-      if (!fence.isCurrent()) return { outcome: 'stale' };
-    }
-    if (!client || !this.shouldUseSyncRpc()) return await this.handoffTaskReplay(fence);
+    if (!client) return this.handleTaskReplayAmbiguousFailure(fence, 'client-unavailable', clientError);
+    const activeClient = client;
 
+    await this.primeTaskSyncRpcCapability();
+    if (!fence.isCurrent()) return { outcome: 'stale' };
+
+    let sessionUserId: string | undefined;
     try {
-      const { data: { session } } = await client.auth.getSession();
-      if (!fence.isCurrent()) return { outcome: 'stale' };
-      if (session?.user?.id !== fence.sourceUserId) return await this.handoffTaskReplay(fence);
+      const { data: { session } } = await activeClient.auth.getSession();
+      sessionUserId = session?.user?.id;
+    } catch (error) {
+      return this.handleTaskReplayAmbiguousFailure(fence, 'session-read', error);
+    }
+    if (!fence.isCurrent()) return { outcome: 'stale' };
+    if (sessionUserId !== fence.sourceUserId) {
+      return this.handleTaskReplayAmbiguousFailure(fence, 'session-mismatch');
+    }
 
-      const request: TaskPushRequest = {
-        task: fence.durableTask,
-        projectId: fence.projectId,
-        skipTombstoneCheck: false,
-        fromRetryQueue: false,
-        sourceUserId: fence.sourceUserId,
-        treatTombstoneAsPermanent: true,
-        writeIntent: fence.writeIntent,
-        operationId: fence.actionOperationId,
-        replayFence: fence,
-      };
-      const observedTombstone = await this.readTaskRemoteTombstone(
-        client,
+    const request: TaskPushRequest = {
+      task: fence.durableTask,
+      projectId: fence.projectId,
+      skipTombstoneCheck: false,
+      fromRetryQueue: false,
+      sourceUserId: fence.sourceUserId,
+      treatTombstoneAsPermanent: true,
+      writeIntent: fence.writeIntent,
+      operationId: fence.actionOperationId,
+      replayFence: fence,
+    };
+
+    let observedTombstone: TaskTombstoneRow | null;
+    try {
+      observedTombstone = await this.readTaskRemoteTombstone(
+        activeClient,
         request,
         fence.leaseSignal,
       );
-      if (!fence.isCurrent()) return { outcome: 'stale' };
-      if (observedTombstone) {
-        return this.createRemoteTombstoneReplayConflict(fence, observedTombstone);
-      }
+    } catch (error) {
+      return this.handleTaskReplayAmbiguousFailure(fence, 'tombstone-read', error);
+    }
+    if (!fence.isCurrent()) return { outcome: 'stale' };
+    if (observedTombstone) {
+      return this.createRemoteTombstoneReplayConflict(fence, observedTombstone);
+    }
 
-      const requestVersion = captureSyncResponseVersion(fence.durableTask);
+    // 每次 ActionQueue 重放前先核对完整远端快照：若上一轮写入已提交但响应丢失，
+    // 直接按成功结算；只有权威快照明确未命中且 RPC 幂等边界可用时才允许重放。
+    const preflightOutcome = await this.reconcileTaskReplayOutcome(
+      activeClient,
+      fence,
+      'preflight',
+    );
+    if (!fence.isCurrent()) return { outcome: 'stale' };
+    if (preflightOutcome === 'settled') return { outcome: 'applied' };
+    if (preflightOutcome !== 'replay') return { outcome: 'deferred', reason: 'remote-outcome-unknown' };
+
+    const requestVersion = captureSyncResponseVersion(fence.durableTask);
+    try {
       const result = await this.syncRpcClient!.upsertTask({
         operationId: fence.actionOperationId,
         task: fence.durableTask,
@@ -167,31 +192,87 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
         abortSignal: fence.leaseSignal,
         isCurrent: fence.isCurrent,
       });
-      return this.classifyTaskReplayResult(result, fence)
-        ?? await this.handoffTaskReplay(fence);
-    } catch {
-      return fence.isCurrent()
-        ? await this.handoffTaskReplay(fence)
-        : { outcome: 'stale' };
+      const classified = this.classifyTaskReplayResult(result, fence);
+      return classified ?? await this.settleTaskReplayAfterUncertainDispatch(activeClient, fence, result);
+    } catch (error) {
+      return await this.settleTaskReplayAfterUncertainDispatch(activeClient, fence, error);
     }
   }
 
-  private assertTaskWritePayloadSafe(task: Task, projectId: string): void {
-    const unsafeFields = getUnsafeTaskWriteFields(task);
-    if (unsafeFields.length === 0) {
-      return;
-    }
-
-    throw new PermanentFailureError(
-      'Task write payload is incomplete; refusing queue or RPC write',
-      undefined,
-      {
-        operation: 'pushTaskPayloadValidation',
-        taskId: typeof task?.id === 'string' ? task.id : null,
-        projectId,
-        unsafeFields,
-      },
+  private async settleTaskReplayAfterUncertainDispatch(
+    client: SupabaseClient,
+    fence: TaskActionQueueReplayFence,
+    dispatchFailure?: unknown,
+  ): Promise<TaskActionQueueReplayResult> {
+    if (!fence.isCurrent()) return { outcome: 'stale' };
+    const reconcileOutcome = await this.reconcileTaskReplayOutcome(
+      client,
+      fence,
+      'post-dispatch',
+      dispatchFailure,
     );
+    if (!fence.isCurrent()) return { outcome: 'stale' };
+    if (reconcileOutcome === 'settled') return { outcome: 'applied' };
+    if (reconcileOutcome === 'replay') return await this.handoffTaskReplay(fence);
+    return { outcome: 'deferred', reason: 'remote-outcome-unknown' };
+  }
+
+  private async reconcileTaskReplayOutcome(
+    client: SupabaseClient,
+    fence: TaskActionQueueReplayFence,
+    stage: 'preflight' | 'post-dispatch',
+    dispatchError?: unknown,
+  ): Promise<RetryQueueUnknownOutcomeReconcileResult> {
+    const outcome = await this.reconcileTaskWriteAgainstRemote(
+      client,
+      fence.durableTask,
+      fence.projectId,
+      this.shouldUseSyncRpc(),
+    );
+    if (outcome === 'settled') {
+      this.logger.info('queue-only task replay reconciled committed remote write', {
+        taskId: fence.durableTask.id,
+        projectId: fence.projectId,
+        operationId: fence.actionOperationId,
+        stage,
+      });
+    } else if (outcome === 'unknown') {
+      this.logger.warn('queue-only task replay blocked because remote outcome is unknown', {
+        taskId: fence.durableTask.id,
+        projectId: fence.projectId,
+        operationId: fence.actionOperationId,
+        stage,
+        error: dispatchError === undefined ? undefined : this.describeReplayError(dispatchError),
+      });
+    }
+    return outcome;
+  }
+
+  private handleTaskReplayAmbiguousFailure(
+    fence: TaskActionQueueReplayFence,
+    stage: 'client-unavailable' | 'session-read' | 'session-mismatch' | 'tombstone-read',
+    error?: unknown,
+  ): TaskActionQueueReplayResult {
+    if (!fence.isCurrent()) return { outcome: 'stale' };
+    this.logger.warn('queue-only task replay withheld; remote state is not proven', {
+      taskId: fence.durableTask.id,
+      projectId: fence.projectId,
+      operationId: fence.actionOperationId,
+      stage,
+      ...(error === undefined ? {} : { error: this.describeReplayError(error) }),
+    });
+    return { outcome: 'deferred', reason: 'remote-outcome-unknown' };
+  }
+
+  private describeReplayError(error: unknown): string {
+    if (error instanceof Error) return error.message;
+    if (error && typeof error === 'object') {
+      const record = error as { status?: unknown; reason?: unknown };
+      const status = typeof record.status === 'string' ? record.status : null;
+      const reason = typeof record.reason === 'string' ? record.reason : null;
+      if (status || reason) return [status, reason].filter(Boolean).join(':');
+    }
+    return String(error);
   }
 
   private async guardTaskPushEntry(request: TaskPushRequest): Promise<TaskPushEntryGuardResult> {
@@ -642,35 +723,6 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
   }
 
 
-  private createTaskWriteRow(task: Task, projectId: string): TaskWriteRow {
-    return {
-      id: task.id,
-      project_id: projectId,
-      title: task.title,
-      content: task.content,
-      stage: task.stage,
-      parent_id: task.parentId,
-      order: task.order,
-      rank: task.rank,
-      status: task.status,
-      x: task.x,
-      y: task.y,
-      short_id: task.shortId,
-      priority: task.priority ?? null,
-      due_date: task.dueDate ?? null,
-      expected_minutes: task.expected_minutes ?? null,
-      cognitive_load: task.cognitive_load ?? null,
-      wait_minutes: task.wait_minutes ?? null,
-      tags: task.tags ?? [],
-      completed_at: task.completedAt ?? null,
-      deleted_at: task.deletedAt || null,
-      attachments: task.attachments ?? [],
-      parking_meta: task.parkingMeta ?? null,
-      attention_meta: task.attentionMeta ?? null,
-    };
-  }
-
-
   /** pushTask 失败的可观测性上报（日志 + Sentry，自动清洗 PII）。 */
   private reportPushTaskFailure(enhanced: EnhancedError, task: Task, projectId: string): void {
     if (enhanced.isRetryable) {
@@ -704,14 +756,22 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
     if (!client) {
       return 'unknown';
     }
+    return await this.reconcileTaskWriteAgainstRemote(client, task, projectId, syncRpcAvailable);
+  }
 
+  private async reconcileTaskWriteAgainstRemote(
+    client: SupabaseClient,
+    task: Task,
+    projectId: string,
+    syncRpcAvailable: boolean,
+  ): Promise<RetryQueueUnknownOutcomeReconcileResult> {
     try {
-      const { remoteRow, expectedRow } = await this.loadRemoteTaskWriteSnapshot(
+      const { remoteRow, expectedRow } = await loadRemoteTaskWriteSnapshot(
         client,
         task,
         projectId,
       );
-      if (remoteRow && this.doesRemoteTaskMatchExpectedWrite(remoteRow, expectedRow)) {
+      if (remoteRow && doesRemoteTaskMatchExpectedWrite(remoteRow, expectedRow)) {
         return 'settled';
       }
       if (syncRpcAvailable) {
@@ -732,69 +792,6 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
       });
       return 'unknown';
     }
-  }
-
-  private async loadRemoteTaskWriteSnapshot(
-    client: SupabaseClient,
-    task: Task,
-    projectId: string,
-  ): Promise<{
-    remoteRow: Record<string, unknown> | null;
-    expectedRow: Record<string, unknown>;
-  }> {
-    const maxSchemaFallbackAttempts = 3;
-    let lastError: unknown = null;
-
-    for (let attempt = 0; attempt < maxSchemaFallbackAttempts; attempt += 1) {
-      const expectedRow = getCompatibleTaskWriteRow(
-        this.createTaskWriteRow(task, projectId),
-      ) as Record<string, unknown>;
-      const selectFields = getCompatibleTaskSelectFields(
-        `updated_at,${Object.keys(expectedRow).join(',')}`,
-      );
-      const { data, error } = await client
-        .from('tasks')
-        .select(selectFields)
-        .eq('id', task.id)
-        .eq('project_id', projectId)
-        .maybeSingle();
-
-      if (!error) {
-        return {
-          remoteRow: data ? data as unknown as Record<string, unknown> : null,
-          expectedRow,
-        };
-      }
-      lastError = error;
-      if (!markTaskCompletedAtColumnUnavailable(error)) {
-        break;
-      }
-    }
-
-    throw supabaseErrorToError(lastError);
-  }
-
-  private doesRemoteTaskMatchExpectedWrite(
-    remoteRow: Record<string, unknown>,
-    expectedRow: Record<string, unknown>,
-  ): boolean {
-    return Object.entries(expectedRow).every(([key, expectedValue]) => (
-      expectedValue === undefined ||
-      this.stableTaskWriteValue(remoteRow[key]) === this.stableTaskWriteValue(expectedValue)
-    ));
-  }
-
-  private stableTaskWriteValue(value: unknown): string {
-    if (Array.isArray(value)) {
-      return `[${value.map(item => this.stableTaskWriteValue(item)).join(',')}]`;
-    }
-    if (value && typeof value === 'object') {
-      const record = value as Record<string, unknown>;
-      return `{${Object.keys(record).sort().map(key => (
-        `${JSON.stringify(key)}:${this.stableTaskWriteValue(record[key])}`
-      )).join(',')}}`;
-    }
-    return JSON.stringify(value) ?? 'undefined';
   }
 
 }

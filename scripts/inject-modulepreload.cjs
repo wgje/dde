@@ -19,6 +19,21 @@ const DEFAULT_HTML_FILES = ['index.html', 'launch.html'];
 const DEFAULT_MAX_CRITICAL_PRELOADS = Number(process.env.STARTUP_MODULEPRELOAD_MAX || 6);
 const DEFAULT_MAX_TRACE_DEPTH = Number(process.env.STARTUP_MODULEPRELOAD_TRACE_DEPTH || 3);
 const MAX_PRELOAD_CHUNK_BYTES = Number(process.env.STARTUP_MAX_PRELOAD_CHUNK_BYTES || 96 * 1024);
+const MAX_EAGER_HOME_ROUTE_CHUNK_BYTES = Number(
+  process.env.STARTUP_EAGER_HOME_ROUTE_CHUNK_MAX_KB
+    ? Number(process.env.STARTUP_EAGER_HOME_ROUTE_CHUNK_MAX_KB) * 1024
+    : process.env.STARTUP_MAX_EAGER_HOME_ROUTE_CHUNK_BYTES || 220 * 1024,
+);
+const EAGER_HOME_ROUTE_FORBIDDEN_INPUT_PATTERNS = [
+  /text-view-component|text-view\.component/i,
+  /flow-view-component|flow-view\.component/i,
+  /parking-dock/i,
+  /focus-mode/i,
+  /gojs/i,
+  /sentry/i,
+  /supabase/i,
+  /angular[\\/]compiler/i,
+];
 
 const EXCLUDED_PATTERNS = [
   /sentry/i,
@@ -42,8 +57,8 @@ const EXCLUDED_PATTERNS = [
 const EXCLUDED_CONTENT_MARKERS = [
   'FunctionsError',          // Supabase Functions SDK (~172KB)
   'supabase',                // Supabase 通用标记
-  'WorkspaceShellComponent', // 启动壳优先：重型工作区路由块改为运行时预热
-  'ProjectShellComponent',   // 启动壳优先：项目壳层块不参与首波 modulepreload
+  'WorkspaceShellComponent', // 非首页 workspace 块继续延后加载
+  'ProjectShellComponent',   // 非首页 project 块继续延后加载
   'TextViewComponent',
   'FlowViewComponent',
   'ParkingDockComponent',
@@ -100,7 +115,7 @@ function isExcludedChunk(file, distDir = DEFAULT_DIST_DIR, options = {}) {
     quiet = false,
   } = options;
 
-  if (excludedPatterns.some((pattern) => pattern.test(file))) {
+  if (excludedPatterns.some((pattern) => pattern.test(file)) && !isEagerHomeRouteChunk(file, distDir)) {
     return true;
   }
 
@@ -110,6 +125,10 @@ function isExcludedChunk(file, distDir = DEFAULT_DIST_DIR, options = {}) {
   }
 
   const head = fs.readFileSync(filepath, 'utf8').slice(0, 65536);
+  if (isEagerHomeRouteChunk(file, distDir)) {
+    return false;
+  }
+
   const contentExcluded = excludedContentMarkers.some((marker) =>
     head.toLowerCase().includes(marker.toLowerCase()),
   );
@@ -119,6 +138,27 @@ function isExcludedChunk(file, distDir = DEFAULT_DIST_DIR, options = {}) {
   }
 
   return contentExcluded;
+}
+
+function isEagerHomeRouteChunk(file, distDir = DEFAULT_DIST_DIR) {
+  const statsPath = path.join(distDir, '..', 'stats.json');
+  if (fs.existsSync(statsPath)) {
+    try {
+      const outputs = JSON.parse(fs.readFileSync(statsPath, 'utf8')).outputs || {};
+      const output = outputs[file];
+      if (output) {
+        const inputs = Object.keys(output.inputs || {});
+        return inputs.some((input) => input.endsWith('src/app.routes.ts'))
+          && inputs.some((input) => input.includes('workspace-shell.component.ts'))
+          && inputs.some((input) => input.includes('project-shell.component.ts'))
+          && !inputs.some(input => EAGER_HOME_ROUTE_FORBIDDEN_INPUT_PATTERNS.some(pattern => pattern.test(input)));
+      }
+    } catch {
+      // Fall back to generated chunk markers below.
+    }
+  }
+
+  return false;
 }
 
 function traceCriticalChunks(mainFile, maxDepth, distDir = DEFAULT_DIST_DIR, options = {}) {
@@ -151,8 +191,15 @@ function traceCriticalChunks(mainFile, maxDepth, distDir = DEFAULT_DIST_DIR, opt
   return result;
 }
 
-function selectCriticalChunks(chunks, maxCount, maxChunkBytes = MAX_PRELOAD_CHUNK_BYTES) {
-  const candidates = chunks.filter((chunk) => chunk.size <= maxChunkBytes);
+function selectCriticalChunks(
+  chunks,
+  maxCount,
+  maxChunkBytes = MAX_PRELOAD_CHUNK_BYTES,
+  isAllowedLargeChunk = () => false,
+) {
+  const candidates = chunks.filter((chunk) =>
+    chunk.size <= maxChunkBytes || isAllowedLargeChunk(chunk.file),
+  );
   candidates.sort((left, right) => {
     if (left.depth !== right.depth) return left.depth - right.depth;
     return right.size - left.size;
@@ -231,7 +278,13 @@ function processModulePreload(options = {}) {
   }
 
   const allChunks = traceCriticalChunks(mainFile, maxTraceDepth, distDir, { quiet });
-  const selected = selectCriticalChunks(allChunks, maxCriticalPreloads, maxChunkBytes);
+  const selected = selectCriticalChunks(
+    allChunks,
+    maxCriticalPreloads,
+    maxChunkBytes,
+    file => isEagerHomeRouteChunk(file, distDir)
+      && fs.statSync(path.join(distDir, file)).size <= MAX_EAGER_HOME_ROUTE_CHUNK_BYTES,
+  );
   const processedHtmls = [];
 
   for (const htmlFile of resolveHtmlFiles(distDir, htmlFiles)) {
@@ -299,6 +352,7 @@ module.exports = {
   getChunkImports,
   injectModulePreloads,
   isExcludedChunk,
+  isEagerHomeRouteChunk,
   main,
   parseStrictMode,
   processModulePreload,

@@ -784,8 +784,11 @@ export class ActionQueueService {
    * 【依赖顺序控制】
    * Create 操作必须在对应实体的 Update/Delete 操作之前成功
    */
-  async processQueue(): Promise<ActionQueueProcessResult> {
-    return this.runOwnerMutationAsync(this.getCurrentOwnerUserId(), () => this.processingController.processQueue());
+  async processQueue(options: { trigger?: 'automatic' | 'manual' } = {}): Promise<ActionQueueProcessResult> {
+    return this.runOwnerMutationAsync(
+      this.getCurrentOwnerUserId(),
+      () => this.processingController.processQueue(options),
+    );
   }
 
   /** 清空队列 */
@@ -802,6 +805,7 @@ export class ActionQueueService {
     this.invalidateQueueView(reason, 'discard', ownerUserId);
     this.releaseAllQueueProcessLifecycles(reason);
     this.clearPendingQueueView();
+    this.storage.clearRetryTimer();
     this.storage.saveQueueToStorage();
     this.runtimeSideEffects.syncSentryContext();
   }

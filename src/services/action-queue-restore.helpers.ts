@@ -5,6 +5,7 @@ import {
   normalizeQueuedActionOperationId,
 } from './action-queue-outbox-normalization.helpers';
 import { isSyncOperationId } from '../utils/sync-operation-id';
+import { extractPendingTaskConflictEvidenceMarkerSuffix } from './action-queue-task-conflict-evidence.helpers';
 
 const RESTORABLE_SYNC_STATES = new Set<OutboxSyncState>([
   'held',
@@ -189,6 +190,8 @@ function mergeDuplicateQueuedActionForRestore(
   }
   const preferredAction = selectPreferredDuplicateActionForRestore(currentAction, restoredAction);
   const secondaryAction = preferredAction === currentAction ? restoredAction : currentAction;
+  const preferredConflictMarker = extractPendingTaskConflictEvidenceMarkerSuffix(preferredAction.lastError);
+  const secondaryConflictMarker = extractPendingTaskConflictEvidenceMarkerSuffix(secondaryAction.lastError);
   const merged: QueuedAction & { syncReplayReconciliationRetry?: unknown } = {
     ...preferredAction,
     timestamp: Math.max(
@@ -203,7 +206,8 @@ function mergeDuplicateQueuedActionForRestore(
       getFiniteNumber(preferredAction.retryCount),
       getFiniteNumber(secondaryAction.retryCount),
     ),
-    lastError: preferredAction.lastError ?? secondaryAction.lastError,
+    lastError: preferredConflictMarker
+      ?? (secondaryConflictMarker ? secondaryConflictMarker : preferredAction.lastError ?? secondaryAction.lastError),
     errorType: preferredAction.errorType ?? secondaryAction.errorType,
   };
   const preferredRetry = getBoundReconciliationRetry(preferredAction);
@@ -279,6 +283,7 @@ function selectPreferredDuplicateActionForRestore(
 function getQueuedActionPreservationScore(action: QueuedAction): number {
   return getSyncStatePreservationRank(action.syncState)
     + (action.lastError ? 8 : 0)
+    + (extractPendingTaskConflictEvidenceMarkerSuffix(action.lastError) ? 16 : 0)
     + (action.errorType ? 4 : 0)
     + Math.min(Math.max(getFiniteNumber(action.retryCount), 0), 5);
 }

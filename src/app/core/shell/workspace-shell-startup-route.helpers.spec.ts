@@ -29,6 +29,13 @@ describe('workspace shell startup route helpers', () => {
 
   it('navigates the root workspace to text once on every viewport and only for workspace intents', () => {
     expect(shouldNavigateRootStartupToTextProject({
+      routeUrl: '/',
+      isMobile: false,
+      rootStartupTextNavigationApplied: false,
+      startupEntryIntent: null,
+    })).toBe(true);
+
+    expect(shouldNavigateRootStartupToTextProject({
       routeUrl: '/projects',
       isMobile: true,
       rootStartupTextNavigationApplied: false,

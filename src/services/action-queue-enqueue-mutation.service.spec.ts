@@ -3,6 +3,7 @@ import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { ActionQueueEnqueueMutationService } from './action-queue-enqueue-mutation.service';
 import { LoggerService } from './logger.service';
 import { ToastService } from './toast.service';
+import { TASK_CONFLICT_EVIDENCE_MARKER } from './action-queue-task-conflict-evidence.helpers';
 import type {
   EnqueueParams,
   QueuedAction,
@@ -193,6 +194,28 @@ describe('ActionQueueEnqueueMutationService', () => {
 
     expect(mutation.nextQueue).toEqual([held, pending]);
     expect(mutation.resolvedActionId).toBe('pending-action');
+  });
+
+  it('does not merge a new edit into an action holding pending conflict evidence', () => {
+    const marked = createPreferenceQueuedAction({
+      id: 'conflict-action',
+      operationId: 'operation-conflict',
+      lastError: `SYNC_TASK_CONFLICT_EVIDENCE_PENDING | pending ${TASK_CONFLICT_EVIDENCE_MARKER}raw-evidence`,
+      syncState: 'retry_scheduled',
+    });
+    const incoming = createPreferenceQueuedAction({
+      id: 'new-action',
+      operationId: 'operation-new',
+    });
+
+    const mutation = service.buildCurrentOwnerEnqueueMutation(
+      [marked],
+      createPreferenceAction(),
+      incoming,
+    );
+
+    expect(mutation.nextQueue).toEqual([marked, incoming]);
+    expect(mutation.resolvedActionId).toBe('new-action');
   });
 
   it('does not merge a newly held action into an existing same-entity action', () => {
