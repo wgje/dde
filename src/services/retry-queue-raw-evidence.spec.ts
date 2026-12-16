@@ -2,19 +2,30 @@ import 'fake-indexeddb/auto';
 import { IDBFactory } from 'fake-indexeddb';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  RETRY_QUEUE_DISK_READ_UNAVAILABLE_CODE,
   RETRY_QUEUE_EXPORT_DIVERGENCE_CODE,
   RETRY_QUEUE_FENCE_UNREADABLE_CODE,
   RETRY_QUEUE_FENCE_UNRESOLVED_CODE,
   RETRY_QUEUE_ITEM_INVALID_CODE,
   RETRY_QUEUE_ROW_FATAL_CODE,
+  RETRY_QUEUE_REMOVAL_FENCE_UNVERIFIED_CODE,
   assertRetryQueueRowFatalSafe,
+  buildRetryQueueMemoryEvidence,
   createRetryQueueRawInspectError,
   isRetryQueueExportDivergenceError,
   isRetryQueueRawEvidenceIncomplete,
   isRetryQueueRawInspectError,
+  decodeRetryQueueRemovalFenceJournalForRestore,
   readRetryQueueRawEvidence,
+  readRetryQueueRemovalFenceJournal,
   retryQueueRawInspectReasonOf,
 } from './retry-queue-raw-evidence';
+import { decodeRetryQueueStructuredRawRows } from './retry-queue-dual-source-hold-bundle';
+import {
+  RETRY_QUEUE_REMOVAL_FENCE_STORAGE_KEY,
+  buildRetryQueueRemovalFenceStorageKey,
+  getRetryQueueRemovalFenceStorageKeyPrefix,
+} from '../app/core/services/sync/retry-queue-fingerprint';
 
 const DB_NAME = 'nanoflow-retry-queue';
 const STORE_NAME = 'offline_mutation_queue';
@@ -133,6 +144,439 @@ describe('RetryQueueRawEvidence', () => {
     ]);
     expect(evidence.sources.indexedDB.items[0]?.id).toBe('idb-1');
     expect(evidence.sources.localStorage.items[0]?.id).toBe('local-1');
+  });
+
+  it('exports owner memory rows as an independent lossless non-restorable sidecar', async () => {
+    await seedIndexedDb([item('disk-1', '11111111-1111-4111-8111-111111111111')]);
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({
+      version: 1,
+      items: [item('local-1', '22222222-2222-4222-8222-222222222222')],
+      savedAt: 2,
+    }));
+    const ownerMemoryRow = {
+      ...item('memory-owner', '33333333-3333-4333-8333-333333333333'),
+      data: {
+        id: 'task-memory-owner',
+        content: 'memory only raw evidence',
+        rawMap: new Map([['key', new Set([1, { nested: undefined }])]]),
+      },
+    };
+    const foreignMemoryRow = item(
+      'memory-foreign',
+      '44444444-4444-4444-8444-444444444444',
+      'other-user',
+      'foreign-secret',
+    );
+    const unknownOwnerMemoryRow = item(
+      'memory-unknown-owner',
+      '55555555-5555-4555-8555-555555555555',
+      '',
+      'unknown-owner-secret',
+    );
+
+    const evidence = await readRetryQueueRawEvidence({
+      ownerUserId: 'user-1',
+      readMemorySnapshot: () => ({
+        status: 'ready',
+        items: [ownerMemoryRow, foreignMemoryRow, unknownOwnerMemoryRow],
+      }),
+    });
+
+    expect(evidence.sources.memory).toMatchObject({
+      source: 'memory',
+      readStatus: 'partial',
+      ownerStatus: 'mixed',
+      restorable: false,
+      selection: 'none',
+      independentSource: true,
+      encoding: 'lossless-tagged-json-v1',
+      itemCount: 3,
+      ownerItemCount: 1,
+      foreignItemCount: 1,
+      unknownOwnerItemCount: 1,
+      rawTextIncluded: false,
+    });
+    expect(evidence.sources.memory?.rawJson).toEqual(expect.any(String));
+    expect(evidence.sources.memory?.rawDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
+    expect(decodeRetryQueueStructuredRawRows(evidence.sources.memory!.rawJson!)).toEqual([
+      ownerMemoryRow,
+    ]);
+    expect(evidence.coverage.memory).toMatchObject({
+      source: 'memory',
+      status: 'partial',
+      ownerScoped: false,
+      complete: false,
+      restorable: false,
+      mergedIntoRestorableQueue: false,
+      itemCount: 3,
+      ownerItemCount: 1,
+      memoryOnlyItemCount: 1,
+      conflictCount: null,
+      unprovableItemCount: null,
+      fullRecoveryEligible: false,
+    });
+    expect(isRetryQueueRawEvidenceIncomplete(evidence)).toBe(true);
+    expect(JSON.stringify(evidence)).not.toContain('foreign-secret');
+    expect(JSON.stringify(evidence)).not.toContain('unknown-owner-secret');
+  });
+
+  it('marks missing memory coverage unavailable instead of pretending it is empty', async () => {
+    await seedIndexedDb([item('disk-1', '11111111-1111-4111-8111-111111111111')]);
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({
+      version: 1,
+      items: [item('local-1', '22222222-2222-4222-8222-222222222222')],
+      savedAt: 2,
+    }));
+
+    const unavailable = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+
+    expect(unavailable.sources.memory).toMatchObject({
+      source: 'memory',
+      readStatus: 'unavailable',
+      ownerStatus: 'unverified',
+      restorable: false,
+      rawJson: null,
+      rawDigest: null,
+      itemCount: null,
+      ownerItemCount: null,
+    });
+    expect(unavailable.coverage.memory).toMatchObject({
+      status: 'unavailable',
+      ownerScoped: false,
+      complete: false,
+      restorable: false,
+      mergedIntoRestorableQueue: false,
+      memoryOnlyItemCount: null,
+      conflictCount: null,
+      unprovableItemCount: null,
+      fullRecoveryEligible: false,
+    });
+    expect(isRetryQueueRawEvidenceIncomplete(unavailable)).toBe(true);
+  });
+
+  it('keeps an unknown snapshot without items null instead of encoding an empty memory array', async () => {
+    await seedIndexedDb([item('disk-1', '11111111-1111-4111-8111-111111111111')]);
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({
+      version: 1,
+      items: [item('local-1', '22222222-2222-4222-8222-222222222222')],
+      savedAt: 2,
+    }));
+
+    const unknown = await readRetryQueueRawEvidence({
+      ownerUserId: 'user-1',
+      readMemorySnapshot: () => ({ status: 'unknown' }),
+    });
+
+    expect(unknown.sources.memory).toMatchObject({
+      source: 'memory',
+      readStatus: 'unknown',
+      ownerStatus: 'unverified',
+      restorable: false,
+      rawJson: null,
+      rawDigest: null,
+      byteLength: null,
+      itemCount: null,
+      ownerItemCount: null,
+      foreignItemCount: null,
+      unknownOwnerItemCount: null,
+      preservationFailure: null,
+    });
+    expect(unknown.coverage.memory).toMatchObject({
+      status: 'unknown',
+      ownerScoped: false,
+      complete: false,
+      restorable: false,
+      mergedIntoRestorableQueue: false,
+      itemCount: null,
+      ownerItemCount: null,
+      memoryOnlyItemCount: null,
+      conflictCount: null,
+      unprovableItemCount: null,
+      fullRecoveryEligible: false,
+    });
+    expect(isRetryQueueRawEvidenceIncomplete(unknown)).toBe(true);
+  });
+
+  it('retains filtered owner-exclusion coverage instead of reporting an empty complete snapshot', async () => {
+    const ownerRow = item('memory-partial-owner', 'cccccccc-cccc-4ccc-8ccc-cccccccccccc');
+
+    const evidence = await readRetryQueueRawEvidence({
+      ownerUserId: 'user-1',
+      readMemorySnapshot: () => ({
+        status: 'partial',
+        items: [ownerRow],
+        foreignItemCount: 2,
+        unknownOwnerItemCount: 3,
+      }),
+    });
+
+    expect(evidence.sources.memory).toMatchObject({
+      readStatus: 'partial',
+      ownerStatus: 'mixed',
+      itemCount: 6,
+      ownerItemCount: 1,
+      foreignItemCount: 2,
+      unknownOwnerItemCount: 3,
+      restorable: false,
+    });
+    expect(decodeRetryQueueStructuredRawRows(evidence.sources.memory!.rawJson!)).toEqual([ownerRow]);
+    expect(evidence.coverage.memory).toMatchObject({
+      status: 'partial',
+      ownerScoped: false,
+      complete: false,
+      restorable: false,
+      mergedIntoRestorableQueue: false,
+      itemCount: 6,
+      ownerItemCount: 1,
+      fullRecoveryEligible: false,
+    });
+    expect(isRetryQueueRawEvidenceIncomplete(evidence)).toBe(true);
+  });
+
+  it.each([
+    ['ready items are not an array', { status: 'ready', items: null }],
+    ['partial exclusions are missing', { status: 'partial', items: [] }],
+    ['unknown exclusion count is invalid', { status: 'unknown', items: [], foreignItemCount: -1 }],
+  ])('fails malformed memory snapshots closed when %s', async (_label, malformed) => {
+    const result = await buildRetryQueueMemoryEvidence({
+      ownerUserId: 'user-1',
+      snapshot: malformed as never,
+      diskOwnerQueueIds: new Set(),
+    });
+
+    expect(result.source).toMatchObject({
+      readStatus: 'unknown',
+      ownerStatus: 'unverified',
+      rawJson: null,
+      rawDigest: null,
+      byteLength: null,
+      itemCount: null,
+      ownerItemCount: null,
+      foreignItemCount: null,
+      unknownOwnerItemCount: null,
+    });
+    expect(result.coverage).toMatchObject({
+      status: 'unknown',
+      ownerScoped: false,
+      complete: false,
+      restorable: false,
+      mergedIntoRestorableQueue: false,
+      fullRecoveryEligible: false,
+    });
+  });
+
+  it('preserves unknown exclusion counts without inventing raw memory bytes', async () => {
+    const result = await buildRetryQueueMemoryEvidence({
+      ownerUserId: 'user-1',
+      snapshot: {
+        status: 'unknown',
+        foreignItemCount: 2,
+        unknownOwnerItemCount: 3,
+      },
+      diskOwnerQueueIds: new Set(),
+    });
+
+    expect(result.source).toMatchObject({
+      readStatus: 'unknown',
+      ownerStatus: 'mixed',
+      itemCount: 5,
+      ownerItemCount: 0,
+      foreignItemCount: 2,
+      unknownOwnerItemCount: 3,
+      rawJson: null,
+      rawDigest: null,
+      byteLength: null,
+    });
+    expect(result.coverage).toMatchObject({
+      status: 'unknown',
+      ownerScoped: false,
+      complete: false,
+      itemCount: 5,
+      ownerItemCount: 0,
+      fullRecoveryEligible: false,
+    });
+  });
+
+  it('keeps an unknown empty memory array null instead of encoding a trusted empty capture', async () => {
+    const result = await buildRetryQueueMemoryEvidence({
+      ownerUserId: 'user-1',
+      snapshot: { status: 'unknown', items: [] },
+      diskOwnerQueueIds: new Set(),
+    });
+
+    expect(result.source).toMatchObject({
+      readStatus: 'unknown',
+      ownerStatus: 'unverified',
+      itemCount: null,
+      ownerItemCount: null,
+      rawJson: null,
+      rawDigest: null,
+      byteLength: null,
+    });
+    expect(result.coverage).toMatchObject({
+      status: 'unknown',
+      complete: false,
+      fullRecoveryEligible: false,
+    });
+  });
+
+  it('maps persisted-storage read failures to a typed raw inspect reason', () => {
+    const error = createRetryQueueRawInspectError(RETRY_QUEUE_DISK_READ_UNAVAILABLE_CODE);
+
+    expect(isRetryQueueRawInspectError(error)).toBe(true);
+    expect(retryQueueRawInspectReasonOf(error)).toBe('retry-queue-disk-read-unavailable');
+    expect(error.code).toBe(RETRY_QUEUE_DISK_READ_UNAVAILABLE_CODE);
+  });
+
+  it('marks codec-rejected memory values read-error without flattening or leaking them', async () => {
+    const shared = { value: 'never-flatten' };
+    const rejectedMemoryRow = {
+      ...item('memory-rejected', '66666666-6666-4666-8666-666666666666'),
+      secret: 'memory-secret-value',
+      left: shared,
+      right: shared,
+    };
+
+    const evidence = await readRetryQueueRawEvidence({
+      ownerUserId: 'user-1',
+      readMemorySnapshot: () => ({ status: 'ready', items: [rejectedMemoryRow] }),
+    });
+
+    expect(evidence.sources.memory).toMatchObject({
+      readStatus: 'read-error',
+      ownerStatus: 'owner-proven',
+      rawJson: null,
+      rawDigest: null,
+      restorable: false,
+      preservationFailure: 'unsupported-source-value',
+    });
+    expect(evidence.coverage.memory).toMatchObject({
+      status: 'read-error',
+      complete: false,
+      restorable: false,
+      fullRecoveryEligible: false,
+      preservationFailure: 'unsupported-source-value',
+    });
+    expect(evidence.sources.memory?.rawTextIncluded).toBe(false);
+    expect(JSON.stringify(evidence)).not.toContain('memory-secret-value');
+  });
+
+  it('preserves duplicate owner ids in an unknown-load memory snapshot while coverage stays incomplete', async () => {
+    const first = item('memory-duplicate', '77777777-7777-4777-8777-777777777777');
+    const second = {
+      ...first,
+      operationId: '88888888-8888-4888-8888-888888888888',
+      data: { ...first.data, content: 'second duplicate row' },
+    };
+
+    const evidence = await readRetryQueueRawEvidence({
+      ownerUserId: 'user-1',
+      readMemorySnapshot: () => ({ status: 'unknown', items: [first, second] }),
+    });
+
+    expect(evidence.sources.memory).toMatchObject({
+      readStatus: 'unknown',
+      ownerStatus: 'owner-proven',
+      itemCount: 2,
+      ownerItemCount: 2,
+      restorable: false,
+      rawJson: expect.any(String),
+    });
+    expect(evidence.coverage.memory).toMatchObject({
+      status: 'unknown',
+      ownerScoped: false,
+      complete: false,
+      restorable: false,
+      mergedIntoRestorableQueue: false,
+      fullRecoveryEligible: false,
+    });
+    expect(decodeRetryQueueStructuredRawRows(evidence.sources.memory!.rawJson!)).toEqual([
+      first,
+      second,
+    ]);
+    expect(isRetryQueueRawEvidenceIncomplete(evidence)).toBe(true);
+  });
+
+  it('never invokes memory sourceUserId/id accessors and keeps their raw download fail-closed', async () => {
+    let ownerGetterCalls = 0;
+    let idGetterCalls = 0;
+    const ownerAccessor = { ...item('memory-owner-accessor', '99999999-9999-4999-8999-999999999999') };
+    Object.defineProperty(ownerAccessor, 'sourceUserId', {
+      enumerable: true,
+      configurable: true,
+      get() {
+        ownerGetterCalls += 1;
+        throw new Error('owner-accessor-secret');
+      },
+    });
+    const idAccessor = { ...item('memory-id-accessor', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa') };
+    Object.defineProperty(idAccessor, 'id', {
+      enumerable: true,
+      configurable: true,
+      get() {
+        idGetterCalls += 1;
+        throw new Error('id-accessor-secret');
+      },
+    });
+
+    const evidence = await readRetryQueueRawEvidence({
+      ownerUserId: 'user-1',
+      readMemorySnapshot: () => ({ status: 'ready', items: [ownerAccessor, idAccessor] }),
+    });
+
+    expect(ownerGetterCalls).toBe(0);
+    expect(idGetterCalls).toBe(0);
+    expect(evidence.sources.memory).toMatchObject({
+      readStatus: 'read-error',
+      unknownOwnerItemCount: 1,
+      ownerItemCount: 1,
+      rawJson: null,
+      rawDigest: null,
+      preservationFailure: 'unsupported-source-value',
+    });
+    expect(evidence.coverage.memory).toMatchObject({
+      status: 'read-error',
+      complete: false,
+      fullRecoveryEligible: false,
+      preservationFailure: 'unsupported-source-value',
+    });
+    expect(JSON.stringify(evidence)).not.toContain('accessor-secret');
+  });
+
+  it('evaluates the decoded immutable sidecar snapshot instead of rows mutated during digest', async () => {
+    const originalDigest = crypto.subtle.digest.bind(crypto.subtle);
+    let markStarted: () => void = () => undefined;
+    let releaseDigest: () => void = () => undefined;
+    const started = new Promise<void>(resolve => { markStarted = resolve; });
+    const gate = new Promise<void>(resolve => { releaseDigest = resolve; });
+    const digestSpy = vi.spyOn(crypto.subtle, 'digest').mockImplementation(
+      async (algorithm, data) => {
+        markStarted();
+        await gate;
+        return originalDigest(algorithm, data);
+      },
+    );
+    const row = item('memory-race', 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb');
+    try {
+      const pending = buildRetryQueueMemoryEvidence({
+        ownerUserId: 'user-1',
+        snapshot: { status: 'ready', items: [row] },
+        diskOwnerQueueIds: new Set(),
+      });
+      await started;
+      row.data.content = 'mutated-after-encode';
+      releaseDigest();
+      const result = await pending;
+
+      expect(result.source.rawJson).toEqual(expect.any(String));
+      const decoded = decodeRetryQueueStructuredRawRows(result.source.rawJson!);
+      expect(result.ownerRows).toEqual(decoded);
+      expect((decoded[0] as { data: { content: string } }).data.content).toBe('memory-race');
+      expect((result.ownerRows[0] as { data: { content: string } }).data.content).toBe('memory-race');
+      expect(result.ownerRows[0]).not.toBe(row);
+    } finally {
+      digestSpy.mockRestore();
+    }
   });
 
   it('does not export foreign envelope fields or raw bytes', async () => {
@@ -433,7 +877,10 @@ describe('RetryQueueRawEvidence', () => {
       savedAt: 2,
     }));
 
-    const v2 = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+    const v2 = await readRetryQueueRawEvidence({
+      ownerUserId: 'user-1',
+      readMemorySnapshot: () => ({ status: 'ready', items: [] }),
+    });
     expect(v2.schemaVersion).toBe(2);
     expect(isRetryQueueRawEvidenceIncomplete(v2)).toBe(false);
 
@@ -878,6 +1325,164 @@ describe('RetryQueueRawEvidence', () => {
     const diagnostics = evidence.sources.indexedDB.unsupportedShape;
     expect(diagnostics?.reasons.some(reason => reason.type === 'nan')).toBe(false);
     expect(diagnostics?.truncatedBy).toBe('paths');
+  });
+
+  it('scans owner-proven removal fence journal bytes while foreign entries stay coverage-only', async () => {
+    const ownerRecord = {
+      schemaVersion: 1 as const,
+      ownerUserId: 'user-1',
+      queueId: 'queue-owner',
+      digest: 'a'.repeat(64),
+      generation: 1,
+      state: 'settled' as const,
+      recordedAt: 10,
+    };
+    const foreignRecord = {
+      schemaVersion: 1 as const,
+      ownerUserId: 'user-2',
+      queueId: 'queue-foreign',
+      digest: 'b'.repeat(64),
+      generation: 1,
+      state: 'pending' as const,
+      recordedAt: 20,
+    };
+    const ownerRaw = JSON.stringify(ownerRecord, null, 2);
+    const foreignRaw = JSON.stringify(foreignRecord);
+    const ownerKey = buildRetryQueueRemovalFenceStorageKey(ownerRecord);
+    const foreignKey = buildRetryQueueRemovalFenceStorageKey(foreignRecord);
+    localStorage.setItem(ownerKey, ownerRaw);
+    localStorage.setItem(foreignKey, foreignRaw);
+
+    const journal = readRetryQueueRemovalFenceJournal('user-1');
+
+    expect(journal.entries).toEqual([{
+      source: 'per-key',
+      storageKey: ownerKey,
+      raw: ownerRaw,
+      record: ownerRecord,
+    }]);
+    expect(journal.coverage).toMatchObject({
+      scanStatus: 'parsed',
+      ownerScoped: true,
+      complete: true,
+      stable: true,
+      scannedKeyCount: 2,
+      ownerEntryCount: 1,
+      pendingOwnerEntryCount: 0,
+      settledOwnerEntryCount: 1,
+      foreignEntryCount: 1,
+      malformedEntryCount: 0,
+      readErrorCount: 0,
+      legacyGlobalPresent: false,
+    });
+    expect(JSON.stringify(journal)).not.toContain(foreignRaw);
+    expect(JSON.stringify(journal)).not.toContain('queue-foreign');
+
+    const evidence = await readRetryQueueRawEvidence({ ownerUserId: 'user-1' });
+    expect(evidence.removalFenceJournal).toMatchObject({
+      schemaVersion: 1,
+      source: 'localStorage',
+      ownerUserId: 'user-1',
+      entries: journal.entries,
+      coverage: journal.coverage,
+    });
+    expect(evidence.coverage.removalFences).toEqual(journal.coverage);
+  });
+
+  it('marks malformed owner journal entries incomplete without exposing their raw bytes', () => {
+    const malformedKey = `${getRetryQueueRemovalFenceStorageKeyPrefix('settled')}broken`;
+    const malformedRaw = '{not-json';
+    localStorage.setItem(malformedKey, malformedRaw);
+
+    const journal = readRetryQueueRemovalFenceJournal('user-1');
+
+    expect(journal.entries).toEqual([]);
+    expect(journal.coverage).toMatchObject({
+      scanStatus: 'parsed',
+      ownerScoped: false,
+      complete: false,
+      stable: true,
+      scannedKeyCount: 1,
+      ownerEntryCount: 0,
+      malformedEntryCount: 1,
+      readErrorCount: 0,
+    });
+    expect(JSON.stringify(journal)).not.toContain(malformedRaw);
+    expect(journal.coverage.complete).toBe(false);
+  });
+
+  it('keeps the legacy global removal ledger out of the per-key backup and marks strict coverage incomplete', () => {
+    localStorage.setItem(
+      RETRY_QUEUE_REMOVAL_FENCE_STORAGE_KEY,
+      JSON.stringify({
+        version: 1,
+        records: [{
+          schemaVersion: 1,
+          ownerUserId: 'user-1',
+          queueId: 'queue-legacy',
+          digest: 'c'.repeat(64),
+          generation: 1,
+          state: 'settled',
+          recordedAt: 30,
+        }],
+      }),
+    );
+
+    const journal = readRetryQueueRemovalFenceJournal('user-1');
+
+    expect(journal.entries).toEqual([]);
+    expect(journal.coverage).toMatchObject({
+      ownerScoped: true,
+      complete: false,
+      legacyGlobalPresent: true,
+    });
+    expect(JSON.stringify(journal)).not.toContain('queue-legacy');
+  });
+
+  it('uses a typed raw-inspect reason for unverifiable removal fences', () => {
+    const error = createRetryQueueRawInspectError(RETRY_QUEUE_REMOVAL_FENCE_UNVERIFIED_CODE);
+    expect(isRetryQueueRawInspectError(error)).toBe(true);
+    expect(retryQueueRawInspectReasonOf(error)).toBe('retry-queue-removal-fence-unverified');
+  });
+
+  it('decodes only complete owner-proven journal evidence for restore and rejects tampering', () => {
+    const record = {
+      schemaVersion: 1 as const,
+      ownerUserId: 'user-1',
+      queueId: 'queue-restore',
+      digest: 'f'.repeat(64),
+      generation: 3,
+      state: 'settled' as const,
+      recordedAt: 66,
+    };
+    const key = buildRetryQueueRemovalFenceStorageKey(record);
+    const raw = JSON.stringify(record, null, 2);
+    localStorage.setItem(key, raw);
+    const journal = readRetryQueueRemovalFenceJournal('user-1');
+
+    expect(decodeRetryQueueRemovalFenceJournalForRestore(undefined, 'user-1')).toBeNull();
+    const entries = decodeRetryQueueRemovalFenceJournalForRestore(journal, 'user-1');
+    expect(entries).toEqual([{ source: 'per-key', storageKey: key, raw, record }]);
+
+    const tampered = {
+      ...journal,
+      entries: [{
+        ...journal.entries[0]!,
+        record: { ...journal.entries[0]!.record, recordedAt: 67 },
+      }],
+    };
+    expect(() => decodeRetryQueueRemovalFenceJournalForRestore(tampered, 'user-1'))
+      .toThrow(/does not match raw bytes/i);
+
+    const incomplete = {
+      ...structuredClone(journal),
+      coverage: { ...journal.coverage, complete: false },
+    };
+    expect(() => decodeRetryQueueRemovalFenceJournalForRestore(incomplete, 'user-1'))
+      .toThrow(/coverage is incomplete/i);
+
+    expect(() => decodeRetryQueueRemovalFenceJournalForRestore(journal, 'user-2'))
+      .toThrow(/invalid/i);
   });
 
   it('classifies every non-JSON-lossless value as fatal', () => {

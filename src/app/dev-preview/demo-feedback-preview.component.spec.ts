@@ -68,6 +68,17 @@ describe('real feedback safe fixtures',()=>{
   memory.legacyReviewCount.set(2);f.detectChanges();expect(f.nativeElement.textContent).toContain('2 个旧版离线同步项待核对');f.destroy();
  });
  it('sync result state mounts without performing an action',async()=>{const f=await render('sync-cleared');expect(f.componentInstance.memory.deadLetterSize()).toBe(0);expect(f.debugElement.query(By.directive(SyncStatusComponent))).toBeTruthy();f.destroy();});
+ it('retry-queue inspect before/result fixtures export only on click and never on result open',async()=>{
+  const createObjectURL=vi.fn((_blob:Blob)=>'blob:retry-raw');const click=vi.spyOn(HTMLAnchorElement.prototype,'click').mockImplementation(()=>undefined);const network=vi.spyOn(globalThis,'fetch');vi.stubGlobal('URL',{createObjectURL,revokeObjectURL:vi.fn()});
+  try{
+   const before=await render('sync-raw-inspect');expect(before.componentInstance.memory.deadLetterSize()).toBe(1);expect(before.componentInstance.memory.result()).toBe('');expect(createObjectURL).not.toHaveBeenCalled();expect(click).not.toHaveBeenCalled();
+   const button=Array.from(before.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>).find(item=>item.textContent?.includes('完整恢复包'));expect(button).toBeTruthy();button!.click();await before.whenStable();await Promise.resolve();before.detectChanges();
+   expect(click).toHaveBeenCalledOnce();expect(createObjectURL).toHaveBeenCalledOnce();expect(before.componentInstance.memory.result()).toContain('原始证据已导出（读取不完整）');expect(before.componentInstance.memory.result()).toContain('仅供检查，不能直接恢复');
+   const downloaded=createObjectURL.mock.calls[0]?.[0] as Blob;expect(await downloaded.text()).toContain('"restorable": false');expect(network).not.toHaveBeenCalled();before.destroy();
+   createObjectURL.mockClear();click.mockClear();TestBed.resetTestingModule();
+   const result=await render('sync-raw-inspect-result');expect(result.componentInstance.memory.result()).toContain('原始证据已导出（读取不完整）');expect(result.nativeElement.textContent).toContain('仅供检查，不能直接恢复');expect(createObjectURL).not.toHaveBeenCalled();expect(click).not.toHaveBeenCalled();expect(network).not.toHaveBeenCalled();result.destroy();
+  }finally{click.mockRestore();vi.unstubAllGlobals();}
+ });
 
 });
 describe('update feedback deferral preview',()=>{

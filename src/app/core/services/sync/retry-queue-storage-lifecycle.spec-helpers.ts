@@ -232,7 +232,9 @@ export function registerRetryQueueStorageLifecycleSpecs(
         }
         return true;
       });
-      fallbackLoadFromIdbSpy.mockResolvedValueOnce(settledItems);
+      // Pending removal confirmation performs multiple readbacks against the same
+      // committed IndexedDB snapshot; a real store keeps returning that snapshot.
+      fallbackLoadFromIdbSpy.mockResolvedValue(settledItems);
 
       await expect(fallbackService.persistNow()).resolves.toBe(true);
       expect(readRetryQueueEnvelope()?.idbFallbackProof).toBeUndefined();

@@ -11,6 +11,10 @@ import { ToastService } from '../../services/toast.service';
 import { ProjectStore } from '../core/state/stores';
 import { ProjectStateService } from '../../services/project-state.service';
 import { DisasterBackupService } from '../../services/disaster-backup.service';
+import type {
+  RetryQueueRawEvidencePackage,
+  RetryQueueRawInspectReason,
+} from '../../services/retry-queue-raw-evidence';
 import { UserSessionService } from '../../services/user-session.service';
 import type { DeadLetterItem, QueuedAction } from '../../services/action-queue.types';
 import type { Connection, Task } from '../../models';
@@ -27,7 +31,8 @@ import type {
 } from '../core/services/sync/retry-queue.types';
 import {
   DEMO_EXPORT_FENCE, DEMO_EXPORT_OWNER, demoMemoryRecoveryBlob, demoRawEvidenceRead, demoRawExportMode,
-  demoRawExportResultMessage, demoStrictExportFailure, isDemoRawExportResultState, type DemoRawExportMode,
+  demoRawExportResultMessage, demoRetryQueueRawEvidence, demoStrictExportFailure, isDemoRawExportResultState,
+  type DemoRawExportMode,
 } from './demo-raw-evidence.fixture';
 
 /** Every Dashboard dependency is local to one preview; no root service is instantiated. */
@@ -447,6 +452,16 @@ export class DemoDashboardMemoryService {
   async readRawExportEvidence(_projects: () => unknown, context: { ownerUserId: string; authFence: string | null }) {
     if (this.exportMode === 'evidence-failure') throw new Error('演示：原始证据读取失败');
     return demoRawEvidenceRead(context.ownerUserId);
+  }
+  async readRetryQueueRawEvidenceForFailure(
+    expected: { ownerUserId: string; authFence: string | null },
+    reason: RetryQueueRawInspectReason,
+  ): Promise<RetryQueueRawEvidencePackage> {
+    if (this.currentUserId() !== expected.ownerUserId
+      || this.captureAuthIdentityFence() !== expected.authFence) {
+      throw new Error('演示：RetryQueue 证据导出身份已变化');
+    }
+    return demoRetryQueueRawEvidence(expected.ownerUserId, reason);
   }
   captureAuthIdentityFence(): string { return DEMO_EXPORT_FENCE; }
   getCurrentSessionGeneration(): number { return 1; }

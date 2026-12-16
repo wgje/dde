@@ -124,6 +124,9 @@ describe('android host contract', () => {
   it('uses authenticated web bootstrap instead of native widget-register calls', () => {
     const contract = readText('android/app/src/main/java/app/nanoflow/host/NanoflowBootstrapContract.kt');
     const repository = readText('android/app/src/main/java/app/nanoflow/host/NanoflowWidgetRepository.kt');
+    const callbackTelemetry = readText(
+      'android/app/src/main/java/app/nanoflow/host/NanoflowWidgetBootstrapCallbackTelemetry.kt',
+    );
     const bootstrapActivity = readText('android/app/src/main/java/app/nanoflow/host/NanoflowWidgetBootstrapActivity.kt');
     const bootstrapCoordinator = readText('android/app/src/main/java/app/nanoflow/host/NanoflowWidgetBootstrapCoordinator.kt');
     const bindingService = readText('src/services/widget-binding.service.ts');
@@ -151,8 +154,9 @@ describe('android host contract', () => {
     expect(contract).toContain('nanoflow-widget');
     expect(repository).toContain('buildLaunchUri');
     expect(repository).toContain('consumeBootstrapUri');
-    expect(repository).toContain('widget_bootstrap_callback_accepted');
-    expect(repository).toContain('widget_bootstrap_callback_rejected');
+    expect(repository).toContain('consumeOwnerContextBootstrapUri');
+    expect(callbackTelemetry).toContain('widget_bootstrap_callback_accepted');
+    expect(callbackTelemetry).toContain('widget_bootstrap_callback_rejected');
     expect(repository).not.toContain('widget-register');
     // Consumption is wrapped now: the durable bootstrap follow-up must run only after the
     // repository accepted the callback, and the coordinator must stay off native widget-register.

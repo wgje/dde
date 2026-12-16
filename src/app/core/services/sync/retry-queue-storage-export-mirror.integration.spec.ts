@@ -612,6 +612,486 @@ describe('RetryQueue storage to strict export mirror', () => {
     });
   });
 
+  it('does not write a pressure-mode local removal into localStorage before IndexedDB confirms it', async () => {
+    const taskA = createTask('pressure-mirror-a');
+    const taskB = createTask('pressure-mirror-b');
+    const itemA = createItem(
+      taskA.id,
+      OLD_OPERATION,
+      '2026-12-14T00:00:00.000Z',
+      'pressure-mirror-a',
+    );
+    const itemB = createItem(
+      taskB.id,
+      CURRENT_OPERATION,
+      '2026-12-14T00:00:00.000Z',
+      'pressure-mirror-b',
+    );
+    itemA.createdAt = Date.now();
+    itemB.createdAt = Date.now();
+    await seedRetryQueueDb([itemA, itemB]);
+    writeLocalMirror([itemA, itemB]);
+
+    harness = await createLoadedHarness(2);
+    const service = harness.service;
+    const internals = service as unknown as {
+      enterPressureMode(reason: string): void;
+      tryRecoverQueueFullPressure(force?: boolean): void;
+      locallyRemovedRetryItemIds: Set<string>;
+    };
+    const rawBefore = localStorage.getItem('nanoflow.retry-queue');
+
+    service.removeByEntityId(taskB.id);
+    expect(service.getItems().map(item => item.id)).toEqual([itemA.id]);
+    expect(internals.locallyRemovedRetryItemIds).toContain(`${OWNER}\u0000${itemB.id}`);
+
+    internals.enterPressureMode('storage_quota_exceeded');
+    internals.tryRecoverQueueFullPressure(true);
+
+    // A locally removed row is not allowed to shrink the mirror until IDB confirms
+    // the removal. Leaving the raw fallback untouched keeps the evidence recoverable
+    // and prevents the pressure path from reporting a successful storage recovery.
+    expect(localStorage.getItem('nanoflow.retry-queue')).toBe(rawBefore);
+    expect(service.queuePressure()).toBe(true);
+    expect(service.queuePressureReason()).toBe('storage_quota_exceeded');
+
+    await expect(service.persistNow()).resolves.toBe(true);
+    expect((await readRetryQueueDb()).map(item => item.id)).toEqual([itemA.id]);
+    expect(readLocalMirror().items.map(item => item.id)).toEqual([itemA.id]);
+    await harness.teardown();
+    harness = null;
+    const reloaded = await createLoadedHarness(1);
+    expect(reloaded.service.getItems().map(item => item.id)).toEqual([itemA.id]);
+  });
+
+  it('keeps stored pressure and mirror evidence when public add recovers a pending local removal', async () => {
+    const taskA = createTask('pressure-add-a');
+    const taskB = createTask('pressure-add-b');
+    const taskC = createTask('pressure-add-c');
+    const itemA = createItem(
+      taskA.id,
+      OLD_OPERATION,
+      '2026-12-14T00:00:00.000Z',
+      'pressure-add-a',
+    );
+    const itemB = createItem(
+      taskB.id,
+      CURRENT_OPERATION,
+      '2026-12-14T00:00:00.000Z',
+      'pressure-add-b',
+    );
+    itemA.createdAt = Date.now();
+    itemB.createdAt = Date.now();
+    await seedRetryQueueDb([itemA, itemB]);
+    writeLocalMirror([itemA, itemB]);
+
+    harness = await createLoadedHarness(2);
+    const service = harness.service;
+    const rawBefore = localStorage.getItem('nanoflow.retry-queue');
+    const originalSetItem = localStorage.setItem.bind(localStorage);
+    const setItemSpy = vi.spyOn(localStorage, 'setItem').mockImplementation((key, value) => {
+      if (key === 'nanoflow.retry-queue') {
+        throw Object.assign(new Error('quota exceeded'), { name: 'QuotaExceededError' });
+      }
+      originalSetItem(key, value);
+    });
+    expect(() => service.flushSync()).not.toThrow();
+    setItemSpy.mockRestore();
+    expect(service.queuePressure()).toBe(true);
+    expect(service.queuePressureReason()).toBe('storage_quota_exceeded');
+    expect(localStorage.getItem('nanoflow.retry-queue')).toBe(rawBefore);
+
+    service.removeByEntityId(taskB.id);
+    expect(service.add('task', 'upsert', taskC, PROJECT_ID)).toBe(true);
+
+    expect(service.getItems().map(item => item.data.id)).toEqual([taskA.id, taskC.id]);
+    expect(localStorage.getItem('nanoflow.retry-queue')).toBe(rawBefore);
+    expect(readLocalMirror().idbFallbackProof).toBeUndefined();
+    expect(service.queuePressure()).toBe(true);
+    expect(service.queuePressureReason()).toBe('storage_quota_exceeded');
+
+    await expect(service.persistNow(new Set([itemB.id]))).resolves.toBe(true);
+    expect(new Set((await readRetryQueueDb()).map(item => item.data.id))).toEqual(
+      new Set([taskA.id, taskC.id]),
+    );
+    expect(new Set(readLocalMirror().items.map(item => item.data.id))).toEqual(
+      new Set([taskA.id, taskC.id]),
+    );
+    expect(service.queuePressure()).toBe(false);
+    expect(service.queuePressureReason()).toBeNull();
+
+    await harness.teardown();
+    harness = null;
+    const reloaded = await createLoadedHarness(2);
+    expect(new Set(reloaded.service.getItems().map(item => item.data.id))).toEqual(
+      new Set([taskA.id, taskC.id]),
+    );
+  });
+
+  it('does not let a confirmed local-removal tombstone block later storage-pressure recovery', async () => {
+    const taskA = createTask('settled-tombstone-a');
+    const taskB = createTask('settled-tombstone-b');
+    const taskC = createTask('settled-tombstone-c');
+    const itemA = createItem(
+      taskA.id,
+      OLD_OPERATION,
+      '2026-12-14T00:00:00.000Z',
+      'settled-tombstone-a',
+    );
+    const itemB = createItem(
+      taskB.id,
+      CURRENT_OPERATION,
+      '2026-12-14T00:00:00.000Z',
+      'settled-tombstone-b',
+    );
+    itemA.createdAt = Date.now();
+    itemB.createdAt = Date.now();
+    await seedRetryQueueDb([itemA, itemB]);
+    writeLocalMirror([itemA, itemB]);
+
+    harness = await createLoadedHarness(2);
+    const service = harness.service;
+    const internals = service as unknown as {
+      locallyRemovedRetryItemIds: Set<string>;
+      pendingLocallyRemovedRetryItemIds?: Map<string, number>;
+    };
+    service.removeByEntityId(taskB.id);
+    await expect(service.persistNow(new Set([itemB.id]))).resolves.toBe(true);
+    expect((await readRetryQueueDb()).map(item => item.id)).toEqual([itemA.id]);
+    expect(readLocalMirror().items.map(item => item.id)).toEqual([itemA.id]);
+    expect(internals.locallyRemovedRetryItemIds).toContain(`${OWNER}\u0000${itemB.id}`);
+    expect(internals.pendingLocallyRemovedRetryItemIds?.size ?? 0).toBe(0);
+
+    const rawBefore = localStorage.getItem('nanoflow.retry-queue');
+    const originalSetItem = localStorage.setItem.bind(localStorage);
+    const setItemSpy = vi.spyOn(localStorage, 'setItem').mockImplementation((key, value) => {
+      if (key === 'nanoflow.retry-queue') {
+        throw Object.assign(new Error('quota exceeded'), { name: 'QuotaExceededError' });
+      }
+      originalSetItem(key, value);
+    });
+    expect(() => service.flushSync()).not.toThrow();
+    setItemSpy.mockRestore();
+    expect(service.queuePressure()).toBe(true);
+    expect(service.queuePressureReason()).toBe('storage_quota_exceeded');
+    expect(localStorage.getItem('nanoflow.retry-queue')).toBe(rawBefore);
+
+    expect(service.add('task', 'upsert', taskC, PROJECT_ID)).toBe(true);
+
+    expect(service.queuePressure()).toBe(false);
+    expect(service.queuePressureReason()).toBeNull();
+    const mirror = readLocalMirror();
+    expect(mirror.items.map(item => item.id)).toEqual([itemA.id]);
+    expect(mirror.idbFallbackProof).toBeDefined();
+    expect(localStorage.getItem('nanoflow.retry-queue')).not.toBe(rawBefore);
+  });
+
+  it('retains pending removal intent after persistence failure until durable confirmation', async () => {
+    const taskA = createTask('failed-settlement-a');
+    const taskB = createTask('failed-settlement-b');
+    const taskC = createTask('failed-settlement-c');
+    const itemA = createItem(
+      taskA.id,
+      OLD_OPERATION,
+      '2026-12-14T00:00:00.000Z',
+      'failed-settlement-a',
+    );
+    const itemB = createItem(
+      taskB.id,
+      CURRENT_OPERATION,
+      '2026-12-14T00:00:00.000Z',
+      'failed-settlement-b',
+    );
+    itemA.createdAt = Date.now();
+    itemB.createdAt = Date.now();
+    await seedRetryQueueDb([itemA, itemB]);
+    writeLocalMirror([itemA, itemB]);
+
+    harness = await createLoadedHarness(2);
+    const service = harness.service as typeof harness.service & {
+      saveToIdb: (...args: unknown[]) => Promise<boolean>;
+      enterPressureMode(reason: string): void;
+      locallyRemovedRetryItemIds: Set<string>;
+      pendingLocallyRemovedRetryItemIds: Map<string, number>;
+    };
+    const pendingKey = `${OWNER}\u0000${itemB.id}`;
+    const rawBefore = localStorage.getItem('nanoflow.retry-queue');
+    service.removeByEntityId(taskB.id);
+    const pendingGeneration = service.pendingLocallyRemovedRetryItemIds.get(pendingKey);
+    expect(pendingGeneration).toBeTypeOf('number');
+
+    const saveToIdbSpy = vi.spyOn(service, 'saveToIdb').mockResolvedValue(false);
+    await expect(service.persistNow()).resolves.toBe(false);
+    saveToIdbSpy.mockRestore();
+
+    expect(localStorage.getItem('nanoflow.retry-queue')).toBe(rawBefore);
+    expect(service.locallyRemovedRetryItemIds).toContain(pendingKey);
+    expect(service.pendingLocallyRemovedRetryItemIds.get(pendingKey)).toBe(pendingGeneration);
+
+    service.enterPressureMode('storage_quota_exceeded');
+    expect(service.add('task', 'upsert', taskC, PROJECT_ID)).toBe(true);
+    expect(service.queuePressure()).toBe(true);
+    expect(service.queuePressureReason()).toBe('storage_quota_exceeded');
+    expect(localStorage.getItem('nanoflow.retry-queue')).toBe(rawBefore);
+    expect(service.pendingLocallyRemovedRetryItemIds.get(pendingKey)).toBe(pendingGeneration);
+
+    await expect(service.persistNow(new Set([itemB.id]))).resolves.toBe(true);
+    expect(service.pendingLocallyRemovedRetryItemIds.has(pendingKey)).toBe(false);
+    expect(service.locallyRemovedRetryItemIds).toContain(pendingKey);
+    expect(service.queuePressure()).toBe(false);
+    expect(service.queuePressureReason()).toBeNull();
+    expect(new Set((await readRetryQueueDb()).map(item => item.data.id))).toEqual(
+      new Set([taskA.id, taskC.id]),
+    );
+    expect(new Set(readLocalMirror().items.map(item => item.data.id))).toEqual(
+      new Set([taskA.id, taskC.id]),
+    );
+
+    await harness.teardown();
+    harness = null;
+    const reloaded = await createLoadedHarness(2);
+    expect(new Set(reloaded.service.getItems().map(item => item.data.id))).toEqual(
+      new Set([taskA.id, taskC.id]),
+    );
+  });
+
+  it('keeps pending removal intent when IndexedDB commits but the mirror refresh fails', async () => {
+    const taskA = createTask('mirror-fail-a');
+    const taskB = createTask('mirror-fail-b');
+    const itemA = createItem(
+      taskA.id,
+      OLD_OPERATION,
+      '2026-12-14T00:00:00.000Z',
+      'mirror-fail-a',
+    );
+    const itemB = createItem(
+      taskB.id,
+      CURRENT_OPERATION,
+      '2026-12-14T00:00:00.000Z',
+      'mirror-fail-b',
+    );
+    itemA.createdAt = Date.now();
+    itemB.createdAt = Date.now();
+    await seedRetryQueueDb([itemA, itemB]);
+    writeLocalMirror([itemA, itemB]);
+
+    harness = await createLoadedHarness(2);
+    const service = harness.service as typeof harness.service & {
+      pendingLocallyRemovedRetryItemIds: Map<string, number>;
+    };
+    const pendingKey = `${OWNER}\u0000${itemB.id}`;
+    const rawBefore = localStorage.getItem('nanoflow.retry-queue');
+    service.removeByEntityId(taskB.id);
+    const pendingGeneration = service.pendingLocallyRemovedRetryItemIds.get(pendingKey);
+    expect(pendingGeneration).toBeTypeOf('number');
+
+    const originalSetItem = localStorage.setItem.bind(localStorage);
+    const setItemSpy = vi.spyOn(localStorage, 'setItem').mockImplementation((key, value) => {
+      if (key === 'nanoflow.retry-queue') {
+        throw Object.assign(new Error('quota exceeded'), { name: 'QuotaExceededError' });
+      }
+      originalSetItem(key, value);
+    });
+    await expect(service.persistNow(new Set([itemB.id]))).resolves.toBe(false);
+    setItemSpy.mockRestore();
+
+    expect((await readRetryQueueDb()).map(item => item.id)).toEqual([itemA.id]);
+    expect(localStorage.getItem('nanoflow.retry-queue')).toBe(rawBefore);
+    expect(service.queuePressure()).toBe(true);
+    expect(service.queuePressureReason()).toBe('storage_quota_exceeded');
+    expect(service.pendingLocallyRemovedRetryItemIds.get(pendingKey)).toBe(pendingGeneration);
+  });
+
+  it('keeps a newer pending removal generation when an older persist settles', async () => {
+    const taskA = createTask('pending-aba-a');
+    const taskB = createTask('pending-aba-b');
+    const itemA = createItem(
+      taskA.id,
+      OLD_OPERATION,
+      '2026-12-14T00:00:00.000Z',
+      'pending-aba-a',
+    );
+    const itemB = createItem(
+      taskB.id,
+      CURRENT_OPERATION,
+      '2026-12-14T00:00:00.000Z',
+      'pending-aba-b',
+    );
+    itemA.createdAt = Date.now();
+    itemB.createdAt = Date.now();
+    await seedRetryQueueDb([itemA, itemB]);
+    writeLocalMirror([itemA, itemB]);
+
+    harness = await createLoadedHarness(2);
+    const service = harness.service as unknown as {
+      queue: RetryQueueItem[];
+      saveToIdb: (
+        db: IDBDatabase,
+        capture?: {
+          persistedDigest?: string;
+          committedItems?: RetryQueueItem[];
+          pendingRemovalIds?: ReadonlySet<string>;
+        },
+      ) => Promise<boolean>;
+      pendingLocallyRemovedRetryItemIds: Map<string, number>;
+      locallyRemovedRetryItemIds: Set<string>;
+      removeByEntityId(entityId: string): void;
+      persistNow(pendingRemovalIds?: ReadonlySet<string>): Promise<boolean>;
+    };
+    const pendingKey = `${OWNER}\u0000${itemB.id}`;
+    service.removeByEntityId(taskB.id);
+    const firstGeneration = service.pendingLocallyRemovedRetryItemIds.get(pendingKey);
+    expect(firstGeneration).toBeTypeOf('number');
+
+    const actualSaveToIdb = service.saveToIdb.bind(service);
+    let markEntered!: () => void;
+    const entered = new Promise<void>(resolve => {
+      markEntered = resolve;
+    });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    const saveToIdbSpy = vi.spyOn(service, 'saveToIdb').mockImplementation(async (db, capture) => {
+      markEntered();
+      await gate;
+      return actualSaveToIdb(db, capture);
+    });
+
+    const firstPersist = service.persistNow(new Set([itemB.id]));
+    await entered;
+    expect(service.pendingLocallyRemovedRetryItemIds.get(pendingKey)).toBe(firstGeneration);
+
+    service.queue.push(itemB);
+    service.removeByEntityId(taskB.id);
+    const secondGeneration = service.pendingLocallyRemovedRetryItemIds.get(pendingKey);
+    expect(secondGeneration).toBeTypeOf('number');
+    expect(secondGeneration).not.toBe(firstGeneration);
+
+    release();
+    await expect(firstPersist).resolves.toBe(true);
+    expect(service.pendingLocallyRemovedRetryItemIds.get(pendingKey)).toBe(secondGeneration);
+    saveToIdbSpy.mockRestore();
+
+    await expect(service.persistNow(new Set([itemB.id]))).resolves.toBe(true);
+    expect(service.pendingLocallyRemovedRetryItemIds.has(pendingKey)).toBe(false);
+    expect(service.locallyRemovedRetryItemIds).toContain(pendingKey);
+  });
+
+  it('keeps a settled same-key tombstone when an older removal capture cleans up later', async () => {
+    const taskA = createTask('settled-cleanup-a');
+    const taskB = createTask('settled-cleanup-b');
+    const itemA = createItem(
+      taskA.id,
+      OLD_OPERATION,
+      '2026-12-14T00:00:00.000Z',
+      'settled-cleanup-a',
+    );
+    const itemB = createItem(
+      taskB.id,
+      CURRENT_OPERATION,
+      '2026-12-14T00:00:00.000Z',
+      'settled-cleanup-b',
+    );
+    itemA.createdAt = Date.now();
+    itemB.createdAt = Date.now();
+    await seedRetryQueueDb([itemA, itemB]);
+    writeLocalMirror([itemA, itemB]);
+
+    harness = await createLoadedHarness(2);
+    const service = harness.service as unknown as {
+      queue: RetryQueueItem[];
+      pendingLocallyRemovedRetryItemIds: Map<string, number>;
+      locallyRemovedRetryItemIds: Set<string>;
+      removeRetryQueueRowsByReference(
+        rows: readonly RetryQueueItem[],
+      ): ReadonlyMap<string, number>;
+      clearLocallyRemovedRetryItemIds(
+        ids: Set<string>,
+        ownerUserId?: string,
+        capturedPendingTokens?: ReadonlyMap<string, number>,
+      ): void;
+      persistNow(pendingRemovalIds?: ReadonlySet<string>): Promise<boolean>;
+    };
+    const rowB = service.queue.find(item => item.id === itemB.id);
+    expect(rowB).toBeDefined();
+    const tombstoneKey = `${OWNER}\u0000${itemB.id}`;
+
+    const firstCapture = service.removeRetryQueueRowsByReference([rowB!]);
+    service.queue.push(rowB!);
+    const secondCapture = service.removeRetryQueueRowsByReference([rowB!]);
+    expect(firstCapture.get(tombstoneKey)).toBeTypeOf('number');
+    expect(secondCapture.get(tombstoneKey)).toBeTypeOf('number');
+    expect(secondCapture.get(tombstoneKey)).not.toBe(firstCapture.get(tombstoneKey));
+
+    await expect(service.persistNow(new Set([itemB.id]))).resolves.toBe(true);
+    expect(service.pendingLocallyRemovedRetryItemIds.has(tombstoneKey)).toBe(false);
+    expect(service.locallyRemovedRetryItemIds).toContain(tombstoneKey);
+
+    service.clearLocallyRemovedRetryItemIds(new Set([itemB.id]), undefined, firstCapture);
+    expect(service.locallyRemovedRetryItemIds).toContain(tombstoneKey);
+    expect(service.pendingLocallyRemovedRetryItemIds.has(tombstoneKey)).toBe(false);
+
+    service.clearLocallyRemovedRetryItemIds(new Set([itemB.id]), undefined, secondCapture);
+    expect(service.locallyRemovedRetryItemIds).not.toContain(tombstoneKey);
+  });
+
+  it('writes an unresolved fallback proof when storage pressure recovers without pending removals', async () => {
+    const task = createTask('pressure-proof');
+    const item = createItem(task.id, CURRENT_OPERATION, '2026-12-14T00:00:00.000Z', 'pressure-proof-item');
+    item.createdAt = Date.now();
+    await seedRetryQueueDb([item]);
+    writeLocalMirror([item]);
+
+    harness = await createLoadedHarness(1);
+    const internals = harness.service as unknown as {
+      enterPressureMode(reason: string): void;
+      tryRecoverQueueFullPressure(force?: boolean): void;
+    };
+    internals.enterPressureMode('storage_quota_exceeded');
+    internals.tryRecoverQueueFullPressure(true);
+
+    const mirror = readLocalMirror();
+    expect(mirror.items.map(current => current.id)).toEqual([item.id]);
+    expect(mirror.idbFallbackProof).toMatchObject({
+      version: 1,
+      ownerUserId: OWNER,
+      itemCount: 1,
+      savedAt: expect.any(Number),
+      snapshotDigest: expect.any(String),
+      recordedAt: expect.any(Number),
+    });
+    expect(harness.service.queuePressure()).toBe(false);
+    expect(harness.service.queuePressureReason()).toBeNull();
+  });
+
+  it('keeps mirror bytes and pressure when a storage-pressure proof write fails', async () => {
+    const task = createTask('pressure-write-failure');
+    const item = createItem(task.id, CURRENT_OPERATION, '2026-12-14T00:00:00.000Z', 'pressure-write-failure-item');
+    item.createdAt = Date.now();
+    await seedRetryQueueDb([item]);
+    writeLocalMirror([item]);
+    harness = await createLoadedHarness(1);
+    const rawBefore = localStorage.getItem('nanoflow.retry-queue');
+    const internals = harness.service as unknown as {
+      enterPressureMode(reason: string): void;
+      tryRecoverQueueFullPressure(force?: boolean): void;
+    };
+    internals.enterPressureMode('storage_quota_exceeded');
+    const originalSetItem = localStorage.setItem.bind(localStorage);
+    vi.spyOn(localStorage, 'setItem').mockImplementation((key, value) => {
+      if (key === 'nanoflow.retry-queue') {
+        throw Object.assign(new Error('quota exceeded'), { name: 'QuotaExceededError' });
+      }
+      originalSetItem(key, value);
+    });
+
+    expect(() => internals.tryRecoverQueueFullPressure(true)).not.toThrow();
+    expect(localStorage.getItem('nanoflow.retry-queue')).toBe(rawBefore);
+    expect(harness.service.queuePressure()).toBe(true);
+    expect(harness.service.queuePressureReason()).toBe('storage_quota_exceeded');
+  });
+
   it('demonstrates that a different operation can be dropped by the existing entity winner', () => {
     const task = createTask('winner-entity');
     const oldItem = createItem(task.id, 'old-operation', '2026-12-14T00:00:00.000Z', 'old-winner');

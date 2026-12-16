@@ -16,7 +16,16 @@ describe('retry-queue view identity', () => {
     findPersistedItemByQueueId(id: string): RetryQueueItem | undefined;
     captureOwnerSession(): { ownerUserId: string; epoch: number };
     advanceOwnerSessionEpoch(): void;
-    clearLocallyRemovedRetryItemIds(ids: Set<string>): void;
+    clearLocallyRemovedRetryItemIds(
+      ids: Set<string>,
+      ownerUserId?: string,
+      capturedPendingTokens?: ReadonlyMap<string, number>,
+    ): void;
+    locallyRemovedRetryItemIds: Set<string>;
+    pendingLocallyRemovedRetryItemIds: Map<string, number>;
+    removeRetryQueueRowsByReference(
+      rows: readonly RetryQueueItem[],
+    ): ReadonlyMap<string, number>;
     unprovableQuarantine: {
       quarantine(
         runtime: { hadTerminalRemoval: boolean },
@@ -281,18 +290,42 @@ describe('retry-queue view identity', () => {
     access().advanceOwnerSessionEpoch();
     access().queue = [replacement];
     access().hiddenQueueItems = [];
+
+    const returnToOriginalOwner: RetryQueueItem = {
+      ...item(queueId, 'test-user'),
+      operationId: crypto.randomUUID(),
+    };
+    h.authServiceMock.currentUserId.mockReturnValue('test-user');
+    access().advanceOwnerSessionEpoch();
+    access().queue = [returnToOriginalOwner];
+    access().hiddenQueueItems = [];
+    const newerProtection = access().removeRetryQueueRowsByReference([returnToOriginalOwner]);
+    access().queue = [returnToOriginalOwner];
+    const newerKey = `test-user\u0000${queueId}`;
+    const newerGeneration = newerProtection.get(newerKey);
+    expect(newerGeneration).toBeTypeOf('number');
     resolvePersist(false);
 
     try {
       await expect(pendingQuarantine).resolves.toBe('break');
-      expect(clearSpy).toHaveBeenCalledWith(new Set([queueId]), 'test-user');
+      expect(clearSpy).toHaveBeenCalledWith(
+        new Set([queueId]),
+        'test-user',
+        expect.any(Map),
+      );
+      const captured = clearSpy.mock.calls[0]?.[2] as ReadonlyMap<string, number> | undefined;
+      expect(captured).toBeInstanceOf(Map);
+      expect(captured?.get(newerKey)).toBeTypeOf('number');
+      expect(captured?.get(newerKey)).not.toBe(newerGeneration);
+      expect(access().locallyRemovedRetryItemIds).toContain(newerKey);
+      expect(access().pendingLocallyRemovedRetryItemIds.get(newerKey)).toBe(newerGeneration);
     } finally {
       persistSpy.mockRestore();
       clearSpy.mockRestore();
     }
 
     expect(runtime.hadTerminalRemoval).toBe(false);
-    expect(access().queue).toEqual([replacement]);
+    expect(access().queue).toEqual([returnToOriginalOwner]);
   });
 
   it('load path: an unconfirmed quarantine row stays non-executable and the source bytes are untouched', async () => {

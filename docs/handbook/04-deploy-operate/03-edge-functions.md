@@ -571,6 +571,11 @@ widget 共用 `logWidgetEvent()`，日志前缀是：
 - 收到该字段时，其内容不是当前用户数据，不能出现在面向用户的查询结果里。
 
 字段形状与恢复语义见 `docs/context7/contracts/legacy-retry-device-evidence.md`。
+
+备份共享类型同时接受可选的 `retryQueueMemoryEvidence` 和 `retryQueueCoverage`。前者只保留当前账号可证明归属的内存原始证据，后者记录磁盘与内存读取的覆盖情况；未知或读取失败不能解释为队列为空。
+
+这两个字段不改变 Edge 的执行行为，不需要新增数据库列或环境变量。恢复与重放仍只读取经过校验的 `retryQueue`，不得把内存证据合并进可执行队列。完整恢复材料缺少必要证据时会受阻，应先下载原始证据包核对，不能靠清空浏览器数据或重新提交请求绕过。旧备份没有这两个字段时，不能宣称其覆盖了内存中的待处理操作。
+
 ## 下一步
 
 - Supabase 主体运维：[Supabase 运维](02-supabase-operations.md)。

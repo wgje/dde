@@ -4,6 +4,7 @@ import {
   getAllFromStore,
   getByKey,
   openExistingDb,
+  openExistingDbWithStatus,
   readOwnerScopedLocalStorage,
   resolveRetryQueueItemOwner,
   safeGetLocalStorage,
@@ -136,6 +137,36 @@ describe('disaster-backup-browser-storage helpers', () => {
     await expect(promise).resolves.toBeNull();
     expect(transaction.abort).toHaveBeenCalledTimes(1);
     expect(database.close).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports opened, missing, blocked, and read-error distinctly', async () => {
+    const openedRequest = createFakeOpenRequest();
+    installOpen(openedRequest);
+    const openedDatabase = createDatabase();
+    const openedPromise = openExistingDbWithStatus('opened-status-db');
+    emitSuccess(openedRequest, openedDatabase);
+    await expect(openedPromise).resolves.toEqual({ status: 'opened', db: openedDatabase });
+
+    const missingRequest = createFakeOpenRequest();
+    installOpen(missingRequest);
+    const missingPromise = openExistingDbWithStatus('missing-status-db');
+    emitUpgrade(missingRequest, { abort: vi.fn() } as unknown as IDBTransaction);
+    emitSuccess(missingRequest, createDatabase());
+    await expect(missingPromise).resolves.toEqual({ status: 'missing' });
+
+    const blockedRequest = createFakeOpenRequest();
+    installOpen(blockedRequest);
+    const blockedPromise = openExistingDbWithStatus('blocked-status-db');
+    emitBlocked(blockedRequest);
+    await expect(blockedPromise).resolves.toEqual({ status: 'blocked' });
+
+    const errorRequest = createFakeOpenRequest();
+    const openError = new DOMException('open failed', 'SecurityError');
+    errorRequest.error = openError;
+    installOpen(errorRequest);
+    const errorPromise = openExistingDbWithStatus('error-status-db');
+    emitError(errorRequest);
+    await expect(errorPromise).resolves.toEqual({ status: 'read-error', error: openError });
   });
 
   it('preserves the non-open helper exports', () => {

@@ -45,6 +45,13 @@ import { registerDisasterBackupReconciliationIdbSpecs } from './disaster-backup-
 import { registerDisasterBackupOwnerScopeSpecs } from './disaster-backup-owner-scope.spec-helpers';
 import { registerDisasterBackupOwnerRestoreSpecs } from './disaster-backup-owner-restore.spec-helpers';
 import { createProjectConflictRecordFingerprint } from './conflict-storage.helpers';
+import { RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE } from './retry-queue-raw-evidence';
+import { RetryQueueService } from '../core-bridge';
+import {
+  BACKUP_PREFERENCE_EVIDENCE_INCOMPLETE_CODE,
+  isBackupPreferenceEvidenceIncompleteError,
+} from './disaster-backup-preference-evidence';
+import { LOCAL_COLOR_MODE_STORAGE_KEY } from './preference-storage-keys';
 import { archiveStageContext, archiveStageOperations, captureArchiveStageMarker, createArchiveRoundtripHarness } from './focus-archive-backup-roundtrip.spec-helpers';
 import { readFocusArchiveDeadLetterExportSnapshot } from './focus-conflict-archive-backup.helpers';
 import type { FocusConflictArchiveRecord } from './focus-conflict-archive.helpers';
@@ -110,6 +117,7 @@ function createLocalBackupService(
   ensureExternalSourceLinksLoaded: () => Promise<void> = vi.fn().mockResolvedValue(undefined),
   currentUserId: () => string | null = () => 'user-1',
   conflicts: Record<string, unknown>[] = [],
+  retryQueueFactory?: () => unknown,
 ): DisasterBackupService {
   return Injector.create({ providers: [
     { provide: DisasterBackupService, useClass: DisasterBackupService },
@@ -133,6 +141,9 @@ function createLocalBackupService(
     } },
     { provide: ExternalSourceCacheService, useValue: { loadPendingLinks: vi.fn().mockResolvedValue([]) } },
     strictEmptyAttachmentOutboxProvider(),
+    ...(retryQueueFactory
+      ? [{ provide: RetryQueueService, useFactory: retryQueueFactory }]
+      : []),
   ] }).get(DisasterBackupService);
 }
 
@@ -238,6 +249,16 @@ describe('DisasterBackupService', () => {
   registerDisasterBackupOwnerScopeSpecs({
     createProject,
     seedStore,
+  });
+
+  it('does not eagerly construct RetryQueueService when DisasterBackupService is created', () => {
+    const retryQueueFactory = vi.fn(() => ({
+      getOwnerRawEvidenceSnapshot: vi.fn(() => ({ status: 'unknown' as const })),
+    }));
+
+    createLocalBackupService([], undefined, undefined, undefined, [], retryQueueFactory);
+
+    expect(retryQueueFactory).not.toHaveBeenCalled();
   });
 
   it('rejects a backup when its owner changes while external source links load', async () => {
@@ -410,6 +431,43 @@ describe('DisasterBackupService', () => {
 
     expect(localStorage.getItem(AUTH_CONFIG.LOCAL_MODE_CACHE_KEY)).toBeNull();
     expect(payload.coverage.includesCloudUserState).toBe(false);
+    expect(payload.localState?.retryQueueCoverage).toMatchObject({
+      schemaVersion: 1,
+      ownerUserId: AUTH_CONFIG.LOCAL_MODE_USER_ID,
+      retryQueueContainsMemoryRows: false,
+      memory: {
+        source: 'memory',
+        status: 'unavailable',
+        ownerScoped: false,
+        complete: false,
+        restorable: false,
+        mergedIntoRestorableQueue: false,
+        itemCount: null,
+        ownerItemCount: null,
+        memoryOnlyItemCount: null,
+        conflictCount: null,
+        unprovableItemCount: null,
+        fullRecoveryEligible: false,
+      },
+    });
+    expect(payload.localState?.retryQueueMemoryEvidence).toMatchObject({
+      source: 'memory',
+      readStatus: 'unavailable',
+      ownerStatus: 'unverified',
+      restorable: false,
+      rawJson: null,
+      rawDigest: null,
+      itemCount: null,
+      ownerItemCount: null,
+    });
+    await expect(injector.get(DisasterBackupService).buildLocalPayload([createProject()], {
+      autoBackupEnabled: false,
+      autoBackupIntervalMs: 900000,
+      requireRestorableMemoryCoverage: true,
+    })).rejects.toMatchObject({
+      code: RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE,
+      reason: 'retry-queue-memory-evidence-unavailable',
+    });
     expect(payload.localState?.dataSafety).toEqual(expect.objectContaining({
       schemaVersion: '1.0.0',
       ownerUserId: AUTH_CONFIG.LOCAL_MODE_USER_ID,
@@ -418,6 +476,85 @@ describe('DisasterBackupService', () => {
       replayPlan: expect.any(Object),
     }));
     expect(payload.localState?.dataSafety?.offlineCommandStore).toEqual(expect.any(Object));
+  });
+
+  it('reports unreadable preference evidence as partial and rejects strict recovery instead of using defaults', async () => {
+    const originalGetItem = localStorage.getItem.bind(localStorage);
+    const getItemSpy = vi.spyOn(localStorage, 'getItem').mockImplementation((key: string) => {
+      if (key === 'nanoflow.theme'
+        || key === 'nanoflow.colorMode.local'
+        || key === 'focus_preferences'
+        || key.includes('.autoResolveConflicts')) {
+        throw new DOMException('storage denied', 'SecurityError');
+      }
+      return originalGetItem(key);
+    });
+    try {
+      const service = createLocalBackupService();
+      const payload = await service.buildLocalPayload([createProject()], {
+        autoBackupEnabled: false,
+        autoBackupIntervalMs: 900000,
+      });
+
+      expect(payload.coverage.userPreferences).toEqual({
+        status: 'partial',
+        local: {
+          theme: 'unreadable',
+          colorMode: 'unreadable',
+          autoResolveConflicts: 'unreadable',
+          focusPreferences: 'unreadable',
+        },
+        remoteFallbackFields: [],
+        invalidFields: [],
+        unreadableFields: ['theme', 'colorMode', 'autoResolveConflicts', 'focusPreferences'],
+      });
+      expect(payload.userPreferences[0]).toEqual(expect.objectContaining({
+        theme: 'default',
+        colorMode: 'system',
+        autoResolveConflicts: true,
+        focusPreferences: expect.any(Object),
+      }));
+      const error = await service.buildLocalPayload([createProject()], {
+        autoBackupEnabled: false,
+        autoBackupIntervalMs: 900000,
+        requireRestorableMemoryCoverage: true,
+      }).then(() => null, rejection => rejection);
+      expect(isBackupPreferenceEvidenceIncompleteError(error)).toBe(true);
+      expect(error).toMatchObject({
+        code: BACKUP_PREFERENCE_EVIDENCE_INCOMPLETE_CODE,
+        reason: 'preference-evidence-incomplete',
+      });
+    } finally {
+      getItemSpy.mockRestore();
+    }
+  });
+
+  it('readRawExportEvidence preserves owner-scoped preference raw bytes when a key is unreadable', async () => {
+    localStorage.setItem(LOCAL_COLOR_MODE_STORAGE_KEY, '  "dark"  ');
+    const originalGetItem = localStorage.getItem.bind(localStorage);
+    const getItemSpy = vi.spyOn(localStorage, 'getItem').mockImplementation((key: string) => {
+      if (key === 'nanoflow.theme' || key === 'focus_preferences') {
+        throw new DOMException('storage denied', 'SecurityError');
+      }
+      return originalGetItem(key);
+    });
+    try {
+      const evidence = await createLocalBackupService().readRawExportEvidence(
+        () => [createProject()],
+        { ownerUserId: 'user-1', authFence: null },
+      );
+      expect(evidence.localState.userPreferences).toMatchObject({
+        schemaVersion: 1,
+        source: 'browser-local-preferences',
+        ownerUserId: 'user-1',
+        fields: {
+          theme: { storage: { storageKey: 'nanoflow.theme', readStatus: 'unreadable', raw: null } },
+          colorMode: { storage: { storageKey: LOCAL_COLOR_MODE_STORAGE_KEY, readStatus: 'present', raw: '  "dark"  ' } },
+        },
+      });
+    } finally {
+      getItemSpy.mockRestore();
+    }
   });
 
   it('buildLocalPayload should export the current owner dock snapshot', async () => {
@@ -1315,6 +1452,7 @@ describe('DisasterBackupService', () => {
     });
 
     const service = injector.get(DisasterBackupService);
+    localStorage.setItem('nanoflow.theme', 'forest');
     const payload = await service.buildLocalPayload([createProject()], {
       autoBackupEnabled: true,
       autoBackupIntervalMs: 900000,

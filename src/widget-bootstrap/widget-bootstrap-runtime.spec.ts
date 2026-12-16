@@ -286,6 +286,11 @@ describe('widget bootstrap runtime dependency isolation', () => {
     expect(mainSource).toContain('formatStartupErrorLog');
     expect(mainSource).not.toContain('resolveStartupEntryIntent(window.location.href)?.androidWidgetBootstrap');
     expect(mainSource).toContain("new Error('widget-bootstrap-entry-load-failed')");
+    const staticImportBlock = mainSource.slice(0, mainSource.indexOf('\nconst '));
+    expect(staticImportBlock).not.toContain('consumeWidgetBootstrapWorkerBypass');
+    expect(mainSource).toContain("import('./src/utils/widget-bootstrap-worker-bypass')");
+    const recoverySource = readFileSync(join(process.cwd(), 'src/utils/startup-recovery.ts'), 'utf8');
+    expect(recoverySource).not.toContain("export { consumeWidgetBootstrapWorkerBypass } from './widget-bootstrap-worker-bypass'");
 
     const runtimeSource = readFileSync(join(process.cwd(), 'src/widget-bootstrap/widget-bootstrap-runtime.ts'), 'utf8');
     expect(runtimeSource).not.toMatch(/app\.component|app\.routes|workspace-shell\.component|before-unload-manager|user-session|action-queue|project-store|task-store|widget-binding\.service|auth\.service/);

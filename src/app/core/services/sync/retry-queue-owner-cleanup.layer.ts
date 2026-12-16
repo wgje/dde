@@ -25,16 +25,11 @@ export abstract class RetryQueueOwnerCleanupLayer extends RetryQueueBase {
    */
   removeByEntity(type: RetryableEntityType, entityId: string): boolean { return localBackupUiRestoreWriterQuiescence.runSync(this.getCurrentOwnerUserId(), 'retry-queue', () => {
     const currentOwnerUserId = this.getCurrentOwnerUserId();
-    const index = this.queue.findIndex(item =>
-      item.type === type
-      && item.data.id === entityId
-      && this.resolveItemOwnerUserId(item) === currentOwnerUserId
-    );
-    if (index === -1 || this.isRetryQueueItemBlocked(this.queue[index])) return false;
+    const rows = this.getOwnerScopedCleanupRows(currentOwnerUserId)
+      .filter(item => item.type === type && item.data.id === entityId);
+    if (rows.length === 0) return false;
 
-    this.queue.splice(index, 1);
-    this.touchQueueState();
-    this.saveToStorage();
+    this.removeCleanupRowsByReference(rows);
     this.logger.debug('跨队列去重：移除 RetryQueue 中的旧条目', {
       type,
       entityId,
@@ -137,8 +132,7 @@ export abstract class RetryQueueOwnerCleanupLayer extends RetryQueueBase {
    */
   cleanExpired(): number { return localBackupUiRestoreWriterQuiescence.runSync(this.getCurrentOwnerUserId(), 'retry-queue', () => {
     const now = Date.now();
-    const originalLength = this.queue.length;
-    const originalHiddenLength = this.hiddenQueueItems.length;
+    const originalTotal = this.queue.length + this.hiddenQueueItems.length;
 
     const shouldKeep = (item: RetryQueueItem): boolean => {
       // Blocked/unprovable evidence has no automatic recovery path; expiration must
@@ -168,15 +162,20 @@ export abstract class RetryQueueOwnerCleanupLayer extends RetryQueueBase {
       return true;
     };
 
-    this.queue = this.queue.filter(shouldKeep);
-    // 同步清理隐藏队列（其它账号的过期条目），防止长期内存/存储泄漏
-    this.hiddenQueueItems = this.hiddenQueueItems.filter(shouldKeep);
+    const rowsToRemove = [...new Set([...this.queue, ...this.hiddenQueueItems])]
+      .filter(item => !shouldKeep(item));
+    if (rowsToRemove.length === 0) return 0;
 
-    const cleaned = (originalLength - this.queue.length) + (originalHiddenLength - this.hiddenQueueItems.length);
+    // Remove by exact row references so durable/fallback merges can distinguish the
+    // expired operation from a newer operation that happens to reuse its queue id.
+    this.removeCleanupRowsByReference(rowsToRemove);
+    const cleaned = originalTotal - (this.queue.length + this.hiddenQueueItems.length);
     if (cleaned > 0) {
-      this.touchQueueState();
-      this.saveToStorage();
-      this.logger.info('清理队列', { cleaned, remaining: this.queue.length, hiddenRemaining: this.hiddenQueueItems.length });
+      this.logger.info('清理队列', {
+        cleaned,
+        remaining: this.queue.length,
+        hiddenRemaining: this.hiddenQueueItems.length,
+      });
     }
 
     return cleaned;

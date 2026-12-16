@@ -40,17 +40,77 @@ type Manifest = {
 };
 type AliasManifest = {
   expectedProjectRef: string;
-  aliases: Array<{ appliedAliases: Array<{ version: string; name: string }> }>;
+  expectedGitSha?: string;
+  aliases: Array<{
+    sourcePath?: string;
+    sourceVersion?: string;
+    sourceName?: string;
+    sourceSha256?: string;
+    sourceApplied?: boolean;
+    appliedAliases: Array<{ version: string; name: string }>;
+  }>;
   productionOnly?: unknown[];
   pendingLocalMigrations?: Array<{ version: string; name: string; reason: string }>;
+  widgetSummaryBindingLedgerReadback?: {
+    beforeRows: number;
+    afterRows: number;
+    ledgerContentMd5: string;
+    canonicalRowsSha256: string;
+    capturedAtUtc: string;
+    productionWrites: number;
+  };
 };
-type Ledger = { projectRef: string; rowCount: number; rows: Array<{ version: string; name: string }>; canonicalRowsSha256: string; capturedAtUtc: string; sourceGitSha: string };
+type Ledger = {
+  projectRef: string;
+  rowCount: number;
+  rows: Array<{ version: string; name: string }>;
+  statementDigests?: Array<{ version: string; name: string; statement_md5: string; joined_lf_sha256: string }>;
+  canonicalRowsSha256: string;
+  capturedAtUtc: string;
+  sourceGitSha: string;
+  expectedGitSha?: string;
+  sourceEvidence?: {
+    previousSnapshot?: {
+      sourceGitSha: string;
+      capturedAtUtc: string;
+      rowCount: number;
+      canonicalRowsSha256: string;
+      ledgerContentMd5: string;
+    };
+    priorRefreshSnapshot?: {
+      sourceGitSha: string;
+      capturedAtUtc: string;
+      rowCount: number;
+      canonicalRowsSha256: string;
+    };
+    snapshotHistory?: Array<{
+      stage: string;
+      sourceGitSha: string;
+      capturedAtUtc: string;
+      rowCount: number;
+      canonicalRowsSha256: string;
+      ledgerContentMd5?: string;
+    }>;
+    prefixRowCount?: number;
+    prefixLedgerContentMd5?: string;
+    ledgerContentMd5?: string;
+    readbackReceipt?: string;
+    executionReceipt?: { path: string; sha256: string; generatedAtUtc: string };
+  };
+};
 
 const manifest = read('scripts/release-manifests/20261213-widget-hold.json') as Manifest;
 const aliases = read('scripts/migration-version-alias-manifest.json') as AliasManifest;
 const ledger = read('scripts/migration-ledger-snapshot.json') as Ledger;
 const expectedSlugs = ['widget-bootstrap-ticket', 'widget-register', 'widget-summary', 'widget-focus-action', 'widget-black-box-action'];
 const expectedVersions = ['20261213010000', '20261213020000', '20261213030000', '20261213040000', '20261213050000'];
+const expectedAppliedAliases = [
+  { sourceVersion: '20261213010000', version: '20261213105334', name: 'attachment_restore_hold_release' },
+  { sourceVersion: '20261213020000', version: '20261213105403', name: 'widget_register_owner_history_generation' },
+  { sourceVersion: '20261213030000', version: '20261213105436', name: 'widget_rotate_receipts' },
+  { sourceVersion: '20261213040000', version: '20261213105504', name: 'widget_summary_dock_completion_filter' },
+  { sourceVersion: '20261213050000', version: '20261213105529', name: 'widget_bootstrap_tickets' },
+] as const;
 
 function assertAssertions(items: Assertion[], label: string): void {
   expect(Array.isArray(items)).toBe(true);
@@ -122,30 +182,96 @@ describe('selected Widget hold release manifest', () => {
     });
   });
 
-  it('binds the base ledger and project identity', () => {
+  it('preserves the historical hold baseline and binds the refreshed 254-row post-apply ledger', () => {
     expect(manifest.baseLedger.path).toBe('scripts/migration-ledger-snapshot.json');
     expect(manifest.baseLedger.rowCount).toBe(248);
     expect(manifest.baseLedger.maxVersion).toBe('20261212093854');
     expect(manifest.baseLedger.canonicalRowsSha256).toBe('75DE40B0974439A1C305F5D925B67D4A8D23EF78AA97F2B45A1FFA2D4BABFC19');
     expect(manifest.targetProjectRef).toBe(aliases.expectedProjectRef);
     expect(manifest.targetProjectRef).toBe(ledger.projectRef);
-    expect(ledger.rowCount).toBe(manifest.baseLedger.rowCount);
-    expect(ledger.canonicalRowsSha256).toBe(manifest.baseLedger.canonicalRowsSha256);
+    expect(ledger.rowCount).toBe(254);
+    expect(ledger.rows).toHaveLength(254);
+    expect(ledger.statementDigests).toHaveLength(254);
+    expect(ledger.sourceGitSha).toBe('78e9166894746619ed4548502533dd470af6bb8d');
+    expect(ledger.expectedGitSha).toBe(ledger.sourceGitSha);
+    expect(aliases.expectedGitSha).toBe(ledger.expectedGitSha);
+    expect(ledger.canonicalRowsSha256).toBe('4816675C1B5A535658B5B4771F71E9C339C827981E605DC8061C2398C2163742');
+    expect(ledger.rows.at(-1)).toEqual({ version: '20261216104035', name: 'widget_summary_binding_finalize' });
+    expect(ledger.capturedAtUtc).toBe('2026-12-16T10:41:44.972018+00:00');
+    expect(ledger.sourceEvidence).toMatchObject({
+      previousSnapshot: {
+        sourceGitSha: '78e9166894746619ed4548502533dd470af6bb8d',
+        capturedAtUtc: '2026-12-16T10:12:12.571219+00:00',
+        rowCount: 253,
+        canonicalRowsSha256: 'BB58C7F64E2B2BD12DF7234FF5D987EF7960C66C8F55BA06D51EEE11A46D2788',
+        ledgerContentMd5: 'e6faeb4e757d2b54bf3c0fe52a7220d8',
+      },
+      prefixRowCount: 253,
+      prefixLedgerContentMd5: 'e6faeb4e757d2b54bf3c0fe52a7220d8',
+      ledgerContentMd5: 'f9759cbd09f29a95d18ea007f22d8ce8',
+      readbackReceipt: 'docs/audits/2026-12-16-widget-summary-binding-finalize-production-receipt.json',
+      executionReceipt: {
+        path: 'docs/audits/2026-12-16-widget-summary-binding-finalize-production-receipt.json',
+        sha256: '0b4e11adedb51e247c5578c55748833d20ef3e8081b8577c8cee91b39139a37c',
+      },
+    });
+    expect(ledger.sourceEvidence?.snapshotHistory).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        sourceGitSha: 'e294de14efe7243a94bc432c18a6c8ba536e4393',
+        capturedAtUtc: '2026-12-12T11:04:42.154755Z',
+        rowCount: 248,
+        canonicalRowsSha256: '75DE40B0974439A1C305F5D925B67D4A8D23EF78AA97F2B45A1FFA2D4BABFC19',
+        ledgerContentMd5: 'bb407013ed185e46488e69a6eedec383',
+      }),
+      expect.objectContaining({
+        capturedAtUtc: '2026-12-16T10:12:12.571219+00:00',
+        rowCount: 253,
+        canonicalRowsSha256: 'BB58C7F64E2B2BD12DF7234FF5D987EF7960C66C8F55BA06D51EEE11A46D2788',
+        ledgerContentMd5: 'e6faeb4e757d2b54bf3c0fe52a7220d8',
+      }),
+    ]));
   });
 
-  it('declares the selected hold migrations and the later unapplied local migration as pending without aliasing history', () => {
+  it('maps all applied hold migrations and the server-assigned finalize identity without pending drift', () => {
     const pending = aliases.pendingLocalMigrations ?? [];
-    expect(pending).toHaveLength(6);
-    expect(pending.map(item => ({ version: item.version, name: item.name }))).toEqual([
-      ...manifest.migrations.map(item => ({ version: item.version, name: item.name })),
-      { version: '20261216010000', name: 'widget_summary_binding_finalize' },
-    ]);
-    for (const item of pending) expect(item.reason.trim().length).toBeGreaterThan(0);
-    expect(aliases.aliases).toHaveLength(79);
+    expect(pending).toEqual([]);
+    expect(aliases.aliases).toHaveLength(85);
     expect(aliases.productionOnly).toHaveLength(1);
     const aliasedPairs = new Set(aliases.aliases.flatMap(entry => entry.appliedAliases.map(alias => `${alias.version}:${alias.name}`)));
-    for (const migration of manifest.migrations) expect(aliasedPairs.has(`${migration.version}:${migration.name}`)).toBe(false);
+    for (const [index, migration] of manifest.migrations.entries()) {
+      const expected = expectedAppliedAliases[index];
+      expect(expected).toBeDefined();
+      const entry = aliases.aliases.find(item => item.sourceVersion === migration.version);
+      expect(entry).toMatchObject({
+        sourcePath: migration.path,
+        sourceVersion: migration.version,
+        sourceName: migration.name,
+        sourceSha256: migration.sha256,
+        sourceApplied: false,
+        appliedAliases: [{ version: expected?.version, name: expected?.name }],
+      });
+      expect(aliasedPairs.has(`${expected?.version}:${expected?.name}`)).toBe(true);
+      expect(ledger.rows).toContainEqual({ version: expected?.version, name: expected?.name });
+    }
+    const finalize = aliases.aliases.find(item => item.sourceVersion === '20261216010000');
+    expect(finalize).toEqual({
+      sourcePath: 'supabase/migrations/20261216010000_widget_summary_binding_finalize.sql',
+      sourceVersion: '20261216010000',
+      sourceName: 'widget_summary_binding_finalize',
+      sourceSha256: '40B7A77E81713DE5B1D58F1A781182AF50F8A3EAA8CBE6F1081DE817B7FDF607',
+      appliedAliases: [{ version: '20261216104035', name: 'widget_summary_binding_finalize' }],
+      sourceApplied: false,
+    });
+    expect(aliasedPairs.has('20261216104035:widget_summary_binding_finalize')).toBe(true);
     expect(aliasedPairs.has('20261216010000:widget_summary_binding_finalize')).toBe(false);
+    expect(aliases.widgetSummaryBindingLedgerReadback).toMatchObject({
+      beforeRows: 253,
+      afterRows: 254,
+      ledgerContentMd5: 'f9759cbd09f29a95d18ea007f22d8ce8',
+      canonicalRowsSha256: '4816675C1B5A535658B5B4771F71E9C339C827981E605DC8061C2398C2163742',
+      capturedAtUtc: '2026-12-16T10:41:44.972018+00:00',
+      productionWrites: 0,
+    });
   });
 
   it('keeps the generic guard red only for the ninety historical unapplied sources', () => {
@@ -164,7 +290,8 @@ describe('selected Widget hold release manifest', () => {
     for (const migration of manifest.migrations) {
       expect(unapplied.some((error: string) => error.includes(`${migration.version}:${migration.name}`))).toBe(false);
     }
-    expect(result.report.ledgerSnapshot.rowCount).toBe(248);
+    expect(unapplied.some((error: string) => error.includes('20261216010000:widget_summary_binding_finalize'))).toBe(false);
+    expect(result.report.ledgerSnapshot.rowCount).toBe(254);
   });
 
   it('carries pre/post assertions, Edge order and rollback boundaries', () => {

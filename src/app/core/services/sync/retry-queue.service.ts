@@ -4,10 +4,11 @@
  * 公开 Angular 服务入口。具体职责按层下切到同目录的 queue item、capacity、legacy review、
  * circuit breaker、runner 和 storage 层，保持单实例状态与原公开 API 不变。
  */
-import { Injectable } from '@angular/core';
+import { Injectable, Injector, inject } from '@angular/core';
 import type { Connection, Task } from '../../../../models';
 import { TIMEOUT_CONFIG } from '../../../../config';
 import { localBackupUiRestoreWriterQuiescence } from '../../../../services/local-backup-ui-restore-writer-quiescence.service';
+import { RetryQueueMemorySnapshotRegistry } from '../../../../services/retry-queue-memory-snapshot-provider';
 import type { LeaseHandle } from '../../../../services/sync-writer-lease.service';
 import type { RetryQueueValidatedRestorePolicy } from './retry-queue-backup-restore.helpers';
 import type {
@@ -110,6 +111,8 @@ export class RetryQueueService extends RetryQueueStorageLayer {
       this.clearOrphanActionQueueSupersessions(item, tokens, signal),
   });
   private readonly projectCleanup: RetryQueueProjectCleanupController;
+  private readonly injector = inject(Injector);
+  private readonly memorySnapshotRegistry = inject(RetryQueueMemorySnapshotRegistry, { optional: true });
 
   constructor() {
     super();
@@ -143,12 +146,19 @@ export class RetryQueueService extends RetryQueueStorageLayer {
     this.loadCircuitState();
     this.refreshLegacyReviewCount();
     this.repairQuarantinedBlackBoxEntriesFromStorage();
-    
+
+    let unregisterMemorySnapshotProvider: (() => void) | null = null;
     this.destroyRef.onDestroy(() => {
+      unregisterMemorySnapshotProvider?.();
       this.lifecycleClosed = true;
       this.stopLoop();
       void this.flushStorageOnDestroy();
     });
+    unregisterMemorySnapshotProvider = this.memorySnapshotRegistry?.register(
+      this.injector,
+      this,
+      ownerUserId => this.getOwnerRawEvidenceSnapshot(ownerUserId),
+    ) ?? null;
   }
 
   private async flushStorageOnDestroy(): Promise<void> {

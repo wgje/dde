@@ -42,6 +42,30 @@ private const val TRANSPORT_TIMEOUT_MS = 11_000L
 private const val CONNECT_TIMEOUT_MS = 2_000L
 private const val READ_TIMEOUT_MS = 8_000L
 private const val WRITE_TIMEOUT_MS = 1_000L
+
+internal data class TicketTransportBudget(
+  val connectTimeoutMs: Long,
+  val writeTimeoutMs: Long,
+  val readTimeoutMs: Long,
+  val callTimeoutMs: Long,
+  val totalTimeoutMs: Long,
+) {
+  init {
+    require(connectTimeoutMs > 0L) { "connectTimeoutMs must be positive" }
+    require(writeTimeoutMs > 0L) { "writeTimeoutMs must be positive" }
+    require(readTimeoutMs > 0L) { "readTimeoutMs must be positive" }
+    require(callTimeoutMs > 0L) { "callTimeoutMs must be positive" }
+    require(totalTimeoutMs > callTimeoutMs) { "totalTimeoutMs must exceed callTimeoutMs" }
+  }
+}
+
+internal val defaultTicketTransportBudget = TicketTransportBudget(
+  connectTimeoutMs = CONNECT_TIMEOUT_MS,
+  writeTimeoutMs = WRITE_TIMEOUT_MS,
+  readTimeoutMs = READ_TIMEOUT_MS,
+  callTimeoutMs = TRANSPORT_TIMEOUT_MS,
+  totalTimeoutMs = TOTAL_TIMEOUT_MS,
+)
 private const val MAX_REQUEST_BYTES = 16_384
 private const val MAX_RESPONSE_BYTES = 16_384
 private const val MAX_CACHE_ENTRIES = 64
@@ -247,12 +271,13 @@ private class TicketTransportStageListener(
 /** One transport policy for production and tests; tests may only add a trusted TLS socket factory. */
 internal fun newTicketHttpClientBuilder(
   reportEvent: (TicketTransportStageEvent) -> Unit = { event -> emitTicketTransportStage(event) },
+  budget: TicketTransportBudget = defaultTicketTransportBudget,
   reportStage: (String, Long, String?) -> Unit = { _, _, _ -> },
 ): OkHttpClient.Builder = OkHttpClient.Builder()
-  .callTimeout(TRANSPORT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-  .connectTimeout(CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-  .readTimeout(READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-  .writeTimeout(WRITE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+  .callTimeout(budget.callTimeoutMs, TimeUnit.MILLISECONDS)
+  .connectTimeout(budget.connectTimeoutMs, TimeUnit.MILLISECONDS)
+  .readTimeout(budget.readTimeoutMs, TimeUnit.MILLISECONDS)
+  .writeTimeout(budget.writeTimeoutMs, TimeUnit.MILLISECONDS)
   .retryOnConnectionFailure(false)
   .followRedirects(false)
   .followSslRedirects(false)
@@ -265,7 +290,7 @@ internal class NanoflowWidgetBootstrapTickets(
   private val now: () -> Long = System::currentTimeMillis,
   private val endpoint: String = defaultTicketEndpoint(),
   private val client: OkHttpClient = sharedTicketHttpClient,
-  private val totalTimeoutMs: Long = TOTAL_TIMEOUT_MS,
+  private val totalTimeoutMs: Long = defaultTicketTransportBudget.totalTimeoutMs,
   private val send: (suspend (String) -> String)? = null,
 ) {
   private data class Cached(val scope: WidgetBridgeContext, val id: String, val opaque: String, val expiresAt: Long)

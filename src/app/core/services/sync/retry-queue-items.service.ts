@@ -96,6 +96,75 @@ export abstract class RetryQueueItemsLayer extends RetryQueueOwnerCleanupLayer {
     return { status: 'ready', items };
   }
 
+  /**
+   * Read-only raw evidence projection for export. Unlike the executable snapshot above,
+   * duplicate queue ids are preserved for inspection and owner isolation is applied
+   * before any identity checks. An unconfirmed owner load remains explicitly unknown
+   * while still returning only already owner-proven in-memory rows. Owner proof requires
+   * an own enumerable data property; accessors, inherited/missing owners and foreign rows
+   * are counted as partial exclusions without being returned or invoked.
+   */
+  getOwnerRawEvidenceSnapshot(
+    ownerUserId: string,
+  ):
+    | {
+        status: 'unknown';
+        items?: RetryQueueItem[];
+        foreignItemCount?: number;
+        unknownOwnerItemCount?: number;
+      }
+    | {
+        status: 'partial';
+        items: RetryQueueItem[];
+        foreignItemCount: number;
+        unknownOwnerItemCount: number;
+      }
+    | { status: 'ready'; items: RetryQueueItem[] } {
+    if (this.lifecycleClosed || ownerUserId !== this.getCurrentOwnerUserId()) {
+      return { status: 'unknown' };
+    }
+    const items: RetryQueueItem[] = [];
+    let foreignItemCount = 0;
+    let unknownOwnerItemCount = 0;
+    for (const item of [...this.hiddenQueueItems, ...this.queue]) {
+      const ownerKind = this.classifyExplicitRawEvidenceOwner(item, ownerUserId);
+      if (ownerKind === 'owner') items.push(item);
+      else if (ownerKind === 'foreign') foreignItemCount += 1;
+      else unknownOwnerItemCount += 1;
+    }
+    const hasExcludedRows = foreignItemCount > 0 || unknownOwnerItemCount > 0;
+    if (!this.isOwnerStorageLoadConfirmed(ownerUserId)) {
+      if (hasExcludedRows) {
+        return { status: 'unknown', items, foreignItemCount, unknownOwnerItemCount };
+      }
+      return items.length > 0 ? { status: 'unknown', items } : { status: 'unknown' };
+    }
+    return hasExcludedRows
+      ? { status: 'partial', items, foreignItemCount, unknownOwnerItemCount }
+      : { status: 'ready', items };
+  }
+
+  /** Export-only proof: owner must be an own enumerable data property; never invoke an accessor. */
+  private classifyExplicitRawEvidenceOwner(
+    item: RetryQueueItem,
+    ownerUserId: string,
+  ): 'owner' | 'foreign' | 'unknown' {
+    if (!item || typeof item !== 'object') return 'unknown';
+    try {
+      const descriptor = Object.getOwnPropertyDescriptor(item, 'sourceUserId');
+      if (!descriptor
+        || descriptor.enumerable !== true
+        || !('value' in descriptor)
+        || typeof descriptor.value !== 'string'
+        || descriptor.value.trim().length === 0) {
+        return 'unknown';
+      }
+      return descriptor.value === ownerUserId ? 'owner' : 'foreign';
+    } catch {
+      return 'unknown';
+    }
+  }
+
   getProjectPendingWriteState(
     projectId: string,
     ownerUserId: string,
@@ -887,14 +956,22 @@ export abstract class RetryQueueItemsLayer extends RetryQueueOwnerCleanupLayer {
       return Promise.resolve();
     }
 
-    this.removeRetryQueueRowsByReference(removedRows);
+    const capturedPendingTokens = this.removeRetryQueueRowsByReference(removedRows);
     const addedRemovalKeys = new Set(
       [...this.locallyRemovedRetryItemIds].filter(key => !previousRemovalKeys.has(key)),
     );
     const clearSession = this.captureOwnerSession();
     const settleClear = (persisted: boolean, error?: unknown): Promise<void> => {
       const failure = this.finishClearPersistence(
-        persisted, clearSession, ownerUserId, visibleRows, hiddenRows, removedRows.length, addedRemovalKeys, error,
+        persisted,
+        clearSession,
+        ownerUserId,
+        visibleRows,
+        hiddenRows,
+        removedRows.length,
+        addedRemovalKeys,
+        capturedPendingTokens,
+        error,
       );
       return failure ? Promise.reject(failure) : Promise.resolve();
     };
@@ -916,9 +993,10 @@ export abstract class RetryQueueItemsLayer extends RetryQueueOwnerCleanupLayer {
     hiddenRows: readonly RetryQueueItem[],
     removedCount: number,
     addedRemovalKeys: ReadonlySet<string>,
+    capturedPendingTokens: ReadonlyMap<string, number>,
     error?: unknown,
   ): RetryQueueClearPersistenceError | null {
-    this.discardLocallyRemovedKeys(addedRemovalKeys);
+    this.discardLocallyRemovedKeys(addedRemovalKeys, capturedPendingTokens);
     const ownerSessionCurrent = this.isOwnerSessionCurrent(clearSession);
     if (!persisted) {
       if (ownerSessionCurrent) {
@@ -938,9 +1016,18 @@ export abstract class RetryQueueItemsLayer extends RetryQueueOwnerCleanupLayer {
     return null;
   }
 
-  private discardLocallyRemovedKeys(keys: ReadonlySet<string>): void {
+  private discardLocallyRemovedKeys(
+    keys: ReadonlySet<string>,
+    capturedPendingTokens?: ReadonlyMap<string, number>,
+  ): void {
     for (const key of keys) {
-      this.locallyRemovedRetryItemIds.delete(key);
+      if (capturedPendingTokens && !this.isCapturedPendingLocalRemovalCurrent(capturedPendingTokens, key)) {
+        continue;
+      }
+      this.deleteLocallyRemovedRetryItemKey(key);
+    }
+    if (capturedPendingTokens) {
+      this.clearCapturedPendingLocalRemovalTokens(capturedPendingTokens);
     }
   }
 

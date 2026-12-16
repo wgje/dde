@@ -50,7 +50,6 @@ import {
   handleRetryQueueItemErrorWithDeps,
   type RetryQueueItemErrorResult,
 } from './retry-queue-runner-error.helpers';
-
 export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
   private readonly ownerSessionsByRuntime = new WeakMap<RetryQueueSliceRuntime, { ownerUserId: string; epoch: number }>();
   private ownerSessionFor(runtime: RetryQueueSliceRuntime): { ownerUserId: string; epoch: number } {
@@ -68,7 +67,7 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
     getStorageKey: () => this.STORAGE_KEY,
     touchQueueState: () => this.touchQueueState(),
     saveToStorageImmediate: () => this.saveToStorageImmediate(),
-    saveToLocalStorage: () => this.saveToLocalStorage(),
+    saveToLocalStorage: () => this.saveToLocalStorageForStoragePressure(),
     isLocalStorageWritable: () => this.isLocalStorageWritable(),
     enterPressureMode: reason => this.enterPressureMode(reason),
     clearPressureMode: () => this.clearPressureMode(),
@@ -102,7 +101,8 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
     runQueueMutation: <T>(mutation: () => Promise<T>) => this.runQueueMutation(mutation),
     captureOwnerSession: () => this.captureOwnerSession(),
     isOwnerSessionCurrent: session => this.isOwnerSessionCurrent(session as { ownerUserId: string; epoch: number }),
-    clearLocallyRemovedRetryItemIds: itemIds => this.clearLocallyRemovedRetryItemIds(itemIds),
+    clearLocallyRemovedRetryItemIds: (itemIds, capturedPendingTokens) =>
+      this.clearLocallyRemovedRetryItemIds(itemIds, undefined, capturedPendingTokens),
     touchQueueState: () => this.touchQueueState(),
     checkCapacityWarning: () => this.checkCapacityWarning(),
     debug: (message, data) => this.logger.debug(message, data),
@@ -117,7 +117,8 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
     quarantineLegacyRetryItem: (item, reason, notify) => this.quarantineLegacyRetryItem(item, reason, notify),
     blockQueueItemFromExecution: item => this.blockQueueItemFromExecution(item),
     removeRetryQueueRowsByReference: rows => this.removeRetryQueueRowsByReference(rows),
-    clearLocallyRemovedRetryItemIds: (ids, ownerUserId) => this.clearLocallyRemovedRetryItemIds(ids, ownerUserId),
+    clearLocallyRemovedRetryItemIds: (ids, ownerUserId, capturedPendingTokens) =>
+      this.clearLocallyRemovedRetryItemIds(ids, ownerUserId, capturedPendingTokens),
     runQueueMutation: <T>(mutation: () => Promise<T>) => this.runQueueMutation(mutation),
     persistNow: pendingRemovalIds => this.persistNow(pendingRemovalIds),
     saveToStorage: () => this.saveToStorage(),

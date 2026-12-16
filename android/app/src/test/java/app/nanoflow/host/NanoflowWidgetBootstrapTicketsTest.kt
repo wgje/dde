@@ -316,12 +316,71 @@ class NanoflowWidgetBootstrapTicketsTest {
       context.widgetDataStore.edit { it.clear() }
     }
   }
-  @Test fun `ticket transport budgets cover measured cold issuance latency`() {
-    val client = newTicketHttpClientBuilder().build()
-    assertEquals(11_000, client.callTimeoutMillis)
-    assertEquals(2_000, client.connectTimeoutMillis)
-    assertEquals(8_000, client.readTimeoutMillis)
-    assertEquals(1_000, client.writeTimeoutMillis)
+  @Test fun `real HTTP delay matrix maps a budget to response success or read timeout`() = runBlocking {
+    val certificate = HeldCertificate.Builder().addSubjectAlternativeName("localhost").build()
+    val serverCertificates = HandshakeCertificates.Builder().heldCertificate(certificate).build()
+    val clientCertificates = HandshakeCertificates.Builder()
+      .addTrustedCertificate(certificate.certificate)
+      .build()
+    val server = MockWebServer()
+    server.useHttps(serverCertificates.sslSocketFactory(), false)
+    val headersDelayMs = java.util.concurrent.atomic.AtomicLong(100L)
+    server.dispatcher = object : Dispatcher() {
+      override fun dispatch(request: RecordedRequest): MockResponse {
+        val body = request.body.readUtf8()
+        return MockResponse()
+          .setResponseCode(200)
+          .setHeadersDelay(headersDelayMs.get(), TimeUnit.MILLISECONDS)
+          .setBody(response(body))
+      }
+    }
+    server.start()
+    try {
+      val budget = defaultTicketTransportBudget.copy(
+        connectTimeoutMs = 300,
+        writeTimeoutMs = 300,
+        readTimeoutMs = 220,
+        callTimeoutMs = 800,
+        totalTimeoutMs = 1_000,
+      )
+      val client = newTicketHttpClientBuilder(budget = budget)
+        .sslSocketFactory(clientCertificates.sslSocketFactory(), clientCertificates.trustManager)
+        .hostnameVerifier { _, _ -> true }
+        .build()
+      val endpoint = server.url("/functions/v1/widget-bootstrap-ticket").toString()
+      val successScope = scope()
+
+      ShadowLog.clear()
+      val issued = NanoflowWidgetBootstrapTickets(
+        now = { at }, endpoint = endpoint, client = client, send = null,
+      ).attach(successScope) { true }
+      assertEquals(opaque, issued.bootstrapTicket)
+      val successEvents = transportStageEvents()
+      val headers = assertNotNull(successEvents.firstOrNull {
+        it["stage"]?.jsonPrimitive?.contentOrNull == "responseHeadersStart"
+      })
+      assertTrue(assertNotNull(headers["elapsedMs"]?.jsonPrimitive?.longOrNull) >= 80L)
+      assertFalse(successEvents.any { it["stage"]?.jsonPrimitive?.contentOrNull == "callFailed" })
+
+      headersDelayMs.set(350L)
+      val timeoutScope = scope().copy(bootstrapNonce = uuid(13))
+
+      ShadowLog.clear()
+      assertEquals(TICKET_REASON_READ, assertFailsWith<NanoflowWidgetBootstrapTicketUnavailable> {
+        NanoflowWidgetBootstrapTickets(
+          now = { at }, endpoint = endpoint, client = client, send = null,
+        ).attach(timeoutScope) { true }
+      }.reason)
+      val timeoutEvents = transportStageEvents()
+      val failed = assertNotNull(timeoutEvents.lastOrNull {
+        it["stage"]?.jsonPrimitive?.contentOrNull == "callFailed"
+      })
+      assertEquals("requestHeadersEnd", failed["lastStage"]?.jsonPrimitive?.contentOrNull)
+      assertFalse(timeoutEvents.any { it["stage"]?.jsonPrimitive?.contentOrNull == "responseHeadersStart" })
+      assertEquals("owner-context", failed["phase"]?.jsonPrimitive?.contentOrNull)
+    } finally {
+      server.shutdown()
+    }
   }
   @Test fun `real TLS ticket response accepts a valid body`() = runBlocking {
     val certificate = HeldCertificate.Builder().addSubjectAlternativeName("localhost").build()

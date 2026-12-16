@@ -10,9 +10,14 @@ export interface RetryQueueRunnerFinalizationControllerOptions {
   findPersistedItemByQueueId: (itemId: string) => RetryQueueItem | undefined;
   /** Full mutation identity (incl. AQS); null means the preimage cannot be proven. */
   buildMutationFingerprint: (item: RetryQueueItem) => string | null;
-  removeItemsFromAllViews: (itemIds: Set<string>) => void;
+  removeItemsFromAllViews: (
+    itemIds: Set<string>,
+  ) => ReadonlyMap<string, number> | void;
   persistNow: (pendingRemovalIds?: ReadonlySet<string>) => Promise<boolean>;
-  clearLocallyRemovedRetryItemIds: (itemIds: Set<string>) => void;
+  clearLocallyRemovedRetryItemIds: (
+    itemIds: Set<string>,
+    capturedPendingTokens?: ReadonlyMap<string, number>,
+  ) => void;
   /** Serializes the removal's snapshot -> persist -> rollback against other queue mutations. */
   runQueueMutation?: <T>(mutation: () => Promise<T>) => Promise<T>;
   /** Opaque owner-session proof captured before the mutation is queued. */
@@ -105,18 +110,23 @@ export class RetryQueueRunnerFinalizationController {
       if (stillCurrent.size === 0) return false;
       const previousVisibleQueue = [...this.options.getVisibleQueue()];
       const previousHiddenQueue = [...this.options.getHiddenQueue()];
-      this.options.removeItemsFromAllViews(stillCurrent);
+      const capturedPendingTokens = this.options.removeItemsFromAllViews(stillCurrent) || undefined;
       if (await this.persistRemoval(() => persistNow(stillCurrent))) {
         if (this.isOwnerSessionCurrent(session)) {
-          this.options.clearLocallyRemovedRetryItemIds(stillCurrent);
+          this.clearRemovedIds(stillCurrent, capturedPendingTokens);
         }
         return stillCurrent.size === removableIds.size && this.isOwnerSessionCurrent(session);
       }
       if (!this.isOwnerSessionCurrent(session)) {
-        this.options.clearLocallyRemovedRetryItemIds(stillCurrent);
+        this.clearRemovedIds(stillCurrent, capturedPendingTokens);
         return false;
       }
-      this.rollbackRemoval(stillCurrent, previousVisibleQueue, previousHiddenQueue);
+      this.rollbackRemoval(
+        stillCurrent,
+        previousVisibleQueue,
+        previousHiddenQueue,
+        capturedPendingTokens,
+      );
       return false;
     });
   }
@@ -160,12 +170,24 @@ export class RetryQueueRunnerFinalizationController {
     }
   }
 
+  private clearRemovedIds(
+    itemIds: Set<string>,
+    capturedPendingTokens?: ReadonlyMap<string, number>,
+  ): void {
+    if (capturedPendingTokens && capturedPendingTokens.size > 0) {
+      this.options.clearLocallyRemovedRetryItemIds(itemIds, capturedPendingTokens);
+    } else {
+      this.options.clearLocallyRemovedRetryItemIds(itemIds);
+    }
+  }
+
   private rollbackRemoval(
     removableIds: Set<string>,
     previousVisibleQueue: RetryQueueItem[],
     previousHiddenQueue: RetryQueueItem[],
+    capturedPendingTokens?: ReadonlyMap<string, number>,
   ): void {
-    this.options.clearLocallyRemovedRetryItemIds(removableIds);
+    this.clearRemovedIds(removableIds, capturedPendingTokens);
     const currentVisibleQueue = this.options.getVisibleQueue();
     const currentHiddenQueue = this.options.getHiddenQueue();
     const currentItemIds = new Set(

@@ -28,6 +28,7 @@ import type { OfflineCommandStoreExport } from './sync/offline-command-store';
 import { LocalBackupUiBlackBoxRestoreService } from './local-backup-ui-black-box-restore.service';
 import type { LocalBackupUiBlackBoxRestoreSnapshot } from './local-backup-ui-black-box-restore.types';
 import { convertBackupDataToExportData } from './import-backup-conversion.helpers';
+import { buildRetryQueueRemovalFenceStorageKey } from '../app/core/services/sync/retry-queue-fingerprint';
 import {
   LOCAL_BACKUP_UI_RESTORE_STAGES,
   type LocalBackupUiRestoreAuthorityWitness,
@@ -445,6 +446,139 @@ describe('createLocalBackupUiRestoreStageOperations', () => {
     } finally {
       nowSpy.mockRestore();
       localStorage.removeItem('nanoflow.retry-queue');
+    }
+  });
+
+  it('preserves a backup removal fence journal and blocks queue restore instead of bypassing fences', async () => {
+    const item = makeRetryQueueItem(
+      '99999999-9999-4999-8999-999999999999',
+      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    );
+    const record = {
+      schemaVersion: 1 as const,
+      ownerUserId: OWNER_USER_ID,
+      queueId: 'queue-restore-fence',
+      digest: '2'.repeat(64),
+      generation: 1,
+      state: 'settled' as const,
+      recordedAt: 88,
+    };
+    const storageKey = buildRetryQueueRemovalFenceStorageKey(record);
+    const raw = JSON.stringify(record, null, 2);
+    const journal = {
+      schemaVersion: 1 as const,
+      source: 'localStorage' as const,
+      storageKeyPrefix: 'nanoflow.retry-queue.removal-fences.v1.',
+      ownerUserId: OWNER_USER_ID,
+      capturedAt: '2026-12-16T00:00:00.000Z',
+      entries: [{ source: 'per-key' as const, storageKey, raw, record }],
+      coverage: {
+        source: 'localStorage' as const,
+        storageKeyPrefix: 'nanoflow.retry-queue.removal-fences.v1.',
+        scanStatus: 'parsed' as const,
+        ownerScoped: true,
+        complete: true,
+        stable: true,
+        scannedKeyCount: 1,
+        ownerEntryCount: 1,
+        pendingOwnerEntryCount: 0,
+        settledOwnerEntryCount: 1,
+        foreignEntryCount: 0,
+        malformedEntryCount: 0,
+        readErrorCount: 0,
+        legacyGlobalPresent: false,
+      },
+    };
+    const restoreJournal = vi.fn(() => ({ restored: 1, alreadyPresent: 0 }));
+    const restoreFromBackupItems = vi.fn(async () => 1);
+    const retryQueue = {
+      MAX_RETRIES: Number.MAX_SAFE_INTEGER,
+      restoreFromBackupItems,
+      restorePersistedRetryQueueRemovalFenceJournal: restoreJournal,
+      classifyRetryQueueRestoreCandidate: vi.fn(() => 'matched' as const),
+      getOwnerRetryQueueRemovalFenceSnapshot: () => ({
+        records: [{ storageKey, raw, record }],
+        capacity: { malformedEntries: 0 },
+      }),
+    };
+    const service = makeStageService(retryQueue);
+    const marker = makeStageMarker(item);
+    marker.state = 'restoring';
+    const operations = service.createOperations({
+      ownerUserId: OWNER_USER_ID,
+      data: {} as never,
+      backup: {
+        localState: {
+          retryQueue: [item],
+          retryQueueRemovalFenceJournal: journal,
+        },
+      } as never,
+      existingProjects: [],
+      actionQueueRestore: makeActionQueueRestore(),
+    });
+    operations.decodePreImage(marker);
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(item.createdAt + 1);
+    try {
+      await expect(operations.apply('retry-queue', makeContext(marker))).rejects.toThrow(/移除围栏/);
+
+      expect(restoreJournal).toHaveBeenCalledWith([{ storageKey, raw }], OWNER_USER_ID);
+      expect(restoreFromBackupItems).not.toHaveBeenCalled();
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('allows an unmatched new retry item despite unrelated lifetime settled removal history', async () => {
+    const item = makeRetryQueueItem(
+      '91919191-9191-4919-8919-919191919191',
+      '92929292-9292-4929-8929-929292929292',
+    );
+    const historicalFence = {
+      storageKey: 'nanoflow.retry-queue.removal-fences.v1.settled.historical',
+      raw: '{"schemaVersion":1,"ownerUserId":"restore-owner","queueId":"old-queue","digest":"3'.concat('3'.repeat(63), '","generation":1,"state":"settled","recordedAt":1}'),
+      record: {
+        schemaVersion: 1 as const,
+        ownerUserId: OWNER_USER_ID,
+        queueId: 'old-queue',
+        digest: '3'.repeat(64),
+        generation: 1,
+        state: 'settled' as const,
+        recordedAt: 1,
+      },
+    };
+    const classifyRetryQueueRestoreCandidate = vi.fn(() => 'unmatched' as const);
+    const restoreFromBackupItems = vi.fn(async () => 1);
+    const retryQueue = {
+      MAX_RETRIES: Number.MAX_SAFE_INTEGER,
+      restoreFromBackupItems,
+      classifyRetryQueueRestoreCandidate,
+      getOwnerRetryQueueRemovalFenceSnapshot: () => ({
+        records: [historicalFence],
+        capacity: { malformedEntries: 0 },
+      }),
+    };
+    const service = makeStageService(retryQueue);
+    const marker = makeStageMarker(item);
+    marker.state = 'restoring';
+    const operations = service.createOperations({
+      ownerUserId: OWNER_USER_ID,
+      data: {} as never,
+      backup: { localState: { retryQueue: [item] } } as never,
+      existingProjects: [],
+      actionQueueRestore: makeActionQueueRestore(),
+    });
+    operations.decodePreImage(marker);
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(item.createdAt + 1);
+    try {
+      await expect(operations.apply('retry-queue', makeContext(marker))).resolves.toBe(1);
+      expect(classifyRetryQueueRestoreCandidate).toHaveBeenCalledWith(item, OWNER_USER_ID);
+      expect(restoreFromBackupItems).toHaveBeenCalledWith(
+        [item],
+        OWNER_USER_ID,
+        expect.objectContaining({ validationNow: item.createdAt + 1, terminalEvidence: 'forbid' }),
+      );
+    } finally {
+      nowSpy.mockRestore();
     }
   });
 
@@ -1183,6 +1317,18 @@ function makeStageService(
       ownerUserId: string,
       policy?: { validationNow: number; terminalEvidence: 'forbid' },
     ): Promise<number>;
+    classifyRetryQueueRestoreCandidate?: (
+      item: unknown,
+      ownerUserId: string,
+    ) => 'matched' | 'unmatched' | 'unknown' | Promise<'matched' | 'unmatched' | 'unknown'>;
+    restorePersistedRetryQueueRemovalFenceJournal?: (
+      entries: readonly { storageKey: string; raw: string }[],
+      expectedOwnerUserId: string,
+    ) => { restored: number; alreadyPresent: number };
+    getOwnerRetryQueueRemovalFenceSnapshot?: (ownerUserId: string) => {
+      records: readonly unknown[];
+      capacity: { malformedEntries: number };
+    };
   } = {
     MAX_RETRIES: Number.MAX_SAFE_INTEGER,
     restoreFromBackupItems: vi.fn(async () => 0),
@@ -1212,6 +1358,14 @@ function makeStageService(
     replaceAtomically: vi.fn(async () => undefined),
   },
 ): LocalBackupUiRestoreStageService {
+  const retryQueueWithDefaults = {
+    getOwnerRetryQueueRemovalFenceSnapshot: vi.fn(() => ({
+      records: [],
+      capacity: { malformedEntries: 0 },
+    })),
+    classifyRetryQueueRestoreCandidate: vi.fn(() => 'unmatched' as const),
+    ...retryQueue,
+  };
   TestBed.resetTestingModule();
   TestBed.configureTestingModule({
     providers: [
@@ -1222,7 +1376,7 @@ function makeStageService(
       { provide: ExternalSourceCacheService, useValue: {} },
       { provide: AttachmentUploadOutboxService, useValue: attachmentOutbox },
       { provide: QueueBackupService, useValue: queueBackup },
-      { provide: RetryQueueService, useValue: retryQueue },
+      { provide: RetryQueueService, useValue: retryQueueWithDefaults },
       { provide: ActionQueueStorageService, useValue: {} },
       { provide: ConflictStorageService, useValue: conflictStorage },
       { provide: BackupDataSafetyMetadataRestoreService, useValue: metadataRestore },

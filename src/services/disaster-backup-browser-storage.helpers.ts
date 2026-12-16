@@ -1,35 +1,61 @@
-export async function openExistingDb(name: string): Promise<IDBDatabase | null> {
-  if (typeof indexedDB === 'undefined') return null;
+export type ExistingDbOpenResult =
+  | { status: 'opened'; db: IDBDatabase }
+  | { status: 'missing' }
+  | { status: 'blocked' }
+  | { status: 'read-error'; error: unknown };
+
+export async function openExistingDbWithStatus(name: string): Promise<ExistingDbOpenResult> {
+  if (typeof indexedDB === 'undefined') {
+    return { status: 'read-error', error: new Error('IndexedDB is unavailable') };
+  }
 
   return new Promise((resolve) => {
     let createdDuringOpen = false;
     let settled = false;
-    const request = indexedDB.open(name);
-    const settleNull = (): void => {
+    let request: IDBOpenDBRequest;
+    const settle = (result: ExistingDbOpenResult): void => {
       if (settled) return;
       settled = true;
-      resolve(null);
+      resolve(result);
     };
+    try {
+      request = indexedDB.open(name);
+    } catch (error) {
+      settle({ status: 'read-error', error });
+      return;
+    }
 
     request.onupgradeneeded = () => {
       createdDuringOpen = true;
-      request.transaction?.abort();
+      try {
+        request.transaction?.abort();
+      } catch (error) {
+        settle({ status: 'read-error', error });
+      }
     };
 
     request.onsuccess = () => {
       const database = request.result;
       if (settled || createdDuringOpen) {
         database?.close();
-        settleNull();
+        if (!settled) {
+          settle(createdDuringOpen ? { status: 'missing' } : { status: 'read-error', error: new Error('Database opened after settlement') });
+        }
         return;
       }
-      settled = true;
-      resolve(database);
+      settle({ status: 'opened', db: database });
     };
 
-    request.onerror = () => settleNull();
-    request.onblocked = () => settleNull();
+    request.onerror = () => settle(createdDuringOpen
+      ? { status: 'missing' }
+      : { status: 'read-error', error: request.error ?? new Error('IndexedDB open failed') });
+    request.onblocked = () => settle({ status: 'blocked' });
   });
+}
+
+export async function openExistingDb(name: string): Promise<IDBDatabase | null> {
+  const result = await openExistingDbWithStatus(name);
+  return result.status === 'opened' ? result.db : null;
 }
 
 export async function getAllFromStore<T = unknown>(

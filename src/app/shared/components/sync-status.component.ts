@@ -9,8 +9,14 @@ import { RetryQueueService } from '../../core/services/sync/retry-queue.service'
 import { FocusConsoleSyncService } from '../../core/services/sync/focus-console-sync.service';
 import { ProjectStateService } from '../../../services/project-state.service';
 import { DisasterBackupService } from '../../../services/disaster-backup.service';
+import { isBackupPreferenceEvidenceIncompleteError } from '../../../services/disaster-backup-preference-evidence';
 import { adaptDataSafetyExport } from '../../../services/data-safety-export-evidence';
 import { serializeRawEvidence } from '../../../services/data-safety-evidence-json';
+import {
+  isRetryQueueRawEvidenceIncomplete,
+  isRetryQueueRawInspectError,
+  retryQueueRawInspectReasonOf,
+} from '../../../services/retry-queue-raw-evidence';
 import { ToastService } from '../../../services/toast.service';
 import { LoggerService } from '../../../services/logger.service';
 import { AppLifecycleReloadCoordinator } from '../../../services/app-lifecycle-reload.coordinator';
@@ -695,16 +701,24 @@ export class SyncStatusComponent {
   async exportSafetyPackage(): Promise<void> {
     if (this.isExportingSafetyPackage()) return;
     this.isExportingSafetyPackage.set(true);
+    let ownerUserId: string | null = null;
+    let authFence: string | null = null;
     try {
       const projects = this.projectState.getProjectsWithCurrentData();
+      ownerUserId = this.authService.currentUserId();
+      authFence = this.authService.captureAuthIdentityFence();
       const result = await adaptDataSafetyExport({
         strict: () => this.disasterBackup.buildLocalBlob(projects, {
           autoBackupEnabled: false,
           autoBackupIntervalMs: 0,
+          requireRestorableMemoryCoverage: true,
         }).then(value => ({ value, deferredCloudUserState: value.deferredCloudUserState })),
         readEvidence: (_error, context) => this.disasterBackup.readRawExportEvidence(() => this.projectState.getProjectsWithCurrentData(), context),
         ownerUserId: () => this.authService.currentUserId(),
         authFence: () => this.authService.captureAuthIdentityFence(),
+        initialOwnerUserId: ownerUserId,
+        initialAuthFence: authFence,
+        isRawEvidenceError: isBackupPreferenceEvidenceIncompleteError,
       });
 
       if (result.kind === 'raw-evidence') {
@@ -712,7 +726,7 @@ export class SyncStatusComponent {
           new Blob([serializeRawEvidence(result.evidence).text], { type: 'application/json' }),
           `nanoflow-export-evidence-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.json`,
         );
-        this.toastService.warning('原始证据已导出；不可直接恢复', '连接 identityVersion 无法校验，已保留原始项目、任务、连接与本地队列证据。');
+        this.toastService.warning('原始证据已导出；不可直接恢复', '仅供检查，不能直接恢复。');
         return;
       }
 
@@ -726,6 +740,27 @@ export class SyncStatusComponent {
         this.toastService.success('完整恢复包已导出', '待核对记录、冲突证据与本地恢复材料已包含。');
       }
     } catch (error) {
+      const reason = isRetryQueueRawInspectError(error) ? retryQueueRawInspectReasonOf(error) : null;
+      if (ownerUserId && reason) {
+        try {
+          const evidence = await this.disasterBackup.readRetryQueueRawEvidenceForFailure(
+            { ownerUserId, authFence },
+            reason,
+          );
+          this.downloadSafetyBlob(
+            new Blob([JSON.stringify(evidence, null, 2)], { type: 'application/json' }),
+            `nanoflow-retry-queue-raw-evidence-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.json`,
+          );
+          const incomplete = isRetryQueueRawEvidenceIncomplete(evidence);
+          this.toastService.warning(
+            incomplete ? '原始证据已导出（读取不完整）' : '原始证据已导出',
+            '仅供检查，不能直接恢复。',
+          );
+          return;
+        } catch {
+          // Fall through to the original export failure; never claim success after a failed read.
+        }
+      }
       this.logger.warn('导出完整恢复包失败', String(error));
       this.toastService.error('完整恢复包导出失败', '本地队列与核对记录仍保留，请重试并检查浏览器存储。');
     } finally {

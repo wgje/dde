@@ -1,5 +1,6 @@
 import { SYNC_CONFIG } from '../../../../config';
 import { isValidUUID } from '../../../../utils/validation';
+import { isSyncOperationId } from '../../../../utils/sync-operation-id';
 import {
   beginLocalBackupUiRestoreWriterContinuation,
   runLocalBackupUiRestoreWriterContinuationSync,
@@ -9,7 +10,10 @@ import {
 import {
   buildMutationFingerprint,
   buildStructuredMutationFingerprint,
+  inspectRetryQueueValueDescriptors,
   minifyItem as minifyItemPure,
+  RetryQueueLocalRemovalDigestError,
+  RetryQueueUnprovableDescriptorError,
 } from './retry-queue-fingerprint';
 import { canonicalizePersistedValue } from '../../../../services/action-queue-identity.helpers';
 import type {
@@ -18,6 +22,14 @@ import type {
   RetryQueueItem,
   RetryQueueStorageLoadToken,
 } from './retry-queue.types';
+import {
+  observeRetryQueueOperationId,
+  RetryQueueRemovalFenceLedgerError,
+  type RetryQueueLoadedRemovalEntry,
+  type RetryQueueLocalRemovalRawObservation,
+  type RetryQueueLocalStorageSaveOptions,
+  type RetryQueueOperationIdObservation,
+} from './retry-queue-base.service';
 import { RetryQueueRunnerLayer } from './retry-queue-runner.service';
 
 type RetryQueueLocalStorageEnvelope = { version: number; items: PersistedRetryQueueItem[]; savedAt: number; idbFallbackProof?: unknown };
@@ -30,6 +42,28 @@ type RetryQueueIdbFallbackEnvelopeSnapshot = {
 type RetryQueueIdbFallbackRecoveryPlan = { snapshot: RetryQueueIdbFallbackEnvelopeSnapshot; mergedItems: RetryQueueItem[]; idbDigest: string };
 type RetryQueueIdbSaveCapture = { persistedDigest?: string; committedItems?: RetryQueueItem[]; pendingRemovalIds?: ReadonlySet<string> };
 type RetryQueueIdbLoadResult = { clean: PersistedRetryQueueItem[]; dirtyKeys: string[] };
+type RetryQueueDurableOperationIdObservation = RetryQueueOperationIdObservation;
+type RetryQueueDurableOperationExpectation = string | RetryQueueDurableOperationIdObservation;
+type RetryQueueDurableRowObservation = {
+  queueId: string;
+  ownerUserId: string;
+  operationId: RetryQueueDurableOperationIdObservation;
+  mutationFingerprint: string | null;
+  structuredFingerprint: string | null;
+};
+type RetryQueuePendingLocalRemovalToken = {
+  readonly key: string;
+  readonly ownerUserId: string;
+  readonly queueId: string;
+  readonly generation: number;
+};
+type RetryQueueRepairedOperationLineage = {
+  readonly ownerQueueKey: string;
+  readonly queueId: string;
+  readonly repairedOperationId: string;
+  readonly logicalPayloadFingerprint: string | null;
+  readonly logicalStructuredFingerprint: string | null;
+};
 
 export class RetryQueueStorageIdentityConflictError extends Error {
   constructor(
@@ -42,11 +76,57 @@ export class RetryQueueStorageIdentityConflictError extends Error {
   }
 }
 
+export class RetryQueueDurablePredecessorMissingError extends Error {
+  constructor(
+    readonly entityKey: string,
+    readonly queueId: string,
+    readonly ownerUserId: string,
+    readonly operationId: string,
+  ) {
+    super(
+      'RetryQueue durable predecessor missing for ' + entityKey + ': ' +
+      'writer still intends to persist operation ' + operationId + ', ' +
+      'but that observed identity is absent from the current IndexedDB snapshot',
+    );
+    this.name = 'RetryQueueDurablePredecessorMissingError';
+  }
+}
+
+export class RetryQueuePendingLocalRemovalUnconfirmedError extends Error {
+  constructor(
+    readonly pendingRemovals: ReadonlyArray<{ ownerUserId: string; queueId: string }>,
+  ) {
+    super(
+      'RetryQueue load refused: pending local removal is not durably confirmed for '
+      + pendingRemovals.map(({ ownerUserId, queueId }) => `${ownerUserId}:${queueId}`).join(', '),
+    );
+    this.name = 'RetryQueuePendingLocalRemovalUnconfirmedError';
+  }
+}
+
+export class RetryQueueIdbPersistedRepresentationError extends Error {
+  constructor(
+    readonly queueId: string,
+    readonly reason: string,
+  ) {
+    super(`RetryQueue IndexedDB persisted representation rejected for ${queueId}: ${reason}`);
+    this.name = 'RetryQueueIdbPersistedRepresentationError';
+  }
+}
+
 export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
   protected saveDebounceWriter: LocalBackupUiRestoreWriterHandle | null = null;
   /** Last operation actually observed in durable storage for each queue id. */
-  private durableOperationByQueueId = new Map<string, string>();
+  private durableOperationByQueueId = new Map<string, RetryQueueDurableOperationIdObservation>();
   private durablePayloadByQueueId = new Map<string, string | null>();
+  /** Raw storage rows observed by primary key, including blocked/unprovable/legacy rows. */
+  private durableRowObservationByQueueId = new Map<string, RetryQueueDurableRowObservation>();
+  /** Links sanitized/repaired in-memory clones back to the raw storage row they came from. */
+  private durableRowProvenanceByItem = new WeakMap<RetryQueueItem, RetryQueueDurableRowObservation>();
+  /** Last immutable raw observation per owner+queue, used when refresh replaces the in-memory row object. */
+  private lastRawRowObservationByOwnerQueueKey = new Map<string, RetryQueueDurableRowObservation>();
+  /** Repaired legacy operation association that survives WeakMap loss on refresh object replacement. */
+  private repairedOperationLineageByOwnerQueueKey = new Map<string, RetryQueueRepairedOperationLineage>();
   private unprovableDigestSequence = 0;
   /** LS-only world: exact payload/operation preimage observed at the last mirror load/write. */
   private lsObservedPreimageOperations = new Map<string, string>();
@@ -141,23 +221,34 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     const loadToken = this.captureStorageLoadToken();
     this.markOwnerStorageLoadStarted(loadToken);
     try {
+      this.loadPersistedRemovalFences();
+      const pendingRemovalTokens = this.capturePendingLocalRemovalTokens();
       const db = await this.initDb();
       if (!this.isStorageLoadTokenCurrent(loadToken)) {
         this.logStaleStorageLoad(loadToken, 'loadFromStorage:init-db');
         return;
       }
 
-      if (db && await this.tryLoadQueueFromIdb(db, loadToken)) return;
-      this.loadQueueFromLocalStorage(loadToken);
+      if (db && await this.tryLoadQueueFromIdb(db, loadToken, pendingRemovalTokens)) return;
+      this.loadQueueFromLocalStorage(loadToken, pendingRemovalTokens);
     } catch (error) {
       this.markOwnerStorageLoadFailed(loadToken);
       throw error;
     }
   }
 
-  protected async tryLoadQueueFromIdb(db: IDBDatabase, loadToken: RetryQueueStorageLoadToken): Promise<boolean> {
+  protected async tryLoadQueueFromIdb(
+    db: IDBDatabase,
+    loadToken: RetryQueueStorageLoadToken,
+    pendingRemovalTokens: ReadonlyMap<string, number> = new Map(),
+  ): Promise<boolean> {
     const items = await this.loadFromIdb(db);
     if (items === null) {
+      if (pendingRemovalTokens.size > 0) {
+        throw new RetryQueuePendingLocalRemovalUnconfirmedError(
+          this.collectPendingRemovalDescriptors(pendingRemovalTokens),
+        );
+      }
       return false;
     }
 
@@ -166,9 +257,10 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       return true;
     }
 
+    this.confirmPendingLocalRemovalsAbsentBeforeLoad(items, pendingRemovalTokens);
     const recoveryPlan = this.buildIdbFallbackRecoveryPlan(items);
     const loadItems = recoveryPlan?.mergedItems ?? items;
-    const { safeItems, removedCount, repairedOperationIdCount, removedItemIds } = this.sanitizeLoadedItems(loadItems);
+    const { safeItems, removedCount, repairedOperationIdCount, removedItems } = this.sanitizeLoadedItems(loadItems);
     if (!recoveryPlan) this.assertNoRetryQueueIdentityDivergence(safeItems, []);
     if (!this.isStorageLoadTokenCurrent(loadToken)) {
       this.logStaleStorageLoad(loadToken, 'loadFromStorage:idb-sanitized');
@@ -176,7 +268,9 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     }
 
     const duplicateRemovedCount = this.applyLoadedItems(safeItems, { countAsLocalMutation: false });
-    this.rememberDurableOperations(this.getPersistedItems());
+    // Durable observations must describe the raw IndexedDB rows. Sanitized rows may
+    // carry repaired operationIds or blocked evidence that was never written back.
+    this.rememberDurableOperations(items, this.getPersistedItems());
     this.logger.info('从 IndexedDB 加载队列', {
       count: loadItems.length,
       visibleCount: this.queue.length,
@@ -185,7 +279,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       repairedOperationIdCount,
       ownerUserId: this.getCurrentOwnerUserId(),
     });
-    this.finishLoadedQueueItems(removedCount + duplicateRemovedCount, repairedOperationIdCount, removedItemIds);
+    this.finishLoadedQueueItems(removedCount + duplicateRemovedCount, repairedOperationIdCount, removedItems);
     this.markOwnerStorageLoadSucceeded(loadToken);
     if (recoveryPlan) {
       await this.settleRecoveredIdbFallback(db, recoveryPlan);
@@ -193,14 +287,27 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     return true;
   }
 
-  protected loadQueueFromLocalStorage(loadToken: RetryQueueStorageLoadToken): void {
+  protected loadQueueFromLocalStorage(
+    loadToken: RetryQueueStorageLoadToken,
+    pendingRemovalTokens: ReadonlyMap<string, number> = new Map(),
+  ): void {
+    const rawLocalStorageItems = this.readRawLocalStorageItemsForPendingConfirmation();
+    if (rawLocalStorageItems === null) {
+      if (pendingRemovalTokens.size > 0) {
+        throw new RetryQueuePendingLocalRemovalUnconfirmedError(
+          this.collectPendingRemovalDescriptors(pendingRemovalTokens),
+        );
+      }
+    } else {
+      this.confirmPendingLocalRemovalsAbsentBeforeLoad(rawLocalStorageItems, pendingRemovalTokens);
+    }
     const localStorageItems = this.loadFromLocalStorage();
     if (!this.isStorageLoadTokenCurrent(loadToken)) {
       this.logStaleStorageLoad(loadToken, 'loadFromStorage:localStorage');
       return;
     }
 
-    const { safeItems, removedCount, repairedOperationIdCount, removedItemIds } = this.sanitizeLoadedItems(localStorageItems);
+    const { safeItems, removedCount, repairedOperationIdCount, removedItems } = this.sanitizeLoadedItems(localStorageItems);
     this.assertNoRetryQueueIdentityDivergence(safeItems, []);
     if (!this.isStorageLoadTokenCurrent(loadToken)) {
       this.logStaleStorageLoad(loadToken, 'loadFromStorage:localStorage-sanitized');
@@ -209,23 +316,38 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
 
     this.durableOperationByQueueId.clear();
     this.durablePayloadByQueueId.clear();
+    this.durableRowObservationByQueueId.clear();
+    this.durableRowProvenanceByItem = new WeakMap();
+    this.lastRawRowObservationByOwnerQueueKey.clear();
+    this.repairedOperationLineageByOwnerQueueKey.clear();
     const duplicateRemovedCount = this.applyLoadedItems(safeItems, { countAsLocalMutation: false });
+    if (rawLocalStorageItems !== null) {
+      this.rememberRawRowProvenance(rawLocalStorageItems, this.getPersistedItems());
+    }
     this.rememberLocalStorageObservedPreimage(this.getPersistedItems());
-    this.finishLoadedQueueItems(removedCount + duplicateRemovedCount, repairedOperationIdCount, removedItemIds);
+    this.finishLoadedQueueItems(removedCount + duplicateRemovedCount, repairedOperationIdCount, removedItems);
     this.markOwnerStorageLoadSucceeded(loadToken);
   }
 
   protected finishLoadedQueueItems(
     removedCount: number,
     repairedOperationIdCount = 0,
-    removedItemIds: ReadonlySet<string> = new Set(),
+    removedItems: readonly RetryQueueLoadedRemovalEntry[] = [],
   ): void {
-    for (const itemId of removedItemIds) this.locallyRemovedRetryItemIds.add(itemId);
+    for (const entry of removedItems) {
+      const generation = this.recordPendingLocalRemovalKey(entry.ownerQueueKey);
+      this.registerLoadedRetryQueueLocalRemoval(entry, generation);
+    }
     if (removedCount > 0 || repairedOperationIdCount > 0) {
       this.saveToStorageSync();
+      // Keep the synchronous compatibility write, then have `persistNow` consume
+      // the debounce handle it just created before the immediate readback path.
+      // Once readback settles the removal, storage clears only its pending token:
+      // the exact owner+queue+operation tombstone stays settled so later unrelated
+      // persists cannot resurrect this old row, while a new operation or owner
+      // keeps a distinct key.
       this.saveToStorage();
-      void this.saveToStorageImmediate().then(success => {
-        if (success) this.clearLocallyRemovedRetryItemIds(new Set(removedItemIds));
+      void this.persistNow().then(success => {
         if (!success) {
           this.logger.warn('RetryQueue 加载修复后立即持久化失败，修复结果可能仅保留在内存中', {
             removedCount,
@@ -291,6 +413,82 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     return { clean: raw, dirtyKeys: [] };
   }
 
+  private readRawLocalStorageItemsForPendingConfirmation(): PersistedRetryQueueItem[] | null {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(this.STORAGE_KEY);
+    if (raw === null) return [];
+    return this.readLocalStorageEnvelope({ logErrors: false })?.items ?? null;
+  }
+
+  private confirmPendingLocalRemovalsAbsentBeforeLoad(
+    items: ReadonlyArray<PersistedRetryQueueItem | RetryQueueItem>,
+    pendingRemovalTokens: ReadonlyMap<string, number>,
+  ): void {
+    if (pendingRemovalTokens.size === 0) return;
+    const retained = new Map<string, { ownerUserId: string; queueId: string }>();
+    for (const item of items) {
+      if (!item || typeof item !== 'object'
+        || typeof item.id !== 'string' || item.id.length === 0) {
+        continue;
+      }
+      const ownerQueueKey = this.getLocallyRemovedRetryItemKey(item as RetryQueueItem);
+      const pendingKey = pendingRemovalTokens.has(ownerQueueKey)
+        ? ownerQueueKey
+        : pendingRemovalTokens.has(item.id)
+          ? item.id
+          : null;
+      if (!pendingKey
+        || !this.isCapturedPendingLocalRemovalCurrent(pendingRemovalTokens, pendingKey)
+        || !this.isRetryQueueItemLocallyRemoved(item as RetryQueueItem)) {
+        continue;
+      }
+      const ownerUserId = this.resolveItemOwnerUserId(item as RetryQueueItem);
+      retained.set(`${ownerUserId}\u0000${item.id}`, { ownerUserId, queueId: item.id });
+    }
+    if (retained.size > 0) {
+      throw new RetryQueuePendingLocalRemovalUnconfirmedError([...retained.values()]);
+    }
+    if (!this.clearAllCapturedPendingLocalRemovals(pendingRemovalTokens)) {
+      throw new RetryQueueRemovalFenceLedgerError('persistence-failed');
+    }
+  }
+
+  private collectPendingRemovalDescriptors(
+    pendingRemovalTokens: ReadonlyMap<string, number>,
+  ): Array<{ ownerUserId: string; queueId: string }> {
+    const descriptors = new Map<string, { ownerUserId: string; queueId: string }>();
+    for (const key of pendingRemovalTokens.keys()) {
+      const separatorIndex = key.indexOf('\u0000');
+      const ownerUserId = separatorIndex === -1
+        ? this.getCurrentOwnerUserId()
+        : key.slice(0, separatorIndex);
+      const queueId = separatorIndex === -1 ? key : key.slice(separatorIndex + 1);
+      if (ownerUserId.length === 0 || queueId.length === 0) continue;
+      descriptors.set(`${ownerUserId}\u0000${queueId}`, { ownerUserId, queueId });
+    }
+    return [...descriptors.values()];
+  }
+
+  private clearAllCapturedPendingLocalRemovals(
+    pendingRemovalTokens: ReadonlyMap<string, number>,
+  ): boolean {
+    const byOwner = new Map<string, Set<string>>();
+    for (const descriptor of this.collectPendingRemovalDescriptors(pendingRemovalTokens)) {
+      const ids = byOwner.get(descriptor.ownerUserId) ?? new Set<string>();
+      ids.add(descriptor.queueId);
+      byOwner.set(descriptor.ownerUserId, ids);
+    }
+    let allCleared = true;
+    for (const [ownerUserId, ids] of byOwner) {
+      allCleared = this.clearConfirmedPendingLocalRemovalTokens(
+        pendingRemovalTokens,
+        ids,
+        ownerUserId,
+      ) && allCleared;
+    }
+    return allCleared;
+  }
+
   /**
    * 从 localStorage 加载
    */
@@ -348,8 +546,25 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
    * 注意：调用方故意不 await，采用 fire-and-forget 模式以不阻塞主线程
    */
   protected saveToStorageImmediate(pendingRemovalIds?: ReadonlySet<string>): Promise<boolean> {
+    const descriptorError = this.findQueueDescriptorProofError();
+    if (descriptorError) return Promise.reject(descriptorError);
+    const pendingOwnerUserId = this.getCurrentOwnerUserId();
+    const pendingRemovalTokens = this.capturePendingLocalRemovalTokens();
+    const effectivePendingRemovalIds = new Set(pendingRemovalIds ?? []);
+    for (const itemId of this.capturePendingLocalRemovalIds(pendingRemovalTokens, pendingOwnerUserId)) {
+      effectivePendingRemovalIds.add(itemId);
+    }
+    const pendingRemovalIdsForCore = effectivePendingRemovalIds.size > 0
+      ? effectivePendingRemovalIds
+      : undefined;
     return trackLocalBackupUiRestoreWriterPromise(
-      this.getCurrentOwnerUserId(), 'retry-queue', () => this.saveToStorageImmediateCore(pendingRemovalIds),
+      this.getCurrentOwnerUserId(),
+      'retry-queue',
+      () => this.saveToStorageImmediateCore(
+        pendingRemovalIdsForCore,
+        pendingRemovalTokens,
+        pendingOwnerUserId,
+      ),
       { continuation: true },
     );
   }
@@ -365,9 +580,17 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     }
   }
 
-  private async saveToStorageImmediateCore(pendingRemovalIds?: ReadonlySet<string>): Promise<boolean> {
+  private async saveToStorageImmediateCore(
+    pendingRemovalIds?: ReadonlySet<string>,
+    pendingRemovalTokens: ReadonlyMap<string, number> = new Map(),
+    pendingOwnerUserId: string = this.getCurrentOwnerUserId(),
+  ): Promise<boolean> {
+    const descriptorError = this.findQueueDescriptorProofError();
+    if (descriptorError) throw descriptorError;
     try {
       const db = await this.initDb();
+      const hasPendingRemovalReadback = (pendingRemovalIds?.size ?? 0) > 0
+        || pendingRemovalTokens.size > 0;
 
       if (db) {
         const fallbackSnapshot = this.readIdbFallbackEnvelopeSnapshot();
@@ -378,18 +601,37 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
           : {};
         const success = await this.saveToIdb(db, saveCapture);
         if (success) {
-          if (!await this.verifyIdbRemovalReadback(db, saveCapture, pendingRemovalIds)) {
+          // Record the transaction's committed observation before any later await.
+          // Readback can fail after a concurrent commit, but that must not erase what
+          // this writer has already observed as durable.
+          this.rememberDurableOperations(
+            saveCapture.committedItems ?? [],
+            this.getPersistedItems(),
+          );
+          if (!await this.verifyIdbRemovalReadback(
+            db,
+            saveCapture,
+            pendingRemovalIds,
+            pendingRemovalTokens,
+            pendingOwnerUserId,
+          )) {
             return false;
           }
           await this.settleSavedIdbFallback(db, fallbackSnapshot, saveCapture.persistedDigest);
-          this.rememberDurableOperations(saveCapture.committedItems ?? []);
           const mirrorSaved = this.refreshLocalStorageMirrorAfterIdbCommit(
             previousDurableOperations,
             previousDurablePayloads,
             pendingRemovalIds,
           );
-          if (pendingRemovalIds && pendingRemovalIds.size > 0
-            && (!mirrorSaved || !this.verifyLocalStorageRemovalReadback(pendingRemovalIds))) {
+          if (hasPendingRemovalReadback && (!mirrorSaved
+            || !this.verifyLocalStorageRemovalReadback(
+              pendingRemovalIds,
+              pendingRemovalTokens,
+              { pendingOwnerUserId },
+            ))) {
+            return false;
+          }
+          if (!this.clearConfirmedCapturedPendingRemovals(pendingRemovalTokens)) {
             return false;
           }
           if ((this.queuePressureReason() ?? '').startsWith('storage_')) {
@@ -404,10 +646,31 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       }
 
       // 没有 IndexedDB 时，localStorage 就是唯一存储：本地移除可以直接裁剪。
-      return this.saveToLocalStorage({ unresolvedIdbFallback: true, pendingRemovalIds });
+      const saved = this.saveToLocalStorage({ unresolvedIdbFallback: true, pendingRemovalIds });
+      if (saved) {
+        if (hasPendingRemovalReadback && !this.verifyLocalStorageRemovalReadback(
+          pendingRemovalIds,
+          pendingRemovalTokens,
+          { requireEnvelope: true, pendingOwnerUserId },
+        )) {
+          return false;
+        }
+        if (!this.clearConfirmedCapturedPendingRemovals(pendingRemovalTokens)) {
+          return false;
+        }
+        this.rememberRawRowProvenance(this.getPersistedItems(), this.getPersistedItems());
+      }
+      return saved;
     } catch (e) {
-      if (e instanceof RetryQueueStorageIdentityConflictError) {
-        // A concurrent queue identity must not be resolved by the LS winner policy.
+      if (e instanceof RetryQueueStorageIdentityConflictError
+        || e instanceof RetryQueueDurablePredecessorMissingError
+        || e instanceof RetryQueueIdbPersistedRepresentationError
+        || e instanceof RetryQueueUnprovableDescriptorError
+        || e instanceof RetryQueueLocalRemovalDigestError
+        || e instanceof RetryQueueRemovalFenceLedgerError) {
+        // A concurrent identity, missing durable predecessor, lossy IDB
+        // representation, or unprovable descriptor must not be resolved by the
+        // localStorage winner policy.
         throw e;
       }
       this.logger.warn('saveToStorage 失败，降级到 localStorage', e);
@@ -423,7 +686,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
   }
 
   private refreshLocalStorageMirrorAfterIdbCommit(
-    previousDurableOperations: ReadonlyMap<string, string>,
+    previousDurableOperations: ReadonlyMap<string, RetryQueueDurableOperationIdObservation>,
     previousDurablePayloads: ReadonlyMap<string, string | null>,
     pendingRemovalIds?: ReadonlySet<string>,
   ): boolean {
@@ -446,7 +709,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
 
   private localStorageMirrorMatchesObservedPredecessor(
     envelope: RetryQueueLocalStorageEnvelope,
-    previousDurableOperations: ReadonlyMap<string, string>,
+    previousDurableOperations: ReadonlyMap<string, RetryQueueDurableOperationIdObservation>,
     previousDurablePayloads: ReadonlyMap<string, string | null>,
   ): boolean {
     const ownerUserId = this.getCurrentOwnerUserId();
@@ -468,7 +731,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     for (const [key, operationId] of previousDurableOperations) {
       if (!key.startsWith(`${ownerUserId}\u0000`)) continue;
       const actual = actualItems.get(key);
-      if (!actual || actual.operationId !== operationId) return false;
+      if (!actual || !this.durableOperationMatchesItem(operationId, actual)) return false;
       if (!previousDurablePayloads.has(key)
         || previousDurablePayloads.get(key) !== this.canonicalRetryQueuePayload(actual)) return false;
     }
@@ -500,6 +763,14 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     capture: RetryQueueIdbSaveCapture = {},
   ): Promise<boolean> {
     return new Promise<boolean>((resolve, reject) => {
+      const descriptorError = this.findQueueDescriptorProofError();
+      if (descriptorError) {
+        reject(descriptorError);
+        return;
+      }
+      const observedOperations = new Map(this.durableOperationByQueueId);
+      const observedPayloads = new Map(this.durablePayloadByQueueId);
+      const observedRows = new Map(this.durableRowObservationByQueueId);
       try {
         // The store is keyed by queue id: writing a view where one id carries two
         // distinct rows would silently overwrite one of them. Refuse the whole write
@@ -532,7 +803,12 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
         };
 
         transaction.onabort = () => {
-          if (mergeError instanceof RetryQueueStorageIdentityConflictError) {
+          if (mergeError instanceof RetryQueueStorageIdentityConflictError
+            || mergeError instanceof RetryQueueDurablePredecessorMissingError
+            || mergeError instanceof RetryQueueIdbPersistedRepresentationError
+            || mergeError instanceof RetryQueueUnprovableDescriptorError
+            || mergeError instanceof RetryQueueLocalRemovalDigestError
+            || mergeError instanceof RetryQueueRemovalFenceLedgerError) {
             reject(mergeError);
             return;
           }
@@ -547,29 +823,44 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
             const existingItems = Array.isArray(existingItemsRequest.result)
               ? existingItemsRequest.result as PersistedRetryQueueItem[]
               : [];
+            const existingDescriptorError = this.findRowsDescriptorProofError(existingItems);
+            if (existingDescriptorError) throw existingDescriptorError;
+            this.assertObservedDurablePredecessorsPresent(
+              existingItems,
+              items,
+              observedOperations,
+              observedRows,
+            );
             items = this.mergeStoredRetryQueueItems(existingItems, items, {
               allowExpectedSupersession: true,
-              expectedPredecessorPayloads: this.durablePayloadByQueueId,
+              expectedPredecessorPayloads: observedPayloads,
+              expectedPredecessorOperations: observedOperations,
             });
             if (!this.validateStorageQueueIds(items)) {
               this.logger.error('RetryQueue 合并后 queue id 冲突，拒绝写入 IndexedDB 以保留原始行');
               resolve(false);
               return;
             }
-            capture.committedItems = items.map(item => ({ ...item }));
-            capture.persistedDigest = this.computeRetryQueueItemDigest(items);
+            const persisted = this.prepareIdbPersistedItems(items);
+            capture.committedItems = persisted.persistedItems;
+            capture.persistedDigest = persisted.persistedDigest;
 
             store.clear();
 
-            for (const item of items) {
-              store.put(this.minifyItem(item));
+            for (const persistedItem of persisted.persistedItems) {
+              store.put(persistedItem);
             }
           } catch (error) {
             mergeError = error;
             try {
               transaction.abort();
             } catch {
-              if (mergeError instanceof RetryQueueStorageIdentityConflictError) {
+              if (mergeError instanceof RetryQueueStorageIdentityConflictError
+                || mergeError instanceof RetryQueueDurablePredecessorMissingError
+                || mergeError instanceof RetryQueueIdbPersistedRepresentationError
+                || mergeError instanceof RetryQueueUnprovableDescriptorError
+                || mergeError instanceof RetryQueueLocalRemovalDigestError
+                    || mergeError instanceof RetryQueueRemovalFenceLedgerError) {
                 reject(mergeError);
               } else {
                 resolve(false);
@@ -586,6 +877,128 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
         resolve(false);
       }
     });
+  }
+
+  private findQueueDescriptorProofError(): RetryQueueUnprovableDescriptorError | null {
+    return this.findRowsDescriptorProofError([...this.hiddenQueueItems, ...this.queue]);
+  }
+
+  private findRowsDescriptorProofError(rows: readonly unknown[]): RetryQueueUnprovableDescriptorError | null {
+    for (const row of rows) {
+      const inspection = inspectRetryQueueValueDescriptors(row);
+      if (!inspection.ok) {
+        return new RetryQueueUnprovableDescriptorError(
+          inspection.reason,
+          inspection.path,
+          inspection.queueId,
+        );
+      }
+    }
+    return null;
+  }
+
+  private prepareIdbPersistedItems(items: RetryQueueItem[]): {
+    persistedItems: RetryQueueItem[];
+    persistedDigest: string;
+  } {
+    const preparedItems = items.map(item => {
+      const inspection = inspectRetryQueueValueDescriptors(item);
+      if (!inspection.ok) {
+        throw new RetryQueueUnprovableDescriptorError(
+          inspection.reason,
+          inspection.path,
+          inspection.queueId,
+        );
+      }
+      const candidate = buildMutationFingerprint(item) === null
+        ? item
+        : this.minifyItem(item);
+      if (!this.isLosslessIdbMinification(item, candidate)) {
+        throw new RetryQueueIdbPersistedRepresentationError(
+          inspection.queueId ?? item.id,
+          'minification changed fields beyond task.data.displayId or lost structured evidence',
+        );
+      }
+      return candidate;
+    });
+
+    const expectedDigest = this.computeRetryQueueItemDigest(preparedItems);
+    if (expectedDigest.startsWith('unprovable:')) {
+      throw new RetryQueueIdbPersistedRepresentationError(
+        'batch',
+        'prepared representation has no provable structural digest',
+      );
+    }
+
+    let persistedItems: RetryQueueItem[];
+    try {
+      persistedItems = preparedItems.map(item => structuredClone(item));
+    } catch (error) {
+      throw new RetryQueueIdbPersistedRepresentationError(
+        'batch',
+        `structured clone failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+
+    const persistedDigest = this.computeRetryQueueItemDigest(persistedItems);
+    if (expectedDigest !== persistedDigest) {
+      throw new RetryQueueIdbPersistedRepresentationError(
+        'batch',
+        'final persisted digest drifted during structured cloning',
+      );
+    }
+    return { persistedItems, persistedDigest };
+  }
+
+  private isLosslessIdbMinification(
+    source: RetryQueueItem,
+    candidate: RetryQueueItem,
+  ): boolean {
+    if (source === candidate) return true;
+    if (!source || !candidate || source.type !== 'task' || candidate.type !== 'task') {
+      return false;
+    }
+    if (buildMutationFingerprint(source) === null
+      || !this.isPlainRecord(source.data)
+      || !this.isPlainRecord(candidate.data)) return false;
+
+    const sourceRecord = source as unknown as Record<string, unknown>;
+    const candidateRecord = candidate as unknown as Record<string, unknown>;
+    if (!Object.prototype.hasOwnProperty.call(sourceRecord, 'data')
+      || !Object.prototype.hasOwnProperty.call(candidateRecord, 'data')
+      || !this.hasSameRetainedKeysAndValues(sourceRecord, candidateRecord, 'data')
+      || !this.isDisplayIdOnlyTaskDataProjection(source.data, candidate.data)) return false;
+
+    const sourceFingerprint = buildStructuredMutationFingerprint(source);
+    const candidateFingerprint = buildStructuredMutationFingerprint(candidate);
+    return sourceFingerprint !== null && sourceFingerprint === candidateFingerprint;
+  }
+
+  private hasSameRetainedKeysAndValues(
+    source: Record<string, unknown>,
+    candidate: Record<string, unknown>,
+    omittedKey: string,
+  ): boolean {
+    const sourceKeys = Object.keys(source).filter(key => key !== omittedKey);
+    const candidateKeys = Object.keys(candidate).filter(key => key !== omittedKey);
+    return sourceKeys.length === candidateKeys.length
+      && sourceKeys.every(key => Object.prototype.hasOwnProperty.call(candidate, key)
+        && Object.is(source[key], candidate[key]));
+  }
+
+  private isDisplayIdOnlyTaskDataProjection(
+    source: Record<string, unknown>,
+    candidate: Record<string, unknown>,
+  ): boolean {
+    if (!Object.prototype.hasOwnProperty.call(source, 'displayId')
+      || Object.prototype.hasOwnProperty.call(candidate, 'displayId')) return false;
+    return this.hasSameRetainedKeysAndValues(source, candidate, 'displayId');
+  }
+
+  private isPlainRecord(value: unknown): value is Record<string, unknown> {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    const prototype = Object.getPrototypeOf(value);
+    return prototype === Object.prototype || prototype === null;
   }
 
   private handleIdbMergeReadError(
@@ -610,18 +1023,13 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
    * 保存到 localStorage
    */
   protected saveToLocalStorage(
-    options: {
-      unresolvedIdbFallback?: boolean;
-      allowExpectedSupersession?: boolean;
-      allowCurrentDurableSupersession?: boolean;
-      applyLocallyRemoved?: boolean;
-      expectedPredecessorPayloads?: ReadonlyMap<string, string | null>;
-      expectedPredecessorOperations?: ReadonlyMap<string, string>;
-      pendingRemovalIds?: ReadonlySet<string>;
-      /** Mirror writes default to raw rows; false would re-enable the age/quarantine filter. */
-      preserveExpiredMirrorRows?: boolean;
-    } = {},
+    options: RetryQueueLocalStorageSaveOptions = {},
   ): boolean {
+    const descriptorError = this.findQueueDescriptorProofError();
+    if (descriptorError) {
+      this.logger.error('RetryQueue localStorage 写入拒绝不可证明的描述符图', descriptorError);
+      return false;
+    }
     if (typeof localStorage === 'undefined') return false;
     // Same id-keyed store contract as IndexedDB: a colliding view is never written.
     const collisions = this.getQueueIdCollisions();
@@ -744,7 +1152,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     applyLocallyRemoved = true,
     expectedPredecessorPayloads?: ReadonlyMap<string, string | null>,
     preserveExpiredMirrorRows = false,
-    expectedPredecessorOperations?: ReadonlyMap<string, string>,
+    expectedPredecessorOperations?: ReadonlyMap<string, RetryQueueDurableOperationExpectation>,
   ): RetryQueueItem[] {
     // The unload path merges raw rows so evidence that cannot be archived
     // synchronously is preserved; every other write keeps the load-path filter.
@@ -768,7 +1176,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     currentItems: Array<PersistedRetryQueueItem | RetryQueueItem>,
     allowExpectedSupersession: boolean,
     allowCurrentDurableSupersession: boolean,
-    expectedPredecessorOperations?: ReadonlyMap<string, string>,
+    expectedPredecessorOperations?: ReadonlyMap<string, RetryQueueDurableOperationExpectation>,
   ): void {
     const storedByQueueIdentity = new Map<string, PersistedRetryQueueItem>();
     for (const stored of storedItems) {
@@ -782,11 +1190,18 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       const stored = storedByQueueIdentity.get(
         this.getQueueOperationKey(current as RetryQueueItem),
       );
-      if (!stored || stored.operationId === currentOperationId) continue;
-      const expected = (expectedPredecessorOperations ?? this.durableOperationByQueueId)
-        .get(this.getQueueOperationKey(current as RetryQueueItem));
-      if (allowCurrentDurableSupersession && expected === currentOperationId) continue;
-      if (!expected || expected !== stored.operationId) {
+      if (!stored) continue;
+      const storedOperation = observeRetryQueueOperationId(stored);
+      if (this.durableOperationMatchesCurrentString(storedOperation, currentOperationId)) continue;
+      const expected = this.normalizeDurableOperationExpectation(
+        (expectedPredecessorOperations ?? this.durableOperationByQueueId)
+          .get(this.getQueueOperationKey(current as RetryQueueItem)),
+      );
+      if (allowCurrentDurableSupersession
+        && expected
+        && expected.presence === 'value'
+        && expected.value === currentOperationId) continue;
+      if (!expected || !this.durableOperationsMatch(expected, storedOperation)) {
         throw new RetryQueueStorageIdentityConflictError(
           this.getRetryQueueItemStorageKey(current as RetryQueueItem),
           [stored.id, current.id],
@@ -943,6 +1358,186 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     return byToken;
   }
 
+  private assertObservedDurablePredecessorsPresent(
+    storedItems: PersistedRetryQueueItem[],
+    currentItems: RetryQueueItem[],
+    observedOperations: ReadonlyMap<string, RetryQueueDurableOperationIdObservation>,
+    observedRows: ReadonlyMap<string, RetryQueueDurableRowObservation>,
+  ): void {
+    if (observedOperations.size === 0 && observedRows.size === 0) return;
+
+    const storedQueueOperationKeys = new Set<string>();
+    const storedByQueueId = new Map<string, PersistedRetryQueueItem>();
+    for (const stored of storedItems) {
+      if (!stored
+        || typeof stored.id !== 'string' || stored.id.length === 0) {
+        continue;
+      }
+      if (!storedByQueueId.has(stored.id)) storedByQueueId.set(stored.id, stored);
+      const queueOperationKey = this.tryGetQueueOperationKey(stored);
+      if (queueOperationKey) storedQueueOperationKeys.add(queueOperationKey);
+    }
+
+    const checkedKeys = new Set<string>();
+    for (const current of currentItems) {
+      if (!current
+        || typeof current.id !== 'string' || current.id.length === 0) {
+        continue;
+      }
+      const queueOperationKey = this.tryGetQueueOperationKey(current);
+      if (queueOperationKey && typeof current.operationId === 'string'
+        && current.operationId.length > 0
+        && !checkedKeys.has(queueOperationKey)) {
+        checkedKeys.add(queueOperationKey);
+        const observedOperation = observedOperations.get(queueOperationKey);
+        if (observedOperation
+          && this.durableOperationMatchesCurrentString(observedOperation, current.operationId)
+          && !storedQueueOperationKeys.has(queueOperationKey)) {
+          throw new RetryQueueDurablePredecessorMissingError(
+            this.getRetryQueueItemStorageKey(current),
+            current.id,
+            this.resolveItemOwnerUserId(current),
+            current.operationId,
+          );
+        }
+      }
+      this.assertObservedRawRowStillPresent(current, storedByQueueId, observedRows);
+    }
+  }
+
+  private assertObservedRawRowStillPresent(
+    current: RetryQueueItem,
+    storedByQueueId: ReadonlyMap<string, PersistedRetryQueueItem>,
+    observedRows: ReadonlyMap<string, RetryQueueDurableRowObservation>,
+  ): void {
+    const provenance = this.durableRowProvenanceByItem.get(current);
+    const ownerUserId = this.resolveItemOwnerUserId(current);
+    const ownerQueueKey = `${ownerUserId}\u0000${current.id}`;
+    const repairedLineage = provenance
+      ? undefined
+      : this.repairedOperationLineageByOwnerQueueKey.get(ownerQueueKey);
+    const observedRow = provenance
+      ?? this.lastRawRowObservationByOwnerQueueKey.get(ownerQueueKey)
+      ?? observedRows.get(current.id);
+
+    if (!provenance) {
+      const stored = storedByQueueId.get(current.id);
+      // A replaced/refreshed object can still be allowed after an external delete, but an
+      // existing predecessor must still be the exact raw value this writer observed.
+      if (!stored) {
+        if (repairedLineage && this.isSameRepairedOperation(current, repairedLineage)) {
+          throw new RetryQueueDurablePredecessorMissingError(
+            this.getRetryQueueItemStorageKey(current),
+            current.id,
+            ownerUserId,
+            typeof current.operationId === 'string' ? current.operationId : '',
+          );
+        }
+        return;
+      }
+      if (!observedRow) return;
+      if (!this.durableRowMatchesObservedPredecessor(observedRow, stored)) {
+        throw new RetryQueueStorageIdentityConflictError(
+          this.getRetryQueueItemStorageKey(current),
+          [observedRow.queueId, stored.id],
+          [this.describeDurableOperationId(observedRow.operationId), stored.operationId ?? ''],
+        );
+      }
+      return;
+    }
+    if (!observedRow) return;
+
+    const isUnprovable = buildMutationFingerprint(current) === null
+      || this.isRetryQueueItemBlocked(current);
+    const provenanceNeedsRawCheck = (
+      isUnprovable
+      || !this.durableOperationMatchesCurrentString(
+        provenance.operationId,
+        typeof current.operationId === 'string' ? current.operationId : '',
+      )
+    );
+    if (!provenanceNeedsRawCheck && !isUnprovable) return;
+
+    const stored = storedByQueueId.get(current.id);
+    if (!stored) {
+      throw new RetryQueueDurablePredecessorMissingError(
+        this.getRetryQueueItemStorageKey(current),
+        current.id,
+        this.resolveItemOwnerUserId(current),
+        typeof current.operationId === 'string' ? current.operationId : '',
+      );
+    }
+    if (!this.durableRowMatchesObservation(observedRow, stored)) {
+      throw new RetryQueueStorageIdentityConflictError(
+        this.getRetryQueueItemStorageKey(current),
+        [observedRow.queueId, stored.id],
+        [this.describeDurableOperationId(observedRow.operationId), stored.operationId ?? ''],
+      );
+    }
+  }
+
+  private durableRowMatchesObservedPredecessor(
+    observed: RetryQueueDurableRowObservation,
+    candidate: PersistedRetryQueueItem | RetryQueueItem,
+  ): boolean {
+    if (!candidate || typeof candidate !== 'object'
+      || candidate.id !== observed.queueId
+      || !this.durableOperationMatchesItem(observed.operationId, candidate)) {
+      return false;
+    }
+    if (observed.mutationFingerprint === null) {
+      return this.durableRowMatchesObservation(observed, candidate);
+    }
+    let candidateMutationFingerprint: string | null = null;
+    try {
+      candidateMutationFingerprint = buildMutationFingerprint(
+        this.minifyItem(candidate as RetryQueueItem),
+      );
+    } catch {
+      candidateMutationFingerprint = null;
+    }
+    return candidateMutationFingerprint !== null
+      && candidateMutationFingerprint === observed.mutationFingerprint;
+  }
+
+  private isSameRepairedOperation(
+    current: RetryQueueItem,
+    lineage: RetryQueueRepairedOperationLineage,
+  ): boolean {
+    if (current.id !== lineage.queueId
+      || typeof current.operationId !== 'string'
+      || current.operationId.length === 0
+      || current.operationId !== lineage.repairedOperationId) {
+      return false;
+    }
+    const currentLogicalFingerprint = this.canonicalRetryQueuePayload(current);
+    if (lineage.logicalPayloadFingerprint !== null || currentLogicalFingerprint !== null) {
+      return lineage.logicalPayloadFingerprint !== null
+        && currentLogicalFingerprint !== null
+        && lineage.logicalPayloadFingerprint === currentLogicalFingerprint;
+    }
+    const currentStructuredFingerprint = this.buildLogicalRetryQueuePayloadFingerprint(current);
+    return lineage.logicalStructuredFingerprint !== null
+      && currentStructuredFingerprint !== null
+      && lineage.logicalStructuredFingerprint === currentStructuredFingerprint;
+  }
+
+  private buildLogicalRetryQueuePayloadFingerprint(item: RetryQueueItem): string | null {
+    let fingerprint: string | null = null;
+    try {
+      fingerprint = buildStructuredMutationFingerprint({
+        ...item,
+        operationId: '\u0000retry-queue-logical-operation\u0000',
+        createdAt: 0,
+        retryCount: 0,
+        lastFailure: undefined,
+      } as RetryQueueItem);
+    } catch {
+      fingerprint = null;
+    }
+    return fingerprint;
+  }
+
   private getQueueOperationKey(item: RetryQueueItem): string {
     return [
       this.resolveItemOwnerUserId(item),
@@ -952,21 +1547,213 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     ].join('\u0000');
   }
 
-  private rememberDurableOperations(items: RetryQueueItem[]): void {
-    const next = new Map<string, string>();
-    for (const item of items) {
-      if (typeof item.operationId === 'string' && item.operationId.length > 0) {
-        next.set(this.getQueueOperationKey(item), item.operationId);
-      }
+  private tryGetQueueOperationKey(
+    item: PersistedRetryQueueItem | RetryQueueItem,
+  ): string | null {
+    if (!item || typeof item !== 'object'
+      || typeof item.id !== 'string' || item.id.length === 0
+      || typeof item.type !== 'string' || item.type.length === 0
+      || !item.data || typeof item.data !== 'object'
+      || typeof item.data.id !== 'string' || item.data.id.length === 0) {
+      return null;
     }
-    this.durableOperationByQueueId = next;
+    return this.getQueueOperationKey(item as RetryQueueItem);
+  }
+
+  private rememberDurableOperations(
+    items: Array<PersistedRetryQueueItem | RetryQueueItem>,
+    loadedItems?: RetryQueueItem[],
+  ): void {
+    const operations = new Map<string, RetryQueueDurableOperationIdObservation>();
     const payloads = new Map<string, string | null>();
+    const rows = new Map<string, RetryQueueDurableRowObservation>();
     for (const item of items) {
+      if (!item || typeof item !== 'object') continue;
+      const observation = this.buildDurableRowObservation(item);
+      if (!observation) continue;
+      const operationId = observation.operationId;
+      rows.set(observation.queueId, observation);
+      const queueOperationKey = this.tryGetQueueOperationKey(item);
+      if (!queueOperationKey) continue;
+      operations.set(queueOperationKey, operationId);
       if (typeof item.operationId === 'string' && item.operationId.length > 0) {
-        payloads.set(this.getQueueOperationKey(item), this.canonicalRetryQueuePayload(item));
+        payloads.set(queueOperationKey, this.canonicalRetryQueuePayload(item));
       }
     }
+    this.durableOperationByQueueId = operations;
     this.durablePayloadByQueueId = payloads;
+    this.durableRowObservationByQueueId = rows;
+    this.rememberRawRowProvenance(items, loadedItems);
+  }
+
+  private buildDurableRowObservation(
+    item: PersistedRetryQueueItem | RetryQueueItem,
+  ): RetryQueueDurableRowObservation | null {
+    if (!item || typeof item !== 'object'
+      || typeof item.id !== 'string' || item.id.length === 0) {
+      return null;
+    }
+    let mutationFingerprint: string | null = null;
+    try {
+      mutationFingerprint = buildMutationFingerprint(this.minifyItem(item as RetryQueueItem));
+    } catch {
+      mutationFingerprint = null;
+    }
+    let structuredFingerprint: string | null = null;
+    try {
+      structuredFingerprint = buildStructuredMutationFingerprint(item as RetryQueueItem);
+    } catch {
+      structuredFingerprint = null;
+    }
+    return {
+      queueId: item.id,
+      ownerUserId: this.resolveItemOwnerUserId(item as RetryQueueItem),
+      operationId: observeRetryQueueOperationId(item),
+      mutationFingerprint,
+      structuredFingerprint,
+    };
+  }
+
+  private rememberRawRowProvenance(
+    rawItems: ReadonlyArray<PersistedRetryQueueItem | RetryQueueItem>,
+    loadedItems?: RetryQueueItem[],
+  ): void {
+    const observationsByQueueId = new Map<string, RetryQueueDurableRowObservation[]>();
+    const observationsByOwnerQueueKey = new Map<string, RetryQueueDurableRowObservation[]>();
+    for (const rawItem of rawItems) {
+      const observation = this.buildDurableRowObservation(rawItem);
+      if (!observation) continue;
+      const observations = observationsByQueueId.get(observation.queueId) ?? [];
+      observations.push(observation);
+      observationsByQueueId.set(observation.queueId, observations);
+      const ownerQueueKey = `${observation.ownerUserId}\u0000${observation.queueId}`;
+      const ownerQueueObservations = observationsByOwnerQueueKey.get(ownerQueueKey) ?? [];
+      ownerQueueObservations.push(observation);
+      observationsByOwnerQueueKey.set(ownerQueueKey, ownerQueueObservations);
+    }
+    const lastByOwnerQueueKey = new Map<string, RetryQueueDurableRowObservation>();
+    for (const [ownerQueueKey, observations] of observationsByOwnerQueueKey) {
+      // Ambiguous duplicate raw rows must not become a fallback predecessor.
+      if (observations.length === 1) lastByOwnerQueueKey.set(ownerQueueKey, observations[0]);
+    }
+    this.lastRawRowObservationByOwnerQueueKey = lastByOwnerQueueKey;
+    if (!loadedItems) {
+      this.repairedOperationLineageByOwnerQueueKey.clear();
+      return;
+    }
+    const provenance = new WeakMap<RetryQueueItem, RetryQueueDurableRowObservation>();
+    const repairedLineage = new Map<string, RetryQueueRepairedOperationLineage>();
+    for (const item of loadedItems) {
+      if (!item || typeof item.id !== 'string' || item.id.length === 0) continue;
+      const candidates = observationsByQueueId.get(item.id);
+      if (!candidates) continue;
+      const ownerUserId = this.resolveItemOwnerUserId(item);
+      const ownerCandidates = candidates.filter(candidate => candidate.ownerUserId === ownerUserId);
+      if (ownerCandidates.length !== 1) continue;
+      const rawObservation = ownerCandidates[0];
+      provenance.set(item, rawObservation);
+
+      const loadedOperationId = typeof item.operationId === 'string' && item.operationId.length > 0
+        ? item.operationId
+        : null;
+      const rawOperationId = rawObservation.operationId;
+      const rawOperationIdIsAlreadySync = rawOperationId.presence === 'value'
+        && rawOperationId.value !== null
+        && isSyncOperationId(rawOperationId.value);
+      if (loadedOperationId === null
+        || rawOperationIdIsAlreadySync
+        || rawOperationId.value === loadedOperationId) {
+        continue;
+      }
+
+      const ownerQueueKey = `${ownerUserId}\u0000${item.id}`;
+      const loadedOwnerQueueMatches = loadedItems.filter(other =>
+        other && other.id === item.id && this.resolveItemOwnerUserId(other) === ownerUserId);
+      if (loadedOwnerQueueMatches.length !== 1) continue;
+      repairedLineage.set(ownerQueueKey, {
+        ownerQueueKey,
+        queueId: item.id,
+        repairedOperationId: loadedOperationId,
+        logicalPayloadFingerprint: this.canonicalRetryQueuePayload(item),
+        logicalStructuredFingerprint: this.buildLogicalRetryQueuePayloadFingerprint(item),
+      });
+    }
+    this.durableRowProvenanceByItem = provenance;
+    this.repairedOperationLineageByOwnerQueueKey = repairedLineage;
+  }
+
+  protected override getRetryQueueLocalRemovalRawObservations(
+    item: RetryQueueItem,
+  ): readonly RetryQueueLocalRemovalRawObservation[] {
+    const ownerUserId = this.resolveItemOwnerUserId(item);
+    const observation = this.durableRowProvenanceByItem.get(item)
+      ?? this.lastRawRowObservationByOwnerQueueKey.get(`${ownerUserId}\u0000${item.id}`);
+    if (!observation
+      || observation.queueId !== item.id
+      || observation.ownerUserId !== ownerUserId) {
+      return [];
+    }
+    return [{
+      operationId: observation.operationId,
+      fingerprint: observation.mutationFingerprint,
+      structuredFingerprint: observation.structuredFingerprint,
+    }];
+  }
+
+  private normalizeDurableOperationExpectation(
+    expected: RetryQueueDurableOperationExpectation | undefined,
+  ): RetryQueueDurableOperationIdObservation | undefined {
+    if (expected === undefined) return undefined;
+    return typeof expected === 'string' ? { presence: 'value', value: expected } : expected;
+  }
+
+  private durableOperationsMatch(
+    left: RetryQueueDurableOperationIdObservation,
+    right: RetryQueueDurableOperationIdObservation,
+  ): boolean {
+    if (left.presence !== right.presence) return false;
+    if (left.presence === 'value' || left.presence === 'empty') {
+      return left.value === right.value;
+    }
+    return true;
+  }
+
+  private durableOperationMatchesItem(
+    observed: RetryQueueDurableOperationIdObservation,
+    item: PersistedRetryQueueItem | RetryQueueItem,
+  ): boolean {
+    return this.durableOperationsMatch(observed, observeRetryQueueOperationId(item));
+  }
+
+  private durableOperationMatchesCurrentString(
+    observed: RetryQueueDurableOperationIdObservation,
+    currentOperationId: string,
+  ): boolean {
+    return currentOperationId.length > 0
+      && observed.presence === 'value'
+      && observed.value === currentOperationId;
+  }
+
+  private durableRowMatchesObservation(
+    observed: RetryQueueDurableRowObservation,
+    candidate: PersistedRetryQueueItem | RetryQueueItem,
+  ): boolean {
+    if (!candidate || typeof candidate !== 'object'
+      || candidate.id !== observed.queueId
+      || observed.structuredFingerprint === null) {
+      return false;
+    }
+    const candidateFingerprint = buildStructuredMutationFingerprint(candidate as RetryQueueItem);
+    if (candidateFingerprint === null || candidateFingerprint !== observed.structuredFingerprint) {
+      return false;
+    }
+    return this.durableOperationMatchesItem(observed.operationId, candidate);
+  }
+
+  private describeDurableOperationId(
+    observed: RetryQueueDurableOperationIdObservation,
+  ): string {
+    return observed.presence === 'value' && observed.value !== null ? observed.value : '';
   }
 
   private rememberLocalStorageObservedPreimage(items: RetryQueueItem[]): void {
@@ -1023,7 +1810,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       allowCurrentDurableSupersession?: boolean;
       applyLocallyRemoved?: boolean;
       expectedPredecessorPayloads?: ReadonlyMap<string, string | null>;
-      expectedPredecessorOperations?: ReadonlyMap<string, string>;
+      expectedPredecessorOperations?: ReadonlyMap<string, RetryQueueDurableOperationExpectation>;
     } = {},
   ): RetryQueueItem[] {
     const applyLocallyRemoved = options.applyLocallyRemoved !== false;
@@ -1087,6 +1874,10 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       this.logger.warn('RetryQueue unresolved IDB fallback 恢复后提升失败，保留 localStorage proof', { ownerUserId: recoveryPlan.snapshot.proof.ownerUserId, itemCount: recoveryPlan.snapshot.proof.itemCount });
       return;
     }
+    this.rememberDurableOperations(
+      saveCapture.committedItems ?? [],
+      this.getPersistedItems(),
+    );
     await this.clearIdbFallbackProofAfterReadback(
       db,
       recoveryPlan.snapshot,
@@ -1383,31 +2174,40 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     db: IDBDatabase,
     capture: RetryQueueIdbSaveCapture,
     pendingRemovalIds?: ReadonlySet<string>,
+    pendingRemovalTokens?: ReadonlyMap<string, number>,
+    pendingOwnerUserId: string = this.getCurrentOwnerUserId(),
   ): Promise<boolean> {
-    if (!pendingRemovalIds || pendingRemovalIds.size === 0) return true;
+    const pendingRemovalCount = (pendingRemovalIds?.size ?? 0)
+      + (pendingRemovalTokens?.size ?? 0);
+    if (pendingRemovalCount === 0) return true;
     if (!capture.persistedDigest) {
       this.logger.error('RetryQueue IDB 移除写入后缺少持久化摘要，无法完成回读确认', {
-        pendingRemovalCount: pendingRemovalIds.size,
+        pendingRemovalCount,
       });
       return false;
     }
     const reloadedItems = await this.loadFromIdb(db);
     if (reloadedItems === null) {
       this.logger.error('RetryQueue IDB 移除写入后回读失败', {
-        pendingRemovalCount: pendingRemovalIds.size,
+        pendingRemovalCount,
       });
       return false;
     }
     if (this.computeRetryQueueItemDigest(reloadedItems) !== capture.persistedDigest) {
       this.logger.error('RetryQueue IDB 移除写入后回读摘要不一致', {
-        pendingRemovalCount: pendingRemovalIds.size,
+        pendingRemovalCount,
         readbackCount: reloadedItems.length,
       });
       return false;
     }
-    if (this.hasRetainedPendingOwnerRemoval(reloadedItems, pendingRemovalIds)) {
-      this.logger.error('RetryQueue IDB 回读仍包含当前 owner 的待移除项', {
-        pendingRemovalCount: pendingRemovalIds.size,
+    if (this.hasRetainedPendingRemoval(
+      reloadedItems,
+      pendingRemovalIds,
+      pendingRemovalTokens,
+      pendingOwnerUserId,
+    )) {
+      this.logger.error('RetryQueue IDB 回读仍包含待移除项', {
+        pendingRemovalCount,
       });
       return false;
     }
@@ -1416,18 +2216,80 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
 
   private verifyLocalStorageRemovalReadback(
     pendingRemovalIds?: ReadonlySet<string>,
+    pendingRemovalTokens?: ReadonlyMap<string, number>,
+    options: { requireEnvelope?: boolean; pendingOwnerUserId?: string } = {},
   ): boolean {
-    if (!pendingRemovalIds || pendingRemovalIds.size === 0 || typeof localStorage === 'undefined') {
-      return true;
+    const pendingRemovalCount = (pendingRemovalIds?.size ?? 0)
+      + (pendingRemovalTokens?.size ?? 0);
+    if (pendingRemovalCount === 0) return true;
+    if (typeof localStorage === 'undefined') {
+      return options.requireEnvelope !== true;
     }
     const envelope = this.readLocalStorageEnvelope({ logErrors: false });
-    if (!envelope) return true;
-    if (!this.hasRetainedPendingOwnerRemoval(envelope.items, pendingRemovalIds)) return true;
-    this.logger.error('RetryQueue localStorage 写后回读仍包含当前 owner 的待移除项', {
-      pendingRemovalCount: pendingRemovalIds.size,
-      readbackCount: envelope.items.length,
-    });
-    return false;
+    if (!envelope) {
+      return options.requireEnvelope !== true;
+    }
+    const pendingOwnerUserId = options.pendingOwnerUserId ?? this.getCurrentOwnerUserId();
+    if (this.hasRetainedPendingRemoval(
+      envelope.items,
+      pendingRemovalIds,
+      pendingRemovalTokens,
+      pendingOwnerUserId,
+    )) {
+      this.logger.error('RetryQueue localStorage 写后回读仍包含待移除项', {
+        pendingRemovalCount,
+        readbackCount: envelope.items.length,
+      });
+      return false;
+    }
+    return true;
+  }
+
+  private collectPendingLocalRemovalTokens(
+    pendingRemovalTokens: ReadonlyMap<string, number> | undefined,
+    pendingOwnerUserId: string,
+  ): RetryQueuePendingLocalRemovalToken[] {
+    if (!pendingRemovalTokens || pendingRemovalTokens.size === 0) return [];
+    const tokens: RetryQueuePendingLocalRemovalToken[] = [];
+    for (const [key, generation] of pendingRemovalTokens) {
+      const separatorIndex = key.indexOf('\u0000');
+      const ownerUserId = separatorIndex >= 0
+        ? key.slice(0, separatorIndex)
+        : pendingOwnerUserId;
+      const queueId = separatorIndex >= 0
+        ? key.slice(separatorIndex + 1)
+        : key;
+      if (!ownerUserId || !queueId) continue;
+      tokens.push({ key, ownerUserId, queueId, generation });
+    }
+    return tokens;
+  }
+
+  private hasRetainedPendingRemoval(
+    items: ReadonlyArray<PersistedRetryQueueItem | RetryQueueItem>,
+    pendingRemovalIds: ReadonlySet<string> | undefined,
+    pendingRemovalTokens: ReadonlyMap<string, number> | undefined,
+    pendingOwnerUserId: string,
+  ): boolean {
+    const tokens = this.collectPendingLocalRemovalTokens(pendingRemovalTokens, pendingOwnerUserId);
+    return items.some(item => this.isPendingOwnerRemovalItem(item, pendingRemovalIds, pendingOwnerUserId)
+      || tokens.some(token => this.pendingRemovalTokenMatchesItem(token, item)));
+  }
+
+  private pendingRemovalTokenMatchesItem(
+    token: RetryQueuePendingLocalRemovalToken,
+    item: PersistedRetryQueueItem | RetryQueueItem,
+  ): boolean {
+    if (!item || typeof item !== 'object' || item.id !== token.queueId) return false;
+    const candidate = item as RetryQueueItem;
+    if (this.resolveItemOwnerUserId(candidate) !== token.ownerUserId) return false;
+    return this.isRetryQueueItemLocallyRemoved(candidate);
+  }
+
+  private clearConfirmedCapturedPendingRemovals(
+    pendingRemovalTokens: ReadonlyMap<string, number>,
+  ): boolean {
+    return this.settleConfirmedLocalRemovalTokens(pendingRemovalTokens);
   }
 
   private hasRetainedPendingOwnerRemoval(
@@ -1440,15 +2302,13 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
   private isPendingOwnerRemovalItem(
     item: PersistedRetryQueueItem | RetryQueueItem,
     pendingRemovalIds?: ReadonlySet<string>,
+    pendingOwnerUserId: string = this.getCurrentOwnerUserId(),
   ): boolean {
     if (!pendingRemovalIds || pendingRemovalIds.size === 0 || !pendingRemovalIds.has(item.id)) {
       return false;
     }
     const candidate = item as RetryQueueItem;
-    if (typeof candidate.sourceUserId !== 'string'
-      || candidate.sourceUserId.length === 0
-      || candidate.sourceUserId !== this.getCurrentOwnerUserId()
-      || this.isRetryQueueItemBlocked(candidate)) {
+    if (this.resolveItemOwnerUserId(candidate) !== pendingOwnerUserId) {
       return false;
     }
     // `pendingRemovalIds` is also used for affected-row write fences (for example

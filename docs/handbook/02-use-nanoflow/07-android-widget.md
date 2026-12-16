@@ -200,13 +200,15 @@ NanoFlow 当前只保留 Android 手机端小组件路径。它适合在桌面�
 | 账号隔离 | 用两个测试账号按 A→B→A 切换 | B 期间不显示 A 摘要；旧请求不提交给 B；回到 A 能恢复或明确重绑 |
 | 手势返回 | 在回跳卡片出现后点「返回小组件」，再观察宿主回调 | 派发后请求没有被提前清掉；刷新后卡片仍能重新出现 |
 | 刷新恢复 | 回跳卡片出现后刷新页面（票据仍在 5 分钟内） | 卡片重新出现；服务端重兑返回同一结果，没有产生第二次业务效果 |
-| 日志证据 | 一次点击后同时收集 Android 遥测与 Web 警告 | 能对上 nonce、launch、callback received/rejected(reason) 和服务端 receipt |
+| 日志证据 | 一次点击后同时收集 Android 遥测、Edge 计时与 Web 警告 | 能按时间对上本次 launch、callback phase/received/accepted/rejected(reason)、票据阶段耗时和服务端 receipt；日志不要求也不应输出原始 nonce、ticket 或 token |
 
 只有一台设备时，“手机实机布局”和“跨设备延迟”不能由平板结果代替，应记为未验证。测试结束后恢复网络、旋转和字体设置，只删除本轮新建的组件。
 
 本轮回跳请求保留与重兑续接只有单元测试覆盖，**尚未在物理手机上完成实机验收**；上面的手势返回、刷新恢复和日志证据仍需按测试机流程逐项读回。
 
-Android 侧可核对的遥测事件包括 `widget_bootstrap_nonce_issued`、`widget_twa_launch_started`、`widget_twa_launch_prepare_failed`、`widget_bootstrap_callback_received`、`widget_bootstrap_callback_rejected`（带 `reason`）和 `widget_bootstrap_callback_accepted`。Web 侧对应警告包括「改为等待用户显式回跳」「回跳失败，保留请求等待重试」和「bootstrap 失败」。服务端应能用该 nonce 对应的 `widget_bootstrap_receipts` 行确认 owner-context 是否真正重兑；没有 receipt 时不能把问题归到 finalize。
+Android 侧可核对的遥测事件包括 `widget_bootstrap_nonce_issued`、`widget_twa_launch_started`、`widget_twa_launch_prepare_failed`、`widget_bootstrap_callback_received`、`widget_bootstrap_callback_rejected`（带固定 `reason`）、`widget_bootstrap_callback_accepted` 和 `widget_refresh_succeeded`。回调事件带固定 `phase`（`owner-context`、`register`、`legacy` 或 `unknown`）；owner-context 也明确记录 received/accepted/rejected，不再只靠下一阶段推断。`widget_refresh_succeeded` 只表示本轮渲染已提交，同时记录 `bindingState`（如 `unbound`、`expired`、`recovery-required`、`bound`）和受限格式的 `summaryCode`；它不能单独作为绑定 ACTIVE 证据。
+
+Edge 票据 issue 记录 `widget_ticket_issue_timing`，只包含阶段、结果、受限毫秒耗时（limits、IP/device 限额、device lookup、seal、总耗时），不输出设备/实例/用户 ID、ticket 值或 token。limits 只合并同一时刻正在进行的读取，不缓存已完成配置，避免配置回退后短暂放宽限额。Web 侧对应警告包括「改为等待用户显式回跳」「回跳失败，保留请求等待重试」和「bootstrap 失败」。服务端应能用该次请求对应的 `widget_bootstrap_receipts` 行确认 owner-context 是否真正重兑；没有 receipt 时不能把问题归到 finalize。
 
 ## 隐私和本地缓存
 

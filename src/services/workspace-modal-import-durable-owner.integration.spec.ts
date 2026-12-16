@@ -285,6 +285,12 @@ describe.skipIf(!supportsAngularTestBed)('workspace modal import durable owner i
         { provide: LocalBackupUIService, useValue: {
           setProjectsProvider: vi.fn(), handleDownloadDataSafetyPackage: vi.fn(), loadRestorePreviewFromFile: vi.fn(), confirmRestore: vi.fn(),
           isExportingDataSafetyPackage: vi.fn(() => false), isExportingDeviceLocalOriginal: vi.fn(() => false), isRestoringFromBackup: vi.fn(() => false), restoreBackupFiles: vi.fn(() => []),
+          isExportingRetryQueueHold: vi.fn(() => false), isRetryQueueHoldBusy: vi.fn(() => false),
+          retryQueueHoldStep: vi.fn(() => 'idle'), retryQueueHoldPreview: vi.fn(() => null), retryQueueHoldResult: vi.fn(() => ''),
+          retryQueueHoldError: vi.fn(() => ''), retryQueueHoldNotice: vi.fn(() => ''), retryQueueHoldSaved: vi.fn(() => null),
+          handleExportRetryQueueHoldBundle: vi.fn(), handleDownloadRetryQueueHoldBundle: vi.fn(), exportSavedRetryQueueHoldRecord: vi.fn(),
+          loadRetryQueueHoldPreviewFromFile: vi.fn(), confirmRetryQueueHoldRestore: vi.fn(), cancelRetryQueueHold: vi.fn(),
+          toggleRetryQueueHoldSavedList: vi.fn(), loadMoreRetryQueueHoldSaved: vi.fn(), closeRetryQueueHoldSavedList: vi.fn(),
           restoreError: vi.fn(() => ''), restorePreview: vi.fn(() => null), restoreResultMsg: vi.fn(() => ''), restoreSelectedIndex: vi.fn(() => -1), restoreStep: vi.fn(() => 'idle'),
           queueEscapeEvidence: signal(null), queueEscapePreview: signal(null), downloadQueueEscapeEvidence: vi.fn(),
         } },
@@ -298,6 +304,12 @@ describe.skipIf(!supportsAngularTestBed)('workspace modal import durable owner i
       .overrideProvider(LocalBackupUIService, { useValue: {
         setProjectsProvider: vi.fn(), handleDownloadDataSafetyPackage: vi.fn(), loadRestorePreviewFromFile: vi.fn(), confirmRestore: vi.fn(),
         isExportingDataSafetyPackage: vi.fn(() => false), isExportingDeviceLocalOriginal: vi.fn(() => false), isRestoringFromBackup: vi.fn(() => false), restoreBackupFiles: vi.fn(() => []),
+          isExportingRetryQueueHold: vi.fn(() => false), isRetryQueueHoldBusy: vi.fn(() => false),
+          retryQueueHoldStep: vi.fn(() => 'idle'), retryQueueHoldPreview: vi.fn(() => null), retryQueueHoldResult: vi.fn(() => ''),
+          retryQueueHoldError: vi.fn(() => ''), retryQueueHoldNotice: vi.fn(() => ''), retryQueueHoldSaved: vi.fn(() => null),
+          handleExportRetryQueueHoldBundle: vi.fn(), handleDownloadRetryQueueHoldBundle: vi.fn(), exportSavedRetryQueueHoldRecord: vi.fn(),
+          loadRetryQueueHoldPreviewFromFile: vi.fn(), confirmRetryQueueHoldRestore: vi.fn(), cancelRetryQueueHold: vi.fn(),
+          toggleRetryQueueHoldSavedList: vi.fn(), loadMoreRetryQueueHoldSaved: vi.fn(), closeRetryQueueHoldSavedList: vi.fn(),
         restoreError: vi.fn(() => ''), restorePreview: vi.fn(() => null), restoreResultMsg: vi.fn(() => ''), restoreSelectedIndex: vi.fn(() => -1), restoreStep: vi.fn(() => 'idle'),
         queueEscapeEvidence: signal(null), queueEscapePreview: signal(null), downloadQueueEscapeEvidence: vi.fn(),
       } })

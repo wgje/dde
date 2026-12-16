@@ -21,8 +21,14 @@ export interface RetryQueueUnprovableQuarantineOptions {
   ): boolean;
   quarantineLegacyRetryItem(item: RetryQueueItem, reason: string, notify: boolean): boolean;
   blockQueueItemFromExecution(item: RetryQueueItem): void;
-  removeRetryQueueRowsByReference(rows: readonly RetryQueueItem[]): void;
-  clearLocallyRemovedRetryItemIds(ids: Set<string>, ownerUserId?: string): void;
+  removeRetryQueueRowsByReference(
+    rows: readonly RetryQueueItem[],
+  ): ReadonlyMap<string, number> | void;
+  clearLocallyRemovedRetryItemIds(
+    ids: Set<string>,
+    ownerUserId?: string,
+    capturedPendingTokens?: ReadonlyMap<string, number>,
+  ): void;
   runQueueMutation<T>(mutation: () => Promise<T>): Promise<T>;
   persistNow(pendingRemovalIds?: ReadonlySet<string>): Promise<boolean>;
   saveToStorage(): void;
@@ -86,7 +92,9 @@ export class RetryQueueUnprovableQuarantineController {
       const visibleBefore = [...this.options.getVisibleQueue()];
       const hiddenBefore = [...this.options.getHiddenQueue()];
       const removedIds = new Set(preimages.map(entry => entry.item.id));
-      this.options.removeRetryQueueRowsByReference(preimages.map(entry => entry.item));
+      const capturedPendingTokens = this.options.removeRetryQueueRowsByReference(
+        preimages.map(entry => entry.item),
+      ) || undefined;
       let persisted = false;
       try {
         persisted = await this.options.persistNow(removedIds);
@@ -102,15 +110,15 @@ export class RetryQueueUnprovableQuarantineController {
       if (!persisted) {
         if (sessionCurrent) {
           this.options.restoreQueueViews(visibleBefore, hiddenBefore);
-          this.options.clearLocallyRemovedRetryItemIds(removedIds);
+          this.clearRemovedIds(removedIds, undefined, capturedPendingTokens);
         } else {
-          this.options.clearLocallyRemovedRetryItemIds(removedIds, session.ownerUserId);
+          this.clearRemovedIds(removedIds, session.ownerUserId, capturedPendingTokens);
         }
         return 'break';
       }
       if (!sessionCurrent) return 'break';
 
-      this.options.clearLocallyRemovedRetryItemIds(removedIds);
+      this.clearRemovedIds(removedIds, undefined, capturedPendingTokens);
       runtime.hadTerminalRemoval = true;
       this.options.warn('重试项身份不可证明，已隔离并移出活动队列', {
         queueItemId: item.id,
@@ -122,6 +130,20 @@ export class RetryQueueUnprovableQuarantineController {
   }
 
   /** Keep every still-current row as non-executable evidence when archive is unconfirmed. */
+  private clearRemovedIds(
+    ids: Set<string>,
+    ownerUserId?: string,
+    capturedPendingTokens?: ReadonlyMap<string, number>,
+  ): void {
+    if (capturedPendingTokens && capturedPendingTokens.size > 0) {
+      this.options.clearLocallyRemovedRetryItemIds(ids, ownerUserId, capturedPendingTokens);
+    } else if (ownerUserId !== undefined) {
+      this.options.clearLocallyRemovedRetryItemIds(ids, ownerUserId);
+    } else {
+      this.options.clearLocallyRemovedRetryItemIds(ids);
+    }
+  }
+
   private blockUnconfirmedRows(
     session: RetryQueueOwnerSessionToken,
     item: RetryQueueItem,

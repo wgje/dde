@@ -285,12 +285,16 @@ export function registerConnectionSyncActionQueueReplaySpecs(
     }
   });
 
+  // main143 adds an entry fence/lease guard before captureSupersessionContext in commitReplay.
+  // Existing IDB-open and later checkpoints shift by one: 2=initial context, 3=IDB open,
+  // 4=pre-read, 7=post-persistNow, 8=readback open, 9=post-read.
   it.each([
-    ['after initial IDB open', 2, false],
-    ['after the authoritative pre-read', 3, false],
-    ['after the IDB commit', 6, true],
-    ['after the readback IDB open', 7, true],
-    ['after the authoritative post-read', 8, true],
+    ['after the initial replay context guard', 2, false],
+    ['after the initial IDB open', 3, false],
+    ['after the authoritative pre-read', 4, false],
+    ['after the IDB commit', 7, true],
+    ['after the readback IDB open', 8, true],
+    ['after the authoritative post-read', 9, true],
   ])('defers when the full replay fence drifts %s', async (_phase, failAtCheck, persisted) => {
     await deleteRetryQueueDatabase();
     const harness = await createRealRetryQueueHarness();
@@ -331,7 +335,7 @@ export function registerConnectionSyncActionQueueReplaySpecs(
 
   it.each([
     ['before the authoritative pre-read', 2, false],
-    ['after the IDB commit', 6, true],
+    ['after the IDB commit', 7, true],
   ])('defers when the writer lease aborts %s', async (_phase, abortAtCheck, persisted) => {
     await deleteRetryQueueDatabase();
     const harness = await createRealRetryQueueHarness();

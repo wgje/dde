@@ -489,3 +489,21 @@ source_paths:
 这一行为空表示设备上没有这类记录，不需要任何清理。不要用清空队列、删除站点数据或重装应用来“处理”它。
 
 证据字段与不变量见 `docs/context7/contracts/legacy-retry-device-evidence.md`。
+
+## 多个标签页与本地删除的确认
+
+同一账号在多个标签页使用时，一个标签页已确认删除的重试操作，不应被另一个标签页的旧内存快照写回。候选版本会在 IndexedDB 写入事务中检查该写入者曾读取的原操作；原操作已消失而旧标签页仍要保存它时，暂停这次保存并保留内存中的原件。真正的新操作使用自己的操作身份，不与旧快照混作一次重试。
+
+存储空间不足时，界面上的本地移除与持久化删除是两个阶段。删除尚未确认时，压力恢复不能裁掉备份镜像或显示已恢复；失败后保留待确认凭据。同一记录再次发生删除时，旧保存结果不能结算后一次删除；即使后一次删除已经确认，迟到的旧清理也不能移除它的保护记录。已确认的删除保护记录可以继续保留，但不应阻止以后正常恢复存储写入。
+
+遇到保存暂停，先从当前标签页导出原始证据，再核对其他标签页与最近操作；不要清除站点数据来解除提示。这些是正在验证的候选行为，实际使用仍以对应版本部署和设备验收为准。
+
+
+### 删除保护 fence 的按需 settled 查询、导出与恢复
+
+候选版本的 RetryQueue 删除保护不再只驻留内存：对可信描述符可证明的记录，会先用固定长度 SHA-256 身份摘要写入 per-generation pending fence，并在队列/镜像回读确认后写入不可变 settled fence。每条记录绑定原 owner、queue id、原始 `operationId` 的存在形态/值、载荷证明、generation 与记录时间；不保存完整任务正文。pending 键按 generation 与记录时间区分；settled 键只由精确 identity digest 决定，仅写一次，永不由 generation cleanup 覆盖或删除。启动时不全量装载历史 settled；只对当前加载、持久化或删除的实际候选计算 digest，并同步按 exact settled key 查询，内存只保留当前 pending 与当前队列/会话相关记录。
+
+- 若描述符不可证明、摘要计算失败、exact settled 查询损坏、fence 写入/结算失败或真实存储配额不足，操作 fail-closed：保留原队列/镜像与既有 fence，不显示已确认删除，也不清掉原记录。多记录写入中途失败或配额失败可能留下 pending 证据，使下次加载按未确认处理；此时先导出原始证据再排查，不要直接清站点数据。settled 已确认后，只允许清理对应的精确 pending 键；清理失败时保留 pending 证据即可，不得删除 settled。
+- 持久化键前缀为 `nanoflow.retry-queue.removal-fences.v1.`；每键保存带 `schemaVersion` 的单条记录。旧版单键 `nanoflow.retry-queue.removal-fences.v1` 只读兼容，不重写。严格导出仅在显式导出流程中按 owner 扫描逐键 journal，保留原始 `storageKey`、`raw`、owner 与 source；恢复必须先逐条验证键↔记录↔owner，再直接 write-once 持久保留，不进入重试队列，也不能盲合并或清除 foreign fence。
+- 容量快照按 unique `(owner, queue id, digest)` 观察，2,048 只是显式快照/告警阈值；跨过阈值不会拒绝删除、不会进入容量压力，也不构成终身封顶。pending 与 settled 都不做 TTL/LRU/自动 GC。真实存储配额失败仍走既有 pressure fail-closed 路径并保留原队列；不要通过手删键、清站点数据或改 owner 绕过。
+- 这些行为由本地公共测试覆盖，尚未完成目标环境部署与实机验收，不能把本地绿灯当作生产证明。

@@ -302,6 +302,47 @@ describe('RetryQueue dual-source hold bundle', () => {
     expect(decoded.sources.indexedDbRows[0]).toEqual(row);
   });
 
+  it('round-trips Map and Set values through the bounded tagged codec', async () => {
+    const row = {
+      ...sharedItem(),
+      raw: new Map<unknown, unknown>([
+        ['nested', new Set([1, new Map([['inner', { value: undefined }]])])],
+      ]),
+    };
+    const bundle = await buildRetryQueueDualSourceHoldBundle({
+      ownerUserId: OWNER,
+      snapshot: {
+        schemaVersion: 1,
+        indexedDb: { status: 'captured', rows: [row] },
+        localStorage: { status: 'missing', rawValue: null },
+      },
+      clientId: CLIENT_ID,
+      capturedAt: CAPTURED_AT,
+    });
+
+    const decoded = await decodeRetryQueueDualSourceHoldBundle(bundle);
+    expect(decoded.sources.indexedDbRows[0]).toEqual(row);
+  });
+
+  it('rejects shared references through the tagged codec instead of guessing', async () => {
+    const shared = { value: 'shared' };
+    const row = {
+      ...sharedItem(),
+      left: shared,
+      right: shared,
+    };
+    await expect(buildRetryQueueDualSourceHoldBundle({
+      ownerUserId: OWNER,
+      snapshot: {
+        schemaVersion: 1,
+        indexedDb: { status: 'captured', rows: [row] },
+        localStorage: { status: 'missing', rawValue: null },
+      },
+      clientId: CLIENT_ID,
+      capturedAt: CAPTURED_AT,
+    })).rejects.toMatchObject({ code: 'unsupported-source-value' });
+  });
+
   it('counts BigInt decimal bytes against the bounded string budget', async () => {
     const sharedBigInt = BigInt('9'.repeat(900));
     const row = {

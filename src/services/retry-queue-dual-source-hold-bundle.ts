@@ -6,11 +6,19 @@ import {
   RETRY_QUEUE_DUAL_SOURCE_RAW_SNAPSHOT_SCHEMA_VERSION,
   type RetryQueueDualSourceRawSnapshot,
 } from './data-safety-indexeddb-retry-queue-local-state';
-import { resolveRetryQueueRowOwner } from './retry-queue-raw-evidence';
+import { resolveRetryQueueRowOwner } from './retry-queue-row-owner.helper';
 
 export const RETRY_QUEUE_DUAL_SOURCE_HOLD_BUNDLE_SCHEMA_VERSION = 1 as const;
 export const RETRY_QUEUE_DUAL_SOURCE_HOLD_BUNDLE_KIND = 'retry-queue-dual-source-hold' as const;
 export const RETRY_QUEUE_DUAL_SOURCE_HOLD_BUNDLE_MAX_TEXT_BYTES = 24 * 1024 * 1024;
+export const RETRY_QUEUE_STRUCTURED_RAW_ENCODING = 'lossless-tagged-json-v1' as const;
+
+export interface RetryQueueStructuredRawRowsEncoding {
+  encoding: typeof RETRY_QUEUE_STRUCTURED_RAW_ENCODING;
+  itemCount: number;
+  byteLength: number;
+  rawJson: string;
+}
 
 const MAX_ENCODED_SOURCE_BYTES = 8 * 1024 * 1024;
 const MAX_VALUE_NODES = 100_000;
@@ -285,9 +293,44 @@ function encodeRetryQueueValue(value: unknown, depth: number, budget: EncodeBudg
     const time = (value as Date).getTime();
     return ['date', Number.isFinite(time) ? time : null];
   }
+  if (value instanceof Map) {
+    budget.visited.add(value);
+    return encodeMapValue(value, depth, budget);
+  }
+  if (value instanceof Set) {
+    budget.visited.add(value);
+    return encodeSetValue(value, depth, budget);
+  }
   budget.visited.add(value);
   if (Array.isArray(value)) return encodeArrayValue(value, depth, budget);
   return encodeObjectValue(value, depth, budget);
+}
+
+function encodeMapValue(value: Map<unknown, unknown>, depth: number, budget: EncodeBudget): unknown {
+  if (Object.getOwnPropertySymbols(value).length > 0 || Object.getOwnPropertyNames(value).length > 0) {
+    rejectHold('unsupported-source-value');
+  }
+  if (value.size > MAX_ARRAY_LENGTH || value.size > MAX_VALUE_NODES) rejectHold('source-too-large');
+  const entries: unknown[] = [];
+  for (const [key, entryValue] of value) {
+    entries.push([
+      encodeRetryQueueValue(key, depth + 1, budget),
+      encodeRetryQueueValue(entryValue, depth + 1, budget),
+    ]);
+  }
+  return ['map', entries];
+}
+
+function encodeSetValue(value: Set<unknown>, depth: number, budget: EncodeBudget): unknown {
+  if (Object.getOwnPropertySymbols(value).length > 0 || Object.getOwnPropertyNames(value).length > 0) {
+    rejectHold('unsupported-source-value');
+  }
+  if (value.size > MAX_ARRAY_LENGTH || value.size > MAX_VALUE_NODES) rejectHold('source-too-large');
+  const entries: unknown[] = [];
+  for (const entryValue of value) {
+    entries.push(encodeRetryQueueValue(entryValue, depth + 1, budget));
+  }
+  return ['set', entries];
 }
 
 function encodeArrayValue(value: unknown[], depth: number, budget: EncodeBudget): unknown {
@@ -345,6 +388,19 @@ function encodeOwnerRows(rows: unknown[]): { rawJson: string; byteLength: number
   return { rawJson, byteLength };
 }
 
+export function encodeRetryQueueStructuredRawRows(
+  rows: unknown[],
+): RetryQueueStructuredRawRowsEncoding {
+  if (!Array.isArray(rows)) rejectHold('unsupported-source-value');
+  const encoded = encodeOwnerRows(rows);
+  return {
+    encoding: RETRY_QUEUE_STRUCTURED_RAW_ENCODING,
+    itemCount: rows.length,
+    byteLength: encoded.byteLength,
+    rawJson: encoded.rawJson,
+  };
+}
+
 function decodeOwnerRows(rawJson: string): unknown[] {
   if (boundedRetryQueueDualSourceUtf8ByteLength(rawJson, MAX_ENCODED_SOURCE_BYTES) === null) {
     rejectHold('decode-budget-exceeded');
@@ -360,6 +416,11 @@ function decodeOwnerRows(rawJson: string): unknown[] {
   return parsed.map(node => decodeRetryQueueValue(node, 0, budget));
 }
 
+export function decodeRetryQueueStructuredRawRows(rawJson: string): unknown[] {
+  if (typeof rawJson !== 'string') rejectHold('invalid-bundle');
+  return decodeOwnerRows(rawJson);
+}
+
 function decodeRetryQueueValue(value: unknown, depth: number, budget: DecodeBudget): unknown {
   if (depth > MAX_VALUE_DEPTH) rejectHold('decode-budget-exceeded');
   budget.nodes += 1;
@@ -370,6 +431,8 @@ function decodeRetryQueueValue(value: unknown, depth: number, budget: DecodeBudg
   const tag = value[0];
   if (tag === 'object') return decodeObjectValue(value, depth, budget);
   if (tag === 'array') return decodeArrayValue(value, depth, budget);
+  if (tag === 'map') return decodeMapValue(value, depth, budget);
+  if (tag === 'set') return decodeSetValue(value, depth, budget);
   return decodeScalarValue(tag, value, budget);
 }
 
@@ -437,6 +500,29 @@ function decodeArrayValue(value: unknown[], depth: number, budget: DecodeBudget)
     const item = value[1][index];
     if (Array.isArray(item) && item.length === 1 && item[0] === 'hole') continue;
     result[index] = decodeRetryQueueValue(item, depth + 1, budget);
+  }
+  return result;
+}
+
+function decodeMapValue(value: unknown[], depth: number, budget: DecodeBudget): Map<unknown, unknown> {
+  if (value.length !== 2 || !Array.isArray(value[1])) rejectHold('invalid-bundle');
+  if (value[1].length > MAX_VALUE_NODES) rejectHold('decode-budget-exceeded');
+  const result = new Map<unknown, unknown>();
+  for (const entry of value[1]) {
+    if (!Array.isArray(entry) || entry.length !== 2) rejectHold('invalid-bundle');
+    const key = decodeRetryQueueValue(entry[0], depth + 1, budget);
+    const entryValue = decodeRetryQueueValue(entry[1], depth + 1, budget);
+    result.set(key, entryValue);
+  }
+  return result;
+}
+
+function decodeSetValue(value: unknown[], depth: number, budget: DecodeBudget): Set<unknown> {
+  if (value.length !== 2 || !Array.isArray(value[1])) rejectHold('invalid-bundle');
+  if (value[1].length > MAX_VALUE_NODES) rejectHold('decode-budget-exceeded');
+  const result = new Set<unknown>();
+  for (const entry of value[1]) {
+    result.add(decodeRetryQueueValue(entry, depth + 1, budget));
   }
   return result;
 }
@@ -589,6 +675,11 @@ async function sha256Text(domain: string, text: string): Promise<string> {
   } catch {
     rejectHold('digest-unavailable');
   }
+}
+
+export async function digestRetryQueueStructuredRawRows(rawJson: string): Promise<string> {
+  if (typeof rawJson !== 'string') rejectHold('invalid-bundle');
+  return sha256Text('nanoflow-retry-queue-structured-memory-source-v1', rawJson);
 }
 
 function digestSourceRaw(source: 'indexedDb' | 'localStorage', rawJson: string): Promise<string> {

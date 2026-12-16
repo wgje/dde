@@ -3,10 +3,18 @@ import { describe, expect, it } from 'vitest';
 import {
   areStrictRefreshIdentitiesEqual,
   buildMutationFingerprint,
+  buildRetryQueueRemovalFenceStorageKey,
   buildRefreshFingerprint,
+  createRetryQueueLocalRemovalIdentityDigest,
+  getRetryQueueRemovalFenceStorageKeyPrefix,
+  parseRetryQueueRemovalFenceLedger,
+  parseRetryQueueRemovalFenceStorageEntry,
+  serializeRetryQueueRemovalFenceLedger,
   buildStrictJsonMirrorSignature,
   buildStructuredMutationFingerprint,
+  inspectRetryQueueValueDescriptors,
   isRetryQueuePayloadJsonProvable,
+  minifyItem,
 } from './retry-queue-fingerprint';
 import type { RetryQueueItem } from './retry-queue.types';
 
@@ -327,5 +335,279 @@ describe('retry-queue-fingerprint', () => {
     expect(direct).not.toBeNull();
     const mirrored = JSON.parse(JSON.stringify(item)) as RetryQueueItem;
     expect(buildMutationFingerprint(mirrored)).toBe(direct);
+  });
+
+  it('only strips displayId from plain task payloads and preserves structured-clone originals', () => {
+    const base = {
+      id: 'queue-item-minify',
+      type: 'task',
+      operation: 'upsert',
+      data: { id: 'task-1', title: 'plain', displayId: 'task-display' },
+      retryCount: 0,
+      createdAt: 1,
+      sourceUserId: 'owner-a',
+      operationId: '11111111-1111-4111-8111-111111111111',
+    } as RetryQueueItem;
+
+    const minified = minifyItem(base);
+    expect(minified).not.toBe(base);
+    expect(minified.data).toEqual({ id: 'task-1', title: 'plain' });
+
+    const nestedMap = new Map([['priority', 'high']]);
+    const nestedMinified = minifyItem({
+      ...base,
+      data: { id: 'task-1', metadata: nestedMap, displayId: 'nested-display' },
+    } as unknown as RetryQueueItem);
+    expect(nestedMinified.data).toEqual(expect.objectContaining({ id: 'task-1', metadata: nestedMap }));
+    expect(nestedMinified.data).not.toHaveProperty('displayId');
+    expect((nestedMinified.data as unknown as { metadata: Map<string, string> }).metadata).toBe(nestedMap);
+
+    const structuredPayloads = [
+      new Map([['probe', 'old']]),
+      new Set(['old']),
+      new Date(0),
+      ['old'],
+    ];
+    for (const payload of structuredPayloads) {
+      const item = { ...base, data: payload } as unknown as RetryQueueItem;
+      expect(inspectRetryQueueValueDescriptors(item)).toMatchObject({ ok: true });
+      expect(buildStructuredMutationFingerprint(item)).not.toBeNull();
+      const result = minifyItem(item);
+      expect(result).toBe(item);
+      expect(result.data).toBe(payload);
+    }
+
+    const nonTask = {
+      ...base,
+      type: 'project',
+      data: { id: 'project-1', displayId: 'keep' },
+    } as unknown as RetryQueueItem;
+    expect(minifyItem(nonTask)).toBe(nonTask);
+  });
+
+  it('rejects accessor, non-enumerable, and symbol descriptors without invoking getters', () => {
+    const base = {
+      id: 'queue-item-descriptor-proof',
+      type: 'task',
+      operation: 'upsert',
+      data: {
+        id: 'task-descriptor-proof',
+        title: 'descriptor proof',
+        content: 'original content',
+        displayId: 'descriptor-display',
+      },
+      retryCount: 0,
+      createdAt: 1,
+      sourceUserId: 'owner-a',
+      operationId: '11111111-1111-4111-8111-111111111111',
+    } as unknown as RetryQueueItem;
+
+    let getterReads = 0;
+    const accessorData = { ...(base.data as unknown as Record<string, unknown>) };
+    Object.defineProperty(accessorData, 'content', {
+      enumerable: true,
+      configurable: true,
+      get() {
+        getterReads += 1;
+        return 'getter content';
+      },
+    });
+    const accessorItem = { ...base, data: accessorData } as unknown as RetryQueueItem;
+
+    expect(inspectRetryQueueValueDescriptors(accessorItem)).toMatchObject({
+      ok: false,
+      reason: 'accessor',
+    });
+    expect(isRetryQueuePayloadJsonProvable(accessorItem)).toBe(false);
+    expect(buildMutationFingerprint(accessorItem)).toBeNull();
+    expect(buildStructuredMutationFingerprint(accessorItem)).toBeNull();
+    expect(minifyItem(accessorItem)).toBe(accessorItem);
+    expect(getterReads).toBe(0);
+
+    const nonEnumerableData = { ...(base.data as unknown as Record<string, unknown>) };
+    Object.defineProperty(nonEnumerableData, 'hiddenEvidence', {
+      value: 'must not disappear',
+      enumerable: false,
+      configurable: true,
+    });
+    const nonEnumerableItem = { ...base, data: nonEnumerableData } as unknown as RetryQueueItem;
+    expect(inspectRetryQueueValueDescriptors(nonEnumerableItem)).toMatchObject({
+      ok: false,
+      reason: 'non-enumerable',
+    });
+    expect(buildMutationFingerprint(nonEnumerableItem)).toBeNull();
+    expect(buildStructuredMutationFingerprint(nonEnumerableItem)).toBeNull();
+    expect(minifyItem(nonEnumerableItem)).toBe(nonEnumerableItem);
+
+    let symbolGetterReads = 0;
+    const symbolData = { ...(base.data as unknown as Record<string, unknown>) };
+    Object.defineProperty(symbolData, Symbol('raw-symbol-evidence'), {
+      enumerable: true,
+      configurable: true,
+      get() {
+        symbolGetterReads += 1;
+        return 'symbol getter';
+      },
+    });
+    const symbolItem = { ...base, data: symbolData } as unknown as RetryQueueItem;
+    expect(inspectRetryQueueValueDescriptors(symbolItem)).toMatchObject({
+      ok: false,
+      reason: 'symbol-key',
+    });
+    expect(buildMutationFingerprint(symbolItem)).toBeNull();
+    expect(buildStructuredMutationFingerprint(symbolItem)).toBeNull();
+    expect(minifyItem(symbolItem)).toBe(symbolItem);
+    expect(symbolGetterReads).toBe(0);
+  });
+
+  it('bounds descriptor graph traversal without reading values', () => {
+    const deep: Record<string, unknown> = { id: 'task-deep' };
+    let cursor = deep;
+    for (let index = 0; index < 5; index += 1) {
+      const next: Record<string, unknown> = {};
+      cursor['nested'] = next;
+      cursor = next;
+    }
+    expect(inspectRetryQueueValueDescriptors(deep, { maxDepth: 2 })).toMatchObject({
+      ok: false,
+      reason: 'depth-limit',
+    });
+    expect(inspectRetryQueueValueDescriptors({ a: {}, b: {} }, { maxNodes: 2 })).toMatchObject({
+      ok: false,
+      reason: 'node-limit',
+    });
+  });
+
+  it('hashes the exact removal fence identity into a fixed-length ledger digest', () => {
+    const base = {
+      ownerUserId: 'owner-a',
+      queueId: 'queue-1',
+      operationIdPresence: 'value',
+      operationId: 'op-1',
+      proofKind: 'strict' as const,
+      proof: 'strict-proof',
+    };
+    const digest = createRetryQueueLocalRemovalIdentityDigest(base);
+    expect(digest).toMatch(/^[0-9a-f]{64}$/);
+    expect(createRetryQueueLocalRemovalIdentityDigest({ ...base })).toBe(digest);
+    expect(createRetryQueueLocalRemovalIdentityDigest({ ...base, ownerUserId: 'owner-b' })).not.toBe(digest);
+    expect(createRetryQueueLocalRemovalIdentityDigest({ ...base, operationIdPresence: 'absent', operationId: null })).not.toBe(digest);
+    expect(createRetryQueueLocalRemovalIdentityDigest({ ...base, proofKind: 'structured' })).not.toBe(digest);
+    expect(createRetryQueueLocalRemovalIdentityDigest({ ...base, proof: 'strict-proof-changed' })).not.toBe(digest);
+
+    const serialized = serializeRetryQueueRemovalFenceLedger([{
+      schemaVersion: 1,
+      ownerUserId: 'owner-a',
+      queueId: 'queue-1',
+      digest,
+      generation: 7,
+      state: 'settled',
+      recordedAt: 123,
+    }]);
+    expect(parseRetryQueueRemovalFenceLedger(serialized)).toEqual({
+      status: 'parsed',
+      records: [{
+        schemaVersion: 1,
+        ownerUserId: 'owner-a',
+        queueId: 'queue-1',
+        digest,
+        generation: 7,
+        state: 'settled',
+        recordedAt: 123,
+      }],
+    });
+    expect(parseRetryQueueRemovalFenceLedger('{bad')).toEqual({ status: 'malformed', records: [] });
+    expect(parseRetryQueueRemovalFenceLedger(JSON.stringify({
+      version: 1,
+      records: [{
+        ownerUserId: 'owner-a',
+        queueId: 'queue-1',
+        digest,
+        generation: 8,
+        state: 'pending',
+        recordedAt: 124,
+      }],
+    }))).toEqual({
+      status: 'parsed',
+      records: [{
+        schemaVersion: 1,
+        ownerUserId: 'owner-a',
+        queueId: 'queue-1',
+        digest,
+        generation: 8,
+        state: 'pending',
+        recordedAt: 124,
+      }],
+    });
+  });
+
+  it('uses stable settled digest keys and per-generation pending keys', () => {
+    const digest = 'a'.repeat(64);
+    const settledFirst = buildRetryQueueRemovalFenceStorageKey({
+      ownerUserId: 'owner-a',
+      queueId: 'queue-1',
+      digest,
+      state: 'settled',
+      generation: 1,
+      recordedAt: 100,
+    });
+    const settledLater = buildRetryQueueRemovalFenceStorageKey({
+      ownerUserId: 'owner-a',
+      queueId: 'queue-1',
+      digest,
+      state: 'settled',
+      generation: 99,
+      recordedAt: 999,
+    });
+    expect(settledFirst).toBe(settledLater);
+    expect(settledFirst.startsWith(getRetryQueueRemovalFenceStorageKeyPrefix('settled'))).toBe(true);
+
+    const pendingFirst = buildRetryQueueRemovalFenceStorageKey({
+      ownerUserId: 'owner-a',
+      queueId: 'queue-1',
+      digest,
+      state: 'pending',
+      generation: 1,
+      recordedAt: 100,
+    });
+    const pendingNextGeneration = buildRetryQueueRemovalFenceStorageKey({
+      ownerUserId: 'owner-a',
+      queueId: 'queue-1',
+      digest,
+      state: 'pending',
+      generation: 2,
+      recordedAt: 100,
+    });
+    const pendingNextTime = buildRetryQueueRemovalFenceStorageKey({
+      ownerUserId: 'owner-a',
+      queueId: 'queue-1',
+      digest,
+      state: 'pending',
+      generation: 1,
+      recordedAt: 101,
+    });
+    expect(new Set([pendingFirst, pendingNextGeneration, pendingNextTime]).size).toBe(3);
+    expect(pendingFirst.startsWith(getRetryQueueRemovalFenceStorageKeyPrefix('pending'))).toBe(true);
+
+    const raw = JSON.stringify({
+      schemaVersion: 1,
+      ownerUserId: 'owner-a',
+      queueId: 'queue-1',
+      digest,
+      generation: 1,
+      state: 'settled',
+      recordedAt: 100,
+    });
+    expect(parseRetryQueueRemovalFenceStorageEntry(settledFirst, raw)).toMatchObject({
+      status: 'parsed',
+      key: settledFirst,
+      raw,
+    });
+    expect(parseRetryQueueRemovalFenceStorageEntry(pendingFirst, raw)).toEqual({
+      status: 'malformed',
+      key: pendingFirst,
+      record: null,
+      raw,
+    });
   });
 });

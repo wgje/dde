@@ -5,20 +5,24 @@ import { Injector, signal } from '@angular/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AuthService } from './auth.service';
 import { DisasterBackupService } from './disaster-backup.service';
+import { createBackupPreferenceEvidenceIncompleteError } from './disaster-backup-preference-evidence';
 import { FullRecoveryDownloadService } from './full-recovery-download.service';
 import { LoggerService } from './logger.service';
 import { ProjectStateService } from './project-state.service';
 import { ToastService } from './toast.service';
 import { DisasterBackupLocalStateReader } from './disaster-backup-local-state.reader';
 import { DataSafetyAuditPersistence } from './data-safety-audit-persistence';
+import { RetryQueueService } from '../core-bridge';
 import {
   RETRY_QUEUE_EXPORT_DIVERGENCE_CODE,
   RETRY_QUEUE_FENCE_UNREADABLE_CODE,
   RETRY_QUEUE_FENCE_UNRESOLVED_CODE,
   RETRY_QUEUE_ITEM_INVALID_CODE,
+  RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE,
   RETRY_QUEUE_ROW_FATAL_CODE,
   createRetryQueueRawInspectError,
   readRetryQueueRawEvidence,
+  type RetryQueueRawInspectReason,
 } from './retry-queue-raw-evidence';
 
 vi.mock('./retry-queue-raw-evidence', async importOriginal => {
@@ -45,7 +49,11 @@ const OBJECT_URL_REVOKE_DELAY_MS = 1_000;
 const rawEvidenceRead = vi.mocked(readRetryQueueRawEvidence);
 let fence: string;
 let projectState: { getProjectsWithCurrentData: ReturnType<typeof vi.fn> };
-let backup: { buildLocalBlob: ReturnType<typeof vi.fn> };
+let backup: {
+  buildLocalBlob: ReturnType<typeof vi.fn>;
+  readRetryQueueRawEvidenceForFailure: ReturnType<typeof vi.fn>;
+  readRawExportEvidence: ReturnType<typeof vi.fn>;
+};
 let auth: {
   captureAuthIdentityFence: ReturnType<typeof vi.fn>;
   currentUserId: ReturnType<typeof signal<string | null>>;
@@ -65,6 +73,11 @@ function createService(): FullRecoveryDownloadService {
       blob: new Blob(['{}'], { type: 'application/json' }),
       deferredCloudUserState: false,
     })),
+    readRetryQueueRawEvidenceForFailure: vi.fn(async (
+      expected: { ownerUserId: string; authFence: string | null },
+      reason: RetryQueueRawInspectReason,
+    ) => rawEvidenceRead({ ownerUserId: expected.ownerUserId, reason })),
+    readRawExportEvidence: vi.fn(async () => rawExportReadFixture()),
   };
   currentUserId = signal<string | null>('user-1');
   auth = {
@@ -120,6 +133,57 @@ function rawEvidenceFixture() {
       },
     },
     coverage: { ownerScoped: true, bothSourcesRead: true },
+  };
+}
+
+function rawExportReadFixture() {
+  const now = '2026-12-16T00:00:00.000Z';
+  return {
+    source: { projects: [], tasks: [], connections: [], syncCursors: [], meta: null },
+    localState: {
+      offlineSnapshot: { localStorage: null, indexedDb: null, pendingWrites: [] },
+      projectCursors: [],
+      storeMeta: null,
+      consistency: 'UNVERIFIED' as const,
+      readWindow: {
+        startedAt: now,
+        finishedAt: now,
+        snapshotSource: 'none' as const,
+        cursorSource: 'none' as const,
+        note: 'preview raw export read',
+      },
+      coverage: {
+        localStorageSnapshot: false,
+        indexedDbSnapshot: false,
+        cursorStoreRead: false,
+        storeMeta: false,
+        pendingWrites: false,
+        cursors: { expectedProjectIds: [], foundProjectIds: [], missingProjectIds: [] },
+      },
+      userPreferences: {
+        schemaVersion: 1 as const,
+        source: 'browser-local-preferences' as const,
+        ownerUserId: 'user-1',
+        capturedAt: now,
+        fields: {
+          theme: {
+            storage: { storageKey: 'nanoflow.theme', readStatus: 'unreadable' as const, raw: null },
+            liveDomValue: null,
+          },
+          colorMode: {
+            storage: { storageKey: 'nanoflow.colorMode.local', readStatus: 'present' as const, raw: '  "dark"  ' },
+          },
+          autoResolveConflicts: {
+            storage: { storageKey: 'nanoflow.preference.user-1.autoResolveConflicts', readStatus: 'missing' as const, raw: null },
+            fallbackStorage: null,
+          },
+          focusPreferences: {
+            storage: { storageKey: 'focus_preferences', readStatus: 'missing' as const, raw: null },
+            liveMemory: null,
+          },
+        },
+      },
+    },
   };
 }
 
@@ -210,6 +274,58 @@ describe('FullRecoveryDownloadService', () => {
     });
   });
 
+  it('fails a required full recovery closed when no memory snapshot exists and still allows raw download', async () => {
+    vi.useRealTimers();
+    vi.stubGlobal('indexedDB', new IDBFactory());
+    localStorage.clear();
+    sessionStorage.clear();
+    service = createService();
+    const reader = createRealReader();
+    backup.buildLocalBlob.mockImplementationOnce(async (_projects, options) => {
+      expect(options).toMatchObject({ requireRestorableMemoryCoverage: true });
+      await reader.readLocalState(
+        'user-1',
+        new Set(['project-1']),
+        'user-1',
+        { requireRestorableMemoryCoverage: true },
+      );
+      return { blob: new Blob(['{}'], { type: 'application/json' }), deferredCloudUserState: false };
+    });
+
+    await expect(service.export()).rejects.toMatchObject({
+      code: RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE,
+      reason: 'retry-queue-memory-evidence-unavailable',
+    });
+    expect(service.rawEvidenceAvailable()).toBe(true);
+    expect(toast.success).not.toHaveBeenCalled();
+
+    rawEvidenceRead.mockResolvedValueOnce(rawEvidenceFixture());
+    await service.exportRawEvidence();
+
+    expect(rawEvidenceRead).toHaveBeenCalledWith({
+      ownerUserId: 'user-1',
+      reason: 'retry-queue-memory-evidence-unavailable',
+    });
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it('delegates raw evidence reads to the owner-fenced backup service', async () => {
+    backup.buildLocalBlob.mockRejectedValueOnce(createRetryQueueRawInspectError(
+      RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE,
+    ));
+
+    await expect(service.export()).rejects.toMatchObject({
+      code: RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE,
+    });
+    rawEvidenceRead.mockResolvedValueOnce(rawEvidenceFixture());
+    await service.exportRawEvidence();
+
+    expect(backup.readRetryQueueRawEvidenceForFailure).toHaveBeenCalledWith(
+      { ownerUserId: 'user-1', authFence: fence },
+      'retry-queue-memory-evidence-unavailable',
+    );
+  });
+
   it('offers the raw inspect exit for a non-record RetryQueue row', async () => {
     backup.buildLocalBlob.mockRejectedValueOnce(
       createRetryQueueRawInspectError(RETRY_QUEUE_ITEM_INVALID_CODE, 'item'),
@@ -239,6 +355,40 @@ describe('FullRecoveryDownloadService', () => {
 
     expect(rawEvidenceRead).toHaveBeenCalledWith({ ownerUserId: 'user-1', reason });
     expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it('exposes complete raw material for typed preference coverage failure without claiming recovery success', async () => {
+    backup.buildLocalBlob.mockRejectedValueOnce(createBackupPreferenceEvidenceIncompleteError());
+
+    await expect(service.export()).rejects.toMatchObject({
+      code: 'BACKUP_PREFERENCE_EVIDENCE_INCOMPLETE',
+      reason: 'preference-evidence-incomplete',
+    });
+    expect(service.rawEvidenceAvailable()).toBe(true);
+
+    await service.exportRawEvidence();
+
+    expect(backup.readRawExportEvidence).toHaveBeenCalledWith(
+      expect.any(Function),
+      { ownerUserId: 'user-1', authFence: fence },
+    );
+    expect(createObjectUrl).toHaveBeenCalledOnce();
+    expect(clickSpy).toHaveBeenCalledOnce();
+    const downloaded = createObjectUrl.mock.calls[0]?.[0] as Blob;
+    const parsed = JSON.parse(await downloaded.text());
+    expect(parsed).toMatchObject({
+      exportKind: 'raw-evidence',
+      restorable: false,
+      ownerUserId: 'user-1',
+      reason: 'preference-evidence-incomplete',
+    });
+    expect(parsed.localState.userPreferences.fields.colorMode.storage.raw).toBe('  "dark"  ');
+    expect(toast.warning).toHaveBeenCalledWith(
+      '原始证据已导出（读取不完整）',
+      '仅供检查，不能直接恢复。',
+    );
+    expect(toast.success).not.toHaveBeenCalled();
+    expect(service.rawEvidenceAvailable()).toBe(false);
   });
 
   it('does not expose raw evidence for a message-only divergence or generic failure', async () => {
@@ -378,8 +528,94 @@ describe('FullRecoveryDownloadService', () => {
 
     expect(rawEvidenceRead).not.toHaveBeenCalled();
     expect(createObjectUrl).not.toHaveBeenCalled();
-    expect(toast.error).toHaveBeenCalledWith('原始证据导出失败', '本地队列证据仍保留，请重试。');
+    expect(toast.error).toHaveBeenCalledWith('原始证据导出失败', '原始材料仍保留，请重试。');
     expect(service.exporting()).toBe(false);
+  });
+
+  it('does not dispatch raw evidence when the owner changes during the read', async () => {
+    backup.buildLocalBlob.mockRejectedValueOnce(Object.assign(
+      new Error('typed divergence'),
+      { code: RETRY_QUEUE_EXPORT_DIVERGENCE_CODE },
+    ));
+    await expect(service.export()).rejects.toThrow();
+    expect(service.rawEvidenceAvailable()).toBe(true);
+    rawEvidenceRead.mockImplementationOnce(async () => {
+      currentUserId.set('user-2');
+      return rawEvidenceFixture();
+    });
+
+    await expect(service.exportRawEvidence()).rejects.toThrow();
+
+    expect(rawEvidenceRead).toHaveBeenCalledOnce();
+    expect(createObjectUrl).not.toHaveBeenCalled();
+    expect(clickSpy).not.toHaveBeenCalled();
+    expect(toast.warning).not.toHaveBeenCalled();
+    expect(service.exporting()).toBe(false);
+  });
+
+  it('does not eagerly construct RetryQueueService during download service creation', () => {
+    const retryQueueFactory = vi.fn(() => ({
+      getOwnerRawEvidenceSnapshot: vi.fn(() => ({ status: 'unknown' as const })),
+    }));
+    const injector = Injector.create({
+      providers: [
+        { provide: FullRecoveryDownloadService, useClass: FullRecoveryDownloadService },
+        {
+          provide: AuthService,
+          useValue: {
+            captureAuthIdentityFence: vi.fn(),
+            currentUserId: signal<string | null>(null),
+          },
+        },
+        { provide: DisasterBackupService, useValue: { buildLocalBlob: vi.fn() } },
+        { provide: ProjectStateService, useValue: { getProjectsWithCurrentData: vi.fn(() => []) } },
+        { provide: LoggerService, useValue: { category: () => loggerCategory } },
+        { provide: ToastService, useValue: toast },
+        { provide: RetryQueueService, useFactory: retryQueueFactory },
+      ],
+    });
+
+    injector.get(FullRecoveryDownloadService);
+    expect(retryQueueFactory).not.toHaveBeenCalled();
+  });
+
+  it('does not instantiate an unregistered RetryQueueService during raw evidence export', async () => {
+    const retryQueueFactory = vi.fn(() => ({
+      getOwnerRawEvidenceSnapshot: vi.fn(() => ({ status: 'unknown' as const })),
+    }));
+    const rawBackup = {
+      buildLocalBlob: vi.fn().mockRejectedValueOnce(createRetryQueueRawInspectError(
+        RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE,
+      )),
+      readRetryQueueRawEvidenceForFailure: vi.fn(async (
+        expected: { ownerUserId: string; authFence: string | null },
+        reason: RetryQueueRawInspectReason,
+      ) => rawEvidenceRead({ ownerUserId: expected.ownerUserId, reason })),
+    };
+    const injector = Injector.create({
+      providers: [
+        { provide: FullRecoveryDownloadService, useClass: FullRecoveryDownloadService },
+        { provide: AuthService, useValue: auth },
+        { provide: DisasterBackupService, useValue: rawBackup },
+        { provide: ProjectStateService, useValue: projectState },
+        { provide: LoggerService, useValue: { category: () => loggerCategory } },
+        { provide: ToastService, useValue: toast },
+        { provide: RetryQueueService, useFactory: retryQueueFactory },
+      ],
+    });
+    const lazyService = injector.get(FullRecoveryDownloadService);
+
+    await expect(lazyService.export()).rejects.toMatchObject({
+      code: RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE,
+    });
+    rawEvidenceRead.mockResolvedValueOnce(rawEvidenceFixture());
+    await lazyService.exportRawEvidence();
+
+    expect(rawEvidenceRead).toHaveBeenCalledWith({
+      ownerUserId: 'user-1',
+      reason: 'retry-queue-memory-evidence-unavailable',
+    });
+    expect(retryQueueFactory).not.toHaveBeenCalled();
   });
 
   it('dispatches a successful recovery artifact without reporting false success', async () => {
@@ -387,6 +623,11 @@ describe('FullRecoveryDownloadService', () => {
 
     expect(projectState.getProjectsWithCurrentData).toHaveBeenCalledOnce();
     expect(backup.buildLocalBlob).toHaveBeenCalledOnce();
+    expect(backup.buildLocalBlob).toHaveBeenCalledWith(projects, {
+      autoBackupEnabled: false,
+      autoBackupIntervalMs: 0,
+      requireRestorableMemoryCoverage: true,
+    });
     expect(createObjectUrl).toHaveBeenCalledOnce();
     expect(clickSpy).toHaveBeenCalledOnce();
     expect(revokeObjectUrl).not.toHaveBeenCalled();

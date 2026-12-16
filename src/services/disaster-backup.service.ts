@@ -1,11 +1,8 @@
-import { Injectable, inject } from '@angular/core';
+import { Injectable, Injector, inject } from '@angular/core';
 import type { Project, Task, Connection } from '../models';
 import { LoggerService } from './logger.service';
 import { AuthService } from './auth.service';
-import { ThemeService } from './theme.service';
 import { UiStateService } from './ui-state.service';
-import { PreferenceService } from './preference.service';
-import { FocusPreferenceService } from './focus-preference.service';
 import { BlackBoxService } from './black-box.service';
 import { ConflictStorageService } from './conflict-storage.service';
 import { SupabaseClientService } from './supabase-client.service';
@@ -13,6 +10,7 @@ import { AUTH_CONFIG } from '../config/auth.config';
 import {
   calculateChecksum,
   type BackupData,
+  type BackupPreferenceEvidenceCoverage,
   type BackupBlackBoxEntry,
   type BackupConnection,
   type BackupFocusSession,
@@ -47,6 +45,18 @@ import { AttachmentUploadOutboxService } from './attachment-upload-outbox.servic
 import { AttachmentCleanupOutboxService } from './attachment-cleanup-outbox.service';
 import { AttachmentRestoreHoldRegistryService } from './attachment-restore-hold-registry.service';
 import { DisasterBackupLocalStateReader } from './disaster-backup-local-state.reader';
+import { RetryQueueMemorySnapshotRegistry } from './retry-queue-memory-snapshot-provider';
+import {
+  readRetryQueueRawEvidence,
+  type RetryQueueRawEvidencePackage,
+  type RetryQueueRawInspectReason,
+} from './retry-queue-raw-evidence';
+import {
+  createBackupPreferenceEvidenceIncompleteError,
+  readDisasterBackupLocalPreferenceEvidence,
+  readDisasterBackupPreferenceRawEvidence,
+  resolveDisasterBackupPreferenceEvidence,
+} from './disaster-backup-preference-evidence';
 import { LocalStorageOfflineCommandStore } from './sync/offline-command-store';
 import { canonicalDurableSnapshotProjects, canonicalize, durableSnapshotCursorFingerprints, retryFingerprints, type DurableBackupWitness } from './local-reload-checkpoint.helpers';
 import { SyncStateService, type RetryQueueItem } from '../core-bridge';
@@ -86,10 +96,15 @@ interface BackupTableKeysetQuery extends SupabaseLimitQuery {
 export interface LocalDisasterBackupOptions {
   autoBackupEnabled: boolean;
   autoBackupIntervalMs: number;
+  requireRestorableMemoryCoverage?: boolean;
 }
 
 interface SupabaseUserPreferenceRow {
   id: string;
+  theme?: unknown;
+  color_mode?: unknown;
+  auto_resolve_conflicts?: unknown;
+  focus_preferences?: unknown;
   created_at?: string;
   updated_at?: string;
 }
@@ -171,10 +186,9 @@ function isSafeRemoteBackupReadDefer(error: { errorType?: string; isRetryable?: 
 export class DisasterBackupService {
   private readonly logger = inject(LoggerService).category('DisasterBackup');
   private readonly auth = inject(AuthService);
-  private readonly theme = inject(ThemeService);
   private readonly uiState = inject(UiStateService);
-  private readonly preferenceService = inject(PreferenceService);
-  private readonly focusPreferenceService = inject(FocusPreferenceService);
+  private readonly injector = inject(Injector);
+  private readonly memorySnapshotRegistry = inject(RetryQueueMemorySnapshotRegistry, { optional: true });
   private readonly blackBoxService = inject(BlackBoxService);
   private readonly conflictStorage = inject(ConflictStorageService);
   private readonly supabase = inject(SupabaseClientService);
@@ -201,6 +215,10 @@ export class DisasterBackupService {
           };
         }
       : undefined,
+    retryQueueMemorySnapshot: ownerUserId => {
+      const readMemorySnapshot = this.memorySnapshotRegistry?.peek(this.injector);
+      return readMemorySnapshot ? readMemorySnapshot(ownerUserId) : { status: 'unavailable' };
+    },
   });
 
   async buildLocalPayload(
@@ -217,23 +235,30 @@ export class DisasterBackupService {
       throw new Error('Backup owner changed while external source links were loading');
     }
     const payloadBase = this.buildProjectPayload(projects, userId);
-    const userPreferences = await this.collectUserPreferences(
+    const preferenceEvidence = await this.collectUserPreferences(
       userId,
       options,
       remoteReadState,
     );
+    if (options.requireRestorableMemoryCoverage === true
+      && preferenceEvidence.coverage.status !== 'complete') {
+      throw createBackupPreferenceEvidenceIncompleteError();
+    }
+    const userPreferences = preferenceEvidence.userPreferences;
     const blackBoxEntries = await this.collectBlackBoxEntries(backupOwnerUserId);
     const remoteState = await this.collectRemoteUserState(userId, remoteReadState);
     const localState = await this.localStateReader.readLocalState(
       backupOwnerUserId,
       visibleProjectIds,
       userId,
+      { requireRestorableMemoryCoverage: options.requireRestorableMemoryCoverage === true },
     );
 
     const coverage: BackupCoverage = {
       includesProjectData: true,
       includesCloudUserState: !!userId && this.supabase.isConfigured && !remoteReadState.deferred,
       includesLocalState: true,
+      userPreferences: preferenceEvidence.coverage,
     };
 
     return createLocalDisasterBackupPayload({
@@ -340,8 +365,32 @@ export class DisasterBackupService {
       cleanupEntries,
       cleanupMetadata,
     });
+    const userPreferences = readDisasterBackupPreferenceRawEvidence(expected.ownerUserId);
     this.assertRawExportOwner(expected);
-    return buildRawEvidenceRead(currentProjects, expected.ownerUserId, localState);
+    return buildRawEvidenceRead(currentProjects, expected.ownerUserId, {
+      ...localState,
+      userPreferences,
+    });
+  }
+
+  /** Owner-fenced, inspect-only RetryQueue raw evidence shared by every full-recovery entry. */
+  async readRetryQueueRawEvidenceForFailure(
+    expected: { ownerUserId: string; authFence: string | null },
+    reason: RetryQueueRawInspectReason,
+  ): Promise<RetryQueueRawEvidencePackage> {
+    this.assertRawExportOwner(expected);
+    const evidence = await readRetryQueueRawEvidence({
+      ownerUserId: expected.ownerUserId,
+      reason,
+      readMemorySnapshot: () => {
+        const readMemorySnapshot = this.memorySnapshotRegistry?.peek(this.injector);
+        return readMemorySnapshot
+          ? readMemorySnapshot(expected.ownerUserId)
+          : { status: 'unavailable' };
+      },
+    });
+    this.assertRawExportOwner(expected);
+    return evidence;
   }
 
   private assertRawExportOwner(expected: { ownerUserId: string; authFence: string | null }): void {
@@ -534,22 +583,43 @@ export class DisasterBackupService {
     userId: string | null,
     options: LocalDisasterBackupOptions,
     remoteReadState: RemoteBackupReadState,
-  ): Promise<BackupUserPreferences[]> {
-    const focusPreferences = this.readValue<unknown>(this.focusPreferenceService.getPreferences?.bind(this.focusPreferenceService))
-      ?? this.readValue<unknown>(this.focusPreferenceService.preferences);
-
-    const base: BackupUserPreferences = {
-      id: userId ? `local-pref-${userId}` : 'local-pref-anonymous',
-      userId: userId ?? AUTH_CONFIG.LOCAL_MODE_USER_ID,
-      theme: this.readValue<string>(this.theme.theme) ?? 'default',
-      layoutDirection: this.readValue<'ltr' | 'rtl'>(this.uiState.layoutDirection) ?? 'ltr',
-      floatingWindowPref: this.readValue<'auto' | 'fixed'>(this.uiState.floatingWindowPref) ?? 'auto',
-      colorMode: this.readValue<string>(this.theme.colorMode) ?? 'system',
-      autoResolveConflicts: this.readValue<boolean>(this.preferenceService.autoResolveConflicts) ?? true,
-      localBackupEnabled: options.autoBackupEnabled,
-      localBackupIntervalMs: options.autoBackupIntervalMs,
-      focusPreferences,
+  ): Promise<{
+    userPreferences: BackupUserPreferences[];
+    coverage: BackupPreferenceEvidenceCoverage;
+  }> {
+    const localEvidence = readDisasterBackupLocalPreferenceEvidence(userId);
+    const readPreferences = (remote: SupabaseUserPreferenceRow | null): {
+      preferences: BackupUserPreferences;
+      coverage: BackupPreferenceEvidenceCoverage;
+    } => {
+      const resolved = resolveDisasterBackupPreferenceEvidence(
+        localEvidence,
+        remote
+          ? {
+              theme: remote.theme,
+              colorMode: remote.color_mode,
+              autoResolveConflicts: remote.auto_resolve_conflicts,
+              focusPreferences: remote.focus_preferences,
+            }
+          : {},
+      );
+      return {
+        preferences: {
+          id: remote?.id ?? (userId ? `local-pref-${userId}` : 'local-pref-anonymous'),
+          userId: userId ?? AUTH_CONFIG.LOCAL_MODE_USER_ID,
+          theme: resolved.values.theme,
+          layoutDirection: this.readValue<'ltr' | 'rtl'>(this.uiState.layoutDirection) ?? 'ltr',
+          floatingWindowPref: this.readValue<'auto' | 'fixed'>(this.uiState.floatingWindowPref) ?? 'auto',
+          colorMode: resolved.values.colorMode,
+          autoResolveConflicts: resolved.values.autoResolveConflicts,
+          localBackupEnabled: options.autoBackupEnabled,
+          localBackupIntervalMs: options.autoBackupIntervalMs,
+          focusPreferences: resolved.values.focusPreferences,
+        },
+        coverage: resolved.coverage,
+      };
     };
+    const base = readPreferences(null);
 
     const rows = await this.fetchUserScopedRows<SupabaseUserPreferenceRow>(
       'user_preferences',
@@ -557,15 +627,26 @@ export class DisasterBackupService {
       remoteReadState,
     );
     if (rows.length === 0) {
-      return [base];
+      return { userPreferences: [base.preferences], coverage: base.coverage };
     }
 
-    return rows.map((row) => ({
-      ...base,
-      id: row.id,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    }));
+    const resolvedRows = rows.map(row => ({ row, ...readPreferences(row) }));
+    const remoteFallbackFields = new Set([
+      ...base.coverage.remoteFallbackFields,
+      ...resolvedRows.flatMap(entry => entry.coverage.remoteFallbackFields),
+    ]);
+    return {
+      userPreferences: resolvedRows.map(({ row, preferences }) => ({
+        ...preferences,
+        id: row.id,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      })),
+      coverage: {
+        ...base.coverage,
+        remoteFallbackFields: [...remoteFallbackFields],
+      },
+    };
   }
 
   private async collectBlackBoxEntries(ownerUserId: string): Promise<BackupBlackBoxEntry[]> {

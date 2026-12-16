@@ -191,6 +191,32 @@ async function writePair(stateDir: string, envelope: Envelope): Promise<void> {
   await writeFile(join(stateDir, 'state.backup.json'), serialized, 'utf8');
 }
 
+function createDeferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>(resolved => { resolve = resolved; });
+  return { promise, resolve };
+}
+
+async function waitForSignal(promise: Promise<void>, label: string, timeoutMs = 1_500): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    await Promise.race([
+      promise,
+      new Promise<void>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`timed out waiting for ${label}`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
+async function writeGuardOwner(guardDir: string, owner: Record<string, unknown>, sentinel?: string): Promise<void> {
+  await mkdir(guardDir);
+  await writeFile(join(guardDir, 'owner.json'), JSON.stringify(owner), 'utf8');
+  if (sentinel !== undefined) await writeFile(join(guardDir, sentinel), 'sentinel', 'utf8');
+}
+
 async function worker(stateDir: string, report = false): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const args = [workerPath, stateDir, NOW_ISO];
@@ -813,6 +839,229 @@ describe('Context7 key-pool state store', () => {
       health: { status: 'fail-closed' },
     });
     expect((await stat(guardPath)).isDirectory()).toBe(true);
+  });
+
+  it('recovers a proven-dead guard into a retained fixed owner tombstone', async () => {
+    const stateDir = await makeStateDir();
+    const guardPath = join(stateDir, 'state.lock.guard');
+    const deadOwner = {
+      ownerId: '51515151-5151-4151-8151-515151515151',
+      pid: 515_151,
+      claimedAt: '2000-01-01T00:00:00.000Z',
+    };
+    await writeGuardOwner(guardPath, deadOwner, 'dead-guard-sentinel');
+    const store = fixedStore(stateDir, {
+      lockWaitMs: 80,
+      staleLockMs: 1,
+      processExists: pid => pid !== deadOwner.pid,
+      sleep: milliseconds => new Promise(resolve => setTimeout(resolve, Math.min(milliseconds, 2))),
+    });
+
+    const preview = await store.preview(context);
+
+    expect(preview.health.status).toBe('healthy');
+    expect(preview.route.kind).toBe('keyed');
+    const tombstonePath = join(
+      stateDir,
+      `.state.lock.guard.tombstone-${deadOwner.ownerId}`,
+    );
+    expect(JSON.parse(await readFile(join(tombstonePath, 'owner.json'), 'utf8'))).toEqual(deadOwner);
+    expect(await readFile(join(tombstonePath, 'dead-guard-sentinel'), 'utf8')).toBe('sentinel');
+    await expect(stat(guardPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect((await readdir(stateDir)).filter(name => name.startsWith('.state.lock.guard.tombstone-')))
+      .toEqual([`.state.lock.guard.tombstone-${deadOwner.ownerId}`]);
+  });
+
+  it('fails closed on malformed guard ownership instead of deleting it', async () => {
+    const stateDir = await makeStateDir();
+    const guardPath = join(stateDir, 'state.lock.guard');
+    await mkdir(guardPath);
+    await writeFile(join(guardPath, 'owner.json'), '{malformed', 'utf8');
+    const old = new Date('2000-01-01T00:00:00.000Z');
+    await utimes(join(guardPath, 'owner.json'), old, old);
+    await utimes(guardPath, old, old);
+    const store = fixedStore(stateDir, {
+      lockWaitMs: 30,
+      staleLockMs: 1,
+      processExists: () => false,
+      sleep: milliseconds => new Promise(resolve => setTimeout(resolve, Math.min(milliseconds, 5))),
+    });
+
+    const preview = await store.preview(context);
+
+    expect(preview.health.status).toBe('fail-closed');
+    expect(await readFile(join(guardPath, 'owner.json'), 'utf8')).toBe('{malformed');
+  });
+
+  it('never reclaims an aged guard owned by a live pid', async () => {
+    const stateDir = await makeStateDir();
+    const guardPath = join(stateDir, 'state.lock.guard');
+    const liveOwner = {
+      ownerId: '52525252-5252-4252-8252-525252525252',
+      pid: process.pid,
+      claimedAt: '2000-01-01T00:00:00.000Z',
+    };
+    await writeGuardOwner(guardPath, liveOwner, 'live-guard-sentinel');
+    const store = fixedStore(stateDir, {
+      lockWaitMs: 20,
+      staleLockMs: 1,
+      processExists: () => true,
+      sleep: milliseconds => new Promise(resolve => setTimeout(resolve, Math.min(milliseconds, 2))),
+    });
+
+    const preview = await store.preview(context);
+
+    expect(preview.health.status).toBe('fail-closed');
+    expect(JSON.parse(await readFile(join(guardPath, 'owner.json'), 'utf8'))).toEqual(liveOwner);
+    expect(await readFile(join(guardPath, 'live-guard-sentinel'), 'utf8')).toBe('sentinel');
+    await expect(stat(join(stateDir, `.state.lock.guard.tombstone-${liveOwner.ownerId}`)))
+      .rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('fails closed when guard pid liveness is unknown', async () => {
+    const pidChecks: Array<(pid: number) => unknown> = [
+      () => undefined,
+      () => { throw new Error('process-liveness-unknown'); },
+    ];
+    for (const [index, pidCheck] of pidChecks.entries()) {
+      const stateDir = await makeStateDir();
+      const guardPath = join(stateDir, 'state.lock.guard');
+      const owner = {
+        ownerId: `5353535${index}-5353-4353-8353-535353535353`,
+        pid: 535_353,
+        claimedAt: '2000-01-01T00:00:00.000Z',
+      };
+      await writeGuardOwner(guardPath, owner, 'unknown-guard-sentinel');
+      const store = fixedStore(stateDir, {
+        lockWaitMs: 20,
+        staleLockMs: 1,
+        processExists: pidCheck as (pid: number) => boolean,
+        sleep: milliseconds => new Promise(resolve => setTimeout(resolve, Math.min(milliseconds, 2))),
+      });
+
+      const preview = await store.preview(context);
+
+      expect(preview.health.status).toBe('fail-closed');
+      expect(JSON.parse(await readFile(join(guardPath, 'owner.json'), 'utf8'))).toEqual(owner);
+      expect(await readFile(join(guardPath, 'unknown-guard-sentinel'), 'utf8')).toBe('sentinel');
+    }
+  });
+
+  it('does not let a delayed guard reclaimer move a successor guard', async () => {
+    const stateDir = await makeStateDir();
+    const guardPath = join(stateDir, 'state.lock.guard');
+    const oldOwner = {
+      ownerId: '54545454-5454-4454-8454-545454545454',
+      pid: 545_454,
+      claimedAt: '2000-01-01T00:00:00.000Z',
+    };
+    await writeGuardOwner(guardPath, oldOwner, 'old-guard-sentinel');
+    const observedDead = createDeferred();
+    const releaseDeadObservation = createDeferred();
+    const firstStore = fixedStore(stateDir, {
+      lockWaitMs: 80,
+      staleLockMs: 1,
+      processExists: async pid => {
+        if (pid === oldOwner.pid) {
+          observedDead.resolve();
+          await releaseDeadObservation.promise;
+          return false;
+        }
+        return true;
+      },
+      sleep: milliseconds => new Promise(resolve => setTimeout(resolve, Math.min(milliseconds, 2))),
+    });
+    const publishedLockPath = join(stateDir, 'state.lock');
+    const secondWriterHoldingGuard = createDeferred();
+    const releaseSecondWriter = createDeferred();
+    const originalRename = fsPromisesModule.rename.bind(fsPromisesModule);
+    const renameSpy = vi.spyOn(fsPromisesModule, 'rename').mockImplementation(async (from, to) => {
+      if (String(to) === publishedLockPath && String(from).includes('.state.lock.candidate-')) {
+        secondWriterHoldingGuard.resolve();
+        await releaseSecondWriter.promise;
+      }
+      return originalRename(from, to);
+    });
+    const firstRead = firstStore.read(context);
+    let secondRead: Promise<StoreSnapshot> | null = null;
+    try {
+      await waitForSignal(observedDead.promise, 'first guard reclaimer observation');
+      const secondStore = fixedStore(stateDir, {
+        lockWaitMs: 300,
+        staleLockMs: 1,
+        processExists: pid => pid !== oldOwner.pid,
+        sleep: milliseconds => new Promise(resolve => setTimeout(resolve, Math.min(milliseconds, 2))),
+      });
+      secondRead = secondStore.read(context);
+      await waitForSignal(secondWriterHoldingGuard.promise, 'second writer guard');
+      const successorOwner = JSON.parse(await readFile(join(guardPath, 'owner.json'), 'utf8'));
+      expect(successorOwner.ownerId).not.toBe(oldOwner.ownerId);
+      await writeFile(join(guardPath, 'successor-sentinel'), 'live', 'utf8');
+
+      releaseDeadObservation.resolve();
+      const firstSnapshot = await firstRead;
+      expect(firstSnapshot.health.status).toBe('fail-closed');
+      expect(JSON.parse(await readFile(join(guardPath, 'owner.json'), 'utf8'))).toEqual(successorOwner);
+      expect(await readFile(join(guardPath, 'successor-sentinel'), 'utf8')).toBe('live');
+      expect(JSON.parse(await readFile(
+        join(stateDir, `.state.lock.guard.tombstone-${oldOwner.ownerId}`, 'owner.json'),
+        'utf8',
+      ))).toEqual(oldOwner);
+
+      releaseSecondWriter.resolve();
+      const secondSnapshot = await secondRead;
+      expect(secondSnapshot.health.status).toBe('healthy');
+    } finally {
+      releaseDeadObservation.resolve();
+      releaseSecondWriter.resolve();
+      await Promise.allSettled([firstRead, secondRead].filter(Boolean));
+      renameSpy.mockRestore();
+    }
+  });
+
+  it('keeps a successor guard when an older guard token is released', async () => {
+    const stateDir = await makeStateDir();
+    const guardPath = join(stateDir, 'state.lock.guard');
+    const publishedLockPath = join(stateDir, 'state.lock');
+    const oldGuardHeld = createDeferred();
+    const releaseOldGuardOwner = createDeferred();
+    const originalRename = fsPromisesModule.rename.bind(fsPromisesModule);
+    const renameSpy = vi.spyOn(fsPromisesModule, 'rename').mockImplementation(async (from, to) => {
+      if (String(to) === publishedLockPath && String(from).includes('.state.lock.candidate-')) {
+        oldGuardHeld.resolve();
+        await releaseOldGuardOwner.promise;
+      }
+      return originalRename(from, to);
+    });
+    const store = fixedStore(stateDir, {
+      lockWaitMs: 200,
+      sleep: milliseconds => new Promise(resolve => setTimeout(resolve, Math.min(milliseconds, 2))),
+    });
+    const readPromise = store.read(context);
+    try {
+      await waitForSignal(oldGuardHeld.promise, 'old guard acquisition');
+      const oldOwner = JSON.parse(await readFile(join(guardPath, 'owner.json'), 'utf8'));
+      const oldTombstone = join(stateDir, `.state.lock.guard.tombstone-${oldOwner.ownerId}`);
+      await originalRename(guardPath, oldTombstone);
+      const successorOwner = {
+        ownerId: '55555555-5555-4555-8555-555555555555',
+        pid: process.pid,
+        claimedAt: NOW_ISO,
+      };
+      await writeGuardOwner(guardPath, successorOwner, 'successor-guard-sentinel');
+
+      releaseOldGuardOwner.resolve();
+      const snapshot = await readPromise;
+
+      expect(snapshot.health.status).toBe('healthy');
+      expect(JSON.parse(await readFile(join(guardPath, 'owner.json'), 'utf8'))).toEqual(successorOwner);
+      expect(await readFile(join(guardPath, 'successor-guard-sentinel'), 'utf8')).toBe('sentinel');
+      expect(JSON.parse(await readFile(join(oldTombstone, 'owner.json'), 'utf8'))).toEqual(oldOwner);
+    } finally {
+      releaseOldGuardOwner.resolve();
+      await Promise.allSettled([readPromise]);
+      renameSpy.mockRestore();
+    }
   });
 
   it('rejects keyed dispatch when either mirrored replace cannot complete', async () => {

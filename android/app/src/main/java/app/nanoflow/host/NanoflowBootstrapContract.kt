@@ -74,6 +74,9 @@ internal data class WidgetOwnerContextPayload(
   val instanceId: String?,
 )
 
+internal const val CALLBACK_TELEMETRY_PHASE_LEGACY = "legacy"
+internal const val CALLBACK_TELEMETRY_PHASE_UNKNOWN = "unknown"
+
 object NanoflowBootstrapContract {
   const val PHASE_OWNER_CONTEXT = "owner-context"
   const val PHASE_REGISTER = "register"
@@ -212,6 +215,24 @@ object NanoflowBootstrapContract {
       .scheme(CALLBACK_SCHEME)
       .authority(CALLBACK_HOST)
       .build()
+  }
+
+  /** Fixed phase label for telemetry; never returns raw URI or query values. */
+  internal fun callbackTelemetryPhase(uri: Uri?): String {
+    if (uri == null || uri.scheme != CALLBACK_SCHEME || uri.host != CALLBACK_HOST) {
+      return CALLBACK_TELEMETRY_PHASE_UNKNOWN
+    }
+    val params = if (!uri.encodedFragment.isNullOrBlank()) {
+      Uri.parse("https://bootstrap.invalid/?${uri.encodedFragment}")
+    } else {
+      uri
+    }
+    return when (params.getQueryParameter(PARAM_BOOTSTRAP_PHASE)) {
+      PHASE_OWNER_CONTEXT -> PHASE_OWNER_CONTEXT
+      PHASE_REGISTER -> PHASE_REGISTER
+      null -> CALLBACK_TELEMETRY_PHASE_LEGACY
+      else -> CALLBACK_TELEMETRY_PHASE_UNKNOWN
+    }
   }
 
   fun parseBootstrapPayload(uri: Uri?): WidgetBootstrapPayload? {

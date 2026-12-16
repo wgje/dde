@@ -140,6 +140,35 @@ class NanoflowWidgetOwnerContractTest {
     )
   }
 
+  @Test fun `callback telemetry phase is fixed and never echoes query values`() {
+    assertEquals(
+      NanoflowBootstrapContract.PHASE_OWNER_CONTEXT,
+      NanoflowBootstrapContract.callbackTelemetryPhase(
+        callback(NanoflowBootstrapContract.PARAM_BOOTSTRAP_PHASE to NanoflowBootstrapContract.PHASE_OWNER_CONTEXT),
+      ),
+    )
+    assertEquals(
+      NanoflowBootstrapContract.PHASE_REGISTER,
+      NanoflowBootstrapContract.callbackTelemetryPhase(
+        callback(NanoflowBootstrapContract.PARAM_BOOTSTRAP_PHASE to NanoflowBootstrapContract.PHASE_REGISTER),
+      ),
+    )
+    assertEquals(
+      CALLBACK_TELEMETRY_PHASE_LEGACY,
+      NanoflowBootstrapContract.callbackTelemetryPhase(registerCallback(null, null)),
+    )
+    assertEquals(
+      CALLBACK_TELEMETRY_PHASE_UNKNOWN,
+      NanoflowBootstrapContract.callbackTelemetryPhase(
+        callback(NanoflowBootstrapContract.PARAM_BOOTSTRAP_PHASE to "sensitive-marker"),
+      ),
+    )
+    assertEquals(
+      CALLBACK_TELEMETRY_PHASE_UNKNOWN,
+      NanoflowBootstrapContract.callbackTelemetryPhase(Uri.parse("https://example.invalid/?phase=owner-context")),
+    )
+  }
+
   @Test fun `bootstrap launch uses the web origin owner parameter and bypasses the shell worker`() {
     val context = WidgetBridgeContext(
       installationId = installation,
