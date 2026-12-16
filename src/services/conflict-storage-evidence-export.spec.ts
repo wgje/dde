@@ -64,12 +64,26 @@ describe('ConflictStorageService.readConflictEvidenceForExport', () => {
   });
 
   /** Minimal openable DB whose every write path records a violation. */
-  function stubIndexedDb(initial: Array<{ scopedId?: string }> = [], exists = true) {
+  function stubIndexedDb(initial: Array<{ scopedId?: string; ownerUserId?: string }> = [], exists = true) {
     const store = new Map(initial.map(r => [r.scopedId as string, { ...r }]));
     const opened = {
       transaction: () => {
         const tx: Partial<IDBTransaction> = {};
         const objectStore = {
+          index: (name: string) => {
+            if (name !== 'ownerUserId') throw new Error(`unexpected index ${name}`);
+            return {
+              getAll: (ownerUserId: string) => {
+                const request: Partial<IDBRequest<unknown>> = {};
+                queueMicrotask(() => {
+                  (request as { result: unknown }).result = Array.from(store.values())
+                    .filter(candidate => candidate.ownerUserId === ownerUserId);
+                  request.onsuccess?.call(request as IDBRequest<unknown>, { target: request } as Event);
+                });
+                return request as IDBRequest<unknown>;
+              },
+            };
+          },
           get: (scopedId: string) => {
             const request: Partial<IDBRequest<unknown>> = {};
             queueMicrotask(() => {
@@ -88,22 +102,23 @@ describe('ConflictStorageService.readConflictEvidenceForExport', () => {
       close: vi.fn(),
     };
 
+    const open = vi.fn(() => {
+      const request: Partial<IDBOpenDBRequest> = { result: opened as unknown as IDBDatabase };
+      if (!exists) {
+        queueMicrotask(() => {
+          request.onupgradeneeded?.call(request as IDBOpenDBRequest, {} as IDBVersionChangeEvent);
+          (request as { transaction?: unknown }).transaction = { abort: vi.fn() };
+        });
+        return request as IDBOpenDBRequest;
+      }
+      queueMicrotask(() => request.onsuccess?.call(request as IDBOpenDBRequest, {} as Event));
+      return request as IDBOpenDBRequest;
+    });
     vi.stubGlobal('indexedDB', {
       databases: vi.fn(async () => (exists ? [{ name: DB_NAME, version: 2 }] : [])),
-      open: vi.fn(() => {
-        const request: Partial<IDBOpenDBRequest> = { result: opened as unknown as IDBDatabase };
-        if (!exists) {
-          queueMicrotask(() => {
-            request.onupgradeneeded?.call(request as IDBOpenDBRequest, {} as IDBVersionChangeEvent);
-            (request as { transaction?: unknown }).transaction = { abort: vi.fn() };
-          });
-          return request as IDBOpenDBRequest;
-        }
-        queueMicrotask(() => request.onsuccess?.call(request as IDBOpenDBRequest, {} as Event));
-        return request as IDBOpenDBRequest;
-      }),
+      open,
     } as unknown as IDBFactory);
-    return { opened, store };
+    return { opened, store, open };
   }
 
   it('strict settlement reads reject unavailable storage instead of claiming absence', async () => {
@@ -226,6 +241,81 @@ describe('ConflictStorageService.readConflictEvidenceForExport', () => {
     expect(opened.close).not.toHaveBeenCalled();
   });
 
+  it('enumerates every owner conflict and both sources in one readonly IDB open', async () => {
+    const owned = toStoredConflictRecord(record('user-a', 'proj-1'), 'user-a');
+    const orphanIdb = toStoredConflictRecord({
+      ...record('user-a', 'orphan-project'), localVersion: 4,
+    }, 'user-a');
+    const foreign = toStoredConflictRecord(record('user-b', 'foreign-project'), 'user-b');
+    const { open } = stubIndexedDb([owned, orphanIdb, foreign]);
+    await service.refreshConflictCount();
+    open.mockClear();
+    const orphanFallback = { ...record('user-a', 'orphan-project'), localVersion: 5 };
+    const orphanFallbackRaw = JSON.stringify(orphanFallback);
+    const orphanFallbackKey = 'nanoflow.conflict.user-a.orphan-project';
+    const foreignFallbackKey = 'nanoflow.conflict.user-b.foreign-project';
+    const foreignFallbackRaw = JSON.stringify(record('user-b', 'foreign-project'));
+    localStorage.setItem(orphanFallbackKey, orphanFallbackRaw);
+    localStorage.setItem(foreignFallbackKey, foreignFallbackRaw);
+
+    const result = await service.readAllConflictEvidenceForExport({
+      ownerUserId: 'user-a', authFence: 'fence-a',
+    });
+
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(writes).toEqual([]);
+    expect(result).toEqual({
+      status: 'captured',
+      entries: [
+        {
+          projectId: 'orphan-project',
+          indexedDb: expect.objectContaining({ localVersion: 4 }),
+          fallback: expect.objectContaining({ localVersion: 5 }),
+        },
+        {
+          projectId: 'proj-1',
+          indexedDb: expect.objectContaining({ localVersion: 1 }),
+          fallback: null,
+        },
+      ],
+    });
+    expect(localStorage.getItem(orphanFallbackKey)).toBe(orphanFallbackRaw);
+    expect(localStorage.getItem(foreignFallbackKey)).toBe(foreignFallbackRaw);
+  });
+
+  it('fails all-source enumeration closed on ambiguous owner fallbacks or owner/fence drift', async () => {
+    stubIndexedDb([]);
+    const projectId = 'ambiguous-project';
+    const scopedRaw = JSON.stringify({ ...record('user-a', projectId), localVersion: 2 });
+    const legacyRaw = JSON.stringify({ ...record('user-a', projectId), localVersion: 3 });
+    const scopedKey = `nanoflow.conflict.user-a.${projectId}`;
+    const legacyKey = `nanoflow.conflict.${projectId}`;
+    localStorage.setItem(scopedKey, scopedRaw);
+    localStorage.setItem(legacyKey, legacyRaw);
+
+    await expect(service.readAllConflictEvidenceForExport({
+      ownerUserId: 'user-a', authFence: 'fence-a',
+    })).resolves.toEqual({ status: 'fallback-ambiguous' });
+    await expect(service.readAllConflictEvidenceForExport({
+      ownerUserId: 'user-a', authFence: 'stale-fence',
+    })).resolves.toEqual({ status: 'owner-changed' });
+    expect(localStorage.getItem(scopedKey)).toBe(scopedRaw);
+    expect(localStorage.getItem(legacyKey)).toBe(legacyRaw);
+  });
+  it('fails closed when a scoped IDB slot contains another owner\'s record', async () => {
+    const foreign = {
+      ...toStoredConflictRecord(record('user-b'), 'user-b'),
+      scopedId: 'user-a::proj-1',
+    };
+    stubIndexedDb([foreign]);
+
+    const result = await service.readConflictEvidenceForExport('proj-1', {
+      ownerUserId: 'user-a', authFence: 'fence-a',
+    });
+
+    expect(result).toEqual({ status: 'storage-failed' });
+    expect(writes).toEqual([]);
+  });
   it('fails closed on owner change or fence change', async () => {
     stubIndexedDb([toStoredConflictRecord(record('user-a'), 'user-a')]);
     const ownerChanged = await service.readConflictEvidenceForExport('proj-1', {

@@ -109,7 +109,8 @@ export function archiveStageOperations(
 
 export async function exportArchiveDisasterJson(ownerUserId = 'user-1') {
   const reader = new DisasterBackupLocalStateReader({
-    conflictStorage: { getAllConflicts: async () => [] },
+    conflictStorage: { readAllConflictEvidenceForExport: async () => ({ status: 'captured' as const, entries: [] }) },
+    captureAuthIdentityFence: () => 'test-auth-fence',
     externalSourceCache: { loadPendingLinks: async () => [] },
     attachmentUploadOutbox: {
       snapshotPendingUploadsForExport: async () => ({

@@ -558,6 +558,10 @@ ActionQueue 中可执行的 pending 项会在恢复前检查 `id` 和 UUID `oper
 
 完整本地备份保留双方冲突快照、字段差异、历史快照和已退役决策的身份。冲突中心的原件导出用于检查与保留证据，不能作为严格恢复包导入；恢复工作状态应使用完整有效备份。导出失败时保留现场，不清空浏览器存储。
 
+本地增强备份读取冲突副本时不会走会触发 fallback 迁移并清理 localStorage 的普通列表读取，而是按当前账号与会话 fence 一次枚举该账号的全部冲突副本，不按当前可见项目裁剪，因此孤立项目的冲突证据也会保留。`localState.conflicts` 保留合并视图，`localState.conflictStorageEvidence` 分别保留 IndexedDB 与 localStorage 原件，两边不能互相覆盖；孤立项目的冲突也不会被静默省略，严格恢复仍会校验项目范围。账号或会话变化、归属冲突、fallback 歧义或任一来源读取失败时，备份应失败并保留原存储，不能生成看似完整但缺少证据的文件。
+
+fallback 迁移只有在 IndexedDB 写入完成后，且 localStorage 字节仍与迁移前完全一致时才能清理。迁移期间迟到的 fallback 写入会继续保留，并在下次读取时合并，不能因旧迁移任务收尾而被删除。
+
 ## 候选状态（2026-12-15，未部署）
 
 storage 候选仍在补两个 root review 缺口，不能视为最终冻结或生产已通过。完整包对无法按 JSON 保真的值（NaN、Map、稀疏数组、超预算深度/共享结构）typed fail-closed 的开发实现已通过 root UI **115 绿**与 preview guard **322 scenarios 绿**；canonical 递归挂起（127 调用）仍是已知风险。生产仍为 PR138 commit `08427428`（Cloudflare 5 stages success），当前未部署。今日 ADB 只读 refetch 证据保存在 `D:/Tools/artemis-local/adb-direct-readback-20261215/formal-gate-raw-v5-adb-refetch-20261215.json`（10697 bytes，SHA256 `3C40F6E49F821E1D567327A81CF63225794690ED40E647823BC93BCA8A627F32`）；不记录 payload、实体 ID 或凭据。

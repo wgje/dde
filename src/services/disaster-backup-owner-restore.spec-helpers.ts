@@ -355,27 +355,33 @@ export function registerDisasterBackupOwnerRestoreSpecs(
 
     const { client } = createBackupTableClient(tableData);
 
+    const conflictRecord = {
+      projectId: 'project-1',
+      ownerUserId: 'user-1',
+      localProject: createProject(),
+      remoteProject: undefined,
+      conflictedAt: '2026-03-10T00:00:00.000Z',
+      localVersion: 2,
+      reason: 'field_conflict',
+      conflictedFields: ['title'],
+      acknowledged: false,
+    };
     const conflictStorage = {
-      getAllConflicts: vi.fn().mockResolvedValue([
-        {
-          projectId: 'project-1',
-          ownerUserId: 'user-1',
-          localProject: createProject(),
-          remoteProject: undefined,
-          conflictedAt: '2026-03-10T00:00:00.000Z',
-          localVersion: 2,
-          reason: 'field_conflict',
-          conflictedFields: ['title'],
-          acknowledged: false,
-        },
-      ]),
+      readAllConflictEvidenceForExport: vi.fn(async (
+        expected: { ownerUserId: string; authFence: string },
+      ) => ({
+        status: 'captured' as const,
+        entries: expected.ownerUserId === conflictRecord.ownerUserId
+          ? [{ projectId: conflictRecord.projectId, indexedDb: conflictRecord, fallback: null }]
+          : [],
+      })),
     };
 
     const injector = Injector.create({
       providers: [
         { provide: DisasterBackupService, useClass: DisasterBackupService },
         { provide: LoggerService, useValue: { category: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }) } },
-        { provide: AuthService, useValue: { currentUserId: vi.fn(() => 'user-1') } },
+        { provide: AuthService, useValue: { currentUserId: vi.fn(() => 'user-1'), captureAuthIdentityFence: vi.fn(() => 'fence-user-1') } },
         { provide: UiStateService, useValue: { layoutDirection: signal('rtl'), floatingWindowPref: signal('fixed') } },
         {
           provide: BlackBoxService,

@@ -444,4 +444,82 @@ describe('durable handoff with late evidence (real IndexedDB)', () => {
     expect(await service.getConflictCount()).toBe(1);
     expect((await service.getConflict(projectId))?.localProject.name).toBe('Genuinely new pending edit');
   });
+  it.each(['single', 'list'] as const)(
+    'preserves a fallback late write when %s promotion commits an older preimage',
+    async mode => {
+      vi.spyOn(service as unknown as { refreshConflictCount(): Promise<void> }, 'refreshConflictCount')
+        .mockResolvedValue();
+      await service.saveConflict(conflict('Promoted base'));
+      const fallbackKey = `nanoflow.conflict.${owner}.${projectId}`;
+      localStorage.removeItem(fallbackKey);
+      const staleFallback: ConflictRecord = {
+        ...conflict('Promoted base'),
+        localVersion: 2,
+        conflictedAt: '2026-12-03T00:04:00.000Z',
+      };
+      localStorage.setItem(fallbackKey, JSON.stringify(staleFallback));
+      const lateFallback: ConflictRecord = {
+        ...conflict('Late fallback evidence'),
+        localVersion: 3,
+        conflictedAt: '2026-12-03T00:05:00.000Z',
+        operationConflicts: [operation('late-fallback-operation', 'Late fallback evidence')],
+      };
+      const lateRaw = JSON.stringify(lateFallback);
+      const target = service as unknown as {
+        commitConflictRecord(
+          db: IDBDatabase,
+          scopedRecord: ConflictRecord & { scopedId: string },
+          ownerUserId: string,
+        ): Promise<boolean>;
+      };
+      const commit = target.commitConflictRecord.bind(target);
+      vi.spyOn(target, 'commitConflictRecord').mockImplementationOnce(async (db, scopedRecord, ownerUserId) => {
+        const committed = await commit(db, scopedRecord, ownerUserId);
+        localStorage.setItem(fallbackKey, lateRaw);
+        return committed;
+      });
+
+      try {
+        const read = mode === 'single'
+          ? await service.getConflict(projectId)
+          : (await service.getAllConflicts())[0] ?? null;
+
+        expect(localStorage.getItem(fallbackKey)).toBe(lateRaw);
+        expect(read?.localVersion).toBe(3);
+        expect(JSON.stringify(read)).toContain('Late fallback evidence');
+
+        expect((await service.getConflict(projectId))?.localVersion).toBe(3);
+        expect(localStorage.getItem(fallbackKey)).toBeNull();
+      } finally {
+        localStorage.removeItem(fallbackKey);
+      }
+    },
+  );
+  it('preserves an independent legacy fallback when compare-and-clear matches only the scoped slot', () => {
+    const scopedKey = `nanoflow.conflict.${owner}.${projectId}`;
+    const legacyKey = `nanoflow.conflict.${projectId}`;
+    const scopedRaw = JSON.stringify(conflict('Scoped preimage'));
+    const legacyRaw = JSON.stringify(conflict('Late legacy evidence'));
+    localStorage.setItem(scopedKey, scopedRaw);
+    localStorage.setItem(legacyKey, legacyRaw);
+    const target = service as unknown as {
+      clearLocalStorageFallback(
+        projectId: string,
+        options: { ownerUserId: string; includeLegacyKey: boolean; expectedRaw: string },
+      ): boolean;
+    };
+
+    try {
+      expect(target.clearLocalStorageFallback(projectId, {
+        ownerUserId: owner,
+        includeLegacyKey: true,
+        expectedRaw: scopedRaw,
+      })).toBe(true);
+      expect(localStorage.getItem(scopedKey)).toBeNull();
+      expect(localStorage.getItem(legacyKey)).toBe(legacyRaw);
+    } finally {
+      localStorage.removeItem(scopedKey);
+      localStorage.removeItem(legacyKey);
+    }
+  });
 });

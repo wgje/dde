@@ -201,6 +201,7 @@ export class DisasterBackupService {
   private readonly dataSafetyAuditPersistence = new DataSafetyAuditPersistence();
   private readonly localStateReader = new DisasterBackupLocalStateReader({
     conflictStorage: this.conflictStorage,
+    captureAuthIdentityFence: () => this.auth.captureAuthIdentityFence(),
     externalSourceCache: this.externalSourceCache,
     attachmentUploadOutbox: this.attachmentUploadOutbox,
     attachmentCleanupOutbox: this.attachmentCleanupOutbox,

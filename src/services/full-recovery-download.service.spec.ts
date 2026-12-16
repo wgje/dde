@@ -775,7 +775,8 @@ async function readRetryQueueRows(): Promise<unknown[]> {
 
 function createRealReader(): DisasterBackupLocalStateReader {
   return new DisasterBackupLocalStateReader({
-    conflictStorage: { getAllConflicts: vi.fn().mockResolvedValue([]) },
+    conflictStorage: { readAllConflictEvidenceForExport: vi.fn().mockResolvedValue({ status: 'captured', entries: [] }) },
+    captureAuthIdentityFence: vi.fn(() => 'test-auth-fence'),
     externalSourceCache: { loadPendingLinks: vi.fn().mockResolvedValue([]) },
     attachmentUploadOutbox: {
       snapshotPendingUploadsForExport: vi.fn().mockResolvedValue({ records: [], legacyEvidence: [] }),

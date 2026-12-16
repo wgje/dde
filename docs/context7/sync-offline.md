@@ -164,6 +164,12 @@ Conflict-related services live in `src/services/`:
 
 Use the existing Result Pattern and error conversion. Supabase errors should go through `supabaseErrorToError()`.
 
+### Read-only backup conflict evidence and fallback promotion
+
+Ordinary `getConflict` and `getAllConflicts` reads may promote fallback records into IndexedDB. Promotion must re-read and merge the fallback preimage at the writer boundary and clear localStorage only when the stored bytes still match that exact preimage. A late fallback write keeps its bytes and is projected on subsequent reads rather than being discarded.
+
+Backup and inspect reads must not call those promotion paths. `DisasterBackupLocalStateReader` captures the auth identity fence and calls `readAllConflictEvidenceForExport({ ownerUserId, authFence })` once; that read-only enumeration uses one owner-index transaction plus fallback keys without a visible-project boundary, so orphan owner conflicts remain exportable. It fails closed on owner/fence changes, storage failures or ambiguous fallback slots, keeps a pure merged conflict view in `localState.conflicts`, and preserves the separate IndexedDB and fallback originals in `localState.conflictStorageEvidence`. Strict restore continues to validate package project scope, so orphan conflicts remain exportable evidence rather than silently disappearing.
+
 
 ## Focus console protocol priming
 

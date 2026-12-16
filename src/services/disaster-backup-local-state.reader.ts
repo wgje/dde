@@ -45,7 +45,8 @@ import { createOfflineCommandStore, type OfflineCommandStoreExport } from './syn
 import type { AttachmentRestoreHoldRegistryService } from './attachment-restore-hold-registry.service';
 import type { AttachmentRestoreHoldRegistrySnapshot } from './attachment-restore-hold-registry.types';
 import type { OfflineSyncCommandEnvelope } from './sync/offline-sync-command-envelope';
-import type { ConflictStorageService } from './conflict-storage.service';
+import { mergeConflictStorageSources } from './conflict-storage-source-merge.helpers';
+import type { ConflictEvidenceSourceEntry, ConflictRecord, ConflictStorageService } from './conflict-storage.service';
 import type { ExternalSourceCacheService } from '../app/core/external-sources/external-source-cache.service';
 import {
   buildRetryQueueMemoryEvidence,
@@ -121,8 +122,11 @@ interface RetryQueueUnknownOutcomeBackupFence {
   createdAt: number;
 }
 
+export type BackupConflictStorageEvidenceEntry = ConflictEvidenceSourceEntry;
+
 export interface DisasterBackupLocalStateReaderDeps {
-  conflictStorage: Pick<ConflictStorageService, 'getAllConflicts'>;
+  conflictStorage: Pick<ConflictStorageService, 'readAllConflictEvidenceForExport'>;
+  captureAuthIdentityFence: () => string;
   externalSourceCache: Pick<ExternalSourceCacheService, 'loadPendingLinks'>;
   attachmentUploadOutbox: {
     snapshotPendingUploadsForExport?: (ownerUserId: string) => Promise<PendingAttachmentUploadExportSnapshot>;
@@ -141,8 +145,9 @@ export interface DisasterBackupLocalStateReaderDeps {
   ) => RetryQueueMemorySnapshot | Promise<RetryQueueMemorySnapshot>;
 }
 
-type DisasterBackupLocalStateWithAttachmentEvidence = BackupLocalState & {
+export type DisasterBackupLocalState = BackupLocalState & {
   attachmentUploadLegacyEvidence?: PendingAttachmentUploadLegacyEvidence[];
+  conflictStorageEvidence?: BackupConflictStorageEvidenceEntry[];
 };
 
 interface DisasterBackupLocalStateParts {
@@ -162,6 +167,7 @@ interface DisasterBackupLocalStateParts {
   deadLetters: unknown[];
   focusConflictArchives: BackupLocalState['focusConflictArchives'];
   conflicts: BackupLocalState['conflicts'];
+  conflictStorageEvidence?: BackupConflictStorageEvidenceEntry[];
   externalSourcePendingLinks: BackupLocalState['externalSourcePendingLinks'];
   attachmentUploadOutbox: {
     records: BackupPendingAttachmentUpload[];
@@ -199,7 +205,7 @@ export class DisasterBackupLocalStateReader {
     visibleProjectIds: Set<string>,
     snapshotOwnerUserId: string | null = ownerUserId,
     options: { requireRestorableMemoryCoverage?: boolean } = {},
-  ): Promise<BackupLocalState> {
+  ): Promise<DisasterBackupLocalState> {
     const parts = await this.readLocalStateParts(
       ownerUserId,
       visibleProjectIds,
@@ -220,7 +226,7 @@ export class DisasterBackupLocalStateReader {
     ownerUserId: string,
     visibleProjectIds: Set<string>,
   ): Promise<{
-    localState: BackupLocalState;
+    localState: DisasterBackupLocalState;
     projectCursorRead: DisasterBackupProjectCursorReadReceipt | null;
   }> {
     const parts = await this.readLocalStateParts(ownerUserId, visibleProjectIds, ownerUserId);
@@ -249,7 +255,7 @@ export class DisasterBackupLocalStateReader {
       legacyRetryReviewDevice,
       legacyActionReview,
       deadLetterState,
-      conflicts,
+      conflictRead,
       externalSourcePendingLinks,
       attachmentUploadOutbox,
       attachmentCleanupOutbox,
@@ -268,7 +274,7 @@ export class DisasterBackupLocalStateReader {
       this.readLegacyActionReview(ownerUserId),
       ownerUserId ? readFocusArchiveDeadLetterExportSnapshot(ownerUserId)
         : Promise.resolve({ deadLetters: [], focusConflictArchives: null, actionQueue: null }),
-      this.deps.conflictStorage.getAllConflicts({ includeResolved: true }),
+      this.readConflictStorageEvidence(ownerUserId),
       this.deps.externalSourceCache.loadPendingLinks(),
       this.readAttachmentUploadOutbox(ownerUserId, strictAttachmentExport),
       this.readAttachmentCleanupOutbox(ownerUserId),
@@ -300,7 +306,10 @@ export class DisasterBackupLocalStateReader {
       actionQueue,
       deadLetters,
       focusConflictArchives,
-      conflicts,
+      conflicts: conflictRead.conflicts,
+      ...(conflictRead.evidence.length > 0
+        ? { conflictStorageEvidence: conflictRead.evidence }
+        : {}),
       externalSourcePendingLinks,
       attachmentUploadOutbox,
       attachmentCleanupOutbox,
@@ -310,12 +319,41 @@ export class DisasterBackupLocalStateReader {
     };
   }
 
+  private async readConflictStorageEvidence(
+    ownerUserId: string | null,
+  ): Promise<{ conflicts: ConflictRecord[]; evidence: BackupConflictStorageEvidenceEntry[] }> {
+    if (!ownerUserId) return { conflicts: [], evidence: [] };
+    const authFence = this.deps.captureAuthIdentityFence();
+    if (typeof authFence !== 'string' || authFence.length === 0) {
+      throw new Error('Conflict backup requires an explicit auth fence');
+    }
+    if (typeof this.deps.conflictStorage.readAllConflictEvidenceForExport !== 'function') {
+      throw new Error('Conflict readonly evidence reader is unavailable');
+    }
+
+    const result = await this.deps.conflictStorage.readAllConflictEvidenceForExport({
+      ownerUserId,
+      authFence,
+    });
+    if (result.status !== 'captured') {
+      throw new Error(`Conflict evidence read failed: ${result.status}`);
+    }
+    const conflicts = result.entries.flatMap(entry => {
+      const merged = mergeConflictStorageSources(entry.indexedDb, entry.fallback);
+      return merged ? [merged] : [];
+    });
+    if (this.deps.captureAuthIdentityFence() !== authFence) {
+      throw new Error('Conflict evidence auth fence changed during backup read');
+    }
+    return { conflicts, evidence: result.entries };
+  }
+
   private buildLocalState(
     ownerUserId: string | null,
     visibleProjectIds: Set<string>,
     parts: DisasterBackupLocalStateParts,
     snapshotOwnerUserId: string | null,
-  ): DisasterBackupLocalStateWithAttachmentEvidence {
+  ): DisasterBackupLocalState {
     const pendingWrites = snapshotOwnerUserId ? offlineSnapshotWriteOrder.exportOwner(snapshotOwnerUserId) : [];
     return {
       offlineSnapshot: {
@@ -344,6 +382,9 @@ export class DisasterBackupLocalStateReader {
       deadLetters: parts.deadLetters,
       focusConflictArchives: parts.focusConflictArchives,
       conflicts: parts.conflicts,
+      ...(parts.conflictStorageEvidence
+        ? { conflictStorageEvidence: parts.conflictStorageEvidence }
+        : {}),
       taskTombstones: this.readTaskTombstones(visibleProjectIds),
       connectionTombstones: this.readConnectionTombstones(visibleProjectIds),
       externalSourcePendingLinks: parts.externalSourcePendingLinks,

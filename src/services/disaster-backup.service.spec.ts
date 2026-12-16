@@ -122,17 +122,30 @@ function createLocalBackupService(
   return Injector.create({ providers: [
     { provide: DisasterBackupService, useClass: DisasterBackupService },
     { provide: LoggerService, useValue: { category: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }) } },
-    { provide: AuthService, useValue: { currentUserId: vi.fn(currentUserId) } },
+    { provide: AuthService, useValue: { currentUserId: vi.fn(currentUserId), captureAuthIdentityFence: vi.fn(() => `fence-${currentUserId() ?? 'none'}`) } },
     { provide: ThemeService, useValue: { theme: signal('forest'), colorMode: signal('dark') } },
     { provide: UiStateService, useValue: { layoutDirection: signal('ltr'), floatingWindowPref: signal('auto') } },
     { provide: PreferenceService, useValue: { autoResolveConflicts: signal(false) } },
     { provide: FocusPreferenceService, useValue: { preferences: signal({}), getPreferences: vi.fn(() => ({})) } },
     { provide: BlackBoxService, useValue: { entriesMap: signal(new Map(entries.map(row => [String(row['id']), row]))) } },
     { provide: ConflictStorageService, useValue: {
-      // Match the actual pending projection: retirement evidence is opt-in.
-      getAllConflicts: vi.fn((options: { includeResolved?: boolean } = {}) => Promise.resolve(
-        conflicts.filter(record => options.includeResolved || !record['acknowledged']),
-      )),
+      readAllConflictEvidenceForExport: vi.fn((expected: { ownerUserId: string }) => {
+        const byProject = new Map<string, Record<string, unknown>>();
+        for (const record of conflicts) {
+          const projectId = record['projectId'];
+          const ownerUserId = record['ownerUserId'];
+          if (typeof projectId === 'string'
+            && (!ownerUserId || ownerUserId === expected.ownerUserId)) {
+            byProject.set(projectId, record);
+          }
+        }
+        return Promise.resolve({
+          status: 'captured',
+          entries: [...byProject].map(([projectId, record]) => ({
+            projectId, indexedDb: null, fallback: record,
+          })),
+        });
+      }),
     } },
     { provide: SupabaseClientService, useValue: { isConfigured: false, client: vi.fn(() => null) } },
     { provide: ExternalSourceLinkService, useValue: {
@@ -160,13 +173,13 @@ function createRemoteBackupService(
   return Injector.create({ providers: [
     { provide: DisasterBackupService, useClass: DisasterBackupService },
     { provide: LoggerService, useValue: { category: () => logger } },
-    { provide: AuthService, useValue: { currentUserId: vi.fn(() => 'user-1') } },
+    { provide: AuthService, useValue: { currentUserId: vi.fn(() => 'user-1'), captureAuthIdentityFence: vi.fn(() => 'fence-user-1') } },
     { provide: ThemeService, useValue: { theme: signal('forest'), colorMode: signal('dark') } },
     { provide: UiStateService, useValue: { layoutDirection: signal('rtl'), floatingWindowPref: signal('fixed') } },
     { provide: PreferenceService, useValue: { autoResolveConflicts: signal(false) } },
     { provide: FocusPreferenceService, useValue: { preferences: signal({}), getPreferences: vi.fn(() => ({})) } },
     { provide: BlackBoxService, useValue: { entriesMap: signal(new Map()) } },
-    { provide: ConflictStorageService, useValue: { getAllConflicts: vi.fn().mockResolvedValue([]) } },
+    { provide: ConflictStorageService, useValue: { readAllConflictEvidenceForExport: vi.fn().mockResolvedValue({ status: 'captured', entries: [] }) } },
     { provide: SupabaseClientService, useValue: { isConfigured: true, client: vi.fn(() => client) } },
     { provide: ExternalSourceLinkService, useValue: { ensureLoaded: vi.fn().mockResolvedValue(undefined), activeLinksForTask: vi.fn(() => []) } },
     { provide: ExternalSourceCacheService, useValue: { loadPendingLinks: vi.fn().mockResolvedValue([]) } },
@@ -177,7 +190,7 @@ function createRemoteBackupService(
 function createActionQueueOwnerStorageService(): ActionQueueOwnerStorageService {
   return Injector.create({ providers: [
     { provide: ActionQueueOwnerStorageService, useClass: ActionQueueOwnerStorageService },
-    { provide: AuthService, useValue: { currentUserId: vi.fn(() => 'user-1') } },
+    { provide: AuthService, useValue: { currentUserId: vi.fn(() => 'user-1'), captureAuthIdentityFence: vi.fn(() => 'fence-user-1') } },
     { provide: QueueBackupService, useValue: { backupQueue: vi.fn() } },
     { provide: LoggerService, useValue: { category: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }) } },
     { provide: ToastService, useValue: { info: vi.fn(), error: vi.fn(), warning: vi.fn() } },
@@ -306,13 +319,13 @@ describe('DisasterBackupService', () => {
       providers: [
         { provide: DisasterBackupService, useClass: DisasterBackupService },
         { provide: LoggerService, useValue: { category: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }) } },
-        { provide: AuthService, useValue: { currentUserId: vi.fn(() => 'user-1') } },
+        { provide: AuthService, useValue: { currentUserId: vi.fn(() => 'user-1'), captureAuthIdentityFence: vi.fn(() => 'fence-user-1') } },
         { provide: ThemeService, useValue: { theme: signal('forest'), colorMode: signal('dark') } },
         { provide: UiStateService, useValue: { layoutDirection: signal('rtl'), floatingWindowPref: signal('fixed') } },
         { provide: PreferenceService, useValue: { autoResolveConflicts: signal(false) } },
         { provide: FocusPreferenceService, useValue: { preferences: signal({}), getPreferences: vi.fn(() => ({})) } },
         { provide: BlackBoxService, useValue: { entriesMap: signal(new Map()) } },
-        { provide: ConflictStorageService, useValue: { getAllConflicts: vi.fn().mockResolvedValue([]) } },
+        { provide: ConflictStorageService, useValue: { readAllConflictEvidenceForExport: vi.fn().mockResolvedValue({ status: 'captured', entries: [] }) } },
         { provide: SupabaseClientService, useValue: { isConfigured: true, client: vi.fn(() => client) } },
         { provide: ExternalSourceLinkService, useValue: { ensureLoaded: vi.fn().mockResolvedValue(undefined), activeLinksForTask: vi.fn(() => []) } },
         { provide: ExternalSourceCacheService, useValue: { loadPendingLinks: vi.fn().mockResolvedValue([]) } },
@@ -361,13 +374,13 @@ describe('DisasterBackupService', () => {
       providers: [
         { provide: DisasterBackupService, useClass: DisasterBackupService },
         { provide: LoggerService, useValue: { category: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }) } },
-        { provide: AuthService, useValue: { currentUserId: vi.fn(() => 'user-1') } },
+        { provide: AuthService, useValue: { currentUserId: vi.fn(() => 'user-1'), captureAuthIdentityFence: vi.fn(() => 'fence-user-1') } },
         { provide: ThemeService, useValue: { theme: signal('forest'), colorMode: signal('dark') } },
         { provide: UiStateService, useValue: { layoutDirection: signal('rtl'), floatingWindowPref: signal('fixed') } },
         { provide: PreferenceService, useValue: { autoResolveConflicts: signal(false) } },
         { provide: FocusPreferenceService, useValue: { preferences: signal({}), getPreferences: vi.fn(() => ({})) } },
         { provide: BlackBoxService, useValue: { entriesMap: signal(new Map()) } },
-        { provide: ConflictStorageService, useValue: { getAllConflicts: vi.fn().mockResolvedValue([]) } },
+        { provide: ConflictStorageService, useValue: { readAllConflictEvidenceForExport: vi.fn().mockResolvedValue({ status: 'captured', entries: [] }) } },
         { provide: SupabaseClientService, useValue: { isConfigured: true, client: vi.fn(() => client) } },
         { provide: ExternalSourceLinkService, useValue: { ensureLoaded: vi.fn().mockResolvedValue(undefined), activeLinksForTask: vi.fn(() => []) } },
         { provide: ExternalSourceCacheService, useValue: { loadPendingLinks: vi.fn().mockResolvedValue([]) } },
@@ -410,13 +423,13 @@ describe('DisasterBackupService', () => {
       providers: [
         { provide: DisasterBackupService, useClass: DisasterBackupService },
         { provide: LoggerService, useValue: { category: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }) } },
-        { provide: AuthService, useValue: { currentUserId: vi.fn(() => null) } },
+        { provide: AuthService, useValue: { currentUserId: vi.fn(() => null), captureAuthIdentityFence: vi.fn(() => 'fence-none') } },
         { provide: ThemeService, useValue: { theme: signal('forest'), colorMode: signal('dark') } },
         { provide: UiStateService, useValue: { layoutDirection: signal('ltr'), floatingWindowPref: signal('auto') } },
         { provide: PreferenceService, useValue: { autoResolveConflicts: signal(false) } },
         { provide: FocusPreferenceService, useValue: { preferences: signal({}), getPreferences: vi.fn(() => ({})) } },
         { provide: BlackBoxService, useValue: { entriesMap: signal(new Map()) } },
-        { provide: ConflictStorageService, useValue: { getAllConflicts: vi.fn().mockResolvedValue([]) } },
+        { provide: ConflictStorageService, useValue: { readAllConflictEvidenceForExport: vi.fn().mockResolvedValue({ status: 'captured', entries: [] }) } },
         { provide: SupabaseClientService, useValue: { isConfigured: false, client: vi.fn(() => null) } },
         { provide: ExternalSourceLinkService, useValue: { ensureLoaded: vi.fn().mockResolvedValue(undefined), activeLinksForTask: vi.fn(() => []) } },
         { provide: ExternalSourceCacheService, useValue: { loadPendingLinks: vi.fn().mockResolvedValue([]) } },
@@ -541,7 +554,7 @@ describe('DisasterBackupService', () => {
     try {
       const evidence = await createLocalBackupService().readRawExportEvidence(
         () => [createProject()],
-        { ownerUserId: 'user-1', authFence: null },
+        { ownerUserId: 'user-1', authFence: 'fence-user-1' },
       );
       expect(evidence.localState.userPreferences).toMatchObject({
         schemaVersion: 1,
@@ -1447,13 +1460,13 @@ describe('DisasterBackupService', () => {
       providers: [
         { provide: DisasterBackupService, useClass: DisasterBackupService },
         { provide: LoggerService, useValue: { category: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }) } },
-        { provide: AuthService, useValue: { currentUserId: vi.fn(() => 'user-1') } },
+        { provide: AuthService, useValue: { currentUserId: vi.fn(() => 'user-1'), captureAuthIdentityFence: vi.fn(() => 'fence-user-1') } },
         { provide: ThemeService, useValue: { theme: signal('forest'), colorMode: signal('dark') } },
         { provide: UiStateService, useValue: { layoutDirection: signal('ltr'), floatingWindowPref: signal('auto') } },
         { provide: PreferenceService, useValue: { autoResolveConflicts: signal(false) } },
         { provide: FocusPreferenceService, useValue: { preferences: signal({}), getPreferences: vi.fn(() => ({})) } },
         { provide: BlackBoxService, useValue: { entriesMap: signal(new Map()) } },
-        { provide: ConflictStorageService, useValue: { getAllConflicts: vi.fn().mockResolvedValue([]) } },
+        { provide: ConflictStorageService, useValue: { readAllConflictEvidenceForExport: vi.fn().mockResolvedValue({ status: 'captured', entries: [] }) } },
         { provide: SupabaseClientService, useValue: { isConfigured: false, client: vi.fn(() => null) } },
         { provide: ExternalSourceLinkService, useValue: { ensureLoaded: vi.fn(), activeLinksForTask: vi.fn(() => []) } },
         { provide: ExternalSourceCacheService, useValue: { loadPendingLinks: vi.fn().mockResolvedValue([]) } },
@@ -1486,13 +1499,13 @@ describe('DisasterBackupService', () => {
       providers: [
         { provide: DisasterBackupService, useClass: DisasterBackupService },
         { provide: LoggerService, useValue: { category: () => logger } },
-        { provide: AuthService, useValue: { currentUserId: vi.fn(() => 'user-1') } },
+        { provide: AuthService, useValue: { currentUserId: vi.fn(() => 'user-1'), captureAuthIdentityFence: vi.fn(() => 'fence-user-1') } },
         { provide: ThemeService, useValue: { theme: signal('forest'), colorMode: signal('dark') } },
         { provide: UiStateService, useValue: { layoutDirection: signal('rtl'), floatingWindowPref: signal('fixed') } },
         { provide: PreferenceService, useValue: { autoResolveConflicts: signal(false) } },
         { provide: FocusPreferenceService, useValue: { preferences: signal({}), getPreferences: vi.fn(() => ({})) } },
         { provide: BlackBoxService, useValue: { entriesMap: signal(new Map()) } },
-        { provide: ConflictStorageService, useValue: { getAllConflicts: vi.fn().mockResolvedValue([]) } },
+        { provide: ConflictStorageService, useValue: { readAllConflictEvidenceForExport: vi.fn().mockResolvedValue({ status: 'captured', entries: [] }) } },
         { provide: SupabaseClientService, useValue: { isConfigured: true, client: vi.fn(() => client) } },
         { provide: ExternalSourceLinkService, useValue: { ensureLoaded: vi.fn().mockResolvedValue(undefined), activeLinksForTask: vi.fn(() => []) } },
         { provide: ExternalSourceCacheService, useValue: { loadPendingLinks: vi.fn().mockResolvedValue([]) } },
@@ -1579,7 +1592,7 @@ describe('DisasterBackupService', () => {
         { provide: DisasterBackupService, useClass: DisasterBackupService },
         { provide: ConflictStorageService, useClass: ConflictStorageService },
         { provide: LoggerService, useValue: { category: () => logger } },
-        { provide: AuthService, useValue: { currentUserId: vi.fn(() => currentUserId) } },
+        { provide: AuthService, useValue: { currentUserId: vi.fn(() => currentUserId), captureAuthIdentityFence: vi.fn(() => `fence-${currentUserId}`) } },
         { provide: ThemeService, useValue: { theme: signal('forest'), colorMode: signal('dark') } },
         { provide: UiStateService, useValue: { layoutDirection: signal('rtl'), floatingWindowPref: signal('fixed') } },
         { provide: PreferenceService, useValue: { autoResolveConflicts: signal(false) } },
@@ -1606,6 +1619,14 @@ describe('DisasterBackupService', () => {
       conflictedFields: ['title'],
       acknowledged: false,
     });
+    await conflictStorage.saveConflict({
+      projectId: 'orphan-project',
+      localProject: { ...createProject(), id: 'orphan-project', name: 'Orphan Evidence' },
+      conflictedAt: '2026-03-12T00:01:00.000Z',
+      localVersion: 5,
+      reason: 'field_conflict',
+      acknowledged: false,
+    });
 
     currentUserId = 'user-2';
     await conflictStorage.saveConflict({
@@ -1621,17 +1642,69 @@ describe('DisasterBackupService', () => {
     });
 
     currentUserId = 'user-1';
+    await conflictStorage.refreshConflictCount();
+    const fallbackKey = 'nanoflow.conflict.user-1.project-1';
+    const fallbackRaw = JSON.stringify({
+      projectId: 'project-1',
+      ownerUserId: 'user-1',
+      localProject: { ...createProject(), name: 'Fallback Mirror' },
+      conflictedAt: '2026-03-11T23:59:00.000Z',
+      localVersion: 2,
+      reason: 'field_conflict',
+      acknowledged: false,
+    });
+    localStorage.setItem(fallbackKey, fallbackRaw);
+    const orphanFallbackKey = 'nanoflow.conflict.user-1.orphan-project';
+    const orphanFallbackRaw = JSON.stringify({
+      projectId: 'orphan-project',
+      ownerUserId: 'user-1',
+      localProject: { ...createProject(), id: 'orphan-project', name: 'Orphan Fallback' },
+      conflictedAt: '2026-03-12T00:02:00.000Z',
+      localVersion: 6,
+      reason: 'field_conflict',
+      acknowledged: false,
+    });
+    localStorage.setItem(orphanFallbackKey, orphanFallbackRaw);
+    const getAllConflictsSpy = vi.spyOn(conflictStorage, 'getAllConflicts');
     const payload = await service.buildLocalPayload([createProject()], {
       autoBackupEnabled: true,
       autoBackupIntervalMs: 900000,
     });
 
+    expect(getAllConflictsSpy).not.toHaveBeenCalled();
+    expect(localStorage.getItem(fallbackKey)).toBe(fallbackRaw);
+    expect(localStorage.getItem(orphanFallbackKey)).toBe(orphanFallbackRaw);
     expect(payload.localState?.conflicts).toEqual([
+      expect.objectContaining({
+        ownerUserId: 'user-1',
+        projectId: 'orphan-project',
+        localVersion: 6,
+        localProject: expect.objectContaining({ name: 'Orphan Fallback' }),
+      }),
       expect.objectContaining({
         ownerUserId: 'user-1',
         projectId: 'project-1',
         reason: 'field_conflict',
         localProject: expect.objectContaining({ name: 'Inbox' }),
+      }),
+    ]);
+    const evidence = (payload.localState as {
+      conflictStorageEvidence?: Array<{
+        projectId: string;
+        indexedDb: { localProject: { name: string } } | null;
+        fallback: { localProject: { name: string } } | null;
+      }>;
+    } | undefined)?.conflictStorageEvidence;
+    expect(evidence).toEqual([
+      expect.objectContaining({
+        projectId: 'orphan-project',
+        indexedDb: expect.objectContaining({ localProject: expect.objectContaining({ name: 'Orphan Evidence' }) }),
+        fallback: expect.objectContaining({ localProject: expect.objectContaining({ name: 'Orphan Fallback' }) }),
+      }),
+      expect.objectContaining({
+        projectId: 'project-1',
+        indexedDb: expect.objectContaining({ localProject: expect.objectContaining({ name: 'Inbox' }) }),
+        fallback: expect.objectContaining({ localProject: expect.objectContaining({ name: 'Fallback Mirror' }) }),
       }),
     ]);
   });
