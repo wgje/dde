@@ -27,6 +27,7 @@ import { SyncStateService } from '../../core-bridge';
 import { LoggerService } from '../logger.service';
 import { BeforeUnloadManagerService } from '../before-unload-manager.service';
 import { SyncCoordinatorService } from '../sync-coordinator.service';
+import { ProjectStateService } from '../project-state.service';
 import { ActivatedRouteSnapshot, RouterStateSnapshot } from '@angular/router';
 
 describe('UnsavedChangesGuard', () => {
@@ -38,6 +39,7 @@ describe('UnsavedChangesGuard', () => {
     flushPendingPersist: ReturnType<typeof vi.fn>;
     flushPendingPersistToCloud: ReturnType<typeof vi.fn>;
     hasPendingLocalChanges: ReturnType<typeof vi.fn>;
+    hasPendingChangesForProject: ReturnType<typeof vi.fn>;
   };
   
   const mockLogger = {
@@ -63,6 +65,7 @@ describe('UnsavedChangesGuard', () => {
       flushPendingPersist: vi.fn(),
       flushPendingPersistToCloud: vi.fn().mockResolvedValue(false),
       hasPendingLocalChanges: vi.fn().mockReturnValue(false),
+      hasPendingChangesForProject: vi.fn().mockReturnValue(false),
     };
     
     const injector = Injector.create({
@@ -70,6 +73,7 @@ describe('UnsavedChangesGuard', () => {
         UnsavedChangesGuard,
         { provide: SyncStateService, useValue: mockSyncService },
         { provide: SyncCoordinatorService, useValue: mockSyncCoordinator },
+        { provide: ProjectStateService, useValue: { activeProjectId: vi.fn(() => 'project-1') } },
         { provide: LoggerService, useValue: mockLogger },
       ],
     });
@@ -136,6 +140,27 @@ describe('UnsavedChangesGuard', () => {
       expect(result).toBe(true);
     });
     
+    it('durable queue handoff after flush should allow route leave without a false save failure', async () => {
+      mockSyncService.syncState.mockReturnValue({ pendingCount: 0, isSyncing: false });
+      mockSyncCoordinator.hasPendingLocalChanges.mockReturnValue(true);
+      mockSyncCoordinator.flushPendingPersistToCloud.mockImplementation(async () => {
+        mockSyncCoordinator.hasPendingChangesForProject.mockReturnValue(true);
+        return false;
+      });
+      const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+
+      const result = await canDeactivateWithFakeTimers(
+        null,
+        '/projects/project-1',
+        '/projects/project-2',
+      );
+
+      expect(result).toBe(true);
+      expect(confirmSpy).not.toHaveBeenCalled();
+      expect(mockSyncCoordinator.flushPendingPersist).toHaveBeenCalledTimes(1);
+      confirmSpy.mockRestore();
+    });
+
     it('非保护路由应直接允许离开', async () => {
       mockSyncService.syncState.mockReturnValue({
         pendingCount: 5,
@@ -542,6 +567,7 @@ describe('ProjectSwitchGuardService', () => {
     flushPendingPersist: ReturnType<typeof vi.fn>;
     flushPendingPersistToCloud: ReturnType<typeof vi.fn>;
     hasPendingLocalChanges: ReturnType<typeof vi.fn>;
+    hasPendingChangesForProject: ReturnType<typeof vi.fn>;
   };
   
   const mockLogger = {
@@ -566,6 +592,7 @@ describe('ProjectSwitchGuardService', () => {
       flushPendingPersist: vi.fn(),
       flushPendingPersistToCloud: vi.fn().mockResolvedValue(false),
       hasPendingLocalChanges: vi.fn().mockReturnValue(false),
+      hasPendingChangesForProject: vi.fn().mockReturnValue(false),
     };
     
     const injector = Injector.create({
@@ -573,6 +600,7 @@ describe('ProjectSwitchGuardService', () => {
         ProjectSwitchGuardService,
         { provide: SyncStateService, useValue: mockSyncService },
         { provide: SyncCoordinatorService, useValue: mockSyncCoordinator },
+        { provide: ProjectStateService, useValue: { activeProjectId: vi.fn(() => 'project-1') } },
         { provide: LoggerService, useValue: mockLogger },
       ],
     });
@@ -661,7 +689,23 @@ describe('ProjectSwitchGuardService', () => {
       confirmSpy.mockRestore();
     });
 
-    it('本地 dirty 标记存在时，即使同步计数为零也应询问用户', async () => {
+    it('durable enqueue resolves the local pending flag so switching proceeds without a confirm', async () => {
+      mockSyncCoordinator.hasPendingLocalChanges.mockReturnValue(true);
+      mockSyncCoordinator.flushPendingPersistToCloud.mockImplementation(async () => {
+        mockSyncCoordinator.hasPendingChangesForProject.mockReturnValue(true);
+        return false;
+      });
+      const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+
+      const result = await service.canSwitchProject();
+
+      expect(result).toBe('proceed');
+      expect(confirmSpy).not.toHaveBeenCalled();
+      expect(mockSyncCoordinator.flushPendingPersist).toHaveBeenCalledTimes(1);
+      confirmSpy.mockRestore();
+    });
+
+    it('本地 dirty 标记无法完成耐久交接时，先尝试保存再询问用户', async () => {
       mockSyncCoordinator.hasPendingLocalChanges.mockReturnValue(true);
       const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
 
@@ -669,7 +713,11 @@ describe('ProjectSwitchGuardService', () => {
 
       expect(result).toBe('cancel');
       expect(confirmSpy).toHaveBeenCalledWith(expect.stringContaining('未同步的更改'));
-      expect(mockSyncCoordinator.flushPendingPersist).not.toHaveBeenCalled();
+      expect(mockSyncCoordinator.flushPendingPersist).toHaveBeenCalledTimes(1);
+      expect(mockSyncCoordinator.flushPendingPersistToCloud).toHaveBeenCalledWith(
+        'project-switch',
+        { force: true },
+      );
       confirmSpy.mockRestore();
     });
 

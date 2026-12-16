@@ -24,6 +24,7 @@ export interface WorkspaceShellRouteSyncControllerOptions {
   resolveStartupProjectFallbackId: (projects: readonly { id: string }[]) => string | null;
   navigateRootStartupToTextProject: (projectId: string) => void;
   navigate: (commands: string[], options?: WorkspaceShellRouteNavigateOptions) => Promise<unknown> | unknown;
+  isNavigationInProgress?: () => boolean;
   warn: (message: string, error: unknown) => void;
   subscribeToRouteEvents?: (
     listener: (event: unknown) => void,
@@ -33,6 +34,9 @@ export interface WorkspaceShellRouteSyncControllerOptions {
 
 export class WorkspaceShellRouteSyncController {
   private readonly routeEvents: WorkspaceShellRouteEventSubscriptionController;
+  private lastObservedRouteProjectId: string | null | undefined;
+  private lastObservedActiveProjectId: string | null | undefined;
+  private pendingProgrammaticProjectId: string | null = null;
 
   constructor(private readonly options: WorkspaceShellRouteSyncControllerOptions) {
     this.routeEvents = new WorkspaceShellRouteEventSubscriptionController({
@@ -59,31 +63,47 @@ export class WorkspaceShellRouteSyncController {
 
   syncStateFromRoute(): void {
     const projectId = readWorkspaceShellRouteProjectId(this.options.route());
+    const activeProjectId = this.options.activeProjectId();
     const projects = this.options.projects();
     const canAuthoritativelyRejectProjectRoute = this.options.canAuthoritativelyRejectProjectRoute();
+    const routeProjectChanged = this.lastObservedRouteProjectId !== undefined
+      && projectId !== this.lastObservedRouteProjectId;
+    // A null -> project transition is startup/snapshot hydration, not a user
+    // selection; the route/deep link keeps priority until an active project
+    // already exists and is explicitly changed.
+    const activeProjectChanged = this.lastObservedActiveProjectId !== undefined
+      && this.lastObservedActiveProjectId !== null
+      && activeProjectId !== this.lastObservedActiveProjectId;
+    const pendingProgrammaticSelection = this.pendingProgrammaticProjectId !== null
+      && this.pendingProgrammaticProjectId === activeProjectId
+      && activeProjectId !== projectId;
+    if (routeProjectChanged) this.pendingProgrammaticProjectId = null;
+    this.lastObservedRouteProjectId = projectId;
+    this.lastObservedActiveProjectId = activeProjectId;
 
     if (!projectId) {
-      const activeProjectId = this.options.activeProjectId();
-      if (activeProjectId) {
-        this.options.navigateRootStartupToTextProject(activeProjectId);
-        return;
-      }
-
-      if (projects.length === 0) {
-        return;
-      }
-
-      const fallbackProjectId = this.options.resolveStartupProjectFallbackId(projects);
-      if (fallbackProjectId) {
-        this.options.switchActiveProject(fallbackProjectId);
-        this.options.navigateRootStartupToTextProject(fallbackProjectId);
-      }
+      this.syncProjectlessRoute(activeProjectId, projects);
       return;
     }
 
     const projectExists = projects.some(project => project.id === projectId);
     const isAuthoritativelyAccessible = !canAuthoritativelyRejectProjectRoute
       || this.options.isProjectAuthoritativelyAccessible(projectId);
+    if (this.shouldPreferProgrammaticActiveProject({
+      routeProjectId: projectId,
+      activeProjectId,
+      projects,
+      routeProjectChanged,
+      activeProjectChanged: activeProjectChanged || pendingProgrammaticSelection,
+      canAuthoritativelyRejectProjectRoute,
+    }) && activeProjectId) {
+      this.pendingProgrammaticProjectId = activeProjectId;
+      if (!pendingProgrammaticSelection && !this.options.isNavigationInProgress?.()) {
+        this.updateUrlForProject(activeProjectId);
+      }
+      return;
+    }
+    if (activeProjectId === projectId) this.pendingProgrammaticProjectId = null;
     if (projectExists && isAuthoritativelyAccessible) {
       this.options.switchActiveProject(projectId);
       return;
@@ -94,6 +114,39 @@ export class WorkspaceShellRouteSyncController {
     }
 
     this.navigate(['/projects']);
+  }
+
+  private syncProjectlessRoute(
+    activeProjectId: string | null,
+    projects: readonly { id: string }[],
+  ): void {
+    if (activeProjectId) {
+      this.options.navigateRootStartupToTextProject(activeProjectId);
+      return;
+    }
+    if (projects.length === 0) return;
+    const fallbackProjectId = this.options.resolveStartupProjectFallbackId(projects);
+    if (fallbackProjectId) {
+      this.options.switchActiveProject(fallbackProjectId);
+      this.options.navigateRootStartupToTextProject(fallbackProjectId);
+    }
+  }
+
+  private shouldPreferProgrammaticActiveProject(input: {
+    routeProjectId: string;
+    activeProjectId: string | null;
+    projects: readonly { id: string }[];
+    routeProjectChanged: boolean;
+    activeProjectChanged: boolean;
+    canAuthoritativelyRejectProjectRoute: boolean;
+  }): boolean {
+    return input.activeProjectChanged
+      && !input.routeProjectChanged
+      && !!input.activeProjectId
+      && input.activeProjectId !== input.routeProjectId
+      && input.projects.some(project => project.id === input.activeProjectId)
+      && (!input.canAuthoritativelyRejectProjectRoute
+        || this.options.isProjectAuthoritativelyAccessible(input.activeProjectId));
   }
 
   updateUrlForProject(projectId: string): void {

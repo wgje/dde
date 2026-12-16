@@ -1123,6 +1123,72 @@ export function registerTaskSyncOperationsRpcUpsertSpecs(
     expect(mockRetryQueue.commitTaskReplay).not.toHaveBeenCalled();
   });
 
+  describe('task replay remote evidence readback', () => {
+    it('reads the exact owner-scoped task row without dispatching a write', async () => {
+      const { service, mockClient, mockSyncRpcClient } = getContext();
+      const task = createTask({ id: 'task-evidence-read' });
+      const row = {
+        id: task.id, project_id: 'project-1', title: 'remote title', content: 'remote content',
+        updated_at: '2026-12-16T00:03:30.000Z',
+      };
+      let selectedFields = '';
+      mockClient.from.mockImplementationOnce((table: string) => {
+        expect(table).toBe('tasks');
+        return {
+          select: vi.fn((fields: string) => {
+            selectedFields = fields;
+            return {
+              eq: vi.fn(() => ({
+                eq: vi.fn(() => ({ maybeSingle: vi.fn(async () => ({ data: row, error: null })) })),
+              })),
+            };
+          }),
+        };
+      });
+
+      const result = await service.readTaskReplayRemoteEvidence(task, 'project-1', 'user-1');
+
+      expect(result).toMatchObject({
+        status: 'ready',
+        evidence: {
+          ownerUserId: 'user-1', projectId: 'project-1', taskId: task.id, row,
+          readAt: expect.any(String),
+        },
+      });
+      expect(selectedFields).toContain('updated_at');
+      expect(mockSyncRpcClient.upsertTask).not.toHaveBeenCalled();
+    });
+
+    it('fails closed when the active session belongs to a different owner', async () => {
+      const { service, mockClient } = getContext();
+      const task = createTask({ id: 'task-evidence-owner' });
+      mockClient.auth.getSession.mockResolvedValueOnce({
+        data: { session: { user: { id: 'user-2' } } },
+      });
+
+      await expect(service.readTaskReplayRemoteEvidence(task, 'project-1', 'user-1'))
+        .resolves.toEqual({ status: 'unavailable', reason: 'owner-mismatch' });
+      expect(mockClient.from).not.toHaveBeenCalled();
+    });
+
+    it('keeps remote evidence unavailable when the task row read fails', async () => {
+      const { service, mockClient } = getContext();
+      const task = createTask({ id: 'task-evidence-read-failed' });
+      mockClient.from.mockImplementationOnce(() => ({
+        select: vi.fn(() => ({
+          eq: vi.fn(() => ({
+            eq: vi.fn(() => ({ maybeSingle: vi.fn(async () => ({
+              data: null, error: { message: 'boom' },
+            })) })),
+          })),
+        })),
+      }));
+
+      await expect(service.readTaskReplayRemoteEvidence(task, 'project-1', 'user-1'))
+        .resolves.toEqual({ status: 'unavailable', reason: 'read-failed' });
+    });
+  });
+
   registerTaskSyncOperationsRpcUpsertCasSpecs(getContext);
 }
 

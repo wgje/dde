@@ -111,6 +111,91 @@ describe('WorkspaceShellRouteSyncController', () => {
     expect(navigate).not.toHaveBeenCalled();
   });
 
+  it('keeps a programmatically selected active project and updates the URL instead of rolling back to the old route', () => {
+    let activeProjectId = 'project-1';
+    const { controller, navigate, switchActiveProject } = createController({
+      route: () => routeWithDeepestProject('project-1'),
+      activeProjectId: () => activeProjectId,
+    });
+    controller.syncStateFromRoute();
+    switchActiveProject.mockClear();
+    navigate.mockClear();
+
+    activeProjectId = 'project-2';
+    controller.syncStateFromRoute();
+    controller.syncStateFromRoute();
+
+    expect(switchActiveProject).not.toHaveBeenCalled();
+    expect(navigate).toHaveBeenCalledTimes(1);
+    expect(navigate).toHaveBeenCalledWith(['/projects', 'project-2'], {
+      replaceUrl: true,
+      queryParamsHandling: 'preserve',
+    });
+  });
+
+  it('does not let late startup active-project hydration override a deep-link route', () => {
+    let activeProjectId: string | null = null;
+    const { controller, navigate, switchActiveProject } = createController({
+      route: () => routeWithDeepestProject('project-2'),
+      activeProjectId: () => activeProjectId,
+      projects: () => [{ id: 'project-1' }, { id: 'project-2' }],
+    });
+    controller.syncStateFromRoute();
+    switchActiveProject.mockClear();
+    navigate.mockClear();
+
+    activeProjectId = 'project-1';
+    controller.syncStateFromRoute();
+
+    expect(switchActiveProject).toHaveBeenCalledWith('project-2');
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it('waits for an in-flight programmatic project navigation instead of rolling back on repeated sync', () => {
+    let activeProjectId = 'project-1';
+    let routeProjectId = 'project-1';
+    let navigating = false;
+    const { controller, navigate, switchActiveProject } = createController({
+      route: () => routeWithDeepestProject(routeProjectId),
+      activeProjectId: () => activeProjectId,
+      isNavigationInProgress: () => navigating,
+    });
+    controller.syncStateFromRoute();
+    switchActiveProject.mockClear();
+    navigate.mockClear();
+
+    navigating = true;
+    activeProjectId = 'project-2';
+    controller.syncStateFromRoute();
+    controller.syncStateFromRoute();
+
+    expect(navigate).not.toHaveBeenCalled();
+    expect(switchActiveProject).not.toHaveBeenCalled();
+
+    navigating = false;
+    routeProjectId = 'project-2';
+    controller.syncStateFromRoute();
+    expect(switchActiveProject).toHaveBeenCalledWith('project-2');
+  });
+
+  it('still lets an external route change switch the active project over a stale active id', () => {
+    let routeProjectId = 'project-1';
+    let activeProjectId = 'project-1';
+    const { controller, navigate, switchActiveProject } = createController({
+      route: () => routeWithDeepestProject(routeProjectId),
+      activeProjectId: () => activeProjectId,
+    });
+    controller.syncStateFromRoute();
+    switchActiveProject.mockClear();
+    navigate.mockClear();
+
+    routeProjectId = 'project-2';
+    controller.syncStateFromRoute();
+
+    expect(switchActiveProject).toHaveBeenCalledWith('project-2');
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
   it('reads projectId from an ancestor route when the deepest child only has task params', () => {
     const { controller, navigate, navigateRootStartupToTextProject, switchActiveProject } = createController({
       route: () => routeWithAncestorProject('project-1'),

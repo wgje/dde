@@ -2,6 +2,7 @@ import type { Project } from '../models';
 import type { Result, OperationError } from '../utils/result';
 import type { TaskDeleteBaseUpdatedAtMap } from './action-queue.types';
 import type { ConflictRecord, OperationConflictRecord } from './conflict-storage.helpers';
+import type { ConflictResolutionFingerprint } from './project-operation-conflict-fingerprint';
 
 /**
  * 结构化合并失败读模型：仅用于本轮 UI 传输，绝不写入 `ConflictRecord`。
@@ -72,6 +73,8 @@ export interface ResolveConflictInternalOptions {
   beforePersist?: () => boolean;
   /** Resume an existing durable decision only; never create a new choice. */
   resumeOnly?: boolean;
+  /** Exact decision basis observed by the caller before a selective plan is applied. */
+  expectedResolutionFingerprint?: ConflictResolutionFingerprint;
   filterPendingTaskDeletes?: (taskIds: string[]) => string[];
   runResolution: (localProject: Project, remoteProject: Project | undefined) => Promise<Result<Project, OperationError>>;
 }

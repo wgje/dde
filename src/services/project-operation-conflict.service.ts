@@ -30,6 +30,7 @@ import {
   captureConflictFingerprint,
   doesStoredConflictMatchFingerprint,
   doesActiveConflictMatchSnapshot,
+  doesStoredConflictMatchResolutionFingerprint,
 } from './project-operation-conflict-fingerprint';
 import {
   canSettleStaleProjectLocally,
@@ -525,7 +526,10 @@ export class ProjectOperationConflictService {
   async resolveConflictWithPlan(
     projectId: string,
     plan: ConflictResolutionPlan,
-    options: { backgroundPersist?: boolean } = {}
+    options: {
+      backgroundPersist?: boolean;
+      expectedResolutionFingerprint?: ResolveConflictInternalOptions['expectedResolutionFingerprint'];
+    } = {}
   ): Promise<boolean> {
     return this.resolveConflictInternal({
       projectId,
@@ -533,6 +537,7 @@ export class ProjectOperationConflictService {
       requiresRemoteProject: true,
       finalizeAsRemote: false,
       backgroundPersist: options.backgroundPersist ?? false,
+      expectedResolutionFingerprint: options.expectedResolutionFingerprint,
       filterPendingTaskDeletes: taskIds =>
         taskIds.filter(taskId => plan.taskChoices[taskId] !== 'remote'),
       runResolution: (localProject, remoteProject) =>
@@ -550,6 +555,12 @@ export class ProjectOperationConflictService {
     this.conflictFailures.clear(options.projectId);
     const initialStoredConflict = await this.conflictStorage.getConflict(options.projectId);
     if (!this.isProjectSessionContextCurrent(sessionContext, 'resolveConflict:resume', options.projectId)) return false;
+    if (options.expectedResolutionFingerprint
+      && !doesStoredConflictMatchResolutionFingerprint(
+        initialStoredConflict, options.expectedResolutionFingerprint,
+      )) {
+      return false;
+    }
     if (initialStoredConflict?.localHandoff) {
       // 已有耐久决策时不能重算，也不能先 load remote（那会重写记录、改变
       // fingerprint 让旧 handoff 失效）；只能恢复原决策。
@@ -618,6 +629,12 @@ export class ProjectOperationConflictService {
 
     const latestStoredConflict = await this.conflictStorage.getConflict(projectId);
     if (!this.isProjectSessionContextCurrent(sessionContext, 'resolveConflict:get-latest-conflict', projectId)) {
+      return null;
+    }
+    if (options.expectedResolutionFingerprint
+      && !doesStoredConflictMatchResolutionFingerprint(
+        latestStoredConflict, options.expectedResolutionFingerprint,
+      )) {
       return null;
     }
     const conflictFingerprint = captureConflictFingerprint(latestStoredConflict, conflictData, sessionContext.ownerUserId);

@@ -1164,6 +1164,38 @@ describe('ActionQueue cross-queue supersession orchestration', () => {
     expect(applyPersistedCurrentOwnerQueue).toHaveBeenCalledWith(storedQueue);
   });
 
+  it('refuses a reservation when the live candidate payload drifted from inspected evidence', async () => {
+    vi.stubGlobal('indexedDB', new IDBFactory());
+    const harness = await createLoadedRetryQueueHarness();
+    try {
+      const task = createTask('supersession-expected-evidence');
+      task.id = ENTITY_ID;
+      harness.service.add(
+        'task', 'upsert', task, 'project-a', OWNER, undefined,
+        'task_full_upsert', undefined, RETRY_OPERATION_ID,
+      );
+      expect(await harness.service.persistNow()).toBe(true);
+      const original = structuredClone(harness.service.getItems()[0]);
+      const drifted = structuredClone(original);
+      drifted.data = { ...drifted.data, title: 'changed after inspection' };
+      const durableReservation = reservationForItem(original);
+      const signal = new AbortController().signal;
+
+      expect(await harness.service.reserveActionQueueSupersession(
+        durableReservation, signal, [drifted],
+      )).toBe(false);
+      expect(harness.service.getItems()[0]?.actionQueueSupersessions).toBeUndefined();
+
+      expect(await harness.service.reserveActionQueueSupersession(
+        durableReservation, signal, [original],
+      )).toBe(true);
+      expect(harness.service.getItems()[0]?.actionQueueSupersessions).toEqual([durableReservation]);
+    } finally {
+      await harness.teardown();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('does not clear B when RetryQueue settlement is not durable', async () => {
     const persistQueueMutationStrictlyForOwner = vi.fn();
     const controller = new ActionQueueRetrySupersessionController({ ...currentSupersessionIdentity,

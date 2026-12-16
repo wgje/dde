@@ -1,4 +1,5 @@
 import { mergeProjectConflictResolutionArchives } from './project-conflict-resolution-settlement.helpers';
+import { mergeTaskReplayIdentityConflictArchives } from './queue-conflict-recovery.helpers';
 import { filterArchivedFocusActions, filterArchivedFocusDeadLetters, filterArchivedFocusQueueSource, focusActionQueueSourceItems } from './focus-conflict-archive-queue.helpers';
 import { getQueuedActionOperationIdentity, normalizeQueuedActionForOutbox } from './action-queue-outbox-normalization.helpers';
 import type { DeadLetterItem } from './action-queue.types';
@@ -224,7 +225,16 @@ function mergeArchives(current: FocusConflictArchiveRecord | null, incoming: Foc
     entries.push(candidate);
   }
   const projectResolutions = mergeProjectConflictResolutionArchives(current.projectResolutions, incoming.projectResolutions);
-  return { ...current, archives: entries, ...(projectResolutions.length ? { projectResolutions } : {}) };
+  const taskReplayIdentityConflicts = mergeTaskReplayIdentityConflictArchives(
+    current.taskReplayIdentityConflicts,
+    incoming.taskReplayIdentityConflicts,
+  );
+  return {
+    ...current,
+    archives: entries,
+    ...(projectResolutions.length ? { projectResolutions } : {}),
+    ...(taskReplayIdentityConflicts.length ? { taskReplayIdentityConflicts } : {}),
+  };
 }
 function parseLocalDeadLetters(raw: string | null, owner: string, archive: FocusConflictArchiveRecord | null): DeadLetterItem[] {
   if (raw === null) return [];
@@ -314,7 +324,8 @@ export async function applyFocusConflictArchiveBackup(
       await verifyRecords(db, owner, target, true);
       writeLocalMirror(owner, JSON.stringify(deadLetters));
       await checkpoint();
-      return (incoming?.archives.length ?? 0) + (incoming?.projectResolutions?.length ?? 0) + merged.restoredCount;
+      return (incoming?.archives.length ?? 0) + (incoming?.projectResolutions?.length ?? 0)
+        + (incoming?.taskReplayIdentityConflicts?.length ?? 0) + merged.restoredCount;
     }
     throw new Error('Focus archive restore changed repeatedly');
   } finally { db.close(); }

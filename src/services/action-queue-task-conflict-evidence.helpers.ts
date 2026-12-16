@@ -10,6 +10,8 @@ export const TASK_REPLAY_IDENTITY_CONFLICT_CODE = 'SYNC_TASK_REPLAY_IDENTITY_CON
 export const TASK_CONFLICT_EVIDENCE_PENDING_CODE = 'SYNC_TASK_CONFLICT_EVIDENCE_PENDING';
 export const TASK_CONFLICT_EVIDENCE_PENDING_REASON = 'sync-replay-reconciliation-pending';
 export const TASK_CONFLICT_EVIDENCE_PENDING_RPC_REASON = 'task-conflict-evidence-persistence-failed';
+export const TASK_REPLAY_IDENTITY_EVIDENCE_MARKER = '__NANOFLOW_TASK_REPLAY_IDENTITY_EVIDENCE_V1__:';
+export const TASK_REPLAY_IDENTITY_EVIDENCE_VERSION = 1;
 
 export interface PendingTaskConflictEvidence {
   version: 1;
@@ -27,6 +29,24 @@ export type PendingTaskConflictEvidenceReadResult =
   | { status: 'none' }
   | { status: 'invalid'; reason: string }
   | { status: 'valid'; evidence: PendingTaskConflictEvidence };
+
+export interface TaskReplayIdentityConflictAttemptEvidence {
+  version: typeof TASK_REPLAY_IDENTITY_EVIDENCE_VERSION;
+  ownerUserId: string;
+  projectId: string;
+  taskId: string;
+  actionId: string;
+  actionType: 'task:create' | 'task:update';
+  operationId: string;
+  replayConflictKind: string;
+  capturedAt: string;
+  retryCandidates: unknown[];
+}
+
+export type TaskReplayIdentityConflictEvidenceReadResult =
+  | { status: 'none' }
+  | { status: 'invalid'; reason: string }
+  | { status: 'valid'; evidence: TaskReplayIdentityConflictAttemptEvidence };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -105,12 +125,32 @@ export function extractPendingTaskConflictEvidenceMarkerSuffix(
   return markerIndex < 0 ? undefined : errorText.slice(markerIndex);
 }
 
+export function extractTaskReplayIdentityConflictEvidenceMarkerSuffix(
+  errorText: string | undefined,
+): string | undefined {
+  if (!errorText || errorText.length === 0) return undefined;
+  const markerIndex = errorText.indexOf(TASK_REPLAY_IDENTITY_EVIDENCE_MARKER);
+  return markerIndex < 0 ? undefined : errorText.slice(markerIndex);
+}
+
+/** Preserve whichever task conflict evidence marker appeared first in the original message. */
+export function extractTaskConflictEvidenceMarkerSuffix(
+  errorText: string | undefined,
+): string | undefined {
+  if (!errorText || errorText.length === 0) return undefined;
+  const markers = [TASK_CONFLICT_EVIDENCE_MARKER, TASK_REPLAY_IDENTITY_EVIDENCE_MARKER]
+    .map(marker => errorText.indexOf(marker))
+    .filter(index => index >= 0);
+  return markers.length === 0 ? undefined : errorText.slice(Math.min(...markers));
+}
+
 export function preserveTaskConflictEvidenceErrorMessage(
   existingLastError: string | undefined,
   formattedError: string,
 ): string {
-  if (formattedError.includes(TASK_CONFLICT_EVIDENCE_MARKER)) return formattedError;
-  const preservedMarker = extractPendingTaskConflictEvidenceMarkerSuffix(existingLastError);
+  if (formattedError.includes(TASK_CONFLICT_EVIDENCE_MARKER)
+    || formattedError.includes(TASK_REPLAY_IDENTITY_EVIDENCE_MARKER)) return formattedError;
+  const preservedMarker = extractTaskConflictEvidenceMarkerSuffix(existingLastError);
   return preservedMarker ? `${formattedError}\n${preservedMarker}` : formattedError;
 }
 
@@ -136,6 +176,36 @@ export function buildTaskConflictEvidencePendingError(
   };
 }
 
+export function buildTaskReplayIdentityConflictEvidence(input: {
+  actionId: string;
+  operationId: string;
+  taskId: string;
+  projectId: string;
+  sourceUserId?: string;
+  actionType: 'task:create' | 'task:update';
+  conflictKind: string;
+  retryCandidates?: readonly unknown[];
+  capturedAt?: string;
+}): TaskReplayIdentityConflictAttemptEvidence | null {
+  if (!input.sourceUserId || !Array.isArray(input.retryCandidates) || input.retryCandidates.length === 0
+    || input.actionId.length === 0 || input.operationId.length === 0
+    || input.taskId.length === 0 || input.projectId.length === 0) return null;
+  const capturedAt = input.capturedAt ?? new Date().toISOString();
+  if (!Number.isFinite(Date.parse(capturedAt))) return null;
+  return {
+    version: TASK_REPLAY_IDENTITY_EVIDENCE_VERSION,
+    ownerUserId: input.sourceUserId,
+    projectId: input.projectId,
+    taskId: input.taskId,
+    actionId: input.actionId,
+    actionType: input.actionType,
+    operationId: input.operationId,
+    replayConflictKind: input.conflictKind,
+    capturedAt,
+    retryCandidates: structuredClone(input.retryCandidates) as unknown[],
+  };
+}
+
 export function buildTaskReplayIdentityConflictError(input: {
   actionId: string;
   operationId: string;
@@ -147,10 +217,27 @@ export function buildTaskReplayIdentityConflictError(input: {
   actionType?: 'task:create' | 'task:update';
   conflictKind: string;
   correlationId?: string;
+  retryCandidates?: readonly unknown[];
+  capturedAt?: string;
 }): QueueRetryError {
+  const actionType = input.actionType ?? 'task:update';
+  const evidence = buildTaskReplayIdentityConflictEvidence({
+    actionId: input.actionId,
+    operationId: input.operationId,
+    taskId: input.taskId,
+    projectId: input.projectId,
+    sourceUserId: input.sourceUserId,
+    actionType,
+    conflictKind: input.conflictKind,
+    retryCandidates: input.retryCandidates,
+    capturedAt: input.capturedAt,
+  });
+  const message = `任务回放身份冲突，已保留原操作并隔离，禁止继续发起远端写入（${input.conflictKind}）`;
   return {
     code: TASK_REPLAY_IDENTITY_CONFLICT_CODE,
-    message: `任务回放身份冲突，已保留原操作并隔离，禁止继续发起远端写入（${input.conflictKind}）`,
+    message: evidence
+      ? `${message} ${TASK_REPLAY_IDENTITY_EVIDENCE_MARKER}${encodeEvidenceJson(JSON.stringify(evidence))}`
+      : message,
     details: {
       // Existing structured terminal classification: exact payload/operation identity cannot be proven.
       reason: 'operation_id_payload_mismatch',
@@ -158,15 +245,78 @@ export function buildTaskReplayIdentityConflictError(input: {
       replayConflictKind: input.conflictKind,
       actionId: input.actionId,
       operationId: input.operationId,
-      actionType: input.actionType ?? 'task:update',
+      actionType,
       taskId: input.taskId,
       projectId: input.projectId,
       ...(input.sourceUserId ? { sourceUserId: input.sourceUserId } : {}),
       ...(input.writeIntent ? { writeIntent: input.writeIntent } : {}),
       ...(input.payloadSignature ? { payloadSignature: input.payloadSignature } : {}),
       ...(input.correlationId ? { correlationId: input.correlationId } : {}),
+      ...(evidence ? {
+        conflictEvidenceEncoding: 'uri-json-v1',
+        retryCandidateCount: evidence.retryCandidates.length,
+      } : {}),
     },
   };
+}
+
+function retryCandidateMatchesEvidence(value: unknown, expected: {
+  ownerUserId: string;
+  projectId: string;
+  taskId: string;
+}): boolean {
+  if (!isRecord(value) || !isRecord(value['data'])) return false;
+  return isNonEmptyString(value['id'])
+    && isNonEmptyString(value['operationId'])
+    && value['type'] === 'task'
+    && value['operation'] === 'upsert'
+    && value['projectId'] === expected.projectId
+    && value['sourceUserId'] === expected.ownerUserId
+    && value['data']['id'] === expected.taskId
+    && typeof value['retryCount'] === 'number' && Number.isFinite(value['retryCount'])
+    && typeof value['createdAt'] === 'number' && Number.isFinite(value['createdAt']);
+}
+
+export function readTaskReplayIdentityConflictEvidence(input: {
+  action: QueuedAction;
+  expectedOwnerUserId: string;
+  actionType: 'task:create' | 'task:update';
+}): TaskReplayIdentityConflictEvidenceReadResult {
+  const lastError = typeof input.action.lastError === 'string' ? input.action.lastError : '';
+  const markerIndex = lastError.indexOf(TASK_REPLAY_IDENTITY_EVIDENCE_MARKER);
+  if (markerIndex < 0) return { status: 'none' };
+  const markerSuffix = lastError.slice(markerIndex + TASK_REPLAY_IDENTITY_EVIDENCE_MARKER.length);
+  const encoded = /^([^\s|]+)/.exec(markerSuffix)?.[1] ?? '';
+  if (!encoded) return { status: 'invalid', reason: 'missing-evidence-payload' };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(decodeEvidenceJson(encoded));
+  } catch {
+    return { status: 'invalid', reason: 'malformed-evidence-payload' };
+  }
+  if (!isRecord(parsed) || parsed['version'] !== TASK_REPLAY_IDENTITY_EVIDENCE_VERSION) {
+    return { status: 'invalid', reason: 'unsupported-evidence-version' };
+  }
+  const payload = input.action.payload as TaskPayload;
+  if (!isRecord(payload) || !isRecord(payload.task)) {
+    return { status: 'invalid', reason: 'missing-action-payload' };
+  }
+  const evidence = parsed as unknown as TaskReplayIdentityConflictAttemptEvidence;
+  const expectedQueuedType = input.actionType === 'task:create' ? 'create' : 'update';
+  if (input.action.entityType !== 'task' || input.action.type !== expectedQueuedType) {
+    return { status: 'invalid', reason: 'action-type-mismatch' };
+  }
+  if (!isNonEmptyString(evidence.ownerUserId) || evidence.ownerUserId !== input.expectedOwnerUserId
+    || payload.sourceUserId !== input.expectedOwnerUserId) return { status: 'invalid', reason: 'owner-mismatch' };
+  if (evidence.projectId !== payload.projectId || evidence.taskId !== payload.task.id
+    || evidence.actionId !== input.action.id || evidence.operationId !== input.action.operationId
+    || evidence.actionType !== input.actionType || !isNonEmptyString(evidence.replayConflictKind)
+    || !Number.isFinite(Date.parse(evidence.capturedAt))
+    || !Array.isArray(evidence.retryCandidates) || evidence.retryCandidates.length === 0
+    || !evidence.retryCandidates.every(candidate => retryCandidateMatchesEvidence(candidate, evidence))) {
+    return { status: 'invalid', reason: 'attempt-evidence-mismatch' };
+  }
+  return { status: 'valid', evidence };
 }
 
 export function buildInvalidPendingTaskConflictEvidenceError(input: {

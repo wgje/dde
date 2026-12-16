@@ -202,13 +202,13 @@ describe('DemoDashboardPreviewComponent', () => {
       expect(technical.open).toBe(false);
       expect(codes.every(code => (technical.textContent ?? '').includes(code))).toBe(true);
 
-      // Touch targets and 2x2 layout classes are present while desktop stays compact.
-      const actions = blocked.querySelector('.grid.grid-cols-2') as HTMLElement;
+      // The blocked state uses one compact action grid instead of oversized card controls.
+      const actions = blocked.querySelector('.conflict-action-grid--four') as HTMLElement;
       expect(actions).toBeTruthy();
       for (const id of ['retry', 'local', 'remote', 'export']) {
         const button = blocked.querySelector(`[data-testid="conflict-merge-blocked-${id}"]`) as HTMLButtonElement;
-        expect(button.classList.contains('min-h-11')).toBe(true);
-        expect(button.classList.contains('md:min-h-0')).toBe(false);
+        expect(button.classList.contains('conflict-button')).toBe(true);
+        expect(button.classList.contains('min-h-11')).toBe(false);
       }
 
       // The reachable local action really works (still readable diff, no recommendation UI).
@@ -270,14 +270,15 @@ describe('DemoDashboardPreviewComponent', () => {
     }
   });
 
-  it('keeps dashboard header actions at the 44px touch target and exposes the queue entry', async () => {
+  it('keeps conflict header actions compact and exposes the queue entry', async () => {
     const fixture = await render('conflicts');
     const close = fixture.nativeElement.querySelector('[data-testid="dashboard-close"]') as HTMLButtonElement;
     const resync = fixture.nativeElement.querySelector('[data-testid="dashboard-resync"]') as HTMLButtonElement;
     expect(fixture.nativeElement.textContent).toContain('同步冲突');
     expect(close.classList.contains('conflict-icon-button')).toBe(true);
     expect(close.getAttribute('aria-label')).toBe('关闭');
-    expect(resync.classList.contains('min-h-11')).toBe(true);
+    expect(resync.classList.contains('conflict-button')).toBe(true);
+    expect(resync.classList.contains('min-h-11')).toBe(false);
     expect(fixture.nativeElement.textContent).toContain('队列');
   });
 
@@ -321,6 +322,42 @@ describe('DemoDashboardPreviewComponent', () => {
     storage.mockRestore();
   });
 
+  it.each([
+    ['conflicts-design', 'light', false],
+    ['conflicts-design-dark', 'dark', false],
+    ['conflicts-design-result', 'light', true],
+  ] as const)(
+    'mounts the restrained real conflict surface in %s without automatic writes',
+    async (state, mode, isResult) => {
+      const network = vi.spyOn(globalThis, 'fetch');
+      const storage = vi.spyOn(Storage.prototype, 'setItem');
+      const fixture = await render(state);
+      try {
+        const element = fixture.nativeElement as HTMLElement;
+        expect(element.querySelector('.dashboard-preview')?.getAttribute('data-color-mode')).toBe(mode);
+        expect(element.querySelector('.conflict-design')).toBeTruthy();
+        expect(element.querySelector('.conflict-app-title')?.textContent).toBe('同步冲突');
+        expect(element.querySelector('app-conflict-task-diff')).toBeTruthy();
+        expect(element.querySelectorAll('.task-card')).toHaveLength(2);
+        expect(element.querySelectorAll('[data-testid^="conflict-task-resolution-"]')).toHaveLength(4);
+        expect(element.querySelectorAll('[data-testid="conflict-apply-selective"]')).toHaveLength(1);
+        expect(element.querySelector('.task-scroll')?.classList.contains('overflow-y-auto')).toBe(false);
+        if (isResult) {
+          expect(fixture.componentInstance.memory.message()).toContain('云端未执行同步');
+          expect(fixture.componentInstance.memory.conflictCount()).toBe(1);
+          expect(await fixture.componentInstance.memory.getAllConflicts()).toHaveLength(1);
+        } else {
+          expect(fixture.componentInstance.memory.message()).toBe('');
+        }
+        expect(network).not.toHaveBeenCalled();
+        expect(storage).not.toHaveBeenCalled();
+      } finally {
+        fixture.destroy();
+        network.mockRestore();
+        storage.mockRestore();
+      }
+    },
+  );
   it('keeps two task choices and one application footer within the project surface', async () => {
     const fixture = await render('conflicts-design');
     const element = fixture.nativeElement as HTMLElement;

@@ -16,10 +16,17 @@ import {
  */
 import { Injectable, inject } from '@angular/core';
 import { LoggerService } from './logger.service';
-import { archiveFocusConflictInDatabase, archiveResolvedProjectConflictsInDatabase, backupDeadLettersWithFocusArchives, filterArchivedFocusConflictsInDatabase,
-  decodeFocusConflictArchiveRecord, getFocusConflictArchiveRecordId, readFocusConflictArchivesInDatabase,
-  type FocusConflictArchive, type FocusConflictArchiveRecord, type FocusConflictArchiveResult, type FocusConflictRemoteEvidence, type ProjectConflictResolutionArchiveResult,
+import { archiveFocusConflictInDatabase, archiveResolvedProjectConflictsInDatabase, archiveTaskReplayIdentityConflictInDatabase,
+  backupDeadLettersWithFocusArchives, filterArchivedFocusConflictsInDatabase, decodeFocusConflictArchiveRecord,
+  getFocusConflictArchiveRecordId, readFocusConflictArchivesInDatabase, readTaskReplayIdentityConflictArchivesInDatabase,
+  type FocusConflictArchive, type FocusConflictArchiveRecord, type FocusConflictArchiveResult, type FocusConflictLocalReplacement,
+  type FocusConflictRemoteEvidence, type ProjectConflictResolutionArchiveResult,
+  type TaskReplayIdentityConflictArchiveResult,
 } from './focus-conflict-archive.helpers';
+import type {
+  TaskReplayIdentityConflictArchive,
+  TaskReplayIdentityConflictArchiveInput,
+} from './queue-conflict-recovery.helpers';
 import type {
   DeadLetterItem,
   QueuedAction,
@@ -432,12 +439,15 @@ export class QueueBackupService {
   }
 
   async archiveFocusConflict(ownerUserId: string, item: DeadLetterItem,
-    evidence: FocusConflictRemoteEvidence, isCurrent: () => boolean = () => true): Promise<FocusConflictArchiveResult> {
+    evidence: FocusConflictRemoteEvidence, isCurrent: () => boolean = () => true,
+    replacement?: FocusConflictLocalReplacement): Promise<FocusConflictArchiveResult> {
     if (typeof indexedDB === 'undefined') return { status: 'storage-failed' };
     let db: IDBDatabase | undefined;
     try {
       db = await this.openQueueBackupDb();
-      return await archiveFocusConflictInDatabase(db, this.focusArchiveStoreOptions(ownerUserId), item, evidence, isCurrent);
+      return await archiveFocusConflictInDatabase(
+        db, this.focusArchiveStoreOptions(ownerUserId), item, evidence, isCurrent, replacement,
+      );
     } catch (error) {
       this.logger.warn('Focus 冲突归档写入异常', error);
       return { status: 'storage-failed' };
@@ -457,6 +467,43 @@ export class QueueBackupService {
         this.focusArchiveStoreOptions(input.ownerUserId), input, isCurrent, additionalDeadLetters);
     } catch { return { status: 'storage-failed' }; }
     finally { db?.close(); }
+  }
+
+  async archiveTaskReplayIdentityConflict(
+    ownerUserId: string,
+    item: DeadLetterItem,
+    evidence: Omit<TaskReplayIdentityConflictArchiveInput, 'ownerUserId' | 'item'>,
+    removeSource: boolean,
+    isCurrent: () => boolean = () => true,
+  ): Promise<TaskReplayIdentityConflictArchiveResult> {
+    if (typeof indexedDB === 'undefined') return { status: 'storage-failed' };
+    let db: IDBDatabase | undefined;
+    try {
+      db = await this.openQueueBackupDb();
+      return await archiveTaskReplayIdentityConflictInDatabase(
+        db, this.focusArchiveStoreOptions(ownerUserId), item, evidence, removeSource, isCurrent,
+      );
+    } catch (error) {
+      this.logger.warn('Task replay identity conflict archive write failed', { ownerUserId, error });
+      return { status: 'storage-failed' };
+    } finally { db?.close(); }
+  }
+
+  async restoreTaskReplayIdentityConflictArchives(
+    ownerUserId: string,
+  ): Promise<TaskReplayIdentityConflictArchive[] | null> {
+    if (typeof indexedDB === 'undefined') return null;
+    let db: IDBDatabase | undefined;
+    try {
+      db = await this.openQueueBackupDb();
+      return await readTaskReplayIdentityConflictArchivesInDatabase(
+        db, this.focusArchiveStoreOptions(ownerUserId),
+      );
+    } catch (error) {
+      this.logger.warn('Task replay identity conflict archive read failed', { ownerUserId, error });
+      // eslint-disable-next-line no-restricted-syntax -- A failed read is exposed as null so recovery callers fail closed and retain source evidence.
+      return null;
+    } finally { db?.close(); }
   }
 
   async restoreFocusConflictArchives(ownerUserId: string): Promise<FocusConflictArchive[] | null> {

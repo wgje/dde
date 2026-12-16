@@ -6,6 +6,7 @@ import type { ProjectOperationConflictResolutionSpecContext } from './project-op
 import { registerProjectOperationConflictResolutionStaleCleanupSpecs } from './project-operation-conflict-resolution-stale-cleanup.spec-helpers';
 import { installRemoteSettlementStorage } from './project-operation-conflict-remote-settlement.test-harness';
 import { isSyncOperationId } from '../utils/sync-operation-id';
+import { captureConflictResolutionFingerprint } from './project-operation-conflict-fingerprint';
 import { getLocalBackupUiRestoreQuiescenceSentinelStorageKey } from './local-backup-ui-restore-writer-quiescence-tracker';
 import {
   LocalBackupUiRestoreWriterPausedError,
@@ -602,15 +603,43 @@ export function registerProjectOperationConflictResolutionSpecs(
         remote: remoteProject,
         pendingTaskDeleteIds: ['task-delete-1'],
       });
-      mockConflictStorage.getConflict.mockResolvedValue({
+      const operationConflict = {
+        actionId: 'action-plan-delete', actionType: 'task:delete' as const,
+        entityType: 'task' as const, entityId: 'task-delete-1', projectId: 'proj-plan',
+        operationId: 'attempt-1', localEntity: localProject.tasks[0],
+        remoteEntity: remoteProject.tasks[0], code: 'TASK_REMOTE_NEWER',
+        message: 'Remote task is newer', conflictedAt: '2026-03-30T00:00:00.000Z',
+        reason: 'remote-newer' as const,
+      };
+      const storedConflict = {
         projectId: 'proj-plan',
+        ownerUserId: 'user-1',
         localProject,
         remoteProject,
+        remoteSnapshotFresh: true,
         conflictedAt: '2026-03-30T00:00:00.000Z',
         localVersion: localProject.version ?? 0,
         remoteVersion: remoteProject.version ?? 0,
+        reason: 'version_mismatch' as const,
         pendingTaskDeleteIds: ['task-delete-1'],
-      });
+        operationConflicts: [operationConflict],
+      };
+      const recapturedConflict = {
+        ...storedConflict,
+        conflictedAt: '2026-03-30T00:00:08.000Z',
+        operationConflicts: [{
+          ...operationConflict,
+          actionId: 'action-plan-delete-retry',
+          operationId: 'attempt-2',
+          conflictedAt: '2026-03-30T00:00:08.000Z',
+        }],
+      };
+      const expectedResolutionFingerprint = captureConflictResolutionFingerprint(
+        storedConflict, 'user-1',
+      );
+      mockConflictStorage.getConflict
+        .mockResolvedValueOnce(storedConflict)
+        .mockResolvedValue(recapturedConflict);
       mockProjectState.getProject.mockReturnValue(localProject);
       mockSyncCoordinator.resolveConflictWithPlan.mockResolvedValueOnce({
         ok: true,
@@ -624,7 +653,7 @@ export function registerProjectOperationConflictResolutionSpecs(
       const resolved = await service.resolveConflictWithPlan('proj-plan', {
         taskChoices: { 'task-delete-1': 'remote' },
         appliedBy: 'mixed',
-      });
+      }, { expectedResolutionFingerprint });
       const finalProjects = replayProjectUpdates(updateProjectsMock());
       expect(resolved).toBe(true);
       expect(mockSyncCoordinator.resolveConflictWithPlan).toHaveBeenCalledWith(
@@ -637,6 +666,66 @@ export function registerProjectOperationConflictResolutionSpecs(
       expect(finalProjects[0]?.tasks.some((task: { id: string }) => task.id === 'task-delete-1')).toBe(true);
       expect(mockConflictStorage.deleteConflict).toHaveBeenCalled();
       expect(mockSyncCoordinator.clearActiveConflict).toHaveBeenCalled();
+    });
+    it('resolveConflictWithPlan 在读取远端期间决策依据变化时拒绝应用旧计划', async () => {
+      const projectId = 'proj-plan-basis-race';
+      const localProject = createProject({
+        id: projectId,
+        name: 'Local Plan Basis',
+        tasks: [{ id: 'task-1', title: 'Local title' } as Project['tasks'][number]],
+      });
+      const remoteProject = createProject({
+        id: projectId,
+        name: 'Remote Plan Basis',
+        version: 3,
+        tasks: [{ id: 'task-1', title: 'Remote title' } as Project['tasks'][number]],
+      });
+      const refreshedRemote = createProject({
+        ...remoteProject,
+        version: 4,
+        tasks: [{ id: 'task-1', title: 'Remote newer title' } as Project['tasks'][number]],
+      });
+      const initialConflict = {
+        projectId,
+        ownerUserId: 'user-1',
+        localProject,
+        remoteProject,
+        remoteSnapshotFresh: true,
+        conflictedAt: '2026-03-30T00:00:00.000Z',
+        localVersion: localProject.version ?? 0,
+        remoteVersion: remoteProject.version ?? 0,
+        reason: 'version_mismatch' as const,
+      };
+      const expectedResolutionFingerprint = captureConflictResolutionFingerprint(
+        initialConflict, 'user-1',
+      );
+      mockUserSession.currentUserId.mockReturnValue('user-1');
+      mockSyncCoordinator.conflictData.mockReturnValue({
+        projectId,
+        conflictedAt: initialConflict.conflictedAt,
+        local: localProject,
+        remote: remoteProject,
+        remoteSnapshotFresh: true,
+      });
+      mockConflictStorage.getConflict
+        .mockResolvedValueOnce(initialConflict)
+        .mockResolvedValue({
+          ...initialConflict,
+          remoteProject: refreshedRemote,
+          remoteVersion: refreshedRemote.version,
+        });
+      mockProjectState.getProject.mockReturnValue(localProject);
+
+      const resolved = await service.resolveConflictWithPlan(
+        projectId,
+        { taskChoices: { 'task-1': 'remote' }, appliedBy: 'mixed' },
+        { expectedResolutionFingerprint },
+      );
+
+      expect(resolved).toBe(false);
+      expect(mockSyncCoordinator.resolveConflictWithPlan).not.toHaveBeenCalled();
+      expect(mockConflictStorage.deleteConflict).not.toHaveBeenCalled();
+      expect(mockProjectState.updateProjects).not.toHaveBeenCalled();
     });
     it('resolveConflict 若会话已切换，不应继续回写本地状态或删除冲突', async () => {
       mockConflictStorage.getConflict.mockResolvedValueOnce({

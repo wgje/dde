@@ -23,6 +23,7 @@ import { ToastService } from './toast.service';
 import { WriteGuardService } from './write-guard.service';
 import { AuthService } from './auth.service';
 import type { ConflictResolutionFailureView, RemoteTombstoneResolutionRequest } from './project-operation-conflict.types';
+import type { ConflictResolutionFingerprint } from './project-operation-conflict-fingerprint';
 import type { ConflictRecord } from './conflict-storage.service';
 import { ProjectOperationConflictService } from './project-operation-conflict.service';
 import { Project } from '../models';
@@ -704,7 +705,10 @@ export class ProjectOperationService {
   async resolveConflictWithPlan(
     projectId: string,
     plan: ConflictResolutionPlan,
-    options: { backgroundPersist?: boolean } = {}
+    options: {
+      backgroundPersist?: boolean;
+      expectedResolutionFingerprint?: ConflictResolutionFingerprint;
+    } = {}
   ): Promise<boolean> {
     return this.projectConflict.resolveConflictWithPlan(projectId, plan, options);
   }

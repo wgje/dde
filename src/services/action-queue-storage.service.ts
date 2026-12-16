@@ -19,7 +19,7 @@ import { LoggerService } from './logger.service';
 import { ToastService } from './toast.service';
 import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
 import { NetworkAwarenessService } from './network-awareness.service';
-import { DeadLetterItem, OutboxSyncState, QueuedAction } from './action-queue.types';
+import { DeadLetterItem, OutboxSyncState, QueuedAction, type RetryQueueSupersessionReservation } from './action-queue.types';
 import { ActionQueueOwnerStorageService } from './action-queue-owner-storage.service';
 import { ConflictStorageService } from './conflict-storage.service';
 import { captureLegacyRetryReviewDeviceRecovery, readOwnerScopedLegacyRetryReviewStorageValue,
@@ -28,7 +28,14 @@ import { preserveQueueBackupWithoutWrite, QueueBackupService, type QueueBackupSt
 import { canonicalizePersistedValue, hasExactActionIdentity } from './action-queue-identity.helpers';
 import { saveLocalQueueMirrorForOwner } from './action-queue-owner-storage-queue-persistence';
 import { isPreservedRemoteFocusConflict, type FocusConflictRemoteEvidence,
-  type FocusConflictArchiveResult, type FocusConflictArchiveRecord } from './focus-conflict-archive.helpers';
+  type FocusConflictArchiveResult, type FocusConflictArchiveRecord, type FocusConflictLocalReplacement,
+  type TaskReplayIdentityConflictArchiveResult } from './focus-conflict-archive.helpers';
+import {
+  buildTaskReplaySupersessionReservation,
+  isTaskReplayIdentityConflictDeadLetter,
+  requiresExplicitConflictRecovery,
+  type TaskReplayIdentityConflictArchiveInput,
+} from './queue-conflict-recovery.helpers';
 import {
   beginLocalBackupUiRestoreWriter,
   trackLocalBackupUiRestoreWriterPromise,
@@ -346,6 +353,68 @@ export class ActionQueueStorageService {
     return this.ownerStorage.loadQueueSnapshotForOwner(ownerUserId, this.ownerStorageRuntime());
   }
 
+  async readPendingActionsForRecovery(ownerUserId: string): Promise<QueuedAction[] | null> {
+    try {
+      const persisted = await this.loadQueueSnapshotForOwner(ownerUserId);
+      const merged = [...persisted, ...(ownerUserId === this.getCurrentOwnerUserId()
+        ? this.ctx.pendingActions() : [])];
+      return [...new Map(merged.map(action => [canonicalizePersistedValue(action), action])).values()];
+    } catch {
+      // eslint-disable-next-line no-restricted-syntax -- This recovery reader represents an unavailable durable pending queue as null; callers retain evidence.
+      return null;
+    }
+  }
+
+  async readDeadLetterForRecovery(
+    itemId: string,
+    observed?: DeadLetterItem,
+  ): Promise<
+    | { status: 'ready'; item: DeadLetterItem }
+    | { status: 'source-missing' | 'ambiguous' | 'storage-unavailable' }
+  > {
+    const ownerUserId = this.getCurrentOwnerUserId();
+    if (!ownerUserId || !itemId) return { status: 'source-missing' };
+    const observedDigest = observed ? getDeadLetterRecoveryDigest(ownerUserId, observed) : null;
+    const candidates = new Map<string, DeadLetterItem>();
+    let sourceRead = false;
+    const add = (items: unknown): boolean => {
+      if (!Array.isArray(items)) return false;
+      sourceRead = true;
+      for (const candidate of items) {
+        if (!candidate || typeof candidate !== 'object') continue;
+        const item = candidate as DeadLetterItem;
+        if (item.action?.id !== itemId) continue;
+        try {
+          if (observedDigest !== null
+            && getDeadLetterRecoveryDigest(ownerUserId, item) !== observedDigest) continue;
+          candidates.set(canonicalizePersistedValue(item), item);
+        } catch { /* Ignore malformed rows without hiding durable valid evidence. */ }
+      }
+      return true;
+    };
+    add(this.deadLetterQueue());
+    const backup = await this.queueBackup.restoreDeadLetters(ownerUserId).catch(() => null);
+    if (backup === null) {
+      if (!sourceRead) return { status: 'storage-unavailable' };
+    } else {
+      add(backup);
+    }
+    try {
+      const raw = typeof localStorage === 'undefined' ? null
+        : localStorage.getItem(`${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.${ownerUserId}`);
+      if (raw !== null) {
+        const parsed: unknown = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return { status: 'storage-unavailable' };
+        add(parsed);
+      }
+    } catch {
+      return { status: 'storage-unavailable' };
+    }
+    if (candidates.size === 0) return { status: 'source-missing' };
+    if (candidates.size > 1) return { status: 'ambiguous' };
+    return { status: 'ready', item: structuredClone([...candidates.values()][0]) };
+  }
+
   stageCurrentOwnerStorage(
     generation: number,
     ownerUserId: string,
@@ -477,24 +546,74 @@ export class ActionQueueStorageService {
     const ownerUserId = this.getCurrentOwnerUserId();
     const fence = this.captureCurrentOwnerStorageFence();
     if (!this.isCurrentOwnerStorageFence(ownerUserId, fence)) return;
-    const preserved = this.deadLetterQueue().filter(item => this.isPreservedRemoteFocusConflict(item));
-    const observed = this.deadLetterQueue().filter(item => !this.isPreservedRemoteFocusConflict(item));
+    const preserved = this.deadLetterQueue().filter(item => requiresExplicitConflictRecovery(item));
+    const observed = this.deadLetterQueue().filter(item => !requiresExplicitConflictRecovery(item));
     this.deadLetterQueue.set(preserved);
     this.deadLetterSize.set(preserved.length);
     this.removeDeadLettersExactlyInBackground(observed, ownerUserId, fence, 'clear-dead-letter-queue');
     this.saveDeadLetterMutationSafely('clear-dead-letter-queue', {
-      preservedRemoteFocusConflicts: preserved.length,
+      preservedConflictRecoveries: preserved.length,
     });
     this.syncSentryContextSafely('clear-dead-letter-queue', {
-      preservedRemoteFocusConflicts: preserved.length,
+      preservedConflictRecoveries: preserved.length,
     });
   }
 
   async retryDeadLetter(itemId: string, observed?: DeadLetterItem): Promise<boolean> {
+    return this.retryDeadLetterObserved(itemId, observed, false, []);
+  }
+
+  async retryDeadLetterWithSupersessions(
+    itemId: string,
+    observed: DeadLetterItem,
+    reservations: readonly RetryQueueSupersessionReservation[],
+  ): Promise<boolean> {
+    const ownerUserId = this.getCurrentOwnerUserId();
+    if (!isTaskReplayIdentityConflictDeadLetter(observed)
+      || !this.taskReplaySupersessionsMatch(observed, ownerUserId, reservations)) return false;
+    const archives = await this.queueBackup.restoreTaskReplayIdentityConflictArchives(ownerUserId);
+    if (!archives) return false;
+    const archive = archives.find(entry =>
+      entry.decision === 'use-action-payload-preserve-conflict'
+      && canonicalizePersistedValue(entry.item) === canonicalizePersistedValue(observed));
+    const archivedReservation = archive ? buildTaskReplaySupersessionReservation(archive) : null;
+    if (!archive || !archivedReservation || reservations.length !== 1
+      || canonicalizePersistedValue(archivedReservation) !== canonicalizePersistedValue(reservations[0])) {
+      return false;
+    }
+    return this.retryDeadLetterObserved(itemId, observed, true, reservations);
+  }
+
+  async retryArchivedTaskReplayConflict(
+    itemId: string,
+    observed: DeadLetterItem,
+  ): Promise<boolean> {
+    const ownerUserId = this.getCurrentOwnerUserId();
+    if (!isTaskReplayIdentityConflictDeadLetter(observed)) return false;
+    const archives = await this.queueBackup.restoreTaskReplayIdentityConflictArchives(ownerUserId);
+    if (!archives) return false;
+    const match = archives.find(entry =>
+      entry.decision === 'use-action-payload-preserve-conflict'
+      && entry.retryCandidates.length === 0
+      && canonicalizePersistedValue(entry.item) === canonicalizePersistedValue(observed));
+    if (!match) return false;
+    return this.retryDeadLetterObserved(itemId, observed, true, []);
+  }
+
+  private async retryDeadLetterObserved(
+    itemId: string,
+    observed: DeadLetterItem | undefined,
+    allowPreservedConflict: boolean,
+    reservations: readonly RetryQueueSupersessionReservation[],
+  ): Promise<boolean> {
     const ownerUserId = this.getCurrentOwnerUserId();
     const fence = this.captureCurrentOwnerStorageFence();
     let matches = this.deadLetterQueue().filter(item => item.action.id === itemId
       && (!observed || getDeadLetterRecoveryDigest(ownerUserId, item) === getDeadLetterRecoveryDigest(ownerUserId, observed)));
+    if (matches.length === 0) {
+      const durable = await this.readDeadLetterForRecovery(itemId, observed);
+      if (durable.status === 'ready') matches = [durable.item];
+    }
     if (matches.length > 1) {
       try {
         const archive = await this.queueBackup.readFocusConflictArchiveRecordForOwner(ownerUserId);
@@ -512,7 +631,8 @@ export class ActionQueueStorageService {
     }
     if (matches.length !== 1 || !this.isCurrentOwnerStorageFence(ownerUserId, fence)) return false;
     const item = structuredClone(matches[0]);
-    if (this.isPreservedRemoteFocusConflict(item)) return false;
+    if (!allowPreservedConflict && requiresExplicitConflictRecovery(item)) return false;
+    if (reservations.length > 0 && !this.taskReplaySupersessionsMatch(item, ownerUserId, reservations)) return false;
     const identity = getDeadLetterRecoveryDigest(ownerUserId, item);
     const projectKey = item.action.entityType === 'project'
       ? this.projectConflictEntityKey(ownerUserId, item.action.entityId) : null;
@@ -520,7 +640,7 @@ export class ActionQueueStorageService {
       || (projectKey !== null && this.activeProjectConflictSettlements.has(projectKey))) return false;
     this.retryingDeadLetterIdentities.add(identity);
     try {
-      return await this.retryObservedDeadLetter(item, itemId, ownerUserId, fence);
+      return await this.retryObservedDeadLetter(item, itemId, ownerUserId, fence, reservations);
     } catch (error) {
       this.warnSafely('死信重试未确认，保留原操作', { actionId: itemId, ownerUserId, error });
       return false;
@@ -529,10 +649,36 @@ export class ActionQueueStorageService {
     }
   }
 
+  private taskReplaySupersessionsMatch(
+    item: DeadLetterItem,
+    ownerUserId: string,
+    reservations: readonly RetryQueueSupersessionReservation[],
+  ): boolean {
+    return reservations.length > 0 && reservations.every(reservation =>
+      reservation.ownerUserId === ownerUserId
+      && reservation.entityType === 'task'
+      && reservation.entityId === item.action.entityId
+      && reservation.actionId === item.action.id
+      && reservation.actionOperationId === item.action.operationId
+      && reservation.token.length > 0
+      && reservation.retryItems.length > 0
+      && reservation.retryItems.every(identity =>
+        identity.id.length > 0 && identity.operationId.length > 0))
+      && new Set(reservations.flatMap(reservation => reservation.retryItems.map(identity => identity.id))).size
+        === reservations.reduce((count, reservation) => count + reservation.retryItems.length, 0);
+  }
+
   private async retryObservedDeadLetter(
-    item: DeadLetterItem, itemId: string, ownerUserId: string, fence: (() => boolean) | null,
+    item: DeadLetterItem,
+    itemId: string,
+    ownerUserId: string,
+    fence: (() => boolean) | null,
+    reservations: readonly RetryQueueSupersessionReservation[] = [],
   ): Promise<boolean> {
-    const resetAction = buildDeadLetterRetryAction(item.action, createSyncOperationId);
+    const baseResetAction = buildDeadLetterRetryAction(item.action, createSyncOperationId);
+    const resetAction: QueuedAction = reservations.length > 0
+      ? { ...baseResetAction, retryQueueSupersessions: structuredClone([...reservations]) }
+      : baseResetAction;
     const projectRetry = item.action.entityType === 'project'
       ? await this.persistProjectDeadLetterRetry(ownerUserId, resetAction) : undefined;
     if (projectRetry === false || projectRetry === null) return false;
@@ -676,7 +822,7 @@ export class ActionQueueStorageService {
       && (!selected || getDeadLetterRecoveryDigest(ownerUserId, item) === getDeadLetterRecoveryDigest(ownerUserId, selected)));
     if (matches.length !== 1) return;
     const item = matches[0];
-    if (this.isPreservedRemoteFocusConflict(item)) return;
+    if (requiresExplicitConflictRecovery(item)) return;
     const observed = structuredClone(matches);
     this.deadLetterQueue.update(queue => removeObservedDeadLetters(queue, observed, ownerUserId));
     this.deadLetterSize.set(this.deadLetterQueue().length);
@@ -814,16 +960,41 @@ export class ActionQueueStorageService {
     return isPreservedRemoteFocusConflict(item);
   }
 
-  async archiveRemoteFocusConflict(itemId: string, evidence: FocusConflictRemoteEvidence): Promise<FocusConflictArchiveResult> {
-    const item = this.deadLetterQueue().find(candidate => candidate.action.id === itemId);
-    if (!item || !this.isPreservedRemoteFocusConflict(item)) return { status: 'rejected', reason: 'source-missing' };
+  async archiveRemoteFocusConflict(
+    itemId: string,
+    evidence: FocusConflictRemoteEvidence,
+    options: { replacement?: FocusConflictLocalReplacement; observed?: DeadLetterItem } = {},
+  ): Promise<FocusConflictArchiveResult> {
     const ownerUserId = this.getCurrentOwnerUserId();
+    let matches = this.deadLetterQueue().filter(candidate => candidate.action.id === itemId
+      && (!options.observed
+        || getDeadLetterRecoveryDigest(ownerUserId, candidate)
+          === getDeadLetterRecoveryDigest(ownerUserId, options.observed)));
+    if (matches.length === 0) {
+      const durable = await this.readDeadLetterForRecovery(itemId, options.observed);
+      if (durable.status === 'ambiguous') return { status: 'rejected', reason: 'identity-conflict' };
+      if (durable.status === 'ready') matches = [durable.item];
+    }
+    const item = matches.length === 1 ? matches[0] : undefined;
+    if (!item || !this.isPreservedRemoteFocusConflict(item)) return { status: 'rejected', reason: 'source-missing' };
+    if (options.replacement) {
+      const replacement = options.replacement;
+      const pending = this.ctx.pendingActions().filter(action =>
+        action.operationId === replacement.operationId
+        && action.entityType === 'focus-session'
+        && action.entityId === item.action.entityId
+        && action.type === 'update'
+        && canonicalizePersistedValue(action.payload) === canonicalizePersistedValue(replacement.payload));
+      if (pending.length !== 1) return { status: 'rejected', reason: 'replacement-missing' };
+    }
     const fence = this.captureCurrentOwnerStorageFence();
     const isCurrent = (): boolean => !!fence?.() && ownerUserId === this.getCurrentOwnerUserId();
     if (!isCurrent()) return { status: 'owner-stale' };
     const writer = beginLocalBackupUiRestoreWriter(ownerUserId, 'action-queue', { heartbeat: false });
     try {
-      const result = await this.queueBackup.archiveFocusConflict(ownerUserId, item, evidence, isCurrent);
+      const result = await this.queueBackup.archiveFocusConflict(
+        ownerUserId, item, evidence, isCurrent, options.replacement,
+      );
       if (result.status !== 'archived' && result.status !== 'already-archived') return result;
       if (!isCurrent()) return { status: 'owner-stale' };
       const source = canonicalizePersistedValue(result.archive.item);
@@ -851,6 +1022,71 @@ export class ActionQueueStorageService {
       return { ...result, deadLetters: retained };
     } catch { return { status: 'storage-failed' }; }
     finally { writer.release(); }
+  }
+
+  async archiveTaskReplayIdentityConflict(
+    itemId: string,
+    observed: DeadLetterItem,
+    input: Omit<TaskReplayIdentityConflictArchiveInput, 'ownerUserId' | 'item'>,
+    removeSource: boolean,
+  ): Promise<TaskReplayIdentityConflictArchiveResult> {
+    const ownerUserId = this.getCurrentOwnerUserId();
+    const fence = this.captureCurrentOwnerStorageFence();
+    let matches = this.deadLetterQueue().filter(candidate =>
+      candidate.action.id === itemId
+      && getDeadLetterRecoveryDigest(ownerUserId, candidate)
+        === getDeadLetterRecoveryDigest(ownerUserId, observed));
+    if (matches.length === 0) {
+      const durable = await this.readDeadLetterForRecovery(itemId, observed);
+      if (durable.status === 'ambiguous') return { status: 'rejected', reason: 'identity-conflict' };
+      if (durable.status === 'ready') matches = [durable.item];
+    }
+    if (matches.length !== 1 || !isTaskReplayIdentityConflictDeadLetter(matches[0])) {
+      return { status: 'rejected', reason: 'source-missing' };
+    }
+    const item = structuredClone(matches[0]);
+    const isCurrent = (): boolean => !!fence?.() && ownerUserId === this.getCurrentOwnerUserId();
+    if (!isCurrent()) return { status: 'owner-stale' };
+    const writer = beginLocalBackupUiRestoreWriter(ownerUserId, 'action-queue', { heartbeat: false });
+    try {
+      const result = await this.queueBackup.archiveTaskReplayIdentityConflict(
+        ownerUserId, item, input, removeSource, isCurrent,
+      );
+      if (result.status !== 'archived' && result.status !== 'already-archived') return result;
+      if (!isCurrent()) return { status: 'owner-stale' };
+      if (!result.sourceRemoved) return result;
+      const source = canonicalizePersistedValue(result.archive.item);
+      const retained = this.deadLetterQueue().filter(candidate =>
+        canonicalizePersistedValue(candidate) !== source);
+      const signatures = new Set(retained.map(canonicalizePersistedValue));
+      for (const candidate of result.deadLetters) {
+        const signature = canonicalizePersistedValue(candidate);
+        if (!signatures.has(signature)) { retained.push(candidate); signatures.add(signature); }
+      }
+      if (typeof localStorage !== 'undefined') {
+        const key = `${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.${ownerUserId}`;
+        const raw = localStorage.getItem(key);
+        const mirror: unknown = raw === null ? [] : JSON.parse(raw);
+        if (!Array.isArray(mirror)) return { status: 'storage-failed' };
+        const mirrorRetained = mirror.filter(candidate =>
+          canonicalizePersistedValue(candidate) !== source);
+        const mirrorSignatures = new Set(mirrorRetained.map(canonicalizePersistedValue));
+        for (const candidate of retained) {
+          if (!mirrorSignatures.has(canonicalizePersistedValue(candidate))) mirrorRetained.push(candidate);
+        }
+        localStorage.setItem(key, JSON.stringify(mirrorRetained));
+      }
+      this.deadLetterQueue.set(retained);
+      this.deadLetterSize.set(retained.length);
+      this.syncSentryContextSafely('archive-task-replay-identity-conflict', {
+        archiveId: result.archive.archiveId,
+      });
+      return { ...result, deadLetters: retained };
+    } catch {
+      return { status: 'storage-failed' };
+    } finally {
+      writer.release();
+    }
   }
 
   hasDeadLetters(): boolean {

@@ -1,5 +1,5 @@
 import type { DeadLetterItem, QueuedAction } from './action-queue.types';
-import { extractPendingTaskConflictEvidenceMarkerSuffix } from './action-queue-task-conflict-evidence.helpers';
+import { extractTaskConflictEvidenceMarkerSuffix } from './action-queue-task-conflict-evidence.helpers';
 import { canonicalizePersistedValue, hasExactActionIdentity } from './action-queue-identity.helpers';
 import { getDeadLetterRecoveryDigest } from './queue-backup-deadletter-write.helpers';
 import { isSyncOperationId } from '../utils/sync-operation-id';
@@ -8,7 +8,7 @@ export function buildDeadLetterRetryAction(
   action: QueuedAction,
   createOperationId: () => QueuedAction['operationId'],
 ): QueuedAction {
-  const retainedConflictEvidence = extractPendingTaskConflictEvidenceMarkerSuffix(action.lastError);
+  const retainedConflictEvidence = extractTaskConflictEvidenceMarkerSuffix(action.lastError);
   return {
     ...action,
     operationId: isSyncOperationId(action.operationId)

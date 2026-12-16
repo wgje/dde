@@ -112,10 +112,10 @@ export class DemoDashboardMemoryService {
     this.rejectDismiss = state === 'dismiss-failed';
     this.conflictReadUnavailable = state === 'conflicts-unavailable';
     const strictBlocked = state === 'conflicts-strict-v1-blocked';
-    this.conflict = strictBlocked || ['decision-pending', 'decision-ready', 'conflicts', 'conflicts-design', 'conflicts-preview-unconfirmed', 'conflicts-unavailable', 'conflicts-stale-snapshot', 'resolution', 'resolution-stale'].includes(state)
+    this.conflict = strictBlocked || ['decision-pending', 'decision-ready', 'conflicts', 'conflicts-design', 'conflicts-design-result', 'conflicts-preview-unconfirmed', 'conflicts-unavailable', 'conflicts-stale-snapshot', 'resolution', 'resolution-stale'].includes(state)
       ? (strictBlocked ? createStrictV1ConflictFixture() : createConflictFixture())
       : state === 'conflicts-tombstone' ? createRemoteTombstoneConflictFixture() : null;
-    if (state === 'conflicts-design' && this.conflict) this.conflict = createDesignConflictFixture(this.conflict);
+    if (state.startsWith('conflicts-design') && this.conflict) this.conflict = createDesignConflictFixture(this.conflict);
     if (state === 'conflicts-preview-unconfirmed') {
       this.message.set('预览结果：云端未执行同步，冲突仍保留。');
     }

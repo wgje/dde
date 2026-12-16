@@ -6,7 +6,7 @@ import {
   type RetryQueueServiceSpecHarness,
 } from '../app/core/services/sync/retry-queue-service.spec-fixture';
 import type { RetryQueueService } from '../app/core/services/sync/retry-queue.service';
-import type { PersistedRetryQueueItem } from '../app/core/services/sync/retry-queue.types';
+import type { PersistedRetryQueueItem, RetryQueueItem } from '../app/core/services/sync/retry-queue.types';
 import { buildActionQueuePayloadSignature } from './action-queue-identity.helpers';
 import type { QueueProcessorContext } from './action-queue-processing.types';
 import { buildAuthPendingRetryError, buildTaskSyncRetryError } from './action-queue-retry-errors';
@@ -49,13 +49,14 @@ type TaskReplayInput = {
 type TaskReplayResult =
   | { outcome: 'applied' | 'handoff' | 'stale' }
   | { outcome: 'deferred'; reason?: 'remote-outcome-unknown' | 'handoff-deferred' }
-  | { outcome: 'blocked'; reason: 'invalid-replay-identity' | 'duplicate-retry-candidates' | 'retry-identity-mismatch' }
+  | { outcome: 'blocked'; reason: 'invalid-replay-identity' | 'duplicate-retry-candidates' | 'retry-identity-mismatch'; retryCandidates?: RetryQueueItem[] }
   | { outcome: 'conflict'; error: unknown };
 
 type TaskReplayRetryQueue = RetryQueueService & {
   commitTaskReplay(input: TaskReplayInput & { payloadSignature: string }): Promise<{
     status: 'current' | 'committed' | 'deferred' | 'blocked';
     reason?: 'invalid-replay-identity' | 'duplicate-retry-candidates' | 'retry-identity-mismatch';
+    retryCandidates?: RetryQueueItem[];
   }>;
 };
 
@@ -149,7 +150,7 @@ export function registerActionQueueProcessorsTaskReplayFenceSpecs(): void {
         task: action.payload.task,
         projectId: action.payload.projectId,
         sourceUserId: action.payload.sourceUserId,
-        writeIntent: action.payload.writeIntent,
+        writeIntent: action.payload.writeIntent as RetryQueueItem['writeIntent'],
         leaseSignal: context.leaseSignal,
         isFenceCurrent: expect.any(Function),
       }));
@@ -218,11 +219,24 @@ export function registerActionQueueProcessorsTaskReplayFenceSpecs(): void {
       expect(mockActionQueueService.markActionSyncedRemotely).not.toHaveBeenCalled();
     });
 
-    it('quarantines a blocked replay identity without acknowledging remote success', async () => {
+    it('quarantines a blocked replay identity with both payloads preserved', async () => {
       const action = createTaskAction('blocked-handoff');
+      const retryCandidate: RetryQueueItem = {
+        id: 'retry-candidate-blocked-handoff',
+        type: 'task',
+        operation: 'upsert',
+        data: structuredClone(action.payload.task),
+        projectId: action.payload.projectId,
+        retryCount: 2,
+        createdAt: 1700000000000,
+        sourceUserId: action.payload.sourceUserId,
+        operationId: '00000000-0000-4000-8000-000000000611',
+        writeIntent: action.payload.writeIntent as RetryQueueItem['writeIntent'],
+      };
       mockPushTaskFromActionQueue.mockResolvedValueOnce({
         outcome: 'blocked',
-        reason: 'duplicate-retry-candidates',
+        reason: 'retry-identity-mismatch',
+        retryCandidates: [retryCandidate],
       });
 
       const result = await getProcessor('task:update')(action, createProcessorContext());
@@ -231,19 +245,27 @@ export function registerActionQueueProcessorsTaskReplayFenceSpecs(): void {
         outcome: 'failed',
         error: expect.objectContaining({
           code: TASK_REPLAY_IDENTITY_CONFLICT_CODE,
+          message: expect.stringContaining('__NANOFLOW_TASK_REPLAY_IDENTITY_EVIDENCE_V1__:'),
           details: expect.objectContaining({
             reason: 'operation_id_payload_mismatch',
             rpcReason: 'operation_id_payload_mismatch',
-            replayConflictKind: 'duplicate-retry-candidates',
+            replayConflictKind: 'retry-identity-mismatch',
             actionId: action.id,
             operationId: action.operationId,
             taskId: action.payload.task.id,
             projectId: action.payload.projectId,
+            retryCandidateCount: 1,
           }),
         }),
       }));
+      const error = (result as { error: QueueRetryError }).error;
+      const marker = '__NANOFLOW_TASK_REPLAY_IDENTITY_EVIDENCE_V1__:';
+      const encoded = error.message.slice(error.message.indexOf(marker) + marker.length).split(/[|\s]/)[0];
+      expect(JSON.parse(decodeURIComponent(encoded))).toMatchObject({
+        retryCandidates: [retryCandidate],
+      });
       expect(mockActionQueueService.failRetry).toHaveBeenCalledOnce();
-      expect(classifyQueueRetryError((result as { error: QueueRetryError }).error)).toBe('business');
+      expect(classifyQueueRetryError(error)).toBe('business');
       expect(mockActionQueueService.deferRetry).not.toHaveBeenCalled();
       expect(mockActionQueueService.markActionSyncedRemotely).not.toHaveBeenCalled();
       expect(mockActionQueueService.markActionResolvedWithoutRemote).not.toHaveBeenCalled();
@@ -612,7 +634,14 @@ export function registerActionQueueProcessorsTaskReplayFenceSpecs(): void {
       try {
         await expect(asTaskReplayRetryQueue(harness.service).commitTaskReplay(
           createTaskCommitInput(task, 'op-idb-duplicate'),
-        )).resolves.toEqual({ status: 'blocked', reason: 'duplicate-retry-candidates' });
+        )).resolves.toMatchObject({
+          status: 'blocked',
+          reason: 'duplicate-retry-candidates',
+          retryCandidates: [
+            expect.objectContaining({ id: 'retry-a' }),
+            expect.objectContaining({ id: 'retry-b' }),
+          ],
+        });
         expect(persistSpy).not.toHaveBeenCalled();
       } finally {
         persistSpy.mockRestore();
@@ -631,7 +660,15 @@ export function registerActionQueueProcessorsTaskReplayFenceSpecs(): void {
       try {
         await expect(asTaskReplayRetryQueue(harness.service).commitTaskReplay(
           createTaskCommitInput(task, 'new-id'),
-        )).resolves.toEqual({ status: 'blocked', reason: 'retry-identity-mismatch' });
+        )).resolves.toMatchObject({
+          status: 'blocked',
+          reason: 'retry-identity-mismatch',
+          retryCandidates: [expect.objectContaining({
+            id: 'retry-existing',
+            operationId: replayOperationId('old-id'),
+            data: task,
+          })],
+        });
         expect(persistSpy).not.toHaveBeenCalled();
         const reopened = await reopenRetryQueueHarness(harness);
         expect(reopened.service.findItemForOwner('task', task.id, 'test-user')).toEqual(

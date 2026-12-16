@@ -19,6 +19,7 @@ export interface WorkspaceShellRouteSyncFactoryOptions {
   };
   resolveStartupProjectFallbackId: (projects: readonly { id: string }[]) => string | null;
   navigateRootStartupToTextProject: (projectId: string) => void;
+  isNavigationInProgress?: () => boolean;
   warn: (message: string, error: unknown) => void;
 }
 
@@ -56,6 +57,11 @@ export function createWorkspaceShellRouteSyncOptions(
     navigateRootStartupToTextProject: projectId =>
       options.startupEntryControllers().mobileRootStartupNavigation
         .navigateRootStartupToTextProject(projectId),
+    isNavigationInProgress: () => {
+      const router = options.router();
+      return typeof router.getCurrentNavigation === 'function'
+        && router.getCurrentNavigation() !== null;
+    },
     warn: options.warn,
   };
 }
