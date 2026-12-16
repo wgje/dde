@@ -380,7 +380,7 @@ export async function restoreLocalStateSnapshot(
   if (snapshot.offlineCommandStoreExport) {
     await attemptLocalStateRollback(errors, 'offline command store', async () => {
       if (!canContinue()) throw new Error('restore ownership lost before offline command store rollback');
-      await createOfflineCommandStore().restoreOwner(snapshot.offlineCommandStoreExport!);
+      await createOfflineCommandStore().restoreOwner(snapshot.offlineCommandStoreExport!, ownerUserId);
       if (!canContinue()) throw new Error('restore ownership lost after offline command store rollback');
     });
   }

@@ -259,7 +259,7 @@ export class BackupDataSafetyMetadataRestoreService implements DataSafetyMetadat
     } = context;
     await checkpoint();
     if (target.offlineCommandStoreExport) {
-      await this.offlineCommandStore.restoreOwner(target.offlineCommandStoreExport);
+      await this.offlineCommandStore.restoreOwner(target.offlineCommandStoreExport, ownerUserId);
     }
     await checkpoint();
     writeScopedTaskTombstones(target.taskTombstones, touchedProjectIds);
@@ -321,7 +321,7 @@ export class BackupDataSafetyMetadataRestoreService implements DataSafetyMetadat
       raw as OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown>,
       ownerUserId,
     );
-    await this.offlineCommandStore.preflightRestoreOwner(payload);
+    await this.offlineCommandStore.preflightRestoreOwner(payload, ownerUserId);
   }
 
   private async preflightOfflineCommandStoreExport(
@@ -330,7 +330,7 @@ export class BackupDataSafetyMetadataRestoreService implements DataSafetyMetadat
   ): Promise<void> {
     if (payload === undefined) return;
     const validated = validateOfflineCommandStoreRestorePayload(payload, ownerUserId);
-    await this.offlineCommandStore.preflightRestoreOwner(validated);
+    await this.offlineCommandStore.preflightRestoreOwner(validated, ownerUserId);
   }
 
   private async recoverInterruptedRestore(ownerUserId: string): Promise<void> {
@@ -384,7 +384,7 @@ export class BackupDataSafetyMetadataRestoreService implements DataSafetyMetadat
     if (!ensureRestoreMarkerOwnership(errors, marker)) return errors;
     await attemptRollback(errors, 'offline command store', async () => {
       if (marker.offlineCommandStoreExport) {
-        await this.offlineCommandStore.restoreOwner(marker.offlineCommandStoreExport);
+        await this.offlineCommandStore.restoreOwner(marker.offlineCommandStoreExport, marker.ownerUserId);
       }
     });
     if (!ensureRestoreMarkerOwnership(errors, marker)) return errors;

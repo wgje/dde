@@ -483,7 +483,7 @@ async function readRestoreRollbackSnapshots(
   const commandStoreExport = localStateRollbackSnapshot.offlineCommandStoreExport;
   if (commandStoreExport !== undefined) {
     const payload = validateOfflineCommandStoreRestorePayload(commandStoreExport, pkg.ownerUserId);
-    await createOfflineCommandStore().preflightRestoreOwner(payload);
+    await createOfflineCommandStore().preflightRestoreOwner(payload, pkg.ownerUserId);
     localStateRollbackSnapshot.offlineCommandStoreExport = payload;
   }
   return { rollbackSnapshot, localStateRollbackSnapshot };
