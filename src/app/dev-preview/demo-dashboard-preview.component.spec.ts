@@ -671,6 +671,46 @@ describe('DemoDashboardPreviewComponent', () => {
     expect(fixture.componentInstance.memory.currentUserId()).toBeNull();
   });
 
+  it.each(['queue-storage', 'queue-storage-dark'])('mounts storage protection immediately for %s and rechecks only memory', async state => {
+    const fixture = await render(state);
+    const network = vi.spyOn(globalThis, 'fetch');
+    const writes = vi.spyOn(Storage.prototype, 'setItem');
+    try {
+      expect(fixture.debugElement.query(By.directive(DashboardModalComponent))).toBeTruthy();
+      const element = fixture.nativeElement as HTMLElement;
+      expect(element.querySelector('[data-testid="queue-storage-protection"]')).toBeTruthy();
+      const before = fixture.componentInstance.memory.pendingActions();
+      (element.querySelector('[data-testid="queue-storage-recheck"]') as HTMLButtonElement).click();
+      await fixture.whenStable(); fixture.detectChanges();
+      expect(element.querySelector('[data-testid="queue-storage-protection"]')).toBeNull();
+      expect(element.querySelector('[data-testid="queue-storage-result"]')?.textContent).toContain('云端同步仍需另行确认');
+      expect(fixture.componentInstance.memory.pendingActions()).toBe(before);
+      expect(network).not.toHaveBeenCalled(); expect(writes).not.toHaveBeenCalled();
+    } finally { network.mockRestore(); writes.mockRestore(); }
+  });
+
+  it('keeps failed storage protection and resets the sample on a fresh visit', async () => {
+    const fixture = await render('queue-storage-failed');
+    (fixture.nativeElement.querySelector('[data-testid="queue-storage-recheck"]') as HTMLButtonElement).click();
+    await fixture.whenStable(); fixture.detectChanges();
+    expect(fixture.componentInstance.memory.queueFrozen()).toBe(true);
+    expect(fixture.nativeElement.textContent).toContain('保存仍未确认，原始操作已保留');
+    fixture.componentInstance.stateInput = 'queue-storage';
+    fixture.detectChanges();
+    expect(fixture.componentInstance.memory.queueFrozen()).toBe(true);
+    expect(fixture.componentInstance.memory.queueSize()).toBe(2);
+  });
+
+  it('opens the storage result without executing a storage recheck', async () => {
+    const recheck = vi.spyOn(DemoDashboardMemoryService.prototype, 'retryFrozenStorage');
+    try {
+      const fixture = await render('queue-storage-result');
+      expect(fixture.componentInstance.memory.queueSize()).toBe(2);
+      expect(fixture.nativeElement.querySelector('[data-testid="queue-storage-result"]')?.textContent).toContain('云端同步仍需另行确认');
+      expect(recheck).not.toHaveBeenCalled();
+    } finally { recheck.mockRestore(); }
+  });
+
   it('shows the queue fixture immediately and the real retry button changes only memory', async () => {
     const fixture = await render('queue');
     const storageWrite = vi.spyOn(Storage.prototype, 'setItem');

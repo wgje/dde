@@ -419,6 +419,18 @@ export class DashboardModalComponent implements OnInit {
   );
   /** ActionQueue 待处理动作：只读展示，用于解释“待同步”数字的来源。 */
   readonly pendingActions = this.actionQueue.pendingActions;
+  readonly queueFrozen = computed(() => this.actionQueue.queueFrozen?.() === true);
+  readonly queueFreezeReason = computed(() => this.actionQueue.queueFreezeReason?.() ?? null);
+  readonly checkingLocalStorage = signal(false);
+  readonly localStorageCheckMessage = signal<string | null>(null);
+  readonly queueFreezeSummary = computed(() => {
+    switch (this.queueFreezeReason()) {
+      case 'quota_exceeded': return '本机空间不足，队列暂缓写入。';
+      case 'corrupt_local_queue_snapshot': return '本地队列原件需要核对。';
+      case 'backup_failed': return '本地备份写入未获确认。';
+      default: return '本地队列保存未获确认。';
+    }
+  });
   /** RetryQueue 当前条目快照；读取时刷新，不伪造实时性。 */
   readonly retryQueueItems = signal<RetryQueueItem[]>([]);
   /** SyncState 记录的待同步数，与两个队列实际长度分开显示。 */
@@ -514,8 +526,30 @@ export class DashboardModalComponent implements OnInit {
   readonly manualSyncResult = signal<ManualSyncResult | null>(null);
   readonly manualSyncStage = signal<string | null>(null);
 
+  async recheckLocalStorage(): Promise<void> {
+    if (this.checkingLocalStorage() || this.isRetrying() || this.isProcessing()) return;
+    const owner = this.authService.currentUserId();
+    const fence = this.authService.captureAuthIdentityFence();
+    const isCurrent = () => owner === this.authService.currentUserId()
+      && fence === this.authService.captureAuthIdentityFence();
+    if (!owner) return;
+    this.checkingLocalStorage.set(true);
+    this.localStorageCheckMessage.set(null);
+    try {
+      const recovered = await this.actionQueue.retryFrozenStorage();
+      if (!isCurrent()) return;
+      this.localStorageCheckMessage.set(recovered && !this.queueFrozen()
+        ? '本地队列已确认可写；云端同步仍需另行确认。'
+        : '保存仍未确认，原始操作已保留。');
+    } catch {
+      if (isCurrent()) this.localStorageCheckMessage.set('保存仍未确认，原始操作已保留。');
+    } finally {
+      this.checkingLocalStorage.set(false);
+    }
+  }
+
   async retryAll(): Promise<void> {
-    if (this.isRetrying() || this.isProcessing()) return;
+    if (this.isRetrying() || this.isProcessing() || this.checkingLocalStorage()) return;
     const owner = this.authService.currentUserId();
     const authFence = this.authService.captureAuthIdentityFence();
     const isCurrent = (): boolean => owner === this.authService.currentUserId()
@@ -1000,8 +1034,15 @@ export class DashboardModalComponent implements OnInit {
 
   getActionLabel(action: { type: string; entityType: string; entityId: string }): string {
     const typeLabels: Record<string, string> = { create: '创建', update: '更新', delete: '删除' };
-    const entityLabels: Record<string, string> = { project: '项目', task: '任务', preference: '设置' };
+    const entityLabels: Record<string, string> = { project: '项目', task: '任务', connection: '连接',
+      preference: '设置', 'focus-session': '专注会话', 'routine-task': '日常任务', 'routine-completion': '日常完成记录' };
     return `${typeLabels[action.type] || action.type} ${entityLabels[action.entityType] || action.entityType}`;
+  }
+
+  deadLetterSummary(item: DeadLetterItem): string {
+    if (this.isPreservedRemoteFocusConflict(item)) return '云端已有更新，请选择保留版本。';
+    if (this.isTaskReplayIdentityConflict(item)) return '操作身份需要核对，原始内容已保留。';
+    return item.reason;
   }
 
   formatDate(isoString: string): string {

@@ -100,6 +100,8 @@ describe('DashboardModalComponent real queue template', () => {
     deadLetterQueue: deadLetters, isProcessing: signal(false), pendingActions: signal([]),
     processQueue: vi.fn().mockResolvedValue(undefined), retryDeadLetter: vi.fn(),
     dismissDeadLetter: vi.fn(), clearDeadLetterQueue: vi.fn(), downloadEscapeExport: vi.fn(),
+    queueFrozen: signal(false), queueFreezeReason: signal<string | null>(null),
+    retryFrozenStorage: vi.fn<() => Promise<boolean>>(),
   };
   const toast = { success: vi.fn(), warning: vi.fn(), error: vi.fn() };
   const projectStateMock = { getProjectsWithCurrentData: vi.fn(() => []) };
@@ -155,6 +157,9 @@ describe('DashboardModalComponent real queue template', () => {
 
   beforeEach(async () => {
     vi.clearAllMocks();
+    queue.queueFrozen.set(false);
+    queue.queueFreezeReason.set(null);
+    queue.retryFrozenStorage.mockReset();
     deadLetters.set([failedItem('normal-1')]);
     reviewEntries = [];
     reviewArchive = [];
@@ -216,7 +221,11 @@ describe('DashboardModalComponent real queue template', () => {
 
   it('retained Focus exposes explicit recovery choices instead of destructive generic controls', () => {
     deadLetters.set([failedItem('focus-1', true)]); render();
-    expect(fixture.nativeElement.textContent).toContain('应用本地会新建 operation');
+    expect(fixture.nativeElement.textContent).toContain('更新 专注会话');
+    expect(fixture.nativeElement.textContent).toContain('云端已有更新，请选择保留版本。');
+    const details = fixture.nativeElement.querySelector('[data-testid="dead-letter-diagnostics"]') as HTMLDetailsElement;
+    expect(details.open).toBe(false);
+    expect(details.textContent).toContain(retainedMessage);
     expect(fixture.nativeElement.querySelector('[data-testid="focus-keep-remote"]')).toBeTruthy();
     expect(fixture.nativeElement.querySelector('[data-testid="focus-apply-local"]')).toBeTruthy();
     expect(fixture.nativeElement.querySelector('[data-testid="dead-letter-retry"]')).toBeNull();
@@ -226,6 +235,44 @@ describe('DashboardModalComponent real queue template', () => {
     expect(queue.retryDeadLetter).not.toHaveBeenCalled();
     expect(queue.dismissDeadLetter).not.toHaveBeenCalled();
     expect(queue.clearDeadLetterQueue).not.toHaveBeenCalled();
+  });
+
+  it('rechecks frozen storage without sending operations or claiming cloud success', async () => {
+    queue.queueFrozen.set(true); queue.queueFreezeReason.set('backup_failed');
+    queue.retryFrozenStorage.mockImplementation(async () => { queue.queueFrozen.set(false); return true; });
+    render();
+    expect(fixture.nativeElement.querySelector('[data-testid="queue-storage-protection"]')?.textContent).toContain('本地备份写入未获确认');
+    button('重新检查本地存储').click();
+    await fixture.whenStable(); fixture.detectChanges();
+    expect(queue.retryFrozenStorage).toHaveBeenCalledOnce();
+    expect(queue.processQueue).not.toHaveBeenCalled();
+    expect(retry.processQueue).not.toHaveBeenCalled();
+    expect(fixture.nativeElement.querySelector('[data-testid="queue-storage-result"]')?.textContent).toContain('云端同步仍需另行确认');
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it.each([false, 'throws'])('retains the queue and reports unconfirmed storage on %s', async outcome => {
+    queue.queueFrozen.set(true); queue.queueFreezeReason.set('storage_failure');
+    queue.retryFrozenStorage.mockImplementation(async () => { if (outcome === 'throws') throw Error('storage blocked'); return false; });
+    render(); const original = deadLetters();
+    button('重新检查本地存储').click();
+    await fixture.whenStable(); fixture.detectChanges();
+    expect(queue.queueFrozen()).toBe(true);
+    expect(deadLetters()).toBe(original);
+    expect(queue.clearDeadLetterQueue).not.toHaveBeenCalled();
+    expect(fixture.nativeElement.querySelector('[data-testid="queue-storage-result"]')?.textContent).toContain('保存仍未确认，原始操作已保留');
+  });
+
+  it('does not publish a storage receipt after the owner changes', async () => {
+    queue.queueFrozen.set(true);
+    let complete!: (value: boolean) => void;
+    queue.retryFrozenStorage.mockImplementation(() => new Promise(resolve => { complete = resolve; }));
+    render();
+    button('重新检查本地存储').click();
+    const owner = TestBed.inject(AuthService).currentUserId as ReturnType<typeof signal<string | null>>;
+    owner.set('other-owner'); complete(true);
+    await fixture.whenStable(); fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('[data-testid="queue-storage-result"]')).toBeNull();
   });
 
   it('method-level guards retain Focus snapshots even without disabled DOM', () => {
