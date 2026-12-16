@@ -993,55 +993,131 @@ export class IndexedDbOfflineCommandStore implements OfflineCommandStore {
   ): Promise<void> {
     const validated = validateRestorePayload(payload, expectedOwnerUserId);
     const fixedOwnerUserId = validated.ownerUserId;
-    await this.assertExistingRestoreDatabaseHasCanonicalSchema();
-    const db = await this.open();
-    const storeNames = Object.values(OFFLINE_COMMAND_STORE_NAMES);
-    const transaction = db.transaction(storeNames, 'readwrite');
-    const stores = storeNames.map(name => transaction.objectStore(name));
-    try {
-      assertCanonicalRestoreStoreSchema(stores);
-    } catch (error) {
-      try { transaction.abort(); } catch { /* The transaction may have already aborted. */ }
-      throw error;
-    }
-    const [projections, commands, audits, quarantine, conflictEvidence] = await Promise.all([
-      readAll<OfflineProjectionRecord<TProjection>>(stores[0]),
-      readAll<OfflineCommandRecord<TCommand>>(stores[1]),
-      readAll<OfflineAuditRecord>(stores[2]),
-      readAll<OfflineQuarantineRecord>(stores[3]),
-      readAll<OfflineConflictEvidenceRecord>(stores[4]),
-    ]);
-    const writePayload = validateRestorePayload(toRestorePayload(validated), fixedOwnerUserId);
-    assertNoStoredRestoreKeyConflicts(
-      { projections, commands, audits, quarantine, conflictEvidence },
-      writePayload,
-    );
-    projections.filter(item => item.ownerUserId === writePayload.ownerUserId).forEach(item => stores[0].delete(item.key));
-    commands.filter(item => item.ownerUserId === writePayload.ownerUserId).forEach(item => stores[1].delete(item.key));
-    audits.filter(item => item.ownerUserId === writePayload.ownerUserId).forEach(item => stores[2].delete(item.key));
-    if (writePayload.conflictEvidence !== undefined) {
-      conflictEvidence.filter(item => item.ownerUserId === writePayload.ownerUserId).forEach(item => stores[4].delete(item.key));
-    }
-    quarantine.filter(item => item.ownerUserId === writePayload.ownerUserId).forEach(item => stores[3].delete(item.key));
-    writePayload.projections.forEach(item => stores[0].put(item));
-    writePayload.commands.forEach(item => stores[1].put(item));
-    writePayload.audits.forEach(item => stores[2].put(item));
-    writePayload.quarantine.forEach(item => stores[3].put(item));
-    writePayload.conflictEvidence?.forEach(item => stores[4].put(item));
-    await transactionToPromise(transaction);
-  }
-
-  private async assertExistingRestoreDatabaseHasCanonicalSchema(): Promise<void> {
-    const existing = await this.openReadOnlyForRestorePreflight();
-    if (!existing) return;
+    const db = await this.openForRestore();
     try {
       const storeNames = Object.values(OFFLINE_COMMAND_STORE_NAMES);
-      const transaction = existing.transaction(storeNames, 'readonly');
-      assertCanonicalRestoreStoreSchema(storeNames.map(name => transaction.objectStore(name)));
-      await transactionToPromise(transaction);
+      const transaction = db.transaction(storeNames, 'readwrite');
+      const completion = transactionToPromise(transaction);
+      const completionObserved = completion.catch(() => undefined);
+      const stores = storeNames.map(name => transaction.objectStore(name));
+      try {
+        assertCanonicalRestoreStoreSchema(stores);
+        const [projections, commands, audits, quarantine, conflictEvidence] = await Promise.all([
+          readAll<OfflineProjectionRecord<TProjection>>(stores[0]),
+          readAll<OfflineCommandRecord<TCommand>>(stores[1]),
+          readAll<OfflineAuditRecord>(stores[2]),
+          readAll<OfflineQuarantineRecord>(stores[3]),
+          readAll<OfflineConflictEvidenceRecord>(stores[4]),
+        ]);
+        const writePayload = validateRestorePayload(toRestorePayload(validated), fixedOwnerUserId);
+        assertNoStoredRestoreKeyConflicts(
+          { projections, commands, audits, quarantine, conflictEvidence },
+          writePayload,
+        );
+        projections.filter(item => item.ownerUserId === writePayload.ownerUserId).forEach(item => stores[0].delete(item.key));
+        commands.filter(item => item.ownerUserId === writePayload.ownerUserId).forEach(item => stores[1].delete(item.key));
+        audits.filter(item => item.ownerUserId === writePayload.ownerUserId).forEach(item => stores[2].delete(item.key));
+        if (writePayload.conflictEvidence !== undefined) {
+          conflictEvidence.filter(item => item.ownerUserId === writePayload.ownerUserId).forEach(item => stores[4].delete(item.key));
+        }
+        quarantine.filter(item => item.ownerUserId === writePayload.ownerUserId).forEach(item => stores[3].delete(item.key));
+        writePayload.projections.forEach(item => stores[0].put(item));
+        writePayload.commands.forEach(item => stores[1].put(item));
+        writePayload.audits.forEach(item => stores[2].put(item));
+        writePayload.quarantine.forEach(item => stores[3].put(item));
+        writePayload.conflictEvidence?.forEach(item => stores[4].put(item));
+        await completion;
+      } catch (error) {
+        try { transaction.abort(); } catch { /* IndexedDB may have already aborted. */ }
+        await completionObserved;
+        throw error;
+      }
     } finally {
-      existing.close();
+      db.close();
     }
+  }
+
+  private async openForRestore(): Promise<IDBDatabase> {
+    const existing = await this.openReadOnlyForRestorePreflight();
+    if (existing) return existing;
+    return await this.openCanonicalRestoreDatabase();
+  }
+
+  private openCanonicalRestoreDatabase(): Promise<IDBDatabase> {
+    if (!this.indexedDb) return Promise.reject(new Error('IndexedDB unavailable'));
+    const indexedDb = this.indexedDb;
+    return new Promise<IDBDatabase>((resolve, reject) => {
+      let settled = false;
+      let refusalError: Error | null = null;
+      const fail = (error: Error): void => {
+        if (settled) return;
+        settled = true;
+        reject(error);
+      };
+      let request: IDBOpenDBRequest;
+      try {
+        request = indexedDb.open(this.dbName, this.dbVersion);
+      } catch (error) {
+        fail(new Error('Offline command store restore canonical database open failed', { cause: error }));
+        return;
+      }
+      request.onupgradeneeded = event => {
+        const db = request.result;
+        if (event.oldVersion !== 0 || db.objectStoreNames.length !== 0) {
+          refusalError = new Error(
+            'Offline command store restore refused database upgrade for existing schema',
+          );
+          const transaction = request.transaction;
+          if (!transaction) {
+            fail(refusalError);
+            return;
+          }
+          try {
+            transaction.abort();
+          } catch (error) {
+            fail(new Error(
+              'Offline command store restore refused database upgrade for existing schema',
+              { cause: error },
+            ));
+          }
+          return;
+        }
+        try {
+          for (const storeName of Object.values(OFFLINE_COMMAND_STORE_NAMES)) {
+            db.createObjectStore(storeName, { keyPath: 'key' });
+          }
+        } catch (error) {
+          refusalError = new Error(
+            'Offline command store restore canonical database schema creation failed',
+            { cause: error },
+          );
+          const transaction = request.transaction;
+          if (!transaction) {
+            fail(refusalError);
+            return;
+          }
+          try {
+            transaction.abort();
+          } catch {
+            fail(refusalError);
+          }
+        }
+      };
+      request.onsuccess = () => {
+        const db = request.result;
+        if (settled) {
+          db.close();
+          return;
+        }
+        settled = true;
+        resolve(db);
+      };
+      request.onerror = () => fail(refusalError ?? new Error(
+        'Offline command store restore canonical database creation failed',
+        { cause: request.error },
+      ));
+      request.onblocked = () => fail(new Error('Offline command store restore canonical database creation blocked'));
+    });
   }
 
   private open(): Promise<IDBDatabase> {

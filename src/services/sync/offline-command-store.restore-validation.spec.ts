@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { IDBFactory } from 'fake-indexeddb';
+import { IDBFactory, IDBObjectStore } from 'fake-indexeddb';
 import {
   getOfflineCommandStoreLocalStorageKey,
   IndexedDbOfflineCommandStore,
@@ -447,6 +447,68 @@ it.each<[string, IDBObjectStoreParameters, RegExp]>([
     expect(count).toBe(0);
   },
 );
+
+it('refuses to upgrade a database created in the restore-open microtask window', async () => {
+  const realIndexedDb = new IDBFactory();
+  const dbName = `restore-schema-drift-${crypto.randomUUID()}`;
+  const indexedDb = {
+    databases: vi.fn(async () => []),
+    open: vi.fn((name: string, version?: number) => realIndexedDb.open(name, version)),
+  } as unknown as IDBFactory;
+  const store = new IndexedDbOfflineCommandStore({ indexedDb, dbName, dbVersion: 2 });
+
+  const pending = store.restoreOwner(validPayload(), OWNER);
+  await new Promise<void>((resolve, reject) => {
+    const request = realIndexedDb.open(dbName, 1);
+    request.onupgradeneeded = () => {
+      request.result.createObjectStore(OFFLINE_COMMAND_STORE_NAMES.commands, { keyPath: 'ownerUserId' });
+    };
+    request.onsuccess = () => {
+      request.result.close();
+      resolve();
+    };
+    request.onerror = () => reject(request.error);
+  });
+
+  await expect(pending).rejects.toThrow(/refused database upgrade/i);
+  const databases = await realIndexedDb.databases();
+  expect(databases.find(database => database.name === dbName)?.version).toBe(1);
+  const rawDb = await openRawIndexedDb(realIndexedDb, dbName, 1);
+  const transaction = rawDb.transaction(OFFLINE_COMMAND_STORE_NAMES.commands, 'readonly');
+  expect(transaction.objectStore(OFFLINE_COMMAND_STORE_NAMES.commands).keyPath).toBe('ownerUserId');
+  rawDb.close();
+});
+
+it('aborts queued writes on a synchronous put failure and preserves the original rows', async () => {
+  const indexedDb = new IDBFactory();
+  const store = new IndexedDbOfflineCommandStore({
+    indexedDb,
+    dbName: `restore-write-abort-${crypto.randomUUID()}`,
+  });
+  await store.restoreOwner(validPayload(), OWNER);
+  const before = await snapshot(store, OWNER);
+  const replacement = validPayloadWithTwoCommands();
+  replacement.projections[0]!.value = { name: 'replacement' };
+  replacement.commands[0]!.command = { type: 'replacement-1' };
+  replacement.commands[1]!.command = { type: 'replacement-2' };
+  const originalPut = IDBObjectStore.prototype.put;
+  let putCalls = 0;
+  IDBObjectStore.prototype.put = function (this: IDBObjectStore, value: unknown, key?: IDBValidKey) {
+    putCalls += 1;
+    if (putCalls === 2) throw new Error('injected second put failure');
+    return originalPut.call(this, value, key);
+  } as typeof IDBObjectStore.prototype.put;
+
+  try {
+    await expect(store.restoreOwner(replacement, OWNER)).rejects.toThrow(/injected second put failure/i);
+  } finally {
+    IDBObjectStore.prototype.put = originalPut;
+  }
+  await new Promise(resolve => setTimeout(resolve, 20));
+
+  expect(putCalls).toBe(2);
+  expect(await snapshot(store, OWNER)).toEqual(before);
+});
 
 function openRawIndexedDb(indexedDb: IDBFactory, dbName: string, version: number): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
