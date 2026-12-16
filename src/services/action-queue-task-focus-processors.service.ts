@@ -32,6 +32,15 @@ import {
 } from './action-queue-operation-conflict.helpers';
 import { buildActionQueuePayloadSignature } from './action-queue-identity.helpers';
 import {
+  buildInvalidPendingTaskConflictEvidenceError,
+  buildTaskConflictEvidencePendingError,
+  buildTaskReplayIdentityConflictError,
+  createPendingTaskConflictEvidence,
+  readPendingTaskConflictEvidence,
+  type PendingTaskConflictEvidence,
+} from './action-queue-task-conflict-evidence.helpers';
+import { createSyncReplayReconciliationError } from '../utils/sync-replay-reconciliation-error';
+import {
   buildTaskStructureDeclarationFromReadback,
   parseTaskStructureOperationManifest,
 } from './task-structure-operation-manifest.adapter';
@@ -55,7 +64,7 @@ import {
 } from './action-queue.types';
 import { AuthService } from './auth.service';
 import { ConflictStorageService } from './conflict-storage.service';
-import type { OperationConflictActionType, OperationConflictRecord } from './conflict-storage.helpers';
+import type { ConflictRecord, OperationConflictActionType, OperationConflictRecord } from './conflict-storage.helpers';
 import { LoggerService } from './logger.service';
 import { ProjectStateService } from './project-state.service';
 import { ToastService } from './toast.service';
@@ -72,6 +81,12 @@ function matchesTaskOnlyDeletionInstant(value: unknown, expected: string): boole
     (timestamp.match(/\.(\d+)(?:Z|[+-]\d{2}:\d{2})$/i)?.[1] ?? '').padEnd(6, '0').slice(3);
   return remainingPrecision(value) === remainingPrecision(expected);
 }
+
+type TaskConflictPersistenceResult =
+  | { status: 'saved' }
+  | { status: 'stale' }
+  | { status: 'unsupported' }
+  | { status: 'persistence-failed'; evidence: PendingTaskConflictEvidence };
 
 @Injectable({
   providedIn: 'root'
@@ -242,6 +257,30 @@ export class ActionQueueTaskFocusProcessorsService {
     if (!leaseSignal || leaseSignal.aborted) return this.deferTaskReplay(actionType, payload);
     const isFenceCurrent = this.createTaskReplayFence(action, payload, userId, context!);
     if (!isFenceCurrent()) return this.deferTaskReplay(actionType, payload);
+    const pendingConflict = readPendingTaskConflictEvidence({
+      action,
+      payload,
+      actionType,
+      expectedOwnerUserId: userId,
+    });
+    if (pendingConflict.status === 'invalid') {
+      return this.actionQueue.failRetry(buildInvalidPendingTaskConflictEvidenceError({
+        actionId: action.id,
+        operationId: action.operationId ?? '',
+        taskId: payload.task.id,
+        projectId: payload.projectId,
+        actionType,
+        validationReason: pendingConflict.reason,
+      }));
+    }
+    if (pendingConflict.status === 'valid') {
+      return await this.flushPendingTaskConflictEvidence(
+        action,
+        actionType,
+        pendingConflict.evidence,
+        isFenceCurrent,
+      );
+    }
     // 结构计划依赖的 preimage 不允许被普通 task replay 改写；结算 action 自身豁免。
     if (!isStructuralSettlementPayload(payload)) {
       const gateStop = this.structuralQueueWriteGateStop(actionType, payload.task.id, payload.projectId, userId);
@@ -282,13 +321,154 @@ export class ActionQueueTaskFocusProcessorsService {
       return this.markRemoteActionSuccess(action.id);
     }
     if (result.outcome === 'handoff') return true;
-    if (result.outcome === 'conflict'
-      && await this.persistTaskOperationConflict(action, payload, actionType, result.error, isFenceCurrent)
-      && isFenceCurrent()) {
+    if (result.outcome === 'blocked') {
+      return this.actionQueue.failRetry(buildTaskReplayIdentityConflictError({
+        actionId: action.id,
+        operationId: action.operationId ?? '',
+        actionType,
+        taskId: payload.task.id,
+        projectId: payload.projectId,
+        sourceUserId: payload.sourceUserId,
+        writeIntent: payload.writeIntent,
+        conflictKind: result.reason,
+      }));
+    }
+    if (result.outcome === 'deferred'
+      && (result.reason === 'remote-outcome-unknown' || result.reason === 'handoff-deferred')) {
+      // Remote/handoff state is not yet durable: keep the original action and wait
+      // at the reconciliation cadence before the next authoritative preflight.
+      // Never turn either failure into a generic 1s hot loop.
+      return this.actionQueue.deferRetry(createSyncReplayReconciliationError(
+        action.operationId ?? '',
+        {
+          reason: result.reason === 'remote-outcome-unknown'
+            ? 'remote_outcome_unknown'
+            : 'handoff_deferred',
+        },
+      ));
+    }
+    if (result.outcome === 'conflict') {
+      const persistence = await this.persistTaskOperationConflict(
+        action,
+        payload,
+        actionType,
+        result.error,
+        isFenceCurrent,
+      );
+      if (!isFenceCurrent() || persistence.status === 'stale') {
+        return this.deferTaskReplay(actionType, payload);
+      }
+      if (persistence.status === 'saved') {
+        this.actionQueue.markActionResolvedWithoutRemote(action.id);
+        return true;
+      }
+      if (persistence.status === 'unsupported') {
+        return this.actionQueue.failRetry(buildInvalidPendingTaskConflictEvidenceError({
+          actionId: action.id,
+          operationId: action.operationId ?? '',
+          taskId: payload.task.id,
+          projectId: payload.projectId,
+          actionType,
+          validationReason: 'unsupported-conflict-evidence',
+        }));
+      }
+      return this.deferPendingTaskConflictEvidence(action, actionType, persistence.evidence);
+    }
+    return this.deferTaskReplay(actionType, payload);
+  }
+
+  private async flushPendingTaskConflictEvidence(
+    action: QueuedAction,
+    actionType: 'task:create' | 'task:update',
+    evidence: PendingTaskConflictEvidence,
+    isFenceCurrent: () => boolean,
+  ): Promise<ActionQueueProcessorResult> {
+    const persistence = await this.savePendingTaskConflictEvidence(evidence, isFenceCurrent);
+    const payload = action.payload as TaskPayload;
+    if (!isFenceCurrent() || persistence === 'stale') return this.deferTaskReplay(actionType, payload);
+    if (persistence === 'saved') {
       this.actionQueue.markActionResolvedWithoutRemote(action.id);
       return true;
     }
-    return this.deferTaskReplay(actionType, payload);
+    return this.deferPendingTaskConflictEvidence(action, actionType, evidence);
+  }
+
+  private deferPendingTaskConflictEvidence(
+    action: QueuedAction,
+    actionType: 'task:create' | 'task:update',
+    evidence: PendingTaskConflictEvidence,
+  ): ActionQueueProcessorResult {
+    try {
+      return this.actionQueue.deferRetry(buildTaskConflictEvidencePendingError(evidence));
+    } catch (error) {
+      this.logger.error('冲突证据恢复压缩失败，转入永久隔离', {
+        actionId: action.id,
+        operationId: action.operationId,
+        error,
+      });
+      return this.actionQueue.failRetry(buildInvalidPendingTaskConflictEvidenceError({
+        actionId: action.id,
+        operationId: action.operationId ?? '',
+        taskId: evidence.conflict.entityId,
+        projectId: evidence.projectId,
+        actionType,
+        validationReason: 'evidence-serialization-failed',
+      }));
+    }
+  }
+
+  private async savePendingTaskConflictEvidence(
+    evidence: PendingTaskConflictEvidence,
+    isCurrent: () => boolean,
+  ): Promise<'saved' | 'stale' | 'failed'> {
+    const attemptedTask = evidence.conflict.localEntity as Task;
+    const conflictDetails = this.asEvidenceDetails(evidence.conflict.details);
+    const currentLocalEntity = conflictDetails['currentLocalEntity'];
+    const localTask = conflictDetails['localSnapshotSource'] === 'current-store'
+      && currentLocalEntity && typeof currentLocalEntity === 'object'
+      ? currentLocalEntity as Task
+      : attemptedTask;
+    const currentProject = this.projectState.getProjectWithCurrentData(evidence.projectId);
+    const localProject = currentProject
+      ? this.buildTaskConflictProject({
+        task: localTask,
+        projectId: evidence.projectId,
+        sourceUserId: evidence.ownerUserId,
+      }, currentProject)
+      : this.buildTaskConflictProject({
+        task: localTask,
+        projectId: evidence.projectId,
+        sourceUserId: evidence.ownerUserId,
+      }, null);
+    if (!currentProject) localProject.version = evidence.localVersion;
+    const record: ConflictRecord = {
+      projectId: evidence.projectId,
+      ownerUserId: evidence.ownerUserId,
+      localProject,
+      conflictedAt: evidence.conflictedAt,
+      localVersion: localProject.version ?? evidence.localVersion,
+      reason: 'version_mismatch',
+      acknowledged: false,
+      operationConflicts: [evidence.conflict],
+    };
+    try {
+      const saved = await saveConflictWithNotification(
+        record,
+        this.conflictStorage,
+        (title, message) => this.toast.warning(title, message),
+        isCurrent,
+      );
+      return !isCurrent() ? 'stale' : saved ? 'saved' : 'failed';
+    } catch (saveError) {
+      this.logger.error('待恢复的冲突证据再次保存失败，保留原 ActionQueue 项与证据', {
+        error: saveError,
+        actionId: evidence.actionId,
+        operationId: evidence.operationId,
+        taskId: evidence.conflict.entityId,
+        projectId: evidence.projectId,
+      });
+      return isCurrent() ? 'failed' : 'stale';
+    }
   }
 
   /** 队列 replay 的结构写入门：只拦精确匹配的 task；unknown 状态 fail closed，保留原 payload/operationId。 */
@@ -404,13 +584,13 @@ export class ActionQueueTaskFocusProcessorsService {
     actionType: 'task:create' | 'task:update',
     error: unknown,
     isCurrent: () => boolean,
-  ): Promise<boolean> {
+  ): Promise<TaskConflictPersistenceResult> {
     const evidence = resolveRemoteVersionConflictEvidence(error, [
       'TASK_REMOTE_NEWER',
       'TASK_REMOTE_TOMBSTONE_NEWER',
     ]);
     if (!evidence) {
-      return false;
+      return { status: 'unsupported' };
     }
 
     const conflictedAt = new Date().toISOString();
@@ -419,33 +599,52 @@ export class ActionQueueTaskFocusProcessorsService {
     const attemptedPayloadIsNewer = !currentLocalEntity
       || this.isAttemptedTaskNewer(payload.task, currentLocalEntity);
     const localProject = this.buildTaskConflictProject(payload, currentProject);
-    const saved = await saveConflictWithNotification({
+    const ownerUserId = payload.sourceUserId ?? this.authService.currentUserId() ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
+    const operationConflict = this.buildTaskOperationConflict({
+      action,
+      payload,
+      actionType,
+      evidence,
+      conflictedAt,
+      currentLocalEntity,
+      attemptedPayloadIsNewer,
+    });
+    const pendingEvidence = createPendingTaskConflictEvidence({
+      ownerUserId,
       projectId: payload.projectId,
-      ownerUserId: payload.sourceUserId ?? this.authService.currentUserId() ?? AUTH_CONFIG.LOCAL_MODE_USER_ID,
-      localProject,
+      actionId: action.id,
+      actionType,
+      operationId: action.operationId ?? '',
       conflictedAt,
       localVersion: localProject.version ?? 0,
-      reason: 'version_mismatch',
-      acknowledged: false,
-      operationConflicts: [this.buildTaskOperationConflict({
-        action,
-        payload,
-        actionType,
-        evidence,
+      conflict: operationConflict,
+    });
+    try {
+      const saved = await saveConflictWithNotification({
+        projectId: payload.projectId,
+        ownerUserId,
+        localProject,
         conflictedAt,
-        currentLocalEntity,
-        attemptedPayloadIsNewer,
-      })],
-    }, this.conflictStorage, (title, message) => this.toast.warning(title, message), isCurrent).catch((saveError) => {
-      this.logger.error(`${actionType} 冲突证据保存失败，保留 ActionQueue 项等待恢复`, {
+        localVersion: localProject.version ?? 0,
+        reason: 'version_mismatch',
+        acknowledged: false,
+        operationConflicts: [operationConflict],
+      }, this.conflictStorage, (title, message) => this.toast.warning(title, message), isCurrent);
+      if (!isCurrent()) return { status: 'stale' };
+      return saved
+        ? { status: 'saved' }
+        : { status: 'persistence-failed', evidence: pendingEvidence };
+    } catch (saveError) {
+      if (!isCurrent()) return { status: 'stale' };
+      this.logger.error(`${actionType} 冲突证据保存失败，保留原操作与双方快照等待恢复`, {
         error: saveError,
+        actionId: action.id,
+        operationId: action.operationId,
         taskId: payload.task.id,
         projectId: payload.projectId,
       });
-      return false;
-    });
-
-    return saved;
+      return { status: 'persistence-failed', evidence: pendingEvidence };
+    }
   }
 
   private buildTaskOperationConflict(input: {

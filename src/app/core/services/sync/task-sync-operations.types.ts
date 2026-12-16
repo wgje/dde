@@ -44,8 +44,19 @@ export type TaskActionQueueReplayFence = TaskActionQueueReplayInput & {
   isCurrent: () => boolean;
 };
 
+export type TaskActionQueueReplayBlockReason =
+  | 'invalid-replay-identity'
+  | 'duplicate-retry-candidates'
+  | 'retry-identity-mismatch';
+
+export type TaskActionQueueReplayDeferredReason =
+  | 'remote-outcome-unknown'
+  | 'handoff-deferred';
+
 export type TaskActionQueueReplayResult =
-  | { outcome: 'applied' | 'handoff' | 'stale' | 'deferred' }
+  | { outcome: 'applied' | 'handoff' | 'stale' }
+  | { outcome: 'deferred'; reason?: TaskActionQueueReplayDeferredReason }
+  | { outcome: 'blocked'; reason: TaskActionQueueReplayBlockReason }
   | { outcome: 'conflict'; error: unknown };
 
 export type TaskPushExecutionOutcome = 'pushed' | 'blocked-by-tombstone' | 'blocked-by-sync-rpc' | 'not-pushed';

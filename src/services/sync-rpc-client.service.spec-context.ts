@@ -44,6 +44,20 @@ export function buildService(
       auth: { getSession: async () => ({ data: { session }, error: null }) },
       rpc: vi.fn((name: string, args: { payload: unknown }) => {
         const request = rpcImpl(name, args?.payload);
+        if (name === 'sync_check_protocol') {
+          const source = request as unknown as { abortSignal?: (signal: AbortSignal) => unknown };
+          const builder = {
+            abortSignal: vi.fn((signal: AbortSignal) => {
+              if (typeof source.abortSignal === 'function') source.abortSignal(signal);
+              return builder;
+            }),
+            then: (
+              resolve?: (value: { data: unknown; error: { message: string } | null }) => unknown,
+              reject?: (reason: unknown) => unknown,
+            ) => Promise.resolve(request).then(resolve, reject),
+          };
+          return builder;
+        }
         return name === 'sync_pull_offline_projections'
           ? { setHeader: (key: string, value: string) => { setHeader(key, value); return request; } }
           : request;

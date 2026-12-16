@@ -7,7 +7,6 @@ import { applyStartupVersionAction, decideStartupVersionAction } from './src/uti
 import {
   WIDGET_BOOTSTRAP_URL_TELEMETRY_LABEL,
   buildStartupWorkerBypassUrl,
-  consumeWidgetBootstrapWorkerBypass,
   formatStartupErrorLog,
   isWidgetBootstrapEntryLocation,
   resolveSensitiveStartupUrlLabel,
@@ -527,8 +526,6 @@ async function startApplication() {
     startTime: START_TIME,
     ...readStartupTraceLocationSummary(),
   });
-  // A widget ticket navigation needs one fresh shell load, not a permanent SW bypass.
-  consumeWidgetBootstrapWorkerBypass();
   
   // 添加启动超时保护（15秒）
   const startupTimeout = setTimeout(() => {
@@ -564,6 +561,15 @@ async function startApplication() {
   pushStartupTrace('app.start_phase', { phase: startupPhase, atMs: Date.now() - START_TIME });
 
   try {
+    // Widget-only parsing stays outside the normal homepage startup closure.
+    if (new URLSearchParams(window.location.search).has('ngsw-bypass')) {
+      try {
+        const { consumeWidgetBootstrapWorkerBypass } = await import('./src/utils/widget-bootstrap-worker-bypass');
+        consumeWidgetBootstrapWorkerBypass();
+      } catch (error) {
+        logError('Widget worker bypass initialization failed', error);
+      }
+    }
     const [
       appComponentModule,
       appRoutesModule,
@@ -803,8 +809,11 @@ const directDevelopmentPreview = isDevMode()
     || /^demo-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.localhost$/i.test(window.location.hostname))
   && window.location.hash.startsWith('#/dev-preview/');
 if (isWidgetBootstrapEntryLocation(window.location.href)) {
-  consumeWidgetBootstrapWorkerBypass();
-  void import('./src/widget-bootstrap/main')
+  void import('./src/utils/widget-bootstrap-worker-bypass')
+    .then(({ consumeWidgetBootstrapWorkerBypass }) => {
+      consumeWidgetBootstrapWorkerBypass();
+      return import('./src/widget-bootstrap/main');
+    })
     .then(module => module.startWidgetBootstrapEntry())
     .catch(error => {
       logError('小组件初始化入口启动失败', error);

@@ -232,8 +232,9 @@ describe('Routine/Preferences receipt reconciliation durable queue integration',
       await reopened.service.reloadFromStorageForCurrentOwner();
       expect(reopened.service.pendingActions()).toEqual([pending]);
       expect(JSON.parse(reopened.service.storage.exportPendingActionsAsJson()).pendingActions).toEqual([pending]);
-      // Registration resets mock counters. An explicit restart/environment check is allowed once;
-      // its unknown result must schedule the same slow poll without consuming retry budget.
+      // Reopen must preserve the persisted slow-poll deadline. Automatic and environment
+      // triggers cannot turn immutable evidence back into a hot loop; explicit manual
+      // sync is the only path allowed to inspect the retained operation early.
       attachFocusPipeline(reopened.service, transport);
       reopened.service.storage.isOnline = true;
       const reopenedProcess = vi.spyOn(reopened.service, 'processQueue');
@@ -244,15 +245,23 @@ describe('Routine/Preferences receipt reconciliation durable queue integration',
         expect.objectContaining({ version: 1, ownerUserId: 'test-user', operationId: original.operationId }));
       await reopened.service.processQueue();
       await advanceQueueClock(60_000, () => Promise.all(reopenedProcess.mock.results.map(result => result.value)));
-      expect(transport).toHaveBeenCalledTimes(1);
-      reopened.service.storage.requestQueueProcessing('manual-reconciliation-retry');
-      await advanceQueueClock(0, () => Promise.all(reopenedProcess.mock.results.map(result => result.value)));
-      expect(transport).toHaveBeenCalledTimes(2);
+      expect(transport, 'reopen must not reset the persisted slow-poll deadline').not.toHaveBeenCalled();
+      await reopened.service.processQueue({ trigger: 'manual' });
+      expect(transport, 'explicit manual sync must inspect the retained operation before its automatic deadline').toHaveBeenCalledTimes(1);
       reopened.service.storage.setupNetworkListeners();
       window.dispatchEvent(new Event('online'));
       await advanceQueueClock(getRemainingBrowserNetworkResumeDelayMs() + 50,
         () => Promise.all(reopenedProcess.mock.results.map(result => result.value)));
-      expect(transport).toHaveBeenCalledTimes(3);
+      expect(transport, 'online recovery must not bypass the persisted automatic reconciliation deadline').toHaveBeenCalledTimes(1);
+      const persistedDeadline = (reopened.service.pendingActions()[0] as {
+        syncReplayReconciliationRetry?: { nextAutomaticAttemptAt?: number };
+      }).syncReplayReconciliationRetry?.nextAutomaticAttemptAt;
+      expect(persistedDeadline).toEqual(expect.any(Number));
+      await advanceQueueClock(Math.max(0, (persistedDeadline ?? 0) - Date.now()),
+        () => Promise.all(reopenedProcess.mock.results.map(result => result.value)));
+      expect(transport, 'the exact persisted automatic deadline must trigger the slow poll').toHaveBeenCalledTimes(2);
+      await reopened.service.processQueue({ trigger: 'manual' });
+      expect(transport, 'manual sync remains independently usable before the next deadline').toHaveBeenCalledTimes(3);
       expect(reopened.service.pendingActions()[0]).toMatchObject({
         id: original.id, operationId: original.operationId,
         payload: original.payload, retryCount: 0, errorType: 'deferred',

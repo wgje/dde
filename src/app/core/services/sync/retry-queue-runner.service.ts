@@ -757,7 +757,8 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
       }
     }
     return await this.processQueueSlice({
-      maxItems: typeof maxItems === 'number' && maxItems > 0 ? maxItems : undefined,
+      maxItems: typeof maxItems === 'number' && maxItems > 0 ? maxItems : manualTrigger ? 10 : undefined,
+      ...(manualTrigger ? { maxDurationMs: 15_000 } : {}),
     });
   }
   /**

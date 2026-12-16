@@ -57,6 +57,15 @@ export type RetryQueueConnectionReplayCommitResult = {
   status: 'current' | 'committed' | 'deferred';
 };
 
+export type RetryQueueTaskReplayCommitBlockReason =
+  | 'invalid-replay-identity'
+  | 'duplicate-retry-candidates'
+  | 'retry-identity-mismatch';
+
+export type RetryQueueTaskReplayCommitResult =
+  | RetryQueueConnectionReplayCommitResult
+  | { status: 'blocked'; reason: RetryQueueTaskReplayCommitBlockReason };
+
 export type RetryQueueTaskReplayCommitInput = Omit<
   RetryQueueConnectionReplayCommitInput,
   'connection'
@@ -610,32 +619,43 @@ export class RetryQueueService extends RetryQueueStorageLayer {
   async commitConnectionReplay(
     input: RetryQueueConnectionReplayCommitInput,
   ): Promise<RetryQueueConnectionReplayCommitResult> {
-    return this.commitReplay({ ...input, entityType: 'connection', data: input.connection });
+    const result = await this.commitReplay({ ...input, entityType: 'connection', data: input.connection });
+    return result.status === 'blocked' ? { status: 'deferred' } : result;
   }
 
   async commitTaskReplay(
     input: RetryQueueTaskReplayCommitInput,
-  ): Promise<RetryQueueConnectionReplayCommitResult> {
+  ): Promise<RetryQueueTaskReplayCommitResult> {
     return this.commitReplay({ ...input, entityType: 'task', data: input.task });
   }
 
   private async commitReplay(
     input: RetryQueueReplayCommitInput,
-  ): Promise<RetryQueueConnectionReplayCommitResult> {
+  ): Promise<RetryQueueTaskReplayCommitResult> {
     return localBackupUiRestoreWriterQuiescence.runAsync(
       input.sourceUserId,
       'retry-queue',
       async () => {
+        if (!this.hasValidReplayCommitIdentity(input)) {
+          return this.blockedReplayResult(input, 'invalid-replay-identity');
+        }
+        if (!input.isFenceCurrent() || input.leaseSignal.aborted) return { status: 'deferred' };
         const readContext = this.captureSupersessionContext(input.sourceUserId);
-        if (!this.isReplayCommitCurrent(input, readContext)) return { status: 'deferred' };
+        if (!this.isReplayCommitContextCurrent(input, readContext)) return { status: 'deferred' };
         const db = await this.initDb().catch(() => null);
-        if (!db || !this.isReplayCommitCurrent(input, readContext)) return { status: 'deferred' };
+        if (!db || !this.isReplayCommitContextCurrent(input, readContext)) return { status: 'deferred' };
         const persistedBefore = await this.readPersistedItems(db).catch(() => null);
-        if (!persistedBefore || !this.isReplayCommitCurrent(input, readContext)) {
+        if (!persistedBefore || !this.isReplayCommitContextCurrent(input, readContext)) {
           return { status: 'deferred' };
         }
         const beforeStatus = this.classifyReplayItems(persistedBefore, input);
-        if (beforeStatus !== 'absent') return { status: beforeStatus };
+        if (beforeStatus === 'current') return { status: 'current' };
+        if (beforeStatus === 'blocked-duplicate') {
+          return this.blockedReplayResult(input, 'duplicate-retry-candidates');
+        }
+        if (beforeStatus === 'blocked-mismatch') {
+          return this.blockedReplayResult(input, 'retry-identity-mismatch');
+        }
         if (!this.addInternal(
           input.entityType, 'upsert', input.data, input.projectId, input.sourceUserId,
           undefined, input.writeIntent, undefined, input.actionOperationId, undefined, 'manual',
@@ -643,33 +663,46 @@ export class RetryQueueService extends RetryQueueStorageLayer {
           return { status: 'deferred' };
         }
         const writeContext = this.captureSupersessionContext(input.sourceUserId);
-        if (!this.isReplayCommitCurrent(input, writeContext)) return { status: 'deferred' };
-        if (!await this.persistNow() || !this.isReplayCommitCurrent(input, writeContext)) {
+        if (!this.isReplayCommitContextCurrent(input, writeContext)) return { status: 'deferred' };
+        if (!await this.persistNow() || !this.isReplayCommitContextCurrent(input, writeContext)) {
           return { status: 'deferred' };
         }
         const readbackDb = await this.initDb().catch(() => null);
-        if (!readbackDb || !this.isReplayCommitCurrent(input, writeContext)) {
+        if (!readbackDb || !this.isReplayCommitContextCurrent(input, writeContext)) {
           return { status: 'deferred' };
         }
         const persistedAfter = await this.readPersistedItems(readbackDb).catch(() => null);
-        return persistedAfter
-          && this.isReplayCommitCurrent(input, writeContext)
-          && this.classifyReplayItems(persistedAfter, input) === 'current'
-          ? { status: 'committed' }
+        if (!persistedAfter || !this.isReplayCommitContextCurrent(input, writeContext)) {
+          return { status: 'deferred' };
+        }
+        const afterStatus = this.classifyReplayItems(persistedAfter, input);
+        if (afterStatus === 'current') return { status: 'committed' };
+        if (afterStatus === 'blocked-duplicate') {
+          return this.blockedReplayResult(input, 'duplicate-retry-candidates');
+        }
+        return afterStatus === 'blocked-mismatch'
+          ? this.blockedReplayResult(input, 'retry-identity-mismatch')
           : { status: 'deferred' };
       },
     );
   }
 
+  private blockedReplayResult(
+    input: RetryQueueReplayCommitInput,
+    reason: RetryQueueTaskReplayCommitBlockReason,
+  ): RetryQueueTaskReplayCommitResult {
+    return input.entityType === 'task' ? { status: 'blocked', reason } : { status: 'deferred' };
+  }
+
   private classifyReplayItems(
     items: readonly PersistedRetryQueueItem[],
     input: RetryQueueReplayCommitInput,
-  ): 'absent' | 'current' | 'deferred' {
+  ): 'absent' | 'current' | 'blocked-duplicate' | 'blocked-mismatch' | 'deferred' {
     const candidates = items.filter(item => item.type === input.entityType
       && item.data.id === input.data.id
       && item.sourceUserId === input.sourceUserId);
     if (candidates.length === 0) return 'absent';
-    if (candidates.length !== 1) return 'deferred';
+    if (candidates.length !== 1) return 'blocked-duplicate';
     const item = candidates[0];
     return item.operation === 'upsert'
       && item.projectId === input.projectId
@@ -679,7 +712,7 @@ export class RetryQueueService extends RetryQueueStorageLayer {
         input.projectId, input.sourceUserId, item.writeIntent)
         === input.payloadSignature
       ? 'current'
-      : 'deferred';
+      : 'blocked-mismatch';
   }
 
   private buildReplayPayloadSignature(
@@ -694,10 +727,7 @@ export class RetryQueueService extends RetryQueueStorageLayer {
     return buildActionQueuePayloadSignature({ task: persistedTask, projectId, sourceUserId, writeIntent });
   }
 
-  private isReplayCommitCurrent(
-    input: RetryQueueReplayCommitInput,
-    context: RetryQueueSupersessionContext | null,
-  ): boolean {
+  private hasValidReplayCommitIdentity(input: RetryQueueReplayCommitInput): boolean {
     return input.actionId.length > 0
       && input.actionOperationId.length > 0
       && input.projectId.length > 0
@@ -705,9 +735,16 @@ export class RetryQueueService extends RetryQueueStorageLayer {
       && input.data.id.length > 0
       && input.payloadSignature === this.buildReplayPayloadSignature(
         input.entityType, input.data, input.projectId, input.sourceUserId, input.writeIntent,
-      )
-      && context?.bridge !== null
+      );
+  }
+
+  private isReplayCommitContextCurrent(
+    input: RetryQueueReplayCommitInput,
+    context: RetryQueueSupersessionContext | null,
+  ): boolean {
+    return context?.bridge !== null
       && context?.actionQueue !== null
+      && !input.leaseSignal.aborted
       && input.isFenceCurrent()
       && this.isSupersessionContextCurrent(context, input.sourceUserId, input.leaseSignal);
   }

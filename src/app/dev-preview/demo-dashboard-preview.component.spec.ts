@@ -25,6 +25,20 @@ async function settleExport(): Promise<void> {
 }
 
 describe('DemoDashboardPreviewComponent', () => {
+  it('mounts the real queue waiting stage without starting a replay', async () => {
+    const network = vi.spyOn(globalThis, 'fetch');
+    try {
+      const fixture = await render('queue-retrying-dark');
+      const dashboard = fixture.debugElement.query(By.directive(DashboardModalComponent)).componentInstance as DashboardModalComponent;
+      expect(dashboard.activeTab()).toBe('queue');
+      expect(dashboard.manualSyncStage()).toBe('正在重试未确认更改…');
+      const button = [...(fixture.nativeElement as HTMLElement).querySelectorAll<HTMLButtonElement>('button')].find(item => item.textContent?.includes('正在重试未确认更改'));
+      expect(button?.disabled).toBe(true);
+      expect(fixture.componentInstance.memory.queueSize()).toBe(2);
+      expect(network).not.toHaveBeenCalled();
+      fixture.destroy();
+    } finally { network.mockRestore(); }
+  });
   it.each(['conflicts-dark', 'conflicts-empty-dark', 'conflicts-empty-light'])(
     'mounts the themed real conflict surface in %s', async state => {
       const fixture = await render(state);

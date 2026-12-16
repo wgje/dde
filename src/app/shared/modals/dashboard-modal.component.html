@@ -77,7 +77,7 @@
           <div class="status-line">
             <button class="status-link" (click)="setActiveTab('queue')">待同步 <strong>{{ pendingCount() + retryQueueItems().length }}</strong></button>
             @if (pendingCount() > 0 || retryQueueItems().length > 0) {
-              <button class="queue-action-button" (click)="retryAll()" [disabled]="isProcessing() || isRetrying()">{{ isRetrying() || isProcessing() ? '同步中…' : '立即同步' }}</button>
+              <button class="queue-action-button" (click)="retryAll()" [disabled]="isProcessing() || isRetrying()">{{ manualSyncStage() ?? (isProcessing() || isRetrying() ? '正在提交更改…' : '立即同步') }}</button>
             }
           </div>
           <div class="status-line"><button class="status-link" (click)="setActiveTab('conflicts')">数据冲突 <strong>{{ conflictCount() }}</strong></button></div>
@@ -533,7 +533,7 @@
           <div class="queue-action-bar">
             <span class="queue-action-summary">操作 {{ pendingCount() }} · 重试 {{ retryQueueItems().length }}</span>
             <button data-testid="dashboard-retry-all" class="queue-action-button" (click)="retryAll()" [disabled]="isProcessing() || isRetrying()">
-              {{ isRetrying() || isProcessing() ? '同步中…' : '立即同步' }}
+              {{ manualSyncStage() ?? (isProcessing() || isRetrying() ? '正在提交更改…' : '立即同步') }}
             </button>
           </div>
         } @else if (deadLetterCount() === 0 && retryQueueItems().length === 0 && legacyReviewCount() === 0) {

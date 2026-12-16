@@ -23,7 +23,15 @@ export type ActionQueueBlockReason =
   | 'stale'
   | 'local-handoff-waiting'
   | 'transition-failed'
-  | 'settle-failed';
+  | 'settle-failed'
+  | 'pass-budget';
+
+export const ACTION_QUEUE_PROCESSING_BUDGET = {
+  MAX_ITEMS_PER_PASS: 8,
+  MAX_DURATION_MS: 15_000,
+} as const;
+
+export type ActionQueuePassStopReason = 'item-budget' | 'time-budget';
 
 export interface ActionQueueBlockedAction {
   actionId: string;
@@ -62,6 +70,10 @@ export type ActionQueueProcessResult = {
   resolvedNoOpCount?: number;
   /** Unique action ids behind resolvedNoOpCount. */
   resolvedNoOpActionIds?: string[];
+  /** Set when the pass stopped before starting another action to honor its finite budget. */
+  passStopReason?: ActionQueuePassStopReason;
+  /** True when a continuation was requested after releasing this pass. */
+  continuationScheduled?: boolean;
 };
 
 export type QueueProcessorContext = {
@@ -78,7 +90,13 @@ export type QueueProcessContext = {
   processGeneration: number;
   processOwnerUserId: string;
   processLifecycleToken: number;
+  /** An explicit user sync may bypass an in-memory retry deadline, but never replay safety checks. */
+  manualTrigger: boolean;
   leaseSignal?: AbortSignal;
   queue: QueuedAction[];
+  actionsToProcess: QueuedAction[];
   failedCreateEntities: Set<string>;
+  passStartedAt: number;
+  attemptedActionCount: number;
+  examinedActionIds: Set<string>;
 };

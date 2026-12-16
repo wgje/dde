@@ -15,6 +15,7 @@ import {
   isAuthPendingRetryError as isAuthPendingRetryErrorPure,
   normalizeRetryError as normalizeRetryErrorPure,
 } from './action-queue-retry-serialization';
+import { preserveTaskConflictEvidenceErrorMessage } from './action-queue-task-conflict-evidence.helpers';
 
 export type FailedActionSettlement = {
   errorMessage: string;
@@ -23,12 +24,44 @@ export type FailedActionSettlement = {
   syncState: OutboxSyncState;
 };
 
+export function isRecoverableTaskAuthPendingError(
+  action: QueuedAction,
+  error: QueueRetryError,
+): boolean {
+  if (action.entityType !== 'task' || (action.type !== 'create' && action.type !== 'update')) {
+    return false;
+  }
+
+  const payload = action.payload as Partial<TaskPayload> | null | undefined;
+  const task = payload && typeof payload === 'object' ? payload.task : undefined;
+  const taskId = task && typeof task === 'object' && typeof task.id === 'string'
+    ? task.id
+    : '';
+  if (!taskId || action.entityId !== taskId || error.code !== 'SYNC_AUTH_PENDING') {
+    return false;
+  }
+
+  const details = error.details;
+  if (!details || details['reason'] !== 'auth-pending'
+    || details['actionType'] !== `task:${action.type}`
+    || details['taskId'] !== taskId
+    || details['entityId'] !== taskId) {
+    return false;
+  }
+
+  return (details['deferred'] === undefined || details['deferred'] === true)
+    && (details['retryable'] === undefined || details['retryable'] === true);
+}
+
 export function createFailedActionSettlement(
   existingAction: QueuedAction,
   error: string | QueueRetryError,
 ): FailedActionSettlement {
   const normalizedError = normalizeRetryErrorPure(error);
-  const errorMessage = formatRetryErrorPure(normalizedError);
+  const errorMessage = preserveTaskConflictEvidenceErrorMessage(
+    existingAction.lastError,
+    formatRetryErrorPure(normalizedError),
+  );
   const errorType = classifyQueueRetryError(normalizedError);
 
   return {
@@ -38,7 +71,9 @@ export function createFailedActionSettlement(
       errorType === 'business'
       || errorType === 'permission'
       || (errorType !== 'deferred' && existingAction.retryCount >= LOCAL_QUEUE_CONFIG.MAX_RETRIES),
-    syncState: errorType === 'deferred' && isAuthPendingRetryErrorPure(normalizedError)
+    syncState: errorType === 'deferred'
+      && isAuthPendingRetryErrorPure(normalizedError)
+      && !isRecoverableTaskAuthPendingError(existingAction, normalizedError)
       ? 'blocked_by_auth'
       : 'retry_scheduled',
   };

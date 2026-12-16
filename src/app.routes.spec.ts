@@ -1,4 +1,5 @@
 import { TestBed } from '@angular/core/testing';
+import { UrlSegment } from '@angular/router';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const {
@@ -25,8 +26,11 @@ import {
   requireAuthGuardLazy,
   requireAuthThenRestoreFenceGuardLazy,
   projectExistsGuardLazy,
+  projectExistsGuardWhenPresentLazy,
   unsavedChangesGuardLazy,
 } from './app.routes';
+import { ProjectShellComponent } from './app/core/shell/project-shell.component';
+import { WorkspaceShellComponent } from './workspace-shell.component';
 import { AuthService } from './services/auth.service';
 import { LocalBackupUiRestorePreActionQueueFenceService } from './services/local-backup-ui-restore-pre-actionqueue-fence.service';
 import { UnsavedChangesGuard } from './services/guards/unsaved-changes.guard';
@@ -72,13 +76,60 @@ describe('app.routes lazy guard wrappers', () => {
     });
   });
 
-  it('路由配置应使用 lazy guard wrapper', () => {
-    const projectsRoute = routes.find((route) => route.path === 'projects');
-    expect(projectsRoute?.canActivate).toEqual([requireAuthThenRestoreFenceGuardLazy]);
+  it('首页与 /projects 共用静态工作区和文本项目壳路由', () => {
+    const workspaceRoute = routes.find((route) => route.matcher);
+    const rootMatch = workspaceRoute?.matcher?.([], {} as never, {} as never);
+    const projectsMatch = workspaceRoute?.matcher?.([new UrlSegment('projects', {})], {} as never, {} as never);
+    const otherPathMatch = workspaceRoute?.matcher?.([new UrlSegment('settings', {})], {} as never, {} as never);
 
-    const projectDetailRoute = projectsRoute?.children?.find((route) => route.path === ':projectId');
-    expect(projectDetailRoute?.canActivate?.[0]).toBe(projectExistsGuardLazy);
-    expect(projectDetailRoute?.canDeactivate?.[0]).toBe(unsavedChangesGuardLazy);
+    expect(workspaceRoute?.component).toBe(WorkspaceShellComponent);
+    expect(workspaceRoute?.canActivate).toBeUndefined();
+    expect(rootMatch?.consumed).toEqual([]);
+    expect(projectsMatch?.consumed.map(segment => segment.path)).toEqual(['projects']);
+    expect(otherPathMatch).toBeNull();
+
+    const projectShellRoute = workspaceRoute?.children?.[0];
+    expect(workspaceRoute?.children).toHaveLength(1);
+    expect(projectShellRoute?.component).toBe(ProjectShellComponent);
+    expect(projectShellRoute?.matcher).toBeTypeOf('function');
+    expect(projectShellRoute?.loadComponent).toBeUndefined();
+    expect(projectShellRoute?.canActivate).toEqual([projectExistsGuardWhenPresentLazy]);
+    expect(projectShellRoute?.canDeactivate).toEqual([unsavedChangesGuardLazy]);
+    expect(projectShellRoute?.children?.map(route => route.path)).toEqual([
+      '',
+      'text',
+      'flow',
+      'task/:taskId',
+    ]);
+
+    const rootProjectMatch = projectShellRoute?.matcher?.([], {} as never, {} as never);
+    const projectMatch = projectShellRoute?.matcher?.([new UrlSegment('p', {})], {} as never, {} as never);
+    const projectTextMatch = projectShellRoute?.matcher?.([
+      new UrlSegment('p', {}),
+      new UrlSegment('text', {}),
+    ], {} as never, {} as never);
+    expect(rootProjectMatch?.consumed).toEqual([]);
+    expect(rootProjectMatch?.posParams).toBeUndefined();
+    expect(projectMatch?.consumed.map(segment => segment.path)).toEqual(['p']);
+    expect(projectMatch?.posParams?.projectId?.path).toBe('p');
+    expect(projectTextMatch?.consumed.map(segment => segment.path)).toEqual(['p']);
+    expect(projectTextMatch?.posParams?.projectId?.path).toBe('p');
+  });
+
+  it('projectExistsGuardWhenPresentLazy 仅在有 projectId 时运行项目守卫', async () => {
+    const withoutProject = TestBed.runInInjectionContext(() =>
+      projectExistsGuardWhenPresentLazy({ params: {} } as never, {} as never)
+    );
+    expect(withoutProject).toBe(true);
+    expect(projectExistsGuardMock).not.toHaveBeenCalled();
+    expect(restoreFenceRun).not.toHaveBeenCalled();
+
+    projectExistsGuardMock.mockResolvedValueOnce(true);
+    await expect(TestBed.runInInjectionContext(() =>
+      projectExistsGuardWhenPresentLazy({ params: { projectId: 'p' } } as never, {} as never)
+    )).resolves.toBe(true);
+    expect(projectExistsGuardMock).toHaveBeenCalledTimes(1);
+    expect(restoreFenceRun).toHaveBeenCalledTimes(1);
   });
 
   it('registers an unguarded isolated auth callback route before the wildcard', () => {
@@ -172,18 +223,11 @@ describe('app.routes lazy guard wrappers', () => {
     expect(canDeactivateMock).toHaveBeenCalledTimes(1);
   });
 
-  it('unsavedChangesGuardLazy 在 lazy chunk 加载失败时应放行，避免导航卡死', async () => {
-    vi.resetModules();
-    vi.doMock('./services/guards/unsaved-changes.guard', () => {
-      throw new Error('unsaved changes guard chunk missing');
-    });
-    const { unsavedChangesGuardLazy: isolatedGuard } = await import('./app.routes');
-
+  it('unsavedChangesGuardLazy 应保留取消导航结果', async () => {
+    canDeactivateMock.mockResolvedValueOnce(false);
     const result = await TestBed.runInInjectionContext(() =>
-      isolatedGuard({} as never, {} as never, {} as never, {} as never)
+      unsavedChangesGuardLazy({} as never, {} as never, {} as never, {} as never)
     );
-
-    expect(result).toBe(true);
-    vi.doUnmock('./services/guards/unsaved-changes.guard');
+    expect(result).toBe(false);
   });
 });

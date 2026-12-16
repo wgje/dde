@@ -372,9 +372,10 @@ export abstract class TaskSyncOperationsBase {
       isFenceCurrent: fence.isCurrent,
     });
     if (!fence.isCurrent()) return { outcome: 'stale' };
-    return result.status === 'current' || result.status === 'committed'
-      ? { outcome: 'handoff' }
-      : { outcome: 'deferred' };
+    if (result.status === 'current' || result.status === 'committed') return { outcome: 'handoff' };
+    return result.status === 'blocked'
+      ? { outcome: 'blocked', reason: result.reason }
+      : { outcome: 'deferred', reason: 'handoff-deferred' };
   }
 
   protected handleAppliedTaskSyncRpcResult(

@@ -10,7 +10,19 @@ import type { PersistedRetryQueueItem } from '../app/core/services/sync/retry-qu
 import { buildActionQueuePayloadSignature } from './action-queue-identity.helpers';
 import type { QueueProcessorContext } from './action-queue-processing.types';
 import { buildAuthPendingRetryError, buildTaskSyncRetryError } from './action-queue-retry-errors';
+import {
+  TASK_CONFLICT_EVIDENCE_MARKER,
+  TASK_CONFLICT_EVIDENCE_PENDING_CODE,
+  TASK_CONFLICT_EVIDENCE_PENDING_REASON,
+  TASK_CONFLICT_EVIDENCE_PENDING_RPC_REASON,
+  TASK_REPLAY_IDENTITY_CONFLICT_CODE,
+  readPendingTaskConflictEvidence,
+} from './action-queue-task-conflict-evidence.helpers';
 import type { QueueRetryError } from './action-queue-storage.service';
+import { classifyQueueRetryError } from './action-queue-storage.helpers';
+import { resolveDeferredRetryDelay } from './action-queue-retry-serialization';
+import { SYNC_CONFIG } from '../config';
+import type { QueuedAction as PersistedQueuedAction, TaskPayload } from './action-queue.types';
 import {
   getProcessor,
   mockActionQueueService,
@@ -35,12 +47,15 @@ type TaskReplayInput = {
 };
 
 type TaskReplayResult =
-  | { outcome: 'applied' | 'handoff' | 'stale' | 'deferred' }
+  | { outcome: 'applied' | 'handoff' | 'stale' }
+  | { outcome: 'deferred'; reason?: 'remote-outcome-unknown' | 'handoff-deferred' }
+  | { outcome: 'blocked'; reason: 'invalid-replay-identity' | 'duplicate-retry-candidates' | 'retry-identity-mismatch' }
   | { outcome: 'conflict'; error: unknown };
 
 type TaskReplayRetryQueue = RetryQueueService & {
   commitTaskReplay(input: TaskReplayInput & { payloadSignature: string }): Promise<{
-    status: 'current' | 'committed' | 'deferred';
+    status: 'current' | 'committed' | 'deferred' | 'blocked';
+    reason?: 'invalid-replay-identity' | 'duplicate-retry-candidates' | 'retry-identity-mismatch';
   }>;
 };
 
@@ -201,6 +216,216 @@ export function registerActionQueueProcessorsTaskReplayFenceSpecs(): void {
       await expect(getProcessor('task:update')(action, createProcessorContext())).resolves.toBe(true);
 
       expect(mockActionQueueService.markActionSyncedRemotely).not.toHaveBeenCalled();
+    });
+
+    it('quarantines a blocked replay identity without acknowledging remote success', async () => {
+      const action = createTaskAction('blocked-handoff');
+      mockPushTaskFromActionQueue.mockResolvedValueOnce({
+        outcome: 'blocked',
+        reason: 'duplicate-retry-candidates',
+      });
+
+      const result = await getProcessor('task:update')(action, createProcessorContext());
+
+      expect(result).toEqual(expect.objectContaining({
+        outcome: 'failed',
+        error: expect.objectContaining({
+          code: TASK_REPLAY_IDENTITY_CONFLICT_CODE,
+          details: expect.objectContaining({
+            reason: 'operation_id_payload_mismatch',
+            rpcReason: 'operation_id_payload_mismatch',
+            replayConflictKind: 'duplicate-retry-candidates',
+            actionId: action.id,
+            operationId: action.operationId,
+            taskId: action.payload.task.id,
+            projectId: action.payload.projectId,
+          }),
+        }),
+      }));
+      expect(mockActionQueueService.failRetry).toHaveBeenCalledOnce();
+      expect(classifyQueueRetryError((result as { error: QueueRetryError }).error)).toBe('business');
+      expect(mockActionQueueService.deferRetry).not.toHaveBeenCalled();
+      expect(mockActionQueueService.markActionSyncedRemotely).not.toHaveBeenCalled();
+      expect(mockActionQueueService.markActionResolvedWithoutRemote).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['remote-outcome-unknown', 'remote_outcome_unknown'],
+      ['handoff-deferred', 'handoff_deferred'],
+    ] as const)('maps %s to reconciliation delay instead of a generic hot retry', async (reason, rpcReason) => {
+      const action = createTaskAction(`deferred-${reason}`);
+      mockPushTaskFromActionQueue.mockResolvedValueOnce({ outcome: 'deferred', reason });
+
+      const result = await getProcessor('task:update')(action, createProcessorContext());
+
+      expect(result).toEqual(expect.objectContaining({
+        outcome: 'defer-retry',
+        error: expect.objectContaining({
+          code: 'SYNC_REPLAY_RECONCILIATION_PENDING',
+          details: expect.objectContaining({
+            reason: 'sync-replay-reconciliation-pending',
+            rpcReason,
+            deferred: true,
+            retryable: true,
+            operationId: action.operationId,
+          }),
+        }),
+      }));
+      expect(mockActionQueueService.markActionSyncedRemotely).not.toHaveBeenCalled();
+    });
+
+    it('persists full local/current/remote conflict snapshots when capture fails and recovers them without another RPC', async () => {
+      const action = createTaskAction('pending-conflict');
+      const attemptedTask: Task = {
+        ...action.payload.task,
+        title: '本地待写任务-中文',
+        content: 'attempted content',
+        updatedAt: '2026-08-03T01:30:00.000Z',
+      };
+      action.payload.task = attemptedTask;
+      const currentTask: Task = {
+        ...attemptedTask,
+        title: '当前本地较新任务',
+        content: 'current store content',
+        updatedAt: '2026-08-03T02:00:00.000Z',
+      };
+      const remoteTask: Task = {
+        ...attemptedTask,
+        title: '远端较新任务',
+        content: 'remote newer content',
+        updatedAt: '2026-08-03T03:00:00.000Z',
+      };
+      mockProjectStateService.getProjectWithCurrentData.mockReturnValue({
+        id: 'project-1',
+        name: 'Project One',
+        description: '',
+        createdDate: '2026-08-03T00:00:00.000Z',
+        updatedAt: currentTask.updatedAt!,
+        version: 7,
+        tasks: [currentTask],
+        connections: [],
+      });
+      mockPushTaskFromActionQueue.mockResolvedValueOnce({
+        outcome: 'conflict',
+        error: createRemoteNewerError(attemptedTask.id, remoteTask),
+      });
+      mockConflictStorageService.saveConflict.mockResolvedValueOnce(false);
+
+      const first = await getProcessor('task:update')(action, createProcessorContext());
+
+      expect(first).toEqual(expect.objectContaining({ outcome: 'defer-retry' }));
+      const firstError = (first as { error: QueueRetryError }).error;
+      expect(firstError.code).toBe(TASK_CONFLICT_EVIDENCE_PENDING_CODE);
+      expect(firstError.message).toContain(TASK_CONFLICT_EVIDENCE_MARKER);
+      expect(classifyQueueRetryError(firstError)).toBe('deferred');
+      expect(resolveDeferredRetryDelay(firstError)).toBe(SYNC_CONFIG.POLLING_INTERVAL);
+      expect(firstError.details).toEqual(expect.objectContaining({
+        reason: TASK_CONFLICT_EVIDENCE_PENDING_REASON,
+        rpcReason: TASK_CONFLICT_EVIDENCE_PENDING_RPC_REASON,
+        deferred: true,
+        retryable: true,
+        actionId: action.id,
+        operationId: action.operationId,
+        taskId: attemptedTask.id,
+        projectId: action.payload.projectId,
+      }));
+      expect(mockActionQueueService.markActionResolvedWithoutRemote).not.toHaveBeenCalled();
+
+      const stagedAction = {
+        ...action,
+        lastError: `${firstError.code} | ${firstError.message}`,
+      } as unknown as PersistedQueuedAction;
+      const parsed = readPendingTaskConflictEvidence({
+        action: stagedAction,
+        payload: action.payload as unknown as TaskPayload,
+        actionType: 'task:update',
+        expectedOwnerUserId: 'test-user',
+      });
+      expect(parsed.status).toBe('valid');
+      if (parsed.status !== 'valid') return;
+      expect(parsed.evidence.conflict.localEntity).toEqual(attemptedTask);
+      expect(parsed.evidence.conflict.remoteEntity).toEqual(remoteTask);
+      expect(parsed.evidence.conflict.details).toMatchObject({
+        attemptedEntity: attemptedTask,
+        currentLocalEntity: currentTask,
+        currentStoreNewer: true,
+        localSnapshotSource: 'current-store',
+      });
+      const markerWithAppendedLabels = `${stagedAction.lastError}\nSYNC_AUTH_PENDING | retry\nwriter lease lost | appended`;
+      expect(readPendingTaskConflictEvidence({
+        action: { ...stagedAction, lastError: markerWithAppendedLabels },
+        payload: action.payload as unknown as TaskPayload,
+        actionType: 'task:update',
+        expectedOwnerUserId: 'test-user',
+      })).toEqual(parsed);
+
+      mockPushTaskFromActionQueue.mockClear();
+      mockActionQueueService.markActionResolvedWithoutRemote.mockClear();
+      mockConflictStorageService.saveConflict.mockResolvedValueOnce(true);
+      await expect(getProcessor('task:update')(stagedAction, createProcessorContext())).resolves.toBe(true);
+
+      expect(mockPushTaskFromActionQueue).not.toHaveBeenCalled();
+      expect(mockActionQueueService.markActionResolvedWithoutRemote).toHaveBeenCalledWith(action.id);
+      expect(mockConflictStorageService.saveConflict).toHaveBeenCalledTimes(2);
+      const recovered = mockConflictStorageService.saveConflict.mock.calls[1][0] as {
+        localProject?: { tasks?: Task[] };
+        operationConflicts?: Array<{ localEntity?: Task; remoteEntity?: Task; details?: Record<string, unknown> }>;
+      };
+      expect(recovered.localProject?.tasks).toEqual([currentTask]);
+      expect(recovered.operationConflicts?.[0]).toMatchObject({
+        localEntity: attemptedTask,
+        remoteEntity: remoteTask,
+      });
+      expect(recovered.operationConflicts?.[0]?.details).toMatchObject({
+        attemptedEntity: attemptedTask,
+        currentLocalEntity: currentTask,
+        currentStoreNewer: true,
+      });
+    });
+
+    it('retains pending conflict evidence when conflict storage throws', async () => {
+      const action = createTaskAction('pending-conflict-throw');
+      const remoteTask: Task = {
+        ...action.payload.task,
+        title: 'Remote thrown conflict',
+        updatedAt: '2026-08-03T04:00:00.000Z',
+      };
+      mockPushTaskFromActionQueue.mockResolvedValueOnce({
+        outcome: 'conflict',
+        error: createRemoteNewerError(action.payload.task.id, remoteTask),
+      });
+      mockConflictStorageService.saveConflict.mockRejectedValueOnce(new Error('quota exceeded'));
+
+      const result = await getProcessor('task:update')(action, createProcessorContext());
+
+      expect(result).toEqual(expect.objectContaining({ outcome: 'defer-retry' }));
+      const error = (result as { error: QueueRetryError }).error;
+      expect(error.code).toBe(TASK_CONFLICT_EVIDENCE_PENDING_CODE);
+      expect(error.details).toMatchObject({
+        reason: TASK_CONFLICT_EVIDENCE_PENDING_REASON,
+        rpcReason: TASK_CONFLICT_EVIDENCE_PENDING_RPC_REASON,
+      });
+      expect(mockActionQueueService.failRetry).not.toHaveBeenCalled();
+      expect(mockActionQueueService.markActionResolvedWithoutRemote).not.toHaveBeenCalled();
+    });
+
+    it('fails closed without RPC when persisted pending conflict evidence is malformed', async () => {
+      const action = createTaskAction('invalid-pending-conflict');
+      action.lastError = `${TASK_CONFLICT_EVIDENCE_PENDING_CODE} | ${TASK_CONFLICT_EVIDENCE_MARKER}not-base64`;
+
+      const result = await getProcessor('task:update')(action, createProcessorContext());
+
+      expect(result).toEqual(expect.objectContaining({
+        outcome: 'failed',
+        error: expect.objectContaining({
+          code: TASK_REPLAY_IDENTITY_CONFLICT_CODE,
+          details: expect.objectContaining({
+            replayConflictKind: 'conflict-evidence-invalid:malformed-evidence-payload',
+          }),
+        }),
+      }));
+      expect(mockPushTaskFromActionQueue).not.toHaveBeenCalled();
+      expect(mockActionQueueService.markActionResolvedWithoutRemote).not.toHaveBeenCalled();
     });
 
     it.each(taskReplayProcessorFailureCases.filter(({ source }) => source === 'thrown'))(
@@ -375,7 +600,7 @@ export function registerActionQueueProcessorsTaskReplayFenceSpecs(): void {
       }
     });
 
-    it('rejects duplicate authoritative B candidates without writing', async () => {
+    it('blocks duplicate authoritative B candidates without writing or retrying forever', async () => {
       const harness = await createRealRetryQueueHarness();
       const task = createTask('idb-duplicate');
       configureCurrentActionQueueBridge(harness.service);
@@ -387,7 +612,51 @@ export function registerActionQueueProcessorsTaskReplayFenceSpecs(): void {
       try {
         await expect(asTaskReplayRetryQueue(harness.service).commitTaskReplay(
           createTaskCommitInput(task, 'op-idb-duplicate'),
-        )).resolves.toEqual({ status: 'deferred' });
+        )).resolves.toEqual({ status: 'blocked', reason: 'duplicate-retry-candidates' });
+        expect(persistSpy).not.toHaveBeenCalled();
+      } finally {
+        persistSpy.mockRestore();
+        await harness.teardown();
+      }
+    });
+
+    it('blocks a persisted B whose operation identity differs from the queued replay', async () => {
+      const harness = await createRealRetryQueueHarness();
+      const task = createTask('idb-mismatch');
+      configureCurrentActionQueueBridge(harness.service);
+      await writePersistedRetryQueueItems([
+        createPersistedTaskItem('retry-existing', task, 'old-id'),
+      ]);
+      const persistSpy = vi.spyOn(harness.service, 'persistNow');
+      try {
+        await expect(asTaskReplayRetryQueue(harness.service).commitTaskReplay(
+          createTaskCommitInput(task, 'new-id'),
+        )).resolves.toEqual({ status: 'blocked', reason: 'retry-identity-mismatch' });
+        expect(persistSpy).not.toHaveBeenCalled();
+        const reopened = await reopenRetryQueueHarness(harness);
+        expect(reopened.service.findItemForOwner('task', task.id, 'test-user')).toEqual(
+          expect.objectContaining({
+            operationId: replayOperationId('old-id'),
+            data: task,
+          }),
+        );
+        await reopened.teardown();
+      } finally {
+        persistSpy.mockRestore();
+        await harness.teardown();
+      }
+    });
+
+    it('blocks an invalid replay identity before touching authoritative storage', async () => {
+      const harness = await createRealRetryQueueHarness();
+      const task = createTask('idb-invalid-identity');
+      configureCurrentActionQueueBridge(harness.service);
+      const input = createTaskCommitInput(task, 'op-idb-invalid');
+      input.payloadSignature = 'tampered-payload-signature';
+      const persistSpy = vi.spyOn(harness.service, 'persistNow');
+      try {
+        await expect(asTaskReplayRetryQueue(harness.service).commitTaskReplay(input))
+          .resolves.toEqual({ status: 'blocked', reason: 'invalid-replay-identity' });
         expect(persistSpy).not.toHaveBeenCalled();
       } finally {
         persistSpy.mockRestore();
@@ -480,7 +749,7 @@ function exactTaskFailureCase(
     createFailure: ({ actionType, taskId, projectId }) =>
       buildTaskSyncRetryError(actionType, taskId, projectId),
     retryCount: 0,
-    syncState: 'syncing',
+    syncState: 'retry_scheduled',
   };
 }
 
@@ -490,7 +759,7 @@ function exactAuthFailureCase(label: string): TaskReplayProcessorFailureCase {
     source: 'thrown',
     createFailure: ({ actionType, taskId }) => buildAuthPendingRetryError(actionType, taskId),
     retryCount: 0,
-    syncState: 'syncing',
+    syncState: 'retry_scheduled',
   };
 }
 
