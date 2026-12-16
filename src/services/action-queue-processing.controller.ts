@@ -150,11 +150,16 @@ export class ActionQueueProcessingController {
     const syncWriterLeaseHandle = leaseIsRequired
       ? leaseResult
       : { ...leaseResult, mode: 'memory-only' as const };
+    const pendingManualAfterLease = this.pendingManualView?.ownerUserId === ownerUserId
+      && this.pendingManualView.generation === generation;
 
     let context: QueueProcessContext;
     try {
-      this.pendingManualView = null;
-      context = this.beginQueueProcessing(syncWriterLeaseHandle, manualTrigger);
+      if (pendingManualAfterLease) this.pendingManualView = null;
+      context = this.beginQueueProcessing(
+        syncWriterLeaseHandle,
+        manualTrigger || pendingManualAfterLease,
+      );
     } catch (error) {
       await this.releaseSyncWriterLease(syncWriterLeaseHandle);
       this.activeWriterLease = null;

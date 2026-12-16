@@ -1128,6 +1128,79 @@ describe('ActionQueueProcessingController trace boundary', () => {
     expect(deps.pendingActions()).toEqual([]);
   });
 
+  it('merges manual intent requested while lease acquisition is in flight before starting the pass', async () => {
+    const { controller, deps, action, processor } = createHarness({ withProcessor: true });
+    const deferredError = {
+      code: 'SYNC_REPLAY_RECONCILIATION_PENDING',
+      message: 'receipt needs reconciliation',
+      details: {
+        reason: 'sync-replay-reconciliation-pending',
+        deferred: true,
+        retryable: true,
+      },
+    };
+    deps.pendingActions.set([action]);
+    processor
+      .mockResolvedValueOnce(buildDeferredActionQueueRetry(deferredError))
+      .mockResolvedValueOnce(true);
+    vi.mocked(deps.storage.handleRetryDurably).mockImplementation(async candidate => {
+      deps.pendingActions.set([{
+        ...candidate,
+        errorType: 'deferred',
+        syncState: 'retry_scheduled',
+      }]);
+      return 'retry';
+    });
+    vi.mocked(deps.settleSuccessfulAction).mockImplementation(async () => {
+      deps.pendingActions.set([]);
+      return true;
+    });
+
+    await controller.processQueue();
+    expect(processor).toHaveBeenCalledTimes(1);
+    expect(deps.pendingActions()).toEqual([expect.objectContaining({
+      id: action.id,
+      syncState: 'retry_scheduled',
+    })]);
+
+    let signalLeaseStarted!: () => void;
+    const leaseStarted = new Promise<void>(resolve => { signalLeaseStarted = resolve; });
+    let releaseLeaseGate!: () => void;
+    const leaseGate = new Promise<void>(resolve => { releaseLeaseGate = resolve; });
+    const gatedLeaseRelease = vi.fn(async () => undefined);
+    vi.mocked(deps.syncWriterLeaseGate.acquire).mockImplementationOnce(async () => {
+      signalLeaseStarted();
+      await leaseGate;
+      return {
+        tabId: 'manual-lease-tab',
+        lockName: 'manual-lease-lock',
+        mode: 'idb-lease',
+        signal: new AbortController().signal,
+        release: gatedLeaseRelease,
+      };
+    });
+
+    const automatic = controller.processQueue();
+    await leaseStarted;
+    const manual = await controller.processQueue({ trigger: 'manual' });
+
+    expect(manual.earlyReturnReason).toBe('already-processing');
+    expect(processor).toHaveBeenCalledTimes(1);
+
+    releaseLeaseGate();
+    const result = await automatic;
+
+    expect(result).toMatchObject({ processed: 1, failed: 0, remaining: 0 });
+    expect(processor).toHaveBeenCalledTimes(2);
+    expect(processor.mock.calls[1]?.[0]).toMatchObject({
+      id: action.id,
+      operationId: action.operationId,
+      payload: action.payload,
+    });
+    expect(deps.pendingActions()).toEqual([]);
+    expect(gatedLeaseRelease).toHaveBeenCalledTimes(1);
+  });
+
   it('lets explicit manual sync inspect a retained operation before its automatic deadline', async () => {
     const { controller, deps, action, processor } = createHarness({ withProcessor: true });
     const error = {
