@@ -1,8 +1,10 @@
 #!/usr/bin/env node
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import overlayBaseline from './lib/codegraph-overlay-baseline.cjs';
 import currentReceiptReader from './lib/codegraph-overlay-current-receipt.cjs';
+import overlayGenerationFormat from './lib/codegraph-overlay-generation-format.cjs';
 import { installQueryTerms, queryTokensImpl } from './lib/codegraph-overlay-query-terms.mjs';
 import { installNativeCodeblockEvidence, resolveNativeCodeBlockNodeImpl } from './lib/codegraph-overlay-native-codeblock-evidence.mjs';
 import { installCandidateIndex, queryOverlayImpl, scoreCandidateImpl } from './lib/codegraph-overlay-candidate-index.mjs';
@@ -18,6 +20,10 @@ import {
 
 const { buildBaseline } = overlayBaseline;
 const { readOverlayCurrentReceipt } = currentReceiptReader;
+const {
+  CONTRACT: OVERLAY_GENERATION_CONTRACT,
+  canonicalControlBytes: canonicalOverlayControlBytes,
+} = overlayGenerationFormat;
 
 const SOURCE_BLOCK_FILE_LIMIT = 6;
 const MAX_MARKDOWN_OUTPUT_CHARS = 25_000;
@@ -282,6 +288,10 @@ Object.assign(overlayQueryRuntime, {
 });
 
 const PROFILE_OVERLAY_QUERY = process.env.NANOFLOW_OVERLAY_QUERY_PROFILE === '1';
+const OVERLAY_WORKER_MODE = process.argv[2] === '--worker';
+const OVERLAY_CACHE_HASH_BUFFER = Buffer.allocUnsafe(1024 * 1024);
+let activeProfileEvents = null;
+let workerOverlayCache = null;
 ignoreBrokenStdoutPipe();
 if (process.argv[2] === '--worker') {
   const workerRoot = parseOverlayWorkerRoot(process.argv.slice(3));
@@ -312,12 +322,251 @@ function parseOverlayWorkerRoot(rawArgs) {
   return path.resolve(root);
 }
 
+function sha256OverlayCacheBytes(bytes) {
+  return crypto.createHash('sha256').update(bytes).digest('hex');
+}
+
+function resolveOverlayGenerationFile(generationDirectory, relativePath) {
+  const contract = OVERLAY_GENERATION_CONTRACT;
+  if (typeof relativePath !== 'string'
+    || relativePath.length < 1
+    || relativePath.length > contract.limits.pathCharacters
+    || path.isAbsolute(relativePath)
+    || relativePath.includes('\\')) {
+    throw new Error('overlay-cache-path-invalid');
+  }
+  const parts = relativePath.split('/');
+  if (parts.some(part => !part || part === '.' || part === '..')) {
+    throw new Error('overlay-cache-path-invalid');
+  }
+  const base = path.resolve(generationDirectory);
+  const resolved = path.resolve(base, ...parts);
+  if (!resolved.startsWith(`${base}${path.sep}`)) throw new Error('overlay-cache-path-invalid');
+  return resolved;
+}
+
+function readOverlayCacheControlFile(filePath) {
+  const stat = fs.lstatSync(filePath);
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size < 1
+    || stat.size > OVERLAY_GENERATION_CONTRACT.limits.controlFileBytes) {
+    throw new Error('overlay-cache-control-file-invalid');
+  }
+  const bytes = fs.readFileSync(filePath);
+  if (bytes.length !== stat.size) throw new Error('overlay-cache-control-file-changed');
+  return bytes;
+}
+
+function hashOverlayCachePayloadFile(filePath, expectedBytes) {
+  if (!Number.isSafeInteger(expectedBytes) || expectedBytes < 1) {
+    throw new Error('overlay-cache-payload-size-invalid');
+  }
+  const stat = fs.lstatSync(filePath);
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== expectedBytes) {
+    throw new Error('overlay-cache-payload-file-invalid');
+  }
+  const hash = crypto.createHash('sha256');
+  let total = 0;
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    while (true) {
+      const bytesRead = fs.readSync(
+        fd,
+        OVERLAY_CACHE_HASH_BUFFER,
+        0,
+        OVERLAY_CACHE_HASH_BUFFER.length,
+        null,
+      );
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > expectedBytes) throw new Error('overlay-cache-payload-size-mismatch');
+      hash.update(OVERLAY_CACHE_HASH_BUFFER.subarray(0, bytesRead));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (total !== expectedBytes) throw new Error('overlay-cache-payload-size-mismatch');
+  return hash.digest('hex');
+}
+
+function buildWorkerOverlayCacheSnapshot(root, receipt) {
+  const contract = OVERLAY_GENERATION_CONTRACT;
+  const generationRoot = path.resolve(root, ...contract.paths.generationRoot.split('/'));
+  const generationDirectory = path.resolve(generationRoot, receipt.current.generationId);
+  if (!generationDirectory.startsWith(`${generationRoot}${path.sep}`)) {
+    throw new Error('overlay-cache-generation-path-invalid');
+  }
+  const currentPath = path.join(generationRoot, contract.paths.current);
+  const manifestPath = path.join(generationDirectory, contract.paths.manifest);
+  const receiptPath = path.join(generationDirectory, contract.paths.receipt);
+  const payloads = [
+    { kind: 'compatibility', ...receipt.manifest.compatibility },
+    { kind: 'skeleton', ...receipt.manifest.skeleton },
+  ];
+  for (const array of receipt.manifest.arrays) {
+    for (const shard of array.shards) payloads.push({ kind: 'shard', ...shard });
+  }
+  const seen = new Set();
+  const payloadFiles = payloads.map(descriptor => {
+    const filePath = resolveOverlayGenerationFile(generationDirectory, descriptor.path);
+    const key = process.platform === 'win32' ? filePath.toLowerCase() : filePath;
+    if (seen.has(key)) throw new Error('overlay-cache-duplicate-payload');
+    seen.add(key);
+    return { ...descriptor, filePath };
+  });
+  const totalBytes = payloadFiles.reduce((total, descriptor) => total + descriptor.bytes, 0);
+  if (totalBytes !== receipt.manifest.totalBytes) {
+    throw new Error('overlay-cache-total-bytes-mismatch');
+  }
+  const currentBytes = canonicalOverlayControlBytes(receipt.current);
+  const manifestBytes = canonicalOverlayControlBytes(receipt.manifest);
+  const receiptBytes = canonicalOverlayControlBytes(receipt.receipt);
+  return {
+    root: path.resolve(root),
+    generationId: receipt.current.generationId,
+    generationDirectory,
+    currentPath,
+    manifestPath,
+    receiptPath,
+    currentBytes,
+    manifestBytes,
+    receiptBytes,
+    currentSha256: sha256OverlayCacheBytes(currentBytes),
+    manifestSha256: sha256OverlayCacheBytes(manifestBytes),
+    receiptSha256: sha256OverlayCacheBytes(receiptBytes),
+    payloadFiles,
+    currentReceipt: receipt,
+  };
+}
+
+function readWorkerOverlayCacheControls(snapshot) {
+  const currentBytes = readOverlayCacheControlFile(snapshot.currentPath);
+  const manifestBytes = readOverlayCacheControlFile(snapshot.manifestPath);
+  const receiptBytes = readOverlayCacheControlFile(snapshot.receiptPath);
+  if (!currentBytes.equals(snapshot.currentBytes)
+    || sha256OverlayCacheBytes(currentBytes) !== snapshot.currentSha256) {
+    return { ok: false, reason: 'current-drift', file: 'CURRENT.json' };
+  }
+  if (!manifestBytes.equals(snapshot.manifestBytes)
+    || sha256OverlayCacheBytes(manifestBytes) !== snapshot.manifestSha256) {
+    return { ok: false, reason: 'manifest-drift', file: 'manifest.json' };
+  }
+  if (!receiptBytes.equals(snapshot.receiptBytes)
+    || sha256OverlayCacheBytes(receiptBytes) !== snapshot.receiptSha256) {
+    return { ok: false, reason: 'receipt-drift', file: 'receipt.json' };
+  }
+  return { ok: true, currentBytes, manifestBytes, receiptBytes };
+}
+
+function verifyWorkerOverlayCacheSnapshot(snapshot) {
+  let controls;
+  try {
+    controls = readWorkerOverlayCacheControls(snapshot);
+  } catch {
+    return { ok: false, reason: 'control-read-failed', file: 'control-files' };
+  }
+  if (!controls.ok) return controls;
+  let payloadBytes = 0;
+  for (const descriptor of snapshot.payloadFiles) {
+    let actualSha256;
+    try {
+      actualSha256 = hashOverlayCachePayloadFile(descriptor.filePath, descriptor.bytes);
+    } catch {
+      return { ok: false, reason: 'payload-read-failed', file: descriptor.kind };
+    }
+    if (actualSha256 !== descriptor.sha256) {
+      return { ok: false, reason: 'payload-hash-mismatch', file: descriptor.kind };
+    }
+    payloadBytes += descriptor.bytes;
+  }
+  let readback;
+  try {
+    readback = readWorkerOverlayCacheControls(snapshot);
+  } catch {
+    return { ok: false, reason: 'control-readback-failed', file: 'control-files' };
+  }
+  if (!readback.ok) return { ...readback, reason: `control-readback-${readback.reason}` };
+  return {
+    ok: true,
+    metrics: {
+      cacheHit: true,
+      generationId: snapshot.generationId,
+      controlFilesVerified: 3,
+      payloadFilesVerified: snapshot.payloadFiles.length,
+      payloadBytesVerified: payloadBytes,
+      verification: 'full-control-and-payload-hashes',
+    },
+  };
+}
+
+function getVerifiedWorkerOverlayCache(root) {
+  if (!workerOverlayCache) {
+    return { cacheHit: false, currentReceipt: null, cacheMetrics: null };
+  }
+  if (workerOverlayCache.root !== path.resolve(root)) {
+    workerOverlayCache = null;
+    return { cacheHit: false, currentReceipt: null, cacheMetrics: null };
+  }
+  const verification = verifyWorkerOverlayCacheSnapshot(workerOverlayCache);
+  if (!verification.ok) {
+    workerOverlayCache = null;
+    return { cacheHit: false, currentReceipt: null, cacheMetrics: null };
+  }
+  return {
+    cacheHit: true,
+    currentReceipt: workerOverlayCache.currentReceipt,
+    cacheMetrics: verification.metrics,
+  };
+}
+
+function captureWorkerOverlayCache(root, receipt) {
+  try {
+    const snapshot = buildWorkerOverlayCacheSnapshot(root, receipt);
+    const verification = verifyWorkerOverlayCacheSnapshot(snapshot);
+    if (!verification.ok) {
+      workerOverlayCache = null;
+      return {
+        ok: false,
+        errorCode: 'PAYLOAD_INVALID',
+        diagnostic: {
+          errorCode: 'PAYLOAD_INVALID',
+          stage: 'cache.snapshot',
+          reason: verification.reason,
+          file: verification.file,
+        },
+      };
+    }
+    workerOverlayCache = snapshot;
+    return {
+      ok: true,
+      cacheMetrics: { ...verification.metrics, cacheHit: false },
+    };
+  } catch {
+    workerOverlayCache = null;
+    return {
+      ok: false,
+      errorCode: 'PAYLOAD_INVALID',
+      diagnostic: {
+        errorCode: 'PAYLOAD_INVALID',
+        stage: 'cache.snapshot',
+        reason: 'cache-snapshot-failed',
+        file: 'generation-file',
+      },
+    };
+  }
+}
+
+function overlayCurrentFailure(errorCode, diagnostic) {
+  return { ok: false, errorCode, diagnostic };
+}
+
 async function runOverlayQueryWorker(root) {
   const readline = await import('node:readline');
   const input = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
   for await (const line of input) {
     if (!line.trim()) continue;
     let request;
+    const profileEvents = [];
+    activeProfileEvents = profileEvents;
     try {
       request = JSON.parse(line);
       if (!request || (typeof request.id !== 'string' && !Number.isSafeInteger(request.id))
@@ -325,10 +574,32 @@ async function runOverlayQueryWorker(root) {
         throw new Error('overlay-worker-request-invalid');
       }
       if (request.args.includes('--prewarm')) {
-        const receipt = profilePhase('readOverlayCurrentReceipt', () => readOverlayCurrentReceipt(root, { includeDiagnostic: true }));
-        const response = receipt.ok
-          ? { id: request.id, ok: true, outputText: '', generationId: receipt.current.generationId, cacheHit: false, profileEvents: [] }
-          : { id: request.id, ok: false, error: `overlay-current-${receipt.errorCode.toLowerCase().replaceAll('_', '-')}`, failureClass: 'overlay-current-invalid', diagnostic: receipt.diagnostic, profileEvents: [] };
+        const verified = profilePhase('verifyWorkerOverlayCache', () => getVerifiedWorkerOverlayCache(root));
+        const receipt = verified.currentReceipt
+          ?? profilePhase('readOverlayCurrentReceipt', () => readOverlayCurrentReceipt(root, { includeDiagnostic: true }));
+        const cacheCapture = receipt.ok && !verified.cacheHit
+          ? profilePhase('captureWorkerOverlayCache', () => captureWorkerOverlayCache(root, receipt))
+          : { ok: true, cacheMetrics: verified.cacheMetrics };
+        const response = receipt.ok && cacheCapture.ok
+          ? {
+            id: request.id,
+            ok: true,
+            outputText: '',
+            generationId: receipt.current.generationId,
+            cacheHit: verified.cacheHit,
+            cacheMetrics: cacheCapture.cacheMetrics ?? null,
+            profileEvents,
+          }
+          : {
+            id: request.id,
+            ok: false,
+            error: `overlay-current-${(cacheCapture.errorCode ?? receipt.errorCode).toLowerCase().replaceAll('_', '-')}`,
+            failureClass: 'overlay-current-invalid',
+            diagnostic: cacheCapture.diagnostic ?? receipt.diagnostic,
+            cacheHit: false,
+            cacheMetrics: null,
+            profileEvents,
+          };
         process.stdout.write(`${JSON.stringify(response)}\n`);
         continue;
       }
@@ -337,8 +608,22 @@ async function runOverlayQueryWorker(root) {
       if (requestedRoot !== root) throw new Error('overlay-worker-root-mismatch');
       const result = executeOverlayQuery(args, root);
       const response = result.ok
-        ? { id: request.id, ...result, cacheHit: false, profileEvents: [] }
-        : { id: request.id, ok: false, error: `overlay-current-${result.errorCode.toLowerCase().replaceAll('_', '-')}`, failureClass: 'overlay-current-invalid', diagnostic: result.diagnostic, profileEvents: [] };
+        ? {
+          id: request.id,
+          ...result,
+          cacheHit: result.cacheHit === true,
+          profileEvents,
+        }
+        : {
+          id: request.id,
+          ok: false,
+          error: `overlay-current-${result.errorCode.toLowerCase().replaceAll('_', '-')}`,
+          failureClass: 'overlay-current-invalid',
+          diagnostic: result.diagnostic,
+          cacheHit: result.cacheHit === true,
+          cacheMetrics: result.cacheMetrics ?? null,
+          profileEvents,
+        };
       process.stdout.write(`${JSON.stringify(response)}\n`);
     } catch (error) {
       const response = {
@@ -346,16 +631,34 @@ async function runOverlayQueryWorker(root) {
         ok: false,
         error: String(error?.message ?? error),
         failureClass: 'overlay-worker-query-error',
-        profileEvents: [],
+        profileEvents,
       };
       process.stdout.write(`${JSON.stringify(response)}\n`);
+    } finally {
+      activeProfileEvents = null;
     }
   }
 }
-
 function executeOverlayQuery(args, root) {
-  const currentReceipt = profilePhase('readOverlayCurrentReceipt', () => readOverlayCurrentReceipt(root, { includeDiagnostic: true }));
-  if (!currentReceipt.ok) return { ok: false, errorCode: currentReceipt.errorCode, diagnostic: currentReceipt.diagnostic };
+  const cacheLookup = OVERLAY_WORKER_MODE
+    ? profilePhase('verifyWorkerOverlayCache', () => getVerifiedWorkerOverlayCache(root))
+    : { cacheHit: false, currentReceipt: null, cacheMetrics: null };
+  const currentReceipt = cacheLookup.cacheHit
+    ? cacheLookup.currentReceipt
+    : profilePhase('readOverlayCurrentReceipt', () => readOverlayCurrentReceipt(root, { includeDiagnostic: true }));
+  if (!currentReceipt.ok) {
+    return { ...overlayCurrentFailure(currentReceipt.errorCode, currentReceipt.diagnostic), cacheHit: false, cacheMetrics: null };
+  }
+  const cacheCapture = cacheLookup.cacheHit
+    ? { ok: true, cacheMetrics: cacheLookup.cacheMetrics }
+    : OVERLAY_WORKER_MODE
+      ? profilePhase('captureWorkerOverlayCache', () => captureWorkerOverlayCache(root, currentReceipt))
+      : { ok: true, cacheMetrics: null };
+  if (!cacheCapture.ok) {
+    return { ...overlayCurrentFailure(cacheCapture.errorCode, cacheCapture.diagnostic), cacheHit: false, cacheMetrics: null };
+  }
+  const cacheHit = cacheLookup.cacheHit;
+  const cacheMetrics = cacheCapture.cacheMetrics ?? cacheLookup.cacheMetrics ?? null;
 const overlay = currentReceipt.overlay;
 const overlaySource = toPosix(path.join(
   '.codegraph',
@@ -426,7 +729,7 @@ if (args.contextJson) {
     coverage,
   };
   const outputText = profilePhase('writeContextJson', () => `${JSON.stringify(response, null, 2)}\n`);
-  return { ok: true, outputText, generationId: currentReceipt.current.generationId };
+  return { ok: true, outputText, generationId: currentReceipt.current.generationId, cacheHit, cacheMetrics };
 } else {
   const outputBudget = getExploreOutputBudget(coverage.typescriptFiles ?? graphNodes.length);
   const sourceBlocks = profilePhase('buildSourceBlocks', () => buildSourceBlocks(
@@ -482,7 +785,7 @@ if (args.contextJson) {
     ? `${JSON.stringify(outputResponse, null, 2)}\n`
     : `${args.nativeMarkdown ? nativeMarkdown : response.markdown}\n`;
   profilePhase(args.json ? 'writeJson' : 'writeMarkdown', () => undefined);
-  return { ok: true, outputText, generationId: currentReceipt.current.generationId };
+  return { ok: true, outputText, generationId: currentReceipt.current.generationId, cacheHit, cacheMetrics };
 }
 }
 
@@ -611,7 +914,7 @@ function printHelp() {
 }
 
 function profilePhase(phase, callback) {
-  if (!PROFILE_OVERLAY_QUERY) {
+  if (!PROFILE_OVERLAY_QUERY && activeProfileEvents === null) {
     return callback();
   }
 
@@ -620,12 +923,14 @@ function profilePhase(phase, callback) {
     return callback();
   } finally {
     const elapsedMs = Number(process.hrtime.bigint() - startedAt) / 1_000_000;
-    process.stderr.write(`${JSON.stringify({
+    const event = {
       event: 'nanoflow.overlay.profile',
       pid: process.pid,
       phase,
       elapsedMs: Number(elapsedMs.toFixed(3)),
-    })}\n`);
+    };
+    if (PROFILE_OVERLAY_QUERY) process.stderr.write(`${JSON.stringify(event)}\n`);
+    if (activeProfileEvents) activeProfileEvents.push(event);
   }
 }
 

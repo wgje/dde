@@ -2015,6 +2015,18 @@ Real probes on the 2026-12-16 integration tree return usable base source at 15s/
 but still time out in a cold overlay read; partial base delivery is not complete
 MCP/overlay recovery.
 
+The process-local overlay worker now retains the deep-frozen, fully validated
+generation after prewarm or a cold query. Each reuse compares exact CURRENT,
+manifest and receipt bytes, rehashes all payload files with bounded buffers,
+then reads back the controls. Drift clears the cache before full validation;
+an invalid new generation never falls back to stale cached results. Responses
+include actual `cacheHit`, `cacheMetrics` and structured `profileEvents`. This
+cache belongs to one worker process; it is not a cross-wrapper cache or a new
+shared daemon. On the 644 MB integration fixture, cold query took 43.3s while
+the same worker warm query took 8.3s; both produced the same output SHA-256.
+Fresh-process cold validation still costs about 36–43s and can exceed an
+explicit 27s overlay budget.
+
 The adapter CLI also forwards `--max-files <n>` into `nanoflow_context_pack`
 so broad source-heavy queries can use the same native CodeGraph source-budget
 control instead of relying on terminal or agent output truncation. If the first
