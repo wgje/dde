@@ -20,9 +20,11 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.ResponseBody
 import okio.Buffer
+import java.io.EOFException
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.ConnectException
+import java.net.ProtocolException
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.SocketTimeoutException
@@ -93,32 +95,135 @@ internal fun classifyTicketTransportFailure(error: IOException): String = when {
     else TICKET_REASON_TIMEOUT
   else -> TICKET_REASON_TRANSPORT
 }
+internal enum class TicketTransportExceptionCategory(val wireValue: String) {
+  UNKNOWN_HOST("unknown-host"),
+  TLS("tls"),
+  CONNECT_TIMEOUT("connect-timeout"),
+  CONNECT_REFUSED("connect-refused"),
+  SOCKET_TIMEOUT("socket-timeout"),
+  INTERRUPTED_IO("interrupted-io"),
+  EOF("eof"),
+  PROTOCOL("protocol"),
+  IO_OTHER("io-other"),
+}
 
-/** Emits only fixed, body-free transport stage names with monotonic elapsed time and protocol. */
+internal fun classifyTicketTransportExceptionCategory(
+  error: IOException,
+): TicketTransportExceptionCategory = when {
+  error is UnknownHostException -> TicketTransportExceptionCategory.UNKNOWN_HOST
+  error is SSLException -> TicketTransportExceptionCategory.TLS
+  error is SocketTimeoutException ->
+    if (error.message?.contains("connect", ignoreCase = true) == true) {
+      TicketTransportExceptionCategory.CONNECT_TIMEOUT
+    } else {
+      TicketTransportExceptionCategory.SOCKET_TIMEOUT
+    }
+  error is ConnectException -> TicketTransportExceptionCategory.CONNECT_REFUSED
+  error is InterruptedIOException ->
+    if (error.message?.contains("connect", ignoreCase = true) == true) {
+      TicketTransportExceptionCategory.CONNECT_TIMEOUT
+    } else {
+      TicketTransportExceptionCategory.INTERRUPTED_IO
+    }
+  error is EOFException -> TicketTransportExceptionCategory.EOF
+  error is ProtocolException -> TicketTransportExceptionCategory.PROTOCOL
+  else -> TicketTransportExceptionCategory.IO_OTHER
+}
+
+private data class TicketAttemptContext(
+  val phase: String,
+  val attemptId: String,
+)
+
+internal data class TicketTransportStageEvent(
+  val stage: String,
+  val elapsedMs: Long,
+  val protocol: String?,
+  val phase: String,
+  val attemptId: String,
+  val lastStage: String? = null,
+  val httpStatus: Int? = null,
+  val bodyBytes: Long? = null,
+  val exceptionCategory: TicketTransportExceptionCategory? = null,
+  val failureReason: String? = null,
+)
+
+/** Emits only fixed, body-free transport stage names and bounded correlation metadata. */
 internal fun emitTicketTransportStage(stage: String, elapsedMs: Long, protocol: String?) {
+  emitTicketTransportStage(
+    TicketTransportStageEvent(
+      stage = stage,
+      elapsedMs = elapsedMs,
+      protocol = protocol,
+      phase = "unknown",
+      attemptId = "unknown",
+    ),
+  )
+}
+
+internal fun emitTicketTransportStage(event: TicketTransportStageEvent) {
   val fields = buildMap<String, Any> {
-    put("stage", stage)
-    put("elapsedMs", elapsedMs.coerceAtLeast(0L))
-    protocol?.takeIf { it.isNotBlank() }?.let { put("protocol", it.lowercase()) }
+    put("stage", event.stage)
+    put("elapsedMs", event.elapsedMs.coerceAtLeast(0L))
+    put("phase", event.phase)
+    put("attemptId", event.attemptId)
+    event.protocol?.takeIf { it.isNotBlank() }?.let { put("protocol", it.lowercase()) }
+    event.lastStage?.let { put("lastStage", it) }
+    event.httpStatus?.takeIf { it in 100..599 }?.let { put("httpStatus", it) }
+    event.bodyBytes?.takeIf { it >= 0L }?.let { put("bodyBytes", it) }
+    event.exceptionCategory?.let { put("exceptionCategory", it.wireValue) }
+    event.failureReason?.takeIf { it.isNotBlank() }?.let { put("failureReason", it) }
   }
   NanoflowWidgetTelemetry.info(event = "widget_ticket_transport_stage", fields = fields)
 }
 
 /** One listener per call; never reads or records URL, address, headers, body or credentials. */
 private class TicketTransportStageListener(
+  private val reportEvent: (TicketTransportStageEvent) -> Unit,
   private val reportStage: (String, Long, String?) -> Unit,
 ) : EventListener() {
   private var startedAtNanos: Long? = null
+  private var attempt: TicketAttemptContext? = null
+  private var lastStage: String? = null
+  private var httpStatus: Int? = null
+  private var protocol: String? = null
 
-  private fun report(stage: String, protocol: Protocol? = null) {
+  private fun report(
+    stage: String,
+    protocol: Protocol? = null,
+    httpStatus: Int? = null,
+    bodyBytes: Long? = null,
+    exceptionCategory: TicketTransportExceptionCategory? = null,
+    failureReason: String? = null,
+  ) {
     val startedAt = startedAtNanos ?: return
     val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt).coerceAtLeast(0L)
-    runCatching { reportStage(stage, elapsedMs, protocol?.toString()?.lowercase()) }
+    val context = attempt ?: TicketAttemptContext("unknown", "unknown")
+    val effectiveProtocol = protocol?.toString()?.lowercase() ?: this.protocol
+    if (effectiveProtocol != null && effectiveProtocol.isNotBlank()) this.protocol = effectiveProtocol
+    val effectiveHttpStatus = httpStatus ?: this.httpStatus
+    if (effectiveHttpStatus != null) this.httpStatus = effectiveHttpStatus
+    val event = TicketTransportStageEvent(
+      stage = stage,
+      elapsedMs = elapsedMs,
+      protocol = effectiveProtocol,
+      phase = context.phase,
+      attemptId = context.attemptId,
+      lastStage = if (stage == "callFailed") lastStage else null,
+      httpStatus = effectiveHttpStatus,
+      bodyBytes = bodyBytes,
+      exceptionCategory = exceptionCategory,
+      failureReason = failureReason,
+    )
+    lastStage = stage
+    runCatching { reportEvent(event) }
+    runCatching { reportStage(stage, elapsedMs, effectiveProtocol) }
   }
 
   override fun callStart(call: Call) {
     startedAtNanos = System.nanoTime()
-    runCatching { reportStage("callStart", 0L, null) }
+    attempt = call.request().tag(TicketAttemptContext::class.java)
+    report("callStart")
   }
 
   override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) = report("connectStart")
@@ -127,16 +232,22 @@ private class TicketTransportStageListener(
   override fun connectionAcquired(call: Call, connection: Connection) = report("connectionAcquired", connection.protocol())
   override fun requestHeadersEnd(call: Call, request: Request) = report("requestHeadersEnd")
   override fun responseHeadersStart(call: Call) = report("responseHeadersStart")
-  override fun responseHeadersEnd(call: Call, response: Response) = report("responseHeadersEnd", response.protocol)
+  override fun responseHeadersEnd(call: Call, response: Response) =
+    report("responseHeadersEnd", response.protocol, httpStatus = response.code)
   override fun responseBodyStart(call: Call) = report("responseBodyStart")
-  override fun responseBodyEnd(call: Call, byteCount: Long) = report("responseBodyEnd")
+  override fun responseBodyEnd(call: Call, byteCount: Long) = report("responseBodyEnd", bodyBytes = byteCount)
   override fun callEnd(call: Call) = report("callEnd")
-  override fun callFailed(call: Call, ioe: IOException) = report("callFailed")
+  override fun callFailed(call: Call, ioe: IOException) = report(
+    "callFailed",
+    exceptionCategory = classifyTicketTransportExceptionCategory(ioe),
+    failureReason = classifyTicketTransportFailure(ioe),
+  )
 }
 
 /** One transport policy for production and tests; tests may only add a trusted TLS socket factory. */
 internal fun newTicketHttpClientBuilder(
-  reportStage: (String, Long, String?) -> Unit = ::emitTicketTransportStage,
+  reportEvent: (TicketTransportStageEvent) -> Unit = { event -> emitTicketTransportStage(event) },
+  reportStage: (String, Long, String?) -> Unit = { _, _, _ -> },
 ): OkHttpClient.Builder = OkHttpClient.Builder()
   .callTimeout(TRANSPORT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
   .connectTimeout(CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
@@ -146,7 +257,7 @@ internal fun newTicketHttpClientBuilder(
   .followRedirects(false)
   .followSslRedirects(false)
   .eventListenerFactory(object : EventListener.Factory {
-    override fun create(call: Call): EventListener = TicketTransportStageListener(reportStage)
+    override fun create(call: Call): EventListener = TicketTransportStageListener(reportEvent, reportStage)
   })
 
 /** Only explicit widget bootstrap uses HTTPS; normal launcher/offline Text paths never call this. */
@@ -155,7 +266,7 @@ internal class NanoflowWidgetBootstrapTickets(
   private val endpoint: String = defaultTicketEndpoint(),
   private val client: OkHttpClient = sharedTicketHttpClient,
   private val totalTimeoutMs: Long = TOTAL_TIMEOUT_MS,
-  private val send: suspend (String) -> String = { body -> postTicketRequest(body, endpoint, client) },
+  private val send: (suspend (String) -> String)? = null,
 ) {
   private data class Cached(val scope: WidgetBridgeContext, val id: String, val opaque: String, val expiresAt: Long)
   private class HostGate {
@@ -181,7 +292,10 @@ internal class NanoflowWidgetBootstrapTickets(
       }
       val ticket = cached ?: try {
         val id = UUID.randomUUID().toString()
-        val response = Json.parseToJsonElement(send(requestBody(scope, id))).jsonObject
+        val body = requestBody(scope, id)
+        val rawResponse = send?.invoke(body)
+          ?: postTicketRequest(body, endpoint, client, scope.bootstrapPhase)
+        val response = Json.parseToJsonElement(rawResponse).jsonObject
         validateResponse(response, scope, id)
       } catch (cancelled: CancellationException) {
         throw cancelled
@@ -266,8 +380,19 @@ private fun WidgetBridgeContext.key(): ScopeKey = ScopeKey(installationId, devic
 private fun defaultTicketEndpoint(): String =
   BuildConfig.NANOFLOW_SUPABASE_URL.trimEnd('/') + TICKET_PATH
 
+private fun ticketTelemetryPhase(phase: String?): String = when (phase) {
+  NanoflowBootstrapContract.PHASE_OWNER_CONTEXT -> NanoflowBootstrapContract.PHASE_OWNER_CONTEXT
+  NanoflowBootstrapContract.PHASE_REGISTER -> NanoflowBootstrapContract.PHASE_REGISTER
+  else -> "unknown"
+}
+
 /** Pinned origin, no redirects, bounded request/response and call/connect/read/write waits. Never sends a user token. */
-private suspend fun postTicketRequest(body: String, endpoint: String, client: OkHttpClient): String {
+private suspend fun postTicketRequest(
+  body: String,
+  endpoint: String,
+  client: OkHttpClient,
+  phase: String?,
+): String {
   val bytes = body.toByteArray(Charsets.UTF_8)
   if (bytes.size > MAX_REQUEST_BYTES) {
     throw NanoflowWidgetBootstrapTicketUnavailable(TICKET_REASON_REQUEST_TOO_LARGE)
@@ -278,10 +403,15 @@ private suspend fun postTicketRequest(body: String, endpoint: String, client: Ok
     target.query != null || target.fragment != null || target.encodedPath != TICKET_PATH) {
     throw NanoflowWidgetBootstrapTicketUnavailable(TICKET_REASON_ENDPOINT)
   }
+  val attempt = TicketAttemptContext(
+    phase = ticketTelemetryPhase(phase),
+    attemptId = UUID.randomUUID().toString(),
+  )
   val request = Request.Builder()
     .url(target)
     .post(bytes.toRequestBody(JSON_CONTENT_TYPE.toMediaType()))
     .header("Cache-Control", "no-store")
+    .tag(TicketAttemptContext::class.java, attempt)
     .build()
   return client.newCall(request).awaitTicketResponse()
 }
