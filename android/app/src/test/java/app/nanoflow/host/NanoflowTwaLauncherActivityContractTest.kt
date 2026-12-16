@@ -388,7 +388,17 @@ class NanoflowTwaLauncherActivityContractTest {
     val pending = PendingBootstrapState(finalNonce, issuedAtMs, requestedPushToken = null)
 
     assertEquals(finalNonce, verifiedOwnerContextContinuationNonce(state, pending, finalNonce, issuedAtMs))
+    assertNull(verifiedOwnerContextContinuationNonce(null, pending, finalNonce, issuedAtMs))
     assertNull(verifiedOwnerContextContinuationNonce(state, pending, contextNonce, issuedAtMs))
+    assertNull(
+      verifiedOwnerContextContinuationNonce(
+        state,
+        pending.copy(issuedAtMs = issuedAtMs + 1L),
+        finalNonce,
+        issuedAtMs,
+      ),
+    )
+    assertNull(NanoflowWidgetOwnerIdentity.decode("{corrupt", scope))
     assertNull(
       verifiedOwnerContextContinuationNonce(
         state,
@@ -422,6 +432,9 @@ class NanoflowTwaLauncherActivityContractTest {
 
     assertFalse(source.contains("ownerContextContinuations"))
     assertFalse(source.contains("issueOwnerContextContinuation"))
+    assertFalse(source.contains("getBooleanExtra"))
+    assertFalse(source.contains("\"extra.OWNER_CONTEXT_CONTINUATION\""))
+    assertTrue(source.contains("NanoflowWidgetOwnerIdentity.decode(rawOwnerState, scope) ?: return null"))
     val intent = functionBody("internal suspend fun intentForOwnerContextContinuation")
     assertTrue(intent.contains("resolveOwnerContextContinuationNonce("))
     assertTrue(intent.contains("EXTRA_OWNER_CONTEXT_CONTINUATION_NONCE"))

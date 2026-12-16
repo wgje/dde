@@ -101,14 +101,22 @@ class NanoflowWidgetBootstrapActivity : Activity() {
   private fun relaunchOwnerRecoveryContinuation(appWidgetId: Int) {
     // The persisted recovery marker forces the launcher into the explicit confirmation path;
     // it cannot degrade to an ordinary workspace URL while recovery is required.
-    startActivity(
-      NanoflowTwaLauncherActivity.intentForWidget(
-        applicationContext,
-        appWidgetId,
-        NanoFlowLaunchIntent.OPEN_WORKSPACE,
-      ),
+    attemptOwnerRecoveryLaunch(
+      launch = {
+        startActivity(
+          NanoflowTwaLauncherActivity.intentForWidget(
+            applicationContext,
+            appWidgetId,
+            NanoFlowLaunchIntent.OPEN_WORKSPACE,
+          ),
+        )
+      },
+      finish = ::finish,
+      reportFailure = { step, error ->
+        reportBootstrapCompletionFailure(step, error)
+        showBootstrapToast(R.string.nanoflow_widget_bootstrap_failed_toast)
+      },
     )
-    finish()
   }
 
   private fun handleAcceptedBootstrap(appWidgetId: Int?) {
@@ -162,20 +170,49 @@ class NanoflowWidgetBootstrapActivity : Activity() {
   }
 }
 
-/** Cache-only widget render used after binding acceptance and before scheduling or leaving. */
+internal var acceptedBootstrapRenderGateForTest: (suspend () -> Unit)? = null
+internal var acceptedBootstrapStoreFactoryForTest: ((Context) -> NanoflowWidgetStore)? = null
+
+/**
+ * Cache-only widget render used after binding acceptance and before scheduling or leaving.
+ * Publication reuses the process binding fence so a deferred build cannot overwrite a newer owner.
+ */
 internal suspend fun renderAcceptedBootstrapWidgetOnly(
   context: Context,
   appWidgetId: Int?,
 ): Boolean {
   val id = appWidgetId ?: return false
   val appContext = context.applicationContext
+  val store = acceptedBootstrapStoreFactoryForTest?.invoke(appContext) ?: NanoflowWidgetStore(appContext)
+  val renderTicket = store.issueFocusHintRenderTicket(id) ?: return false
+  acceptedBootstrapRenderGateForTest?.invoke()
   return withContext(Dispatchers.IO) {
     NanoflowWidgetReceiver.renderAndApplyWidget(
       context = appContext,
       appWidgetManager = AppWidgetManager.getInstance(appContext),
-      repository = NanoflowWidgetRepository(appContext),
+      repository = NanoflowWidgetRepository(appContext, store),
       appWidgetId = id,
+      store = store,
+      commitIfCurrent = renderTicket::commitIfCurrent,
     )
+  }
+}
+
+internal inline fun attemptOwnerRecoveryLaunch(
+  launch: () -> Unit,
+  finish: () -> Unit,
+  reportFailure: (String, Throwable) -> Unit,
+) {
+  try {
+    launch()
+  } catch (error: Throwable) {
+    runCatching { reportFailure("owner-recovery-launch", error) }
+  } finally {
+    try {
+      finish()
+    } catch (error: Throwable) {
+      runCatching { reportFailure("finish", error) }
+    }
   }
 }
 

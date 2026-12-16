@@ -1,15 +1,34 @@
 package app.nanoflow.host
 
+import android.appwidget.AppWidgetManager
+import android.appwidget.AppWidgetProviderInfo
+import android.content.ComponentName
+import android.content.Context
+import android.widget.RemoteViews
+import android.widget.TextView
+import androidx.datastore.preferences.core.edit
+import androidx.test.core.app.ApplicationProvider
 import java.nio.file.Files
 import java.nio.file.Path
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowAppWidgetManager
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
 class NanoflowWidgetBootstrapActivityContractTest {
   private val source: String by lazy {
     val candidates = listOf(
@@ -78,6 +97,8 @@ class NanoflowWidgetBootstrapActivityContractTest {
   fun `accepted bootstrap render seam is cache-only`() {
     val body = functionBody("internal suspend fun renderAcceptedBootstrapWidgetOnly")
 
+    assertTrue(body.contains("issueFocusHintRenderTicket(id)"))
+    assertTrue(body.contains("commitIfCurrent = renderTicket::commitIfCurrent"))
     assertTrue(body.contains("NanoflowWidgetReceiver.renderAndApplyWidget("))
     assertFalse(body.contains("refreshInstalledWidgets"))
     assertFalse(body.contains("refreshAllWidgets"))
@@ -125,8 +146,118 @@ class NanoflowWidgetBootstrapActivityContractTest {
     assertFalse(continuation.contains("intentForWidget("))
 
     val recovery = functionBody("private fun relaunchOwnerRecoveryContinuation")
+    assertTrue(recovery.contains("attemptOwnerRecoveryLaunch("))
     assertTrue(recovery.contains("intentForWidget("))
     assertTrue(recovery.contains("NanoFlowLaunchIntent.OPEN_WORKSPACE"))
+  }
+
+  @Test
+  fun `owner recovery launch failure reports and always finishes`() {
+    val events = mutableListOf<String>()
+    attemptOwnerRecoveryLaunch(
+      launch = {
+        events += "launch"
+        error("launcher unavailable")
+      },
+      finish = {
+        events += "finish"
+        error("finish failed")
+      },
+      reportFailure = { step, _ ->
+        events += "report-$step"
+        error("reporter failed")
+      },
+    )
+
+    assertEquals(
+      listOf(
+        "launch",
+        "report-owner-recovery-launch",
+        "finish",
+        "report-finish",
+      ),
+      events,
+    )
+  }
+
+  @Test
+  fun `deferred accepted bootstrap render cannot publish after owner binding changes`() = runBlocking {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val securePreferences = context.getSharedPreferences(
+      "nanoflow-widget-accepted-render-test",
+      Context.MODE_PRIVATE,
+    )
+    context.widgetDataStore.edit { it.clear() }
+    securePreferences.edit().clear().commit()
+    val store = NanoflowWidgetStore(context, securePreferences)
+    val appWidgetId = 313
+    val appWidgetManager = AppWidgetManager.getInstance(context)
+    val shadowAppWidgetManager = shadowOf(appWidgetManager)
+    val providerInfo = AppWidgetProviderInfo().apply {
+      provider = ComponentName(context, NanoflowWidgetReceiver::class.java)
+    }
+    shadowAppWidgetManager.addBoundWidget(appWidgetId, providerInfo)
+    val sentinelTitle = "accepted-bootstrap-owner-a"
+    appWidgetManager.updateAppWidget(
+      appWidgetId,
+      RemoteViews(context.packageName, R.layout.nano_widget_compact).apply {
+        setTextViewText(R.id.nano_widget_title, sentinelTitle)
+      },
+    )
+    assertEquals(
+      sentinelTitle,
+      assertNotNull(
+        assertNotNull(shadowAppWidgetManager.getViewFor(appWidgetId))
+          .findViewById<TextView>(R.id.nano_widget_title),
+      ).text.toString(),
+    )
+
+    val ticketIssued = CompletableDeferred<Unit>()
+    val releaseRender = CompletableDeferred<Unit>()
+    acceptedBootstrapStoreFactoryForTest = { store }
+    acceptedBootstrapRenderGateForTest = {
+      ticketIssued.complete(Unit)
+      releaseRender.await()
+    }
+    try {
+      val identity = store.ensureDeviceIdentity()
+      seedActiveOwnerBinding(
+        store = store,
+        identity = identity,
+        appWidgetId = appWidgetId,
+        ownerUserId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        generation = 1,
+        entryUrl = "./#/projects",
+      )
+      val render = async { renderAcceptedBootstrapWidgetOnly(context, appWidgetId) }
+
+      withTimeout(5_000L) { ticketIssued.await() }
+      seedActiveOwnerBinding(
+        store = store,
+        identity = identity,
+        appWidgetId = appWidgetId,
+        ownerUserId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        generation = 2,
+        entryUrl = "./#/projects",
+      )
+      releaseRender.complete(Unit)
+
+      assertFalse(render.await(), "a stale accepted render ticket must not publish after owner change")
+      assertEquals(
+        sentinelTitle,
+        assertNotNull(
+          assertNotNull(shadowAppWidgetManager.getViewFor(appWidgetId))
+            .findViewById<TextView>(R.id.nano_widget_title),
+        ).text.toString(),
+      )
+    } finally {
+      releaseRender.complete(Unit)
+      acceptedBootstrapRenderGateForTest = null
+      acceptedBootstrapStoreFactoryForTest = null
+      context.widgetDataStore.edit { it.clear() }
+      securePreferences.edit().clear().commit()
+      ShadowAppWidgetManager.reset()
+    }
   }
 
   @Test
@@ -288,6 +419,67 @@ class NanoflowWidgetBootstrapActivityContractTest {
 
     assertTrue(detachIndex >= 0, "destroy must detach the Activity owner")
     assertTrue(superDestroyIndex > detachIndex, "owner must detach before Activity destruction")
+  }
+
+  private suspend fun seedActiveOwnerBinding(
+    store: NanoflowWidgetStore,
+    identity: WidgetDeviceIdentity,
+    appWidgetId: Int,
+    ownerUserId: String,
+    generation: Int,
+    entryUrl: String,
+  ) {
+    val scope = NanoflowWidgetOwnerScope(
+      installationId = identity.installationId,
+      deviceId = identity.deviceId,
+      hostInstanceId = appWidgetId.toString(),
+    )
+    val contextPending = assertNotNull(
+      (store.ownerBinding.prepare(appWidgetId, identity, null) as NanoflowWidgetOwnerPreparation.Ready)
+        .state.pending,
+    )
+    assertTrue(store.ownerBinding.select(
+      WidgetOwnerContextPayload(
+        installationId = identity.installationId,
+        deviceId = identity.deviceId,
+        hostInstanceId = appWidgetId.toString(),
+        bootstrapNonce = contextPending.nonce,
+        ownerUserId = ownerUserId,
+        instanceId = null,
+      ),
+      scope,
+    ))
+    val registerPending = assertNotNull(
+      (store.ownerBinding.prepare(appWidgetId, identity, null) as NanoflowWidgetOwnerPreparation.Ready)
+        .state.pending,
+    )
+    store.finalizeBootstrapPayload(
+      WidgetBootstrapPayload(
+        widgetToken = "synthetic-widget-token-$generation",
+        installationId = identity.installationId,
+        deviceId = identity.deviceId,
+        supabaseUrl = testWidgetSupabaseUrl(),
+        bindingGeneration = generation,
+        expiresAt = "2099-01-01T00:00:00Z",
+        bootstrapNonce = registerPending.nonce,
+        instanceId = registerPending.instanceId,
+        hostInstanceId = appWidgetId.toString(),
+        bootstrapPhase = NanoflowBootstrapContract.PHASE_REGISTER,
+        ownerUserId = ownerUserId,
+      ),
+      acceptedPushToken = null,
+    )
+    val start = store.beginAuthoritativeRefresh(appWidgetId)
+    assertNotNull(store.commitAuthoritativeRefresh(
+      start.ticket,
+      NanoflowWidgetAuthoritativeRefreshCommit(
+        summary = WidgetSummaryResponse(
+          trustState = "trusted",
+          sourceState = "cloud-confirmed",
+          entryUrl = entryUrl,
+        ),
+      ),
+    ))
   }
 
   private fun functionBody(signature: String): String {
