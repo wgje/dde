@@ -173,7 +173,11 @@ export function registerSupabaseFreshInitRepositorySpecs(
   beforeAll(() => {
     repositoryReport = coverage.analyzeRepositorySchemaCoverage(projectRoot);
     rpcReport = rpcCoverage.analyzeRepositoryRpcFunctionCoverage(projectRoot);
-  }, 30_000);
+  // Repository coverage parses the complete runtime/migration graph. Under the
+  // full CI matrix it shares CPU with the other contract workers, so the
+  // previous 30s guard expired even though the analysis itself completed. Keep
+  // the guard finite while allowing one bounded cold scan to finish.
+  }, 90_000);
 
   it('validates canonical replacements before short-lock redundant index convergence', () => {
     const migration = normalizeSql(readFileSync(redundantIndexMigrationPath, 'utf8'));
