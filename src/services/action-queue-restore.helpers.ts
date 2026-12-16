@@ -192,6 +192,9 @@ function mergeDuplicateQueuedActionForRestore(
   const secondaryAction = preferredAction === currentAction ? restoredAction : currentAction;
   const preferredConflictMarker = extractTaskConflictEvidenceMarkerSuffix(preferredAction.lastError);
   const secondaryConflictMarker = extractTaskConflictEvidenceMarkerSuffix(secondaryAction.lastError);
+  const lastError = preferredConflictMarker
+    ?? (secondaryConflictMarker ? secondaryConflictMarker : preferredAction.lastError ?? secondaryAction.lastError);
+  const errorType = preferredAction.errorType ?? secondaryAction.errorType;
   const merged: QueuedAction & { syncReplayReconciliationRetry?: unknown } = {
     ...preferredAction,
     timestamp: Math.max(
@@ -206,10 +209,11 @@ function mergeDuplicateQueuedActionForRestore(
       getFiniteNumber(preferredAction.retryCount),
       getFiniteNumber(secondaryAction.retryCount),
     ),
-    lastError: preferredConflictMarker
-      ?? (secondaryConflictMarker ? secondaryConflictMarker : preferredAction.lastError ?? secondaryAction.lastError),
-    errorType: preferredAction.errorType ?? secondaryAction.errorType,
   };
+  if (lastError !== undefined) merged.lastError = lastError;
+  else delete merged.lastError;
+  if (errorType !== undefined) merged.errorType = errorType;
+  else delete merged.errorType;
   const preferredRetry = getBoundReconciliationRetry(preferredAction);
   const secondaryRetry = haveSameQueuedActionBusinessIdentity(preferredAction, secondaryAction)
     ? getBoundReconciliationRetry(secondaryAction) : null;
