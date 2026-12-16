@@ -19,6 +19,10 @@ function makeValidateEnvFixture(): { root: string; script: string } {
     path.join(repoRoot, 'scripts/lib/supabase-browser-key-safety.cjs'),
     path.join(lib, 'supabase-browser-key-safety.cjs'),
   );
+  fs.copyFileSync(
+    path.join(repoRoot, 'scripts/lib/cloudflare-origin-gate-env.cjs'),
+    path.join(lib, 'cloudflare-origin-gate-env.cjs'),
+  );
   return { root, script: path.join(scripts, 'validate-env.cjs') };
 }
 
@@ -57,6 +61,9 @@ function runValidateEnv(
       NG_APP_SENTRY_ENVIRONMENT: 'production',
       NG_APP_DEPLOYMENT_TARGET: 'production',
       NG_APP_SUPABASE_PROJECT_ALIAS: 'production',
+      NG_APP_ORIGIN_GATE_MODE: '',
+      NG_APP_READ_ONLY_PREVIEW: '',
+      NG_APP_CANONICAL_ORIGIN: '',
       NG_APP_DEV_AUTO_LOGIN_EMAIL: '',
       NG_APP_DEV_AUTO_LOGIN_PASSWORD: '',
       ...overrides,
@@ -293,5 +300,74 @@ describe('validate-env Supabase API key validation', () => {
     expect(result.status).toBe(0);
     expect(result.stdout).toContain('环境变量验证通过');
   }, 10_000);
+
+  function runPreviewValidateEnv(
+    overrides: Record<string, string> = {},
+    args: string[] = ['--production'],
+  ) {
+    return runValidateEnv({
+      NG_APP_SUPABASE_ANON_KEY: fixtureKey,
+      NG_APP_SENTRY_ENVIRONMENT: 'preview',
+      NG_APP_DEPLOYMENT_TARGET: 'preview',
+      NG_APP_SUPABASE_PROJECT_ALIAS: 'preview',
+      ...overrides,
+    }, args);
+  }
+
+  it('accepts preview validation with omitted gate values as fail-closed defaults', () => {
+    const result = runPreviewValidateEnv();
+
+    expect(result.status, result.stdout || result.stderr).toBe(0);
+    expect(result.stdout).toContain('环境变量验证通过');
+  }, 10_000);
+
+  it('accepts explicit preview-dryrun off only with explicit readOnlyPreview=true', () => {
+    const result = runPreviewValidateEnv({
+      NG_APP_DEPLOYMENT_TARGET: 'preview-dryrun',
+      NG_APP_ORIGIN_GATE_MODE: 'off',
+      NG_APP_READ_ONLY_PREVIEW: 'true',
+    });
+
+    expect(result.status, result.stdout || result.stderr).toBe(0);
+    expect(result.stdout).toContain('环境变量验证通过');
+  }, 10_000);
+
+  it('blocks invalid preview gate configuration even without production identity mode', () => {
+    const result = runPreviewValidateEnv(
+      { NG_APP_ORIGIN_GATE_MODE: 'unsafe' },
+      [],
+    );
+    const combined = `${result.stdout}${result.stderr}`;
+
+    expect(result.status, combined).toBe(1);
+    expect(combined).toContain('cloudflare-preview-origin-gate-mode-invalid');
+  }, 10_000);
+
+  it('rejects invalid or unsafe preview gate values before build execution', () => {
+    const cases = [
+      { name: 'invalid mode', overrides: { NG_APP_ORIGIN_GATE_MODE: 'unsafe' } },
+      {
+        name: 'invalid boolean',
+        overrides: { NG_APP_ORIGIN_GATE_MODE: 'read-only', NG_APP_READ_ONLY_PREVIEW: 'sometimes' },
+      },
+      { name: 'off without explicit true', overrides: { NG_APP_ORIGIN_GATE_MODE: 'off' } },
+      {
+        name: 'off plus false',
+        overrides: { NG_APP_ORIGIN_GATE_MODE: 'off', NG_APP_READ_ONLY_PREVIEW: 'false' },
+      },
+      {
+        name: 'redirect plus false',
+        overrides: { NG_APP_ORIGIN_GATE_MODE: 'redirect', NG_APP_READ_ONLY_PREVIEW: 'false' },
+      },
+    ] as const;
+
+    for (const testCase of cases) {
+      const result = runPreviewValidateEnv(testCase.overrides);
+      const combined = `${result.stdout}${result.stderr}`;
+
+      expect(result.status, `${testCase.name}: ${combined}`).toBe(1);
+      expect(combined, testCase.name).toContain('cloudflare-preview-origin-gate-');
+    }
+  }, 30_000);
 
 });

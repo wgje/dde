@@ -22,6 +22,9 @@ const dotenv = require('dotenv');
 const {
   resolveSupabaseBrowserCredentials,
 } = require('./lib/supabase-browser-key-safety.cjs');
+const {
+  resolveCloudflareOriginGateEnv,
+} = require('./lib/cloudflare-origin-gate-env.cjs');
 
 // 颜色输出
 const colors = {
@@ -73,6 +76,18 @@ const env = {
   NG_APP_SUPABASE_URL: supabaseUrl,
   NG_APP_SUPABASE_ANON_KEY: supabaseAnonKey,
 };
+
+let previewOriginGateError = null;
+try {
+  resolveCloudflareOriginGateEnv({
+    deploymentTarget: process.env.NG_APP_DEPLOYMENT_TARGET || localEnv.NG_APP_DEPLOYMENT_TARGET || 'local',
+    originGateMode: process.env.NG_APP_ORIGIN_GATE_MODE || localEnv.NG_APP_ORIGIN_GATE_MODE,
+    readOnlyPreview: process.env.NG_APP_READ_ONLY_PREVIEW || localEnv.NG_APP_READ_ONLY_PREVIEW,
+    normalizeNonPreviewMode: false,
+  });
+} catch (error) {
+  previewOriginGateError = error;
+}
 
 function credentialErrorCode() {
   return supabaseCredentialError?.code || supabaseCredentialError?.message || null;
@@ -188,6 +203,17 @@ function validateEnv() {
   const errors = [];
   const warnings = [];
 
+  if (previewOriginGateError) {
+    const errorText = `${previewOriginGateError.code || 'cloudflare-preview-origin-gate-invalid'}: ${previewOriginGateError.message}`;
+    errors.push({
+      name: 'NG_APP_ORIGIN_GATE_MODE / NG_APP_READ_ONLY_PREVIEW',
+      description: 'Preview deployment write protection',
+      error: errorText,
+    });
+    console.log(`  ${colors.red('✗')} NG_APP_ORIGIN_GATE_MODE / NG_APP_READ_ONLY_PREVIEW`);
+    console.log(`    ${colors.red(errorText)}\n`);
+  }
+
   // 验证必需变量
   if (isProduction) {
     console.log(colors.cyan('📦 生产环境模式\n'));
@@ -275,7 +301,7 @@ function validateEnv() {
   if (errors.length > 0) {
     console.log(colors.red(`  错误: ${errors.length} 个必需变量验证失败`));
     
-    if (!isDryRun && isProduction) {
+    if (!isDryRun && (isProduction || previewOriginGateError)) {
       console.log(colors.red(colors.bold('\n❌ 构建已阻断\n')));
       console.log('请设置以下环境变量后重试：\n');
       
@@ -298,7 +324,7 @@ function validateEnv() {
     console.log(colors.yellow(`  警告: ${warnings.length} 个`));
   }
 
-  const total = envDefinitions.required.length + envDefinitions.optional.length;
+  const total = envDefinitions.required.length + envDefinitions.optional.length + (previewOriginGateError ? 1 : 0);
   const passed = total - errors.length - warnings.length;
   console.log(colors.green(`  通过: ${passed} 个`));
 

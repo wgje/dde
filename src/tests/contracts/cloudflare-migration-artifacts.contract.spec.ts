@@ -239,6 +239,22 @@ describe('Cloudflare migration artifact contracts', () => {
     expect(workflow).not.toContain('SENTRY_AUTH_TOKEN');
   });
 
+  it('keeps native Pages preview fail-closed while dry-run remains explicitly controlled', () => {
+    const deployWorkflow = read('.github/workflows/deploy-cloudflare-pages.yml');
+    const dryRunWorkflow = read('.github/workflows/deploy-cloudflare-pages-dry-run.yml');
+    const versionIdentity = read('docs/cloudflare-version-identity.md');
+    const migrationPlan = read('docs/cloudflare-migration-plan.md');
+
+    expect(deployWorkflow).toContain("NG_APP_ORIGIN_GATE_MODE: ${{ env.DEPLOYMENT_TARGET == 'production' && 'redirect' || 'read-only' }}");
+    expect(deployWorkflow).toContain("NG_APP_READ_ONLY_PREVIEW: ${{ env.DEPLOYMENT_TARGET == 'preview' && env.READ_ONLY_PREVIEW || 'false' }}");
+    expect(dryRunWorkflow).toContain("NG_APP_DEPLOYMENT_TARGET: 'preview-dryrun'");
+    expect(dryRunWorkflow).toContain("NG_APP_ORIGIN_GATE_MODE: 'off'");
+    expect(dryRunWorkflow).toContain("NG_APP_READ_ONLY_PREVIEW: 'true'");
+    expect(versionIdentity).toContain('preview-*');
+    expect(versionIdentity).toContain('NG_APP_ORIGIN_GATE_MODE');
+    expect(migrationPlan).toContain('preview/preview-*');
+  });
+
   it('passes the dry-run workflow browser credentials through the actual build validator', () => {
     const workflow = read('.github/workflows/deploy-cloudflare-pages-dry-run.yml');
     const step = extractWorkflowStep(workflow, 'Deterministic build guard');
