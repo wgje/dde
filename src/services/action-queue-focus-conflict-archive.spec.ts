@@ -13,6 +13,7 @@ import { NetworkAwarenessService } from './network-awareness.service';
 import { mockSentryLazyLoaderService } from '../test-setup.mocks';
 import { createMockContext, mockLoggerService, mockNetworkAwarenessService, mockToastService } from './action-queue-storage.spec-helpers';
 import { focusConflictItem, focusRemoteEvidence } from './queue-backup-focus-conflict-archive.spec-helpers';
+import { normalizeDockSnapshotEntry } from './dock-snapshot-entry-normalization.helpers';
 import { createSyncOperationId } from '../utils/sync-operation-id';
 import type { FocusSessionPayload, QueuedAction } from './action-queue.types';
 
@@ -106,6 +107,90 @@ describe('Focus archive service boundary', () => {
     expect(localStorage.getItem(mirrorKey)).toBe(JSON.stringify([item]));
     expect(await backup.restoreDeadLetters('user-1')).toEqual([item]);
   });
+  it('removes every archived source representation from memory and mirror while retaining unmatched evidence', async () => {
+    const raw = focusConflictItem('user-1', 'duplicate-variants');
+    raw.action.id = crypto.randomUUID(); raw.action.operationId = crypto.randomUUID();
+    const payload = raw.action.payload as FocusSessionPayload;
+    const firstEntry = normalizeDockSnapshotEntry({ raw: { taskId: 'task-1', title: 'First' }, muteWaitTone: false });
+    const secondEntry = normalizeDockSnapshotEntry({ raw: { taskId: 'task-2', title: 'Second' }, muteWaitTone: false });
+    if (!firstEntry || !secondEntry) throw new Error('expected test dock entries');
+    payload.record.snapshot.entries = [firstEntry, secondEntry];
+    const entries = payload.record.snapshot.entries as unknown as Array<Record<string, unknown>>;
+    entries[0]!.manualOrder = undefined;
+    entries[0]!.inlineArchiveStatus = undefined;
+    entries[1]!.manualOrder = undefined;
+    const omitted = JSON.parse(JSON.stringify(raw)) as typeof raw;
+    const unmatched = focusConflictItem('user-1', 'unmatched');
+    service.deadLetterQueue.set([structuredClone(raw), structuredClone(omitted), structuredClone(unmatched)]);
+    service.deadLetterSize.set(3);
+    const mirrorKey = `${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.user-1`;
+    localStorage.setItem(mirrorKey, JSON.stringify([raw, omitted, unmatched]));
+    await backup.backupDeadLetters([raw, omitted, unmatched], 'user-1');
+
+    const result = await service.archiveRemoteFocusConflict(raw.action.id, focusRemoteEvidence(omitted), {
+      observed: raw,
+    });
+
+    expect(result.status).toBe('archived');
+    expect(service.deadLetterQueue()).toEqual([unmatched]);
+    expect(service.deadLetterSize()).toBe(1);
+    expect(JSON.parse(localStorage.getItem(mirrorKey) ?? 'null')).toEqual([unmatched]);
+    expect(await backup.restoreDeadLetters('user-1')).toEqual([unmatched]);
+  });
+
+  it('retains concurrent same-identity unknown evidence when archive projection cannot prove it', async () => {
+    const item = await seed();
+    const mirrorKey = `${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.user-1`;
+    const changed = structuredClone(item);
+    (changed.action.payload as FocusSessionPayload).record.snapshot.isDockExpanded = false;
+    const archive = backup.archiveFocusConflict.bind(backup);
+    vi.spyOn(backup, 'archiveFocusConflict').mockImplementationOnce(async (...args) => {
+      const result = await archive(...args);
+      if (result.status === 'archived' || result.status === 'already-archived') {
+        service.deadLetterQueue.set([structuredClone(item), structuredClone(changed)]);
+        service.deadLetterSize.set(2);
+        localStorage.setItem(mirrorKey, JSON.stringify([item, changed]));
+      }
+      return result;
+    });
+
+    const result = await service.archiveRemoteFocusConflict(
+      item.action.id, focusRemoteEvidence(item), { observed: item },
+    );
+
+    expect(result.status).toBe('storage-failed');
+    expect(await backup.restoreFocusConflictArchives('user-1')).toHaveLength(1);
+    expect(service.deadLetterQueue()).toEqual([item, changed]);
+    expect(service.deadLetterSize()).toBe(2);
+    expect(JSON.parse(localStorage.getItem(mirrorKey) ?? 'null')).toEqual([item, changed]);
+  });
+
+  it('keeps concurrent local-only unmatched evidence instead of overwriting the projection with durable survivors', async () => {
+    const item = await seed();
+    const mirrorKey = `${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.user-1`;
+    const localOnly = focusConflictItem('user-1', 'local-only-unmatched');
+    const archive = backup.archiveFocusConflict.bind(backup);
+    vi.spyOn(backup, 'archiveFocusConflict').mockImplementationOnce(async (...args) => {
+      const result = await archive(...args);
+      if (result.status === 'archived' || result.status === 'already-archived') {
+        service.deadLetterQueue.set([structuredClone(item), structuredClone(localOnly)]);
+        service.deadLetterSize.set(2);
+        localStorage.setItem(mirrorKey, JSON.stringify([item, localOnly]));
+      }
+      return result;
+    });
+
+    const result = await service.archiveRemoteFocusConflict(
+      item.action.id, focusRemoteEvidence(item), { observed: item },
+    );
+
+    expect(result.status).toBe('archived');
+    expect(await backup.restoreDeadLetters('user-1')).toEqual([]);
+    expect(service.deadLetterQueue()).toEqual([localOnly]);
+    expect(service.deadLetterSize()).toBe(1);
+    expect(JSON.parse(localStorage.getItem(mirrorKey) ?? 'null')).toEqual([localOnly]);
+  });
+
   it('persists an explicit new local operation before archiving the original remote-newer conflict', async () => {
     const item = await seed();
     const remote = focusRemoteEvidence(item);
