@@ -313,6 +313,56 @@ describe('durable handoff with late evidence (real IndexedDB)', () => {
     expect(current?.localHandoff).toBeUndefined();
     expect(current?.retiredLocalHandoffs?.length ?? 0).toBeGreaterThan(0);
   });
+  it('does not resurrect an acknowledged conflict from a pre-handoff fallback mirror', async () => {
+    const original = conflict();
+    const fallbackKey = `nanoflow.conflict.${owner}.${projectId}`;
+    expect(await service.saveConflict(original)).toBe(true);
+    localStorage.setItem(fallbackKey, JSON.stringify({ ...original, acknowledged: false }));
+    const identity = { ownerUserId: owner, projectId, actionId: 'decision-action',
+      operationId: 'decision-operation', payloadDigest: 'decision-payload',
+      conflictFingerprint: createProjectConflictRecordFingerprint(original) };
+    expect(await service.persistProjectConflictLocalHandoffRequirement({ ...identity,
+      conflictRecord: original })).toEqual({ status: 'committed' });
+    const reservation = { ...identity, reservationId: 'reservation', reservedAt: timestamp };
+    expect(await service.reserveProjectConflictLocalHandoff(reservation))
+      .toEqual({ status: 'committed', reservationId: 'reservation' });
+    for (const [expectedState, nextState] of [
+      ['reserved', 'effects-applied'], ['effects-applied', 'complete'],
+    ] as const) {
+      await service.advanceProjectConflictLocalHandoff({ ...reservation,
+        expectedState, nextState, transitionedAt: timestamp });
+    }
+    await service.deleteCompletedProjectConflictLocalHandoff(reservation);
+
+    expect(await service.getConflict(projectId)).toBeNull();
+    expect(await service.getAllConflicts()).toEqual([]);
+    const current = await service.getConflict(projectId, { includeResolved: true });
+    expect(current?.acknowledged).toBe(true);
+    expect(current?.localHandoff).toBeUndefined();
+    expect(current?.retiredLocalHandoffs).toHaveLength(1);
+  });
+  it('clears acknowledged when attaching a new incomplete handoff to a retired record', async () => {
+    const { original, identity } = await beginDecision();
+    const reservation = { ...identity, reservationId: 'retirement', reservedAt: timestamp };
+    await service.reserveProjectConflictLocalHandoff(reservation);
+    for (const [expectedState, nextState] of [
+      ['reserved', 'effects-applied'], ['effects-applied', 'complete'],
+    ] as const) {
+      await service.advanceProjectConflictLocalHandoff({ ...reservation,
+        expectedState, nextState, transitionedAt: timestamp });
+    }
+    await service.deleteCompletedProjectConflictLocalHandoff(reservation);
+    expect((await service.getConflict(projectId, { includeResolved: true }))?.acknowledged).toBe(true);
+
+    const nextIdentity = { ...identity, actionId: 'next-action', operationId: 'next-operation',
+      payloadDigest: 'next-payload' };
+    expect(await service.persistProjectConflictLocalHandoffRequirement({ ...nextIdentity,
+      conflictRecord: original })).toEqual({ status: 'committed' });
+    const reopened = await service.getConflict(projectId);
+    expect(reopened?.localHandoff?.state).toBe('required');
+    expect(reopened?.acknowledged).toBe(false);
+    expect(reopened?.retiredLocalHandoffs?.length ?? 0).toBeGreaterThan(0);
+  });
   it.each(['single', 'all'] as const)('does not overwrite retirement when a %s fallback promotion races with completion', async mode => {
     vi.spyOn(service as unknown as { refreshConflictCount(): Promise<void> }, 'refreshConflictCount')
       .mockResolvedValue();

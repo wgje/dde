@@ -351,6 +351,84 @@ describe('conflict storage helpers', () => {
     expect(merged.deferredOperationConflicts?.map(conflict => conflict.operationId)).toEqual(['operation-late']);
   });
 
+  it('preserves an acknowledged retirement over a stale pre-handoff fallback in either merge order', () => {
+    const original = createConflictRecord({
+      localProject: { id: 'proj-a', name: 'Acknowledged local', tasks: [], connections: [] } as never,
+      localVersion: 3,
+    });
+    const staleOperation = {
+      actionId: 'stale-action', actionType: 'task:update' as const,
+      entityType: 'task' as const, entityId: 'task-a', projectId: 'proj-a',
+      operationId: 'stale-operation', localEntity: { id: 'task-a', content: 'Stale evidence' } as never,
+      message: 'Stale conflict evidence', conflictedAt: '2026-03-30T00:00:00.000Z', reason: 'remote-newer' as const,
+    };
+    const stalePreimage = createConflictRecord({
+      ...original,
+      deferredOperationConflicts: [staleOperation],
+      acknowledged: false,
+    });
+    const fingerprint = createProjectConflictRecordFingerprint(original);
+    const retired = createConflictRecord({
+      ...original,
+      acknowledged: true,
+      retiredLocalHandoffs: [{
+        ownerUserId: 'user-a', projectId: 'proj-a', actionId: 'decision-action',
+        operationId: 'decision-operation', payloadDigest: 'decision-payload',
+        conflictFingerprint: fingerprint, reservationId: 'decision-reservation',
+      }],
+    });
+
+    for (const merged of [
+      mergeConflictRecords(retired, stalePreimage),
+      mergeConflictRecords(stalePreimage, retired),
+    ]) {
+      expect(merged.acknowledged).toBe(true);
+      expect(merged.localHandoff).toBeUndefined();
+      expect(merged.retiredLocalHandoffs).toHaveLength(1);
+      expect(merged.localProject.name).toBe('Acknowledged local');
+      expect(merged.historicalOperationConflicts).toEqual([staleOperation]);
+    }
+  });
+
+  it('clears pending delete baselines when an explicit empty intent replaces old deletes', () => {
+    const existing = createConflictRecord({
+      pendingTaskDeleteIds: ['task-a'],
+      pendingTaskDeleteBaseUpdatedAtMap: { 'task-a': '2026-03-29T00:00:00.000Z' },
+    });
+
+    const merged = mergeConflictRecords(existing, createConflictRecord({ pendingTaskDeleteIds: [] }));
+
+    expect(merged.pendingTaskDeleteIds).toEqual([]);
+    expect(merged.pendingTaskDeleteBaseUpdatedAtMap).toBeUndefined();
+  });
+
+  it('still reopens a genuinely newer conflict after retirement', () => {
+    const original = createConflictRecord({
+      localProject: { id: 'proj-a', name: 'Retired local', tasks: [], connections: [] } as never,
+    });
+    const retired = createConflictRecord({
+      ...original,
+      acknowledged: true,
+      retiredLocalHandoffs: [{
+        ownerUserId: 'user-a', projectId: 'proj-a', actionId: 'decision-action',
+        operationId: 'decision-operation', payloadDigest: 'decision-payload',
+        conflictFingerprint: createProjectConflictRecordFingerprint(original),
+        reservationId: 'decision-reservation',
+      }],
+    });
+    const newer = createConflictRecord({
+      localProject: { id: 'proj-a', name: 'Newer local', tasks: [], connections: [] } as never,
+      conflictedAt: '2026-03-31T00:00:00.000Z',
+      localVersion: 2,
+    });
+
+    const merged = mergeConflictRecords(retired, newer);
+
+    expect(merged.acknowledged).toBe(false);
+    expect(merged.localProject.name).toBe('Newer local');
+    expect(merged.retiredLocalHandoffs).toHaveLength(1);
+  });
+
   it('keeps deferred evidence out of the persisted conflict fingerprint', () => {
     const record = createConflictRecord({
       operationConflicts: [{
