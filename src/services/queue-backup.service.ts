@@ -244,6 +244,23 @@ export interface QueueBackupRestoreSnapshot {
   savedAt: string | null;
 }
 
+export type QueueBackupReloadWitnessEntry<T> =
+  | { status: 'verified-absent' }
+  | { status: 'verified-present'; items: T[] };
+
+export type QueueBackupReloadWitnessRead =
+  | {
+      status: 'verified';
+      actionQueue: QueueBackupReloadWitnessEntry<QueuedAction>;
+      deadLetters: QueueBackupReloadWitnessEntry<DeadLetterItem>;
+    }
+  | {
+      status: 'error';
+      reason: 'indexeddb-unavailable' | 'read-error' | 'corrupt-record';
+    }
+  | { status: 'legacy-ambiguous' }
+  | { status: 'foreign-owner' };
+
 export type QueueBackupProtectedHandoffReason =
   | 'required'
   | 'reserved'
@@ -1677,6 +1694,47 @@ export class QueueBackupService {
       && typeof record.savedAt === 'string';
   }
 
+  private hasForeignOwnerRecord(
+    value: unknown,
+    recordId: string,
+    ownerUserId: string,
+  ): boolean {
+    if (value === null || typeof value !== 'object') return false;
+    const record = value as { id?: unknown; ownerUserId?: unknown };
+    return record.id === recordId
+      && typeof record.ownerUserId === 'string'
+      && record.ownerUserId !== ownerUserId;
+  }
+
+  private readReloadWitnessQueue(
+    value: unknown,
+    recordId: string,
+    ownerUserId: string,
+  ): QueueBackupReloadWitnessEntry<QueuedAction> | null {
+    if (value === undefined) return { status: 'verified-absent' };
+    if (!this.isQueueBackupRecordForOwner(value, recordId, ownerUserId)) return null;
+    return { status: 'verified-present', items: value.actions };
+  }
+
+  private readReloadWitnessDeadLetters(
+    value: unknown,
+    removalValue: unknown,
+    recordId: string,
+    removalRecordId: string,
+    ownerUserId: string,
+  ): QueueBackupReloadWitnessEntry<DeadLetterItem> | null {
+    const removed = readDeadLetterRemovalDigests(removalValue, removalRecordId, ownerUserId);
+    if (removed === null) return null;
+    if (value === undefined) return { status: 'verified-absent' };
+    const record = value as Partial<DeadLetterBackupRecord>;
+    if (record.id !== recordId
+      || record.ownerUserId !== ownerUserId
+      || typeof record.savedAt !== 'string'
+      || !Array.isArray(record.deadLetters)) return null;
+    const visible = filterDeadLettersByRemovals(ownerUserId, record.deadLetters, removed);
+    return visible === null ? null : { status: 'verified-present', items: visible };
+  }
+
   private readPersonalRestoreSnapshot(
     db: IDBDatabase,
     recordId: string,
@@ -1908,6 +1966,51 @@ export class QueueBackupService {
       this.logger.warn('IndexedDB 恢复异常', e);
     }
     return null;
+  }
+
+  /**
+   * Strict reload witness read. Absence is accepted only after one successful readonly
+   * transaction proves the owner-scoped records and legacy slot are all absent.
+   * A missing IndexedDB API, read failure, malformed record, legacy evidence or a record
+   * carrying another owner never collapses to an empty array.
+   */
+  async readReloadWitness(ownerUserId: string): Promise<QueueBackupReloadWitnessRead> {
+    if (!ownerUserId || typeof indexedDB === 'undefined') {
+      return { status: 'error', reason: 'indexeddb-unavailable' };
+    }
+    let db: IDBDatabase | undefined;
+    try {
+      const queueRecordId = this.getQueueBackupRecordId(ownerUserId);
+      const deadLetterRecordId = this.getDeadLetterBackupRecordId(ownerUserId);
+      const removalRecordId = this.getDeadLetterRemovalRecordId(ownerUserId);
+      db = await this.openQueueBackupDb();
+      const [queueValue, legacyValue, deadLetterValue, removalValue] =
+        await this.readQueueBackupStoreValues(db, [
+          queueRecordId,
+          LEGACY_QUEUE_BACKUP_RECORD_ID,
+          deadLetterRecordId,
+          removalRecordId,
+        ]);
+      if (legacyValue !== undefined) return { status: 'legacy-ambiguous' };
+      if (this.hasForeignOwnerRecord(queueValue, queueRecordId, ownerUserId)
+        || this.hasForeignOwnerRecord(deadLetterValue, deadLetterRecordId, ownerUserId)
+        || this.hasForeignOwnerRecord(removalValue, removalRecordId, ownerUserId)) {
+        return { status: 'foreign-owner' };
+      }
+      const actionQueue = this.readReloadWitnessQueue(queueValue, queueRecordId, ownerUserId);
+      const deadLetters = this.readReloadWitnessDeadLetters(
+        deadLetterValue, removalValue, deadLetterRecordId, removalRecordId, ownerUserId,
+      );
+      if (actionQueue === null || deadLetters === null) {
+        return { status: 'error', reason: 'corrupt-record' };
+      }
+      return { status: 'verified', actionQueue, deadLetters };
+    } catch (error) {
+      this.logger.warn('IndexedDB strict reload witness read failed', error);
+      return { status: 'error', reason: 'read-error' };
+    } finally {
+      db?.close();
+    }
   }
 
   async restoreDeadLetters(ownerUserId: string): Promise<DeadLetterItem[] | null> {

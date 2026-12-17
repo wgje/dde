@@ -47,6 +47,11 @@ export const RETRY_QUEUE_ROW_FATAL_CODE = 'RETRY_QUEUE_ROW_FATAL' as const;
 export const RETRY_QUEUE_DISK_READ_UNAVAILABLE_CODE = 'RETRY_QUEUE_DISK_READ_UNAVAILABLE' as const;
 export const RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE = 'RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE' as const;
 export const RETRY_QUEUE_MEMORY_EVIDENCE_UNPROVEN_CODE = 'RETRY_QUEUE_MEMORY_EVIDENCE_UNPROVEN' as const;
+export const RETRY_QUEUE_MEMORY_PROVIDER_NOT_INSTANTIATED_CODE = 'RETRY_QUEUE_MEMORY_PROVIDER_NOT_INSTANTIATED' as const;
+export const RETRY_QUEUE_MEMORY_PROVIDER_SCOPE_MISMATCH_CODE = 'RETRY_QUEUE_MEMORY_PROVIDER_SCOPE_MISMATCH' as const;
+export const RETRY_QUEUE_MEMORY_PROVIDER_AMBIGUOUS_CODE = 'RETRY_QUEUE_MEMORY_PROVIDER_AMBIGUOUS' as const;
+export const RETRY_QUEUE_MEMORY_PROVIDER_DESTROYED_CODE = 'RETRY_QUEUE_MEMORY_PROVIDER_DESTROYED' as const;
+export const RETRY_QUEUE_MEMORY_OWNER_COVERAGE_INCOMPLETE_CODE = 'RETRY_QUEUE_MEMORY_OWNER_COVERAGE_INCOMPLETE' as const;
 export const RETRY_QUEUE_REMOVAL_FENCE_UNVERIFIED_CODE = 'RETRY_QUEUE_REMOVAL_FENCE_UNVERIFIED' as const;
 
 export type RetryQueueRawInspectReason =
@@ -58,6 +63,11 @@ export type RetryQueueRawInspectReason =
   | 'retry-queue-disk-read-unavailable'
   | 'retry-queue-memory-evidence-unavailable'
   | 'retry-queue-memory-evidence-unproven'
+  | 'retry-queue-memory-provider-not-instantiated'
+  | 'retry-queue-memory-provider-scope-mismatch'
+  | 'retry-queue-memory-provider-ambiguous'
+  | 'retry-queue-memory-provider-destroyed'
+  | 'retry-queue-owner-coverage-incomplete'
   | 'retry-queue-removal-fence-unverified';
 
 /** Field name only; the invalid value itself is never attached or logged. */
@@ -85,6 +95,11 @@ export type RetryQueueRawInspectErrorCode =
   | typeof RETRY_QUEUE_DISK_READ_UNAVAILABLE_CODE
   | typeof RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE
   | typeof RETRY_QUEUE_MEMORY_EVIDENCE_UNPROVEN_CODE
+  | typeof RETRY_QUEUE_MEMORY_PROVIDER_NOT_INSTANTIATED_CODE
+  | typeof RETRY_QUEUE_MEMORY_PROVIDER_SCOPE_MISMATCH_CODE
+  | typeof RETRY_QUEUE_MEMORY_PROVIDER_AMBIGUOUS_CODE
+  | typeof RETRY_QUEUE_MEMORY_PROVIDER_DESTROYED_CODE
+  | typeof RETRY_QUEUE_MEMORY_OWNER_COVERAGE_INCOMPLETE_CODE
   | typeof RETRY_QUEUE_REMOVAL_FENCE_UNVERIFIED_CODE;
 
 export interface RetryQueueRawInspectError extends Error {
@@ -103,6 +118,11 @@ const RAW_INSPECT_ERROR_MESSAGES: Record<RetryQueueRawInspectErrorCode, string> 
   [RETRY_QUEUE_DISK_READ_UNAVAILABLE_CODE]: 'RetryQueue persisted storage could not be read',
   [RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE]: 'RetryQueue memory evidence is unavailable',
   [RETRY_QUEUE_MEMORY_EVIDENCE_UNPROVEN_CODE]: 'RetryQueue memory evidence cannot be proven restorable',
+  [RETRY_QUEUE_MEMORY_PROVIDER_NOT_INSTANTIATED_CODE]: 'RetryQueue memory provider was not instantiated',
+  [RETRY_QUEUE_MEMORY_PROVIDER_SCOPE_MISMATCH_CODE]: 'RetryQueue memory provider exists only in another injector scope',
+  [RETRY_QUEUE_MEMORY_PROVIDER_AMBIGUOUS_CODE]: 'RetryQueue memory provider scope is ambiguous',
+  [RETRY_QUEUE_MEMORY_PROVIDER_DESTROYED_CODE]: 'RetryQueue memory provider was destroyed before export',
+  [RETRY_QUEUE_MEMORY_OWNER_COVERAGE_INCOMPLETE_CODE]: 'RetryQueue owner projection is incomplete',
   [RETRY_QUEUE_REMOVAL_FENCE_UNVERIFIED_CODE]: 'RetryQueue removal fence journal could not be verified completely',
 };
 
@@ -115,6 +135,11 @@ const RAW_INSPECT_REASONS: Record<RetryQueueRawInspectErrorCode, RetryQueueRawIn
   [RETRY_QUEUE_DISK_READ_UNAVAILABLE_CODE]: 'retry-queue-disk-read-unavailable',
   [RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE]: 'retry-queue-memory-evidence-unavailable',
   [RETRY_QUEUE_MEMORY_EVIDENCE_UNPROVEN_CODE]: 'retry-queue-memory-evidence-unproven',
+  [RETRY_QUEUE_MEMORY_PROVIDER_NOT_INSTANTIATED_CODE]: 'retry-queue-memory-provider-not-instantiated',
+  [RETRY_QUEUE_MEMORY_PROVIDER_SCOPE_MISMATCH_CODE]: 'retry-queue-memory-provider-scope-mismatch',
+  [RETRY_QUEUE_MEMORY_PROVIDER_AMBIGUOUS_CODE]: 'retry-queue-memory-provider-ambiguous',
+  [RETRY_QUEUE_MEMORY_PROVIDER_DESTROYED_CODE]: 'retry-queue-memory-provider-destroyed',
+  [RETRY_QUEUE_MEMORY_OWNER_COVERAGE_INCOMPLETE_CODE]: 'retry-queue-owner-coverage-incomplete',
   [RETRY_QUEUE_REMOVAL_FENCE_UNVERIFIED_CODE]: 'retry-queue-removal-fence-unverified',
 };
 
@@ -126,6 +151,11 @@ export function createRetryQueueRawInspectError(
     | typeof RETRY_QUEUE_DISK_READ_UNAVAILABLE_CODE
     | typeof RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE
     | typeof RETRY_QUEUE_MEMORY_EVIDENCE_UNPROVEN_CODE
+    | typeof RETRY_QUEUE_MEMORY_PROVIDER_NOT_INSTANTIATED_CODE
+    | typeof RETRY_QUEUE_MEMORY_PROVIDER_SCOPE_MISMATCH_CODE
+    | typeof RETRY_QUEUE_MEMORY_PROVIDER_AMBIGUOUS_CODE
+    | typeof RETRY_QUEUE_MEMORY_PROVIDER_DESTROYED_CODE
+    | typeof RETRY_QUEUE_MEMORY_OWNER_COVERAGE_INCOMPLETE_CODE
     | typeof RETRY_QUEUE_REMOVAL_FENCE_UNVERIFIED_CODE,
   field?: RetryQueueRawInspectField,
 ): RetryQueueRawInspectError {
@@ -171,6 +201,11 @@ export function isRetryQueueRawInspectError(value: unknown): value is RetryQueue
     || code === RETRY_QUEUE_DISK_READ_UNAVAILABLE_CODE
     || code === RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE
     || code === RETRY_QUEUE_MEMORY_EVIDENCE_UNPROVEN_CODE
+    || code === RETRY_QUEUE_MEMORY_PROVIDER_NOT_INSTANTIATED_CODE
+    || code === RETRY_QUEUE_MEMORY_PROVIDER_SCOPE_MISMATCH_CODE
+    || code === RETRY_QUEUE_MEMORY_PROVIDER_AMBIGUOUS_CODE
+    || code === RETRY_QUEUE_MEMORY_PROVIDER_DESTROYED_CODE
+    || code === RETRY_QUEUE_MEMORY_OWNER_COVERAGE_INCOMPLETE_CODE
     || code === RETRY_QUEUE_REMOVAL_FENCE_UNVERIFIED_CODE;
 }
 
@@ -185,6 +220,11 @@ export function retryQueueRawInspectReasonOf(value: unknown): RetryQueueRawInspe
     || explicit === 'retry-queue-disk-read-unavailable'
     || explicit === 'retry-queue-memory-evidence-unavailable'
     || explicit === 'retry-queue-memory-evidence-unproven'
+    || explicit === 'retry-queue-memory-provider-not-instantiated'
+    || explicit === 'retry-queue-memory-provider-scope-mismatch'
+    || explicit === 'retry-queue-memory-provider-ambiguous'
+    || explicit === 'retry-queue-memory-provider-destroyed'
+    || explicit === 'retry-queue-owner-coverage-incomplete'
     || explicit === 'retry-queue-removal-fence-unverified') {
     return explicit;
   }
@@ -239,6 +279,8 @@ export interface RetryQueueRawSourceEvidence {
   foreignItemCount: number;
   unknownOwnerItemCount: number;
   unsupportedItemCount: number;
+  /** Current-owner rows are fully enumerated and safe; proven-foreign rows do not invalidate this. */
+  ownerComplete?: boolean;
   rawTextIncluded: false;
   /** Owner-scoped shape diagnostic for unsupported rows; never contains values or identities. */
   unsupportedShape?: RetryQueueRawUnsupportedShape;
@@ -275,12 +317,48 @@ export type RetryQueueMemorySnapshot =
     }
   | { status: 'unavailable' | 'read-error' };
 
+export type RetryQueueMemoryProviderStatus =
+  | 'active'
+  | 'not-instantiated'
+  | 'destroyed'
+  | 'scope-mismatch'
+  | 'ambiguous';
+
+export interface RetryQueueMemoryProviderEvidence {
+  schemaVersion: 1;
+  status: RetryQueueMemoryProviderStatus;
+  scopeId: string;
+  scopeKind: 'environment' | 'injector';
+  scopeGeneration: number;
+  registrationEpoch: number | null;
+  registrationCount: number;
+  activeProviderCount: number;
+  requestedScopeProviderCount: number;
+}
+
+export interface RetryQueueMemoryProviderObservation {
+  readonly provider: RetryQueueMemoryProviderEvidence;
+  isCurrent(): boolean;
+  currentProvider(): RetryQueueMemoryProviderEvidence;
+  cancel(): void;
+}
+
+export interface RetryQueueMemorySnapshotReadResult {
+  provider: RetryQueueMemoryProviderEvidence;
+  snapshot: RetryQueueMemorySnapshot;
+  /** Internal, non-serialized observer used to re-check scope/generation/epoch after async work. */
+  observation?: RetryQueueMemoryProviderObservation;
+}
+
 export interface RetryQueueRawMemorySourceEvidence {
   schemaVersion: 1;
   source: 'memory';
   readStatus: RetryQueueMemoryReadStatus;
   ownerStatus: 'owner-proven' | 'mixed' | 'unverified';
   ownerUserId: string;
+  /** Current-owner rows are fully enumerated and safe; proven-foreign rows do not invalidate this. */
+  ownerComplete?: boolean;
+  provider?: RetryQueueMemoryProviderEvidence;
   restorable: false;
   selection: 'none';
   independentSource: true;
@@ -289,6 +367,7 @@ export interface RetryQueueRawMemorySourceEvidence {
   ownerItemCount: number | null;
   foreignItemCount: number | null;
   unknownOwnerItemCount: number | null;
+  unsupportedItemCount?: number | null;
   byteLength: number | null;
   rawTextIncluded: false;
   rawJson: string | null;
@@ -301,15 +380,31 @@ export interface RetryQueueRawMemoryCoverage {
   status: RetryQueueMemoryReadStatus;
   ownerScoped: boolean;
   complete: boolean;
+  /** Current-owner projection completeness, independent from source purity. */
+  ownerComplete?: boolean;
+  provider?: RetryQueueMemoryProviderEvidence;
   restorable: false;
   mergedIntoRestorableQueue: false;
   itemCount: number | null;
   ownerItemCount: number | null;
+  foreignItemCount?: number | null;
+  unknownOwnerItemCount?: number | null;
+  unsupportedItemCount?: number | null;
   memoryOnlyItemCount: number | null;
   conflictCount: number | null;
   unprovableItemCount: number | null;
   fullRecoveryEligible: boolean;
   preservationFailure: RetryQueueMemoryPreservationFailure | null;
+}
+
+export interface RetryQueueForeignEvidenceCoverage {
+  status: 'none' | 'present' | 'unverified';
+  memoryItemCount: number | null;
+  indexedDBItemCount: number | null;
+  localStorageItemCount: number | null;
+  consistent: boolean | null;
+  excludedFromOwnerProjection: true;
+  payloadIncluded: false;
 }
 
 export type RetryQueueIndexedDbReadStatus =
@@ -360,11 +455,14 @@ export interface RetryQueueRemovalFenceJournalEvidence {
 }
 
 export interface RetryQueueExportCoverage {
-  schemaVersion: 1;
+  schemaVersion: 2;
   ownerUserId: string | null;
   retryQueueContainsMemoryRows: false;
+  /** All queue sources were fully enumerated/validated for the current owner. */
+  ownerComplete?: boolean;
   disk?: RetryQueueDiskCoverage;
   memory: RetryQueueRawMemoryCoverage;
+  foreign?: RetryQueueForeignEvidenceCoverage;
   removalFences?: RetryQueueRemovalFenceJournalCoverage;
 }
 
@@ -433,8 +531,12 @@ export interface RetryQueueRawEvidencePackage {
   coverage: {
     ownerScoped: boolean;
     bothSourcesRead: boolean;
+    /** All queue sources were fully enumerated/validated for the current owner. */
+    ownerComplete?: boolean;
     /** Optional for legacy v2 packages; new exports always include it. */
     memory?: RetryQueueRawMemoryCoverage;
+    /** Independent foreign-row counts; payload bytes are never included. */
+    foreign?: RetryQueueForeignEvidenceCoverage;
     /** Optional for legacy v2 packages; new exports always include it. */
     removalFences?: RetryQueueRemovalFenceJournalCoverage;
   };
@@ -764,7 +866,8 @@ export async function readRetryQueueRawEvidence(options: {
   ownerUserId: string;
   exportedAt?: string;
   reason?: RetryQueueRawInspectReason;
-  readMemorySnapshot?: () => RetryQueueMemorySnapshot | Promise<RetryQueueMemorySnapshot>;
+  readMemorySnapshot?: () => RetryQueueMemorySnapshot | RetryQueueMemorySnapshotReadResult
+    | Promise<RetryQueueMemorySnapshot | RetryQueueMemorySnapshotReadResult>;
 }): Promise<RetryQueueRawEvidencePackage> {
   const ownerUserId = options.ownerUserId.trim();
   if (!ownerUserId) {
@@ -778,16 +881,35 @@ export async function readRetryQueueRawEvidence(options: {
     readIndexedDbSource(ownerUserId),
     readLocalStorageSource(ownerUserId),
   ]);
-  const memorySnapshot = await resolveRetryQueueMemorySnapshot(options.readMemorySnapshot);
+  const memoryRead = await resolveRetryQueueMemorySnapshot(options.readMemorySnapshot);
   const diskOwnerQueueIds = indexedDbOwnerIds !== null && localStorageOwnerIds !== null
     ? new Set([...indexedDbOwnerIds, ...localStorageOwnerIds])
     : null;
-  const memory = await buildRetryQueueMemoryEvidence({
+  let memory = await buildRetryQueueMemoryEvidence({
     ownerUserId,
-    snapshot: memorySnapshot,
+    snapshot: memoryRead.snapshot,
+    ...(memoryRead.provider ? { provider: memoryRead.provider } : {}),
     diskOwnerQueueIds,
   });
+  const memoryObservation = memoryRead.observation;
+  if (memoryObservation) {
+    const observationCurrent = memoryObservation.isCurrent();
+    const currentProvider = observationCurrent
+      ? memoryRead.provider
+      : memoryObservation.currentProvider();
+    memoryObservation.cancel();
+    if (!observationCurrent) {
+      memory = await buildRetryQueueMemoryEvidence({
+        ownerUserId,
+        snapshot: { status: 'unknown' },
+        ...(currentProvider ? { provider: currentProvider } : {}),
+        diskOwnerQueueIds,
+      });
+    }
+  }
   const removalFenceJournal = readRetryQueueRemovalFenceJournal(ownerUserId);
+  const memoryProvider = memory.source.provider;
+  const memoryExpected = memoryProvider?.status !== 'not-instantiated';
   return {
     schemaVersion: 2,
     exportKind: 'retry-queue-raw-evidence',
@@ -802,7 +924,20 @@ export async function readRetryQueueRawEvidence(options: {
     coverage: {
       ownerScoped: isOwnerScoped(indexedDB) && isOwnerScoped(localStorageEvidence),
       bothSourcesRead: indexedDB.readStatus === 'parsed' && localStorageEvidence.readStatus === 'parsed',
+      ownerComplete: indexedDB.ownerComplete === true
+        && localStorageEvidence.ownerComplete === true
+        && memory.coverage.ownerComplete === true
+        && removalFenceJournal.coverage.complete,
       memory: memory.coverage,
+      foreign: buildRetryQueueForeignEvidenceCoverage({
+        memoryItemCount: memory.source.foreignItemCount,
+        indexedDBItemCount: indexedDB.foreignItemCount,
+        localStorageItemCount: localStorageEvidence.foreignItemCount,
+        memoryExpected,
+        memoryKnown: memory.source.ownerComplete === true,
+        indexedDBKnown: indexedDB.ownerComplete === true,
+        localStorageKnown: localStorageEvidence.ownerComplete === true,
+      }),
       removalFences: removalFenceJournal.coverage,
     },
   };
@@ -874,6 +1009,7 @@ async function readLocalStorageSource(ownerUserId: string): Promise<RetryQueueRa
 export interface RetryQueueMemoryEvidenceBuildOptions {
   ownerUserId: string;
   snapshot: RetryQueueMemorySnapshot | undefined;
+  provider?: RetryQueueMemoryProviderEvidence;
   diskOwnerQueueIds?: ReadonlySet<string> | null;
 }
 
@@ -895,6 +1031,7 @@ export async function buildRetryQueueMemoryEvidence(
     return unavailableMemoryEvidence(
       ownerUserId,
       snapshot?.status ?? 'unavailable',
+      options.provider,
     );
   }
   const snapshotUnknown = snapshot.status === 'unknown';
@@ -916,6 +1053,8 @@ export async function buildRetryQueueMemoryEvidence(
           readStatus: 'unknown',
           ownerStatus: 'mixed',
           ownerUserId,
+          ownerComplete: false,
+          ...(options.provider ? { provider: options.provider } : {}),
           restorable: false,
           selection: 'none',
           independentSource: true,
@@ -935,6 +1074,8 @@ export async function buildRetryQueueMemoryEvidence(
           status: 'unknown',
           ownerScoped: false,
           complete: false,
+          ownerComplete: false,
+          ...(options.provider ? { provider: options.provider } : {}),
           restorable: false,
           mergedIntoRestorableQueue: false,
           itemCount,
@@ -948,7 +1089,7 @@ export async function buildRetryQueueMemoryEvidence(
         ownerRows: [],
       };
     }
-    return unavailableMemoryEvidence(ownerUserId, 'unknown');
+    return unavailableMemoryEvidence(ownerUserId, 'unknown', options.provider);
   }
 
   const rows = Array.isArray(snapshotItems) ? snapshotItems : [];
@@ -956,25 +1097,34 @@ export async function buildRetryQueueMemoryEvidence(
     && rows.length === 0
     && snapshotForeignItemCount === 0
     && snapshotUnknownOwnerItemCount === 0) {
-    return unavailableMemoryEvidence(ownerUserId, 'unknown');
+    return unavailableMemoryEvidence(ownerUserId, 'unknown', options.provider);
   }
   const ownerRows: Record<string, unknown>[] = [];
   let foreignItemCount = snapshotForeignItemCount;
   let unknownOwnerItemCount = snapshotUnknownOwnerItemCount;
+  let itemsContainNonOwnerRow = false;
   for (const row of rows) {
     if (!isRecord(row)) {
+      itemsContainNonOwnerRow = true;
       unknownOwnerItemCount += 1;
       continue;
     }
     const ownerRead = readOwnEnumerableDataProperty(row, 'sourceUserId');
     if (!ownerRead.accessible || !ownerRead.present) {
+      itemsContainNonOwnerRow = true;
       unknownOwnerItemCount += 1;
       continue;
     }
     const ownerKind: RetryQueueRowOwnerKind = resolveRetryQueueRowOwner(ownerRead.value, ownerUserId);
     if (ownerKind === 'owner') ownerRows.push(row);
-    else if (ownerKind === 'foreign') foreignItemCount += 1;
-    else unknownOwnerItemCount += 1;
+    else {
+      itemsContainNonOwnerRow = true;
+      if (ownerKind === 'foreign') foreignItemCount += 1;
+      else unknownOwnerItemCount += 1;
+    }
+  }
+  if ((snapshot.status === 'ready' || snapshot.status === 'partial') && itemsContainNonOwnerRow) {
+    return unavailableMemoryEvidence(ownerUserId, 'unknown', options.provider);
   }
 
   const totalInputItemCount = rows.length + snapshotForeignItemCount + snapshotUnknownOwnerItemCount;
@@ -1035,6 +1185,18 @@ export async function buildRetryQueueMemoryEvidence(
         return count + (typeof id === 'string' && id.length > 0
           && diskOwnerQueueIds.has(id) ? 0 : 1);
       }, 0);
+  const ownerRowsStructurallyValid = ownerRows.every(row => hasSafeOwnerRowIdentity(row));
+  const partialHasVerifiedExclusion = !snapshotPartial
+    || foreignItemCount > 0
+    || unknownOwnerItemCount > 0;
+  const partialItemsContainOnlyOwnerRows = !snapshotPartial || ownerRows.length === rows.length;
+  const ownerComplete = (!options.provider || options.provider.status === 'active')
+    && !snapshotUnknown
+    && unknownOwnerItemCount === 0
+    && readStatus !== 'read-error'
+    && ownerRowsStructurallyValid
+    && partialHasVerifiedExclusion
+    && partialItemsContainOnlyOwnerRows;
   const ownerScoped = !snapshotUnknown
     && !snapshotPartial
     && readStatus === 'parsed'
@@ -1045,6 +1207,8 @@ export async function buildRetryQueueMemoryEvidence(
     readStatus,
     ownerStatus,
     ownerUserId,
+    ownerComplete,
+    ...(options.provider ? { provider: options.provider } : {}),
     restorable: false,
     selection: 'none',
     independentSource: true,
@@ -1053,6 +1217,7 @@ export async function buildRetryQueueMemoryEvidence(
     ownerItemCount: ownerRows.length,
     foreignItemCount,
     unknownOwnerItemCount,
+    unsupportedItemCount: readStatus === 'read-error' ? null : 0,
     byteLength,
     rawTextIncluded: false,
     rawJson,
@@ -1066,10 +1231,15 @@ export async function buildRetryQueueMemoryEvidence(
       status: readStatus,
       ownerScoped,
       complete: ownerScoped,
+      ownerComplete,
+      ...(options.provider ? { provider: options.provider } : {}),
       restorable: false,
       mergedIntoRestorableQueue: false,
       itemCount: source.itemCount,
       ownerItemCount: source.ownerItemCount,
+      foreignItemCount,
+      unknownOwnerItemCount,
+      unsupportedItemCount: source.unsupportedItemCount ?? null,
       memoryOnlyItemCount,
       conflictCount: null,
       unprovableItemCount: null,
@@ -1083,6 +1253,7 @@ export async function buildRetryQueueMemoryEvidence(
 function unavailableMemoryEvidence(
   ownerUserId: string,
   status: Exclude<RetryQueueMemoryReadStatus, 'parsed' | 'partial'>,
+  provider?: RetryQueueMemoryProviderEvidence,
 ): RetryQueueMemoryEvidenceBuildResult {
   const source: RetryQueueRawMemorySourceEvidence = {
     schemaVersion: 1,
@@ -1090,6 +1261,8 @@ function unavailableMemoryEvidence(
     readStatus: status,
     ownerStatus: 'unverified',
     ownerUserId,
+    ownerComplete: false,
+    ...(provider ? { provider } : {}),
     restorable: false,
     selection: 'none',
     independentSource: true,
@@ -1098,6 +1271,7 @@ function unavailableMemoryEvidence(
     ownerItemCount: null,
     foreignItemCount: null,
     unknownOwnerItemCount: null,
+    unsupportedItemCount: null,
     byteLength: null,
     rawTextIncluded: false,
     rawJson: null,
@@ -1111,10 +1285,15 @@ function unavailableMemoryEvidence(
       status,
       ownerScoped: false,
       complete: false,
+      ownerComplete: false,
+      ...(provider ? { provider } : {}),
       restorable: false,
       mergedIntoRestorableQueue: false,
       itemCount: null,
       ownerItemCount: null,
+      foreignItemCount: null,
+      unknownOwnerItemCount: null,
+      unsupportedItemCount: null,
       memoryOnlyItemCount: null,
       conflictCount: null,
       unprovableItemCount: null,
@@ -1126,14 +1305,168 @@ function unavailableMemoryEvidence(
 }
 
 async function resolveRetryQueueMemorySnapshot(
-  provider: (() => RetryQueueMemorySnapshot | Promise<RetryQueueMemorySnapshot>) | undefined,
-): Promise<RetryQueueMemorySnapshot> {
-  if (!provider) return { status: 'unavailable' };
+  reader: (() => RetryQueueMemorySnapshot | RetryQueueMemorySnapshotReadResult
+    | Promise<RetryQueueMemorySnapshot | RetryQueueMemorySnapshotReadResult>) | undefined,
+): Promise<{
+  snapshot: RetryQueueMemorySnapshot;
+  provider?: RetryQueueMemoryProviderEvidence;
+  observation?: RetryQueueMemoryProviderObservation;
+}> {
+  if (!reader) return { snapshot: { status: 'unavailable' } };
   try {
-    return normalizeRetryQueueMemorySnapshot(await provider());
+    const value: unknown = await reader();
+    if (isRecord(value)) {
+      const providerRead = readOwnEnumerableDataProperty(value, 'provider');
+      const snapshotRead = readOwnEnumerableDataProperty(value, 'snapshot');
+      if (providerRead.present || snapshotRead.present) {
+        const provider = providerRead.present
+          ? normalizeRetryQueueMemoryProviderEvidence(providerRead.value)
+          : null;
+        const snapshot = snapshotRead.present
+          ? normalizeRetryQueueMemorySnapshot(snapshotRead.value)
+          : { status: 'unknown' as const };
+        if (!provider) return { snapshot: { status: 'unknown' } };
+        const observationRead = readOwnEnumerableDataProperty(value, 'observation');
+        if (observationRead.present) {
+          const observation = normalizeRetryQueueMemoryProviderObservation(observationRead.value, provider);
+          if (!observation) return { snapshot: { status: 'unknown' }, provider };
+          return { snapshot, provider, observation };
+        }
+        return { snapshot, provider };
+      }
+    }
+    return { snapshot: normalizeRetryQueueMemorySnapshot(value) };
   } catch {
-    return { status: 'read-error' };
+    return { snapshot: { status: 'read-error' } };
   }
+}
+
+export function normalizeRetryQueueMemoryProviderEvidence(
+  value: unknown,
+): RetryQueueMemoryProviderEvidence | null {
+  if (!isRecord(value)) return null;
+  const read = (key: string) => readOwnEnumerableDataProperty(value, key);
+  const schemaVersion = read('schemaVersion');
+  const status = read('status');
+  const scopeId = read('scopeId');
+  const scopeKind = read('scopeKind');
+  const scopeGeneration = read('scopeGeneration');
+  const registrationEpoch = read('registrationEpoch');
+  const registrationCount = read('registrationCount');
+  const activeProviderCount = read('activeProviderCount');
+  const requestedScopeProviderCount = read('requestedScopeProviderCount');
+  if (!schemaVersion.present || schemaVersion.value !== 1
+    || !status.present || typeof status.value !== 'string'
+    || !['active', 'not-instantiated', 'destroyed', 'scope-mismatch', 'ambiguous'].includes(status.value)
+    || !scopeId.present || typeof scopeId.value !== 'string' || scopeId.value.trim().length === 0
+    || !scopeKind.present || (scopeKind.value !== 'environment' && scopeKind.value !== 'injector')
+    || !scopeGeneration.present || !isNonNegativeSafeInteger(scopeGeneration.value)
+    || !registrationEpoch.present
+    || !(registrationEpoch.value === null
+      || (isNonNegativeSafeInteger(registrationEpoch.value) && registrationEpoch.value >= 1))
+    || !registrationCount.present || !isNonNegativeSafeInteger(registrationCount.value)
+    || !activeProviderCount.present || !isNonNegativeSafeInteger(activeProviderCount.value)
+    || !requestedScopeProviderCount.present
+    || !isNonNegativeSafeInteger(requestedScopeProviderCount.value)) return null;
+  if (activeProviderCount.value > registrationCount.value
+    || requestedScopeProviderCount.value > activeProviderCount.value) return null;
+  const isActive = status.value === 'active';
+  if (isActive && (scopeGeneration.value < 1
+    || registrationEpoch.value === null
+    || registrationCount.value < registrationEpoch.value
+    || registrationCount.value < 1
+    || activeProviderCount.value < 1
+    || requestedScopeProviderCount.value !== 1)) return null;
+  if (!isActive && registrationEpoch.value !== null) return null;
+  if (status.value === 'not-instantiated'
+    && (activeProviderCount.value !== 0 || requestedScopeProviderCount.value !== 0)) return null;
+  if (status.value === 'destroyed'
+    && (scopeGeneration.value < 1
+      || registrationCount.value < 1
+      || requestedScopeProviderCount.value !== 0)) return null;
+  if (status.value === 'scope-mismatch'
+    && (activeProviderCount.value < 1 || requestedScopeProviderCount.value !== 0)) return null;
+  if (status.value === 'ambiguous'
+    && (scopeGeneration.value < 1
+      || registrationCount.value < 1
+      || requestedScopeProviderCount.value < 1
+      || activeProviderCount.value < requestedScopeProviderCount.value)) return null;
+  return {
+    schemaVersion: 1,
+    status: status.value as RetryQueueMemoryProviderStatus,
+    scopeId: scopeId.value,
+    scopeKind: scopeKind.value,
+    scopeGeneration: scopeGeneration.value,
+    registrationEpoch: registrationEpoch.value as number | null,
+    registrationCount: registrationCount.value,
+    activeProviderCount: activeProviderCount.value,
+    requestedScopeProviderCount: requestedScopeProviderCount.value,
+  };
+}
+
+export function sameRetryQueueMemoryProviderIdentity(
+  left: RetryQueueMemoryProviderEvidence,
+  right: RetryQueueMemoryProviderEvidence,
+): boolean {
+  return left.scopeId === right.scopeId
+    && left.scopeKind === right.scopeKind
+    && left.scopeGeneration === right.scopeGeneration
+    && left.registrationEpoch === right.registrationEpoch;
+}
+
+export function normalizeRetryQueueMemoryProviderObservation(
+  value: unknown,
+  expectedProvider?: RetryQueueMemoryProviderEvidence,
+): RetryQueueMemoryProviderObservation | null {
+  if (!isRecord(value)) return null;
+  const providerRead = readOwnEnumerableDataProperty(value, 'provider');
+  const provider = providerRead.present
+    ? normalizeRetryQueueMemoryProviderEvidence(providerRead.value)
+    : null;
+  if (!provider || (expectedProvider && !sameRetryQueueMemoryProviderIdentity(provider, expectedProvider))) {
+    return null;
+  }
+  const isCurrentRead = readOwnEnumerableDataProperty(value, 'isCurrent');
+  const currentProviderRead = readOwnEnumerableDataProperty(value, 'currentProvider');
+  const cancelRead = readOwnEnumerableDataProperty(value, 'cancel');
+  if (!isCurrentRead.present || typeof isCurrentRead.value !== 'function'
+    || !currentProviderRead.present || typeof currentProviderRead.value !== 'function'
+    || !cancelRead.present || typeof cancelRead.value !== 'function') return null;
+  const isCurrent = isCurrentRead.value as () => unknown;
+  const currentProvider = currentProviderRead.value as () => unknown;
+  const cancel = cancelRead.value as () => unknown;
+  let canceled = false;
+  return {
+    provider,
+    isCurrent: () => {
+      if (canceled) return false;
+      try {
+        return isCurrent.call(value) === true;
+      } catch {
+        return false;
+      }
+    },
+    currentProvider: () => {
+      try {
+        return normalizeRetryQueueMemoryProviderEvidence(currentProvider.call(value)) ?? provider;
+      } catch {
+        return provider;
+      }
+    },
+    cancel: () => {
+      if (canceled) return;
+      canceled = true;
+      try {
+        cancel.call(value);
+      } catch {
+        // Cancellation is a boundary signal; a throwing observer still stays canceled.
+      }
+    },
+  };
+}
+
+function isNonNegativeSafeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
 /** Runtime boundary for memory snapshots: malformed shapes fail closed as unknown. */
@@ -1701,6 +2034,7 @@ function classifySource(
   let foreignItemCount = 0;
   let unknownOwnerItemCount = 0;
   let unsupportedItemCount = 0;
+  let ownerRowsStructurallyValid = true;
   const shapeAccumulator = createUnsupportedShapeAccumulator();
   const normalizedOptionalUndefinedPaths = new Set<string>();
   for (const row of rows) {
@@ -1724,6 +2058,7 @@ function classifySource(
         addUnsupportedShape(shapeAccumulator, scan.shape);
         continue;
       }
+      if (!hasSafeOwnerRowIdentity(row)) ownerRowsStructurallyValid = false;
       ownerItems.push(structuredClone(row));
       continue;
     }
@@ -1741,6 +2076,9 @@ function classifySource(
     source,
     readStatus: ownerStatus === 'mixed' || unsupportedItemCount > 0 ? 'partial' : 'parsed',
     ownerStatus,
+    ownerComplete: unknownOwnerItemCount === 0
+      && unsupportedItemCount === 0
+      && ownerRowsStructurallyValid,
     items: ownerItems,
     itemCount: rows.length,
     ownerItemCount: ownerItems.length,
@@ -1761,6 +2099,7 @@ function emptySource(
     source,
     readStatus,
     ownerStatus: 'unverified',
+    ownerComplete: readStatus === 'missing' || readStatus === 'parsed',
     items: [],
     itemCount: 0,
     ownerItemCount: 0,
@@ -1770,6 +2109,75 @@ function emptySource(
     rawTextIncluded: false,
     unsupportedShape: emptyUnsupportedShape(),
     normalizedOptionalUndefinedPaths: [],
+  };
+}
+
+function hasSafeOwnerRowIdentity(row: Record<string, unknown>): boolean {
+  const ownValue = (key: string): { present: boolean; value: unknown } => {
+    const read = readOwnEnumerableDataProperty(row, key);
+    return { present: read.accessible && read.present, value: read.accessible && read.present ? read.value : undefined };
+  };
+  for (const key of ['id', 'operationId', 'sourceUserId', 'type', 'operation']) {
+    const field = ownValue(key);
+    if (!field.present || typeof field.value !== 'string' || field.value.length === 0) return false;
+  }
+  const data = ownValue('data');
+  if (!data.present || !isRecord(data.value)) return false;
+  const dataId = readOwnEnumerableDataProperty(data.value, 'id');
+  if (!dataId.accessible || !dataId.present || typeof dataId.value !== 'string' || dataId.value.length === 0) {
+    return false;
+  }
+  const retryCount = ownValue('retryCount');
+  if (!retryCount.present || !Number.isInteger(retryCount.value) || (retryCount.value as number) < 0) return false;
+  const createdAt = ownValue('createdAt');
+  return createdAt.present && typeof createdAt.value === 'number' && Number.isFinite(createdAt.value);
+}
+
+export function countRetryQueueForeignRows(rows: unknown[], ownerUserId: string): number {
+  let foreignItemCount = 0;
+  for (const row of rows) {
+    if (!isRecord(row)) continue;
+    const ownerRead = readOwnEnumerableDataProperty(row, 'sourceUserId');
+    if (!ownerRead.accessible || !ownerRead.present) continue;
+    if (resolveRetryQueueRowOwner(ownerRead.value, ownerUserId) === 'foreign') foreignItemCount += 1;
+  }
+  return foreignItemCount;
+}
+
+export function buildRetryQueueForeignEvidenceCoverage(input: {
+  memoryItemCount?: number | null;
+  indexedDBItemCount?: number | null;
+  localStorageItemCount?: number | null;
+  memoryExpected?: boolean;
+  memoryKnown?: boolean;
+  indexedDBKnown?: boolean;
+  localStorageKnown?: boolean;
+}): RetryQueueForeignEvidenceCoverage {
+  const memoryItemCount = input.memoryItemCount ?? null;
+  const indexedDBItemCount = input.indexedDBItemCount ?? null;
+  const localStorageItemCount = input.localStorageItemCount ?? null;
+  const memoryExpected = input.memoryExpected !== false;
+  const memoryKnown = input.memoryKnown !== false;
+  const indexedDBKnown = input.indexedDBKnown !== false;
+  const localStorageKnown = input.localStorageKnown !== false;
+  const relevant = [
+    { count: indexedDBItemCount, known: indexedDBKnown },
+    { count: localStorageItemCount, known: localStorageKnown },
+    ...(memoryExpected ? [{ count: memoryItemCount, known: memoryKnown }] : []),
+  ];
+  const allKnown = relevant.every(({ count, known }) => known && count !== null);
+  const consistent = allKnown && relevant.length > 0
+    ? new Set(relevant.map(({ count }) => count)).size === 1
+    : null;
+  const anyKnownForeign = relevant.some(({ count, known }) => known && count !== null && count > 0);
+  return {
+    status: anyKnownForeign ? 'present' : (allKnown ? 'none' : 'unverified'),
+    memoryItemCount,
+    indexedDBItemCount,
+    localStorageItemCount,
+    consistent,
+    excludedFromOwnerProjection: true,
+    payloadIncluded: false,
   };
 }
 

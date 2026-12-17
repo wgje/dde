@@ -43,6 +43,15 @@ describe('direct development preview registry', () => {
     expect(resolveDemoPreviewScenario('dashboard', 'conflicts-aligned-result')).toBeDefined();
   });
 
+  it('includes aligned queue-blocked before/result views in light and dark modes', () => {
+    const light = resolveDemoPreviewScenario('dashboard', 'conflicts-queue-blocked');
+    expect(light).toBeDefined();
+    expect(resolveDemoPreviewScenario('dashboard', 'conflicts-queue-blocked-dark')).toBeDefined();
+    expect(resolveDemoPreviewScenario('dashboard', 'conflicts-queue-blocked-result')).toBeDefined();
+    expect(resolveDemoPreviewScenario('dashboard', 'conflicts-queue-blocked-result-dark')).toBeDefined();
+    expect(light?.steps).not.toContain('显示具体待同步与重试项');
+    expect(light?.steps).toContain('查看处理依据');
+  });
   it('includes recovery decisions and desktop compact sidebar states', () => {
     for (const state of ['failures-focus', 'failures-focus-dark', 'failures-focus-result', 'failures-task-replay', 'failures-task-replay-dark', 'failures-task-replay-result']) {
       expect(resolveDemoPreviewScenario('dashboard', state)).toBeDefined();

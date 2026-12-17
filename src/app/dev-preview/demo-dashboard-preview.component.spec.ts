@@ -377,7 +377,11 @@ describe('DemoDashboardPreviewComponent', () => {
     try {
       const element = fixture.nativeElement as HTMLElement;
       expect(element.querySelector('.conflict-design')).toBeTruthy();
+      expect(element.querySelector('[data-testid="conflict-summary-line"]')?.textContent?.trim()).toBe('内容一致');
+      expect(element.querySelector('[data-testid="conflict-task-section-title"]')?.textContent?.trim()).toBe('内容一致');
       expect(element.querySelector('[data-testid="conflict-aligned-summary"]')).toBeTruthy();
+      expect(element.querySelector('[data-testid="conflict-aligned-pending-summary"]')).toBeNull();
+      expect(element.querySelector('[data-testid="conflict-whole-project-summary"]')).toBeNull();
       expect(element.querySelector('[data-testid="conflict-apply-selective"]')).toBeNull();
       const confirm = element.querySelector('[data-testid="conflict-confirm-aligned"]') as HTMLButtonElement;
       expect(confirm).toBeTruthy();
@@ -450,6 +454,10 @@ describe('DemoDashboardPreviewComponent', () => {
         expect(element.querySelector('[data-testid="conflict-footer-remote"]')).toBeTruthy();
         expect(element.querySelector('[data-testid="conflict-footer-merge"]')).toBeTruthy();
         expect(element.querySelector('[data-testid="conflict-field-evidence-historical"]')).toBeTruthy();
+        if (state === 'conflicts-connection-only') {
+          expect(element.querySelector('[data-testid="conflict-summary-line"]')?.textContent?.trim())
+            .toBe('连接有差异');
+        }
         if (state === 'conflicts-metadata-only') {
           (element.querySelector('[data-testid="conflict-footer-local"]') as HTMLButtonElement).click();
           await vi.waitFor(() => expect(resolve).toHaveBeenCalledOnce());
@@ -481,8 +489,18 @@ describe('DemoDashboardPreviewComponent', () => {
       expect(dashboard.pendingProjectActionCount(conflict)).toBe(1);
       expect(dashboard.hasPendingProjectRetry(conflict)).toBe(true);
       expect(dashboard.canConfirmAlignedResolution(conflict)).toBe(false);
+      expect(dashboard.canShowAlignedPendingSyncFooter(conflict)).toBe(true);
       expect(element.querySelector('[data-testid="conflict-aligned-summary"]')).toBeNull();
-      const blockers = element.querySelector('[data-testid="conflict-alignment-blockers"]')?.textContent ?? '';
+      expect(element.querySelector('[data-testid="conflict-whole-project-summary"]')).toBeNull();
+      expect(element.querySelector('[data-testid="conflict-summary-line"]')?.textContent?.trim()).toBe('内容一致');
+      expect(element.querySelector('[data-testid="conflict-task-section-title"]')?.textContent?.trim()).toBe('等待同步');
+      const pendingFooter = element.querySelector('[data-testid="conflict-aligned-pending-summary"]');
+      expect(pendingFooter).toBeTruthy();
+      expect(pendingFooter?.querySelectorAll('button')).toHaveLength(1);
+      expect(pendingFooter?.textContent).toContain('内容一致，等待同步完成');
+      const blockersElement = element.querySelector('[data-testid="conflict-alignment-blockers"]');
+      expect(blockersElement?.closest('[data-testid="conflict-processing-basis"]')).toBeTruthy();
+      const blockers = blockersElement?.textContent ?? '';
       const action = dashboard.pendingProjectActionItems(conflict)[0];
       const retry = dashboard.pendingProjectRetryItems(conflict)[0];
       expect(blockers).toContain(action.id);
@@ -490,15 +508,22 @@ describe('DemoDashboardPreviewComponent', () => {
       expect(blockers).toContain('项目快照等待同步确认');
       expect(blockers).toContain(retry.id);
       expect(blockers).toContain('项目写入结果未知');
-      const sync = element.querySelector('[data-testid="conflict-footer-sync"]') as HTMLButtonElement;
+      expect(pendingFooter?.textContent).not.toContain(action.id);
+      expect(pendingFooter?.textContent).not.toContain('项目写入结果未知');
+      expect(pendingFooter?.querySelector('[data-testid="conflict-footer-local"]')).toBeNull();
+      expect(pendingFooter?.querySelector('[data-testid="conflict-footer-remote"]')).toBeNull();
+      expect(pendingFooter?.querySelector('[data-testid="conflict-footer-merge"]')).toBeNull();
+      expect(element.querySelector('[data-testid="conflict-project-choices"]')).toBeNull();
+      const sync = pendingFooter?.querySelector('[data-testid="conflict-footer-sync"]') as HTMLButtonElement | null;
       expect(sync).toBeTruthy();
-      expect(sync.disabled).toBe(false);
+      expect(sync?.disabled).toBe(false);
 
-      sync.click();
+      sync!.click();
       await vi.waitFor(() => {
         fixture.detectChanges();
         expect(fixture.nativeElement.querySelector('[data-testid="conflict-aligned-summary"]')).toBeTruthy();
       });
+      expect(element.querySelector('[data-testid="conflict-aligned-pending-summary"]')).toBeNull();
       expect(fixture.componentInstance.memory.queueSize()).toBe(0);
       expect(fixture.componentInstance.memory.getItems()).toEqual([]);
       expect(fixture.componentInstance.memory.conflictCount()).toBe(1);
@@ -511,19 +536,44 @@ describe('DemoDashboardPreviewComponent', () => {
     }
   });
 
+  it('mounts the dark aligned-pending fixture with one compact retry footer and no automatic action', async () => {
+    const network = vi.spyOn(globalThis, 'fetch');
+    const storage = vi.spyOn(Storage.prototype, 'setItem');
+    const fixture = await render('conflicts-queue-blocked-dark');
+    try {
+      const element = fixture.nativeElement as HTMLElement;
+      expect(element.querySelector('.dashboard-preview')?.getAttribute('data-color-mode')).toBe('dark');
+      expect(fixture.componentInstance.memory.queueSize()).toBe(1);
+      expect(element.querySelector('[data-testid="conflict-summary-line"]')?.textContent?.trim()).toBe('内容一致');
+      expect(element.querySelector('[data-testid="conflict-task-section-title"]')?.textContent?.trim()).toBe('等待同步');
+      const footer = element.querySelector('[data-testid="conflict-aligned-pending-summary"]');
+      expect(footer).toBeTruthy();
+      expect(footer?.querySelectorAll('button')).toHaveLength(1);
+      expect(footer?.querySelector('[data-testid="conflict-footer-sync"]')).toBeTruthy();
+      expect(element.querySelector('[data-testid="conflict-whole-project-summary"]')).toBeNull();
+      expect(element.querySelector('[data-testid="conflict-alignment-blockers"]')).toBeTruthy();
+      expect(network).not.toHaveBeenCalled();
+      expect(storage).not.toHaveBeenCalled();
+    } finally {
+      fixture.destroy();
+      network.mockRestore();
+      storage.mockRestore();
+    }
+  });
   it('refreshes queue blockers through the retry queue subscription without reopening the dialog', async () => {
     const subscribe = vi.spyOn(DemoDashboardMemoryService.prototype, 'subscribeToPendingWriteStateChanges');
     const fixture = await render('conflicts-queue-blocked');
     try {
       const element = fixture.nativeElement as HTMLElement;
       expect(subscribe).toHaveBeenCalledOnce();
-      expect(element.querySelector('[data-testid="conflict-whole-project-summary"]')).toBeTruthy();
+      expect(element.querySelector('[data-testid="conflict-aligned-pending-summary"]')).toBeTruthy();
+      expect(element.querySelector('[data-testid="conflict-whole-project-summary"]')).toBeNull();
       expect(element.querySelector('[data-testid="conflict-aligned-summary"]')).toBeNull();
 
       await fixture.componentInstance.memory.processQueue();
       fixture.detectChanges();
 
-      expect(element.querySelector('[data-testid="conflict-whole-project-summary"]')).toBeNull();
+      expect(element.querySelector('[data-testid="conflict-aligned-pending-summary"]')).toBeNull();
       expect(element.querySelector('[data-testid="conflict-aligned-summary"]')).toBeTruthy();
     } finally {
       fixture.destroy();
@@ -535,6 +585,7 @@ describe('DemoDashboardPreviewComponent', () => {
     ['conflicts-metadata-only-result', '项目信息差异仍待选择'],
     ['conflicts-connection-only-result', '连接内容差异仍待选择'],
     ['conflicts-queue-blocked-result', '内存队列已清空'],
+    ['conflicts-queue-blocked-result-dark', '内存队列已清空'],
   ] as const)(
     'opens %s without executing a resolution or queue action',
     async (state, resultText) => {
@@ -549,8 +600,15 @@ describe('DemoDashboardPreviewComponent', () => {
         const element = fixture.nativeElement as HTMLElement;
         expect(fixture.componentInstance.memory.message()).toContain(resultText);
         expect(fixture.componentInstance.memory.conflictCount()).toBe(1);
-        if (state === 'conflicts-queue-blocked-result') {
+        if (state.endsWith('-dark')) {
+          expect(element.querySelector('.dashboard-preview')?.getAttribute('data-color-mode')).toBe('dark');
+        }
+        if (state.startsWith('conflicts-queue-blocked-result')) {
           expect(element.querySelector('[data-testid="conflict-aligned-summary"]')).toBeTruthy();
+          expect(element.querySelector('[data-testid="conflict-confirm-aligned"]')).toBeTruthy();
+          expect(element.querySelector('[data-testid="conflict-aligned-pending-summary"]')).toBeNull();
+          expect(element.querySelector('[data-testid="conflict-footer-sync"]')).toBeNull();
+          expect(element.querySelector('[data-testid="conflict-alignment-blockers"]')).toBeNull();
         } else {
           expect(element.querySelector('[data-testid="conflict-whole-project-summary"]')).toBeTruthy();
         }
@@ -792,8 +850,14 @@ describe('DemoDashboardPreviewComponent', () => {
     expect(conflict.remoteTasks).toEqual([]);
     expect(conflict.autoReport).toBeUndefined();
     expect(dashboard.canApplySuggestedResolution(conflict)).toBe(false);
+    expect(dashboard.conflictContentAligned()).toBe(false);
+    expect(fixture.nativeElement.querySelector('[data-testid="conflict-summary-line"]')?.textContent?.trim())
+      .toBe('等待云端核对');
+    expect(fixture.nativeElement.querySelector('[data-testid="conflict-task-section-title"]')?.textContent?.trim())
+      .toBe('等待云端核对');
     expect(fixture.nativeElement.querySelector('[data-testid="conflict-needs-fresh-remote"]')).toBeTruthy();
     expect(fixture.nativeElement.textContent).not.toContain('应用系统建议');
+    expect(fixture.nativeElement.textContent).not.toContain('本地与云端内容一致');
   });
 
   it('opens the resolved result without performing a resolution action', async () => {

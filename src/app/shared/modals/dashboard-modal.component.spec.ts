@@ -968,7 +968,82 @@ describe('DashboardModalComponent conflict resolution', () => {
     expect(blockers.join(' ')).toContain('retry-project-1');
     expect(blockers.join(' ')).toContain(projectId);
     expect(blockers.join(' ')).toContain('项目写入结果未知');
-    expect(component.canShowWholeProjectFooter(conflict)).toBe(true);
+    expect(component.conflictContentAligned()).toBe(true);
+    expect(component.conflictHeaderState()).toBe('aligned');
+    expect(component.conflictTaskSectionTitle(conflict)).toBe('等待同步');
+    expect(component.canShowAlignedPendingSyncFooter(conflict)).toBe(true);
+    expect(component.canShowWholeProjectFooter(conflict)).toBe(false);
+  });
+
+  it('真实模板在一致待同步时只显示 retryAll 页脚，并把阻塞证据收进处理依据', async () => {
+    const base = createConflictRecord(true);
+    const projectId = 'proj-aligned-pending-template';
+    const task = createTask('task-aligned-pending', '同一任务', base.conflictedAt);
+    const localProject = { ...base.localProject, id: projectId, name: 'Aligned', description: '', tasks: [task] };
+    const remoteProject = { ...base.remoteProject!, id: projectId, name: 'Aligned', description: '', tasks: [task] };
+    conflictStorageMock.getAllConflicts.mockResolvedValue([{
+      ...base, projectId, localProject, remoteProject, remoteSnapshotFresh: true,
+    }]);
+    projectStoreMock.getProject.mockReturnValue(localProject);
+    projectStateMock.getProjectWithCurrentData.mockReturnValue(localProject);
+    actionQueueMock.getPendingActionsForProject.mockReturnValue([{
+      id: 'action-pending-template',
+      entityType: 'project',
+      entityId: projectId,
+      type: 'update',
+      syncState: 'pending_sync',
+      lastError: '项目快照等待同步确认',
+    }]);
+    retryQueueMock.getItems.mockReturnValue([{
+      id: 'retry-project-template',
+      type: 'project',
+      operation: 'upsert',
+      data: localProject,
+      projectId,
+      retryCount: 2,
+      createdAt: Date.now(),
+      sourceUserId: 'user-1',
+      operationId: 'operation-retry-template',
+      lastFailure: {
+        errorType: 'timeout',
+        message: '项目写入结果未知',
+        recordedAt: Date.now(),
+        remoteOutcome: 'unknown',
+      },
+    }]);
+    retryQueueMock.hasProjectRetryForOwner.mockReturnValue(true);
+
+    TestBed.configureTestingModule({
+      imports: [DashboardModalComponent],
+      providers: conflictModalProviders(),
+    });
+    const fixture = TestBed.createComponent(DashboardModalComponent);
+    try {
+      fixture.detectChanges();
+      await fixture.whenStable();
+      fixture.detectChanges();
+      const element = fixture.nativeElement as HTMLElement;
+      expect(element.querySelector('[data-testid="conflict-summary-line"]')?.textContent?.trim()).toBe('内容一致');
+      expect(element.querySelector('[data-testid="conflict-task-section-title"]')?.textContent?.trim()).toBe('等待同步');
+      const footer = element.querySelector('[data-testid="conflict-aligned-pending-summary"]');
+      expect(footer).toBeTruthy();
+      expect(element.querySelector('[data-testid="conflict-aligned-summary"]')).toBeNull();
+      expect(element.querySelector('[data-testid="conflict-whole-project-summary"]')).toBeNull();
+      expect(footer?.querySelector('[data-testid="conflict-footer-sync"]')).toBeTruthy();
+      expect(footer?.querySelector('[data-testid="conflict-footer-local"]')).toBeNull();
+      expect(footer?.querySelector('[data-testid="conflict-footer-remote"]')).toBeNull();
+      expect(footer?.querySelector('[data-testid="conflict-footer-merge"]')).toBeNull();
+      expect(element.querySelector('[data-testid="conflict-project-choices"]')).toBeNull();
+      const blockers = element.querySelector('[data-testid="conflict-alignment-blockers"]');
+      expect(blockers?.closest('[data-testid="conflict-processing-basis"]')).toBeTruthy();
+      expect(blockers?.textContent).toContain('action-pending-template');
+      expect(blockers?.textContent).toContain('项目快照等待同步确认');
+      expect(blockers?.textContent).toContain('retry-project-template');
+      expect(blockers?.textContent).toContain('项目写入结果未知');
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
   });
 
   it('真实模板展示当前项目差异、历史字段证据与整项目操作，不渲染 0/0 页脚', async () => {

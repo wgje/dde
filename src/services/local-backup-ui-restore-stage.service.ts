@@ -42,6 +42,7 @@ import { readConflictRestoreSnapshot } from './data-safety-conflict-restore.help
 import { BackupDataSafetyMetadataRestoreService } from './backup-data-safety-metadata-restore.service';
 import { buildDataSafetyMetadataRestorePlan } from './import-backup-data-safety-metadata.helpers';
 import { decodeRetryQueueRemovalFenceJournalForRestore } from './retry-queue-raw-evidence';
+import { validateRetryQueueRestoreCoverage } from './retry-queue-restore-coverage.helpers';
 import type {
   LocalBackupUiRestoreFinalOutcome,
   LocalBackupUiRestoreStageOperationContext,
@@ -218,6 +219,7 @@ export class LocalBackupUiRestoreStageService {
   private readonly plannedWitnesses = new Map<string, LocalBackupUiRestoreAuthorityWitness>();
 
   createOperations(input: LocalBackupUiRestoreStageInput): LocalBackupUiRestoreStageOperations {
+    validateRetryQueueRestoreCoverage(input.backup, input.ownerUserId);
     input = { ...input, backup: structuredClone(input.backup) };
     preflightAttachmentUploadOutboxFromBackup(input.backup, input.ownerUserId);
     preflightLegacyRetryReviewFromBackup(input.backup, input.ownerUserId);

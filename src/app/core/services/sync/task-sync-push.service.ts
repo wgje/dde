@@ -227,6 +227,7 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
     if (preflightOutcome !== 'replay') return { outcome: 'deferred', reason: 'remote-outcome-unknown' };
 
     const requestVersion = captureSyncResponseVersion(fence.durableTask);
+    const requestTaskSnapshot = structuredClone(fence.durableTask);
     try {
       const result = await this.syncRpcClient!.upsertTask({
         operationId: fence.actionOperationId,
@@ -237,6 +238,38 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
         abortSignal: fence.leaseSignal,
         isCurrent: fence.isCurrent,
       });
+      if (this.hasExactTaskReplayReceipt(result, fence)
+        && this.isStaleTaskPayloadRejection(result)) {
+        this.beginTaskRpcWriteAudit(request, fence.actionOperationId, result, requestVersion);
+        const reconciled = await this.reconcileStaleTaskPayloadNoop({
+          client: activeClient,
+          result,
+          task: fence.durableTask,
+          requestTaskSnapshot,
+          currentTask: this.taskStore?.getTask(fence.durableTask.id) ?? null,
+          projectId: fence.projectId,
+          requestVersion,
+          sourceUserId: fence.sourceUserId,
+          ownerUserId: fence.sourceUserId,
+          writeIntent: fence.writeIntent,
+          operationId: fence.actionOperationId,
+          auditRequest: request,
+          isStillCurrent: fence.isCurrent,
+        });
+        if (!fence.isCurrent()) return { outcome: 'stale' };
+        if (reconciled) {
+          this.recordTaskRpcWriteAudit(request);
+          this.logger.info('queue-only task replay reconciled verified stale_task_payload no-op', {
+            taskId: fence.durableTask.id,
+            projectId: fence.projectId,
+            operationId: fence.actionOperationId,
+            remoteUpdatedAt: result.remoteUpdatedAt,
+            reconciliationReason: 'stale_task_payload_remote_row_match',
+          });
+          return { outcome: 'applied' };
+        }
+        this.recordTaskRpcWriteAudit(request);
+      }
       const classified = this.classifyTaskReplayResult(result, fence);
       return classified ?? await this.settleTaskReplayAfterUncertainDispatch(activeClient, fence, result);
     } catch (error) {
@@ -735,6 +768,7 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
       return false;
     }
     const requestVersion = captureSyncResponseVersion(request.task);
+    const requestTaskSnapshot = structuredClone(request.task);
     const result = await this.syncRpcClient!.upsertTask({
       operationId,
       task: request.task,
@@ -756,6 +790,8 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
         request.writeIntent,
         operationId,
         request,
+        true,
+        requestTaskSnapshot,
       );
       if (!pushed) {
         this.recordTaskRpcWriteAudit(request);

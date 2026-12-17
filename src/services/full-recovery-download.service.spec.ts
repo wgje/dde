@@ -19,6 +19,8 @@ import {
   RETRY_QUEUE_FENCE_UNRESOLVED_CODE,
   RETRY_QUEUE_ITEM_INVALID_CODE,
   RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE,
+  RETRY_QUEUE_MEMORY_PROVIDER_NOT_INSTANTIATED_CODE,
+  RETRY_QUEUE_MEMORY_OWNER_COVERAGE_INCOMPLETE_CODE,
   RETRY_QUEUE_ROW_FATAL_CODE,
   createRetryQueueRawInspectError,
   readRetryQueueRawEvidence,
@@ -306,6 +308,29 @@ describe('FullRecoveryDownloadService', () => {
       ownerUserId: 'user-1',
       reason: 'retry-queue-memory-evidence-unavailable',
     });
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      RETRY_QUEUE_MEMORY_PROVIDER_NOT_INSTANTIATED_CODE,
+      'retry-queue-memory-provider-not-instantiated',
+    ],
+    [
+      RETRY_QUEUE_MEMORY_OWNER_COVERAGE_INCOMPLETE_CODE,
+      'retry-queue-owner-coverage-incomplete',
+    ],
+  ] as const)('preserves the precise %s reason in the inspect-only fallback', async (code, reason) => {
+    backup.buildLocalBlob.mockRejectedValueOnce(createRetryQueueRawInspectError(code));
+
+    await expect(service.export()).rejects.toMatchObject({ code, reason });
+    rawEvidenceRead.mockResolvedValueOnce(rawEvidenceFixture());
+    await service.exportRawEvidence();
+
+    expect(backup.readRetryQueueRawEvidenceForFailure).toHaveBeenCalledWith(
+      { ownerUserId: 'user-1', authFence: fence },
+      reason,
+    );
     expect(toast.success).not.toHaveBeenCalled();
   });
 

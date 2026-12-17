@@ -934,6 +934,7 @@ describe('SyncCoordinatorService', () => {
     mockRetryQueueService: () => mockRetryQueueService,
     mockConflictStorageService: () => mockConflictStorageService,
     mockLoggerCategory: () => mockLoggerCategory,
+    sessionRuntimeReset: () => injector.get(SessionRuntimeResetRegistry),
     mockConflictService: () => mockConflictService,
     mockProjectSyncOperationsService: () => mockProjectSyncOperationsService,
     mockBlackBoxSyncService: () => mockBlackBoxSyncService,

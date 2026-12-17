@@ -91,6 +91,14 @@ interface PersistSnapshotContext {
   projects: Project[];
   project: Project | null;
   now: string;
+  hasUnpersistedChanges: boolean;
+  trackedChangeEvidenceReady: boolean;
+  trackedChangeFingerprint: string | null;
+}
+
+interface ProjectChangeEvidence {
+  ready: boolean;
+  fingerprint: string | null;
 }
 
 type ProjectSaveResult = Awaited<ReturnType<ProjectSaveFlightCoordinatorService['save']>>;
@@ -127,6 +135,10 @@ export class SyncCoordinatorPersistService {
   private persistActiveProjectPromise: Promise<void> | null = null;
   private activeReloadCheckpointBarrier: ActiveReloadCheckpointBarrier | null = null;
   private localChangeVersion = 0;
+  /** Per-owner/project mutation versions captured by markLocalChanges. */
+  private readonly pendingProjectChangeVersions = new Map<string, number>();
+  private readonly lastHandledProjectChangeVersions = new Map<string, number>();
+  private readonly lastHandledProjectChangeFingerprints = new Map<string, string>();
   /**
    * 上次全量离线快照写入时的 localChangeVersion（dirty-flag）。
    * 一次编辑爆发原本触发最多 3 次全量序列化 × localStorage+IDB 双写
@@ -138,8 +150,20 @@ export class SyncCoordinatorPersistService {
   private syncAttempts = 0;
   private syncConfirmed = 0;
 
+  constructor() {
+    inject(SessionRuntimeResetRegistry).register(
+      'SyncCoordinatorPersistService:project-change-tracking',
+      () => this.resetProjectChangeTrackingForSession(),
+    );
+  }
+
   markLocalChanges(updateType: 'content' | 'structure' | 'position' = 'structure'): void {
     this.localChangeVersion += 1;
+    const activeProjectId = this.projectState.activeProjectId() ?? this.projectState.activeProject()?.id ?? null;
+    if (activeProjectId) {
+      const key = this.projectChangeKey(activeProjectId, this.authService.currentUserId());
+      this.pendingProjectChangeVersions.set(key, this.localChangeVersion);
+    }
     this.persistState.update(state => ({
       ...state,
       hasPendingLocalChanges: true,
@@ -355,14 +379,25 @@ export class SyncCoordinatorPersistService {
 
   /** Durable owner queue + dead letters from the queue backup authority. */
   async readDurableQueueWitness(ownerUserId: string): Promise<{ actionQueue: string[] | null; deadLetters: string[] | null }> {
-    this.assertReloadCheckpointBarrier(ownerUserId, this.authService.captureAuthIdentityFence());
-    const [actions, deadLetters] = await Promise.all([
-      this.queueBackup.restoreQueue(ownerUserId),
-      this.queueBackup.restoreDeadLetters(ownerUserId),
-    ]);
+    const ownerFence = this.authService.captureAuthIdentityFence();
+    this.assertReloadCheckpointBarrier(ownerUserId, ownerFence);
+    const evidence = await this.queueBackup.readReloadWitness(ownerUserId);
+    const currentOwner = this.authService.currentUserId() ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
+    if (currentOwner !== ownerUserId
+      || this.authService.captureAuthIdentityFence() !== ownerFence) {
+      throw new Error('reload checkpoint owner changed during queue witness read');
+    }
+    this.assertReloadCheckpointBarrier(ownerUserId, ownerFence);
+    if (evidence.status !== 'verified') {
+      return { actionQueue: null, deadLetters: null };
+    }
     return {
-      actionQueue: actions === null ? null : actionFingerprints(actions),
-      deadLetters: deadLetters === null ? null : deadLetterFingerprints(deadLetters),
+      actionQueue: evidence.actionQueue.status === 'verified-present'
+        ? actionFingerprints(evidence.actionQueue.items)
+        : [],
+      deadLetters: evidence.deadLetters.status === 'verified-present'
+        ? deadLetterFingerprints(evidence.deadLetters.items)
+        : [],
     };
   }
 
@@ -697,11 +732,14 @@ export class SyncCoordinatorPersistService {
   }
 
   private async doPersistActiveProject(persistVersion: number): Promise<PersistOutcome> {
-    const snapshot = this.preparePersistSnapshot();
+    const userId = this.authService.currentUserId();
+    const snapshot = this.preparePersistSnapshot(userId);
     const project = snapshot.project;
     if (!project) return { remoteConfirmed: false };
+    if (!snapshot.hasUnpersistedChanges) {
+      return { remoteConfirmed: false, projectId: project.id };
+    }
 
-    const userId = this.authService.currentUserId();
     const localOnlyOutcome = this.resolveLocalPersistOutcome(project, snapshot.now, userId);
     if (localOnlyOutcome) return localOnlyOutcome;
     if (!userId) return { remoteConfirmed: false, projectId: project.id };
@@ -712,7 +750,25 @@ export class SyncCoordinatorPersistService {
       if (!this.isAuthContextCurrent(authContext, 'doPersistActiveProject:saveProjectSmart', project.id)) {
         return { remoteConfirmed: false, projectId: project.id };
       }
-      return await this.resolveRemotePersistResult(project, result, snapshot.now, persistVersion, authContext);
+      const outcome = await this.resolveRemotePersistResult(
+        project,
+        result,
+        snapshot.now,
+        persistVersion,
+        authContext,
+      );
+      if (this.didAcceptProjectPersistResult(result, project.id)) {
+        this.recordProjectPersistAccepted(
+          project.id,
+          userId,
+          persistVersion,
+          {
+            ready: snapshot.trackedChangeEvidenceReady,
+            fingerprint: snapshot.trackedChangeFingerprint,
+          },
+        );
+      }
+      return outcome;
     } catch (error) {
       if (error instanceof LocalBackupUiRestoreWriterPausedError) throw error;
       if (!this.isAuthContextCurrent(authContext, 'doPersistActiveProject:saveProjectSmart-error', project.id)) {
@@ -728,7 +784,101 @@ export class SyncCoordinatorPersistService {
     }
   }
 
-  private preparePersistSnapshot(): PersistSnapshotContext {
+  private evaluateProjectChanges(
+    projectId: string,
+    ownerUserId: string | null,
+  ): { hasUnpersistedChanges: boolean; trackedChangeEvidence: ProjectChangeEvidence } {
+    const key = this.projectChangeKey(projectId, ownerUserId);
+    const pendingVersion = this.pendingProjectChangeVersions.get(key) ?? 0;
+    const lastHandledVersion = this.lastHandledProjectChangeVersions.get(key) ?? 0;
+    const hasNewMarkedChange = pendingVersion > lastHandledVersion;
+    const trackedChangeEvidence = this.captureProjectChangeEvidence(projectId);
+    const hasRetainedQueueIntent = this.hasPendingAuthoritativeProjectWrites(projectId, ownerUserId);
+    const hasPriorTrackedBaseline = this.lastHandledProjectChangeFingerprints.has(key);
+    const hasNewTrackedChange = trackedChangeEvidence.ready
+      && trackedChangeEvidence.fingerprint !== null
+      && this.lastHandledProjectChangeFingerprints.get(key) !== trackedChangeEvidence.fingerprint
+      && (!hasRetainedQueueIntent || hasPriorTrackedBaseline);
+
+    return {
+      hasUnpersistedChanges: hasNewMarkedChange || hasNewTrackedChange,
+      trackedChangeEvidence,
+    };
+  }
+
+  private captureProjectChangeEvidence(projectId: string): ProjectChangeEvidence {
+    try {
+      const changes = this.changeTracker.getProjectChanges(projectId);
+      if (!changes?.hasChanges) {
+        return { ready: true, fingerprint: null };
+      }
+      return { ready: true, fingerprint: JSON.stringify(changes) };
+    } catch (error) {
+      this.logger.warn('读取项目 ChangeTracker 证据失败，保留本地状态但拒绝伪造云端变更', {
+        projectId,
+        error,
+      });
+      return { ready: false, fingerprint: null };
+    }
+  }
+
+  private hasPendingAuthoritativeProjectWrites(
+    projectId: string,
+    ownerUserId: string | null,
+  ): boolean {
+    const resolvedOwner = ownerUserId ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
+    const actionQueueState = typeof this.actionQueue.getProjectPendingWriteState === 'function'
+      ? this.actionQueue.getProjectPendingWriteState(projectId, resolvedOwner)
+      : (this.actionQueue.getPendingActionsForProject(projectId).length > 0 ? 'pending' : 'clear');
+    const retryQueueState = typeof this.retryQueue.getProjectPendingWriteState === 'function'
+      ? this.retryQueue.getProjectPendingWriteState(projectId, resolvedOwner)
+      : 'clear';
+    return actionQueueState !== 'clear' || retryQueueState !== 'clear';
+  }
+
+  private projectChangeKey(projectId: string, ownerUserId: string | null): string {
+    return `${ownerUserId ?? AUTH_CONFIG.LOCAL_MODE_USER_ID}:${projectId}`;
+  }
+
+  private resetProjectChangeTrackingForSession(): void {
+    this.pendingProjectChangeVersions.clear();
+    this.lastHandledProjectChangeVersions.clear();
+    this.lastHandledProjectChangeFingerprints.clear();
+  }
+
+  private didAcceptProjectPersistResult(result: ProjectSaveResult, projectId: string): boolean {
+    return result.success === true
+      || result.retryEnqueued?.includes(`project:${projectId}`) === true;
+  }
+
+  private recordProjectPersistAccepted(
+    projectId: string,
+    ownerUserId: string,
+    persistVersion: number,
+    trackedChangeEvidence: ProjectChangeEvidence,
+  ): void {
+    const key = this.projectChangeKey(projectId, ownerUserId);
+    const previousVersion = this.lastHandledProjectChangeVersions.get(key) ?? 0;
+    if (persistVersion > previousVersion) {
+      this.lastHandledProjectChangeVersions.set(key, persistVersion);
+    }
+    const pendingVersion = this.pendingProjectChangeVersions.get(key);
+    if (pendingVersion !== undefined && pendingVersion <= persistVersion) {
+      this.pendingProjectChangeVersions.delete(key);
+    }
+    if (!trackedChangeEvidence.ready) {
+      return;
+    }
+    if (trackedChangeEvidence.fingerprint === null) {
+      this.lastHandledProjectChangeFingerprints.delete(key);
+    } else {
+      this.lastHandledProjectChangeFingerprints.set(key, trackedChangeEvidence.fingerprint);
+    }
+  }
+
+  private preparePersistSnapshot(
+    ownerUserId: string | null,
+  ): PersistSnapshotContext {
     const activeProject = this.projectState.activeProject() ?? null;
     const activeProjectId = this.projectState.activeProjectId() ?? activeProject?.id ?? null;
     const projects = this.projectState.getProjectsWithCurrentData();
@@ -739,10 +889,16 @@ export class SyncCoordinatorPersistService {
 
     this.repairStaleActiveProjectSnapshot(activeProject, currentProject, projects);
 
+    const changeEvaluation = currentProject
+      ? this.evaluateProjectChanges(currentProject.id, ownerUserId)
+      : { hasUnpersistedChanges: false, trackedChangeEvidence: { ready: true, fingerprint: null } };
+    const hasUnpersistedChanges = changeEvaluation.hasUnpersistedChanges;
     const project = currentProject
-      ? { ...currentProject, updatedAt: now }
+      ? hasUnpersistedChanges
+        ? { ...currentProject, updatedAt: now }
+        : currentProject
       : null;
-    this.savePersistOfflineSnapshot(projects, project, now);
+    this.savePersistOfflineSnapshot(projects, project, now, hasUnpersistedChanges);
 
     return {
       activeProject,
@@ -750,6 +906,9 @@ export class SyncCoordinatorPersistService {
       projects,
       project,
       now,
+      hasUnpersistedChanges,
+      trackedChangeEvidenceReady: changeEvaluation.trackedChangeEvidence.ready,
+      trackedChangeFingerprint: changeEvaluation.trackedChangeEvidence.fingerprint,
     };
   }
 
@@ -786,7 +945,12 @@ export class SyncCoordinatorPersistService {
     this.lastSnapshotLocalChangeVersion = this.localChangeVersion;
   }
 
-  private savePersistOfflineSnapshot(projects: Project[], project: Project | null, now: string): void {
+  private savePersistOfflineSnapshot(
+    projects: Project[],
+    project: Project | null,
+    now: string,
+    touchProjectTimestamp: boolean,
+  ): void {
     // dirty-flag：1s 防抖本地快照已写过同版本内容时跳过这次全量重写——
     // 本次仅多一个 updatedAt 印章，崩溃丢失它无害（LWW 下次推送重建）；
     // 推送成功后仍有权威快照落盘
@@ -794,7 +958,11 @@ export class SyncCoordinatorPersistService {
       this.logger.debug('本地快照内容版本未变化，跳过持久化前的重复全量写入');
       return;
     }
-    this.projectData.saveOfflineSnapshot(applyPersistOfflineTimestamp(projects, project?.id ?? null, now));
+    this.projectData.saveOfflineSnapshot(
+      touchProjectTimestamp
+        ? applyPersistOfflineTimestamp(projects, project?.id ?? null, now)
+        : projects,
+    );
     this.recordOfflineSnapshotVersion();
   }
 
