@@ -50,7 +50,7 @@ export class ProjectSaveRuntimeService {
       return { result: this.circuitBlockedResult(context) };
     }
 
-    const client = await this.getSupabaseClient();
+    const client = await this.getSupabaseClient(context);
     if (!context.isSessionCurrent()) {
       return { result: await this.projectSaveSessionChangedResult(context) };
     }
@@ -62,7 +62,7 @@ export class ProjectSaveRuntimeService {
     return sessionResult ? { result: sessionResult } : { client };
   }
 
-  private async getSupabaseClient(): Promise<SupabaseClient | null> {
+  private async getSupabaseClient(context: ProjectSaveRuntimeContext): Promise<SupabaseClient | null> {
     if (!this.supabase.isConfigured) {
       const failure = classifySupabaseClientFailure(false);
       this.logger.warn('无法获取 Supabase 客户端', failure);
@@ -73,6 +73,9 @@ export class ProjectSaveRuntimeService {
       return await this.supabase.clientAsync();
     } catch (error) {
       const failure = classifySupabaseClientFailure(true, error);
+      if (!context.isSessionCurrent()) {
+        return null;
+      }
       this.logger.warn('无法获取 Supabase 客户端', {
         category: failure.category,
         message: failure.message

@@ -872,6 +872,11 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
       return this.markRemoteActionSuccess(action.id);
     }
 
+    if (result.deferred && failureTransferred) {
+      this.logProjectRetryQueueHandoff(payload, result, mutationContext.actionType);
+      return true;
+    }
+
     if (result.deferred) {
       return this.actionQueue.deferRetry(
         buildProjectSyncRetryErrorPure(result, mutationContext.actionType, payload.project.id),

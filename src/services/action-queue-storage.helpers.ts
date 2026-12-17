@@ -184,6 +184,16 @@ export function classifyQueueRetryError(error: string | QueueRetryError): QueueR
     return 'deferred';
   }
 
+  if (normalizedError.code === 'SYNC_PROJECT_WRITE_FAILED'
+    && normalizedError.details?.['reason'] === 'project-sync-failed'
+    && ['project:create', 'project:update'].includes(String(normalizedError.details?.['actionType']))
+    && typeof normalizedError.details?.['projectId'] === 'string'
+    && normalizedError.details['projectId'].length > 0
+    && normalizedError.details?.['deferred'] === true
+    && normalizedError.details?.['retryable'] === true) {
+    return 'deferred';
+  }
+
   if (
     isBrowserSuspensionErrorPure(normalizedError)
     || isPartialRetryHandoffErrorPure(normalizedError)
