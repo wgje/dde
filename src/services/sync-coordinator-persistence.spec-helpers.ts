@@ -44,6 +44,23 @@ export function registerSyncCoordinatorPersistenceSpecs(context: SyncCoordinator
   const createTestProject = context.createTestProject;
   const createTestTask = context.createTestTask;
   const createMockSyncState = context.createMockSyncState;
+  const createTrackedTaskChange = (
+    projectId: string,
+    task: Task,
+    fields: string[] = ['content'],
+  ) => ({
+    projectId,
+    tasksToCreate: [],
+    tasksToUpdate: [task],
+    taskIdsToDelete: [],
+    taskDeleteBaseUpdatedAtMap: {},
+    connectionsToCreate: [],
+    connectionsToUpdate: [],
+    connectionsToDelete: [],
+    hasChanges: true,
+    totalChanges: 1,
+    taskUpdateFieldsById: { [task.id]: fields },
+  });
 
   beforeEach(() => {
     service = context.service();
@@ -480,6 +497,360 @@ describe('持久化状态管理', () => {
       expect(mockSyncService.saveProjectSmart).toHaveBeenCalledTimes(2);
     });
 
+    it('FP1 保存期间到达未 mark 的 FP2 且 success:true 时不得清 tracker 并应排下一轮', async () => {
+      const project = createTestProject({
+        id: 'proj-fp1-fp2-success-race',
+        pendingSync: true,
+        updatedAt: '2026-12-17T18:00:00.000Z',
+      });
+      const fp1Task = createTestTask({ id: 'task-fp1-fp2', content: 'FP1 content' });
+      const fp2Task = createTestTask({ id: 'task-fp1-fp2', content: 'FP2 content' });
+      mockProjectStateService.activeProject.set(project);
+      mockProjectStateService.activeProjectId.set(project.id);
+      mockProjectStateService.projects.set([project]);
+      mockChangeTrackerService.hasProjectChanges.mockReturnValue(true);
+      mockChangeTrackerService.getProjectChanges.mockReturnValue(
+        createTrackedTaskChange(project.id, fp1Task),
+      );
+      mockActionQueueService.getPendingActionsForProject.mockReturnValue([]);
+      mockRetryQueueService.getProjectPendingWriteState.mockReturnValue('clear');
+      mockTabSyncService.notifyDataSynced.mockClear();
+      mockChangeTrackerService.clearProjectFieldLocks.mockClear();
+      mockChangeTrackerService.clearProjectChanges.mockClear();
+
+      let resolveSave!: (value: { success: boolean; newVersion: number }) => void;
+      mockSyncService.saveProjectSmart
+        .mockImplementationOnce(() => new Promise(resolve => {
+          resolveSave = resolve;
+        }))
+        .mockResolvedValue({ success: true, newVersion: 3 });
+
+      const firstFlush = service.flushPendingPersistToCloud('fp1-fp2-success', { force: true });
+      await vi.waitFor(() => expect(mockSyncService.saveProjectSmart).toHaveBeenCalledTimes(1));
+
+      mockChangeTrackerService.getProjectChanges.mockReturnValue(
+        createTrackedTaskChange(project.id, fp2Task),
+      );
+      resolveSave({ success: true, newVersion: 2 });
+      await firstFlush;
+
+      expect(mockChangeTrackerService.clearProjectFieldLocks).not.toHaveBeenCalled();
+      expect(mockChangeTrackerService.clearProjectChanges).not.toHaveBeenCalled();
+      expect(mockTabSyncService.notifyDataSynced).not.toHaveBeenCalled();
+      expect(mockProjectStateService.projects().find((item: Project) => item.id === project.id)?.pendingSync)
+        .toBe(true);
+
+      await vi.advanceTimersByTimeAsync(3000);
+      await vi.waitFor(() => expect(mockSyncService.saveProjectSmart).toHaveBeenCalledTimes(2));
+      await vi.waitFor(() => {
+        expect(mockChangeTrackerService.clearProjectChanges).toHaveBeenCalledTimes(1);
+      });
+      expect(mockProjectStateService.projects().find((item: Project) => item.id === project.id)?.pendingSync)
+        .toBe(false);
+    });
+
+    it('success:true 但当前 ChangeTracker 证据读取失败时不得清理 dirty 状态', async () => {
+      const project = createTestProject({
+        id: 'proj-tracker-read-unknown-on-success',
+        pendingSync: true,
+      });
+      const trackedTask = createTestTask({ id: 'task-unknown-success', content: 'FP1' });
+      mockProjectStateService.activeProject.set(project);
+      mockProjectStateService.activeProjectId.set(project.id);
+      mockProjectStateService.projects.set([project]);
+      mockChangeTrackerService.hasProjectChanges.mockReturnValue(true);
+      mockChangeTrackerService.getProjectChanges.mockReturnValueOnce(
+        createTrackedTaskChange(project.id, trackedTask),
+      );
+      mockActionQueueService.getPendingActionsForProject.mockReturnValue([]);
+      mockRetryQueueService.getProjectPendingWriteState.mockReturnValue('clear');
+      mockTabSyncService.notifyDataSynced.mockClear();
+      mockChangeTrackerService.clearProjectFieldLocks.mockClear();
+      mockChangeTrackerService.clearProjectChanges.mockClear();
+
+      let resolveSave!: (value: { success: boolean; newVersion: number }) => void;
+      mockSyncService.saveProjectSmart.mockImplementationOnce(() => new Promise(resolve => {
+        resolveSave = resolve;
+      }));
+
+      const firstFlush = service.flushPendingPersistToCloud('tracker-unknown-success', { force: true });
+      await vi.waitFor(() => expect(mockSyncService.saveProjectSmart).toHaveBeenCalledTimes(1));
+
+      mockChangeTrackerService.getProjectChanges.mockImplementation(() => {
+        throw new Error('ChangeTracker unavailable during settlement');
+      });
+      resolveSave({ success: true, newVersion: 2 });
+      await firstFlush;
+
+      expect(mockChangeTrackerService.clearProjectFieldLocks).not.toHaveBeenCalled();
+      expect(mockChangeTrackerService.clearProjectChanges).not.toHaveBeenCalled();
+      expect(mockTabSyncService.notifyDataSynced).not.toHaveBeenCalled();
+      expect(mockProjectStateService.projects().find((item: Project) => item.id === project.id)?.pendingSync)
+        .toBe(true);
+
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(mockSyncService.saveProjectSmart).toHaveBeenCalledTimes(1);
+      expect(mockChangeTrackerService.clearProjectChanges).not.toHaveBeenCalled();
+    });
+
+    it('marked FP1 成功后 tracker 持续不可读时 30s 内不得重复创建 cloud command', async () => {
+      const project = createTestProject({
+        id: 'proj-marked-fp1-unknown-no-spin',
+        pendingSync: false,
+      });
+      const trackedTask = createTestTask({ id: 'task-marked-fp1-unknown', content: 'FP1 marked' });
+      mockProjectStateService.activeProject.set(project);
+      mockProjectStateService.activeProjectId.set(project.id);
+      mockProjectStateService.projects.set([project]);
+      mockChangeTrackerService.hasProjectChanges.mockReturnValue(true);
+      mockChangeTrackerService.getProjectChanges.mockReturnValue(
+        createTrackedTaskChange(project.id, trackedTask),
+      );
+      mockChangeTrackerService.getCurrentChangeRevision.mockReturnValue(21);
+      mockActionQueueService.getPendingActionsForProject.mockReturnValue([]);
+      mockRetryQueueService.getProjectPendingWriteState.mockReturnValue('clear');
+      mockChangeTrackerService.clearProjectFieldLocks.mockClear();
+      mockChangeTrackerService.clearProjectChanges.mockClear();
+      mockSyncService.saveProjectSmart.mockReset();
+
+      let resolveSave!: (value: { success: boolean; newVersion: number }) => void;
+      mockSyncService.saveProjectSmart
+        .mockImplementationOnce(() => new Promise(resolve => {
+          resolveSave = resolve;
+        }))
+        .mockResolvedValue({ success: true, newVersion: 2 });
+
+      service.markLocalChanges('content');
+      const firstFlush = service.flushPendingPersistToCloud('marked-fp1-unknown', { force: true });
+      await vi.waitFor(() => expect(mockSyncService.saveProjectSmart).toHaveBeenCalledTimes(1));
+
+      mockChangeTrackerService.getProjectChanges.mockImplementation(() => {
+        throw new Error('ChangeTracker unavailable after success');
+      });
+      resolveSave({ success: true, newVersion: 2 });
+      await firstFlush;
+
+      expect(mockChangeTrackerService.clearProjectChanges).not.toHaveBeenCalled();
+      expect(mockProjectStateService.projects().find((item: Project) => item.id === project.id)?.pendingSync)
+        .toBe(true);
+
+      await vi.advanceTimersByTimeAsync(30000);
+      expect(mockSyncService.saveProjectSmart).toHaveBeenCalledTimes(1);
+
+      service.markLocalChanges('content');
+      service.schedulePersist();
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(mockSyncService.saveProjectSmart).toHaveBeenCalledTimes(1);
+      expect(service.hasPendingLocalChanges()).toBe(true);
+    });
+
+    it('marked FP1 成功后 tracker 恢复时无需新编辑即可自动本地结算', async () => {
+      const project = createTestProject({
+        id: 'proj-pending-settlement-auto-recover',
+        pendingSync: false,
+      });
+      const trackedTask = createTestTask({ id: 'task-pending-settlement-recover', content: 'FP1 settled' });
+      const trackedChanges = createTrackedTaskChange(project.id, trackedTask);
+      mockProjectStateService.activeProject.set(project);
+      mockProjectStateService.activeProjectId.set(project.id);
+      mockProjectStateService.projects.set([project]);
+      mockChangeTrackerService.hasProjectChanges.mockReturnValue(true);
+      mockChangeTrackerService.getProjectChanges.mockReturnValue(trackedChanges);
+      mockChangeTrackerService.getCurrentChangeRevision.mockReturnValue(31);
+      mockActionQueueService.getPendingActionsForProject.mockReturnValue([]);
+      mockRetryQueueService.getProjectPendingWriteState.mockReturnValue('clear');
+      mockChangeTrackerService.clearProjectFieldLocks.mockClear();
+      mockChangeTrackerService.clearProjectChanges.mockClear();
+      mockSyncService.saveProjectSmart.mockReset();
+
+      let resolveSave!: (value: { success: boolean; newVersion: number }) => void;
+      mockSyncService.saveProjectSmart.mockImplementationOnce(() => new Promise(resolve => {
+        resolveSave = resolve;
+      }));
+
+      service.markLocalChanges('content');
+      const firstFlush = service.flushPendingPersistToCloud('pending-settlement-recover', { force: true });
+      await vi.waitFor(() => expect(mockSyncService.saveProjectSmart).toHaveBeenCalledTimes(1));
+
+      mockChangeTrackerService.getProjectChanges.mockImplementation(() => {
+        throw new Error('temporary tracker outage');
+      });
+      resolveSave({ success: true, newVersion: 2 });
+      await firstFlush;
+
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(mockSyncService.saveProjectSmart).toHaveBeenCalledTimes(1);
+      expect(mockChangeTrackerService.clearProjectChanges).not.toHaveBeenCalled();
+
+      mockChangeTrackerService.getProjectChanges.mockReturnValue(trackedChanges);
+      await vi.advanceTimersByTimeAsync(3000);
+      await vi.waitFor(() => {
+        expect(mockChangeTrackerService.clearProjectChanges).toHaveBeenCalledTimes(1);
+      });
+
+      expect(mockSyncService.saveProjectSmart).toHaveBeenCalledTimes(1);
+      expect(service.hasPendingLocalChanges()).toBe(false);
+      expect(mockProjectStateService.projects().find((item: Project) => item.id === project.id)?.pendingSync)
+        .toBe(false);
+    });
+
+    it('成功管线消费 FP1 且另一项目 revision 前进时仍应正常结算', async () => {
+      const project = createTestProject({
+        id: 'proj-fp1-consumed-by-success',
+        pendingSync: true,
+      });
+      const trackedTask = createTestTask({ id: 'task-fp1-consumed', content: 'FP1' });
+      const emptyChanges = {
+        tasksToCreate: [],
+        tasksToUpdate: [],
+        taskIdsToDelete: [],
+        taskDeleteBaseUpdatedAtMap: {},
+        connectionsToCreate: [],
+        connectionsToUpdate: [],
+        connectionsToDelete: [],
+        hasChanges: false,
+        totalChanges: 0,
+        taskUpdateFieldsById: {},
+      };
+      mockProjectStateService.activeProject.set(project);
+      mockProjectStateService.activeProjectId.set(project.id);
+      mockProjectStateService.projects.set([project]);
+      mockChangeTrackerService.hasProjectChanges.mockReturnValue(true);
+      mockChangeTrackerService.getProjectChanges.mockReturnValue(
+        createTrackedTaskChange(project.id, trackedTask),
+      );
+      mockChangeTrackerService.getCurrentChangeRevision.mockReturnValue(11);
+      mockChangeTrackerService.exportPendingChanges.mockReturnValue([
+        { projectId: project.id, revision: 11 },
+      ]);
+      mockActionQueueService.getPendingActionsForProject.mockReturnValue([]);
+      mockRetryQueueService.getProjectPendingWriteState.mockReturnValue('clear');
+      mockTabSyncService.notifyDataSynced.mockClear();
+      mockChangeTrackerService.clearProjectFieldLocks.mockClear();
+      mockChangeTrackerService.clearProjectChanges.mockClear();
+
+      let resolveSave!: (value: { success: boolean; newVersion: number }) => void;
+      mockSyncService.saveProjectSmart.mockImplementationOnce(() => new Promise(resolve => {
+        resolveSave = resolve;
+      }));
+
+      const firstFlush = service.flushPendingPersistToCloud('fp1-consumed-by-success', { force: true });
+      await vi.waitFor(() => expect(mockSyncService.saveProjectSmart).toHaveBeenCalledTimes(1));
+
+      mockChangeTrackerService.getProjectChanges.mockReturnValue(emptyChanges);
+      mockChangeTrackerService.getCurrentChangeRevision.mockReturnValue(12);
+      mockChangeTrackerService.exportPendingChanges.mockReturnValue([
+        { projectId: 'other-project-revision-jump', revision: 12 },
+      ]);
+      resolveSave({ success: true, newVersion: 2 });
+      await firstFlush;
+
+      expect(mockChangeTrackerService.clearProjectFieldLocks).toHaveBeenCalledTimes(1);
+      expect(mockChangeTrackerService.clearProjectChanges).toHaveBeenCalledTimes(1);
+      expect(mockProjectStateService.projects().find((item: Project) => item.id === project.id)?.pendingSync)
+        .toBe(false);
+
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(mockSyncService.saveProjectSmart).toHaveBeenCalledTimes(1);
+    });
+
+    it('另一项目 revision 前进但本项目 FP1 未变时应按项目级 revision 正常结算', async () => {
+      const project = createTestProject({
+        id: 'proj-other-revision-jump',
+        pendingSync: true,
+      });
+      const trackedTask = createTestTask({ id: 'task-other-revision-jump', content: 'FP1 stable' });
+      mockProjectStateService.activeProject.set(project);
+      mockProjectStateService.activeProjectId.set(project.id);
+      mockProjectStateService.projects.set([project]);
+      mockChangeTrackerService.getProjectChanges.mockReturnValue(
+        createTrackedTaskChange(project.id, trackedTask),
+      );
+      mockChangeTrackerService.getCurrentChangeRevision.mockReturnValue(11);
+      mockChangeTrackerService.exportPendingChanges.mockReturnValue([
+        { projectId: project.id, revision: 11 },
+      ]);
+      mockActionQueueService.getPendingActionsForProject.mockReturnValue([]);
+      mockRetryQueueService.getProjectPendingWriteState.mockReturnValue('clear');
+      mockChangeTrackerService.clearProjectFieldLocks.mockClear();
+      mockChangeTrackerService.clearProjectChanges.mockClear();
+
+      let resolveSave!: (value: { success: boolean; newVersion: number }) => void;
+      mockSyncService.saveProjectSmart.mockImplementationOnce(() => new Promise(resolve => {
+        resolveSave = resolve;
+      }));
+
+      const firstFlush = service.flushPendingPersistToCloud('other-revision-jump', { force: true });
+      await vi.waitFor(() => expect(mockSyncService.saveProjectSmart).toHaveBeenCalledTimes(1));
+
+      mockChangeTrackerService.getCurrentChangeRevision.mockReturnValue(12);
+      mockChangeTrackerService.exportPendingChanges.mockReturnValue([
+        { projectId: project.id, revision: 11 },
+        { projectId: 'other-project-revision-jump', revision: 12 },
+      ]);
+      resolveSave({ success: true, newVersion: 2 });
+      await firstFlush;
+
+      expect(mockChangeTrackerService.clearProjectFieldLocks).toHaveBeenCalledTimes(1);
+      expect(mockChangeTrackerService.clearProjectChanges).toHaveBeenCalledTimes(1);
+      expect(mockProjectStateService.projects().find((item: Project) => item.id === project.id)?.pendingSync)
+        .toBe(false);
+
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(mockSyncService.saveProjectSmart).toHaveBeenCalledTimes(1);
+    });
+
+    it('当前 tracker 消费为 null 但缺少 revision 证明时不得误判为已结算', async () => {
+      const project = createTestProject({
+        id: 'proj-fp1-consumed-without-revision-proof',
+        pendingSync: true,
+      });
+      const trackedTask = createTestTask({ id: 'task-fp1-no-revision', content: 'FP1' });
+      const emptyChanges = {
+        tasksToCreate: [],
+        tasksToUpdate: [],
+        taskIdsToDelete: [],
+        taskDeleteBaseUpdatedAtMap: {},
+        connectionsToCreate: [],
+        connectionsToUpdate: [],
+        connectionsToDelete: [],
+        hasChanges: false,
+        totalChanges: 0,
+        taskUpdateFieldsById: {},
+      };
+      mockProjectStateService.activeProject.set(project);
+      mockProjectStateService.activeProjectId.set(project.id);
+      mockProjectStateService.projects.set([project]);
+      mockChangeTrackerService.getProjectChanges.mockReturnValue(
+        createTrackedTaskChange(project.id, trackedTask),
+      );
+      mockChangeTrackerService.getCurrentChangeRevision.mockReturnValue(11);
+      mockActionQueueService.getPendingActionsForProject.mockReturnValue([]);
+      mockRetryQueueService.getProjectPendingWriteState.mockReturnValue('clear');
+      mockChangeTrackerService.clearProjectFieldLocks.mockClear();
+      mockChangeTrackerService.clearProjectChanges.mockClear();
+
+      let resolveSave!: (value: { success: boolean; newVersion: number }) => void;
+      mockSyncService.saveProjectSmart.mockImplementationOnce(() => new Promise(resolve => {
+        resolveSave = resolve;
+      }));
+
+      const firstFlush = service.flushPendingPersistToCloud('fp1-no-revision-proof', { force: true });
+      await vi.waitFor(() => expect(mockSyncService.saveProjectSmart).toHaveBeenCalledTimes(1));
+
+      mockChangeTrackerService.getProjectChanges.mockReturnValue(emptyChanges);
+      mockChangeTrackerService.getCurrentChangeRevision.mockImplementation(() => {
+        throw new Error('revision fence unavailable');
+      });
+      resolveSave({ success: true, newVersion: 2 });
+      await firstFlush;
+
+      expect(mockChangeTrackerService.clearProjectFieldLocks).not.toHaveBeenCalled();
+      expect(mockChangeTrackerService.clearProjectChanges).not.toHaveBeenCalled();
+      expect(mockProjectStateService.projects().find((item: Project) => item.id === project.id)?.pendingSync)
+        .toBe(true);
+    });
+
     it('同一 owner 重新认证触发 runtime reset 后不沿用旧 ChangeTracker 指纹', async () => {
       const project = createTestProject({ id: 'proj-same-owner-reauth' });
       const trackedTask = createTestTask({ id: 'task-same-owner-reauth', title: 'Reauth task' });
@@ -513,6 +884,248 @@ describe('持久化状态管理', () => {
 
       await service.flushPendingPersistToCloud('reauth-after', { force: true });
       expect(mockSyncService.saveProjectSmart).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+      ['旧 writePlan 未覆盖新意图', true, false, false],
+      ['旧 queued project payload 已陈旧', false, true, false],
+      ['旧 writePlan 仅有残留 intent 而无 upsert id', true, false, true],
+    ])('session reset 后旧 pending queue 不得掩盖新 tracker 意图（%s）', async (
+      _name,
+      payloadProjectCurrent,
+      writePlanCoversNewIntent,
+      residualIntentOnly,
+    ) => {
+      const projectId = `proj-pending-queue-new-intent-${String(payloadProjectCurrent)}`;
+      const trackedTask = createTestTask({
+        id: 'task-new-pending-queue-intent',
+        title: 'New tracker intent',
+        content: 'new content',
+      });
+      const project = createTestProject({
+        id: projectId,
+        pendingSync: true,
+        tasks: [trackedTask],
+      });
+      const priorTask = { ...trackedTask, content: 'prior content' };
+      mockProjectStateService.activeProject.set(project);
+      mockProjectStateService.activeProjectId.set(project.id);
+      mockProjectStateService.projects.set([project]);
+      mockChangeTrackerService.hasProjectChanges.mockReturnValue(true);
+      mockChangeTrackerService.getProjectChanges.mockReturnValue(
+        createTrackedTaskChange(project.id, priorTask),
+      );
+      mockActionQueueService.getPendingActionsForProject.mockReturnValue([]);
+      mockRetryQueueService.getProjectPendingWriteState.mockReturnValue('clear');
+      mockSyncService.saveProjectSmart.mockClear();
+      mockSyncService.saveProjectSmart
+        .mockResolvedValueOnce({
+          success: false,
+          retryEnqueued: [`project:${project.id}`],
+          failureReason: 'project save queued for durable replay',
+        })
+        .mockResolvedValueOnce({
+          success: false,
+          retryEnqueued: [`project:${project.id}`],
+          failureReason: 'project save queued for durable replay',
+        });
+
+      await service.flushPendingPersistToCloud('before-session-reset', { force: true });
+      expect(mockSyncService.saveProjectSmart).toHaveBeenCalledTimes(1);
+      expect(context.sessionRuntimeReset().resetAll('owner-change').ok).toBe(true);
+
+      const queuedProject = payloadProjectCurrent
+        ? { ...project, updatedAt: '2026-12-17T18:00:00.000Z' }
+        : { ...project, updatedAt: '2026-12-17T18:00:00.000Z', tasks: [priorTask] };
+      mockActionQueueService.getPendingActionsForProject.mockReturnValue([{
+        id: 'old-pending-project-action',
+        operationId: 'old-op',
+        type: 'update',
+        entityType: 'project',
+        entityId: project.id,
+        timestamp: 1,
+        retryCount: 0,
+        payload: {
+          project: queuedProject,
+          sourceUserId: 'user-123',
+          writePlan: {
+            taskUpsertIds: residualIntentOnly
+              ? []
+              : [writePlanCoversNewIntent ? trackedTask.id : 'task-old-intent'],
+            taskDeleteIds: [],
+            connectionUpsertIds: [],
+            connectionDeleteIds: [],
+            taskWriteIntents: {
+              [residualIntentOnly || writePlanCoversNewIntent ? trackedTask.id : 'task-old-intent']:
+                'task_text_update',
+            },
+          },
+        },
+      }]);
+      mockChangeTrackerService.getProjectChanges.mockReturnValue(
+        createTrackedTaskChange(project.id, trackedTask),
+      );
+
+      service.schedulePersist();
+      await vi.advanceTimersByTimeAsync(3000);
+
+      await vi.waitFor(() => {
+        expect(mockSyncService.saveProjectSmart).toHaveBeenCalledTimes(2);
+      });
+    });
+
+    it('session reset 后旧 pending queue 精确覆盖当前 tracker payload 时不改时间戳也不重复入队', async () => {
+      const task = createTestTask({
+        id: 'task-exact-pending-coverage',
+        title: 'Exact coverage',
+        content: 'covered content',
+      });
+      const originalUpdatedAt = '2026-12-17T17:00:00.000Z';
+      const project = createTestProject({
+        id: 'proj-exact-pending-coverage',
+        pendingSync: true,
+        updatedAt: originalUpdatedAt,
+        tasks: [task],
+      });
+      mockProjectStateService.activeProject.set(project);
+      mockProjectStateService.activeProjectId.set(project.id);
+      mockProjectStateService.projects.set([project]);
+      mockChangeTrackerService.hasProjectChanges.mockReturnValue(true);
+      mockChangeTrackerService.getProjectChanges.mockReturnValue(
+        createTrackedTaskChange(project.id, task, ['content']),
+      );
+      mockActionQueueService.getPendingActionsForProject.mockReturnValue([{
+        id: 'exact-pending-project-action',
+        operationId: 'exact-pending-op',
+        type: 'update',
+        entityType: 'project',
+        entityId: project.id,
+        timestamp: 1,
+        retryCount: 0,
+        payload: {
+          project: { ...project, updatedAt: '2026-12-17T17:01:00.000Z' },
+          sourceUserId: 'user-123',
+          writePlan: {
+            taskUpsertIds: [task.id],
+            taskDeleteIds: [],
+            connectionUpsertIds: [],
+            connectionDeleteIds: [],
+            taskWriteIntents: { [task.id]: 'task_text_update' },
+          },
+        },
+      }]);
+      mockRetryQueueService.getProjectPendingWriteState.mockReturnValue('clear');
+      mockSyncService.saveProjectSmart.mockClear();
+      expect(context.sessionRuntimeReset().resetAll('owner-change').ok).toBe(true);
+
+      service.schedulePersist();
+      await vi.advanceTimersByTimeAsync(3000);
+
+      expect(mockSyncService.saveProjectSmart).not.toHaveBeenCalled();
+      expect(mockProjectStateService.projects().find((item: Project) => item.id === project.id)?.updatedAt)
+        .toBe(originalUpdatedAt);
+    });
+
+    it('task_soft_delete queue 覆盖不得把 deletedAt+content 混合字段视为已发送', async () => {
+      const task = createTestTask({
+        id: 'task-mixed-soft-delete',
+        content: 'must not be dropped',
+        deletedAt: '2026-12-17T18:30:00.000Z',
+      });
+      const project = createTestProject({
+        id: 'proj-mixed-soft-delete-coverage',
+        pendingSync: true,
+        tasks: [task],
+      });
+      mockProjectStateService.activeProject.set(project);
+      mockProjectStateService.activeProjectId.set(project.id);
+      mockProjectStateService.projects.set([project]);
+      mockChangeTrackerService.hasProjectChanges.mockReturnValue(true);
+      mockChangeTrackerService.getProjectChanges.mockReturnValue(
+        createTrackedTaskChange(project.id, task, ['deletedAt', 'content']),
+      );
+      mockActionQueueService.getPendingActionsForProject.mockReturnValue([{
+        id: 'mixed-soft-delete-project-action',
+        operationId: 'mixed-soft-delete-op',
+        type: 'update',
+        entityType: 'project',
+        entityId: project.id,
+        timestamp: 1,
+        retryCount: 0,
+        payload: {
+          project: { ...project, updatedAt: '2026-12-17T18:31:00.000Z' },
+          sourceUserId: 'user-123',
+          writePlan: {
+            taskUpsertIds: [task.id],
+            taskDeleteIds: [],
+            connectionUpsertIds: [],
+            connectionDeleteIds: [],
+            taskWriteIntents: { [task.id]: 'task_soft_delete' },
+          },
+        },
+      }]);
+      mockSyncService.saveProjectSmart.mockClear();
+      expect(context.sessionRuntimeReset().resetAll('owner-change').ok).toBe(true);
+
+      service.schedulePersist();
+      await vi.advanceTimersByTimeAsync(3000);
+
+      await vi.waitFor(() => expect(mockSyncService.saveProjectSmart).toHaveBeenCalledTimes(1));
+    });
+
+    it('task delete baseline 不同时旧 pending queue 不得证明覆盖', async () => {
+      const taskId = 'task-delete-baseline-mismatch';
+      const project = createTestProject({
+        id: 'proj-delete-baseline-mismatch',
+        pendingSync: true,
+        tasks: [],
+      });
+      mockProjectStateService.activeProject.set(project);
+      mockProjectStateService.activeProjectId.set(project.id);
+      mockProjectStateService.projects.set([project]);
+      mockChangeTrackerService.hasProjectChanges.mockReturnValue(true);
+      mockChangeTrackerService.getProjectChanges.mockReturnValue({
+        projectId: project.id,
+        tasksToCreate: [],
+        tasksToUpdate: [],
+        taskIdsToDelete: [taskId],
+        taskDeleteBaseUpdatedAtMap: { [taskId]: '2026-12-17T18:40:00.000Z' },
+        connectionsToCreate: [],
+        connectionsToUpdate: [],
+        connectionsToDelete: [],
+        hasChanges: true,
+        totalChanges: 1,
+        taskUpdateFieldsById: {},
+      });
+      mockActionQueueService.getPendingActionsForProject.mockReturnValue([{
+        id: 'delete-baseline-project-action',
+        operationId: 'delete-baseline-op',
+        type: 'update',
+        entityType: 'project',
+        entityId: project.id,
+        timestamp: 1,
+        retryCount: 0,
+        payload: {
+          project: { ...project, updatedAt: '2026-12-17T18:41:00.000Z' },
+          sourceUserId: 'user-123',
+          taskIdsToDelete: [taskId],
+          taskDeleteBaseUpdatedAtMap: { [taskId]: '2026-12-17T18:39:00.000Z' },
+          writePlan: {
+            taskUpsertIds: [],
+            taskDeleteIds: [taskId],
+            connectionUpsertIds: [],
+            connectionDeleteIds: [],
+            taskWriteIntents: {},
+          },
+        },
+      }]);
+      mockSyncService.saveProjectSmart.mockClear();
+      expect(context.sessionRuntimeReset().resetAll('owner-change').ok).toBe(true);
+
+      service.schedulePersist();
+      await vi.advanceTimersByTimeAsync(3000);
+
+      await vi.waitFor(() => expect(mockSyncService.saveProjectSmart).toHaveBeenCalledTimes(1));
     });
 
     it('partial task retryEnqueued 不能把整个项目标记为已处理', async () => {

@@ -343,6 +343,8 @@ const mockChangeTrackerService = {
   clearProjectChanges: vi.fn(),
   getChangedProjectIds: vi.fn().mockReturnValue([]),
   hasProjectChanges: vi.fn().mockReturnValue(false),
+  getCurrentChangeRevision: vi.fn().mockReturnValue(1),
+  exportPendingChanges: vi.fn().mockReturnValue([]),
   clearAllChanges: vi.fn(),
   getOldestChangeAgeMs: vi.fn().mockReturnValue(0),
 };
@@ -595,6 +597,10 @@ describe('SyncCoordinatorService', () => {
     mockChangeTrackerService.getChangedProjectIds.mockReturnValue([]);
     mockChangeTrackerService.hasProjectChanges.mockReset();
     mockChangeTrackerService.hasProjectChanges.mockReturnValue(false);
+    mockChangeTrackerService.getCurrentChangeRevision.mockReset();
+    mockChangeTrackerService.getCurrentChangeRevision.mockReturnValue(1);
+    mockChangeTrackerService.exportPendingChanges.mockReset();
+    mockChangeTrackerService.exportPendingChanges.mockReturnValue([]);
 
     // 重置 mock signals
     mockSyncService.syncState.set(createMockSyncState());

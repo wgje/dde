@@ -8,6 +8,14 @@ import { SentryAlertService } from './sentry-alert.service';
 import { SessionRuntimeResetRegistry } from './session-runtime-reset.service';
 import { ToastService } from './toast.service';
 import { TabSyncService } from './tab-sync.service';
+import type {
+  ConnectionPayload,
+  ProjectPayload,
+  ProjectSaveWritePlan,
+  QueuedAction,
+  TaskPayload,
+} from './action-queue.types';
+import type { ProjectChangeSummary } from './change-tracker.types';
 import {
   ProjectDataService,
   ProjectSaveFlightCoordinatorService,
@@ -23,6 +31,7 @@ import { SyncCoordinatorConflictService } from './sync-coordinator-conflicts.ser
 import { QueueBackupService } from './queue-backup.service';
 import {
   actionFingerprints,
+  canonicalize,
   canonicalProjects,
   cursorFingerprints,
   deadLetterFingerprints,
@@ -71,7 +80,12 @@ interface PersistState {
   lastUpdateType: 'content' | 'structure' | 'position';
 }
 
-type PersistOutcome = { remoteConfirmed: boolean; projectId?: string };
+type PersistOutcome = {
+  remoteConfirmed: boolean;
+  projectId?: string;
+  localDirtyStateSettled?: boolean;
+  followUpRequired?: boolean;
+};
 
 export interface ReloadCheckpointBarrier {
   readonly ownerUserId: string;
@@ -94,14 +108,31 @@ interface PersistSnapshotContext {
   hasUnpersistedChanges: boolean;
   trackedChangeEvidenceReady: boolean;
   trackedChangeFingerprint: string | null;
+  trackedChangeRevision: number | null;
+  trackedChangeProjectRevision: number | null;
+  trackedChangeProjectRevisionKnown: boolean;
+  pendingSettlement: PendingProjectSettlement | null;
 }
 
 interface ProjectChangeEvidence {
   ready: boolean;
   fingerprint: string | null;
+  changes: ProjectChangeSummary | null;
+  revision: number | null;
+  projectRevision: number | null;
+  projectRevisionKnown: boolean;
 }
 
 type ProjectSaveResult = Awaited<ReturnType<ProjectSaveFlightCoordinatorService['save']>>;
+
+interface PendingProjectSettlement {
+  ownerUserId: string;
+  projectId: string;
+  snapshotEvidence: ProjectChangeEvidence;
+  persistVersion: number;
+  now: string;
+  result: ProjectSaveResult;
+}
 
 @Injectable({ providedIn: 'root' })
 export class SyncCoordinatorPersistService {
@@ -131,6 +162,7 @@ export class SyncCoordinatorPersistService {
 
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
   private localSnapshotTimer: ReturnType<typeof setTimeout> | null = null;
+  private settlementRecheckTimer: ReturnType<typeof setTimeout> | null = null;
   private flushPendingPersistPromise: Promise<boolean> | null = null;
   private persistActiveProjectPromise: Promise<void> | null = null;
   private activeReloadCheckpointBarrier: ActiveReloadCheckpointBarrier | null = null;
@@ -139,6 +171,7 @@ export class SyncCoordinatorPersistService {
   private readonly pendingProjectChangeVersions = new Map<string, number>();
   private readonly lastHandledProjectChangeVersions = new Map<string, number>();
   private readonly lastHandledProjectChangeFingerprints = new Map<string, string>();
+  private readonly pendingProjectSettlements = new Map<string, PendingProjectSettlement>();
   /**
    * 上次全量离线快照写入时的 localChangeVersion（dirty-flag）。
    * 一次编辑爆发原本触发最多 3 次全量序列化 × localStorage+IDB 双写
@@ -205,7 +238,7 @@ export class SyncCoordinatorPersistService {
   }
 
   flushPendingPersist(): void {
-    const hadScheduledPersist = this.persistTimer !== null;
+    const hadScheduledPersist = this.persistTimer !== null || this.settlementRecheckTimer !== null;
     this.clearPersistTimers();
 
     const projects = this.projectState.getProjectsWithCurrentData();
@@ -224,7 +257,9 @@ export class SyncCoordinatorPersistService {
   }
 
   async preparePendingPersistForOwnerChange(ownerUserId: string | null, reason: string): Promise<boolean> {
-    const hadScheduledPersist = this.persistTimer !== null || this.localSnapshotTimer !== null;
+    const hadScheduledPersist = this.persistTimer !== null
+      || this.localSnapshotTimer !== null
+      || this.settlementRecheckTimer !== null;
     this.clearPersistTimers();
 
     const projects = this.projectState.getProjectsWithCurrentData();
@@ -482,6 +517,7 @@ export class SyncCoordinatorPersistService {
       } finally {
         const currentState = this.persistState();
         const shouldClearPendingLocalChanges = outcome.remoteConfirmed
+          && outcome.localDirtyStateSettled !== false
           && this.shouldClearProjectDirtyState(persistVersion);
         this.persistState.update(value => ({
           ...value,
@@ -492,7 +528,7 @@ export class SyncCoordinatorPersistService {
             : currentState.hasPendingLocalChanges,
         }));
 
-        if (currentState.hasPending) {
+        if (currentState.hasPending || outcome.followUpRequired) {
           this.persistState.update(value => ({ ...value, hasPending: false }));
           this.schedulePersist();
         }
@@ -578,6 +614,35 @@ export class SyncCoordinatorPersistService {
     if (this.localSnapshotTimer !== null) {
       clearTimeout(this.localSnapshotTimer);
       this.localSnapshotTimer = null;
+    }
+    if (this.settlementRecheckTimer !== null) {
+      clearTimeout(this.settlementRecheckTimer);
+      this.settlementRecheckTimer = null;
+    }
+  }
+
+  /** Read-only tracker recheck; cloud commands are only created after evidence becomes conclusive. */
+  private schedulePendingSettlementRecheck(): void {
+    if (this.settlementRecheckTimer !== null || this.pendingProjectSettlements.size === 0) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (this.settlementRecheckTimer !== timer) {
+        return;
+      }
+      this.settlementRecheckTimer = null;
+      if (this.pendingProjectSettlements.size === 0) {
+        return;
+      }
+      void this.persistActiveProject();
+    }, SYNC_CONFIG.DEBOUNCE_DELAY);
+    this.settlementRecheckTimer = timer;
+  }
+
+  private clearSettlementRecheckTimer(): void {
+    if (this.settlementRecheckTimer !== null) {
+      clearTimeout(this.settlementRecheckTimer);
+      this.settlementRecheckTimer = null;
     }
   }
 
@@ -736,6 +801,9 @@ export class SyncCoordinatorPersistService {
     const snapshot = this.preparePersistSnapshot(userId);
     const project = snapshot.project;
     if (!project) return { remoteConfirmed: false };
+    if (snapshot.pendingSettlement) {
+      return this.settlePendingProjectSettlement(snapshot.pendingSettlement, project, userId);
+    }
     if (!snapshot.hasUnpersistedChanges) {
       return { remoteConfirmed: false, projectId: project.id };
     }
@@ -745,6 +813,14 @@ export class SyncCoordinatorPersistService {
     if (!userId) return { remoteConfirmed: false, projectId: project.id };
 
     const authContext = this.captureAuthContext(userId);
+    const snapshotTrackedEvidence: ProjectChangeEvidence = {
+      ready: snapshot.trackedChangeEvidenceReady,
+      fingerprint: snapshot.trackedChangeFingerprint,
+      changes: null,
+      revision: snapshot.trackedChangeRevision,
+      projectRevision: snapshot.trackedChangeProjectRevision,
+      projectRevisionKnown: snapshot.trackedChangeProjectRevisionKnown,
+    };
     try {
       const result = await this.projectSaveCoordinator.save({ ...project, updatedAt: snapshot.now }, userId);
       if (!this.isAuthContextCurrent(authContext, 'doPersistActiveProject:saveProjectSmart', project.id)) {
@@ -756,17 +832,18 @@ export class SyncCoordinatorPersistService {
         snapshot.now,
         persistVersion,
         authContext,
+        snapshotTrackedEvidence,
       );
-      if (this.didAcceptProjectPersistResult(result, project.id)) {
+      if (this.didAcceptProjectPersistResult(result, project.id)
+        && outcome.localDirtyStateSettled !== false) {
         this.recordProjectPersistAccepted(
           project.id,
           userId,
           persistVersion,
-          {
-            ready: snapshot.trackedChangeEvidenceReady,
-            fingerprint: snapshot.trackedChangeFingerprint,
-          },
+          snapshotTrackedEvidence,
         );
+        this.pendingProjectSettlements.delete(this.projectChangeKey(project.id, userId));
+        this.clearSettlementRecheckTimer();
       }
       return outcome;
     } catch (error) {
@@ -784,56 +861,429 @@ export class SyncCoordinatorPersistService {
     }
   }
 
+  private settlePendingProjectSettlement(
+    pending: PendingProjectSettlement,
+    project: Project,
+    userId: string | null,
+  ): PersistOutcome {
+    if (!userId
+      || pending.ownerUserId !== userId
+      || pending.projectId !== project.id) {
+      return { remoteConfirmed: false, projectId: project.id };
+    }
+    if (!this.shouldClearProjectDirtyState(pending.persistVersion)) {
+      return { remoteConfirmed: false, projectId: project.id };
+    }
+    const currentEvidence = this.captureProjectChangeEvidence(project.id);
+    if (!currentEvidence.ready) {
+      this.schedulePendingSettlementRecheck();
+      return { remoteConfirmed: false, projectId: project.id };
+    }
+    if (this.localChangeVersion !== pending.persistVersion
+      || !this.trackerEvidenceMatchesExpected(pending.snapshotEvidence, currentEvidence)) {
+      this.pendingProjectSettlements.delete(this.projectChangeKey(project.id, pending.ownerUserId));
+      this.clearSettlementRecheckTimer();
+      return { remoteConfirmed: false, projectId: project.id, followUpRequired: true };
+    }
+
+    this.updateProjectsAfterRemotePersist(project.id, pending.result, pending.now, true);
+    this.projectData.saveOfflineSnapshot(this.projectState.getProjectsWithCurrentData());
+    this.recordOfflineSnapshotVersion();
+    this.recordProjectPersistAccepted(
+      project.id,
+      pending.ownerUserId,
+      pending.persistVersion,
+      pending.snapshotEvidence,
+    );
+    this.pendingProjectSettlements.delete(this.projectChangeKey(project.id, pending.ownerUserId));
+    this.clearSettlementRecheckTimer();
+    this.changeTracker.clearProjectFieldLocks(project.id);
+    this.changeTracker.clearProjectChanges(project.id);
+    if (FEATURE_FLAGS.TAB_SYNC_LOCAL_REFRESH_V1) {
+      this.tabSync.notifyDataSynced(project.id, pending.now);
+    }
+    return {
+      remoteConfirmed: true,
+      projectId: project.id,
+      localDirtyStateSettled: true,
+      followUpRequired: false,
+    };
+  }
+
   private evaluateProjectChanges(
     projectId: string,
+    currentProject: Project,
     ownerUserId: string | null,
-  ): { hasUnpersistedChanges: boolean; trackedChangeEvidence: ProjectChangeEvidence } {
+  ): {
+    hasUnpersistedChanges: boolean;
+    trackedChangeEvidence: ProjectChangeEvidence;
+    pendingSettlement: PendingProjectSettlement | null;
+  } {
     const key = this.projectChangeKey(projectId, ownerUserId);
     const pendingVersion = this.pendingProjectChangeVersions.get(key) ?? 0;
     const lastHandledVersion = this.lastHandledProjectChangeVersions.get(key) ?? 0;
     const hasNewMarkedChange = pendingVersion > lastHandledVersion;
     const trackedChangeEvidence = this.captureProjectChangeEvidence(projectId);
-    const hasRetainedQueueIntent = this.hasPendingAuthoritativeProjectWrites(projectId, ownerUserId);
-    const hasPriorTrackedBaseline = this.lastHandledProjectChangeFingerprints.has(key);
-    const hasNewTrackedChange = trackedChangeEvidence.ready
-      && trackedChangeEvidence.fingerprint !== null
-      && this.lastHandledProjectChangeFingerprints.get(key) !== trackedChangeEvidence.fingerprint
-      && (!hasRetainedQueueIntent || hasPriorTrackedBaseline);
+    const pendingSettlement = this.pendingProjectSettlements.get(key) ?? null;
+    if (pendingSettlement) {
+      if (!trackedChangeEvidence.ready) {
+        return {
+          hasUnpersistedChanges: false,
+          trackedChangeEvidence,
+          pendingSettlement,
+        };
+      }
+      if (this.localChangeVersion === pendingSettlement.persistVersion
+        && this.trackerEvidenceMatchesExpected(pendingSettlement.snapshotEvidence, trackedChangeEvidence)) {
+        return {
+          hasUnpersistedChanges: false,
+          trackedChangeEvidence,
+          pendingSettlement,
+        };
+      }
+      this.pendingProjectSettlements.delete(key);
+      this.clearSettlementRecheckTimer();
+    }
+    if (!trackedChangeEvidence.ready) {
+      return { hasUnpersistedChanges: false, trackedChangeEvidence, pendingSettlement: null };
+    }
+    const hasNewTrackedChange = trackedChangeEvidence.fingerprint !== null
+      && this.lastHandledProjectChangeFingerprints.get(key) !== trackedChangeEvidence.fingerprint;
+    const hasCandidateChange = hasNewMarkedChange || hasNewTrackedChange;
+    const hasExactQueuedCoverage = hasCandidateChange
+      && this.hasExactQueuedProjectCoverage(currentProject, ownerUserId, trackedChangeEvidence.changes);
 
     return {
-      hasUnpersistedChanges: hasNewMarkedChange || hasNewTrackedChange,
+      hasUnpersistedChanges: hasCandidateChange && !hasExactQueuedCoverage,
       trackedChangeEvidence,
+      pendingSettlement: null,
     };
   }
 
+  private trackerEvidenceMatchesExpected(
+    expected: ProjectChangeEvidence,
+    current: ProjectChangeEvidence,
+  ): boolean {
+    if (!expected.ready || !current.ready) {
+      return false;
+    }
+    const projectRevisionsComparable = expected.projectRevisionKnown && current.projectRevisionKnown;
+    const projectRevisionsMatched = projectRevisionsComparable
+      ? expected.projectRevision === current.projectRevision
+      : expected.revision === current.revision;
+    const exactEvidenceMatched = current.fingerprint === expected.fingerprint
+      && projectRevisionsMatched;
+    const consumedRevisionProven = projectRevisionsComparable
+      ? expected.projectRevision !== null && current.projectRevision === null
+      : expected.revision !== null && current.revision === expected.revision;
+    const consumedByConfirmedSave = expected.fingerprint !== null
+      && current.fingerprint === null
+      && consumedRevisionProven;
+    return exactEvidenceMatched || consumedByConfirmedSave;
+  }
+
   private captureProjectChangeEvidence(projectId: string): ProjectChangeEvidence {
+    const revision = this.captureCurrentChangeRevision();
+    const projectRevision = this.captureProjectChangeRevision(projectId);
     try {
       const changes = this.changeTracker.getProjectChanges(projectId);
       if (!changes?.hasChanges) {
-        return { ready: true, fingerprint: null };
+        return {
+          ready: true,
+          fingerprint: null,
+          changes: null,
+          revision,
+          projectRevision: projectRevision.revision,
+          projectRevisionKnown: projectRevision.known,
+        };
       }
-      return { ready: true, fingerprint: JSON.stringify(changes) };
+      return {
+        ready: true,
+        fingerprint: canonicalize(changes),
+        changes,
+        revision,
+        projectRevision: projectRevision.revision,
+        projectRevisionKnown: projectRevision.known,
+      };
     } catch (error) {
       this.logger.warn('读取项目 ChangeTracker 证据失败，保留本地状态但拒绝伪造云端变更', {
         projectId,
         error,
       });
-      return { ready: false, fingerprint: null };
+      return {
+        ready: false,
+        fingerprint: null,
+        changes: null,
+        revision,
+        projectRevision: projectRevision.revision,
+        projectRevisionKnown: projectRevision.known,
+      };
     }
   }
 
-  private hasPendingAuthoritativeProjectWrites(
-    projectId: string,
+  private captureProjectChangeRevision(projectId: string): {
+    revision: number | null;
+    known: boolean;
+  } {
+    const tracker = this.changeTracker as ChangeTrackerService & {
+      exportPendingChanges?: () => Array<{ projectId?: unknown; revision?: unknown }>;
+    };
+    if (typeof tracker.exportPendingChanges !== 'function') {
+      return { revision: null, known: false };
+    }
+    try {
+      const records = tracker.exportPendingChanges();
+      if (!Array.isArray(records)) {
+        return { revision: null, known: false };
+      }
+      const projectRecords = records.filter(record => record?.projectId === projectId);
+      if (projectRecords.some(record => typeof record.revision !== 'number' || !Number.isFinite(record.revision))) {
+        return { revision: null, known: false };
+      }
+      const revisions = projectRecords
+        .map(record => record.revision)
+        .filter((value): value is number => typeof value === 'number');
+      return {
+        revision: revisions.length > 0 ? Math.max(...revisions) : null,
+        known: true,
+      };
+    } catch {
+      return { revision: null, known: false };
+    }
+  }
+
+  private captureCurrentChangeRevision(): number | null {
+    const tracker = this.changeTracker as ChangeTrackerService & {
+      getCurrentChangeRevision?: () => number;
+    };
+    if (typeof tracker.getCurrentChangeRevision !== 'function') {
+      return null;
+    }
+    let revision: number | null = null;
+    try {
+      const current = tracker.getCurrentChangeRevision();
+      revision = typeof current === 'number' && Number.isFinite(current) ? current : null;
+    } catch {
+      revision = null;
+    }
+    return revision;
+  }
+
+  private hasExactQueuedProjectCoverage(
+    currentProject: Project,
     ownerUserId: string | null,
+    changes: ProjectChangeSummary | null,
   ): boolean {
     const resolvedOwner = ownerUserId ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
-    const actionQueueState = typeof this.actionQueue.getProjectPendingWriteState === 'function'
-      ? this.actionQueue.getProjectPendingWriteState(projectId, resolvedOwner)
-      : (this.actionQueue.getPendingActionsForProject(projectId).length > 0 ? 'pending' : 'clear');
-    const retryQueueState = typeof this.retryQueue.getProjectPendingWriteState === 'function'
-      ? this.retryQueue.getProjectPendingWriteState(projectId, resolvedOwner)
-      : 'clear';
-    return actionQueueState !== 'clear' || retryQueueState !== 'clear';
+    let pendingActions: QueuedAction[];
+    try {
+      pendingActions = this.actionQueue.getPendingActionsForProject(currentProject.id) ?? [];
+    } catch (error) {
+      this.logger.warn('读取 pending queue 精确覆盖证据失败，按未覆盖处理', {
+        projectId: currentProject.id,
+        error,
+      });
+      return false;
+    }
+    if (pendingActions.length === 0) {
+      return false;
+    }
+    const currentProjectSignature = this.projectCoveragePayloadSignature(currentProject);
+    return pendingActions.some(action => {
+      if (action.entityType !== 'project'
+        || action.entityId !== currentProject.id
+        || action.type === 'delete'
+        || !action.operationId) {
+        return false;
+      }
+      const payload = action.payload as ProjectPayload;
+      if (!payload?.project
+        || !payload.writePlan
+        || payload.sourceUserId !== resolvedOwner
+        || this.projectCoveragePayloadSignature(payload.project) !== currentProjectSignature) {
+        return false;
+      }
+      return this.queuedWritePlanCoversCurrentChanges(
+        currentProject,
+        changes,
+        payload.writePlan,
+        payload.taskDeleteBaseUpdatedAtMap,
+        pendingActions,
+        resolvedOwner,
+      );
+    });
+  }
+
+  private projectCoveragePayloadSignature(project: Project): string {
+    // Queue ingress stamps a synthetic updatedAt. Every other project field,
+    // including pendingSync/syncSource/version and all authoritative entities,
+    // must match exactly before a queued project action can cover local intent.
+    const withoutTimestamp: Record<string, unknown> = { ...project };
+    delete withoutTimestamp['updatedAt'];
+    return canonicalize(withoutTimestamp);
+  }
+
+  private queuedWritePlanCoversCurrentChanges(
+    project: Project,
+    changes: ProjectChangeSummary | null,
+    writePlan: ProjectSaveWritePlan,
+    queuedDeleteBaseUpdatedAtMap: Record<string, string | null | undefined> | undefined,
+    pendingActions: QueuedAction[],
+    ownerUserId: string,
+  ): boolean {
+    if (!changes) {
+      return true;
+    }
+    const taskUpsertIds = new Set(writePlan.taskUpsertIds ?? []);
+    const taskDeleteIds = new Set(writePlan.taskDeleteIds ?? []);
+    const connectionUpsertIds = new Set(writePlan.connectionUpsertIds ?? []);
+    const connectionDeleteIds = new Set(writePlan.connectionDeleteIds ?? []);
+    const intents = writePlan.taskWriteIntents ?? {};
+
+    for (const task of changes.tasksToCreate ?? []) {
+      if (taskUpsertIds.has(task.id)) {
+        if (intents[task.id] !== 'task_full_upsert') return false;
+        continue;
+      }
+      if (!this.hasMatchingLeafTaskAction(project, task, pendingActions, ownerUserId, 'create')) {
+        return false;
+      }
+    }
+    for (const task of changes.tasksToUpdate ?? []) {
+      const fields = changes.taskUpdateFieldsById?.[task.id];
+      if (taskUpsertIds.has(task.id)) {
+        if (!this.queuedIntentCoversTaskFields(intents[task.id], fields)) return false;
+        continue;
+      }
+      if (this.hasMatchingLeafTaskAction(project, task, pendingActions, ownerUserId, 'update', fields)) {
+        continue;
+      }
+      return false;
+    }
+    for (const taskId of changes.taskIdsToDelete ?? []) {
+      if (!taskDeleteIds.has(taskId)) {
+        return false;
+      }
+    }
+    if (this.normalizeTaskDeleteBaseMap(changes.taskDeleteBaseUpdatedAtMap)
+      !== this.normalizeTaskDeleteBaseMap(queuedDeleteBaseUpdatedAtMap)) {
+      return false;
+    }
+    for (const connection of changes.connectionsToCreate ?? []) {
+      if (!connectionUpsertIds.has(connection.id)
+        && !this.hasMatchingLeafConnectionAction(project, connection.id, pendingActions, ownerUserId)) {
+        return false;
+      }
+    }
+    for (const connection of changes.connectionsToUpdate ?? []) {
+      if (!connectionUpsertIds.has(connection.id)
+        && !this.hasMatchingLeafConnectionAction(project, connection.id, pendingActions, ownerUserId)) {
+        return false;
+      }
+    }
+    for (const connection of changes.connectionsToDelete ?? []) {
+      if (!connectionDeleteIds.has(connection.id)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private queuedIntentCoversTaskFields(
+    intent: ProjectSaveWritePlan['taskWriteIntents'][string] | undefined,
+    fields: readonly string[] | undefined,
+  ): boolean {
+    if (!intent) {
+      return false;
+    }
+    if (intent === 'task_full_upsert') {
+      return true;
+    }
+    if (!fields || fields.length === 0) {
+      return false;
+    }
+    if (fields.every(field => field === 'title' || field === 'content')) {
+      return intent === 'task_text_update';
+    }
+    if (fields.every(field => field === 'attachments')) {
+      return intent === 'task_attachment_update';
+    }
+    if (fields.every(field => ['stage', 'parentId', 'parent_id', 'order', 'rank', 'x', 'y'].includes(field))) {
+      return intent === 'task_structure_update';
+    }
+    if (fields.every(field => field === 'deletedAt' || field === 'deleted_at')) {
+      return intent === 'task_soft_delete';
+    }
+    return false;
+  }
+
+  private normalizeTaskDeleteBaseMap(
+    map: Record<string, string | null | undefined> | undefined,
+  ): string {
+    return canonicalize(Object.fromEntries(
+      Object.entries(map ?? {})
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([taskId, updatedAt]) => [taskId, updatedAt ?? null]),
+    ));
+  }
+
+  private hasMatchingLeafTaskAction(
+    project: Project,
+    task: Project['tasks'][number],
+    pendingActions: QueuedAction[],
+    ownerUserId: string,
+    mode: 'create' | 'update',
+    fields?: readonly string[],
+  ): boolean {
+    const currentTask = project.tasks.find(candidate => candidate.id === task.id);
+    if (!currentTask) {
+      return false;
+    }
+    const currentTaskSignature = canonicalize(currentTask);
+    return pendingActions.some(action => {
+      if (action.entityType !== 'task'
+        || action.entityId !== task.id
+        || action.type === 'delete'
+        || !action.operationId) {
+        return false;
+      }
+      const payload = action.payload as TaskPayload;
+      if (payload.projectId !== project.id
+        || payload.sourceUserId !== ownerUserId
+        || !payload.writeIntent
+        || canonicalize(payload.task) !== currentTaskSignature) {
+        return false;
+      }
+      if (mode === 'create') {
+        return payload.writeIntent === 'task_full_upsert';
+      }
+      return this.queuedIntentCoversTaskFields(payload.writeIntent, fields);
+    });
+  }
+
+  private hasMatchingLeafConnectionAction(
+    project: Project,
+    connectionId: string,
+    pendingActions: QueuedAction[],
+    ownerUserId: string,
+  ): boolean {
+    const currentConnection = project.connections.find(candidate => candidate.id === connectionId);
+    if (!currentConnection) {
+      return false;
+    }
+    const currentSignature = canonicalize(currentConnection);
+    return pendingActions.some(action => {
+      if (action.entityType !== 'connection'
+        || action.entityId !== connectionId
+        || action.type === 'delete'
+        || !action.operationId) {
+        return false;
+      }
+      const payload = action.payload as ConnectionPayload;
+      return payload.projectId === project.id
+        && payload.sourceUserId === ownerUserId
+        && canonicalize(payload.connection) === currentSignature;
+    });
   }
 
   private projectChangeKey(projectId: string, ownerUserId: string | null): string {
@@ -841,9 +1291,11 @@ export class SyncCoordinatorPersistService {
   }
 
   private resetProjectChangeTrackingForSession(): void {
+    this.clearSettlementRecheckTimer();
     this.pendingProjectChangeVersions.clear();
     this.lastHandledProjectChangeVersions.clear();
     this.lastHandledProjectChangeFingerprints.clear();
+    this.pendingProjectSettlements.clear();
   }
 
   private didAcceptProjectPersistResult(result: ProjectSaveResult, projectId: string): boolean {
@@ -890,8 +1342,19 @@ export class SyncCoordinatorPersistService {
     this.repairStaleActiveProjectSnapshot(activeProject, currentProject, projects);
 
     const changeEvaluation = currentProject
-      ? this.evaluateProjectChanges(currentProject.id, ownerUserId)
-      : { hasUnpersistedChanges: false, trackedChangeEvidence: { ready: true, fingerprint: null } };
+      ? this.evaluateProjectChanges(currentProject.id, currentProject, ownerUserId)
+      : {
+          hasUnpersistedChanges: false,
+          trackedChangeEvidence: {
+            ready: true,
+            fingerprint: null,
+            changes: null,
+            revision: null,
+            projectRevision: null,
+            projectRevisionKnown: false,
+          },
+          pendingSettlement: null,
+        };
     const hasUnpersistedChanges = changeEvaluation.hasUnpersistedChanges;
     const project = currentProject
       ? hasUnpersistedChanges
@@ -909,6 +1372,10 @@ export class SyncCoordinatorPersistService {
       hasUnpersistedChanges,
       trackedChangeEvidenceReady: changeEvaluation.trackedChangeEvidence.ready,
       trackedChangeFingerprint: changeEvaluation.trackedChangeEvidence.fingerprint,
+      trackedChangeRevision: changeEvaluation.trackedChangeEvidence.revision,
+      trackedChangeProjectRevision: changeEvaluation.trackedChangeEvidence.projectRevision,
+      trackedChangeProjectRevisionKnown: changeEvaluation.trackedChangeEvidence.projectRevisionKnown,
+      pendingSettlement: changeEvaluation.pendingSettlement,
     };
   }
 
@@ -1018,10 +1485,18 @@ export class SyncCoordinatorPersistService {
     now: string,
     persistVersion: number,
     authContext: PersistAuthContext,
+    trackedChangeEvidence: ProjectChangeEvidence,
   ): Promise<PersistOutcome> {
     switch (classifyRemotePersistRoute(result)) {
       case 'success':
-        return this.handlePersistSaveSuccess(project, result, now, persistVersion);
+        return this.handlePersistSaveSuccess(
+          project,
+          result,
+          now,
+          persistVersion,
+          trackedChangeEvidence,
+          authContext.userId,
+        );
       case 'conflict':
         return this.handlePersistSaveConflict(project, result, now, authContext);
       case 'validation-failure':
@@ -1037,8 +1512,46 @@ export class SyncCoordinatorPersistService {
     result: ProjectSaveResult,
     now: string,
     persistVersion: number,
+    trackedChangeEvidence: ProjectChangeEvidence,
+    ownerUserId: string | null,
   ): PersistOutcome {
-    const shouldClearProjectDirtyState = this.shouldClearProjectDirtyState(persistVersion);
+    const currentTrackerEvidence = this.captureProjectChangeEvidence(project.id);
+    const trackerEvidenceSettled = this.trackerEvidenceMatchesExpected(
+      trackedChangeEvidence,
+      currentTrackerEvidence,
+    );
+    const shouldClearProjectDirtyState = trackerEvidenceSettled
+      && this.shouldClearProjectDirtyState(persistVersion);
+    const settlementOwner = ownerUserId ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
+    const settlementKey = this.projectChangeKey(project.id, settlementOwner);
+    if (!trackerEvidenceSettled) {
+      this.pendingProjectSettlements.set(settlementKey, {
+        ownerUserId: settlementOwner,
+        projectId: project.id,
+        snapshotEvidence: {
+          ready: trackedChangeEvidence.ready,
+          fingerprint: trackedChangeEvidence.fingerprint,
+          changes: null,
+          revision: trackedChangeEvidence.revision,
+          projectRevision: trackedChangeEvidence.projectRevision,
+          projectRevisionKnown: trackedChangeEvidence.projectRevisionKnown,
+        },
+        persistVersion,
+        now,
+        result,
+      });
+      this.logger.info('持久化成功但 ChangeTracker 证据已变化或不可确认，保留 dirty 状态并安排下一轮', {
+        projectId: project.id,
+        snapshotEvidenceReady: trackedChangeEvidence.ready,
+        currentEvidenceReady: currentTrackerEvidence.ready,
+        evidenceMatched: trackerEvidenceSettled,
+        snapshotRevision: trackedChangeEvidence.revision,
+        currentRevision: currentTrackerEvidence.revision,
+      });
+    } else {
+      this.pendingProjectSettlements.delete(settlementKey);
+      this.clearSettlementRecheckTimer();
+    }
     this.updateProjectsAfterRemotePersist(project.id, result, now, shouldClearProjectDirtyState);
     this.projectData.saveOfflineSnapshot(this.projectState.getProjectsWithCurrentData());
     this.recordOfflineSnapshotVersion();
@@ -1056,7 +1569,12 @@ export class SyncCoordinatorPersistService {
         warnings: result.validationWarnings,
       });
     }
-    return { remoteConfirmed: true, projectId: project.id };
+    return {
+      remoteConfirmed: true,
+      projectId: project.id,
+      localDirtyStateSettled: shouldClearProjectDirtyState,
+      followUpRequired: !shouldClearProjectDirtyState,
+    };
   }
 
   private updateProjectsAfterRemotePersist(

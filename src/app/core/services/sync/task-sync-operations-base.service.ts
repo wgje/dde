@@ -1,6 +1,8 @@
 import { inject } from '@angular/core';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { Task } from '../../../../models';
+import type { TaskTombstoneRow } from '../../../../models/supabase-auxiliary-types';
+import type { TaskRow } from '../../../../models/supabase-types';
 import { ClockSyncService } from '../../../../services/clock-sync.service';
 import { DataSafetyWriteAuditService } from '../../../../services/data-safety-write-audit.service';
 import { LoggerService } from '../../../../services/logger.service';
@@ -48,10 +50,68 @@ import type { RetryTaskDeleteData } from './retry-queue.types';
 import { buildActionQueuePayloadSignature } from '../../../../services/action-queue-identity.helpers';
 import type { RemoteTaskFreshness, TaskActionQueueReplayFence, TaskActionQueueReplayInput,
   TaskActionQueueReplayResult, TaskPushRequest } from './task-sync-operations.types';
-import {
-  doesRemoteTaskMatchExpectedWrite,
-  loadRemoteTaskWriteSnapshot,
-} from './task-sync-push-write-snapshot.helpers';
+import { loadRemoteTaskWriteSnapshot } from './task-sync-push-write-snapshot.helpers';
+
+
+export interface TaskRpcReconciliationComparison {
+  localRow: Record<string, unknown>;
+  remoteRow: Record<string, unknown>;
+  differingFields: string[];
+}
+
+export interface TaskRpcReconciliationEvidence {
+  ownerUserId: string;
+  taskId: string;
+  projectId: string;
+  operationId: string;
+  remoteUpdatedAt: string | null;
+  reason: string;
+  authoritativeSource: string;
+  originalResponsePresent: boolean;
+  receipt: { present: boolean };
+  proof: Record<string, boolean>;
+  fieldCoverage: {
+    mode: string;
+    complete: boolean;
+    fields: string[];
+  };
+  comparison?: TaskRpcReconciliationComparison;
+}
+
+export interface TaskRpcReconciliationComparisonEvidence extends TaskRpcReconciliationEvidence {
+  comparison: TaskRpcReconciliationComparison;
+}
+
+export type TaskWriteReceiptClassification = 'exact' | 'missing' | 'invalid';
+
+export interface TaskRpcReconciliationProofInput {
+  client: SupabaseClient;
+  task: Task;
+  projectId: string;
+  ownerUserId: string;
+  operationId: string;
+  originalResponsePresent: boolean;
+  receiptPresent: boolean;
+  reason: string;
+  responseUpdatedAt?: string | null;
+  baselineUpdatedAt?: string | null;
+  requireStrictlyNewerThanBaseline?: boolean;
+  isStillCurrent?: () => boolean;
+}
+
+export type TaskRpcReconciliationProofOutcome =
+  | { status: 'proven'; evidence: TaskRpcReconciliationEvidence }
+  | { status: 'different'; evidence: TaskRpcReconciliationComparisonEvidence }
+  | { status: 'deleted'; evidence: TaskRpcReconciliationComparisonEvidence }
+  | { status: 'absent' }
+  | { status: 'tombstoned'; tombstone: TaskTombstoneRow }
+  | { status: 'unknown' };
+
+export type TaskStaleReconciliationOutcome =
+  | { status: 'reconciled' }
+  | { status: 'conflict'; evidence: TaskRpcReconciliationComparisonEvidence }
+  | { status: 'tombstoned'; tombstone: TaskTombstoneRow }
+  | { status: 'unknown' };
 
 export abstract class TaskSyncOperationsBase {
 
@@ -467,6 +527,28 @@ export abstract class TaskSyncOperationsBase {
     request.dataSafetyRpcAuditRecorded = false;
   }
 
+  /**
+   * There was no RPC response (transport rejection/throw). Preserve that absence
+   * explicitly in the audit envelope; never synthesize a server receipt or IDs.
+   */
+  protected beginTaskReplayTransportAudit(
+    request: TaskPushRequest,
+    operationId: string,
+    requestVersion: SyncResponseVersionSnapshot,
+  ): void {
+    if (request.dataSafetyRpcAudit) return;
+    this.beginTaskRpcWriteAudit(
+      request,
+      operationId,
+      {
+        status: 'reconciliation-pending',
+        reason: 'rpc_response_unavailable',
+        raw: null,
+      },
+      requestVersion,
+    );
+  }
+
   protected markTaskRpcWriteAuditRetryQueued(request: TaskPushRequest, enteredRetryQueue: boolean): void {
     if (!request.dataSafetyRpcAudit) {
       return;
@@ -520,7 +602,7 @@ export abstract class TaskSyncOperationsBase {
       this.throwMissingTaskTimestampPermanentFailure(task, projectId, result);
     }
 
-    const reconciled = await this.reconcileStaleTaskPayloadNoop({
+    const reconciliation = await this.reconcileStaleTaskPayloadNoop({
       result,
       task,
       requestTaskSnapshot,
@@ -533,7 +615,7 @@ export abstract class TaskSyncOperationsBase {
       operationId,
       auditRequest,
     });
-    if (reconciled) {
+    if (reconciliation.status === 'reconciled') {
       return true;
     }
 
@@ -548,26 +630,83 @@ export abstract class TaskSyncOperationsBase {
       tags: { operation: 'pushTask', entityType: 'task', status: result.status },
       extra: { taskId: task.id, projectId, remoteUpdatedAt: result.remoteUpdatedAt, reason: result.reason },
     });
-    this.throwTaskSyncVersionConflict(
-      this.createRemoteNewerConflictError(
+    const conflictError = reconciliation.status === 'conflict'
+      ? this.createTaskRpcReconciliationConflictError(
+        task,
+        projectId,
+        result,
+        reconciliation.evidence,
+        operationId,
+      )
+      : this.createRemoteNewerConflictError(
         task.id,
         projectId,
         result.remoteUpdatedAt ?? null,
         'remote-newer',
         { operationId: result.operationId, localUpdatedAt: task.updatedAt ?? null, rpcReason: result.reason },
-      ),
-      task,
-      projectId,
-    );
+      );
+    this.throwTaskSyncVersionConflict(conflictError, task, projectId);
   }
 
   protected hasExactTaskReplayReceipt(
     result: SyncRpcResult,
     fence: TaskActionQueueReplayFence,
   ): boolean {
-    return result.entityId === fence.durableTask.id
-      && (result.raw as { task_id?: unknown } | null)?.task_id === fence.durableTask.id
-      && result.operationId === fence.actionOperationId;
+    return this.classifyTaskWriteReceipt(
+      result,
+      fence.durableTask.id,
+      fence.actionOperationId,
+      fence.projectId,
+    ) === 'exact';
+  }
+
+  protected hasExactTaskWriteReceipt(
+    result: SyncRpcResult,
+    taskId: string,
+    operationId: string,
+    projectId?: string,
+  ): boolean {
+    return this.classifyTaskWriteReceipt(result, taskId, operationId, projectId) === 'exact';
+  }
+
+  protected classifyTaskWriteReceipt(
+    result: SyncRpcResult,
+    taskId: string,
+    operationId: string,
+    projectId?: string,
+  ): TaskWriteReceiptClassification {
+    const raw = result.raw;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return 'invalid';
+    }
+    const record = raw as Record<string, unknown>;
+    const taskFields = ['task_id', 'taskId', 'entity_id', 'entityId'] as const;
+    const operationFields = ['operation_id', 'operationId'] as const;
+    const projectFields = ['project_id', 'projectId'] as const;
+    const hasRawReceiptField = [...taskFields, ...operationFields, ...projectFields]
+      .some(key => record[key] !== undefined);
+    const hasTopLevelReceiptField = result.entityId !== undefined || result.operationId !== undefined;
+
+    if (!hasRawReceiptField && !hasTopLevelReceiptField) {
+      return 'missing';
+    }
+
+    const taskReceiptMatches = taskFields.every(key => (
+      record[key] === undefined || record[key] === taskId
+    ));
+    const operationReceiptMatches = operationFields.every(key => (
+      record[key] === undefined || record[key] === operationId
+    ));
+    const projectReceiptMatches = projectFields.every(key => (
+      record[key] === undefined || projectId === undefined || record[key] === projectId
+    ));
+    const exact = result.entityId === taskId
+      && result.operationId === operationId
+      && record['task_id'] === taskId
+      && taskReceiptMatches
+      && operationReceiptMatches
+      && projectReceiptMatches;
+    return exact ? 'exact' : 'invalid';
   }
 
   protected isStaleTaskPayloadRejection(result: SyncRpcResult): boolean {
@@ -592,7 +731,7 @@ export abstract class TaskSyncOperationsBase {
     operationId?: string;
     auditRequest?: TaskPushRequest;
     isStillCurrent?: () => boolean;
-  }): Promise<boolean> {
+  }): Promise<TaskStaleReconciliationOutcome> {
     if (!this.isStaleTaskPayloadRejection(input.result)
       || !input.task?.id
       || !input.requestTaskSnapshot?.id
@@ -600,130 +739,277 @@ export abstract class TaskSyncOperationsBase {
       || !input.projectId
       || !input.operationId
       || input.writeIntent === 'task_soft_delete') {
-      return false;
+      return { status: 'unknown' };
     }
 
     if (input.isStillCurrent && !input.isStillCurrent()) {
-      return false;
+      return { status: 'unknown' };
     }
 
     const ownerUserId = input.ownerUserId ?? input.sourceUserId;
     const client = input.client === undefined ? this.getSupabaseClient() : input.client;
     if (!ownerUserId || !client) {
-      return false;
+      return { status: 'unknown' };
     }
 
-    try {
-      if (!this.hasConsistentStaleTaskIdentity(input.result, input.task.id, input.projectId, input.operationId)) {
-        return false;
-      }
-      if (!this.isExactRemoteTimestampStrictlyNewer(
-        input.requestVersion.updatedAt,
-        input.result.remoteUpdatedAt,
-      )) {
-        return false;
-      }
+    const receipt = this.classifyTaskWriteReceipt(
+      input.result,
+      input.task.id,
+      input.operationId,
+      input.projectId,
+    );
+    if (receipt === 'invalid') {
+      return { status: 'unknown' };
+    }
+    if (!this.isExactRemoteTimestampStrictlyNewer(
+      input.requestVersion.updatedAt,
+      input.result.remoteUpdatedAt,
+    )) {
+      return { status: 'unknown' };
+    }
 
-      const sessionBefore = await this.readClientSessionIdentity(client);
-      if (sessionBefore.userId !== ownerUserId) {
-        return false;
-      }
+    const proof = await this.proveTaskRpcReconciliation({
+      client,
+      task: input.requestTaskSnapshot,
+      projectId: input.projectId,
+      ownerUserId,
+      operationId: input.operationId,
+      originalResponsePresent: true,
+      receiptPresent: receipt === 'exact',
+      reason: 'stale_task_payload_remote_row_match',
+      responseUpdatedAt: input.result.remoteUpdatedAt,
+      baselineUpdatedAt: input.requestVersion.updatedAt,
+      requireStrictlyNewerThanBaseline: true,
+      isStillCurrent: input.isStillCurrent,
+    });
 
-      const { remoteRow, expectedRow } = await loadRemoteTaskWriteSnapshot(
-        client,
-        input.requestTaskSnapshot,
-        input.projectId,
-      );
-      if (!remoteRow || !this.isExactTaskRemoteIdentity(remoteRow, input.task.id, input.projectId)) {
-        return false;
-      }
-      const normalizedExpectedRow = this.normalizeStrictTaskWriteExpectedRow(expectedRow);
-      if (!normalizedExpectedRow
-        || normalizedExpectedRow['deleted_at'] !== null
-        || remoteRow['deleted_at'] !== null
-        || !this.areEquivalentReliableTimestamps(remoteRow['updated_at'], input.result.remoteUpdatedAt)
-        || !Object.keys(normalizedExpectedRow).every(key => Object.hasOwn(remoteRow, key))
-        || !doesRemoteTaskMatchExpectedWrite(remoteRow, normalizedExpectedRow)) {
-        return false;
-      }
-
-      const sessionAfter = await this.readClientSessionIdentity(client);
-      if (sessionAfter.userId !== ownerUserId
-        || sessionAfter.fence === null
-        || sessionBefore.fence === null
-        || sessionAfter.fence !== sessionBefore.fence
-        || (input.isStillCurrent && !input.isStillCurrent())) {
-        return false;
-      }
-
+    if (proof.status === 'proven') {
       const latestCurrentTask = this.taskStore?.getTask(input.task.id) ?? input.currentTask;
+      const remoteUpdatedAt = input.result.remoteUpdatedAt!;
       this.absorbVerifiedStaleTaskTimestamp(
         { ...input, currentTask: latestCurrentTask },
-        input.result.remoteUpdatedAt,
+        remoteUpdatedAt,
       );
       this.logger.info('pushTask: verified stale_task_payload no-op reconciled to authoritative remote row', {
         taskId: input.task.id,
         projectId: input.projectId,
         operationId: input.operationId,
-        remoteUpdatedAt: input.result.remoteUpdatedAt,
-        reconciliationReason: 'stale_task_payload_remote_row_match',
+        remoteUpdatedAt,
+        reconciliationReason: proof.evidence.reason,
         writeIntent: input.writeIntent,
       });
-      this.attachTaskRpcReconciliationEvidence(input.auditRequest, {
-        ownerUserId,
+      this.attachTaskRpcReconciliationEvidence(input.auditRequest, proof.evidence, 'reconciled');
+      return { status: 'reconciled' };
+    }
+
+    if (proof.status === 'different' || proof.status === 'deleted') {
+      this.attachTaskRpcReconciliationEvidence(input.auditRequest, proof.evidence, 'conflict');
+      this.logger.warn('pushTask: stale_task_payload reconciliation proved a different authoritative remote row', {
         taskId: input.task.id,
         projectId: input.projectId,
         operationId: input.operationId,
-        remoteUpdatedAt: input.result.remoteUpdatedAt!,
-        reason: 'stale_task_payload_remote_row_match',
+        proofStatus: proof.status,
+        differingFields: proof.evidence.comparison.differingFields,
+        receipt,
+      });
+      return { status: 'conflict', evidence: proof.evidence };
+    }
+
+    if (proof.status === 'tombstoned') {
+      this.logger.warn('pushTask: stale_task_payload reconciliation observed a fresh remote tombstone', {
+        taskId: input.task.id,
+        projectId: input.projectId,
+        operationId: input.operationId,
+        receipt,
+      });
+      return { status: 'tombstoned', tombstone: proof.tombstone };
+    }
+
+    this.logger.warn('pushTask: stale_task_payload no-op reconciliation proof remained unknown', {
+      taskId: input.task.id,
+      projectId: input.projectId,
+      operationId: input.operationId,
+      proofStatus: proof.status,
+      receipt,
+    });
+    return { status: 'unknown' };
+  }
+
+  protected async proveTaskRpcReconciliation(
+    input: TaskRpcReconciliationProofInput,
+  ): Promise<TaskRpcReconciliationProofOutcome> {
+    if (!input.task?.id
+      || !input.projectId
+      || !input.ownerUserId
+      || !input.operationId
+      || (input.isStillCurrent && !input.isStillCurrent())) {
+      return { status: 'unknown' };
+    }
+
+    try {
+      const sessionBefore = await this.readClientSessionIdentity(input.client);
+      if (sessionBefore.userId !== input.ownerUserId || sessionBefore.fence === null) {
+        return { status: 'unknown' };
+      }
+
+      const verifySessionStable = async (): Promise<boolean> => {
+        if (input.isStillCurrent && !input.isStillCurrent()) {
+          return false;
+        }
+        const sessionAfter = await this.readClientSessionIdentity(input.client);
+        return sessionAfter.userId === input.ownerUserId
+          && sessionAfter.fence !== null
+          && sessionAfter.fence === sessionBefore.fence;
+      };
+
+      const tombstone = await this.readTaskTombstoneForReconciliation(input.client, input.task.id);
+      if (tombstone) {
+        return await verifySessionStable()
+          ? { status: 'tombstoned', tombstone }
+          : { status: 'unknown' };
+      }
+
+      const { remoteRow, expectedRow } = await loadRemoteTaskWriteSnapshot(
+        input.client,
+        input.task,
+        input.projectId,
+      );
+      if (!(await verifySessionStable())) {
+        return { status: 'unknown' };
+      }
+      if (!remoteRow) {
+        return { status: 'absent' };
+      }
+      if (!this.isExactTaskRemoteIdentity(remoteRow, input.task.id, input.projectId)) {
+        return { status: 'unknown' };
+      }
+
+      const normalizedExpectedRow = this.normalizeStrictTaskWriteExpectedRow(expectedRow);
+      if (!normalizedExpectedRow) {
+        return { status: 'unknown' };
+      }
+      const expectedFields = Object.keys(normalizedExpectedRow);
+      const hasCompleteExpectedRow = expectedFields.every(key => (
+        Object.hasOwn(remoteRow, key) && remoteRow[key] !== undefined
+      ));
+      const rowUpdatedAt = remoteRow['updated_at'];
+      if (!hasCompleteExpectedRow || typeof rowUpdatedAt !== 'string' || rowUpdatedAt.length === 0) {
+        return { status: 'unknown' };
+      }
+
+      const differingFields = expectedFields.filter(key => (
+        buildActionQueuePayloadSignature(remoteRow[key])
+        !== buildActionQueuePayloadSignature(normalizedExpectedRow[key])
+      ));
+      const normalizedRowMatched = differingFields.length === 0;
+      const remoteTimestampMatched = input.responseUpdatedAt === undefined || input.responseUpdatedAt === null
+        ? true
+        : this.areEquivalentReliableTimestamps(rowUpdatedAt, input.responseUpdatedAt);
+      const comparison: TaskRpcReconciliationComparison = {
+        localRow: structuredClone(normalizedExpectedRow),
+        remoteRow: structuredClone(remoteRow),
+        differingFields,
+      };
+      const evidence: TaskRpcReconciliationComparisonEvidence = {
+        ownerUserId: input.ownerUserId,
+        taskId: input.task.id,
+        projectId: input.projectId,
+        operationId: input.operationId,
+        remoteUpdatedAt: input.responseUpdatedAt ?? rowUpdatedAt,
+        reason: input.reason,
         authoritativeSource: 'fresh-remote-task-row',
+        originalResponsePresent: input.originalResponsePresent,
+        receipt: { present: input.receiptPresent },
+        proof: {
+          ownerMatched: true,
+          sessionFenceStable: true,
+          leaseCurrent: true,
+          tombstoneAbsent: true,
+          normalizedRowMatched,
+          remoteTimestampMatched,
+        },
         fieldCoverage: {
           mode: 'full-write-row',
           complete: true,
-          fields: [...Object.keys(normalizedExpectedRow), 'updated_at'].sort(),
+          fields: [...new Set([...expectedFields, 'updated_at'])].sort(),
         },
-      });
-      return true;
-    } catch (error) {
-      this.logger.warn('pushTask: stale_task_payload no-op reconciliation read failed; keeping conflict', {
-        taskId: input.task.id,
-        projectId: input.projectId,
-        operationId: input.operationId,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return false;
+        comparison,
+      };
+
+      if (remoteRow['deleted_at'] !== null) {
+        return { status: 'deleted', evidence };
+      }
+      if (!normalizedRowMatched) {
+        return { status: 'different', evidence };
+      }
+
+      const rowMicros = this.parseExactRfc3339ToMicros(rowUpdatedAt);
+      const baselineMicros = this.parseExactRfc3339ToMicros(input.baselineUpdatedAt);
+      if (rowMicros === null
+        || baselineMicros === null
+        || !remoteTimestampMatched
+        || (input.requireStrictlyNewerThanBaseline && rowMicros <= baselineMicros)
+        || rowMicros < baselineMicros) {
+        return { status: 'unknown' };
+      }
+
+      return { status: 'proven', evidence };
+    } catch {
+      return { status: 'unknown' };
     }
   }
 
-  private hasConsistentStaleTaskIdentity(
-    result: SyncRpcResult,
-    taskId: string,
+  protected createTaskRpcReconciliationConflictError(
+    task: Task,
     projectId: string,
-    operationId: string,
-  ): boolean {
-    if (result.entityId !== undefined && result.entityId !== taskId) {
-      return false;
+    result: SyncRpcResult | undefined,
+    evidence: TaskRpcReconciliationComparisonEvidence,
+    requestOperationId?: string,
+  ): EnhancedError {
+    const remoteRow = evidence.comparison.remoteRow;
+    const deleted = remoteRow['deleted_at'] !== null && remoteRow['deleted_at'] !== undefined;
+    const remoteUpdatedAt = typeof remoteRow['updated_at'] === 'string'
+      ? remoteRow['updated_at']
+      : evidence.remoteUpdatedAt;
+    const enhanced = this.createRemoteNewerConflictError(
+      task.id,
+      projectId,
+      remoteUpdatedAt,
+      'remote-newer',
+      {
+        ...(typeof result?.operationId === 'string' ? { operationId: result.operationId } : {}),
+        localUpdatedAt: task.updatedAt ?? null,
+        rpcReason: result?.reason ?? evidence.reason,
+      },
+    );
+    const details = (enhanced as unknown as { details: Record<string, unknown> }).details;
+    Object.assign(details, {
+      ...(requestOperationId ? { requestContextOperationId: requestOperationId } : {}),
+      localEntity: structuredClone(task),
+      remoteEntity: this.projectDataService.rowToTask(
+        remoteRow as unknown as Partial<TaskRow>,
+      ),
+      localSnapshot: structuredClone(evidence.comparison.localRow),
+      remoteSnapshot: structuredClone(evidence.comparison.remoteRow),
+      remoteEvidenceKind: deleted ? 'deleted-task-row' : 'task-row',
+      remoteDeletedAt: deleted ? remoteRow['deleted_at'] : null,
+      reconciliation: { status: 'conflict', ...evidence },
+    });
+    return enhanced;
+  }
+  private async readTaskTombstoneForReconciliation(
+    client: SupabaseClient,
+    taskId: string,
+  ): Promise<TaskTombstoneRow | null> {
+    const { data, error } = await client
+      .from('task_tombstones')
+      .select('task_id, project_id, deleted_at, deleted_by')
+      .eq('task_id', taskId)
+      .maybeSingle();
+    if (error) {
+      throw supabaseErrorToError(error);
     }
-    if (result.operationId !== undefined && result.operationId !== operationId) {
-      return false;
-    }
-    const raw = result.raw;
-    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-      const record = raw as Record<string, unknown>;
-      for (const key of ['task_id', 'taskId', 'entity_id']) {
-        const value = record[key];
-        if (value !== undefined && value !== taskId) {
-          return false;
-        }
-      }
-      for (const key of ['project_id', 'projectId']) {
-        const value = record[key];
-        if (value !== undefined && value !== projectId) {
-          return false;
-        }
-      }
-    }
-    return true;
+    return (data as TaskTombstoneRow | null) ?? null;
   }
 
   private isExactTaskRemoteIdentity(
@@ -831,22 +1117,10 @@ export abstract class TaskSyncOperationsBase {
     return BigInt(baseMs - offsetMinutes * 60_000) * 1_000n + fractionMicros;
   }
 
-  private attachTaskRpcReconciliationEvidence(
+  protected attachTaskRpcReconciliationEvidence(
     request: TaskPushRequest | undefined,
-    evidence: {
-      ownerUserId: string;
-      taskId: string;
-      projectId: string;
-      operationId: string;
-      remoteUpdatedAt: string;
-      reason: string;
-      authoritativeSource: string;
-      fieldCoverage: {
-        mode: string;
-        complete: boolean;
-        fields: string[];
-      };
-    },
+    evidence: TaskRpcReconciliationEvidence,
+    status: 'reconciled' | 'conflict' = 'reconciled',
   ): void {
     const audit = request?.dataSafetyRpcAudit;
     if (!request || !audit || request.dataSafetyRpcAuditRecorded) {
@@ -857,7 +1131,7 @@ export abstract class TaskSyncOperationsBase {
       result: {
         ...audit.result,
         reconciliation: {
-          status: 'reconciled',
+          status,
           ...evidence,
         },
       } as SyncRpcResult,

@@ -16,7 +16,7 @@ import type {
   TaskPushExecutionOutcome,
   TaskPushRequest,
 } from './task-sync-operations.types';
-import type { TaskWriteIntent } from '../../../../services/sync-rpc-client.service';
+import type { SyncRpcResult, TaskWriteIntent } from '../../../../services/sync-rpc-client.service';
 import type { TaskReplayRemoteEvidenceReadResult } from '../../../../services/queue-conflict-recovery.helpers';
 import type { RetryQueueUnknownOutcomeReconcileResult } from './retry-queue.types';
 import { TaskSyncPushFailureController } from './task-sync-push-failure.controller';
@@ -215,21 +215,65 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
       return this.createRemoteTombstoneReplayConflict(fence, observedTombstone);
     }
 
-    // 每次 ActionQueue 重放前先核对完整远端快照：若上一轮写入已提交但响应丢失，
-    // 直接按成功结算；只有权威快照明确未命中且 RPC 幂等边界可用时才允许重放。
-    const preflightOutcome = await this.reconcileTaskReplayOutcome(
-      activeClient,
-      fence,
-      'preflight',
-    );
-    if (!fence.isCurrent()) return { outcome: 'stale' };
-    if (preflightOutcome === 'settled') return { outcome: 'applied' };
-    if (preflightOutcome !== 'replay') return { outcome: 'deferred', reason: 'remote-outcome-unknown' };
-
+    // 每次 ActionQueue 重放前先核对完整远端快照：只有 owner/session/fence/tombstone
+    // 与完整 normalized row 全部成立时，才允许把“上一轮响应缺失”结算为 applied。
     const requestVersion = captureSyncResponseVersion(fence.durableTask);
     const requestTaskSnapshot = structuredClone(fence.durableTask);
+    const preflightProof = await this.proveTaskRpcReconciliation({
+      client: activeClient,
+      task: requestTaskSnapshot,
+      projectId: fence.projectId,
+      ownerUserId: fence.sourceUserId,
+      operationId: fence.actionOperationId,
+      originalResponsePresent: false,
+      receiptPresent: false,
+      reason: 'preflight_remote_row_match',
+      responseUpdatedAt: null,
+      baselineUpdatedAt: requestVersion.updatedAt,
+      requireStrictlyNewerThanBaseline: false,
+      isStillCurrent: fence.isCurrent,
+    });
+    if (!fence.isCurrent()) return { outcome: 'stale' };
+    if (preflightProof.status === 'proven') {
+      this.beginTaskReplayTransportAudit(request, fence.actionOperationId, requestVersion);
+      this.attachTaskRpcReconciliationEvidence(request, preflightProof.evidence, 'reconciled');
+      this.recordTaskRpcWriteAudit(request);
+      this.logger.info('queue-only task replay preflight reconciled committed remote write', {
+        taskId: fence.durableTask.id,
+        projectId: fence.projectId,
+        operationId: fence.actionOperationId,
+        stage: 'preflight',
+        reconciliationReason: preflightProof.evidence.reason,
+      });
+      return { outcome: 'applied' };
+    }
+    if (preflightProof.status === 'deleted') {
+      this.beginTaskReplayTransportAudit(request, fence.actionOperationId, requestVersion);
+      this.attachTaskRpcReconciliationEvidence(request, preflightProof.evidence, 'conflict');
+      this.recordTaskRpcWriteAudit(request);
+      return {
+        outcome: 'conflict',
+        error: this.createTaskRpcReconciliationConflictError(
+          fence.durableTask,
+          fence.projectId,
+          undefined,
+          preflightProof.evidence,
+          fence.actionOperationId,
+        ),
+      };
+    }
+    if (preflightProof.status === 'tombstoned') {
+      return this.createRemoteTombstoneReplayConflict(fence, preflightProof.tombstone);
+    }
+    if (preflightProof.status === 'unknown') {
+      return { outcome: 'deferred', reason: 'remote-outcome-unknown' };
+    }
+    if (!this.shouldUseSyncRpc()) {
+      return { outcome: 'deferred', reason: 'remote-outcome-unknown' };
+    }
+    let result: SyncRpcResult;
     try {
-      const result = await this.syncRpcClient!.upsertTask({
+      result = await this.syncRpcClient!.upsertTask({
         operationId: fence.actionOperationId,
         task: fence.durableTask,
         projectId: fence.projectId,
@@ -238,92 +282,202 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
         abortSignal: fence.leaseSignal,
         isCurrent: fence.isCurrent,
       });
-      if (this.hasExactTaskReplayReceipt(result, fence)
-        && this.isStaleTaskPayloadRejection(result)) {
-        this.beginTaskRpcWriteAudit(request, fence.actionOperationId, result, requestVersion);
-        const reconciled = await this.reconcileStaleTaskPayloadNoop({
-          client: activeClient,
-          result,
-          task: fence.durableTask,
-          requestTaskSnapshot,
-          currentTask: this.taskStore?.getTask(fence.durableTask.id) ?? null,
-          projectId: fence.projectId,
-          requestVersion,
-          sourceUserId: fence.sourceUserId,
-          ownerUserId: fence.sourceUserId,
-          writeIntent: fence.writeIntent,
-          operationId: fence.actionOperationId,
-          auditRequest: request,
-          isStillCurrent: fence.isCurrent,
-        });
-        if (!fence.isCurrent()) return { outcome: 'stale' };
-        if (reconciled) {
-          this.recordTaskRpcWriteAudit(request);
-          this.logger.info('queue-only task replay reconciled verified stale_task_payload no-op', {
-            taskId: fence.durableTask.id,
-            projectId: fence.projectId,
-            operationId: fence.actionOperationId,
-            remoteUpdatedAt: result.remoteUpdatedAt,
-            reconciliationReason: 'stale_task_payload_remote_row_match',
-          });
-          return { outcome: 'applied' };
-        }
-        this.recordTaskRpcWriteAudit(request);
-      }
-      const classified = this.classifyTaskReplayResult(result, fence);
-      return classified ?? await this.settleTaskReplayAfterUncertainDispatch(activeClient, fence, result);
     } catch (error) {
-      return await this.settleTaskReplayAfterUncertainDispatch(activeClient, fence, error);
+      this.beginTaskReplayTransportAudit(request, fence.actionOperationId, requestVersion);
+      return await this.settleTaskReplayAfterUncertainDispatch(
+        activeClient,
+        fence,
+        request,
+        { error },
+      );
     }
+
+    const receipt = this.classifyTaskWriteReceipt(
+      result,
+      fence.durableTask.id,
+      fence.actionOperationId,
+      fence.projectId,
+    );
+    if ((result.status === 'applied' || result.status === 'idempotent-replay')
+      && receipt === 'exact'
+      && result.reason !== 'replay_fence_stale'
+      && fence.isCurrent()) {
+      return { outcome: 'applied' };
+    }
+
+    this.beginTaskRpcWriteAudit(request, fence.actionOperationId, result, requestVersion);
+    if (!fence.isCurrent() || result.reason === 'replay_fence_stale') {
+      this.recordTaskRpcWriteAudit(request);
+      return { outcome: 'stale' };
+    }
+
+    if (this.isStaleTaskPayloadRejection(result)) {
+      if (receipt === 'invalid') {
+        this.recordTaskRpcWriteAudit(request);
+        return { outcome: 'deferred', reason: 'remote-outcome-unknown' };
+      }
+      const reconciliation = await this.reconcileStaleTaskPayloadNoop({
+        client: activeClient,
+        result,
+        task: fence.durableTask,
+        requestTaskSnapshot,
+        currentTask: this.taskStore?.getTask(fence.durableTask.id) ?? null,
+        projectId: fence.projectId,
+        requestVersion,
+        sourceUserId: fence.sourceUserId,
+        ownerUserId: fence.sourceUserId,
+        writeIntent: fence.writeIntent,
+        operationId: fence.actionOperationId,
+        auditRequest: request,
+        isStillCurrent: fence.isCurrent,
+      });
+      this.recordTaskRpcWriteAudit(request);
+      if (!fence.isCurrent()) return { outcome: 'stale' };
+      if (reconciliation.status === 'reconciled') {
+        this.logger.info('queue-only task replay reconciled verified stale_task_payload no-op', {
+          taskId: fence.durableTask.id,
+          projectId: fence.projectId,
+          operationId: fence.actionOperationId,
+          remoteUpdatedAt: result.remoteUpdatedAt,
+          reconciliationReason: 'stale_task_payload_remote_row_match',
+        });
+        return { outcome: 'applied' };
+      }
+      if (reconciliation.status === 'conflict') {
+        return {
+          outcome: 'conflict',
+          error: this.createTaskRpcReconciliationConflictError(
+            fence.durableTask,
+            fence.projectId,
+            result,
+            reconciliation.evidence,
+            fence.actionOperationId,
+          ),
+        };
+      }
+      if (reconciliation.status === 'tombstoned') {
+        return this.createRemoteTombstoneReplayConflict(fence, reconciliation.tombstone);
+      }
+      if (receipt === 'exact') {
+        return this.classifyTaskReplayResult(result, fence)
+          ?? { outcome: 'deferred', reason: 'remote-outcome-unknown' };
+      }
+      return { outcome: 'deferred', reason: 'remote-outcome-unknown' };
+    }
+
+    const classified = this.classifyTaskReplayResult(result, fence);
+    if (classified) {
+      this.recordTaskRpcWriteAudit(request);
+      return classified;
+    }
+    return await this.settleTaskReplayAfterUncertainDispatch(
+      activeClient,
+      fence,
+      request,
+      { response: result },
+    );
   }
 
   private async settleTaskReplayAfterUncertainDispatch(
     client: SupabaseClient,
     fence: TaskActionQueueReplayFence,
-    dispatchFailure?: unknown,
+    request: TaskPushRequest,
+    dispatch: { response?: SyncRpcResult; error?: unknown },
   ): Promise<TaskActionQueueReplayResult> {
-    if (!fence.isCurrent()) return { outcome: 'stale' };
-    const reconcileOutcome = await this.reconcileTaskReplayOutcome(
-      client,
-      fence,
-      'post-dispatch',
-      dispatchFailure,
-    );
-    if (!fence.isCurrent()) return { outcome: 'stale' };
-    if (reconcileOutcome === 'settled') return { outcome: 'applied' };
-    if (reconcileOutcome === 'replay') return await this.handoffTaskReplay(fence);
-    return { outcome: 'deferred', reason: 'remote-outcome-unknown' };
-  }
+    if (!fence.isCurrent()) {
+      this.recordTaskRpcWriteAudit(request);
+      return { outcome: 'stale' };
+    }
 
-  private async reconcileTaskReplayOutcome(
-    client: SupabaseClient,
-    fence: TaskActionQueueReplayFence,
-    stage: 'preflight' | 'post-dispatch',
-    dispatchError?: unknown,
-  ): Promise<RetryQueueUnknownOutcomeReconcileResult> {
-    const outcome = await this.reconcileTaskWriteAgainstRemote(
+    const response = dispatch.response;
+    const responseReceipt = response
+      ? this.classifyTaskWriteReceipt(
+        response,
+        fence.durableTask.id,
+        fence.actionOperationId,
+        fence.projectId,
+      )
+      : 'missing';
+    const responseUpdatedAt = response?.remoteUpdatedAt ?? response?.serverUpdatedAt ?? null;
+    const proof = await this.proveTaskRpcReconciliation({
       client,
-      fence.durableTask,
-      fence.projectId,
-      this.shouldUseSyncRpc(),
-    );
-    if (outcome === 'settled') {
+      task: fence.durableTask,
+      projectId: fence.projectId,
+      ownerUserId: fence.sourceUserId,
+      operationId: fence.actionOperationId,
+      originalResponsePresent: response !== undefined,
+      receiptPresent: responseReceipt === 'exact',
+      reason: 'post_dispatch_remote_row_match',
+      responseUpdatedAt,
+      baselineUpdatedAt: fence.durableTask.updatedAt ?? null,
+      requireStrictlyNewerThanBaseline: false,
+      isStillCurrent: fence.isCurrent,
+    });
+
+    if (!fence.isCurrent()) {
+      this.recordTaskRpcWriteAudit(request);
+      return { outcome: 'stale' };
+    }
+    if (proof.status === 'proven' && responseReceipt !== 'invalid') {
+      this.attachTaskRpcReconciliationEvidence(request, proof.evidence);
+      this.recordTaskRpcWriteAudit(request);
       this.logger.info('queue-only task replay reconciled committed remote write', {
         taskId: fence.durableTask.id,
         projectId: fence.projectId,
         operationId: fence.actionOperationId,
-        stage,
+        stage: 'post-dispatch',
+        reconciliationReason: proof.evidence.reason,
       });
-    } else if (outcome === 'unknown') {
-      this.logger.warn('queue-only task replay blocked because remote outcome is unknown', {
+      return { outcome: 'applied' };
+    }
+    if (proof.status === 'deleted') {
+      this.attachTaskRpcReconciliationEvidence(request, proof.evidence, 'conflict');
+      this.recordTaskRpcWriteAudit(request);
+      this.logger.warn('queue-only task replay observed a fresh deleted task row during reconciliation', {
         taskId: fence.durableTask.id,
         projectId: fence.projectId,
         operationId: fence.actionOperationId,
-        stage,
-        error: dispatchError === undefined ? undefined : this.describeReplayError(dispatchError),
       });
+      return {
+        outcome: 'conflict',
+        error: this.createTaskRpcReconciliationConflictError(
+          fence.durableTask,
+          fence.projectId,
+          response,
+          proof.evidence,
+          fence.actionOperationId,
+        ),
+      };
     }
-    return outcome;
+    if (proof.status === 'tombstoned') {
+      this.recordTaskRpcWriteAudit(request);
+      this.logger.warn('queue-only task replay observed a fresh remote tombstone during reconciliation', {
+        taskId: fence.durableTask.id,
+        projectId: fence.projectId,
+        operationId: fence.actionOperationId,
+      });
+      return this.createRemoteTombstoneReplayConflict(fence, proof.tombstone);
+    }
+    if (((proof.status === 'different' || proof.status === 'absent')
+      || (proof.status === 'proven' && responseReceipt === 'invalid'))
+      && this.shouldUseSyncRpc()) {
+      try {
+        return await this.handoffTaskReplay(fence);
+      } finally {
+        this.recordTaskRpcWriteAudit(request);
+      }
+    }
+
+    this.recordTaskRpcWriteAudit(request);
+    this.logger.warn('queue-only task replay blocked because remote outcome is unknown', {
+      taskId: fence.durableTask.id,
+      projectId: fence.projectId,
+      operationId: fence.actionOperationId,
+      stage: 'post-dispatch',
+      proofStatus: proof.status,
+      error: dispatch.error === undefined ? undefined : this.describeReplayError(dispatch.error),
+    });
+    return { outcome: 'deferred', reason: 'remote-outcome-unknown' };
   }
 
   private handleTaskReplayAmbiguousFailure(
