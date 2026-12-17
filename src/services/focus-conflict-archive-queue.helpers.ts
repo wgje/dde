@@ -4,6 +4,7 @@ import type { DeadLetterItem, QueuedAction } from './action-queue.types';
 import type { FocusConflictArchiveRecord } from './focus-conflict-archive.helpers';
 import { canonicalizePersistedValue } from './action-queue-identity.helpers';
 import { getQueuedActionOperationIdentity } from './action-queue-outbox-normalization.helpers';
+import { decodeFocusConflictSourceObservation, encodeFocusConflictSourceObservation } from './focus-conflict-source-observation.helpers';
 
 type Row = Record<string, unknown>;
 function row(value: unknown): Row | null {
@@ -24,27 +25,45 @@ function material(action: Row, json = false): string {
 export function filterArchivedFocusActions<T>(items: readonly T[], archive: FocusConflictArchiveRecord | null): T[] {
   if (!archive || (!archive.archives.length && !archive.projectResolutions?.length
     && !archive.supersededAttempts?.length)) return [...items];
-  const archived = new Map<string, { signature: string; operation: string | null; project?: ProjectConflictResolutionArchive }>();
+  const archived = new Map<string, { signatures: Set<string>; comparison: string; operation: string | null; project?: ProjectConflictResolutionArchive }>();
   const addArchived = (source: DeadLetterItem, project?: ProjectConflictResolutionArchive): void => {
     const action = source.action as unknown as Row;
+    const signatures = new Set([material(action, !!project)]);
+    let comparison = material(action, !!project);
+    if (source.action.entityType === 'focus-session') {
+      const observation = encodeFocusConflictSourceObservation(source);
+      if (!observation) throw new Error('Invalid Focus archived representation');
+      comparison = material(observation.item.action as unknown as Row);
+      signatures.add(comparison);
+    }
     for (const alias of aliases(action)) {
-      const signature = material(action, !!project);
-      if (archived.has(alias) && (archived.get(alias)?.signature !== signature
-        || archived.get(alias)?.operation !== getQueuedActionOperationIdentity(action['operationId']))) throw new Error('Focus archive action identity conflict');
-      archived.set(alias, { signature, operation: getQueuedActionOperationIdentity(action['operationId']), project });
+      const existing = archived.get(alias);
+      const operation = getQueuedActionOperationIdentity(action['operationId']);
+      if (existing && (existing.comparison !== comparison || existing.operation !== operation)) {
+        throw new Error('Focus archive action identity conflict');
+      }
+      if (existing) for (const signature of signatures) existing.signatures.add(signature);
+      else archived.set(alias, { signatures, comparison, operation, project });
     }
   };
-  for (const entry of archive.archives) addArchived(entry.item);
+  const addObservations = (source: { sourceObservations?: unknown[] }): void => {
+    for (const observation of source.sourceObservations ?? []) {
+      const item = decodeFocusConflictSourceObservation(observation);
+      if (!item) throw new Error('Invalid Focus archived source observation');
+      addArchived(item);
+    }
+  };
+  for (const entry of archive.archives) { addArchived(entry.item); addObservations(entry); }
   for (const entry of archive.projectResolutions ?? []) {
     addArchived(entry.item, entry.decision === 'superseded-by-user-conflict-resolution' ? entry : undefined);
   }
-  for (const attempt of archive.supersededAttempts ?? []) addArchived(attempt.item);
+  for (const attempt of archive.supersededAttempts ?? []) { addArchived(attempt.item); addObservations(attempt); }
   return items.filter(item => {
     const action = row(item);
     if (!action) return true;
     const matches = aliases(action).flatMap(alias => archived.has(alias) ? [archived.get(alias)!] : []);
     if (matches.length === 0) return true;
-    if (matches.some(entry => entry.signature !== material(action, !!entry.project)
+    if (matches.some(entry => !entry.signatures.has(material(action, !!entry.project))
       || entry.operation !== getQueuedActionOperationIdentity(action['operationId']))) {
       throw new Error('Focus archive action identity has different payload; refusing replay');
     }
