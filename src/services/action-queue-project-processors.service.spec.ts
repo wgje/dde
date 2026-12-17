@@ -1104,6 +1104,25 @@ describe('ActionQueueProjectProcessorsService', () => {
     expect(actionQueue.moveToDeadLetterDurablyForOwner).not.toHaveBeenCalled();
   });
 
+  it('settles a readiness deferral already handed to the exact durable project retry payload', async () => {
+    const project = createProject({ id: 'proj-deferred-handed-off', pendingSync: true, syncSource: 'synced' });
+    const action = projectAction('update', project);
+    const payload = action.payload as ProjectPayload;
+    retryQueue.findItemForOwner.mockReturnValueOnce({
+      data: payload.project, sourceUserId: payload.sourceUserId,
+      taskIdsToDelete: payload.taskIdsToDelete,
+      taskDeleteBaseUpdatedAtMap: payload.taskDeleteBaseUpdatedAtMap,
+    } as never);
+    projectSave.save.mockResolvedValueOnce({
+      success: false, deferred: true, projectPushed: false, retryEnqueued: ['project:proj-deferred-handed-off'],
+      failureReason: 'project sync deferred by network awareness',
+    });
+    expect(await processor('project:update')(action)).toBe(true);
+    expect(actionQueue.deferRetry).not.toHaveBeenCalled();
+    expect(actionQueue.failRetry).not.toHaveBeenCalled();
+    expect(actionQueue.markActionSyncedRemotely).not.toHaveBeenCalled();
+  });
+
   it('project:delete 成功时应携带 operationId 并清理同项目挂起 mutation', async () => {
     const action = projectDeleteAction('proj-delete-queued');
 

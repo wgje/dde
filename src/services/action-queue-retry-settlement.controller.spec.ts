@@ -4,7 +4,7 @@ import { QUEUE_CONFIG } from '../config';
 import { AuthService } from './auth.service';
 import { ActionQueueOwnerStorageService } from './action-queue-owner-storage.service';
 import { ActionQueueRetrySettlementController } from './action-queue-retry-settlement.controller';
-import { buildAuthPendingRetryError } from './action-queue-retry-errors';
+import { buildAuthPendingRetryError, buildProjectSyncRetryError } from './action-queue-retry-errors';
 import { ActionQueueSchedulerService } from './action-queue-scheduler.service';
 import { ActionQueueStorageService, LOCAL_QUEUE_CONFIG } from './action-queue-storage.service';
 import { getQueuedActionSkipDecision } from './action-queue-processing.helpers';
@@ -140,6 +140,39 @@ function durableTaskAuthFixture() {
   };
 }
 const terminal = 'permission denied';
+describe('project readiness durable retry settlement', () => {
+  it.each(['project sync deferred by network awareness', 'supabase client unavailable for project sync'])(
+    'retains payload and budget across durable reload for %s', async failureReason => {
+      const h = durableTaskAuthFixture();
+      const schedule = vi.spyOn(h.storage, 'scheduleRetry').mockImplementation(() => {});
+      const project = { id: crypto.randomUUID(), name: 'Offline', description: '', createdDate: '2026-12-17', tasks: [], connections: [] };
+      const original: QueuedAction = {
+        id: crypto.randomUUID(), operationId: crypto.randomUUID(), entityType: 'project',
+        entityId: project.id, type: 'update', payload: { project, sourceUserId: h.owner },
+        timestamp: 1, localCommittedAt: 1, retryCount: LOCAL_QUEUE_CONFIG.MAX_RETRIES,
+        syncState: 'syncing', priority: 'normal',
+      };
+      const error = buildProjectSyncRetryError({ success: false, deferred: true, failureReason }, 'project:update', project.id);
+      try {
+        await h.backup.backupQueue([original], h.owner);
+        h.queue.set([original]);
+        for (let i = 0; i < 3; i++) {
+          expect(await h.storage.handleRetryDurably(h.queue()[0], error)).toBe('retry');
+          const durable = await h.backup.restoreQueue(h.owner);
+          expect(durable).toHaveLength(1);
+          expect(durable![0]).toMatchObject({
+            id: original.id, operationId: original.operationId, payload: original.payload,
+            retryCount: original.retryCount, errorType: 'deferred', syncState: 'retry_scheduled',
+          });
+          h.storage.reset();
+          await h.storage.loadQueueFromStorage();
+          expect(h.queue()[0].operationId).toBe(original.operationId);
+        }
+        expect(await h.backup.restoreDeadLetters(h.owner)).toEqual(null);
+      } finally { schedule.mockRestore(); h.dispose(); }
+    },
+  );
+});
 describe('task auth-pending recovery settlement', () => {
   it.each(['create', 'update'] as const)(
     'keeps exact task:%s auth-pending retryable at the base delay without burning budget',
