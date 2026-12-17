@@ -574,6 +574,8 @@ ActionQueue 中可执行的 pending 项会在恢复前检查 `id` 和 UUID `oper
 
 冲突解决后的原始镜像仍保留，确认记录使用固定长度摘要并兼容旧格式。容量不足时会停止结算，不能以清除证据来腾出空间。严格恢复包与用于核查的原始证据用途不同，原始证据不能直接当作可恢复工作状态导入。
 
+主表原始证据会保留实际存储键、表结构和异常行，额外元数据也不会被静默丢弃。二进制、Blob、Map/Set 及循环或共享引用会带类型和引用信息导出；超出读取预算或无法安全读取的部分明确标为不完整，其余材料继续保留。证据包可能包含本机无法证明账号归属的记录，只能用于本机检查，不会把这些记录改标成当前账号或自动恢复、重放。原始数据库仍应保留。
+
 ## 候选状态（2026-12-15，未部署）
 
 storage 候选仍在补两个 root review 缺口，不能视为最终冻结或生产已通过。完整包对无法按 JSON 保真的值（NaN、Map、稀疏数组、超预算深度/共享结构）typed fail-closed 的开发实现已通过 root UI **115 绿**与 preview guard **322 scenarios 绿**；canonical 递归挂起（127 调用）仍是已知风险。生产仍为 PR138 commit `08427428`（Cloudflare 5 stages success），当前未部署。今日 ADB 只读 refetch 证据保存在 `D:/Tools/artemis-local/adb-direct-readback-20261215/formal-gate-raw-v5-adb-refetch-20261215.json`（10697 bytes，SHA256 `3C40F6E49F821E1D567327A81CF63225794690ED40E647823BC93BCA8A627F32`）；不记录 payload、实体 ID 或凭据。

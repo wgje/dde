@@ -157,6 +157,25 @@ Capacity exhaustion blocks settlement rather than deleting retained evidence.
 Older marker formats remain readable. Automatic promotion alone does not
 authorize removal of a concurrent fallback writer's data.
 
+### Primary raw evidence
+
+Primary evidence captures projects, tasks, connections, metadata and sync
+cursors in one existing-database readonly cursor transaction. Each row carries
+its physical primary key and observed object-store schema. Missing or unread
+stores, aborts and wrong schemas are explicit coverage failures, not empty
+tables. The device-scoped envelope has ownerProven=false and restorable=false;
+retaining a foreign row does not attribute it to the exporting account.
+
+The primary value codec is iterative. Ordinary JSON rows keep their shape;
+special structured-clone values use a flat StructuredCloneGraph envelope with
+reference IDs, preserving cycles/shared references, Map/Set entries, binary
+buffers and view offsets, Blob/File bytes, dates and special scalars. Ordinary
+object and Error accessors are inspected without invocation; exotic subclasses
+and proxies are outside this guarantee. Per-row node, entry, depth and binary-byte budgets return
+explicit partial evidence and paths when exhausted. Such a descriptor is an
+inspection aid, never a complete replacement for the retained database bytes.
+The generic raw-evidence serializer retains its independent rejection rules.
+
 Minimum:
 
 ```bash
