@@ -115,6 +115,8 @@ export interface ConnectionReadiness {
 /** 批量同步结果 */
 export interface BatchSyncResult {
   success: boolean;
+  /** Preflight is temporarily unavailable; retain the operation without charging a failed attempt. */
+  deferred?: boolean;
   conflict?: boolean;
   remoteData?: Project;
   newVersion?: number;

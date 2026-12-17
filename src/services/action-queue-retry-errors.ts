@@ -24,6 +24,7 @@ import { isPermanentFailureError } from '../utils/permanent-failure-error';
 /** 项目同步结果形态（pushProjectWithResult 的返回契约）。 */
 export type ProjectSyncResult = {
   success: boolean;
+  deferred?: boolean;
   conflict?: boolean;
   remoteData?: Project;
   newVersion?: number;
@@ -195,6 +196,7 @@ export function buildProjectSyncRetryError(
     message: result.failureReason?.trim() || `${actionType} 未提供失败原因`,
     details: {
       reason: 'project-sync-failed',
+      ...(result.deferred ? { retryable: true, deferred: true } : {}),
       actionType,
       projectId,
       projectPushed: result.projectPushed ?? null,
