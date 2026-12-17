@@ -11,6 +11,21 @@
 
 ## Actual production/live evidence and remaining work
 
+### Independent review hold — 2026-12-18
+
+- PR158 merged as `bb45e7e0bd1f8ad4c2a6bc70f53c368daffd4456` after three successful checks. Its production dispatch [50135924828](https://github.com/wgje/dde/actions/runs/50135924828) was cancelled before upload when independent review found three P1 gaps. Merge and CI success do not supersede that release hold.
+- The actual stale-task RPC response omits operation/entity receipt IDs. A fixture containing those IDs incorrectly exercised only the strict receipt branch; the fallback reconciliation also needs fresh owner/session/lease/full-row proof and an audit retaining the original rejected response. Missing receipt IDs must never be synthesized as a server ACK.
+- A retained queue item does not prove coverage of a newly tracked local change. Queue deduplication must bind the exact durable payload rather than suppressing every new tracker fact after a runtime reset.
+- A successful in-flight save must not clear a later tracker change merely because `markLocalChanges()` was not called. Dirty-state cleanup must compare the current tracker evidence with the evidence captured for the request, preserving unknown or changed facts for the next save.
+- Follow-up implementation is isolated on `codex/sync-final-fence-20261218`. Production acceptance remains RED; the production receipt below remains the latest confirmed publication until a newer canonical deployment and authenticated readback exist.
+
+### P1 follow-up local verification — 2026-12-18
+
+- Missing-ID stale responses, preflight and post-dispatch reconciliation now share fresh owner/session/fence/tombstone/full-row proof. Complete differing rows produce inspectable conflicts; incomplete reads remain unknown. Raw responses and both comparison rows remain separate evidence; request identity never becomes a server receipt.
+- Persistence checks exact queued payload/write-plan coverage, task-delete baselines and task intent fields. Success cleanup uses project-specific tracker revisions; a different project advancing the global revision no longer strands a confirmed save. Unknown post-save tracker evidence retains a local settlement receipt and performs read-only rechecks, completing local settlement without a second cloud command when evidence recovers. This in-memory receipt is not claimed as a durable crash-recovery protocol.
+- Root ran coordinator plus real-tracker integration **166/166**, task operations **149/149**, contracts **160 files / 1562 tests**, docs validation and typecheck successfully. The independent real-tracker integration uses actual `ChangeTrackerService` and `ProjectSaveEntityStateService`: FP1 consumption, concurrent FP2 retention and cross-project revision behavior all pass. Earlier red runs are preserved in the task history. These checks do not establish production acceptance or the complete device matrix.
+- Ego resume still found space 1 and the flagged main process. The helper tests passed 7/7; the Start Menu shortcut remains an explicitly unmodified permission-denied entry. Historical missing-space events have no per-event attribution, and are not described as user closure.
+
 ### Follow-up candidate validation — 2026-12-18
 
 - Candidate branch `codex/recovery-export-evidence-20261218`, based on `3bf3890c`: clean persistence no longer manufactures project timestamps/commands; rejected stale task payloads require fresh full-row agreement before reconciliation. Raw rejected receipts and separate reconciliation evidence remain exportable. These changes have not yet passed production acceptance.
