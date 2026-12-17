@@ -45,8 +45,10 @@
           }
         } @else if (conflictCount() > 0) {
           <span class="text-red-600 dark:text-red-400">{{ conflictCount() }} 个冲突</span>
-        } @else if (pendingCount() > 0) {
-          {{ pendingCount() }} 待同步
+        } @else if (pendingSyncTotal() > 0) {
+          {{ pendingSyncTotal() }} 项待同步
+        } @else if (backgroundSyncNotice() !== null) {
+          后台同步待确认
         } @else if (!isOnline()) {
           离线
         } @else if (isUpgradeRequired()) {
@@ -128,8 +130,10 @@
           后台同步中
         } @else if (conflictCount() > 0) {
           {{ conflictCount() }} 个冲突待处理
-        } @else if (pendingCount() > 0) {
-          {{ pendingCount() }} 项待同步
+        } @else if (pendingSyncTotal() > 0) {
+          {{ pendingSyncTotal() }} 项待同步
+        } @else if (backgroundSyncNotice() !== null) {
+          后台同步待确认
         } @else if (!isOnline()) {
           离线，本地可用
         } @else if (isUpgradeRequired()) {

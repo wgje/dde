@@ -15,6 +15,7 @@ import {
 } from '../../../../services/sync-rpc-client.service';
 import { SupabaseClientService } from '../../../../services/supabase-client.service';
 import { PermanentFailureError } from '../../../../utils/permanent-failure-error';
+import { createRetryDeferredError, isRetryDeferredError } from '../../../../utils/retry-deferred-error';
 import {
   createBrowserNetworkSuspendedError,
   isBrowserNetworkSuspendedWindow,
@@ -52,11 +53,18 @@ import type { RemoteTaskFreshness, TaskActionQueueReplayFence, TaskActionQueueRe
   TaskActionQueueReplayResult, TaskPushRequest } from './task-sync-operations.types';
 import { loadRemoteTaskWriteSnapshot } from './task-sync-push-write-snapshot.helpers';
 
+const STALE_ATTACHMENT_CHANGED_FIELDS: ReadonlySet<string> = new Set([
+  'title', 'content', 'stage', 'parent_id', 'order', 'rank', 'status', 'x', 'y',
+  'short_id', 'priority', 'due_date', 'expected_minutes', 'cognitive_load',
+  'wait_minutes', 'tags', 'completed_at', 'parking_meta', 'attention_meta', 'attachments',
+]);
+const durableTaskAuditFailures = new WeakSet<TaskPushRequest>();
 
 export interface TaskRpcReconciliationComparison {
   localRow: Record<string, unknown>;
   remoteRow: Record<string, unknown>;
   differingFields: string[];
+  ignoredDifferingFields?: string[];
 }
 
 export interface TaskRpcReconciliationEvidence {
@@ -96,6 +104,7 @@ export interface TaskRpcReconciliationProofInput {
   responseUpdatedAt?: string | null;
   baselineUpdatedAt?: string | null;
   requireStrictlyNewerThanBaseline?: boolean;
+  writeIntent?: TaskWriteIntent;
   isStillCurrent?: () => boolean;
 }
 
@@ -566,8 +575,16 @@ export abstract class TaskSyncOperationsBase {
     if (!audit || request.dataSafetyRpcAuditRecorded) {
       return;
     }
+    if (durableTaskAuditFailures.has(request)) {
+      throw createRetryDeferredError(
+        'Task reconciliation audit is not durable; retaining the original operation.',
+      );
+    }
 
-    this.dataSafetyWriteAudit.recordWrite({
+    const requireDurable = (
+      audit.result as SyncRpcResult & { reconciliation?: { status?: unknown } }
+    ).reconciliation?.status === 'reconciled';
+    const input = {
       ownerUserId: request.dataSafetyOwnerUserId ?? request.sourceUserId,
       operationId: audit.operationId,
       sourceUserId: request.sourceUserId,
@@ -583,7 +600,20 @@ export abstract class TaskSyncOperationsBase {
       retryCount: audit.retryCount,
       lastSyncTimeBefore: audit.lastSyncTimeBefore,
       lastSyncTimeAfter: this.syncStateService.syncState().lastSyncTime,
-    });
+    };
+
+    try {
+      if (requireDurable) {
+        this.dataSafetyWriteAudit.recordWrite(input, { requireDurable: true });
+      } else {
+        this.dataSafetyWriteAudit.recordWrite(input);
+      }
+    } catch (error) {
+      if (requireDurable && isRetryDeferredError(error)) {
+        durableTaskAuditFailures.add(request);
+      }
+      throw error;
+    }
     request.dataSafetyRpcAuditRecorded = true;
   }
 
@@ -601,6 +631,11 @@ export abstract class TaskSyncOperationsBase {
     if (this.isMissingTaskTimestampRejection(result)) {
       this.throwMissingTaskTimestampPermanentFailure(task, projectId, result);
     }
+    if (this.isUnsupportedAttachmentStaleTaskPayload(result, writeIntent)) {
+      throw createRetryDeferredError(
+        'Task attachment stale payload reported unsupported fields; retaining the original operation.',
+      );
+    }
 
     const reconciliation = await this.reconcileStaleTaskPayloadNoop({
       result,
@@ -617,6 +652,12 @@ export abstract class TaskSyncOperationsBase {
     });
     if (reconciliation.status === 'reconciled') {
       return true;
+    }
+    if (reconciliation.status === 'unknown'
+      && this.isStaleTaskPayloadRejection(result, writeIntent)) {
+      throw createRetryDeferredError(
+        'Task stale payload reconciliation is inconclusive; retaining the original operation.',
+      );
     }
 
     this.logger.warn('pushTask: sync RPC CAS 拒绝，远端版本更新', {
@@ -709,12 +750,27 @@ export abstract class TaskSyncOperationsBase {
     return exact ? 'exact' : 'invalid';
   }
 
-  protected isStaleTaskPayloadRejection(result: SyncRpcResult): boolean {
+  protected isStaleTaskPayloadResponse(result: SyncRpcResult): boolean {
     return result.status === 'remote-newer'
       && result.decision === 'rejected'
-      && result.reason === 'stale_task_payload'
+      && result.reason === 'stale_task_payload';
+  }
+
+  protected isStaleTaskPayloadRejection(result: SyncRpcResult, writeIntent?: TaskWriteIntent): boolean {
+    return this.isStaleTaskPayloadResponse(result)
       && Array.isArray(result.changedFields)
-      && result.changedFields.length === 0;
+      && (result.changedFields.length === 0
+        || (writeIntent === 'task_attachment_update'
+          && result.changedFields.every(field => STALE_ATTACHMENT_CHANGED_FIELDS.has(field))));
+  }
+
+  protected isUnsupportedAttachmentStaleTaskPayload(
+    result: SyncRpcResult,
+    writeIntent?: TaskWriteIntent,
+  ): boolean {
+    return writeIntent === 'task_attachment_update'
+      && this.isStaleTaskPayloadResponse(result)
+      && !this.isStaleTaskPayloadRejection(result, writeIntent);
   }
 
   protected async reconcileStaleTaskPayloadNoop(input: {
@@ -732,13 +788,14 @@ export abstract class TaskSyncOperationsBase {
     auditRequest?: TaskPushRequest;
     isStillCurrent?: () => boolean;
   }): Promise<TaskStaleReconciliationOutcome> {
-    if (!this.isStaleTaskPayloadRejection(input.result)
+    if (!this.isStaleTaskPayloadRejection(input.result, input.writeIntent)
       || !input.task?.id
       || !input.requestTaskSnapshot?.id
       || input.task.id !== input.requestTaskSnapshot.id
       || !input.projectId
       || !input.operationId
-      || input.writeIntent === 'task_soft_delete') {
+      || input.writeIntent === 'task_soft_delete'
+      || (input.writeIntent === 'task_attachment_update' && !!input.requestTaskSnapshot.deletedAt)) {
       return { status: 'unknown' };
     }
 
@@ -780,16 +837,26 @@ export abstract class TaskSyncOperationsBase {
       responseUpdatedAt: input.result.remoteUpdatedAt,
       baselineUpdatedAt: input.requestVersion.updatedAt,
       requireStrictlyNewerThanBaseline: true,
+      ...(input.writeIntent === 'task_attachment_update' ? { writeIntent: input.writeIntent } : {}),
       isStillCurrent: input.isStillCurrent,
     });
 
     if (proof.status === 'proven') {
+      if (input.auditRequest) {
+        this.attachTaskRpcReconciliationEvidence(input.auditRequest, proof.evidence, 'reconciled');
+        this.recordTaskRpcWriteAudit(input.auditRequest);
+      }
       const latestCurrentTask = this.taskStore?.getTask(input.task.id) ?? input.currentTask;
       const remoteUpdatedAt = input.result.remoteUpdatedAt!;
-      this.absorbVerifiedStaleTaskTimestamp(
-        { ...input, currentTask: latestCurrentTask },
-        remoteUpdatedAt,
-      );
+      if (input.writeIntent === 'task_attachment_update'
+        && (proof.evidence.comparison?.ignoredDifferingFields?.length ?? 0) > 0) {
+        this.clockSync.recordServerTimestamp(remoteUpdatedAt, input.task.id);
+      } else {
+        this.absorbVerifiedStaleTaskTimestamp(
+          { ...input, currentTask: latestCurrentTask },
+          remoteUpdatedAt,
+        );
+      }
       this.logger.info('pushTask: verified stale_task_payload no-op reconciled to authoritative remote row', {
         taskId: input.task.id,
         projectId: input.projectId,
@@ -798,7 +865,6 @@ export abstract class TaskSyncOperationsBase {
         reconciliationReason: proof.evidence.reason,
         writeIntent: input.writeIntent,
       });
-      this.attachTaskRpcReconciliationEvidence(input.auditRequest, proof.evidence, 'reconciled');
       return { status: 'reconciled' };
     }
 
@@ -889,6 +955,10 @@ export abstract class TaskSyncOperationsBase {
         return { status: 'unknown' };
       }
       const expectedFields = Object.keys(normalizedExpectedRow);
+      const attachmentIntentScoped = input.writeIntent === 'task_attachment_update';
+      const comparedFields = attachmentIntentScoped
+        ? ['id', 'project_id', 'attachments', 'deleted_at']
+        : expectedFields;
       const hasCompleteExpectedRow = expectedFields.every(key => (
         Object.hasOwn(remoteRow, key) && remoteRow[key] !== undefined
       ));
@@ -897,10 +967,13 @@ export abstract class TaskSyncOperationsBase {
         return { status: 'unknown' };
       }
 
-      const differingFields = expectedFields.filter(key => (
+      const allDifferingFields = expectedFields.filter(key => (
         buildActionQueuePayloadSignature(remoteRow[key])
         !== buildActionQueuePayloadSignature(normalizedExpectedRow[key])
       ));
+      const comparedFieldSet = new Set(comparedFields);
+      const differingFields = allDifferingFields.filter(field => comparedFieldSet.has(field));
+      const ignoredDifferingFields = allDifferingFields.filter(field => !comparedFieldSet.has(field));
       const normalizedRowMatched = differingFields.length === 0;
       const remoteTimestampMatched = input.responseUpdatedAt === undefined || input.responseUpdatedAt === null
         ? true
@@ -909,6 +982,7 @@ export abstract class TaskSyncOperationsBase {
         localRow: structuredClone(normalizedExpectedRow),
         remoteRow: structuredClone(remoteRow),
         differingFields,
+        ignoredDifferingFields,
       };
       const evidence: TaskRpcReconciliationComparisonEvidence = {
         ownerUserId: input.ownerUserId,
@@ -929,9 +1003,9 @@ export abstract class TaskSyncOperationsBase {
           remoteTimestampMatched,
         },
         fieldCoverage: {
-          mode: 'full-write-row',
+          mode: attachmentIntentScoped ? 'intent-write-fields' : 'full-write-row',
           complete: true,
-          fields: [...new Set([...expectedFields, 'updated_at'])].sort(),
+          fields: [...new Set([...comparedFields, 'updated_at'])].sort(),
         },
         comparison,
       };

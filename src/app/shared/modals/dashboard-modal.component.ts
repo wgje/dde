@@ -1,4 +1,4 @@
-import { Component, inject, Injector, Output, EventEmitter, computed, signal, OnInit, OnDestroy, ChangeDetectionStrategy, input } from '@angular/core';
+import { Component, inject, Injector, Output, EventEmitter, computed, signal, OnInit, ChangeDetectionStrategy, input, DestroyRef } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { ActionQueueService } from '../../../services/action-queue.service';
 import { FocusConflictRecoveryService } from '../../../services/focus-conflict-recovery.service';
@@ -68,6 +68,7 @@ import { LoggerService } from '../../../services/logger.service';
 import { DisasterBackupService } from '../../../services/disaster-backup.service';
 import type { LegacyRetryReviewDeviceState } from '../../../services/legacy-retry-review-backup.helpers';
 import type { LegacyRetryReviewProjection } from '../../core/services/sync/retry-queue-legacy-review-projection';
+import { SyncQueueStatusProjectionService } from '../components/sync-queue-status-projection.service';
 
 interface ManualSyncResult { title: string; message: string; requiresConflictReview?: boolean; }
 
@@ -347,10 +348,11 @@ interface ConflictItem {
   templateUrl: './dashboard-modal.component.html',
   styleUrl: './dashboard-modal.component.css',
 })
-export class DashboardModalComponent implements OnInit, OnDestroy {
+export class DashboardModalComponent implements OnInit {
   private actionQueue = inject(ActionQueueService);
   private syncService = inject(SyncStateService);
   private retryQueue = inject(RetryQueueService);
+  private readonly queueStatusProjection = inject(SyncQueueStatusProjectionService);
   private authService = inject(AuthService);
   private conflictStorage = inject(ConflictStorageService);
   private projectOps = inject(ProjectOperationService);
@@ -363,7 +365,25 @@ export class DashboardModalComponent implements OnInit, OnDestroy {
   private readonly logger = inject(LoggerService).category('DashboardModal');
   private readonly userSession = inject(UserSessionService);
   private readonly injector = inject(Injector);
+  private readonly destroyRef = inject(DestroyRef, { optional: true });
+  private readonly actionQueueOwnerStorageRevision = signal(0);
   readonly isExportingSafetyPackage = signal(false);
+
+  constructor() {
+    const source = this.actionQueue as unknown as {
+      subscribeToOwnerStorageLoadStateChanges?: (listener: () => void) => (() => void) | void;
+    };
+    const subscribe = source.subscribeToOwnerStorageLoadStateChanges;
+    if (typeof subscribe !== 'function') return;
+    try {
+      const unsubscribe = subscribe.call(this.actionQueue, () => {
+        this.actionQueueOwnerStorageRevision.update(revision => revision + 1);
+      });
+      if (typeof unsubscribe === 'function') this.destroyRef?.onDestroy(unsubscribe);
+    } catch {
+      // Legacy fixtures without owner-storage events keep their existing fallback behavior.
+    }
+  }
 
   @Output() close = new EventEmitter<void>();
   @Output() openConflictCenter = new EventEmitter<void>();
@@ -474,7 +494,7 @@ export class DashboardModalComponent implements OnInit, OnDestroy {
   private getProjectRetryRecords(conflict: ConflictItem): RetryQueueItem[] {
     const ownerUserId = this.authService.currentUserId();
     if (!ownerUserId) return [];
-    return this.readRetryQueueItems().filter(item => {
+    return this.retryQueueItems().filter(item => {
       const dataId = item.data && typeof item.data === 'object'
         ? (item.data as { id?: unknown }).id
         : undefined;
@@ -557,6 +577,7 @@ export class DashboardModalComponent implements OnInit, OnDestroy {
   readonly queueFreezeReason = computed(() => this.actionQueue.queueFreezeReason?.() ?? null);
   readonly checkingLocalStorage = signal(false);
   readonly localStorageCheckMessage = signal<string | null>(null);
+  readonly isQueueRechecking = signal(false);
   readonly queueFreezeSummary = computed(() => {
     switch (this.queueFreezeReason()) {
       case 'quota_exceeded': return '本机空间不足，队列暂缓写入。';
@@ -565,13 +586,30 @@ export class DashboardModalComponent implements OnInit, OnDestroy {
       default: return '本地队列保存未获确认。';
     }
   });
-  /** RetryQueue 当前条目快照；由队列写入状态订阅驱动刷新。 */
-  readonly retryQueueItems = signal<RetryQueueItem[]>([]);
-  private readonly unsubscribeRetryQueueState = this.watchRetryQueueStateChanges();
+  /** Owner-scoped RetryQueue 投影；hydration 未确认前不诊断与 SyncState 的差异。 */
+  readonly retryQueueItems = computed(() => this.queueStatusProjection.projection().items);
+  readonly retryQueueProjectionReady = computed(() => this.queueStatusProjection.projection().ready);
+  /** ActionQueue owner storage load readiness; legacy fixture doubles without the API stay ready. */
+  readonly actionQueueStorageReady = computed(() => {
+    this.actionQueueOwnerStorageRevision();
+    this.authService.currentUserId();
+    const reader = (this.actionQueue as unknown as {
+      getCurrentOwnerStorageLoadState?: () => 'loading' | 'loaded' | 'unknown';
+    }).getCurrentOwnerStorageLoadState;
+    if (typeof reader !== 'function') return true;
+    try {
+      return reader.call(this.actionQueue) === 'loaded';
+    } catch {
+      return false;
+    }
+  });
+  readonly queueStorageReady = computed(() => this.actionQueueStorageReady() && this.retryQueueProjectionReady());
+  readonly totalPendingCount = computed(() => this.pendingCount() + this.retryQueueItems().length);
   /** SyncState 记录的待同步数，与两个队列实际长度分开显示。 */
   readonly syncStatePendingCount = computed(() => this.syncService.syncState().pendingCount ?? 0);
-  readonly queueCountMismatch = computed(
-    () => this.syncStatePendingCount() !== this.retryQueueItems().length,
+  readonly queueCountMismatch = computed(() =>
+    this.queueStorageReady()
+      && this.syncStatePendingCount() !== this.retryQueueItems().length,
   );
   /** 旧版/跨账号隔离证据：只核对与归档，不自动重放，也不代表云端同步成功。 */
   readonly legacyReviewEntries = signal<LegacyRetryReviewEntry[]>([]);
@@ -591,7 +629,15 @@ export class DashboardModalComponent implements OnInit, OnDestroy {
   readonly legacyDeviceReviewVisible = computed(() => this.legacyDeviceReview()?.present === true);
   readonly isExportingLegacyDeviceReview = signal(false);
   readonly queueBadgeCount = computed(() =>
-    this.pendingCount() + this.retryQueueItems().length + this.legacyReviewCount() + this.deadLetterCount());
+    this.pendingCount()
+      + (this.retryQueueProjectionReady() ? this.retryQueueItems().length : 0)
+      + this.legacyReviewCount()
+      + this.deadLetterCount());
+  readonly queueBadgeLabel = computed(() => {
+    const count = this.queueBadgeCount();
+    if (!this.queueStorageReady()) return count > 0 ? count + '+' : '待确认';
+    return count > 0 ? String(count) : '';
+  });
   private readonly legacyReviewExportedDigests = signal<ReadonlySet<string>>(new Set());
   private legacyReviewLoadGeneration = 0;
   readonly hasPreservedRemoteFocusConflict = computed(
@@ -636,7 +682,9 @@ export class DashboardModalComponent implements OnInit, OnDestroy {
   readonly isCloudSyncPaused = computed(() => this.cloudSyncPausedReason() !== null);
   readonly offlineMode = computed(() => this.syncService.syncState().offlineMode);
   readonly hasIssues = computed(() =>
-    this.queueFrozen() || this.deadLetterCount() > 0 || this.pendingCount() > 0 || !!this.syncError() || this.isCloudSyncPaused() || this.offlineMode() || this.conflictCount() > 0
+    this.queueFrozen() || this.deadLetterCount() > 0 || this.totalPendingCount() > 0
+      || !this.queueStorageReady()
+      || !!this.syncError() || this.isCloudSyncPaused() || this.offlineMode() || this.conflictCount() > 0
   );
 
   readonly detailedStatus = computed(() => {
@@ -646,7 +694,7 @@ export class DashboardModalComponent implements OnInit, OnDestroy {
       return `${this.actionableDeadLetterFailureCount()} 个操作失败`;
     }
     if (this.deadLetterCount() > 0) return '同步错误';
-    if (this.pendingCount() > 0) return `${this.pendingCount()} 个操作待同步`;
+    if (this.totalPendingCount() > 0) return `${this.totalPendingCount()} 个操作待同步`;
     if (!this.isOnline()) return '离线模式 - 数据保存在本地';
     if (this.isCloudSyncPaused()) {
       return this.cloudSyncPausedReason() === 'refresh-failed'
@@ -656,6 +704,7 @@ export class DashboardModalComponent implements OnInit, OnDestroy {
     if (this.offlineMode()) return '连接中断 - 恢复后自动同步';
     if (this.syncError()) return '同步错误';
     if (!this.isLoggedIn()) return '数据保存在本地 - 登录后可同步到云端';
+    if (!this.queueStorageReady()) return '本地队列待确认';
     return '数据已保存到云端';
   });
 
@@ -688,8 +737,156 @@ export class DashboardModalComponent implements OnInit, OnDestroy {
     this.actionQueue.downloadEscapeExport();
   }
 
+  private isRetryQueueProcessing(): boolean {
+    const reader = (this.retryQueue as unknown as { isProcessing?: () => boolean }).isProcessing;
+    if (typeof reader !== 'function') return false;
+    try {
+      return reader.call(this.retryQueue) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  private isQueueProcessorBusy(): boolean {
+    return this.isRetrying()
+      || this.isProcessing()
+      || this.isRetryQueueProcessing()
+      || this.isSyncing()
+      || this.checkingLocalStorage();
+  }
+
+  private setQueueRecheckPaused(
+    title = '本地队列暂不重新读取',
+    message = '当前同步仍在处理；请等待同步结束后再次核对队列状态。',
+  ): void {
+    this.manualSyncResult.set({ title, message });
+  }
+
+  private hasLiveRetryViewForReload(ownerUserId: string): boolean {
+    const source = this.retryQueue as unknown as {
+      getOwnerRawEvidenceSnapshot?: (owner: string) => {
+        status?: string;
+        items?: readonly unknown[];
+        foreignItemCount?: number;
+        unknownOwnerItemCount?: number;
+      };
+      getItems?: () => readonly unknown[];
+    };
+    try {
+      if (typeof source.getOwnerRawEvidenceSnapshot === 'function') {
+        const snapshot = source.getOwnerRawEvidenceSnapshot(ownerUserId);
+        if (!snapshot) return true;
+        if (snapshot.status === 'ready') return false;
+        return (snapshot.items?.length ?? 0) > 0
+          || (snapshot.unknownOwnerItemCount ?? 0) > 0;
+      }
+      if (typeof source.getItems === 'function') {
+        const items = source.getItems();
+        return !Array.isArray(items) || items.length > 0;
+      }
+    } catch {
+      return true;
+    }
+    return true;
+  }
+
+  async recheckQueueReadiness(): Promise<void> {
+    if (this.isQueueRechecking()) return;
+    const owner = this.authService.currentUserId();
+    if (!owner) {
+      this.setQueueRecheckPaused(
+        '需要登录后读取本地队列',
+        '无法确认当前账号与队列归属；请重新登录后按原账号核对。',
+      );
+      return;
+    }
+    const authFence = this.authService.captureAuthIdentityFence();
+    const isCurrent = (): boolean => owner === this.authService.currentUserId()
+      && authFence === this.authService.captureAuthIdentityFence();
+    if (!isCurrent()) return;
+    if (this.isQueueProcessorBusy()) {
+      this.setQueueRecheckPaused();
+      return;
+    }
+
+    const actionQueueSource = this.actionQueue as unknown as {
+      reloadFromStorageForCurrentOwner?: () => Promise<void>;
+    };
+    const retryQueueSource = this.retryQueue as unknown as {
+      reloadFromStorageForCurrentOwner?: () => Promise<void>;
+    };
+    const needsActionReload = !this.actionQueueStorageReady();
+    const needsRetryReload = !this.retryQueueProjectionReady();
+    if ((needsActionReload && typeof actionQueueSource.reloadFromStorageForCurrentOwner !== 'function')
+      || (needsRetryReload && typeof retryQueueSource.reloadFromStorageForCurrentOwner !== 'function')) {
+      this.setQueueRecheckPaused(
+        '本地队列暂无法重新读取',
+        '当前运行环境没有提供安全的重读入口；请稍后重试。',
+      );
+      return;
+    }
+    if (needsRetryReload && this.hasLiveRetryViewForReload(owner)) {
+      this.setQueueRecheckPaused(
+        '本地队列暂不重新读取',
+        '检测到当前内存中仍有待结算的队列记录；未清除这些记录，请等待保存或同步结束后重试。',
+      );
+      return;
+    }
+
+    this.isQueueRechecking.set(true);
+    this.manualSyncStage.set('正在重新读取本地队列…');
+    this.manualSyncResult.set(null);
+    try {
+      if (needsRetryReload && !this.retryQueueProjectionReady()) {
+        await retryQueueSource.reloadFromStorageForCurrentOwner!.call(this.retryQueue);
+        if (!isCurrent()) return;
+        if (this.isQueueProcessorBusy()) {
+          this.setQueueRecheckPaused();
+          return;
+        }
+      }
+      if (needsActionReload && !this.actionQueueStorageReady()) {
+        await actionQueueSource.reloadFromStorageForCurrentOwner!.call(this.actionQueue);
+        if (!isCurrent()) return;
+      }
+      this.actionQueueOwnerStorageRevision.update(revision => revision + 1);
+      if (!isCurrent()) return;
+      if (this.queueStorageReady()) {
+        const remaining = this.totalPendingCount();
+        this.manualSyncResult.set({
+          title: '本地队列已确认',
+          message: remaining > 0
+            ? '仍有 ' + remaining + ' 项待同步；队列已重新读取，后台仍会按原同步策略处理。'
+            : '本地队列读取完成，当前队列为空；后台仍会按原同步策略处理。',
+        });
+      } else {
+        this.setQueueRecheckPaused(
+          '本地队列仍未确认',
+          '本地队列读取尚未完成；请保留站点数据，并在保存或同步结束后再次核对。',
+        );
+      }
+    } catch {
+      if (isCurrent()) {
+        this.setQueueRecheckPaused(
+          '本地队列仍未确认',
+          '重新读取未完成；请保留站点数据，稍后再次核对。',
+        );
+      }
+    } finally {
+      this.manualSyncStage.set(null);
+      this.isQueueRechecking.set(false);
+    }
+  }
+
   async retryAll(): Promise<void> {
     if (this.isRetrying() || this.isProcessing() || this.checkingLocalStorage()) return;
+    if (!this.queueStorageReady()) {
+      this.manualSyncResult.set({
+        title: '本地队列待确认',
+        message: '请先重新读取本地队列；现有记录仍保留，本次未执行队列处理或同步。',
+      });
+      return;
+    }
     const owner = this.authService.currentUserId();
     const authFence = this.authService.captureAuthIdentityFence();
     const isCurrent = (): boolean => owner === this.authService.currentUserId()
@@ -724,13 +921,26 @@ export class DashboardModalComponent implements OnInit, OnDestroy {
       this.manualSyncStage.set('正在重试未确认更改…');
       const retryResult = await this.retryQueue.processQueue(undefined, true);
       if (!isCurrent()) return;
+      if (!this.queueStorageReady()) {
+        this.manualSyncResult.set({
+          title: '本地队列待确认',
+          message: '本轮未对队列作结论；请重新读取本地队列并保留站点数据。',
+        });
+        return;
+      }
       this.manualSyncStage.set('正在提交本地更改…');
       const actionResult = await this.actionQueue.processQueue({ trigger: 'manual' });
       if (!isCurrent()) return;
-      this.retryQueueItems.set(this.readRetryQueueItems());
       this.manualSyncStage.set('正在核对同步结果…');
       await this.loadQueueDiagnostics({ preserveExportedDigests: true });
       if (!isCurrent()) return;
+      if (!this.queueStorageReady()) {
+        this.manualSyncResult.set({
+          title: '本地队列待确认',
+          message: '本轮未对队列作结论；请重新读取本地队列并保留站点数据。',
+        });
+        return;
+      }
       const observedRemaining = this.pendingCount() + this.retryQueueItems().length;
       const remaining = Math.max(
         observedRemaining,
@@ -1219,9 +1429,6 @@ export class DashboardModalComponent implements OnInit, OnDestroy {
     void this.loadQueueDiagnostics();
   }
 
-  ngOnDestroy(): void {
-    this.unsubscribeRetryQueueState();
-  }
 
   /**
    * 2026-05-15 新增：供 WorkspaceModalCoordinatorService 在仪表盘已打开时
@@ -1245,7 +1452,6 @@ export class DashboardModalComponent implements OnInit, OnDestroy {
     const generation = ++this.legacyReviewLoadGeneration;
     const owner = this.authService.currentUserId();
     const legacyDeviceReview = this.readLegacyDeviceReviewState();
-    this.retryQueueItems.set(this.readRetryQueueItems());
     this.legacyDeviceReview.set(legacyDeviceReview?.present ? legacyDeviceReview : null);
     this.legacyReviewLoading.set(true);
     this.legacyReviewReadError.set(null);
@@ -1300,29 +1506,6 @@ export class DashboardModalComponent implements OnInit, OnDestroy {
       this.logger.warn('读取本机旧记录状态失败', error);
     }
     return reviewState;
-  }
-
-  private watchRetryQueueStateChanges(): () => void {
-    const subscribe = (this.retryQueue as {
-      subscribeToPendingWriteStateChanges?: (listener: () => void) => (() => void) | void;
-    }).subscribeToPendingWriteStateChanges;
-    if (typeof subscribe !== 'function') return () => undefined;
-    try {
-      const unsubscribe = subscribe.call(this.retryQueue, () => {
-        this.retryQueueItems.set(this.readRetryQueueItems());
-      });
-      return typeof unsubscribe === 'function' ? unsubscribe : () => undefined;
-    } catch {
-      return () => undefined;
-    }
-  }
-
-  private readRetryQueueItems(): RetryQueueItem[] {
-    try {
-      return typeof this.retryQueue.getItems === 'function' ? this.retryQueue.getItems() : [];
-    } catch {
-      return [];
-    }
   }
 
   private readLegacyReviewArchive(): LegacyRetryReviewArchiveRecord[] {
@@ -2127,6 +2310,10 @@ export class DashboardModalComponent implements OnInit, OnDestroy {
 
   private async applyConflictPlan(conflict: ConflictItem, mode: 'auto' | 'selective'): Promise<void> {
     if (this.activeResolutions.has(conflict.projectId)) return;
+    if (!this.queueStorageReady()) {
+      this.toastService.warning('本地队列待确认', '请先重新读取本地队列；现有记录与冲突证据仍保留。');
+      return;
+    }
     if ((conflict.contentAnalysis?.blockingIssues.length ?? 0) > 0) {
       this.toastService.warning(
         '无法应用冲突方案',
@@ -2230,6 +2417,10 @@ export class DashboardModalComponent implements OnInit, OnDestroy {
   }
 
   async resolveKeepBoth(projectId: string): Promise<void> {
+    if (!this.queueStorageReady()) {
+      this.toastService.warning('本地队列待确认', '请先重新读取本地队列；现有记录与冲突证据仍保留。');
+      return;
+    }
     const conflict = this.conflictItems().find(item => item.projectId === projectId);
     if ((conflict?.contentAnalysis?.blockingIssues.length ?? 0) > 0) {
       this.toastService.warning(
@@ -2251,6 +2442,10 @@ export class DashboardModalComponent implements OnInit, OnDestroy {
 
   private async runConflictAction(projectId: string, action: Exclude<ConflictAction, 'plan' | 'aligned'>): Promise<void> {
     if (this.activeResolutions.has(projectId)) return;
+    if (!this.queueStorageReady()) {
+      this.toastService.warning('本地队列待确认', '请先重新读取本地队列；现有记录与冲突证据仍保留。');
+      return;
+    }
     this.setResolving(projectId, true, action);
     try {
       const conflict = await this.conflictStorage.getConflict(projectId);
@@ -2454,7 +2649,7 @@ export class DashboardModalComponent implements OnInit, OnDestroy {
   }
 
   canApplySuggestedResolution(conflict: ConflictItem): boolean {
-    if (conflict.hasStoredDecision || !conflict.remoteSnapshotFresh
+    if (!this.queueStorageReady() || conflict.hasStoredDecision || !conflict.remoteSnapshotFresh
       || (conflict.contentAnalysis?.blockingIssues.length ?? 0) > 0) {
       return false;
     }
@@ -2540,6 +2735,12 @@ export class DashboardModalComponent implements OnInit, OnDestroy {
 
   alignmentBlockers(conflict: ConflictItem): string[] {
     const blockers: string[] = [];
+    if (!this.actionQueueStorageReady()) {
+      blockers.push('本地操作队列尚未确认');
+    }
+    if (!this.retryQueueProjectionReady()) {
+      blockers.push('本地重试队列尚未确认');
+    }
     if (!conflict.remoteSnapshotFresh) {
       blockers.push('云端快照已过期，需重新读取云端');
     }
@@ -2601,7 +2802,8 @@ export class DashboardModalComponent implements OnInit, OnDestroy {
   }
 
   canShowSelectiveFooter(conflict: ConflictItem): boolean {
-    return conflict.remoteSnapshotFresh
+    return this.queueStorageReady()
+      && conflict.remoteSnapshotFresh
       && !conflict.hasStoredDecision
       && !conflict.isOrphan
       && !conflict.mergeFailure
@@ -2610,7 +2812,8 @@ export class DashboardModalComponent implements OnInit, OnDestroy {
   }
 
   canShowAlignedPendingSyncFooter(conflict: ConflictItem): boolean {
-    return conflict.alignedProjectContent
+    return this.queueStorageReady()
+      && conflict.alignedProjectContent
       && conflict.remoteSnapshotFresh
       && conflict.contentAnalysis?.aligned === true
       && !conflict.hasStoredDecision
@@ -2623,7 +2826,8 @@ export class DashboardModalComponent implements OnInit, OnDestroy {
 
   canShowWholeProjectFooter(conflict: ConflictItem): boolean {
     const blockers = this.alignmentBlockers(conflict);
-    return !this.canShowAlignedPendingSyncFooter(conflict)
+    return this.queueStorageReady()
+      && !this.canShowAlignedPendingSyncFooter(conflict)
       && conflict.remoteSnapshotFresh
       && !conflict.hasStoredDecision
       && !conflict.isOrphan
@@ -2635,7 +2839,8 @@ export class DashboardModalComponent implements OnInit, OnDestroy {
   }
 
   canApplySelectiveResolution(conflict: ConflictItem): boolean {
-    return conflict.remoteTombstoneTaskIds.length === 0
+    return this.queueStorageReady()
+      && conflict.remoteTombstoneTaskIds.length === 0
       && !!conflict.selectiveMode
       && !conflict.hasStoredDecision
       && !conflict.isResolving

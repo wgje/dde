@@ -624,9 +624,9 @@ export function registerProjectOperationConflictResolutionSpecs(
           { mockConflictStorage, mockActionQueue }, initial,
         );
         if (pendingKind === 'action') {
-          mockActionQueue.getPendingActionsForProject.mockReturnValue([{ id: 'pending-action' }]);
+          mockActionQueue.getProjectPendingWriteState.mockReturnValue('pending');
         } else {
-          mockRetryQueue.hasProjectRetryForOwner.mockReturnValue(true);
+          mockRetryQueue.getProjectPendingWriteState.mockReturnValue('pending');
         }
 
         const resolved = await service.confirmAlignedConflict(projectId);

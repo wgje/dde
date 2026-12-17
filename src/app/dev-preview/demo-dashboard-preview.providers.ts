@@ -3,6 +3,7 @@ import { ActionQueueService } from '../../services/action-queue.service';
 import { getPendingActionsForProject as filterPendingActionsForProject } from '../../services/action-queue-query.helpers';
 import { SyncStateService } from '../core/services/sync/sync-state.service';
 import { RetryQueueService } from '../core/services/sync/retry-queue.service';
+import { SyncQueueStatusProjectionService } from '../shared/components/sync-queue-status-projection.service';
 import { AuthService } from '../../services/auth.service';
 import { ConflictStorageService, type ConflictRecord } from '../../services/conflict-storage.service';
 import { ProjectOperationService } from '../../services/project-operation.service';
@@ -48,6 +49,8 @@ export class DemoDashboardMemoryService {
   private rejectDismiss = false;
   private queueBlocked = false;
   readonly isProcessing = signal(false);
+  readonly actionQueueOwnerStorageState = signal<'loading' | 'loaded' | 'unknown'>('loaded');
+  private readonly actionQueueOwnerStorageListeners = new Set<() => void>();
   readonly queueFrozen = signal(false);
   readonly queueFreezeReason = signal<string | null>(null);
   private storageRecheckFails = false;
@@ -62,6 +65,7 @@ export class DemoDashboardMemoryService {
   readonly syncState = signal({ isOnline: true, isSyncing: false, syncError: null, backgroundSyncNotice: null, cloudSyncPausedReason: null, offlineMode: false, pendingCount: 0 });
   readonly pendingActions = signal<QueuedAction[]>([]);
   private readonly retryItems = signal<RetryQueueItem[]>([]);
+  private readonly retryQueueProjectionStatus = signal<'ready' | 'unknown'>('ready');
   private readonly pendingWriteStateListeners = new Set<() => void>();
   private readonly reviewEntries = signal<LegacyRetryReviewEntry[]>([]);
   private readonly reviewArchive = signal<LegacyRetryReviewArchiveRecord[]>([]);
@@ -113,6 +117,8 @@ export class DemoDashboardMemoryService {
   }
 
   reset(state: string): void {
+    this.actionQueueOwnerStorageState.set('loaded');
+    this.retryQueueProjectionStatus.set('ready');
     this.seedQueueDiagnostics(state);
     this.queueFrozen.set(state === 'queue-storage' || state === 'queue-storage-failed');
     this.queueFreezeReason.set(this.queueFrozen() ? 'backup_failed' : null);
@@ -133,14 +139,19 @@ export class DemoDashboardMemoryService {
     const metadataOnlyState = state.startsWith('conflicts-metadata-only');
     const connectionOnlyState = state.startsWith('conflicts-connection-only');
     const queueBlockedAlignmentState = state.startsWith('conflicts-queue-blocked');
+    const queueUnknownAlignmentState = state === 'conflicts-queue-unknown' || state === 'conflicts-queue-unknown-result';
     this.conflict = strictBlocked || state.startsWith('conflicts-aligned')
-      || metadataOnlyState || connectionOnlyState || queueBlockedAlignmentState
+      || metadataOnlyState || connectionOnlyState || queueBlockedAlignmentState || queueUnknownAlignmentState
       || ['decision-pending', 'decision-ready', 'conflicts', 'conflicts-design', 'conflicts-design-result', 'conflicts-preview-unconfirmed', 'conflicts-unavailable', 'conflicts-stale-snapshot', 'resolution', 'resolution-stale'].includes(state)
       ? (strictBlocked ? createStrictV1ConflictFixture() : createConflictFixture())
       : state === 'conflicts-tombstone' ? createRemoteTombstoneConflictFixture() : null;
     if (state.startsWith('conflicts-design') && this.conflict) this.conflict = createDesignConflictFixture(this.conflict);
-    if ((state.startsWith('conflicts-aligned') || queueBlockedAlignmentState) && this.conflict) {
+    if ((state.startsWith('conflicts-aligned') || queueBlockedAlignmentState || queueUnknownAlignmentState) && this.conflict) {
       this.conflict = createAlignedConflictFixture(this.conflict);
+    }
+    if (state === 'conflicts-queue-unknown') {
+      this.actionQueueOwnerStorageState.set('unknown');
+      this.retryQueueProjectionStatus.set('unknown');
     }
     if (metadataOnlyState && this.conflict) this.conflict = createProjectMetadataConflictFixture(this.conflict);
     if (connectionOnlyState && this.conflict) this.conflict = createConnectionOnlyConflictFixture(this.conflict);
@@ -170,9 +181,11 @@ export class DemoDashboardMemoryService {
     this.deadLetterQueue.set(failures);
     this.deadLetterSize.set(failures.length);
     this.conflictCount.set(this.conflict ? 1 : 0);
-    this.currentUserId.set(this.conflict?.ownerUserId ?? (state.startsWith('queue') || state.startsWith('review') ? DEMO_EXPORT_OWNER : null));
+    this.currentUserId.set(this.conflict?.ownerUserId ?? (state.startsWith('queue') || state.startsWith('review') || state.startsWith('failures') || state === 'dismissed' || state === 'dismiss-failed' ? DEMO_EXPORT_OWNER : null));
     this.exportMode = demoRawExportMode(state);
     this.seedSafetyExport(state);
+    this.notifyActionQueueOwnerStorageListeners();
+    this.notifyPendingWriteStateListeners();
   }
 
   private seedSafetyExport(state: string): void {
@@ -266,7 +279,39 @@ export class DemoDashboardMemoryService {
     this.syncState.update(value => ({ ...value, pendingCount: 0 }));
     return { processed, failed: 0, movedToDeadLetter: 0, remoteSuccessCount: processed, settledRemoteSuccessCount: processed };
   }
+  getCurrentOwnerStorageLoadState(): 'loading' | 'loaded' | 'unknown' {
+    return this.actionQueueOwnerStorageState();
+  }
+  subscribeToOwnerStorageLoadStateChanges(listener: () => void): () => void {
+    this.actionQueueOwnerStorageListeners.add(listener);
+    return () => { this.actionQueueOwnerStorageListeners.delete(listener); };
+  }
+  setActionQueueOwnerStorageState(state: 'loading' | 'loaded' | 'unknown'): void {
+    this.actionQueueOwnerStorageState.set(state);
+    this.notifyActionQueueOwnerStorageListeners();
+  }
+  private notifyActionQueueOwnerStorageListeners(): void {
+    for (const listener of [...this.actionQueueOwnerStorageListeners]) {
+      try { listener(); } catch { /* Preview listeners stay isolated from fixture state. */ }
+    }
+  }
   getItems(): RetryQueueItem[] { return structuredClone(this.retryItems()); }
+  getOwnerItemsSnapshot(ownerUserId: string): { status: 'ready'; items: RetryQueueItem[] } | { status: 'unknown' } {
+    if (this.retryQueueProjectionStatus() !== 'ready' || ownerUserId !== this.currentUserId()) {
+      return { status: 'unknown' };
+    }
+    return { status: 'ready', items: structuredClone(this.retryItems()) };
+  }
+  setRetryQueueProjection(status: 'ready' | 'unknown'): void {
+    this.retryQueueProjectionStatus.set(status);
+    this.notifyPendingWriteStateListeners();
+  }
+  async reloadFromStorageForCurrentOwner(): Promise<void> {
+    this.actionQueueOwnerStorageState.set('loaded');
+    this.retryQueueProjectionStatus.set('ready');
+    this.notifyActionQueueOwnerStorageListeners();
+    this.notifyPendingWriteStateListeners();
+  }
   subscribeToPendingWriteStateChanges(listener: () => void): () => void {
     this.pendingWriteStateListeners.add(listener);
     return () => { this.pendingWriteStateListeners.delete(listener); };
@@ -1056,6 +1101,7 @@ function createLegacyReviewArchiveFixture(): LegacyRetryReviewArchiveRecord[] {
 
 export const DEMO_DASHBOARD_PROVIDERS: Provider[] = [
   DemoDashboardMemoryService,
+  SyncQueueStatusProjectionService,
   ...[ActionQueueService, SyncStateService, RetryQueueService, AuthService,
     ConflictStorageService, ProjectOperationService, SyncCoordinatorService,
     ConflictAutoResolverService, ToastService, ProjectStore, ProjectStateService, DisasterBackupService, UserSessionService,

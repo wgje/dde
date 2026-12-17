@@ -2,6 +2,7 @@ import { Injector } from '@angular/core';
 import { IDBFactory } from 'fake-indexeddb';
 import { describe, expect, it, vi } from 'vitest';
 import type { Connection, Project, Task } from '../models';
+import type { RetryQueueItem } from '../core-bridge';
 import { AuthService } from './auth.service';
 import { ConflictStorageService } from './conflict-storage.service';
 import { LoggerService } from './logger.service';
@@ -116,6 +117,20 @@ function createFieldConflicts(): ConflictFieldEvidence[] {
       source: 'project-sync',
     },
   ];
+}
+
+function createRetryRow(overrides: Partial<RetryQueueItem> = {}): RetryQueueItem {
+  return {
+    id: 'retry-row',
+    type: 'task',
+    operation: 'upsert',
+    data: createTask(),
+    retryCount: 0,
+    createdAt: Date.parse(NOW),
+    operationId: 'retry-operation',
+    sourceUserId: OWNER_ID,
+    ...overrides,
+  };
 }
 
 function createConflictRecord(
@@ -284,15 +299,20 @@ describe('project conflict alignment regression', () => {
           : {});
         const { context, durable } = await installServiceScenario(local, remote, initial, scenario => {
           if (pendingKind === 'action') {
-            scenario.mockActionQueue.getPendingActionsForProject.mockReturnValue([{ id: 'pending-action' }]);
+            scenario.mockActionQueue.getProjectPendingWriteState.mockReturnValue('pending');
           } else if (pendingKind === 'retry') {
-            scenario.mockRetryQueue.hasProjectRetryForOwner.mockReturnValue(true);
+            scenario.mockRetryQueue.getProjectPendingWriteState.mockReturnValue('pending');
           }
         });
 
         const resolved = await context.projectConflict.confirmAlignedConflict(PROJECT_ID);
 
         expect(resolved).toBe(false);
+        if (pendingKind === 'action') {
+          expect(context.mockActionQueue.getProjectPendingWriteState).toHaveBeenCalledWith(PROJECT_ID, OWNER_ID);
+        } else if (pendingKind === 'retry') {
+          expect(context.mockRetryQueue.getProjectPendingWriteState).toHaveBeenCalledWith(PROJECT_ID, OWNER_ID);
+        }
         expect(settlementSpy(context)).not.toHaveBeenCalled();
         expect(await durable.read()).toMatchObject({
           acknowledged: false,
@@ -301,6 +321,181 @@ describe('project conflict alignment regression', () => {
         });
       },
     );
+
+    it.each([
+      {
+        name: 'ActionQueue 状态未知（未加载或存在未归属待写）',
+        configure: (scenario: ServiceContext) => {
+          scenario.mockActionQueue.getProjectPendingWriteState.mockReturnValue('unknown');
+        },
+      },
+      {
+        name: 'RetryQueue owner 状态未知',
+        configure: (scenario: ServiceContext) => {
+          scenario.mockRetryQueue.getProjectPendingWriteState.mockReturnValue('unknown');
+        },
+      },
+      {
+        name: 'RetryQueue owner 快照未就绪',
+        configure: (scenario: ServiceContext) => {
+          scenario.mockRetryQueue.getOwnerItemsSnapshot.mockReturnValue({ status: 'unknown' });
+        },
+      },
+      {
+        name: 'RetryQueue 存在无法判定项目归属的非项目行',
+        configure: (scenario: ServiceContext) => {
+          scenario.mockRetryQueue.getOwnerItemsSnapshot.mockReturnValue({
+            status: 'ready',
+            items: [createRetryRow({ id: 'unscoped-task', projectId: undefined })],
+          });
+        },
+      },
+      {
+        name: 'RetryQueue 存在缺少 projectId 但 data.id 指向目标项目的遗留行',
+        configure: (scenario: ServiceContext) => {
+          scenario.mockRetryQueue.getOwnerItemsSnapshot.mockReturnValue({
+            status: 'ready',
+            items: [createRetryRow({
+              id: 'legacy-target-project',
+              type: 'project',
+              data: createConflictProject(),
+              projectId: undefined,
+            })],
+          });
+        },
+      },
+    ])(
+      'rejects aligned archive when $name and retains all evidence before any mutation',
+      async ({ configure }) => {
+        const local = createConflictProject();
+        const remote = createConflictProject({ version: 4, updatedAt: '2026-12-17T00:10:00.000Z' });
+        const initial = createConflictRecord(local, remote);
+        const { context, durable } = await installServiceScenario(local, remote, initial, configure);
+        const before = await durable.read();
+
+        const resolved = await context.projectConflict.confirmAlignedConflict(PROJECT_ID);
+
+        expect(resolved).toBe(false);
+        expect(context.mockActionQueue.getProjectPendingWriteState).toHaveBeenCalledWith(PROJECT_ID, OWNER_ID);
+        expect(settlementSpy(context)).not.toHaveBeenCalled();
+        expect(context.mockProjectState.updateProjects).not.toHaveBeenCalled();
+        expect(context.mockSyncCoordinator.core.saveOfflineSnapshotAndWait).not.toHaveBeenCalled();
+        expect(await durable.read()).toEqual(before);
+      },
+    );
+
+    it('archives when both queues are ready and only other known project retries remain', async () => {
+      const local = createConflictProject();
+      const remote = createConflictProject({ version: 4, updatedAt: '2026-12-17T00:10:00.000Z' });
+      const initial = createConflictRecord(local, remote);
+      const { context, durable } = await installServiceScenario(local, remote, initial, scenario => {
+        scenario.mockRetryQueue.getOwnerItemsSnapshot.mockReturnValue({
+          status: 'ready',
+          items: [
+            createRetryRow({
+              id: 'other-project-legacy',
+              type: 'project',
+              data: createConflictProject({ id: 'project-other' }),
+              projectId: undefined,
+            }),
+            createRetryRow({ id: 'other-project-task', projectId: 'project-other' }),
+          ],
+        });
+      });
+
+      const resolved = await context.projectConflict.confirmAlignedConflict(PROJECT_ID);
+
+      expect(resolved).toBe(true);
+      expect(context.mockActionQueue.getProjectPendingWriteState).toHaveBeenCalledWith(PROJECT_ID, OWNER_ID);
+      expect(context.mockRetryQueue.getProjectPendingWriteState).toHaveBeenCalledWith(PROJECT_ID, OWNER_ID);
+      expect(context.mockRetryQueue.getOwnerItemsSnapshot).toHaveBeenCalledWith(OWNER_ID);
+      expect(settlementSpy(context)).toHaveBeenCalledOnce();
+      expect(await durable.read()).toMatchObject({ acknowledged: true });
+      expect((await durable.read())?.localHandoff).toBeUndefined();
+    });
+
+    it('stops before conflict-handoff mutation when queue proof becomes unknown during the settlement read', async () => {
+      const local = createConflictProject();
+      const remote = createConflictProject({ version: 4, updatedAt: '2026-12-17T00:10:00.000Z' });
+      const initial = createConflictRecord(local, remote);
+      const { context, durable } = await installServiceScenario(local, remote, initial);
+      context.mockActionQueue.getProjectPendingWriteState
+        .mockReturnValueOnce('clear')
+        .mockReturnValueOnce('clear')
+        .mockReturnValueOnce('clear')
+        .mockReturnValue('unknown');
+      const before = await durable.read();
+
+      const resolved = await context.projectConflict.confirmAlignedConflict(PROJECT_ID);
+
+      expect(resolved).toBe(false);
+      expect(context.mockConflictStorage.getConflict).toHaveBeenCalledTimes(3);
+      expect(settlementSpy(context)).not.toHaveBeenCalled();
+      expect(context.mockProjectState.updateProjects).not.toHaveBeenCalled();
+      expect(context.mockSyncCoordinator.core.saveOfflineSnapshotAndWait).not.toHaveBeenCalled();
+      expect(await durable.read()).toEqual(before);
+    });
+
+    it('blocks stored aligned-handoff resume while queue state is unknown and resumes idempotently once ready', async () => {
+      const local = createConflictProject();
+      const remote = createConflictProject({ version: 4, updatedAt: '2026-12-17T00:10:00.000Z' });
+      const initial = createConflictRecord(local, remote);
+      const { context, durable } = await installServiceScenario(local, remote, initial);
+      context.mockSyncCoordinator.core.saveOfflineSnapshotAndWait.mockRejectedValueOnce(new Error('quota'));
+
+      const first = await context.projectConflict.confirmAlignedConflict(PROJECT_ID);
+      expect(first).toBe(false);
+      const pending = await durable.read();
+      const handoff = pending?.localHandoff;
+      expect(handoff?.state).toBe('reserved');
+      expect(handoff?.payloadDigest).toContain('aligned-confirmation');
+
+      const settlement = settlementSpy(context);
+      settlement.mockClear();
+      context.mockProjectState.updateProjects.mockClear();
+      context.mockSyncCoordinator.core.saveOfflineSnapshotAndWait.mockClear();
+
+      context.mockRetryQueue.getProjectPendingWriteState.mockReturnValue('unknown');
+      const blocked = await context.projectConflict.resumeConflictResolution(PROJECT_ID);
+      expect(blocked).toBe(false);
+      expect(settlement).not.toHaveBeenCalled();
+      expect(context.mockProjectState.updateProjects).not.toHaveBeenCalled();
+      expect(context.mockSyncCoordinator.core.saveOfflineSnapshotAndWait).not.toHaveBeenCalled();
+      expect(await durable.read()).toEqual(pending);
+
+      context.mockRetryQueue.getProjectPendingWriteState.mockReturnValue('clear');
+      const resumed = await context.projectConflict.resumeConflictResolution(PROJECT_ID);
+      expect(resumed).toBe(true);
+      expect(settlement).toHaveBeenCalledOnce();
+      expect(settlement.mock.calls[0]?.[0]).toMatchObject({
+        actionId: handoff?.actionId,
+        operationId: handoff?.operationId,
+        payloadDigest: handoff?.payloadDigest,
+        conflictFingerprint: handoff?.conflictFingerprint,
+      });
+      const completed = await durable.read();
+      expect(completed).toMatchObject({ acknowledged: true });
+      expect(completed?.localHandoff).toBeUndefined();
+      expect(completed?.retiredLocalHandoffs).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          ownerUserId: OWNER_ID,
+          projectId: PROJECT_ID,
+          actionId: handoff?.actionId,
+          operationId: handoff?.operationId,
+          payloadDigest: handoff?.payloadDigest,
+          conflictFingerprint: handoff?.conflictFingerprint,
+          reservationId: handoff?.reservationId,
+        }),
+      ]));
+      const readConflict = context.mockConflictStorage.getConflict as unknown as (
+        projectId: string,
+      ) => Promise<ConflictRecord | null>;
+      expect(await readConflict(PROJECT_ID)).toBeNull();
+
+      const repeated = await context.projectConflict.resumeConflictResolution(PROJECT_ID);
+      expect(repeated).toBe(false);
+      expect(settlement).toHaveBeenCalledOnce();
+    });
   });
 
   describe('archive idempotency and export retention', () => {

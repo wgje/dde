@@ -47,12 +47,15 @@ export class DemoDashboardPreviewComponent implements AfterViewInit {
       || value === 'conflicts-aligned' || value === 'conflicts-aligned-result'
       || value.startsWith('conflicts-metadata-only')
       || value.startsWith('conflicts-connection-only')
-      || value.startsWith('conflicts-queue-blocked')
+      || value.startsWith('conflicts-queue-')
       || value.endsWith('-light');
     this.previewColorMode.set(value.endsWith('-dark') ? 'dark' : explicitLight ? 'light' : null);
     const baseState = value.replace(/-(dark|light)$/, '');
     this.memory.reset(baseState === 'conflicts-empty' ? 'status' : baseState);
-    if (baseState === 'conflicts-empty') this.memory.queueSize.set(38);
+    if (baseState === 'conflicts-empty') {
+      this.memory.currentUserId.set('preview-owner');
+      this.memory.queueSize.set(38);
+    }
     if (baseState === 'conflicts-design-result') this.memory.message.set('预览结果：云端未执行同步，冲突仍保留。');
     if (baseState === 'conflicts-aligned-result') {
       this.memory.message.set('预览结果：未执行云端同步；原冲突与操作证据仍保留。');
@@ -100,6 +103,13 @@ export class DemoDashboardPreviewComponent implements AfterViewInit {
       this.dashboard.conflictRecoveryMessage.set(null);
     }
     if (value === 'queue-blocked-result') this.dashboard.manualSyncResult.set({ title: '同步暂未推进', message: '仍有 3 项待同步。等待其他窗口释放同步权。' });
+    if (value === 'conflicts-queue-unknown') this.dashboard.manualSyncResult.set(null);
+    if (value === 'conflicts-queue-unknown-result') {
+      this.dashboard.manualSyncResult.set({
+        title: '本地队列已确认',
+        message: '队列已重新读取；后台仍会按原同步策略处理，未自动确认或归档冲突。',
+      });
+    }
     if (value === 'queue-storage-result') {
       this.dashboard.localStorageCheckMessage.set('本地队列已确认可写；云端同步仍需另行确认。');
     }

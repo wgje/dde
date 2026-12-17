@@ -7,6 +7,7 @@ import {
   RetryQueueService,
   TaskSyncOperationsService,
   TombstoneService,
+  type RetryQueueItem,
 } from '../core-bridge';
 import { UserSessionService } from './user-session.service';
 import { ActionQueueService } from './action-queue.service';
@@ -291,6 +292,82 @@ export class ProjectOperationConflictService {
     return this.isProjectSessionContextCurrent(sessionContext, stage, projectId)
       || canSettleStaleProjectLocally(sessionContext, this.userSession.currentUserId());
   }
+  private getRemoteSettlementQueueState(
+    projectId: string,
+    ownerUserId: string | null | undefined,
+  ): 'clear' | 'pending' | 'unknown' {
+    if (!projectId || !ownerUserId) return 'unknown';
+    try {
+      if (this.actionQueue.getCurrentOwnerStorageLoadState() !== 'loaded') return 'unknown';
+      const actionState = this.actionQueue.getProjectPendingWriteState(projectId, ownerUserId);
+      if (actionState !== 'clear' && actionState !== 'pending') return 'unknown';
+      const retryState = this.getRetryQueueProjectState(projectId, ownerUserId);
+      if (retryState === 'unknown') return 'unknown';
+      return actionState === 'pending' || retryState === 'pending' ? 'pending' : 'clear';
+    } catch {
+      return 'unknown';
+    }
+  }
+  private getRetryQueueProjectState(
+    projectId: string,
+    ownerUserId: string | null | undefined,
+  ): 'clear' | 'pending' | 'unknown' {
+    if (!projectId || !ownerUserId) return 'unknown';
+    try {
+      const retryState = this.retryQueue.getProjectPendingWriteState(projectId, ownerUserId);
+      if (retryState !== 'clear' && retryState !== 'pending') return 'unknown';
+      const retrySnapshot = this.retryQueue.getOwnerItemsSnapshot(ownerUserId);
+      if (retrySnapshot.status !== 'ready') return 'unknown';
+      // RetryQueue's tri-state handles owner-loaded protective writes, while the
+      // owner snapshot rejects unscoped or ambiguous legacy rows it cannot select.
+      const retryScope = this.classifyAlignedArchiveRetryItems(retrySnapshot.items, projectId);
+      if (retryScope === 'unknown') return 'unknown';
+      return retryState === 'pending' || retryScope === 'pending' ? 'pending' : 'clear';
+    } catch {
+      return 'unknown';
+    }
+  }
+  private prepareExistingRemoteResume(
+    options: ResolveConflictInternalOptions,
+    selection: RemoteProjectSelection,
+    ownerUserId: string,
+  ): { allowed: boolean; requireAlignedQueueProof: boolean } {
+    const requireAlignedQueueProof = options.requireAlignedProject === true
+      || selection.selection.archiveGuard === 'aligned-confirmation';
+    if (selection.ownerUserId !== ownerUserId) return { allowed: false, requireAlignedQueueProof };
+    const queueState = this.getRemoteSettlementQueueState(options.projectId, ownerUserId);
+    return {
+      allowed: queueState !== 'unknown'
+        && (!requireAlignedQueueProof || queueState === 'clear'),
+      requireAlignedQueueProof,
+    };
+  }
+  private classifyAlignedArchiveRetryItems(
+    items: readonly RetryQueueItem[],
+    projectId: string,
+  ): 'clear' | 'pending' | 'unknown' {
+    let hasTargetPending = false;
+    for (const item of items) {
+      if (!item || typeof item !== 'object') return 'unknown';
+      const declaredProjectId = item.projectId;
+      if (declaredProjectId !== undefined
+        && (typeof declaredProjectId !== 'string' || declaredProjectId.trim().length === 0)) {
+        return 'unknown';
+      }
+      if (item.type === 'project') {
+        const data = item.data;
+        const entityId = data && typeof data === 'object'
+          ? (data as { id?: unknown }).id : undefined;
+        if (typeof entityId !== 'string' || entityId.trim().length === 0) return 'unknown';
+        if (declaredProjectId !== undefined && declaredProjectId !== entityId) return 'unknown';
+        if (entityId === projectId) hasTargetPending = true;
+        continue;
+      }
+      if (declaredProjectId === undefined) return 'unknown';
+      if (declaredProjectId === projectId) hasTargetPending = true;
+    }
+    return hasTargetPending ? 'pending' : 'clear';
+  }
   async resolveConflict(
     projectId: string,
     choice: 'local' | 'remote' | 'merge',
@@ -332,12 +409,6 @@ export class ProjectOperationConflictService {
       forceFreshRemote: true,
       expectedResolutionFingerprint: options.expectedResolutionFingerprint,
       requireAlignedProject: true,
-      beforePersist: () => {
-        const ownerUserId = this.auth.currentUserId();
-        return this.actionQueue.getPendingActionsForProject(projectId).length === 0
-          && (!ownerUserId || typeof this.retryQueue.hasProjectRetryForOwner !== 'function'
-            || !this.retryQueue.hasProjectRetryForOwner(projectId, ownerUserId));
-      },
       runResolution: async (_localProject, remoteProject) => remoteProject
         ? success(remoteProject)
         : failure(ErrorCodes.DATA_NOT_FOUND, '远程项目数据不存在'),
@@ -602,12 +673,15 @@ export class ProjectOperationConflictService {
         return this.resumeStoredConflictHandoff(options.projectId, initialStoredConflict, sessionContext);
       }
       const owner = sessionContext.ownerUserId ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
-      if (selection.ownerUserId !== owner) return false;
+      const resume = this.prepareExistingRemoteResume(options, selection, owner);
+      if (!resume.allowed) return false;
       const active = this.syncCoordinator.conflictData();
       const canClearActive = doesStoredConflictMatchFingerprint(
         initialStoredConflict, captureConflictFingerprint(null, active, selection.ownerUserId));
       const completed = await localBackupUiRestoreWriterQuiescence.runAsync(selection.ownerUserId, 'project-state',
-        continuation => this.persistRemoteSelection(selection, sessionContext, continuation));
+        continuation => this.persistRemoteSelection(
+          selection, sessionContext, continuation, resume.requireAlignedQueueProof, options.beforePersist,
+        ));
       if (completed && canClearActive && doesActiveConflictMatchSnapshot(this.syncCoordinator.conflictData(), active)) {
         this.syncCoordinator.clearActiveConflict();
       }
@@ -750,23 +824,19 @@ export class ProjectOperationConflictService {
     context: RemoteAwareConflictContext,
   ): Promise<Project | null> {
     if (options.requireAlignedProject) {
-      const pendingActions = this.actionQueue.getPendingActionsForProject(context.projectId);
-      const pendingRetry = !!context.sessionContext.ownerUserId
-        && typeof this.retryQueue.hasProjectRetryForOwner === 'function'
-        && this.retryQueue.hasProjectRetryForOwner(
-          context.projectId, context.sessionContext.ownerUserId,
-        );
+      const queueProofClear = this.getRemoteSettlementQueueState(
+        context.projectId,
+        context.sessionContext.ownerUserId,
+      ) === 'clear';
       const remoteProject = context.remoteProject;
       const aligned = !!remoteProject
+        && queueProofClear
         && context.pendingTaskDeleteIds.length === 0
-        && pendingActions.length === 0
-        && !pendingRetry
         && isConflictProjectContentAligned(context.localProject, remoteProject);
       if (!aligned) {
         this.logger.warn('拒绝归档未证明一致的冲突', {
           projectId: context.projectId,
-          pendingActionCount: pendingActions.length,
-          pendingRetry,
+          queueProofClear,
           pendingTaskDeleteCount: context.pendingTaskDeleteIds.length,
         });
         return null;
@@ -814,11 +884,19 @@ export class ProjectOperationConflictService {
     resolvedProject: Project,
     continuation: LocalBackupUiRestoreWriterContinuation,
   ): Promise<boolean> {
+    const queueState = options.requireAlignedProject || options.finalizeAsRemote
+      ? this.getRemoteSettlementQueueState(context.projectId, context.sessionContext.ownerUserId)
+      : undefined;
+    if (options.requireAlignedProject && queueState !== 'clear') return false;
+    if (options.finalizeAsRemote && queueState === 'unknown') return false;
     if (options.beforePersist && !options.beforePersist()) return false;
     if (options.finalizeAsRemote) {
       const owner = context.sessionContext.ownerUserId ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
-      const selection = createRemoteProjectSelection(owner, context.conflictRecord, resolvedProject, context.localProject, context.remoteOriginalConflict);
-      const completed = await this.persistRemoteSelection(selection, context.sessionContext, continuation);
+      const requireAlignedQueueProof = options.requireAlignedProject === true;
+      const selection = createRemoteProjectSelection(owner, context.conflictRecord, resolvedProject, context.localProject, context.remoteOriginalConflict, { requiresAlignedArchiveQueueProof: requireAlignedQueueProof });
+      const completed = await this.persistRemoteSelection(
+        selection, context.sessionContext, continuation, requireAlignedQueueProof, options.beforePersist,
+      );
       if (completed && doesActiveConflictMatchSnapshot(this.syncCoordinator.conflictData(), context.activeConflict)) {
         this.syncCoordinator.clearActiveConflict();
       }
@@ -857,19 +935,30 @@ export class ProjectOperationConflictService {
     selection: RemoteProjectSelection,
     sessionContext: ProjectSessionContext,
     continuation: LocalBackupUiRestoreWriterContinuation,
+    requireAlignedQueueProof = false,
+    beforePersist?: () => boolean,
   ): Promise<boolean> {
     const activeConflict = this.syncCoordinator.conflictData();
     const activeIsUnchanged = () => {
       const current = this.syncCoordinator.conflictData();
       return current === activeConflict || doesActiveConflictMatchSnapshot(current, activeConflict);
     };
-    return settleRemoteProjectSelection(selection, {
+    const settlementSelection = requireAlignedQueueProof
+      ? { ...selection, requiresAlignedArchiveQueueProof: true }
+      : selection;
+    return settleRemoteProjectSelection(settlementSelection, {
       isCurrent: () => this.isProjectSessionContextCurrent(sessionContext, 'resolveConflict:settle-remote', selection.projectId)
-        && activeIsUnchanged(),
+        && activeIsUnchanged()
+        && (!beforePersist || beforePersist()),
+      getRemoteSettlementQueueState: () => this.getRemoteSettlementQueueState(
+        selection.projectId,
+        selection.ownerUserId,
+      ),
       getCurrentProjects: () => this.projectState.getProjectsWithCurrentData(),
       hasPendingProjectActions: () => this.actionQueue.getPendingActionsForProject(selection.projectId).length > 0,
       supersedePendingProjectActions: () => {
         try {
+          if (this.getRetryQueueProjectState(selection.projectId, selection.ownerUserId) !== 'clear') return false;
           this.discardStaleProjectMutations(selection.projectId, selection.ownerUserId);
           const hasPendingAction = this.actionQueue.getPendingActionsForProject(selection.projectId).length > 0;
           const hasPendingRetry = typeof this.retryQueue.hasProjectRetryForOwner === 'function'

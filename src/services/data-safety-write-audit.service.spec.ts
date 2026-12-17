@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { isRetryDeferredError } from '../utils/retry-deferred-error';
 import { DataSafetyAuditPersistence } from './data-safety-audit-persistence';
 import { DataSafetyWriteAuditService } from './data-safety-write-audit.service';
 
@@ -119,5 +120,138 @@ describe('DataSafetyWriteAuditService', () => {
       ownerUserId: 'user-1',
       operationId: 'op-persistence-failed',
     });
+  });
+  it('requires an owner when durable persistence is requested', () => {
+    const persistence = {
+      load: vi.fn(() => ({ replayLog: [], lastWriteExplain: null })),
+      save: vi.fn(() => true),
+    } as unknown as DataSafetyAuditPersistence;
+    const service = new DataSafetyWriteAuditService({ persistence });
+
+    let thrown: unknown;
+    try {
+      service.recordWrite({
+        ownerUserId: null,
+        operationId: 'op-durable-no-owner',
+        entityType: 'task',
+        entityId: 'task-1',
+        operation: 'upsert',
+        localTimestamp: 1781539200000,
+        rpcResult: { status: 'reconciled' },
+        enteredRetryQueue: false,
+        retryCount: 0,
+        lastSyncTimeBefore: null,
+        lastSyncTimeAfter: null,
+      }, { requireDurable: true });
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(isRetryDeferredError(thrown)).toBe(true);
+    expect(persistence.save).not.toHaveBeenCalled();
+  });
+
+  it('throws retry-deferred when durable persistence fails even if failure reporting throws', () => {
+    const onPersistenceFailure = vi.fn(() => {
+      throw new Error('telemetry unavailable');
+    });
+    const persistence = {
+      load: vi.fn(() => ({ replayLog: [], lastWriteExplain: null })),
+      save: vi.fn(() => false),
+    } as unknown as DataSafetyAuditPersistence;
+    const service = new DataSafetyWriteAuditService({
+      persistence,
+      onPersistenceFailure,
+    });
+
+    let thrown: unknown;
+    try {
+      service.recordWrite({
+        ownerUserId: 'user-1',
+        operationId: 'op-durable-save-failed',
+        entityType: 'task',
+        entityId: 'task-1',
+        operation: 'upsert',
+        localTimestamp: 1781539200000,
+        rpcResult: { status: 'reconciled' },
+        enteredRetryQueue: false,
+        retryCount: 0,
+        lastSyncTimeBefore: null,
+        lastSyncTimeAfter: null,
+      }, { requireDurable: true });
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(isRetryDeferredError(thrown)).toBe(true);
+    expect(onPersistenceFailure).toHaveBeenCalledWith({
+      ownerUserId: 'user-1',
+      operationId: 'op-durable-save-failed',
+    });
+  });
+
+  it('throws retry-deferred when durable persistence throws', () => {
+    const onPersistenceFailure = vi.fn();
+    const persistence = {
+      load: vi.fn(() => ({ replayLog: [], lastWriteExplain: null })),
+      save: vi.fn(() => {
+        throw new DOMException('quota exhausted', 'QuotaExceededError');
+      }),
+    } as unknown as DataSafetyAuditPersistence;
+    const service = new DataSafetyWriteAuditService({
+      persistence,
+      onPersistenceFailure,
+    });
+
+    let thrown: unknown;
+    try {
+      service.recordWrite({
+        ownerUserId: 'user-1',
+        operationId: 'op-durable-save-threw',
+        entityType: 'task',
+        entityId: 'task-1',
+        operation: 'upsert',
+        localTimestamp: 1781539200000,
+        rpcResult: { status: 'reconciled' },
+        enteredRetryQueue: false,
+        retryCount: 0,
+        lastSyncTimeBefore: null,
+        lastSyncTimeAfter: null,
+      }, { requireDurable: true });
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(isRetryDeferredError(thrown)).toBe(true);
+    expect(onPersistenceFailure).toHaveBeenCalledWith({
+      ownerUserId: 'user-1',
+      operationId: 'op-durable-save-threw',
+    });
+  });
+
+  it('returns the explain only after durable persistence succeeds', () => {
+    const persistence = {
+      load: vi.fn(() => ({ replayLog: [], lastWriteExplain: null })),
+      save: vi.fn(() => true),
+    } as unknown as DataSafetyAuditPersistence;
+    const service = new DataSafetyWriteAuditService({ persistence });
+
+    expect(service.recordWrite({
+      ownerUserId: 'user-1',
+      operationId: 'op-durable-save-succeeded',
+      entityType: 'task',
+      entityId: 'task-1',
+      operation: 'upsert',
+      localTimestamp: 1781539200000,
+      rpcResult: { status: 'reconciled' },
+      enteredRetryQueue: false,
+      retryCount: 0,
+      lastSyncTimeBefore: null,
+      lastSyncTimeAfter: null,
+    }, { requireDurable: true })).toMatchObject({
+      operationId: 'op-durable-save-succeeded',
+      rpcResult: { status: 'reconciled' },
+    });
+    expect(persistence.save).toHaveBeenCalledOnce();
   });
 });

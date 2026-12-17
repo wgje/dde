@@ -2,6 +2,7 @@ import { Injector, computed, runInInjectionContext, signal } from '@angular/core
 import { TestBed } from '@angular/core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { DashboardModalComponent } from './dashboard-modal.component';
+import { SyncQueueStatusProjectionService } from '../components/sync-queue-status-projection.service';
 import { ActionQueueService } from '../../../services/action-queue.service';
 import { FocusConflictRecoveryService } from '../../../services/focus-conflict-recovery.service';
 import { TaskReplayIdentityConflictRecoveryService } from '../../../services/task-replay-identity-conflict-recovery.service';
@@ -102,6 +103,14 @@ function createTask(id: string, title: string, updatedAt: string): Task {
   };
 }
 
+function createAlignedConflictRecord(projectId: string): ConflictRecord {
+  const base = createConflictRecord(true);
+  const task = createTask('task-aligned', '同一任务', base.conflictedAt);
+  const localProject = { ...base.localProject, id: projectId, name: 'Aligned Project', tasks: [task] };
+  const remoteProject = { ...base.remoteProject!, id: projectId, name: 'Aligned Project', tasks: [task] };
+  return { ...base, projectId, localProject, remoteProject, remoteSnapshotFresh: true };
+}
+
 function createLegacyReviewEntry(overrides: Partial<LegacyRetryReviewEntry> = {}): LegacyRetryReviewEntry {
   const taskId = crypto.randomUUID();
   const now = '2026-12-15T00:00:00.000Z';
@@ -168,6 +177,15 @@ function captureCountRefreshes(): { pending: Promise<void>[]; restore(): void } 
 
 describe('DashboardModalComponent conflict resolution', () => {
   let component: DashboardModalComponent;
+  let actionQueueOwnerLoadState: 'loading' | 'loaded' | 'unknown' = 'loaded';
+  const actionQueueOwnerStorageListeners = new Set<() => void>();
+  const notifyActionQueueOwnerStorageListeners = (): void => {
+    actionQueueOwnerStorageListeners.forEach(listener => listener());
+  };
+  const actionQueueReloadImplementation = async (): Promise<void> => {
+    actionQueueOwnerLoadState = 'loaded';
+    notifyActionQueueOwnerStorageListeners();
+  };
 
   const actionQueueMock = {
     queueSize: signal(0),
@@ -179,6 +197,12 @@ describe('DashboardModalComponent conflict resolution', () => {
     retryDeadLetter: vi.fn(),
     dismissDeadLetter: vi.fn(),
     clearDeadLetterQueue: vi.fn(),
+    getCurrentOwnerStorageLoadState: (): 'loading' | 'loaded' | 'unknown' => actionQueueOwnerLoadState,
+    subscribeToOwnerStorageLoadStateChanges: (listener: () => void) => {
+      actionQueueOwnerStorageListeners.add(listener);
+      return () => { actionQueueOwnerStorageListeners.delete(listener); };
+    },
+    reloadFromStorageForCurrentOwner: vi.fn(actionQueueReloadImplementation),
   };
 
   const syncState = signal({
@@ -202,6 +226,7 @@ describe('DashboardModalComponent conflict resolution', () => {
     getLegacyReviewExportState: vi.fn().mockReturnValue(null),
     archiveLegacyReviewItem: vi.fn(),
     getItems: vi.fn((): RetryQueueItem[] => []),
+    reloadFromStorageForCurrentOwner: vi.fn(async () => undefined),
     hasProjectRetryForOwner: vi.fn((): boolean => false),
     subscribeToPendingWriteStateChanges: vi.fn((listener: () => void) => {
       retryQueueStateListener = listener;
@@ -291,6 +316,7 @@ describe('DashboardModalComponent conflict resolution', () => {
 
   function conflictModalProviders() {
     return [
+      SyncQueueStatusProjectionService,
       { provide: ActionQueueService, useValue: actionQueueMock },
       { provide: SyncStateService, useValue: syncServiceMock },
       { provide: RetryQueueService, useValue: retryQueueMock },
@@ -313,6 +339,19 @@ describe('DashboardModalComponent conflict resolution', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     retryQueueStateListener = null;
+    authUserId.set('user-1');
+    actionQueueOwnerLoadState = 'loaded';
+    actionQueueOwnerStorageListeners.clear();
+    actionQueueMock.isProcessing.set(false);
+    actionQueueMock.queueSize.set(0);
+    actionQueueMock.processQueue.mockReset().mockResolvedValue(undefined);
+    actionQueueMock.reloadFromStorageForCurrentOwner.mockReset().mockImplementation(actionQueueReloadImplementation);
+    retryQueueMock.processQueue.mockReset().mockResolvedValue(undefined);
+    retryQueueMock.reloadFromStorageForCurrentOwner.mockReset().mockResolvedValue(undefined);
+    syncState.set({
+      ...syncState(), isOnline: true, isSyncing: false, syncError: null, backgroundSyncNotice: null,
+      cloudSyncPausedReason: null, offlineMode: false,
+    });
     retryQueueMock.getLegacyReviewEntries.mockReset().mockResolvedValue([]);
     retryQueueMock.getLegacyReviewArchive.mockReset().mockReturnValue([]);
     retryQueueMock.getLegacyReviewExportState.mockReset().mockReturnValue(null);
@@ -863,7 +902,7 @@ describe('DashboardModalComponent conflict resolution', () => {
     await component.loadConflicts();
     const conflict = component.conflictItems()[0];
     expect(retryQueueMock.subscribeToPendingWriteStateChanges).toHaveBeenCalledOnce();
-    expect(component.retryQueueItems()).toEqual([]);
+    expect(component.retryQueueItems()).toEqual([retryItem]);
     expect(component.hasPendingProjectRetry(conflict)).toBe(true);
     expect(component.canConfirmAlignedResolution(conflict)).toBe(false);
 
@@ -1044,6 +1083,125 @@ describe('DashboardModalComponent conflict resolution', () => {
       fixture.destroy();
       TestBed.resetTestingModule();
     }
+  });
+
+  it('ActionQueue owner storage unknown blocks alignment and exposes only the compact recheck footer', async () => {
+    const projectId = 'proj-action-unknown';
+    const record = createAlignedConflictRecord(projectId);
+    conflictStorageMock.getAllConflicts.mockResolvedValue([record]);
+    projectStoreMock.getProject.mockReturnValue(record.localProject);
+    projectStateMock.getProjectWithCurrentData.mockReturnValue(record.localProject);
+    actionQueueOwnerLoadState = 'unknown';
+
+    TestBed.configureTestingModule({
+      imports: [DashboardModalComponent],
+      providers: conflictModalProviders(),
+    });
+    const fixture = TestBed.createComponent(DashboardModalComponent);
+    try {
+      fixture.detectChanges();
+      await fixture.whenStable();
+      fixture.detectChanges();
+      const element = fixture.nativeElement as HTMLElement;
+      const dashboard = fixture.componentInstance;
+      const conflict = dashboard.conflictItems()[0];
+
+      expect(dashboard.actionQueueStorageReady()).toBe(false);
+      expect(dashboard.queueStorageReady()).toBe(false);
+      expect(dashboard.alignmentBlockers(conflict)).toContain('本地操作队列尚未确认');
+      expect(dashboard.canConfirmAlignedResolution(conflict)).toBe(false);
+      expect(dashboard.canShowWholeProjectFooter(conflict)).toBe(false);
+      expect(element.querySelector('[data-testid="conflict-queue-unknown-summary"]')).toBeTruthy();
+      expect(element.querySelector('[data-testid="conflict-queue-recheck"]')).toBeTruthy();
+      expect(element.textContent).toContain('本地队列待确认');
+      expect(element.querySelector('[data-testid="conflict-whole-project-summary"]')).toBeNull();
+      expect(element.querySelector('[data-testid="conflict-footer-local"]')).toBeNull();
+      expect(element.querySelector('[data-testid="conflict-footer-remote"]')).toBeNull();
+      expect(element.querySelector('[data-testid="conflict-footer-merge"]')).toBeNull();
+      expect(element.querySelector('[data-testid="conflict-project-choices"]')).toBeNull();
+
+      (element.querySelector('[data-testid="conflict-queue-recheck"]') as HTMLButtonElement).click();
+      await fixture.whenStable();
+      fixture.detectChanges();
+
+      expect(actionQueueMock.reloadFromStorageForCurrentOwner).toHaveBeenCalledOnce();
+      expect(retryQueueMock.reloadFromStorageForCurrentOwner).not.toHaveBeenCalled();
+      expect(dashboard.queueStorageReady()).toBe(true);
+      expect(element.querySelector('[data-testid="conflict-queue-unknown-summary"]')).toBeNull();
+      expect(element.querySelector('[data-testid="conflict-aligned-summary"]')).toBeTruthy();
+      expect(dashboard.manualSyncResult()?.message).toContain('后台仍会按原同步策略处理');
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it('retryAll refuses unknown queues before processing and never reports them empty', async () => {
+    actionQueueOwnerLoadState = 'unknown';
+
+    await component.retryAll();
+
+    expect(actionQueueMock.processQueue).not.toHaveBeenCalled();
+    expect(retryQueueMock.processQueue).not.toHaveBeenCalled();
+    expect(component.manualSyncResult()).toMatchObject({
+      title: '本地队列待确认',
+      message: expect.stringContaining('未执行队列处理或同步'),
+    });
+    expect(component.manualSyncResult()?.message).not.toContain('当前待同步队列为空');
+  });
+
+  it('retryAll guards again before reporting success when queue readiness changes during the await', async () => {
+    actionQueueMock.queueSize.set(1);
+    actionQueueMock.processQueue.mockImplementationOnce(async () => {
+      actionQueueOwnerLoadState = 'unknown';
+      notifyActionQueueOwnerStorageListeners();
+      return {
+        processed: 1, failed: 0, movedToDeadLetter: 0,
+        remoteSuccessCount: 1, settledRemoteSuccessCount: 1, remaining: 0,
+      };
+    });
+
+    await component.retryAll();
+
+    expect(actionQueueMock.processQueue).toHaveBeenCalledOnce();
+    expect(component.manualSyncResult()).toMatchObject({
+      title: '本地队列待确认',
+      message: expect.stringContaining('本轮未对队列作结论'),
+    });
+    expect(component.manualSyncResult()?.message).not.toContain('当前待同步队列为空');
+    expect(component.manualSyncResult()?.title).not.toContain('本次已同步');
+  });
+
+  it('owner switch during queue recheck aborts without touching the replacement owner view', async () => {
+    actionQueueOwnerLoadState = 'unknown';
+    let resolveReload: (() => void) | undefined;
+    actionQueueMock.reloadFromStorageForCurrentOwner.mockImplementationOnce(() => new Promise<void>(resolve => {
+      resolveReload = resolve;
+    }));
+
+    const pending = component.recheckQueueReadiness();
+    await vi.waitFor(() => expect(actionQueueMock.reloadFromStorageForCurrentOwner).toHaveBeenCalledOnce());
+    authUserId.set('user-2');
+    resolveReload?.();
+    await pending;
+
+    expect(retryQueueMock.reloadFromStorageForCurrentOwner).not.toHaveBeenCalled();
+    expect(component.manualSyncResult()).toBeNull();
+    expect(component.isQueueRechecking()).toBe(false);
+  });
+
+  it('queue recheck requires a non-null owner before touching storage', async () => {
+    actionQueueOwnerLoadState = 'unknown';
+    authUserId.set(null);
+
+    await component.recheckQueueReadiness();
+
+    expect(actionQueueMock.reloadFromStorageForCurrentOwner).not.toHaveBeenCalled();
+    expect(retryQueueMock.reloadFromStorageForCurrentOwner).not.toHaveBeenCalled();
+    expect(component.manualSyncResult()).toMatchObject({
+      title: '需要登录后读取本地队列',
+      message: expect.stringContaining('无法确认当前账号'),
+    });
   });
 
   it('真实模板展示当前项目差异、历史字段证据与整项目操作，不渲染 0/0 页脚', async () => {
@@ -2018,6 +2176,7 @@ describe('DashboardModalComponent conflict resolution', () => {
     const promotingRead = vi.spyOn(realStorage, 'getConflict');
 
     const injector = Injector.create({ providers: [
+      SyncQueueStatusProjectionService,
       { provide: ActionQueueService, useValue: actionQueueMock },
       { provide: SyncStateService, useValue: syncServiceMock },
       { provide: RetryQueueService, useValue: retryQueueMock },
@@ -2105,6 +2264,7 @@ describe('DashboardModalComponent conflict resolution', () => {
     writes.length = 0;
 
     const injector = Injector.create({ providers: [
+      SyncQueueStatusProjectionService,
       { provide: ActionQueueService, useValue: actionQueueMock },
       { provide: SyncStateService, useValue: syncServiceMock },
       { provide: RetryQueueService, useValue: retryQueueMock },

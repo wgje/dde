@@ -334,6 +334,8 @@ export const DEMO_PREVIEW_SCENARIOS: readonly DemoPreviewScenario[] = [
   {"widget":"dashboard","state":"conflicts-queue-blocked-dark","title":"同步冲突 · 队列阻断一致归档 · 暗色","steps":"真实组件跟随暗色项目主题；队列待同步时只显示状态与完成待同步动作，阻塞证据收在“查看处理依据”，不访问网络或持久化存储。"},
   {"widget":"dashboard","state":"conflicts-queue-blocked-result","title":"同步冲突 · 队列恢复结果","steps":"直接展示队列已清空的一致确认结果；打开不执行队列处理或云端写入。"},
   {"widget":"dashboard","state":"conflicts-queue-blocked-result-dark","title":"同步冲突 · 队列恢复结果 · 暗色","steps":"直接展示暗色队列已清空的一致确认结果；打开不执行队列处理或云端写入。"},
+  {"widget":"dashboard","state":"conflicts-queue-unknown","title":"同步冲突 · 队列状态待确认","steps":"真实组件；本地队列尚未确认时只显示状态与重新读取入口，不提供覆盖或归档操作。"},
+  {"widget":"dashboard","state":"conflicts-queue-unknown-result","title":"同步冲突 · 队列重新读取结果","steps":"直接展示队列读取完成后的结果；打开不执行读取、同步或归档，后台仍可按原策略处理。"},
   {"widget":"dashboard","state":"conflicts-design","title":"同步冲突 · 浅色","steps":"真实组件；浅色项目主题，两项虚拟任务，仅操作内存选择。"},
   {"widget":"dashboard","state":"conflicts-design-result","title":"同步冲突 · 结果","steps":"真实组件结果态；云端未执行同步，冲突仍保留，不自动点击或写入。"},
   {"widget":"dashboard","state":"conflicts-design-dark","title":"同步冲突 · 暗色","steps":"真实组件跟随暗色项目主题，两项虚拟任务，仅操作内存选择。"},

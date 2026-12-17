@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { DeferBlockBehavior, TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { RECOVERABLE_SYNC_ERROR_MESSAGES } from '../../config/sync.config';
 import { SyncStatusComponent } from '../shared/components/sync-status.component';
 import { WorkspaceSidebarPanelComponent } from '../core/shell/workspace-sidebar-panel.component';
 import { DemoSidebarPreviewComponent } from './demo-sidebar-preview.component';
@@ -202,7 +203,57 @@ describe('real sidebar preview', () => {
       expect(view.componentInstance.feedback.legacyReviewCount()).toBe(3);
     } finally { view.destroy(); }
   });
+  it('shows pending RetryQueue work in the real mobile sidebar when the cached counter is stale', async () => {
+    const view = await render('mobile-sync-review');
+    try {
+      const feedback = view.componentInstance.feedback;
+      feedback.legacyReviewCount.set(0);
+      feedback.accountId.set('preview-user');
+      feedback.syncState.update(value => ({ ...value, pendingCount: 0 }));
+      feedback.setRetryQueueProjection('ready', 2);
+      view.detectChanges();
+      const sync = view.debugElement.query(By.directive(SyncStatusComponent)).componentInstance as SyncStatusComponent;
+      const summary = view.nativeElement.querySelector('[data-testid="sync-status-sidebar-summary"]') as HTMLButtonElement;
+      expect(feedback.getOwnerItemsSnapshot('preview-user').status).toBe('ready');
+      expect(sync.pendingCount()).toBe(0);
+      expect(sync.retryQueuePendingCount()).toBe(2);
+      expect(sync.sidebarSummaryText()).toBe('2 项待同步');
+      expect(summary.textContent).toContain('2 项待同步');
+      expect(summary.getAttribute('aria-label')).toContain('2 项待同步');
+      expect(summary.querySelector('.sidebar-summary-dot')?.classList.contains('bg-stone-400')).toBe(true);
+      expect(view.nativeElement.querySelector('[data-testid="sync-status-embedded-panel"]')).toBeNull();
+    } finally { view.destroy(); }
+  });
 
+  it('keeps a stale background notice truthful and quiet in the real mobile sidebar', async () => {
+    const view = await render('mobile-sync-review');
+    try {
+      const feedback = view.componentInstance.feedback;
+      feedback.legacyReviewCount.set(0);
+      feedback.accountId.set('preview-user');
+      feedback.syncState.update(value => ({
+        ...value,
+        pendingCount: 0,
+        isSyncing: false,
+        backgroundSyncNotice: RECOVERABLE_SYNC_ERROR_MESSAGES.PARTIAL_RETRY_HANDOFF,
+      }));
+      view.detectChanges();
+      const sync = view.debugElement.query(By.directive(SyncStatusComponent)).componentInstance as SyncStatusComponent;
+      const summary = view.nativeElement.querySelector('[data-testid="sync-status-sidebar-summary"]') as HTMLButtonElement;
+      expect(sync.isBackgroundRetrying()).toBe(false);
+      expect(sync.sidebarSummaryText()).toBe('后台同步待确认');
+      expect(summary.textContent).toContain('后台同步待确认');
+      expect(summary.textContent).not.toContain('后台同步中');
+      expect(summary.textContent).not.toContain('已保存到云端');
+      expect(summary.querySelector('.sidebar-summary-dot')?.classList.contains('bg-stone-400')).toBe(true);
+
+      feedback.isProcessing.set(true);
+      view.detectChanges();
+      expect(sync.isBackgroundRetrying()).toBe(true);
+      expect(sync.sidebarSummaryText()).toBe('后台同步中');
+      expect(summary.textContent).toContain('后台同步中');
+    } finally { view.destroy(); }
+  });
   it.each(['desktop-sync-review', 'desktop-sync-review-dark'])(`keeps the desktop sidebar to one compact sync entry in %s`, async state => {
     const view = await render(state);
     try {
