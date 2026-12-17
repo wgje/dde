@@ -8,7 +8,7 @@ import { LOCAL_QUEUE_CONFIG } from './action-queue-storage.helpers';
 import { LoggerService } from './logger.service';
 import { DisasterBackupService } from './disaster-backup.service';
 import { AuthService } from './auth.service';
-import type { DeadLetterItem, QueuedAction } from './action-queue.types';
+import type { DeadLetterItem, FocusSessionPayload, QueuedAction } from './action-queue.types';
 import { ActionQueueOwnerStorageService } from './action-queue-owner-storage.service';
 import {
   createActionQueueServiceTestInjector,
@@ -55,7 +55,10 @@ import {
 import { LOCAL_COLOR_MODE_STORAGE_KEY } from './preference-storage-keys';
 import { archiveStageContext, archiveStageOperations, captureArchiveStageMarker, createArchiveRoundtripHarness } from './focus-archive-backup-roundtrip.spec-helpers';
 import { readFocusArchiveDeadLetterExportSnapshot } from './focus-conflict-archive-backup.helpers';
-import { buildFocusConflictSupersededAttemptReason, legacyFocusConflictReplacementOperationId, type FocusConflictArchiveRecord } from './focus-conflict-archive.helpers';
+import { buildFocusConflictSupersededAttemptReason, decodeFocusConflictArchiveRecord, legacyFocusConflictReplacementOperationId, type FocusConflictArchiveRecord } from './focus-conflict-archive.helpers';
+import { decodeFocusConflictSourceObservation } from './focus-conflict-source-observation.helpers';
+import { canonicalizePersistedValue } from './action-queue-identity.helpers';
+import { normalizeDockSnapshotEntry } from './dock-snapshot-entry-normalization.helpers';
 import { focusConflictItem, focusRemoteEvidence } from './queue-backup-focus-conflict-archive.spec-helpers';
 import type { BackupData } from '../../supabase/functions/_shared/backup-utils';
 import { canonicalProjects, canonicalize } from './local-reload-checkpoint.helpers';
@@ -1345,17 +1348,29 @@ describe('DisasterBackupService', () => {
     expect(localStorage.getItem(key)).toBe(original);
   });
 
-  it('roundtrips superseded Focus attempts through full disaster export and restore without replay resurrection', async () => {
+  it('roundtrips two Focus source representations and superseded attempts through full disaster export and restore', async () => {
     const owner = 'user-1'; const source = createArchiveRoundtripHarness(owner);
     let restored: ReturnType<typeof createArchiveRoundtripHarness> | undefined;
     const original = focusConflictItem(owner, 'full-package');
     original.action.id = crypto.randomUUID(); original.action.operationId = crypto.randomUUID();
+    const payload = original.action.payload as FocusSessionPayload;
+    const firstEntry = normalizeDockSnapshotEntry({ raw: { taskId: 'task-1', title: 'First' }, muteWaitTone: false });
+    const secondEntry = normalizeDockSnapshotEntry({ raw: { taskId: 'task-2', title: 'Second' }, muteWaitTone: false });
+    if (!firstEntry || !secondEntry) throw new Error('expected test dock entries');
+    payload.record.snapshot.entries = [firstEntry, secondEntry];
+    const entries = payload.record.snapshot.entries as unknown as Array<Record<string, unknown>>;
+    entries[0]!.manualOrder = undefined;
+    entries[0]!.inlineArchiveStatus = undefined;
+    entries[1]!.manualOrder = undefined;
+    const omitted = JSON.parse(JSON.stringify(original)) as DeadLetterItem;
     const attempt = structuredClone(original);
     attempt.action.id = crypto.randomUUID();
     attempt.action.operationId = legacyFocusConflictReplacementOperationId(original.action.operationId);
     attempt.reason = buildFocusConflictSupersededAttemptReason(original);
+    const unrelated = focusConflictItem(owner, 'full-package-unrelated');
+    unrelated.action.id = crypto.randomUUID(); unrelated.action.operationId = crypto.randomUUID();
     try {
-      await source.backup.backupDeadLetters([original, structuredClone(original)], owner);
+      await source.backup.backupDeadLetters([original, omitted], owner);
       const fixtureDb = await new Promise<IDBDatabase>((resolve, reject) => {
         const request = indexedDB.open('nanoflow-queue-backup', 1);
         request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error);
@@ -1364,15 +1379,14 @@ describe('DisasterBackupService', () => {
         await new Promise<void>((resolve, reject) => {
           const tx = fixtureDb.transaction('queue-backup', 'readwrite');
           tx.objectStore('queue-backup').put({ id: source.backup.getDeadLetterBackupRecordId(owner),
-            ownerUserId: owner, deadLetters: [original, structuredClone(original)], savedAt: 'legacy-raw' });
+            ownerUserId: owner, deadLetters: [original, omitted], savedAt: 'legacy-raw' });
           tx.oncomplete = () => resolve(); tx.onabort = tx.onerror = () => reject(tx.error);
         });
       } finally { fixtureDb.close(); }
-      // Existing duplicate originals must not block preservation of an unrelated attempt.
-      expect(await source.backup.appendDeadLettersStrictly([attempt], owner)).toHaveLength(3);
-      expect((await source.backup.restoreDeadLetters(owner))?.slice(0, 2))
-        .toEqual([original, structuredClone(original)]);
-      expect(await source.backup.archiveFocusConflict(owner, original, focusRemoteEvidence(original),
+      // Existing duplicate originals must not block preservation of unrelated attempts or evidence.
+      expect(await source.backup.appendDeadLettersStrictly([attempt, unrelated], owner)).toHaveLength(4);
+      expect((await source.backup.restoreDeadLetters(owner))?.slice(0, 2)).toEqual([original, omitted]);
+      expect(await source.backup.archiveFocusConflict(owner, original, focusRemoteEvidence(omitted),
         () => true, undefined, [attempt])).toMatchObject({ status: 'archived' });
       const { blob } = await createLocalBackupService().buildLocalBlob([createProject()], {
         autoBackupEnabled: false, autoBackupIntervalMs: 900000,
@@ -1380,9 +1394,18 @@ describe('DisasterBackupService', () => {
       const backup = JSON.parse(await blob.text()) as BackupData;
       const archive = backup.localState?.focusConflictArchives as FocusConflictArchiveRecord;
       expect(archive.supersededAttempts?.[0].item).toEqual(JSON.parse(JSON.stringify(attempt)));
-      expect(archive.archives[0].item).toEqual(JSON.parse(JSON.stringify(original)));
-      expect(backup.localState?.deadLetters).toEqual([]);
-      expect(JSON.stringify(backup.localState?.dataSafety?.replayPlan.steps)).not.toContain(attempt.action.operationId);
+      expect(archive.supersededAttempts?.[0].sourceObservations).toHaveLength(1);
+      expect(archive.archives[0].item).toEqual(omitted);
+      const sourceObservations = (archive.archives[0].sourceObservations ?? [])
+        .map(observation => decodeFocusConflictSourceObservation(observation));
+      expect(sourceObservations).toHaveLength(2);
+      expect(sourceObservations.every(item => item !== null)).toBe(true);
+      expect(sourceObservations.map(item => canonicalizePersistedValue(item)).sort())
+        .toEqual([canonicalizePersistedValue(original), canonicalizePersistedValue(omitted)].sort());
+      await expect(decodeFocusConflictArchiveRecord(archive, owner)).resolves.toEqual(archive);
+      expect(backup.localState?.deadLetters).toEqual([unrelated]);
+      expect(JSON.stringify(backup.localState?.dataSafety?.replayPlan.steps))
+        .not.toContain(attempt.action.operationId);
       source.storage.reset(); localStorage.clear();
       await new Promise<void>((resolve, reject) => {
         const request = indexedDB.deleteDatabase('nanoflow-queue-backup');
@@ -1390,15 +1413,30 @@ describe('DisasterBackupService', () => {
         request.onblocked = () => reject(new Error('queue backup fixture did not close'));
       });
       restored = createArchiveRoundtripHarness(owner);
+      restored.storage.deadLetterQueue.set([structuredClone(original), structuredClone(omitted), structuredClone(unrelated)]);
+      restored.storage.deadLetterSize.set(3);
+      const mirrorKey = `${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.${owner}`;
+      localStorage.setItem(mirrorKey, JSON.stringify([original, omitted, unrelated]));
       const marker = await captureArchiveStageMarker(owner);
       const operations = archiveStageOperations(restored, backup, marker);
       const context = archiveStageContext(marker);
       await operations.apply('dead-letters', context);
       await operations.verifyApplied('dead-letters', context);
       const snapshot = await readFocusArchiveDeadLetterExportSnapshot(owner);
+      const snapshotDeadLetters = snapshot.deadLetters as DeadLetterItem[];
       expect(snapshot.focusConflictArchives).toEqual(archive);
-      expect(snapshot.deadLetters).toEqual([]);
-      expect(restored.storage.deadLetterQueue()).toEqual([]);
+      expect(snapshotDeadLetters).toHaveLength(1);
+      expect(snapshotDeadLetters[0]?.action.operationId).toBe(unrelated.action.operationId);
+      expect(restored.storage.deadLetterQueue()).toHaveLength(1);
+      expect(restored.storage.deadLetterQueue()[0]?.action.operationId).toBe(unrelated.action.operationId);
+      expect(restored.storage.deadLetterSize()).toBe(1);
+      const restoredMirror = JSON.parse(localStorage.getItem(mirrorKey) ?? 'null') as DeadLetterItem[];
+      expect(restoredMirror).toHaveLength(1);
+      expect(restoredMirror[0]?.action.operationId).toBe(unrelated.action.operationId);
+      const { blob: reexported } = await createLocalBackupService().buildLocalBlob([createProject()], {
+        autoBackupEnabled: false, autoBackupIntervalMs: 900000,
+      });
+      expect((JSON.parse(await reexported.text()) as BackupData).localState?.focusConflictArchives).toEqual(archive);
     } finally { source.storage.reset(); restored?.storage.reset(); }
   });
 

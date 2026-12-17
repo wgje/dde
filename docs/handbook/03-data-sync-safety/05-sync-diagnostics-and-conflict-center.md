@@ -2,7 +2,7 @@
 title: 同步诊断与冲突中心
 status: canonical
 audience: user, operator
-last_verified: 2026-12-16
+last_verified: 2026-12-17
 category: data-sync-safety
 source_paths:
   - src/app/shared/modals/dashboard-modal.component.ts
@@ -12,6 +12,7 @@ source_paths:
   - src/app/shared/modals/conflict-modal.component.ts
   - src/app/shared/modals/storage-escape-modal.component.ts
   - src/services/action-queue-escape-export.helpers.ts
+  - src/services/focus-conflict-*.ts
   - src/services/preference.service.ts
   - src/services/conflict-auto-resolver.service.ts
 ---
@@ -31,6 +32,8 @@ source_paths:
 候选的失败记录恢复入口会按错误类型提供明确操作。远端专注会话更新时，可以读取同一账号的当前云端会话后选择保留远端，或把本地快照作为全新的操作重新提交；两种选择都会归档原操作、本地载荷和远端证据。任务回放身份冲突会先展示失败操作、重试候选和云端任务摘要，再选择保留唯一候选或继续原操作。没有候选、候选身份不一致、远端不可读或账号发生变化时，恢复会停止并保留原记录；不要通过重试、忽略或清空来绕过身份核对。
 
 后台重新捕获同一冲突时，时间戳或尝试编号变化本身不会撤销当前选择；任务、连接、删除基线、远端新鲜度或冲突实体证据实际变化时，才要求重新核对。durable 写入仍按严格原件指纹检查，因此保留界面选择不等于允许覆盖已经变化的云端内容。
+
+专注冲突的原件即使只有可选空字段的存储表示不同，也会保留各份完整证据后再归档。导出的归档可以还原这种差异；新建同步操作使用稳定的存储表示。看到“新建操作未通过耐久读回”或“本地归档写入未确认”时，原冲突仍未解决，不要通过清空记录让提示消失。
 
 ## 本文内容
 
@@ -525,3 +528,5 @@ source_paths:
 多端留下多条待发送专注尝试时，只有账号、会话及完整业务内容一致、仅时间戳不同的记录，才能在本次明确选择后一起保留为被替代证据。任何内容、来源或身份无法证明的记录都会阻止覆盖；它们不会被自动确认或丢弃。
 
 专注内存投影中未赋值的可选属性，与落盘时省略的属性按同一份内容核对；同一持久操作只结算一次。真实内容、操作身份或重试预约不一致时仍停止恢复。证据区已存在的重复原件会原样保留，不再阻止无关的新失败证据追加；新记录若与既有身份冲突仍需核对。
+
+归档成功后，界面队列和本地镜像使用读回并校验通过的归档证据同步更新，避免一份原件已归档、另一份仍留在列表。未被证据覆盖的新内容继续保留；不能因为落盘队列为空而清空内存。原始版本和恢复决定仍可通过队列证据导出。

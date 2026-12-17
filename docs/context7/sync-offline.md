@@ -2,12 +2,13 @@
 title: Sync and Offline Behavior
 status: canonical
 audience: ai-agent, maintainer, operator
-last_verified: 2026-12-16
+last_verified: 2026-12-17
 source_paths:
   - src/config/sync.config.ts
   - src/app/core/services/sync/
   - src/app/core/state/store-persistence.service.ts
   - src/services/sync-coordinator*.ts
+  - src/services/focus-conflict-*.ts
 ---
 
 # Sync and Offline Behavior
@@ -409,5 +410,9 @@ Primary rollback capture reads all five stores in one readonly transaction and r
 ## Focus recovery and cached entry integrity (2026-12-17)
 
 Focus recovery also coalesces memory observations with optional object-undefined omissions only when the complete comparison signature matches one unique durable identity. The strict persisted canonicalizer and payload-bound operation ID remain unchanged. Unsupported values, memory-only actions, changed business facts, identity collisions and reservation differences stop before mutation. Existing duplicate dead letters remain verbatim; an unrelated incoming failure can append without compacting them. A collision with ambiguous existing identity still fails closed. Full disaster export/restore regression includes duplicate originals followed by appended superseded evidence.
+
+New explicit recovery operations use a validated JSON representation before computing their payload-bound identity and enqueueing. Archives keep JSON-safe primary evidence plus lossless source observations (original persisted signature and explicit undefined-property paths), including each durable source representation. Archive validation, JSON export/restore and replay filtering verify these observations before accepting source removal. Different business content or operation identity remains a conflict; old receipts do not acknowledge a changed payload.
+
+After sealing an archive, ActionQueueStorage reads back the digest-validated archive record and applies its observation-aware filter to both memory and the localStorage mirror. This removes every proven archived representation immediately, while retaining unmatched concurrent facts. Missing readback, changed source content or unrecorded evidence fails closed; a durable empty queue alone never authorizes replacing newer memory facts.
 
 Production builds patch the pinned Angular 19.2.25 worker after HTML hash generation and before artifact-manifest generation. The worker validates `/index.html` bytes against its own manifest on cache hits and old-version copies, repairing only with verified network bytes. Upstream SHA-256/anchor drift fails the build; business storage and unrelated caches are untouched. A valid cached entry remains available offline; an invalid entry is not accepted as the selected version. See `scripts/patch-ngsw-index-integrity.cjs` and its actual-worker regression scenarios.
