@@ -74,6 +74,9 @@
       @if (activeTab() === 'status') {
         <section class="status-overview" aria-label="同步状态概览">
           <div class="status-line"><span>同步状态</span><strong>{{ detailedStatus() }}</strong></div>
+          @if (queueFrozen()) {
+            <div class="status-line"><button class="status-link" (click)="setActiveTab('queue')">检查本地队列 →</button></div>
+          }
           <div class="status-line">
             <button class="status-link" (click)="setActiveTab('queue')">待同步 <strong>{{ pendingCount() + retryQueueItems().length }}</strong></button>
             @if (pendingCount() > 0 || retryQueueItems().length > 0) {
@@ -518,6 +521,24 @@
           }
         </details>
 
+        @if (queueFrozen()) {
+          <section class="conflict-notice conflict-notice--warning" data-testid="queue-storage-protection">
+            <p class="conflict-notice-copy">{{ queueFreezeSummary() }}</p>
+            <button type="button" class="conflict-button conflict-button--secondary" data-testid="queue-storage-recheck"
+              (click)="recheckLocalStorage()" [disabled]="checkingLocalStorage() || isRetrying() || isProcessing()">
+              {{ checkingLocalStorage() ? '正在检查…' : '重新检查本地存储' }}
+            </button>
+            <button type="button" class="conflict-button conflict-button--secondary" (click)="exportQueueEvidence()"
+              title="导出待同步操作、失败原件及冲突归档；不等于完整恢复包">导出队列证据</button>
+            <details class="review-detail-group">
+              <summary class="conflict-meta-copy">诊断详情</summary>
+              <p class="review-detail-error">{{ queueFreezeReason() || '原因未知' }}</p>
+            </details>
+          </section>
+        }
+        @if (localStorageCheckMessage(); as storageMessage) {
+          <p role="status" class="conflict-notice-copy" data-testid="queue-storage-result">{{ storageMessage }}</p>
+        }
         @if (conflictRecoveryMessage(); as recoveryMessage) {
           <p role="status" data-testid="conflict-recovery-message" class="conflict-notice"
              [class.conflict-notice--warning]="recoveryMessage.kind === 'warning'"
@@ -528,7 +549,7 @@
         @if (pendingCount() > 0 || retryQueueItems().length > 0) {
           <div class="queue-action-bar">
             <span class="conflict-project-name">操作 {{ pendingCount() }} · 重试 {{ retryQueueItems().length }}</span>
-            <button data-testid="dashboard-retry-all" class="queue-action-button" (click)="retryAll()" [disabled]="isProcessing() || isRetrying()">
+            <button data-testid="dashboard-retry-all" class="queue-action-button" (click)="retryAll()" [disabled]="isProcessing() || isRetrying() || checkingLocalStorage()">
               {{ manualSyncStage() ?? (isProcessing() || isRetrying() ? '正在提交更改…' : '立即同步') }}
             </button>
           </div>
@@ -544,7 +565,7 @@
         @if (deadLetterCount() > 0) {
           <section class="review-section queue-recovery-section" data-testid="dead-letter-section">
             <div class="flex items-center justify-between gap-2">
-              <h3 class="conflict-tasks-title">失败的操作 ({{ deadLetterCount() }})</h3>
+              <h3 class="conflict-tasks-title">{{ actionableDeadLetterFailureCount() > 0 ? '失败的操作 (' + actionableDeadLetterFailureCount() + ')' : '冲突待核对 (' + deadLetterCount() + ')' }}</h3>
               <button (click)="clearAllDeadLetters()" [disabled]="hasExplicitConflictRecovery()"
                 [title]="hasExplicitConflictRecovery() ? '包含待核对的冲突证据，请先导出并逐项处理；不能清空' : '清空失败记录'"
                 class="conflict-button conflict-button--secondary conflict-button--danger-text">
@@ -553,8 +574,12 @@
             </div>
             @if (hasExplicitConflictRecovery()) {
               <div class="conflict-notice conflict-notice--warning" data-testid="conflict-recovery-required">
-                <p class="conflict-notice-copy">存在专注或任务回放冲突，需逐项核对；先导出完整恢复包。</p>
+                <p class="conflict-notice-copy">先导出，再选择保留版本。原始操作和双方证据会留存。</p>
                 <button (click)="exportSafetyPackage()" [disabled]="isExportingSafetyPackage()" class="conflict-button conflict-button--secondary">导出完整恢复包</button>
+                @if (!queueFrozen()) {
+                  <button type="button" class="conflict-button conflict-button--secondary" (click)="exportQueueEvidence()"
+                    title="导出待同步操作、失败原件及冲突归档；不等于完整恢复包">导出队列证据</button>
+                }
               </div>
             }
             <div class="queue-recovery-list">
@@ -563,13 +588,12 @@
                   <div class="flex items-start justify-between gap-3">
                     <div class="min-w-0 flex-1">
                       <div class="conflict-project-name">{{ getActionLabel(item.action) }}</div>
-                      <p class="conflict-notice-copy">{{ item.reason }}</p>
+                      <p class="conflict-notice-copy">{{ deadLetterSummary(item) }}</p>
                     </div>
                     <span class="conflict-time">{{ formatDate(item.failedAt) }}</span>
                   </div>
-                  @if (isPreservedRemoteFocusConflict(item)) {
+                  @if (isPreservedRemoteFocusConflict(item) || isFocusReplayIdentityConflict(item)) {
                     <div class="queue-recovery-detail space-y-2" data-testid="focus-conflict-recovery">
-                      <p class="conflict-notice-copy">保留远端并归档原冲突；应用本地会新建 operation 继续同步。</p>
                       <div class="conflict-choice-pair">
                         <button type="button" data-testid="focus-keep-remote"
                           (click)="resolveFocusConflict(item, 'keep-remote')"
@@ -585,6 +609,8 @@
                         </button>
                       </div>
                     </div>
+                  } @else if (isSupersededFocusAttempt(item)) {
+                    <span class="conflict-meta-copy">等待原冲突完成归档</span>
                   } @else if (isTaskReplayIdentityConflict(item)) {
                     <div class="queue-recovery-detail space-y-2" data-testid="task-replay-conflict-recovery">
                       <div class="min-w-0">
@@ -631,6 +657,13 @@
                         忽略
                       </button>
                     </div>
+                  }
+                  @if (requiresExplicitConflictRecovery(item)) {
+                    <details class="review-detail-group" data-testid="dead-letter-diagnostics">
+                      <summary class="conflict-meta-copy">操作详情</summary>
+                      <p class="review-detail-error">{{ item.reason }}</p>
+                      <p class="review-detail-id">{{ item.action.operationId }}</p>
+                    </details>
                   }
                 </article>
               }

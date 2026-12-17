@@ -7,14 +7,18 @@ import {
 } from './action-queue-task-conflict-evidence.helpers';
 import { isSyncOperationId } from '../utils/sync-operation-id';
 import {
+  isFocusReplayIdentityConflictDeadLetter,
+  isSupersededFocusRecoveryAttempt,
   isPreservedRemoteFocusConflict,
   isTaskReplayIdentityConflictDeadLetter,
 } from './action-queue-dead-letter-counts.helpers';
 
 export { type TaskReplayIdentityConflictAttemptEvidence } from './action-queue-task-conflict-evidence.helpers';
 export {
+  isFocusReplayIdentityConflictDeadLetter,
   isPreservedRemoteFocusConflict,
   isTaskReplayIdentityConflictDeadLetter,
+  readFocusReplayIdentityConflictDeadLetterEvidence,
 } from './action-queue-dead-letter-counts.helpers';
 
 export type TaskReplayIdentityConflictDecision =
@@ -101,7 +105,10 @@ function validTimestamp(value: unknown): value is string {
 }
 
 export function requiresExplicitConflictRecovery(item: DeadLetterItem): boolean {
-  return isPreservedRemoteFocusConflict(item) || isTaskReplayIdentityConflictDeadLetter(item);
+  return isPreservedRemoteFocusConflict(item)
+    || isFocusReplayIdentityConflictDeadLetter(item)
+    || isSupersededFocusRecoveryAttempt(item)
+    || isTaskReplayIdentityConflictDeadLetter(item);
 }
 
 export function taskReplayActionPayload(item: DeadLetterItem): TaskPayload | null {

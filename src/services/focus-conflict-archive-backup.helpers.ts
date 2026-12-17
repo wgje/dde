@@ -8,6 +8,7 @@ import {
   decodeFocusConflictArchiveRecord,
   getFocusConflictArchiveRecordId,
   type FocusConflictArchiveRecord,
+  type FocusConflictSupersededAttempt,
 } from './focus-conflict-archive.helpers';
 import { canonicalizePersistedValue } from './action-queue-identity.helpers';
 import { normalizeDeadLetterBackupRecord } from './data-safety-indexeddb-action-queue-local-state';
@@ -229,12 +230,35 @@ function mergeArchives(current: FocusConflictArchiveRecord | null, incoming: Foc
     current.taskReplayIdentityConflicts,
     incoming.taskReplayIdentityConflicts,
   );
+  const supersededAttempts = mergeFocusSupersededAttempts(
+    current.supersededAttempts,
+    incoming.supersededAttempts,
+  );
   return {
     ...current,
     archives: entries,
     ...(projectResolutions.length ? { projectResolutions } : {}),
     ...(taskReplayIdentityConflicts.length ? { taskReplayIdentityConflicts } : {}),
+    ...(supersededAttempts.length ? { supersededAttempts } : {}),
   };
+}
+
+function mergeFocusSupersededAttempts(
+  current: FocusConflictSupersededAttempt[] | undefined,
+  incoming: FocusConflictSupersededAttempt[] | undefined,
+): FocusConflictSupersededAttempt[] {
+  const merged = new Map<string, FocusConflictSupersededAttempt>();
+  for (const attempt of [...(current ?? []), ...(incoming ?? [])]) {
+    const key = `${attempt.sourceActionId}\u0000${attempt.sourceOperationId}\u0000${attempt.item.action.id}\u0000${attempt.item.action.operationId}`;
+    const existing = merged.get(key);
+    if (existing && canonicalizePersistedValue(existing) !== canonicalizePersistedValue(attempt)) {
+      throw new Error('Focus superseded attempt restore identity conflict');
+    }
+    merged.set(key, attempt);
+  }
+  return [...merged.values()].sort((left, right) =>
+    left.sourceOperationId.localeCompare(right.sourceOperationId)
+    || left.item.action.id.localeCompare(right.item.action.id));
 }
 function parseLocalDeadLetters(raw: string | null, owner: string, archive: FocusConflictArchiveRecord | null): DeadLetterItem[] {
   if (raw === null) return [];

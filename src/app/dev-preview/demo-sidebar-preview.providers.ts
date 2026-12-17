@@ -145,11 +145,12 @@ export class DemoSidebarPreviewMemory {
   reset(state: string): void {
     this.isReadOnlyFollower.set(state === 'follower-recovery');
     this.sharedFocusPhase.set(state === 'follower-recovery' ? 'focused' : 'idle');
-    const isReview = state.startsWith('mobile-sync-review');
+    const isMobileReview = state.startsWith('mobile-sync-review');
+    const isReview = isMobileReview || state.startsWith('desktop-sync-review');
     this.mountSyncStatus.set(isReview);
     const isExceptionStack = state === 'mobile-exception-stack';
     const isExpired = state === 'expired' || isExceptionStack || state === 'relogin-result';
-    this.isMobile.set(state === 'mobile' || isExceptionStack || isReview);
+    this.isMobile.set(state === 'mobile' || isExceptionStack || isMobileReview);
     this.sidebarWidth.set(this.isMobile() ? 240 : 280);
     this.isSidebarOpen.set(true);
     this.result.set('');

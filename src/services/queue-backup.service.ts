@@ -440,13 +440,15 @@ export class QueueBackupService {
 
   async archiveFocusConflict(ownerUserId: string, item: DeadLetterItem,
     evidence: FocusConflictRemoteEvidence, isCurrent: () => boolean = () => true,
-    replacement?: FocusConflictLocalReplacement): Promise<FocusConflictArchiveResult> {
+    replacement?: FocusConflictLocalReplacement,
+    supersededAttempts: DeadLetterItem[] = []): Promise<FocusConflictArchiveResult> {
     if (typeof indexedDB === 'undefined') return { status: 'storage-failed' };
     let db: IDBDatabase | undefined;
     try {
       db = await this.openQueueBackupDb();
       return await archiveFocusConflictInDatabase(
         db, this.focusArchiveStoreOptions(ownerUserId), item, evidence, isCurrent, replacement,
+        supersededAttempts,
       );
     } catch (error) {
       this.logger.warn('Focus 冲突归档写入异常', error);

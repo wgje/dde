@@ -46,6 +46,9 @@ export class DemoDashboardMemoryService {
   private rejectDismiss = false;
   private queueBlocked = false;
   readonly isProcessing = signal(false);
+  readonly queueFrozen = signal(false);
+  readonly queueFreezeReason = signal<string | null>(null);
+  private storageRecheckFails = false;
   readonly currentUserId = signal<string | null>(null);
   private exportMode: DemoRawExportMode = 'safe';
   readonly conflictCount = signal(0);
@@ -81,7 +84,7 @@ export class DemoDashboardMemoryService {
   private seedQueueDiagnostics(state: string): void {
     const reviewRecoveryState = state.startsWith('review-recover');
     const reviewState = state === 'review' || state === 'review-archived' || reviewRecoveryState;
-    const queueState = state === 'queue' || state === 'queue-retrying';
+    const queueState = state === 'queue' || state === 'queue-retrying' || state.startsWith('queue-storage');
     this.queueSize.set(queueState || reviewState ? 2 : 0);
     this.pendingActions.set(queueState || reviewState ? createActionQueueFixture() : []);
     this.retryItems.set(queueState || reviewState ? createRetryQueueFixture() : []);
@@ -107,6 +110,9 @@ export class DemoDashboardMemoryService {
 
   reset(state: string): void {
     this.seedQueueDiagnostics(state);
+    this.queueFrozen.set(state === 'queue-storage' || state === 'queue-storage-failed');
+    this.queueFreezeReason.set(this.queueFrozen() ? 'backup_failed' : null);
+    this.storageRecheckFails = state === 'queue-storage-failed';
     this.queueBlocked = state === 'queue-blocked' || state === 'queue-blocked-result';
     if (state.startsWith('queue-blocked')) {
       this.pendingActions.set(createActionQueueFixture());
@@ -222,6 +228,12 @@ export class DemoDashboardMemoryService {
     this.deadLetterQueue.set(deadLetters);
     this.deadLetterSize.set(deadLetters.length);
     return deadLetters;
+  }
+  async retryFrozenStorage(): Promise<boolean> {
+    if (this.storageRecheckFails) return false;
+    this.queueFrozen.set(false);
+    this.queueFreezeReason.set(null);
+    return true;
   }
   async processQueue() {
     if (this.queueBlocked) return { processed: 0, failed: 0, movedToDeadLetter: 0, earlyReturnReason: 'lease-retry-later' as const };
@@ -537,6 +549,11 @@ export class DemoDashboardMemoryService {
 function createFailureFixtures(state: string, rejectDismiss: boolean): DeadLetterItem[] {
   if (rejectDismiss || state === 'failures') return [createGenericFailureFixture()];
   if (state === 'failures-focus') return [createFocusConflictFixture()];
+  if (state === 'failures-focus-identity') {
+    const item = createFocusConflictFixture();
+    const reason = 'operation_id_payload_mismatch';
+    return [{ ...item, reason, action: { ...item.action, lastError: reason } }];
+  }
   if (state === 'failures-task-replay') return [createTaskReplayConflictFixture()];
   return [];
 }

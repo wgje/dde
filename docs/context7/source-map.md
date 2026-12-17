@@ -149,3 +149,13 @@ motion, and retain task nodes during reversal. Summary headers share 44px height
 - `DockFocusSceneComponent.backdropInteractive`: ParkingDock binds it to canMutateDock. Followers retain the visual scrim but pointer events pass through so safety export/navigation remain reachable. Direct memory fixtures focus/follower-recovery and focus/follower-exported cover the boundary.
 
 - `resolveLocalDockFocusChromePhase` projects shared Focus state for both project content and sidebar chrome. A read-only follower keeps those surfaces visible and interactive. `ParkingDockComponent` makes the display console inert and pointer-transparent for followers and during session transitions. The takeover control stays available. The `desktop-dock/follower-overlay-before` and `desktop-dock/follower-overlay` previews exercise pointer hit testing.
+## Sync diagnostics and recovery UI (2026-12-17)
+
+- `focus-conflict-recovery.service.ts` holds an owner/auth/storage-fenced cross-tab writer lease through enqueue/readback/archive. New replacement IDs bind source and exact payload; legacy attempts are preserved as unacknowledged evidence before explicit continuation.
+- `focus-replay-identity-conflict.helpers.ts` retains typed RPC mismatch provenance; `focus-conflict-archive*.helpers.ts` validates identity binding and includes superseded attempts in archive export/restore and replay filtering. Storage integration tests exercise real IndexedDB, duplicate sources, both decisions and competing tabs.
+
+- `DashboardModalComponent.recheckLocalStorage`: owner/auth-fenced local storage recheck without dispatching queued operations; `queue-storage*` real-component previews cover ready, dark, failed and direct result states.
+
+- `src/app/shared/modals/dashboard-modal.component.{ts,html,css}`: `actionableDeadLetterFailureCount` drives the failed-operation heading while `deadLetterCount` remains the evidence-list gate; preserved Focus and task-replay conflicts stay visible for explicit recovery without inflating actionable failures.
+- `src/app/shared/components/sync-status.component.*` and `src/app/core/shell/workspace-sidebar-panel.component.html`: desktop and mobile sidebar sync surfaces use the single-line `sidebarSummary` entry only; recovery instructions, export and archive controls stay in the center panel.
+- `src/app/dev-preview/demo-{dashboard,sidebar}-preview.*`, `demo-preview-registry.ts` and their specs: memory-only previews cover Focus/task-replay recovery decisions, `relogin-result` real LoginModal layering, and `desktop-sync-review*`; sidebar provider mount state must cover both mobile and desktop review states without treating desktop as mobile.

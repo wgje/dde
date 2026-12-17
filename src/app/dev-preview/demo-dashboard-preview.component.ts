@@ -87,6 +87,9 @@ export class DemoDashboardPreviewComponent implements AfterViewInit {
       this.dashboard.conflictRecoveryMessage.set(null);
     }
     if (value === 'queue-blocked-result') this.dashboard.manualSyncResult.set({ title: '同步暂未推进', message: '仍有 3 项待同步。等待其他窗口释放同步权。' });
+    if (value === 'queue-storage-result') {
+      this.dashboard.localStorageCheckMessage.set('本地队列已确认可写；云端同步仍需另行确认。');
+    }
     if (value === 'queue-retrying') {
       this.dashboard.isRetrying.set(true);
       this.dashboard.manualSyncStage.set('正在重试未确认更改…');

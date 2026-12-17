@@ -5,15 +5,20 @@ import { AuthService } from './auth.service';
 import { ClockSyncService } from './clock-sync.service';
 import { LoggerService } from './logger.service';
 import { canonicalizePersistedValue } from './action-queue-identity.helpers';
-import { createDerivedSyncOperationId } from '../utils/sync-operation-id';
 import type { DeadLetterItem, FocusSessionPayload, QueuedAction } from './action-queue.types';
 import type { FocusSessionRecord } from '../models/parking-dock';
 import {
+  buildFocusConflictSupersededAttemptReason,
+  isFocusConflictSupersededAttemptDeadLetter,
+  isLegacyFocusConflictRecoveryAction,
+  isEquivalentFocusConflictRecoveryAction,
+  isPayloadBoundFocusConflictRecoveryAction,
+  isRecoverableFocusConflict,
   isValidFocusConflictLocalReplacement,
+  payloadBoundFocusConflictReplacementOperationId,
   type FocusConflictArchive,
   type FocusConflictLocalReplacement,
 } from './focus-conflict-archive.helpers';
-import { isPreservedRemoteFocusConflict } from './queue-conflict-recovery.helpers';
 
 export type FocusConflictRecoveryDecision = 'keep-remote' | 'apply-local';
 
@@ -24,6 +29,7 @@ export type FocusConflictRecoveryResult =
     archive: FocusConflictArchive;
     deadLetters: DeadLetterItem[];
     replacement?: { actionId: string; operationId: string };
+    supersededAttempts?: DeadLetterItem[];
   }
   | {
     status:
@@ -38,7 +44,19 @@ export type FocusConflictRecoveryResult =
       | 'identity-conflict'
       | 'replacement-missing'
       | 'storage-failed';
+    /** Machine-readable stage for an unfrozen caller and diagnostics; never a success claim. */
+    stage?: string;
   };
+
+type PendingRecoveryClassification =
+  | { kind: 'none' }
+  | { kind: 'payload-bound'; action: QueuedAction }
+  | { kind: 'equivalent'; actions: QueuedAction[] }
+  | { kind: 'blocked'; actions: QueuedAction[] };
+
+type VerifiedRemoteEvidence =
+  | { ok: true; value: FocusSessionRecord }
+  | { ok: false; result: FocusConflictRecoveryResult };
 
 @Injectable({ providedIn: 'root' })
 export class FocusConflictRecoveryService {
@@ -52,10 +70,12 @@ export class FocusConflictRecoveryService {
    * Explicitly resolve a retained remote-newer Focus conflict.
    *
    * - keep-remote: read the exact remote row and archive the original op/payload + remote evidence.
-   * - apply-local: first ensure one exact replacement operation with a fresh operationId and an
-   *   LWW timestamp newer than the observed remote row is durably pending; only then archive the
-   *   original op/payload + remote evidence and trigger processing. The original operation is never
-   *   rewritten or replayed.
+   * - apply-local: ensure one exact, payload-bound replacement operation with an LWW timestamp
+   *   newer than the observed remote row is durably pending; only then archive the original
+   *   op/payload + remote evidence and trigger processing.
+   * - legacy deterministic replacements are preserved as durable evidence before an explicit
+   *   continuation, because their operation ID is not payload-bound and must never be ACKed by
+   *   receipt alone.
    */
   async recoverRemoteFocusConflict(
     itemId: string,
@@ -75,211 +95,268 @@ export class FocusConflictRecoveryService {
           ? { status: 'storage-failed' }
           : { status: 'source-missing' };
     }
-    if (!isPreservedRemoteFocusConflict(durable.item)) return { status: 'source-missing' };
+    if (!isRecoverableFocusConflict(durable.item)) return { status: 'invalid-evidence' };
     const item = structuredClone(durable.item);
-    const sessionId = item.action.entityId;
-    const pending = await this.actionQueue.storage.readPendingActionsForRecovery(ownerUserId ?? '');
+    const owner = ownerUserId ?? '';
+    const pending = await this.actionQueue.storage.readPendingActionsForRecovery(owner);
     if (!isOwnerCurrent()) return { status: 'owner-stale' };
-    if (!pending) return { status: 'queue-storage-failed' };
+    if (!pending) return { status: 'queue-storage-failed', stage: 'pending-read-failed' };
 
-    if (decision === 'apply-local'
-      && this.hasDeterministicPendingAction(item, ownerUserId ?? '', pending)) {
-      return this.resolveWithPendingLocalReplacement(
-        item, itemId, ownerUserId ?? '', isOwnerCurrent,
-      );
-    }
-    if (decision === 'apply-local') {
-      const pendingForSession = pending.filter(action =>
-        action.entityType === 'focus-session' && action.entityId === sessionId);
-      if (pendingForSession.length > 0) return { status: 'pending-operation-exists' };
+    const initial = this.classifyPendingRecovery(item, owner, pending);
+    if (initial.kind === 'blocked') return { status: 'pending-operation-exists' };
+    if (decision === 'keep-remote' && initial.kind === 'payload-bound') {
+      return { status: 'pending-operation-exists' };
     }
 
+    // A pending recovery attempt may be consumed while the remote read is in flight.
+    // Hold the cross-tab writer lease before that read whenever a candidate already exists.
+    if (initial.kind === 'equivalent' || initial.kind === 'payload-bound') {
+      const result = await this.runOwnedRecoveryTransaction(owner, isOwnerCurrent, async isCurrent => {
+        const remote = await this.readRemoteEvidence(owner, item.action.entityId, isCurrent);
+        if (!remote.ok) return remote.result;
+        return this.resolveRecoveryWithRemote(item, itemId, owner, decision, remote.value, isCurrent);
+      });
+      this.requestProcessingAfterResolved(result);
+      return result;
+    }
+
+    const remote = await this.readRemoteEvidence(owner, item.action.entityId, isOwnerCurrent);
+    if (!remote.ok) return remote.result;
+    const result = await this.runOwnedRecoveryTransaction(owner, isOwnerCurrent, isCurrent =>
+      this.resolveRecoveryWithRemote(item, itemId, owner, decision, remote.value, isCurrent));
+    this.requestProcessingAfterResolved(result);
+    return result;
+  }
+
+  private requestProcessingAfterResolved(result: FocusConflictRecoveryResult): void {
+    // The in-memory barrier and writer lease are both released when this function runs.
+    if (result.status === 'resolved' && result.decision === 'apply-local-as-new-operation') {
+      this.actionQueue.storage.requestQueueProcessing('focus-conflict-local-recovery');
+    }
+  }
+
+  private async readRemoteEvidence(
+    ownerUserId: string,
+    sessionId: string,
+    isCurrent: () => boolean,
+  ): Promise<VerifiedRemoteEvidence> {
     let remote: Awaited<ReturnType<FocusConsoleSyncService['readFocusSessionById']>>;
     try {
-      remote = await this.focusConsoleSync.readFocusSessionById(ownerUserId ?? '', sessionId);
+      remote = await this.focusConsoleSync.readFocusSessionById(ownerUserId, sessionId);
     } catch (error) {
       this.logger.warn('Focus remote evidence read failed; source retained', {
-        actionId: item.action.id,
+        entityId: sessionId,
         error: error instanceof Error ? error.message : String(error),
       });
-      return { status: isOwnerCurrent() ? 'remote-unavailable' : 'owner-stale' };
+      return { ok: false, result: { status: isCurrent() ? 'remote-unavailable' : 'owner-stale' } };
     }
-    if (!isOwnerCurrent()) return { status: 'owner-stale' };
-    if (!remote.ok) return { status: 'remote-unavailable' };
-    if (!remote.value) return { status: 'remote-missing' };
+    if (!isCurrent()) return { ok: false, result: { status: 'owner-stale' } };
+    if (!remote.ok) return { ok: false, result: { status: 'remote-unavailable' } };
+    if (!remote.value) return { ok: false, result: { status: 'remote-missing' } };
+    return { ok: true, value: remote.value };
+  }
+
+  private async runOwnedRecoveryTransaction(
+    ownerUserId: string,
+    isOwnerCurrent: () => boolean,
+    operation: (isCurrent: () => boolean) => Promise<FocusConflictRecoveryResult>,
+  ): Promise<FocusConflictRecoveryResult> {
+    const run = await this.actionQueue.runWithRecoveryWriterLease(ownerUserId, async scope => {
+      if (!isOwnerCurrent() || !scope.isCurrent()) return { status: 'owner-stale' as const };
+      const releaseBarrier = this.actionQueue.storage.beginRecoveryProcessingBarrier(ownerUserId);
+      if (!releaseBarrier) {
+        return { status: 'queue-storage-failed' as const, stage: 'recovery-barrier-unavailable' };
+      }
+      try {
+        return await operation(() => isOwnerCurrent() && scope.isCurrent());
+      } finally {
+        releaseBarrier();
+      }
+    });
+    if (run.status === 'completed') return run.value;
+    if (run.status === 'owner-stale' || !isOwnerCurrent()) return { status: 'owner-stale' };
+    return { status: 'queue-storage-failed', stage: 'writer-lease-unavailable' };
+  }
+
+  private async resolveRecoveryWithRemote(
+    item: DeadLetterItem,
+    itemId: string,
+    ownerUserId: string,
+    decision: FocusConflictRecoveryDecision,
+    remote: FocusSessionRecord,
+    isCurrent: () => boolean,
+  ): Promise<FocusConflictRecoveryResult> {
+    if (!isCurrent()) return { status: 'owner-stale' };
+    const pendingNow = await this.actionQueue.storage.readPendingActionsForRecovery(ownerUserId);
+    if (!isCurrent()) return { status: 'owner-stale' };
+    if (!pendingNow) return { status: 'queue-storage-failed', stage: 'pending-read-failed' };
+
+    const classification = this.classifyPendingRecovery(item, ownerUserId, pendingNow);
+    if (classification.kind === 'blocked') return { status: 'pending-operation-exists' };
+    const superseded = this.collectSupersededAttempts(item, ownerUserId);
 
     if (decision === 'keep-remote') {
-      if (this.hasDeterministicPendingAction(item, ownerUserId ?? '', pending)) {
+      if (classification.kind === 'payload-bound') return { status: 'pending-operation-exists' };
+      if (classification.kind === 'equivalent') {
+        for (const action of classification.actions) {
+          const preserved = await this.preserveLegacyAttempt(item, action, isCurrent);
+          if (preserved.status !== 'preserved') return preserved.result;
+          superseded.push(preserved.deadLetter);
+        }
+      }
+      return this.archiveKeepRemote(item, itemId, remote, superseded, isCurrent);
+    }
+
+    if (classification.kind === 'payload-bound') {
+      const replacement = this.replacementFromPending(item, classification.action);
+      const evidence = { record: remote, readAt: new Date().toISOString() };
+      if (!isValidFocusConflictLocalReplacement(ownerUserId, item, evidence, replacement)) {
         return { status: 'pending-operation-exists' };
       }
-      const result = await this.actionQueue.storage.archiveRemoteFocusConflict(itemId, {
-        record: remote.value,
-        readAt: new Date().toISOString(),
-      }, { observed: item });
-      if (!isOwnerCurrent()) return { status: 'owner-stale' };
-      if (result.status === 'archived' || result.status === 'already-archived') {
-        return {
-          status: 'resolved',
-          decision: 'keep-remote-preserve-local',
-          archive: result.archive,
-          deadLetters: result.deadLetters,
-        };
+      return this.archiveApplyLocal(
+        item, itemId, ownerUserId, remote, replacement, classification.action.id, superseded, isCurrent,
+      );
+    }
+
+    let minimumTimestamp = 0;
+    if (classification.kind === 'equivalent') {
+      for (const action of classification.actions) {
+        const preserved = await this.preserveLegacyAttempt(item, action, isCurrent);
+        if (preserved.status !== 'preserved') return preserved.result;
+        superseded.push(preserved.deadLetter);
+        minimumTimestamp = Math.max(minimumTimestamp, this.payloadRecency(action.payload));
       }
+    }
+
+    const replacement = this.buildLocalReplacement(item, ownerUserId, remote, minimumTimestamp);
+    if (!replacement) return { status: 'invalid-evidence' };
+    if (!isCurrent()) return { status: 'owner-stale' };
+    const replacementActionId = await this.actionQueue.enqueueDurablyForOwner(ownerUserId, {
+      type: 'update',
+      entityType: 'focus-session',
+      entityId: item.action.entityId,
+      payload: replacement.payload,
+      operationId: replacement.operationId,
+      priority: 'critical',
+    }, { deferProcessing: true });
+    if (!replacementActionId) {
+      return { status: isCurrent() ? 'queue-storage-failed' : 'owner-stale', stage: 'replacement-enqueue-failed' };
+    }
+    return this.archiveApplyLocal(
+      item, itemId, ownerUserId, remote, replacement, replacementActionId, superseded, isCurrent,
+    );
+  }
+
+  private async archiveKeepRemote(
+    item: DeadLetterItem,
+    itemId: string,
+    remote: FocusSessionRecord,
+    supersededAttempts: DeadLetterItem[],
+    isCurrent: () => boolean,
+  ): Promise<FocusConflictRecoveryResult> {
+    const uniqueSuperseded = this.deduplicateItems(supersededAttempts);
+    const result = await this.actionQueue.storage.archiveRemoteFocusConflict(itemId, {
+      record: remote,
+      readAt: new Date().toISOString(),
+    }, {
+      observed: item,
+      ...(uniqueSuperseded.length > 0 ? { supersededAttempts: uniqueSuperseded } : {}),
+      isCurrent,
+    });
+    if (!isCurrent()) return { status: 'owner-stale' };
+    if (result.status === 'archived' || result.status === 'already-archived') {
+      return {
+        status: 'resolved',
+        decision: 'keep-remote-preserve-local',
+        archive: result.archive,
+        deadLetters: result.deadLetters,
+        ...(uniqueSuperseded.length > 0 ? { supersededAttempts: uniqueSuperseded } : {}),
+      };
+    }
+    return result.status === 'rejected'
+      ? { status: result.reason }
+      : { status: result.status };
+  }
+
+  private async archiveApplyLocal(
+    item: DeadLetterItem,
+    itemId: string,
+    ownerUserId: string,
+    remote: FocusSessionRecord,
+    replacement: FocusConflictLocalReplacement,
+    replacementActionId: string,
+    supersededAttempts: DeadLetterItem[],
+    isCurrent: () => boolean,
+  ): Promise<FocusConflictRecoveryResult> {
+    if (!isCurrent()) return { status: 'owner-stale' };
+    const persistedPending = await this.actionQueue.storage.readPendingActionsForRecovery(ownerUserId);
+    if (!isCurrent()) return { status: 'owner-stale' };
+    if (!persistedPending) return { status: 'queue-storage-failed', stage: 'replacement-readback-failed' };
+    const exactPending = persistedPending.filter(action =>
+      action.id === replacementActionId
+      && action.operationId === replacement.operationId
+      && action.entityType === 'focus-session'
+      && action.entityId === item.action.entityId
+      && action.type === 'update'
+      && canonicalizePersistedValue(action.payload) === canonicalizePersistedValue(replacement.payload));
+    if (exactPending.length !== 1 || !isPayloadBoundFocusConflictRecoveryAction(
+      ownerUserId, item, exactPending[0],
+    )) {
+      return { status: 'queued-action-unverified' };
+    }
+    const uniqueSuperseded = this.deduplicateItems(supersededAttempts);
+    const result = await this.actionQueue.storage.archiveRemoteFocusConflict(itemId, {
+      record: remote,
+      readAt: new Date().toISOString(),
+    }, {
+      observed: item,
+      replacement,
+      ...(uniqueSuperseded.length > 0 ? { supersededAttempts: uniqueSuperseded } : {}),
+      isCurrent,
+    });
+    if (!isCurrent()) return { status: 'owner-stale' };
+    if (result.status !== 'archived' && result.status !== 'already-archived') {
       return result.status === 'rejected'
         ? { status: result.reason }
         : { status: result.status };
     }
-
-    const replacement = this.buildLocalReplacement(item, ownerUserId ?? '', remote.value);
-    if (!replacement) return { status: 'invalid-evidence' };
-    const releaseBarrier = this.actionQueue.storage.beginRecoveryProcessingBarrier(ownerUserId ?? '');
-    if (!releaseBarrier) {
-      return isOwnerCurrent() ? { status: 'queue-storage-failed' } : { status: 'owner-stale' };
-    }
-    let barrierReleased = false;
-    try {
-      if (!isOwnerCurrent()) return { status: 'owner-stale' };
-      const pendingNow = await this.actionQueue.storage.readPendingActionsForRecovery(ownerUserId ?? '');
-      if (!isOwnerCurrent()) return { status: 'owner-stale' };
-      if (!pendingNow) return { status: 'queue-storage-failed' };
-      const existingPending = this.findExactPendingReplacement(replacement, item, pendingNow);
-      if (existingPending.status === 'conflict') return { status: 'pending-operation-exists' };
-      if (existingPending.status === 'none' && pendingNow.some(action =>
-        action.entityType === 'focus-session' && action.entityId === sessionId)) {
-        return { status: 'pending-operation-exists' };
-      }
-      let replacementActionId = existingPending.status === 'ready' ? existingPending.action.id : '';
-      if (!replacementActionId) {
-        replacementActionId = await this.actionQueue.enqueueDurablyForOwner(ownerUserId ?? '', {
-          type: 'update',
-          entityType: 'focus-session',
-          entityId: sessionId,
-          payload: replacement.payload,
-          operationId: replacement.operationId,
-          priority: 'critical',
-        }, { deferProcessing: true });
-        if (!replacementActionId) {
-          return { status: isOwnerCurrent() ? 'queue-storage-failed' : 'owner-stale' };
-        }
-      }
-      if (!isOwnerCurrent()) return { status: 'owner-stale' };
-      const persistedPending = await this.actionQueue.storage.readPendingActionsForRecovery(ownerUserId ?? '');
-      if (!isOwnerCurrent()) return { status: 'owner-stale' };
-      if (!persistedPending) return { status: 'queue-storage-failed' };
-      const exactPending = persistedPending.filter(action =>
-        action.id === replacementActionId
-        && action.operationId === replacement.operationId
-        && action.entityType === 'focus-session'
-        && action.entityId === sessionId
-        && action.type === 'update'
-        && canonicalizePersistedValue(action.payload) === canonicalizePersistedValue(replacement.payload));
-      if (exactPending.length !== 1) return { status: 'queued-action-unverified' };
-
-      const result = await this.actionQueue.storage.archiveRemoteFocusConflict(itemId, {
-        record: remote.value,
-        readAt: new Date().toISOString(),
-      }, { observed: item, replacement });
-      if (!isOwnerCurrent()) return { status: 'owner-stale' };
-      if (result.status !== 'archived' && result.status !== 'already-archived') {
-        return result.status === 'rejected'
-          ? { status: result.reason }
-          : { status: result.status };
-      }
-      releaseBarrier();
-      barrierReleased = true;
-      this.actionQueue.storage.requestQueueProcessing('focus-conflict-local-recovery');
-      return {
-        status: 'resolved',
-        decision: 'apply-local-as-new-operation',
-        archive: result.archive,
-        deadLetters: result.deadLetters,
-        replacement: { actionId: replacementActionId, operationId: replacement.operationId },
-      };
-    } finally {
-      if (!barrierReleased) releaseBarrier();
-    }
+    return {
+      status: 'resolved',
+      decision: 'apply-local-as-new-operation',
+      archive: result.archive,
+      deadLetters: result.deadLetters,
+      replacement: { actionId: replacementActionId, operationId: replacement.operationId },
+      ...(uniqueSuperseded.length > 0 ? { supersededAttempts: uniqueSuperseded } : {}),
+    };
   }
 
-  private async resolveWithPendingLocalReplacement(
+  private replacementFromPending(
     item: DeadLetterItem,
-    itemId: string,
-    ownerUserId: string,
-    isOwnerCurrent: () => boolean,
-  ): Promise<FocusConflictRecoveryResult> {
-    const releaseBarrier = this.actionQueue.storage.beginRecoveryProcessingBarrier(ownerUserId);
-    if (!releaseBarrier) {
-      return isOwnerCurrent() ? { status: 'queue-storage-failed' } : { status: 'owner-stale' };
-    }
-    let barrierReleased = false;
-    try {
-      let remote: Awaited<ReturnType<FocusConsoleSyncService['readFocusSessionById']>>;
-      try {
-        remote = await this.focusConsoleSync.readFocusSessionById(ownerUserId, item.action.entityId);
-      } catch {
-        return { status: isOwnerCurrent() ? 'remote-unavailable' : 'owner-stale' };
-      }
-      if (!isOwnerCurrent()) return { status: 'owner-stale' };
-      if (!remote.ok) return { status: 'remote-unavailable' };
-      if (!remote.value) return { status: 'remote-missing' };
-      const durablePending = await this.actionQueue.storage.readPendingActionsForRecovery(ownerUserId);
-      if (!isOwnerCurrent()) return { status: 'owner-stale' };
-      if (!durablePending) return { status: 'queue-storage-failed' };
-      const pending = durablePending.filter(action =>
-        action.operationId === this.deterministicOperationId(item));
-      if (pending.length !== 1) return { status: 'pending-operation-exists' };
-      const action = pending[0];
-      if (action.entityType !== 'focus-session' || action.entityId !== item.action.entityId
-        || action.type !== 'update') return { status: 'pending-operation-exists' };
-      const replacement: FocusConflictLocalReplacement = {
-        kind: 'apply-local-as-new-operation',
-        operationId: action.operationId,
-        payload: structuredClone(action.payload as FocusSessionPayload),
-        createdAt: new Date(action.localCommittedAt ?? action.timestamp ?? Date.now()).toISOString(),
-      };
-      if (!isValidFocusConflictLocalReplacement(
-        ownerUserId, item, { record: remote.value, readAt: new Date().toISOString() }, replacement,
-      )) return { status: 'pending-operation-exists' };
-      if (!isOwnerCurrent()) return { status: 'owner-stale' };
-      const result = await this.actionQueue.storage.archiveRemoteFocusConflict(itemId, {
-        record: remote.value,
-        readAt: new Date().toISOString(),
-      }, { observed: item, replacement });
-      if (!isOwnerCurrent()) return { status: 'owner-stale' };
-      if (result.status !== 'archived' && result.status !== 'already-archived') {
-        return result.status === 'rejected'
-          ? { status: result.reason }
-          : { status: result.status };
-      }
-      releaseBarrier();
-      barrierReleased = true;
-      this.actionQueue.storage.requestQueueProcessing('focus-conflict-local-recovery');
-      return {
-        status: 'resolved',
-        decision: 'apply-local-as-new-operation',
-        archive: result.archive,
-        deadLetters: result.deadLetters,
-        replacement: { actionId: action.id, operationId: replacement.operationId },
-      };
-    } finally {
-      if (!barrierReleased) releaseBarrier();
-    }
+    action: QueuedAction,
+  ): FocusConflictLocalReplacement {
+    return {
+      kind: 'apply-local-as-new-operation',
+      operationId: action.operationId,
+      payload: structuredClone(action.payload as FocusSessionPayload),
+      createdAt: new Date(action.localCommittedAt ?? action.timestamp ?? Date.now()).toISOString(),
+    };
   }
 
   private buildLocalReplacement(
     item: DeadLetterItem,
     ownerUserId: string,
     remote: FocusSessionRecord,
+    minimumTimestamp = 0,
   ): FocusConflictLocalReplacement | null {
     const payload = item.action.payload as unknown as FocusSessionPayload;
     if (!payload?.record?.snapshot || payload.sourceUserId !== ownerUserId) return null;
-    const remoteMax = Math.max(
-      Date.parse(remote.snapshot.savedAt),
-      Date.parse(remote.updatedAt),
+    const remoteMax = Math.max(Date.parse(remote.snapshot.savedAt), Date.parse(remote.updatedAt));
+    const floor = Math.max(
+      Number.isFinite(remoteMax) ? remoteMax : 0,
+      Number.isFinite(minimumTimestamp) ? minimumTimestamp : 0,
+      this.payloadRecency(payload),
     );
-    const timestamp = Math.max(
-      this.clockSync.getEstimatedServerTime().getTime(),
-      Number.isFinite(remoteMax) ? remoteMax + 1 : 0,
-    );
+    const timestamp = Math.max(this.clockSync.getEstimatedServerTime().getTime(), floor + 1);
     if (!Number.isFinite(timestamp)) return null;
     const timestampIso = new Date(timestamp).toISOString();
     const record = structuredClone(payload.record);
@@ -287,53 +364,104 @@ export class FocusConflictRecoveryService {
     record.updatedAt = timestampIso;
     record.snapshot = { ...record.snapshot, savedAt: timestampIso };
     record.endedAt = record.snapshot.focusMode ? null : timestampIso;
+    const nextPayload = { ...structuredClone(payload), sourceUserId: ownerUserId, record };
     return {
       kind: 'apply-local-as-new-operation',
-      operationId: createDerivedSyncOperationId(
-        item.action.operationId,
-        'focus-conflict-local-recovery',
-      ),
-      payload: { ...structuredClone(payload), sourceUserId: ownerUserId, record },
+      operationId: payloadBoundFocusConflictReplacementOperationId(item, nextPayload),
+      payload: nextPayload,
       createdAt: new Date().toISOString(),
     };
   }
 
-  private deterministicOperationId(item: DeadLetterItem): string {
-    return createDerivedSyncOperationId(
-      item.action.operationId,
-      'focus-conflict-local-recovery',
+  private async preserveLegacyAttempt(
+    item: DeadLetterItem,
+    action: QueuedAction,
+    isCurrent: () => boolean,
+  ): Promise<
+    | { status: 'preserved'; deadLetter: DeadLetterItem }
+    | { status: 'failed'; result: FocusConflictRecoveryResult }
+  > {
+    if (!isCurrent()) return { status: 'failed', result: { status: 'owner-stale' } };
+    const reason = buildFocusConflictSupersededAttemptReason(item);
+    const moved = await this.actionQueue.moveToDeadLetterDurably(action, reason, isCurrent);
+    if (!isCurrent()) return { status: 'failed', result: { status: 'owner-stale' } };
+    if (moved !== 'dead-letter') {
+      return {
+        status: 'failed',
+        result: {
+          status: moved === 'missing' ? 'pending-operation-exists' : 'queue-storage-failed',
+          stage: 'legacy-attempt-preservation-failed',
+        },
+      };
+    }
+    const deadLetter = this.findPreservedLegacyAttempt(item, action, reason);
+    if (!deadLetter) {
+      return {
+        status: 'failed',
+        result: { status: 'storage-failed', stage: 'legacy-attempt-preservation-unverified' },
+      };
+    }
+    return { status: 'preserved', deadLetter };
+  }
+
+  private findPreservedLegacyAttempt(
+    item: DeadLetterItem,
+    action: QueuedAction,
+    reason: string,
+  ): DeadLetterItem | undefined {
+    const deadLetters = this.readDeadLetterQueue();
+    return deadLetters.find(candidate => candidate.reason === reason
+      && candidate.action.id === action.id
+      && candidate.action.operationId === action.operationId
+      && candidate.action.entityType === 'focus-session'
+      && candidate.action.entityId === item.action.entityId
+      && canonicalizePersistedValue(candidate.action.payload) === canonicalizePersistedValue(action.payload));
+  }
+
+  private collectSupersededAttempts(item: DeadLetterItem, ownerUserId: string): DeadLetterItem[] {
+    return this.deduplicateItems(this.readDeadLetterQueue().filter(candidate =>
+      isFocusConflictSupersededAttemptDeadLetter(ownerUserId, item, candidate)));
+  }
+
+  private deduplicateItems(items: DeadLetterItem[]): DeadLetterItem[] {
+    return [...new Map(items.map(item => [canonicalizePersistedValue(item), item])).values()];
+  }
+
+  private readDeadLetterQueue(): DeadLetterItem[] {
+    const read = this.actionQueue.deadLetterQueue;
+    return typeof read === 'function' ? read() : [];
+  }
+
+  private payloadRecency(payload: unknown): number {
+    const record = (payload as Partial<FocusSessionPayload> | undefined)?.record;
+    return Math.max(
+      Number.isFinite(Date.parse(record?.updatedAt ?? '')) ? Date.parse(record!.updatedAt) : 0,
+      Number.isFinite(Date.parse(record?.snapshot?.savedAt ?? '')) ? Date.parse(record!.snapshot.savedAt) : 0,
     );
   }
 
-  private hasDeterministicPendingAction(
+  private classifyPendingRecovery(
     item: DeadLetterItem,
     ownerUserId: string,
     pending: readonly QueuedAction[],
-  ): boolean {
-    const operationId = this.deterministicOperationId(item);
-    return pending.some(action =>
-      action.operationId === operationId
-      && action.entityType === 'focus-session'
-      && action.entityId === item.action.entityId
-      && action.type === 'update'
-      && (action.payload as FocusSessionPayload).sourceUserId === ownerUserId);
-  }
-
-  private findExactPendingReplacement(
-    replacement: FocusConflictLocalReplacement,
-    item: DeadLetterItem,
-    pending: readonly QueuedAction[],
-  ): { status: 'ready'; action: QueuedAction } | { status: 'none' } | { status: 'conflict' } {
-    const matches = pending.filter(action =>
-      action.operationId === replacement.operationId);
-    if (matches.length > 1) return { status: 'conflict' };
-    if (matches.length === 0) return { status: 'none' };
-    const action = matches[0];
-    return action.entityType === 'focus-session'
-      && action.entityId === item.action.entityId
-      && action.type === 'update'
-      && canonicalizePersistedValue(action.payload) === canonicalizePersistedValue(replacement.payload)
-      ? { status: 'ready', action }
-      : { status: 'conflict' };
+  ): PendingRecoveryClassification {
+    const sessionActions = pending.filter(action =>
+      action.entityType === 'focus-session' && action.entityId === item.action.entityId);
+    if (sessionActions.length === 0) return { kind: 'none' };
+    // Never partially preserve ambiguous identities. The recovery reader coalesces only
+    // wire-equivalent observations of one durable row before this mutation preflight.
+    if (new Set(sessionActions.map(candidate => candidate.id)).size !== sessionActions.length
+      || new Set(sessionActions.map(candidate => candidate.operationId)).size !== sessionActions.length) {
+      return { kind: 'blocked', actions: sessionActions };
+    }
+    const action = sessionActions[0];
+    if (sessionActions.length === 1 && isPayloadBoundFocusConflictRecoveryAction(ownerUserId, item, action)) {
+      return { kind: 'payload-bound', action };
+    }
+    if (sessionActions.every(candidate => isLegacyFocusConflictRecoveryAction(ownerUserId, item, candidate)
+      || isEquivalentFocusConflictRecoveryAction(ownerUserId, item, candidate))) {
+      return { kind: 'equivalent', actions: sessionActions };
+    }
+    return { kind: 'blocked', actions: sessionActions };
   }
 }

@@ -167,6 +167,10 @@ Chrome reference checked through Context7 on 2026-12-13: https://developer.chrom
 
 ## Conflict center and compact sync surface (2026-12-17)
 
-The conflict center owns recovery decisions and evidence export. Sidebar sync status is a compact entry point only; it does not render recovery controls. Focus/task replay actions remain available in the center across light, dark, desktop, and mobile layouts.
+The conflict center owns recovery decisions and evidence export. Sidebar sync status is a compact entry point only; it does not render recovery controls. Focus/task replay actions remain available in the center across light, dark, desktop, and mobile layouts. Dead-letter headings report actionable ordinary failures only; preserved remote Focus and task-replay identity conflicts remain visible for explicit recovery but are excluded from that actionable count.
 ActionQueue restore merge preserves omitted optional fields so durable recovery readback deduplicates mirrored operations before conflict archival.
 Conflict center aligned-content settlement re-reads remote state, compares substantive project/task/connection content, checks owner queues, then archives via durable handoff while preserving historical evidence.
+The queue center exposes storage protection and an owner-fenced local-only recheck through `ActionQueueService.retryFrozenStorage`. A successful durable readback restores local writability only; it does not claim cloud synchronization. Recovery rows show domain labels and concise reasons, with original errors and operation IDs retained in collapsed diagnostic details.
+The archive-aware queue evidence export stays reachable during storage protection or explicit conflict recovery, independently of strict full-recovery eligibility; its queue-only scope remains explicit.
+Focus RPC operation/payload mismatch remains a terminal evidence-bearing conflict instead of a generic transient retry; the center routes it through explicit recovery and excludes it from ordinary actionable failure counts.
+- Explicit Focus recovery can preserve multiple pending attempts only when owner, session and the entire business fact match exactly after excluding LWW timestamps. Different content stays blocked; each superseded attempt remains independently digest-verified and exportable.
