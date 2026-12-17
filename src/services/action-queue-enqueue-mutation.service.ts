@@ -21,6 +21,7 @@ import {
   type PersistQueueMutationWithRetrySupersession,
 } from './action-queue-owner-view.helpers';
 import { getOfflineSyncActionCaptureHooks } from './sync/offline-sync-action-capture-registry';
+import type { SyncWriterLeaseCapability } from './sync-writer-lease.service';
 
 export interface EnqueueMutationResult {
   nextQueue: QueuedAction[];
@@ -29,9 +30,19 @@ export interface EnqueueMutationResult {
   wasMergeShrunk: boolean;
 }
 
+export interface ActionQueueEnqueueOptions {
+  deferProcessing?: boolean;
+  writerLeaseCapability?: SyncWriterLeaseCapability;
+}
+
 export interface ActionQueueDurableEnqueueRuntime {
   getCurrentOwnerUserId: () => string;
-  enqueueCurrent: (action: EnqueueParams, removeRetrySourceOnSuccess: boolean, deferProcessing?: boolean) => Promise<string>;
+  enqueueCurrent: (
+    action: EnqueueParams,
+    removeRetrySourceOnSuccess: boolean,
+    deferProcessing?: boolean,
+    writerLeaseCapability?: SyncWriterLeaseCapability,
+  ) => Promise<string>;
   enqueueManyCurrent: (actions: EnqueueParams[]) => Promise<string[]>;
   enqueueForOwner: (ownerUserId: string, action: EnqueueParams) => Promise<string>;
   warnIfQueueFrozen: (action: EnqueueParams) => void;
@@ -110,10 +121,17 @@ export class ActionQueueEnqueueMutationService {
     ownerUserId: string,
     action: EnqueueParams,
     runtime: ActionQueueDurableEnqueueRuntime,
-    options: { deferProcessing?: boolean } = {},
+    options: ActionQueueEnqueueOptions = {},
   ): Promise<string> {
     const resolvedActionId = ownerUserId === runtime.getCurrentOwnerUserId()
-      ? await runtime.enqueueCurrent(action, false, options.deferProcessing === true)
+      ? options.writerLeaseCapability
+        ? await runtime.enqueueCurrent(
+          action,
+          false,
+          options.deferProcessing === true,
+          options.writerLeaseCapability,
+        )
+        : await runtime.enqueueCurrent(action, false, options.deferProcessing === true)
       : await enqueueActionQueueForForeignOwner({
         ownerUserId,
         action,

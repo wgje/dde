@@ -384,11 +384,14 @@ describe('SyncWriterLeaseService', () => {
     const leaseService = runInInjectionContext(injector, () => injector.get(SyncWriterLeaseService));
     const actionLeaseGate = runInInjectionContext(injector, () => injector.get(ActionQueueSyncWriterLeaseService));
     const outer = await leaseService.requestLease({ userId: 'u', projectId: '__global__' });
+    const capability = leaseService.createNestedLeaseCapability(outer);
+    expect(capability).not.toBeNull();
+    expect(await actionLeaseGate.acquire('u')).toBeNull();
 
-    expect(leaseService.borrowHeldLease({ userId: 'other', projectId: '__global__' })).toBeNull();
-    expect(leaseService.borrowHeldLease({ userId: 'u', projectId: 'other' })).toBeNull();
+    expect(leaseService.borrowHeldLease({ userId: 'other', projectId: '__global__' }, capability!)).toBeNull();
+    expect(leaseService.borrowHeldLease({ userId: 'u', projectId: 'other' }, capability!)).toBeNull();
 
-    const borrowed = await actionLeaseGate.acquire('u');
+    const borrowed = await actionLeaseGate.acquire('u', capability!);
 
     expect(borrowed).not.toBeNull();
     expect(borrowed?.mode).toBe(outer.mode);
@@ -399,7 +402,7 @@ describe('SyncWriterLeaseService', () => {
     expect(outer.signal?.aborted).toBe(false);
     await outer.release();
     expect(leaseService.isHolder()).toBe(false);
-    expect(leaseService.borrowHeldLease({ userId: 'u', projectId: '__global__' })).toBeNull();
+    expect(leaseService.borrowHeldLease({ userId: 'u', projectId: '__global__' }, capability!)).toBeNull();
   });
 
   it('Web Locks 不可用时降级（feature 开启 + 无 navigator.locks 时走 IDB 路径，但 IDB 不可用时回到 memory-only）', async () => {

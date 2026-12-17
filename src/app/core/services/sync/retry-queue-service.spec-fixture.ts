@@ -57,6 +57,7 @@ export interface RetryQueueServiceSpecHarness {
   syncWriterLeaseMock: {
     isFeatureEnabled: ReturnType<typeof vi.fn>;
     requestLease: ReturnType<typeof vi.fn>;
+    createNestedLeaseCapability: ReturnType<typeof vi.fn>;
   };
   sentryLazyLoaderMock: {
     captureMessage: ReturnType<typeof vi.fn>;
@@ -312,6 +313,7 @@ function createRetryQueueSyncWriterLeaseMock(): Pick<
   const releaseLeaseMock = vi.fn(async () => undefined);
   const syncWriterLeaseMock = {
     isFeatureEnabled: vi.fn(() => false),
+    createNestedLeaseCapability: vi.fn(() => null),
     requestLease: vi.fn(async () => ({
       tabId: 'tab-test',
       lockName: 'nanoflow-sync:test:test-user:__global__',

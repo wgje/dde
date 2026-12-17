@@ -505,11 +505,11 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
     deferredByBrowserSuspension: boolean;
     serverPressure: boolean;
   } | 'break' | 'continue'> {
-    let success = false;
-    let deferredByBrowserSuspension = false;
-    let serverPressure = false;
+    let success = false, deferredByBrowserSuspension = false, serverPressure = false;
     try {
-      success = await pushRetryQueueItem(runtime.operationHandler, item);
+      const writerLeaseCapability = item.type === 'project' && runtime.leaseHandle
+        ? this.syncWriterLease?.createNestedLeaseCapability?.(runtime.leaseHandle) ?? undefined : undefined;
+      success = await pushRetryQueueItem(runtime.operationHandler, item, writerLeaseCapability);
       if (!success && (!this.isOwnerSessionCurrent(this.ownerSessionFor(runtime)) || !this.isQueueSliceSettlementCurrent(runtime))) {
         this.warn('owner/session 已切换，忽略旧 RetryQueue 切片的晚到失败结果并保留原 owner 条目', {
           queueItemId: item.id, type: item.type, dataId: item.data.id, sourceUserId: item.sourceUserId,

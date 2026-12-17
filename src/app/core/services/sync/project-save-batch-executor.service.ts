@@ -364,7 +364,7 @@ export class ProjectSaveBatchExecutorService {
     projectPushResult: Awaited<ReturnType<ProjectSaveBatchContext['callbacks']['pushProject']>>,
   ): BatchSyncResult {
     this.syncState.setSyncing(false);
-    this.syncState.setSyncError('检测到版本冲突');
+    this.syncState.setSyncError('检测到版本冲突', { conflictProjectId: context.project.id });
     return {
       success: false,
       conflict: true,
@@ -603,7 +603,7 @@ export class ProjectSaveBatchExecutorService {
   ): void {
     if (failureClassification.fullyResolved) {
       if (failureClassification.hasTerminalConflicts) {
-        this.syncState.setSyncError('检测到版本冲突，请刷新后重试');
+        this.syncState.setSyncError('检测到版本冲突，请刷新后重试', { conflictProjectId: projectId });
       } else {
         this.syncState.setSyncError(null);
         this.syncState.clearBackgroundSyncNotice();
@@ -612,7 +612,7 @@ export class ProjectSaveBatchExecutorService {
     }
 
     if (failureClassification.hasTerminalConflicts) {
-      this.syncState.setSyncError('部分同步失败，且存在版本冲突，请刷新后重试');
+      this.syncState.setSyncError('部分同步失败，且存在版本冲突，请刷新后重试', { conflictProjectId: projectId });
       return;
     }
 

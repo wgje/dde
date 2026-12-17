@@ -8,6 +8,7 @@ import {
 import { FEATURE_FLAGS } from '../../../config/feature-flags.config';
 import type { Project } from '../../../models';
 import type { RetryOperationHandler } from './sync';
+import type { SyncWriterLeaseCapability } from '../../../services/sync-writer-lease.service';
 import { isRetryDeferredError } from '../../../utils/retry-deferred-error';
 
 function retryProject(id = 'project-retry'): Project {
@@ -260,6 +261,41 @@ describe('SimpleSyncRuntimeController', () => {
         entityId: project.id,
         payload: { project, sourceUserId: 'owner-a', taskIdsToDelete: [], taskDeleteBaseUpdatedAtMap: undefined },
       }, { deferProcessing: true });
+    });
+
+    it('passes an explicit outer writer lease capability through the durable project handoff', async () => {
+      const enqueueDurablyForOwner = vi.fn(async () => 'durable-action-with-capability');
+      vi.mocked(deps.getActionQueue).mockReturnValue({
+        getCurrentOwnerStorageLoadState: () => 'loaded',
+        enqueueDurablyForOwner,
+      } as never);
+      const project = retryProject('project-capability');
+      const writerLeaseCapability = {
+        lockName: 'nanoflow-sync:test:owner-a:__global__',
+        signal: new AbortController().signal,
+      } as SyncWriterLeaseCapability;
+
+      await expect(projectHandler().pushProject(
+        project,
+        'owner-a',
+        undefined,
+        undefined,
+        'operation-capability',
+        writerLeaseCapability,
+      )).resolves.toBe(true);
+
+      expect(enqueueDurablyForOwner).toHaveBeenCalledWith('owner-a', {
+        operationId: 'operation-capability',
+        type: 'update',
+        entityType: 'project',
+        entityId: project.id,
+        payload: {
+          project,
+          sourceUserId: 'owner-a',
+          taskIdsToDelete: undefined,
+          taskDeleteBaseUpdatedAtMap: undefined,
+        },
+      }, { deferProcessing: true, writerLeaseCapability });
     });
   });
 

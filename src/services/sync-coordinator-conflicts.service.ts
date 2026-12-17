@@ -252,8 +252,29 @@ export class SyncCoordinatorConflictService {
     return saved && isCurrent?.() !== false;
   }
 
-  clearActiveConflict(): void {
+  async clearActiveConflict(): Promise<void> {
+    const activeConflict = this.syncStateService.syncState().conflictData;
     this.syncStateService.clearConflict();
+    if (!activeConflict) return;
+    const getConflict = this.conflictStorage.getConflict;
+    if (typeof getConflict !== 'function') return;
+    let remaining: unknown;
+    try {
+      remaining = await getConflict.call(
+        this.conflictStorage,
+        activeConflict.projectId,
+        { requireCompleteRead: true },
+      );
+    } catch {
+      return;
+    }
+    if (remaining !== null) return;
+    const current = this.syncStateService.syncState();
+    if (current.hasConflict || current.conflictData) return;
+    this.syncStateService.clearCapturedConflictSyncError?.({
+      projectId: activeConflict.projectId,
+      ...(activeConflict.conflictedAt === undefined ? {} : { conflictedAt: activeConflict.conflictedAt }),
+    });
   }
 
   smartMerge(localProject: Project, remoteProject: Project, tombstoneIds: TaskTombstones) {

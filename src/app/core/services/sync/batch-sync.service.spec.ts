@@ -541,6 +541,28 @@ describe('BatchSyncService owner isolation', () => {
     expect(mockSyncState.setSyncError).toHaveBeenCalledWith('当前客户端同步协议已过期，请刷新后重试');
   });
 
+  it('项目元数据版本冲突应先携带显式 projectId 记录错误范围', async () => {
+    const project = createProject({ id: 'project-metadata-conflict-scope' });
+    callbacks.pushProject = vi.fn().mockResolvedValue({
+      success: false,
+      conflict: true,
+      remoteData: { ...project, version: 2 },
+      failureReason: 'project sync version conflict',
+    });
+    service.setCallbacks(callbacks);
+    mockClient.auth.getSession.mockResolvedValue({
+      data: { session: { user: { id: 'user-a' } } },
+    });
+
+    const result = await service.saveProjectToCloud(project, 'user-a');
+
+    expect(result).toMatchObject({ success: false, conflict: true });
+    expect(mockSyncState.setSyncError).toHaveBeenCalledWith(
+      '检测到版本冲突',
+      { conflictProjectId: project.id },
+    );
+  });
+
   it('saveProjectToCloud 应将 sourceUserId 透传给 task 与 connection 回调', async () => {
     const task: Task = {
       id: 'task-owner-pass-through',

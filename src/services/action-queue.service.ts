@@ -22,6 +22,7 @@ import { AUTH_CONFIG } from '../config/auth.config';
 import {
   ActionQueueEnqueueMutationService,
   type ActionQueueDurableEnqueueRuntime,
+  type ActionQueueEnqueueOptions,
 } from './action-queue-enqueue-mutation.service';
 import { ActionQueueSyncWriterLeaseService, type ActionQueueSyncWriterLeaseHandle } from './action-queue-sync-writer-lease.service';
 import { QueueBackupService } from './queue-backup.service';
@@ -252,9 +253,19 @@ export class ActionQueueService {
     getCurrentOwnerUserId: () => this.getCurrentOwnerUserId(),
     persistQueueMutationForOwner: (ownerUserId, mutateQueue) =>
       this.storage.persistQueueMutationForOwner(ownerUserId, mutateQueue),
-    persistQueueMutationWithRetrySupersession: (ownerUserId, mutateQueue, getIds, persist) =>
+    persistQueueMutationWithRetrySupersession: (
+      ownerUserId,
+      mutateQueue,
+      getIds,
+      persist,
+      writerLeaseCapability,
+    ) =>
       this.retrySupersession.persistMutation({
-        ownerUserId, mutateQueue, getCandidateActionIds: getIds, persistWithoutSupersession: persist,
+        ownerUserId,
+        mutateQueue,
+        getCandidateActionIds: getIds,
+        persistWithoutSupersession: persist,
+        ...(writerLeaseCapability ? { writerLeaseCapability } : {}),
       }),
     buildCurrentOwnerEnqueueMutation: (queue, action, queuedAction) =>
       this.enqueueMutations.buildCurrentOwnerEnqueueMutation(queue, action, queuedAction),
@@ -278,7 +289,10 @@ export class ActionQueueService {
     isSessionContextCurrent: (generation, ownerUserId) =>
       this.resolveUserSession()?.isSessionContextCurrent(generation, ownerUserId) === true,
     isOwnerStorageLoaded: ownerUserId => this.isOwnerStorageLoaded(ownerUserId),
-    acquireWriterLease: ownerUserId => this.syncWriterLeaseGate.acquire(ownerUserId),
+    acquireWriterLease: (ownerUserId, writerLeaseCapability) =>
+      writerLeaseCapability
+        ? this.syncWriterLeaseGate.acquire(ownerUserId, writerLeaseCapability)
+        : this.syncWriterLeaseGate.acquire(ownerUserId),
     borrowActiveWriterLease: ownerUserId => this.borrowWriterLeaseForNestedMutation(ownerUserId),
     restoreQueueSnapshot: ownerUserId => this.queueBackup.restoreQueueSnapshot?.(ownerUserId)
       ?? this.queueBackup.restoreQueue(ownerUserId).then(actions => ({
@@ -316,16 +330,31 @@ export class ActionQueueService {
   });
   private readonly durableEnqueueRuntime: ActionQueueDurableEnqueueRuntime = {
     getCurrentOwnerUserId: () => this.getCurrentOwnerUserId(),
-    enqueueCurrent: (action, removeRetrySourceOnSuccess, deferProcessing) =>
-      this.durableEnqueue.enqueueDurably(action, removeRetrySourceOnSuccess, deferProcessing),
+    enqueueCurrent: (action, removeRetrySourceOnSuccess, deferProcessing, writerLeaseCapability) =>
+      this.durableEnqueue.enqueueDurably(
+        action,
+        removeRetrySourceOnSuccess,
+        deferProcessing,
+        writerLeaseCapability,
+      ),
     enqueueManyCurrent: actions => this.enqueueManyDurably(actions),
     enqueueForOwner: (ownerUserId, action) => this.enqueueDurablyForOwner(ownerUserId, action),
     warnIfQueueFrozen: action => this.warnIfQueueFrozen(action),
     persistQueueMutationForOwner: (ownerUserId, updater) =>
       this.storage.persistQueueMutationForOwner(ownerUserId, updater),
-    persistQueueMutationWithRetrySupersession: (ownerUserId, mutateQueue, getIds, persist) =>
+    persistQueueMutationWithRetrySupersession: (
+      ownerUserId,
+      mutateQueue,
+      getIds,
+      persist,
+      writerLeaseCapability,
+    ) =>
       this.retrySupersession.persistMutation({
-        ownerUserId, mutateQueue, getCandidateActionIds: getIds, persistWithoutSupersession: persist,
+        ownerUserId,
+        mutateQueue,
+        getCandidateActionIds: getIds,
+        persistWithoutSupersession: persist,
+        ...(writerLeaseCapability ? { writerLeaseCapability } : {}),
       }),
     applyPersistedCurrentOwnerQueue: queue => this.applyPersistedCurrentOwnerQueue(queue),
     completeDurableEnqueueSideEffects: (action, queuedAction, resolvedActionId, removeRetrySourceOnSuccess) =>
@@ -626,7 +655,7 @@ export class ActionQueueService {
   async enqueueDurablyForOwner(
     ownerUserId: string,
     action: EnqueueParams,
-    options: { deferProcessing?: boolean } = {},
+    options: ActionQueueEnqueueOptions = {},
   ): Promise<string> { return this.runOwnerMutationAsync(ownerUserId, () =>
     this.enqueueMutations.enqueueDurablyForOwner(ownerUserId, action, this.durableEnqueueRuntime, options)); }
 

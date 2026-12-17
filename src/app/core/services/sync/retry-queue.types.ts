@@ -1,4 +1,7 @@
-import type { LeaseHandle } from '../../../../services/sync-writer-lease.service';
+import type {
+  LeaseHandle,
+  SyncWriterLeaseCapability,
+} from '../../../../services/sync-writer-lease.service';
 import type { TaskWriteIntent } from '../../../../services/sync-rpc-client.service';
 import type {
   RetryQueueSupersessionReservation,
@@ -262,6 +265,7 @@ export interface RetryOperationHandler {
     taskIdsToDelete?: string[],
     taskDeleteBaseUpdatedAtMap?: TaskDeleteBaseUpdatedAtMap,
     operationId?: string,
+    writerLeaseCapability?: SyncWriterLeaseCapability,
   ): Promise<boolean>;
   pushConnection(connection: Connection, projectId: string, sourceUserId?: string, operationId?: string): Promise<boolean>;
   /** 推送黑匣子条目到服务器（专注模式数据同步） */
