@@ -42,6 +42,10 @@ NanoFlow 的同步模型适合“一个人，多设备”。它不是多人实�
 - 失败时进入 RetryQueue；
 - 在本地和远端版本不一致时按策略处理。
 
+项目重试会把原始 owner、operationId、项目身份、删除意图和操作内容耐久转交到 ActionQueue。只有 ActionQueue 确认写入后，RetryQueue 才会结算原记录；没有拿到动作 ID 时仍保留原队列项并继续记录重试。冲突归档会同时检查这两个队列中的同一项目操作，避免把“重试次数增加”误显示为已同步。
+
+IndexedDB 和 localStorage 的 RetryQueue 镜像可能只在 createdAt、retryCount 或 lastFailure 等生命周期字段上不同。恢复时先按 owner、操作、实体和内容确认身份，再按重试次数、失败时间和创建时间选择最新镜像；内容或身份不同则保持仅检查状态。其他账号的行只作为证据统计，不进入当前账号恢复队列。
+
 任务同步行必须带有字符串正文。缺少 content 的远端行会被拒绝并保留错误证据，不会被当成空正文继续物化。
 
 正常情况下，增量拉取应该依赖 `updated_at > last_sync_time` 这类条件，而不是每次全量加载所有数据。

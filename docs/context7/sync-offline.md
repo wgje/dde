@@ -123,6 +123,23 @@ Retry behavior is durability-first.
 
 RetryQueue overflow should not silently drop user writes. If storage pressure prevents normal queueing, use the established isolation, notification, or emergency export paths.
 
+### Project retry handoff
+
+Project rows that arrive in RetryQueue are handed to the current owner's
+durable ActionQueue with the original ownerUserId, operationId, project
+identity, task-delete intent, and replay payload. The RetryQueue row is only
+settled after the ActionQueue write has been durably confirmed; an empty action
+ID keeps the original row and records a retry attempt without claiming cloud
+success. Conflict archival must continue to block while either queue contains
+the exact owner/project operation.
+
+RetryQueue mirrors in IndexedDB and localStorage may rewrite lifecycle fields
+such as createdAt, retryCount, and lastFailure. Recovery compares the stable
+owner/operation/entity/payload identity first, then selects the newest retry
+state (retryCount, failure timestamp, createdAt). A payload or identity
+divergence remains inspect-only and fail-closed. Foreign-owner rows remain
+evidence only and never become part of the current owner's restorable queue.
+
 ## Permission Denied Handling
 
 `PERMISSION_DENIED_CONFIG.ON_PERMISSION_DENIED = 'isolate-and-notify'`.
