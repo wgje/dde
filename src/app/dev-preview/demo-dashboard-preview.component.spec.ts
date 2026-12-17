@@ -536,6 +536,158 @@ describe('DemoDashboardPreviewComponent', () => {
     }
   });
 
+  it('projects pending RetryQueue work from owner storage when the cached SyncState counter is stale', async () => {
+    const fixture = await render('conflicts-queue-blocked');
+    try {
+      const memory = fixture.componentInstance.memory;
+      memory.syncState.update(value => ({ ...value, pendingCount: 0 }));
+      fixture.detectChanges();
+      const element = fixture.nativeElement as HTMLElement;
+      const dashboard = fixture.debugElement.query(By.directive(DashboardModalComponent)).componentInstance as DashboardModalComponent;
+      expect(dashboard.retryQueueProjectionReady()).toBe(true);
+      expect(dashboard.retryQueueItems()).toHaveLength(1);
+      expect(dashboard.syncStatePendingCount()).toBe(0);
+      expect(dashboard.pendingCount()).toBe(1);
+      expect(dashboard.totalPendingCount()).toBe(2);
+      expect(dashboard.queueCountMismatch()).toBe(true);
+      expect(dashboard.detailedStatus()).toBe('2 个操作待同步');
+      expect(element.querySelector('[data-testid="conflict-aligned-pending-summary"]')).toBeTruthy();
+      dashboard.setActiveTab('queue');
+      fixture.detectChanges();
+      expect(element.querySelector('[data-testid="action-queue-count"]')?.textContent?.trim()).toBe('1');
+      expect(element.querySelector('[data-testid="retry-queue-count"]')?.textContent?.trim()).toBe('1');
+      expect(element.querySelector('[data-testid="sync-state-count"]')?.textContent?.trim()).toBe('0');
+      expect(element.querySelector('[data-testid="queue-count-mismatch"]')?.textContent).toContain('状态记录与实际队列不一致');
+      expect(element.querySelector('.queue-action-bar')?.textContent).toContain('操作 1 · 重试 1');
+      const details = element.querySelector('[data-testid="queue-details"]') as HTMLDetailsElement;
+      details.open = true;
+      fixture.detectChanges();
+      expect(element.querySelector('[data-testid="retry-queue-details"]')).toBeTruthy();
+    } finally {
+      fixture.destroy();
+    }
+  });
+
+  it.each(['conflicts-queue-blocked-result', 'conflicts-queue-blocked-result-dark'])(
+    'fails closed when the owner-scoped RetryQueue projection is unknown in %s',
+    async state => {
+      const fixture = await render(state);
+      try {
+        const element = fixture.nativeElement as HTMLElement;
+        const memory = fixture.componentInstance.memory;
+        const dashboard = fixture.debugElement.query(By.directive(DashboardModalComponent)).componentInstance as DashboardModalComponent;
+        const conflict = dashboard.conflictItems()[0];
+        memory.setRetryQueueProjection('unknown');
+        fixture.detectChanges();
+        expect(dashboard.retryQueueProjectionReady()).toBe(false);
+        expect(dashboard.retryQueueItems()).toEqual([]);
+        expect(dashboard.queueCountMismatch()).toBe(false);
+        expect(dashboard.hasIssues()).toBe(true);
+        expect(dashboard.detailedStatus()).toBe('本地队列待确认');
+        expect(dashboard.alignmentBlockers(conflict)).toContain('本地重试队列尚未确认');
+        expect(element.querySelector('[data-testid="conflict-queue-unknown-summary"]')).toBeTruthy();
+        expect(element.textContent).toContain('本地队列待确认');
+        expect(element.querySelector('[data-testid="conflict-whole-project-summary"]')).toBeNull();
+        expect(element.querySelector('[data-testid="conflict-footer-local"]')).toBeNull();
+        expect(element.querySelector('[data-testid="conflict-footer-remote"]')).toBeNull();
+        expect(element.querySelector('[data-testid="conflict-footer-merge"]')).toBeNull();
+        expect(element.querySelector('[data-testid="conflict-project-choices"]')).toBeNull();
+        dashboard.setActiveTab('queue');
+        fixture.detectChanges();
+        expect(element.querySelector('[data-testid="queue-readiness-unknown"]')).toBeTruthy();
+        expect(element.querySelector('[data-testid="queue-empty"]')).toBeNull();
+        expect(element.querySelector('[data-testid="queue-count-mismatch"]')).toBeNull();
+        expect(element.textContent).not.toContain('当前两个队列都没有条目');
+        expect(element.querySelector('[data-testid="retry-queue-count"]')?.textContent?.trim()).toBe('待确认');
+      } finally {
+        fixture.destroy();
+      }
+    },
+  );
+
+  it('treats ActionQueue owner storage loading as unknown and restores the truthful footer after recovery', async () => {
+    const fixture = await render('conflicts-queue-blocked');
+    try {
+      const element = fixture.nativeElement as HTMLElement;
+      const memory = fixture.componentInstance.memory;
+      const dashboard = fixture.debugElement.query(By.directive(DashboardModalComponent)).componentInstance as DashboardModalComponent;
+
+      memory.setActionQueueOwnerStorageState('loading');
+      fixture.detectChanges();
+      expect(dashboard.actionQueueStorageReady()).toBe(false);
+      expect(dashboard.queueStorageReady()).toBe(false);
+      expect(element.querySelector('[data-testid="conflict-queue-unknown-summary"]')).toBeTruthy();
+      expect(element.querySelector('[data-testid="conflict-aligned-pending-summary"]')).toBeNull();
+      expect(element.querySelector('[data-testid="conflict-footer-local"]')).toBeNull();
+      expect(element.querySelector('[data-testid="conflict-footer-remote"]')).toBeNull();
+      expect(element.querySelector('[data-testid="conflict-footer-merge"]')).toBeNull();
+      expect(element.querySelector('[data-testid="conflict-project-choices"]')).toBeNull();
+
+      memory.setActionQueueOwnerStorageState('loaded');
+      fixture.detectChanges();
+      expect(dashboard.queueStorageReady()).toBe(true);
+      expect(element.querySelector('[data-testid="conflict-queue-unknown-summary"]')).toBeNull();
+      expect(element.querySelector('[data-testid="conflict-aligned-pending-summary"]')).toBeTruthy();
+      expect(element.querySelector('[data-testid="conflict-whole-project-summary"]')).toBeNull();
+    } finally {
+      fixture.destroy();
+    }
+  });
+
+  it('opens the direct unknown queue state without executing a reload and recovers only on click', async () => {
+    const reload = vi.spyOn(DemoDashboardMemoryService.prototype, 'reloadFromStorageForCurrentOwner');
+    const fixture = await render('conflicts-queue-unknown');
+    try {
+      const element = fixture.nativeElement as HTMLElement;
+      const dashboard = fixture.debugElement.query(By.directive(DashboardModalComponent)).componentInstance as DashboardModalComponent;
+      expect(reload).not.toHaveBeenCalled();
+      expect(dashboard.queueStorageReady()).toBe(false);
+      expect(element.querySelector('[data-testid="conflict-queue-unknown-summary"]')).toBeTruthy();
+      expect(element.querySelector('[data-testid="queue-badge-unknown"]')?.textContent?.trim()).toBe('待确认');
+      expect(element.querySelector('[data-testid="conflict-whole-project-summary"]')).toBeNull();
+
+      (element.querySelector('[data-testid="conflict-queue-recheck"]') as HTMLButtonElement).click();
+      await fixture.whenStable();
+      fixture.detectChanges();
+
+      expect(reload).toHaveBeenCalledOnce();
+      expect(dashboard.queueStorageReady()).toBe(true);
+      expect(element.querySelector('[data-testid="conflict-queue-unknown-summary"]')).toBeNull();
+      expect(element.querySelector('[data-testid="conflict-aligned-summary"]')).toBeTruthy();
+      expect(dashboard.manualSyncResult()?.message).toContain('后台仍会按原同步策略处理');
+    } finally {
+      reload.mockRestore();
+      fixture.destroy();
+    }
+  });
+
+  it('opens the direct unknown queue result without executing reload, processing, or archiving', async () => {
+    const reload = vi.spyOn(DemoDashboardMemoryService.prototype, 'reloadFromStorageForCurrentOwner');
+    const processQueue = vi.spyOn(DemoDashboardMemoryService.prototype, 'processQueue');
+    const confirmAligned = vi.spyOn(DemoDashboardMemoryService.prototype, 'confirmAlignedConflict');
+    const fixture = await render('conflicts-queue-unknown-result');
+    try {
+      const element = fixture.nativeElement as HTMLElement;
+      const dashboard = fixture.debugElement.query(By.directive(DashboardModalComponent)).componentInstance as DashboardModalComponent;
+      expect(reload).not.toHaveBeenCalled();
+      expect(processQueue).not.toHaveBeenCalled();
+      expect(confirmAligned).not.toHaveBeenCalled();
+      expect(dashboard.queueStorageReady()).toBe(true);
+      expect(element.querySelector('[data-testid="conflict-queue-unknown-summary"]')).toBeNull();
+      expect(element.querySelector('[data-testid="conflict-whole-project-summary"]')).toBeNull();
+      expect(element.querySelector('[data-testid="conflict-aligned-summary"]')).toBeTruthy();
+      expect(dashboard.manualSyncResult()).toMatchObject({
+        title: '本地队列已确认',
+        message: expect.stringContaining('未自动确认或归档冲突'),
+      });
+    } finally {
+      reload.mockRestore();
+      processQueue.mockRestore();
+      confirmAligned.mockRestore();
+      fixture.destroy();
+    }
+  });
+
   it('mounts the dark aligned-pending fixture with one compact retry footer and no automatic action', async () => {
     const network = vi.spyOn(globalThis, 'fetch');
     const storage = vi.spyOn(Storage.prototype, 'setItem');

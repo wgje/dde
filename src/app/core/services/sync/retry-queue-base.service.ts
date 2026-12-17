@@ -329,6 +329,10 @@ export abstract class RetryQueueBase {
   }
   /** 队列处理锁 */
   protected isProcessingQueue = false;
+  /** Read-only view of the real worker processing lock for UI and recheck fences. */
+  isProcessing(): boolean {
+    return this.isProcessingQueue;
+  }
   /** 当前可见队列视图代次；切账号清空时递增以作废旧处理锁 */
   protected queueViewGeneration = 0;
   /** 最近一次 onProcessingStateChange(false) 是否由成功回放见底触发 */

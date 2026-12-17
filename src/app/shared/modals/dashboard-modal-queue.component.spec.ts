@@ -95,6 +95,11 @@ async function settleExport(): Promise<void> {
 describe('DashboardModalComponent real queue template', () => {
   let fixture: ComponentFixture<DashboardModalComponent>;
   const deadLetters = signal<DeadLetterItem[]>([]);
+  let actionQueueOwnerLoadState: 'loading' | 'loaded' | 'unknown' = 'loaded';
+  const actionQueueOwnerStorageListeners = new Set<() => void>();
+  const notifyActionQueueOwnerStorageListeners = (): void => {
+    actionQueueOwnerStorageListeners.forEach(listener => listener());
+  };
   const queue = {
     queueSize: signal(0), deadLetterSize: computed(() => deadLetters().length),
     deadLetterQueue: deadLetters, isProcessing: signal(false), pendingActions: signal([]),
@@ -102,6 +107,15 @@ describe('DashboardModalComponent real queue template', () => {
     dismissDeadLetter: vi.fn(), clearDeadLetterQueue: vi.fn(), downloadEscapeExport: vi.fn(),
     queueFrozen: signal(false), queueFreezeReason: signal<string | null>(null),
     retryFrozenStorage: vi.fn<() => Promise<boolean>>(),
+    getCurrentOwnerStorageLoadState: (): 'loading' | 'loaded' | 'unknown' => actionQueueOwnerLoadState,
+    subscribeToOwnerStorageLoadStateChanges: (listener: () => void) => {
+      actionQueueOwnerStorageListeners.add(listener);
+      return () => { actionQueueOwnerStorageListeners.delete(listener); };
+    },
+    reloadFromStorageForCurrentOwner: vi.fn(async () => {
+      actionQueueOwnerLoadState = 'loaded';
+      notifyActionQueueOwnerStorageListeners();
+    }),
   };
   const toast = { success: vi.fn(), warning: vi.fn(), error: vi.fn() };
   const projectStateMock = { getProjectsWithCurrentData: vi.fn(() => []) };
@@ -110,9 +124,24 @@ describe('DashboardModalComponent real queue template', () => {
   let reviewArchive: LegacyRetryReviewArchiveRecord[] = [];
   let reviewExport: LegacyRetryReviewExportToken | null = null;
   let retryItems: RetryQueueItem[] = [];
+  let retryQueueOwnerReady = true;
+  let retryQueueProcessing = false;
+  const retryQueueOwnerListeners = new Set<() => void>();
   const retry = {
     processQueue: vi.fn().mockResolvedValue(undefined),
+    isProcessing: vi.fn(() => retryQueueProcessing),
     getItems: vi.fn(() => structuredClone(retryItems)),
+    getOwnerItemsSnapshot: vi.fn(() => retryQueueOwnerReady
+      ? { status: 'ready' as const, items: structuredClone(retryItems) }
+      : { status: 'unknown' as const }),
+    subscribeToPendingWriteStateChanges: (listener: () => void) => {
+      retryQueueOwnerListeners.add(listener);
+      return () => { retryQueueOwnerListeners.delete(listener); };
+    },
+    reloadFromStorageForCurrentOwner: vi.fn(async () => {
+      retryQueueOwnerReady = true;
+      retryQueueOwnerListeners.forEach(listener => listener());
+    }),
     getLegacyReviewEntries: vi.fn(async () => structuredClone(reviewEntries)),
     getLegacyReviewExportState: vi.fn(() => reviewExport ? structuredClone(reviewExport) : null),
     captureLegacyReviewExportSnapshot: vi.fn((): LegacyRetryReviewExportSnapshot | null =>
@@ -160,11 +189,17 @@ describe('DashboardModalComponent real queue template', () => {
     queue.queueFrozen.set(false);
     queue.queueFreezeReason.set(null);
     queue.retryFrozenStorage.mockReset();
+    actionQueueOwnerLoadState = 'loaded';
+    actionQueueOwnerStorageListeners.clear();
+    queue.isProcessing.set(false);
     deadLetters.set([failedItem('normal-1')]);
     reviewEntries = [];
     reviewArchive = [];
     reviewExport = null;
     retryItems = [];
+    retryQueueOwnerReady = true;
+    retryQueueProcessing = false;
+    retryQueueOwnerListeners.clear();
     await TestBed.configureTestingModule({
       imports: [DashboardModalComponent], providers: [
         { provide: ActionQueueService, useValue: queue },
@@ -437,5 +472,146 @@ describe('DashboardModalComponent real queue template', () => {
     await fixture.whenStable(); fixture.detectChanges();
     expect(fixture.nativeElement.querySelector('[data-testid=queue-count-mismatch]')).toBeTruthy();
     expect(fixture.nativeElement.textContent).not.toContain('操作已同步');
+  });
+
+  it('waits for owner-scoped RetryQueue hydration before diagnosing a count mismatch', async () => {
+    retryItems = [retryItem('retry-hydrating')];
+    retryQueueOwnerReady = false;
+    render();
+    await fixture.whenStable(); fixture.detectChanges();
+
+    expect(fixture.componentInstance.queueCountMismatch()).toBe(false);
+    expect(fixture.nativeElement.querySelector('[data-testid=queue-count-mismatch]')).toBeNull();
+
+    retryQueueOwnerReady = true;
+    retryQueueOwnerListeners.forEach(listener => listener());
+    fixture.detectChanges();
+
+    expect(fixture.componentInstance.retryQueueItems()).toHaveLength(1);
+    expect(fixture.componentInstance.queueCountMismatch()).toBe(true);
+    expect(fixture.nativeElement.querySelector('[data-testid=queue-count-mismatch]')).toBeTruthy();
+  });
+
+  it('shows one truthful unknown state for an unready ActionQueue and recovers after recheck', async () => {
+    deadLetters.set([]);
+    actionQueueOwnerLoadState = 'loading';
+    render();
+    await fixture.whenStable(); fixture.detectChanges();
+    const element = fixture.nativeElement as HTMLElement;
+
+    expect(fixture.componentInstance.queueStorageReady()).toBe(false);
+    expect(element.querySelector('[data-testid=queue-readiness-unknown]')).toBeTruthy();
+    expect(element.querySelector('[data-testid=queue-badge-unknown]')?.textContent?.trim()).toBe('待确认');
+    expect(element.querySelector('[data-testid=queue-empty]')).toBeNull();
+    expect(element.querySelector('.queue-action-bar')).toBeNull();
+    expect(element.querySelector('[data-testid=queue-count-mismatch]')).toBeNull();
+    expect(element.querySelector('[data-testid=action-queue-count]')?.textContent?.trim()).toBe('待确认');
+    expect(element.textContent).not.toContain('当前没有待处理操作');
+
+    (element.querySelector('[data-testid=queue-readiness-recheck]') as HTMLButtonElement).click();
+    await fixture.whenStable(); fixture.detectChanges();
+
+    expect(queue.reloadFromStorageForCurrentOwner).toHaveBeenCalledOnce();
+    expect(retry.reloadFromStorageForCurrentOwner).not.toHaveBeenCalled();
+    expect(fixture.componentInstance.queueStorageReady()).toBe(true);
+    expect(element.querySelector('[data-testid=queue-readiness-unknown]')).toBeNull();
+    expect(element.querySelector('[data-testid=queue-empty]')).toBeTruthy();
+    expect(element.querySelector('[data-testid=action-queue-count]')?.textContent?.trim()).toBe('0');
+  });
+
+  it('keeps an unknown RetryQueue truthful and only reloads it when rechecking', async () => {
+    deadLetters.set([]);
+    retryItems = [];
+    retryQueueOwnerReady = false;
+    retry.reloadFromStorageForCurrentOwner.mockImplementationOnce(async () => {
+      retryItems = [retryItem('retry-unknown')];
+      retryQueueOwnerReady = true;
+      retryQueueOwnerListeners.forEach(listener => listener());
+    });
+    render();
+    await fixture.whenStable(); fixture.detectChanges();
+    const element = fixture.nativeElement as HTMLElement;
+
+    expect(fixture.componentInstance.queueStorageReady()).toBe(false);
+    expect(element.querySelector('[data-testid=retry-queue-count]')?.textContent?.trim()).toBe('待确认');
+    expect(element.querySelector('[data-testid=queue-readiness-unknown]')).toBeTruthy();
+    expect(element.querySelector('[data-testid=queue-empty]')).toBeNull();
+
+    (element.querySelector('[data-testid=queue-readiness-recheck]') as HTMLButtonElement).click();
+    await fixture.whenStable(); fixture.detectChanges();
+
+    expect(retry.reloadFromStorageForCurrentOwner).toHaveBeenCalledOnce();
+    expect(queue.reloadFromStorageForCurrentOwner).not.toHaveBeenCalled();
+    expect(element.querySelector('.queue-action-bar')?.textContent).toContain('操作 0 · 重试 1');
+    expect(element.querySelector('[data-testid=queue-readiness-unknown]')).toBeNull();
+  });
+
+  it('keeps unready RetryQueue rows and pauses recheck when a live local view could be replaced', async () => {
+    deadLetters.set([]);
+    retryItems = [retryItem('retry-live-local')];
+    retryQueueOwnerReady = false;
+    render();
+    await fixture.whenStable(); fixture.detectChanges();
+    const element = fixture.nativeElement as HTMLElement;
+
+    (element.querySelector('[data-testid=queue-readiness-recheck]') as HTMLButtonElement).click();
+    await fixture.whenStable(); fixture.detectChanges();
+
+    expect(retry.reloadFromStorageForCurrentOwner).not.toHaveBeenCalled();
+    expect(queue.reloadFromStorageForCurrentOwner).not.toHaveBeenCalled();
+    expect(fixture.componentInstance.manualSyncResult()).toMatchObject({
+      title: '本地队列暂不重新读取',
+      message: expect.stringContaining('内存中仍有待结算'),
+    });
+    expect(fixture.componentInstance.queueStorageReady()).toBe(false);
+  });
+
+  it('preserves known dead-letter evidence in the unknown queue badge as a lower bound', async () => {
+    actionQueueOwnerLoadState = 'unknown';
+    render();
+    await fixture.whenStable(); fixture.detectChanges();
+    const element = fixture.nativeElement as HTMLElement;
+    const badge = element.querySelector('[data-testid=queue-badge-unknown]') as HTMLElement | null;
+    expect(badge?.textContent?.trim()).toBe('1+');
+    expect(badge?.getAttribute('aria-label')).toContain('已知至少 1 项');
+  });
+
+  it('pauses recheck when only the actual RetryQueue worker lock is busy', async () => {
+    deadLetters.set([]);
+    actionQueueOwnerLoadState = 'unknown';
+    retryQueueProcessing = true;
+    render();
+    await fixture.whenStable(); fixture.detectChanges();
+    const element = fixture.nativeElement as HTMLElement;
+
+    (element.querySelector('[data-testid=queue-readiness-recheck]') as HTMLButtonElement).click();
+    await fixture.whenStable(); fixture.detectChanges();
+
+    expect(retry.isProcessing).toHaveBeenCalled();
+    expect(retry.reloadFromStorageForCurrentOwner).not.toHaveBeenCalled();
+    expect(queue.reloadFromStorageForCurrentOwner).not.toHaveBeenCalled();
+    expect(fixture.componentInstance.manualSyncResult()).toMatchObject({
+      title: '本地队列暂不重新读取',
+      message: expect.stringContaining('等待同步结束'),
+    });
+  });
+
+  it('pauses recheck without calling reload while a processor is busy', async () => {
+    deadLetters.set([]);
+    actionQueueOwnerLoadState = 'unknown';
+    queue.isProcessing.set(true);
+    render();
+    await fixture.whenStable(); fixture.detectChanges();
+    const element = fixture.nativeElement as HTMLElement;
+
+    (element.querySelector('[data-testid=queue-readiness-recheck]') as HTMLButtonElement).click();
+    await fixture.whenStable(); fixture.detectChanges();
+
+    expect(queue.reloadFromStorageForCurrentOwner).not.toHaveBeenCalled();
+    expect(retry.reloadFromStorageForCurrentOwner).not.toHaveBeenCalled();
+    expect(fixture.componentInstance.manualSyncResult()).toMatchObject({
+      title: '本地队列暂不重新读取',
+      message: expect.stringContaining('等待同步结束'),
+    });
   });
 });

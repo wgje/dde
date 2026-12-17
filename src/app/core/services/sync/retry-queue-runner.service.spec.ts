@@ -184,4 +184,25 @@ describe('RetryQueueRunnerLayer owner-session ABA fencing', () => {
       expect(persisted.items?.find(item => item.id === newOwnerItem.id)?.retryCount).toBe(0);
     });
   });
+
+  it('exposes the real worker processing lock while a retry slice is in flight', async () => {
+    await withRunnerHarness(async harness => {
+      const { service, handler } = harness;
+      service.add('task', 'upsert', createTask('processing-state-read'), 'project-processing-state', 'test-user', undefined, 'task_full_upsert');
+      harness.setOnline(true);
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      vi.spyOn(handler, 'pushTask').mockImplementation(async () => {
+        await gate;
+        return true;
+      });
+
+      expect(service.isProcessing()).toBe(false);
+      const processing = service.processQueueSlice({ maxItems: 1, maxDurationMs: 1000 });
+      await vi.waitFor(() => expect(service.isProcessing()).toBe(true));
+      release();
+      await processing;
+      expect(service.isProcessing()).toBe(false);
+    });
+  });
 });

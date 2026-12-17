@@ -22,6 +22,7 @@ import {
 } from '../../../services/retry-queue-raw-evidence';
 import { AppLifecycleReloadCoordinator } from '../../../services/app-lifecycle-reload.coordinator';
 import type { LegacyRetryReviewProjection } from '../../core/services/sync/retry-queue-legacy-review-projection';
+import type { RetryQueueItem } from '../../core/services/sync/retry-queue.types';
 
 function createQueuedAction(entityType: QueuedAction['entityType']): QueuedAction {
   const now = Date.now();
@@ -39,6 +40,19 @@ function createQueuedAction(entityType: QueuedAction['entityType']): QueuedActio
   };
 }
 
+function createRetryQueueItem(id: string): RetryQueueItem {
+  return {
+    id,
+    type: 'task',
+    operation: 'upsert',
+    data: { id: `task-${id}`, title: 'Retry task', content: 'pending' } as RetryQueueItem['data'],
+    projectId: 'project-1',
+    retryCount: 1,
+    createdAt: Date.now(),
+    sourceUserId: 'user-1',
+    operationId: `operation-${id}`,
+  };
+}
 function createDeadLetter(
   entityType: QueuedAction['entityType'],
   lastError: string,
@@ -91,6 +105,9 @@ describe('SyncStatusComponent', () => {
   const legacyReviewProjection = signal<LegacyRetryReviewProjection | null>(null);
   const ownerStorageLoadState = { value: 'loaded' as 'loading' | 'loaded' | 'unknown' };
   const ownerStorageListeners = new Set<() => void>();
+  const retryQueueOwnerListeners = new Set<() => void>();
+  let retryQueueOwnerReady = true;
+  let retryQueueOwnerItems: RetryQueueItem[] = [];
 
   const archiveRemoteFocusConflict = vi.fn();
   const readFocusSessionById = vi.fn();
@@ -138,7 +155,11 @@ describe('SyncStatusComponent', () => {
 
   beforeEach(async () => {
     vi.clearAllMocks();
+    actionQueueMock.isProcessing.set(false);
     ownerStorageLoadState.value = 'loaded';
+    retryQueueOwnerListeners.clear();
+    retryQueueOwnerReady = true;
+    retryQueueOwnerItems = [];
     pendingActions.set([]);
     deadLetters.set([]);
     queueFrozen.set(false);
@@ -202,6 +223,14 @@ describe('SyncStatusComponent', () => {
               completed: true,
             }),
             getCapacityPercent: vi.fn().mockReturnValue(0),
+            getItems: vi.fn(() => structuredClone(retryQueueOwnerItems)),
+            getOwnerItemsSnapshot: vi.fn(() => retryQueueOwnerReady
+              ? { status: 'ready' as const, items: structuredClone(retryQueueOwnerItems) }
+              : { status: 'unknown' as const }),
+            subscribeToPendingWriteStateChanges: (listener: () => void) => {
+              retryQueueOwnerListeners.add(listener);
+              return () => { retryQueueOwnerListeners.delete(listener); };
+            },
             legacyReviewCount,
             legacyReviewProjection,
           },
@@ -268,24 +297,79 @@ describe('SyncStatusComponent', () => {
     expect(fixture.componentInstance.detailedStatus()).toBe('1 个操作待同步');
   });
 
-  it('syncState 中的 RetryQueue pendingCount 不应显示为用户可见的 "1 待同步"', () => {
-    syncState.set({ ...syncState(), pendingCount: 1 });
-    fixture.detectChanges();
-
-    expect(fixture.componentInstance.pendingCount()).toBe(0);
-    expect(fixture.componentInstance.isBackgroundRetrying()).toBe(true);
-    // 弱网长重试期间展示积压数（后台通道），但绝不能进入用户可见的 "N 个操作待同步" 琥珀色通道
-    expect(fixture.componentInstance.detailedStatus()).toBe('后台同步中（1 项待重试）...');
-  });
-
-  it('可自愈的 retry handoff 应通过 backgroundSyncNotice 通道显示为后台同步态而非红色', () => {
-    const embeddedFixture = TestBed.createComponent(SyncStatusComponent);
-    // sync-status-indicator 仅在 embedded 模式渲染；现有 spec 统一用信号替换方式设置 input()。
-    (embeddedFixture.componentInstance as unknown as { embedded: ReturnType<typeof signal<boolean>> }).embedded = signal(true);
-    // 中文注释：partial-handoff 现在走独立的 backgroundSyncNotice 通道（非 syncError 红错路径）。
+  it('owner-scoped RetryQueue 有遗留项但 worker 空闲时显示待同步而非永久后台同步中', () => {
+    retryQueueOwnerItems = [createRetryQueueItem('retry-state-1')];
     syncState.set({
       ...syncState(),
       pendingCount: 1,
+      isSyncing: false,
+      backgroundSyncNotice: RECOVERABLE_SYNC_ERROR_MESSAGES.PARTIAL_RETRY_HANDOFF,
+    });
+    retryQueueOwnerListeners.forEach(listener => listener());
+    fixture.detectChanges();
+
+    expect(fixture.componentInstance.pendingCount()).toBe(0);
+    expect(fixture.componentInstance.isBackgroundRetrying()).toBe(false);
+    expect(fixture.componentInstance.retryQueuePendingCount()).toBe(1);
+    expect(fixture.componentInstance.detailedStatus()).toBe('1 项待同步');
+    expect(fixture.componentInstance.sidebarSummaryText()).toBe('1 项待同步');
+    expect(fixture.componentInstance.statusDotClass()).toBe('bg-stone-400');
+  });
+
+  it('reload 后 owner-scoped RetryQueue 实际有 1 项时不得被 SyncState.pendingCount=0 误报为已保存', () => {
+    retryQueueOwnerItems = [createRetryQueueItem('retry-reload-1')];
+    syncState.set({ ...syncState(), pendingCount: 0, isSyncing: false });
+    retryQueueOwnerListeners.forEach(listener => listener());
+    fixture.detectChanges();
+
+    expect(fixture.componentInstance.retryQueuePendingCount()).toBe(1);
+    expect(fixture.componentInstance.isBackgroundRetrying()).toBe(false);
+    expect(fixture.componentInstance.sidebarSummaryText()).toBe('1 项待同步');
+    expect(fixture.componentInstance.detailedStatus()).toBe('1 项待同步');
+    expect(fixture.componentInstance.statusDotClass()).toBe('bg-stone-400');
+  });
+
+  it('RetryQueue owner 加载未确认时 fail-closed，确认通知到达后按真实计数恢复', () => {
+    fixture.destroy();
+    retryQueueOwnerReady = false;
+    retryQueueOwnerItems = [];
+    retryQueueOwnerListeners.forEach(listener => listener());
+    fixture = TestBed.createComponent(SyncStatusComponent);
+    fixture.detectChanges();
+
+    expect(fixture.componentInstance.isQueueStorageReady()).toBe(false);
+    expect(fixture.componentInstance.sidebarSummaryText()).toBe('本地队列待确认');
+    expect(fixture.componentInstance.detailedStatus()).toBe('本地同步队列尚未确认，请保留站点数据');
+
+    retryQueueOwnerReady = true;
+    retryQueueOwnerItems = [createRetryQueueItem('retry-hydrated-1')];
+    retryQueueOwnerListeners.forEach(listener => listener());
+    fixture.detectChanges();
+
+    expect(fixture.componentInstance.isQueueStorageReady()).toBe(true);
+    expect(fixture.componentInstance.retryQueuePendingCount()).toBe(1);
+    expect(fixture.componentInstance.isBackgroundRetrying()).toBe(false);
+    expect(fixture.componentInstance.sidebarSummaryText()).toBe('1 项待同步');
+    expect(fixture.componentInstance.detailedStatus()).toBe('1 项待同步');
+  });
+
+  it('真正处于 RetryQueue 处理中时才显示同步中文案', () => {
+    retryQueueOwnerItems = [createRetryQueueItem('retry-busy-1')];
+    retryQueueOwnerListeners.forEach(listener => listener());
+    syncState.set({ ...syncState(), pendingCount: 1, isSyncing: true });
+    fixture.detectChanges();
+
+    expect(fixture.componentInstance.sidebarSummaryText()).toBe('同步中');
+    expect(fixture.componentInstance.detailedStatus()).toBe('正在同步数据...');
+    expect(fixture.componentInstance.statusDotClass()).toBe('bg-blue-500');
+  });
+
+  it('可自愈的 retry handoff 在真实空闲时保持 quiet 待确认态而非后台同步或红色错误', () => {
+    const embeddedFixture = TestBed.createComponent(SyncStatusComponent);
+    (embeddedFixture.componentInstance as unknown as { embedded: ReturnType<typeof signal<boolean>> }).embedded = signal(true);
+    syncState.set({
+      ...syncState(),
+      pendingCount: 0,
       backgroundSyncNotice: RECOVERABLE_SYNC_ERROR_MESSAGES.PARTIAL_RETRY_HANDOFF,
     });
     embeddedFixture.detectChanges();
@@ -293,14 +377,17 @@ describe('SyncStatusComponent', () => {
     const indicator = embeddedFixture.nativeElement.querySelector('[data-testid="sync-status-indicator"]') as HTMLDivElement | null;
     const text = embeddedFixture.nativeElement.textContent as string;
 
+    expect(embeddedFixture.componentInstance.isBackgroundRetrying()).toBe(false);
     expect(indicator?.classList.contains('bg-red-500')).toBe(false);
     expect(indicator?.classList.contains('bg-stone-400')).toBe(true);
-    expect(text).toContain('后台同步中');
+    expect(text).toContain('后台同步待确认');
+    expect(text).not.toContain('后台同步中');
     expect(text).not.toContain('同步错误');
+    expect(text).not.toContain('已保存到云端');
   });
 
-  it('backgroundSyncNotice 非空但 RetryQueue 已空时仍应保持后台同步态（兜底）', () => {
-    // 中文注释：覆盖"RetryQueue 排空但 notice 未清"的兜底场景，确保状态点不会错误地变绿。
+  it('backgroundSyncNotice 仅在真实 busy 信号存在时显示后台同步态', () => {
+    actionQueueMock.isProcessing.set(true);
     syncState.set({
       ...syncState(),
       pendingCount: 0,
@@ -310,6 +397,12 @@ describe('SyncStatusComponent', () => {
 
     expect(fixture.componentInstance.isBackgroundRetrying()).toBe(true);
     expect(fixture.componentInstance.detailedStatus()).toBe('后台同步中...');
+
+    actionQueueMock.isProcessing.set(false);
+    syncState.update(state => ({ ...state, isSyncing: true }));
+    fixture.detectChanges();
+    expect(fixture.componentInstance.isBackgroundRetrying()).toBe(true);
+    expect(fixture.componentInstance.detailedStatus()).toBe('正在同步数据...');
   });
 
   it('does not claim cloud success when the session is expired but the account is retained', () => {

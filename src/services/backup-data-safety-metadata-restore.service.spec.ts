@@ -7,6 +7,7 @@ import { IndexedDBService } from '../app/core/state/persistence';
 import { SyncStateService } from '../app/core/services/sync/sync-state.service';
 import { TombstoneService } from '../app/core/services/sync/tombstone.service';
 import { BackupDataSafetyMetadataRestoreService } from './backup-data-safety-metadata-restore.service';
+import { DataSafetyAuditPersistence } from './data-safety-audit-persistence';
 import { createOfflineCommandStore } from './sync/offline-command-store';
 
 const DB_NAME = 'nanoflow-store-cache';
@@ -423,6 +424,77 @@ describe('BackupDataSafetyMetadataRestoreService', () => {
     expect(restored.quarantine).toEqual([expect.objectContaining({ reason: 'legacy-review' })]);
     expect((await commandStore.exportOwner('user-2')).audits).toEqual([]);
   });
+  it('preserves distinct attempts for one operation through restore and readback without re-collapsing them', async () => {
+    const service = TestBed.inject(BackupDataSafetyMetadataRestoreService);
+    const backup = createBackup();
+    const dataSafety = backup.localState?.dataSafety;
+    if (!dataSafety) throw new Error('test backup must contain dataSafety');
+    const firstAttempt = {
+      ...createReplayEntry('op-shared', 20),
+      entityId: 'task-shared',
+      rpc: { status: 'success' },
+    };
+    const secondAttempt = {
+      ...createReplayEntry('op-shared', 30),
+      entityId: 'task-shared',
+      rpc: { status: 'remote-newer', reason: 'stale_task_payload' },
+      lww: { decision: 'remote-kept', reason: 'remote-newer' },
+    };
+    dataSafety.replayLog = [firstAttempt, secondAttempt, structuredClone(firstAttempt)];
+    dataSafety.replayPlan.summary.auditLog = dataSafety.replayLog.length;
+
+    const first = await service.restore(backup, 'user-1');
+    expect(first.replayLog).toBe(2);
+    const persisted = JSON.parse(
+      localStorage.getItem('nanoflow.data-safety-audit.user-1') ?? '{}',
+    ) as { replayLog: Array<{ operationId: string; localCommittedAt: number; rpc: { status: string; reason?: string }; lww: { decision: string } }> };
+    expect(persisted.replayLog).toHaveLength(3);
+    expect(persisted.replayLog.map(entry => entry.operationId))
+      .toEqual(['op-current', 'op-shared', 'op-shared']);
+    expect(persisted.replayLog.map(entry => entry.localCommittedAt))
+      .toEqual([10, 20, 30]);
+    expect(persisted.replayLog[1]?.rpc.status).toBe('success');
+    expect(persisted.replayLog[1]?.lww.decision).toBe('unknown');
+    expect(persisted.replayLog[2]?.rpc).toEqual({
+      status: 'remote-newer',
+      reason: 'stale_task_payload',
+    });
+    expect(persisted.replayLog[2]?.lww.decision).toBe('remote-kept');
+    const persistence = new DataSafetyAuditPersistence();
+    const exportedAfterFirst = persistence.loadForExport('user-1');
+    expect(exportedAfterFirst.replayLog.map(entry => entry.operationId))
+      .toEqual(['op-current', 'op-shared', 'op-shared']);
+    expect(exportedAfterFirst.replayLog[1]?.lww.decision).toBe('unknown');
+
+    const second = await service.restore(
+      JSON.parse(JSON.stringify(backup)) as BackupData,
+      'user-1',
+    );
+    expect(second.replayLog).toBe(0);
+    expect(JSON.parse(localStorage.getItem('nanoflow.data-safety-audit.user-1') ?? '{}'))
+      .toEqual(persisted);
+    expect(persistence.loadForExport('user-1')).toEqual(exportedAfterFirst);
+  });
+
+  it('rejects malformed replay evidence without mutating the backup or replacing current audit state', async () => {
+    const service = TestBed.inject(BackupDataSafetyMetadataRestoreService);
+    const backup = createBackup();
+    const dataSafety = backup.localState?.dataSafety;
+    if (!dataSafety) throw new Error('test backup must contain dataSafety');
+    dataSafety.replayLog = [{
+      ...createReplayEntry('op-malformed', 40),
+      lww: 42 as unknown as ReturnType<typeof createReplayEntry>['lww'],
+    }];
+    const backupBefore = structuredClone(backup);
+    const auditBefore = localStorage.getItem('nanoflow.data-safety-audit.user-1');
+
+    await expect(service.restore(backup, 'user-1'))
+      .rejects.toThrow('does not match the persisted audit schema');
+
+    expect(backup).toEqual(backupBefore);
+    expect(localStorage.getItem('nanoflow.data-safety-audit.user-1')).toBe(auditBefore);
+  });
+
   it('restores cursors, lastSyncTime, audit history, and tombstones idempotently', async () => {
     const service = TestBed.inject(BackupDataSafetyMetadataRestoreService);
     const backup = createBackup();

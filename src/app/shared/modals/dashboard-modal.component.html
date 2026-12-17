@@ -62,7 +62,13 @@
         (click)="setActiveTab('queue')">
         <svg class="dashboard-tab-icon" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/></svg>
         <span>队列</span>
-        @if (queueBadgeCount() > 0) { <b class="dashboard-tab-count">{{ queueBadgeCount() }}</b> }
+        @if (queueBadgeLabel()) {
+          <b class="dashboard-tab-count"
+            [attr.data-testid]="queueStorageReady() ? null : 'queue-badge-unknown'"
+            [attr.aria-label]="!queueStorageReady()
+              ? (queueBadgeCount() > 0 ? '本地队列待确认，已知至少 ' + queueBadgeCount() + ' 项' : '本地队列待确认')
+              : null">{{ queueBadgeLabel() }}</b>
+        }
       </button>
       <button type="button" data-tab="status" class="dashboard-tab"
         [attr.aria-current]="activeTab() === 'status' ? 'page' : null"
@@ -91,8 +97,8 @@
             <div class="status-line"><button class="status-link" (click)="setActiveTab('queue')">检查本地队列 →</button></div>
           }
           <div class="status-line">
-            <button class="status-link" (click)="setActiveTab('queue')">待同步 <strong>{{ pendingCount() + retryQueueItems().length }}</strong></button>
-            @if (pendingCount() > 0 || retryQueueItems().length > 0) {
+            <button class="status-link" (click)="setActiveTab('queue')">待同步 <strong>{{ queueStorageReady() ? totalPendingCount() : '待确认' }}</strong></button>
+            @if (queueStorageReady() && totalPendingCount() > 0) {
               <button class="queue-action-button" (click)="retryAll()" [disabled]="isProcessing() || isRetrying()">{{ manualSyncStage() ?? (isProcessing() || isRetrying() ? '正在提交更改…' : '立即同步') }}</button>
             }
           </div>
@@ -376,7 +382,7 @@
                   </div>
                 }
 
-                @if (!conflict.hasStoredDecision && !conflict.isOrphan && !conflict.mergeFailure && conflict.remoteTombstoneTaskIds.length === 0
+                @if (queueStorageReady() && !conflict.hasStoredDecision && !conflict.isOrphan && !conflict.mergeFailure && conflict.remoteTombstoneTaskIds.length === 0
                   && !canShowAlignedPendingSyncFooter(conflict)) {
                   <details class="conflict-utility" data-testid="conflict-project-choices">
                     <summary class="conflict-utility-summary">其他处理方式</summary>
@@ -544,7 +550,7 @@
             <svg class="conflict-empty-icon" aria-hidden="true" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
             <p class="conflict-empty-title">当前没有待处理冲突</p>
             <p class="conflict-empty-note">这不代表历史写入均已收到云端确认。</p>
-            @if (pendingCount() > 0) { <button type="button" class="conflict-empty-queue" (click)="setActiveTab('queue')">查看 {{ pendingCount() }} 项待同步</button> }
+            @if (queueStorageReady() && totalPendingCount() > 0) { <button type="button" class="conflict-empty-queue" (click)="setActiveTab('queue')">查看 {{ totalPendingCount() }} 项待同步</button> }
           </div>
         }
       }
@@ -555,11 +561,11 @@
         <div class="review-counts" data-testid="queue-counters">
           <div class="review-count">
             <span class="review-count-label">操作队列</span>
-            <strong class="review-count-value" data-testid="action-queue-count">{{ pendingCount() }}</strong>
+            <strong class="review-count-value" data-testid="action-queue-count">{{ actionQueueStorageReady() ? pendingCount() : '待确认' }}</strong>
           </div>
           <div class="review-count">
             <span class="review-count-label">重试队列</span>
-            <strong class="review-count-value" data-testid="retry-queue-count">{{ retryQueueItems().length }}</strong>
+            <strong class="review-count-value" data-testid="retry-queue-count">{{ retryQueueProjectionReady() ? retryQueueItems().length : '待确认' }}</strong>
           </div>
           <div class="review-count">
             <span class="review-count-label">同步状态记录</span>
@@ -570,6 +576,15 @@
           <p class="conflict-notice-copy" data-testid="queue-count-mismatch">
             状态记录与实际队列不一致；所有记录仍保留。
           </p>
+        }
+        @if (!queueStorageReady()) {
+          <section class="conflict-notice conflict-notice--warning" data-testid="queue-readiness-unknown" role="status">
+            <p class="conflict-notice-copy">本地队列待确认</p>
+            <button type="button" class="conflict-button conflict-button--secondary" data-testid="queue-readiness-recheck"
+              (click)="recheckQueueReadiness()" [disabled]="isQueueRechecking()">
+              {{ isQueueRechecking() ? '正在重新读取…' : '重新读取队列' }}
+            </button>
+          </section>
         }
         @if (legacyDeviceReviewVisible()) {
           <div class="legacy-device-row" data-testid="legacy-device-review-row">
@@ -609,7 +624,7 @@
               }
             </div>
           }
-          @if (pendingActions().length === 0 && retryQueueItems().length === 0) {
+          @if (queueStorageReady() && pendingActions().length === 0 && retryQueueItems().length === 0) {
             <p class="conflict-notice-copy">当前两个队列都没有条目。</p>
           }
         </details>
@@ -639,14 +654,14 @@
             <span class="conflict-notice-copy">{{ recoveryMessage.text }}</span>
           </p>
         }
-        @if (pendingCount() > 0 || retryQueueItems().length > 0) {
+        @if (queueStorageReady() && (pendingCount() > 0 || retryQueueItems().length > 0)) {
           <div class="queue-action-bar">
             <span class="conflict-project-name">操作 {{ pendingCount() }} · 重试 {{ retryQueueItems().length }}</span>
             <button data-testid="dashboard-retry-all" class="queue-action-button" (click)="retryAll()" [disabled]="isProcessing() || isRetrying() || checkingLocalStorage()">
               {{ manualSyncStage() ?? (isProcessing() || isRetrying() ? '正在提交更改…' : '立即同步') }}
             </button>
           </div>
-        } @else if (deadLetterCount() === 0 && retryQueueItems().length === 0 && legacyReviewCount() === 0) {
+        } @else if (queueStorageReady() && deadLetterCount() === 0 && retryQueueItems().length === 0 && legacyReviewCount() === 0) {
           <div class="conflict-empty" data-testid="queue-empty">
             <svg class="conflict-empty-icon" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/></svg>
             <p class="conflict-empty-title">当前没有待处理操作</p>
@@ -859,7 +874,15 @@
     </div>
     @if (activeTab() === 'conflicts' && conflictItems().length === 1) {
       @let conflict = conflictItems()[0];
-      @if (canConfirmAlignedResolution(conflict)) {
+      @if (!queueStorageReady()) {
+        <footer class="conflict-fixed-footer" data-testid="conflict-queue-unknown-summary">
+          <div class="conflict-selection-summary" aria-live="polite">本地队列待确认</div>
+          <button type="button" data-testid="conflict-queue-recheck" (click)="recheckQueueReadiness()" [disabled]="isQueueRechecking()"
+            class="conflict-button conflict-button--primary conflict-project-action">
+            {{ isQueueRechecking() ? '正在重新读取…' : '重新读取队列' }}
+          </button>
+        </footer>
+      } @else if (canConfirmAlignedResolution(conflict)) {
         <footer class="conflict-fixed-footer" data-testid="conflict-aligned-summary">
           <div class="conflict-selection-summary" aria-live="polite">本地与云端内容一致</div>
           <button type="button" data-testid="conflict-confirm-aligned" (click)="confirmAlignedResolution(conflict)" [disabled]="conflict.isResolving" class="conflict-apply">{{ conflict.isResolving ? '正在确认一致…' : '确认一致并归档' }}</button>

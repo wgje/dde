@@ -767,7 +767,7 @@ export function registerTaskSyncOperationsRpcUpsertSpecs(
     expect(mockTaskStore.setTask).not.toHaveBeenCalled();
   });
 
-  it('pushTask fresh read 失败时保持冲突且不吸收远端时间戳', async () => {
+  it('pushTask fresh read 失败时延期重试且不吸收远端时间戳', async () => {
     const { service, createSyncRpcResult, mockClient, mockSyncRpcClient, mockTaskStore } = getContext();
     const task = createTask({
       id: 'task-stale-read-failure',
@@ -799,8 +799,8 @@ export function registerTaskSyncOperationsRpcUpsertSpecs(
       'task_text_update',
       'op-stale-read-failure',
     )).rejects.toMatchObject({
-      isPermanentFailure: true,
-      originalError: expect.objectContaining({ code: 'TASK_REMOTE_NEWER' }),
+      name: 'RetryDeferredError',
+      isRetryDeferred: true,
     });
     expect(mockTaskStore.setTask).not.toHaveBeenCalled();
   });
@@ -808,7 +808,7 @@ export function registerTaskSyncOperationsRpcUpsertSpecs(
   it.each([
     ['owner switches', (call: number) => ({ userId: call >= 3 ? 'user-2' : 'user-1', token: 'token-a' })],
     ['same owner reauthenticates', (call: number) => ({ userId: 'user-1', token: call >= 3 ? 'token-b' : 'token-a' })],
-  ])('pushTask fresh read 期间 %s 时保留冲突', async (_name, sessionForCall) => {
+  ])('pushTask fresh read 期间 %s 时延期重试', async (_name, sessionForCall) => {
     const { service, createSyncRpcResult, mockClient, mockSyncRpcClient, mockTaskStore } = getContext();
     const remoteUpdatedAt = '2026-12-17T16:55:07.906512+00:00';
     const task = createTask({
@@ -856,8 +856,8 @@ export function registerTaskSyncOperationsRpcUpsertSpecs(
       'task_text_update',
       'op-stale-session',
     )).rejects.toMatchObject({
-      isPermanentFailure: true,
-      originalError: expect.objectContaining({ code: 'TASK_REMOTE_NEWER' }),
+      name: 'RetryDeferredError',
+      isRetryDeferred: true,
     });
     expect(mockTaskStore.setTask).not.toHaveBeenCalled();
   });
@@ -1498,7 +1498,7 @@ export function registerTaskSyncOperationsRpcUpsertSpecs(
       { data: createRemoteTaskWriteRow(task, 'project-1', remoteUpdatedAt, rowOverride), error: null },
     ]);
 
-    await expect(service.pushTask(
+    const operationPromise = service.pushTask(
       task,
       'project-1',
       true,
@@ -1507,10 +1507,18 @@ export function registerTaskSyncOperationsRpcUpsertSpecs(
       false,
       'task_text_update',
       'op-stale-mismatch',
-    )).rejects.toMatchObject({
-      isPermanentFailure: true,
-      originalError: expect.objectContaining({ code: 'TASK_REMOTE_NEWER' }),
-    });
+    );
+    if (_name === 'metadata mismatch' || _name === 'tombstone mismatch') {
+      await expect(operationPromise).rejects.toMatchObject({
+        isPermanentFailure: true,
+        originalError: expect.objectContaining({ code: 'TASK_REMOTE_NEWER' }),
+      });
+    } else {
+      await expect(operationPromise).rejects.toMatchObject({
+        name: 'RetryDeferredError',
+        isRetryDeferred: true,
+      });
+    }
     expect(mockTaskStore.setTask).not.toHaveBeenCalled();
   });
 

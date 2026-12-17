@@ -27,6 +27,7 @@ import {
   projectActionQueueDeadLetterCounts,
 } from '../../../services/action-queue-dead-letter-counts.helpers';
 import type { LegacyRetryReviewProjection } from '../../core/services/sync/retry-queue-legacy-review-projection';
+import { SyncQueueStatusProjectionService } from './sync-queue-status-projection.service';
 
 /**
  * 同步状态组件
@@ -143,6 +144,7 @@ export class SyncStatusComponent {
   private readonly projectState = inject(ProjectStateService);
   private syncCoordinator = inject(SyncCoordinatorService);
   private retryQueue = inject(RetryQueueService);
+  private readonly retryQueueProjection = inject(SyncQueueStatusProjectionService);
   private readonly injector = inject(Injector);
   private toastService = inject(ToastService);
   private readonly logger = inject(LoggerService);
@@ -188,26 +190,37 @@ export class SyncStatusComponent {
   readonly actionQueuePendingCount = computed(() =>
     this.actionQueue.pendingActions().filter(action => this.isUserVisiblePendingAction(action)).length
   );
-  readonly retryQueuePendingCount = computed(() => this.syncStateService.syncState().pendingCount);
+  readonly retryQueuePendingCount = computed(() => {
+    const projection = this.retryQueueProjection.projection();
+    if (projection.ownerScoped) {
+      return projection.ready ? projection.items.length : 0;
+    }
+    return this.syncStateService.syncState().pendingCount;
+  });
+  readonly hasRetryQueueBacklog = computed(() => this.retryQueuePendingCount() > 0);
+  readonly pendingSyncTotal = computed(() => this.pendingCount() + this.retryQueuePendingCount());
   /**
-   * 是否处于后台重试态。
-   *
-   * 触发条件：
-   * 1. 用户不可见的待同步 (actionQueuePendingCount === 0) + RetryQueue 有积压
-   * 2. 或：`backgroundSyncNotice` 非空（partial-handoff 已交接 RetryQueue）
-   *
-   * 第二条覆盖"RetryQueue 排空但终态项导致 notice 未清"的兜底显示，
-   * 避免 partial-handoff notice 仍然显示但状态点错误地变绿。
+   * 后台交接通道而非单纯积压：worker 空闲时仅保留队列项不能伪装成正在同步。
+   * partial-handoff notice 仍使用 quiet 背景通道，避免旧终态 notice 被误显示为绿。
    */
   readonly isBackgroundRetrying = computed(() =>
     this.actionQueuePendingCount() === 0 &&
-    (this.retryQueuePendingCount() > 0 || this.backgroundSyncNotice() !== null)
+    this.backgroundSyncNotice() !== null &&
+    (this.isSyncing() || this.isLoadingRemote() || this.isProcessing()
+      || this.isResyncing() || this.isRetrying())
+  );
+  private readonly isQuietPendingQueueState = computed(() =>
+    this.actionQueuePendingCount() === 0 &&
+    (this.isBackgroundRetrying() || this.hasRetryQueueBacklog() || this.backgroundSyncNotice() !== null)
   );
   private readonly ownerStorageRevision = signal(0);
   readonly isQueueStorageReady = computed(() => {
-    this.authService.currentUserId();
+    const ownerUserId = this.authService.currentUserId();
     this.ownerStorageRevision();
-    return this.actionQueue.getCurrentOwnerStorageLoadState() === 'loaded';
+    if (this.actionQueue.getCurrentOwnerStorageLoadState() !== 'loaded') {
+      return false;
+    }
+    return ownerUserId === null || this.retryQueueProjection.projection().ready;
   });
   readonly queueStorageUnknownText = '本地同步队列尚未确认，请保留站点数据';
   readonly pendingCount = signal(0);
@@ -374,7 +387,7 @@ export class SyncStatusComponent {
     ) {
       return 'bg-red-500';
     }
-    if (!this.isQueueStorageReady() || this.isBackgroundRetrying()) return 'bg-stone-400';
+    if (!this.isQueueStorageReady() || this.isQuietPendingQueueState()) return 'bg-stone-400';
     if (!this.isOnline() || this.offlineMode() || this.pendingCount() > 0 || !this.isLoggedIn() || this.isCloudSyncPaused() || this.sessionExpired()) return 'bg-amber-500';
     return 'bg-green-500';
   });
@@ -491,12 +504,15 @@ export class SyncStatusComponent {
       return this.visibleSyncError() ?? '同步错误';
     }
     if (this.isBackgroundRetrying()) {
-      // 弱网长重试期间展示积压数：用户能看到数字收敛，而不是无限期的"后台同步中"
+      // partial-handoff 已交给 RetryQueue；只有在真实处理中才由 isSyncing() 展示“同步中”。
       const backlog = this.retryQueuePendingCount();
       return backlog > 0 ? `后台同步中（${backlog} 项待重试）...` : '后台同步中...';
     }
     if (this.conflictCount() > 0) {
       return `${this.conflictCount()} 个冲突待处理`;
+    }
+    if (this.hasRetryQueueBacklog()) {
+      return `${this.pendingSyncTotal()} 项待同步`;
     }
     if (this.pendingCount() > 0) {
       return `${this.pendingCount()} 个操作待同步`;
@@ -510,6 +526,9 @@ export class SyncStatusComponent {
     }
     if (!this.isLoggedIn()) {
       return '数据保存在本地 - 登录后可同步到云端';
+    }
+    if (this.backgroundSyncNotice() !== null) {
+      return '后台同步待确认...';
     }
     if (!this.isQueueStorageReady()) return this.queueStorageUnknownText;
     return '数据已保存到云端';
@@ -530,13 +549,14 @@ export class SyncStatusComponent {
     if (this.visibleSyncError()) return '同步错误';
     if (!this.isQueueStorageReady()) return '本地队列待确认';
     if (this.isBackgroundRetrying()) return '后台同步中';
-    if (this.pendingCount() > 0) return `${this.pendingCount()} 项待同步`;
+    if (this.pendingSyncTotal() > 0) return `${this.pendingSyncTotal()} 项待同步`;
     if (!this.isOnline()) return '离线，本地可用';
     if (this.isUpgradeRequired()) return '需要更新应用';
     if (this.sessionExpired()) return '登录已过期';
     if (this.isCloudSyncPaused()) return '云同步暂停';
     if (this.offlineMode()) return '连接中断，本地可用';
     if (!this.isLoggedIn()) return '数据保存在本地';
+    if (this.backgroundSyncNotice() !== null) return '后台同步待确认';
     return '已保存到云端';
   });
 

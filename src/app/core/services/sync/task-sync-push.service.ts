@@ -311,7 +311,13 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
       return { outcome: 'stale' };
     }
 
-    if (this.isStaleTaskPayloadRejection(result)) {
+    if (this.isUnsupportedAttachmentStaleTaskPayload(result, fence.writeIntent)) {
+      this.recordTaskRpcWriteAudit(request);
+      if (!fence.isCurrent()) return { outcome: 'stale' };
+      return { outcome: 'deferred', reason: 'remote-outcome-unknown' };
+    }
+
+    if (this.isStaleTaskPayloadRejection(result, fence.writeIntent)) {
       if (receipt === 'invalid') {
         this.recordTaskRpcWriteAudit(request);
         return { outcome: 'deferred', reason: 'remote-outcome-unknown' };
