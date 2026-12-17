@@ -224,6 +224,186 @@ describe('SyncStateService', () => {
       service.setConflict(c);
       expect(service.syncState().conflictData?.pendingTaskDeleteIds).toEqual(['a', 'b']);
     });
+
+    it('clears only the exact captured conflict sync error without touching sync cursors or notices', () => {
+      const captured: ConflictData = {
+        ...conflict,
+        conflictedAt: '2026-12-17T01:00:00.000Z',
+      };
+      service.setConflict(captured);
+      service.setBackgroundSyncNotice('后台同步中');
+      service.setCloudSyncPausedReason('refresh-failed');
+      service.setSyncError('检测到版本冲突');
+      const listener = vi.fn();
+      service.registerSyncErrorListener(listener);
+      service.clearConflict();
+
+      expect(service.clearCapturedConflictSyncError({
+        projectId: captured.projectId,
+        conflictedAt: captured.conflictedAt,
+      })).toBe(true);
+
+      expect(service.syncState().syncError).toBeNull();
+      expect(service.syncState().lastSyncTime).toBeNull();
+      expect(service.syncState().backgroundSyncNotice).toBe('后台同步中');
+      expect(service.syncState().cloudSyncPausedReason).toBe('refresh-failed');
+      expect(listener).toHaveBeenCalledExactlyOnceWith(null);
+    });
+
+    it('does not clear unrelated network or authentication errors for the active conflict', () => {
+      const captured: ConflictData = { ...conflict, conflictedAt: '2026-12-17T01:00:00.000Z' };
+      service.setConflict(captured);
+      service.setSyncError('登录已过期，请重新登录');
+
+      expect(service.clearCapturedConflictSyncError({
+        projectId: captured.projectId,
+        conflictedAt: captured.conflictedAt,
+      })).toBe(false);
+      expect(service.syncState().syncError).toBe('登录已过期，请重新登录');
+    });
+
+    it('does not clear a captured conflict error for a different conflict round', () => {
+      const captured: ConflictData = { ...conflict, conflictedAt: '2026-12-17T01:00:00.000Z' };
+      service.setConflict(captured);
+      service.setSyncError('检测到版本冲突，请刷新后重试');
+
+      expect(service.clearCapturedConflictSyncError({
+        projectId: captured.projectId,
+        conflictedAt: '2026-12-17T02:00:00.000Z',
+      })).toBe(false);
+      expect(service.syncState().syncError).toBe('检测到版本冲突，请刷新后重试');
+    });
+
+    it('does not retain a conflict error binding after a later network error replaces it', () => {
+      const captured: ConflictData = { ...conflict, conflictedAt: '2026-12-17T01:00:00.000Z' };
+      service.setConflict(captured);
+      service.setSyncError('检测到版本冲突');
+      service.setSyncError('Failed to fetch');
+
+      expect(service.clearCapturedConflictSyncError({
+        projectId: captured.projectId,
+        conflictedAt: captured.conflictedAt,
+      })).toBe(false);
+      expect(service.syncState().syncError).toBe('Failed to fetch');
+    });
+
+    it('does not clear a captured conflict error while durable queues are not idle', () => {
+      const captured: ConflictData = { ...conflict, conflictedAt: '2026-12-17T01:00:00.000Z' };
+      service.registerIdleChecker(() => false);
+      service.setConflict(captured);
+      service.setSyncError('检测到版本冲突');
+      service.clearConflict();
+
+      expect(service.clearCapturedConflictSyncError({
+        projectId: captured.projectId,
+        conflictedAt: captured.conflictedAt,
+      })).toBe(false);
+      expect(service.syncState().syncError).toBe('检测到版本冲突');
+      expect(service.syncState().lastSyncTime).toBeNull();
+    });
+
+    it('does not clear an error-first pending binding before its matching conflict is published', () => {
+      service.setSyncError('检测到版本冲突', { conflictProjectId: conflict.projectId });
+
+      expect(service.clearCapturedConflictSyncError({ projectId: conflict.projectId })).toBe(false);
+      expect(service.syncState().syncError).toBe('检测到版本冲突');
+    });
+
+    it('binds an error-first explicit project scope when the matching conflict becomes active', () => {
+      const captured: ConflictData = { ...conflict, conflictedAt: '2026-12-17T03:00:00.000Z' };
+      service.setSyncError('检测到版本冲突', { conflictProjectId: captured.projectId });
+
+      expect(service.syncState().hasConflict).toBe(false);
+      expect(service.syncState().syncError).toBe('检测到版本冲突');
+
+      service.setConflict(captured);
+      service.clearConflict();
+
+      expect(service.clearCapturedConflictSyncError({
+        projectId: captured.projectId,
+        conflictedAt: captured.conflictedAt,
+      })).toBe(true);
+      expect(service.syncState().syncError).toBeNull();
+    });
+
+    it('does not bind an error-first project scope to a different published conflict', () => {
+      const first: ConflictData = { ...conflict, projectId: 'p1', conflictedAt: '2026-12-17T03:00:00.000Z' };
+      const second: ConflictData = { ...conflict, projectId: 'p2', conflictedAt: '2026-12-17T04:00:00.000Z' };
+      service.setSyncError('检测到版本冲突', { conflictProjectId: first.projectId });
+      service.setConflict(second);
+      service.clearConflict();
+
+      expect(service.clearCapturedConflictSyncError({
+        projectId: first.projectId,
+        conflictedAt: first.conflictedAt,
+      })).toBe(false);
+      expect(service.clearCapturedConflictSyncError({
+        projectId: second.projectId,
+        conflictedAt: second.conflictedAt,
+      })).toBe(false);
+      expect(service.syncState().syncError).toBe('检测到版本冲突');
+    });
+
+    it('does not bind project A error scope while a different active conflict is open', () => {
+      const active: ConflictData = { ...conflict, projectId: 'p1', conflictedAt: '2026-12-17T03:00:00.000Z' };
+      const replacement: ConflictData = { ...conflict, projectId: 'p2', conflictedAt: '2026-12-17T04:00:00.000Z' };
+      service.setConflict(active);
+      service.setSyncError('检测到版本冲突', { conflictProjectId: replacement.projectId });
+      service.setConflict(replacement);
+      service.clearConflict();
+
+      expect(service.clearCapturedConflictSyncError({
+        projectId: replacement.projectId,
+        conflictedAt: replacement.conflictedAt,
+      })).toBe(false);
+      expect(service.syncState().syncError).toBe('检测到版本冲突');
+    });
+
+    it('drops an old active-conflict error binding when a replacement conflict is published', () => {
+      const active: ConflictData = { ...conflict, projectId: 'p1', conflictedAt: '2026-12-17T03:00:00.000Z' };
+      const replacement: ConflictData = { ...conflict, projectId: 'p2', conflictedAt: '2026-12-17T04:00:00.000Z' };
+      service.setConflict(active);
+      service.setSyncError('检测到版本冲突');
+      service.setConflict(replacement);
+      service.clearConflict();
+
+      expect(service.clearCapturedConflictSyncError({
+        projectId: active.projectId,
+        conflictedAt: active.conflictedAt,
+      })).toBe(false);
+      expect(service.clearCapturedConflictSyncError({
+        projectId: replacement.projectId,
+        conflictedAt: replacement.conflictedAt,
+      })).toBe(false);
+      expect(service.syncState().syncError).toBe('检测到版本冲突');
+    });
+
+    it('does not guess a conflict project when an error-first call has no explicit scope', () => {
+      const captured: ConflictData = { ...conflict, conflictedAt: '2026-12-17T03:00:00.000Z' };
+      service.setSyncError('检测到版本冲突');
+      service.setConflict(captured);
+      service.clearConflict();
+
+      expect(service.clearCapturedConflictSyncError({
+        projectId: captured.projectId,
+        conflictedAt: captured.conflictedAt,
+      })).toBe(false);
+      expect(service.syncState().syncError).toBe('检测到版本冲突');
+    });
+
+    it('drops an error-first pending binding when a later network error replaces it', () => {
+      const captured: ConflictData = { ...conflict, conflictedAt: '2026-12-17T03:00:00.000Z' };
+      service.setSyncError('检测到版本冲突', { conflictProjectId: captured.projectId });
+      service.setSyncError('Failed to fetch');
+      service.setConflict(captured);
+      service.clearConflict();
+
+      expect(service.clearCapturedConflictSyncError({
+        projectId: captured.projectId,
+        conflictedAt: captured.conflictedAt,
+      })).toBe(false);
+      expect(service.syncState().syncError).toBe('Failed to fetch');
+    });
   });
 
   describe('idleChecker 门禁（修复移动端"最后同步 刚刚 + N 待同步"矛盾）', () => {

@@ -1,6 +1,7 @@
 import type { EnqueueMutationResult } from './action-queue-enqueue-mutation.service';
 import type { DurableEnqueueMutationOutcome } from './action-queue-state.helpers';
 import type { EnqueueParams, QueuedAction } from './action-queue.types';
+import type { SyncWriterLeaseCapability } from './sync-writer-lease.service';
 
 type PersistQueueMutationForOwner = (
   ownerUserId: string,
@@ -12,6 +13,7 @@ export type PersistQueueMutationWithRetrySupersession = (
   mutateQueue: (queue: QueuedAction[]) => QueuedAction[],
   getCandidateActionIds: () => string[],
   persistWithoutSupersession: () => Promise<QueuedAction[] | null>,
+  writerLeaseCapability?: SyncWriterLeaseCapability,
 ) => Promise<QueuedAction[] | null>;
 
 export interface PersistActionQueueCurrentOwnerEnqueueMutationParams {
@@ -20,6 +22,7 @@ export interface PersistActionQueueCurrentOwnerEnqueueMutationParams {
   queuedAction: QueuedAction;
   persistQueueMutationForOwner: PersistQueueMutationForOwner;
   persistQueueMutationWithRetrySupersession?: PersistQueueMutationWithRetrySupersession;
+  writerLeaseCapability?: SyncWriterLeaseCapability;
   buildCurrentOwnerEnqueueMutation: (
     queue: QueuedAction[],
     action: EnqueueParams,
@@ -33,6 +36,7 @@ export async function persistActionQueueCurrentOwnerEnqueueMutation({
   queuedAction,
   persistQueueMutationForOwner,
   persistQueueMutationWithRetrySupersession,
+  writerLeaseCapability,
   buildCurrentOwnerEnqueueMutation,
 }: PersistActionQueueCurrentOwnerEnqueueMutationParams): Promise<DurableEnqueueMutationOutcome> {
   const mutationState: { value: EnqueueMutationResult | null } = { value: null };
@@ -49,12 +53,20 @@ export async function persistActionQueueCurrentOwnerEnqueueMutation({
   };
   const persistWithoutSupersession = () => persistQueueMutationForOwner(ownerUserId, mutateQueue);
   const persistedQueue = persistQueueMutationWithRetrySupersession
-    ? await persistQueueMutationWithRetrySupersession(
-      ownerUserId,
-      mutateQueue,
-      getCandidateActionIds,
-      persistWithoutSupersession,
-    )
+    ? writerLeaseCapability
+      ? await persistQueueMutationWithRetrySupersession(
+        ownerUserId,
+        mutateQueue,
+        getCandidateActionIds,
+        persistWithoutSupersession,
+        writerLeaseCapability,
+      )
+      : await persistQueueMutationWithRetrySupersession(
+        ownerUserId,
+        mutateQueue,
+        getCandidateActionIds,
+        persistWithoutSupersession,
+      )
     : await persistWithoutSupersession();
 
   return { persistedQueue, mutation: mutationState.value };

@@ -252,12 +252,29 @@ export class SyncCoordinatorConflictService {
     return saved && isCurrent?.() !== false;
   }
 
-  clearActiveConflict(): void {
+  async clearActiveConflict(): Promise<void> {
+    const activeConflict = this.syncStateService.syncState().conflictData;
     this.syncStateService.clearConflict();
-    // A resolved conflict is a recoverable sync error. Clear the red status
-    // only when both durable queues are idle; historical evidence remains in
-    // ConflictStorage and the diagnostics view.
-    this.syncStateService.markSyncRecoveredIfIdle?.(new Date().toISOString());
+    if (!activeConflict) return;
+    const getConflict = this.conflictStorage.getConflict;
+    if (typeof getConflict !== 'function') return;
+    let remaining: unknown;
+    try {
+      remaining = await getConflict.call(
+        this.conflictStorage,
+        activeConflict.projectId,
+        { requireCompleteRead: true },
+      );
+    } catch {
+      return;
+    }
+    if (remaining !== null) return;
+    const current = this.syncStateService.syncState();
+    if (current.hasConflict || current.conflictData) return;
+    this.syncStateService.clearCapturedConflictSyncError?.({
+      projectId: activeConflict.projectId,
+      ...(activeConflict.conflictedAt === undefined ? {} : { conflictedAt: activeConflict.conflictedAt }),
+    });
   }
 
   smartMerge(localProject: Project, remoteProject: Project, tombstoneIds: TaskTombstones) {

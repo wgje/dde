@@ -139,7 +139,10 @@ export function registerBatchSyncResilienceSpecs(
       expect.any(Number),
     );
     expect(callbacks.pushTask).toHaveBeenCalledTimes(1);
-    expect(mockSyncState.setSyncError).toHaveBeenCalledWith('检测到版本冲突，请刷新后重试');
+    expect(mockSyncState.setSyncError).toHaveBeenCalledWith(
+      '检测到版本冲突，请刷新后重试',
+      { conflictProjectId: project.id },
+    );
     expect(result.retryEnqueued).not.toContain(`task:${task.id}`);
     expect(mockConflictStorage.saveConflict).toHaveBeenCalledWith(expect.objectContaining({
       projectId: project.id,
@@ -374,7 +377,10 @@ export function registerBatchSyncResilienceSpecs(
       expect.any(Number),
     );
     expect(callbacks.pushConnection).toHaveBeenCalledTimes(1);
-    expect(mockSyncState.setSyncError).toHaveBeenCalledWith('检测到版本冲突，请刷新后重试');
+    expect(mockSyncState.setSyncError).toHaveBeenCalledWith(
+      '检测到版本冲突，请刷新后重试',
+      { conflictProjectId: project.id },
+    );
     expect(result.retryEnqueued).not.toContain(`connection:${connection.id}`);
     expect(mockConflictStorage.saveConflict).toHaveBeenCalledWith(expect.objectContaining({
       projectId: project.id,
@@ -448,7 +454,10 @@ export function registerBatchSyncResilienceSpecs(
       expect.any(Number),
     );
     expect(callbacks.pushConnection).toHaveBeenCalledTimes(1);
-    expect(mockSyncState.setSyncError).toHaveBeenCalledWith('检测到版本冲突，请刷新后重试');
+    expect(mockSyncState.setSyncError).toHaveBeenCalledWith(
+      '检测到版本冲突，请刷新后重试',
+      { conflictProjectId: project.id },
+    );
     expect(mockConflictStorage.saveConflict).toHaveBeenCalledWith(expect.objectContaining({
       projectId: project.id,
       ownerUserId: 'user-a',

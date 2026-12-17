@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import type { Task } from '../../../../models';
+import type { Project, Task } from '../../../../models';
+import type { SyncWriterLeaseCapability } from '../../../../services/sync-writer-lease.service';
 import type { RetryOperationHandler, RetryQueueItem } from './retry-queue.types';
 import { pushRetryQueueItem } from './retry-queue-item-dispatch.helpers';
 
@@ -64,6 +65,35 @@ describe('pushRetryQueueItem', () => {
       true,
       '2026-06-27T10:00:00.000Z',
       'op-1',
+    );
+  });
+
+  it('passes an explicit outer lease capability to project handoff only', async () => {
+    const handler = createHandler();
+    const project = { id: 'project-1', name: 'Retry project', description: '',
+      createdDate: '2026-12-17T00:00:00.000Z', tasks: [], connections: [] } as Project;
+    const item = {
+      ...createTaskItem(),
+      type: 'project',
+      operation: 'upsert',
+      data: project,
+      projectId: undefined,
+      operationId: 'op-project',
+    } as RetryQueueItem;
+    const capability = {
+      lockName: 'nanoflow-sync:test:user-1:__global__',
+      signal: new AbortController().signal,
+    } as SyncWriterLeaseCapability;
+
+    await expect(pushRetryQueueItem(handler, item, capability)).resolves.toBe(true);
+
+    expect(handler.pushProject).toHaveBeenCalledWith(
+      project,
+      'user-1',
+      undefined,
+      undefined,
+      'op-project',
+      capability,
     );
   });
 });

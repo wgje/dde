@@ -6,6 +6,7 @@ import type { BlackBoxEntry } from '../../../models/focus';
 import type { Project, Task, Connection } from '../../../models';
 import { nowISO } from '../../../utils/date';
 import type { ActionQueueService } from '../../../services/action-queue.service';
+import type { SyncWriterLeaseCapability } from '../../../services/sync-writer-lease.service';
 import type { BlackBoxSyncService } from '../../../services/black-box-sync.service';
 import type { EventBusService } from '../../../services/event-bus.service';
 import type { CategoryLogger } from '../../../services/logger.service';
@@ -168,8 +169,21 @@ export class SimpleSyncRuntimeController {
       reconcileLegacyTaskUpsertReview: input => this.reconcileLegacyTaskUpsertReview(input),
       deleteTask: (tid, pid, sourceUserId, fromRetryQueue, baseUpdatedAt, operationId) =>
         this.deps.deleteTask(tid, pid, sourceUserId, fromRetryQueue ?? true, baseUpdatedAt, operationId),
-      pushProject: (project, sourceUserId, taskIdsToDelete, taskDeleteBaseUpdatedAtMap, operationId) =>
-        this.handleProjectRetry(project, sourceUserId, taskIdsToDelete, taskDeleteBaseUpdatedAtMap, operationId),
+      pushProject: (
+        project,
+        sourceUserId,
+        taskIdsToDelete,
+        taskDeleteBaseUpdatedAtMap,
+        operationId,
+        writerLeaseCapability,
+      ) => this.handleProjectRetry(
+        project,
+        sourceUserId,
+        taskIdsToDelete,
+        taskDeleteBaseUpdatedAtMap,
+        operationId,
+        writerLeaseCapability,
+      ),
       pushConnection: (conn, pid, sourceUserId, operationId) =>
         this.deps.pushConnection(conn, pid, false, false, true, sourceUserId, operationId, true),
       pushBlackBoxEntry: (entry: BlackBoxEntry, sourceUserId?: string, operationId?: string) =>
@@ -324,6 +338,7 @@ export class SimpleSyncRuntimeController {
     taskIdsToDelete?: string[],
     taskDeleteBaseUpdatedAtMap?: TaskDeleteBaseUpdatedAtMap,
     operationId?: string,
+    writerLeaseCapability?: SyncWriterLeaseCapability,
   ): Promise<boolean> {
     const actionQueue = this.deps.getActionQueue();
     if (!actionQueue) {
@@ -380,7 +395,9 @@ export class SimpleSyncRuntimeController {
         taskIdsToDelete,
         taskDeleteBaseUpdatedAtMap,
       },
-    }, { deferProcessing: true });
+    }, writerLeaseCapability
+      ? { deferProcessing: true, writerLeaseCapability }
+      : { deferProcessing: true });
 
     if (!actionId) {
       this.deps.logger.warn('项目重试转交 ActionQueue 失败，保留在 RetryQueue 中等待后续回放', {

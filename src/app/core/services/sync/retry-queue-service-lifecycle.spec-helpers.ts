@@ -1,7 +1,13 @@
 import { expect, it, vi } from 'vitest';
 
-import type { Task } from '../../../../models';
-import type { RetryOperationHandler, RetryQueueItem, RetryQueueService } from './retry-queue.service';
+import type { Project, Task } from '../../../../models';
+import type { SyncWriterLeaseCapability } from '../../../../services/sync-writer-lease.service';
+import type {
+  RetryOperationHandler,
+  RetryQueueItem,
+  RetryQueueService,
+} from './retry-queue.service';
+import type { RetryQueueSliceRuntime } from './retry-queue.types';
 import { asTimeoutHandle } from './retry-queue-indexeddb.spec-helpers';
 import { TIMEOUT_CONFIG } from '../../../../config';
 
@@ -24,6 +30,7 @@ export interface RetryQueueServiceLifecycleSpecContext {
   syncWriterLeaseMock: {
     isFeatureEnabled: MockFn;
     requestLease: MockFn;
+    createNestedLeaseCapability: MockFn;
   };
   destroy(): void;
   setOnline(value: boolean): void;
@@ -69,6 +76,59 @@ export function registerRetryQueueServiceLifecycleSpecs(
       expect.stringMatching(SYNC_OPERATION_ID_PATTERN),
     );
     expect(releaseLeaseMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('replayQueueSliceItem 在项目 handoff 时创建并透传显式 lease capability', async () => {
+    const { service, handler, releaseLeaseMock, syncWriterLeaseMock } = getContext();
+    const leaseController = new AbortController();
+    const lease = {
+      tabId: 'tab-test',
+      lockName: 'nanoflow-sync:test:test-user:__global__',
+      mode: 'idb-lease' as const,
+      signal: leaseController.signal,
+      release: releaseLeaseMock,
+    };
+    const capability = {
+      lockName: lease.lockName,
+      signal: lease.signal,
+    } as SyncWriterLeaseCapability;
+    syncWriterLeaseMock.createNestedLeaseCapability.mockReturnValueOnce(capability);
+    const project = {
+      id: 'project-lease-capability', name: 'Lease capability project', description: '',
+      createdDate: '2026-12-17T00:00:00.000Z', tasks: [], connections: [],
+    } as Project;
+    const item = {
+      id: 'project-lease-capability-item',
+      type: 'project' as const,
+      operation: 'upsert' as const,
+      data: project,
+      sourceUserId: 'test-user',
+      operationId: 'project-lease-capability-operation',
+      retryCount: 0,
+      createdAt: 1,
+    } satisfies RetryQueueItem;
+    const runtime = {
+      operationHandler: handler,
+      leaseHandle: lease,
+    } as unknown as RetryQueueSliceRuntime;
+
+    const result = await (service as unknown as {
+      replayQueueSliceItem: (
+        runtime: RetryQueueSliceRuntime,
+        item: RetryQueueItem,
+      ) => Promise<{ success?: boolean } | 'break' | 'continue'>;
+    }).replayQueueSliceItem(runtime, item);
+
+    expect(result).toMatchObject({ success: true });
+    expect(syncWriterLeaseMock.createNestedLeaseCapability).toHaveBeenCalledWith(lease);
+    expect(handler.pushProject).toHaveBeenCalledWith(
+      project,
+      'test-user',
+      undefined,
+      undefined,
+      'project-lease-capability-operation',
+      capability,
+    );
   });
 
   it('processQueueSlice 在 sync writer lease 退化为 memory-only 时应延后且不重放云写', async () => {

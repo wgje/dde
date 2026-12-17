@@ -10,7 +10,8 @@ source_paths:
   - src/services/sync-coordinator*.ts
   - src/services/focus-conflict-*.ts
 ---
-
+Project deferred results are classified by their structured project error marker, so network and SDK readiness waits remain budget-neutral in the real queue classifier. When the same result already transferred a durable project payload to RetryQueue, ActionQueue settles that source action instead of retaining a duplicate replay. An SDK initialization rejection checks the session fence before writing sync state or telemetry.
+Project deferred results are classified by their structured project error marker, so network and SDK readiness waits remain budget-neutral in the real queue classifier. When the same result already transferred a durable project payload to RetryQueue, ActionQueue settles that source action instead of retaining a duplicate replay. An SDK initialization rejection checks the session fence before writing sync state or telemetry.
 # Sync and Offline Behavior
 
 NanoFlow is offline-first. The application should feel saved immediately after local user actions, then synchronize cloud state in the background.
@@ -367,6 +368,10 @@ Attachment upload export uses `snapshotPendingUploadsForExport` rather than the 
 
 ## Conflict decision settlement
 
+Settling an active conflict clears only the error captured for that project and conflict round, after a complete durable read confirms the active record is retired and both queues are idle. Clearing the conflict view does not advance the sync cursor or clear authentication, network, background notice or cloud-pause state. A replacement conflict or failed read keeps the error for inspection. Errors emitted before conflict capture must retain their originating project identity before they can bind to the subsequent captured conflict.
+
+RetryQueue to ActionQueue local persistence may share the outer writer lease only through an explicit capability bound to that exact live lease. Ordinary processing cannot borrow merely because the service instance already holds a matching owner/global lock. Stale, forged, foreign-owner and released capabilities fail closed; only the outer holder releases the cross-tab lock. Deferred handoff retains the original retry operation without consuming the retry budget.
+
 Conflict resolution persists both snapshots before applying a decision. A stale remote acknowledgement retires the old handoff without treating it as success; the next explicit choice loads a fresh remote baseline and uses a new decision identity. Existing structural write fences still defer the whole project write. Endpoint identity conflicts require an explicit local or remote choice. Conflict exports retain source fingerprints, field differences and retired handoff identity. Structured merge failures are session-scoped; retained snapshots survive reload, but the transient failure view does not.
 
 Conflict surfaces inherit the shared theme CSS variables and use the existing `data-color-mode` contract. They do not maintain an independent light/dark palette or font stack. Development previews cover dark content and both light/dark empty states.
@@ -419,7 +424,7 @@ New explicit recovery operations use a validated JSON representation before comp
 After sealing an archive, ActionQueueStorage reads back the digest-validated archive record and applies its observation-aware filter to both memory and the localStorage mirror. This removes every proven archived representation immediately, while retaining unmatched concurrent facts. Missing readback, changed source content or unrecorded evidence fails closed; a durable empty queue alone never authorizes replacing newer memory facts.
 
 Project-save background preflight awaits the deferred Supabase SDK client and rechecks the session generation before authentication or remote writes. Network-awareness deferral and configured-client initialization failure return an explicit deferred result; ActionQueue retains the original operation without consuming a failed attempt. Missing configuration and real write failures do not inherit this marker. Local text durability remains independent: draft protection happens synchronously, while snapshot/journal activation completes asynchronously before the task projection commits.
-\n+Project deferred results are classified by their structured project error marker, so network and SDK readiness waits remain budget-neutral in the real queue classifier. When the same result already transferred a durable project payload to RetryQueue, ActionQueue settles that source action instead of retaining a duplicate replay. An SDK initialization rejection checks the session fence before writing sync state or telemetry.
+
 
 Task conflict diagnostics normalize stored JSONB null and SQL NULL for parking/attention metadata before comparing an explicitly present payload field. Missing keys and snake-case-first alias precedence remain unchanged; non-null metadata changes remain differences. The guarded migration checks the exact helper preimage/postimage, private ACL, owner and search path. It changes no task rows, timestamps, receipts, tombstones or pending operations. The inverse rollback is guarded too; SQL regression uses synthetic fixtures and rolls back. A corrected empty field-difference list alone is not a sync acknowledgement.
 

@@ -1,4 +1,5 @@
 import type { BlackBoxEntry, Connection, Project, Task } from '../../../../models';
+import type { SyncWriterLeaseCapability } from '../../../../services/sync-writer-lease.service';
 import type {
   RetryOperationHandler,
   RetryQueueItem,
@@ -8,6 +9,7 @@ import type {
 export function pushRetryQueueItem(
   operationHandler: RetryOperationHandler,
   item: RetryQueueItem,
+  writerLeaseCapability?: SyncWriterLeaseCapability | null,
 ): Promise<boolean> {
   if (item.type === 'task') {
     return item.operation === 'upsert'
@@ -16,13 +18,22 @@ export function pushRetryQueueItem(
   }
 
   if (item.type === 'project') {
-    return operationHandler.pushProject(
-      item.data as Project,
-      item.sourceUserId,
-      item.taskIdsToDelete,
-      item.taskDeleteBaseUpdatedAtMap,
-      item.operationId,
-    );
+    return writerLeaseCapability
+      ? operationHandler.pushProject(
+        item.data as Project,
+        item.sourceUserId,
+        item.taskIdsToDelete,
+        item.taskDeleteBaseUpdatedAtMap,
+        item.operationId,
+        writerLeaseCapability,
+      )
+      : operationHandler.pushProject(
+        item.data as Project,
+        item.sourceUserId,
+        item.taskIdsToDelete,
+        item.taskDeleteBaseUpdatedAtMap,
+        item.operationId,
+      );
   }
 
   if (item.type === 'connection') {

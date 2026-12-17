@@ -1,6 +1,10 @@
 import { Injectable, inject } from '@angular/core';
 import { LoggerService } from './logger.service';
-import { SyncWriterLeaseService, type LeaseHandle } from './sync-writer-lease.service';
+import {
+  SyncWriterLeaseService,
+  type LeaseHandle,
+  type SyncWriterLeaseCapability,
+} from './sync-writer-lease.service';
 
 const SYNC_WRITER_LEASE_PROJECT_SCOPE = '__global__';
 const SYNC_WRITER_LEASE_WAIT_MS = 5_000;
@@ -20,17 +24,22 @@ export class ActionQueueSyncWriterLeaseService {
     }
   }
 
-  async acquire(userId: string): Promise<ActionQueueSyncWriterLeaseHandle | null> {
+  async acquire(
+    userId: string,
+    writerLeaseCapability?: SyncWriterLeaseCapability,
+  ): Promise<ActionQueueSyncWriterLeaseHandle | null> {
     if (!this.syncWriterLease) {
       return null;
     }
 
-    const borrowed = this.syncWriterLease.borrowHeldLease?.({
-      userId,
-      projectId: SYNC_WRITER_LEASE_PROJECT_SCOPE,
-    });
-    if (borrowed) {
-      return borrowed;
+    if (writerLeaseCapability) {
+      // An explicit nested handoff may share the exact outer lease. A capability
+      // that no longer matches the live handle fails closed and must not mint a
+      // fresh lease while the outer operation is still running.
+      return this.syncWriterLease.borrowHeldLease?.({
+        userId,
+        projectId: SYNC_WRITER_LEASE_PROJECT_SCOPE,
+      }, writerLeaseCapability) ?? null;
     }
 
     const controller = new AbortController();

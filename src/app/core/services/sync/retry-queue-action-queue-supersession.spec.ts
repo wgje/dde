@@ -31,6 +31,7 @@ import {
   registerEmptyRetrySelectionSupersessionSpecs,
 } from './retry-queue-operation-id-replay.spec-helpers';
 import type { RetryQueueItem } from './retry-queue.types';
+import type { SyncWriterLeaseCapability } from '../../../../services/sync-writer-lease.service';
 import { createTask } from './retry-queue-test-data.spec-helpers';
 import { createRetryQueueServiceSpecHarness, type RetryQueueServiceSpecHarness } from './retry-queue-service.spec-fixture';
 
@@ -1266,6 +1267,97 @@ describe('ActionQueue cross-queue supersession orchestration', () => {
     }
   });
 
+  it('validates an explicit writer lease capability before any active ActionQueue lease', async () => {
+    const activeLease = createSupersessionLease();
+    const capabilityLease = createSupersessionLease();
+    const capability = {
+      lockName: capabilityLease.lockName,
+      signal: capabilityLease.signal,
+    } as SyncWriterLeaseCapability;
+    const acquireWriterLease = vi.fn(async (_ownerUserId: string, supplied?: SyncWriterLeaseCapability) =>
+      supplied === capability ? capabilityLease : null);
+    const borrowActiveWriterLease = vi.fn(() => activeLease);
+    const queued = action();
+    delete queued.retryQueueSupersessions;
+    let storedQueue: QueuedAction[] = [];
+    const controller = new ActionQueueRetrySupersessionController({ ...currentSupersessionIdentity,
+      isRetrySupersessionSupported: () => false,
+      getCurrentOwnerUserId: () => OWNER,
+      getQueueGeneration: () => 8,
+      isQueueContextCurrent: () => true,
+      isOwnerStorageLoaded: () => true,
+      acquireWriterLease,
+      borrowActiveWriterLease,
+      restoreQueueSnapshot: vi.fn(async () => ({
+        recordFound: true,
+        actions: storedQueue,
+        savedAt: 'now',
+      })),
+      persistQueueMutationStrictlyForOwner: vi.fn<
+        ActionQueueRetrySupersessionControllerOptions['persistQueueMutationStrictlyForOwner']
+      >(async (_owner, updater) => {
+        storedQueue = updater(storedQueue);
+        return { status: 'committed', queue: storedQueue };
+      }),
+      inspectRetryTargets: () => ({ status: 'ready', retryItems: [] }),
+      reserveRetrySupersession: vi.fn(async () => true),
+      settleRetrySupersessions: vi.fn(async () => true),
+      applyPersistedCurrentOwnerQueue: vi.fn(),
+      warn: vi.fn(),
+    });
+
+    await expect(controller.persistMutation({
+      ownerUserId: OWNER,
+      writerLeaseCapability: capability,
+      mutateQueue: queue => [...queue.filter(current => current.id !== queued.id), queued],
+      getCandidateActionIds: () => [queued.id],
+      persistWithoutSupersession: vi.fn(),
+    })).resolves.toEqual([queued]);
+
+    expect(acquireWriterLease).toHaveBeenCalledWith(OWNER, capability);
+    expect(borrowActiveWriterLease).not.toHaveBeenCalled();
+    expect(activeLease.release).not.toHaveBeenCalled();
+    expect(capabilityLease.release).toHaveBeenCalledOnce();
+  });
+
+  it('fails an explicit forged writer lease capability closed without using an active ActionQueue lease', async () => {
+    const activeLease = createSupersessionLease();
+    const acquireWriterLease = vi.fn(async () => null);
+    const borrowActiveWriterLease = vi.fn(() => activeLease);
+    const capability = {
+      lockName: activeLease.lockName,
+      signal: activeLease.signal,
+    } as SyncWriterLeaseCapability;
+    const controller = new ActionQueueRetrySupersessionController({ ...currentSupersessionIdentity,
+      isRetrySupersessionSupported: () => false,
+      getCurrentOwnerUserId: () => OWNER,
+      getQueueGeneration: () => 9,
+      isQueueContextCurrent: () => true,
+      isOwnerStorageLoaded: () => true,
+      acquireWriterLease,
+      borrowActiveWriterLease,
+      restoreQueueSnapshot: vi.fn(async () => ({ recordFound: true, actions: [], savedAt: 'now' })),
+      persistQueueMutationStrictlyForOwner: vi.fn(),
+      inspectRetryTargets: () => ({ status: 'ready', retryItems: [] }),
+      reserveRetrySupersession: vi.fn(),
+      settleRetrySupersessions: vi.fn(),
+      applyPersistedCurrentOwnerQueue: vi.fn(),
+      warn: vi.fn(),
+    });
+
+    await expect(controller.persistMutation({
+      ownerUserId: OWNER,
+      writerLeaseCapability: capability,
+      mutateQueue: queue => queue,
+      getCandidateActionIds: () => [],
+      persistWithoutSupersession: vi.fn(),
+    })).resolves.toBeNull();
+
+    expect(acquireWriterLease).toHaveBeenCalledWith(OWNER, capability);
+    expect(borrowActiveWriterLease).not.toHaveBeenCalled();
+    expect(activeLease.release).not.toHaveBeenCalled();
+  });
+
   it('borrows the active RetryQueue writer lease for a nested project enqueue without self-reserving the source', async () => {
     vi.stubGlobal('indexedDB', new IDBFactory());
     resetActionQueueServiceMocks();
@@ -1278,6 +1370,10 @@ describe('ActionQueue cross-queue supersession orchestration', () => {
     const previousSettle = retryQueueRecord['settleActionQueueSupersessions'];
     const previousBorrow = leaseRecord['borrowHeldLease'];
     const outer = createSupersessionLease();
+    const writerLeaseCapability = {
+      lockName: outer.lockName,
+      signal: outer.signal,
+    } as SyncWriterLeaseCapability;
     const borrowed = { ...outer, release: vi.fn(async () => undefined) };
     const inspect = vi.fn(() => ({ status: 'ready' as const, retryItems: [] }));
     const reserve = vi.fn(async () => true);
@@ -1309,11 +1405,14 @@ describe('ActionQueue cross-queue supersession orchestration', () => {
         operationId: '10000000-0000-4000-8000-000000000098',
         type: 'update', entityType: 'project', entityId: project.id,
         payload: { project, sourceUserId: OWNER },
-      }, { deferProcessing: true });
+      }, { deferProcessing: true, writerLeaseCapability });
 
       expect(actionId).toBeTruthy();
       expect(service.pendingActions()).toHaveLength(1);
-      expect(borrowHeldLease).toHaveBeenCalledWith({ userId: OWNER, projectId: '__global__' });
+      expect(borrowHeldLease).toHaveBeenCalledWith(
+        { userId: OWNER, projectId: '__global__' },
+        writerLeaseCapability,
+      );
       expect(mockSyncWriterLeaseService.requestLease).not.toHaveBeenCalled();
       expect(inspect).toHaveBeenCalledWith(expect.objectContaining({
         entityType: 'project', entityId: project.id, operationId: '10000000-0000-4000-8000-000000000098',

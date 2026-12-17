@@ -83,6 +83,21 @@ export interface ConflictData {
   operationConflicts?: OperationConflictRecord[];
 }
 
+export interface CapturedConflictSyncErrorIdentity {
+  projectId: string;
+  conflictedAt?: string;
+}
+
+export interface CapturedConflictSyncErrorScope {
+  conflictProjectId?: string;
+}
+
+const CAPTURED_CONFLICT_SYNC_ERRORS = new Set([
+  '检测到版本冲突',
+  '检测到版本冲突，请刷新后重试',
+  '部分同步失败，且存在版本冲突，请刷新后重试',
+]);
+
 /**
  * 同步状态管理服务
  * 
@@ -96,6 +111,7 @@ export class SyncStateService {
   private syncErrorListener: ((syncError: string | null) => void) | null = null;
   private pendingRecoverableSyncError: string | null = null;
   private recoverableSyncErrorTimer: ReturnType<typeof setTimeout> | null = null;
+  private capturedConflictSyncError: (CapturedConflictSyncErrorIdentity & { error: string }) | null = null;
   
   /** 同步状态 Signal（内部可写，外部只读）*/
   private readonly _syncState = signal<SyncState>({
@@ -137,6 +153,10 @@ export class SyncStateService {
   update(partial: Partial<SyncState>): void {
     const previousState = this._syncState();
     const nextState = { ...previousState, ...partial };
+    if (partial.syncError === null
+      || (partial.syncError !== undefined && partial.syncError !== this.capturedConflictSyncError?.error)) {
+      this.capturedConflictSyncError = null;
+    }
     this._syncState.set(nextState);
 
     if (!previousState.sessionExpired && nextState.sessionExpired) {
@@ -262,11 +282,88 @@ export class SyncStateService {
   }
   
   /**
-   * 设置同步错误
+   * 设置同步错误。
+   *
+   * 冲突错误可能先于 active conflict 发布；调用方必须显式提供项目 scope，
+   * 才能由后续匹配的 setConflict 补全冲突轮次。缺失 scope 时 fail-closed，
+   * 不根据错误文案猜测任意项目。
    */
-  setSyncError(syncError: string | null): void {
+  setSyncError(
+    syncError: string | null,
+    conflictScope?: CapturedConflictSyncErrorScope,
+  ): void {
     this.clearPendingRecoverableSyncError();
+    this.bindCapturedConflictSyncError(syncError, conflictScope);
     this.writeSyncError(syncError);
+  }
+
+  private bindCapturedConflictSyncError(
+    syncError: string | null,
+    conflictScope?: CapturedConflictSyncErrorScope,
+  ): void {
+    this.capturedConflictSyncError = null;
+    if (!syncError || !CAPTURED_CONFLICT_SYNC_ERRORS.has(syncError)) {
+      return;
+    }
+
+    const state = this.syncState();
+    const hasExplicitScope = conflictScope !== undefined
+      && Object.prototype.hasOwnProperty.call(conflictScope, 'conflictProjectId');
+    const scopedProjectId = hasExplicitScope
+      ? this.normalizeConflictProjectId(conflictScope.conflictProjectId)
+      : undefined;
+    const activeConflict = state.hasConflict ? state.conflictData : null;
+
+    if (state.hasConflict) {
+      if (!activeConflict) return;
+      const activeProjectId = this.normalizeConflictProjectId(activeConflict.projectId);
+      if (!activeProjectId || (hasExplicitScope && scopedProjectId !== activeProjectId)) return;
+      this.capturedConflictSyncError = {
+        error: syncError,
+        projectId: activeProjectId,
+        ...this.conflictEpochFields(activeConflict.conflictedAt),
+      };
+      return;
+    }
+
+    if (state.conflictData || !hasExplicitScope || !scopedProjectId) return;
+    this.capturedConflictSyncError = {
+      error: syncError,
+      projectId: scopedProjectId,
+    };
+  }
+
+  private normalizeConflictProjectId(projectId: string | undefined): string | null {
+    return typeof projectId === 'string' && projectId.trim().length > 0 ? projectId : null;
+  }
+
+  private conflictEpochFields(conflictedAt: string | undefined): { conflictedAt?: string } {
+    return typeof conflictedAt === 'string' && conflictedAt.trim().length > 0
+      ? { conflictedAt }
+      : {};
+  }
+
+  /**
+   * Close only the sync error captured for this exact conflict after its
+   * durable state has been settled. This deliberately does not advance the
+   * sync cursor or clear background/auth/network status channels.
+   */
+  clearCapturedConflictSyncError(identity: CapturedConflictSyncErrorIdentity): boolean {
+    const binding = this.capturedConflictSyncError;
+    const state = this.syncState();
+    if (!binding
+      || state.hasConflict
+      || state.conflictData
+      || state.syncError !== binding.error
+      || !this.isSyncStateIdle()
+      || !binding.conflictedAt
+      || identity.projectId !== binding.projectId
+      || identity.conflictedAt !== binding.conflictedAt) {
+      return false;
+    }
+    this.capturedConflictSyncError = null;
+    this.writeSyncError(null);
+    return true;
   }
 
   /**
@@ -347,9 +444,39 @@ export class SyncStateService {
   }
   
   /**
-   * 设置冲突状态
+   * 设置冲突状态。
+   *
+   * error-first 的 pending 绑定只允许补全到同项目、同一冲突轮次的新冲突。
+   * 已有 active conflict 时，只有同一身份的幂等重发可以保留原绑定；任何
+   * 替换冲突都必须丢弃旧绑定，避免把旧错误清到新冲突或新项目上。
    */
   setConflict(conflictData: ConflictData): void {
+    const state = this.syncState();
+    const pending = this.capturedConflictSyncError;
+    const nextProjectId = this.normalizeConflictProjectId(conflictData.projectId);
+    const nextEpoch = this.conflictEpochFields(conflictData.conflictedAt).conflictedAt;
+    const previousActive = state.hasConflict ? state.conflictData : null;
+    let keepPending = false;
+
+    if (pending && nextProjectId && state.syncError === pending.error) {
+      if (state.hasConflict) {
+        const sameActiveIdentity = !!previousActive
+          && this.normalizeConflictProjectId(previousActive.projectId) === nextProjectId
+          && this.conflictEpochFields(previousActive.conflictedAt).conflictedAt === nextEpoch;
+        const pendingMatchesActive = pending.projectId === nextProjectId
+          && pending.conflictedAt === nextEpoch;
+        keepPending = sameActiveIdentity && pendingMatchesActive;
+      } else if (!state.conflictData && pending.projectId === nextProjectId
+        && (pending.conflictedAt === undefined || pending.conflictedAt === nextEpoch)) {
+        this.capturedConflictSyncError = {
+          ...pending,
+          ...(nextEpoch === undefined ? {} : { conflictedAt: nextEpoch }),
+        };
+        keepPending = true;
+      }
+    }
+
+    if (!keepPending) this.capturedConflictSyncError = null;
     this.update({
       hasConflict: true,
       conflictData

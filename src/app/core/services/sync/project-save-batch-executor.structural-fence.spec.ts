@@ -105,12 +105,50 @@ describe('project save batch executor structural fence', () => {
 
   function createInjector(): {
     injector: Injector;
+    syncState: {
+      setSyncing: ReturnType<typeof vi.fn>;
+      setSyncError: ReturnType<typeof vi.fn>;
+      clearPendingRecoverableSyncError: ReturnType<typeof vi.fn>;
+      clearBackgroundSyncNotice: ReturnType<typeof vi.fn>;
+      advanceLastSyncTimeIfIdle: ReturnType<typeof vi.fn>;
+      setBackgroundSyncNotice: ReturnType<typeof vi.fn>;
+    };
+    entityState: {
+      getBatchChangeRevision: ReturnType<typeof vi.fn>;
+      reconcileSuppressedTasks: ReturnType<typeof vi.fn>;
+      reconcileSuppressedConnections: ReturnType<typeof vi.fn>;
+      isTaskSuppressedUntilFreshEdit: ReturnType<typeof vi.fn>;
+      isConnectionSuppressedUntilFreshEdit: ReturnType<typeof vi.fn>;
+      clearTaskChangeAfterSuccessfulPush: ReturnType<typeof vi.fn>;
+      clearConnectionChangeAfterSuccessfulPush: ReturnType<typeof vi.fn>;
+      getTerminalTaskIds: ReturnType<typeof vi.fn>;
+      getTerminalConnectionIds: ReturnType<typeof vi.fn>;
+    };
     taskBatch: { pushProjectTasks: ReturnType<typeof vi.fn> };
     connectionBatch: {
       pushDeletedConnections: ReturnType<typeof vi.fn>;
       pushActiveConnections: ReturnType<typeof vi.fn>;
     };
   } {
+    const syncState = {
+      setSyncing: vi.fn(),
+      setSyncError: vi.fn(),
+      clearPendingRecoverableSyncError: vi.fn(),
+      clearBackgroundSyncNotice: vi.fn(),
+      advanceLastSyncTimeIfIdle: vi.fn(),
+      setBackgroundSyncNotice: vi.fn(),
+    };
+    const entityState = {
+      getBatchChangeRevision: vi.fn(() => 1),
+      reconcileSuppressedTasks: vi.fn(() => []),
+      reconcileSuppressedConnections: vi.fn(() => []),
+      isTaskSuppressedUntilFreshEdit: vi.fn(() => false),
+      isConnectionSuppressedUntilFreshEdit: vi.fn(() => false),
+      clearTaskChangeAfterSuccessfulPush: vi.fn(),
+      clearConnectionChangeAfterSuccessfulPush: vi.fn(),
+      getTerminalTaskIds: vi.fn(() => new Set<string>()),
+      getTerminalConnectionIds: vi.fn(() => new Set<string>()),
+    };
     const taskBatch = { pushProjectTasks: vi.fn(async () => new Set<string>()) };
     const connectionBatch = {
       pushDeletedConnections: vi.fn(async () => undefined),
@@ -126,36 +164,13 @@ describe('project save batch executor structural fence', () => {
         { provide: SentryLazyLoaderService, useValue: { captureException: vi.fn() } },
         { provide: CircuitBreakerService, useValue: { updateLastKnownTaskCount: vi.fn() } },
         { provide: RetryQueueService, useValue: { removeByEntityForOwner: vi.fn() } },
-        {
-          provide: SyncStateService,
-          useValue: {
-            setSyncing: vi.fn(),
-            setSyncError: vi.fn(),
-            clearPendingRecoverableSyncError: vi.fn(),
-            clearBackgroundSyncNotice: vi.fn(),
-            advanceLastSyncTimeIfIdle: vi.fn(),
-            setBackgroundSyncNotice: vi.fn(),
-          },
-        },
-        {
-          provide: ProjectSaveEntityStateService,
-          useValue: {
-            getBatchChangeRevision: vi.fn(() => 1),
-            reconcileSuppressedTasks: vi.fn(() => []),
-            reconcileSuppressedConnections: vi.fn(() => []),
-            isTaskSuppressedUntilFreshEdit: vi.fn(() => false),
-            isConnectionSuppressedUntilFreshEdit: vi.fn(() => false),
-            clearTaskChangeAfterSuccessfulPush: vi.fn(),
-            clearConnectionChangeAfterSuccessfulPush: vi.fn(),
-            getTerminalTaskIds: vi.fn(() => new Set<string>()),
-            getTerminalConnectionIds: vi.fn(() => new Set<string>()),
-          },
-        },
+        { provide: SyncStateService, useValue: syncState },
+        { provide: ProjectSaveEntityStateService, useValue: entityState },
         { provide: ProjectSaveTaskBatchService, useValue: taskBatch },
         { provide: ProjectSaveConnectionBatchService, useValue: connectionBatch },
       ],
     });
-    return { injector, taskBatch, connectionBatch };
+    return { injector, syncState, entityState, taskBatch, connectionBatch };
   }
 
   function createContext(
@@ -223,6 +238,59 @@ describe('project save batch executor structural fence', () => {
     } as unknown as ProjectSaveBatchContext;
     return { context, callbacks };
   }
+
+  it('scopes the metadata conflict error to the current project before conflict publication', async () => {
+    const { injector, syncState } = createInjector();
+    const executor = runInInjectionContext(injector, () => injector.get(ProjectSaveBatchExecutorService));
+    const { context, callbacks } = createContext(injector, createState());
+    callbacks.pushProject = vi.fn(async () => ({
+      success: false,
+      conflict: true,
+      remoteData: { ...project, version: 2 },
+    }));
+
+    const result = await executor.runProjectSaveBatch(context);
+
+    expect(result.conflict).toBe(true);
+    expect(syncState.setSyncError).toHaveBeenCalledWith(
+      '检测到版本冲突',
+      { conflictProjectId: PROJECT_ID },
+    );
+  });
+
+  it('scopes a fully resolved terminal-conflict error to the current project', async () => {
+    const { injector, syncState, entityState } = createInjector();
+    const executor = runInInjectionContext(injector, () => injector.get(ProjectSaveBatchExecutorService));
+    const state = createState();
+    state.failedTaskIds.push(UNRELATED_TASK);
+    entityState.getTerminalTaskIds.mockReturnValue(new Set([UNRELATED_TASK]));
+    const { context } = createContext(injector, state, createEmptyFence());
+
+    const result = await executor.runProjectSaveBatch(context);
+
+    expect(result.hasTerminalConflicts).toBe(true);
+    expect(syncState.setSyncError).toHaveBeenCalledWith(
+      '检测到版本冲突，请刷新后重试',
+      { conflictProjectId: PROJECT_ID },
+    );
+  });
+
+  it('scopes a partial terminal-conflict error to the current project', async () => {
+    const { injector, syncState, entityState } = createInjector();
+    const executor = runInInjectionContext(injector, () => injector.get(ProjectSaveBatchExecutorService));
+    const state = createState();
+    state.failedTaskIds.push(UNRELATED_TASK);
+    entityState.getTerminalTaskIds.mockReturnValue(new Set([UNRELATED_TASK]));
+    const { context } = createContext(injector, state);
+
+    const result = await executor.runProjectSaveBatch(context);
+
+    expect(result.hasTerminalConflicts).toBe(true);
+    expect(syncState.setSyncError).toHaveBeenCalledWith(
+      '部分同步失败，且存在版本冲突，请刷新后重试',
+      { conflictProjectId: PROJECT_ID },
+    );
+  });
 
   it('never hands fenced member tasks or manifest connections to the mirror RPCs and reports a partial handoff', async () => {
     const { injector, taskBatch } = createInjector();

@@ -428,7 +428,10 @@ export function registerBatchSyncConnectionValidationSpecs(
     expect(result.retryEnqueued).not.toContain('task:task-delete-skipped');
     expect(result.partialRetryHandoff).toBe(false);
     expect(result.failureReason).toBe('project batch sync finished with terminal conflicts');
-    expect(mockSyncState.setSyncError).toHaveBeenCalledWith('检测到版本冲突，请刷新后重试');
+    expect(mockSyncState.setSyncError).toHaveBeenCalledWith(
+      '检测到版本冲突，请刷新后重试',
+      { conflictProjectId: project.id },
+    );
     expect(mockSyncState.setBackgroundSyncNotice).not.toHaveBeenCalled();
 
     vi.mocked(callbacks.purgeTasksFromCloud).mockClear();
