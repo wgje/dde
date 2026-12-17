@@ -9,6 +9,7 @@ import {
   toStoredConflictRecord,
   type ConflictRecord,
 } from './conflict-storage.helpers';
+import { mergeConflictStorageSources } from './conflict-storage-source-merge.helpers';
 import { isRestorableConflictRecord } from './import-backup-conversion.helpers';
 
 function createConflictRecord(overrides: Partial<ConflictRecord> = {}): ConflictRecord {
@@ -390,6 +391,40 @@ describe('conflict storage helpers', () => {
     }
   });
 
+  it('keeps an acknowledged durable record over a stale pre-handoff fallback without a receipt', () => {
+    const acknowledged = createConflictRecord({ acknowledged: true });
+    const staleFallback = createConflictRecord({ acknowledged: false });
+
+    const merged = mergeConflictStorageSources(acknowledged, staleFallback);
+
+    expect(merged?.acknowledged).toBe(true);
+    expect(merged?.localHandoff).toBeUndefined();
+    expect(merged?.retiredLocalHandoffs).toBeUndefined();
+  });
+
+  it.each(['required', 'reserved', 'effects-applied'] as const)(
+    'forces acknowledged=false while a %s handoff is incomplete, even with one storage source',
+    state => {
+      const pending = createConflictRecord({
+        acknowledged: true,
+        localHandoff: {
+          kind: 'resolved-project-conflict',
+          state,
+          ownerUserId: 'user-a',
+          projectId: 'proj-a',
+          actionId: 'decision-action',
+          operationId: 'decision-operation',
+          payloadDigest: 'decision-payload',
+          conflictFingerprint: 'decision-fingerprint',
+        },
+      });
+
+      expect(mergeConflictRecords(null, pending).acknowledged).toBe(false);
+      expect(selectPreferredConflictRecord(pending, null)?.acknowledged).toBe(false);
+      expect(mergeConflictStorageSources(pending, null)?.acknowledged).toBe(false);
+    },
+  );
+
   it('clears pending delete baselines when an explicit empty intent replaces old deletes', () => {
     const existing = createConflictRecord({
       pendingTaskDeleteIds: ['task-a'],
@@ -399,6 +434,23 @@ describe('conflict storage helpers', () => {
     const merged = mergeConflictRecords(existing, createConflictRecord({ pendingTaskDeleteIds: [] }));
 
     expect(merged.pendingTaskDeleteIds).toEqual([]);
+    expect(merged.pendingTaskDeleteBaseUpdatedAtMap).toBeUndefined();
+  });
+
+  it('does not permanently inherit pending deletes when a later conflict omits that intent', () => {
+    const existing = createConflictRecord({
+      pendingTaskDeleteIds: ['task-a'],
+      pendingTaskDeleteBaseUpdatedAtMap: { 'task-a': '2026-03-29T00:00:00.000Z' },
+    });
+    const incoming = createConflictRecord({
+      localProject: { id: 'proj-a', name: 'Replacement conflict', tasks: [], connections: [] } as never,
+      conflictedAt: '2026-03-31T00:00:00.000Z',
+      localVersion: 2,
+    });
+
+    const merged = mergeConflictRecords(existing, incoming);
+
+    expect(merged.pendingTaskDeleteIds).toBeUndefined();
     expect(merged.pendingTaskDeleteBaseUpdatedAtMap).toBeUndefined();
   });
 

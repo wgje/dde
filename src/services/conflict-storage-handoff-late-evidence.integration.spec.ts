@@ -341,6 +341,54 @@ describe('durable handoff with late evidence (real IndexedDB)', () => {
     expect(current?.localHandoff).toBeUndefined();
     expect(current?.retiredLocalHandoffs).toHaveLength(1);
   });
+  it('does not resurrect a legacy acknowledged conflict from a pre-handoff fallback mirror', async () => {
+    const original = { ...conflict(), acknowledged: true };
+    const fallbackKey = `nanoflow.conflict.${owner}.${projectId}`;
+    expect(await service.saveConflict(original)).toBe(true);
+    localStorage.setItem(fallbackKey, JSON.stringify({ ...original, acknowledged: false }));
+
+    expect(await service.getConflict(projectId)).toBeNull();
+    const current = await service.getConflict(projectId, { includeResolved: true });
+    expect(current?.acknowledged).toBe(true);
+    expect(current?.localHandoff).toBeUndefined();
+  });
+  it('does not allow acknowledged=true to hide an incomplete handoff', async () => {
+    await service.saveConflict({
+      ...conflict(),
+      acknowledged: true,
+      localHandoff: {
+        kind: 'resolved-project-conflict',
+        state: 'required',
+        ownerUserId: owner,
+        projectId,
+        actionId: 'incomplete-action',
+        operationId: 'incomplete-operation',
+        payloadDigest: 'incomplete-payload',
+        conflictFingerprint: 'incomplete-fingerprint',
+      },
+    });
+
+    const current = await service.getConflict(projectId);
+    expect(current?.acknowledged).toBe(false);
+    expect(current?.localHandoff?.state).toBe('required');
+  });
+  it('does not carry pending task deletes into a later conflict that omits them', async () => {
+    await service.saveConflict({
+      ...conflict('Old conflict'),
+      pendingTaskDeleteIds: ['old-delete'],
+      pendingTaskDeleteBaseUpdatedAtMap: { 'old-delete': timestamp },
+    });
+    await service.saveConflict({
+      ...conflict('Replacement conflict'),
+      conflictedAt: '2026-12-03T00:05:00.000Z',
+      localVersion: 2,
+    });
+
+    const current = await service.getConflict(projectId);
+    expect(current?.localProject.name).toBe('Replacement conflict');
+    expect(current?.pendingTaskDeleteIds).toBeUndefined();
+    expect(current?.pendingTaskDeleteBaseUpdatedAtMap).toBeUndefined();
+  });
   it('clears acknowledged when attaching a new incomplete handoff to a retired record', async () => {
     const { original, identity } = await beginDecision();
     const reservation = { ...identity, reservationId: 'retirement', reservedAt: timestamp };
